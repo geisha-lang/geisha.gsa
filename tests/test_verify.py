@@ -2896,15 +2896,15 @@ def main() -> int:
             )
 
         # 12.2 Contracted predicate helpers MUST NEVER narrow away unproved postconditions!
-        #   - When followed by an explicit cap (`&& i < 8`), all 8 reachable calls run and catch `i < 5` at `i = 5`!
-        #   - When NOT followed by an explicit cap (`0 <= i && badBelow(i, 2)`), `--contracts=check` rejects at compile time!
+        #   - When preceded by a covering prefix (`0 <= i && (i & 7) == i`), all 8 reachable calls run and catch `i < 5` at `i = 5`!
+        #   - When NOT preceded by a covering prefix (`0 <= i && badBelow(i, 2) && i < 8`), `--contracts=check` rejects at compile time!
         e12_unp_cap = tmp / "e12_unproved_with_cap.gsa"
         e12_unp_cap.write_text(
             "def badBelow(i: Int, cap: Int): Bool\n"
             "    ensures r -> i < 5\n"
             "= i < cap\n"
             "def caller(): Void\n"
-            "    ensures forall (i: Int) -> (0 <= i && badBelow(i, 2) && i < 8) ==> i < 2\n"
+            "    ensures forall (i: Int) -> (0 <= i && (i & 7) == i && badBelow(i, 2) && i < 8) ==> i < 2\n"
             "= ()\n"
             "def main(): Void = caller()\n",
             encoding="utf-8",
@@ -2926,7 +2926,7 @@ def main() -> int:
             "    ensures r -> i < 5\n"
             "= i < cap\n"
             "def caller(): Void\n"
-            "    ensures forall (i: Int) -> (0 <= i && badBelow(i, 2)) ==> i < 2\n"
+            "    ensures forall (i: Int) -> (0 <= i && badBelow(i, 2) && i < 8) ==> i < 2\n"
             "= ()\n"
             "def main(): Void = caller()\n",
             encoding="utf-8",
@@ -3124,7 +3124,71 @@ def main() -> int:
         )
         r_e14_nan = run([geisha, "--contracts=check", "--runtime", runtime, "-o", str(tmp / "e14_nan"), str(e14_nan)])
         assert r_e14_nan.returncode != 0 and "cannot safely hoist" in (r_e14_nan.stdout + r_e14_nan.stderr)
-        print("PASS [e9_astra_round1_to_round6_regressions]")
+
+        # 12.5 Round 7 regressions: scaled/shift/direct bounds AFTER `observed(i)` MUST NOT shrink the loop
+        # below the prefix `[0..7]` established by `0 <= i && (i & 7) == i` (all 8 calls to `observed` run!),
+        # and post-`observed` direct/scaled bounds WITHOUT a covering prefix bound MUST be rejected at compile time!
+        e15_r7 = tmp / "e15_round7.gsa"
+        e15_r7.write_text(
+            "def observedDiv(i: Int): Bool\n"
+            "    requires i >= 0\n"
+            "= true\n"
+            "def observedShr(i: Int): Bool\n"
+            "    requires i >= 0\n"
+            "= true\n"
+            "verified def visitDiv(): Void\n"
+            "    ensures forall (i: Int) -> (0 <= i && (i & 7) == i && observedDiv(i) && i / 2 < 2 && i < 8) ==> i < 4\n"
+            "= ()\n"
+            "verified def visitShr(): Void\n"
+            "    ensures forall (i: Int) -> (0 <= i && (i & 7) == i && observedShr(i) && (i >> 1) < 2 && i < 8) ==> i < 4\n"
+            "= ()\n"
+            "def main(): Void = { visitDiv(); visitShr(); printLn(\"ok\") }\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        assert run([geisha, "verify", "--json", "--solver", z3_bin, str(e15_r7)]).returncode == 0
+        e15_bin = tmp / ("e15_r7.exe" if sys.platform == "win32" else "e15_r7")
+        assert run([geisha, "--contracts=check", "--runtime", runtime, "-o", str(e15_bin), str(e15_r7)]).returncode == 0
+        assert run([str(e15_bin)]).returncode == 0
+        if shutil.which("node"):
+            e15_js = tmp / "e15_r7.mjs"
+            assert run([geisha, "--contracts=check", "--target", "js", "-o", str(e15_js), str(e15_r7)]).returncode == 0
+            cov7_dir = tmp / "e15_cov"
+            cov7_dir.mkdir(exist_ok=True)
+            r_e15_jr = subprocess.run(
+                ["node", str(e15_js)],
+                env={**os.environ, "NODE_V8_COVERAGE": str(cov7_dir.resolve())},
+                capture_output=True,
+                text=True,
+            )
+            assert r_e15_jr.returncode == 0 and r_e15_jr.stdout.strip() == "ok"
+            cov7_f = max(cov7_dir.glob("*.json"), key=lambda p: p.stat().st_mtime_ns)
+            cov7_data = json.loads(cov7_f.read_text(encoding="utf-8"))["result"]
+            for fn_nm in ["$f_observedDiv", "$f_observedShr"]:
+                cnts = [
+                    row["ranges"][0]["count"]
+                    for script in cov7_data
+                    if script["url"] == e15_js.resolve().as_uri()
+                    for row in script["functions"]
+                    if row["functionName"] == fn_nm
+                ]
+                assert cnts == [8], f"E15 expected {fn_nm} V8 call count [8], got {cnts}"
+
+        e15_post_direct = tmp / "e15_post_direct_reject.gsa"
+        e15_post_direct.write_text(
+            "def observed(i: Int): Bool\n"
+            "    requires i >= 0\n"
+            "= true\n"
+            "def badPost(): Void\n"
+            "    ensures forall (i: Int) -> (0 <= i && bitPopCount(i) == 3 && observed(i) && i / 2 < 2 && i < 8) ==> i < 4\n"
+            "= ()\n"
+            "def main(): Void = badPost()\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        r_e15_pd = run([geisha, "--contracts=check", "--runtime", runtime, "-o", str(tmp / "e15_pd"), str(e15_post_direct)])
+        assert r_e15_pd.returncode != 0 and "cannot safely hoist" in (r_e15_pd.stdout + r_e15_pd.stderr)
+        print("PASS [e9_astra_round1_to_round7_regressions]")
 
     # ------------------------------------------------------------------
     # D2: Compiler self-check with `--contracts=check` (`geisha_checked`)
