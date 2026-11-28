@@ -42,6 +42,9 @@ use diag.{
 }
 
 extern "gs_sys_getpid" def c_verify_getpid(): Int
+extern "gs_sys_realpath" def c_verify_realpath(path: String): Ptr
+extern "free" def c_verify_free(p: Ptr): Void
+extern "gs_sys_host_os" def c_verify_host_os(): Ptr
 
 // ============================================================================
 // Verification Data Structures
@@ -5565,64 +5568,181 @@ def buildAdtVerifyMaps(
     (ctorTags, ctorAdt, ctorFtys, adtCounts, adtTps)
 }
 
-def isWinDrivePrefixPath(p: String): Bool =
-    strLen(p) >= 2 && strByteAt(p, 1) == 58
+data CanonVerifyPath {
+    MkCanonVerifyPath {
+        cvpHead: String,
+        cvpSegs: List String,
+    },
+}
+
+data VerifyPathMatcher {
+    MkVerifyPathMatcher {
+        vpmWinHost: Bool,
+        vpmCwd: CanonVerifyPath,
+        vpmCache: StrMap CanonVerifyPath,
+    },
+}
+
+def isVerifyWinHost(): Bool = {
+    let p = c_verify_host_os();
+    !ptrIsNull(p) && ptrToString(p) == "windows"
+}
+
+def isVerifyPathSep(winHost: Bool, b: Int): Bool =
+    b == 47 || (winHost && b == 92)
+
+def isWinDrivePrefixPath(winHost: Bool, p: String): Bool =
+    winHost && strLen(p) >= 2 && strByteAt(p, 1) == 58
     && ((strByteAt(p, 0) >= 65 && strByteAt(p, 0) <= 90) || (strByteAt(p, 0) >= 97 && strByteAt(p, 0) <= 122))
 
-def normalizeVerifyPath(raw: String): String =
-    if (raw == "") ""
-    else {
-        let n = strLen(raw);
-        let lo = cellNew(0);
-        while (cellGet(lo) + 1 < n && strByteAt(raw, cellGet(lo)) == 46
-               && (strByteAt(raw, cellGet(lo) + 1) == 47 || strByteAt(raw, cellGet(lo) + 1) == 92)) {
-            cellSet(lo, cellGet(lo) + 2)
-        };
-        let leadOff = cellGet(lo);
-        let trimmedLead =
-            if (leadOff >= n) "."
-            else if (leadOff == 0) raw
-            else strSlice(raw, leadOff, n);
-        let m = strLen(trimmedLead);
-        let minKeep =
-            if (m >= 3 && isWinDrivePrefixPath(trimmedLead)
-                && (strByteAt(trimmedLead, 2) == 47 || strByteAt(trimmedLead, 2) == 92)) 3
-            else 1;
-        let hi = cellNew(m);
-        while (cellGet(hi) > minKeep && (strByteAt(trimmedLead, cellGet(hi) - 1) == 47 || strByteAt(trimmedLead, cellGet(hi) - 1) == 92)) {
-            cellSet(hi, cellGet(hi) - 1)
-        };
-        let endIdx = cellGet(hi);
-        if (endIdx == 0) "."
-        else if (endIdx == m) trimmedLead
-        else strSlice(trimmedLead, 0, endIdx)
-    }
+def upperWinDrivePrefix(p: String): String = {
+    let c0 = strByteAt(p, 0);
+    if (c0 >= 97 && c0 <= 122) {
+        let b = bufNew();
+        bufPushByte(b, c0 - 32);
+        bufPushByte(b, 58);
+        bufToString(b)
+    } else strSlice(p, 0, 2)
+}
 
-def pathMatchesScopeDir(sfPath: String, rawDir: String): Bool = {
-    let d = normalizeVerifyPath(rawDir);
-    if (d == "") false
+def verifyRealpathOpt(p: String): Option String = {
+    let rp = c_verify_realpath(p);
+    if (ptrIsNull(rp)) None
     else {
-        let s = normalizeVerifyPath(sfPath);
-        if (d == ".") {
-            !(strStartsWith(s, "/") || strStartsWith(s, "\\")
-              || isWinDrivePrefixPath(s)
-              || s == ".." || strStartsWith(s, "../") || strStartsWith(s, "..\\"))
-        } else if (d == "/" || d == "\\") {
-            strStartsWith(s, "/") || strStartsWith(s, "\\")
-        } else if (strLen(d) == 3 && isWinDrivePrefixPath(d)) {
-            let drv = strSlice(d, 0, 2);
-            strStartsWith(s, drv + "/") || strStartsWith(s, drv + "\\")
-        } else {
-            s == d || strStartsWith(s, d + "/") || strStartsWith(s, d + "\\")
+        let b = bufNew();
+        bufPushStr(b, ptrToString(rp));
+        let res = bufToString(b);
+        c_verify_free(rp);
+        Some(res)
+    }
+}
+
+def pushVerifySegsWithStack(winHost: Bool, rawRest: String, startRev: List String): List String = {
+    let stackRev = cellNew(startRev);
+    let n = strLen(rawRest);
+    let i = cellNew(0);
+    let segStart = cellNew(0);
+    while (cellGet(i) <= n) {
+        let idx = cellGet(i);
+        let atEnd = idx == n;
+        let atSep = if (atEnd) true else isVerifyPathSep(winHost, strByteAt(rawRest, idx));
+        if (atSep) {
+            let st = cellGet(segStart);
+            if (idx > st) {
+                let seg = strSlice(rawRest, st, idx);
+                if (seg == ".") ()
+                else if (seg == "..") {
+                    match cellGet(stackRev) {
+                        Cons(_, r) -> cellSet(stackRev, r),
+                        Nil -> (),
+                    }
+                } else {
+                    cellSet(stackRev, Cons(seg, cellGet(stackRev)))
+                }
+            } else ();
+            cellSet(segStart, idx + 1)
+        } else ();
+        cellSet(i, idx + 1)
+    };
+    listRev(cellGet(stackRev))
+}
+
+def splitAndCollapseVerifyPath(winHost: Bool, cwd: CanonVerifyPath, p: String): CanonVerifyPath = {
+    let n = strLen(p);
+    if (n == 0) MkCanonVerifyPath { cvpHead: "", cvpSegs: Nil }
+    else if (isWinDrivePrefixPath(winHost, p)) {
+        let drv = upperWinDrivePrefix(p);
+        let restOff = if (n >= 3 && isVerifyPathSep(winHost, strByteAt(p, 2))) 3 else 2;
+        let rest = if (restOff >= n) "" else strSlice(p, restOff, n);
+        MkCanonVerifyPath {
+            cvpHead: drv,
+            cvpSegs: pushVerifySegsWithStack(winHost, rest, Nil),
+        }
+    } else if (winHost && n >= 2 && isVerifyPathSep(true, strByteAt(p, 0)) && isVerifyPathSep(true, strByteAt(p, 1))) {
+        let rest = if (n == 2) "" else strSlice(p, 2, n);
+        MkCanonVerifyPath {
+            cvpHead: "//",
+            cvpSegs: pushVerifySegsWithStack(true, rest, Nil),
+        }
+    } else if (isVerifyPathSep(winHost, strByteAt(p, 0))) {
+        let head = if (winHost && cwd.cvpHead != "") cwd.cvpHead else "/";
+        let rest = if (n == 1) "" else strSlice(p, 1, n);
+        MkCanonVerifyPath {
+            cvpHead: head,
+            cvpSegs: pushVerifySegsWithStack(winHost, rest, Nil),
+        }
+    } else {
+        let baseHead = if (cwd.cvpHead != "") cwd.cvpHead else ".";
+        let baseRev = listRev(cwd.cvpSegs);
+        MkCanonVerifyPath {
+            cvpHead: baseHead,
+            cvpSegs: pushVerifySegsWithStack(winHost, p, baseRev),
         }
     }
 }
 
-def isSpanInVerifyScopes(sp: Span, entryFile: String, scopeDirs: List String): Bool =
+def newVerifyPathMatcher(): VerifyPathMatcher = {
+    let winHost = isVerifyWinHost();
+    let emptyCwd = MkCanonVerifyPath { cvpHead: "", cvpSegs: Nil };
+    let cwd = match verifyRealpathOpt(".") {
+        Some(rp) -> splitAndCollapseVerifyPath(winHost, emptyCwd, rp),
+        None -> MkCanonVerifyPath { cvpHead: ".", cvpSegs: Nil },
+    };
+    MkVerifyPathMatcher {
+        vpmWinHost: winHost,
+        vpmCwd: cwd,
+        vpmCache: strMapNew(),
+    }
+}
+
+def canonicalizeVerifyPathWith(pm: VerifyPathMatcher, raw: String): CanonVerifyPath =
+    if (raw == "") MkCanonVerifyPath { cvpHead: "", cvpSegs: Nil }
+    else match strMapGet(pm.vpmCache, raw) {
+        Some(cached) -> cached,
+        None -> {
+            let resolved = match verifyRealpathOpt(raw) {
+                Some(rp) -> splitAndCollapseVerifyPath(pm.vpmWinHost, pm.vpmCwd, rp),
+                None -> splitAndCollapseVerifyPath(pm.vpmWinHost, pm.vpmCwd, raw),
+            };
+            strMapInsert(pm.vpmCache, raw, resolved);
+            resolved
+        },
+    }
+
+def verifyStrListEq(xs: List String, ys: List String): Bool = match xs {
+    Nil -> match ys { Nil -> true, Cons(_, _) -> false },
+    Cons(x, xr) -> match ys {
+        Nil -> false,
+        Cons(y, yr) -> if (x == y) verifyStrListEq(xr, yr) else false,
+    },
+}
+
+def verifySegsIsPrefix(prefix: List String, full: List String): Bool = match prefix {
+    Nil -> true,
+    Cons(p, pr) -> match full {
+        Nil -> false,
+        Cons(f, fr) -> if (p == f) verifySegsIsPrefix(pr, fr) else false,
+    },
+}
+
+def canonVerifyPathEq(a: CanonVerifyPath, b: CanonVerifyPath): Bool =
+    a.cvpHead != "" && a.cvpHead == b.cvpHead && verifyStrListEq(a.cvpSegs, b.cvpSegs)
+
+def pathMatchesScopeDir(pm: VerifyPathMatcher, sfPath: String, rawDir: String): Bool =
+    if (sfPath == "" || rawDir == "") false
+    else {
+        let fp = canonicalizeVerifyPathWith(pm, sfPath);
+        let dp = canonicalizeVerifyPathWith(pm, rawDir);
+        fp.cvpHead != "" && fp.cvpHead == dp.cvpHead && verifySegsIsPrefix(dp.cvpSegs, fp.cvpSegs)
+    }
+
+def isSpanInVerifyScopes(pm: VerifyPathMatcher, sp: Span, entryFile: String, scopeDirs: List String): Bool =
     match diagGetFile(sp.fileId) {
         Some(sf) ->
             if (strStartsWith(sf.sfPath, "<stdlib") || strStartsWith(sf.sfPath, "<builtin")) false
-            else if (sf.sfPath == entryFile) true
+            else if (sf.sfPath == "") false
+            else if (entryFile != "" && (sf.sfPath == entryFile
+                || canonVerifyPathEq(canonicalizeVerifyPathWith(pm, sf.sfPath), canonicalizeVerifyPathWith(pm, entryFile)))) true
             else match scopeDirs {
                 Nil -> true,
                 _ -> {
@@ -5631,7 +5751,7 @@ def isSpanInVerifyScopes(sp: Span, entryFile: String, scopeDirs: List String): B
                     while (!cellGet(hit) && match cellGet(cd) { Nil -> false, _ -> true }) {
                         match cellGet(cd) {
                             Cons(dir, r) -> {
-                                if (pathMatchesScopeDir(sf.sfPath, dir)) cellSet(hit, true) else ();
+                                if (pathMatchesScopeDir(pm, sf.sfPath, dir)) cellSet(hit, true) else ();
                                 cellSet(cd, r)
                             },
                             Nil -> (),
@@ -5643,12 +5763,12 @@ def isSpanInVerifyScopes(sp: Span, entryFile: String, scopeDirs: List String): B
         None -> false,
     }
 
-def isUserFnToVerify(fd: FunDef, entryFile: String, scopeDirs: List String): Bool =
+def isUserFnToVerify(pm: VerifyPathMatcher, fd: FunDef, entryFile: String, scopeDirs: List String): Bool =
     if ((strStartsWith(fd.fnName, "__") && !strStartsWith(fd.fnName, "__inst_"))
         || strStartsWith(fd.fnName, "$derive")
         || strStartsWith(fd.fnName, "std.")
         || strStartsWith(fd.fnName, "sys.")) false
-    else isSpanInVerifyScopes(fd.fnSpan, entryFile, scopeDirs)
+    else isSpanInVerifyScopes(pm, fd.fnSpan, entryFile, scopeDirs)
 
 def fnMatchesSingleName(name: String, filters: List String): Bool = match filters {
     Nil -> true,
@@ -5702,7 +5822,7 @@ def isMarkedOrNestedVerifiedFn(prog: CoreProgram, name: String): Bool =
         },
     }
 
-def scopeHasMarkedVerifiedFn(prog: CoreProgram, entryFile: String, scopeDirs: List String): Bool = {
+def scopeHasMarkedVerifiedFn(pm: VerifyPathMatcher, prog: CoreProgram, entryFile: String, scopeDirs: List String): Bool = {
     let hit = cellNew(false);
     let cf = cellNew(prog.coreFnNames);
     while (!cellGet(hit) && match cellGet(cf) { Nil -> false, _ -> true }) {
@@ -5710,7 +5830,7 @@ def scopeHasMarkedVerifiedFn(prog: CoreProgram, entryFile: String, scopeDirs: Li
             Cons(nm, r) -> {
                 match strMapGet(prog.coreFns, nm) {
                     Some(fd) ->
-                        if (isUserFnToVerify(fd, entryFile, scopeDirs) && isMarkedOrNestedVerifiedFn(prog, nm)) {
+                        if (isUserFnToVerify(pm, fd, entryFile, scopeDirs) && isMarkedOrNestedVerifiedFn(prog, nm)) {
                             cellSet(hit, true)
                         } else (),
                     None -> (),
@@ -5724,7 +5844,7 @@ def scopeHasMarkedVerifiedFn(prog: CoreProgram, entryFile: String, scopeDirs: Li
     while (!cellGet(hit) && match cellGet(cu) { Nil -> false, _ -> true }) {
         match cellGet(cu) {
             Cons((_, psp, pVer), r) -> {
-                if (pVer && isSpanInVerifyScopes(psp, entryFile, scopeDirs)) cellSet(hit, true) else ();
+                if (pVer && isSpanInVerifyScopes(pm, psp, entryFile, scopeDirs)) cellSet(hit, true) else ();
                 cellSet(cu, r)
             },
             Nil -> (),
@@ -5756,7 +5876,8 @@ pub def collectUserVerifyFnNamesWithScopes(
     fnFilters: List String,
     verifyAll: Bool
 ): List String = {
-    let hasMarked = scopeHasMarkedVerifiedFn(prog, entryFile, scopeDirs);
+    let pm = newVerifyPathMatcher();
+    let hasMarked = scopeHasMarkedVerifiedFn(pm, prog, entryFile, scopeDirs);
     let outRev: Cell (List String) = cellNew(Nil);
     let cf = cellNew(prog.coreFnNames);
     while (match cellGet(cf) { Nil -> false, _ -> true }) {
@@ -5765,7 +5886,7 @@ pub def collectUserVerifyFnNamesWithScopes(
                 match strMapGet(prog.coreFns, nm) {
                     Some(fd) -> {
                         let isVer = isMarkedOrNestedVerifiedFn(prog, nm);
-                        if (isUserFnToVerify(fd, entryFile, scopeDirs)
+                        if (isUserFnToVerify(pm, fd, entryFile, scopeDirs)
                             && shouldSelectFnForVerify(prog, nm, isVer, fnFilters, verifyAll, hasMarked)) {
                             cellSet(outRev, Cons(nm, cellGet(outRev)))
                         } else ()
@@ -5804,7 +5925,8 @@ pub def verifyCoreProgramWithScopes(
     fnFilters: List String,
     verifyAll: Bool
 ): Result Int String = {
-    let hasMarked = scopeHasMarkedVerifiedFn(prog, entryFile, scopeDirs);
+    let pm = newVerifyPathMatcher();
+    let hasMarked = scopeHasMarkedVerifiedFn(pm, prog, entryFile, scopeDirs);
     let specs: StrMap FnSpec = strMapNew();
     let callGraph: StrMap (List String) = strMapNew();
     let userFnsRev: Cell (List FnSpec) = cellNew(Nil);
@@ -5819,7 +5941,7 @@ pub def verifyCoreProgramWithScopes(
                         strMapInsert(specs, nm, sp);
                         strMapInsert(callGraph, nm, collectDirectCallees(sp.fsBody, Nil));
                         let isVer = isMarkedOrNestedVerifiedFn(prog, nm);
-                        if (isUserFnToVerify(fd, entryFile, scopeDirs)
+                        if (isUserFnToVerify(pm, fd, entryFile, scopeDirs)
                             && shouldSelectFnForVerify(prog, nm, isVer, fnFilters, verifyAll, hasMarked)) {
                             cellSet(userFnsRev, Cons(sp, cellGet(userFnsRev)))
                         } else ()
@@ -5837,7 +5959,7 @@ pub def verifyCoreProgramWithScopes(
     while (match cellGet(cu) { Nil -> false, _ -> true }) {
         match cellGet(cu) {
             Cons((pnm, psp, pVer), r) -> {
-                if (isSpanInVerifyScopes(psp, entryFile, scopeDirs)
+                if (isSpanInVerifyScopes(pm, psp, entryFile, scopeDirs)
                     && shouldSelectFnForVerify(prog, pnm, pVer, fnFilters, verifyAll, hasMarked)) {
                     cellSet(selectedUnseededRev, Cons((pnm, psp), cellGet(selectedUnseededRev)))
                 } else ();

@@ -3815,45 +3815,104 @@ def main() -> int:
             f"E19 R2-P1-2 scalarOnly(SimpleBag(ImmArray Int)) must pass cleanly:\n{r_r2_p12_s.stdout}\n{r_r2_p12_s.stderr}"
         )
 
-        # R2-P2-3: `--src-root .`, `--src-root ./`, and `--src-root /` consistently include nested/helper.gsa
-        e19_r2_sr = tmp / "e19_r2_src_roots"
-        (e19_r2_sr / "nested").mkdir(parents=True)
-        (e19_r2_sr / "nested" / "helper.gsa").write_text(
-            "pub def square(x: Int): Int\n"
+        # R2-P2-3 & R3-P2: host-aware canonical scope filtering across `"source"` and POSIX `"q:r"`
+        # (relative/absolute `--src-root` x entry combinations, `.`, `./`, `/`), plus `--pkg` outside scope
+        dir_names = ["source", "q:r"] if os.name == "posix" else ["source"]
+        for d_idx, dir_name in enumerate(dir_names):
+            top_dir = tmp / f"e19_r3_sr_{d_idx}"
+            src_dir = top_dir / dir_name
+            (src_dir / "nested").mkdir(parents=True)
+            (src_dir / "nested" / "helper.gsa").write_text(
+                "pub def square(x: Int): Int\n"
+                "    ensures r -> r >= 0\n"
+                "= if (x > -46340 && x < 46340) x * x else 0\n",
+                encoding="utf-8",
+                newline="\n",
+            )
+            (src_dir / "entry.gsa").write_text(
+                "use nested.helper.square\n"
+                "pub def topFn(x: Int): Int\n"
+                "    ensures r -> r >= 0\n"
+                "= square(x)\n",
+                encoding="utf-8",
+                newline="\n",
+            )
+            abs_root = str(src_dir.resolve())
+            abs_entry_sym = str(src_dir / "entry.gsa")
+            abs_entry_res = str((src_dir / "entry.gsa").resolve())
+            rel_entry = f"{dir_name}/entry.gsa"
+            combos = [
+                ("rel_rel", top_dir, dir_name, rel_entry),
+                ("abs_abs", top_dir, abs_root, abs_entry_res),
+                ("rel_abs", top_dir, dir_name, abs_entry_sym),
+                ("abs_rel", top_dir, abs_root, rel_entry),
+                ("dot_rel", src_dir, ".", "entry.gsa"),
+                ("dot_abs", src_dir, ".", abs_entry_sym),
+                ("dotslash_rel", src_dir, "./", "entry.gsa"),
+                ("slash_rel", top_dir, "/", rel_entry),
+                ("slash_abs", src_dir, "/", abs_entry_res),
+            ]
+            for label, run_cwd, sr_flag, entry_arg in combos:
+                sr_dump = tmp / f"e19_r3_{d_idx}_{label}.sexp"
+                r_sr_all = subprocess.run(
+                    [geisha_abs, "verify", "--src-root", sr_flag, "--all", "--dump-core", str(sr_dump), "--json", "--solver", z3_bin, entry_arg],
+                    cwd=run_cwd, capture_output=True, text=True,
+                )
+                assert r_sr_all.returncode == 0, f"E19 R3 `{dir_name}/{label}` --all failed:\n{r_sr_all.stdout}\n{r_sr_all.stderr}"
+                j_sr_all = json.loads(r_sr_all.stdout)
+                assert j_sr_all["functions"] == 2 and j_sr_all["proved"] >= 2 and j_sr_all["failed"] == 0, (
+                    f"E19 R3 `{dir_name}/{label}` expected 2 fns & >=2 proved: {j_sr_all}"
+                )
+                assert "nested.helper.square" in sr_dump.read_text(encoding="utf-8"), (
+                    f"E19 R3 `{dir_name}/{label}` `--dump-core` missing nested.helper.square"
+                )
+                r_sr_fn = subprocess.run(
+                    [geisha_abs, "verify", "--src-root", sr_flag, "--fn", "square", "--json", "--solver", z3_bin, entry_arg],
+                    cwd=run_cwd, capture_output=True, text=True,
+                )
+                assert r_sr_fn.returncode == 0 and json.loads(r_sr_fn.stdout)["functions"] == 1, (
+                    f"E19 R3 `{dir_name}/{label}` --fn square failed:\n{r_sr_fn.stdout}\n{r_sr_fn.stderr}"
+                )
+
+        # R3-P2 external dep scope isolation: `--pkg dep=../shared` and `--pkg dep=libs/../../shared`
+        ext_root = tmp / "e19_r3_ext_scope"
+        (ext_root / "shared").mkdir(parents=True)
+        (ext_root / "pkg" / "libs" / "inner").mkdir(parents=True)
+        (ext_root / "shared" / "leaf.gsa").write_text(
+            "pub def extHelper(x: Int): Int\n"
             "    ensures r -> r >= 0\n"
-            "= if (x > -46340 && x < 46340) x * x else 0\n",
+            "= if (x > 0) x else 0\n"
+            "pub def extBad(x: Int): Int\n"
+            "    ensures r -> false\n"
+            "= x\n",
             encoding="utf-8",
             newline="\n",
         )
-        (e19_r2_sr / "entry.gsa").write_text(
-            "use nested.helper.square\n"
-            "pub def topFn(x: Int): Int\n"
+        (ext_root / "pkg" / "entry.gsa").write_text(
+            "use dep.leaf.extHelper\n"
+            "pub def pkgFn(x: Int): Int\n"
             "    ensures r -> r >= 0\n"
-            "= square(x)\n",
+            "= extHelper(x)\n",
             encoding="utf-8",
             newline="\n",
         )
-        for sr_flag in [".", "./", "/"]:
-            entry_arg = "entry.gsa" if sr_flag != "/" else str((e19_r2_sr / "entry.gsa").resolve())
-            sr_dump = tmp / f"e19_r2_sr_{'slash' if sr_flag == '/' else ('dot' if sr_flag == '.' else 'dotslash')}.sexp"
-            r_sr_all = subprocess.run(
-                [geisha_abs, "verify", "--src-root", sr_flag, "--all", "--dump-core", str(sr_dump), "--json", "--solver", z3_bin, entry_arg],
-                cwd=e19_r2_sr, capture_output=True, text=True,
+        for dep_tag, dep_path in [("parent", "../shared"), ("mid_dotdot", "libs/../../shared")]:
+            dep_dump = tmp / f"e19_r3_dep_{dep_tag}.sexp"
+            r_dep = subprocess.run(
+                [
+                    geisha_abs, "verify", "--src-root", ".", "--pkg", f"dep={dep_path}",
+                    "--all", "--dump-core", str(dep_dump), "--json", "--solver", z3_bin, "entry.gsa",
+                ],
+                cwd=ext_root / "pkg", capture_output=True, text=True,
             )
-            assert r_sr_all.returncode == 0, f"E19 R2-P2-3 `--src-root {sr_flag} --all` failed:\n{r_sr_all.stdout}\n{r_sr_all.stderr}"
-            j_sr_all = json.loads(r_sr_all.stdout)
-            assert j_sr_all["functions"] == 2 and j_sr_all["proved"] >= 2 and j_sr_all["failed"] == 0, (
-                f"E19 R2-P2-3 expected 2 fns & >=2 proved for `--src-root {sr_flag}`: {j_sr_all}"
+            assert r_dep.returncode == 0, f"E19 R3 `--pkg dep={dep_path}` failed:\n{r_dep.stdout}\n{r_dep.stderr}"
+            j_dep = json.loads(r_dep.stdout)
+            ob_fns = [ob["fn"] for ob in j_dep.get("obligations", [])]
+            assert j_dep["functions"] == 1 and j_dep["proved"] >= 1 and j_dep["failed"] == 0 and ob_fns == ["pkgFn"], (
+                f"E19 R3 `--pkg dep={dep_path}` must verify only pkgFn (exclude dep): {j_dep}"
             )
-            assert "nested.helper.square" in sr_dump.read_text(encoding="utf-8"), (
-                f"E19 R2-P2-3 `--dump-core` missing nested.helper.square for `--src-root {sr_flag}`"
-            )
-            r_sr_fn = subprocess.run(
-                [geisha_abs, "verify", "--src-root", sr_flag, "--fn", "square", "--json", "--solver", z3_bin, entry_arg],
-                cwd=e19_r2_sr, capture_output=True, text=True,
-            )
-            assert r_sr_fn.returncode == 0 and json.loads(r_sr_fn.stdout)["functions"] == 1, (
-                f"E19 R2-P2-3 `--src-root {sr_flag} --fn square` failed:\n{r_sr_fn.stdout}\n{r_sr_fn.stderr}"
+            assert "extBad" not in dep_dump.read_text(encoding="utf-8"), (
+                f"E19 R3 `--pkg dep={dep_path}` unexpectedly included extBad in dump-core"
             )
 
         # Task B: All 30 stdlib/{std,sys}/*.gsa modules verify with ok=True, failed=0, unknown=0
