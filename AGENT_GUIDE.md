@@ -11,7 +11,7 @@ Geisha (`.gsa`) is a statically typed, Hindley-Milner functional-imperative lang
    - `geisha doc path/to/file.gsa [--all]` — inspect any local file or dependency module
    - `geisha doc --html [--out <dir>] [--json] [--stdlib|--no-stdlib] [module|file.gsa]` — generate a static HTML + CSS + JS documentation site (default `build/doc`, with live search index, sidebar navigation, cross-module type links, and line-numbered source viewer); `geisha doc --json [module|file.gsa]` prints structured JSON metadata to stdout
 3. **Fast typecheck & static verification loop (no LLVM/clang link)**:
-   - `geisha check` — check current `geisha.toml` project
+   - `geisha check` — check current `geisha.toml` project (when run in a library package without a single entry file, automatically discovers and checks all `src/**/*.gsa` modules)
    - `geisha check file.gsa [--json]` — check a single file (optional `--json` output)
    - `geisha verify [file.gsa] [--all] [--fn <name> ...] [--json] [--solver z3] [--timeout 5000] [--no-implicit]` — SMT-based static contract & safety verifier (proves `requires`/`ensures`/`invariant`/`decreases`/`assert`, division-by-zero freedom, and array/string bounds with concrete counterexamples; if any function in scope is marked `[pub] verified def`, verifies only `verified def` functions by default unless `--all` or repeatable `--fn <name>` is passed; when run in a library package without a single entry file, automatically discovers and verifies all `src/**/*.gsa` modules)
 4. **Run, script, test, build**:

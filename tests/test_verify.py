@@ -3460,6 +3460,98 @@ def main() -> int:
             f"E19 cross-param unknown Cell container aliasing soundness check must fail:\n{r_e19_an2.stdout}\n{r_e19_an2.stderr}"
         )
 
+        # P1-1a: Scalar-only `ensures` on unknown multi-Cell container MUST still emit `aliasing`!
+        e19_p11a = tmp / "e19_p11a_scalar_ens.gsa"
+        e19_p11a.write_text(
+            "data PairCell { MkPair(Cell Int, Cell Int) }\n"
+            "def hide(p: PairCell): PairCell = if (true) p else { let c = cellNew(0); MkPair(c, c) }\n"
+            "def trick(p: PairCell): Int\n"
+            "    ensures r -> r == 1\n"
+            "= match p { MkPair(a, b) -> { cellSet(a, 1); cellSet(b, 2); cellGet(a) } }\n"
+            "verified def exploit(): Int\n"
+            "    ensures r -> r == 1\n"
+            "= { let c = cellNew(0); let p = hide(MkPair(c, c)); trick(p) }\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        r_e19_p11a = run([geisha, "verify", "--json", "--solver", z3_bin, str(e19_p11a)])
+        assert r_e19_p11a.returncode == 1 and "aliasing" in r_e19_p11a.stdout, (
+            f"E19 P1-1a scalar ensures aliasing soundness check must fail:\n{r_e19_p11a.stdout}\n{r_e19_p11a.stderr}"
+        )
+
+        # P1-1b: Contract-less intra-param aliasing container in `--verified-opt` MUST NOT drop div-by-zero trap!
+        e19_p11b = tmp / "e19_p11b_vopt_trap.gsa"
+        e19_p11b.write_text(
+            "use std.str.intToStr\n"
+            "data PairCell { MkPair(Cell Int, Cell Int) }\n"
+            "def hide(p: PairCell): PairCell = if (true) p else { let c = cellNew(0); MkPair(c, c) }\n"
+            "def inner(p: PairCell): Int = match p {\n"
+            "    MkPair(a, b) -> { cellSet(a, 1); cellSet(b, 2); 10 / (2 - cellGet(a)) }\n"
+            "}\n"
+            "def main(): Void = {\n"
+            "    let c = cellNew(0);\n"
+            "    let p = hide(MkPair(c, c));\n"
+            "    printLn(intToStr(inner(p)))\n"
+            "}\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        e19_p11b_bin = tmp / ("e19_p11b.exe" if sys.platform == "win32" else "e19_p11b")
+        r_e19_p11b_b = run([geisha, "--verified-opt", "--solver", z3_bin, "--runtime", runtime, "-O2", "-o", str(e19_p11b_bin), str(e19_p11b)])
+        assert r_e19_p11b_b.returncode == 0, f"E19 P1-1b build failed:\n{r_e19_p11b_b.stdout}\n{r_e19_p11b_b.stderr}"
+        r_e19_p11b_r = run([str(e19_p11b_bin)])
+        assert r_e19_p11b_r.returncode != 0 and "division or remainder by zero" in (r_e19_p11b_r.stdout + r_e19_p11b_r.stderr), (
+            f"E19 P1-1b must preserve safe runtime div_by_zero trap:\nrc={r_e19_p11b_r.returncode}\nout={r_e19_p11b_r.stdout}\nerr={r_e19_p11b_r.stderr}"
+        )
+
+        # P1-2: MutArray vs unknown ImmArray (cross-param & intra-param) MUST reject `aliasing`, while two ImmArray pass!
+        e19_p12 = tmp / "e19_p12_imm_mut.gsa"
+        e19_p12.write_text(
+            "use std.option.{Option, Some, None}\n"
+            "data PairMutImm { MkPairMutImm(MutArray Int, ImmArray Int) }\n"
+            "def rwWithImm(m: MutArray Int, ro: ImmArray Int): Int\n"
+            "    requires arrayLen(m) > 0 && immArrayLen(ro) > 0\n"
+            "    ensures r -> r == immArrayGet(ro, 0)\n"
+            "= { arraySet(m, 0, 99); immArrayGet(ro, 0) }\n"
+            "def rwPairMutImm(p: PairMutImm): Int\n"
+            "    ensures r -> r == 99\n"
+            "= match p { MkPairMutImm(m, ro) -> { if (arrayLen(m) > 0) arraySet(m, 0, 99) else (); 99 } }\n"
+            "def readTwoImm(a: ImmArray Int, b: ImmArray Int): Int\n"
+            "    ensures r -> r >= 0\n"
+            "= immArrayLen(a) + immArrayLen(b)\n"
+            "verified def badCross(): Int = {\n"
+            "    let m = arrayNew(2, 1);\n"
+            "    let ro = arrayFreeze(m);\n"
+            "    rwWithImm(m, ro)\n"
+            "}\n"
+            "verified def badCrossOpt(m: MutArray Int, roOpt: Option (ImmArray Int)): Int\n"
+            "    requires arrayLen(m) > 0\n"
+            "= match roOpt {\n"
+            "    Some(ro) -> if (immArrayLen(ro) > 0) rwWithImm(m, ro) else 0,\n"
+            "    None -> 0,\n"
+            "}\n"
+            "verified def badIntra(p: PairMutImm): Int = rwPairMutImm(p)\n"
+            "verified def okImmOnly(a: ImmArray Int, b: ImmArray Int): Int = readTwoImm(a, b)\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        r_e19_p12_c = run([geisha, "verify", "--fn", "badCross", "--json", "--solver", z3_bin, str(e19_p12)])
+        assert r_e19_p12_c.returncode == 1 and "aliasing" in r_e19_p12_c.stdout, (
+            f"E19 P1-2 cross MutArray+arrayFreeze(m) must fail aliasing:\n{r_e19_p12_c.stdout}\n{r_e19_p12_c.stderr}"
+        )
+        r_e19_p12_co = run([geisha, "verify", "--fn", "badCrossOpt", "--json", "--solver", z3_bin, str(e19_p12)])
+        assert r_e19_p12_co.returncode == 1 and "aliasing" in r_e19_p12_co.stdout, (
+            f"E19 P1-2 cross MutArray+unknown ImmArray must fail aliasing:\n{r_e19_p12_co.stdout}\n{r_e19_p12_co.stderr}"
+        )
+        r_e19_p12_i = run([geisha, "verify", "--fn", "badIntra", "--json", "--solver", z3_bin, str(e19_p12)])
+        assert r_e19_p12_i.returncode == 1 and "aliasing" in r_e19_p12_i.stdout, (
+            f"E19 P1-2 intra PairMutImm must fail aliasing:\n{r_e19_p12_i.stdout}\n{r_e19_p12_i.stderr}"
+        )
+        r_e19_p12_ok = run([geisha, "verify", "--fn", "okImmOnly", "--json", "--solver", z3_bin, str(e19_p12)])
+        assert r_e19_p12_ok.returncode == 0 and json.loads(r_e19_p12_ok.stdout)["failed"] == 0, (
+            f"E19 P1-2 two ImmArrays must pass cleanly:\n{r_e19_p12_ok.stdout}\n{r_e19_p12_ok.stderr}"
+        )
+
         # Task A.2: HKT (* -> *, e.g. Functor) & SIMD concept generic seeding
         e19_seed = tmp / "e19_poly_seed.gsa"
         e19_seed.write_text(
@@ -3494,6 +3586,10 @@ def main() -> int:
             "pub verified def doubleInc(x: Int): Int = safeInc(safeInc(x))\n",
             encoding="utf-8",
             newline="\n",
+        )
+        r_e19_chk = subprocess.run([geisha_abs, "check", "--json"], cwd=e19_pkg, capture_output=True, text=True)
+        assert r_e19_chk.returncode == 0 and json.loads(r_e19_chk.stdout)["ok"] is True, (
+            f"E19 multi-module pkg `geisha check` failed:\n{r_e19_chk.stdout}\n{r_e19_chk.stderr}"
         )
         r_e19_pkg = subprocess.run([geisha_abs, "verify", "--json", "--solver", z3_bin], cwd=e19_pkg, capture_output=True, text=True)
         assert r_e19_pkg.returncode == 0, f"E19 multi-module pkg verify failed:\n{r_e19_pkg.stdout}\n{r_e19_pkg.stderr}"

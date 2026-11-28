@@ -1199,6 +1199,82 @@ def checkProgramFrontEnd(
     lowerToCoreForCheck(inf)
 }
 
+def buildMultiModPkgUseSrc(modKeys: List String): String = {
+    let b = bufNew();
+    let cm = cellNew(modKeys);
+    while (match cellGet(cm) { Nil -> false, _ -> true }) {
+        match cellGet(cm) {
+            Cons(mk, r) -> {
+                bufPushStr(b, "use ");
+                bufPushStr(b, mk);
+                bufPushStr(b, ".{}\n");
+                cellSet(cm, r)
+            },
+            Nil -> (),
+        }
+    };
+    bufToString(b)
+}
+
+def checkMultiModulePkg(
+    modKeys: List String,
+    rootSpec: PkgSpec,
+    extSpecs: List PkgSpec,
+    libPaths: List String
+): Result Void String = {
+    let synthSrc = buildMultiModPkgUseSrc(modKeys);
+    let rawDefs = loadSingleSourceProgramWithPkgsNamed("<check-pkg>", synthSrc, rootSpec, extSpecs, libPaths)?;
+    let inf = inferProgram(rawDefs)?;
+    lowerToCoreForCheck(inf)
+}
+
+def collectVerifyModKeysRec(dir: String, modPrefix: String, outRev: Cell (List String)): Void =
+    match readDir(dir) {
+        Err(_) -> (),
+        Ok(entries) -> {
+            let cur = cellNew(entries);
+            while (match cellGet(cur) { Nil -> false, _ -> true }) {
+                match cellGet(cur) {
+                    Cons(name, r) -> {
+                        if (name != "." && name != ".." && !strStartsWith(name, ".")) {
+                            let full = pathJoin(dir, name);
+                            if (isDir(full)) {
+                                let nextPfx = if (modPrefix == "") name else modPrefix + "." + name;
+                                collectVerifyModKeysRec(full, nextPfx, outRev)
+                            } else if (fileExists(full) && strEndsWith(name, ".gsa")) {
+                                let stem = pathStem(name);
+                                let modKey =
+                                    if (stem == "mod") modPrefix
+                                    else if (modPrefix == "") stem
+                                    else modPrefix + "." + stem;
+                                if (modKey != "") {
+                                    cellSet(outRev, Cons(modKey, cellGet(outRev)))
+                                } else ()
+                            } else ()
+                        } else ();
+                        cellSet(cur, r)
+                    },
+                    Nil -> (),
+                }
+            }
+        },
+    }
+
+def discoverPkgModKeys(rootSpec: PkgSpec): List String = {
+    let modsRev: Cell (List String) = cellNew(Nil);
+    let cr = cellNew(rootSpec.srcRoots);
+    while (match cellGet(cr) { Nil -> false, _ -> true }) {
+        match cellGet(cr) {
+            Cons(sr, rr) -> {
+                if (isDir(sr)) collectVerifyModKeysRec(sr, "", modsRev) else ();
+                cellSet(cr, rr)
+            },
+            Nil -> (),
+        }
+    };
+    sortUniqueStrings(cellGet(modsRev))
+}
+
 def runCheckSubcmd(opts: CliOpts): Result Int String = {
     let (entryLabel, res) = match opts.optInput {
         Some(inputFile) -> {
@@ -1214,12 +1290,19 @@ def runCheckSubcmd(opts: CliOpts): Result Int String = {
             None -> ("<project>", Err("no geisha.toml found and no .gsa file specified (usage: geisha check [file.gsa] [--json])")),
             Some(projDir) -> match resolveProjectGraph(projDir, false, None, true) {
                 Err(e) -> (projDir, Err(e)),
-                Ok((rootMf, rootSpec, resolvedPkgs)) -> match resolveDefaultEntryFile(projDir, rootMf) {
-                    Err(e) -> (projDir, Err(e)),
-                    Ok(entryFile) -> {
-                        let extSpecs = toLoaderPkgSpecs(resolvedPkgs);
-                        (entryFile, checkProgramFrontEnd(entryFile, true, rootSpec, extSpecs, opts.optLibPaths))
-                    },
+                Ok((rootMf, rootSpec, resolvedPkgs)) -> {
+                    let extSpecs = toLoaderPkgSpecs(resolvedPkgs);
+                    match resolveDefaultEntryFile(projDir, rootMf) {
+                        Ok(entryFile) -> (entryFile, checkProgramFrontEnd(entryFile, true, rootSpec, extSpecs, opts.optLibPaths)),
+                        Err(entryErr) -> match discoverPkgModKeys(rootSpec) {
+                            Nil -> (projDir, Err(entryErr)),
+                            sortedMods -> {
+                                let srcDirLabel = pathJoin(projDir, rootMf.mfSrcDir);
+                                let scopeDir = if (isDir(srcDirLabel)) srcDirLabel else projDir;
+                                (scopeDir, checkMultiModulePkg(sortedMods, rootSpec, extSpecs, opts.optLibPaths))
+                            },
+                        },
+                    }
                 },
             },
         },
@@ -1275,38 +1358,6 @@ def loadAndVerifyProgram(
     verifyCoreProgram(coreProg, entryFile, scopeDir, opts.optJson, opts.optSolver, opts.optTimeoutMs, !opts.optNoImplicit, opts.optVerifyFns, opts.optVerifyAll)
 }
 
-def collectVerifyModKeysRec(dir: String, modPrefix: String, outRev: Cell (List String)): Void =
-    match readDir(dir) {
-        Err(_) -> (),
-        Ok(entries) -> {
-            let cur = cellNew(entries);
-            while (match cellGet(cur) { Nil -> false, _ -> true }) {
-                match cellGet(cur) {
-                    Cons(name, r) -> {
-                        if (name != "." && name != ".." && !strStartsWith(name, ".")) {
-                            let full = pathJoin(dir, name);
-                            if (isDir(full)) {
-                                let nextPfx = if (modPrefix == "") name else modPrefix + "." + name;
-                                collectVerifyModKeysRec(full, nextPfx, outRev)
-                            } else if (fileExists(full) && strEndsWith(name, ".gsa")) {
-                                let stem = pathStem(name);
-                                let modKey =
-                                    if (stem == "mod") modPrefix
-                                    else if (modPrefix == "") stem
-                                    else modPrefix + "." + stem;
-                                if (modKey != "") {
-                                    cellSet(outRev, Cons(modKey, cellGet(outRev)))
-                                } else ()
-                            } else ()
-                        } else ();
-                        cellSet(cur, r)
-                    },
-                    Nil -> (),
-                }
-            }
-        },
-    }
-
 def loadAndVerifyMultiModulePkg(
     projDir: String,
     srcDirLabel: String,
@@ -1316,20 +1367,7 @@ def loadAndVerifyMultiModulePkg(
     libPaths: List String,
     opts: CliOpts
 ): Result Int String = {
-    let b = bufNew();
-    let cm = cellNew(modKeys);
-    while (match cellGet(cm) { Nil -> false, _ -> true }) {
-        match cellGet(cm) {
-            Cons(mk, r) -> {
-                bufPushStr(b, "use ");
-                bufPushStr(b, mk);
-                bufPushStr(b, ".{}\n");
-                cellSet(cm, r)
-            },
-            Nil -> (),
-        }
-    };
-    let synthSrc = bufToString(b);
+    let synthSrc = buildMultiModPkgUseSrc(modKeys);
     let rawDefs = loadSingleSourceProgramWithPkgsNamed("<verify-pkg>", synthSrc, rootSpec, extSpecs, libPaths)?;
     let inf = inferProgram(rawDefs)?;
     let coreProg = lowerToCoreMode(inf, "keep")?;
@@ -1360,18 +1398,7 @@ def runVerifySubcmd(opts: CliOpts): Result Int String =
                 match resolveDefaultEntryFile(projDir, rootMf) {
                     Ok(entryFile) -> loadAndVerifyProgram(entryFile, projDir, true, rootSpec, extSpecs, opts.optLibPaths, opts),
                     Err(entryErr) -> {
-                        let modsRev: Cell (List String) = cellNew(Nil);
-                        let cr = cellNew(rootSpec.srcRoots);
-                        while (match cellGet(cr) { Nil -> false, _ -> true }) {
-                            match cellGet(cr) {
-                                Cons(sr, rr) -> {
-                                    if (isDir(sr)) collectVerifyModKeysRec(sr, "", modsRev) else ();
-                                    cellSet(cr, rr)
-                                },
-                                Nil -> (),
-                            }
-                        };
-                        let sortedMods = sortUniqueStrings(cellGet(modsRev));
+                        let sortedMods = discoverPkgModKeys(rootSpec);
                         match sortedMods {
                             Nil -> Err(entryErr),
                             _ -> {
