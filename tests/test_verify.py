@@ -3026,7 +3026,105 @@ def main() -> int:
                 if row["functionName"] == "$f_belowEight"
             ]
             assert cov_counts == [8], f"E13 expected $f_belowEight V8 call count [8], got {cov_counts}"
-        print("PASS [e9_astra_round1_to_round5_regressions]")
+
+        # 12.4 Round 6 regressions:
+        #   - `guarded_endpoint`: hoisted leading `nonnegative(n)` before `i > n && i <= successor(n)` at `n = INT_MAX`
+        #   - `front_calls`: `0 <= i && i / 2 < 4 && observed(i) && below(i, 2)` executes `observed` all 8 times!
+        #   - Opaque filter before `observed(i) && below(i, 2)` without a covering upper bound rejects narrowing!
+        #   - `Float` `NaN == NaN` MUST NOT be treated as a reflexive tautology!
+        e14_r6 = tmp / "e14_round6.gsa"
+        e14_r6.write_text(
+            "def nonnegative(n: Int): Bool\n"
+            "    requires n >= 0\n"
+            "= n >= 0\n"
+            "def successor(n: Int): Int\n"
+            "    requires n < 2147483647\n"
+            "= n + 1\n"
+            "verified def checkNextGuarded(n: Int): Void\n"
+            "    requires n >= 0\n"
+            "    ensures forall (i: Int) -> (nonnegative(n) && i > n && i <= successor(n)) ==> i > n\n"
+            "= ()\n"
+            "\n"
+            "def observed(i: Int): Bool\n"
+            "    requires i >= 0\n"
+            "= true\n"
+            "def belowR6(i: Int, cap: Int): Bool\n"
+            "    ensures r -> r == (i < cap)\n"
+            "= i < cap\n"
+            "verified def visitFront(): Void\n"
+            "    ensures forall (i: Int) -> (0 <= i && i / 2 < 4 && observed(i) && belowR6(i, 2)) ==> i < 2\n"
+            "= ()\n"
+            "\n"
+            "def main(): Void = {\n"
+            "    checkNextGuarded(4);\n"
+            "    checkNextGuarded(2147483647);\n"
+            "    visitFront();\n"
+            "    printLn(\"ok\")\n"
+            "}\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        r_e14_v = run([geisha, "verify", "--json", "--solver", z3_bin, str(e14_r6)])
+        assert r_e14_v.returncode == 0 and json.loads(r_e14_v.stdout)["ok"] is True
+        e14_bin = tmp / ("e14_r6.exe" if sys.platform == "win32" else "e14_r6")
+        assert run([geisha, "--contracts=check", "--runtime", runtime, "-o", str(e14_bin), str(e14_r6)]).returncode == 0
+        r_e14_n = run([str(e14_bin)])
+        assert r_e14_n.returncode == 0 and r_e14_n.stdout.strip() == "ok"
+        if shutil.which("node"):
+            e14_js = tmp / "e14_r6.mjs"
+            assert run([geisha, "--contracts=check", "--target", "js", "-o", str(e14_js), str(e14_r6)]).returncode == 0
+            cov6_dir = tmp / "e14_cov"
+            cov6_dir.mkdir(exist_ok=True)
+            r_e14_jr = subprocess.run(
+                ["node", str(e14_js)],
+                env={**os.environ, "NODE_V8_COVERAGE": str(cov6_dir.resolve())},
+                capture_output=True,
+                text=True,
+            )
+            assert r_e14_jr.returncode == 0 and r_e14_jr.stdout.strip() == "ok"
+            cov6_f = max(cov6_dir.glob("*.json"), key=lambda p: p.stat().st_mtime_ns)
+            obs_counts = [
+                row["ranges"][0]["count"]
+                for script in json.loads(cov6_f.read_text(encoding="utf-8"))["result"]
+                if script["url"] == e14_js.resolve().as_uri()
+                for row in script["functions"]
+                if row["functionName"] == "$f_observed"
+            ]
+            assert obs_counts == [8], f"E14 expected $f_observed V8 call count [8], got {obs_counts}"
+
+        e14_opaque = tmp / "e14_opaque_prior.gsa"
+        e14_opaque.write_text(
+            "def observed(i: Int): Bool\n"
+            "    requires i >= 0\n"
+            "= true\n"
+            "def below(i: Int, cap: Int): Bool\n"
+            "    ensures r -> r == (i < cap)\n"
+            "= i < cap\n"
+            "def badVisit(): Void\n"
+            "    ensures forall (i: Int) -> (0 <= i && bitPopCount(i) == 3 && observed(i) && below(i, 2)) ==> i < 2\n"
+            "= ()\n"
+            "def main(): Void = badVisit()\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        r_e14_op = run([geisha, "--contracts=check", "--runtime", runtime, "-o", str(tmp / "e14_op"), str(e14_opaque)])
+        assert r_e14_op.returncode != 0 and "cannot safely hoist" in (r_e14_op.stdout + r_e14_op.stderr)
+
+        e14_nan = tmp / "e14_float_nan_taut.gsa"
+        e14_nan.write_text(
+            "def badFloatBelow(i: Int, cap: Int, x: Float): Bool\n"
+            "    ensures r -> x == x\n"
+            "= i < cap\n"
+            "def badCaller(x: Float): Void\n"
+            "    ensures forall (i: Int) -> (0 <= i && badFloatBelow(i, 2, x)) ==> i < 2\n"
+            "= ()\n"
+            "def main(): Void = badCaller(0.0 / 0.0)\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        r_e14_nan = run([geisha, "--contracts=check", "--runtime", runtime, "-o", str(tmp / "e14_nan"), str(e14_nan)])
+        assert r_e14_nan.returncode != 0 and "cannot safely hoist" in (r_e14_nan.stdout + r_e14_nan.stderr)
+        print("PASS [e9_astra_round1_to_round6_regressions]")
 
     # ------------------------------------------------------------------
     # D2: Compiler self-check with `--contracts=check` (`geisha_checked`)
