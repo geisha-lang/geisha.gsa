@@ -3340,7 +3340,61 @@ def main() -> int:
         )
         r_e17_hr = run([geisha, "--contracts=check", "--runtime", runtime, "-o", str(tmp / "e17_hr"), str(e17_helper_reject)])
         assert r_e17_hr.returncode != 0 and "cannot safely hoist" in (r_e17_hr.stdout + r_e17_hr.stderr)
-        print("PASS [e9_astra_round1_to_round9_regressions]")
+
+        # 12.8 Round 10 regression: pure filter predicate `even(i)` with tautological `ensures` and no
+        # pending `requires`/`decreases` MUST allow subsequent explicit bounds (`i < 4`) to bound the loop,
+        # while an outer wrapper carrying `requires n >= 0` onto `even(i)` without covering prefix bounds
+        # MUST still be rejected at compile time!
+        e18_r10 = tmp / "e18_round10.gsa"
+        e18_r10.write_text(
+            "def even(i: Int): Bool\n"
+            "    ensures r -> r == ((i & 1) == 0)\n"
+            "= (i & 1) == 0\n"
+            "def maskOk(i: Int, mask: Int): Bool\n"
+            "    ensures r -> r == ((i & mask) > 0)\n"
+            "= (i & mask) > 0\n"
+            "def positive(n: Int): Int\n"
+            "    requires n > 0\n"
+            "= n\n"
+            "verified def hasTwo(): Void\n"
+            "    ensures exists (i: Int) -> 0 <= i && even(i) && i < 4 && i == 2\n"
+            "= ()\n"
+            "verified def checkHelperMask(mask: Int): Void\n"
+            "    requires mask >= 0\n"
+            "    ensures forall (i: Int) -> (0 <= i && maskOk(i, mask) && positive(mask) > 0 && i < 4) ==> i < 4\n"
+            "= ()\n"
+            "def main(): Void = { hasTwo(); checkHelperMask(1); checkHelperMask(0); printLn(\"ok\") }\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        assert run([geisha, "verify", "--json", "--solver", z3_bin, str(e18_r10)]).returncode == 0
+        e18_bin = tmp / ("e18_r10.exe" if sys.platform == "win32" else "e18_r10")
+        assert run([geisha, "--contracts=check", "--runtime", runtime, "-o", str(e18_bin), str(e18_r10)]).returncode == 0
+        assert run([str(e18_bin)]).returncode == 0
+        if shutil.which("node"):
+            e18_js = tmp / "e18_r10.mjs"
+            assert run([geisha, "--contracts=check", "--target", "js", "-o", str(e18_js), str(e18_r10)]).returncode == 0
+            assert run(["node", str(e18_js)]).returncode == 0
+
+        e18_inh_reject = tmp / "e18_inherited_pre_reject.gsa"
+        e18_inh_reject.write_text(
+            "def even(i: Int): Bool\n"
+            "    ensures r -> r == ((i & 1) == 0)\n"
+            "= (i & 1) == 0\n"
+            "def guardedEven(i: Int, n: Int): Bool\n"
+            "    requires n >= 0\n"
+            "    ensures r -> r == even(i)\n"
+            "= even(i)\n"
+            "def badInh(n: Int): Void\n"
+            "    ensures exists (i: Int) -> 0 <= i && guardedEven(i, n) && i < 4 && i == 2\n"
+            "= ()\n"
+            "def main(): Void = badInh(-1)\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        r_e18_ir = run([geisha, "--contracts=check", "--runtime", runtime, "-o", str(tmp / "e18_ir"), str(e18_inh_reject)])
+        assert r_e18_ir.returncode != 0 and "cannot safely hoist" in (r_e18_ir.stdout + r_e18_ir.stderr)
+        print("PASS [e9_astra_round1_to_round10_regressions]")
 
     # ------------------------------------------------------------------
     # D2: Compiler self-check with `--contracts=check` (`geisha_checked`)
