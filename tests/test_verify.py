@@ -3396,6 +3396,129 @@ def main() -> int:
         assert r_e18_ir.returncode != 0 and "cannot safely hoist" in (r_e18_ir.stdout + r_e18_ir.stderr)
         print("PASS [e9_astra_round1_to_round10_regressions]")
 
+        # ------------------------------------------------------------------
+        # E19: Verifier aliasing precision + HKT/SIMD seeding + multi-module pkg + stdlib verified
+        # ------------------------------------------------------------------
+        e19_alias_pos = tmp / "e19_alias_pos.gsa"
+        e19_alias_pos.write_text(
+            "use std.list.listMap\n"
+            "use std.buf.{StringBuf, bufPushByte}\n"
+            "use std.vec.{Vec, vecLen}\n"
+            "\n"
+            "verified def mapInc(xs: List Int): List Int = listMap(xs, (x: Int) -> x + 1)\n"
+            "\n"
+            "verified def pushTwice(b: StringBuf, ch: Int): Void = {\n"
+            "    bufPushByte(b, ch);\n"
+            "    bufPushByte(b, ch)\n"
+            "}\n"
+            "\n"
+            "verified def checkVecLenNonNeg(v: Vec Int): Int\n"
+            "    ensures r -> r >= 0\n"
+            "= {\n"
+            "    let n = vecLen(v);\n"
+            "    if (n < 0) 0 else n\n"
+            "}\n"
+            "\n"
+            "verified def vecCallWithEns(v: Vec Int): Bool = checkVecLenNonNeg(v) >= 0\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        r_e19_ap = run([geisha, "verify", "--json", "--solver", z3_bin, str(e19_alias_pos)])
+        assert r_e19_ap.returncode == 0, f"E19 positive aliasing check failed:\n{r_e19_ap.stdout}\n{r_e19_ap.stderr}"
+        j_e19_ap = json.loads(r_e19_ap.stdout)
+        assert j_e19_ap["ok"] is True and j_e19_ap["failed"] == 0 and j_e19_ap["unknown"] == 0, f"E19 unexpected summary: {j_e19_ap}"
+
+        # Soundness: homologous two-Cell container passed to callee whose ensures reads heap MUST reject with aliasing,
+        # AND two distinct unknown Cell parameters passed to callee with ensures MUST reject with aliasing.
+        e19_alias_neg1 = tmp / "e19_alias_neg1.gsa"
+        e19_alias_neg1.write_text(
+            "data PairCell { MkPairCell(Cell Int, Cell Int) }\n"
+            "def mutateDistinct(p: PairCell): Void\n"
+            "    ensures match p { MkPairCell(a, b) -> cellGet(a) == 1 && cellGet(b) == 2 }\n"
+            "= match p { MkPairCell(a, b) -> { cellSet(a, 1); cellSet(b, 2) } }\n"
+            "verified def caller(p: PairCell): Void = mutateDistinct(p)\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        r_e19_an1 = run([geisha, "verify", "--json", "--solver", z3_bin, str(e19_alias_neg1)])
+        assert r_e19_an1.returncode == 1 and "aliasing" in r_e19_an1.stdout, (
+            f"E19 intra-param homologous Cell aliasing soundness check must fail:\n{r_e19_an1.stdout}\n{r_e19_an1.stderr}"
+        )
+
+        e19_alias_neg2 = tmp / "e19_alias_neg2.gsa"
+        e19_alias_neg2.write_text(
+            "data BoxCell { MkBoxCell(Cell Int) }\n"
+            "def setTwo(x: BoxCell, y: BoxCell): Void\n"
+            "    ensures match (x, y) { (MkBoxCell(a), MkBoxCell(b)) -> cellGet(a) == 1 && cellGet(b) == 2 }\n"
+            "= match (x, y) { (MkBoxCell(a), MkBoxCell(b)) -> { cellSet(a, 1); cellSet(b, 2) } }\n"
+            "verified def caller(x: BoxCell, y: BoxCell): Void = setTwo(x, y)\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        r_e19_an2 = run([geisha, "verify", "--json", "--solver", z3_bin, str(e19_alias_neg2)])
+        assert r_e19_an2.returncode == 1 and "aliasing" in r_e19_an2.stdout, (
+            f"E19 cross-param unknown Cell container aliasing soundness check must fail:\n{r_e19_an2.stdout}\n{r_e19_an2.stderr}"
+        )
+
+        # Task A.2: HKT (* -> *, e.g. Functor) & SIMD concept generic seeding
+        e19_seed = tmp / "e19_poly_seed.gsa"
+        e19_seed.write_text(
+            "use std.control.{Functor, fmap}\n"
+            "use std.simd.{SimdLane, lanes}\n"
+            "\n"
+            "verified def mapBump(fa: f Int): f Int = fmap((x: Int) -> x + 1, fa)\n"
+            "simdLaneCnt: forall n e. (SimdLane n e) => Simd n e -> Int\n"
+            "verified def simdLaneCnt(v) = lanes(v)\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        r_e19_seed = run([geisha, "verify", "--json", "--solver", z3_bin, str(e19_seed)])
+        assert r_e19_seed.returncode == 0, f"E19 HKT/SIMD generic seeding failed:\n{r_e19_seed.stdout}\n{r_e19_seed.stderr}"
+        j_e19_seed = json.loads(r_e19_seed.stdout)
+        assert j_e19_seed["ok"] is True and j_e19_seed["failed"] == 0 and j_e19_seed["unknown"] == 0, (
+            f"E19 expected ok with 0 unknown on HKT/SIMD seeding: {j_e19_seed}"
+        )
+
+        # Task A.3: Multi-module pure library package auto-discovery under `geisha verify`
+        e19_pkg = tmp / "e19_lib_pkg"
+        (e19_pkg / "src" / "sub").mkdir(parents=True)
+        (e19_pkg / "geisha.toml").write_text('name = "e19_lib_pkg"\nversion = "0.1.0"\n', encoding="utf-8")
+        (e19_pkg / "src" / "alpha.gsa").write_text(
+            "pub verified def safeInc(x: Int): Int = if (x < 2147483647) x + 1 else x\n"
+            "pub def badDiv(d: Int): Int = 10 / d\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        (e19_pkg / "src" / "sub" / "beta.gsa").write_text(
+            "use e19_lib_pkg.alpha.safeInc\n"
+            "pub verified def doubleInc(x: Int): Int = safeInc(safeInc(x))\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        r_e19_pkg = subprocess.run([geisha_abs, "verify", "--json", "--solver", z3_bin], cwd=e19_pkg, capture_output=True, text=True)
+        assert r_e19_pkg.returncode == 0, f"E19 multi-module pkg verify failed:\n{r_e19_pkg.stdout}\n{r_e19_pkg.stderr}"
+        j_e19_pkg = json.loads(r_e19_pkg.stdout)
+        assert j_e19_pkg["ok"] is True and j_e19_pkg["functions"] >= 2, f"E19 unexpected pkg verify JSON: {j_e19_pkg}"
+        r_e19_pkg_fn = subprocess.run([geisha_abs, "verify", "--all", "--fn", "badDiv", "--json", "--solver", z3_bin], cwd=e19_pkg, capture_output=True, text=True)
+        assert r_e19_pkg_fn.returncode == 1 and "div_by_zero" in r_e19_pkg_fn.stdout, (
+            f"E19 pkg `--all --fn badDiv` must detect div_by_zero:\n{r_e19_pkg_fn.stdout}\n{r_e19_pkg_fn.stderr}"
+        )
+
+        # Task B: All 30 stdlib/{std,sys}/*.gsa modules verify with ok=True, failed=0, unknown=0
+        stdlib_files = sorted(
+            list((repo_root / "stdlib" / "std").glob("*.gsa"))
+            + list((repo_root / "stdlib" / "sys").glob("*.gsa"))
+        )
+        assert len(stdlib_files) == 30, f"Expected 30 stdlib modules, got {len(stdlib_files)}"
+        for sf in stdlib_files:
+            r_sf = run([geisha, "verify", "--json", "--solver", z3_bin, str(sf)])
+            assert r_sf.returncode == 0, f"stdlib verify failed for {sf.name}:\n{r_sf.stdout}\n{r_sf.stderr}"
+            j_sf = json.loads(r_sf.stdout)
+            assert j_sf["ok"] is True and j_sf["failed"] == 0 and j_sf["unknown"] == 0, (
+                f"stdlib module {sf.name} not clean under geisha verify: {j_sf}"
+            )
+        print("PASS [e19_verifier_precision_multimod_and_stdlib30]")
+
     # ------------------------------------------------------------------
     # D2: Compiler self-check with `--contracts=check` (`geisha_checked`)
     # (Runs on all platforms, independent of Z3)

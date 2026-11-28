@@ -131,6 +131,7 @@ data VerifyCtx {
         vcAdtReg: StrMap AdtInfo,
         vcCallGraph: StrMap (List String),
         vcAmbientMutFns: StrMap Bool,
+        vcAliasRiskCallees: StrMap Bool,
         vcProvedFns: Option (StrMap Bool),
         vcTermProvedFns: StrMap Bool,
         vcUnfoldStack: List String,
@@ -206,7 +207,7 @@ def ctxWithOldState(ctx: VerifyCtx, oldOpt: Option SymState): VerifyCtx = MkVeri
     vcCtorTags: ctx.vcCtorTags, vcCtorAdt: ctx.vcCtorAdt,
     vcCtorFieldTypes: ctx.vcCtorFieldTypes, vcAdtVariantCount: ctx.vcAdtVariantCount,
     vcAdtTypeParams: ctx.vcAdtTypeParams, vcAdtReg: ctx.vcAdtReg,
-    vcCallGraph: ctx.vcCallGraph, vcAmbientMutFns: ctx.vcAmbientMutFns,
+    vcCallGraph: ctx.vcCallGraph, vcAmbientMutFns: ctx.vcAmbientMutFns, vcAliasRiskCallees: ctx.vcAliasRiskCallees,
     vcProvedFns: ctx.vcProvedFns, vcTermProvedFns: ctx.vcTermProvedFns, vcUnfoldStack: ctx.vcUnfoldStack,
     vcOldState: oldOpt, vcInQuantifier: ctx.vcInQuantifier,
     vcCurFn: ctx.vcCurFn, vcCurDecExpr: ctx.vcCurDecExpr, vcCurDecVal: ctx.vcCurDecVal,
@@ -220,7 +221,7 @@ def ctxPushUnfold(ctx: VerifyCtx, fnNm: String): VerifyCtx = MkVerifyCtx {
     vcCtorTags: ctx.vcCtorTags, vcCtorAdt: ctx.vcCtorAdt,
     vcCtorFieldTypes: ctx.vcCtorFieldTypes, vcAdtVariantCount: ctx.vcAdtVariantCount,
     vcAdtTypeParams: ctx.vcAdtTypeParams, vcAdtReg: ctx.vcAdtReg,
-    vcCallGraph: ctx.vcCallGraph, vcAmbientMutFns: ctx.vcAmbientMutFns,
+    vcCallGraph: ctx.vcCallGraph, vcAmbientMutFns: ctx.vcAmbientMutFns, vcAliasRiskCallees: ctx.vcAliasRiskCallees,
     vcProvedFns: ctx.vcProvedFns, vcTermProvedFns: ctx.vcTermProvedFns, vcUnfoldStack: Cons(fnNm, ctx.vcUnfoldStack),
     vcOldState: None, vcInQuantifier: ctx.vcInQuantifier,
     vcCurFn: ctx.vcCurFn, vcCurDecExpr: ctx.vcCurDecExpr, vcCurDecVal: ctx.vcCurDecVal,
@@ -234,7 +235,7 @@ def ctxEnterQuantifier(ctx: VerifyCtx): VerifyCtx = MkVerifyCtx {
     vcCtorTags: ctx.vcCtorTags, vcCtorAdt: ctx.vcCtorAdt,
     vcCtorFieldTypes: ctx.vcCtorFieldTypes, vcAdtVariantCount: ctx.vcAdtVariantCount,
     vcAdtTypeParams: ctx.vcAdtTypeParams, vcAdtReg: ctx.vcAdtReg,
-    vcCallGraph: ctx.vcCallGraph, vcAmbientMutFns: ctx.vcAmbientMutFns,
+    vcCallGraph: ctx.vcCallGraph, vcAmbientMutFns: ctx.vcAmbientMutFns, vcAliasRiskCallees: ctx.vcAliasRiskCallees,
     vcProvedFns: ctx.vcProvedFns, vcTermProvedFns: ctx.vcTermProvedFns, vcUnfoldStack: ctx.vcUnfoldStack,
     vcOldState: ctx.vcOldState, vcInQuantifier: true,
     vcCurFn: ctx.vcCurFn, vcCurDecExpr: ctx.vcCurDecExpr, vcCurDecVal: ctx.vcCurDecVal,
@@ -2929,7 +2930,7 @@ def typeContainsMutableRec(ctx: VerifyCtx, ty: Type, visited: List String): Bool
     if (isCellType(ty) || isMutArrayType(ty)) {
         true
     } else match ty {
-        TyArr(_, _, _) -> true,
+        TyArr(_, _, _) -> false,
         TyTuple(ts) -> {
             let found = cellNew(false);
             let cur = cellNew(ts);
@@ -3041,6 +3042,105 @@ def collectMutLocsFromSym(
             },
         },
     }
+
+def capSlotCount(n: Int): Int = if (n > 2) 2 else n
+
+def addSlotCount(xs: List (String, Int), key: String, addCnt: Int): List (String, Int) = match xs {
+    Nil -> [(key, capSlotCount(addCnt))],
+    Cons((k, v), r) ->
+        if (k == key) Cons((k, capSlotCount(v + addCnt)), r)
+        else Cons((k, v), addSlotCount(r, key, addCnt)),
+}
+
+def maxSlotCount(xs: List (String, Int), key: String, cnt: Int): List (String, Int) = match xs {
+    Nil -> [(key, capSlotCount(cnt))],
+    Cons((k, v), r) ->
+        if (k == key) Cons((k, if (v > cnt) v else capSlotCount(cnt)), r)
+        else Cons((k, v), maxSlotCount(r, key, cnt)),
+}
+
+def mergeSlotCountsSum(acc: List (String, Int), more: List (String, Int)): List (String, Int) = match more {
+    Nil -> acc,
+    Cons((k, c), r) -> mergeSlotCountsSum(addSlotCount(acc, k, c), r),
+}
+
+def mergeSlotCountsMax(acc: List (String, Int), more: List (String, Int)): List (String, Int) = match more {
+    Nil -> acc,
+    Cons((k, c), r) -> mergeSlotCountsMax(maxSlotCount(acc, k, c), r),
+}
+
+def upgradeSlotCountsToMulti(xs: List (String, Int)): List (String, Int) = match xs {
+    Nil -> Nil,
+    Cons((k, _), r) ->
+        if (k == "__rec") upgradeSlotCountsToMulti(r)
+        else Cons((k, 2), upgradeSlotCountsToMulti(r)),
+}
+
+def hasSlotKey(xs: List (String, Int), key: String): Bool = match xs {
+    Nil -> false,
+    Cons((k, _), r) -> if (k == key) true else hasSlotKey(r, key),
+}
+
+def collectMutSlotCountsList(ctx: VerifyCtx, tys: List Type, visited: List String): List (String, Int) = match tys {
+    Nil -> Nil,
+    Cons(t, r) -> mergeSlotCountsSum(collectMutSlotCounts(ctx, t, visited), collectMutSlotCountsList(ctx, r, visited)),
+}
+
+def collectMutSlotCounts(ctx: VerifyCtx, ty: Type, visited: List String): List (String, Int) =
+    if (isCellType(ty)) {
+        let eTy = elemTypeOf(ty);
+        let key = "Cell:" + typeKeyForModeled(eTy);
+        let sub = if (typeContainsMutableRec(ctx, eTy, Nil) || isArrayType(eTy)) collectMutSlotCounts(ctx, eTy, visited) else Nil;
+        addSlotCount(sub, key, 1)
+    } else if (isMutArrayType(ty)) {
+        let eTy = elemTypeOf(ty);
+        let key = "MutArr:" + typeKeyForModeled(eTy);
+        let sub = if (typeContainsMutableRec(ctx, eTy, Nil) || isArrayType(eTy)) collectMutSlotCounts(ctx, eTy, visited) else Nil;
+        addSlotCount(sub, key, 1)
+    } else match ty {
+        TyArr(_, _, _) -> Nil,
+        TyTuple(ts) -> collectMutSlotCountsList(ctx, ts, visited),
+        _ -> {
+            let (headOpt, targs) = adtHeadNameAndArgs(ty);
+            let targsSlots = collectMutSlotCountsList(ctx, targs, visited);
+            match headOpt {
+                Some(adtName) ->
+                    if (listHasStr(visited, adtName)) {
+                        if (typeContainsMutableRec(ctx, ty, Nil)) addSlotCount(targsSlots, "__rec", 2)
+                        else targsSlots
+                    } else match strMapGet(ctx.vcAdtReg, adtName) {
+                        Some(info) -> {
+                            let nextVis = Cons(adtName, visited);
+                            let acc = cellNew(targsSlots);
+                            let hasRec = cellNew(false);
+                            let cv = cellNew(info.variants);
+                            while (match cellGet(cv) { Nil -> false, _ -> true }) {
+                                match cellGet(cv) {
+                                    Cons(v, rv) -> {
+                                        let ftys = instantiateCtorFieldTypes(ctx, v.vname, ty);
+                                        let vs = collectMutSlotCountsList(ctx, ftys, nextVis);
+                                        if (hasSlotKey(vs, "__rec")) cellSet(hasRec, true) else ();
+                                        cellSet(acc, mergeSlotCountsMax(cellGet(acc), vs));
+                                        cellSet(cv, rv)
+                                    },
+                                    Nil -> (),
+                                }
+                            };
+                            if (cellGet(hasRec)) upgradeSlotCountsToMulti(cellGet(acc)) else cellGet(acc)
+                        },
+                        None -> targsSlots,
+                    },
+                None -> targsSlots,
+            }
+        },
+    }
+
+def ensuresReadsMutableHeap(specs: StrMap FnSpec, externs: StrMap ExternDef, ensList: List EnsClause): Bool = match ensList {
+    Nil -> false,
+    Cons(ec, r) ->
+        if (termReadsHeapContainer(specs, externs, ec.ecExpr, Nil)) true
+        else ensuresReadsMutableHeap(specs, externs, r),
+}
 
 def isSideEffectFreeVerifyList(specs: StrMap FnSpec, externs: StrMap ExternDef, ts: List TaggedTerm, visited: List String): Bool = match ts {
     Nil -> true,
@@ -4048,7 +4148,9 @@ def evalUserOrUnknownCallDir(
                 let calleeVars: Cell (List (String, String)) = cellNew(Nil);
                 let seenMutLocs: Cell (List String) = cellNew(Nil);
                 let seenImmLocs: Cell (List String) = cellNew(Nil);
-                let hasMutAlias = cellNew(false);
+                let knownMutAlias = cellNew(false);
+                let paramSlotPresence: Cell (List (String, Int)) = cellNew(Nil);
+                let unknownSlots: Cell (List (String, Int)) = cellNew(Nil);
                 let cp = cellNew(callee.fsParams);
                 let ca = cellNew(argVals);
                 let caTerms = cellNew(args);
@@ -4059,6 +4161,18 @@ def evalUserOrUnknownCallDir(
                             let isMutParam = isCellType(pty) || isMutArrayType(pty);
                             let isImmArrParam = isArrayType(pty) && !isMutArrayType(pty);
                             let hasNestedMut = !isMutParam && typeContainsMutableRec(ctx, pty, Nil);
+                            let paramHasUnknownMut = cellNew(false);
+                            let pSlots = collectMutSlotCounts(ctx, pty, Nil);
+                            let cps = cellNew(pSlots);
+                            while (match cellGet(cps) { Nil -> false, _ -> true }) {
+                                match cellGet(cps) {
+                                    Cons((sk, _), rps) -> {
+                                        cellSet(paramSlotPresence, addSlotCount(cellGet(paramSlotPresence), sk, 1));
+                                        cellSet(cps, rps)
+                                    },
+                                    Nil -> (),
+                                }
+                            };
                             match avOpt {
                                 Some(asmt) -> {
                                     cellSet(calleeVars, assocSet(cellGet(calleeVars), pvd.vname, asmt));
@@ -4068,10 +4182,10 @@ def evalUserOrUnknownCallDir(
                                             else match assocGet(st1.stArrMems, asmt) { Some(_) -> true, None -> false };
                                         if (!knownLoc) {
                                             cellSet(unknownMutContainer, true);
-                                            cellSet(hasMutAlias, true)
+                                            cellSet(paramHasUnknownMut, true)
                                         } else {
                                             if (listHasStr(cellGet(seenMutLocs), asmt) || listHasStr(cellGet(seenImmLocs), asmt)) {
-                                                cellSet(hasMutAlias, true)
+                                                cellSet(knownMutAlias, true)
                                             } else {
                                                 cellSet(seenMutLocs, Cons(asmt, cellGet(seenMutLocs)))
                                             };
@@ -4082,18 +4196,23 @@ def evalUserOrUnknownCallDir(
                                                     match assocGet(st1.stCells, asmt) {
                                                         Some("__unknown_nonscalar") -> {
                                                             cellSet(unknownMutContainer, true);
-                                                            cellSet(hasMutAlias, true)
+                                                            cellSet(paramHasUnknownMut, true)
                                                         },
                                                         Some(innerSym) -> {
                                                             let embCells: Cell (List String) = cellNew(Nil);
                                                             let embArrs: Cell (List String) = cellNew(Nil);
-                                                            collectMutLocsFromSym(st1, innerSym, embCells, embArrs, unknownMutContainer, [asmt]);
+                                                            let subUnk = cellNew(false);
+                                                            collectMutLocsFromSym(st1, innerSym, embCells, embArrs, subUnk, [asmt]);
+                                                            if (cellGet(subUnk)) {
+                                                                cellSet(unknownMutContainer, true);
+                                                                cellSet(paramHasUnknownMut, true)
+                                                            } else ();
                                                             let cec = cellNew(cellGet(embCells));
                                                             while (match cellGet(cec) { Nil -> false, _ -> true }) {
                                                                 match cellGet(cec) {
                                                                     Cons(cloc, r) -> {
                                                                         if (listHasStr(cellGet(seenMutLocs), cloc) || listHasStr(cellGet(seenImmLocs), cloc)) {
-                                                                            cellSet(hasMutAlias, true)
+                                                                            cellSet(knownMutAlias, true)
                                                                         } else {
                                                                             cellSet(seenMutLocs, Cons(cloc, cellGet(seenMutLocs)))
                                                                         };
@@ -4108,7 +4227,7 @@ def evalUserOrUnknownCallDir(
                                                                 match cellGet(cea) {
                                                                     Cons(aloc, r) -> {
                                                                         if (listHasStr(cellGet(seenMutLocs), aloc) || listHasStr(cellGet(seenImmLocs), aloc)) {
-                                                                            cellSet(hasMutAlias, true)
+                                                                            cellSet(knownMutAlias, true)
                                                                         } else {
                                                                             cellSet(seenMutLocs, Cons(aloc, cellGet(seenMutLocs)))
                                                                         };
@@ -4121,7 +4240,7 @@ def evalUserOrUnknownCallDir(
                                                         },
                                                         None -> {
                                                             cellSet(unknownMutContainer, true);
-                                                            cellSet(hasMutAlias, true)
+                                                            cellSet(paramHasUnknownMut, true)
                                                         },
                                                     }
                                                 } else ()
@@ -4129,20 +4248,25 @@ def evalUserOrUnknownCallDir(
                                                 cellSet(passedMutArrLocs, addUnique(cellGet(passedMutArrLocs), asmt));
                                                 if (typeContainsMutableRec(ctx, eTy, Nil) || isArrayType(eTy)) {
                                                     cellSet(unknownMutContainer, true);
-                                                    cellSet(hasMutAlias, true)
+                                                    cellSet(paramHasUnknownMut, true)
                                                 } else ()
                                             }
                                         }
                                     } else if (hasNestedMut) {
                                         let embCells: Cell (List String) = cellNew(Nil);
                                         let embArrs: Cell (List String) = cellNew(Nil);
-                                        collectMutLocsFromSym(st1, asmt, embCells, embArrs, unknownMutContainer, Nil);
+                                        let subUnk = cellNew(false);
+                                        collectMutLocsFromSym(st1, asmt, embCells, embArrs, subUnk, Nil);
+                                        if (cellGet(subUnk)) {
+                                            cellSet(unknownMutContainer, true);
+                                            cellSet(paramHasUnknownMut, true)
+                                        } else ();
                                         let cec = cellNew(cellGet(embCells));
                                         while (match cellGet(cec) { Nil -> false, _ -> true }) {
                                             match cellGet(cec) {
                                                 Cons(cloc, r) -> {
                                                     if (listHasStr(cellGet(seenMutLocs), cloc) || listHasStr(cellGet(seenImmLocs), cloc)) {
-                                                        cellSet(hasMutAlias, true)
+                                                        cellSet(knownMutAlias, true)
                                                     } else {
                                                         cellSet(seenMutLocs, Cons(cloc, cellGet(seenMutLocs)))
                                                     };
@@ -4157,7 +4281,7 @@ def evalUserOrUnknownCallDir(
                                             match cellGet(cea) {
                                                 Cons(aloc, r) -> {
                                                     if (listHasStr(cellGet(seenMutLocs), aloc) || listHasStr(cellGet(seenImmLocs), aloc)) {
-                                                        cellSet(hasMutAlias, true)
+                                                        cellSet(knownMutAlias, true)
                                                     } else {
                                                         cellSet(seenMutLocs, Cons(aloc, cellGet(seenMutLocs)))
                                                     };
@@ -4170,14 +4294,18 @@ def evalUserOrUnknownCallDir(
                                     } else if (isImmArrParam) {
                                         match assocGet(st1.stArrLens, asmt) {
                                             Some(_) -> {
-                                                if (listHasStr(cellGet(seenMutLocs), asmt)) cellSet(hasMutAlias, true)
+                                                if (listHasStr(cellGet(seenMutLocs), asmt)) cellSet(knownMutAlias, true)
                                                 else cellSet(seenImmLocs, Cons(asmt, cellGet(seenImmLocs)));
                                                 if (typeContainsMutableRec(ctx, elemTypeOf(pty), Nil)) {
                                                     cellSet(unknownMutContainer, true);
-                                                    cellSet(hasMutAlias, true)
+                                                    cellSet(paramHasUnknownMut, true)
                                                 } else ()
                                             },
-                                            None -> cellSet(hasMutAlias, true),
+                                            None ->
+                                                if (typeContainsMutableRec(ctx, elemTypeOf(pty), Nil)) {
+                                                    cellSet(unknownMutContainer, true);
+                                                    cellSet(paramHasUnknownMut, true)
+                                                } else (),
                                         }
                                     } else ()
                                 },
@@ -4185,10 +4313,13 @@ def evalUserOrUnknownCallDir(
                                     cellSet(calleeVars, assocSet(cellGet(calleeVars), pvd.vname, "__unmodeled"));
                                     if (isMutParam || hasNestedMut) {
                                         cellSet(unknownMutContainer, true);
-                                        cellSet(hasMutAlias, true)
+                                        cellSet(paramHasUnknownMut, true)
                                     } else ()
                                 },
                             };
+                            if (cellGet(paramHasUnknownMut)) {
+                                cellSet(unknownSlots, mergeSlotCountsMax(cellGet(unknownSlots), pSlots))
+                            } else ();
                             cellSet(cp, rp);
                             cellSet(ca, ra);
                             cellSet(caTerms, rat)
@@ -4196,9 +4327,31 @@ def evalUserOrUnknownCallDir(
                         _ -> (),
                     }
                 };
+                let hasEns = match callee.fsEnsures { Nil -> false, _ -> true };
+                let crossParamUnknownAlias = cellNew(false);
+                let intraParamUnknownAlias = cellNew(false);
                 if (cellGet(unknownMutContainer)) {
-                    cellSet(hasMutAlias, true)
+                    let ensReadsHeap = if (hasEns) ensuresReadsMutableHeap(ctx.vcSpecs, ctx.vcExterns, callee.fsEnsures) else false;
+                    let cu = cellNew(cellGet(unknownSlots));
+                    while (match cellGet(cu) { Nil -> false, _ -> true }) {
+                        match cellGet(cu) {
+                            Cons((sk, uCnt), ru) -> {
+                                let pCnt = match assocGetInt(cellGet(paramSlotPresence), sk) { Some(n) -> n, None -> 0 };
+                                if (pCnt >= 2) cellSet(crossParamUnknownAlias, true) else ();
+                                if (uCnt >= 2 && ensReadsHeap) cellSet(intraParamUnknownAlias, true) else ();
+                                cellSet(cu, ru)
+                            },
+                            Nil -> (),
+                        }
+                    }
                 } else ();
+                if (!hasEns && cellGet(crossParamUnknownAlias)) {
+                    strMapInsert(ctx.vcAliasRiskCallees, nm, true)
+                } else ();
+                let hasMutAlias = cellNew(
+                    cellGet(knownMutAlias)
+                    || (hasEns && (cellGet(crossParamUnknownAlias) || cellGet(intraParamUnknownAlias)))
+                );
                 if (emitObs && cellGet(hasMutAlias)) {
                     recordFailed(
                         ctx, "aliasing", sp,
@@ -5052,6 +5205,7 @@ def verifySingleFn(ctx: VerifyCtx, spec: FnSpec): Void = {
         vcAdtReg: ctx.vcAdtReg,
         vcCallGraph: ctx.vcCallGraph,
         vcAmbientMutFns: ctx.vcAmbientMutFns,
+        vcAliasRiskCallees: ctx.vcAliasRiskCallees,
         vcProvedFns: ctx.vcProvedFns,
         vcTermProvedFns: ctx.vcTermProvedFns,
         vcUnfoldStack: Nil,
@@ -5121,6 +5275,7 @@ def verifySingleFn(ctx: VerifyCtx, spec: FnSpec): Void = {
         vcAdtReg: ctx.vcAdtReg,
         vcCallGraph: ctx.vcCallGraph,
         vcAmbientMutFns: ctx.vcAmbientMutFns,
+        vcAliasRiskCallees: ctx.vcAliasRiskCallees,
         vcProvedFns: ctx.vcProvedFns,
         vcTermProvedFns: ctx.vcTermProvedFns,
         vcUnfoldStack: Nil,
@@ -5486,6 +5641,7 @@ pub def verifyCoreProgram(
                                 vcAdtReg: prog.coreAdtReg,
                                 vcCallGraph: callGraph,
                                 vcAmbientMutFns: ambientMutFns,
+                                vcAliasRiskCallees: strMapNew(),
                                 vcProvedFns: None,
                                 vcTermProvedFns: strMapNew(),
                                 vcUnfoldStack: Nil,
@@ -5567,6 +5723,7 @@ pub def verifyCoreProgram(
         vcAdtReg: prog.coreAdtReg,
         vcCallGraph: callGraph,
         vcAmbientMutFns: ambientMutFns,
+        vcAliasRiskCallees: strMapNew(),
         vcProvedFns: None,
         vcTermProvedFns: termProvedFns,
         vcUnfoldStack: Nil,
@@ -6010,6 +6167,7 @@ pub def computeVerifiedSafeFns(
 
     let (ctorTags, ctorAdt, ctorFtys, adtCounts, adtTps) = buildAdtVerifyMaps(prog.coreAdtNames, prog.coreAdtReg);
     let ambientMutFns = computeAmbientHeapEffectFns(prog, specs, callGraph);
+    let aliasRiskCallees: StrMap Bool = strMapNew();
     let provedMap: StrMap Bool = strMapNew();
     let termProvedCell: Cell (StrMap Bool) = cellNew(strMapNew());
     let solverErr: Cell (Option String) = cellNew(None);
@@ -6077,6 +6235,7 @@ pub def computeVerifiedSafeFns(
             vcAdtReg: prog.coreAdtReg,
             vcCallGraph: callGraph,
             vcAmbientMutFns: ambientMutFns,
+            vcAliasRiskCallees: aliasRiskCallees,
             vcProvedFns: Some(provedMap),
             vcTermProvedFns: cellGet(termProvedCell),
             vcUnfoldStack: Nil,
@@ -6230,6 +6389,7 @@ pub def computeVerifiedSafeFns(
                 vcAdtReg: prog.coreAdtReg,
                 vcCallGraph: callGraph,
                 vcAmbientMutFns: ambientMutFns,
+                vcAliasRiskCallees: aliasRiskCallees,
                 vcProvedFns: None,
                 vcTermProvedFns: strMapNew(),
                 vcUnfoldStack: Nil,
@@ -6301,6 +6461,7 @@ pub def computeVerifiedSafeFns(
                                                 || strMapContains(extCallable, nm)
                                                 || strMapContains(escapedCls, nm)
                                                 || strMapContains(calledFromGlobal, nm)
+                                                || strMapContains(aliasRiskCallees, nm)
                                             );
                                             if (!cellGet(bad)) {
                                                 let cc = cellNew(callers);

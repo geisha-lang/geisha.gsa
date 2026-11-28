@@ -1991,8 +1991,8 @@ if ! printf '%s' "$DOC_LIST" | grep -q "std.option" || ! printf '%s' "$DOC_LIST"
     exit 1
 fi
 DOC_OPT="$("$GEISHA_BIN" doc std.option)"
-if ! printf '%s' "$DOC_OPT" | grep -q "pub def unwrapOr"; then
-    echo "FAIL [geisha_doc_builtin]: expected pub def unwrapOr in std.option" >&2
+if ! printf '%s' "$DOC_OPT" | grep -q "pub verified def unwrapOr"; then
+    echo "FAIL [geisha_doc_builtin]: expected pub verified def unwrapOr in std.option" >&2
     exit 1
 fi
 cat > "$TMP_DIR/t31_doc_sample.gsa" << 'EOF'

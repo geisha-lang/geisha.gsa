@@ -3026,6 +3026,237 @@ def canSatisfyConcreteConstraintCore(ctx: KCtx, c: ConstraintSpec, depth: Int): 
         cellGet(hit)
     }
 
+def assocGetType(xs: List (String, Type), k: String): Option Type = match xs {
+    Nil -> None,
+    Cons((nm, ty), r) -> if (nm == k) Some(ty) else assocGetType(r, k),
+}
+
+def resolveSeedType(sub: List (String, Type), ty: Type): Type = match ty {
+    TyVar(v) -> match assocGetType(sub, v) {
+        Some(t) -> resolveSeedType(sub, t),
+        None -> ty,
+    },
+    TyArr(m, ps, r) -> TyArr(resolveSeedType(sub, m), resolveSeedTypeList(sub, ps), resolveSeedType(sub, r)),
+    TyTuple(ts) -> TyTuple(resolveSeedTypeList(sub, ts)),
+    TyComp(b, a) -> TyComp(resolveSeedType(sub, b), resolveSeedType(sub, a)),
+    _ -> ty,
+}
+
+def resolveSeedTypeList(sub: List (String, Type), ts: List Type): List Type = match ts {
+    Nil -> Nil,
+    Cons(t, r) -> Cons(resolveSeedType(sub, t), resolveSeedTypeList(sub, r)),
+}
+
+def occursSeedVar(v: String, ty: Type, sub: List (String, Type)): Bool = match resolveSeedType(sub, ty) {
+    TyVar(w) -> v == w,
+    TyArr(m, ps, r) -> occursSeedVar(v, m, sub) || occursSeedVarList(v, ps, sub) || occursSeedVar(v, r, sub),
+    TyTuple(ts) -> occursSeedVarList(v, ts, sub),
+    TyComp(b, a) -> occursSeedVar(v, b, sub) || occursSeedVar(v, a, sub),
+    _ -> false,
+}
+
+def occursSeedVarList(v: String, ts: List Type, sub: List (String, Type)): Bool = match ts {
+    Nil -> false,
+    Cons(t, r) -> occursSeedVar(v, t, sub) || occursSeedVarList(v, r, sub),
+}
+
+def unifySeedTypes(t1: Type, t2: Type, sub: List (String, Type)): Option (List (String, Type)) = {
+    let a = resolveSeedType(sub, t1);
+    let b = resolveSeedType(sub, t2);
+    match (a, b) {
+        (TyVar(v1), TyVar(v2)) ->
+            if (v1 == v2) Some(sub) else Some(Cons((v1, b), sub)),
+        (TyVar(v1), _) ->
+            if (occursSeedVar(v1, b, sub)) None else Some(Cons((v1, b), sub)),
+        (_, TyVar(v2)) ->
+            if (occursSeedVar(v2, a, sub)) None else Some(Cons((v2, a), sub)),
+        (TyVoid, TyVoid) -> Some(sub),
+        (TyCon(n1), TyCon(n2)) -> if (n1 == n2) Some(sub) else None,
+        (TyTuple(ts1), TyTuple(ts2)) -> unifySeedTypeList(ts1, ts2, sub),
+        (TyComp(b1, a1), TyComp(b2, a2)) -> match unifySeedTypes(b1, b2, sub) {
+            Some(sub1) -> unifySeedTypes(a1, a2, sub1),
+            None -> None,
+        },
+        (TyArr(m1, ps1, r1), TyArr(m2, ps2, r2)) -> match unifySeedTypes(m1, m2, sub) {
+            Some(sub1) -> match unifySeedTypeList(ps1, ps2, sub1) {
+                Some(sub2) -> unifySeedTypes(r1, r2, sub2),
+                None -> None,
+            },
+            None -> None,
+        },
+        _ -> None,
+    }
+}
+
+def unifySeedTypeList(xs: List Type, ys: List Type, sub: List (String, Type)): Option (List (String, Type)) = match (xs, ys) {
+    (Nil, Nil) -> Some(sub),
+    (Cons(x, rx), Cons(y, ry)) -> match unifySeedTypes(x, y, sub) {
+        Some(sub1) -> unifySeedTypeList(rx, ry, sub1),
+        None -> None,
+    },
+    _ -> None,
+}
+
+def isBuiltinIntSeedConcept(cname: String): Bool =
+    cname == "Eq" || cname == "Ord"
+    || cname == "Add" || cname == "Sub" || cname == "Mul"
+    || cname == "Div" || cname == "Rem" || cname == "Neg"
+    || cname == "BitAnd" || cname == "BitOr" || cname == "BitXor"
+    || cname == "BitNot" || cname == "Shl" || cname == "Shr" || cname == "Ushr"
+    || cname == "Send" || cname == "SendIf"
+
+def bindUnboundSeedVarsDefault(ty: Type, sub: List (String, Type)): List (String, Type) = match resolveSeedType(sub, ty) {
+    TyVar(v) -> Cons((v, if (isModeVarName(v)) TyCon("$Local") else TyCon("Int")), sub),
+    TyArr(m, ps, r) -> bindUnboundSeedVarsDefaultList(ps, bindUnboundSeedVarsDefault(r, bindUnboundSeedVarsDefault(m, sub))),
+    TyTuple(ts) -> bindUnboundSeedVarsDefaultList(ts, sub),
+    TyComp(b, a) -> bindUnboundSeedVarsDefault(a, bindUnboundSeedVarsDefault(b, sub)),
+    _ -> sub,
+}
+
+def bindUnboundSeedVarsDefaultList(ts: List Type, sub: List (String, Type)): List (String, Type) = match ts {
+    Nil -> sub,
+    Cons(t, r) -> bindUnboundSeedVarsDefaultList(r, bindUnboundSeedVarsDefault(t, sub)),
+}
+
+def buildInstFreshSub(tparams: List String, counter: Cell Int): StrMap Type = {
+    let mp: StrMap Type = strMapNew();
+    let cur = cellNew(tparams);
+    while (match cellGet(cur) { Nil -> false, _ -> true }) {
+        match cellGet(cur) {
+            Cons(tp, r) -> {
+                let id = cellGet(counter);
+                cellSet(counter, id + 1);
+                strMapInsert(mp, tp, TyVar("__seed_" + intToStr(id)));
+                cellSet(cur, r)
+            },
+            Nil -> (),
+        }
+    };
+    mp
+}
+
+def applySubstToConstraintList(cs: List ConstraintSpec, subMap: StrMap Type): List ConstraintSpec = match cs {
+    Nil -> Nil,
+    Cons(c, r) -> Cons(
+        MkConstraint { conceptName: c.conceptName, typeArgs: applySubstToTypeList(c.typeArgs, subMap) },
+        applySubstToConstraintList(r, subMap)
+    ),
+}
+
+def checkAllSeedConstraintsOk(ctx: KCtx, cs: List ConstraintSpec, sub: List (String, Type)): Bool = match cs {
+    Nil -> true,
+    Cons(c, r) -> {
+        let cArgs = resolveSeedTypeList(sub, c.typeArgs);
+        let concC = MkConstraint { conceptName: c.conceptName, typeArgs: cArgs };
+        if (canSatisfyConcreteConstraintCore(ctx, concC, 0)) checkAllSeedConstraintsOk(ctx, r, sub)
+        else false
+    },
+}
+
+def solveSeedConstraints(
+    ctx: KCtx,
+    tps: List String,
+    allCs: List ConstraintSpec,
+    remCs: List ConstraintSpec,
+    sub: List (String, Type),
+    counter: Cell Int,
+    depth: Int,
+    stepsLeft: Cell Int
+): Option (List Type) = {
+    let remSteps = cellGet(stepsLeft);
+    if (remSteps <= 0 || depth > 8) None
+    else {
+        cellSet(stepsLeft, remSteps - 1);
+        match remCs {
+            Nil -> {
+                let finalSub = cellNew(sub);
+                let ct = cellNew(tps);
+                while (match cellGet(ct) { Nil -> false, _ -> true }) {
+                    match cellGet(ct) {
+                        Cons(tv, rt) -> {
+                            match resolveSeedType(cellGet(finalSub), TyVar(tv)) {
+                                TyVar(uv) -> cellSet(finalSub, Cons((uv, if (isModeVarName(uv)) TyCon("$Local") else TyCon("Int")), cellGet(finalSub))),
+                                _ -> (),
+                            };
+                            cellSet(ct, rt)
+                        },
+                        Nil -> (),
+                    }
+                };
+                let args = resolveSeedTypeList(cellGet(finalSub), mapVarNamesToTypes(tps));
+                if (isTypeListConcrete(args) && checkAllSeedConstraintsOk(ctx, allCs, cellGet(finalSub))) Some(args)
+                else None
+            },
+            Cons(c, rest) -> {
+                let curArgs = resolveSeedTypeList(sub, c.typeArgs);
+                if (isTypeListConcrete(curArgs)) {
+                    if (canSatisfyConcreteConstraintCore(ctx, MkConstraint { conceptName: c.conceptName, typeArgs: curArgs }, 0)) {
+                        solveSeedConstraints(ctx, tps, allCs, rest, sub, counter, depth, stepsLeft)
+                    } else None
+                } else {
+                    let found: Cell (Option (List Type)) = cellNew(None);
+                    if (isBuiltinIntSeedConcept(c.conceptName)) {
+                        let defSub = bindUnboundSeedVarsDefaultList(curArgs, sub);
+                        let defArgs = resolveSeedTypeList(defSub, c.typeArgs);
+                        if (isTypeListConcrete(defArgs)
+                            && canSatisfyConcreteConstraintCore(ctx, MkConstraint { conceptName: c.conceptName, typeArgs: defArgs }, 0)) {
+                            cellSet(found, solveSeedConstraints(ctx, tps, allCs, rest, defSub, counter, depth + 1, stepsLeft))
+                        } else ()
+                    } else ();
+                    let ci = cellNew(ctx.kInstanceReg);
+                    while (match cellGet(found) { None -> true, Some(_) -> false } && match cellGet(ci) { Nil -> false, _ -> true }) {
+                        match cellGet(ci) {
+                            Cons(inst, ri) -> {
+                                if (inst.conceptName == c.conceptName && listLen(inst.targetTypes) == listLen(curArgs)) {
+                                    let rmap = buildInstFreshSub(inst.typeParams, counter);
+                                    let instTargets = applySubstToTypeList(inst.targetTypes, rmap);
+                                    match unifySeedTypeList(curArgs, instTargets, sub) {
+                                        Some(sub1) -> {
+                                            let instCs = applySubstToConstraintList(inst.constraints, rmap);
+                                            let nextCs = listAppend(instCs, rest);
+                                            cellSet(found, solveSeedConstraints(ctx, tps, allCs, nextCs, sub1, counter, depth + 1, stepsLeft))
+                                        },
+                                        None -> (),
+                                    }
+                                } else ();
+                                cellSet(ci, ri)
+                            },
+                            Nil -> (),
+                        }
+                    };
+                    cellGet(found)
+                }
+            },
+        }
+    }
+}
+
+def mapVarNamesToTypes(vs: List String): List Type = match vs {
+    Nil -> Nil,
+    Cons(v, r) -> Cons(TyVar(v), mapVarNamesToTypes(r)),
+}
+
+def solvePolySeedFromInstances(ctx: KCtx, tps: List String, cs: List ConstraintSpec): (Bool, List Type) = match cs {
+    Nil -> (false, Nil),
+    _ -> {
+        let initSub = cellNew(Nil);
+        let ct = cellNew(tps);
+        while (match cellGet(ct) { Nil -> false, _ -> true }) {
+            match cellGet(ct) {
+                Cons(tv, rt) -> {
+                    if (isModeVarName(tv)) cellSet(initSub, Cons((tv, TyCon("$Local")), cellGet(initSub))) else ();
+                    cellSet(ct, rt)
+                },
+                Nil -> (),
+            }
+        };
+        match solveSeedConstraints(ctx, tps, cs, cs, cellGet(initSub), cellNew(0), 0, cellNew(512)) {
+            Some(args) -> (true, args),
+            None -> (false, Nil),
+        }
+    },
+}
+
 def canSeedPolySchemeWithInt(ctx: KCtx, scm: Scheme): (Bool, List Type) = {
     let tps = schemeTypeParams(scm);
     match tps {
@@ -3149,7 +3380,7 @@ def canSeedPolySchemeWithInt(ctx: KCtx, scm: Scheme): (Bool, List Type) = {
                     Nil -> (),
                 }
             };
-            if (!cellGet(ok)) (false, Nil)
+            if (!cellGet(ok)) solvePolySeedFromInstances(ctx, tps, schemeConstraints(scm))
             else {
                 let finalArgsRev: Cell (List Type) = cellNew(Nil);
                 let ct4 = cellNew(tps);
@@ -11042,8 +11273,7 @@ def coTrySpecializeHofLoop(
     resScm: Scheme
 ): Option TaggedTerm =
     if (
-        strMapContains(cctx.coSkipFns, targetFd.fnName)
-        || listLen(targetFd.fnParams) != listLen(callArgs)
+        listLen(targetFd.fnParams) != listLen(callArgs)
         || coTypeBlocksOpt(schemeBody(targetFd.fnScm))
         || !coInlineParamsMatchArgs(targetFd.fnParams, callArgs)
     ) None
@@ -11867,6 +12097,8 @@ def coOptTerm(
                                             let inlCnt = cellGet(cctx.coFnInlines);
                                             if (
                                                 coInlineBudgetAllows(cost, 52, inlCnt, 96, depth, 7)
+                                                && (!strMapContains(cctx.coSkipFns, callerName) || strMapContains(cctx.coSkipFns, cls.clsEntry))
+                                                && !strMapContains(cctx.coSkipFns, cls.clsEntry)
                                                 && !coReachesTargetFn(cctx, cls.clsEntry, callerName)
                                             ) {
                                                 cellSet(cctx.coFnInlines, inlCnt + 1);
@@ -11962,6 +12194,7 @@ def coOptTerm(
                         if (
                             coInlineBudgetAllows(1, 28, inlCnt, 96, depth, 7)
                             && callerName != calleeFd.fnName
+                            && (!strMapContains(cctx.coSkipFns, callerName) || strMapContains(cctx.coSkipFns, calleeFd.fnName))
                             && coIsEligibleGeneralInlineFn(cctx, calleeFd, cExportSet)
                             && !coReachesTargetFn(cctx, calleeFd.fnName, callerName)
                             && coTypesEqualModuloMode(schemeBody(sc), schemeBody(calleeFd.fnBody.tscm))
@@ -12042,27 +12275,25 @@ def optimizeCoreCombinators(
     while (match cellGet(cf) { Nil -> false, _ -> true }) {
         match cellGet(cf) {
             Cons(fnm, r) -> {
-                if (!strMapContains(skipOptFns, fnm)) {
-                    match strMapGet(fns, fnm) {
-                        Some(fd) -> match fd.fnFvs {
-                            Nil -> {
-                                cellSet(cctx.coFnInlines, 0);
-                                let initEnv = coInitialEnvForFn(fd.fnParams, Nil);
-                                let newBody = coOptTerm(cctx, fnm, fd.fnBody, initEnv, cExportSet, 0);
-                                coStoreFn(cctx, MkFunDef {
-                                    fnName: fd.fnName,
-                                    fnSpan: fd.fnSpan,
-                                    fnScm: fd.fnScm,
-                                    fnParams: fd.fnParams,
-                                    fnFvs: Nil,
-                                    fnBody: newBody,
-                                })
-                            },
-                            _ -> (),
+                match strMapGet(fns, fnm) {
+                    Some(fd) -> match fd.fnFvs {
+                        Nil -> {
+                            cellSet(cctx.coFnInlines, 0);
+                            let initEnv = coInitialEnvForFn(fd.fnParams, Nil);
+                            let newBody = coOptTerm(cctx, fnm, fd.fnBody, initEnv, cExportSet, 0);
+                            coStoreFn(cctx, MkFunDef {
+                                fnName: fd.fnName,
+                                fnSpan: fd.fnSpan,
+                                fnScm: fd.fnScm,
+                                fnParams: fd.fnParams,
+                                fnFvs: Nil,
+                                fnBody: newBody,
+                            })
                         },
-                        None -> (),
-                    }
-                } else ();
+                        _ -> (),
+                    },
+                    None -> (),
+                };
                 cellSet(cf, r)
             },
             Nil -> (),
@@ -12076,27 +12307,25 @@ def optimizeCoreCombinators(
     while (match cellGet(cf2) { Nil -> false, _ -> true }) {
         match cellGet(cf2) {
             Cons(fnm, r) -> {
-                if (!strMapContains(skipOptFns, fnm)) {
-                    match strMapGet(fns, fnm) {
-                        Some(fd) -> match fd.fnFvs {
-                            Cons(_, _) -> {
-                                cellSet(cctx.coFnInlines, 0);
-                                let initEnv = coInitialEnvForFn(fd.fnParams, fd.fnFvs);
-                                let newBody = coOptTerm(cctx, fnm, fd.fnBody, initEnv, cExportSet, 0);
-                                coStoreFn(cctx, MkFunDef {
-                                    fnName: fd.fnName,
-                                    fnSpan: fd.fnSpan,
-                                    fnScm: fd.fnScm,
-                                    fnParams: fd.fnParams,
-                                    fnFvs: fd.fnFvs,
-                                    fnBody: newBody,
-                                })
-                            },
-                            Nil -> (),
+                match strMapGet(fns, fnm) {
+                    Some(fd) -> match fd.fnFvs {
+                        Cons(_, _) -> {
+                            cellSet(cctx.coFnInlines, 0);
+                            let initEnv = coInitialEnvForFn(fd.fnParams, fd.fnFvs);
+                            let newBody = coOptTerm(cctx, fnm, fd.fnBody, initEnv, cExportSet, 0);
+                            coStoreFn(cctx, MkFunDef {
+                                fnName: fd.fnName,
+                                fnSpan: fd.fnSpan,
+                                fnScm: fd.fnScm,
+                                fnParams: fd.fnParams,
+                                fnFvs: fd.fnFvs,
+                                fnBody: newBody,
+                            })
                         },
-                        None -> (),
-                    }
-                } else ();
+                        Nil -> (),
+                    },
+                    None -> (),
+                };
                 cellSet(cf2, r)
             },
             Nil -> (),
