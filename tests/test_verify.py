@@ -3756,6 +3756,106 @@ def main() -> int:
         r_p2d_ver = subprocess.run([geisha_abs, "verify", "--solver", z3_bin], cwd=e19_p2d, capture_output=True, text=True)
         assert r_p2d_ver.returncode != 0, f"E19 P2-D `geisha verify` must fail on missing explicit entry:\n{r_p2d_ver.stdout}\n{r_p2d_ver.stderr}"
 
+        # R2-P1-1: Direct/indirect recursive ADT through MutArray AND mutually recursive ADT TreeA <-> TreeB MUST flag aliasing!
+        e19_r2_p11 = tmp / "e19_r2_p11_rec_adt.gsa"
+        e19_r2_p11.write_text(
+            "data Tree { End, Node(Cell Int, MutArray Tree) }\n"
+            "data TreeA { EndA, NodeA(Cell Int, MutArray TreeB) }\n"
+            "data TreeB { EndB, NodeB(MutArray TreeA) }\n"
+            "def observeTree(t: Tree): Int\n"
+            "    ensures r -> r == 3\n"
+            "= 3\n"
+            "def observeMutTree(t: TreeA): Int\n"
+            "    ensures r -> r == 3\n"
+            "= 3\n"
+            "verified def visitTree(t: Tree): Int = observeTree(t)\n"
+            "verified def visitMutTree(t: TreeA): Int = observeMutTree(t)\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        r_r2_p11_t = run([geisha, "verify", "--fn", "visitTree", "--json", "--solver", z3_bin, str(e19_r2_p11)])
+        assert r_r2_p11_t.returncode == 1 and "aliasing" in r_r2_p11_t.stdout, (
+            f"E19 R2-P1-1 Tree via MutArray Tree must fail aliasing:\n{r_r2_p11_t.stdout}\n{r_r2_p11_t.stderr}"
+        )
+        r_r2_p11_m = run([geisha, "verify", "--fn", "visitMutTree", "--json", "--solver", z3_bin, str(e19_r2_p11)])
+        assert r_r2_p11_m.returncode == 1 and "aliasing" in r_r2_p11_m.stdout, (
+            f"E19 R2-P1-1 mutual recursive TreeA/TreeB must fail aliasing:\n{r_r2_p11_m.stdout}\n{r_r2_p11_m.stderr}"
+        )
+
+        # R2-P1-2: Known constructor wrapping ImmArray (Cell Int) MUST trigger unknownOut -> aliasing, while SimpleBag(ImmArray Int) passes!
+        e19_r2_p12 = tmp / "e19_r2_p12_wrap_imm_cell.gsa"
+        e19_r2_p12.write_text(
+            "data Bag { Wrap(ImmArray (Cell Int)) }\n"
+            "data Simple { SimpleBag(ImmArray Int) }\n"
+            "def boxed(b: Bag): Int\n"
+            "    ensures r -> r == 3\n"
+            "= 3\n"
+            "def both(b: Bag, x: Cell Int): Int\n"
+            "    ensures r -> r == 3\n"
+            "= 3\n"
+            "def scalar(b: Simple): Int\n"
+            "    ensures r -> r == 3\n"
+            "= 3\n"
+            "verified def constructed(a: ImmArray (Cell Int)): Int = boxed(Wrap(a))\n"
+            "verified def cross(a: ImmArray (Cell Int), x: Cell Int): Int = both(Wrap(a), x)\n"
+            "verified def scalarOnly(a: ImmArray Int): Int = scalar(SimpleBag(a))\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        r_r2_p12_b = run([geisha, "verify", "--fn", "constructed", "--json", "--solver", z3_bin, str(e19_r2_p12)])
+        assert r_r2_p12_b.returncode == 1 and "aliasing" in r_r2_p12_b.stdout, (
+            f"E19 R2-P1-2 boxed(Wrap(ImmArray (Cell Int))) must fail aliasing:\n{r_r2_p12_b.stdout}\n{r_r2_p12_b.stderr}"
+        )
+        r_r2_p12_x = run([geisha, "verify", "--fn", "cross", "--json", "--solver", z3_bin, str(e19_r2_p12)])
+        assert r_r2_p12_x.returncode == 1 and "aliasing" in r_r2_p12_x.stdout, (
+            f"E19 R2-P1-2 cross(Wrap(ImmArray (Cell Int)), Cell Int) must fail aliasing:\n{r_r2_p12_x.stdout}\n{r_r2_p12_x.stderr}"
+        )
+        r_r2_p12_s = run([geisha, "verify", "--fn", "scalarOnly", "--json", "--solver", z3_bin, str(e19_r2_p12)])
+        assert r_r2_p12_s.returncode == 0 and json.loads(r_r2_p12_s.stdout)["failed"] == 0, (
+            f"E19 R2-P1-2 scalarOnly(SimpleBag(ImmArray Int)) must pass cleanly:\n{r_r2_p12_s.stdout}\n{r_r2_p12_s.stderr}"
+        )
+
+        # R2-P2-3: `--src-root .`, `--src-root ./`, and `--src-root /` consistently include nested/helper.gsa
+        e19_r2_sr = tmp / "e19_r2_src_roots"
+        (e19_r2_sr / "nested").mkdir(parents=True)
+        (e19_r2_sr / "nested" / "helper.gsa").write_text(
+            "pub def square(x: Int): Int\n"
+            "    ensures r -> r >= 0\n"
+            "= if (x > -46340 && x < 46340) x * x else 0\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        (e19_r2_sr / "entry.gsa").write_text(
+            "use nested.helper.square\n"
+            "pub def topFn(x: Int): Int\n"
+            "    ensures r -> r >= 0\n"
+            "= square(x)\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        for sr_flag in [".", "./", "/"]:
+            entry_arg = "entry.gsa" if sr_flag != "/" else str((e19_r2_sr / "entry.gsa").resolve())
+            sr_dump = tmp / f"e19_r2_sr_{'slash' if sr_flag == '/' else ('dot' if sr_flag == '.' else 'dotslash')}.sexp"
+            r_sr_all = subprocess.run(
+                [geisha_abs, "verify", "--src-root", sr_flag, "--all", "--dump-core", str(sr_dump), "--json", "--solver", z3_bin, entry_arg],
+                cwd=e19_r2_sr, capture_output=True, text=True,
+            )
+            assert r_sr_all.returncode == 0, f"E19 R2-P2-3 `--src-root {sr_flag} --all` failed:\n{r_sr_all.stdout}\n{r_sr_all.stderr}"
+            j_sr_all = json.loads(r_sr_all.stdout)
+            assert j_sr_all["functions"] == 2 and j_sr_all["proved"] >= 2 and j_sr_all["failed"] == 0, (
+                f"E19 R2-P2-3 expected 2 fns & >=2 proved for `--src-root {sr_flag}`: {j_sr_all}"
+            )
+            assert "nested.helper.square" in sr_dump.read_text(encoding="utf-8"), (
+                f"E19 R2-P2-3 `--dump-core` missing nested.helper.square for `--src-root {sr_flag}`"
+            )
+            r_sr_fn = subprocess.run(
+                [geisha_abs, "verify", "--src-root", sr_flag, "--fn", "square", "--json", "--solver", z3_bin, entry_arg],
+                cwd=e19_r2_sr, capture_output=True, text=True,
+            )
+            assert r_sr_fn.returncode == 0 and json.loads(r_sr_fn.stdout)["functions"] == 1, (
+                f"E19 R2-P2-3 `--src-root {sr_flag} --fn square` failed:\n{r_sr_fn.stdout}\n{r_sr_fn.stderr}"
+            )
+
         # Task B: All 30 stdlib/{std,sys}/*.gsa modules verify with ok=True, failed=0, unknown=0
         stdlib_files = sorted(
             list((repo_root / "stdlib" / "std").glob("*.gsa"))

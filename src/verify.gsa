@@ -3062,13 +3062,16 @@ def collectMutAndImmLocsFromSym(
         match assocGet(st.stArrMems, sym) {
             Some(memVal) -> {
                 cellSet(arrsOut, Cons(sym, cellGet(arrsOut)));
-                if (memVal == "__nonscalar_arr") cellSet(unknownOut, true) else ()
+                if (memVal == "__nonscalar_arr" || typeContainsMutOrImmRec(ctx, elemTypeOf(ty), Nil)) cellSet(unknownOut, true) else ()
             },
             None -> cellSet(unknownOut, true),
         }
     } else if (isArrayType(ty)) {
         match assocGet(st.stArrLens, sym) {
-            Some(_) -> cellSet(immArrsOut, addUnique(cellGet(immArrsOut), sym)),
+            Some(_) -> {
+                cellSet(immArrsOut, addUnique(cellGet(immArrsOut), sym));
+                if (typeContainsMutOrImmRec(ctx, elemTypeOf(ty), Nil)) cellSet(unknownOut, true) else ()
+            },
             None -> cellSet(unknownOut, true),
         }
     } else match assocGetFields(st.stDataFields, sym) {
@@ -3188,9 +3191,14 @@ def mergeSlotCountsMax(acc: List (String, Int), more: List (String, Int)): List 
 
 def upgradeSlotCountsToMulti(xs: List (String, Int)): List (String, Int) = match xs {
     Nil -> Nil,
-    Cons((k, _), r) ->
-        if (k == "__rec") upgradeSlotCountsToMulti(r)
-        else Cons((k, 2), upgradeSlotCountsToMulti(r)),
+    Cons((k, _), r) -> Cons((k, 2), upgradeSlotCountsToMulti(r)),
+}
+
+def stripSlotKey(xs: List (String, Int), dropKey: String): List (String, Int) = match xs {
+    Nil -> Nil,
+    Cons((k, v), r) ->
+        if (k == dropKey) stripSlotKey(r, dropKey)
+        else Cons((k, v), stripSlotKey(r, dropKey)),
 }
 
 def hasSlotKey(xs: List (String, Int), key: String): Bool = match xs {
@@ -3228,27 +3236,27 @@ def collectMutSlotCounts(ctx: VerifyCtx, ty: Type, visited: List String): List (
             match headOpt {
                 Some(adtName) ->
                     if (listHasStr(visited, adtName)) {
-                        if (typeContainsMutableRec(ctx, ty, Nil)) addSlotCount(targsSlots, "__rec", 2)
+                        if (typeContainsMutOrImmRec(ctx, ty, Nil)) addSlotCount(targsSlots, "__rec:" + adtName, 2)
                         else targsSlots
                     } else match strMapGet(ctx.vcAdtReg, adtName) {
                         Some(info) -> {
                             let nextVis = Cons(adtName, visited);
                             let acc = cellNew(targsSlots);
-                            let hasRec = cellNew(false);
                             let cv = cellNew(info.variants);
                             while (match cellGet(cv) { Nil -> false, _ -> true }) {
                                 match cellGet(cv) {
                                     Cons(v, rv) -> {
                                         let ftys = instantiateCtorFieldTypes(ctx, v.vname, ty);
                                         let vs = collectMutSlotCountsList(ctx, ftys, nextVis);
-                                        if (hasSlotKey(vs, "__rec")) cellSet(hasRec, true) else ();
                                         cellSet(acc, mergeSlotCountsMax(cellGet(acc), vs));
                                         cellSet(cv, rv)
                                     },
                                     Nil -> (),
                                 }
                             };
-                            if (cellGet(hasRec)) upgradeSlotCountsToMulti(cellGet(acc)) else cellGet(acc)
+                            let recKey = "__rec:" + adtName;
+                            if (hasSlotKey(cellGet(acc), recKey)) stripSlotKey(upgradeSlotCountsToMulti(cellGet(acc)), recKey)
+                            else cellGet(acc)
                         },
                         None -> targsSlots,
                     },
@@ -5557,25 +5565,56 @@ def buildAdtVerifyMaps(
     (ctorTags, ctorAdt, ctorFtys, adtCounts, adtTps)
 }
 
-def stripTrailingPathSeps(p: String): String = {
-    let n = strLen(p);
-    let hi = cellNew(n);
-    while (cellGet(hi) > 1 && (strByteAt(p, cellGet(hi) - 1) == 47 || strByteAt(p, cellGet(hi) - 1) == 92)) {
-        cellSet(hi, cellGet(hi) - 1)
-    };
-    if (cellGet(hi) == n) p else strSlice(p, 0, cellGet(hi))
-}
+def isWinDrivePrefixPath(p: String): Bool =
+    strLen(p) >= 2 && strByteAt(p, 1) == 58
+    && ((strByteAt(p, 0) >= 65 && strByteAt(p, 0) <= 90) || (strByteAt(p, 0) >= 97 && strByteAt(p, 0) <= 122))
+
+def normalizeVerifyPath(raw: String): String =
+    if (raw == "") ""
+    else {
+        let n = strLen(raw);
+        let lo = cellNew(0);
+        while (cellGet(lo) + 1 < n && strByteAt(raw, cellGet(lo)) == 46
+               && (strByteAt(raw, cellGet(lo) + 1) == 47 || strByteAt(raw, cellGet(lo) + 1) == 92)) {
+            cellSet(lo, cellGet(lo) + 2)
+        };
+        let leadOff = cellGet(lo);
+        let trimmedLead =
+            if (leadOff >= n) "."
+            else if (leadOff == 0) raw
+            else strSlice(raw, leadOff, n);
+        let m = strLen(trimmedLead);
+        let minKeep =
+            if (m >= 3 && isWinDrivePrefixPath(trimmedLead)
+                && (strByteAt(trimmedLead, 2) == 47 || strByteAt(trimmedLead, 2) == 92)) 3
+            else 1;
+        let hi = cellNew(m);
+        while (cellGet(hi) > minKeep && (strByteAt(trimmedLead, cellGet(hi) - 1) == 47 || strByteAt(trimmedLead, cellGet(hi) - 1) == 92)) {
+            cellSet(hi, cellGet(hi) - 1)
+        };
+        let endIdx = cellGet(hi);
+        if (endIdx == 0) "."
+        else if (endIdx == m) trimmedLead
+        else strSlice(trimmedLead, 0, endIdx)
+    }
 
 def pathMatchesScopeDir(sfPath: String, rawDir: String): Bool = {
-    let d = stripTrailingPathSeps(rawDir);
+    let d = normalizeVerifyPath(rawDir);
     if (d == "") false
-    else if (d == ".") {
-        let s = stripTrailingPathSeps(sfPath);
-        s == "." || strStartsWith(s, "./") || strStartsWith(s, ".\\")
-        || (match strIndexOfByte(s, 47, 0) { Some(_) -> false, None -> match strIndexOfByte(s, 92, 0) { Some(_) -> false, None -> true } })
-    } else {
-        let s = stripTrailingPathSeps(sfPath);
-        s == d || strStartsWith(s, d + "/") || strStartsWith(s, d + "\\")
+    else {
+        let s = normalizeVerifyPath(sfPath);
+        if (d == ".") {
+            !(strStartsWith(s, "/") || strStartsWith(s, "\\")
+              || isWinDrivePrefixPath(s)
+              || s == ".." || strStartsWith(s, "../") || strStartsWith(s, "..\\"))
+        } else if (d == "/" || d == "\\") {
+            strStartsWith(s, "/") || strStartsWith(s, "\\")
+        } else if (strLen(d) == 3 && isWinDrivePrefixPath(d)) {
+            let drv = strSlice(d, 0, 2);
+            strStartsWith(s, drv + "/") || strStartsWith(s, drv + "\\")
+        } else {
+            s == d || strStartsWith(s, d + "/") || strStartsWith(s, d + "\\")
+        }
     }
 }
 
