@@ -3001,9 +3001,39 @@ def typeContainsMutableRec(ctx: VerifyCtx, ty: Type, visited: List String): Bool
 def typeContainsMutOrImmRec(ctx: VerifyCtx, ty: Type, visited: List String): Bool =
     typeContainsMutableFlagRec(ctx, ty, true, visited)
 
+def findVariantNameForTag(variants: List VariantInfo, tag: Int): Option String = match variants {
+    Nil -> None,
+    Cons(v, r) -> if (v.tag == tag) Some(v.vname) else findVariantNameForTag(r, tag),
+}
+
+def resolveKnownSymFieldTypes(ctx: VerifyCtx, st: SymState, sym: String, ty: Type): Option (List Type) = match ty {
+    TyTuple(ts) -> Some(ts),
+    _ -> match adtHeadNameAndArgs(ty) {
+        (Some(adtName), _) -> match strMapGet(ctx.vcAdtReg, adtName) {
+            Some(info) -> {
+                let ctorOpt = match assocGetInt(st.stDataCtorTags, sym) {
+                    Some(tag) -> findVariantNameForTag(info.variants, tag),
+                    None -> match info.variants {
+                        Cons(singleV, Nil) -> Some(singleV.vname),
+                        _ -> None,
+                    },
+                };
+                match ctorOpt {
+                    Some(cname) -> Some(instantiateCtorFieldTypes(ctx, cname, ty)),
+                    None -> None,
+                }
+            },
+            None -> None,
+        },
+        _ -> None,
+    },
+}
+
 def collectMutAndImmLocsFromSym(
+    ctx: VerifyCtx,
     st: SymState,
     sym: String,
+    ty: Type,
     cellsOut: Cell (List String),
     arrsOut: Cell (List String),
     immArrsOut: Cell (List String),
@@ -3012,59 +3042,122 @@ def collectMutAndImmLocsFromSym(
 ): Void =
     if (listHasStr(visited, sym)) {
         ()
-    } else match assocGet(st.stCells, sym) {
-        Some(innerVal) -> {
-            cellSet(cellsOut, addUnique(cellGet(cellsOut), sym));
-            match assocGet(st.stLocSorts, sym) {
-                Some("__nonscalar") ->
-                    if (innerVal == "__unknown_nonscalar") cellSet(unknownOut, true)
-                    else collectMutAndImmLocsFromSym(st, innerVal, cellsOut, arrsOut, immArrsOut, unknownOut, Cons(sym, visited)),
-                _ -> (),
-            }
-        },
-        None -> match assocGet(st.stArrMems, sym) {
+    } else if (isCellType(ty)) {
+        match assocGet(st.stCells, sym) {
+            Some(innerVal) -> {
+                cellSet(cellsOut, Cons(sym, cellGet(cellsOut)));
+                match assocGet(st.stLocSorts, sym) {
+                    Some("__nonscalar") ->
+                        if (innerVal == "__unknown_nonscalar") cellSet(unknownOut, true)
+                        else collectMutAndImmLocsFromSym(
+                            ctx, st, innerVal, elemTypeOf(ty),
+                            cellsOut, arrsOut, immArrsOut, unknownOut, Cons(sym, visited)
+                        ),
+                    _ -> (),
+                }
+            },
+            None -> cellSet(unknownOut, true),
+        }
+    } else if (isMutArrayType(ty)) {
+        match assocGet(st.stArrMems, sym) {
             Some(memVal) -> {
-                cellSet(arrsOut, addUnique(cellGet(arrsOut), sym));
+                cellSet(arrsOut, Cons(sym, cellGet(arrsOut)));
                 if (memVal == "__nonscalar_arr") cellSet(unknownOut, true) else ()
             },
-            None -> match assocGet(st.stArrLens, sym) {
-                Some(_) -> {
-                    cellSet(immArrsOut, addUnique(cellGet(immArrsOut), sym))
-                },
-                None -> match assocGetFields(st.stDataFields, sym) {
-                    Some(fields) -> {
-                        let nextVis = Cons(sym, visited);
-                        let cf = cellNew(fields);
-                        while (match cellGet(cf) { Nil -> false, _ -> true }) {
-                            match cellGet(cf) {
-                                Cons(Some(fsym), r) -> {
-                                    collectMutAndImmLocsFromSym(st, fsym, cellsOut, arrsOut, immArrsOut, unknownOut, nextVis);
-                                    cellSet(cf, r)
-                                },
-                                Cons(None, r) -> {
-                                    cellSet(unknownOut, true);
-                                    cellSet(cf, r)
-                                },
-                                Nil -> (),
-                            }
-                        }
-                    },
-                    None -> cellSet(unknownOut, true),
-                },
+            None -> cellSet(unknownOut, true),
+        }
+    } else if (isArrayType(ty)) {
+        match assocGet(st.stArrLens, sym) {
+            Some(_) -> cellSet(immArrsOut, addUnique(cellGet(immArrsOut), sym)),
+            None -> cellSet(unknownOut, true),
+        }
+    } else match assocGetFields(st.stDataFields, sym) {
+        Some(fields) -> match resolveKnownSymFieldTypes(ctx, st, sym, ty) {
+            Some(ftys) -> {
+                let nextVis = Cons(sym, visited);
+                let cf = cellNew(fields);
+                let cft = cellNew(ftys);
+                while (match (cellGet(cf), cellGet(cft)) { (Cons(_, _), Cons(_, _)) -> true, _ -> false }) {
+                    match (cellGet(cf), cellGet(cft)) {
+                        (Cons(Some(fsym), rf), Cons(fty, rft)) -> {
+                            collectMutAndImmLocsFromSym(
+                                ctx, st, fsym, fty,
+                                cellsOut, arrsOut, immArrsOut, unknownOut, nextVis
+                            );
+                            cellSet(cf, rf);
+                            cellSet(cft, rft)
+                        },
+                        (Cons(None, rf), Cons(_, rft)) -> {
+                            cellSet(unknownOut, true);
+                            cellSet(cf, rf);
+                            cellSet(cft, rft)
+                        },
+                        _ -> (),
+                    }
+                };
+                if (match (cellGet(cf), cellGet(cft)) { (Nil, Nil) -> false, _ -> true }) {
+                    cellSet(unknownOut, true)
+                } else ()
             },
+            None -> cellSet(unknownOut, true),
         },
+        None -> cellSet(unknownOut, true),
     }
 
-def collectMutLocsFromSym(
-    st: SymState,
-    sym: String,
-    cellsOut: Cell (List String),
-    arrsOut: Cell (List String),
-    unknownOut: Cell Bool,
-    visited: List String
+def recordVisitedMutAndImmLocs(
+    embCells: List String,
+    embArrs: List String,
+    embImmArrs: List String,
+    seenMutLocs: Cell (List String),
+    seenImmLocs: Cell (List String),
+    passedCellLocs: Cell (List String),
+    passedMutArrLocs: Cell (List String),
+    knownMutAlias: Cell Bool
 ): Void = {
-    let dummyImm: Cell (List String) = cellNew(Nil);
-    collectMutAndImmLocsFromSym(st, sym, cellsOut, arrsOut, dummyImm, unknownOut, visited)
+    let cec = cellNew(embCells);
+    while (match cellGet(cec) { Nil -> false, _ -> true }) {
+        match cellGet(cec) {
+            Cons(cloc, r) -> {
+                if (listHasStr(cellGet(seenMutLocs), cloc) || listHasStr(cellGet(seenImmLocs), cloc)) {
+                    cellSet(knownMutAlias, true)
+                } else {
+                    cellSet(seenMutLocs, Cons(cloc, cellGet(seenMutLocs)))
+                };
+                cellSet(passedCellLocs, addUnique(cellGet(passedCellLocs), cloc));
+                cellSet(cec, r)
+            },
+            Nil -> (),
+        }
+    };
+    let cea = cellNew(embArrs);
+    while (match cellGet(cea) { Nil -> false, _ -> true }) {
+        match cellGet(cea) {
+            Cons(aloc, r) -> {
+                if (listHasStr(cellGet(seenMutLocs), aloc) || listHasStr(cellGet(seenImmLocs), aloc)) {
+                    cellSet(knownMutAlias, true)
+                } else {
+                    cellSet(seenMutLocs, Cons(aloc, cellGet(seenMutLocs)))
+                };
+                cellSet(passedMutArrLocs, addUnique(cellGet(passedMutArrLocs), aloc));
+                cellSet(cea, r)
+            },
+            Nil -> (),
+        }
+    };
+    let cei = cellNew(embImmArrs);
+    while (match cellGet(cei) { Nil -> false, _ -> true }) {
+        match cellGet(cei) {
+            Cons(iloc, r) -> {
+                if (listHasStr(cellGet(seenMutLocs), iloc)) {
+                    cellSet(knownMutAlias, true)
+                } else {
+                    cellSet(seenImmLocs, addUnique(cellGet(seenImmLocs), iloc))
+                };
+                cellSet(cei, r)
+            },
+            Nil -> (),
+        }
+    }
 }
 
 def capSlotCount(n: Int): Int = if (n > 2) 2 else n
@@ -3119,12 +3212,12 @@ def collectMutSlotCounts(ctx: VerifyCtx, ty: Type, visited: List String): List (
     } else if (isMutArrayType(ty)) {
         let eTy = elemTypeOf(ty);
         let key = "MutArr:" + typeKeyForModeled(eTy);
-        let sub = if (typeContainsMutOrImmRec(ctx, eTy, Nil)) collectMutSlotCounts(ctx, eTy, visited) else Nil;
+        let sub = if (typeContainsMutOrImmRec(ctx, eTy, Nil)) upgradeSlotCountsToMulti(collectMutSlotCounts(ctx, eTy, visited)) else Nil;
         addSlotCount(sub, key, 1)
     } else if (isArrayType(ty)) {
         let eTy = elemTypeOf(ty);
         let key = "ImmArr:" + typeKeyForModeled(eTy);
-        let sub = if (typeContainsMutOrImmRec(ctx, eTy, Nil)) collectMutSlotCounts(ctx, eTy, visited) else Nil;
+        let sub = if (typeContainsMutOrImmRec(ctx, eTy, Nil)) upgradeSlotCountsToMulti(collectMutSlotCounts(ctx, eTy, visited)) else Nil;
         addSlotCount(sub, key, 1)
     } else match ty {
         TyArr(_, _, _) -> Nil,
@@ -4239,55 +4332,15 @@ def evalUserOrUnknownCallDir(
                                                             let embArrs: Cell (List String) = cellNew(Nil);
                                                             let embImmArrs: Cell (List String) = cellNew(Nil);
                                                             let subUnk = cellNew(false);
-                                                            collectMutAndImmLocsFromSym(st1, innerSym, embCells, embArrs, embImmArrs, subUnk, [asmt]);
+                                                            collectMutAndImmLocsFromSym(ctx, st1, innerSym, eTy, embCells, embArrs, embImmArrs, subUnk, [asmt]);
                                                             if (cellGet(subUnk)) {
                                                                 cellSet(unknownMutContainer, true);
                                                                 cellSet(paramHasUnknownSlot, true)
                                                             } else ();
-                                                            let cec = cellNew(cellGet(embCells));
-                                                            while (match cellGet(cec) { Nil -> false, _ -> true }) {
-                                                                match cellGet(cec) {
-                                                                    Cons(cloc, r) -> {
-                                                                        if (listHasStr(cellGet(seenMutLocs), cloc) || listHasStr(cellGet(seenImmLocs), cloc)) {
-                                                                            cellSet(knownMutAlias, true)
-                                                                        } else {
-                                                                            cellSet(seenMutLocs, Cons(cloc, cellGet(seenMutLocs)))
-                                                                        };
-                                                                        cellSet(passedCellLocs, addUnique(cellGet(passedCellLocs), cloc));
-                                                                        cellSet(cec, r)
-                                                                    },
-                                                                    Nil -> (),
-                                                                }
-                                                            };
-                                                            let cea = cellNew(cellGet(embArrs));
-                                                            while (match cellGet(cea) { Nil -> false, _ -> true }) {
-                                                                match cellGet(cea) {
-                                                                    Cons(aloc, r) -> {
-                                                                        if (listHasStr(cellGet(seenMutLocs), aloc) || listHasStr(cellGet(seenImmLocs), aloc)) {
-                                                                            cellSet(knownMutAlias, true)
-                                                                        } else {
-                                                                            cellSet(seenMutLocs, Cons(aloc, cellGet(seenMutLocs)))
-                                                                        };
-                                                                        cellSet(passedMutArrLocs, addUnique(cellGet(passedMutArrLocs), aloc));
-                                                                        cellSet(cea, r)
-                                                                    },
-                                                                    Nil -> (),
-                                                                }
-                                                            };
-                                                            let cei = cellNew(cellGet(embImmArrs));
-                                                            while (match cellGet(cei) { Nil -> false, _ -> true }) {
-                                                                match cellGet(cei) {
-                                                                    Cons(iloc, r) -> {
-                                                                        if (listHasStr(cellGet(seenMutLocs), iloc)) {
-                                                                            cellSet(knownMutAlias, true)
-                                                                        } else {
-                                                                            cellSet(seenImmLocs, addUnique(cellGet(seenImmLocs), iloc))
-                                                                        };
-                                                                        cellSet(cei, r)
-                                                                    },
-                                                                    Nil -> (),
-                                                                }
-                                                            }
+                                                            recordVisitedMutAndImmLocs(
+                                                                cellGet(embCells), cellGet(embArrs), cellGet(embImmArrs),
+                                                                seenMutLocs, seenImmLocs, passedCellLocs, passedMutArrLocs, knownMutAlias
+                                                            )
                                                         },
                                                         None -> {
                                                             cellSet(unknownMutContainer, true);
@@ -4308,55 +4361,15 @@ def evalUserOrUnknownCallDir(
                                         let embArrs: Cell (List String) = cellNew(Nil);
                                         let embImmArrs: Cell (List String) = cellNew(Nil);
                                         let subUnk = cellNew(false);
-                                        collectMutAndImmLocsFromSym(st1, asmt, embCells, embArrs, embImmArrs, subUnk, Nil);
+                                        collectMutAndImmLocsFromSym(ctx, st1, asmt, pty, embCells, embArrs, embImmArrs, subUnk, Nil);
                                         if (cellGet(subUnk)) {
                                             cellSet(paramHasUnknownSlot, true);
                                             if (hasNestedMut) cellSet(unknownMutContainer, true) else ()
                                         } else ();
-                                        let cec = cellNew(cellGet(embCells));
-                                        while (match cellGet(cec) { Nil -> false, _ -> true }) {
-                                            match cellGet(cec) {
-                                                Cons(cloc, r) -> {
-                                                    if (listHasStr(cellGet(seenMutLocs), cloc) || listHasStr(cellGet(seenImmLocs), cloc)) {
-                                                        cellSet(knownMutAlias, true)
-                                                    } else {
-                                                        cellSet(seenMutLocs, Cons(cloc, cellGet(seenMutLocs)))
-                                                    };
-                                                    cellSet(passedCellLocs, addUnique(cellGet(passedCellLocs), cloc));
-                                                    cellSet(cec, r)
-                                                },
-                                                Nil -> (),
-                                            }
-                                        };
-                                        let cea = cellNew(cellGet(embArrs));
-                                        while (match cellGet(cea) { Nil -> false, _ -> true }) {
-                                            match cellGet(cea) {
-                                                Cons(aloc, r) -> {
-                                                    if (listHasStr(cellGet(seenMutLocs), aloc) || listHasStr(cellGet(seenImmLocs), aloc)) {
-                                                        cellSet(knownMutAlias, true)
-                                                    } else {
-                                                        cellSet(seenMutLocs, Cons(aloc, cellGet(seenMutLocs)))
-                                                    };
-                                                    cellSet(passedMutArrLocs, addUnique(cellGet(passedMutArrLocs), aloc));
-                                                    cellSet(cea, r)
-                                                },
-                                                Nil -> (),
-                                            }
-                                        };
-                                        let cei = cellNew(cellGet(embImmArrs));
-                                        while (match cellGet(cei) { Nil -> false, _ -> true }) {
-                                            match cellGet(cei) {
-                                                Cons(iloc, r) -> {
-                                                    if (listHasStr(cellGet(seenMutLocs), iloc)) {
-                                                        cellSet(knownMutAlias, true)
-                                                    } else {
-                                                        cellSet(seenImmLocs, addUnique(cellGet(seenImmLocs), iloc))
-                                                    };
-                                                    cellSet(cei, r)
-                                                },
-                                                Nil -> (),
-                                            }
-                                        }
+                                        recordVisitedMutAndImmLocs(
+                                            cellGet(embCells), cellGet(embArrs), cellGet(embImmArrs),
+                                            seenMutLocs, seenImmLocs, passedCellLocs, passedMutArrLocs, knownMutAlias
+                                        )
                                     } else if (isImmArrParam) {
                                         match assocGet(st1.stArrLens, asmt) {
                                             Some(_) -> {
@@ -4984,7 +4997,13 @@ def evalUserOrUnknownCallDir(
                                                 cellSet(passedCellLocs, addUnique(cellGet(passedCellLocs), loc));
                                                 if (typeContainsMutableRec(ctx, elemTypeOf(aty), Nil) || isArrayType(elemTypeOf(aty))) {
                                                     if (innerSym == "__unknown_nonscalar") cellSet(unknownMutContainer, true)
-                                                    else collectMutLocsFromSym(st1, innerSym, passedCellLocs, passedMutArrLocs, unknownMutContainer, [loc])
+                                                    else {
+                                                        let dummyImm: Cell (List String) = cellNew(Nil);
+                                                        collectMutAndImmLocsFromSym(
+                                                            ctx, st1, innerSym, elemTypeOf(aty),
+                                                            passedCellLocs, passedMutArrLocs, dummyImm, unknownMutContainer, [loc]
+                                                        )
+                                                    }
                                                 } else ()
                                             },
                                             None -> cellSet(unknownMutContainer, true),
@@ -5000,7 +5019,11 @@ def evalUserOrUnknownCallDir(
                                             None -> cellSet(unknownMutContainer, true),
                                         }
                                     } else if (typeContainsMutableRec(ctx, aty, Nil)) {
-                                        collectMutLocsFromSym(st1, loc, passedCellLocs, passedMutArrLocs, unknownMutContainer, Nil)
+                                        let dummyImm: Cell (List String) = cellNew(Nil);
+                                        collectMutAndImmLocsFromSym(
+                                            ctx, st1, loc, aty,
+                                            passedCellLocs, passedMutArrLocs, dummyImm, unknownMutContainer, Nil
+                                        )
                                     } else (),
                                 None ->
                                     if (typeContainsMutableRec(ctx, aty, Nil)) cellSet(unknownMutContainer, true) else (),
@@ -5534,22 +5557,59 @@ def buildAdtVerifyMaps(
     (ctorTags, ctorAdt, ctorFtys, adtCounts, adtTps)
 }
 
-def isSpanInVerifyScope(sp: Span, entryFile: String, scopeDir: String): Bool =
+def stripTrailingPathSeps(p: String): String = {
+    let n = strLen(p);
+    let hi = cellNew(n);
+    while (cellGet(hi) > 1 && (strByteAt(p, cellGet(hi) - 1) == 47 || strByteAt(p, cellGet(hi) - 1) == 92)) {
+        cellSet(hi, cellGet(hi) - 1)
+    };
+    if (cellGet(hi) == n) p else strSlice(p, 0, cellGet(hi))
+}
+
+def pathMatchesScopeDir(sfPath: String, rawDir: String): Bool = {
+    let d = stripTrailingPathSeps(rawDir);
+    if (d == "") false
+    else if (d == ".") {
+        let s = stripTrailingPathSeps(sfPath);
+        s == "." || strStartsWith(s, "./") || strStartsWith(s, ".\\")
+        || (match strIndexOfByte(s, 47, 0) { Some(_) -> false, None -> match strIndexOfByte(s, 92, 0) { Some(_) -> false, None -> true } })
+    } else {
+        let s = stripTrailingPathSeps(sfPath);
+        s == d || strStartsWith(s, d + "/") || strStartsWith(s, d + "\\")
+    }
+}
+
+def isSpanInVerifyScopes(sp: Span, entryFile: String, scopeDirs: List String): Bool =
     match diagGetFile(sp.fileId) {
         Some(sf) ->
             if (strStartsWith(sf.sfPath, "<stdlib") || strStartsWith(sf.sfPath, "<builtin")) false
             else if (sf.sfPath == entryFile) true
-            else if (strLen(scopeDir) > 0) strStartsWith(sf.sfPath, scopeDir)
-            else true,
+            else match scopeDirs {
+                Nil -> true,
+                _ -> {
+                    let hit = cellNew(false);
+                    let cd = cellNew(scopeDirs);
+                    while (!cellGet(hit) && match cellGet(cd) { Nil -> false, _ -> true }) {
+                        match cellGet(cd) {
+                            Cons(dir, r) -> {
+                                if (pathMatchesScopeDir(sf.sfPath, dir)) cellSet(hit, true) else ();
+                                cellSet(cd, r)
+                            },
+                            Nil -> (),
+                        }
+                    };
+                    cellGet(hit)
+                },
+            },
         None -> false,
     }
 
-def isUserFnToVerify(fd: FunDef, entryFile: String, scopeDir: String): Bool =
+def isUserFnToVerify(fd: FunDef, entryFile: String, scopeDirs: List String): Bool =
     if ((strStartsWith(fd.fnName, "__") && !strStartsWith(fd.fnName, "__inst_"))
         || strStartsWith(fd.fnName, "$derive")
         || strStartsWith(fd.fnName, "std.")
         || strStartsWith(fd.fnName, "sys.")) false
-    else isSpanInVerifyScope(fd.fnSpan, entryFile, scopeDir)
+    else isSpanInVerifyScopes(fd.fnSpan, entryFile, scopeDirs)
 
 def fnMatchesSingleName(name: String, filters: List String): Bool = match filters {
     Nil -> true,
@@ -5603,7 +5663,7 @@ def isMarkedOrNestedVerifiedFn(prog: CoreProgram, name: String): Bool =
         },
     }
 
-def scopeHasMarkedVerifiedFn(prog: CoreProgram, entryFile: String, scopeDir: String): Bool = {
+def scopeHasMarkedVerifiedFn(prog: CoreProgram, entryFile: String, scopeDirs: List String): Bool = {
     let hit = cellNew(false);
     let cf = cellNew(prog.coreFnNames);
     while (!cellGet(hit) && match cellGet(cf) { Nil -> false, _ -> true }) {
@@ -5611,7 +5671,7 @@ def scopeHasMarkedVerifiedFn(prog: CoreProgram, entryFile: String, scopeDir: Str
             Cons(nm, r) -> {
                 match strMapGet(prog.coreFns, nm) {
                     Some(fd) ->
-                        if (isUserFnToVerify(fd, entryFile, scopeDir) && isMarkedOrNestedVerifiedFn(prog, nm)) {
+                        if (isUserFnToVerify(fd, entryFile, scopeDirs) && isMarkedOrNestedVerifiedFn(prog, nm)) {
                             cellSet(hit, true)
                         } else (),
                     None -> (),
@@ -5625,7 +5685,7 @@ def scopeHasMarkedVerifiedFn(prog: CoreProgram, entryFile: String, scopeDir: Str
     while (!cellGet(hit) && match cellGet(cu) { Nil -> false, _ -> true }) {
         match cellGet(cu) {
             Cons((_, psp, pVer), r) -> {
-                if (pVer && isSpanInVerifyScope(psp, entryFile, scopeDir)) cellSet(hit, true) else ();
+                if (pVer && isSpanInVerifyScopes(psp, entryFile, scopeDirs)) cellSet(hit, true) else ();
                 cellSet(cu, r)
             },
             Nil -> (),
@@ -5650,14 +5710,14 @@ def shouldSelectFnForVerify(
             else true,
     }
 
-pub def collectUserVerifyFnNames(
+pub def collectUserVerifyFnNamesWithScopes(
     prog: CoreProgram,
     entryFile: String,
-    scopeDir: String,
+    scopeDirs: List String,
     fnFilters: List String,
     verifyAll: Bool
 ): List String = {
-    let hasMarked = scopeHasMarkedVerifiedFn(prog, entryFile, scopeDir);
+    let hasMarked = scopeHasMarkedVerifiedFn(prog, entryFile, scopeDirs);
     let outRev: Cell (List String) = cellNew(Nil);
     let cf = cellNew(prog.coreFnNames);
     while (match cellGet(cf) { Nil -> false, _ -> true }) {
@@ -5666,7 +5726,7 @@ pub def collectUserVerifyFnNames(
                 match strMapGet(prog.coreFns, nm) {
                     Some(fd) -> {
                         let isVer = isMarkedOrNestedVerifiedFn(prog, nm);
-                        if (isUserFnToVerify(fd, entryFile, scopeDir)
+                        if (isUserFnToVerify(fd, entryFile, scopeDirs)
                             && shouldSelectFnForVerify(prog, nm, isVer, fnFilters, verifyAll, hasMarked)) {
                             cellSet(outRev, Cons(nm, cellGet(outRev)))
                         } else ()
@@ -5681,10 +5741,23 @@ pub def collectUserVerifyFnNames(
     listRev(cellGet(outRev))
 }
 
-pub def verifyCoreProgram(
+pub def collectUserVerifyFnNames(
     prog: CoreProgram,
     entryFile: String,
     scopeDir: String,
+    fnFilters: List String,
+    verifyAll: Bool
+): List String =
+    collectUserVerifyFnNamesWithScopes(
+        prog, entryFile,
+        if (strLen(scopeDir) > 0) [scopeDir] else Nil,
+        fnFilters, verifyAll
+    )
+
+pub def verifyCoreProgramWithScopes(
+    prog: CoreProgram,
+    entryFile: String,
+    scopeDirs: List String,
     jsonOut: Bool,
     solverBin: String,
     timeoutMs: Int,
@@ -5692,7 +5765,7 @@ pub def verifyCoreProgram(
     fnFilters: List String,
     verifyAll: Bool
 ): Result Int String = {
-    let hasMarked = scopeHasMarkedVerifiedFn(prog, entryFile, scopeDir);
+    let hasMarked = scopeHasMarkedVerifiedFn(prog, entryFile, scopeDirs);
     let specs: StrMap FnSpec = strMapNew();
     let callGraph: StrMap (List String) = strMapNew();
     let userFnsRev: Cell (List FnSpec) = cellNew(Nil);
@@ -5707,7 +5780,7 @@ pub def verifyCoreProgram(
                         strMapInsert(specs, nm, sp);
                         strMapInsert(callGraph, nm, collectDirectCallees(sp.fsBody, Nil));
                         let isVer = isMarkedOrNestedVerifiedFn(prog, nm);
-                        if (isUserFnToVerify(fd, entryFile, scopeDir)
+                        if (isUserFnToVerify(fd, entryFile, scopeDirs)
                             && shouldSelectFnForVerify(prog, nm, isVer, fnFilters, verifyAll, hasMarked)) {
                             cellSet(userFnsRev, Cons(sp, cellGet(userFnsRev)))
                         } else ()
@@ -5725,7 +5798,7 @@ pub def verifyCoreProgram(
     while (match cellGet(cu) { Nil -> false, _ -> true }) {
         match cellGet(cu) {
             Cons((pnm, psp, pVer), r) -> {
-                if (isSpanInVerifyScope(psp, entryFile, scopeDir)
+                if (isSpanInVerifyScopes(psp, entryFile, scopeDirs)
                     && shouldSelectFnForVerify(prog, pnm, pVer, fnFilters, verifyAll, hasMarked)) {
                     cellSet(selectedUnseededRev, Cons((pnm, psp), cellGet(selectedUnseededRev)))
                 } else ();
