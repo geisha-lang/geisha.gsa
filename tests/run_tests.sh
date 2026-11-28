@@ -8170,6 +8170,9 @@ EOF
 cat > "$TMP_DIR/t51_anc/src/main.gsa" << 'EOF'
 def main(): Void = ()
 EOF
+cat > "$TMP_DIR/t51_anc/foo.gsa" << 'EOF'
+pub def label(): String = "local-root"
+EOF
 cat > "$TMP_DIR/t51_anc/scratch/foo.gsa" << 'EOF'
 pub def label(): String = "sibling"
 EOF
@@ -8185,6 +8188,23 @@ if command -v node >/dev/null 2>&1; then
     (cd "$TMP_DIR/t51_anc/scratch" && "$ABS_GEISHA_T51" --target js --src-root . -o "$TMP_DIR/t51_sib.mjs" main.gsa)
     assert_eq "cli_src_root_sibling_beats_ancestor_dep_js" "sibling" "$(node "$TMP_DIR/t51_sib.mjs")"
 fi
+(cd "$TMP_DIR/t51_anc/scratch" && "$ABS_GEISHA_T51" --src-root "$TMP_DIR/t51_anc" --runtime "$ABS_RT_T51" -o "$TMP_DIR/t51_proj$EXE_EXT" main.gsa)
+assert_eq "cli_src_root_manifest_loads_dep_native" "dependency" "$("$TMP_DIR/t51_proj$EXE_EXT")"
+printf 'version = [\n' > "$TMP_DIR/t51_anc/geisha.lock"
+if (cd "$TMP_DIR/t51_anc/scratch" && "$ABS_GEISHA_T51" --src-root "$TMP_DIR/t51_anc" --runtime "$ABS_RT_T51" -o "$TMP_DIR/t51_badlock$EXE_EXT" main.gsa) >/dev/null 2>&1; then
+    echo "FAIL [cli_src_root_bad_lock_fail_closed]: expected failure on corrupt geisha.lock, but succeeded!" >&2
+    exit 1
+fi
+T51_BADLOCK_JSON="$(cd "$TMP_DIR/t51_anc/scratch" && "$ABS_GEISHA_T51" check --json --src-root "$TMP_DIR/t51_anc" main.gsa || true)"
+case "$T51_BADLOCK_JSON" in
+    *'"ok":false'*'"TOML error'*) ;;
+    *) echo "FAIL [cli_src_root_bad_lock_check_json]: expected ok:false TOML error, got: $T51_BADLOCK_JSON" >&2; exit 1 ;;
+esac
+(cd "$TMP_DIR/t51_anc/scratch" && "$ABS_GEISHA_T51" --src-root . --runtime "$ABS_RT_T51" -o "$TMP_DIR/t51_sib_badlock$EXE_EXT" main.gsa)
+assert_eq "cli_src_root_subdir_isolated_from_bad_lock" "sibling" "$("$TMP_DIR/t51_sib_badlock$EXE_EXT")"
+(cd "$TMP_DIR/t51_anc/scratch" && "$ABS_GEISHA_T51" --src-root "$TMP_DIR/t51_anc" --pkg "foo=$TMP_DIR/t51_anc/dep/src" --runtime "$ABS_RT_T51" -o "$TMP_DIR/t51_pkg_override$EXE_EXT" main.gsa)
+assert_eq "cli_src_root_explicit_pkg_overrides_bad_lock" "dependency" "$("$TMP_DIR/t51_pkg_override$EXE_EXT")"
+rm -f "$TMP_DIR/t51_anc/geisha.lock"
 
 # Diagnostic spans & overflow hints: `-2147483649` full span, `[1,2147483648]` overflow hint, `open m.` EOF ident
 cat > "$TMP_DIR/t51_neg_ovf.gsa" << 'EOF'
