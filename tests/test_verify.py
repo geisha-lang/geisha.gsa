@@ -2895,47 +2895,138 @@ def main() -> int:
                 f"E12 Round 4 JS run failed:\n{r_e12_jr.stdout}\n{r_e12_jr.stderr}"
             )
 
-        # 12.2 Contracted predicate helpers MUST still execute their own contracts on boundary/empty calls!
-        for neg_nm, neg_src_txt, exp_msg in [
-            (
-                "e12_pred_ens_boundary",
-                "def badBelow(i: Int, cap: Int): Bool\n"
-                "    ensures r -> i < 4\n"
-                "= i < cap\n"
-                "def caller(): Void\n"
-                "    ensures forall (i: Int) -> (0 <= i && badBelow(i, 4)) ==> i < 4\n"
-                "= ()\n"
-                "def main(): Void = caller()\n",
-                "ensures violated",
-            ),
-            (
-                "e12_pred_ens_empty",
-                "def badBelow0(i: Int, cap: Int): Bool\n"
-                "    ensures r -> cap > 0\n"
-                "= i < cap\n"
-                "def caller0(): Void\n"
-                "    ensures forall (i: Int) -> (0 <= i && badBelow0(i, 0)) ==> false\n"
-                "= ()\n"
-                "def main(): Void = caller0()\n",
-                "ensures violated",
-            ),
-        ]:
-            neg_f = tmp / f"{neg_nm}.gsa"
-            neg_f.write_text(neg_src_txt, encoding="utf-8", newline="\n")
-            neg_b = tmp / (f"{neg_nm}.exe" if sys.platform == "win32" else neg_nm)
-            assert run([geisha, "--contracts=check", "--runtime", runtime, "-o", str(neg_b), str(neg_f)]).returncode == 0
-            r_nb = run([str(neg_b)])
-            assert r_nb.returncode != 0 and exp_msg in (r_nb.stdout + r_nb.stderr), (
-                f"E12 {neg_nm} native expected {exp_msg!r}, got rc={r_nb.returncode}: {r_nb.stdout}\n{r_nb.stderr}"
+        # 12.2 Contracted predicate helpers MUST NEVER narrow away unproved postconditions!
+        #   - When followed by an explicit cap (`&& i < 8`), all 8 reachable calls run and catch `i < 5` at `i = 5`!
+        #   - When NOT followed by an explicit cap (`0 <= i && badBelow(i, 2)`), `--contracts=check` rejects at compile time!
+        e12_unp_cap = tmp / "e12_unproved_with_cap.gsa"
+        e12_unp_cap.write_text(
+            "def badBelow(i: Int, cap: Int): Bool\n"
+            "    ensures r -> i < 5\n"
+            "= i < cap\n"
+            "def caller(): Void\n"
+            "    ensures forall (i: Int) -> (0 <= i && badBelow(i, 2) && i < 8) ==> i < 2\n"
+            "= ()\n"
+            "def main(): Void = caller()\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        e12_uc_bin = tmp / ("e12_uc.exe" if sys.platform == "win32" else "e12_uc")
+        assert run([geisha, "--contracts=check", "--runtime", runtime, "-o", str(e12_uc_bin), str(e12_unp_cap)]).returncode == 0
+        r_e12_uc = run([str(e12_uc_bin)])
+        assert r_e12_uc.returncode != 0 and "ensures violated" in (r_e12_uc.stdout + r_e12_uc.stderr)
+        if shutil.which("node"):
+            e12_uc_js = tmp / "e12_uc.mjs"
+            assert run([geisha, "--contracts=check", "--target", "js", "-o", str(e12_uc_js), str(e12_unp_cap)]).returncode == 0
+            r_e12_ucj = run(["node", str(e12_uc_js)])
+            assert r_e12_ucj.returncode != 0 and "ensures violated" in (r_e12_ucj.stdout + r_e12_ucj.stderr)
+
+        e12_unp_nocap = tmp / "e12_unproved_nocap.gsa"
+        e12_unp_nocap.write_text(
+            "def badBelow(i: Int, cap: Int): Bool\n"
+            "    ensures r -> i < 5\n"
+            "= i < cap\n"
+            "def caller(): Void\n"
+            "    ensures forall (i: Int) -> (0 <= i && badBelow(i, 2)) ==> i < 2\n"
+            "= ()\n"
+            "def main(): Void = caller()\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        r_e12_unc = run([geisha, "--contracts=check", "--runtime", runtime, "-o", str(tmp / "e12_unc"), str(e12_unp_nocap)])
+        assert r_e12_unc.returncode != 0 and "cannot safely hoist" in (r_e12_unc.stdout + r_e12_unc.stderr)
+
+        # 12.3 Round 5 regressions: `predicate_trace` (all 8 calls executed), `snapshot_cap` (`old` in bound ensures),
+        # `countdown_cap` (recursive `decreases` bound after `0 <= i`), `quant_local_snapshot` (`old(current())` singleton),
+        # and `adjacent` (`above(i, k) && below(i, k + 1)` with tautological `ensures`)!
+        e13_r5 = tmp / "e13_round5.gsa"
+        e13_r5.write_text(
+            "def belowEight(i: Int, cap: Int): Bool\n"
+            "    ensures r -> r == (i < cap)\n"
+            "= i < cap\n"
+            "verified def checkEight(): Void\n"
+            "    ensures forall (i: Int) -> (0 <= i && i / 2 < 4 && belowEight(i, 2) && i < 8) ==> i < 2\n"
+            "= ()\n"
+            "\n"
+            "def capOld(n: Int): Int\n"
+            "    ensures r -> r == old(n)\n"
+            "= n\n"
+            "verified def hasThreeOld(): Void\n"
+            "    ensures exists (i: Int) -> 0 <= i && i < capOld(4) && i == 3\n"
+            "= ()\n"
+            "\n"
+            "def capRec(n: Int): Int\n"
+            "    requires n >= 0\n"
+            "    decreases n\n"
+            "    ensures r -> r == 4\n"
+            "= if (n == 0) 4 else capRec(n - 1)\n"
+            "verified def hasThreeRec(): Void\n"
+            "    ensures exists (i: Int) -> 0 <= i && i < capRec(1) && i == 3\n"
+            "= ()\n"
+            "\n"
+            "def sample: Cell Int = cellNew(10)\n"
+            "def current(): Int = cellGet(sample)\n"
+            "def increase(): Void\n"
+            "    ensures forall (i: Int) -> (old(current()) <= i && i <= old(current())) ==> i + 1 == current()\n"
+            "= cellSet(sample, current() + 1)\n"
+            "\n"
+            "def above(i: Int, k: Int): Bool\n"
+            "    ensures r -> r == (i > k)\n"
+            "= i > k\n"
+            "def below(i: Int, k: Int): Bool\n"
+            "    ensures r -> r == (i < k)\n"
+            "= i < k\n"
+            "verified def emptyAdj(k: Int): Void\n"
+            "    requires k < 2147483647\n"
+            "    ensures !(exists (i: Int) -> above(i, k) && below(i, k + 1))\n"
+            "    ensures exists (i: Int) -> above(i, k) && i <= k + 1 && i == k + 1\n"
+            "= ()\n"
+            "\n"
+            "def main(): Void = {\n"
+            "    checkEight();\n"
+            "    hasThreeOld();\n"
+            "    hasThreeRec();\n"
+            "    increase();\n"
+            "    increase();\n"
+            "    emptyAdj(-2147483648);\n"
+            "    emptyAdj(4);\n"
+            "    emptyAdj(2147483646);\n"
+            "    printLn(\"ok\")\n"
+            "}\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        e13_bin = tmp / ("e13_r5.exe" if sys.platform == "win32" else "e13_r5")
+        r_e13_b = run([geisha, "--contracts=check", "--runtime", runtime, "-o", str(e13_bin), str(e13_r5)])
+        assert r_e13_b.returncode == 0, f"E13 Round 5 native build failed:\n{r_e13_b.stdout}\n{r_e13_b.stderr}"
+        r_e13_n = run([str(e13_bin)])
+        assert r_e13_n.returncode == 0 and r_e13_n.stdout.strip() == "ok", (
+            f"E13 Round 5 native run failed:\n{r_e13_n.stdout}\n{r_e13_n.stderr}"
+        )
+        if shutil.which("node"):
+            e13_js = tmp / "e13_r5.mjs"
+            r_e13_jb = run([geisha, "--contracts=check", "--target", "js", "-o", str(e13_js), str(e13_r5)])
+            assert r_e13_jb.returncode == 0, f"E13 Round 5 JS build failed:\n{r_e13_jb.stdout}\n{r_e13_jb.stderr}"
+            cov_dir = tmp / "e13_cov"
+            cov_dir.mkdir(exist_ok=True)
+            r_e13_jr = subprocess.run(
+                ["node", str(e13_js)],
+                env={**os.environ, "NODE_V8_COVERAGE": str(cov_dir.resolve())},
+                capture_output=True,
+                text=True,
             )
-            if shutil.which("node"):
-                neg_j = tmp / f"{neg_nm}.mjs"
-                assert run([geisha, "--contracts=check", "--target", "js", "-o", str(neg_j), str(neg_f)]).returncode == 0
-                r_nj = run(["node", str(neg_j)])
-                assert r_nj.returncode != 0 and exp_msg in (r_nj.stdout + r_nj.stderr), (
-                    f"E12 {neg_nm} JS expected {exp_msg!r}, got rc={r_nj.returncode}: {r_nj.stdout}\n{r_nj.stderr}"
-                )
-        print("PASS [e9_astra_round1_round2_round3_round4_regressions]")
+            assert r_e13_jr.returncode == 0 and r_e13_jr.stdout.strip() == "ok", (
+                f"E13 Round 5 JS run failed:\n{r_e13_jr.stdout}\n{r_e13_jr.stderr}"
+            )
+            cov_f = max(cov_dir.glob("*.json"), key=lambda p: p.stat().st_mtime_ns)
+            cov_counts = [
+                row["ranges"][0]["count"]
+                for script in json.loads(cov_f.read_text(encoding="utf-8"))["result"]
+                if script["url"] == e13_js.resolve().as_uri()
+                for row in script["functions"]
+                if row["functionName"] == "$f_belowEight"
+            ]
+            assert cov_counts == [8], f"E13 expected $f_belowEight V8 call count [8], got {cov_counts}"
+        print("PASS [e9_astra_round1_to_round5_regressions]")
 
     # ------------------------------------------------------------------
     # D2: Compiler self-check with `--contracts=check` (`geisha_checked`)
