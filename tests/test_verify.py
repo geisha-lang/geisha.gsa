@@ -3188,7 +3188,90 @@ def main() -> int:
         )
         r_e15_pd = run([geisha, "--contracts=check", "--runtime", runtime, "-o", str(tmp / "e15_pd"), str(e15_post_direct)])
         assert r_e15_pd.returncode != 0 and "cannot safely hoist" in (r_e15_pd.stdout + r_e15_pd.stderr)
-        print("PASS [e9_astra_round1_to_round7_regressions]")
+
+        # 12.6 Round 8 regressions:
+        # (a) Binder-independent contracted call (`observed(n)`) after a finite bit-or prefix `(i | 7) == 7`
+        #     MUST preserve all 8 calls even when followed by `i / 2 == -1` (never shrinking to 0 calls!).
+        # (b) Binder-independent contracted call after a provably non-empty prefix (`0 <= i && (i & mask) != 0`)
+        #     MUST catch contract violations when the prefix is reachable even if post-call bounds skip all hits!
+        # (c) Binder-independent contracted call after an opaque unproved filter without covering bounds MUST
+        #     be rejected at compile time.
+        # (d) High-half unsigned right-shift preimages (`(i >>> 1) == 2147483647` -> `[-2, -1]`) MUST compile & pass.
+        e16_r8 = tmp / "e16_round8.gsa"
+        e16_r8.write_text(
+            "def observedIndep(n: Int): Bool\n"
+            "    requires n >= 0\n"
+            "= n >= 0\n"
+            "verified def visitIndep(n: Int): Void\n"
+            "    requires n >= 0\n"
+            "    ensures forall (i: Int) -> (0 <= i && (i | 7) == 7 && observedIndep(n) && i / 2 == -1 && i < 8) ==> i < 8\n"
+            "= ()\n"
+            "verified def lastPair(): Void\n"
+            "    ensures exists (i: Int) -> (i >>> 1) == 2147483647 && i == -1\n"
+            "    ensures exists (i: Int) -> (i >>> 1) >= 2147483647 && i == -2\n"
+            "    ensures !(exists (i: Int) -> (i >>> 1) == -1)\n"
+            "= ()\n"
+            "def main(): Void = { visitIndep(1); lastPair(); printLn(\"ok\") }\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        assert run([geisha, "verify", "--json", "--solver", z3_bin, str(e16_r8)]).returncode == 0
+        e16_bin = tmp / ("e16_r8.exe" if sys.platform == "win32" else "e16_r8")
+        assert run([geisha, "--contracts=check", "--runtime", runtime, "-o", str(e16_bin), str(e16_r8)]).returncode == 0
+        assert run([str(e16_bin)]).returncode == 0
+        if shutil.which("node"):
+            e16_js = tmp / "e16_r8.mjs"
+            assert run([geisha, "--contracts=check", "--target", "js", "-o", str(e16_js), str(e16_r8)]).returncode == 0
+            cov8_dir = tmp / "e16_cov"
+            cov8_dir.mkdir(exist_ok=True)
+            r_e16_jr = subprocess.run(
+                ["node", str(e16_js)],
+                env={**os.environ, "NODE_V8_COVERAGE": str(cov8_dir.resolve())},
+                capture_output=True,
+                text=True,
+            )
+            assert r_e16_jr.returncode == 0 and r_e16_jr.stdout.strip() == "ok"
+            cov8_f = max(cov8_dir.glob("*.json"), key=lambda p: p.stat().st_mtime_ns)
+            cov8_data = json.loads(cov8_f.read_text(encoding="utf-8"))["result"]
+            cnts8 = [
+                row["ranges"][0]["count"]
+                for script in cov8_data
+                for row in script["functions"]
+                if script["url"] == e16_js.resolve().as_uri() and row["functionName"] == "$f_observedIndep"
+            ]
+            assert cnts8 == [8], f"E16 expected $f_observedIndep V8 call count [8], got {cnts8}"
+
+        e16_mask_trap = tmp / "e16_mask_trap.gsa"
+        e16_mask_trap.write_text(
+            "def smallMask(n: Int): Int\n"
+            "    requires n > 0 && n < 4\n"
+            "= n\n"
+            "def checkFlags(mask: Int): Void\n"
+            "    ensures forall (i: Int) -> (0 <= i && (i & mask) != 0 && smallMask(mask) > 0 && i < 4) ==> i < 4\n"
+            "= ()\n"
+            "def main(): Void = checkFlags(4)\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        e16_mt_bin = tmp / ("e16_mt.exe" if sys.platform == "win32" else "e16_mt")
+        assert run([geisha, "--contracts=check", "--runtime", runtime, "-o", str(e16_mt_bin), str(e16_mask_trap)]).returncode == 0
+        assert run([str(e16_mt_bin)]).returncode != 0
+
+        e16_indep_reject = tmp / "e16_indep_reject.gsa"
+        e16_indep_reject.write_text(
+            "def observed(n: Int): Bool\n"
+            "    requires n >= 0\n"
+            "= n >= 0\n"
+            "def badIndep(n: Int): Void\n"
+            "    ensures forall (i: Int) -> (0 <= i && bitPopCount(i) == 3 && observed(n) && i / 2 == -1 && i < 8) ==> i < 8\n"
+            "= ()\n"
+            "def main(): Void = badIndep(-1)\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        r_e16_ir = run([geisha, "--contracts=check", "--runtime", runtime, "-o", str(tmp / "e16_ir"), str(e16_indep_reject)])
+        assert r_e16_ir.returncode != 0 and "cannot safely hoist" in (r_e16_ir.stdout + r_e16_ir.stderr)
+        print("PASS [e9_astra_round1_to_round8_regressions]")
 
     # ------------------------------------------------------------------
     # D2: Compiler self-check with `--contracts=check` (`geisha_checked`)
