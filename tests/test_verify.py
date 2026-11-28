@@ -3271,7 +3271,76 @@ def main() -> int:
         )
         r_e16_ir = run([geisha, "--contracts=check", "--runtime", runtime, "-o", str(tmp / "e16_ir"), str(e16_indep_reject)])
         assert r_e16_ir.returncode != 0 and "cannot safely hoist" in (r_e16_ir.stdout + r_e16_ir.stderr)
-        print("PASS [e9_astra_round1_to_round8_regressions]")
+
+        # 12.7 Round 9 regressions:
+        # (a) Contracted helper `observedHelper(i, n)` whose `requires` is binder-free (`n >= 0`) and body
+        #     `i != -1` yields no bound MUST NOT drop from 8 calls to 0 when followed by `i / 2 == -1`!
+        # (b) Equivalent positive bit-mask guards `(i & mask) > 0`, `0 < (i & mask)`, `(i & mask) >= 1`,
+        #     and `!((i & mask) == 0)` after `0 <= i` MUST compile & preserve reachability!
+        # (c) Uncovered `observedHelper(i, n)` after an opaque filter MUST be rejected at compile time!
+        e17_r9 = tmp / "e17_round9.gsa"
+        e17_r9.write_text(
+            "def observedHelper(i: Int, n: Int): Bool\n"
+            "    requires n >= 0\n"
+            "= i != -1\n"
+            "def positive(n: Int): Int\n"
+            "    requires n > 0\n"
+            "= n\n"
+            "verified def visitHelper(n: Int): Void\n"
+            "    requires n >= 0\n"
+            "    ensures forall (i: Int) -> (0 <= i && i % 8 == i && observedHelper(i, n) && i / 2 == -1 && i < 8) ==> i < 8\n"
+            "= ()\n"
+            "verified def checkPosBits(mask: Int): Void\n"
+            "    requires mask >= 0\n"
+            "    ensures forall (i: Int) -> (0 <= i && (i & mask) > 0 && positive(mask) > 0 && i < 4) ==> i < 4\n"
+            "    ensures forall (i: Int) -> (0 <= i && 1 <= (i & mask) && positive(mask) > 0 && i < 4) ==> i < 4\n"
+            "    ensures forall (i: Int) -> (0 <= i && !((i & mask) == 0) && positive(mask) > 0 && i < 4) ==> i < 4\n"
+            "= ()\n"
+            "def main(): Void = { visitHelper(1); checkPosBits(1); checkPosBits(0); printLn(\"ok\") }\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        assert run([geisha, "verify", "--json", "--solver", z3_bin, str(e17_r9)]).returncode == 0
+        e17_bin = tmp / ("e17_r9.exe" if sys.platform == "win32" else "e17_r9")
+        assert run([geisha, "--contracts=check", "--runtime", runtime, "-o", str(e17_bin), str(e17_r9)]).returncode == 0
+        assert run([str(e17_bin)]).returncode == 0
+        if shutil.which("node"):
+            e17_js = tmp / "e17_r9.mjs"
+            assert run([geisha, "--contracts=check", "--target", "js", "-o", str(e17_js), str(e17_r9)]).returncode == 0
+            cov9_dir = tmp / "e17_cov"
+            cov9_dir.mkdir(exist_ok=True)
+            r_e17_jr = subprocess.run(
+                ["node", str(e17_js)],
+                env={**os.environ, "NODE_V8_COVERAGE": str(cov9_dir.resolve())},
+                capture_output=True,
+                text=True,
+            )
+            assert r_e17_jr.returncode == 0 and r_e17_jr.stdout.strip() == "ok"
+            cov9_f = max(cov9_dir.glob("*.json"), key=lambda p: p.stat().st_mtime_ns)
+            cov9_data = json.loads(cov9_f.read_text(encoding="utf-8"))["result"]
+            cnts9 = [
+                row["ranges"][0]["count"]
+                for script in cov9_data
+                for row in script["functions"]
+                if script["url"] == e17_js.resolve().as_uri() and row["functionName"] == "$f_observedHelper"
+            ]
+            assert cnts9 == [8], f"E17 expected $f_observedHelper V8 call count [8], got {cnts9}"
+
+        e17_helper_reject = tmp / "e17_helper_reject.gsa"
+        e17_helper_reject.write_text(
+            "def observedHelper(i: Int, n: Int): Bool\n"
+            "    requires n >= 0\n"
+            "= i != -1\n"
+            "def badHelper(n: Int): Void\n"
+            "    ensures forall (i: Int) -> (0 <= i && bitPopCount(i) == 3 && observedHelper(i, n) && i / 2 == -1 && i < 8) ==> i < 8\n"
+            "= ()\n"
+            "def main(): Void = badHelper(-1)\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        r_e17_hr = run([geisha, "--contracts=check", "--runtime", runtime, "-o", str(tmp / "e17_hr"), str(e17_helper_reject)])
+        assert r_e17_hr.returncode != 0 and "cannot safely hoist" in (r_e17_hr.stdout + r_e17_hr.stderr)
+        print("PASS [e9_astra_round1_to_round9_regressions]")
 
     # ------------------------------------------------------------------
     # D2: Compiler self-check with `--contracts=check` (`geisha_checked`)
