@@ -1,4 +1,4 @@
-import CoreGeisha.ScopeAlloc
+import CoreGeisha.ContainerExecution
 
 namespace CoreGeisha
 
@@ -134,25 +134,16 @@ structure OwnershipContext where
   buffers : List Ident
   aliases : List BoundBuffer := []
 
-/-- Owner-local effects at Core sites. The epoch equality is carried by the
-    checker output and erased when the executable checker runs. -/
-inductive OwnershipSite where
-  | access (callee : Ident) (index : Nat) (operand : Expr)
-      (bound current : Nat) (live : bound = current)
-  | replace (cell fresh : Ident)
-  | project (owner : Owner) (pattern : Pat) (slots : List Ident) (buffer : Option Ident)
-      (valid : ownerProjection owner pattern = some (slots, buffer))
-
 structure OwnershipReport where
   epoch : Nat
   slots : List Ident := []
   buffers : List Ident := []
   moves : List Ident := []
-  sites : List OwnershipSite := []
+  effects : OwnershipFlow := .pure
 
 private def mergeReport (a b : OwnershipReport) : OwnershipReport :=
   ⟨max a.epoch b.epoch, a.slots ++ b.slots, a.buffers ++ b.buffers,
-    a.moves ++ b.moves, a.sites ++ b.sites⟩
+    a.moves ++ b.moves, .seq a.effects b.effects⟩
 
 private def ownerNamed (env : OwnershipContext) (x : Ident) : Option Owner :=
   env.owners.find? (·.label == x)
@@ -231,7 +222,7 @@ private def verifyCallOwner (input : OwnershipInput) (fn : Ident) (index : Nat)
 -- Full Core expressions enter this interpreter. Epochs only flow forward;
 -- a join forgets aliases whose source could have been replaced.
 mutual
-def checkOwnedExpr (fuel : Nat) (input : OwnershipInput) (env : OwnershipContext) (epoch : Nat)
+def inferOwnedExpr (fuel : Nat) (input : OwnershipInput) (env : OwnershipContext) (epoch : Nat)
     (tailPosition : Bool) (work : Expr) : Option OwnershipReport :=
   match fuel with
   | 0 => none
@@ -241,32 +232,41 @@ def checkOwnedExpr (fuel : Nat) (input : OwnershipInput) (env : OwnershipContext
       if (capturedNames env).contains x then none else some { epoch := epoch }
     | .lam m ps ret e =>
       if (freeVars (.lam m ps ret e)).any ((capturedNames env).contains ·) then none
-      else checkOwnedExpr n ⟨input.plans, [], [], none⟩ ⟨[], [], [], []⟩ epoch true e
+      else do
+        let report ← inferOwnedExpr n ⟨input.plans, [], [], none⟩ ⟨[], [], [], []⟩ epoch true e
+        return { report with effects := .pure }
     | .let_ x init body => do
       if env.aliases.any (·.label == x) then none
       else if ownedRead env init then
-        checkOwnedExpr n input { env with aliases := ⟨x, epoch, false⟩ :: env.aliases } epoch tailPosition body
+        let next ← inferOwnedExpr n input { env with aliases := ⟨x, epoch, false⟩ :: env.aliases }
+          epoch tailPosition body
+        return { next with effects := .bind x init (some false) next.effects }
       else if anyBufferFlavor input env init && definitelyMoves env x body then do
-        let first ← checkOwnedExpr n input env epoch false init
-        let next ← checkOwnedExpr n input { env with aliases := ⟨x, first.epoch, true⟩ :: env.aliases }
+        let first ← inferOwnedExpr n input env epoch false init
+        let next ← inferOwnedExpr n input { env with aliases := ⟨x, first.epoch, true⟩ :: env.aliases }
           first.epoch tailPosition body
-        return mergeReport { first with moves := x :: first.moves } next
+        return mergeReport { first with moves := x :: first.moves }
+          { next with effects := .bind x init (some true) next.effects }
       else if let some group := input.declaredGroups.find? (·.owner == x) then
         match init with
         | .makeData _ _ fields =>
           if fields.map asVar? == group.cells.map (some ∘ Prod.fst) then
-            checkOwnedExpr n input env epoch tailPosition body
+            do
+              let report ← inferOwnedExpr n input env epoch tailPosition body
+              return { report with effects := .bind x init none report.effects }
           else none
         | _ => none
-      else let (first, next) := (init, body)
-           checkOwnedPair n input env epoch tailPosition first next
+      else
+        let first ← inferOwnedExpr n input env epoch false init
+        let next ← inferOwnedExpr n input env first.epoch tailPosition body
+        return mergeReport first { next with effects := .bind x init none next.effects }
     | .cellGet e =>
       match e with
       | .var x =>
         if env.buffers.contains x then none
         else if env.slots.contains x then some { epoch := epoch }
-        else checkOwnedExpr n input env epoch false e
-      | _ => checkOwnedExpr n input env epoch false e
+        else inferOwnedExpr n input env epoch false e
+      | _ => inferOwnedExpr n input env epoch false e
     | .cellSet l r =>
       match l, r with
       | .var x, .var y =>
@@ -274,29 +274,35 @@ def checkOwnedExpr (fuel : Nat) (input : OwnershipInput) (env : OwnershipContext
           match bufferNamed env y with
           | some a =>
             if a.fresh && a.epoch == epoch then
-              some { epoch := epoch + 1, sites := [.replace x y] }
+              some { epoch := epoch + 1, effects := .replace y }
             else none
           | none => none
-        else if env.slots.contains x then checkOwnedExpr n input env epoch false r
+        else if env.slots.contains x then inferOwnedExpr n input env epoch false r
         else checkOwnedPair n input env epoch false l r
       | .var x, _ =>
         if env.buffers.contains x then none
-        else if env.slots.contains x then checkOwnedExpr n input env epoch false r
+        else if env.slots.contains x then inferOwnedExpr n input env epoch false r
         else checkOwnedPair n input env epoch false l r
       | _, _ => checkOwnedPair n input env epoch false l r
     | .applyDir f args => do
-      let (result, usedOwner) ← checkOwnedArgs n input env epoch f 0 tailPosition args false
+      let (result, usedOwner, operands) ← checkOwnedArgs n input env epoch f 0 tailPosition args false
       let intendedBorrow := (input.plans.find? (·.name == f)).any (·.borrower.isSome)
       if usedOwner != intendedBorrow then none
       else if (scopeBuiltin f).isSome then
-        if result.epoch == epoch then some result else none
+        if result.epoch == epoch then
+          let effects := operands.foldl
+            (fun code (source, index) => .seq code (.access source f index args)) result.effects
+          some { result with effects }
+        else none
       else
         let replaces := usedOwner && input.tracked.any (fun name => args.any (fun arg => asVar? arg == some name))
-        return { result with epoch := if replaces then result.epoch + 1 else result.epoch }
+        return if replaces then
+          { result with epoch := result.epoch + 1, effects := .seq result.effects (.call f args) }
+        else result
     | .match_ (.var x) [(pat, body)] =>
       match ownerNamed env x with
       | some owner =>
-        match valid : ownerProjection owner pat with
+        match ownerProjection owner pat with
         | none => none
         | some (slots, owned) =>
           if !noDupIdents (capturedNames env ++ slots) then none else do
@@ -304,36 +310,45 @@ def checkOwnedExpr (fuel : Nat) (input : OwnershipInput) (env : OwnershipContext
             let projected := { env with
               slots := env.slots ++ slots
               buffers := env.buffers ++ buffers }
-            let flow ← checkOwnedExpr n input projected epoch tailPosition body
-            let sites := if input.tracked == some owner.label then
-                .project owner pat slots owned valid :: flow.sites
-              else flow.sites
-            return { flow with slots := slots ++ flow.slots, buffers := buffers ++ flow.buffers, sites }
+            let flow ← inferOwnedExpr n input projected epoch tailPosition body
+            return { flow with
+              slots := slots ++ flow.slots
+              buffers := buffers ++ flow.buffers
+              effects := .project x pat flow.effects }
       | none => do
-        let before ← checkOwnedExpr n input env epoch false (.var x)
-        let after ← checkOwnedArms n input env before.epoch tailPosition [(pat, body)]
-        return mergeReport before after
+        let before ← inferOwnedExpr n input env epoch false (.var x)
+        let (after, checkedArms) ← checkOwnedArms n input env before.epoch tailPosition [(pat, body)]
+        return mergeReport before { after with effects := .match_ (.var x) checkedArms }
     | .match_ scrut arms => do
-      let before ← checkOwnedExpr n input env epoch false scrut
-      let after ← checkOwnedArms n input env before.epoch tailPosition arms
-      return mergeReport before after
+      let before ← inferOwnedExpr n input env epoch false scrut
+      let (after, checkedArms) ← checkOwnedArms n input env before.epoch tailPosition arms
+      return mergeReport before { after with effects := .match_ scrut checkedArms }
     | .if_ c t e => do
-      let before ← checkOwnedExpr n input env epoch false c
-      let yes ← checkOwnedExpr n input env before.epoch tailPosition t
-      let no ← checkOwnedExpr n input env before.epoch tailPosition e
-      return mergeReport before (mergeReport yes no)
+      let before ← inferOwnedExpr n input env epoch false c
+      let yes ← inferOwnedExpr n input env before.epoch tailPosition t
+      let no ← inferOwnedExpr n input env before.epoch tailPosition e
+      return mergeReport before { mergeReport yes no with effects := .branch c yes.effects no.effects }
     | .while_ c b => do
-      let done ← checkOwnedPair n input env epoch false c b
+      let test ← inferOwnedExpr n input env epoch false c
+      let body ← inferOwnedExpr n input env test.epoch false b
+      let done := { mergeReport test body with effects := .loop c test.effects body.effects }
       if done.epoch != epoch && (freeVars (.while_ c b)).any (fun name => (bufferNamed env name).isSome)
         then none else some done
     | .block es => checkOwnedList n input env epoch tailPosition es
     | .tuple es | .makeData _ _ es | .concPrim _ es => checkOwnedList n input env epoch false es
     | .apply f es => do
-      let left ← checkOwnedExpr n input env epoch false f
+      let left ← inferOwnedExpr n input env epoch false f
       let right ← checkOwnedList n input env left.epoch false es
       return mergeReport left right
-    | .bin _ a b => checkOwnedPair n input env epoch false a b
-    | .getTag e | .un _ e | .cellNew e | .spawn e | .await e => checkOwnedExpr n input env epoch false e
+    | .bin op a b => do
+      let left ← inferOwnedExpr n input env epoch false a
+      let right ← inferOwnedExpr n input env left.epoch false b
+      let effects := match op with
+        | .and => .branch a right.effects .pure
+        | .or => .branch a .pure right.effects
+        | _ => right.effects
+      return mergeReport left { right with effects }
+    | .getTag e | .un _ e | .cellNew e | .spawn e | .await e => inferOwnedExpr n input env epoch false e
     | _ => some { epoch := epoch }
 
 def checkOwnedPair (fuel : Nat) (input : OwnershipInput) (env : OwnershipContext) (epoch : Nat)
@@ -342,8 +357,8 @@ def checkOwnedPair (fuel : Nat) (input : OwnershipInput) (env : OwnershipContext
   | 0 => none
   | n + 1 =>
     do
-      let first ← checkOwnedExpr n input env epoch false left
-      let next ← checkOwnedExpr n input env first.epoch tailPosition right
+      let first ← inferOwnedExpr n input env epoch false left
+      let next ← inferOwnedExpr n input env first.epoch tailPosition right
       return mergeReport first next
 
 def checkOwnedList (fuel : Nat) (input : OwnershipInput) (env : OwnershipContext) (epoch : Nat)
@@ -353,50 +368,62 @@ def checkOwnedList (fuel : Nat) (input : OwnershipInput) (env : OwnershipContext
   | n + 1 =>
     match work with
     | [] => some { epoch := epoch }
-    | [e] => checkOwnedExpr n input env epoch tailPosition e
+    | [e] => inferOwnedExpr n input env epoch tailPosition e
     | e :: rest => do
-      let first ← checkOwnedExpr n input env epoch false e
+      let first ← inferOwnedExpr n input env epoch false e
       let next ← checkOwnedList n input env first.epoch tailPosition rest
       return mergeReport first next
 
 def checkOwnedArgs (fuel : Nat) (input : OwnershipInput) (env : OwnershipContext) (epoch : Nat)
     (f : Ident) (idx : Nat) (tailPosition : Bool) (args : List Expr) (used : Bool) :
-    Option (OwnershipReport × Bool) :=
+    Option (OwnershipReport × Bool × List (Option Ident × Nat)) :=
   match fuel with
   | 0 => none
   | n + 1 =>
     match args with
-    | [] => some ({ epoch := epoch }, used)
+    | [] => some ({ epoch := epoch }, used, [])
     | arg :: rest => do
       let owned := (asVar? arg).bind (ownerNamed env)
-      let permitted := particularBufferUse input env f idx
-      let first ← match owned with
-        | some o => if !used && verifyCallOwner input f idx o tailPosition then some { epoch := epoch } else none
+      let (first, access) ← (match owned with
+        | some o =>
+          if !used && verifyCallOwner input f idx o tailPosition then
+            some ({ epoch := epoch }, [])
+          else none
         | none =>
           match operandEpoch env epoch arg with
           | some bound =>
-            if live : bound = epoch then
-              if permitted then
-                some { epoch := epoch, sites := [.access f idx arg bound epoch live] }
-              else none
+            if bound == epoch && particularBufferUse input env f idx then
+              some ({ epoch := epoch }, [(asVar? arg, idx)])
             else none
-          | none => checkOwnedExpr n input env epoch false arg
-      let (next, didUse) ← checkOwnedArgs n input env first.epoch f (idx + 1) tailPosition rest (used || owned.isSome)
-      return (mergeReport first next, didUse)
+          | none => do
+            let report ← inferOwnedExpr n input env epoch false arg
+            pure (report, []) : Option (OwnershipReport × List (Option Ident × Nat)))
+      let (next, didUse, operands) ←
+        checkOwnedArgs n input env first.epoch f (idx + 1) tailPosition rest (used || owned.isSome)
+      return (mergeReport first next, didUse, access ++ operands)
 
 def checkOwnedArms (fuel : Nat) (input : OwnershipInput) (env : OwnershipContext) (epoch : Nat)
-    (tailPosition : Bool) (work : List (Pat × Expr)) : Option OwnershipReport :=
+    (tailPosition : Bool) (work : List (Pat × Expr)) : Option (OwnershipReport × List (Pat × OwnershipFlow)) :=
   match fuel with
   | 0 => none
   | n + 1 =>
     match work with
-    | [] => some { epoch := epoch }
+    | [] => some ({ epoch := epoch }, [])
     | (pat, e) :: rest =>
       if (patBoundNames pat).any ((capturedNames env).contains ·) then none else do
-        let here ← checkOwnedExpr n input env epoch tailPosition e
-        let other ← checkOwnedArms n input env epoch tailPosition rest
-        return mergeReport here other
+        let here ← inferOwnedExpr n input env epoch tailPosition e
+        let (other, checkedRest) ← checkOwnedArms n input env epoch tailPosition rest
+        return (mergeReport here other, (pat, here.effects) :: checkedRest)
 end
+
+private def currentAliases (env : OwnershipContext) (epoch : Nat) : LiveAliases :=
+  (env.aliases.filter (·.epoch == epoch)).map fun a => (a.label, a.fresh)
+
+def checkOwnedExpr (fuel : Nat) (input : OwnershipInput) (env : OwnershipContext) (epoch : Nat)
+    (tailPosition : Bool) (work : Expr) : Option OwnershipReport := do
+  let report ← inferOwnedExpr fuel input env epoch tailPosition work
+  let _ ← checkOwnershipFlow (currentAliases env epoch) report.effects
+  return report
 
 private def sameNames (expected actual : List Ident) : Bool :=
   noDupIdents expected && expected.all actual.contains && actual.all expected.contains
@@ -461,6 +488,7 @@ structure OwnerReport where
   owner : Ident
   localFrame : Bool
   flow : OwnershipReport
+  validEffects : (checkOwnershipFlow [] flow.effects).isSome = true
 
 def containerFunctionReports (adts : List AdtDef) (plans : List ContainerSpec)
     (fns : List FunDef) (fn : FunDef) : Option (List OwnerReport) := do
@@ -486,8 +514,10 @@ def containerFunctionReports (adts : List AdtDef) (plans : List ContainerSpec)
         let roots := rootBufferNames spec.groups owner.label
         let report ← checkOwnedExpr fuel { input with tracked := some owner.label }
           { env with buffers := roots } 0 true body
-        return ⟨owner.label, input.localOwnerNames.contains owner.label,
-          { report with buffers := roots ++ report.buffers }⟩
+        if h : (checkOwnershipFlow [] report.effects).isSome then
+          some ⟨owner.label, input.localOwnerNames.contains owner.label,
+            { report with buffers := roots ++ report.buffers }, h⟩
+        else none
       let buffers := reports.flatMap (·.flow.buffers)
       let moves := reports.flatMap (·.flow.moves)
       if !noDupIdents buffers || !noDupIdents moves then none
@@ -516,160 +546,110 @@ def checkContainerPlans (adts : List AdtDef) (funs : List FunDef) (plans : List 
     if !checkContainerFunction adts plans funs fn then
       throw s!"invalid container ownership in '{fn.name}'"
 
-/-! ## Core ownership steps
-
-The observable state includes the current generation and its bytes. The heap
-reference semantics also keeps prior generations. The native frame semantics
-releases a generation on replacement or exit. Core borrow sites use the
-epochs checked by the same interpreter that validates the compiler plan.
--/
-
-inductive ContainerAction where
-  | borrow (generation : Nat) (op : AtomicOp)
-  | replace (bytes : Array UInt8)
-  | leave
-
-structure ActiveBuffer where
-  generation : Nat
-  bytes : Array UInt8
-  deriving Repr
-
-structure ContainerState where
-  current : Option ActiveBuffer
-  heapHistory : List ActiveBuffer
-  reads : List (Option UInt8)
-  deriving Repr
-
-private def ownedStep (keepHistory : Bool) (state : ContainerState) :
-    ContainerAction → Except ScopedFault ContainerState
-  | .borrow gen op =>
-    let current := state.current.filter (fun b => b.generation == gen)
-    let found := current.orElse fun _ =>
-      if keepHistory then state.heapHistory.find? (fun b => b.generation == gen) else none
-    match found with
-    | none => .error .dangling
-    | some b =>
-      let (bytes, observed) := atomicStep op b.bytes
-      let active := if current.isSome then some { b with bytes } else state.current
-      .ok { state with current := active, reads := observed :: state.reads }
-  | .replace bytes =>
-    match state.current with
-    | none => .error .dangling
-    | some b =>
-      let history := if keepHistory then b :: state.heapHistory else []
-      .ok ⟨some ⟨b.generation + 1, bytes⟩, history, state.reads⟩
-  | .leave =>
-    match state.current with
-    | none => .error .doubleFree
-    | some b =>
-      let history := if keepHistory then b :: state.heapHistory else []
-      .ok ⟨none, history, state.reads⟩
-
-theorem droppedBorrowCheckCanDangle :
-    ownedStep false ⟨some ⟨1, #[27]⟩, [], []⟩ (.borrow 0 (.load 0)) = .error .dangling := rfl
-
-theorem doubleContainerExitFaults :
-    ownedStep false ⟨none, [], []⟩ .leave = .error .doubleFree := rfl
-
 theorem scanningBuffersCannotUseManualAllocator (t : Ty) (h : scalar t = false) :
     flavor (.cell (.mutArray t)) = none := by simp [flavor, h]
 
-/-- The Core execution supplies the order of visited ownership sites and
-    evaluated operand effects. `rename` interprets static epochs at a visit:
-    a new visit to a loop or a different incoming branch can have a
-    different dynamic generation. An owner call uses the callee's own
-    sites with the same active buffer, while only a local owner exits it. -/
-inductive CoreOwnershipTrace (sites : List OwnershipSite) (mayExit : Bool) :
-    Nat → List ContainerAction → Prop where
-  | empty (generation : Nat) : CoreOwnershipTrace sites mayExit generation []
-  | access {callee index operand bound current live} {rest : List ContainerAction}
-      (rename : Nat → Nat) (op : AtomicOp) :
-      .access callee index operand bound current live ∈ sites →
-      CoreOwnershipTrace sites mayExit (rename current) rest →
-      CoreOwnershipTrace sites mayExit (rename current) (.borrow (rename bound) op :: rest)
-  | project {owner pat slots buffer valid generation values bindings rest} :
-      .project owner pat slots buffer valid ∈ sites →
-      matchPat pat (.makeData owner.adt owner.tag values) = some bindings →
-      CoreOwnershipTrace sites mayExit generation rest →
-      CoreOwnershipTrace sites mayExit generation rest
-  | replace {cell fresh generation bytes rest} :
-      .replace cell fresh ∈ sites →
-      CoreOwnershipTrace sites mayExit (generation + 1) rest →
-      CoreOwnershipTrace sites mayExit generation (.replace bytes :: rest)
-  | close (generation : Nat) :
-      mayExit = true → CoreOwnershipTrace sites mayExit generation [.leave]
+private theorem checkOwnedExpr_checksFlow {fuel input static epoch tail expression report}
+    (checked : checkOwnedExpr fuel input static epoch tail expression = some report) :
+    (checkOwnershipFlow (currentAliases static epoch) report.effects).isSome := by
+  unfold checkOwnedExpr at checked
+  cases inferred : inferOwnedExpr fuel input static epoch tail expression with
+  | none => simp [inferred] at checked
+  | some candidate =>
+    cases flow : checkOwnershipFlow (currentAliases static epoch) candidate.effects with
+    | none => simp [inferred, flow] at checked
+    | some stable =>
+      simp [inferred, flow] at checked
+      subst report
+      simp [flow]
 
-private def runContainerSteps (heap : Bool) (state : ContainerState) :
-    List ContainerAction → Except ScopedFault ContainerState
-  | [] => .ok state
-  | act :: rest => do
-    let next ← ownedStep heap state act
-    runContainerSteps heap next rest
+/-- Ownership execution of a Core expression. Elaboration is determined
+    by the expression and its lexical context; execution can visit a stale
+    binding even if the independent generation check rejects the expression. -/
+def ExecutesOwnedExpr (fuel : Nat) (input : OwnershipInput) (static : OwnershipContext)
+    (epoch : Nat) (tail : Bool) (expression : Expr) (values : OwnershipValues)
+    (callees : OwnershipCallees) (env : OwnershipVariables) (generation finish : Nat)
+    (actions : List OwnershipAction) : Prop :=
+  ∃ report, inferOwnedExpr fuel input static epoch tail expression = some report ∧
+    ExecuteOwnership values callees env report.effects generation finish actions
 
-private theorem coreOwnershipTrace_simulates {sites : List OwnershipSite} {mayExit : Bool}
-    {generation : Nat} {actions : List ContainerAction}
-    (trace : CoreOwnershipTrace sites mayExit generation actions)
-    (initial : Array UInt8) (history : List ActiveBuffer) (seen : List (Option UInt8)) :
-    ∃ frame heap,
-      runContainerSteps false ⟨some ⟨generation, initial⟩, [], seen⟩ actions = .ok frame ∧
-      runContainerSteps true ⟨some ⟨generation, initial⟩, history, seen⟩ actions = .ok heap ∧
-      frame.current = heap.current ∧ frame.reads = heap.reads := by
-  induction trace generalizing initial history seen with
-  | empty =>
-    exact ⟨_, _, rfl, rfl, rfl, rfl⟩
-  | @access _ _ _ bound current live _ rename op _ _ ih =>
-    subst bound
-    cases evaluated : atomicStep op initial with
-    | mk bytes observation =>
-      obtain ⟨frame, heap, hf, hh, hc, hr⟩ := ih bytes history (observation :: seen)
-      refine ⟨frame, heap, ?_, ?_, hc, hr⟩ <;>
-        simp [runContainerSteps, ownedStep, Option.filter, evaluated, Bind.bind, Except.bind, hf, hh]
-  | project _ _ _ ih => exact ih initial history seen
-  | @replace _ _ generation bytes rest _ _ ih =>
-    obtain ⟨frame, heap, hf, hh, hc, hr⟩ := ih bytes (⟨generation, initial⟩ :: history) seen
-    exact ⟨frame, heap, by simp [runContainerSteps, ownedStep, Bind.bind, Except.bind, hf],
-      by simp [runContainerSteps, ownedStep, Bind.bind, Except.bind, hh], hc, hr⟩
-  | close epoch _ =>
-    exact ⟨⟨none, [], seen⟩, ⟨none, ⟨epoch, initial⟩ :: history, seen⟩, rfl, rfl, rfl, rfl⟩
+/-- Checking the Core expression is sufficient for safe replay of every
+    execution from a realizing environment, including a primitive trap. -/
+theorem checkOwnedExpr_simulates {fuel input static epoch tail expression report values callees
+    env generation finish actions}
+    (checked : checkOwnedExpr fuel input static epoch tail expression = some report)
+    (run : ExecutesOwnedExpr fuel input static epoch tail expression values callees
+      env generation finish actions)
+    (verifiedCallees : ∀ name params body, callees name = some (params, body) →
+      (checkOwnershipFlow [] body).isSome)
+    (initialEnv : RealizesLiveAliases env (currentAliases static epoch) generation)
+    (initial : Array Expr) (history : List ActiveBuffer) (seen : List Expr) :
+    ownershipAgreement (input.tracked.any input.localOwnerNames.contains) generation initial history seen actions := by
+  obtain ⟨actual, elaborated, executed⟩ := run
+  obtain ⟨stable, flow⟩ := Option.isSome_iff_exists.mp (checkOwnedExpr_checksFlow checked)
+  unfold checkOwnedExpr at checked
+  have same : actual = report := by
+    cases check : checkOwnershipFlow (currentAliases static epoch) actual.effects with
+    | none => simp [elaborated, check] at checked
+    | some ok => simpa [elaborated, check] using checked
+  subst actual
+  exact executeOwnership_simulates executed verifiedCallees initialEnv flow _ initial history seen
 
-/-- Interpreting the ownership projection of an accepted Core expression
-    preserves live bytes and observations through replacement and lexical exit. -/
-theorem checkOwnedExpr_simulates {fuel input env epoch tail body}
-    (checked : (checkOwnedExpr fuel input env epoch tail body).isSome = true)
-    (generation : Nat) (initial : Array UInt8) (history : List ActiveBuffer) (seen : List (Option UInt8)) :
-    ∃ report, checkOwnedExpr fuel input env epoch tail body = some report ∧
-      ∀ actions, CoreOwnershipTrace report.sites
-        (input.tracked.any input.localOwnerNames.contains) generation actions →
-        ∃ frame heap,
-          runContainerSteps false ⟨some ⟨generation, initial⟩, [], seen⟩ actions = .ok frame ∧
-          runContainerSteps true ⟨some ⟨generation, initial⟩, history, seen⟩ actions = .ok heap ∧
-          frame.current = heap.current ∧ frame.reads = heap.reads := by
-  cases eq : checkOwnedExpr fuel input env epoch tail body with
-  | none => simp [eq] at checked
-  | some report =>
-    exact ⟨report, rfl, fun _ trace => coreOwnershipTrace_simulates trace initial history seen⟩
+def ownershipCallees (adts : List AdtDef) (plans : List ContainerSpec) (fns : List FunDef) :
+    OwnershipCallees := fun name => do
+  let fn ← fns.find? (·.name == name)
+  let reports ← containerFunctionReports adts plans fns fn
+  let borrower ← reports.find? (! ·.localFrame)
+  let _ ← checkOwnershipFlow [] borrower.flow.effects
+  return (fn.params, borrower.flow.effects)
 
-/-- The Boolean certificate checker exposes the same owner-local
-    projections used by the simulation. Borrowed parameters cannot be sent
-    through the lexical exit of a container allocated in this function. -/
-theorem checkContainerFunction_simulates {adts plans fns fn}
-    (checked : checkContainerFunction adts plans fns fn = true) :
-    ∃ reports, containerFunctionReports adts plans fns fn = some reports ∧
-      ∀ report ∈ reports,
-      ∀ (generation : Nat) (initial : Array UInt8) (history : List ActiveBuffer)
-        (seen : List (Option UInt8)) (actions : List ContainerAction),
-        CoreOwnershipTrace report.flow.sites report.localFrame generation actions →
-        ∃ frame heap,
-          runContainerSteps false ⟨some ⟨generation, initial⟩, [], seen⟩ actions = .ok frame ∧
-          runContainerSteps true ⟨some ⟨generation, initial⟩, history, seen⟩ actions = .ok heap ∧
-          frame.current = heap.current ∧ frame.reads = heap.reads := by
+private theorem ownershipCallees_valid {adts plans fns fn params body}
+    (target : ownershipCallees adts plans fns fn = some (params, body)) :
+    (checkOwnershipFlow [] body).isSome := by
+  unfold ownershipCallees at target
+  cases found : fns.find? (·.name == fn) with
+  | none => simp [found] at target
+  | some fd =>
+    cases output : containerFunctionReports adts plans fns fd with
+    | none => simp [found, output] at target
+    | some reports =>
+      cases chosen : reports.find? (! ·.localFrame) with
+      | none => simp [found, output, chosen] at target
+      | some report =>
+        cases checked : checkOwnershipFlow [] report.flow.effects with
+        | none => simp [found, output, chosen, checked] at target
+        | some stable =>
+          simp [found, output, chosen, checked] at target
+          rw [← target.2]
+          simp [checked]
+
+/-- The chosen owner determines the executable frame of a Core function. -/
+def ExecutesContainerFunction (adts : List AdtDef) (plans : List ContainerSpec) (fns : List FunDef)
+    (fn : FunDef) (owner : Ident) (values : OwnershipValues) (args : List Expr)
+    (generation finish : Nat) (actions : List OwnershipAction) (localFrame : Bool) : Prop :=
+  ∃ reports, containerFunctionReports adts plans fns fn = some reports ∧
+    ∃ report ∈ reports, report.owner = owner ∧ report.localFrame = localFrame ∧
+      ExecuteOwnership values (ownershipCallees adts plans fns) ⟨zipParams fn.params args, []⟩
+        report.flow.effects generation finish actions
+
+/-- A checked function has one lifetime simulation per owner. The borrowed
+    callee continues with the caller's generation; lexical release happens
+    only for a locally allocated owner. -/
+theorem checkContainerFunction_simulates {adts plans fns fn owner values args generation finish
+    actions release}
+    (checked : checkContainerFunction adts plans fns fn = true)
+    (execution : ExecutesContainerFunction adts plans fns fn owner values args
+      generation finish actions release)
+    (initial : Array Expr) (history : List ActiveBuffer) (seen : List Expr) :
+    ownershipAgreement release generation initial history seen actions := by
   unfold checkContainerFunction at checked
-  cases eq : containerFunctionReports adts plans fns fn with
-  | none => simp [eq] at checked
-  | some reports =>
-    refine ⟨reports, rfl, ?_⟩
-    intro report _ generation initial history seen actions trace
-    exact coreOwnershipTrace_simulates trace initial history seen
+  obtain ⟨acceptedReports, accepted⟩ := Option.isSome_iff_exists.mp checked
+  obtain ⟨reports, reportsEq, report, _, _, localFrame, ran⟩ := execution
+  have reportSet : reports = acceptedReports := Option.some.inj (reportsEq.symm.trans accepted)
+  subst reports
+  obtain ⟨stable, flow⟩ := Option.isSome_iff_exists.mp report.validEffects
+  exact localFrame ▸ executeOwnership_simulates ran (fun _ _ _ eq => ownershipCallees_valid eq)
+    (by simp [RealizesLiveAliases]) flow report.localFrame initial history seen
 
 /-! ## Compact frame layout
 

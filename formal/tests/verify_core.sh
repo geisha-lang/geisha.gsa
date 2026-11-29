@@ -337,6 +337,9 @@ sed 's/Pocket(_, c) -> cellSet(c, 42)/Pocket(_, other) -> cellSet(other, 42)/' \
 "$GEISHA_BIN" --dump-core "$TMP_DIR/unique_projections.gscore" -o "$TMP_DIR/unique_projections" "$TMP_DIR/unique_projections.gsa"
 test "$(GEISHA_GC_HEAP_WORDS=4096 "$TMP_DIR/unique_projections")" = CONTAINER_CERT_EDGES_OK
 "$CHECKER_BIN" "$TMP_DIR/unique_projections.gscore"
+"$GEISHA_BIN" --dump-core "$TMP_DIR/guarded_container.gscore" -o "$TMP_DIR/guarded_container" tests/guarded_container.gsa
+test "$(GEISHA_GC_HEAP_WORDS=4096 "$TMP_DIR/guarded_container")" = GUARD_OK
+"$CHECKER_BIN" "$TMP_DIR/guarded_container.gscore"
 python3 - "$TMP_DIR" <<'PYTHON'
 from pathlib import Path
 import re
@@ -392,6 +395,13 @@ for i, line in enumerate(lines):
         assert ' "other"' in line
         lines[i] = line.replace(' "other"', '')
 (root / "bad_container_branch_bind.gscore").write_text("\n".join(lines) + "\n")
+
+guarded = (root / "guarded_container.gscore").read_text()
+assert re.search(r'\(container "\$gs\$owned\$0\$0\$setLength" .*\(slots "lengthSlot" "__gs_container\$[0-9]+\$lengthSlot"\)', guarded)
+assert re.search(r'\(container "\$gs\$owned\$0\$0\$replaceItems" .*'
+                 r'\(slots "storage" "__gs_container\$[0-9]+\$storage"\) '
+                 r'\(buffers "storage" "__gs_container\$[0-9]+\$storage"\) '
+                 r'\(moves "replacement" "__gs_container\$[0-9]+\$replacement"\)', guarded)
 PYTHON
 for case in scanned dangling missing branch_bind; do
     if "$CHECKER_BIN" "$TMP_DIR/bad_container_$case.gscore" > "$TMP_DIR/bad_container_$case.log" 2>&1; then
@@ -404,6 +414,20 @@ done
 "$GEISHA_BIN" verify --src-root . --fn groupWidth --fn scalarBufferPosition \
     --fn byteCopyPosition --fn advanceBufferEpoch --fn joinBufferEpoch src/unique_container.gsa
 "$GEISHA_BIN" verify --src-root . --fn containerCellFlagOffset src/codegen.gsa
+
+sed 's/^= 2 <= fields \&\& fields <= 8$/= 1 <= fields \&\& fields <= 8/' \
+    src/unique_container.gsa > "$TMP_DIR/container_wrong_width.gsa"
+grep -q '^= 1 <= fields && fields <= 8$' "$TMP_DIR/container_wrong_width.gsa"
+if "$GEISHA_BIN" verify --src-root . --fn groupWidth "$TMP_DIR/container_wrong_width.gsa" \
+    > "$TMP_DIR/container_wrong_width.log" 2>&1; then
+    echo "FAIL [container_width_lower_bound]: accepted a one-cell group" >&2
+    exit 1
+fi
+grep -q 'ensures' "$TMP_DIR/container_wrong_width.log"
+echo "PASS [container_width_lower_bound]"
+(cd formal && lake env lean tests/container_execution.lean)
+echo "PASS [container_execution_uses_core_operands]"
+
 
 # 8. Conformance: INT_MIN / -1 wraps cleanly (no LLVM UB) and div-by-zero traps cleanly
 cat > "$TMP_DIR/div_ov.gsa" << 'EOF'
