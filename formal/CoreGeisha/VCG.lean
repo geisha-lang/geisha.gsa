@@ -1063,7 +1063,7 @@ theorem substArms_comm_closed {x y : Ident} {v w : Expr} (hne : x ≠ y)
   | (p, body) :: rest =>
     simp only [substArms, substArms_comm_closed hne hv hw rest]
     cases hmy : (patBoundNames p).contains y <;> cases hmx : (patBoundNames p).contains x <;>
-      simp [hmy, hmx, subst_comm_closed hne hv hw body]
+      simp [subst_comm_closed hne hv hw body]
 termination_by sizeOf arms
 end
 
@@ -1116,7 +1116,7 @@ theorem substArms_same_closed {x : Ident} {v w : Expr} (hv : freeVars v = [])
   | [] => rfl
   | (p, body) :: rest =>
     simp only [substArms, substArms_same_closed hv rest]
-    cases hm : (patBoundNames p).contains x <;> simp [hm, subst_same_closed hv body]
+    cases hm : (patBoundNames p).contains x <;> simp [subst_same_closed hv body]
 termination_by sizeOf arms
 end
 
@@ -1134,13 +1134,13 @@ theorem subst_substMany_remove {ρ : List (Ident × Expr)} (hρ : ClosedEnv ρ)
     · have heq : y = x := by
         simp only [bne_eq_false_iff_eq] at hyx; exact hyx
       subst heq
-      simp only [Bool.false_eq_true, ↓reduceIte]
+      simp only []
       change subst y v (substMany (assocRemove y rest) e) = _
       rw [ih hrest e]
       simp only [substMany, subst_same_closed hv e]
     · have hne : x ≠ y := by
         simp only [bne_iff_ne] at hyx; exact Ne.symm hyx
-      simp only [↓reduceIte, substMany]
+      simp only [substMany]
       change subst x v (substMany (assocRemove x rest) (subst y w e)) = _
       rw [ih hrest (subst y w e)]
       simp only [substMany]
@@ -2343,7 +2343,7 @@ theorem locLookup_mergeCells {svc : SVal} {base cellsT cellsE : List (Loc × SVa
     by_cases hkl : (k == l) = true
     · have hk : k = l := eq_of_beq hkl
       subst hk
-      simp [hkl] at h ⊢
+      simp at h ⊢
       exact h.symm
     · simp [hkl] at h ⊢
       exact ih h
@@ -3108,7 +3108,7 @@ theorem havocCells_extend_model {M : Model} {L : Loc → Loc} {st : SymState} {�
         rw [hv0get] at hgt; cases hgt
         exact ⟨v0, by simp [evalSVal, M1, updateModel], hvt⟩
     let σ1 := σ.set (L l0) v0
-    have hbound1 : ∀ k < st1.nextLoc, L k < σ1.length := fun k hk => by simp [σ1, st1]; exact hMatch.loc_bound k hk
+    have hbound1 : ∀ k < st1.nextLoc, L k < σ1.length := fun k hk => by simp [σ1]; exact hMatch.loc_bound k hk
     have hMatch1 : StateMatches M1 L st1 ρ σ1 := {
       closed_env := hMatch.closed_env
       wf := hwf1
@@ -3960,7 +3960,7 @@ theorem vcgenPure_complete {Δ : AdtEnv} {Φ : FunEnv} {M : Model} {L : Loc → 
                 have hst1 := vcgenPure_complete (Δ := Δ) (Φ := Φ) hM hMatch h1 hev1
                 rw [substMany_bin]
                 cases b
-                · simp [evalSVal] at hev; subst hev
+                · simp at hev; subst hev
                   exact steps_trans (steps_binLeft_congr hst1) (.trans .binAndFalse (.refl _ _))
                 · have hM1 : StateMatches M L (withPath st1 (.isTrue sv1)) ρ σ :=
                     hMatch.of_eq ⟨by simp only [withPath, hs1, hv1]; exact hMatch.wf.vars_bound,
@@ -4004,7 +4004,7 @@ theorem vcgenPure_complete {Δ : AdtEnv} {Φ : FunEnv} {M : Model} {L : Loc → 
                         ⟨by simp only [hp1]; exact hMatch.path_holds, evalSVal_lit_iff_id.mp hev1⟩
                     have hst2 := vcgenPure_complete (Δ := Δ) (Φ := Φ) hM hM1 h2 hev
                     exact steps_trans (steps_binLeft_congr hst1) (.trans .binOrFalse hst2)
-                  · simp [evalSVal] at hev; subst hev
+                  · simp at hev; subst hev
                     exact steps_trans (steps_binLeft_congr hst1) (.trans .binOrTrue (.refl _ _))
                 | _ => simp at hev
               | _ => simp at hev
@@ -4290,7 +4290,7 @@ theorem locLookup_mergeCells_isSome {svc : SVal} {base cellsT cellsE : List (Loc
     simp only [mergeCells, List.map, locLookup] at h ⊢
     cases hkl : (k == l)
     · simp [hkl] at h ⊢; exact ih h
-    · simp [hkl]
+    · simp
 
 /-- `havocCells` never removes any key from `cells`. -/
 theorem locLookup_havocCells_isSome (st : SymState) (locs : List Loc) (l : Loc)
@@ -4444,7 +4444,7 @@ theorem vcgen_preserves_cell_dom {env : VcgEnv} {st st' : SymState} {e : Expr} {
               · exact vcgen_preserves_cell_dom h2 (vcgen_preserves_cell_dom h1 h)
               · rfl
             · rcases hvc with ⟨rfl, _⟩
-              simp only [locLookup, emitOb_cells]
+              simp only [locLookup]
               cases (l0 == l)
               · exact vcgen_preserves_cell_dom h2 (vcgen_preserves_cell_dom h1 h)
               · rfl
@@ -4775,8 +4775,8 @@ theorem vcgen_cellTys_of_nextLoc_eq {env : VcgEnv} {st st' : SymState} {e : Expr
               have h2eq : st2.nextLoc = st1.nextLoc := by simp only at hloc; omega
               exact (vcgen_cellTys_of_nextLoc_eq hwf1 h2 h2eq).trans (vcgen_cellTys_of_nextLoc_eq hwf h1 h1eq)
             · rcases hvc with ⟨rfl, _⟩
-              have h1eq : st1.nextLoc = st.nextLoc := by simp only [emitOb_nextLoc] at hloc; omega
-              have h2eq : st2.nextLoc = st1.nextLoc := by simp only [emitOb_nextLoc] at hloc; omega
+              have h1eq : st1.nextLoc = st.nextLoc := by simp only [] at hloc; omega
+              have h2eq : st2.nextLoc = st1.nextLoc := by simp only [] at hloc; omega
               simpa [emitOb_cellTys] using (vcgen_cellTys_of_nextLoc_eq hwf1 h2 h2eq).trans (vcgen_cellTys_of_nextLoc_eq hwf h1 h1eq)
       | _ => simp at hvc
   | getTag e1 =>
@@ -5136,7 +5136,7 @@ theorem vcgen_locBound {env : VcgEnv} {st st' : SymState} {e : Expr} {sv : SVal}
               · simp [hEq] at hlu0; subst hlu0; exact hlb2
             · rcases hvc with ⟨rfl, rfl⟩
               refine ⟨⟨hlw2.1, fun l0 sv0 hlu0 => ?_⟩, trivial⟩
-              simp only [locLookup, emitOb_cells] at hlu0
+              simp only [locLookup] at hlu0
               cases hEq : (l == l0)
               · simp [hEq] at hlu0; exact hlw2.2 l0 sv0 hlu0
               · simp [hEq] at hlu0; subst hlu0; exact hlb2
@@ -5340,10 +5340,10 @@ private theorem list_contains_nat_iff (xs : List Nat) (a : Nat) :
     simp only [List.contains, List.elem_cons, List.mem_cons]
     by_cases h : (a == x) = true
     · have hEq : a = x := eq_of_beq h
-      subst hEq; simp [h]
+      subst hEq; simp
     · simp only [Bool.not_eq_true] at h
       have hne : a ≠ x := fun hEq => by subst hEq; simp at h
-      rw [h]; simp only [Bool.false_eq_true, ↓reduceIte, hne, false_or]
+      rw [h]; simp only [hne, false_or]
       exact ih
 
 /-- `noDupLocs` is preserved by mapping an injective function over bounded locations. -/
@@ -5634,7 +5634,7 @@ where
                     cases hluT : locLookup st2.cells l with
                     | some svT =>
                       rcases hMatch2.cells_match l svT hluT with ⟨v0, hget, hev0, hlb0⟩
-                      exact ⟨v0, hget, by simp [evalSVal, hev1_M2, hluT, hev0], ⟨hlb1, hlocEq ▸ hlb0, by simpa [hluB] using hlw1.2 l svB hluB⟩⟩
+                      exact ⟨v0, hget, by simp [evalSVal, hev1_M2, hev0], ⟨hlb1, hlocEq ▸ hlb0, by simpa [hluB] using hlw1.2 l svB hluB⟩⟩
                     | none =>
                       have hSome := vcgen_preserves_cell_dom (l := l) h2 (by simp [withPath, hluB])
                       rw [hluT] at hSome; cases hSome
@@ -5723,7 +5723,7 @@ where
                       cases hluE : locLookup st2.cells l with
                       | some svE =>
                         rcases hMatch2.cells_match l svE hluE with ⟨v0, hget, hev0, hlb0⟩
-                        exact ⟨v0, hget, by simp [evalSVal, hev1_M2, hluE, hev0], ⟨hlb1, by simpa [hluB] using hlw1.2 l svB hluB, hlocEq ▸ hlb0⟩⟩
+                        exact ⟨v0, hget, by simp [evalSVal, hev1_M2, hev0], ⟨hlb1, by simpa [hluB] using hlw1.2 l svB hluB, hlocEq ▸ hlb0⟩⟩
                       | none =>
                         have hSome := vcgen_preserves_cell_dom (l := l) h2 (by simp [withPath, hluB])
                         rw [hluE] at hSome; cases hSome
@@ -5954,7 +5954,7 @@ where
                     cases hluT : locLookup stT.cells l with
                     | some svTl =>
                       rcases hMatch2.cells_match l svTl hluT with ⟨v0, hget, hev0, hlb0⟩
-                      refine ⟨v0, hget, by simp [evalSVal, hevC', hluT, hev0], ⟨hlbc, hlocT ▸ hlb0, ?_⟩⟩
+                      refine ⟨v0, hget, by simp [evalSVal, hevC', hev0], ⟨hlbc, hlocT ▸ hlb0, ?_⟩⟩
                       cases hluE : locLookup stE.cells l with
                       | none => exact hlw1.2 l svB hluB
                       | some svEl => exact hlocE ▸ hlwE.2 l svEl hluE
@@ -5986,7 +5986,7 @@ where
                     cases hluE : locLookup stE.cells l with
                     | some svEl =>
                       rcases hMatch2.cells_match l svEl hluE with ⟨v0, hget, hev0, hlb0⟩
-                      refine ⟨v0, hget, by simp [evalSVal, hevC', hluE, hev0], ⟨hlbc, ?_, hlocE ▸ hlb0⟩⟩
+                      refine ⟨v0, hget, by simp [evalSVal, hevC', hev0], ⟨hlbc, ?_, hlocE ▸ hlb0⟩⟩
                       cases hluT : locLookup stT.cells l with
                       | none => exact hlw1.2 l svB hluB
                       | some svTl => exact hlocT ▸ hlwT.2 l svTl hluT
@@ -6079,7 +6079,7 @@ where
                     · have hle : st1.nextLoc = l := eq_of_beq hEq
                       subst hle; simp at hlu; subst hlu
                       refine ⟨v1, ?_, (evalSVal_loc_agree_lt hlb1 hL'lt).trans hev1, svalLocBound_mono (Nat.le_succ _) hlb1⟩
-                      simp [L', List.getElem?_append_right (Nat.le_refl _)]
+                      simp [L']
                   · intro l ty hlu
                     simp only [locLookup, emitOb_nextLoc, emitOb_cellTys] at hlu
                     cases hEq : (st1.nextLoc == l)
@@ -6091,7 +6091,7 @@ where
                     · have hle : st1.nextLoc = l := eq_of_beq hEq
                       subst hle; simp at hlu; subst hlu
                       refine ⟨Nat.lt_succ_self _, v1, ?_, hvt1⟩
-                      simp [L', List.getElem?_append_right (Nat.le_refl _)]
+                      simp [L']
       | cellGet e1 =>
         simp only [vcgen] at hvc
         cases h1 : vcgen env st e1 with
@@ -6367,7 +6367,7 @@ where
                                 fun p hp => ⟨(hwfC.cells_bound p hp).1, svalBound_mono hsC_BI (hwfC.cells_bound p hp).2⟩,
                                 ⟨sformBound_mono hsC_BI hwfC.path_bound, svalBound_mono hsC_BI hbC⟩⟩
                             have hlocEqAll : stC.nextLoc = st.nextLoc := by
-                              simp only [stLE, withPath_nextLoc, st1, emitOb_nextLoc] at hlocC hlH hlI0 hlIH ⊢; omega
+                              simp only [withPath_nextLoc, st1, emitOb_nextLoc] at hlocC hlH hlI0 hlIH ⊢; omega
                             have hctAll : stC.cellTys = st.cellTys := by
                               rw [hctC]; change stIH.cellTys = st.cellTys
                               rw [hctIH]; change (havocCells st1 (trackedLocs st1)).cellTys = st.cellTys
@@ -6791,7 +6791,7 @@ where
                       ⟨k1, hk1, tr, hst1, hEq⟩ | ⟨k1, k2, hlt, v1, σ1, fd, hv1, hst1, hfd, _, hbody⟩
                     · cases hEq; exact ih1.1 k1 (by omega) σ' hst1
                     · rw [hIntr.2] at hfd; cases hfd
-                      simp only [assumeFunDef, zipParams, List.map, List.zip, substMany, subst, beq_self_eq_true, ↓reduceIte] at hbody
+                      simp only [assumeFunDef, zipParams, List.map, List.zip] at hbody
                       rcases stepsN_if_terminal (Or.inr ⟨_, rfl⟩) hbody with
                         ⟨_, _, _, hv1s, hEq⟩ | ⟨_, _, _, _, _, hunit⟩ | ⟨_, _, _, _, _, htrap⟩
                       · rcases stepsN_of_value hv1 hv1s with ⟨_, hEq2, _⟩; subst hEq2; cases hv1
@@ -6802,7 +6802,7 @@ where
                       ⟨_, _, _, _, hEq⟩ | ⟨k1, k2, hlt, v1, σ1, fd, hv1, hst1, hfd, _, hbody⟩
                     · subst hEq; cases hv
                     · rw [hIntr.2] at hfd; cases hfd
-                      simp only [assumeFunDef, zipParams, List.map, List.zip, substMany, subst, beq_self_eq_true, ↓reduceIte] at hbody
+                      simp only [assumeFunDef, zipParams, List.map, List.zip] at hbody
                       rcases stepsN_if_terminal (Or.inl hv) hbody with
                         ⟨_, _, _, _, hEq⟩ | ⟨_, _, _, σ2, hv1s, hunit⟩ | ⟨_, _, _, _, _, htrap⟩
                       · subst hEq; cases hv
@@ -6837,7 +6837,7 @@ where
                     ⟨k1, hk1, tr, hst1, hEq⟩ | ⟨k1, k2, hlt, v1, σ1, fd, hv1, hst1, hfd, _, hbody⟩
                   · cases hEq; exact ih1.1 k1 (by omega) σ' hst1
                   · rw [hIntr.1] at hfd; cases hfd
-                    simp only [assertFunDef, zipParams, List.map, List.zip, substMany, subst, beq_self_eq_true, ↓reduceIte] at hbody
+                    simp only [assertFunDef, zipParams, List.map, List.zip] at hbody
                     rcases ih1.2 k1 (by omega) v1 σ1 hv1 hst1 with ⟨_, M1, L1, hM1, _, _, hMatch1, hev1⟩
                     have hTrue : evalSVal M1 L1 sv1 = some (.lit (.bool true)) :=
                       evalSVal_lit_iff_id.mpr (hObs _ (List.mem_cons_self ..) M1 hM1 hMatch1.path_holds)
@@ -6852,7 +6852,7 @@ where
                     ⟨_, _, _, _, hEq⟩ | ⟨k1, k2, hlt, v1, σ1, fd, hv1, hst1, hfd, _, hbody⟩
                   · subst hEq; cases hv
                   · rw [hIntr.1] at hfd; cases hfd
-                    simp only [assertFunDef, zipParams, List.map, List.zip, substMany, subst, beq_self_eq_true, ↓reduceIte] at hbody
+                    simp only [assertFunDef, zipParams, List.map, List.zip] at hbody
                     rcases ih1.2 k1 (by omega) v1 σ1 hv1 hst1 with ⟨hσ1, M1, L1, hM1, hag1, hagL1, hMatch1, hev1⟩
                     have hTrue : evalSVal M1 L1 sv1 = some (.lit (.bool true)) :=
                       evalSVal_lit_iff_id.mpr (hObs _ (List.mem_cons_self ..) M1 hM1 hMatch1.path_holds)
@@ -7129,7 +7129,7 @@ theorem verifyFn_sound {Δ : AdtEnv} {Φ : FunEnv} {env : VcgEnv}
     (hver : verifyFn env fd fc = some obs) (hObs : ValidObs obs)
     {M : Model} {L : Loc → Loc} {vs : List Expr} {σ : Store}
     (hM : ValidModel M) (hσ : StoreClosed σ)
-    (hvs : ∀ v ∈ vs, IsValue v) (hlen : vs.length = fd.params.length)
+    (hvs : ∀ v ∈ vs, IsValue v) (_hlen : vs.length = fd.params.length)
     (hMatchInit : StateMatches M L initSt (zipParams fd.params vs) σ)
     (hReq : Steps Δ Φ (substMany (zipParams fd.params vs) fc.req) σ (.lit (.bool true)) σ) :
     SafeExec Δ Φ (.applyDir fd.name vs) σ
@@ -7249,7 +7249,7 @@ theorem identity_verified_nonvacuous
     unfold verifyFn
     rw [hInit]
     simp [idWitnessFd, idWitnessFc, vcgenPure, vcgen, assocLookup, withPath, emitOb, checkLoopPreDec,
-      isModeledScalarTy, isModeledLit, isModeledStrictBinOp, isDivOp]
+      isModeledLit, isModeledStrictBinOp, isDivOp]
   have hObs : ValidObs [.imp (.and (.and .tt (.hasTy (.sym 0) .int)) (.isTrue (.lit (.bool true))))
                              (.isTrue (.bin .eqInt (.sym 0) (.sym 0)))] := by
     intro f hf M _
@@ -7372,7 +7372,7 @@ theorem local_cell_while_verified_nonvacuous :
       some [ob3, ob2, ob1, ob0] := by
     unfold verifyFn
     rw [hInit]
-    simp only [localCellWhileFd, localCellWhileFc, List.length_nil, bne_self_eq_false, ↓reduceIte,
+    simp only [localCellWhileFd, localCellWhileFc, List.length_nil, bne_self_eq_false,
       hReq, withPath, checkLoopPreDec]
     have hBody' : vcgen { localCellWhileEnv with curFn := "localCellWhile", curDec := none }
         { nextSym := 0, nextLoc := 0, vars := [], cells := [], cellTys := [],
@@ -7634,14 +7634,14 @@ theorem mutable_alias_call_counterexample :
   refine ⟨?_, ?_, ?_⟩
   · -- Distinct locations (0, 1) -> [10, 99]
     refine .trans (.applyDirBeta (by rfl) (fun a ha => by rcases List.mem_cons.mp ha with rfl | ha'; exact .loc 0; rcases List.mem_cons.mp ha' with rfl | h; exact .loc 1; cases h) (by rfl)) ?_
-    simp only [zipParams, List.map, List.zip, substMany, subst, substList]
+    simp only [zipParams, List.map, List.zip]
     refine .trans (.blockConsStep (.cellSetVal (by decide) (.lit _))) ?_
     refine .trans (.blockConsVal (.lit .unit)) ?_
     refine .trans .blockSingle ?_
     exact .trans (.cellSetVal (by decide) (.lit _)) (.refl _ _)
   · -- Aliased locations (0, 0) -> [99] (postcondition cellGet a == 10 violated!)
     refine .trans (.applyDirBeta (by rfl) (fun a ha => by rcases List.mem_cons.mp ha with rfl | ha'; exact .loc 0; rcases List.mem_cons.mp ha' with rfl | h; exact .loc 0; cases h) (by rfl)) ?_
-    simp only [zipParams, List.map, List.zip, substMany, subst, substList]
+    simp only [zipParams, List.map, List.zip]
     refine .trans (.blockConsStep (.cellSetVal (by decide) (.lit _))) ?_
     refine .trans (.blockConsVal (.lit .unit)) ?_
     refine .trans .blockSingle ?_
