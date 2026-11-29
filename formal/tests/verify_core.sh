@@ -247,7 +247,9 @@ root = Path(sys.argv[1])
 core = (root / "scoped.gscore").read_text()
 for expected in ('(scope-let array (stack 56) "fixed"',
                  '(scope-let bytes (stack 16) "raw"', '(scope-let array (scratch 256) "temporary"',
-                 '(scope-let string (scratch 256) "slice"'):
+                 '(scope-let string (scratch 256) "slice"',
+                 '(scope-let array (stack 56) "collisionStack"',
+                 '(scope-let array free "collisionHeap"'):
     assert expected in core, expected
 for label, original, forged in (
     ("capacity", '(scope-let array (stack 56) "fixed"', '(scope-let array (stack 8) "fixed"'),
@@ -257,6 +259,18 @@ for label, original, forged in (
 ):
     assert original in core, original
     (root / f"scoped_{label}.gscore").write_text(core.replace(original, forged))
+for name in ("collisionStack", "collisionHeap"):
+    assert core.count(f'(let "{name}"') == 1, name
+# Two disjoint scopes may each be locally valid. The per-function plan table
+# still requires their binding labels to be distinct.
+duplicate = (
+    '(fun "scopeDuplicate" () void (block '
+    '(scope-let array (stack 56) "again" '
+    '(apply-dir "$gs$scope$arrayNew" (lit-int 12) (lit-int 0)) (lit-unit)) '
+    '(scope-let array (stack 56) "again" '
+    '(apply-dir "$gs$scope$arrayNew" (lit-int 12) (lit-int 0)) (lit-unit))))'
+)
+(root / "scoped_duplicate.gscore").write_text(core.replace("(funs", "(funs " + duplicate, 1))
 PYTHON
 for case in capacity capture cross_iteration heap_pointer; do
     if "$CHECKER_BIN" "$TMP_DIR/scoped_$case.gscore" > "$TMP_DIR/scoped_$case.log" 2>&1; then
@@ -270,7 +284,15 @@ for case in capacity capture cross_iteration heap_pointer; do
     echo "PASS [tampered_scoped_${case}_rejected]"
 done
 
-"$GEISHA_BIN" verify --src-root . --fn escapeRank --fn joinEscape --fn scopeSlotLimit --fn fitsScopeSlot src/core.gsa
+if "$CHECKER_BIN" "$TMP_DIR/scoped_duplicate.gscore" > "$TMP_DIR/scoped_duplicate.log" 2>&1; then
+    echo "FAIL [scoped_duplicate]: duplicate scope labels accepted" >&2
+    exit 1
+fi
+grep -q 'duplicate scope allocation binding' "$TMP_DIR/scoped_duplicate.log"
+echo "PASS [duplicate_scoped_binding_rejected]"
+
+"$GEISHA_BIN" verify --src-root . --fn escapeRank --fn joinEscape --fn scopeSlotLimit --fn fitsScopeSlot \
+    --fn scalarWidth --fn fixedArraySlot --fn scopeBorrowPosition src/core.gsa
 
 # 8. Conformance: INT_MIN / -1 wraps cleanly (no LLVM UB) and div-by-zero traps cleanly
 cat > "$TMP_DIR/div_ov.gsa" << 'EOF'

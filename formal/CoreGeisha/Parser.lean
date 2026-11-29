@@ -489,18 +489,30 @@ private def parseScopedStrategy : SExpr → Except String ScopeAllocStrategy
   | .list [.atom "scratch", bytes] => return .scratch (← expectNat bytes)
   | _ => .error "unknown scoped allocation strategy"
 
-private partial def checkScopeAnnotations (externs : List ExternDecl) : SExpr → Except String Nat
+private partial def checkScopeAnnotations (externs : List ExternDecl) (seen : List Ident) :
+    SExpr → Except String (Nat × List Ident)
   | .list [.atom "scope-let", k, s, x, init, body] => do
     let kind ← parseScopedKind k
     let strategy ← parseScopedStrategy s
     let binding ← expectStr x
+    if seen.contains binding then
+      throw s!"duplicate scope allocation binding '{binding}' in function"
     let value ← parseExpr init
     let continuation ← parseExpr body
     if !checkScopeLet externs kind strategy binding value continuation then
       throw s!"invalid scope allocation for '{binding}': initializer, strategy, or lifetime"
-    return 1 + (← checkScopeAnnotations externs init) + (← checkScopeAnnotations externs body)
-  | .list items => items.foldlM (fun total item => do return total + (← checkScopeAnnotations externs item)) 0
-  | _ => .ok 0
+    let (initializers, initSeen) ← checkScopeAnnotations externs (binding :: seen) init
+    let (bodyCount, bodySeen) ← checkScopeAnnotations externs initSeen body
+    return (1 + initializers + bodyCount, bodySeen)
+  | .list [.atom "fun", _, _, _, body]
+  | .list [.atom "lam", _, _, _, body]
+  | .list [.atom "lam", _, _, body] => do
+    let (count, _) ← checkScopeAnnotations externs [] body
+    return (count, seen)
+  | .list items => items.foldlM (fun (total, names) item => do
+      let (count, nextNames) ← checkScopeAnnotations externs names item
+      return (total + count, nextNames)) (0, seen)
+  | _ => .ok (0, seen)
 
 def parseProgram (src : String) : Except String Program := do
   let (sexpr, rest) ← parseSExpr src.toList
@@ -509,7 +521,7 @@ def parseProgram (src : String) : Except String Program := do
     match sexpr with
     | .list (.atom "program" :: sects) => do
       let prog ← parseProgramSections sects
-      let scopedAllocs ← checkScopeAnnotations prog.externs sexpr
+      let (scopedAllocs, _) ← checkScopeAnnotations prog.externs [] sexpr
       return { prog with scopedAllocs }
     | other => .error s!"expected (program ...), got {repr other}"
   | _ => .error "trailing tokens after top-level program"

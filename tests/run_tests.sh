@@ -8410,10 +8410,24 @@ case "$T51_BADLOCK_OUT" in
     *) echo "FAIL [project_corrupt_lock_error]: expected TOML error on corrupt geisha.lock, got: $T51_BADLOCK_OUT" >&2; exit 1 ;;
 esac
 
+"$GEISHA_BIN" --src-root src --pkg "parsec=$PARSEC_PKG_SRC" -o "$TMP_DIR/param_escape$EXE_EXT" tests/param_escape.gsa
+assert_eq "array_get_parameter_effects" "PARAM_ESCAPE_OK" "$("$TMP_DIR/param_escape$EXE_EXT")"
+
 # Scoped array/string lowering and escape boundaries.
 "$GEISHA_BIN" -e -o "$TMP_DIR/scope_alloc.ll" tests/scope_alloc.gsa
 FIXED_SCOPE_IR="$(sed -n '/^define .*@fixedScratch(/,/^}/p' "$TMP_DIR/scope_alloc.ll")"
 assert_eq "scoped_fixed_slot" 1 "$(printf '%s\n' "$FIXED_SCOPE_IR" | grep -c 'alloca \[7 x i64\]')"
+TAIL_SCOPE_IR="$(sed -n '/^define .*@countTail(/,/^}/p' "$TMP_DIR/scope_alloc.ll")"
+if ! printf '%s\n' "$TAIL_SCOPE_IR" | grep -q 'tail call i32 @countTail('; then
+    echo "FAIL [scoped_tail_call]: countTail lost its tail call" >&2
+    exit 1
+fi
+if printf '%s\n' "$TAIL_SCOPE_IR" | grep -q '@gs_scoped_'; then
+    echo "FAIL [scoped_tail_call]: a live scoped block would have crossed the tail call" >&2
+    exit 1
+fi
+echo "PASS [scoped_tail_call]"
+
 SCOPED_ALLOCS="$(grep -c 'call ptr @gs_scoped_alloc' "$TMP_DIR/scope_alloc.ll")"
 SCOPED_FREES="$(grep -c 'call void @gs_scoped_free' "$TMP_DIR/scope_alloc.ll")"
 test "$SCOPED_ALLOCS" -gt 0
@@ -8423,6 +8437,15 @@ assert_eq "scoped_alloc_escape_boundaries" "SCOPE_ALLOC_OK" \
     "$(GEISHA_GC_HEAP_WORDS=4096 GEISHA_THREADS=4 "$TMP_DIR/scope_alloc$EXE_EXT")"
 if [ -f ./build/wasm_rt.o ] && command -v node >/dev/null 2>&1; then
     cat > "$TMP_DIR/scope_wasm.gsa" << 'EOF'
+def initialized: Cell Int = cellNew(0)
+
+def preserved: MutArray Int = {
+    let temporary = arrayNew(1000, 42);
+    temporary
+}
+
+pub def initProbe(): Int = cellGet(initialized)
+
 pub def probe(n: Int): Int = {
     let storage = arrayNew(n, 0);
     let phrase = strSlice("scope", 0, 3);
@@ -8430,16 +8453,27 @@ pub def probe(n: Int): Int = {
     arrayGet(storage, n - 1) + strLen(phrase)
 }
 
-def main(): Void = ()
+def main(): Void = {
+    let temporary = arrayNew(12, 7);
+    cellSet(initialized, arrayGet(preserved, 999) + arrayGet(temporary, 11))
+}
 EOF
+    "$GEISHA_BIN" --target wasm32 -e -o "$TMP_DIR/scope_wasm.ll" "$TMP_DIR/scope_wasm.gsa"
+    WASM_INIT_IR="$(sed -n '/^define .*@__geisha_init(/,/^}/p' "$TMP_DIR/scope_wasm.ll")"
+    assert_eq "wasm32_main_planned_storage" 1 "$(printf '%s\n' "$WASM_INIT_IR" | grep -c 'alloca \[7 x i64\]')"
     "$GEISHA_BIN" --target wasm32 --runtime ./build/wasm_rt.o -o "$TMP_DIR/scope_wasm.wasm" "$TMP_DIR/scope_wasm.gsa"
     OUT_WASM_SCOPE="$(node -e '
         const fs = require("node:fs");
         WebAssembly.instantiate(fs.readFileSync(process.argv[1]), { env: { gs_log() {} } })
             .then(({ instance: { exports: x } }) => {
                 x.__geisha_init();
-                if (x.probe(12) !== 15 || x.probe(4096) !== 4099) process.exit(1);
+                if (x.initProbe() !== 49 || x.probe(12) !== 15) process.exit(1);
+                const initial = x.memory.buffer.byteLength;
+                for (let n = 128; n <= 4096; n += 2) {
+                    if (x.probe(n) !== n + 3) process.exit(1);
+                }
                 const used = x.memory.buffer.byteLength;
+                if (used - initial > 4 * 65536) process.exit(1);
                 for (let i = 0; i < 200; i++) {
                     if (x.probe(4096) !== 4099) process.exit(1);
                 }

@@ -4,13 +4,13 @@ namespace CoreGeisha
 
 inductive ScopeAllocKind where
   | array | bytes | string
-  deriving Repr, BEq
+  deriving Repr, BEq, DecidableEq
 
 inductive ScopeAllocStrategy where
   | stack (capacity : Nat)
   | scratch (capacity : Nat)
   | free
-  deriving Repr, BEq
+  deriving Repr, BEq, DecidableEq
 
 private def scalarStorageBytes : Ty → Option Nat
   | .void | .bool | .char => some 1
@@ -111,7 +111,7 @@ end
 
 def checkScopeLet (externs : List ExternDecl) (kind : ScopeAllocKind)
     (strategy : ScopeAllocStrategy) (x : Ident) (init body : Expr) : Bool :=
-  scopeAllocation externs init == some (kind, strategy) && scopedUses kind x body
+  decide (scopeAllocation externs init = some (kind, strategy)) && scopedUses kind x body
 
 /-- An array admitted by the checker has a layout with no traced GC edges. -/
 theorem scoped_array_needs_scalar_element
@@ -201,14 +201,6 @@ def atomicStep : AtomicOp → Array UInt8 → Array UInt8 × Option UInt8
   | .load n, bytes => (bytes, bytes[n]?)
   | .store n value, bytes => (bytes.setIfInBounds n value, none)
 
-def runAtomicOps (ops : List AtomicOp) (bytes : Array UInt8) : Array UInt8 × List (Option UInt8) :=
-  match ops with
-  | [] => (bytes, [])
-  | op :: rest =>
-    let (next, value) := atomicStep op bytes
-    let (last, values) := runAtomicOps rest next
-    (last, value :: values)
-
 inductive ScopedFault where
   | dangling | doubleFree
   deriving Repr
@@ -239,27 +231,6 @@ def runScoped (state : Option (Array UInt8)) :
     let (last, values) ← runScoped next rest
     pure (last, value :: values)
 
-/-- Every sequence of direct borrows followed by the single lexical exit
-    completes without a lifetime fault. The reads agree with heap execution. -/
-theorem scoped_borrows_simulate_heap (bytes : Array UInt8) (ops : List AtomicOp) :
-    runScoped (some bytes) (ops.map ScopedEvent.use ++ [.release]) =
-      .ok (none, (runAtomicOps ops bytes).2 ++ [none]) := by
-  induction ops generalizing bytes with
-  | nil => rfl
-  | cons op rest ih =>
-    cases h : atomicStep op bytes with
-    | mk next value =>
-      simp [runScoped, scopedStep, runAtomicOps, h, Bind.bind, Except.bind, ih next] <;> rfl
-
-
-/-- Each iteration gets a fresh lifetime, including when the physical slot
-    is reused. No borrow from a previous iteration is carried in the trace. -/
-theorem scoped_loop_iterations_safe (iterations : List (Array UInt8 × List AtomicOp)) :
-    ∀ item ∈ iterations, runScoped (some item.1) (item.2.map ScopedEvent.use ++ [.release]) =
-      .ok (none, (runAtomicOps item.2 item.1).2 ++ [none]) := by
-  intro item _
-  exact scoped_borrows_simulate_heap item.1 item.2
-
 theorem release_before_last_use_is_dangling :
     runScoped (some #[0]) [.release, .use (.load 0)] = .error .dangling := rfl
 
@@ -277,5 +248,296 @@ theorem scope_used_as_array_store_value_is_rejected :
     unfold scopeBorrow
     split <;> simp
   simp [scopedUses, scopedArguments, asVar?, h]
+
+/-! ## Lifetime projection of Core evaluation
+
+The projection retains Core evaluation order and the identity of the checked
+binding. Ordinary computations that cannot observe the binding are silent.
+Control decisions and the byte effect of an audited primitive are supplied
+by the evaluator. The safety theorem quantifies over every sequence of
+those decisions, so it also covers any number of loop back-edges.
+-/
+
+inductive ScopeFocus where
+  | expression (expr : Expr)
+  | terms (exprs : List Expr)
+  | arguments (fn : Ident) (index : Nat) (exprs : List Expr)
+  | operand (borrows : Bool) (expr : Expr)
+  | borrow
+
+private def ScopeFocus.approved (kind : ScopeAllocKind) (x : Ident) : ScopeFocus → Bool
+  | .expression e => scopedUses kind x e
+  | .terms es => scopedTerms kind x es
+  | .arguments f i es => scopedArguments kind x f i es
+  | .operand allowed e => (allowed && asVar? e == some x) || scopedUses kind x e
+  | .borrow => true
+
+inductive ScopeAction where
+  | silent
+  | access (op : AtomicOp)
+  | escape
+
+private def ScopeAction.isLocal : ScopeAction → Bool
+  | .escape => false
+  | _ => true
+
+structure ScopeDecision where
+  takeBranch : Bool
+  armIndex : Nat
+  byteEffect : AtomicOp
+
+private def focusArms (arms : List (Pat × Expr)) (i : Nat) : List ScopeFocus :=
+  match arms[i]? with
+  | some (_, body) => [.expression body]
+  | none => []
+
+private theorem focusArms_approved {kind : ScopeAllocKind} {x : Ident}
+    (arms : List (Pat × Expr)) (i : Nat) (ok : scopedArms kind x arms = true) :
+    (focusArms arms i).all (ScopeFocus.approved kind x) = true := by
+  induction arms generalizing i with
+  | nil => simp [focusArms]
+  | cons arm rest ih =>
+    rcases arm with ⟨pat, body⟩
+    cases i with
+    | zero => simp_all [scopedArms, focusArms, ScopeFocus.approved]
+    | succ i =>
+      simp only [scopedArms, Bool.and_eq_true] at ok
+      simpa [focusArms] using ih i ok.2
+
+private def scopeAdvance (kind : ScopeAllocKind) (x : Ident) (decision : ScopeDecision) :
+    ScopeFocus → ScopeAction × List ScopeFocus
+  | .expression (.var y) => (if x == y then .escape else .silent, [])
+  | .expression (.lam m ps ret body) =>
+      (if (freeVars (.lam m ps ret body)).contains x then .escape else .silent, [])
+  | .expression (.let_ _ init body) => (.silent, [.expression init, .expression body])
+  | .expression (.if_ c t e) => (.silent, [.expression c, .expression (if decision.takeBranch then t else e)])
+  | .expression (.while_ c b) =>
+      (.silent, if decision.takeBranch then [.expression c, .expression b, .expression (.while_ c b)]
+                else [.expression c])
+  | .expression (.match_ s arms) => (.silent, .expression s :: focusArms arms decision.armIndex)
+  | .expression (.applyDir f args) => (.silent, [.arguments f 0 args])
+  | .expression (.apply f args) => (.silent, [.expression f, .terms args])
+  | .expression (.bin op l r) =>
+      let allowed := kind == .string && stringBin op
+      let hasBorrow := (allowed && asVar? l == some x) || (allowed && asVar? r == some x)
+      (.silent, [.operand allowed l, .operand allowed r] ++ (if hasBorrow then [.borrow] else []))
+  | .expression (.tuple es) | .expression (.block es) | .expression (.makeData _ _ es)
+  | .expression (.concPrim _ es) =>
+      (.silent, [.terms es])
+  | .expression (.un _ e) | .expression (.getTag e) | .expression (.cellNew e)
+  | .expression (.cellGet e) | .expression (.spawn e) | .expression (.await e) =>
+      (.silent, [.expression e])
+  | .expression (.cellSet l r) => (.silent, [.expression l, .expression r])
+  | .expression (.lit _) | .expression (.loc _) | .expression (.taskRef _)
+  | .expression (.syncRef _ _) | .expression (.trap _) => (.silent, [])
+  | .terms [] | .arguments _ _ [] => (.silent, [])
+  | .terms (e :: es) => (.silent, [.expression e, .terms es])
+  | .arguments f i (e :: es) =>
+      let allowed := scopeBorrow kind f i
+      (.silent, [.operand allowed e, .arguments f (i + 1) es] ++
+        (if allowed && asVar? e == some x then [.borrow] else []))
+  | .operand allowed e =>
+      (.silent, if allowed && asVar? e == some x then [] else [.expression e])
+  | .borrow => (.access decision.byteEffect, [])
+
+private theorem scopeAdvance_preserves {kind : ScopeAllocKind} {x : Ident}
+    (decision : ScopeDecision) (focus : ScopeFocus) (ok : focus.approved kind x = true) :
+    (scopeAdvance kind x decision focus).1.isLocal = true ∧
+    (scopeAdvance kind x decision focus).2.all (ScopeFocus.approved kind x) = true := by
+  cases focus with
+  | expression e =>
+    cases e <;>
+      simp only [ScopeFocus.approved, scopedUses, Bool.and_eq_true] at ok <;>
+      simp only [scopeAdvance, ScopeAction.isLocal, ScopeFocus.approved, List.all_cons,
+        List.all_nil, List.all_append, Bool.and_eq_true, Bool.and_true, true_and]
+    case var y =>
+      by_cases equal : x = y
+      · subst y
+        simp at ok
+      · simp [equal]
+    case lam m ps ret body =>
+      cases captured : (freeVars (.lam m ps ret body)).contains x with
+      | false => simp
+      | true =>
+        rw [captured] at ok
+        cases ok
+    case let_ y init body => exact ⟨ok.1.2, ok.2⟩
+    case if_ c t e => exact ⟨ok.1.1, by split <;> simp [ok.1.2, ok.2]⟩
+    case while_ c b =>
+      split <;> simp [ScopeFocus.approved, scopedUses, ok.1, ok.2]
+    case match_ scrut arms => exact ⟨ok.1, focusArms_approved arms _ ok.2⟩
+    case bin op l r => split <;> simp [ScopeFocus.approved, ok.1, ok.2]
+    all_goals first | exact ok | trivial
+  | terms es =>
+    cases es <;> simp_all [scopeAdvance, ScopeFocus.approved, ScopeAction.isLocal, scopedTerms]
+  | arguments f i es =>
+    cases es with
+    | nil => simp [scopeAdvance, ScopeAction.isLocal]
+    | cons e rest =>
+      simp only [ScopeFocus.approved, scopedArguments, Bool.and_eq_true] at ok
+      simp only [scopeAdvance, ScopeFocus.approved, ScopeAction.isLocal, List.all_append,
+        List.all_cons, List.all_nil, Bool.and_true, ok.1, ok.2, Bool.true_and, true_and]
+      split <;> rfl
+  | operand allowed e =>
+    simp only [scopeAdvance, ScopeAction.isLocal, ScopeFocus.approved] at *
+    split <;> simp_all [ScopeFocus.approved]
+  | borrow => simp [scopeAdvance, ScopeAction.isLocal]
+
+inductive ScopeMemory where
+  | lexical
+  | gcHeap
+
+inductive ScopeControl where
+  | visiting (pending : List ScopeFocus)
+  | returned
+
+structure CoreScopeState where
+  control : ScopeControl
+  storage : Option (Array UInt8)
+  observations : List (Option UInt8)
+
+private def initialScope (body : Expr) (bytes : Array UInt8) : CoreScopeState :=
+  ⟨.visiting [.expression body], some bytes, []⟩
+
+private def coreScopeStep (memory : ScopeMemory) (kind : ScopeAllocKind) (x : Ident)
+    (decision : ScopeDecision) (state : CoreScopeState) : Except ScopedFault CoreScopeState :=
+  match state.control with
+  | .returned => .ok state
+  | .visiting [] =>
+      match memory with
+      | .lexical => do
+          let (storage, _) ← scopedStep state.storage .release
+          pure ⟨.returned, storage, state.observations⟩
+      | .gcHeap => .ok { state with control := .returned }
+  | .visiting (focus :: rest) =>
+      let (action, pending) := scopeAdvance kind x decision focus
+      let next := { state with control := .visiting (pending ++ rest) }
+      match action with
+      | .silent => .ok next
+      | .escape => .error .dangling
+      | .access op => do
+          let (storage, value) ← scopedStep state.storage (.use op)
+          pure { next with storage, observations := value :: state.observations }
+
+inductive CoreScopeMatches (kind : ScopeAllocKind) (x : Ident) :
+    CoreScopeState → CoreScopeState → Prop where
+  | live (pending : List ScopeFocus) (bytes : Array UInt8) (seen : List (Option UInt8)) :
+      pending.all (ScopeFocus.approved kind x) = true →
+      CoreScopeMatches kind x ⟨.visiting pending, some bytes, seen⟩
+        ⟨.visiting pending, some bytes, seen⟩
+  | returned (bytes : Array UInt8) (seen : List (Option UInt8)) :
+      CoreScopeMatches kind x ⟨.returned, none, seen⟩ ⟨.returned, some bytes, seen⟩
+
+private theorem coreScopeStep_simulates {kind : ScopeAllocKind} {x : Ident}
+    {localState heap : CoreScopeState} (h : CoreScopeMatches kind x localState heap)
+    (decision : ScopeDecision) :
+    ∃ localState' heap', coreScopeStep .lexical kind x decision localState = .ok localState' ∧
+      coreScopeStep .gcHeap kind x decision heap = .ok heap' ∧ CoreScopeMatches kind x localState' heap' := by
+  cases h with
+  | returned bytes seen =>
+    exact ⟨_, _, rfl, rfl, .returned bytes seen⟩
+  | live pending bytes seen ok =>
+    cases pending with
+    | nil => exact ⟨_, _, rfl, rfl, .returned bytes seen⟩
+    | cons focus rest =>
+      simp only [List.all_cons, Bool.and_eq_true] at ok
+      have preserve := scopeAdvance_preserves decision focus ok.1
+      cases advance : scopeAdvance kind x decision focus with
+      | mk action work =>
+        rw [advance] at preserve
+        have allOk : (work ++ rest).all (ScopeFocus.approved kind x) = true := by
+          simp [List.all_append, preserve.2, ok.2]
+        cases action with
+        | silent =>
+          exact ⟨_, _, by simp [coreScopeStep, advance], by simp [coreScopeStep, advance],
+            .live _ bytes seen allOk⟩
+        | access op =>
+          cases effect : atomicStep op bytes with
+          | mk next value =>
+            exact ⟨_, _, by simp [coreScopeStep, advance, scopedStep, effect]; rfl,
+              by simp [coreScopeStep, advance, scopedStep, effect]; rfl, .live _ _ _ allOk⟩
+        | escape => cases preserve.1
+
+private def runCoreScope (memory : ScopeMemory) (kind : ScopeAllocKind) (x : Ident)
+    (state : CoreScopeState) : List ScopeDecision → Except ScopedFault CoreScopeState
+  | [] => .ok state
+  | decision :: rest => do
+      let next ← coreScopeStep memory kind x decision state
+      runCoreScope memory kind x next rest
+
+private theorem runCoreScope_simulates {kind : ScopeAllocKind} {x : Ident}
+    {localState heap : CoreScopeState} (h : CoreScopeMatches kind x localState heap)
+    (decisions : List ScopeDecision) :
+    ∃ localState' heap', runCoreScope .lexical kind x localState decisions = .ok localState' ∧
+      runCoreScope .gcHeap kind x heap decisions = .ok heap' ∧ CoreScopeMatches kind x localState' heap' := by
+  induction decisions generalizing localState heap with
+  | nil => exact ⟨_, _, rfl, rfl, h⟩
+  | cons decision rest ih =>
+    obtain ⟨a, b, ha, hb, next⟩ := coreScopeStep_simulates h decision
+    obtain ⟨a', b', ha', hb', related⟩ := ih next
+    exact ⟨a', b', by simp [runCoreScope, ha, ha', Bind.bind, Except.bind],
+      by simp [runCoreScope, hb, hb', Bind.bind, Except.bind], related⟩
+
+/-- The actual serialized Core continuation drives each microstep. Every
+    finite prefix is free of dangling and repeated release faults, and the
+    heap execution has the same byte observations. -/
+theorem checkScopeLet_core_simulation {externs : List ExternDecl}
+    {kind : ScopeAllocKind} {strategy : ScopeAllocStrategy} {x : Ident}
+    {init body : Expr} (checked : checkScopeLet externs kind strategy x init body = true)
+    (bytes : Array UInt8) (decisions : List ScopeDecision) :
+    ∃ localState heap,
+      runCoreScope .lexical kind x (initialScope body bytes) decisions = .ok localState ∧
+      runCoreScope .gcHeap kind x (initialScope body bytes) decisions = .ok heap ∧
+      localState.observations = heap.observations := by
+  simp only [checkScopeLet, Bool.and_eq_true] at checked
+  have initial : CoreScopeMatches kind x (initialScope body bytes) (initialScope body bytes) :=
+    .live _ _ _ (by simp [ScopeFocus.approved, checked.2])
+  obtain ⟨localState, heap, hscoped, hheap, related⟩ := runCoreScope_simulates initial decisions
+  exact ⟨localState, heap, hscoped, hheap, by cases related <;> rfl⟩
+
+/-- The metadata determines the actual initializer and strategy, including
+    the scalar layout and the fixed-slot capacity check on array allocation. -/
+theorem checkScopeLet_checks_initializer {externs : List ExternDecl}
+    {kind : ScopeAllocKind} {strategy : ScopeAllocStrategy} {x : Ident}
+    {init body : Expr} (checked : checkScopeLet externs kind strategy x init body = true) :
+    scopeAllocation externs init = some (kind, strategy) := by
+  simp only [checkScopeLet, Bool.and_eq_true, decide_eq_true_eq] at checked
+  exact checked.1
+
+def reuseScopeSlot (state : CoreScopeState) (body : Expr) (bytes : Array UInt8) :
+    Option CoreScopeState :=
+  match state.control, state.storage with
+  | .returned, none => some (initialScope body bytes)
+  | _, _ => none
+
+/-- A loop back-edge can reuse the slot after the Core continuation exits.
+    Simulation ensures the previous invocation released the slot exactly
+    once. The next invocation starts with fresh storage and observations. -/
+theorem checkScopeLet_reuses_slot_on_backedge {externs : List ExternDecl}
+    {kind : ScopeAllocKind} {strategy : ScopeAllocStrategy} {x : Ident}
+    {init body : Expr} (checked : checkScopeLet externs kind strategy x init body = true)
+    (bytes nextBytes : Array UInt8) (decisions : List ScopeDecision) {state : CoreScopeState}
+    (ran : runCoreScope .lexical kind x (initialScope body bytes) decisions = .ok state)
+    (finished : state.control = .returned) :
+    reuseScopeSlot state body nextBytes = some (initialScope body nextBytes) := by
+  simp only [checkScopeLet, Bool.and_eq_true] at checked
+  have initial : CoreScopeMatches kind x (initialScope body bytes) (initialScope body bytes) :=
+    .live _ _ _ (by simp [ScopeFocus.approved, checked.2])
+  obtain ⟨localState, heap, localRan, _, related⟩ := runCoreScope_simulates initial decisions
+  rw [ran] at localRan
+  cases localRan
+  cases related with
+  | live _ _ _ _ => cases finished
+  | returned _ _ => rfl
+
+/-- Even an attempted use of a forged borrow task cannot read a dead slot. -/
+theorem stale_task_cannot_borrow (decision : ScopeDecision) :
+    coreScopeStep .lexical .bytes "slot" decision ⟨.visiting [.borrow], none, []⟩ =
+      .error .dangling := rfl
+
+theorem unchecked_core_escape_is_detected (x : Ident) (decision : ScopeDecision) :
+    coreScopeStep .lexical .bytes x decision (initialScope (.var x) #[0]) =
+      .error .dangling := by
+  simp [coreScopeStep, initialScope, scopeAdvance]
 
 end CoreGeisha

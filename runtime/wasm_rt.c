@@ -1090,31 +1090,43 @@ typedef struct wasm_scoped_block_t {
     struct wasm_scoped_block_t *next;
 } wasm_scoped_block_t;
 
-static wasm_scoped_block_t *gs_scoped_bins[NUM_FREE_BINS];
+#define SCOPED_MIN_SHIFT 3u
+#define SCOPED_MAX_SHIFT 31u
+#define SCOPED_HUGE_BIN (SCOPED_MAX_SHIFT - SCOPED_MIN_SHIFT + 1u)
+static wasm_scoped_block_t *gs_scoped_bins[SCOPED_HUGE_BIN + 1u];
+
+static uint32_t scoped_bin_index(uint32_t capacity)
+{
+    if (capacity > (1u << SCOPED_MAX_SHIFT)) return SCOPED_HUGE_BIN;
+    return (31u - (uint32_t)__builtin_clz(capacity)) - SCOPED_MIN_SHIFT;
+}
 
 void *gs_scoped_alloc(int64_t bytes)
 {
     if (bytes > UINT32_MAX - WASM_PAGE_BYTES) __builtin_trap();
-    uint32_t capacity = bytes > 0 ? align8((uint32_t)bytes) : 8u;
-    uint32_t bin = free_bin_index(capacity);
-    wasm_scoped_block_t **slot = &gs_scoped_bins[bin];
-    while (*slot != NULL && (*slot)->capacity < capacity) {
-        slot = &(*slot)->next;
+    uint32_t need = bytes > 8 ? align8((uint32_t)bytes) : 8u;
+    uint32_t capacity = need;
+    if (need > 8u && need <= (1u << SCOPED_MAX_SHIFT)) {
+        capacity = 1u << (32u - (uint32_t)__builtin_clz(need - 1u));
     }
-    if (*slot != NULL) {
-        wasm_scoped_block_t *block = *slot;
-        *slot = block->next;
+
+    uint32_t bin = scoped_bin_index(capacity);
+    wasm_scoped_block_t *block = gs_scoped_bins[bin];
+    // The huge bin holds at most one block: two would exceed wasm32 memory.
+    if (block != NULL && block->capacity >= capacity) {
+        gs_scoped_bins[bin] = block->next;
         return block + 1;
     }
-    wasm_scoped_block_t *block = gs_raw_bump(capacity + sizeof(*block));
+    block = gs_raw_bump(capacity + sizeof(*block));
     block->capacity = capacity;
     return block + 1;
 }
 
 void gs_scoped_free(void *memory)
 {
+    if (memory == NULL) return;
     wasm_scoped_block_t *block = (wasm_scoped_block_t *)memory - 1;
-    uint32_t bin = free_bin_index(block->capacity);
+    uint32_t bin = scoped_bin_index(block->capacity);
     block->next = gs_scoped_bins[bin];
     gs_scoped_bins[bin] = block;
 }
