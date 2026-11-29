@@ -267,7 +267,9 @@ def inferOwnedExpr (fuel : Nat) (input : OwnershipInput) (env : OwnershipContext
         else if env.slots.contains x then some { epoch := epoch }
         else inferOwnedExpr n input env epoch false e
       | _ => inferOwnedExpr n input env epoch false e
-    | .cellSet l r =>
+    | .cellSet l r => do
+      let ordinary : OwnershipReport → OwnershipReport :=
+        fun report => { report with effects := .seq report.effects (.step work) }
       match l, r with
       | .var x, .var y =>
         if env.buffers.contains x then
@@ -277,13 +279,14 @@ def inferOwnedExpr (fuel : Nat) (input : OwnershipInput) (env : OwnershipContext
               some { epoch := epoch + 1, effects := .replace y }
             else none
           | none => none
-        else if env.slots.contains x then inferOwnedExpr n input env epoch false r
-        else checkOwnedPair n input env epoch false l r
+        else if env.slots.contains x then
+          (inferOwnedExpr n input env epoch false r).map ordinary
+        else (checkOwnedPair n input env epoch false l r).map ordinary
       | .var x, _ =>
         if env.buffers.contains x then none
-        else if env.slots.contains x then inferOwnedExpr n input env epoch false r
-        else checkOwnedPair n input env epoch false l r
-      | _, _ => checkOwnedPair n input env epoch false l r
+        else if env.slots.contains x then (inferOwnedExpr n input env epoch false r).map ordinary
+        else (checkOwnedPair n input env epoch false l r).map ordinary
+      | _, _ => (checkOwnedPair n input env epoch false l r).map ordinary
     | .applyDir f args => do
       let (result, usedOwner, operands) ← checkOwnedArgs n input env epoch f 0 tailPosition args false
       let intendedBorrow := (input.plans.find? (·.name == f)).any (·.borrower.isSome)
@@ -566,25 +569,28 @@ private theorem checkOwnedExpr_checksFlow {fuel input static epoch tail expressi
 /-- Ownership execution of a Core expression. Elaboration is determined
     by the expression and its lexical context; execution can visit a stale
     binding even if the independent generation check rejects the expression. -/
-def ExecutesOwnedExpr (fuel : Nat) (input : OwnershipInput) (static : OwnershipContext)
-    (epoch : Nat) (tail : Bool) (expression : Expr) (values : OwnershipValues)
-    (callees : OwnershipCallees) (env : OwnershipVariables) (generation finish : Nat)
+def ExecutesOwnedExpr {σ : Type} (fuel : Nat) (input : OwnershipInput) (static : OwnershipContext)
+    (epoch : Nat) (tail : Bool) (expression : Expr) (values : OwnershipValues σ)
+    (callees : OwnershipCallees) (env : OwnershipVariables) (start finish : σ)
+    (generation lastGeneration : Nat)
     (actions : List OwnershipAction) : Prop :=
   ∃ report, inferOwnedExpr fuel input static epoch tail expression = some report ∧
-    ExecuteOwnership values callees env report.effects generation finish actions
+    ExecuteOwnership values callees env report.effects start finish generation lastGeneration actions
 
 /-- Checking the Core expression is sufficient for safe replay of every
     execution from a realizing environment, including a primitive trap. -/
-theorem checkOwnedExpr_simulates {fuel input static epoch tail expression report values callees
-    env generation finish actions}
+theorem checkOwnedExpr_simulates {σ : Type} {values : OwnershipValues σ}
+    {fuel input static epoch tail expression report callees env start finish generation lastGeneration actions}
     (checked : checkOwnedExpr fuel input static epoch tail expression = some report)
     (run : ExecutesOwnedExpr fuel input static epoch tail expression values callees
-      env generation finish actions)
+      env start finish generation lastGeneration actions)
     (verifiedCallees : ∀ name params body, callees name = some (params, body) →
       (checkOwnershipFlow [] body).isSome)
     (initialEnv : RealizesLiveAliases env (currentAliases static epoch) generation)
-    (initial : Array Expr) (history : List ActiveBuffer) (seen : List Expr) :
-    ownershipAgreement (input.tracked.any input.localOwnerNames.contains) generation initial history seen actions := by
+    (initial : Array Expr) (history : List ActiveBuffer) (seen : List Expr) (staged : StagedBuffers)
+    (stagedLive : HasStagedAliases (currentAliases static epoch) (staged.map Prod.fst)) :
+    ownershipAgreement (input.tracked.any input.localOwnerNames.contains)
+      generation initial history seen actions staged := by
   obtain ⟨actual, elaborated, executed⟩ := run
   obtain ⟨stable, flow⟩ := Option.isSome_iff_exists.mp (checkOwnedExpr_checksFlow checked)
   unfold checkOwnedExpr at checked
@@ -593,7 +599,7 @@ theorem checkOwnedExpr_simulates {fuel input static epoch tail expression report
     | none => simp [elaborated, check] at checked
     | some ok => simpa [elaborated, check] using checked
   subst actual
-  exact executeOwnership_simulates executed verifiedCallees initialEnv flow _ initial history seen
+  exact executeOwnership_simulates executed verifiedCallees initialEnv flow _ initial history seen staged stagedLive
 
 def ownershipCallees (adts : List AdtDef) (plans : List ContainerSpec) (fns : List FunDef) :
     OwnershipCallees := fun name => do
@@ -624,22 +630,22 @@ private theorem ownershipCallees_valid {adts plans fns fn params body}
           simp [checked]
 
 /-- The chosen owner determines the executable frame of a Core function. -/
-def ExecutesContainerFunction (adts : List AdtDef) (plans : List ContainerSpec) (fns : List FunDef)
-    (fn : FunDef) (owner : Ident) (values : OwnershipValues) (args : List Expr)
-    (generation finish : Nat) (actions : List OwnershipAction) (localFrame : Bool) : Prop :=
+def ExecutesContainerFunction {σ : Type} (adts : List AdtDef) (plans : List ContainerSpec) (fns : List FunDef)
+    (fn : FunDef) (owner : Ident) (values : OwnershipValues σ) (args : List Expr)
+    (start finish : σ) (generation lastGeneration : Nat) (actions : List OwnershipAction) (localFrame : Bool) : Prop :=
   ∃ reports, containerFunctionReports adts plans fns fn = some reports ∧
     ∃ report ∈ reports, report.owner = owner ∧ report.localFrame = localFrame ∧
       ExecuteOwnership values (ownershipCallees adts plans fns) ⟨zipParams fn.params args, []⟩
-        report.flow.effects generation finish actions
+        report.flow.effects start finish generation lastGeneration actions
 
 /-- A checked function has one lifetime simulation per owner. The borrowed
     callee continues with the caller's generation; lexical release happens
     only for a locally allocated owner. -/
-theorem checkContainerFunction_simulates {adts plans fns fn owner values args generation finish
-    actions release}
+theorem checkContainerFunction_simulates {σ : Type} {values : OwnershipValues σ}
+    {adts plans fns fn owner args start finish generation lastGeneration actions release}
     (checked : checkContainerFunction adts plans fns fn = true)
     (execution : ExecutesContainerFunction adts plans fns fn owner values args
-      generation finish actions release)
+      start finish generation lastGeneration actions release)
     (initial : Array Expr) (history : List ActiveBuffer) (seen : List Expr) :
     ownershipAgreement release generation initial history seen actions := by
   unfold checkContainerFunction at checked
@@ -649,7 +655,8 @@ theorem checkContainerFunction_simulates {adts plans fns fn owner values args ge
   subst reports
   obtain ⟨stable, flow⟩ := Option.isSome_iff_exists.mp report.validEffects
   exact localFrame ▸ executeOwnership_simulates ran (fun _ _ _ eq => ownershipCallees_valid eq)
-    (by simp [RealizesLiveAliases]) flow report.localFrame initial history seen
+    (by simp [RealizesLiveAliases]) flow report.localFrame initial history seen []
+      (by simp [HasStagedAliases])
 
 /-! ## Compact frame layout
 

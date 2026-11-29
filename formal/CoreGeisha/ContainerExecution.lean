@@ -12,6 +12,7 @@ namespace CoreGeisha
     values and lexical bindings at the corresponding operation. -/
 inductive OwnershipFlow where
   | pure
+  | step (expression : Expr)
   | seq (first rest : OwnershipFlow)
   | bind (name : Ident) (init : Expr) (alias : Option Bool) (body : OwnershipFlow)
   | project (name : Ident) (pat : Pat) (body : OwnershipFlow)
@@ -30,7 +31,7 @@ mutual
     Both arms of a branch must be checked. A loop that may replace a buffer
     is checked again without any aliases from before the loop. -/
 def checkOwnershipFlow (aliases : LiveAliases) : OwnershipFlow → Option Bool
-  | .pure => some true
+  | .pure | .step _ => some true
   | .seq first rest => do
     let stable ← checkOwnershipFlow aliases first
     let after ← checkOwnershipFlow (if stable then aliases else []) rest
@@ -81,17 +82,17 @@ are distinct: a fresh replacement can be filled before it becomes current.
 
 inductive ContainerPrimitive where
   | length
-  | load (index : Nat)
-  | store (index : Nat) (value : Expr)
-  | clear (index : Nat) (zero : Expr)
-  | readRange (offset count : Nat)
-  | copyRange (offset : Nat) (contents : Array Expr)
-  | sliceString (count : Nat)
+  | load (index : Int)
+  | store (index : Int) (value : Expr)
+  | clear (index : Int)
+  | readRange (offset count : Int)
+  | copyRange (offset sourceOffset count : Int) (source : Array Expr)
+  | sliceString (count : Int)
   deriving Repr
 
-private def wordIndex : Expr → Option Nat
-  | .lit (.int n) => if n < 0 then none else some n.toInt.toNat
-  | .lit (.int64 n) => if n < 0 then none else some n.toInt.toNat
+private def wordIndex : Expr → Option Int
+  | .lit (.int n) => some n.toInt
+  | .lit (.int64 n) => some n.toInt
   | _ => none
 
 private def rawByte (n : UInt8) : Expr := .lit (.int (Int32.ofNat n.toNat))
@@ -119,46 +120,56 @@ def containerPrimitive (callee : Ident) (i : Nat) (args : List Expr) (aux : Arra
   | some "arraySet", 0, [_, j, v] => (wordIndex j).map (.store · v)
   | some "ptrSetByte", 0, [_, j, v] => do
     return .store (← wordIndex j) (rawByte (← wordByte v))
-  | some "arrayClearSlot", 0, [_, j] => do
-    let offset ← wordIndex j
-    let element ← aux[offset]?
-    return .clear offset (← zeroScalar element)
+  | some "arrayClearSlot", 0, [_, j] => (wordIndex j).map .clear
   | some "ptrSliceToString", 0, [_, size] => (wordIndex size).map .sliceString
   | some "ptrCopyBytes", 2, [_, _, _, off, size] => do
     return .readRange (← wordIndex off) (← wordIndex size)
   | some "ptrCopyBytes", 0, [_, dstOff, _, srcOff, size] => do
-    let first ← wordIndex srcOff
-    let count ← wordIndex size
-    if first + count > aux.size then none
-    else return .copyRange (← wordIndex dstOff) (aux.extract first (first + count))
+    return .copyRange (← wordIndex dstOff) (← wordIndex srcOff) (← wordIndex size) aux
   | some "ptrCopyFromStr", 0, [_, off, .lit (.str s), size] => do
-    let count ← wordIndex size
-    let data := s.toUTF8.data.map rawByte
-    if count > data.size then none
-    else return .copyRange (← wordIndex off) (data.extract 0 count)
+    return .copyRange (← wordIndex off) 0 (← wordIndex size) (s.toUTF8.data.map rawByte)
   | _, _, _ => none
+
+private def rangeFits (offset count : Int) (size : Nat) : Prop :=
+  0 ≤ offset ∧ 0 ≤ count ∧ offset.toNat + count.toNat ≤ size
+
+private instance (offset count : Int) (size : Nat) : Decidable (rangeFits offset count size) :=
+  inferInstanceAs (Decidable (0 ≤ offset ∧ 0 ≤ count ∧ offset.toNat + count.toNat ≤ size))
 
 def containerPrimitiveStep (op : ContainerPrimitive) (contents : Array Expr) :
     Option (Expr × Array Expr) :=
   match op with
   | .length => some (.lit (.int (Int32.ofNat contents.size)), contents)
-  | .load index => do
-    let value ← contents[index]?
-    return (value, contents)
-  | .store index value | .clear index value =>
-    if index < contents.size then some (.lit .unit, contents.setIfInBounds index value) else none
+  | .load index =>
+    if 0 ≤ index ∧ index.toNat < contents.size then do
+      let value ← contents[index.toNat]?
+      return (value, contents)
+    else none
+  | .store index value =>
+    if 0 ≤ index ∧ index.toNat < contents.size then
+      some (.lit .unit, contents.setIfInBounds index.toNat value)
+    else none
+  | .clear index =>
+    if 0 ≤ index ∧ index.toNat < contents.size then do
+      let value ← contents[index.toNat]?
+      let zero ← zeroScalar value
+      return (.lit .unit, contents.setIfInBounds index.toNat zero)
+    else none
   | .readRange offset count =>
-    if offset + count ≤ contents.size then some (.lit .unit, contents) else none
-  | .copyRange offset data =>
-    if offset + data.size ≤ contents.size then
-      some (.lit .unit, (contents.extract 0 offset) ++ data ++
-        (contents.extract (offset + data.size) contents.size))
+    if rangeFits offset count contents.size then some (.lit .unit, contents) else none
+  | .copyRange offset sourceOffset count source =>
+    if rangeFits offset count contents.size ∧ rangeFits sourceOffset count source.size then
+      let first := sourceOffset.toNat
+      let data := source.extract first (first + count.toNat)
+      some (.lit .unit, (contents.extract 0 offset.toNat) ++ data ++
+        (contents.extract (offset.toNat + count.toNat) contents.size))
     else none
   | .sliceString count => do
-    if count > contents.size then none else
-      let bytes ← (contents.extract 0 count).toList.mapM wordByte
+    if rangeFits 0 count contents.size then
+      let bytes ← (contents.extract 0 count.toNat).toList.mapM wordByte
       let string ← String.fromUTF8? ⟨bytes.toArray⟩
       return (.lit (.str string), contents)
+    else none
 
 theorem arrayLen_isReadOnly {callee args contents aux value final}
     (builtin : scopeBuiltin callee = some "arrayLen")
@@ -192,26 +203,32 @@ def RealizesLiveAliases (env : OwnershipVariables) (live : LiveAliases) (generat
 
 -- This interface interprets the ordinary Core computations used by the
 -- ownership projection. The ownership rules fix all managed operations.
-structure OwnershipValues where
-  eval : List (Ident × Expr) → Expr → Expr → Prop
-  contents : Expr → Array Expr → Prop
+structure OwnershipValues (σ : Type) where
+  eval : σ → List (Ident × Expr) → Expr → Expr → σ → Prop
+  contents : σ → Expr → Array Expr → Prop
 
-private def primitiveAux (callee : Ident) (index : Nat) (args : List Expr) : Option Expr :=
-  match scopeBuiltin callee, index with
-  | some "arrayClearSlot", 0 => args[0]?
-  | some "ptrCopyBytes", 0 => args[2]?
-  | _, _ => none
+/-- Evaluate application operands in source order, threading ordinary state. -/
+inductive EvaluateOwnershipArgs (values : OwnershipValues σ) (env : List (Ident × Expr)) :
+    σ → List Expr → List Expr → σ → Prop where
+  | nil : EvaluateOwnershipArgs values env state [] [] state
+  | cons :
+      values.eval start env arg value middle →
+      EvaluateOwnershipArgs values env middle args actual finish →
+      EvaluateOwnershipArgs values env start (arg :: args) (value :: actual) finish
 
-private def primitiveResolved (values : OwnershipValues) (callee : Ident) (index : Nat)
+/-- Resolve the managed action from the evaluated operands. A byte copy
+    samples its other source object after argument evaluation. -/
+def primitiveResolved (values : OwnershipValues σ) (state : σ) (callee : Ident) (index : Nat)
     (args : List Expr) (op : ContainerPrimitive) : Prop :=
-  ∃ aux, (match primitiveAux callee index args with
-    | some source => values.contents source aux
-    | none => aux = #[]) ∧ containerPrimitive callee index args aux = some op
+  match scopeBuiltin callee, index, args with
+  | some "ptrCopyBytes", 0, [_, _, source, _, _] =>
+    ∃ aux, values.contents state source aux ∧ containerPrimitive callee index args aux = some op
+  | _, _, _ => containerPrimitive callee index args #[] = some op
 
-theorem arrayLen_resolves {values : OwnershipValues} {callee : Ident} {arg : Expr}
-    (builtin : scopeBuiltin callee = some "arrayLen") :
-    primitiveResolved values callee 0 [arg] .length := by
-  exact ⟨#[], by simp [primitiveAux, builtin], by simp [containerPrimitive, builtin]⟩
+theorem arrayLen_resolves {σ : Type} {values : OwnershipValues σ} {state : σ}
+    {callee : Ident} {arg : Expr} (builtin : scopeBuiltin callee = some "arrayLen") :
+    primitiveResolved values state callee 0 [arg] .length := by
+  simp [primitiveResolved, containerPrimitive, builtin]
 
 abbrev OwnershipCallees := Ident → Option (List (Ident × Ty) × OwnershipFlow)
 
@@ -225,92 +242,118 @@ private def chosenOwnershipArm (value : Expr) :
 
 inductive OwnershipAction where
   | access (generation : Nat) (primitive : ContainerPrimitive)
-  | pending (generation : Nat) (primitive : ContainerPrimitive) (contents : Array Expr)
-  | replace (generation : Nat) (bytes : Array Expr)
+  | stage (name : Ident) (payload : Array Expr)
+  | pending (generation : Nat) (name : Ident) (primitive : ContainerPrimitive)
+  | replace (generation : Nat) (name : Ident)
+  | unstage (name : Ident)
   deriving Repr
 
-/-- Big-step ownership execution. A heap execution can visit a stale
-    snapshot: these rules resolve its original generation and do not
-    test its liveness. The checker proves such visits cannot occur. -/
-inductive ExecuteOwnership (values : OwnershipValues) (callees : OwnershipCallees) :
-    OwnershipVariables → OwnershipFlow → Nat → Nat → List OwnershipAction → Prop where
-  | pure : ExecuteOwnership values callees env .pure n n []
+/-- Ordinary evaluation threads its store through the executed path.
+    Ownership actions preserve the generation captured by each binding;
+    replay handles managed storage and traps independently of that store. -/
+inductive ExecuteOwnership (values : OwnershipValues σ) (callees : OwnershipCallees) :
+    OwnershipVariables → OwnershipFlow → σ → σ → Nat → Nat → List OwnershipAction → Prop where
+  | pure : ExecuteOwnership values callees env .pure state state n n []
+  | step :
+      values.eval start env.values expression result finish →
+      ExecuteOwnership values callees env (.step expression) start finish n n []
   | seq :
-      ExecuteOwnership values callees env first n m a →
-      ExecuteOwnership values callees env rest m k b →
-      ExecuteOwnership values callees env (.seq first rest) n k (a ++ b)
+      ExecuteOwnership values callees env first start middle n m a →
+      ExecuteOwnership values callees env rest middle finish m k b →
+      ExecuteOwnership values callees env (.seq first rest) start finish n k (a ++ b)
   | bind :
-      values.eval env.values init value →
-      ExecuteOwnership values callees (env.bind name value kind n) body n m actions →
-      ExecuteOwnership values callees env (.bind name init kind body) n m actions
+      kind ≠ some true →
+      values.eval start env.values init value middle →
+      ExecuteOwnership values callees (env.bind name value kind n) body middle finish n m actions →
+      ExecuteOwnership values callees env (.bind name init kind body) start finish n m actions
+  | bindStaged :
+      values.eval start env.values init value middle →
+      values.contents middle value payload →
+      ExecuteOwnership values callees (env.bind name value (some true) n) body middle finish n m actions →
+      ExecuteOwnership values callees env (.bind name init (some true) body) start finish n m
+        (.stage name payload :: (actions ++ [.unstage name]))
   | project :
-      values.eval env.values (.var name) value →
+      values.eval start env.values (.var name) value middle →
       matchPat pat value = some bindings →
-      ExecuteOwnership values callees { env with values := bindings ++ env.values } body n m actions →
-      ExecuteOwnership values callees env (.project name pat body) n m actions
+      ExecuteOwnership values callees { env with values := bindings ++ env.values } body
+        middle finish n m actions →
+      ExecuteOwnership values callees env (.project name pat body) start finish n m actions
   | active :
-      args.length = actual.length → (∀ pair ∈ args.zip actual, values.eval env.values pair.1 pair.2) →
-      primitiveResolved values callee index actual op →
-      ExecuteOwnership values callees env (.access none callee index args) n n [.access n op]
+      EvaluateOwnershipArgs values env.values start args actual finish →
+      primitiveResolved values finish callee index actual op →
+      ExecuteOwnership values callees env (.access none callee index args) start finish n n [.access n op]
   | alias :
       env.aliases.lookup name = some (old, false) →
-      args.length = actual.length → (∀ pair ∈ args.zip actual, values.eval env.values pair.1 pair.2) →
-      primitiveResolved values callee index actual op →
-      ExecuteOwnership values callees env (.access (some name) callee index args) n n [.access old op]
+      EvaluateOwnershipArgs values env.values start args actual finish →
+      primitiveResolved values finish callee index actual op →
+      ExecuteOwnership values callees env (.access (some name) callee index args) start finish n n
+        [.access old op]
   | staged :
       env.aliases.lookup name = some (old, true) →
-      args.length = actual.length → (∀ pair ∈ args.zip actual, values.eval env.values pair.1 pair.2) →
-      primitiveResolved values callee index actual op →
-      values.eval env.values (.var name) address →
-      values.contents address data →
-      ExecuteOwnership values callees env (.access (some name) callee index args) n n [.pending old op data]
+      EvaluateOwnershipArgs values env.values start args actual finish →
+      primitiveResolved values finish callee index actual op →
+      ExecuteOwnership values callees env (.access (some name) callee index args) start finish n n
+        [.pending old name op]
   | replace :
       env.aliases.lookup name = some (old, true) →
-      values.eval env.values (.var name) candidate →
-      values.contents candidate bytes →
-      ExecuteOwnership values callees env (.replace name) n (n + 1) [.replace old bytes]
+      ExecuteOwnership values callees env (.replace name) state state n (n + 1) [.replace old name]
   | yes :
-      values.eval env.values condition (.lit (.bool true)) →
-      ExecuteOwnership values callees env yes n m actions →
-      ExecuteOwnership values callees env (.branch condition yes no) n m actions
+      values.eval start env.values condition (.lit (.bool true)) middle →
+      ExecuteOwnership values callees env yes middle finish n m actions →
+      ExecuteOwnership values callees env (.branch condition yes no) start finish n m actions
   | no :
-      values.eval env.values condition (.lit (.bool false)) →
-      ExecuteOwnership values callees env no n m actions →
-      ExecuteOwnership values callees env (.branch condition yes no) n m actions
+      values.eval start env.values condition (.lit (.bool false)) middle →
+      ExecuteOwnership values callees env no middle finish n m actions →
+      ExecuteOwnership values callees env (.branch condition yes no) start finish n m actions
   | match_ :
-      values.eval env.values scrutinee value →
+      values.eval start env.values scrutinee value middle →
       chosenOwnershipArm value arms = some (bindings, body) →
-      ExecuteOwnership values callees { env with values := bindings ++ env.values } body n m actions →
-      ExecuteOwnership values callees env (.match_ scrutinee arms) n m actions
+      ExecuteOwnership values callees { env with values := bindings ++ env.values } body
+        middle finish n m actions →
+      ExecuteOwnership values callees env (.match_ scrutinee arms) start finish n m actions
   | loopDone :
-      ExecuteOwnership values callees env test n m actions →
-      values.eval env.values condition (.lit (.bool false)) →
-      ExecuteOwnership values callees env (.loop condition test body) n m actions
+      ExecuteOwnership values callees env test start middle n m actions →
+      values.eval middle env.values condition (.lit (.bool false)) finish →
+      ExecuteOwnership values callees env (.loop condition test body) start finish n m actions
   | loopMore :
-      ExecuteOwnership values callees env test n m a →
-      values.eval env.values condition (.lit (.bool true)) →
-      ExecuteOwnership values callees env body m k b →
-      ExecuteOwnership values callees env (.loop condition test body) k l c →
-      ExecuteOwnership values callees env (.loop condition test body) n l (a ++ b ++ c)
+      ExecuteOwnership values callees env test start afterTest n m a →
+      values.eval afterTest env.values condition (.lit (.bool true)) afterCondition →
+      ExecuteOwnership values callees env body afterCondition afterBody m k b →
+      ExecuteOwnership values callees env (.loop condition test body) afterBody finish k l c →
+      ExecuteOwnership values callees env (.loop condition test body) start finish n l (a ++ b ++ c)
   | call :
       callees target = some (params, body) →
-      args.length = actual.length → (∀ pair ∈ args.zip actual, values.eval env.values pair.1 pair.2) →
-      ExecuteOwnership values callees ⟨zipParams params actual, []⟩ body n m actions →
-      ExecuteOwnership values callees env (.call target args) n m actions
+      EvaluateOwnershipArgs values env.values start args actual middle →
+      ExecuteOwnership values callees ⟨zipParams params actual, []⟩ body middle finish n m actions →
+      ExecuteOwnership values callees env (.call target args) start finish n m actions
 
-private inductive LiveActions : Nat → List OwnershipAction → Nat → Prop where
-  | empty : LiveActions n [] n
-  | access : LiveActions n actions m → LiveActions n (.access n op :: actions) m
-  | pending : LiveActions n actions m → LiveActions n (.pending n op data :: actions) m
-  | replace : LiveActions (n + 1) actions m → LiveActions n (.replace n bytes :: actions) m
+/-- Every statically live fresh alias has a slot in the staging stack. -/
+def HasStagedAliases (live : LiveAliases) (stages : List Ident) : Prop :=
+  ∀ name, live.lookup name = some true → name ∈ stages
 
-private theorem LiveActions.append {n m k : Nat} {a b : List OwnershipAction}
-    (first : LiveActions n a m) (rest : LiveActions m b k) : LiveActions n (a ++ b) k := by
+private inductive LiveActions : List Ident → Nat → List OwnershipAction → List Ident → Nat → Prop where
+  | empty : LiveActions stages n [] stages n
+  | access : LiveActions stages n actions final m → LiveActions stages n (.access n op :: actions) final m
+  | stage : LiveActions (name :: stages) n actions final m →
+      LiveActions stages n (.stage name payload :: actions) final m
+  | pending : name ∈ stages → LiveActions stages n actions final m →
+      LiveActions stages n (.pending n name op :: actions) final m
+  | replace : name ∈ stages → LiveActions stages (n + 1) actions final m →
+      LiveActions stages n (.replace n name :: actions) final m
+  | unstage : LiveActions stages n actions final m →
+      LiveActions (name :: stages) n (.unstage name :: actions) final m
+
+private theorem LiveActions.append {before middle after : List Ident} {n m k : Nat}
+    {a b : List OwnershipAction}
+    (first : LiveActions before n a middle m) (rest : LiveActions middle m b after k) :
+    LiveActions before n (a ++ b) after k := by
   induction first with
   | empty => exact rest
   | access _ ih => exact .access (ih rest)
-  | pending _ ih => exact .pending (ih rest)
-  | replace _ ih => exact .replace (ih rest)
+  | stage _ ih => exact .stage (ih rest)
+  | pending present _ ih => exact .pending present (ih rest)
+  | replace present _ ih => exact .replace present (ih rest)
+  | unstage _ ih => exact .unstage (ih rest)
 
 private theorem realizes_bind {env live n} (ok : RealizesLiveAliases env live n)
     (name : Ident) (value : Expr) (kind : Option Bool) :
@@ -405,54 +448,84 @@ private theorem checkLoop_empty {c test body} (t : (checkOwnershipFlow [] test).
     | none => simp [hb] at b
     | some bv => cases tv <;> cases bv <;> simp [checkOwnershipFlow, ht, hb]
 
-/-- Unlike the execution rules, the static generation check discards
-    aliases at replacing joins and loop back edges. Induction on the
-    actual execution establishes liveness at each visited primitive. -/
-private theorem executeOwnership_live {values callees env flow n m actions}
-    (ran : ExecuteOwnership values callees env flow n m actions)
+private theorem stages_bind {live stages} (ok : HasStagedAliases live stages) (name : Ident)
+    (fresh : Bool) :
+    HasStagedAliases ((name, fresh) :: live) (if fresh then name :: stages else stages) := by
+  intro x found
+  by_cases eq : x = name
+  · subst x
+    simp at found
+    subst fresh
+    simp
+  · have neq : (x == name) = false := by simp [eq]
+    simp [List.lookup, neq] at found
+    have member := ok x found
+    cases fresh <;> simp [member]
+
+private theorem checkedAlias {live name callee index args stable}
+    (checked : checkOwnershipFlow live (.access (some name) callee index args) = some stable) :
+    ∃ kind, live.lookup name = some kind := by
+  cases h : live.lookup name with
+  | none => simp [checkOwnershipFlow, h] at checked
+  | some kind => exact ⟨kind, rfl⟩
+
+/-- Induction on execution establishes the current generation of each
+    visited operand and the lexical extent of every staged allocation. -/
+private theorem executeOwnership_live {σ : Type} {values : OwnershipValues σ}
+    {callees env flow start finish n m actions}
+    (ran : ExecuteOwnership values callees env flow start finish n m actions)
     (verifiedCallees : ∀ name params body, callees name = some (params, body) →
       (checkOwnershipFlow [] body).isSome)
-    {live : LiveAliases} {stable : Bool} (initial : RealizesLiveAliases env live n)
+    {live : LiveAliases} {stable : Bool} {stages : List Ident}
+    (initial : RealizesLiveAliases env live n) (staged : HasStagedAliases live stages)
     (checked : checkOwnershipFlow live flow = some stable) :
-    LiveActions n actions m ∧ (stable = true → n = m) := by
-  induction ran generalizing live stable with
+    LiveActions stages n actions stages m ∧ (stable = true → n = m) := by
+  induction ran generalizing live stable stages with
   | pure => exact ⟨.empty, fun _ => rfl⟩
-  | @seq runtime firstCode start middle firstActions restCode finish restActions _ _ ih1 ih2 =>
+  | step _ => exact ⟨.empty, fun _ => rfl⟩
+  | @seq runtime firstCode _ _ start middle firstActions restCode _ finish restActions _ _ ih1 ih2 =>
     obtain ⟨a, b, ha, hb, rfl⟩ := checkSeq checked
-    obtain ⟨first, same⟩ := ih1 initial ha
+    obtain ⟨first, same⟩ := ih1 initial staged ha
     have next : RealizesLiveAliases runtime (if a then live else []) middle := by
       cases a
       · simp [RealizesLiveAliases]
       · rw [← same rfl]
         exact initial
-    obtain ⟨rest, sameRest⟩ := ih2 next hb
+    have present : HasStagedAliases (if a then live else []) stages := by
+      cases a
+      · simp [HasStagedAliases]
+      · exact staged
+    obtain ⟨rest, sameRest⟩ := ih2 next present hb
     exact ⟨first.append rest, fun h => (same (bothTrue h).1).trans
       (sameRest (bothTrue h).2)⟩
-  | @bind init value body start finish actions runtime name kind _ _ ih =>
-    apply ih (realizes_bind initial name value kind)
-    cases kind <;> simpa [checkOwnershipFlow] using checked
-  | project _ _ _ ih => exact ih initial (by simpa [checkOwnershipFlow] using checked)
-  | active _ _ _ => exact ⟨.access .empty, fun _ => rfl⟩
-  | @alias old callee index actual primitive runtime name args n found _ _ _ =>
-    cases h : live.lookup name with
-    | none => simp [checkOwnershipFlow, h] at checked
-    | some kind =>
-      have same := Option.some.inj (found.symm.trans (initial _ _ h))
-      have epoch : old = n := congrArg Prod.fst same
-      subst old
-      exact ⟨.access .empty, fun _ => rfl⟩
-  | @staged old callee index actual primitive name address data runtime args n found _ _ _ _ _ =>
-    have valid : (live.lookup name).isSome := by
-      rw [checkOwnershipFlow] at checked
-      split at checked
-      · assumption
-      · contradiction
-    obtain ⟨kind, h⟩ := Option.isSome_iff_exists.mp valid
+  | @bind kind _ _ value _ _ _ _ _ _ _ name plain _ _ ih =>
+    cases kind with
+    | none => exact ih initial staged (by simpa [checkOwnershipFlow] using checked)
+    | some fresh =>
+      cases fresh
+      · exact ih (realizes_bind initial name value (some false)) (stages_bind staged name false)
+          (by simpa [checkOwnershipFlow] using checked)
+      · exact False.elim (plain rfl)
+  | @bindStaged _ _ value _ _ _ _ _ _ _ _ name _ _ _ ih =>
+    obtain ⟨liveBody, same⟩ := ih (realizes_bind initial name value (some true))
+      (stages_bind staged name true) (by simpa [checkOwnershipFlow] using checked)
+    exact ⟨.stage (liveBody.append (.unstage .empty)), same⟩
+  | project _ _ _ ih => exact ih initial staged (by simpa [checkOwnershipFlow] using checked)
+  | active _ _ => exact ⟨.access .empty, fun _ => rfl⟩
+  | @alias old _ _ _ _ _ _ _ _ name n found _ _ =>
+    obtain ⟨kind, h⟩ := checkedAlias checked
     have same := Option.some.inj (found.symm.trans (initial _ _ h))
     have epoch : old = n := congrArg Prod.fst same
     subst old
-    exact ⟨.pending .empty, fun _ => rfl⟩
-  | @replace old name candidate bytes env n found _ _ =>
+    exact ⟨.access .empty, fun _ => rfl⟩
+  | @staged old _ _ _ _ _ _ _ _ name n found _ _ =>
+    obtain ⟨kind, h⟩ := checkedAlias checked
+    have same := Option.some.inj (found.symm.trans (initial _ _ h))
+    have epoch : old = n := congrArg Prod.fst same
+    have fresh : true = kind := congrArg Prod.snd same
+    subst old kind
+    exact ⟨.pending (staged name h) .empty, fun _ => rfl⟩
+  | @replace old _ name _ n found =>
     by_cases h : live.lookup name == some true
     · have valid : live.lookup name = some true := by simpa using h
       have same := Option.some.inj (found.symm.trans (initial _ _ valid))
@@ -460,53 +533,85 @@ private theorem executeOwnership_live {values callees env flow n m actions}
       subst old
       simp [checkOwnershipFlow, h] at checked
       subst stable
-      exact ⟨.replace .empty, by simp⟩
+      exact ⟨.replace (staged name valid) .empty, by simp⟩
     · simp [checkOwnershipFlow, h] at checked
   | yes _ _ ih =>
     obtain ⟨a, b, ha, _, rfl⟩ := checkBranch checked
-    obtain ⟨valid, same⟩ := ih initial ha
+    obtain ⟨valid, same⟩ := ih initial staged ha
     exact ⟨valid, fun h => same (bothTrue h).1⟩
   | no _ _ ih =>
     obtain ⟨a, b, _, hb, rfl⟩ := checkBranch checked
-    obtain ⟨valid, same⟩ := ih initial hb
+    obtain ⟨valid, same⟩ := ih initial staged hb
     exact ⟨valid, fun h => same (bothTrue h).2⟩
   | match_ _ chosen _ ih =>
     obtain ⟨ok, check, same⟩ := chosenOwnershipArm_checked (by simpa [checkOwnershipFlow] using checked) chosen
-    obtain ⟨valid, preserved⟩ := ih initial check
+    obtain ⟨valid, preserved⟩ := ih initial staged check
     exact ⟨valid, fun h => preserved (same h)⟩
   | loopDone _ _ ih =>
     have ctl := checkLoop checked
     cases stable
     · obtain ⟨ok, h⟩ := Option.isSome_iff_exists.mp ctl.1
-      exact ⟨(ih (live := []) (by simp [RealizesLiveAliases, List.lookup]) h).1, by simp⟩
-    · exact ih initial ctl.1
+      exact ⟨(ih (live := []) (by simp [RealizesLiveAliases]) (by simp [HasStagedAliases]) h).1, by simp⟩
+    · exact ih initial staged ctl.1
   | loopMore _ _ _ _ ih1 ih2 ih3 =>
     have ctl := checkLoop checked
     cases stable
-    · obtain ⟨t, ht⟩ := Option.isSome_iff_exists.mp ctl.1
+    · have empty : HasStagedAliases [] stages := by simp [HasStagedAliases]
+      obtain ⟨t, ht⟩ := Option.isSome_iff_exists.mp ctl.1
       obtain ⟨b, hb⟩ := Option.isSome_iff_exists.mp ctl.2
-      have a := (ih1 (live := []) (by simp [RealizesLiveAliases, List.lookup]) ht).1
-      have bTrace := (ih2 (by simp [RealizesLiveAliases, List.lookup]) hb).1
+      have a := (ih1 (live := []) (by simp [RealizesLiveAliases]) empty ht).1
+      have bTrace := (ih2 (by simp [RealizesLiveAliases]) empty hb).1
       obtain ⟨loopStable, loopCheck⟩ := Option.isSome_iff_exists.mp (checkLoop_empty ctl.1 ctl.2)
-      have cTrace := (ih3 (live := []) (by simp [RealizesLiveAliases, List.lookup]) loopCheck).1
+      have cTrace := (ih3 (live := []) (by simp [RealizesLiveAliases]) empty loopCheck).1
       exact ⟨(a.append bTrace).append cTrace, by simp⟩
-    · obtain ⟨a, ha⟩ := ih1 initial ctl.1
-      obtain ⟨b, hb⟩ := ih2 (by rw [← ha rfl]; exact initial) ctl.2
-      obtain ⟨c, hc⟩ := ih3 (by rw [← hb rfl, ← ha rfl]; exact initial) checked
+    · obtain ⟨a, ha⟩ := ih1 initial staged ctl.1
+      obtain ⟨b, hb⟩ := ih2 (by rw [← ha rfl]; exact initial) staged ctl.2
+      obtain ⟨c, hc⟩ := ih3 (by rw [← hb rfl, ← ha rfl]; exact initial) staged checked
       exact ⟨(a.append b).append c, fun _ => (ha rfl).trans ((hb rfl).trans (hc rfl))⟩
-  | call found _ _ _ ih =>
+  | call found _ _ ih =>
     obtain ⟨ok, h⟩ := Option.isSome_iff_exists.mp (verifiedCallees _ _ _ found)
-    have calleeOk := (ih (live := []) (by simp [RealizesLiveAliases, List.lookup]) h).1
+    have calleeOk := (ih (live := []) (stages := stages) (by simp [RealizesLiveAliases]) (by simp [HasStagedAliases]) h).1
     simp [checkOwnershipFlow] at checked
     subst stable
     exact ⟨calleeOk, by simp⟩
 
-/-- Observable state of an owner. The source heap retains retired
-    generations in a separate history. -/
+abbrev StagedBuffers := List (Ident × Array Expr)
+
+/-- Observable state of an owner. Staged payloads are separate lexical
+    storage. The source heap also retains retired active generations. -/
 structure OwnershipMemory where
   current : Option ActiveBuffer
   retired : List ActiveBuffer := []
   observed : List Expr := []
+  staged : StagedBuffers := []
+
+private def updateStaged (name : Ident) (payload : Array Expr) : StagedBuffers → StagedBuffers
+  | [] => []
+  | (key, prior) :: rest =>
+    if name == key then (key, payload) :: rest
+    else (key, prior) :: updateStaged name payload rest
+
+private theorem updateStaged_names (name : Ident) (payload : Array Expr) (buffers : StagedBuffers) :
+    (updateStaged name payload buffers).map Prod.fst = buffers.map Prod.fst := by
+  induction buffers with
+  | nil => rfl
+  | cons head rest ih =>
+    rcases head with ⟨key, prior⟩
+    simp only [updateStaged]
+    split <;> simp [ih]
+
+private theorem lookupStaged {name : Ident} {buffers : StagedBuffers}
+    (present : name ∈ buffers.map Prod.fst) : ∃ payload, buffers.lookup name = some payload := by
+  induction buffers with
+  | nil => simp at present
+  | cons head rest ih =>
+    rcases head with ⟨key, payload⟩
+    by_cases eq : name = key
+    · subst name
+      exact ⟨payload, by simp⟩
+    · have h : (name == key) = false := by simp [eq]
+      obtain ⟨found, read⟩ := ih (by simpa [eq] using present)
+      exact ⟨found, by simp [List.lookup, h, read]⟩
 
 private def activeAt (keepHistory : Bool) (memory : OwnershipMemory) (generation : Nat) :
     Option ActiveBuffer :=
@@ -522,17 +627,33 @@ private def interpretOwnership (keepHistory : Bool) (memory : OwnershipMemory) :
     let current := if (memory.current.any (fun b => b.generation == generation))
       then some { block with payload } else memory.current
     return { memory with current, observed := result :: memory.observed }
-  | .pending _ primitive contents => do
-    let some (observation, _) := containerPrimitiveStep primitive contents | .error (.inr .hostTrap)
-    return { memory with observed := observation :: memory.observed }
-  | .replace generation bytes =>
-    match memory.current with
-    | some current =>
-      if current.generation == generation then
-        let history := if keepHistory then current :: memory.retired else []
-        .ok ⟨some ⟨generation + 1, bytes⟩, history, memory.observed⟩
-      else .error (.inl .dangling)
-    | none => .error (.inl .dangling)
+  | .stage name payload =>
+    .ok { memory with staged := (name, payload) :: memory.staged }
+  | .pending generation name primitive => do
+    if !(memory.current.any (fun block => block.generation == generation)) then
+      .error (.inl .dangling)
+    else
+      let some payload := memory.staged.lookup name | .error (.inl .dangling)
+      let some (observation, updated) := containerPrimitiveStep primitive payload |
+        .error (.inr .hostTrap)
+      return { memory with
+        staged := updateStaged name updated memory.staged
+        observed := observation :: memory.observed }
+  | .replace generation name => do
+    let some current := memory.current | .error (.inl .dangling)
+    if current.generation != generation then .error (.inl .dangling)
+    else
+      let some payload := memory.staged.lookup name | .error (.inl .dangling)
+      -- The slot remains until lexical exit. Advancing the generation
+      -- invalidates every reference to the staged allocation.
+      .ok { memory with
+        current := some ⟨generation + 1, payload⟩
+        retired := if keepHistory then current :: memory.retired else [] }
+  | .unstage name =>
+    match memory.staged with
+    | (key, _) :: rest =>
+      if key == name then .ok { memory with staged := rest } else .error (.inl .dangling)
+    | [] => .error (.inl .dangling)
 
 private def exitOwnership (keepHistory close : Bool) (memory : OwnershipMemory) :
     Except (Sum ScopedFault Trap) OwnershipMemory :=
@@ -540,7 +661,9 @@ private def exitOwnership (keepHistory close : Bool) (memory : OwnershipMemory) 
     match memory.current with
     | none => .error (.inl .doubleFree)
     | some active =>
-      .ok ⟨none, if keepHistory then active :: memory.retired else [], memory.observed⟩
+      .ok { memory with
+        current := none
+        retired := if keepHistory then active :: memory.retired else [] }
   else .ok memory
 
 def runOwnership (keepHistory close : Bool) (memory : OwnershipMemory) :
@@ -550,54 +673,79 @@ def runOwnership (keepHistory close : Bool) (memory : OwnershipMemory) :
     let next ← interpretOwnership keepHistory memory action
     runOwnership keepHistory close next rest
 
-private def observeOwnership (memory : OwnershipMemory) : Option ActiveBuffer × List Expr :=
-  (memory.current, memory.observed)
+private def observeOwnership (memory : OwnershipMemory) :
+    Option ActiveBuffer × List Expr × StagedBuffers :=
+  (memory.current, memory.observed, memory.staged)
 
 def ownershipAgreement (localFrame : Bool) (generation : Nat) (initial : Array Expr)
-    (history : List ActiveBuffer) (seen : List Expr) (actions : List OwnershipAction) : Prop :=
-  let frame := runOwnership false localFrame ⟨some ⟨generation, initial⟩, [], seen⟩ actions
-  let heap := runOwnership true localFrame ⟨some ⟨generation, initial⟩, history, seen⟩ actions
+    (history : List ActiveBuffer) (seen : List Expr) (actions : List OwnershipAction)
+    (staged : StagedBuffers := []) : Prop :=
+  let frame := runOwnership false localFrame ⟨some ⟨generation, initial⟩, [], seen, staged⟩ actions
+  let heap := runOwnership true localFrame ⟨some ⟨generation, initial⟩, history, seen, staged⟩ actions
   (frame.map observeOwnership = heap.map observeOwnership) ∧
     ∀ fault : ScopedFault, frame ≠ .error (.inl fault)
 
-private theorem liveActions_simulate {generation finish actions}
-    (valid : LiveActions generation actions finish) (localFrame : Bool) (initial : Array Expr)
-    (history : List ActiveBuffer) (seen : List Expr) :
-    ownershipAgreement localFrame generation initial history seen actions := by
-  induction valid generalizing initial history seen with
+private theorem liveActions_simulate {before after generation finish actions}
+    (valid : LiveActions before generation actions after finish) (localFrame : Bool)
+    (initial : Array Expr) (history : List ActiveBuffer) (seen : List Expr) (staged : StagedBuffers)
+    (domain : staged.map Prod.fst = before) :
+    ownershipAgreement localFrame generation initial history seen actions staged := by
+  induction valid generalizing initial history seen staged with
   | empty => cases localFrame <;> simp [ownershipAgreement, runOwnership, exitOwnership, Except.map, observeOwnership]
-  | @access generation rest next primitive _ ih =>
+  | access more ih =>
+    rename_i primitive
     cases result : containerPrimitiveStep primitive initial with
     | none =>
-      simp [ownershipAgreement, runOwnership, interpretOwnership, activeAt, Option.filter, result, Bind.bind, Except.bind, Except.map]
+      simp [ownershipAgreement, runOwnership, interpretOwnership, activeAt, Option.filter, result,
+        Bind.bind, Except.bind, Except.map]
     | some outcome =>
       rcases outcome with ⟨value, updated⟩
-      simpa [ownershipAgreement, runOwnership, interpretOwnership, activeAt, Option.filter, result, Bind.bind, Except.bind, Pure.pure, Except.pure]
-        using ih updated history (value :: seen)
-  | @pending generation rest next primitive contents _ ih =>
-    cases result : containerPrimitiveStep primitive contents with
-    | none =>
-      simp [ownershipAgreement, runOwnership, interpretOwnership, result, Bind.bind, Except.bind, Except.map]
-    | some outcome =>
-      rcases outcome with ⟨value, updated⟩
-      simpa [ownershipAgreement, runOwnership, interpretOwnership, result, Bind.bind, Except.bind,
-        Pure.pure, Except.pure] using ih initial history (value :: seen)
-  | @replace generation rest next bytes _ ih =>
+      simpa [ownershipAgreement, runOwnership, interpretOwnership, activeAt, Option.filter, result,
+        Bind.bind, Except.bind, Pure.pure, Except.pure] using ih updated history (value :: seen) staged domain
+  | @stage name _ _ _ _ _ payload _ ih =>
     simpa [ownershipAgreement, runOwnership, interpretOwnership, Bind.bind, Except.bind]
-      using ih bytes (⟨generation, initial⟩ :: history) seen
+      using ih initial history seen ((name, payload) :: staged) (by simp [domain])
+  | @pending stages name _ _ _ _ primitive member _ ih =>
+    obtain ⟨payload, payloadAt⟩ := lookupStaged (domain.symm ▸ member)
+    cases result : containerPrimitiveStep primitive payload with
+    | none =>
+      simp [ownershipAgreement, runOwnership, interpretOwnership, payloadAt, result,
+        Bind.bind, Except.bind, Except.map]
+    | some outcome =>
+      rcases outcome with ⟨value, updated⟩
+      have named : (updateStaged name updated staged).map Prod.fst = stages :=
+        (updateStaged_names name updated staged).trans domain
+      simpa [ownershipAgreement, runOwnership, interpretOwnership, payloadAt, result,
+        Bind.bind, Except.bind, Pure.pure, Except.pure]
+        using ih initial history (value :: seen) (updateStaged name updated staged) named
+  | @replace _ name generation _ _ _ member _ ih =>
+    obtain ⟨payload, payloadAt⟩ := lookupStaged (domain.symm ▸ member)
+    simpa [ownershipAgreement, runOwnership, interpretOwnership, payloadAt, Bind.bind, Except.bind]
+      using ih payload (⟨generation, initial⟩ :: history) seen staged domain
+  | @unstage stages _ _ _ _ name _ ih =>
+    cases staged with
+    | nil => simp at domain
+    | cons head rest =>
+      rcases head with ⟨key, payload⟩
+      simp at domain
+      obtain ⟨rfl, named⟩ := domain
+      simpa [ownershipAgreement, runOwnership, interpretOwnership, Bind.bind, Except.bind]
+        using ih initial history seen rest named
 
-/-- Every execution of a checked flow agrees with retaining old
-    buffers in the source heap. The lifetime proof starts from the
-    lexical binding environment and is derived from the execution. -/
-theorem executeOwnership_simulates {values callees env flow n m actions live stable}
-    (execution : ExecuteOwnership values callees env flow n m actions)
+/-- Every execution of a checked flow agrees with retaining old buffers
+    in the source heap. Live fresh aliases entering an open expression
+    must come with their lexical staging slots. -/
+theorem executeOwnership_simulates {σ : Type} {values : OwnershipValues σ}
+    {callees env flow start finish n m actions live stable}
+    (execution : ExecuteOwnership values callees env flow start finish n m actions)
     (verifiedCallees : ∀ name params body, callees name = some (params, body) →
       (checkOwnershipFlow [] body).isSome)
     (initialEnv : RealizesLiveAliases env live n)
     (checked : checkOwnershipFlow live flow = some stable)
-    (localFrame : Bool) (initial : Array Expr) (history : List ActiveBuffer) (seen : List Expr) :
-    ownershipAgreement localFrame n initial history seen actions :=
-  liveActions_simulate (executeOwnership_live execution verifiedCallees initialEnv checked).1
-    localFrame initial history seen
+    (localFrame : Bool) (initial : Array Expr) (history : List ActiveBuffer) (seen : List Expr)
+    (staged : StagedBuffers) (stagedLive : HasStagedAliases live (staged.map Prod.fst)) :
+    ownershipAgreement localFrame n initial history seen actions staged :=
+  liveActions_simulate (executeOwnership_live execution verifiedCallees initialEnv stagedLive checked).1
+    localFrame initial history seen staged rfl
 
 end CoreGeisha
