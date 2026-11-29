@@ -69,6 +69,15 @@ void *gc_foreign_ptr_alloc(int64_t size_bytes);
 void *gc_foreign_ptr_get(void *fp);
 
 /* Scoped bump-pointer Arena for NoScan raw byte buffers (destroyed deterministically on scope exit) */
+/* Internal NoScan regions. The handle is a zero-initialized two-pointer frame. */
+typedef struct gs_region_slab gs_region_slab;
+typedef struct {
+    gs_region_slab *head;
+    gs_region_slab *tail;
+} gs_region_t;
+void *gs_region_alloc(gs_region_t *region, int64_t bytes);
+void gs_region_release(gs_region_t *region);
+
 void *gc_arena_new(void);
 void *gc_arena_alloc(void *arena, int64_t size_bytes);
 void gc_arena_destroy(void *arena);

@@ -2626,6 +2626,8 @@ void gc_set_mem_limit(size_t soft_limit_bytes)
     gs_mutex_unlock(&_gc_mu);
 }
 
+static void gs_region_trim(void);
+
 void gc_trim(void)
 {
     geisha_rt_init();
@@ -2637,6 +2639,7 @@ void gc_trim(void)
         release_page_memory((void *)p->base, GC_PAGE_SIZE);
     }
     gs_mutex_unlock(&_gc_mu);
+    gs_region_trim();
 }
 
 /* ============================================================================
@@ -2774,6 +2777,70 @@ void *gs_scoped_alloc(int64_t bytes)
 void gs_scoped_free(void *memory)
 {
     free(memory);
+}
+
+/* Compiler-owned regions never hold a pointer that requires GC tracing.
+ * Equal-size slabs let release splice the entire region back to the pool. */
+enum { GS_REGION_WORDS = 2048 };
+struct gs_region_slab {
+    gs_region_slab *next;
+    size_t used;
+    uint64_t words[GS_REGION_WORDS];
+};
+
+static gs_mutex_t region_pool_mu = GS_MUTEX_INIT;
+static gs_region_slab *region_pool;
+
+static gs_region_slab *gs_region_grow(gs_region_t *region)
+{
+    gs_mutex_lock(&region_pool_mu);
+    gs_region_slab *slab = region_pool;
+    if (slab) region_pool = slab->next;
+    gs_mutex_unlock(&region_pool_mu);
+    if (!slab) {
+        slab = malloc(sizeof(*slab));
+        if (!slab) abort();
+    }
+    slab->used = 0;
+    slab->next = region->head;
+    if (!region->tail) region->tail = slab;
+    region->head = slab;
+    return slab;
+}
+
+void *gs_region_alloc(gs_region_t *region, int64_t bytes)
+{
+    if (bytes <= 0 || bytes > GS_REGION_WORDS * 8) abort();
+    size_t words = ((size_t)bytes + 7) / 8;
+    gs_region_slab *slab = region->head;
+    if (!slab || words > GS_REGION_WORDS - slab->used) slab = gs_region_grow(region);
+    uint64_t *result = &slab->words[slab->used];
+    slab->used += words;
+    return result;
+}
+
+void gs_region_release(gs_region_t *region)
+{
+    if (!region->head) return;
+    gs_mutex_lock(&region_pool_mu);
+    region->tail->next = region_pool;
+    region_pool = region->head;
+    gs_mutex_unlock(&region_pool_mu);
+    region->head = NULL;
+    region->tail = NULL;
+}
+
+static void gs_region_trim(void)
+{
+    gs_mutex_lock(&region_pool_mu);
+    gs_region_slab *slab = region_pool;
+    region_pool = NULL;
+    gs_mutex_unlock(&region_pool_mu);
+    while (slab) {
+        gs_region_slab *next = slab->next;
+        free(slab);
+        slab = next;
+    }
 }
 
 void *gc_arena_new(void)

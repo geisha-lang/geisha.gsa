@@ -329,12 +329,13 @@ fi
 echo "PASS [tsan_conc_gc_stress]: $OUT_T1"
 
 # Mark generated functions explicitly so Clang instruments the incoming IR.
-for program in scope_alloc owned_container container_cert_edges guarded_container; do
+for program in scope_alloc owned_container container_cert_edges guarded_container scope_region; do
     case "$program" in
         scope_alloc) expected=SCOPE_ALLOC_OK ;;
         owned_container) expected=OWNED_CONTAINER_OK ;;
         container_cert_edges) expected=CONTAINER_CERT_EDGES_OK ;;
         guarded_container) expected=GUARD_OK ;;
+        scope_region) expected=SCOPE_REGION_OK ;;
     esac
     "$GEISHA_BIN" -e -o "$TMP_DIR/$program.ll" "tests/$program.gsa"
     for sanitizer in asan tsan; do

@@ -8518,4 +8518,18 @@ assert_eq "branch_bind_no_specialization" 0 "$(grep -c '^define .*\$gs\$.*\$bran
 assert_eq "container_cert_edges_forced_major" "CONTAINER_CERT_EDGES_OK" \
     "$(GEISHA_GC_HEAP_WORDS=4096 "$TMP_DIR/container_cert_edges$EXE_EXT")"
 
+"$GEISHA_BIN" -e -o "$TMP_DIR/scope_region.ll" tests/scope_region.gsa
+REGION_IR="$(sed -n '/^define .*\$gs\$region\$.*\$build/,/^}/p' "$TMP_DIR/scope_region.ll")"
+assert_eq "out_region_caller_handle" 1 "$(printf '%s\n' "$REGION_IR" | grep -c 'call ptr @gs_region_alloc(ptr %fvs')"
+assert_eq "out_region_tail_calls" 2 "$(grep -c 'tail call ptr .*\$gs\$region.*bounce' "$TMP_DIR/scope_region.ll")"
+assert_eq "region_scope_release" 1 "$(grep -q 'call void @gs_region_release' "$TMP_DIR/scope_region.ll" && echo 1)"
+"$GEISHA_BIN" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/scope_region$EXE_EXT" tests/scope_region.gsa
+assert_eq "scope_region_forced_major" "SCOPE_REGION_OK" \
+    "$(GEISHA_GC_HEAP_WORDS=4096 "$TMP_DIR/scope_region$EXE_EXT")"
+"$GEISHA_BIN" --target wasm32 -e -o "$TMP_DIR/wasm_region.ll" tests/scope_region.gsa
+if grep -q '@gs_region_' "$TMP_DIR/wasm_region.ll"; then
+    echo "FAIL [wasm32_region_fallback]: wasm32 IR contains native region symbols" >&2
+    exit 1
+fi
+
 echo "All $PASS end-to-end test suites passed!"
