@@ -431,6 +431,45 @@ def stRestoreVars(st: SymState, savedVars: List (String, String)): SymState = Mk
     stUserVars: st.stUserVars,
 }
 
+def smtNot(s: String): String =
+    if (s == "true") "false"
+    else if (s == "false") "true"
+    else if (strStartsWith(s, "(not ") && strLen(s) > 6 && strByteAt(s, strLen(s) - 1) == 41)
+        strSlice(s, 5, strLen(s) - 1)
+    else "(not " + s + ")"
+
+def smtStripConn(s: String, prefix: String): String = {
+    let pn = strLen(prefix);
+    let sn = strLen(s);
+    if (sn > pn + 1 && strStartsWith(s, prefix) && strByteAt(s, sn - 1) == 41)
+        strSlice(s, pn, sn - 1)
+    else s
+}
+
+def smtAnd(a: String, b: String): String =
+    if (a == "false" || b == "false") "false"
+    else if (a == "true") b
+    else if (b == "true" || a == b) a
+    else "(and " + smtStripConn(a, "(and ") + " " + smtStripConn(b, "(and ") + ")"
+
+def smtOr(a: String, b: String): String =
+    if (a == "true" || b == "true") "true"
+    else if (a == "false") b
+    else if (b == "false" || a == b) a
+    else "(or " + smtStripConn(a, "(or ") + " " + smtStripConn(b, "(or ") + ")"
+
+def smtBoolIte(cs: String, ts: String, es: String): String =
+    if (cs == "true") ts
+    else if (cs == "false") es
+    else if (ts == es) ts
+    else if (ts == "true" && es == "false") cs
+    else if (ts == "false" && es == "true") smtNot(cs)
+    else if (es == "false") smtAnd(cs, ts)
+    else if (ts == "true") smtOr(cs, es)
+    else if (ts == "false") smtAnd(smtNot(cs), es)
+    else if (es == "true") "(=> " + cs + " " + ts + ")"
+    else "(ite " + cs + " " + ts + " " + es + ")"
+
 def stWithPath(st: SymState, cond: String): SymState = MkSymState {
     stDecls: st.stDecls,
     stVars: st.stVars,
@@ -995,17 +1034,185 @@ def scanEffectsInList(
 // SMT-LIB2 Generation, Portable Solver Invocation & BitVec Model Decoding
 // ============================================================================
 
-def buildSmtScript(st: SymState, goalExpr: String): String = {
+def isSmtIdentByte(ch: Int): Bool =
+    (ch >= 48 && ch <= 57) || (ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122) || ch == 95
+
+def countSmtSymsInStr(s: String, counts: StrMap Int): Void = {
+    let n = strLen(s);
+    let i = cellNew(0);
+    while (cellGet(i) < n) {
+        let curI = cellGet(i);
+        let ch = strByteAt(s, curI);
+        if (isSmtIdentByte(ch)) {
+            let j = cellNew(curI + 1);
+            while (cellGet(j) < n && isSmtIdentByte(strByteAt(s, cellGet(j)))) {
+                cellSet(j, cellGet(j) + 1)
+            };
+            let endJ = cellGet(j);
+            let prevIsHash = curI > 0 && strByteAt(s, curI - 1) == 35;
+            if (!prevIsHash && endJ - curI >= 2 && (ch == 118 || ch == 95)) {
+                let tok = strSlice(s, curI, endJ);
+                let prevCnt = match strMapGet(counts, tok) { Some(c) -> c, None -> 0 };
+                strMapInsert(counts, tok, prevCnt + 1)
+            } else ();
+            cellSet(i, endJ)
+        } else {
+            cellSet(i, curI + 1)
+        }
+    }
+}
+
+def countSmtSymsInList(xs: List String, counts: StrMap Int): Void = {
+    let cur = cellNew(xs);
+    while (match cellGet(cur) { Nil -> false, _ -> true }) {
+        match cellGet(cur) {
+            Cons(h, r) -> { countSmtSymsInStr(h, counts); cellSet(cur, r) },
+            Nil -> (),
+        }
+    }
+}
+
+def extractTopLevelUfBindSym(p: String): Option String = {
+    let n = strLen(p);
+    if (n < 14 || !strStartsWith(p, "(= v_") || strByteAt(p, n - 1) != 41) None
+    else {
+        let i = cellNew(3);
+        while (cellGet(i) < n && isSmtIdentByte(strByteAt(p, cellGet(i)))) {
+            cellSet(i, cellGet(i) + 1)
+        };
+        let spIdx = cellGet(i);
+        if (spIdx >= n || strByteAt(p, spIdx) != 32) None
+        else {
+            let rhsIdx = spIdx + 1;
+            let pref9 = strSlice(p, rhsIdx, if (rhsIdx + 9 <= n) rhsIdx + 9 else n);
+            let pref8 = strSlice(p, rhsIdx, if (rhsIdx + 8 <= n) rhsIdx + 8 else n);
+            if (pref9 == "(__uf_fn_") {
+                let uStart = rhsIdx + 1;
+                let uEnd = cellNew(uStart);
+                while (cellGet(uEnd) < n && isSmtIdentByte(strByteAt(p, cellGet(uEnd)))) {
+                    cellSet(uEnd, cellGet(uEnd) + 1)
+                };
+                Some(strSlice(p, uStart, cellGet(uEnd)))
+            } else if (pref8 == "__uf_fn_") {
+                let uStart = rhsIdx;
+                let uEnd = cellNew(uStart);
+                while (cellGet(uEnd) < n && isSmtIdentByte(strByteAt(p, cellGet(uEnd)))) {
+                    cellSet(uEnd, cellGet(uEnd) + 1)
+                };
+                Some(strSlice(p, uStart, cellGet(uEnd)))
+            } else None
+        }
+    }
+}
+
+def extractDeclaredSmtSym(decl: String): Option String = {
+    let startIdx =
+        if (strStartsWith(decl, "(declare-const ")) 15
+        else if (strStartsWith(decl, "(declare-fun ")) 13
+        else -1;
+    if (startIdx < 0) None
+    else {
+        let n = strLen(decl);
+        let j = cellNew(startIdx);
+        while (cellGet(j) < n && isSmtIdentByte(strByteAt(decl, cellGet(j)))) {
+            cellSet(j, cellGet(j) + 1)
+        };
+        if (cellGet(j) > startIdx) Some(strSlice(decl, startIdx, cellGet(j))) else None
+    }
+}
+
+/// Equisatisfiable per-obligation SMT pruning:
+/// 1. Drops `(= rsym (__uf_fn_f ...))` when `__uf_fn_f` occurs nowhere else in `pathIn` or `goalExpr`
+///    (conservative extension: single-application uninterpreted function carries zero congruence constraint).
+/// 2. Drops unused `(declare-const ...)` / `(declare-fun ...)` declarations (e.g. unreferenced array memories
+///    or havoc temporaries) so pure bitvector obligations stay in `QF_BV`.
+def pruneObligationSmt(
+    declsIn: List String,
+    pathIn: List String,
+    goalExpr: String,
+    keepUserVars: List (String, String)
+): (List String, List String) = {
+    let counts0: StrMap Int = strMapNew();
+    countSmtSymsInList(pathIn, counts0);
+    countSmtSymsInStr(goalExpr, counts0);
+
+    let droppedUf = cellNew(false);
+    let pathRev: Cell (List String) = cellNew(Nil);
+    let cp = cellNew(pathIn);
+    while (match cellGet(cp) { Nil -> false, _ -> true }) {
+        match cellGet(cp) {
+            Cons(p, rp) -> {
+                let dropThis = match extractTopLevelUfBindSym(p) {
+                    Some(ufSym) -> match strMapGet(counts0, ufSym) {
+                        Some(1) -> true,
+                        _ -> false,
+                    },
+                    None -> false,
+                };
+                if (dropThis) cellSet(droppedUf, true)
+                else cellSet(pathRev, Cons(p, cellGet(pathRev)));
+                cellSet(cp, rp)
+            },
+            Nil -> (),
+        }
+    };
+    let pathOut = if (cellGet(droppedUf)) listRev(cellGet(pathRev)) else pathIn;
+
+    let finalCounts = if (cellGet(droppedUf)) {
+        let c1: StrMap Int = strMapNew();
+        countSmtSymsInList(pathOut, c1);
+        countSmtSymsInStr(goalExpr, c1);
+        c1
+    } else counts0;
+
+    let cuv = cellNew(keepUserVars);
+    while (match cellGet(cuv) { Nil -> false, _ -> true }) {
+        match cellGet(cuv) {
+            Cons((_, smtSym), ruv) -> {
+                strMapInsert(finalCounts, smtSym, 1);
+                cellSet(cuv, ruv)
+            },
+            Nil -> (),
+        }
+    };
+
+    let declsRev: Cell (List String) = cellNew(Nil);
+    let cd = cellNew(declsIn);
+    while (match cellGet(cd) { Nil -> false, _ -> true }) {
+        match cellGet(cd) {
+            Cons(d, rd) -> {
+                let keep = match extractDeclaredSmtSym(d) {
+                    None -> true,
+                    Some(sym) -> match strMapGet(finalCounts, sym) {
+                        Some(cnt) -> cnt > 0,
+                        None -> false,
+                    },
+                };
+                if (keep) cellSet(declsRev, Cons(d, cellGet(declsRev))) else ();
+                cellSet(cd, rd)
+            },
+            Nil -> (),
+        }
+    };
+    (listRev(cellGet(declsRev)), pathOut)
+}
+
+def z3CheckSatCmd(isCvc5: Bool): String =
+    if (isCvc5) "(check-sat)"
+    else "(check-sat-using (or-else (try-for smt 25) (par-or (then simplify solve-eqs (or-else qfbv fail)) smt)))"
+
+def buildSmtScript(st: SymState, goalExpr: String, isCvc5: Bool): String = {
+    let (decls, path) = pruneObligationSmt(listRev(st.stDecls), listRev(st.stPath), goalExpr, st.stUserVars);
     let b = bufNew();
     bufPushStr(b, "(set-logic ALL)\n");
-    let ds = cellNew(listRev(st.stDecls));
+    let ds = cellNew(decls);
     while (match cellGet(ds) { Nil -> false, _ -> true }) {
         match cellGet(ds) {
             Cons(d, r) -> { bufPushStr(b, d); bufPushByte(b, 10); cellSet(ds, r) },
             Nil -> (),
         }
     };
-    let ps = cellNew(listRev(st.stPath));
+    let ps = cellNew(path);
     while (match cellGet(ps) { Nil -> false, _ -> true }) {
         match cellGet(ps) {
             Cons(p, r) -> {
@@ -1017,9 +1224,11 @@ def buildSmtScript(st: SymState, goalExpr: String): String = {
             Nil -> (),
         }
     };
-    bufPushStr(b, "(assert (not ");
-    bufPushStr(b, goalExpr);
-    bufPushStr(b, "))\n(check-sat)\n(get-model)\n");
+    bufPushStr(b, "(assert ");
+    bufPushStr(b, smtNot(goalExpr));
+    bufPushStr(b, ")\n");
+    bufPushStr(b, z3CheckSatCmd(isCvc5));
+    bufPushStr(b, "\n(get-model)\n");
     bufToString(b)
 }
 
@@ -1301,7 +1510,7 @@ def dischargeSinglePendingOb(ctx: VerifyCtx, po: PendingOb): Void =
     match cellGet(ctx.vcSolverErr) {
         Some(_) -> (),
         None -> {
-            let script = buildSmtScript(po.poSt, po.poGoal);
+            let script = buildSmtScript(po.poSt, po.poGoal, isCvc5Binary(ctx.vcSolver));
             match querySmtSolver(ctx, script) {
                 Err(e) -> cellSet(ctx.vcSolverErr, Some(e)),
                 Ok((status, rawOut)) -> {
@@ -1372,17 +1581,18 @@ def buildBatchedSmtScript(obs: List PendingOb, perTimeoutMs: Int): String = {
             Cons(po, r) -> {
                 let i = cellGet(idx);
                 let istr = intToStr(i);
+                let (decls, path) = pruneObligationSmt(listRev(po.poSt.stDecls), listRev(po.poSt.stPath), po.poGoal, Nil);
                 bufPushStr(b, "(push 1)\n(echo \"@@GS_BEGIN_");
                 bufPushStr(b, istr);
                 bufPushStr(b, "@@\")\n");
-                let ds = cellNew(listRev(po.poSt.stDecls));
+                let ds = cellNew(decls);
                 while (match cellGet(ds) { Nil -> false, _ -> true }) {
                     match cellGet(ds) {
                         Cons(d, rd) -> { bufPushStr(b, d); bufPushByte(b, 10); cellSet(ds, rd) },
                         Nil -> (),
                     }
                 };
-                let ps = cellNew(listRev(po.poSt.stPath));
+                let ps = cellNew(path);
                 while (match cellGet(ps) { Nil -> false, _ -> true }) {
                     match cellGet(ps) {
                         Cons(p, rp) -> {
@@ -1394,11 +1604,13 @@ def buildBatchedSmtScript(obs: List PendingOb, perTimeoutMs: Int): String = {
                         Nil -> (),
                     }
                 };
-                bufPushStr(b, "(assert (not ");
-                bufPushStr(b, po.poGoal);
-                bufPushStr(b, "))\n(echo \"@@GS_CHECK_");
+                bufPushStr(b, "(assert ");
+                bufPushStr(b, smtNot(po.poGoal));
+                bufPushStr(b, ")\n(echo \"@@GS_CHECK_");
                 bufPushStr(b, istr);
-                bufPushStr(b, "@@\")\n(check-sat)\n(echo \"@@GS_END_");
+                bufPushStr(b, "@@\")\n");
+                bufPushStr(b, z3CheckSatCmd(false));
+                bufPushStr(b, "\n(echo \"@@GS_END_");
                 bufPushStr(b, istr);
                 bufPushStr(b, "@@\")\n(pop 1)\n");
                 cellSet(idx, i + 1);
@@ -2148,7 +2360,7 @@ def evalTerm(ctx: VerifyCtx, st: SymState, t: TaggedTerm, emitObs: Bool): (SymSt
         TmUn(UnNot, e) -> {
             let (st1, ev) = evalTerm(ctx, st, e, emitObs);
             match ev {
-                Some(s) -> (st1, Some("(not " + s + ")")),
+                Some(s) -> (st1, Some(smtNot(s))),
                 None -> (st1, None),
             }
         },
@@ -2544,7 +2756,7 @@ def evalIf(
                 stArrLens: st1.stArrLens, stArrMems: st1.stArrMems,
                 stDataTags: stThenOut.stDataTags, stDataCtorTags: stThenOut.stDataCtorTags,
                 stDataFields: stThenOut.stDataFields,
-                stPath: Cons("(not " + cs + ")", st1.stPath),
+                stPath: Cons(smtNot(cs), st1.stPath),
                 stUserVars: stThenOut.stUserVars,
             };
             let (stElseOut, ev) = evalTerm(ctx, stElseIn, el, emitObs);
@@ -2611,7 +2823,7 @@ def evalIf(
                 }
             };
             addGuardedPrefix(stThenOut.stPath, cs);
-            addGuardedPrefix(stElseOut.stPath, "(not " + cs + ")");
+            addGuardedPrefix(stElseOut.stPath, smtNot(cs));
 
             let stMerged = MkSymState {
                 stDecls: stElseOut.stDecls,
@@ -2626,9 +2838,11 @@ def evalIf(
                 stPath: cellGet(mergedPath),
                 stUserVars: stElseOut.stUserVars,
             };
+            let isBoolRes = match resTy { TyCon("Bool") -> true, _ -> false };
             match (tv, ev) {
                 (Some(ts), Some(es)) ->
                     if (ts == es) (stMerged, Some(ts))
+                    else if (isBoolRes) (stMerged, Some(smtBoolIte(cs, ts, es)))
                     else if (isPureSmtIteType(ctx, resTy) || isStringType(resTy)) (stMerged, Some("(ite " + cs + " " + ts + " " + es + ")"))
                     else if (!ctx.vcInQuantifier && isModeledValueType(ctx, resTy, Nil)) {
                         let dstSym = freshSym(ctx, "ite_comp");
@@ -2643,14 +2857,15 @@ def evalIf(
                             stPath: path1, stUserVars: stMerged.stUserVars,
                         };
                         let stC1 = equateCompositeUnderGuard(ctx, stC0, cs, dstSym, ts, resTy);
-                        let stC2 = equateCompositeUnderGuard(ctx, stC1, "(not " + cs + ")", dstSym, es, resTy);
+                        let stC2 = equateCompositeUnderGuard(ctx, stC1, smtNot(cs), dstSym, es, resTy);
                         (stC2, Some(dstSym))
                     } else (stMerged, None),
                 _ -> (stMerged, None),
             }
         },
         None -> {
-            // Even when condition is unmodeled, verify BOTH branches so no obligations are missed!
+            // Even when condition is unmodeled, verify BOTH branches so no obligations are missed;
+            // only havoc Cells/MutArrays actually mutated in at least one branch!
             let (stT, _) = evalTerm(ctx, st1, th, emitObs);
             let (stE, _) = evalTerm(ctx, MkSymState {
                 stDecls: stT.stDecls, stVars: st1.stVars,
@@ -2660,6 +2875,36 @@ def evalIf(
                 stDataFields: stT.stDataFields,
                 stPath: st1.stPath, stUserVars: stT.stUserVars,
             }, el, emitObs);
+            let modCellsRev: Cell (List String) = cellNew(Nil);
+            let ccN = cellNew(assocKeysUnique(st1.stCells));
+            while (match cellGet(ccN) { Nil -> false, _ -> true }) {
+                match cellGet(ccN) {
+                    Cons(loc, r) -> {
+                        let unchanged = match (assocGet(st1.stCells, loc), assocGet(stT.stCells, loc), assocGet(stE.stCells, loc)) {
+                            (Some(v0), Some(vt), Some(ve)) -> vt == v0 && ve == v0,
+                            _ -> false,
+                        };
+                        if (!unchanged) cellSet(modCellsRev, Cons(loc, cellGet(modCellsRev))) else ();
+                        cellSet(ccN, r)
+                    },
+                    Nil -> (),
+                }
+            };
+            let modArrsRev: Cell (List String) = cellNew(Nil);
+            let caN = cellNew(assocKeysUnique(st1.stArrMems));
+            while (match cellGet(caN) { Nil -> false, _ -> true }) {
+                match cellGet(caN) {
+                    Cons(loc, r) -> {
+                        let unchanged = match (assocGet(st1.stArrMems, loc), assocGet(stT.stArrMems, loc), assocGet(stE.stArrMems, loc)) {
+                            (Some(m0), Some(mt), Some(me)) -> mt == m0 && me == m0,
+                            _ -> false,
+                        };
+                        if (!unchanged) cellSet(modArrsRev, Cons(loc, cellGet(modArrsRev))) else ();
+                        cellSet(caN, r)
+                    },
+                    Nil -> (),
+                }
+            };
             let stHavoc = havocLocs(ctx, MkSymState {
                 stDecls: stE.stDecls, stVars: st1.stVars,
                 stCells: st1.stCells, stLocSorts: st1.stLocSorts,
@@ -2667,7 +2912,7 @@ def evalIf(
                 stDataTags: stE.stDataTags, stDataCtorTags: stE.stDataCtorTags,
                 stDataFields: stE.stDataFields,
                 stPath: st1.stPath, stUserVars: stE.stUserVars,
-            }, assocKeysUnique(st1.stCells), assocKeysUnique(st1.stArrMems), "if");
+            }, listRev(cellGet(modCellsRev)), listRev(cellGet(modArrsRev)), "if");
             (stHavoc, None)
         },
     }
