@@ -1332,6 +1332,7 @@ structure Program where
   stackAllocs : List FnStackSpec := []
   gcMasks     : List AdtGcMaskSpec := []
   hasGcMasks  : Bool := false
+  scopedAllocs : Nat := 0
   vcgFormat   : Nat := 1
   deriving Repr
 

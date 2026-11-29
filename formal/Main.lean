@@ -77,7 +77,7 @@ def main (args : List String) : IO UInt32 := do
       | .ok () =>
         let stackVarCount := prog.stackAllocs.foldl (fun acc s => acc + s.vars.length) 0
         let gcMaskCount := prog.gcMasks.foldl (fun acc s => acc + s.variants.length) 0
-        IO.println s!"VERIFIED OK: {path} ({prog.adts.length} ADTs, {prog.funs.length} functions, {prog.externs.length} externs, {stackVarCount} stack-promoted cells, {gcMaskCount} LP64 GC variant masks — guaranteed ¬IsStuck, ¬MatchFailure, ¬HasDataRace across Task/MVar/Chan/Actor, ¬DanglingStackAccess, & exact LP64 40-bit GC pointer masks)"
+        IO.println s!"VERIFIED OK: {path} ({prog.adts.length} ADTs, {prog.funs.length} functions, {prog.externs.length} externs, {stackVarCount} stack-promoted cells, {prog.scopedAllocs} checked scoped allocations, {gcMaskCount} LP64 GC variant masks — guaranteed ¬IsStuck, ¬MatchFailure, ¬HasDataRace across Task/MVar/Chan/Actor, ¬DanglingStackAccess, & exact LP64 40-bit GC pointer masks)"
         return 0
   | ["--eval", fnName, path] =>
     let src ← IO.FS.readFile path

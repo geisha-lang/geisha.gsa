@@ -27,7 +27,8 @@ use core.{
     TmLit, TmVar, TmGlobalVar, TmTuple, TmBlock, TmMakeCls, TmApplyCls, TmApplyDir,
     TmBin, TmUn, TmLet, TmIf, TmWhile, TmMatch, TmMakeData, TmGetTag,
     FunDef, GlobalValDef, ExternDef, EscapeInfo, CoreProgram,
-    extractTypeArgs, isStackAlloc, fnHasStackAlloc, isRecursiveAdt
+    extractTypeArgs, isStackAlloc, fnHasStackAlloc, isRecursiveAdt,
+    ScopeStack, ScopeScratch, ScopeFree, ScopedAllocPlan, scopeSlotLimit, scalarStorageBytes
 }
 
 pub def alignUp8(n: Int): Int
@@ -546,16 +547,13 @@ def alignUp(offset: Int, align: Int): Int =
 // Returns `(byteSize, abiAlign)` for target pointer size (`8` on LP64, `4` on wasm32)
 def typeSizeAndAlignRec(ty: Type, ptrSize: Int, visiting: List String, depth: Int): (Int, Int) = match ty {
     TyVoid -> (1, 1),
-    TyCon(n) ->
-        if (n == "Int") (4, 4)
-        else if (n == "Int64") (8, 8)
-        else if (n == "Float") (8, 8)
-        else if (n == "Float32") (4, 4)
-        else if (n == "Char" || n == "Bool" || n == "Void") (1, 1)
-        else match unboxedAdtFieldsRec(ty, visiting, depth) {
+    TyCon(_) -> match scalarStorageBytes(ty) {
+        Some(width) -> (width, width),
+        None -> match unboxedAdtFieldsRec(ty, visiting, depth) {
             Some(fs) -> structSizeAndAlignRec(fs, ptrSize, Cons(unboxTypeKey(ty), visiting), depth + 1),
             None -> (ptrSize, ptrSize),
         },
+    },
     TyArr(_, _, _) -> (ptrSize, ptrSize),
     TyComp(_, _) -> match parseSimdType(ty) {
         Some(si) -> (si.siTotalBytes, ptrSize),
@@ -807,9 +805,16 @@ data BasicBlockBuf {
     MkBlockBuf { bbLabel: String, bbInstrs: StringBuf, bbTerm: Cell Bool },
 }
 
+// Lowered storage for this single initializer. Child expressions start with
+// GC storage unless they have a scoped binding of their own.
+data BindingStorage { GcStorage, StackStorage(String), ScratchStorage(String), HeapStorage }
+
+data LoweredBytes { lbPtr: String, lbReleaseCond: Option String }
+
 data FnEmitCtx {
     MkFnEmitCtx {
         fcName: String,
+        fcScopePlans: Cell (Option (StrMap ScopedAllocPlan)),
         fcRegCnt: Cell Int,
         fcBlkCnt: Cell Int,
         fcAllocas: StringBuf,
@@ -1798,12 +1803,15 @@ def dbgEmitLocalVar(
         } else ()
     } else ()
 
-def newFnEmitCtx(fnName: String): FnEmitCtx = {
+def newFnEmitCtx(fnName: String): FnEmitCtx = newFnEmitCtxWithScopes(fnName, None)
+
+def newFnEmitCtxWithScopes(fnName: String, scopes: Option (StrMap ScopedAllocPlan)): FnEmitCtx = {
     let blks: Vec BasicBlockBuf = vecNew();
     let entryBb = MkBlockBuf { bbLabel: "entry", bbInstrs: bufNew(), bbTerm: cellNew(false) };
     vecPush(blks, entryBb);
     MkFnEmitCtx {
         fcName: fnName,
+        fcScopePlans: cellNew(scopes),
         fcRegCnt: cellNew(0),
         fcBlkCnt: cellNew(0),
         fcAllocas: bufNew(),
@@ -1835,8 +1843,9 @@ def dbgGetOrCreatePrologueLoc(mctx: ModEmitCtx, scopeId: Int): Int = {
     }
 }
 
-def newFnEmitCtxDebug(mctx: ModEmitCtx, fnName: String, displayName: String, linkageName: String, sp: Span): FnEmitCtx =
-    if (!mctx.mcDebug) newFnEmitCtx(fnName)
+def newFnEmitCtxDebug(mctx: ModEmitCtx, fnName: String, displayName: String, linkageName: String, sp: Span): FnEmitCtx = {
+    let scopes = strMapGet(mctx.mcEscape.escFnScopedAllocs, fnName);
+    if (!mctx.mcDebug) newFnEmitCtxWithScopes(fnName, scopes)
     else {
         let blks: Vec BasicBlockBuf = vecNew();
         let entryBb = MkBlockBuf { bbLabel: "entry", bbInstrs: bufNew(), bbTerm: cellNew(false) };
@@ -1844,6 +1853,7 @@ def newFnEmitCtxDebug(mctx: ModEmitCtx, fnName: String, displayName: String, lin
         let (spId, diFileId, defLine) = dbgCreateSubprogram(mctx, displayName, linkageName, sp);
         let fctx = MkFnEmitCtx {
             fcName: fnName,
+            fcScopePlans: cellNew(scopes),
             fcRegCnt: cellNew(0),
             fcBlkCnt: cellNew(0),
             fcAllocas: bufNew(),
@@ -1864,6 +1874,7 @@ def newFnEmitCtxDebug(mctx: ModEmitCtx, fnName: String, displayName: String, lin
         cellSet(fctx.fcCurLocId, prologueLoc);
         fctx
     }
+}
 
 def freshReg(fctx: FnEmitCtx): String
     requires cellGet(fctx.fcRegCnt) >= 0
@@ -3069,27 +3080,129 @@ def tryEmitSimdIntrinsic(
         }
     } else None
 
-def emitBinOperator(mctx: ModEmitCtx, fctx: FnEmitCtx, op: BinOp, lhs: String, rhs: String, operandTy: Type): String = {
+def emitScopeSlot(fctx: FnEmitCtx, capacity: Int): String = {
+    // Word storage keeps scalar arrays aligned even on wasm32.
+    let words = if (capacity == 0) 1 else (capacity + 7) / 8;
+    emitEntryAlloca(fctx, "[" + intToStr(words) + " x i64]")
+}
+
+def lowerBindingStorage(fctx: FnEmitCtx, name: String): BindingStorage = {
+    let plan = match cellGet(fctx.fcScopePlans) {
+        Some(scopes) -> strMapGet(scopes, name),
+        None -> None,
+    };
+    match plan {
+        Some(plan) -> match plan.sapStrategy {
+            ScopeStack(capacity) -> StackStorage(emitScopeSlot(fctx, capacity)),
+            ScopeScratch -> ScratchStorage(emitScopeSlot(fctx, scopeSlotLimit())),
+            ScopeFree -> HeapStorage,
+        },
+        None -> GcStorage,
+    }
+}
+
+def emitScopedAlloc(fctx: FnEmitCtx, byteSize: String): String =
+    emitAssign(fctx, "call ptr @gs_scoped_alloc(i64 " + byteSize + ")")
+
+def unmanagedBytes(ptr: String): LoweredBytes = LoweredBytes { lbPtr: ptr, lbReleaseCond: None }
+
+def emitAtomicBytes(fctx: FnEmitCtx, storage: BindingStorage, byteSize: String, gcAllocator: String): LoweredBytes =
+    match storage {
+        GcStorage -> unmanagedBytes(emitAssign(fctx, "call ptr " + gcAllocator + "(i64 " + byteSize + ")")),
+        HeapStorage -> LoweredBytes { lbPtr: emitScopedAlloc(fctx, byteSize), lbReleaseCond: Some("true") },
+        StackStorage(slot) -> unmanagedBytes(slot),
+        ScratchStorage(slot) -> {
+            let heapRequired = emitAssign(fctx, "icmp ugt i64 " + byteSize + ", " + intToStr(scopeSlotLimit()));
+            let start = getInsertBlock(fctx);
+            let heap = appendBlock(fctx, "scope.alloc");
+            let ready = appendBlock(fctx, "scope.ready");
+            emitCondBr(fctx, heapRequired, heap, ready);
+            setInsertBlock(fctx, heap);
+            let ptr = emitScopedAlloc(fctx, byteSize);
+            emitBr(fctx, ready);
+            setInsertBlock(fctx, ready);
+            let chosen = emitAssign(fctx, "phi ptr [ " + slot + ", %" + blockLabel(fctx, start)
+                + " ], [ " + ptr + ", %" + blockLabel(fctx, heap) + " ]");
+            LoweredBytes { lbPtr: chosen, lbReleaseCond: Some(heapRequired) }
+        },
+    }
+
+// Negative raw byte counts keep their legacy GC allocation and ownership.
+def emitRawBytes(fctx: FnEmitCtx, storage: BindingStorage, byteSize: String): LoweredBytes =
+    match storage {
+        ScratchStorage(_) -> {
+            let isNegative = emitAssign(fctx, "icmp slt i64 " + byteSize + ", 0");
+            let legacy = appendBlock(fctx, "scope.legacy");
+            let valid = appendBlock(fctx, "scope.valid");
+            let ready = appendBlock(fctx, "scope.raw");
+            emitCondBr(fctx, isNegative, legacy, valid);
+            setInsertBlock(fctx, legacy);
+            let gc = emitAtomicBytes(fctx, GcStorage, byteSize, "@gc_alloc_atomic_uninit");
+            emitBr(fctx, ready);
+            setInsertBlock(fctx, valid);
+            let scoped = emitAtomicBytes(fctx, storage, byteSize, "@gc_alloc_atomic_uninit");
+            let scopedEnd = getInsertBlock(fctx);
+            emitBr(fctx, ready);
+            setInsertBlock(fctx, ready);
+            let branches = ", %" + blockLabel(fctx, legacy) + " ], [ ";
+            let tail = ", %" + blockLabel(fctx, scopedEnd) + " ]";
+            let release = match scoped.lbReleaseCond {
+                Some(cond) -> emitAssign(fctx, "phi i1 [ false" + branches + cond + tail),
+                None -> "false",
+            };
+            let ptr = emitAssign(fctx, "phi ptr [ " + gc.lbPtr + branches + scoped.lbPtr + tail);
+            LoweredBytes { lbPtr: ptr, lbReleaseCond: Some(release) }
+        },
+        _ -> emitAtomicBytes(fctx, storage, byteSize, "@gc_alloc_atomic_uninit"),
+    }
+
+def isScopedStorage(storage: BindingStorage): Bool = match storage {
+    GcStorage -> false,
+    _ -> true,
+}
+
+def emitScopeRelease(fctx: FnEmitCtx, alloc: LoweredBytes): Void = {
+    let release = "call void @gs_scoped_free(ptr " + alloc.lbPtr + ")";
+    match alloc.lbReleaseCond {
+        Some(cond) if (cond == "true") -> emitLine(fctx, release),
+        Some(cond) -> {
+            let freeBlock = appendBlock(fctx, "scope.free");
+            let done = appendBlock(fctx, "scope.done");
+            emitCondBr(fctx, cond, freeBlock, done);
+            setInsertBlock(fctx, freeBlock);
+            emitLine(fctx, release);
+            emitBr(fctx, done);
+            setInsertBlock(fctx, done)
+        },
+        None -> (),
+    }
+}
+
+def emitStrConcat(mctx: ModEmitCtx, fctx: FnEmitCtx, storage: BindingStorage, lhs: String, rhs: String): LoweredBytes = {
+    let sl = strlenSym(mctx);
+    let la = emitAssign(fctx, "call i64 " + sl + "(ptr " + lhs + ")");
+    let lb = emitAssign(fctx, "call i64 " + sl + "(ptr " + rhs + ")");
+    let lab = emitAssign(fctx, "add i64 " + la + ", " + lb);
+    let allocSz = emitAssign(fctx, "add i64 " + lab + ", 1");
+    let dst = emitAtomicBytes(fctx, storage, allocSz, "@gc_alloc_atomic_uninit");
+    emitLlvmMemcpy(fctx, dst.lbPtr, lhs, la);
+    let dstB = emitGep(fctx, "i8", dst.lbPtr, la);
+    emitLlvmMemcpy(fctx, dstB, rhs, lb);
+    let termPtr = emitGep(fctx, "i8", dst.lbPtr, lab);
+    emitStore(fctx, "i8", "0", termPtr);
+    dst
+}
+
+def emitBinOperator(
+    mctx: ModEmitCtx, fctx: FnEmitCtx, op: BinOp, lhs: String, rhs: String, operandTy: Type
+): String = {
     let tyName = match operandTy {
         TyCon(n) -> n,
         _ -> "Int",
     };
     if (tyName == "String") {
         match op {
-            OpAdd -> {
-                let sl = strlenSym(mctx);
-                let la = emitAssign(fctx, "call i64 " + sl + "(ptr " + lhs + ")");
-                let lb = emitAssign(fctx, "call i64 " + sl + "(ptr " + rhs + ")");
-                let lab = emitAssign(fctx, "add i64 " + la + ", " + lb);
-                let allocSz = emitAssign(fctx, "add i64 " + lab + ", 1");
-                let dst = emitAssign(fctx, "call ptr @gc_alloc_atomic_uninit(i64 " + allocSz + ")");
-                emitLlvmMemcpy(fctx, dst, lhs, la);
-                let dstB = emitGep(fctx, "i8", dst, la);
-                emitLlvmMemcpy(fctx, dstB, rhs, lb);
-                let termPtr = emitGep(fctx, "i8", dst, lab);
-                emitStore(fctx, "i8", "0", termPtr);
-                dst
-            },
+            OpAdd -> emitStrConcat(mctx, fctx, GcStorage, lhs, rhs).lbPtr,
             _ -> {
                 let cmpVal = emitAssign(fctx, "call i32 @gs_str_cmp(ptr " + lhs + ", ptr " + rhs + ")");
                 let pred = match op {
@@ -3313,6 +3426,194 @@ def isPureScalarAssumeTerm(mctx: ModEmitCtx, tm: TaggedTerm): Bool = match tm.tn
     _ -> false,
 }
 
+def tryEmitByteAllocation(
+    mctx: ModEmitCtx, fctx: FnEmitCtx, name: String, args: List TaggedTerm, retTy: Type,
+    locals: List (String, VarSlot), storage: BindingStorage
+): Option LoweredBytes =
+    if (name == "arrayNew") {
+        let a0 = nthArgTerm(args, 0);
+        let a1 = nthArgTerm(args, 1);
+        let len32 = genExpr(mctx, fctx, a0, locals, false);
+        let initVal = genExpr(mctx, fctx, a1, locals, false);
+        let elemTy = schemeBody(a1.tscm);
+        let elemLlvm = getValLlvmType(elemTy);
+        let (rawSz, _) = typeSizeAndAlignFor(elemTy, mctx.mcPtrSize);
+        let elemSz = if (rawSz < 1) 1 else rawSz;
+
+        if (isNoscanElemType(elemTy) && isAllZeroBitsTerm(a1)) {
+            if (!fctx.fcVerifiedSafe) {
+                let badBlk = appendBlock(fctx, "arr.bad_len");
+                let allocBlk = appendBlock(fctx, "arr.alloc");
+                let isNeg = emitAssign(fctx, "icmp slt i32 " + len32 + ", 0");
+                emitCondBr(fctx, isNeg, badBlk, allocBlk);
+
+                setInsertBlock(fctx, badBlk);
+                emitLine(fctx, "call void @gs_bounds_fail(i32 " + len32 + ", i32 0)");
+                emitTermLine(fctx, "unreachable");
+
+                setInsertBlock(fctx, allocBlk)
+            } else ();
+            let len64 = emitAssign(fctx, "sext i32 " + len32 + " to i64");
+            let dataBytes = emitAssign(fctx, "mul i64 " + len64 + ", " + intToStr(elemSz));
+            let totalBytes = emitAssign(fctx, "add i64 8, " + dataBytes);
+            if (mctx.mcIsWasm || isScopedStorage(storage)) {
+                let alloc = emitAtomicBytes(fctx, storage, totalBytes, "@gc_alloc_atomic_uninit");
+                emitStore(fctx, "i64", len64, alloc.lbPtr);
+                let elemsBase = emitGep(fctx, "i8", alloc.lbPtr, "8");
+                emitLlvmMemsetZero(fctx, elemsBase, dataBytes);
+                Some(alloc)
+            } else {
+                let lgBlk = appendBlock(fctx, "arr.zero.large");
+                let smBlk = appendBlock(fctx, "arr.zero.small");
+                let doneBlk = appendBlock(fctx, "arr.zero.done");
+                let isLarge = emitAssign(fctx, "icmp ugt i64 " + totalBytes + ", 4088");
+                emitCondBr(fctx, isLarge, lgBlk, smBlk);
+
+                setInsertBlock(fctx, lgBlk);
+                let lgPtr = emitAssign(fctx, "call ptr @gc_alloc_atomic(i64 " + totalBytes + ")");
+                emitStore(fctx, "i64", len64, lgPtr);
+                emitBr(fctx, doneBlk);
+
+                setInsertBlock(fctx, smBlk);
+                let smPtr = emitAssign(fctx, "call ptr @gc_alloc_atomic_uninit(i64 " + totalBytes + ")");
+                emitStore(fctx, "i64", len64, smPtr);
+                let smElems = emitGep(fctx, "i8", smPtr, "8");
+                emitLlvmMemsetZero(fctx, smElems, dataBytes);
+                emitBr(fctx, doneBlk);
+
+                setInsertBlock(fctx, doneBlk);
+                Some(unmanagedBytes(emitAssign(fctx, "phi ptr [ " + lgPtr + ", %" + blockLabel(fctx, lgBlk) + " ], [ " + smPtr + ", %" + blockLabel(fctx, smBlk) + " ]")))
+            }
+        } else {
+            if (!fctx.fcVerifiedSafe) {
+                let badBlk = appendBlock(fctx, "arr.bad_len");
+                let allocBlk = appendBlock(fctx, "arr.alloc");
+                let isNeg = emitAssign(fctx, "icmp slt i32 " + len32 + ", 0");
+                emitCondBr(fctx, isNeg, badBlk, allocBlk);
+
+                setInsertBlock(fctx, badBlk);
+                emitLine(fctx, "call void @gs_bounds_fail(i32 " + len32 + ", i32 0)");
+                emitTermLine(fctx, "unreachable");
+
+                setInsertBlock(fctx, allocBlk)
+            } else ();
+            let condBlk = appendBlock(fctx, "arr.init.cond");
+            let bodyBlk = appendBlock(fctx, "arr.init.body");
+            let doneBlk = appendBlock(fctx, "arr.init.done");
+            let len64 = emitAssign(fctx, "sext i32 " + len32 + " to i64");
+            let dataBytes = emitAssign(fctx, "mul i64 " + len64 + ", " + intToStr(elemSz));
+            let totalBytes = emitAssign(fctx, "add i64 8, " + dataBytes);
+            let allocFn = if (isNoscanElemType(elemTy)) "@gc_alloc_atomic_uninit" else "@gc_alloc";
+            let alloc = emitAtomicBytes(fctx, storage, totalBytes, allocFn);
+            emitStore(fctx, "i64", len64, alloc.lbPtr);
+            let elemsBase = emitGep(fctx, "i8", alloc.lbPtr, "8");
+            let idxSlot = emitEntryAlloca(fctx, "i64");
+            emitStore(fctx, "i64", "0", idxSlot);
+            emitBr(fctx, condBlk);
+
+            setInsertBlock(fctx, condBlk);
+            let curIdx = emitLoad(fctx, "i64", idxSlot);
+            let more = emitAssign(fctx, "icmp slt i64 " + curIdx + ", " + len64);
+            emitCondBr(fctx, more, bodyBlk, doneBlk);
+
+            setInsertBlock(fctx, bodyBlk);
+            let slotPtr = emitGep(fctx, elemLlvm, elemsBase, curIdx);
+            emitStore(fctx, elemLlvm, initVal, slotPtr);
+            let nextIdx = emitAssign(fctx, "add i64 " + curIdx + ", 1");
+            emitStore(fctx, "i64", nextIdx, idxSlot);
+            emitBr(fctx, condBlk);
+
+            setInsertBlock(fctx, doneBlk);
+            Some(alloc)
+        }
+    } else if (name == "arrayNewZeroed") {
+        let len32 = genExpr(mctx, fctx, nthArgTerm(args, 0), locals, false);
+        let elemTy = match retTy {
+            TyComp(_, et) -> et,
+            _ -> TyVoid,
+        };
+        let (rawSz, _) = typeSizeAndAlignFor(elemTy, mctx.mcPtrSize);
+        let elemSz = if (rawSz < 1) 1 else rawSz;
+
+        if (!fctx.fcVerifiedSafe) {
+            let badBlk = appendBlock(fctx, "arr.bad_len");
+            let allocBlk = appendBlock(fctx, "arr.alloc");
+            let isNeg = emitAssign(fctx, "icmp slt i32 " + len32 + ", 0");
+            emitCondBr(fctx, isNeg, badBlk, allocBlk);
+
+            setInsertBlock(fctx, badBlk);
+            emitLine(fctx, "call void @gs_bounds_fail(i32 " + len32 + ", i32 0)");
+            emitTermLine(fctx, "unreachable");
+
+            setInsertBlock(fctx, allocBlk)
+        } else ();
+        let len64 = emitAssign(fctx, "sext i32 " + len32 + " to i64");
+        let dataBytes = emitAssign(fctx, "mul i64 " + len64 + ", " + intToStr(elemSz));
+        let totalBytes = emitAssign(fctx, "add i64 8, " + dataBytes);
+        let allocFn = if (isNoscanElemType(elemTy)) "@gc_alloc_atomic" else "@gc_alloc";
+        let alloc = emitAtomicBytes(fctx, storage, totalBytes, allocFn);
+        if (isScopedStorage(storage)) {
+            emitLlvmMemsetZero(fctx, emitGep(fctx, "i8", alloc.lbPtr, "8"), dataBytes)
+        } else ();
+        emitStore(fctx, "i64", len64, alloc.lbPtr);
+        Some(alloc)
+    } else if (name == "ptrAllocBytes") {
+        let n32 = genExpr(mctx, fctx, nthArgTerm(args, 0), locals, false);
+        let n64 = emitAssign(fctx, "sext i32 " + n32 + " to i64");
+        Some(emitRawBytes(fctx, storage, n64))
+    } else if (name == "strSlice") {
+        let s = genExpr(mctx, fctx, nthArgTerm(args, 0), locals, false);
+        let start32 = genExpr(mctx, fctx, nthArgTerm(args, 1), locals, false);
+        let end32 = genExpr(mctx, fctx, nthArgTerm(args, 2), locals, false);
+        let len64 = emitAssign(fctx, "call i64 " + strlenSym(mctx) + "(ptr " + s + ")");
+        let len32 = emitAssign(fctx, "trunc i64 " + len64 + " to i32");
+        let bad1 = emitAssign(fctx, "icmp slt i32 " + start32 + ", 0");
+        let bad2 = emitAssign(fctx, "icmp slt i32 " + end32 + ", " + start32);
+        let bad3 = emitAssign(fctx, "icmp sgt i32 " + end32 + ", " + len32);
+        let bad12 = emitAssign(fctx, "or i1 " + bad1 + ", " + bad2);
+        let bad = emitAssign(fctx, "or i1 " + bad12 + ", " + bad3);
+
+        let oobBlk = appendBlock(fctx, "sl.oob");
+        let okBlk = appendBlock(fctx, "sl.ok");
+        emitCondBr(fctx, bad, oobBlk, okBlk);
+
+        setInsertBlock(fctx, oobBlk);
+        emitLine(fctx, "call void @gs_bounds_fail(i32 " + end32 + ", i32 " + len32 + ")");
+        emitTermLine(fctx, "unreachable");
+
+        setInsertBlock(fctx, okBlk);
+        let start64 = emitAssign(fctx, "sext i32 " + start32 + " to i64");
+        let end64 = emitAssign(fctx, "sext i32 " + end32 + " to i64");
+        let subLen = emitAssign(fctx, "sub i64 " + end64 + ", " + start64);
+        let allocSz = emitAssign(fctx, "add i64 " + subLen + ", 1");
+        let dst = emitAtomicBytes(fctx, storage, allocSz, "@gc_alloc_atomic_uninit");
+        let srcPtr = emitGep(fctx, "i8", s, start64);
+        emitLlvmMemcpy(fctx, dst.lbPtr, srcPtr, subLen);
+        let termPtr = emitGep(fctx, "i8", dst.lbPtr, subLen);
+        emitStore(fctx, "i8", "0", termPtr);
+        Some(dst)
+    } else if (name == "strConcat") {
+        let a = genExpr(mctx, fctx, nthArgTerm(args, 0), locals, false);
+        let b = genExpr(mctx, fctx, nthArgTerm(args, 1), locals, false);
+        Some(emitStrConcat(mctx, fctx, storage, a, b))
+    } else None
+
+def lowerScopedInitializer(
+    mctx: ModEmitCtx, fctx: FnEmitCtx, name: String, val: TaggedTerm, locals: List (String, VarSlot)
+): Option LoweredBytes = {
+    let storage = lowerBindingStorage(fctx, name);
+    if (!isScopedStorage(storage)) None else match val.tnode {
+        TmApplyDir(vd, args) ->
+            tryEmitByteAllocation(mctx, fctx, vd.vname, args, schemeBody(val.tscm), locals, storage),
+        TmBin(OpAdd, lhs, rhs) -> {
+            let a = genExpr(mctx, fctx, lhs, locals, false);
+            let b = genExpr(mctx, fctx, rhs, locals, false);
+            Some(emitStrConcat(mctx, fctx, storage, a, b))
+        },
+        _ -> None,
+    }
+}
+
 def tryEmitIntrinsic(
     mctx: ModEmitCtx,
     fctx: FnEmitCtx,
@@ -3401,130 +3702,6 @@ def tryEmitIntrinsic(
             emitInlineWriteBarrier(fctx, cellPtr)
         } else ();
         Some("0")
-    } else if (name == "arrayNew") {
-        let a0 = nthArgTerm(args, 0);
-        let a1 = nthArgTerm(args, 1);
-        let len32 = genExpr(mctx, fctx, a0, locals, false);
-        let initVal = genExpr(mctx, fctx, a1, locals, false);
-        let elemTy = schemeBody(a1.tscm);
-        let elemLlvm = getValLlvmType(elemTy);
-        let (rawSz, _) = typeSizeAndAlignFor(elemTy, mctx.mcPtrSize);
-        let elemSz = if (rawSz < 1) 1 else rawSz;
-
-        if (isNoscanElemType(elemTy) && isAllZeroBitsTerm(a1)) {
-            if (!fctx.fcVerifiedSafe) {
-                let badBlk = appendBlock(fctx, "arr.bad_len");
-                let allocBlk = appendBlock(fctx, "arr.alloc");
-                let isNeg = emitAssign(fctx, "icmp slt i32 " + len32 + ", 0");
-                emitCondBr(fctx, isNeg, badBlk, allocBlk);
-
-                setInsertBlock(fctx, badBlk);
-                emitLine(fctx, "call void @gs_bounds_fail(i32 " + len32 + ", i32 0)");
-                emitTermLine(fctx, "unreachable");
-
-                setInsertBlock(fctx, allocBlk)
-            } else ();
-            let len64 = emitAssign(fctx, "sext i32 " + len32 + " to i64");
-            let dataBytes = emitAssign(fctx, "mul i64 " + len64 + ", " + intToStr(elemSz));
-            let totalBytes = emitAssign(fctx, "add i64 8, " + dataBytes);
-            if (mctx.mcIsWasm) {
-                let arrPtr = emitAssign(fctx, "call ptr @gc_alloc_atomic_uninit(i64 " + totalBytes + ")");
-                emitStore(fctx, "i64", len64, arrPtr);
-                let elemsBase = emitGep(fctx, "i8", arrPtr, "8");
-                emitLlvmMemsetZero(fctx, elemsBase, dataBytes);
-                Some(arrPtr)
-            } else {
-                let lgBlk = appendBlock(fctx, "arr.zero.large");
-                let smBlk = appendBlock(fctx, "arr.zero.small");
-                let doneBlk = appendBlock(fctx, "arr.zero.done");
-                let isLarge = emitAssign(fctx, "icmp ugt i64 " + totalBytes + ", 4088");
-                emitCondBr(fctx, isLarge, lgBlk, smBlk);
-
-                setInsertBlock(fctx, lgBlk);
-                let lgPtr = emitAssign(fctx, "call ptr @gc_alloc_atomic(i64 " + totalBytes + ")");
-                emitStore(fctx, "i64", len64, lgPtr);
-                emitBr(fctx, doneBlk);
-
-                setInsertBlock(fctx, smBlk);
-                let smPtr = emitAssign(fctx, "call ptr @gc_alloc_atomic_uninit(i64 " + totalBytes + ")");
-                emitStore(fctx, "i64", len64, smPtr);
-                let smElems = emitGep(fctx, "i8", smPtr, "8");
-                emitLlvmMemsetZero(fctx, smElems, dataBytes);
-                emitBr(fctx, doneBlk);
-
-                setInsertBlock(fctx, doneBlk);
-                Some(emitAssign(fctx, "phi ptr [ " + lgPtr + ", %" + blockLabel(fctx, lgBlk) + " ], [ " + smPtr + ", %" + blockLabel(fctx, smBlk) + " ]"))
-            }
-        } else {
-            if (!fctx.fcVerifiedSafe) {
-                let badBlk = appendBlock(fctx, "arr.bad_len");
-                let allocBlk = appendBlock(fctx, "arr.alloc");
-                let isNeg = emitAssign(fctx, "icmp slt i32 " + len32 + ", 0");
-                emitCondBr(fctx, isNeg, badBlk, allocBlk);
-
-                setInsertBlock(fctx, badBlk);
-                emitLine(fctx, "call void @gs_bounds_fail(i32 " + len32 + ", i32 0)");
-                emitTermLine(fctx, "unreachable");
-
-                setInsertBlock(fctx, allocBlk)
-            } else ();
-            let condBlk = appendBlock(fctx, "arr.init.cond");
-            let bodyBlk = appendBlock(fctx, "arr.init.body");
-            let doneBlk = appendBlock(fctx, "arr.init.done");
-            let len64 = emitAssign(fctx, "sext i32 " + len32 + " to i64");
-            let dataBytes = emitAssign(fctx, "mul i64 " + len64 + ", " + intToStr(elemSz));
-            let totalBytes = emitAssign(fctx, "add i64 8, " + dataBytes);
-            let allocFn = if (isNoscanElemType(elemTy)) "@gc_alloc_atomic_uninit" else "@gc_alloc";
-            let arrPtr = emitAssign(fctx, "call ptr " + allocFn + "(i64 " + totalBytes + ")");
-            emitStore(fctx, "i64", len64, arrPtr);
-            let elemsBase = emitGep(fctx, "i8", arrPtr, "8");
-            let idxSlot = emitEntryAlloca(fctx, "i64");
-            emitStore(fctx, "i64", "0", idxSlot);
-            emitBr(fctx, condBlk);
-
-            setInsertBlock(fctx, condBlk);
-            let curIdx = emitLoad(fctx, "i64", idxSlot);
-            let more = emitAssign(fctx, "icmp slt i64 " + curIdx + ", " + len64);
-            emitCondBr(fctx, more, bodyBlk, doneBlk);
-
-            setInsertBlock(fctx, bodyBlk);
-            let slotPtr = emitGep(fctx, elemLlvm, elemsBase, curIdx);
-            emitStore(fctx, elemLlvm, initVal, slotPtr);
-            let nextIdx = emitAssign(fctx, "add i64 " + curIdx + ", 1");
-            emitStore(fctx, "i64", nextIdx, idxSlot);
-            emitBr(fctx, condBlk);
-
-            setInsertBlock(fctx, doneBlk);
-            Some(arrPtr)
-        }
-    } else if (name == "arrayNewZeroed") {
-        let len32 = genExpr(mctx, fctx, nthArgTerm(args, 0), locals, false);
-        let elemTy = match retTy {
-            TyComp(_, et) -> et,
-            _ -> TyVoid,
-        };
-        let (rawSz, _) = typeSizeAndAlignFor(elemTy, mctx.mcPtrSize);
-        let elemSz = if (rawSz < 1) 1 else rawSz;
-
-        if (!fctx.fcVerifiedSafe) {
-            let badBlk = appendBlock(fctx, "arr.bad_len");
-            let allocBlk = appendBlock(fctx, "arr.alloc");
-            let isNeg = emitAssign(fctx, "icmp slt i32 " + len32 + ", 0");
-            emitCondBr(fctx, isNeg, badBlk, allocBlk);
-
-            setInsertBlock(fctx, badBlk);
-            emitLine(fctx, "call void @gs_bounds_fail(i32 " + len32 + ", i32 0)");
-            emitTermLine(fctx, "unreachable");
-
-            setInsertBlock(fctx, allocBlk)
-        } else ();
-        let len64 = emitAssign(fctx, "sext i32 " + len32 + " to i64");
-        let dataBytes = emitAssign(fctx, "mul i64 " + len64 + ", " + intToStr(elemSz));
-        let totalBytes = emitAssign(fctx, "add i64 8, " + dataBytes);
-        let allocFn = if (isNoscanElemType(elemTy)) "@gc_alloc_atomic" else "@gc_alloc";
-        let arrPtr = emitAssign(fctx, "call ptr " + allocFn + "(i64 " + totalBytes + ")");
-        emitStore(fctx, "i64", len64, arrPtr);
-        Some(arrPtr)
     } else if (name == "arrayClearSlot") {
         let a0 = nthArgTerm(args, 0);
         let arrPtr = genExpr(mctx, fctx, a0, locals, false);
@@ -3869,10 +4046,6 @@ def tryEmitIntrinsic(
         let p = genExpr(mctx, fctx, nthArgTerm(args, 0), locals, false);
         let off64 = genExpr(mctx, fctx, nthArgTerm(args, 1), locals, false);
         Some(emitGep(fctx, "i8", p, off64))
-    } else if (name == "ptrAllocBytes") {
-        let n32 = genExpr(mctx, fctx, nthArgTerm(args, 0), locals, false);
-        let n64 = emitAssign(fctx, "sext i32 " + n32 + " to i64");
-        Some(emitAssign(fctx, "call ptr @gc_alloc_atomic_uninit(i64 " + n64 + ")"))
     } else if (name == "ptrByteAt") {
         let p = genExpr(mctx, fctx, nthArgTerm(args, 0), locals, false);
         let idx32 = genExpr(mctx, fctx, nthArgTerm(args, 1), locals, false);
@@ -4291,52 +4464,6 @@ def tryEmitIntrinsic(
         let bp = emitGep(fctx, "i8", s, idx64);
         let b8 = emitLoad(fctx, "i8", bp);
         Some(emitAssign(fctx, "zext i8 " + b8 + " to i32"))
-    } else if (name == "strSlice") {
-        let s = genExpr(mctx, fctx, nthArgTerm(args, 0), locals, false);
-        let start32 = genExpr(mctx, fctx, nthArgTerm(args, 1), locals, false);
-        let end32 = genExpr(mctx, fctx, nthArgTerm(args, 2), locals, false);
-        let len64 = emitAssign(fctx, "call i64 " + strlenSym(mctx) + "(ptr " + s + ")");
-        let len32 = emitAssign(fctx, "trunc i64 " + len64 + " to i32");
-        let bad1 = emitAssign(fctx, "icmp slt i32 " + start32 + ", 0");
-        let bad2 = emitAssign(fctx, "icmp slt i32 " + end32 + ", " + start32);
-        let bad3 = emitAssign(fctx, "icmp sgt i32 " + end32 + ", " + len32);
-        let bad12 = emitAssign(fctx, "or i1 " + bad1 + ", " + bad2);
-        let bad = emitAssign(fctx, "or i1 " + bad12 + ", " + bad3);
-
-        let oobBlk = appendBlock(fctx, "sl.oob");
-        let okBlk = appendBlock(fctx, "sl.ok");
-        emitCondBr(fctx, bad, oobBlk, okBlk);
-
-        setInsertBlock(fctx, oobBlk);
-        emitLine(fctx, "call void @gs_bounds_fail(i32 " + end32 + ", i32 " + len32 + ")");
-        emitTermLine(fctx, "unreachable");
-
-        setInsertBlock(fctx, okBlk);
-        let start64 = emitAssign(fctx, "sext i32 " + start32 + " to i64");
-        let end64 = emitAssign(fctx, "sext i32 " + end32 + " to i64");
-        let subLen = emitAssign(fctx, "sub i64 " + end64 + ", " + start64);
-        let allocSz = emitAssign(fctx, "add i64 " + subLen + ", 1");
-        let dst = emitAssign(fctx, "call ptr @gc_alloc_atomic_uninit(i64 " + allocSz + ")");
-        let srcPtr = emitGep(fctx, "i8", s, start64);
-        emitLlvmMemcpy(fctx, dst, srcPtr, subLen);
-        let termPtr = emitGep(fctx, "i8", dst, subLen);
-        emitStore(fctx, "i8", "0", termPtr);
-        Some(dst)
-    } else if (name == "strConcat") {
-        let a = genExpr(mctx, fctx, nthArgTerm(args, 0), locals, false);
-        let b = genExpr(mctx, fctx, nthArgTerm(args, 1), locals, false);
-        let sl = strlenSym(mctx);
-        let la = emitAssign(fctx, "call i64 " + sl + "(ptr " + a + ")");
-        let lb = emitAssign(fctx, "call i64 " + sl + "(ptr " + b + ")");
-        let lab = emitAssign(fctx, "add i64 " + la + ", " + lb);
-        let allocSz = emitAssign(fctx, "add i64 " + lab + ", 1");
-        let dst = emitAssign(fctx, "call ptr @gc_alloc_atomic_uninit(i64 " + allocSz + ")");
-        emitLlvmMemcpy(fctx, dst, a, la);
-        let dstB = emitGep(fctx, "i8", dst, la);
-        emitLlvmMemcpy(fctx, dstB, b, lb);
-        let termPtr = emitGep(fctx, "i8", dst, lab);
-        emitStore(fctx, "i8", "0", termPtr);
-        Some(dst)
     } else if (name == "strFromBytes") {
         let arrPtr = genExpr(mctx, fctx, nthArgTerm(args, 0), locals, false);
         let count32 = genExpr(mctx, fctx, nthArgTerm(args, 1), locals, false);
@@ -5174,9 +5301,14 @@ def genExpr(
         },
 
         TmLet(vd, val, exp) -> {
-            cellSet(fctx.fcPendingLet, Some(vd.vname));
-            let initVal = genExpr(mctx, fctx, val, locals, false);
-            cellSet(fctx.fcPendingLet, None);
+            let scoped = lowerScopedInitializer(mctx, fctx, vd.vname, val, locals);
+            let initVal = match scoped {
+                Some(alloc) -> alloc.lbPtr,
+                None -> {
+                    cellSet(fctx.fcPendingLet, Some(vd.vname));
+                    genExpr(mctx, fctx, val, locals, false)
+                },
+            };
 
             let vGeishaTy = schemeBody(vd.vscm);
             let vLlvmTy = getValLlvmType(vGeishaTy);
@@ -5184,7 +5316,15 @@ def genExpr(
             dbgEmitLocalVar(mctx, fctx, vd.vname, vGeishaTy, slotPtr, tm.tspan, 0);
             emitStore(fctx, vLlvmTy, initVal, slotPtr);
             let slot = MkVarSlot { vsPtr: slotPtr, vsLlvmTy: vLlvmTy, vsGeishaTy: vGeishaTy };
-            genExpr(mctx, fctx, exp, Cons((vd.vname, slot), locals), inTail)
+            let innerLocals = Cons((vd.vname, slot), locals);
+            match scoped {
+                Some(alloc) if (match alloc.lbReleaseCond { Some(_) -> true, None -> false }) -> {
+                    let result = genExpr(mctx, fctx, exp, innerLocals, false);
+                    if (!curBlockHasTerm(fctx)) emitScopeRelease(fctx, alloc) else ();
+                    result
+                },
+                _ -> genExpr(mctx, fctx, exp, innerLocals, inTail),
+            }
         },
 
         TmApplyCls(callee, args) -> {
@@ -5230,7 +5370,11 @@ def genExpr(
             let isShadowed = !strStartsWith(calleeName, "__gs_")
                 && !strStartsWith(calleeName, "$gs$")
                 && (strMapContains(mctx.mcExterns, calleeName) || strMapContains(mctx.mcFns, calleeName));
-            let intrinRes = if (isShadowed) None else tryEmitIntrinsic(mctx, fctx, calleeName, args, retGeishaTy, locals, directLetVar);
+            let intrinRes = if (isShadowed) None else
+                match tryEmitByteAllocation(mctx, fctx, calleeName, args, retGeishaTy, locals, GcStorage) {
+                    Some(alloc) -> Some(alloc.lbPtr),
+                    None -> tryEmitIntrinsic(mctx, fctx, calleeName, args, retGeishaTy, locals, directLetVar),
+                };
             match intrinRes {
                 Some(intrinVal) -> intrinVal,
                 None -> match strMapGet(mctx.mcExterns, calleeName) {
@@ -6108,8 +6252,8 @@ def emitRegisterStructFieldRoots(fctx: FnEmitCtx, fields: List Type, basePtr: St
     }
 }
 
-def emitWasmInitFunction(out: StringBuf, mctx: ModEmitCtx, mainOpt: Option FunDef, globals: List GlobalValDef): Void = {
-    let fctx = newFnEmitCtx("__geisha_init");
+def emitEntryGlobals(mctx: ModEmitCtx, fctx: FnEmitCtx, globals: List GlobalValDef): Void = {
+    cellSet(fctx.fcScopePlans, None);
     let cg = cellNew(globals);
     while (match cellGet(cg) { Nil -> false, _ -> true }) {
         match cellGet(cg) {
@@ -6127,12 +6271,20 @@ def emitWasmInitFunction(out: StringBuf, mctx: ModEmitCtx, mainOpt: Option FunDe
             },
             Nil -> (),
         }
-    };
+    }
+}
+
+def emitMainBody(mctx: ModEmitCtx, fctx: FnEmitCtx, mainFd: FunDef): Void = {
+    cellSet(fctx.fcScopePlans, strMapGet(mctx.mcEscape.escFnScopedAllocs, mainFd.fnName));
+    let _ = genExpr(mctx, fctx, mainFd.fnBody, Nil, false);
+    ()
+}
+
+def emitWasmInitFunction(out: StringBuf, mctx: ModEmitCtx, mainOpt: Option FunDef, globals: List GlobalValDef): Void = {
+    let fctx = newFnEmitCtx("__geisha_init");
+    emitEntryGlobals(mctx, fctx, globals);
     match mainOpt {
-        Some(mainFd) -> {
-            let _ = genExpr(mctx, fctx, mainFd.fnBody, Nil, false);
-            ()
-        },
+        Some(mainFd) -> emitMainBody(mctx, fctx, mainFd),
         None -> (),
     };
     if (!curBlockHasTerm(fctx)) emitTermLine(fctx, "ret void") else ();
@@ -6141,30 +6293,9 @@ def emitWasmInitFunction(out: StringBuf, mctx: ModEmitCtx, mainOpt: Option FunDe
 
 def emitMainFunctions(out: StringBuf, mctx: ModEmitCtx, mainFd: FunDef, globals: List GlobalValDef, useGlobalsOnce: Bool): Void = {
     let fctx = newFnEmitCtxDebug(mctx, "main", "main", "__geisha_main", mainFd.fnSpan);
-    if (useGlobalsOnce) {
-        emitLine(fctx, "call void @__gs_init_globals_once()")
-    } else {
-        let cg = cellNew(globals);
-        while (match cellGet(cg) { Nil -> false, _ -> true }) {
-            match cellGet(cg) {
-                Cons(g, r) -> {
-                    match strMapGet(mctx.mcGlobalSlots, g.gvName) {
-                        Some(slot) -> {
-                            emitRegisterGlobalRoots(fctx, g.gvTy, slot.vsPtr);
-                            cellSet(fctx.fcPendingLet, None);
-                            let initVal = genExpr(mctx, fctx, g.gvInit, Nil, false);
-                            emitStore(fctx, slot.vsLlvmTy, initVal, slot.vsPtr)
-                        },
-                        None -> (),
-                    };
-                    cellSet(cg, r)
-                },
-                Nil -> (),
-            }
-        }
-    };
-
-    let _ = genExpr(mctx, fctx, mainFd.fnBody, Nil, false);
+    if (useGlobalsOnce) emitLine(fctx, "call void @__gs_init_globals_once()")
+    else emitEntryGlobals(mctx, fctx, globals);
+    emitMainBody(mctx, fctx, mainFd);
     if (!curBlockHasTerm(fctx)) emitTermLine(fctx, "ret void") else ();
     flushFunctionToBuf(out, "define internal void @__geisha_main() nounwind", fctx);
 
@@ -6254,6 +6385,8 @@ def emitRuntimeDeclares(out: StringBuf, declaredSyms: StrMap Bool, definedFns: S
         ("gc_foreign_ptr_alloc", "declare ptr @gc_foreign_ptr_alloc(i64) nounwind"),
         ("gc_foreign_ptr_get", "declare ptr @gc_foreign_ptr_get(ptr) nounwind"),
         ("gc_external_live_bytes", "declare i64 @gc_external_live_bytes() nounwind"),
+        ("gs_scoped_alloc", "declare noalias ptr @gs_scoped_alloc(i64) nounwind"),
+        ("gs_scoped_free", "declare void @gs_scoped_free(ptr) nounwind"),
         ("gc_arena_new", "declare ptr @gc_arena_new() nounwind"),
         ("gc_arena_alloc", "declare ptr @gc_arena_alloc(ptr, i64) nounwind"),
         ("gc_arena_destroy", "declare void @gc_arena_destroy(ptr) nounwind"),
@@ -6328,6 +6461,8 @@ def emitRuntimeDeclares(out: StringBuf, declaredSyms: StrMap Bool, definedFns: S
         ("gc_foreign_ptr_alloc", "declare ptr @gc_foreign_ptr_alloc(i64) nounwind"),
         ("gc_foreign_ptr_get", "declare ptr @gc_foreign_ptr_get(ptr) nounwind"),
         ("gc_external_live_bytes", "declare i64 @gc_external_live_bytes() nounwind"),
+        ("gs_scoped_alloc", "declare noalias ptr @gs_scoped_alloc(i64) nounwind"),
+        ("gs_scoped_free", "declare void @gs_scoped_free(ptr) nounwind"),
         ("gc_arena_new", "declare ptr @gc_arena_new() nounwind"),
         ("gc_arena_alloc", "declare ptr @gc_arena_alloc(ptr, i64) nounwind"),
         ("gc_arena_destroy", "declare void @gc_arena_destroy(ptr) nounwind"),
@@ -6545,33 +6680,10 @@ def emitNativeCustomBootFunctions(
     let anchor = emitEntryAlloca(fctx, "i64");
     emitLine(fctx, "store i64 0, ptr " + anchor + ", align 8");
     let tokReg = emitAssign(fctx, "call i64 @gc_host_enter(ptr " + anchor + ")");
-    if (useGlobalsOnce) {
-        emitLine(fctx, "call void @__gs_init_globals_once()")
-    } else {
-        let cg = cellNew(globals);
-        while (match cellGet(cg) { Nil -> false, _ -> true }) {
-            match cellGet(cg) {
-                Cons(g, r) -> {
-                    match strMapGet(mctx.mcGlobalSlots, g.gvName) {
-                        Some(slot) -> {
-                            emitRegisterGlobalRoots(fctx, g.gvTy, slot.vsPtr);
-                            cellSet(fctx.fcPendingLet, None);
-                            let initVal = genExpr(mctx, fctx, g.gvInit, Nil, false);
-                            emitStore(fctx, slot.vsLlvmTy, initVal, slot.vsPtr)
-                        },
-                        None -> (),
-                    };
-                    cellSet(cg, r)
-                },
-                Nil -> (),
-            }
-        }
-    };
+    if (useGlobalsOnce) emitLine(fctx, "call void @__gs_init_globals_once()")
+    else emitEntryGlobals(mctx, fctx, globals);
     match mainOpt {
-        Some(mainFd) -> {
-            let _ = genExpr(mctx, fctx, mainFd.fnBody, Nil, false);
-            ()
-        },
+        Some(mainFd) -> emitMainBody(mctx, fctx, mainFd),
         None -> (),
     };
     if (!curBlockHasTerm(fctx)) {

@@ -37,7 +37,6 @@ typedef struct wasm_seg_t {
 } wasm_seg_t;
 
 static uintptr_t gs_raw_cursor = 0;
-static uintptr_t gs_raw_end = 0;
 
 static wasm_seg_t *gs_segs = NULL;
 static wasm_seg_t *gs_last_seg = NULL;
@@ -101,27 +100,28 @@ static inline void free_list_insert(uint32_t addr, uint32_t bytes)
 static void gs_raw_ensure_init(void)
 {
     if (gs_raw_cursor == 0) {
-        gs_raw_cursor = ((uintptr_t)&__heap_base + 7u) & ~(uintptr_t)7u;
-        gs_raw_end = (uintptr_t)__builtin_wasm_memory_size(0) * WASM_PAGE_BYTES;
+        uint64_t start = ((uint64_t)(uintptr_t)&__heap_base + 7u) & ~(uint64_t)7u;
+        if (start > UINT32_MAX) __builtin_trap();
+        gs_raw_cursor = (uintptr_t)start;
     }
 }
 
 static void *gs_raw_bump(uint32_t bytes)
 {
     gs_raw_ensure_init();
-    bytes = align8(bytes);
-    if (gs_raw_cursor + bytes > gs_raw_end) {
-        uint32_t need = (uint32_t)((gs_raw_cursor + bytes) - gs_raw_end);
-        uint32_t pages = (need + WASM_PAGE_BYTES - 1u) / WASM_PAGE_BYTES;
-        if (pages < 4u) pages = 4u;
-        int32_t prev = (int32_t)__builtin_wasm_memory_grow(0, pages);
-        if (prev < 0) {
-            __builtin_trap();
-        }
-        gs_raw_end = (uintptr_t)__builtin_wasm_memory_size(0) * WASM_PAGE_BYTES;
+    uint64_t aligned = ((uint64_t)bytes + 7u) & ~(uint64_t)7u;
+    uint64_t end = (uint64_t)gs_raw_cursor + aligned;
+    if (end > UINT32_MAX) __builtin_trap();
+
+    uint64_t limit = (uint64_t)__builtin_wasm_memory_size(0) * WASM_PAGE_BYTES;
+    if (end > limit) {
+        uint32_t pages = (uint32_t)((end - limit + WASM_PAGE_BYTES - 1u) / WASM_PAGE_BYTES);
+        /* Growing the default four pages must also fit in wasm32. */
+        if (pages < 4u && limit + 4u * WASM_PAGE_BYTES <= (uint64_t)UINT32_MAX + 1u) pages = 4u;
+        if ((int32_t)__builtin_wasm_memory_grow(0, pages) < 0) __builtin_trap();
     }
     void *ptr = (void *)gs_raw_cursor;
-    gs_raw_cursor += bytes;
+    gs_raw_cursor = (uintptr_t)end;
     return ptr;
 }
 
@@ -1082,6 +1082,55 @@ void *gc_foreign_ptr_get(void *fp_void)
 {
     if (fp_void == NULL) return NULL;
     return *(void **)fp_void;
+}
+
+/* Keep scoped blocks outside GC segments and their rebuilt free lists. */
+typedef struct wasm_scoped_block_t {
+    uint32_t capacity;
+    struct wasm_scoped_block_t *next;
+} wasm_scoped_block_t;
+
+#define SCOPED_MIN_SHIFT 3u
+#define SCOPED_MAX_SHIFT 31u
+#define SCOPED_HUGE_BIN (SCOPED_MAX_SHIFT - SCOPED_MIN_SHIFT + 1u)
+static wasm_scoped_block_t *gs_scoped_bins[SCOPED_HUGE_BIN + 1u];
+
+static uint32_t scoped_bin_index(uint32_t capacity)
+{
+    if (capacity > (1u << SCOPED_MAX_SHIFT)) return SCOPED_HUGE_BIN;
+    return (31u - (uint32_t)__builtin_clz(capacity)) - SCOPED_MIN_SHIFT;
+}
+
+void *gs_scoped_alloc(int64_t bytes)
+{
+    if (bytes > UINT32_MAX - WASM_PAGE_BYTES) __builtin_trap();
+    uint32_t need = bytes > 8 ? align8((uint32_t)bytes) : 8u;
+    uint32_t capacity = need;
+    if (need > 8u && need <= (1u << SCOPED_MAX_SHIFT)) {
+        capacity = 1u << (32u - (uint32_t)__builtin_clz(need - 1u));
+    }
+
+    uint32_t bin = scoped_bin_index(capacity);
+    wasm_scoped_block_t *block = gs_scoped_bins[bin];
+    // The huge bin holds at most one block: two would exceed wasm32 memory.
+    if (block != NULL && block->capacity >= capacity) {
+        gs_scoped_bins[bin] = block->next;
+        return block + 1;
+    }
+    uint64_t total = (uint64_t)capacity + sizeof(*block);
+    if (total > UINT32_MAX) __builtin_trap();
+    block = gs_raw_bump((uint32_t)total);
+    block->capacity = capacity;
+    return block + 1;
+}
+
+void gs_scoped_free(void *memory)
+{
+    if (memory == NULL) return;
+    wasm_scoped_block_t *block = (wasm_scoped_block_t *)memory - 1;
+    uint32_t bin = scoped_bin_index(block->capacity);
+    block->next = gs_scoped_bins[bin];
+    gs_scoped_bins[bin] = block;
 }
 
 void *gc_arena_new(void)

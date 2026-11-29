@@ -235,6 +235,92 @@ if "$CHECKER_BIN" "$TMP_DIR/conc_bad_escape.gscore" 2>/dev/null; then
 fi
 echo "PASS [tampered_escaping_stack_alloc_rejected]: Lean 4 escape verifier rejected stack promotion of closure-captured Cell"
 
+# Scope plans are emitted on the actual Core binding, including loop locals.
+"$GEISHA_BIN" --dump-core "$TMP_DIR/scoped.gscore" -o "$TMP_DIR/scoped" tests/scope_alloc.gsa
+test "$(GEISHA_GC_HEAP_WORDS=4096 "$TMP_DIR/scoped")" = SCOPE_ALLOC_OK
+"$CHECKER_BIN" "$TMP_DIR/scoped.gscore"
+python3 - "$TMP_DIR" <<'PYTHON'
+from pathlib import Path
+import sys
+
+root = Path(sys.argv[1])
+core = (root / "scoped.gscore").read_text()
+for expected in ('(scope-let array (stack 56) "fixed"',
+                 '(scope-let bytes (stack 16) "raw"', '(scope-let array (scratch 256) "temporary"',
+                 '(scope-let string (scratch 256) "slice"',
+                 '(scope-let array (stack 56) "collisionStack"',
+                 '(scope-let array free "collisionHeap"'):
+    assert expected in core, expected
+for label, original, forged in (
+    ("capacity", '(scope-let array (stack 56) "fixed"', '(scope-let array (stack 8) "fixed"'),
+    ("capture", '(let "message"', '(scope-let string (scratch 256) "message"'),
+    ("cross_iteration", '(let "escaping"', '(scope-let array (stack 12) "escaping"'),
+    ("heap_pointer", '(let "pointers"', '(scope-let array (scratch 256) "pointers"'),
+):
+    assert original in core, original
+    (root / f"scoped_{label}.gscore").write_text(core.replace(original, forged))
+for name in ("collisionStack", "collisionHeap"):
+    assert core.count(f'(let "{name}"') == 1, name
+# Two disjoint scopes may each be locally valid. The per-function plan table
+# still requires their binding labels to be distinct.
+duplicate = (
+    '(fun "scopeDuplicate" () void (block '
+    '(scope-let array (stack 56) "again" '
+    '(apply-dir "$gs$scope$arrayNew" (lit-int 12) (lit-int 0)) (lit-unit)) '
+    '(scope-let array (stack 56) "again" '
+    '(apply-dir "$gs$scope$arrayNew" (lit-int 12) (lit-int 0)) (lit-unit))))'
+)
+(root / "scoped_duplicate.gscore").write_text(core.replace("(funs", "(funs " + duplicate, 1))
+PYTHON
+for case in capacity capture cross_iteration heap_pointer; do
+    if "$CHECKER_BIN" "$TMP_DIR/scoped_$case.gscore" > "$TMP_DIR/scoped_$case.log" 2>&1; then
+        echo "FAIL [scoped_$case]: tampered scope allocation accepted" >&2
+        exit 1
+    fi
+    if ! grep -q 'invalid scope allocation' "$TMP_DIR/scoped_$case.log"; then
+        cat "$TMP_DIR/scoped_$case.log" >&2
+        exit 1
+    fi
+    echo "PASS [tampered_scoped_${case}_rejected]"
+done
+
+if "$CHECKER_BIN" "$TMP_DIR/scoped_duplicate.gscore" > "$TMP_DIR/scoped_duplicate.log" 2>&1; then
+    echo "FAIL [scoped_duplicate]: duplicate scope labels accepted" >&2
+    exit 1
+fi
+grep -q 'duplicate scope allocation binding' "$TMP_DIR/scoped_duplicate.log"
+echo "PASS [duplicate_scoped_binding_rejected]"
+
+"$GEISHA_BIN" verify --src-root . --fn escapeRank --fn joinEscape --fn scopeSlotLimit --fn fitsScopeSlot \
+    --fn scalarWidth --fn fixedArraySlot --fn scopeBorrowPosition src/core.gsa
+
+cat > "$TMP_DIR/scoped_guard.gsa" <<'EOF'
+use std.option.{Option, Some, None}
+
+def guardedScope(value: Option Int, cutoff: Int): Int = {
+    let outer = arrayNew(4, cutoff);
+    match value {
+        Some(n) if (n > cutoff) -> n,
+        _ -> {
+            let guardedTail = arrayNew(12, cutoff);
+            arrayGet(guardedTail, 11) + arrayGet(outer, 0)
+        },
+    }
+}
+
+def main(): Void = {
+    let ok = guardedScope(Some(7), 5) == 7 && guardedScope(Some(2), 5) == 10
+        && guardedScope(None, 5) == 10;
+    printLn(if (ok) "GUARDED_SCOPE_OK" else "GUARDED_SCOPE_BAD")
+}
+EOF
+"$GEISHA_BIN" --dump-core "$TMP_DIR/scoped_guard.gscore" -o "$TMP_DIR/scoped_guard" "$TMP_DIR/scoped_guard.gsa"
+test "$("$TMP_DIR/scoped_guard")" = GUARDED_SCOPE_OK
+grep -Eq '\(scope-let array \(stack 56\) "(\$co\$[0-9]+\$)?guardedTail"' "$TMP_DIR/scoped_guard.gscore"
+grep -Eq '\(scope-let array \(stack 56\) "__gs_scope\$[0-9]+\$(\$co\$[0-9]+\$)?guardedTail"' "$TMP_DIR/scoped_guard.gscore"
+"$CHECKER_BIN" "$TMP_DIR/scoped_guard.gscore"
+echo "PASS [guarded_match_scoped_continuation]"
+
 # 8. Conformance: INT_MIN / -1 wraps cleanly (no LLVM UB) and div-by-zero traps cleanly
 cat > "$TMP_DIR/div_ov.gsa" << 'EOF'
 use std.str.intToStr

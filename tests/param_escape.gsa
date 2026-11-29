@@ -1,0 +1,88 @@
+use ast.{Type, TyCon, TyComp, TyArr, TyVoid, ScmMono, LitInt, MkVarDecl, emptySpan}
+use core.{Term, TaggedTerm, TmVar, TmLit, TmLet, TmApplyDir, MkTerm, MkFunDef,
+    computeParamEscapeTables, parameterEscapeRank}
+use std.map.{strMapNew, strMapInsert, strMapGet}
+use std.option.{Some, None}
+
+def term(ty: Type, value: Term): TaggedTerm =
+    MkTerm { tspan: emptySpan(), tscm: ScmMono(ty), tnode: value }
+
+def readArrayFirst(name: String, element: Type, withLet: Bool) = {
+    let intTy = TyCon("Int");
+    let arrayTy = TyComp(TyCon("MutArray"), element);
+    let read = MkVarDecl {
+        vname: "arrayGet",
+        vscm: ScmMono(TyArr(TyVoid, [arrayTy, intTy], element)),
+    };
+    let init = term(element, TmApplyDir(read, [term(arrayTy, TmVar("source")), term(intTy, TmLit(LitInt(0)))]));
+    let body = if (withLet) {
+        let temp = MkVarDecl { vname: "temp", vscm: ScmMono(element) };
+        term(element, TmLet(temp, init, term(element, TmVar("temp"))))
+    } else init;
+    MkFunDef {
+        fnName: name,
+        fnSpan: emptySpan(),
+        fnScm: ScmMono(TyArr(TyVoid, [arrayTy], element)),
+        fnParams: [MkVarDecl { vname: "source", vscm: ScmMono(arrayTy) }],
+        fnFvs: [],
+        fnBody: body,
+    }
+}
+
+def forwardRead(element: Type) = {
+    let reader = readArrayFirst("direct", element, false);
+    let arrayTy = TyComp(TyCon("MutArray"), element);
+    let call = MkVarDecl { vname: reader.fnName, vscm: reader.fnScm };
+    MkFunDef {
+        fnName: "forward",
+        fnSpan: reader.fnSpan,
+        fnScm: reader.fnScm,
+        fnParams: reader.fnParams,
+        fnFvs: [],
+        fnBody: term(element, TmApplyDir(call, [term(arrayTy, TmVar("source"))])),
+    }
+}
+
+def allocateFromScalar(name: String, withLet: Bool) = {
+    let intTy = TyCon("Int");
+    let arrayTy = TyComp(TyCon("MutArray"), intTy);
+    let reader = readArrayFirst("scalar", intTy, false);
+    let alloc = MkVarDecl { vname: "arrayNew", vscm: ScmMono(TyArr(TyVoid, [intTy, intTy], arrayTy)) };
+    let len = term(intTy, TmLit(LitInt(1)));
+    let body = if (withLet) {
+        let temp = MkVarDecl { vname: "temp", vscm: ScmMono(intTy) };
+        let call = term(arrayTy, TmApplyDir(alloc, [len, term(intTy, TmVar("temp"))]));
+        term(arrayTy, TmLet(temp, reader.fnBody, call))
+    } else term(arrayTy, TmApplyDir(alloc, [len, reader.fnBody]));
+    MkFunDef {
+        fnName: name,
+        fnSpan: reader.fnSpan,
+        fnScm: ScmMono(TyArr(TyVoid, [arrayTy], arrayTy)),
+        fnParams: reader.fnParams,
+        fnFvs: [],
+        fnBody: body,
+    }
+}
+
+def rankOf(tables, name: String): Int = match strMapGet(tables, name) {
+    Some(table) -> parameterEscapeRank(table, 0),
+    None -> -1,
+}
+
+def main(): Void = {
+    let functions = strMapNew();
+    let boxedTy = TyCon("LargeRecord");
+    let intTy = TyCon("Int");
+    strMapInsert(functions, "direct", readArrayFirst("direct", boxedTy, false));
+    strMapInsert(functions, "bound", readArrayFirst("bound", boxedTy, true));
+    strMapInsert(functions, "scalar", readArrayFirst("scalar", intTy, false));
+    strMapInsert(functions, "forward", forwardRead(boxedTy));
+    strMapInsert(functions, "nested", allocateFromScalar("nested", false));
+    strMapInsert(functions, "nestedBound", allocateFromScalar("nestedBound", true));
+    let tables = computeParamEscapeTables(functions,
+        ["direct", "bound", "scalar", "forward", "nested", "nestedBound"], strMapNew(), strMapNew());
+    let ok = rankOf(tables, "direct") == 1 && rankOf(tables, "bound") == 1
+        && rankOf(tables, "scalar") == 0 && rankOf(tables, "forward") == 1
+        && rankOf(tables, "nested") == 0 && rankOf(tables, "nestedBound") == 0;
+    printLn(if (ok) "PARAM_ESCAPE_OK" else "PARAM_ESCAPE_BAD")
+}
