@@ -4,14 +4,17 @@ use std.option.{Option, Some, None}
 use std.vec.{Vec, vecNew, vecWithCap, vecLen, vecPush, vecGetOr}
 pub use std.hash.{Hash, hash}
 
+data Table k v {
+    tCtrl: MutArray Int,
+    tKeys: MutArray k,
+    tVals: MutArray v,
+}
+
 /// Mutable hash table with open addressing. Copying a map shares its state.
-/// Use the map API to preserve the invariants of the slot arrays and counters.
+/// Use the map API to preserve the invariants of its storage and counts.
 pub data Map k v {
-    ctrl: Cell (MutArray Int),
-    keys: Cell (MutArray k),
-    vals: Cell (MutArray v),
-    len: Cell Int,
-    used: Cell Int,
+    table: Cell (Option (Table k v)),
+    counts: Cell Int64,
 }
 
 /// A map keyed by strings.
@@ -19,6 +22,22 @@ pub type StrMap v = Map String v
 
 /// A map keyed by 32-bit signed integers.
 pub type IntMap v = Map Int v
+
+// Low word: live entries. High word: live entries plus tombstones.
+verified def packCounts(len: Int, used: Int): Int64
+    requires 0 <= len && len <= used && used <= 805306368
+    ensures r -> r >= intToI64(0) && i64ToInt(r) == len && i64ToInt(r >>> 32) == used
+= (intToI64(used) << 32) | intToI64(len)
+
+verified def liveCount(counts: Int64): Int
+    ensures r -> r == i64ToInt(counts)
+= i64ToInt(counts)
+
+verified def usedCount(counts: Int64): Int
+    ensures r -> r == i64ToInt(counts >>> 32)
+    ensures r -> i64ToInt(counts) >= 0
+        ==> ((intToI64(r) << 32) | intToI64(i64ToInt(counts))) == counts
+= i64ToInt(counts >>> 32)
 
 // Ctrl slots: 0 = never occupied, 1 = deleted, 2 and above = cached hash tag.
 verified def hashTag(h: Int): Int
@@ -44,15 +63,23 @@ verified def nextSlot(i: Int, cap: Int): Int
 = (i + 1) & (cap - 1)
 
 verified def loadLimit(cap: Int): Int
-    requires 8 <= cap && cap <= 1073741824 && (cap & (cap - 1)) == 0
+    requires 4 <= cap && cap <= 1073741824 && (cap & (cap - 1)) == 0
     ensures r -> 0 < r && r < cap && r + (cap >>> 2) == cap
 = cap - (cap >>> 2)
 
-def initialCapacity: Int = 8
+// At the used-slot limit, a table at most half full has at least a quarter
+// of its slots occupied by tombstones.
+verified def canCompact(len: Int, cap: Int): Bool
+    requires 4 <= cap && cap <= 1073741824 && (cap & (cap - 1)) == 0
+    requires 0 <= len && len <= cap
+    ensures r -> r ==> len + 1 <= cap - (cap >>> 2)
+= len <= (cap >>> 1)
+
+def initialCapacity(): Int = 4
 
 verified def capacityFor(entries: Int, minimum: Int): Int
     requires 0 < entries && entries <= 805306368
-    requires minimum == 8 || minimum == 16
+    requires minimum == 4 || minimum == 8
     ensures r -> minimum <= r && r <= 1073741824 && (r & (r - 1)) == 0
     ensures r -> entries <= r - (r >>> 2)
     ensures r -> r > minimum ==> entries > (r >>> 1) - (r >>> 3)
@@ -69,55 +96,67 @@ verified def capacityFor(entries: Int, minimum: Int): Int
     cellGet(cap)
 }
 
-def newTable(cap: Int): Map k v = Map {
-    ctrl: cellNew(arrayNewZeroed(cap)),
-    keys: cellNew(arrayNewZeroed(cap)),
-    vals: cellNew(arrayNewZeroed(cap)),
-    len: cellNew(0),
-    used: cellNew(0),
+def newTable(capacity: Int): Table k v = Table {
+    tCtrl: arrayNewZeroed(capacity),
+    tKeys: arrayNewZeroed(capacity),
+    tVals: arrayNewZeroed(capacity),
 }
 
-/// Create an empty map. The first insertion allocates its slots.
-pub verified def mapNew(): Map k v = newTable(0)
+/// Create an empty map. There is no table allocation until the first insertion.
+pub verified def mapNew(): Map k v = Map {
+    table: cellNew(None),
+    counts: cellNew(intToI64(0)),
+}
 
 /// Reserve room for the requested number of live entries before growth.
 /// Non-positive requests make an empty map. Requests above 805306368 entries trap.
+/// The allocation must also fit the target runtime's address space.
 pub def mapWithCapacity(entries: Int): Map k v =
     if (entries <= 0) mapNew()
-    else if (entries <= 805306368) newTable(capacityFor(entries, initialCapacity))
-    else newTable(-1)
+    else {
+        let cap = if (entries <= 805306368) capacityFor(entries, initialCapacity()) else -1;
+        Map { table: cellNew(Some(newTable(cap))), counts: cellNew(intToI64(0)) }
+    }
 
 /// Return the number of live entries.
 pub verified def mapLen(m: Map k v): Int = match m {
-    Map { len: len } -> cellGet(len),
+    Map { counts: counts } -> liveCount(cellGet(counts)),
 }
 
 /// Return whether the map has no live entries.
 pub verified def mapIsEmpty(m: Map k v): Bool = mapLen(m) == 0
 
+def lookupSlot(ctrl: MutArray Int, keys: MutArray k, key: k, tag: Int): Hash k => (MutArray Int, MutArray k, k, Int) -> Int = {
+    let cap = arrayLen(ctrl);
+    let home = homeSlot(tag, cap);
+    let i = cellNew(home);
+    let state = cellNew(arrayGet(ctrl, home));
+    while (cellGet(state) != 0 && !(cellGet(state) == tag && eq(arrayGet(keys, cellGet(i)), key))) {
+        let next = nextSlot(cellGet(i), cap);
+        cellSet(i, next);
+        cellSet(state, arrayGet(ctrl, next))
+    };
+    if (cellGet(state) == 0) -1 else cellGet(i)
+}
+
 // Return the live slot, or the complement of the first reusable slot.
 def findSlot(ctrl: MutArray Int, keys: MutArray k, key: k, tag: Int): Hash k => (MutArray Int, MutArray k, k, Int) -> Int = {
     let cap = arrayLen(ctrl);
-    let i = cellNew(homeSlot(tag, cap));
+    let home = homeSlot(tag, cap);
+    let i = cellNew(home);
     let firstDeleted = cellNew(-1);
-    let result = cellNew(0);
-    let searching = cellNew(true);
-    while (cellGet(searching)) {
+    let state = cellNew(arrayGet(ctrl, home));
+    while (cellGet(state) != 0 && !(cellGet(state) == tag && eq(arrayGet(keys, cellGet(i)), key))) {
         let slot = cellGet(i);
-        let state = arrayGet(ctrl, slot);
-        if (state == 0) {
-            let deleted = cellGet(firstDeleted);
-            cellSet(result, ~(if (deleted < 0) slot else deleted));
-            cellSet(searching, false)
-        } else if (state == tag && eq(arrayGet(keys, slot), key)) {
-            cellSet(result, slot);
-            cellSet(searching, false)
-        } else {
-            if (state == 1 && cellGet(firstDeleted) < 0) cellSet(firstDeleted, slot) else ();
-            cellSet(i, nextSlot(slot, cap))
-        }
+        if (cellGet(state) == 1 && cellGet(firstDeleted) < 0) cellSet(firstDeleted, slot) else ();
+        let next = nextSlot(slot, cap);
+        cellSet(i, next);
+        cellSet(state, arrayGet(ctrl, next))
     };
-    cellGet(result)
+    let slot = cellGet(i);
+    let deleted = cellGet(firstDeleted);
+    if (cellGet(state) != 0) slot
+    else ~(if (deleted < 0) slot else deleted)
 }
 
 def emptySlot(ctrl: MutArray Int, tag: Int): Int = {
@@ -129,135 +168,145 @@ def emptySlot(ctrl: MutArray Int, tag: Int): Int = {
     cellGet(i)
 }
 
-def rehash(m: Map k v, capacity: Int): Void = match m {
-    Map { ctrl: ctrlCell, keys: keysCell, vals: valsCell, len: lenCell, used: usedCell } -> {
-        let oldCtrl = cellGet(ctrlCell);
-        let oldKeys = cellGet(keysCell);
-        let oldVals = cellGet(valsCell);
+def putSlot(ctrl: MutArray Int, keys: MutArray k, vals: MutArray v, slot: Int, tag: Int, key: k, val: v): Void = {
+    arraySet(keys, slot, key);
+    arraySet(vals, slot, val);
+    arraySet(ctrl, slot, tag)
+}
+
+def rehash(old: Table k v, capacity: Int): Table k v = match old {
+    Table { tCtrl: oldCtrl, tKeys: oldKeys, tVals: oldVals } -> {
         let ctrl = arrayNewZeroed(capacity);
         let keys = arrayNewZeroed(capacity);
         let vals = arrayNewZeroed(capacity);
+        let oldCapacity = arrayLen(oldCtrl);
         let i = cellNew(0);
-        while (cellGet(i) < arrayLen(oldCtrl)) {
-            let old = cellGet(i);
-            let tag = arrayGet(oldCtrl, old);
+        while (cellGet(i) < oldCapacity) {
+            let index = cellGet(i);
+            let tag = arrayGet(oldCtrl, index);
             if (isOccupied(tag)) {
                 let slot = emptySlot(ctrl, tag);
-                arraySet(keys, slot, arrayGet(oldKeys, old));
-                arraySet(vals, slot, arrayGet(oldVals, old));
-                arraySet(ctrl, slot, tag)
+                putSlot(ctrl, keys, vals, slot, tag, arrayGet(oldKeys, index), arrayGet(oldVals, index))
             } else ();
-            cellSet(i, old + 1)
+            cellSet(i, index + 1)
         };
-        cellSet(ctrlCell, ctrl);
-        cellSet(keysCell, keys);
-        cellSet(valsCell, vals);
-        cellSet(usedCell, cellGet(lenCell))
+        Table { tCtrl: ctrl, tKeys: keys, tVals: vals }
     },
-}
-
-def findKey(m: Map k v, key: k): Hash k => (Map k v, k) -> Int = match m {
-    Map { ctrl: ctrlCell, keys: keysCell, len: lenCell } ->
-        if (cellGet(lenCell) == 0) -1
-        else findSlot(cellGet(ctrlCell), cellGet(keysCell), key, hashTag(hash(key))),
 }
 
 /// Look up the value for a key.
 pub def mapGet(m: Map k v, key: k): Hash k => (Map k v, k) -> Option v = match m {
-    Map { vals: valsCell } -> {
-        let slot = findKey(m, key);
-        if (slot < 0) None else Some(arrayGet(cellGet(valsCell), slot))
-    },
+    Map { table: table, counts: counts } ->
+        if (liveCount(cellGet(counts)) == 0) None
+        else match cellGet(table) {
+            None -> None,
+            Some(Table { tCtrl: ctrl, tKeys: keys, tVals: vals }) -> {
+                let slot = lookupSlot(ctrl, keys, key, hashTag(hash(key)));
+                if (slot < 0) None else Some(arrayGet(vals, slot))
+            },
+        },
 }
 
 /// Return whether a key is present.
-pub def mapContains(m: Map k v, key: k): Hash k => (Map k v, k) -> Bool =
-    findKey(m, key) >= 0
-
-def insertAt(m: Map k v, slot: Int, tag: Int, key: k, val: v): Void = match m {
-    Map { ctrl: ctrlCell, keys: keysCell, vals: valsCell, len: lenCell, used: usedCell } -> {
-        let ctrl = cellGet(ctrlCell);
-        if (arrayGet(ctrl, slot) == 0) cellSet(usedCell, cellGet(usedCell) + 1) else ();
-        arraySet(cellGet(keysCell), slot, key);
-        arraySet(cellGet(valsCell), slot, val);
-        arraySet(ctrl, slot, tag);
-        cellSet(lenCell, cellGet(lenCell) + 1)
-    },
+pub def mapContains(m: Map k v, key: k): Hash k => (Map k v, k) -> Bool = match m {
+    Map { table: table, counts: counts } ->
+        liveCount(cellGet(counts)) != 0 && match cellGet(table) {
+            None -> false,
+            Some(Table { tCtrl: ctrl, tKeys: keys }) -> lookupSlot(ctrl, keys, key, hashTag(hash(key))) >= 0,
+        },
 }
 
 /// Insert a key and value, replacing the value if the key is present.
 pub def mapInsert(m: Map k v, key: k, val: v): Hash k => (Map k v, k, v) -> Void = match m {
-    Map { ctrl: ctrlCell, keys: keysCell, vals: valsCell, len: lenCell, used: usedCell } -> {
+    Map { table: table, counts: counts } -> {
         let tag = hashTag(hash(key));
-        let ctrl = cellGet(ctrlCell);
-        let cap = arrayLen(ctrl);
-        if (cap == 0) {
-            rehash(m, initialCapacity);
-            insertAt(m, homeSlot(tag, initialCapacity), tag, key, val)
-        } else {
-            let slot = findSlot(ctrl, cellGet(keysCell), key, tag);
-            if (slot >= 0) {
-                arraySet(cellGet(valsCell), slot, val)
-            } else if (arrayGet(ctrl, ~slot) != 0 || cellGet(usedCell) < loadLimit(cap)) {
-                insertAt(m, ~slot, tag, key, val)
-            } else {
-                // Keep the capacity when tombstones account for roughly a quarter of the limit.
-                // Otherwise grow to preserve amortized insertion cost.
-                let limit = loadLimit(cap);
-                let capacity = if (cellGet(lenCell) <= limit - (limit >>> 2)) cap
-                    else if (cap < 1073741824) cap * 2
-                    else if (cellGet(lenCell) < limit) cap
-                    else -1;
-                rehash(m, capacity);
-                insertAt(m, emptySlot(cellGet(ctrlCell), tag), tag, key, val)
-            }
+        match cellGet(table) {
+            None -> {
+                let capacity = initialCapacity();
+                let t = newTable(capacity);
+                putSlot(t.tCtrl, t.tKeys, t.tVals, homeSlot(tag, capacity), tag, key, val);
+                cellSet(table, Some(t));
+                cellSet(counts, packCounts(1, 1))
+            },
+            Some(t) -> match t {
+                Table { tCtrl: ctrl, tKeys: keys, tVals: vals } -> {
+                    let slot = findSlot(ctrl, keys, key, tag);
+                    if (slot >= 0) {
+                        arraySet(vals, slot, val)
+                    } else {
+                        let cap = arrayLen(ctrl);
+                        let oldCounts = cellGet(counts);
+                        let len = liveCount(oldCounts);
+                        let used = usedCount(oldCounts);
+                        let limit = loadLimit(cap);
+                        let fresh = arrayGet(ctrl, ~slot) == 0;
+                        if (!fresh || used < limit) {
+                            putSlot(ctrl, keys, vals, ~slot, tag, key, val);
+                            cellSet(counts, packCounts(len + 1, if (fresh) used + 1 else used))
+                        } else {
+                            let capacity = if (canCompact(len, cap)) cap
+                                else if (cap < 1073741824) cap * 2
+                                else if (len < limit) cap
+                                else -1;
+                            let grown = rehash(t, capacity);
+                            let dest = emptySlot(grown.tCtrl, tag);
+                            putSlot(grown.tCtrl, grown.tKeys, grown.tVals, dest, tag, key, val);
+                            cellSet(table, Some(grown));
+                            cellSet(counts, packCounts(len + 1, len + 1))
+                        }
+                    }
+                },
+            },
         }
     },
 }
 
 /// Remove a key, release its key and value, and return whether it was present.
 pub def mapRemove(m: Map k v, key: k): Hash k => (Map k v, k) -> Bool = match m {
-    Map { ctrl: ctrlCell, keys: keysCell, vals: valsCell, len: lenCell } -> {
-        let slot = findKey(m, key);
-        if (slot < 0) false
-        else {
-            arraySet(cellGet(ctrlCell), slot, 1);
-            arrayClearSlot(cellGet(keysCell), slot);
-            arrayClearSlot(cellGet(valsCell), slot);
-            cellSet(lenCell, cellGet(lenCell) - 1);
-            true
+    Map { table: table, counts: counts } -> {
+        let oldCounts = cellGet(counts);
+        let len = liveCount(oldCounts);
+        if (len == 0) false
+        else match cellGet(table) {
+            None -> false,
+            Some(Table { tCtrl: ctrl, tKeys: keys, tVals: vals }) -> {
+                let slot = lookupSlot(ctrl, keys, key, hashTag(hash(key)));
+                if (slot < 0) false
+                else {
+                    arraySet(ctrl, slot, 1);
+                    arrayClearSlot(keys, slot);
+                    arrayClearSlot(vals, slot);
+                    cellSet(counts, packCounts(len - 1, usedCount(oldCounts)));
+                    true
+                }
+            },
         }
     },
 }
 
 /// Remove all entries and release the slot arrays.
 pub def mapClear(m: Map k v): Void = match m {
-    Map { ctrl: ctrlCell, keys: keysCell, vals: valsCell, len: lenCell, used: usedCell } -> {
-        if (arrayLen(cellGet(ctrlCell)) == 0) ()
-        else {
-            cellSet(ctrlCell, arrayNewZeroed(0));
-            cellSet(keysCell, arrayNewZeroed(0));
-            cellSet(valsCell, arrayNewZeroed(0));
-            cellSet(lenCell, 0);
-            cellSet(usedCell, 0)
-        }
+    Map { table: table, counts: counts } -> {
+        cellSet(table, None);
+        cellSet(counts, intToI64(0))
     },
 }
 
 def mapProject(m: Map k v, project: (MutArray k, MutArray v, Int) -> a): Vec a = match m {
-    Map { ctrl: ctrlCell, keys: keysCell, vals: valsCell, len: lenCell } -> {
-        let count = cellGet(lenCell);
-        let out = vecWithCap(count);
-        if (count > 0) {
-            let ctrl = cellGet(ctrlCell);
-            let keys = cellGet(keysCell);
-            let vals = cellGet(valsCell);
-            let i = cellNew(0);
-            while (cellGet(i) < arrayLen(ctrl)) {
-                let slot = cellGet(i);
-                if (isOccupied(arrayGet(ctrl, slot))) vecPush(out, project(keys, vals, slot)) else ();
-                cellSet(i, slot + 1)
-            }
+    Map { table: table, counts: counts } -> {
+        let len = liveCount(cellGet(counts));
+        let out = vecWithCap(len);
+        if (len > 0) match cellGet(table) {
+            None -> (),
+            Some(Table { tCtrl: ctrl, tKeys: keys, tVals: vals }) -> {
+                let capacity = arrayLen(ctrl);
+                let i = cellNew(0);
+                while (cellGet(i) < capacity) {
+                    let slot = cellGet(i);
+                    if (isOccupied(arrayGet(ctrl, slot))) vecPush(out, project(keys, vals, slot)) else ();
+                    cellSet(i, slot + 1)
+                }
+            },
         } else ();
         out
     },

@@ -1113,6 +1113,7 @@ fi
 "$GEISHA_BIN" verify --fn nonNegativeHash --dump-core "$TMP_DIR/hash_kernel.gscore" stdlib/std/hash.gsa
 "$CHECKER_BIN" --verify-vcg "$TMP_DIR/hash_kernel.gscore"
 "$GEISHA_BIN" verify --fn hashTag --fn isOccupied --fn homeSlot --fn nextSlot --fn loadLimit --fn capacityFor \
+    --fn packCounts --fn liveCount --fn usedCount --fn canCompact \
     --dump-core "$TMP_DIR/map_kernels.gscore" stdlib/std/map.gsa
 "$CHECKER_BIN" --verify-vcg "$TMP_DIR/map_kernels.gscore"
 echo "PASS [map_hash_numeric_kernel_contracts]"
