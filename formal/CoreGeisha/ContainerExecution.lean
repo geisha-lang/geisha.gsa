@@ -277,6 +277,8 @@ def RealizesLiveAliases (env : OwnershipVariables) (live : LiveAliases) (generat
 structure OwnershipValues (σ : Type) where
   eval : σ → List (Ident × Expr) → Expr → Expr → σ → Prop
   contents : σ → Expr → Array Expr → Prop
+  /-- Write a byte slice to ordinary storage. Invalid addresses or ranges fail. -/
+  writeBytes : σ → Expr → Nat → Array Expr → Option σ
 
 /-- Resolve the managed action from the evaluated operands. A byte copy
     samples its other source object after argument evaluation. -/
@@ -308,6 +310,7 @@ inductive OwnershipAction where
   | pending (generation : Nat) (name : Ident) (primitive : ContainerPrimitive)
   | replace (generation : Nat) (name : Ident)
   | unstage (name : Ident)
+  | hostTrap
   deriving Repr
 
 abbrev StagedBuffers := List (Ident × Array Expr)
@@ -354,6 +357,11 @@ private def activeAt (keepHistory : Bool) (memory : OwnershipMemory) (generation
   current.orElse fun _ =>
     if keepHistory then memory.retired.find? (fun block => block.generation == generation) else none
 
+private def pendingAt (memory : OwnershipMemory) (generation : Nat) (name : Ident) :
+    Option (Array Expr) :=
+  if memory.current.any (fun block => block.generation == generation) then memory.staged.lookup name
+  else none
+
 private def interpretOwnership (keepHistory : Bool) (memory : OwnershipMemory) :
     OwnershipAction → Except (Sum ScopedFault Trap) OwnershipMemory
   | .access generation primitive => do
@@ -365,15 +373,12 @@ private def interpretOwnership (keepHistory : Bool) (memory : OwnershipMemory) :
   | .stage name payload =>
     .ok { memory with staged := (name, payload) :: memory.staged }
   | .pending generation name primitive => do
-    if !(memory.current.any (fun block => block.generation == generation)) then
-      .error (.inl .dangling)
-    else
-      let some payload := memory.staged.lookup name | .error (.inl .dangling)
-      let some (observation, updated) := containerPrimitiveStep primitive payload |
-        .error (.inr .hostTrap)
-      return { memory with
-        staged := updateStaged name updated memory.staged
-        observed := observation :: memory.observed }
+    let some payload := pendingAt memory generation name | .error (.inl .dangling)
+    let some (observation, updated) := containerPrimitiveStep primitive payload |
+      .error (.inr .hostTrap)
+    return { memory with
+      staged := updateStaged name updated memory.staged
+      observed := observation :: memory.observed }
   | .replace generation name => do
     let some current := memory.current | .error (.inl .dangling)
     if current.generation != generation then .error (.inl .dangling)
@@ -389,6 +394,8 @@ private def interpretOwnership (keepHistory : Bool) (memory : OwnershipMemory) :
     | (key, _) :: rest =>
       if key == name then .ok { memory with staged := rest } else .error (.inl .dangling)
     | [] => .error (.inl .dangling)
+
+  | .hostTrap => .error (.inr .hostTrap)
 
 private def exitOwnership (keepHistory close : Bool) (memory : OwnershipMemory) :
     Except (Sum ScopedFault Trap) OwnershipMemory :=
@@ -424,6 +431,63 @@ private def applyManaged (state : OwnershipState σ) (actions : List OwnershipAc
       owned.observed.headD (.lit .unit)
     else .lit .unit
     (value, { state with owned })
+
+private def managedOperandPayload (memory : OwnershipMemory) (env : OwnershipVariables)
+    (generation : Nat) : Option Ident → Option (Array Expr)
+  | none => (activeAt true memory generation).map ActiveBuffer.payload
+  | some name => do
+    let (stored, fresh) ← env.aliases.lookup name
+    if fresh then pendingAt memory stored name
+    else (activeAt true memory stored).map ActiveBuffer.payload
+
+/-- Both operands of a managed-to-managed copy resolve against the same
+    pre-write snapshot. Ordinary sources still use the host store. -/
+private def copyResolver (values : OwnershipValues σ) (state : OwnershipState σ)
+    (env : OwnershipVariables) (generation : Nat) (operands : List (Option Ident × Nat)) :
+    OwnershipValues σ :=
+  match operands.find? (fun operand => operand.2 == 2) with
+  | none => values
+  | some (source, _) =>
+    { values with contents := fun _ _ payload =>
+        managedOperandPayload state.owned env generation source = some payload }
+
+private structure PrimitiveCompletion (σ : Type) where
+  value : Expr
+  state : OwnershipState σ
+  writebackFailed : Bool := false
+
+private def PrimitiveCompletion.faultActions (result : PrimitiveCompletion σ) : List OwnershipAction :=
+  if result.writebackFailed then [.hostTrap] else []
+
+private def writeCopyDestination (values : OwnershipValues σ) (store : σ) (actual : List Expr)
+    (source : Option (Array Expr)) (offset count : Int) : Option σ := do
+  let [destination, destOffset, _, _, _] := actual | none
+  let start ← wordIndex destOffset
+  let payload ← source
+  if 0 ≤ start ∧ rangeFits offset count payload.size then
+    let slice := payload.extract offset.toNat (offset.toNat + count.toNat)
+    values.writeBytes store destination start.toNat slice
+  else none
+
+/-- A lone managed range read is the source leg of a copy whose
+    destination is ordinary storage. Apply that write to the same
+    evaluated operands, after a successful managed range check. -/
+private def completePrimitive (values : OwnershipValues σ) (before : OwnershipState σ)
+    (actual : List Expr) (actions : List OwnershipAction) : PrimitiveCompletion σ :=
+  let (value, after) := applyManaged before actions true
+  let writeback := fun (source : Option (Array Expr)) (offset count : Int) =>
+    match value with
+    | .trap _ => ⟨value, after, false⟩
+    | _ =>
+      match writeCopyDestination values after.ordinary actual source offset count with
+      | some store => ⟨value, { after with ordinary := store }, false⟩
+      | none => ⟨.trap .hostTrap, before, true⟩
+  match actions with
+  | [.access generation (.readRange offset count)] =>
+    writeback ((activeAt true before.owned generation).map ActiveBuffer.payload) offset count
+  | [.pending generation name (.readRange offset count)] =>
+    writeback (pendingAt before.owned generation name) offset count
+  | _ => ⟨value, after, false⟩
 
 /-- Resolve ownership operations only after the argument values are
     available. An operand's epoch identifies its current or staged slot. -/
@@ -497,10 +561,12 @@ inductive ExecuteOwnership (values : OwnershipValues σ) (callees : OwnershipCal
   | primitive :
       ExecuteOwnership values callees env args start middle n m (.tuple actual) argumentActions →
       IsValue (.tuple actual) →
-      ResolveOwnershipOperands values middle.ordinary env callee actual m operands actions →
+      ResolveOwnershipOperands (copyResolver values middle env m operands)
+        middle.ordinary env callee actual m operands actions →
       ExecuteOwnership values callees env (.primitive callee operands args) start
-        (applyManaged middle actions true).2 n m (applyManaged middle actions true).1
-        (argumentActions ++ actions)
+        (completePrimitive values middle actual actions).state n m
+        (completePrimitive values middle actual actions).value
+        (argumentActions ++ actions ++ (completePrimitive values middle actual actions).faultActions)
   | replace :
       env.aliases.lookup name = some (old, true) →
       ExecuteOwnership values callees env (.replace name) state
@@ -568,6 +634,7 @@ private inductive LiveActions : List Ident → Nat → List OwnershipAction → 
       LiveActions stages n (.replace n name :: actions) final m
   | unstage : LiveActions stages n actions final m →
       LiveActions (name :: stages) n (.unstage name :: actions) final m
+  | hostTrap : LiveActions stages n actions final m → LiveActions stages n (.hostTrap :: actions) final m
 
 private theorem LiveActions.append {before middle after : List Ident} {n m k : Nat}
     {a b : List OwnershipAction}
@@ -580,6 +647,14 @@ private theorem LiveActions.append {before middle after : List Ident} {n m k : N
   | pending present _ ih => exact .pending present (ih rest)
   | replace present _ ih => exact .replace present (ih rest)
   | unstage _ ih => exact .unstage (ih rest)
+  | hostTrap _ ih => exact .hostTrap (ih rest)
+
+private theorem faultActions_live (result : PrimitiveCompletion σ) (stages : List Ident) (n : Nat) :
+    LiveActions stages n result.faultActions stages n := by
+  unfold PrimitiveCompletion.faultActions
+  cases result.writebackFailed
+  · exact .empty
+  · exact .hostTrap .empty
 
 private theorem realizes_bind {env live n} (ok : RealizesLiveAliases env live n)
     (name : Ident) (value : Expr) (kind : Option Bool) :
@@ -843,7 +918,7 @@ private theorem executeOwnership_live {σ : Type} {values : OwnershipValues σ}
       (stages_bind present name true) hb
     exact ⟨first.append (.stage (body.append (.unstage .empty))),
       fun h => (same (bothTrue h).1).trans (sameBody (bothTrue h).2)⟩
-  | @primitive _ args _ _ _ _ _ _ _ operands _ _ _ resolved ih =>
+  | @primitive _ args _ _ _ _ _ _ operands _ _ _ _ resolved ih =>
     cases argCheck : checkOwnershipFlow live args with
     | none => simp [checkOwnershipFlow, argCheck] at checked
     | some a =>
@@ -852,7 +927,8 @@ private theorem executeOwnership_live {σ : Type} {values : OwnershipValues σ}
       · by_cases h : operands.all (operandLive live) = true
         · obtain ⟨first, same⟩ := ih initial staged argCheck
           have next := advanceAliases initial staged same
-          exact ⟨first.append (resolveOperands_live resolved next.1 staged h), fun _ => same rfl⟩
+          exact ⟨(first.append (resolveOperands_live resolved next.1 staged h)).append
+            (faultActions_live _ _ _), fun _ => same rfl⟩
         · simp [checkOwnershipFlow, argCheck, h] at checked
   | @replace old _ name _ n found =>
     by_cases h : live.lookup name == some true
@@ -967,13 +1043,13 @@ private theorem liveActions_simulate {before after generation finish actions}
     obtain ⟨payload, payloadAt⟩ := lookupStaged (domain.symm ▸ member)
     cases result : containerPrimitiveStep primitive payload with
     | none =>
-      simp [ownershipAgreement, runOwnership, interpretOwnership, payloadAt, result,
+      simp [ownershipAgreement, runOwnership, interpretOwnership, pendingAt, payloadAt, result,
         Bind.bind, Except.bind, Except.map]
     | some outcome =>
       rcases outcome with ⟨value, updated⟩
       have named : (updateStaged name updated staged).map Prod.fst = stages :=
         (updateStaged_names name updated staged).trans domain
-      simpa [ownershipAgreement, runOwnership, interpretOwnership, payloadAt, result,
+      simpa [ownershipAgreement, runOwnership, interpretOwnership, pendingAt, payloadAt, result,
         Bind.bind, Except.bind, Pure.pure, Except.pure]
         using ih initial history (value :: seen) (updateStaged name updated staged) named
   | @replace _ name generation _ _ _ member _ ih =>
@@ -989,6 +1065,9 @@ private theorem liveActions_simulate {before after generation finish actions}
       obtain ⟨rfl, named⟩ := domain
       simpa [ownershipAgreement, runOwnership, interpretOwnership, Bind.bind, Except.bind]
         using ih initial history seen rest named
+
+  | hostTrap _ _ =>
+    simp [ownershipAgreement, runOwnership, interpretOwnership, Bind.bind, Except.bind, Except.map]
 
 /-- Every execution of a checked flow agrees with retaining old buffers
     in the source heap, starting from the execution's own memory. Live

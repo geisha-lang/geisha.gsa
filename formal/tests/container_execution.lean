@@ -17,6 +17,7 @@ private def coreValues : OwnershipValues Store where
     runSteps (fun _ => none) (fun _ => none) 64 (substMany bindings term) before =
       .ok (value, after)
   contents _ value payload := value = .loc 8 ∧ payload = #[i 7]
+  writeBytes _ _ _ _ := none
 
 private theorem substManyLiteral (bindings : List (Ident × Expr)) (literal : Lit) :
     substMany bindings (.lit literal) = .lit literal := by
@@ -44,12 +45,12 @@ private def state (ordinary : Store) (generation : Nat) (payload : Array Expr)
 
 private def atoms (exprs : List Expr) := OwnershipFlow.args (exprs.map .atom)
 
-private theorem argsOfAtoms {env before gen sources actual}
+private theorem argsOfAtoms {values : OwnershipValues Store} {env before gen sources actual}
     (lengths : sources.length = actual.length)
     (evaluated : ∀ pair ∈ sources.zip actual,
-      coreValues.eval before.ordinary env.values pair.1 pair.2 before.ordinary)
-    (values : ∀ expr ∈ actual, IsValue expr) :
-    ExecuteOwnership coreValues noCalls env (atoms sources) before before gen gen (.tuple actual) [] := by
+      values.eval before.ordinary env.values pair.1 pair.2 before.ordinary)
+    (valid : ∀ expr ∈ actual, IsValue expr) :
+    ExecuteOwnership values noCalls env (atoms sources) before before gen gen (.tuple actual) [] := by
   induction sources generalizing actual with
   | nil =>
     cases actual with
@@ -61,9 +62,9 @@ private theorem argsOfAtoms {env before gen sources actual}
     | cons value actual =>
       apply ExecuteOwnership.argsCons (a := []) (b := []) (middle := before)
       · exact .atom (evaluated (source, value) (by simp))
-      · exact values value (by simp)
+      · exact valid value (by simp)
       · exact ih (by simpa using lengths)
-          (fun pair mem => evaluated pair (by simp [mem])) (fun e mem => values e (by simp [mem]))
+          (fun pair mem => evaluated pair (by simp [mem])) (fun e mem => valid e (by simp [mem]))
 
 private def lengthFlow := OwnershipFlow.primitive lengthName [(some "snapshot", 0)]
   (atoms [.var "snapshot"])
@@ -115,15 +116,15 @@ private def stagedActions : List OwnershipAction :=
 
 #guard (checkOwnershipFlow [] replaceAfterWrite).isSome
 
-private theorem setPrimitive {st callee target}
+private theorem setPrimitive {values : OwnershipValues Store} {st callee target}
     (builtin : scopeBuiltin callee = some "arraySet") :
-    primitiveResolved coreValues st callee 0 [target, i 0, i 99] (.store 0 (i 99)) := by
+    primitiveResolved values st callee 0 [target, i 0, i 99] (.store 0 (i 99)) := by
   simp [primitiveResolved, containerPrimitive, builtin]
   rfl
 
-private theorem getPrimitive {st callee target index}
+private theorem getPrimitive {values : OwnershipValues Store} {st callee target index}
     (builtin : scopeBuiltin callee = some "arrayGet") :
-    primitiveResolved coreValues st callee 0 [target, i index] (.load index.toInt) := by
+    primitiveResolved values st callee 0 [target, i index] (.load index.toInt) := by
   simp [primitiveResolved, containerPrimitive, builtin]
   rfl
 
@@ -443,3 +444,215 @@ example : ExecuteOwnership coreValues noCalls vars (projected (.let_ "u" negativ
   refine .trapFirst (first := .primitive readName [(some "snapshot", 0)]
     (atoms [.var "snapshot", i (-1)])) ?_ negativeRun
   cbv
+
+private def copyName := "$gs$scope$ptrCopyBytes"
+private def byteAtName := "$gs$scope$ptrByteAt"
+private theorem copyBuiltin : scopeBuiltin copyName = some "ptrCopyBytes" := by native_decide
+private theorem byteAtBuiltin : scopeBuiltin byteAtName = some "ptrByteAt" := by native_decide
+
+-- Each pointer addresses one byte in this concrete Core reference store.
+-- The two valid copy fixtures have zero offsets and length one.
+private def copyFunctions : FunEnv := fun name =>
+  if name == copyName then
+    some ⟨copyName, [("dst", .cell .int), ("dstOff", .int), ("src", .cell .int),
+      ("srcOff", .int), ("size", .int)], .void, .cellSet (.var "dst") (.cellGet (.var "src"))⟩
+  else if name == byteAtName then
+    some ⟨byteAtName, [("ptr", .cell .int), ("offset", .int)], .int, .cellGet (.var "ptr")⟩
+  else none
+
+private def copyValues : OwnershipValues Store where
+  eval before env term value after :=
+    runSteps (fun _ => none) copyFunctions 64 (substMany env term) before = .ok (value, after)
+  contents store address payload :=
+    ∃ loc byte, address = .loc loc ∧ store[loc]? = some byte ∧ payload = #[byte]
+  writeBytes store address offset bytes :=
+    match address, offset, bytes.toList with
+    | .loc loc, 0, [byte] => if loc < store.length then some (store.set loc byte) else none
+    | _, _, _ => none
+
+private def copyBindings : List (Ident × Expr) := [("dst", .loc 0), ("src", .loc 1)]
+private def managedSource : OwnershipVariables := ⟨copyBindings, [("src", (0, false))]⟩
+private def managedBoth : OwnershipVariables :=
+  ⟨copyBindings, [("dst", (0, true)), ("src", (0, false))]⟩
+
+private def copyArgs (dstOff srcOff : Int32) :=
+  [Expr.var "dst", i dstOff, .var "src", i srcOff, i 1]
+private def copyActual (dstOff srcOff : Int32) :=
+  [Expr.loc 0, i dstOff, .loc 1, i srcOff, i 1]
+private def copyProgram := Expr.block
+  [.applyDir copyName (copyArgs 0 0), .applyDir byteAtName [.var "dst", i 0]]
+private def copyLayout (aliases : List BoundBuffer) : OwnershipContext :=
+  ⟨[⟨"p", "Packet", 0, some (0, .bytes)⟩], [], [], aliases⟩
+private def copyProjected (aliases : List BoundBuffer) : OwnershipFlow :=
+  ((checkOwnedExpr 128 ⟨[], [], [], some "p"⟩ (copyLayout aliases) 0 false copyProgram).getD
+    { epoch := 0 }).effects
+
+private def copyFromManaged (dstOff srcOff : Int32) := OwnershipFlow.primitive copyName [(some "src", 2)]
+  (atoms (copyArgs dstOff srcOff))
+private def copyBetweenManaged := OwnershipFlow.primitive copyName [(some "dst", 0), (some "src", 2)]
+  (atoms (copyArgs 0 0))
+private def ordinaryByteRead := OwnershipFlow.ordinary (.applyDir byteAtName) (atoms [.var "dst", i 0])
+private def stagedByteRead := OwnershipFlow.primitive byteAtName [(some "dst", 0)] (atoms [.var "dst", i 0])
+
+set_option maxRecDepth 4096 in
+private theorem copyToOrdinaryProjection : copyProjected [⟨"src", 0, false⟩] =
+    .seq (copyFromManaged 0 0) ordinaryByteRead := by cbv
+
+set_option maxRecDepth 4096 in
+private theorem copyToStagedProjection : copyProjected [⟨"src", 0, false⟩, ⟨"dst", 0, true⟩] =
+    .seq copyBetweenManaged stagedByteRead := by cbv
+
+example : Steps (fun _ => none) copyFunctions (substMany copyBindings copyProgram) [i 7, i 99]
+    (i 99) [i 99, i 99] :=
+  (runSteps_sound (fuel := 64) (by cbv)).2
+
+private theorem copyArgValues (dstOff srcOff : Int32) :
+    IsValue (.tuple (copyActual dstOff srcOff)) := by
+  apply IsValue.tuple
+  intro v h
+  simp [copyActual] at h
+  rcases h with rfl | rfl | rfl | rfl | rfl <;> constructor
+
+private theorem executeCopyArgs (env : OwnershipVariables) (bindings : env.values = copyBindings)
+    (before : OwnershipState Store) (dstOff srcOff : Int32) :
+    ExecuteOwnership copyValues noCalls env (atoms (copyArgs dstOff srcOff))
+      before before 0 0 (.tuple (copyActual dstOff srcOff)) [] := by
+  apply argsOfAtoms
+  · rfl
+  · intro p h
+    simp [copyArgs, copyActual] at h
+    rcases h with rfl | rfl | rfl | rfl | rfl <;> rw [bindings] <;> cbv
+  · intro v h
+    exact (by
+      cases copyArgValues dstOff srcOff with
+      | tuple valid => exact valid v h)
+
+/-- Resolve the source-leg range directly from the evaluated signed arguments. -/
+private theorem copySourceLeg {values : OwnershipValues Store} {store : Store} (dstOff srcOff : Int32) :
+    primitiveResolved values store copyName 2 (copyActual dstOff srcOff) (.readRange srcOff.toInt 1) := by
+  simp [primitiveResolved, containerPrimitive, copyBuiltin, copyActual]
+  rfl
+
+private theorem executeCopyToOrdinary :
+    ExecuteOwnership copyValues noCalls managedSource (copyFromManaged 0 0)
+      (state [i 7, i 17] 0 #[i 99]) (state [i 99, i 17] 0 #[i 99] [unitValue])
+      0 0 unitValue [.access 0 (.readRange 0 1)] := by
+  exact .primitive (executeCopyArgs managedSource rfl _ 0 0) (copyArgValues 0 0)
+    (.alias (name := "src") (old := 0) rfl (copySourceLeg 0 0) .nil)
+
+-- The ordinary store deliberately has a stale value at src. The copy
+-- reads the managed payload and the following ordinary read sees its write.
+example : ExecuteOwnership copyValues noCalls managedSource (copyProjected [⟨"src", 0, false⟩])
+    (state [i 7, i 17] 0 #[i 99]) (state [i 99, i 17] 0 #[i 99] [unitValue])
+    0 0 (i 99) [.access 0 (.readRange 0 1)] := by
+  rw [copyToOrdinaryProjection]
+  apply ExecuteOwnership.seq (a := [.access 0 (.readRange 0 1)]) (b := [])
+    executeCopyToOrdinary (.lit .unit)
+  have operands : ExecuteOwnership copyValues noCalls managedSource (atoms [.var "dst", i 0])
+      (state [i 99, i 17] 0 #[i 99] [unitValue]) (state [i 99, i 17] 0 #[i 99] [unitValue])
+      0 0 (.tuple [.loc 0, i 0]) [] := by
+    apply argsOfAtoms
+    · rfl
+    · intro p h
+      simp at h
+      rcases h with rfl | rfl <;> cbv
+    · intro v h
+      simp at h
+      rcases h with rfl | rfl <;> constructor
+  refine .ordinary operands (.tuple ?_) rfl ?_
+  · intro v h
+    simp at h
+    rcases h with rfl | rfl <;> constructor
+  · cbv
+
+private def copyBefore := state [i 7, i 17] 0 #[i 99] [] [("dst", #[i 7])]
+private def copyAfter := state [i 7, i 17] 0 #[i 99] [unitValue, unitValue] [("dst", #[i 99])]
+private def copyBetweenActions : List OwnershipAction :=
+  [.pending 0 "dst" (.copyRange 0 0 1 #[i 99]), .access 0 (.readRange 0 1)]
+
+private theorem executeCopyToStaged :
+    ExecuteOwnership copyValues noCalls managedBoth copyBetweenManaged copyBefore copyAfter
+      0 0 unitValue copyBetweenActions := by
+  apply ExecuteOwnership.primitive (middle := copyBefore) (actual := copyActual 0 0)
+    (argumentActions := []) (actions := copyBetweenActions)
+  · exact executeCopyArgs managedBoth rfl copyBefore 0 0
+  · exact copyArgValues 0 0
+  · apply ResolveOwnershipOperands.staged (name := "dst") (old := 0) rfl
+    · simp only [primitiveResolved, copyBuiltin, copyActual]
+      refine ⟨#[i 99], ?_, ?_⟩
+      · cbv
+      · simp [containerPrimitive, copyBuiltin]
+        rfl
+    · exact .alias (name := "src") (old := 0) rfl (copySourceLeg 0 0) .nil
+
+example : ExecuteOwnership copyValues noCalls managedBoth
+    (copyProjected [⟨"src", 0, false⟩, ⟨"dst", 0, true⟩]) copyBefore
+    (state [i 7, i 17] 0 #[i 99] [i 99, unitValue, unitValue] [("dst", #[i 99])])
+    0 0 (i 99) (copyBetweenActions ++ [.pending 0 "dst" (.load 0)]) := by
+  rw [copyToStagedProjection]
+  apply ExecuteOwnership.seq (a := copyBetweenActions) (b := [.pending 0 "dst" (.load 0)])
+    executeCopyToStaged (.lit .unit)
+  apply ExecuteOwnership.primitive (middle := copyAfter) (actual := [.loc 0, i 0])
+    (argumentActions := []) (actions := [.pending 0 "dst" (.load 0)])
+  · apply argsOfAtoms
+    · rfl
+    · intro p h
+      simp at h
+      rcases h with rfl | rfl <;> cbv
+    · intro v h
+      simp at h
+      rcases h with rfl | rfl <;> constructor
+  · apply IsValue.tuple
+    intro v h
+    simp at h
+    rcases h with rfl | rfl <;> constructor
+  · apply ResolveOwnershipOperands.staged (name := "dst") (old := 0) rfl _ .nil
+    simp [primitiveResolved, containerPrimitive, byteAtBuiltin]
+    rfl
+
+private def copyBoundsState := state [i 7, i 17] 0 #[i 99]
+
+-- The source range is checked before the ordinary write. Destination
+-- failure is also recorded in the action list, so replay sees the trap.
+example : ExecuteOwnership copyValues noCalls managedSource (copyFromManaged 0 1)
+    copyBoundsState copyBoundsState 0 0 (.trap .hostTrap) [.access 0 (.readRange 1 1)] := by
+  exact .primitive (executeCopyArgs managedSource rfl _ 0 1) (copyArgValues 0 1)
+    (.alias (name := "src") (old := 0) rfl (copySourceLeg 0 1) .nil)
+
+example : ExecuteOwnership copyValues noCalls managedSource (copyFromManaged 1 0)
+    copyBoundsState copyBoundsState 0 0 (.trap .hostTrap) [.access 0 (.readRange 0 1), .hostTrap] := by
+  exact .primitive (executeCopyArgs managedSource rfl _ 1 0) (copyArgValues 1 0)
+    (.alias (name := "src") (old := 0) rfl (copySourceLeg 1 0) .nil)
+
+example (heap : Bool) :
+    runOwnership heap false copyBoundsState.owned [.access 0 (.readRange 1 1)] =
+      .error (.inr .hostTrap) ∧
+    runOwnership heap false copyBoundsState.owned [.access 0 (.readRange 0 1), .hostTrap] =
+      .error (.inr .hostTrap) := by cases heap <;> exact ⟨rfl, rfl⟩
+
+example (heap : Bool) :
+    (runOwnership heap false copyBefore.owned
+      (copyBetweenActions ++ [.pending 0 "dst" (.load 0)])).map (fun memory => memory.observed) =
+    .ok [i 99, unitValue, unitValue] := by cases heap <;> rfl
+
+private def ordinarySource : OwnershipVariables := ⟨copyBindings, [("dst", (0, true))]⟩
+
+-- Without a managed source operand, a managed destination still reads
+-- the ordinary store and leaves that store untouched.
+example : ExecuteOwnership copyValues noCalls ordinarySource
+    (.primitive copyName [(some "dst", 0)] (atoms (copyArgs 0 0)))
+    copyBefore (state [i 7, i 17] 0 #[i 99] [unitValue] [("dst", #[i 17])])
+    0 0 unitValue [.pending 0 "dst" (.copyRange 0 0 1 #[i 17])] := by
+  apply ExecuteOwnership.primitive (middle := copyBefore) (actual := copyActual 0 0)
+    (argumentActions := []) (actions := [.pending 0 "dst" (.copyRange 0 0 1 #[i 17])])
+  · exact executeCopyArgs ordinarySource rfl copyBefore 0 0
+  · exact copyArgValues 0 0
+  · apply ResolveOwnershipOperands.staged (name := "dst") (old := 0) rfl _ .nil
+    simp only [primitiveResolved, copyBuiltin, copyActual]
+    refine ⟨#[i 17], ⟨1, i 17, rfl, rfl, rfl⟩, ?_⟩
+    simp [containerPrimitive, copyBuiltin]
+    rfl
+
+set_option maxRecDepth 4096 in
+example : copyProjected [] = .seq (.ordinary (.applyDir copyName) (atoms (copyArgs 0 0)))
+    ordinaryByteRead := by cbv
