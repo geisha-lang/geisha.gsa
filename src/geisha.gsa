@@ -964,12 +964,17 @@ def compileLoadedDefsToIr(
         rawDefs, dumpCoreOpt, isWasm, if (isWasm) "wasm32" else currentHostArch(), exports, noMain, bootSymOpt
     )
 
+def mergeUniqueSrcRoots(base: List String, extra: List String): List String = match extra {
+    Nil -> base,
+    Cons(x, rest) -> mergeUniqueSrcRoots(addUniqueStr(base, x), rest),
+}
+
 def buildCliPkgGraph(
     entryFile: String,
     srcRootOpt: Option String,
     pkgFlags: List (String, String),
     depFlags: List (String, String, String)
-): (PkgSpec, List PkgSpec) = {
+): Result (PkgSpec, List PkgSpec) String = {
     let depsFor = (ownerId: String) -> {
         let acc = cellNew(Nil);
         let cd = cellNew(depFlags);
@@ -996,58 +1001,89 @@ def buildCliPkgGraph(
         None -> Nil,
     };
 
-    // If `--pkg` was given without explicit `--dep`, expose `--pkg <id>=<dir>` to root by `<id>`!
-    let explicitRootDeps = depsFor("");
-    let autoRootDeps = {
-        let acc = cellNew(explicitRootDeps);
-        let cp = cellNew(pkgFlags);
-        while (match cellGet(cp) { Nil -> false, _ -> true }) {
-            match cellGet(cp) {
-                Cons((pid, _), r) -> {
-                    let alreadyBound = {
-                        let c = cellNew(cellGet(acc));
-                        let found = cellNew(false);
-                        while (match cellGet(c) { Nil -> false, _ -> !cellGet(found) }) {
-                            match cellGet(c) {
-                                Cons((_, tid), rc) -> { if (tid == pid) cellSet(found, true) else (); cellSet(c, rc) },
-                                Nil -> (),
-                            }
-                        };
-                        cellGet(found)
-                    };
-                    if (!alreadyBound) cellSet(acc, listAppend(cellGet(acc), [(pid, pid)])) else ();
-                    cellSet(cp, r)
-                },
-                Nil -> (),
-            }
-        };
-        cellGet(acc)
+    let noExplicitFlags = match (pkgFlags, depFlags) {
+        (Nil, Nil) -> true,
+        _ -> false,
     };
-
-    let extSpecs = cellNew(Nil);
-    let cp2 = cellNew(pkgFlags);
-    while (match cellGet(cp2) { Nil -> false, _ -> true }) {
-        match cellGet(cp2) {
-            Cons((pid, pdir), r) -> {
-                cellSet(extSpecs, listAppend(cellGet(extSpecs), [MkPkgSpec {
-                    pkgId: pid,
-                    pkgName: pid,
-                    srcRoots: [pdir],
-                    deps: depsFor(pid),
-                }]));
-                cellSet(cp2, r)
+    let autoProjOpt: Option (PkgSpec, List PkgSpec) =
+        if (!noExplicitFlags) None
+        else match srcRootOpt {
+            None -> None,
+            Some(sr) -> {
+                let srDir = if (strLen(sr) == 0) "." else sr;
+                if (!fileExists(pathJoin(srDir, "geisha.toml"))) None
+                else {
+                    let (_, projRoot, resolvedPkgs) = resolveProjectGraph(srDir, false, None, true)?;
+                    Some((
+                        MkPkgSpec {
+                            pkgId: projRoot.pkgId,
+                            pkgName: projRoot.pkgName,
+                            srcRoots: mergeUniqueSrcRoots(rootDirs, projRoot.srcRoots),
+                            deps: projRoot.deps,
+                        },
+                        toLoaderPkgSpecs(resolvedPkgs)
+                    ))
+                }
             },
-            Nil -> (),
-        }
-    };
+        };
 
-    let rootSpec = MkPkgSpec {
-        pkgId: "",
-        pkgName: "",
-        srcRoots: rootDirs,
-        deps: autoRootDeps,
-    };
-    (rootSpec, cellGet(extSpecs))
+    match autoProjOpt {
+        Some(pair) -> Ok(pair),
+        None -> {
+            // If `--pkg` was given without explicit `--dep`, expose `--pkg <id>=<dir>` to root by `<id>`!
+            let explicitRootDeps = depsFor("");
+            let autoRootDeps = {
+                let acc = cellNew(explicitRootDeps);
+                let cp = cellNew(pkgFlags);
+                while (match cellGet(cp) { Nil -> false, _ -> true }) {
+                    match cellGet(cp) {
+                        Cons((pid, _), r) -> {
+                            let alreadyBound = {
+                                let c = cellNew(cellGet(acc));
+                                let found = cellNew(false);
+                                while (match cellGet(c) { Nil -> false, _ -> !cellGet(found) }) {
+                                    match cellGet(c) {
+                                        Cons((_, tid), rc) -> { if (tid == pid) cellSet(found, true) else (); cellSet(c, rc) },
+                                        Nil -> (),
+                                    }
+                                };
+                                cellGet(found)
+                            };
+                            if (!alreadyBound) cellSet(acc, listAppend(cellGet(acc), [(pid, pid)])) else ();
+                            cellSet(cp, r)
+                        },
+                        Nil -> (),
+                    }
+                };
+                cellGet(acc)
+            };
+
+            let extSpecs = cellNew(Nil);
+            let cp2 = cellNew(pkgFlags);
+            while (match cellGet(cp2) { Nil -> false, _ -> true }) {
+                match cellGet(cp2) {
+                    Cons((pid, pdir), r) -> {
+                        cellSet(extSpecs, listAppend(cellGet(extSpecs), [MkPkgSpec {
+                            pkgId: pid,
+                            pkgName: pid,
+                            srcRoots: [pdir],
+                            deps: depsFor(pid),
+                        }]));
+                        cellSet(cp2, r)
+                    },
+                    Nil -> (),
+                }
+            };
+
+            let rootSpec = MkPkgSpec {
+                pkgId: "",
+                pkgName: "",
+                srcRoots: rootDirs,
+                deps: autoRootDeps,
+            };
+            Ok((rootSpec, cellGet(extSpecs)))
+        },
+    }
 }
 
 def compileWithPkgSpecsToIrForArchDebug(
@@ -1167,8 +1203,12 @@ def runCheckSubcmd(opts: CliOpts): Result Int String = {
     let (entryLabel, res) = match opts.optInput {
         Some(inputFile) -> {
             let useProjLoader = match opts.optSrcRoot { Some(_) -> true, None -> false };
-            let (rootSpec, extSpecs) = buildCliPkgGraph(inputFile, opts.optSrcRoot, opts.optPkgFlags, opts.optDepFlags);
-            (inputFile, checkProgramFrontEnd(inputFile, useProjLoader, rootSpec, extSpecs, opts.optLibPaths))
+            let checkRes = match buildCliPkgGraph(inputFile, opts.optSrcRoot, opts.optPkgFlags, opts.optDepFlags) {
+                Err(e) -> Err(e),
+                Ok((rootSpec, extSpecs)) ->
+                    checkProgramFrontEnd(inputFile, useProjLoader, rootSpec, extSpecs, opts.optLibPaths),
+            };
+            (inputFile, checkRes)
         },
         None -> match findProjectRoot(".") {
             None -> ("<project>", Err("no geisha.toml found and no .gsa file specified (usage: geisha check [file.gsa] [--json])")),
@@ -1240,7 +1280,7 @@ def runVerifySubcmd(opts: CliOpts): Result Int String =
         Some(inputFile) -> {
             let useProjLoader = match opts.optSrcRoot { Some(_) -> true, None -> false };
             let scopeDir = match opts.optSrcRoot { Some(sr) -> sr, None -> inputFile };
-            let (rootSpec, extSpecs) = buildCliPkgGraph(inputFile, opts.optSrcRoot, opts.optPkgFlags, opts.optDepFlags);
+            let (rootSpec, extSpecs) = buildCliPkgGraph(inputFile, opts.optSrcRoot, opts.optPkgFlags, opts.optDepFlags)?;
             loadAndVerifyProgram(inputFile, scopeDir, useProjLoader, rootSpec, extSpecs, opts.optLibPaths, opts)
         },
         None -> match findProjectRoot(".") {
@@ -3899,7 +3939,7 @@ def runDriver(): Result Int String = {
                 let isWasmGc = opts.optTarget == "wasm-gc";
                 let isJs = opts.optTarget == "js";
                 let useProjLoader = match opts.optSrcRoot { Some(_) -> true, None -> false };
-                let (rootSpec, extSpecs) = buildCliPkgGraph(inputFile, opts.optSrcRoot, opts.optPkgFlags, opts.optDepFlags);
+                let (rootSpec, extSpecs) = buildCliPkgGraph(inputFile, opts.optSrcRoot, opts.optPkgFlags, opts.optDepFlags)?;
                 let plainTc = MkTargetCfg {
                     tcCSources: Nil,
                     tcCFlags: Nil,
