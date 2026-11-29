@@ -37,7 +37,6 @@ typedef struct wasm_seg_t {
 } wasm_seg_t;
 
 static uintptr_t gs_raw_cursor = 0;
-static uintptr_t gs_raw_end = 0;
 
 static wasm_seg_t *gs_segs = NULL;
 static wasm_seg_t *gs_last_seg = NULL;
@@ -101,27 +100,28 @@ static inline void free_list_insert(uint32_t addr, uint32_t bytes)
 static void gs_raw_ensure_init(void)
 {
     if (gs_raw_cursor == 0) {
-        gs_raw_cursor = ((uintptr_t)&__heap_base + 7u) & ~(uintptr_t)7u;
-        gs_raw_end = (uintptr_t)__builtin_wasm_memory_size(0) * WASM_PAGE_BYTES;
+        uint64_t start = ((uint64_t)(uintptr_t)&__heap_base + 7u) & ~(uint64_t)7u;
+        if (start > UINT32_MAX) __builtin_trap();
+        gs_raw_cursor = (uintptr_t)start;
     }
 }
 
 static void *gs_raw_bump(uint32_t bytes)
 {
     gs_raw_ensure_init();
-    bytes = align8(bytes);
-    if (gs_raw_cursor + bytes > gs_raw_end) {
-        uint32_t need = (uint32_t)((gs_raw_cursor + bytes) - gs_raw_end);
-        uint32_t pages = (need + WASM_PAGE_BYTES - 1u) / WASM_PAGE_BYTES;
-        if (pages < 4u) pages = 4u;
-        int32_t prev = (int32_t)__builtin_wasm_memory_grow(0, pages);
-        if (prev < 0) {
-            __builtin_trap();
-        }
-        gs_raw_end = (uintptr_t)__builtin_wasm_memory_size(0) * WASM_PAGE_BYTES;
+    uint64_t aligned = ((uint64_t)bytes + 7u) & ~(uint64_t)7u;
+    uint64_t end = (uint64_t)gs_raw_cursor + aligned;
+    if (end > UINT32_MAX) __builtin_trap();
+
+    uint64_t limit = (uint64_t)__builtin_wasm_memory_size(0) * WASM_PAGE_BYTES;
+    if (end > limit) {
+        uint32_t pages = (uint32_t)((end - limit + WASM_PAGE_BYTES - 1u) / WASM_PAGE_BYTES);
+        /* Growing the default four pages must also fit in wasm32. */
+        if (pages < 4u && limit + 4u * WASM_PAGE_BYTES <= (uint64_t)UINT32_MAX + 1u) pages = 4u;
+        if ((int32_t)__builtin_wasm_memory_grow(0, pages) < 0) __builtin_trap();
     }
     void *ptr = (void *)gs_raw_cursor;
-    gs_raw_cursor += bytes;
+    gs_raw_cursor = (uintptr_t)end;
     return ptr;
 }
 
@@ -1117,7 +1117,9 @@ void *gs_scoped_alloc(int64_t bytes)
         gs_scoped_bins[bin] = block->next;
         return block + 1;
     }
-    block = gs_raw_bump(capacity + sizeof(*block));
+    uint64_t total = (uint64_t)capacity + sizeof(*block);
+    if (total > UINT32_MAX) __builtin_trap();
+    block = gs_raw_bump((uint32_t)total);
     block->capacity = capacity;
     return block + 1;
 }

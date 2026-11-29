@@ -56,6 +56,8 @@ data DumpCtx {
         dcEmittedRecCls: StrMap Bool,
         dcRecClsBuf: StringBuf,
         dcFreshCnt: Cell Int,
+        dcClonedContinuation: Cell Bool,
+        dcScopeAliases: Cell (List (String, String, String)),
         dcErr: Cell (Option String),
     },
 }
@@ -2094,6 +2096,23 @@ def armsHasIrrefutable(arms: List CoreArm): Bool = {
     cellGet(hit)
 }
 
+// Only certificate-bearing lets require unique names across disjoint copies.
+def dumpScopeRef(aliases: List (String, String, String), owner: String, name: String): String =
+    match aliases {
+        Nil -> name,
+        Cons((fnName, original, fresh), rest) ->
+            if (fnName == owner && original == name) fresh else dumpScopeRef(rest, owner, name),
+    }
+
+def emitClonedMatchChain(
+    ctx: DumpCtx, b: StringBuf, sv: String, scrutTy: Type, arms: List CoreArm, prior: List CoreArm
+): Void = {
+    let wasCloned = cellGet(ctx.dcClonedContinuation);
+    cellSet(ctx.dcClonedContinuation, true);
+    emitGuardedMatchChain(ctx, b, sv, scrutTy, arms, prior);
+    cellSet(ctx.dcClonedContinuation, wasCloned)
+}
+
 def emitGuardedMatchChain(
     ctx: DumpCtx,
     b: StringBuf,
@@ -2128,7 +2147,10 @@ def emitGuardedMatchChain(
                         bufPushStr(b, " (arm ");
                         emitCorePat(ctx, b, parm.caPat, scrutTy);
                         bufPushByte(b, 32);
+                        let wasCloned = cellGet(ctx.dcClonedContinuation);
+                        cellSet(ctx.dcClonedContinuation, true);
                         emitCoreTerm(ctx, b, parm.caBody);
+                        cellSet(ctx.dcClonedContinuation, wasCloned);
                         bufPushByte(b, 41);
                         cellSet(cp, pr)
                     },
@@ -2165,7 +2187,7 @@ def emitGuardedMatchChain(
                         bufPushByte(b, 32);
                         emitGuardedMatchChain(ctx, b, sv, scrutTy, rest, priorUnguardedRev);
                         bufPushStr(b, ")) (arm wild ");
-                        emitGuardedMatchChain(ctx, b, sv, scrutTy, rest, priorUnguardedRev);
+                        emitClonedMatchChain(ctx, b, sv, scrutTy, rest, priorUnguardedRev);
                         bufPushStr(b, "))")
                     },
                 None ->
@@ -2276,7 +2298,7 @@ def emitCoreTerm(ctx: DumpCtx, b: StringBuf, tm: TaggedTerm): Void = match tm.tn
     TmLit(l) -> emitCoreLit(ctx, b, l, schemeBody(tm.tscm)),
     TmVar(x) -> {
         bufPushStr(b, "(var ");
-        pushQuotedStr(b, x);
+        pushQuotedStr(b, dumpScopeRef(cellGet(ctx.dcScopeAliases), cellGet(ctx.dcCurFn), x));
         bufPushByte(b, 41)
     },
     TmGlobalVar(g) -> {
@@ -2767,8 +2789,9 @@ def emitCoreTerm(ctx: DumpCtx, b: StringBuf, tm: TaggedTerm): Void = match tm.tn
         bufPushByte(b, 41)
     },
     TmLet(vd, e1, e2) -> {
-        match scopedAllocPlan(ctx.dcProg.coreEscape, cellGet(ctx.dcCurFn), vd.vname) {
-            None -> bufPushStr(b, "(let "),
+        let owner = cellGet(ctx.dcCurFn);
+        let name = match scopedAllocPlan(ctx.dcProg.coreEscape, owner, vd.vname) {
+            None -> { bufPushStr(b, "(let "); vd.vname },
             Some(plan) -> {
                 bufPushStr(b, "(scope-let ");
                 bufPushStr(b, match plan.sapKind {
@@ -2780,14 +2803,22 @@ def emitCoreTerm(ctx: DumpCtx, b: StringBuf, tm: TaggedTerm): Void = match tm.tn
                     ScopeStack(bytes) -> "(stack " + intToStr(bytes) + ") ",
                     ScopeScratch -> "(scratch " + intToStr(scopeSlotLimit()) + ") ",
                     ScopeFree -> "free ",
-                })
+                });
+                if (cellGet(ctx.dcClonedContinuation)) {
+                    let id = cellGet(ctx.dcFreshCnt);
+                    cellSet(ctx.dcFreshCnt, id + 1);
+                    "__gs_scope$" + intToStr(id) + "$" + vd.vname
+                } else vd.vname
             },
         };
-        pushQuotedStr(b, vd.vname);
+        pushQuotedStr(b, name);
         bufPushByte(b, 32);
         emitCoreTerm(ctx, b, e1);
         bufPushByte(b, 32);
+        let aliases = cellGet(ctx.dcScopeAliases);
+        if (name != vd.vname) cellSet(ctx.dcScopeAliases, Cons((owner, vd.vname, name), aliases)) else ();
         emitCoreTerm(ctx, b, e2);
+        cellSet(ctx.dcScopeAliases, aliases);
         bufPushByte(b, 41)
     },
     TmIf(c, t, e) -> {
@@ -3521,6 +3552,8 @@ def dumpCoreProgramSExprWithRootsOpt(prog: CoreProgram, extraRootsOpt: Option (L
         dcEmittedRecCls: strMapNew(),
         dcRecClsBuf: bufNew(),
         dcFreshCnt: cellNew(0),
+        dcClonedContinuation: cellNew(false),
+        dcScopeAliases: cellNew(Nil),
         dcErr: cellNew(None),
     };
 

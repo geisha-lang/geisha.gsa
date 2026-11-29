@@ -8417,6 +8417,10 @@ assert_eq "array_get_parameter_effects" "PARAM_ESCAPE_OK" "$("$TMP_DIR/param_esc
 "$GEISHA_BIN" -e -o "$TMP_DIR/scope_alloc.ll" tests/scope_alloc.gsa
 FIXED_SCOPE_IR="$(sed -n '/^define .*@fixedScratch(/,/^}/p' "$TMP_DIR/scope_alloc.ll")"
 assert_eq "scoped_fixed_slot" 1 "$(printf '%s\n' "$FIXED_SCOPE_IR" | grep -c 'alloca \[7 x i64\]')"
+"$GEISHA_BIN" --no-main --boot-sym scope_boot -e -o "$TMP_DIR/scope_boot.ll" tests/scope_alloc.gsa
+BOOT_SCOPE_IR="$(sed -n '/^define .*@__geisha_init(/,/^}/p' "$TMP_DIR/scope_boot.ll")"
+assert_eq "custom_boot_main_planned_storage" 1 "$(printf '%s\n' "$BOOT_SCOPE_IR" | grep -c 'alloca \[7 x i64\]')"
+grep -q '^define void @scope_boot()' "$TMP_DIR/scope_boot.ll"
 TAIL_SCOPE_IR="$(sed -n '/^define .*@countTail(/,/^}/p' "$TMP_DIR/scope_alloc.ll")"
 if ! printf '%s\n' "$TAIL_SCOPE_IR" | grep -q 'tail call i32 @countTail('; then
     echo "FAIL [scoped_tail_call]: countTail lost its tail call" >&2

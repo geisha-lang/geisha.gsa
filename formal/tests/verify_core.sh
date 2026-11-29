@@ -294,6 +294,33 @@ echo "PASS [duplicate_scoped_binding_rejected]"
 "$GEISHA_BIN" verify --src-root . --fn escapeRank --fn joinEscape --fn scopeSlotLimit --fn fitsScopeSlot \
     --fn scalarWidth --fn fixedArraySlot --fn scopeBorrowPosition src/core.gsa
 
+cat > "$TMP_DIR/scoped_guard.gsa" <<'EOF'
+use std.option.{Option, Some, None}
+
+def guardedScope(value: Option Int, cutoff: Int): Int = {
+    let outer = arrayNew(4, cutoff);
+    match value {
+        Some(n) if (n > cutoff) -> n,
+        _ -> {
+            let guardedTail = arrayNew(12, cutoff);
+            arrayGet(guardedTail, 11) + arrayGet(outer, 0)
+        },
+    }
+}
+
+def main(): Void = {
+    let ok = guardedScope(Some(7), 5) == 7 && guardedScope(Some(2), 5) == 10
+        && guardedScope(None, 5) == 10;
+    printLn(if (ok) "GUARDED_SCOPE_OK" else "GUARDED_SCOPE_BAD")
+}
+EOF
+"$GEISHA_BIN" --dump-core "$TMP_DIR/scoped_guard.gscore" -o "$TMP_DIR/scoped_guard" "$TMP_DIR/scoped_guard.gsa"
+test "$("$TMP_DIR/scoped_guard")" = GUARDED_SCOPE_OK
+grep -Eq '\(scope-let array \(stack 56\) "(\$co\$[0-9]+\$)?guardedTail"' "$TMP_DIR/scoped_guard.gscore"
+grep -Eq '\(scope-let array \(stack 56\) "__gs_scope\$[0-9]+\$(\$co\$[0-9]+\$)?guardedTail"' "$TMP_DIR/scoped_guard.gscore"
+"$CHECKER_BIN" "$TMP_DIR/scoped_guard.gscore"
+echo "PASS [guarded_match_scoped_continuation]"
+
 # 8. Conformance: INT_MIN / -1 wraps cleanly (no LLVM UB) and div-by-zero traps cleanly
 cat > "$TMP_DIR/div_ov.gsa" << 'EOF'
 use std.str.intToStr
