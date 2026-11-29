@@ -2,6 +2,7 @@ import CoreGeisha.Syntax
 import CoreGeisha.Escape
 import CoreGeisha.ScopeAlloc
 import CoreGeisha.ContainerOwnership
+import CoreGeisha.ScopeRegion
 import CoreGeisha.Checker
 
 /-!
@@ -464,6 +465,13 @@ private def parseContainerSpec : SExpr → Except String ContainerSpec
       ← slots.mapM expectStr, ← buffers.mapM expectStr, ← moves.mapM expectStr⟩
   | _ => .error "invalid container plan"
 
+private def parseRegionCertificate : SExpr → Except String RegionCertificate
+  | .list [.atom "scope", fn, binding, family] => do
+    return .scope (← expectStr fn) (← expectStr binding) (← expectStr family)
+  | .list [.atom "callee", fn, family] => do
+    return .callee (← expectStr fn) (← expectStr family)
+  | _ => .error "invalid scope-region certificate"
+
 private def parseProgramSections (sects : List SExpr) : Except String Program := do
   let mut adts : Option (List AdtDef) := none
   let mut funs : Option (List FunDef) := none
@@ -473,6 +481,7 @@ private def parseProgramSections (sects : List SExpr) : Except String Program :=
   let mut hasGcMasks : Bool := false
   let mut vcgFormat : Nat := 1
   let mut containers : List ContainerSpec := []
+  let mut regions : List RegionCertificate := []
   for s in sects do
     match s with
     | .list [.atom "vcg-format", n] =>
@@ -487,6 +496,8 @@ private def parseProgramSections (sects : List SExpr) : Except String Program :=
       stackAllocs := ← xs.mapM parseStackSpec
     | .list (.atom "container-plans" :: xs) =>
       containers := ← xs.mapM parseContainerSpec
+    | .list (.atom "region-plans" :: xs) =>
+      regions := regions ++ (← xs.mapM parseRegionCertificate)
     | .list (.atom "gc-masks" :: xs) =>
       gcMasks := ← xs.mapM parseAdtGcMaskSpec
       hasGcMasks := true
@@ -495,6 +506,7 @@ private def parseProgramSections (sects : List SExpr) : Except String Program :=
   match adts, funs with
   | some a, some f =>
     checkContainerPlans a f containers
+    checkRegionPlans a f regions
     pure {
       adts := a
       funs := f

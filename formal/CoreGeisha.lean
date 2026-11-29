@@ -10,5 +10,7 @@ import CoreGeisha.GC
 import CoreGeisha.Eval
 import CoreGeisha.Checker
 import CoreGeisha.Parser
+import CoreGeisha.ScopeRegionExecution
+import CoreGeisha.ScopeRegionSafety
 import CoreGeisha.VCG
 import CoreGeisha.OptSoundness

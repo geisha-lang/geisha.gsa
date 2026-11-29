@@ -1,0 +1,566 @@
+// NoScan recursive allocations. Every pointer field of a regional node is
+// either a node in the same region or the static nullary representation.
+use std.option.{Option, Some, None}
+use std.list.{listLen, listAppend, listRev}
+use std.map.{StrMap, strMapNew, strMapGet, strMapInsert, strMapContains}
+use std.vec.{Vec, vecNew, vecPush, vecToList}
+use std.str.intToStr
+use ast.{Type, TyVoid, TyCon, TyComp, TyArr, typesEqual, schemeBody, Pattern,
+    PatWild, PatVar, PatCtor, VarDecl, MkVarDecl}
+use infer.{AdtInfo, VariantInfo, applyExplicitSubst, buildPairMap, findVariantByName}
+use core.{CoreProgram, MkCoreProgram, ScopeRegion, FunDef, MkFunDef, TaggedTerm, MkTerm,
+    CoreArm, MkCoreArm, extractTypeArgs, isRecursiveAdt, scalarStorageBytes, TmVar, TmGlobalVar, TmLet,
+    TmApplyDir, TmApplyCls, TmMakeCls, TmMakeData, TmBlock, TmTuple, TmMatch,
+    TmIf, TmWhile, TmBin, TmUn, TmGetTag}
+use unique_container.functionBindingCounts
+
+verified def regionFieldCount(fields: Int): Bool
+    ensures fits -> fits == (0 <= fields && fields <= 16)
+        && (!fits || (8 <= 8 + fields * 8 && 8 + fields * 8 <= 136))
+= 0 <= fields && fields <= 16
+
+// Round a valid boxed layout up to the runtime's eight-byte word.
+pub verified def regionSlotBytes(bytes: Int): Int
+    requires 1 <= bytes && bytes <= 136
+    ensures slot -> bytes <= slot && slot < bytes + 8 && slot % 8 == 0 && slot <= 136
+= ((bytes + 7) / 8) * 8
+
+data RegionFamily { rfType: Type, rfInfo: AdtInfo }
+data RegionClone { rcType: Type, rcTarget: String }
+
+data RegionPass {
+    rpProgram: CoreProgram,
+    rpClones: StrMap (List RegionClone),
+    rpOriginals: StrMap FunDef,
+    rpNewNames: Cell (List String),
+    rpNextClone: Cell Int,
+}
+
+data RegionCheck {
+    rckPass: RegionPass,
+    rckFamily: RegionFamily,
+    rckOuter: List Type,
+    rckCounts: StrMap Int,
+    rckBindings: Vec String,
+    rckCalls: Vec String,
+    rckAllocates: Cell Bool,
+}
+
+data CheckedRegionFunction {
+    crfFunction: FunDef,
+    crfBindings: List String,
+}
+
+data RegionRewrite {
+    rwPass: RegionPass,
+    rwFunction: FunDef,
+    rwCounts: Cell (Option (StrMap Int)),
+    rwScopes: Cell (List (String, ScopeRegion)),
+    rwDiscover: Bool,
+}
+
+def regionBase(ty: Type): String = match ty {
+    TyCon(name) -> name,
+    TyComp(base, _) -> regionBase(base),
+    _ -> "",
+}
+
+def regionScalar(ty: Type): Bool = match scalarStorageBytes(ty) {
+    Some(_) -> true,
+    None -> false,
+}
+
+def noScanFields(fields: List Type, subst: StrMap Type, family: Type, recursive: Cell Bool): Bool = match fields {
+    Nil -> true,
+    Cons(field, rest) -> {
+        let payload = applyExplicitSubst(field, subst);
+        if (typesEqual(payload, family)) {
+            cellSet(recursive, true);
+            noScanFields(rest, subst, family, recursive)
+        } else regionScalar(payload) && noScanFields(rest, subst, family, recursive)
+    },
+}
+
+def noScanVariants(variants: List VariantInfo, subst: StrMap Type, family: Type, recursive: Cell Bool): Bool =
+    match variants {
+        Nil -> true,
+        Cons(variant, rest) -> regionFieldCount(listLen(variant.fieldTypes))
+            && noScanFields(variant.fieldTypes, subst, family, recursive)
+            && noScanVariants(rest, subst, family, recursive),
+    }
+
+def scopeFamily(pass: RegionPass, ty: Type): Option RegionFamily = {
+    let name = regionBase(ty);
+    if (name == "" || !isRecursiveAdt(pass.rpProgram.coreEscape, name)) None else
+        match strMapGet(pass.rpProgram.coreAdtReg, name) {
+            Some(info) if (!info.isCStruct) -> {
+                let args = extractTypeArgs(ty);
+                let recursive = cellNew(false);
+                if (listLen(args) == listLen(info.typeParams)
+                    && noScanVariants(info.variants, buildPairMap(info.typeParams, args), ty, recursive)
+                    && cellGet(recursive)) Some(RegionFamily { rfType: ty, rfInfo: info })
+                else None
+            },
+            _ -> None,
+        }
+}
+
+def regionTermType(term: TaggedTerm): Type = schemeBody(term.tscm)
+
+def returnType(fd: FunDef): Type = match schemeBody(fd.fnScm) {
+    TyArr(_, _, result) -> result,
+    _ -> TyVoid,
+}
+
+def hasRegionParam(params: List VarDecl, family: Type): Bool = match params {
+    Nil -> false,
+    Cons(param, rest) -> typesEqual(schemeBody(param.vscm), family) || hasRegionParam(rest, family),
+}
+
+def originalRegionFunction(pass: RegionPass, name: String): Option FunDef =
+    match strMapGet(pass.rpOriginals, name) {
+        Some(fd) -> Some(fd),
+        None -> strMapGet(pass.rpProgram.coreFns, name),
+    }
+
+def candidateCallee(check: RegionCheck, name: String): Bool =
+    !strMapContains(check.rckPass.rpProgram.coreEscape.escContainerPlans, name)
+        && !strMapContains(check.rckPass.rpProgram.coreEscape.escRegionCallees, name)
+        && match originalRegionFunction(check.rckPass, name) {
+            Some(fd) -> match fd.fnFvs {
+                Nil -> typesEqual(returnType(fd), check.rckFamily.rfType)
+                    || hasRegionParam(fd.fnParams, check.rckFamily.rfType),
+                _ -> false,
+            },
+            None -> false,
+        }
+
+def hasFamilyArgument(args: List TaggedTerm, family: Type): Bool = match args {
+    Nil -> false,
+    Cons(arg, rest) -> typesEqual(regionTermType(arg), family) || hasFamilyArgument(rest, family),
+}
+
+// A direct call can receive exactly one active region through %fvs.
+def touchesOuterRegion(outer: List Type, result: Type, args: List TaggedTerm): Bool = match outer {
+    Nil -> false,
+    Cons(family, rest) -> typesEqual(result, family) || hasFamilyArgument(args, family)
+        || touchesOuterRegion(rest, result, args),
+}
+
+def rememberRegionBinding(check: RegionCheck, name: String): Bool =
+    match strMapGet(check.rckCounts, name) {
+        Some(1) -> { vecPush(check.rckBindings, name); true },
+        _ -> false,
+    }
+
+def regionContains(names: List String, target: String): Bool = match names {
+    Nil -> false,
+    Cons(name, rest) -> name == target || regionContains(rest, target),
+}
+
+def capturesRegional(captures: List String, names: List String): Bool = match captures {
+    Nil -> false,
+    Cons(name, rest) -> regionContains(names, name) || capturesRegional(rest, names),
+}
+
+def regionalPat(check: RegionCheck, pat: Pattern, names: List String): Option (List String) = match pat {
+    PatWild -> Some(names),
+    PatVar(name, _) ->
+        if (rememberRegionBinding(check, name)) Some(Cons(name, names)) else None,
+    PatCtor(ctor, patterns) -> match findVariantByName(check.rckFamily.rfInfo.variants, ctor) {
+        Some(variant) -> {
+            let subst = buildPairMap(check.rckFamily.rfInfo.typeParams, extractTypeArgs(check.rckFamily.rfType));
+            regionalPatFields(check, patterns, variant.fieldTypes, subst, names)
+        },
+        None -> None,
+    },
+    _ -> None,
+}
+
+def regionalPatFields(
+    check: RegionCheck, patterns: List Pattern, fields: List Type, subst: StrMap Type, names: List String
+): Option (List String) = match (patterns, fields) {
+    (Nil, Nil) -> Some(names),
+    (Cons(pat, rest), Cons(field, more)) ->
+        if (typesEqual(applyExplicitSubst(field, subst), check.rckFamily.rfType)) {
+            match regionalPat(check, pat, names) {
+                Some(projected) -> regionalPatFields(check, rest, more, subst, projected),
+                None -> None,
+            }
+        } else regionalPatFields(check, rest, more, subst, names),
+    _ -> None,
+}
+
+def checkRegionTerm(check: RegionCheck, term: TaggedTerm, names: List String, allow: Bool): Bool = {
+    let regional = typesEqual(regionTermType(term), check.rckFamily.rfType);
+    if (regional && !allow) false else match term.tnode {
+        TmVar(name) -> regionContains(names, name) == regional,
+        TmGlobalVar(_) -> !regional,
+        TmLet(vd, init, body) -> {
+            let bind = typesEqual(schemeBody(vd.vscm), check.rckFamily.rfType);
+            checkRegionTerm(check, init, names, bind)
+                && (if (bind) rememberRegionBinding(check, vd.vname)
+                    && checkRegionTerm(check, body, Cons(vd.vname, names), allow)
+                    else checkRegionTerm(check, body, names, allow))
+        },
+        TmMakeData(_, _, fields, _, _) -> {
+            if (regional) match fields { Nil -> (), _ -> cellSet(check.rckAllocates, true) } else ();
+            checkRegionList(check, fields, names, regional, false)
+        },
+        TmApplyDir(vd, args) -> {
+            let crosses = regional || hasFamilyArgument(args, check.rckFamily.rfType);
+            if (crosses && (!candidateCallee(check, vd.vname)
+                || touchesOuterRegion(check.rckOuter, regionTermType(term), args))) false else {
+                if (regional) cellSet(check.rckAllocates, true) else ();
+                if (crosses) vecPush(check.rckCalls, vd.vname) else ();
+                checkRegionList(check, args, names, crosses, false)
+            }
+        },
+        TmApplyCls(fn, args) -> !regional && checkRegionTerm(check, fn, names, false)
+            && checkRegionList(check, args, names, false, false),
+        TmMakeCls(_, cls, body) -> !capturesRegional(cls.clsFvs, names)
+            && checkRegionTerm(check, body, names, allow),
+        TmMatch(scrut, arms) -> checkRegionTerm(check, scrut, names, true)
+            && checkRegionArms(check, arms, names, typesEqual(regionTermType(scrut), check.rckFamily.rfType), allow),
+        TmGetTag(node) -> checkRegionTerm(check, node, names, true),
+        TmIf(cond, yes, no) -> checkRegionTerm(check, cond, names, false)
+            && checkRegionTerm(check, yes, names, allow) && checkRegionTerm(check, no, names, allow),
+        TmWhile(cond, body) -> checkRegionTerm(check, cond, names, false)
+            && checkRegionTerm(check, body, names, false),
+        TmBlock(items) -> checkRegionList(check, items, names, allow, true),
+        TmTuple(items) -> checkRegionList(check, items, names, false, false),
+        TmBin(_, left, right) -> checkRegionTerm(check, left, names, false)
+            && checkRegionTerm(check, right, names, false),
+        TmUn(_, item) -> checkRegionTerm(check, item, names, false),
+        _ -> !regional,
+    }
+}
+
+// Lists of statement values use the region only at the final result.
+def checkRegionList(check: RegionCheck, items: List TaggedTerm, names: List String, allow: Bool, block: Bool): Bool =
+    match items {
+        Nil -> true,
+        Cons(item, Nil) -> checkRegionTerm(check, item, names, allow),
+        Cons(item, rest) -> checkRegionTerm(check, item, names, allow && !block)
+            && checkRegionList(check, rest, names, allow, block),
+    }
+
+def checkRegionArms(
+    check: RegionCheck, arms: List CoreArm, names: List String, projected: Bool, allow: Bool
+): Bool = match arms {
+    Nil -> true,
+    Cons(arm, rest) -> {
+        let scoped = if (projected) regionalPat(check, arm.caPat, names) else Some(names);
+        match scoped {
+            Some(localNames) ->
+                (match arm.caGuard { Some(guard) -> checkRegionTerm(check, guard, localNames, false), None -> true })
+                    && checkRegionTerm(check, arm.caBody, localNames, allow)
+                    && checkRegionArms(check, rest, names, projected, allow),
+            None -> false,
+        }
+    },
+}
+
+def newRegionCheck(pass: RegionPass, family: RegionFamily, outer: List Type, counts: StrMap Int): RegionCheck =
+    RegionCheck { rckPass: pass, rckFamily: family, rckOuter: outer, rckCounts: counts,
+        rckBindings: vecNew(), rckCalls: vecNew(), rckAllocates: cellNew(false) }
+
+def seedRegionParams(check: RegionCheck, params: List VarDecl, names: List String): Option (List String) =
+    match params {
+        Nil -> Some(names),
+        Cons(param, rest) -> if (typesEqual(schemeBody(param.vscm), check.rckFamily.rfType)) {
+            if (rememberRegionBinding(check, param.vname)) seedRegionParams(check, rest, Cons(param.vname, names))
+            else None
+        } else seedRegionParams(check, rest, names),
+    }
+
+def regionCloneFor(clones: List RegionClone, ty: Type): Option String = match clones {
+    Nil -> None,
+    Cons(clone, rest) -> if (typesEqual(clone.rcType, ty)) Some(clone.rcTarget)
+        else regionCloneFor(rest, ty),
+}
+
+def lookupRegionClone(pass: RegionPass, name: String, family: Type): Option String =
+    match strMapGet(pass.rpClones, name) {
+        Some(clones) -> regionCloneFor(clones, family),
+        None -> None,
+    }
+
+// Validate the complete recursive component before publishing any clone.
+def verifyRegionGraph(
+    pass: RegionPass, family: RegionFamily, calls: List String, seen: StrMap Bool,
+    checked: Cell (List CheckedRegionFunction)
+): Bool = match calls {
+    Nil -> true,
+    Cons(name, rest) ->
+        if (strMapContains(seen, name)
+            || (match lookupRegionClone(pass, name, family.rfType) { Some(_) -> true, None -> false })) {
+            verifyRegionGraph(pass, family, rest, seen, checked)
+        } else match originalRegionFunction(pass, name) {
+            Some(fd) -> {
+                strMapInsert(seen, name, true);
+                let check = newRegionCheck(pass, family, Nil, functionBindingCounts(fd));
+                match seedRegionParams(check, fd.fnParams, Nil) {
+                    Some(names) if (checkRegionTerm(check, fd.fnBody, names, typesEqual(returnType(fd), family.rfType))) -> {
+                        cellSet(checked, Cons(CheckedRegionFunction { crfFunction: fd,
+                            crfBindings: vecToList(check.rckBindings) }, cellGet(checked)));
+                        verifyRegionGraph(pass, family, vecToList(check.rckCalls), seen, checked)
+                            && verifyRegionGraph(pass, family, rest, seen, checked)
+                    },
+                    _ -> false,
+                }
+            },
+            None -> false,
+        },
+}
+
+def regionInUse(active: List Type, family: Type): Bool = match active {
+    Nil -> false,
+    Cons(ty, rest) -> typesEqual(ty, family) || regionInUse(rest, family),
+}
+
+def regionTarget(pass: RegionPass, active: List Type, name: String, term: TaggedTerm, args: List TaggedTerm): String =
+    match active {
+        Nil -> name,
+        Cons(ty, rest) ->
+            if (typesEqual(regionTermType(term), ty) || hasFamilyArgument(args, ty)) {
+                match lookupRegionClone(pass, name, ty) {
+                    Some(target) -> target,
+                    None -> regionTarget(pass, rest, name, term, args),
+                }
+            } else regionTarget(pass, rest, name, term, args),
+    }
+
+def regionBody(fd: FunDef, name: String, body: TaggedTerm): FunDef =
+    MkFunDef { fnName: name, fnSpan: fd.fnSpan, fnScm: fd.fnScm,
+        fnParams: fd.fnParams, fnFvs: fd.fnFvs, fnBody: body }
+
+def allocateRegionNames(pass: RegionPass, family: Type, funcs: List CheckedRegionFunction): Void =
+    match funcs {
+        Nil -> (),
+        Cons(checked, rest) -> {
+            let name = checked.crfFunction.fnName;
+            let id = cellGet(pass.rpNextClone);
+            let target = "$gs$region$" + intToStr(id) + "$" + name;
+            cellSet(pass.rpNextClone, id + 1);
+            let previous = match strMapGet(pass.rpClones, name) { Some(xs) -> xs, None -> Nil };
+            strMapInsert(pass.rpClones, name, Cons(RegionClone {
+                rcType: family, rcTarget: target,
+            }, previous));
+            allocateRegionNames(pass, family, rest)
+        },
+    }
+
+def newRegionRewrite(pass: RegionPass, fd: FunDef, discover: Bool): RegionRewrite =
+    RegionRewrite { rwPass: pass, rwFunction: fd, rwCounts: cellNew(None),
+        rwScopes: cellNew(Nil), rwDiscover: discover }
+
+def copyRegionEscape(pass: RegionPass, source: String, target: String): Void = {
+    let escape = pass.rpProgram.coreEscape;
+    match strMapGet(escape.escFnStackVars, source) {
+        Some(vars) -> strMapInsert(escape.escFnStackVars, target, vars), None -> (),
+    };
+    if (strMapContains(escape.escFnHasStack, source)) strMapInsert(escape.escFnHasStack, target, true) else ();
+    match strMapGet(escape.escFnScopedAllocs, source) {
+        Some(allocs) -> strMapInsert(escape.escFnScopedAllocs, target, allocs), None -> (),
+    }
+}
+
+def publishRegionClones(pass: RegionPass, family: Type, funcs: List CheckedRegionFunction): Void = match funcs {
+    Nil -> (),
+    Cons(checked, rest) -> {
+        let fd = checked.crfFunction;
+        match lookupRegionClone(pass, fd.fnName, family) {
+            Some(target) -> {
+                let body = rewriteRegions(newRegionRewrite(pass, fd, false), fd.fnBody, [family], true);
+                strMapInsert(pass.rpProgram.coreFns, target, regionBody(fd, target, body));
+                strMapInsert(pass.rpProgram.coreEscape.escRegionCallees, target,
+                    ScopeRegion { srFamily: family, srBindings: checked.crfBindings });
+                copyRegionEscape(pass, fd.fnName, target);
+                cellSet(pass.rpNewNames, Cons(target, cellGet(pass.rpNewNames)));
+                publishRegionClones(pass, family, rest)
+            },
+            None -> (),
+        }
+    },
+}
+
+def regionCounts(rewrite: RegionRewrite): StrMap Int = match cellGet(rewrite.rwCounts) {
+    Some(counts) -> counts,
+    None -> {
+        let counts = functionBindingCounts(rewrite.rwFunction);
+        cellSet(rewrite.rwCounts, Some(counts));
+        counts
+    },
+}
+
+def recordRegionScope(rewrite: RegionRewrite, anchor: String, scope: ScopeRegion): Void =
+    cellSet(rewrite.rwScopes, Cons((anchor, scope), cellGet(rewrite.rwScopes)))
+
+def planRegionScope(rewrite: RegionRewrite, term: TaggedTerm, anchor: VarDecl, active: List Type): Option Type = {
+    let ty = schemeBody(anchor.vscm);
+    if (!rewrite.rwDiscover || regionInUse(active, ty)) None
+    else match scopeFamily(rewrite.rwPass, ty) {
+        None -> None,
+        Some(family) -> {
+            let check = newRegionCheck(rewrite.rwPass, family, active, regionCounts(rewrite));
+            if (!checkRegionTerm(check, term, Nil, false) || !cellGet(check.rckAllocates)) None else {
+                let verified = cellNew(Nil);
+                let pass = rewrite.rwPass;
+                if (!verifyRegionGraph(pass, family, vecToList(check.rckCalls), strMapNew(), verified)) None else {
+                    let funcs = listRev(cellGet(verified));
+                    allocateRegionNames(pass, ty, funcs);
+                    publishRegionClones(pass, ty, funcs);
+                    recordRegionScope(rewrite, anchor.vname,
+                        ScopeRegion { srFamily: ty, srBindings: vecToList(check.rckBindings) });
+                    Some(ty)
+                }
+            }
+        },
+    }
+}
+
+// A scope in tail position must retain the caller's original tail-call
+// eligibility. Recursive calls within an Out-Region clone keep their ABI.
+def regionTailCall(term: TaggedTerm): Bool = match term.tnode {
+    TmApplyDir(_, _) -> true,
+    TmApplyCls(_, _) -> true,
+    TmLet(_, _, body) -> regionTailCall(body),
+    TmMakeCls(_, _, body) -> regionTailCall(body),
+    TmIf(_, left, right) -> regionTailCall(left) || regionTailCall(right),
+    TmBlock(items) -> regionTailList(items),
+    TmMatch(_, arms) -> regionTailArms(arms),
+    _ -> false,
+}
+
+def regionTailList(items: List TaggedTerm): Bool = match items {
+    Nil -> false,
+    Cons(term, Nil) -> regionTailCall(term),
+    Cons(_, rest) -> regionTailList(rest),
+}
+
+def regionTailArms(arms: List CoreArm): Bool = match arms {
+    Nil -> false,
+    Cons(arm, rest) -> regionTailCall(arm.caBody) || regionTailArms(rest),
+}
+
+def rewriteRegions(rewrite: RegionRewrite, term: TaggedTerm, active: List Type, tail: Bool): TaggedTerm = {
+    let node = match term.tnode {
+        TmLet(vd, init, body) -> {
+            let local = if (tail && regionTailCall(body)) None
+                else planRegionScope(rewrite, term, vd, active);
+            let regions = match local { Some(family) -> Cons(family, active), None -> active };
+            TmLet(vd, rewriteRegions(rewrite, init, regions, false), rewriteRegions(rewrite, body, regions, tail))
+        },
+        TmMakeCls(vd, cls, body) -> TmMakeCls(vd, cls, rewriteRegions(rewrite, body, active, tail)),
+        TmApplyDir(vd, args) -> {
+            let target = regionTarget(rewrite.rwPass, active, vd.vname, term, args);
+            let callee = if (target == vd.vname) vd else MkVarDecl { vname: target, vscm: vd.vscm };
+            TmApplyDir(callee, rewriteRegionList(rewrite, args, active, false))
+        },
+        TmApplyCls(fn, args) -> TmApplyCls(rewriteRegions(rewrite, fn, active, false),
+            rewriteRegionList(rewrite, args, active, false)),
+        TmBlock(items) -> TmBlock(rewriteRegionList(rewrite, items, active, tail)),
+        TmTuple(items) -> TmTuple(rewriteRegionList(rewrite, items, active, false)),
+        TmMakeData(name, tag, fields, types, args) ->
+            TmMakeData(name, tag, rewriteRegionList(rewrite, fields, active, false), types, args),
+        TmMatch(scrut, arms) -> TmMatch(rewriteRegions(rewrite, scrut, active, false),
+            rewriteRegionArms(rewrite, arms, active, tail)),
+        TmIf(cond, yes, no) -> TmIf(rewriteRegions(rewrite, cond, active, false),
+            rewriteRegions(rewrite, yes, active, tail), rewriteRegions(rewrite, no, active, tail)),
+        TmWhile(cond, body) -> TmWhile(rewriteRegions(rewrite, cond, active, false),
+            rewriteRegions(rewrite, body, active, false)),
+        TmBin(op, a, b) -> TmBin(op, rewriteRegions(rewrite, a, active, false), rewriteRegions(rewrite, b, active, false)),
+        TmUn(op, e) -> TmUn(op, rewriteRegions(rewrite, e, active, false)),
+        TmGetTag(e) -> TmGetTag(rewriteRegions(rewrite, e, active, false)),
+        _ -> term.tnode,
+    };
+    MkTerm { tnode: node, tscm: term.tscm, tspan: term.tspan }
+}
+
+def rewriteRegionList(rewrite: RegionRewrite, items: List TaggedTerm, active: List Type, tail: Bool): List TaggedTerm =
+    match items {
+        Nil -> Nil,
+        Cons(term, Nil) -> [rewriteRegions(rewrite, term, active, tail)],
+        Cons(term, rest) -> Cons(rewriteRegions(rewrite, term, active, false),
+            rewriteRegionList(rewrite, rest, active, tail)),
+    }
+
+def rewriteRegionArms(rewrite: RegionRewrite, arms: List CoreArm, active: List Type, tail: Bool): List CoreArm =
+    match arms {
+        Nil -> Nil,
+        Cons(arm, rest) -> {
+            let guard = match arm.caGuard {
+                Some(cond) -> Some(rewriteRegions(rewrite, cond, active, false)), None -> None,
+            };
+            Cons(MkCoreArm { caPat: arm.caPat, caGuard: guard,
+                caBody: rewriteRegions(rewrite, arm.caBody, active, tail) },
+                rewriteRegionArms(rewrite, rest, active, tail))
+        },
+    }
+
+// Skip all reconstruction and binding analysis for functions without a
+// recursive-ADT let. Bootstrap normally stays on this fast path.
+def hasRegionLet(pass: RegionPass, term: TaggedTerm): Bool = match term.tnode {
+    TmLet(vd, init, body) -> (match scopeFamily(pass, schemeBody(vd.vscm)) { Some(_) -> true, None -> false })
+        || hasRegionLet(pass, init) || hasRegionLet(pass, body),
+    TmMakeCls(_, _, body) -> hasRegionLet(pass, body),
+    TmApplyDir(_, es) -> hasRegionLetList(pass, es),
+    TmApplyCls(fn, es) -> hasRegionLet(pass, fn) || hasRegionLetList(pass, es),
+    TmMakeData(_, _, es, _, _) -> hasRegionLetList(pass, es),
+    TmTuple(es) -> hasRegionLetList(pass, es),
+    TmBlock(es) -> hasRegionLetList(pass, es),
+    TmIf(c, t, e) -> hasRegionLet(pass, c) || hasRegionLet(pass, t) || hasRegionLet(pass, e),
+    TmMatch(s, arms) -> hasRegionLet(pass, s) || hasRegionLetArms(pass, arms),
+    TmWhile(c, b) -> hasRegionLet(pass, c) || hasRegionLet(pass, b),
+    TmBin(_, a, b) -> hasRegionLet(pass, a) || hasRegionLet(pass, b),
+    TmUn(_, e) -> hasRegionLet(pass, e),
+    TmGetTag(e) -> hasRegionLet(pass, e),
+    _ -> false,
+}
+
+def hasRegionLetList(pass: RegionPass, terms: List TaggedTerm): Bool = match terms {
+    Nil -> false,
+    Cons(term, rest) -> hasRegionLet(pass, term) || hasRegionLetList(pass, rest),
+}
+
+def hasRegionLetArms(pass: RegionPass, arms: List CoreArm): Bool = match arms {
+    Nil -> false,
+    Cons(arm, rest) -> (match arm.caGuard { Some(g) -> hasRegionLet(pass, g), None -> false })
+        || hasRegionLet(pass, arm.caBody) || hasRegionLetArms(pass, rest),
+}
+
+def optimizeRegionFunctions(pass: RegionPass, names: List String): Void = match names {
+    Nil -> (),
+    Cons(name, rest) -> {
+        match strMapGet(pass.rpProgram.coreFns, name) {
+            Some(fd) if (hasRegionLet(pass, fd.fnBody)) -> {
+                let rewrite = newRegionRewrite(pass, fd, true);
+                let body = rewriteRegions(rewrite, fd.fnBody, Nil, true);
+                match cellGet(rewrite.rwScopes) {
+                    Cons(scope, restScopes) -> {
+                        strMapInsert(pass.rpProgram.coreEscape.escRegionScopes, name, Cons(scope, restScopes));
+                        strMapInsert(pass.rpOriginals, name, fd);
+                        strMapInsert(pass.rpProgram.coreFns, name, regionBody(fd, name, body))
+                    },
+                    Nil -> (),
+                }
+            },
+            _ -> (),
+        };
+        optimizeRegionFunctions(pass, rest)
+    },
+}
+
+pub def optimizeScopeRegions(prog: CoreProgram): CoreProgram = {
+    let pass = RegionPass { rpProgram: prog, rpClones: strMapNew(), rpOriginals: strMapNew(), rpNewNames: cellNew(Nil),
+        rpNextClone: cellNew(0) };
+    optimizeRegionFunctions(pass, prog.coreFnNames);
+    MkCoreProgram {
+        coreFns: prog.coreFns, coreFnNames: listAppend(prog.coreFnNames, listRev(cellGet(pass.rpNewNames))),
+        coreGlobals: prog.coreGlobals, coreExterns: prog.coreExterns, coreExternNames: prog.coreExternNames,
+        coreCExports: prog.coreCExports, coreCtors: prog.coreCtors, coreAdtReg: prog.coreAdtReg,
+        coreAdtNames: prog.coreAdtNames, coreEscape: prog.coreEscape, coreVerifiedFns: prog.coreVerifiedFns,
+        coreOrigFnNames: prog.coreOrigFnNames, coreUnseededPolyFns: prog.coreUnseededPolyFns,
+    }
+}

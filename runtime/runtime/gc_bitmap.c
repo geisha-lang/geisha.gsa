@@ -2626,6 +2626,8 @@ void gc_set_mem_limit(size_t soft_limit_bytes)
     gs_mutex_unlock(&_gc_mu);
 }
 
+static void gs_region_trim(void);
+
 void gc_trim(void)
 {
     geisha_rt_init();
@@ -2637,6 +2639,7 @@ void gc_trim(void)
         release_page_memory((void *)p->base, GC_PAGE_SIZE);
     }
     gs_mutex_unlock(&_gc_mu);
+    gs_region_trim();
 }
 
 /* ============================================================================
@@ -2774,6 +2777,96 @@ void *gs_scoped_alloc(int64_t bytes)
 void gs_scoped_free(void *memory)
 {
     free(memory);
+}
+
+/* Compiler-owned regions never hold a pointer that requires GC tracing.
+ * Recycle up to one MiB of payload across released regions. */
+enum { GS_REGION_WORDS = 2048, GS_REGION_POOL_LIMIT = 64 };
+struct gs_region_slab {
+    gs_region_slab *next;
+    size_t used;
+    uint64_t words[GS_REGION_WORDS];
+};
+
+static gs_mutex_t region_pool_mu = GS_MUTEX_INIT;
+static gs_region_slab *region_pool;
+static size_t region_pool_count;
+
+static gs_region_slab *gs_region_grow(gs_region_t *region)
+{
+    gs_mutex_lock(&region_pool_mu);
+    gs_region_slab *slab = region_pool;
+    if (slab) {
+        region_pool = slab->next;
+        --region_pool_count;
+    }
+    gs_mutex_unlock(&region_pool_mu);
+    if (!slab) {
+        slab = malloc(sizeof(*slab));
+        if (!slab) abort();
+    }
+    slab->used = 0;
+    slab->next = region->head;
+    if (!region->tail) region->tail = slab;
+    region->head = slab;
+    return slab;
+}
+
+void *gs_region_alloc(gs_region_t *region, int64_t bytes)
+{
+    if (bytes <= 0 || bytes > GS_REGION_WORDS * 8) abort();
+    size_t words = ((size_t)bytes + 7) / 8;
+    gs_region_slab *slab = region->head;
+    if (!slab || words > GS_REGION_WORDS - slab->used) slab = gs_region_grow(region);
+    uint64_t *result = &slab->words[slab->used];
+    slab->used += words;
+    return result;
+}
+
+static void gs_region_free_slabs(gs_region_slab *slab)
+{
+    while (slab) {
+        gs_region_slab *next = slab->next;
+        free(slab);
+        slab = next;
+    }
+}
+
+void gs_region_release(gs_region_t *region)
+{
+    gs_region_slab *head = region->head;
+    if (!head) return;
+
+    gs_region_slab *excess = head;
+    gs_mutex_lock(&region_pool_mu);
+    size_t available = GS_REGION_POOL_LIMIT - region_pool_count;
+    if (available > 0) {
+        gs_region_slab *last = head;
+        size_t kept = 1;
+        while (kept < available && last != region->tail) {
+            last = last->next;
+            ++kept;
+        }
+        excess = last->next;
+        last->next = region_pool;
+        region_pool = head;
+        region_pool_count += kept;
+    }
+    gs_mutex_unlock(&region_pool_mu);
+
+    region->head = NULL;
+    region->tail = NULL;
+    gs_region_free_slabs(excess);
+}
+
+static void gs_region_trim(void)
+{
+    gs_mutex_lock(&region_pool_mu);
+    gs_region_slab *slab = region_pool;
+    region_pool = NULL;
+    region_pool_count = 0;
+    gs_mutex_unlock(&region_pool_mu);
+    gs_region_free_slabs(slab);
 }
 
 void *gc_arena_new(void)

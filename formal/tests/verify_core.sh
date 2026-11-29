@@ -429,6 +429,100 @@ echo "PASS [container_width_lower_bound]"
 echo "PASS [container_execution_uses_core_operands]"
 
 
+# Region descriptors are part of the actual Core dump, including cloned
+# continuations, lifted closure bodies and the separate global initializer.
+"$GEISHA_BIN" --dump-core "$TMP_DIR/region.gscore" -o "$TMP_DIR/region" tests/scope_region.gsa
+test "$(GEISHA_GC_HEAP_WORDS=4096 "$TMP_DIR/region")" = SCOPE_REGION_OK
+"$CHECKER_BIN" "$TMP_DIR/region.gscore"
+(cd formal && lake env lean tests/scope_region.lean)
+
+for fixture in dual combine independent; do
+    case "$fixture" in
+        dual) expected=DUAL_OK; scopes=1; entries=3 ;;
+        combine) expected=252; scopes=1; entries=3 ;;
+        independent) expected=INDEPENDENT_OK; scopes=2; entries=4 ;;
+    esac
+    "$GEISHA_BIN" --dump-core "$TMP_DIR/region-$fixture.gscore" \
+        -o "$TMP_DIR/region-$fixture" "tests/scope_region_$fixture.gsa"
+    test "$(GEISHA_GC_HEAP_WORDS=4096 "$TMP_DIR/region-$fixture")" = "$expected"
+    "$CHECKER_BIN" "$TMP_DIR/region-$fixture.gscore"
+    test "$(grep -c '^    (scope ' "$TMP_DIR/region-$fixture.gscore")" = "$scopes"
+    test "$(grep -c '^    (callee ' "$TMP_DIR/region-$fixture.gscore")" = "$entries"
+done
+echo "PASS [nested_region_families]"
+
+"$GEISHA_BIN" --dump-core "$TMP_DIR/region-global.gscore" \
+    -o "$TMP_DIR/region-global" tests/scope_region_global.gsa
+test "$(GEISHA_GC_HEAP_WORDS=4096 "$TMP_DIR/region-global")" = 31
+"$CHECKER_BIN" "$TMP_DIR/region-global.gscore"
+grep -qE '^    \(callee "\$gs\$region\$[0-9]+\$local" "Chain"\)' "$TMP_DIR/region-global.gscore"
+grep -qE '^    \(fun "\$gs\$region\$[0-9]+\$local" .*\("__glob\$seed" \(adt "Chain"\)\)' "$TMP_DIR/region-global.gscore"
+echo "PASS [out_region_ordinary_global_parameter]"
+
+python3 - "$TMP_DIR" <<'PYTHON'
+from pathlib import Path
+import re
+import sys
+
+root = Path(sys.argv[1])
+core = (root / "region.gscore").read_text()
+scope = '    (scope "guarded" "guardedValues" "Chain")'
+assert scope in core
+assert re.search(r'\(scope "guarded" "__gs_region\$[0-9]+\$guardedValues" "Chain"\)', core)
+assert re.search(r'\(scope "make\.inner\.closure[^"]+" "[^"]*capturedValues" "Chain"\)', core)
+assert '(let "__glob$globalChain" (apply-dir "build"' in core
+assert '"Scanned")' not in core.split('(region-plans', 1)[1].split('(gc-masks', 1)[0]
+
+forged = {
+    "duplicate": core.replace(scope, scope + "\n" + scope, 1),
+    "absent_anchor": core.replace(scope + "\n", "", 1),
+    "scanned_payload": core.replace(scope, scope.replace('"Chain"', '"Scanned"'), 1),
+}
+forged["missing_callee"], n = re.subn(
+    r'^    \(callee "\$gs\$region\$[^"]+\$build" "Chain"\)\n', "", core, count=1, flags=re.M
+)
+assert n == 1
+forged["escaping_call"], n = re.subn(
+    r'\(apply-dir "\$gs\$region\$[^"]+\$total" \(var "guardedValues"\)\)',
+    '(apply-dir "total" (var "guardedValues"))', core, count=1
+)
+assert n == 1
+for case, program in forged.items():
+    assert program != core
+    (root / f"region_{case}.gscore").write_text(program)
+PYTHON
+for case in duplicate absent_anchor scanned_payload missing_callee escaping_call; do
+    if "$CHECKER_BIN" "$TMP_DIR/region_$case.gscore" > "$TMP_DIR/region_$case.log" 2>&1; then
+        echo "FAIL [region_$case]: forged region certificate accepted" >&2
+        exit 1
+    fi
+    grep -Eq 'invalid region ownership|duplicate region certificate|ineligible NoScan|missing Out-Region' \
+        "$TMP_DIR/region_$case.log"
+    echo "PASS [tampered_region_${case}_rejected]"
+done
+"$GEISHA_BIN" verify --src-root . --fn regionFieldCount --fn regionSlotBytes \
+    --dump-core "$TMP_DIR/region_contracts.gscore" src/scope_region.gsa
+"$CHECKER_BIN" --verify-vcg "$TMP_DIR/region_contracts.gscore"
+
+sed 's/^= 0 <= fields \&\& fields <= 16$/= 0 <= fields \&\& fields <= 17/' \
+    src/scope_region.gsa > "$TMP_DIR/wide_region.gsa"
+grep -q '^= 0 <= fields && fields <= 17$' "$TMP_DIR/wide_region.gsa"
+if "$GEISHA_BIN" verify --src-root . --fn regionFieldCount "$TMP_DIR/wide_region.gsa" \
+    > "$TMP_DIR/wide_region.log" 2>&1; then
+    echo "FAIL [region_width_bound]: accepted a seventeen-field node" >&2
+    exit 1
+fi
+grep -q 'fields = 17' "$TMP_DIR/wide_region.log"
+sed 's@^= ((bytes + 7) / 8) \* 8$@= bytes@' src/scope_region.gsa > "$TMP_DIR/unaligned_region.gsa"
+grep -q '^= bytes$' "$TMP_DIR/unaligned_region.gsa"
+if "$GEISHA_BIN" verify --src-root . --fn regionSlotBytes "$TMP_DIR/unaligned_region.gsa" \
+    > "$TMP_DIR/unaligned_region.log" 2>&1; then
+    echo "FAIL [region_word_alignment]: accepted an unaligned slot" >&2
+    exit 1
+fi
+grep -q 'ensures' "$TMP_DIR/unaligned_region.log"
+echo "PASS [region_descriptor_and_layout_contracts]"
+
 # 8. Conformance: INT_MIN / -1 wraps cleanly (no LLVM UB) and div-by-zero traps cleanly
 cat > "$TMP_DIR/div_ov.gsa" << 'EOF'
 use std.str.intToStr
