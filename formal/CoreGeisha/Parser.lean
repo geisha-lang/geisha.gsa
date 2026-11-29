@@ -1,6 +1,7 @@
 import CoreGeisha.Syntax
 import CoreGeisha.Escape
 import CoreGeisha.ScopeAlloc
+import CoreGeisha.ContainerOwnership
 import CoreGeisha.Checker
 
 /-!
@@ -438,6 +439,31 @@ private def parseAdtGcMaskSpec : SExpr → Except String AdtGcMaskSpec
     }
   | other => .error s!"invalid adt-masks entry: {repr other}"
 
+private def parseContainerCell : SExpr → Except String (Ident × Bool)
+  | .list [.atom "cell", name] => return (← expectStr name, false)
+  | .list [.atom "owned", name] => return (← expectStr name, true)
+  | _ => .error "invalid container cell"
+
+private def parseContainerGroup : SExpr → Except String ContainerGroupSpec
+  | .list (.atom "group" :: name :: fields) =>
+    return ⟨← expectStr name, ← fields.mapM parseContainerCell⟩
+  | _ => .error "invalid container group"
+
+private def parseBorrowedParam : List SExpr → Except String (Option (Nat × Option Nat))
+  | [] => .ok none
+  | [index] => do pure (some (← expectNat index, none))
+  | [index, field] => do pure (some (← expectNat index, some (← expectNat field)))
+  | _ => .error "invalid borrowed parameter"
+
+private def parseContainerSpec : SExpr → Except String ContainerSpec
+  | .list [.atom "container", name, .list (.atom "params" :: ps),
+      .list (.atom "groups" :: gs), .list (.atom "slots" :: slots),
+      .list (.atom "buffers" :: buffers), .list (.atom "moves" :: moves)] => do
+    let borrower ← parseBorrowedParam ps
+    return ⟨← expectStr name, borrower, ← gs.mapM parseContainerGroup,
+      ← slots.mapM expectStr, ← buffers.mapM expectStr, ← moves.mapM expectStr⟩
+  | _ => .error "invalid container plan"
+
 private def parseProgramSections (sects : List SExpr) : Except String Program := do
   let mut adts : Option (List AdtDef) := none
   let mut funs : Option (List FunDef) := none
@@ -446,6 +472,7 @@ private def parseProgramSections (sects : List SExpr) : Except String Program :=
   let mut gcMasks : List AdtGcMaskSpec := []
   let mut hasGcMasks : Bool := false
   let mut vcgFormat : Nat := 1
+  let mut containers : List ContainerSpec := []
   for s in sects do
     match s with
     | .list [.atom "vcg-format", n] =>
@@ -458,6 +485,8 @@ private def parseProgramSections (sects : List SExpr) : Except String Program :=
       funs := some (← xs.mapM parseFun)
     | .list (.atom "stack-allocs" :: xs) =>
       stackAllocs := ← xs.mapM parseStackSpec
+    | .list (.atom "container-plans" :: xs) =>
+      containers := ← xs.mapM parseContainerSpec
     | .list (.atom "gc-masks" :: xs) =>
       gcMasks := ← xs.mapM parseAdtGcMaskSpec
       hasGcMasks := true
@@ -465,6 +494,7 @@ private def parseProgramSections (sects : List SExpr) : Except String Program :=
       throw s!"unknown program section: {repr other}"
   match adts, funs with
   | some a, some f =>
+    checkContainerPlans a f containers
     pure {
       adts := a
       funs := f

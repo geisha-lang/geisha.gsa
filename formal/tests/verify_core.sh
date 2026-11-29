@@ -321,6 +321,114 @@ grep -Eq '\(scope-let array \(stack 56\) "__gs_scope\$[0-9]+\$(\$co\$[0-9]+\$)?g
 "$CHECKER_BIN" "$TMP_DIR/scoped_guard.gscore"
 echo "PASS [guarded_match_scoped_continuation]"
 
+# Container certificates cover the live native plan and its original aliases.
+"$GEISHA_BIN" --dump-core "$TMP_DIR/containers.gscore" -o "$TMP_DIR/containers" tests/owned_container.gsa
+test "$(GEISHA_GC_HEAP_WORDS=4096 "$TMP_DIR/containers")" = OWNED_CONTAINER_OK
+"$CHECKER_BIN" "$TMP_DIR/containers.gscore"
+"$GEISHA_BIN" --dump-core "$TMP_DIR/container_aliases.gscore" -o "$TMP_DIR/container_aliases" tests/public_container_alias.gsa
+test "$(GEISHA_GC_HEAP_WORDS=4096 "$TMP_DIR/container_aliases")" = PUBLIC_ALIAS_OK
+"$CHECKER_BIN" "$TMP_DIR/container_aliases.gscore"
+"$GEISHA_BIN" --dump-core "$TMP_DIR/container_edges.gscore" -o "$TMP_DIR/container_edges" tests/container_cert_edges.gsa
+test "$(GEISHA_GC_HEAP_WORDS=4096 "$TMP_DIR/container_edges")" = CONTAINER_CERT_EDGES_OK
+"$CHECKER_BIN" "$TMP_DIR/container_edges.gscore"
+# Rename just one projection to produce the positive control for the forged certificate.
+sed 's/Pocket(_, c) -> cellSet(c, 42)/Pocket(_, other) -> cellSet(other, 42)/' \
+    tests/container_cert_edges.gsa > "$TMP_DIR/unique_projections.gsa"
+"$GEISHA_BIN" --dump-core "$TMP_DIR/unique_projections.gscore" -o "$TMP_DIR/unique_projections" "$TMP_DIR/unique_projections.gsa"
+test "$(GEISHA_GC_HEAP_WORDS=4096 "$TMP_DIR/unique_projections")" = CONTAINER_CERT_EDGES_OK
+"$CHECKER_BIN" "$TMP_DIR/unique_projections.gscore"
+"$GEISHA_BIN" --dump-core "$TMP_DIR/guarded_container.gscore" -o "$TMP_DIR/guarded_container" tests/guarded_container.gsa
+test "$(GEISHA_GC_HEAP_WORDS=4096 "$TMP_DIR/guarded_container")" = GUARD_OK
+"$CHECKER_BIN" "$TMP_DIR/guarded_container.gscore"
+python3 - "$TMP_DIR" <<'PYTHON'
+from pathlib import Path
+import re
+import sys
+
+root = Path(sys.argv[1])
+core = (root / "containers.gscore").read_text()
+assert '(group "p" (owned "contents") (cell "size"))' in core
+assert '(container "$gs$owned$0$0$addPocket" (params 0 0)' in core
+assert '(container "$gs$borrow$0$std.map.intMapInsert_String" (params 0)' in core
+bad_mode, count = re.subn(r'(\(group "map" )\(cell ', r'\1(owned ', core, count=1)
+assert count == 1
+(root / "bad_container_scanned.gscore").write_text(bad_mode)
+old_use = '(cell-set (var "contents") (var "grown"))'
+stale = '(block ' + old_use + ' (apply-dir "$gs$scope$arrayLen$1" (var "old")) (lit-unit))'
+lines = core.splitlines()
+for i, line in enumerate(lines):
+    if '(fun "$gs$owned$0$0$addPocket"' in line:
+        assert old_use in line
+        lines[i] = line.replace(old_use, stale, 1)
+        break
+else:
+    raise AssertionError("expected a real owned resize")
+(root / "bad_container_dangling.gscore").write_text("\n".join(lines) + "\n")
+removed, count = re.subn(r'^    \(container "\$gs\$owned\$0\$0\$addPocket".*\n', '', core, count=1, flags=re.M)
+assert count == 1
+(root / "bad_container_missing.gscore").write_text(removed)
+
+edges = (root / "container_edges.gscore").read_text()
+for caller, project in [('nestedCaller', 'nestedProject'), ('nestedRebindCaller', 'nestedRebind')]:
+    assert f'(container "{caller}" (params) (groups (group "p" (cell "contents") (cell "size")))' in edges
+    assert f'(container "$gs$borrow$0${project}" (params 0)' in edges
+    assert f'owned$0$0${project}' not in edges
+assert not re.search(r'\(container "\$gs\$[^"]*\$branchTouch"', edges)
+assert '(container "twin" (params) (groups (group "a" (owned "aa") (cell "an")) (group "b" (owned "ba") (cell "bn")))' in edges
+assert re.search(r'\(container "mixed".*\(group "p" \(owned "contents"\).*\(group "buf" \(owned ', edges)
+assert '(container "main" (params) (groups (group "current" (owned "contents") (cell "size")))' in edges
+assert re.search(r'\(fun "main" .*\(let "__glob\$globalPocket" \(let "contents"', edges)
+lifted = re.search(r'\(container "(make\.inner\.closure[^"]*)" .*\(owned ', edges)
+assert lifted and '$flat$' not in lifted[1]
+assert re.search(r'\(fun "' + re.escape(lifted[1]) + r'" .*\$seed" int\)', edges)
+
+unique = (root / "unique_projections.gscore").read_text()
+borrower = '$gs$owned$0$0$branchTouch'
+assert f'(container "{borrower}" (params 0 0)' in unique
+lines = unique.splitlines()
+for i, line in enumerate(lines):
+    if f'(fun "{borrower}"' in line:
+        assert '(pvar "c") wild' in line and 'wild (pvar "other")' in line
+        # Keep the certificate's name sets consistent with both Core projections.
+        lines[i] = line.replace('"other"', '"c"')
+    if f'(container "{borrower}"' in line:
+        assert ' "other"' in line
+        lines[i] = line.replace(' "other"', '')
+(root / "bad_container_branch_bind.gscore").write_text("\n".join(lines) + "\n")
+
+guarded = (root / "guarded_container.gscore").read_text()
+assert re.search(r'\(container "\$gs\$owned\$0\$0\$setLength" .*\(slots "lengthSlot" "__gs_container\$[0-9]+\$lengthSlot"\)', guarded)
+assert re.search(r'\(container "\$gs\$owned\$0\$0\$replaceItems" .*'
+                 r'\(slots "storage" "__gs_container\$[0-9]+\$storage"\) '
+                 r'\(buffers "storage" "__gs_container\$[0-9]+\$storage"\) '
+                 r'\(moves "replacement" "__gs_container\$[0-9]+\$replacement"\)', guarded)
+PYTHON
+for case in scanned dangling missing branch_bind; do
+    if "$CHECKER_BIN" "$TMP_DIR/bad_container_$case.gscore" > "$TMP_DIR/bad_container_$case.log" 2>&1; then
+        echo "FAIL [container_$case]: forged container certificate accepted" >&2
+        exit 1
+    fi
+    grep -Eq 'invalid container ownership|missing container borrower certificate' "$TMP_DIR/bad_container_$case.log"
+    echo "PASS [tampered_container_${case}_rejected]"
+done
+"$GEISHA_BIN" verify --src-root . --fn groupWidth --fn scalarBufferPosition \
+    --fn byteCopyPosition --fn advanceBufferEpoch --fn joinBufferEpoch src/unique_container.gsa
+"$GEISHA_BIN" verify --src-root . --fn containerCellFlagOffset src/codegen.gsa
+
+sed 's/^= 2 <= fields \&\& fields <= 8$/= 1 <= fields \&\& fields <= 8/' \
+    src/unique_container.gsa > "$TMP_DIR/container_wrong_width.gsa"
+grep -q '^= 1 <= fields && fields <= 8$' "$TMP_DIR/container_wrong_width.gsa"
+if "$GEISHA_BIN" verify --src-root . --fn groupWidth "$TMP_DIR/container_wrong_width.gsa" \
+    > "$TMP_DIR/container_wrong_width.log" 2>&1; then
+    echo "FAIL [container_width_lower_bound]: accepted a one-cell group" >&2
+    exit 1
+fi
+grep -q 'ensures' "$TMP_DIR/container_wrong_width.log"
+echo "PASS [container_width_lower_bound]"
+(cd formal && lake env lean tests/container_execution.lean)
+echo "PASS [container_execution_uses_core_operands]"
+
+
 # 8. Conformance: INT_MIN / -1 wraps cleanly (no LLVM UB) and div-by-zero traps cleanly
 cat > "$TMP_DIR/div_ov.gsa" << 'EOF'
 use std.str.intToStr
