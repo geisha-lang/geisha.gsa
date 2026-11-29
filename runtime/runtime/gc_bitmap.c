@@ -2760,6 +2760,22 @@ typedef struct {
     gc_arena_block_t *head;
 } gc_arena_t;
 
+/* Compiler-owned atomic storage. Only the compiler may free it. */
+void *gs_scoped_alloc(int64_t bytes)
+{
+    void *memory = malloc(bytes > 0 ? (size_t)bytes : 1u);
+    if (memory == NULL) {
+        fprintf(stderr, "Geisha scoped allocation failed\n");
+        abort();
+    }
+    return memory;
+}
+
+void gs_scoped_free(void *memory)
+{
+    free(memory);
+}
+
 void *gc_arena_new(void)
 {
     gc_arena_t *a = (gc_arena_t *)malloc(sizeof(gc_arena_t));

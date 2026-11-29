@@ -1084,6 +1084,41 @@ void *gc_foreign_ptr_get(void *fp_void)
     return *(void **)fp_void;
 }
 
+/* Keep scoped blocks outside GC segments and their rebuilt free lists. */
+typedef struct wasm_scoped_block_t {
+    uint32_t capacity;
+    struct wasm_scoped_block_t *next;
+} wasm_scoped_block_t;
+
+static wasm_scoped_block_t *gs_scoped_bins[NUM_FREE_BINS];
+
+void *gs_scoped_alloc(int64_t bytes)
+{
+    if (bytes > UINT32_MAX - WASM_PAGE_BYTES) __builtin_trap();
+    uint32_t capacity = bytes > 0 ? align8((uint32_t)bytes) : 8u;
+    uint32_t bin = free_bin_index(capacity);
+    wasm_scoped_block_t **slot = &gs_scoped_bins[bin];
+    while (*slot != NULL && (*slot)->capacity < capacity) {
+        slot = &(*slot)->next;
+    }
+    if (*slot != NULL) {
+        wasm_scoped_block_t *block = *slot;
+        *slot = block->next;
+        return block + 1;
+    }
+    wasm_scoped_block_t *block = gs_raw_bump(capacity + sizeof(*block));
+    block->capacity = capacity;
+    return block + 1;
+}
+
+void gs_scoped_free(void *memory)
+{
+    wasm_scoped_block_t *block = (wasm_scoped_block_t *)memory - 1;
+    uint32_t bin = free_bin_index(block->capacity);
+    block->next = gs_scoped_bins[bin];
+    gs_scoped_bins[bin] = block;
+}
+
 void *gc_arena_new(void)
 {
     return (void *)1;

@@ -8410,6 +8410,46 @@ case "$T51_BADLOCK_OUT" in
     *) echo "FAIL [project_corrupt_lock_error]: expected TOML error on corrupt geisha.lock, got: $T51_BADLOCK_OUT" >&2; exit 1 ;;
 esac
 
+# Scoped array/string lowering and escape boundaries.
+"$GEISHA_BIN" -e -o "$TMP_DIR/scope_alloc.ll" tests/scope_alloc.gsa
+FIXED_SCOPE_IR="$(sed -n '/^define .*@fixedScratch(/,/^}/p' "$TMP_DIR/scope_alloc.ll")"
+assert_eq "scoped_fixed_slot" 1 "$(printf '%s\n' "$FIXED_SCOPE_IR" | grep -c 'alloca \[7 x i64\]')"
+SCOPED_ALLOCS="$(grep -c 'call ptr @gs_scoped_alloc' "$TMP_DIR/scope_alloc.ll")"
+SCOPED_FREES="$(grep -c 'call void @gs_scoped_free' "$TMP_DIR/scope_alloc.ll")"
+test "$SCOPED_ALLOCS" -gt 0
+assert_eq "scoped_allocations_balanced" "$SCOPED_ALLOCS" "$SCOPED_FREES"
+"$GEISHA_BIN" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/scope_alloc$EXE_EXT" tests/scope_alloc.gsa
+assert_eq "scoped_alloc_escape_boundaries" "SCOPE_ALLOC_OK" \
+    "$(GEISHA_GC_HEAP_WORDS=4096 GEISHA_THREADS=4 "$TMP_DIR/scope_alloc$EXE_EXT")"
+if [ -f ./build/wasm_rt.o ] && command -v node >/dev/null 2>&1; then
+    cat > "$TMP_DIR/scope_wasm.gsa" << 'EOF'
+pub def probe(n: Int): Int = {
+    let storage = arrayNew(n, 0);
+    let phrase = strSlice("scope", 0, 3);
+    arraySet(storage, n - 1, n);
+    arrayGet(storage, n - 1) + strLen(phrase)
+}
+
+def main(): Void = ()
+EOF
+    "$GEISHA_BIN" --target wasm32 --runtime ./build/wasm_rt.o -o "$TMP_DIR/scope_wasm.wasm" "$TMP_DIR/scope_wasm.gsa"
+    OUT_WASM_SCOPE="$(node -e '
+        const fs = require("node:fs");
+        WebAssembly.instantiate(fs.readFileSync(process.argv[1]), { env: { gs_log() {} } })
+            .then(({ instance: { exports: x } }) => {
+                x.__geisha_init();
+                if (x.probe(12) !== 15 || x.probe(4096) !== 4099) process.exit(1);
+                const used = x.memory.buffer.byteLength;
+                for (let i = 0; i < 200; i++) {
+                    if (x.probe(4096) !== 4099) process.exit(1);
+                }
+                console.log(used === x.memory.buffer.byteLength ? "reused" : "grew");
+            });
+        ' "$TMP_DIR/scope_wasm.wasm")"
+    assert_eq "wasm32_scoped_blocks_reused" "reused" "$OUT_WASM_SCOPE"
+fi
+PASS=$((PASS + 1))
+
 # Bootstrap IR target-independence: zero target-specific SIMD intrinsic declarations/calls in `./build/stage2.ll`
 if [ -f "./build/stage2.ll" ]; then
     if grep -q '^declare .*@llvm\.aarch64\.\|^declare .*@llvm\.x86\.' ./build/stage2.ll; then

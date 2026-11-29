@@ -328,4 +328,29 @@ if [ "$OUT_T1" != "CONC_SAN_OK" ]; then
 fi
 echo "PASS [tsan_conc_gc_stress]: $OUT_T1"
 
+# Mark generated functions explicitly so Clang instruments the incoming IR.
+"$GEISHA_BIN" -e -o "$TMP_DIR/scope_alloc.ll" tests/scope_alloc.gsa
+for sanitizer in asan tsan; do
+    if [ "$sanitizer" = asan ]; then
+        attribute=sanitize_address
+        flags="$ASAN_FLAGS"
+    else
+        attribute=sanitize_thread
+        flags="$TSAN_FLAGS"
+    fi
+    sed "s/^\(define .*\) nounwind {/\1 nounwind $attribute {/" "$TMP_DIR/scope_alloc.ll" \
+        > "$TMP_DIR/scope_alloc_$sanitizer.ll"
+    "$CC" $COMMON_CFLAGS $flags -Wno-override-module -pthread \
+        -x ir "$TMP_DIR/scope_alloc_$sanitizer.ll" \
+        -x none "$TMP_DIR/libgeisha_rt_$sanitizer.a" $HOST_CC_LIBS \
+        -o "$TMP_DIR/scope_alloc_$sanitizer"
+    OUT_SCOPE="$(ASAN_OPTIONS="$ASAN_ENV" UBSAN_OPTIONS="$UBSAN_ENV" TSAN_OPTIONS="$TSAN_ENV" \
+        GEISHA_GC_HEAP_WORDS=4096 GEISHA_THREADS=4 "$TMP_DIR/scope_alloc_$sanitizer")"
+    if [ "$OUT_SCOPE" != "SCOPE_ALLOC_OK" ]; then
+        echo "FAIL [${sanitizer}_scope_alloc]: expected SCOPE_ALLOC_OK, got '$OUT_SCOPE'" >&2
+        exit 1
+    fi
+    echo "PASS [${sanitizer}_scope_alloc]: $OUT_SCOPE"
+done
+
 echo "All ASan + UBSan + TSan runtime & LLVM IR stress checks passed with zero diagnostics!"

@@ -29,7 +29,8 @@ use core.{
     ClosureSpec, TaggedTerm, MkTerm, CoreArm, Term,
     TmLit, TmVar, TmGlobalVar, TmTuple, TmBlock, TmMakeCls, TmApplyCls, TmApplyDir,
     TmBin, TmUn, TmLet, TmIf, TmWhile, TmMatch, TmMakeData, TmGetTag,
-    FunDef, GlobalValDef, EscapeInfo, CoreProgram, extractTypeArgs
+    FunDef, GlobalValDef, EscapeInfo, CoreProgram, extractTypeArgs,
+    ScalarArray, RawBytes, CopiedString, ScopeStack, ScopeScratch, ScopeFree, scopedAllocPlan, scopeSlotLimit
 }
 use codegen.{initCodegenLayoutContext, computeCodegenVariantGcMaskSExpr, parseSimdType}
 
@@ -1967,6 +1968,14 @@ def isKnownCoreIntrinsic(name: String): Bool =
     || name == "__concTaskIsReady" || name == "__concTaskWaitAny"
     || name == "__concNumCpu" || name == "__concSleepMs" || name == "__concActorStop"
 
+// Reserve an origin tag for primitives on which the scope checker relies.
+def scopeIntrinsicName(name: String): Bool =
+    name == "arrayNew" || name == "arrayNewZeroed" || name == "arrayLen"
+    || name == "arrayGet" || name == "arraySet" || name == "arrayClearSlot"
+    || name == "ptrAllocBytes" || name == "ptrByteAt" || name == "ptrSetByte"
+    || name == "strLen" || name == "strByteAt" || name == "strSlice"
+    || name == "strConcat" || name == "printLn"
+
 def getOrRegisterCoreExtern(
     ctx: DumpCtx,
     rawName: String,
@@ -2014,15 +2023,17 @@ def getOrRegisterCoreExtern(
     match strMapGet(ctx.dcExternMap, sigKey) {
         Some(existing) -> existing,
         None -> {
+            let stem = if (scopeIntrinsicName(rawName) && !strMapContains(ctx.dcProg.coreExterns, rawName))
+                "$gs$scope$" + rawName else rawName;
             let chosen =
-                if (!strMapContains(ctx.dcUsedFnNames, rawName)) rawName
+                if (!strMapContains(ctx.dcUsedFnNames, stem)) stem
                 else {
                     let k = cellNew(1);
-                    let cand = cellNew(rawName + "$1");
+                    let cand = cellNew(stem + "$1");
                     while (strMapContains(ctx.dcUsedFnNames, cellGet(cand))) {
                         let nextK = cellGet(k) + 1;
                         cellSet(k, nextK);
-                        cellSet(cand, rawName + "$" + intToStr(nextK))
+                        cellSet(cand, stem + "$" + intToStr(nextK))
                     };
                     cellGet(cand)
                 };
@@ -2764,7 +2775,22 @@ def emitCoreTerm(ctx: DumpCtx, b: StringBuf, tm: TaggedTerm): Void = match tm.tn
         bufPushByte(b, 41)
     },
     TmLet(vd, e1, e2) -> {
-        bufPushStr(b, "(let ");
+        match scopedAllocPlan(ctx.dcProg.coreEscape, cellGet(ctx.dcCurFn), vd.vname) {
+            None -> bufPushStr(b, "(let "),
+            Some(plan) -> {
+                bufPushStr(b, "(scope-let ");
+                bufPushStr(b, match plan.sapKind {
+                    ScalarArray -> "array ",
+                    RawBytes -> "bytes ",
+                    CopiedString -> "string ",
+                });
+                bufPushStr(b, match plan.sapStrategy {
+                    ScopeStack(bytes) -> "(stack " + intToStr(bytes) + ") ",
+                    ScopeScratch -> "(scratch " + intToStr(scopeSlotLimit()) + ") ",
+                    ScopeFree -> "free ",
+                })
+            },
+        };
         pushQuotedStr(b, vd.vname);
         bufPushByte(b, 32);
         emitCoreTerm(ctx, b, e1);

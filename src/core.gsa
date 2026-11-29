@@ -7,7 +7,7 @@ use std.result.{Result, Ok, Err}
 use std.list.{listRev, listAppend, listLen}
 use std.control.{fmap, (>>=)}
 use std.vec.{Vec, vecNew, vecPush, vecLen, vecGetOr}
-use std.map.{StrMap, strMapNew, strMapGet, strMapInsert, strMapContains}
+use std.map.{StrMap, strMapNew, strMapGet, strMapInsert, strMapContains, strMapRemove, strMapLen}
 use std.str.{intToStr, strStartsWith}
 use ast.{
     Type, TyVoid, TyVar, TyCon, TyArr, TyTuple, TyComp, isModeVarName,
@@ -153,11 +153,18 @@ pub data ExternDef {
     MkExternDef { extName: String, extLink: String, extTy: Type, extNoAlloc: Bool, extIsFnPtr: Bool },
 }
 
+pub data AllocStrategy { ScopeStack(Int), ScopeScratch, ScopeFree }
+
+pub data ScopedAllocKind { ScalarArray, RawBytes, CopiedString }
+
+pub data ScopedAllocPlan { sapKind: ScopedAllocKind, sapStrategy: AllocStrategy }
+
 pub data EscapeInfo {
     MkEscapeInfo {
         escRecAdts: StrMap Bool,
         escFnStackVars: StrMap (StrMap Bool),
         escFnHasStack: StrMap Bool,
+        escFnScopedAllocs: StrMap (StrMap ScopedAllocPlan),
     },
 }
 
@@ -4113,11 +4120,27 @@ def taintUnionForVars(vars: List String, taints: StrMap (List Int)): List Int = 
     cellGet(u)
 }
 
+// Parameter effects are ordered from a synchronous borrow to unconstrained use.
+data EscapeLevel { Borrowed, Returned, Captured, Unrestricted }
+
+verified def escapeRank(level: EscapeLevel): Int
+    ensures res -> 0 <= res && res <= 3
+= match level {
+    Borrowed -> 0,
+    Returned -> 1,
+    Captured -> 2,
+    Unrestricted -> 3,
+}
+
+verified def joinEscape(left: EscapeLevel, right: EscapeLevel): EscapeLevel
+    ensures res -> escapeRank(res) >= escapeRank(left) && escapeRank(res) >= escapeRank(right)
+= if (escapeRank(left) >= escapeRank(right)) left else right
+
 def analyzeParamEscapesInTerm(
     tm: TaggedTerm,
     taints: StrMap (List Int),
-    escapesArr: MutArray Int,
-    knownEscapes: StrMap (MutArray Int),
+    escapesArr: MutArray EscapeLevel,
+    knownEscapes: StrMap (MutArray EscapeLevel),
     recAdts: StrMap Bool,
     inTail: Bool
 ): Void = match tm.tnode {
@@ -4129,7 +4152,7 @@ def analyzeParamEscapesInTerm(
                     while (match cellGet(cur) { Nil -> false, _ -> true }) {
                         match cellGet(cur) {
                             Cons(idx, r) -> {
-                                arraySet(escapesArr, idx, maxInt(arrayGet(escapesArr, idx), 1));
+                                arraySet(escapesArr, idx, joinEscape(arrayGet(escapesArr, idx), Returned));
                                 cellSet(cur, r)
                             },
                             Nil -> (),
@@ -4164,7 +4187,7 @@ def analyzeParamEscapesInTerm(
                             while (match cellGet(ct) { Nil -> false, _ -> true }) {
                                 match cellGet(ct) {
                                     Cons(idx, rt) -> {
-                                        arraySet(escapesArr, idx, maxInt(arrayGet(escapesArr, idx), 2));
+                                        arraySet(escapesArr, idx, joinEscape(arrayGet(escapesArr, idx), Captured));
                                         cellSet(ct, rt)
                                     },
                                     Nil -> (),
@@ -4185,7 +4208,8 @@ def analyzeParamEscapesInTerm(
         analyzeParamEscapesInTerm(body, taints, escapesArr, knownEscapes, recAdts, inTail)
     },
     TmLet(vd, val, body) -> {
-        let rhsTaint = taintUnionForVars(varsOfTerm(val), taints);
+        let rhsTaint = if (scopeScalar(schemeBody(val.tscm))) Nil
+            else taintUnionForVars(varsOfTerm(val), taints);
         match rhsTaint {
             Nil -> (),
             rt -> strMapInsert(taints, vd.vname, rt),
@@ -4209,9 +4233,12 @@ def analyzeParamEscapesInTerm(
                                 Cons(pidx, rt) -> {
                                     if (i < cLen) {
                                         let ce = arrayGet(calleeEsc, i);
-                                        if (ce >= 2) arraySet(escapesArr, pidx, 3)
-                                        else if (ce == 1 && inTail) arraySet(escapesArr, pidx, maxInt(arrayGet(escapesArr, pidx), 1))
-                                        else ()
+                                        match ce {
+                                            Borrowed -> (),
+                                            Returned -> if (inTail) arraySet(escapesArr, pidx, joinEscape(arrayGet(escapesArr, pidx), Returned)) else (),
+                                            Captured -> arraySet(escapesArr, pidx, Unrestricted),
+                                            Unrestricted -> arraySet(escapesArr, pidx, Unrestricted),
+                                        }
                                     } else ();
                                     cellSet(ct, rt)
                                 },
@@ -4236,7 +4263,7 @@ def analyzeParamEscapesInTerm(
                         while (match cellGet(ct) { Nil -> false, _ -> true }) {
                             match cellGet(ct) {
                                 Cons(pidx, rt) -> {
-                                    arraySet(escapesArr, pidx, 3);
+                                    arraySet(escapesArr, pidx, Unrestricted);
                                     cellSet(ct, rt)
                                 },
                                 Nil -> (),
@@ -4261,7 +4288,7 @@ def analyzeParamEscapesInTerm(
                     while (match cellGet(ct) { Nil -> false, _ -> true }) {
                         match cellGet(ct) {
                             Cons(pidx, rt) -> {
-                                arraySet(escapesArr, pidx, 3);
+                                arraySet(escapesArr, pidx, Unrestricted);
                                 cellSet(ct, rt)
                             },
                             Nil -> (),
@@ -4296,7 +4323,7 @@ def analyzeParamEscapesInTerm(
             while (match cellGet(ct) { Nil -> false, _ -> true }) {
                 match cellGet(ct) {
                     Cons(pidx, rt) -> {
-                        arraySet(escapesArr, pidx, maxInt(arrayGet(escapesArr, pidx), 1));
+                        arraySet(escapesArr, pidx, joinEscape(arrayGet(escapesArr, pidx), Returned));
                         cellSet(ct, rt)
                     },
                     Nil -> (),
@@ -4362,7 +4389,7 @@ def analyzeParamEscapesInTerm(
     _ -> (),
 }
 
-def intArraysEqual(a: MutArray Int, b: MutArray Int): Bool = {
+def escapeArraysEqual(a: MutArray EscapeLevel, b: MutArray EscapeLevel): Bool = {
     let n = arrayLen(a);
     if (n != arrayLen(b)) false
     else {
@@ -4370,7 +4397,7 @@ def intArraysEqual(a: MutArray Int, b: MutArray Int): Bool = {
         let eq = cellNew(true);
         while (cellGet(i) < n && cellGet(eq)) {
             let idx = cellGet(i);
-            if (arrayGet(a, idx) != arrayGet(b, idx)) cellSet(eq, false) else ();
+            if (escapeRank(arrayGet(a, idx)) != escapeRank(arrayGet(b, idx))) cellSet(eq, false) else ();
             cellSet(i, idx + 1)
         };
         cellGet(eq)
@@ -4651,7 +4678,7 @@ def analyzeAllocEscapes(
     allocMap: StrMap (Bool, List String),
     escaping: StrMap Bool,
     escList: Cell (List String),
-    allParamEscapes: StrMap (MutArray Int),
+    allParamEscapes: StrMap (MutArray EscapeLevel),
     recAdts: StrMap Bool,
     inTail: Bool,
     allowCellOps: Bool
@@ -4742,7 +4769,12 @@ def analyzeAllocEscapes(
                         let argEscapes =
                             if (i < cLen) {
                                 let ce = arrayGet(calleeEsc, i);
-                                if (ce >= 2) true else if (ce == 1) inTail else false
+                                match ce {
+                                    Borrowed -> false,
+                                    Returned -> inTail,
+                                    Captured -> true,
+                                    Unrestricted -> true,
+                                }
                             } else true;
                         if (argEscapes) markVarsEscaping(varsOfTerm(arg), allocMap, escaping, escList) else ();
                         analyzeAllocEscapes(arg, allocMap, escaping, escList, allParamEscapes, recAdts, argEscapes, allowCellOps);
@@ -5201,6 +5233,257 @@ def isVerifiedStackCellInFn(fd: FunDef, fns: StrMap FunDef, x: String): Bool = {
     !cellGet(badParam) && escCheckStackVarInTerm(fns, fd.fnBody, x)
 }
 
+// Widths are target-independent for the primitive values that can be
+// stored without exposing GC pointers. Ptr and String are not scalars here.
+pub def scalarStorageBytes(ty: Type): Option Int = match ty {
+    TyVoid -> Some(1),
+    TyCon(name) -> match name {
+        "Int" -> Some(4),
+        "Int64" -> Some(8),
+        "Float" -> Some(8),
+        "Float32" -> Some(4),
+        "Char" -> Some(1),
+        "Bool" -> Some(1),
+        "Void" -> Some(1),
+        _ -> None,
+    },
+    _ -> None,
+}
+
+def scopeScalar(ty: Type): Bool = match scalarStorageBytes(ty) {
+    Some(_) -> true,
+    None -> false,
+}
+
+pub verified def scopeSlotLimit(): Int
+    ensures bytes -> bytes == 256
+= 256
+
+verified def fitsScopeSlot(bytes: Int): Bool
+    ensures ok -> ok == (bytes >= 0 && bytes <= 256)
+= bytes >= 0 && bytes <= scopeSlotLimit()
+
+def scopedBytes(bytes: Int): AllocStrategy =
+    if (fitsScopeSlot(bytes)) ScopeStack(bytes) else ScopeFree
+
+def scopedArrayPlan(length: TaggedTerm, ty: Type): Option ScopedAllocPlan = match ty {
+    TyComp(TyCon("MutArray"), element) -> match scalarStorageBytes(element) {
+        Some(width) -> {
+            let header = 8;
+            let maxLength = (scopeSlotLimit() - header) / width;
+            let strategy = match length.tnode {
+                TmLit(LitInt(n)) if (n >= 0 && n <= maxLength) -> ScopeStack(header + width * n),
+                TmLit(LitInt(_)) -> ScopeFree,
+                _ -> ScopeScratch,
+            };
+            Some(ScopedAllocPlan { sapKind: ScalarArray, sapStrategy: strategy })
+        },
+        None -> None,
+    },
+    _ -> None,
+}
+
+def scopedAllocation(val: TaggedTerm, scope: ScopeSearch): Option ScopedAllocPlan =
+    match val.tnode {
+        TmApplyDir(vd, Cons(n, _)) -> {
+            let plan = match vd.vname {
+                "arrayNew" -> scopedArrayPlan(n, schemeBody(val.tscm)),
+                "arrayNewZeroed" -> scopedArrayPlan(n, schemeBody(val.tscm)),
+                "ptrAllocBytes" -> match n.tnode {
+                    TmLit(LitInt(bytes)) if (bytes >= 0) ->
+                        Some(ScopedAllocPlan { sapKind: RawBytes, sapStrategy: scopedBytes(bytes) }),
+                    TmLit(LitInt(_)) -> None,
+                    _ -> Some(ScopedAllocPlan { sapKind: RawBytes, sapStrategy: ScopeScratch }),
+                },
+                "strConcat" -> Some(ScopedAllocPlan { sapKind: CopiedString, sapStrategy: ScopeScratch }),
+                "strSlice" -> Some(ScopedAllocPlan { sapKind: CopiedString, sapStrategy: ScopeScratch }),
+                _ -> None,
+            };
+            match plan {
+                Some(_) if (isShadowedBuiltin(vd.vname, scope.ssFns, scope.ssExterns)) -> None,
+                _ -> plan,
+            }
+        },
+        TmBin(OpAdd, a, _) -> match schemeBody(a.tscm) {
+            TyCon("String") -> Some(ScopedAllocPlan { sapKind: CopiedString, sapStrategy: ScopeScratch }),
+            _ -> None,
+        },
+        _ -> None,
+    }
+
+data ScopeSearch {
+    ssFns: StrMap FunDef,
+    ssExterns: StrMap ExternDef,
+    ssSeen: StrMap Bool,
+    ssPlans: StrMap ScopedAllocPlan,
+}
+
+data ScopedUse { suBinding: String, suKind: ScopedAllocKind, suSearch: ScopeSearch }
+
+// Calls borrow only at the specified positions. In particular the value
+// operand of a mutation never borrows. Unknown calls, including externs,
+// must pass the ordinary recursive use check on every argument.
+def isScopedBorrow(kind: ScopedAllocKind, name: String, index: Int): Bool = match kind {
+    ScalarArray -> index == 0 && (name == "arrayLen" || name == "arrayGet"
+        || name == "arraySet" || name == "arrayClearSlot"),
+    RawBytes -> index == 0 && (name == "ptrByteAt" || name == "ptrSetByte"),
+    CopiedString -> (index == 0 && (name == "strLen" || name == "strByteAt"
+        || name == "strSlice" || name == "printLn")) || (index < 2 && name == "strConcat"),
+}
+
+def isScopedVar(scopeUse: ScopedUse, tm: TaggedTerm): Bool = match tm.tnode {
+    TmVar(name) -> name == scopeUse.suBinding,
+    _ -> false,
+}
+
+def scopedUses(tm: TaggedTerm, scopeUse: ScopedUse): Bool = match tm.tnode {
+    TmVar(name) -> name != scopeUse.suBinding,
+    TmLit(_) -> true,
+    TmGlobalVar(_) -> true,
+    TmTuple(items) -> scopedUsesInList(items, scopeUse),
+    TmBlock(items) -> scopedUsesInList(items, scopeUse),
+    TmMakeCls(vd, spec, body) ->
+        escClsFreeOfVar(scopeUse.suSearch.ssFns, vd, spec, scopeUse.suBinding) && scopedUses(body, scopeUse),
+    TmApplyCls(fn, args) -> scopedUses(fn, scopeUse) && scopedUsesInList(args, scopeUse),
+    TmApplyDir(vd, args) -> scopedUsesInArgs(args, scopeUse, vd.vname, 0),
+    TmBin(_, lhs, rhs) ->
+        match (scopeUse.suKind, schemeBody(lhs.tscm)) {
+            (CopiedString, TyCon("String")) ->
+                (isScopedVar(scopeUse, lhs) || scopedUses(lhs, scopeUse))
+                && (isScopedVar(scopeUse, rhs) || scopedUses(rhs, scopeUse)),
+            _ -> scopedUses(lhs, scopeUse) && scopedUses(rhs, scopeUse),
+        },
+    TmUn(_, value) -> scopedUses(value, scopeUse),
+    TmGetTag(value) -> scopedUses(value, scopeUse),
+    TmLet(vd, val, body) ->
+        vd.vname != scopeUse.suBinding && scopedUses(val, scopeUse) && scopedUses(body, scopeUse),
+    TmIf(cond, yes, no) -> scopedUses(cond, scopeUse) && scopedUses(yes, scopeUse) && scopedUses(no, scopeUse),
+    TmWhile(cond, body) -> scopedUses(cond, scopeUse) && scopedUses(body, scopeUse),
+    TmMatch(value, arms) -> scopedUses(value, scopeUse) && scopedUsesInArms(arms, scopeUse),
+    TmMakeData(_, _, fields, _, _) -> scopedUsesInList(fields, scopeUse),
+}
+
+def scopedUsesInList(items: List TaggedTerm, scopeUse: ScopedUse): Bool = match items {
+    Nil -> true,
+    Cons(h, t) -> scopedUses(h, scopeUse) && scopedUsesInList(t, scopeUse),
+}
+
+def scopedUsesInArgs(items: List TaggedTerm, scopeUse: ScopedUse, name: String, index: Int): Bool = match items {
+    Nil -> true,
+    Cons(h, t) ->
+        (if (isScopedVar(scopeUse, h)) {
+            isScopedBorrow(scopeUse.suKind, name, index)
+                && !isShadowedBuiltin(name, scopeUse.suSearch.ssFns, scopeUse.suSearch.ssExterns)
+        } else scopedUses(h, scopeUse))
+        && scopedUsesInArgs(t, scopeUse, name, index + 1),
+}
+
+def scopedUsesInArms(arms: List CoreArm, scopeUse: ScopedUse): Bool = match arms {
+    Nil -> true,
+    Cons(a, t) ->
+        !escPatBindsName(a.caPat, scopeUse.suBinding)
+        && (match a.caGuard { Some(g) -> scopedUses(g, scopeUse), None -> true })
+        && scopedUses(a.caBody, scopeUse) && scopedUsesInArms(t, scopeUse),
+}
+
+def collectScopedPlans(tm: TaggedTerm, scope: ScopeSearch): Void = match tm.tnode {
+    TmLet(vd, val, body) -> {
+        let name = vd.vname;
+        if (strMapContains(scope.ssSeen, name)) {
+            let _ = strMapRemove(scope.ssPlans, name);
+            ()
+        } else {
+            strMapInsert(scope.ssSeen, name, true);
+            match scopedAllocation(val, scope) {
+                Some(plan) -> {
+                    let scopeUse = ScopedUse { suBinding: name, suKind: plan.sapKind, suSearch: scope };
+                    if (scopedUses(body, scopeUse)) strMapInsert(scope.ssPlans, name, plan) else ()
+                },
+                None -> (),
+            }
+        };
+        collectScopedPlans(val, scope);
+        collectScopedPlans(body, scope)
+    },
+    TmTuple(items) -> collectScopedPlansInList(items, scope),
+    TmBlock(items) -> collectScopedPlansInList(items, scope),
+    TmMakeData(_, _, items, _, _) -> collectScopedPlansInList(items, scope),
+    TmMakeCls(_, _, body) -> collectScopedPlans(body, scope),
+    TmApplyCls(fn, args) -> {
+        collectScopedPlans(fn, scope);
+        collectScopedPlansInList(args, scope)
+    },
+    TmApplyDir(_, args) -> collectScopedPlansInList(args, scope),
+    TmBin(_, lhs, rhs) -> {
+        collectScopedPlans(lhs, scope);
+        collectScopedPlans(rhs, scope)
+    },
+    TmUn(_, value) -> collectScopedPlans(value, scope),
+    TmGetTag(value) -> collectScopedPlans(value, scope),
+    TmIf(cond, yes, no) -> {
+        collectScopedPlans(cond, scope);
+        collectScopedPlans(yes, scope);
+        collectScopedPlans(no, scope)
+    },
+    TmWhile(cond, body) -> {
+        collectScopedPlans(cond, scope);
+        collectScopedPlans(body, scope)
+    },
+    TmMatch(value, arms) -> {
+        collectScopedPlans(value, scope);
+        collectScopedPlansInArms(arms, scope)
+    },
+    _ -> (),
+}
+
+def collectScopedPlansInList(items: List TaggedTerm, scope: ScopeSearch): Void = match items {
+    Nil -> (),
+    Cons(h, t) -> {
+        collectScopedPlans(h, scope);
+        collectScopedPlansInList(t, scope)
+    },
+}
+
+def collectScopedPlansInArms(arms: List CoreArm, scope: ScopeSearch): Void = match arms {
+    Nil -> (),
+    Cons(a, t) -> {
+        match a.caGuard { Some(g) -> collectScopedPlans(g, scope), None -> () };
+        collectScopedPlans(a.caBody, scope);
+        collectScopedPlansInArms(t, scope)
+    },
+}
+
+def escapeIntrinsicEffects(
+    fns: StrMap FunDef, externs: StrMap ExternDef,
+): StrMap (MutArray EscapeLevel) = {
+    let effects = strMapNew();
+    let borrowOnly = [
+        ("arrayLen", 1), ("arrayGet", 2), ("arrayClearSlot", 2),
+        ("strLen", 1), ("strByteAt", 2), ("strSlice", 3), ("strConcat", 2),
+        ("ptrByteAt", 2), ("ptrSetByte", 3), ("printLn", 1),
+    ];
+    addBorrowingIntrinsics(effects, borrowOnly, fns, externs);
+    if (!isShadowedBuiltin("arraySet", fns, externs)) {
+        let store = arrayNew(3, Borrowed);
+        arraySet(store, 2, Unrestricted);
+        strMapInsert(effects, "arraySet", store)
+    } else ();
+    effects
+}
+
+def addBorrowingIntrinsics(
+    effects: StrMap (MutArray EscapeLevel), specs: List (String, Int),
+    fns: StrMap FunDef, externs: StrMap ExternDef
+): Void = match specs {
+    Nil -> (),
+    Cons((name, arity), rest) -> {
+        if (!isShadowedBuiltin(name, fns, externs))
+            strMapInsert(effects, name, arrayNew(arity, Borrowed))
+        else ();
+        addBorrowingIntrinsics(effects, rest, fns, externs)
+    },
+}
+
 def runEscapeAnalysis(
     fns: StrMap FunDef,
     fnNames: List String,
@@ -5215,13 +5498,13 @@ def runEscapeAnalysis(
         && !isShadowedBuiltin("cellSet", fns, externs);
 
     // Phase 1: Interprocedural parameter escape fixed-point
-    let paramEscapes: StrMap (MutArray Int) = strMapNew();
+    let paramEscapes = escapeIntrinsicEffects(fns, externs);
     let cf0 = cellNew(fnNames);
     while (match cellGet(cf0) { Nil -> false, _ -> true }) {
         match cellGet(cf0) {
             Cons(fnm, r) -> {
                 match strMapGet(fns, fnm) {
-                    Some(fd) -> strMapInsert(paramEscapes, fnm, arrayNew(listLen(fd.fnParams), 0)),
+                    Some(fd) -> strMapInsert(paramEscapes, fnm, arrayNew(listLen(fd.fnParams), Borrowed)),
                     None -> (),
                 };
                 cellSet(cf0, r)
@@ -5242,7 +5525,7 @@ def runEscapeAnalysis(
                     match strMapGet(fns, fnm) {
                         Some(fd) -> {
                             let pCount = listLen(fd.fnParams);
-                            let nextEsc = arrayNew(pCount, 0);
+                            let nextEsc = arrayNew(pCount, Borrowed);
                             let taints: StrMap (List Int) = strMapNew();
                             let pi = cellNew(0);
                             let cp = cellNew(fd.fnParams);
@@ -5260,7 +5543,7 @@ def runEscapeAnalysis(
                             analyzeParamEscapesInTerm(fd.fnBody, taints, nextEsc, paramEscapes, recAdts, true);
                             match strMapGet(paramEscapes, fnm) {
                                 Some(oldEsc) ->
-                                    if (!intArraysEqual(oldEsc, nextEsc)) {
+                                    if (!escapeArraysEqual(oldEsc, nextEsc)) {
                                         cellSet(changed, true);
                                         strMapInsert(paramEscapes, fnm, nextEsc)
                                     } else (),
@@ -5279,6 +5562,7 @@ def runEscapeAnalysis(
     // Phase 2: Intraprocedural local allocation analysis + containment propagation
     let fnStackVars: StrMap (StrMap Bool) = strMapNew();
     let fnHasStack: StrMap Bool = strMapNew();
+    let fnScopedAllocs: StrMap (StrMap ScopedAllocPlan) = strMapNew();
     let cf2 = cellNew(fnNames);
     while (match cellGet(cf2) { Nil -> false, _ -> true }) {
         match cellGet(cf2) {
@@ -5297,6 +5581,12 @@ def runEscapeAnalysis(
                             }
                         };
                         collectNonAllocBindings(fd.fnBody, nonAlloc, allowCellOps);
+                        let localScopes = strMapNew();
+                        let seenBindings = strMapNew();
+                        collectScopedPlans(fd.fnBody, ScopeSearch {
+                            ssFns: fns, ssExterns: externs, ssSeen: seenBindings, ssPlans: localScopes,
+                        });
+                        if (strMapLen(localScopes) > 0) strMapInsert(fnScopedAllocs, fnm, localScopes) else ();
 
                         let allocMap: StrMap (Bool, List String) = strMapNew();
                         let allocKeys = cellNew(Nil);
@@ -5394,6 +5684,7 @@ def runEscapeAnalysis(
         escRecAdts: recAdts,
         escFnStackVars: fnStackVars,
         escFnHasStack: fnHasStack,
+        escFnScopedAllocs: fnScopedAllocs,
     }
 }
 
@@ -5401,6 +5692,12 @@ pub def isStackAlloc(esc: EscapeInfo, fnName: String, bindingName: String): Bool
     match strMapGet(esc.escFnStackVars, fnName) {
         Some(m) -> strMapContains(m, bindingName),
         None -> false,
+    }
+
+pub def scopedAllocPlan(esc: EscapeInfo, fnName: String, binding: String): Option ScopedAllocPlan =
+    match strMapGet(esc.escFnScopedAllocs, fnName) {
+        Some(plans) -> strMapGet(plans, binding),
+        None -> None,
     }
 
 pub def fnHasStackAlloc(esc: EscapeInfo, fnName: String): Bool =
@@ -12543,6 +12840,7 @@ pub def lowerToCoreOptMode(inf: InferOutput, runEscape: Bool, runInline: Bool, c
                             escRecAdts: strMapNew(),
                             escFnStackVars: strMapNew(),
                             escFnHasStack: strMapNew(),
+                            escFnScopedAllocs: strMapNew(),
                         };
 
                     let adtNamesListRev: Cell (List String) = cellNew(Nil);

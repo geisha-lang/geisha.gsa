@@ -235,6 +235,43 @@ if "$CHECKER_BIN" "$TMP_DIR/conc_bad_escape.gscore" 2>/dev/null; then
 fi
 echo "PASS [tampered_escaping_stack_alloc_rejected]: Lean 4 escape verifier rejected stack promotion of closure-captured Cell"
 
+# Scope plans are emitted on the actual Core binding, including loop locals.
+"$GEISHA_BIN" --dump-core "$TMP_DIR/scoped.gscore" -o "$TMP_DIR/scoped" tests/scope_alloc.gsa
+test "$(GEISHA_GC_HEAP_WORDS=4096 "$TMP_DIR/scoped")" = SCOPE_ALLOC_OK
+"$CHECKER_BIN" "$TMP_DIR/scoped.gscore"
+python3 - "$TMP_DIR" <<'PYTHON'
+from pathlib import Path
+import sys
+
+root = Path(sys.argv[1])
+core = (root / "scoped.gscore").read_text()
+for expected in ('(scope-let array (stack 56) "fixed"',
+                 '(scope-let bytes (stack 16) "raw"', '(scope-let array (scratch 256) "temporary"',
+                 '(scope-let string (scratch 256) "slice"'):
+    assert expected in core, expected
+for label, original, forged in (
+    ("capacity", '(scope-let array (stack 56) "fixed"', '(scope-let array (stack 8) "fixed"'),
+    ("capture", '(let "message"', '(scope-let string (scratch 256) "message"'),
+    ("cross_iteration", '(let "escaping"', '(scope-let array (stack 12) "escaping"'),
+    ("heap_pointer", '(let "pointers"', '(scope-let array (scratch 256) "pointers"'),
+):
+    assert original in core, original
+    (root / f"scoped_{label}.gscore").write_text(core.replace(original, forged))
+PYTHON
+for case in capacity capture cross_iteration heap_pointer; do
+    if "$CHECKER_BIN" "$TMP_DIR/scoped_$case.gscore" > "$TMP_DIR/scoped_$case.log" 2>&1; then
+        echo "FAIL [scoped_$case]: tampered scope allocation accepted" >&2
+        exit 1
+    fi
+    if ! grep -q 'invalid scope allocation' "$TMP_DIR/scoped_$case.log"; then
+        cat "$TMP_DIR/scoped_$case.log" >&2
+        exit 1
+    fi
+    echo "PASS [tampered_scoped_${case}_rejected]"
+done
+
+"$GEISHA_BIN" verify --src-root . --fn escapeRank --fn joinEscape --fn scopeSlotLimit --fn fitsScopeSlot src/core.gsa
+
 # 8. Conformance: INT_MIN / -1 wraps cleanly (no LLVM UB) and div-by-zero traps cleanly
 cat > "$TMP_DIR/div_ov.gsa" << 'EOF'
 use std.str.intToStr
