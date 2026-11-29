@@ -17,7 +17,7 @@ structure ContainerSpec where
   deriving Repr
 
 inductive BufferFlavor where
-  | bytes | array
+  | bytes | array | pointerArray
   deriving BEq, Repr, DecidableEq
 
 private def scalar : Ty → Bool
@@ -26,7 +26,8 @@ private def scalar : Ty → Bool
 
 private def flavor : Ty → Option BufferFlavor
   | .cell .ptr => some .bytes
-  | .cell (.mutArray t) => if scalar t then some .array else none
+  | .cell (.mutArray t) =>
+    if scalar t then some .array else if arrayPointerCandidate t then some .pointerArray else none
   | _ => none
 
 private def cellType : Ty → Bool
@@ -41,17 +42,18 @@ private def recordFields (adts : List AdtDef) (name : Ident) (tag : Nat) : Optio
   | _ => none
 
 private def ownedAllocator (k : BufferFlavor) : Expr → Bool
+  | .let_ _ _ body => ownedAllocator k body
   | .applyDir f args =>
     match k, scopeBuiltin f with
     | .bytes, some "ptrAllocBytes" => args.length == 1
-    | .array, some "arrayNew" => args.length == 2
-    | .array, some "arrayNewZeroed" => args.length == 1
+    | .array, some "arrayNew" | .pointerArray, some "arrayNew" => args.length == 2
+    | .array, some "arrayNewZeroed" | .pointerArray, some "arrayNewZeroed" => args.length == 1
     | _, _ => false
   | _ => false
 
 private def bufferOperand (k : BufferFlavor) (f : Ident) (i : Nat) : Bool :=
   match k, scopeBuiltin f with
-  | .array, some name =>
+  | .array, some name | .pointerArray, some name =>
     i == 0 && ["arrayLen", "arrayGet", "arraySet", "arrayClearSlot"].contains name
   | .bytes, some name =>
     (i == 0 && ["ptrSetByte", "ptrByteAt", "ptrCopyFromStr", "ptrCopyBytes", "ptrSliceToString"].contains name)
@@ -474,23 +476,23 @@ private def ownershipArmWeight : List (Pat × Expr) → Nat
 end
 
 mutual
-private def localBinders : Expr → List Ident
-  | .let_ name init body => name :: localBinders init ++ localBinders body
-  | .tuple es | .block es | .makeData _ _ es | .applyDir _ es | .concPrim _ es => localListBinders es
-  | .apply fn es => localBinders fn ++ localListBinders es
-  | .bin _ l r | .while_ l r | .cellSet l r => localBinders l ++ localBinders r
-  | .if_ c t e => localBinders c ++ localBinders t ++ localBinders e
-  | .match_ x arms => localBinders x ++ localArmBinders arms
-  | .un _ e | .cellGet e | .cellNew e | .getTag e | .spawn e | .await e => localBinders e
+private def localBindings : Expr → List (Ident × Option Expr)
+  | .let_ name init body => (name, some init) :: localBindings init ++ localBindings body
+  | .tuple es | .block es | .makeData _ _ es | .applyDir _ es | .concPrim _ es => localListBindings es
+  | .apply fn es => localBindings fn ++ localListBindings es
+  | .bin _ l r | .while_ l r | .cellSet l r => localBindings l ++ localBindings r
+  | .if_ c t e => localBindings c ++ localBindings t ++ localBindings e
+  | .match_ x arms => localBindings x ++ localArmBindings arms
+  | .un _ e | .cellGet e | .cellNew e | .getTag e | .spawn e | .await e => localBindings e
   | _ => []
 
-private def localListBinders : List Expr → List Ident
+private def localListBindings : List Expr → List (Ident × Option Expr)
   | [] => []
-  | e :: es => localBinders e ++ localListBinders es
+  | e :: es => localBindings e ++ localListBindings es
 
-private def localArmBinders : List (Pat × Expr) → List Ident
+private def localArmBindings : List (Pat × Expr) → List (Ident × Option Expr)
   | [] => []
-  | (pat, e) :: arms => patBoundNames pat ++ localBinders e ++ localArmBinders arms
+  | (pat, e) :: arms => (patBoundNames pat).map (fun name => (name, none)) ++ localBindings e ++ localArmBindings arms
 end
 
 -- The dumper puts globals in a reserved let spine ahead of main's frame.
@@ -521,7 +523,7 @@ def containerFunctionReports (adts : List AdtDef) (plans : List ContainerSpec)
   let locals ← spec.groups.mapM (rootOwner adts body)
   let borrowed ← spec.borrower.mapM (borrowOwner adts fn)
   let fields := spec.groups.flatMap (·.cells.map Prod.fst)
-  let declared := (fn.params.map Prod.fst) ++ localBinders body
+  let declared := (fn.params.map Prod.fst) ++ (localBindings body).map Prod.fst
   let owners := locals ++ borrowed.toList
   let planned := spec.slots ++ spec.buffers ++ spec.moves ++ owners.map Owner.label
   if !planned.all (fun name => declared.count name == 1) then none else
@@ -569,8 +571,41 @@ def checkContainerPlans (adts : List AdtDef) (funs : List FunDef) (plans : List 
     if !checkContainerFunction adts plans funs fn then
       throw s!"invalid container ownership in '{fn.name}'"
 
-theorem scanningBuffersCannotUseManualAllocator (t : Ty) (h : scalar t = false) :
-    flavor (.cell (.mutArray t)) = none := by simp [flavor, h]
+/-- Bind the layout table to all allocations that a checked container plan
+    owns, including staged replacements in specialized borrowers. -/
+def checkContainerArrayLayouts (ctx : ScopeArrayContext) (fns : List FunDef)
+    (plans : List ContainerSpec) : Except String Unit := do
+  for plan in plans do
+    let some fn := fns.find? (·.name == plan.name) | throw "unknown container plan function"
+    let roots := plan.groups.flatMap (fun group => (group.cells.filter Prod.snd).map Prod.fst)
+    if !roots.isEmpty || !plan.moves.isEmpty then
+      let body ← if fn.name == "main" then
+        match mainBodyAfterGlobals ⟨plans, [], [], none⟩ fn.body with
+        | some body => pure body
+        | none => throw "invalid global initializer before container root"
+      else pure fn.body
+      let bindings := localBindings body
+      for name in roots do
+        match bindings.lookup name with
+        | some (some (.cellNew init)) =>
+          if !checkScopedBufferLayout ctx init then
+            throw s!"invalid container array layout for '{plan.name}.{name}'"
+        | _ => throw s!"missing container Cell initialization for '{plan.name}.{name}'"
+      for name in plan.moves do
+        match bindings.lookup name with
+        | some (some init) =>
+          if !checkScopedBufferLayout ctx init then
+            throw s!"invalid container array layout for '{plan.name}.{name}'"
+        | _ => throw s!"missing container replacement initialization for '{plan.name}.{name}'"
+
+theorem scanningBuffersRequirePointerStorage (t : Ty) (nonScalar : scalar t = false)
+    (traced : arrayPointerCandidate t = true) :
+    flavor (.cell (.mutArray t)) = some .pointerArray := by simp [flavor, nonScalar, traced]
+
+theorem pointerBufferBorrowDoesNotPublishShell (f : Ident) (i : Nat)
+    (borrow : bufferOperand .pointerArray f i = true) : i = 0 := by
+  unfold bufferOperand at borrow
+  split at borrow <;> simp_all
 
 private theorem checkOwnedExpr_checksFlow {fuel input static epoch tail expression report}
     (checked : checkOwnedExpr fuel input static epoch tail expression = some report) :

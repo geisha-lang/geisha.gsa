@@ -42,6 +42,16 @@ static inline bool wasm_segment_size(uint32_t minimum, uint32_t header_bytes,
     return true;
 }
 
+static inline bool wasm_pointer_array_bytes(int64_t length, int64_t stride, uint64_t *bytes)
+{
+    if (length < 0 || stride <= 0 ||
+        (uint64_t)length > (UINT32_MAX - 8u) / (uint64_t)stride) {
+        return false;
+    }
+    *bytes = 8u + (uint64_t)length * (uint64_t)stride;
+    return true;
+}
+
 static inline bool wasm_bump_fits(uint32_t cursor, uint32_t end, uint32_t bytes)
 {
     return (uint64_t)cursor + bytes <= end;

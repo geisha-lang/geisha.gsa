@@ -172,6 +172,24 @@ typedef struct gc_nursery_t {
     void *raw_base;
 } gc_nursery_t;
 
+/* Heap headers can use high bits only with HAS_MASK set, including large
+ * objects whose payload word count does not fit in the inline header. */
+#define SCOPED_PTR_ARRAY_HEADER ((header_t)1u << HEADER_MASK_SHIFT)
+
+typedef struct gc_scoped_ptr_array {
+    struct gc_scoped_ptr_array *next;
+    struct gc_scoped_ptr_array **link;
+    const uint32_t *offsets;
+    size_t slot_count;
+    size_t stride;
+    header_t barrier_word;
+    uint64_t payload[];
+} gc_scoped_ptr_array;
+
+_Static_assert(offsetof(gc_scoped_ptr_array, payload) -
+               offsetof(gc_scoped_ptr_array, barrier_word) == Header_size,
+               "scoped pointer arrays must expose the inline barrier word");
+
 typedef struct gc_thread_t {
     /* Offset 0: thread-local 256 KB bump-pointer nursery (read directly by inline TLAB LLVM IR) */
     gc_nursery_t *nursery;
@@ -188,6 +206,10 @@ typedef struct gc_thread_t {
     uintptr_t *remset;
     size_t remset_len;
     size_t remset_cap;
+
+    /* Published by the same safepoint protocol as thread-local heap writes. */
+    gc_scoped_ptr_array *scoped_ptr_arrays;
+    size_t scoped_ptr_bytes;
 
     struct gc_thread_t *next;
     struct gc_thread_t *prev;
@@ -1070,6 +1092,11 @@ void gc_thread_detach(void)
     }
     gs_mutex_unlock(&_gc_mu);
     _tls_thread = NULL;
+    while (thr->scoped_ptr_arrays != NULL) {
+        gc_scoped_ptr_array *array = thr->scoped_ptr_arrays;
+        thr->scoped_ptr_arrays = array->next;
+        free(array);
+    }
     free(thr->remset);
     free(thr);
 }
@@ -1265,7 +1292,7 @@ void gc_leave_blocking(void)
 /* ---- Sticky Generational Write Barrier (race-free under TSan & safe on stack pointers) ---- */
 void gc_write_barrier(void *container_ptr)
 {
-    if (__builtin_expect(!__atomic_load_n(&_generational_enabled, __ATOMIC_RELAXED) || container_ptr == NULL, 0)) {
+    if (__builtin_expect(container_ptr == NULL, 0)) {
         return;
     }
     gc_thread_t *self = _tls_thread;
@@ -1284,6 +1311,13 @@ void gc_write_barrier(void *container_ptr)
     if ((prev & (HEADER_OLD_BIT | HEADER_REMEMBERED_BIT)) != HEADER_OLD_BIT) {
         return;
     }
+
+    if ((prev & ~(HEADER_OLD_BIT | HEADER_REMEMBERED_BIT)) == SCOPED_PTR_ARRAY_HEADER) {
+        __atomic_fetch_or(hp, HEADER_REMEMBERED_BIT, __ATOMIC_RELAXED);
+        return;
+    }
+
+    if (!__atomic_load_n(&_generational_enabled, __ATOMIC_RELAXED)) return;
 
     /* Slow path (entered at most once per old-gen object per Minor GC): verify heap membership under `_gc_mu` */
     bool valid_old_heap = false;
@@ -2032,6 +2066,42 @@ static void mark_stack_range(uintptr_t sp_low, uintptr_t sp_high)
 }
 
 /* ---- Stop-The-World Collection (Sticky Minor GC or Full Major GC + Lazy Sweep) ---- */
+static void mark_scoped_ptr_arrays(gc_scoped_ptr_array *array, bool is_major)
+{
+    for (; array != NULL; array = array->next) {
+        header_t state = __atomic_load_n(&array->barrier_word, __ATOMIC_RELAXED);
+        if (!is_major && (state & (HEADER_OLD_BIT | HEADER_REMEMBERED_BIT)) == HEADER_OLD_BIT) {
+            continue;
+        }
+        size_t sp = 0;
+        const size_t length = (size_t)array->payload[0];
+        const size_t stride = array->stride;
+        const unsigned char *element = (const unsigned char *)(array->payload + 1);
+        if (array->offsets == NULL) {
+            for (size_t i = 0; i < length; i++, element += stride) {
+                uintptr_t value;
+                memcpy(&value, element, sizeof(value));
+                if (value != 0) try_mark_ptr_push(value, &sp);
+            }
+        } else {
+            for (size_t i = 0; i < length; i++, element += stride) {
+                for (size_t slot = 0; slot < array->slot_count; slot++) {
+                    uintptr_t value;
+                    memcpy(&value, element + array->offsets[slot], sizeof(value));
+                    if (value != 0) try_mark_ptr_push(value, &sp);
+                }
+            }
+        }
+        drain_mark_stack(&sp);
+        __atomic_store_n(&array->barrier_word, SCOPED_PTR_ARRAY_HEADER | HEADER_OLD_BIT, __ATOMIC_RELAXED);
+    }
+}
+
+static size_t gc_budget_add(size_t a, size_t b)
+{
+    return a > SIZE_MAX - b ? SIZE_MAX : a + b;
+}
+
 static void gc_collect_locked(gc_thread_t *collector, bool force_major)
 {
     _stw_in_progress = true;
@@ -2045,14 +2115,19 @@ static void gc_collect_locked(gc_thread_t *collector, bool force_major)
         gs_cond_wait(&_stw_park_cv, &_gc_mu);
     }
 
+    size_t scoped_live_bytes = 0;
+    for (gc_thread_t *t = _threads_head; t != NULL; t = t->next) {
+        scoped_live_bytes = gc_budget_add(scoped_live_bytes, t->scoped_ptr_bytes);
+    }
+
     /* Decide Minor vs Major GC */
     bool gen_enabled = __atomic_load_n(&_generational_enabled, __ATOMIC_RELAXED);
     bool is_major = force_major
                  || !gen_enabled
                  || (_major_collections == 0 && _minor_collections == 0)
                  || (_consecutive_minors >= MAX_CONSECUTIVE_MINORS)
-                 || (_last_live_bytes >= _major_threshold_bytes)
-                 || (_large_total_bytes >= _major_threshold_bytes);
+                 || (gc_budget_add(_last_live_bytes, scoped_live_bytes) >= _major_threshold_bytes)
+                 || (gc_budget_add(_large_total_bytes, scoped_live_bytes) >= _major_threshold_bytes);
 
     /* Retire all thread-local slab caches (pages remain linked in `_active_pages[c]`) */
     for (gc_thread_t *t = _threads_head; t != NULL; t = t->next) {
@@ -2096,6 +2171,9 @@ static void gc_collect_locked(gc_thread_t *collector, bool force_major)
 
     /* 1. Mark roots across all active registered threads (skip THR_IDLE foreign host threads) */
     for (gc_thread_t *t = _threads_head; t != NULL; t = t->next) {
+        /* Mark registered roots even for an idle host thread. Minor GC can
+         * skip clean old arrays because their targets have sticky marks. */
+        mark_scoped_ptr_arrays(t->scoped_ptr_arrays, is_major);
         if (__atomic_load_n(&t->state, __ATOMIC_ACQUIRE) == THR_IDLE) {
             continue;
         }
@@ -2358,10 +2436,13 @@ static void gc_collect_locked(gc_thread_t *collector, bool force_major)
     _bytes_alloc_since_gc = 0;
     _last_live_bytes = total_live_bytes;
 
+    /* Charge registered arrays to the collection budget while leaving
+     * the heap-only live count and sweep/trim paths unchanged. */
+    size_t budget_live_bytes = gc_budget_add(total_live_bytes, scoped_live_bytes);
     size_t soft_headroom = 0;
     if (_soft_mem_limit_bytes > 0) {
-        size_t budget = (_soft_mem_limit_bytes > total_live_bytes)
-                      ? (_soft_mem_limit_bytes - total_live_bytes)
+        size_t budget = (_soft_mem_limit_bytes > budget_live_bytes)
+                      ? (_soft_mem_limit_bytes - budget_live_bytes)
                       : 0u;
         soft_headroom = budget / 2u;
         size_t min_headroom = _soft_mem_limit_bytes / 8u;
@@ -2374,9 +2455,9 @@ static void gc_collect_locked(gc_thread_t *collector, bool force_major)
         _major_collections++;
         _consecutive_minors = 0;
         _last_major_live_bytes = total_live_bytes;
-        size_t next_major = total_live_bytes * 2u;
+        size_t next_major = gc_budget_add(budget_live_bytes, budget_live_bytes);
         if (_soft_mem_limit_bytes > 0) {
-            size_t limited = total_live_bytes + soft_headroom;
+            size_t limited = gc_budget_add(budget_live_bytes, soft_headroom);
             if (limited < next_major) next_major = limited;
         } else if (next_major < MIN_MAJOR_THRESHOLD_BYTES && _init_threshold_bytes >= MIN_GC_THRESHOLD_BYTES) {
             next_major = MIN_MAJOR_THRESHOLD_BYTES;
@@ -2390,7 +2471,7 @@ static void gc_collect_locked(gc_thread_t *collector, bool force_major)
     }
 
     /* Adaptive next-GC threshold: at least `_init_threshold_bytes` (unless constrained by soft limit), scaling with live set */
-    size_t next_thresh = is_major ? (total_live_bytes / 2) : (total_live_bytes / 4);
+    size_t next_thresh = is_major ? (budget_live_bytes / 2) : (budget_live_bytes / 4);
     if (next_thresh < _init_threshold_bytes) {
         next_thresh = _init_threshold_bytes;
     }
@@ -2777,6 +2858,47 @@ void *gs_scoped_alloc(int64_t bytes)
 void gs_scoped_free(void *memory)
 {
     free(memory);
+}
+
+void *gs_scoped_ptr_alloc(int64_t length, int64_t stride,
+                          const uint32_t *offsets, int64_t slot_count)
+{
+    gc_thread_t *self = _tls_thread;
+    const size_t prefix = offsetof(gc_scoped_ptr_array, payload) + sizeof(uint64_t);
+    if (self == NULL || length < 0 || stride < (int64_t)sizeof(uintptr_t) ||
+        slot_count <= 0 || (offsets == NULL && slot_count != 1) ||
+        (uint64_t)length > (SIZE_MAX - prefix) / (uint64_t)stride) {
+        fprintf(stderr, "Invalid Geisha scoped pointer array allocation\n");
+        abort();
+    }
+    size_t bytes = (size_t)length * (size_t)stride + sizeof(uint64_t);
+    gc_scoped_ptr_array *array = calloc(1, prefix - sizeof(uint64_t) + bytes);
+    if (array == NULL) {
+        fprintf(stderr, "Geisha scoped pointer array allocation failed\n");
+        abort();
+    }
+    array->offsets = offsets;
+    array->slot_count = (size_t)slot_count;
+    array->stride = (size_t)stride;
+    array->payload[0] = (uint64_t)length;
+    /* New arrays start young and are scanned at the next collection. */
+    array->barrier_word = SCOPED_PTR_ARRAY_HEADER;
+    self->scoped_ptr_bytes += bytes;
+    array->link = &self->scoped_ptr_arrays;
+    array->next = self->scoped_ptr_arrays;
+    if (array->next != NULL) array->next->link = &array->next;
+    self->scoped_ptr_arrays = array;
+    return array->payload;
+}
+
+void gs_scoped_ptr_free(void *memory)
+{
+    gc_scoped_ptr_array *array =
+        (gc_scoped_ptr_array *)((unsigned char *)memory - offsetof(gc_scoped_ptr_array, payload));
+    *array->link = array->next;
+    if (array->next != NULL) array->next->link = array->link;
+    _tls_thread->scoped_ptr_bytes -= (size_t)array->payload[0] * array->stride + sizeof(uint64_t);
+    free(array);
 }
 
 /* Compiler-owned regions never hold a pointer that requires GC tracing.

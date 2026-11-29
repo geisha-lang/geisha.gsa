@@ -1,9 +1,10 @@
 import CoreGeisha.Escape
+import CoreGeisha.GC
 
 namespace CoreGeisha
 
 inductive ScopeAllocKind where
-  | array | bytes | string
+  | array | pointerArray | bytes | string
   deriving Repr, BEq, DecidableEq
 
 inductive ScopeAllocStrategy where
@@ -17,6 +18,19 @@ private def scalarStorageBytes : Ty → Option Nat
   | .int | .float32 => some 4
   | .int64 | .float => some 8
   | _ => none
+
+mutual
+/-- Monomorphic element types that may have GC pointer slots. An ADT's
+    exact representation is decided later by native code generation. -/
+def arrayPointerCandidate : Ty → Bool
+  | .void | .bool | .char | .int | .int64 | .float | .float32 | .scopedPtr | .arena => false
+  | .tuple fields => arrayPointerFields fields
+  | _ => true
+
+def arrayPointerFields : List Ty → Bool
+  | [] => false
+  | field :: rest => arrayPointerCandidate field || arrayPointerFields rest
+end
 
 /-- Only the dumper's reserved names denote trusted allocation and borrow primitives. -/
 def scopeBuiltin (name : Ident) : Option String :=
@@ -40,7 +54,7 @@ private def scopedArrayAllocation (externs : List ExternDecl) (f : Ident) (n : E
     | .mutArray element =>
       match scalarStorageBytes element with
       | some width => some (.array, arrayStrategy width n)
-      | none => none
+      | none => if arrayPointerCandidate element then some (.pointerArray, .free) else none
     | _ => none
   | none => none
 
@@ -62,7 +76,7 @@ def scopeAllocation (externs : List ExternDecl) : Expr → Option (ScopeAllocKin
 
 def scopeBorrow (kind : ScopeAllocKind) (fn : Ident) (index : Nat) : Bool :=
   match kind, scopeBuiltin fn with
-  | .array, some name =>
+  | .array, some name | .pointerArray, some name =>
     index == 0 && ["arrayLen", "arrayGet", "arraySet", "arrayClearSlot"].contains name
   | .bytes, some name => index == 0 && ["ptrByteAt", "ptrSetByte"].contains name
   | .string, some name =>
@@ -125,9 +139,29 @@ theorem scoped_array_needs_scalar_element
   rename_i d hd
   split at h <;> try contradiction
   rename_i elem hty
+  cases hs : scalarStorageBytes elem with
+  | some width => exact ⟨d, elem, width, hd, hty, hs⟩
+  | none =>
+    by_cases hp : arrayPointerCandidate elem = true <;> simp [hs, hp] at h
+
+theorem scoped_pointer_array_needs_traced_storage
+    {externs : List ExternDecl} {binding : Ident} {length : Expr}
+    {strategy : ScopeAllocStrategy}
+    (h : scopedArrayAllocation externs binding length = some (.pointerArray, strategy)) :
+    ∃ d elem, externs.find? (·.name == binding) = some d ∧
+      d.retTy = .mutArray elem ∧ arrayPointerCandidate elem = true ∧ strategy = .free := by
+  unfold scopedArrayAllocation at h
   split at h <;> try contradiction
-  rename_i width hscalar
-  exact ⟨d, elem, width, hd, hty, hscalar⟩
+  rename_i d hd
+  split at h <;> try contradiction
+  rename_i elem hty
+  cases hs : scalarStorageBytes elem with
+  | some width => simp [hs] at h
+  | none =>
+    by_cases hp : arrayPointerCandidate elem = true
+    · have eq : strategy = .free := by simpa [hs, hp, eq_comm] using h
+      exact ⟨d, elem, hd, hty, hp, eq⟩
+    · simp [hs, hp] at h
 
 theorem scoped_argument_requires_borrow {kind : ScopeAllocKind} {x f : Ident}
     {i : Nat} {before after : List Expr}
@@ -539,5 +573,248 @@ theorem unchecked_core_escape_is_detected (x : Ident) (decision : ScopeDecision)
     coreScopeStep .lexical .bytes x decision (initialScope (.var x) #[0]) =
       .error .dangling := by
   simp [coreScopeStep, initialScope, scopeAdvance]
+
+/-! ## Pointer roots of lexical storage -/
+
+/-- One active array's semantic words. Codegen supplies the exact offsets
+    of the pointer words, so scalar words and empty slots contribute no root. -/
+def scopedPointerRoots (words : List Word) : List ObjId :=
+  words.filterMap fun
+    | .ptr value => value
+    | .scalar _ => none
+
+theorem scopedPointerRoots_exact {words : List Word} {object : ObjId} :
+    object ∈ scopedPointerRoots words ↔ Word.ptr (some object) ∈ words := by
+  simp only [scopedPointerRoots, List.mem_filterMap]
+  constructor
+  · rintro ⟨word, present, found⟩
+    cases word with
+    | scalar _ => contradiction
+    | ptr value =>
+      cases found
+      exact present
+  · intro present
+    exact ⟨.ptr (some object), present, rfl⟩
+
+/-- The side table selects the true entries in this layout, independent
+    of the bits in each scalar word. -/
+def scanScopedPointerLayout : List Bool → List Word → List ObjId
+  | true :: flags, .ptr value :: words => value.toList ++ scanScopedPointerLayout flags words
+  | _ :: flags, _ :: words => scanScopedPointerLayout flags words
+  | _, _ => []
+
+theorem scanScopedPointerLayout_exact {words : List Word} {flags : List Bool}
+    (layout : WordsMatchLayout words flags) :
+    scanScopedPointerLayout flags words = scopedPointerRoots words := by
+  induction layout with
+  | nil => rfl
+  | @cons word flag words flags agrees _ ih =>
+    cases word <;> cases flag <;>
+      simp_all [WordMatchesFlag, scanScopedPointerLayout, scopedPointerRoots, Option.toList]
+    split <;> rfl
+
+theorem omitted_pointer_slot_loses_root :
+    scanScopedPointerLayout [false] [.ptr (some 0)] = [] ∧
+    scopedPointerRoots [.ptr (some 0)] = [0] := by decide
+
+inductive ScopeArrayStorage where
+  | pointerArray | noscanArray | gcArray
+  deriving DecidableEq, Repr
+
+structure ScopeArrayLayout where
+  storage : ScopeArrayStorage
+  stride : Nat
+  offsets : List Nat
+  deriving DecidableEq, Repr
+
+structure ScopeArrayLayoutSpec where
+  allocator : Ident
+  layout : ScopeArrayLayout
+  deriving Repr
+
+structure ScopeArrayContext where
+  adts : List AdtDef
+  gcMasks : List AdtGcMaskSpec
+  externs : List ExternDecl
+  layouts : List ScopeArrayLayoutSpec
+
+/-- Compute stride and all pointer slots from the types and the separately
+    checked ADT representation declarations in the GC ABI section. -/
+def expectedScopeArrayLayout (ctx : ScopeArrayContext) (element : Ty) : ScopeArrayLayout :=
+  let unboxed := abiUnboxedAdts ctx.gcMasks
+  let fuel := abiLayoutFuel unboxed
+  let stride := max 1 (abiTypeSizeAlign ctx.adts unboxed fuel element).1
+  let offsets := abiArrayPointerOffsets ctx.adts unboxed fuel element 0
+  if offsets.isEmpty then ⟨.noscanArray, stride, []⟩
+  else ⟨.pointerArray, stride, offsets⟩
+
+def ScopeArrayLayout.scanFlags (layout : ScopeArrayLayout) : List Bool :=
+  (List.range ((layout.stride + 7) / 8)).map fun index => layout.offsets.contains (index * 8)
+
+def expectedScopeAllocatorLayout (ctx : ScopeArrayContext) (name : Ident) : Option ScopeArrayLayout := do
+  let decl ← ctx.externs.find? (·.name == name)
+  let .mutArray element := decl.retTy | none
+  match scopeBuiltin name, decl.params.map Prod.snd with
+  | some "arrayNew", [.int, value] =>
+    if value == element then some (expectedScopeArrayLayout ctx element) else none
+  | some "arrayNewZeroed", [.int] => some (expectedScopeArrayLayout ctx element)
+  | _, _ => none
+
+def checkedScopeArrayLayout (ctx : ScopeArrayContext) (name : Ident) : Option ScopeArrayLayout := do
+  let expected ← expectedScopeAllocatorLayout ctx name
+  let claimed ← ctx.layouts.find? (·.allocator == name)
+  if claimed.layout = expected then some claimed.layout else none
+
+theorem checkedScopeArrayLayout_exact {ctx name layout}
+    (checked : checkedScopeArrayLayout ctx name = some layout) :
+    expectedScopeAllocatorLayout ctx name = some layout := by
+  unfold checkedScopeArrayLayout at checked
+  cases expected : expectedScopeAllocatorLayout ctx name with
+  | none => simp [expected] at checked
+  | some oracle =>
+    cases entry : ctx.layouts.find? (·.allocator == name) with
+    | none => simp [expected, entry] at checked
+    | some claim =>
+      by_cases eq : claim.layout = oracle
+      · simpa [expected, entry, eq] using checked
+      · simp [expected, entry, eq] at checked
+
+def scopedArrayInitializer : Expr → Option Ident
+  | .let_ _ _ body => scopedArrayInitializer body
+  | .applyDir allocator _ => some allocator
+  | _ => none
+
+def checkScopedBufferLayout (ctx : ScopeArrayContext) (init : Expr) : Bool :=
+  match scopedArrayInitializer init with
+  | some allocator =>
+    scopeBuiltin allocator == some "ptrAllocBytes" ||
+      (checkedScopeArrayLayout ctx allocator).isSome
+  | none => false
+
+/-- The parked thread's registration list is scanned afresh in either
+    generation. Roots from the ordinary stack and globals can be added. -/
+def threadPointerRoots (arrays : List (List Word)) (roots : List ObjId) : List ObjId :=
+  arrays.flatMap scopedPointerRoots ++ roots
+
+theorem activePointerArray_survives_minor_and_major
+    {state : GcState} {arrays : List (List Word)} {roots : List ObjId}
+    {object : ObjId} (inv : GenHeapInv state)
+    (reachable : Reachable state.heap (threadPointerRoots arrays roots) object) :
+    Reachable (minorGcCollect state (threadPointerRoots arrays roots)).heap
+      (threadPointerRoots arrays roots) object ∧
+    Reachable (majorGcCollect state (threadPointerRoots arrays roots)).heap
+      (threadPointerRoots arrays roots) object :=
+  ⟨(minorGc_reachable_iff _ _ _ inv).2 reachable,
+   (majorGc_reachable_iff _ _ _ inv).2 reachable⟩
+
+theorem activePointerSlot_isRoot {arrays : List (List Word)} {words : List Word}
+    {object : ObjId} (active : words ∈ arrays) (slot : Word.ptr (some object) ∈ words) :
+    object ∈ threadPointerRoots arrays roots :=
+  List.mem_append_left _ (List.mem_flatMap.mpr ⟨words, active, scopedPointerRoots_exact.mpr slot⟩)
+
+/-! ## Generational state of an exclusive pointer array -/
+
+inductive ScopedPointerAge where
+  | young | cleanOld | dirtyOld
+  deriving DecidableEq
+
+structure ScopedPointerArray where
+  age : ScopedPointerAge
+  words : List Word
+
+def ScopedPointerArray.rootsFor (array : ScopedPointerArray) (major : Bool) : List ObjId :=
+  if major || decide (array.age ≠ .cleanOld) then scopedPointerRoots array.words else []
+
+/-- Pointer stores keep a young array young, or dirty an already old array. -/
+def ScopedPointerArray.write (array : ScopedPointerArray) (slot : Nat) (value : Word) :
+    ScopedPointerArray :=
+  ⟨if array.age = .young then .young else .dirtyOld, array.words.set slot value⟩
+
+def ScopedPointerArray.cleanInvariant (array : ScopedPointerArray) (state : GcState) : Prop :=
+  array.age = .cleanOld → ∀ object ∈ scopedPointerRoots array.words, isOldObj state object = true
+
+theorem clean_array_without_new_writes_has_no_young_root {array : ScopedPointerArray} {state : GcState}
+    (valid : array.cleanInvariant state) (clean : array.age = .cleanOld)
+    {object : ObjId} (root : object ∈ scopedPointerRoots array.words) :
+    isYoungObj state object = false := by
+  have old := valid clean object root
+  simp only [isOldObj, Bool.and_eq_true, decide_eq_true_eq] at old
+  simp [isYoungObj, old.2]
+
+theorem minorGc_scoped_array_skip_is_exact (array : ScopedPointerArray) (state : GcState)
+    (roots : List ObjId) (valid : array.cleanInvariant state) :
+    minorGcCollect state (array.rootsFor false ++ roots) =
+      minorGcCollect state (scopedPointerRoots array.words ++ roots) := by
+  by_cases clean : array.age = .cleanOld
+  · rw [minorGc_ignores_nonYoungRoots state _ roots
+      (fun _ present => clean_array_without_new_writes_has_no_young_root valid clean present)]
+    simp [ScopedPointerArray.rootsFor, clean]
+  · simp [ScopedPointerArray.rootsFor, clean]
+
+theorem scoped_pointer_write_restores_minor_scan (array : ScopedPointerArray)
+    (slot : Nat) (value : Word) :
+    (array.write slot value).rootsFor false = scopedPointerRoots (array.words.set slot value) := by
+  by_cases young : array.age = .young <;> simp [ScopedPointerArray.write, ScopedPointerArray.rootsFor, young]
+
+theorem scoped_pointer_write_survives_minor
+    (array : ScopedPointerArray) (state : GcState) (slot : Nat) (value : Word)
+    (roots : List ObjId) {object : ObjId} {obj : HeapObj}
+    (inv : GenHeapInv state)
+    (stored : Word.ptr (some object) ∈ array.words.set slot value)
+    (live : state.heap[object]? = some (some obj)) :
+    (minorGcCollect state ((array.write slot value).rootsFor false ++ roots)).heap[object]? =
+      some (some obj) := by
+  rw [scoped_pointer_write_restores_minor_scan]
+  refine (minorGc_sound _ _ _ inv (.root ?_ live)).trans live
+  exact List.mem_append_left _ (scopedPointerRoots_exact.mpr stored)
+
+theorem majorGc_scans_all_scoped_arrays (array : ScopedPointerArray) :
+    array.rootsFor true = scopedPointerRoots array.words := by
+  simp [ScopedPointerArray.rootsFor]
+
+/-- A scan promotes its surviving direct roots. Omitting a later clean scan
+    is exact until a store dirties the array. -/
+theorem scoped_collection_establishes_clean_invariant
+    (array : ScopedPointerArray) (state : GcState) (major : Bool) (roots : List ObjId)
+    (heapInv : GenHeapInv state) (arrayInv : array.cleanInvariant state)
+    (present : ∀ object ∈ scopedPointerRoots array.words, ∃ obj, state.heap[object]? = some (some obj)) :
+    let next := if major then majorGcCollect state (array.rootsFor true ++ roots)
+      else minorGcCollect state (array.rootsFor false ++ roots)
+    ({ array with age := .cleanOld } : ScopedPointerArray).cleanInvariant next := by
+  dsimp only [ScopedPointerArray.cleanInvariant]
+  intro _ object root
+  obtain ⟨obj, live⟩ := present object root
+  have reach : Reachable state.heap (scopedPointerRoots array.words ++ roots) object :=
+    .root (List.mem_append_left _ root) live
+  cases major with
+  | false =>
+    change isOldObj (minorGcCollect state (array.rootsFor false ++ roots)) object = true
+    rw [minorGc_scoped_array_skip_is_exact _ _ _ arrayInv]
+    exact minorGc_survivor_isOld _ _ ((minorGc_sound _ _ _ heapInv reach).trans live)
+  | true =>
+    change isOldObj (majorGcCollect state (array.rootsFor true ++ roots)) object = true
+    rw [majorGc_scans_all_scoped_arrays]
+    exact majorGc_survivor_isOld _ _ ((majorGc_sound _ _ _ heapInv reach).trans live)
+
+/-- A released shell is removed from the registry and cannot be read through
+    the lexical owner. This does not constrain other roots of its elements. -/
+def readScopedPointerSlot (storage : Option (List Word)) (index : Nat) :
+    Except ScopedFault (Option Word) :=
+  match storage with
+  | some words => .ok words[index]?
+  | none => .error .dangling
+
+theorem releasedPointerArray_isUnreadable (index : Nat) :
+    readScopedPointerSlot none index = .error .dangling := rfl
+
+theorem pointer_array_rejects_escape :
+    scopedUses .pointerArray "buffer" (.var "buffer") = false ∧
+    scopedUses .pointerArray "buffer"
+      (.applyDir "$gs$scope$arraySet" [.var "destination", .lit (.int 0), .var "buffer"]) = false ∧
+    scopedUses .pointerArray "buffer" (.spawn (.var "buffer")) = false := by
+  have blocked : scopeBorrow .pointerArray "$gs$scope$arraySet" 2 = false := by
+    unfold scopeBorrow
+    split <;> simp
+  simp [scopedUses, scopedArguments, asVar?, blocked]
 
 end CoreGeisha

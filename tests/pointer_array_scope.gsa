@@ -1,0 +1,140 @@
+use std.option.{Option, Some, None}
+use std.str.intToStr
+use std.task.{spawn, await}
+use std.vec.{Vec, vecNew, vecPush, vecGetOr}
+
+extern "gc_collect_major" def collect(): Void
+extern "gc_minor_collection_count" def minorCount(): Int64
+
+data Token { Text(String), Count(Int) }
+
+def tokenValue(i: Int): String = "token-" + intToStr(i)
+
+def localRoots(n: Int): Bool = {
+    // The only owner of the dynamic strings at collection is the array.
+    let slots: MutArray (Int64, Token, String, Bool) = arrayNewZeroed(n);
+    arraySet(slots, n - 1, (intToI64(17), Text(tokenValue(n)), tokenValue(n + 1), true));
+    let worker = spawn(() -> { collect(); 1 });
+    let collected = await(worker);
+    let (tag, token, value, live) = arrayGet(slots, n - 1);
+    collected == 1 && tag == intToI64(17) && live && value == tokenValue(n + 1)
+        && match token { Text(s) -> s == tokenValue(n), Count(_) -> false }
+}
+
+data Counters(Int, Int)
+
+def localCounters(n: Int): Bool = {
+    let counters: MutArray Counters = arrayNewZeroed(n);
+    arraySet(counters, n - 1, Counters(8, 13));
+    let Counters(first, second) = arrayGet(counters, n - 1);
+    first + second == 21
+}
+
+def dirtyAggregateSurvivesMinor(n: Int): Bool = {
+    let slots: MutArray (Int, String) = arrayNew(n, (0, ""));
+    collect();
+    let before = minorCount();
+    arraySet(slots, n - 1, (n, tokenValue(n)));
+    let i = cellNew(0);
+    let bytes = cellNew(0);
+    while (cellGet(i) < 500000 && (cellGet(i) % 1024 != 0 || minorCount() == before)) {
+        let k = cellGet(i);
+        cellSet(bytes, cellGet(bytes) + strLen(intToStr(k)));
+        cellSet(i, k + 1)
+    };
+    let observed = minorCount();
+    let (id, value) = arrayGet(slots, n - 1);
+    observed > before && cellGet(bytes) > 0 && id == n && value == tokenValue(n)
+}
+
+def vectors(): Bool = {
+    let strings: Vec String = vecNew();
+    let tokens: Vec Token = vecNew();
+    let i = cellNew(0);
+    while (cellGet(i) < 129) {
+        let k = cellGet(i);
+        vecPush(strings, tokenValue(k));
+        vecPush(tokens, Text(tokenValue(k + 1)));
+        if (k % 7 == 0) collect() else ();
+        cellSet(i, k + 1)
+    };
+    let first = vecGetOr(strings, 0, "");
+    let last = vecGetOr(strings, 128, "");
+    let token = vecGetOr(tokens, 64, Count(-1));
+    first == "token-0" && last == "token-128"
+        && match token { Text(s) -> s == "token-65", Count(_) -> false }
+}
+
+// Repeatedly replace large registered buffers.
+def largeVectorGrowth(): Bool = {
+    let values: Vec String = vecNew();
+    let i = cellNew(0);
+    while (cellGet(i) < 16385) {
+        let k = cellGet(i);
+        vecPush(values, tokenValue(k));
+        cellSet(i, k + 1)
+    };
+    collect();
+    let first = vecGetOr(values, 0, "");
+    let last = vecGetOr(values, 16384, "");
+    first == "token-0" && last == "token-16384"
+}
+
+data Basket(Cell (MutArray String), Cell Int)
+
+def append(basket: Basket, value: String): Void = match basket {
+    Basket(contents, count) -> {
+        let before = cellGet(contents);
+        let n = cellGet(count);
+        if (n == arrayLen(before)) {
+            let grown: MutArray String = arrayNewZeroed(n * 2);
+            let i = cellNew(0);
+            while (cellGet(i) < n) {
+                let k = cellGet(i);
+                arraySet(grown, k, arrayGet(before, k));
+                cellSet(i, k + 1);
+                if (k == n / 2) collect() else ()
+            };
+            cellSet(contents, grown);
+            collect()
+        } else ();
+        arraySet(cellGet(contents), n, value);
+        cellSet(count, n + 1)
+    },
+}
+
+def basketGrowth(): Bool = {
+    let contents = cellNew(arrayNew(1, tokenValue(0)));
+    let count = cellNew(1);
+    let basket = Basket(contents, count);
+    let i = cellNew(1);
+    while (cellGet(i) < 35) {
+        let k = cellGet(i);
+        append(basket, tokenValue(k));
+        cellSet(i, k + 1)
+    };
+    let current = cellGet(contents);
+    arrayGet(current, 0) == "token-0" && arrayGet(current, 34) == "token-34"
+}
+
+pub def escaping(n: Int): MutArray String = {
+    let returned = arrayNew(n, tokenValue(n));
+    collect();
+    returned
+}
+
+def tail(left: Int, acc: Int): Int
+    requires left >= 0
+= if (left == 0) acc else {
+    let scratch: MutArray String = arrayNewZeroed(8);
+    arraySet(scratch, 0, "root");
+    tail(left - 1, acc + strLen(arrayGet(scratch, 0)))
+}
+
+def main(): Void = {
+    let returned = escaping(16);
+    collect();
+    let ok = localRoots(35) && localCounters(13) && dirtyAggregateSurvivesMinor(9) && vectors() && largeVectorGrowth() && basketGrowth() && tail(25000, 0) == 100000
+        && arrayGet(returned, 15) == "token-16";
+    printLn(if (ok) "POINTER_ARRAY_SCOPE_OK" else "POINTER_ARRAY_SCOPE_BAD")
+}
