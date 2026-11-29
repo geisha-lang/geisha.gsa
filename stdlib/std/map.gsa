@@ -1,208 +1,344 @@
-// Resizable hash maps (`StrMap v`, `IntMap v`) and compiler symbol `Interner` (`std.map`)
+// Mutable open-addressed hash maps and a bidirectional string interner.
 
 use std.option.{Option, Some, None}
-use std.str.strHash
-use std.vec.{Vec, vecNew, vecLen, vecPush, vecGetOr}
+use std.vec.{Vec, vecNew, vecWithCap, vecLen, vecPush, vecGetOr}
+pub use std.hash.{Hash, hash}
 
-pub data StrMap v {
-    MkStrMap(Cell (MutArray (List (String, v))), Cell Int),
+/// Mutable hash table with open addressing. Copying a map shares its state.
+/// Use the map API to preserve the invariants of the slot arrays and counters.
+pub data Map k v {
+    ctrl: Cell (MutArray Int),
+    keys: Cell (MutArray k),
+    vals: Cell (MutArray v),
+    len: Cell Int,
+    used: Cell Int,
 }
 
-pub verified def strMapNew(): StrMap v =
-    MkStrMap(cellNew(arrayNew(16, Nil)), cellNew(0))
+/// A map keyed by strings.
+pub type StrMap v = Map String v
 
-pub verified def strMapLen(m: StrMap v): Int = match m {
-    MkStrMap(_, sz) -> cellGet(sz),
-}
+/// A map keyed by 32-bit signed integers.
+pub type IntMap v = Map Int v
 
-verified def bucketLookupStr(chain: List (String, v), key: String): Option v = match chain {
-    Nil -> None,
-    Cons((k, val), rest) -> if (k == key) Some(val) else bucketLookupStr(rest, key),
-}
+// Ctrl slots: 0 = never occupied, 1 = deleted, 2 and above = cached hash tag.
+verified def hashTag(h: Int): Int
+    ensures r -> 2 <= r && r <= 1073741825 && r - 2 == (h & 1073741823)
+= (h & 1073741823) + 2
 
-verified def bucketUpsertStr(chain: List (String, v), key: String, val: v): (List (String, v), Bool) = match chain {
-    Nil -> (Cons((key, val), Nil), true),
-    Cons((k, old), rest) ->
-        if (k == key) (Cons((key, val), rest), false)
-        else {
-            let (updatedRest, added) = bucketUpsertStr(rest, key, val);
-            (Cons((k, old), updatedRest), added)
-        },
-}
+verified def isOccupied(tag: Int): Bool
+    requires 0 <= tag && tag <= 1073741825
+    ensures r -> if (tag == 0 || tag == 1) !r else r
+= tag >= 2
 
-verified def bucketRemoveStr(chain: List (String, v), key: String): (List (String, v), Bool) = match chain {
-    Nil -> (Nil, false),
-    Cons((k, old), rest) ->
-        if (k == key) (rest, true)
-        else {
-            let (updatedRest, removed) = bucketRemoveStr(rest, key);
-            (Cons((k, old), updatedRest), removed)
-        },
-}
+verified def homeSlot(tag: Int, cap: Int): Int
+    requires 2 <= tag && tag <= 1073741825
+    requires 0 < cap && cap <= 1073741824 && (cap & (cap - 1)) == 0
+    ensures r -> 0 <= r && r < cap
+= (tag - 2) & (cap - 1)
 
-def rehashStrMap(m: StrMap v): Void = match m {
-    MkStrMap(bucketsCell, _) -> {
-        let oldBuckets = cellGet(bucketsCell);
-        let oldCap = arrayLen(oldBuckets);
-        let newCap = oldCap * 2;
-        let mask = newCap - 1;
-        let newBuckets = arrayNew(newCap, Nil);
-        let i = cellNew(0);
-        while (cellGet(i) < oldCap) {
-            let bidx = cellGet(i);
-            let cur = cellNew(arrayGet(oldBuckets, bidx));
-            let looping = cellNew(true);
-            while (cellGet(looping)) {
-                match cellGet(cur) {
-                    Nil -> cellSet(looping, false),
-                    Cons((k, val), rest) -> {
-                        let target = strHash(k) & mask;
-                        arraySet(newBuckets, target, Cons((k, val), arrayGet(newBuckets, target)));
-                        cellSet(cur, rest)
-                    },
-                }
-            };
-            cellSet(i, bidx + 1)
-        };
-        cellSet(bucketsCell, newBuckets)
-    },
-}
+verified def nextSlot(i: Int, cap: Int): Int
+    requires 0 < cap && cap <= 1073741824 && (cap & (cap - 1)) == 0
+    requires 0 <= i && i < cap
+    ensures r -> 0 <= r && r < cap
+    ensures r -> r == (if (i + 1 == cap) 0 else i + 1)
+= (i + 1) & (cap - 1)
 
-pub def strMapGet(m: StrMap v, key: String): Option v = match m {
-    MkStrMap(bucketsCell, _) -> {
-        let buckets = cellGet(bucketsCell);
-        let idx = strHash(key) & (arrayLen(buckets) - 1);
-        bucketLookupStr(arrayGet(buckets, idx), key)
-    },
-}
+verified def loadLimit(cap: Int): Int
+    requires 8 <= cap && cap <= 1073741824 && (cap & (cap - 1)) == 0
+    ensures r -> 0 < r && r < cap && r + (cap >>> 2) == cap
+= cap - (cap >>> 2)
 
-pub def strMapContains(m: StrMap v, key: String): Bool = match strMapGet(m, key) {
-    Some(_) -> true,
-    None -> false,
-}
+def initialCapacity: Int = 8
 
-pub def strMapInsert(m: StrMap v, key: String, val: v): Void = match m {
-    MkStrMap(bucketsCell, szCell) -> {
-        if ((cellGet(szCell) + 1) * 4 > arrayLen(cellGet(bucketsCell)) * 3) {
-            rehashStrMap(m)
-        } else ();
-        let buckets = cellGet(bucketsCell);
-        let idx = strHash(key) & (arrayLen(buckets) - 1);
-        let (newChain, added) = bucketUpsertStr(arrayGet(buckets, idx), key, val);
-        arraySet(buckets, idx, newChain);
-        if (added) cellSet(szCell, cellGet(szCell) + 1) else ()
-    },
-}
-
-pub def strMapRemove(m: StrMap v, key: String): Bool = match m {
-    MkStrMap(bucketsCell, szCell) -> {
-        let buckets = cellGet(bucketsCell);
-        let idx = strHash(key) & (arrayLen(buckets) - 1);
-        let (newChain, removed) = bucketRemoveStr(arrayGet(buckets, idx), key);
-        arraySet(buckets, idx, newChain);
-        if (removed) cellSet(szCell, cellGet(szCell) - 1) else ();
-        removed
-    },
-}
-
-// ============================================================================
-// Integer-keyed Hash Map (`IntMap v`)
-// ============================================================================
-
-pub data IntMap v {
-    MkIntMap(Cell (MutArray (List (Int, v))), Cell Int),
-}
-
-verified def hashIntKey(k: Int): Int
-    ensures r -> r >= 0
+verified def capacityFor(entries: Int, minimum: Int): Int
+    requires 0 < entries && entries <= 805306368
+    requires minimum == 8 || minimum == 16
+    ensures r -> minimum <= r && r <= 1073741824 && (r & (r - 1)) == 0
+    ensures r -> entries <= r - (r >>> 2)
+    ensures r -> r > minimum ==> entries > (r >>> 1) - (r >>> 3)
 = {
-    let h1 = (k ^ (k >>> 16)) * 73244475;
-    let h2 = (h1 ^ (h1 >>> 16)) * 73244475;
-    (h2 ^ (h2 >>> 16)) & 2147483647
+    let cap = cellNew(minimum);
+    while (entries > cellGet(cap) - (cellGet(cap) >>> 2))
+        invariant minimum <= cellGet(cap) && cellGet(cap) <= 1073741824
+        invariant (cellGet(cap) & (cellGet(cap) - 1)) == 0
+        invariant cellGet(cap) > minimum ==> entries > (cellGet(cap) >>> 1) - (cellGet(cap) >>> 3)
+        decreases 1073741824 - cellGet(cap)
+    {
+        cellSet(cap, cellGet(cap) * 2)
+    };
+    cellGet(cap)
 }
 
-pub verified def intMapNew(): IntMap v =
-    MkIntMap(cellNew(arrayNew(16, Nil)), cellNew(0))
-
-pub verified def intMapLen(m: IntMap v): Int = match m {
-    MkIntMap(_, sz) -> cellGet(sz),
+def newTable(cap: Int): Map k v = Map {
+    ctrl: cellNew(arrayNewZeroed(cap)),
+    keys: cellNew(arrayNewZeroed(cap)),
+    vals: cellNew(arrayNewZeroed(cap)),
+    len: cellNew(0),
+    used: cellNew(0),
 }
 
-verified def bucketLookupInt(chain: List (Int, v), key: Int): Option v = match chain {
-    Nil -> None,
-    Cons((k, val), rest) -> if (k == key) Some(val) else bucketLookupInt(rest, key),
+/// Create an empty map. The first insertion allocates its slots.
+pub verified def mapNew(): Map k v = newTable(0)
+
+/// Reserve room for the requested number of live entries before growth.
+/// Non-positive requests make an empty map. Requests above 805306368 entries trap.
+pub def mapWithCapacity(entries: Int): Map k v =
+    if (entries <= 0) mapNew()
+    else if (entries <= 805306368) newTable(capacityFor(entries, initialCapacity))
+    else newTable(-1)
+
+/// Return the number of live entries.
+pub verified def mapLen(m: Map k v): Int = match m {
+    Map { len: len } -> cellGet(len),
 }
 
-verified def bucketUpsertInt(chain: List (Int, v), key: Int, val: v): (List (Int, v), Bool) = match chain {
-    Nil -> (Cons((key, val), Nil), true),
-    Cons((k, old), rest) ->
-        if (k == key) (Cons((key, val), rest), false)
-        else {
-            let (updatedRest, added) = bucketUpsertInt(rest, key, val);
-            (Cons((k, old), updatedRest), added)
-        },
+/// Return whether the map has no live entries.
+pub verified def mapIsEmpty(m: Map k v): Bool = mapLen(m) == 0
+
+// Return the live slot, or the complement of the first reusable slot.
+def findSlot(ctrl: MutArray Int, keys: MutArray k, key: k, tag: Int): Hash k => (MutArray Int, MutArray k, k, Int) -> Int = {
+    let cap = arrayLen(ctrl);
+    let i = cellNew(homeSlot(tag, cap));
+    let firstDeleted = cellNew(-1);
+    let result = cellNew(0);
+    let searching = cellNew(true);
+    while (cellGet(searching)) {
+        let slot = cellGet(i);
+        let state = arrayGet(ctrl, slot);
+        if (state == 0) {
+            let deleted = cellGet(firstDeleted);
+            cellSet(result, ~(if (deleted < 0) slot else deleted));
+            cellSet(searching, false)
+        } else if (state == tag && eq(arrayGet(keys, slot), key)) {
+            cellSet(result, slot);
+            cellSet(searching, false)
+        } else {
+            if (state == 1 && cellGet(firstDeleted) < 0) cellSet(firstDeleted, slot) else ();
+            cellSet(i, nextSlot(slot, cap))
+        }
+    };
+    cellGet(result)
 }
 
-def rehashIntMap(m: IntMap v): Void = match m {
-    MkIntMap(bucketsCell, _) -> {
-        let oldBuckets = cellGet(bucketsCell);
-        let oldCap = arrayLen(oldBuckets);
-        let newCap = oldCap * 2;
-        let mask = newCap - 1;
-        let newBuckets = arrayNew(newCap, Nil);
+def emptySlot(ctrl: MutArray Int, tag: Int): Int = {
+    let cap = arrayLen(ctrl);
+    let i = cellNew(homeSlot(tag, cap));
+    while (arrayGet(ctrl, cellGet(i)) != 0) {
+        cellSet(i, nextSlot(cellGet(i), cap))
+    };
+    cellGet(i)
+}
+
+def rehash(m: Map k v, capacity: Int): Void = match m {
+    Map { ctrl: ctrlCell, keys: keysCell, vals: valsCell, len: lenCell, used: usedCell } -> {
+        let oldCtrl = cellGet(ctrlCell);
+        let oldKeys = cellGet(keysCell);
+        let oldVals = cellGet(valsCell);
+        let ctrl = arrayNewZeroed(capacity);
+        let keys = arrayNewZeroed(capacity);
+        let vals = arrayNewZeroed(capacity);
         let i = cellNew(0);
-        while (cellGet(i) < oldCap) {
-            let bidx = cellGet(i);
-            let cur = cellNew(arrayGet(oldBuckets, bidx));
-            let looping = cellNew(true);
-            while (cellGet(looping)) {
-                match cellGet(cur) {
-                    Nil -> cellSet(looping, false),
-                    Cons((k, val), rest) -> {
-                        let target = hashIntKey(k) & mask;
-                        arraySet(newBuckets, target, Cons((k, val), arrayGet(newBuckets, target)));
-                        cellSet(cur, rest)
-                    },
-                }
-            };
-            cellSet(i, bidx + 1)
+        while (cellGet(i) < arrayLen(oldCtrl)) {
+            let old = cellGet(i);
+            let tag = arrayGet(oldCtrl, old);
+            if (isOccupied(tag)) {
+                let slot = emptySlot(ctrl, tag);
+                arraySet(keys, slot, arrayGet(oldKeys, old));
+                arraySet(vals, slot, arrayGet(oldVals, old));
+                arraySet(ctrl, slot, tag)
+            } else ();
+            cellSet(i, old + 1)
         };
-        cellSet(bucketsCell, newBuckets)
+        cellSet(ctrlCell, ctrl);
+        cellSet(keysCell, keys);
+        cellSet(valsCell, vals);
+        cellSet(usedCell, cellGet(lenCell))
     },
 }
 
-pub def intMapGet(m: IntMap v, key: Int): Option v = match m {
-    MkIntMap(bucketsCell, _) -> {
-        let buckets = cellGet(bucketsCell);
-        let idx = hashIntKey(key) & (arrayLen(buckets) - 1);
-        bucketLookupInt(arrayGet(buckets, idx), key)
+def findKey(m: Map k v, key: k): Hash k => (Map k v, k) -> Int = match m {
+    Map { ctrl: ctrlCell, keys: keysCell, len: lenCell } ->
+        if (cellGet(lenCell) == 0) -1
+        else findSlot(cellGet(ctrlCell), cellGet(keysCell), key, hashTag(hash(key))),
+}
+
+/// Look up the value for a key.
+pub def mapGet(m: Map k v, key: k): Hash k => (Map k v, k) -> Option v = match m {
+    Map { vals: valsCell } -> {
+        let slot = findKey(m, key);
+        if (slot < 0) None else Some(arrayGet(cellGet(valsCell), slot))
     },
 }
 
-pub def intMapInsert(m: IntMap v, key: Int, val: v): Void = match m {
-    MkIntMap(bucketsCell, szCell) -> {
-        if ((cellGet(szCell) + 1) * 4 > arrayLen(cellGet(bucketsCell)) * 3) {
-            rehashIntMap(m)
+/// Return whether a key is present.
+pub def mapContains(m: Map k v, key: k): Hash k => (Map k v, k) -> Bool =
+    findKey(m, key) >= 0
+
+def insertAt(m: Map k v, slot: Int, tag: Int, key: k, val: v): Void = match m {
+    Map { ctrl: ctrlCell, keys: keysCell, vals: valsCell, len: lenCell, used: usedCell } -> {
+        let ctrl = cellGet(ctrlCell);
+        if (arrayGet(ctrl, slot) == 0) cellSet(usedCell, cellGet(usedCell) + 1) else ();
+        arraySet(cellGet(keysCell), slot, key);
+        arraySet(cellGet(valsCell), slot, val);
+        arraySet(ctrl, slot, tag);
+        cellSet(lenCell, cellGet(lenCell) + 1)
+    },
+}
+
+/// Insert a key and value, replacing the value if the key is present.
+pub def mapInsert(m: Map k v, key: k, val: v): Hash k => (Map k v, k, v) -> Void = match m {
+    Map { ctrl: ctrlCell, keys: keysCell, vals: valsCell, len: lenCell, used: usedCell } -> {
+        let tag = hashTag(hash(key));
+        let ctrl = cellGet(ctrlCell);
+        let cap = arrayLen(ctrl);
+        if (cap == 0) {
+            rehash(m, initialCapacity);
+            insertAt(m, homeSlot(tag, initialCapacity), tag, key, val)
+        } else {
+            let slot = findSlot(ctrl, cellGet(keysCell), key, tag);
+            if (slot >= 0) {
+                arraySet(cellGet(valsCell), slot, val)
+            } else if (arrayGet(ctrl, ~slot) != 0 || cellGet(usedCell) < loadLimit(cap)) {
+                insertAt(m, ~slot, tag, key, val)
+            } else {
+                // Keep the capacity when tombstones account for roughly a quarter of the limit.
+                // Otherwise grow to preserve amortized insertion cost.
+                let limit = loadLimit(cap);
+                let capacity = if (cellGet(lenCell) <= limit - (limit >>> 2)) cap
+                    else if (cap < 1073741824) cap * 2
+                    else if (cellGet(lenCell) < limit) cap
+                    else -1;
+                rehash(m, capacity);
+                insertAt(m, emptySlot(cellGet(ctrlCell), tag), tag, key, val)
+            }
+        }
+    },
+}
+
+/// Remove a key, release its key and value, and return whether it was present.
+pub def mapRemove(m: Map k v, key: k): Hash k => (Map k v, k) -> Bool = match m {
+    Map { ctrl: ctrlCell, keys: keysCell, vals: valsCell, len: lenCell } -> {
+        let slot = findKey(m, key);
+        if (slot < 0) false
+        else {
+            arraySet(cellGet(ctrlCell), slot, 1);
+            arrayClearSlot(cellGet(keysCell), slot);
+            arrayClearSlot(cellGet(valsCell), slot);
+            cellSet(lenCell, cellGet(lenCell) - 1);
+            true
+        }
+    },
+}
+
+/// Remove all entries and release the slot arrays.
+pub def mapClear(m: Map k v): Void = match m {
+    Map { ctrl: ctrlCell, keys: keysCell, vals: valsCell, len: lenCell, used: usedCell } -> {
+        if (arrayLen(cellGet(ctrlCell)) == 0) ()
+        else {
+            cellSet(ctrlCell, arrayNewZeroed(0));
+            cellSet(keysCell, arrayNewZeroed(0));
+            cellSet(valsCell, arrayNewZeroed(0));
+            cellSet(lenCell, 0);
+            cellSet(usedCell, 0)
+        }
+    },
+}
+
+def mapProject(m: Map k v, project: (MutArray k, MutArray v, Int) -> a): Vec a = match m {
+    Map { ctrl: ctrlCell, keys: keysCell, vals: valsCell, len: lenCell } -> {
+        let count = cellGet(lenCell);
+        let out = vecWithCap(count);
+        if (count > 0) {
+            let ctrl = cellGet(ctrlCell);
+            let keys = cellGet(keysCell);
+            let vals = cellGet(valsCell);
+            let i = cellNew(0);
+            while (cellGet(i) < arrayLen(ctrl)) {
+                let slot = cellGet(i);
+                if (isOccupied(arrayGet(ctrl, slot))) vecPush(out, project(keys, vals, slot)) else ();
+                cellSet(i, slot + 1)
+            }
         } else ();
-        let buckets = cellGet(bucketsCell);
-        let idx = hashIntKey(key) & (arrayLen(buckets) - 1);
-        let (newChain, added) = bucketUpsertInt(arrayGet(buckets, idx), key, val);
-        arraySet(buckets, idx, newChain);
-        if (added) cellSet(szCell, cellGet(szCell) + 1) else ()
+        out
     },
 }
 
-// ============================================================================
-// Bidirectional String Symbol Interner (`Interner`) for Compiler ASTs
-// ============================================================================
+/// Snapshot the live pairs in unspecified order.
+pub def mapEntries(m: Map k v): Vec (k, v) =
+    mapProject(m, (keys, vals, i) -> (arrayGet(keys, i), arrayGet(vals, i)))
 
+/// Snapshot the live keys in unspecified order.
+pub def mapKeys(m: Map k v): Vec k =
+    mapProject(m, (keys, _, i) -> arrayGet(keys, i))
+
+/// Snapshot the live values in unspecified order.
+pub def mapValues(m: Map k v): Vec v =
+    mapProject(m, (_, vals, i) -> arrayGet(vals, i))
+
+/// Create an empty string-keyed map.
+pub verified def strMapNew(): StrMap v = mapNew()
+
+/// Return the number of live entries.
+pub verified def strMapLen(m: StrMap v): Int = mapLen(m)
+
+/// Look up a string key.
+pub def strMapGet(m: StrMap v, key: String): Option v = mapGet(m, key)
+
+/// Return whether a string key is present.
+pub def strMapContains(m: StrMap v, key: String): Bool = mapContains(m, key)
+
+/// Insert or replace the value for a string key.
+pub def strMapInsert(m: StrMap v, key: String, val: v): Void = mapInsert(m, key, val)
+
+/// Remove a string key and return whether it was present.
+pub def strMapRemove(m: StrMap v, key: String): Bool = mapRemove(m, key)
+
+/// Remove all entries and release the slot arrays.
+pub def strMapClear(m: StrMap v): Void = mapClear(m)
+
+/// Snapshot the live pairs in unspecified order.
+pub def strMapEntries(m: StrMap v): Vec (String, v) = mapEntries(m)
+
+/// Snapshot the live keys in unspecified order.
+pub def strMapKeys(m: StrMap v): Vec String = mapKeys(m)
+
+/// Create an empty integer-keyed map.
+pub verified def intMapNew(): IntMap v = mapNew()
+
+/// Return the number of live entries.
+pub verified def intMapLen(m: IntMap v): Int = mapLen(m)
+
+/// Look up an integer key.
+pub def intMapGet(m: IntMap v, key: Int): Option v = mapGet(m, key)
+
+/// Return whether an integer key is present.
+pub def intMapContains(m: IntMap v, key: Int): Bool = mapContains(m, key)
+
+/// Insert or replace the value for an integer key.
+pub def intMapInsert(m: IntMap v, key: Int, val: v): Void = mapInsert(m, key, val)
+
+/// Remove an integer key and return whether it was present.
+pub def intMapRemove(m: IntMap v, key: Int): Bool = mapRemove(m, key)
+
+/// Remove all entries and release the slot arrays.
+pub def intMapClear(m: IntMap v): Void = mapClear(m)
+
+/// Snapshot the live pairs in unspecified order.
+pub def intMapEntries(m: IntMap v): Vec (Int, v) = mapEntries(m)
+
+/// Snapshot the live keys in unspecified order.
+pub def intMapKeys(m: IntMap v): Vec Int = mapKeys(m)
+
+/// Map strings to stable, zero-based IDs and resolve those IDs back to strings.
 pub data Interner {
     MkInterner(StrMap Int, Vec String),
 }
 
+/// Create a symbol table with no interned strings.
 pub verified def internerNew(): Interner =
     MkInterner(strMapNew(), vecNew())
 
+/// Return the stable ID of a string, inserting it if absent.
 pub def intern(pool: Interner, s: String): Int = match pool {
     MkInterner(toId, toStr) -> match strMapGet(toId, s) {
         Some(existing) -> existing,
@@ -215,10 +351,12 @@ pub def intern(pool: Interner, s: String): Int = match pool {
     },
 }
 
+/// Resolve a symbol ID, or return the empty string if it is out of range.
 pub def internerResolve(pool: Interner, id: Int): String = match pool {
     MkInterner(_, toStr) -> vecGetOr(toStr, id, ""),
 }
 
+/// Return the number of interned strings.
 pub verified def internerCount(pool: Interner): Int = match pool {
     MkInterner(_, toStr) -> vecLen(toStr),
 }

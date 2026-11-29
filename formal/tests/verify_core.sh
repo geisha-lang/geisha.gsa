@@ -349,7 +349,8 @@ root = Path(sys.argv[1])
 core = (root / "containers.gscore").read_text()
 assert '(group "p" (owned "contents") (cell "size"))' in core
 assert '(container "$gs$owned$0$0$addPocket" (params 0 0)' in core
-assert '(container "$gs$borrow$0$std.map.intMapInsert_String" (params 0)' in core
+assert '(container "$gs$borrow$0$std.map.mapInsert_Int_String" (params 0)' in core
+assert '(container "$gs$borrow$0$std.map.mapInsert_String_String" (params 0)' in core
 bad_mode, count = re.subn(r'(\(group "map" )\(cell ', r'\1(owned ', core, count=1)
 assert count == 1
 (root / "bad_container_scanned.gscore").write_text(bad_mode)
@@ -1105,6 +1106,16 @@ fi
     --fn coSpecSlotStepArity --fn coAnfInFloatPrefix --fn coPatSeqStatus --fn coInlineBudgetAllows \
     --dump-core "$TMP_DIR/vk_core.gscore" src/core.gsa
 "$CHECKER_BIN" --verify-vcg "$TMP_DIR/vk_core.gscore"
+
+# Hash and Map numeric kernels are cross-checked independently of the string scan.
+"$GEISHA_BIN" verify stdlib/std/hash.gsa
+"$GEISHA_BIN" verify stdlib/std/map.gsa
+"$GEISHA_BIN" verify --fn nonNegativeHash --dump-core "$TMP_DIR/hash_kernel.gscore" stdlib/std/hash.gsa
+"$CHECKER_BIN" --verify-vcg "$TMP_DIR/hash_kernel.gscore"
+"$GEISHA_BIN" verify --fn hashTag --fn isOccupied --fn homeSlot --fn nextSlot --fn loadLimit --fn capacityFor \
+    --dump-core "$TMP_DIR/map_kernels.gscore" stdlib/std/map.gsa
+"$CHECKER_BIN" --verify-vcg "$TMP_DIR/map_kernels.gscore"
+echo "PASS [map_hash_numeric_kernel_contracts]"
 
 cat > "$TMP_DIR/mixed_verified_def.gsa" << 'EOF'
 use std.str.intToStr

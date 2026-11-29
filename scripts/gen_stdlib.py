@@ -21,6 +21,7 @@ MODULES = [
     ("std.buf", "std/buf.gsa"),
     ("std.str", "std/str.gsa"),
     ("std.vec", "std/vec.gsa"),
+    ("std.hash", "std/hash.gsa"),
     ("std.map", "std/map.gsa"),
     ("std.sync", "std/sync.gsa"),
     ("std.task", "std/task.gsa"),

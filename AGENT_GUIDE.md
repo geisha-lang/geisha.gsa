@@ -160,7 +160,8 @@ Run `geisha doc <module>` to get exact public signatures before using any module
 - `std.buf` — mutable `StringBuf` (`bufNew`, `bufPushStr`, `bufPushByte`, `bufToString`)
 - `std.str` — string & numeric utilities (`intToStr`, `i64ToStr`, round-trip `floatToStr`, overflow-checked `parseInt` / `parseInt64`, `parseFloat`, `strJoin`, `strSplitChar`, `strStartsWith`, `strEndsWith`, `strIndexOfByte`, ...)
 - `std.vec` — growable `Vec a` (`vecNew`, `vecPush`, `vecLen`, `vecGetOr`, ...)
-- `std.map` — hash maps `StrMap v` & `IntMap v` (`strMapNew`, `strMapGet`, `strMapInsert`, `intMapNew`, `intMapGet`, `intMapInsert`, ...)
+- `std.hash` — `Hash a : Eq a` and `hash(x)`, with instances for `String`, `Int`, `Int64`, `Char`, `Bool` and pairs of hashable keys. Equal keys must have equal hashes. The standard hashes are deterministic and non-cryptographic.
+- `std.map` — mutable hash tables `Map k v`. `mapNew` allocates slots on first insert, and `mapWithCapacity(n)` reserves room for `n` entries. Use `mapGet`, `mapContains`, `mapInsert`, `mapRemove`, `mapClear`, `mapLen` and `mapIsEmpty`. `mapEntries`, `mapKeys` and `mapValues` return `Vec` snapshots in unspecified order. `StrMap v` and `IntMap v` are aliases with the existing `strMap*` and `intMap*` functions. Use `strMapEntries` / `intMapEntries` to migrate code that matched `MkStrMap` / `MkIntMap` to walk buckets. `Hash` and `hash` are also exported here.
 - `std.sync` — mutexes, channels, atomics
 - `std.task` — structured concurrency tasks & parallel execution
 - `std.actor` — typed message-passing actors
