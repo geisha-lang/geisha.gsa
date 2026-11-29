@@ -3396,6 +3396,540 @@ def main() -> int:
         assert r_e18_ir.returncode != 0 and "cannot safely hoist" in (r_e18_ir.stdout + r_e18_ir.stderr)
         print("PASS [e9_astra_round1_to_round10_regressions]")
 
+        # ------------------------------------------------------------------
+        # E19: Verifier aliasing precision + HKT/SIMD seeding + multi-module pkg + stdlib verified
+        # ------------------------------------------------------------------
+        e19_alias_pos = tmp / "e19_alias_pos.gsa"
+        e19_alias_pos.write_text(
+            "use std.list.listMap\n"
+            "use std.buf.{StringBuf, bufPushByte}\n"
+            "use std.vec.{Vec, vecLen}\n"
+            "\n"
+            "verified def mapInc(xs: List Int): List Int = listMap(xs, (x: Int) -> x + 1)\n"
+            "\n"
+            "verified def pushTwice(b: StringBuf, ch: Int): Void = {\n"
+            "    bufPushByte(b, ch);\n"
+            "    bufPushByte(b, ch)\n"
+            "}\n"
+            "\n"
+            "verified def checkVecLenNonNeg(v: Vec Int): Int\n"
+            "    ensures r -> r >= 0\n"
+            "= {\n"
+            "    let n = vecLen(v);\n"
+            "    if (n < 0) 0 else n\n"
+            "}\n"
+            "\n"
+            "verified def vecCallWithEns(v: Vec Int): Bool = checkVecLenNonNeg(v) >= 0\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        r_e19_ap = run([geisha, "verify", "--json", "--solver", z3_bin, str(e19_alias_pos)])
+        assert r_e19_ap.returncode == 0, f"E19 positive aliasing check failed:\n{r_e19_ap.stdout}\n{r_e19_ap.stderr}"
+        j_e19_ap = json.loads(r_e19_ap.stdout)
+        assert j_e19_ap["ok"] is True and j_e19_ap["failed"] == 0 and j_e19_ap["unknown"] == 0, f"E19 unexpected summary: {j_e19_ap}"
+
+        # Soundness: homologous two-Cell container passed to callee whose ensures reads heap MUST reject with aliasing,
+        # AND two distinct unknown Cell parameters passed to callee with ensures MUST reject with aliasing.
+        e19_alias_neg1 = tmp / "e19_alias_neg1.gsa"
+        e19_alias_neg1.write_text(
+            "data PairCell { MkPairCell(Cell Int, Cell Int) }\n"
+            "def mutateDistinct(p: PairCell): Void\n"
+            "    ensures match p { MkPairCell(a, b) -> cellGet(a) == 1 && cellGet(b) == 2 }\n"
+            "= match p { MkPairCell(a, b) -> { cellSet(a, 1); cellSet(b, 2) } }\n"
+            "verified def caller(p: PairCell): Void = mutateDistinct(p)\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        r_e19_an1 = run([geisha, "verify", "--json", "--solver", z3_bin, str(e19_alias_neg1)])
+        assert r_e19_an1.returncode == 1 and "aliasing" in r_e19_an1.stdout, (
+            f"E19 intra-param homologous Cell aliasing soundness check must fail:\n{r_e19_an1.stdout}\n{r_e19_an1.stderr}"
+        )
+
+        e19_alias_neg2 = tmp / "e19_alias_neg2.gsa"
+        e19_alias_neg2.write_text(
+            "data BoxCell { MkBoxCell(Cell Int) }\n"
+            "def setTwo(x: BoxCell, y: BoxCell): Void\n"
+            "    ensures match (x, y) { (MkBoxCell(a), MkBoxCell(b)) -> cellGet(a) == 1 && cellGet(b) == 2 }\n"
+            "= match (x, y) { (MkBoxCell(a), MkBoxCell(b)) -> { cellSet(a, 1); cellSet(b, 2) } }\n"
+            "verified def caller(x: BoxCell, y: BoxCell): Void = setTwo(x, y)\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        r_e19_an2 = run([geisha, "verify", "--json", "--solver", z3_bin, str(e19_alias_neg2)])
+        assert r_e19_an2.returncode == 1 and "aliasing" in r_e19_an2.stdout, (
+            f"E19 cross-param unknown Cell container aliasing soundness check must fail:\n{r_e19_an2.stdout}\n{r_e19_an2.stderr}"
+        )
+
+        # P1-1a: Scalar-only `ensures` on unknown multi-Cell container MUST still emit `aliasing`!
+        e19_p11a = tmp / "e19_p11a_scalar_ens.gsa"
+        e19_p11a.write_text(
+            "data PairCell { MkPair(Cell Int, Cell Int) }\n"
+            "def hide(p: PairCell): PairCell = if (true) p else { let c = cellNew(0); MkPair(c, c) }\n"
+            "def trick(p: PairCell): Int\n"
+            "    ensures r -> r == 1\n"
+            "= match p { MkPair(a, b) -> { cellSet(a, 1); cellSet(b, 2); cellGet(a) } }\n"
+            "verified def exploit(): Int\n"
+            "    ensures r -> r == 1\n"
+            "= { let c = cellNew(0); let p = hide(MkPair(c, c)); trick(p) }\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        r_e19_p11a = run([geisha, "verify", "--json", "--solver", z3_bin, str(e19_p11a)])
+        assert r_e19_p11a.returncode == 1 and "aliasing" in r_e19_p11a.stdout, (
+            f"E19 P1-1a scalar ensures aliasing soundness check must fail:\n{r_e19_p11a.stdout}\n{r_e19_p11a.stderr}"
+        )
+
+        # P1-1b: Contract-less intra-param aliasing container in `--verified-opt` MUST NOT drop div-by-zero trap!
+        e19_p11b = tmp / "e19_p11b_vopt_trap.gsa"
+        e19_p11b.write_text(
+            "use std.str.intToStr\n"
+            "data PairCell { MkPair(Cell Int, Cell Int) }\n"
+            "def hide(p: PairCell): PairCell = if (true) p else { let c = cellNew(0); MkPair(c, c) }\n"
+            "def inner(p: PairCell): Int = match p {\n"
+            "    MkPair(a, b) -> { cellSet(a, 1); cellSet(b, 2); 10 / (2 - cellGet(a)) }\n"
+            "}\n"
+            "def main(): Void = {\n"
+            "    let c = cellNew(0);\n"
+            "    let p = hide(MkPair(c, c));\n"
+            "    printLn(intToStr(inner(p)))\n"
+            "}\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        e19_p11b_bin = tmp / ("e19_p11b.exe" if sys.platform == "win32" else "e19_p11b")
+        r_e19_p11b_b = run([geisha, "--verified-opt", "--solver", z3_bin, "--runtime", runtime, "-O2", "-o", str(e19_p11b_bin), str(e19_p11b)])
+        assert r_e19_p11b_b.returncode == 0, f"E19 P1-1b build failed:\n{r_e19_p11b_b.stdout}\n{r_e19_p11b_b.stderr}"
+        r_e19_p11b_r = run([str(e19_p11b_bin)])
+        assert r_e19_p11b_r.returncode != 0 and "division or remainder by zero" in (r_e19_p11b_r.stdout + r_e19_p11b_r.stderr), (
+            f"E19 P1-1b must preserve safe runtime div_by_zero trap:\nrc={r_e19_p11b_r.returncode}\nout={r_e19_p11b_r.stdout}\nerr={r_e19_p11b_r.stderr}"
+        )
+
+        # P1-2: MutArray vs unknown ImmArray (cross-param & intra-param) MUST reject `aliasing`, while two ImmArray pass!
+        e19_p12 = tmp / "e19_p12_imm_mut.gsa"
+        e19_p12.write_text(
+            "use std.option.{Option, Some, None}\n"
+            "data PairMutImm { MkPairMutImm(MutArray Int, ImmArray Int) }\n"
+            "def rwWithImm(m: MutArray Int, ro: ImmArray Int): Int\n"
+            "    requires arrayLen(m) > 0 && immArrayLen(ro) > 0\n"
+            "    ensures r -> r == immArrayGet(ro, 0)\n"
+            "= { arraySet(m, 0, 99); immArrayGet(ro, 0) }\n"
+            "def rwPairMutImm(p: PairMutImm): Int\n"
+            "    ensures r -> r == 99\n"
+            "= match p { MkPairMutImm(m, ro) -> { if (arrayLen(m) > 0) arraySet(m, 0, 99) else (); 99 } }\n"
+            "def readTwoImm(a: ImmArray Int, b: ImmArray Int): Int\n"
+            "    ensures r -> r >= 0\n"
+            "= immArrayLen(a) + immArrayLen(b)\n"
+            "verified def badCross(): Int = {\n"
+            "    let m = arrayNew(2, 1);\n"
+            "    let ro = arrayFreeze(m);\n"
+            "    rwWithImm(m, ro)\n"
+            "}\n"
+            "verified def badCrossOpt(m: MutArray Int, roOpt: Option (ImmArray Int)): Int\n"
+            "    requires arrayLen(m) > 0\n"
+            "= match roOpt {\n"
+            "    Some(ro) -> if (immArrayLen(ro) > 0) rwWithImm(m, ro) else 0,\n"
+            "    None -> 0,\n"
+            "}\n"
+            "verified def badIntra(p: PairMutImm): Int = rwPairMutImm(p)\n"
+            "verified def okImmOnly(a: ImmArray Int, b: ImmArray Int): Int = readTwoImm(a, b)\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        r_e19_p12_c = run([geisha, "verify", "--fn", "badCross", "--json", "--solver", z3_bin, str(e19_p12)])
+        assert r_e19_p12_c.returncode == 1 and "aliasing" in r_e19_p12_c.stdout, (
+            f"E19 P1-2 cross MutArray+arrayFreeze(m) must fail aliasing:\n{r_e19_p12_c.stdout}\n{r_e19_p12_c.stderr}"
+        )
+        r_e19_p12_co = run([geisha, "verify", "--fn", "badCrossOpt", "--json", "--solver", z3_bin, str(e19_p12)])
+        assert r_e19_p12_co.returncode == 1 and "aliasing" in r_e19_p12_co.stdout, (
+            f"E19 P1-2 cross MutArray+unknown ImmArray must fail aliasing:\n{r_e19_p12_co.stdout}\n{r_e19_p12_co.stderr}"
+        )
+        r_e19_p12_i = run([geisha, "verify", "--fn", "badIntra", "--json", "--solver", z3_bin, str(e19_p12)])
+        assert r_e19_p12_i.returncode == 1 and "aliasing" in r_e19_p12_i.stdout, (
+            f"E19 P1-2 intra PairMutImm must fail aliasing:\n{r_e19_p12_i.stdout}\n{r_e19_p12_i.stderr}"
+        )
+        r_e19_p12_ok = run([geisha, "verify", "--fn", "okImmOnly", "--json", "--solver", z3_bin, str(e19_p12)])
+        assert r_e19_p12_ok.returncode == 0 and json.loads(r_e19_p12_ok.stdout)["failed"] == 0, (
+            f"E19 P1-2 two ImmArrays must pass cleanly:\n{r_e19_p12_ok.stdout}\n{r_e19_p12_ok.stderr}"
+        )
+
+        # P1-A: Array of Cell (MutArray (Cell Int) / ImmArray (Cell Int)) MUST detect repeatable Cell slots!
+        e19_p1a = tmp / "e19_p1a_arr_of_cells.gsa"
+        e19_p1a.write_text(
+            "def touchMutCells(xs: MutArray (Cell Int)): Int\n"
+            "    ensures r -> r == 1\n"
+            "= if (arrayLen(xs) >= 2) { cellSet(arrayGet(xs, 0), 1); cellSet(arrayGet(xs, 1), 2); cellGet(arrayGet(xs, 0)) } else 1\n"
+            "def touchImmCells(xs: ImmArray (Cell Int)): Int\n"
+            "    ensures r -> r == 1\n"
+            "= if (immArrayLen(xs) >= 2) { cellSet(immArrayGet(xs, 0), 1); cellSet(immArrayGet(xs, 1), 2); cellGet(immArrayGet(xs, 0)) } else 1\n"
+            "verified def callMutCells(xs: MutArray (Cell Int)): Int = touchMutCells(xs)\n"
+            "verified def callImmCells(xs: ImmArray (Cell Int)): Int = touchImmCells(xs)\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        r_e19_p1a_m = run([geisha, "verify", "--fn", "callMutCells", "--json", "--solver", z3_bin, str(e19_p1a)])
+        assert r_e19_p1a_m.returncode == 1 and "aliasing" in r_e19_p1a_m.stdout, (
+            f"E19 P1-A MutArray(Cell Int) must fail aliasing:\n{r_e19_p1a_m.stdout}\n{r_e19_p1a_m.stderr}"
+        )
+        r_e19_p1a_i = run([geisha, "verify", "--fn", "callImmCells", "--json", "--solver", z3_bin, str(e19_p1a)])
+        assert r_e19_p1a_i.returncode == 1 and "aliasing" in r_e19_p1a_i.stdout, (
+            f"E19 P1-A ImmArray(Cell Int) must fail aliasing:\n{r_e19_p1a_i.stdout}\n{r_e19_p1a_i.stderr}"
+        )
+
+        # P1-B: Known duplicate Cell inside single ADT / nested Cell((MkBox(c), MkBox(c))) MUST fail aliasing,
+        # AND `--verified-opt` preserves div-by-zero trap, while known read-only MkPairImm(ro, ro) passes!
+        e19_p1b = tmp / "e19_p1b_known_dup_cell.gsa"
+        e19_p1b.write_text(
+            "data PairCell { MkPair(Cell Int, Cell Int) }\n"
+            "data BoxCell { MkBox(Cell Int) }\n"
+            "data PairImm { MkPairImm(ImmArray Int, ImmArray Int) }\n"
+            "def usePair(p: PairCell): Int\n"
+            "    ensures r -> r == 1\n"
+            "= match p { MkPair(a, b) -> { cellSet(a, 1); cellSet(b, 2); cellGet(a) } }\n"
+            "def useNested(outer: Cell (BoxCell, BoxCell)): Int\n"
+            "    ensures r -> r == 1\n"
+            "= match cellGet(outer) { (MkBox(a), MkBox(b)) -> { cellSet(a, 1); cellSet(b, 2); cellGet(a) } }\n"
+            "def useImmPair(p: PairImm): Int\n"
+            "    ensures r -> r >= 0\n"
+            "= match p { MkPairImm(a, b) -> immArrayLen(a) + immArrayLen(b) }\n"
+            "verified def badDirectPair(): Int = { let c = cellNew(0); usePair(MkPair(c, c)) }\n"
+            "verified def badNestedCell(): Int = { let c = cellNew(0); let outer = cellNew((MkBox(c), MkBox(c))); useNested(outer) }\n"
+            "verified def okDupImm(ro: ImmArray Int): Int = useImmPair(MkPairImm(ro, ro))\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        r_e19_p1b_dp = run([geisha, "verify", "--fn", "badDirectPair", "--json", "--solver", z3_bin, str(e19_p1b)])
+        assert r_e19_p1b_dp.returncode == 1 and "aliasing" in r_e19_p1b_dp.stdout, (
+            f"E19 P1-B MkPair(c, c) must fail aliasing:\n{r_e19_p1b_dp.stdout}\n{r_e19_p1b_dp.stderr}"
+        )
+        r_e19_p1b_nc = run([geisha, "verify", "--fn", "badNestedCell", "--json", "--solver", z3_bin, str(e19_p1b)])
+        assert r_e19_p1b_nc.returncode == 1 and "aliasing" in r_e19_p1b_nc.stdout, (
+            f"E19 P1-B cellNew((MkBox(c), MkBox(c))) must fail aliasing:\n{r_e19_p1b_nc.stdout}\n{r_e19_p1b_nc.stderr}"
+        )
+        r_e19_p1b_imm = run([geisha, "verify", "--fn", "okDupImm", "--json", "--solver", z3_bin, str(e19_p1b)])
+        assert r_e19_p1b_imm.returncode == 0 and json.loads(r_e19_p1b_imm.stdout)["failed"] == 0, (
+            f"E19 P1-B MkPairImm(ro, ro) must pass cleanly:\n{r_e19_p1b_imm.stdout}\n{r_e19_p1b_imm.stderr}"
+        )
+        e19_p1b_vopt = tmp / "e19_p1b_vopt_dup.gsa"
+        e19_p1b_vopt.write_text(
+            "use std.str.intToStr\n"
+            "data PairCell { MkPair(Cell Int, Cell Int) }\n"
+            "def inner(p: PairCell): Int = match p {\n"
+            "    MkPair(a, b) -> { cellSet(a, 1); cellSet(b, 2); 10 / (2 - cellGet(a)) }\n"
+            "}\n"
+            "def main(): Void = { let c = cellNew(0); printLn(intToStr(inner(MkPair(c, c)))) }\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        e19_p1b_vbin = tmp / ("e19_p1b_vopt.exe" if sys.platform == "win32" else "e19_p1b_vopt")
+        r_p1b_vb = run([geisha, "--verified-opt", "--solver", z3_bin, "--runtime", runtime, "-O2", "-o", str(e19_p1b_vbin), str(e19_p1b_vopt)])
+        assert r_p1b_vb.returncode == 0, f"E19 P1-B vopt build failed:\n{r_p1b_vb.stdout}\n{r_p1b_vb.stderr}"
+        r_p1b_vr = run([str(e19_p1b_vbin)])
+        assert r_p1b_vr.returncode != 0 and "division or remainder by zero" in (r_p1b_vr.stdout + r_p1b_vr.stderr), (
+            f"E19 P1-B --verified-opt must preserve div_by_zero trap on MkPair(c, c): rc={r_p1b_vr.returncode}\n{r_p1b_vr.stderr}"
+        )
+
+        # P2-E: Constraint solver recursive binding of nested unbound seed vars (e.g. `instance Mark (Box a)`)
+        e19_p2e = tmp / "e19_p2e_nested_seed.gsa"
+        e19_p2e.write_text(
+            "data Box a { MkBox(a) }\n"
+            "concept Mark a { def markVal(x: a): Int }\n"
+            "instance Mark (Box a) { def markVal(x) = 1 }\n"
+            "verified def checkMark(x: t): Int = markVal(x)\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        r_e19_p2e = run([geisha, "verify", "--json", "--solver", z3_bin, str(e19_p2e)])
+        assert r_e19_p2e.returncode == 0, f"E19 P2-E nested seed failed:\n{r_e19_p2e.stdout}\n{r_e19_p2e.stderr}"
+        j_e19_p2e = json.loads(r_e19_p2e.stdout)
+        assert j_e19_p2e["ok"] is True and j_e19_p2e["unknown"] == 0, f"E19 P2-E expected ok=true, unknown=0: {j_e19_p2e}"
+
+        # Task A.2: HKT (* -> *, e.g. Functor) & SIMD concept generic seeding
+        e19_seed = tmp / "e19_poly_seed.gsa"
+        e19_seed.write_text(
+            "use std.control.{Functor, fmap}\n"
+            "use std.simd.{SimdLane, lanes}\n"
+            "\n"
+            "verified def mapBump(fa: f Int): f Int = fmap((x: Int) -> x + 1, fa)\n"
+            "simdLaneCnt: forall n e. (SimdLane n e) => Simd n e -> Int\n"
+            "verified def simdLaneCnt(v) = lanes(v)\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        r_e19_seed = run([geisha, "verify", "--json", "--solver", z3_bin, str(e19_seed)])
+        assert r_e19_seed.returncode == 0, f"E19 HKT/SIMD generic seeding failed:\n{r_e19_seed.stdout}\n{r_e19_seed.stderr}"
+        j_e19_seed = json.loads(r_e19_seed.stdout)
+        assert j_e19_seed["ok"] is True and j_e19_seed["failed"] == 0 and j_e19_seed["unknown"] == 0, (
+            f"E19 expected ok with 0 unknown on HKT/SIMD seeding: {j_e19_seed}"
+        )
+
+        # Task A.3: Multi-module pure library package auto-discovery under `geisha verify`
+        e19_pkg = tmp / "e19_lib_pkg"
+        (e19_pkg / "src" / "sub").mkdir(parents=True)
+        (e19_pkg / "geisha.toml").write_text('name = "e19_lib_pkg"\nversion = "0.1.0"\n', encoding="utf-8")
+        (e19_pkg / "src" / "alpha.gsa").write_text(
+            "pub verified def safeInc(x: Int): Int = if (x < 2147483647) x + 1 else x\n"
+            "pub def badDiv(d: Int): Int = 10 / d\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        (e19_pkg / "src" / "sub" / "beta.gsa").write_text(
+            "use e19_lib_pkg.alpha.safeInc\n"
+            "pub verified def doubleInc(x: Int): Int = safeInc(safeInc(x))\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        r_e19_chk = subprocess.run([geisha_abs, "check", "--json"], cwd=e19_pkg, capture_output=True, text=True)
+        assert r_e19_chk.returncode == 0 and json.loads(r_e19_chk.stdout)["ok"] is True, (
+            f"E19 multi-module pkg `geisha check` failed:\n{r_e19_chk.stdout}\n{r_e19_chk.stderr}"
+        )
+        r_e19_pkg = subprocess.run([geisha_abs, "verify", "--json", "--solver", z3_bin], cwd=e19_pkg, capture_output=True, text=True)
+        assert r_e19_pkg.returncode == 0, f"E19 multi-module pkg verify failed:\n{r_e19_pkg.stdout}\n{r_e19_pkg.stderr}"
+        j_e19_pkg = json.loads(r_e19_pkg.stdout)
+        assert j_e19_pkg["ok"] is True and j_e19_pkg["functions"] >= 2, f"E19 unexpected pkg verify JSON: {j_e19_pkg}"
+        r_e19_pkg_fn = subprocess.run([geisha_abs, "verify", "--all", "--fn", "badDiv", "--json", "--solver", z3_bin], cwd=e19_pkg, capture_output=True, text=True)
+        assert r_e19_pkg_fn.returncode == 1 and "div_by_zero" in r_e19_pkg_fn.stdout, (
+            f"E19 pkg `--all --fn badDiv` must detect div_by_zero:\n{r_e19_pkg_fn.stdout}\n{r_e19_pkg_fn.stderr}"
+        )
+
+        # P2-C: Dual source roots (`src/` + `lib/`) must both be verified and included in `--dump-core`,
+        # while external path dependencies (`ext_dep`) are excluded!
+        e19_ext = tmp / "e19_ext_dep"
+        (e19_ext / "src").mkdir(parents=True)
+        (e19_ext / "geisha.toml").write_text('name = "e19_ext_dep"\nversion = "0.1.0"\n', encoding="utf-8")
+        (e19_ext / "src" / "depmod.gsa").write_text(
+            "pub def depOk(x: Int): Int = x\n"
+            "pub def depBad(d: Int): Int = 10 / d\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+
+        e19_dual = tmp / "e19_dual_pkg"
+        (e19_dual / "src").mkdir(parents=True)
+        (e19_dual / "lib").mkdir(parents=True)
+        (e19_dual / "geisha.toml").write_text(
+            'name = "e19_dual_pkg"\nversion = "0.1.0"\n\n[deps]\ne19_ext_dep = { path = "../e19_ext_dep" }\n',
+            encoding="utf-8",
+            newline="\n",
+        )
+        (e19_dual / "src" / "alpha.gsa").write_text(
+            "use e19_ext_dep.depmod.depOk\n"
+            "pub verified def srcOk(x: Int): Int = x\n"
+            "pub verified def srcUseDep(x: Int): Int = depOk(x)\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        (e19_dual / "lib" / "extra.gsa").write_text(
+            "pub verified def libOk(x: Int): Int = x\n"
+            "pub def libDiv(d: Int): Int = 10 / d\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        dual_dump = tmp / "e19_dual_core.sexp"
+        r_dual_all = subprocess.run(
+            [geisha_abs, "verify", "--all", "--dump-core", str(dual_dump), "--json", "--solver", z3_bin],
+            cwd=e19_dual, capture_output=True, text=True,
+        )
+        assert r_dual_all.returncode == 1, f"E19 P2-C dual roots `--all` expected libDiv failure:\n{r_dual_all.stdout}\n{r_dual_all.stderr}"
+        j_dual_all = json.loads(r_dual_all.stdout)
+        obs_fns = {o["fn"] for o in j_dual_all["obligations"]}
+        assert any("libDiv" in fn for fn in obs_fns), f"E19 P2-C expected libDiv obligation: {j_dual_all}"
+        assert not any("depBad" in fn for fn in obs_fns), f"E19 P2-C must not verify external depBad: {j_dual_all}"
+        dump_txt = dual_dump.read_text(encoding="utf-8")
+        assert "libDiv" in dump_txt and "srcOk" in dump_txt and "depBad" not in dump_txt, (
+            f"E19 P2-C dump-core roots mismatch:\n{dump_txt[:600]}"
+        )
+        r_dual_fn = subprocess.run(
+            [geisha_abs, "verify", "--all", "--fn", "libDiv", "--json", "--solver", z3_bin],
+            cwd=e19_dual, capture_output=True, text=True,
+        )
+        assert r_dual_fn.returncode == 1 and "div_by_zero" in r_dual_fn.stdout, (
+            f"E19 P2-C `--fn libDiv` must target second source root:\n{r_dual_fn.stdout}\n{r_dual_fn.stderr}"
+        )
+
+        # P2-D: Explicit missing `entry = "src/absent.gsa"` MUST error rather than silently falling back!
+        e19_p2d = tmp / "e19_p2d_absent_entry"
+        (e19_p2d / "src").mkdir(parents=True)
+        (e19_p2d / "geisha.toml").write_text('name = "e19_p2d_absent_entry"\nversion = "0.1.0"\nentry = "src/absent.gsa"\n', encoding="utf-8")
+        (e19_p2d / "src" / "alpha.gsa").write_text("pub verified def okFn(x: Int): Int = x\n", encoding="utf-8", newline="\n")
+        r_p2d_chk = subprocess.run([geisha_abs, "check"], cwd=e19_p2d, capture_output=True, text=True)
+        assert r_p2d_chk.returncode != 0, f"E19 P2-D `geisha check` must fail on missing explicit entry:\n{r_p2d_chk.stdout}\n{r_p2d_chk.stderr}"
+        r_p2d_ver = subprocess.run([geisha_abs, "verify", "--solver", z3_bin], cwd=e19_p2d, capture_output=True, text=True)
+        assert r_p2d_ver.returncode != 0, f"E19 P2-D `geisha verify` must fail on missing explicit entry:\n{r_p2d_ver.stdout}\n{r_p2d_ver.stderr}"
+
+        # R2-P1-1: Direct/indirect recursive ADT through MutArray AND mutually recursive ADT TreeA <-> TreeB MUST flag aliasing!
+        e19_r2_p11 = tmp / "e19_r2_p11_rec_adt.gsa"
+        e19_r2_p11.write_text(
+            "data Tree { End, Node(Cell Int, MutArray Tree) }\n"
+            "data TreeA { EndA, NodeA(Cell Int, MutArray TreeB) }\n"
+            "data TreeB { EndB, NodeB(MutArray TreeA) }\n"
+            "def observeTree(t: Tree): Int\n"
+            "    ensures r -> r == 3\n"
+            "= 3\n"
+            "def observeMutTree(t: TreeA): Int\n"
+            "    ensures r -> r == 3\n"
+            "= 3\n"
+            "verified def visitTree(t: Tree): Int = observeTree(t)\n"
+            "verified def visitMutTree(t: TreeA): Int = observeMutTree(t)\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        r_r2_p11_t = run([geisha, "verify", "--fn", "visitTree", "--json", "--solver", z3_bin, str(e19_r2_p11)])
+        assert r_r2_p11_t.returncode == 1 and "aliasing" in r_r2_p11_t.stdout, (
+            f"E19 R2-P1-1 Tree via MutArray Tree must fail aliasing:\n{r_r2_p11_t.stdout}\n{r_r2_p11_t.stderr}"
+        )
+        r_r2_p11_m = run([geisha, "verify", "--fn", "visitMutTree", "--json", "--solver", z3_bin, str(e19_r2_p11)])
+        assert r_r2_p11_m.returncode == 1 and "aliasing" in r_r2_p11_m.stdout, (
+            f"E19 R2-P1-1 mutual recursive TreeA/TreeB must fail aliasing:\n{r_r2_p11_m.stdout}\n{r_r2_p11_m.stderr}"
+        )
+
+        # R2-P1-2: Known constructor wrapping ImmArray (Cell Int) MUST trigger unknownOut -> aliasing, while SimpleBag(ImmArray Int) passes!
+        e19_r2_p12 = tmp / "e19_r2_p12_wrap_imm_cell.gsa"
+        e19_r2_p12.write_text(
+            "data Bag { Wrap(ImmArray (Cell Int)) }\n"
+            "data Simple { SimpleBag(ImmArray Int) }\n"
+            "def boxed(b: Bag): Int\n"
+            "    ensures r -> r == 3\n"
+            "= 3\n"
+            "def both(b: Bag, x: Cell Int): Int\n"
+            "    ensures r -> r == 3\n"
+            "= 3\n"
+            "def scalar(b: Simple): Int\n"
+            "    ensures r -> r == 3\n"
+            "= 3\n"
+            "verified def constructed(a: ImmArray (Cell Int)): Int = boxed(Wrap(a))\n"
+            "verified def cross(a: ImmArray (Cell Int), x: Cell Int): Int = both(Wrap(a), x)\n"
+            "verified def scalarOnly(a: ImmArray Int): Int = scalar(SimpleBag(a))\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        r_r2_p12_b = run([geisha, "verify", "--fn", "constructed", "--json", "--solver", z3_bin, str(e19_r2_p12)])
+        assert r_r2_p12_b.returncode == 1 and "aliasing" in r_r2_p12_b.stdout, (
+            f"E19 R2-P1-2 boxed(Wrap(ImmArray (Cell Int))) must fail aliasing:\n{r_r2_p12_b.stdout}\n{r_r2_p12_b.stderr}"
+        )
+        r_r2_p12_x = run([geisha, "verify", "--fn", "cross", "--json", "--solver", z3_bin, str(e19_r2_p12)])
+        assert r_r2_p12_x.returncode == 1 and "aliasing" in r_r2_p12_x.stdout, (
+            f"E19 R2-P1-2 cross(Wrap(ImmArray (Cell Int)), Cell Int) must fail aliasing:\n{r_r2_p12_x.stdout}\n{r_r2_p12_x.stderr}"
+        )
+        r_r2_p12_s = run([geisha, "verify", "--fn", "scalarOnly", "--json", "--solver", z3_bin, str(e19_r2_p12)])
+        assert r_r2_p12_s.returncode == 0 and json.loads(r_r2_p12_s.stdout)["failed"] == 0, (
+            f"E19 R2-P1-2 scalarOnly(SimpleBag(ImmArray Int)) must pass cleanly:\n{r_r2_p12_s.stdout}\n{r_r2_p12_s.stderr}"
+        )
+
+        # R2-P2-3 & R3-P2: host-aware canonical scope filtering across `"source"` and POSIX `"q:r"`
+        # (relative/absolute `--src-root` x entry combinations, `.`, `./`, `/`), plus `--pkg` outside scope
+        dir_names = ["source", "q:r"] if os.name == "posix" else ["source"]
+        for d_idx, dir_name in enumerate(dir_names):
+            top_dir = tmp / f"e19_r3_sr_{d_idx}"
+            src_dir = top_dir / dir_name
+            (src_dir / "nested").mkdir(parents=True)
+            (src_dir / "nested" / "helper.gsa").write_text(
+                "pub def square(x: Int): Int\n"
+                "    ensures r -> r >= 0\n"
+                "= if (x > -46340 && x < 46340) x * x else 0\n",
+                encoding="utf-8",
+                newline="\n",
+            )
+            (src_dir / "entry.gsa").write_text(
+                "use nested.helper.square\n"
+                "pub def topFn(x: Int): Int\n"
+                "    ensures r -> r >= 0\n"
+                "= square(x)\n",
+                encoding="utf-8",
+                newline="\n",
+            )
+            abs_root = str(src_dir.resolve())
+            abs_entry_sym = str(src_dir / "entry.gsa")
+            abs_entry_res = str((src_dir / "entry.gsa").resolve())
+            rel_entry = f"{dir_name}/entry.gsa"
+            combos = [
+                ("rel_rel", top_dir, dir_name, rel_entry),
+                ("abs_abs", top_dir, abs_root, abs_entry_res),
+                ("rel_abs", top_dir, dir_name, abs_entry_sym),
+                ("abs_rel", top_dir, abs_root, rel_entry),
+                ("dot_rel", src_dir, ".", "entry.gsa"),
+                ("dot_abs", src_dir, ".", abs_entry_sym),
+                ("dotslash_rel", src_dir, "./", "entry.gsa"),
+                ("slash_rel", top_dir, "/", rel_entry),
+                ("slash_abs", src_dir, "/", abs_entry_res),
+            ]
+            for label, run_cwd, sr_flag, entry_arg in combos:
+                sr_dump = tmp / f"e19_r3_{d_idx}_{label}.sexp"
+                r_sr_all = subprocess.run(
+                    [geisha_abs, "verify", "--src-root", sr_flag, "--all", "--dump-core", str(sr_dump), "--json", "--solver", z3_bin, entry_arg],
+                    cwd=run_cwd, capture_output=True, text=True,
+                )
+                assert r_sr_all.returncode == 0, f"E19 R3 `{dir_name}/{label}` --all failed:\n{r_sr_all.stdout}\n{r_sr_all.stderr}"
+                j_sr_all = json.loads(r_sr_all.stdout)
+                assert j_sr_all["functions"] == 2 and j_sr_all["proved"] >= 2 and j_sr_all["failed"] == 0, (
+                    f"E19 R3 `{dir_name}/{label}` expected 2 fns & >=2 proved: {j_sr_all}"
+                )
+                assert "nested.helper.square" in sr_dump.read_text(encoding="utf-8"), (
+                    f"E19 R3 `{dir_name}/{label}` `--dump-core` missing nested.helper.square"
+                )
+                r_sr_fn = subprocess.run(
+                    [geisha_abs, "verify", "--src-root", sr_flag, "--fn", "square", "--json", "--solver", z3_bin, entry_arg],
+                    cwd=run_cwd, capture_output=True, text=True,
+                )
+                assert r_sr_fn.returncode == 0 and json.loads(r_sr_fn.stdout)["functions"] == 1, (
+                    f"E19 R3 `{dir_name}/{label}` --fn square failed:\n{r_sr_fn.stdout}\n{r_sr_fn.stderr}"
+                )
+
+        # R3-P2 external dep scope isolation: `--pkg dep=../shared` and `--pkg dep=libs/../../shared`
+        ext_root = tmp / "e19_r3_ext_scope"
+        (ext_root / "shared").mkdir(parents=True)
+        (ext_root / "pkg" / "libs" / "inner").mkdir(parents=True)
+        (ext_root / "shared" / "leaf.gsa").write_text(
+            "pub def extHelper(x: Int): Int\n"
+            "    ensures r -> r >= 0\n"
+            "= if (x > 0) x else 0\n"
+            "pub def extBad(x: Int): Int\n"
+            "    ensures r -> false\n"
+            "= x\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        (ext_root / "pkg" / "entry.gsa").write_text(
+            "use dep.leaf.extHelper\n"
+            "pub def pkgFn(x: Int): Int\n"
+            "    ensures r -> r >= 0\n"
+            "= extHelper(x)\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        for dep_tag, dep_path in [("parent", "../shared"), ("mid_dotdot", "libs/../../shared")]:
+            dep_dump = tmp / f"e19_r3_dep_{dep_tag}.sexp"
+            r_dep = subprocess.run(
+                [
+                    geisha_abs, "verify", "--src-root", ".", "--pkg", f"dep={dep_path}",
+                    "--all", "--dump-core", str(dep_dump), "--json", "--solver", z3_bin, "entry.gsa",
+                ],
+                cwd=ext_root / "pkg", capture_output=True, text=True,
+            )
+            assert r_dep.returncode == 0, f"E19 R3 `--pkg dep={dep_path}` failed:\n{r_dep.stdout}\n{r_dep.stderr}"
+            j_dep = json.loads(r_dep.stdout)
+            ob_fns = [ob["fn"] for ob in j_dep.get("obligations", [])]
+            assert j_dep["functions"] == 1 and j_dep["proved"] >= 1 and j_dep["failed"] == 0 and ob_fns == ["pkgFn"], (
+                f"E19 R3 `--pkg dep={dep_path}` must verify only pkgFn (exclude dep): {j_dep}"
+            )
+            assert "extBad" not in dep_dump.read_text(encoding="utf-8"), (
+                f"E19 R3 `--pkg dep={dep_path}` unexpectedly included extBad in dump-core"
+            )
+
+        # Task B: All 30 stdlib/{std,sys}/*.gsa modules verify with ok=True, failed=0, unknown=0
+        stdlib_files = sorted(
+            list((repo_root / "stdlib" / "std").glob("*.gsa"))
+            + list((repo_root / "stdlib" / "sys").glob("*.gsa"))
+        )
+        assert len(stdlib_files) == 30, f"Expected 30 stdlib modules, got {len(stdlib_files)}"
+        for sf in stdlib_files:
+            r_sf = run([geisha, "verify", "--json", "--solver", z3_bin, str(sf)])
+            assert r_sf.returncode == 0, f"stdlib verify failed for {sf.name}:\n{r_sf.stdout}\n{r_sf.stderr}"
+            j_sf = json.loads(r_sf.stdout)
+            assert j_sf["ok"] is True and j_sf["failed"] == 0 and j_sf["unknown"] == 0, (
+                f"stdlib module {sf.name} not clean under geisha verify: {j_sf}"
+            )
+        print("PASS [e19_verifier_precision_multimod_and_stdlib30]")
+
     # ------------------------------------------------------------------
     # D2: Compiler self-check with `--contracts=check` (`geisha_checked`)
     # (Runs on all platforms, independent of Z3)

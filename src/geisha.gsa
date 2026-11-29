@@ -37,7 +37,7 @@ use doctest.cmdDocTest
 use bench.cmdBench
 use fmt.cmdFmt
 use lsp.cmdLsp
-use verify.{verifyCoreProgram, collectUserVerifyFnNames, computeVerifiedSafeFns}
+use verify.{verifyCoreProgramWithScopes, collectUserVerifyFnNamesWithScopes, computeVerifiedSafeFns}
 use diag.{isFormattedDiag, diagReset, diagRegisteredFiles, MkSourceFile}
 use guide_bundle.embeddedAgentGuide
 use pkg.{
@@ -1199,6 +1199,82 @@ def checkProgramFrontEnd(
     lowerToCoreForCheck(inf)
 }
 
+def buildMultiModPkgUseSrc(modKeys: List String): String = {
+    let b = bufNew();
+    let cm = cellNew(modKeys);
+    while (match cellGet(cm) { Nil -> false, _ -> true }) {
+        match cellGet(cm) {
+            Cons(mk, r) -> {
+                bufPushStr(b, "use ");
+                bufPushStr(b, mk);
+                bufPushStr(b, ".{}\n");
+                cellSet(cm, r)
+            },
+            Nil -> (),
+        }
+    };
+    bufToString(b)
+}
+
+def checkMultiModulePkg(
+    modKeys: List String,
+    rootSpec: PkgSpec,
+    extSpecs: List PkgSpec,
+    libPaths: List String
+): Result Void String = {
+    let synthSrc = buildMultiModPkgUseSrc(modKeys);
+    let rawDefs = loadSingleSourceProgramWithPkgsNamed("<check-pkg>", synthSrc, rootSpec, extSpecs, libPaths)?;
+    let inf = inferProgram(rawDefs)?;
+    lowerToCoreForCheck(inf)
+}
+
+def collectVerifyModKeysRec(dir: String, modPrefix: String, outRev: Cell (List String)): Void =
+    match readDir(dir) {
+        Err(_) -> (),
+        Ok(entries) -> {
+            let cur = cellNew(entries);
+            while (match cellGet(cur) { Nil -> false, _ -> true }) {
+                match cellGet(cur) {
+                    Cons(name, r) -> {
+                        if (name != "." && name != ".." && !strStartsWith(name, ".")) {
+                            let full = pathJoin(dir, name);
+                            if (isDir(full)) {
+                                let nextPfx = if (modPrefix == "") name else modPrefix + "." + name;
+                                collectVerifyModKeysRec(full, nextPfx, outRev)
+                            } else if (fileExists(full) && strEndsWith(name, ".gsa")) {
+                                let stem = pathStem(name);
+                                let modKey =
+                                    if (stem == "mod") modPrefix
+                                    else if (modPrefix == "") stem
+                                    else modPrefix + "." + stem;
+                                if (modKey != "") {
+                                    cellSet(outRev, Cons(modKey, cellGet(outRev)))
+                                } else ()
+                            } else ()
+                        } else ();
+                        cellSet(cur, r)
+                    },
+                    Nil -> (),
+                }
+            }
+        },
+    }
+
+def discoverPkgModKeys(rootSpec: PkgSpec): List String = {
+    let modsRev: Cell (List String) = cellNew(Nil);
+    let cr = cellNew(rootSpec.srcRoots);
+    while (match cellGet(cr) { Nil -> false, _ -> true }) {
+        match cellGet(cr) {
+            Cons(sr, rr) -> {
+                if (isDir(sr)) collectVerifyModKeysRec(sr, "", modsRev) else ();
+                cellSet(cr, rr)
+            },
+            Nil -> (),
+        }
+    };
+    sortUniqueStrings(cellGet(modsRev))
+}
+
 def runCheckSubcmd(opts: CliOpts): Result Int String = {
     let (entryLabel, res) = match opts.optInput {
         Some(inputFile) -> {
@@ -1214,12 +1290,22 @@ def runCheckSubcmd(opts: CliOpts): Result Int String = {
             None -> ("<project>", Err("no geisha.toml found and no .gsa file specified (usage: geisha check [file.gsa] [--json])")),
             Some(projDir) -> match resolveProjectGraph(projDir, false, None, true) {
                 Err(e) -> (projDir, Err(e)),
-                Ok((rootMf, rootSpec, resolvedPkgs)) -> match resolveDefaultEntryFile(projDir, rootMf) {
-                    Err(e) -> (projDir, Err(e)),
-                    Ok(entryFile) -> {
-                        let extSpecs = toLoaderPkgSpecs(resolvedPkgs);
-                        (entryFile, checkProgramFrontEnd(entryFile, true, rootSpec, extSpecs, opts.optLibPaths))
-                    },
+                Ok((rootMf, rootSpec, resolvedPkgs)) -> {
+                    let extSpecs = toLoaderPkgSpecs(resolvedPkgs);
+                    match resolveDefaultEntryFile(projDir, rootMf) {
+                        Ok(entryFile) -> (entryFile, checkProgramFrontEnd(entryFile, true, rootSpec, extSpecs, opts.optLibPaths)),
+                        Err(entryErr) -> match rootMf.mfEntry {
+                            Some(_) -> (projDir, Err(entryErr)),
+                            None -> match discoverPkgModKeys(rootSpec) {
+                                Nil -> (projDir, Err(entryErr)),
+                                sortedMods -> {
+                                    let srcDirLabel = pathJoin(projDir, rootMf.mfSrcDir);
+                                    let scopeDir = if (isDir(srcDirLabel)) srcDirLabel else projDir;
+                                    (scopeDir, checkMultiModulePkg(sortedMods, rootSpec, extSpecs, opts.optLibPaths))
+                                },
+                            },
+                        },
+                    }
                 },
             },
         },
@@ -1248,7 +1334,7 @@ def runCheckSubcmd(opts: CliOpts): Result Int String = {
 
 def loadAndVerifyProgram(
     entryFile: String,
-    scopeDir: String,
+    scopeDirs: List String,
     useProjectLoader: Bool,
     rootSpec: PkgSpec,
     extSpecs: List PkgSpec,
@@ -1266,30 +1352,70 @@ def loadAndVerifyProgram(
     let coreProg = lowerToCoreMode(inf, "keep")?;
     match opts.optDumpCore {
         Some(dumpPath) -> {
-            let userRoots = collectUserVerifyFnNames(coreProg, entryFile, scopeDir, opts.optVerifyFns, opts.optVerifyAll);
+            let userRoots = collectUserVerifyFnNamesWithScopes(coreProg, entryFile, scopeDirs, opts.optVerifyFns, opts.optVerifyAll);
             let sexp = dumpCoreProgramSExprWithRoots(coreProg, userRoots)?;
             writeFile(dumpPath, sexp)?
         },
         None -> (),
     };
-    verifyCoreProgram(coreProg, entryFile, scopeDir, opts.optJson, opts.optSolver, opts.optTimeoutMs, !opts.optNoImplicit, opts.optVerifyFns, opts.optVerifyAll)
+    verifyCoreProgramWithScopes(coreProg, entryFile, scopeDirs, opts.optJson, opts.optSolver, opts.optTimeoutMs, !opts.optNoImplicit, opts.optVerifyFns, opts.optVerifyAll)
+}
+
+def loadAndVerifyMultiModulePkg(
+    projDir: String,
+    srcDirLabel: String,
+    scopeDirs: List String,
+    modKeys: List String,
+    rootSpec: PkgSpec,
+    extSpecs: List PkgSpec,
+    libPaths: List String,
+    opts: CliOpts
+): Result Int String = {
+    let synthSrc = buildMultiModPkgUseSrc(modKeys);
+    let rawDefs = loadSingleSourceProgramWithPkgsNamed("<verify-pkg>", synthSrc, rootSpec, extSpecs, libPaths)?;
+    let inf = inferProgram(rawDefs)?;
+    let coreProg = lowerToCoreMode(inf, "keep")?;
+    match opts.optDumpCore {
+        Some(dumpPath) -> {
+            let userRoots = collectUserVerifyFnNamesWithScopes(coreProg, srcDirLabel, scopeDirs, opts.optVerifyFns, opts.optVerifyAll);
+            let sexp = dumpCoreProgramSExprWithRoots(coreProg, userRoots)?;
+            writeFile(dumpPath, sexp)?
+        },
+        None -> (),
+    };
+    verifyCoreProgramWithScopes(coreProg, srcDirLabel, scopeDirs, opts.optJson, opts.optSolver, opts.optTimeoutMs, !opts.optNoImplicit, opts.optVerifyFns, opts.optVerifyAll)
 }
 
 def runVerifySubcmd(opts: CliOpts): Result Int String =
     match opts.optInput {
         Some(inputFile) -> {
             let useProjLoader = match opts.optSrcRoot { Some(_) -> true, None -> false };
-            let scopeDir = match opts.optSrcRoot { Some(sr) -> sr, None -> inputFile };
+            let scopeDirs = match opts.optSrcRoot { Some(sr) -> [sr], None -> [inputFile] };
             let (rootSpec, extSpecs) = buildCliPkgGraph(inputFile, opts.optSrcRoot, opts.optPkgFlags, opts.optDepFlags)?;
-            loadAndVerifyProgram(inputFile, scopeDir, useProjLoader, rootSpec, extSpecs, opts.optLibPaths, opts)
+            loadAndVerifyProgram(inputFile, scopeDirs, useProjLoader, rootSpec, extSpecs, opts.optLibPaths, opts)
         },
         None -> match findProjectRoot(".") {
             None -> Err("no geisha.toml found and no .gsa file specified (usage: geisha verify [file.gsa] [--json] [--solver z3] [--timeout 5000] [--no-implicit])"),
             Some(projDir) -> {
                 let (rootMf, rootSpec, resolvedPkgs) = resolveProjectGraph(projDir, false, None, true)?;
-                let entryFile = resolveDefaultEntryFile(projDir, rootMf)?;
                 let extSpecs = toLoaderPkgSpecs(resolvedPkgs);
-                loadAndVerifyProgram(entryFile, projDir, true, rootSpec, extSpecs, opts.optLibPaths, opts)
+                match resolveDefaultEntryFile(projDir, rootMf) {
+                    Ok(entryFile) -> loadAndVerifyProgram(entryFile, rootSpec.srcRoots, true, rootSpec, extSpecs, opts.optLibPaths, opts),
+                    Err(entryErr) -> match rootMf.mfEntry {
+                        Some(_) -> Err(entryErr),
+                        None -> {
+                            let sortedMods = discoverPkgModKeys(rootSpec);
+                            match sortedMods {
+                                Nil -> Err(entryErr),
+                                _ -> {
+                                    let srcDirLabel = pathJoin(projDir, rootMf.mfSrcDir);
+                                    let scopeLabel = if (isDir(srcDirLabel)) srcDirLabel else projDir;
+                                    loadAndVerifyMultiModulePkg(projDir, scopeLabel, rootSpec.srcRoots, sortedMods, rootSpec, extSpecs, opts.optLibPaths, opts)
+                                },
+                            }
+                        },
+                    },
+                }
             },
         },
     }
