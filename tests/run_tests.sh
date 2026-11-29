@@ -8507,4 +8507,15 @@ assert_eq "owned_container_resize_release" 1 "$(printf '%s\n' "$RESIZE_IR" | gre
 assert_eq "owned_container_forced_major" "OWNED_CONTAINER_OK" \
     "$(GEISHA_GC_HEAP_WORDS=4096 "$TMP_DIR/owned_container$EXE_EXT")"
 
+"$GEISHA_BIN" -e -o "$TMP_DIR/container_cert_edges.ll" tests/container_cert_edges.gsa
+for caller in nestedCaller nestedRebindCaller; do
+    NESTED_IR="$(sed -n "/^define .*@${caller}(/,/^}/p" "$TMP_DIR/container_cert_edges.ll")"
+    assert_eq "${caller}_gc_allocation" 1 "$(printf '%s\n' "$NESTED_IR" | grep -c 'call ptr @gc_alloc_atomic_uninit')"
+    assert_eq "${caller}_no_explicit_release" 0 "$(printf '%s\n' "$NESTED_IR" | grep -c 'call void @gs_scoped_free')"
+done
+assert_eq "branch_bind_no_specialization" 0 "$(grep -c '^define .*\$gs\$.*\$branchTouch' "$TMP_DIR/container_cert_edges.ll")"
+"$GEISHA_BIN" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/container_cert_edges$EXE_EXT" tests/container_cert_edges.gsa
+assert_eq "container_cert_edges_forced_major" "CONTAINER_CERT_EDGES_OK" \
+    "$(GEISHA_GC_HEAP_WORDS=4096 "$TMP_DIR/container_cert_edges$EXE_EXT")"
+
 echo "All $PASS end-to-end test suites passed!"

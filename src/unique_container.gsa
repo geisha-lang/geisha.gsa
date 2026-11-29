@@ -42,7 +42,8 @@ data ContainerOrigin {
 }
 
 verified def groupWidth(fields: Int): Bool
-    ensures fits -> fits == (2 <= fields && fields <= 8)
+    ensures fits -> (!fits || (0 < fields && fields * 8 <= 64))
+        && (fits || fields < 2 || fields > 8)
 = 2 <= fields && fields <= 8
 
 def cellPayload(ty: Type): Option Type = match ty {
@@ -108,6 +109,19 @@ def selectOwnedField(fields: List FreshField, index: Int): Option OwnedField = m
         Some(flavor) -> Some(OwnedField { ofIndex: index, ofFlavor: flavor }),
         None -> selectOwnedField(rest, index + 1),
     },
+}
+
+// Reject scalar-only let chains before constructing maps or field records.
+def hasContainerOrigin(pass: OwnershipPass, tm: TaggedTerm, count: Int): Bool = match tm.tnode {
+    TmLet(vd, init, body) -> match init.tnode {
+        TmApplyDir(callee, Cons(_, Nil)) if (callee.vname == "cellNew" && primitive(pass, callee.vname)) ->
+            hasContainerOrigin(pass, body, count + 1),
+        TmMakeData(_, _, fields, _, _) if (groupWidth(count) && listLen(fields) == count) ->
+            (match constructorFor(pass, schemeBody(vd.vscm)) { Some(_) -> true, None -> false })
+                || hasContainerOrigin(pass, body, 0),
+        _ -> hasContainerOrigin(pass, body, 0),
+    },
+    _ -> false,
 }
 
 def findOrigins(pass: OwnershipPass, tm: TaggedTerm, newCells: List FreshField): List ContainerOrigin =
@@ -350,18 +364,21 @@ def specializeBorrow(pass: OwnershipPass, name: String, index: Int, owned: Optio
                             seedOrdinaryParams(check, fd.fnParams);
                             let bufferCells = vecNew();
                             let bufferMoves = vecNew();
-                            if (checkBorrowUse(check, fd.fnBody, Nil, false)
-                                && verifyBuffers(check, fd.fnBody, None, bufferCells, bufferMoves)) {
-                                let body = rewriteBorrowCalls(fd.fnBody, check.bcCalls);
-                                strMapInsert(pass.opProgram.coreFns, target, copyWithBody(fd, target, body));
-                                copyEscapePlans(pass.opProgram.coreEscape, name, target);
-                                strMapInsert(pass.opProgram.coreEscape.escContainerPlans, target,
-                                    ContainerPlan { cpGroups: Nil, cpBorrowParam: Some(index), cpStackCells: check.bcSlots,
-                                        cpBufferField: ownedIndex(owned), cpOwnedCells: namesToMap(bufferCells), cpOwnedValues: namesToMap(bufferMoves),
-                                        cpStackNames: vectorNames(check.bcProjected), cpOwnedNames: vectorNames(bufferCells),
-                                        cpMoveNames: vectorNames(bufferMoves) });
-                                cellSet(pass.opNewFns, Cons(target, cellGet(pass.opNewFns)));
-                                true
+                            if (checkBorrowUse(check, fd.fnBody, Nil, false)) {
+                                let counts = functionBindingCounts(fd);
+                                if (onlyOnce(counts, vecToList(check.bcProjected))
+                                    && verifyBuffers(check, fd.fnBody, None, counts, bufferCells, bufferMoves)) {
+                                    let body = rewriteBorrowCalls(fd.fnBody, check.bcCalls);
+                                    strMapInsert(pass.opProgram.coreFns, target, copyWithBody(fd, target, body));
+                                    copyEscapePlans(pass.opProgram.coreEscape, name, target);
+                                    strMapInsert(pass.opProgram.coreEscape.escContainerPlans, target,
+                                        ContainerPlan { cpGroups: Nil, cpBorrowParam: Some(index), cpStackCells: check.bcSlots,
+                                            cpBufferField: ownedIndex(owned), cpOwnedCells: namesToMap(bufferCells), cpOwnedValues: namesToMap(bufferMoves),
+                                            cpStackNames: vectorNames(check.bcProjected), cpOwnedNames: vectorNames(bufferCells),
+                                            cpMoveNames: vectorNames(bufferMoves) });
+                                    cellSet(pass.opNewFns, Cons(target, cellGet(pass.opNewFns)));
+                                    true
+                                } else false
                             } else false
                         },
                         None -> false,
@@ -486,6 +503,14 @@ def noteParamBindings(counts: StrMap Int, params: List VarDecl): Void = match pa
     Cons(param, rest) -> { noteBinding(counts, param.vname); noteParamBindings(counts, rest) },
 }
 
+def functionBindingCounts(fd: FunDef): StrMap Int = {
+    let counts = strMapNew();
+    noteParamBindings(counts, fd.fnParams);
+    noteParamBindings(counts, fd.fnFvs);
+    countLetBindings(fd.fnBody, counts);
+    counts
+}
+
 def onlyOnce(counts: StrMap Int, names: List String): Bool = match names {
     Nil -> true,
     Cons(name, rest) -> match strMapGet(counts, name) {
@@ -512,7 +537,7 @@ data BufferBinding {
     bbFresh: Bool,
 }
 
-data BufferEnv { beCell: Option String, beBindings: List BufferBinding }
+data BufferEnv { beCells: List String, beBindings: List BufferBinding }
 
 def ownedFlavor(ty: Type): Option BufferFlavor = match ty {
     TyCon("Ptr") -> Some(ByteBuffer),
@@ -532,16 +557,30 @@ def freshBuffer(pass: OwnershipPass, value: TaggedTerm, flavor: BufferFlavor): B
 }
 
 verified def scalarBufferPosition(index: Int): Bool
-    ensures allowed -> allowed == (index == 0) && (!allowed || index != 2)
+    ensures allowed -> (!allowed || (0 <= index && index < 2 && index % 2 == 0))
+        && (allowed || index != 0)
 = index == 0
 
 verified def byteCopyPosition(index: Int): Bool
-    ensures allowed -> allowed == (index == 0 || index == 2)
+    ensures allowed -> (!allowed || (0 <= index && index <= 2 && index % 2 == 0))
+        && (allowed || (index != 0 && index != 2))
 = index == 0 || index == 2
 
-verified def currentBufferEpoch(bound: Int, current: Int): Bool
-    ensures valid -> valid == (bound == current)
-= bound == current
+def currentBufferEpoch(bound: Int, current: Int): Bool = bound == current
+
+verified def advanceBufferEpoch(epoch: Int): Int
+    requires 0 <= epoch && epoch < 2147483647
+    ensures next -> 0 < next && epoch < next && next - 1 == epoch
+= epoch + 1
+
+verified def joinBufferEpoch(left: Int, right: Int): Int
+    requires 0 <= left && 0 <= right
+    ensures merged -> 0 <= merged && left <= merged && right <= merged
+        && (merged == left || merged == right)
+= if (left >= right) left else right
+
+def replaceBufferEpoch(epoch: Int): Option Int =
+    if (epoch >= 0 && epoch < 2147483647) Some(advanceBufferEpoch(epoch)) else None
 
 def bufferOperand(flavor: BufferFlavor, name: String, index: Int): Bool = match flavor {
     ScalarBuffer -> scalarBufferPosition(index) && (name == "arrayLen" || name == "arrayGet"
@@ -566,26 +605,26 @@ def bufferNames(bindings: List BufferBinding): List String = match bindings {
 }
 
 def readsOwnedCell(pass: OwnershipPass, env: BufferEnv, tm: TaggedTerm): Bool =
-    match (env.beCell, tm.tnode) {
-        (Some(cell), TmApplyDir(vd, Cons(arg, Nil))) if (vd.vname == "cellGet" && primitive(pass, vd.vname)) ->
-            match arg.tnode { TmVar(name) -> name == cell, _ -> false },
+    match tm.tnode {
+        TmApplyDir(vd, Cons(arg, Nil)) if (vd.vname == "cellGet" && primitive(pass, vd.vname)) ->
+            match arg.tnode { TmVar(name) -> listContainsStr(env.beCells, name), _ -> false },
         _ -> false,
     }
 
 def movesOwnedCell(pass: OwnershipPass, env: BufferEnv, tm: TaggedTerm): Option String =
-    match (env.beCell, tm.tnode) {
-        (Some(cell), TmApplyDir(vd, Cons(dst, Cons(src, Nil)))) if (vd.vname == "cellSet" && primitive(pass, vd.vname)) ->
+    match tm.tnode {
+        TmApplyDir(vd, Cons(dst, Cons(src, Nil))) if (vd.vname == "cellSet" && primitive(pass, vd.vname)) ->
             match (dst.tnode, src.tnode) {
-                (TmVar(name), TmVar(value)) if (name == cell) -> Some(value),
+                (TmVar(name), TmVar(value)) if (listContainsStr(env.beCells, name)) -> Some(value),
                 _ -> None,
             },
         _ -> None,
     }
 
 def writesOwnedCell(pass: OwnershipPass, env: BufferEnv, callee: String, args: List TaggedTerm): Bool =
-    match (env.beCell, args) {
-        (Some(cell), Cons(arg, _)) if (callee == "cellSet" && primitive(pass, callee)) ->
-            match arg.tnode { TmVar(name) -> name == cell, _ -> false },
+    match args {
+        Cons(arg, _) if (callee == "cellSet" && primitive(pass, callee)) ->
+            match arg.tnode { TmVar(name) -> listContainsStr(env.beCells, name), _ -> false },
         _ -> false,
     }
 
@@ -624,7 +663,7 @@ def currentBuffer(ctx: BufferContext, env: BufferEnv, tm: TaggedTerm, epoch: Int
     }
 
 def withBufferBinding(env: BufferEnv, name: String, epoch: Int, fresh: Bool): BufferEnv =
-    BufferEnv { beCell: env.beCell, beBindings: Cons(BufferBinding {
+    BufferEnv { beCells: env.beCells, beBindings: Cons(BufferBinding {
         bbName: name, bbEpoch: epoch, bbFresh: fresh,
     }, env.beBindings) }
 
@@ -662,7 +701,7 @@ def bufferFlow(ctx: BufferContext, env: BufferEnv, tm: TaggedTerm, epoch: Int): 
             } else bufferFlowPair(ctx, env, init, body, epoch),
         TmApplyDir(vd, args) -> match movesOwnedCell(pass, env, tm) {
             Some(src) -> match bufferBinding(env.beBindings, src) {
-                Some(binding) if (binding.bbFresh && currentBufferEpoch(binding.bbEpoch, epoch)) -> Some(epoch + 1),
+                Some(binding) if (binding.bbFresh && currentBufferEpoch(binding.bbEpoch, epoch)) -> replaceBufferEpoch(epoch),
                 _ -> None,
             },
             None if (writesOwnedCell(pass, env, vd.vname, args)) -> None,
@@ -670,7 +709,7 @@ def bufferFlow(ctx: BufferContext, env: BufferEnv, tm: TaggedTerm, epoch: Int): 
                 let access = isOwnershipBufferPrimitive(vd.vname) && primitive(pass, vd.vname);
                 match bufferFlowArgs(ctx, env, args, vd.vname, access, 0, epoch) {
                     Some(next) if (!access || next == epoch) ->
-                        Some(if (isOwnerArg(ctx.bfCheck.bcOwner, args)) next + 1 else next),
+                        if (isOwnerArg(ctx.bfCheck.bcOwner, args)) replaceBufferEpoch(next) else Some(next),
                     _ -> None,
                 }
             },
@@ -692,8 +731,14 @@ def bufferFlow(ctx: BufferContext, env: BufferEnv, tm: TaggedTerm, epoch: Int): 
                 Cons(arm, Nil) -> match arm.caPat {
                     PatCtor(_, pats) -> {
                         let field = projectedBuffer(pats, ctx.bfField.ofIndex);
-                        match field { Some(cell) -> vecPush(ctx.bfCells, cell), None -> () };
-                        bufferFlow(ctx, BufferEnv { beCell: field, beBindings: env.beBindings }, arm.caBody, epoch)
+                        let cells = match field {
+                            Some(cell) -> {
+                                vecPush(ctx.bfCells, cell);
+                                Cons(cell, env.beCells)
+                            },
+                            None -> env.beCells,
+                        };
+                        bufferFlow(ctx, BufferEnv { beCells: cells, beBindings: env.beBindings }, arm.caBody, epoch)
                     },
                     _ -> None,
                 },
@@ -717,7 +762,7 @@ def bufferFlow(ctx: BufferContext, env: BufferEnv, tm: TaggedTerm, epoch: Int): 
 }
 
 def laterEpoch(left: Option Int, right: Option Int): Option Int = match (left, right) {
-    (Some(a), Some(b)) -> Some(if (a >= b) a else b),
+    (Some(a), Some(b)) -> Some(joinBufferEpoch(a, b)),
     _ -> None,
 }
 
@@ -786,15 +831,15 @@ def ownedIndex(owned: Option OwnedField): Option Int = match owned {
     None -> None,
 }
 
-def verifyBuffers(check: BorrowCheck, body: TaggedTerm, cell: Option String, fields: Vec String, moves: Vec String): Bool =
+def verifyBuffers(check: BorrowCheck, body: TaggedTerm, cell: Option String,
+    counts: StrMap Int, fields: Vec String, moves: Vec String): Bool =
     match check.bcOwnedField {
         None -> true,
         Some(field) -> {
-            let counts = strMapNew();
-            countLetBindings(body, counts);
             let ctx = BufferContext { bfCheck: check, bfField: field, bfCounts: counts, bfCells: fields, bfMoves: moves };
-            match bufferFlow(ctx, BufferEnv { beCell: cell, beBindings: Nil }, body, 0) {
-                Some(_) -> true,
+            let cells = match cell { Some(name) -> [name], None -> Nil };
+            match bufferFlow(ctx, BufferEnv { beCells: cells, beBindings: Nil }, body, 0) {
+                Some(_) -> onlyOnce(counts, vecToList(fields)) && onlyOnce(counts, vecToList(moves)),
                 None -> false,
             }
         },
@@ -879,9 +924,8 @@ def attemptOrigin(
     markCells(check.bcSlots, names);
     if (onlyOnce(counts, Cons(origin.origName, names))
         && checkBorrowUse(check, origin.origBody, names, true)
-        && verifyBuffers(check, origin.origBody, ownedName, fields, moves)
-        && onlyOnce(counts, vectorNames(check.bcProjected))
-        && onlyOnce(counts, vectorNames(moves))) {
+        && onlyOnce(counts, vecToList(check.bcProjected))
+        && verifyBuffers(check, origin.origBody, ownedName, counts, fields, moves)) {
         Some(OriginPlan { orBorrow: check, orOwned: ownedName, orFields: fields, orMoves: moves })
     } else None
 }
@@ -936,16 +980,13 @@ def optimizeFunctions(pass: OwnershipPass, names: List String): Void = match nam
     Nil -> (),
     Cons(name, rest) -> {
         match strMapGet(pass.opProgram.coreFns, name) {
-            Some(fd) -> match findOrigins(pass, fd.fnBody, Nil) {
+            Some(fd) if (hasContainerOrigin(pass, fd.fnBody, 0)) -> match findOrigins(pass, fd.fnBody, Nil) {
                 Nil -> (),
                 origins -> {
                     let output = OriginPlans {
-                        opSlots: strMapNew(), opOwnedCells: strMapNew(), opOwnedValues: strMapNew(), opCounts: strMapNew(),
+                        opSlots: strMapNew(), opOwnedCells: strMapNew(), opOwnedValues: strMapNew(), opCounts: functionBindingCounts(fd),
                         opStackNames: vecNew(), opOwnedNames: vecNew(), opMoveNames: vecNew(),
                     };
-                    noteParamBindings(output.opCounts, fd.fnParams);
-                    noteParamBindings(output.opCounts, fd.fnFvs);
-                    countLetBindings(fd.fnBody, output.opCounts);
                     let (groups, body) = optimizeOrigins(pass, origins, fd.fnParams, fd.fnFvs, output, fd.fnBody);
                     match groups {
                         Nil -> (),
@@ -961,7 +1002,7 @@ def optimizeFunctions(pass: OwnershipPass, names: List String): Void = match nam
                     }
                 },
             },
-            None -> (),
+            _ -> (),
         };
         optimizeFunctions(pass, rest)
     },

@@ -134,14 +134,25 @@ structure OwnershipContext where
   buffers : List Ident
   aliases : List BoundBuffer := []
 
+/-- Owner-local effects at Core sites. The epoch equality is carried by the
+    checker output and erased when the executable checker runs. -/
+inductive OwnershipSite where
+  | access (callee : Ident) (index : Nat) (operand : Expr)
+      (bound current : Nat) (live : bound = current)
+  | replace (cell fresh : Ident)
+  | project (owner : Owner) (pattern : Pat) (slots : List Ident) (buffer : Option Ident)
+      (valid : ownerProjection owner pattern = some (slots, buffer))
+
 structure OwnershipReport where
   epoch : Nat
   slots : List Ident := []
   buffers : List Ident := []
   moves : List Ident := []
+  sites : List OwnershipSite := []
 
 private def mergeReport (a b : OwnershipReport) : OwnershipReport :=
-  ⟨max a.epoch b.epoch, a.slots ++ b.slots, a.buffers ++ b.buffers, a.moves ++ b.moves⟩
+  ⟨max a.epoch b.epoch, a.slots ++ b.slots, a.buffers ++ b.buffers,
+    a.moves ++ b.moves, a.sites ++ b.sites⟩
 
 private def ownerNamed (env : OwnershipContext) (x : Ident) : Option Owner :=
   env.owners.find? (·.label == x)
@@ -152,6 +163,10 @@ private def bufferNamed (env : OwnershipContext) (x : Ident) : Option BoundBuffe
 private def ownedRead (env : OwnershipContext) : Expr → Bool
   | .cellGet (.var x) => env.buffers.contains x
   | _ => false
+
+private def operandEpoch (env : OwnershipContext) (epoch : Nat) (arg : Expr) : Option Nat :=
+  if ownedRead env arg then some epoch
+  else ((asVar? arg).bind (bufferNamed env)).map BoundBuffer.epoch
 
 private def ownedMove (env : OwnershipContext) (name : Ident) : Expr → Bool
   | .cellSet (.var x) (.var y) => env.buffers.contains x && y == name
@@ -170,16 +185,6 @@ end
 
 private def capturedNames (env : OwnershipContext) : List Ident :=
   env.slots ++ env.owners.map Owner.label ++ env.aliases.map BoundBuffer.label
-
-private def anyBufferFlavor (env : OwnershipContext) (init : Expr) : Bool :=
-  env.owners.any fun o => match o.owned with
-    | some (_, k) => ownedAllocator k init
-    | none => false
-
-private def particularBufferUse (env : OwnershipContext) (f : Ident) (idx : Nat) : Bool :=
-  env.owners.any fun o => match o.owned with
-    | some (_, k) => bufferOperand k f idx
-    | none => false
 
 mutual
 private def tailCallInScope (fnNames : List Ident) : Expr → Bool
@@ -205,6 +210,16 @@ structure OwnershipInput where
   plans : List ContainerSpec
   localOwnerNames : List Ident
   declaredGroups : List ContainerGroupSpec
+  tracked : Option Ident
+
+private def trackedFlavor (input : OwnershipInput) (env : OwnershipContext) : Option BufferFlavor :=
+  input.tracked.bind fun name => (ownerNamed env name).bind fun o => o.owned.map Prod.snd
+
+private def anyBufferFlavor (input : OwnershipInput) (env : OwnershipContext) (init : Expr) : Bool :=
+  (trackedFlavor input env).any (fun k => ownedAllocator k init)
+
+private def particularBufferUse (input : OwnershipInput) (env : OwnershipContext) (f : Ident) (idx : Nat) : Bool :=
+  (trackedFlavor input env).any (fun k => bufferOperand k f idx)
 
 private def verifyCallOwner (input : OwnershipInput) (fn : Ident) (index : Nat)
     (owner : Owner) (tailPosition : Bool) : Bool :=
@@ -223,15 +238,15 @@ def checkOwnedExpr (fuel : Nat) (input : OwnershipInput) (env : OwnershipContext
   | n + 1 =>
     match work with
     | .var x =>
-      if (capturedNames env).contains x then none else some ⟨epoch, [], [], []⟩
+      if (capturedNames env).contains x then none else some { epoch := epoch }
     | .lam m ps ret e =>
       if (freeVars (.lam m ps ret e)).any ((capturedNames env).contains ·) then none
-      else checkOwnedExpr n input ⟨[], [], [], []⟩ epoch true e
+      else checkOwnedExpr n ⟨input.plans, [], [], none⟩ ⟨[], [], [], []⟩ epoch true e
     | .let_ x init body => do
       if env.aliases.any (·.label == x) then none
       else if ownedRead env init then
         checkOwnedExpr n input { env with aliases := ⟨x, epoch, false⟩ :: env.aliases } epoch tailPosition body
-      else if anyBufferFlavor env init && definitelyMoves env x body then do
+      else if anyBufferFlavor input env init && definitelyMoves env x body then do
         let first ← checkOwnedExpr n input env epoch false init
         let next ← checkOwnedExpr n input { env with aliases := ⟨x, first.epoch, true⟩ :: env.aliases }
           first.epoch tailPosition body
@@ -249,7 +264,7 @@ def checkOwnedExpr (fuel : Nat) (input : OwnershipInput) (env : OwnershipContext
       match e with
       | .var x =>
         if env.buffers.contains x then none
-        else if env.slots.contains x then some ⟨epoch, [], [], []⟩
+        else if env.slots.contains x then some { epoch := epoch }
         else checkOwnedExpr n input env epoch false e
       | _ => checkOwnedExpr n input env epoch false e
     | .cellSet l r =>
@@ -258,7 +273,9 @@ def checkOwnedExpr (fuel : Nat) (input : OwnershipInput) (env : OwnershipContext
         if env.buffers.contains x then
           match bufferNamed env y with
           | some a =>
-            if a.fresh && a.epoch == epoch then some ⟨epoch + 1, [], [], []⟩ else none
+            if a.fresh && a.epoch == epoch then
+              some { epoch := epoch + 1, sites := [.replace x y] }
+            else none
           | none => none
         else if env.slots.contains x then checkOwnedExpr n input env epoch false r
         else checkOwnedPair n input env epoch false l r
@@ -273,19 +290,29 @@ def checkOwnedExpr (fuel : Nat) (input : OwnershipInput) (env : OwnershipContext
       if usedOwner != intendedBorrow then none
       else if (scopeBuiltin f).isSome then
         if result.epoch == epoch then some result else none
-      else return { result with epoch := if usedOwner then result.epoch + 1 else result.epoch }
+      else
+        let replaces := usedOwner && input.tracked.any (fun name => args.any (fun arg => asVar? arg == some name))
+        return { result with epoch := if replaces then result.epoch + 1 else result.epoch }
     | .match_ (.var x) [(pat, body)] =>
       match ownerNamed env x with
-      | some owner => do
-        let (slots, owned) ← ownerProjection owner pat
-        if !noDupIdents (capturedNames env ++ slots) then none else
-          let buffers := owned.toList
-          let projected := { env with
-            slots := env.slots ++ slots
-            buffers := env.buffers ++ buffers }
-          let flow ← checkOwnedExpr n input projected epoch tailPosition body
-          return { flow with slots := slots ++ flow.slots, buffers := buffers ++ flow.buffers }
-      | none => checkOwnedArms n input env epoch tailPosition [(pat, body)]
+      | some owner =>
+        match valid : ownerProjection owner pat with
+        | none => none
+        | some (slots, owned) =>
+          if !noDupIdents (capturedNames env ++ slots) then none else do
+            let buffers := if input.tracked == some owner.label then owned.toList else []
+            let projected := { env with
+              slots := env.slots ++ slots
+              buffers := env.buffers ++ buffers }
+            let flow ← checkOwnedExpr n input projected epoch tailPosition body
+            let sites := if input.tracked == some owner.label then
+                .project owner pat slots owned valid :: flow.sites
+              else flow.sites
+            return { flow with slots := slots ++ flow.slots, buffers := buffers ++ flow.buffers, sites }
+      | none => do
+        let before ← checkOwnedExpr n input env epoch false (.var x)
+        let after ← checkOwnedArms n input env before.epoch tailPosition [(pat, body)]
+        return mergeReport before after
     | .match_ scrut arms => do
       let before ← checkOwnedExpr n input env epoch false scrut
       let after ← checkOwnedArms n input env before.epoch tailPosition arms
@@ -307,7 +334,7 @@ def checkOwnedExpr (fuel : Nat) (input : OwnershipInput) (env : OwnershipContext
       return mergeReport left right
     | .bin _ a b => checkOwnedPair n input env epoch false a b
     | .getTag e | .un _ e | .cellNew e | .spawn e | .await e => checkOwnedExpr n input env epoch false e
-    | _ => some ⟨epoch, [], [], []⟩
+    | _ => some { epoch := epoch }
 
 def checkOwnedPair (fuel : Nat) (input : OwnershipInput) (env : OwnershipContext) (epoch : Nat)
     (tailPosition : Bool) (left right : Expr) : Option OwnershipReport :=
@@ -325,7 +352,7 @@ def checkOwnedList (fuel : Nat) (input : OwnershipInput) (env : OwnershipContext
   | 0 => none
   | n + 1 =>
     match work with
-    | [] => some ⟨epoch, [], [], []⟩
+    | [] => some { epoch := epoch }
     | [e] => checkOwnedExpr n input env epoch tailPosition e
     | e :: rest => do
       let first ← checkOwnedExpr n input env epoch false e
@@ -339,17 +366,21 @@ def checkOwnedArgs (fuel : Nat) (input : OwnershipInput) (env : OwnershipContext
   | 0 => none
   | n + 1 =>
     match args with
-    | [] => some (⟨epoch, [], [], []⟩, used)
+    | [] => some ({ epoch := epoch }, used)
     | arg :: rest => do
       let owned := (asVar? arg).bind (ownerNamed env)
-      let permitted := particularBufferUse env f idx
+      let permitted := particularBufferUse input env f idx
       let first ← match owned with
-        | some o => if !used && verifyCallOwner input f idx o tailPosition then some ⟨epoch, [], [], []⟩ else none
+        | some o => if !used && verifyCallOwner input f idx o tailPosition then some { epoch := epoch } else none
         | none =>
-          let current := ownedRead env arg ||
-            ((asVar? arg).bind (bufferNamed env)).any (·.epoch == epoch)
-          if permitted && current then some ⟨epoch, [], [], []⟩
-          else checkOwnedExpr n input env epoch false arg
+          match operandEpoch env epoch arg with
+          | some bound =>
+            if live : bound = epoch then
+              if permitted then
+                some { epoch := epoch, sites := [.access f idx arg bound epoch live] }
+              else none
+            else none
+          | none => checkOwnedExpr n input env epoch false arg
       let (next, didUse) ← checkOwnedArgs n input env first.epoch f (idx + 1) tailPosition rest (used || owned.isSome)
       return (mergeReport first next, didUse)
 
@@ -359,7 +390,7 @@ def checkOwnedArms (fuel : Nat) (input : OwnershipInput) (env : OwnershipContext
   | 0 => none
   | n + 1 =>
     match work with
-    | [] => some ⟨epoch, [], [], []⟩
+    | [] => some { epoch := epoch }
     | (pat, e) :: rest =>
       if (patBoundNames pat).any ((capturedNames env).contains ·) then none else do
         let here ← checkOwnedExpr n input env epoch tailPosition e
@@ -392,24 +423,82 @@ private def ownershipArmWeight : List (Pat × Expr) → Nat
   | (_, e) :: es => 1 + ownershipWeight e + ownershipArmWeight es
 end
 
+mutual
+private def localBinders : Expr → List Ident
+  | .let_ name init body => name :: localBinders init ++ localBinders body
+  | .tuple es | .block es | .makeData _ _ es | .applyDir _ es | .concPrim _ es => localListBinders es
+  | .apply fn es => localBinders fn ++ localListBinders es
+  | .bin _ l r | .while_ l r | .cellSet l r => localBinders l ++ localBinders r
+  | .if_ c t e => localBinders c ++ localBinders t ++ localBinders e
+  | .match_ x arms => localBinders x ++ localArmBinders arms
+  | .un _ e | .cellGet e | .cellNew e | .getTag e | .spawn e | .await e => localBinders e
+  | _ => []
+
+private def localListBinders : List Expr → List Ident
+  | [] => []
+  | e :: es => localBinders e ++ localListBinders es
+
+private def localArmBinders : List (Pat × Expr) → List Ident
+  | [] => []
+  | (pat, e) :: arms => patBoundNames pat ++ localBinders e ++ localArmBinders arms
+end
+
+-- The dumper puts globals in a reserved let spine ahead of main's frame.
+private def mainBodyAfterGlobals (input : OwnershipInput) : Expr → Option Expr
+  | .let_ name init body =>
+    if name.startsWith "__glob$" then
+      match checkOwnedExpr (4 * ownershipWeight init + 1) input ⟨[], [], [], []⟩ 0 false init with
+      | some _ => mainBodyAfterGlobals input body
+      | none => none
+    else some (.let_ name init body)
+  | e => some e
+
+private def rootBufferNames (groups : List ContainerGroupSpec) (owner : Ident) : List Ident :=
+  groups.flatMap fun g =>
+    if g.owner == owner then (g.cells.filter Prod.snd).map Prod.fst else []
+
+structure OwnerReport where
+  owner : Ident
+  localFrame : Bool
+  flow : OwnershipReport
+
+def containerFunctionReports (adts : List AdtDef) (plans : List ContainerSpec)
+    (fns : List FunDef) (fn : FunDef) : Option (List OwnerReport) := do
+  let spec := (plans.find? (·.name == fn.name)).getD ⟨fn.name, none, [], [], [], []⟩
+  let emptyInput : OwnershipInput := ⟨plans, [], [], none⟩
+  let body ← if fn.name == "main" then mainBodyAfterGlobals emptyInput fn.body else some fn.body
+  let locals ← spec.groups.mapM (rootOwner adts body)
+  let borrowed ← spec.borrower.mapM (borrowOwner adts fn)
+  let fields := spec.groups.flatMap (·.cells.map Prod.fst)
+  let declared := (fn.params.map Prod.fst) ++ localBinders body
+  let owners := locals ++ borrowed.toList
+  let planned := spec.slots ++ spec.buffers ++ spec.moves ++ owners.map Owner.label
+  if !planned.all (fun name => declared.count name == 1) then none else
+    let env : OwnershipContext := ⟨owners, fields, [], []⟩
+    let input : OwnershipInput := ⟨plans, locals.map Owner.label, spec.groups, none⟩
+    let rootBuffers := spec.groups.flatMap (fun g => (g.cells.filter Prod.snd).map Prod.fst)
+    if !noDupIdents (capturedNames env)
+        || (!rootBuffers.isEmpty && tailCallInScope (fns.map FunDef.name) body) then none else do
+      let fuel := 4 * ownershipWeight body + 1
+      let structureReport ← checkOwnedExpr fuel input env 0 true body
+      let managed := owners.filter (·.owned.isSome)
+      let reports ← managed.mapM fun owner => do
+        let roots := rootBufferNames spec.groups owner.label
+        let report ← checkOwnedExpr fuel { input with tracked := some owner.label }
+          { env with buffers := roots } 0 true body
+        return ⟨owner.label, input.localOwnerNames.contains owner.label,
+          { report with buffers := roots ++ report.buffers }⟩
+      let buffers := reports.flatMap (·.flow.buffers)
+      let moves := reports.flatMap (·.flow.moves)
+      if !noDupIdents buffers || !noDupIdents moves then none
+      else if sameNames spec.slots (fields ++ structureReport.slots)
+          && sameNames spec.buffers buffers && sameNames spec.moves moves then
+        some reports
+      else none
+
 def checkContainerFunction (adts : List AdtDef) (plans : List ContainerSpec)
     (fns : List FunDef) (fn : FunDef) : Bool :=
-  let spec := (plans.find? (·.name == fn.name)).getD ⟨fn.name, none, [], [], [], []⟩
-  match spec.groups.mapM (rootOwner adts fn.body),
-      spec.borrower.mapM (borrowOwner adts fn) with
-  | some locals, some borrowed =>
-    let fields := spec.groups.flatMap (·.cells.map Prod.fst)
-    let buffers := spec.groups.flatMap (fun g => (g.cells.filter Prod.snd).map Prod.fst)
-    let env : OwnershipContext := ⟨locals ++ borrowed.toList, fields, buffers, []⟩
-    let input : OwnershipInput := ⟨plans, locals.map Owner.label, spec.groups⟩
-    noDupIdents (capturedNames env)
-      && (buffers.isEmpty || !tailCallInScope (fns.map FunDef.name) fn.body)
-      && match checkOwnedExpr (4 * ownershipWeight fn.body + 1) input env 0 true fn.body with
-         | some r => sameNames spec.slots (fields ++ r.slots)
-             && sameNames spec.buffers (buffers ++ r.buffers)
-             && sameNames spec.moves r.moves
-         | none => false
-  | _, _ => false
+  (containerFunctionReports adts plans fns fn).isSome
 
 private def reservedBorrower (name : Ident) : Bool :=
   name.startsWith "$gs$owned$" || name.startsWith "$gs$borrow$"
@@ -476,71 +565,6 @@ private def ownedStep (keepHistory : Bool) (state : ContainerState) :
       let history := if keepHistory then b :: state.heapHistory else []
       .ok ⟨none, history, state.reads⟩
 
-inductive AcceptedCoreAction (input : OwnershipInput) (env : OwnershipContext)
-    (generation : Nat) : ContainerAction → Prop where
-  | read (arg : Ident) (f : Ident) (rest : List Expr) (reference : BoundBuffer)
-      (op : AtomicOp) (budget : Nat) (report : OwnershipReport) (used : Bool) :
-      ownerNamed env arg = none →
-      bufferNamed env arg = some reference →
-      checkOwnedArgs (budget + 1) input env generation f 0 false (.var arg :: rest) false =
-        some (report, used) →
-      AcceptedCoreAction input env generation (.borrow reference.epoch op)
-  | writeBack (cell fresh : Ident) (newBytes : Array UInt8) (budget : Nat)
-      (report : OwnershipReport) :
-      env.buffers.contains cell = true →
-      checkOwnedExpr (budget + 1) input env generation false (.cellSet (.var cell) (.var fresh)) =
-        some report →
-      AcceptedCoreAction input env generation (.replace newBytes)
-  | exit :
-      AcceptedCoreAction input env generation .leave
-
-theorem checkedBorrowUsesCurrentGeneration {input : OwnershipInput} {env : OwnershipContext}
-    {current gen : Nat} {op : AtomicOp}
-    (accepted : AcceptedCoreAction input env current (.borrow gen op)) :
-    gen = current := by
-  cases accepted with
-  | read arg f rest reference _ budget report used noOwner found checked =>
-    by_cases equal : reference.epoch = current
-    · exact equal
-    · have lookup := found
-      simp only [bufferNamed] at lookup
-      have member : reference ∈ env.aliases := List.mem_of_find?_eq_some lookup
-      have named : reference.label = arg := by
-        simpa using List.find?_some lookup
-      have appears : arg ∈ capturedNames env := by
-        have h : arg ∈ env.aliases.map BoundBuffer.label := List.mem_map.mpr ⟨reference, member, named⟩
-        simp [capturedNames, h]
-      cases budget with
-      | zero => simp [checkOwnedArgs, noOwner, ownedRead, asVar?, found, equal, checkOwnedExpr] at checked
-      | succ fuel =>
-        simp [checkOwnedArgs, noOwner, ownedRead, asVar?, found, equal, checkOwnedExpr, appears] at checked
-
-/-- One checked Core step preserves the source heap observations. An old
-    buffer is retained only in the source semantics. A new current buffer
-    is the sole candidate for the next replacement or lexical release. -/
-theorem acceptedCoreAction_simulates {input : OwnershipInput} {env : OwnershipContext}
-    (active : ActiveBuffer) (history : List ActiveBuffer) (reads : List (Option UInt8))
-    (action : ContainerAction)
-    (approved : AcceptedCoreAction input env active.generation action) :
-    ∃ localState heapState,
-      ownedStep false ⟨some active, [], reads⟩ action = .ok localState ∧
-      ownedStep true ⟨some active, history, reads⟩ action = .ok heapState ∧
-      localState.current = heapState.current ∧ localState.reads = heapState.reads := by
-  cases action with
-  | borrow gen op =>
-    have equal := checkedBorrowUsesCurrentGeneration approved
-    subst gen
-    cases went : atomicStep op active.bytes with
-    | mk bytes observed =>
-      let b : Option ActiveBuffer := some ⟨active.generation, bytes⟩
-      refine ⟨⟨b, [], observed :: reads⟩, ⟨b, history, observed :: reads⟩, ?_, ?_, rfl, rfl⟩ <;>
-        simp [ownedStep, Option.filter, b, went]
-  | replace bytes =>
-    exact ⟨⟨some ⟨active.generation + 1, bytes⟩, [], reads⟩,
-      ⟨some ⟨active.generation + 1, bytes⟩, active :: history, reads⟩, rfl, rfl, rfl, rfl⟩
-  | leave =>
-    exact ⟨⟨none, [], reads⟩, ⟨none, active :: history, reads⟩, rfl, rfl, rfl, rfl⟩
-
 theorem droppedBorrowCheckCanDangle :
     ownedStep false ⟨some ⟨1, #[27]⟩, [], []⟩ (.borrow 0 (.load 0)) = .error .dangling := rfl
 
@@ -550,20 +574,30 @@ theorem doubleContainerExitFaults :
 theorem scanningBuffersCannotUseManualAllocator (t : Ty) (h : scalar t = false) :
     flavor (.cell (.mutArray t)) = none := by simp [flavor, h]
 
-/-- Execution of a checked scope, including loop iterations. A replacement
-    advances the generation, and lexical exit is its last action. -/
-inductive CheckedContainerTrace (input : OwnershipInput) (env : OwnershipContext) :
+/-- The Core execution supplies the order of visited ownership sites and
+    evaluated operand effects. `rename` interprets static epochs at a visit:
+    a new visit to a loop or a different incoming branch can have a
+    different dynamic generation. An owner call uses the callee's own
+    sites with the same active buffer, while only a local owner exits it. -/
+inductive CoreOwnershipTrace (sites : List OwnershipSite) (mayExit : Bool) :
     Nat → List ContainerAction → Prop where
-  | empty (generation : Nat) : CheckedContainerTrace input env generation []
-  | borrowed {generation alias : Nat} {op : AtomicOp} {rest : List ContainerAction} :
-      AcceptedCoreAction input env generation (.borrow alias op) →
-      CheckedContainerTrace input env generation rest →
-      CheckedContainerTrace input env generation (.borrow alias op :: rest)
-  | replaced {generation : Nat} {bytes : Array UInt8} {rest : List ContainerAction} :
-      AcceptedCoreAction input env generation (.replace bytes) →
-      CheckedContainerTrace input env (generation + 1) rest →
-      CheckedContainerTrace input env generation (.replace bytes :: rest)
-  | closed (generation : Nat) : CheckedContainerTrace input env generation [.leave]
+  | empty (generation : Nat) : CoreOwnershipTrace sites mayExit generation []
+  | access {callee index operand bound current live} {rest : List ContainerAction}
+      (rename : Nat → Nat) (op : AtomicOp) :
+      .access callee index operand bound current live ∈ sites →
+      CoreOwnershipTrace sites mayExit (rename current) rest →
+      CoreOwnershipTrace sites mayExit (rename current) (.borrow (rename bound) op :: rest)
+  | project {owner pat slots buffer valid generation values bindings rest} :
+      .project owner pat slots buffer valid ∈ sites →
+      matchPat pat (.makeData owner.adt owner.tag values) = some bindings →
+      CoreOwnershipTrace sites mayExit generation rest →
+      CoreOwnershipTrace sites mayExit generation rest
+  | replace {cell fresh generation bytes rest} :
+      .replace cell fresh ∈ sites →
+      CoreOwnershipTrace sites mayExit (generation + 1) rest →
+      CoreOwnershipTrace sites mayExit generation (.replace bytes :: rest)
+  | close (generation : Nat) :
+      mayExit = true → CoreOwnershipTrace sites mayExit generation [.leave]
 
 private def runContainerSteps (heap : Bool) (state : ContainerState) :
     List ContainerAction → Except ScopedFault ContainerState
@@ -572,12 +606,9 @@ private def runContainerSteps (heap : Bool) (state : ContainerState) :
     let next ← ownedStep heap state act
     runContainerSteps heap next rest
 
-/-- All finite checked Core traces preserve the byte observations of the
-    heap version, and every compact version step succeeds. In particular,
-    replacing a buffer in a loop cannot make an earlier borrow live again. -/
-theorem checkedContainerTrace_simulates {input : OwnershipInput} {env : OwnershipContext}
+private theorem coreOwnershipTrace_simulates {sites : List OwnershipSite} {mayExit : Bool}
     {generation : Nat} {actions : List ContainerAction}
-    (trace : CheckedContainerTrace input env generation actions)
+    (trace : CoreOwnershipTrace sites mayExit generation actions)
     (initial : Array UInt8) (history : List ActiveBuffer) (seen : List (Option UInt8)) :
     ∃ frame heap,
       runContainerSteps false ⟨some ⟨generation, initial⟩, [], seen⟩ actions = .ok frame ∧
@@ -586,30 +617,237 @@ theorem checkedContainerTrace_simulates {input : OwnershipInput} {env : Ownershi
   induction trace generalizing initial history seen with
   | empty =>
     exact ⟨_, _, rfl, rfl, rfl, rfl⟩
-  | @borrowed generation alias op rest ok _ ih =>
-    have eq := checkedBorrowUsesCurrentGeneration ok
-    subst alias
+  | @access _ _ _ bound current live _ rename op _ _ ih =>
+    subst bound
     cases evaluated : atomicStep op initial with
     | mk bytes observation =>
       obtain ⟨frame, heap, hf, hh, hc, hr⟩ := ih bytes history (observation :: seen)
       refine ⟨frame, heap, ?_, ?_, hc, hr⟩ <;>
         simp [runContainerSteps, ownedStep, Option.filter, evaluated, Bind.bind, Except.bind, hf, hh]
-  | @replaced generation bytes rest _ _ ih =>
+  | project _ _ _ ih => exact ih initial history seen
+  | @replace _ _ generation bytes rest _ _ ih =>
     obtain ⟨frame, heap, hf, hh, hc, hr⟩ := ih bytes (⟨generation, initial⟩ :: history) seen
     exact ⟨frame, heap, by simp [runContainerSteps, ownedStep, Bind.bind, Except.bind, hf],
       by simp [runContainerSteps, ownedStep, Bind.bind, Except.bind, hh], hc, hr⟩
-  | closed epoch =>
+  | close epoch _ =>
     exact ⟨⟨none, [], seen⟩, ⟨none, ⟨epoch, initial⟩ :: history, seen⟩, rfl, rfl, rfl, rfl⟩
 
-/-- Cells in a frame and their independently allocated heap counterparts
-    represent the same ordered payloads. Updating one field leaves the
-    other fields and the GC roots of the payloads identical. -/
-def cellRoots (fields : List Expr) : List Loc := fields.flatMap exprLocs
+/-- Interpreting the ownership projection of an accepted Core expression
+    preserves live bytes and observations through replacement and lexical exit. -/
+theorem checkOwnedExpr_simulates {fuel input env epoch tail body}
+    (checked : (checkOwnedExpr fuel input env epoch tail body).isSome = true)
+    (generation : Nat) (initial : Array UInt8) (history : List ActiveBuffer) (seen : List (Option UInt8)) :
+    ∃ report, checkOwnedExpr fuel input env epoch tail body = some report ∧
+      ∀ actions, CoreOwnershipTrace report.sites
+        (input.tracked.any input.localOwnerNames.contains) generation actions →
+        ∃ frame heap,
+          runContainerSteps false ⟨some ⟨generation, initial⟩, [], seen⟩ actions = .ok frame ∧
+          runContainerSteps true ⟨some ⟨generation, initial⟩, history, seen⟩ actions = .ok heap ∧
+          frame.current = heap.current ∧ frame.reads = heap.reads := by
+  cases eq : checkOwnedExpr fuel input env epoch tail body with
+  | none => simp [eq] at checked
+  | some report =>
+    exact ⟨report, rfl, fun _ trace => coreOwnershipTrace_simulates trace initial history seen⟩
 
-theorem packedCellWritePreservesRoots (heap frame : List Expr) (related : heap = frame)
-    (slot : Nat) (value : Expr) :
-    cellRoots (heap.set slot value) = cellRoots (frame.set slot value) := by
-  cases related
-  rfl
+/-- The Boolean certificate checker exposes the same owner-local
+    projections used by the simulation. Borrowed parameters cannot be sent
+    through the lexical exit of a container allocated in this function. -/
+theorem checkContainerFunction_simulates {adts plans fns fn}
+    (checked : checkContainerFunction adts plans fns fn = true) :
+    ∃ reports, containerFunctionReports adts plans fns fn = some reports ∧
+      ∀ report ∈ reports,
+      ∀ (generation : Nat) (initial : Array UInt8) (history : List ActiveBuffer)
+        (seen : List (Option UInt8)) (actions : List ContainerAction),
+        CoreOwnershipTrace report.flow.sites report.localFrame generation actions →
+        ∃ frame heap,
+          runContainerSteps false ⟨some ⟨generation, initial⟩, [], seen⟩ actions = .ok frame ∧
+          runContainerSteps true ⟨some ⟨generation, initial⟩, history, seen⟩ actions = .ok heap ∧
+          frame.current = heap.current ∧ frame.reads = heap.reads := by
+  unfold checkContainerFunction at checked
+  cases eq : containerFunctionReports adts plans fns fn with
+  | none => simp [eq] at checked
+  | some reports =>
+    refine ⟨reports, rfl, ?_⟩
+    intro report _ generation initial history seen actions trace
+    exact coreOwnershipTrace_simulates trace initial history seen
+
+/-! ## Compact frame layout
+
+Logical Cell locations remain the source addresses. The native layout maps
+each one to a payload in the frame and an eight-byte prefix used by release.
+Padding and payload width may vary across fields (for example for SIMD).
+Only the payload contributes GC roots. -/
+
+structure PackedCellSlot where
+  location : Loc
+  flagOffset : Nat
+  payloadOffset : Nat
+  payloadBytes : Nat
+  deriving DecidableEq
+
+inductive FrameWord where
+  | flag (release : Bool)
+  | payload (value : Expr)
+
+abbrev PackedFrame := Nat → Option FrameWord
+
+structure PackedCellLayout (slots : List PackedCellSlot) : Prop where
+  nodup : slots.Nodup
+  prefixAligned : ∀ slot ∈ slots, slot.flagOffset % 8 = 0 ∧
+    slot.flagOffset + 8 = slot.payloadOffset ∧ 0 < slot.payloadBytes
+  separate : ∀ l ∈ slots, ∀ r ∈ slots, l ≠ r →
+    l.location ≠ r.location ∧
+    (l.payloadOffset + l.payloadBytes ≤ r.flagOffset ∨
+      r.payloadOffset + r.payloadBytes ≤ l.flagOffset)
+
+def packedCellRead (frame : PackedFrame) (slot : PackedCellSlot) : Option Expr :=
+  match frame slot.payloadOffset with
+  | some (.payload value) => some value
+  | _ => none
+
+def FrameRepresents (slots : List PackedCellSlot) (heap : Store) (frame : PackedFrame) : Prop :=
+  ∀ slot ∈ slots, ∃ value release, heap[slot.location]? = some value ∧
+    frame slot.flagOffset = some (.flag release) ∧ frame slot.payloadOffset = some (.payload value)
+
+def heapCellRoots (slots : List PackedCellSlot) (heap : Store) : List Loc :=
+  (slots.map (fun slot => (heap[slot.location]?).toList.flatMap exprLocs)).flatten
+
+def packedCellRoots (slots : List PackedCellSlot) (frame : PackedFrame) : List Loc :=
+  (slots.map (fun slot => (packedCellRead frame slot).toList.flatMap exprLocs)).flatten
+
+theorem packedCellRoots_equivalent {slots heap frame} (related : FrameRepresents slots heap frame) :
+    packedCellRoots slots frame = heapCellRoots slots heap := by
+  unfold packedCellRoots heapCellRoots
+  congr 1
+  apply List.map_congr_left
+  intro slot mem
+  obtain ⟨value, release, loaded, flag, payload⟩ := related slot mem
+  simp [packedCellRead, payload, loaded]
+
+def packedCellWrite (frame : PackedFrame) (slot : PackedCellSlot) (value : Expr)
+    (release : Bool) : PackedFrame :=
+  fun offset =>
+    if offset = slot.payloadOffset then some (.payload value)
+    else if offset = slot.flagOffset then some (.flag release)
+    else frame offset
+
+/-- A native write at the mapped frame offsets simulates Core's independent
+    heap Cell update. Other Cell locations and their flags are preserved by
+    disjoint byte ranges. The resulting GC root lists agree. -/
+theorem packedCellWritePreservesRoots {Δ Φ pool slots heap frame slot value}
+    (layout : PackedCellLayout slots) (related : FrameRepresents slots heap frame)
+    (selected : slot ∈ slots) (isValue : IsValue value) (release : Bool) :
+    let heap' := heap.set slot.location value
+    let frame' := packedCellWrite frame slot value release
+    Step Δ Φ pool (.cellSet (.loc slot.location) value) heap (.lit .unit) heap' .none ∧
+      FrameRepresents slots heap' frame' ∧
+      packedCellRoots slots frame' = heapCellRoots slots heap' := by
+  obtain ⟨previous, _, readPrevious, _, _⟩ := related slot selected
+  have ⟨inBounds, _⟩ := List.getElem?_eq_some_iff.mp readPrevious
+  have ⟨_, prefixEq, width⟩ := layout.prefixAligned slot selected
+  dsimp only
+  refine ⟨.cellSetVal inBounds isValue, ?_⟩
+  have preserved : FrameRepresents slots (heap.set slot.location value)
+      (packedCellWrite frame slot value release) := by
+    intro other member
+    by_cases eq : other = slot
+    · subst other
+      have unaliased : slot.flagOffset ≠ slot.payloadOffset := by omega
+      exact ⟨value, release, List.getElem?_set_self inBounds,
+        by simp [packedCellWrite, unaliased], by simp [packedCellWrite]⟩
+    · obtain ⟨loc, ranges⟩ := layout.separate other member slot selected eq
+      obtain ⟨_, otherPrefix, otherWidth⟩ := layout.prefixAligned other member
+      have noFF : other.flagOffset ≠ slot.flagOffset := by omega
+      have noFP : other.flagOffset ≠ slot.payloadOffset := by omega
+      have noPF : other.payloadOffset ≠ slot.flagOffset := by omega
+      have noPP : other.payloadOffset ≠ slot.payloadOffset := by omega
+      obtain ⟨prior, mark, loaded, flag, payload⟩ := related other member
+      exact ⟨prior, mark, by rw [List.getElem?_set_ne loc.symm, loaded],
+        by simp [packedCellWrite, noFF, noFP, flag],
+        by simp [packedCellWrite, noPF, noPP, payload]⟩
+  exact ⟨preserved, packedCellRoots_equivalent preserved⟩
+
+private theorem matchPats_bindCell {pats : List Pat} {values : List Expr} {bindings : List (Ident × Expr)}
+    {index : Nat} {x : Ident} {value : Expr}
+    (matched : matchPats pats values = some bindings)
+    (named : pats[index]? = some (.var x)) (atIndex : values[index]? = some value) :
+    (x, value) ∈ bindings := by
+  induction pats generalizing values bindings index with
+  | nil => simp at named
+  | cons head rest ih =>
+    cases values with
+    | nil => simp at atIndex
+    | cons v vs =>
+      cases index with
+      | zero =>
+        simp at named atIndex
+        subst head v
+        cases tail : matchPats rest vs with
+        | none => simp [matchPats, matchPat, tail] at matched
+        | some tailBindings =>
+          simp [matchPats, matchPat, tail] at matched
+          simp [← matched]
+      | succ i =>
+        cases first : matchPat head v with
+        | none => simp [matchPats, first] at matched
+        | some headBindings =>
+          cases tail : matchPats rest vs with
+          | none => simp [matchPats, first, tail] at matched
+          | some tailBindings =>
+            simp [matchPats, first, tail] at matched
+            rw [← matched]
+            exact List.mem_append_right _ (ih tail named atIndex)
+
+private theorem matchVariablePats {pats : List Pat} {values : List Expr}
+    (simple : pats.all (fun | .wild | .var _ => true | _ => false) = true)
+    (sameWidth : pats.length = values.length) :
+    ∃ bindings, matchPats pats values = some bindings := by
+  induction pats generalizing values with
+  | nil =>
+    cases values with
+    | nil => exact ⟨[], rfl⟩
+    | cons => simp at sameWidth
+  | cons p rest ih =>
+    cases values with
+    | nil => simp at sameWidth
+    | cons v vs =>
+      simp only [List.all_cons, Bool.and_eq_true] at simple
+      have ⟨bindings, eq⟩ := ih (values := vs) simple.2 (by simpa using sameWidth)
+      cases p <;> simp_all [matchPats, matchPat]
+
+/-- A checked constructor projection binds the same logical Cell as Core's
+    match reduction. Reading that location through the packed layout yields
+    the source heap payload. A wildcard leaves the other bindings intact. -/
+theorem checkedProjectionReadsPackedCell {Δ Φ pool owner pats names buffer body} {index : Nat}
+    {x slots slot heap frame}
+    (valid : ownerProjection owner (.ctor owner.adt owner.tag pats) = some (names, buffer))
+    (sameWidth : pats.length = slots.length)
+    (named : pats[index]? = some (Pat.var x)) (inSlot : slots[index]? = some slot)
+    (related : FrameRepresents slots heap frame) :
+    let record := Expr.makeData owner.adt owner.tag (slots.map (.loc ∘ PackedCellSlot.location))
+    ∃ bindings value,
+      (x, .loc slot.location) ∈ bindings ∧
+      Step Δ Φ pool (.match_ record [(.ctor owner.adt owner.tag pats, body)]) heap
+        (substMany bindings body) heap .none ∧
+      Step Δ Φ pool (.cellGet (.loc slot.location)) heap value heap .none ∧
+      packedCellRead frame slot = some value := by
+  have simple : pats.all (fun | .wild | .var _ => true | _ => false) = true := by
+    simp only [ownerProjection, BEq.rfl, Bool.true_and] at valid
+    split at valid
+    · assumption
+    · contradiction
+  let values := slots.map (Expr.loc ∘ PackedCellSlot.location)
+  obtain ⟨bindings, matched⟩ := matchVariablePats (values := values) simple (by simpa [values] using sameWidth)
+  have atIndex : values[index]? = some (Expr.loc slot.location) := by simp [values, inSlot, Function.comp_def]
+  have recordValue : IsValue (.makeData owner.adt owner.tag values) := by
+    apply IsValue.makeData
+    intro v mem
+    obtain ⟨s, _, eq⟩ := List.mem_map.mp mem
+    subst v
+    exact .loc s.location
+  obtain ⟨value, _, loaded, _, payload⟩ := related slot (List.mem_of_getElem? inSlot)
+  exact ⟨bindings, value, matchPats_bindCell matched named atIndex,
+    .matchHit recordValue (by simpa [matchPat, values] using matched), .cellGetVal loaded,
+    by simp [packedCellRead, payload]⟩
 
 end CoreGeisha

@@ -328,6 +328,15 @@ test "$(GEISHA_GC_HEAP_WORDS=4096 "$TMP_DIR/containers")" = OWNED_CONTAINER_OK
 "$GEISHA_BIN" --dump-core "$TMP_DIR/container_aliases.gscore" -o "$TMP_DIR/container_aliases" tests/public_container_alias.gsa
 test "$(GEISHA_GC_HEAP_WORDS=4096 "$TMP_DIR/container_aliases")" = PUBLIC_ALIAS_OK
 "$CHECKER_BIN" "$TMP_DIR/container_aliases.gscore"
+"$GEISHA_BIN" --dump-core "$TMP_DIR/container_edges.gscore" -o "$TMP_DIR/container_edges" tests/container_cert_edges.gsa
+test "$(GEISHA_GC_HEAP_WORDS=4096 "$TMP_DIR/container_edges")" = CONTAINER_CERT_EDGES_OK
+"$CHECKER_BIN" "$TMP_DIR/container_edges.gscore"
+# Rename just one projection to produce the positive control for the forged certificate.
+sed 's/Pocket(_, c) -> cellSet(c, 42)/Pocket(_, other) -> cellSet(other, 42)/' \
+    tests/container_cert_edges.gsa > "$TMP_DIR/unique_projections.gsa"
+"$GEISHA_BIN" --dump-core "$TMP_DIR/unique_projections.gscore" -o "$TMP_DIR/unique_projections" "$TMP_DIR/unique_projections.gsa"
+test "$(GEISHA_GC_HEAP_WORDS=4096 "$TMP_DIR/unique_projections")" = CONTAINER_CERT_EDGES_OK
+"$CHECKER_BIN" "$TMP_DIR/unique_projections.gscore"
 python3 - "$TMP_DIR" <<'PYTHON'
 from pathlib import Path
 import re
@@ -355,8 +364,36 @@ else:
 removed, count = re.subn(r'^    \(container "\$gs\$owned\$0\$0\$addPocket".*\n', '', core, count=1, flags=re.M)
 assert count == 1
 (root / "bad_container_missing.gscore").write_text(removed)
+
+edges = (root / "container_edges.gscore").read_text()
+for caller, project in [('nestedCaller', 'nestedProject'), ('nestedRebindCaller', 'nestedRebind')]:
+    assert f'(container "{caller}" (params) (groups (group "p" (cell "contents") (cell "size")))' in edges
+    assert f'(container "$gs$borrow$0${project}" (params 0)' in edges
+    assert f'owned$0$0${project}' not in edges
+assert not re.search(r'\(container "\$gs\$[^"]*\$branchTouch"', edges)
+assert '(container "twin" (params) (groups (group "a" (owned "aa") (cell "an")) (group "b" (owned "ba") (cell "bn")))' in edges
+assert re.search(r'\(container "mixed".*\(group "p" \(owned "contents"\).*\(group "buf" \(owned ', edges)
+assert '(container "main" (params) (groups (group "current" (owned "contents") (cell "size")))' in edges
+assert re.search(r'\(fun "main" .*\(let "__glob\$globalPocket" \(let "contents"', edges)
+lifted = re.search(r'\(container "(make\.inner\.closure[^"]*)" .*\(owned ', edges)
+assert lifted and '$flat$' not in lifted[1]
+assert re.search(r'\(fun "' + re.escape(lifted[1]) + r'" .*\$seed" int\)', edges)
+
+unique = (root / "unique_projections.gscore").read_text()
+borrower = '$gs$owned$0$0$branchTouch'
+assert f'(container "{borrower}" (params 0 0)' in unique
+lines = unique.splitlines()
+for i, line in enumerate(lines):
+    if f'(fun "{borrower}"' in line:
+        assert '(pvar "c") wild' in line and 'wild (pvar "other")' in line
+        # Keep the certificate's name sets consistent with both Core projections.
+        lines[i] = line.replace('"other"', '"c"')
+    if f'(container "{borrower}"' in line:
+        assert ' "other"' in line
+        lines[i] = line.replace(' "other"', '')
+(root / "bad_container_branch_bind.gscore").write_text("\n".join(lines) + "\n")
 PYTHON
-for case in scanned dangling missing; do
+for case in scanned dangling missing branch_bind; do
     if "$CHECKER_BIN" "$TMP_DIR/bad_container_$case.gscore" > "$TMP_DIR/bad_container_$case.log" 2>&1; then
         echo "FAIL [container_$case]: forged container certificate accepted" >&2
         exit 1
@@ -365,8 +402,8 @@ for case in scanned dangling missing; do
     echo "PASS [tampered_container_${case}_rejected]"
 done
 "$GEISHA_BIN" verify --src-root . --fn groupWidth --fn scalarBufferPosition \
-    --fn byteCopyPosition --fn currentBufferEpoch src/unique_container.gsa
-"$GEISHA_BIN" verify --src-root . --fn containerCellPrefixBytes src/codegen.gsa
+    --fn byteCopyPosition --fn advanceBufferEpoch --fn joinBufferEpoch src/unique_container.gsa
+"$GEISHA_BIN" verify --src-root . --fn containerCellFlagOffset src/codegen.gsa
 
 # 8. Conformance: INT_MIN / -1 wraps cleanly (no LLVM UB) and div-by-zero traps cleanly
 cat > "$TMP_DIR/div_ov.gsa" << 'EOF'
