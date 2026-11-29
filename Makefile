@@ -81,7 +81,7 @@ runtime: $(RUNTIME_LIB)
 
 wasm-runtime: $(WASM_RT_OBJ)
 
-$(WASM_RT_OBJ): runtime/wasm_rt.c | $(BUILD_DIR)
+$(WASM_RT_OBJ): runtime/wasm_rt.c runtime/include/wasm_alloc_size.h | $(BUILD_DIR)
 	$(WASM_CC) $(WASM_FLAGS) -Wall -Wextra -nostdlib -ffreestanding -c runtime/wasm_rt.c -o $(WASM_RT_OBJ)
 
 $(RUNTIME_LIB): runtime/base.c runtime/gs_sys.c runtime/gs_sys_win32.inc runtime/runtime/gc_bitmap.c runtime/runtime/gs_conc.c runtime/include/*.h | $(BUILD_DIR)

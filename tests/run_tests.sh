@@ -8532,4 +8532,34 @@ if grep -q '@gs_region_' "$TMP_DIR/wasm_region.ll"; then
     exit 1
 fi
 
+# Generic maps: collision chains, tombstones, alias APIs, and exact hash parity.
+"$GEISHA_BIN" --contracts=check --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/generic_map$EXE_EXT" tests/generic_map.gsa
+MAP_EXPECTED='1|754955950'
+assert_eq "map_native" "$MAP_EXPECTED" "$(GEISHA_GC_HEAP_WORDS=4096 "$TMP_DIR/generic_map$EXE_EXT")"
+if command -v node >/dev/null 2>&1; then
+    "$GEISHA_BIN" --contracts=check --target js -o "$TMP_DIR/generic_map_js.mjs" tests/generic_map.gsa
+    assert_eq "map_js" "$MAP_EXPECTED" "$(node "$TMP_DIR/generic_map_js.mjs")"
+    "$GEISHA_BIN" --contracts=check --target wasm-gc -o "$TMP_DIR/generic_map_gc.wasm" tests/generic_map.gsa
+    assert_eq "map_wasmgc" "$MAP_EXPECTED" "$(node "$TMP_DIR/generic_map_gc.mjs")"
+    if [ -f build/wasm_rt.o ]; then
+        "$GEISHA_BIN" --target wasm32 --runtime build/wasm_rt.o --export mapSmoke --export hashSmoke \
+            -o "$TMP_DIR/generic_map_w32.wasm" tests/generic_map.gsa
+        MAP_W32="$(node -e '
+            const fs = require("node:fs");
+            const bytes = fs.readFileSync(process.argv[1]);
+            WebAssembly.instantiate(bytes, { env: { gs_log() {} } }).then(({ instance }) => {
+                const { __geisha_init, mapSmoke, hashSmoke } = instance.exports;
+                __geisha_init();
+                console.log(mapSmoke() + "|" + hashSmoke());
+            });
+        ' "$TMP_DIR/generic_map_w32.wasm")"
+        assert_eq "map_wasm32" "$MAP_EXPECTED" "$MAP_W32"
+    fi
+fi
+
+"$CC" $HOST_CC_TARGET -O2 -Iruntime/include tests/wasm_alloc_size.c -o "$TMP_DIR/wasm_alloc_size$EXE_EXT"
+"$TMP_DIR/wasm_alloc_size$EXE_EXT"
+echo "PASS [wasm_alloc_size_bounds]: object, segment, and bump sizes checked without allocation"
+PASS=$((PASS + 1))
+
 echo "All $PASS end-to-end test suites passed!"
