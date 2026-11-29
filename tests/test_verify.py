@@ -3915,12 +3915,12 @@ def main() -> int:
                 f"E19 R3 `--pkg dep={dep_path}` unexpectedly included extBad in dump-core"
             )
 
-        # Task B: All 30 stdlib/{std,sys}/*.gsa modules verify with ok=True, failed=0, unknown=0
+        # Task B: All 28 stdlib/{std,sys}/*.gsa modules verify with ok=True, failed=0, unknown=0
         stdlib_files = sorted(
             list((repo_root / "stdlib" / "std").glob("*.gsa"))
             + list((repo_root / "stdlib" / "sys").glob("*.gsa"))
         )
-        assert len(stdlib_files) == 30, f"Expected 30 stdlib modules, got {len(stdlib_files)}"
+        assert len(stdlib_files) == 28, f"Expected 28 stdlib modules, got {len(stdlib_files)}"
         for sf in stdlib_files:
             r_sf = run([geisha, "verify", "--json", "--solver", z3_bin, str(sf)])
             assert r_sf.returncode == 0, f"stdlib verify failed for {sf.name}:\n{r_sf.stdout}\n{r_sf.stderr}"
@@ -3928,7 +3928,7 @@ def main() -> int:
             assert j_sf["ok"] is True and j_sf["failed"] == 0 and j_sf["unknown"] == 0, (
                 f"stdlib module {sf.name} not clean under geisha verify: {j_sf}"
             )
-        print("PASS [e19_verifier_precision_multimod_and_stdlib30]")
+        print("PASS [e19_verifier_precision_multimod_and_stdlib28]")
 
     # ------------------------------------------------------------------
     # D2: Compiler self-check with `--contracts=check` (`geisha_checked`)

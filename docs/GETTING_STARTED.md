@@ -169,7 +169,7 @@ Never guess APIs—query the compiler directly:
 ```sh
 geisha doc              # List all std.*, sys.*, and project modules
 geisha doc std.str      # Inspect public types and functions in std.str
-geisha doc std.json     # Inspect JSON parser/serializer APIs
+geisha doc std.codec    # Inspect Value / Encode / Decoder codec APIs
 ```
 
 ---

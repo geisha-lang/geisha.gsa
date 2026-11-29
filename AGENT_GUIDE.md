@@ -167,9 +167,7 @@ Run `geisha doc <module>` to get exact public signatures before using any module
 - `std.rand` — pseudo-random number generation
 - `std.math` — floating-point math (`sin`, `cos`, `exp`, `log`, `sqrt`, ...)
 - `std.generic` — `Generic` representation (`Rep`, `toRep`, `fromRep`) for zero-keyword deriving
-- `std.codec` — binary/text encoding & decoding concepts
-- `std.json` — JSON parser, AST, and serializer
-- `std.toml` — TOML parser, canonical serializer, and comment-preserving `patch`
+- `std.codec` — format-agnostic `Value`, `DecodeErr`, `Encode`, and first-class `Decoder` combinators (JSON and TOML are external packages `github.com/geisha-lang/json.gsa` and `github.com/geisha-lang/toml.gsa` built on `parsec`)
 - `std.sha256` — SHA-256 hashing
 - `std.bench` — microbenchmarking (polymorphic `blackBox`, `blackBoxBarrier`, `BenchConfig`, `BenchStats`, `measure`, `bench`, `benchWith`, `benchGroup`, `formatStatsText`, `formatStatsJson`, `formatStatsJsonInFile`)
 
