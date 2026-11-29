@@ -8557,4 +8557,9 @@ if command -v node >/dev/null 2>&1; then
     fi
 fi
 
+"$CC" $HOST_CC_TARGET -O2 -Iruntime/include tests/wasm_alloc_size.c -o "$TMP_DIR/wasm_alloc_size$EXE_EXT"
+"$TMP_DIR/wasm_alloc_size$EXE_EXT"
+echo "PASS [wasm_alloc_size_bounds]: object, segment, and bump sizes checked without allocation"
+PASS=$((PASS + 1))
+
 echo "All $PASS end-to-end test suites passed!"

@@ -1,6 +1,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "include/wasm_alloc_size.h"
+
 /*
  * Freestanding WebAssembly (`wasm32-unknown-unknown`) runtime for Geisha
  * with self-describing segmented Mark-Sweep GC (`gs_wasm_gc_collect`)
@@ -11,8 +13,6 @@
 
 extern unsigned char __heap_base;
 
-#define WASM_PAGE_BYTES   65536u
-#define SEG_DEFAULT_BYTES (4u * WASM_PAGE_BYTES) /* 256 KB per segment */
 #define NUM_FREE_BINS     16u
 #define MAX_WASM_ROOTS    2048u
 #define MARK_STACK_CAP    4096u
@@ -127,26 +127,21 @@ static void *gs_raw_bump(uint32_t bytes)
 
 static wasm_seg_t *alloc_segment(uint32_t min_payload_bytes)
 {
-    uint32_t payload_bytes = SEG_DEFAULT_BYTES;
-    if (min_payload_bytes > payload_bytes) {
-        payload_bytes = (min_payload_bytes + WASM_PAGE_BYTES - 1u) & ~(WASM_PAGE_BYTES - 1u);
-    }
-    uint32_t num_slots = payload_bytes >> 3;
-    uint32_t bitmap_words = (num_slots + 31u) >> 5;
-    uint32_t meta_bytes = align8((uint32_t)sizeof(wasm_seg_t) + bitmap_words * 4u);
-    uint32_t total_bytes = meta_bytes + payload_bytes;
+    wasm_segment_size_t size;
+    if (!wasm_segment_size(min_payload_bytes, sizeof(wasm_seg_t), &size)) __builtin_trap();
 
-    unsigned char *raw = (unsigned char *)gs_raw_bump(total_bytes);
+    /* gs_raw_bump checks the absolute end address before handing out memory. */
+    unsigned char *raw = (unsigned char *)gs_raw_bump(size.total_bytes);
     wasm_seg_t *seg = (wasm_seg_t *)(void *)raw;
     seg->next = gs_segs;
-    seg->payload_base = (uint32_t)(uintptr_t)(raw + meta_bytes);
-    seg->payload_end = seg->payload_base + payload_bytes;
-    seg->bitmap_words = bitmap_words;
+    seg->payload_base = (uint32_t)(uintptr_t)(raw + size.meta_bytes);
+    seg->payload_end = (uint32_t)((uint64_t)seg->payload_base + size.payload_bytes);
+    seg->bitmap_words = size.bitmap_words;
     /* Note: memory from memory.grow is already zeroed, so alloc_bits starts all-zero */
 
     gs_segs = seg;
     gs_last_seg = seg;
-    gs_total_seg_bytes += payload_bytes;
+    gs_total_seg_bytes += size.payload_bytes;
     if (seg->payload_base < gs_min_addr) gs_min_addr = seg->payload_base;
     if (seg->payload_end > gs_max_addr) gs_max_addr = seg->payload_end;
 
@@ -252,15 +247,15 @@ static uint32_t pickup_free(uint32_t need_bytes, uint32_t *out_bytes)
 
 static void *wasm_alloc_impl(int64_t bytes, int noscan, int zero_init)
 {
-    uint32_t payload_bytes = (bytes <= 0) ? 8u : align8((uint32_t)bytes);
-    uint32_t total_bytes = payload_bytes + 8u; /* +8B header */
+    uint32_t total_bytes = wasm_object_size(bytes);
+    if (total_bytes == 0u) __builtin_trap();
 
     uint32_t actual_bytes = total_bytes;
     uint32_t hdr_addr = 0u;
     wasm_seg_t *seg = NULL;
 
     /* 1. O(1) bump-pointer fast path in active segment */
-    if (gs_bump_cur + total_bytes <= gs_bump_end) {
+    if (wasm_bump_fits(gs_bump_cur, gs_bump_end, total_bytes)) {
         hdr_addr = gs_bump_cur;
         gs_bump_cur += total_bytes;
         seg = gs_bump_seg;
@@ -272,6 +267,7 @@ static void *wasm_alloc_impl(int64_t bytes, int noscan, int zero_init)
         } else {
             /* 3. Allocate a new segment and bump directly */
             seg = alloc_segment(total_bytes);
+            if (!wasm_bump_fits(gs_bump_cur, gs_bump_end, total_bytes)) __builtin_trap();
             hdr_addr = gs_bump_cur;
             gs_bump_cur += total_bytes;
             actual_bytes = total_bytes;
