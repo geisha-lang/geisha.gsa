@@ -19,7 +19,7 @@ private def caller : FunDef :=
 private def callees := [(factory, family)]
 private def scopes := [("values", family)]
 private def entries := checkedRegionEntries adts [builder, caller] callees
-private def host : RegionHost Unit := fun store bindings expr => .ok (substMany bindings expr, store)
+private def host : RegionHost Unit := fun store bindings expr => (.ok (substMany bindings expr), store)
 private def input : RegionLive Unit := { ordinary := () }
 private def inside : RegionLive Unit := regionEnter input family
 private def node : RegionNode := ⟨family, 1, [.ordinary (.lit (.int 41)), .nullary family 0]⟩
@@ -193,3 +193,73 @@ example {finish history} :
   intro run
   have equal := matchOnly41 run
   cases equal
+
+-- The exporter adds transitive global dependencies as ordinary parameters.
+-- The matching ADT type does not let either placement treat a global as
+-- a regional result, as a recursive edge, or as storage for a regional argument.
+private def globalParam := "__glob$seed"
+private def globalFactory : FunDef :=
+  ⟨factory, [(globalParam, .adt family)], .adt family,
+    .makeData family 1 [.lit (.int 41), .makeData family 0 []]⟩
+
+#guard checkRegionFunction adts [globalFactory] [] callees globalFactory
+#guard
+  let bad := { globalFactory with body := .var globalParam }
+  !checkRegionFunction adts [bad] [] callees bad
+#guard
+  let bad := { globalFactory with body := .makeData family 1 [.lit (.int 41), .var globalParam] }
+  !checkRegionFunction adts [bad] [] callees bad
+#guard
+  let bad : FunDef :=
+    ⟨"badCall", [], .int,
+      .let_ "x" (.applyDir factory [.makeData family 1 [.lit (.int 41), .makeData family 0 []]])
+        (.lit (.int 0))⟩
+  !checkRegionFunction adts [globalFactory, bad] [("x", family)] callees bad
+
+private def zero : Expr := .lit (.int 0)
+private def seven : Expr := .lit (.int 7)
+private def divide : Expr := .bin .div seven zero
+private def writeThenDivide : FunDef :=
+  ⟨"writeThenDivide", [("c", .cell .int)], .int, .block [.cellSet (.var "c") seven, divide]⟩
+private def helperFunctions : FunEnv :=
+  fun name => if name = writeThenDivide.name then some writeThenDivide else none
+private def noAdts : AdtEnv := fun _ => none
+private def helperCall : Expr := .applyDir writeThenDivide.name [.loc 0]
+private def beforeTrap : RegionLive Store := { ordinary := [zero] }
+private def afterTrap : RegionLive Store := { ordinary := [seven] }
+
+-- The host evaluates ordinary Core with its store. The regression uses
+-- the same deterministic stepOnce transitions as the reference derivation.
+private def evalTrapHost : Nat → Expr → Store → Except Trap Expr × Store
+  | _, .trap fault, store => (.error fault, store)
+  | 0, expr, store => (.ok expr, store)
+  | fuel + 1, expr, store =>
+    match stepOnce noAdts helperFunctions expr store with
+    | some (next, updated) => evalTrapHost fuel next updated
+    | none => (.ok expr, store)
+
+private def trapHost : RegionHost Store :=
+  fun store bindings expr => evalTrapHost 16 (substMany bindings expr) store
+
+example : Steps noAdts helperFunctions helperCall [zero] (.trap .divByZero) [seven] := by
+  apply Steps.trans (e2 := .block [.cellSet (.loc 0) seven, divide]) (σ2 := [zero]) (stepOnce_sound (by cbv))
+  apply Steps.trans (e2 := .block [.lit .unit, divide]) (σ2 := [seven]) (stepOnce_sound (by cbv))
+  apply Steps.trans (e2 := .block [divide]) (σ2 := [seven]) (stepOnce_sound (by cbv))
+  apply Steps.trans (e2 := divide) (σ2 := [seven]) (stepOnce_sound (by cbv))
+  exact .trans (stepOnce_sound (by cbv)) (.refl _ _)
+
+private def faultEnv : RegionEnv := [("c", .ordinary (.loc 0))]
+private def faultCall : RegionCode := .ordinary (.applyDir writeThenDivide.name) (.args [.readVar "c"])
+
+example (heap : Bool) :
+    ExecuteRegion trapHost (fun _ => none) adts heap [] faultEnv faultCall beforeTrap afterTrap
+      (.trap .divByZero) [] := by
+  have run := ExecuteRegion.ordinary (host := trapHost) (callees := fun _ => none)
+    (adts := adts) (heap := heap) (handles := []) (env := faultEnv)
+    (start := beforeTrap) (mid := beforeTrap) (history := [])
+    (values := [.ordinary (.loc 0)]) (actual := [.loc 0])
+    (ready := helperCall) (operator := .applyDir writeThenDivide.name)
+    (.argsCons (a := []) (b := []) (.readVar (name := "c") rfl) .argsNil) rfl rfl
+  have trapped : finishHost trapHost [] beforeTrap helperCall = (.trap .divByZero, afterTrap) := by cbv
+  rw [trapped] at run
+  exact run

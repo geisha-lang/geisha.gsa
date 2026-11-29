@@ -85,7 +85,8 @@ theorem regionAllocate_read (state next : RegionLive σ) (handle slot : Nat) (no
 
 -- All child values are evaluated by their own node. The host only sees
 -- atoms, or operators reconstructed with already evaluated arguments.
-abbrev RegionHost (σ : Type) := σ → List (Ident × Expr) → Expr → Except Trap (Expr × σ)
+-- The resulting store includes effects completed before a trap.
+abbrev RegionHost (σ : Type) := σ → List (Ident × Expr) → Expr → Except Trap Expr × σ
 abbrev RegionCallees := Ident → Option (List Ident × RegionCode)
 
 inductive RegionResult where
@@ -102,8 +103,8 @@ def ordinaryEnv (env : RegionEnv) : List (Ident × Expr) :=
 def finishHost (host : RegionHost σ) (env : RegionEnv) (state : RegionLive σ) (expr : Expr) :
     RegionResult × RegionLive σ :=
   match host state.ordinary (ordinaryEnv env) expr with
-  | .ok (value, ordinary) => (.values [.ordinary value], { state with ordinary })
-  | .error fault => (.trap fault, state)
+  | (.ok value, ordinary) => (.values [.ordinary value], { state with ordinary })
+  | (.error fault, ordinary) => (.trap fault, { state with ordinary })
 
 def resident (state : RegionLive σ) (operand : RegionOperand) : Option RegionNode :=
   match operand with

@@ -296,10 +296,11 @@ private theorem erase_leave (state : RegionLive σ) (handle : Nat) :
 private theorem erase_host (state : RegionLive σ) (host : RegionHost σ) (env : RegionEnv) (e : Expr) :
     finishHost host env (eraseRetired state) e =
       ((finishHost host env state e).1, eraseRetired (finishHost host env state e).2) := by
+  have sameStore : (eraseRetired state).ordinary = state.ordinary := rfl
   unfold finishHost
-  cases result : host state.ordinary (ordinaryEnv env) e with
-  | ok pair => rcases pair with ⟨value, store⟩; simp [eraseRetired, result]
-  | error fault => simp [eraseRetired, result]
+  rw [sameStore]
+  rcases host state.ordinary (ordinaryEnv env) e with ⟨result, ordinary⟩
+  cases result <;> rfl
 
 private theorem resident_wf {adts handles family} {state : RegionLive σ} {value : RegionOperand}
     (wf : RegionHeapWellFormed adts state) (available : LiveRegionHandles state handles)
@@ -590,6 +591,23 @@ private theorem allocation_correct {adts : List AdtDef} {state finish : RegionLi
     funext id
     by_cases eq : id = handle <;> simp [eq]
 
+private theorem narrowOperand {adts family h operand} {handles : RegionHandles} {kind : RegionValue}
+    (found : handles.lookup family = some h)
+    (localKind : ∀ other, kind = .regional other → other = family)
+    (fit : RegionOperandFits adts handles kind operand) :
+    RegionOperandFits adts [(family, h)] kind operand := by
+  cases kind with
+  | ordinary => cases operand <;> exact fit
+  | regional other =>
+    have same := localKind other rfl
+    subst other
+    cases operand <;> simp_all [RegionOperandFits]
+
+private theorem constructorKind {family other : Ident} {ty : Ty}
+    (kind : typeProvenance family ty = .regional other) : other = family := by
+  cases ty <;> simp [typeProvenance] at kind
+  split at kind <;> simp_all
+
 private theorem narrowedToFamily {adts family h fields} {handles : RegionHandles} {types : List Ty}
     (found : handles.lookup family = some h)
     (fit : RegionValuesFit adts handles (types.map (typeProvenance family)) fields) :
@@ -598,14 +616,7 @@ private theorem narrowedToFamily {adts family h fields} {handles : RegionHandles
   | nil => cases fit; exact .nil
   | cons ty types ih =>
     cases fit with
-    | @cons _ operand _ operands this rest =>
-      apply RegionPairs.cons _ (ih rest)
-      cases ty <;> try (cases operand <;> exact this)
-      rename_i actual
-      by_cases eq : actual = family
-      · subst actual
-        cases operand <;> simp_all [RegionOperandFits, typeProvenance]
-      · cases operand <;> simp [typeProvenance, eq, RegionOperandFits] at this ⊢
+    | cons first rest => exact .cons (narrowOperand found (fun _ => constructorKind) first) (ih rest)
 
 private theorem fits_host_result (adts : List AdtDef) (handles : RegionHandles)
     (host : RegionHost σ) (env : RegionEnv) (state : RegionLive σ) (expr : Expr) :
@@ -620,17 +631,6 @@ private theorem typedFirst {input active kinds code types first}
     (chosen : regionFirstOperand code = some first) :
     ∃ checked, RegionalTyping input active kinds first checked := by
   cases typed <;> simp [regionFirstOperand] at chosen <;> subst first <;> exact ⟨_, by assumption⟩
-
-private theorem zipEnv {adts handles types values}
-    (fit : RegionValuesFit adts handles types values) (names : List Ident) :
-    RegionEnvironmentFits adts handles (names.zip types) (names.zip values) := by
-  induction fit generalizing names with
-  | nil => cases names <;> exact .nil
-  | cons first rest ih =>
-    cases names with
-    | nil => exact .nil
-    | cons name names => exact .cons ⟨rfl, first⟩ (ih names)
-
 
 private theorem lookup_region_iff {handles : RegionHandles} {family : Ident} :
     (handles.lookup family).isSome = true ↔ family ∈ handles.map Prod.fst := by
@@ -652,24 +652,24 @@ private theorem lookup_member {handles : RegionHandles} {family handle}
     (found : handles.lookup family = some handle) : family ∈ handles.map Prod.fst :=
   lookup_region_iff.mp (by simp [found])
 
-private theorem zipParameterTypes (params : List (Ident × Ty)) (family : Ident) :
-    (params.map Prod.fst).zip ((params.map Prod.snd).map (typeProvenance family)) =
-      params.map (fun (name, ty) => (name, typeProvenance family ty)) := by
-  induction params with
-  | nil => rfl
-  | cons p ps ih => rcases p with ⟨name, ty⟩; exact congrArg ((name, typeProvenance family ty) :: ·) ih
+private theorem parameterKind {family other : Ident} {param : Ident × Ty}
+    (kind : paramProvenance family param = .regional other) : other = family := by
+  unfold paramProvenance at kind
+  split at kind
+  · cases kind
+  · exact constructorKind kind
 
 private theorem onlyFamilyArgs {adts handles family h params vals}
     (known : handles.lookup family = some h)
-    (fit : RegionValuesFit adts handles ((params : List (Ident × Ty)).map (typeProvenance family ∘ Prod.snd)) vals) :
+    (fit : RegionValuesFit adts handles ((params : List (Ident × Ty)).map (paramProvenance family)) vals) :
     RegionEnvironmentFits adts [(family, h)]
-      (params.map fun (name, ty) => (name, typeProvenance family ty)) ((params.map Prod.fst).zip vals) := by
-  have same : params.map (typeProvenance family ∘ Prod.snd) =
-      (params.map Prod.snd).map (typeProvenance family) := by simp [List.map_map]
-  rw [same] at fit
-  have narrowed := narrowedToFamily known fit
-  have env := zipEnv narrowed (params.map Prod.fst)
-  rwa [zipParameterTypes] at env
+      (params.map fun param => (param.1, paramProvenance family param)) ((params.map Prod.fst).zip vals) := by
+  induction params generalizing vals with
+  | nil => cases fit; exact .nil
+  | cons param params ih =>
+    cases fit with
+    | cons head tail =>
+      exact .cons ⟨rfl, narrowOperand known (fun _ => parameterKind) head⟩ (ih tail)
 
 private theorem checkedEntryTyping {input : RegionInput} {name family params body fn}
     (callee : input.callees.lookup name = some family)
@@ -677,7 +677,7 @@ private theorem checkedEntryTyping {input : RegionInput} {name family params bod
     (entry : checkedRegionEntries input.adts input.functions input.callees name = some (params, body)) :
     params = fn.params.map Prod.fst ∧
       RegionalTyping (functionRegionInput input.adts input.functions [] input.callees fn) [family]
-        (fn.params.map fun (name, ty) => (name, typeProvenance family ty))
+        (fn.params.map fun param => (param.1, paramProvenance family param))
         body [typeProvenance family fn.retTy] := by
   have named : fn.name = name := by simpa using List.find?_some found
   unfold checkedRegionEntries checkedRegionProjection at entry
@@ -687,8 +687,9 @@ private theorem checkedEntryTyping {input : RegionInput} {name family params bod
   | some artifact =>
     simp [checked] at entry
     rcases entry with ⟨rfl, rfl⟩
-    exact ⟨rfl, by simpa [functionRegionInput, functionRegionBindings,
-      functionRegionResult, named, callee] using artifact.typed⟩
+    have lookup : (functionRegionInput input.adts input.functions [] input.callees fn).callees.lookup fn.name =
+        some family := by simpa [functionRegionInput, named] using callee
+    exact ⟨rfl, by simpa [functionRegionBindings_forCallee lookup, functionRegionResult, lookup] using artifact.typed⟩
 
 /-- Replaying a heap execution after erasing retired frames is justified
     by the provenance derivation. The proof also checks every allocation's

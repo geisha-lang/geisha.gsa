@@ -451,6 +451,14 @@ for fixture in dual combine independent; do
 done
 echo "PASS [nested_region_families]"
 
+"$GEISHA_BIN" --dump-core "$TMP_DIR/region-global.gscore" \
+    -o "$TMP_DIR/region-global" tests/scope_region_global.gsa
+test "$(GEISHA_GC_HEAP_WORDS=4096 "$TMP_DIR/region-global")" = 31
+"$CHECKER_BIN" "$TMP_DIR/region-global.gscore"
+grep -qE '^    \(callee "\$gs\$region\$[0-9]+\$local" "Chain"\)' "$TMP_DIR/region-global.gscore"
+grep -qE '^    \(fun "\$gs\$region\$[0-9]+\$local" .*\("__glob\$seed" \(adt "Chain"\)\)' "$TMP_DIR/region-global.gscore"
+echo "PASS [out_region_ordinary_global_parameter]"
+
 python3 - "$TMP_DIR" <<'PYTHON'
 from pathlib import Path
 import re

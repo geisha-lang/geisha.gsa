@@ -35,6 +35,16 @@ def typeProvenance (family : Ident) : Ty → RegionValue
   | .adt name => if name = family then .regional family else .ordinary
   | _ => .ordinary
 
+private def isGlobalBinding (name : Ident) : Bool := name.startsWith "__glob$"
+
+/-- The Core exporter passes referenced globals as ordinary heap values,
+    even to a specialized callee whose result belongs to the same family. -/
+def paramProvenance (family : Ident) (param : Ident × Ty) : RegionValue :=
+  if isGlobalBinding param.1 then .ordinary else typeProvenance family param.2
+
+private def parameterBindings (family : Option Ident) (params : List (Ident × Ty)) : RegionBindings :=
+  params.map fun param => (param.1, (family.map (fun name => paramProvenance name param)).getD .ordinary)
+
 def regionFields (adts : List AdtDef) (family : Ident) (tag : Nat) : Option (List Ty) := do
   let defn ← adts.find? (·.name == family)
   let variant ← defn.variants.find? (·.tag == tag)
@@ -93,7 +103,7 @@ private def regionCallResult (input : RegionInput) (active : List Ident) (fn : I
   | none => if ordinaryValues values then some .ordinary else none
   | some family => do
     let callee ← input.functions.find? (·.name == fn)
-    if active.contains family && callee.params.map (typeProvenance family ∘ Prod.snd) == values then
+    if active.contains family && callee.params.map (paramProvenance family) == values then
       some (typeProvenance family callee.retTy)
     else none
 
@@ -264,7 +274,7 @@ theorem checkedRegionScope_does_not_escape {fuel input active env label init bod
 
 private def mainAfterGlobals (input : RegionInput) : Expr → Option Expr
   | .let_ name init body =>
-    if name.startsWith "__glob$" then
+    if isGlobalBinding name then
       if inferRegion (regionWeight init * 4 + 1) { input with scopes := [] } [] [] init == some .ordinary
       then mainAfterGlobals input body else none
     else some (.let_ name init body)
@@ -279,8 +289,7 @@ private def checkCoreRegionFunction (adts : List AdtDef) (fns : List FunDef) (sc
   let declarations := fn.params.map Prod.fst ++ bindings.map Prod.fst
   let input := { base with declarations }
   let family := callees.lookup fn.name
-  let initial := fn.params.map fun (name, ty) =>
-    (name, (family.map fun region => typeProvenance region ty).getD .ordinary)
+  let initial := parameterBindings family fn.params
   let expected := (family.map fun region => typeProvenance region fn.retTy).getD .ordinary
   if !scopes.all (fun (label, _) => declarations.count label == 1 &&
       bindings.contains (label, true))
@@ -382,7 +391,7 @@ end
 
 private def projectMainRegion (scopes callees : List (Ident × Ident)) : Expr → Option RegionCode
   | .let_ name init body =>
-    if name.startsWith "__glob$" then do
+    if isGlobalBinding name then do
       return .bind name (← projectRegion (regionFuel init) [] callees init)
         (← projectMainRegion scopes callees body)
     else projectRegion (regionFuel (.let_ name init body)) scopes callees (.let_ name init body)
@@ -453,7 +462,7 @@ inductive RegionalTyping (input : RegionInput) :
       family ∈ active →
       input.callees.lookup name = some family →
       input.functions.find? (·.name == name) = some fn →
-      RegionalTyping input active env args (fn.params.map (typeProvenance family ∘ Prod.snd)) →
+      RegionalTyping input active env args (fn.params.map (paramProvenance family)) →
       RegionalTyping input active env (.out name family args) [typeProvenance family fn.retTy]
   | trap : RegionalTyping input active env (.trap fault) [.ordinary]
 
@@ -570,7 +579,7 @@ def inferRegionCode (fuel : Nat) (input : RegionInput) (active : List Ident) (en
           | none => none
           | some fn => do
             let ⟨types, args⟩ ← child args
-            if compatible : types = fn.params.map (typeProvenance family ∘ Prod.snd) then
+            if compatible : types = fn.params.map (paramProvenance family) then
               some ⟨_, .out member callee found (compatible ▸ args)⟩
             else none
         else none
@@ -609,8 +618,12 @@ def functionRegionInput (adts : List AdtDef) (fns : List FunDef) (scopes callees
   { base with declarations := fn.params.map Prod.fst ++ (regionDeclarations body).map Prod.fst }
 
 def functionRegionBindings (input : RegionInput) (fn : FunDef) : RegionBindings :=
-  fn.params.map fun (name, ty) =>
-    (name, ((input.callees.lookup fn.name).map fun family => typeProvenance family ty).getD .ordinary)
+  parameterBindings (input.callees.lookup fn.name) fn.params
+
+theorem functionRegionBindings_forCallee {input : RegionInput} {fn : FunDef} {family : Ident}
+    (found : input.callees.lookup fn.name = some family) :
+    functionRegionBindings input fn = fn.params.map (fun param => (param.1, paramProvenance family param)) := by
+  simp [functionRegionBindings, parameterBindings, found]
 
 def functionRegionResult (input : RegionInput) (fn : FunDef) : RegionValue :=
   ((input.callees.lookup fn.name).map fun family => typeProvenance family fn.retTy).getD .ordinary
