@@ -28,7 +28,7 @@ use core.{
     TmBin, TmUn, TmLet, TmIf, TmWhile, TmMatch, TmMakeData, TmGetTag,
     FunDef, GlobalValDef, ExternDef, EscapeInfo, CoreProgram,
     extractTypeArgs, isStackAlloc, fnHasStackAlloc, isRecursiveAdt,
-    ScopeStack, ScopeScratch, ScopeFree, ScopedAllocPlan, scopeSlotLimit, scalarStorageBytes
+    ScopeStack, ScopeScratch, ScopeFree, ScopedAllocPlan, scopeSlotLimit, scalarStorageBytes, ContainerGroup, ContainerCell, ContainerPlan
 }
 
 pub def alignUp8(n: Int): Int
@@ -798,7 +798,7 @@ def substTypeList(ts: List Type, sub: StrMap Type): List Type = {
 // ============================================================================
 
 data VarSlot {
-    MkVarSlot { vsPtr: String, vsLlvmTy: String, vsGeishaTy: Type },
+    MkVarSlot { vsPtr: String, vsLlvmTy: String, vsGeishaTy: Type, vsOwnedFlag: Option String },
 }
 
 data BasicBlockBuf {
@@ -807,7 +807,7 @@ data BasicBlockBuf {
 
 // Lowered storage for this single initializer. Child expressions start with
 // GC storage unless they have a scoped binding of their own.
-data BindingStorage { GcStorage, StackStorage(String), ScratchStorage(String), HeapStorage }
+data BindingStorage { GcStorage, StackStorage(String), ScratchStorage(String), HeapStorage, OwnedStorage }
 
 data LoweredBytes { lbPtr: String, lbReleaseCond: Option String }
 
@@ -815,6 +815,8 @@ data FnEmitCtx {
     MkFnEmitCtx {
         fcName: String,
         fcScopePlans: Cell (Option (StrMap ScopedAllocPlan)),
+        fcContainerSlots: Cell (Option (StrMap String)),
+        fcContainerPlan: Cell (Option ContainerPlan),
         fcRegCnt: Cell Int,
         fcBlkCnt: Cell Int,
         fcAllocas: StringBuf,
@@ -1812,6 +1814,8 @@ def newFnEmitCtxWithScopes(fnName: String, scopes: Option (StrMap ScopedAllocPla
     MkFnEmitCtx {
         fcName: fnName,
         fcScopePlans: cellNew(scopes),
+        fcContainerSlots: cellNew(None),
+        fcContainerPlan: cellNew(None),
         fcRegCnt: cellNew(0),
         fcBlkCnt: cellNew(0),
         fcAllocas: bufNew(),
@@ -1854,6 +1858,8 @@ def newFnEmitCtxDebug(mctx: ModEmitCtx, fnName: String, displayName: String, lin
         let fctx = MkFnEmitCtx {
             fcName: fnName,
             fcScopePlans: cellNew(scopes),
+            fcContainerSlots: cellNew(None),
+            fcContainerPlan: cellNew(None),
             fcRegCnt: cellNew(0),
             fcBlkCnt: cellNew(0),
             fcAllocas: bufNew(),
@@ -3080,6 +3086,99 @@ def tryEmitSimdIntrinsic(
         }
     } else None
 
+verified def containerCellPrefixBytes(): Int
+    ensures bytes -> bytes == 8 && bytes % 8 == 0
+= 8
+
+def containerCellLlvmType(field: ContainerCell): String = "{ i64, " + getValLlvmType(field.ccPayloadTy) + " }"
+
+def containerCellPrefix(fctx: FnEmitCtx, payload: String): String =
+    emitGep(fctx, "i8", payload, intToStr(-containerCellPrefixBytes()))
+
+def containerCellLlvmTypes(cells: List ContainerCell): List String = match cells {
+    Nil -> Nil,
+    Cons(field, rest) ->
+        Cons(containerCellLlvmType(field), containerCellLlvmTypes(rest)),
+}
+
+def emitContainerSlots(
+    fctx: FnEmitCtx, out: StrMap String, recordTy: String, frame: String,
+    cells: List ContainerCell, index: Int
+): Void = match cells {
+    Nil -> (),
+    Cons(field, rest) -> {
+        let fieldPtr = emitStructFieldPtr(fctx, recordTy, frame, index);
+        let payload = emitStructFieldPtr(fctx, containerCellLlvmType(field), fieldPtr, 1);
+        emitStore(fctx, "i64", "0", containerCellPrefix(fctx, payload));
+        strMapInsert(out, field.ccName, payload);
+        emitContainerSlots(fctx, out, recordTy, frame, rest, index + 1)
+    },
+}
+
+def emitContainerGroups(fctx: FnEmitCtx, out: StrMap String, groups: List ContainerGroup): Void =
+    match groups {
+        Nil -> (),
+        Cons(group, rest) -> {
+            let ty = formatLlvmStructType(containerCellLlvmTypes(group.cgCells));
+            let frame = emitEntryAlloca(fctx, ty);
+            emitContainerSlots(fctx, out, ty, frame, group.cgCells, 0);
+            emitContainerGroups(fctx, out, rest)
+        },
+    }
+
+def installContainerPlan(mctx: ModEmitCtx, fctx: FnEmitCtx, fnName: String): Void =
+    match strMapGet(mctx.mcEscape.escContainerPlans, fnName) {
+        None -> (),
+        Some(plan) -> {
+            cellSet(fctx.fcContainerPlan, Some(plan));
+            match plan.cpGroups {
+                Nil -> (),
+                groups -> {
+                    let slots = strMapNew();
+                    emitContainerGroups(fctx, slots, groups);
+                    cellSet(fctx.fcContainerSlots, Some(slots))
+                },
+            }
+        },
+    }
+
+def containerSlot(fctx: FnEmitCtx, binding: Option String): Option String =
+    match (cellGet(fctx.fcContainerSlots), binding) {
+        (Some(slots), Some(name)) -> strMapGet(slots, name),
+        _ -> None,
+    }
+
+def isContainerCell(fctx: FnEmitCtx, name: String): Bool = match cellGet(fctx.fcContainerPlan) {
+    Some(plan) -> strMapContains(plan.cpStackCells, name),
+    None -> false,
+}
+
+def isOwnedCell(fctx: FnEmitCtx, name: String): Bool = match cellGet(fctx.fcContainerPlan) {
+    Some(plan) -> strMapContains(plan.cpOwnedCells, name),
+    None -> false,
+}
+
+def isOwnedValue(fctx: FnEmitCtx, name: String): Bool = match cellGet(fctx.fcContainerPlan) {
+    Some(plan) -> strMapContains(plan.cpOwnedValues, name),
+    None -> false,
+}
+
+def ownedMember(cells: List ContainerCell): Option String = match cells {
+    Nil -> None,
+    Cons(field, rest) -> if (field.ccOwnedBuffer) Some(field.ccName) else ownedMember(rest),
+}
+
+def ownedGroupMember(groups: List ContainerGroup, binding: String): Option String = match groups {
+    Nil -> None,
+    Cons(group, rest) ->
+        if (group.cgOwner == binding) ownedMember(group.cgCells) else ownedGroupMember(rest, binding),
+}
+
+def finalOwnedSlot(fctx: FnEmitCtx, binding: String): Option String = match cellGet(fctx.fcContainerPlan) {
+    Some(plan) -> containerSlot(fctx, ownedGroupMember(plan.cpGroups, binding)),
+    None -> None,
+}
+
 def emitScopeSlot(fctx: FnEmitCtx, capacity: Int): String = {
     // Word storage keeps scalar arrays aligned even on wasm32.
     let words = if (capacity == 0) 1 else (capacity + 7) / 8;
@@ -3110,6 +3209,7 @@ def emitAtomicBytes(fctx: FnEmitCtx, storage: BindingStorage, byteSize: String, 
     match storage {
         GcStorage -> unmanagedBytes(emitAssign(fctx, "call ptr " + gcAllocator + "(i64 " + byteSize + ")")),
         HeapStorage -> LoweredBytes { lbPtr: emitScopedAlloc(fctx, byteSize), lbReleaseCond: Some("true") },
+        OwnedStorage -> LoweredBytes { lbPtr: emitScopedAlloc(fctx, byteSize), lbReleaseCond: Some("true") },
         StackStorage(slot) -> unmanagedBytes(slot),
         ScratchStorage(slot) -> {
             let heapRequired = emitAssign(fctx, "icmp ugt i64 " + byteSize + ", " + intToStr(scopeSlotLimit()));
@@ -3130,31 +3230,34 @@ def emitAtomicBytes(fctx: FnEmitCtx, storage: BindingStorage, byteSize: String, 
 // Negative raw byte counts keep their legacy GC allocation and ownership.
 def emitRawBytes(fctx: FnEmitCtx, storage: BindingStorage, byteSize: String): LoweredBytes =
     match storage {
-        ScratchStorage(_) -> {
-            let isNegative = emitAssign(fctx, "icmp slt i64 " + byteSize + ", 0");
-            let legacy = appendBlock(fctx, "scope.legacy");
-            let valid = appendBlock(fctx, "scope.valid");
-            let ready = appendBlock(fctx, "scope.raw");
-            emitCondBr(fctx, isNegative, legacy, valid);
-            setInsertBlock(fctx, legacy);
-            let gc = emitAtomicBytes(fctx, GcStorage, byteSize, "@gc_alloc_atomic_uninit");
-            emitBr(fctx, ready);
-            setInsertBlock(fctx, valid);
-            let scoped = emitAtomicBytes(fctx, storage, byteSize, "@gc_alloc_atomic_uninit");
-            let scopedEnd = getInsertBlock(fctx);
-            emitBr(fctx, ready);
-            setInsertBlock(fctx, ready);
-            let branches = ", %" + blockLabel(fctx, legacy) + " ], [ ";
-            let tail = ", %" + blockLabel(fctx, scopedEnd) + " ]";
-            let release = match scoped.lbReleaseCond {
-                Some(cond) -> emitAssign(fctx, "phi i1 [ false" + branches + cond + tail),
-                None -> "false",
-            };
-            let ptr = emitAssign(fctx, "phi ptr [ " + gc.lbPtr + branches + scoped.lbPtr + tail);
-            LoweredBytes { lbPtr: ptr, lbReleaseCond: Some(release) }
-        },
+        ScratchStorage(_) -> emitSignedRawBytes(fctx, storage, byteSize),
+        OwnedStorage -> emitSignedRawBytes(fctx, storage, byteSize),
         _ -> emitAtomicBytes(fctx, storage, byteSize, "@gc_alloc_atomic_uninit"),
     }
+
+def emitSignedRawBytes(fctx: FnEmitCtx, storage: BindingStorage, byteSize: String): LoweredBytes = {
+    let isNegative = emitAssign(fctx, "icmp slt i64 " + byteSize + ", 0");
+    let legacy = appendBlock(fctx, "scope.legacy");
+    let valid = appendBlock(fctx, "scope.valid");
+    let ready = appendBlock(fctx, "scope.raw");
+    emitCondBr(fctx, isNegative, legacy, valid);
+    setInsertBlock(fctx, legacy);
+    let gc = emitAtomicBytes(fctx, GcStorage, byteSize, "@gc_alloc_atomic_uninit");
+    emitBr(fctx, ready);
+    setInsertBlock(fctx, valid);
+    let scoped = emitAtomicBytes(fctx, storage, byteSize, "@gc_alloc_atomic_uninit");
+    let scopedEnd = getInsertBlock(fctx);
+    emitBr(fctx, ready);
+    setInsertBlock(fctx, ready);
+    let branches = ", %" + blockLabel(fctx, legacy) + " ], [ ";
+    let tail = ", %" + blockLabel(fctx, scopedEnd) + " ]";
+    let release = match scoped.lbReleaseCond {
+        Some(cond) -> emitAssign(fctx, "phi i1 [ false" + branches + cond + tail),
+        None -> "false",
+    };
+    let ptr = emitAssign(fctx, "phi ptr [ " + gc.lbPtr + branches + scoped.lbPtr + tail);
+    LoweredBytes { lbPtr: ptr, lbReleaseCond: Some(release) }
+}
 
 def isScopedStorage(storage: BindingStorage): Bool = match storage {
     GcStorage -> false,
@@ -3176,6 +3279,24 @@ def emitScopeRelease(fctx: FnEmitCtx, alloc: LoweredBytes): Void = {
         },
         None -> (),
     }
+}
+
+// The prefix belongs to the compiler's stack record. It records whether
+// the current buffer uses deterministic release or the legacy raw fallback.
+def storeOwnerFlag(fctx: FnEmitCtx, cell: String, flag: Option String): Void = {
+    let marker = containerCellPrefix(fctx, cell);
+    let value = match flag {
+        Some(cond) -> emitAssign(fctx, "zext i1 " + cond + " to i64"),
+        None -> "0",
+    };
+    emitStore(fctx, "i64", value, marker)
+}
+
+def loadOwnedBuffer(fctx: FnEmitCtx, cell: String): LoweredBytes = {
+    let ptr = emitLoad(fctx, "ptr", cell);
+    let marker = emitLoad(fctx, "i64", containerCellPrefix(fctx, cell));
+    let release = emitAssign(fctx, "icmp ne i64 " + marker + ", 0");
+    LoweredBytes { lbPtr: ptr, lbReleaseCond: Some(release) }
 }
 
 def emitStrConcat(mctx: ModEmitCtx, fctx: FnEmitCtx, storage: BindingStorage, lhs: String, rhs: String): LoweredBytes = {
@@ -3598,6 +3719,13 @@ def tryEmitByteAllocation(
         Some(emitStrConcat(mctx, fctx, storage, a, b))
     } else None
 
+def lowerOwnedInitializer(
+    mctx: ModEmitCtx, fctx: FnEmitCtx, val: TaggedTerm, locals: List (String, VarSlot)
+): Option LoweredBytes = match val.tnode {
+    TmApplyDir(vd, args) -> tryEmitByteAllocation(mctx, fctx, vd.vname, args, schemeBody(val.tscm), locals, OwnedStorage),
+    _ -> None,
+}
+
 def lowerScopedInitializer(
     mctx: ModEmitCtx, fctx: FnEmitCtx, name: String, val: TaggedTerm, locals: List (String, VarSlot)
 ): Option LoweredBytes = {
@@ -3661,15 +3789,24 @@ def tryEmitIntrinsic(
         }
     } else if (name == "cellNew") {
         let a0 = nthArgTerm(args, 0);
-        let initVal = genExpr(mctx, fctx, a0, locals, false);
+        let owned = match directLetVar {
+            Some(name) -> isOwnedCell(fctx, name),
+            None -> false,
+        };
+        let buffer = if (owned) lowerOwnedInitializer(mctx, fctx, a0, locals) else None;
+        let initVal = match buffer {
+            Some(alloc) -> alloc.lbPtr,
+            None -> genExpr(mctx, fctx, a0, locals, false),
+        };
         let elemTy = schemeBody(a0.tscm);
         let elemLlvm = getValLlvmType(elemTy);
         let useStack = match directLetVar {
             Some(bindName) -> isStackAlloc(mctx.mcEscape, fctx.fcName, bindName),
             None -> false,
         };
-        let cellPtr =
-            if (useStack) {
+        let cellPtr = match containerSlot(fctx, directLetVar) {
+            Some(slot) -> slot,
+            None -> if (useStack) {
                 if (!mctx.mcIsWasm && !isNoscanElemType(elemTy)) {
                     let boxSlot = emitEntryAlloca(fctx, "{ i64, " + elemLlvm + " }");
                     emitStore(fctx, "i64", "0", boxSlot);
@@ -3681,8 +3818,10 @@ def tryEmitIntrinsic(
                 let (rawSz, _) = typeSizeAndAlignFor(elemTy, mctx.mcPtrSize);
                 let byteSz = if (rawSz < 8) 8 else rawSz;
                 emitGcAllocForType(mctx, fctx, byteSz, elemTy)
-            };
+            },
+        };
         emitStore(fctx, elemLlvm, initVal, cellPtr);
+        match buffer { Some(alloc) -> storeOwnerFlag(fctx, cellPtr, alloc.lbReleaseCond), None -> () };
         Some(cellPtr)
     } else if (name == "cellGet") {
         let cellPtr = genExpr(mctx, fctx, nthArgTerm(args, 0), locals, false);
@@ -3693,9 +3832,25 @@ def tryEmitIntrinsic(
         let cellPtr = genExpr(mctx, fctx, a0, locals, false);
         let newVal = genExpr(mctx, fctx, a1, locals, false);
         let valTy = schemeBody(a1.tscm);
+        let owned = match a0.tnode { TmVar(name) -> isOwnedCell(fctx, name), _ -> false };
+        let old = if (owned) Some(loadOwnedBuffer(fctx, cellPtr)) else None;
         emitStore(fctx, getValLlvmType(valTy), newVal, cellPtr);
+        match old {
+            Some(alloc) -> {
+                let flag = match a1.tnode {
+                    TmVar(name) -> match lookupVarSlot(locals, mctx, name) {
+                        Some(slot) -> slot.vsOwnedFlag,
+                        None -> None,
+                    },
+                    _ -> None,
+                };
+                storeOwnerFlag(fctx, cellPtr, flag);
+                emitScopeRelease(fctx, alloc)
+            },
+            None -> (),
+        };
         let isStackCell = match a0.tnode {
-            TmVar(vn) -> isStackAlloc(mctx.mcEscape, fctx.fcName, vn),
+            TmVar(vn) -> isStackAlloc(mctx.mcEscape, fctx.fcName, vn) || isContainerCell(fctx, vn),
             _ -> false,
         };
         if (!mctx.mcIsWasm && !isStackCell && !isNoscanElemType(valTy)) {
@@ -4721,7 +4876,7 @@ def emitPatternCheck(
         let slotPtr = emitEntryAlloca(fctx, llvmTy);
         dbgEmitLocalVar(mctx, fctx, vname, valTy, slotPtr, cellGet(fctx.fcCurSpan), 0);
         emitStore(fctx, llvmTy, val, slotPtr);
-        let slot = MkVarSlot { vsPtr: slotPtr, vsLlvmTy: llvmTy, vsGeishaTy: valTy };
+        let slot = MkVarSlot { vsPtr: slotPtr, vsLlvmTy: llvmTy, vsGeishaTy: valTy, vsOwnedFlag: None };
         cellSet(localsCell, Cons((vname, slot), cellGet(localsCell)))
     },
     PatLit(lit) -> match lit {
@@ -5301,7 +5456,9 @@ def genExpr(
         },
 
         TmLet(vd, val, exp) -> {
-            let scoped = lowerScopedInitializer(mctx, fctx, vd.vname, val, locals);
+            let owned = isOwnedValue(fctx, vd.vname);
+            let scoped = if (owned) lowerOwnedInitializer(mctx, fctx, val, locals)
+                else lowerScopedInitializer(mctx, fctx, vd.vname, val, locals);
             let initVal = match scoped {
                 Some(alloc) -> alloc.lbPtr,
                 None -> {
@@ -5315,15 +5472,23 @@ def genExpr(
             let slotPtr = emitEntryAlloca(fctx, vLlvmTy);
             dbgEmitLocalVar(mctx, fctx, vd.vname, vGeishaTy, slotPtr, tm.tspan, 0);
             emitStore(fctx, vLlvmTy, initVal, slotPtr);
-            let slot = MkVarSlot { vsPtr: slotPtr, vsLlvmTy: vLlvmTy, vsGeishaTy: vGeishaTy };
+            let flag = if (owned) match scoped { Some(alloc) -> alloc.lbReleaseCond, None -> None } else None;
+            let slot = MkVarSlot { vsPtr: slotPtr, vsLlvmTy: vLlvmTy, vsGeishaTy: vGeishaTy, vsOwnedFlag: flag };
             let innerLocals = Cons((vd.vname, slot), locals);
-            match scoped {
-                Some(alloc) if (match alloc.lbReleaseCond { Some(_) -> true, None -> false }) -> {
+            match finalOwnedSlot(fctx, vd.vname) {
+                Some(cell) -> {
                     let result = genExpr(mctx, fctx, exp, innerLocals, false);
-                    if (!curBlockHasTerm(fctx)) emitScopeRelease(fctx, alloc) else ();
+                    if (!curBlockHasTerm(fctx)) emitScopeRelease(fctx, loadOwnedBuffer(fctx, cell)) else ();
                     result
                 },
-                _ -> genExpr(mctx, fctx, exp, innerLocals, inTail),
+                None -> match scoped {
+                    Some(alloc) if (!owned && match alloc.lbReleaseCond { Some(_) -> true, None -> false }) -> {
+                        let result = genExpr(mctx, fctx, exp, innerLocals, false);
+                        if (!curBlockHasTerm(fctx)) emitScopeRelease(fctx, alloc) else ();
+                        result
+                    },
+                    _ -> genExpr(mctx, fctx, exp, innerLocals, inTail),
+                },
             }
         },
 
@@ -5579,7 +5744,7 @@ def genExpr(
 
         TmMakeCls(vd, cls, exp) -> {
             let clsSlotPtr = emitEntryAlloca(fctx, "ptr");
-            let clsSlot = MkVarSlot { vsPtr: clsSlotPtr, vsLlvmTy: "ptr", vsGeishaTy: schemeBody(vd.vscm) };
+            let clsSlot = MkVarSlot { vsPtr: clsSlotPtr, vsLlvmTy: "ptr", vsGeishaTy: schemeBody(vd.vscm), vsOwnedFlag: None };
             let extLocals = Cons((vd.vname, clsSlot), locals);
 
             match cls.clsFvs {
@@ -6122,7 +6287,7 @@ def emitTopLevelFunction(out: StringBuf, mctx: ModEmitCtx, fd: FunDef): Void = {
                 let slotPtr = emitEntryAlloca(fctx, pLlvmTy);
                 dbgEmitLocalVar(mctx, fctx, vd.vname, pGeishaTy, slotPtr, fd.fnSpan, i + 1);
                 emitStore(fctx, pLlvmTy, argReg, slotPtr);
-                let slot = MkVarSlot { vsPtr: slotPtr, vsLlvmTy: pLlvmTy, vsGeishaTy: pGeishaTy };
+                let slot = MkVarSlot { vsPtr: slotPtr, vsLlvmTy: pLlvmTy, vsGeishaTy: pGeishaTy, vsOwnedFlag: None };
                 cellSet(localsRev, Cons((vd.vname, slot), cellGet(localsRev)));
                 cellSet(pIdx, i + 1);
                 cellSet(cp, r)
@@ -6163,7 +6328,7 @@ def emitTopLevelFunction(out: StringBuf, mctx: ModEmitCtx, fd: FunDef): Void = {
                         let fvVal = emitLoad(fctx, elemTy, fPtr);
                         dbgEmitLocalVar(mctx, fctx, vd.vname, vdTy, slotPtr, fd.fnSpan, 0);
                         emitStore(fctx, elemTy, fvVal, slotPtr);
-                        let slot = MkVarSlot { vsPtr: slotPtr, vsLlvmTy: elemTy, vsGeishaTy: vdTy };
+                        let slot = MkVarSlot { vsPtr: slotPtr, vsLlvmTy: elemTy, vsGeishaTy: vdTy, vsOwnedFlag: None };
                         cellSet(localsRev, Cons((vd.vname, slot), cellGet(localsRev)));
                         cellSet(idx, i + 1);
                         cellSet(cf1, r1)
@@ -6176,6 +6341,7 @@ def emitTopLevelFunction(out: StringBuf, mctx: ModEmitCtx, fd: FunDef): Void = {
 
     let allowTail = !mctx.mcDebug && !fnHasStackAlloc(mctx.mcEscape, fd.fnName);
     if (termHasCall(fd.fnBody)) emitGcSafepointPoll(mctx, fctx) else ();
+    installContainerPlan(mctx, fctx, fd.fnName);
     let bodyVal = genExpr(mctx, fctx, fd.fnBody, listRev(cellGet(localsRev)), allowTail);
     if (!curBlockHasTerm(fctx)) {
         if (retLlvm == "void") emitTermLine(fctx, "ret void")
@@ -6275,6 +6441,7 @@ def emitEntryGlobals(mctx: ModEmitCtx, fctx: FnEmitCtx, globals: List GlobalValD
 }
 
 def emitMainBody(mctx: ModEmitCtx, fctx: FnEmitCtx, mainFd: FunDef): Void = {
+    installContainerPlan(mctx, fctx, mainFd.fnName);
     cellSet(fctx.fcScopePlans, strMapGet(mctx.mcEscape.escFnScopedAllocs, mainFd.fnName));
     let _ = genExpr(mctx, fctx, mainFd.fnBody, Nil, false);
     ()
@@ -6850,6 +7017,7 @@ pub def emitProgramLlvmIrForTargetDebug(
                     vsPtr: gSym,
                     vsLlvmTy: valLlvm,
                     vsGeishaTy: g.gvTy,
+                    vsOwnedFlag: None,
                 });
                 cellSet(cg, r)
             },
@@ -7592,6 +7760,7 @@ pub def emitProgramLlvmIrCgusForTargetDebug(
                             vsPtr: gSym,
                             vsLlvmTy: valLlvm,
                             vsGeishaTy: g.gvTy,
+                            vsOwnedFlag: None,
                         });
                         cellSet(cg, r)
                     },

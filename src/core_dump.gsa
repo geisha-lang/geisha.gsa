@@ -1,3 +1,4 @@
+use unique_container.isOwnershipBufferPrimitive
 // Core Geisha S-Expression Exporter (`--dump-core`)
 //
 // Serializes a monomorphized `CoreProgram` into `.gscore` S-expression format
@@ -7,7 +8,7 @@
 use std.option.{Option, Some, None}
 use std.result.{Result, Ok, Err}
 use std.list.{listRev, listLen, listAppend}
-use std.buf.{StringBuf, bufNew, bufPushStr, bufPushByte, bufToString}
+use std.buf.{StringBuf, bufNew, bufPushStr, bufPushByte, bufToString, bufLen}
 use std.map.{StrMap, strMapNew, strMapGet, strMapInsert, strMapContains}
 use std.str.{intToStr, i64ToStr, strStartsWith}
 use ast.{
@@ -30,7 +31,7 @@ use core.{
     TmLit, TmVar, TmGlobalVar, TmTuple, TmBlock, TmMakeCls, TmApplyCls, TmApplyDir,
     TmBin, TmUn, TmLet, TmIf, TmWhile, TmMatch, TmMakeData, TmGetTag,
     FunDef, GlobalValDef, EscapeInfo, CoreProgram, extractTypeArgs,
-    ScalarArray, RawBytes, CopiedString, ScopeStack, ScopeScratch, ScopeFree, scopedAllocPlan, scopeSlotLimit, isScopePrimitive
+    ScalarArray, RawBytes, CopiedString, ScopeStack, ScopeScratch, ScopeFree, scopedAllocPlan, scopeSlotLimit, isScopePrimitive, ContainerGroup, ContainerCell
 }
 use codegen.{initCodegenLayoutContext, computeCodegenVariantGcMaskSExpr, parseSimdType}
 
@@ -2017,7 +2018,7 @@ def getOrRegisterCoreExtern(
     match strMapGet(ctx.dcExternMap, sigKey) {
         Some(existing) -> existing,
         None -> {
-            let stem = if (isScopePrimitive(rawName) && !strMapContains(ctx.dcProg.coreExterns, rawName))
+            let stem = if ((isScopePrimitive(rawName) || isOwnershipBufferPrimitive(rawName)) && !strMapContains(ctx.dcProg.coreExterns, rawName))
                 "$gs$scope$" + rawName else rawName;
             let chosen =
                 if (!strMapContains(ctx.dcUsedFnNames, stem)) stem
@@ -3461,6 +3462,63 @@ def computeFnGlobals(prog: CoreProgram, activeFnNames: List String): StrMap (Lis
     }
 }
 
+def emitOwnershipNames(out: StringBuf, names: List String): Void = match names {
+    Nil -> (),
+    Cons(name, rest) -> {
+        bufPushByte(out, 32);
+        pushQuotedStr(out, name);
+        emitOwnershipNames(out, rest)
+    },
+}
+
+def emitOwnershipCells(out: StringBuf, cells: List ContainerCell): Void = match cells {
+    Nil -> (),
+    Cons(field, rest) -> {
+        bufPushStr(out, if (field.ccOwnedBuffer) " (owned " else " (cell ");
+        pushQuotedStr(out, field.ccName);
+        bufPushByte(out, 41);
+        emitOwnershipCells(out, rest)
+    },
+}
+
+def emitOwnershipGroups(out: StringBuf, groups: List ContainerGroup): Void = match groups {
+    Nil -> (),
+    Cons(group, rest) -> {
+        bufPushStr(out, " (group ");
+        pushQuotedStr(out, group.cgOwner);
+        emitOwnershipCells(out, group.cgCells);
+        bufPushByte(out, 41);
+        emitOwnershipGroups(out, rest)
+    },
+}
+
+def emitOwnershipCertificate(prog: CoreProgram, out: StringBuf, name: String): Void =
+    match strMapGet(prog.coreEscape.escContainerPlans, name) {
+        Some(plan) -> {
+            bufPushStr(out, "    (container ");
+            pushQuotedStr(out, name);
+            bufPushStr(out, " (params");
+            match plan.cpBorrowParam {
+                Some(index) -> bufPushStr(out, " " + intToStr(index)),
+                None -> (),
+            };
+            match plan.cpBufferField {
+                Some(index) -> bufPushStr(out, " " + intToStr(index)),
+                None -> (),
+            };
+            bufPushStr(out, ") (groups");
+            emitOwnershipGroups(out, plan.cpGroups);
+            bufPushStr(out, ") (slots");
+            emitOwnershipNames(out, plan.cpStackNames);
+            bufPushStr(out, ") (buffers");
+            emitOwnershipNames(out, plan.cpOwnedNames);
+            bufPushStr(out, ") (moves");
+            emitOwnershipNames(out, plan.cpMoveNames);
+            bufPushStr(out, "))\n")
+        },
+        None -> (),
+    }
+
 def emitMainBodyWithGlobals(ctx: DumpCtx, b: StringBuf, gs: List GlobalValDef, body: TaggedTerm): Void = match gs {
     Nil -> emitCoreTerm(ctx, b, body),
     Cons(g, rest) -> {
@@ -3559,6 +3617,7 @@ def dumpCoreProgramSExprWithRootsOpt(prog: CoreProgram, extraRootsOpt: Option (L
 
     let funsBuf = bufNew();
     let stackBuf = bufNew();
+    let containerBuf = bufNew();
     let cf = cellNew(activeFnNames);
     while (match cellGet(cf) { Nil -> false, _ -> true }) {
         match cellGet(cf) {
@@ -3609,6 +3668,7 @@ def dumpCoreProgramSExprWithRootsOpt(prog: CoreProgram, extraRootsOpt: Option (L
                                     emitCoreTerm(ctx, funsBuf, fd.fnBody)
                                 };
                                 bufPushStr(funsBuf, ")\n");
+                                emitOwnershipCertificate(prog, containerBuf, fd.fnName);
                                 let svars = collectRawStackCellVarsForFn(prog, fd);
                                 match svars {
                                     Nil -> (),
@@ -3801,6 +3861,10 @@ def dumpCoreProgramSExprWithRootsOpt(prog: CoreProgram, extraRootsOpt: Option (L
             bufPushStr(out, bufToString(funsBuf));
             bufPushStr(out, "  )\n  (stack-allocs\n");
             bufPushStr(out, bufToString(stackBuf));
+            if (bufLen(containerBuf) > 0) {
+                bufPushStr(out, "  )\n  (container-plans\n");
+                bufPushStr(out, bufToString(containerBuf))
+            } else ();
             bufPushStr(out, "  )\n  (gc-masks\n");
             bufPushStr(out, bufToString(gcMasksBuf));
             bufPushStr(out, "  )\n)\n");

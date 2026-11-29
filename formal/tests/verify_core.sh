@@ -321,6 +321,53 @@ grep -Eq '\(scope-let array \(stack 56\) "__gs_scope\$[0-9]+\$(\$co\$[0-9]+\$)?g
 "$CHECKER_BIN" "$TMP_DIR/scoped_guard.gscore"
 echo "PASS [guarded_match_scoped_continuation]"
 
+# Container certificates cover the live native plan and its original aliases.
+"$GEISHA_BIN" --dump-core "$TMP_DIR/containers.gscore" -o "$TMP_DIR/containers" tests/owned_container.gsa
+test "$(GEISHA_GC_HEAP_WORDS=4096 "$TMP_DIR/containers")" = OWNED_CONTAINER_OK
+"$CHECKER_BIN" "$TMP_DIR/containers.gscore"
+"$GEISHA_BIN" --dump-core "$TMP_DIR/container_aliases.gscore" -o "$TMP_DIR/container_aliases" tests/public_container_alias.gsa
+test "$(GEISHA_GC_HEAP_WORDS=4096 "$TMP_DIR/container_aliases")" = PUBLIC_ALIAS_OK
+"$CHECKER_BIN" "$TMP_DIR/container_aliases.gscore"
+python3 - "$TMP_DIR" <<'PYTHON'
+from pathlib import Path
+import re
+import sys
+
+root = Path(sys.argv[1])
+core = (root / "containers.gscore").read_text()
+assert '(group "p" (owned "contents") (cell "size"))' in core
+assert '(container "$gs$owned$0$0$addPocket" (params 0 0)' in core
+assert '(container "$gs$borrow$0$std.map.intMapInsert_String" (params 0)' in core
+bad_mode, count = re.subn(r'(\(group "map" )\(cell ', r'\1(owned ', core, count=1)
+assert count == 1
+(root / "bad_container_scanned.gscore").write_text(bad_mode)
+old_use = '(cell-set (var "contents") (var "grown"))'
+stale = '(block ' + old_use + ' (apply-dir "$gs$scope$arrayLen$1" (var "old")) (lit-unit))'
+lines = core.splitlines()
+for i, line in enumerate(lines):
+    if '(fun "$gs$owned$0$0$addPocket"' in line:
+        assert old_use in line
+        lines[i] = line.replace(old_use, stale, 1)
+        break
+else:
+    raise AssertionError("expected a real owned resize")
+(root / "bad_container_dangling.gscore").write_text("\n".join(lines) + "\n")
+removed, count = re.subn(r'^    \(container "\$gs\$owned\$0\$0\$addPocket".*\n', '', core, count=1, flags=re.M)
+assert count == 1
+(root / "bad_container_missing.gscore").write_text(removed)
+PYTHON
+for case in scanned dangling missing; do
+    if "$CHECKER_BIN" "$TMP_DIR/bad_container_$case.gscore" > "$TMP_DIR/bad_container_$case.log" 2>&1; then
+        echo "FAIL [container_$case]: forged container certificate accepted" >&2
+        exit 1
+    fi
+    grep -Eq 'invalid container ownership|missing container borrower certificate' "$TMP_DIR/bad_container_$case.log"
+    echo "PASS [tampered_container_${case}_rejected]"
+done
+"$GEISHA_BIN" verify --src-root . --fn groupWidth --fn scalarBufferPosition \
+    --fn byteCopyPosition --fn currentBufferEpoch src/unique_container.gsa
+"$GEISHA_BIN" verify --src-root . --fn containerCellPrefixBytes src/codegen.gsa
+
 # 8. Conformance: INT_MIN / -1 wraps cleanly (no LLVM UB) and div-by-zero traps cleanly
 cat > "$TMP_DIR/div_ov.gsa" << 'EOF'
 use std.str.intToStr
