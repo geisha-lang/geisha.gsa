@@ -311,7 +311,8 @@ def main() -> int:
             "position": {"line": 29, "character": 16},
         })
         std_labels = {it["label"] for it in comp_std["result"]["items"]}
-        assert {"str", "json", "list", "vec", "map", "option", "result"}.issubset(std_labels)
+        assert {"str", "codec", "list", "vec", "map", "option", "result"}.issubset(std_labels)
+        assert "json" not in std_labels and "toml" not in std_labels
 
         comp_sys = client.request("textDocument/completion", {
             "textDocument": {"uri": main_uri},

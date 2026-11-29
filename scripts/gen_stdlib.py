@@ -29,8 +29,6 @@ MODULES = [
     ("std.math", "std/math.gsa"),
     ("std.generic", "std/generic.gsa"),
     ("std.codec", "std/codec.gsa"),
-    ("std.json", "std/json.gsa"),
-    ("std.toml", "std/toml.gsa"),
     ("std.sha256", "std/sha256.gsa"),
     ("std.bench", "std/bench.gsa"),
     ("sys.io", "sys/io.gsa"),

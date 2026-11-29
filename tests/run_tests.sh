@@ -47,23 +47,48 @@ if [ "$IS_WIN" = "1" ] && command -v cygpath >/dev/null 2>&1; then
 fi
 trap 'rm -rf "$TMP_DIR"' EXIT
 
-# Materialize compiler's locked `parsec` source dir for whitebox compiler-`src/` tests
+# Materialize compiler's locked `parsec`, `json`, and `toml` source dirs for whitebox compiler-`src/` & pkg tests
 "$GEISHA_BIN" fetch >/dev/null
-PARSEC_LOCK_HASH12="$(grep '^sha256 = ' geisha.lock | head -n 1 | cut -d'"' -f2 | cut -c1-12)"
-PARSEC_PKG_SRC=""
-for cand in "${GEISHA_HOME:-$HOME/.geisha}"/cache/p/parsec-*"$PARSEC_LOCK_HASH12"/src; do
-    if [ -d "$cand" ]; then
-        PARSEC_PKG_SRC="$cand"
+resolve_locked_pkg_src() {
+    pkg_name="$1"
+    hash12="$("$PYTHON" - geisha.lock "$pkg_name" << 'PY'
+import sys
+path, target = sys.argv[1], sys.argv[2]
+cur_name = None
+for line in open(path, encoding="utf-8"):
+    s = line.strip()
+    if s == "[[pkg]]":
+        cur_name = None
+    elif s.startswith("name = "):
+        cur_name = s.split('"', 2)[1]
+    elif s.startswith("sha256 = ") and cur_name == target:
+        print(s.split('"', 2)[1][:12])
         break
+PY
+)"
+    if [ -z "$hash12" ]; then
+        echo "FAIL [${pkg_name}_lock_resolve]: could not locate $pkg_name sha256 in geisha.lock" >&2
+        exit 1
     fi
-done
-if [ -z "$PARSEC_PKG_SRC" ]; then
-    echo "FAIL [parsec_pkg_src_resolve]: could not locate cached parsec-$PARSEC_LOCK_HASH12/src" >&2
-    exit 1
-fi
-if [ "$IS_WIN" = "1" ] && command -v cygpath >/dev/null 2>&1; then
-    PARSEC_PKG_SRC="$(cygpath -m "$PARSEC_PKG_SRC")"
-fi
+    found_src=""
+    for cand in "${GEISHA_HOME:-$HOME/.geisha}"/cache/p/"${pkg_name}"-*"$hash12"/src; do
+        if [ -d "$cand" ]; then
+            found_src="$cand"
+            break
+        fi
+    done
+    if [ -z "$found_src" ]; then
+        echo "FAIL [${pkg_name}_pkg_src_resolve]: could not locate cached ${pkg_name}-*$hash12/src" >&2
+        exit 1
+    fi
+    if [ "$IS_WIN" = "1" ] && command -v cygpath >/dev/null 2>&1; then
+        found_src="$(cygpath -m "$found_src")"
+    fi
+    printf '%s' "$found_src"
+}
+PARSEC_PKG_SRC="$(resolve_locked_pkg_src parsec)"
+JSON_PKG_SRC="$(resolve_locked_pkg_src json)"
+TOML_PKG_SRC="$(resolve_locked_pkg_src toml)"
 
 PASS=0
 
@@ -250,17 +275,17 @@ fi
 echo "PASS [non_exhaustive_rejected]: rejected non-exhaustive match"
 PASS=$((PASS + 1))
 
-# 7. `std.codec` + `std.json`: First-class Decoder Pipelines, `Encode` + `:=`, Tagged ADTs & Path Errors
-cat > "$TMP_DIR/t7_codec_json.gsa" << 'EOF'
+# 7. `std.codec`: First-class Decoder Pipelines, `Encode` + `:=`, Tagged ADTs & Path Errors
+cat > "$TMP_DIR/t7_codec.gsa" << 'EOF'
 use std.option.{Option, Some, None}
 use std.result.{Result, Ok, Err}
 use std.str.intToStr
 use std.codec.{
-    Value, DecodeErr, Decoder, Encode, encode, formatErr,
+    Value, VNull, VBool, VInt, VStr, VArr, VObj,
+    DecodeErr, Decoder, Encode, encode, run, formatErr,
     object, (:=), (|>),
     succeed, map, int, str, list, at, req, opt, withDefault, tagged
 }
-use std.json.{toJson, decodeString}
 
 data Player {
     Player { id: String, name: String, hp: Int, title: Option String },
@@ -297,28 +322,30 @@ def decodeAction(): Decoder Action =
 
 def main() = {
     let p = Player { id: "p1", name: "Linghu", hp: 85, title: Some("Swordsman") };
-    let raw = toJson(p);
-    let rt = match decodeString(decodePlayer(), raw) {
+    let val = encode(p);
+    let rt = match run(decodePlayer(), val) {
         Ok(p2) -> p2.id + ":" + p2.name + ":" + intToStr(p2.hp) + ":" + match p2.title { Some(t) -> t, None -> "-" },
         Err(e) -> "ERR:" + formatErr(e),
     };
 
-    // Missing optional + default hp + Unicode escape \u0041 ('A')
-    let defRaw = "{\"id\":\"p2\",\"name\":\"\\u0041li\"}";
-    let defRes = match decodeString(decodePlayer(), defRaw) {
+    // Missing optional + default hp
+    let defVal = object(["id" := "p2", "name" := "Ali"]);
+    let defRes = match run(decodePlayer(), defVal) {
         Ok(p2) -> p2.name + ":" + intToStr(p2.hp),
         Err(e) -> "ERR:" + formatErr(e),
     };
 
     // Tagged ADT sum type
-    let actRes = match decodeString(decodeAction(), "{\"type\":\"move\",\"dir\":\"north\"}") {
+    let actVal = object(["type" := "move", "dir" := "north"]);
+    let actRes = match run(decodeAction(), actVal) {
         Ok(Move(d)) -> "move:" + d,
         Ok(Rest) -> "rest",
         Err(e) -> "ERR:" + formatErr(e),
     };
 
     // Nested JSONPath error reporting
-    let badRes = match decodeString(at("items", list(int)), "{\"items\":[1,\"oops\",3]}") {
+    let badVal = object(["items" := VArr([VInt(intToI64(1)), VStr("oops"), VInt(intToI64(3))])]);
+    let badRes = match run(at("items", list(int)), badVal) {
         Ok(_) -> "unexpected-ok",
         Err(e) -> e.path,
     };
@@ -326,8 +353,8 @@ def main() = {
     printLn(rt + "|" + defRes + "|" + actRes + "|" + badRes)
 }
 EOF
-"$GEISHA_BIN" -o "$TMP_DIR/t7_codec_json" "$TMP_DIR/t7_codec_json.gsa"
-assert_eq "codec_json_pipeline_and_errors" "p1:Linghu:85:Swordsman|Ali:100|move:north|$.items[1]" "$("$TMP_DIR/t7_codec_json")"
+"$GEISHA_BIN" -o "$TMP_DIR/t7_codec" "$TMP_DIR/t7_codec.gsa"
+assert_eq "codec_pipeline_and_errors" "p1:Linghu:85:Swordsman|Ali:100|move:north|$.items[1]" "$("$TMP_DIR/t7_codec")"
 
 # 8. `sys.fs` (`mkdirAll`/`isDir`/`readDir`), `sys.time`, and `std.rand`
 cat > "$TMP_DIR/t8_sys_rand.gsa" << 'EOF'
@@ -371,12 +398,10 @@ sed "s|TMP_FS_DIR_PLACEHOLDER|$TMP_DIR/fs_test|g" "$TMP_DIR/t8_sys_rand.gsa" > "
 "$GEISHA_BIN" -o "$TMP_DIR/t8_sys_rand" "$TMP_DIR/t8_sys_rand_run.gsa"
 assert_eq "sys_fs_time_and_std_rand" "1111" "$("$TMP_DIR/t8_sys_rand")"
 
-# 9. `sys.net`: Concurrent Loopback TCP + JSON Echo
+# 9. `sys.net`: Concurrent Loopback TCP Echo
 cat > "$TMP_DIR/t9_tcp_loopback.gsa" << 'EOF'
 use std.result.{Ok, Err}
 use std.task.{spawn, await}
-use std.codec.{object, (:=), at, str}
-use std.json.{toJson, decodeString}
 use sys.net.{tcpListen, tcpLocalPort, tcpAccept, tcpConnect, tcpRead, tcpWrite, tcpClose, tcpCloseListener}
 
 def main() = {
@@ -391,13 +416,9 @@ def main() = {
             Err(e) -> "ACCEPT_ERR:" + e,
             Ok(stream) -> {
                 let out = match tcpRead(stream, 4096) {
-                    Ok(msg) -> match decodeString(at("msg", str), msg) {
-                        Ok(word) -> {
-                            let reply = toJson(object(["echo" := word + "!"]));
-                            let _ = tcpWrite(stream, reply);
-                            "srv-ok"
-                        },
-                        Err(_) -> "decode-err",
+                    Ok(msg) -> {
+                        let _ = tcpWrite(stream, msg + "!");
+                        "srv-ok"
                     },
                     Err(_) -> "recv-err",
                 };
@@ -412,13 +433,9 @@ def main() = {
     let cliRes = match tcpConnect("127.0.0.1", port) {
         Err(e) -> "CLI_CONN_ERR:" + e,
         Ok(conn) -> {
-            let payload = toJson(object(["msg" := "tingfeng"]));
-            let _ = tcpWrite(conn, payload);
+            let _ = tcpWrite(conn, "tingfeng");
             let got = match tcpRead(conn, 4096) {
-                Ok(reply) -> match decodeString(at("echo", str), reply) {
-                    Ok(v) -> v,
-                    Err(_) -> "cli-decode-err",
-                },
+                Ok(reply) -> reply,
                 Err(_) -> "cli-recv-err",
             };
             tcpClose(conn);
@@ -436,7 +453,7 @@ def l_fail(): sys.net.TcpListener = {
 }
 EOF
 "$GEISHA_BIN" -o "$TMP_DIR/t9_tcp_loopback" "$TMP_DIR/t9_tcp_loopback.gsa"
-assert_eq "sys_net_tcp_json_loopback" "srv-ok|tingfeng!" "$("$TMP_DIR/t9_tcp_loopback")"
+assert_eq "sys_net_tcp_loopback" "srv-ok|tingfeng!" "$("$TMP_DIR/t9_tcp_loopback")"
 
 # 10. Superclasses (`Functor -> Applicative -> Monad`), Multi-Param Concepts & FunDeps (`MonadState s m | m -> s`), and HKT Kinds
 cat > "$TMP_DIR/t10_mtl.gsa" << 'EOF'
@@ -585,7 +602,7 @@ if [ -f "./build/wasm_rt.o" ] && command -v node >/dev/null 2>&1; then
 cat > "$TMP_DIR/t12_wasm.gsa" << 'EOF'
 use std.result.{Ok, Err}
 use std.codec.{Encode, Decoder, object, (:=), (|>), succeed, req, withDefault, int, str}
-use std.json.{toJson, decodeString}
+use json.{toJson, decodeString}
 
 extern "host_notify" def hostNotify(msg: String): Void
 
@@ -653,7 +670,7 @@ def scoped_capture_probe(base: Int, scale: Int): Int = {
 
 def main(): Void = cellSet(counter, 10)
 EOF
-"$GEISHA_BIN" --target wasm32 --runtime ./build/wasm_rt.o -o "$TMP_DIR/t12_wasm.wasm" "$TMP_DIR/t12_wasm.gsa"
+"$GEISHA_BIN" --target wasm32 --pkg "json=$JSON_PKG_SRC" --pkg "parsec=$PARSEC_PKG_SRC" --dep "json:parsec=parsec" --runtime ./build/wasm_rt.o -o "$TMP_DIR/t12_wasm.wasm" "$TMP_DIR/t12_wasm.gsa"
 WASM_OUT="$(node -e '
 const fs = require("fs");
 const bytes = fs.readFileSync(process.argv[1]);
@@ -1042,24 +1059,9 @@ EOF
 "$GEISHA_BIN" --lib-path "$TMP_DIR/extlib" --src-root "$TMP_DIR/extapp" -o "$TMP_DIR/t15_proj_lib" "$TMP_DIR/extapp/src/mod.gsa"
 assert_eq "lib_path_project_mode" "(100,220)" "$("$TMP_DIR/t15_proj_lib")"
 
-# 16. Standard library `std.sha256` (NIST FIPS 180-4 vectors) & `std.toml` v1.0 + `std.codec` roundtrip
-cat > "$TMP_DIR/t16_toml_sha.gsa" << 'EOF'
-use std.result.{Ok, Err}
+# 16. Standard library `std.sha256` (NIST FIPS 180-4 vectors) & external `toml` v1.0 + `std.codec` roundtrip
+cat > "$TMP_DIR/t16_sha256.gsa" << 'EOF'
 use std.sha256.{sha256New, sha256Update, sha256FinishHex, sha256Hex}
-use std.toml.{parse, stringify, decodeString}
-use std.codec.{succeed, (|>), req, at, str, int, bool, list, map, formatErr}
-use std.str.intToStr
-
-data ManifestSample {
-    MkManifestSample {
-        msName: String,
-        msPort: Int,
-        msDepUrl: String,
-        msOwnsMain: Bool,
-        msExports: List String,
-        msLockSha: String,
-    },
-}
 
 def main(): Void = {
     let hEmpty = sha256Hex("");
@@ -1075,7 +1077,30 @@ def main(): Void = {
         && hAbc == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         && hMulti == "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
         && hStream == hMulti;
+    printLn(if (shaOk) "sha-ok" else "sha-bad")
+}
+EOF
+"$GEISHA_BIN" -o "$TMP_DIR/t16_sha256" "$TMP_DIR/t16_sha256.gsa"
+assert_eq "stdlib_sha256_vectors" "sha-ok" "$("$TMP_DIR/t16_sha256")"
 
+cat > "$TMP_DIR/t16_toml_codec.gsa" << 'EOF'
+use std.result.{Ok, Err}
+use toml.{parse, stringify, decodeString}
+use std.codec.{succeed, (|>), req, at, str, int, bool, list, map, formatErr}
+use std.str.intToStr
+
+data ManifestSample {
+    MkManifestSample {
+        msName: String,
+        msPort: Int,
+        msDepUrl: String,
+        msOwnsMain: Bool,
+        msExports: List String,
+        msLockSha: String,
+    },
+}
+
+def main(): Void = {
     let doc = "# Sample TOML v1.0\nname = \"crema\"\nport = 0x1f_90\n\n[deps]\n\"github.com/geisha-lang/codec\" = { git = 'github.com/geisha-lang/codec', version = \"0.2.0\" }\n\n[target.native]\nowns_main = true\nexports = [\n  \"crema_init\", # inline comment\n  \"crema_step\",\n]\n\n[[pkg]]\nname = \"codec\"\nsha256 = \"9f86d081\"\n";
 
     let dec = succeed((nm) -> (pt) -> (du) -> (om) -> (ex) -> (ls) -> MkManifestSample {
@@ -1095,8 +1120,7 @@ def main(): Void = {
             match decodeString(dec, rt) {
                 Err(de) -> printLn("decode-err:" + formatErr(de)),
                 Ok(ms) -> printLn(
-                    (if (shaOk) "sha-ok" else "sha-bad")
-                    + "|" + ms.msName
+                    ms.msName
                     + "|" + intToStr(ms.msPort)
                     + "|" + ms.msDepUrl
                     + "|" + ms.msLockSha
@@ -1106,8 +1130,8 @@ def main(): Void = {
     }
 }
 EOF
-"$GEISHA_BIN" -o "$TMP_DIR/t16_toml_sha" "$TMP_DIR/t16_toml_sha.gsa"
-assert_eq "stdlib_sha256_and_toml_roundtrip" "sha-ok|crema|8080|github.com/geisha-lang/codec|9f86d081" "$("$TMP_DIR/t16_toml_sha")"
+"$GEISHA_BIN" --pkg "toml=$TOML_PKG_SRC" --pkg "parsec=$PARSEC_PKG_SRC" --dep "toml:parsec=parsec" -o "$TMP_DIR/t16_toml_codec" "$TMP_DIR/t16_toml_codec.gsa"
+assert_eq "pkg_toml_codec_roundtrip" "crema|8080|github.com/geisha-lang/codec|9f86d081" "$("$TMP_DIR/t16_toml_codec")"
 
 # 17. `mod`-free demand-driven module loader + sibling umbrella (`stage.gsa` + `stage/ik.gsa`) + module aliasing + dead-file skip
 mkdir -p "$TMP_DIR/modfree/src/stage"
@@ -2623,13 +2647,11 @@ EOF
     fi
 fi
 
-# 36. Radix/Separator Literals (`0x`/`0o`/`0b`/`_`), `sys.fs` Atomic Writes, `sys.proc` Subprocesses, `std.toml.patch`, & `geisha.local.toml` Target Overrides
+# 36. Radix/Separator Literals (`0x`/`0o`/`0b`/`_`), `sys.fs` Atomic Writes, `sys.proc` Subprocesses, `toml.patch`, & `geisha.local.toml` Target Overrides
 cat > "$TMP_DIR/t36_sys_and_toml.gsa" << 'EOF'
 use std.option.{Option, Some, None}
 use std.result.{Result, Ok, Err}
 use std.str.{intToStr, strStartsWith}
-use std.codec.{Value, VBool, VInt, VFloat, VStr, VArr, VObj}
-use std.toml.{parse as tomlParse, patch as tomlPatch}
 use sys.fs.{
     readFile, writeFileAtomic, writeFileAtomicMode, renameFile, chmod, fileMtimeMs
 }
@@ -2749,7 +2771,35 @@ def main(): Result Void String = {
     let sigSt = childWait(sigChild)?;
     let sigOk = sigSt == Signaled(15);
 
-    // 4. `std.toml.patch`: comment-preserving in-place edit (Talus-style config)
+    printLn(
+        intToStr(hi16) + "|"
+        + intToStr(octPerm) + "|"
+        + intToStr(binBits) + "|"
+        + intToStr(decSep) + "|"
+        + (if (minI32 == -2147483647 - 1) "minOk" else "minBad") + "|"
+        + intToStr(floatToInt(fltSep * 4.0)) + "|"
+        + patRes + "|"
+        + (if (secretText == "token = 2\n" && movedText == "token = 2\n" && mtime > intToI64(0)) "fsOk" else "fsBad") + "|"
+        + (if (dualOk) "dualOk" else "dualBad") + "|"
+        + (if (hasSubstr(outClean.stdout, "pure:")) "envOk" else "envBad") + "|"
+        + pipeOut + ":" + (if (catSt == Exited(0)) "0" else "1") + "|"
+        + (if (timeoutOk && sigOk) "sigToOk" else "sigToBad")
+    );
+    Ok(())
+}
+EOF
+mkdir -p "$TMP_DIR/t36_work"
+"$GEISHA_BIN" -o "$TMP_DIR/t36_sys_and_toml" "$TMP_DIR/t36_sys_and_toml.gsa"
+T36_OUT="$("$TMP_DIR/t36_sys_and_toml" "$TMP_DIR/t36_work")"
+assert_eq "literals_sysfs_sysproc" "57005|384|165|1000000|minOk|4001|priv:exec:neg128|fsOk|dualOk|envOk|hello-geisha-pipe:0|sigToOk" "$T36_OUT"
+
+cat > "$TMP_DIR/t36_toml_patch.gsa" << 'EOF'
+use std.result.{Result, Ok, Err}
+use std.str.strContains
+use std.codec.{Value, VBool, VInt, VFloat, VStr, VArr, VObj}
+use toml.{parse as tomlParse, patch as tomlPatch}
+
+def main(): Result Void String = {
     let origToml =
         "# User custom header comment\n"
         + "modifiers = [\"option\"]\n\n"
@@ -2792,38 +2842,19 @@ def main(): Result Void String = {
     let patchedToml = tomlPatch(origToml, targetVal)?;
     let reparsed = tomlParse(patchedToml)?;
     let commentsKept =
-        hasSubstr(patchedToml, "# User custom header comment")
-        && hasSubstr(patchedToml, "# Keep golden ratio")
-        && hasSubstr(patchedToml, "master_ratio = 0.55 # inline note")
-        && hasSubstr(patchedToml, "# Core UI")
-        && hasSubstr(patchedToml, "# WeChat viewer rule")
-        && !hasSubstr(patchedToml, "obsolete_key");
-    // Re-patching an unchanged value should return the exact string untouched
+        strContains(patchedToml, "# User custom header comment")
+        && strContains(patchedToml, "# Keep golden ratio")
+        && strContains(patchedToml, "master_ratio = 0.55 # inline note")
+        && strContains(patchedToml, "# Core UI")
+        && strContains(patchedToml, "# WeChat viewer rule")
+        && !strContains(patchedToml, "obsolete_key");
     let idempToml = tomlPatch(patchedToml, reparsed)?;
-    let patchOk = commentsKept && (idempToml == patchedToml);
-
-    printLn(
-        intToStr(hi16) + "|"
-        + intToStr(octPerm) + "|"
-        + intToStr(binBits) + "|"
-        + intToStr(decSep) + "|"
-        + (if (minI32 == -2147483647 - 1) "minOk" else "minBad") + "|"
-        + intToStr(floatToInt(fltSep * 4.0)) + "|"
-        + patRes + "|"
-        + (if (secretText == "token = 2\n" && movedText == "token = 2\n" && mtime > intToI64(0)) "fsOk" else "fsBad") + "|"
-        + (if (dualOk) "dualOk" else "dualBad") + "|"
-        + (if (hasSubstr(outClean.stdout, "pure:")) "envOk" else "envBad") + "|"
-        + pipeOut + ":" + (if (catSt == Exited(0)) "0" else "1") + "|"
-        + (if (timeoutOk && sigOk) "sigToOk" else "sigToBad") + "|"
-        + (if (patchOk) "tomlPatchOk" else "tomlPatchBad")
-    );
+    printLn(if (commentsKept && (idempToml == patchedToml)) "tomlPatchOk" else "tomlPatchBad");
     Ok(())
 }
 EOF
-mkdir -p "$TMP_DIR/t36_work"
-"$GEISHA_BIN" -o "$TMP_DIR/t36_sys_and_toml" "$TMP_DIR/t36_sys_and_toml.gsa"
-T36_OUT="$("$TMP_DIR/t36_sys_and_toml" "$TMP_DIR/t36_work")"
-assert_eq "literals_sysfs_sysproc_tomlpatch" "57005|384|165|1000000|minOk|4001|priv:exec:neg128|fsOk|dualOk|envOk|hello-geisha-pipe:0|sigToOk|tomlPatchOk" "$T36_OUT"
+"$GEISHA_BIN" --pkg "toml=$TOML_PKG_SRC" --pkg "parsec=$PARSEC_PKG_SRC" --dep "toml:parsec=parsec" -o "$TMP_DIR/t36_toml_patch" "$TMP_DIR/t36_toml_patch.gsa"
+assert_eq "pkg_toml_patch" "tomlPatchOk" "$("$TMP_DIR/t36_toml_patch")"
 
 # Verify exact POSIX file modes on disk (0o600 preserved across writeFileAtomic + rename, and 0o755 via chmod)
 if [ "$IS_WIN" = "0" ]; then
@@ -2900,7 +2931,7 @@ if ! grep -q "# Top project comment preserved" "$LOCAL_OVR_PROJ/geisha.toml" || 
     echo "FAIL [geisha_remove_preserves_comments]: comments lost or dep remained after geisha remove" >&2
     exit 1
 fi
-echo "PASS [syslib_literals_toml_patch]: 0x/0o/0b/_ literals, sys.fs atomic writes, sys.proc poll/timeout/signals, std.toml.patch, & geisha.local.toml verified"
+echo "PASS [syslib_literals_toml_patch]: 0x/0o/0b/_ literals, sys.fs atomic writes, sys.proc poll/timeout/signals, toml.patch, & geisha.local.toml verified"
 PASS=$((PASS + 1))
 
 # 38. DWARF Debug Info (`-g` / `--debug`, `-O0`, LLVM 20 verifier, macOS dSYM / Linux ELF, LLDB + geisha_lldb.py)
@@ -4109,11 +4140,11 @@ EOF
         PASS=$((PASS + 1))
     fi
 
-    # 38b. --target js ES Module + .d.ts end-to-end semantics (Int32 wrap, Int64 BigInt, self-TCO, ADT/guards, closures, UTF-8, std.json, eval order, 1e20 float, duplicate `_` params, withAlloca, gcHandle, extern init, 100KB MRU strByteAt)
+    # 38b. --target js ES Module + .d.ts end-to-end semantics (Int32 wrap, Int64 BigInt, self-TCO, ADT/guards, closures, UTF-8, json, eval order, 1e20 float, duplicate `_` params, withAlloca, gcHandle, extern init, 100KB MRU strByteAt)
     cat > "$TMP_DIR/t37_js.gsa" << 'EOF'
 use std.str.{intToStr, i64ToStr}
 use std.buf.{bufNew, bufPushStr, bufToString}
-use std.json.{parse as jsonParse, stringify as jsonStringify}
+use json.{parse as jsonParse, stringify as jsonStringify}
 use std.result.{Result, Ok, Err}
 use std.option.{Option, Some, None}
 
@@ -4265,7 +4296,7 @@ def main(): Void = {
     )
 }
 EOF
-    "$GEISHA_BIN" --target js -o "$TMP_DIR/t37_js.mjs" "$TMP_DIR/t37_js.gsa"
+    "$GEISHA_BIN" --target js --pkg "json=$JSON_PKG_SRC" --pkg "parsec=$PARSEC_PKG_SRC" --dep "json:parsec=parsec" -o "$TMP_DIR/t37_js.mjs" "$TMP_DIR/t37_js.gsa"
     if [ ! -f "$TMP_DIR/t37_js.d.ts" ]; then
         echo "FAIL [js_dts_missing]: expected $TMP_DIR/t37_js.d.ts" >&2
         exit 1
@@ -4582,7 +4613,7 @@ def main(): Void = {
     printLn((if (uncOk) "1" else "0") + "|" + (if (lhOk) "1" else "0") + "|" + (if (pctRtOk) "1" else "0"))
 }
 EOF
-"$GEISHA_BIN" --src-root src --pkg "parsec=$PARSEC_PKG_SRC" -o "$TMP_DIR/t39_uri_norm$EXE_EXT" "$TMP_DIR/t39_uri_norm.gsa"
+"$GEISHA_BIN" --src-root src --pkg "parsec=$PARSEC_PKG_SRC" --pkg "toml=$TOML_PKG_SRC" --dep "toml:parsec=parsec" -o "$TMP_DIR/t39_uri_norm$EXE_EXT" "$TMP_DIR/t39_uri_norm.gsa"
 assert_eq "pkg_file_uri_pct_decode_and_unc" "1|1|1" "$("$TMP_DIR/t39_uri_norm$EXE_EXT")"
 
 # Two-repo fixture (`dep%20one` vs `dep one`): verify `geisha add file:///.../dep%2520one`
@@ -5555,7 +5586,7 @@ def main(): Void = {
     }
 }
 EOF
-"$GEISHA_BIN" --src-root src --pkg "parsec=$PARSEC_PKG_SRC" -o "$TMP_DIR/t39_win64_abi" "$TMP_DIR/t39_win64_abi.gsa"
+"$GEISHA_BIN" --src-root src --pkg "parsec=$PARSEC_PKG_SRC" --pkg "json=$JSON_PKG_SRC" --pkg "toml=$TOML_PKG_SRC" --dep "json:parsec=parsec" --dep "toml:parsec=parsec" -o "$TMP_DIR/t39_win64_abi" "$TMP_DIR/t39_win64_abi.gsa"
 assert_eq "win64_c_abi_and_blocking_capture" "1|1|1|1|1|1" "$("$TMP_DIR/t39_win64_abi")"
 
 # Verify `gc_enter_blocking_capture()` preserves callee-saved register GC roots under `-O2` across a blocking FFI call + major GC
@@ -5668,8 +5699,8 @@ use std.result.{Result, Ok, Err}
 use std.str.{parseInt, parseInt64, parseFloat, floatToStr, i64ToStr, intToStr, boolToStr}
 use std.map.{intMapNew, intMapInsert, intMapGet}
 use std.codec.{Value, VFloat, VInt, VObj}
-use std.json.{parse as jsonParse, stringify as jsonStringify}
-use std.toml.{parse as tomlParse, stringify as tomlStringify}
+use json.{parse as jsonParse, stringify as jsonStringify}
+use toml.{parse as tomlParse, stringify as tomlStringify}
 use std.path.pathJoin
 use sys.io.{print, eprint}
 
@@ -5759,17 +5790,17 @@ def main(): Void = {
     print(boolToStr(allOk) + "\n")
 }
 EOF
-"$GEISHA_BIN" --src-root src -o "$TMP_DIR/t41_semantics" "$TMP_DIR/t41_semantics.gsa"
+"$GEISHA_BIN" --src-root src --pkg "parsec=$PARSEC_PKG_SRC" --pkg "json=$JSON_PKG_SRC" --pkg "toml=$TOML_PKG_SRC" --dep "json:parsec=parsec" --dep "toml:parsec=parsec" -o "$TMP_DIR/t41_semantics" "$TMP_DIR/t41_semantics.gsa"
 assert_eq "semantics_native_O2" "true" "$("$TMP_DIR/t41_semantics")"
 if command -v node >/dev/null 2>&1; then
-    "$GEISHA_BIN" --src-root src --target js -o "$TMP_DIR/t41_semantics.mjs" "$TMP_DIR/t41_semantics.gsa"
+    "$GEISHA_BIN" --src-root src --pkg "parsec=$PARSEC_PKG_SRC" --pkg "json=$JSON_PKG_SRC" --pkg "toml=$TOML_PKG_SRC" --dep "json:parsec=parsec" --dep "toml:parsec=parsec" --target js -o "$TMP_DIR/t41_semantics.mjs" "$TMP_DIR/t41_semantics.gsa"
     assert_eq "semantics_js_esm" "true" "$(node "$TMP_DIR/t41_semantics.mjs")"
 fi
 if [ "${WASM_AVAILABLE:-0}" = "1" ] && command -v node >/dev/null 2>&1; then
     cat > "$TMP_DIR/t41_wasm_sem.gsa" << 'EOF'
 use std.result.{Result, Ok, Err}
 use std.str.{parseInt64, parseFloat, floatToStr}
-use std.json.{parse as jsonParse, stringify as jsonStringify}
+use json.{parse as jsonParse, stringify as jsonStringify}
 use std.codec.{Value, VFloat}
 
 pub def checkWasmSemantics(): Int = {
@@ -5787,7 +5818,7 @@ pub def checkWasmSemantics(): Int = {
     if (ov && rt1 && rt2 && rt3 && nanOk && arrOk) 1 else 0
 }
 EOF
-    "$GEISHA_BIN" --src-root src --target wasm32 --runtime "${WASM_RT:-build/wasm_rt.o}" --export checkWasmSemantics -o "$TMP_DIR/t41_wasm_sem.wasm" "$TMP_DIR/t41_wasm_sem.gsa"
+    "$GEISHA_BIN" --src-root src --pkg "parsec=$PARSEC_PKG_SRC" --pkg "json=$JSON_PKG_SRC" --dep "json:parsec=parsec" --target wasm32 --runtime "${WASM_RT:-build/wasm_rt.o}" --export checkWasmSemantics -o "$TMP_DIR/t41_wasm_sem.wasm" "$TMP_DIR/t41_wasm_sem.gsa"
     T41_WASM_OUT="$(node -e '
         const fs = require("fs");
         (async () => {
@@ -5946,7 +5977,7 @@ cat > "$TMP_DIR/t44_wasmgc.gsa" << 'EOF'
 use std.str.{intToStr, i64ToStr}
 use std.buf.{bufNew, bufPushStr, bufToString}
 use std.result.{Ok, Err}
-use std.json.{parse, stringify}
+use std.codec.{Value, VBool, VInt, VStr, VArr, VObj, object, (:=), at, list, int, run}
 
 pub data Point { x: Int, y: Int }
 
@@ -6027,9 +6058,11 @@ def main(): Void = {
     bufPushStr(b, "wa");
     bufPushStr(b, "smgc");
     let s = bufToString(b);
-    let j = match parse("{\"a\":[1,true,\"ok\"]}") {
-        Ok(v) -> stringify(v),
-        Err(e) -> "ERR:" + e,
+    let cObj = object(["a" := VArr([VInt(intToI64(1)), VBool(true), VStr("ok")]), "nums" := [10, 20, 30]]);
+    let j = match run(at("nums", list(int)), cObj) {
+        Ok(Cons(a0, Cons(a1, Cons(a2, Nil)))) -> intToStr(a0 + a1 + a2),
+        Ok(_) -> "bad-len",
+        Err(e) -> "ERR:" + e.message,
     };
     let gc = gcStress(50000);
     printLn(
@@ -6066,7 +6099,7 @@ console.log(add(19, 23) + "|" + greet("WasmGC") + "|" + gcStress(10000));
 ' "$TMP_DIR/t44_wasmgc.mjs" "$TMP_DIR/t44_wasmgc.wasm")"
 WGC_MAIN_LINE="$(printf '%s\n' "$WGC_OUT" | sed -n '1p')"
 WGC_HOST_LINE="$(printf '%s\n' "$WGC_OUT" | sed -n '2p')"
-assert_eq "wasmgc_full_e2e_main" '6|72|5000050000|42|6|25|wasmgc:6|{"a":[1,true,"ok"]}|56872|77' "$WGC_MAIN_LINE"
+assert_eq "wasmgc_full_e2e_main" '6|72|5000050000|42|6|25|wasmgc:6|60|56872|77' "$WGC_MAIN_LINE"
 assert_eq "wasmgc_full_e2e_host" '42|Hello, WasmGC!|1032' "$WGC_HOST_LINE"
 
 # Verify --no-dts skips .d.ts and .d.mts
@@ -8197,7 +8230,7 @@ if (cd "$TMP_DIR/t51_anc/scratch" && "$ABS_GEISHA_T51" --src-root "$TMP_DIR/t51_
 fi
 T51_BADLOCK_JSON="$(cd "$TMP_DIR/t51_anc/scratch" && "$ABS_GEISHA_T51" check --json --src-root "$TMP_DIR/t51_anc" main.gsa || true)"
 case "$T51_BADLOCK_JSON" in
-    *'"ok":false'*'"TOML error'*) ;;
+    *'"ok":false'*'TOML'*) ;;
     *) echo "FAIL [cli_src_root_bad_lock_check_json]: expected ok:false TOML error, got: $T51_BADLOCK_JSON" >&2; exit 1 ;;
 esac
 (cd "$TMP_DIR/t51_anc/scratch" && "$ABS_GEISHA_T51" --src-root . --runtime "$ABS_RT_T51" -o "$TMP_DIR/t51_sib_badlock$EXE_EXT" main.gsa)
@@ -8373,7 +8406,7 @@ fi
 printf 'version = [\n' > "$TMP_DIR/t51_lock_proj/geisha.lock"
 T51_BADLOCK_OUT="$(cd "$TMP_DIR/t51_lock_proj" && "$ABS_GEISHA_T51" check 2>&1 || true)"
 case "$T51_BADLOCK_OUT" in
-    *"TOML error"*) ;;
+    *"TOML"*) ;;
     *) echo "FAIL [project_corrupt_lock_error]: expected TOML error on corrupt geisha.lock, got: $T51_BADLOCK_OUT" >&2; exit 1 ;;
 esac
 
