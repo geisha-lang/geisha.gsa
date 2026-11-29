@@ -1,4 +1,4 @@
-import CoreGeisha.ScopeAlloc
+import CoreGeisha.ContainerExecution
 
 namespace CoreGeisha
 
@@ -7,12 +7,13 @@ inductive RegionCertificate where
   | callee (fn family : Ident)
   deriving Repr
 
-private def scalarField : Ty → Bool
+def scalarField : Ty → Bool
   | .void | .int | .int64 | .float | .float32 | .char | .bool => true
   | _ => false
 
-private def closedField (family : Ident) (field : Ty) : Bool :=
-  field == .adt family || scalarField field
+def closedField (family : Ident) : Ty → Bool
+  | .adt name => name == family
+  | field => scalarField field
 
 /-- Each payload is NoScan modulo edges confined to a single region. -/
 def closedRegionFamily (adts : List AdtDef) (family : Ident) : Bool :=
@@ -30,10 +31,11 @@ inductive RegionValue where
 
 abbrev RegionBindings := List (Ident × RegionValue)
 
-private def typeProvenance (family : Ident) (ty : Ty) : RegionValue :=
-  if ty == .adt family then .regional family else .ordinary
+def typeProvenance (family : Ident) : Ty → RegionValue
+  | .adt name => if name = family then .regional family else .ordinary
+  | _ => .ordinary
 
-private def regionFields (adts : List AdtDef) (family : Ident) (tag : Nat) : Option (List Ty) := do
+def regionFields (adts : List AdtDef) (family : Ident) (tag : Nat) : Option (List Ty) := do
   let defn ← adts.find? (·.name == family)
   let variant ← defn.variants.find? (·.tag == tag)
   return variant.fields
@@ -51,7 +53,7 @@ private def binder (input : RegionInput) (name : Ident) (value : RegionValue) : 
   | .regional _ => input.declarations.count name == 1
 
 mutual
-private def regionPattern (input : RegionInput) (value : RegionValue) (pat : Pat) :
+def regionPattern (input : RegionInput) (value : RegionValue) (pat : Pat) :
     Option RegionBindings :=
     match value, pat with
     | .ordinary, _ => some ((patBoundNames pat).map (fun x => (x, .ordinary)))
@@ -65,7 +67,7 @@ private def regionPattern (input : RegionInput) (value : RegionValue) (pat : Pat
     | _, _ => none
 termination_by sizeOf pat
 
-private def regionPatternList (input : RegionInput) :
+def regionPatternList (input : RegionInput) :
     List RegionValue → List Pat → Option RegionBindings
   | [], [] => some []
   | value :: values, pat :: pats => do
@@ -76,13 +78,13 @@ private def regionPatternList (input : RegionInput) :
 termination_by _ pats => sizeOf pats
 end
 
-private def environmentValue (env : RegionBindings) (name : Ident) : RegionValue :=
+def environmentValue (env : RegionBindings) (name : Ident) : RegionValue :=
   (env.lookup name).getD .ordinary
 
 private def capturesRegion (env : RegionBindings) (names : List Ident) : Bool :=
   names.any (fun x => environmentValue env x != .ordinary)
 
-private def ordinaryValues (values : List RegionValue) : Bool :=
+def ordinaryValues (values : List RegionValue) : Bool :=
   values.all (· == .ordinary)
 
 private def regionCallResult (input : RegionInput) (active : List Ident) (fn : Ident)
@@ -268,7 +270,7 @@ private def mainAfterGlobals (input : RegionInput) : Expr → Option Expr
     else some (.let_ name init body)
   | e => some e
 
-def checkRegionFunction (adts : List AdtDef) (fns : List FunDef) (scopes : List (Ident × Ident))
+private def checkCoreRegionFunction (adts : List AdtDef) (fns : List FunDef) (scopes : List (Ident × Ident))
     (callees : List (Ident × Ident)) (fn : FunDef) : Bool := ((do
   let original := fn.body
   let base : RegionInput := ⟨adts, fns, scopes, callees, []⟩
@@ -288,6 +290,372 @@ def checkRegionFunction (adts : List AdtDef) (fns : List FunDef) (scopes : List 
   else
     let actual ← inferRegion (regionWeight body * 4 + 1) input family.toList initial body
     if actual == expected then some () else none) : Option Unit).isSome
+
+inductive RegionCode where
+  | atom (expr : Expr)
+  | readVar (name : Ident)
+  | args (items : List RegionCode)
+  | seq (first rest : RegionCode)
+  | bind (name : Ident) (init body : RegionCode)
+  | scope (family : Ident) (body : RegionCode)
+  | constructor (family : Ident) (tag : Nat) (args : RegionCode)
+  | ordinary (operator : OwnershipOperator) (args : RegionCode)
+  | tag (e : RegionCode)
+  | branch (condition yes no : RegionCode)
+  | match_ (scrutinee : RegionCode) (arms : List (Pat × RegionCode))
+  | loop (test body : RegionCode)
+  | out (callee family : Ident) (args : RegionCode)
+  | trap (fault : Trap)
+  deriving Inhabited
+
+mutual
+def projectRegion (fuel : Nat) (scopes callees : List (Ident × Ident)) : Expr → Option RegionCode :=
+  match fuel with
+  | 0 => fun _ => none
+  | n + 1 => fun expr =>
+    let child := projectRegion n scopes callees
+    let operation := fun op args => (projectRegionList n scopes callees args).map
+      (fun items => .ordinary op (.args items))
+    match expr with
+    | .var name => some (.readVar name)
+    | .let_ name init body => do
+      let init ← child init
+      let body ← child body
+      let bind := RegionCode.bind name init body
+      return (scopes.lookup name).map (fun family => .scope family bind) |>.getD bind
+    | .makeData family tag args =>
+      (projectRegionList n scopes callees args).map (fun items => .constructor family tag (.args items))
+    | .applyDir callee args => do
+      let args ← projectRegionList n scopes callees args
+      return match callees.lookup callee with
+        | some family => .out callee family (.args args)
+        | none => .ordinary (.applyDir callee) (.args args)
+    | .apply funExpr args => operation .apply (funExpr :: args)
+    | .if_ cond yes no => do return .branch (← child cond) (← child yes) (← child no)
+    | .while_ cond body => do return .loop (← child cond) (← child body)
+    | .match_ scrutinee arms => do
+      return .match_ (← child scrutinee) (← projectRegionArms n scopes callees arms)
+    | .block items => projectRegionBlock n scopes callees items
+    | .bin .and a b => do return .branch (← child a) (← child b) (.atom (.lit (.bool false)))
+    | .bin .or a b => do return .branch (← child a) (.atom (.lit (.bool true))) (← child b)
+    | .bin op a b => operation (.bin op) [a, b]
+    | .un op e => operation (.un op) [e]
+    | .getTag e => (child e).map .tag
+    | .cellNew e => operation .cellNew [e]
+    | .cellGet e => operation .cellGet [e]
+    | .cellSet a b => operation .cellSet [a, b]
+    | .tuple items => operation .tuple items
+    | .spawn e => operation .spawn [e]
+    | .await e => operation .await [e]
+    | .concPrim op items => operation (.concPrim op) items
+    | .trap fault => some (.trap fault)
+    | _ => some (.atom expr)
+
+def projectRegionList (fuel : Nat) (scopes callees : List (Ident × Ident)) :
+    List Expr → Option (List RegionCode) :=
+  match fuel with
+  | 0 => fun _ => none
+  | n + 1 => fun es => match es with
+    | [] => some []
+    | e :: rest => do
+      return (← projectRegion n scopes callees e) :: (← projectRegionList n scopes callees rest)
+
+def projectRegionBlock (fuel : Nat) (scopes callees : List (Ident × Ident)) :
+    List Expr → Option RegionCode :=
+  match fuel with
+  | 0 => fun _ => none
+  | n + 1 => fun es => match es with
+    | [] => some (.atom (.lit .unit))
+    | [e] => projectRegion n scopes callees e
+    | e :: rest => do
+      return .seq (← projectRegion n scopes callees e) (← projectRegionBlock n scopes callees rest)
+
+def projectRegionArms (fuel : Nat) (scopes callees : List (Ident × Ident)) :
+    List (Pat × Expr) → Option (List (Pat × RegionCode)) :=
+  match fuel with
+  | 0 => fun _ => none
+  | n + 1 => fun es => match es with
+    | [] => some []
+    | (pat, e) :: rest => do
+      return (pat, ← projectRegion n scopes callees e) :: (← projectRegionArms n scopes callees rest)
+end
+
+private def projectMainRegion (scopes callees : List (Ident × Ident)) : Expr → Option RegionCode
+  | .let_ name init body =>
+    if name.startsWith "__glob$" then do
+      return .bind name (← projectRegion (regionFuel init) [] callees init)
+        (← projectMainRegion scopes callees body)
+    else projectRegion (regionFuel (.let_ name init body)) scopes callees (.let_ name init body)
+  | e => projectRegion (regionFuel e) scopes callees e
+
+mutual
+/-- A derivation for the projection actually executed by the model. The
+    certificate checker constructs it while computing result provenance. -/
+inductive RegionalTyping (input : RegionInput) :
+    List Ident → RegionBindings → RegionCode → List RegionValue → Prop where
+  | atom :
+      capturesRegion env (freeVars expr) = false →
+      RegionalTyping input active env (.atom expr) [.ordinary]
+  | readVar :
+      RegionalTyping input active env (.readVar name) [environmentValue env name]
+  | argsNil : RegionalTyping input active env (.args []) []
+  | argsCons :
+      RegionalTyping input active env first [value] →
+      RegionalTyping input active env (.args rest) values →
+      RegionalTyping input active env (.args (first :: rest)) (value :: values)
+  | seq :
+      RegionalTyping input active env first [.ordinary] →
+      RegionalTyping input active env rest results →
+      RegionalTyping input active env (.seq first rest) results
+  | bind :
+      RegionalTyping input active env init [value] →
+      binder input name value = true →
+      RegionalTyping input active ((name, value) :: env) body results →
+      RegionalTyping input active env (.bind name init body) results
+  | scope :
+      family ∉ active →
+      closedRegionFamily input.adts family = true →
+      RegionalTyping input (family :: active) env body results →
+      .regional family ∉ results →
+      RegionalTyping input active env (.scope family body) results
+  | regionalCtor :
+      family ∈ active →
+      closedRegionFamily input.adts family = true →
+      regionFields input.adts family tag = some fields →
+      RegionalTyping input active env args (fields.map (typeProvenance family)) →
+      RegionalTyping input active env (.constructor family tag args) [.regional family]
+  | ordinaryCtor :
+      family ∉ active →
+      RegionalTyping input active env args argsTypes →
+      ordinaryValues argsTypes = true →
+      RegionalTyping input active env (.constructor family tag args) [.ordinary]
+  | ordinary :
+      RegionalTyping input active env args argsTypes →
+      ordinaryValues argsTypes = true →
+      RegionalTyping input active env (.ordinary operator args) [.ordinary]
+  | tag :
+      RegionalTyping input active env expr [value] →
+      RegionalTyping input active env (.tag expr) [.ordinary]
+  | branch :
+      RegionalTyping input active env test [.ordinary] →
+      RegionalTyping input active env yes results →
+      RegionalTyping input active env no results →
+      RegionalTyping input active env (.branch test yes no) results
+  | match_ :
+      RegionalTyping input active env scrutinee [value] →
+      RegionalArmTyping input active env value arms results →
+      RegionalTyping input active env (.match_ scrutinee arms) results
+  | loop :
+      RegionalTyping input active env test [.ordinary] →
+      RegionalTyping input active env body [.ordinary] →
+      RegionalTyping input active env (.loop test body) [.ordinary]
+  | out :
+      family ∈ active →
+      input.callees.lookup name = some family →
+      input.functions.find? (·.name == name) = some fn →
+      RegionalTyping input active env args (fn.params.map (typeProvenance family ∘ Prod.snd)) →
+      RegionalTyping input active env (.out name family args) [typeProvenance family fn.retTy]
+  | trap : RegionalTyping input active env (.trap fault) [.ordinary]
+
+inductive RegionalArmTyping (input : RegionInput) :
+    List Ident → RegionBindings → RegionValue → List (Pat × RegionCode) → List RegionValue → Prop where
+  | nil : RegionalArmTyping input active env value [] types
+  | cons :
+      regionPattern input value pat = some bindings →
+      RegionalTyping input active (bindings ++ env) body types →
+      RegionalArmTyping input active env value rest types →
+      RegionalArmTyping input active env value ((pat, body) :: rest) types
+end
+
+structure InferredRegionCode (input : RegionInput) (active : List Ident)
+    (env : RegionBindings) (code : RegionCode) where
+  types : List RegionValue
+  derivation : RegionalTyping input active env code types
+
+private structure InferredRegionArms (input : RegionInput) (active : List Ident) (env : RegionBindings)
+    (value : RegionValue) (arms : List (Pat × RegionCode)) where
+  types : List RegionValue
+  derivation : RegionalArmTyping input active env value arms types
+
+mutual
+def inferRegionCode (fuel : Nat) (input : RegionInput) (active : List Ident) (env : RegionBindings)
+    (code : RegionCode) : Option (InferredRegionCode input active env code) :=
+  match fuel with
+  | 0 => none
+  | n + 1 =>
+    let child := inferRegionCode n input active env
+    match code with
+    | .atom e =>
+      if safe : capturesRegion env (freeVars e) = false then some ⟨_, .atom safe⟩ else none
+    | .readVar _ => some ⟨_, .readVar⟩
+    | .args [] => some ⟨_, .argsNil⟩
+    | .args (first :: rest) => do
+      let ⟨value, head⟩ ← child first
+      let ⟨_, tail⟩ ← child (.args rest)
+      match value, head with
+      | [_], head => some ⟨_, .argsCons head tail⟩
+      | _, _ => none
+    | .seq first rest => do
+      let ⟨before, first⟩ ← child first
+      let ⟨after, rest⟩ ← child rest
+      if ordinary : before = [.ordinary] then
+        some ⟨after, .seq (ordinary ▸ first) rest⟩
+      else none
+    | .bind name init body => do
+      let ⟨types, init⟩ ← child init
+      match types, init with
+      | [value], init =>
+        if good : binder input name value = true then do
+          let ⟨results, body⟩ ← inferRegionCode n input active ((name, value) :: env) body
+          return ⟨results, .bind init good body⟩
+        else none
+      | _, _ => none
+    | .scope family body =>
+      if fresh : family ∉ active then
+        if closed : closedRegionFamily input.adts family = true then do
+          let ⟨results, body⟩ ← inferRegionCode n input (family :: active) env body
+          if confined : .regional family ∉ results then
+            some ⟨results, .scope fresh closed body confined⟩
+          else none
+        else none
+      else none
+    | .constructor family tag args => do
+      let ⟨types, args⟩ ← child args
+      if member : family ∈ active then
+        match layout : regionFields input.adts family tag with
+        | none => none
+        | some fields =>
+          if closed : closedRegionFamily input.adts family = true then
+            if compatible : types = fields.map (typeProvenance family) then
+              some ⟨_, .regionalCtor member closed layout (compatible ▸ args)⟩
+            else none
+          else none
+      else if plain : ordinaryValues types = true then some ⟨_, .ordinaryCtor member args plain⟩
+      else none
+    | .ordinary _ args => do
+      let ⟨types, args⟩ ← child args
+      if plain : ordinaryValues types = true then some ⟨_, .ordinary args plain⟩ else none
+    | .tag e => do
+      let ⟨types, arg⟩ ← child e
+      match types, arg with
+      | [_], arg => some ⟨_, .tag arg⟩
+      | _, _ => none
+    | .branch test yes no => do
+      let ⟨condTypes, cond⟩ ← child test
+      let ⟨leftTypes, left⟩ ← child yes
+      let ⟨rightTypes, right⟩ ← child no
+      if ordinary : condTypes = [.ordinary] then
+        if same : rightTypes = leftTypes then
+          some ⟨leftTypes, .branch (ordinary ▸ cond) left (same ▸ right)⟩
+        else none
+      else none
+    | .match_ scrutinee arms => do
+      let ⟨types, inspected⟩ ← child scrutinee
+      match types, inspected with
+      | [value], inspected => do
+        let ⟨results, arms⟩ ← inferRegionCodeArms n input active env value arms
+        return ⟨results, .match_ inspected arms⟩
+      | _, _ => none
+    | .loop test body => do
+      let ⟨condTypes, cond⟩ ← child test
+      let ⟨bodyTypes, body⟩ ← child body
+      if ordinary : condTypes = [.ordinary] then
+        if stable : bodyTypes = [.ordinary] then some ⟨_, .loop (ordinary ▸ cond) (stable ▸ body)⟩
+        else none
+      else none
+    | .out name family args =>
+      if member : family ∈ active then
+        if callee : input.callees.lookup name = some family then
+          match found : input.functions.find? (·.name == name) with
+          | none => none
+          | some fn => do
+            let ⟨types, args⟩ ← child args
+            if compatible : types = fn.params.map (typeProvenance family ∘ Prod.snd) then
+              some ⟨_, .out member callee found (compatible ▸ args)⟩
+            else none
+        else none
+      else none
+    | .trap _ => some ⟨_, .trap⟩
+
+private def inferRegionCodeArms (fuel : Nat) (input : RegionInput) (active : List Ident)
+    (env : RegionBindings) (value : RegionValue) (arms : List (Pat × RegionCode)) :
+    Option (InferredRegionArms input active env value arms) :=
+  match fuel with
+  | 0 => none
+  | n + 1 =>
+    match arms with
+    | [] => some ⟨[.ordinary], .nil⟩
+    | (pat, body) :: rest => do
+      match projected : regionPattern input value pat with
+      | none => none
+      | some bindings =>
+        let ⟨results, head⟩ ← inferRegionCode n input active (bindings ++ env) body
+        match shape : rest with
+        | [] =>
+          have tail : RegionalArmTyping input active env value [] results := .nil
+          some ⟨results, .cons projected head (shape.symm ▸ tail)⟩
+        | next :: later => do
+          let ⟨other, tail⟩ ← inferRegionCodeArms n input active env value (next :: later)
+          if compatible : other = results then
+            have tail : RegionalArmTyping input active env value (next :: later) results := compatible ▸ tail
+            some ⟨results, .cons projected head (shape.symm ▸ tail)⟩
+          else none
+end
+
+def functionRegionInput (adts : List AdtDef) (fns : List FunDef) (scopes callees : List (Ident × Ident))
+    (fn : FunDef) : RegionInput :=
+  let base : RegionInput := ⟨adts, fns, scopes, callees, []⟩
+  let body := if fn.name == "main" then (mainAfterGlobals base fn.body).getD fn.body else fn.body
+  { base with declarations := fn.params.map Prod.fst ++ (regionDeclarations body).map Prod.fst }
+
+def functionRegionBindings (input : RegionInput) (fn : FunDef) : RegionBindings :=
+  fn.params.map fun (name, ty) =>
+    (name, ((input.callees.lookup fn.name).map fun family => typeProvenance family ty).getD .ordinary)
+
+def functionRegionResult (input : RegionInput) (fn : FunDef) : RegionValue :=
+  ((input.callees.lookup fn.name).map fun family => typeProvenance family fn.retTy).getD .ordinary
+
+structure CheckedRegionBody (input : RegionInput) (fn : FunDef) where
+  code : RegionCode
+  typed : RegionalTyping input (input.callees.lookup fn.name).toList (functionRegionBindings input fn)
+    code [functionRegionResult input fn]
+
+def projectRegionBody (scopes callees : List (Ident × Ident)) (fn : FunDef) : Option RegionCode :=
+  if fn.name == "main" then projectMainRegion scopes callees fn.body
+  else projectRegion (regionFuel fn.body) scopes callees fn.body
+
+def checkRegionBody (adts : List AdtDef) (fns : List FunDef) (scopes callees : List (Ident × Ident))
+    (fn : FunDef) : Option (CheckedRegionBody (functionRegionInput adts fns scopes callees fn) fn) := do
+  if !checkCoreRegionFunction adts fns scopes callees fn then none else
+  let input := functionRegionInput adts fns scopes callees fn
+  let code ← projectRegionBody scopes callees fn
+  let checked ← inferRegionCode (regionFuel fn.body * 2) input (callees.lookup fn.name).toList
+    (functionRegionBindings input fn) code
+  if same : checked.types = [functionRegionResult input fn] then
+    some ⟨code, same ▸ checked.derivation⟩
+  else none
+
+def checkRegionFunction (adts : List AdtDef) (fns : List FunDef) (scopes callees : List (Ident × Ident))
+    (fn : FunDef) : Bool := (checkRegionBody adts fns scopes callees fn).isSome
+
+theorem checkRegionBody_projects {adts fns scopes callees fn verified}
+    (checked : checkRegionBody adts fns scopes callees fn = some verified) :
+    projectRegionBody scopes callees fn = some verified.code := by
+  unfold checkRegionBody at checked
+  split at checked
+  · contradiction
+  · cases raw : projectRegionBody scopes callees fn with
+    | none => simp [raw] at checked
+    | some code =>
+      simp only [raw, Bind.bind, Option.bind] at checked
+      split at checked
+      next => contradiction
+      next =>
+        dsimp only at checked
+        split at checked
+        · cases checked
+          rfl
+        · contradiction
 
 def checkRegionPlans (adts : List AdtDef) (fns : List FunDef)
     (certificates : List RegionCertificate) : Except String Unit := do

@@ -435,6 +435,22 @@ echo "PASS [container_execution_uses_core_operands]"
 test "$(GEISHA_GC_HEAP_WORDS=4096 "$TMP_DIR/region")" = SCOPE_REGION_OK
 "$CHECKER_BIN" "$TMP_DIR/region.gscore"
 (cd formal && lake env lean tests/scope_region.lean)
+
+for fixture in dual combine independent; do
+    case "$fixture" in
+        dual) expected=DUAL_OK; scopes=1; entries=3 ;;
+        combine) expected=252; scopes=1; entries=3 ;;
+        independent) expected=INDEPENDENT_OK; scopes=2; entries=4 ;;
+    esac
+    "$GEISHA_BIN" --dump-core "$TMP_DIR/region-$fixture.gscore" \
+        -o "$TMP_DIR/region-$fixture" "tests/scope_region_$fixture.gsa"
+    test "$(GEISHA_GC_HEAP_WORDS=4096 "$TMP_DIR/region-$fixture")" = "$expected"
+    "$CHECKER_BIN" "$TMP_DIR/region-$fixture.gscore"
+    test "$(grep -c '^    (scope ' "$TMP_DIR/region-$fixture.gscore")" = "$scopes"
+    test "$(grep -c '^    (callee ' "$TMP_DIR/region-$fixture.gscore")" = "$entries"
+done
+echo "PASS [nested_region_families]"
+
 python3 - "$TMP_DIR" <<'PYTHON'
 from pathlib import Path
 import re

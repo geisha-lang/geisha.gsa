@@ -2780,8 +2780,8 @@ void gs_scoped_free(void *memory)
 }
 
 /* Compiler-owned regions never hold a pointer that requires GC tracing.
- * Equal-size slabs let release splice the entire region back to the pool. */
-enum { GS_REGION_WORDS = 2048 };
+ * Recycle up to one MiB of payload across released regions. */
+enum { GS_REGION_WORDS = 2048, GS_REGION_POOL_LIMIT = 64 };
 struct gs_region_slab {
     gs_region_slab *next;
     size_t used;
@@ -2790,12 +2790,16 @@ struct gs_region_slab {
 
 static gs_mutex_t region_pool_mu = GS_MUTEX_INIT;
 static gs_region_slab *region_pool;
+static size_t region_pool_count;
 
 static gs_region_slab *gs_region_grow(gs_region_t *region)
 {
     gs_mutex_lock(&region_pool_mu);
     gs_region_slab *slab = region_pool;
-    if (slab) region_pool = slab->next;
+    if (slab) {
+        region_pool = slab->next;
+        --region_pool_count;
+    }
     gs_mutex_unlock(&region_pool_mu);
     if (!slab) {
         slab = malloc(sizeof(*slab));
@@ -2819,15 +2823,40 @@ void *gs_region_alloc(gs_region_t *region, int64_t bytes)
     return result;
 }
 
+static void gs_region_free_slabs(gs_region_slab *slab)
+{
+    while (slab) {
+        gs_region_slab *next = slab->next;
+        free(slab);
+        slab = next;
+    }
+}
+
 void gs_region_release(gs_region_t *region)
 {
-    if (!region->head) return;
+    gs_region_slab *head = region->head;
+    if (!head) return;
+
+    gs_region_slab *excess = head;
     gs_mutex_lock(&region_pool_mu);
-    region->tail->next = region_pool;
-    region_pool = region->head;
+    size_t available = GS_REGION_POOL_LIMIT - region_pool_count;
+    if (available > 0) {
+        gs_region_slab *last = head;
+        size_t kept = 1;
+        while (kept < available && last != region->tail) {
+            last = last->next;
+            ++kept;
+        }
+        excess = last->next;
+        last->next = region_pool;
+        region_pool = head;
+        region_pool_count += kept;
+    }
     gs_mutex_unlock(&region_pool_mu);
+
     region->head = NULL;
     region->tail = NULL;
+    gs_region_free_slabs(excess);
 }
 
 static void gs_region_trim(void)
@@ -2835,12 +2864,9 @@ static void gs_region_trim(void)
     gs_mutex_lock(&region_pool_mu);
     gs_region_slab *slab = region_pool;
     region_pool = NULL;
+    region_pool_count = 0;
     gs_mutex_unlock(&region_pool_mu);
-    while (slab) {
-        gs_region_slab *next = slab->next;
-        free(slab);
-        slab = next;
-    }
+    gs_region_free_slabs(slab);
 }
 
 void *gc_arena_new(void)
