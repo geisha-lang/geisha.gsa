@@ -7828,8 +7828,18 @@ def main(): Void = {
     let fma32: F32x4 = simdFma(splat(floatToF32(4097.0)), splat(floatToF32(4097.0)), splat(floatToF32(-16785408.0)));
     let fma32Odd: F32x4 = simdFma(splat(floatToF32(4097.0)), splat(floatToF32(4097.0)), splat(floatToF32(1.0 / 1099511627776.0)));
     let fma32x8Odd: F32x8 = simdFma(splat(floatToF32(4097.0)), splat(floatToF32(4097.0)), splat(floatToF32(1.0 / 1099511627776.0)));
+    let fma32Sub: F32x4 = simdFma(splat(floatToF32(4097.0)), splat(floatToF32(4097.0)), splat(floatToF32(0.0 - 1.0 / 1099511627776.0)));
+    let fma32x8Sub: F32x8 = simdFma(splat(floatToF32(4097.0)), splat(floatToF32(4097.0)), splat(floatToF32(0.0 - 1.0 / 1099511627776.0)));
     let fma64: F64x2 = simdFma(splat(134217729.0), splat(134217729.0), splat(-18014398777917440.0));
     let fma64x4: F64x4 = simdFma(splat(134217729.0), splat(134217729.0), splat(-18014398777917440.0));
+    let fma64Tie: F64x2 = simdFma(splat(134217729.0), splat(134217729.0), splat(1.0 + 1.0 / 4503599627370496.0));
+    let fma64x4Tie: F64x4 = simdFma(splat(134217729.0), splat(134217729.0), splat(1.0 + 1.0 / 4503599627370496.0));
+    let dblMax = 1.7976931348623157e308;
+    let fma64Max: F64x2 = simdFma(splat(dblMax), splat(2.0), splat(0.0 - dblMax));
+    let fma64x4Max: F64x4 = simdFma(splat(dblMax), splat(2.0), splat(0.0 - dblMax));
+    let dblMinSub = 5.0e-324;
+    let fma64Sub: F64x2 = simdFma(splat(dblMinSub), splat(0.5), splat(dblMinSub));
+    let fma64x4Sub: F64x4 = simdFma(splat(dblMinSub), splat(0.5), splat(dblMinSub));
     let nan64 = 0.0 / 0.0;
     let vNum64: F64x2 = splat(3.5);
     let minNan64 = simdMin(replace(vNum64, 0, nan64), vNum64);
@@ -7866,15 +7876,21 @@ def main(): Void = {
         floatToStr(f32ToFloat(extract(fma32, 0))) + "," +
         floatToStr(f32ToFloat(extract(fma32Odd, 0))) + "," +
         floatToStr(f32ToFloat(extract(fma32x8Odd, 7))) + "," +
+        floatToStr(f32ToFloat(extract(fma32Sub, 0))) + "," +
+        floatToStr(f32ToFloat(extract(fma32x8Sub, 7))) + "," +
         floatToStr(extract(fma64, 0)) + "," +
-        floatToStr(extract(fma64x4, 3)) + "|" +
+        floatToStr(extract(fma64x4, 3)) + "," +
+        floatToStr(extract(fma64Tie, 0)) + "," +
+        floatToStr(extract(fma64x4Tie, 3)) + "," +
+        (if (extract(fma64Max, 0) == dblMax && extract(fma64x4Max, 3) == dblMax) "1" else "0") + "," +
+        (if (extract(fma64Sub, 0) == 2.0 * dblMinSub && extract(fma64x4Sub, 3) == 2.0 * dblMinSub) "1" else "0") + "|" +
         floatToStr(extract(minNan64, 0)) + "," + floatToStr(extract(maxNan64, 0)) + "," + floatToStr(f32ToFloat(extract(minNan32, 0))) + "|" +
         floatToStr(f32ToFloat(reduceAdd(rAddVec)))
     )
 }
 EOF
 
-EXPECTED_SIMD="5|5|9|1399|120|36.0|21.0|8|105|254|305419896|0|29,5,17|33|21|28|1|56|2147483647,-2147483648,42,-42|-1,123,-1,0|2147483647,-2147483648|65536,2147483647,-1|65535,0|1.0,16785410.0,16785410.0,1.0,1.0|3.5,3.5,3.5|0.0"
+EXPECTED_SIMD="5|5|9|1399|120|36.0|21.0|8|105|254|305419896|0|29,5,17|33|21|28|1|56|2147483647,-2147483648,42,-42|-1,123,-1,0|2147483647,-2147483648|65536,2147483647,-1|65535,0|1.0,16785410.0,16785410.0,16785408.0,16785408.0,1.0,1.0,18014398777917444.0,18014398777917444.0,1,1|3.5,3.5,3.5|0.0"
 
 "$GEISHA_BIN" -e -o "$TMP_DIR/t48_std_simd.ll" "$TMP_DIR/t48_std_simd.gsa"
 T48_SCAN_FN="$(sed -n '/^define .*@scanQuoteOrSlash16(/,/^}/p' "$TMP_DIR/t48_std_simd.ll")"
