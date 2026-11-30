@@ -7838,8 +7838,19 @@ def main(): Void = {
     let fma64Max: F64x2 = simdFma(splat(dblMax), splat(2.0), splat(0.0 - dblMax));
     let fma64x4Max: F64x4 = simdFma(splat(dblMax), splat(2.0), splat(0.0 - dblMax));
     let dblMinSub = 5.0e-324;
+    let dblMaxSub = 2.225073858507201e-308;
+    let posInf = 1.0 / 0.0;
+    let negInf = -1.0 / 0.0;
     let fma64Sub: F64x2 = simdFma(splat(dblMinSub), splat(0.5), splat(dblMinSub));
     let fma64x4Sub: F64x4 = simdFma(splat(dblMinSub), splat(0.5), splat(dblMinSub));
+    let fma64SubSq: F64x2 = simdFma(splat(dblMinSub), splat(dblMinSub), splat(dblMaxSub));
+    let fma64x4SubSq: F64x4 = simdFma(splat(dblMinSub), splat(dblMinSub), splat(dblMaxSub));
+    let fma64NegSubSq: F64x2 = simdFma(splat(0.0 - dblMinSub), splat(dblMinSub), splat(0.0 - dblMaxSub));
+    let fma64x4NegSubSq: F64x4 = simdFma(splat(0.0 - dblMinSub), splat(dblMinSub), splat(0.0 - dblMaxSub));
+    let fma64InfNeg: F64x2 = simdFma(splat(dblMax), splat(2.0), splat(negInf));
+    let fma64x4InfNeg: F64x4 = simdFma(splat(dblMax), splat(2.0), splat(negInf));
+    let fma64InfPos: F64x2 = simdFma(splat(0.0 - dblMax), splat(2.0), splat(posInf));
+    let fma64x4InfPos: F64x4 = simdFma(splat(0.0 - dblMax), splat(2.0), splat(posInf));
     let nan64 = 0.0 / 0.0;
     let vNum64: F64x2 = splat(3.5);
     let minNan64 = simdMin(replace(vNum64, 0, nan64), vNum64);
@@ -7883,14 +7894,18 @@ def main(): Void = {
         floatToStr(extract(fma64Tie, 0)) + "," +
         floatToStr(extract(fma64x4Tie, 3)) + "," +
         (if (extract(fma64Max, 0) == dblMax && extract(fma64x4Max, 3) == dblMax) "1" else "0") + "," +
-        (if (extract(fma64Sub, 0) == 2.0 * dblMinSub && extract(fma64x4Sub, 3) == 2.0 * dblMinSub) "1" else "0") + "|" +
+        (if (extract(fma64Sub, 0) == 2.0 * dblMinSub && extract(fma64x4Sub, 3) == 2.0 * dblMinSub) "1" else "0") + "," +
+        (if (extract(fma64SubSq, 0) == dblMaxSub && extract(fma64x4SubSq, 3) == dblMaxSub &&
+             extract(fma64NegSubSq, 0) == 0.0 - dblMaxSub && extract(fma64x4NegSubSq, 3) == 0.0 - dblMaxSub &&
+             extract(fma64InfNeg, 0) == negInf && extract(fma64x4InfNeg, 3) == negInf &&
+             extract(fma64InfPos, 0) == posInf && extract(fma64x4InfPos, 3) == posInf) "1" else "0") + "|" +
         floatToStr(extract(minNan64, 0)) + "," + floatToStr(extract(maxNan64, 0)) + "," + floatToStr(f32ToFloat(extract(minNan32, 0))) + "|" +
         floatToStr(f32ToFloat(reduceAdd(rAddVec)))
     )
 }
 EOF
 
-EXPECTED_SIMD="5|5|9|1399|120|36.0|21.0|8|105|254|305419896|0|29,5,17|33|21|28|1|56|2147483647,-2147483648,42,-42|-1,123,-1,0|2147483647,-2147483648|65536,2147483647,-1|65535,0|1.0,16785410.0,16785410.0,16785408.0,16785408.0,1.0,1.0,18014398777917444.0,18014398777917444.0,1,1|3.5,3.5,3.5|0.0"
+EXPECTED_SIMD="5|5|9|1399|120|36.0|21.0|8|105|254|305419896|0|29,5,17|33|21|28|1|56|2147483647,-2147483648,42,-42|-1,123,-1,0|2147483647,-2147483648|65536,2147483647,-1|65535,0|1.0,16785410.0,16785410.0,16785408.0,16785408.0,1.0,1.0,18014398777917444.0,18014398777917444.0,1,1,1|3.5,3.5,3.5|0.0"
 
 "$GEISHA_BIN" -e -o "$TMP_DIR/t48_std_simd.ll" "$TMP_DIR/t48_std_simd.gsa"
 T48_SCAN_FN="$(sed -n '/^define .*@scanQuoteOrSlash16(/,/^}/p' "$TMP_DIR/t48_std_simd.ll")"
