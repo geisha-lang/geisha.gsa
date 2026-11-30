@@ -225,7 +225,8 @@ def isAdtGeishaType(ty: Type): Bool = match ty {
         !(base == "Int" || base == "Int64" || base == "Float" || base == "Float32" || base == "Char"
           || base == "String" || base == "Void" || base == "Bool" || base == "Ptr"
           || base == "Cell" || base == "MutArray" || base == "ImmArray" || base == "MVar"
-          || base == "Chan" || base == "Task" || base == "Actor" || base == "Simd")
+          || base == "Chan" || base == "Task" || base == "Actor" || base == "Simd"
+          || base == "GCHandle" || base == "CFnPtr")
     },
     _ -> false,
 }
@@ -1034,6 +1035,25 @@ def flattenCStructLeavesRec(ty: Type, baseOff: Int, ptrSize: Int, acc: Cell (Lis
                 },
                 None -> cellSet(acc, consLeaf(cellGet(acc), (baseOff, ptrSize, "int"))),
             },
+        TyComp(_, _) -> match unboxedAdtFields(ty) {
+            Some(fs) -> {
+                let off = cellNew(baseOff);
+                let cur = cellNew(fs);
+                while (match cellGet(cur) { Nil -> false, _ -> true }) {
+                    match cellGet(cur) {
+                        Cons(ft, r) -> {
+                            let (fsz, fal) = typeSizeAndAlignFor(ft, ptrSize);
+                            let aligned = alignUp(cellGet(off), fal);
+                            flattenCStructLeavesRec(ft, aligned, ptrSize, acc);
+                            cellSet(off, aligned + fsz);
+                            cellSet(cur, r)
+                        },
+                        Nil -> (),
+                    }
+                }
+            },
+            None -> cellSet(acc, consLeaf(cellGet(acc), (baseOff, ptrSize, "int"))),
+        },
         _ -> cellSet(acc, consLeaf(cellGet(acc), (baseOff, ptrSize, "int"))),
     }
 
@@ -1120,26 +1140,54 @@ def unwrapTransparentStep(ty: Type): Option Type = {
     }
 }
 
-def emitUnwrapTransparentNewtype(fctx: FnEmitCtx, ty: Type, val: String): (Type, String) =
-    match unwrapTransparentStep(ty) {
+def emitUnwrapTransparentNewtypeRec(fctx: FnEmitCtx, ty: Type, val: String, visiting: List String): (Type, String) = {
+    let tyKey = typeToString(ty);
+    if (listContainsStr(visiting, tyKey)) (ty, val)
+    else match unwrapTransparentStep(ty) {
         Some(innerTy) -> {
             let outerLlvm = getValLlvmType(ty);
-            let extracted = emitAssign(fctx, "extractvalue " + outerLlvm + " " + val + ", 0");
-            emitUnwrapTransparentNewtype(fctx, innerTy, extracted)
+            let innerLlvm = getValLlvmType(innerTy);
+            let extracted =
+                if (outerLlvm == "ptr") {
+                    // Boxed single-field wrapper (e.g. wrapping >64B extern data): load field 0 from heap box.
+                    emitLoad(fctx, innerLlvm, val)
+                } else {
+                    emitAssign(fctx, "extractvalue " + outerLlvm + " " + val + ", 0")
+                };
+            emitUnwrapTransparentNewtypeRec(fctx, innerTy, extracted, Cons(tyKey, visiting))
         },
         None -> (ty, val),
     }
+}
 
-def emitWrapTransparentNewtype(fctx: FnEmitCtx, targetTy: Type, innerVal: String): String =
-    match unwrapTransparentStep(targetTy) {
+def emitUnwrapTransparentNewtype(fctx: FnEmitCtx, ty: Type, val: String): (Type, String) =
+    emitUnwrapTransparentNewtypeRec(fctx, ty, val, Nil)
+
+def emitWrapTransparentNewtypeRec(mctx: ModEmitCtx, fctx: FnEmitCtx, targetTy: Type, innerVal: String, visiting: List String): String = {
+    let tyKey = typeToString(targetTy);
+    if (listContainsStr(visiting, tyKey)) innerVal
+    else match unwrapTransparentStep(targetTy) {
         Some(innerTy) -> {
-            let subVal = emitWrapTransparentNewtype(fctx, innerTy, innerVal);
+            let subVal = emitWrapTransparentNewtypeRec(mctx, fctx, innerTy, innerVal, Cons(tyKey, visiting));
             let outerLlvm = getValLlvmType(targetTy);
             let innerLlvm = getValLlvmType(innerTy);
-            emitAssign(fctx, "insertvalue " + outerLlvm + " undef, " + innerLlvm + " " + subVal + ", 0")
+            if (outerLlvm == "ptr") {
+                // Boxed single-field wrapper: allocate heap box and store inner field.
+                let (rawSz, _) = typeSizeAndAlignFor(innerTy, mctx.mcPtrSize);
+                let byteSz = if (rawSz < 8) 8 else rawSz;
+                let boxPtr = emitGcAllocForType(mctx, fctx, byteSz, innerTy);
+                emitStore(fctx, innerLlvm, subVal, boxPtr);
+                boxPtr
+            } else {
+                emitAssign(fctx, "insertvalue " + outerLlvm + " undef, " + innerLlvm + " " + subVal + ", 0")
+            }
         },
         None -> innerVal,
     }
+}
+
+def emitWrapTransparentNewtype(mctx: ModEmitCtx, fctx: FnEmitCtx, targetTy: Type, innerVal: String): String =
+    emitWrapTransparentNewtypeRec(mctx, fctx, targetTy, innerVal, Nil)
 
 def classifyCAbiParam(arch: String, targetOs: String, ptrSize: Int, rawTy: Type): CAbiParamMode = {
     let ty = unwrapTransparentNewtype(cellGet(gActiveAdtReg), rawTy);
@@ -1372,7 +1420,7 @@ def emitCAbiTrampoline(
                         emitAssign(fctx, "load " + sTy + ", ptr " + reg + ", align " + intToStr(aln))
                     },
                 };
-                let gsVal = emitWrapTransparentNewtype(fctx, pTy, innerVal);
+                let gsVal = emitWrapTransparentNewtype(mctx, fctx, pTy, innerVal);
                 cellSet(gsArgTysRev, Cons(gsTy, cellGet(gsArgTysRev)));
                 cellSet(gsArgValsRev, Cons(gsVal, cellGet(gsArgValsRev)));
                 cellSet(pIdx, i + 1);
@@ -4821,7 +4869,10 @@ def tryEmitIntrinsic(
         let argTerm = nthArgTerm(args, 0);
         let argTy = schemeBody(argTerm.tscm);
         let v = genExpr(mctx, fctx, argTerm, locals, false);
-        let rawPtr = if (isGcPointerType(argTy)) v else boxGeishaValue(mctx, fctx, v, argTy);
+        let rawPtr =
+            if (isVoidGeishaType(argTy)) emitAssign(fctx, "call ptr @gc_alloc_atomic(i64 8)")
+            else if (isGcPointerType(argTy)) v
+            else boxGeishaValue(mctx, fctx, v, argTy);
         Some(emitAssign(fctx, "call i64 @gc_handle_new(ptr " + rawPtr + ")"))
     } else if (name == "gcHandleGet" || name == "gcDeref") {
         let h = genExpr(mctx, fctx, nthArgTerm(args, 0), locals, false);
@@ -4836,6 +4887,13 @@ def tryEmitIntrinsic(
         let h = genExpr(mctx, fctx, nthArgTerm(args, 0), locals, false);
         let r32 = emitAssign(fctx, "call i32 @gc_handle_is_valid(i64 " + h + ")");
         Some(emitAssign(fctx, "icmp ne i32 " + r32 + ", 0"))
+    } else if (name == "__gcHandleTryGetPtr") {
+        let h = genExpr(mctx, fctx, nthArgTerm(args, 0), locals, false);
+        Some(emitAssign(fctx, "call ptr @gc_handle_try_get(i64 " + h + ")"))
+    } else if (name == "__gcUnboxHandlePtr") {
+        let rawPtr = genExpr(mctx, fctx, nthArgTerm(args, 0), locals, false);
+        if (isGcPointerType(retTy)) Some(rawPtr)
+        else Some(unboxGeishaValue(fctx, rawPtr, retTy))
     } else if (name == "gcHandleRaw") {
         Some(genExpr(mctx, fctx, nthArgTerm(args, 0), locals, false))
     } else if (name == "gcTrim") {
@@ -6021,7 +6079,7 @@ def genExprWithOwnedResult(
                         };
                         match retMode {
                             CAbiRetVoid -> "0",
-                            _ -> emitWrapTransparentNewtype(fctx, extRetTy, innerResVal),
+                            _ -> emitWrapTransparentNewtype(mctx, fctx, extRetTy, innerResVal),
                         }
                     },
                     None -> {

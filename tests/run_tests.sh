@@ -2643,8 +2643,113 @@ def main(): Void = {
 }
 EOF
 T34B_ULET=$("$GEISHA_BIN" check "$TMP_DIR/t34b_unused_res_let.gsa" 2>&1)
-if ! echo "$T34B_ULET" | grep -q "unused 'Result' binding"; then
-    echo "FAIL [unused_result_let]: expected unused Result binding warning, got: $T34B_ULET" >&2
+if ! echo "$T34B_ULET" | grep -q "warning\[unused-result\]"; then
+    echo "FAIL [unused_result_let]: expected warning[unused-result], got: $T34B_ULET" >&2
+    exit 1
+fi
+
+# Astra Round 1 regression checks:
+# 1. Nested GCHandle, gcPin(()), gcPin(ptrNull()), atomic gcTryDeref, nested CFnPtr extern ptr,
+#    boxed >64B transparent newtype export, generic Wrap Float CStruct HFA, & ObjC String='*' encoding
+cat > "$TMP_DIR/t34b_r2_reg.gsa" << 'EOF'
+use std.option.{Option, Some, None}
+use std.str.intToStr
+use sys.ffi.gcTryDeref
+
+data Wrap a (a)
+data Result(Int)
+
+extern data Big9 { a0: Int64, a1: Int64, a2: Int64, a3: Int64, a4: Int64, a5: Int64, a6: Int64, a7: Int64, a8: Int64 }
+data WrapBig(Big9)
+
+pub extern "gs_test_wrap_big_id" def wrapBigId(w: WrapBig): WrapBig = w
+
+extern data GenericPt { x: Wrap Float, y: Wrap Float }
+pub extern "gs_test_generic_pt_sum" def genericPtSum(p: GenericPt): Float =
+    match (p.x, p.y) { (Wrap(a), Wrap(b)) -> a + b }
+
+def idInt(x: Int): Int = x
+def applyNestedCb(cb: CFnPtr (Int -> Int), x: Int): Int = { let _ = cb; x + 1 }
+extern ptr def callNestedFp(fp: CFnPtr ((CFnPtr (Int -> Int), Int) -> Int), cb: CFnPtr (Int -> Int), x: Int): Int
+
+def objcStrImp(self: Ptr, _cmd: Ptr, s: String): Void = { let _ = self; let _ = _cmd; let _ = s; () }
+
+def main(): Void = {
+    // Nested GCHandle + Void + ptrNull
+    let hInner = gcPin(37);
+    let hOuter = gcPin(hInner);
+    let innerGot = gcDeref(hOuter);
+    let v = gcDeref(innerGot);
+    let hUnit = gcPin(());
+    let uValid = gcHandleIsValid(hUnit);
+    let hNull = gcPin(ptrNull());
+    let nValid = gcHandleIsValid(hNull);
+    gcUnpin(hOuter);
+    gcUnpin(hInner);
+    gcUnpin(hUnit);
+    gcUnpin(hNull);
+
+    // User-defined Result(Int) must not trigger std.result.Result warning
+    let localRes = Result(9);
+
+    // Nested CFnPtr extern ptr
+    let nRes = callNestedFp(cFnPtrTyped(applyNestedCb), cFnPtrTyped(idInt), 41);
+
+    // ObjC String -> '*' encoding
+    let sEnc = objcMethodEncoding(objcStrImp);
+
+    printLn(intToStr(v) + "|" + (if (uValid && nValid) "ok" else "bad") + "|" + intToStr(nRes) + "|" + sEnc)
+}
+EOF
+"$GEISHA_BIN" "$TMP_DIR/t34b_r2_reg.gsa" -o "$TMP_DIR/t34b_r2_reg"
+T34B_R2_OUT=$("$TMP_DIR/t34b_r2_reg")
+if [ "$T34B_R2_OUT" != "37|ok|42|v@:*" ]; then
+    echo "FAIL [ffi_safety_r2_reg]: got '$T34B_R2_OUT', expected '37|ok|42|v@:*'" >&2
+    exit 1
+fi
+
+# Verify GenericPt (Wrap Float fields) lowers to floating-point ABI ([2 x double] on arm64, double on x86_64)
+"$GEISHA_BIN" -e "$TMP_DIR/t34b_r2_reg.gsa" -o "$TMP_DIR/t34b_r2_reg.ll"
+if ! grep -q "define .*@gs_test_generic_pt_sum.*double" "$TMP_DIR/t34b_r2_reg.ll"; then
+    echo "FAIL [generic_wrap_float_cabi]: expected double/HFA ABI for GenericPt in LLVM IR" >&2
+    exit 1
+fi
+
+# Polymorphic NoScoped escape through generic wrapper must be rejected
+cat > "$TMP_DIR/t34b_poly_noscoped.gsa" << 'EOF'
+def wrapPin(x: a): GCHandle a = gcPin(x)
+def main(): Void = withAlloca(16, (sp) -> { let h = wrapPin(sp); gcUnpin(h) })
+EOF
+if "$GEISHA_BIN" check "$TMP_DIR/t34b_poly_noscoped.gsa" >/dev/null 2>&1; then
+    echo "FAIL [poly_noscoped_rejected]: polymorphic wrapPin(ScopedPtr) should be rejected" >&2
+    exit 1
+fi
+
+# Polymorphic extern ptr & polymorphic cFnPtrTyped must be rejected at frontend
+cat > "$TMP_DIR/t34b_poly_extptr.gsa" << 'EOF'
+extern ptr def polyCall(fp: CFnPtr (a -> a), x: a): a
+def main(): Void = ()
+EOF
+if "$GEISHA_BIN" check "$TMP_DIR/t34b_poly_extptr.gsa" >/dev/null 2>&1; then
+    echo "FAIL [poly_extptr_rejected]: polymorphic extern ptr should be rejected" >&2
+    exit 1
+fi
+
+cat > "$TMP_DIR/t34b_poly_cfnptr.gsa" << 'EOF'
+def identity(x: a): a = x
+def main(): Void = { let _ = cFnPtrTyped(identity); () }
+EOF
+if "$GEISHA_BIN" check "$TMP_DIR/t34b_poly_cfnptr.gsa" >/dev/null 2>&1; then
+    echo "FAIL [poly_cfnptr_rejected]: polymorphic cFnPtrTyped(identity) should be rejected" >&2
+    exit 1
+fi
+
+# WasmGC must explicitly reject GCHandle primitives instead of returning silent defaults
+cat > "$TMP_DIR/t34b_wgc_handle.gsa" << 'EOF'
+def main(): Void = { let h = gcPin(37); gcUnpin(h) }
+EOF
+if "$GEISHA_BIN" build --target wasm-gc "$TMP_DIR/t34b_wgc_handle.gsa" -o "$TMP_DIR/t34b_wgc_handle.wasm" >/dev/null 2>&1; then
+    echo "FAIL [wasmgc_gchandle_rejected]: GCHandle on wasm-gc should fail explicitly at compile time" >&2
     exit 1
 fi
 
@@ -2765,6 +2870,23 @@ EOF
         exit 1
     fi
     echo "PASS [apple_wildcard_entitlements_rejected]: wildcard keychain-access-groups rejected before codesign"
+    PASS=$((PASS + 1))
+
+    # Verify XML comment containing wildcard does not cause false-positive rejection
+    cat > "$MAC_APP_DIR/comment.entitlements" << 'EOF'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>keychain-access-groups</key>
+  <array>
+    <!-- Do not use LBDWT733YM.* here -->
+    <string>LBDWT733YM.com.geisha.test</string>
+  </array>
+</dict></plist>
+EOF
+    sed -i '' 's/bad\.entitlements/comment.entitlements/' "$MAC_APP_DIR/geisha.toml"
+    (cd "$MAC_APP_DIR" && "$ABS_GEISHA_BIN" build --target macos-app --runtime "$ABS_GEISHA_RT")
+    echo "PASS [apple_comment_entitlements_ok]: XML comment with wildcard ignored cleanly"
     PASS=$((PASS + 1))
 
     # Also verify pure-Geisha iOS Simulator `.appex` extension packaging when iOS sim runtime is built
