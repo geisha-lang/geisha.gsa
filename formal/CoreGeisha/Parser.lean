@@ -472,6 +472,18 @@ private def parseRegionCertificate : SExpr → Except String RegionCertificate
     return .callee (← expectStr fn) (← expectStr family)
   | _ => .error "invalid scope-region certificate"
 
+private def parseScopeArrayStorage : SExpr → Except String ScopeArrayStorage
+  | .atom "pointer-array" => .ok .pointerArray
+  | .atom "noscan-array" => .ok .noscanArray
+  | .atom "gc-array" => .ok .gcArray
+  | _ => .error "invalid scoped array storage category"
+
+private def parseScopeArrayLayout : SExpr → Except String ScopeArrayLayoutSpec
+  | .list [.atom "array-layout", allocator, storage, stride, .list (.atom "slots" :: offsets)] =>
+    return ⟨← expectStr allocator,
+      ⟨← parseScopeArrayStorage storage, ← expectNat stride, ← offsets.mapM expectNat⟩⟩
+  | _ => .error "invalid scoped array layout"
+
 private def parseProgramSections (sects : List SExpr) : Except String Program := do
   let mut adts : Option (List AdtDef) := none
   let mut funs : Option (List FunDef) := none
@@ -482,6 +494,7 @@ private def parseProgramSections (sects : List SExpr) : Except String Program :=
   let mut vcgFormat : Nat := 1
   let mut containers : List ContainerSpec := []
   let mut regions : List RegionCertificate := []
+  let mut arrayLayouts : List ScopeArrayLayoutSpec := []
   for s in sects do
     match s with
     | .list [.atom "vcg-format", n] =>
@@ -496,6 +509,8 @@ private def parseProgramSections (sects : List SExpr) : Except String Program :=
       stackAllocs := ← xs.mapM parseStackSpec
     | .list (.atom "container-plans" :: xs) =>
       containers := ← xs.mapM parseContainerSpec
+    | .list (.atom "array-layouts" :: xs) =>
+      arrayLayouts := arrayLayouts ++ (← xs.mapM parseScopeArrayLayout)
     | .list (.atom "region-plans" :: xs) =>
       regions := regions ++ (← xs.mapM parseRegionCertificate)
     | .list (.atom "gc-masks" :: xs) =>
@@ -507,6 +522,15 @@ private def parseProgramSections (sects : List SExpr) : Except String Program :=
   | some a, some f =>
     checkContainerPlans a f containers
     checkRegionPlans a f regions
+    let ctx : ScopeArrayContext := ⟨a, gcMasks, externs, arrayLayouts⟩
+    if !noDupIdents (arrayLayouts.map (·.allocator)) then
+      throw "duplicate scoped array layout"
+    if !arrayLayouts.isEmpty && !hasGcMasks then
+      throw "scoped arrays require the GC ABI declarations"
+    for spec in arrayLayouts do
+      if (checkedScopeArrayLayout ctx spec.allocator).isNone then
+        throw s!"invalid scoped array layout for '{spec.allocator}'"
+    checkContainerArrayLayouts ctx f containers
     pure {
       adts := a
       funs := f
@@ -515,12 +539,14 @@ private def parseProgramSections (sects : List SExpr) : Except String Program :=
       gcMasks := gcMasks
       hasGcMasks := hasGcMasks
       vcgFormat := vcgFormat
+      arrayLayouts := arrayLayouts
     }
   | _, _ =>
     throw "program requires both (adts ...) and (funs ...) sections"
 
 private def parseScopedKind : SExpr → Except String ScopeAllocKind
   | .atom "array" => .ok .array
+  | .atom "aggregate-array" => .ok .pointerArray
   | .atom "bytes" => .ok .bytes
   | .atom "string" => .ok .string
   | _ => .error "unknown scoped allocation kind"
@@ -531,7 +557,7 @@ private def parseScopedStrategy : SExpr → Except String ScopeAllocStrategy
   | .list [.atom "scratch", bytes] => return .scratch (← expectNat bytes)
   | _ => .error "unknown scoped allocation strategy"
 
-private partial def checkScopeAnnotations (externs : List ExternDecl) (seen : List Ident) :
+private partial def checkScopeAnnotations (ctx : ScopeArrayContext) (seen : List Ident) :
     SExpr → Except String (Nat × List Ident)
   | .list [.atom "scope-let", k, s, x, init, body] => do
     let kind ← parseScopedKind k
@@ -541,18 +567,18 @@ private partial def checkScopeAnnotations (externs : List ExternDecl) (seen : Li
       throw s!"duplicate scope allocation binding '{binding}' in function"
     let value ← parseExpr init
     let continuation ← parseExpr body
-    if !checkScopeLet externs kind strategy binding value continuation then
+    if !checkScopeCertificate ctx kind strategy binding value continuation then
       throw s!"invalid scope allocation for '{binding}': initializer, strategy, or lifetime"
-    let (initializers, initSeen) ← checkScopeAnnotations externs (binding :: seen) init
-    let (bodyCount, bodySeen) ← checkScopeAnnotations externs initSeen body
+    let (initializers, initSeen) ← checkScopeAnnotations ctx (binding :: seen) init
+    let (bodyCount, bodySeen) ← checkScopeAnnotations ctx initSeen body
     return (1 + initializers + bodyCount, bodySeen)
   | .list [.atom "fun", _, _, _, body]
   | .list [.atom "lam", _, _, _, body]
   | .list [.atom "lam", _, _, body] => do
-    let (count, _) ← checkScopeAnnotations externs [] body
+    let (count, _) ← checkScopeAnnotations ctx [] body
     return (count, seen)
   | .list items => items.foldlM (fun (total, names) item => do
-      let (count, nextNames) ← checkScopeAnnotations externs names item
+      let (count, nextNames) ← checkScopeAnnotations ctx names item
       return (total + count, nextNames)) (0, seen)
   | _ => .ok (0, seen)
 
@@ -563,7 +589,7 @@ def parseProgram (src : String) : Except String Program := do
     match sexpr with
     | .list (.atom "program" :: sects) => do
       let prog ← parseProgramSections sects
-      let (scopedAllocs, _) ← checkScopeAnnotations prog.externs [] sexpr
+      let (scopedAllocs, _) ← checkScopeAnnotations prog.scopeArrayContext [] sexpr
       return { prog with scopedAllocs }
     | other => .error s!"expected (program ...), got {repr other}"
   | _ => .error "trailing tokens after top-level program"

@@ -31,9 +31,10 @@ use core.{
     TmLit, TmVar, TmGlobalVar, TmTuple, TmBlock, TmMakeCls, TmApplyCls, TmApplyDir,
     TmBin, TmUn, TmLet, TmIf, TmWhile, TmMatch, TmMakeData, TmGetTag,
     FunDef, GlobalValDef, EscapeInfo, CoreProgram, extractTypeArgs,
-    ScalarArray, RawBytes, CopiedString, ScopeStack, ScopeScratch, ScopeFree, scopedAllocPlan, scopeSlotLimit, isScopePrimitive, ContainerGroup, ContainerCell, ScopeRegion, regionScopeNamed
+    ScalarArray, PointerArray, RawBytes, CopiedString, ScopeStack, ScopeScratch, ScopeFree, scopedAllocPlan, scopeSlotLimit, isScopePrimitive, ContainerGroup, ContainerCell, ScopeRegion, regionScopeNamed
 }
-use codegen.{initCodegenLayoutContext, computeCodegenVariantGcMaskSExpr, parseSimdType}
+use codegen.{initCodegenLayoutContext, computeCodegenVariantGcMaskSExpr, parseSimdType,
+    nativeScopedArrayLayout, ScopedArrayLayout}
 
 data DumpCtx {
     MkDumpCtx {
@@ -62,6 +63,8 @@ data DumpCtx {
         dcScopeAliases: Cell (List (String, String, String)),
         dcContainerClones: StrMap (List (String, String)),
         dcRegionPlans: StringBuf,
+        dcArrayLayouts: StringBuf,
+        dcLayoutNames: StrMap Bool,
         dcErr: Cell (Option String),
     },
 }
@@ -2400,6 +2403,53 @@ def emitRecClsSelfLam(
     bufPushStr(b, "))")
 }
 
+def emitArrayOffsetList(out: StringBuf, offsets: List Int): Void = match offsets {
+    Nil -> (),
+    Cons(offset, rest) -> {
+        bufPushStr(out, " " + intToStr(offset));
+        emitArrayOffsetList(out, rest)
+    },
+}
+
+def recordScopedArrayLayout(ctx: DumpCtx, value: TaggedTerm): Void = match value.tnode {
+    TmLet(_, _, body) -> recordScopedArrayLayout(ctx, body),
+    TmApplyDir(vd, args) if (vd.vname == "arrayNew" || vd.vname == "arrayNewZeroed") ->
+        match schemeBody(value.tscm) {
+            TyComp(TyCon("MutArray"), element) -> {
+                let name = getOrRegisterCoreExtern(ctx, vd.vname, args, schemeBody(value.tscm));
+                if (!strMapContains(ctx.dcLayoutNames, name)) {
+                    strMapInsert(ctx.dcLayoutNames, name, true);
+                    let out = ctx.dcArrayLayouts;
+                    bufPushStr(out, "    (array-layout ");
+                    pushQuotedStr(out, name);
+                    match nativeScopedArrayLayout(element) {
+                        Some(layout) -> {
+                            let noscan = match layout.salPointerOffsets { Nil -> true, _ -> false };
+                            bufPushStr(out, if (noscan) " noscan-array " else " pointer-array ");
+                            bufPushStr(out, intToStr(layout.salStride) + " (slots");
+                            emitArrayOffsetList(out, layout.salPointerOffsets);
+                            bufPushByte(out, 41)
+                        },
+                        None -> bufPushStr(out, " gc-array 0 (slots)"),
+                    };
+                    bufPushStr(out, ")\n")
+                } else ()
+            },
+            _ -> (),
+        },
+    _ -> (),
+}
+
+def recordOwnedArrayLayout(ctx: DumpCtx, owner: String, name: String, value: TaggedTerm): Void =
+    match strMapGet(ctx.dcProg.coreEscape.escContainerPlans, owner) {
+        Some(plan) if (strMapContains(plan.cpOwnedValues, name)) -> recordScopedArrayLayout(ctx, value),
+        Some(plan) if (strMapContains(plan.cpOwnedCells, name)) -> match value.tnode {
+            TmApplyDir(vd, Cons(init, Nil)) if (vd.vname == "cellNew") -> recordScopedArrayLayout(ctx, init),
+            _ -> (),
+        },
+        _ -> (),
+    }
+
 def emitCoreTerm(ctx: DumpCtx, b: StringBuf, tm: TaggedTerm): Void = match tm.tnode {
     TmLit(l) -> emitCoreLit(ctx, b, l, schemeBody(tm.tscm)),
     TmVar(x) -> {
@@ -2908,12 +2958,14 @@ def emitCoreTerm(ctx: DumpCtx, b: StringBuf, tm: TaggedTerm): Void = match tm.tn
     },
     TmLet(vd, e1, e2) -> {
         let owner = cellGet(ctx.dcCurFn);
+        recordOwnedArrayLayout(ctx, owner, vd.vname, e1);
         let name = match scopedAllocPlan(ctx.dcProg.coreEscape, owner, vd.vname) {
             None -> { bufPushStr(b, "(let "); cloneDumpBinding(ctx, vd.vname, false) },
             Some(plan) -> {
                 bufPushStr(b, "(scope-let ");
                 bufPushStr(b, match plan.sapKind {
-                    ScalarArray -> "array ",
+                    ScalarArray -> { recordScopedArrayLayout(ctx, e1); "array " },
+                    PointerArray -> { recordScopedArrayLayout(ctx, e1); "aggregate-array " },
                     RawBytes -> "bytes ",
                     CopiedString -> "string ",
                 });
@@ -3750,9 +3802,12 @@ def dumpCoreProgramSExprWithRootsOpt(prog: CoreProgram, extraRootsOpt: Option (L
         dcScopeAliases: cellNew(Nil),
         dcContainerClones: strMapNew(),
         dcRegionPlans: bufNew(),
+        dcArrayLayouts: bufNew(),
+        dcLayoutNames: strMapNew(),
         dcErr: cellNew(None),
     };
 
+    initCodegenLayoutContext(prog);
     let funsBuf = bufNew();
     let stackBuf = bufNew();
     let containerBuf = bufNew();
@@ -3920,7 +3975,6 @@ def dumpCoreProgramSExprWithRootsOpt(prog: CoreProgram, extraRootsOpt: Option (L
         }
     };
 
-    initCodegenLayoutContext(prog);
     let adtsBuf = bufNew();
     let gcMasksBuf = bufNew();
     let adtOrder = listRev(cellGet(ctx.dcInstAdtOrder));
@@ -4004,6 +4058,10 @@ def dumpCoreProgramSExprWithRootsOpt(prog: CoreProgram, extraRootsOpt: Option (L
             if (bufLen(containerBuf) > 0) {
                 bufPushStr(out, "  )\n  (container-plans\n");
                 bufPushStr(out, bufToString(containerBuf))
+            } else ();
+            if (bufLen(ctx.dcArrayLayouts) > 0) {
+                bufPushStr(out, "  )\n  (array-layouts\n");
+                bufPushStr(out, bufToString(ctx.dcArrayLayouts))
             } else ();
             if (bufLen(ctx.dcRegionPlans) > 0) {
                 bufPushStr(out, "  )\n  (region-plans\n");

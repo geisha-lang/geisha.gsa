@@ -362,6 +362,83 @@ private def pendingAt (memory : OwnershipMemory) (generation : Nat) (name : Iden
   if memory.current.any (fun block => block.generation == generation) then memory.staged.lookup name
   else none
 
+/-! ## Registered storage during a replacement
+
+The staging stack supplies the payload written by the checked Core operations.
+Publishing moves that registered array into the Cell and records the old
+generation for a subsequent unlink. Only a retiring generation can be unlinked.
+-/
+
+structure PointerReplacementFrame where
+  current : ActiveBuffer
+  pending : Option ActiveBuffer := none
+  retiring : Option ActiveBuffer := none
+
+def PointerReplacementFrame.roots (frame : PointerReplacementFrame)
+    (words : Array Expr → List Word) (other : List ObjId) : List ObjId :=
+  let arrays := frame.current :: frame.pending.toList ++ frame.retiring.toList
+  threadPointerRoots (arrays.map (words ∘ ActiveBuffer.payload)) other
+
+inductive PointerReplacementStep where
+  | publish
+  | unlink (generation : Nat)
+
+def PointerReplacementFrame.step (frame : PointerReplacementFrame) :
+    PointerReplacementStep → Option PointerReplacementFrame
+  | .publish =>
+    match frame.pending, frame.retiring with
+    | some next, none => some ⟨next, none, some frame.current⟩
+    | _, _ => none
+  | .unlink generation =>
+    match frame.retiring with
+    | some old =>
+      if old.generation == generation && frame.current.generation != generation then
+        some { frame with retiring := none }
+      else none
+    | none => none
+
+def registeredReplacement (memory : OwnershipMemory) (generation : Nat) (name : Ident) :
+    Option PointerReplacementFrame := do
+  let current ← memory.current
+  let payload ← pendingAt memory generation name
+  return ⟨current, some ⟨generation + 1, payload⟩, none⟩
+
+structure PointerReplacementTrace where
+  beforePublish : PointerReplacementFrame
+  afterPublish : PointerReplacementFrame
+  afterUnlink : PointerReplacementFrame
+
+/-- This is the implementation used by the managed `.replace` action.
+    The registered replacement comes from a prior `.stage` and any
+    intervening writes to its staged payload. -/
+def lowerPointerReplacement (memory : OwnershipMemory) (generation : Nat) (name : Ident) :
+    Option PointerReplacementTrace := do
+  let before ← registeredReplacement memory generation name
+  let published ← before.step .publish
+  let released ← published.step (.unlink generation)
+  return ⟨before, published, released⟩
+
+private theorem lowerPointerReplacement_staged
+    {memory : OwnershipMemory} {previous : ActiveBuffer} {payload : Array Expr} {name : Ident}
+    (active : memory.current = some previous) (staged : memory.staged.lookup name = some payload) :
+    let next : ActiveBuffer := ⟨previous.generation + 1, payload⟩
+    lowerPointerReplacement memory previous.generation name =
+      some ⟨⟨previous, some next, none⟩, ⟨next, none, some previous⟩, ⟨next, none, none⟩⟩ := by
+  simp [lowerPointerReplacement, registeredReplacement, pendingAt, active, staged,
+    PointerReplacementFrame.step]
+
+private theorem updateStaged_lookup (name : Ident) (old payload : Array Expr)
+    (buffers : StagedBuffers) (found : buffers.lookup name = some old) :
+    (updateStaged name payload buffers).lookup name = some payload := by
+  induction buffers with
+  | nil => simp at found
+  | cons entry rest ih =>
+    rcases entry with ⟨key, previous⟩
+    by_cases eq : name == key
+    · simp [updateStaged, List.lookup, eq]
+    · simp [updateStaged, List.lookup, eq] at found ⊢
+      exact ih found
+
 private def interpretOwnership (keepHistory : Bool) (memory : OwnershipMemory) :
     OwnershipAction → Except (Sum ScopedFault Trap) OwnershipMemory
   | .access generation primitive => do
@@ -380,15 +457,12 @@ private def interpretOwnership (keepHistory : Bool) (memory : OwnershipMemory) :
       staged := updateStaged name updated memory.staged
       observed := observation :: memory.observed }
   | .replace generation name => do
-    let some current := memory.current | .error (.inl .dangling)
-    if current.generation != generation then .error (.inl .dangling)
-    else
-      let some payload := memory.staged.lookup name | .error (.inl .dangling)
-      -- The slot remains until lexical exit. Advancing the generation
-      -- invalidates every reference to the staged allocation.
-      .ok { memory with
-        current := some ⟨generation + 1, payload⟩
-        retired := if keepHistory then current :: memory.retired else [] }
+    let some trace := lowerPointerReplacement memory generation name | .error (.inl .dangling)
+    -- The logical staged alias stays until lexical exit. Advancing the
+    -- generation makes it inaccessible. The new array is already published.
+    .ok { memory with
+      current := some trace.afterUnlink.current
+      retired := if keepHistory then trace.beforePublish.current :: memory.retired else [] }
   | .unstage name =>
     match memory.staged with
     | (key, _) :: rest =>
@@ -414,6 +488,81 @@ def runOwnership (keepHistory close : Bool) (memory : OwnershipMemory) :
   | action :: rest => do
     let next ← interpretOwnership keepHistory memory action
     runOwnership keepHistory close next rest
+
+theorem stage_registers_pointer_replacement
+    (memory : OwnershipMemory) (current : ActiveBuffer) (name : Ident) (payload : Array Expr)
+    (active : memory.current = some current) :
+    ∃ staged, interpretOwnership false memory (.stage name payload) = .ok staged ∧
+      registeredReplacement staged current.generation name =
+        some ⟨current, some ⟨current.generation + 1, payload⟩, none⟩ := by
+  refine ⟨{ memory with staged := (name, payload) :: memory.staged }, rfl, ?_⟩
+  simp [registeredReplacement, pendingAt, active, List.lookup]
+
+/-- The staged array remains registered both before and after a write made
+    during copying. The old array is still the published Cell at these points. -/
+theorem pending_access_preserves_registered_arrays
+    (memory : OwnershipMemory) (current : ActiveBuffer) (name : Ident)
+    (payload updated : Array Expr) (op : ContainerPrimitive) (observed : Expr)
+    (active : memory.current = some current)
+    (staged : memory.staged.lookup name = some payload)
+    (access : containerPrimitiveStep op payload = some (observed, updated)) :
+    ∃ written, interpretOwnership false memory (.pending current.generation name op) = .ok written ∧
+      registeredReplacement memory current.generation name =
+        some ⟨current, some ⟨current.generation + 1, payload⟩, none⟩ ∧
+      registeredReplacement written current.generation name =
+        some ⟨current, some ⟨current.generation + 1, updated⟩, none⟩ := by
+  let written : OwnershipMemory := { memory with
+    staged := updateStaged name updated memory.staged
+    observed := observed :: memory.observed }
+  refine ⟨written, ?_, ?_, ?_⟩
+  · simp [interpretOwnership, pendingAt, active, staged, access, Pure.pure, Except.pure, written]
+  · simp [registeredReplacement, pendingAt, active, staged]
+  · simp [registeredReplacement, pendingAt, active, written, updateStaged_lookup _ _ _ _ staged]
+
+theorem published_pointer_slot_is_root
+    (frame : PointerReplacementFrame) (words : Array Expr → List Word) (other : List ObjId)
+    {object : ObjId} (slot : Word.ptr (some object) ∈ words frame.current.payload) :
+    object ∈ frame.roots words other :=
+  activePointerSlot_isRoot (by simp [Function.comp_def]) slot
+
+theorem pending_pointer_slot_is_root
+    (frame : PointerReplacementFrame) (words : Array Expr → List Word) (other : List ObjId)
+    {pending : ActiveBuffer} {object : ObjId} (registered : frame.pending = some pending)
+    (slot : Word.ptr (some object) ∈ words pending.payload) :
+    object ∈ frame.roots words other :=
+  activePointerSlot_isRoot (by simp [Function.comp_def, registered]) slot
+
+theorem retiring_pointer_slot_is_root
+    (frame : PointerReplacementFrame) (words : Array Expr → List Word) (other : List ObjId)
+    {retiring : ActiveBuffer} {object : ObjId} (registered : frame.retiring = some retiring)
+    (slot : Word.ptr (some object) ∈ words retiring.payload) :
+    object ∈ frame.roots words other :=
+  activePointerSlot_isRoot (by simp [Function.comp_def, registered]) slot
+
+theorem release_before_pointer_publication_is_invalid
+    (frame : PointerReplacementFrame) (staged : frame.retiring = none) :
+    (frame.step (.unlink frame.current.generation) >>= (·.step .publish)) = none := by
+  simp [PointerReplacementFrame.step, staged]
+
+theorem pointerArrayReplacement_publishes_staged_payload
+    (memory : OwnershipMemory) (previous : ActiveBuffer) (replacement : Array Expr)
+    (name : Ident) (active : memory.current = some previous)
+    (staged : memory.staged.lookup name = some replacement) :
+    let next : ActiveBuffer := ⟨previous.generation + 1, replacement⟩
+    runOwnership false false memory [.replace previous.generation name] =
+      .ok { memory with current := some next, retired := [] } := by
+  simp [runOwnership, interpretOwnership, exitOwnership,
+    lowerPointerReplacement_staged active staged, Bind.bind, Except.bind]
+
+theorem replaced_pointer_array_access_is_dangling
+    (memory : OwnershipMemory) (previous : ActiveBuffer) (replacement : Array Expr)
+    (name : Ident) (active : memory.current = some previous)
+    (staged : memory.staged.lookup name = some replacement)
+    (access : ContainerPrimitive) :
+    runOwnership false false memory [.replace previous.generation name, .access previous.generation access] =
+      .error (.inl .dangling) := by
+  simp [runOwnership, interpretOwnership, lowerPointerReplacement_staged active staged,
+    activeAt, Option.filter, Bind.bind, Except.bind]
 
 /-- The ordinary store and the managed heap view advance together. The
     managed view supplies return values for ownership primitives. -/
@@ -622,6 +771,36 @@ inductive ExecuteOwnership (values : OwnershipValues σ) (callees : OwnershipCal
 /-- Every statically live fresh alias has a slot in the staging stack. -/
 def HasStagedAliases (live : LiveAliases) (stages : List Ident) : Prop :=
   ∀ name, live.lookup name = some true → name ∈ stages
+
+/-- A replacement accepted by the checker uses an actually registered name.
+    Its lowered trace keeps the old and the staged payload reachable before
+    publishing, and the new payload reachable on both sides of unlink. -/
+theorem checkedReplace_retains_pointer_roots {live name memory previous stable}
+    (checked : checkOwnershipFlow live (.replace name) = some stable)
+    (stages : HasStagedAliases live (memory.staged.map Prod.fst))
+    (active : memory.current = some previous)
+    (words : Array Expr → List Word) (other : List ObjId) :
+    ∃ trace payload,
+      lowerPointerReplacement memory previous.generation name = some trace ∧
+      (trace.beforePublish.step (.unlink previous.generation) >>= (·.step .publish)) = none ∧
+      (∀ object, Word.ptr (some object) ∈ words previous.payload →
+        object ∈ trace.beforePublish.roots words other ∧
+        object ∈ trace.afterPublish.roots words other) ∧
+      (∀ object, Word.ptr (some object) ∈ words payload →
+        object ∈ trace.beforePublish.roots words other ∧
+        object ∈ trace.afterPublish.roots words other ∧
+        object ∈ trace.afterUnlink.roots words other) := by
+  by_cases fresh : live.lookup name = some true
+  · obtain ⟨payload, found⟩ := lookupStaged (stages name fresh)
+    let next : ActiveBuffer := ⟨previous.generation + 1, payload⟩
+    refine ⟨⟨⟨previous, some next, none⟩, ⟨next, none, some previous⟩, ⟨next, none, none⟩⟩,
+      payload, lowerPointerReplacement_staged active found, rfl, ?_, ?_⟩
+    · intro _ slot
+      exact ⟨published_pointer_slot_is_root _ _ _ slot, retiring_pointer_slot_is_root _ _ _ rfl slot⟩
+    · intro _ slot
+      exact ⟨pending_pointer_slot_is_root _ _ _ rfl slot,
+        published_pointer_slot_is_root _ _ _ slot, published_pointer_slot_is_root _ _ _ slot⟩
+  · simp [checkOwnershipFlow, fresh] at checked
 
 private inductive LiveActions : List Ident → Nat → List OwnershipAction → List Ident → Nat → Prop where
   | empty : LiveActions stages n [] stages n
@@ -1054,7 +1233,10 @@ private theorem liveActions_simulate {before after generation finish actions}
         using ih initial history (value :: seen) (updateStaged name updated staged) named
   | @replace _ name generation _ _ _ member _ ih =>
     obtain ⟨payload, payloadAt⟩ := lookupStaged (domain.symm ▸ member)
-    simpa [ownershipAgreement, runOwnership, interpretOwnership, payloadAt, Bind.bind, Except.bind]
+    have lowered (past : List ActiveBuffer) := lowerPointerReplacement_staged
+      (memory := ⟨some ⟨generation, initial⟩, past, seen, staged⟩)
+      (previous := ⟨generation, initial⟩) rfl payloadAt
+    simpa [ownershipAgreement, runOwnership, interpretOwnership, lowered, Bind.bind, Except.bind]
       using ih payload (⟨generation, initial⟩ :: history) seen staged domain
   | @unstage stages _ _ _ _ name _ ih =>
     cases staged with

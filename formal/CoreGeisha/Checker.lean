@@ -6,6 +6,7 @@ import CoreGeisha.Concurrency
 import CoreGeisha.Exhaustive
 import CoreGeisha.Escape
 import CoreGeisha.GC
+import CoreGeisha.ScopeAlloc
 
 /-!
 # Core Geisha: Unified Verified Executable Checker
@@ -1333,8 +1334,40 @@ structure Program where
   gcMasks     : List AdtGcMaskSpec := []
   hasGcMasks  : Bool := false
   scopedAllocs : Nat := 0
+  arrayLayouts : List ScopeArrayLayoutSpec := []
   vcgFormat   : Nat := 1
   deriving Repr
+
+def Program.scopeArrayContext (prog : Program) : ScopeArrayContext :=
+  ⟨prog.adts, prog.gcMasks, prog.externs, prog.arrayLayouts⟩
+
+/-- Check both lifetime and the native layout selected for array storage. -/
+def checkScopeCertificate (ctx : ScopeArrayContext) (kind : ScopeAllocKind)
+    (strategy : ScopeAllocStrategy) (binding : Ident) (init body : Expr) : Bool :=
+  checkScopeLet ctx.externs kind strategy binding init body &&
+    match kind with
+    | .array | .pointerArray => (scopedArrayInitializer init >>= checkedScopeArrayLayout ctx).isSome
+    | _ => true
+
+theorem checkScopeCertificate_checksLifetime {ctx kind strategy binding init body}
+    (checked : checkScopeCertificate ctx kind strategy binding init body = true) :
+    checkScopeLet ctx.externs kind strategy binding init body = true := by
+  simp only [checkScopeCertificate, Bool.and_eq_true] at checked
+  exact checked.1
+
+theorem checkScopeCertificate_scansExactly {ctx strategy binding init body allocator}
+    (checked : checkScopeCertificate ctx .pointerArray strategy binding init body = true)
+    (allocation : scopedArrayInitializer init = some allocator) :
+    ∃ layout, checkedScopeArrayLayout ctx allocator = some layout ∧
+      expectedScopeAllocatorLayout ctx allocator = some layout ∧
+      ∀ words, WordsMatchLayout words layout.scanFlags →
+        scanScopedPointerLayout layout.scanFlags words = scopedPointerRoots words := by
+  simp only [checkScopeCertificate, Bool.and_eq_true] at checked
+  have valid : (checkedScopeArrayLayout ctx allocator).isSome = true := by
+    simpa [allocation] using checked.2
+  obtain ⟨layout, found⟩ := Option.isSome_iff_exists.mp valid
+  exact ⟨layout, found, checkedScopeArrayLayout_exact found,
+    fun _ matching => scanScopedPointerLayout_exact matching⟩
 
 def Program.allFuns (p : Program) : List FunDef :=
   p.funs ++ p.externs.map ExternDecl.toFunDef

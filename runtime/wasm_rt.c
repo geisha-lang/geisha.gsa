@@ -298,6 +298,19 @@ void *gc_alloc(int64_t bytes)
     return wasm_alloc_impl(bytes, 0, 1);
 }
 
+/* The frame-boundary wasm32 GC retains its ordinary heap-array layout. */
+void *gs_scoped_ptr_alloc(int64_t length, int64_t stride,
+                          const uint32_t *offsets, int64_t slot_count)
+{
+    (void)offsets;
+    (void)slot_count;
+    uint64_t bytes;
+    if (!wasm_pointer_array_bytes(length, stride, &bytes)) __builtin_trap();
+    uint64_t *array = wasm_alloc_impl((int64_t)bytes, 0, 1);
+    array[0] = (uint64_t)length;
+    return array;
+}
+
 void *gc_alloc_atomic(int64_t bytes)
 {
     return wasm_alloc_impl(bytes, 1, 1);

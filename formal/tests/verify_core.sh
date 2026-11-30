@@ -248,6 +248,7 @@ core = (root / "scoped.gscore").read_text()
 for expected in ('(scope-let array (stack 56) "fixed"',
                  '(scope-let bytes (stack 16) "raw"', '(scope-let array (scratch 256) "temporary"',
                  '(scope-let string (scratch 256) "slice"',
+                 '(scope-let aggregate-array free "pointers"',
                  '(scope-let array (stack 56) "collisionStack"',
                  '(scope-let array free "collisionHeap"'):
     assert expected in core, expected
@@ -255,7 +256,8 @@ for label, original, forged in (
     ("capacity", '(scope-let array (stack 56) "fixed"', '(scope-let array (stack 8) "fixed"'),
     ("capture", '(let "message"', '(scope-let string (scratch 256) "message"'),
     ("cross_iteration", '(let "escaping"', '(scope-let array (stack 12) "escaping"'),
-    ("heap_pointer", '(let "pointers"', '(scope-let array (scratch 256) "pointers"'),
+    ("heap_pointer", '(scope-let aggregate-array free "pointers"', '(scope-let array (scratch 256) "pointers"'),
+    ("pointer_stack", '(scope-let aggregate-array free "pointers"', '(scope-let aggregate-array (stack 256) "pointers"'),
 ):
     assert original in core, original
     (root / f"scoped_{label}.gscore").write_text(core.replace(original, forged))
@@ -272,7 +274,7 @@ duplicate = (
 )
 (root / "scoped_duplicate.gscore").write_text(core.replace("(funs", "(funs " + duplicate, 1))
 PYTHON
-for case in capacity capture cross_iteration heap_pointer; do
+for case in capacity capture cross_iteration heap_pointer pointer_stack; do
     if "$CHECKER_BIN" "$TMP_DIR/scoped_$case.gscore" > "$TMP_DIR/scoped_$case.log" 2>&1; then
         echo "FAIL [scoped_$case]: tampered scope allocation accepted" >&2
         exit 1
@@ -414,7 +416,9 @@ for case in scanned dangling missing branch_bind; do
 done
 "$GEISHA_BIN" verify --src-root . --fn groupWidth --fn scalarBufferPosition \
     --fn byteCopyPosition --fn advanceBufferEpoch --fn joinBufferEpoch src/unique_container.gsa
-"$GEISHA_BIN" verify --src-root . --fn containerCellFlagOffset src/codegen.gsa
+"$GEISHA_BIN" verify --src-root . --fn containerCellFlagOffset --fn scopedPointerSlotFits \
+    --dump-core "$TMP_DIR/pointer_layout.gscore" src/codegen.gsa
+"$CHECKER_BIN" --verify-vcg "$TMP_DIR/pointer_layout.gscore"
 
 sed 's/^= 2 <= fields \&\& fields <= 8$/= 1 <= fields \&\& fields <= 8/' \
     src/unique_container.gsa > "$TMP_DIR/container_wrong_width.gsa"
@@ -429,6 +433,103 @@ echo "PASS [container_width_lower_bound]"
 (cd formal && lake env lean tests/container_execution.lean)
 echo "PASS [container_execution_uses_core_operands]"
 
+"$GEISHA_BIN" --dump-core "$TMP_DIR/pointer_arrays.gscore" -o "$TMP_DIR/pointer_arrays" tests/pointer_array_scope.gsa
+test "$(GEISHA_GC_HEAP_WORDS=4096 GEISHA_THREADS=4 "$TMP_DIR/pointer_arrays")" = POINTER_ARRAY_SCOPE_OK
+"$CHECKER_BIN" "$TMP_DIR/pointer_arrays.gscore"
+python3 - "$TMP_DIR" <<'PYTHON'
+from pathlib import Path
+import re
+import sys
+
+root = Path(sys.argv[1])
+core = (root / "pointer_arrays.gscore").read_text()
+assert '(scope-let aggregate-array free "slots"' in core
+assert '(container "$gs$owned$0$0$std.vec.vecPush_String" (params 0 0)' in core
+assert '(container "$gs$owned$0$0$std.vec.vecPush_Token" (params 0 0)' in core
+assert '(group "basket" (owned "contents") (cell "count"))' in core
+claimed = re.search(r'^    \(array-layout "[^"]+" pointer-array 48 \(slots 16 32\)\)$', core, re.M)
+assert claimed, "expected native aggregate layout"
+original = claimed.group()
+assert re.search(r'^    \(array-layout "[^"]+" noscan-array 8 \(slots\)\)$', core, re.M)
+for label, replacement in (
+    ("stride", original.replace("pointer-array 48", "pointer-array 56")),
+    ("missing_slot", original.replace("(slots 16 32)", "(slots 16)")),
+    ("offset", original.replace("(slots 16 32)", "(slots 16 24)")),
+    ("category", original.replace("pointer-array 48 (slots 16 32)", "noscan-array 48 (slots)")),
+    ("absent_d2", ""),
+):
+    assert replacement != original
+    (root / f"pointer_{label}.gscore").write_text(core.replace(original, replacement, 1))
+
+move = re.search(r'^    \(array-layout "\$gs\$scope\$arrayNewZeroed[^"]*" pointer-array 24 \(slots 8\)\)$', core, re.M)
+assert move, "expected native Vec Token replacement layout"
+(root / "pointer_absent_d3.gscore").write_text(core.replace(move.group(), "", 1))
+lines = core.splitlines()
+publish = '(cell-set (var "contents") (var "grown"))'
+for i, line in enumerate(lines):
+    if '(fun "$gs$owned$0$0$append"' in line:
+        assert publish in line
+        stale = '(block ' + publish + ' (apply-dir "$gs$scope$arrayLen" (var "before")) (lit-unit))'
+        lines[i] = line.replace(publish, stale, 1)
+        break
+else:
+    raise AssertionError("expected a pointer-array replacement")
+(root / "pointer_dangling.gscore").write_text("\n".join(lines) + "\n")
+
+lines = core.splitlines()
+for i, line in enumerate(lines):
+    if '(fun "escaping"' in line:
+        assert '(let "returned"' in line
+        lines[i] = line.replace('(let "returned"', '(scope-let aggregate-array free "returned"', 1)
+        break
+else:
+    raise AssertionError("expected an escaping array allocation")
+(root / "pointer_escape.gscore").write_text("\n".join(lines) + "\n")
+PYTHON
+for case in dangling escape stride missing_slot offset category absent_d2 absent_d3; do
+    if "$CHECKER_BIN" "$TMP_DIR/pointer_$case.gscore" > "$TMP_DIR/pointer_$case.log" 2>&1; then
+        echo "FAIL [pointer_$case]: forged pointer array certificate accepted" >&2
+        exit 1
+    fi
+    grep -Eq 'invalid container ownership|invalid scope allocation|invalid (scoped|container) array layout' "$TMP_DIR/pointer_$case.log"
+    echo "PASS [tampered_pointer_${case}_rejected]"
+done
+
+
+# Native LLVM values and the Core ABI oracle agree past the old depth cutoff.
+"$GEISHA_BIN" --dump-core "$TMP_DIR/warm33.gscore" -o "$TMP_DIR/warm33" tests/warm33.gsa
+test "$(GEISHA_GC_HEAP_WORDS=4096 "$TMP_DIR/warm33")" = WARM33_OK
+"$CHECKER_BIN" "$TMP_DIR/warm33.gscore"
+python3 - "$TMP_DIR" <<'PYTHON'
+from pathlib import Path
+import re
+import sys
+
+root = Path(sys.argv[1])
+core = (root / "warm33.gscore").read_text()
+for name in ("N31", "N32", "N33", "N34"):
+    assert f'(adt-masks "{name}" (vmask 0 unboxed))' in core, name
+    decl = re.search(r'\(extern "([^"]+)" \(\("p0" int\)\) \(mut-array \(adt "' + name + r'"\)\)\)', core)
+    assert decl, name
+    allocator = decl.group(1)
+    layout = f'(array-layout "{allocator}" pointer-array 16 (slots 0 8))'
+    assert layout in core, name
+    if name == "N34":
+        forged = f'(array-layout "{allocator}" gc-array 0 (slots))'
+        (root / "warm33_bad_layout.gscore").write_text(core.replace(layout, forged, 1))
+PYTHON
+if "$CHECKER_BIN" "$TMP_DIR/warm33_bad_layout.gscore" > "$TMP_DIR/warm33_bad_layout.log" 2>&1; then
+    echo "FAIL [deep_pointer_array_layout]: forged GC fallback accepted" >&2
+    exit 1
+fi
+grep -q 'invalid scoped array layout' "$TMP_DIR/warm33_bad_layout.log"
+echo "PASS [deep_pointer_array_layout_matches_llvm]"
+
+# Exercise a large, long-lived registered array across repeated collections.
+"$GEISHA_BIN" --dump-core "$TMP_DIR/pointer_retained.gscore" -o "$TMP_DIR/pointer_retained" tests/retained_pointer_array.gsa
+"$CHECKER_BIN" "$TMP_DIR/pointer_retained.gscore"
+test "$(GEISHA_THREADS=1 "$TMP_DIR/pointer_retained" 4000000 2000000 | cut -d ' ' -f 1)" = 12888897
+echo "PASS [retained_sparse_pointer_array]"
 
 # Region descriptors are part of the actual Core dump, including cloned
 # continuations, lifted closure bodies and the separate global initializer.

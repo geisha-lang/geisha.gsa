@@ -1159,6 +1159,23 @@ def minorGcCollect (s : GcState) (roots : List ObjId) : GcState :=
     rememberedBit := List.replicate n false
     remset        := [] }
 
+/-- Skipping roots that cannot seed the young mark closure has no effect.
+    Remembered heap edges remain part of the collector's seed set. -/
+theorem minorGc_ignores_nonYoungRoots (s : GcState) (skipped roots : List ObjId)
+    (old : ∀ object ∈ skipped, isYoungObj s object = false) :
+    minorGcCollect s (skipped ++ roots) = minorGcCollect s roots := by
+  have same : minorInitYoungMarks s (skipped ++ roots) = minorInitYoungMarks s roots := by
+    unfold minorInitYoungMarks
+    apply List.map_congr_left
+    intro object _
+    cases young : isYoungObj s object with
+    | false => simp
+    | true =>
+      have absent : object ∉ skipped := fun present => by rw [old object present] at young; contradiction
+      simp [absent]
+  simp only [minorGcCollect, minorSurvives, minorYoungMarkClosure, same]
+  rfl
+
 /-- Initial root marks in Full Major GC (`is_major = true`: all `mark_bits` cleared first). -/
 def majorInitMarks (heap : List (Option HeapObj)) (roots : List ObjId) : List Bool :=
   (List.range heap.length).map fun oid =>
@@ -1712,6 +1729,24 @@ theorem majorGc_reachable_iff (s : GcState) (roots : List ObjId) (oid : ObjId)
       have hEqV := majorGc_sound s roots _ hInv (Reachable.step hReachU hObjU hEdge hObjV)
       exact Reachable.step ih (hEqU.trans hObjU) hEdge (hEqV.trans hObjV)
 
+theorem minorGc_survivor_isOld (s : GcState) (roots : List ObjId) {object : ObjId} {value : HeapObj}
+    (alive : (minorGcCollect s roots).heap[object]? = some (some value)) :
+    isOldObj (minorGcCollect s roots) object = true := by
+  have marked := (sweepHeap_some_some_iff.mp alive).1
+  have allocated : isAllocated (minorGcCollect s roots).heap object = true :=
+    (isAllocated_iff _ _).mpr ⟨value, alive⟩
+  rw [isOldObj, allocated]
+  simp [minorGcCollect, marked]
+
+theorem majorGc_survivor_isOld (s : GcState) (roots : List ObjId) {object : ObjId} {value : HeapObj}
+    (alive : (majorGcCollect s roots).heap[object]? = some (some value)) :
+    isOldObj (majorGcCollect s roots) object = true := by
+  have marked := (sweepHeap_some_some_iff.mp alive).1
+  have allocated : isAllocated (majorGcCollect s roots).heap object = true :=
+    (isAllocated_iff _ _).mpr ⟨value, alive⟩
+  rw [isOldObj, allocated]
+  simp [majorGcCollect, marked]
+
 /-! ## Part 5: Exact LP64 Byte-Offset + Unboxed-ADT `codegen.gsa` GC Mask Verifier -/
 
 /-- Emitted GC allocation strategy for a concrete ADT constructor in `src/codegen.gsa`. -/
@@ -1785,6 +1820,11 @@ private def abiInlineCycleLoop (adts : List AdtDef) (unboxedSet : List Ident) (t
 def abiHasInlineUnboxCycle (adts : List AdtDef) (unboxedSet : List Ident) (nm : Ident) : Bool :=
   abiInlineCycleLoop adts unboxedSet nm (adts.length + 1) [nm] []
 
+/-- The GC ABI checker rejects inline cycles, so an inline path can visit
+    at most one instance of each certified unboxed ADT. Tuples and field
+    lists recurse structurally and need no additional fuel. -/
+def abiLayoutFuel (unboxed : List Ident) : Nat := unboxed.length + 1
+
 mutual
 /-- Exact LP64 `(byteSize, abiAlign)` layout matching `typeSizeAndAlignRec(..., 8)` in `src/codegen.gsa`. -/
 def abiTypeSizeAlign (adts : List AdtDef) (unboxedSet : List Ident)
@@ -1835,7 +1875,7 @@ def abiIsNoscan (adts : List AdtDef) (unboxedSet : List Ident) : Nat → Ty → 
   | _, .char | _, .bool | _, .scopedPtr | _, .arena
   | _, .simd128 _ | _, .simd256 _ => true
   | 0, _ => false
-  | fuel + 1, .tuple es => abiIsNoscanList adts unboxedSet fuel es
+  | fuel, .tuple es => abiIsNoscanList adts unboxedSet fuel es
   | fuel + 1, .adt n =>
     match abiUnboxedFieldsFromSet adts unboxedSet n with
     | some fs => abiIsNoscanList adts unboxedSet fuel fs
@@ -1848,6 +1888,35 @@ def abiIsNoscanList (adts : List AdtDef) (unboxedSet : List Ident) (fuel : Nat) 
   | t :: ts => abiIsNoscan adts unboxedSet fuel t && abiIsNoscanList adts unboxedSet fuel ts
 termination_by list => (fuel, sizeOf list)
 end
+
+mutual
+/-- All pointer offsets in one array element. Array descriptors have no
+    40-word header mask limit and can include the first payload word. -/
+def abiArrayPointerOffsets (adts : List AdtDef) (unboxed : List Ident) :
+    Nat → Ty → Nat → List Nat
+  | fuel, .tuple fields, offset => abiArrayFieldOffsets adts unboxed fuel fields offset
+  | 0, .adt _, offset => [offset]
+  | fuel + 1, .adt name, offset =>
+    match abiUnboxedFieldsFromSet adts unboxed name with
+    | some fields => abiArrayFieldOffsets adts unboxed fuel fields offset
+    | none => [offset]
+  | fuel, ty, offset => if abiIsNoscan adts unboxed fuel ty then [] else [offset]
+termination_by fuel ty _ => (fuel, sizeOf ty, 1)
+
+def abiArrayFieldOffsets (adts : List AdtDef) (unboxed : List Ident) :
+    Nat → List Ty → Nat → List Nat
+  | _, [], _ => []
+  | fuel, field :: fields, offset =>
+    let (size, alignment) := abiTypeSizeAlign adts unboxed fuel field
+    let start := abiAlignUp offset alignment
+    abiArrayPointerOffsets adts unboxed fuel field start ++
+      abiArrayFieldOffsets adts unboxed fuel fields (start + size)
+termination_by fuel fields _ => (fuel, sizeOf fields, 0)
+end
+
+def abiUnboxedAdts (specs : List AdtGcMaskSpec) : List Ident :=
+  (specs.filter (fun spec =>
+    !spec.variants.isEmpty && spec.variants.all (fun variant => variant.2 == .unboxedValue))).map (·.adtName)
 
 /-- Set a single pointer-word bit in `[1..39]`, rejecting unaligned, tag-word (`0`), or `≥ 40` offsets. -/
 def abiSetPtrWordBit (baseOff : Nat) (maskAcc : Nat) : Option Nat :=
@@ -1886,42 +1955,41 @@ mutual
 def abiAccumPtrMaskType (adts : List AdtDef) (unboxedSet : List Ident) :
     Nat → Ty → Nat → Nat → Option Nat
   | _, .void, _, maskAcc => some maskAcc
-  | 0, _, _, _ => none
-  | fuel + 1, .tuple es, baseOff, maskAcc =>
+  | fuel, .tuple es, baseOff, maskAcc =>
     abiAccumPtrMaskFields adts unboxedSet fuel es baseOff maskAcc
+  | 0, .adt n, baseOff, maskAcc =>
+    if unboxedSet.contains n then none else abiSetPtrWordBit baseOff maskAcc
   | fuel + 1, .adt n, baseOff, maskAcc =>
     match abiUnboxedFieldsFromSet adts unboxedSet n with
     | some fs => abiAccumPtrMaskFields adts unboxedSet fuel fs baseOff maskAcc
-    | none =>
-      if abiIsNoscan adts unboxedSet 34 (.adt n) then some maskAcc
-      else abiSetPtrWordBit baseOff maskAcc
-  | _, ty, baseOff, maskAcc =>
-    if abiIsNoscan adts unboxedSet 34 ty then some maskAcc
+    | none => abiSetPtrWordBit baseOff maskAcc
+  | fuel, ty, baseOff, maskAcc =>
+    if abiIsNoscan adts unboxedSet fuel ty then some maskAcc
     else abiSetPtrWordBit baseOff maskAcc
-termination_by fuel ty _ _ => (fuel, sizeOf ty)
+termination_by fuel ty _ _ => (fuel, sizeOf ty, 1)
 
 def abiAccumPtrMaskFields (adts : List AdtDef) (unboxedSet : List Ident) :
     Nat → List Ty → Nat → Nat → Option Nat
   | _, [], _, maskAcc => some maskAcc
-  | 0, _ :: _, _, _ => none
-  | fuel + 1, el :: rest, off, maskAcc =>
-    let (sz, al) := abiTypeSizeAlign adts unboxedSet 34 el
+  | fuel, el :: rest, off, maskAcc =>
+    let (sz, al) := abiTypeSizeAlign adts unboxedSet fuel el
     let aligned := abiAlignUp off al
     match abiAccumPtrMaskType adts unboxedSet fuel el aligned maskAcc with
     | some m2 => abiAccumPtrMaskFields adts unboxedSet fuel rest (aligned + sz) m2
     | none => none
-termination_by fuel list _ _ => (fuel, sizeOf list)
+termination_by fuel list _ _ => (fuel, sizeOf list, 0)
 end
 
 /-- Expected GC allocation & 40-bit pointer-mask spec for a boxed or nullary ADT variant on LP64. -/
 def abiExpectedBoxedVariantMask (adts : List AdtDef) (unboxedSet : List Ident)
     (v : VariantDef) : VariantGcMaskSpec :=
+  let fuel := abiLayoutFuel unboxedSet
   if v.fields.isEmpty then
     .staticNullary
-  else if abiIsNoscanList adts unboxedSet 34 v.fields then
+  else if abiIsNoscanList adts unboxedSet fuel v.fields then
     .exactMask 0
   else
-    match abiAccumPtrMaskFields adts unboxedSet 35 v.fields 8 0 with
+    match abiAccumPtrMaskFields adts unboxedSet fuel v.fields 8 0 with
     | some m => .exactMask m
     | none => .conservative
 
@@ -1942,9 +2010,7 @@ def checkEmittedGcMasks (adts : List AdtDef) (hasGcMasks : Bool)
   else if specs.length != adts.length then
     .error s!"gc-masks count ({specs.length}) does not match adts count ({adts.length})"
   else
-    let unboxedSet : List Ident :=
-      (specs.filter (fun s =>
-        !s.variants.isEmpty && s.variants.all (fun p => p.2 == .unboxedValue))).map (·.adtName)
+    let unboxedSet := abiUnboxedAdts specs
     let rec checkAdts : List AdtDef → Except String Unit
       | [] => .ok ()
       | adt :: rest =>
@@ -1969,7 +2035,7 @@ def checkEmittedGcMasks (adts : List AdtDef) (hasGcMasks : Bool)
                     | none =>
                       .error s!"invalid unboxed ADT '{adt.name}': unsupported variant shape for value unboxing"
                     | some flatFields =>
-                      let (sz, _) := abiStructSizeAlign adts unboxedSet 34 flatFields
+                      let (sz, _) := abiStructSizeAlign adts unboxedSet (abiLayoutFuel unboxedSet) flatFields
                       let okSize :=
                         if adt.variants.length == 1 then
                           spec.isCStruct || (0 < sz && sz ≤ 64)

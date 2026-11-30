@@ -32,6 +32,13 @@ void *gc_alloc_atomic(size_t size_bytes);
 void *gc_alloc_atomic_uninit(size_t size_bytes);
 void *gc_alloc_masked(size_t size_bytes, uint64_t ptr_mask);
 
+/* Compiler-owned MutArray storage. Offsets are static byte offsets of GC
+ * pointer slots within each element. A single pointer at offset zero may
+ * use a NULL offsets table. The returned payload starts with the i64 length. */
+void *gs_scoped_ptr_alloc(int64_t length, int64_t stride,
+                          const uint32_t *offsets, int64_t slot_count);
+void gs_scoped_ptr_free(void *array);
+
 /* Sticky generational write barrier (called on pointer mutations to Cell / MutArray) */
 void gc_write_barrier(void *container_ptr);
 

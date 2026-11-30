@@ -25,5 +25,23 @@ int main(void)
     if (!wasm_bump_fits(UINT32_MAX - 31u, UINT32_MAX - 7u, 24u)) return 11;
     if (wasm_bump_fits(UINT32_MAX - 31u, UINT32_MAX - 7u, 32u)) return 12;
     if (wasm_bump_fits(16u, 32u, 24u)) return 13;
+
+    uint64_t bytes = 0;
+    if (!wasm_pointer_array_bytes(0, 8, &bytes) || bytes != 8u) return 14;
+    if (!wasm_pointer_array_bytes(UINT32_MAX - 8u, 1, &bytes) || bytes != UINT32_MAX) return 15;
+    if (wasm_pointer_array_bytes(UINT32_MAX - 7u, 1, &bytes)) return 16;
+    if (wasm_pointer_array_bytes(INT64_MAX, INT64_MAX, &bytes)) return 17;
+    if (wasm_pointer_array_bytes(-1, 8, &bytes)) return 18;
+    if (wasm_pointer_array_bytes(1, 0, &bytes)) return 19;
+
+    /* Full pointer array: length field, object header, bitmap and page rounding. */
+    const uint32_t max_payload = UINT32_C(0xfc0f0000);
+    int64_t count = (int64_t)((max_payload - 16u) / 8u);
+    if (!wasm_pointer_array_bytes(count, 8, &bytes)) return 20;
+    uint32_t total = wasm_object_size((int64_t)bytes);
+    if (total == 0u || !wasm_segment_size(total, 16u, &size)) return 21;
+    if (!wasm_pointer_array_bytes(count + 1, 8, &bytes)) return 22;
+    total = wasm_object_size((int64_t)bytes);
+    if (total == 0u || wasm_segment_size(total, 16u, &size)) return 23;
     return 0;
 }

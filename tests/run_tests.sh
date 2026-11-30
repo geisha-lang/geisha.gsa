@@ -8439,8 +8439,37 @@ assert_eq "scoped_allocations_balanced" "$SCOPED_ALLOCS" "$SCOPED_FREES"
 "$GEISHA_BIN" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/scope_alloc$EXE_EXT" tests/scope_alloc.gsa
 assert_eq "scoped_alloc_escape_boundaries" "SCOPE_ALLOC_OK" \
     "$(GEISHA_GC_HEAP_WORDS=4096 GEISHA_THREADS=4 "$TMP_DIR/scope_alloc$EXE_EXT")"
+
+"$GEISHA_BIN" -e -o "$TMP_DIR/pointer_scope.ll" tests/pointer_array_scope.gsa
+POINTER_SCOPE_IR="$(sed -n '/^define .*@localRoots(/,/^}/p' "$TMP_DIR/pointer_scope.ll")"
+assert_eq "scoped_pointer_local_alloc" 1 "$(printf '%s\n' "$POINTER_SCOPE_IR" | grep -c 'call ptr @gs_scoped_ptr_alloc')"
+assert_eq "scoped_pointer_local_free" 1 "$(printf '%s\n' "$POINTER_SCOPE_IR" | grep -c 'call void @gs_scoped_ptr_free')"
+grep -q 'private unnamed_addr constant \[2 x i32\] \[i32 16, i32 32\]' "$TMP_DIR/pointer_scope.ll"
+DIRTY_AGGREGATE_IR="$(sed -n '/^define .*@dirtyAggregateSurvivesMinor(/,/^}/p' "$TMP_DIR/pointer_scope.ll")"
+assert_eq "scoped_aggregate_pointer_write_barrier" 1 "$(printf '%s\n' "$DIRTY_AGGREGATE_IR" | grep -c 'call void @gc_write_barrier')"
+POINTER_ESCAPE_IR="$(sed -n '/^define .*@escaping(/,/^}/p' "$TMP_DIR/pointer_scope.ll")"
+assert_eq "escaping_pointer_array_keeps_gc_storage" 1 "$(printf '%s\n' "$POINTER_ESCAPE_IR" | grep -c 'call ptr @gc_alloc(')"
+POINTER_TAIL_IR="$(sed -n '/^define .*@tail(/,/^}/p' "$TMP_DIR/pointer_scope.ll")"
+printf '%s\n' "$POINTER_TAIL_IR" | grep -q 'tail call i32 @tail('
+if printf '%s\n' "$POINTER_TAIL_IR" | grep -q '@gs_scoped_ptr_'; then
+    echo "FAIL [scoped_pointer_tail_call]: a live array would cross the tail call" >&2
+    exit 1
+fi
+"$GEISHA_BIN" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/pointer_scope$EXE_EXT" tests/pointer_array_scope.gsa
+assert_eq "scoped_pointer_arrays_forced_major" "POINTER_ARRAY_SCOPE_OK" \
+    "$(GEISHA_GC_HEAP_WORDS=4096 GEISHA_THREADS=4 "$TMP_DIR/pointer_scope$EXE_EXT")"
+# Deep records must use the same 16-byte layout for array stores and roots.
+"$GEISHA_BIN" -e -o "$TMP_DIR/warm33.ll" tests/warm33.gsa
+WARM33_IR="$(sed -n '/^define .*@roundTrip(/,/^}/p' "$TMP_DIR/warm33.ll")"
+assert_eq "deep_pointer_array_stride" 3 "$(printf '%s\n' "$WARM33_IR" | grep -c 'call ptr @gs_scoped_ptr_alloc(i64 [^,]*, i64 16,')"
+"$GEISHA_BIN" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/warm33$EXE_EXT" tests/warm33.gsa
+assert_eq "deep_pointer_array_round_trip" "WARM33_OK" \
+    "$(GEISHA_GC_HEAP_WORDS=4096 "$TMP_DIR/warm33$EXE_EXT")"
 if [ -f ./build/wasm_rt.o ] && command -v node >/dev/null 2>&1; then
     cat > "$TMP_DIR/scope_wasm.gsa" << 'EOF'
+use std.vec.{Vec, vecNew, vecPush, vecGetOr}
+use std.str.intToStr
+
 def initialized: Cell Int = cellNew(0)
 
 def preserved: MutArray Int = {
@@ -8457,6 +8486,18 @@ pub def probe(n: Int): Int = {
     arrayGet(storage, n - 1) + strLen(phrase)
 }
 
+pub def pointerProbe(n: Int): Int = {
+    let values: Vec String = vecNew();
+    let i = cellNew(0);
+    while (cellGet(i) < n) {
+        vecPush(values, "wasm-" + intToStr(cellGet(i)));
+        cellSet(i, cellGet(i) + 1)
+    };
+    let storage: MutArray String = arrayNewZeroed(n);
+    arraySet(storage, n - 1, vecGetOr(values, n - 1, ""));
+    strLen(arrayGet(storage, n - 1))
+}
+
 def main(): Void = {
     let temporary = arrayNew(12, 7);
     cellSet(initialized, arrayGet(preserved, 999) + arrayGet(temporary, 11))
@@ -8465,6 +8506,11 @@ EOF
     "$GEISHA_BIN" --target wasm32 -e -o "$TMP_DIR/scope_wasm.ll" "$TMP_DIR/scope_wasm.gsa"
     WASM_INIT_IR="$(sed -n '/^define .*@__geisha_init(/,/^}/p' "$TMP_DIR/scope_wasm.ll")"
     assert_eq "wasm32_main_planned_storage" 1 "$(printf '%s\n' "$WASM_INIT_IR" | grep -c 'alloca \[7 x i64\]')"
+    grep -q 'call ptr @gs_scoped_ptr_alloc' "$TMP_DIR/scope_wasm.ll"
+    if grep -q '@gs_scoped_ptr_free' "$TMP_DIR/scope_wasm.ll"; then
+        echo "FAIL [wasm32_pointer_array_fallback]: wasm32 IR contains native pointer-array release" >&2
+        exit 1
+    fi
     "$GEISHA_BIN" --target wasm32 --runtime ./build/wasm_rt.o -o "$TMP_DIR/scope_wasm.wasm" "$TMP_DIR/scope_wasm.gsa"
     OUT_WASM_SCOPE="$(node -e '
         const fs = require("node:fs");
@@ -8481,7 +8527,12 @@ EOF
                 for (let i = 0; i < 200; i++) {
                     if (x.probe(4096) !== 4099) process.exit(1);
                 }
-                console.log(used === x.memory.buffer.byteLength ? "reused" : "grew");
+                const scopedReused = used === x.memory.buffer.byteLength;
+                for (let i = 0; i < 20; i++) {
+                    if (x.pointerProbe(17) !== 7) process.exit(1);
+                    x.gs_wasm_gc_collect();
+                }
+                console.log(scopedReused ? "reused" : "grew");
             });
         ' "$TMP_DIR/scope_wasm.wasm")"
     assert_eq "wasm32_scoped_blocks_reused" "reused" "$OUT_WASM_SCOPE"
@@ -8503,6 +8554,10 @@ assert_eq "compact_container_slots" 1 "$(printf '%s\n' "$OWNED_IR" | grep -c 'al
 assert_eq "owned_container_exit_release" 1 "$(printf '%s\n' "$OWNED_IR" | grep -c 'call void @gs_scoped_free')"
 RESIZE_IR="$(sed -n '/^define .*\$gs\$owned\$0\$0\$addPocket/,/^}/p' "$TMP_DIR/owned_container.ll")"
 assert_eq "owned_container_resize_release" 1 "$(printf '%s\n' "$RESIZE_IR" | grep -c 'call void @gs_scoped_free')"
+for elem in String Token; do
+    VEC_RESIZE_IR="$(sed -n "/^define .*\\\$gs\\\$owned\\\$0\\\$0\\\$std.vec.vecPush_${elem}/,/^}/p" "$TMP_DIR/pointer_scope.ll")"
+    assert_eq "owned_vec_${elem}_resize_release" 1 "$(printf '%s\n' "$VEC_RESIZE_IR" | grep -c 'call void @gs_scoped_ptr_free')"
+done
 "$GEISHA_BIN" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/owned_container$EXE_EXT" tests/owned_container.gsa
 assert_eq "owned_container_forced_major" "OWNED_CONTAINER_OK" \
     "$(GEISHA_GC_HEAP_WORDS=4096 "$TMP_DIR/owned_container$EXE_EXT")"

@@ -155,7 +155,7 @@ pub data ExternDef {
 
 pub data AllocStrategy { ScopeStack(Int), ScopeScratch, ScopeFree }
 
-pub data ScopedAllocKind { ScalarArray, RawBytes, CopiedString }
+pub data ScopedAllocKind { ScalarArray, PointerArray, RawBytes, CopiedString }
 
 pub data ScopedAllocPlan { sapKind: ScopedAllocKind, sapStrategy: AllocStrategy }
 
@@ -5272,6 +5272,23 @@ verified def fixedArraySlot(length: Int, width: Int): Option Int
     Some(8 + width * length)
 else None
 
+// The native backend derives the precise layout after ADT representation
+// selection. A concrete ADT may still turn out to have no GC slots.
+pub def mayHaveArrayPointers(ty: Type): Bool =
+    isTypeConcrete(ty) && arrayPointerCandidate(ty)
+
+def arrayPointerCandidate(ty: Type): Bool = match ty {
+    TyCon("Arena") -> false,
+    TyCon("ScopedPtr") -> false,
+    TyTuple(fields) -> arrayPointerField(fields),
+    _ -> !scopeScalar(ty),
+}
+
+def arrayPointerField(fields: List Type): Bool = match fields {
+    Nil -> false,
+    Cons(field, rest) -> arrayPointerCandidate(field) || arrayPointerField(rest),
+}
+
 def scopedArrayPlan(length: TaggedTerm, ty: Type): Option ScopedAllocPlan = match ty {
     TyComp(TyCon("MutArray"), element) -> match scalarStorageBytes(element) {
         Some(width) -> {
@@ -5284,6 +5301,8 @@ def scopedArrayPlan(length: TaggedTerm, ty: Type): Option ScopedAllocPlan = matc
             };
             Some(ScopedAllocPlan { sapKind: ScalarArray, sapStrategy: strategy })
         },
+        None if (mayHaveArrayPointers(element)) ->
+            Some(ScopedAllocPlan { sapKind: PointerArray, sapStrategy: ScopeFree }),
         None -> None,
     },
     _ -> None,
@@ -5354,6 +5373,7 @@ def scopedAllocation(val: TaggedTerm, fns: StrMap FunDef, externs: StrMap Extern
     match val.tnode {
         TmApplyDir(vd, Cons(n, _)) -> match scopedPrimitiveAllocation(vd.vname, fns, externs) {
             Some(ScalarArray) -> scopedArrayPlan(n, schemeBody(val.tscm)),
+            Some(PointerArray) -> None,
             Some(RawBytes) -> match n.tnode {
                 TmLit(LitInt(bytes)) if (bytes >= 0) ->
                     Some(ScopedAllocPlan { sapKind: RawBytes, sapStrategy: scopedBytes(bytes) }),
@@ -5379,6 +5399,7 @@ def isScopedBorrow(kind: ScopedAllocKind, spec: ScopePrimitive, index: Int): Boo
     scopeBorrowPosition(spec.spBorrowCount, index)
     && (match (kind, spec.spBorrow) {
         (ScalarArray, Some(ScalarArray)) -> true,
+        (PointerArray, Some(ScalarArray)) -> true,
         (RawBytes, Some(RawBytes)) -> true,
         (CopiedString, Some(CopiedString)) -> true,
         _ -> false,
@@ -5405,7 +5426,7 @@ def recordScopeCandidate(candidates: ScopeCandidates, name: String, plan: Scoped
 def mayAllocateBytes(ty: Type): Bool = match ty {
     TyCon("String") -> true,
     TyCon("Ptr") -> true,
-    TyComp(TyCon("MutArray"), element) -> scopeScalar(element),
+    TyComp(TyCon("MutArray"), element) -> scopeScalar(element) || mayHaveArrayPointers(element),
     _ -> false,
 }
 

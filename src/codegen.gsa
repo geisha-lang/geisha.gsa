@@ -2,7 +2,7 @@
 
 use std.option.{Option, Some, None}
 use std.list.{listRev, listLen}
-use std.vec.{Vec, vecNew, vecPush, vecLen, vecGetOr}
+use std.vec.{Vec, vecNew, vecPush, vecLen, vecGetOr, vecToList}
 use std.map.{StrMap, strMapNew, strMapGet, strMapInsert, strMapContains}
 use std.buf.{StringBuf, bufNew, bufLen, bufPushStr, bufPushByte, bufPushBuf, bufToString}
 use std.str.{intToStr, i64ToStr, floatToHex16, strJoin, strIndexOfByte, strStartsWith}
@@ -348,83 +348,88 @@ def buildMultiVariantUnboxSpec(ainfo: AdtInfo, typeArgs: List Type): Option (Unb
 //   such as `Option a` and `<= 32B` for 2+ payload sums such as `Result a e`): disjoint-slot
 //   tagged value `{ i32 tag, ...variantPayloads }` so GC pointer offsets are statically exact
 //   and `Some(ptrNull)` / `Some(None)` never collide with `None`.
-def unboxedAdtSpecRec(ty: Type, visiting: List String, depth: Int): Option UnboxedAdtSpec =
-    if (depth > 32 || !isAdtGeishaType(ty)) None
+def unboxedAdtSpecRec(ty: Type, visiting: List String): Option UnboxedAdtSpec =
+    if (!isAdtGeishaType(ty)) None
     else match cellGet(gActiveEscape) {
         None -> None,
         Some(esc) -> {
             let key = unboxTypeKey(ty);
-            if (listContainsStr(visiting, key)) None
-            else {
-                let memo = cellGet(gUnboxMemo);
-                match strMapGet(memo, key) {
-                    Some(cached) -> cached,
-                    None -> {
-                        let adtReg = cellGet(gActiveAdtReg);
-                        let (adtName, typeArgs) = match ty {
-                            TyCon(n) -> (n, Nil),
-                            TyComp(_, _) -> (getCompBaseName(ty), extractTypeArgs(ty)),
-                            _ -> ("", Nil),
-                        };
-                        let res =
-                            if (strLen(adtName) == 0 || isRecursiveAdt(esc, adtName)) None
-                            else match strMapGet(adtReg, adtName) {
-                                None -> None,
-                                Some(ainfo) -> match ainfo.variants {
-                                    Cons(vinfo, Nil) -> match vinfo.fieldTypes {
-                                        Nil -> None,
-                                        _ -> {
-                                            let sub = buildPairMap(ainfo.typeParams, typeArgs);
-                                            let concreteFields = substTypeList(vinfo.fieldTypes, sub);
-                                            if (typeListHasTyVar(concreteFields)) None
-                                            else {
-                                                let nextVis = Cons(key, visiting);
-                                                let (sz64, _) = structSizeAndAlignRec(concreteFields, 8, nextVis, depth + 1);
-                                                if (ainfo.isCStruct || (sz64 > 0 && sz64 <= 64))
-                                                    Some(MkUnboxedAdtSpec {
-                                                        uaHasTag: false,
-                                                        uaFlatFields: concreteFields,
-                                                        uaVariants: [MkUnboxedVariantSlice {
-                                                            uvTag: vinfo.tag,
-                                                            uvStartIdx: 0,
-                                                            uvFieldTys: concreteFields,
-                                                        }],
-                                                    })
-                                                else None
-                                            }
-                                        },
-                                    },
-                                    _ -> match buildMultiVariantUnboxSpec(ainfo, typeArgs) {
-                                        None -> None,
-                                        Some((spec, pv)) -> {
+            let memo = cellGet(gUnboxMemo);
+            match strMapGet(memo, key) {
+                Some(cached) -> cached,
+                None if (listContainsStr(visiting, key)) -> {
+                    // The nominal recursion check handles declared cycles.
+                    // If an instantiated type is revisited, fix it to boxed
+                    // before computing any more enclosing representations.
+                    strMapInsert(memo, key, None);
+                    None
+                },
+                None -> {
+                    let adtReg = cellGet(gActiveAdtReg);
+                    let (adtName, typeArgs) = match ty {
+                        TyCon(n) -> (n, Nil),
+                        TyComp(_, _) -> (getCompBaseName(ty), extractTypeArgs(ty)),
+                        _ -> ("", Nil),
+                    };
+                    let res =
+                        if (strLen(adtName) == 0 || isRecursiveAdt(esc, adtName)) None
+                        else match strMapGet(adtReg, adtName) {
+                            None -> None,
+                            Some(ainfo) -> match ainfo.variants {
+                                Cons(vinfo, Nil) -> match vinfo.fieldTypes {
+                                    Nil -> None,
+                                    _ -> {
+                                        let sub = buildPairMap(ainfo.typeParams, typeArgs);
+                                        let concreteFields = substTypeList(vinfo.fieldTypes, sub);
+                                        if (typeListHasTyVar(concreteFields)) None
+                                        else {
                                             let nextVis = Cons(key, visiting);
-                                            let (sz64, _) = structSizeAndAlignRec(spec.uaFlatFields, 8, nextVis, depth + 1);
-                                            let maxBytes = if (pv == 1) 48 else 32;
-                                            if (sz64 > 0 && sz64 <= maxBytes) Some(spec) else None
-                                        },
+                                            let (sz64, _) = structSizeAndAlignRec(concreteFields, 8, nextVis);
+                                            if (ainfo.isCStruct || (sz64 > 0 && sz64 <= 64))
+                                                Some(MkUnboxedAdtSpec {
+                                                    uaHasTag: false,
+                                                    uaFlatFields: concreteFields,
+                                                    uaVariants: [MkUnboxedVariantSlice {
+                                                        uvTag: vinfo.tag,
+                                                        uvStartIdx: 0,
+                                                        uvFieldTys: concreteFields,
+                                                    }],
+                                                })
+                                            else None
+                                        }
                                     },
                                 },
-                            };
-                        match visiting {
-                            Nil -> strMapInsert(memo, key, res),
-                            _ -> (),
+                                _ -> match buildMultiVariantUnboxSpec(ainfo, typeArgs) {
+                                    None -> None,
+                                    Some((spec, pv)) -> {
+                                        let nextVis = Cons(key, visiting);
+                                        let (sz64, _) = structSizeAndAlignRec(spec.uaFlatFields, 8, nextVis);
+                                        let maxBytes = if (pv == 1) 48 else 32;
+                                        if (sz64 > 0 && sz64 <= maxBytes) Some(spec) else None
+                                    },
+                                },
+                            },
                         };
-                        res
-                    },
-                }
+                    // Memoize completed children too. Any caller must
+                    // see the same representation, regardless of traversal.
+                    match strMapGet(memo, key) {
+                        Some(boxed) -> boxed,
+                        None -> { strMapInsert(memo, key, res); res },
+                    }
+                },
             }
         },
     }
 
-pub def unboxedAdtSpec(ty: Type): Option UnboxedAdtSpec = unboxedAdtSpecRec(ty, Nil, 0)
+pub def unboxedAdtSpec(ty: Type): Option UnboxedAdtSpec = unboxedAdtSpecRec(ty, Nil)
 
-def unboxedAdtFieldsRec(ty: Type, visiting: List String, depth: Int): Option (List Type) =
-    match unboxedAdtSpecRec(ty, visiting, depth) {
+def unboxedAdtFieldsRec(ty: Type, visiting: List String): Option (List Type) =
+    match unboxedAdtSpecRec(ty, visiting) {
         Some(spec) -> Some(spec.uaFlatFields),
         None -> None,
     }
 
-pub def unboxedAdtFields(ty: Type): Option (List Type) = unboxedAdtFieldsRec(ty, Nil, 0)
+pub def unboxedAdtFields(ty: Type): Option (List Type) = unboxedAdtFieldsRec(ty, Nil)
 
 pub def isNoscanElemType(ty: Type): Bool = match ty {
     TyVoid -> true,
@@ -546,28 +551,28 @@ def alignUp(offset: Int, align: Int): Int =
     }
 
 // Returns `(byteSize, abiAlign)` for target pointer size (`8` on LP64, `4` on wasm32)
-def typeSizeAndAlignRec(ty: Type, ptrSize: Int, visiting: List String, depth: Int): (Int, Int) = match ty {
+def typeSizeAndAlignRec(ty: Type, ptrSize: Int, visiting: List String): (Int, Int) = match ty {
     TyVoid -> (1, 1),
     TyCon(_) -> match scalarStorageBytes(ty) {
         Some(width) -> (width, width),
-        None -> match unboxedAdtFieldsRec(ty, visiting, depth) {
-            Some(fs) -> structSizeAndAlignRec(fs, ptrSize, Cons(unboxTypeKey(ty), visiting), depth + 1),
+        None -> match unboxedAdtFieldsRec(ty, visiting) {
+            Some(fs) -> structSizeAndAlignRec(fs, ptrSize, Cons(unboxTypeKey(ty), visiting)),
             None -> (ptrSize, ptrSize),
         },
     },
     TyArr(_, _, _) -> (ptrSize, ptrSize),
     TyComp(_, _) -> match parseSimdType(ty) {
         Some(si) -> (si.siTotalBytes, ptrSize),
-        None -> match unboxedAdtFieldsRec(ty, visiting, depth) {
-            Some(fs) -> structSizeAndAlignRec(fs, ptrSize, Cons(unboxTypeKey(ty), visiting), depth + 1),
+        None -> match unboxedAdtFieldsRec(ty, visiting) {
+            Some(fs) -> structSizeAndAlignRec(fs, ptrSize, Cons(unboxTypeKey(ty), visiting)),
             None -> (ptrSize, ptrSize),
         },
     },
     TyVar(_) -> (8, 8),
-    TyTuple(elems) -> structSizeAndAlignRec(elems, ptrSize, visiting, depth),
+    TyTuple(elems) -> structSizeAndAlignRec(elems, ptrSize, visiting),
 }
 
-def structSizeAndAlignRec(elems: List Type, ptrSize: Int, visiting: List String, depth: Int): (Int, Int) = match elems {
+def structSizeAndAlignRec(elems: List Type, ptrSize: Int, visiting: List String): (Int, Int) = match elems {
     Nil -> (0, 1),
     _ -> {
         let off = cellNew(0);
@@ -576,7 +581,7 @@ def structSizeAndAlignRec(elems: List Type, ptrSize: Int, visiting: List String,
         while (match cellGet(cur) { Nil -> false, _ -> true }) {
             match cellGet(cur) {
                 Cons(el, r) -> {
-                    let (sz, al) = typeSizeAndAlignRec(el, ptrSize, visiting, depth);
+                    let (sz, al) = typeSizeAndAlignRec(el, ptrSize, visiting);
                     let aligned = alignUp(cellGet(off), al);
                     cellSet(off, aligned + sz);
                     if (al > cellGet(maxAl)) cellSet(maxAl, al) else ();
@@ -593,12 +598,12 @@ def structSizeAndAlignRec(elems: List Type, ptrSize: Int, visiting: List String,
 pub def typeSizeAndAlignFor(ty: Type, ptrSize: Int): (Int, Int)
     requires ptrSize == 4 || ptrSize == 8
     ensures r -> match r { (sz, al) -> sz >= 0 && al >= 1 }
-= typeSizeAndAlignRec(ty, ptrSize, Nil, 0)
+= typeSizeAndAlignRec(ty, ptrSize, Nil)
 
 pub def structSizeAndAlignFor(elems: List Type, ptrSize: Int): (Int, Int)
     requires ptrSize == 4 || ptrSize == 8
     ensures r -> match r { (sz, al) -> sz >= 0 && al >= 1 }
-= structSizeAndAlignRec(elems, ptrSize, Nil, 0)
+= structSizeAndAlignRec(elems, ptrSize, Nil)
 
 pub def typeSizeAndAlign(ty: Type): (Int, Int) = typeSizeAndAlignFor(ty, 8)
 
@@ -3207,19 +3212,25 @@ def isOwnedValue(fctx: FnEmitCtx, name: String): Bool = match cellGet(fctx.fcCon
     None -> false,
 }
 
-def ownedMember(cells: List ContainerCell): Option String = match cells {
+def ownedMember(cells: List ContainerCell): Option ContainerCell = match cells {
     Nil -> None,
-    Cons(field, rest) -> if (field.ccOwnedBuffer) Some(field.ccName) else ownedMember(rest),
+    Cons(field, rest) -> if (field.ccOwnedBuffer) Some(field) else ownedMember(rest),
 }
 
-def ownedGroupMember(groups: List ContainerGroup, binding: String): Option String = match groups {
+def ownedGroupMember(groups: List ContainerGroup, binding: String): Option ContainerCell = match groups {
     Nil -> None,
     Cons(group, rest) ->
         if (group.cgOwner == binding) ownedMember(group.cgCells) else ownedGroupMember(rest, binding),
 }
 
-def finalOwnedSlot(fctx: FnEmitCtx, binding: String): Option String = match cellGet(fctx.fcContainerPlan) {
-    Some(plan) -> containerSlot(fctx, ownedGroupMember(plan.cpGroups, binding)),
+def finalOwnedSlot(fctx: FnEmitCtx, binding: String): Option (String, Type) = match cellGet(fctx.fcContainerPlan) {
+    Some(plan) -> match ownedGroupMember(plan.cpGroups, binding) {
+        Some(field) -> match containerSlot(fctx, Some(field.ccName)) {
+            Some(slot) -> Some((slot, field.ccPayloadTy)),
+            None -> None,
+        },
+        None -> None,
+    },
     None -> None,
 }
 
@@ -3308,8 +3319,13 @@ def isScopedStorage(storage: BindingStorage): Bool = match storage {
     _ -> true,
 }
 
-def emitScopeRelease(fctx: FnEmitCtx, alloc: LoweredBytes): Void = {
-    let release = "call void @gs_scoped_free(ptr " + alloc.lbPtr + ")";
+def emitScopeRelease(mctx: ModEmitCtx, fctx: FnEmitCtx, alloc: LoweredBytes, ty: Type): Void = {
+    let pointerArray = match ty {
+        TyComp(TyCon("MutArray"), element) -> !isNoscanElemType(element),
+        _ -> false,
+    };
+    let symbol = if (!mctx.mcIsWasm && pointerArray) "@gs_scoped_ptr_free" else "@gs_scoped_free";
+    let release = "call void " + symbol + "(ptr " + alloc.lbPtr + ")";
     match alloc.lbReleaseCond {
         Some(cond) if (cond == "true") -> emitLine(fctx, release),
         Some(cond) -> {
@@ -3591,6 +3607,115 @@ def isPureScalarAssumeTerm(mctx: ModEmitCtx, tm: TaggedTerm): Bool = match tm.tn
     _ -> false,
 }
 
+// This layout uses the same field alignment as the LLVM aggregate emitted
+// by getValLlvmType. Inactive variant pointer fields are initialized to zero.
+def collectArrayPointerOffsets(ty: Type, offset: Int, slots: Vec Int): Void = match ty {
+    TyTuple(fields) -> collectArrayFieldOffsets(fields, offset, slots),
+    _ -> match unboxedAdtFields(ty) {
+        Some(fields) -> collectArrayFieldOffsets(fields, offset, slots),
+        None -> if (!isNoscanElemType(ty)) vecPush(slots, offset) else (),
+    },
+}
+
+def collectArrayFieldOffsets(fields: List Type, offset: Int, slots: Vec Int): Void = match fields {
+    Nil -> (),
+    Cons(field, rest) -> {
+        let (size, alignment) = typeSizeAndAlignFor(field, 8);
+        let start = alignUp(offset, alignment);
+        collectArrayPointerOffsets(field, start, slots);
+        collectArrayFieldOffsets(rest, start + size, slots)
+    },
+}
+
+verified def scopedPointerSlotFits(offset: Int, stride: Int): Bool
+    ensures fits -> fits == (stride >= 8 && offset >= 0 && offset % 8 == 0 && offset <= stride - 8)
+        && (!fits || offset < stride)
+= stride >= 8 && offset >= 0 && offset % 8 == 0 && offset <= stride - 8
+
+pub data ScopedArrayLayout {
+    salStride: Int,
+    salPointerOffsets: List Int,
+}
+
+def scopedPointerSlotsFit(offsets: List Int, stride: Int): Bool = match offsets {
+    Nil -> true,
+    Cons(offset, rest) -> scopedPointerSlotFits(offset, stride) && scopedPointerSlotsFit(rest, stride),
+}
+
+// Shared by native LLVM lowering and the LP64 Core translation certificate.
+pub def nativeScopedArrayLayout(element: Type): Option ScopedArrayLayout = {
+    let (size, _) = typeSizeAndAlignFor(element, 8);
+    let stride = if (size < 1) 1 else size;
+    let offsets =
+        if (isNoscanElemType(element)) Nil
+        else if (getValLlvmType(element) == "ptr") [0]
+        else {
+            let slots: Vec Int = vecNew();
+            collectArrayPointerOffsets(element, 0, slots);
+            vecToList(slots)
+        };
+    if (scopedPointerSlotsFit(offsets, stride))
+        Some(ScopedArrayLayout { salStride: stride, salPointerOffsets: offsets })
+    else None
+}
+
+def emitArrayPointerOffsets(out: StringBuf, slots: List Int): Void = match slots {
+    Nil -> (),
+    Cons(offset, rest) -> {
+        bufPushStr(out, "i32 " + intToStr(offset));
+        match rest {
+            Nil -> (),
+            _ -> { bufPushStr(out, ", "); emitArrayPointerOffsets(out, rest) },
+        }
+    },
+}
+
+def emitArrayPointerTable(mctx: ModEmitCtx, slots: List Int, count: Int): String = match slots {
+    Cons(0, Nil) -> "null",
+    _ -> {
+        let fields = bufNew();
+        emitArrayPointerOffsets(fields, slots);
+        let values = bufToString(fields);
+        let key = "scoped-array:" + values;
+        match strMapGet(mctx.mcConstPool, key) {
+            Some(existing) -> existing,
+            None -> {
+                let id = cellGet(mctx.mcConstCnt);
+                cellSet(mctx.mcConstCnt, id + 1);
+                let sym = "@.scoped.array." + intToStr(id);
+                bufPushStr(mctx.mcStrDecls, sym + " = private unnamed_addr constant ["
+                    + intToStr(count) + " x i32] [" + values + "], align 4\n");
+                strMapInsert(mctx.mcConstPool, key, sym);
+                sym
+            },
+        }
+    },
+}
+
+def emitRegisteredArray(
+    fctx: FnEmitCtx, stride: Int, length: String, offsets: String, count: Int
+): String =
+    emitAssign(fctx, "call ptr @gs_scoped_ptr_alloc(i64 " + length + ", i64 "
+        + intToStr(stride) + ", ptr " + offsets + ", i64 " + intToStr(count) + ")")
+
+def emitArrayAllocation(
+    mctx: ModEmitCtx, fctx: FnEmitCtx, storage: BindingStorage, elemTy: Type,
+    elemSize: Int, length: String, totalBytes: String, gcAllocator: String
+): LoweredBytes =
+    if (!isScopedStorage(storage) || isNoscanElemType(elemTy)) {
+        emitAtomicBytes(fctx, storage, totalBytes, gcAllocator)
+    } else if (mctx.mcIsWasm) {
+        unmanagedBytes(emitRegisteredArray(fctx, elemSize, length, "null", 1))
+    } else match nativeScopedArrayLayout(elemTy) {
+        Some(layout) -> {
+            let count = listLen(layout.salPointerOffsets);
+            let offsets = emitArrayPointerTable(mctx, layout.salPointerOffsets, count);
+            let ptr = emitRegisteredArray(fctx, layout.salStride, length, offsets, count);
+            LoweredBytes { lbPtr: ptr, lbReleaseCond: Some("true") }
+        },
+        None -> emitAtomicBytes(fctx, GcStorage, totalBytes, gcAllocator),
+    }
+
 def tryEmitByteAllocation(
     mctx: ModEmitCtx, fctx: FnEmitCtx, name: String, args: List TaggedTerm, retTy: Type,
     locals: List (String, VarSlot), storage: BindingStorage
@@ -3669,7 +3794,7 @@ def tryEmitByteAllocation(
             let dataBytes = emitAssign(fctx, "mul i64 " + len64 + ", " + intToStr(elemSz));
             let totalBytes = emitAssign(fctx, "add i64 8, " + dataBytes);
             let allocFn = if (isNoscanElemType(elemTy)) "@gc_alloc_atomic_uninit" else "@gc_alloc";
-            let alloc = emitAtomicBytes(fctx, storage, totalBytes, allocFn);
+            let alloc = emitArrayAllocation(mctx, fctx, storage, elemTy, elemSz, len64, totalBytes, allocFn);
             emitStore(fctx, "i64", len64, alloc.lbPtr);
             let elemsBase = emitGep(fctx, "i8", alloc.lbPtr, "8");
             let idxSlot = emitEntryAlloca(fctx, "i64");
@@ -3716,8 +3841,8 @@ def tryEmitByteAllocation(
         let dataBytes = emitAssign(fctx, "mul i64 " + len64 + ", " + intToStr(elemSz));
         let totalBytes = emitAssign(fctx, "add i64 8, " + dataBytes);
         let allocFn = if (isNoscanElemType(elemTy)) "@gc_alloc_atomic" else "@gc_alloc";
-        let alloc = emitAtomicBytes(fctx, storage, totalBytes, allocFn);
-        if (isScopedStorage(storage)) {
+        let alloc = emitArrayAllocation(mctx, fctx, storage, elemTy, elemSz, len64, totalBytes, allocFn);
+        if (isScopedStorage(storage) && isNoscanElemType(elemTy)) {
             emitLlvmMemsetZero(fctx, emitGep(fctx, "i8", alloc.lbPtr, "8"), dataBytes)
         } else ();
         emitStore(fctx, "i64", len64, alloc.lbPtr);
@@ -3767,6 +3892,16 @@ def lowerOwnedInitializer(
     mctx: ModEmitCtx, fctx: FnEmitCtx, val: TaggedTerm, locals: List (String, VarSlot)
 ): Option LoweredBytes = match val.tnode {
     TmApplyDir(vd, args) -> tryEmitByteAllocation(mctx, fctx, vd.vname, args, schemeBody(val.tscm), locals, OwnedStorage),
+    TmLet(_, _, _) -> {
+        // ANF can bind arguments before an owned allocation, e.g. a map's Nil
+        // initializer. Lower those bindings normally and own only the result.
+        let output: Cell (Option LoweredBytes) = cellNew(None);
+        let ptr = genExprWithOwnedResult(mctx, fctx, val, locals, false, Some(output));
+        match cellGet(output) {
+            Some(alloc) -> Some(alloc),
+            None -> Some(unmanagedBytes(ptr)),
+        }
+    },
     _ -> None,
 }
 
@@ -3889,7 +4024,7 @@ def tryEmitIntrinsic(
                     _ -> None,
                 };
                 storeOwnerFlag(fctx, cellPtr, flag);
-                emitScopeRelease(fctx, alloc)
+                emitScopeRelease(mctx, fctx, alloc, valTy)
             },
             None -> (),
         };
@@ -5392,6 +5527,15 @@ def genExpr(
     tm: TaggedTerm,
     locals: List (String, VarSlot),
     inTail: Bool
+): String = genExprWithOwnedResult(mctx, fctx, tm, locals, inTail, None)
+
+def genExprWithOwnedResult(
+    mctx: ModEmitCtx,
+    fctx: FnEmitCtx,
+    tm: TaggedTerm,
+    locals: List (String, VarSlot),
+    inTail: Bool,
+    ownedResult: Option (Cell (Option LoweredBytes))
 ): String = {
     // Consume `fcPendingLet` immediately so subexpressions never inherit outer `let` stack strategy!
     let directLetVar = cellGet(fctx.fcPendingLet);
@@ -5525,18 +5669,18 @@ def genExpr(
             let slot = MkVarSlot { vsPtr: slotPtr, vsLlvmTy: vLlvmTy, vsGeishaTy: vGeishaTy, vsOwnedFlag: flag };
             let innerLocals = Cons((vd.vname, slot), locals);
             let result = match finalOwnedSlot(fctx, vd.vname) {
-                Some(cell) -> {
-                    let result = genExpr(mctx, fctx, exp, innerLocals, false);
-                    if (!curBlockHasTerm(fctx)) emitScopeRelease(fctx, loadOwnedBuffer(fctx, cell)) else ();
+                Some((cell, payloadTy)) -> {
+                    let result = genExprWithOwnedResult(mctx, fctx, exp, innerLocals, false, ownedResult);
+                    if (!curBlockHasTerm(fctx)) emitScopeRelease(mctx, fctx, loadOwnedBuffer(fctx, cell), payloadTy) else ();
                     result
                 },
                 None -> match scoped {
                     Some(alloc) if (!owned && match alloc.lbReleaseCond { Some(_) -> true, None -> false }) -> {
-                        let result = genExpr(mctx, fctx, exp, innerLocals, false);
-                        if (!curBlockHasTerm(fctx)) emitScopeRelease(fctx, alloc) else ();
+                        let result = genExprWithOwnedResult(mctx, fctx, exp, innerLocals, false, ownedResult);
+                        if (!curBlockHasTerm(fctx)) emitScopeRelease(mctx, fctx, alloc, vGeishaTy) else ();
                         result
                     },
-                    _ -> genExpr(mctx, fctx, exp, innerLocals, inTail),
+                    _ -> genExprWithOwnedResult(mctx, fctx, exp, innerLocals, inTail, ownedResult),
                 },
             };
             match region {
@@ -5594,9 +5738,13 @@ def genExpr(
             let isShadowed = !strStartsWith(calleeName, "__gs_")
                 && !strStartsWith(calleeName, "$gs$")
                 && (strMapContains(mctx.mcExterns, calleeName) || strMapContains(mctx.mcFns, calleeName));
+            let storage = match ownedResult { Some(_) -> OwnedStorage, None -> GcStorage };
             let intrinRes = if (isShadowed) None else
-                match tryEmitByteAllocation(mctx, fctx, calleeName, args, retGeishaTy, locals, GcStorage) {
-                    Some(alloc) -> Some(alloc.lbPtr),
+                match tryEmitByteAllocation(mctx, fctx, calleeName, args, retGeishaTy, locals, storage) {
+                    Some(alloc) -> {
+                        match ownedResult { Some(output) -> cellSet(output, Some(alloc)), None -> () };
+                        Some(alloc.lbPtr)
+                    },
                     None -> tryEmitIntrinsic(mctx, fctx, calleeName, args, retGeishaTy, locals, directLetVar),
                 };
             match intrinRes {
@@ -6619,6 +6767,7 @@ def emitRuntimeDeclares(out: StringBuf, declaredSyms: StrMap Bool, definedFns: S
         ("gc_foreign_ptr_get", "declare ptr @gc_foreign_ptr_get(ptr) nounwind"),
         ("gc_external_live_bytes", "declare i64 @gc_external_live_bytes() nounwind"),
         ("gs_scoped_alloc", "declare noalias ptr @gs_scoped_alloc(i64) nounwind"),
+        ("gs_scoped_ptr_alloc", "declare noalias ptr @gs_scoped_ptr_alloc(i64, i64, ptr, i64) nounwind"),
         ("gs_scoped_free", "declare void @gs_scoped_free(ptr) nounwind"),
         ("gc_arena_new", "declare ptr @gc_arena_new() nounwind"),
         ("gc_arena_alloc", "declare ptr @gc_arena_alloc(ptr, i64) nounwind"),
@@ -6695,7 +6844,9 @@ def emitRuntimeDeclares(out: StringBuf, declaredSyms: StrMap Bool, definedFns: S
         ("gc_foreign_ptr_get", "declare ptr @gc_foreign_ptr_get(ptr) nounwind"),
         ("gc_external_live_bytes", "declare i64 @gc_external_live_bytes() nounwind"),
         ("gs_scoped_alloc", "declare noalias ptr @gs_scoped_alloc(i64) nounwind"),
+        ("gs_scoped_ptr_alloc", "declare noalias ptr @gs_scoped_ptr_alloc(i64, i64, ptr, i64) nounwind"),
         ("gs_scoped_free", "declare void @gs_scoped_free(ptr) nounwind"),
+        ("gs_scoped_ptr_free", "declare void @gs_scoped_ptr_free(ptr) nounwind"),
         ("gs_region_alloc", "declare noalias nonnull ptr @gs_region_alloc(ptr, i64) nounwind"),
         ("gs_region_release", "declare void @gs_region_release(ptr) nounwind"),
         ("gc_arena_new", "declare ptr @gc_arena_new() nounwind"),
