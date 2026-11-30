@@ -2708,11 +2708,18 @@ if [ "$T34B_R2_OUT" != "37|ok|42|v@:*" ]; then
     exit 1
 fi
 
-# Verify GenericPt (Wrap Float fields) lowers to floating-point ABI ([2 x double] on arm64, double on x86_64)
+# Verify GenericPt (Wrap Float fields) lowers to floating-point ABI ([2 x double] on arm64, double on SysV x86_64; indirect ptr on Win64)
 "$GEISHA_BIN" -e "$TMP_DIR/t34b_r2_reg.gsa" -o "$TMP_DIR/t34b_r2_reg.ll"
-if ! grep -q "define .*@gs_test_generic_pt_sum.*double" "$TMP_DIR/t34b_r2_reg.ll"; then
-    echo "FAIL [generic_wrap_float_cabi]: expected double/HFA ABI for GenericPt in LLVM IR" >&2
-    exit 1
+if [ "$IS_WIN" = "0" ]; then
+    if ! grep -q "define .*@gs_test_generic_pt_sum.*double" "$TMP_DIR/t34b_r2_reg.ll"; then
+        echo "FAIL [generic_wrap_float_cabi]: expected double/HFA ABI for GenericPt in LLVM IR" >&2
+        exit 1
+    fi
+else
+    if ! grep -q "define .*@gs_test_generic_pt_sum(ptr " "$TMP_DIR/t34b_r2_reg.ll"; then
+        echo "FAIL [generic_wrap_float_cabi_win64]: expected indirect ptr ABI for 16B GenericPt on Win64" >&2
+        exit 1
+    fi
 fi
 
 # Polymorphic NoScoped escape through generic wrapper must be rejected
