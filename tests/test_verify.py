@@ -3995,8 +3995,8 @@ def main() -> int:
     geisha_abs = str(Path(geisha).resolve())
     runtime_abs = str(Path(runtime).resolve())
 
-    default_jobs = min(max(os.cpu_count() or 2, 2), 4)
-    jobs = max(1, int(os.environ.get("GEISHA_VERIFY_JOBS") or os.environ.get("GEISHA_TEST_JOBS") or default_jobs))
+    default_jobs = max(1, min((os.cpu_count() or 2) // 2, 4))
+    jobs = max(1, int(os.environ.get("GEISHA_VERIFY_JOBS") or default_jobs))
 
     z3_bin = shutil.which("z3")
     if not z3_bin:
