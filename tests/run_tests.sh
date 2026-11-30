@@ -2759,7 +2759,7 @@ EOF
     cat >> "$MAC_APP_DIR/geisha.toml" << 'EOF'
 entitlements = "bad.entitlements"
 EOF
-    BAD_ENT_OUT=$((cd "$MAC_APP_DIR" && "$ABS_GEISHA_BIN" build --target macos-app --runtime "$ABS_GEISHA_RT") 2>&1 || true)
+    BAD_ENT_OUT=$( (cd "$MAC_APP_DIR" && "$ABS_GEISHA_BIN" build --target macos-app --runtime "$ABS_GEISHA_RT") 2>&1 || true )
     if (cd "$MAC_APP_DIR" && "$ABS_GEISHA_BIN" build --target macos-app --runtime "$ABS_GEISHA_RT") >/dev/null 2>&1 || ! echo "$BAD_ENT_OUT" | grep -q -- "-34018"; then
         echo "FAIL [apple_wildcard_entitlements_rejected]: expected static rejection with -34018 hint, got: $BAD_ENT_OUT" >&2
         exit 1
