@@ -2558,6 +2558,15 @@ void gc_collect_major(void)
         memcpy(&self->safepoint_regs, &regs, sizeof(jmp_buf));
         self->safepoint_sp = sp_here;
     }
+    /* An earlier collector releases the mutex while waiting for us to
+     * park. Join its safepoint instead of starting a second STW epoch. */
+    if (_stw_in_progress && self != NULL) {
+        __atomic_store_n(&self->state, THR_PARKED, __ATOMIC_SEQ_CST);
+        if (all_threads_parked_locked()) gs_cond_signal(&_stw_park_cv);
+    }
+    while (_stw_in_progress) {
+        gs_cond_wait(&_stw_resume_cv, &_gc_mu);
+    }
     gc_collect_locked(self, true);
     gs_mutex_unlock(&_gc_mu);
     gc_drain_cleanups_unlocked();

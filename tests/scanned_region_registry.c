@@ -2,7 +2,11 @@
 
 #include <assert.h>
 #include <pthread.h>
+#include <sched.h>
+#include <stdatomic.h>
 #include <stdio.h>
+#include <time.h>
+#include <unistd.h>
 
 #ifndef __has_feature
 #define __has_feature(x) 0
@@ -63,6 +67,42 @@ static void collect_with_owner_idle(void *stack, bool major)
     assert(gc_host_enter(stack) == 3);
 }
 
+static atomic_int collectors_ready;
+static atomic_int collectors_entered;
+static atomic_bool collectors_go;
+
+static void *force_major(void *arg)
+{
+    gc_thread_attach(&arg);
+    atomic_fetch_add(&collectors_ready, 1);
+    while (!atomic_load(&collectors_go)) sched_yield();
+    atomic_fetch_add(&collectors_entered, 1);
+    gc_collect_major();
+    gc_thread_detach();
+    return NULL;
+}
+
+static void collect_concurrently(void)
+{
+    size_t before = gc_major_collection_count();
+    pthread_t first, second;
+    alarm(15);
+    assert(pthread_create(&first, NULL, force_major, NULL) == 0);
+    assert(pthread_create(&second, NULL, force_major, NULL) == 0);
+    while (atomic_load(&collectors_ready) != 2) sched_yield();
+    atomic_store(&collectors_go, true);
+    while (atomic_load(&collectors_entered) != 2) sched_yield();
+    /* Both requests can reach the in-progress epoch while this registered
+     * thread is still running. Leaving it running keeps the first GC open. */
+    nanosleep(&(struct timespec){.tv_nsec = 50000000}, NULL);
+    gc_enter_blocking_capture();
+    assert(pthread_join(first, NULL) == 0);
+    assert(pthread_join(second, NULL) == 0);
+    gc_leave_blocking();
+    alarm(0);
+    assert(gc_major_collection_count() == before + 2);
+}
+
 int main(int argc, char **argv)
 {
     (void)argc;
@@ -102,5 +142,6 @@ int main(int argc, char **argv)
     gs_region_scanned_release(&outer);
     for (unsigned i = 0; i < 4; ++i) assert(cleaned[i] == 1);
     gc_trim();
+    collect_concurrently();
     puts("SCANNED_REGION_REGISTRY_OK");
 }
