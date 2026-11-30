@@ -9218,10 +9218,10 @@ def main(): Void = {
 }
 EOF
 if "$GEISHA_BIN" check "$TMP_DIR/ab_escape_closure.gsa" >/dev/null 2>&1; then
-    echo "FAIL [ab_escape_closure]: returning $Scoped closure from auto-borrowed call should be rejected" >&2
+    echo 'FAIL [ab_escape_closure]: returning $Scoped closure from auto-borrowed call should be rejected' >&2
     exit 1
 fi
-echo "PASS [ab_escape_closure]: rejected escaping $Scoped closure from auto-borrowed call"
+echo 'PASS [ab_escape_closure]: rejected escaping $Scoped closure from auto-borrowed call'
 PASS=$((PASS + 1))
 
 echo "All $PASS end-to-end test suites passed!"
