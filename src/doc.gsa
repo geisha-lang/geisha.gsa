@@ -29,10 +29,10 @@ use pkg.{findProjectRoot, resolveProjectGraph, toLoaderPkgSpecs}
 use loader.PkgSpec
 use doc_site.{
     DocItem, MkDocItem, DocModule, MkDocModule, DocSiteData, MkDocSiteData,
-    docSiteToJson, generateDocSite
+    docSiteToJson, generateDocSite, lstatKind as siteLstatKind
 }
 
-extern "gs_sys_lstat_kind" def c_doc_lstat_kind(path: String): Int
+pub def lstatKind(p: String): Int = siteLstatKind(p)
 
 def formatTypeList(ts: List Type, sep: String): String = match ts {
     Nil -> "",
@@ -43,7 +43,7 @@ def formatTypeList(ts: List Type, sep: String): String = match ts {
 def formatConstraints(cs: List ConstraintSpec): String = match cs {
     Nil -> "",
     _ -> {
-        let parts = cellNew(Nil);
+        let partsRev = cellNew(Nil);
         let cur = cellNew(cs);
         while (match cellGet(cur) { Nil -> false, _ -> true }) {
             match cellGet(cur) {
@@ -52,13 +52,13 @@ def formatConstraints(cs: List ConstraintSpec): String = match cs {
                         Nil -> "",
                         as_ -> " " + formatTypeList(as_, " "),
                     });
-                    cellSet(parts, listAppend(cellGet(parts), [s]));
+                    cellSet(partsRev, Cons(s, cellGet(partsRev)));
                     cellSet(cur, r)
                 },
                 Nil -> (),
             }
         };
-        "(" + strJoin(cellGet(parts), ", ") + ") => "
+        "(" + strJoin(listRev(cellGet(partsRev)), ", ") + ") => "
     },
 }
 
@@ -72,23 +72,23 @@ pub def formatScheme(scm: Scheme): String = match scm {
 def formatFunDeps(fds: List FunDep): String = match fds {
     Nil -> "",
     _ -> {
-        let parts = cellNew(Nil);
+        let partsRev = cellNew(Nil);
         let cur = cellNew(fds);
         while (match cellGet(cur) { Nil -> false, _ -> true }) {
             match cellGet(cur) {
                 Cons(fd, r) -> {
-                    cellSet(parts, listAppend(cellGet(parts), [strJoin(fd.fdLhs, " ") + " -> " + strJoin(fd.fdRhs, " ")]));
+                    cellSet(partsRev, Cons(strJoin(fd.fdLhs, " ") + " -> " + strJoin(fd.fdRhs, " "), cellGet(partsRev)));
                     cellSet(cur, r)
                 },
                 Nil -> (),
             }
         };
-        " | " + strJoin(cellGet(parts), ", ")
+        " | " + strJoin(listRev(cellGet(partsRev)), ", ")
     },
 }
 
 def formatFieldDecls(fs: List FieldDecl): String = {
-    let parts = cellNew(Nil);
+    let partsRev = cellNew(Nil);
     let cur = cellNew(fs);
     while (match cellGet(cur) { Nil -> false, _ -> true }) {
         match cellGet(cur) {
@@ -97,13 +97,13 @@ def formatFieldDecls(fs: List FieldDecl): String = {
                     Some(n) -> n + ": " + typeToString(f.fty),
                     None -> typeToString(f.fty),
                 };
-                cellSet(parts, listAppend(cellGet(parts), [s]));
+                cellSet(partsRev, Cons(s, cellGet(partsRev)));
                 cellSet(cur, r)
             },
             Nil -> (),
         }
     };
-    strJoin(cellGet(parts), ", ")
+    strJoin(listRev(cellGet(partsRev)), ", ")
 }
 
 pub def formatVariant(v: VariantDef): String = match v.vbody {
@@ -113,7 +113,7 @@ pub def formatVariant(v: VariantDef): String = match v.vbody {
 }
 
 def formatParamsFromAbs(ps: List VarDecl): String = {
-    let parts = cellNew(Nil);
+    let partsRev = cellNew(Nil);
     let cur = cellNew(ps);
     while (match cellGet(cur) { Nil -> false, _ -> true }) {
         match cellGet(cur) {
@@ -122,13 +122,13 @@ def formatParamsFromAbs(ps: List VarDecl): String = {
                     ScmSlot -> vd.vname,
                     sc -> vd.vname + ": " + formatScheme(sc),
                 };
-                cellSet(parts, listAppend(cellGet(parts), [s]));
+                cellSet(partsRev, Cons(s, cellGet(partsRev)));
                 cellSet(cur, r)
             },
             Nil -> (),
         }
     };
-    strJoin(cellGet(parts), ", ")
+    strJoin(listRev(cellGet(partsRev)), ", ")
 }
 
 pub def stripDocPrefix(line: String): String =
@@ -626,7 +626,44 @@ def renderModuleItems(src: String, items: List ModuleItem, showAll: Bool, out: C
     }
 }
 
-def collectGsaModulesRec(dir: String, modPrefix: String, out: Cell (List String)): Void =
+def shouldSkipWalkName(name: String, skipBuildDirs: Bool): Bool =
+    name == "."
+    || name == ".."
+    || strStartsWith(name, ".")
+    || (skipBuildDirs && (name == "build" || name == "dist" || name == "target" || name == "node_modules"))
+
+// Non-following recursive `.gsa` file collector (`lstat`): never follows symbolic links.
+pub def collectGsaFilesRec(dir: String, skipBuildDirs: Bool, stripDotPrefix: Bool, outRev: Cell (List String)): Result Void String = {
+    let entries = readDir(dir)?;
+    let cur = cellNew(entries);
+    let errOpt: Cell (Option String) = cellNew(None);
+    while (match cellGet(cur) { Nil -> false, _ -> match cellGet(errOpt) { None -> true, Some(_) -> false } }) {
+        match cellGet(cur) {
+            Cons(name, r) -> {
+                if (!shouldSkipWalkName(name, skipBuildDirs)) {
+                    let full = if (stripDotPrefix && dir == ".") name else pathJoin(dir, name);
+                    let kind = lstatKind(full);
+                    if (kind == 2) {
+                        match collectGsaFilesRec(full, skipBuildDirs, stripDotPrefix, outRev) {
+                            Ok(_) -> (),
+                            Err(e) -> cellSet(errOpt, Some(e)),
+                        }
+                    } else if (kind == 1 && strEndsWith(name, ".gsa")) {
+                        cellSet(outRev, Cons(full, cellGet(outRev)))
+                    } else ()
+                } else ();
+                cellSet(cur, r)
+            },
+            Nil -> (),
+        }
+    };
+    match cellGet(errOpt) {
+        Some(e) -> Err(e),
+        None -> Ok(()),
+    }
+}
+
+def collectGsaModulesRec(dir: String, modPrefix: String, outRev: Cell (List String)): Void =
     match readDir(dir) {
         Err(_) -> (),
         Ok(entries) -> {
@@ -634,12 +671,12 @@ def collectGsaModulesRec(dir: String, modPrefix: String, out: Cell (List String)
             while (match cellGet(cur) { Nil -> false, _ -> true }) {
                 match cellGet(cur) {
                     Cons(name, r) -> {
-                        if (name != "." && name != ".." && !strStartsWith(name, ".")) {
+                        if (!shouldSkipWalkName(name, false)) {
                             let full = pathJoin(dir, name);
-                            let kind = c_doc_lstat_kind(full);
+                            let kind = lstatKind(full);
                             if (kind == 2) {
                                 let nextPfx = if (modPrefix == "") name else modPrefix + "." + name;
-                                collectGsaModulesRec(full, nextPfx, out)
+                                collectGsaModulesRec(full, nextPfx, outRev)
                             } else if (kind == 1 && strEndsWith(name, ".gsa")) {
                                 let stem = pathStem(name);
                                 let modKey =
@@ -647,7 +684,7 @@ def collectGsaModulesRec(dir: String, modPrefix: String, out: Cell (List String)
                                     else if (modPrefix == "") stem
                                     else modPrefix + "." + stem;
                                 if (modKey != "") {
-                                    cellSet(out, listAppend(cellGet(out), [modKey]))
+                                    cellSet(outRev, Cons(modKey, cellGet(outRev)))
                                 } else ()
                             } else ()
                         } else ();
@@ -665,7 +702,7 @@ def resolveModPathInRoots(roots: List String, segs: List String): Option String 
     while (match cellGet(found) { None -> true, Some(_) -> false } && match cellGet(cur) { Nil -> false, _ -> true }) {
         match cellGet(cur) {
             Cons(root, r) -> {
-                if (c_doc_lstat_kind(root) == 2) {
+                if (lstatKind(root) == 2) {
                     let p = cellNew(root);
                     let safe = cellNew(true);
                     let cs = cellNew(segs);
@@ -675,14 +712,14 @@ def resolveModPathInRoots(roots: List String, segs: List String): Option String 
                                 let base = pathJoin(cellGet(p), s);
                                 let cand1 = base + ".gsa";
                                 let cand2 = pathJoin(base, "mod.gsa");
-                                if (c_doc_lstat_kind(cand1) == 1) cellSet(found, Some(cand1))
-                                else if (c_doc_lstat_kind(base) == 2 && c_doc_lstat_kind(cand2) == 1) cellSet(found, Some(cand2))
+                                if (lstatKind(cand1) == 1) cellSet(found, Some(cand1))
+                                else if (lstatKind(base) == 2 && lstatKind(cand2) == 1) cellSet(found, Some(cand2))
                                 else ();
                                 cellSet(cs, Nil)
                             },
                             Cons(s, rs) -> {
                                 let nextDir = pathJoin(cellGet(p), s);
-                                if (c_doc_lstat_kind(nextDir) == 2) {
+                                if (lstatKind(nextDir) == 2) {
                                     cellSet(p, nextDir);
                                     cellSet(cs, rs)
                                 } else {
@@ -839,7 +876,7 @@ def collectSiteData(
                 while (match cellGet(cr) { Nil -> false, _ -> true }) {
                     match cellGet(cr) {
                         Cons(sr, rr) -> {
-                            if (c_doc_lstat_kind(sr) == 2) {
+                            if (lstatKind(sr) == 2) {
                                 collectGsaModulesRec(sr, "", localMods)
                             } else ();
                             cellSet(cr, rr)
@@ -926,7 +963,7 @@ def listAllDocModules(): Result Void String = {
                 while (match cellGet(cr) { Nil -> false, _ -> true }) {
                     match cellGet(cr) {
                         Cons(sr, rr) -> {
-                            if (c_doc_lstat_kind(sr) == 2) {
+                            if (lstatKind(sr) == 2) {
                                 collectGsaModulesRec(sr, "", localMods)
                             } else ();
                             cellSet(cr, rr)
