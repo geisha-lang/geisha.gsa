@@ -1,0 +1,201 @@
+#!/usr/bin/env python3
+"""Parallel section runner for tests/run_tests.sh.
+
+Splits tests/run_tests.sh at top-level `# <N>. ...` section headers, runs the
+shared setup once (including `geisha fetch` and locked package resolution), and
+executes each section in an isolated TMP_DIR using a worker pool (longest
+sections scheduled first).
+"""
+
+import concurrent.futures
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+SECTION_RE = re.compile(r"^# (\d+)\.\s+(.*)$")
+FINAL_ECHO_RE = re.compile(r'^echo\s+"All \$PASS end-to-end test suites passed!"\s*$')
+PASS_MARKER_RE = re.compile(r"^__GEISHA_PASS_COUNT__=(\d+)\r?$")
+
+PREAMBLE_ENV_BLOCK = r'''
+printf '__ENV__CC=%s\n' "$CC"
+printf '__ENV__GEISHA_BIN=%s\n' "$GEISHA_BIN"
+printf '__ENV__GEISHA_RUNTIME=%s\n' "$GEISHA_RUNTIME"
+printf '__ENV__HOST_CC_TARGET=%s\n' "$HOST_CC_TARGET"
+printf '__ENV__HOST_CC_LIBS=%s\n' "$HOST_CC_LIBS"
+printf '__ENV__HOST_CC_PTHREAD=%s\n' "$HOST_CC_PTHREAD"
+printf '__ENV__EXE_EXT=%s\n' "$EXE_EXT"
+printf '__ENV__IS_WIN=%s\n' "$IS_WIN"
+printf '__ENV__FILE_URL_PREFIX=%s\n' "$FILE_URL_PREFIX"
+printf '__ENV__PYTHON=%s\n' "$PYTHON"
+printf '__ENV__GEISHA_TEST_PYTHON=%s\n' "$GEISHA_TEST_PYTHON"
+printf '__ENV__PARSEC_PKG_SRC=%s\n' "$PARSEC_PKG_SRC"
+printf '__ENV__JSON_PKG_SRC=%s\n' "$JSON_PKG_SRC"
+printf '__ENV__TOML_PKG_SRC=%s\n' "$TOML_PKG_SRC"
+'''
+
+SECTION_HEADER = r'''#!/bin/sh
+set -eu
+TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/geisha_gsa_sec.XXXXXX")"
+if [ "${IS_WIN:-0}" = "1" ] && command -v cygpath >/dev/null 2>&1; then
+    TMP_DIR="$(cygpath -m "$TMP_DIR")"
+fi
+trap 'rm -rf "$TMP_DIR"' EXIT
+PASS=0
+assert_eq() {
+    name="$1"
+    expected="$2"
+    actual="$3"
+    if [ "${IS_WIN:-0}" = "1" ]; then
+        actual="$(printf '%s' "$actual" | tr -d '\r')"
+    fi
+    if [ "$expected" != "$actual" ]; then
+        echo "FAIL [$name]: expected '$expected', got '$actual'" >&2
+        exit 1
+    fi
+    echo "PASS [$name]: $actual"
+    PASS=$((PASS + 1))
+}
+'''
+
+
+def parse_run_tests(path: str):
+    with open(path, "r", encoding="utf-8") as f:
+        lines = f.read().splitlines()
+
+    preamble_lines = []
+    sections = []
+    cur_title = None
+    cur_lines = []
+
+    for line in lines:
+        m = SECTION_RE.match(line)
+        if m:
+            if cur_title is not None:
+                sections.append((cur_title, cur_lines))
+            cur_title = line
+            cur_lines = [line]
+        elif cur_title is None:
+            preamble_lines.append(line)
+        else:
+            if FINAL_ECHO_RE.match(line.strip()):
+                continue
+            cur_lines.append(line)
+
+    if cur_title is not None:
+        sections.append((cur_title, cur_lines))
+
+    # Keep only setup lines up to `PASS=0` in preamble
+    setup_lines = []
+    for line in preamble_lines:
+        if line.strip() == "PASS=0":
+            break
+        setup_lines.append(line)
+
+    return setup_lines, sections
+
+
+def run_preamble(setup_lines, work_dir):
+    script_path = os.path.join(work_dir, "setup.sh")
+    with open(script_path, "w", encoding="utf-8", newline="\n") as f:
+        f.write("\n".join(setup_lines) + "\n" + PREAMBLE_ENV_BLOCK)
+
+    preamble_env = os.environ.copy()
+    preamble_env["GEISHA_TEST_SERIAL"] = "1"
+    res = subprocess.run(["sh", script_path], env=preamble_env, capture_output=True, text=True)
+    if res.returncode != 0:
+        sys.stderr.write(res.stdout)
+        sys.stderr.write(res.stderr)
+        sys.exit(res.returncode)
+
+    env = os.environ.copy()
+    for line in res.stdout.splitlines():
+        if line.startswith("__ENV__"):
+            k, _, v = line[len("__ENV__"):].partition("=")
+            env[k] = v
+    return env
+
+
+def run_section(idx, title, body_lines, work_dir, base_env):
+    script_path = os.path.join(work_dir, f"sec_{idx:03d}.sh")
+    with open(script_path, "w", encoding="utf-8", newline="\n") as f:
+        f.write(SECTION_HEADER)
+        f.write("\n".join(body_lines))
+        f.write('\necho "__GEISHA_PASS_COUNT__=$PASS"\n')
+
+    t0 = time.monotonic()
+    res = subprocess.run(["sh", script_path], env=base_env, capture_output=True, text=True)
+    dt = time.monotonic() - t0
+
+    pass_count = 0
+    out_lines = []
+    for line in res.stdout.splitlines():
+        m = PASS_MARKER_RE.match(line)
+        if m:
+            pass_count = int(m.group(1))
+        else:
+            out_lines.append(line)
+
+    return idx, title, res.returncode, dt, pass_count, "\n".join(out_lines), res.stderr
+
+
+def main():
+    repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    os.chdir(repo_root)
+    run_tests_path = os.path.join(repo_root, "tests", "run_tests.sh")
+    setup_lines, sections = parse_run_tests(run_tests_path)
+
+    default_jobs = min(max(os.cpu_count() or 4, 2), 8)
+    jobs = int(os.environ.get("GEISHA_TEST_JOBS") or default_jobs)
+    jobs = max(1, jobs)
+
+    work_dir = tempfile.mkdtemp(prefix="geisha_test_pool_")
+    t_start = time.monotonic()
+    try:
+        base_env = run_preamble(setup_lines, work_dir)
+        print(f"Running {len(sections)} test sections across {jobs} parallel workers...")
+        sys.stdout.flush()
+
+        # Longest Processing Time first to minimize tail latency
+        indexed = list(enumerate(sections))
+        indexed.sort(key=lambda item: len(item[1][1]), reverse=True)
+
+        print_lock = threading.Lock()
+        total_pass = 0
+        failures = []
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=jobs) as pool:
+            futs = [
+                pool.submit(run_section, idx, title, body, work_dir, base_env)
+                for idx, (title, body) in indexed
+            ]
+            for fut in concurrent.futures.as_completed(futs):
+                idx, title, rc, dt, pass_count, stdout, stderr = fut.result()
+                total_pass += pass_count
+                with print_lock:
+                    if stdout:
+                        print(stdout)
+                    if rc != 0:
+                        if stderr:
+                            sys.stderr.write(stderr)
+                        sys.stderr.write(f"SECTION FAILED ({dt:.1f}s): {title}\n")
+                        failures.append((title, rc))
+                    sys.stdout.flush()
+                    sys.stderr.flush()
+
+        elapsed = time.monotonic() - t_start
+        if failures:
+            sys.stderr.write(f"\n{len(failures)} test section(s) failed in {elapsed:.1f}s.\n")
+            sys.exit(1)
+
+        print(f"All {total_pass} end-to-end test suites passed! ({elapsed:.1f}s with {jobs} workers)")
+    finally:
+        shutil.rmtree(work_dir, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    main()

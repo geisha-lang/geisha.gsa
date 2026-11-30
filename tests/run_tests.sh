@@ -2,6 +2,20 @@
 # End-to-end test suite for the self-hosted Geisha compiler (`geisha.gsa`)
 set -eu
 
+if [ "${GEISHA_TEST_JOBS:-}" != "1" ] && [ "${GEISHA_TEST_SERIAL:-0}" != "1" ]; then
+    _PY="${PYTHON:-}"
+    if [ -z "$_PY" ]; then
+        if command -v python3 >/dev/null 2>&1 && python3 --version >/dev/null 2>&1; then
+            _PY="python3"
+        elif command -v python >/dev/null 2>&1 && python --version >/dev/null 2>&1; then
+            _PY="python"
+        fi
+    fi
+    if [ -n "$_PY" ] && [ -f "tests/run_tests_parallel.py" ]; then
+        exec "$_PY" tests/run_tests_parallel.py
+    fi
+fi
+
 CC="${CC:-clang}"
 GEISHA_BIN="${GEISHA_BIN:-./build/geisha2}"
 GEISHA_RUNTIME="${GEISHA_RUNTIME:-./build/libgeisha_runtime.a}"
@@ -3872,15 +3886,16 @@ EOF
 BEFORE_OUT="$("$FMT_DIR/before_bin")"
 
 # 37b. `--check` must fail (non-zero) on unformatted project
-if (cd "$FMT_DIR" && "$ABS_GEISHA_36" fmt --check >/dev/null 2>&1); then
+ABS_GEISHA_38="$(cd "$(dirname "$GEISHA_BIN")" && pwd)/$(basename "$GEISHA_BIN")"
+if (cd "$FMT_DIR" && "$ABS_GEISHA_38" fmt --check >/dev/null 2>&1); then
     echo "FAIL [geisha_fmt_check_dirty]: expected non-zero exit code on unformatted project" >&2
     exit 1
 fi
 
 # 37c. Default `geisha fmt` (project scan) formats all `.gsa` files in-place
-(cd "$FMT_DIR" && "$ABS_GEISHA_36" fmt)
+(cd "$FMT_DIR" && "$ABS_GEISHA_38" fmt)
 # `--check` must now exit 0
-(cd "$FMT_DIR" && "$ABS_GEISHA_36" fmt --check)
+(cd "$FMT_DIR" && "$ABS_GEISHA_38" fmt --check)
 
 # 37d. Idempotency: second `fmt --write` produces byte-for-byte identical files
 cp "$FMT_DIR/src/main.gsa" "$FMT_DIR/main.pass1.gsa"
