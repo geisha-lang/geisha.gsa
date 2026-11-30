@@ -6170,6 +6170,18 @@ console.log(inst.exports.runBench(5) + '|' + bytes.length);
 WGC_RAW_VAL="$(printf '%s' "$WGC_RAW_RES" | cut -d'|' -f1)"
 WGC_RAW_SZ="$(printf '%s' "$WGC_RAW_RES" | cut -d'|' -f2)"
 assert_eq "wasmgc_proj_raw_instance" "1152" "$WGC_RAW_VAL"
+WGC_MOD_RES="$(node --input-type=module -e "
+import fs from 'fs';
+import { pathToFileURL } from 'url';
+const mod = await import(pathToFileURL('$WGC_PROJ/build/wgc_bench.mjs').href);
+const wasmMod = new WebAssembly.Module(fs.readFileSync('$WGC_PROJ/build/wgc_bench.wasm'));
+mod.instantiateSync(wasmMod);
+const r1 = mod.runBench(5);
+await mod.instantiate(wasmMod);
+const r2 = mod.runBench(5);
+console.log(r1 + '|' + r2 + '|' + (mod.wasmExports !== null));
+")"
+assert_eq "wasmgc_module_instantiate" "1152|1152|true" "$WGC_MOD_RES"
 if [ -f "./build/wasm_rt.o" ]; then
     "$GEISHA_BIN" --target wasm32 --opt z --strip --runtime ./build/wasm_rt.o --export runBench -o "$TMP_DIR/t44_w32.wasm" "$WGC_PROJ/src/main.gsa"
     W32_SZ="$(wc -c < "$TMP_DIR/t44_w32.wasm" | tr -d ' ')"
