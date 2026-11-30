@@ -1,0 +1,1338 @@
+// Mode Synthesis Pass (`local` vs `shared`) on Monomorphized `CoreProgram` (`core_modes`)
+
+use std.option.{Option, Some, None}
+use std.list.{listRev, listLen}
+use std.buf.{bufNew, bufPushStr, bufPushByte, bufToString}
+use std.map.{StrMap, strMapNew, strMapGet, strMapInsert, strMapContains}
+use ast.{
+    Type, TyVoid, TyVar, TyCon, TyArr, TyTuple, TyComp,
+    ScmSlot, schemeBody, listContainsStr, emptySpan,
+    Pattern, PatVar, PatWild, PatLit, PatTuple, PatCtor, PatStruct
+}
+use infer.{VariantInfo, AdtInfo, mangleType, applyExplicitSubst, buildPairMap}
+use core.{
+    ClosureSpec, TaggedTerm, MkTerm, CoreArm, Term,
+    TmLit, TmVar, TmGlobalVar, TmTuple, TmBlock, TmMakeCls, TmApplyCls, TmApplyDir,
+    TmBin, TmUn, TmLet, TmIf, TmWhile, TmMatch, TmMakeData, TmGetTag,
+    FunDef, GlobalValDef, CoreProgram, extractTypeArgs
+}
+
+pub def compBaseName(ty: Type): String = match ty {
+    TyComp(b, _) -> compBaseName(b),
+    TyCon(n) -> n,
+    _ -> "",
+}
+
+pub def mangleCoreAdt(baseName: String, targs: List Type): String = match targs {
+    Nil -> baseName,
+    _ -> {
+        let b = bufNew();
+        bufPushStr(b, baseName);
+        let cur = cellNew(targs);
+        while (match cellGet(cur) { Nil -> false, _ -> true }) {
+            match cellGet(cur) {
+                Cons(t, r) -> {
+                    bufPushByte(b, 95);
+                    bufPushStr(b, mangleType(t));
+                    cellSet(cur, r)
+                },
+                Nil -> (),
+            }
+        };
+        bufToString(b)
+    },
+}
+
+// ============================================================================
+// Mode Synthesis Pass (`local` vs `shared`) on Monomorphized `CoreProgram`
+// ============================================================================
+
+pub def markStrMap(m: StrMap Bool, key: String, changed: Cell Bool): Void =
+    if (!strMapContains(m, key)) {
+        strMapInsert(m, key, true);
+        cellSet(changed, true)
+    } else ()
+
+def collectBodyBindings(
+    tm: TaggedTerm,
+    letRhs: StrMap TaggedTerm,
+    localCls: StrMap ClosureSpec
+): Void = match tm.tnode {
+    TmMakeCls(vd, cls, body) -> {
+        strMapInsert(localCls, vd.vname, cls);
+        collectBodyBindings(body, letRhs, localCls)
+    },
+    TmLet(vd, e1, e2) -> {
+        strMapInsert(letRhs, vd.vname, e1);
+        collectBodyBindings(e1, letRhs, localCls);
+        collectBodyBindings(e2, letRhs, localCls)
+    },
+    TmTuple(es) -> collectBodyBindingsList(es, letRhs, localCls),
+    TmBlock(es) -> collectBodyBindingsList(es, letRhs, localCls),
+    TmApplyCls(c, args) -> {
+        collectBodyBindings(c, letRhs, localCls);
+        collectBodyBindingsList(args, letRhs, localCls)
+    },
+    TmApplyDir(_, args) -> collectBodyBindingsList(args, letRhs, localCls),
+    TmBin(_, l, r) -> {
+        collectBodyBindings(l, letRhs, localCls);
+        collectBodyBindings(r, letRhs, localCls)
+    },
+    TmUn(_, e1) -> collectBodyBindings(e1, letRhs, localCls),
+    TmIf(c, t, e) -> {
+        collectBodyBindings(c, letRhs, localCls);
+        collectBodyBindings(t, letRhs, localCls);
+        collectBodyBindings(e, letRhs, localCls)
+    },
+    TmWhile(c, b) -> {
+        collectBodyBindings(c, letRhs, localCls);
+        collectBodyBindings(b, letRhs, localCls)
+    },
+    TmMatch(s, arms) -> {
+        collectBodyBindings(s, letRhs, localCls);
+        let cur = cellNew(arms);
+        while (match cellGet(cur) { Nil -> false, _ -> true }) {
+            match cellGet(cur) {
+                Cons(a, r) -> {
+                    match a.caGuard {
+                        Some(g) -> collectBodyBindings(g, letRhs, localCls),
+                        None -> (),
+                    };
+                    collectBodyBindings(a.caBody, letRhs, localCls);
+                    cellSet(cur, r)
+                },
+                Nil -> (),
+            }
+        }
+    },
+    TmMakeData(_, _, args, _, _) -> collectBodyBindingsList(args, letRhs, localCls),
+    TmGetTag(e1) -> collectBodyBindings(e1, letRhs, localCls),
+    _ -> (),
+}
+
+def collectBodyBindingsList(
+    es: List TaggedTerm,
+    letRhs: StrMap TaggedTerm,
+    localCls: StrMap ClosureSpec
+): Void = match es {
+    Nil -> (),
+    Cons(h, t) -> {
+        collectBodyBindings(h, letRhs, localCls);
+        collectBodyBindingsList(t, letRhs, localCls)
+    },
+}
+
+def requireTermSend(
+    fnName: String,
+    tm: TaggedTerm,
+    paramSet: StrMap Bool,
+    letRhs: StrMap TaggedTerm,
+    localCls: StrMap ClosureSpec,
+    visitedVars: StrMap Bool,
+    paramShared: StrMap Bool,
+    clsReqShared: StrMap Bool,
+    retReqShared: StrMap Bool,
+    changed: Cell Bool
+): Void = match tm.tnode {
+    TmVar(x) ->
+        if (!strMapContains(visitedVars, x)) {
+            strMapInsert(visitedVars, x, true);
+            if (strMapContains(paramSet, x)) {
+                markStrMap(paramShared, fnName + ":" + x, changed)
+            } else ();
+            match strMapGet(localCls, x) {
+                Some(cls) -> markStrMap(clsReqShared, cls.clsEntry, changed),
+                None -> (),
+            };
+            match strMapGet(letRhs, x) {
+                Some(rhs) -> requireTermSend(
+                    fnName, rhs, paramSet, letRhs, localCls, visitedVars,
+                    paramShared, clsReqShared, retReqShared, changed
+                ),
+                None -> (),
+            }
+        } else (),
+    TmMakeCls(_, _, body) ->
+        requireTermSend(
+            fnName, body, paramSet, letRhs, localCls, visitedVars,
+            paramShared, clsReqShared, retReqShared, changed
+        ),
+    TmLet(_, _, body) ->
+        requireTermSend(
+            fnName, body, paramSet, letRhs, localCls, visitedVars,
+            paramShared, clsReqShared, retReqShared, changed
+        ),
+    TmBlock(es) -> match listRev(es) {
+        Cons(lastTm, _) -> requireTermSend(
+            fnName, lastTm, paramSet, letRhs, localCls, visitedVars,
+            paramShared, clsReqShared, retReqShared, changed
+        ),
+        Nil -> (),
+    },
+    TmIf(_, t, e) -> {
+        requireTermSend(
+            fnName, t, paramSet, letRhs, localCls, visitedVars,
+            paramShared, clsReqShared, retReqShared, changed
+        );
+        requireTermSend(
+            fnName, e, paramSet, letRhs, localCls, visitedVars,
+            paramShared, clsReqShared, retReqShared, changed
+        )
+    },
+    TmMatch(_, arms) -> {
+        let cur = cellNew(arms);
+        while (match cellGet(cur) { Nil -> false, _ -> true }) {
+            match cellGet(cur) {
+                Cons(a, r) -> {
+                    requireTermSend(
+                        fnName, a.caBody, paramSet, letRhs, localCls, visitedVars,
+                        paramShared, clsReqShared, retReqShared, changed
+                    );
+                    cellSet(cur, r)
+                },
+                Nil -> (),
+            }
+        }
+    },
+    TmTuple(es) -> {
+        let cur = cellNew(es);
+        while (match cellGet(cur) { Nil -> false, _ -> true }) {
+            match cellGet(cur) {
+                Cons(a, r) -> {
+                    requireTermSend(
+                        fnName, a, paramSet, letRhs, localCls, visitedVars,
+                        paramShared, clsReqShared, retReqShared, changed
+                    );
+                    cellSet(cur, r)
+                },
+                Nil -> (),
+            }
+        }
+    },
+    TmMakeData(_, _, es, _, _) -> {
+        let cur = cellNew(es);
+        while (match cellGet(cur) { Nil -> false, _ -> true }) {
+            match cellGet(cur) {
+                Cons(a, r) -> {
+                    requireTermSend(
+                        fnName, a, paramSet, letRhs, localCls, visitedVars,
+                        paramShared, clsReqShared, retReqShared, changed
+                    );
+                    cellSet(cur, r)
+                },
+                Nil -> (),
+            }
+        }
+    },
+    TmApplyDir(vd, _) -> markStrMap(retReqShared, vd.vname, changed),
+    _ -> (),
+}
+
+pub def isChanRecvWrapper(prog: CoreProgram, name: String): Bool =
+    match strMapGet(prog.coreFns, name) {
+        Some(fd) -> match fd.fnBody.tnode {
+            TmMatch(scrut, _) -> match scrut.tnode {
+                TmApplyDir(ivd, _) -> ivd.vname == "__concChanRecv",
+                _ -> false,
+            },
+            _ -> false,
+        },
+        None -> false,
+    }
+
+def markTypeAdtsShared(
+    prog: CoreProgram,
+    ty: Type,
+    adtReqShared: StrMap Bool,
+    visiting: StrMap Bool,
+    changed: Cell Bool
+): Void = match ty {
+    TyCon(n) ->
+        if (strMapContains(prog.coreAdtReg, n) && !strMapContains(visiting, n)) {
+            strMapInsert(visiting, n, true);
+            markStrMap(adtReqShared, n, changed);
+            match strMapGet(prog.coreAdtReg, n) {
+                Some(ainfo) -> {
+                    let cv = cellNew(ainfo.variants);
+                    while (match cellGet(cv) { Nil -> false, _ -> true }) {
+                        match cellGet(cv) {
+                            Cons(vi, vr) -> {
+                                markTypeListAdtsShared(prog, vi.fieldTypes, adtReqShared, visiting, changed);
+                                cellSet(cv, vr)
+                            },
+                            Nil -> (),
+                        }
+                    }
+                },
+                None -> (),
+            }
+        } else (),
+    TyTuple(es) -> markTypeListAdtsShared(prog, es, adtReqShared, visiting, changed),
+    TyArr(_, ps, r) -> {
+        markTypeListAdtsShared(prog, ps, adtReqShared, visiting, changed);
+        markTypeAdtsShared(prog, r, adtReqShared, visiting, changed)
+    },
+    TyComp(_, _) -> {
+        let base = compBaseName(ty);
+        let targs = extractTypeArgs(ty);
+        if (base == "Actor" || base == "Simd") ()
+        else if (strMapContains(prog.coreAdtReg, base)) {
+            let mangled = mangleCoreAdt(base, targs);
+            if (!strMapContains(visiting, mangled)) {
+                strMapInsert(visiting, mangled, true);
+                markStrMap(adtReqShared, mangled, changed);
+                match strMapGet(prog.coreAdtReg, base) {
+                    Some(ainfo) -> {
+                        let sub = buildPairMap(ainfo.typeParams, targs);
+                        let cv = cellNew(ainfo.variants);
+                        while (match cellGet(cv) { Nil -> false, _ -> true }) {
+                            match cellGet(cv) {
+                                Cons(vi, vr) -> {
+                                    let cf = cellNew(vi.fieldTypes);
+                                    while (match cellGet(cf) { Nil -> false, _ -> true }) {
+                                        match cellGet(cf) {
+                                            Cons(ft, fr) -> {
+                                                markTypeAdtsShared(prog, applyExplicitSubst(ft, sub), adtReqShared, visiting, changed);
+                                                cellSet(cf, fr)
+                                            },
+                                            Nil -> (),
+                                        }
+                                    };
+                                    cellSet(cv, vr)
+                                },
+                                Nil -> (),
+                            }
+                        }
+                    },
+                    None -> (),
+                }
+            } else ()
+        } else {
+            markTypeListAdtsShared(prog, targs, adtReqShared, visiting, changed)
+        }
+    },
+    _ -> (),
+}
+
+def markTypeListAdtsShared(
+    prog: CoreProgram,
+    ts: List Type,
+    adtReqShared: StrMap Bool,
+    visiting: StrMap Bool,
+    changed: Cell Bool
+): Void = match ts {
+    Nil -> (),
+    Cons(h, t) -> {
+        markTypeAdtsShared(prog, h, adtReqShared, visiting, changed);
+        markTypeListAdtsShared(prog, t, adtReqShared, visiting, changed)
+    },
+}
+
+def scanSendDemandsInTerm(
+    prog: CoreProgram,
+    fnName: String,
+    tm: TaggedTerm,
+    paramSet: StrMap Bool,
+    letRhs: StrMap TaggedTerm,
+    localCls: StrMap ClosureSpec,
+    paramShared: StrMap Bool,
+    clsReqShared: StrMap Bool,
+    retReqShared: StrMap Bool,
+    adtReqShared: StrMap Bool,
+    changed: Cell Bool
+): Void = match tm.tnode {
+    TmMakeCls(vd, cls, body) -> {
+        let cf = cellNew(cls.clsFvs);
+        while (match cellGet(cf) { Nil -> false, _ -> true }) {
+            match cellGet(cf) {
+                Cons(fvName, r) -> {
+                    if (fvName != vd.vname
+                        && (strMapContains(clsReqShared, cls.clsEntry)
+                            || strMapContains(paramShared, cls.clsEntry + ":" + fvName))) {
+                        let vset: StrMap Bool = strMapNew();
+                        requireTermSend(
+                            fnName,
+                            MkTerm { tspan: emptySpan(), tscm: ScmSlot, tnode: TmVar(fvName) },
+                            paramSet, letRhs, localCls, vset,
+                            paramShared, clsReqShared, retReqShared, changed
+                        )
+                    } else ();
+                    cellSet(cf, r)
+                },
+                Nil -> (),
+            }
+        };
+        scanSendDemandsInTerm(
+            prog, fnName, body, paramSet, letRhs, localCls,
+            paramShared, clsReqShared, retReqShared, adtReqShared, changed
+        )
+    },
+    TmApplyDir(vd, args) -> {
+        if (vd.vname == "__concTaskSpawn" || vd.vname == "__concMVarEmpty" || vd.vname == "__concChanNew" || vd.vname == "__concActorCall" || isChanRecvWrapper(prog, vd.vname)) {
+            markTypeAdtsShared(prog, schemeBody(tm.tscm), adtReqShared, strMapNew(), changed)
+        } else ();
+        if (vd.vname == "__concTaskSpawn" || vd.vname == "__concActorSpawn" || vd.vname == "__concMVarNew") {
+            match args {
+                Cons(a0, _) -> {
+                    if (vd.vname == "__concMVarNew") {
+                        markTypeAdtsShared(prog, schemeBody(a0.tscm), adtReqShared, strMapNew(), changed)
+                    } else ();
+                    let vset: StrMap Bool = strMapNew();
+                    requireTermSend(
+                        fnName, a0, paramSet, letRhs, localCls, vset,
+                        paramShared, clsReqShared, retReqShared, changed
+                    )
+                },
+                Nil -> (),
+            }
+        } else if (vd.vname == "__concMVarPut" || vd.vname == "__concChanSend" || vd.vname == "__concActorCall" || vd.vname == "__concActorSend" || vd.vname == "parTabulate") {
+            match args {
+                Cons(_, Cons(a1, _)) -> {
+                    if (vd.vname == "__concMVarPut" || vd.vname == "__concChanSend") {
+                        markTypeAdtsShared(prog, schemeBody(a1.tscm), adtReqShared, strMapNew(), changed)
+                    } else ();
+                    let vset: StrMap Bool = strMapNew();
+                    requireTermSend(
+                        fnName, a1, paramSet, letRhs, localCls, vset,
+                        paramShared, clsReqShared, retReqShared, changed
+                    )
+                },
+                _ -> (),
+            }
+        } else if (!isChanRecvWrapper(prog, vd.vname)) {
+            match strMapGet(prog.coreFns, vd.vname) {
+                Some(calleeFd) -> {
+                    let cp = cellNew(calleeFd.fnParams);
+                    let ca = cellNew(args);
+                    while (match (cellGet(cp), cellGet(ca)) { (Cons(_, _), Cons(_, _)) -> true, _ -> false }) {
+                        match (cellGet(cp), cellGet(ca)) {
+                            (Cons(pvd, pr), Cons(argTm, ar)) -> {
+                                if (strMapContains(paramShared, vd.vname + ":" + pvd.vname)) {
+                                    markTypeAdtsShared(prog, schemeBody(argTm.tscm), adtReqShared, strMapNew(), changed);
+                                    let vset: StrMap Bool = strMapNew();
+                                    requireTermSend(
+                                        fnName, argTm, paramSet, letRhs, localCls, vset,
+                                        paramShared, clsReqShared, retReqShared, changed
+                                    )
+                                } else ();
+                                cellSet(cp, pr);
+                                cellSet(ca, ar)
+                            },
+                            _ -> (),
+                        }
+                    }
+                },
+                None -> (),
+            }
+        } else ();
+        let cur = cellNew(args);
+        while (match cellGet(cur) { Nil -> false, _ -> true }) {
+            match cellGet(cur) {
+                Cons(a, r) -> {
+                    scanSendDemandsInTerm(
+                        prog, fnName, a, paramSet, letRhs, localCls,
+                        paramShared, clsReqShared, retReqShared, adtReqShared, changed
+                    );
+                    cellSet(cur, r)
+                },
+                Nil -> (),
+            }
+        }
+    },
+    TmApplyCls(c, args) -> {
+        scanSendDemandsInTerm(
+            prog, fnName, c, paramSet, letRhs, localCls,
+            paramShared, clsReqShared, retReqShared, adtReqShared, changed
+        );
+        let cur = cellNew(args);
+        while (match cellGet(cur) { Nil -> false, _ -> true }) {
+            match cellGet(cur) {
+                Cons(a, r) -> {
+                    scanSendDemandsInTerm(
+                        prog, fnName, a, paramSet, letRhs, localCls,
+                        paramShared, clsReqShared, retReqShared, adtReqShared, changed
+                    );
+                    cellSet(cur, r)
+                },
+                Nil -> (),
+            }
+        }
+    },
+    TmTuple(es) -> {
+        let cur = cellNew(es);
+        while (match cellGet(cur) { Nil -> false, _ -> true }) {
+            match cellGet(cur) {
+                Cons(a, r) -> {
+                    scanSendDemandsInTerm(
+                        prog, fnName, a, paramSet, letRhs, localCls,
+                        paramShared, clsReqShared, retReqShared, adtReqShared, changed
+                    );
+                    cellSet(cur, r)
+                },
+                Nil -> (),
+            }
+        }
+    },
+    TmBlock(es) -> {
+        let cur = cellNew(es);
+        while (match cellGet(cur) { Nil -> false, _ -> true }) {
+            match cellGet(cur) {
+                Cons(a, r) -> {
+                    scanSendDemandsInTerm(
+                        prog, fnName, a, paramSet, letRhs, localCls,
+                        paramShared, clsReqShared, retReqShared, adtReqShared, changed
+                    );
+                    cellSet(cur, r)
+                },
+                Nil -> (),
+            }
+        }
+    },
+    TmBin(_, l, r) -> {
+        scanSendDemandsInTerm(prog, fnName, l, paramSet, letRhs, localCls, paramShared, clsReqShared, retReqShared, adtReqShared, changed);
+        scanSendDemandsInTerm(prog, fnName, r, paramSet, letRhs, localCls, paramShared, clsReqShared, retReqShared, adtReqShared, changed)
+    },
+    TmUn(_, e1) -> scanSendDemandsInTerm(prog, fnName, e1, paramSet, letRhs, localCls, paramShared, clsReqShared, retReqShared, adtReqShared, changed),
+    TmLet(_, e1, e2) -> {
+        scanSendDemandsInTerm(prog, fnName, e1, paramSet, letRhs, localCls, paramShared, clsReqShared, retReqShared, adtReqShared, changed);
+        scanSendDemandsInTerm(prog, fnName, e2, paramSet, letRhs, localCls, paramShared, clsReqShared, retReqShared, adtReqShared, changed)
+    },
+    TmIf(c, t, e) -> {
+        scanSendDemandsInTerm(prog, fnName, c, paramSet, letRhs, localCls, paramShared, clsReqShared, retReqShared, adtReqShared, changed);
+        scanSendDemandsInTerm(prog, fnName, t, paramSet, letRhs, localCls, paramShared, clsReqShared, retReqShared, adtReqShared, changed);
+        scanSendDemandsInTerm(prog, fnName, e, paramSet, letRhs, localCls, paramShared, clsReqShared, retReqShared, adtReqShared, changed)
+    },
+    TmWhile(c, b) -> {
+        scanSendDemandsInTerm(prog, fnName, c, paramSet, letRhs, localCls, paramShared, clsReqShared, retReqShared, adtReqShared, changed);
+        scanSendDemandsInTerm(prog, fnName, b, paramSet, letRhs, localCls, paramShared, clsReqShared, retReqShared, adtReqShared, changed)
+    },
+    TmMatch(s, arms) -> {
+        scanSendDemandsInTerm(prog, fnName, s, paramSet, letRhs, localCls, paramShared, clsReqShared, retReqShared, adtReqShared, changed);
+        let cur = cellNew(arms);
+        while (match cellGet(cur) { Nil -> false, _ -> true }) {
+            match cellGet(cur) {
+                Cons(a, r) -> {
+                    match a.caGuard {
+                        Some(g) -> scanSendDemandsInTerm(prog, fnName, g, paramSet, letRhs, localCls, paramShared, clsReqShared, retReqShared, adtReqShared, changed),
+                        None -> (),
+                    };
+                    scanSendDemandsInTerm(prog, fnName, a.caBody, paramSet, letRhs, localCls, paramShared, clsReqShared, retReqShared, adtReqShared, changed);
+                    cellSet(cur, r)
+                },
+                Nil -> (),
+            }
+        }
+    },
+    TmMakeData(_, _, args, _, _) -> {
+        let cur = cellNew(args);
+        while (match cellGet(cur) { Nil -> false, _ -> true }) {
+            match cellGet(cur) {
+                Cons(a, r) -> {
+                    scanSendDemandsInTerm(prog, fnName, a, paramSet, letRhs, localCls, paramShared, clsReqShared, retReqShared, adtReqShared, changed);
+                    cellSet(cur, r)
+                },
+                Nil -> (),
+            }
+        }
+    },
+    TmGetTag(e1) -> scanSendDemandsInTerm(prog, fnName, e1, paramSet, letRhs, localCls, paramShared, clsReqShared, retReqShared, adtReqShared, changed),
+    _ -> (),
+}
+
+pub def adtHasIntrinsicNonSend(
+    prog: CoreProgram,
+    adtLocal: StrMap Bool,
+    baseName: String,
+    targs: List Type,
+    visiting: StrMap Bool
+): Bool = {
+    let mangled = mangleCoreAdt(baseName, targs);
+    if (strMapContains(adtLocal, mangled) || strMapContains(adtLocal, baseName)) true
+    else if (strMapContains(visiting, mangled)) false
+    else {
+        strMapInsert(visiting, mangled, true);
+        match strMapGet(prog.coreAdtReg, baseName) {
+            None -> false,
+            Some(ainfo) -> {
+                let sub = buildPairMap(ainfo.typeParams, targs);
+                let hit = cellNew(false);
+                let cv = cellNew(ainfo.variants);
+                while (match cellGet(cv) { Nil -> false, _ -> !cellGet(hit) }) {
+                    match cellGet(cv) {
+                        Cons(vi, vr) -> {
+                            let cf = cellNew(vi.fieldTypes);
+                            while (match cellGet(cf) { Nil -> false, _ -> !cellGet(hit) }) {
+                                match cellGet(cf) {
+                                    Cons(ft, fr) -> {
+                                        let instFt = applyExplicitSubst(ft, sub);
+                                        if (typeHasIntrinsicNonSend(prog, adtLocal, instFt, visiting)) {
+                                            cellSet(hit, true)
+                                        } else ();
+                                        cellSet(cf, fr)
+                                    },
+                                    Nil -> (),
+                                }
+                            };
+                            cellSet(cv, vr)
+                        },
+                        Nil -> (),
+                    }
+                };
+                cellGet(hit)
+            },
+        }
+    }
+}
+
+def typeHasIntrinsicNonSend(
+    prog: CoreProgram,
+    adtLocal: StrMap Bool,
+    ty: Type,
+    visiting: StrMap Bool
+): Bool = match ty {
+    TyVoid -> false,
+    TyCon(n) ->
+        if (n == "Cell" || n == "MutArray" || n == "Ptr" || n == "ScopedPtr" || n == "Arena" || n == "ForeignPtr") true
+        else if (strMapContains(prog.coreAdtReg, n)) adtHasIntrinsicNonSend(prog, adtLocal, n, Nil, visiting)
+        else strMapContains(adtLocal, n),
+    TyArr(_, _, _) -> false,
+    TyTuple(es) -> {
+        let bad = cellNew(false);
+        let cur = cellNew(es);
+        while (match cellGet(cur) { Nil -> false, _ -> !cellGet(bad) }) {
+            match cellGet(cur) {
+                Cons(t, r) -> {
+                    if (typeHasIntrinsicNonSend(prog, adtLocal, t, visiting)) cellSet(bad, true) else ();
+                    cellSet(cur, r)
+                },
+                Nil -> (),
+            }
+        };
+        cellGet(bad)
+    },
+    TyComp(_, _) -> {
+        let base = compBaseName(ty);
+        let targs = extractTypeArgs(ty);
+        if (base == "Cell" || base == "MutArray") true
+        else if (base == "Actor" || base == "Simd") false
+        else if (strMapContains(prog.coreAdtReg, base)) adtHasIntrinsicNonSend(prog, adtLocal, base, targs, visiting)
+        else {
+            let bad = cellNew(false);
+            let cur = cellNew(targs);
+            while (match cellGet(cur) { Nil -> false, _ -> !cellGet(bad) }) {
+                match cellGet(cur) {
+                    Cons(t, r) -> {
+                        if (typeHasIntrinsicNonSend(prog, adtLocal, t, visiting)) cellSet(bad, true) else ();
+                        cellSet(cur, r)
+                    },
+                    Nil -> (),
+                }
+            };
+            cellGet(bad)
+        }
+    },
+    TyVar(_) -> false,
+}
+
+pub def isTypeNonSendInDump(prog: CoreProgram, adtLocal: StrMap Bool, ty: Type, fnMode: String): Bool = match ty {
+    TyVoid -> false,
+    TyCon(n) ->
+        if (n == "Cell" || n == "MutArray" || n == "Ptr" || n == "ScopedPtr" || n == "Arena" || n == "ForeignPtr") true
+        else if (strMapContains(prog.coreAdtReg, n)) adtHasIntrinsicNonSend(prog, adtLocal, n, Nil, strMapNew())
+        else strMapContains(adtLocal, n),
+    TyArr(_, _, _) -> fnMode == "local",
+    TyTuple(es) -> {
+        let bad = cellNew(false);
+        let cur = cellNew(es);
+        while (match cellGet(cur) { Nil -> false, _ -> !cellGet(bad) }) {
+            match cellGet(cur) {
+                Cons(t, r) -> {
+                    if (isTypeNonSendInDump(prog, adtLocal, t, fnMode)) cellSet(bad, true) else ();
+                    cellSet(cur, r)
+                },
+                Nil -> (),
+            }
+        };
+        cellGet(bad)
+    },
+    TyComp(_, _) -> {
+        let base = compBaseName(ty);
+        let targs = extractTypeArgs(ty);
+        let mangled = mangleCoreAdt(base, targs);
+        if (base == "Cell" || base == "MutArray") true
+        else if (base == "Actor" || base == "Simd") false
+        else if (strMapContains(adtLocal, mangled) || strMapContains(adtLocal, base)) true
+        else if (strMapContains(prog.coreAdtReg, base) && adtHasIntrinsicNonSend(prog, adtLocal, base, targs, strMapNew())) true
+        else {
+            let bad = cellNew(false);
+            let cur = cellNew(targs);
+            while (match cellGet(cur) { Nil -> false, _ -> !cellGet(bad) }) {
+                match cellGet(cur) {
+                    Cons(t, r) -> {
+                        if (isTypeNonSendInDump(prog, adtLocal, t, fnMode)) cellSet(bad, true) else ();
+                        cellSet(cur, r)
+                    },
+                    Nil -> (),
+                }
+            };
+            cellGet(bad)
+        }
+    },
+    TyVar(_) -> false,
+}
+
+def bindPatNonSendVars(
+    adtLocal: StrMap Bool,
+    pat: Pattern,
+    scrutNonSend: Bool,
+    nonSendVars: StrMap Bool
+): Void = match pat {
+    PatWild -> (),
+    PatLit(_) -> (),
+    PatVar(x, _) -> if (scrutNonSend) strMapInsert(nonSendVars, x, true) else (),
+    PatTuple(ps) -> {
+        let cur = cellNew(ps);
+        while (match cellGet(cur) { Nil -> false, _ -> true }) {
+            match cellGet(cur) {
+                Cons(p, r) -> {
+                    bindPatNonSendVars(adtLocal, p, scrutNonSend, nonSendVars);
+                    cellSet(cur, r)
+                },
+                Nil -> (),
+            }
+        }
+    },
+    PatCtor(_, ps) -> {
+        let cur = cellNew(ps);
+        while (match cellGet(cur) { Nil -> false, _ -> true }) {
+            match cellGet(cur) {
+                Cons(p, r) -> {
+                    bindPatNonSendVars(adtLocal, p, scrutNonSend, nonSendVars);
+                    cellSet(cur, r)
+                },
+                Nil -> (),
+            }
+        }
+    },
+    PatStruct(_, _) -> (),
+}
+
+def termUsesNonSendGlobal(
+    prog: CoreProgram,
+    tm: TaggedTerm,
+    globTypes: StrMap Type,
+    adtLocal: StrMap Bool,
+    visitedCls: StrMap Bool
+): Bool = match tm.tnode {
+    TmLit(_) -> false,
+    TmVar(_) -> false,
+    TmGlobalVar(g) -> match strMapGet(globTypes, g) {
+        Some(gty) -> isTypeNonSendInDump(prog, adtLocal, gty, "local"),
+        None -> true,
+    },
+    TmTuple(es) -> termListUsesNonSendGlobal(prog, es, globTypes, adtLocal, visitedCls),
+    TmBlock(es) -> termListUsesNonSendGlobal(prog, es, globTypes, adtLocal, visitedCls),
+    TmMakeCls(_, cls, body) -> {
+        let inCls =
+            if (strMapContains(visitedCls, cls.clsEntry)) false
+            else {
+                strMapInsert(visitedCls, cls.clsEntry, true);
+                match strMapGet(prog.coreFns, cls.clsEntry) {
+                    Some(cfd) -> termUsesNonSendGlobal(prog, cfd.fnBody, globTypes, adtLocal, visitedCls),
+                    None -> false,
+                }
+            };
+        inCls || termUsesNonSendGlobal(prog, body, globTypes, adtLocal, visitedCls)
+    },
+    TmApplyCls(c, args) ->
+        termUsesNonSendGlobal(prog, c, globTypes, adtLocal, visitedCls)
+        || termListUsesNonSendGlobal(prog, args, globTypes, adtLocal, visitedCls),
+    TmApplyDir(_, args) -> termListUsesNonSendGlobal(prog, args, globTypes, adtLocal, visitedCls),
+    TmBin(_, l, r) ->
+        termUsesNonSendGlobal(prog, l, globTypes, adtLocal, visitedCls)
+        || termUsesNonSendGlobal(prog, r, globTypes, adtLocal, visitedCls),
+    TmUn(_, e1) -> termUsesNonSendGlobal(prog, e1, globTypes, adtLocal, visitedCls),
+    TmLet(_, e1, e2) ->
+        termUsesNonSendGlobal(prog, e1, globTypes, adtLocal, visitedCls)
+        || termUsesNonSendGlobal(prog, e2, globTypes, adtLocal, visitedCls),
+    TmIf(c, t, e) ->
+        termUsesNonSendGlobal(prog, c, globTypes, adtLocal, visitedCls)
+        || termUsesNonSendGlobal(prog, t, globTypes, adtLocal, visitedCls)
+        || termUsesNonSendGlobal(prog, e, globTypes, adtLocal, visitedCls),
+    TmWhile(c, b) ->
+        termUsesNonSendGlobal(prog, c, globTypes, adtLocal, visitedCls)
+        || termUsesNonSendGlobal(prog, b, globTypes, adtLocal, visitedCls),
+    TmMatch(s, arms) -> {
+        if (termUsesNonSendGlobal(prog, s, globTypes, adtLocal, visitedCls)) true
+        else {
+            let hit = cellNew(false);
+            let cur = cellNew(arms);
+            while (match cellGet(cur) { Nil -> false, _ -> !cellGet(hit) }) {
+                match cellGet(cur) {
+                    Cons(a, r) -> {
+                        let gHit = match a.caGuard {
+                            Some(g) -> termUsesNonSendGlobal(prog, g, globTypes, adtLocal, visitedCls),
+                            None -> false,
+                        };
+                        if (gHit || termUsesNonSendGlobal(prog, a.caBody, globTypes, adtLocal, visitedCls)) {
+                            cellSet(hit, true)
+                        } else ();
+                        cellSet(cur, r)
+                    },
+                    Nil -> (),
+                }
+            };
+            cellGet(hit)
+        }
+    },
+    TmMakeData(_, _, args, _, _) -> termListUsesNonSendGlobal(prog, args, globTypes, adtLocal, visitedCls),
+    TmGetTag(e1) -> termUsesNonSendGlobal(prog, e1, globTypes, adtLocal, visitedCls),
+}
+
+def termListUsesNonSendGlobal(
+    prog: CoreProgram,
+    es: List TaggedTerm,
+    globTypes: StrMap Type,
+    adtLocal: StrMap Bool,
+    visitedCls: StrMap Bool
+): Bool = match es {
+    Nil -> false,
+    Cons(h, t) ->
+        if (termUsesNonSendGlobal(prog, h, globTypes, adtLocal, visitedCls)) true
+        else termListUsesNonSendGlobal(prog, t, globTypes, adtLocal, visitedCls),
+}
+
+def clsUsesNonSendGlobal(
+    prog: CoreProgram,
+    clsEntry: String,
+    fnGlobs: StrMap (List GlobalValDef),
+    adtLocal: StrMap Bool
+): Bool = match strMapGet(fnGlobs, clsEntry) {
+    None -> false,
+    Some(gs) -> {
+        let hit = cellNew(false);
+        let cg = cellNew(gs);
+        while (match cellGet(cg) { Nil -> false, _ -> !cellGet(hit) }) {
+            match cellGet(cg) {
+                Cons(g, gr) -> {
+                    if (isTypeNonSendInDump(prog, adtLocal, g.gvTy, "local")) {
+                        cellSet(hit, true)
+                    } else ();
+                    cellSet(cg, gr)
+                },
+                Nil -> (),
+            }
+        };
+        cellGet(hit)
+    },
+}
+
+def collectTermBoundNames(tm: TaggedTerm, revOut: Cell (List String)): Void = match tm.tnode {
+    TmMakeCls(vd, _, body) -> {
+        cellSet(revOut, Cons(vd.vname, cellGet(revOut)));
+        collectTermBoundNames(body, revOut)
+    },
+    TmLet(vd, e1, e2) -> {
+        cellSet(revOut, Cons(vd.vname, cellGet(revOut)));
+        collectTermBoundNames(e1, revOut);
+        collectTermBoundNames(e2, revOut)
+    },
+    TmTuple(es) -> collectTermListBoundNames(es, revOut),
+    TmBlock(es) -> collectTermListBoundNames(es, revOut),
+    TmApplyCls(c, args) -> {
+        collectTermBoundNames(c, revOut);
+        collectTermListBoundNames(args, revOut)
+    },
+    TmApplyDir(_, args) -> collectTermListBoundNames(args, revOut),
+    TmBin(_, l, r) -> {
+        collectTermBoundNames(l, revOut);
+        collectTermBoundNames(r, revOut)
+    },
+    TmUn(_, e1) -> collectTermBoundNames(e1, revOut),
+    TmIf(c, t, e) -> {
+        collectTermBoundNames(c, revOut);
+        collectTermBoundNames(t, revOut);
+        collectTermBoundNames(e, revOut)
+    },
+    TmWhile(c, b) -> {
+        collectTermBoundNames(c, revOut);
+        collectTermBoundNames(b, revOut)
+    },
+    TmMatch(s, arms) -> {
+        collectTermBoundNames(s, revOut);
+        let cur = cellNew(arms);
+        while (match cellGet(cur) { Nil -> false, _ -> true }) {
+            match cellGet(cur) {
+                Cons(a, r) -> {
+                    collectPatBoundNames(a.caPat, revOut);
+                    match a.caGuard { Some(g) -> collectTermBoundNames(g, revOut), None -> () };
+                    collectTermBoundNames(a.caBody, revOut);
+                    cellSet(cur, r)
+                },
+                Nil -> (),
+            }
+        }
+    },
+    TmMakeData(_, _, args, _, _) -> collectTermListBoundNames(args, revOut),
+    TmGetTag(e1) -> collectTermBoundNames(e1, revOut),
+    _ -> (),
+}
+
+def collectTermListBoundNames(es: List TaggedTerm, revOut: Cell (List String)): Void = match es {
+    Nil -> (),
+    Cons(h, t) -> {
+        collectTermBoundNames(h, revOut);
+        collectTermListBoundNames(t, revOut)
+    },
+}
+
+def collectPatBoundNames(pat: Pattern, revOut: Cell (List String)): Void = match pat {
+    PatVar(x, _) -> cellSet(revOut, Cons(x, cellGet(revOut))),
+    PatTuple(ps) -> collectPatListBoundNames(ps, revOut),
+    PatCtor(_, ps) -> collectPatListBoundNames(ps, revOut),
+    _ -> (),
+}
+
+def collectPatListBoundNames(ps: List Pattern, revOut: Cell (List String)): Void = match ps {
+    Nil -> (),
+    Cons(p, r) -> {
+        collectPatBoundNames(p, revOut);
+        collectPatListBoundNames(r, revOut)
+    },
+}
+
+data ModeAnalysisState {
+    MkModeAnalysisState {
+        msProg: CoreProgram,
+        msGlobTypes: StrMap Type,
+        msFnGlobs: StrMap (List GlobalValDef),
+        msFvNonSend: StrMap Bool,
+        msClsLocal: StrMap Bool,
+        msRetLocal: StrMap Bool,
+        msAdtLocal: StrMap Bool,
+        msAdtReqShared: StrMap Bool,
+        msAdtDualMode: StrMap Bool,
+        msChanged: Cell Bool,
+    },
+}
+
+def propagateLocalInTerm(
+    st: ModeAnalysisState,
+    tm: TaggedTerm,
+    nonSendVars: StrMap Bool,
+    localCls: StrMap ClosureSpec
+): Bool = {
+    let prog = st.msProg;
+    let globTypes = st.msGlobTypes;
+    let fnGlobs = st.msFnGlobs;
+    let fvNonSend = st.msFvNonSend;
+    let clsLocal = st.msClsLocal;
+    let retLocal = st.msRetLocal;
+    let adtLocal = st.msAdtLocal;
+    let changed = st.msChanged;
+    match tm.tnode {
+    TmLit(_) -> false,
+    TmVar(x) ->
+        strMapContains(nonSendVars, x)
+        || isTypeNonSendInDump(prog, adtLocal, schemeBody(tm.tscm), "shared"),
+    TmGlobalVar(g) -> match strMapGet(globTypes, g) {
+        Some(gty) -> isTypeNonSendInDump(prog, adtLocal, gty, "local"),
+        None -> true,
+    },
+    TmTuple(es) -> {
+        let anyLocal = cellNew(false);
+        let cur = cellNew(es);
+        while (match cellGet(cur) { Nil -> false, _ -> true }) {
+            match cellGet(cur) {
+                Cons(a, r) -> {
+                    if (propagateLocalInTerm(st, a, nonSendVars, localCls)) {
+                        cellSet(anyLocal, true)
+                    } else ();
+                    cellSet(cur, r)
+                },
+                Nil -> (),
+            }
+        };
+        cellGet(anyLocal)
+    },
+    TmBlock(es) -> {
+        let lastLocal = cellNew(false);
+        let cur = cellNew(es);
+        while (match cellGet(cur) { Nil -> false, _ -> true }) {
+            match cellGet(cur) {
+                Cons(a, r) -> {
+                    let isLoc = propagateLocalInTerm(st, a, nonSendVars, localCls);
+                    cellSet(lastLocal, isLoc);
+                    cellSet(cur, r)
+                },
+                Nil -> (),
+            }
+        };
+        cellGet(lastLocal)
+    },
+    TmMakeCls(vd, cls, body) -> {
+        strMapInsert(localCls, vd.vname, cls);
+        if (strMapContains(clsLocal, cls.clsEntry)) {
+            strMapInsert(nonSendVars, vd.vname, true)
+        } else ();
+        let cf = cellNew(cls.clsFvs);
+        while (match cellGet(cf) { Nil -> false, _ -> true }) {
+            match cellGet(cf) {
+                Cons(fvName, r) -> {
+                    if (strMapContains(nonSendVars, fvName)) {
+                        markStrMap(clsLocal, cls.clsEntry, changed);
+                        markStrMap(fvNonSend, cls.clsEntry + ":" + fvName, changed)
+                    } else ();
+                    cellSet(cf, r)
+                },
+                Nil -> (),
+            }
+        };
+        if (clsUsesNonSendGlobal(prog, cls.clsEntry, fnGlobs, adtLocal)) {
+            markStrMap(clsLocal, cls.clsEntry, changed)
+        } else ();
+        if (strMapContains(clsLocal, cls.clsEntry)) {
+            strMapInsert(nonSendVars, vd.vname, true);
+            if (listContainsStr(cls.clsFvs, vd.vname)) {
+                markStrMap(fvNonSend, cls.clsEntry + ":" + vd.vname, changed)
+            } else ()
+        } else ();
+        propagateLocalInTerm(st, body, nonSendVars, localCls)
+    },
+    TmApplyCls(c, args) -> {
+        let _ = propagateLocalInTerm(st, c, nonSendVars, localCls);
+        let cur = cellNew(args);
+        while (match cellGet(cur) { Nil -> false, _ -> true }) {
+            match cellGet(cur) {
+                Cons(a, r) -> {
+                    let _ = propagateLocalInTerm(st, a, nonSendVars, localCls);
+                    cellSet(cur, r)
+                },
+                Nil -> (),
+            }
+        };
+        isTypeNonSendInDump(prog, adtLocal, schemeBody(tm.tscm), "shared")
+    },
+    TmApplyDir(vd, args) -> {
+        if (vd.vname == "cellNew") {
+            match args {
+                Cons(a0, _) -> match a0.tnode {
+                    TmVar(vn) -> match strMapGet(localCls, vn) {
+                        Some(cls) -> markStrMap(clsLocal, cls.clsEntry, changed),
+                        None -> (),
+                    },
+                    _ -> (),
+                },
+                Nil -> (),
+            }
+        } else if (vd.vname == "cellSet" || vd.vname == "arrayNew") {
+            match args {
+                Cons(_, Cons(a1, _)) -> match a1.tnode {
+                    TmVar(vn) -> match strMapGet(localCls, vn) {
+                        Some(cls) -> markStrMap(clsLocal, cls.clsEntry, changed),
+                        None -> (),
+                    },
+                    _ -> (),
+                },
+                _ -> (),
+            }
+        } else if (vd.vname == "arraySet") {
+            match args {
+                Cons(_, Cons(_, Cons(a2, _))) -> match a2.tnode {
+                    TmVar(vn) -> match strMapGet(localCls, vn) {
+                        Some(cls) -> markStrMap(clsLocal, cls.clsEntry, changed),
+                        None -> (),
+                    },
+                    _ -> (),
+                },
+                _ -> (),
+            }
+        } else ();
+        let cur = cellNew(args);
+        while (match cellGet(cur) { Nil -> false, _ -> true }) {
+            match cellGet(cur) {
+                Cons(a, r) -> {
+                    let _ = propagateLocalInTerm(st, a, nonSendVars, localCls);
+                    cellSet(cur, r)
+                },
+                Nil -> (),
+            }
+        };
+        if (vd.vname == "cellNew") true
+        else if (vd.vname == "arrayGet" || vd.vname == "gcHandleGet" || vd.vname == "gcDeref" || vd.vname == "__gcUnboxHandlePtr") {
+            isTypeNonSendInDump(prog, adtLocal, schemeBody(tm.tscm), "local")
+        } else {
+            strMapContains(retLocal, vd.vname) || isTypeNonSendInDump(prog, adtLocal, schemeBody(tm.tscm), "shared")
+        }
+    },
+    TmBin(_, l, r) -> {
+        let _ = propagateLocalInTerm(st, l, nonSendVars, localCls);
+        let _ = propagateLocalInTerm(st, r, nonSendVars, localCls);
+        false
+    },
+    TmUn(_, e1) -> {
+        let _ = propagateLocalInTerm(st, e1, nonSendVars, localCls);
+        false
+    },
+    TmLet(vd, e1, e2) -> {
+        let v1Local = propagateLocalInTerm(st, e1, nonSendVars, localCls);
+        if (v1Local || isTypeNonSendInDump(prog, adtLocal, schemeBody(vd.vscm), "shared")) {
+            strMapInsert(nonSendVars, vd.vname, true)
+        } else ();
+        propagateLocalInTerm(st, e2, nonSendVars, localCls)
+    },
+    TmIf(c, t, e) -> {
+        let _ = propagateLocalInTerm(st, c, nonSendVars, localCls);
+        let tLoc = propagateLocalInTerm(st, t, nonSendVars, localCls);
+        let eLoc = propagateLocalInTerm(st, e, nonSendVars, localCls);
+        tLoc || eLoc
+    },
+    TmWhile(c, b) -> {
+        let _ = propagateLocalInTerm(st, c, nonSendVars, localCls);
+        let _ = propagateLocalInTerm(st, b, nonSendVars, localCls);
+        false
+    },
+    TmMatch(s, arms) -> {
+        let sLoc = propagateLocalInTerm(st, s, nonSendVars, localCls);
+        let anyArmLoc = cellNew(false);
+        let cur = cellNew(arms);
+        while (match cellGet(cur) { Nil -> false, _ -> true }) {
+            match cellGet(cur) {
+                Cons(arm, r) -> {
+                    bindPatNonSendVars(adtLocal, arm.caPat, sLoc, nonSendVars);
+                    match arm.caGuard {
+                        Some(g) -> {
+                            let _ = propagateLocalInTerm(st, g, nonSendVars, localCls);
+                            ()
+                        },
+                        None -> (),
+                    };
+                    if (propagateLocalInTerm(st, arm.caBody, nonSendVars, localCls)) {
+                        cellSet(anyArmLoc, true)
+                    } else ();
+                    cellSet(cur, r)
+                },
+                Nil -> (),
+            }
+        };
+        cellGet(anyArmLoc)
+    },
+    TmMakeData(adtName, _, args, _, targs) -> {
+        let mangled = mangleCoreAdt(adtName, targs);
+        let anyArgLoc = cellNew(false);
+        let cur = cellNew(args);
+        while (match cellGet(cur) { Nil -> false, _ -> true }) {
+            match cellGet(cur) {
+                Cons(a, r) -> {
+                    if (propagateLocalInTerm(st, a, nonSendVars, localCls)) {
+                        cellSet(anyArgLoc, true)
+                    } else ();
+                    cellSet(cur, r)
+                },
+                Nil -> (),
+            }
+        };
+        let hardNonSend = adtHasIntrinsicNonSend(prog, strMapNew(), adtName, targs, strMapNew());
+        if (!hardNonSend && strMapContains(st.msAdtReqShared, mangled)) {
+            if (cellGet(anyArgLoc)) {
+                markStrMap(st.msAdtDualMode, mangled, changed)
+            } else ();
+            cellGet(anyArgLoc)
+        } else {
+            if (cellGet(anyArgLoc) || adtHasIntrinsicNonSend(prog, adtLocal, adtName, targs, strMapNew())) {
+                markStrMap(adtLocal, mangled, changed)
+            } else ();
+            strMapContains(adtLocal, mangled) || cellGet(anyArgLoc)
+        }
+    },
+    TmGetTag(e1) -> {
+        let _ = propagateLocalInTerm(st, e1, nonSendVars, localCls);
+        false
+    },
+    }
+}
+
+pub def analyzeCoreModes(
+    prog: CoreProgram,
+    activeFnNames: List String,
+    globTypes: StrMap Type,
+    fnGlobs: StrMap (List GlobalValDef),
+    paramShared: StrMap Bool,
+    fvNonSend: StrMap Bool,
+    clsLocal: StrMap Bool,
+    retLocal: StrMap Bool,
+    adtLocal: StrMap Bool,
+    adtDualMode: StrMap Bool,
+    fnLocalVars: StrMap Bool
+): Void = {
+    let clsReqShared: StrMap Bool = strMapNew();
+    let retReqShared: StrMap Bool = strMapNew();
+    let adtReqShared: StrMap Bool = strMapNew();
+
+    // Pass 1: Backward demand from `__concTaskSpawn`
+    let changed1 = cellNew(true);
+    while (cellGet(changed1)) {
+        cellSet(changed1, false);
+        let cf = cellNew(activeFnNames);
+        while (match cellGet(cf) { Nil -> false, _ -> true }) {
+            match cellGet(cf) {
+                Cons(fnName, r) -> {
+                    match strMapGet(prog.coreFns, fnName) {
+                        Some(fd) -> {
+                            let paramSet: StrMap Bool = strMapNew();
+                            let cp = cellNew(fd.fnParams);
+                            while (match cellGet(cp) { Nil -> false, _ -> true }) {
+                                match cellGet(cp) {
+                                    Cons(pvd, pr) -> {
+                                        strMapInsert(paramSet, pvd.vname, true);
+                                        cellSet(cp, pr)
+                                    },
+                                    Nil -> (),
+                                }
+                            };
+                            let cfv = cellNew(fd.fnFvs);
+                            while (match cellGet(cfv) { Nil -> false, _ -> true }) {
+                                match cellGet(cfv) {
+                                    Cons(fvd, fr) -> {
+                                        strMapInsert(paramSet, fvd.vname, true);
+                                        cellSet(cfv, fr)
+                                    },
+                                    Nil -> (),
+                                }
+                            };
+                            let letRhs: StrMap TaggedTerm = strMapNew();
+                            let localCls: StrMap ClosureSpec = strMapNew();
+                            collectBodyBindings(fd.fnBody, letRhs, localCls);
+                            scanSendDemandsInTerm(
+                                prog, fnName, fd.fnBody, paramSet, letRhs, localCls,
+                                paramShared, clsReqShared, retReqShared, adtReqShared, changed1
+                            );
+                            if (strMapContains(retReqShared, fnName)) {
+                                markTypeAdtsShared(prog, schemeBody(fd.fnBody.tscm), adtReqShared, strMapNew(), changed1);
+                                let vset: StrMap Bool = strMapNew();
+                                requireTermSend(
+                                    fnName, fd.fnBody, paramSet, letRhs, localCls, vset,
+                                    paramShared, clsReqShared, retReqShared, changed1
+                                )
+                            } else ()
+                        },
+                        None -> (),
+                    };
+                    cellSet(cf, r)
+                },
+                Nil -> (),
+            }
+        }
+    };
+
+    // Pass 2: Forward propagation of `local` (`!Send`) captures & return values
+    let changed2 = cellNew(true);
+    let st2 = MkModeAnalysisState {
+        msProg: prog,
+        msGlobTypes: globTypes,
+        msFnGlobs: fnGlobs,
+        msFvNonSend: fvNonSend,
+        msClsLocal: clsLocal,
+        msRetLocal: retLocal,
+        msAdtLocal: adtLocal,
+        msAdtReqShared: adtReqShared,
+        msAdtDualMode: adtDualMode,
+        msChanged: changed2,
+    };
+    while (cellGet(changed2)) {
+        cellSet(changed2, false);
+        let cg = cellNew(prog.coreGlobals);
+        while (match cellGet(cg) { Nil -> false, _ -> true }) {
+            match cellGet(cg) {
+                Cons(g, gr) -> {
+                    let gVars: StrMap Bool = strMapNew();
+                    let gCls: StrMap ClosureSpec = strMapNew();
+                    let _ = propagateLocalInTerm(st2, g.gvInit, gVars, gCls);
+                    cellSet(cg, gr)
+                },
+                Nil -> (),
+            }
+        };
+        let cf = cellNew(activeFnNames);
+        while (match cellGet(cf) { Nil -> false, _ -> true }) {
+            match cellGet(cf) {
+                Cons(fnName, r) -> {
+                    match strMapGet(prog.coreFns, fnName) {
+                        Some(fd) -> {
+                            let nonSendVars: StrMap Bool = strMapNew();
+                            let localCls: StrMap ClosureSpec = strMapNew();
+                            let cp = cellNew(fd.fnParams);
+                            while (match cellGet(cp) { Nil -> false, _ -> true }) {
+                                match cellGet(cp) {
+                                    Cons(pvd, pr) -> {
+                                        let pMode = if (strMapContains(paramShared, fnName + ":" + pvd.vname)) "shared" else "local";
+                                        if (isTypeNonSendInDump(prog, adtLocal, schemeBody(pvd.vscm), pMode)) {
+                                            strMapInsert(nonSendVars, pvd.vname, true)
+                                        } else ();
+                                        cellSet(cp, pr)
+                                    },
+                                    Nil -> (),
+                                }
+                            };
+                            let cfv = cellNew(fd.fnFvs);
+                            while (match cellGet(cfv) { Nil -> false, _ -> true }) {
+                                match cellGet(cfv) {
+                                    Cons(fvd, fr) -> {
+                                        if (strMapContains(fvNonSend, fnName + ":" + fvd.vname)
+                                            || isTypeNonSendInDump(prog, adtLocal, schemeBody(fvd.vscm), "shared")) {
+                                            strMapInsert(nonSendVars, fvd.vname, true)
+                                        } else ();
+                                        cellSet(cfv, fr)
+                                    },
+                                    Nil -> (),
+                                }
+                            };
+                            let bodyLoc = propagateLocalInTerm(st2, fd.fnBody, nonSendVars, localCls);
+                            if (bodyLoc) {
+                                markStrMap(retLocal, fnName, changed2)
+                            } else ();
+                            let boundRev: Cell (List String) = cellNew(Nil);
+                            let cp2 = cellNew(fd.fnParams);
+                            while (match cellGet(cp2) { Nil -> false, _ -> true }) {
+                                match cellGet(cp2) {
+                                    Cons(pvd, pr) -> {
+                                        cellSet(boundRev, Cons(pvd.vname, cellGet(boundRev)));
+                                        cellSet(cp2, pr)
+                                    },
+                                    Nil -> (),
+                                }
+                            };
+                            let cfv2 = cellNew(fd.fnFvs);
+                            while (match cellGet(cfv2) { Nil -> false, _ -> true }) {
+                                match cellGet(cfv2) {
+                                    Cons(fvd, fr) -> {
+                                        cellSet(boundRev, Cons(fvd.vname, cellGet(boundRev)));
+                                        cellSet(cfv2, fr)
+                                    },
+                                    Nil -> (),
+                                }
+                            };
+                            collectTermBoundNames(fd.fnBody, boundRev);
+                            let cb = cellNew(cellGet(boundRev));
+                            while (match cellGet(cb) { Nil -> false, _ -> true }) {
+                                match cellGet(cb) {
+                                    Cons(vn, br) -> {
+                                        if (strMapContains(nonSendVars, vn)) {
+                                            strMapInsert(fnLocalVars, fnName + ":" + vn, true)
+                                        } else ();
+                                        cellSet(cb, br)
+                                    },
+                                    Nil -> (),
+                                }
+                            }
+                        },
+                        None -> (),
+                    };
+                    cellSet(cf, r)
+                },
+                Nil -> (),
+            }
+        }
+    }
+}
+

@@ -25,7 +25,8 @@ use core.{
     TmLit, TmVar, TmGlobalVar, TmTuple, TmBlock, TmApplyDir, TmApplyCls,
     TmMakeCls, TmLet, TmIf, TmWhile, TmBin, TmUn, TmMatch, TmMakeData, TmGetTag,
     isShadowedBuiltin, mkUnitTerm, mkContractCheckTerm, mkDecreasesCheckTerm,
-    kUnique, collectPatVarsList, kTypeHasMutContainer, kTypeIsCloneablePreState, assocLookupStr, mkDeepClonePreStateTerm, kAdtHeadAndArgs
+    kUnique, collectPatVarsList, kTypeHasMutContainer, kTypeIsCloneablePreState, assocLookupStr, mkDeepClonePreStateTerm, kAdtHeadAndArgs,
+    CoreCloneOps, MkCoreCloneOps, coreCloneTerm, alphaRenamePattern
 }
 
 data CheckLowerCtx {
@@ -931,86 +932,14 @@ def isTriviallyTotalTerm(tm: TaggedTerm, rawFns: StrMap FunDef, extraFns: StrMap
         _ -> false,
     }
 
-def alphaRenamePatList(
-    ctx: KCtx,
-    pats: List Pattern,
-    alphaSub: List (String, String)
-): (List Pattern, List (String, String)) = {
-    let rev: Cell (List Pattern) = cellNew(Nil);
-    let curSub = cellNew(alphaSub);
-    let cur = cellNew(pats);
-    while (match cellGet(cur) { Nil -> false, _ -> true }) {
-        match cellGet(cur) {
-            Cons(p, r) -> {
-                let (np, ns) = alphaRenamePat(ctx, p, cellGet(curSub));
-                cellSet(rev, Cons(np, cellGet(rev)));
-                cellSet(curSub, ns);
-                cellSet(cur, r)
-            },
-            Nil -> (),
-        }
-    };
-    (listRev(cellGet(rev)), cellGet(curSub))
-}
-
 def alphaRenamePat(
     ctx: KCtx,
     pat: Pattern,
     alphaSub: List (String, String)
-): (Pattern, List (String, String)) = match pat {
-    PatVar(vn, sp) -> {
-        let freshNm = "__gs_inl_" + intToStr(kUnique(ctx));
-        (PatVar(freshNm, sp), Cons((vn, freshNm), alphaSub))
-    },
-    PatTuple(ps) -> {
-        let (nps, ns) = alphaRenamePatList(ctx, ps, alphaSub);
-        (PatTuple(nps), ns)
-    },
-    PatCtor(cn, ps) -> {
-        let (nps, ns) = alphaRenamePatList(ctx, ps, alphaSub);
-        (PatCtor(cn, nps), ns)
-    },
-    PatStruct(cn, named) -> {
-        let rev: Cell (List (String, Pattern, Span, Bool)) = cellNew(Nil);
-        let curSub = cellNew(alphaSub);
-        let cur = cellNew(named);
-        while (match cellGet(cur) { Nil -> false, _ -> true }) {
-            match cellGet(cur) {
-                Cons((fnm, p, sp, pun), r) -> {
-                    let (np, ns) = alphaRenamePat(ctx, p, cellGet(curSub));
-                    cellSet(rev, Cons((fnm, np, sp, pun), cellGet(rev)));
-                    cellSet(curSub, ns);
-                    cellSet(cur, r)
-                },
-                Nil -> (),
-            }
-        };
-        (PatStruct(cn, listRev(cellGet(rev))), cellGet(curSub))
-    },
-    _ -> (pat, alphaSub),
-}
+): (Pattern, List (String, String)) =
+    alphaRenamePattern(pat, (_) -> "__gs_inl_" + intToStr(kUnique(ctx)), alphaSub)
 
-def substCaptureFreeList(
-    ctx: KCtx,
-    ts: List TaggedTerm,
-    paramSub: List (String, TaggedTerm),
-    alphaSub: List (String, String)
-): List TaggedTerm = {
-    let rev: Cell (List TaggedTerm) = cellNew(Nil);
-    let cur = cellNew(ts);
-    while (match cellGet(cur) { Nil -> false, _ -> true }) {
-        match cellGet(cur) {
-            Cons(h, r) -> {
-                cellSet(rev, Cons(substCaptureFreeTerm(ctx, h, paramSub, alphaSub), cellGet(rev)));
-                cellSet(cur, r)
-            },
-            Nil -> (),
-        }
-    };
-    listRev(cellGet(rev))
-}
-
-/// Capture-avoiding substitution: alpha-renames every internal `let` and `match` pattern binder
+/// Capture-avoiding substitution: alpha-renames every internal `let`, `match`, and closure binder
 /// to a globally fresh `__gs_inl_*` name so local bindings inside an inlined helper NEVER capture
 /// free variables of caller arguments (fixing Astra Round 3 P1 #1)!
 def substCaptureFreeTerm(
@@ -1018,76 +947,46 @@ def substCaptureFreeTerm(
     tm: TaggedTerm,
     paramSub: List (String, TaggedTerm),
     alphaSub: List (String, String)
-): TaggedTerm = match tm.tnode {
-    TmVar(v) -> match assocLookupStr(alphaSub, v) {
-        Some(freshNm) -> MkTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmVar(freshNm) },
-        None -> match assocLookupTermPair(paramSub, v) {
-            Some(rep) -> rep,
-            None -> tm,
+): TaggedTerm = {
+    let fresh = (_) -> "__gs_inl_" + intToStr(kUnique(ctx));
+    coreCloneTerm(
+        MkCoreCloneOps {
+            ccSpan: None,
+            ccFreshBinder: fresh,
+            ccLookupVar: (origTm: TaggedTerm, curAlpha: List (String, String), v: String) -> match assocLookupStr(curAlpha, v) {
+                Some(freshNm) -> MkTerm { tspan: origTm.tspan, tscm: origTm.tscm, tnode: TmVar(freshNm) },
+                None -> match assocLookupTermPair(paramSub, v) {
+                    Some(rep) -> rep,
+                    None -> origTm,
+                },
+            },
+            ccRewriteApplyDir: Some((origTm: TaggedTerm, vd: VarDecl, args: List TaggedTerm, curAlpha: List (String, String), recurse: (TaggedTerm, List (String, String)) -> TaggedTerm) ->
+                if ((vd.vname == "$gs$forall" || vd.vname == "$gs$exists") && listLen(args) == 2) {
+                    match args {
+                        Cons(qv, Cons(qb, _)) -> match qv.tnode {
+                            TmVar(qn) -> {
+                                let freshQ = fresh(qn);
+                                let nextAlpha = Cons((qn, freshQ), curAlpha);
+                                Some(MkTerm {
+                                    tspan: origTm.tspan,
+                                    tscm: origTm.tscm,
+                                    tnode: TmApplyDir(vd, [
+                                        MkTerm { tspan: qv.tspan, tscm: qv.tscm, tnode: TmVar(freshQ) },
+                                        recurse(qb, nextAlpha),
+                                    ]),
+                                })
+                            },
+                            _ -> None,
+                        },
+                        _ -> None,
+                    }
+                } else None
+            ),
+            ccRewriteMakeCls: None,
         },
-    },
-    TmTuple(es) -> MkTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmTuple(substCaptureFreeList(ctx, es, paramSub, alphaSub)) },
-    TmBlock(es) -> MkTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmBlock(substCaptureFreeList(ctx, es, paramSub, alphaSub)) },
-    TmMakeData(a, tg, fs, ftys, targs) -> MkTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmMakeData(a, tg, substCaptureFreeList(ctx, fs, paramSub, alphaSub), ftys, targs) },
-    TmBin(op, l, r) -> MkTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmBin(op, substCaptureFreeTerm(ctx, l, paramSub, alphaSub), substCaptureFreeTerm(ctx, r, paramSub, alphaSub)) },
-    TmUn(op, e) -> MkTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmUn(op, substCaptureFreeTerm(ctx, e, paramSub, alphaSub)) },
-    TmGetTag(e) -> MkTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmGetTag(substCaptureFreeTerm(ctx, e, paramSub, alphaSub)) },
-    TmApplyDir(vd, args) ->
-        if ((vd.vname == "$gs$forall" || vd.vname == "$gs$exists") && listLen(args) == 2) {
-            match args {
-                Cons(qv, Cons(qb, _)) -> match qv.tnode {
-                    TmVar(qn) -> {
-                        let freshQ = "__gs_inl_" + intToStr(kUnique(ctx));
-                        let nextAlpha = Cons((qn, freshQ), alphaSub);
-                        MkTerm {
-                            tspan: tm.tspan, tscm: tm.tscm,
-                            tnode: TmApplyDir(vd, [
-                                MkTerm { tspan: qv.tspan, tscm: qv.tscm, tnode: TmVar(freshQ) },
-                                substCaptureFreeTerm(ctx, qb, paramSub, nextAlpha),
-                            ]),
-                        }
-                    },
-                    _ -> MkTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmApplyDir(vd, substCaptureFreeList(ctx, args, paramSub, alphaSub)) },
-                },
-                _ -> tm,
-            }
-        } else MkTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmApplyDir(vd, substCaptureFreeList(ctx, args, paramSub, alphaSub)) },
-    TmLet(vd, v, b) -> {
-        let freshNm = "__gs_inl_" + intToStr(kUnique(ctx));
-        let nv = substCaptureFreeTerm(ctx, v, paramSub, alphaSub);
-        let nb = substCaptureFreeTerm(ctx, b, paramSub, Cons((vd.vname, freshNm), alphaSub));
-        MkTerm {
-            tspan: tm.tspan, tscm: tm.tscm,
-            tnode: TmLet(MkVarDecl { vname: freshNm, vscm: vd.vscm }, nv, nb),
-        }
-    },
-    TmIf(c, t, e) -> MkTerm {
-        tspan: tm.tspan, tscm: tm.tscm,
-        tnode: TmIf(
-            substCaptureFreeTerm(ctx, c, paramSub, alphaSub),
-            substCaptureFreeTerm(ctx, t, paramSub, alphaSub),
-            substCaptureFreeTerm(ctx, e, paramSub, alphaSub)
-        ),
-    },
-    TmMatch(s, arms) -> {
-        let ns = substCaptureFreeTerm(ctx, s, paramSub, alphaSub);
-        let rev: Cell (List CoreArm) = cellNew(Nil);
-        let cur = cellNew(arms);
-        while (match cellGet(cur) { Nil -> false, _ -> true }) {
-            match cellGet(cur) {
-                Cons(a, r) -> {
-                    let (npat, armAlpha) = alphaRenamePat(ctx, a.caPat, alphaSub);
-                    let ng = match a.caGuard { Some(g) -> Some(substCaptureFreeTerm(ctx, g, paramSub, armAlpha)), None -> None };
-                    let nb = substCaptureFreeTerm(ctx, a.caBody, paramSub, armAlpha);
-                    cellSet(rev, Cons(MkCoreArm { caPat: npat, caGuard: ng, caBody: nb }, cellGet(rev)));
-                    cellSet(cur, r)
-                },
-                Nil -> (),
-            }
-        };
-        MkTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmMatch(ns, listRev(cellGet(rev))) }
-    },
-    _ -> tm,
+        tm,
+        alphaSub
+    )
 }
 
 def termHasLoopOrCls(tm: TaggedTerm): Bool = match tm.tnode {

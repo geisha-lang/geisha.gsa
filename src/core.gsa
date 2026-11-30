@@ -4122,25 +4122,6 @@ def arrayPointerField(fields: List Type): Bool = match fields {
     Cons(field, rest) -> arrayPointerCandidate(field) || arrayPointerField(rest),
 }
 
-
-pub def isScopePrimitive(name: String): Bool = match name {
-    "arrayNew" -> true,
-    "arrayNewZeroed" -> true,
-    "ptrAllocBytes" -> true,
-    "arrayLen" -> true,
-    "arrayGet" -> true,
-    "arraySet" -> true,
-    "arrayClearSlot" -> true,
-    "ptrByteAt" -> true,
-    "ptrSetByte" -> true,
-    "strLen" -> true,
-    "strByteAt" -> true,
-    "printLn" -> true,
-    "strSlice" -> true,
-    "strConcat" -> true,
-    _ -> false,
-}
-
 pub def isStackAlloc(esc: EscapeInfo, fnName: String, bindingName: String): Bool =
     match strMapGet(esc.escFnStackVars, fnName) {
         Some(m) -> strMapContains(m, bindingName),
@@ -4370,93 +4351,230 @@ pub def allocFreshCoreBinder(nextId: Cell Int, tag: String, hint: String): Strin
     "$" + tag + "$" + intToStr(id) + "$" + cleanCoreBinderHint(hint)
 }
 
-def alphaClonePat(pat: Pattern, nextId: Cell Int, env: List (String, String)): (Pattern, List (String, String)) = match pat {
+pub data CoreCloneOps {
+    MkCoreCloneOps {
+        ccSpan: Option Span,
+        ccFreshBinder: (String) -> String,
+        ccLookupVar: (TaggedTerm, List (String, String), String) -> TaggedTerm,
+        ccRewriteApplyDir: Option ((TaggedTerm, VarDecl, List TaggedTerm, List (String, String), (TaggedTerm, List (String, String)) -> TaggedTerm) -> Option TaggedTerm),
+        ccRewriteMakeCls: Option ((VarDecl, ClosureSpec, TaggedTerm, List (String, String), (TaggedTerm, List (String, String)) -> TaggedTerm) -> Term),
+    },
+}
+
+def mapInlineEnvStrList(env: List (String, String), xs: List String): List String = {
+    let rev: Cell (List String) = cellNew(Nil);
+    let cur = cellNew(xs);
+    while (match cellGet(cur) { Nil -> false, _ -> true }) {
+        match cellGet(cur) {
+            Cons(x, r) -> {
+                cellSet(rev, Cons(lookupInlineEnv(env, x), cellGet(rev)));
+                cellSet(cur, r)
+            },
+            Nil -> (),
+        }
+    };
+    listRev(cellGet(rev))
+}
+
+pub def alphaRenamePattern(
+    pat: Pattern,
+    freshBinder: (String) -> String,
+    env: List (String, String)
+): (Pattern, List (String, String)) = match pat {
     PatWild -> (PatWild, env),
     PatLit(l) -> (PatLit(l), env),
     PatVar(v, sp) -> {
-        let fv = allocFreshCoreBinder(nextId, "inl", v);
+        let fv = freshBinder(v);
         (PatVar(fv, sp), Cons((v, fv), env))
     },
     PatTuple(ps) -> {
-        let (ps2, env2) = alphaClonePatList(ps, nextId, env);
+        let (ps2, env2) = alphaRenamePatternList(ps, freshBinder, env);
         (PatTuple(ps2), env2)
     },
     PatCtor(cn, ps) -> {
-        let (ps2, env2) = alphaClonePatList(ps, nextId, env);
+        let (ps2, env2) = alphaRenamePatternList(ps, freshBinder, env);
         (PatCtor(cn, ps2), env2)
     },
-    PatStruct(cn, fs) -> (PatStruct(cn, fs), env),
-}
-
-def alphaClonePatList(
-    ps: List Pattern,
-    nextId: Cell Int,
-    env: List (String, String)
-): (List Pattern, List (String, String)) = match ps {
-    Nil -> (Nil, env),
-    Cons(p, r) -> {
-        let (p2, env1) = alphaClonePat(p, nextId, env);
-        let (r2, env2) = alphaClonePatList(r, nextId, env1);
-        (Cons(p2, r2), env2)
-    },
-}
-
-def alphaCloneTerm(tm: TaggedTerm, nextId: Cell Int, env: List (String, String), sp: Span): TaggedTerm = {
-    let nd = match tm.tnode {
-        TmLit(l) -> TmLit(l),
-        TmVar(v) -> TmVar(lookupInlineEnv(env, v)),
-        TmGlobalVar(g) -> TmGlobalVar(g),
-        TmTuple(es) -> TmTuple(alphaCloneTermList(es, nextId, env, sp)),
-        TmBlock(es) -> TmBlock(alphaCloneTermList(es, nextId, env, sp)),
-        TmMakeCls(vd, cls, body) -> TmMakeCls(vd, cls, alphaCloneTerm(body, nextId, env, sp)),
-        TmApplyCls(c, args) -> TmApplyCls(alphaCloneTerm(c, nextId, env, sp), alphaCloneTermList(args, nextId, env, sp)),
-        TmApplyDir(vd, args) -> TmApplyDir(vd, alphaCloneTermList(args, nextId, env, sp)),
-        TmBin(op, l, r) -> TmBin(op, alphaCloneTerm(l, nextId, env, sp), alphaCloneTerm(r, nextId, env, sp)),
-        TmUn(op, e1) -> TmUn(op, alphaCloneTerm(e1, nextId, env, sp)),
-        TmLet(vd, e1, e2) -> {
-            let e1c = alphaCloneTerm(e1, nextId, env, sp);
-            let fv = allocFreshCoreBinder(nextId, "inl", vd.vname);
-            let vd2 = MkVarDecl { vname: fv, vscm: vd.vscm };
-            let e2c = alphaCloneTerm(e2, nextId, Cons((vd.vname, fv), env), sp);
-            TmLet(vd2, e1c, e2c)
-        },
-        TmIf(c, t, e) -> TmIf(alphaCloneTerm(c, nextId, env, sp), alphaCloneTerm(t, nextId, env, sp), alphaCloneTerm(e, nextId, env, sp)),
-        TmWhile(c, b) -> TmWhile(alphaCloneTerm(c, nextId, env, sp), alphaCloneTerm(b, nextId, env, sp)),
-        TmMatch(s, arms) -> TmMatch(alphaCloneTerm(s, nextId, env, sp), alphaCloneArmList(arms, nextId, env, sp)),
-        TmMakeData(cn, tag, args, fTys, tArgs) ->
-            TmMakeData(cn, tag, alphaCloneTermList(args, nextId, env, sp), fTys, tArgs),
-        TmGetTag(e1) -> TmGetTag(alphaCloneTerm(e1, nextId, env, sp)),
-    };
-    MkTerm { tspan: sp, tscm: tm.tscm, tnode: nd }
-}
-
-def alphaCloneTermList(
-    es: List TaggedTerm,
-    nextId: Cell Int,
-    env: List (String, String),
-    sp: Span
-): List TaggedTerm = match es {
-    Nil -> Nil,
-    Cons(h, t) -> Cons(alphaCloneTerm(h, nextId, env, sp), alphaCloneTermList(t, nextId, env, sp)),
-}
-
-def alphaCloneArmList(
-    arms: List CoreArm,
-    nextId: Cell Int,
-    env: List (String, String),
-    sp: Span
-): List CoreArm = match arms {
-    Nil -> Nil,
-    Cons(a, r) -> {
-        let (pat2, envArm) = alphaClonePat(a.caPat, nextId, env);
-        let g2 = match a.caGuard {
-            Some(g) -> Some(alphaCloneTerm(g, nextId, envArm, sp)),
-            None -> None,
+    PatStruct(cn, named) -> {
+        let rev: Cell (List (String, Pattern, Span, Bool)) = cellNew(Nil);
+        let curEnv = cellNew(env);
+        let cur = cellNew(named);
+        while (match cellGet(cur) { Nil -> false, _ -> true }) {
+            match cellGet(cur) {
+                Cons((fnm, p, sp, pun), r) -> {
+                    let (np, ns) = alphaRenamePattern(p, freshBinder, cellGet(curEnv));
+                    cellSet(rev, Cons((fnm, np, sp, pun), cellGet(rev)));
+                    cellSet(curEnv, ns);
+                    cellSet(cur, r)
+                },
+                Nil -> (),
+            }
         };
-        let b2 = alphaCloneTerm(a.caBody, nextId, envArm, sp);
-        Cons(MkCoreArm { caPat: pat2, caGuard: g2, caBody: b2 }, alphaCloneArmList(r, nextId, env, sp))
+        (PatStruct(cn, listRev(cellGet(rev))), cellGet(curEnv))
     },
 }
+
+def alphaRenamePatternList(
+    ps: List Pattern,
+    freshBinder: (String) -> String,
+    env: List (String, String)
+): (List Pattern, List (String, String)) = {
+    let rev: Cell (List Pattern) = cellNew(Nil);
+    let curEnv = cellNew(env);
+    let cur = cellNew(ps);
+    while (match cellGet(cur) { Nil -> false, _ -> true }) {
+        match cellGet(cur) {
+            Cons(p, r) -> {
+                let (p2, env1) = alphaRenamePattern(p, freshBinder, cellGet(curEnv));
+                cellSet(rev, Cons(p2, cellGet(rev)));
+                cellSet(curEnv, env1);
+                cellSet(cur, r)
+            },
+            Nil -> (),
+        }
+    };
+    (listRev(cellGet(rev)), cellGet(curEnv))
+}
+
+pub def coreCloneTerm(ops: CoreCloneOps, tm: TaggedTerm, env: List (String, String)): TaggedTerm = {
+    let outSpan = match ops.ccSpan { Some(sp) -> sp, None -> tm.tspan };
+    match tm.tnode {
+        TmLit(l) -> MkTerm { tspan: outSpan, tscm: tm.tscm, tnode: TmLit(l) },
+        TmVar(v) -> (ops.ccLookupVar)(tm, env, v),
+        TmGlobalVar(g) -> MkTerm { tspan: outSpan, tscm: tm.tscm, tnode: TmGlobalVar(g) },
+        TmTuple(es) -> MkTerm { tspan: outSpan, tscm: tm.tscm, tnode: TmTuple(coreCloneTermList(ops, es, env)) },
+        TmBlock(es) -> MkTerm { tspan: outSpan, tscm: tm.tscm, tnode: TmBlock(coreCloneTermList(ops, es, env)) },
+        TmMakeCls(vd, cls, body) -> {
+            let nd = match ops.ccRewriteMakeCls {
+                Some(fn) -> fn(vd, cls, body, env, (subTm, subEnv) -> coreCloneTerm(ops, subTm, subEnv)),
+                None -> {
+                    let fv = (ops.ccFreshBinder)(vd.vname);
+                    let vd2 = MkVarDecl { vname: fv, vscm: vd.vscm };
+                    let envBody = Cons((vd.vname, fv), env);
+                    let newFvs = mapInlineEnvStrList(envBody, cls.clsFvs);
+                    let cls2 = MkClosureSpec { clsEntry: cls.clsEntry, clsFvs: newFvs };
+                    TmMakeCls(vd2, cls2, coreCloneTerm(ops, body, envBody))
+                },
+            };
+            MkTerm { tspan: outSpan, tscm: tm.tscm, tnode: nd }
+        },
+        TmApplyCls(c, args) -> MkTerm {
+            tspan: outSpan,
+            tscm: tm.tscm,
+            tnode: TmApplyCls(coreCloneTerm(ops, c, env), coreCloneTermList(ops, args, env)),
+        },
+        TmApplyDir(vd, args) -> {
+            let custom = match ops.ccRewriteApplyDir {
+                Some(fn) -> fn(tm, vd, args, env, (subTm, subEnv) -> coreCloneTerm(ops, subTm, subEnv)),
+                None -> None,
+            };
+            match custom {
+                Some(outTm) -> outTm,
+                None -> MkTerm { tspan: outSpan, tscm: tm.tscm, tnode: TmApplyDir(vd, coreCloneTermList(ops, args, env)) },
+            }
+        },
+        TmBin(op, l, r) -> MkTerm {
+            tspan: outSpan,
+            tscm: tm.tscm,
+            tnode: TmBin(op, coreCloneTerm(ops, l, env), coreCloneTerm(ops, r, env)),
+        },
+        TmUn(op, e1) -> MkTerm {
+            tspan: outSpan,
+            tscm: tm.tscm,
+            tnode: TmUn(op, coreCloneTerm(ops, e1, env)),
+        },
+        TmLet(vd, e1, e2) -> {
+            let e1c = coreCloneTerm(ops, e1, env);
+            let fv = (ops.ccFreshBinder)(vd.vname);
+            let vd2 = MkVarDecl { vname: fv, vscm: vd.vscm };
+            let e2c = coreCloneTerm(ops, e2, Cons((vd.vname, fv), env));
+            MkTerm { tspan: outSpan, tscm: tm.tscm, tnode: TmLet(vd2, e1c, e2c) }
+        },
+        TmIf(c, t, e) -> MkTerm {
+            tspan: outSpan,
+            tscm: tm.tscm,
+            tnode: TmIf(coreCloneTerm(ops, c, env), coreCloneTerm(ops, t, env), coreCloneTerm(ops, e, env)),
+        },
+        TmWhile(c, b) -> MkTerm {
+            tspan: outSpan,
+            tscm: tm.tscm,
+            tnode: TmWhile(coreCloneTerm(ops, c, env), coreCloneTerm(ops, b, env)),
+        },
+        TmMatch(s, arms) -> MkTerm {
+            tspan: outSpan,
+            tscm: tm.tscm,
+            tnode: TmMatch(coreCloneTerm(ops, s, env), coreCloneArmList(ops, arms, env)),
+        },
+        TmMakeData(cn, tag, args, fTys, tArgs) -> MkTerm {
+            tspan: outSpan,
+            tscm: tm.tscm,
+            tnode: TmMakeData(cn, tag, coreCloneTermList(ops, args, env), fTys, tArgs),
+        },
+        TmGetTag(e1) -> MkTerm {
+            tspan: outSpan,
+            tscm: tm.tscm,
+            tnode: TmGetTag(coreCloneTerm(ops, e1, env)),
+        },
+    }
+}
+
+def coreCloneTermList(
+    ops: CoreCloneOps,
+    es: List TaggedTerm,
+    env: List (String, String)
+): List TaggedTerm = {
+    let rev: Cell (List TaggedTerm) = cellNew(Nil);
+    let cur = cellNew(es);
+    while (match cellGet(cur) { Nil -> false, _ -> true }) {
+        match cellGet(cur) {
+            Cons(h, t) -> {
+                cellSet(rev, Cons(coreCloneTerm(ops, h, env), cellGet(rev)));
+                cellSet(cur, t)
+            },
+            Nil -> (),
+        }
+    };
+    listRev(cellGet(rev))
+}
+
+def coreCloneArmList(
+    ops: CoreCloneOps,
+    arms: List CoreArm,
+    env: List (String, String)
+): List CoreArm = {
+    let rev: Cell (List CoreArm) = cellNew(Nil);
+    let cur = cellNew(arms);
+    while (match cellGet(cur) { Nil -> false, _ -> true }) {
+        match cellGet(cur) {
+            Cons(a, r) -> {
+                let (pat2, envArm) = alphaRenamePattern(a.caPat, ops.ccFreshBinder, env);
+                let g2 = match a.caGuard {
+                    Some(g) -> Some(coreCloneTerm(ops, g, envArm)),
+                    None -> None,
+                };
+                let b2 = coreCloneTerm(ops, a.caBody, envArm);
+                cellSet(rev, Cons(MkCoreArm { caPat: pat2, caGuard: g2, caBody: b2 }, cellGet(rev)));
+                cellSet(cur, r)
+            },
+            Nil -> (),
+        }
+    };
+    listRev(cellGet(rev))
+}
+
+def alphaCloneTerm(tm: TaggedTerm, nextId: Cell Int, env: List (String, String), sp: Span): TaggedTerm =
+    coreCloneTerm(
+        MkCoreCloneOps {
+            ccSpan: Some(sp),
+            ccFreshBinder: (hint) -> allocFreshCoreBinder(nextId, "inl", hint),
+            ccLookupVar: (origTm: TaggedTerm, curEnv: List (String, String), v: String) ->
+                MkTerm { tspan: sp, tscm: origTm.tscm, tnode: TmVar(lookupInlineEnv(curEnv, v)) },
+            ccRewriteApplyDir: None,
+            ccRewriteMakeCls: None,
+        },
+        tm,
+        env
+    )
 
 def inlineParamsMatchArgs(ps: List VarDecl, args: List TaggedTerm): Bool = match (ps, args) {
     (Nil, Nil) -> true,

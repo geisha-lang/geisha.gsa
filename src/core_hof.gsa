@@ -23,7 +23,7 @@ use ast.{
 }
 use infer.{InferOutput, AdtInfo, VariantInfo, mangleType}
 use core.{
-    ClosureSpec, CoreArm, ExternDef, FunDef, GlobalValDef, MkClosureSpec, MkCoreArm, MkFunDef, MkGlobalValDef, MkTerm, TaggedTerm, Term, TmApplyCls, TmApplyDir, TmBin, TmBlock, TmGetTag, TmGlobalVar, TmIf, TmLet, TmLit, TmMakeCls, TmMakeData, TmMatch, TmTuple, TmUn, TmVar, TmWhile, allocFreshCoreBinder, coAnfInFloatPrefix, coComputeDirectCallees, coFlatTotalArity, coFreshNextId, coInlineBudgetAllows, coPatSeqStatus, coSpecSlotStepArity, intrinsicSendClosureArg, isShadowedBuiltin, isTypeConcrete, leafPatOk, listNthTerm, lookupInlineEnv
+    ClosureSpec, CoreArm, CoreCloneOps, ExternDef, FunDef, GlobalValDef, MkClosureSpec, MkCoreArm, MkCoreCloneOps, MkFunDef, MkGlobalValDef, MkTerm, TaggedTerm, Term, TmApplyCls, TmApplyDir, TmBin, TmBlock, TmGetTag, TmGlobalVar, TmIf, TmLet, TmLit, TmMakeCls, TmMakeData, TmMatch, TmTuple, TmUn, TmVar, TmWhile, allocFreshCoreBinder, coAnfInFloatPrefix, coComputeDirectCallees, coFlatTotalArity, coFreshNextId, coInlineBudgetAllows, coPatSeqStatus, coSpecSlotStepArity, coreCloneTerm, intrinsicSendClosureArg, isShadowedBuiltin, isTypeConcrete, leafPatOk, listNthTerm, lookupInlineEnv
 }
 
 // ============================================================================
@@ -509,41 +509,6 @@ def coIsEligibleGeneralInlineFn(cctx: CombOptCtx, fd: FunDef, cExportSet: StrMap
         },
     }
 
-def coAlphaClonePat(
-    cctx: CombOptCtx,
-    pat: Pattern,
-    env: List (String, String)
-): (Pattern, List (String, String)) = match pat {
-    PatWild -> (PatWild, env),
-    PatLit(l) -> (PatLit(l), env),
-    PatVar(v, sp) -> {
-        let fv = coFreshBinder(cctx, v);
-        (PatVar(fv, sp), Cons((v, fv), env))
-    },
-    PatTuple(ps) -> {
-        let (ps2, env2) = coAlphaClonePatList(cctx, ps, env);
-        (PatTuple(ps2), env2)
-    },
-    PatCtor(cn, ps) -> {
-        let (ps2, env2) = coAlphaClonePatList(cctx, ps, env);
-        (PatCtor(cn, ps2), env2)
-    },
-    PatStruct(cn, fs) -> (PatStruct(cn, fs), env),
-}
-
-def coAlphaClonePatList(
-    cctx: CombOptCtx,
-    ps: List Pattern,
-    env: List (String, String)
-): (List Pattern, List (String, String)) = match ps {
-    Nil -> (Nil, env),
-    Cons(p, r) -> {
-        let (p2, env1) = coAlphaClonePat(cctx, p, env);
-        let (r2, env2) = coAlphaClonePatList(cctx, r, env1);
-        (Cons(p2, r2), env2)
-    },
-}
-
 def coCloneClosureEntryForEnv(
     cctx: CombOptCtx,
     origEntry: String,
@@ -612,94 +577,35 @@ def coCloneTerm(
     tm: TaggedTerm,
     env: List (String, String),
     sp: Span
-): TaggedTerm = {
-    let nd = match tm.tnode {
-        TmLit(l) -> TmLit(l),
-        TmVar(v) -> TmVar(lookupInlineEnv(env, v)),
-        TmGlobalVar(g) -> TmGlobalVar(g),
-        TmTuple(es) -> TmTuple(coCloneTermList(cctx, es, env, sp)),
-        TmBlock(es) -> TmBlock(coCloneTermList(cctx, es, env, sp)),
-        TmMakeCls(vd, cls, body) -> {
-            let fv = coFreshBinder(cctx, vd.vname);
-            let vd2 = MkVarDecl { vname: fv, vscm: vd.vscm };
-            let envBody = Cons((vd.vname, fv), env);
-            match cls.clsFvs {
-                Nil -> TmMakeCls(vd2, cls, coCloneTerm(cctx, body, envBody, sp)),
-                _ -> match coCloneClosureEntryForEnv(cctx, cls.clsEntry, cls.clsFvs, envBody, sp) {
-                    Some((newEntry, newFvs)) ->
-                        TmMakeCls(
-                            vd2,
-                            MkClosureSpec { clsEntry: newEntry, clsFvs: newFvs },
-                            coCloneTerm(cctx, body, envBody, sp)
-                        ),
-                    None -> TmMakeCls(vd, cls, coCloneTerm(cctx, body, env, sp)),
-                },
-            }
+): TaggedTerm =
+    coreCloneTerm(
+        MkCoreCloneOps {
+            ccSpan: Some(sp),
+            ccFreshBinder: (hint) -> coFreshBinder(cctx, hint),
+            ccLookupVar: (origTm: TaggedTerm, curEnv: List (String, String), v: String) ->
+                MkTerm { tspan: sp, tscm: origTm.tscm, tnode: TmVar(lookupInlineEnv(curEnv, v)) },
+            ccRewriteApplyDir: None,
+            ccRewriteMakeCls: Some((vd: VarDecl, cls: ClosureSpec, body: TaggedTerm, curEnv: List (String, String), recurse: (TaggedTerm, List (String, String)) -> TaggedTerm) -> {
+                let fv = coFreshBinder(cctx, vd.vname);
+                let vd2 = MkVarDecl { vname: fv, vscm: vd.vscm };
+                let envBody = Cons((vd.vname, fv), curEnv);
+                match cls.clsFvs {
+                    Nil -> TmMakeCls(vd2, cls, recurse(body, envBody)),
+                    _ -> match coCloneClosureEntryForEnv(cctx, cls.clsEntry, cls.clsFvs, envBody, sp) {
+                        Some((newEntry, newFvs)) ->
+                            TmMakeCls(
+                                vd2,
+                                MkClosureSpec { clsEntry: newEntry, clsFvs: newFvs },
+                                recurse(body, envBody)
+                            ),
+                        None -> TmMakeCls(vd, cls, recurse(body, curEnv)),
+                    },
+                }
+            }),
         },
-        TmApplyCls(c, args) ->
-            TmApplyCls(coCloneTerm(cctx, c, env, sp), coCloneTermList(cctx, args, env, sp)),
-        TmApplyDir(vd, args) ->
-            TmApplyDir(vd, coCloneTermList(cctx, args, env, sp)),
-        TmBin(op, l, r) ->
-            TmBin(op, coCloneTerm(cctx, l, env, sp), coCloneTerm(cctx, r, env, sp)),
-        TmUn(op, e1) ->
-            TmUn(op, coCloneTerm(cctx, e1, env, sp)),
-        TmLet(vd, e1, e2) -> {
-            let e1c = coCloneTerm(cctx, e1, env, sp);
-            let fv = coFreshBinder(cctx, vd.vname);
-            let vd2 = MkVarDecl { vname: fv, vscm: vd.vscm };
-            let e2c = coCloneTerm(cctx, e2, Cons((vd.vname, fv), env), sp);
-            TmLet(vd2, e1c, e2c)
-        },
-        TmIf(c, t, e) ->
-            TmIf(
-                coCloneTerm(cctx, c, env, sp),
-                coCloneTerm(cctx, t, env, sp),
-                coCloneTerm(cctx, e, env, sp)
-            ),
-        TmWhile(c, b) ->
-            TmWhile(coCloneTerm(cctx, c, env, sp), coCloneTerm(cctx, b, env, sp)),
-        TmMatch(s, arms) ->
-            TmMatch(coCloneTerm(cctx, s, env, sp), coCloneArmList(cctx, arms, env, sp)),
-        TmMakeData(cn, tag, args, fTys, tArgs) ->
-            TmMakeData(cn, tag, coCloneTermList(cctx, args, env, sp), fTys, tArgs),
-        TmGetTag(e1) ->
-            TmGetTag(coCloneTerm(cctx, e1, env, sp)),
-    };
-    MkTerm { tspan: sp, tscm: tm.tscm, tnode: nd }
-}
-
-def coCloneTermList(
-    cctx: CombOptCtx,
-    es: List TaggedTerm,
-    env: List (String, String),
-    sp: Span
-): List TaggedTerm
-    ensures out -> listLen(out) == listLen(es)
-= match es {
-    Nil -> Nil,
-    Cons(h, t) -> Cons(coCloneTerm(cctx, h, env, sp), coCloneTermList(cctx, t, env, sp)),
-}
-
-def coCloneArmList(
-    cctx: CombOptCtx,
-    arms: List CoreArm,
-    env: List (String, String),
-    sp: Span
-): List CoreArm
-    ensures out -> listLen(out) == listLen(arms)
-= match arms {
-    Nil -> Nil,
-    Cons(a, r) -> {
-        let (pat2, envArm) = coAlphaClonePat(cctx, a.caPat, env);
-        let g2 = match a.caGuard {
-            Some(g) -> Some(coCloneTerm(cctx, g, envArm, sp)),
-            None -> None,
-        };
-        let b2 = coCloneTerm(cctx, a.caBody, envArm, sp);
-        Cons(MkCoreArm { caPat: pat2, caGuard: g2, caBody: b2 }, coCloneArmList(cctx, r, env, sp))
-    },
-}
+        tm,
+        env
+    )
 
 def coBuildCallArgsInline(
     cctx: CombOptCtx,
