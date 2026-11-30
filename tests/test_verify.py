@@ -4205,6 +4205,37 @@ def test_b1_tailrec_contract_loop(geisha: str, runtime: str) -> None:
             assert r_u_run.returncode == 0 and r_u_run.stdout.strip() == "4,4", (
                 f"B1 user_gs_res {tag} run failed (rc={r_u_run.returncode}):\nstdout={r_u_run.stdout}\nstderr={r_u_run.stderr}"
             )
+
+        for var_name, src_name in [("__gs_res", "b1_user_gs_res_assert.gsa"), ("answer", "b1_user_answer_assert.gsa")]:
+            ua_src = tmp / src_name
+            ua_src.write_text(
+                "use std.str.{intToStr}\n"
+                "def counter: Cell Int = cellNew(0)\n"
+                "def tick(): Bool = {\n"
+                "    let c = cellGet(counter) + 1;\n"
+                "    cellSet(counter, c);\n"
+                "    c != 2\n"
+                "}\n"
+                "def f(n: Int): Int = {\n"
+                f"    let {var_name} = if (n == 0) 0 else f(n - 1);\n"
+                "    assert(tick());\n"
+                f"    {var_name}\n"
+                "}\n"
+                "def main(): Void = printLn(intToStr(f(3)))\n",
+                encoding="utf-8",
+                newline="\n",
+            )
+            for tag, flags in [
+                ("dev_check", ["--dev", "--contracts=check"]),
+                ("opt_check", ["--contracts=check"]),
+            ]:
+                ua_bin = tmp / (f"b1_ua_{var_name}_{tag}.exe" if sys.platform == "win32" else f"b1_ua_{var_name}_{tag}")
+                r_ua_build = run([geisha, *flags, "--runtime", runtime, "-o", str(ua_bin), str(ua_src)])
+                assert r_ua_build.returncode == 0, f"B1 {var_name} assert {tag} build failed:\n{r_ua_build.stdout}\n{r_ua_build.stderr}"
+                r_ua_run = run([str(ua_bin)])
+                assert r_ua_run.returncode != 0 and "assert violated" in (r_ua_run.stdout + r_ua_run.stderr), (
+                    f"B1 {var_name} assert {tag} expected assert failure, got rc={r_ua_run.returncode}:\nstdout={r_ua_run.stdout}\nstderr={r_ua_run.stderr}"
+                )
         print("PASS [b1_tailrec_contract_loop]: 200k contracted tailrec + 120k std.list (512KiB stack) under --dev and --contracts=check, plus ensures failure")
 
 
