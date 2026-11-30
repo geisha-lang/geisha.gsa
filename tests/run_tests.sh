@@ -7674,7 +7674,7 @@ use std.str.{intToStr, i64ToStr, floatToStr}
 use std.simd.{
     L4, L8, L16, L32, I8, U8, I16, U16, U32, U64,
     I8x16, U8x16, I16x8, U16x8, I32x4, U32x4, I64x2, U64x2, F32x4, F64x2,
-    U8x32, I32x8, F32x8, F64x4,
+    U8x32, I32x8, I64x4, F32x8, F64x4,
     Mask, Mask8x16, Mask8x32,
     lanes, byteWidth, splat, zero, iota, extract, replace,
     bitmask, any, all, none, countTrue, firstTrue, lastTrue, select,
@@ -7745,6 +7745,15 @@ def main(): Void = {
     let uWideLo: U16x8 = splat(10);
     let uWideHi: U16x8 = splat(500);
     let uSatNarrow: U8x16 = narrowSat(uWideLo, uWideHi);
+    let bigPos64 = intToI64(1000000) * intToI64(1000000);
+    let bigNeg64 = intToI64(-1000000) * intToI64(1000000);
+    let i64Lo: I64x2 = replace(replace(zero(), 0, bigPos64), 1, bigNeg64);
+    let i64Hi: I64x2 = replace(replace(zero(), 0, intToI64(42)), 1, intToI64(-42));
+    let sat64: I32x4 = narrowSat(i64Lo, i64Hi);
+    let u64Lo: U64x2 = replace(replace(zero(), 0, bigPos64), 1, intToI64(123));
+    let u64Hi: U64x2 = replace(replace(zero(), 0, intToI64(-1)), 1, intToI64(0));
+    let uSat64: U32x4 = narrowSat(u64Lo, u64Hi);
+    let sat64x8: I32x8 = narrowSat(concatHalves(i64Lo, i64Hi), concatHalves(i64Hi, i64Lo));
     let rotTest: U32x4 = rotr(rotl(splat(0x12345678), 8), 8);
 
     // 4. Universal 256-byte SimdByteSet (test high-rank >8 ASCII + non-ASCII bytes 0..255!)
@@ -7826,12 +7835,15 @@ def main(): Void = {
         intToStr(extract(pv7, 0) + pi7) + "|" +
         intToStr(px) + "|" +
         i64ToStr(px64 >> 39) + "|" +
-        intToStr(bz)
+        intToStr(bz) + "|" +
+        intToStr(extract(sat64, 0)) + "," + intToStr(extract(sat64, 1)) + "," + intToStr(extract(sat64, 2)) + "," + intToStr(extract(sat64, 3)) + "|" +
+        intToStr(extract(uSat64, 0)) + "," + intToStr(extract(uSat64, 1)) + "," + intToStr(extract(uSat64, 2)) + "," + intToStr(extract(uSat64, 3)) + "|" +
+        intToStr(extract(sat64x8, 0)) + "," + intToStr(extract(sat64x8, 7))
     )
 }
 EOF
 
-EXPECTED_SIMD="5|5|9|1399|120|36.0|21.0|8|105|254|305419896|0|29,5,17|33|21|28|1|56"
+EXPECTED_SIMD="5|5|9|1399|120|36.0|21.0|8|105|254|305419896|0|29,5,17|33|21|28|1|56|2147483647,-2147483648,42,-42|-1,123,-1,0|2147483647,-2147483648"
 
 "$GEISHA_BIN" -e -o "$TMP_DIR/t48_std_simd.ll" "$TMP_DIR/t48_std_simd.gsa"
 T48_SCAN_FN="$(sed -n '/^define .*@scanQuoteOrSlash16(/,/^}/p' "$TMP_DIR/t48_std_simd.ll")"
