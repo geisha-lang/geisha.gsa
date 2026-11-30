@@ -8,6 +8,16 @@ inductive RegionCertificate where
   | callee (fn family : Ident) (layout : RegionLayout)
   deriving Repr
 
+/-- A region's mode is the one recomputed by the LP64 layout checker. -/
+def certifiedRegionMode (adts : List AdtDef) (masks : List AdtGcMaskSpec)
+    (family : Ident) : Option RegionMode :=
+  (abiExpectedRegionLayout adts masks family).map (·.mode)
+
+theorem checkRegionLayout_certifiesMode {adts masks family layout}
+    (checked : checkRegionLayout adts masks family layout = true) :
+    certifiedRegionMode adts masks family = some layout.mode := by
+  simp [certifiedRegionMode, checkRegionLayout_exact checked]
+
 /-- Direct recursive fields are region edges. Every other field is
     checked as ordinary and may refer to a GC heap object. -/
 def closedRegionFamily (adts : List AdtDef) (family : Ident) : Bool :=

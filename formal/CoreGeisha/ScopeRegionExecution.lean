@@ -159,10 +159,36 @@ def regionFirstOperand : RegionCode → Option RegionCode
   | .tag e | .branch e _ _ | .match_ e _ | .loop e _ | .out _ _ e => some e
   | _ => none
 
-def closedRegionOperands (family : Ident) (handle : Nat) (fields : List RegionOperand) : Prop :=
+def regionScalarField : Ty → Bool
+  | .void | .int | .int64 | .float | .float32 | .char | .bool => true
+  | _ => false
+
+/-- NoScan payloads are well-typed ordinary Core values. Scalar types
+    imply the absence of locations; aggregates carry that extra witness.
+    Scanned fields may contain a heap location. Their region provenance
+    is checked separately. -/
+def regionFieldLayout : RegionMode → Ty → RegionOperand → Prop
+  | .noscan, ty, .ordinary value =>
+    ∃ (adts : AdtEnv) (fns : FunEnv) (store : StoreTy) (tasks : TaskTy),
+      IsValue value ∧ HasType adts fns store tasks emptyCtx value ty ∧
+        (regionScalarField ty = false → exprLocs value = [])
+  | _, _, _ => True
+
+theorem noScanField_noHeapLocations {ty value}
+    (valid : regionFieldLayout .noscan ty (.ordinary value)) : exprLocs value = [] := by
+  obtain ⟨_, _, _, _, v, ht, aggregate⟩ := valid
+  by_cases scalar : regionScalarField ty = true
+  · cases v with
+    | lit l => cases ht with | lit hl => cases hl <;> simp [exprLocs]
+    | syncRef _ _ => cases ht with | syncRef lookup => cases lookup <;> simp_all [regionScalarField]
+    | loc _ | taskRef _ | lam _ _ _ _ | tuple _ | makeData _ _ _ =>
+      cases ht <;> simp_all [regionScalarField]
+  · exact aggregate (Bool.eq_false_iff.mpr scalar)
+
+def closedRegionOperands (mode : RegionMode) (family : Ident) (handle : Nat) (fields : List RegionOperand) : Prop :=
   ∀ field ∈ fields,
     match field with
-    | .ordinary _ => True
+    | .ordinary value => mode = .noscan → exprLocs value = []
     | .nullary name _ => name = family
     | .address pointer _ => pointer = handle
 
@@ -174,116 +200,123 @@ inductive RegionPairs (rel : α → β → Prop) : List α → List β → Prop 
     at lexical exit. The checker rules out references to those frames.
     Borrowed calls carry the same active region handle into the callee. -/
 inductive ExecuteRegion (host : RegionHost σ) (callees : RegionCallees)
-    (adts : List AdtDef) (heap : Bool) :
+    (adts : List AdtDef) (masks : List AdtGcMaskSpec) (heap : Bool) :
     RegionHandles → RegionEnv → RegionCode → RegionLive σ → RegionLive σ →
     RegionResult → List RegionFrame → Prop where
   | atom :
-      ExecuteRegion host callees adts heap handles env (.atom e) state (finishHost host env state e).2
+      ExecuteRegion host callees adts masks heap handles env (.atom e) state (finishHost host env state e).2
         (finishHost host env state e).1 []
   | readVar :
       env.lookup name = some value →
-      ExecuteRegion host callees adts heap handles env (.readVar name) state state (.values [value]) []
+      ExecuteRegion host callees adts masks heap handles env (.readVar name) state state (.values [value]) []
   | argsNil :
-      ExecuteRegion host callees adts heap handles env (.args []) state state (.values []) []
+      ExecuteRegion host callees adts masks heap handles env (.args []) state state (.values []) []
   | argsCons :
-      ExecuteRegion host callees adts heap handles env first start mid (.values [value]) a →
-      ExecuteRegion host callees adts heap handles env (.args rest) mid finish (.values values) b →
-      ExecuteRegion host callees adts heap handles env (.args (first :: rest)) start finish
+      ExecuteRegion host callees adts masks heap handles env first start mid (.values [value]) a →
+      ExecuteRegion host callees adts masks heap handles env (.args rest) mid finish (.values values) b →
+      ExecuteRegion host callees adts masks heap handles env (.args (first :: rest)) start finish
         (.values (value :: values)) (a ++ b)
   | seq :
-      ExecuteRegion host callees adts heap handles env first start mid (.values [value]) a →
-      ExecuteRegion host callees adts heap handles env rest mid finish result b →
-      ExecuteRegion host callees adts heap handles env (.seq first rest) start finish result (a ++ b)
+      ExecuteRegion host callees adts masks heap handles env first start mid (.values [value]) a →
+      ExecuteRegion host callees adts masks heap handles env rest mid finish result b →
+      ExecuteRegion host callees adts masks heap handles env (.seq first rest) start finish result (a ++ b)
   | bind :
-      ExecuteRegion host callees adts heap handles env init start mid (.values [value]) a →
-      ExecuteRegion host callees adts heap handles ((name, value) :: env) body mid finish result b →
-      ExecuteRegion host callees adts heap handles env (.bind name init body) start finish result (a ++ b)
+      ExecuteRegion host callees adts masks heap handles env init start mid (.values [value]) a →
+      ExecuteRegion host callees adts masks heap handles ((name, value) :: env) body mid finish result b →
+      ExecuteRegion host callees adts masks heap handles env (.bind name init body) start finish result (a ++ b)
   | scope :
-      ExecuteRegion host callees adts heap ((family, start.nextHandle) :: handles) env body
+      ExecuteRegion host callees adts masks heap ((family, start.nextHandle) :: handles) env body
         (regionEnter start family) finish result history →
-      ExecuteRegion host callees adts heap handles env (.scope family body) start
+      ExecuteRegion host callees adts masks heap handles env (.scope family body) start
         (regionRetire finish heap start.nextHandle) result
         (if heap then history ++ (finish.frames start.nextHandle).toList else history)
   | allocate :
-      ExecuteRegion host callees adts heap handles env args start mid (.values fields) history →
+      ExecuteRegion host callees adts masks heap handles env args start mid (.values fields) history →
       handles.lookup family = some handle →
       fields ≠ [] →
       regionFields adts family tag = some layout →
+      certifiedRegionMode adts masks family = some mode →
+      RegionPairs (regionFieldLayout mode) layout fields →
       regionAllocate mid handle ⟨family, tag, fields⟩ = some (ref, finish) →
-      ExecuteRegion host callees adts heap handles env (.constructor family tag args) start finish
+      ExecuteRegion host callees adts masks heap handles env (.constructor family tag args) start finish
         (.values [ref]) history
   | nullary :
-      ExecuteRegion host callees adts heap handles env args start finish (.values []) history →
+      ExecuteRegion host callees adts masks heap handles env args start finish (.values []) history →
       handles.lookup family = some handle →
       regionFields adts family tag = some [] →
-      ExecuteRegion host callees adts heap handles env (.constructor family tag args) start finish
+      ExecuteRegion host callees adts masks heap handles env (.constructor family tag args) start finish
         (.values [.nullary family tag]) history
   | ordinaryConstructor :
-      ExecuteRegion host callees adts heap handles env args start finish (.values fields) history →
+      ExecuteRegion host callees adts masks heap handles env args start finish (.values fields) history →
       handles.lookup family = none →
       ordinaryOperands fields = some actual →
-      ExecuteRegion host callees adts heap handles env (.constructor family tag args) start finish
+      ExecuteRegion host callees adts masks heap handles env (.constructor family tag args) start finish
         (.values [.ordinary (.makeData family tag actual)]) history
   | ordinary :
-      ExecuteRegion host callees adts heap handles env args start mid (.values values) history →
+      ExecuteRegion host callees adts masks heap handles env args start mid (.values values) history →
       ordinaryOperands values = some actual →
       operator.expression actual = some ready →
-      ExecuteRegion host callees adts heap handles env (.ordinary operator args) start
+      ExecuteRegion host callees adts masks heap handles env (.ordinary operator args) start
         (finishHost host [] mid ready).2 (finishHost host [] mid ready).1 history
   | tag :
-      ExecuteRegion host callees adts heap handles env expr start finish (.values [value]) history →
+      ExecuteRegion host callees adts masks heap handles env expr start finish (.values [value]) history →
       resident finish value = some node →
-      ExecuteRegion host callees adts heap handles env (.tag expr) start finish
+      ExecuteRegion host callees adts masks heap handles env (.tag expr) start finish
         (.values [.ordinary (.lit (.int (Int32.ofNat node.tag)))]) history
   | yes :
-      ExecuteRegion host callees adts heap handles env test start mid (.values [.ordinary (.lit (.bool true))]) a →
-      ExecuteRegion host callees adts heap handles env yes mid finish result b →
-      ExecuteRegion host callees adts heap handles env (.branch test yes no) start finish result (a ++ b)
+      ExecuteRegion host callees adts masks heap handles env test start mid (.values [.ordinary (.lit (.bool true))]) a →
+      ExecuteRegion host callees adts masks heap handles env yes mid finish result b →
+      ExecuteRegion host callees adts masks heap handles env (.branch test yes no) start finish result (a ++ b)
   | no :
-      ExecuteRegion host callees adts heap handles env test start mid (.values [.ordinary (.lit (.bool false))]) a →
-      ExecuteRegion host callees adts heap handles env no mid finish result b →
-      ExecuteRegion host callees adts heap handles env (.branch test yes no) start finish result (a ++ b)
+      ExecuteRegion host callees adts masks heap handles env test start mid (.values [.ordinary (.lit (.bool false))]) a →
+      ExecuteRegion host callees adts masks heap handles env no mid finish result b →
+      ExecuteRegion host callees adts masks heap handles env (.branch test yes no) start finish result (a ++ b)
   | match_ :
-      ExecuteRegion host callees adts heap handles env scrutinee start mid (.values [value]) a →
+      ExecuteRegion host callees adts masks heap handles env scrutinee start mid (.values [value]) a →
       chooseRegionArm mid value arms = some (bindings, arm) →
-      ExecuteRegion host callees adts heap handles (bindings ++ env) arm mid finish result b →
-      ExecuteRegion host callees adts heap handles env (.match_ scrutinee arms) start finish result (a ++ b)
+      ExecuteRegion host callees adts masks heap handles (bindings ++ env) arm mid finish result b →
+      ExecuteRegion host callees adts masks heap handles env (.match_ scrutinee arms) start finish result (a ++ b)
   | loopDone :
-      ExecuteRegion host callees adts heap handles env test start finish (.values [.ordinary (.lit (.bool false))]) a →
-      ExecuteRegion host callees adts heap handles env (.loop test body) start finish
+      ExecuteRegion host callees adts masks heap handles env test start finish (.values [.ordinary (.lit (.bool false))]) a →
+      ExecuteRegion host callees adts masks heap handles env (.loop test body) start finish
         (.values [.ordinary (.lit .unit)]) a
   | loopMore :
-      ExecuteRegion host callees adts heap handles env test start checked (.values [.ordinary (.lit (.bool true))]) a →
-      ExecuteRegion host callees adts heap handles env body checked iteration (.values [unused]) b →
-      ExecuteRegion host callees adts heap handles env (.loop test body) iteration finish result c →
-      ExecuteRegion host callees adts heap handles env (.loop test body) start finish result (a ++ b ++ c)
+      ExecuteRegion host callees adts masks heap handles env test start checked (.values [.ordinary (.lit (.bool true))]) a →
+      ExecuteRegion host callees adts masks heap handles env body checked iteration (.values [unused]) b →
+      ExecuteRegion host callees adts masks heap handles env (.loop test body) iteration finish result c →
+      ExecuteRegion host callees adts masks heap handles env (.loop test body) start finish result (a ++ b ++ c)
   | loopTrap :
-      ExecuteRegion host callees adts heap handles env test start checked (.values [.ordinary (.lit (.bool true))]) a →
-      ExecuteRegion host callees adts heap handles env body checked finish (.trap fault) b →
-      ExecuteRegion host callees adts heap handles env (.loop test body) start finish (.trap fault) (a ++ b)
+      ExecuteRegion host callees adts masks heap handles env test start checked (.values [.ordinary (.lit (.bool true))]) a →
+      ExecuteRegion host callees adts masks heap handles env body checked finish (.trap fault) b →
+      ExecuteRegion host callees adts masks heap handles env (.loop test body) start finish (.trap fault) (a ++ b)
   | out :
-      ExecuteRegion host callees adts heap handles env args start mid (.values values) a →
+      ExecuteRegion host callees adts masks heap handles env args start mid (.values values) a →
       callees fn = some (params, body) →
       params.length = values.length →
       handles.lookup family = some handle →
-      ExecuteRegion host callees adts heap [(family, handle)] (params.zip values) body mid finish result b →
-      ExecuteRegion host callees adts heap handles env (.out fn family args) start finish result (a ++ b)
+      ExecuteRegion host callees adts masks heap [(family, handle)] (params.zip values) body mid finish result b →
+      ExecuteRegion host callees adts masks heap handles env (.out fn family args) start finish result (a ++ b)
   | trap :
-      ExecuteRegion host callees adts heap handles env (.trap fault) state state (.trap fault) []
+      ExecuteRegion host callees adts masks heap handles env (.trap fault) state state (.trap fault) []
 
   | trapFirst :
       regionFirstOperand code = some operand →
-      ExecuteRegion host callees adts heap handles env operand start finish (.trap fault) history →
-      ExecuteRegion host callees adts heap handles env code start finish (.trap fault) history
+      ExecuteRegion host callees adts masks heap handles env operand start finish (.trap fault) history →
+      ExecuteRegion host callees adts masks heap handles env code start finish (.trap fault) history
   | argsTrapRest :
-      ExecuteRegion host callees adts heap handles env first start mid (.values [value]) a →
-      ExecuteRegion host callees adts heap handles env (.args rest) mid finish (.trap fault) b →
-      ExecuteRegion host callees adts heap handles env (.args (first :: rest)) start finish (.trap fault) (a ++ b)
+      ExecuteRegion host callees adts masks heap handles env first start mid (.values [value]) a →
+      ExecuteRegion host callees adts masks heap handles env (.args rest) mid finish (.trap fault) b →
+      ExecuteRegion host callees adts masks heap handles env (.args (first :: rest)) start finish (.trap fault) (a ++ b)
 
-/-- An outbound operand may point into the ordinary heap. A regional
-    operand must point into the same frame. -/
-theorem closedRegionOperands_sameHandle {family : Ident} {handle : Nat}
-    {fields : List RegionOperand} (closed : closedRegionOperands family handle fields)
+/-- Every ordinary operand stored in a NoScan node is location-free. -/
+theorem closedRegionOperands_noHeapLocations {family : Ident} {handle : Nat}
+    {fields : List RegionOperand} (closed : closedRegionOperands .noscan family handle fields)
+    {value : Expr} (member : .ordinary value ∈ fields) : exprLocs value = [] :=
+  closed (.ordinary value) member rfl
+
+/-- A regional edge points into the same frame in either mode. -/
+theorem closedRegionOperands_sameHandle {mode : RegionMode} {family : Ident} {handle : Nat}
+    {fields : List RegionOperand} (closed : closedRegionOperands mode family handle fields)
     {pointer index : Nat} (member : .address pointer index ∈ fields) : pointer = handle :=
   closed (.address pointer index) member
 
@@ -308,11 +341,11 @@ def checkedRegionEntries (adts : List AdtDef) (fns : List FunDef)
   return (fn.params.map Prod.fst, code)
 
 def ExecutesCheckedRegionFunction {σ : Type} (host : RegionHost σ)
-    (adts : List AdtDef) (fns : List FunDef) (scopes callees : List (Ident × Ident))
+    (adts : List AdtDef) (masks : List AdtGcMaskSpec) (fns : List FunDef) (scopes callees : List (Ident × Ident))
     (fn : FunDef) (heap : Bool) (handles : RegionHandles) (env : RegionEnv)
     (start finish : RegionLive σ) (result : RegionResult) (history : List RegionFrame) : Prop :=
   ∃ code, checkedRegionProjection adts fns scopes callees fn = some code ∧
-    ExecuteRegion host (checkedRegionEntries adts fns callees) adts heap
+    ExecuteRegion host (checkedRegionEntries adts fns callees) adts masks heap
       handles env code start finish result history
 
 end CoreGeisha
