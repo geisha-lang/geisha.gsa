@@ -25,7 +25,7 @@ use ast.{
     VarDecl, MkVarDecl,
     Pattern, PatVar, PatWild, PatLit, PatTuple, PatCtor, PatStruct,
     MatchArm, MkMatchArm,
-    Form, MkForm,
+    Form, MkForm, mkTypedForm,
     Expr, ExLit, ExVar, ExTuple, ExStructInit, ExList, ExBlock, ExApply,
     ExAbs, ExBin, ExUn, ExLet, ExIf, ExWhile, ExMatch, ExField, ExTry,
     ExContract, ExLoopContract, EnsuresClause, MkEnsuresClause, FnContract, MkFnContract,
@@ -2432,6 +2432,187 @@ def unwrapTransparentNewtypeRec(adtReg: StrMap AdtInfo, ty: Type, visiting: List
 pub def unwrapTransparentNewtype(adtReg: StrMap AdtInfo, ty: Type): Type =
     unwrapTransparentNewtypeRec(adtReg, ty, Nil)
 
+def freshAutoBorrowName(ctx: InferCtx, prefix: String): String = {
+    let n = cellGet(ctx.unique) + 1;
+    cellSet(ctx.unique, n);
+    prefix + intToStr(n)
+}
+
+def unwrapToForeignPtrExpr(ctx: InferCtx, sp: Span, expr: Form, rawTy: Type, visiting: List String): Form = {
+    let ty = zonkType(ctx.subst, rawTy);
+    match ty {
+        TyCon("ForeignPtr") -> expr,
+        _ -> {
+            let tyKey = typeToString(ty);
+            if (listContainsStr(visiting, tyKey)) expr
+            else {
+                let (headTy, targs) = unrollTyComp(ty, Nil);
+                match headTy {
+                    TyCon(name) -> match strMapGet(ctx.adtReg, name) {
+                        Some(ai) if (!ai.isCStruct) -> match ai.variants {
+                            Cons(vi, Nil) -> match vi.fieldTypes {
+                                Cons(ft, Nil) -> {
+                                    let sub = buildPairMap(ai.typeParams, targs);
+                                    let instFt = zonkType(ctx.subst, applyExplicitSubst(ft, sub));
+                                    let step = match vi.fieldNames {
+                                        Some(Cons(fnm, Nil)) ->
+                                            mkTypedForm(sp, ScmMono(instFt), ExField(expr, fnm)),
+                                        _ -> {
+                                            let tmpNm = freshAutoBorrowName(ctx, "__ab_u");
+                                            let bodyForm = mkTypedForm(sp, ScmMono(instFt), ExVar(tmpNm));
+                                            let arm = MkMatchArm {
+                                                pat: PatCtor(vi.vname, [PatVar(tmpNm, sp)]),
+                                                guard: None,
+                                                body: bodyForm,
+                                            };
+                                            mkTypedForm(sp, ScmMono(instFt), ExMatch(expr, [arm]))
+                                        },
+                                    };
+                                    unwrapToForeignPtrExpr(ctx, sp, step, instFt, Cons(tyKey, visiting))
+                                },
+                                _ -> expr,
+                            },
+                            _ -> expr,
+                        },
+                        _ -> expr,
+                    },
+                    _ -> expr,
+                }
+            }
+        },
+    }
+}
+
+def wrapFromScopedPtrExpr(ctx: InferCtx, sp: Span, expr: Form, rawTargetTy: Type, visiting: List String): Form = {
+    let targetTy = zonkType(ctx.subst, rawTargetTy);
+    match targetTy {
+        TyCon("ScopedPtr") -> expr,
+        _ -> {
+            let tyKey = typeToString(targetTy);
+            if (listContainsStr(visiting, tyKey)) expr
+            else {
+                let (headTy, targs) = unrollTyComp(targetTy, Nil);
+                match headTy {
+                    TyCon(name) -> match strMapGet(ctx.adtReg, name) {
+                        Some(ai) if (!ai.isCStruct) -> match ai.variants {
+                            Cons(vi, Nil) -> match vi.fieldTypes {
+                                Cons(ft, Nil) -> {
+                                    let sub = buildPairMap(ai.typeParams, targs);
+                                    let instFt = zonkType(ctx.subst, applyExplicitSubst(ft, sub));
+                                    let inner = wrapFromScopedPtrExpr(ctx, sp, expr, instFt, Cons(tyKey, visiting));
+                                    match vi.fieldNames {
+                                        Some(Cons(fnm, Nil)) ->
+                                            mkTypedForm(sp, ScmMono(targetTy), ExStructInit(vi.vname, [(fnm, inner)])),
+                                        _ -> {
+                                            let ctorFn = mkTypedForm(
+                                                sp,
+                                                ScmMono(TyArr(TyCon("$Shared"), [instFt], targetTy)),
+                                                ExVar(vi.vname)
+                                            );
+                                            mkTypedForm(sp, ScmMono(targetTy), ExApply(ctorFn, [inner]))
+                                        },
+                                    }
+                                },
+                                _ -> expr,
+                            },
+                            _ -> expr,
+                        },
+                        _ -> expr,
+                    },
+                    _ -> expr,
+                }
+            }
+        },
+    }
+}
+
+def desugarAutoBorrowApply(
+    ctx: InferCtx,
+    sp: Span,
+    ic: Form,
+    iargs: List Form,
+    paramTys: List Type,
+    borrowFlags: List Bool,
+    resZ: Type,
+    origAnnot: Option Scheme
+): Form = {
+    let (useCallee, bindCallee) = match ic.node {
+        ExVar(_) -> (ic, None),
+        _ -> {
+            let cNm = freshAutoBorrowName(ctx, "__ab_fn");
+            let cTy = zonkType(ctx.subst, schemeBody(ic.ty));
+            (mkTypedForm(ic.pos, ScmMono(cTy), ExVar(cNm)), Some((cNm, cTy, ic)))
+        },
+    };
+    let argBindsRev = cellNew(Nil);
+    let borrowsRev = cellNew(Nil);
+    let innerArgsRev = cellNew(Nil);
+    let ca = cellNew(iargs);
+    let cp = cellNew(paramTys);
+    let cb = cellNew(borrowFlags);
+    while (match (cellGet(ca), cellGet(cp), cellGet(cb)) {
+        (Cons(_, _), Cons(_, _), Cons(_, _)) -> true,
+        _ -> false,
+    }) {
+        match (cellGet(ca), cellGet(cp), cellGet(cb)) {
+            (Cons(aForm, ra), Cons(pTy, rp), Cons(isB, rb)) -> {
+                let aTy = zonkType(ctx.subst, schemeBody(aForm.ty));
+                let aNm = freshAutoBorrowName(ctx, "__ab_a");
+                cellSet(argBindsRev, Cons((aNm, aTy, aForm), cellGet(argBindsRev)));
+                let aRef = mkTypedForm(aForm.pos, ScmMono(aTy), ExVar(aNm));
+                if (isB) {
+                    let bpNm = freshAutoBorrowName(ctx, "__ab_p");
+                    let fpExpr = unwrapToForeignPtrExpr(ctx, aForm.pos, aRef, aTy, Nil);
+                    let bpRef = mkTypedForm(aForm.pos, ScmMono(TyCon("ScopedPtr")), ExVar(bpNm));
+                    let wrapped = wrapFromScopedPtrExpr(ctx, aForm.pos, bpRef, pTy, Nil);
+                    cellSet(borrowsRev, Cons((aForm.pos, fpExpr, bpNm), cellGet(borrowsRev)));
+                    cellSet(innerArgsRev, Cons(wrapped, cellGet(innerArgsRev)))
+                } else {
+                    cellSet(innerArgsRev, Cons(aRef, cellGet(innerArgsRev)))
+                };
+                cellSet(ca, ra);
+                cellSet(cp, rp);
+                cellSet(cb, rb)
+            },
+            _ -> { cellSet(ca, Nil); cellSet(cp, Nil); cellSet(cb, Nil) },
+        }
+    };
+    let body = cellNew(MkForm { pos: sp, ty: ScmMono(resZ), annot: origAnnot, node: ExApply(useCallee, listRev(cellGet(innerArgsRev))) });
+    let curB = cellNew(cellGet(borrowsRev));
+    while (match cellGet(curB) { Nil -> false, _ -> true }) {
+        match cellGet(curB) {
+            Cons((bsp, fpExpr, bpNm), rb) -> {
+                let lamTy = TyArr(TyCon("$Scoped"), [TyCon("ScopedPtr")], resZ);
+                let lam = mkTypedForm(
+                    bsp,
+                    ScmMono(lamTy),
+                    ExAbs([MkVarDecl { vname: bpNm, vscm: ScmMono(TyCon("ScopedPtr")) }], None, cellGet(body))
+                );
+                let withFpTy = TyArr(TyCon("$Shared"), [TyCon("ForeignPtr"), lamTy], resZ);
+                let withFpFn = mkTypedForm(bsp, ScmMono(withFpTy), ExVar("withForeignPtr"));
+                cellSet(body, mkTypedForm(sp, ScmMono(resZ), ExApply(withFpFn, [fpExpr, lam])));
+                cellSet(curB, rb)
+            },
+            Nil -> (),
+        }
+    };
+    let curL = cellNew(cellGet(argBindsRev));
+    while (match cellGet(curL) { Nil -> false, _ -> true }) {
+        match cellGet(curL) {
+            Cons((aNm, aTy, aForm), rl) -> {
+                cellSet(body, mkTypedForm(sp, ScmMono(resZ), ExLet(MkVarDecl { vname: aNm, vscm: ScmMono(aTy) }, aForm, cellGet(body))));
+                cellSet(curL, rl)
+            },
+            Nil -> (),
+        }
+    };
+    match bindCallee {
+        Some((cNm, cTy, cForm)) ->
+            mkTypedForm(sp, ScmMono(resZ), ExLet(MkVarDecl { vname: cNm, vscm: ScmMono(cTy) }, cForm, cellGet(body))),
+        None -> cellGet(body),
+    }
+}
+
 def isObjcPtrLikeType(adtReg: StrMap AdtInfo, ty: Type): Bool =
     match unwrapTransparentNewtype(adtReg, ty) {
         TyCon(n) -> n == "Ptr" || n == "ScopedPtr" || n == "ForeignPtr",
@@ -3182,38 +3363,42 @@ def inferForm(ctx: InferCtx, env: TypeEnv, f: Form): Result Form String = {
                 ExVar(fnNm) -> strMapContains(ctx.externSet, fnNm),
                 _ -> false,
             };
+            let hasAutoBorrow = cellNew(false);
+            let autoBorrowFlagsRev = cellNew(Nil);
+            let autoBorrowParamTys = cellNew(Nil);
             let unifyArgTys =
-                if (isExtCall) {
-                    match zonkType(ctx.subst, schemeBody(ic.ty)) {
-                        TyArr(_, extPs, _) ->
-                            if (listLen(extPs) == listLen(cellGet(argTys))) {
-                                let outRev = cellNew(Nil);
-                                let cp = cellNew(extPs);
-                                let ca = cellNew(cellGet(argTys));
-                                while (match (cellGet(cp), cellGet(ca)) { (Cons(_, _), Cons(_, _)) -> true, _ -> false }) {
-                                    match (cellGet(cp), cellGet(ca)) {
-                                        (Cons(ep, rp), Cons(at, ra)) -> {
-                                            let zep = zonkType(ctx.subst, ep);
-                                            let zat = zonkType(ctx.subst, at);
-                                            let adj = match (zep, zat) {
-                                                (TyCon("ScopedPtr"), TyCon("ForeignPtr")) -> TyCon("ScopedPtr"),
-                                                _ -> match (unwrapTransparentNewtype(ctx.adtReg, zep), unwrapTransparentNewtype(ctx.adtReg, zat)) {
-                                                    (TyCon("ScopedPtr"), TyCon("ForeignPtr")) -> ep,
-                                                    _ -> at,
-                                                },
-                                            };
-                                            cellSet(outRev, Cons(adj, cellGet(outRev)));
-                                            cellSet(cp, rp);
-                                            cellSet(ca, ra)
-                                        },
-                                        _ -> (),
-                                    }
-                                };
-                                listRev(cellGet(outRev))
-                            } else cellGet(argTys),
-                        _ -> cellGet(argTys),
-                    }
-                } else cellGet(argTys);
+                match zonkType(ctx.subst, schemeBody(ic.ty)) {
+                    TyArr(_, extPs, _) ->
+                        if (listLen(extPs) == listLen(cellGet(argTys))) {
+                            cellSet(autoBorrowParamTys, extPs);
+                            let outRev = cellNew(Nil);
+                            let cp = cellNew(extPs);
+                            let ca = cellNew(cellGet(argTys));
+                            while (match (cellGet(cp), cellGet(ca)) { (Cons(_, _), Cons(_, _)) -> true, _ -> false }) {
+                                match (cellGet(cp), cellGet(ca)) {
+                                    (Cons(ep, rp), Cons(at, ra)) -> {
+                                        let zep = zonkType(ctx.subst, ep);
+                                        let zat = zonkType(ctx.subst, at);
+                                        let (adj, didBorrow) = match (zep, zat) {
+                                            (TyCon("ScopedPtr"), TyCon("ForeignPtr")) -> (TyCon("ScopedPtr"), true),
+                                            _ -> match (unwrapTransparentNewtype(ctx.adtReg, zep), unwrapTransparentNewtype(ctx.adtReg, zat)) {
+                                                (TyCon("ScopedPtr"), TyCon("ForeignPtr")) -> (ep, true),
+                                                _ -> (at, false),
+                                            },
+                                        };
+                                        if (didBorrow) cellSet(hasAutoBorrow, true) else ();
+                                        cellSet(autoBorrowFlagsRev, Cons(didBorrow, cellGet(autoBorrowFlagsRev)));
+                                        cellSet(outRev, Cons(adj, cellGet(outRev)));
+                                        cellSet(cp, rp);
+                                        cellSet(ca, ra)
+                                    },
+                                    _ -> (),
+                                }
+                            };
+                            listRev(cellGet(outRev))
+                        } else cellGet(argTys),
+                    _ -> cellGet(argTys),
+                };
             match zonkType(ctx.subst, schemeBody(ic.ty)) {
                 TyArr(fnMode, fnParamTys, fnRetTy) if (listLen(fnParamTys) == listLen(unifyArgTys)) -> {
                     unifyTypes(ctx.subst, fnMode, callMode, sp)?;
@@ -3270,7 +3455,25 @@ def inferForm(ctx: InferCtx, env: TypeEnv, f: Form): Result Form String = {
                 },
                 _ -> (),
             };
-            Ok(MkForm { pos: sp, ty: ScmMono(resZ), annot: f.annot, node: ExApply(ic, cellGet(iargs)) })
+            if (cellGet(hasAutoBorrow)) {
+                cellSet(ctx.wanted, listAppend(cellGet(ctx.wanted), [MkWanted { wcConcept: "NoScoped", wcArgs: [resZ], wcSpan: sp }]));
+                if (isExtCall) {
+                    Ok(MkForm { pos: sp, ty: ScmMono(resZ), annot: f.annot, node: ExApply(ic, cellGet(iargs)) })
+                } else {
+                    Ok(desugarAutoBorrowApply(
+                        ctx,
+                        sp,
+                        ic,
+                        cellGet(iargs),
+                        cellGet(autoBorrowParamTys),
+                        listRev(cellGet(autoBorrowFlagsRev)),
+                        resZ,
+                        f.annot
+                    ))
+                }
+            } else {
+                Ok(MkForm { pos: sp, ty: ScmMono(resZ), annot: f.annot, node: ExApply(ic, cellGet(iargs)) })
+            }
         },
         ExBin(op, left, right) -> {
             let il = inferForm(ctx, env, left)?;

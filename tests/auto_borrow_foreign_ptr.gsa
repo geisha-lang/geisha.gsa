@@ -1,0 +1,99 @@
+use std.str.intToStr
+
+// Tests general ForeignPtr -> ScopedPtr auto-borrow across regular Geisha functions,
+// builtins, closures, and single-constructor transparent newtypes (positional, record, nested).
+
+data TagA { TagA }
+data Id a (ForeignPtr)
+data OwnedView (Id TagA)
+data OwnedBuf { obFp: ForeignPtr }
+
+data ViewRef (ScopedPtr)
+data ButtonRef (ViewRef)
+data BufRef { brPtr: ScopedPtr }
+
+def writeAndRead(p: ScopedPtr, val: Int): Int = {
+    scopedPtrWriteI32Le(p, 0, val);
+    scopedPtrReadI32Le(p, 0)
+}
+
+def readViewRef(v: ViewRef): Int = match v {
+    ViewRef(p) -> scopedPtrReadI32Le(p, 0),
+}
+
+def readButtonRef(b: ButtonRef): Int = match b {
+    ButtonRef(ViewRef(p)) -> scopedPtrReadI32Le(p, 0),
+}
+
+def writeBufRef(b: BufRef, off: Int, val: Int): Void =
+    scopedPtrWriteI32Le(b.brPtr, off, val)
+
+def readBufRef(b: BufRef, off: Int): Int =
+    scopedPtrReadI32Le(b.brPtr, off)
+
+// Polymorphic caller passing Id a -> ViewRef
+def polyReadId(x: Id a): Int = readViewRef(x)
+
+// Two auto-borrowed arguments in a single call
+def copyAndSum(dst: BufRef, src: ViewRef): Int = {
+    let v = match src { ViewRef(p) -> scopedPtrReadI32Le(p, 0) };
+    scopedPtrWriteI32Le(dst.brPtr, 0, v + 10);
+    scopedPtrReadI32Le(dst.brPtr, 0)
+}
+
+// Higher-order callee expression with strict left-to-right side-effect ordering
+def checkEvalOrder(fp: ForeignPtr): Int = {
+    let trace = cellNew(0);
+    let getFn = () -> {
+        cellSet(trace, cellGet(trace) * 10 + 1);
+        (a: Int, p: ScopedPtr, b: Int) -> a + scopedPtrReadI32Le(p, 0) + b
+    };
+    let mkA = () -> {
+        cellSet(trace, cellGet(trace) * 10 + 2);
+        100
+    };
+    let mkFp = () -> {
+        cellSet(trace, cellGet(trace) * 10 + 3);
+        fp
+    };
+    let mkB = () -> {
+        cellSet(trace, cellGet(trace) * 10 + 4);
+        5
+    };
+    let r = getFn()(mkA(), mkFp(), mkB());
+    cellGet(trace) * 1000 + r
+}
+
+pub def autoBorrowSmoke(): Int = {
+    let fp1 = foreignPtrAlloc(intToI64(16));
+    let fp2 = foreignPtrAlloc(intToI64(16));
+
+    // 1. Direct ForeignPtr -> ScopedPtr (regular fn + builtin)
+    let r1 = writeAndRead(fp1, 42);
+    let r2 = scopedPtrReadI32Le(fp1, 0);
+
+    // 2. Positional newtype Id a -> ViewRef & polymorphic caller
+    let id1: Id TagA = Id(fp1);
+    let r3 = readViewRef(id1);
+    let r4 = polyReadId(id1);
+
+    // 3. Nested positional newtypes OwnedView(Id TagA) -> ButtonRef(ViewRef)
+    let ov = OwnedView(id1);
+    let r5 = readButtonRef(ov);
+
+    // 4. Record newtype OwnedBuf -> BufRef
+    let ob = OwnedBuf { obFp: fp2 };
+    writeBufRef(ob, 0, 77);
+    let r6 = readBufRef(ob, 0);
+
+    // 5. Two auto-borrowed args in one call (OwnedBuf -> BufRef, Id -> ViewRef)
+    let r7 = copyAndSum(ob, id1);
+
+    // 6. Strict left-to-right eval order: trace == 1234, sum == 100 + 42 + 5 = 147 => 1234147
+    let r8 = checkEvalOrder(fp1);
+
+    if (r1 == 42 && r2 == 42 && r3 == 42 && r4 == 42 && r5 == 42 && r6 == 77 && r7 == 52 && r8 == 1234147) 1
+    else 0
+}
+
+def main(): Void = printLn(intToStr(autoBorrowSmoke()))
