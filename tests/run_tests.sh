@@ -9355,7 +9355,7 @@ def main(): Void = {
     printLn("B3_SIMD_SPAN_OK")
 }
 EOF
-B3_OUT="$("$GEISHA_BIN" run "$TMP_DIR/b3_simd_span.gsa")"
+B3_OUT="$("$GEISHA_BIN" run --contracts=check "$TMP_DIR/b3_simd_span.gsa")"
 if [ "$B3_OUT" != "B3_SIMD_SPAN_OK" ]; then
     echo "FAIL [b3_simd_span]: unexpected output: $B3_OUT" >&2
     exit 1
@@ -9385,9 +9385,14 @@ def main(): Void = {
     printLn(if (extract(v, 0) == 0) "ok" else "no")
 }
 EOF
-"$GEISHA_BIN" build "$TMP_DIR/b3_oob_span_neg.gsa" -o "$TMP_DIR/b3_oob_span_neg"
-if "$TMP_DIR/b3_oob_span_neg" >/dev/null 2>&1; then
+"$GEISHA_BIN" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/b3_oob_span_neg$EXE_EXT" "$TMP_DIR/b3_oob_span_neg.gsa"
+if "$TMP_DIR/b3_oob_span_neg$EXE_EXT" > "$TMP_DIR/b3_oob_span_neg.out" 2>&1; then
     echo "FAIL [b3_oob_span_neg]: expected OOB trap for simdLoadSpan(sp, -1)" >&2
+    exit 1
+fi
+if ! grep -q "Runtime error:.*out of bounds" "$TMP_DIR/b3_oob_span_neg.out"; then
+    cat "$TMP_DIR/b3_oob_span_neg.out" >&2
+    echo "FAIL [b3_oob_span_neg]: expected bounds-trap diagnostic in stderr" >&2
     exit 1
 fi
 echo "PASS [b3_oob_span_neg]: simdLoadSpan(sp, -1) trapped cleanly"
@@ -9401,9 +9406,14 @@ def main(): Void = {
     printLn(if (extract(v, 0) == 0) "ok" else "no")
 }
 EOF
-"$GEISHA_BIN" build "$TMP_DIR/b3_oob_span_hi.gsa" -o "$TMP_DIR/b3_oob_span_hi"
-if "$TMP_DIR/b3_oob_span_hi" >/dev/null 2>&1; then
+"$GEISHA_BIN" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/b3_oob_span_hi$EXE_EXT" "$TMP_DIR/b3_oob_span_hi.gsa"
+if "$TMP_DIR/b3_oob_span_hi$EXE_EXT" > "$TMP_DIR/b3_oob_span_hi.out" 2>&1; then
     echo "FAIL [b3_oob_span_hi]: expected OOB trap for simdLoadSpan(sp, 1) on 16B string" >&2
+    exit 1
+fi
+if ! grep -q "Runtime error:.*out of bounds" "$TMP_DIR/b3_oob_span_hi.out"; then
+    cat "$TMP_DIR/b3_oob_span_hi.out" >&2
+    echo "FAIL [b3_oob_span_hi]: expected bounds-trap diagnostic in stderr" >&2
     exit 1
 fi
 echo "PASS [b3_oob_span_hi]: simdLoadSpan(sp, 1) on 16B string trapped cleanly"
@@ -9417,9 +9427,14 @@ def main(): Void = {
     printLn(if (extract(v, 0) == 0) "ok" else "no")
 }
 EOF
-"$GEISHA_BIN" build "$TMP_DIR/b3_oob_tail_neg.gsa" -o "$TMP_DIR/b3_oob_tail_neg"
-if "$TMP_DIR/b3_oob_tail_neg" >/dev/null 2>&1; then
+"$GEISHA_BIN" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/b3_oob_tail_neg$EXE_EXT" "$TMP_DIR/b3_oob_tail_neg.gsa"
+if "$TMP_DIR/b3_oob_tail_neg$EXE_EXT" > "$TMP_DIR/b3_oob_tail_neg.out" 2>&1; then
     echo "FAIL [b3_oob_tail_neg]: expected OOB trap for simdLoadSpanTail(sp, -1)" >&2
+    exit 1
+fi
+if ! grep -q "Runtime error:.*out of bounds" "$TMP_DIR/b3_oob_tail_neg.out"; then
+    cat "$TMP_DIR/b3_oob_tail_neg.out" >&2
+    echo "FAIL [b3_oob_tail_neg]: expected bounds-trap diagnostic in stderr" >&2
     exit 1
 fi
 echo "PASS [b3_oob_tail_neg]: simdLoadSpanTail(sp, -1) trapped cleanly"
@@ -9433,9 +9448,14 @@ def main(): Void = {
     printLn(if (extract(v, 0) == 0) "ok" else "no")
 }
 EOF
-"$GEISHA_BIN" build "$TMP_DIR/b3_oob_bounded_hi.gsa" -o "$TMP_DIR/b3_oob_bounded_hi"
-if "$TMP_DIR/b3_oob_bounded_hi" >/dev/null 2>&1; then
+"$GEISHA_BIN" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/b3_oob_bounded_hi$EXE_EXT" "$TMP_DIR/b3_oob_bounded_hi.gsa"
+if "$TMP_DIR/b3_oob_bounded_hi$EXE_EXT" > "$TMP_DIR/b3_oob_bounded_hi.out" 2>&1; then
     echo "FAIL [b3_oob_bounded_hi]: expected OOB trap for simdLoadStrBounded(s, 16, 1)" >&2
+    exit 1
+fi
+if ! grep -q "Runtime error:.*out of bounds" "$TMP_DIR/b3_oob_bounded_hi.out"; then
+    cat "$TMP_DIR/b3_oob_bounded_hi.out" >&2
+    echo "FAIL [b3_oob_bounded_hi]: expected bounds-trap diagnostic in stderr" >&2
     exit 1
 fi
 echo "PASS [b3_oob_bounded_hi]: simdLoadStrBounded(s, 16, 1) trapped cleanly"
@@ -9449,9 +9469,14 @@ def main(): Void = {
     printLn(if (b == 0) "ok" else "no")
 }
 EOF
-"$GEISHA_BIN" build "$TMP_DIR/b3_oob_byte_at.gsa" -o "$TMP_DIR/b3_oob_byte_at"
-if "$TMP_DIR/b3_oob_byte_at" >/dev/null 2>&1; then
+"$GEISHA_BIN" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/b3_oob_byte_at$EXE_EXT" "$TMP_DIR/b3_oob_byte_at.gsa"
+if "$TMP_DIR/b3_oob_byte_at$EXE_EXT" > "$TMP_DIR/b3_oob_byte_at.out" 2>&1; then
     echo "FAIL [b3_oob_byte_at]: expected OOB trap for strSpanByteAt(sp, 5)" >&2
+    exit 1
+fi
+if ! grep -q "Runtime error:.*out of bounds" "$TMP_DIR/b3_oob_byte_at.out"; then
+    cat "$TMP_DIR/b3_oob_byte_at.out" >&2
+    echo "FAIL [b3_oob_byte_at]: expected bounds-trap diagnostic in stderr" >&2
     exit 1
 fi
 echo "PASS [b3_oob_byte_at]: strSpanByteAt(sp, 5) trapped cleanly"

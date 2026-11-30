@@ -417,7 +417,7 @@ def main(): Void = {
     printLn("ASAN_B3_SPAN_OK")
 }
 EOF
-"$GEISHA_BIN" -e -o "$TMP_DIR/san_b3_span.ll" "$TMP_DIR/san_b3_span.gsa"
+"$GEISHA_BIN" --contracts=check -e -o "$TMP_DIR/san_b3_span.ll" "$TMP_DIR/san_b3_span.gsa"
 sed 's/^\(define .*\) nounwind {/\1 nounwind sanitize_address {/' "$TMP_DIR/san_b3_span.ll" > "$TMP_DIR/san_b3_span_asan.ll"
 "$CC" $COMMON_CFLAGS $ASAN_FLAGS -Wno-override-module -pthread \
     -x ir "$TMP_DIR/san_b3_span_asan.ll" \
@@ -451,6 +451,11 @@ fi
 if grep -q "AddressSanitizer\|UndefinedBehaviorSanitizer" "$TMP_DIR/san_b3_oob.out"; then
     cat "$TMP_DIR/san_b3_oob.out" >&2
     echo "FAIL [asan_b3_oob]: sanitizer diagnostic triggered instead of clean trap" >&2
+    exit 1
+fi
+if ! grep -q "Runtime error:.*out of bounds" "$TMP_DIR/san_b3_oob.out"; then
+    cat "$TMP_DIR/san_b3_oob.out" >&2
+    echo "FAIL [asan_b3_oob]: expected bounds-trap diagnostic in stderr" >&2
     exit 1
 fi
 echo "PASS [asan_ubsan_b3_oob]: simdLoadSpan OOB trapped cleanly without ASan/UBSan errors"
