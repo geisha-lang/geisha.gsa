@@ -4082,7 +4082,17 @@ def test_b1_tailrec_contract_loop(geisha: str, runtime: str) -> None:
             bin_path = tmp / (f"b1_{tag}.exe" if sys.platform == "win32" else f"b1_{tag}")
             r_build = run([geisha, *flags, "--runtime", runtime, "-o", str(bin_path), str(ok_src)])
             assert r_build.returncode == 0, f"B1 {tag} build failed:\n{r_build.stdout}\n{r_build.stderr}"
-            r_run = run([str(bin_path)])
+            if sys.platform != "win32":
+                import resource
+
+                def _limit_stack_512k() -> None:
+                    _, hard = resource.getrlimit(resource.RLIMIT_STACK)
+                    lim = 512 * 1024 if hard == resource.RLIM_INFINITY or hard >= 512 * 1024 else hard
+                    resource.setrlimit(resource.RLIMIT_STACK, (lim, hard))
+
+                r_run = subprocess.run([str(bin_path)], capture_output=True, text=True, preexec_fn=_limit_stack_512k)
+            else:
+                r_run = run([str(bin_path)])
             assert r_run.returncode == 0 and r_run.stdout.strip() == expected, (
                 f"B1 {tag} run failed (rc={r_run.returncode}):\nstdout={r_run.stdout}\nstderr={r_run.stderr}"
             )
@@ -4126,7 +4136,47 @@ def test_b1_tailrec_contract_loop(geisha: str, runtime: str) -> None:
         assert r_mid_run.returncode != 0 and "Contract error: ensures violated" in (r_mid_run.stdout + r_mid_run.stderr), (
             f"B1 mid_bad_ens expected contract failure, got rc={r_mid_run.returncode}:\n{r_mid_run.stdout}\n{r_mid_run.stderr}"
         )
-        print("PASS [b1_tailrec_contract_loop]: 200k contracted tailrec + 120k std.list under --dev and --contracts=check, plus ensures failure")
+
+        ens_only_src = tmp / "b1_tailrec_ens_only_param.gsa"
+        ens_only_src.write_text(
+            "use std.str.{intToStr}\n"
+            "def f(n: Int): Int\n"
+            "    ensures r -> n != 5\n"
+            "= if (n == 0) 0 else f(n - 1)\n"
+            "def main(): Void = printLn(intToStr(f(10)))\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        ens_only_bin = tmp / ("b1_ens_only.exe" if sys.platform == "win32" else "b1_ens_only")
+        r_eo_build = run([geisha, "--dev", "--contracts=check", "--runtime", runtime, "-o", str(ens_only_bin), str(ens_only_src)])
+        assert r_eo_build.returncode == 0, f"B1 ens_only build failed:\n{r_eo_build.stdout}\n{r_eo_build.stderr}"
+        r_eo_run = run([str(ens_only_bin)])
+        assert r_eo_run.returncode != 0 and "Contract error: ensures violated" in (r_eo_run.stdout + r_eo_run.stderr), (
+            f"B1 ens_only expected contract failure on intermediate n==5, got rc={r_eo_run.returncode}:\n{r_eo_run.stdout}\n{r_eo_run.stderr}"
+        )
+
+        old_glob_src = tmp / "b1_tailrec_old_global.gsa"
+        old_glob_src.write_text(
+            "use std.str.{intToStr}\n"
+            "def counter: Cell Int = cellNew(0)\n"
+            "def tick(n: Int): Int\n"
+            "    ensures _ -> old(cellGet(counter)) != 1\n"
+            "= if (n == 0) 0 else {\n"
+            "    cellSet(counter, cellGet(counter) + 1);\n"
+            "    tick(n - 1)\n"
+            "}\n"
+            "def main(): Void = printLn(intToStr(tick(5)))\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        old_glob_bin = tmp / ("b1_old_glob.exe" if sys.platform == "win32" else "b1_old_glob")
+        r_og_build = run([geisha, "--dev", "--contracts=check", "--runtime", runtime, "-o", str(old_glob_bin), str(old_glob_src)])
+        assert r_og_build.returncode == 0, f"B1 old_global build failed:\n{r_og_build.stdout}\n{r_og_build.stderr}"
+        r_og_run = run([str(old_glob_bin)])
+        assert r_og_run.returncode != 0 and "Contract error: ensures violated" in (r_og_run.stdout + r_og_run.stderr), (
+            f"B1 old_global expected contract failure on intermediate frame, got rc={r_og_run.returncode}:\n{r_og_run.stdout}\n{r_og_run.stderr}"
+        )
+        print("PASS [b1_tailrec_contract_loop]: 200k contracted tailrec + 120k std.list (512KiB stack) under --dev and --contracts=check, plus ensures failure")
 
 
 if __name__ == "__main__":

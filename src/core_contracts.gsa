@@ -3732,6 +3732,44 @@ def rewriteTailSelfCalls(
     }
 }
 
+def termListHasOldCall(ts: List TaggedTerm): Bool = match ts {
+    Nil -> false,
+    Cons(h, r) -> if (termHasOldCall(h)) true else termListHasOldCall(r),
+}
+
+def termHasOldCall(tm: TaggedTerm): Bool = match tm.tnode {
+    TmTuple(es) -> termListHasOldCall(es),
+    TmBlock(es) -> termListHasOldCall(es),
+    TmMakeData(_, _, fs, _, _) -> termListHasOldCall(fs),
+    TmApplyDir(vd, args) -> vd.vname == "$gs$old" || termListHasOldCall(args),
+    TmApplyCls(c, args) -> termHasOldCall(c) || termListHasOldCall(args),
+    TmMakeCls(_, _, b) -> termHasOldCall(b),
+    TmBin(_, l, r) -> termHasOldCall(l) || termHasOldCall(r),
+    TmUn(_, e) -> termHasOldCall(e),
+    TmGetTag(e) -> termHasOldCall(e),
+    TmLet(_, v, b) -> termHasOldCall(v) || termHasOldCall(b),
+    TmIf(c, t, e) -> termHasOldCall(c) || termHasOldCall(t) || termHasOldCall(e),
+    TmWhile(c, b) -> termHasOldCall(c) || termHasOldCall(b),
+    TmMatch(s, arms) ->
+        if (termHasOldCall(s)) true
+        else {
+            let hit = cellNew(false);
+            let cur = cellNew(arms);
+            while (!cellGet(hit) && match cellGet(cur) { Nil -> false, _ -> true }) {
+                match cellGet(cur) {
+                    Cons(a, r) -> {
+                        let gHit = match a.caGuard { Some(g) -> termHasOldCall(g), None -> false };
+                        if (gHit || termHasOldCall(a.caBody)) cellSet(hit, true) else ();
+                        cellSet(cur, r)
+                    },
+                    Nil -> (),
+                }
+            };
+            cellGet(hit)
+        },
+    _ -> false,
+}
+
 def tryLowerTailRecFn(
     ctx: KCtx,
     fd: FunDef,
@@ -3746,7 +3784,7 @@ def tryLowerTailRecFn(
                 (Nil, Nil, None) -> false,
                 _ -> true,
             };
-            let ensDependsOnParam = if (!keepContractsInLoop) false else match ensResOpt {
+            let ensNeedsPerFrame = if (!keepContractsInLoop) false else match ensResOpt {
                 None -> false,
                 Some((resVd, ensAfter)) -> {
                     let pNamesRev: Cell (List String) = cellNew(Nil);
@@ -3761,10 +3799,11 @@ def tryLowerTailRecFn(
                         }
                     };
                     termMentionsAnyBound(ensAfter, cellGet(pNamesRev), [resVd.vname])
+                        || termHasOldCall(ensAfter)
                 },
             };
             if (onlyWhenContracted && !hasContracts) None
-            else if (ensDependsOnParam) None
+            else if (ensNeedsPerFrame) None
             else if (!hasSelfTailCall(fd.fnName, listLen(fd.fnParams), coreValBody)) None
             else match classifyTailRecRetKind(fd.fnSpan, retTy, ctx.kAdtReg) {
                 None -> None,
@@ -3930,14 +3969,15 @@ def tryLowerTailRecFn(
 pub def lowerTailRecInProgramFns(
     ctx: KCtx,
     fns: StrMap FunDef,
-    fnNames: List String
+    fnNames: List String,
+    keepContractsInLoop: Bool
 ): Void = {
     let cf = cellNew(fnNames);
     while (match cellGet(cf) { Nil -> false, _ -> true }) {
         match cellGet(cf) {
             Cons(nm, r) -> {
                 match strMapGet(fns, nm) {
-                    Some(fd) -> match tryLowerTailRecFn(ctx, fd, false, false) {
+                    Some(fd) -> match tryLowerTailRecFn(ctx, fd, false, keepContractsInLoop) {
                         Some(trFd) -> strMapInsert(fns, nm, trFd),
                         None -> (),
                     },
