@@ -1,27 +1,28 @@
 import CoreGeisha.ContainerExecution
+import CoreGeisha.Checker
 
 namespace CoreGeisha
 
 inductive RegionCertificate where
-  | scope (fn binding family : Ident)
-  | callee (fn family : Ident)
+  | scope (fn binding family : Ident) (layout : RegionLayout)
+  | callee (fn family : Ident) (layout : RegionLayout)
   deriving Repr
 
-def scalarField : Ty → Bool
-  | .void | .int | .int64 | .float | .float32 | .char | .bool => true
-  | _ => false
+/-- A region's mode is the one recomputed by the LP64 layout checker. -/
+def certifiedRegionMode (adts : List AdtDef) (masks : List AdtGcMaskSpec)
+    (family : Ident) : Option RegionMode :=
+  (abiExpectedRegionLayout adts masks family).map (·.mode)
 
-def closedField (family : Ident) : Ty → Bool
-  | .adt name => name == family
-  | field => scalarField field
+theorem checkRegionLayout_certifiesMode {adts masks family layout}
+    (checked : checkRegionLayout adts masks family layout = true) :
+    certifiedRegionMode adts masks family = some layout.mode := by
+  simp [certifiedRegionMode, checkRegionLayout_exact checked]
 
-/-- Each payload is NoScan modulo edges confined to a single region. -/
+/-- Direct recursive fields are region edges. Every other field is
+    checked as ordinary and may refer to a GC heap object. -/
 def closedRegionFamily (adts : List AdtDef) (family : Ident) : Bool :=
   match adts.find? (·.name == family) with
-  | some defn =>
-    defn.variants.any (fun variant => variant.fields.contains (.adt family)) &&
-    defn.variants.all (fun variant =>
-      variant.fields.length ≤ 16 && variant.fields.all (closedField family))
+  | some defn => defn.variants.any (fun variant => variant.fields.contains (.adt family))
   | none => false
 
 inductive RegionValue where
@@ -670,13 +671,13 @@ theorem checkRegionBody_projects {adts fns scopes callees fn verified}
           rfl
         · contradiction
 
-def checkRegionPlans (adts : List AdtDef) (fns : List FunDef)
+def checkRegionPlans (adts : List AdtDef) (masks : List AdtGcMaskSpec) (fns : List FunDef)
     (certificates : List RegionCertificate) : Except String Unit := do
   let callees := certificates.filterMap fun
-    | .callee fn family => some (fn, family)
+    | .callee fn family _ => some (fn, family)
     | _ => none
   let scopes := certificates.filterMap fun
-    | .scope fn x family => some (fn, x, family)
+    | .scope fn x family _ => some (fn, x, family)
     | _ => none
   for fn in fns do
     if fn.name.startsWith "$gs$region$" && (callees.lookup fn.name).isNone then
@@ -686,12 +687,12 @@ def checkRegionPlans (adts : List AdtDef) (fns : List FunDef)
       || (scopes.map fun (fn, x, _) => (fn, x)).eraseDups.length != scopes.length then
     throw "duplicate region certificate"
   for certificate in certificates do
-    let (name, family) := match certificate with
-      | .scope fn _ adt | .callee fn adt => (fn, adt)
-    if (match certificate with | .callee _ _ => !name.startsWith "$gs$region$" | _ => false) then
+    let (name, family, layout) := match certificate with
+      | .scope fn _ adt layout | .callee fn adt layout => (fn, adt, layout)
+    if (match certificate with | .callee .. => !name.startsWith "$gs$region$" | _ => false) then
       throw s!"invalid Out-Region entry name '{name}'"
     if !fns.any (·.name == name) then throw s!"unknown region function '{name}'"
-    if !closedRegionFamily adts family then throw s!"ineligible NoScan region family '{family}'"
+    if !checkRegionLayout adts masks family layout then throw s!"invalid region layout for family '{family}'"
   for fn in fns do
     let locals := scopes.filterMap fun (name, x, family) =>
       if name == fn.name then some (x, family) else none

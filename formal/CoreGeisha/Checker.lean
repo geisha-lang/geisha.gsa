@@ -1341,6 +1341,15 @@ structure Program where
 def Program.scopeArrayContext (prog : Program) : ScopeArrayContext :=
   ⟨prog.adts, prog.gcMasks, prog.externs, prog.arrayLayouts⟩
 
+def checkRegionLayout (adts : List AdtDef) (masks : List AdtGcMaskSpec)
+    (family : Ident) (claim : RegionLayout) : Bool :=
+  decide (abiExpectedRegionLayout adts masks family = some claim)
+
+theorem checkRegionLayout_exact {adts masks family claim}
+    (checked : checkRegionLayout adts masks family claim = true) :
+    abiExpectedRegionLayout adts masks family = some claim :=
+  of_decide_eq_true checked
+
 /-- Check both lifetime and the native layout selected for array storage. -/
 def checkScopeCertificate (ctx : ScopeArrayContext) (kind : ScopeAllocKind)
     (strategy : ScopeAllocStrategy) (binding : Ident) (init body : Expr) : Bool :=

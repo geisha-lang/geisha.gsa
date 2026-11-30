@@ -190,6 +190,25 @@ _Static_assert(offsetof(gc_scoped_ptr_array, payload) -
                offsetof(gc_scoped_ptr_array, barrier_word) == Header_size,
                "scoped pointer arrays must expose the inline barrier word");
 
+enum { GS_REGION_WORDS = 2048, GS_REGION_POOL_LIMIT = 64,
+       GS_REGION_NODE_WORDS = 40, GS_REGION_MASK_SHIFT = 8 };
+
+struct gs_region_slab {
+    gs_region_slab *next;
+    size_t used;
+    uint64_t words[GS_REGION_WORDS];
+};
+
+struct gs_scanned_region_slab {
+    gs_scanned_region_slab *next;
+    size_t used;
+    size_t scanned_used;
+    uint64_t words[GS_REGION_WORDS];
+};
+
+_Static_assert(sizeof(gs_scanned_region_t) == 5 * sizeof(uint64_t),
+               "LLVM scanned-region frame layout");
+
 typedef struct gc_thread_t {
     /* Offset 0: thread-local 256 KB bump-pointer nursery (read directly by inline TLAB LLVM IR) */
     gc_nursery_t *nursery;
@@ -210,6 +229,8 @@ typedef struct gc_thread_t {
     /* Published by the same safepoint protocol as thread-local heap writes. */
     gc_scoped_ptr_array *scoped_ptr_arrays;
     size_t scoped_ptr_bytes;
+    gs_scanned_region_t *scanned_regions;
+    size_t scanned_region_slabs;
 
     struct gc_thread_t *next;
     struct gc_thread_t *prev;
@@ -2097,6 +2118,35 @@ static void mark_scoped_ptr_arrays(gc_scoped_ptr_array *array, bool is_major)
     }
 }
 
+static void mark_scanned_regions(gs_scanned_region_t *region, bool is_major)
+{
+    for (; region != NULL; region = region->next) {
+        size_t sp = 0;
+        for (gs_scanned_region_slab *slab = region->head; slab != NULL; slab = slab->next) {
+            size_t cursor = is_major ? 0 : slab->scanned_used;
+            while (cursor < slab->used) {
+                uint64_t header = slab->words[cursor++];
+                size_t words = header & UINT64_C(255);
+                uint64_t mask = header >> GS_REGION_MASK_SHIFT;
+                while (mask != 0) {
+                    unsigned word = (unsigned)__builtin_ctzll(mask);
+                    uintptr_t pointer = (uintptr_t)slab->words[cursor + word];
+                    if (pointer != 0) try_mark_ptr_push(pointer, &sp);
+                    mask &= mask - 1;
+                }
+                cursor += words;
+            }
+            slab->scanned_used = slab->used;
+            /* Once a slab ceases to be the head, mutators never append to it. */
+            if (!is_major && slab == region->minor_boundary) break;
+        }
+        region->minor_boundary = region->head;
+        drain_mark_stack(&sp);
+    }
+}
+
+static void gs_scanned_region_trim(size_t keep);
+
 static size_t gc_budget_add(size_t a, size_t b)
 {
     return a > SIZE_MAX - b ? SIZE_MAX : a + b;
@@ -2118,6 +2168,8 @@ static void gc_collect_locked(gc_thread_t *collector, bool force_major)
     size_t scoped_live_bytes = 0;
     for (gc_thread_t *t = _threads_head; t != NULL; t = t->next) {
         scoped_live_bytes = gc_budget_add(scoped_live_bytes, t->scoped_ptr_bytes);
+        scoped_live_bytes = gc_budget_add(scoped_live_bytes,
+                                         t->scanned_region_slabs * sizeof(gs_scanned_region_slab));
     }
 
     /* Decide Minor vs Major GC */
@@ -2174,6 +2226,7 @@ static void gc_collect_locked(gc_thread_t *collector, bool force_major)
         /* Mark registered roots even for an idle host thread. Minor GC can
          * skip clean old arrays because their targets have sticky marks. */
         mark_scoped_ptr_arrays(t->scoped_ptr_arrays, is_major);
+        mark_scanned_regions(t->scanned_regions, is_major);
         if (__atomic_load_n(&t->state, __ATOMIC_ACQUIRE) == THR_IDLE) {
             continue;
         }
@@ -2452,6 +2505,7 @@ static void gc_collect_locked(gc_thread_t *collector, bool force_major)
     }
 
     if (is_major) {
+        gs_scanned_region_trim(GS_REGION_POOL_LIMIT);
         _major_collections++;
         _consecutive_minors = 0;
         _last_major_live_bytes = total_live_bytes;
@@ -2503,6 +2557,15 @@ void gc_collect_major(void)
     if (self != NULL) {
         memcpy(&self->safepoint_regs, &regs, sizeof(jmp_buf));
         self->safepoint_sp = sp_here;
+    }
+    /* An earlier collector releases the mutex while waiting for us to
+     * park. Join its safepoint instead of starting a second STW epoch. */
+    if (_stw_in_progress && self != NULL) {
+        __atomic_store_n(&self->state, THR_PARKED, __ATOMIC_SEQ_CST);
+        if (all_threads_parked_locked()) gs_cond_signal(&_stw_park_cv);
+    }
+    while (_stw_in_progress) {
+        gs_cond_wait(&_stw_resume_cv, &_gc_mu);
     }
     gc_collect_locked(self, true);
     gs_mutex_unlock(&_gc_mu);
@@ -2721,6 +2784,7 @@ void gc_trim(void)
     }
     gs_mutex_unlock(&_gc_mu);
     gs_region_trim();
+    gs_scanned_region_trim(0);
 }
 
 /* ============================================================================
@@ -2901,15 +2965,7 @@ void gs_scoped_ptr_free(void *memory)
     free(array);
 }
 
-/* Compiler-owned regions never hold a pointer that requires GC tracing.
- * Recycle up to one MiB of payload across released regions. */
-enum { GS_REGION_WORDS = 2048, GS_REGION_POOL_LIMIT = 64 };
-struct gs_region_slab {
-    gs_region_slab *next;
-    size_t used;
-    uint64_t words[GS_REGION_WORDS];
-};
-
+/* Keep the NoScan pool and its allocation path independent of GC roots. */
 static gs_mutex_t region_pool_mu = GS_MUTEX_INIT;
 static gs_region_slab *region_pool;
 static size_t region_pool_count;
@@ -2979,6 +3035,92 @@ void gs_region_release(gs_region_t *region)
     region->head = NULL;
     region->tail = NULL;
     gs_region_free_slabs(excess);
+}
+
+static gs_mutex_t scanned_region_pool_mu = GS_MUTEX_INIT;
+static gs_scanned_region_slab *scanned_region_pool;
+static size_t scanned_region_pool_count;
+
+void gs_region_scanned_enter(gs_scanned_region_t *region)
+{
+    gc_thread_t *self = _tls_thread;
+    if (!self) abort();
+    *region = (gs_scanned_region_t){ .next = self->scanned_regions };
+    self->scanned_regions = region;
+}
+
+static gs_scanned_region_slab *gs_region_scanned_grow(gs_scanned_region_t *region)
+{
+    gs_mutex_lock(&scanned_region_pool_mu);
+    gs_scanned_region_slab *slab = scanned_region_pool;
+    if (slab) {
+        scanned_region_pool = slab->next;
+        --scanned_region_pool_count;
+    }
+    gs_mutex_unlock(&scanned_region_pool_mu);
+    if (!slab) {
+        slab = malloc(sizeof(*slab));
+        if (!slab) abort();
+    }
+    slab->used = 0;
+    slab->scanned_used = 0;
+    slab->next = region->head;
+    if (!slab->next) region->tail = slab;
+    region->head = slab;
+    ++region->slab_count;
+    ++_tls_thread->scanned_region_slabs;
+    return slab;
+}
+
+/* The compiler evaluates all fields before this call and emits only stores
+ * before the next safepoint. Allocation itself never parks the thread. */
+void *gs_region_scanned_alloc(gs_scanned_region_t *region, uint64_t header)
+{
+    size_t words = header & UINT64_C(255);
+    if (words == 0 || words > GS_REGION_NODE_WORDS ||
+        ((header >> GS_REGION_MASK_SHIFT) >> words) != 0) abort();
+    gs_scanned_region_slab *slab = region->head;
+    if (!slab || words + 1 > GS_REGION_WORDS - slab->used) slab = gs_region_scanned_grow(region);
+    uint64_t *node = &slab->words[slab->used];
+    *node = header;
+    slab->used += words + 1;
+    return node + 1;
+}
+
+void gs_region_scanned_release(gs_scanned_region_t *region)
+{
+    gc_thread_t *self = _tls_thread;
+    if (self->scanned_regions != region) abort();
+    self->scanned_regions = region->next;
+    if (!region->head) return;
+
+    self->scanned_region_slabs -= region->slab_count;
+    /* Splice the entire chain in O(1). Major GC and gc_trim return surplus
+     * slabs to malloc outside the lexical exit path. */
+    gs_mutex_lock(&scanned_region_pool_mu);
+    region->tail->next = scanned_region_pool;
+    scanned_region_pool = region->head;
+    scanned_region_pool_count += region->slab_count;
+    gs_mutex_unlock(&scanned_region_pool_mu);
+}
+
+static void gs_scanned_region_trim(size_t keep)
+{
+    gs_mutex_lock(&scanned_region_pool_mu);
+    gs_scanned_region_slab *excess = NULL;
+    if (scanned_region_pool_count > keep) {
+        gs_scanned_region_slab **last = &scanned_region_pool;
+        for (size_t i = 0; i < keep; ++i) last = &(*last)->next;
+        excess = *last;
+        *last = NULL;
+        scanned_region_pool_count = keep;
+    }
+    gs_mutex_unlock(&scanned_region_pool_mu);
+    while (excess) {
+        gs_scanned_region_slab *next = excess->next;
+        free(excess);
+        excess = next;
+    }
 }
 
 static void gs_region_trim(void)

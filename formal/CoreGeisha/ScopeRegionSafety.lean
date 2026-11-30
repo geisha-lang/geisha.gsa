@@ -31,15 +31,24 @@ def LiveRegionHandles (state : RegionLive σ) (handles : RegionHandles) : Prop :
   ∀ family handle, handles.lookup family = some handle →
     ∃ frame, state.frames handle = some frame ∧ frame.family = family ∧ frame.active = true
 
-structure TypedRegionNode (adts : List AdtDef) (family : Ident) (handle : Nat) (node : RegionNode) : Prop where
+structure TypedRegionNode (adts : List AdtDef) (masks : List AdtGcMaskSpec)
+    (family : Ident) (handle : Nat) (mode : RegionMode) (node : RegionNode) : Prop where
   familyEq : node.family = family
-  noScan : closedRegionOperands family handle node.fields
+  modeCertified : certifiedRegionMode adts masks family = some mode
+  confined : closedRegionOperands mode family handle node.fields
   layout : ∃ fields, regionFields adts family node.tag = some fields ∧
-    RegionValuesFit adts [(family, handle)] (fields.map (typeProvenance family)) node.fields
+    RegionValuesFit adts [(family, handle)] (fields.map (typeProvenance family)) node.fields ∧
+    RegionPairs (regionFieldLayout mode) fields node.fields
 
-def RegionHeapWellFormed (adts : List AdtDef) (state : RegionLive σ) : Prop :=
+theorem TypedRegionNode.noHeapLocations {adts masks family handle node}
+    (typed : TypedRegionNode adts masks family handle .noscan node)
+    {value : Expr} (member : .ordinary value ∈ node.fields) : exprLocs value = [] :=
+  closedRegionOperands_noHeapLocations typed.confined member
+
+def RegionHeapWellFormed (adts : List AdtDef) (masks : List AdtGcMaskSpec) (state : RegionLive σ) : Prop :=
   ∀ handle frame, state.frames handle = some frame →
-    handle < state.nextHandle ∧ ∀ node ∈ frame.nodes, TypedRegionNode adts frame.family handle node
+    handle < state.nextHandle ∧
+      ∀ node ∈ frame.nodes, ∃ mode, TypedRegionNode adts masks frame.family handle mode node
 
 private theorem pairs_append {rel : α → β → Prop} {a b : List α} {x y : List β}
     (first : RegionPairs rel a x) (rest : RegionPairs rel b y) :
@@ -109,9 +118,9 @@ private theorem fit_outsideScope {adts handles family handle types result}
             simpa [RegionOperandFits, List.lookup, neq] using head
       exact .cons narrower (ih (fun member => confined (List.mem_cons_of_mem _ member)))
 
-theorem verifiedScopeResult_noClosedAddress {σ : Type} {adts handles family types values}
+theorem verifiedScopeResult_noClosedAddress {masks : List AdtGcMaskSpec} {σ : Type} {adts handles family types values}
     {state : RegionLive σ} {slot : Nat}
-    (wf : RegionHeapWellFormed adts state) (live : LiveRegionHandles state handles)
+    (wf : RegionHeapWellFormed adts masks state) (live : LiveRegionHandles state handles)
     (fit : RegionValuesFit adts ((family, state.nextHandle) :: handles) types values)
     (confined : .regional family ∉ types) : .address state.nextHandle slot ∉ values := by
   have narrowed : RegionValuesFit adts handles types values :=
@@ -130,72 +139,34 @@ theorem verifiedScopeResult_noClosedAddress {σ : Type} {adts handles family typ
         exact (Nat.lt_irrefl _) (wf _ _ found).1
     · exact ih rest
 
-private theorem field_closed {adts family tag types}
-    (closed : closedRegionFamily adts family = true) (layout : regionFields adts family tag = some types) :
-    ∀ ty ∈ types, ty = .adt family ∨ scalarField ty = true := by
-  unfold closedRegionFamily at closed
-  unfold regionFields at layout
-  split at closed
-  next defn found =>
-    simp only [found, Bind.bind, Option.bind, Pure.pure] at layout
-    cases chosen : defn.variants.find? (·.tag == tag) with
-    | none => simp [chosen] at layout
-    | some variant =>
-      simp [chosen] at layout
-      subst types
-      have members := List.mem_of_find?_eq_some chosen
-      have variants := (show _ ∧ _ by simpa only [Bool.and_eq_true] using closed).2
-      have approved := (List.all_eq_true.mp variants) variant members
-      have fields := (show _ ∧ _ by simpa only [Bool.and_eq_true] using approved).2
-      intro ty member
-      have allowed := (List.all_eq_true.mp fields) ty member
-      cases ty <;> simp [closedField, scalarField] at allowed ⊢ <;> exact allowed
-  · contradiction
-
-private theorem scalar_is_pointer_free {ty : Ty} {operand : RegionOperand}
-    (scalar : scalarField ty = true) (typed : scalarLayout ty operand) :
-    match operand with
-    | .ordinary (.lit (.str _)) => False
-    | .ordinary (.lit _) => True
-    | _ => False := by
-  have value := typed scalar
-  cases operand with
-  | address _ _ | nullary _ _ => exact value
-  | ordinary expr =>
-    obtain ⟨_, _, _, _, v, ht⟩ := value
-    cases v with
-    | lit l => cases ht with | lit hl => cases hl <;> simp_all [scalarField]
-    | syncRef _ _ => cases ht with | syncRef lookup => cases lookup <;> simp_all [scalarField]
-    | loc _ | taskRef _ | lam _ _ _ _ | tuple _ | makeData _ _ _ =>
-      cases ht <;> simp_all [scalarField]
-
-private theorem typedNode {adts family tag handle types fields}
-    (closed : closedRegionFamily adts family = true)
+private theorem typedNode {adts masks family tag handle types fields mode}
     (layout : regionFields adts family tag = some types)
-    (scalars : RegionPairs scalarLayout types fields)
+    (certified : certifiedRegionMode adts masks family = some mode)
+    (fieldsFit : RegionPairs (regionFieldLayout mode) types fields)
     (fit : RegionValuesFit adts [(family, handle)] (types.map (typeProvenance family)) fields) :
-    TypedRegionNode adts family handle ⟨family, tag, fields⟩ := by
-  refine ⟨rfl, ?_, ⟨types, layout, fit⟩⟩
-  have valid := field_closed closed layout
-  clear layout
-  induction scalars with
+    TypedRegionNode adts masks family handle mode ⟨family, tag, fields⟩ := by
+  refine ⟨rfl, certified, ?_, ⟨types, layout, fit, fieldsFit⟩⟩
+  clear layout certified
+  induction fieldsFit with
   | nil => simp [closedRegionOperands]
-  | @cons ty operand tys operands scalar _ ih =>
+  | @cons ty operand tys operands fieldFit _ ih =>
     cases fit with
     | cons head rest =>
-      have tail := ih rest (fun field member => valid field (List.mem_cons_of_mem _ member))
-      intro field atField
-      rcases List.mem_cons.mp atField with rfl | atTail
-      · rcases valid ty (by simp) with rfl | isScalar
-        · cases field <;> simp_all [typeProvenance, RegionOperandFits, List.lookup]
-        · have literal := scalar_is_pointer_free isScalar scalar
+      intro field member
+      rcases List.mem_cons.mp member with rfl | later
+      · cases provenance : typeProvenance family ty with
+        | ordinary =>
           cases field with
-          | nullary _ _ | address _ _ => exact literal.elim
-          | ordinary e =>
-            cases e <;> try contradiction
-            rename_i l
-            cases l <;> exact literal
-      · exact tail field atTail
+          | ordinary _ => exact fun noScan => noScanField_noHeapLocations (noScan ▸ fieldFit)
+          | nullary _ _ | address _ _ => simp [provenance, RegionOperandFits] at head
+        | regional name =>
+          cases ty <;> simp_all [typeProvenance]
+          split at provenance
+          next =>
+            cases provenance
+            cases field <;> simp_all [RegionOperandFits]
+          next => contradiction
+      · exact ih rest _ later
 
 private def frameIdentity (frame : RegionFrame) : Ident × Bool := (frame.family, frame.active)
 
@@ -243,8 +214,8 @@ private theorem regionExtends_scope {start finish : RegionLive σ} {heap : Bool}
     cases heap <;> simpa [regionRetire, ne, regionLeave, setRegionFrame, regionEnter] using old
 
 theorem executeRegion_extends {σ : Type} {host : RegionHost σ}
-    {callees adts heap handles env code start finish result history}
-    (run : ExecuteRegion host callees adts heap handles env code start finish result history) :
+    {callees adts masks heap handles env code start finish result history}
+    (run : ExecuteRegion host callees adts masks heap handles env code start finish result history) :
     RegionExtends start finish := by
   induction run with
   | atom => exact regionExtends_ordinary _ _ _ _
@@ -254,7 +225,7 @@ theorem executeRegion_extends {σ : Type} {host : RegionHost σ}
   | loopTrap _ _ first rest | out _ _ _ _ _ first rest
   | argsTrapRest _ _ first rest => exact regionExtends_trans first rest
   | scope _ body => exact regionExtends_scope body
-  | allocate _ _ _ _ _ assigned earlier =>
+  | allocate _ _ _ _ _ _ assigned earlier =>
     exact regionExtends_trans earlier (regionExtends_allocate assigned)
   | ordinary _ _ _ earlier => exact regionExtends_trans earlier (regionExtends_ordinary _ _ _ _)
   | nullary _ _ _ earlier | ordinaryConstructor _ _ _ earlier | tag _ _ earlier
@@ -262,8 +233,8 @@ theorem executeRegion_extends {σ : Type} {host : RegionHost σ}
   | loopMore _ _ _ test body rest =>
     exact regionExtends_trans (regionExtends_trans test body) rest
 
-private theorem live_preserved {adts : List AdtDef} {a b : RegionLive σ} {handles}
-    (wf : RegionHeapWellFormed adts a) (old : LiveRegionHandles a handles)
+private theorem live_preserved {masks : List AdtGcMaskSpec} {adts : List AdtDef} {a b : RegionLive σ} {handles}
+    (wf : RegionHeapWellFormed adts masks a) (old : LiveRegionHandles a handles)
     (ext : RegionExtends a b) : LiveRegionHandles b handles := by
   intro family handle found
   obtain ⟨frame, here, label, active⟩ := old family handle found
@@ -302,8 +273,8 @@ private theorem erase_host (state : RegionLive σ) (host : RegionHost σ) (env :
   rcases host state.ordinary (ordinaryEnv env) e with ⟨result, ordinary⟩
   cases result <;> rfl
 
-private theorem resident_wf {adts handles family} {state : RegionLive σ} {value : RegionOperand}
-    (wf : RegionHeapWellFormed adts state) (available : LiveRegionHandles state handles)
+private theorem resident_wf {masks : List AdtGcMaskSpec} {adts handles family} {state : RegionLive σ} {value : RegionOperand}
+    (wf : RegionHeapWellFormed adts masks state) (available : LiveRegionHandles state handles)
     (fit : RegionOperandFits adts handles (.regional family) value) :
     resident state value = resident (eraseRetired state) value ∧
       ∀ node, resident state value = some node → node.family = family ∧
@@ -324,7 +295,7 @@ private theorem resident_wf {adts handles family} {state : RegionLive σ} {value
     · intro node read
       have member : node ∈ frame.nodes :=
         List.mem_of_getElem? (by simpa [resident, regionRead, stored] using read)
-      obtain ⟨correct, _, types, layout, fields⟩ := (wf _ _ stored).2 node member
+      obtain ⟨_, correct, _, _, types, layout, fields, _⟩ := (wf _ _ stored).2 node member
       subst label
       have widened : RegionValuesFit adts handles (types.map (typeProvenance frame.family)) node.fields :=
         pairs_map fields (fun _ _ => operand_weaken (fun key id found => by
@@ -336,8 +307,8 @@ private theorem resident_wf {adts handles family} {state : RegionLive σ} {value
             simp [List.lookup, neq] at found))
       exact ⟨correct, types, layout, widened⟩
 
-private theorem resident_erases {adts handles kind} {state : RegionLive σ} {value : RegionOperand}
-    (wf : RegionHeapWellFormed adts state) (available : LiveRegionHandles state handles)
+private theorem resident_erases {masks : List AdtGcMaskSpec} {adts handles kind} {state : RegionLive σ} {value : RegionOperand}
+    (wf : RegionHeapWellFormed adts masks state) (available : LiveRegionHandles state handles)
     (fit : RegionOperandFits adts handles kind value) :
     resident (eraseRetired state) value = resident state value := by
   cases kind with
@@ -348,8 +319,8 @@ private theorem resident_erases {adts handles kind} {state : RegionLive σ} {val
 
 /-- A checked regional operand resolves through a live handle; filtering
     retained heap frames cannot change that lookup. -/
-theorem checkedRegionRead_ignoresRetired {adts handles family} {state : RegionLive σ}
-    {handle slot : Nat} (wf : RegionHeapWellFormed adts state)
+theorem checkedRegionRead_ignoresRetired {masks : List AdtGcMaskSpec} {adts handles family} {state : RegionLive σ}
+    {handle slot : Nat} (wf : RegionHeapWellFormed adts masks state)
     (available : LiveRegionHandles state handles)
     (fit : RegionOperandFits adts handles (.regional family) (.address handle slot)) :
     regionRead (eraseRetired state) handle slot = regionRead state handle slot :=
@@ -372,9 +343,9 @@ private theorem ordinaryMatch (state : RegionLive σ) (pat : Pat) (expr : Expr) 
   cases pat <;> simp only [matchRegion] <;> try rfl
 
 mutual
-private theorem match_refines {adts : List AdtDef} {input : RegionInput} (adtsEq : input.adts = adts)
+private theorem match_refines {masks : List AdtGcMaskSpec} {adts : List AdtDef} {input : RegionInput} (adtsEq : input.adts = adts)
     (state : RegionLive σ) (handles : RegionHandles) (pat : Pat) (type : RegionValue) (value : RegionOperand)
-    (wf : RegionHeapWellFormed adts state) (live : LiveRegionHandles state handles)
+    (wf : RegionHeapWellFormed adts masks state) (live : LiveRegionHandles state handles)
     (fit : RegionOperandFits adts handles type value) :
     matchRegion state pat value = matchRegion (eraseRetired state) pat value ∧
       ∀ types env, regionPattern input type pat = some types →
@@ -444,10 +415,10 @@ private theorem match_refines {adts : List AdtDef} {input : RegionInput} (adtsEq
             simp [matchRegion, observed, represented, show ¬ (node.family = name ∧ node.tag = tag) by simpa using tagMatch]
 termination_by sizeOf pat
 
-private theorem fields_refine {adts : List AdtDef} {input : RegionInput} (adtsEq : input.adts = adts)
+private theorem fields_refine {masks : List AdtGcMaskSpec} {adts : List AdtDef} {input : RegionInput} (adtsEq : input.adts = adts)
     (state : RegionLive σ) (handles : RegionHandles) (pats : List Pat)
     (types : List RegionValue) (values : List RegionOperand)
-    (wf : RegionHeapWellFormed adts state) (live : LiveRegionHandles state handles)
+    (wf : RegionHeapWellFormed adts masks state) (live : LiveRegionHandles state handles)
     (fit : RegionValuesFit adts handles types values) :
     matchRegionFields state pats values = matchRegionFields (eraseRetired state) pats values ∧
       ∀ typed env, regionPatternList input types pats = some typed →
@@ -486,10 +457,10 @@ private theorem fields_refine {adts : List AdtDef} {input : RegionInput} (adtsEq
 termination_by sizeOf pats
 end
 
-private theorem arms_refine {input : RegionInput} {state : RegionLive σ}
+private theorem arms_refine {masks : List AdtGcMaskSpec} {input : RegionInput} {state : RegionLive σ}
     {handles env type values result arms binding body}
     (typed : RegionalArmTyping input (handles.map Prod.fst) env type arms result)
-    (wf : RegionHeapWellFormed input.adts state) (live : LiveRegionHandles state handles)
+    (wf : RegionHeapWellFormed input.adts masks state) (live : LiveRegionHandles state handles)
     (fit : RegionOperandFits input.adts handles type values)
     (chosen : chooseRegionArm state values arms = some (binding, body)) :
     chooseRegionArm (eraseRetired state) values arms = some (binding, body) ∧
@@ -515,14 +486,14 @@ private theorem arms_refine {input : RegionInput} {state : RegionLive σ}
 termination_by arms.length
 
 
-private theorem wf_host {adts : List AdtDef} {state : RegionLive σ}
-    (wf : RegionHeapWellFormed adts state) (host : RegionHost σ) (env : RegionEnv) (e : Expr) :
-    RegionHeapWellFormed adts (finishHost host env state e).2 := by
+private theorem wf_host {masks : List AdtGcMaskSpec} {adts : List AdtDef} {state : RegionLive σ}
+    (wf : RegionHeapWellFormed adts masks state) (host : RegionHost σ) (env : RegionEnv) (e : Expr) :
+    RegionHeapWellFormed adts masks (finishHost host env state e).2 := by
   unfold finishHost
   split <;> exact wf
 
-private theorem enter_wf {adts} {state : RegionLive σ} (wf : RegionHeapWellFormed adts state) (family : Ident) :
-    RegionHeapWellFormed adts (regionEnter state family) := by
+private theorem enter_wf {masks : List AdtGcMaskSpec} {adts} {state : RegionLive σ} (wf : RegionHeapWellFormed adts masks state) (family : Ident) :
+    RegionHeapWellFormed adts masks (regionEnter state family) := by
   intro id frame found
   by_cases eq : id = state.nextHandle
   · subst id
@@ -532,8 +503,8 @@ private theorem enter_wf {adts} {state : RegionLive σ} (wf : RegionHeapWellForm
   · have old : state.frames id = some frame := by simpa [regionEnter, setRegionFrame, eq] using found
     exact ⟨Nat.lt_succ_of_lt (wf _ _ old).1, (wf _ _ old).2⟩
 
-private theorem enter_handles {adts : List AdtDef} {state : RegionLive σ} {handles}
-    (wf : RegionHeapWellFormed adts state) (live : LiveRegionHandles state handles) (family : Ident) :
+private theorem enter_handles {masks : List AdtGcMaskSpec} {adts : List AdtDef} {state : RegionLive σ} {handles}
+    (wf : RegionHeapWellFormed adts masks state) (live : LiveRegionHandles state handles) (family : Ident) :
     LiveRegionHandles (regionEnter state family) ((family, state.nextHandle) :: handles) := by
   intro key id found
   by_cases same : key = family
@@ -547,9 +518,9 @@ private theorem enter_handles {adts : List AdtDef} {state : RegionLive σ} {hand
     have fresh := Nat.ne_of_lt (wf _ _ member).1
     exact ⟨old, by simp [regionEnter, setRegionFrame, fresh, member], name, active⟩
 
-private theorem retire_wf {adts : List AdtDef} {state : RegionLive σ}
-    (wf : RegionHeapWellFormed adts state) (handle : Nat) :
-    RegionHeapWellFormed adts (regionRetire state true handle) := by
+private theorem retire_wf {masks : List AdtGcMaskSpec} {adts : List AdtDef} {state : RegionLive σ}
+    (wf : RegionHeapWellFormed adts masks state) (handle : Nat) :
+    RegionHeapWellFormed adts masks (regionRetire state true handle) := by
   intro id frame found
   by_cases eq : id = handle
   · subst id
@@ -562,13 +533,13 @@ private theorem retire_wf {adts : List AdtDef} {state : RegionLive σ}
   · apply wf id frame
     simpa [regionRetire, setRegionFrame, eq] using found
 
-private theorem allocation_correct {adts : List AdtDef} {state finish : RegionLive σ} {handle : Nat}
+private theorem allocation_correct {masks : List AdtGcMaskSpec} {adts : List AdtDef} {state finish : RegionLive σ} {handle : Nat}
     {node : RegionNode} {ref : RegionOperand} {family : Ident} {frame : RegionFrame}
-    (wf : RegionHeapWellFormed adts state) (stored : state.frames handle = some frame)
+    (wf : RegionHeapWellFormed adts masks state) (stored : state.frames handle = some frame)
     (active : frame.active = true) (label : frame.family = family)
-    (allowed : TypedRegionNode adts family handle node)
+    {mode : RegionMode} (allowed : TypedRegionNode adts masks family handle mode node)
     (alloc : regionAllocate state handle node = some (ref, finish)) :
-    RegionHeapWellFormed adts finish ∧ regionAllocate (eraseRetired state) handle node =
+    RegionHeapWellFormed adts masks finish ∧ regionAllocate (eraseRetired state) handle node =
       some (ref, eraseRetired finish) ∧ ref = .address handle frame.nodes.length := by
   simp [regionAllocate, stored] at alloc
   obtain ⟨rfl, rfl⟩ := alloc
@@ -584,7 +555,7 @@ private theorem allocation_correct {adts : List AdtDef} {state finish : RegionLi
       · exact (wf _ _ stored).2 _ old
       · simp at added
         subst v
-        simpa only [label] using allowed
+        exact ⟨mode, by simpa only [label] using allowed⟩
     · exact wf _ _ (by simpa [setRegionFrame, eq] using found)
   · simp [regionAllocate, eraseRetired, Option.filter, active, stored, setRegionFrame]
     congr
@@ -694,17 +665,17 @@ private theorem checkedEntryTyping {input : RegionInput} {name family params bod
 /-- Replaying a heap execution after erasing retired frames is justified
     by the provenance derivation. The proof also checks every allocation's
     payload and maintains that the resulting values fit the live handles. -/
-theorem typedRegionExecution_simulates {σ : Type} {host : RegionHost σ} {adts fns callees}
+theorem typedRegionExecution_simulates {masks : List AdtGcMaskSpec} {σ : Type} {host : RegionHost σ} {adts fns callees}
     {handles env code start finish result history}
-    (run : ExecuteRegion host (checkedRegionEntries adts fns callees) adts true
+    (run : ExecuteRegion host (checkedRegionEntries adts fns callees) adts masks true
       handles env code start finish result history)
     {input : RegionInput} {kinds : RegionBindings} {types : List RegionValue}
     (typed : RegionalTyping input (handles.map Prod.fst) kinds code types)
     (usesAdts : input.adts = adts) (usesFns : input.functions = fns) (usesCallees : input.callees = callees)
     (envFit : RegionEnvironmentFits adts handles kinds env)
-    (wf : RegionHeapWellFormed adts start) (live : LiveRegionHandles start handles) :
-    RegionHeapWellFormed adts finish ∧ RegionResultFits adts handles types result ∧
-      ExecuteRegion host (checkedRegionEntries adts fns callees) adts false
+    (wf : RegionHeapWellFormed adts masks start) (live : LiveRegionHandles start handles) :
+    RegionHeapWellFormed adts masks finish ∧ RegionResultFits adts handles types result ∧
+      ExecuteRegion host (checkedRegionEntries adts fns callees) adts masks false
         handles env code (eraseRetired start) (eraseRetired finish) result [] := by
   induction run generalizing input kinds types with
   | @atom handles env e state =>
@@ -757,21 +728,21 @@ theorem typedRegionExecution_simulates {σ : Type} {host : RegionHost σ} {adts 
       have sameNext : (eraseRetired start).nextHandle = start.nextHandle := rfl
       rw [sameNext, ← erase_enter]
       exact frameRun
-  | allocate checkedArgs handle nonempty layout scalars allocated ih =>
+  | allocate checkedArgs handle nonempty layout certified shape allocated ih =>
     cases typed with
     | ordinaryCtor absent _ _ =>
       exact False.elim (absent (lookup_member handle))
-    | regionalCtor _ closed typedLayout args =>
+    | regionalCtor _ _ typedLayout args =>
       obtain ⟨w1, fields, lowerArgs⟩ := ih args usesAdts usesFns usesCallees envFit wf live
       rw [usesAdts] at typedLayout
       have both := Option.some.inj (typedLayout.symm.trans layout)
       cases both
       have narrow := narrowedToFamily handle fields
-      have allowed := typedNode (usesAdts ▸ closed) layout scalars narrow
+      have allowed := typedNode layout certified shape narrow
       obtain ⟨frame, stored, label, active⟩ := live_preserved wf live
         (executeRegion_extends checkedArgs) _ _ handle
       obtain ⟨w2, placed, rfl⟩ := allocation_correct w1 stored active label allowed allocated
-      exact ⟨w2, .cons handle .nil, .allocate lowerArgs handle nonempty layout scalars placed⟩
+      exact ⟨w2, .cons handle .nil, .allocate lowerArgs handle nonempty layout certified shape placed⟩
   | nullary _ handle layout ih =>
     cases typed with
     | ordinaryCtor absent _ _ => exact False.elim (absent (lookup_member handle))
@@ -822,7 +793,7 @@ theorem typedRegionExecution_simulates {σ : Type} {host : RegionHost σ} {adts 
       cases value with
       | cons fit _ =>
         have living := live_preserved wf live (executeRegion_extends read)
-        have wf' : RegionHeapWellFormed input.adts _ := usesAdts.symm ▸ w1
+        have wf' : RegionHeapWellFormed input.adts masks _ := usesAdts.symm ▸ w1
         have fit' : RegionOperandFits input.adts _ _ _ := usesAdts.symm ▸ fit
         obtain ⟨selected, _, bound, checkedBody⟩ := arms_refine arms wf' living fit' chosen
         have bindings : RegionEnvironmentFits adts _ _ _ := usesAdts ▸ bound
@@ -908,18 +879,18 @@ theorem typedRegionExecution_simulates {σ : Type} {host : RegionHost σ} {adts 
 /-- Certificate acceptance supplies the provenance derivation for this Core
     projection. The comparison retains the ordinary store and return value,
     erasing only the inactive frames from the reference execution. -/
-theorem checkedRegionExecution_simulates {σ : Type} {host : RegionHost σ}
+theorem checkedRegionExecution_simulates {masks : List AdtGcMaskSpec} {σ : Type} {host : RegionHost σ}
     {adts fns scopes callees fn handles env code start finish result history}
     (accepted : checkRegionFunction adts fns scopes callees fn = true)
     (projected : projectRegionBody scopes callees fn = some code)
-    (heapRun : ExecuteRegion host (checkedRegionEntries adts fns callees) adts true
+    (heapRun : ExecuteRegion host (checkedRegionEntries adts fns callees) adts masks true
       handles env code start finish result history)
     (handleFamilies : handles.map Prod.fst = (callees.lookup fn.name).toList)
     (fit : RegionEnvironmentFits adts handles
       (functionRegionBindings (functionRegionInput adts fns scopes callees fn) fn) env)
-    (wf : RegionHeapWellFormed adts start) (live : LiveRegionHandles start handles) :
-    RegionHeapWellFormed adts finish ∧
-    ExecutesCheckedRegionFunction host adts fns scopes callees fn false
+    (wf : RegionHeapWellFormed adts masks start) (live : LiveRegionHandles start handles) :
+    RegionHeapWellFormed adts masks finish ∧
+    ExecutesCheckedRegionFunction host adts masks fns scopes callees fn false
       handles env (eraseRetired start) (eraseRetired finish) result [] := by
   cases inferred : checkRegionBody adts fns scopes callees fn with
   | none => simp [checkRegionFunction, inferred] at accepted

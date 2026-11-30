@@ -329,7 +329,7 @@ fi
 echo "PASS [tsan_conc_gc_stress]: $OUT_T1"
 
 # Mark generated functions explicitly so Clang instruments the incoming IR.
-for program in scope_alloc pointer_array_scope warm33 owned_container container_cert_edges guarded_container scope_region; do
+for program in scope_alloc pointer_array_scope warm33 owned_container container_cert_edges guarded_container scope_region scanned_region; do
     case "$program" in
         scope_alloc) expected=SCOPE_ALLOC_OK ;;
         pointer_array_scope) expected=POINTER_ARRAY_SCOPE_OK ;;
@@ -338,6 +338,7 @@ for program in scope_alloc pointer_array_scope warm33 owned_container container_
         container_cert_edges) expected=CONTAINER_CERT_EDGES_OK ;;
         guarded_container) expected=GUARD_OK ;;
         scope_region) expected=SCOPE_REGION_OK ;;
+        scanned_region) expected=SCANNED_REGION_OK ;;
     esac
     "$GEISHA_BIN" -e -o "$TMP_DIR/$program.ll" "tests/$program.gsa"
     for sanitizer in asan tsan; do
@@ -366,12 +367,18 @@ done
 
 for sanitizer in asan tsan; do
     if [ "$sanitizer" = asan ]; then flags="$ASAN_FLAGS"; else flags="$TSAN_FLAGS"; fi
-    "$CC" $RT_CFLAGS $flags -pthread tests/scoped_pointer_registry.c \
-        "$TMP_DIR/libgeisha_rt_$sanitizer.a" $HOST_CC_LIBS -o "$TMP_DIR/registry_$sanitizer"
-    OUT_REGISTRY="$(ASAN_OPTIONS="$ASAN_ENV" UBSAN_OPTIONS="$UBSAN_ENV" TSAN_OPTIONS="$TSAN_ENV" \
-        GEISHA_GC_HEAP_WORDS=4096 "$TMP_DIR/registry_$sanitizer")"
-    test "$OUT_REGISTRY" = SCOPED_POINTER_REGISTRY_OK
-    echo "PASS [${sanitizer}_scoped_pointer_registry]: $OUT_REGISTRY"
+    for program in scoped_pointer_registry scanned_region_registry; do
+        case "$program" in
+            scoped_pointer_registry) expected=SCOPED_POINTER_REGISTRY_OK ;;
+            scanned_region_registry) expected=SCANNED_REGION_REGISTRY_OK ;;
+        esac
+        "$CC" $RT_CFLAGS $flags -pthread "tests/$program.c" \
+            "$TMP_DIR/libgeisha_rt_$sanitizer.a" $HOST_CC_LIBS -o "$TMP_DIR/${program}_$sanitizer"
+        OUT_REGISTRY="$(ASAN_OPTIONS="$ASAN_ENV" UBSAN_OPTIONS="$UBSAN_ENV" TSAN_OPTIONS="$TSAN_ENV" \
+            GEISHA_GC_HEAP_WORDS=4096 GEISHA_THREADS=4 "$TMP_DIR/${program}_$sanitizer")"
+        test "$OUT_REGISTRY" = "$expected"
+        echo "PASS [${sanitizer}_$program]: $OUT_REGISTRY"
+    done
 done
 
 echo "All ASan + UBSan + TSan runtime & LLVM IR stress checks passed with zero diagnostics!"

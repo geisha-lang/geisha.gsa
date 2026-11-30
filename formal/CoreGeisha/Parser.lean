@@ -465,11 +465,24 @@ private def parseContainerSpec : SExpr → Except String ContainerSpec
       ← slots.mapM expectStr, ← buffers.mapM expectStr, ← moves.mapM expectStr⟩
   | _ => .error "invalid container plan"
 
+private def parseRegionNode : SExpr → Except String RegionNodeLayout
+  | .list [.atom "node", tag, words, outbound] => do
+    return ⟨← expectNat tag, ← expectNat words, ← expectNat outbound⟩
+  | _ => .error "invalid region node layout"
+
+private def parseRegionLayout (mode : SExpr) (nodes : List SExpr) : Except String RegionLayout := do
+  let mode ← match mode with
+    | .atom "noscan" => pure RegionMode.noscan
+    | .atom "scanned" => pure RegionMode.scanned
+    | _ => throw "invalid region allocation mode"
+  return ⟨mode, ← nodes.mapM parseRegionNode⟩
+
 private def parseRegionCertificate : SExpr → Except String RegionCertificate
-  | .list [.atom "scope", fn, binding, family] => do
+  | .list (.atom "scope" :: fn :: binding :: family :: mode :: nodes) => do
     return .scope (← expectStr fn) (← expectStr binding) (← expectStr family)
-  | .list [.atom "callee", fn, family] => do
-    return .callee (← expectStr fn) (← expectStr family)
+      (← parseRegionLayout mode nodes)
+  | .list (.atom "callee" :: fn :: family :: mode :: nodes) => do
+    return .callee (← expectStr fn) (← expectStr family) (← parseRegionLayout mode nodes)
   | _ => .error "invalid scope-region certificate"
 
 private def parseScopeArrayStorage : SExpr → Except String ScopeArrayStorage
@@ -521,8 +534,10 @@ private def parseProgramSections (sects : List SExpr) : Except String Program :=
   match adts, funs with
   | some a, some f =>
     checkContainerPlans a f containers
-    checkRegionPlans a f regions
     let ctx : ScopeArrayContext := ⟨a, gcMasks, externs, arrayLayouts⟩
+    if !regions.isEmpty && !hasGcMasks then
+      throw "regions require the GC ABI declarations"
+    checkRegionPlans a gcMasks f regions
     if !noDupIdents (arrayLayouts.map (·.allocator)) then
       throw "duplicate scoped array layout"
     if !arrayLayouts.isEmpty && !hasGcMasks then

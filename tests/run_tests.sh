@@ -8581,10 +8581,47 @@ assert_eq "region_scope_release" 1 "$(grep -q 'call void @gs_region_release' "$T
 "$GEISHA_BIN" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/scope_region$EXE_EXT" tests/scope_region.gsa
 assert_eq "scope_region_forced_major" "SCOPE_REGION_OK" \
     "$(GEISHA_GC_HEAP_WORDS=4096 "$TMP_DIR/scope_region$EXE_EXT")"
+SCANNED_IR="$(sed -n '/^define .*\$gs\$region\$.*\$scanned"/,/^}/p' "$TMP_DIR/scope_region.ll")"
+assert_eq "scanned_out_region_caller_handle" 1 \
+    "$(printf '%s\n' "$SCANNED_IR" | grep -c 'call ptr @gs_region_scanned_alloc(ptr %fvs, i64 515)')"
+"$GEISHA_BIN" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/scanned_region$EXE_EXT" tests/scanned_region.gsa
+assert_eq "scanned_region_concurrent_collections" "SCANNED_REGION_OK" \
+    "$(GEISHA_GC_HEAP_WORDS=4096 GEISHA_THREADS=4 "$TMP_DIR/scanned_region$EXE_EXT")"
 "$GEISHA_BIN" --target wasm32 -e -o "$TMP_DIR/wasm_region.ll" tests/scope_region.gsa
 if grep -q '@gs_region_' "$TMP_DIR/wasm_region.ll"; then
     echo "FAIL [wasm32_region_fallback]: wasm32 IR contains native region symbols" >&2
     exit 1
+fi
+
+# The FFI-free scanned region probe has the same result on all four backends.
+REGION_PORTABLE=tests/scanned_region_portable.gsa
+"$GEISHA_BIN" -e -o "$TMP_DIR/portable_region.ll" "$REGION_PORTABLE"
+if ! grep -q 'call ptr @gs_region_scanned_alloc' "$TMP_DIR/portable_region.ll"; then
+    echo "FAIL [portable_region_native]: expected a scanned region allocation" >&2
+    exit 1
+fi
+"$GEISHA_BIN" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/portable_region$EXE_EXT" "$REGION_PORTABLE"
+assert_eq "portable_region_native" 199 "$(GEISHA_GC_HEAP_WORDS=4096 "$TMP_DIR/portable_region$EXE_EXT")"
+"$GEISHA_BIN" --target wasm32 -e -o "$TMP_DIR/portable_region_w32.ll" "$REGION_PORTABLE"
+assert_eq "portable_region_w32_symbols" 0 "$(grep -c '@gs_region_' "$TMP_DIR/portable_region_w32.ll" || true)"
+if command -v node >/dev/null 2>&1; then
+    "$GEISHA_BIN" --target js -o "$TMP_DIR/portable_region_js.mjs" "$REGION_PORTABLE"
+    assert_eq "portable_region_js" 199 "$(node "$TMP_DIR/portable_region_js.mjs")"
+    "$GEISHA_BIN" --target wasm-gc -o "$TMP_DIR/portable_region_gc.wasm" "$REGION_PORTABLE"
+    assert_eq "portable_region_wasmgc" 199 "$(node "$TMP_DIR/portable_region_gc.mjs")"
+    if [ -f build/wasm_rt.o ]; then
+        "$GEISHA_BIN" --target wasm32 --runtime build/wasm_rt.o --export portableRegionScore \
+            -o "$TMP_DIR/portable_region_w32.wasm" "$REGION_PORTABLE"
+        REGION_W32="$(node -e '
+            const fs = require("node:fs");
+            WebAssembly.instantiate(fs.readFileSync(process.argv[1]), { env: { gs_log() {} } })
+                .then(({ instance }) => {
+                    instance.exports.__geisha_init();
+                    console.log(instance.exports.portableRegionScore(7));
+                });
+        ' "$TMP_DIR/portable_region_w32.wasm")"
+        assert_eq "portable_region_wasm32" 199 "$REGION_W32"
+    fi
 fi
 
 # Generic maps: collision chains, tombstones, alias APIs, and exact hash parity.

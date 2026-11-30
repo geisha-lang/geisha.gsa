@@ -85,6 +85,20 @@ typedef struct {
 void *gs_region_alloc(gs_region_t *region, int64_t bytes);
 void gs_region_release(gs_region_t *region);
 
+/* Stack-owned frame, in lexical LIFO order on the allocating thread.
+ * Keep the LP64 layout in sync with enterRegion in src/codegen.gsa. */
+typedef struct gs_scanned_region_slab gs_scanned_region_slab;
+typedef struct gs_scanned_region {
+    gs_scanned_region_slab *head;
+    gs_scanned_region_slab *tail;
+    struct gs_scanned_region *next;
+    gs_scanned_region_slab *minor_boundary;
+    size_t slab_count;
+} gs_scanned_region_t;
+void gs_region_scanned_enter(gs_scanned_region_t *region);
+void *gs_region_scanned_alloc(gs_scanned_region_t *region, uint64_t header);
+void gs_region_scanned_release(gs_scanned_region_t *region);
+
 void *gc_arena_new(void);
 void *gc_arena_alloc(void *arena, int64_t size_bytes);
 void gc_arena_destroy(void *arena);

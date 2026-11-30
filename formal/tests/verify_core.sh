@@ -557,9 +557,14 @@ echo "PASS [nested_region_families]"
     -o "$TMP_DIR/region-global" tests/scope_region_global.gsa
 test "$(GEISHA_GC_HEAP_WORDS=4096 "$TMP_DIR/region-global")" = 31
 "$CHECKER_BIN" "$TMP_DIR/region-global.gscore"
-grep -qE '^    \(callee "\$gs\$region\$[0-9]+\$local" "Chain"\)' "$TMP_DIR/region-global.gscore"
+grep -qE '^    \(callee "\$gs\$region\$[0-9]+\$local" "Chain" noscan ' "$TMP_DIR/region-global.gscore"
 grep -qE '^    \(fun "\$gs\$region\$[0-9]+\$local" .*\("__glob\$seed" \(adt "Chain"\)\)' "$TMP_DIR/region-global.gscore"
 echo "PASS [out_region_ordinary_global_parameter]"
+
+"$GEISHA_BIN" --dump-core "$TMP_DIR/region-scanned.gscore" \
+    -o "$TMP_DIR/region-scanned" tests/scanned_region.gsa
+test "$(GEISHA_GC_HEAP_WORDS=4096 GEISHA_THREADS=4 "$TMP_DIR/region-scanned")" = SCANNED_REGION_OK
+"$CHECKER_BIN" "$TMP_DIR/region-scanned.gscore"
 
 python3 - "$TMP_DIR" <<'PYTHON'
 from pathlib import Path
@@ -568,20 +573,27 @@ import sys
 
 root = Path(sys.argv[1])
 core = (root / "region.gscore").read_text()
-scope = '    (scope "guarded" "guardedValues" "Chain")'
-assert scope in core
-assert re.search(r'\(scope "guarded" "__gs_region\$[0-9]+\$guardedValues" "Chain"\)', core)
-assert re.search(r'\(scope "make\.inner\.closure[^"]+" "[^"]*capturedValues" "Chain"\)', core)
+scanned = (root / "region-scanned.gscore").read_text()
+scope = '    (scope "guarded" "guardedValues" "Chain" noscan (node 0 0 0) (node 1 3 0))'
+tree_scope = '    (scope "choosePayload" "root" "Tree" scanned (node 0 0 0) (node 1 8 40))'
+assert scope in core and tree_scope in scanned
+assert re.search(r'\(scope "guarded" "__gs_region\$[0-9]+\$guardedValues" "Chain" noscan ', core)
+assert re.search(r'\(scope "make.inner.closure[^"]+" "[^"]*capturedValues" "Chain" noscan ', core)
 assert '(let "__glob$globalChain" (apply-dir "build"' in core
-assert '"Scanned")' not in core.split('(region-plans', 1)[1].split('(gc-masks', 1)[0]
+assert re.search(r'\(scope "scanWidth" "entries" "Scanned" scanned .*\(node 1 3 2\)', core)
+assert re.search(r'\(callee "\$gs\$region\$[0-9]+\$buildList" "List_String" scanned ', scanned)
 
 forged = {
     "duplicate": core.replace(scope, scope + "\n" + scope, 1),
     "absent_anchor": core.replace(scope + "\n", "", 1),
-    "scanned_payload": core.replace(scope, scope.replace('"Chain"', '"Scanned"'), 1),
+    "wrong_mode": scanned.replace(tree_scope, tree_scope.replace(" scanned ", " noscan "), 1),
+    "missing_nested_pointer": scanned.replace(tree_scope, tree_scope.replace("8 40", "8 32"), 1),
+    "scanned_self_edge": scanned.replace(tree_scope, tree_scope.replace("8 40", "8 104"), 1),
+    "wrong_words": scanned.replace(tree_scope, tree_scope.replace("8 40", "7 40"), 1),
+    "forged_binding": scanned.replace(tree_scope, tree_scope.replace('"root"', '"prefix"'), 1),
 }
 forged["missing_callee"], n = re.subn(
-    r'^    \(callee "\$gs\$region\$[^"]+\$build" "Chain"\)\n', "", core, count=1, flags=re.M
+    r'^    \(callee "\$gs\$region\$[^"]+\$tree" "Tree".*\)\n', "", scanned, count=1, flags=re.M
 )
 assert n == 1
 forged["escaping_call"], n = re.subn(
@@ -590,39 +602,69 @@ forged["escaping_call"], n = re.subn(
 )
 assert n == 1
 for case, program in forged.items():
-    assert program != core
+    assert program != core and program != scanned
     (root / f"region_{case}.gscore").write_text(program)
+
+ty, value, pat = "String", 'text + "!"', "leaf"
+for _ in range(34):
+    ty, value, pat = f"(Bool, {ty})", f"(false, {value})", f"(_, {pat})"
+(root / "region_deep.gsa").write_text(f'''
+extern "gc_collect_major" def collect(): Void
+data Chain {{ End, Link({ty}, Chain) }}
+def build(text: String, count: Int): Chain =
+    if (count == 0) End else Link({value}, build(text, count - 1))
+def local(text: String): String = {{
+    let chain = build(text, 2);
+    collect();
+    match chain {{
+        End -> "",
+        Link({pat}, _) -> leaf,
+    }}
+}}
+def main(): Void = printLn(local("deep"))
+''')
 PYTHON
-for case in duplicate absent_anchor scanned_payload missing_callee escaping_call; do
+for case in duplicate absent_anchor wrong_mode missing_nested_pointer scanned_self_edge wrong_words forged_binding missing_callee escaping_call; do
     if "$CHECKER_BIN" "$TMP_DIR/region_$case.gscore" > "$TMP_DIR/region_$case.log" 2>&1; then
         echo "FAIL [region_$case]: forged region certificate accepted" >&2
         exit 1
     fi
-    grep -Eq 'invalid region ownership|duplicate region certificate|ineligible NoScan|missing Out-Region' \
+    grep -Eq 'invalid region ownership|duplicate region certificate|invalid region layout|missing Out-Region' \
         "$TMP_DIR/region_$case.log"
     echo "PASS [tampered_region_${case}_rejected]"
 done
-"$GEISHA_BIN" verify --src-root . --fn regionFieldCount --fn regionSlotBytes \
+"$GEISHA_BIN" --dump-core "$TMP_DIR/region_deep.gscore" -o "$TMP_DIR/region_deep" "$TMP_DIR/region_deep.gsa"
+grep -q ' scanned (node 0 0 0) (node 1 37 34359738368)' "$TMP_DIR/region_deep.gscore"
+test "$("$TMP_DIR/region_deep")" = 'deep!'
+"$CHECKER_BIN" "$TMP_DIR/region_deep.gscore"
+echo "PASS [deeply_nested_region_layout]"
+
+"$GEISHA_BIN" verify --src-root . --fn regionWordCount --fn regionMaskFits --fn regionNodeHeader \
     --dump-core "$TMP_DIR/region_contracts.gscore" src/scope_region.gsa
 "$CHECKER_BIN" --verify-vcg "$TMP_DIR/region_contracts.gscore"
 
-sed 's/^= 0 <= fields \&\& fields <= 16$/= 0 <= fields \&\& fields <= 17/' \
-    src/scope_region.gsa > "$TMP_DIR/wide_region.gsa"
-grep -q '^= 0 <= fields && fields <= 17$' "$TMP_DIR/wide_region.gsa"
-if "$GEISHA_BIN" verify --src-root . --fn regionFieldCount "$TMP_DIR/wide_region.gsa" \
-    > "$TMP_DIR/wide_region.log" 2>&1; then
-    echo "FAIL [region_width_bound]: accepted a seventeen-field node" >&2
-    exit 1
-fi
-grep -q 'fields = 17' "$TMP_DIR/wide_region.log"
-sed 's@^= ((bytes + 7) / 8) \* 8$@= bytes@' src/scope_region.gsa > "$TMP_DIR/unaligned_region.gsa"
-grep -q '^= bytes$' "$TMP_DIR/unaligned_region.gsa"
-if "$GEISHA_BIN" verify --src-root . --fn regionSlotBytes "$TMP_DIR/unaligned_region.gsa" \
-    > "$TMP_DIR/unaligned_region.log" 2>&1; then
-    echo "FAIL [region_word_alignment]: accepted an unaligned slot" >&2
-    exit 1
-fi
-grep -q 'ensures' "$TMP_DIR/unaligned_region.log"
+sed 's@^= (bytes + 7) / 8$@= bytes / 8@' src/scope_region.gsa > "$TMP_DIR/region_bad_align.gsa"
+sed 's@mask >>> words)@mask >>> (words + 1))@' src/scope_region.gsa > "$TMP_DIR/region_bad_bound.gsa"
+sed 's@^= (mask << 8) | intToI64(words)$@= (mask << 7) | intToI64(words)@' \
+    src/scope_region.gsa > "$TMP_DIR/region_bad_header.gsa"
+for case in align bound header; do
+    case "$case" in
+        align) fn=regionWordCount ;;
+        bound) fn=regionMaskFits ;;
+        header) fn=regionNodeHeader ;;
+    esac
+    if "$GEISHA_BIN" verify --src-root . --fn "$fn" --dump-core "$TMP_DIR/region_bad_$case.gscore" \
+        "$TMP_DIR/region_bad_$case.gsa" > "$TMP_DIR/region_bad_$case.log" 2>&1; then
+        echo "FAIL [region_contract_$case]: Geisha accepted a broken region kernel" >&2
+        exit 1
+    fi
+    grep -q 'ensures' "$TMP_DIR/region_bad_$case.log"
+    if "$CHECKER_BIN" --verify-vcg "$TMP_DIR/region_bad_$case.gscore" > "$TMP_DIR/region_bad_$case.lean.log" 2>&1; then
+        echo "FAIL [region_contract_$case]: Lean VCG accepted a broken region kernel" >&2
+        exit 1
+    fi
+    grep -q "Z3: 'sat'" "$TMP_DIR/region_bad_$case.lean.log"
+done
 echo "PASS [region_descriptor_and_layout_contracts]"
 
 # 8. Conformance: INT_MIN / -1 wraps cleanly (no LLVM UB) and div-by-zero traps cleanly

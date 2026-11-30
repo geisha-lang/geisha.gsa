@@ -1993,6 +1993,132 @@ def abiExpectedBoxedVariantMask (adts : List AdtDef) (unboxedSet : List Ident)
     | some m => .exactMask m
     | none => .conservative
 
+inductive RegionMode where
+  | noscan
+  | scanned
+  deriving Repr, DecidableEq
+
+structure RegionNodeLayout where
+  tag : Nat
+  words : Nat
+  outbound : Nat
+  deriving Repr, DecidableEq
+
+structure RegionLayout where
+  mode : RegionMode
+  nodes : List RegionNodeLayout
+  deriving Repr, DecidableEq
+
+/-- Self edges occupy pointer-sized storage, but only ordinary payload slots
+    contribute roots. Inline fields are traversed by the shared LP64 oracle. -/
+def abiRegionSlots (adts : List AdtDef) (unboxed : List Ident) (family : Ident)
+    (fields : List Ty) : List Nat :=
+  let payload := fields.map fun ty => if ty == .adt family then .int64 else ty
+  abiArrayFieldOffsets adts unboxed (abiLayoutFuel unboxed) payload 8
+
+def regionOutboundMask : List Nat → Nat
+  | [] => 0
+  | word :: rest => (1 <<< word) ||| regionOutboundMask rest
+
+theorem regionOutboundMask_exact (slots : List Nat) (word : Nat) :
+    (regionOutboundMask slots).testBit word = true ↔ word ∈ slots := by
+  induction slots with
+  | nil => simp [regionOutboundMask]
+  | cons index rest ih =>
+    simp only [regionOutboundMask, Nat.testBit_or, testBit_one_shiftLeft_eq, Bool.or_eq_true,
+      decide_eq_true_eq, ih, List.mem_cons]
+    exact or_congr eq_comm Iff.rfl
+
+/-- Boxed variants share storage sized for the largest payload. Nullary
+    constructors use static values and consume no slab words. -/
+def abiRegionNode (adts : List AdtDef) (unboxed : List Ident) (family : Ident)
+    (words : Nat) (variant : VariantDef) : Option RegionNodeLayout := do
+  if variant.fields.isEmpty then return ⟨variant.tag, 0, 0⟩
+  let offsets := abiRegionSlots adts unboxed family variant.fields
+  if offsets.all (fun off => off % 8 == 0 && 0 < off / 8 && off / 8 < words) then
+    return ⟨variant.tag, words, regionOutboundMask (offsets.map (· / 8))⟩
+  else none
+
+def abiExpectedRegionLayout (adts : List AdtDef) (specs : List AdtGcMaskSpec)
+    (family : Ident) : Option RegionLayout := do
+  let spec ← specs.find? (·.adtName == family)
+  let unboxed := abiUnboxedAdts specs
+  if spec.isCStruct || unboxed.contains family then none else
+    let adt ← adts.find? (·.name == family)
+    if !adt.variants.any (fun variant => variant.fields.contains (.adt family)) then none else
+      let bytes := adt.variants.foldl
+        (fun maxBytes variant => max maxBytes
+          (abiStructSizeAlign adts unboxed (abiLayoutFuel unboxed) variant.fields).1) 0
+      let words := 1 + (bytes + 7) / 8
+      if words > maxMaskWords then none else
+        let nodes ← adt.variants.mapM (abiRegionNode adts unboxed family words)
+        return ⟨if nodes.any (fun node => node.outbound != 0) then .scanned else .noscan, nodes⟩
+
+theorem abiRegionNode_outbound_exact {adts unboxed family words variant node}
+    (nonempty : variant.fields.isEmpty = false)
+    (expected : abiRegionNode adts unboxed family words variant = some node) (word : Nat) :
+    node.outbound.testBit word = true ↔
+      word ∈ (abiRegionSlots adts unboxed family variant.fields).map (· / 8) := by
+  simp only [abiRegionNode, nonempty, Bool.false_eq_true, ↓reduceIte] at expected
+  split at expected
+  · cases expected
+    exact regionOutboundMask_exact _ _
+  · contradiction
+
+theorem abiRegionNode_scans_outbound {adts unboxed family words variant node}
+    (nonempty : variant.fields.isEmpty = false)
+    (expected : abiRegionNode adts unboxed family words variant = some node)
+    (payload : List Word) (object : ObjId) :
+    object ∈ scannedChildren ⟨some node.outbound, false, payload⟩ ↔
+      ∃ word, payload[word]? = some (.ptr (some object)) ∧ word < maxMaskWords ∧
+        word ∈ (abiRegionSlots adts unboxed family variant.fields).map (· / 8) := by
+  rw [mem_scannedChildren_iff]
+  simp [maskCoversWord, abiRegionNode_outbound_exact nonempty expected]
+
+/-! A minor scan sees only the suffix beyond the cursor. Newly appended
+    immutable nodes cannot invalidate the prefix's sticky marks. -/
+
+def regionRootTargets (nodes : List (List Word)) : List ObjId :=
+  nodes.flatMap fun words => words.filterMap fun
+    | .ptr (some object) => some object
+    | _ => none
+
+def regionCursorClean (state : GcState) (nodes : List (List Word)) (cursor : Nat) : Prop :=
+  ∀ object ∈ regionRootTargets (nodes.take cursor), isOldObj state object = true
+
+theorem regionMinorScan_eq_full (state : GcState) (nodes : List (List Word))
+    (cursor : Nat) (roots : List ObjId) (clean : regionCursorClean state nodes cursor) :
+    minorGcCollect state (regionRootTargets (nodes.drop cursor) ++ roots) =
+      minorGcCollect state (regionRootTargets nodes ++ roots) := by
+  have unchanged := minorGc_ignores_nonYoungRoots state (regionRootTargets (nodes.take cursor))
+    (regionRootTargets (nodes.drop cursor) ++ roots) (fun object member => by
+      have old := clean object member
+      simp only [isOldObj, Bool.and_eq_true, decide_eq_true_eq] at old
+      simp [isYoungObj, old.2])
+  have split : regionRootTargets (nodes.take cursor) ++ regionRootTargets (nodes.drop cursor) =
+      regionRootTargets nodes := by
+    simp [regionRootTargets, ← List.flatMap_append, List.take_append_drop]
+  rw [← List.append_assoc, split] at unchanged
+  exact unchanged.symm
+
+theorem regionCollection_advances_cursor (state : GcState) (nodes : List (List Word))
+    (roots : List ObjId) (major : Bool) (inv : GenHeapInv state)
+    (allocated : ∀ object ∈ regionRootTargets nodes, ∃ value,
+      state.heap[object]? = some (some value)) :
+    regionCursorClean
+      (if major then majorGcCollect state (regionRootTargets nodes ++ roots)
+       else minorGcCollect state (regionRootTargets nodes ++ roots)) nodes nodes.length := by
+  intro object member
+  rw [List.take_length] at member
+  obtain ⟨value, found⟩ := allocated object member
+  have reaches : Reachable state.heap (regionRootTargets nodes ++ roots) object :=
+    .root (List.mem_append_left _ member) found
+  cases major
+  · simp only [Bool.false_eq_true, ↓reduceIte]
+    exact minorGc_survivor_isOld _ _ ((minorGc_sound _ _ _ inv reaches).trans found)
+  · simp only [↓reduceIte]
+    exact majorGc_survivor_isOld _ _ ((majorGc_sound _ _ _ inv reaches).trans found)
+
 /-- Decidable header-bit safety check on any `VariantGcMaskSpec`. -/
 def variantGcMaskSpecValid : VariantGcMaskSpec → Bool
   | .staticNullary => true

@@ -7,6 +7,29 @@ private def family := "Chain"
 private def factory := "$gs$region$0$build"
 private def adts : List AdtDef :=
   [⟨family, [⟨0, []⟩, ⟨1, [.int, .adt family]⟩]⟩]
+private def masks : List AdtGcMaskSpec :=
+  [{ adtName := family, isCStruct := false, variants := [(0, .staticNullary), (1, .exactMask 4)] }]
+
+private theorem chainMode : certifiedRegionMode adts masks family = some .noscan :=
+  checkRegionLayout_certifiesMode (layout := ⟨.noscan, [⟨0, 0, 0⟩, ⟨1, 3, 0⟩]⟩)
+    (by native_decide)
+
+private theorem intField : regionFieldLayout .noscan .int (.ordinary (.lit (.int 41))) :=
+  ⟨fun _ => none, fun _ => none, [], emptyTaskTy, .lit _, .lit (.int 41), by decide⟩
+
+private def forgedNode : RegionNode :=
+  ⟨family, 1, [.ordinary (.loc 7), .nullary family 0]⟩
+
+example : ¬ TypedRegionNode adts masks family 0 .noscan forgedNode := by
+  intro accepted
+  have missing := accepted.noHeapLocations (value := .loc 7) (by simp [forgedNode])
+  simp [exprLocs] at missing
+
+example : ¬ TypedRegionNode adts masks family 0 .scanned forgedNode := by
+  intro accepted
+  have impossible := chainMode.symm.trans accepted.modeCertified
+  cases impossible
+
 private def builder : FunDef :=
   ⟨factory, [("value", .int)], .adt family,
     .makeData family 1 [.var "value", .makeData family 0 []]⟩
@@ -54,11 +77,8 @@ private theorem compiledEntry : entries factory = some (["value"], builtCode) :=
   rw [built]
   rfl
 
-private theorem intField : scalarLayout .int (.ordinary (.lit (.int 41))) :=
-  fun _ => ⟨fun _ => none, fun _ => none, [], emptyTaskTy, .lit _, .lit (.int 41)⟩
-
 private theorem heapExecution :
-    ExecuteRegion host entries adts true [] [] localCode input
+    ExecuteRegion host entries adts masks true [] [] localCode input
       (regionRetire allocated true 0) result [allocatedFrame] := by
   apply ExecuteRegion.scope (result := result) (finish := allocated) (history := [])
   apply ExecuteRegion.bind (mid := allocated) (a := []) (b := [])
@@ -75,7 +95,8 @@ private theorem heapExecution :
       · rfl
       · simp
       · rfl
-      · exact .cons (intField) (.cons (by simp [scalarLayout, scalarField]) .nil)
+      · exact chainMode
+      · exact .cons intField (.cons trivial .nil)
       · rfl
   · apply ExecuteRegion.match_ (mid := allocated) (a := []) (b := [])
       (value := .address 0 0)
@@ -84,7 +105,7 @@ private theorem heapExecution :
     · cbv
     · exact .readVar rfl
 
-private theorem initialWf : RegionHeapWellFormed adts input := by
+private theorem initialWf : RegionHeapWellFormed adts masks input := by
   intro id frame found
   cases found
 
@@ -92,7 +113,7 @@ private theorem noHandles : LiveRegionHandles input [] := by
   intro name id loaded
   cases loaded
 
-example : ExecutesCheckedRegionFunction host adts [builder, caller] scopes callees caller false
+example : ExecutesCheckedRegionFunction host adts masks [builder, caller] scopes callees caller false
     [] [] (eraseRetired input) (eraseRetired (regionRetire allocated true 0)) result [] :=
   (checkedRegionExecution_simulates (by native_decide) projected heapExecution
     rfl .nil initialWf noHandles).2
@@ -112,7 +133,7 @@ private def escapeCode := RegionCode.scope family (.bind "x" link41 (.readVar "x
 example : projectRegionBody [("x", family)] [] escaping = some escapeCode := by cbv
 
 private theorem allocateLink (heap : Bool) :
-    ExecuteRegion host entries adts heap [(family, 0)] [] link41 inside allocated escapedPtr [] := by
+    ExecuteRegion host entries adts masks heap [(family, 0)] [] link41 inside allocated escapedPtr [] := by
   apply ExecuteRegion.allocate (mid := inside)
     (fields := [.ordinary (.lit (.int 41)), .nullary family 0])
   · exact .argsCons (a := []) (b := []) .atom
@@ -120,18 +141,19 @@ private theorem allocateLink (heap : Bool) :
   · rfl
   · simp
   · rfl
-  · exact .cons (intField) (.cons (by simp [scalarLayout, scalarField]) .nil)
+  · exact chainMode
+  · exact .cons intField (.cons trivial .nil)
   · rfl
 
 private theorem uncheckedBody (heap : Bool) :
-    ExecuteRegion host entries adts heap [(family, 0)] [] (.bind "x" link41 (.readVar "x"))
+    ExecuteRegion host entries adts masks heap [(family, 0)] [] (.bind "x" link41 (.readVar "x"))
       inside allocated escapedPtr [] :=
   .bind (a := []) (b := []) (allocateLink heap) (.readVar rfl)
 
 example :
-    ExecuteRegion host entries adts true [] [] escapeCode input
+    ExecuteRegion host entries adts masks true [] [] escapeCode input
       (regionRetire allocated true 0) escapedPtr [allocatedFrame] ∧
-    ExecuteRegion host entries adts false [] [] escapeCode input
+    ExecuteRegion host entries adts masks false [] [] escapeCode input
       (regionLeave allocated 0) escapedPtr [] ∧
     regionRead (regionRetire allocated true 0) 0 0 = some node ∧
     regionRead (regionLeave allocated 0) 0 0 = none := by
@@ -160,11 +182,11 @@ private theorem firstArm :
     chooseRegionArm allocated (.address 0 0) matchArms = some (headEnv, .readVar "head") := by
   cbv
 
-example : ExecuteRegion host entries adts false [] matchEnv matchCode allocated allocated result [] :=
+example : ExecuteRegion host entries adts masks false [] matchEnv matchCode allocated allocated result [] :=
   .match_ (.readVar rfl) firstArm (.readVar rfl)
 
 private theorem matchOnly41 {finish answer history}
-    (run : ExecuteRegion host entries adts false [] matchEnv matchCode allocated finish answer history) :
+    (run : ExecuteRegion host entries adts masks false [] matchEnv matchCode allocated finish answer history) :
     answer = result := by
   unfold matchCode at run
   cases run with
@@ -188,7 +210,7 @@ private theorem matchOnly41 {finish answer history}
     | trapFirst impossible _ => cases impossible
 
 example {finish history} :
-    ¬ ExecuteRegion host entries adts false [] matchEnv matchCode allocated finish
+    ¬ ExecuteRegion host entries adts masks false [] matchEnv matchCode allocated finish
       (.values [.ordinary (.lit (.int 0))]) history := by
   intro run
   have equal := matchOnly41 run
@@ -252,10 +274,10 @@ private def faultEnv : RegionEnv := [("c", .ordinary (.loc 0))]
 private def faultCall : RegionCode := .ordinary (.applyDir writeThenDivide.name) (.args [.readVar "c"])
 
 example (heap : Bool) :
-    ExecuteRegion trapHost (fun _ => none) adts heap [] faultEnv faultCall beforeTrap afterTrap
+    ExecuteRegion trapHost (fun _ => none) adts masks heap [] faultEnv faultCall beforeTrap afterTrap
       (.trap .divByZero) [] := by
   have run := ExecuteRegion.ordinary (host := trapHost) (callees := fun _ => none)
-    (adts := adts) (heap := heap) (handles := []) (env := faultEnv)
+    (adts := adts) (masks := masks) (heap := heap) (handles := []) (env := faultEnv)
     (start := beforeTrap) (mid := beforeTrap) (history := [])
     (values := [.ordinary (.loc 0)]) (actual := [.loc 0])
     (ready := helperCall) (operator := .applyDir writeThenDivide.name)
@@ -263,3 +285,54 @@ example (heap : Bool) :
   have trapped : finishHost trapHost [] beforeTrap helperCall = (.trap .divByZero, afterTrap) := by cbv
   rw [trapped] at run
   exact run
+
+-- A Scanned node can carry an ordinary heap location through a match and
+-- return it after the scope has retired.
+private def scannedFamily := "Scanned"
+private def scannedAdts : List AdtDef :=
+  [⟨scannedFamily, [⟨0, []⟩, ⟨1, [.cell .int, .adt scannedFamily]⟩]⟩]
+private def scannedMasks : List AdtGcMaskSpec :=
+  [{ adtName := scannedFamily, variants := [(0, .staticNullary), (1, .exactMask 6)] }]
+private def scannedScopes := [("nodes", scannedFamily)]
+private def scannedCaller : FunDef :=
+  ⟨"extract", [("payload", .cell .int)], .cell .int,
+    .let_ "nodes" (.makeData scannedFamily 1 [.var "payload", .makeData scannedFamily 0 []])
+      (.match_ (.var "nodes")
+        [(.ctor scannedFamily 0 [], .var "payload"),
+         (.ctor scannedFamily 1 [.var "head", .wild], .var "head")])⟩
+
+private def scannedCode := RegionCode.scope scannedFamily (.bind "nodes"
+  (.constructor scannedFamily 1 (.args [.readVar "payload", .constructor scannedFamily 0 (.args [])]))
+  (.match_ (.readVar "nodes")
+    [(.ctor scannedFamily 0 [], .readVar "payload"),
+     (.ctor scannedFamily 1 [.var "head", .wild], .readVar "head")]))
+private def scannedEnv : RegionEnv := [("payload", .ordinary (.loc 7))]
+private def scannedResult := RegionResult.values [.ordinary (.loc 7)]
+private def scannedNode : RegionNode := ⟨scannedFamily, 1, [.ordinary (.loc 7), .nullary scannedFamily 0]⟩
+private def scannedFrame : RegionFrame := ⟨scannedFamily, [scannedNode], true⟩
+private def scannedAllocated := setRegionFrame (regionEnter input scannedFamily) 0 (some scannedFrame)
+
+private theorem scannedHeap :
+    ExecuteRegion host (checkedRegionEntries scannedAdts [scannedCaller] []) scannedAdts scannedMasks
+      true [] scannedEnv scannedCode input (regionRetire scannedAllocated true 0) scannedResult [scannedFrame] := by
+  apply ExecuteRegion.scope (finish := scannedAllocated) (history := [])
+  apply ExecuteRegion.bind (mid := scannedAllocated) (a := []) (b := []) (value := .address 0 0)
+  · apply ExecuteRegion.allocate (mid := regionEnter input scannedFamily)
+      (fields := [.ordinary (.loc 7), .nullary scannedFamily 0])
+    · exact .argsCons (a := []) (b := []) (.readVar rfl)
+        (.argsCons (a := []) (b := []) (.nullary .argsNil rfl rfl) .argsNil)
+    · rfl
+    · simp
+    · rfl
+    · exact checkRegionLayout_certifiesMode (layout := ⟨.scanned, [⟨0, 0, 0⟩, ⟨1, 3, 2⟩]⟩)
+        (by native_decide)
+    · exact .cons trivial (.cons trivial .nil)
+    · rfl
+  · exact .match_ (a := []) (b := []) (.readVar rfl) (by cbv) (.readVar rfl)
+
+example : ExecutesCheckedRegionFunction host scannedAdts scannedMasks [scannedCaller] scannedScopes []
+    scannedCaller false [] scannedEnv (eraseRetired input)
+      (eraseRetired (regionRetire scannedAllocated true 0)) scannedResult [] :=
+  (checkedRegionExecution_simulates (fn := scannedCaller) (scopes := scannedScopes)
+    (by native_decide) (by cbv) scannedHeap rfl
+    (.cons ⟨rfl, trivial⟩ .nil) (by intro _ _ found; cases found) noHandles).2
