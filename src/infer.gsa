@@ -6,7 +6,7 @@ use std.result.{Result, Ok, Err}
 use std.list.{listRev, listAppend, listLen}
 use std.control.{fmap}
 use std.vec.{Vec, vecNew, vecPush, vecLen, vecGetOr}
-use std.map.{StrMap, strMapNew, strMapGet, strMapInsert, strMapContains}
+use std.map.{StrMap, strMapNew, strMapGet, strMapInsert, strMapContains, strMapRemove}
 use std.str.{intToStr, strJoin, strStartsWith, strEndsWith}
 use sys.io.eprintLn
 use ast.{
@@ -1202,14 +1202,14 @@ pub def preludePrimSpecs(): List (String, String) = [
         ("putFloat", "Float -> Void"),
         ("putF32", "Float32 -> Void"),
         ("putChar", "Char -> Void"),
-        ("cellNew", "forall a. a -> Cell a"),
+        ("cellNew", "forall a. (NoScoped a) => a -> Cell a"),
         ("cellGet", "forall a. Cell a -> a"),
-        ("cellSet", "forall a. (Cell a, a) -> Void"),
-        ("arrayNew", "forall a. (Int, a) -> MutArray a"),
-        ("arrayNewZeroed", "forall a. Int -> MutArray a"),
+        ("cellSet", "forall a. (NoScoped a) => (Cell a, a) -> Void"),
+        ("arrayNew", "forall a. (NoScoped a) => (Int, a) -> MutArray a"),
+        ("arrayNewZeroed", "forall a. (NoScoped a) => Int -> MutArray a"),
         ("arrayLen", "forall a. MutArray a -> Int"),
         ("arrayGet", "forall a. (MutArray a, Int) -> a"),
-        ("arraySet", "forall a. (MutArray a, Int, a) -> Void"),
+        ("arraySet", "forall a. (NoScoped a) => (MutArray a, Int, a) -> Void"),
         ("arrayClearSlot", "forall a. (MutArray a, Int) -> Void"),
         ("arrayFreeze", "forall a. MutArray a -> ImmArray a"),
         ("immArrayLen", "forall a. ImmArray a -> Int"),
@@ -2438,6 +2438,436 @@ def freshAutoBorrowName(ctx: InferCtx, prefix: String): String = {
     prefix + intToStr(n)
 }
 
+def collectPhantomTypeArgsRec(
+    adtReg: StrMap AdtInfo,
+    subst: StrMap Type,
+    rawTy: Type,
+    visiting: List String
+): List Type = {
+    let ty = zonkType(subst, rawTy);
+    let tyKey = typeToString(ty);
+    if (listContainsStr(visiting, tyKey)) Nil
+    else {
+        let (headTy, targs) = unrollTyComp(ty, Nil);
+        match headTy {
+            TyCon(name) -> match strMapGet(adtReg, name) {
+                Some(ai) if (!ai.isCStruct) -> match ai.variants {
+                    Cons(vi, Nil) -> match vi.fieldTypes {
+                        Cons(ft, Nil) -> {
+                            let ftFree = ftvOrdered(ft);
+                            let outRev = cellNew(Nil);
+                            let ctp = cellNew(ai.typeParams);
+                            let cta = cellNew(targs);
+                            while (match (cellGet(ctp), cellGet(cta)) { (Cons(_, _), Cons(_, _)) -> true, _ -> false }) {
+                                match (cellGet(ctp), cellGet(cta)) {
+                                    (Cons(tp, rp), Cons(ta, ra)) -> {
+                                        if (!listContainsStr(ftFree, tp)) {
+                                            cellSet(outRev, Cons(zonkType(subst, ta), cellGet(outRev)))
+                                        } else ();
+                                        cellSet(ctp, rp);
+                                        cellSet(cta, ra)
+                                    },
+                                    _ -> { cellSet(ctp, Nil); cellSet(cta, Nil) },
+                                }
+                            };
+                            let sub = buildPairMap(ai.typeParams, targs);
+                            let instFt = applyExplicitSubst(ft, sub);
+                            let innerPhantoms = collectPhantomTypeArgsRec(adtReg, subst, instFt, Cons(tyKey, visiting));
+                            listAppend(listRev(cellGet(outRev)), innerPhantoms)
+                        },
+                        _ -> Nil,
+                    },
+                    _ -> Nil,
+                },
+                _ -> Nil,
+            },
+            _ -> Nil,
+        }
+    }
+}
+
+def unifyTypePairs(subst: StrMap Type, xs: List Type, ys: List Type, sp: Span): Result Void String = {
+    let cx = cellNew(xs);
+    let cy = cellNew(ys);
+    while (match (cellGet(cx), cellGet(cy)) { (Cons(_, _), Cons(_, _)) -> true, _ -> false }) {
+        match (cellGet(cx), cellGet(cy)) {
+            (Cons(x, rx), Cons(y, ry)) -> {
+                unifyTypes(subst, x, y, sp)?;
+                cellSet(cx, rx);
+                cellSet(cy, ry)
+            },
+            _ -> { cellSet(cx, Nil); cellSet(cy, Nil) },
+        }
+    };
+    Ok(())
+}
+
+def isUnresolvedHeadType(ty: Type): Bool = {
+    let (h, _) = unrollTyComp(ty, Nil);
+    match h {
+        TyVar(_) -> true,
+        _ -> false,
+    }
+}
+
+def typeStructureSize(ty: Type): Int = match ty {
+    TyVoid -> 1,
+    TyVar(_) -> 1,
+    TyCon(_) -> 2,
+    TyComp(b, a) -> 1 + typeStructureSize(b) + typeStructureSize(a),
+    TyTuple(es) -> {
+        let s = cellNew(1);
+        let c = cellNew(es);
+        while (match cellGet(c) { Nil -> false, _ -> true }) {
+            match cellGet(c) {
+                Cons(e, r) -> { cellSet(s, cellGet(s) + typeStructureSize(e)); cellSet(c, r) },
+                Nil -> (),
+            }
+        };
+        cellGet(s)
+    },
+    TyArr(_, ps, rt) -> {
+        let s = cellNew(1 + typeStructureSize(rt));
+        let c = cellNew(ps);
+        while (match cellGet(c) { Nil -> false, _ -> true }) {
+            match cellGet(c) {
+                Cons(p, r) -> { cellSet(s, cellGet(s) + typeStructureSize(p)); cellSet(c, r) },
+                Nil -> (),
+            }
+        };
+        cellGet(s)
+    },
+}
+
+def unifyTypePrefixProgress(subst: StrMap Type, xs: List Type, ys: List Type, sp: Span): Result Bool String = {
+    let didAny = cellNew(false);
+    let cx = cellNew(xs);
+    let cy = cellNew(ys);
+    while (match (cellGet(cx), cellGet(cy)) { (Cons(_, _), Cons(_, _)) -> true, _ -> false }) {
+        match (cellGet(cx), cellGet(cy)) {
+            (Cons(x, rx), Cons(y, ry)) -> {
+                let zx = zonkType(subst, x);
+                let zy = zonkType(subst, y);
+                if (!typesEqual(zx, zy)) {
+                    unifyTypes(subst, zx, zy, sp)?;
+                    let ax = zonkType(subst, zx);
+                    let ay = zonkType(subst, zy);
+                    if (!typesEqual(zx, ax) || !typesEqual(zy, ay)) cellSet(didAny, true) else ()
+                } else ();
+                cellSet(cx, rx);
+                cellSet(cy, ry)
+            },
+            _ -> { cellSet(cx, Nil); cellSet(cy, Nil) },
+        }
+    };
+    Ok(cellGet(didAny))
+}
+
+def collectReachableSubstVars(subst: StrMap Type, tys: List Type): List String = {
+    let seen: StrMap Bool = strMapNew();
+    let outRev = cellNew(Nil);
+    let queue = cellNew(collectFtvsInTypeList(tys));
+    while (match cellGet(queue) { Nil -> false, _ -> true }) {
+        match cellGet(queue) {
+            Cons(v, rest) -> {
+                cellSet(queue, rest);
+                if (!strMapContains(seen, v)) {
+                    strMapInsert(seen, v, true);
+                    cellSet(outRev, Cons(v, cellGet(outRev)));
+                    match strMapGet(subst, v) {
+                        Some(boundTy) -> {
+                            let more = ftvOrdered(boundTy);
+                            cellSet(queue, listAppend(more, cellGet(queue)))
+                        },
+                        None -> (),
+                    }
+                } else ()
+            },
+            Nil -> (),
+        }
+    };
+    listRev(cellGet(outRev))
+}
+
+def listsShareAnyStr(xs: List String, ys: List String): Bool = {
+    let hit = cellNew(false);
+    let c = cellNew(xs);
+    while (!cellGet(hit) && match cellGet(c) { Nil -> false, _ -> true }) {
+        match cellGet(c) {
+            Cons(x, r) -> {
+                if (listContainsStr(ys, x)) cellSet(hit, true) else ();
+                cellSet(c, r)
+            },
+            Nil -> (),
+        }
+    };
+    cellGet(hit)
+}
+
+def snapshotSubstVars(subst: StrMap Type, vars: List String): List (String, Option Type) = {
+    let outRev = cellNew(Nil);
+    let c = cellNew(vars);
+    while (match cellGet(c) { Nil -> false, _ -> true }) {
+        match cellGet(c) {
+            Cons(v, r) -> {
+                cellSet(outRev, Cons((v, strMapGet(subst, v)), cellGet(outRev)));
+                cellSet(c, r)
+            },
+            Nil -> (),
+        }
+    };
+    listRev(cellGet(outRev))
+}
+
+def restoreSubstVars(subst: StrMap Type, snap: List (String, Option Type)): Void = {
+    let c = cellNew(snap);
+    while (match cellGet(c) { Nil -> false, _ -> true }) {
+        match cellGet(c) {
+            Cons((v, oldOpt), r) -> {
+                match oldOpt {
+                    Some(t) -> strMapInsert(subst, v, t),
+                    None -> { let _ = strMapRemove(subst, v); () },
+                };
+                cellSet(c, r)
+            },
+            Nil -> (),
+        }
+    }
+}
+
+def cloneBoolArray(src: MutArray Bool, n: Int): MutArray Bool = {
+    let dst = arrayNew(n, false);
+    let i = cellNew(0);
+    while (cellGet(i) < n) {
+        arraySet(dst, cellGet(i), arrayGet(src, cellGet(i)));
+        cellSet(i, cellGet(i) + 1)
+    };
+    dst
+}
+
+def insertFallbackCand(
+    cand: (Int, Int, Type, Type, Span),
+    sorted: List (Int, Int, Type, Type, Span)
+): List (Int, Int, Type, Type, Span) = match sorted {
+    Nil -> [cand],
+    Cons(hd, tl) -> {
+        let (sc, _, _, _, _) = cand;
+        let (sh, _, _, _, _) = hd;
+        if (sc > sh) Cons(cand, sorted)
+        else Cons(hd, insertFallbackCand(cand, tl))
+    },
+}
+
+def solveDeferredAutoBorrow(
+    adtReg: StrMap AdtInfo,
+    subst: StrMap Type,
+    trackedVars: List String,
+    fnParamTys: List Type,
+    argTys: List Type,
+    iargs: List Form,
+    resolvedFlags: MutArray Bool,
+    borrowFlagsArr: MutArray Bool,
+    nArgs: Int,
+    callSpan: Span,
+    budget: Cell Int,
+    hitBudget: Cell Bool
+): Result (MutArray Bool) String = {
+    let madeProgress = cellNew(true);
+    while (cellGet(madeProgress)) {
+        cellSet(madeProgress, false);
+        let cp2 = cellNew(fnParamTys);
+        let ca2 = cellNew(argTys);
+        let cf2 = cellNew(iargs);
+        let i2 = cellNew(0);
+        while (match (cellGet(cp2), cellGet(ca2)) { (Cons(_, _), Cons(_, _)) -> true, _ -> false }) {
+            match (cellGet(cp2), cellGet(ca2), cellGet(cf2)) {
+                (Cons(pt, rp), Cons(at, ra), Cons(af, rf)) -> {
+                    let idx = cellGet(i2);
+                    if (!arrayGet(resolvedFlags, idx)) {
+                        let zpt = zonkType(subst, pt);
+                        let zat = zonkType(subst, at);
+                        match unwrapTransparentNewtype(adtReg, zpt) {
+                            TyCon("ScopedPtr") -> {
+                                let expPhantoms = collectPhantomTypeArgsRec(adtReg, subst, zpt, Nil);
+                                let actPhantoms = collectPhantomTypeArgsRec(adtReg, subst, zat, Nil);
+                                let bothTagged = match (expPhantoms, actPhantoms) {
+                                    (Cons(_, _), Cons(_, _)) -> true,
+                                    _ -> false,
+                                };
+                                if (bothTagged && listLen(expPhantoms) != listLen(actPhantoms)) {
+                                    unifyTypes(subst, pt, at, af.pos)?
+                                } else {
+                                    if (bothTagged) {
+                                        unifyTypePairs(subst, expPhantoms, actPhantoms, af.pos)?
+                                    } else ();
+                                    arraySet(borrowFlagsArr, idx, true)
+                                };
+                                arraySet(resolvedFlags, idx, true);
+                                cellSet(madeProgress, true)
+                            },
+                            uPt if (isUnresolvedHeadType(uPt)) -> {
+                                let expPhantoms = collectPhantomTypeArgsRec(adtReg, subst, zpt, Nil);
+                                let actPhantoms = collectPhantomTypeArgsRec(adtReg, subst, zat, Nil);
+                                let canPropagate = match (expPhantoms, actPhantoms) {
+                                    (Cons(_, _), Cons(_, _)) -> listLen(expPhantoms) <= listLen(actPhantoms),
+                                    _ -> false,
+                                };
+                                if (canPropagate) {
+                                    let didNew = unifyTypePrefixProgress(subst, expPhantoms, actPhantoms, af.pos)?;
+                                    if (didNew) cellSet(madeProgress, true) else ()
+                                } else ()
+                            },
+                            _ -> {
+                                unifyTypes(subst, pt, at, af.pos)?;
+                                arraySet(resolvedFlags, idx, true);
+                                cellSet(madeProgress, true)
+                            },
+                        }
+                    } else ();
+                    cellSet(i2, idx + 1);
+                    cellSet(cp2, rp);
+                    cellSet(ca2, ra);
+                    cellSet(cf2, rf)
+                },
+                _ -> { cellSet(cp2, Nil); cellSet(ca2, Nil) },
+            }
+        }
+    };
+    // Collect remaining unresolved candidates sorted by specificity score descending.
+    let cands = cellNew(Nil);
+    let cp3 = cellNew(fnParamTys);
+    let ca3 = cellNew(argTys);
+    let cf3 = cellNew(iargs);
+    let i3 = cellNew(0);
+    while (match (cellGet(cp3), cellGet(ca3)) { (Cons(_, _), Cons(_, _)) -> true, _ -> false }) {
+        match (cellGet(cp3), cellGet(ca3), cellGet(cf3)) {
+            (Cons(pt, rp), Cons(at, ra), Cons(af, rf)) -> {
+                let idx = cellGet(i3);
+                if (!arrayGet(resolvedFlags, idx)) {
+                    let zpt = zonkType(subst, pt);
+                    let zat = zonkType(subst, at);
+                    let (pHead, _) = unrollTyComp(zpt, Nil);
+                    let (aHead, _) = unrollTyComp(zat, Nil);
+                    let sameHeadBonus = match (pHead, aHead) {
+                        (TyCon(pn), TyCon(an)) if (pn == an) -> 10000,
+                        _ -> 0,
+                    };
+                    let score = sameHeadBonus + typeStructureSize(zpt);
+                    cellSet(cands, insertFallbackCand((score, idx, pt, at, af.pos), cellGet(cands)))
+                } else ();
+                cellSet(i3, idx + 1);
+                cellSet(cp3, rp);
+                cellSet(ca3, ra);
+                cellSet(cf3, rf)
+            },
+            _ -> { cellSet(cp3, Nil); cellSet(ca3, Nil) },
+        }
+    };
+    match cellGet(cands) {
+        Nil -> Ok(borrowFlagsArr),
+        Cons((_, idx, pt, at, pos), Nil) -> {
+            unifyTypes(subst, pt, at, pos)?;
+            arraySet(resolvedFlags, idx, true);
+            solveDeferredAutoBorrow(adtReg, subst, trackedVars, fnParamTys, argTys, iargs, resolvedFlags, borrowFlagsArr, nArgs, callSpan, budget, hitBudget)
+        },
+        allCands -> {
+            // If any unresolved candidate shares no free type variables (across both param and arg)
+            // with any other unresolved candidate, it is independent and can be unified directly without branching.
+            let indepOpt = cellNew(None);
+            let ci = cellNew(allCands);
+            while (match (cellGet(indepOpt), cellGet(ci)) { (None, Cons(_, _)) -> true, _ -> false }) {
+                match cellGet(ci) {
+                    Cons(cand, rest) -> {
+                        let (_, idxA, ptA, atA, _) = cand;
+                        let fvsA = collectFtvsInTypeList([zonkType(subst, ptA), zonkType(subst, atA)]);
+                        let shares = cellNew(false);
+                        let cj = cellNew(allCands);
+                        while (!cellGet(shares) && match cellGet(cj) { Nil -> false, _ -> true }) {
+                            match cellGet(cj) {
+                                Cons((_, idxB, ptB, atB, _), restJ) -> {
+                                    if (idxB != idxA) {
+                                        let fvsB = collectFtvsInTypeList([zonkType(subst, ptB), zonkType(subst, atB)]);
+                                        if (listsShareAnyStr(fvsA, fvsB)) cellSet(shares, true) else ()
+                                    } else ();
+                                    cellSet(cj, restJ)
+                                },
+                                Nil -> (),
+                            }
+                        };
+                        if (!cellGet(shares)) cellSet(indepOpt, Some(cand)) else ();
+                        cellSet(ci, rest)
+                    },
+                    Nil -> (),
+                }
+            };
+            match cellGet(indepOpt) {
+                Some((_, idx, pt, at, pos)) -> {
+                    unifyTypes(subst, pt, at, pos)?;
+                    arraySet(resolvedFlags, idx, true);
+                    solveDeferredAutoBorrow(adtReg, subst, trackedVars, fnParamTys, argTys, iargs, resolvedFlags, borrowFlagsArr, nArgs, callSpan, budget, hitBudget)
+                },
+                None -> {
+                    let snap = snapshotSubstVars(subst, trackedVars);
+                    let firstErr: Cell (Option String) = cellNew(None);
+                    let solved: Cell (Option (MutArray Bool)) = cellNew(None);
+                    let isFirst = cellNew(true);
+                    let cur = cellNew(allCands);
+                    while (match (cellGet(solved), cellGet(cur)) { (None, Cons(_, _)) -> true, _ -> false }) {
+                        match cellGet(cur) {
+                            Cons((_, idx, pt, at, pos), rest) -> {
+                                let canTry =
+                                    if (cellGet(isFirst)) {
+                                        cellSet(isFirst, false);
+                                        true
+                                    } else if (cellGet(budget) > 0) {
+                                        cellSet(budget, cellGet(budget) - 1);
+                                        true
+                                    } else {
+                                        cellSet(hitBudget, true);
+                                        false
+                                    };
+                                if (canTry) {
+                                    restoreSubstVars(subst, snap);
+                                    let res2 = cloneBoolArray(resolvedFlags, nArgs);
+                                    let bor2 = cloneBoolArray(borrowFlagsArr, nArgs);
+                                    let attempt = match unifyTypes(subst, pt, at, pos) {
+                                        Err(e) -> Err(e),
+                                        Ok(()) -> {
+                                            arraySet(res2, idx, true);
+                                            solveDeferredAutoBorrow(adtReg, subst, trackedVars, fnParamTys, argTys, iargs, res2, bor2, nArgs, callSpan, budget, hitBudget)
+                                        },
+                                    };
+                                    match attempt {
+                                        Ok(bOut) -> cellSet(solved, Some(bOut)),
+                                        Err(e) -> {
+                                            restoreSubstVars(subst, snap);
+                                            match cellGet(firstErr) {
+                                                None -> cellSet(firstErr, Some(e)),
+                                                Some(_) -> (),
+                                            }
+                                        },
+                                    };
+                                    cellSet(cur, rest)
+                                } else {
+                                    cellSet(cur, Nil)
+                                }
+                            },
+                            Nil -> (),
+                        }
+                    };
+                    match cellGet(solved) {
+                        Some(bOut) -> Ok(bOut),
+                        None -> match cellGet(firstErr) {
+                            Some(e) -> Err(e),
+                            None -> Err(typeErr(callSpan, "auto-borrow unification failed")),
+                        },
+                    }
+                },
+            }
+        },
+    }
+}
+
 def unwrapToForeignPtrExpr(ctx: InferCtx, sp: Span, expr: Form, rawTy: Type, visiting: List String): Form = {
     let ty = zonkType(ctx.subst, rawTy);
     match ty {
@@ -2458,7 +2888,7 @@ def unwrapToForeignPtrExpr(ctx: InferCtx, sp: Span, expr: Form, rawTy: Type, vis
                                         Some(Cons(fnm, Nil)) ->
                                             mkTypedForm(sp, ScmMono(instFt), ExField(expr, fnm)),
                                         _ -> {
-                                            let tmpNm = freshAutoBorrowName(ctx, "__ab_u");
+                                            let tmpNm = freshAutoBorrowName(ctx, "$ab_u");
                                             let bodyForm = mkTypedForm(sp, ScmMono(instFt), ExVar(tmpNm));
                                             let arm = MkMatchArm {
                                                 pat: PatCtor(vi.vname, [PatVar(tmpNm, sp)]),
@@ -2539,7 +2969,7 @@ def desugarAutoBorrowApply(
     let (useCallee, bindCallee) = match ic.node {
         ExVar(_) -> (ic, None),
         _ -> {
-            let cNm = freshAutoBorrowName(ctx, "__ab_fn");
+            let cNm = freshAutoBorrowName(ctx, "$ab_fn");
             let cTy = zonkType(ctx.subst, schemeBody(ic.ty));
             (mkTypedForm(ic.pos, ScmMono(cTy), ExVar(cNm)), Some((cNm, cTy, ic)))
         },
@@ -2557,11 +2987,11 @@ def desugarAutoBorrowApply(
         match (cellGet(ca), cellGet(cp), cellGet(cb)) {
             (Cons(aForm, ra), Cons(pTy, rp), Cons(isB, rb)) -> {
                 let aTy = zonkType(ctx.subst, schemeBody(aForm.ty));
-                let aNm = freshAutoBorrowName(ctx, "__ab_a");
+                let aNm = freshAutoBorrowName(ctx, "$ab_a");
                 cellSet(argBindsRev, Cons((aNm, aTy, aForm), cellGet(argBindsRev)));
                 let aRef = mkTypedForm(aForm.pos, ScmMono(aTy), ExVar(aNm));
                 if (isB) {
-                    let bpNm = freshAutoBorrowName(ctx, "__ab_p");
+                    let bpNm = freshAutoBorrowName(ctx, "$ab_p");
                     let fpExpr = unwrapToForeignPtrExpr(ctx, aForm.pos, aRef, aTy, Nil);
                     let bpRef = mkTypedForm(aForm.pos, ScmMono(TyCon("ScopedPtr")), ExVar(bpNm));
                     let wrapped = wrapFromScopedPtrExpr(ctx, aForm.pos, bpRef, pTy, Nil);
@@ -2589,7 +3019,7 @@ def desugarAutoBorrowApply(
                     ExAbs([MkVarDecl { vname: bpNm, vscm: ScmMono(TyCon("ScopedPtr")) }], None, cellGet(body))
                 );
                 let withFpTy = TyArr(TyCon("$Shared"), [TyCon("ForeignPtr"), lamTy], resZ);
-                let withFpFn = mkTypedForm(bsp, ScmMono(withFpTy), ExVar("withForeignPtr"));
+                let withFpFn = mkTypedForm(bsp, ScmMono(withFpTy), ExVar("$builtin.withForeignPtr"));
                 cellSet(body, mkTypedForm(sp, ScmMono(resZ), ExApply(withFpFn, [fpExpr, lam])));
                 cellSet(curB, rb)
             },
@@ -3366,59 +3796,78 @@ def inferForm(ctx: InferCtx, env: TypeEnv, f: Form): Result Form String = {
             let hasAutoBorrow = cellNew(false);
             let autoBorrowFlagsRev = cellNew(Nil);
             let autoBorrowParamTys = cellNew(Nil);
-            let unifyArgTys =
-                match zonkType(ctx.subst, schemeBody(ic.ty)) {
-                    TyArr(_, extPs, _) ->
-                        if (listLen(extPs) == listLen(cellGet(argTys))) {
-                            cellSet(autoBorrowParamTys, extPs);
-                            let outRev = cellNew(Nil);
-                            let cp = cellNew(extPs);
-                            let ca = cellNew(cellGet(argTys));
-                            while (match (cellGet(cp), cellGet(ca)) { (Cons(_, _), Cons(_, _)) -> true, _ -> false }) {
-                                match (cellGet(cp), cellGet(ca)) {
-                                    (Cons(ep, rp), Cons(at, ra)) -> {
-                                        let zep = zonkType(ctx.subst, ep);
-                                        let zat = zonkType(ctx.subst, at);
-                                        let (adj, didBorrow) = match (zep, zat) {
-                                            (TyCon("ScopedPtr"), TyCon("ForeignPtr")) -> (TyCon("ScopedPtr"), true),
-                                            _ -> match (unwrapTransparentNewtype(ctx.adtReg, zep), unwrapTransparentNewtype(ctx.adtReg, zat)) {
-                                                (TyCon("ScopedPtr"), TyCon("ForeignPtr")) -> (ep, true),
-                                                _ -> (at, false),
-                                            },
-                                        };
-                                        if (didBorrow) cellSet(hasAutoBorrow, true) else ();
-                                        cellSet(autoBorrowFlagsRev, Cons(didBorrow, cellGet(autoBorrowFlagsRev)));
-                                        cellSet(outRev, Cons(adj, cellGet(outRev)));
-                                        cellSet(cp, rp);
-                                        cellSet(ca, ra)
-                                    },
-                                    _ -> (),
-                                }
-                            };
-                            listRev(cellGet(outRev))
-                        } else cellGet(argTys),
-                    _ -> cellGet(argTys),
-                };
             match zonkType(ctx.subst, schemeBody(ic.ty)) {
-                TyArr(fnMode, fnParamTys, fnRetTy) if (listLen(fnParamTys) == listLen(unifyArgTys)) -> {
+                TyArr(fnMode, fnParamTys, fnRetTy) if (listLen(fnParamTys) == listLen(cellGet(argTys))) -> {
+                    cellSet(autoBorrowParamTys, fnParamTys);
                     unifyTypes(ctx.subst, fnMode, callMode, sp)?;
-                    let cp = cellNew(fnParamTys);
-                    let ca = cellNew(unifyArgTys);
-                    let cf = cellNew(cellGet(iargs));
-                    while (match (cellGet(cp), cellGet(ca)) { (Cons(_, _), Cons(_, _)) -> true, _ -> false }) {
-                        match (cellGet(cp), cellGet(ca), cellGet(cf)) {
+                    let nArgs = listLen(fnParamTys);
+                    let resolvedFlags = arrayNew(nArgs, false);
+                    let borrowFlagsArr = arrayNew(nArgs, false);
+                    // Pass 1: unify all arguments that cannot possibly be auto-borrowed
+                    // (either actual does not unwrap to ForeignPtr, or param is concrete and does not unwrap to ScopedPtr).
+                    let cp1 = cellNew(fnParamTys);
+                    let ca1 = cellNew(cellGet(argTys));
+                    let cf1 = cellNew(cellGet(iargs));
+                    let i1 = cellNew(0);
+                    while (match (cellGet(cp1), cellGet(ca1)) { (Cons(_, _), Cons(_, _)) -> true, _ -> false }) {
+                        match (cellGet(cp1), cellGet(ca1), cellGet(cf1)) {
                             (Cons(pt, rp), Cons(at, ra), Cons(af, rf)) -> {
-                                unifyTypes(ctx.subst, pt, at, af.pos)?;
-                                cellSet(cp, rp);
-                                cellSet(ca, ra);
-                                cellSet(cf, rf)
+                                let idx = cellGet(i1);
+                                let zpt = zonkType(ctx.subst, pt);
+                                let zat = zonkType(ctx.subst, at);
+                                let isFpArg = match unwrapTransparentNewtype(ctx.adtReg, zat) {
+                                    TyCon("ForeignPtr") -> true,
+                                    _ -> false,
+                                };
+                                let unwrappedPt = unwrapTransparentNewtype(ctx.adtReg, zpt);
+                                let paramCouldBorrow = match unwrappedPt {
+                                    TyCon("ScopedPtr") -> true,
+                                    _ -> isUnresolvedHeadType(unwrappedPt),
+                                };
+                                if (!(isFpArg && paramCouldBorrow)) {
+                                    unifyTypes(ctx.subst, pt, at, af.pos)?;
+                                    arraySet(resolvedFlags, idx, true)
+                                } else ();
+                                cellSet(i1, idx + 1);
+                                cellSet(cp1, rp);
+                                cellSet(ca1, ra);
+                                cellSet(cf1, rf)
                             },
-                            _ -> { cellSet(cp, Nil); cellSet(ca, Nil) },
+                            _ -> { cellSet(cp1, Nil); cellSet(ca1, Nil) },
                         }
+                    };
+                    let trackedVars = collectReachableSubstVars(ctx.subst, listAppend(fnParamTys, cellGet(argTys)));
+                    let budget = cellNew(256);
+                    let hitBudget = cellNew(false);
+                    let finalBorrowArr = match solveDeferredAutoBorrow(
+                        ctx.adtReg,
+                        ctx.subst,
+                        trackedVars,
+                        fnParamTys,
+                        cellGet(argTys),
+                        cellGet(iargs),
+                        resolvedFlags,
+                        borrowFlagsArr,
+                        nArgs,
+                        sp,
+                        budget,
+                        hitBudget
+                    ) {
+                        Ok(arr) -> Ok(arr),
+                        Err(e) ->
+                            if (cellGet(hitBudget)) Err(typeErr(sp, "auto-borrow type inference search limit exceeded; add an explicit type annotation"))
+                            else Err(e),
+                    }?;
+                    let bi = cellNew(0);
+                    while (cellGet(bi) < nArgs) {
+                        let b = arrayGet(finalBorrowArr, cellGet(bi));
+                        if (b) cellSet(hasAutoBorrow, true) else ();
+                        cellSet(autoBorrowFlagsRev, Cons(b, cellGet(autoBorrowFlagsRev)));
+                        cellSet(bi, cellGet(bi) + 1)
                     };
                     unifyTypes(ctx.subst, fnRetTy, retVar, sp)?
                 },
-                _ -> unifyTypes(ctx.subst, schemeBody(ic.ty), TyArr(callMode, unifyArgTys, retVar), sp)?,
+                _ -> unifyTypes(ctx.subst, schemeBody(ic.ty), TyArr(callMode, cellGet(argTys), retVar), sp)?,
             };
             let resZ = zonkType(ctx.subst, retVar);
             let _ = match ic.node {

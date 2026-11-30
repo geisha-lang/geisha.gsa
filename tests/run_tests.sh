@@ -9224,4 +9224,64 @@ fi
 echo 'PASS [ab_escape_closure]: rejected escaping $Scoped closure from auto-borrowed call'
 PASS=$((PASS + 1))
 
+cat > "$TMP_DIR/ab_phantom_mismatch.gsa" << 'EOF'
+data TagA { TagA }
+data TagB { TagB }
+data Id a (ForeignPtr)
+data Ref a (ScopedPtr)
+def readB(r: Ref TagB): Int = match r { Ref(p) -> scopedPtrReadI32Le(p, 0) }
+def main(): Void = {
+    let a: Id TagA = Id(foreignPtrAlloc(intToI64(16)));
+    let _ = readB(a);
+    ()
+}
+EOF
+if "$GEISHA_BIN" check "$TMP_DIR/ab_phantom_mismatch.gsa" >/dev/null 2>&1; then
+    echo "FAIL [ab_phantom_mismatch]: Id TagA should not auto-borrow as Ref TagB" >&2
+    exit 1
+fi
+echo "PASS [ab_phantom_mismatch]: rejected mismatched phantom type tags (Id TagA -> Ref TagB)"
+PASS=$((PASS + 1))
+
+cat > "$TMP_DIR/ab_firstclass_cellset_escape.gsa" << 'EOF'
+def main(): Void = {
+    let fp = foreignPtrAlloc(intToI64(16));
+    let _ = withForeignPtr(fp, (p) -> {
+        let mk = cellNew;
+        let set = cellSet;
+        let c = mk(p);
+        set(c, p);
+        0
+    });
+    ()
+}
+EOF
+if "$GEISHA_BIN" check "$TMP_DIR/ab_firstclass_cellset_escape.gsa" >/dev/null 2>&1; then
+    echo "FAIL [ab_firstclass_cellset_escape]: first-class cellNew/cellSet storing ScopedPtr should be rejected" >&2
+    exit 1
+fi
+echo "PASS [ab_firstclass_cellset_escape]: rejected first-class cellNew/cellSet storing ScopedPtr"
+PASS=$((PASS + 1))
+
+cat > "$TMP_DIR/ab_firstclass_arrayset_escape.gsa" << 'EOF'
+def storeVia(setter: (MutArray a, Int, a) -> Void, arr: MutArray a, x: a): Void =
+    setter(arr, 0, x)
+def main(): Void = {
+    let fp = foreignPtrAlloc(intToI64(16));
+    let _ = withForeignPtr(fp, (p) -> {
+        let mk = arrayNew;
+        let arr = mk(1, p);
+        storeVia(arraySet, arr, p);
+        0
+    });
+    ()
+}
+EOF
+if "$GEISHA_BIN" check "$TMP_DIR/ab_firstclass_arrayset_escape.gsa" >/dev/null 2>&1; then
+    echo "FAIL [ab_firstclass_arrayset_escape]: first-class arrayNew/arraySet storing ScopedPtr should be rejected" >&2
+    exit 1
+fi
+echo "PASS [ab_firstclass_arrayset_escape]: rejected first-class arrayNew/arraySet storing ScopedPtr"
+PASS=$((PASS + 1))
+
 echo "All $PASS end-to-end test suites passed!"
