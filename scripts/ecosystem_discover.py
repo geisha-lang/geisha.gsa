@@ -131,6 +131,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, default=CONFIG_PATH)
     parser.add_argument("--repo", default="", help="Optional single repository name to filter")
+    parser.add_argument("--linux-shards", type=int, default=4, help="Number of Linux runner shards")
     parser.add_argument("--github-output", type=Path, default=None, help="Path to $GITHUB_OUTPUT")
     args = parser.parse_args()
 
@@ -145,9 +146,29 @@ def main() -> int:
     linux_targets = [t for t in targets if t["os"].startswith("ubuntu")]
     macos_targets = [t for t in targets if t["os"].startswith("macos")]
 
+    # Group Linux targets into balanced shards (keeping heavy/shared-dep targets like duckdb together)
+    num_shards = max(1, min(args.linux_shards, len(linux_targets))) if linux_targets else 0
+    linux_shards: list[dict[str, Any]] = []
+    if num_shards > 0:
+        buckets: list[list[dict[str, Any]]] = [[] for _ in range(num_shards)]
+        ordered_linux = sorted(
+            linux_targets,
+            key=lambda t: (0 if "duckdb" in t["deps"] else 1, -len(t["deps"]), t["repo"]),
+        )
+        for idx, t in enumerate(ordered_linux):
+            buckets[idx % num_shards].append(t)
+        for idx, b in enumerate(buckets):
+            deps = sorted({d for t in b for d in t["deps"]})
+            linux_shards.append({
+                "shard": idx + 1,
+                "label": f"linux-shard-{idx + 1}/{num_shards} ({len(b)} repos)",
+                "deps": deps,
+                "targets": b,
+            })
+
     print(
         f"Discovered {len(targets)} ecosystem targets "
-        f"({len(linux_targets)} Linux, {len(macos_targets)} macOS):"
+        f"({len(linux_targets)} Linux in {num_shards} shards, {len(macos_targets)} macOS):"
     )
     for t in targets:
         deps_str = ",".join(t["deps"]) if t["deps"] else "none"
@@ -156,6 +177,7 @@ def main() -> int:
     if args.github_output:
         with args.github_output.open("a", encoding="utf-8") as fh:
             fh.write(f"linux_matrix={json.dumps(linux_targets, separators=(',', ':'))}\n")
+            fh.write(f"linux_shards={json.dumps(linux_shards, separators=(',', ':'))}\n")
             fh.write(f"macos_matrix={json.dumps(macos_targets, separators=(',', ':'))}\n")
             fh.write(f"has_linux={'true' if linux_targets else 'false'}\n")
             fh.write(f"has_macos={'true' if macos_targets else 'false'}\n")

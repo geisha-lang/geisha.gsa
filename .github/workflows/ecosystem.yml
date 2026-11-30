@@ -51,6 +51,7 @@ jobs:
     runs-on: ubuntu-24.04
     outputs:
       linux_matrix: ${{ steps.scan.outputs.linux_matrix }}
+      linux_shards: ${{ steps.scan.outputs.linux_shards }}
       macos_matrix: ${{ steps.scan.outputs.macos_matrix }}
       has_linux: ${{ steps.scan.outputs.has_linux }}
       has_macos: ${{ steps.scan.outputs.has_macos }}
@@ -113,8 +114,8 @@ jobs:
           path: toolchain/
           retention-days: 1
 
-  build-toolchain-macos:
-    name: Build Compiler Artifact (darwin-arm64)
+  macos-ecosystem:
+    name: Ecosystem (macos-arm64)
     needs: discover
     if: needs.discover.outputs.has_macos == 'true'
     runs-on: macos-15
@@ -155,17 +156,68 @@ jobs:
       - name: Build Stage-2 Geisha compiler & Apple/Wasm runtimes
         run: |
           make runtime wasm-runtime runtime-ios-sim stage1 stage2
-          mkdir -p toolchain/bin toolchain/lib
-          cp build/geisha2 toolchain/bin/geisha
-          cp build/libgeisha_runtime.a toolchain/lib/libgeisha_runtime.a
-          cp build/wasm_rt.o toolchain/lib/wasm_rt.o
-          cp build/libgeisha_runtime_ios_sim.a toolchain/lib/libgeisha_runtime_ios_sim.a
+          mkdir -p "$HOME/.geisha/bin" "$HOME/.geisha/lib"
+          cp build/geisha2 "$HOME/.geisha/bin/geisha"
+          chmod +x "$HOME/.geisha/bin/geisha"
+          cp build/libgeisha_runtime.a "$HOME/.geisha/lib/libgeisha_runtime.a"
+          cp build/wasm_rt.o "$HOME/.geisha/lib/wasm_rt.o"
+          cp build/libgeisha_runtime_ios_sim.a "$HOME/.geisha/lib/libgeisha_runtime_ios_sim.a"
+          echo "$HOME/.geisha/bin" >> "$GITHUB_PATH"
 
-      - name: Upload macOS toolchain artifact
+      - name: Run macOS ecosystem checks
+        env:
+          MACOS_TARGETS: ${{ needs.discover.outputs.macos_matrix }}
+          MACOSX_DEPLOYMENT_TARGET: "14.0"
+        run: |
+          python3 - <<'PY'
+          import json, os, re, subprocess, sys
+
+          targets = json.loads(os.environ["MACOS_TARGETS"])
+          os.makedirs("result", exist_ok=True)
+          os.makedirs("eco_work", exist_ok=True)
+          failed = []
+
+          for idx, t in enumerate(targets):
+              label = t["label"]
+              repo = t["repo"]
+              branch = t["default_branch"]
+              repo_dir = os.path.join("eco_work", f"{idx}_{repo}")
+              print(f"::group::Ecosystem ({label})")
+              subprocess.run(
+                  ["git", "clone", "--depth", "1", "--branch", branch,
+                   f"https://github.com/geisha-lang/{repo}.git", repo_dir],
+                  check=True,
+              )
+              sha = subprocess.check_output(
+                  ["git", "-C", repo_dir, "rev-parse", "--short", "HEAD"],
+                  text=True,
+              ).strip()
+              res = subprocess.run(["bash", "-c", t["cmd"]], cwd=repo_dir)
+              outcome = "success" if res.returncode == 0 else "failure"
+              if res.returncode != 0:
+                  failed.append(label)
+              safe = re.sub(r"[^A-Za-z0-9._-]+", "_", label)
+              with open(os.path.join("result", f"{safe}.json"), "w", encoding="utf-8") as f:
+                  json.dump({
+                      "label": label,
+                      "repo": repo,
+                      "os": t["os"],
+                      "sha": sha,
+                      "outcome": outcome,
+                  }, f)
+              print("::endgroup::")
+
+          if failed:
+              print(f"macOS ecosystem targets failed: {failed}", file=sys.stderr)
+              sys.exit(1)
+          PY
+
+      - name: Upload result markers
+        if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: geisha-toolchain-macos
-          path: toolchain/
+          name: eco-result-macos
+          path: result/*.json
           retention-days: 1
 
   test-linux:
@@ -176,7 +228,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include: ${{ fromJson(needs.discover.outputs.linux_matrix) }}
+        include: ${{ fromJson(needs.discover.outputs.linux_shards) }}
     steps:
       - name: Download Geisha toolchain
         uses: actions/download-artifact@v4
@@ -190,7 +242,7 @@ jobs:
           echo "$HOME/.geisha/bin" >> "$GITHUB_PATH"
 
       - name: Set up Node.js (when required)
-        if: contains(matrix.deps, 'node')
+        if: contains(join(matrix.deps, ' '), 'node')
         uses: actions/setup-node@v4
         with:
           node-version: "22"
@@ -222,45 +274,54 @@ jobs:
             rm -rf "$TMP_DUCK"
           fi
 
-      - name: Clone geisha-lang/${{ matrix.repo }}
-        id: clone
-        run: |
-          git clone --depth 1 --branch "${{ matrix.default_branch }}" "https://github.com/geisha-lang/${{ matrix.repo }}.git" repo
-          SHA="$(git -C repo rev-parse --short HEAD)"
-          echo "sha=${SHA}" >> "$GITHUB_OUTPUT"
-
       - name: Run ecosystem checks for ${{ matrix.label }}
-        id: check
-        working-directory: repo
-        run: |
-          ${{ matrix.cmd }}
-
-      - name: Record result
-        if: always()
         env:
-          LABEL: ${{ matrix.label }}
-          REPO: ${{ matrix.repo }}
-          OS: ${{ matrix.os }}
-          SHA: ${{ steps.clone.outputs.sha }}
-          OUTCOME: ${{ steps.check.outcome }}
+          SHARD_TARGETS: ${{ toJson(matrix.targets) }}
         run: |
-          mkdir -p result
-          export SAFE_NAME="$(printf '%s' "$LABEL" | tr -cs 'A-Za-z0-9._-' '_')"
           python3 - <<'PY'
-          import json, os
-          out_path = os.path.join("result", os.environ["SAFE_NAME"] + ".json")
-          with open(out_path, "w", encoding="utf-8") as f:
-              json.dump({
-                  "label": os.environ["LABEL"],
-                  "repo": os.environ["REPO"],
-                  "os": os.environ["OS"],
-                  "sha": os.environ["SHA"],
-                  "outcome": os.environ["OUTCOME"],
-              }, f)
-          PY
-        shell: bash
+          import concurrent.futures, json, os, re, subprocess, sys
 
-      - name: Upload result marker
+          targets = json.loads(os.environ["SHARD_TARGETS"])
+          os.makedirs("result", exist_ok=True)
+          os.makedirs("eco_work", exist_ok=True)
+
+          failed = []
+          for idx, t in enumerate(targets):
+              label = t["label"]
+              repo = t["repo"]
+              branch = t["default_branch"]
+              repo_dir = os.path.join("eco_work", f"{idx}_{repo}")
+              print(f"::group::Ecosystem ({label})")
+              subprocess.run(
+                  ["git", "clone", "--depth", "1", "--branch", branch,
+                   f"https://github.com/geisha-lang/{repo}.git", repo_dir],
+                  check=True,
+              )
+              sha = subprocess.check_output(
+                  ["git", "-C", repo_dir, "rev-parse", "--short", "HEAD"],
+                  text=True,
+              ).strip()
+              res = subprocess.run(["bash", "-c", t["cmd"]], cwd=repo_dir)
+              outcome = "success" if res.returncode == 0 else "failure"
+              if res.returncode != 0:
+                  failed.append(label)
+              safe = re.sub(r"[^A-Za-z0-9._-]+", "_", label)
+              with open(os.path.join("result", f"{safe}.json"), "w", encoding="utf-8") as f:
+                  json.dump({
+                      "label": label,
+                      "repo": repo,
+                      "os": t["os"],
+                      "sha": sha,
+                      "outcome": outcome,
+                  }, f)
+              print("::endgroup::")
+
+          if failed:
+              print(f"Linux ecosystem targets failed: {failed}", file=sys.stderr)
+              sys.exit(1)
+          PY
+
+      - name: Upload result markers
         if: always()
         uses: actions/upload-artifact@v4
         with:
@@ -268,92 +329,9 @@ jobs:
           path: result/*.json
           retention-days: 1
 
-  test-macos:
-    name: Ecosystem (${{ matrix.label }})
-    needs: [discover, build-toolchain-macos]
-    if: needs.discover.outputs.has_macos == 'true'
-    runs-on: macos-15
-    strategy:
-      fail-fast: false
-      matrix:
-        include: ${{ fromJson(needs.discover.outputs.macos_matrix) }}
-    steps:
-      - name: Download Geisha toolchain
-        uses: actions/download-artifact@v4
-        with:
-          name: geisha-toolchain-macos
-          path: ~/.geisha
-
-      - name: Configure Geisha & LLVM PATH
-        env:
-          HOMEBREW_NO_AUTO_UPDATE: "1"
-          HOMEBREW_NO_INSTALL_CLEANUP: "1"
-        run: |
-          chmod +x "$HOME/.geisha/bin/geisha"
-          echo "$HOME/.geisha/bin" >> "$GITHUB_PATH"
-          command -v xz >/dev/null 2>&1 || brew install xz
-          if [[ " ${{ join(matrix.deps, ' ') }} " == *" wasm "* ]]; then
-            brew list llvm >/dev/null 2>&1 || brew install llvm
-            brew list lld >/dev/null 2>&1 || brew install lld
-            if [ -d /opt/homebrew/opt/llvm/bin ]; then
-              echo "/opt/homebrew/opt/llvm/bin" >> "$GITHUB_PATH"
-            fi
-            if [ -d /opt/homebrew/opt/lld/bin ]; then
-              echo "/opt/homebrew/opt/lld/bin" >> "$GITHUB_PATH"
-            fi
-          fi
-
-      - name: Clone geisha-lang/${{ matrix.repo }}
-        id: clone
-        run: |
-          git clone --depth 1 --branch "${{ matrix.default_branch }}" "https://github.com/geisha-lang/${{ matrix.repo }}.git" repo
-          SHA="$(git -C repo rev-parse --short HEAD)"
-          echo "sha=${SHA}" >> "$GITHUB_OUTPUT"
-
-      - name: Run ecosystem checks for ${{ matrix.label }}
-        id: check
-        working-directory: repo
-        env:
-          MACOSX_DEPLOYMENT_TARGET: "14.0"
-        run: |
-          ${{ matrix.cmd }}
-
-      - name: Record result
-        if: always()
-        env:
-          LABEL: ${{ matrix.label }}
-          REPO: ${{ matrix.repo }}
-          OS: ${{ matrix.os }}
-          SHA: ${{ steps.clone.outputs.sha }}
-          OUTCOME: ${{ steps.check.outcome }}
-        run: |
-          mkdir -p result
-          export SAFE_NAME="$(printf '%s' "$LABEL" | tr -cs 'A-Za-z0-9._-' '_')"
-          python3 - <<'PY'
-          import json, os
-          out_path = os.path.join("result", os.environ["SAFE_NAME"] + ".json")
-          with open(out_path, "w", encoding="utf-8") as f:
-              json.dump({
-                  "label": os.environ["LABEL"],
-                  "repo": os.environ["REPO"],
-                  "os": os.environ["OS"],
-                  "sha": os.environ["SHA"],
-                  "outcome": os.environ["OUTCOME"],
-              }, f)
-          PY
-        shell: bash
-
-      - name: Upload result marker
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: eco-result-macos-${{ strategy.job-index }}
-          path: result/*.json
-          retention-days: 1
-
   summary:
     name: Ecosystem Summary
-    needs: [discover, build-toolchain-linux, build-toolchain-macos, test-linux, test-macos]
+    needs: [discover, build-toolchain-linux, test-linux, macos-ecosystem]
     if: always()
     runs-on: ubuntu-24.04
     steps:
@@ -368,9 +346,8 @@ jobs:
       - name: Render Ecosystem Summary
         env:
           LINUX_BUILD: ${{ needs.build-toolchain-linux.result }}
-          MACOS_BUILD: ${{ needs.build-toolchain-macos.result }}
+          MACOS_ECOSYSTEM: ${{ needs.macos-ecosystem.result }}
           LINUX_TEST: ${{ needs.test-linux.result }}
-          MACOS_TEST: ${{ needs.test-macos.result }}
         run: |
           python3 - <<'PY'
           import glob, json, os, sys
@@ -411,7 +388,7 @@ jobs:
                   f.write(summary_text)
 
           bad_jobs = [
-              k for k in ("LINUX_BUILD", "MACOS_BUILD", "LINUX_TEST", "MACOS_TEST")
+              k for k in ("LINUX_BUILD", "MACOS_ECOSYSTEM", "LINUX_TEST")
               if os.environ.get(k) not in ("success", "skipped")
           ]
           if failed or bad_jobs:
