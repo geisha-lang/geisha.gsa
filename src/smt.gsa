@@ -1,0 +1,315 @@
+// Structured SMT-LIB2 Representation & Rendering (`smt`)
+//
+// Provides typed SMT sorts, declarations, terms, and symbolic-state binding
+// variants for `verify.gsa`, eliminating raw declaration/quantifier string
+// concatenation, sentinel strings, and substring-based symbol scanning.
+
+use std.option.{Option, Some, None}
+use std.buf.{bufNew, bufPushStr, bufPushByte, bufToString}
+use std.str.{intToStr}
+
+// ============================================================================
+// SMT Sorts & Symbolic State Value Variants
+// ============================================================================
+
+/// SMT-LIB2 sort representation.
+pub data SmtSort {
+    SmtBv(Int),
+    SmtBool,
+    SmtArray(SmtSort, SmtSort),
+}
+
+/// Sort of a mutable `Cell` or `Array` element location in `SymState`.
+pub data LocSort {
+    LocScalar(SmtSort),
+    LocNonScalar,
+}
+
+/// Abstract value stored in a `Cell` location in `SymState`.
+pub data CellVal {
+    CellKnown(String),
+    CellUnknownNonScalar,
+}
+
+pub instance Eq CellVal {
+    def eq(a, b) = match (a, b) {
+        (CellKnown(xa), CellKnown(xb)) -> xa == xb,
+        (CellUnknownNonScalar, CellUnknownNonScalar) -> true,
+        _ -> false,
+    }
+}
+
+/// Abstract memory value stored in an `Array` location in `SymState`.
+pub data ArrMemVal {
+    ArrMemKnown(String),
+    ArrMemNonScalar,
+}
+
+pub instance Eq ArrMemVal {
+    def eq(a, b) = match (a, b) {
+        (ArrMemKnown(xa), ArrMemKnown(xb)) -> xa == xb,
+        (ArrMemNonScalar, ArrMemNonScalar) -> true,
+        _ -> false,
+    }
+}
+
+/// Variable binding in `SymState`: either a modeled SMT symbol/locId or unmodeled.
+pub data SmtSymKind {
+    SymModeled(String),
+    SymUnmodeled,
+}
+
+pub def smtSortBv32(): SmtSort = SmtBv(32)
+pub def smtSortBv64(): SmtSort = SmtBv(64)
+pub def smtSortArr32(elem: SmtSort): SmtSort = SmtArray(SmtBv(32), elem)
+
+pub def smtSortEq(a: SmtSort, b: SmtSort): Bool = match (a, b) {
+    (SmtBv(ba), SmtBv(bb)) -> ba == bb,
+    (SmtBool, SmtBool) -> true,
+    (SmtArray(ia, ea), SmtArray(ib, eb)) -> smtSortEq(ia, ib) && smtSortEq(ea, eb),
+    _ -> false,
+}
+
+pub def renderSmtSort(s: SmtSort): String = match s {
+    SmtBv(bits) -> "(_ BitVec " + intToStr(bits) + ")",
+    SmtBool -> "Bool",
+    SmtArray(idx, elem) -> "(Array " + renderSmtSort(idx) + " " + renderSmtSort(elem) + ")",
+}
+
+// ============================================================================
+// SMT Declarations
+// ============================================================================
+
+/// Top-level SMT-LIB2 symbol declaration.
+pub data SmtDecl {
+    SmtDeclConst(String, SmtSort),
+    SmtDeclFun(String, List SmtSort, SmtSort),
+}
+
+pub def smtDeclSym(d: SmtDecl): String = match d {
+    SmtDeclConst(sym, _) -> sym,
+    SmtDeclFun(sym, _, _) -> sym,
+}
+
+pub def smtSortListEq(xs: List SmtSort, ys: List SmtSort): Bool = match (xs, ys) {
+    (Nil, Nil) -> true,
+    (Cons(x, rx), Cons(y, ry)) -> smtSortEq(x, y) && smtSortListEq(rx, ry),
+    _ -> false,
+}
+
+pub def smtDeclEq(a: SmtDecl, b: SmtDecl): Bool = match (a, b) {
+    (SmtDeclConst(sa, ta), SmtDeclConst(sb, tb)) -> sa == sb && smtSortEq(ta, tb),
+    (SmtDeclFun(sa, pa, ra), SmtDeclFun(sb, pb, rb)) ->
+        sa == sb && smtSortListEq(pa, pb) && smtSortEq(ra, rb),
+    _ -> false,
+}
+
+pub def renderSmtDecl(d: SmtDecl): String = match d {
+    SmtDeclConst(sym, sort) ->
+        "(declare-const " + sym + " " + renderSmtSort(sort) + ")",
+    SmtDeclFun(sym, paramSorts, retSort) -> {
+        let b = bufNew();
+        bufPushStr(b, "(declare-fun ");
+        bufPushStr(b, sym);
+        bufPushStr(b, " (");
+        let cur = cellNew(paramSorts);
+        let first = cellNew(true);
+        while (match cellGet(cur) { Nil -> false, _ -> true }) {
+            match cellGet(cur) {
+                Cons(ps, r) -> {
+                    if (!cellGet(first)) bufPushByte(b, 32) else cellSet(first, false);
+                    bufPushStr(b, renderSmtSort(ps));
+                    cellSet(cur, r)
+                },
+                Nil -> (),
+            }
+        };
+        bufPushStr(b, ") ");
+        bufPushStr(b, renderSmtSort(retSort));
+        bufPushByte(b, 41);
+        bufToString(b)
+    },
+}
+
+pub def smtDeclListHas(decls: List SmtDecl, target: SmtDecl): Bool = match decls {
+    Nil -> false,
+    Cons(d, r) -> if (smtDeclEq(d, target)) true else smtDeclListHas(r, target),
+}
+
+pub def ensureDeclOnce(decls: List SmtDecl, decl: SmtDecl): List SmtDecl =
+    if (smtDeclListHas(decls, decl)) decls else Cons(decl, decls)
+
+pub def smtDeclStrLen(): SmtDecl =
+    SmtDeclFun("__uf_strLen", [SmtBv(32)], SmtBv(31))
+
+pub def smtDeclStrByteAt(): SmtDecl =
+    SmtDeclFun("__uf_strByteAt", [SmtBv(32), SmtBv(32)], SmtBv(8))
+
+pub def ensureStrLenDecl(decls: List SmtDecl): List SmtDecl =
+    ensureDeclOnce(decls, smtDeclStrLen())
+
+pub def ensureStrByteAtDecl(decls: List SmtDecl): List SmtDecl =
+    ensureDeclOnce(ensureStrLenDecl(decls), smtDeclStrByteAt())
+
+// ============================================================================
+// SMT Terms & Exact Identifier Scanning
+// ============================================================================
+
+/// Structured SMT-LIB2 term AST.
+pub data SmtTerm {
+    SmtRaw(String),
+    SmtSym(String),
+    SmtLit(String),
+    SmtApp(String, List SmtTerm),
+    SmtIndexedApp(String, List Int, List SmtTerm),
+    SmtLet(List (String, SmtTerm), SmtTerm),
+    SmtQuant(Bool, String, SmtSort, SmtTerm),
+    SmtAsConst(SmtSort, SmtSort, SmtTerm),
+}
+
+pub def renderSmtTerm(t: SmtTerm): String = match t {
+    SmtRaw(s) -> s,
+    SmtSym(name) -> name,
+    SmtLit(raw) -> raw,
+    SmtApp(op, args) -> match args {
+        Nil -> op,
+        _ -> {
+            let b = bufNew();
+            bufPushByte(b, 40);
+            bufPushStr(b, op);
+            let cur = cellNew(args);
+            while (match cellGet(cur) { Nil -> false, _ -> true }) {
+                match cellGet(cur) {
+                    Cons(a, r) -> {
+                        bufPushByte(b, 32);
+                        bufPushStr(b, renderSmtTerm(a));
+                        cellSet(cur, r)
+                    },
+                    Nil -> (),
+                }
+            };
+            bufPushByte(b, 41);
+            bufToString(b)
+        },
+    },
+    SmtIndexedApp(op, idxs, args) -> {
+        let b = bufNew();
+        bufPushStr(b, "((_ ");
+        bufPushStr(b, op);
+        let ci = cellNew(idxs);
+        while (match cellGet(ci) { Nil -> false, _ -> true }) {
+            match cellGet(ci) {
+                Cons(idx, ri) -> {
+                    bufPushByte(b, 32);
+                    bufPushStr(b, intToStr(idx));
+                    cellSet(ci, ri)
+                },
+                Nil -> (),
+            }
+        };
+        bufPushByte(b, 41);
+        let ca = cellNew(args);
+        while (match cellGet(ca) { Nil -> false, _ -> true }) {
+            match cellGet(ca) {
+                Cons(a, ra) -> {
+                    bufPushByte(b, 32);
+                    bufPushStr(b, renderSmtTerm(a));
+                    cellSet(ca, ra)
+                },
+                Nil -> (),
+            }
+        };
+        bufPushByte(b, 41);
+        bufToString(b)
+    },
+    SmtLet(bindings, body) -> {
+        let b = bufNew();
+        bufPushStr(b, "(let (");
+        let cb = cellNew(bindings);
+        let first = cellNew(true);
+        while (match cellGet(cb) { Nil -> false, _ -> true }) {
+            match cellGet(cb) {
+                Cons((v, rhs), rb) -> {
+                    if (!cellGet(first)) bufPushByte(b, 32) else cellSet(first, false);
+                    bufPushByte(b, 40);
+                    bufPushStr(b, v);
+                    bufPushByte(b, 32);
+                    bufPushStr(b, renderSmtTerm(rhs));
+                    bufPushByte(b, 41);
+                    cellSet(cb, rb)
+                },
+                Nil -> (),
+            }
+        };
+        bufPushStr(b, ") ");
+        bufPushStr(b, renderSmtTerm(body));
+        bufPushByte(b, 41);
+        bufToString(b)
+    },
+    SmtQuant(isForall, varSym, varSort, body) -> {
+        let qkw = if (isForall) "forall" else "exists";
+        "(" + qkw + " ((" + varSym + " " + renderSmtSort(varSort) + ")) " + renderSmtTerm(body) + ")"
+    },
+    SmtAsConst(idxSort, elemSort, val) ->
+        "((as const (Array " + renderSmtSort(idxSort) + " " + renderSmtSort(elemSort) + ")) " + renderSmtTerm(val) + ")",
+}
+
+/// Build a quantified SMT-LIB2 formula with an optional range guard.
+pub def smtQuantTerm(
+    isForall: Bool,
+    varSym: String,
+    varSort: SmtSort,
+    guardOpt: Option SmtTerm,
+    body: SmtTerm
+): SmtTerm = {
+    let guardedBody = match guardOpt {
+        Some(rg) ->
+            if (isForall) SmtApp("=>", [rg, body])
+            else SmtApp("and", [rg, body]),
+        None -> body,
+    };
+    SmtQuant(isForall, varSym, varSort, guardedBody)
+}
+
+pub def isSmtIdentByte(ch: Int): Bool =
+    (ch >= 48 && ch <= 57) || (ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122) || ch == 95
+
+/// Exact SMT-LIB2 identifier token check (avoids substring false positives like `qv_i_1` vs `qv_i_10`).
+pub def smtStrContainsSym(s: String, target: String): Bool = {
+    let n = strLen(s);
+    let tn = strLen(target);
+    if (tn == 0 || tn > n) false
+    else {
+        let i = cellNew(0);
+        let found = cellNew(false);
+        while (!cellGet(found) && cellGet(i) < n) {
+            let curI = cellGet(i);
+            let ch = strByteAt(s, curI);
+            if (isSmtIdentByte(ch)) {
+                let j = cellNew(curI + 1);
+                while (cellGet(j) < n && isSmtIdentByte(strByteAt(s, cellGet(j)))) {
+                    cellSet(j, cellGet(j) + 1)
+                };
+                let endJ = cellGet(j);
+                let prevIsHash = curI > 0 && strByteAt(s, curI - 1) == 35;
+                if (!prevIsHash && endJ - curI == tn && strSlice(s, curI, endJ) == target) {
+                    cellSet(found, true)
+                } else ();
+                cellSet(i, endJ)
+            } else {
+                cellSet(i, curI + 1)
+            }
+        };
+        cellGet(found)
+    }
+}
+
+pub def smtListContainsSym(xs: List String, target: String): Bool = match xs {
+    Nil -> false,
+    Cons(h, r) -> if (smtStrContainsSym(h, target)) true else smtListContainsSym(r, target),
+}
+
+pub def smtDeclListContainsSym(decls: List SmtDecl, target: String): Bool = match decls {
+    Nil -> false,
+    Cons(d, r) -> if (smtDeclSym(d) == target) true else smtDeclListContainsSym(r, target),
+}
