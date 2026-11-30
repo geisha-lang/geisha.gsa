@@ -16,18 +16,31 @@ def run(cmd: list[str], env: dict[str, str] | None = None) -> subprocess.Complet
     return subprocess.run(cmd, capture_output=True, text=True, env=env)
 
 
-def main() -> int:
-    if len(sys.argv) < 2:
-        print("usage: test_verify.py <geisha-bin>", file=sys.stderr)
-        return 2
-    geisha = sys.argv[1]
-    runtime = os.environ.get("GEISHA_RUNTIME", "./build/libgeisha_runtime.a")
-    repo_root = Path(__file__).resolve().parent.parent
+def fn_ir_block(ir_text: str, fn_name: str) -> str:
+    marker = f"@{fn_name}("
+    pos = 0
+    start = -1
+    while True:
+        idx = ir_text.find(marker, pos)
+        if idx == -1:
+            break
+        line_start = ir_text.rfind("\n", 0, idx) + 1
+        if ir_text[line_start:idx].startswith("define "):
+            start = line_start
+            break
+        pos = idx + 1
+    assert start != -1, f"definition of @{fn_name} not found in IR"
+    end = ir_text.find("\n}", start)
+    assert end != -1, f"end of @{fn_name} not found in IR"
+    return ir_text[start:end + 2]
 
-    with tempfile.TemporaryDirectory(prefix="geisha_verify_test_") as td:
+
+import concurrent.futures
+
+
+def _run_m1(geisha: str, geisha_abs: str, runtime: str, runtime_abs: str, repo_root: Path) -> None:
+    with tempfile.TemporaryDirectory(prefix="geisha_verify_sec_") as td:
         tmp = Path(td)
-
-        # ------------------------------------------------------------------
         # 1. M1: Direct & transitive purity checking
         # ------------------------------------------------------------------
         impure_direct = tmp / "impure_direct.gsa"
@@ -239,14 +252,10 @@ def main() -> int:
         assert r_doc.returncode == 0 and "requires x > -100" in r_doc.stdout and "ensures |r| r >= 0" in r_doc.stdout, f"geisha doc missing contracts:\n{r_doc.stdout}"
         print("PASS [contracts_runtime_try_while_cache_dump_js_fmt_doc]")
 
-        # ------------------------------------------------------------------
-        # 4. M2: SMT Verification (`geisha verify`) via Z3
-        # ------------------------------------------------------------------
-        z3_bin = shutil.which("z3")
-        if not z3_bin:
-            print("SKIP [smt_verify]: z3 not installed in PATH")
-            return 0
 
+def _run_m2(geisha: str, geisha_abs: str, runtime: str, runtime_abs: str, repo_root: Path, z3_bin: str) -> None:
+    with tempfile.TemporaryDirectory(prefix="geisha_verify_sec_") as td:
+        tmp = Path(td)
         # 4a. Proved suite (overflow-safe under BitVec32!)
         ok_verify = tmp / "ok_verify.gsa"
         ok_verify.write_text(
@@ -856,7 +865,10 @@ def main() -> int:
         assert r_fmt2.returncode == 0 and r_fmt2.stdout == r_fmt1.stdout, f"A6 fmt not idempotent:\n{r_fmt1.stdout}\n---\n{r_fmt2.stdout}"
         print("PASS [smt_verify_a1_a6_polish]: A1 runtime 3-path, A5 duplicate decreases, A6 loc_count/doc/fmt verified")
 
-        # ------------------------------------------------------------------
+
+def _run_d1(geisha: str, geisha_abs: str, runtime: str, runtime_abs: str, repo_root: Path, z3_bin: str) -> None:
+    with tempfile.TemporaryDirectory(prefix="geisha_verify_sec_") as td:
+        tmp = Path(td)
         # D1: Production verified kernels in-place inside host compiler modules + `--fn` filter
         # ------------------------------------------------------------------
         host_kernel_specs = [
@@ -911,7 +923,10 @@ def main() -> int:
         assert r_vk_miss.returncode != 0, f"D1 --fn nonexistent should fail, got 0:\n{r_vk_miss.stdout}"
         print(f"PASS [d1_verified_kernels]: {total_vk_proved} obligations proved in-place across 4 compiler host modules, --fn filter verified")
 
-        # ------------------------------------------------------------------
+
+def _run_d3_d4(geisha: str, geisha_abs: str, runtime: str, runtime_abs: str, repo_root: Path, z3_bin: str) -> None:
+    with tempfile.TemporaryDirectory(prefix="geisha_verify_sec_") as td:
+        tmp = Path(td)
         # D3: Verification-Driven Optimization (`--verified-opt`) + 3 Soundness Iron Laws
         # ------------------------------------------------------------------
         d3_pos = tmp / "d3_pos.gsa"
@@ -947,23 +962,6 @@ def main() -> int:
         r_d3_ir = run([geisha, "--verified-opt", "--solver", z3_bin, "-e", "-o", str(d3_pos_ll), str(d3_pos)])
         assert r_d3_ir.returncode == 0, f"D3 positive IR compile failed:\n{r_d3_ir.stdout}\n{r_d3_ir.stderr}"
         pos_ir = d3_pos_ll.read_text(encoding="utf-8")
-        def fn_ir_block(ir_text: str, fn_name: str) -> str:
-            marker = f"@{fn_name}("
-            pos = 0
-            start = -1
-            while True:
-                idx = ir_text.find(marker, pos)
-                if idx == -1:
-                    break
-                line_start = ir_text.rfind("\n", 0, idx) + 1
-                if ir_text[line_start:idx].startswith("define "):
-                    start = line_start
-                    break
-                pos = idx + 1
-            assert start != -1, f"definition of @{fn_name} not found in IR"
-            end = ir_text.find("\n}", start)
-            assert end != -1, f"end of @{fn_name} not found in IR"
-            return ir_text[start:end + 2]
         safe_div_ir = fn_ir_block(pos_ir, "safeDiv")
         assert "call void @llvm.assume(i1" in safe_div_ir, f"D3 safeDiv missing @llvm.assume:\n{safe_div_ir}"
         assert "div.zero" not in safe_div_ir, f"D3 safeDiv did not elide div.zero:\n{safe_div_ir}"
@@ -1907,7 +1905,10 @@ def main() -> int:
         )
         print("PASS [d4_hof_opt_verification]: --verified-opt safeScale elision + safeFns boundary + $spec$ & $flat$ HOF specialization verified")
 
-        # ------------------------------------------------------------------
+
+def _run_e1_e8(geisha: str, geisha_abs: str, runtime: str, runtime_abs: str, repo_root: Path, z3_bin: str) -> None:
+    with tempfile.TemporaryDirectory(prefix="geisha_verify_sec_") as td:
+        tmp = Path(td)
         # E1: `geisha test` & `geisha test --doc` enable `--contracts=check` by default
         # ------------------------------------------------------------------
         e1_proj = tmp / "e1_test_contracts"
@@ -2423,7 +2424,10 @@ def main() -> int:
             )
         print("PASS [e8_string_char_bits_intrinsics_and_stdlib]")
 
-        # ------------------------------------------------------------------
+
+def _run_e9_e18(geisha: str, geisha_abs: str, runtime: str, runtime_abs: str, repo_root: Path, z3_bin: str) -> None:
+    with tempfile.TemporaryDirectory(prefix="geisha_verify_sec_") as td:
+        tmp = Path(td)
         # E9: Astra Round 1 regressions (UF identity, multi-binder & guarded
         # quantifiers/old() in `--contracts=check`, termination gate for pure
         # reflection, nested same-ADT, exact popcount/ctz/clz, empty-root dump)
@@ -3396,7 +3400,10 @@ def main() -> int:
         assert r_e18_ir.returncode != 0 and "cannot safely hoist" in (r_e18_ir.stdout + r_e18_ir.stderr)
         print("PASS [e9_astra_round1_to_round10_regressions]")
 
-        # ------------------------------------------------------------------
+
+def _run_e19_main(geisha: str, geisha_abs: str, runtime: str, runtime_abs: str, repo_root: Path, z3_bin: str) -> None:
+    with tempfile.TemporaryDirectory(prefix="geisha_verify_sec_") as td:
+        tmp = Path(td)
         # E19: Verifier aliasing precision + HKT/SIMD seeding + multi-module pkg + stdlib verified
         # ------------------------------------------------------------------
         e19_alias_pos = tmp / "e19_alias_pos.gsa"
@@ -3915,24 +3922,9 @@ def main() -> int:
                 f"E19 R3 `--pkg dep={dep_path}` unexpectedly included extBad in dump-core"
             )
 
-        # Task B: All stdlib/{std,sys}/*.gsa modules verify with ok=True, failed=0, unknown=0
-        stdlib_files = sorted(
-            list((repo_root / "stdlib" / "std").glob("*.gsa"))
-            + list((repo_root / "stdlib" / "sys").glob("*.gsa"))
-        )
-        for sf in stdlib_files:
-            r_sf = run([geisha, "verify", "--json", "--solver", z3_bin, str(sf)])
-            assert r_sf.returncode == 0, f"stdlib verify failed for {sf.name}:\n{r_sf.stdout}\n{r_sf.stderr}"
-            j_sf = json.loads(r_sf.stdout)
-            assert j_sf["ok"] is True and j_sf["failed"] == 0 and j_sf["unknown"] == 0, (
-                f"stdlib module {sf.name} not clean under geisha verify: {j_sf}"
-            )
-        print("PASS [e19_verifier_precision_multimod_and_stdlib]")
 
-    # ------------------------------------------------------------------
-    # D2: Compiler self-check with `--contracts=check` (`geisha_checked`)
-    # (Runs on all platforms, independent of Z3)
-    # ------------------------------------------------------------------
+
+def _run_d2(geisha: str, runtime: str, repo_root: Path) -> None:
     with tempfile.TemporaryDirectory(prefix="geisha_d2_") as td2:
         tmp2 = Path(td2)
         checked_bin = tmp2 / ("geisha_checked.exe" if sys.platform == "win32" else "geisha_checked")
@@ -3982,6 +3974,61 @@ def main() -> int:
         r_js = run([str(checked_bin), "-O2", "--target", "js", "-o", str(tmp2 / "mini.mjs"), str(mini)])
         assert r_js.returncode == 0, f"D2 js codegen failed:\n{r_js.stdout}\n{r_js.stderr}"
         print("PASS [d2_geisha_checked]: live contracts embedded, self-check + native/wasm-gc/js codegen passed")
+
+
+def _verify_one_stdlib(geisha: str, z3_bin: str, sf: Path) -> None:
+    r_sf = run([geisha, "verify", "--json", "--solver", z3_bin, str(sf)])
+    assert r_sf.returncode == 0, f"stdlib verify failed for {sf.name}:\n{r_sf.stdout}\n{r_sf.stderr}"
+    j_sf = json.loads(r_sf.stdout)
+    assert j_sf["ok"] is True and j_sf["failed"] == 0 and j_sf["unknown"] == 0, (
+        f"stdlib module {sf.name} not clean under geisha verify: {j_sf}"
+    )
+
+
+def main() -> int:
+    if len(sys.argv) < 2:
+        print("usage: test_verify.py <geisha-bin>", file=sys.stderr)
+        return 2
+    geisha = sys.argv[1]
+    runtime = os.environ.get("GEISHA_RUNTIME", "./build/libgeisha_runtime.a")
+    repo_root = Path(__file__).resolve().parent.parent
+    geisha_abs = str(Path(geisha).resolve())
+    runtime_abs = str(Path(runtime).resolve())
+
+    default_jobs = max(1, min((os.cpu_count() or 2) // 2, 4))
+    jobs = max(1, int(os.environ.get("GEISHA_VERIFY_JOBS") or default_jobs))
+
+    z3_bin = shutil.which("z3")
+    if not z3_bin:
+        _run_m1(geisha, geisha_abs, runtime, runtime_abs, repo_root)
+        print("SKIP [smt_verify]: z3 not installed in PATH")
+        return 0
+
+    stdlib_files = sorted(
+        list((repo_root / "stdlib" / "std").glob("*.gsa"))
+        + list((repo_root / "stdlib" / "sys").glob("*.gsa"))
+    )
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=jobs) as pool:
+        futs = [
+            pool.submit(_run_m1, geisha, geisha_abs, runtime, runtime_abs, repo_root),
+            pool.submit(_run_m2, geisha, geisha_abs, runtime, runtime_abs, repo_root, z3_bin),
+            pool.submit(_run_d1, geisha, geisha_abs, runtime, runtime_abs, repo_root, z3_bin),
+            pool.submit(_run_d3_d4, geisha, geisha_abs, runtime, runtime_abs, repo_root, z3_bin),
+            pool.submit(_run_e1_e8, geisha, geisha_abs, runtime, runtime_abs, repo_root, z3_bin),
+            pool.submit(_run_e9_e18, geisha, geisha_abs, runtime, runtime_abs, repo_root, z3_bin),
+            pool.submit(_run_e19_main, geisha, geisha_abs, runtime, runtime_abs, repo_root, z3_bin),
+            pool.submit(_run_d2, geisha, runtime, repo_root),
+        ]
+        stdlib_futs = [
+            pool.submit(_verify_one_stdlib, geisha, z3_bin, sf)
+            for sf in stdlib_files
+        ]
+        for f in futs:
+            f.result()
+        for f in stdlib_futs:
+            f.result()
+        print("PASS [e19_verifier_precision_multimod_and_stdlib]")
 
     return 0
 

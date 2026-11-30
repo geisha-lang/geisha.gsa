@@ -53,6 +53,8 @@ else
 endif
 
 CFLAGS ?= $(HOST_TARGET) -O2 -Wall -Wextra -Iruntime/include
+STAGE0_OPT ?= -O1
+STAGE1_OPT ?= -O1
 
 WASM_CC ?= $(shell \
 	if [ -x /opt/homebrew/opt/llvm/bin/clang ]; then echo /opt/homebrew/opt/llvm/bin/clang; \
@@ -121,7 +123,7 @@ $(BUILD_DIR)/stage0.ll: $(BOOTSTRAP_SEED) | $(BUILD_DIR)
 	xz -dc $(BOOTSTRAP_SEED) > $(BUILD_DIR)/stage0.ll
 
 $(BUILD_DIR)/geisha0$(EXE_EXT): $(BUILD_DIR)/stage0.ll $(RUNTIME_LIB)
-	$(HOST_ENV) $(CC) $(HOST_TARGET) -O2 -Wno-override-module $(HOST_PTHREAD) -x ir $(BUILD_DIR)/stage0.ll -x none $(RUNTIME_LIB) $(HOST_LIBS) -o $(BUILD_DIR)/geisha0$(EXE_EXT)
+	$(HOST_ENV) $(CC) $(HOST_TARGET) $(STAGE0_OPT) -Wno-override-module $(HOST_PTHREAD) -x ir $(BUILD_DIR)/stage0.ll -x none $(RUNTIME_LIB) $(HOST_LIBS) -o $(BUILD_DIR)/geisha0$(EXE_EXT)
 
 stage1: $(BUILD_DIR)/geisha1$(EXE_EXT)
 
@@ -129,7 +131,7 @@ $(BUILD_DIR)/stage1.ll: $(STAGE0_DEP) src/*.gsa geisha.toml geisha.lock | $(BUIL
 	$(STAGE0) build -e -o $(BUILD_DIR)/stage1.ll
 
 $(BUILD_DIR)/geisha1$(EXE_EXT): $(BUILD_DIR)/stage1.ll $(RUNTIME_LIB)
-	$(HOST_ENV) $(CC) $(HOST_TARGET) -O2 -Wno-override-module $(HOST_PTHREAD) -x ir $(BUILD_DIR)/stage1.ll -x none $(RUNTIME_LIB) $(HOST_LIBS) -o $(BUILD_DIR)/geisha1$(EXE_EXT)
+	$(HOST_ENV) $(CC) $(HOST_TARGET) $(STAGE1_OPT) -Wno-override-module $(HOST_PTHREAD) -x ir $(BUILD_DIR)/stage1.ll -x none $(RUNTIME_LIB) $(HOST_LIBS) -o $(BUILD_DIR)/geisha1$(EXE_EXT)
 
 stage2: $(BUILD_DIR)/geisha2$(EXE_EXT)
 
@@ -147,8 +149,9 @@ $(BUILD_DIR)/stage3.ll: $(BUILD_DIR)/geisha2$(EXE_EXT) src/*.gsa geisha.toml gei
 $(BUILD_DIR)/geisha3$(EXE_EXT): $(BUILD_DIR)/stage3.ll $(RUNTIME_LIB)
 	$(HOST_ENV) $(CC) $(HOST_TARGET) -O2 -Wno-override-module $(HOST_PTHREAD) -x ir $(BUILD_DIR)/stage3.ll -x none $(RUNTIME_LIB) $(HOST_LIBS) -o $(BUILD_DIR)/geisha3$(EXE_EXT)
 
-bootstrap: $(BUILD_DIR)/stage2.ll $(BUILD_DIR)/stage3.ll $(BUILD_DIR)/geisha3$(EXE_EXT)
+bootstrap: $(BUILD_DIR)/stage2.ll $(BUILD_DIR)/stage3.ll $(BUILD_DIR)/geisha2$(EXE_EXT)
 	diff -u $(BUILD_DIR)/stage2.ll $(BUILD_DIR)/stage3.ll
+	cp $(BUILD_DIR)/geisha2$(EXE_EXT) $(BUILD_DIR)/geisha3$(EXE_EXT)
 	@echo "Fixed-point verified: stage2.ll and stage3.ll are byte-for-byte identical."
 
 update-bootstrap: bootstrap
