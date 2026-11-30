@@ -23,6 +23,8 @@ PASS_MARKER_RE = re.compile(r"^__GEISHA_PASS_COUNT__=(\d+)\r?$")
 
 PREAMBLE_ENV_BLOCK = r'''
 printf '__ENV__CC=%s\n' "$CC"
+printf '__ENV__UNAME_S=%s\n' "$UNAME_S"
+printf '__ENV__UNAME_M=%s\n' "$UNAME_M"
 printf '__ENV__GEISHA_BIN=%s\n' "$GEISHA_BIN"
 printf '__ENV__GEISHA_RUNTIME=%s\n' "$GEISHA_RUNTIME"
 printf '__ENV__HOST_CC_TARGET=%s\n' "$HOST_CC_TARGET"
@@ -160,9 +162,18 @@ def main():
         print(f"Running {len(sections)} test sections across {jobs} parallel workers...")
         sys.stdout.flush()
 
+        # Run CPU-sensitive SMT/Z3 verifier section exclusively after parallel pool
+        # so Z3 solver timeouts don't contend with concurrent clang/geisha builds.
+        parallel_sections = []
+        serial_sections = []
+        for idx, (title, body) in enumerate(sections):
+            if any("test_verify.py" in line for line in body):
+                serial_sections.append((idx, title, body))
+            else:
+                parallel_sections.append((idx, title, body))
+
         # Longest Processing Time first to minimize tail latency
-        indexed = list(enumerate(sections))
-        indexed.sort(key=lambda item: len(item[1][1]), reverse=True)
+        parallel_sections.sort(key=lambda item: len(item[2]), reverse=True)
 
         print_lock = threading.Lock()
         total_pass = 0
@@ -171,7 +182,7 @@ def main():
         with concurrent.futures.ThreadPoolExecutor(max_workers=jobs) as pool:
             futs = [
                 pool.submit(run_section, idx, title, body, work_dir, base_env)
-                for idx, (title, body) in indexed
+                for idx, title, body in parallel_sections
             ]
             for fut in concurrent.futures.as_completed(futs):
                 idx, title, rc, dt, pass_count, stdout, stderr = fut.result()
@@ -186,6 +197,21 @@ def main():
                         failures.append((title, rc))
                     sys.stdout.flush()
                     sys.stderr.flush()
+
+        for idx, title, body in serial_sections:
+            _, title, rc, dt, pass_count, stdout, stderr = run_section(
+                idx, title, body, work_dir, base_env
+            )
+            total_pass += pass_count
+            if stdout:
+                print(stdout)
+            if rc != 0:
+                if stderr:
+                    sys.stderr.write(stderr)
+                sys.stderr.write(f"SECTION FAILED ({dt:.1f}s): {title}\n")
+                failures.append((title, rc))
+            sys.stdout.flush()
+            sys.stderr.flush()
 
         elapsed = time.monotonic() - t_start
         if failures:
