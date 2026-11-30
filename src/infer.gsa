@@ -1338,9 +1338,9 @@ pub def preludePrimSpecs(): List (String, String) = [
         ("scopedPtrReadF64Le64", "(ScopedPtr, Int64) -> Float"),
         ("scopedPtrWriteF64Le64", "(ScopedPtr, Int64, Float) -> Void"),
         ("scopedPtrCopyBytes", "(ScopedPtr, Int64, ScopedPtr, Int64, Int64) -> Void"),
-        ("gcHandleNew", "forall a. a -> Int64"),
+        ("gcHandleNew", "forall a. (NoScoped a) => a -> Int64"),
         ("gcHandleGet", "forall a. Int64 -> a"),
-        ("gcPin", "forall a. a -> GCHandle a"),
+        ("gcPin", "forall a. (NoScoped a) => a -> GCHandle a"),
         ("gcDeref", "forall a. GCHandle a -> a"),
         ("gcUnpin", "forall a. GCHandle a -> Void"),
         ("gcHandleIsValid", "forall a. GCHandle a -> Bool"),
@@ -6351,8 +6351,75 @@ def isResultTy(ty: Type): Bool = {
     }
 }
 
+def cAbiAlignUp(off: Int, al: Int): Int =
+    if (al <= 1) off
+    else {
+        let r = off % al;
+        if (r == 0) off else off + (al - r)
+    }
+
+def cAbiSizeAlignRec(adtReg: StrMap AdtInfo, rawTy: Type, visiting: List String): (Int, Int) = {
+    let ty = unwrapTransparentNewtype(adtReg, rawTy);
+    match ty {
+        TyVoid -> (1, 1),
+        TyCon(n) ->
+            if (n == "Char" || n == "Bool" || n == "Void") (1, 1)
+            else if (n == "Int" || n == "Float32") (4, 4)
+            else if (n == "Int64" || n == "Float" || n == "Ptr" || n == "ScopedPtr" || n == "ForeignPtr") (8, 8)
+            else if (listContainsStr(visiting, n)) (8, 8)
+            else match strMapGet(adtReg, n) {
+                Some(ai) if (ai.isCStruct) -> match ai.variants {
+                    Cons(vi, Nil) -> {
+                        let off = cellNew(0);
+                        let maxAl = cellNew(1);
+                        let cur = cellNew(vi.fieldTypes);
+                        while (match cellGet(cur) { Nil -> false, _ -> true }) {
+                            match cellGet(cur) {
+                                Cons(ft, r) -> {
+                                    let (fsz, fal) = cAbiSizeAlignRec(adtReg, ft, Cons(n, visiting));
+                                    let aligned = cAbiAlignUp(cellGet(off), fal);
+                                    cellSet(off, aligned + fsz);
+                                    if (fal > cellGet(maxAl)) cellSet(maxAl, fal) else ();
+                                    cellSet(cur, r)
+                                },
+                                Nil -> (),
+                            }
+                        };
+                        let al = cellGet(maxAl);
+                        (cAbiAlignUp(cellGet(off), al), al)
+                    },
+                    _ -> (8, 8),
+                },
+                _ -> (8, 8),
+            },
+        TyComp(TyCon("GCHandle"), _) -> (8, 8),
+        TyComp(TyCon("CFnPtr"), _) -> (8, 8),
+        _ -> (8, 8),
+    }
+}
+
+def isTransparentNewtypeWrapper(adtReg: StrMap AdtInfo, ty: Type): Bool = {
+    let (h, _) = unrollTyComp(ty, Nil);
+    match h {
+        TyCon(n) -> match strMapGet(adtReg, n) {
+            Some(ai) if (!ai.isCStruct) -> match ai.variants {
+                Cons(vi, Nil) -> match vi.fieldTypes { Cons(_, Nil) -> true, _ -> false },
+                _ -> false,
+            },
+            _ -> false,
+        },
+        _ -> false,
+    }
+}
+
 def checkCStructFieldType(ctx: InferCtx, rawTy: Type, visiting: List String, sp: Span, ownerName: String): Result Void String = {
     let ty = unwrapTransparentNewtype(ctx.adtReg, rawTy);
+    if (isTransparentNewtypeWrapper(ctx.adtReg, rawTy)) {
+        let (sz, _) = cAbiSizeAlignRec(ctx.adtReg, ty, Nil);
+        if (sz > 64) {
+            returnPatErr(sp, "'extern data' '" + ownerName + "' field type '" + typeToString(rawTy) + "' wraps a " + intToStr(sz) + "-byte type (> 64B, boxed in Geisha); embed the 'extern data' type directly instead")?
+        } else ()
+    } else ();
     match ty {
         TyCon(n) ->
             if (n == "Int" || n == "Int64" || n == "Float" || n == "Float32" || n == "Char" || n == "Bool" || n == "Ptr" || n == "ScopedPtr") Ok(())

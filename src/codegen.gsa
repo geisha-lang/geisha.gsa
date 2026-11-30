@@ -1140,7 +1140,7 @@ def unwrapTransparentStep(ty: Type): Option Type = {
     }
 }
 
-def emitUnwrapTransparentNewtypeRec(fctx: FnEmitCtx, ty: Type, val: String, visiting: List String): (Type, String) = {
+def emitUnwrapTransparentNewtypeRec(mctx: ModEmitCtx, fctx: FnEmitCtx, ty: Type, val: String, visiting: List String): (Type, String) = {
     let tyKey = typeToString(ty);
     if (listContainsStr(visiting, tyKey)) (ty, val)
     else match unwrapTransparentStep(ty) {
@@ -1149,19 +1149,24 @@ def emitUnwrapTransparentNewtypeRec(fctx: FnEmitCtx, ty: Type, val: String, visi
             let innerLlvm = getValLlvmType(innerTy);
             let extracted =
                 if (outerLlvm == "ptr") {
-                    // Boxed single-field wrapper (e.g. wrapping >64B extern data): load field 0 from heap box.
-                    emitLoad(fctx, innerLlvm, val)
+                    // Boxed single-field wrapper (e.g. wrapping >64B extern data): payload starts after the tag field (field 1 of ADT storage).
+                    let adtName = match ty { TyCon(n) -> n, TyComp(_, _) -> getCompBaseName(ty), _ -> "" };
+                    let typeArgs = extractTypeArgs(ty);
+                    let (adtStorageTy, _) = getAdtStorageTypeAndSize(mctx.mcAdtReg, adtName, typeArgs, mctx.mcPtrSize);
+                    let payloadPtr = emitStructFieldPtr(fctx, adtStorageTy, val, 1);
+                    let fPtr = emitStructFieldPtr(fctx, "{ " + innerLlvm + " }", payloadPtr, 0);
+                    emitLoad(fctx, innerLlvm, fPtr)
                 } else {
                     emitAssign(fctx, "extractvalue " + outerLlvm + " " + val + ", 0")
                 };
-            emitUnwrapTransparentNewtypeRec(fctx, innerTy, extracted, Cons(tyKey, visiting))
+            emitUnwrapTransparentNewtypeRec(mctx, fctx, innerTy, extracted, Cons(tyKey, visiting))
         },
         None -> (ty, val),
     }
 }
 
-def emitUnwrapTransparentNewtype(fctx: FnEmitCtx, ty: Type, val: String): (Type, String) =
-    emitUnwrapTransparentNewtypeRec(fctx, ty, val, Nil)
+def emitUnwrapTransparentNewtype(mctx: ModEmitCtx, fctx: FnEmitCtx, ty: Type, val: String): (Type, String) =
+    emitUnwrapTransparentNewtypeRec(mctx, fctx, ty, val, Nil)
 
 def emitWrapTransparentNewtypeRec(mctx: ModEmitCtx, fctx: FnEmitCtx, targetTy: Type, innerVal: String, visiting: List String): String = {
     let tyKey = typeToString(targetTy);
@@ -1172,12 +1177,17 @@ def emitWrapTransparentNewtypeRec(mctx: ModEmitCtx, fctx: FnEmitCtx, targetTy: T
             let outerLlvm = getValLlvmType(targetTy);
             let innerLlvm = getValLlvmType(innerTy);
             if (outerLlvm == "ptr") {
-                // Boxed single-field wrapper: allocate heap box and store inner field.
-                let (rawSz, _) = typeSizeAndAlignFor(innerTy, mctx.mcPtrSize);
-                let byteSz = if (rawSz < 8) 8 else rawSz;
-                let boxPtr = emitGcAllocForType(mctx, fctx, byteSz, innerTy);
-                emitStore(fctx, innerLlvm, subVal, boxPtr);
-                boxPtr
+                // Boxed single-field wrapper: allocate exact ADT storage (tag + payload) matching ordinary constructor layout.
+                let adtName = match targetTy { TyCon(n) -> n, TyComp(_, _) -> getCompBaseName(targetTy), _ -> "" };
+                let typeArgs = extractTypeArgs(targetTy);
+                let (adtStorageTy, adtByteSz) = getAdtStorageTypeAndSize(mctx.mcAdtReg, adtName, typeArgs, mctx.mcPtrSize);
+                let adtPtr = emitGcAllocForFields(mctx, fctx, adtByteSz, [innerTy], 8);
+                let tagPtr = emitStructFieldPtr(fctx, adtStorageTy, adtPtr, 0);
+                emitStore(fctx, "i32", "0", tagPtr);
+                let payloadPtr = emitStructFieldPtr(fctx, adtStorageTy, adtPtr, 1);
+                let fPtr = emitStructFieldPtr(fctx, "{ " + innerLlvm + " }", payloadPtr, 0);
+                emitStore(fctx, innerLlvm, subVal, fPtr);
+                adtPtr
             } else {
                 emitAssign(fctx, "insertvalue " + outerLlvm + " undef, " + innerLlvm + " " + subVal + ", 0")
             }
@@ -1450,7 +1460,7 @@ def emitCAbiTrampoline(
             emitTermLine(fctx, "ret void")
         },
         CAbiRetDirect(cRetTy) -> {
-            let (innerRetTy, unwrappedRes) = emitUnwrapTransparentNewtype(fctx, retGeishaTy, gsRes);
+            let (innerRetTy, unwrappedRes) = emitUnwrapTransparentNewtype(mctx, fctx, retGeishaTy, gsRes);
             let finalRes =
                 if (isCStructType(innerRetTy)) emitMarshalStructToDirect(fctx, innerRetTy, unwrappedRes, cRetTy)
                 else unwrappedRes;
@@ -1458,7 +1468,7 @@ def emitCAbiTrampoline(
             emitTermLine(fctx, "ret " + cRetTy + " " + finalRes)
         },
         CAbiRetSret(sTy, aln) -> {
-            let (_, unwrappedRes) = emitUnwrapTransparentNewtype(fctx, retGeishaTy, gsRes);
+            let (_, unwrappedRes) = emitUnwrapTransparentNewtype(mctx, fctx, retGeishaTy, gsRes);
             let sretP = match sretRegOpt { Some(r) -> r, None -> "null" };
             emitLine(fctx, "store " + sTy + " " + unwrappedRes + ", ptr " + sretP + ", align " + intToStr(aln));
             if (!mctx.mcIsWasm) emitLine(fctx, "call void @gc_host_leave(i64 " + tokReg + ")") else ();
@@ -5950,7 +5960,7 @@ def genExprWithOwnedResult(
                                 match (args, extParamTys0) {
                                     (Cons(fpArg, restArgs), Cons(fpExpectedTy, restPtys)) -> {
                                         let fpRaw = genExpr(mctx, fctx, fpArg, locals, false);
-                                        let (_, fpReg) = emitUnwrapTransparentNewtype(fctx, fpExpectedTy, fpRaw);
+                                        let (_, fpReg) = emitUnwrapTransparentNewtype(mctx, fctx, fpExpectedTy, fpRaw);
                                         (fpReg, restArgs, restPtys)
                                     },
                                     _ -> ("null", Nil, Nil),
@@ -5988,7 +5998,7 @@ def genExprWithOwnedResult(
                                         Nil -> actualTy,
                                     };
                                     let rawVal = genExpr(mctx, fctx, a, locals, false);
-                                    let (innerActualTy, unwrappedVal) = emitUnwrapTransparentNewtype(fctx, actualTy, rawVal);
+                                    let (innerActualTy, unwrappedVal) = emitUnwrapTransparentNewtype(mctx, fctx, actualTy, rawVal);
                                     let innerExpectedTy = unwrapTransparentNewtype(cellGet(gActiveAdtReg), expectedTy);
                                     let passVal = match (innerExpectedTy, innerActualTy) {
                                         (TyCon("ScopedPtr"), TyCon("ForeignPtr")) -> {

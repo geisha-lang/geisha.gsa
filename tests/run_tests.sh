@@ -2751,12 +2751,72 @@ if "$GEISHA_BIN" check "$TMP_DIR/t34b_poly_cfnptr.gsa" >/dev/null 2>&1; then
     exit 1
 fi
 
-# WasmGC must explicitly reject GCHandle primitives instead of returning silent defaults
+# WasmGC must explicitly reject GCHandle primitives (including gcHandleRaw) with a GCHandle diagnostic
 cat > "$TMP_DIR/t34b_wgc_handle.gsa" << 'EOF'
-def main(): Void = { let h = gcPin(37); gcUnpin(h) }
+def main(): Void = { let h = gcPin(37); let _ = gcHandleRaw(h); gcUnpin(h) }
 EOF
-if "$GEISHA_BIN" build --target wasm-gc "$TMP_DIR/t34b_wgc_handle.gsa" -o "$TMP_DIR/t34b_wgc_handle.wasm" >/dev/null 2>&1; then
-    echo "FAIL [wasmgc_gchandle_rejected]: GCHandle on wasm-gc should fail explicitly at compile time" >&2
+WGC_H_ERR=$("$GEISHA_BIN" --target wasm-gc "$TMP_DIR/t34b_wgc_handle.gsa" -o "$TMP_DIR/t34b_wgc_handle.wasm" 2>&1 || true)
+if "$GEISHA_BIN" --target wasm-gc "$TMP_DIR/t34b_wgc_handle.gsa" -o "$TMP_DIR/t34b_wgc_handle.wasm" >/dev/null 2>&1 || ! echo "$WGC_H_ERR" | grep -q "GCHandle"; then
+    echo "FAIL [wasmgc_gchandle_rejected]: expected GCHandle unsupported error on wasm-gc, got: $WGC_H_ERR" >&2
+    exit 1
+fi
+
+# Astra Round 2 regressions:
+# 1. gcPin used as a first-class function value must retain NoScoped
+cat > "$TMP_DIR/t34b_gcpin_fnval.gsa" << 'EOF'
+def main(): Void = withAlloca(16, (sp) -> { let f = gcPin; let h = f(sp); gcUnpin(h) })
+EOF
+if "$GEISHA_BIN" check "$TMP_DIR/t34b_gcpin_fnval.gsa" >/dev/null 2>&1; then
+    echo "FAIL [gcpin_fnval_noscoped]: gcPin aliased to local var should still reject ScopedPtr" >&2
+    exit 1
+fi
+
+# 2. Boxed >64B newtype inside extern data must be rejected at frontend
+cat > "$TMP_DIR/t34b_boxed_cstruct_field.gsa" << 'EOF'
+extern data Big9 { a0: Int64, a1: Int64, a2: Int64, a3: Int64, a4: Int64, a5: Int64, a6: Int64, a7: Int64, a8: Int64 }
+data WrapBig(Big9)
+extern data Envelope { w: WrapBig, tail: Int64 }
+def main(): Void = ()
+EOF
+if "$GEISHA_BIN" check "$TMP_DIR/t34b_boxed_cstruct_field.gsa" >/dev/null 2>&1; then
+    echo "FAIL [boxed_newtype_cstruct_field_rejected]: >64B boxed newtype inside extern data should be rejected" >&2
+    exit 1
+fi
+
+# 3. Real C round-trip through ordinary WrapBig constructor (fields 1..9 must come back 1..9, not shifted by ADT tag)
+cat > "$TMP_DIR/t34b_wrapbig_rt.gsa" << 'EOF'
+extern data Big9 { a0: Int64, a1: Int64, a2: Int64, a3: Int64, a4: Int64, a5: Int64, a6: Int64, a7: Int64, a8: Int64 }
+data WrapBig(Big9)
+pub extern "gs_test_wrapbig_roundtrip" def wrapBigRoundtrip(w: WrapBig): WrapBig = match w {
+    WrapBig(b) -> WrapBig(Big9 {
+        a0: b.a0, a1: b.a1, a2: b.a2, a3: b.a3, a4: b.a4,
+        a5: b.a5, a6: b.a6, a7: b.a7, a8: b.a8
+    })
+}
+EOF
+cat > "$TMP_DIR/t34b_wrapbig_host.c" << 'EOF'
+#include <stdint.h>
+#include <stdio.h>
+typedef struct { int64_t a[9]; } Big9;
+extern Big9 gs_test_wrapbig_roundtrip(Big9 in);
+int main(void) {
+    Big9 in = {{1, 2, 3, 4, 5, 6, 7, 8, 9}};
+    Big9 out = gs_test_wrapbig_roundtrip(in);
+    for (int i = 0; i < 9; i++) {
+        if (out.a[i] != in.a[i]) {
+            fprintf(stderr, "mismatch at %d: got %lld expected %lld\n", i, (long long)out.a[i], (long long)in.a[i]);
+            return 1;
+        }
+    }
+    printf("wrapbig_ok\n");
+    return 0;
+}
+EOF
+"$GEISHA_BIN" --no-main -e "$TMP_DIR/t34b_wrapbig_rt.gsa" -o "$TMP_DIR/t34b_wrapbig_rt.ll"
+$CC $HOST_CC_TARGET -O2 -Wno-override-module -x ir "$TMP_DIR/t34b_wrapbig_rt.ll" -x c "$TMP_DIR/t34b_wrapbig_host.c" -x none "$GEISHA_RUNTIME" $HOST_CC_PTHREAD $HOST_CC_LIBS -o "$TMP_DIR/t34b_wrapbig_host$EXE_EXT"
+T34B_WB_OUT=$("$TMP_DIR/t34b_wrapbig_host$EXE_EXT")
+if [ "$T34B_WB_OUT" != "wrapbig_ok" ]; then
+    echo "FAIL [wrapbig_c_roundtrip]: expected wrapbig_ok, got '$T34B_WB_OUT'" >&2
     exit 1
 fi
 
@@ -2894,6 +2954,36 @@ EOF
     sed -i '' 's/bad\.entitlements/comment.entitlements/' "$MAC_APP_DIR/geisha.toml"
     (cd "$MAC_APP_DIR" && "$ABS_GEISHA_BIN" build --target macos-app --runtime "$ABS_GEISHA_RT")
     echo "PASS [apple_comment_entitlements_ok]: XML comment with wildcard ignored cleanly"
+    PASS=$((PASS + 1))
+
+    # Verify XML entity wildcard `&#42;` is decoded and rejected, while empty `<array/>` + unrelated key wildcard passes
+    cat > "$MAC_APP_DIR/entity.entitlements" << 'EOF'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>keychain-access-groups</key>
+  <array><string>LBDWT733YM.&#42;</string></array>
+</dict></plist>
+EOF
+    sed -i '' 's/comment\.entitlements/entity.entitlements/' "$MAC_APP_DIR/geisha.toml"
+    ENT_ENT_OUT=$( (cd "$MAC_APP_DIR" && "$ABS_GEISHA_BIN" build --target macos-app --runtime "$ABS_GEISHA_RT") 2>&1 || true )
+    if (cd "$MAC_APP_DIR" && "$ABS_GEISHA_BIN" build --target macos-app --runtime "$ABS_GEISHA_RT") >/dev/null 2>&1 || ! echo "$ENT_ENT_OUT" | grep -q -- "-34018"; then
+        echo "FAIL [apple_entity_wildcard_rejected]: expected XML entity wildcard rejection, got: $ENT_ENT_OUT" >&2
+        exit 1
+    fi
+    cat > "$MAC_APP_DIR/empty_arr.entitlements" << 'EOF'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>keychain-access-groups</key>
+  <array/>
+  <key>com.example.other</key>
+  <array><string>com.example.*</string></array>
+</dict></plist>
+EOF
+    sed -i '' 's/entity\.entitlements/empty_arr.entitlements/' "$MAC_APP_DIR/geisha.toml"
+    (cd "$MAC_APP_DIR" && "$ABS_GEISHA_BIN" build --target macos-app --runtime "$ABS_GEISHA_RT")
+    echo "PASS [apple_plutil_entitlements_edges]: XML entity wildcard rejected & empty keychain array with unrelated wildcard allowed"
     PASS=$((PASS + 1))
 
     # Also verify pure-Geisha iOS Simulator `.appex` extension packaging when iOS sim runtime is built
