@@ -2503,6 +2503,154 @@ fi
 echo "PASS [cabi_primitives]: unified extern export, extern data (HFA/SysV/sret), cFnPtr, extern ptr, extern init, sys.ffi, & negative checks verified"
 PASS=$((PASS + 1))
 
+# 34b. Typed GCHandle + slot|generation checks, transparent newtype extern ABI, typed CFnPtr, ObjC encoding derivation/check, unused Result diagnostics, & Apple entitlements guard
+cat > "$TMP_DIR/t34b_ffi_safety.gsa" << 'EOF'
+use std.option.{Option, Some, None}
+use std.str.intToStr
+use sys.ffi.gcTryDeref
+
+data Handle(Ptr)
+data Sel(Ptr)
+data StatusCode(Int)
+
+extern data CGPoint { x: Float, y: Float }
+extern data CGSize { w: Float, h: Float }
+extern data CGRect { origin: CGPoint, size: CGSize }
+
+def objcDrawImp(self: Handle, _cmd: Sel, rect: CGRect, prio: Float32, flag: Bool): StatusCode = {
+    let _ = self;
+    let _ = _cmd;
+    let sum = floatToInt(rect.origin.x + rect.origin.y + rect.size.w + rect.size.h) + f32ToInt(prio);
+    StatusCode(if (flag) sum + 1 else sum)
+}
+
+extern ptr def callTypedImp(
+    fp: CFnPtr ((Handle, Sel, CGRect, Float32, Bool) -> StatusCode),
+    self: Handle,
+    _cmd: Sel,
+    rect: CGRect,
+    prio: Float32,
+    flag: Bool
+): StatusCode
+
+def main(): Void = {
+    // 1. Typed GCHandle + slot reuse generation safety
+    let h1: GCHandle String = gcPin("alpha");
+    let v1 = gcDeref(h1);
+    let ok1 = gcHandleIsValid(h1);
+    gcUnpin(h1);
+    let ok1After = gcHandleIsValid(h1);
+    let h2: GCHandle String = gcPin("beta");
+    let staleOpt = gcTryDeref(h1);
+    let liveOpt = gcTryDeref(h2);
+    let staleTag = match staleOpt { None -> "none", Some(s) -> s };
+    let liveTag = match liveOpt { None -> "none", Some(s) -> s };
+    gcUnpin(h2);
+
+    // 2. Typed CFnPtr + transparent newtype extern ptr call
+    let fp = cFnPtrTyped(objcDrawImp);
+    let rect = CGRect { origin: CGPoint { x: 1.0, y: 2.0 }, size: CGSize { w: 10.0, h: 20.0 } };
+    let StatusCode(st) = callTypedImp(fp, Handle(ptrNull()), Sel(ptrNull()), rect, intToF32(7), true);
+
+    // 3. Compile-time ObjC method encoding derivation & verification
+    let encFn = objcMethodEncoding(objcDrawImp);
+    let encFp = objcMethodEncoding(fp);
+    let encChecked = objcCheckEncoding(fp, "i@:{CGRect={CGPoint=dd}{CGSize=dd}}fB");
+
+    printLn(v1 + "|" + (if (ok1 && !ok1After) "genok" else "genbad") + "|" + staleTag + "|" + liveTag + "|" + intToStr(st) + "|" + encFn + "|" + (if (encFn == encFp && encFp == encChecked) "encok" else "encbad"))
+}
+EOF
+"$GEISHA_BIN" "$TMP_DIR/t34b_ffi_safety.gsa" -o "$TMP_DIR/t34b_ffi_safety"
+T34B_OUT=$("$TMP_DIR/t34b_ffi_safety")
+T34B_EXP="alpha|genok|none|beta|41|i@:{CGRect={CGPoint=dd}{CGSize=dd}}fB|encok"
+if [ "$T34B_OUT" != "$T34B_EXP" ]; then
+    echo "FAIL [ffi_safety]: got '$T34B_OUT', expected '$T34B_EXP'" >&2
+    exit 1
+fi
+
+# Runtime UAF trap test (reused slot with stale generation must trap deterministically)
+cat > "$TMP_DIR/t34b_uaf.gsa" << 'EOF'
+def main(): Void = {
+    let h1 = gcPin("first");
+    gcUnpin(h1);
+    let h2 = gcPin("second");
+    let _ = gcDeref(h1);
+    gcUnpin(h2)
+}
+EOF
+"$GEISHA_BIN" "$TMP_DIR/t34b_uaf.gsa" -o "$TMP_DIR/t34b_uaf"
+T34B_UAF_ERR=$("$TMP_DIR/t34b_uaf" 2>&1 || true)
+if "$TMP_DIR/t34b_uaf" >/dev/null 2>&1 || ! echo "$T34B_UAF_ERR" | grep -q "use-after-free"; then
+    echo "FAIL [gchandle_uaf_trap]: expected deterministic use-after-free trap, got: $T34B_UAF_ERR" >&2
+    exit 1
+fi
+
+# Runtime double-free trap test
+cat > "$TMP_DIR/t34b_dfree.gsa" << 'EOF'
+def main(): Void = {
+    let h = gcPin("once");
+    gcUnpin(h);
+    gcUnpin(h)
+}
+EOF
+"$GEISHA_BIN" "$TMP_DIR/t34b_dfree.gsa" -o "$TMP_DIR/t34b_dfree"
+T34B_DF_ERR=$("$TMP_DIR/t34b_dfree" 2>&1 || true)
+if "$TMP_DIR/t34b_dfree" >/dev/null 2>&1 || ! echo "$T34B_DF_ERR" | grep -q "double-free"; then
+    echo "FAIL [gchandle_double_free_trap]: expected deterministic double-free trap, got: $T34B_DF_ERR" >&2
+    exit 1
+fi
+
+# Negative compile checks: ObjC encoding mismatch, CFnPtr extern ptr signature mismatch, unused Result hint
+cat > "$TMP_DIR/t34b_bad_enc.gsa" << 'EOF'
+def imp(self: Ptr, _cmd: Ptr, p: Float32): Void = { let _ = self; let _ = _cmd; let _ = p; () }
+def main(): Void = { let _ = objcCheckEncoding(imp, "v@:d"); () }
+EOF
+T34B_BAD_ENC=$("$GEISHA_BIN" check "$TMP_DIR/t34b_bad_enc.gsa" 2>&1 || true)
+if "$GEISHA_BIN" check "$TMP_DIR/t34b_bad_enc.gsa" >/dev/null 2>&1 || ! echo "$T34B_BAD_ENC" | grep -q "v@:f"; then
+    echo "FAIL [bad_objc_enc]: expected compile error suggesting 'v@:f', got: $T34B_BAD_ENC" >&2
+    exit 1
+fi
+
+cat > "$TMP_DIR/t34b_bad_extptr.gsa" << 'EOF'
+extern ptr def badCall(fp: CFnPtr (Int -> Int), x: Float): Int
+def main(): Void = ()
+EOF
+if "$GEISHA_BIN" check "$TMP_DIR/t34b_bad_extptr.gsa" >/dev/null 2>&1; then
+    echo "FAIL [bad_cfnptr_extern_ptr]: mismatched CFnPtr signature in extern ptr should be rejected" >&2
+    exit 1
+fi
+
+cat > "$TMP_DIR/t34b_unused_res.gsa" << 'EOF'
+use std.result.{Result, Ok}
+def fallible(): Result Int String = Ok(1)
+def main(): Void = {
+    fallible();
+    ()
+}
+EOF
+T34B_URES=$("$GEISHA_BIN" check "$TMP_DIR/t34b_unused_res.gsa" 2>&1 || true)
+if "$GEISHA_BIN" check "$TMP_DIR/t34b_unused_res.gsa" >/dev/null 2>&1 || ! echo "$T34B_URES" | grep -q "unused 'Result' value"; then
+    echo "FAIL [unused_result_stmt]: expected unused Result diagnostic, got: $T34B_URES" >&2
+    exit 1
+fi
+
+cat > "$TMP_DIR/t34b_unused_res_let.gsa" << 'EOF'
+use std.result.{Result, Ok}
+def fallible(): Result Int String = Ok(1)
+def main(): Void = {
+    let r = fallible();
+    ()
+}
+EOF
+T34B_ULET=$("$GEISHA_BIN" check "$TMP_DIR/t34b_unused_res_let.gsa" 2>&1)
+if ! echo "$T34B_ULET" | grep -q "unused 'Result' binding"; then
+    echo "FAIL [unused_result_let]: expected unused Result binding warning, got: $T34B_ULET" >&2
+    exit 1
+fi
+
+echo "PASS [ffi_safety]: GCHandle slot|generation UAF/double-free traps, transparent newtype extern ABI, typed CFnPtr, ObjC encoding derivation/check, & unused Result checks verified"
+PASS=$((PASS + 1))
+
 # 35. Direct C/ObjC Runtime interop (`extern data`, multi-sig `extern`, `extern init`, `cFnPtr`) & Apple `.app`/`.appex` Bundles (macOS only)
 if [ "$(uname -s)" = "Darwin" ]; then
     MAC_APP_DIR="$TMP_DIR/pure_objc_app"
@@ -2597,6 +2745,26 @@ EOF
     OUT_MAC_APP="$("$APP_BUNDLE/Contents/MacOS/PureObjcTest")"
     assert_eq "pure_geisha_objc_macos_app" "句序-Slate-Talus|346|42" "$OUT_MAC_APP"
     echo "PASS [pure_geisha_objc_macos_app]: zero-.m pure Geisha macOS .app bundle + NSString + CGRect objc_msgSend + extern init subclass verified!"
+    PASS=$((PASS + 1))
+
+    # Verify wildcard keychain-access-groups in entitlements is rejected statically (prevents -34018)
+    cat > "$MAC_APP_DIR/bad.entitlements" << 'EOF'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>keychain-access-groups</key>
+  <array><string>LBDWT733YM.*</string></array>
+</dict></plist>
+EOF
+    cat >> "$MAC_APP_DIR/geisha.toml" << 'EOF'
+entitlements = "bad.entitlements"
+EOF
+    BAD_ENT_OUT=$((cd "$MAC_APP_DIR" && "$ABS_GEISHA_BIN" build --target macos-app --runtime "$ABS_GEISHA_RT") 2>&1 || true)
+    if (cd "$MAC_APP_DIR" && "$ABS_GEISHA_BIN" build --target macos-app --runtime "$ABS_GEISHA_RT") >/dev/null 2>&1 || ! echo "$BAD_ENT_OUT" | grep -q -- "-34018"; then
+        echo "FAIL [apple_wildcard_entitlements_rejected]: expected static rejection with -34018 hint, got: $BAD_ENT_OUT" >&2
+        exit 1
+    fi
+    echo "PASS [apple_wildcard_entitlements_rejected]: wildcard keychain-access-groups rejected before codesign"
     PASS=$((PASS + 1))
 
     # Also verify pure-Geisha iOS Simulator `.appex` extension packaging when iOS sim runtime is built

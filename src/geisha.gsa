@@ -1910,6 +1910,162 @@ def generateDefaultIosPlist(
     bufToString(b)
 }
 
+def strFindSubFrom(hay: String, needle: String, startPos: Int): Int = {
+    let hLen = strLen(hay);
+    let nLen = strLen(needle);
+    if (nLen == 0) startPos
+    else if (startPos < 0 || startPos + nLen > hLen) -1
+    else {
+        let i = cellNew(startPos);
+        let found = cellNew(-1);
+        let limit = hLen - nLen;
+        while (cellGet(i) <= limit && cellGet(found) < 0) {
+            let idx = cellGet(i);
+            let j = cellNew(0);
+            let ok = cellNew(true);
+            while (cellGet(j) < nLen && cellGet(ok)) {
+                if (strByteAt(hay, idx + cellGet(j)) != strByteAt(needle, cellGet(j))) cellSet(ok, false) else ();
+                cellSet(j, cellGet(j) + 1)
+            };
+            if (cellGet(ok)) cellSet(found, idx) else cellSet(i, idx + 1)
+        };
+        cellGet(found)
+    }
+}
+
+def readU32LeBytes(s: String, off: Int): Int = {
+    let b0 = strByteAt(s, off) & 255;
+    let b1 = strByteAt(s, off + 1) & 255;
+    let b2 = strByteAt(s, off + 2) & 255;
+    let b3 = strByteAt(s, off + 3) & 255;
+    b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+}
+
+def parseOsMajorMinor(s: String): Option (Int, Int) = match strSplitChar(s, '.') {
+    Cons(majStr, rest) -> match parseInt(majStr) {
+        Ok(maj) -> match rest {
+            Cons(minStr, _) -> match parseInt(minStr) {
+                Ok(minv) -> Some((maj, minv)),
+                Err(_) -> Some((maj, 0)),
+            },
+            Nil -> Some((maj, 0)),
+        },
+        Err(_) -> None,
+    },
+    Nil -> None,
+}
+
+def validateAppleEntitlementsFile(epPath: String): Result Void String = {
+    let content = readFile(epPath)?;
+    let keyPos = strFindSubFrom(content, "<key>keychain-access-groups</key>", 0);
+    if (keyPos < 0) Ok(())
+    else {
+        let arrStart = strFindSubFrom(content, "<array>", keyPos);
+        let arrEnd = if (arrStart >= 0) strFindSubFrom(content, "</array>", arrStart) else -1;
+        if (arrStart < 0 || arrEnd < 0) Ok(())
+        else {
+            let pos = cellNew(arrStart);
+            let errOpt: Cell (Option String) = cellNew(None);
+            while (match cellGet(errOpt) { None -> true, Some(_) -> false }) {
+                let sOpen = strFindSubFrom(content, "<string>", cellGet(pos));
+                if (sOpen < 0 || sOpen >= arrEnd) {
+                    cellSet(pos, arrEnd);
+                    break_done_ent(errOpt)
+                } else {
+                    let sClose = strFindSubFrom(content, "</string>", sOpen + 8);
+                    if (sClose < 0 || sClose > arrEnd) {
+                        cellSet(pos, arrEnd);
+                        break_done_ent(errOpt)
+                    } else {
+                        let entry = strSlice(content, sOpen + 8, sClose);
+                        match strIndexOfByte(entry, 42, 0) {
+                            Some(_) -> cellSet(errOpt, Some(
+                                "Apple entitlements '" + epPath + "' contains wildcard keychain-access-groups entry '" + entry
+                                + "': iOS/macOS securityd matches keychain access groups by exact string and rejects wildcards with -34018 (errSecMissingEntitlement); replace with an explicit group ID (e.g. TEAMID.com.example.group)"
+                            )),
+                            None -> cellSet(pos, sClose + 9),
+                        }
+                    }
+                };
+                if (cellGet(pos) >= arrEnd) {
+                    if (match cellGet(errOpt) { None -> true, Some(_) -> false }) cellSet(errOpt, Some("")) else ()
+                } else ()
+            };
+            match cellGet(errOpt) {
+                Some(msg) if (strLen(msg) > 0) -> Err(msg),
+                _ -> Ok(()),
+            }
+        }
+    }
+}
+
+def break_done_ent(errOpt: Cell (Option String)): Void =
+    match cellGet(errOpt) {
+        None -> cellSet(errOpt, Some("")),
+        Some(_) -> (),
+    }
+
+def validateAppleMachoMinOs(binPath: String, expectedMinOs: String): Result Void String =
+    match parseOsMajorMinor(expectedMinOs) {
+        None -> Ok(()),
+        Some((expMaj, expMin)) -> {
+            let raw = readFile(binPath)?;
+            let nBytes = strLen(raw);
+            if (nBytes < 32) Ok(())
+            else {
+                // Mach-O 64-bit little-endian magic: 0xFEEDFACF -> bytes CF FA ED FE
+                let isMacho64Le =
+                    (strByteAt(raw, 0) & 255) == 207
+                    && (strByteAt(raw, 1) & 255) == 250
+                    && (strByteAt(raw, 2) & 255) == 237
+                    && (strByteAt(raw, 3) & 255) == 254;
+                if (!isMacho64Le) Ok(())
+                else {
+                    let ncmds = readU32LeBytes(raw, 16);
+                    let off = cellNew(32);
+                    let i = cellNew(0);
+                    let errOpt: Cell (Option String) = cellNew(None);
+                    while (cellGet(i) < ncmds && cellGet(off) + 8 <= nBytes && match cellGet(errOpt) { None -> true, Some(_) -> false }) {
+                        let curOff = cellGet(off);
+                        let cmd = readU32LeBytes(raw, curOff);
+                        let cmdSize = readU32LeBytes(raw, curOff + 4);
+                        if (cmdSize <= 0 || curOff + cmdSize > nBytes) {
+                            cellSet(i, ncmds)
+                        } else {
+                            // LC_BUILD_VERSION = 0x32 (50); layout: cmd(0), cmdsize(4), platform(8), minos(12), sdk(16)
+                            if (cmd == 50 && cmdSize >= 24) {
+                                let minosRaw = readU32LeBytes(raw, curOff + 12);
+                                let gotMaj = (minosRaw >>> 16) & 65535;
+                                let gotMin = (minosRaw >>> 8) & 255;
+                                if (gotMaj > expMaj || (gotMaj == expMaj && gotMin > expMin)) {
+                                    cellSet(errOpt, Some(
+                                        "Mach-O LC_BUILD_VERSION minos (" + intToStr(gotMaj) + "." + intToStr(gotMin)
+                                        + ") exceeds configured min_os (" + expectedMinOs + ") in '" + binPath
+                                        + "' (LaunchServices will reject with -10825; check -target / MACOSX_DEPLOYMENT_TARGET)"
+                                    ))
+                                } else ()
+                            } else ();
+                            cellSet(off, curOff + cmdSize);
+                            cellSet(i, cellGet(i) + 1)
+                        }
+                    };
+                    match cellGet(errOpt) {
+                        Some(msg) -> Err(msg),
+                        None -> Ok(()),
+                    }
+                }
+            }
+        },
+    }
+
+def validateAppleBundleArtifacts(binPath: String, minOs: String, entitlementsOpt: Option String): Result Void String = {
+    validateAppleMachoMinOs(binPath, minOs)?;
+    match entitlementsOpt {
+        Some(ep) -> validateAppleEntitlementsFile(ep),
+        None -> Ok(()),
+    }
+}
+
 def copyPathsIntoDir(paths: List String, dstDir: String): Result Void String = match paths {
     Nil -> Ok(()),
     Cons(src, rest) -> {
@@ -2051,6 +2207,9 @@ def emitAppleBundleFromIrDebug(
                         copyPathsIntoDir(exts, pluginsDir)
                     },
                 }?;
+
+                // Static Apple bundle validation (Mach-O LC_BUILD_VERSION minos + entitlements wildcard guard)
+                validateAppleBundleArtifacts(binPath, minOs, ab.abEntitlements)?;
 
                 // Code sign bundle
                 let signId = match ab.abCodesign { Some(s) -> s, None -> "-" };
@@ -2993,6 +3152,7 @@ def emitAppleBundleFromCgus(
                     copyPathsIntoDir(exts, pluginsDir)
                 },
             }?;
+            validateAppleBundleArtifacts(binPath, minOs, ab.abEntitlements)?;
             let signId = match ab.abCodesign { Some(s) -> s, None -> "-" };
             if (strLen(signId) > 0 && signId != "none") {
                 let entFlag = match ab.abEntitlements {

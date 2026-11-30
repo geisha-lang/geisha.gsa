@@ -52,8 +52,8 @@ Geisha (`.gsa`) is a statically typed, Hindley-Milner functional-imperative lang
 ## 3. Core Syntax & Semantics
 
 ### Primitives & Built-ins
-- Types: `Int` (32-bit signed int `-2147483648..2147483647`, checked at parse time; literals support decimal `1_000_000`, hex `0xFF_00`, octal `0o600`, and binary `0b1010_0101`), `Int64`, `Float` (f64, supports `_` separators like `1_000.5`), `Float32`, `Bool`, `Char`, `String`, `Void` (`()`), `Ptr`, `ForeignPtr`, `ScopedPtr`, `Simd n e` (128-bit & 256-bit hardware SIMD vectors via `std.simd`), `Cell a`, `Array a`, `ImmArray a`, `List a` (`Nil`, `Cons(h, t)`).
-- Built-in primitives (no import needed): `printLn`, `strLen`, `strByteAt`, `strSlice`, `strConcat`, `withStrPtr`, `withForeignPtr`, `withAlloca`, `withArena`, `ptrSliceFromStr`, `ptrSliceToString`, `ptrIsNull`, `ptrNull`, `ptrToString`, `ptrAllocBytes`, `ptrByteAt`, `cellNew`, `cellGet`, `cellSet`, `arrayNew`, `arrayGet`, `arraySet`, `arrayLen`, `intToI64`, `i64ToInt`, `parTabulate`, `assert`, `assume`.
+- Types: `Int` (32-bit signed int `-2147483648..2147483647`, checked at parse time; literals support decimal `1_000_000`, hex `0xFF_00`, octal `0o600`, and binary `0b1010_0101`), `Int64`, `Float` (f64, supports `_` separators like `1_000.5`), `Float32`, `Bool`, `Char`, `String`, `Void` (`()`), `Ptr`, `ForeignPtr`, `ScopedPtr`, `GCHandle a` (typed GC-pinned handle with runtime `slot|generation` UAF/double-free checks), `CFnPtr a` (typed C function pointer preserving signature), `Simd n e` (128-bit & 256-bit hardware SIMD vectors via `std.simd`), `Cell a`, `Array a`, `ImmArray a`, `List a` (`Nil`, `Cons(h, t)`).
+- Built-in primitives (no import needed): `printLn`, `strLen`, `strByteAt`, `strSlice`, `strConcat`, `withStrPtr`, `withForeignPtr`, `withAlloca`, `withArena`, `ptrSliceFromStr`, `ptrSliceToString`, `ptrIsNull`, `ptrNull`, `ptrToString`, `ptrAllocBytes`, `ptrByteAt`, `gcPin`, `gcDeref`, `gcUnpin`, `gcHandleIsValid`, `gcHandleRaw`, `cFnPtr`, `cFnPtrTyped`, `cFnPtrRaw`, `objcMethodEncoding`, `objcCheckEncoding`, `cellNew`, `cellGet`, `cellSet`, `arrayNew`, `arrayGet`, `arraySet`, `arrayLen`, `intToI64`, `i64ToInt`, `parTabulate`, `assert`, `assume`.
 - **Contracts & Static Verification**:
   - In-place verified functions: `[pub] verified def f(...) = ...` marks pure/algorithmic functions inside mixed modules so `geisha verify` proves them selectively without failing on sibling IO/FFI code (pass `--all` to verify every function in scope).
   - Function contracts (contextual clauses between signature and `=`): `requires <Bool>`, `ensures <Bool>` / `ensures res -> <Bool>` / `ensures |res| <Bool>`, `decreases <Int>`.
@@ -135,12 +135,14 @@ pub def printShow(x: a): Void = ... // or with explicit scheme:
 ### Concurrency & FFI
 - `Send` concept is checked statically by the compiler for closures/values crossing thread boundaries (`std.task`, `std.actor`, `std.sync`).
 - All C ABI boundaries share the single `extern` keyword (zero `@` attributes):
-  - **C import**: `extern [noalloc] ["c_sym"] def fn(x: Int): Ptr` (multiple typed declarations may alias the same symbol such as `"objc_msgSend"`); `ForeignPtr` auto-borrows as `ScopedPtr` at `extern` boundaries with compiler keep-alive.
-  - **Indirect C function pointer call**: `extern ptr [noalloc] def call_fp(fp: Ptr, ...): Ret` invokes parameter 0 (`Ptr`) with exact C ABI signature.
+  - **C import**: `extern [noalloc] ["c_sym"] def fn(x: Int): Ptr` (multiple typed declarations may alias the same symbol such as `"objc_msgSend"`); `ForeignPtr` auto-borrows as `ScopedPtr` at `extern` boundaries with compiler keep-alive; single-constructor 1-field `data` newtypes (e.g. `data ViewHandle(Ptr)`, `data OSStatus(Int)`) pass transparently across `extern` / `extern ptr` / `extern data` boundaries with zero overhead.
+  - **Indirect C function pointer call**: `extern ptr [noalloc] def call_fp(fp: Ptr, ...): Ret` (or typed `fp: CFnPtr ((...) -> Ret)`, which statically checks signature match) invokes parameter 0 with exact C ABI signature.
   - **Pure C ABI export**: `pub extern ["c_sym"] def fn(x: Int): Int = ...` (symmetric with import, distinguished by `= body`; omits trailing `%fvs` closure param and wraps in `gc_host_enter`/`gc_host_leave`).
   - **C ABI value struct**: `pub extern data CGPoint { x: Float, y: Float }` enforces C ABI struct layout & calling convention (ARM64 HFA / SysV AMD64 / Win64 x64 / `sret` / `byval`).
   - **Static constructor**: `extern init[(priority)] def setup(): Void = ...` emits `@llvm.global_ctors` (e.g. registering Objective-C subclasses before `main`/`NSExtensionMain`).
-  - **C function pointer / callback**: `cFnPtr(fn)` returns `Ptr` for an `extern` function or synthesizes a thread-safe C ABI callback trampoline for a monomorphic top-level Geisha function.
+  - **C function pointer / callback & ObjC encoding**: `cFnPtr(fn)` returns raw `Ptr` and `cFnPtrTyped(fn)` returns signature-preserving `CFnPtr fnTy` (`cFnPtrRaw` downgrades to `Ptr`); `objcMethodEncoding(fn)` derives the compile-time Objective-C `@encode` string from a function or `CFnPtr` signature (including nested `extern data` structs and transparent newtypes), and `objcCheckEncoding(fn, "...")` statically verifies a literal encoding string.
+  - **Typed GC handles**: `gcPin(v) -> GCHandle a`, `gcDeref`, `gcUnpin`, `gcHandleIsValid`, `gcHandleRaw`, and `sys.ffi.gcTryDeref` back GC-rooted handles with `slot|generation` tracking so use-after-free and double-free trap deterministically.
+  - **Unused `Result` & Apple bundle guards**: unused `Result` values in statement position fail with a targeted hint and unused named `Result` `let`-bindings emit a compiler warning; Apple bundle builds (`macos-app` / `ios-app` / `ios-sim-app`) statically reject wildcard `keychain-access-groups` entries (preventing `-34018`) and Mach-O `LC_BUILD_VERSION minos` exceeding configured `min_os` (preventing `-10825`).
 
 ---
 
@@ -179,7 +181,7 @@ Run `geisha doc <module>` to get exact public signatures before using any module
 - `sys.proc` — structured subprocesses, pipes, timeouts, signals, and decoded-exit-code shell execution (`Command`, `command`, `spawn`, `run`, `runTimeout`, `childSignal`, `Pipe`, `exit`, `shell`)
 - `sys.time` — monotonic/wall clock and sleep
 - `sys.net` — TCP/UDP networking sockets
-- `sys.ffi` — dynamic library loading (`dlOpen`, `dlOpenSelf`, `dlSym`, `dlClose`, `ptrToStrOpt`)
+- `sys.ffi` — dynamic library loading (`dlOpen`, `dlOpenSelf`, `dlSym`, `dlClose`, `ptrToStrOpt`, `gcTryDeref`)
 
 ---
 
