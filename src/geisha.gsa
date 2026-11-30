@@ -136,6 +136,30 @@ def gCompileOnly: Cell Bool = cellNew(false)
 def gVerifySolver: Cell String = cellNew("z3")
 def gVerifyTimeoutMs: Cell Int = cellNew(5000)
 
+def initDriverState(opts: CliOpts, effOptLevel: String): Void = {
+    cellSet(gContractMode, opts.optContracts);
+    cellSet(gVerifiedOpt, opts.optVerifiedOpt);
+    cellSet(gCompileOnly, opts.optCompileOnly);
+    cellSet(gVerifySolver, opts.optSolver);
+    cellSet(gVerifyTimeoutMs, opts.optTimeoutMs);
+    cellSet(gOptLevel, effOptLevel)
+}
+
+def withDriverOptLevel(lvl: String, body: () -> a): a = {
+    let prevLvl = cellGet(gOptLevel);
+    cellSet(gOptLevel, lvl);
+    let res = body();
+    cellSet(gOptLevel, prevLvl);
+    res
+}
+
+def withPortableSimd(enabled: Bool, body: () -> a): a = {
+    setPortableSimd(enabled);
+    let res = body();
+    setPortableSimd(false);
+    res
+}
+
 def parsePosIntStr(s: String): Option Int = {
     let n = strLen(s);
     if (n == 0) None
@@ -1110,33 +1134,39 @@ def discoverPkgModKeys(rootSpec: PkgSpec): List String = {
     sortUniqueStrings(cellGet(modsRev))
 }
 
-def runCheckSubcmd(opts: CliOpts): Result Int String = {
-    let (entryLabel, res) = match opts.optInput {
+data SubcmdTarget {
+    TargetEntryFile(String, List String, Bool, PkgSpec, List PkgSpec),
+    TargetMultiModule(String, String, List String, List String, PkgSpec, List PkgSpec),
+}
+
+def resolveSubcmdTarget(opts: CliOpts, noProjectMsg: String): Result SubcmdTarget (String, String) =
+    match opts.optInput {
         Some(inputFile) -> {
             let useProjLoader = match opts.optSrcRoot { Some(_) -> true, None -> false };
-            let checkRes = match buildCliPkgGraph(inputFile, opts.optSrcRoot, opts.optPkgFlags, opts.optDepFlags) {
-                Err(e) -> Err(e),
+            let scopeDirs = match opts.optSrcRoot { Some(sr) -> [sr], None -> [inputFile] };
+            match buildCliPkgGraph(inputFile, opts.optSrcRoot, opts.optPkgFlags, opts.optDepFlags) {
+                Err(e) -> Err((inputFile, e)),
                 Ok((rootSpec, extSpecs)) ->
-                    checkProgramFrontEnd(inputFile, useProjLoader, rootSpec, extSpecs, opts.optLibPaths),
-            };
-            (inputFile, checkRes)
+                    Ok(TargetEntryFile(inputFile, scopeDirs, useProjLoader, rootSpec, extSpecs)),
+            }
         },
         None -> match findProjectRoot(".") {
-            None -> ("<project>", Err("no geisha.toml found and no .gsa file specified (usage: geisha check [file.gsa] [--json])")),
+            None -> Err(("<project>", noProjectMsg)),
             Some(projDir) -> match resolveProjectGraph(projDir, false, None, true) {
-                Err(e) -> (projDir, Err(e)),
+                Err(e) -> Err((projDir, e)),
                 Ok((rootMf, rootSpec, resolvedPkgs)) -> {
                     let extSpecs = toLoaderPkgSpecs(resolvedPkgs);
                     match resolveDefaultEntryFile(projDir, rootMf) {
-                        Ok(entryFile) -> (entryFile, checkProgramFrontEnd(entryFile, true, rootSpec, extSpecs, opts.optLibPaths)),
+                        Ok(entryFile) ->
+                            Ok(TargetEntryFile(entryFile, rootSpec.srcRoots, true, rootSpec, extSpecs)),
                         Err(entryErr) -> match rootMf.mfEntry {
-                            Some(_) -> (projDir, Err(entryErr)),
+                            Some(_) -> Err((projDir, entryErr)),
                             None -> match discoverPkgModKeys(rootSpec) {
-                                Nil -> (projDir, Err(entryErr)),
+                                Nil -> Err((projDir, entryErr)),
                                 sortedMods -> {
                                     let srcDirLabel = pathJoin(projDir, rootMf.mfSrcDir);
                                     let scopeDir = if (isDir(srcDirLabel)) srcDirLabel else projDir;
-                                    (scopeDir, checkMultiModulePkg(sortedMods, rootSpec, extSpecs, opts.optLibPaths))
+                                    Ok(TargetMultiModule(projDir, scopeDir, rootSpec.srcRoots, sortedMods, rootSpec, extSpecs))
                                 },
                             },
                         },
@@ -1144,6 +1174,16 @@ def runCheckSubcmd(opts: CliOpts): Result Int String = {
                 },
             },
         },
+    }
+
+def runCheckSubcmd(opts: CliOpts): Result Int String = {
+    let noProjMsg = "no geisha.toml found and no .gsa file specified (usage: geisha check [file.gsa] [--json])";
+    let (entryLabel, res) = match resolveSubcmdTarget(opts, noProjMsg) {
+        Err((lbl, msg)) -> (lbl, Err(msg)),
+        Ok(TargetEntryFile(entryFile, _, useProjLoader, rootSpec, extSpecs)) ->
+            (entryFile, checkProgramFrontEnd(entryFile, useProjLoader, rootSpec, extSpecs, opts.optLibPaths)),
+        Ok(TargetMultiModule(_, scopeDir, _, sortedMods, rootSpec, extSpecs)) ->
+            (scopeDir, checkMultiModulePkg(sortedMods, rootSpec, extSpecs, opts.optLibPaths)),
     };
     if (opts.optJson) {
         match res {
@@ -1215,39 +1255,16 @@ def loadAndVerifyMultiModulePkg(
     verifyCoreProgramWithScopes(coreProg, srcDirLabel, scopeDirs, opts.optJson, opts.optSolver, opts.optTimeoutMs, !opts.optNoImplicit, opts.optVerifyFns, opts.optVerifyAll)
 }
 
-def runVerifySubcmd(opts: CliOpts): Result Int String =
-    match opts.optInput {
-        Some(inputFile) -> {
-            let useProjLoader = match opts.optSrcRoot { Some(_) -> true, None -> false };
-            let scopeDirs = match opts.optSrcRoot { Some(sr) -> [sr], None -> [inputFile] };
-            let (rootSpec, extSpecs) = buildCliPkgGraph(inputFile, opts.optSrcRoot, opts.optPkgFlags, opts.optDepFlags)?;
-            loadAndVerifyProgram(inputFile, scopeDirs, useProjLoader, rootSpec, extSpecs, opts.optLibPaths, opts)
-        },
-        None -> match findProjectRoot(".") {
-            None -> Err("no geisha.toml found and no .gsa file specified (usage: geisha verify [file.gsa] [--json] [--solver z3] [--timeout 5000] [--no-implicit])"),
-            Some(projDir) -> {
-                let (rootMf, rootSpec, resolvedPkgs) = resolveProjectGraph(projDir, false, None, true)?;
-                let extSpecs = toLoaderPkgSpecs(resolvedPkgs);
-                match resolveDefaultEntryFile(projDir, rootMf) {
-                    Ok(entryFile) -> loadAndVerifyProgram(entryFile, rootSpec.srcRoots, true, rootSpec, extSpecs, opts.optLibPaths, opts),
-                    Err(entryErr) -> match rootMf.mfEntry {
-                        Some(_) -> Err(entryErr),
-                        None -> {
-                            let sortedMods = discoverPkgModKeys(rootSpec);
-                            match sortedMods {
-                                Nil -> Err(entryErr),
-                                _ -> {
-                                    let srcDirLabel = pathJoin(projDir, rootMf.mfSrcDir);
-                                    let scopeLabel = if (isDir(srcDirLabel)) srcDirLabel else projDir;
-                                    loadAndVerifyMultiModulePkg(projDir, scopeLabel, rootSpec.srcRoots, sortedMods, rootSpec, extSpecs, opts.optLibPaths, opts)
-                                },
-                            }
-                        },
-                    },
-                }
-            },
-        },
+def runVerifySubcmd(opts: CliOpts): Result Int String = {
+    let noProjMsg = "no geisha.toml found and no .gsa file specified (usage: geisha verify [file.gsa] [--json] [--solver z3] [--timeout 5000] [--no-implicit])";
+    match resolveSubcmdTarget(opts, noProjMsg) {
+        Err((_, msg)) -> Err(msg),
+        Ok(TargetEntryFile(entryFile, scopeDirs, useProjLoader, rootSpec, extSpecs)) ->
+            loadAndVerifyProgram(entryFile, scopeDirs, useProjLoader, rootSpec, extSpecs, opts.optLibPaths, opts),
+        Ok(TargetMultiModule(projDir, scopeDir, scopeDirs, sortedMods, rootSpec, extSpecs)) ->
+            loadAndVerifyMultiModulePkg(projDir, scopeDir, scopeDirs, sortedMods, rootSpec, extSpecs, opts.optLibPaths, opts),
     }
+}
 
 def emitNativeExecutableFromIrDebug(
     llText: String,
@@ -3224,8 +3241,11 @@ def makeCompileCallbacks(debugInfo: Bool, optLevel: String, singleCgu: Bool, noC
     },
     cbCompileNativeExeSource: (entryLabel, srcText, rootSpec, extSpecs, tc, outOpt, rtOpt) -> {
         diagReset();
+        let effOpt = match tc.tcOptLevel { Some(lvl) -> lvl, None -> optLevel };
         let rawDefs = loadSingleSourceProgramWithPkgsNamed(entryLabel, srcText, rootSpec, extSpecs, Nil)?;
-        let llText = compileLoadedDefsToIr(rawDefs, None, false, tc.tcExports, tc.tcOwnsMain, tc.tcBootSymbol)?;
+        let llText = withDriverOptLevel(effOpt, () ->
+            compileLoadedDefsToIr(rawDefs, None, false, tc.tcExports, tc.tcOwnsMain, tc.tcBootSymbol)
+        )?;
         let outBin = match outOpt { Some(p) -> p, None -> pathStem(entryLabel) + hostExeExt() };
         emitNativeExecutableFromIr(llText, outBin, tc, rtOpt)
     },
@@ -3236,30 +3256,28 @@ def makeCompileCallbacks(debugInfo: Bool, optLevel: String, singleCgu: Bool, noC
         lowerToCoreForCheck(inf)
     },
     cbCompileNativeObj: (entryFile, rootSpec, extSpecs, tc, outOpt, dumpCoreOpt) -> {
+        diagReset();
         let effLvl = match tc.tcOptLevel { Some(lvl) -> lvl, None -> optLevel };
-        let prevLvl = cellGet(gOptLevel);
-        cellSet(gOptLevel, effLvl);
-        let llRes = compileWithPkgSpecsToIrDebug(
-            entryFile, true, rootSpec, extSpecs, Nil, dumpCoreOpt,
-            false, tc.tcExports, tc.tcOwnsMain, tc.tcBootSymbol, debugInfo
-        );
-        cellSet(gOptLevel, prevLvl);
-        let llText = llRes?;
+        let llText = withDriverOptLevel(effLvl, () ->
+            compileWithPkgSpecsToIrDebug(
+                entryFile, true, rootSpec, extSpecs, Nil, dumpCoreOpt,
+                false, tc.tcExports, tc.tcOwnsMain, tc.tcBootSymbol, debugInfo
+            )
+        )?;
         let outObj = match outOpt { Some(p) -> p, None -> pathStem(entryFile) + ".o" };
         emitNativeObjFromIrOpt(llText, outObj, " -O" + effLvl)
     },
     cbCompileWasm: (entryFile, rootSpec, extSpecs, tc, compOnly, outOpt, dumpCoreOpt, rtOpt, cacheDirOpt) -> {
+        diagReset();
         let effOpt = match tc.tcOptLevel { Some(lvl) -> lvl, None -> optLevel };
         let outWasm = match outOpt { Some(p) -> p, None -> pathStem(entryFile) + (if (compOnly) ".o" else ".wasm") };
         if (compOnly) {
-            let prevLvl = cellGet(gOptLevel);
-            cellSet(gOptLevel, effOpt);
-            let llRes = compileWithPkgSpecsToIrDebug(
-                entryFile, true, rootSpec, extSpecs, Nil, dumpCoreOpt,
-                true, tc.tcExports, false, None, debugInfo
-            );
-            cellSet(gOptLevel, prevLvl);
-            let llText = llRes?;
+            let llText = withDriverOptLevel(effOpt, () ->
+                compileWithPkgSpecsToIrDebug(
+                    entryFile, true, rootSpec, extSpecs, Nil, dumpCoreOpt,
+                    true, tc.tcExports, false, None, debugInfo
+                )
+            )?;
             emitWasmFromIrOpt(llText, outWasm, true, tc, rtOpt, " -O" + effOpt)
         } else {
             let cgus = compileWithPkgSpecsToCgusForArchDebug(
@@ -3270,14 +3288,17 @@ def makeCompileCallbacks(debugInfo: Bool, optLevel: String, singleCgu: Bool, noC
         }
     },
     cbCompileWasmGc: (entryFile, rootSpec, extSpecs, tc, outOpt, dumpCoreOpt) -> {
+        diagReset();
         let outWasm = match outOpt { Some(p) -> p, None -> pathStem(entryFile) + ".wasm" };
         compileWithPkgSpecsToWasmGc(entryFile, true, rootSpec, extSpecs, Nil, dumpCoreOpt, tc, outWasm)
     },
     cbCompileJs: (entryFile, rootSpec, extSpecs, tc, outOpt, dumpCoreOpt) -> {
+        diagReset();
         let outJs = match outOpt { Some(p) -> p, None -> pathStem(entryFile) + ".mjs" };
         compileWithPkgSpecsToJs(entryFile, true, rootSpec, extSpecs, Nil, dumpCoreOpt, tc, outJs)
     },
     cbCompileAppleBundle: (target, entryFile, rootSpec, extSpecs, tc, ab, pkgName, pkgVersion, outOpt, dumpCoreOpt, rtOpt, cacheDirOpt) -> {
+        diagReset();
         let noMainFlag = tc.tcOwnsMain || (target != "macos-app" && ab.abIsExtension);
         let arch = if (target == "macos-app") currentHostArch() else "arm64";
         let effOpt = match tc.tcOptLevel { Some(lvl) -> lvl, None -> optLevel };
@@ -3288,30 +3309,28 @@ def makeCompileCallbacks(debugInfo: Bool, optLevel: String, singleCgu: Bool, noC
         emitAppleBundleFromCgus(target, cgus, tc, ab, pkgName, pkgVersion, outOpt, rtOpt, effectiveCacheDir(cacheDirOpt), effOpt, debugInfo, noCache)
     },
     cbCompileTargetArchive: (target, entryFile, rootSpec, extSpecs, tc, outArc, dumpCoreOpt, rtOpt) -> {
+        diagReset();
         let arch = if (target == "ios" || target == "ios-sim") "arm64" else currentHostArch();
         let effLvl = match tc.tcOptLevel { Some(lvl) -> lvl, None -> optLevel };
-        let prevLvl = cellGet(gOptLevel);
-        cellSet(gOptLevel, effLvl);
-        let llRes = compileWithPkgSpecsToIrForArchDebug(
-            entryFile, true, rootSpec, extSpecs, Nil, dumpCoreOpt,
-            false, arch, tc.tcExports, true, tc.tcBootSymbol, debugInfo
-        );
-        cellSet(gOptLevel, prevLvl);
-        let llText = llRes?;
+        let llText = withDriverOptLevel(effLvl, () ->
+            compileWithPkgSpecsToIrForArchDebug(
+                entryFile, true, rootSpec, extSpecs, Nil, dumpCoreOpt,
+                false, arch, tc.tcExports, true, tc.tcBootSymbol, debugInfo
+            )
+        )?;
         emitStaticLibFromIrOpt(llText, outArc, target, rtOpt, " -O" + effLvl)
     },
     cbEmitIr: (entryFile, rootSpec, extSpecs, tc, isWasm, outOpt, dumpCoreOpt) -> {
+        diagReset();
         let effLvl = match tc.tcOptLevel { Some(lvl) -> lvl, None -> optLevel };
-        let prevLvl = cellGet(gOptLevel);
-        cellSet(gOptLevel, effLvl);
-        setPortableSimd(!isWasm);
-        let llRes = compileWithPkgSpecsToIrDebug(
-            entryFile, true, rootSpec, extSpecs, Nil, dumpCoreOpt,
-            isWasm, tc.tcExports, tc.tcOwnsMain, tc.tcBootSymbol, debugInfo
-        );
-        setPortableSimd(false);
-        cellSet(gOptLevel, prevLvl);
-        let llText = llRes?;
+        let llText = withDriverOptLevel(effLvl, () ->
+            withPortableSimd(!isWasm, () ->
+                compileWithPkgSpecsToIrDebug(
+                    entryFile, true, rootSpec, extSpecs, Nil, dumpCoreOpt,
+                    isWasm, tc.tcExports, tc.tcOwnsMain, tc.tcBootSymbol, debugInfo
+                )
+            )
+        )?;
         match outOpt {
             Some(outLl) -> writeFile(outLl, llText),
             None -> {
@@ -3985,17 +4004,12 @@ def runDriver(): Result Int String = {
         printUsage();
         Ok(0)
     } else {
-        cellSet(gContractMode, opts.optContracts);
-        cellSet(gVerifiedOpt, opts.optVerifiedOpt);
-        cellSet(gCompileOnly, opts.optCompileOnly);
-        cellSet(gVerifySolver, opts.optSolver);
-        cellSet(gVerifyTimeoutMs, opts.optTimeoutMs);
         let isTestSub = match opts.optSubcmd { Some("test") -> true, _ -> false };
         let effOptLevel = match opts.optLevel {
             Some(lvl) -> lvl,
             None -> if (opts.optDebug || isTestSub) "0" else "2",
         };
-        cellSet(gOptLevel, effOptLevel);
+        initDriverState(opts, effOptLevel);
         let optFlag = " -O" + effOptLevel;
         let cbs = makeCompileCallbacks(opts.optDebug, effOptLevel, opts.optSingleCgu, opts.optNoCache);
         match opts.optSubcmd {
@@ -4189,13 +4203,12 @@ def runDriver(): Result Int String = {
                     else if (opts.optTarget == "ios" || opts.optTarget == "ios-sim" || opts.optTarget == "ios-app" || opts.optTarget == "ios-sim-app") "arm64"
                     else currentHostArch();
                 if (opts.optEmitIr) {
-                    setPortableSimd(!isWasm && opts.optTarget != "ios" && opts.optTarget != "ios-sim");
-                    let llRes = compileWithPkgSpecsToIrForArchDebug(
-                        inputFile, useProjLoader, rootSpec, extSpecs, opts.optLibPaths,
-                        opts.optDumpCore, isWasm, arch, opts.optExports, opts.optNoMain, opts.optBootSym, opts.optDebug
-                    );
-                    setPortableSimd(false);
-                    let llText = llRes?;
+                    let llText = withPortableSimd(!isWasm && opts.optTarget != "ios" && opts.optTarget != "ios-sim", () ->
+                        compileWithPkgSpecsToIrForArchDebug(
+                            inputFile, useProjLoader, rootSpec, extSpecs, opts.optLibPaths,
+                            opts.optDumpCore, isWasm, arch, opts.optExports, opts.optNoMain, opts.optBootSym, opts.optDebug
+                        )
+                    )?;
                     match opts.optOutPath {
                         Some(outLl) -> { writeFile(outLl, llText)?; Ok(0) },
                         None -> { printLn(llText); Ok(0) },
