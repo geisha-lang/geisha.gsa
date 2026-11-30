@@ -7854,6 +7854,51 @@ fi
 if command -v node >/dev/null 2>&1; then
     "$GEISHA_BIN" --target js -o "$TMP_DIR/t48_std_simd.mjs" "$TMP_DIR/t48_std_simd.gsa"
     assert_eq "std_simd_js" "$EXPECTED_SIMD" "$(node "$TMP_DIR/t48_std_simd.mjs")"
+
+    "$GEISHA_BIN" --target wasm-gc -o "$TMP_DIR/t48_std_simd_wgc.wasm" "$TMP_DIR/t48_std_simd.gsa"
+    assert_eq "std_simd_wasmgc" "$EXPECTED_SIMD" "$(node "$TMP_DIR/t48_std_simd_wgc.mjs")"
+
+    cat > "$TMP_DIR/t48_wgc_simd_str_contracts.gsa" << 'EOF'
+use std.simd.{U8x16, I32x4, iota, extract, reduceAdd, simdLoadScoped}
+use std.bits.{trailingZeros64, leadingZeros, leadingZeros64}
+use std.str.intToStr
+
+def simdCheckedSum(v: I32x4): Int
+    requires extract(v, 0) >= 0
+    ensures r -> r >= 0
+= {
+    assert(extract(v, 3) >= 0);
+    reduceAdd(v)
+}
+
+def main(): Void = {
+    let s = "0123456789ABCDEF";
+    let sumBytes = withStrPtr(s, (p) -> {
+        let v: U8x16 = simdLoadScoped(p, intToI64(0));
+        reduceAdd(v)
+    });
+    let iv: I32x4 = iota();
+    let cs = simdCheckedSum(iv);
+    let bz = trailingZeros64(intToI64(1) << 42) + leadingZeros(1 << 20) + leadingZeros64(intToI64(1) << 60);
+    printLn(intToStr(sumBytes) + "|" + intToStr(cs) + "|" + intToStr(bz))
+}
+EOF
+    "$GEISHA_BIN" --contracts=check --target wasm-gc -o "$TMP_DIR/t48_wgc_simd_str_contracts.wasm" "$TMP_DIR/t48_wgc_simd_str_contracts.gsa"
+    assert_eq "std_simd_with_str_ptr_contracts_wasmgc" "162|6|56" "$(node "$TMP_DIR/t48_wgc_simd_str_contracts.mjs")"
+
+    cat > "$TMP_DIR/t48_wgc_unsupported.gsa" << 'EOF'
+def main(): Void = __concSleepMs(1)
+EOF
+    WGC_UNSUP_ERR="$("$GEISHA_BIN" --target wasm-gc -o "$TMP_DIR/t48_wgc_unsupported.wasm" "$TMP_DIR/t48_wgc_unsupported.gsa" 2>&1 || true)"
+    if "$GEISHA_BIN" --target wasm-gc -o "$TMP_DIR/t48_wgc_unsupported.wasm" "$TMP_DIR/t48_wgc_unsupported.gsa" >/dev/null 2>&1; then
+        echo "FAIL [wasmgc_unsupported_intrinsic]: expected __concSleepMs to fail codegen on wasm-gc" >&2
+        exit 1
+    fi
+    if ! printf "%s\n" "$WGC_UNSUP_ERR" | grep -q "does not support builtin/intrinsic '__concSleepMs'"; then
+        echo "FAIL [wasmgc_unsupported_intrinsic_msg]: unexpected error: $WGC_UNSUP_ERR" >&2
+        exit 1
+    fi
+    PASS=$((PASS + 1))
 fi
 
 # 49. Transparent Value-Type Unboxing for `Option a` & Small Non-Recursive Sum Types (`Result`, `Either`, SIMD, GC, Concurrency)
