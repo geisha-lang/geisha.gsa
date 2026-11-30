@@ -83,6 +83,42 @@ def main() -> int:
         missing = expected_rules - rules
         assert not missing, f"missing lint rules {missing} in {rules}\nfull={data}"
 
+        # 1b. Geisha Taste lint rules
+        taste_file = tmp / "taste.gsa"
+        taste_file.write_text(
+            "\n".join(
+                [
+                    "data BadBox { MkBadBox { val: Int } }",
+                    "",
+                    "def tasteChecks(b: Bool, p: (Int, Int)): Bool = {",
+                    "    let c = cellNew(1);",
+                    "    let r = if (b) true else false;",
+                    "    let v = match p { (x, y) -> x + y };",
+                    "    (r == true) && (cellGet(c) + v > 0)",
+                    "}",
+                    "",
+                    "pub def main(): Void = {",
+                    "    let box = MkBadBox { val: 1 };",
+                    "    if (tasteChecks(true, (box.val, 2))) printLn(\"ok\") else ()",
+                    "}",
+                    "",
+                ]
+            ),
+            encoding="utf-8",
+        )
+        res_taste = run_lint(geisha_bin, ["--json", str(taste_file)])
+        assert res_taste.returncode == 0
+        taste_data = json.loads(res_taste.stdout)
+        taste_rules = {w["rule"] for w in taste_data["warnings"]}
+        expected_taste = {
+            "taste-mk-ctor",
+            "taste-redundant-cell",
+            "taste-redundant-bool",
+            "taste-single-arm-match",
+        }
+        missing_taste = expected_taste - taste_rules
+        assert not missing_taste, f"missing taste rules {missing_taste} in {taste_rules}\nfull={taste_data}"
+
         # 2. Text output uses compact 1D warning[lint/<rule>] format
         res_text = run_lint(geisha_bin, [str(bad_file)])
         assert res_text.returncode == 0, f"without --deny-warnings should exit 0, got {res_text.returncode}"

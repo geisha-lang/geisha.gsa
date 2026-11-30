@@ -17,6 +17,7 @@ use ast.{
     ConstraintSpec,
     Scheme, schemeBody, schemeConstraints,
     Lit, LitInt, LitFloat, LitChar, LitStr, LitBool, LitUnit,
+    BinOp, OpEq, OpNe,
     VarDecl, Pattern, PatVar, PatWild, PatLit, PatTuple, PatCtor, PatStruct,
     MatchArm, Form,
     Expr, ExLit, ExVar, ExTuple, ExStructInit, ExList, ExBlock, ExApply,
@@ -76,6 +77,155 @@ def isSpecPrimName(name: String): Bool =
     || name == "immArrayGet"
     || name == "arrayLen"
     || name == "immArrayLen"
+
+def isMkPrefixCtorName(name: String): Bool =
+    strLen(name) >= 3
+    && strByteAt(name, 0) == 77
+    && strByteAt(name, 1) == 107
+    && strByteAt(name, 2) >= 65
+    && strByteAt(name, 2) <= 90
+
+def isBoolLitExpr(f: Form): Option Bool = match f.node {
+    ExLit(LitBool(b)) -> Some(b),
+    _ -> None,
+}
+
+def isSimpleLetDestructPat(p: Pattern): Bool = match p {
+    PatWild -> true,
+    PatVar(_, _) -> true,
+    PatTuple(_) -> true,
+    PatStruct(_, _) -> true,
+    _ -> false,
+}
+
+def isCellNewCall(f: Form): Bool = match f.node {
+    ExApply(callee, args) -> match (callee.node, args) {
+        (ExVar(nm), Cons(_, Nil)) -> nm == "cellNew" || unqualifiedTailName(nm) == "cellNew",
+        _ -> false,
+    },
+    _ -> false,
+}
+
+def formListOnlyCellGetUses(fs: List Form, targetName: String): Bool = {
+    let cur = cellNew(fs);
+    let ok = cellNew(true);
+    while (cellGet(ok) && match cellGet(cur) { Nil -> false, _ -> true }) {
+        match cellGet(cur) {
+            Cons(h, r) -> {
+                if (!formOnlyCellGetUses(h, targetName)) cellSet(ok, false) else ();
+                cellSet(cur, r)
+            },
+            Nil -> (),
+        }
+    };
+    cellGet(ok)
+}
+
+def formOnlyCellGetUses(f: Form, targetName: String): Bool = match f.node {
+    ExLit(_) -> true,
+    ExVar(nm) -> nm != targetName,
+    ExTuple(es) -> formListOnlyCellGetUses(es, targetName),
+    ExList(es) -> formListOnlyCellGetUses(es, targetName),
+    ExBlock(es) -> formListOnlyCellGetUses(es, targetName),
+    ExStructInit(_, fs) -> {
+        let cf = cellNew(fs);
+        let ok = cellNew(true);
+        while (cellGet(ok) && match cellGet(cf) { Nil -> false, _ -> true }) {
+            match cellGet(cf) {
+                Cons((_, fv), r) -> {
+                    if (!formOnlyCellGetUses(fv, targetName)) cellSet(ok, false) else ();
+                    cellSet(cf, r)
+                },
+                Nil -> (),
+            }
+        };
+        cellGet(ok)
+    },
+    ExApply(callee, args) -> {
+        let isDirectCellGet = match (callee.node, args) {
+            (ExVar(cnm), Cons(arg, Nil)) if (cnm == "cellGet" || unqualifiedTailName(cnm) == "cellGet") ->
+                match arg.node {
+                    ExVar(anm) -> anm == targetName,
+                    _ -> false,
+                },
+            _ -> false,
+        };
+        if (isDirectCellGet) true
+        else formOnlyCellGetUses(callee, targetName) && formListOnlyCellGetUses(args, targetName)
+    },
+    ExAbs(ps, _, body) -> {
+        let shadowed = cellNew(false);
+        let cp = cellNew(ps);
+        while (!cellGet(shadowed) && match cellGet(cp) { Nil -> false, _ -> true }) {
+            match cellGet(cp) {
+                Cons(vd, r) -> { if (vd.vname == targetName) cellSet(shadowed, true) else (); cellSet(cp, r) },
+                Nil -> (),
+            }
+        };
+        if (cellGet(shadowed)) true else formOnlyCellGetUses(body, targetName)
+    },
+    ExBin(_, l, r) -> formOnlyCellGetUses(l, targetName) && formOnlyCellGetUses(r, targetName),
+    ExUn(_, s) -> formOnlyCellGetUses(s, targetName),
+    ExLet(vd, rhs, body) ->
+        formOnlyCellGetUses(rhs, targetName)
+        && (if (vd.vname == targetName) true else formOnlyCellGetUses(body, targetName)),
+    ExIf(c, t, e) ->
+        formOnlyCellGetUses(c, targetName)
+        && formOnlyCellGetUses(t, targetName)
+        && formOnlyCellGetUses(e, targetName),
+    ExWhile(c, b) -> formOnlyCellGetUses(c, targetName) && formOnlyCellGetUses(b, targetName),
+    ExMatch(scrut, arms) ->
+        if (!formOnlyCellGetUses(scrut, targetName)) false
+        else {
+            let ca = cellNew(arms);
+            let ok = cellNew(true);
+            while (cellGet(ok) && match cellGet(ca) { Nil -> false, _ -> true }) {
+                match cellGet(ca) {
+                    Cons(arm, r) -> {
+                        let patNames: Cell (List String) = cellNew(Nil);
+                        collectPatNamesOnly(arm.pat, patNames);
+                        let shadowed = cellNew(false);
+                        let cn = cellNew(cellGet(patNames));
+                        while (!cellGet(shadowed) && match cellGet(cn) { Nil -> false, _ -> true }) {
+                            match cellGet(cn) {
+                                Cons(vn, rn) -> { if (vn == targetName) cellSet(shadowed, true) else (); cellSet(cn, rn) },
+                                Nil -> (),
+                            }
+                        };
+                        if (!cellGet(shadowed)) {
+                            let gOk = match arm.guard { Some(g) -> formOnlyCellGetUses(g, targetName), None -> true };
+                            if (!gOk || !formOnlyCellGetUses(arm.body, targetName)) cellSet(ok, false) else ()
+                        } else ();
+                        cellSet(ca, r)
+                    },
+                    Nil -> (),
+                }
+            };
+            cellGet(ok)
+        },
+    ExField(base, _) -> formOnlyCellGetUses(base, targetName),
+    ExTry(inner) -> formOnlyCellGetUses(inner, targetName),
+    ExContract(fc, b) -> {
+        let baseOk = formListOnlyCellGetUses(contractNonEnsForms(fc, b), targetName);
+        if (!baseOk) false
+        else {
+            let ce = cellNew(fc.fcEnsures);
+            let ok = cellNew(true);
+            while (cellGet(ok) && match cellGet(ce) { Nil -> false, _ -> true }) {
+                match cellGet(ce) {
+                    Cons(ec, r) -> {
+                        let shadowed = match ec.ecBind { Some(bn) -> bn == targetName, None -> false };
+                        if (!shadowed && !formOnlyCellGetUses(ec.ecExpr, targetName)) cellSet(ok, false) else ();
+                        cellSet(ce, r)
+                    },
+                    Nil -> (),
+                }
+            };
+            cellGet(ok)
+        }
+    },
+    ExLoopContract(invs, decs, b) -> formListOnlyCellGetUses(loopContractFormsAll(invs, decs, b), targetName),
+}
 
 def hasExportAttr(attrs: List DefAttr): Bool = match attrs {
     Nil -> false,
@@ -458,7 +608,33 @@ def lintFormRec(src: String, fileId: Int, f: Form, headStartHint: Int, seen: Str
             };
             lintFormRec(src, fileId, body, -1, seen, outRev)
         },
-        ExBin(_, l, r) -> {
+        ExBin(op, l, r) -> {
+            let isRedundantBoolCmp = match op {
+                OpEq -> match (isBoolLitExpr(l), isBoolLitExpr(r)) {
+                    (Some(_), _) -> true,
+                    (_, Some(_)) -> true,
+                    _ -> false,
+                },
+                OpNe -> match (isBoolLitExpr(l), isBoolLitExpr(r)) {
+                    (Some(_), _) -> true,
+                    (_, Some(_)) -> true,
+                    _ -> false,
+                },
+                _ -> false,
+            };
+            if (isRedundantBoolCmp) {
+                let key = "taste-bool:" + intToStr(fileId) + ":" + intToStr(f.pos.start);
+                if (!strMapContains(seen, key)) {
+                    strMapInsert(seen, key, true);
+                    cellSet(outRev, Cons(MkLintDiag {
+                        ldRule: "taste-redundant-bool",
+                        ldSpan: f.pos,
+                        ldMsg: "redundant boolean comparison with literal",
+                        ldHint: Some("Geisha taste: use the boolean expression directly (or negate with '!')"),
+                        ldFix: None,
+                    }, cellGet(outRev)))
+                } else ()
+            } else ();
             lintFormRec(src, fileId, l, -1, seen, outRev);
             lintFormRec(src, fileId, r, -1, seen, outRev)
         },
@@ -475,11 +651,43 @@ def lintFormRec(src: String, fileId: Int, f: Form, headStartHint: Int, seen: Str
                 if (be > bs) {
                     emitUnusedVarDiag(src, fileId, vd.vname, MkSpan { fileId: fileId, start: bs, end: be }, seen, outRev)
                 } else ()
+            } else if (!isIgnoredVarName(vd.vname) && isCellNewCall(rhs) && formOnlyCellGetUses(body, vd.vname)) {
+                let (bs, be) = findIdentTokenInSpan(src, vd.vname, f.pos.start, bindEnd);
+                let sp = if (be > bs) MkSpan { fileId: fileId, start: bs, end: be } else f.pos;
+                let key = "taste-cell:" + intToStr(fileId) + ":" + intToStr(sp.start);
+                if (!strMapContains(seen, key)) {
+                    strMapInsert(seen, key, true);
+                    cellSet(outRev, Cons(MkLintDiag {
+                        ldRule: "taste-redundant-cell",
+                        ldSpan: sp,
+                        ldMsg: "Cell '" + vd.vname + "' is never mutated via 'cellSet'",
+                        ldHint: Some("Geisha taste: use an immutable 'let' binding instead of 'cellNew'"),
+                        ldFix: None,
+                    }, cellGet(outRev)))
+                } else ()
             } else ();
             lintFormRec(src, fileId, rhs, -1, seen, outRev);
             lintFormRec(src, fileId, body, -1, seen, outRev)
         },
         ExIf(c, t, e) -> {
+            let isRedundantIfBool = match (isBoolLitExpr(t), isBoolLitExpr(e)) {
+                (Some(true), Some(false)) -> true,
+                (Some(false), Some(true)) -> true,
+                _ -> false,
+            };
+            if (isRedundantIfBool) {
+                let key = "taste-bool:" + intToStr(fileId) + ":" + intToStr(f.pos.start);
+                if (!strMapContains(seen, key)) {
+                    strMapInsert(seen, key, true);
+                    cellSet(outRev, Cons(MkLintDiag {
+                        ldRule: "taste-redundant-bool",
+                        ldSpan: f.pos,
+                        ldMsg: "redundant 'if' returning boolean literals",
+                        ldHint: Some("Geisha taste: use the condition directly (or negate with '!')"),
+                        ldFix: None,
+                    }, cellGet(outRev)))
+                } else ()
+            } else ();
             lintFormRec(src, fileId, c, -1, seen, outRev);
             lintFormRec(src, fileId, t, -1, seen, outRev);
             lintFormRec(src, fileId, e, -1, seen, outRev)
@@ -489,6 +697,22 @@ def lintFormRec(src: String, fileId: Int, f: Form, headStartHint: Int, seen: Str
             lintFormRec(src, fileId, b, -1, seen, outRev)
         },
         ExMatch(scrut, arms) -> {
+            match arms {
+                Cons(singleArm, Nil) if (match singleArm.guard { None -> isSimpleLetDestructPat(singleArm.pat), Some(_) -> false }) -> {
+                    let key = "taste-match1:" + intToStr(fileId) + ":" + intToStr(f.pos.start);
+                    if (!strMapContains(seen, key)) {
+                        strMapInsert(seen, key, true);
+                        cellSet(outRev, Cons(MkLintDiag {
+                            ldRule: "taste-single-arm-match",
+                            ldSpan: f.pos,
+                            ldMsg: "single-arm 'match' can be written as a destructuring 'let'",
+                            ldHint: Some("Geisha taste: prefer 'let pat = expr; ...' over a single-arm 'match'"),
+                            ldFix: None,
+                        }, cellGet(outRev)))
+                    } else ()
+                },
+                _ -> (),
+            };
             lintFormRec(src, fileId, scrut, -1, seen, outRev);
             let catchAllSeen = cellNew(false);
             let seenExactKeys: StrMap Bool = strMapNew();
@@ -1109,6 +1333,27 @@ pub def lintProgram(inf: InferOutput): List LintDiag = {
                                         Cons(mi, ri) -> {
                                             lintFormRec(sf.sfContent, fid, mi.implBody, -1, seen, outRev);
                                             cellSet(ci, ri)
+                                        },
+                                        Nil -> (),
+                                    }
+                                }
+                            },
+                            ItAlg(_, vs) -> {
+                                let cv = cellNew(vs);
+                                while (match cellGet(cv) { Nil -> false, _ -> true }) {
+                                    match cellGet(cv) {
+                                        Cons(v, rv) -> {
+                                            let vtail = unqualifiedTailName(v.vname);
+                                            if (isMkPrefixCtorName(vtail)) {
+                                                cellSet(outRev, Cons(MkLintDiag {
+                                                    ldRule: "taste-mk-ctor",
+                                                    ldSpan: d.dpos,
+                                                    ldMsg: "ADT constructor '" + vtail + "' uses 'Mk' prefix",
+                                                    ldHint: Some("Geisha taste: use shorthand 'data Foo { ... }' / 'data Foo(...)' for single-constructor types or semantic variant names without 'Mk'"),
+                                                    ldFix: None,
+                                                }, cellGet(outRev)))
+                                            } else ();
+                                            cellSet(cv, rv)
                                         },
                                         Nil -> (),
                                     }
