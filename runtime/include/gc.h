@@ -58,6 +58,8 @@ int64_t gc_host_enter(void *stack_anchor);
 void gc_host_leave(int64_t token);
 int64_t gc_handle_new(void *obj);
 void *gc_handle_get(int64_t handle);
+void *gc_handle_try_get(int64_t handle);
+int32_t gc_handle_is_valid(int64_t handle);
 void gc_handle_free(int64_t handle);
 
 /* STW hooks used by `gs_conc.c` to trace in-flight concurrent containers & finalize dead handles */

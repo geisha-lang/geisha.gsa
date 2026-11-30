@@ -13,11 +13,11 @@ use std.str.{strStartsWith, strEndsWith, strIndexOfByte, strSplitChar, strJoin, 
 use std.sha256.sha256Hex
 use std.path.{pathStem, pathJoin, pathDirname, pathBasename}
 use sys.env.{argCount, argAt, getEnv}
-use sys.fs.{readFile, writeFile, removeFile, removeDirAll, fileExists, mkdirAll, isDir, readDir}
+use sys.fs.{readFile, writeFile, removeFile, removeDirAll, fileExists, mkdirAll, isDir, readDir, withMmap, Mmap, mmapLen, mmapByteAt}
 use sys.io.eprintLn
 use sys.proc.{
     Child, Signal, SigTerm, SigKill, ExitStatus, Exited, Signaled,
-    exit, shell, command, cmdEnv, cmdOwnGroup,
+    exit, shell, command, cmdEnv, cmdOwnGroup, run as procRun,
     spawn as procSpawn, childTryWait, childWait, childWaitTimeout, childSignal
 }
 use std.task.sleepMs
@@ -1910,6 +1910,259 @@ def generateDefaultIosPlist(
     bufToString(b)
 }
 
+def strFindSubFrom(hay: String, needle: String, startPos: Int): Int = {
+    let hLen = strLen(hay);
+    let nLen = strLen(needle);
+    if (nLen == 0) startPos
+    else if (startPos < 0 || startPos + nLen > hLen) -1
+    else {
+        let i = cellNew(startPos);
+        let found = cellNew(-1);
+        let limit = hLen - nLen;
+        while (cellGet(i) <= limit && cellGet(found) < 0) {
+            let idx = cellGet(i);
+            let j = cellNew(0);
+            let ok = cellNew(true);
+            while (cellGet(j) < nLen && cellGet(ok)) {
+                if (strByteAt(hay, idx + cellGet(j)) != strByteAt(needle, cellGet(j))) cellSet(ok, false) else ();
+                cellSet(j, cellGet(j) + 1)
+            };
+            if (cellGet(ok)) cellSet(found, idx) else cellSet(i, idx + 1)
+        };
+        cellGet(found)
+    }
+}
+
+def mmapByteAt64(m: Mmap, idx: Int64): Int =
+    if (idx < intToI64(0) || idx >= m.len) {
+        let _ = arrayGet(arrayNew(0, 0), -1);
+        0
+    } else {
+        ptrByteAt(ptrOffset64(m.ptr, idx), 0)
+    }
+
+def mmapReadU32Le64(m: Mmap, off: Int64): Int = {
+    let b0 = mmapByteAt64(m, off) & 255;
+    let b1 = mmapByteAt64(m, off + intToI64(1)) & 255;
+    let b2 = mmapByteAt64(m, off + intToI64(2)) & 255;
+    let b3 = mmapByteAt64(m, off + intToI64(3)) & 255;
+    b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+}
+
+def mmapReadU32Be64(m: Mmap, off: Int64): Int = {
+    let b0 = mmapByteAt64(m, off) & 255;
+    let b1 = mmapByteAt64(m, off + intToI64(1)) & 255;
+    let b2 = mmapByteAt64(m, off + intToI64(2)) & 255;
+    let b3 = mmapByteAt64(m, off + intToI64(3)) & 255;
+    (b0 << 24) | (b1 << 16) | (b2 << 8) | b3
+}
+
+def mmapReadU32(m: Mmap, off: Int64, bigEndian: Bool): Int =
+    if (bigEndian) mmapReadU32Be64(m, off) else mmapReadU32Le64(m, off)
+
+def mmapReadU32AsI64(m: Mmap, off: Int64, bigEndian: Bool): Int64 =
+    intToI64(mmapReadU32(m, off, bigEndian)) & ((intToI64(1) << 32) - intToI64(1))
+
+def mmapReadU64(m: Mmap, off: Int64, bigEndian: Bool): Int64 =
+    if (bigEndian) {
+        let hi = mmapReadU32AsI64(m, off, true);
+        let lo = mmapReadU32AsI64(m, off + intToI64(4), true);
+        (hi << 32) | lo
+    } else {
+        let lo = mmapReadU32AsI64(m, off, false);
+        let hi = mmapReadU32AsI64(m, off + intToI64(4), false);
+        (hi << 32) | lo
+    }
+
+def parseOsMajorMinorPatch(s: String): Option (Int, Int, Int) = match strSplitChar(s, '.') {
+    Cons(majStr, rest1) -> match parseInt(majStr) {
+        Ok(maj) -> match rest1 {
+            Cons(minStr, rest2) -> match parseInt(minStr) {
+                Ok(minv) -> match rest2 {
+                    Cons(patStr, _) -> match parseInt(patStr) {
+                        Ok(patv) -> Some((maj, minv, patv)),
+                        Err(_) -> Some((maj, minv, 0)),
+                    },
+                    Nil -> Some((maj, minv, 0)),
+                },
+                Err(_) -> Some((maj, 0, 0)),
+            },
+            Nil -> Some((maj, 0, 0)),
+        },
+        Err(_) -> None,
+    },
+    Nil -> None,
+}
+
+def validateAppleEntitlementsFile(epPath: String): Result Void String = {
+    // Use Apple's `plutil -extract keychain-access-groups json -o -` so binary plists,
+    // XML comments, XML entities (e.g. `&#42;`), empty `<array/>`, and nested dicts
+    // are parsed accurately with zero temporary files.
+    let lintRes = procRun(command("plutil", ["-lint", "-s", epPath]))?;
+    let lintOk = match lintRes.status { Exited(0) -> true, _ -> false };
+    if (!lintOk) {
+        Err("Apple entitlements plist '" + epPath + "' failed plutil validation: " + lintRes.stderr)
+    } else {
+        let extRes = procRun(command("plutil", ["-extract", "keychain-access-groups", "json", "-o", "-", epPath]))?;
+        match extRes.status {
+            Exited(0) -> match strIndexOfByte(extRes.stdout, 42, 0) {
+                Some(_) -> Err(
+                    "Apple entitlements '" + epPath + "' contains a wildcard entry in keychain-access-groups (" + extRes.stdout
+                    + "): iOS/macOS securityd matches keychain access groups by exact string and rejects wildcards with -34018 (errSecMissingEntitlement); replace with an explicit group ID (e.g. TEAMID.com.example.group)"
+                ),
+                None -> Ok(()),
+            },
+            _ -> Ok(()),
+        }
+    }
+}
+
+def checkVersionExceeds(gotMaj: Int, gotMin: Int, gotPat: Int, expMaj: Int, expMin: Int, expPat: Int): Bool =
+    if (gotMaj != expMaj) gotMaj > expMaj
+    else if (gotMin != expMin) gotMin > expMin
+    else gotPat > expPat
+
+def validateMachoSliceMinOs(m: Mmap, sliceOff: Int64, sliceLen: Int64, binPath: String, expectedMinOs: String, expMaj: Int, expMin: Int, expPat: Int): Result Void String = {
+    if (sliceLen < intToI64(32)) Err("truncated Mach-O header in '" + binPath + "'")
+    else {
+        let m0 = mmapByteAt64(m, sliceOff) & 255;
+        let m1 = mmapByteAt64(m, sliceOff + intToI64(1)) & 255;
+        let m2 = mmapByteAt64(m, sliceOff + intToI64(2)) & 255;
+        let m3 = mmapByteAt64(m, sliceOff + intToI64(3)) & 255;
+        let isLe64 = m0 == 207 && m1 == 250 && m2 == 237 && m3 == 254;
+        let isBe64 = m0 == 254 && m1 == 237 && m2 == 250 && m3 == 207;
+        if (!isLe64 && !isBe64) {
+            Err("unsupported Mach-O magic in '" + binPath + "'")
+        } else {
+            let be = isBe64;
+            let ncmds = mmapReadU32(m, sliceOff + intToI64(16), be);
+            let off = cellNew(sliceOff + intToI64(32));
+            let sliceEnd = sliceOff + sliceLen;
+            let i = cellNew(0);
+            let foundVer = cellNew(false);
+            let errOpt: Cell (Option String) = cellNew(None);
+            while (cellGet(i) < ncmds && match cellGet(errOpt) { None -> true, Some(_) -> false }) {
+                let curOff = cellGet(off);
+                if (curOff + intToI64(8) > sliceEnd) {
+                    cellSet(errOpt, Some("truncated Mach-O load commands in '" + binPath + "'"))
+                } else {
+                    let cmd = mmapReadU32(m, curOff, be);
+                    let cmdSize = mmapReadU32(m, curOff + intToI64(4), be);
+                    if (cmdSize < 8 || curOff + intToI64(cmdSize) > sliceEnd) {
+                        cellSet(errOpt, Some("invalid Mach-O load command size in '" + binPath + "'"))
+                    } else {
+                        // LC_BUILD_VERSION = 0x32 (50): minos at +12
+                        // LC_VERSION_MIN_MACOSX = 0x24 (36), LC_VERSION_MIN_IPHONEOS = 0x25 (37): version at +8
+                        if (cmd == 50 && cmdSize >= 24) {
+                            cellSet(foundVer, true);
+                            let minosRaw = mmapReadU32(m, curOff + intToI64(12), be);
+                            let gotMaj = (minosRaw >>> 16) & 65535;
+                            let gotMin = (minosRaw >>> 8) & 255;
+                            let gotPat = minosRaw & 255;
+                            if (checkVersionExceeds(gotMaj, gotMin, gotPat, expMaj, expMin, expPat)) {
+                                cellSet(errOpt, Some(
+                                    "Mach-O LC_BUILD_VERSION minos (" + intToStr(gotMaj) + "." + intToStr(gotMin) + "." + intToStr(gotPat)
+                                    + ") exceeds configured min_os (" + expectedMinOs + ") in '" + binPath
+                                    + "' (LaunchServices will reject with -10825; check -target / MACOSX_DEPLOYMENT_TARGET)"
+                                ))
+                            } else ()
+                        } else if ((cmd == 36 || cmd == 37) && cmdSize >= 16) {
+                            cellSet(foundVer, true);
+                            let minosRaw = mmapReadU32(m, curOff + intToI64(8), be);
+                            let gotMaj = (minosRaw >>> 16) & 65535;
+                            let gotMin = (minosRaw >>> 8) & 255;
+                            let gotPat = minosRaw & 255;
+                            if (checkVersionExceeds(gotMaj, gotMin, gotPat, expMaj, expMin, expPat)) {
+                                cellSet(errOpt, Some(
+                                    "Mach-O LC_VERSION_MIN (" + intToStr(gotMaj) + "." + intToStr(gotMin) + "." + intToStr(gotPat)
+                                    + ") exceeds configured min_os (" + expectedMinOs + ") in '" + binPath + "'"
+                                ))
+                            } else ()
+                        } else ();
+                        cellSet(off, curOff + intToI64(cmdSize));
+                        cellSet(i, cellGet(i) + 1)
+                    }
+                }
+            };
+            match cellGet(errOpt) {
+                Some(msg) -> Err(msg),
+                None ->
+                    if (!cellGet(foundVer)) Err("Mach-O binary '" + binPath + "' is missing LC_BUILD_VERSION / LC_VERSION_MIN load command")
+                    else Ok(()),
+            }
+        }
+    }
+}
+
+def validateAppleMachoMinOs(binPath: String, expectedMinOs: String): Result Void String =
+    match parseOsMajorMinorPatch(expectedMinOs) {
+        None -> Ok(()),
+        Some((expMaj, expMin, expPat)) -> {
+            let res = withMmap(binPath, (m) -> {
+                let nBytes = mmapLen(m);
+                if (nBytes < intToI64(8)) {
+                    Err("Mach-O binary '" + binPath + "' is too small")
+                } else {
+                    let b0 = mmapByteAt(m, 0) & 255;
+                    let b1 = mmapByteAt(m, 1) & 255;
+                    let b2 = mmapByteAt(m, 2) & 255;
+                    let b3 = mmapByteAt(m, 3) & 255;
+                    // FAT_MAGIC (BE): CA FE BA BE; FAT_CIGAM (LE): BE BA FE CA
+                    let isFat32Be = b0 == 202 && b1 == 254 && b2 == 186 && b3 == 190;
+                    let isFat32Le = b0 == 190 && b1 == 186 && b2 == 254 && b3 == 202;
+                    // FAT_MAGIC_64 (BE): CA FE BA BF; FAT_CIGAM_64 (LE): BF BA FE CA
+                    let isFat64Be = b0 == 202 && b1 == 254 && b2 == 186 && b3 == 191;
+                    let isFat64Le = b0 == 191 && b1 == 186 && b2 == 254 && b3 == 202;
+                    if (isFat32Be || isFat32Le || isFat64Be || isFat64Le) {
+                        let isBe = isFat32Be || isFat64Be;
+                        let isFat64 = isFat64Be || isFat64Le;
+                        let entrySize = if (isFat64) intToI64(32) else intToI64(20);
+                        let nfat = mmapReadU32(m, intToI64(4), isBe);
+                        if (nfat <= 0 || intToI64(8) + intToI64(nfat) * entrySize > nBytes) {
+                            Err("invalid universal Mach-O fat header in '" + binPath + "'")
+                        } else {
+                            let idx = cellNew(0);
+                            let errOpt: Cell (Option String) = cellNew(None);
+                            while (cellGet(idx) < nfat && match cellGet(errOpt) { None -> true, Some(_) -> false }) {
+                                let archOff = intToI64(8) + intToI64(cellGet(idx)) * entrySize;
+                                let sOff =
+                                    if (isFat64) mmapReadU64(m, archOff + intToI64(8), isBe)
+                                    else mmapReadU32AsI64(m, archOff + intToI64(8), isBe);
+                                let sLen =
+                                    if (isFat64) mmapReadU64(m, archOff + intToI64(16), isBe)
+                                    else mmapReadU32AsI64(m, archOff + intToI64(12), isBe);
+                                if (sOff < intToI64(0) || sLen <= intToI64(0) || sOff > nBytes || sLen > nBytes - sOff) {
+                                    cellSet(errOpt, Some("invalid universal Mach-O slice bounds in '" + binPath + "'"))
+                                } else {
+                                    match validateMachoSliceMinOs(m, sOff, sLen, binPath, expectedMinOs, expMaj, expMin, expPat) {
+                                        Ok(()) -> (),
+                                        Err(e) -> cellSet(errOpt, Some(e)),
+                                    }
+                                };
+                                cellSet(idx, cellGet(idx) + 1)
+                            };
+                            match cellGet(errOpt) {
+                                Some(e) -> Err(e),
+                                None -> Ok(()),
+                            }
+                        }
+                    } else {
+                        validateMachoSliceMinOs(m, intToI64(0), nBytes, binPath, expectedMinOs, expMaj, expMin, expPat)
+                    }
+                }
+            })?;
+            res
+        },
+    }
+
+def validateAppleBundleArtifacts(binPath: String, minOs: String, entitlementsOpt: Option String): Result Void String = {
+    validateAppleMachoMinOs(binPath, minOs)?;
+    match entitlementsOpt {
+        Some(ep) -> validateAppleEntitlementsFile(ep),
+        None -> Ok(()),
+    }
+}
+
 def copyPathsIntoDir(paths: List String, dstDir: String): Result Void String = match paths {
     Nil -> Ok(()),
     Cons(src, rest) -> {
@@ -2051,6 +2304,9 @@ def emitAppleBundleFromIrDebug(
                         copyPathsIntoDir(exts, pluginsDir)
                     },
                 }?;
+
+                // Static Apple bundle validation (Mach-O LC_BUILD_VERSION minos + entitlements wildcard guard)
+                validateAppleBundleArtifacts(binPath, minOs, ab.abEntitlements)?;
 
                 // Code sign bundle
                 let signId = match ab.abCodesign { Some(s) -> s, None -> "-" };
@@ -2993,6 +3249,7 @@ def emitAppleBundleFromCgus(
                     copyPathsIntoDir(exts, pluginsDir)
                 },
             }?;
+            validateAppleBundleArtifacts(binPath, minOs, ab.abEntitlements)?;
             let signId = match ab.abCodesign { Some(s) -> s, None -> "-" };
             if (strLen(signId) > 0 && signId != "none") {
                 let entFlag = match ab.abEntitlements {

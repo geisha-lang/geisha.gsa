@@ -59,6 +59,7 @@ static uint32_t gs_root_count = 0;
 
 #define MAX_WASM_HANDLES 4096u
 static void *gs_handle_slots[MAX_WASM_HANDLES];
+static uint32_t gs_handle_gens[MAX_WASM_HANDLES];
 static uint32_t gs_handle_used = 0;
 static uint32_t gs_handle_free[MAX_WASM_HANDLES];
 static uint32_t gs_handle_free_len = 0;
@@ -1011,25 +1012,51 @@ int64_t gc_handle_new(void *obj)
     } else {
         __builtin_trap();
     }
+    uint32_t gen = gs_handle_gens[idx];
+    if (gen == 0u || gen >= 0x80000000u) {
+        gen = 1u;
+        gs_handle_gens[idx] = gen;
+    }
     gs_handle_slots[idx] = obj;
-    return (int64_t)idx;
+    return (int64_t)(((uint64_t)gen << 32) | (uint64_t)idx);
+}
+
+void *gc_handle_try_get(int64_t handle)
+{
+    if (handle <= 0) return NULL;
+    uint32_t idx = (uint32_t)((uint64_t)handle & 0xFFFFFFFFu);
+    uint32_t gen = (uint32_t)((uint64_t)handle >> 32);
+    if (idx == 0u || idx > gs_handle_used || gen == 0u || gs_handle_gens[idx] != gen) return NULL;
+    return gs_handle_slots[idx];
+}
+
+int32_t gc_handle_is_valid(int64_t handle)
+{
+    return gc_handle_try_get(handle) != NULL ? 1 : 0;
 }
 
 void *gc_handle_get(int64_t handle)
 {
-    if (handle <= 0 || (uint32_t)handle > gs_handle_used) return NULL;
-    return gs_handle_slots[(uint32_t)handle];
+    void *res = gc_handle_try_get(handle);
+    if (res == NULL) __builtin_trap();
+    return res;
 }
 
 void gc_handle_free(int64_t handle)
 {
-    if (handle <= 0 || (uint32_t)handle > gs_handle_used) return;
-    uint32_t idx = (uint32_t)handle;
-    if (gs_handle_slots[idx] != NULL) {
-        gs_handle_slots[idx] = NULL;
-        if (gs_handle_free_len < MAX_WASM_HANDLES) {
-            gs_handle_free[gs_handle_free_len++] = idx;
-        }
+    if (handle == 0) return;
+    if (handle < 0) __builtin_trap();
+    uint32_t idx = (uint32_t)((uint64_t)handle & 0xFFFFFFFFu);
+    uint32_t gen = (uint32_t)((uint64_t)handle >> 32);
+    if (idx == 0u || idx > gs_handle_used || gen == 0u || gs_handle_gens[idx] != gen || gs_handle_slots[idx] == NULL) {
+        __builtin_trap();
+    }
+    gs_handle_slots[idx] = NULL;
+    uint32_t next_gen = gen + 1u;
+    if (next_gen == 0u || next_gen >= 0x80000000u) next_gen = 1u;
+    gs_handle_gens[idx] = next_gen;
+    if (gs_handle_free_len < MAX_WASM_HANDLES) {
+        gs_handle_free[gs_handle_free_len++] = idx;
     }
 }
 

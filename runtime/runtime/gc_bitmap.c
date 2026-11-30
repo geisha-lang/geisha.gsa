@@ -374,8 +374,9 @@ static gs_thread_id_t _ginit_owner;
 static void **_global_roots[MAX_GLOBAL_ROOTS];
 static size_t _global_roots_count = 0;
 
-/* StableHandle table (1-based indices; 0 = invalid/null handle, always traced as GC roots) */
+/* StableHandle table (1-based slot index in low 32 bits, 1..0x7FFFFFFF generation in high 32 bits; 0 = invalid/null handle, always traced as GC roots) */
 static void **_handle_slots = NULL;
+static uint32_t *_handle_gens = NULL;
 static size_t _handle_cap = 0;
 static size_t _handle_used = 0;
 static size_t *_handle_free = NULL;
@@ -2679,6 +2680,14 @@ void gc_host_leave(int64_t token)
     }
 }
 
+static inline uint32_t _gc_handle_next_gen(uint32_t gen)
+{
+    uint32_t next = gen + 1u;
+    /* Keep bit 31 clear so packed int64_t handles are always strictly positive (> 0). */
+    if (next == 0u || next >= 0x80000000u) next = 1u;
+    return next;
+}
+
 int64_t gc_handle_new(void *obj)
 {
     if (obj == NULL) return 0;
@@ -2688,57 +2697,131 @@ int64_t gc_handle_new(void *obj)
         idx = _handle_free[--_handle_free_len];
     } else {
         size_t next = _handle_used + 1;
+        if (next > 0xFFFFFFFFu) {
+            gs_mutex_unlock(&_gc_mu);
+            fprintf(stderr, "Geisha runtime error: GCHandle table exhausted\n");
+            abort();
+        }
         if (next >= _handle_cap) {
-            size_t ncap = (_handle_cap == 0) ? 64u : (_handle_cap * 2u);
+            size_t old_cap = _handle_cap;
+            size_t ncap = (old_cap == 0) ? 64u : (old_cap * 2u);
             while (ncap <= next) ncap *= 2u;
             void **ns = (void **)realloc(_handle_slots, ncap * sizeof(void *));
             if (ns == NULL) {
                 gs_mutex_unlock(&_gc_mu);
                 abort();
             }
-            if (_handle_cap == 0) ns[0] = NULL;
             _handle_slots = ns;
+            uint32_t *ng = (uint32_t *)realloc(_handle_gens, ncap * sizeof(uint32_t));
+            if (ng == NULL) {
+                gs_mutex_unlock(&_gc_mu);
+                abort();
+            }
+            _handle_gens = ng;
+            for (size_t i = old_cap; i < ncap; i++) {
+                _handle_slots[i] = NULL;
+                _handle_gens[i] = 1u;
+            }
             _handle_cap = ncap;
         }
         _handle_used = next;
         idx = next;
     }
+    uint32_t gen = _handle_gens[idx];
+    if (gen == 0u || gen >= 0x80000000u) {
+        gen = 1u;
+        _handle_gens[idx] = gen;
+    }
     _handle_slots[idx] = obj;
     gs_mutex_unlock(&_gc_mu);
-    return (int64_t)idx;
+    return (int64_t)(((uint64_t)gen << 32) | (uint64_t)(uint32_t)idx);
 }
 
-void *gc_handle_get(int64_t handle)
+void *gc_handle_try_get(int64_t handle)
 {
     if (handle <= 0) return NULL;
+    uint32_t idx = (uint32_t)((uint64_t)handle & 0xFFFFFFFFu);
+    uint32_t gen = (uint32_t)((uint64_t)handle >> 32);
+    if (idx == 0u || gen == 0u) return NULL;
     gs_mutex_lock(&_gc_mu);
     void *res = NULL;
-    if ((size_t)handle <= _handle_used) {
-        res = _handle_slots[(size_t)handle];
+    if ((size_t)idx <= _handle_used && _handle_gens[idx] == gen) {
+        res = _handle_slots[idx];
     }
     gs_mutex_unlock(&_gc_mu);
     return res;
 }
 
-void gc_handle_free(int64_t handle)
+int32_t gc_handle_is_valid(int64_t handle)
 {
-    if (handle <= 0) return;
+    return gc_handle_try_get(handle) != NULL ? 1 : 0;
+}
+
+void *gc_handle_get(int64_t handle)
+{
+    if (handle <= 0) {
+        fprintf(stderr, "Geisha runtime error: dereferenced invalid/null GCHandle (%lld)\n", (long long)handle);
+        abort();
+    }
+    uint32_t idx = (uint32_t)((uint64_t)handle & 0xFFFFFFFFu);
+    uint32_t gen = (uint32_t)((uint64_t)handle >> 32);
     gs_mutex_lock(&_gc_mu);
-    if ((size_t)handle <= _handle_used && _handle_slots[(size_t)handle] != NULL) {
-        _handle_slots[(size_t)handle] = NULL;
-        if (_handle_free_len >= _handle_free_cap) {
-            size_t ncap = (_handle_free_cap == 0) ? 64u : (_handle_free_cap * 2u);
-            size_t *nf = (size_t *)realloc(_handle_free, ncap * sizeof(size_t));
-            if (nf == NULL) {
-                gs_mutex_unlock(&_gc_mu);
-                abort();
-            }
-            _handle_free = nf;
-            _handle_free_cap = ncap;
+    void *res = NULL;
+    uint32_t cur_gen = 0u;
+    if (idx > 0u && (size_t)idx <= _handle_used) {
+        cur_gen = _handle_gens[idx];
+        if (cur_gen == gen) {
+            res = _handle_slots[idx];
         }
-        _handle_free[_handle_free_len++] = (size_t)handle;
     }
     gs_mutex_unlock(&_gc_mu);
+    if (res == NULL) {
+        fprintf(stderr,
+                "Geisha runtime error: use-after-free or invalid GCHandle (slot=%u, gen=%u, live_gen=%u)\n",
+                idx, gen, cur_gen);
+        abort();
+    }
+    return res;
+}
+
+void gc_handle_free(int64_t handle)
+{
+    if (handle == 0) return;
+    if (handle < 0) {
+        fprintf(stderr, "Geisha runtime error: freed invalid GCHandle (%lld)\n", (long long)handle);
+        abort();
+    }
+    uint32_t idx = (uint32_t)((uint64_t)handle & 0xFFFFFFFFu);
+    uint32_t gen = (uint32_t)((uint64_t)handle >> 32);
+    gs_mutex_lock(&_gc_mu);
+    uint32_t cur_gen = 0u;
+    bool valid = false;
+    if (idx > 0u && (size_t)idx <= _handle_used) {
+        cur_gen = _handle_gens[idx];
+        if (cur_gen == gen && _handle_slots[idx] != NULL) {
+            valid = true;
+            _handle_slots[idx] = NULL;
+            _handle_gens[idx] = _gc_handle_next_gen(gen);
+            if (_handle_free_len >= _handle_free_cap) {
+                size_t ncap = (_handle_free_cap == 0) ? 64u : (_handle_free_cap * 2u);
+                size_t *nf = (size_t *)realloc(_handle_free, ncap * sizeof(size_t));
+                if (nf == NULL) {
+                    gs_mutex_unlock(&_gc_mu);
+                    abort();
+                }
+                _handle_free = nf;
+                _handle_free_cap = ncap;
+            }
+            _handle_free[_handle_free_len++] = (size_t)idx;
+        }
+    }
+    gs_mutex_unlock(&_gc_mu);
+    if (!valid) {
+        fprintf(stderr,
+                "Geisha runtime error: double-free or invalid GCHandle (slot=%u, gen=%u, live_gen=%u)\n",
+                idx, gen, cur_gen);
+        abort();
+    }
 }
 
 void gc_set_thresholds(size_t minor_bytes, size_t major_bytes)

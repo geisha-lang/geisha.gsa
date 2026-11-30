@@ -21,7 +21,7 @@ use ast.{
     Pattern, PatVar, PatWild, PatLit, PatTuple, PatCtor, PatStruct
 }
 use infer.{
-    VariantInfo, AdtInfo, findVariantByName, applyExplicitSubst, buildPairMap
+    VariantInfo, AdtInfo, findVariantByName, applyExplicitSubst, buildPairMap, unwrapTransparentNewtype
 }
 use core.{
     ClosureSpec, TaggedTerm, MkTerm, CoreArm, Term,
@@ -225,7 +225,8 @@ def isAdtGeishaType(ty: Type): Bool = match ty {
         !(base == "Int" || base == "Int64" || base == "Float" || base == "Float32" || base == "Char"
           || base == "String" || base == "Void" || base == "Bool" || base == "Ptr"
           || base == "Cell" || base == "MutArray" || base == "ImmArray" || base == "MVar"
-          || base == "Chan" || base == "Task" || base == "Actor" || base == "Simd")
+          || base == "Chan" || base == "Task" || base == "Actor" || base == "Simd"
+          || base == "GCHandle" || base == "CFnPtr")
     },
     _ -> false,
 }
@@ -439,12 +440,16 @@ pub def isNoscanElemType(ty: Type): Bool = match ty {
             Some(fs) -> isNoscanList(fs),
             None -> false,
         },
-    TyComp(_, _) -> match parseSimdType(ty) {
-        Some(_) -> true,
-        None -> match unboxedAdtFields(ty) {
-            Some(fs) -> isNoscanList(fs),
-            None -> false,
-        },
+    TyComp(_, _) -> {
+        let base = getCompBaseName(ty);
+        if (base == "GCHandle" || base == "CFnPtr") true
+        else match parseSimdType(ty) {
+            Some(_) -> true,
+            None -> match unboxedAdtFields(ty) {
+                Some(fs) -> isNoscanList(fs),
+                None -> false,
+            },
+        }
     },
     TyTuple(es) -> isNoscanList(es),
     _ -> false,
@@ -486,12 +491,17 @@ pub def getValLlvmType(ty: Type): String = match ty {
             None -> "ptr",
         },
     TyArr(_, _, _) -> "ptr",
-    TyComp(_, _) -> match parseSimdType(ty) {
-        Some(si) -> si.siVecLlvm,
-        None -> match unboxedAdtFields(ty) {
-            Some(fs) -> formatLlvmStructType(mapValLlvmTypes(fs)),
-            None -> "ptr",
-        },
+    TyComp(_, _) -> {
+        let base = getCompBaseName(ty);
+        if (base == "GCHandle") "i64"
+        else if (base == "CFnPtr") "ptr"
+        else match parseSimdType(ty) {
+            Some(si) -> si.siVecLlvm,
+            None -> match unboxedAdtFields(ty) {
+                Some(fs) -> formatLlvmStructType(mapValLlvmTypes(fs)),
+                None -> "ptr",
+            },
+        }
     },
     TyTuple(elems) -> formatLlvmStructType(mapValLlvmTypes(elems)),
     TyVar(_) -> "i64",
@@ -561,12 +571,17 @@ def typeSizeAndAlignRec(ty: Type, ptrSize: Int, visiting: List String): (Int, In
         },
     },
     TyArr(_, _, _) -> (ptrSize, ptrSize),
-    TyComp(_, _) -> match parseSimdType(ty) {
-        Some(si) -> (si.siTotalBytes, ptrSize),
-        None -> match unboxedAdtFieldsRec(ty, visiting) {
-            Some(fs) -> structSizeAndAlignRec(fs, ptrSize, Cons(unboxTypeKey(ty), visiting)),
-            None -> (ptrSize, ptrSize),
-        },
+    TyComp(_, _) -> {
+        let base = getCompBaseName(ty);
+        if (base == "GCHandle") (8, 8)
+        else if (base == "CFnPtr") (ptrSize, ptrSize)
+        else match parseSimdType(ty) {
+            Some(si) -> (si.siTotalBytes, ptrSize),
+            None -> match unboxedAdtFieldsRec(ty, visiting) {
+                Some(fs) -> structSizeAndAlignRec(fs, ptrSize, Cons(unboxTypeKey(ty), visiting)),
+                None -> (ptrSize, ptrSize),
+            },
+        }
     },
     TyVar(_) -> (8, 8),
     TyTuple(elems) -> structSizeAndAlignRec(elems, ptrSize, visiting),
@@ -1020,6 +1035,25 @@ def flattenCStructLeavesRec(ty: Type, baseOff: Int, ptrSize: Int, acc: Cell (Lis
                 },
                 None -> cellSet(acc, consLeaf(cellGet(acc), (baseOff, ptrSize, "int"))),
             },
+        TyComp(_, _) -> match unboxedAdtFields(ty) {
+            Some(fs) -> {
+                let off = cellNew(baseOff);
+                let cur = cellNew(fs);
+                while (match cellGet(cur) { Nil -> false, _ -> true }) {
+                    match cellGet(cur) {
+                        Cons(ft, r) -> {
+                            let (fsz, fal) = typeSizeAndAlignFor(ft, ptrSize);
+                            let aligned = alignUp(cellGet(off), fal);
+                            flattenCStructLeavesRec(ft, aligned, ptrSize, acc);
+                            cellSet(off, aligned + fsz);
+                            cellSet(cur, r)
+                        },
+                        Nil -> (),
+                    }
+                }
+            },
+            None -> cellSet(acc, consLeaf(cellGet(acc), (baseOff, ptrSize, "int"))),
+        },
         _ -> cellSet(acc, consLeaf(cellGet(acc), (baseOff, ptrSize, "int"))),
     }
 
@@ -1083,7 +1117,90 @@ def classifyX64Eightbyte(leaves: List (Int, Int, String), ebStart: Int, totalSz:
     }
 }
 
-def classifyCAbiParam(arch: String, targetOs: String, ptrSize: Int, ty: Type): CAbiParamMode =
+def unwrapTransparentStep(ty: Type): Option Type = {
+    let base = match ty {
+        TyCon(n) -> n,
+        TyComp(_, _) -> getCompBaseName(ty),
+        _ -> "",
+    };
+    if (strLen(base) == 0) None
+    else match strMapGet(cellGet(gActiveAdtReg), base) {
+        Some(ai) if (!ai.isCStruct) -> match ai.variants {
+            Cons(vi, Nil) -> match vi.fieldTypes {
+                Cons(ft, Nil) -> {
+                    let targs = extractTypeArgs(ty);
+                    let sub = buildPairMap(ai.typeParams, targs);
+                    Some(applyExplicitSubst(ft, sub))
+                },
+                _ -> None,
+            },
+            _ -> None,
+        },
+        _ -> None,
+    }
+}
+
+def emitUnwrapTransparentNewtypeRec(mctx: ModEmitCtx, fctx: FnEmitCtx, ty: Type, val: String, visiting: List String): (Type, String) = {
+    let tyKey = typeToString(ty);
+    if (listContainsStr(visiting, tyKey)) (ty, val)
+    else match unwrapTransparentStep(ty) {
+        Some(innerTy) -> {
+            let outerLlvm = getValLlvmType(ty);
+            let innerLlvm = getValLlvmType(innerTy);
+            let extracted =
+                if (outerLlvm == "ptr") {
+                    // Boxed single-field wrapper (e.g. wrapping >64B extern data): payload starts after the tag field (field 1 of ADT storage).
+                    let adtName = match ty { TyCon(n) -> n, TyComp(_, _) -> getCompBaseName(ty), _ -> "" };
+                    let typeArgs = extractTypeArgs(ty);
+                    let (adtStorageTy, _) = getAdtStorageTypeAndSize(mctx.mcAdtReg, adtName, typeArgs, mctx.mcPtrSize);
+                    let payloadPtr = emitStructFieldPtr(fctx, adtStorageTy, val, 1);
+                    let fPtr = emitStructFieldPtr(fctx, "{ " + innerLlvm + " }", payloadPtr, 0);
+                    emitLoad(fctx, innerLlvm, fPtr)
+                } else {
+                    emitAssign(fctx, "extractvalue " + outerLlvm + " " + val + ", 0")
+                };
+            emitUnwrapTransparentNewtypeRec(mctx, fctx, innerTy, extracted, Cons(tyKey, visiting))
+        },
+        None -> (ty, val),
+    }
+}
+
+def emitUnwrapTransparentNewtype(mctx: ModEmitCtx, fctx: FnEmitCtx, ty: Type, val: String): (Type, String) =
+    emitUnwrapTransparentNewtypeRec(mctx, fctx, ty, val, Nil)
+
+def emitWrapTransparentNewtypeRec(mctx: ModEmitCtx, fctx: FnEmitCtx, targetTy: Type, innerVal: String, visiting: List String): String = {
+    let tyKey = typeToString(targetTy);
+    if (listContainsStr(visiting, tyKey)) innerVal
+    else match unwrapTransparentStep(targetTy) {
+        Some(innerTy) -> {
+            let subVal = emitWrapTransparentNewtypeRec(mctx, fctx, innerTy, innerVal, Cons(tyKey, visiting));
+            let outerLlvm = getValLlvmType(targetTy);
+            let innerLlvm = getValLlvmType(innerTy);
+            if (outerLlvm == "ptr") {
+                // Boxed single-field wrapper: allocate exact ADT storage (tag + payload) matching ordinary constructor layout.
+                let adtName = match targetTy { TyCon(n) -> n, TyComp(_, _) -> getCompBaseName(targetTy), _ -> "" };
+                let typeArgs = extractTypeArgs(targetTy);
+                let (adtStorageTy, adtByteSz) = getAdtStorageTypeAndSize(mctx.mcAdtReg, adtName, typeArgs, mctx.mcPtrSize);
+                let adtPtr = emitGcAllocForFields(mctx, fctx, adtByteSz, [innerTy], 8);
+                let tagPtr = emitStructFieldPtr(fctx, adtStorageTy, adtPtr, 0);
+                emitStore(fctx, "i32", "0", tagPtr);
+                let payloadPtr = emitStructFieldPtr(fctx, adtStorageTy, adtPtr, 1);
+                let fPtr = emitStructFieldPtr(fctx, "{ " + innerLlvm + " }", payloadPtr, 0);
+                emitStore(fctx, innerLlvm, subVal, fPtr);
+                adtPtr
+            } else {
+                emitAssign(fctx, "insertvalue " + outerLlvm + " undef, " + innerLlvm + " " + subVal + ", 0")
+            }
+        },
+        None -> innerVal,
+    }
+}
+
+def emitWrapTransparentNewtype(mctx: ModEmitCtx, fctx: FnEmitCtx, targetTy: Type, innerVal: String): String =
+    emitWrapTransparentNewtypeRec(mctx, fctx, targetTy, innerVal, Nil)
+
+def classifyCAbiParam(arch: String, targetOs: String, ptrSize: Int, rawTy: Type): CAbiParamMode = {
+    let ty = unwrapTransparentNewtype(cellGet(gActiveAdtReg), rawTy);
     if (!isCStructType(ty)) CAbiDirect(getValLlvmType(ty))
     else {
         let sLlvm = getValLlvmType(ty);
@@ -1122,8 +1239,10 @@ def classifyCAbiParam(arch: String, targetOs: String, ptrSize: Int, ty: Type): C
             CAbiIndirectPtr(sLlvm, aln, false)
         }
     }
+}
 
-def classifyCAbiRet(arch: String, targetOs: String, ptrSize: Int, ty: Type): CAbiRetMode =
+def classifyCAbiRet(arch: String, targetOs: String, ptrSize: Int, rawTy: Type): CAbiRetMode = {
+    let ty = unwrapTransparentNewtype(cellGet(gActiveAdtReg), rawTy);
     if (isVoidGeishaType(ty)) CAbiRetVoid
     else if (!isCStructType(ty)) CAbiRetDirect(getValLlvmType(ty))
     else {
@@ -1163,6 +1282,7 @@ def classifyCAbiRet(arch: String, targetOs: String, ptrSize: Int, ty: Type): CAb
             CAbiRetSret(sLlvm, aln)
         }
     }
+}
 
 def cAbiDeclParamStrings(arch: String, targetOs: String, ptrSize: Int, paramTys: List Type, retTy: Type): (String, List String) = {
     let partsRev = cellNew(Nil);
@@ -1287,12 +1407,13 @@ def emitCAbiTrampoline(
             Cons(vd, r) -> {
                 let i = cellGet(pIdx);
                 let pTy = schemeBody(vd.vscm);
+                let innerPTy = unwrapTransparentNewtype(cellGet(gActiveAdtReg), pTy);
                 let gsTy = getValLlvmType(pTy);
-                let gsVal = match classifyCAbiParam(mctx.mcTargetArch, mctx.mcTargetOs, mctx.mcPtrSize, pTy) {
+                let innerVal = match classifyCAbiParam(mctx.mcTargetArch, mctx.mcTargetOs, mctx.mcPtrSize, pTy) {
                     CAbiDirect(cTy) -> {
                         let reg = "%carg" + intToStr(i);
                         cellSet(sigPartsRev, Cons(cTy + " " + reg, cellGet(sigPartsRev)));
-                        if (isCStructType(pTy)) emitUnmarshalDirectToStruct(fctx, pTy, reg, cTy)
+                        if (isCStructType(innerPTy)) emitUnmarshalDirectToStruct(fctx, innerPTy, reg, cTy)
                         else reg
                     },
                     CAbiPair(t0, t1) -> {
@@ -1300,7 +1421,7 @@ def emitCAbiTrampoline(
                         let r1 = "%carg" + intToStr(i) + "_1";
                         cellSet(sigPartsRev, Cons(t0 + " " + r0, cellGet(sigPartsRev)));
                         cellSet(sigPartsRev, Cons(t1 + " " + r1, cellGet(sigPartsRev)));
-                        emitUnmarshalPairToStruct(fctx, pTy, r0, t0, r1, t1)
+                        emitUnmarshalPairToStruct(fctx, innerPTy, r0, t0, r1, t1)
                     },
                     CAbiIndirectPtr(sTy, aln, useByval) -> {
                         let reg = "%carg" + intToStr(i);
@@ -1309,6 +1430,7 @@ def emitCAbiTrampoline(
                         emitAssign(fctx, "load " + sTy + ", ptr " + reg + ", align " + intToStr(aln))
                     },
                 };
+                let gsVal = emitWrapTransparentNewtype(mctx, fctx, pTy, innerVal);
                 cellSet(gsArgTysRev, Cons(gsTy, cellGet(gsArgTysRev)));
                 cellSet(gsArgValsRev, Cons(gsVal, cellGet(gsArgValsRev)));
                 cellSet(pIdx, i + 1);
@@ -1338,15 +1460,17 @@ def emitCAbiTrampoline(
             emitTermLine(fctx, "ret void")
         },
         CAbiRetDirect(cRetTy) -> {
+            let (innerRetTy, unwrappedRes) = emitUnwrapTransparentNewtype(mctx, fctx, retGeishaTy, gsRes);
             let finalRes =
-                if (isCStructType(retGeishaTy)) emitMarshalStructToDirect(fctx, retGeishaTy, gsRes, cRetTy)
-                else gsRes;
+                if (isCStructType(innerRetTy)) emitMarshalStructToDirect(fctx, innerRetTy, unwrappedRes, cRetTy)
+                else unwrappedRes;
             if (!mctx.mcIsWasm) emitLine(fctx, "call void @gc_host_leave(i64 " + tokReg + ")") else ();
             emitTermLine(fctx, "ret " + cRetTy + " " + finalRes)
         },
         CAbiRetSret(sTy, aln) -> {
+            let (_, unwrappedRes) = emitUnwrapTransparentNewtype(mctx, fctx, retGeishaTy, gsRes);
             let sretP = match sretRegOpt { Some(r) -> r, None -> "null" };
-            emitLine(fctx, "store " + sTy + " " + gsRes + ", ptr " + sretP + ", align " + intToStr(aln));
+            emitLine(fctx, "store " + sTy + " " + unwrappedRes + ", ptr " + sretP + ", align " + intToStr(aln));
             if (!mctx.mcIsWasm) emitLine(fctx, "call void @gc_host_leave(i64 " + tokReg + ")") else ();
             emitTermLine(fctx, "ret void")
         },
@@ -4654,7 +4778,7 @@ def tryEmitIntrinsic(
         let fnP = genExpr(mctx, fctx, nthArgTerm(args, 1), locals, false);
         let extB = genExpr(mctx, fctx, nthArgTerm(args, 2), locals, false);
         Some(emitAssign(fctx, "call ptr @gc_foreign_ptr_new(ptr " + rawP + ", ptr " + fnP + ", i64 " + extB + ")"))
-    } else if (name == "cFnPtr") {
+    } else if (name == "cFnPtr" || name == "cFnPtrTyped") {
         match nthArgTerm(args, 0).tnode {
             TmLit(LitStr(targetName)) -> match strMapGet(mctx.mcExterns, targetName) {
                 Some(ed) -> {
@@ -4668,6 +4792,8 @@ def tryEmitIntrinsic(
             },
             _ -> Some("null"),
         }
+    } else if (name == "cFnPtrRaw") {
+        Some(genExpr(mctx, fctx, nthArgTerm(args, 0), locals, false))
     } else if (name == "gcExternalLiveBytes") {
         Some(emitAssign(fctx, "call i64 @gc_external_live_bytes()"))
     } else if (name == "withStrPtr") {
@@ -4749,21 +4875,37 @@ def tryEmitIntrinsic(
         let arenaPtr = genExpr(mctx, fctx, nthArgTerm(args, 0), locals, false);
         let sz64 = genExpr(mctx, fctx, nthArgTerm(args, 1), locals, false);
         Some(emitAssign(fctx, "call ptr @gc_arena_alloc(ptr " + arenaPtr + ", i64 " + sz64 + ")"))
-    } else if (name == "gcHandleNew") {
+    } else if (name == "gcHandleNew" || name == "gcPin") {
         let argTerm = nthArgTerm(args, 0);
         let argTy = schemeBody(argTerm.tscm);
         let v = genExpr(mctx, fctx, argTerm, locals, false);
-        let rawPtr = if (isGcPointerType(argTy)) v else boxGeishaValue(mctx, fctx, v, argTy);
+        let rawPtr =
+            if (isVoidGeishaType(argTy)) emitAssign(fctx, "call ptr @gc_alloc_atomic(i64 8)")
+            else if (isGcPointerType(argTy)) v
+            else boxGeishaValue(mctx, fctx, v, argTy);
         Some(emitAssign(fctx, "call i64 @gc_handle_new(ptr " + rawPtr + ")"))
-    } else if (name == "gcHandleGet") {
+    } else if (name == "gcHandleGet" || name == "gcDeref") {
         let h = genExpr(mctx, fctx, nthArgTerm(args, 0), locals, false);
         let rawPtr = emitAssign(fctx, "call ptr @gc_handle_get(i64 " + h + ")");
         if (isGcPointerType(retTy)) Some(rawPtr)
         else Some(unboxGeishaValue(fctx, rawPtr, retTy))
-    } else if (name == "gcHandleFree") {
+    } else if (name == "gcHandleFree" || name == "gcUnpin") {
         let h = genExpr(mctx, fctx, nthArgTerm(args, 0), locals, false);
         emitLine(fctx, "call void @gc_handle_free(i64 " + h + ")");
         Some("0")
+    } else if (name == "gcHandleIsValid") {
+        let h = genExpr(mctx, fctx, nthArgTerm(args, 0), locals, false);
+        let r32 = emitAssign(fctx, "call i32 @gc_handle_is_valid(i64 " + h + ")");
+        Some(emitAssign(fctx, "icmp ne i32 " + r32 + ", 0"))
+    } else if (name == "__gcHandleTryGetPtr") {
+        let h = genExpr(mctx, fctx, nthArgTerm(args, 0), locals, false);
+        Some(emitAssign(fctx, "call ptr @gc_handle_try_get(i64 " + h + ")"))
+    } else if (name == "__gcUnboxHandlePtr") {
+        let rawPtr = genExpr(mctx, fctx, nthArgTerm(args, 0), locals, false);
+        if (isGcPointerType(retTy)) Some(rawPtr)
+        else Some(unboxGeishaValue(fctx, rawPtr, retTy))
+    } else if (name == "gcHandleRaw") {
+        Some(genExpr(mctx, fctx, nthArgTerm(args, 0), locals, false))
     } else if (name == "gcTrim") {
         emitLine(fctx, "call void @gc_trim()");
         Some("0")
@@ -5816,8 +5958,9 @@ def genExprWithOwnedResult(
                         let (calleeVal, callArgs, extParamTys) =
                             if (extDef.extIsFnPtr) {
                                 match (args, extParamTys0) {
-                                    (Cons(fpArg, restArgs), Cons(_, restPtys)) -> {
-                                        let fpReg = genExpr(mctx, fctx, fpArg, locals, false);
+                                    (Cons(fpArg, restArgs), Cons(fpExpectedTy, restPtys)) -> {
+                                        let fpRaw = genExpr(mctx, fctx, fpArg, locals, false);
+                                        let (_, fpReg) = emitUnwrapTransparentNewtype(mctx, fctx, fpExpectedTy, fpRaw);
                                         (fpReg, restArgs, restPtys)
                                     },
                                     _ -> ("null", Nil, Nil),
@@ -5855,23 +5998,25 @@ def genExprWithOwnedResult(
                                         Nil -> actualTy,
                                     };
                                     let rawVal = genExpr(mctx, fctx, a, locals, false);
-                                    let passVal = match (expectedTy, actualTy) {
+                                    let (innerActualTy, unwrappedVal) = emitUnwrapTransparentNewtype(mctx, fctx, actualTy, rawVal);
+                                    let innerExpectedTy = unwrapTransparentNewtype(cellGet(gActiveAdtReg), expectedTy);
+                                    let passVal = match (innerExpectedTy, innerActualTy) {
                                         (TyCon("ScopedPtr"), TyCon("ForeignPtr")) -> {
-                                            cellSet(keepAliveFpsRev, Cons(rawVal, cellGet(keepAliveFpsRev)));
-                                            emitAssign(fctx, "call ptr @gc_foreign_ptr_get(ptr " + rawVal + ")")
+                                            cellSet(keepAliveFpsRev, Cons(unwrappedVal, cellGet(keepAliveFpsRev)));
+                                            emitAssign(fctx, "call ptr @gc_foreign_ptr_get(ptr " + unwrappedVal + ")")
                                         },
-                                        _ -> rawVal,
+                                        _ -> unwrappedVal,
                                     };
                                     match classifyCAbiParam(mctx.mcTargetArch, mctx.mcTargetOs, mctx.mcPtrSize, expectedTy) {
                                         CAbiDirect(cTy) -> {
                                             let cVal =
-                                                if (isCStructType(expectedTy)) emitMarshalStructToDirect(fctx, expectedTy, passVal, cTy)
+                                                if (isCStructType(innerExpectedTy)) emitMarshalStructToDirect(fctx, innerExpectedTy, passVal, cTy)
                                                 else passVal;
                                             cellSet(callArgPartsRev, Cons(cTy + " " + cVal, cellGet(callArgPartsRev)));
                                             cellSet(fnSigPartsRev, Cons(cTy, cellGet(fnSigPartsRev)))
                                         },
                                         CAbiPair(t0, t1) -> {
-                                            let (v0, v1) = emitMarshalStructToPair(fctx, expectedTy, passVal, t0, t1);
+                                            let (v0, v1) = emitMarshalStructToPair(fctx, innerExpectedTy, passVal, t0, t1);
                                             cellSet(callArgPartsRev, Cons(t0 + " " + v0, cellGet(callArgPartsRev)));
                                             cellSet(callArgPartsRev, Cons(t1 + " " + v1, cellGet(callArgPartsRev)));
                                             cellSet(fnSigPartsRev, Cons(t0, cellGet(fnSigPartsRev)));
@@ -5931,15 +6076,20 @@ def genExprWithOwnedResult(
                                 }
                             }
                         } else ();
-                        match retMode {
+                        let innerExtRetTy = unwrapTransparentNewtype(cellGet(gActiveAdtReg), extRetTy);
+                        let innerResVal = match retMode {
                             CAbiRetVoid -> "0",
                             CAbiRetDirect(cRetTy) ->
-                                if (isCStructType(extRetTy)) emitUnmarshalDirectToStruct(fctx, extRetTy, rawCRes, cRetTy)
+                                if (isCStructType(innerExtRetTy)) emitUnmarshalDirectToStruct(fctx, innerExtRetTy, rawCRes, cRetTy)
                                 else rawCRes,
                             CAbiRetSret(_, _) -> match sretBufOpt {
                                 Some((sb, sTy, aln)) -> emitAssign(fctx, "load " + sTy + ", ptr " + sb + ", align " + intToStr(aln)),
                                 None -> "0",
                             },
+                        };
+                        match retMode {
+                            CAbiRetVoid -> "0",
+                            _ -> emitWrapTransparentNewtype(mctx, fctx, extRetTy, innerResVal),
                         }
                     },
                     None -> {
@@ -6397,7 +6547,7 @@ def isPureBuiltinIntrinsic(name: String): Bool =
     || name == "mathTanh" || name == "mathPow" || name == "mathAbs" || name == "mathFloor" || name == "mathCeil" || name == "mathFma"
     || name == "mathExpF32" || name == "mathLogF32" || name == "mathSqrtF32" || name == "mathSinF32" || name == "mathCosF32"
     || name == "mathTanhF32" || name == "mathPowF32" || name == "mathAbsF32" || name == "mathFloorF32" || name == "mathCeilF32" || name == "mathFmaF32"
-    || name == "ptrNull" || name == "ptrIsNull" || name == "ptrOffset" || name == "ptrOffset64" || name == "cFnPtr" || name == "ptrAllocBytes" || name == "ptrAllocBytes64" || name == "cFnPtr"
+    || name == "ptrNull" || name == "ptrIsNull" || name == "ptrOffset" || name == "ptrOffset64" || name == "cFnPtr" || name == "cFnPtrTyped" || name == "cFnPtrRaw" || name == "gcHandleRaw" || name == "gcHandleIsValid" || name == "cFnPtrTyped" || name == "cFnPtrRaw" || name == "gcHandleRaw" || name == "gcHandleIsValid" || name == "ptrAllocBytes" || name == "ptrAllocBytes64"
     || name == "ptrByteAt" || name == "ptrSetByte"
     || name == "ptrReadI8" || name == "ptrReadU16Le" || name == "ptrReadU32Le"
     || name == "ptrReadI64Le" || name == "ptrReadF32Le" || name == "ptrReadF64Le"
@@ -6444,7 +6594,7 @@ def isNonAllocLeafIntrinsic(name: String): Bool =
     || name == "mathTanh" || name == "mathPow" || name == "mathAbs" || name == "mathFloor" || name == "mathCeil" || name == "mathFma"
     || name == "mathExpF32" || name == "mathLogF32" || name == "mathSqrtF32" || name == "mathSinF32" || name == "mathCosF32"
     || name == "mathTanhF32" || name == "mathPowF32" || name == "mathAbsF32" || name == "mathFloorF32" || name == "mathCeilF32" || name == "mathFmaF32"
-    || name == "ptrNull" || name == "ptrIsNull" || name == "ptrOffset" || name == "ptrOffset64" || name == "cFnPtr"
+    || name == "ptrNull" || name == "ptrIsNull" || name == "ptrOffset" || name == "ptrOffset64" || name == "cFnPtr" || name == "cFnPtrTyped" || name == "cFnPtrRaw" || name == "gcHandleRaw" || name == "gcHandleIsValid"
     || name == "ptrByteAt" || name == "ptrSetByte"
     || name == "ptrReadI8" || name == "ptrReadU16Le" || name == "ptrReadU32Le"
     || name == "ptrReadI64Le" || name == "ptrReadF32Le" || name == "ptrReadF64Le"
@@ -6769,6 +6919,8 @@ def emitRuntimeDeclares(out: StringBuf, declaredSyms: StrMap Bool, definedFns: S
         ("gc_register_root", "declare void @gc_register_root(ptr) nounwind"),
         ("gc_handle_new", "declare i64 @gc_handle_new(ptr) nounwind"),
         ("gc_handle_get", "declare ptr @gc_handle_get(i64) nounwind"),
+        ("gc_handle_try_get", "declare ptr @gc_handle_try_get(i64) nounwind"),
+        ("gc_handle_is_valid", "declare i32 @gc_handle_is_valid(i64) nounwind"),
         ("gc_handle_free", "declare void @gc_handle_free(i64) nounwind"),
         ("gc_trim", "declare void @gc_trim() nounwind"),
         ("gc_set_thresholds", "declare void @gc_set_thresholds(i64, i64) nounwind"),
@@ -6841,6 +6993,8 @@ def emitRuntimeDeclares(out: StringBuf, declaredSyms: StrMap Bool, definedFns: S
         ("gc_host_leave", "declare void @gc_host_leave(i64) nounwind"),
         ("gc_handle_new", "declare i64 @gc_handle_new(ptr) nounwind"),
         ("gc_handle_get", "declare ptr @gc_handle_get(i64) nounwind"),
+        ("gc_handle_try_get", "declare ptr @gc_handle_try_get(i64) nounwind"),
+        ("gc_handle_is_valid", "declare i32 @gc_handle_is_valid(i64) nounwind"),
         ("gc_handle_free", "declare void @gc_handle_free(i64) nounwind"),
         ("gc_trim", "declare void @gc_trim() nounwind"),
         ("gc_set_thresholds", "declare void @gc_set_thresholds(i64, i64) nounwind"),

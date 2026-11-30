@@ -7,7 +7,8 @@ use std.list.{listRev, listAppend, listLen}
 use std.control.{fmap}
 use std.vec.{Vec, vecNew, vecPush, vecLen, vecGetOr}
 use std.map.{StrMap, strMapNew, strMapGet, strMapInsert, strMapContains}
-use std.str.{intToStr, strJoin}
+use std.str.{intToStr, strJoin, strStartsWith, strEndsWith}
+use sys.io.eprintLn
 use ast.{
     Span, emptySpan,
     Visibility, VisPublic,
@@ -35,7 +36,7 @@ use ast.{
     Def, MkDef
 }
 use parser.parseTypeSchemeFromStr
-use diag.{formatSpanDiag, formatSpanDiagNoNear, formatSpanDiagHint, diagSpanTerm}
+use diag.{formatSpanDiag, formatSpanDiagNoNear, formatSpanDiagHint, formatSpanWarnHint, diagSpanTerm}
 
 pub data VariantInfo {
     MkVariantInfo {
@@ -1008,7 +1009,7 @@ def initInferCtx(): InferCtx = {
             Nil -> (),
         }
     };
-    let kUnaryNames = ["List", "Cell", "MutArray", "ImmArray", "MVar", "Chan", "Task", "Actor", "Named"];
+    let kUnaryNames = ["List", "Cell", "MutArray", "ImmArray", "MVar", "Chan", "Task", "Actor", "Named", "GCHandle", "CFnPtr"];
     let ck1 = cellNew(kUnaryNames);
     while (match cellGet(ck1) { Nil -> false, _ -> true }) {
         match cellGet(ck1) {
@@ -1311,6 +1312,10 @@ pub def preludePrimSpecs(): List (String, String) = [
         ("foreignPtrAlloc", "Int64 -> ForeignPtr"),
         ("foreignPtrNew", "(Ptr, Ptr, Int64) -> ForeignPtr"),
         ("cFnPtr", "forall a. a -> Ptr"),
+        ("cFnPtrTyped", "forall a. a -> CFnPtr a"),
+        ("cFnPtrRaw", "forall a. CFnPtr a -> Ptr"),
+        ("objcMethodEncoding", "forall a. a -> String"),
+        ("objcCheckEncoding", "forall a. (a, String) -> String"),
         ("withForeignPtr", "forall r. (ForeignPtr, ScopedPtr -> r) -> r"),
         ("withStrPtr", "forall r. (String, ScopedPtr -> r) -> r"),
         ("withAlloca", "forall r. (Int, ScopedPtr -> r) -> r"),
@@ -1333,8 +1338,15 @@ pub def preludePrimSpecs(): List (String, String) = [
         ("scopedPtrReadF64Le64", "(ScopedPtr, Int64) -> Float"),
         ("scopedPtrWriteF64Le64", "(ScopedPtr, Int64, Float) -> Void"),
         ("scopedPtrCopyBytes", "(ScopedPtr, Int64, ScopedPtr, Int64, Int64) -> Void"),
-        ("gcHandleNew", "forall a. a -> Int64"),
+        ("gcHandleNew", "forall a. (NoScoped a) => a -> Int64"),
         ("gcHandleGet", "forall a. Int64 -> a"),
+        ("gcPin", "forall a. (NoScoped a) => a -> GCHandle a"),
+        ("gcDeref", "forall a. GCHandle a -> a"),
+        ("gcUnpin", "forall a. GCHandle a -> Void"),
+        ("gcHandleIsValid", "forall a. GCHandle a -> Bool"),
+        ("gcHandleRaw", "forall a. GCHandle a -> Int64"),
+        ("__gcHandleTryGetPtr", "forall a. GCHandle a -> Ptr"),
+        ("__gcUnboxHandlePtr", "forall a. Ptr -> a"),
         ("__blackBox", "forall a. a -> a"),
         ("assert", "Bool -> Void"),
         ("assume", "Bool -> Void"),
@@ -1514,8 +1526,8 @@ def classifySendCon(name: String): SendConKind =
 
 def classifySendComp(baseName: String): SendCompKind =
     if (baseName == "Cell" || baseName == "MutArray") SendCompNo
-    else if (baseName == "Actor" || baseName == "Simd") SendCompYes
-    else if (baseName == "MVar" || baseName == "Chan" || baseName == "Task" || baseName == "ImmArray") SendCompElem
+    else if (baseName == "Actor" || baseName == "Simd" || baseName == "CFnPtr") SendCompYes
+    else if (baseName == "MVar" || baseName == "Chan" || baseName == "Task" || baseName == "ImmArray" || baseName == "GCHandle") SendCompElem
     else SendCompAdt
 
 def unrollTyComp(ty: Type, acc: List Type): (Type, List Type) = match ty {
@@ -1913,7 +1925,16 @@ def dischargeConstraint(
                     let zt = zonkType(ctx.subst, targetTy);
                     if (typeContainsScoped(ctx.adtReg, ctx.subst, zt, Nil)) {
                         Err(typeErr(wc.wcSpan, "Scoped value ('ScopedPtr' / 'Arena' / '$Scoped' closure) cannot escape its scope or be stored in a mutable container: '" + typeToString(zt) + "'"))
-                    } else Ok(())
+                    } else if (!hasNonModeTypeVar(ftvOrdered(zt))) {
+                        Ok(())
+                    } else {
+                        let givenClosure = expandGivenClosure(ctx, given);
+                        if (constraintListContains(givenClosure, "NoScoped", [zt])) Ok(())
+                        else {
+                            cellSet(residual, Cons(MkWanted { wcConcept: "NoScoped", wcArgs: [zt], wcSpan: wc.wcSpan }, cellGet(residual)));
+                            Ok(())
+                        }
+                    }
                 },
                 Nil -> Ok(()),
             }
@@ -2355,19 +2376,213 @@ def inferPatternInner(
 
 def returnPatErr(sp: Span, msg: String): Result Void String = Err(typeErr(sp, msg))
 
-def checkCFnPtrCall(ctx: InferCtx, sp: Span, iargs: List Form): Result Void String =
+def stripModulePrefix(name: String): String = {
+    let n = strLen(name);
+    let i = cellNew(n - 1);
+    let lastDot = cellNew(-1);
+    while (cellGet(i) >= 0 && cellGet(lastDot) < 0) {
+        if (strByteAt(name, cellGet(i)) == 46) cellSet(lastDot, cellGet(i)) else ();
+        cellSet(i, cellGet(i) - 1)
+    };
+    let d = cellGet(lastDot);
+    if (d >= 0 && d + 1 < n) strSlice(name, d + 1, n) else name
+}
+
+def typesEqualIgnoreMode(a: Type, b: Type): Bool = match (a, b) {
+    (TyVoid, TyVoid) -> true,
+    (TyCon(x), TyCon(y)) -> x == y,
+    (TyVar(x), TyVar(y)) -> x == y,
+    (TyComp(b1, a1), TyComp(b2, a2)) -> typesEqualIgnoreMode(b1, b2) && typesEqualIgnoreMode(a1, a2),
+    (TyTuple(xs), TyTuple(ys)) -> typeListsEqualIgnoreMode(xs, ys),
+    (TyArr(_, ps1, r1), TyArr(_, ps2, r2)) -> typeListsEqualIgnoreMode(ps1, ps2) && typesEqualIgnoreMode(r1, r2),
+    _ -> false,
+}
+
+def typeListsEqualIgnoreMode(xs: List Type, ys: List Type): Bool = match (xs, ys) {
+    (Nil, Nil) -> true,
+    (Cons(x, xr), Cons(y, yr)) -> typesEqualIgnoreMode(x, y) && typeListsEqualIgnoreMode(xr, yr),
+    _ -> false,
+}
+
+def unwrapTransparentNewtypeRec(adtReg: StrMap AdtInfo, ty: Type, visiting: List String): Type = {
+    let tyKey = typeToString(ty);
+    if (listContainsStr(visiting, tyKey)) ty
+    else {
+        let (headTy, targs) = unrollTyComp(ty, Nil);
+        match headTy {
+            TyCon(name) -> match strMapGet(adtReg, name) {
+                Some(ai) if (!ai.isCStruct) -> match ai.variants {
+                    Cons(vi, Nil) -> match vi.fieldTypes {
+                        Cons(ft, Nil) -> {
+                            let sub = buildPairMap(ai.typeParams, targs);
+                            let instFt = applyExplicitSubst(ft, sub);
+                            unwrapTransparentNewtypeRec(adtReg, instFt, Cons(tyKey, visiting))
+                        },
+                        _ -> ty,
+                    },
+                    _ -> ty,
+                },
+                _ -> ty,
+            },
+            _ -> ty,
+        }
+    }
+}
+
+pub def unwrapTransparentNewtype(adtReg: StrMap AdtInfo, ty: Type): Type =
+    unwrapTransparentNewtypeRec(adtReg, ty, Nil)
+
+def isObjcPtrLikeType(adtReg: StrMap AdtInfo, ty: Type): Bool =
+    match unwrapTransparentNewtype(adtReg, ty) {
+        TyCon(n) -> n == "Ptr" || n == "ScopedPtr" || n == "ForeignPtr",
+        _ -> false,
+    }
+
+def encodeObjcCAbiTypeRec(adtReg: StrMap AdtInfo, rawTy: Type, visiting: List String): Result String String = {
+    let ty = unwrapTransparentNewtype(adtReg, rawTy);
+    match ty {
+        TyVoid -> Ok("v"),
+        TyCon(n) ->
+            if (n == "Void") Ok("v")
+            else if (n == "Bool") Ok("B")
+            else if (n == "Char") Ok("c")
+            else if (n == "Int") Ok("i")
+            else if (n == "Int64") Ok("q")
+            else if (n == "Float32") Ok("f")
+            else if (n == "Float") Ok("d")
+            else if (n == "String") Ok("*")
+            else if (n == "Ptr" || n == "ScopedPtr" || n == "ForeignPtr") Ok("@")
+            else if (listContainsStr(visiting, n)) {
+                Err("recursive struct '" + n + "' is not supported in Objective-C method encoding")
+            } else match strMapGet(adtReg, n) {
+                Some(ai) if (ai.isCStruct) -> match ai.variants {
+                    Cons(vi, Nil) -> {
+                        let fieldsBuf = cellNew("");
+                        let cur = cellNew(vi.fieldTypes);
+                        let errOpt: Cell (Option String) = cellNew(None);
+                        while (match cellGet(errOpt) { None -> true, Some(_) -> false } && match cellGet(cur) { Nil -> false, _ -> true }) {
+                            match cellGet(cur) {
+                                Cons(ft, r) -> {
+                                    match encodeObjcCAbiTypeRec(adtReg, ft, Cons(n, visiting)) {
+                                        Ok(fe) -> cellSet(fieldsBuf, cellGet(fieldsBuf) + fe),
+                                        Err(e) -> cellSet(errOpt, Some(e)),
+                                    };
+                                    cellSet(cur, r)
+                                },
+                                Nil -> (),
+                            }
+                        };
+                        match cellGet(errOpt) {
+                            Some(e) -> Err(e),
+                            None -> Ok("{" + stripModulePrefix(n) + "=" + cellGet(fieldsBuf) + "}"),
+                        }
+                    },
+                    _ -> Err("invalid extern data '" + n + "' in Objective-C method encoding"),
+                },
+                _ -> Err("type '" + typeToString(rawTy) + "' is not a valid Objective-C / C ABI type for method encoding"),
+            },
+        TyComp(TyCon("GCHandle"), _) -> Ok("q"),
+        TyComp(TyCon("CFnPtr"), _) -> Ok("^?"),
+        _ -> Err("type '" + typeToString(rawTy) + "' is not a valid Objective-C / C ABI type for method encoding"),
+    }
+}
+
+pub def computeObjcMethodEncoding(adtReg: StrMap AdtInfo, rawTy: Type): Result String String = {
+    let unwrapped = match unwrapTransparentNewtype(adtReg, rawTy) {
+        TyComp(TyCon("CFnPtr"), innerFn) -> innerFn,
+        other -> other,
+    };
+    match unwrapped {
+        TyArr(_, params, retTy) -> match params {
+            Cons(selfTy, Cons(cmdTy, restParams)) ->
+                if (!isObjcPtrLikeType(adtReg, selfTy)) {
+                    Err("Objective-C method first parameter (self) must be Ptr/ForeignPtr/ScopedPtr or a transparent newtype thereof, got '" + typeToString(selfTy) + "'")
+                } else if (!isObjcPtrLikeType(adtReg, cmdTy)) {
+                    Err("Objective-C method second parameter (_cmd/SEL) must be Ptr/ScopedPtr or a transparent newtype thereof, got '" + typeToString(cmdTy) + "'")
+                } else {
+                    let retEnc = encodeObjcCAbiTypeRec(adtReg, retTy, Nil)?;
+                    let argsBuf = cellNew("");
+                    let cur = cellNew(restParams);
+                    let errOpt: Cell (Option String) = cellNew(None);
+                    while (match cellGet(errOpt) { None -> true, Some(_) -> false } && match cellGet(cur) { Nil -> false, _ -> true }) {
+                        match cellGet(cur) {
+                            Cons(pt, r) -> {
+                                match encodeObjcCAbiTypeRec(adtReg, pt, Nil) {
+                                    Ok(pe) -> cellSet(argsBuf, cellGet(argsBuf) + pe),
+                                    Err(e) -> cellSet(errOpt, Some(e)),
+                                };
+                                cellSet(cur, r)
+                            },
+                            Nil -> (),
+                        }
+                    };
+                    match cellGet(errOpt) {
+                        Some(e) -> Err(e),
+                        None -> Ok(retEnc + "@:" + cellGet(argsBuf)),
+                    }
+                },
+            _ -> Err("Objective-C method implementation must take at least 2 parameters (self, _cmd), got " + intToStr(listLen(params))),
+        },
+        _ -> Err("objcMethodEncoding expects a function or CFnPtr, got '" + typeToString(rawTy) + "'"),
+    }
+}
+
+def hasNonModeTypeVar(vars: List String): Bool = match vars {
+    Nil -> false,
+    Cons(v, r) -> if (!isModeVarName(v)) true else hasNonModeTypeVar(r),
+}
+
+def checkCFnPtrCall(ctx: InferCtx, env: TypeEnv, sp: Span, iargs: List Form): Result Void String =
     match iargs {
         Cons(argF, Nil) -> match argF.node {
-            ExVar(_) -> {
+            ExVar(fnNm) -> {
                 let zArg = zonkType(ctx.subst, schemeBody(argF.ty));
+                let isPolyDecl = match envLookup(env, fnNm) {
+                    Some(scm) -> hasNonModeTypeVar(schemeTypeParams(scm)),
+                    None -> false,
+                };
                 match zArg {
-                    TyArr(_, _, _) -> Ok(()),
+                    TyArr(_, _, _) ->
+                        if (isPolyDecl || hasNonModeTypeVar(ftvOrdered(zArg))) {
+                            Err(typeErr(argF.pos, "cFnPtr/cFnPtrTyped requires a monomorphic top-level or extern function (polymorphic function '" + fnNm + "' is not supported)"))
+                        } else Ok(()),
                     _ -> Err(typeErr(argF.pos, "cFnPtr expects a top-level or extern function, got '" + typeToString(zArg) + "'")),
                 }
             },
             _ -> Err(typeErr(argF.pos, "cFnPtr requires a direct top-level or extern function reference (closures are not allowed)")),
         },
         _ -> Err(typeErr(sp, "cFnPtr expects exactly 1 function argument")),
+    }
+
+def checkObjcMethodEncodingCall(ctx: InferCtx, sp: Span, iargs: List Form): Result Void String =
+    match iargs {
+        Cons(argF, Nil) -> {
+            let zArg = zonkType(ctx.subst, schemeBody(argF.ty));
+            match computeObjcMethodEncoding(ctx.adtReg, zArg) {
+                Ok(_) -> Ok(()),
+                Err(msg) -> Err(typeErr(sp, msg)),
+            }
+        },
+        _ -> Err(typeErr(sp, "objcMethodEncoding expects exactly 1 function or CFnPtr argument")),
+    }
+
+def checkObjcCheckEncodingCall(ctx: InferCtx, sp: Span, iargs: List Form): Result Void String =
+    match iargs {
+        Cons(argF, Cons(encF, Nil)) -> match encF.node {
+            ExLit(LitStr(expectedEnc)) -> {
+                let zArg = zonkType(ctx.subst, schemeBody(argF.ty));
+                match computeObjcMethodEncoding(ctx.adtReg, zArg) {
+                    Ok(actualEnc) ->
+                        if (actualEnc == expectedEnc) Ok(())
+                        else Err(formatSpanDiagHint("Type error", sp,
+                            "Objective-C method type encoding mismatch: function encodes as '" + actualEnc + "', but expected '" + expectedEnc + "'",
+                            "replace with '" + actualEnc + "' or use objcMethodEncoding(...) directly")),
+                    Err(msg) -> Err(typeErr(sp, msg)),
+                }
+            },
+            _ -> Err(typeErr(encF.pos, "objcCheckEncoding requires a string literal as its second argument")),
+        },
+        _ -> Err(typeErr(sp, "objcCheckEncoding expects exactly 2 arguments (fn, \"encoding\")")),
     }
 
 pub def findVariantByName(vs: List VariantInfo, cname: String): Option VariantInfo = match vs {
@@ -2749,6 +2964,8 @@ def generalizeType(
                             cellSet(localCs, addUniqueConstraint(cellGet(localCs), MkConstraint { conceptName: rw.wcConcept, typeArgs: zArgs }))
                         } else if (anyVarInList(fvs, reachableOuterFtvs)) {
                             cellSet(outerWanted, listAppend(cellGet(outerWanted), [MkWanted { wcConcept: rw.wcConcept, wcArgs: zArgs, wcSpan: rw.wcSpan }]))
+                        } else if (rw.wcConcept == "NoScoped") {
+                            ()
                         } else {
                             returnPatErr(rw.wcSpan, "Ambiguous constraint '" + rw.wcConcept + "' for (" + joinTypeListStr(zArgs) + ")")?
                         },
@@ -2980,7 +3197,10 @@ def inferForm(ctx: InferCtx, env: TypeEnv, f: Form): Result Form String = {
                                             let zat = zonkType(ctx.subst, at);
                                             let adj = match (zep, zat) {
                                                 (TyCon("ScopedPtr"), TyCon("ForeignPtr")) -> TyCon("ScopedPtr"),
-                                                _ -> at,
+                                                _ -> match (unwrapTransparentNewtype(ctx.adtReg, zep), unwrapTransparentNewtype(ctx.adtReg, zat)) {
+                                                    (TyCon("ScopedPtr"), TyCon("ForeignPtr")) -> ep,
+                                                    _ -> at,
+                                                },
                                             };
                                             cellSet(outRev, Cons(adj, cellGet(outRev)));
                                             cellSet(cp, rp);
@@ -3017,14 +3237,16 @@ def inferForm(ctx: InferCtx, env: TypeEnv, f: Form): Result Form String = {
             };
             let resZ = zonkType(ctx.subst, retVar);
             let _ = match ic.node {
-                ExVar(fnNm) if (fnNm == "cFnPtr") -> checkCFnPtrCall(ctx, sp, cellGet(iargs)),
+                ExVar(fnNm) if (fnNm == "cFnPtr" || fnNm == "cFnPtrTyped") -> checkCFnPtrCall(ctx, env, sp, cellGet(iargs)),
+                ExVar(fnNm) if (fnNm == "objcMethodEncoding") -> checkObjcMethodEncodingCall(ctx, sp, cellGet(iargs)),
+                ExVar(fnNm) if (fnNm == "objcCheckEncoding") -> checkObjcCheckEncodingCall(ctx, sp, cellGet(iargs)),
                 _ -> Ok(()),
             }?;
             match ic.node {
                 ExVar(fnNm) -> {
                     if (fnNm == "withForeignPtr" || fnNm == "withStrPtr" || fnNm == "withAlloca" || fnNm == "withArena") {
                         cellSet(ctx.wanted, listAppend(cellGet(ctx.wanted), [MkWanted { wcConcept: "NoScoped", wcArgs: [resZ], wcSpan: sp }]))
-                    } else if (fnNm == "cellNew") {
+                    } else if (fnNm == "cellNew" || fnNm == "gcPin" || fnNm == "gcHandleNew") {
                         match cellGet(argTys) {
                             Cons(et, _) -> cellSet(ctx.wanted, listAppend(cellGet(ctx.wanted), [MkWanted { wcConcept: "NoScoped", wcArgs: [et], wcSpan: sp }])),
                             _ -> (),
@@ -3236,6 +3458,18 @@ def inferForm(ctx: InferCtx, env: TypeEnv, f: Form): Result Form String = {
                     let infVal = zonkForm(ctx.subst, infVal0);
                     let bodyEnv = envExtend(env, vd.vname, monoScm);
                     let infBody = inferForm(ctx, bodyEnv, body)?;
+                    if (vd.vname != "_" && !strStartsWith(vd.vname, "_") && isResultTy(monoTy)) {
+                        let singleton: StrMap Bool = strMapNew();
+                        strMapInsert(singleton, vd.vname, true);
+                        if (!formRefsAnySet(infBody, Nil, singleton)) {
+                            eprintLn(formatSpanWarnHint(
+                                "unused-result",
+                                sp,
+                                "unused 'Result' binding '" + vd.vname + "' of type '" + typeToString(monoTy) + "'",
+                                "handle the error with '?' / 'match', or rename to '_" + vd.vname + "' / 'let _ = ...' to discard intentionally"
+                            ))
+                        } else ()
+                    } else ();
                     Ok(MkForm {
                         pos: sp,
                         ty: infBody.ty,
@@ -3355,7 +3589,17 @@ def inferForm(ctx: InferCtx, env: TypeEnv, f: Form): Result Form String = {
                         let i = cellGet(idx);
                         let infIt = inferForm(ctx, env, it)?;
                         if (i + 1 < total) {
-                            unifyTypes(ctx.subst, TyVoid, schemeBody(infIt.ty), infIt.pos)?
+                            let stmtTy = zonkType(ctx.subst, schemeBody(infIt.ty));
+                            if (isResultTy(stmtTy)) {
+                                Err(formatSpanDiagHint(
+                                    "Type error",
+                                    infIt.pos,
+                                    "unused 'Result' value of type '" + typeToString(stmtTy) + "' in statement position",
+                                    "propagate with '?', inspect with 'match', or discard explicitly with 'let _ = ...'"
+                                ))?
+                            } else {
+                                unifyTypes(ctx.subst, TyVoid, schemeBody(infIt.ty), infIt.pos)?
+                            }
                         } else {
                             cellSet(lastTy, zonkType(ctx.subst, schemeBody(infIt.ty)))
                         };
@@ -3995,7 +4239,7 @@ def isImpureContractPrim(nm: String): Bool =
     || nm == "taskSpawn" || nm == "actorSpawn" || nm == "actorSend" || nm == "actorCall"
     || nm == "chanSend" || nm == "chanRecv" || nm == "mvarPut" || nm == "mvarTake"
     || nm == "atomicStore" || nm == "atomicAdd" || nm == "atomicCas"
-    || nm == "gcHandleNew" || nm == "gcHandleFree" || nm == "gcTrim" || nm == "gcSetThresholds"
+    || nm == "gcHandleNew" || nm == "gcHandleFree" || nm == "gcPin" || nm == "gcUnpin" || nm == "gcDeref" || nm == "gcHandleIsValid" || nm == "__gcHandleTryGetPtr" || nm == "__gcUnboxHandlePtr" || nm == "gcTrim" || nm == "gcSetThresholds"
     || nm == "assert" || nm == "assume"
 
 def collectDirectImpurityAndCalls(
@@ -6099,7 +6343,83 @@ def hasAttrCtor(attrs: List DefAttr): Bool = match attrs {
     Cons(_, r) -> hasAttrCtor(r),
 }
 
-def checkCStructFieldType(ctx: InferCtx, ty: Type, visiting: List String, sp: Span, ownerName: String): Result Void String =
+def isResultTy(ty: Type): Bool = {
+    let (h, _) = unrollTyComp(ty, Nil);
+    match h {
+        TyCon(n) -> n == "std.result.Result",
+        _ -> false,
+    }
+}
+
+def cAbiAlignUp(off: Int, al: Int): Int =
+    if (al <= 1) off
+    else {
+        let r = off % al;
+        if (r == 0) off else off + (al - r)
+    }
+
+def cAbiSizeAlignRec(adtReg: StrMap AdtInfo, rawTy: Type, visiting: List String): (Int, Int) = {
+    let ty = unwrapTransparentNewtype(adtReg, rawTy);
+    match ty {
+        TyVoid -> (1, 1),
+        TyCon(n) ->
+            if (n == "Char" || n == "Bool" || n == "Void") (1, 1)
+            else if (n == "Int" || n == "Float32") (4, 4)
+            else if (n == "Int64" || n == "Float" || n == "Ptr" || n == "ScopedPtr" || n == "ForeignPtr") (8, 8)
+            else if (listContainsStr(visiting, n)) (8, 8)
+            else match strMapGet(adtReg, n) {
+                Some(ai) if (ai.isCStruct) -> match ai.variants {
+                    Cons(vi, Nil) -> {
+                        let off = cellNew(0);
+                        let maxAl = cellNew(1);
+                        let cur = cellNew(vi.fieldTypes);
+                        while (match cellGet(cur) { Nil -> false, _ -> true }) {
+                            match cellGet(cur) {
+                                Cons(ft, r) -> {
+                                    let (fsz, fal) = cAbiSizeAlignRec(adtReg, ft, Cons(n, visiting));
+                                    let aligned = cAbiAlignUp(cellGet(off), fal);
+                                    cellSet(off, aligned + fsz);
+                                    if (fal > cellGet(maxAl)) cellSet(maxAl, fal) else ();
+                                    cellSet(cur, r)
+                                },
+                                Nil -> (),
+                            }
+                        };
+                        let al = cellGet(maxAl);
+                        (cAbiAlignUp(cellGet(off), al), al)
+                    },
+                    _ -> (8, 8),
+                },
+                _ -> (8, 8),
+            },
+        TyComp(TyCon("GCHandle"), _) -> (8, 8),
+        TyComp(TyCon("CFnPtr"), _) -> (8, 8),
+        _ -> (8, 8),
+    }
+}
+
+def isTransparentNewtypeWrapper(adtReg: StrMap AdtInfo, ty: Type): Bool = {
+    let (h, _) = unrollTyComp(ty, Nil);
+    match h {
+        TyCon(n) -> match strMapGet(adtReg, n) {
+            Some(ai) if (!ai.isCStruct) -> match ai.variants {
+                Cons(vi, Nil) -> match vi.fieldTypes { Cons(_, Nil) -> true, _ -> false },
+                _ -> false,
+            },
+            _ -> false,
+        },
+        _ -> false,
+    }
+}
+
+def checkCStructFieldType(ctx: InferCtx, rawTy: Type, visiting: List String, sp: Span, ownerName: String): Result Void String = {
+    let ty = unwrapTransparentNewtype(ctx.adtReg, rawTy);
+    if (isTransparentNewtypeWrapper(ctx.adtReg, rawTy)) {
+        let (sz, _) = cAbiSizeAlignRec(ctx.adtReg, ty, Nil);
+        if (sz > 64) {
+            returnPatErr(sp, "'extern data' '" + ownerName + "' field type '" + typeToString(rawTy) + "' wraps a " + intToStr(sz) + "-byte type (> 64B, boxed in Geisha); embed the 'extern data' type directly instead")?
+        } else ()
+    } else ();
     match ty {
         TyCon(n) ->
             if (n == "Int" || n == "Int64" || n == "Float" || n == "Float32" || n == "Char" || n == "Bool" || n == "Ptr" || n == "ScopedPtr") Ok(())
@@ -6110,10 +6430,13 @@ def checkCStructFieldType(ctx: InferCtx, ty: Type, visiting: List String, sp: Sp
                     Cons(vi, Nil) -> checkCStructFieldList(ctx, vi.fieldTypes, Cons(n, visiting), sp, ownerName),
                     _ -> Ok(()),
                 },
-                _ -> Err(formatSpanDiag("Type error", sp, "'extern data' '" + ownerName + "' field type '" + n + "' is not a C ABI scalar, Ptr, or extern data")),
+                _ -> Err(formatSpanDiag("Type error", sp, "'extern data' '" + ownerName + "' field type '" + typeToString(rawTy) + "' is not a C ABI scalar, Ptr, or extern data")),
             },
-        _ -> Err(formatSpanDiag("Type error", sp, "'extern data' '" + ownerName + "' field type '" + typeToString(ty) + "' is not a valid C ABI type")),
+        TyComp(TyCon("GCHandle"), _) -> Ok(()),
+        TyComp(TyCon("CFnPtr"), _) -> Ok(()),
+        _ -> Err(formatSpanDiag("Type error", sp, "'extern data' '" + ownerName + "' field type '" + typeToString(rawTy) + "' is not a valid C ABI type")),
     }
+}
 
 def checkCStructFieldList(ctx: InferCtx, ts: List Type, visiting: List String, sp: Span, ownerName: String): Result Void String =
     match ts {
@@ -6359,9 +6682,22 @@ pub def inferProgram(rawDefs: List Def): Result InferOutput String = {
                         let expScm = expandPolyScheme(ctx, scm, d.dpos)?;
                         checkSchemeKinds(ctx, expScm, d.dpos)?;
                         if (isFnPtr) {
+                            if (hasNonModeTypeVar(schemeTypeParams(expScm)) || hasNonModeTypeVar(ftvOrdered(schemeBody(expScm)))) {
+                                returnPatErr(d.dpos, "'extern ptr' declaration '" + d.ident + "' cannot be polymorphic")?
+                            } else ();
                             match schemeBody(expScm) {
-                                TyArr(_, Cons(TyCon("Ptr"), _), _) -> (),
-                                _ -> returnPatErr(d.dpos, "'extern ptr' declaration '" + d.ident + "' must take 'Ptr' as its first parameter")?,
+                                TyArr(_, Cons(p0, restPs), extRet) -> match unwrapTransparentNewtype(ctx.adtReg, p0) {
+                                    TyCon("Ptr") -> (),
+                                    TyComp(TyCon("CFnPtr"), innerFn) -> match innerFn {
+                                        TyArr(_, fpPs, fpRet) ->
+                                            if (!typeListsEqualIgnoreMode(fpPs, restPs) || !typesEqualIgnoreMode(fpRet, extRet)) {
+                                                returnPatErr(d.dpos, "'extern ptr' declaration '" + d.ident + "' CFnPtr signature '" + typeToString(innerFn) + "' does not match call parameters/return type")?
+                                            } else (),
+                                        _ -> returnPatErr(d.dpos, "'extern ptr' declaration '" + d.ident + "' CFnPtr first parameter must wrap a function type, got '" + typeToString(innerFn) + "'")?,
+                                    },
+                                    _ -> returnPatErr(d.dpos, "'extern ptr' declaration '" + d.ident + "' must take 'Ptr' or 'CFnPtr' (or a transparent newtype thereof) as its first parameter")?,
+                                },
+                                _ -> returnPatErr(d.dpos, "'extern ptr' declaration '" + d.ident + "' must take 'Ptr' or 'CFnPtr' as its first parameter")?,
                             }
                         } else ();
                         strMapInsert(ctx.externSet, d.ident, true);
@@ -6436,8 +6772,26 @@ pub def inferProgram(rawDefs: List Def): Result InferOutput String = {
                                                         _ -> false,
                                                     }
                                                 } else false;
+                                            let canKeepNoScoped =
+                                                if (unmet.wcConcept == "NoScoped") {
+                                                    let fvs = collectFtvsInTypeList(zArgs);
+                                                    let allIn = cellNew(match fvs { Nil -> false, _ -> true });
+                                                    let cf = cellNew(fvs);
+                                                    while (cellGet(allIn) && match cellGet(cf) { Nil -> false, _ -> true }) {
+                                                        match cellGet(cf) {
+                                                            Cons(v, rv) -> {
+                                                                if (!listContainsStr(allVs, v)) cellSet(allIn, false) else ();
+                                                                cellSet(cf, rv)
+                                                            },
+                                                            Nil -> (),
+                                                        }
+                                                    };
+                                                    cellGet(allIn)
+                                                } else false;
                                             if (canKeepSendIf) {
                                                 cellSet(allCs, addUniqueConstraint(cellGet(allCs), MkConstraint { conceptName: "SendIf", typeArgs: zArgs }))
+                                            } else if (canKeepNoScoped) {
+                                                cellSet(allCs, addUniqueConstraint(cellGet(allCs), MkConstraint { conceptName: "NoScoped", typeArgs: zArgs }))
                                             } else {
                                                 returnPatErr(unmet.wcSpan, "Unsatisfied constraint '" + unmet.wcConcept + "' for (" + joinTypeListStr(zArgs) + ")")?
                                             };
