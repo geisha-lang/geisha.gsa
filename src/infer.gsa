@@ -1202,14 +1202,14 @@ pub def preludePrimSpecs(): List (String, String) = [
         ("putFloat", "Float -> Void"),
         ("putF32", "Float32 -> Void"),
         ("putChar", "Char -> Void"),
-        ("cellNew", "forall a. a -> Cell a"),
+        ("cellNew", "forall a. (NoScoped a) => a -> Cell a"),
         ("cellGet", "forall a. Cell a -> a"),
-        ("cellSet", "forall a. (Cell a, a) -> Void"),
-        ("arrayNew", "forall a. (Int, a) -> MutArray a"),
-        ("arrayNewZeroed", "forall a. Int -> MutArray a"),
+        ("cellSet", "forall a. (NoScoped a) => (Cell a, a) -> Void"),
+        ("arrayNew", "forall a. (NoScoped a) => (Int, a) -> MutArray a"),
+        ("arrayNewZeroed", "forall a. (NoScoped a) => Int -> MutArray a"),
         ("arrayLen", "forall a. MutArray a -> Int"),
         ("arrayGet", "forall a. (MutArray a, Int) -> a"),
-        ("arraySet", "forall a. (MutArray a, Int, a) -> Void"),
+        ("arraySet", "forall a. (NoScoped a) => (MutArray a, Int, a) -> Void"),
         ("arrayClearSlot", "forall a. (MutArray a, Int) -> Void"),
         ("arrayFreeze", "forall a. MutArray a -> ImmArray a"),
         ("immArrayLen", "forall a. ImmArray a -> Int"),
@@ -2438,6 +2438,70 @@ def freshAutoBorrowName(ctx: InferCtx, prefix: String): String = {
     prefix + intToStr(n)
 }
 
+def collectPhantomTypeArgsRec(
+    adtReg: StrMap AdtInfo,
+    subst: StrMap Type,
+    rawTy: Type,
+    visiting: List String
+): List Type = {
+    let ty = zonkType(subst, rawTy);
+    let tyKey = typeToString(ty);
+    if (listContainsStr(visiting, tyKey)) Nil
+    else {
+        let (headTy, targs) = unrollTyComp(ty, Nil);
+        match headTy {
+            TyCon(name) -> match strMapGet(adtReg, name) {
+                Some(ai) if (!ai.isCStruct) -> match ai.variants {
+                    Cons(vi, Nil) -> match vi.fieldTypes {
+                        Cons(ft, Nil) -> {
+                            let ftFree = ftvOrdered(ft);
+                            let outRev = cellNew(Nil);
+                            let ctp = cellNew(ai.typeParams);
+                            let cta = cellNew(targs);
+                            while (match (cellGet(ctp), cellGet(cta)) { (Cons(_, _), Cons(_, _)) -> true, _ -> false }) {
+                                match (cellGet(ctp), cellGet(cta)) {
+                                    (Cons(tp, rp), Cons(ta, ra)) -> {
+                                        if (!listContainsStr(ftFree, tp)) {
+                                            cellSet(outRev, Cons(zonkType(subst, ta), cellGet(outRev)))
+                                        } else ();
+                                        cellSet(ctp, rp);
+                                        cellSet(cta, ra)
+                                    },
+                                    _ -> { cellSet(ctp, Nil); cellSet(cta, Nil) },
+                                }
+                            };
+                            let sub = buildPairMap(ai.typeParams, targs);
+                            let instFt = applyExplicitSubst(ft, sub);
+                            let innerPhantoms = collectPhantomTypeArgsRec(adtReg, subst, instFt, Cons(tyKey, visiting));
+                            listAppend(listRev(cellGet(outRev)), innerPhantoms)
+                        },
+                        _ -> Nil,
+                    },
+                    _ -> Nil,
+                },
+                _ -> Nil,
+            },
+            _ -> Nil,
+        }
+    }
+}
+
+def unifyTypePairs(subst: StrMap Type, xs: List Type, ys: List Type, sp: Span): Result Void String = {
+    let cx = cellNew(xs);
+    let cy = cellNew(ys);
+    while (match (cellGet(cx), cellGet(cy)) { (Cons(_, _), Cons(_, _)) -> true, _ -> false }) {
+        match (cellGet(cx), cellGet(cy)) {
+            (Cons(x, rx), Cons(y, ry)) -> {
+                unifyTypes(subst, x, y, sp)?;
+                cellSet(cx, rx);
+                cellSet(cy, ry)
+            },
+            _ -> { cellSet(cx, Nil); cellSet(cy, Nil) },
+        }
+    };
+    Ok(())
+}
+
 def unwrapToForeignPtrExpr(ctx: InferCtx, sp: Span, expr: Form, rawTy: Type, visiting: List String): Form = {
     let ty = zonkType(ctx.subst, rawTy);
     match ty {
@@ -2589,7 +2653,7 @@ def desugarAutoBorrowApply(
                     ExAbs([MkVarDecl { vname: bpNm, vscm: ScmMono(TyCon("ScopedPtr")) }], None, cellGet(body))
                 );
                 let withFpTy = TyArr(TyCon("$Shared"), [TyCon("ForeignPtr"), lamTy], resZ);
-                let withFpFn = mkTypedForm(bsp, ScmMono(withFpTy), ExVar("withForeignPtr"));
+                let withFpFn = mkTypedForm(bsp, ScmMono(withFpTy), ExVar("$builtin.withForeignPtr"));
                 cellSet(body, mkTypedForm(sp, ScmMono(resZ), ExApply(withFpFn, [fpExpr, lam])));
                 cellSet(curB, rb)
             },
@@ -3366,59 +3430,86 @@ def inferForm(ctx: InferCtx, env: TypeEnv, f: Form): Result Form String = {
             let hasAutoBorrow = cellNew(false);
             let autoBorrowFlagsRev = cellNew(Nil);
             let autoBorrowParamTys = cellNew(Nil);
-            let unifyArgTys =
-                match zonkType(ctx.subst, schemeBody(ic.ty)) {
-                    TyArr(_, extPs, _) ->
-                        if (listLen(extPs) == listLen(cellGet(argTys))) {
-                            cellSet(autoBorrowParamTys, extPs);
-                            let outRev = cellNew(Nil);
-                            let cp = cellNew(extPs);
-                            let ca = cellNew(cellGet(argTys));
-                            while (match (cellGet(cp), cellGet(ca)) { (Cons(_, _), Cons(_, _)) -> true, _ -> false }) {
-                                match (cellGet(cp), cellGet(ca)) {
-                                    (Cons(ep, rp), Cons(at, ra)) -> {
-                                        let zep = zonkType(ctx.subst, ep);
-                                        let zat = zonkType(ctx.subst, at);
-                                        let (adj, didBorrow) = match (zep, zat) {
-                                            (TyCon("ScopedPtr"), TyCon("ForeignPtr")) -> (TyCon("ScopedPtr"), true),
-                                            _ -> match (unwrapTransparentNewtype(ctx.adtReg, zep), unwrapTransparentNewtype(ctx.adtReg, zat)) {
-                                                (TyCon("ScopedPtr"), TyCon("ForeignPtr")) -> (ep, true),
-                                                _ -> (at, false),
-                                            },
-                                        };
-                                        if (didBorrow) cellSet(hasAutoBorrow, true) else ();
-                                        cellSet(autoBorrowFlagsRev, Cons(didBorrow, cellGet(autoBorrowFlagsRev)));
-                                        cellSet(outRev, Cons(adj, cellGet(outRev)));
-                                        cellSet(cp, rp);
-                                        cellSet(ca, ra)
-                                    },
-                                    _ -> (),
-                                }
-                            };
-                            listRev(cellGet(outRev))
-                        } else cellGet(argTys),
-                    _ -> cellGet(argTys),
-                };
             match zonkType(ctx.subst, schemeBody(ic.ty)) {
-                TyArr(fnMode, fnParamTys, fnRetTy) if (listLen(fnParamTys) == listLen(unifyArgTys)) -> {
+                TyArr(fnMode, fnParamTys, fnRetTy) if (listLen(fnParamTys) == listLen(cellGet(argTys))) -> {
+                    cellSet(autoBorrowParamTys, fnParamTys);
                     unifyTypes(ctx.subst, fnMode, callMode, sp)?;
-                    let cp = cellNew(fnParamTys);
-                    let ca = cellNew(unifyArgTys);
-                    let cf = cellNew(cellGet(iargs));
-                    while (match (cellGet(cp), cellGet(ca)) { (Cons(_, _), Cons(_, _)) -> true, _ -> false }) {
-                        match (cellGet(cp), cellGet(ca), cellGet(cf)) {
+                    // Pass 1: unify all arguments whose actual type does not unwrap to ForeignPtr,
+                    // so polymorphic parameters (e.g. `pair(fp, sp)`) resolve before auto-borrow checks.
+                    let cp1 = cellNew(fnParamTys);
+                    let ca1 = cellNew(cellGet(argTys));
+                    let cf1 = cellNew(cellGet(iargs));
+                    while (match (cellGet(cp1), cellGet(ca1)) { (Cons(_, _), Cons(_, _)) -> true, _ -> false }) {
+                        match (cellGet(cp1), cellGet(ca1), cellGet(cf1)) {
                             (Cons(pt, rp), Cons(at, ra), Cons(af, rf)) -> {
-                                unifyTypes(ctx.subst, pt, at, af.pos)?;
-                                cellSet(cp, rp);
-                                cellSet(ca, ra);
-                                cellSet(cf, rf)
+                                let zat = zonkType(ctx.subst, at);
+                                let isFpArg = match unwrapTransparentNewtype(ctx.adtReg, zat) {
+                                    TyCon("ForeignPtr") -> true,
+                                    _ -> false,
+                                };
+                                if (!isFpArg) {
+                                    unifyTypes(ctx.subst, pt, at, af.pos)?
+                                } else ();
+                                cellSet(cp1, rp);
+                                cellSet(ca1, ra);
+                                cellSet(cf1, rf)
                             },
-                            _ -> { cellSet(cp, Nil); cellSet(ca, Nil) },
+                            _ -> { cellSet(cp1, Nil); cellSet(ca1, Nil) },
+                        }
+                    };
+                    // Pass 2: check ForeignPtr-unwrapping arguments for ScopedPtr auto-borrow (preserving phantom tags)
+                    // or regular unification, recording per-arg borrow flags in order.
+                    let cp2 = cellNew(fnParamTys);
+                    let ca2 = cellNew(cellGet(argTys));
+                    let cf2 = cellNew(cellGet(iargs));
+                    while (match (cellGet(cp2), cellGet(ca2)) { (Cons(_, _), Cons(_, _)) -> true, _ -> false }) {
+                        match (cellGet(cp2), cellGet(ca2), cellGet(cf2)) {
+                            (Cons(pt, rp), Cons(at, ra), Cons(af, rf)) -> {
+                                let zpt = zonkType(ctx.subst, pt);
+                                let zat = zonkType(ctx.subst, at);
+                                let isFpArg = match unwrapTransparentNewtype(ctx.adtReg, zat) {
+                                    TyCon("ForeignPtr") -> true,
+                                    _ -> false,
+                                };
+                                if (!isFpArg) {
+                                    cellSet(autoBorrowFlagsRev, Cons(false, cellGet(autoBorrowFlagsRev)))
+                                } else {
+                                    let isScopedParam = match unwrapTransparentNewtype(ctx.adtReg, zpt) {
+                                        TyCon("ScopedPtr") -> true,
+                                        _ -> false,
+                                    };
+                                    if (isScopedParam) {
+                                        let expPhantoms = collectPhantomTypeArgsRec(ctx.adtReg, ctx.subst, zpt, Nil);
+                                        let actPhantoms = collectPhantomTypeArgsRec(ctx.adtReg, ctx.subst, zat, Nil);
+                                        let bothTagged = match (expPhantoms, actPhantoms) {
+                                            (Cons(_, _), Cons(_, _)) -> true,
+                                            _ -> false,
+                                        };
+                                        if (bothTagged && listLen(expPhantoms) != listLen(actPhantoms)) {
+                                            unifyTypes(ctx.subst, pt, at, af.pos)?;
+                                            cellSet(autoBorrowFlagsRev, Cons(false, cellGet(autoBorrowFlagsRev)))
+                                        } else {
+                                            if (bothTagged) {
+                                                unifyTypePairs(ctx.subst, expPhantoms, actPhantoms, af.pos)?
+                                            } else ();
+                                            cellSet(hasAutoBorrow, true);
+                                            cellSet(autoBorrowFlagsRev, Cons(true, cellGet(autoBorrowFlagsRev)))
+                                        }
+                                    } else {
+                                        unifyTypes(ctx.subst, pt, at, af.pos)?;
+                                        cellSet(autoBorrowFlagsRev, Cons(false, cellGet(autoBorrowFlagsRev)))
+                                    }
+                                };
+                                cellSet(cp2, rp);
+                                cellSet(ca2, ra);
+                                cellSet(cf2, rf)
+                            },
+                            _ -> { cellSet(cp2, Nil); cellSet(ca2, Nil) },
                         }
                     };
                     unifyTypes(ctx.subst, fnRetTy, retVar, sp)?
                 },
-                _ -> unifyTypes(ctx.subst, schemeBody(ic.ty), TyArr(callMode, unifyArgTys, retVar), sp)?,
+                _ -> unifyTypes(ctx.subst, schemeBody(ic.ty), TyArr(callMode, cellGet(argTys), retVar), sp)?,
             };
             let resZ = zonkType(ctx.subst, retVar);
             let _ = match ic.node {
