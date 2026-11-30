@@ -9068,4 +9068,160 @@ fi
 echo "PASS [wasm_alloc_size_bounds]: object, segment, and bump sizes checked without allocation"
 PASS=$((PASS + 1))
 
+# General ForeignPtr -> ScopedPtr auto-borrow across regular Geisha functions, builtins, and transparent newtypes
+"$GEISHA_BIN" -e -o "$TMP_DIR/auto_borrow.ll" tests/auto_borrow_foreign_ptr.gsa
+if ! grep -q 'call void asm sideeffect "", "r,~{memory}"' "$TMP_DIR/auto_borrow.ll"; then
+    echo "FAIL [auto_borrow_keepalive_ir]: expected compiler keep-alive asm barrier in LLVM IR" >&2
+    exit 1
+fi
+echo "PASS [auto_borrow_keepalive_ir]: keep-alive barrier verified in LLVM IR"
+PASS=$((PASS + 1))
+
+"$GEISHA_BIN" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/auto_borrow$EXE_EXT" tests/auto_borrow_foreign_ptr.gsa
+assert_eq "auto_borrow_native" 1 "$(GEISHA_GC_HEAP_WORDS=4096 "$TMP_DIR/auto_borrow$EXE_EXT")"
+if command -v node >/dev/null 2>&1; then
+    "$GEISHA_BIN" --target js -o "$TMP_DIR/auto_borrow_js.mjs" tests/auto_borrow_foreign_ptr.gsa
+    assert_eq "auto_borrow_js" 1 "$(node "$TMP_DIR/auto_borrow_js.mjs")"
+    "$GEISHA_BIN" --target wasm-gc -o "$TMP_DIR/auto_borrow_gc.wasm" tests/auto_borrow_foreign_ptr.gsa
+    assert_eq "auto_borrow_wasmgc" 1 "$(node "$TMP_DIR/auto_borrow_gc.mjs")"
+    if [ -f build/wasm_rt.o ]; then
+        "$GEISHA_BIN" --target wasm32 --runtime build/wasm_rt.o --export autoBorrowSmoke \
+            -o "$TMP_DIR/auto_borrow_w32.wasm" tests/auto_borrow_foreign_ptr.gsa
+        AB_W32="$(node -e '
+            const fs = require("node:fs");
+            WebAssembly.instantiate(fs.readFileSync(process.argv[1]), { env: { gs_log() {} } }).then(({ instance }) => {
+                instance.exports.__geisha_init();
+                console.log(instance.exports.autoBorrowSmoke());
+            });
+        ' "$TMP_DIR/auto_borrow_w32.wasm")"
+        assert_eq "auto_borrow_wasm32" 1 "$AB_W32"
+    fi
+fi
+
+# Auto-borrow GC keep-alive stress test: temporary ForeignPtr with finalizer must stay alive across callee GC
+cat > "$TMP_DIR/ab_finalizer.c" << 'EOF'
+#include <stdint.h>
+#include <stdlib.h>
+
+static int32_t g_freed = 0;
+
+static void ab_finalize(void *p) {
+    if (p) {
+        *(int32_t *)p = -999;
+        g_freed += 1;
+        free(p);
+    }
+}
+
+void *ab_alloc_box(int32_t v) {
+    int32_t *p = (int32_t *)malloc(sizeof(int32_t));
+    *p = v;
+    return p;
+}
+
+void *ab_finalizer_fn(void) {
+    return (void *)&ab_finalize;
+}
+
+int32_t ab_freed_count(void) {
+    return g_freed;
+}
+EOF
+cat > "$TMP_DIR/ab_gc_keepalive.gsa" << 'EOF'
+use std.str.intToStr
+extern "ab_alloc_box" def abAllocBox(v: Int): Ptr
+extern "ab_finalizer_fn" def abFinalizerFn(): Ptr
+extern "ab_freed_count" def abFreedCount(): Int
+
+data BoxId (ForeignPtr)
+data BoxRef (ScopedPtr)
+
+def mkTempBox(v: Int): BoxId =
+    BoxId(foreignPtrNew(abAllocBox(v), abFinalizerFn(), intToI64(64)))
+
+def churnAndRead(r: BoxRef): Int = {
+    // Trigger many GC cycles while only holding the borrowed BoxRef(ScopedPtr)
+    let i = cellNew(0);
+    let acc = cellNew(Nil);
+    while (cellGet(i) < 4000) {
+        cellSet(acc, Cons(cellGet(i), Nil));
+        cellSet(i, cellGet(i) + 1)
+    };
+    let freedBefore = abFreedCount();
+    let v = match r { BoxRef(p) -> scopedPtrReadI32Le(p, 0) };
+    if (freedBefore == 0) v else -1
+}
+
+def main(): Void = {
+    // Pass temporary BoxId directly (no local binding in caller); auto-borrow must keep it alive!
+    let v = churnAndRead(mkTempBox(12345));
+    printLn(intToStr(v))
+}
+EOF
+"$GEISHA_BIN" -e -o "$TMP_DIR/ab_gc_keepalive.ll" "$TMP_DIR/ab_gc_keepalive.gsa"
+$CC $HOST_CC_TARGET -O2 -Wno-override-module -x ir "$TMP_DIR/ab_gc_keepalive.ll" -x c "$TMP_DIR/ab_finalizer.c" -x none "$GEISHA_RUNTIME" $HOST_CC_PTHREAD $HOST_CC_LIBS -o "$TMP_DIR/ab_gc_keepalive$EXE_EXT"
+assert_eq "auto_borrow_gc_keepalive_stress" 12345 "$(GEISHA_GC_HEAP_WORDS=4096 "$TMP_DIR/ab_gc_keepalive$EXE_EXT")"
+
+# Negative compile-fail tests: auto-borrowed ScopedPtr / transparent newtype / $Scoped closure cannot escape
+cat > "$TMP_DIR/ab_escape_direct.gsa" << 'EOF'
+def idScoped(p: ScopedPtr): ScopedPtr = p
+def main(): Void = {
+    let fp = foreignPtrAlloc(intToI64(16));
+    let _ = idScoped(fp);
+    ()
+}
+EOF
+if "$GEISHA_BIN" check "$TMP_DIR/ab_escape_direct.gsa" >/dev/null 2>&1; then
+    echo "FAIL [ab_escape_direct]: returning ScopedPtr from auto-borrowed call should be rejected" >&2
+    exit 1
+fi
+echo "PASS [ab_escape_direct]: rejected escaping ScopedPtr from auto-borrowed call"
+PASS=$((PASS + 1))
+
+cat > "$TMP_DIR/ab_escape_offset.gsa" << 'EOF'
+def main(): Void = {
+    let fp = foreignPtrAlloc(intToI64(16));
+    let _ = scopedPtrOffset(fp, 4);
+    ()
+}
+EOF
+if "$GEISHA_BIN" check "$TMP_DIR/ab_escape_offset.gsa" >/dev/null 2>&1; then
+    echo "FAIL [ab_escape_offset]: scopedPtrOffset(fp, 4) should be rejected by NoScoped" >&2
+    exit 1
+fi
+echo "PASS [ab_escape_offset]: rejected escaping ScopedPtr from scopedPtrOffset(fp, 4)"
+PASS=$((PASS + 1))
+
+cat > "$TMP_DIR/ab_escape_ctor.gsa" << 'EOF'
+data Id a (ForeignPtr)
+data ViewRef (ScopedPtr)
+def main(): Void = {
+    let id: Id Int = Id(foreignPtrAlloc(intToI64(16)));
+    let _ = ViewRef(id);
+    ()
+}
+EOF
+if "$GEISHA_BIN" check "$TMP_DIR/ab_escape_ctor.gsa" >/dev/null 2>&1; then
+    echo "FAIL [ab_escape_ctor]: ViewRef(id) should be rejected by NoScoped" >&2
+    exit 1
+fi
+echo "PASS [ab_escape_ctor]: rejected constructing escaping ViewRef from Id"
+PASS=$((PASS + 1))
+
+cat > "$TMP_DIR/ab_escape_closure.gsa" << 'EOF'
+data ViewRef (ScopedPtr)
+def makeReader(v: ViewRef): () -> Int = () -> match v { ViewRef(p) -> scopedPtrReadI32Le(p, 0) }
+def main(): Void = {
+    let fp = foreignPtrAlloc(intToI64(16));
+    let _ = makeReader(fp);
+    ()
+}
+EOF
+if "$GEISHA_BIN" check "$TMP_DIR/ab_escape_closure.gsa" >/dev/null 2>&1; then
+    echo 'FAIL [ab_escape_closure]: returning $Scoped closure from auto-borrowed call should be rejected' >&2
+    exit 1
+fi
+echo 'PASS [ab_escape_closure]: rejected escaping $Scoped closure from auto-borrowed call'
+PASS=$((PASS + 1))
+
 echo "All $PASS end-to-end test suites passed!"
