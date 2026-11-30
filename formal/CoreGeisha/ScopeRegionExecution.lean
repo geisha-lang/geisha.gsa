@@ -162,21 +162,9 @@ def regionFirstOperand : RegionCode → Option RegionCode
 def closedRegionOperands (family : Ident) (handle : Nat) (fields : List RegionOperand) : Prop :=
   ∀ field ∈ fields,
     match field with
-    | .ordinary (.lit (.str _)) => False
-    | .ordinary (.lit _) => True
-    | .ordinary _ => False
+    | .ordinary _ => True
     | .nullary name _ => name = family
     | .address pointer _ => pointer = handle
-
--- The ordinary Core evaluator supplies a well-typed value for scalar
--- fields. The allocation rule imposes no handle constraint on boxed fields.
-def scalarLayout (ty : Ty) (operand : RegionOperand) : Prop :=
-  scalarField ty = true →
-    match operand with
-    | .ordinary value =>
-      ∃ (adts : AdtEnv) (fns : FunEnv) (store : StoreTy) (tasks : TaskTy),
-        IsValue value ∧ HasType adts fns store tasks emptyCtx value ty
-    | _ => False
 
 inductive RegionPairs (rel : α → β → Prop) : List α → List β → Prop where
   | nil : RegionPairs rel [] []
@@ -221,7 +209,6 @@ inductive ExecuteRegion (host : RegionHost σ) (callees : RegionCallees)
       handles.lookup family = some handle →
       fields ≠ [] →
       regionFields adts family tag = some layout →
-      RegionPairs scalarLayout layout fields →
       regionAllocate mid handle ⟨family, tag, fields⟩ = some (ref, finish) →
       ExecuteRegion host callees adts heap handles env (.constructor family tag args) start finish
         (.values [ref]) history
@@ -293,14 +280,8 @@ inductive ExecuteRegion (host : RegionHost σ) (callees : RegionCallees)
       ExecuteRegion host callees adts heap handles env (.args rest) mid finish (.trap fault) b →
       ExecuteRegion host callees adts heap handles env (.args (first :: rest)) start finish (.trap fault) (a ++ b)
 
-/-- The NoScan model never embeds an ordinary heap location in a
-    regional node. Edges represented by addresses use the same handle. -/
-theorem closedRegionOperands_noHeapLocations {family : Ident} {handle : Nat}
-    {fields : List RegionOperand} (closed : closedRegionOperands family handle fields)
-    {expr : Expr} (member : .ordinary expr ∈ fields) : exprLocs expr = [] := by
-  have accepted := closed (.ordinary expr) member
-  cases expr <;> simp_all [exprLocs]
-
+/-- An outbound operand may point into the ordinary heap. A regional
+    operand must point into the same frame. -/
 theorem closedRegionOperands_sameHandle {family : Ident} {handle : Nat}
     {fields : List RegionOperand} (closed : closedRegionOperands family handle fields)
     {pointer index : Nat} (member : .address pointer index ∈ fields) : pointer = handle :=

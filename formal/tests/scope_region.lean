@@ -54,9 +54,6 @@ private theorem compiledEntry : entries factory = some (["value"], builtCode) :=
   rw [built]
   rfl
 
-private theorem intField : scalarLayout .int (.ordinary (.lit (.int 41))) :=
-  fun _ => ⟨fun _ => none, fun _ => none, [], emptyTaskTy, .lit _, .lit (.int 41)⟩
-
 private theorem heapExecution :
     ExecuteRegion host entries adts true [] [] localCode input
       (regionRetire allocated true 0) result [allocatedFrame] := by
@@ -75,7 +72,6 @@ private theorem heapExecution :
       · rfl
       · simp
       · rfl
-      · exact .cons (intField) (.cons (by simp [scalarLayout, scalarField]) .nil)
       · rfl
   · apply ExecuteRegion.match_ (mid := allocated) (a := []) (b := [])
       (value := .address 0 0)
@@ -120,7 +116,6 @@ private theorem allocateLink (heap : Bool) :
   · rfl
   · simp
   · rfl
-  · exact .cons (intField) (.cons (by simp [scalarLayout, scalarField]) .nil)
   · rfl
 
 private theorem uncheckedBody (heap : Bool) :

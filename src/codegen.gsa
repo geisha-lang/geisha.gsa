@@ -6,7 +6,7 @@ use std.vec.{Vec, vecNew, vecPush, vecLen, vecGetOr, vecToList}
 use std.map.{StrMap, strMapNew, strMapGet, strMapInsert, strMapContains}
 use std.buf.{StringBuf, bufNew, bufLen, bufPushStr, bufPushByte, bufPushBuf, bufToString}
 use std.str.{intToStr, i64ToStr, floatToHex16, strJoin, strIndexOfByte, strStartsWith}
-use scope_region.regionSlotBytes
+use scope_region.{optimizeScopeRegions, regionWordCount, regionMaskFits, regionNodeHeader}
 use diag.{diagGetFile, diagSpanLineCol, hexDigitUpperByte}
 use ast.{
     Span, emptySpan, typeToString,
@@ -29,7 +29,7 @@ use core.{
     TmBin, TmUn, TmLet, TmIf, TmWhile, TmMatch, TmMakeData, TmGetTag,
     FunDef, GlobalValDef, ExternDef, EscapeInfo, CoreProgram,
     extractTypeArgs, isStackAlloc, fnHasStackAlloc, isRecursiveAdt,
-    ScopeStack, ScopeScratch, ScopeFree, ScopedAllocPlan, scopeSlotLimit, scalarStorageBytes, ContainerGroup, ContainerCell, ContainerPlan, ScopeRegion, regionScopeNamed
+    ScopeStack, ScopeScratch, ScopeFree, ScopedAllocPlan, scopeSlotLimit, scalarStorageBytes, ContainerGroup, ContainerCell, ContainerPlan, ScopeRegion, RegionVariantLayout, regionScopeNamed
 }
 
 pub def alignUp8(n: Int): Int
@@ -799,6 +799,60 @@ def substTypeList(ts: List Type, sub: StrMap Type): List Type = {
     listRev(cellGet(rev))
 }
 
+// A direct recursive field has the layout of a pointer but is visited by
+// walking the slabs. Nested aggregates keep their normal GC pointer layout.
+def regionMaskFields(fields: List Type, family: Type): List Type = match fields {
+    Nil -> Nil,
+    Cons(field, rest) -> Cons(if (typesEqual(field, family)) TyCon("Int64") else field,
+        regionMaskFields(rest, family)),
+}
+
+def regionVariantLayouts(
+    variants: List VariantInfo, subst: StrMap Type, family: Type, words: Int, recursive: Cell Bool
+): Option (List RegionVariantLayout) = match variants {
+    Nil -> Some(Nil),
+    Cons(variant, rest) -> {
+        let fields = substTypeList(variant.fieldTypes, subst);
+        if (regionHasSelfField(fields, family)) cellSet(recursive, true) else ();
+        let (nodeWords, mask) = match fields {
+            Nil -> (0, Some(intToI64(0))),
+            _ -> (words, computeFieldsGcMask64(regionMaskFields(fields, family), 8)),
+        };
+        match mask {
+            Some(outbound) if (nodeWords == 0 || regionMaskFits(nodeWords, outbound)) ->
+                match regionVariantLayouts(rest, subst, family, words, recursive) {
+                    Some(layouts) -> Some(Cons(RegionVariantLayout { rvlTag: variant.tag,
+                        rvlWords: nodeWords, rvlOutbound: outbound }, layouts)),
+                    None -> None,
+                },
+            _ -> None,
+        }
+    },
+}
+
+def regionHasSelfField(fields: List Type, family: Type): Bool = match fields {
+    Nil -> false,
+    Cons(field, rest) -> typesEqual(field, family) || regionHasSelfField(rest, family),
+}
+
+def codegenRegionLayouts(prog: CoreProgram, family: Type, info: AdtInfo): Option (List RegionVariantLayout) = {
+    let args = extractTypeArgs(family);
+    if (listLen(args) != listLen(info.typeParams) || typeHasTyVar(family)) None else {
+        let (_, bytes) = getAdtStorageTypeAndSize(prog.coreAdtReg, info.adtName, args, 8);
+        if (bytes < 1 || bytes > 320) None else {
+            let recursive = cellNew(false);
+            let layouts = regionVariantLayouts(info.variants, buildPairMap(info.typeParams, args),
+                family, regionWordCount(bytes), recursive);
+            if (cellGet(recursive)) layouts else None
+        }
+    }
+}
+
+pub def optimizeNativeScopeRegions(prog: CoreProgram): CoreProgram = {
+    initCodegenLayoutContext(prog);
+    optimizeScopeRegions(prog, (family: Type, info: AdtInfo) -> codegenRegionLayouts(prog, family, info))
+}
+
 // ============================================================================
 // Module & Function IR Builder Contexts
 // ============================================================================
@@ -822,7 +876,7 @@ data FnEmitCtx {
         fcName: String,
         fcScopePlans: Cell (Option (StrMap ScopedAllocPlan)),
         fcRegionScopes: Cell (List (String, ScopeRegion)),
-        fcRegions: Cell (List (Type, String)),
+        fcRegions: Cell (List (ScopeRegion, String)),
         fcContainerSlots: Cell (Option (StrMap String)),
         fcContainerPlan: Cell (Option ContainerPlan),
         fcRegCnt: Cell Int,
@@ -3139,18 +3193,26 @@ def emitContainerGroups(fctx: FnEmitCtx, out: StrMap String, groups: List Contai
         },
     }
 
-def regionHandle(regions: List (Type, String), family: Type): Option String = match regions {
+def regionHandle(regions: List (ScopeRegion, String), family: Type): Option (ScopeRegion, String) = match regions {
     Nil -> None,
-    Cons((ty, handle), rest) -> if (typesEqual(ty, family)) Some(handle) else regionHandle(rest, family),
+    Cons((scope, handle), rest) -> if (typesEqual(scope.srFamily, family)) Some((scope, handle))
+        else regionHandle(rest, family),
 }
 
 def scopedRegion(fctx: FnEmitCtx, binding: String): Option ScopeRegion =
     regionScopeNamed(cellGet(fctx.fcRegionScopes), binding)
 
 def enterRegion(fctx: FnEmitCtx, scope: ScopeRegion): String = {
-    let frame = emitEntryAlloca(fctx, "{ ptr, ptr }");
-    emitStore(fctx, "{ ptr, ptr }", "zeroinitializer", frame);
-    cellSet(fctx.fcRegions, Cons((scope.srFamily, frame), cellGet(fctx.fcRegions)));
+    let frame = if (scope.srScanned) {
+        let ptr = emitEntryAlloca(fctx, "{ ptr, ptr, ptr, ptr, i64 }");
+        emitLine(fctx, "call void @gs_region_scanned_enter(ptr " + ptr + ")");
+        ptr
+    } else {
+        let ptr = emitEntryAlloca(fctx, "{ ptr, ptr }");
+        emitStore(fctx, "{ ptr, ptr }", "zeroinitializer", ptr);
+        ptr
+    };
+    cellSet(fctx.fcRegions, Cons((scope, frame), cellGet(fctx.fcRegions)));
     frame
 }
 
@@ -3159,7 +3221,7 @@ def installRegionPlans(mctx: ModEmitCtx, fctx: FnEmitCtx, name: String): Void = 
         Some(scopes) -> cellSet(fctx.fcRegionScopes, scopes), None -> (),
     };
     match strMapGet(mctx.mcEscape.escRegionCallees, name) {
-        Some(callee) -> cellSet(fctx.fcRegions, [(callee.srFamily, "%fvs")]),
+        Some(callee) -> cellSet(fctx.fcRegions, [(callee, "%fvs")]),
         None -> (),
     }
 }
@@ -3170,9 +3232,27 @@ def regionCallEnvironment(mctx: ModEmitCtx, fctx: FnEmitCtx, callee: String): St
         regions -> match strMapGet(mctx.mcEscape.escRegionCallees, callee) {
             None -> "null",
             Some(plan) -> match regionHandle(regions, plan.srFamily) {
-                Some(handle) -> handle, None -> "null",
+                Some((_, handle)) -> handle, None -> "null",
             },
         },
+    }
+
+def regionLayoutForTag(layouts: List RegionVariantLayout, tag: Int): Option RegionVariantLayout = match layouts {
+    Cons(layout, rest) -> if (layout.rvlTag == tag) Some(layout) else regionLayoutForTag(rest, tag),
+    Nil -> None,
+}
+
+def emitRegionAlloc(fctx: FnEmitCtx, plan: ScopeRegion, handle: String, tag: Int): String =
+    match regionLayoutForTag(plan.srLayouts, tag) {
+        Some(layout) if (plan.srScanned) -> {
+            let header = regionNodeHeader(layout.rvlWords, layout.rvlOutbound);
+            emitAssign(fctx, "call ptr @gs_region_scanned_alloc(ptr " + handle + ", i64 " + i64ToStr(header) + ")")
+        },
+        Some(layout) -> emitAssign(fctx, "call ptr @gs_region_alloc(ptr " + handle + ", i64 "
+            + intToStr(layout.rvlWords * 8) + ")"),
+        // A missing entry is an inconsistent compiler plan. Fail closed
+        // instead of publishing a regional edge in a GC object.
+        None -> emitAssign(fctx, "call ptr @gs_region_alloc(ptr " + handle + ", i64 0)"),
     }
 
 def installContainerPlan(mctx: ModEmitCtx, fctx: FnEmitCtx, fnName: String): Void =
@@ -5646,7 +5726,7 @@ def genExprWithOwnedResult(
         TmLet(vd, val, exp) -> {
             let previousRegions = cellGet(fctx.fcRegions);
             let region = match scopedRegion(fctx, vd.vname) {
-                Some(scope) -> Some(enterRegion(fctx, scope)),
+                Some(scope) -> Some((scope, enterRegion(fctx, scope))),
                 None -> None,
             };
             let owned = isOwnedValue(fctx, vd.vname);
@@ -5684,9 +5764,10 @@ def genExprWithOwnedResult(
                 },
             };
             match region {
-                Some(handle) -> {
+                Some((scope, handle)) -> {
                     if (!curBlockHasTerm(fctx)) {
-                        emitLine(fctx, "call void @gs_region_release(ptr " + handle + ")")
+                        let release = if (scope.srScanned) "@gs_region_scanned_release" else "@gs_region_release";
+                        emitLine(fctx, "call void " + release + "(ptr " + handle + ")")
                     } else ();
                     cellSet(fctx.fcRegions, previousRegions)
                 },
@@ -6168,8 +6249,7 @@ def genExprWithOwnedResult(
                             };
                         let adtPtr =
                             match regionHandle(cellGet(fctx.fcRegions), resTy) {
-                                Some(handle) -> emitAssign(fctx, "call ptr @gs_region_alloc(ptr " + handle
-                                    + ", i64 " + intToStr(regionSlotBytes(adtByteSz)) + ")"),
+                                Some((plan, handle)) -> emitRegionAlloc(fctx, plan, handle, tag),
                                 None -> if (useStack) emitEntryAlloca(fctx, adtStorageTy)
                                     else emitGcAllocForFields(mctx, fctx, adtByteSz, fieldTys, 8),
                             };
@@ -6849,6 +6929,9 @@ def emitRuntimeDeclares(out: StringBuf, declaredSyms: StrMap Bool, definedFns: S
         ("gs_scoped_ptr_free", "declare void @gs_scoped_ptr_free(ptr) nounwind"),
         ("gs_region_alloc", "declare noalias nonnull ptr @gs_region_alloc(ptr, i64) nounwind"),
         ("gs_region_release", "declare void @gs_region_release(ptr) nounwind"),
+        ("gs_region_scanned_enter", "declare void @gs_region_scanned_enter(ptr) nounwind"),
+        ("gs_region_scanned_alloc", "declare nonnull ptr @gs_region_scanned_alloc(ptr, i64) nounwind"),
+        ("gs_region_scanned_release", "declare void @gs_region_scanned_release(ptr) nounwind"),
         ("gc_arena_new", "declare ptr @gc_arena_new() nounwind"),
         ("gc_arena_alloc", "declare ptr @gc_arena_alloc(ptr, i64) nounwind"),
         ("gc_arena_destroy", "declare void @gc_arena_destroy(ptr) nounwind"),

@@ -8581,6 +8581,12 @@ assert_eq "region_scope_release" 1 "$(grep -q 'call void @gs_region_release' "$T
 "$GEISHA_BIN" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/scope_region$EXE_EXT" tests/scope_region.gsa
 assert_eq "scope_region_forced_major" "SCOPE_REGION_OK" \
     "$(GEISHA_GC_HEAP_WORDS=4096 "$TMP_DIR/scope_region$EXE_EXT")"
+SCANNED_IR="$(sed -n '/^define .*\$gs\$region\$.*\$scanned"/,/^}/p' "$TMP_DIR/scope_region.ll")"
+assert_eq "scanned_out_region_caller_handle" 1 \
+    "$(printf '%s\n' "$SCANNED_IR" | grep -c 'call ptr @gs_region_scanned_alloc(ptr %fvs, i64 515)')"
+"$GEISHA_BIN" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/scanned_region$EXE_EXT" tests/scanned_region.gsa
+assert_eq "scanned_region_concurrent_collections" "SCANNED_REGION_OK" \
+    "$(GEISHA_GC_HEAP_WORDS=4096 GEISHA_THREADS=4 "$TMP_DIR/scanned_region$EXE_EXT")"
 "$GEISHA_BIN" --target wasm32 -e -o "$TMP_DIR/wasm_region.ll" tests/scope_region.gsa
 if grep -q '@gs_region_' "$TMP_DIR/wasm_region.ll"; then
     echo "FAIL [wasm32_region_fallback]: wasm32 IR contains native region symbols" >&2

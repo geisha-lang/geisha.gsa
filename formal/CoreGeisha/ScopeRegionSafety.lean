@@ -33,7 +33,7 @@ def LiveRegionHandles (state : RegionLive σ) (handles : RegionHandles) : Prop :
 
 structure TypedRegionNode (adts : List AdtDef) (family : Ident) (handle : Nat) (node : RegionNode) : Prop where
   familyEq : node.family = family
-  noScan : closedRegionOperands family handle node.fields
+  confined : closedRegionOperands family handle node.fields
   layout : ∃ fields, regionFields adts family node.tag = some fields ∧
     RegionValuesFit adts [(family, handle)] (fields.map (typeProvenance family)) node.fields
 
@@ -130,72 +130,30 @@ theorem verifiedScopeResult_noClosedAddress {σ : Type} {adts handles family typ
         exact (Nat.lt_irrefl _) (wf _ _ found).1
     · exact ih rest
 
-private theorem field_closed {adts family tag types}
-    (closed : closedRegionFamily adts family = true) (layout : regionFields adts family tag = some types) :
-    ∀ ty ∈ types, ty = .adt family ∨ scalarField ty = true := by
-  unfold closedRegionFamily at closed
-  unfold regionFields at layout
-  split at closed
-  next defn found =>
-    simp only [found, Bind.bind, Option.bind, Pure.pure] at layout
-    cases chosen : defn.variants.find? (·.tag == tag) with
-    | none => simp [chosen] at layout
-    | some variant =>
-      simp [chosen] at layout
-      subst types
-      have members := List.mem_of_find?_eq_some chosen
-      have variants := (show _ ∧ _ by simpa only [Bool.and_eq_true] using closed).2
-      have approved := (List.all_eq_true.mp variants) variant members
-      have fields := (show _ ∧ _ by simpa only [Bool.and_eq_true] using approved).2
-      intro ty member
-      have allowed := (List.all_eq_true.mp fields) ty member
-      cases ty <;> simp [closedField, scalarField] at allowed ⊢ <;> exact allowed
-  · contradiction
-
-private theorem scalar_is_pointer_free {ty : Ty} {operand : RegionOperand}
-    (scalar : scalarField ty = true) (typed : scalarLayout ty operand) :
-    match operand with
-    | .ordinary (.lit (.str _)) => False
-    | .ordinary (.lit _) => True
-    | _ => False := by
-  have value := typed scalar
-  cases operand with
-  | address _ _ | nullary _ _ => exact value
-  | ordinary expr =>
-    obtain ⟨_, _, _, _, v, ht⟩ := value
-    cases v with
-    | lit l => cases ht with | lit hl => cases hl <;> simp_all [scalarField]
-    | syncRef _ _ => cases ht with | syncRef lookup => cases lookup <;> simp_all [scalarField]
-    | loc _ | taskRef _ | lam _ _ _ _ | tuple _ | makeData _ _ _ =>
-      cases ht <;> simp_all [scalarField]
-
 private theorem typedNode {adts family tag handle types fields}
-    (closed : closedRegionFamily adts family = true)
     (layout : regionFields adts family tag = some types)
-    (scalars : RegionPairs scalarLayout types fields)
     (fit : RegionValuesFit adts [(family, handle)] (types.map (typeProvenance family)) fields) :
     TypedRegionNode adts family handle ⟨family, tag, fields⟩ := by
   refine ⟨rfl, ?_, ⟨types, layout, fit⟩⟩
-  have valid := field_closed closed layout
   clear layout
-  induction scalars with
-  | nil => simp [closedRegionOperands]
-  | @cons ty operand tys operands scalar _ ih =>
+  induction types generalizing fields with
+  | nil => cases fit; simp [closedRegionOperands]
+  | cons ty tys ih =>
     cases fit with
     | cons head rest =>
-      have tail := ih rest (fun field member => valid field (List.mem_cons_of_mem _ member))
-      intro field atField
-      rcases List.mem_cons.mp atField with rfl | atTail
-      · rcases valid ty (by simp) with rfl | isScalar
-        · cases field <;> simp_all [typeProvenance, RegionOperandFits, List.lookup]
-        · have literal := scalar_is_pointer_free isScalar scalar
-          cases field with
-          | nullary _ _ | address _ _ => exact literal.elim
-          | ordinary e =>
-            cases e <;> try contradiction
-            rename_i l
-            cases l <;> exact literal
-      · exact tail field atTail
+      intro field member
+      rcases List.mem_cons.mp member with rfl | later
+      · cases provenance : typeProvenance family ty with
+        | ordinary => cases field <;> simp_all [RegionOperandFits]
+        | regional name =>
+          cases ty <;> simp_all [typeProvenance]
+          rename_i adt
+          split at provenance
+          next equal =>
+            cases provenance
+            cases field <;> simp_all [RegionOperandFits]
+          next => contradiction
+      · exact ih rest _ later
 
 private def frameIdentity (frame : RegionFrame) : Ident × Bool := (frame.family, frame.active)
 
@@ -254,7 +212,7 @@ theorem executeRegion_extends {σ : Type} {host : RegionHost σ}
   | loopTrap _ _ first rest | out _ _ _ _ _ first rest
   | argsTrapRest _ _ first rest => exact regionExtends_trans first rest
   | scope _ body => exact regionExtends_scope body
-  | allocate _ _ _ _ _ assigned earlier =>
+  | allocate _ _ _ _ assigned earlier =>
     exact regionExtends_trans earlier (regionExtends_allocate assigned)
   | ordinary _ _ _ earlier => exact regionExtends_trans earlier (regionExtends_ordinary _ _ _ _)
   | nullary _ _ _ earlier | ordinaryConstructor _ _ _ earlier | tag _ _ earlier
@@ -757,21 +715,21 @@ theorem typedRegionExecution_simulates {σ : Type} {host : RegionHost σ} {adts 
       have sameNext : (eraseRetired start).nextHandle = start.nextHandle := rfl
       rw [sameNext, ← erase_enter]
       exact frameRun
-  | allocate checkedArgs handle nonempty layout scalars allocated ih =>
+  | allocate checkedArgs handle nonempty layout allocated ih =>
     cases typed with
     | ordinaryCtor absent _ _ =>
       exact False.elim (absent (lookup_member handle))
-    | regionalCtor _ closed typedLayout args =>
+    | regionalCtor _ _ typedLayout args =>
       obtain ⟨w1, fields, lowerArgs⟩ := ih args usesAdts usesFns usesCallees envFit wf live
       rw [usesAdts] at typedLayout
       have both := Option.some.inj (typedLayout.symm.trans layout)
       cases both
       have narrow := narrowedToFamily handle fields
-      have allowed := typedNode (usesAdts ▸ closed) layout scalars narrow
+      have allowed := typedNode layout narrow
       obtain ⟨frame, stored, label, active⟩ := live_preserved wf live
         (executeRegion_extends checkedArgs) _ _ handle
       obtain ⟨w2, placed, rfl⟩ := allocation_correct w1 stored active label allowed allocated
-      exact ⟨w2, .cons handle .nil, .allocate lowerArgs handle nonempty layout scalars placed⟩
+      exact ⟨w2, .cons handle .nil, .allocate lowerArgs handle nonempty layout placed⟩
   | nullary _ handle layout ih =>
     cases typed with
     | ordinaryCtor absent _ _ => exact False.elim (absent (lookup_member handle))
