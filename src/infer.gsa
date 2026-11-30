@@ -1501,6 +1501,28 @@ pub def matchInstancePatList(xs: List Type, ys: List Type, sub: StrMap Type): Bo
     _ -> false,
 }
 
+data SendConKind { SendConNo, SendConYes, SendConAdt }
+data SendCompKind { SendCompNo, SendCompYes, SendCompElem, SendCompAdt }
+
+def classifySendCon(name: String): SendConKind =
+    if (name == "Ptr" || name == "Cell" || name == "MutArray" || name == "ForeignPtr"
+        || name == "ScopedPtr" || name == "Arena" || name == "$Local" || name == "$Scoped") SendConNo
+    else if (name == "Int" || name == "Int64" || name == "Float" || name == "Float32"
+        || name == "Bool" || name == "Char" || name == "String" || name == "Void"
+        || name == "AtomicInt" || name == "$Shared") SendConYes
+    else SendConAdt
+
+def classifySendComp(baseName: String): SendCompKind =
+    if (baseName == "Cell" || baseName == "MutArray") SendCompNo
+    else if (baseName == "Actor" || baseName == "Simd") SendCompYes
+    else if (baseName == "MVar" || baseName == "Chan" || baseName == "Task" || baseName == "ImmArray") SendCompElem
+    else SendCompAdt
+
+def unrollTyComp(ty: Type, acc: List Type): (Type, List Type) = match ty {
+    TyComp(b, a) -> unrollTyComp(b, Cons(a, acc)),
+    _ -> (ty, acc),
+}
+
 pub def isConcreteTypeSend(adtReg: StrMap AdtInfo, ty: Type): Bool =
     checkTypeSendRec(adtReg, ty, Nil)
 
@@ -1526,36 +1548,27 @@ def checkTypeSendRec(adtReg: StrMap AdtInfo, ty: Type, visiting: List String): B
         };
         cellGet(ok)
     },
-    TyCon(name) ->
-        if (name == "Ptr" || name == "Cell" || name == "MutArray" || name == "ForeignPtr" || name == "ScopedPtr" || name == "Arena" || name == "$Local" || name == "$Scoped") false
-        else if (name == "Int" || name == "Int64" || name == "Float" || name == "Float32" || name == "Bool" || name == "Char" || name == "String" || name == "Void" || name == "AtomicInt" || name == "$Shared") true
-        else match strMapGet(adtReg, name) {
+    TyCon(name) -> match classifySendCon(name) {
+        SendConNo -> false,
+        SendConYes -> true,
+        SendConAdt -> match strMapGet(adtReg, name) {
             Some(ainfo) ->
                 if (listContainsStr(visiting, name)) true
                 else checkAdtVariantsSend(adtReg, ainfo, Nil, Cons(name, visiting)),
             None -> true,
         },
+    },
     TyComp(_, _) -> {
-        let args = cellNew(Nil);
-        let curr = cellNew(ty);
-        let looping = cellNew(true);
-        while (cellGet(looping)) {
-            match cellGet(curr) {
-                TyComp(b, a) -> { cellSet(args, Cons(a, cellGet(args))); cellSet(curr, b) },
-                _ -> cellSet(looping, false),
-            }
-        };
-        let targs = cellGet(args);
-        match cellGet(curr) {
-            TyCon(baseName) ->
-                if (baseName == "Cell" || baseName == "MutArray") false
-                else if (baseName == "Actor" || baseName == "Simd") true
-                else if (baseName == "MVar" || baseName == "Chan" || baseName == "Task" || baseName == "ImmArray") {
-                    match targs {
-                        Cons(elem, Nil) -> checkTypeSendRec(adtReg, elem, visiting),
-                        _ -> false,
-                    }
-                } else match strMapGet(adtReg, baseName) {
+        let (headTy, targs) = unrollTyComp(ty, Nil);
+        match headTy {
+            TyCon(baseName) -> match classifySendComp(baseName) {
+                SendCompNo -> false,
+                SendCompYes -> true,
+                SendCompElem -> match targs {
+                    Cons(elem, Nil) -> checkTypeSendRec(adtReg, elem, visiting),
+                    _ -> false,
+                },
+                SendCompAdt -> match strMapGet(adtReg, baseName) {
                     Some(ainfo) -> {
                         let key = mangleType(ty);
                         if (listContainsStr(visiting, key)) true
@@ -1563,6 +1576,7 @@ def checkTypeSendRec(adtReg: StrMap AdtInfo, ty: Type, visiting: List String): B
                     },
                     None -> false,
                 },
+            },
             _ -> false,
         }
     },
@@ -1994,44 +2008,37 @@ def evalSendStatus(ctx: InferCtx, rawTy: Type, assumeSharedVarOpt: Option String
             }
         },
         TyTuple(es) -> evalSendStatusList(ctx, es, assumeSharedVarOpt, visiting),
-        TyCon(name) ->
-            if (name == "Ptr" || name == "Cell" || name == "MutArray" || name == "ForeignPtr" || name == "ScopedPtr" || name == "Arena" || name == "$Local" || name == "$Scoped") SendNo
-            else if (name == "Int" || name == "Int64" || name == "Float" || name == "Float32" || name == "Bool" || name == "Char" || name == "String" || name == "Void" || name == "AtomicInt" || name == "$Shared") SendYes
-            else if (listContainsStr(visiting, name)) SendYes
-            else match strMapGet(ctx.adtReg, name) {
-                Some(ainfo) -> {
-                    let emptySub: StrMap Type = strMapNew();
-                    evalSendStatusVariants(ctx, ainfo.variants, emptySub, assumeSharedVarOpt, Cons(name, visiting))
+        TyCon(name) -> match classifySendCon(name) {
+            SendConNo -> SendNo,
+            SendConYes -> SendYes,
+            SendConAdt ->
+                if (listContainsStr(visiting, name)) SendYes
+                else match strMapGet(ctx.adtReg, name) {
+                    Some(ainfo) -> {
+                        let emptySub: StrMap Type = strMapNew();
+                        evalSendStatusVariants(ctx, ainfo.variants, emptySub, assumeSharedVarOpt, Cons(name, visiting))
+                    },
+                    None -> SendYes,
                 },
-                None -> SendYes,
-            },
+        },
         TyComp(_, _) -> {
             let key = mangleType(ty);
             if (listContainsStr(visiting, key)) SendYes
             else {
-                let args = cellNew(Nil);
-                let curr = cellNew(ty);
-                let looping = cellNew(true);
-                while (cellGet(looping)) {
-                    match cellGet(curr) {
-                        TyComp(b, a) -> { cellSet(args, Cons(a, cellGet(args))); cellSet(curr, b) },
-                        _ -> cellSet(looping, false),
-                    }
-                };
-                let targs = cellGet(args);
-                match cellGet(curr) {
-                    TyCon(baseName) ->
-                        if (baseName == "Cell" || baseName == "MutArray") SendNo
-                        else if (baseName == "Actor" || baseName == "Simd") SendYes
-                        else if (baseName == "MVar" || baseName == "Chan" || baseName == "Task" || baseName == "ImmArray") {
-                            evalSendStatusList(ctx, targs, assumeSharedVarOpt, Cons(key, visiting))
-                        } else match strMapGet(ctx.adtReg, baseName) {
+                let (headTy, targs) = unrollTyComp(ty, Nil);
+                match headTy {
+                    TyCon(baseName) -> match classifySendComp(baseName) {
+                        SendCompNo -> SendNo,
+                        SendCompYes -> SendYes,
+                        SendCompElem -> evalSendStatusList(ctx, targs, assumeSharedVarOpt, Cons(key, visiting)),
+                        SendCompAdt -> match strMapGet(ctx.adtReg, baseName) {
                             Some(ainfo) -> {
                                 let sub = buildPairMap(ainfo.typeParams, targs);
                                 evalSendStatusVariants(ctx, ainfo.variants, sub, assumeSharedVarOpt, Cons(key, visiting))
                             },
                             None -> SendNo,
                         },
+                    },
                     _ -> SendUnknown,
                 }
             }
@@ -2121,48 +2128,37 @@ def dischargeSendConstraint(
                 Ok(())
             },
             TyTuple(es) -> dischargeSendList(ctx, es, sp, given, residual, visiting, depth + 1),
-            TyCon(name) ->
-                if (name == "Ptr" || name == "Cell" || name == "MutArray" || name == "ForeignPtr" || name == "ScopedPtr" || name == "Arena" || name == "$Local" || name == "$Scoped") {
-                    Err(typeErr(sp, "No instance of 'Send' for non-thread-safe type '" + name + "'"))
-                } else if (name == "Int" || name == "Int64" || name == "Float" || name == "Float32" || name == "Bool" || name == "Char" || name == "String" || name == "Void" || name == "AtomicInt" || name == "$Shared") {
-                    Ok(())
-                } else if (listContainsStr(visiting, name)) {
-                    Ok(())
-                } else match strMapGet(ctx.adtReg, name) {
-                    Some(ainfo) -> {
-                        let emptySub: StrMap Type = strMapNew();
-                        dischargeAdtFieldsSend(ctx, ainfo.variants, emptySub, sp, given, residual, Cons(name, visiting), depth + 1)
+            TyCon(name) -> match classifySendCon(name) {
+                SendConNo -> Err(typeErr(sp, "No instance of 'Send' for non-thread-safe type '" + name + "'")),
+                SendConYes -> Ok(()),
+                SendConAdt ->
+                    if (listContainsStr(visiting, name)) Ok(())
+                    else match strMapGet(ctx.adtReg, name) {
+                        Some(ainfo) -> {
+                            let emptySub: StrMap Type = strMapNew();
+                            dischargeAdtFieldsSend(ctx, ainfo.variants, emptySub, sp, given, residual, Cons(name, visiting), depth + 1)
+                        },
+                        None -> Ok(()),
                     },
-                    None -> Ok(()),
-                },
+            },
             TyComp(_, _) -> {
                 let key = mangleType(ty);
                 if (listContainsStr(visiting, key)) Ok(())
                 else {
-                    let args = cellNew(Nil);
-                    let curr = cellNew(ty);
-                    let looping = cellNew(true);
-                    while (cellGet(looping)) {
-                        match cellGet(curr) {
-                            TyComp(b, a) -> { cellSet(args, Cons(a, cellGet(args))); cellSet(curr, b) },
-                            _ -> cellSet(looping, false),
-                        }
-                    };
-                    let targs = cellGet(args);
-                    match cellGet(curr) {
-                        TyCon(baseName) ->
-                            if (baseName == "Cell" || baseName == "MutArray") {
-                                Err(typeErr(sp, "No instance of 'Send' for mutable container '" + typeToString(ty) + "'"))
-                            } else if (baseName == "Actor" || baseName == "Simd") Ok(())
-                            else if (baseName == "MVar" || baseName == "Chan" || baseName == "Task" || baseName == "ImmArray") {
-                                dischargeSendList(ctx, targs, sp, given, residual, Cons(key, visiting), depth + 1)
-                            } else match strMapGet(ctx.adtReg, baseName) {
+                    let (headTy, targs) = unrollTyComp(ty, Nil);
+                    match headTy {
+                        TyCon(baseName) -> match classifySendComp(baseName) {
+                            SendCompNo -> Err(typeErr(sp, "No instance of 'Send' for mutable container '" + typeToString(ty) + "'")),
+                            SendCompYes -> Ok(()),
+                            SendCompElem -> dischargeSendList(ctx, targs, sp, given, residual, Cons(key, visiting), depth + 1),
+                            SendCompAdt -> match strMapGet(ctx.adtReg, baseName) {
                                 Some(ainfo) -> {
                                     let sub = buildPairMap(ainfo.typeParams, targs);
                                     dischargeAdtFieldsSend(ctx, ainfo.variants, sub, sp, given, residual, Cons(key, visiting), depth + 1)
                                 },
                                 None -> Err(typeErr(sp, "No instance of 'Send' for '" + typeToString(ty) + "'")),
                             },
+                        },
                         TyVar(_) -> {
                             if (!hasGivenConstraint(ctx, given, "Send", [ty])) {
                                 pushResidualWanted(residual, "Send", [ty], sp)
@@ -2773,6 +2769,36 @@ def generalizeType(
     Ok((scm, cellGet(outerWanted)))
 }
 
+data BinGroup {
+    BgBoolLogic,
+    BgCmp(String),
+    BgShift(String),
+    BgArith(String),
+    BgBitRem(String),
+}
+
+def classifyBinOp(op: BinOp): BinGroup = match op {
+    OpAnd -> BgBoolLogic,
+    OpOr -> BgBoolLogic,
+    OpEq -> BgCmp("Eq"),
+    OpNe -> BgCmp("Eq"),
+    OpLt -> BgCmp("Ord"),
+    OpLe -> BgCmp("Ord"),
+    OpGt -> BgCmp("Ord"),
+    OpGe -> BgCmp("Ord"),
+    OpShl -> BgShift("Shl"),
+    OpShr -> BgShift("Shr"),
+    OpUshr -> BgShift("Ushr"),
+    OpAdd -> BgArith("Add"),
+    OpSub -> BgArith("Sub"),
+    OpMul -> BgArith("Mul"),
+    OpDiv -> BgArith("Div"),
+    OpRem -> BgBitRem("Rem"),
+    OpBitAnd -> BgBitRem("BitAnd"),
+    OpBitOr -> BgBitRem("BitOr"),
+    OpBitXor -> BgBitRem("BitXor"),
+}
+
 def inferForm(ctx: InferCtx, env: TypeEnv, f: Form): Result Form String = {
     let sp = f.pos;
     match f.node {
@@ -3029,128 +3055,37 @@ def inferForm(ctx: InferCtx, env: TypeEnv, f: Form): Result Form String = {
             let ir = inferForm(ctx, env, right)?;
             let tl = schemeBody(il.ty);
             let tr = schemeBody(ir.ty);
-            let resTy = match op {
-                OpAnd -> {
+            let resTy = match classifyBinOp(op) {
+                BgBoolLogic -> {
                     unifyTypes(ctx.subst, tl, TyCon("Bool"), il.pos)?;
                     unifyTypes(ctx.subst, tr, TyCon("Bool"), ir.pos)?;
                     TyCon("Bool")
                 },
-                OpOr -> {
-                    unifyTypes(ctx.subst, tl, TyCon("Bool"), il.pos)?;
-                    unifyTypes(ctx.subst, tr, TyCon("Bool"), ir.pos)?;
-                    TyCon("Bool")
-                },
-                OpEq -> {
+                BgCmp(cname) -> {
                     let a = freshVar(ctx);
-                    cellSet(ctx.wanted, listAppend(cellGet(ctx.wanted), [MkWanted { wcConcept: "Eq", wcArgs: [a], wcSpan: sp }]));
+                    cellSet(ctx.wanted, listAppend(cellGet(ctx.wanted), [MkWanted { wcConcept: cname, wcArgs: [a], wcSpan: sp }]));
                     unifyTypes(ctx.subst, tl, a, il.pos)?;
                     unifyTypes(ctx.subst, tr, a, ir.pos)?;
                     TyCon("Bool")
                 },
-                OpNe -> {
+                BgShift(cname) -> {
                     let a = freshVar(ctx);
-                    cellSet(ctx.wanted, listAppend(cellGet(ctx.wanted), [MkWanted { wcConcept: "Eq", wcArgs: [a], wcSpan: sp }]));
-                    unifyTypes(ctx.subst, tl, a, il.pos)?;
-                    unifyTypes(ctx.subst, tr, a, ir.pos)?;
-                    TyCon("Bool")
-                },
-                OpLt -> {
-                    let a = freshVar(ctx);
-                    cellSet(ctx.wanted, listAppend(cellGet(ctx.wanted), [MkWanted { wcConcept: "Ord", wcArgs: [a], wcSpan: sp }]));
-                    unifyTypes(ctx.subst, tl, a, il.pos)?;
-                    unifyTypes(ctx.subst, tr, a, ir.pos)?;
-                    TyCon("Bool")
-                },
-                OpLe -> {
-                    let a = freshVar(ctx);
-                    cellSet(ctx.wanted, listAppend(cellGet(ctx.wanted), [MkWanted { wcConcept: "Ord", wcArgs: [a], wcSpan: sp }]));
-                    unifyTypes(ctx.subst, tl, a, il.pos)?;
-                    unifyTypes(ctx.subst, tr, a, ir.pos)?;
-                    TyCon("Bool")
-                },
-                OpGt -> {
-                    let a = freshVar(ctx);
-                    cellSet(ctx.wanted, listAppend(cellGet(ctx.wanted), [MkWanted { wcConcept: "Ord", wcArgs: [a], wcSpan: sp }]));
-                    unifyTypes(ctx.subst, tl, a, il.pos)?;
-                    unifyTypes(ctx.subst, tr, a, ir.pos)?;
-                    TyCon("Bool")
-                },
-                OpGe -> {
-                    let a = freshVar(ctx);
-                    cellSet(ctx.wanted, listAppend(cellGet(ctx.wanted), [MkWanted { wcConcept: "Ord", wcArgs: [a], wcSpan: sp }]));
-                    unifyTypes(ctx.subst, tl, a, il.pos)?;
-                    unifyTypes(ctx.subst, tr, a, ir.pos)?;
-                    TyCon("Bool")
-                },
-                OpShl -> {
-                    let a = freshVar(ctx);
-                    cellSet(ctx.wanted, listAppend(cellGet(ctx.wanted), [MkWanted { wcConcept: "Shl", wcArgs: [a], wcSpan: sp }]));
+                    cellSet(ctx.wanted, listAppend(cellGet(ctx.wanted), [MkWanted { wcConcept: cname, wcArgs: [a], wcSpan: sp }]));
                     unifyTypes(ctx.subst, tl, a, il.pos)?;
                     unifyTypes(ctx.subst, tr, TyCon("Int"), ir.pos)?;
                     zonkType(ctx.subst, a)
                 },
-                OpShr -> {
-                    let a = freshVar(ctx);
-                    cellSet(ctx.wanted, listAppend(cellGet(ctx.wanted), [MkWanted { wcConcept: "Shr", wcArgs: [a], wcSpan: sp }]));
-                    unifyTypes(ctx.subst, tl, a, il.pos)?;
-                    unifyTypes(ctx.subst, tr, TyCon("Int"), ir.pos)?;
-                    zonkType(ctx.subst, a)
-                },
-                OpUshr -> {
-                    let a = freshVar(ctx);
-                    cellSet(ctx.wanted, listAppend(cellGet(ctx.wanted), [MkWanted { wcConcept: "Ushr", wcArgs: [a], wcSpan: sp }]));
-                    unifyTypes(ctx.subst, tl, a, il.pos)?;
-                    unifyTypes(ctx.subst, tr, TyCon("Int"), ir.pos)?;
-                    zonkType(ctx.subst, a)
-                },
-                OpAdd -> {
+                BgArith(cname) -> {
                     let a = freshVar(ctx);
                     let b = freshVar(ctx);
                     let c = freshVar(ctx);
-                    cellSet(ctx.wanted, listAppend(cellGet(ctx.wanted), [MkWanted { wcConcept: "Add", wcArgs: [a, b, c], wcSpan: sp }]));
+                    cellSet(ctx.wanted, listAppend(cellGet(ctx.wanted), [MkWanted { wcConcept: cname, wcArgs: [a, b, c], wcSpan: sp }]));
                     unifyTypes(ctx.subst, tl, a, il.pos)?;
                     unifyTypes(ctx.subst, tr, b, ir.pos)?;
-                    let _ = applyFunDeps(ctx, "Add", [a, b, c], Nil, sp)?;
+                    let _ = applyFunDeps(ctx, cname, [a, b, c], Nil, sp)?;
                     zonkType(ctx.subst, c)
                 },
-                OpSub -> {
-                    let a = freshVar(ctx);
-                    let b = freshVar(ctx);
-                    let c = freshVar(ctx);
-                    cellSet(ctx.wanted, listAppend(cellGet(ctx.wanted), [MkWanted { wcConcept: "Sub", wcArgs: [a, b, c], wcSpan: sp }]));
-                    unifyTypes(ctx.subst, tl, a, il.pos)?;
-                    unifyTypes(ctx.subst, tr, b, ir.pos)?;
-                    let _ = applyFunDeps(ctx, "Sub", [a, b, c], Nil, sp)?;
-                    zonkType(ctx.subst, c)
-                },
-                OpMul -> {
-                    let a = freshVar(ctx);
-                    let b = freshVar(ctx);
-                    let c = freshVar(ctx);
-                    cellSet(ctx.wanted, listAppend(cellGet(ctx.wanted), [MkWanted { wcConcept: "Mul", wcArgs: [a, b, c], wcSpan: sp }]));
-                    unifyTypes(ctx.subst, tl, a, il.pos)?;
-                    unifyTypes(ctx.subst, tr, b, ir.pos)?;
-                    let _ = applyFunDeps(ctx, "Mul", [a, b, c], Nil, sp)?;
-                    zonkType(ctx.subst, c)
-                },
-                OpDiv -> {
-                    let a = freshVar(ctx);
-                    let b = freshVar(ctx);
-                    let c = freshVar(ctx);
-                    cellSet(ctx.wanted, listAppend(cellGet(ctx.wanted), [MkWanted { wcConcept: "Div", wcArgs: [a, b, c], wcSpan: sp }]));
-                    unifyTypes(ctx.subst, tl, a, il.pos)?;
-                    unifyTypes(ctx.subst, tr, b, ir.pos)?;
-                    let _ = applyFunDeps(ctx, "Div", [a, b, c], Nil, sp)?;
-                    zonkType(ctx.subst, c)
-                },
-                _ -> {
-                    let cname = match op {
-                        OpRem -> "Rem",
-                        OpBitAnd -> "BitAnd",
-                        OpBitOr -> "BitOr",
-                        OpBitXor -> "BitXor",
-                        _ -> "Rem",
-                    };
+                BgBitRem(cname) -> {
                     let a = freshVar(ctx);
                     cellSet(ctx.wanted, listAppend(cellGet(ctx.wanted), [MkWanted { wcConcept: cname, wcArgs: [a], wcSpan: sp }]));
                     unifyTypes(ctx.subst, tl, a, il.pos)?;
