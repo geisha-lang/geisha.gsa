@@ -3470,51 +3470,62 @@ def inferForm(ctx: InferCtx, env: TypeEnv, f: Form): Result Form String = {
                             _ -> { cellSet(cp1, Nil); cellSet(ca1, Nil) },
                         }
                     };
-                    // Pass 2: resolve deferred args whose parameter already unwraps to ScopedPtr
-                    // (including phantom tag unification, e.g. `Ref a` with `Id (Ref Int)` fixing `a = Ref Int`).
-                    let cp2 = cellNew(fnParamTys);
-                    let ca2 = cellNew(cellGet(argTys));
-                    let cf2 = cellNew(cellGet(iargs));
-                    let i2 = cellNew(0);
-                    while (match (cellGet(cp2), cellGet(ca2)) { (Cons(_, _), Cons(_, _)) -> true, _ -> false }) {
-                        match (cellGet(cp2), cellGet(ca2), cellGet(cf2)) {
-                            (Cons(pt, rp), Cons(at, ra), Cons(af, rf)) -> {
-                                let idx = cellGet(i2);
-                                if (!arrayGet(resolvedFlags, idx)) {
-                                    let zpt = zonkType(ctx.subst, pt);
-                                    let zat = zonkType(ctx.subst, at);
-                                    let isScopedParam = match unwrapTransparentNewtype(ctx.adtReg, zpt) {
-                                        TyCon("ScopedPtr") -> true,
-                                        _ -> false,
-                                    };
-                                    if (isScopedParam) {
-                                        let expPhantoms = collectPhantomTypeArgsRec(ctx.adtReg, ctx.subst, zpt, Nil);
-                                        let actPhantoms = collectPhantomTypeArgsRec(ctx.adtReg, ctx.subst, zat, Nil);
-                                        let bothTagged = match (expPhantoms, actPhantoms) {
-                                            (Cons(_, _), Cons(_, _)) -> true,
-                                            _ -> false,
-                                        };
-                                        if (bothTagged && listLen(expPhantoms) != listLen(actPhantoms)) {
-                                            unifyTypes(ctx.subst, pt, at, af.pos)?
-                                        } else {
-                                            if (bothTagged) {
-                                                unifyTypePairs(ctx.subst, expPhantoms, actPhantoms, af.pos)?
-                                            } else ();
-                                            cellSet(hasAutoBorrow, true);
-                                            arraySet(borrowFlagsArr, idx, true)
-                                        };
-                                        arraySet(resolvedFlags, idx, true)
-                                    } else ()
-                                } else ();
-                                cellSet(i2, idx + 1);
-                                cellSet(cp2, rp);
-                                cellSet(ca2, ra);
-                                cellSet(cf2, rf)
-                            },
-                            _ -> { cellSet(cp2, Nil); cellSet(ca2, Nil) },
+                    // Pass 2 (fixed-point): repeatedly resolve any deferred arg whose parameter now unwraps
+                    // to ScopedPtr (auto-borrow + phantom tag unification) or to a concrete non-ScopedPtr
+                    // non-TyVar type (regular unification), until no further progress can be made.
+                    // This handles arbitrary-length polymorphic dependency chains in any argument order.
+                    let madeProgress = cellNew(true);
+                    while (cellGet(madeProgress)) {
+                        cellSet(madeProgress, false);
+                        let cp2 = cellNew(fnParamTys);
+                        let ca2 = cellNew(cellGet(argTys));
+                        let cf2 = cellNew(cellGet(iargs));
+                        let i2 = cellNew(0);
+                        while (match (cellGet(cp2), cellGet(ca2)) { (Cons(_, _), Cons(_, _)) -> true, _ -> false }) {
+                            match (cellGet(cp2), cellGet(ca2), cellGet(cf2)) {
+                                (Cons(pt, rp), Cons(at, ra), Cons(af, rf)) -> {
+                                    let idx = cellGet(i2);
+                                    if (!arrayGet(resolvedFlags, idx)) {
+                                        let zpt = zonkType(ctx.subst, pt);
+                                        let zat = zonkType(ctx.subst, at);
+                                        match unwrapTransparentNewtype(ctx.adtReg, zpt) {
+                                            TyCon("ScopedPtr") -> {
+                                                let expPhantoms = collectPhantomTypeArgsRec(ctx.adtReg, ctx.subst, zpt, Nil);
+                                                let actPhantoms = collectPhantomTypeArgsRec(ctx.adtReg, ctx.subst, zat, Nil);
+                                                let bothTagged = match (expPhantoms, actPhantoms) {
+                                                    (Cons(_, _), Cons(_, _)) -> true,
+                                                    _ -> false,
+                                                };
+                                                if (bothTagged && listLen(expPhantoms) != listLen(actPhantoms)) {
+                                                    unifyTypes(ctx.subst, pt, at, af.pos)?
+                                                } else {
+                                                    if (bothTagged) {
+                                                        unifyTypePairs(ctx.subst, expPhantoms, actPhantoms, af.pos)?
+                                                    } else ();
+                                                    cellSet(hasAutoBorrow, true);
+                                                    arraySet(borrowFlagsArr, idx, true)
+                                                };
+                                                arraySet(resolvedFlags, idx, true);
+                                                cellSet(madeProgress, true)
+                                            },
+                                            TyVar(_) -> (),
+                                            _ -> {
+                                                unifyTypes(ctx.subst, pt, at, af.pos)?;
+                                                arraySet(resolvedFlags, idx, true);
+                                                cellSet(madeProgress, true)
+                                            },
+                                        }
+                                    } else ();
+                                    cellSet(i2, idx + 1);
+                                    cellSet(cp2, rp);
+                                    cellSet(ca2, ra);
+                                    cellSet(cf2, rf)
+                                },
+                                _ -> { cellSet(cp2, Nil); cellSet(ca2, Nil) },
+                            }
                         }
                     };
-                    // Pass 3: resolve remaining deferred args (previously TyVar params, which may now have resolved to ScopedPtr).
+                    // Pass 3: resolve any remaining unresolved TyVar args via regular unification.
                     let cp3 = cellNew(fnParamTys);
                     let ca3 = cellNew(cellGet(argTys));
                     let cf3 = cellNew(cellGet(iargs));
@@ -3524,31 +3535,7 @@ def inferForm(ctx: InferCtx, env: TypeEnv, f: Form): Result Form String = {
                             (Cons(pt, rp), Cons(at, ra), Cons(af, rf)) -> {
                                 let idx = cellGet(i3);
                                 if (!arrayGet(resolvedFlags, idx)) {
-                                    let zpt = zonkType(ctx.subst, pt);
-                                    let zat = zonkType(ctx.subst, at);
-                                    let isScopedParam = match unwrapTransparentNewtype(ctx.adtReg, zpt) {
-                                        TyCon("ScopedPtr") -> true,
-                                        _ -> false,
-                                    };
-                                    if (isScopedParam) {
-                                        let expPhantoms = collectPhantomTypeArgsRec(ctx.adtReg, ctx.subst, zpt, Nil);
-                                        let actPhantoms = collectPhantomTypeArgsRec(ctx.adtReg, ctx.subst, zat, Nil);
-                                        let bothTagged = match (expPhantoms, actPhantoms) {
-                                            (Cons(_, _), Cons(_, _)) -> true,
-                                            _ -> false,
-                                        };
-                                        if (bothTagged && listLen(expPhantoms) != listLen(actPhantoms)) {
-                                            unifyTypes(ctx.subst, pt, at, af.pos)?
-                                        } else {
-                                            if (bothTagged) {
-                                                unifyTypePairs(ctx.subst, expPhantoms, actPhantoms, af.pos)?
-                                            } else ();
-                                            cellSet(hasAutoBorrow, true);
-                                            arraySet(borrowFlagsArr, idx, true)
-                                        }
-                                    } else {
-                                        unifyTypes(ctx.subst, pt, at, af.pos)?
-                                    };
+                                    unifyTypes(ctx.subst, pt, at, af.pos)?;
                                     arraySet(resolvedFlags, idx, true)
                                 } else ();
                                 cellSet(i3, idx + 1);
