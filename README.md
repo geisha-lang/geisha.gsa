@@ -16,7 +16,7 @@
 
 ---
 
-**Geisha** (`.gsa`) is a self-hosting, statically typed functional-systems language with Hindley-Milner inference, scoped zero-copy memory, compile-time race freedom, and a **Lean 4**–verified core—compiling via **LLVM 20** to `native`, `wasm32`, `ios`, and `ios-sim`, as well as zero-dependency ES Module JavaScript + TypeScript `.d.ts` (`--target js`), with a built-in Git/MVS package manager.
+**Geisha** (`.gsa`) is a self-hosting, statically typed functional-systems language with Hindley-Milner inference, SMT contract verification (`geisha verify`), scoped zero-copy memory, compile-time race freedom, and a **Lean 4**–verified core—compiling via **LLVM 20** to `native`, `wasm32`, `ios`, `ios-sim`, `macos-app`, `ios-app`, and `ios-sim-app`, as well as native WebAssembly GC (`--target wasm-gc`) and zero-dependency ES Module JavaScript + TypeScript `.d.ts` (`--target js`), with a built-in Git/MVS package manager.
 
 <sub>Named after the Gesha coffee varietal—prized not for dark-roast weight, but for transparency and a clean finish, with nothing muddy between origin and cup.</sub>
 
@@ -86,17 +86,23 @@ geisha run hello.gsa
 
 | Module | Responsibility |
 | --- | --- |
-| `src/ast.gsa` | Core AST, Hindley-Milner `Type`/`Scheme`, patterns, module items, and 13-level operator precedence |
+| `src/ast.gsa` | Core AST, Hindley-Milner `Type`/`Scheme`, patterns, module items, and 15-level operator precedence |
 | `src/lexer.gsa` | Linear-time tokenizer with `hadNewline` tracking, shebang skipping, block comments, escapes, and symbolic ops |
-| `src/parser.gsa` | Recursive-descent + Pratt parser, `(op)` sections, destructuring `let`, script mode, and `?` desugaring |
+| `src/parser.gsa` | `parsec`-based parser, `(op)` sections, destructuring `let`, script mode, and `?` desugaring |
 | `src/diag.gsa` | Compact 1D span diagnostics (`file:line:col: error[kind]: ...` + `near:` + `hint:`) |
-| `src/loader.gsa` | Path-as-module `use`/`open` loader, sibling umbrella modules, hermetic package scoping, and Orphan Rule checking |
+| `src/loader.gsa` | Path-as-module `use` loader, sibling umbrella modules, hermetic package scoping, and Orphan Rule checking |
 | `src/infer.gsa` | HM type inference, open Concepts/Instances, `Generic` deriving, `$Scoped` & `Send` checking, and Maranget exhaustiveness |
+| `src/verify.gsa` | Z3-backed SMT static contract & safety verifier (`requires`/`ensures`/`invariant`/`decreases`/`assert`, `--verified-opt`) |
+| `src/builtins.gsa` | Shared compiler builtin & intrinsic registry |
 | `src/core.gsa` | K-conversion, lambda lifting, closure conversion, worklist monomorphization, static Concept dispatch, and 2-phase escape analysis |
 | `src/codegen.gsa` | LP64 / Wasm32 ABI layout calculator, 40-bit pointer masks, and LLVM 20 opaque-pointer IR (`.ll`) emitter |
+| `src/codegen_wasmgc.gsa` | Core IR to native WebAssembly GC (`.wasm`) + companion `.mjs` / `.d.ts` emitter |
 | `src/codegen_js.gsa` | Core IR to zero-dependency ES Module JavaScript (`.mjs`) and TypeScript `.d.ts` emitter |
-| `src/pkg.gsa` | Zero-server Git/MVS package manager (`geisha.toml`, `geisha.local.toml`, `geisha.lock`), `~/.geisha/cache`, and native/wasm32/js/iOS builder |
+| `src/pkg.gsa` | Zero-server Git/MVS package manager (`geisha.toml`, `geisha.local.toml`, `geisha.lock`), `~/.geisha/cache`, and multi-target builder |
 | `src/doc.gsa` | Built-in `geisha doc` signature & `///` doc-comment extractor |
+| `src/fmt.gsa` | Built-in `geisha fmt` source formatter |
+| `src/doctest.gsa` | Built-in `geisha test --doc` fenced doctest runner |
+| `src/lsp.gsa` | Built-in `geisha lsp` JSON-RPC 2.0 Language Server |
 | `src/bench.gsa` | Built-in `geisha bench` microbenchmark discovery, harness synthesis, and text/`--json` runner |
 | `src/lsp.gsa` | Built-in `geisha lsp` JSON-RPC 2.0 Language Server over stdio (diagnostics, hover, definition, document symbols, completion) |
 | `src/geisha.gsa` | Unified CLI driver (`init`, `add`, `remove`, `fetch`, `update`, `build`, `check`, `run`, `eval`, `test`, `bench`, `doc`, `fmt`, `guide`, `lsp`) |

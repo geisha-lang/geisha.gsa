@@ -2662,6 +2662,48 @@ if ! echo "$T34B_ULET" | grep -q "warning\[unused-result\]"; then
     exit 1
 fi
 
+# Deprecation & style lint warnings + MutArray unification hint:
+cat > "$TMP_DIR/t34b_deprecations.gsa" << 'EOF'
+open std.option
+use std.map.{StrMap, strMapNew, IntMap, intMapNew}
+
+data LegacyBox { MkLegacyBox(Int) }
+
+def inc(x: Int): Int
+    ensures |r| r == x + 1
+= x + 1
+
+def c_cb(x: Int): Int = x
+
+def main(): Void = {
+    let h = gcHandleNew(42);
+    let _ = gcHandleGet(h);
+    gcHandleFree(h);
+    let _ = cFnPtr(c_cb);
+    let sm: StrMap Int = strMapNew();
+    let im: IntMap Int = intMapNew();
+    let _ = (sm, im, MkLegacyBox(inc(1)));
+    ()
+}
+EOF
+T34B_DEP=$("$GEISHA_BIN" check "$TMP_DIR/t34b_deprecations.gsa" 2>&1)
+for pat in "'open std.option' is deprecated" "ensures |r|" "'gcHandleNew' is deprecated" "'gcHandleGet' is deprecated" "'gcHandleFree' is deprecated" "'cFnPtr' is deprecated" "'StrMap v' is deprecated" "'strMapNew' is deprecated" "'IntMap v' is deprecated" "'intMapNew' is deprecated" "warning\[style\]: ADT constructor 'MkLegacyBox'"; do
+    if ! echo "$T34B_DEP" | grep -q "$pat"; then
+        echo "FAIL [deprecations_lint]: expected '$pat', got: $T34B_DEP" >&2
+        exit 1
+    fi
+done
+
+cat > "$TMP_DIR/t34b_array_hint.gsa" << 'EOF'
+def f(a: Array Int): Int = arrayLen(a)
+def main(): Void = ()
+EOF
+T34B_ARRH=$("$GEISHA_BIN" check "$TMP_DIR/t34b_array_hint.gsa" 2>&1 || true)
+if "$GEISHA_BIN" check "$TMP_DIR/t34b_array_hint.gsa" >/dev/null 2>&1 || ! echo "$T34B_ARRH" | grep -q "MutArray"; then
+    echo "FAIL [array_mutarray_hint]: expected MutArray hint, got: $T34B_ARRH" >&2
+    exit 1
+fi
+
 # Astra Round 1 regression checks:
 # 1. Nested GCHandle, gcPin(()), gcPin(ptrNull()), atomic gcTryDeref, nested CFnPtr extern ptr,
 #    boxed >64B transparent newtype export, generic Wrap Float CStruct HFA, & ObjC String='*' encoding
