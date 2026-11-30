@@ -3470,80 +3470,109 @@ def inferForm(ctx: InferCtx, env: TypeEnv, f: Form): Result Form String = {
                             _ -> { cellSet(cp1, Nil); cellSet(ca1, Nil) },
                         }
                     };
-                    // Pass 2 (fixed-point): repeatedly resolve any deferred arg whose parameter now unwraps
-                    // to ScopedPtr (auto-borrow + phantom tag unification) or to a concrete non-ScopedPtr
-                    // non-TyVar type (regular unification), until no further progress can be made.
-                    // This handles arbitrary-length polymorphic dependency chains in any argument order.
-                    let madeProgress = cellNew(true);
-                    while (cellGet(madeProgress)) {
-                        cellSet(madeProgress, false);
-                        let cp2 = cellNew(fnParamTys);
-                        let ca2 = cellNew(cellGet(argTys));
-                        let cf2 = cellNew(cellGet(iargs));
-                        let i2 = cellNew(0);
-                        while (match (cellGet(cp2), cellGet(ca2)) { (Cons(_, _), Cons(_, _)) -> true, _ -> false }) {
-                            match (cellGet(cp2), cellGet(ca2), cellGet(cf2)) {
+                    // Pass 2+3 (outer fixed-point):
+                    // 1) Repeatedly resolve any deferred arg whose parameter now unwraps to ScopedPtr
+                    //    (auto-borrow + phantom tag unification) or a concrete non-ScopedPtr non-TyVar type.
+                    // 2) If unresolved args remain, resolve ONE arg by regular unification (preferring an arg
+                    //    whose outer type constructor matches its parameter, e.g. `Handle r v` vs `Handle ForeignPtr View`),
+                    //    then loop back to (1) so newly bound type variables feed back into auto-borrow!
+                    let outerLoop = cellNew(true);
+                    while (cellGet(outerLoop)) {
+                        let madeProgress = cellNew(true);
+                        while (cellGet(madeProgress)) {
+                            cellSet(madeProgress, false);
+                            let cp2 = cellNew(fnParamTys);
+                            let ca2 = cellNew(cellGet(argTys));
+                            let cf2 = cellNew(cellGet(iargs));
+                            let i2 = cellNew(0);
+                            while (match (cellGet(cp2), cellGet(ca2)) { (Cons(_, _), Cons(_, _)) -> true, _ -> false }) {
+                                match (cellGet(cp2), cellGet(ca2), cellGet(cf2)) {
+                                    (Cons(pt, rp), Cons(at, ra), Cons(af, rf)) -> {
+                                        let idx = cellGet(i2);
+                                        if (!arrayGet(resolvedFlags, idx)) {
+                                            let zpt = zonkType(ctx.subst, pt);
+                                            let zat = zonkType(ctx.subst, at);
+                                            match unwrapTransparentNewtype(ctx.adtReg, zpt) {
+                                                TyCon("ScopedPtr") -> {
+                                                    let expPhantoms = collectPhantomTypeArgsRec(ctx.adtReg, ctx.subst, zpt, Nil);
+                                                    let actPhantoms = collectPhantomTypeArgsRec(ctx.adtReg, ctx.subst, zat, Nil);
+                                                    let bothTagged = match (expPhantoms, actPhantoms) {
+                                                        (Cons(_, _), Cons(_, _)) -> true,
+                                                        _ -> false,
+                                                    };
+                                                    if (bothTagged && listLen(expPhantoms) != listLen(actPhantoms)) {
+                                                        unifyTypes(ctx.subst, pt, at, af.pos)?
+                                                    } else {
+                                                        if (bothTagged) {
+                                                            unifyTypePairs(ctx.subst, expPhantoms, actPhantoms, af.pos)?
+                                                        } else ();
+                                                        cellSet(hasAutoBorrow, true);
+                                                        arraySet(borrowFlagsArr, idx, true)
+                                                    };
+                                                    arraySet(resolvedFlags, idx, true);
+                                                    cellSet(madeProgress, true)
+                                                },
+                                                TyVar(_) -> (),
+                                                _ -> {
+                                                    unifyTypes(ctx.subst, pt, at, af.pos)?;
+                                                    arraySet(resolvedFlags, idx, true);
+                                                    cellSet(madeProgress, true)
+                                                },
+                                            }
+                                        } else ();
+                                        cellSet(i2, idx + 1);
+                                        cellSet(cp2, rp);
+                                        cellSet(ca2, ra);
+                                        cellSet(cf2, rf)
+                                    },
+                                    _ -> { cellSet(cp2, Nil); cellSet(ca2, Nil) },
+                                }
+                            }
+                        };
+                        // Pick one remaining unresolved arg to unify plainly: prefer matching outer head TyCon.
+                        let pickedIdx = cellNew(-1);
+                        let pickedStruct = cellNew(false);
+                        let pickedPt = cellNew(TyVoid);
+                        let pickedAt = cellNew(TyVoid);
+                        let pickedSpan = cellNew(sp);
+                        let cp3 = cellNew(fnParamTys);
+                        let ca3 = cellNew(cellGet(argTys));
+                        let cf3 = cellNew(cellGet(iargs));
+                        let i3 = cellNew(0);
+                        while (match (cellGet(cp3), cellGet(ca3)) { (Cons(_, _), Cons(_, _)) -> true, _ -> false }) {
+                            match (cellGet(cp3), cellGet(ca3), cellGet(cf3)) {
                                 (Cons(pt, rp), Cons(at, ra), Cons(af, rf)) -> {
-                                    let idx = cellGet(i2);
+                                    let idx = cellGet(i3);
                                     if (!arrayGet(resolvedFlags, idx)) {
                                         let zpt = zonkType(ctx.subst, pt);
                                         let zat = zonkType(ctx.subst, at);
-                                        match unwrapTransparentNewtype(ctx.adtReg, zpt) {
-                                            TyCon("ScopedPtr") -> {
-                                                let expPhantoms = collectPhantomTypeArgsRec(ctx.adtReg, ctx.subst, zpt, Nil);
-                                                let actPhantoms = collectPhantomTypeArgsRec(ctx.adtReg, ctx.subst, zat, Nil);
-                                                let bothTagged = match (expPhantoms, actPhantoms) {
-                                                    (Cons(_, _), Cons(_, _)) -> true,
-                                                    _ -> false,
-                                                };
-                                                if (bothTagged && listLen(expPhantoms) != listLen(actPhantoms)) {
-                                                    unifyTypes(ctx.subst, pt, at, af.pos)?
-                                                } else {
-                                                    if (bothTagged) {
-                                                        unifyTypePairs(ctx.subst, expPhantoms, actPhantoms, af.pos)?
-                                                    } else ();
-                                                    cellSet(hasAutoBorrow, true);
-                                                    arraySet(borrowFlagsArr, idx, true)
-                                                };
-                                                arraySet(resolvedFlags, idx, true);
-                                                cellSet(madeProgress, true)
-                                            },
-                                            TyVar(_) -> (),
-                                            _ -> {
-                                                unifyTypes(ctx.subst, pt, at, af.pos)?;
-                                                arraySet(resolvedFlags, idx, true);
-                                                cellSet(madeProgress, true)
-                                            },
-                                        }
+                                        let (pHead, _) = unrollTyComp(zpt, Nil);
+                                        let (aHead, _) = unrollTyComp(zat, Nil);
+                                        let sameHead = match (pHead, aHead) {
+                                            (TyCon(pn), TyCon(an)) -> pn == an,
+                                            _ -> false,
+                                        };
+                                        if (cellGet(pickedIdx) < 0 || (sameHead && !cellGet(pickedStruct))) {
+                                            cellSet(pickedIdx, idx);
+                                            cellSet(pickedStruct, sameHead);
+                                            cellSet(pickedPt, pt);
+                                            cellSet(pickedAt, at);
+                                            cellSet(pickedSpan, af.pos)
+                                        } else ()
                                     } else ();
-                                    cellSet(i2, idx + 1);
-                                    cellSet(cp2, rp);
-                                    cellSet(ca2, ra);
-                                    cellSet(cf2, rf)
+                                    cellSet(i3, idx + 1);
+                                    cellSet(cp3, rp);
+                                    cellSet(ca3, ra);
+                                    cellSet(cf3, rf)
                                 },
-                                _ -> { cellSet(cp2, Nil); cellSet(ca2, Nil) },
+                                _ -> { cellSet(cp3, Nil); cellSet(ca3, Nil) },
                             }
-                        }
-                    };
-                    // Pass 3: resolve any remaining unresolved TyVar args via regular unification.
-                    let cp3 = cellNew(fnParamTys);
-                    let ca3 = cellNew(cellGet(argTys));
-                    let cf3 = cellNew(cellGet(iargs));
-                    let i3 = cellNew(0);
-                    while (match (cellGet(cp3), cellGet(ca3)) { (Cons(_, _), Cons(_, _)) -> true, _ -> false }) {
-                        match (cellGet(cp3), cellGet(ca3), cellGet(cf3)) {
-                            (Cons(pt, rp), Cons(at, ra), Cons(af, rf)) -> {
-                                let idx = cellGet(i3);
-                                if (!arrayGet(resolvedFlags, idx)) {
-                                    unifyTypes(ctx.subst, pt, at, af.pos)?;
-                                    arraySet(resolvedFlags, idx, true)
-                                } else ();
-                                cellSet(i3, idx + 1);
-                                cellSet(cp3, rp);
-                                cellSet(ca3, ra);
-                                cellSet(cf3, rf)
-                            },
-                            _ -> { cellSet(cp3, Nil); cellSet(ca3, Nil) },
+                        };
+                        if (cellGet(pickedIdx) >= 0) {
+                            unifyTypes(ctx.subst, cellGet(pickedPt), cellGet(pickedAt), cellGet(pickedSpan))?;
+                            arraySet(resolvedFlags, cellGet(pickedIdx), true)
+                        } else {
+                            cellSet(outerLoop, false)
                         }
                     };
                     let bi = cellNew(0);
