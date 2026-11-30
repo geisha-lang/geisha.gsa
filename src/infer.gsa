@@ -2522,7 +2522,7 @@ def unwrapToForeignPtrExpr(ctx: InferCtx, sp: Span, expr: Form, rawTy: Type, vis
                                         Some(Cons(fnm, Nil)) ->
                                             mkTypedForm(sp, ScmMono(instFt), ExField(expr, fnm)),
                                         _ -> {
-                                            let tmpNm = freshAutoBorrowName(ctx, "__ab_u");
+                                            let tmpNm = freshAutoBorrowName(ctx, "$ab_u");
                                             let bodyForm = mkTypedForm(sp, ScmMono(instFt), ExVar(tmpNm));
                                             let arm = MkMatchArm {
                                                 pat: PatCtor(vi.vname, [PatVar(tmpNm, sp)]),
@@ -2603,7 +2603,7 @@ def desugarAutoBorrowApply(
     let (useCallee, bindCallee) = match ic.node {
         ExVar(_) -> (ic, None),
         _ -> {
-            let cNm = freshAutoBorrowName(ctx, "__ab_fn");
+            let cNm = freshAutoBorrowName(ctx, "$ab_fn");
             let cTy = zonkType(ctx.subst, schemeBody(ic.ty));
             (mkTypedForm(ic.pos, ScmMono(cTy), ExVar(cNm)), Some((cNm, cTy, ic)))
         },
@@ -2621,11 +2621,11 @@ def desugarAutoBorrowApply(
         match (cellGet(ca), cellGet(cp), cellGet(cb)) {
             (Cons(aForm, ra), Cons(pTy, rp), Cons(isB, rb)) -> {
                 let aTy = zonkType(ctx.subst, schemeBody(aForm.ty));
-                let aNm = freshAutoBorrowName(ctx, "__ab_a");
+                let aNm = freshAutoBorrowName(ctx, "$ab_a");
                 cellSet(argBindsRev, Cons((aNm, aTy, aForm), cellGet(argBindsRev)));
                 let aRef = mkTypedForm(aForm.pos, ScmMono(aTy), ExVar(aNm));
                 if (isB) {
-                    let bpNm = freshAutoBorrowName(ctx, "__ab_p");
+                    let bpNm = freshAutoBorrowName(ctx, "$ab_p");
                     let fpExpr = unwrapToForeignPtrExpr(ctx, aForm.pos, aRef, aTy, Nil);
                     let bpRef = mkTypedForm(aForm.pos, ScmMono(TyCon("ScopedPtr")), ExVar(bpNm));
                     let wrapped = wrapFromScopedPtrExpr(ctx, aForm.pos, bpRef, pTy, Nil);
@@ -3434,36 +3434,15 @@ def inferForm(ctx: InferCtx, env: TypeEnv, f: Form): Result Form String = {
                 TyArr(fnMode, fnParamTys, fnRetTy) if (listLen(fnParamTys) == listLen(cellGet(argTys))) -> {
                     cellSet(autoBorrowParamTys, fnParamTys);
                     unifyTypes(ctx.subst, fnMode, callMode, sp)?;
-                    // Pass 1: unify all arguments whose actual type does not unwrap to ForeignPtr,
-                    // so polymorphic parameters (e.g. `pair(fp, sp)`) resolve before auto-borrow checks.
+                    // Pass 1: unify all arguments that cannot possibly be auto-borrowed
+                    // (either actual does not unwrap to ForeignPtr, or param is concrete and does not unwrap to ScopedPtr,
+                    // e.g. `Marker a` wrapping ForeignPtr), so polymorphic parameters resolve before auto-borrow checks.
+                    let pass1DoneRev = cellNew(Nil);
                     let cp1 = cellNew(fnParamTys);
                     let ca1 = cellNew(cellGet(argTys));
                     let cf1 = cellNew(cellGet(iargs));
                     while (match (cellGet(cp1), cellGet(ca1)) { (Cons(_, _), Cons(_, _)) -> true, _ -> false }) {
                         match (cellGet(cp1), cellGet(ca1), cellGet(cf1)) {
-                            (Cons(pt, rp), Cons(at, ra), Cons(af, rf)) -> {
-                                let zat = zonkType(ctx.subst, at);
-                                let isFpArg = match unwrapTransparentNewtype(ctx.adtReg, zat) {
-                                    TyCon("ForeignPtr") -> true,
-                                    _ -> false,
-                                };
-                                if (!isFpArg) {
-                                    unifyTypes(ctx.subst, pt, at, af.pos)?
-                                } else ();
-                                cellSet(cp1, rp);
-                                cellSet(ca1, ra);
-                                cellSet(cf1, rf)
-                            },
-                            _ -> { cellSet(cp1, Nil); cellSet(ca1, Nil) },
-                        }
-                    };
-                    // Pass 2: check ForeignPtr-unwrapping arguments for ScopedPtr auto-borrow (preserving phantom tags)
-                    // or regular unification, recording per-arg borrow flags in order.
-                    let cp2 = cellNew(fnParamTys);
-                    let ca2 = cellNew(cellGet(argTys));
-                    let cf2 = cellNew(cellGet(iargs));
-                    while (match (cellGet(cp2), cellGet(ca2)) { (Cons(_, _), Cons(_, _)) -> true, _ -> false }) {
-                        match (cellGet(cp2), cellGet(ca2), cellGet(cf2)) {
                             (Cons(pt, rp), Cons(at, ra), Cons(af, rf)) -> {
                                 let zpt = zonkType(ctx.subst, pt);
                                 let zat = zonkType(ctx.subst, at);
@@ -3471,9 +3450,38 @@ def inferForm(ctx: InferCtx, env: TypeEnv, f: Form): Result Form String = {
                                     TyCon("ForeignPtr") -> true,
                                     _ -> false,
                                 };
-                                if (!isFpArg) {
+                                let paramCouldBorrow = match unwrapTransparentNewtype(ctx.adtReg, zpt) {
+                                    TyCon("ScopedPtr") -> true,
+                                    TyVar(_) -> true,
+                                    _ -> false,
+                                };
+                                let deferToPass2 = isFpArg && paramCouldBorrow;
+                                if (!deferToPass2) {
+                                    unifyTypes(ctx.subst, pt, at, af.pos)?
+                                } else ();
+                                cellSet(pass1DoneRev, Cons(!deferToPass2, cellGet(pass1DoneRev)));
+                                cellSet(cp1, rp);
+                                cellSet(ca1, ra);
+                                cellSet(cf1, rf)
+                            },
+                            _ -> { cellSet(cp1, Nil); cellSet(ca1, Nil) },
+                        }
+                    };
+                    let pass1Done = listRev(cellGet(pass1DoneRev));
+                    // Pass 2: check deferred ForeignPtr-unwrapping arguments for ScopedPtr auto-borrow (preserving phantom tags)
+                    // or regular unification, recording per-arg borrow flags in order.
+                    let cp2 = cellNew(fnParamTys);
+                    let ca2 = cellNew(cellGet(argTys));
+                    let cf2 = cellNew(cellGet(iargs));
+                    let cd2 = cellNew(pass1Done);
+                    while (match (cellGet(cp2), cellGet(ca2)) { (Cons(_, _), Cons(_, _)) -> true, _ -> false }) {
+                        match (cellGet(cp2), cellGet(ca2), cellGet(cf2), cellGet(cd2)) {
+                            (Cons(pt, rp), Cons(at, ra), Cons(af, rf), Cons(alreadyDone, rd)) -> {
+                                if (alreadyDone) {
                                     cellSet(autoBorrowFlagsRev, Cons(false, cellGet(autoBorrowFlagsRev)))
                                 } else {
+                                    let zpt = zonkType(ctx.subst, pt);
+                                    let zat = zonkType(ctx.subst, at);
                                     let isScopedParam = match unwrapTransparentNewtype(ctx.adtReg, zpt) {
                                         TyCon("ScopedPtr") -> true,
                                         _ -> false,
@@ -3502,7 +3510,8 @@ def inferForm(ctx: InferCtx, env: TypeEnv, f: Form): Result Form String = {
                                 };
                                 cellSet(cp2, rp);
                                 cellSet(ca2, ra);
-                                cellSet(cf2, rf)
+                                cellSet(cf2, rf);
+                                cellSet(cd2, rd)
                             },
                             _ -> { cellSet(cp2, Nil); cellSet(ca2, Nil) },
                         }
