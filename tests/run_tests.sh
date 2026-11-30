@@ -9284,4 +9284,177 @@ fi
 echo "PASS [ab_firstclass_arrayset_escape]: rejected first-class arrayNew/arraySet storing ScopedPtr"
 PASS=$((PASS + 1))
 
+# --- B3: StrSpan & O(1) bounds-checked SIMD string scanning ---
+cat > "$TMP_DIR/b3_simd_span.gsa" << 'EOF'
+use std.simd.{
+    U8x16, U8x32,
+    StrSpan, strSpan, strSpanLen, strSpanStr, strSpanByteAt,
+    simdLoadSpan, simdLoadSpanTail, simdLoadStrBounded,
+    spanFindByte, spanFindByteSet16,
+    byteSetFromStr, extract, any, firstTrue, (==~)
+}
+
+def main(): Void = {
+    let emptySp = strSpan("");
+    assert(strSpanLen(emptySp) == 0);
+    assert(strSpanStr(emptySp) == "");
+    assert(spanFindByte(emptySp, 0, charToInt('a')) == -1);
+    let emptyTail: U8x16 = simdLoadSpanTail(emptySp, 0);
+    assert(extract(emptyTail, 0) == 0 && extract(emptyTail, 15) == 0);
+
+    let shortSp = strSpan("hello");
+    assert(strSpanLen(shortSp) == 5);
+    assert(strSpanByteAt(shortSp, 0) == charToInt('h') && strSpanByteAt(shortSp, 4) == charToInt('o'));
+    let shortTail: U8x16 = simdLoadSpanTail(shortSp, 0);
+    assert(extract(shortTail, 0) == charToInt('h') && extract(shortTail, 4) == charToInt('o') && extract(shortTail, 5) == 0);
+    let pastTail: U8x16 = simdLoadSpanTail(shortSp, 10);
+    assert(extract(pastTail, 0) == 0 && extract(pastTail, 15) == 0);
+    assert(spanFindByte(shortSp, 0, charToInt('l')) == 2);
+    assert(spanFindByte(shortSp, 3, charToInt('l')) == 3);
+    assert(spanFindByte(shortSp, -5, charToInt('h')) == 0);
+    assert(spanFindByte(shortSp, 5, charToInt('o')) == -1);
+    assert(spanFindByte(shortSp, 0, 256) == -1);
+    assert(spanFindByte(shortSp, 0, -1) == -1);
+    assert(spanFindByte(shortSp, 0, 0) == -1);
+
+    let exact16 = "0123456789abcdef";
+    let sp16 = strSpan(exact16);
+    assert(strSpanLen(sp16) == 16);
+    let v16: U8x16 = simdLoadSpan(sp16, 0);
+    assert(extract(v16, 0) == charToInt('0') && extract(v16, 15) == charToInt('f'));
+    let b16: U8x16 = simdLoadStrBounded(exact16, 16, 0);
+    assert(extract(b16, 0) == charToInt('0') && extract(b16, 15) == charToInt('f'));
+    let t16: U8x16 = simdLoadSpanTail(sp16, 0);
+    assert(extract(t16, 0) == charToInt('0') && extract(t16, 15) == charToInt('f'));
+    let t16End: U8x16 = simdLoadSpanTail(sp16, 16);
+    assert(extract(t16End, 0) == 0 && extract(t16End, 15) == 0);
+
+    let longS = "0123456789abcdefGHIJKLMNOPQRSTUVwxyz!@#";
+    let spLong = strSpan(longS);
+    assert(strSpanLen(spLong) == 39);
+    let v32: U8x32 = simdLoadSpan(spLong, 0);
+    assert(extract(v32, 0) == charToInt('0') && extract(v32, 31) == charToInt('V'));
+    let b32: U8x32 = simdLoadStrBounded(longS, 39, 7);
+    assert(extract(b32, 0) == charToInt('7') && extract(b32, 31) == charToInt('#'));
+    let t32: U8x32 = simdLoadSpanTail(spLong, 32);
+    assert(extract(t32, 0) == charToInt('w') && extract(t32, 6) == charToInt('#') && extract(t32, 7) == 0 && extract(t32, 31) == 0);
+
+    assert(spanFindByte(spLong, 0, charToInt('!')) == 36);
+    assert(spanFindByte(spLong, 10, charToInt('G')) == 16);
+    assert(spanFindByte(spLong, 37, charToInt('!')) == -1);
+
+    let bs = byteSetFromStr("w!#");
+    assert(spanFindByteSet16(spLong, 0, bs) == 32);
+    assert(spanFindByteSet16(spLong, 33, bs) == 36);
+    assert(spanFindByteSet16(spLong, 37, bs) == 38);
+    assert(spanFindByteSet16(spLong, 39, bs) == -1);
+
+    let bsZero = byteSetFromStr("z");
+    assert(spanFindByteSet16(shortSp, 0, bsZero) == -1);
+
+    printLn("B3_SIMD_SPAN_OK")
+}
+EOF
+B3_OUT="$("$GEISHA_BIN" run "$TMP_DIR/b3_simd_span.gsa")"
+if [ "$B3_OUT" != "B3_SIMD_SPAN_OK" ]; then
+    echo "FAIL [b3_simd_span]: unexpected output: $B3_OUT" >&2
+    exit 1
+fi
+echo "PASS [b3_simd_span]: StrSpan & bounded SIMD string scanning"
+PASS=$((PASS + 1))
+
+cat > "$TMP_DIR/b3_forge_reject.gsa" << 'EOF'
+use std.simd.{StrSpan, StrSpanInner}
+def main(): Void = {
+    let _ = StrSpan(StrSpanInner { spanStr: "hi", spanLen: 9999 });
+    ()
+}
+EOF
+if "$GEISHA_BIN" check "$TMP_DIR/b3_forge_reject.gsa" >/dev/null 2>&1; then
+    echo "FAIL [b3_forge_reject]: StrSpanInner should not be constructible outside std.simd" >&2
+    exit 1
+fi
+echo "PASS [b3_forge_reject]: rejected forging StrSpan outside std.simd"
+PASS=$((PASS + 1))
+
+cat > "$TMP_DIR/b3_oob_span_neg.gsa" << 'EOF'
+use std.simd.{U8x16, strSpan, simdLoadSpan, extract}
+def main(): Void = {
+    let sp = strSpan("0123456789abcdef");
+    let v: U8x16 = simdLoadSpan(sp, -1);
+    printLn(if (extract(v, 0) == 0) "ok" else "no")
+}
+EOF
+"$GEISHA_BIN" build "$TMP_DIR/b3_oob_span_neg.gsa" -o "$TMP_DIR/b3_oob_span_neg"
+if "$TMP_DIR/b3_oob_span_neg" >/dev/null 2>&1; then
+    echo "FAIL [b3_oob_span_neg]: expected OOB trap for simdLoadSpan(sp, -1)" >&2
+    exit 1
+fi
+echo "PASS [b3_oob_span_neg]: simdLoadSpan(sp, -1) trapped cleanly"
+PASS=$((PASS + 1))
+
+cat > "$TMP_DIR/b3_oob_span_hi.gsa" << 'EOF'
+use std.simd.{U8x16, strSpan, simdLoadSpan, extract}
+def main(): Void = {
+    let sp = strSpan("0123456789abcdef");
+    let v: U8x16 = simdLoadSpan(sp, 1);
+    printLn(if (extract(v, 0) == 0) "ok" else "no")
+}
+EOF
+"$GEISHA_BIN" build "$TMP_DIR/b3_oob_span_hi.gsa" -o "$TMP_DIR/b3_oob_span_hi"
+if "$TMP_DIR/b3_oob_span_hi" >/dev/null 2>&1; then
+    echo "FAIL [b3_oob_span_hi]: expected OOB trap for simdLoadSpan(sp, 1) on 16B string" >&2
+    exit 1
+fi
+echo "PASS [b3_oob_span_hi]: simdLoadSpan(sp, 1) on 16B string trapped cleanly"
+PASS=$((PASS + 1))
+
+cat > "$TMP_DIR/b3_oob_tail_neg.gsa" << 'EOF'
+use std.simd.{U8x16, strSpan, simdLoadSpanTail, extract}
+def main(): Void = {
+    let sp = strSpan("hello");
+    let v: U8x16 = simdLoadSpanTail(sp, -1);
+    printLn(if (extract(v, 0) == 0) "ok" else "no")
+}
+EOF
+"$GEISHA_BIN" build "$TMP_DIR/b3_oob_tail_neg.gsa" -o "$TMP_DIR/b3_oob_tail_neg"
+if "$TMP_DIR/b3_oob_tail_neg" >/dev/null 2>&1; then
+    echo "FAIL [b3_oob_tail_neg]: expected OOB trap for simdLoadSpanTail(sp, -1)" >&2
+    exit 1
+fi
+echo "PASS [b3_oob_tail_neg]: simdLoadSpanTail(sp, -1) trapped cleanly"
+PASS=$((PASS + 1))
+
+cat > "$TMP_DIR/b3_oob_bounded_hi.gsa" << 'EOF'
+use std.simd.{U8x16, simdLoadStrBounded, extract}
+def main(): Void = {
+    let s = "0123456789abcdef";
+    let v: U8x16 = simdLoadStrBounded(s, 16, 1);
+    printLn(if (extract(v, 0) == 0) "ok" else "no")
+}
+EOF
+"$GEISHA_BIN" build "$TMP_DIR/b3_oob_bounded_hi.gsa" -o "$TMP_DIR/b3_oob_bounded_hi"
+if "$TMP_DIR/b3_oob_bounded_hi" >/dev/null 2>&1; then
+    echo "FAIL [b3_oob_bounded_hi]: expected OOB trap for simdLoadStrBounded(s, 16, 1)" >&2
+    exit 1
+fi
+echo "PASS [b3_oob_bounded_hi]: simdLoadStrBounded(s, 16, 1) trapped cleanly"
+PASS=$((PASS + 1))
+
+cat > "$TMP_DIR/b3_oob_byte_at.gsa" << 'EOF'
+use std.simd.{strSpan, strSpanByteAt}
+def main(): Void = {
+    let sp = strSpan("hello");
+    let b = strSpanByteAt(sp, 5);
+    printLn(if (b == 0) "ok" else "no")
+}
+EOF
+"$GEISHA_BIN" build "$TMP_DIR/b3_oob_byte_at.gsa" -o "$TMP_DIR/b3_oob_byte_at"
+if "$TMP_DIR/b3_oob_byte_at" >/dev/null 2>&1; then
+    echo "FAIL [b3_oob_byte_at]: expected OOB trap for strSpanByteAt(sp, 5)" >&2
+    exit 1
+fi
+echo "PASS [b3_oob_byte_at]: strSpanByteAt(sp, 5) trapped cleanly"
+PASS=$((PASS + 1))
+
 echo "All $PASS end-to-end test suites passed!"

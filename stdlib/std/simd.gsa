@@ -1233,6 +1233,8 @@ pub def simdStorePtr(p, byteOff, v) = __simdStoreRaw(p, byteOff, v)
 
 /// Zero-copy unaligned load of `Simd n e` from `s` at `byteOff`.
 /// Caller must ensure `0 <= byteOff` and `byteOff + byteWidth <= strLen(s)`.
+/// Prefer `StrSpan` with `simdLoadSpan` (or `simdLoadStrBounded` when `sLen` is already known)
+/// for O(1) upper-bounds-checked loads.
 simdLoadStr: forall n e. (SimdLane n e) => (String, Int) -> Simd n e
 pub def simdLoadStr(s, byteOff) =
     if (byteOff < 0) {
@@ -1242,6 +1244,7 @@ pub def simdLoadStr(s, byteOff) =
 
 /// Safe zero-padded partial load from `s[byteOff .. byteOff + remBytes)` when `remBytes < byteWidth`.
 /// Never reads past `byteOff + remBytes` (100% ASan and page-boundary safe), padding trailing bytes with `0`.
+/// Prefer `StrSpan` with `simdLoadSpanTail` when scanning via a `StrSpan`.
 simdLoadStrTail: forall n e. (SimdLane n e) => (String, Int, Int) -> Simd n e
 pub def simdLoadStrTail(s, byteOff, remBytes) = {
     let z: Simd n e = __simdSplat(0);
@@ -1261,6 +1264,97 @@ pub def simdLoadStrTail(s, byteOff, remBytes) = {
         });
         __simdLoad(tmp, intToI64(0))
     })
+}
+
+/// O(1) bounds-checked zero-copy unaligned load of `Simd n e` from `s` at `byteOff`,
+/// using caller-supplied `sLen == strLen(s)`.
+/// Traps cleanly if `byteOff < 0`, `sLen < 0`, or `byteOff + byteWidth > sLen`.
+simdLoadStrBounded: forall n e. (SimdLane n e) => (String, Int, Int) -> Simd n e
+pub def simdLoadStrBounded(s, sLen, byteOff) = {
+    let z: Simd n e = __simdSplat(0);
+    let bw = vectorBytes(z);
+    if (byteOff < 0 || sLen < 0 || byteOff > sLen - bw) {
+        let _ = strByteAt(s, -1);
+        z
+    } else __simdLoadStr(s, intToI64(byteOff))
+}
+
+data StrSpanInner {
+    spanStr: String,
+    spanLen: Int,
+}
+
+/// Opaque, O(1)-length-cached string view for bounds-checked SIMD scanning.
+/// Construct via `strSpan(s)`; its cached byte length cannot be forged outside `std.simd`.
+pub data StrSpan(StrSpanInner)
+
+/// Construct a `StrSpan` for `s`, computing `strLen(s)` once.
+pub def strSpan(s: String): StrSpan = StrSpan(StrSpanInner {
+    spanStr: s,
+    spanLen: strLen(s),
+})
+
+/// Return the cached byte length of `sp` in O(1).
+pub def strSpanLen(sp: StrSpan): Int = match sp {
+    StrSpan(inner) -> inner.spanLen,
+}
+
+/// Return the underlying `String` of `sp`.
+pub def strSpanStr(sp: StrSpan): String = match sp {
+    StrSpan(inner) -> inner.spanStr,
+}
+
+/// O(1) upper-bounds-checked byte read `sp[idx]` (traps cleanly on out-of-bounds `idx`).
+pub def strSpanByteAt(sp: StrSpan, idx: Int): Int = match sp {
+    StrSpan(inner) ->
+        if (idx < 0 || idx >= inner.spanLen) strByteAt(inner.spanStr, -1)
+        else strByteAt(inner.spanStr, idx),
+}
+
+/// O(1) bounds-checked zero-copy unaligned load of `Simd n e` from `sp` at `byteOff`.
+/// Traps cleanly if `byteOff < 0` or `byteOff + byteWidth > strSpanLen(sp)`.
+simdLoadSpan: forall n e. (SimdLane n e) => (StrSpan, Int) -> Simd n e
+pub def simdLoadSpan(sp, byteOff) = {
+    let z: Simd n e = __simdSplat(0);
+    let bw = vectorBytes(z);
+    match sp {
+        StrSpan(inner) ->
+            if (byteOff < 0 || byteOff > inner.spanLen - bw) {
+                let _ = strByteAt(inner.spanStr, -1);
+                z
+            } else __simdLoadStr(inner.spanStr, intToI64(byteOff)),
+    }
+}
+
+/// O(1) bounds-checked safe tail load from `sp` starting at `byteOff`.
+/// Traps if `byteOff < 0`, returns a zeroed vector if `byteOff >= strSpanLen(sp)`,
+/// loads a full `Simd n e` when `strSpanLen(sp) - byteOff >= byteWidth`, or zero-pads
+/// the remaining bytes via `withAlloca` (100% ASan and page-boundary safe).
+simdLoadSpanTail: forall n e. (SimdLane n e) => (StrSpan, Int) -> Simd n e
+pub def simdLoadSpanTail(sp, byteOff) = {
+    let z: Simd n e = __simdSplat(0);
+    let bw = vectorBytes(z);
+    match sp {
+        StrSpan(inner) ->
+            if (byteOff < 0) {
+                let _ = strByteAt(inner.spanStr, -1);
+                z
+            } else {
+                let rem = inner.spanLen - byteOff;
+                if (rem <= 0) z
+                else if (rem >= bw) __simdLoadStr(inner.spanStr, intToI64(byteOff))
+                else withAlloca(32, (tmp) -> {
+                    scopedPtrWriteI64Le(tmp, intToI64(0), intToI64(0));
+                    scopedPtrWriteI64Le(tmp, intToI64(8), intToI64(0));
+                    scopedPtrWriteI64Le(tmp, intToI64(16), intToI64(0));
+                    scopedPtrWriteI64Le(tmp, intToI64(24), intToI64(0));
+                    withStrPtr(inner.spanStr, (src) -> {
+                        scopedPtrCopyBytes(tmp, intToI64(0), src, intToI64(byteOff), intToI64(rem))
+                    });
+                    __simdLoad(tmp, intToI64(0))
+                })
+            },
+    }
 }
 
 /// Load `Simd n e` from `MutArray s` starting at element index `off` (bounds-checked).
@@ -1436,4 +1530,74 @@ pub verified def matchByteSet32(bs: SimdByteSet, v: U8x32): Mask8x32 = {
         let mHi = (swizzle32(bs.hiLut, loNib) & swizzle32(bitTableHi16(), hiNib)) !=~ 0;
         mLo | mHi
     } else mLo
+}
+
+/// Find the first byte offset `>= start` in `sp` equal to `b`, or `-1` if not found.
+/// Uses 16-byte SIMD (`U8x16`) loops with O(1) bounds-checked `simdLoadSpan` and a safe `simdLoadSpanTail`.
+/// Clamps `start < 0` to `0`, and returns `-1` if `b < 0 || b > 255` or `start >= strSpanLen(sp)`.
+pub def spanFindByte(sp: StrSpan, start: Int, b: Int): Int = {
+    let n = strSpanLen(sp);
+    let s0 = if (start < 0) 0 else start;
+    if (b < 0 || b > 255 || s0 >= n) -1
+    else {
+        let i = cellNew(s0);
+        let found = cellNew(-1);
+        while (cellGet(found) < 0 && cellGet(i) <= n - 16) {
+            let off = cellGet(i);
+            let v: U8x16 = simdLoadSpan(sp, off);
+            let m = v ==~ b;
+            if (any(m)) {
+                cellSet(found, off + firstTrue(m))
+            } else {
+                cellSet(i, off + 16)
+            }
+        };
+        if (cellGet(found) >= 0) cellGet(found)
+        else {
+            let off = cellGet(i);
+            let rem = n - off;
+            if (rem <= 0) -1
+            else {
+                let tail: U8x16 = simdLoadSpanTail(sp, off);
+                let m = tail ==~ b;
+                let hit = firstTrue(m);
+                if (hit < rem) off + hit else -1
+            }
+        }
+    }
+}
+
+/// Find the first byte offset `>= start` in `sp` matching `SimdByteSet` `bs`, or `-1` if not found.
+/// Uses 16-byte SIMD (`U8x16`) loops with O(1) bounds-checked `simdLoadSpan` and a safe `simdLoadSpanTail`.
+/// Clamps `start < 0` to `0`, and returns `-1` if `start >= strSpanLen(sp)`.
+pub def spanFindByteSet16(sp: StrSpan, start: Int, bs: SimdByteSet): Int = {
+    let n = strSpanLen(sp);
+    let s0 = if (start < 0) 0 else start;
+    if (s0 >= n) -1
+    else {
+        let i = cellNew(s0);
+        let found = cellNew(-1);
+        while (cellGet(found) < 0 && cellGet(i) <= n - 16) {
+            let off = cellGet(i);
+            let v: U8x16 = simdLoadSpan(sp, off);
+            let m = matchByteSet16(bs, v);
+            if (any(m)) {
+                cellSet(found, off + firstTrue(m))
+            } else {
+                cellSet(i, off + 16)
+            }
+        };
+        if (cellGet(found) >= 0) cellGet(found)
+        else {
+            let off = cellGet(i);
+            let rem = n - off;
+            if (rem <= 0) -1
+            else {
+                let tail: U8x16 = simdLoadSpanTail(sp, off);
+                let m = matchByteSet16(bs, tail);
+                let hit = firstTrue(m);
+                if (hit < rem) off + hit else -1
+            }
+        }
+    }
 }
