@@ -130,19 +130,34 @@ def run_section(idx, title, body_lines, work_dir, base_env):
         f.write('\necho "__GEISHA_PASS_COUNT__=$PASS"\n')
 
     t0 = time.monotonic()
-    res = subprocess.run(["sh", script_path], env=base_env, capture_output=True, text=True)
+    sec_timeout = int(os.environ.get("GEISHA_SECTION_TIMEOUT") or 300)
+    try:
+        res = subprocess.run(
+            ["sh", script_path],
+            env=base_env,
+            capture_output=True,
+            text=True,
+            timeout=sec_timeout,
+        )
+        rc = res.returncode
+        out_raw = res.stdout or ""
+        err_raw = res.stderr or ""
+    except subprocess.TimeoutExpired as exc:
+        rc = 124
+        out_raw = exc.stdout if isinstance(exc.stdout, str) else (exc.stdout.decode("utf-8", "replace") if exc.stdout else "")
+        err_raw = (exc.stderr if isinstance(exc.stderr, str) else (exc.stderr.decode("utf-8", "replace") if exc.stderr else "")) + f"\n[run_tests_parallel] SECTION TIMED OUT after {sec_timeout}s: {title}\n"
     dt = time.monotonic() - t0
 
     pass_count = 0
     out_lines = []
-    for line in res.stdout.splitlines():
+    for line in out_raw.splitlines():
         m = PASS_MARKER_RE.match(line)
         if m:
             pass_count = int(m.group(1))
         else:
             out_lines.append(line)
 
-    return idx, title, res.returncode, dt, pass_count, "\n".join(out_lines), res.stderr
+    return idx, title, rc, dt, pass_count, "\n".join(out_lines), err_raw
 
 
 def main():
