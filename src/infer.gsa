@@ -2502,69 +2502,30 @@ def unifyTypePairs(subst: StrMap Type, xs: List Type, ys: List Type, sp: Span): 
     Ok(())
 }
 
-def propagateCommonOuterPhantomsRec(
-    adtReg: StrMap AdtInfo,
-    subst: StrMap Type,
-    rawPt: Type,
-    rawAt: Type,
-    sp: Span,
-    visiting: List String
-): Result Bool String = {
-    let pt = zonkType(subst, rawPt);
-    let at = zonkType(subst, rawAt);
-    let key = typeToString(pt) + "|" + typeToString(at);
-    if (listContainsStr(visiting, key)) Ok(false)
-    else {
-        let (pHead, pArgs) = unrollTyComp(pt, Nil);
-        let (aHead, aArgs) = unrollTyComp(at, Nil);
-        match (pHead, aHead) {
-            (TyCon(pNm), TyCon(aNm)) if (pNm == aNm) -> match strMapGet(adtReg, pNm) {
-                Some(ai) if (!ai.isCStruct) -> match ai.variants {
-                    Cons(vi, Nil) -> match vi.fieldTypes {
-                        Cons(ft, Nil) -> {
-                            let ftFree = ftvOrdered(ft);
-                            let didAny = cellNew(false);
-                            let ctp = cellNew(ai.typeParams);
-                            let cpa = cellNew(pArgs);
-                            let caa = cellNew(aArgs);
-                            while (match (cellGet(ctp), cellGet(cpa), cellGet(caa)) {
-                                (Cons(_, _), Cons(_, _), Cons(_, _)) -> true,
-                                _ -> false,
-                            }) {
-                                match (cellGet(ctp), cellGet(cpa), cellGet(caa)) {
-                                    (Cons(tp, rtp), Cons(pa, rpa), Cons(aa, raa)) -> {
-                                        if (!listContainsStr(ftFree, tp)) {
-                                            unifyTypes(subst, pa, aa, sp)?;
-                                            cellSet(didAny, true)
-                                        } else ();
-                                        cellSet(ctp, rtp);
-                                        cellSet(cpa, rpa);
-                                        cellSet(caa, raa)
-                                    },
-                                    _ -> { cellSet(ctp, Nil); cellSet(cpa, Nil); cellSet(caa, Nil) },
-                                }
-                            };
-                            let pSub = buildPairMap(ai.typeParams, pArgs);
-                            let aSub = buildPairMap(ai.typeParams, aArgs);
-                            let innerDid = propagateCommonOuterPhantomsRec(
-                                adtReg,
-                                subst,
-                                applyExplicitSubst(ft, pSub),
-                                applyExplicitSubst(ft, aSub),
-                                sp,
-                                Cons(key, visiting)
-                            )?;
-                            Ok(cellGet(didAny) || innerDid)
-                        },
-                        _ -> Ok(false),
-                    },
-                    _ -> Ok(false),
-                },
-                _ -> Ok(false),
+def unifyTypePrefixProgress(subst: StrMap Type, xs: List Type, ys: List Type, sp: Span): Result Bool String = {
+    let didAny = cellNew(false);
+    let cx = cellNew(xs);
+    let cy = cellNew(ys);
+    while (match (cellGet(cx), cellGet(cy)) { (Cons(_, _), Cons(_, _)) -> true, _ -> false }) {
+        match (cellGet(cx), cellGet(cy)) {
+            (Cons(x, rx), Cons(y, ry)) -> {
+                let zx = zonkType(subst, x);
+                let zy = zonkType(subst, y);
+                if (!typesEqual(zx, zy)) {
+                    let bx = typeToString(zx);
+                    let by = typeToString(zy);
+                    unifyTypes(subst, zx, zy, sp)?;
+                    let ax = typeToString(zonkType(subst, zx));
+                    let ay = typeToString(zonkType(subst, zy));
+                    if (bx != ax || by != ay) cellSet(didAny, true) else ()
+                } else ();
+                cellSet(cx, rx);
+                cellSet(cy, ry)
             },
-            _ -> Ok(false),
+            _ -> { cellSet(cx, Nil); cellSet(cy, Nil) },
         }
-    }
+    };
+    Ok(cellGet(didAny))
 }
 
 def unwrapToForeignPtrExpr(ctx: InferCtx, sp: Span, expr: Form, rawTy: Type, visiting: List String): Form = {
@@ -3502,7 +3463,6 @@ def inferForm(ctx: InferCtx, env: TypeEnv, f: Form): Result Form String = {
                     let nArgs = listLen(fnParamTys);
                     let resolvedFlags = arrayNew(nArgs, false);
                     let borrowFlagsArr = arrayNew(nArgs, false);
-                    let phantomPropagated = arrayNew(nArgs, false);
                     // Pass 1: unify all arguments that cannot possibly be auto-borrowed
                     // (either actual does not unwrap to ForeignPtr, or param is concrete and does not unwrap to ScopedPtr).
                     let cp1 = cellNew(fnParamTys);
@@ -3579,28 +3539,19 @@ def inferForm(ctx: InferCtx, env: TypeEnv, f: Form): Result Form String = {
                                                     cellSet(madeProgress, true)
                                                 },
                                                 TyVar(_) -> {
-                                                    // Propagate phantom tag equalities that must hold under both plain
-                                                    // unification and auto-borrow (peeling matching outer wrappers even
-                                                    // when an inner representation type is still a TyVar, e.g.
-                                                    // `Handle r a` vs `Handle (Inner Bool) View` => `a = View`).
-                                                    if (!arrayGet(phantomPropagated, idx)) {
-                                                        let didCommon = propagateCommonOuterPhantomsRec(ctx.adtReg, ctx.subst, zpt, zat, af.pos, Nil)?;
-                                                        if (didCommon) {
-                                                            arraySet(phantomPropagated, idx, true);
-                                                            cellSet(madeProgress, true)
-                                                        } else {
-                                                            let expPhantoms = collectPhantomTypeArgsRec(ctx.adtReg, ctx.subst, zpt, Nil);
-                                                            let actPhantoms = collectPhantomTypeArgsRec(ctx.adtReg, ctx.subst, zat, Nil);
-                                                            let bothTagged = match (expPhantoms, actPhantoms) {
-                                                                (Cons(_, _), Cons(_, _)) -> listLen(expPhantoms) == listLen(actPhantoms),
-                                                                _ -> false,
-                                                            };
-                                                            if (bothTagged) {
-                                                                unifyTypePairs(ctx.subst, expPhantoms, actPhantoms, af.pos)?;
-                                                                arraySet(phantomPropagated, idx, true);
-                                                                cellSet(madeProgress, true)
-                                                            } else ()
-                                                        }
+                                                    // Propagate outer-to-inner phantom tag equalities that must hold under
+                                                    // both plain unification and auto-borrow (since any unresolved inner TyVar
+                                                    // can only expand inward, adding inner tags after the visible outer prefix).
+                                                    // Only marks `madeProgress = true` when a genuinely new binding is added.
+                                                    let expPhantoms = collectPhantomTypeArgsRec(ctx.adtReg, ctx.subst, zpt, Nil);
+                                                    let actPhantoms = collectPhantomTypeArgsRec(ctx.adtReg, ctx.subst, zat, Nil);
+                                                    let canPropagate = match (expPhantoms, actPhantoms) {
+                                                        (Cons(_, _), Cons(_, _)) -> listLen(expPhantoms) <= listLen(actPhantoms),
+                                                        _ -> false,
+                                                    };
+                                                    if (canPropagate) {
+                                                        let didNew = unifyTypePrefixProgress(ctx.subst, expPhantoms, actPhantoms, af.pos)?;
+                                                        if (didNew) cellSet(madeProgress, true) else ()
                                                     } else ()
                                                 },
                                                 _ -> {
