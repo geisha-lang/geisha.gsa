@@ -28,6 +28,7 @@ use loader.{
 }
 use infer.inferProgram
 use unique_container.optimizeUniqueContainers
+use core.CoreProgram
 use core_pipeline.{lowerToCore, lowerToCoreOpt, lowerToCoreMode, lowerToCoreOptMode, lowerToCoreForCheck, prepareVerifiedOptCore}
 use core_dump.{dumpCoreProgramSExpr, dumpCoreProgramSExprWithRoots}
 use codegen.{optimizeNativeScopeRegions, CguIr, MkCguIr, emitProgramLlvmIrOpts, emitProgramLlvmIrForArch, emitProgramLlvmIrForTarget, emitProgramLlvmIrForTargetDebug, emitProgramLlvmIrCgusForTargetDebug, setVerifiedSafeFns, clearVerifiedSafeFns, setPortableSimd}
@@ -203,537 +204,367 @@ def normalizeOptLevel(raw: String): Option String =
     if (raw == "0" || raw == "1" || raw == "2" || raw == "3" || raw == "s" || raw == "z") Some(raw)
     else None
 
+data CliFlagAcc {
+    cfaEmitIr: Cell Bool,
+    cfaDebugInfo: Cell Bool,
+    cfaSingleCgu: Cell Bool,
+    cfaNoCache: Cell Bool,
+    cfaWatchFlag: Cell Bool,
+    cfaOptLevel: Cell (Option String),
+    cfaDumpCore: Cell (Option String),
+    cfaCompOnly: Cell Bool,
+    cfaTarget: Cell String,
+    cfaExportsRev: Cell (List String),
+    cfaNoMain: Cell Bool,
+    cfaBootSym: Cell (Option String),
+    cfaStripFlag: Cell Bool,
+    cfaSlimRt: Cell Bool,
+    cfaNoDts: Cell Bool,
+    cfaOutPath: Cell (Option String),
+    cfaSrcRoot: Cell (Option String),
+    cfaLibPathsRev: Cell (List String),
+    cfaPkgFlagsRev: Cell (List (String, String)),
+    cfaDepFlagsRev: Cell (List (String, String, String)),
+    cfaRtPath: Cell (Option String),
+    cfaInPath: Cell (Option String),
+    cfaJsonOut: Cell Bool,
+    cfaDocTestFlag: Cell Bool,
+    cfaContractMode: Cell String,
+    cfaVerifiedOpt: Cell Bool,
+    cfaVerifyFnsRev: Cell (List String),
+    cfaVerifyAll: Cell Bool,
+    cfaSolverBin: Cell String,
+    cfaTimeoutMs: Cell Int,
+    cfaNoImplicit: Cell Bool,
+    cfaShowHelp: Cell Bool,
+    cfaErrOpt: Cell (Option String),
+}
+
+def newCliFlagAcc(initContractMode: String): CliFlagAcc = CliFlagAcc {
+    cfaEmitIr: cellNew(false),
+    cfaDebugInfo: cellNew(false),
+    cfaSingleCgu: cellNew(false),
+    cfaNoCache: cellNew(false),
+    cfaWatchFlag: cellNew(false),
+    cfaOptLevel: cellNew(None),
+    cfaDumpCore: cellNew(None),
+    cfaCompOnly: cellNew(false),
+    cfaTarget: cellNew("native"),
+    cfaExportsRev: cellNew(Nil),
+    cfaNoMain: cellNew(false),
+    cfaBootSym: cellNew(None),
+    cfaStripFlag: cellNew(false),
+    cfaSlimRt: cellNew(false),
+    cfaNoDts: cellNew(false),
+    cfaOutPath: cellNew(None),
+    cfaSrcRoot: cellNew(None),
+    cfaLibPathsRev: cellNew(Nil),
+    cfaPkgFlagsRev: cellNew(Nil),
+    cfaDepFlagsRev: cellNew(Nil),
+    cfaRtPath: cellNew(None),
+    cfaInPath: cellNew(None),
+    cfaJsonOut: cellNew(false),
+    cfaDocTestFlag: cellNew(false),
+    cfaContractMode: cellNew(initContractMode),
+    cfaVerifiedOpt: cellNew(false),
+    cfaVerifyFnsRev: cellNew(Nil),
+    cfaVerifyAll: cellNew(false),
+    cfaSolverBin: cellNew("z3"),
+    cfaTimeoutMs: cellNew(5000),
+    cfaNoImplicit: cellNew(false),
+    cfaShowHelp: cellNew(false),
+    cfaErrOpt: cellNew(None),
+}
+
+def tryParseCommonCliFlag(acc: CliFlagAcc, a: String, idx: Int, argc: Int): Option Int =
+    if (a == "-h" || a == "--help") {
+        cellSet(acc.cfaShowHelp, true); Some(idx + 1)
+    } else if (a == "-e" || a == "--emit-llvm") {
+        cellSet(acc.cfaEmitIr, true); Some(idx + 1)
+    } else if (a == "-g" || a == "--debug") {
+        cellSet(acc.cfaDebugInfo, true); Some(idx + 1)
+    } else if (a == "--dev") {
+        cellSet(acc.cfaOptLevel, Some("0")); Some(idx + 1)
+    } else if (a == "--release") {
+        cellSet(acc.cfaOptLevel, Some("2")); Some(idx + 1)
+    } else if (a == "-O0" || a == "-O1" || a == "-O2" || a == "-O3" || a == "-Os" || a == "-Oz") {
+        cellSet(acc.cfaOptLevel, Some(strSlice(a, 2, strLen(a)))); Some(idx + 1)
+    } else if (a == "--opt") {
+        if (idx + 1 >= argc) { cellSet(acc.cfaErrOpt, Some("Missing level after '--opt' (expected 0|1|2|3|s|z)")); Some(idx + 1) }
+        else {
+            let lvl = argAt(idx + 1);
+            match normalizeOptLevel(lvl) {
+                Some(norm) -> { cellSet(acc.cfaOptLevel, Some(norm)); Some(idx + 2) },
+                None -> { cellSet(acc.cfaErrOpt, Some("Invalid optimization level '" + lvl + "' (expected 0|1|2|3|s|z)")); Some(idx + 1) },
+            }
+        }
+    } else if (strStartsWith(a, "--opt=")) {
+        let lvl = strSlice(a, 6, strLen(a));
+        match normalizeOptLevel(lvl) {
+            Some(norm) -> { cellSet(acc.cfaOptLevel, Some(norm)); Some(idx + 1) },
+            None -> { cellSet(acc.cfaErrOpt, Some("Invalid optimization level '" + lvl + "' (expected 0|1|2|3|s|z)")); Some(idx + 1) },
+        }
+    } else if (a == "-c" || a == "--compile-only") {
+        cellSet(acc.cfaCompOnly, true); Some(idx + 1)
+    } else if (a == "--no-main") {
+        cellSet(acc.cfaNoMain, true); Some(idx + 1)
+    } else if (a == "--boot-sym") {
+        if (idx + 1 >= argc) { cellSet(acc.cfaErrOpt, Some("Missing symbol after '--boot-sym'")); Some(idx + 1) }
+        else { cellSet(acc.cfaBootSym, Some(argAt(idx + 1))); Some(idx + 2) }
+    } else if (a == "--strip") {
+        cellSet(acc.cfaStripFlag, true); Some(idx + 1)
+    } else if (a == "--slim-runtime") {
+        cellSet(acc.cfaSlimRt, true); Some(idx + 1)
+    } else if (a == "--no-dts") {
+        cellSet(acc.cfaNoDts, true); Some(idx + 1)
+    } else if (a == "--dump-core") {
+        if (idx + 1 >= argc) { cellSet(acc.cfaErrOpt, Some("Missing output path after '--dump-core'")); Some(idx + 1) }
+        else { cellSet(acc.cfaDumpCore, Some(argAt(idx + 1))); Some(idx + 2) }
+    } else if (a == "--target") {
+        if (idx + 1 >= argc) { cellSet(acc.cfaErrOpt, Some("Missing target name after '--target' (native | wasm32 | wasm-gc | js | ios | ios-sim | macos-app | ios-app | ios-sim-app)")); Some(idx + 1) }
+        else {
+            let t = argAt(idx + 1);
+            if (isSupportedTarget(t)) { cellSet(acc.cfaTarget, t); Some(idx + 2) }
+            else { cellSet(acc.cfaErrOpt, Some("Unsupported target '" + t + "' (expected native, wasm32, wasm-gc, js, ios, ios-sim, macos-app, ios-app, or ios-sim-app)")); Some(idx + 1) }
+        }
+    } else if (a == "--export") {
+        if (idx + 1 >= argc) { cellSet(acc.cfaErrOpt, Some("Missing function name after '--export'")); Some(idx + 1) }
+        else { cellSet(acc.cfaExportsRev, Cons(argAt(idx + 1), cellGet(acc.cfaExportsRev))); Some(idx + 2) }
+    } else if (a == "-o" || a == "--output") {
+        if (idx + 1 >= argc) { cellSet(acc.cfaErrOpt, Some("Missing argument after '" + a + "'")); Some(idx + 1) }
+        else { cellSet(acc.cfaOutPath, Some(argAt(idx + 1))); Some(idx + 2) }
+    } else if (a == "--src-root") {
+        if (idx + 1 >= argc) { cellSet(acc.cfaErrOpt, Some("Missing directory after '--src-root'")); Some(idx + 1) }
+        else { cellSet(acc.cfaSrcRoot, Some(argAt(idx + 1))); Some(idx + 2) }
+    } else if (a == "-L" || a == "--lib-path") {
+        if (idx + 1 >= argc) { cellSet(acc.cfaErrOpt, Some("Missing directory after '" + a + "'")); Some(idx + 1) }
+        else { cellSet(acc.cfaLibPathsRev, Cons(argAt(idx + 1), cellGet(acc.cfaLibPathsRev))); Some(idx + 2) }
+    } else if (strStartsWith(a, "-L") && strLen(a) > 2) {
+        cellSet(acc.cfaLibPathsRev, Cons(strSlice(a, 2, strLen(a)), cellGet(acc.cfaLibPathsRev))); Some(idx + 1)
+    } else if (a == "--pkg") {
+        if (idx + 1 >= argc) { cellSet(acc.cfaErrOpt, Some("Missing '<id>=<dir>' after '--pkg'")); Some(idx + 1) }
+        else {
+            match parsePkgFlagSpec(argAt(idx + 1)) {
+                Ok(pair) -> cellSet(acc.cfaPkgFlagsRev, Cons(pair, cellGet(acc.cfaPkgFlagsRev))),
+                Err(e) -> cellSet(acc.cfaErrOpt, Some(e)),
+            };
+            Some(idx + 2)
+        }
+    } else if (a == "--dep") {
+        if (idx + 1 >= argc) { cellSet(acc.cfaErrOpt, Some("Missing '[from:]<alias>=<id>' after '--dep'")); Some(idx + 1) }
+        else {
+            match parseDepFlagSpec(argAt(idx + 1)) {
+                Ok(triple) -> cellSet(acc.cfaDepFlagsRev, Cons(triple, cellGet(acc.cfaDepFlagsRev))),
+                Err(e) -> cellSet(acc.cfaErrOpt, Some(e)),
+            };
+            Some(idx + 2)
+        }
+    } else if (a == "--runtime") {
+        if (idx + 1 >= argc) { cellSet(acc.cfaErrOpt, Some("Missing path after '--runtime'")); Some(idx + 1) }
+        else { cellSet(acc.cfaRtPath, Some(argAt(idx + 1))); Some(idx + 2) }
+    } else if (a == "--single-cgu") {
+        cellSet(acc.cfaSingleCgu, true); Some(idx + 1)
+    } else if (a == "--no-cache") {
+        cellSet(acc.cfaNoCache, true); Some(idx + 1)
+    } else if (a == "--contracts") {
+        if (idx + 1 >= argc) { cellSet(acc.cfaErrOpt, Some("Missing mode after '--contracts' (expected erase|check)")); Some(idx + 1) }
+        else {
+            let cm = argAt(idx + 1);
+            if (cm == "erase" || cm == "check") { cellSet(acc.cfaContractMode, cm); Some(idx + 2) }
+            else { cellSet(acc.cfaErrOpt, Some("Invalid '--contracts' mode '" + cm + "' (expected erase|check)")); Some(idx + 1) }
+        }
+    } else if (strStartsWith(a, "--contracts=")) {
+        let cm = strSlice(a, 12, strLen(a));
+        if (cm == "erase" || cm == "check") { cellSet(acc.cfaContractMode, cm); Some(idx + 1) }
+        else { cellSet(acc.cfaErrOpt, Some("Invalid '--contracts' mode '" + cm + "' (expected erase|check)")); Some(idx + 1) }
+    } else if (a == "--verified-opt") {
+        cellSet(acc.cfaVerifiedOpt, true); Some(idx + 1)
+    } else if (a == "--solver") {
+        if (idx + 1 >= argc) { cellSet(acc.cfaErrOpt, Some("Missing solver binary after '--solver'")); Some(idx + 1) }
+        else { cellSet(acc.cfaSolverBin, argAt(idx + 1)); Some(idx + 2) }
+    } else if (a == "--timeout") {
+        if (idx + 1 >= argc) { cellSet(acc.cfaErrOpt, Some("Missing milliseconds after '--timeout'")); Some(idx + 1) }
+        else match parsePosIntStr(argAt(idx + 1)) {
+            Some(ms) -> { cellSet(acc.cfaTimeoutMs, ms); Some(idx + 2) },
+            None -> { cellSet(acc.cfaErrOpt, Some("Invalid integer after '--timeout'")); Some(idx + 1) },
+        }
+    } else None
+
+def finishCliOpts(acc: CliFlagAcc, subOpt: Option String, subArgs: List String): Result CliOpts String =
+    match cellGet(acc.cfaErrOpt) {
+        Some(e) -> Err(e),
+        None -> Ok(MkCliOpts {
+            optSubcmd: subOpt,
+            optSubArgs: subArgs,
+            optEmitIr: cellGet(acc.cfaEmitIr),
+            optDebug: cellGet(acc.cfaDebugInfo),
+            optLevel: cellGet(acc.cfaOptLevel),
+            optDumpCore: cellGet(acc.cfaDumpCore),
+            optCompileOnly: cellGet(acc.cfaCompOnly),
+            optTarget: cellGet(acc.cfaTarget),
+            optExports: listRev(cellGet(acc.cfaExportsRev)),
+            optNoMain: cellGet(acc.cfaNoMain),
+            optBootSym: cellGet(acc.cfaBootSym),
+            optStrip: cellGet(acc.cfaStripFlag),
+            optSlimRuntime: cellGet(acc.cfaSlimRt),
+            optNoDts: cellGet(acc.cfaNoDts),
+            optOutPath: cellGet(acc.cfaOutPath),
+            optSrcRoot: cellGet(acc.cfaSrcRoot),
+            optLibPaths: listRev(cellGet(acc.cfaLibPathsRev)),
+            optPkgFlags: listRev(cellGet(acc.cfaPkgFlagsRev)),
+            optDepFlags: listRev(cellGet(acc.cfaDepFlagsRev)),
+            optRuntime: cellGet(acc.cfaRtPath),
+            optInput: cellGet(acc.cfaInPath),
+            optJson: cellGet(acc.cfaJsonOut),
+            optDocTest: cellGet(acc.cfaDocTestFlag),
+            optSingleCgu: cellGet(acc.cfaSingleCgu),
+            optNoCache: cellGet(acc.cfaNoCache),
+            optContracts: cellGet(acc.cfaContractMode),
+            optVerifiedOpt: cellGet(acc.cfaVerifiedOpt),
+            optVerifyFns: listRev(cellGet(acc.cfaVerifyFnsRev)),
+            optVerifyAll: cellGet(acc.cfaVerifyAll),
+            optSolver: cellGet(acc.cfaSolverBin),
+            optTimeoutMs: cellGet(acc.cfaTimeoutMs),
+            optNoImplicit: cellGet(acc.cfaNoImplicit),
+            optWatch: cellGet(acc.cfaWatchFlag),
+            optHelp: cellGet(acc.cfaShowHelp),
+        }),
+    }
+
 def parseCliArgs(): Result CliOpts String = {
     let argc = argCount();
     if (argc >= 2 && isSubcommandWord(argAt(1))) {
         let sub = argAt(1);
-        let emitIr = cellNew(false);
-        let debugInfo = cellNew(false);
-        let singleCgu = cellNew(false);
-        let noCache = cellNew(false);
-        let watchFlag = cellNew(false);
-        let optLevel: Cell (Option String) = cellNew(None);
-        let dumpCore: Cell (Option String) = cellNew(None);
-        let compOnly = cellNew(false);
-        let targetCell = cellNew("native");
-        let exportsRev: Cell (List String) = cellNew(Nil);
-        let noMain = cellNew(false);
-        let bootSym: Cell (Option String) = cellNew(None);
-        let stripFlag = cellNew(false);
-        let slimRt = cellNew(false);
-        let noDts = cellNew(false);
-        let outPath: Cell (Option String) = cellNew(None);
-        let srcRoot: Cell (Option String) = cellNew(None);
-        let libPathsRev: Cell (List String) = cellNew(Nil);
-        let pkgFlagsRev: Cell (List (String, String)) = cellNew(Nil);
-        let depFlagsRev: Cell (List (String, String, String)) = cellNew(Nil);
-        let rtPath: Cell (Option String) = cellNew(None);
-        let inPath: Cell (Option String) = cellNew(None);
-        let jsonOut = cellNew(false);
-        let docTestFlag = cellNew(false);
-        let contractMode = cellNew(if (sub == "test") "check" else "erase");
-        let verifiedOpt = cellNew(false);
-        let verifyFnsRev: Cell (List String) = cellNew(Nil);
-        let verifyAll = cellNew(false);
-        let solverBin = cellNew("z3");
-        let timeoutMs = cellNew(5000);
-        let noImplicit = cellNew(false);
-        let showHelp = cellNew(false);
+        let acc = newCliFlagAcc(if (sub == "test") "check" else "erase");
         let restArgsRev: Cell (List String) = cellNew(Nil);
         let afterDashDash = cellNew(false);
-        let errOpt: Cell (Option String) = cellNew(None);
 
         let i = cellNew(2);
-        while (cellGet(i) < argc && match cellGet(errOpt) { None -> true, Some(_) -> false }) {
-            let a = argAt(cellGet(i));
-            let hasRunInput = sub == "run" && match cellGet(inPath) { Some(_) -> true, None -> false };
+        while (cellGet(i) < argc && match cellGet(acc.cfaErrOpt) { None -> true, Some(_) -> false }) {
+            let idx = cellGet(i);
+            let a = argAt(idx);
+            let hasRunInput = sub == "run" && match cellGet(acc.cfaInPath) { Some(_) -> true, None -> false };
             if (cellGet(afterDashDash)) {
                 cellSet(restArgsRev, Cons(a, cellGet(restArgsRev)));
-                cellSet(i, cellGet(i) + 1)
+                cellSet(i, idx + 1)
             } else if (hasRunInput) {
                 if (a == "--" && match cellGet(restArgsRev) { Nil -> true, _ -> false }) {
                     cellSet(afterDashDash, true)
                 } else {
                     cellSet(restArgsRev, Cons(a, cellGet(restArgsRev)))
                 };
-                cellSet(i, cellGet(i) + 1)
+                cellSet(i, idx + 1)
             } else if (sub == "eval") {
                 if (match cellGet(restArgsRev) { Nil -> true, _ -> false } && (a == "-h" || a == "--help")) {
-                    cellSet(showHelp, true);
-                    cellSet(i, cellGet(i) + 1)
+                    cellSet(acc.cfaShowHelp, true); cellSet(i, idx + 1)
                 } else if (match cellGet(restArgsRev) { Nil -> true, _ -> false } && a == "--runtime") {
-                    if (cellGet(i) + 1 >= argc) cellSet(errOpt, Some("Missing path after '--runtime'"))
-                    else { cellSet(rtPath, Some(argAt(cellGet(i) + 1))); cellSet(i, cellGet(i) + 2) }
+                    if (idx + 1 >= argc) cellSet(acc.cfaErrOpt, Some("Missing path after '--runtime'"))
+                    else { cellSet(acc.cfaRtPath, Some(argAt(idx + 1))); cellSet(i, idx + 2) }
                 } else if (match cellGet(restArgsRev) { Nil -> true, _ -> false } && a == "--contracts") {
-                    if (cellGet(i) + 1 >= argc) cellSet(errOpt, Some("Missing mode after '--contracts' (expected erase|check)"))
+                    if (idx + 1 >= argc) cellSet(acc.cfaErrOpt, Some("Missing mode after '--contracts' (expected erase|check)"))
                     else {
-                        let cm = argAt(cellGet(i) + 1);
-                        if (cm == "erase" || cm == "check") { cellSet(contractMode, cm); cellSet(i, cellGet(i) + 2) }
-                        else cellSet(errOpt, Some("Invalid '--contracts' mode '" + cm + "' (expected erase|check)"))
+                        let cm = argAt(idx + 1);
+                        if (cm == "erase" || cm == "check") { cellSet(acc.cfaContractMode, cm); cellSet(i, idx + 2) }
+                        else cellSet(acc.cfaErrOpt, Some("Invalid '--contracts' mode '" + cm + "' (expected erase|check)"))
                     }
                 } else if (match cellGet(restArgsRev) { Nil -> true, _ -> false } && strStartsWith(a, "--contracts=")) {
                     let cm = strSlice(a, 12, strLen(a));
-                    if (cm == "erase" || cm == "check") { cellSet(contractMode, cm); cellSet(i, cellGet(i) + 1) }
-                    else cellSet(errOpt, Some("Invalid '--contracts' mode '" + cm + "' (expected erase|check)"))
+                    if (cm == "erase" || cm == "check") { cellSet(acc.cfaContractMode, cm); cellSet(i, idx + 1) }
+                    else cellSet(acc.cfaErrOpt, Some("Invalid '--contracts' mode '" + cm + "' (expected erase|check)"))
                 } else if (match cellGet(restArgsRev) { Nil -> true, _ -> false } && a == "--verified-opt") {
-                    cellSet(verifiedOpt, true);
-                    cellSet(i, cellGet(i) + 1)
+                    cellSet(acc.cfaVerifiedOpt, true); cellSet(i, idx + 1)
                 } else if (match cellGet(restArgsRev) { Nil -> true, _ -> false } && a == "--solver") {
-                    if (cellGet(i) + 1 >= argc) cellSet(errOpt, Some("Missing solver path after '--solver'"))
-                    else { cellSet(solverBin, argAt(cellGet(i) + 1)); cellSet(i, cellGet(i) + 2) }
+                    if (idx + 1 >= argc) cellSet(acc.cfaErrOpt, Some("Missing solver path after '--solver'"))
+                    else { cellSet(acc.cfaSolverBin, argAt(idx + 1)); cellSet(i, idx + 2) }
                 } else if (match cellGet(restArgsRev) { Nil -> true, _ -> false } && a == "--timeout") {
-                    if (cellGet(i) + 1 >= argc) cellSet(errOpt, Some("Missing timeout milliseconds after '--timeout'"))
-                    else match parseInt(argAt(cellGet(i) + 1)) {
+                    if (idx + 1 >= argc) cellSet(acc.cfaErrOpt, Some("Missing timeout milliseconds after '--timeout'"))
+                    else match parseInt(argAt(idx + 1)) {
                         Ok(ms) ->
-                            if (ms <= 0) cellSet(errOpt, Some("'--timeout' must be a positive integer (milliseconds)"))
-                            else { cellSet(timeoutMs, ms); cellSet(i, cellGet(i) + 2) },
-                        Err(_) -> cellSet(errOpt, Some("Invalid integer after '--timeout': " + argAt(cellGet(i) + 1))),
+                            if (ms <= 0) cellSet(acc.cfaErrOpt, Some("'--timeout' must be a positive integer (milliseconds)"))
+                            else { cellSet(acc.cfaTimeoutMs, ms); cellSet(i, idx + 2) },
+                        Err(_) -> cellSet(acc.cfaErrOpt, Some("Invalid integer after '--timeout': " + argAt(idx + 1))),
                     }
                 } else {
-                    cellSet(restArgsRev, Cons(a, cellGet(restArgsRev)));
-                    cellSet(i, cellGet(i) + 1)
+                    cellSet(restArgsRev, Cons(a, cellGet(restArgsRev))); cellSet(i, idx + 1)
                 }
             } else if (sub == "bench") {
                 if (a == "-h" || a == "--help") {
-                    cellSet(showHelp, true);
-                    cellSet(i, cellGet(i) + 1)
+                    cellSet(acc.cfaShowHelp, true); cellSet(i, idx + 1)
                 } else if (a == "--json") {
-                    cellSet(jsonOut, true);
-                    cellSet(i, cellGet(i) + 1)
+                    cellSet(acc.cfaJsonOut, true); cellSet(i, idx + 1)
                 } else if (a == "--runtime") {
-                    if (cellGet(i) + 1 >= argc) cellSet(errOpt, Some("Missing path after '--runtime'"))
-                    else { cellSet(rtPath, Some(argAt(cellGet(i) + 1))); cellSet(i, cellGet(i) + 2) }
+                    if (idx + 1 >= argc) cellSet(acc.cfaErrOpt, Some("Missing path after '--runtime'"))
+                    else { cellSet(acc.cfaRtPath, Some(argAt(idx + 1))); cellSet(i, idx + 2) }
                 } else {
-                    cellSet(restArgsRev, Cons(a, cellGet(restArgsRev)));
-                    cellSet(i, cellGet(i) + 1)
+                    cellSet(restArgsRev, Cons(a, cellGet(restArgsRev))); cellSet(i, idx + 1)
                 }
             } else if (sub == "init" || sub == "add" || sub == "remove" || sub == "fetch" || sub == "update" || sub == "doc" || sub == "fmt" || sub == "guide" || sub == "lsp") {
-                if (a == "-h" || a == "--help") {
-                    cellSet(showHelp, true)
-                } else {
-                    cellSet(restArgsRev, Cons(a, cellGet(restArgsRev)))
-                };
-                cellSet(i, cellGet(i) + 1)
+                if (a == "-h" || a == "--help") cellSet(acc.cfaShowHelp, true)
+                else cellSet(restArgsRev, Cons(a, cellGet(restArgsRev)));
+                cellSet(i, idx + 1)
             } else if (a == "--") {
-                cellSet(afterDashDash, true);
-                cellSet(i, cellGet(i) + 1)
-            } else if (a == "-h" || a == "--help") {
-                cellSet(showHelp, true);
-                cellSet(i, cellGet(i) + 1)
+                cellSet(afterDashDash, true); cellSet(i, idx + 1)
             } else if (a == "--json") {
-                cellSet(jsonOut, true);
-                cellSet(i, cellGet(i) + 1)
-            } else if (a == "-e" || a == "--emit-llvm") {
-                cellSet(emitIr, true);
-                cellSet(i, cellGet(i) + 1)
-            } else if (a == "-g" || a == "--debug") {
-                cellSet(debugInfo, true);
-                cellSet(i, cellGet(i) + 1)
-            } else if (a == "--dev") {
-                cellSet(optLevel, Some("0"));
-                cellSet(i, cellGet(i) + 1)
-            } else if (a == "--release") {
-                cellSet(optLevel, Some("2"));
-                cellSet(i, cellGet(i) + 1)
-            } else if (a == "-O0" || a == "-O1" || a == "-O2" || a == "-O3" || a == "-Os" || a == "-Oz") {
-                cellSet(optLevel, Some(strSlice(a, 2, strLen(a))));
-                cellSet(i, cellGet(i) + 1)
-            } else if (a == "--opt") {
-                if (cellGet(i) + 1 >= argc) cellSet(errOpt, Some("Missing level after '--opt' (expected 0|1|2|3|s|z)"))
-                else {
-                    let lvl = argAt(cellGet(i) + 1);
-                    match normalizeOptLevel(lvl) {
-                        Some(norm) -> { cellSet(optLevel, Some(norm)); cellSet(i, cellGet(i) + 2) },
-                        None -> cellSet(errOpt, Some("Invalid optimization level '" + lvl + "' (expected 0|1|2|3|s|z)")),
-                    }
-                }
-            } else if (strStartsWith(a, "--opt=")) {
-                let lvl = strSlice(a, 6, strLen(a));
-                match normalizeOptLevel(lvl) {
-                    Some(norm) -> { cellSet(optLevel, Some(norm)); cellSet(i, cellGet(i) + 1) },
-                    None -> cellSet(errOpt, Some("Invalid optimization level '" + lvl + "' (expected 0|1|2|3|s|z)")),
-                }
-            } else if (a == "-c" || a == "--compile-only") {
-                cellSet(compOnly, true);
-                cellSet(i, cellGet(i) + 1)
-            } else if (a == "--no-main") {
-                cellSet(noMain, true);
-                cellSet(i, cellGet(i) + 1)
-            } else if (a == "--boot-sym") {
-                if (cellGet(i) + 1 >= argc) cellSet(errOpt, Some("Missing symbol after '--boot-sym'"))
-                else { cellSet(bootSym, Some(argAt(cellGet(i) + 1))); cellSet(i, cellGet(i) + 2) }
-            } else if (a == "--strip") {
-                cellSet(stripFlag, true);
-                cellSet(i, cellGet(i) + 1)
-            } else if (a == "--slim-runtime") {
-                cellSet(slimRt, true);
-                cellSet(i, cellGet(i) + 1)
-            } else if (a == "--no-dts") {
-                cellSet(noDts, true);
-                cellSet(i, cellGet(i) + 1)
-            } else if (a == "--dump-core") {
-                if (cellGet(i) + 1 >= argc) cellSet(errOpt, Some("Missing output path after '--dump-core'"))
-                else { cellSet(dumpCore, Some(argAt(cellGet(i) + 1))); cellSet(i, cellGet(i) + 2) }
-            } else if (a == "--target") {
-                if (cellGet(i) + 1 >= argc) cellSet(errOpt, Some("Missing target name after '--target' (native | wasm32 | wasm-gc | js | ios | ios-sim | macos-app | ios-app | ios-sim-app)"))
-                else {
-                    let t = argAt(cellGet(i) + 1);
-                    if (isSupportedTarget(t)) { cellSet(targetCell, t); cellSet(i, cellGet(i) + 2) }
-                    else cellSet(errOpt, Some("Unsupported target '" + t + "' (expected native, wasm32, wasm-gc, js, ios, ios-sim, macos-app, ios-app, or ios-sim-app)"))
-                }
-            } else if (a == "--export") {
-                if (cellGet(i) + 1 >= argc) cellSet(errOpt, Some("Missing function name after '--export'"))
-                else { cellSet(exportsRev, Cons(argAt(cellGet(i) + 1), cellGet(exportsRev))); cellSet(i, cellGet(i) + 2) }
-            } else if (a == "-o" || a == "--output") {
-                if (cellGet(i) + 1 >= argc) cellSet(errOpt, Some("Missing argument after '" + a + "'"))
-                else { cellSet(outPath, Some(argAt(cellGet(i) + 1))); cellSet(i, cellGet(i) + 2) }
-            } else if (a == "--src-root") {
-                if (cellGet(i) + 1 >= argc) cellSet(errOpt, Some("Missing directory after '--src-root'"))
-                else { cellSet(srcRoot, Some(argAt(cellGet(i) + 1))); cellSet(i, cellGet(i) + 2) }
-            } else if (a == "-L" || a == "--lib-path") {
-                if (cellGet(i) + 1 >= argc) cellSet(errOpt, Some("Missing directory after '" + a + "'"))
-                else { cellSet(libPathsRev, Cons(argAt(cellGet(i) + 1), cellGet(libPathsRev))); cellSet(i, cellGet(i) + 2) }
-            } else if (strStartsWith(a, "-L") && strLen(a) > 2) {
-                cellSet(libPathsRev, Cons(strSlice(a, 2, strLen(a)), cellGet(libPathsRev)));
-                cellSet(i, cellGet(i) + 1)
-            } else if (a == "--pkg") {
-                if (cellGet(i) + 1 >= argc) cellSet(errOpt, Some("Missing '<id>=<dir>' after '--pkg'"))
-                else {
-                    match parsePkgFlagSpec(argAt(cellGet(i) + 1)) {
-                        Ok(pair) -> cellSet(pkgFlagsRev, Cons(pair, cellGet(pkgFlagsRev))),
-                        Err(e) -> cellSet(errOpt, Some(e)),
-                    };
-                    cellSet(i, cellGet(i) + 2)
-                }
-            } else if (a == "--dep") {
-                if (cellGet(i) + 1 >= argc) cellSet(errOpt, Some("Missing '[from:]<alias>=<id>' after '--dep'"))
-                else {
-                    match parseDepFlagSpec(argAt(cellGet(i) + 1)) {
-                        Ok(triple) -> cellSet(depFlagsRev, Cons(triple, cellGet(depFlagsRev))),
-                        Err(e) -> cellSet(errOpt, Some(e)),
-                    };
-                    cellSet(i, cellGet(i) + 2)
-                }
-            } else if (a == "--runtime") {
-                if (cellGet(i) + 1 >= argc) cellSet(errOpt, Some("Missing path after '--runtime'"))
-                else { cellSet(rtPath, Some(argAt(cellGet(i) + 1))); cellSet(i, cellGet(i) + 2) }
-            } else if (a == "--single-cgu") {
-                cellSet(singleCgu, true);
-                cellSet(i, cellGet(i) + 1)
-            } else if (a == "--no-cache") {
-                cellSet(noCache, true);
-                cellSet(i, cellGet(i) + 1)
+                cellSet(acc.cfaJsonOut, true); cellSet(i, idx + 1)
             } else if ((a == "--watch" || a == "-w") && (sub == "test" || sub == "run")) {
-                cellSet(watchFlag, true);
-                cellSet(i, cellGet(i) + 1)
+                cellSet(acc.cfaWatchFlag, true); cellSet(i, idx + 1)
             } else if (sub == "test" && a == "--doc") {
-                cellSet(docTestFlag, true);
-                cellSet(i, cellGet(i) + 1)
+                cellSet(acc.cfaDocTestFlag, true); cellSet(i, idx + 1)
             } else if (sub == "test" && a == "--filter") {
-                if (cellGet(i) + 1 >= argc) cellSet(errOpt, Some("Missing pattern after '--filter'"))
+                if (idx + 1 >= argc) cellSet(acc.cfaErrOpt, Some("Missing pattern after '--filter'"))
                 else {
                     cellSet(restArgsRev, Cons(a, cellGet(restArgsRev)));
-                    cellSet(restArgsRev, Cons(argAt(cellGet(i) + 1), cellGet(restArgsRev)));
-                    cellSet(i, cellGet(i) + 2)
+                    cellSet(restArgsRev, Cons(argAt(idx + 1), cellGet(restArgsRev)));
+                    cellSet(i, idx + 2)
                 }
             } else if (sub == "test" && a == "--timeout") {
-                if (cellGet(i) + 1 >= argc) cellSet(errOpt, Some("Missing milliseconds after '--timeout'"))
+                if (idx + 1 >= argc) cellSet(acc.cfaErrOpt, Some("Missing milliseconds after '--timeout'"))
                 else {
                     cellSet(restArgsRev, Cons(a, cellGet(restArgsRev)));
-                    cellSet(restArgsRev, Cons(argAt(cellGet(i) + 1), cellGet(restArgsRev)));
-                    cellSet(i, cellGet(i) + 2)
+                    cellSet(restArgsRev, Cons(argAt(idx + 1), cellGet(restArgsRev)));
+                    cellSet(i, idx + 2)
                 }
-            } else if (a == "--contracts") {
-                if (cellGet(i) + 1 >= argc) cellSet(errOpt, Some("Missing mode after '--contracts' (expected erase|check)"))
-                else {
-                    let cm = argAt(cellGet(i) + 1);
-                    if (cm == "erase" || cm == "check") { cellSet(contractMode, cm); cellSet(i, cellGet(i) + 2) }
-                    else cellSet(errOpt, Some("Invalid '--contracts' mode '" + cm + "' (expected erase|check)"))
-                }
-            } else if (strStartsWith(a, "--contracts=")) {
-                let cm = strSlice(a, 12, strLen(a));
-                if (cm == "erase" || cm == "check") { cellSet(contractMode, cm); cellSet(i, cellGet(i) + 1) }
-                else cellSet(errOpt, Some("Invalid '--contracts' mode '" + cm + "' (expected erase|check)"))
-            } else if (a == "--verified-opt") {
-                cellSet(verifiedOpt, true);
-                cellSet(i, cellGet(i) + 1)
             } else if (a == "--fn") {
-                if (cellGet(i) + 1 >= argc) cellSet(errOpt, Some("Missing function name after '--fn'"))
-                else { cellSet(verifyFnsRev, Cons(argAt(cellGet(i) + 1), cellGet(verifyFnsRev))); cellSet(i, cellGet(i) + 2) }
+                if (idx + 1 >= argc) cellSet(acc.cfaErrOpt, Some("Missing function name after '--fn'"))
+                else { cellSet(acc.cfaVerifyFnsRev, Cons(argAt(idx + 1), cellGet(acc.cfaVerifyFnsRev))); cellSet(i, idx + 2) }
             } else if (strStartsWith(a, "--fn=")) {
                 let fnm = strSlice(a, 5, strLen(a));
-                if (strLen(fnm) == 0) cellSet(errOpt, Some("Empty function name after '--fn='"))
-                else { cellSet(verifyFnsRev, Cons(fnm, cellGet(verifyFnsRev))); cellSet(i, cellGet(i) + 1) }
-            } else if (a == "--solver") {
-                if (cellGet(i) + 1 >= argc) cellSet(errOpt, Some("Missing solver binary after '--solver'"))
-                else { cellSet(solverBin, argAt(cellGet(i) + 1)); cellSet(i, cellGet(i) + 2) }
-            } else if (a == "--timeout") {
-                if (cellGet(i) + 1 >= argc) cellSet(errOpt, Some("Missing milliseconds after '--timeout'"))
-                else match parsePosIntStr(argAt(cellGet(i) + 1)) {
-                    Some(ms) -> { cellSet(timeoutMs, ms); cellSet(i, cellGet(i) + 2) },
-                    None -> cellSet(errOpt, Some("Invalid integer after '--timeout'")),
-                }
+                if (strLen(fnm) == 0) cellSet(acc.cfaErrOpt, Some("Empty function name after '--fn='"))
+                else { cellSet(acc.cfaVerifyFnsRev, Cons(fnm, cellGet(acc.cfaVerifyFnsRev))); cellSet(i, idx + 1) }
             } else if (a == "--no-implicit") {
-                cellSet(noImplicit, true);
-                cellSet(i, cellGet(i) + 1)
+                cellSet(acc.cfaNoImplicit, true); cellSet(i, idx + 1)
             } else if (sub == "verify" && a == "--all") {
-                cellSet(verifyAll, true);
-                cellSet(i, cellGet(i) + 1)
-            } else if ((sub == "run" || sub == "check" || sub == "verify") && match cellGet(inPath) { None -> true, Some(_) -> false } && !strStartsWith(a, "-")) {
-                cellSet(inPath, Some(a));
-                cellSet(i, cellGet(i) + 1)
-            } else if ((sub == "build" || sub == "test" || sub == "check" || sub == "verify") && strLen(a) > 0 && strByteAt(a, 0) == 45) {
-                cellSet(errOpt, Some("Unknown option: '" + a + "'"))
-            } else {
-                cellSet(restArgsRev, Cons(a, cellGet(restArgsRev)));
-                cellSet(i, cellGet(i) + 1)
+                cellSet(acc.cfaVerifyAll, true); cellSet(i, idx + 1)
+            } else match tryParseCommonCliFlag(acc, a, idx, argc) {
+                Some(nextIdx) -> cellSet(i, nextIdx),
+                None ->
+                    if ((sub == "run" || sub == "check" || sub == "verify") && match cellGet(acc.cfaInPath) { None -> true, Some(_) -> false } && !strStartsWith(a, "-")) {
+                        cellSet(acc.cfaInPath, Some(a)); cellSet(i, idx + 1)
+                    } else if ((sub == "build" || sub == "test" || sub == "check" || sub == "verify") && strLen(a) > 0 && strByteAt(a, 0) == 45) {
+                        cellSet(acc.cfaErrOpt, Some("Unknown option: '" + a + "'"))
+                    } else {
+                        cellSet(restArgsRev, Cons(a, cellGet(restArgsRev))); cellSet(i, idx + 1)
+                    },
             }
         };
-
-        match cellGet(errOpt) {
-            Some(e) -> Err(e),
-            None -> Ok(MkCliOpts {
-                optSubcmd: Some(sub),
-                optSubArgs: listRev(cellGet(restArgsRev)),
-                optEmitIr: cellGet(emitIr),
-                optDebug: cellGet(debugInfo),
-                optLevel: cellGet(optLevel),
-                optDumpCore: cellGet(dumpCore),
-                optCompileOnly: cellGet(compOnly),
-                optTarget: cellGet(targetCell),
-                optExports: listRev(cellGet(exportsRev)),
-                optNoMain: cellGet(noMain),
-                optBootSym: cellGet(bootSym),
-                optStrip: cellGet(stripFlag),
-                optSlimRuntime: cellGet(slimRt),
-                optNoDts: cellGet(noDts),
-                optOutPath: cellGet(outPath),
-                optSrcRoot: cellGet(srcRoot),
-                optLibPaths: listRev(cellGet(libPathsRev)),
-                optPkgFlags: listRev(cellGet(pkgFlagsRev)),
-                optDepFlags: listRev(cellGet(depFlagsRev)),
-                optRuntime: cellGet(rtPath),
-                optInput: cellGet(inPath),
-                optJson: cellGet(jsonOut),
-                optDocTest: cellGet(docTestFlag),
-                optSingleCgu: cellGet(singleCgu),
-                optNoCache: cellGet(noCache),
-                optContracts: cellGet(contractMode),
-                optVerifiedOpt: cellGet(verifiedOpt),
-                optVerifyFns: listRev(cellGet(verifyFnsRev)),
-                optVerifyAll: cellGet(verifyAll),
-                optSolver: cellGet(solverBin),
-                optTimeoutMs: cellGet(timeoutMs),
-                optNoImplicit: cellGet(noImplicit),
-                optWatch: cellGet(watchFlag),
-                optHelp: cellGet(showHelp),
-            }),
-        }
+        finishCliOpts(acc, Some(sub), listRev(cellGet(restArgsRev)))
     } else {
-        let emitIr = cellNew(false);
-        let debugInfo = cellNew(false);
-        let singleCgu = cellNew(false);
-        let noCache = cellNew(false);
-        let optLevel: Cell (Option String) = cellNew(None);
-        let dumpCore: Cell (Option String) = cellNew(None);
-        let compOnly = cellNew(false);
-        let targetCell = cellNew("native");
-        let exportsRev: Cell (List String) = cellNew(Nil);
-        let noMain = cellNew(false);
-        let bootSym: Cell (Option String) = cellNew(None);
-        let stripFlag = cellNew(false);
-        let slimRt = cellNew(false);
-        let noDts = cellNew(false);
-        let outPath: Cell (Option String) = cellNew(None);
-        let srcRoot: Cell (Option String) = cellNew(None);
-        let libPathsRev: Cell (List String) = cellNew(Nil);
-        let pkgFlagsRev: Cell (List (String, String)) = cellNew(Nil);
-        let depFlagsRev: Cell (List (String, String, String)) = cellNew(Nil);
-        let contractMode = cellNew("erase");
-        let verifiedOpt = cellNew(false);
-        let solverBin = cellNew("z3");
-        let timeoutMs = cellNew(5000);
-        let rtPath: Cell (Option String) = cellNew(None);
-        let inPath: Cell (Option String) = cellNew(None);
-        let showHelp = cellNew(false);
-        let errOpt: Cell (Option String) = cellNew(None);
-
+        let acc = newCliFlagAcc("erase");
         let i = cellNew(1);
-        while (cellGet(i) < argc && match cellGet(errOpt) { None -> true, Some(_) -> false }) {
-            let a = argAt(cellGet(i));
-            if (a == "-h" || a == "--help") {
-                cellSet(showHelp, true);
-                cellSet(i, cellGet(i) + 1)
-            } else if (a == "-e" || a == "--emit-llvm") {
-                cellSet(emitIr, true);
-                cellSet(i, cellGet(i) + 1)
-            } else if (a == "-g" || a == "--debug") {
-                cellSet(debugInfo, true);
-                cellSet(i, cellGet(i) + 1)
-            } else if (a == "--dev") {
-                cellSet(optLevel, Some("0"));
-                cellSet(i, cellGet(i) + 1)
-            } else if (a == "--release") {
-                cellSet(optLevel, Some("2"));
-                cellSet(i, cellGet(i) + 1)
-            } else if (a == "-O0" || a == "-O1" || a == "-O2" || a == "-O3" || a == "-Os" || a == "-Oz") {
-                cellSet(optLevel, Some(strSlice(a, 2, strLen(a))));
-                cellSet(i, cellGet(i) + 1)
-            } else if (a == "--opt") {
-                if (cellGet(i) + 1 >= argc) cellSet(errOpt, Some("Missing level after '--opt' (expected 0|1|2|3|s|z)"))
-                else {
-                    let lvl = argAt(cellGet(i) + 1);
-                    match normalizeOptLevel(lvl) {
-                        Some(norm) -> { cellSet(optLevel, Some(norm)); cellSet(i, cellGet(i) + 2) },
-                        None -> cellSet(errOpt, Some("Invalid optimization level '" + lvl + "' (expected 0|1|2|3|s|z)")),
-                    }
-                }
-            } else if (strStartsWith(a, "--opt=")) {
-                let lvl = strSlice(a, 6, strLen(a));
-                match normalizeOptLevel(lvl) {
-                    Some(norm) -> { cellSet(optLevel, Some(norm)); cellSet(i, cellGet(i) + 1) },
-                    None -> cellSet(errOpt, Some("Invalid optimization level '" + lvl + "' (expected 0|1|2|3|s|z)")),
-                }
-            } else if (a == "--no-main") {
-                cellSet(noMain, true);
-                cellSet(i, cellGet(i) + 1)
-            } else if (a == "--boot-sym") {
-                if (cellGet(i) + 1 >= argc) cellSet(errOpt, Some("Missing symbol name after '--boot-sym'"))
-                else { cellSet(bootSym, Some(argAt(cellGet(i) + 1))); cellSet(i, cellGet(i) + 2) }
-            } else if (a == "--strip") {
-                cellSet(stripFlag, true);
-                cellSet(i, cellGet(i) + 1)
-            } else if (a == "--slim-runtime") {
-                cellSet(slimRt, true);
-                cellSet(i, cellGet(i) + 1)
-            } else if (a == "--no-dts") {
-                cellSet(noDts, true);
-                cellSet(i, cellGet(i) + 1)
-            } else if (a == "--dump-core") {
-                if (cellGet(i) + 1 >= argc) cellSet(errOpt, Some("Missing output path after '--dump-core'"))
-                else { cellSet(dumpCore, Some(argAt(cellGet(i) + 1))); cellSet(i, cellGet(i) + 2) }
-            } else if (a == "--target") {
-                if (cellGet(i) + 1 >= argc) cellSet(errOpt, Some("Missing target name after '--target' (native | wasm32 | wasm-gc | js | ios | ios-sim | macos-app | ios-app | ios-sim-app)"))
-                else {
-                    let t = argAt(cellGet(i) + 1);
-                    if (isSupportedTarget(t)) { cellSet(targetCell, t); cellSet(i, cellGet(i) + 2) }
-                    else cellSet(errOpt, Some("Unsupported target '" + t + "' (expected native, wasm32, wasm-gc, js, ios, ios-sim, macos-app, ios-app, or ios-sim-app)"))
-                }
-            } else if (a == "--export") {
-                if (cellGet(i) + 1 >= argc) cellSet(errOpt, Some("Missing function name after '--export'"))
-                else { cellSet(exportsRev, Cons(argAt(cellGet(i) + 1), cellGet(exportsRev))); cellSet(i, cellGet(i) + 2) }
-            } else if (a == "-c" || a == "--compile-only") {
-                cellSet(compOnly, true);
-                cellSet(i, cellGet(i) + 1)
-            } else if (a == "-o" || a == "--output") {
-                if (cellGet(i) + 1 >= argc) cellSet(errOpt, Some("Missing argument after '" + a + "'"))
-                else { cellSet(outPath, Some(argAt(cellGet(i) + 1))); cellSet(i, cellGet(i) + 2) }
-            } else if (a == "--src-root") {
-                if (cellGet(i) + 1 >= argc) cellSet(errOpt, Some("Missing directory after '--src-root'"))
-                else { cellSet(srcRoot, Some(argAt(cellGet(i) + 1))); cellSet(i, cellGet(i) + 2) }
-            } else if (a == "-L" || a == "--lib-path") {
-                if (cellGet(i) + 1 >= argc) cellSet(errOpt, Some("Missing directory after '" + a + "'"))
-                else { cellSet(libPathsRev, Cons(argAt(cellGet(i) + 1), cellGet(libPathsRev))); cellSet(i, cellGet(i) + 2) }
-            } else if (strStartsWith(a, "-L") && strLen(a) > 2) {
-                cellSet(libPathsRev, Cons(strSlice(a, 2, strLen(a)), cellGet(libPathsRev)));
-                cellSet(i, cellGet(i) + 1)
-            } else if (a == "--pkg") {
-                if (cellGet(i) + 1 >= argc) cellSet(errOpt, Some("Missing '<id>=<dir>' after '--pkg'"))
-                else {
-                    match parsePkgFlagSpec(argAt(cellGet(i) + 1)) {
-                        Ok(pair) -> cellSet(pkgFlagsRev, Cons(pair, cellGet(pkgFlagsRev))),
-                        Err(e) -> cellSet(errOpt, Some(e)),
-                    };
-                    cellSet(i, cellGet(i) + 2)
-                }
-            } else if (a == "--dep") {
-                if (cellGet(i) + 1 >= argc) cellSet(errOpt, Some("Missing '[from:]<alias>=<id>' after '--dep'"))
-                else {
-                    match parseDepFlagSpec(argAt(cellGet(i) + 1)) {
-                        Ok(triple) -> cellSet(depFlagsRev, Cons(triple, cellGet(depFlagsRev))),
-                        Err(e) -> cellSet(errOpt, Some(e)),
-                    };
-                    cellSet(i, cellGet(i) + 2)
-                }
-            } else if (a == "--runtime") {
-                if (cellGet(i) + 1 >= argc) cellSet(errOpt, Some("Missing archive path after '--runtime'"))
-                else { cellSet(rtPath, Some(argAt(cellGet(i) + 1))); cellSet(i, cellGet(i) + 2) }
-            } else if (a == "--single-cgu") {
-                cellSet(singleCgu, true);
-                cellSet(i, cellGet(i) + 1)
-            } else if (a == "--no-cache") {
-                cellSet(noCache, true);
-                cellSet(i, cellGet(i) + 1)
-            } else if (a == "--contracts") {
-                if (cellGet(i) + 1 >= argc) cellSet(errOpt, Some("Missing mode after '--contracts' (expected erase|check)"))
-                else {
-                    let cm = argAt(cellGet(i) + 1);
-                    if (cm == "erase" || cm == "check") { cellSet(contractMode, cm); cellSet(i, cellGet(i) + 2) }
-                    else cellSet(errOpt, Some("Invalid '--contracts' mode '" + cm + "' (expected erase|check)"))
-                }
-            } else if (strStartsWith(a, "--contracts=")) {
-                let cm = strSlice(a, 12, strLen(a));
-                if (cm == "erase" || cm == "check") { cellSet(contractMode, cm); cellSet(i, cellGet(i) + 1) }
-                else cellSet(errOpt, Some("Invalid '--contracts' mode '" + cm + "' (expected erase|check)"))
-            } else if (a == "--verified-opt") {
-                cellSet(verifiedOpt, true);
-                cellSet(i, cellGet(i) + 1)
-            } else if (a == "--solver") {
-                if (cellGet(i) + 1 >= argc) cellSet(errOpt, Some("Missing solver binary after '--solver'"))
-                else { cellSet(solverBin, argAt(cellGet(i) + 1)); cellSet(i, cellGet(i) + 2) }
-            } else if (a == "--timeout") {
-                if (cellGet(i) + 1 >= argc) cellSet(errOpt, Some("Missing milliseconds after '--timeout'"))
-                else match parsePosIntStr(argAt(cellGet(i) + 1)) {
-                    Some(ms) -> { cellSet(timeoutMs, ms); cellSet(i, cellGet(i) + 2) },
-                    None -> cellSet(errOpt, Some("Invalid integer after '--timeout'")),
-                }
-            } else if (strLen(a) > 0 && strByteAt(a, 0) == 45) {
-                cellSet(errOpt, Some("Unknown option: '" + a + "'"))
-            } else {
-                cellSet(inPath, Some(a));
-                cellSet(i, cellGet(i) + 1)
+        while (cellGet(i) < argc && match cellGet(acc.cfaErrOpt) { None -> true, Some(_) -> false }) {
+            let idx = cellGet(i);
+            let a = argAt(idx);
+            match tryParseCommonCliFlag(acc, a, idx, argc) {
+                Some(nextIdx) -> cellSet(i, nextIdx),
+                None ->
+                    if (strLen(a) > 0 && strByteAt(a, 0) == 45) {
+                        cellSet(acc.cfaErrOpt, Some("Unknown option: '" + a + "'"))
+                    } else {
+                        cellSet(acc.cfaInPath, Some(a)); cellSet(i, idx + 1)
+                    },
             }
         };
-
-        match cellGet(errOpt) {
-            Some(e) -> Err(e),
-            None -> Ok(MkCliOpts {
-                optSubcmd: None,
-                optSubArgs: Nil,
-                optEmitIr: cellGet(emitIr),
-                optDebug: cellGet(debugInfo),
-                optLevel: cellGet(optLevel),
-                optDumpCore: cellGet(dumpCore),
-                optCompileOnly: cellGet(compOnly),
-                optTarget: cellGet(targetCell),
-                optExports: listRev(cellGet(exportsRev)),
-                optNoMain: cellGet(noMain),
-                optBootSym: cellGet(bootSym),
-                optStrip: cellGet(stripFlag),
-                optSlimRuntime: cellGet(slimRt),
-                optNoDts: cellGet(noDts),
-                optOutPath: cellGet(outPath),
-                optSrcRoot: cellGet(srcRoot),
-                optLibPaths: listRev(cellGet(libPathsRev)),
-                optPkgFlags: listRev(cellGet(pkgFlagsRev)),
-                optDepFlags: listRev(cellGet(depFlagsRev)),
-                optRuntime: cellGet(rtPath),
-                optInput: cellGet(inPath),
-                optJson: false,
-                optDocTest: false,
-                optSingleCgu: cellGet(singleCgu),
-                optNoCache: cellGet(noCache),
-                optContracts: cellGet(contractMode),
-                optVerifiedOpt: cellGet(verifiedOpt),
-                optVerifyFns: Nil,
-                optVerifyAll: false,
-                optSolver: cellGet(solverBin),
-                optTimeoutMs: cellGet(timeoutMs),
-                optNoImplicit: false,
-                optWatch: false,
-                optHelp: cellGet(showHelp),
-            }),
-        }
+        finishCliOpts(acc, None, Nil)
     }
 }
 
@@ -1661,6 +1492,28 @@ def dtsPathForJsOut(outJs: String): String = {
     else outJs + ".d.ts"
 }
 
+def lowerTargetCoreForEmit(
+    entryFile: String,
+    useProjectLoader: Bool,
+    rootSpec: PkgSpec,
+    extSpecs: List PkgSpec,
+    libPaths: List String,
+    dumpCoreOpt: Option String,
+    tc: TargetCfg
+): Result (CoreProgram, List String) String = {
+    let rawDefs = loadEntryProgramDefs(entryFile, useProjectLoader, rootSpec, extSpecs, libPaths)?;
+    let inf = inferProgram(rawDefs)?;
+    let effOpt = match tc.tcOptLevel { Some(lvl) -> lvl, None -> cellGet(gOptLevel) };
+    let cm = cellGet(gContractMode);
+    let coreProg = lowerToCoreOptMode(inf, true, effOpt != "0" && cm != "keep", cm)?;
+    maybeDumpCoreIr(coreProg, dumpCoreOpt)?;
+    let effExports = match tc.tcExports {
+        Nil -> collectRootPubFnNames(rawDefs, coreProg),
+        es -> es,
+    };
+    Ok((coreProg, effExports))
+}
+
 def compileWithPkgSpecsToJs(
     entryFile: String,
     useProjectLoader: Bool,
@@ -1671,16 +1524,7 @@ def compileWithPkgSpecsToJs(
     tc: TargetCfg,
     outJsPath: String
 ): Result Void String = {
-    let rawDefs = loadEntryProgramDefs(entryFile, useProjectLoader, rootSpec, extSpecs, libPaths)?;
-    let inf = inferProgram(rawDefs)?;
-    let effOptJs = match tc.tcOptLevel { Some(lvl) -> lvl, None -> cellGet(gOptLevel) };
-    let cmJs = cellGet(gContractMode);
-    let coreProg = lowerToCoreOptMode(inf, true, effOptJs != "0" && cmJs != "keep", cmJs)?;
-    maybeDumpCoreIr(coreProg, dumpCoreOpt)?;
-    let effExports = match tc.tcExports {
-        Nil -> collectRootPubFnNames(rawDefs, coreProg),
-        es -> es,
-    };
+    let (coreProg, effExports) = lowerTargetCoreForEmit(entryFile, useProjectLoader, rootSpec, extSpecs, libPaths, dumpCoreOpt, tc)?;
     let jsCode = emitProgramJs(coreProg, effExports, tc.tcOwnsMain);
     writeFile(outJsPath, jsCode)?;
     if (tc.tcEmitDts) {
@@ -1706,16 +1550,7 @@ def compileWithPkgSpecsToWasmGc(
     tc: TargetCfg,
     outWasmPath: String
 ): Result Void String = {
-    let rawDefs = loadEntryProgramDefs(entryFile, useProjectLoader, rootSpec, extSpecs, libPaths)?;
-    let inf = inferProgram(rawDefs)?;
-    let effOptWgc = match tc.tcOptLevel { Some(lvl) -> lvl, None -> cellGet(gOptLevel) };
-    let cmWgc = cellGet(gContractMode);
-    let coreProg = lowerToCoreOptMode(inf, true, effOptWgc != "0" && cmWgc != "keep", cmWgc)?;
-    maybeDumpCoreIr(coreProg, dumpCoreOpt)?;
-    let effExports = match tc.tcExports {
-        Nil -> collectRootPubFnNames(rawDefs, coreProg),
-        es -> es,
-    };
+    let (coreProg, effExports) = lowerTargetCoreForEmit(entryFile, useProjectLoader, rootSpec, extSpecs, libPaths, dumpCoreOpt, tc)?;
     let wasmBuf = emitProgramWasmGc(coreProg, effExports, tc.tcOwnsMain)?;
     writeWasmGcBinary(outWasmPath, wasmBuf)?;
     let glueJs = emitProgramWasmGcGlue(coreProg, pathBasename(outWasmPath), effExports, tc.tcOwnsMain);
