@@ -4107,6 +4107,7 @@ PASS=$((PASS + 1))
 
 # 39. Built-in Language Server (`geisha lsp`) JSON-RPC 2.0 stdio round-trip
 "$PYTHON" tests/test_lsp.py "$GEISHA_BIN"
+"$PYTHON" tests/test_lint.py "$GEISHA_BIN"
 "$PYTHON" tests/test_watch.py "$GEISHA_BIN"
 PASS=$((PASS + 1))
 

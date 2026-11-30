@@ -37,6 +37,7 @@ use doc.cmdDoc
 use doctest.cmdDocTest
 use bench.cmdBench
 use fmt.cmdFmt
+use lint.{LintDiag, lintProgram, formatLintText, formatLintJson, applyLintFixes}
 use lsp.cmdLsp
 use verify.{verifyCoreProgramWithScopes, collectUserVerifyFnNamesWithScopes, computeVerifiedSafeFns}
 use diag.{isFormattedDiag, diagReset, diagRegisteredFiles, MkSourceFile}
@@ -123,6 +124,8 @@ data CliOpts {
         optSolver: String,
         optTimeoutMs: Int,
         optNoImplicit: Bool,
+        optFix: Bool,
+        optDenyWarnings: Bool,
         optWatch: Bool,
         optHelp: Bool,
     },
@@ -163,6 +166,7 @@ def isSubcommandWord(w: String): Bool =
     || w == "update"
     || w == "build"
     || w == "check"
+    || w == "lint"
     || w == "verify"
     || w == "run"
     || w == "eval"
@@ -238,6 +242,8 @@ def parseCliArgs(): Result CliOpts String = {
         let solverBin = cellNew("z3");
         let timeoutMs = cellNew(5000);
         let noImplicit = cellNew(false);
+        let fixFlag = cellNew(false);
+        let denyWarnings = cellNew(false);
         let showHelp = cellNew(false);
         let restArgsRev: Cell (List String) = cellNew(Nil);
         let afterDashDash = cellNew(false);
@@ -476,13 +482,19 @@ def parseCliArgs(): Result CliOpts String = {
             } else if (a == "--no-implicit") {
                 cellSet(noImplicit, true);
                 cellSet(i, cellGet(i) + 1)
+            } else if (sub == "lint" && a == "--fix") {
+                cellSet(fixFlag, true);
+                cellSet(i, cellGet(i) + 1)
+            } else if (sub == "lint" && a == "--deny-warnings") {
+                cellSet(denyWarnings, true);
+                cellSet(i, cellGet(i) + 1)
             } else if (sub == "verify" && a == "--all") {
                 cellSet(verifyAll, true);
                 cellSet(i, cellGet(i) + 1)
-            } else if ((sub == "run" || sub == "check" || sub == "verify") && match cellGet(inPath) { None -> true, Some(_) -> false } && !strStartsWith(a, "-")) {
+            } else if ((sub == "run" || sub == "check" || sub == "verify" || sub == "lint") && match cellGet(inPath) { None -> true, Some(_) -> false } && !strStartsWith(a, "-")) {
                 cellSet(inPath, Some(a));
                 cellSet(i, cellGet(i) + 1)
-            } else if ((sub == "build" || sub == "test" || sub == "check" || sub == "verify") && strLen(a) > 0 && strByteAt(a, 0) == 45) {
+            } else if ((sub == "build" || sub == "test" || sub == "check" || sub == "verify" || sub == "lint") && strLen(a) > 0 && strByteAt(a, 0) == 45) {
                 cellSet(errOpt, Some("Unknown option: '" + a + "'"))
             } else {
                 cellSet(restArgsRev, Cons(a, cellGet(restArgsRev)));
@@ -525,6 +537,8 @@ def parseCliArgs(): Result CliOpts String = {
                 optSolver: cellGet(solverBin),
                 optTimeoutMs: cellGet(timeoutMs),
                 optNoImplicit: cellGet(noImplicit),
+                optFix: cellGet(fixFlag),
+                optDenyWarnings: cellGet(denyWarnings),
                 optWatch: cellGet(watchFlag),
                 optHelp: cellGet(showHelp),
             }),
@@ -730,6 +744,8 @@ def parseCliArgs(): Result CliOpts String = {
                 optSolver: cellGet(solverBin),
                 optTimeoutMs: cellGet(timeoutMs),
                 optNoImplicit: false,
+                optFix: false,
+                optDenyWarnings: false,
                 optWatch: false,
                 optHelp: cellGet(showHelp),
             }),
@@ -1331,6 +1347,113 @@ def runCheckSubcmd(opts: CliOpts): Result Int String = {
             },
             Err(msg) -> Err(msg),
         }
+    }
+}
+
+def lintProgramFrontEnd(
+    entryFile: String,
+    useProjectLoader: Bool,
+    rootSpec: PkgSpec,
+    extSpecs: List PkgSpec,
+    libPaths: List String
+): Result (List LintDiag) String = {
+    diagReset();
+    let rawDefs =
+        if (useProjectLoader) {
+            loadProjectProgramWithPkgs(entryFile, rootSpec, extSpecs, libPaths)?
+        } else {
+            let src = readFile(entryFile)?;
+            loadSingleSourceProgramWithPkgsNamed(entryFile, src, rootSpec, extSpecs, libPaths)?
+        };
+    let inf = inferProgram(rawDefs)?;
+    lowerToCoreForCheck(inf)?;
+    Ok(lintProgram(inf))
+}
+
+def lintMultiModulePkg(
+    modKeys: List String,
+    rootSpec: PkgSpec,
+    extSpecs: List PkgSpec,
+    libPaths: List String
+): Result (List LintDiag) String = {
+    diagReset();
+    let synthSrc = buildMultiModPkgUseSrc(modKeys);
+    let rawDefs = loadSingleSourceProgramWithPkgsNamed("<check-pkg>", synthSrc, rootSpec, extSpecs, libPaths)?;
+    let inf = inferProgram(rawDefs)?;
+    lowerToCoreForCheck(inf)?;
+    Ok(lintProgram(inf))
+}
+
+def runLintPass(opts: CliOpts): (String, Result (List LintDiag) String) =
+    match opts.optInput {
+        Some(inputFile) -> {
+            let useProjLoader = match opts.optSrcRoot { Some(_) -> true, None -> false };
+            let lintRes = match buildCliPkgGraph(inputFile, opts.optSrcRoot, opts.optPkgFlags, opts.optDepFlags) {
+                Err(e) -> Err(e),
+                Ok((rootSpec, extSpecs)) ->
+                    lintProgramFrontEnd(inputFile, useProjLoader, rootSpec, extSpecs, opts.optLibPaths),
+            };
+            (inputFile, lintRes)
+        },
+        None -> match findProjectRoot(".") {
+            None -> ("<project>", Err("no geisha.toml found and no .gsa file specified (usage: geisha lint [file.gsa] [--json] [--fix] [--deny-warnings])")),
+            Some(projDir) -> match resolveProjectGraph(projDir, false, None, true) {
+                Err(e) -> (projDir, Err(e)),
+                Ok((rootMf, rootSpec, resolvedPkgs)) -> {
+                    let extSpecs = toLoaderPkgSpecs(resolvedPkgs);
+                    match resolveDefaultEntryFile(projDir, rootMf) {
+                        Ok(entryFile) -> (entryFile, lintProgramFrontEnd(entryFile, true, rootSpec, extSpecs, opts.optLibPaths)),
+                        Err(entryErr) -> match rootMf.mfEntry {
+                            Some(_) -> (projDir, Err(entryErr)),
+                            None -> match discoverPkgModKeys(rootSpec) {
+                                Nil -> (projDir, Err(entryErr)),
+                                sortedMods -> {
+                                    let srcDirLabel = pathJoin(projDir, rootMf.mfSrcDir);
+                                    let scopeDir = if (isDir(srcDirLabel)) srcDirLabel else projDir;
+                                    (scopeDir, lintMultiModulePkg(sortedMods, rootSpec, extSpecs, opts.optLibPaths))
+                                },
+                            },
+                        },
+                    }
+                },
+            },
+        },
+    }
+
+def runLintSubcmd(opts: CliOpts): Result Int String = {
+    let (entryLabel0, res0) = runLintPass(opts);
+    let (entryLabel, res) =
+        if (opts.optFix) {
+            match res0 {
+                Ok(diags0) -> match applyLintFixes(diags0) {
+                    Err(e) -> (entryLabel0, Err(e)),
+                    Ok(applied) ->
+                        if (applied > 0) runLintPass(opts)
+                        else (entryLabel0, Ok(diags0)),
+                },
+                Err(e) -> (entryLabel0, Err(e)),
+            }
+        } else (entryLabel0, res0);
+    match res {
+        Err(msg) ->
+            if (opts.optJson) {
+                printLn("{\"ok\":false,\"file\":\"" + jsonEscapeStr(entryLabel) + "\",\"error\":\"" + jsonEscapeStr(msg) + "\"}");
+                Ok(1)
+            } else Err(msg),
+        Ok(diags) -> {
+            let hasWarn = match diags { Nil -> false, _ -> true };
+            let ok = !(opts.optDenyWarnings && hasWarn);
+            if (opts.optJson) {
+                printLn(formatLintJson(entryLabel, diags, ok));
+                Ok(if (ok) 0 else 1)
+            } else if (!hasWarn) {
+                printLn("OK: " + entryLabel + " (0 warnings)");
+                Ok(0)
+            } else {
+                printLn(formatLintText(diags));
+                Ok(if (ok) 0 else 1)
+            }
+        },
     }
 }
 
@@ -3575,6 +3698,7 @@ def printUsage(): Void = {
     printLn("  geisha update [alias]          Re-resolve remote tags/revs and update geisha.lock");
     printLn("  geisha build [options]         Compile current geisha.toml project");
     printLn("  geisha check [file.gsa]        Fast frontend type/exhaustiveness/Send check (--json)");
+    printLn("  geisha lint [file.gsa]         Static lint warnings & auto-fixes (--json --fix --deny-warnings)");
     printLn("  geisha verify [file.gsa]       SMT static contract & safety verifier (--fn <name> --all --json --solver z3 --timeout 5000 --no-implicit)");
     printLn("  geisha run [--watch] [file.gsa] [args..] Build & run project or cached standalone script");
     printLn("  geisha eval '<code>' [args..]  Evaluate inline Geisha script (cached)");
@@ -3960,6 +4084,7 @@ def runDriver(): Result Int String = {
                 Ok(0)
             },
             Some("check") -> runCheckSubcmd(opts),
+            Some("lint") -> runLintSubcmd(opts),
             Some("verify") -> runVerifySubcmd(opts),
             Some("run") -> {
                 let runOnce = () -> match opts.optInput {

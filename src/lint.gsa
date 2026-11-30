@@ -1,0 +1,1575 @@
+// Static Linter (`lint`): Agent-friendly warnings and deterministic auto-fixes
+// for code that passes `geisha check` but contains dead code, shadowing,
+// unreachable match arms, or Geisha-specific contract/performance pitfalls.
+
+use std.option.{Option, Some, None}
+use std.result.{Result, Ok, Err}
+use std.list.{listRev}
+use std.vec.{Vec, vecNew, vecPush, vecLen, vecGetOr, vecSet}
+use std.map.{StrMap, strMapNew, strMapInsert, strMapContains}
+use std.buf.{bufNew, bufPushStr, bufToString}
+use std.str.{intToStr, strStartsWith, strContains}
+use std.char.isIdentContByte
+use sys.fs.writeFile
+use ast.{
+    Span, MkSpan, isPublicVis,
+    Type, TyVoid, TyVar, TyCon, TyArr, TyTuple, TyComp,
+    ConstraintSpec,
+    Scheme, schemeBody, schemeConstraints,
+    Lit, LitInt, LitFloat, LitChar, LitStr, LitBool, LitUnit,
+    BinOp, OpEq, OpNe,
+    VarDecl, Pattern, PatVar, PatWild, PatLit, PatTuple, PatCtor, PatStruct,
+    MatchArm, Form,
+    Expr, ExLit, ExVar, ExTuple, ExStructInit, ExList, ExBlock, ExApply,
+    ExAbs, ExBin, ExUn, ExLet, ExIf, ExWhile, ExMatch, ExField, ExTry,
+    ExContract, ExLoopContract, EnsuresClause, FnContract, hasFnContract,
+    FieldDecl, VariantBody, VarUnit, VarTuple, VarStruct, VariantDef,
+    MethodDecl, MethodImpl, DefAttr, AttrExport, hasAttrVerified,
+    Item, ItForm, ItExtern, ItAlias, ItAlg, ItConcept, ItInstance,
+    Def, UseSpec, useSpecLocalName,
+    UseItem, UseSingle, UseMulti, UseGlob, UseAlias,
+    ModuleItem, ModDef, ModUse, ModSub, ModDecl,
+    FileModule
+}
+use diag.{
+    SourceFile, MkSourceFile, diagGetFile, diagRegisteredFiles, diagSpanLineCol,
+    formatWarnDiag, formatWarnDiagHint, clampOffset, clampSpanEnd
+}
+use parser.parseFileModuleInFile
+use infer.InferOutput
+
+pub data LintFix {
+    MkLintFix {
+        lfFileId: Int,
+        lfStart: Int,
+        lfEnd: Int,
+        lfNewText: String,
+    },
+}
+
+pub data LintDiag {
+    MkLintDiag {
+        ldRule: String,
+        ldSpan: Span,
+        ldMsg: String,
+        ldHint: Option String,
+        ldFix: Option LintFix,
+    },
+}
+
+def isUserFilePath(p: String): Bool =
+    strLen(p) > 0
+    && !strStartsWith(p, "<")
+    && !strContains(p, "/.geisha/cache/")
+    && !strContains(p, "\\.geisha\\cache\\")
+
+def isCompilerInternalName(name: String): Bool =
+    strLen(name) == 0 || strStartsWith(name, "$") || strStartsWith(name, ".")
+
+def isIgnoredVarName(name: String): Bool =
+    strLen(name) == 0 || strStartsWith(name, "_") || isCompilerInternalName(name)
+
+def isSpecPrimName(name: String): Bool =
+    name == "old"
+    || name == "assert"
+    || name == "assume"
+    || name == "arrayGet"
+    || name == "immArrayGet"
+    || name == "arrayLen"
+    || name == "immArrayLen"
+
+def isMkPrefixCtorName(name: String): Bool =
+    strLen(name) >= 3
+    && strByteAt(name, 0) == 77
+    && strByteAt(name, 1) == 107
+    && strByteAt(name, 2) >= 65
+    && strByteAt(name, 2) <= 90
+
+def isBoolLitExpr(f: Form): Option Bool = match f.node {
+    ExLit(LitBool(b)) -> Some(b),
+    _ -> None,
+}
+
+def isSimpleLetDestructPat(p: Pattern): Bool = match p {
+    PatWild -> true,
+    PatVar(_, _) -> true,
+    PatTuple(_) -> true,
+    PatStruct(_, _) -> true,
+    _ -> false,
+}
+
+def isCellNewCall(f: Form): Bool = match f.node {
+    ExApply(callee, args) -> match (callee.node, args) {
+        (ExVar(nm), Cons(_, Nil)) -> nm == "cellNew" || unqualifiedTailName(nm) == "cellNew",
+        _ -> false,
+    },
+    _ -> false,
+}
+
+def formListOnlyCellGetUses(fs: List Form, targetName: String): Bool = {
+    let cur = cellNew(fs);
+    let ok = cellNew(true);
+    while (cellGet(ok) && match cellGet(cur) { Nil -> false, _ -> true }) {
+        match cellGet(cur) {
+            Cons(h, r) -> {
+                if (!formOnlyCellGetUses(h, targetName)) cellSet(ok, false) else ();
+                cellSet(cur, r)
+            },
+            Nil -> (),
+        }
+    };
+    cellGet(ok)
+}
+
+def formOnlyCellGetUses(f: Form, targetName: String): Bool = match f.node {
+    ExLit(_) -> true,
+    ExVar(nm) -> nm != targetName,
+    ExTuple(es) -> formListOnlyCellGetUses(es, targetName),
+    ExList(es) -> formListOnlyCellGetUses(es, targetName),
+    ExBlock(es) -> formListOnlyCellGetUses(es, targetName),
+    ExStructInit(_, fs) -> {
+        let cf = cellNew(fs);
+        let ok = cellNew(true);
+        while (cellGet(ok) && match cellGet(cf) { Nil -> false, _ -> true }) {
+            match cellGet(cf) {
+                Cons((_, fv), r) -> {
+                    if (!formOnlyCellGetUses(fv, targetName)) cellSet(ok, false) else ();
+                    cellSet(cf, r)
+                },
+                Nil -> (),
+            }
+        };
+        cellGet(ok)
+    },
+    ExApply(callee, args) -> {
+        let isDirectCellGet = match (callee.node, args) {
+            (ExVar(cnm), Cons(arg, Nil)) if (cnm == "cellGet" || unqualifiedTailName(cnm) == "cellGet") ->
+                match arg.node {
+                    ExVar(anm) -> anm == targetName,
+                    _ -> false,
+                },
+            _ -> false,
+        };
+        if (isDirectCellGet) true
+        else formOnlyCellGetUses(callee, targetName) && formListOnlyCellGetUses(args, targetName)
+    },
+    ExAbs(ps, _, body) -> {
+        let shadowed = cellNew(false);
+        let cp = cellNew(ps);
+        while (!cellGet(shadowed) && match cellGet(cp) { Nil -> false, _ -> true }) {
+            match cellGet(cp) {
+                Cons(vd, r) -> { if (vd.vname == targetName) cellSet(shadowed, true) else (); cellSet(cp, r) },
+                Nil -> (),
+            }
+        };
+        if (cellGet(shadowed)) true else formOnlyCellGetUses(body, targetName)
+    },
+    ExBin(_, l, r) -> formOnlyCellGetUses(l, targetName) && formOnlyCellGetUses(r, targetName),
+    ExUn(_, s) -> formOnlyCellGetUses(s, targetName),
+    ExLet(vd, rhs, body) ->
+        formOnlyCellGetUses(rhs, targetName)
+        && (if (vd.vname == targetName) true else formOnlyCellGetUses(body, targetName)),
+    ExIf(c, t, e) ->
+        formOnlyCellGetUses(c, targetName)
+        && formOnlyCellGetUses(t, targetName)
+        && formOnlyCellGetUses(e, targetName),
+    ExWhile(c, b) -> formOnlyCellGetUses(c, targetName) && formOnlyCellGetUses(b, targetName),
+    ExMatch(scrut, arms) ->
+        if (!formOnlyCellGetUses(scrut, targetName)) false
+        else {
+            let ca = cellNew(arms);
+            let ok = cellNew(true);
+            while (cellGet(ok) && match cellGet(ca) { Nil -> false, _ -> true }) {
+                match cellGet(ca) {
+                    Cons(arm, r) -> {
+                        let patNames: Cell (List String) = cellNew(Nil);
+                        collectPatNamesOnly(arm.pat, patNames);
+                        let shadowed = cellNew(false);
+                        let cn = cellNew(cellGet(patNames));
+                        while (!cellGet(shadowed) && match cellGet(cn) { Nil -> false, _ -> true }) {
+                            match cellGet(cn) {
+                                Cons(vn, rn) -> { if (vn == targetName) cellSet(shadowed, true) else (); cellSet(cn, rn) },
+                                Nil -> (),
+                            }
+                        };
+                        if (!cellGet(shadowed)) {
+                            let gOk = match arm.guard { Some(g) -> formOnlyCellGetUses(g, targetName), None -> true };
+                            if (!gOk || !formOnlyCellGetUses(arm.body, targetName)) cellSet(ok, false) else ()
+                        } else ();
+                        cellSet(ca, r)
+                    },
+                    Nil -> (),
+                }
+            };
+            cellGet(ok)
+        },
+    ExField(base, _) -> formOnlyCellGetUses(base, targetName),
+    ExTry(inner) -> formOnlyCellGetUses(inner, targetName),
+    ExContract(fc, b) -> {
+        let baseOk = formListOnlyCellGetUses(contractNonEnsForms(fc, b), targetName);
+        if (!baseOk) false
+        else {
+            let ce = cellNew(fc.fcEnsures);
+            let ok = cellNew(true);
+            while (cellGet(ok) && match cellGet(ce) { Nil -> false, _ -> true }) {
+                match cellGet(ce) {
+                    Cons(ec, r) -> {
+                        let shadowed = match ec.ecBind { Some(bn) -> bn == targetName, None -> false };
+                        if (!shadowed && !formOnlyCellGetUses(ec.ecExpr, targetName)) cellSet(ok, false) else ();
+                        cellSet(ce, r)
+                    },
+                    Nil -> (),
+                }
+            };
+            cellGet(ok)
+        }
+    },
+    ExLoopContract(invs, decs, b) -> formListOnlyCellGetUses(loopContractFormsAll(invs, decs, b), targetName),
+}
+
+def hasExportAttr(attrs: List DefAttr): Bool = match attrs {
+    Nil -> false,
+    Cons(AttrExport(_), _) -> true,
+    Cons(_, r) -> hasExportAttr(r),
+}
+
+def unqualifiedTailName(qn: String): String = {
+    let n = strLen(qn);
+    let i = cellNew(n - 1);
+    let dotPos = cellNew(-1);
+    while (cellGet(i) >= 0 && cellGet(dotPos) < 0) {
+        if (strByteAt(qn, cellGet(i)) == 46) {
+            cellSet(dotPos, cellGet(i))
+        } else ();
+        cellSet(i, cellGet(i) - 1)
+    };
+    let dp = cellGet(dotPos);
+    if (dp >= 0 && dp + 1 < n) strSlice(qn, dp + 1, n) else qn
+}
+
+def lastStrOr(xs: List String, fallback: String): String = match xs {
+    Nil -> fallback,
+    Cons(h, Nil) -> h,
+    Cons(_, t) -> lastStrOr(t, fallback),
+}
+
+def findIdentTokenInSpan(src: String, ident: String, lo: Int, hi: Int): (Int, Int) = {
+    let n = strLen(src);
+    let s = clampOffset(lo, n);
+    let e = clampSpanEnd(s, hi, n);
+    let ilen = strLen(ident);
+    if (ilen == 0 || e - s < ilen) (0, 0)
+    else {
+        let i = cellNew(s);
+        let found = cellNew((0, 0));
+        let done = cellNew(false);
+        while (!cellGet(done) && cellGet(i) + ilen <= e) {
+            let pos = cellGet(i);
+            let prevOk = pos == 0 || !isIdentContByte(strByteAt(src, pos - 1));
+            let nextOk = pos + ilen == n || !isIdentContByte(strByteAt(src, pos + ilen));
+            if (prevOk && nextOk && strSlice(src, pos, pos + ilen) == ident) {
+                cellSet(found, (pos, pos + ilen));
+                cellSet(done, true)
+            } else {
+                cellSet(i, pos + 1)
+            }
+        };
+        cellGet(found)
+    }
+}
+
+def collectPatVarSpans(pat: Pattern, outRev: Cell (List (String, Span))): Void = match pat {
+    PatVar(v, sp) -> cellSet(outRev, Cons((v, sp), cellGet(outRev))),
+    PatWild -> (),
+    PatLit(_) -> (),
+    PatTuple(ps) -> {
+        let cp = cellNew(ps);
+        while (match cellGet(cp) { Nil -> false, _ -> true }) {
+            match cellGet(cp) {
+                Cons(p, r) -> { collectPatVarSpans(p, outRev); cellSet(cp, r) },
+                Nil -> (),
+            }
+        }
+    },
+    PatCtor(_, ps) -> {
+        let cp = cellNew(ps);
+        while (match cellGet(cp) { Nil -> false, _ -> true }) {
+            match cellGet(cp) {
+                Cons(p, r) -> { collectPatVarSpans(p, outRev); cellSet(cp, r) },
+                Nil -> (),
+            }
+        }
+    },
+    PatStruct(_, fs) -> {
+        let cf = cellNew(fs);
+        while (match cellGet(cf) { Nil -> false, _ -> true }) {
+            match cellGet(cf) {
+                Cons((_, p, _, _), r) -> { collectPatVarSpans(p, outRev); cellSet(cf, r) },
+                Nil -> (),
+            }
+        }
+    },
+}
+
+def collectPatNamesOnly(pat: Pattern, outRev: Cell (List String)): Void = match pat {
+    PatVar(v, _) -> cellSet(outRev, Cons(v, cellGet(outRev))),
+    PatWild -> (),
+    PatLit(_) -> (),
+    PatTuple(ps) -> {
+        let cp = cellNew(ps);
+        while (match cellGet(cp) { Nil -> false, _ -> true }) {
+            match cellGet(cp) {
+                Cons(p, r) -> { collectPatNamesOnly(p, outRev); cellSet(cp, r) },
+                Nil -> (),
+            }
+        }
+    },
+    PatCtor(_, ps) -> {
+        let cp = cellNew(ps);
+        while (match cellGet(cp) { Nil -> false, _ -> true }) {
+            match cellGet(cp) {
+                Cons(p, r) -> { collectPatNamesOnly(p, outRev); cellSet(cp, r) },
+                Nil -> (),
+            }
+        }
+    },
+    PatStruct(_, fs) -> {
+        let cf = cellNew(fs);
+        while (match cellGet(cf) { Nil -> false, _ -> true }) {
+            match cellGet(cf) {
+                Cons((_, p, _, _), r) -> { collectPatNamesOnly(p, outRev); cellSet(cf, r) },
+                Nil -> (),
+            }
+        }
+    },
+}
+
+def contractNonEnsForms(fc: FnContract, b: Form): List Form = {
+    let acc: Cell (List Form) = cellNew([b]);
+    let cr = cellNew(fc.fcRequires);
+    while (match cellGet(cr) { Nil -> false, _ -> true }) {
+        match cellGet(cr) {
+            Cons((_, e), r) -> { cellSet(acc, Cons(e, cellGet(acc))); cellSet(cr, r) },
+            Nil -> (),
+        }
+    };
+    let cd = cellNew(fc.fcDecreases);
+    while (match cellGet(cd) { Nil -> false, _ -> true }) {
+        match cellGet(cd) {
+            Cons((_, e), r) -> { cellSet(acc, Cons(e, cellGet(acc))); cellSet(cd, r) },
+            Nil -> (),
+        }
+    };
+    cellGet(acc)
+}
+
+def loopContractFormsAll(invs: List (Span, Form), decs: List (Span, Form), b: Form): List Form = {
+    let acc: Cell (List Form) = cellNew([b]);
+    let ci = cellNew(invs);
+    while (match cellGet(ci) { Nil -> false, _ -> true }) {
+        match cellGet(ci) {
+            Cons((_, e), r) -> { cellSet(acc, Cons(e, cellGet(acc))); cellSet(ci, r) },
+            Nil -> (),
+        }
+    };
+    let cd = cellNew(decs);
+    while (match cellGet(cd) { Nil -> false, _ -> true }) {
+        match cellGet(cd) {
+            Cons((_, e), r) -> { cellSet(acc, Cons(e, cellGet(acc))); cellSet(cd, r) },
+            Nil -> (),
+        }
+    };
+    cellGet(acc)
+}
+
+def formListUsesLocalName(fs: List Form, targetName: String): Bool = {
+    let cur = cellNew(fs);
+    let used = cellNew(false);
+    while (!cellGet(used) && match cellGet(cur) { Nil -> false, _ -> true }) {
+        match cellGet(cur) {
+            Cons(h, r) -> { if (formUsesLocalName(h, targetName)) cellSet(used, true) else (); cellSet(cur, r) },
+            Nil -> (),
+        }
+    };
+    cellGet(used)
+}
+
+def formUsesLocalName(f: Form, targetName: String): Bool = match f.node {
+    ExLit(_) -> false,
+    ExVar(nm) -> nm == targetName,
+    ExTuple(es) -> formListUsesLocalName(es, targetName),
+    ExList(es) -> formListUsesLocalName(es, targetName),
+    ExBlock(es) -> formListUsesLocalName(es, targetName),
+    ExStructInit(_, fs) -> {
+        let cf = cellNew(fs);
+        let used = cellNew(false);
+        while (!cellGet(used) && match cellGet(cf) { Nil -> false, _ -> true }) {
+            match cellGet(cf) {
+                Cons((_, fv), r) -> { if (formUsesLocalName(fv, targetName)) cellSet(used, true) else (); cellSet(cf, r) },
+                Nil -> (),
+            }
+        };
+        cellGet(used)
+    },
+    ExApply(c, args) -> formUsesLocalName(c, targetName) || formListUsesLocalName(args, targetName),
+    ExAbs(ps, _, body) -> {
+        let shadowed = cellNew(false);
+        let cp = cellNew(ps);
+        while (!cellGet(shadowed) && match cellGet(cp) { Nil -> false, _ -> true }) {
+            match cellGet(cp) {
+                Cons(vd, r) -> { if (vd.vname == targetName) cellSet(shadowed, true) else (); cellSet(cp, r) },
+                Nil -> (),
+            }
+        };
+        if (cellGet(shadowed)) false else formUsesLocalName(body, targetName)
+    },
+    ExBin(_, l, r) -> formUsesLocalName(l, targetName) || formUsesLocalName(r, targetName),
+    ExUn(_, s) -> formUsesLocalName(s, targetName),
+    ExLet(vd, rhs, body) ->
+        formUsesLocalName(rhs, targetName)
+        || (if (vd.vname == targetName) false else formUsesLocalName(body, targetName)),
+    ExIf(c, t, e) -> formUsesLocalName(c, targetName) || formUsesLocalName(t, targetName) || formUsesLocalName(e, targetName),
+    ExWhile(c, b) -> formUsesLocalName(c, targetName) || formUsesLocalName(b, targetName),
+    ExMatch(scrut, arms) ->
+        if (formUsesLocalName(scrut, targetName)) true
+        else {
+            let ca = cellNew(arms);
+            let used = cellNew(false);
+            while (!cellGet(used) && match cellGet(ca) { Nil -> false, _ -> true }) {
+                match cellGet(ca) {
+                    Cons(arm, r) -> {
+                        let patNames: Cell (List String) = cellNew(Nil);
+                        collectPatNamesOnly(arm.pat, patNames);
+                        let shadowed = cellNew(false);
+                        let cn = cellNew(cellGet(patNames));
+                        while (!cellGet(shadowed) && match cellGet(cn) { Nil -> false, _ -> true }) {
+                            match cellGet(cn) {
+                                Cons(vn, rn) -> { if (vn == targetName) cellSet(shadowed, true) else (); cellSet(cn, rn) },
+                                Nil -> (),
+                            }
+                        };
+                        if (!cellGet(shadowed)) {
+                            let gUsed = match arm.guard { Some(g) -> formUsesLocalName(g, targetName), None -> false };
+                            if (gUsed || formUsesLocalName(arm.body, targetName)) cellSet(used, true) else ()
+                        } else ();
+                        cellSet(ca, r)
+                    },
+                    Nil -> (),
+                }
+            };
+            cellGet(used)
+        },
+    ExField(base, _) -> formUsesLocalName(base, targetName),
+    ExTry(inner) -> formUsesLocalName(inner, targetName),
+    ExContract(fc, b) ->
+        if (formListUsesLocalName(contractNonEnsForms(fc, b), targetName)) true
+        else {
+            let ce = cellNew(fc.fcEnsures);
+            let used = cellNew(false);
+            while (!cellGet(used) && match cellGet(ce) { Nil -> false, _ -> true }) {
+                match cellGet(ce) {
+                    Cons(ec, r) -> {
+                        let shadowed = match ec.ecBind { Some(bn) -> bn == targetName, None -> false };
+                        if (!shadowed && formUsesLocalName(ec.ecExpr, targetName)) cellSet(used, true) else ();
+                        cellSet(ce, r)
+                    },
+                    Nil -> (),
+                }
+            };
+            cellGet(used)
+        },
+    ExLoopContract(invs, decs, b) -> formListUsesLocalName(loopContractFormsAll(invs, decs, b), targetName),
+}
+
+// ============================================================================
+// Rules 1, 4, 5: unused-var, unreachable-arm, shadowed-binding (per-Form)
+// ============================================================================
+
+def isIrrefutablePat(p: Pattern): Bool = match p {
+    PatWild -> true,
+    PatVar(_, _) -> true,
+    PatTuple(ps) -> {
+        let cp = cellNew(ps);
+        let ok = cellNew(true);
+        while (cellGet(ok) && match cellGet(cp) { Nil -> false, _ -> true }) {
+            match cellGet(cp) {
+                Cons(sub, r) -> { if (!isIrrefutablePat(sub)) cellSet(ok, false) else (); cellSet(cp, r) },
+                Nil -> (),
+            }
+        };
+        cellGet(ok)
+    },
+    _ -> false,
+}
+
+def litKey(l: Lit): String = match l {
+    LitInt(n) -> "i:" + intToStr(n),
+    LitBool(b) -> if (b) "b:1" else "b:0",
+    LitChar(c) -> "c:" + intToStr(c),
+    LitStr(s) -> "s:" + s,
+    LitUnit -> "u",
+    LitFloat(_) -> "",
+}
+
+def unguardedExactPatKey(p: Pattern): String = match p {
+    PatLit(l) -> litKey(l),
+    PatCtor(c, Nil) -> "ctor:" + c,
+    _ -> "",
+}
+
+def emitUnusedVarDiag(src: String, fileId: Int, vname: String, sp: Span, seen: StrMap Bool, outRev: Cell (List LintDiag)): Void = {
+    let key = "unused-var:" + intToStr(fileId) + ":" + intToStr(sp.start) + ":" + vname;
+    if (!strMapContains(seen, key)) {
+        strMapInsert(seen, key, true);
+        let fixOpt =
+            if (sp.end > sp.start && sp.end <= strLen(src) && strSlice(src, sp.start, sp.end) == vname) {
+                Some(MkLintFix { lfFileId: fileId, lfStart: sp.start, lfEnd: sp.end, lfNewText: "_" + vname })
+            } else None;
+        cellSet(outRev, Cons(MkLintDiag {
+            ldRule: "unused-var",
+            ldSpan: sp,
+            ldMsg: "unused variable '" + vname + "'",
+            ldHint: Some("prefix with '_' if intentionally unused: '_" + vname + "'"),
+            ldFix: fixOpt,
+        }, cellGet(outRev)))
+    } else ()
+}
+
+def emitShadowSpecDiag(fileId: Int, vname: String, sp: Span, seen: StrMap Bool, outRev: Cell (List LintDiag)): Void = {
+    let key = "shadow:" + intToStr(fileId) + ":" + intToStr(sp.start) + ":" + vname;
+    if (!strMapContains(seen, key)) {
+        strMapInsert(seen, key, true);
+        cellSet(outRev, Cons(MkLintDiag {
+            ldRule: "shadowed-binding",
+            ldSpan: sp,
+            ldMsg: "local binding '" + vname + "' shadows contract/built-in primitive '" + vname + "'",
+            ldHint: Some("rename '" + vname + "' to avoid shadowing built-in specification or array primitives"),
+            ldFix: None,
+        }, cellGet(outRev)))
+    } else ()
+}
+
+def lintFormList(src: String, fileId: Int, fs: List Form, seen: StrMap Bool, outRev: Cell (List LintDiag)): Void = {
+    let cur = cellNew(fs);
+    while (match cellGet(cur) { Nil -> false, _ -> true }) {
+        match cellGet(cur) {
+            Cons(f, r) -> {
+                lintFormRec(src, fileId, f, -1, seen, outRev);
+                cellSet(cur, r)
+            },
+            Nil -> (),
+        }
+    }
+}
+
+def lintFormRec(src: String, fileId: Int, f: Form, headStartHint: Int, seen: StrMap Bool, outRev: Cell (List LintDiag)): Void =
+    if (f.pos.fileId != fileId) ()
+    else match f.node {
+        ExLit(_) -> (),
+        ExVar(_) -> (),
+        ExTuple(es) -> lintFormList(src, fileId, es, seen, outRev),
+        ExList(es) -> lintFormList(src, fileId, es, seen, outRev),
+        ExBlock(es) -> lintFormList(src, fileId, es, seen, outRev),
+        ExStructInit(_, fs) -> {
+            let cf = cellNew(fs);
+            while (match cellGet(cf) { Nil -> false, _ -> true }) {
+                match cellGet(cf) {
+                    Cons((_, fv), r) -> { lintFormRec(src, fileId, fv, -1, seen, outRev); cellSet(cf, r) },
+                    Nil -> (),
+                }
+            }
+        },
+        ExApply(c, args) -> {
+            lintFormRec(src, fileId, c, -1, seen, outRev);
+            lintFormList(src, fileId, args, seen, outRev)
+        },
+        ExAbs(ps, _, body) -> {
+            let headLo = if (headStartHint >= 0 && headStartHint < f.pos.start) headStartHint else f.pos.start;
+            let headEnd = if (body.pos.start > headLo) body.pos.start else f.pos.end;
+            let cp = cellNew(ps);
+            while (match cellGet(cp) { Nil -> false, _ -> true }) {
+                match cellGet(cp) {
+                    Cons(vd, r) -> {
+                        if (isSpecPrimName(vd.vname)) {
+                            let (bs, be) = findIdentTokenInSpan(src, vd.vname, headLo, headEnd);
+                            let sp = if (be > bs) MkSpan { fileId: fileId, start: bs, end: be } else f.pos;
+                            emitShadowSpecDiag(fileId, vd.vname, sp, seen, outRev)
+                        } else ();
+                        if (!isIgnoredVarName(vd.vname) && !formUsesLocalName(body, vd.vname)) {
+                            let (bs, be) = findIdentTokenInSpan(src, vd.vname, headLo, headEnd);
+                            if (be > bs) {
+                                emitUnusedVarDiag(src, fileId, vd.vname, MkSpan { fileId: fileId, start: bs, end: be }, seen, outRev)
+                            } else ()
+                        } else ();
+                        cellSet(cp, r)
+                    },
+                    Nil -> (),
+                }
+            };
+            lintFormRec(src, fileId, body, -1, seen, outRev)
+        },
+        ExBin(op, l, r) -> {
+            let isRedundantBoolCmp = match op {
+                OpEq -> match (isBoolLitExpr(l), isBoolLitExpr(r)) {
+                    (Some(_), _) -> true,
+                    (_, Some(_)) -> true,
+                    _ -> false,
+                },
+                OpNe -> match (isBoolLitExpr(l), isBoolLitExpr(r)) {
+                    (Some(_), _) -> true,
+                    (_, Some(_)) -> true,
+                    _ -> false,
+                },
+                _ -> false,
+            };
+            if (isRedundantBoolCmp) {
+                let key = "taste-bool:" + intToStr(fileId) + ":" + intToStr(f.pos.start);
+                if (!strMapContains(seen, key)) {
+                    strMapInsert(seen, key, true);
+                    cellSet(outRev, Cons(MkLintDiag {
+                        ldRule: "taste-redundant-bool",
+                        ldSpan: f.pos,
+                        ldMsg: "redundant boolean comparison with literal",
+                        ldHint: Some("Geisha taste: use the boolean expression directly (or negate with '!')"),
+                        ldFix: None,
+                    }, cellGet(outRev)))
+                } else ()
+            } else ();
+            lintFormRec(src, fileId, l, -1, seen, outRev);
+            lintFormRec(src, fileId, r, -1, seen, outRev)
+        },
+        ExUn(_, s) -> lintFormRec(src, fileId, s, -1, seen, outRev),
+        ExLet(vd, rhs, body) -> {
+            let bindEnd = if (rhs.pos.start > f.pos.start) rhs.pos.start else f.pos.end;
+            if (isSpecPrimName(vd.vname)) {
+                let (bs, be) = findIdentTokenInSpan(src, vd.vname, f.pos.start, bindEnd);
+                let sp = if (be > bs) MkSpan { fileId: fileId, start: bs, end: be } else f.pos;
+                emitShadowSpecDiag(fileId, vd.vname, sp, seen, outRev)
+            } else ();
+            if (!isIgnoredVarName(vd.vname) && !formUsesLocalName(body, vd.vname)) {
+                let (bs, be) = findIdentTokenInSpan(src, vd.vname, f.pos.start, bindEnd);
+                if (be > bs) {
+                    emitUnusedVarDiag(src, fileId, vd.vname, MkSpan { fileId: fileId, start: bs, end: be }, seen, outRev)
+                } else ()
+            } else if (!isIgnoredVarName(vd.vname) && isCellNewCall(rhs) && formOnlyCellGetUses(body, vd.vname)) {
+                let (bs, be) = findIdentTokenInSpan(src, vd.vname, f.pos.start, bindEnd);
+                let sp = if (be > bs) MkSpan { fileId: fileId, start: bs, end: be } else f.pos;
+                let key = "taste-cell:" + intToStr(fileId) + ":" + intToStr(sp.start);
+                if (!strMapContains(seen, key)) {
+                    strMapInsert(seen, key, true);
+                    cellSet(outRev, Cons(MkLintDiag {
+                        ldRule: "taste-redundant-cell",
+                        ldSpan: sp,
+                        ldMsg: "Cell '" + vd.vname + "' is never mutated via 'cellSet'",
+                        ldHint: Some("Geisha taste: use an immutable 'let' binding instead of 'cellNew'"),
+                        ldFix: None,
+                    }, cellGet(outRev)))
+                } else ()
+            } else ();
+            lintFormRec(src, fileId, rhs, -1, seen, outRev);
+            lintFormRec(src, fileId, body, -1, seen, outRev)
+        },
+        ExIf(c, t, e) -> {
+            let isRedundantIfBool = match (isBoolLitExpr(t), isBoolLitExpr(e)) {
+                (Some(true), Some(false)) -> true,
+                (Some(false), Some(true)) -> true,
+                _ -> false,
+            };
+            if (isRedundantIfBool) {
+                let key = "taste-bool:" + intToStr(fileId) + ":" + intToStr(f.pos.start);
+                if (!strMapContains(seen, key)) {
+                    strMapInsert(seen, key, true);
+                    cellSet(outRev, Cons(MkLintDiag {
+                        ldRule: "taste-redundant-bool",
+                        ldSpan: f.pos,
+                        ldMsg: "redundant 'if' returning boolean literals",
+                        ldHint: Some("Geisha taste: use the condition directly (or negate with '!')"),
+                        ldFix: None,
+                    }, cellGet(outRev)))
+                } else ()
+            } else ();
+            lintFormRec(src, fileId, c, -1, seen, outRev);
+            lintFormRec(src, fileId, t, -1, seen, outRev);
+            lintFormRec(src, fileId, e, -1, seen, outRev)
+        },
+        ExWhile(c, b) -> {
+            lintFormRec(src, fileId, c, -1, seen, outRev);
+            lintFormRec(src, fileId, b, -1, seen, outRev)
+        },
+        ExMatch(scrut, arms) -> {
+            match arms {
+                Cons(singleArm, Nil) if (match singleArm.guard { None -> isSimpleLetDestructPat(singleArm.pat), Some(_) -> false }) -> {
+                    let key = "taste-match1:" + intToStr(fileId) + ":" + intToStr(f.pos.start);
+                    if (!strMapContains(seen, key)) {
+                        strMapInsert(seen, key, true);
+                        cellSet(outRev, Cons(MkLintDiag {
+                            ldRule: "taste-single-arm-match",
+                            ldSpan: f.pos,
+                            ldMsg: "single-arm 'match' can be written as a destructuring 'let'",
+                            ldHint: Some("Geisha taste: prefer 'let pat = expr; ...' over a single-arm 'match'"),
+                            ldFix: None,
+                        }, cellGet(outRev)))
+                    } else ()
+                },
+                _ -> (),
+            };
+            lintFormRec(src, fileId, scrut, -1, seen, outRev);
+            let catchAllSeen = cellNew(false);
+            let seenExactKeys: StrMap Bool = strMapNew();
+            let ca = cellNew(arms);
+            while (match cellGet(ca) { Nil -> false, _ -> true }) {
+                match cellGet(ca) {
+                    Cons(arm, r) -> {
+                        if (cellGet(catchAllSeen)) {
+                            let key = "unreach:" + intToStr(fileId) + ":" + intToStr(arm.body.pos.start);
+                            if (!strMapContains(seen, key)) {
+                                strMapInsert(seen, key, true);
+                                cellSet(outRev, Cons(MkLintDiag {
+                                    ldRule: "unreachable-arm",
+                                    ldSpan: arm.body.pos,
+                                    ldMsg: "unreachable match arm (preceding arm already matches all remaining cases)",
+                                    ldHint: Some("remove this unreachable arm or reorder more specific patterns before the catch-all"),
+                                    ldFix: None,
+                                }, cellGet(outRev)))
+                            } else ()
+                        } else {
+                            match arm.guard {
+                                None -> {
+                                    if (isIrrefutablePat(arm.pat)) {
+                                        cellSet(catchAllSeen, true)
+                                    } else {
+                                        let ek = unguardedExactPatKey(arm.pat);
+                                        if (ek != "") {
+                                            if (strMapContains(seenExactKeys, ek)) {
+                                                let key = "unreach:" + intToStr(fileId) + ":" + intToStr(arm.body.pos.start);
+                                                if (!strMapContains(seen, key)) {
+                                                    strMapInsert(seen, key, true);
+                                                    cellSet(outRev, Cons(MkLintDiag {
+                                                        ldRule: "unreachable-arm",
+                                                        ldSpan: arm.body.pos,
+                                                        ldMsg: "unreachable duplicate match arm",
+                                                        ldHint: Some("this pattern is already covered by an earlier arm"),
+                                                        ldFix: None,
+                                                    }, cellGet(outRev)))
+                                                } else ()
+                                            } else {
+                                                strMapInsert(seenExactKeys, ek, true)
+                                            }
+                                        } else ()
+                                    }
+                                },
+                                Some(_) -> (),
+                            }
+                        };
+
+                        let patSpansRev: Cell (List (String, Span)) = cellNew(Nil);
+                        collectPatVarSpans(arm.pat, patSpansRev);
+                        let cpv = cellNew(listRev(cellGet(patSpansRev)));
+                        while (match cellGet(cpv) { Nil -> false, _ -> true }) {
+                            match cellGet(cpv) {
+                                Cons((vn, vsp), rv) -> {
+                                    if (isSpecPrimName(vn)) {
+                                        emitShadowSpecDiag(fileId, vn, vsp, seen, outRev)
+                                    } else ();
+                                    let gUsed = match arm.guard { Some(g) -> formUsesLocalName(g, vn), None -> false };
+                                    if (!isIgnoredVarName(vn) && !gUsed && !formUsesLocalName(arm.body, vn)) {
+                                        if (vsp.fileId == fileId && vsp.end > vsp.start) {
+                                            emitUnusedVarDiag(src, fileId, vn, vsp, seen, outRev)
+                                        } else ()
+                                    } else ();
+                                    cellSet(cpv, rv)
+                                },
+                                Nil -> (),
+                            }
+                        };
+                        match arm.guard {
+                            Some(g) -> lintFormRec(src, fileId, g, -1, seen, outRev),
+                            None -> (),
+                        };
+                        lintFormRec(src, fileId, arm.body, -1, seen, outRev);
+                        cellSet(ca, r)
+                    },
+                    Nil -> (),
+                }
+            }
+        },
+        ExField(base, _) -> lintFormRec(src, fileId, base, -1, seen, outRev),
+        ExTry(inner) -> lintFormRec(src, fileId, inner, -1, seen, outRev),
+        ExContract(fc, b) -> {
+            lintFormList(src, fileId, contractNonEnsForms(fc, b), seen, outRev);
+            let ce = cellNew(fc.fcEnsures);
+            while (match cellGet(ce) { Nil -> false, _ -> true }) {
+                match cellGet(ce) {
+                    Cons(ec, r) -> {
+                        lintFormRec(src, fileId, ec.ecExpr, -1, seen, outRev);
+                        cellSet(ce, r)
+                    },
+                    Nil -> (),
+                }
+            }
+        },
+        ExLoopContract(invs, decs, b) -> lintFormList(src, fileId, loopContractFormsAll(invs, decs, b), seen, outRev),
+    }
+
+// ============================================================================
+// Rule 6: verified-recursion
+// ============================================================================
+
+def unwrapContractForm(f: Form): (Bool, Form) = match f.node {
+    ExContract(fc, body) -> (hasFnContract(fc), body),
+    _ -> (false, f),
+}
+
+def formHasDirectSelfCall(f: Form, fullIdent: String, tailIdent: String): Bool = match f.node {
+    ExLit(_) -> false,
+    ExVar(_) -> false,
+    ExTuple(es) -> formListHasDirectSelfCall(es, fullIdent, tailIdent),
+    ExList(es) -> formListHasDirectSelfCall(es, fullIdent, tailIdent),
+    ExBlock(es) -> formListHasDirectSelfCall(es, fullIdent, tailIdent),
+    ExStructInit(_, fs) -> {
+        let cf = cellNew(fs);
+        let hit = cellNew(false);
+        while (!cellGet(hit) && match cellGet(cf) { Nil -> false, _ -> true }) {
+            match cellGet(cf) {
+                Cons((_, fv), r) -> {
+                    if (formHasDirectSelfCall(fv, fullIdent, tailIdent)) cellSet(hit, true) else ();
+                    cellSet(cf, r)
+                },
+                Nil -> (),
+            }
+        };
+        cellGet(hit)
+    },
+    ExApply(callee, args) -> {
+        let isSelf = match callee.node {
+            ExVar(nm) -> nm == fullIdent || nm == tailIdent,
+            _ -> false,
+        };
+        isSelf || formHasDirectSelfCall(callee, fullIdent, tailIdent) || formListHasDirectSelfCall(args, fullIdent, tailIdent)
+    },
+    ExAbs(ps, _, body) -> {
+        let shadowed = cellNew(false);
+        let cp = cellNew(ps);
+        while (!cellGet(shadowed) && match cellGet(cp) { Nil -> false, _ -> true }) {
+            match cellGet(cp) {
+                Cons(vd, r) -> {
+                    if (vd.vname == tailIdent || vd.vname == fullIdent) cellSet(shadowed, true) else ();
+                    cellSet(cp, r)
+                },
+                Nil -> (),
+            }
+        };
+        if (cellGet(shadowed)) false else formHasDirectSelfCall(body, fullIdent, tailIdent)
+    },
+    ExBin(_, l, r) -> formHasDirectSelfCall(l, fullIdent, tailIdent) || formHasDirectSelfCall(r, fullIdent, tailIdent),
+    ExUn(_, s) -> formHasDirectSelfCall(s, fullIdent, tailIdent),
+    ExLet(vd, rhs, body) ->
+        formHasDirectSelfCall(rhs, fullIdent, tailIdent)
+        || (if (vd.vname == tailIdent || vd.vname == fullIdent) false else formHasDirectSelfCall(body, fullIdent, tailIdent)),
+    ExIf(c, t, e) -> formHasDirectSelfCall(c, fullIdent, tailIdent) || formHasDirectSelfCall(t, fullIdent, tailIdent) || formHasDirectSelfCall(e, fullIdent, tailIdent),
+    ExWhile(c, b) -> formHasDirectSelfCall(c, fullIdent, tailIdent) || formHasDirectSelfCall(b, fullIdent, tailIdent),
+    ExMatch(scrut, arms) ->
+        if (formHasDirectSelfCall(scrut, fullIdent, tailIdent)) true
+        else {
+            let ca = cellNew(arms);
+            let hit = cellNew(false);
+            while (!cellGet(hit) && match cellGet(ca) { Nil -> false, _ -> true }) {
+                match cellGet(ca) {
+                    Cons(arm, r) -> {
+                        let gHit = match arm.guard { Some(g) -> formHasDirectSelfCall(g, fullIdent, tailIdent), None -> false };
+                        if (gHit || formHasDirectSelfCall(arm.body, fullIdent, tailIdent)) cellSet(hit, true) else ();
+                        cellSet(ca, r)
+                    },
+                    Nil -> (),
+                }
+            };
+            cellGet(hit)
+        },
+    ExField(base, _) -> formHasDirectSelfCall(base, fullIdent, tailIdent),
+    ExTry(inner) -> formHasDirectSelfCall(inner, fullIdent, tailIdent),
+    ExContract(_, b) -> formHasDirectSelfCall(b, fullIdent, tailIdent),
+    ExLoopContract(_, _, b) -> formHasDirectSelfCall(b, fullIdent, tailIdent),
+}
+
+def formListHasDirectSelfCall(fs: List Form, fullIdent: String, tailIdent: String): Bool = {
+    let cur = cellNew(fs);
+    let hit = cellNew(false);
+    while (!cellGet(hit) && match cellGet(cur) { Nil -> false, _ -> true }) {
+        match cellGet(cur) {
+            Cons(h, r) -> {
+                if (formHasDirectSelfCall(h, fullIdent, tailIdent)) cellSet(hit, true) else ();
+                cellSet(cur, r)
+            },
+            Nil -> (),
+        }
+    };
+    cellGet(hit)
+}
+
+// ============================================================================
+// Rule 3: unused-private (whole-program symbol usage over `InferOutput.defs`)
+// ============================================================================
+
+def markSymRef(usedSyms: StrMap Bool, name: String): Void = {
+    if (!strMapContains(usedSyms, name)) strMapInsert(usedSyms, name, true) else ();
+    let tail = unqualifiedTailName(name);
+    if (tail != name && !strMapContains(usedSyms, tail)) strMapInsert(usedSyms, tail, true) else ()
+}
+
+def collectTypeRefs(ty: Type, usedSyms: StrMap Bool): Void = match ty {
+    TyVoid -> (),
+    TyVar(_) -> (),
+    TyCon(n) -> markSymRef(usedSyms, n),
+    TyArr(m, ps, r) -> {
+        collectTypeRefs(m, usedSyms);
+        let cp = cellNew(ps);
+        while (match cellGet(cp) { Nil -> false, _ -> true }) {
+            match cellGet(cp) {
+                Cons(p, rest) -> { collectTypeRefs(p, usedSyms); cellSet(cp, rest) },
+                Nil -> (),
+            }
+        };
+        collectTypeRefs(r, usedSyms)
+    },
+    TyTuple(es) -> {
+        let ce = cellNew(es);
+        while (match cellGet(ce) { Nil -> false, _ -> true }) {
+            match cellGet(ce) {
+                Cons(e, rest) -> { collectTypeRefs(e, usedSyms); cellSet(ce, rest) },
+                Nil -> (),
+            }
+        }
+    },
+    TyComp(b, a) -> {
+        collectTypeRefs(b, usedSyms);
+        collectTypeRefs(a, usedSyms)
+    },
+}
+
+def collectConstraintRefs(cs: List ConstraintSpec, usedSyms: StrMap Bool): Void = {
+    let cur = cellNew(cs);
+    while (match cellGet(cur) { Nil -> false, _ -> true }) {
+        match cellGet(cur) {
+            Cons(c, r) -> {
+                markSymRef(usedSyms, c.conceptName);
+                let ca = cellNew(c.typeArgs);
+                while (match cellGet(ca) { Nil -> false, _ -> true }) {
+                    match cellGet(ca) {
+                        Cons(ta, ra) -> { collectTypeRefs(ta, usedSyms); cellSet(ca, ra) },
+                        Nil -> (),
+                    }
+                };
+                cellSet(cur, r)
+            },
+            Nil -> (),
+        }
+    }
+}
+
+def collectSchemeRefs(scm: Scheme, usedSyms: StrMap Bool): Void = {
+    collectTypeRefs(schemeBody(scm), usedSyms);
+    collectConstraintRefs(schemeConstraints(scm), usedSyms)
+}
+
+def collectPatRefs(p: Pattern, usedSyms: StrMap Bool): Void = match p {
+    PatVar(_, _) -> (),
+    PatWild -> (),
+    PatLit(_) -> (),
+    PatTuple(ps) -> {
+        let cp = cellNew(ps);
+        while (match cellGet(cp) { Nil -> false, _ -> true }) {
+            match cellGet(cp) {
+                Cons(sub, r) -> { collectPatRefs(sub, usedSyms); cellSet(cp, r) },
+                Nil -> (),
+            }
+        }
+    },
+    PatCtor(cname, ps) -> {
+        markSymRef(usedSyms, cname);
+        let cp = cellNew(ps);
+        while (match cellGet(cp) { Nil -> false, _ -> true }) {
+            match cellGet(cp) {
+                Cons(sub, r) -> { collectPatRefs(sub, usedSyms); cellSet(cp, r) },
+                Nil -> (),
+            }
+        }
+    },
+    PatStruct(sname, fs) -> {
+        markSymRef(usedSyms, sname);
+        let cf = cellNew(fs);
+        while (match cellGet(cf) { Nil -> false, _ -> true }) {
+            match cellGet(cf) {
+                Cons((_, sub, _, _), r) -> { collectPatRefs(sub, usedSyms); cellSet(cf, r) },
+                Nil -> (),
+            }
+        }
+    },
+}
+
+def collectFormRefs(f: Form, selfIdent: String, usedSyms: StrMap Bool): Void = {
+    match f.annot {
+        Some(scm) -> collectSchemeRefs(scm, usedSyms),
+        None -> (),
+    };
+    match f.node {
+        ExLit(_) -> (),
+        ExVar(nm) -> if (nm != selfIdent) markSymRef(usedSyms, nm) else (),
+        ExTuple(es) -> collectFormListRefs(es, selfIdent, usedSyms),
+        ExList(es) -> collectFormListRefs(es, selfIdent, usedSyms),
+        ExBlock(es) -> collectFormListRefs(es, selfIdent, usedSyms),
+        ExStructInit(sname, fs) -> {
+            if (sname != selfIdent) markSymRef(usedSyms, sname) else ();
+            let cf = cellNew(fs);
+            while (match cellGet(cf) { Nil -> false, _ -> true }) {
+                match cellGet(cf) {
+                    Cons((_, fv), r) -> { collectFormRefs(fv, selfIdent, usedSyms); cellSet(cf, r) },
+                    Nil -> (),
+                }
+            }
+        },
+        ExApply(c, args) -> {
+            collectFormRefs(c, selfIdent, usedSyms);
+            collectFormListRefs(args, selfIdent, usedSyms)
+        },
+        ExAbs(ps, retOpt, body) -> {
+            let cp = cellNew(ps);
+            while (match cellGet(cp) { Nil -> false, _ -> true }) {
+                match cellGet(cp) {
+                    Cons(vd, r) -> { collectSchemeRefs(vd.vscm, usedSyms); cellSet(cp, r) },
+                    Nil -> (),
+                }
+            };
+            match retOpt { Some(rt) -> collectTypeRefs(rt, usedSyms), None -> () };
+            collectFormRefs(body, selfIdent, usedSyms)
+        },
+        ExBin(_, l, r) -> {
+            collectFormRefs(l, selfIdent, usedSyms);
+            collectFormRefs(r, selfIdent, usedSyms)
+        },
+        ExUn(_, s) -> collectFormRefs(s, selfIdent, usedSyms),
+        ExLet(vd, rhs, body) -> {
+            collectSchemeRefs(vd.vscm, usedSyms);
+            collectFormRefs(rhs, selfIdent, usedSyms);
+            collectFormRefs(body, selfIdent, usedSyms)
+        },
+        ExIf(c, t, e) -> {
+            collectFormRefs(c, selfIdent, usedSyms);
+            collectFormRefs(t, selfIdent, usedSyms);
+            collectFormRefs(e, selfIdent, usedSyms)
+        },
+        ExWhile(c, b) -> {
+            collectFormRefs(c, selfIdent, usedSyms);
+            collectFormRefs(b, selfIdent, usedSyms)
+        },
+        ExMatch(scrut, arms) -> {
+            collectFormRefs(scrut, selfIdent, usedSyms);
+            let ca = cellNew(arms);
+            while (match cellGet(ca) { Nil -> false, _ -> true }) {
+                match cellGet(ca) {
+                    Cons(arm, r) -> {
+                        collectPatRefs(arm.pat, usedSyms);
+                        match arm.guard { Some(g) -> collectFormRefs(g, selfIdent, usedSyms), None -> () };
+                        collectFormRefs(arm.body, selfIdent, usedSyms);
+                        cellSet(ca, r)
+                    },
+                    Nil -> (),
+                }
+            }
+        },
+        ExField(base, _) -> collectFormRefs(base, selfIdent, usedSyms),
+        ExTry(inner) -> collectFormRefs(inner, selfIdent, usedSyms),
+        ExContract(fc, b) -> {
+            collectFormListRefs(contractNonEnsForms(fc, b), selfIdent, usedSyms);
+            let ce = cellNew(fc.fcEnsures);
+            while (match cellGet(ce) { Nil -> false, _ -> true }) {
+                match cellGet(ce) {
+                    Cons(ec, r) -> { collectFormRefs(ec.ecExpr, selfIdent, usedSyms); cellSet(ce, r) },
+                    Nil -> (),
+                }
+            }
+        },
+        ExLoopContract(invs, decs, b) -> collectFormListRefs(loopContractFormsAll(invs, decs, b), selfIdent, usedSyms),
+    }
+}
+
+def collectFormListRefs(fs: List Form, selfIdent: String, usedSyms: StrMap Bool): Void = {
+    let cur = cellNew(fs);
+    while (match cellGet(cur) { Nil -> false, _ -> true }) {
+        match cellGet(cur) {
+            Cons(h, r) -> { collectFormRefs(h, selfIdent, usedSyms); cellSet(cur, r) },
+            Nil -> (),
+        }
+    }
+}
+
+def collectDefRefs(d: Def, usedSyms: StrMap Bool): Void = match d.item {
+    ItForm(f) -> collectFormRefs(f, d.ident, usedSyms),
+    ItExtern(_, scm, _, _) -> collectSchemeRefs(scm, usedSyms),
+    ItAlias(_, scm) -> collectSchemeRefs(scm, usedSyms),
+    ItAlg(_, vs) -> {
+        let cv = cellNew(vs);
+        while (match cellGet(cv) { Nil -> false, _ -> true }) {
+            match cellGet(cv) {
+                Cons(v, rv) -> {
+                    match v.vbody {
+                        VarUnit -> (),
+                        VarTuple(fds) -> {
+                            let cf = cellNew(fds);
+                            while (match cellGet(cf) { Nil -> false, _ -> true }) {
+                                match cellGet(cf) {
+                                    Cons(fd, rf) -> { collectTypeRefs(fd.fty, usedSyms); cellSet(cf, rf) },
+                                    Nil -> (),
+                                }
+                            }
+                        },
+                        VarStruct(fds) -> {
+                            let cf = cellNew(fds);
+                            while (match cellGet(cf) { Nil -> false, _ -> true }) {
+                                match cellGet(cf) {
+                                    Cons(fd, rf) -> { collectTypeRefs(fd.fty, usedSyms); cellSet(cf, rf) },
+                                    Nil -> (),
+                                }
+                            }
+                        },
+                    };
+                    cellSet(cv, rv)
+                },
+                Nil -> (),
+            }
+        }
+    },
+    ItConcept(_, supers, _, mds) -> {
+        collectConstraintRefs(supers, usedSyms);
+        let cm = cellNew(mds);
+        while (match cellGet(cm) { Nil -> false, _ -> true }) {
+            match cellGet(cm) {
+                Cons(md, rm) -> { collectSchemeRefs(md.mty, usedSyms); cellSet(cm, rm) },
+                Nil -> (),
+            }
+        }
+    },
+    ItInstance(cname, tys, cs, impls) -> {
+        markSymRef(usedSyms, cname);
+        let ct = cellNew(tys);
+        while (match cellGet(ct) { Nil -> false, _ -> true }) {
+            match cellGet(ct) {
+                Cons(t, rt) -> { collectTypeRefs(t, usedSyms); cellSet(ct, rt) },
+                Nil -> (),
+            }
+        };
+        collectConstraintRefs(cs, usedSyms);
+        let ci = cellNew(impls);
+        while (match cellGet(ci) { Nil -> false, _ -> true }) {
+            match cellGet(ci) {
+                Cons(mi, ri) -> { collectFormRefs(mi.implBody, "", usedSyms); cellSet(ci, ri) },
+                Nil -> (),
+            }
+        }
+    },
+}
+
+def isDefUsed(d: Def, usedSyms: StrMap Bool): Bool = {
+    let tail = unqualifiedTailName(d.ident);
+    if (strMapContains(usedSyms, d.ident) || strMapContains(usedSyms, tail)) true
+    else match d.item {
+        ItAlg(_, vs) -> {
+            let cv = cellNew(vs);
+            let hit = cellNew(false);
+            while (!cellGet(hit) && match cellGet(cv) { Nil -> false, _ -> true }) {
+                match cellGet(cv) {
+                    Cons(v, rv) -> {
+                        if (strMapContains(usedSyms, v.vname) || strMapContains(usedSyms, unqualifiedTailName(v.vname))) {
+                            cellSet(hit, true)
+                        } else ();
+                        cellSet(cv, rv)
+                    },
+                    Nil -> (),
+                }
+            };
+            cellGet(hit)
+        },
+        _ -> false,
+    }
+}
+
+// ============================================================================
+// Rule 2: unused-import (from parsed `FileModule`)
+// ============================================================================
+
+def collectModuleItemsRefs(items: List ModuleItem, usedInFile: StrMap Bool): Void = {
+    let cur = cellNew(items);
+    while (match cellGet(cur) { Nil -> false, _ -> true }) {
+        match cellGet(cur) {
+            Cons(it, r) -> {
+                match it {
+                    ModDef(_, d) -> collectDefRefs(d, usedInFile),
+                    ModSub(_, _, subItems, _) -> collectModuleItemsRefs(subItems, usedInFile),
+                    ModUse(_, _) -> (),
+                    ModDecl(_, _) -> (),
+                };
+                cellSet(cur, r)
+            },
+            Nil -> (),
+        }
+    }
+}
+
+def checkUnusedImportsInFile(sf: SourceFile, fileId: Int, outRev: Cell (List LintDiag)): Void =
+    match parseFileModuleInFile(sf.sfContent, Nil, fileId) {
+        Err(_) -> (),
+        Ok(fm) -> {
+            let usedInFile: StrMap Bool = strMapNew();
+            collectModuleItemsRefs(fm.items, usedInFile);
+            let cur = cellNew(fm.items);
+            while (match cellGet(cur) { Nil -> false, _ -> true }) {
+                match cellGet(cur) {
+                    Cons(it, r) -> {
+                        match it {
+                            ModUse(vis, u) if (!isPublicVis(vis)) -> match u {
+                                UseSingle(segs, sp) -> {
+                                    let localNm = lastStrOr(segs, "");
+                                    if (localNm != "" && !isIgnoredVarName(localNm) && !strMapContains(usedInFile, localNm)) {
+                                        cellSet(outRev, Cons(MkLintDiag {
+                                            ldRule: "unused-import",
+                                            ldSpan: sp,
+                                            ldMsg: "unused import '" + localNm + "'",
+                                            ldHint: Some("remove unused import or mark as 'pub use' if re-exporting"),
+                                            ldFix: None,
+                                        }, cellGet(outRev)))
+                                    } else ()
+                                },
+                                UseAlias(_, alias, sp) -> {
+                                    if (alias != "" && !isIgnoredVarName(alias) && !strMapContains(usedInFile, alias)) {
+                                        cellSet(outRev, Cons(MkLintDiag {
+                                            ldRule: "unused-import",
+                                            ldSpan: sp,
+                                            ldMsg: "unused import alias '" + alias + "'",
+                                            ldHint: Some("remove unused import alias '" + alias + "'"),
+                                            ldFix: None,
+                                        }, cellGet(outRev)))
+                                    } else ()
+                                },
+                                UseMulti(_, specs) -> {
+                                    let cs = cellNew(specs);
+                                    while (match cellGet(cs) { Nil -> false, _ -> true }) {
+                                        match cellGet(cs) {
+                                            Cons(spSpec, rs) -> {
+                                                let localNm = useSpecLocalName(spSpec);
+                                                if (localNm != "" && !isIgnoredVarName(localNm) && !strMapContains(usedInFile, localNm)) {
+                                                    cellSet(outRev, Cons(MkLintDiag {
+                                                        ldRule: "unused-import",
+                                                        ldSpan: spSpec.origSpan,
+                                                        ldMsg: "unused import '" + localNm + "'",
+                                                        ldHint: Some("remove '" + localNm + "' from import list"),
+                                                        ldFix: None,
+                                                    }, cellGet(outRev)))
+                                                } else ();
+                                                cellSet(cs, rs)
+                                            },
+                                            Nil -> (),
+                                        }
+                                    }
+                                },
+                                UseGlob(_) -> (),
+                            },
+                            _ -> (),
+                        };
+                        cellSet(cur, r)
+                    },
+                    Nil -> (),
+                }
+            }
+        },
+    }
+
+// ============================================================================
+// Public Entry Point
+// ============================================================================
+
+pub def lintProgram(inf: InferOutput): List LintDiag = {
+    let outRev: Cell (List LintDiag) = cellNew(Nil);
+    let seen: StrMap Bool = strMapNew();
+
+    // 1. Collect whole-program symbol references for `unused-private`
+    let usedSyms: StrMap Bool = strMapNew();
+    let cd0 = cellNew(inf.defs);
+    while (match cellGet(cd0) { Nil -> false, _ -> true }) {
+        match cellGet(cd0) {
+            Cons(d, rd0) -> {
+                collectDefRefs(d, usedSyms);
+                cellSet(cd0, rd0)
+            },
+            Nil -> (),
+        }
+    };
+
+    // 2. Per-Def checks (unused-var, unreachable-arm, shadowed-binding, verified-recursion, unused-private)
+    let cd = cellNew(inf.defs);
+    while (match cellGet(cd) { Nil -> false, _ -> true }) {
+        match cellGet(cd) {
+            Cons(d, rd) -> {
+                let fid = d.dpos.fileId;
+                match diagGetFile(fid) {
+                    Some(sf) if (isUserFilePath(sf.sfPath)) -> {
+                        let tail = unqualifiedTailName(d.ident);
+                        match d.item {
+                            ItForm(f) -> {
+                                lintFormRec(sf.sfContent, fid, f, d.dpos.start, seen, outRev);
+                                let (hasContract, body) = unwrapContractForm(f);
+                                if ((hasAttrVerified(d.attrs) || hasContract) && formHasDirectSelfCall(body, d.ident, tail)) {
+                                    cellSet(outRev, Cons(MkLintDiag {
+                                        ldRule: "verified-recursion",
+                                        ldSpan: d.dpos,
+                                        ldMsg: "recursive function '" + tail + "' has contracts and will skip tail-call-to-loop optimization",
+                                        ldHint: Some("prefer a 'while' loop with 'invariant' and 'decreases' for O(N) loops to avoid stack overflow under --dev/JS/Wasm"),
+                                        ldFix: None,
+                                    }, cellGet(outRev)))
+                                } else ()
+                            },
+                            ItInstance(_, _, _, impls) -> {
+                                let ci = cellNew(impls);
+                                while (match cellGet(ci) { Nil -> false, _ -> true }) {
+                                    match cellGet(ci) {
+                                        Cons(mi, ri) -> {
+                                            lintFormRec(sf.sfContent, fid, mi.implBody, -1, seen, outRev);
+                                            cellSet(ci, ri)
+                                        },
+                                        Nil -> (),
+                                    }
+                                }
+                            },
+                            ItAlg(_, vs) -> {
+                                let cv = cellNew(vs);
+                                while (match cellGet(cv) { Nil -> false, _ -> true }) {
+                                    match cellGet(cv) {
+                                        Cons(v, rv) -> {
+                                            let vtail = unqualifiedTailName(v.vname);
+                                            if (isMkPrefixCtorName(vtail)) {
+                                                cellSet(outRev, Cons(MkLintDiag {
+                                                    ldRule: "taste-mk-ctor",
+                                                    ldSpan: d.dpos,
+                                                    ldMsg: "ADT constructor '" + vtail + "' uses 'Mk' prefix",
+                                                    ldHint: Some("Geisha taste: use shorthand 'data Foo { ... }' / 'data Foo(...)' for single-constructor types or semantic variant names without 'Mk'"),
+                                                    ldFix: None,
+                                                }, cellGet(outRev)))
+                                            } else ();
+                                            cellSet(cv, rv)
+                                        },
+                                        Nil -> (),
+                                    }
+                                }
+                            },
+                            _ -> (),
+                        };
+
+                        if (!isPublicVis(d.vis) && !isCompilerInternalName(tail) && tail != "main" && !hasExportAttr(d.attrs)) {
+                            let checkable = match d.item {
+                                ItInstance(_, _, _, _) -> false,
+                                ItConcept(_, _, _, _) -> false,
+                                _ -> true,
+                            };
+                            if (checkable && !isDefUsed(d, usedSyms)) {
+                                cellSet(outRev, Cons(MkLintDiag {
+                                    ldRule: "unused-private",
+                                    ldSpan: d.dpos,
+                                    ldMsg: "unused private definition '" + tail + "'",
+                                    ldHint: Some("remove '" + tail + "', prefix with '_', or mark 'pub' if part of module API"),
+                                    ldFix: None,
+                                }, cellGet(outRev)))
+                            } else ()
+                        } else ()
+                    },
+                    _ -> (),
+                };
+                cellSet(cd, rd)
+            },
+            Nil -> (),
+        }
+    };
+
+    // 3. Per-file `unused-import`
+    let files = diagRegisteredFiles();
+    let nf = vecLen(files);
+    let fi = cellNew(0);
+    while (cellGet(fi) < nf) {
+        let fid = cellGet(fi) + 1;
+        let sf = vecGetOr(files, cellGet(fi), MkSourceFile { sfPath: "", sfContent: "" });
+        if (isUserFilePath(sf.sfPath)) {
+            checkUnusedImportsInFile(sf, fid, outRev)
+        } else ();
+        cellSet(fi, cellGet(fi) + 1)
+    };
+
+    listRev(cellGet(outRev))
+}
+
+// ============================================================================
+// Formatting & Auto-Fix Application
+// ============================================================================
+
+pub def formatLintText(diags: List LintDiag): String = {
+    let b = bufNew();
+    let cur = cellNew(diags);
+    let first = cellNew(true);
+    while (match cellGet(cur) { Nil -> false, _ -> true }) {
+        match cellGet(cur) {
+            Cons(d, r) -> {
+                if (!cellGet(first)) bufPushStr(b, "\n") else cellSet(first, false);
+                let tag = "lint/" + d.ldRule;
+                let line = match d.ldHint {
+                    Some(h) -> formatWarnDiagHint(tag, d.ldSpan, d.ldMsg, h),
+                    None -> formatWarnDiag(tag, d.ldSpan, d.ldMsg),
+                };
+                bufPushStr(b, line);
+                cellSet(cur, r)
+            },
+            Nil -> (),
+        }
+    };
+    bufToString(b)
+}
+
+def jsonEscape(s: String): String = {
+    let b = bufNew();
+    let n = strLen(s);
+    let i = cellNew(0);
+    while (cellGet(i) < n) {
+        let idx = cellGet(i);
+        let ch = strByteAt(s, idx);
+        if (ch == 34) bufPushStr(b, "\\\"")
+        else if (ch == 92) bufPushStr(b, "\\\\")
+        else if (ch == 10) bufPushStr(b, "\\n")
+        else if (ch == 13) bufPushStr(b, "\\r")
+        else if (ch == 9) bufPushStr(b, "\\t")
+        else bufPushStr(b, strSlice(s, idx, idx + 1));
+        cellSet(i, idx + 1)
+    };
+    bufToString(b)
+}
+
+pub def formatLintJson(entryLabel: String, diags: List LintDiag, ok: Bool): String = {
+    let b = bufNew();
+    bufPushStr(b, "{\"ok\":");
+    bufPushStr(b, if (ok) "true" else "false");
+    bufPushStr(b, ",\"file\":\"");
+    bufPushStr(b, jsonEscape(entryLabel));
+    bufPushStr(b, "\",\"warnings\":[");
+    let cur = cellNew(diags);
+    let first = cellNew(true);
+    while (match cellGet(cur) { Nil -> false, _ -> true }) {
+        match cellGet(cur) {
+            Cons(d, r) -> {
+                if (!cellGet(first)) bufPushStr(b, ",") else cellSet(first, false);
+                let (ln, col) = diagSpanLineCol(d.ldSpan);
+                let fpath = match diagGetFile(d.ldSpan.fileId) {
+                    Some(sf) -> sf.sfPath,
+                    None -> "",
+                };
+                bufPushStr(b, "{\"rule\":\"");
+                bufPushStr(b, jsonEscape(d.ldRule));
+                bufPushStr(b, "\",\"file\":\"");
+                bufPushStr(b, jsonEscape(fpath));
+                bufPushStr(b, "\",\"line\":");
+                bufPushStr(b, intToStr(ln));
+                bufPushStr(b, ",\"col\":");
+                bufPushStr(b, intToStr(col));
+                bufPushStr(b, ",\"message\":\"");
+                bufPushStr(b, jsonEscape(d.ldMsg));
+                bufPushStr(b, "\"");
+                match d.ldHint {
+                    Some(h) -> {
+                        bufPushStr(b, ",\"hint\":\"");
+                        bufPushStr(b, jsonEscape(h));
+                        bufPushStr(b, "\"")
+                    },
+                    None -> (),
+                };
+                bufPushStr(b, ",\"fixable\":");
+                bufPushStr(b, match d.ldFix { Some(_) -> "true", None -> "false" });
+                bufPushStr(b, "}");
+                cellSet(cur, r)
+            },
+            Nil -> (),
+        }
+    };
+    bufPushStr(b, "]}");
+    bufToString(b)
+}
+
+def sortFixesDesc(fixes: List LintFix): Vec LintFix = {
+    let v: Vec LintFix = vecNew();
+    let cur = cellNew(fixes);
+    while (match cellGet(cur) { Nil -> false, _ -> true }) {
+        match cellGet(cur) {
+            Cons(fx, r) -> { vecPush(v, fx); cellSet(cur, r) },
+            Nil -> (),
+        }
+    };
+    let n = vecLen(v);
+    let i = cellNew(1);
+    while (cellGet(i) < n) {
+        let key = vecGetOr(v, cellGet(i), MkLintFix { lfFileId: 0, lfStart: 0, lfEnd: 0, lfNewText: "" });
+        let j = cellNew(cellGet(i) - 1);
+        while (cellGet(j) >= 0 && vecGetOr(v, cellGet(j), key).lfStart < key.lfStart) {
+            let cj = cellGet(j);
+            vecSet(v, cj + 1, vecGetOr(v, cj, key));
+            cellSet(j, cj - 1)
+        };
+        vecSet(v, cellGet(j) + 1, key);
+        cellSet(i, cellGet(i) + 1)
+    };
+    v
+}
+
+pub def applyLintFixes(diags: List LintDiag): Result Int String = {
+    let files = diagRegisteredFiles();
+    let nf = vecLen(files);
+    let totalApplied = cellNew(0);
+    let fi = cellNew(0);
+    while (cellGet(fi) < nf) {
+        let fid = cellGet(fi) + 1;
+        let sf = vecGetOr(files, cellGet(fi), MkSourceFile { sfPath: "", sfContent: "" });
+        if (isUserFilePath(sf.sfPath)) {
+            let fileFixes: Cell (List LintFix) = cellNew(Nil);
+            let cd = cellNew(diags);
+            while (match cellGet(cd) { Nil -> false, _ -> true }) {
+                match cellGet(cd) {
+                    Cons(d, rd) -> {
+                        match d.ldFix {
+                            Some(fx) if (fx.lfFileId == fid) -> cellSet(fileFixes, Cons(fx, cellGet(fileFixes))),
+                            _ -> (),
+                        };
+                        cellSet(cd, rd)
+                    },
+                    Nil -> (),
+                }
+            };
+            let sorted = sortFixesDesc(cellGet(fileFixes));
+            let nfx = vecLen(sorted);
+            if (nfx > 0) {
+                let text = cellNew(sf.sfContent);
+                let prevStart = cellNew(strLen(sf.sfContent) + 1);
+                let k = cellNew(0);
+                let appliedHere = cellNew(0);
+                while (cellGet(k) < nfx) {
+                    let fx = vecGetOr(sorted, cellGet(k), MkLintFix { lfFileId: 0, lfStart: 0, lfEnd: 0, lfNewText: "" });
+                    let curText = cellGet(text);
+                    let curLen = strLen(curText);
+                    if (fx.lfStart >= 0 && fx.lfEnd >= fx.lfStart && fx.lfEnd <= curLen && fx.lfEnd <= cellGet(prevStart)) {
+                        let nextText = strSlice(curText, 0, fx.lfStart) + fx.lfNewText + strSlice(curText, fx.lfEnd, curLen);
+                        cellSet(text, nextText);
+                        cellSet(prevStart, fx.lfStart);
+                        cellSet(appliedHere, cellGet(appliedHere) + 1)
+                    } else ();
+                    cellSet(k, cellGet(k) + 1)
+                };
+                if (cellGet(appliedHere) > 0) {
+                    writeFile(sf.sfPath, cellGet(text))?;
+                    cellSet(totalApplied, cellGet(totalApplied) + cellGet(appliedHere))
+                } else ()
+            } else ()
+        } else ();
+        cellSet(fi, cellGet(fi) + 1)
+    };
+    Ok(cellGet(totalApplied))
+}
