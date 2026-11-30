@@ -293,8 +293,10 @@ fi
 grep -q 'duplicate scope allocation binding' "$TMP_DIR/scoped_duplicate.log"
 echo "PASS [duplicate_scoped_binding_rejected]"
 
-"$GEISHA_BIN" verify --src-root . --fn escapeRank --fn joinEscape --fn scopeSlotLimit --fn fitsScopeSlot \
-    --fn scalarWidth --fn fixedArraySlot --fn scopeBorrowPosition src/core.gsa
+"$GEISHA_BIN" verify --src-root . --fn scopeSlotLimit --fn fitsScopeSlot \
+    --fn scalarWidth --fn fixedArraySlot src/core.gsa
+"$GEISHA_BIN" verify --src-root . --fn escapeRank --fn joinEscape \
+    --fn scopeBorrowPosition src/core_escape.gsa
 
 cat > "$TMP_DIR/scoped_guard.gsa" <<'EOF'
 use std.option.{Option, Some, None}
