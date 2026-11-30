@@ -4176,6 +4176,35 @@ def test_b1_tailrec_contract_loop(geisha: str, runtime: str) -> None:
         assert r_og_run.returncode != 0 and "Contract error: ensures violated" in (r_og_run.stdout + r_og_run.stderr), (
             f"B1 old_global expected contract failure on intermediate frame, got rc={r_og_run.returncode}:\n{r_og_run.stdout}\n{r_og_run.stderr}"
         )
+
+        user_gs_res_src = tmp / "b1_user_gs_res.gsa"
+        user_gs_res_src.write_text(
+            "use std.str.{intToStr}\n"
+            "def f(n: Int): Int = {\n"
+            "    let __gs_res = if (n == 0) 0 else f(n - 1);\n"
+            "    __gs_res + 1\n"
+            "}\n"
+            "def fCtrl(n: Int): Int = {\n"
+            "    let answer = if (n == 0) 0 else fCtrl(n - 1);\n"
+            "    answer + 1\n"
+            "}\n"
+            "def main(): Void = printLn(intToStr(f(3)) + \",\" + intToStr(fCtrl(3)))\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        for tag, flags in [
+            ("dev_erase", ["--dev"]),
+            ("dev_check", ["--dev", "--contracts=check"]),
+            ("opt_erase", []),
+            ("opt_check", ["--contracts=check"]),
+        ]:
+            u_bin = tmp / (f"b1_u_{tag}.exe" if sys.platform == "win32" else f"b1_u_{tag}")
+            r_u_build = run([geisha, *flags, "--runtime", runtime, "-o", str(u_bin), str(user_gs_res_src)])
+            assert r_u_build.returncode == 0, f"B1 user_gs_res {tag} build failed:\n{r_u_build.stdout}\n{r_u_build.stderr}"
+            r_u_run = run([str(u_bin)])
+            assert r_u_run.returncode == 0 and r_u_run.stdout.strip() == "4,4", (
+                f"B1 user_gs_res {tag} run failed (rc={r_u_run.returncode}):\nstdout={r_u_run.stdout}\nstderr={r_u_run.stderr}"
+            )
         print("PASS [b1_tailrec_contract_loop]: 200k contracted tailrec + 120k std.list (512KiB stack) under --dev and --contracts=check, plus ensures failure")
 
 
