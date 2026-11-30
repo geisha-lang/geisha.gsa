@@ -19,6 +19,8 @@ LANGUAGE_SURFACE_FILES = {
     "src/parser.gsa",
     "src/infer.gsa",
     "src/core.gsa",
+    "src/core_contracts.gsa",
+    "src/core_escape.gsa",
     "src/core_hof.gsa",
     "src/core_pipeline.gsa",
     "src/loader.gsa",
