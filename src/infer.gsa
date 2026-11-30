@@ -2669,7 +2669,8 @@ def solveDeferredAutoBorrow(
     borrowFlagsArr: MutArray Bool,
     nArgs: Int,
     callSpan: Span,
-    budget: Cell Int
+    budget: Cell Int,
+    hitBudget: Cell Bool
 ): Result (MutArray Bool) String = {
     let madeProgress = cellNew(true);
     while (cellGet(madeProgress)) {
@@ -2767,25 +2768,25 @@ def solveDeferredAutoBorrow(
         Cons((_, idx, pt, at, pos), Nil) -> {
             unifyTypes(subst, pt, at, pos)?;
             arraySet(resolvedFlags, idx, true);
-            solveDeferredAutoBorrow(adtReg, subst, trackedVars, fnParamTys, argTys, iargs, resolvedFlags, borrowFlagsArr, nArgs, callSpan, budget)
+            solveDeferredAutoBorrow(adtReg, subst, trackedVars, fnParamTys, argTys, iargs, resolvedFlags, borrowFlagsArr, nArgs, callSpan, budget, hitBudget)
         },
         allCands -> {
-            // If any unresolved candidate shares no free type variables with any other unresolved
-            // candidate, it is independent and can be unified directly without branching or budget cost.
+            // If any unresolved candidate shares no free type variables (across both param and arg)
+            // with any other unresolved candidate, it is independent and can be unified directly without branching.
             let indepOpt = cellNew(None);
             let ci = cellNew(allCands);
             while (match (cellGet(indepOpt), cellGet(ci)) { (None, Cons(_, _)) -> true, _ -> false }) {
                 match cellGet(ci) {
                     Cons(cand, rest) -> {
-                        let (_, idxA, ptA, _, _) = cand;
-                        let fvsA = ftvOrdered(zonkType(subst, ptA));
+                        let (_, idxA, ptA, atA, _) = cand;
+                        let fvsA = collectFtvsInTypeList([zonkType(subst, ptA), zonkType(subst, atA)]);
                         let shares = cellNew(false);
                         let cj = cellNew(allCands);
                         while (!cellGet(shares) && match cellGet(cj) { Nil -> false, _ -> true }) {
                             match cellGet(cj) {
-                                Cons((_, idxB, ptB, _, _), restJ) -> {
+                                Cons((_, idxB, ptB, atB, _), restJ) -> {
                                     if (idxB != idxA) {
-                                        let fvsB = ftvOrdered(zonkType(subst, ptB));
+                                        let fvsB = collectFtvsInTypeList([zonkType(subst, ptB), zonkType(subst, atB)]);
                                         if (listsShareAnyStr(fvsA, fvsB)) cellSet(shares, true) else ()
                                     } else ();
                                     cellSet(cj, restJ)
@@ -2803,13 +2804,12 @@ def solveDeferredAutoBorrow(
                 Some((_, idx, pt, at, pos)) -> {
                     unifyTypes(subst, pt, at, pos)?;
                     arraySet(resolvedFlags, idx, true);
-                    solveDeferredAutoBorrow(adtReg, subst, trackedVars, fnParamTys, argTys, iargs, resolvedFlags, borrowFlagsArr, nArgs, callSpan, budget)
+                    solveDeferredAutoBorrow(adtReg, subst, trackedVars, fnParamTys, argTys, iargs, resolvedFlags, borrowFlagsArr, nArgs, callSpan, budget, hitBudget)
                 },
                 None -> {
                     let snap = snapshotSubstVars(subst, trackedVars);
                     let firstErr: Cell (Option String) = cellNew(None);
                     let solved: Cell (Option (MutArray Bool)) = cellNew(None);
-                    let hitBudget = cellNew(false);
                     let isFirst = cellNew(true);
                     let cur = cellNew(allCands);
                     while (match (cellGet(solved), cellGet(cur)) { (None, Cons(_, _)) -> true, _ -> false }) {
@@ -2834,7 +2834,7 @@ def solveDeferredAutoBorrow(
                                         Err(e) -> Err(e),
                                         Ok(()) -> {
                                             arraySet(res2, idx, true);
-                                            solveDeferredAutoBorrow(adtReg, subst, trackedVars, fnParamTys, argTys, iargs, res2, bor2, nArgs, callSpan, budget)
+                                            solveDeferredAutoBorrow(adtReg, subst, trackedVars, fnParamTys, argTys, iargs, res2, bor2, nArgs, callSpan, budget, hitBudget)
                                         },
                                     };
                                     match attempt {
@@ -2857,12 +2857,10 @@ def solveDeferredAutoBorrow(
                     };
                     match cellGet(solved) {
                         Some(bOut) -> Ok(bOut),
-                        None ->
-                            if (cellGet(hitBudget)) Err(typeErr(callSpan, "auto-borrow type inference search limit exceeded; add an explicit type annotation"))
-                            else match cellGet(firstErr) {
-                                Some(e) -> Err(e),
-                                None -> Err(typeErr(callSpan, "auto-borrow unification failed")),
-                            },
+                        None -> match cellGet(firstErr) {
+                            Some(e) -> Err(e),
+                            None -> Err(typeErr(callSpan, "auto-borrow unification failed")),
+                        },
                     }
                 },
             }
@@ -3840,7 +3838,8 @@ def inferForm(ctx: InferCtx, env: TypeEnv, f: Form): Result Form String = {
                     };
                     let trackedVars = collectReachableSubstVars(ctx.subst, listAppend(fnParamTys, cellGet(argTys)));
                     let budget = cellNew(256);
-                    let finalBorrowArr = solveDeferredAutoBorrow(
+                    let hitBudget = cellNew(false);
+                    let finalBorrowArr = match solveDeferredAutoBorrow(
                         ctx.adtReg,
                         ctx.subst,
                         trackedVars,
@@ -3851,8 +3850,14 @@ def inferForm(ctx: InferCtx, env: TypeEnv, f: Form): Result Form String = {
                         borrowFlagsArr,
                         nArgs,
                         sp,
-                        budget
-                    )?;
+                        budget,
+                        hitBudget
+                    ) {
+                        Ok(arr) -> Ok(arr),
+                        Err(e) ->
+                            if (cellGet(hitBudget)) Err(typeErr(sp, "auto-borrow type inference search limit exceeded; add an explicit type annotation"))
+                            else Err(e),
+                    }?;
                     let bi = cellNew(0);
                     while (cellGet(bi) < nArgs) {
                         let b = arrayGet(finalBorrowArr, cellGet(bi));
