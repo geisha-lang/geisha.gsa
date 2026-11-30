@@ -2563,6 +2563,47 @@ def unifyTypePrefixProgress(subst: StrMap Type, xs: List Type, ys: List Type, sp
     Ok(cellGet(didAny))
 }
 
+def collectReachableSubstVars(subst: StrMap Type, tys: List Type): List String = {
+    let seen: StrMap Bool = strMapNew();
+    let outRev = cellNew(Nil);
+    let queue = cellNew(collectFtvsInTypeList(tys));
+    while (match cellGet(queue) { Nil -> false, _ -> true }) {
+        match cellGet(queue) {
+            Cons(v, rest) -> {
+                cellSet(queue, rest);
+                if (!strMapContains(seen, v)) {
+                    strMapInsert(seen, v, true);
+                    cellSet(outRev, Cons(v, cellGet(outRev)));
+                    match strMapGet(subst, v) {
+                        Some(boundTy) -> {
+                            let more = ftvOrdered(boundTy);
+                            cellSet(queue, listAppend(more, cellGet(queue)))
+                        },
+                        None -> (),
+                    }
+                } else ()
+            },
+            Nil -> (),
+        }
+    };
+    listRev(cellGet(outRev))
+}
+
+def listsShareAnyStr(xs: List String, ys: List String): Bool = {
+    let hit = cellNew(false);
+    let c = cellNew(xs);
+    while (!cellGet(hit) && match cellGet(c) { Nil -> false, _ -> true }) {
+        match cellGet(c) {
+            Cons(x, r) -> {
+                if (listContainsStr(ys, x)) cellSet(hit, true) else ();
+                cellSet(c, r)
+            },
+            Nil -> (),
+        }
+    };
+    cellGet(hit)
+}
+
 def snapshotSubstVars(subst: StrMap Type, vars: List String): List (String, Option Type) = {
     let outRev = cellNew(Nil);
     let c = cellNew(vars);
@@ -2627,6 +2668,7 @@ def solveDeferredAutoBorrow(
     resolvedFlags: MutArray Bool,
     borrowFlagsArr: MutArray Bool,
     nArgs: Int,
+    callSpan: Span,
     budget: Cell Int
 ): Result (MutArray Bool) String = {
     let madeProgress = cellNew(true);
@@ -2725,47 +2767,103 @@ def solveDeferredAutoBorrow(
         Cons((_, idx, pt, at, pos), Nil) -> {
             unifyTypes(subst, pt, at, pos)?;
             arraySet(resolvedFlags, idx, true);
-            solveDeferredAutoBorrow(adtReg, subst, trackedVars, fnParamTys, argTys, iargs, resolvedFlags, borrowFlagsArr, nArgs, budget)
+            solveDeferredAutoBorrow(adtReg, subst, trackedVars, fnParamTys, argTys, iargs, resolvedFlags, borrowFlagsArr, nArgs, callSpan, budget)
         },
         allCands -> {
-            let snap = snapshotSubstVars(subst, trackedVars);
-            let firstErr: Cell (Option String) = cellNew(None);
-            let solved: Cell (Option (MutArray Bool)) = cellNew(None);
-            let cur = cellNew(allCands);
-            while (match (cellGet(solved), cellGet(cur)) { (None, Cons(_, _)) -> cellGet(budget) > 0, _ -> false }) {
-                match cellGet(cur) {
-                    Cons((_, idx, pt, at, pos), rest) -> {
-                        cellSet(budget, cellGet(budget) - 1);
-                        restoreSubstVars(subst, snap);
-                        let res2 = cloneBoolArray(resolvedFlags, nArgs);
-                        let bor2 = cloneBoolArray(borrowFlagsArr, nArgs);
-                        let attempt = match unifyTypes(subst, pt, at, pos) {
-                            Err(e) -> Err(e),
-                            Ok(()) -> {
-                                arraySet(res2, idx, true);
-                                solveDeferredAutoBorrow(adtReg, subst, trackedVars, fnParamTys, argTys, iargs, res2, bor2, nArgs, budget)
-                            },
+            // If any unresolved candidate shares no free type variables with any other unresolved
+            // candidate, it is independent and can be unified directly without branching or budget cost.
+            let indepOpt = cellNew(None);
+            let ci = cellNew(allCands);
+            while (match (cellGet(indepOpt), cellGet(ci)) { (None, Cons(_, _)) -> true, _ -> false }) {
+                match cellGet(ci) {
+                    Cons(cand, rest) -> {
+                        let (_, idxA, ptA, _, _) = cand;
+                        let fvsA = ftvOrdered(zonkType(subst, ptA));
+                        let shares = cellNew(false);
+                        let cj = cellNew(allCands);
+                        while (!cellGet(shares) && match cellGet(cj) { Nil -> false, _ -> true }) {
+                            match cellGet(cj) {
+                                Cons((_, idxB, ptB, _, _), restJ) -> {
+                                    if (idxB != idxA) {
+                                        let fvsB = ftvOrdered(zonkType(subst, ptB));
+                                        if (listsShareAnyStr(fvsA, fvsB)) cellSet(shares, true) else ()
+                                    } else ();
+                                    cellSet(cj, restJ)
+                                },
+                                Nil -> (),
+                            }
                         };
-                        match attempt {
-                            Ok(bOut) -> cellSet(solved, Some(bOut)),
-                            Err(e) -> {
-                                restoreSubstVars(subst, snap);
-                                match cellGet(firstErr) {
-                                    None -> cellSet(firstErr, Some(e)),
-                                    Some(_) -> (),
-                                }
-                            },
-                        };
-                        cellSet(cur, rest)
+                        if (!cellGet(shares)) cellSet(indepOpt, Some(cand)) else ();
+                        cellSet(ci, rest)
                     },
                     Nil -> (),
                 }
             };
-            match cellGet(solved) {
-                Some(bOut) -> Ok(bOut),
-                None -> match cellGet(firstErr) {
-                    Some(e) -> Err(e),
-                    None -> Err("auto-borrow unification failed"),
+            match cellGet(indepOpt) {
+                Some((_, idx, pt, at, pos)) -> {
+                    unifyTypes(subst, pt, at, pos)?;
+                    arraySet(resolvedFlags, idx, true);
+                    solveDeferredAutoBorrow(adtReg, subst, trackedVars, fnParamTys, argTys, iargs, resolvedFlags, borrowFlagsArr, nArgs, callSpan, budget)
+                },
+                None -> {
+                    let snap = snapshotSubstVars(subst, trackedVars);
+                    let firstErr: Cell (Option String) = cellNew(None);
+                    let solved: Cell (Option (MutArray Bool)) = cellNew(None);
+                    let hitBudget = cellNew(false);
+                    let isFirst = cellNew(true);
+                    let cur = cellNew(allCands);
+                    while (match (cellGet(solved), cellGet(cur)) { (None, Cons(_, _)) -> true, _ -> false }) {
+                        match cellGet(cur) {
+                            Cons((_, idx, pt, at, pos), rest) -> {
+                                let canTry =
+                                    if (cellGet(isFirst)) {
+                                        cellSet(isFirst, false);
+                                        true
+                                    } else if (cellGet(budget) > 0) {
+                                        cellSet(budget, cellGet(budget) - 1);
+                                        true
+                                    } else {
+                                        cellSet(hitBudget, true);
+                                        false
+                                    };
+                                if (canTry) {
+                                    restoreSubstVars(subst, snap);
+                                    let res2 = cloneBoolArray(resolvedFlags, nArgs);
+                                    let bor2 = cloneBoolArray(borrowFlagsArr, nArgs);
+                                    let attempt = match unifyTypes(subst, pt, at, pos) {
+                                        Err(e) -> Err(e),
+                                        Ok(()) -> {
+                                            arraySet(res2, idx, true);
+                                            solveDeferredAutoBorrow(adtReg, subst, trackedVars, fnParamTys, argTys, iargs, res2, bor2, nArgs, callSpan, budget)
+                                        },
+                                    };
+                                    match attempt {
+                                        Ok(bOut) -> cellSet(solved, Some(bOut)),
+                                        Err(e) -> {
+                                            restoreSubstVars(subst, snap);
+                                            match cellGet(firstErr) {
+                                                None -> cellSet(firstErr, Some(e)),
+                                                Some(_) -> (),
+                                            }
+                                        },
+                                    };
+                                    cellSet(cur, rest)
+                                } else {
+                                    cellSet(cur, Nil)
+                                }
+                            },
+                            Nil -> (),
+                        }
+                    };
+                    match cellGet(solved) {
+                        Some(bOut) -> Ok(bOut),
+                        None ->
+                            if (cellGet(hitBudget)) Err(typeErr(callSpan, "auto-borrow type inference search limit exceeded; add an explicit type annotation"))
+                            else match cellGet(firstErr) {
+                                Some(e) -> Err(e),
+                                None -> Err(typeErr(callSpan, "auto-borrow unification failed")),
+                            },
+                    }
                 },
             }
         },
@@ -3740,8 +3838,8 @@ def inferForm(ctx: InferCtx, env: TypeEnv, f: Form): Result Form String = {
                             _ -> { cellSet(cp1, Nil); cellSet(ca1, Nil) },
                         }
                     };
-                    let trackedVars = collectFtvsInTypeList(zonkTypeList(ctx.subst, listAppend(fnParamTys, cellGet(argTys))));
-                    let budget = cellNew(64);
+                    let trackedVars = collectReachableSubstVars(ctx.subst, listAppend(fnParamTys, cellGet(argTys)));
+                    let budget = cellNew(256);
                     let finalBorrowArr = solveDeferredAutoBorrow(
                         ctx.adtReg,
                         ctx.subst,
@@ -3752,6 +3850,7 @@ def inferForm(ctx: InferCtx, env: TypeEnv, f: Form): Result Form String = {
                         resolvedFlags,
                         borrowFlagsArr,
                         nArgs,
+                        sp,
                         budget
                     )?;
                     let bi = cellNew(0);
