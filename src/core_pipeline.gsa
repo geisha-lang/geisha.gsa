@@ -1,0 +1,447 @@
+// Top-Level Core Lowering & Optimization Pipeline (`core_pipeline`)
+
+use std.option.{Option, Some, None}
+use std.result.{Result, Ok, Err}
+use std.list.{listRev, listAppend, listLen}
+use std.vec.{Vec, vecNew, vecPush, vecLen, vecGetOr}
+use std.map.{StrMap, strMapNew, strMapGet, strMapInsert, strMapContains, strMapRemove, strMapLen}
+use std.str.{intToStr, strStartsWith}
+use builtins.{isInlineSafeIntrinsic}
+use ast.{
+    Type, TyVoid, TyVar, TyCon, TyArr, TyTuple, TyComp,
+    Scheme, ScmMono, ScmPoly, ScmPolyConstrained, ScmSlot,
+    schemeBody, typeToString, typesEqual, listContainsStr, addUniqueStr, sortUniqueStrings,
+    Item, ItForm, ItExtern, Def, ExAbs, DefAttr, AttrExport, AttrCtor, AttrCStruct, AttrVerified,
+    Lit, LitInt, LitFloat, LitChar, LitStr, LitBool, LitUnit,
+    BinOp, OpAdd, OpSub, OpMul, OpDiv, OpRem, OpAnd, OpOr,
+    OpBitAnd, OpBitOr, OpBitXor, OpShl, OpShr, OpUshr,
+    OpEq, OpNe, OpLt, OpLe, OpGt, OpGe,
+    UnOp, UnNot, UnNeg, UnBitNot,
+    VarDecl, MkVarDecl,
+    Pattern, PatVar, PatWild, PatLit, PatTuple, PatCtor, PatStruct,
+    Span, emptySpan
+}
+use infer.{InferOutput, AdtInfo, VariantInfo, mangleType, buildPairMap}
+use core.{
+    CoreProgram, FunDef, GlobalValDef, KCtx, MkKCtx, MkCoreProgram, MkEscapeInfo, MkExternDef, MkFunDef, MkGlobalValDef, defineFn, eraseContractsTerm, inlineTinyLeafFns, isEligibleTinyLeafFn, lowerContractsInProgramFns, rewriteTermInlineLeaves, runEscapeAnalysis, runMonomorphizationWorklist, termHasCheckedOp, transLambda, transformForm, verifyConcurrentClosures
+}
+use core_hof.optimizeCoreCombinators
+
+pub def prepareVerifiedOptCore(
+    prog: CoreProgram,
+    safeFns: StrMap Bool,
+    enableInline: Bool
+): CoreProgram = {
+    let fns2: StrMap FunDef = strMapNew();
+    let cf = cellNew(prog.coreFnNames);
+    while (match cellGet(cf) { Nil -> false, _ -> true }) {
+        match cellGet(cf) {
+            Cons(nm, r) -> {
+                match strMapGet(prog.coreFns, nm) {
+                    Some(fd) -> {
+                        let keepReq = strMapContains(safeFns, nm);
+                        strMapInsert(fns2, nm, MkFunDef {
+                            fnName: fd.fnName,
+                            fnSpan: fd.fnSpan,
+                            fnScm: fd.fnScm,
+                            fnParams: fd.fnParams,
+                            fnFvs: fd.fnFvs,
+                            fnBody: eraseContractsTerm(fd.fnBody, keepReq, prog.coreFns, prog.coreExterns),
+                        })
+                    },
+                    None -> (),
+                };
+                cellSet(cf, r)
+            },
+            Nil -> (),
+        }
+    };
+    let globsRev: Cell (List GlobalValDef) = cellNew(Nil);
+    let cg = cellNew(prog.coreGlobals);
+    while (match cellGet(cg) { Nil -> false, _ -> true }) {
+        match cellGet(cg) {
+            Cons(gv, r) -> {
+                cellSet(globsRev, Cons(MkGlobalValDef {
+                    gvName: gv.gvName,
+                    gvSpan: gv.gvSpan,
+                    gvTy: gv.gvTy,
+                    gvInit: eraseContractsTerm(gv.gvInit, false, prog.coreFns, prog.coreExterns),
+                }, cellGet(globsRev)));
+                cellSet(cg, r)
+            },
+            Nil -> (),
+        }
+    };
+    let globs2 = listRev(cellGet(globsRev));
+    let (finalNames, finalGlobs, finalEscape) =
+        if (enableInline) {
+            // Restrict leaf inlining into `safeFns` callers: only inline leaves that are also
+            // in `safeFns` or contain no checked div/rem/array operations.
+            let nextBinderId = cellNew(0);
+            let curGlobals = cellNew(globs2);
+            let pass = cellNew(0);
+            while (cellGet(pass) < 2) {
+                let unverifiedLeaves: StrMap FunDef = strMapNew();
+                let safeLeaves: StrMap FunDef = strMapNew();
+                let leafCount = cellNew(0);
+                let cf0 = cellNew(prog.coreFnNames);
+                while (match cellGet(cf0) { Nil -> false, _ -> true }) {
+                    match cellGet(cf0) {
+                        Cons(fnm, r) -> {
+                            match strMapGet(fns2, fnm) {
+                                Some(fd) ->
+                                    if (isEligibleTinyLeafFn(fd, fns2, prog.coreExterns)) {
+                                        if (!strMapContains(safeFns, fnm)) {
+                                            strMapInsert(unverifiedLeaves, fnm, fd)
+                                        } else ();
+                                        if (strMapContains(safeFns, fnm) || !termHasCheckedOp(fd.fnBody, fns2, prog.coreExterns)) {
+                                            strMapInsert(safeLeaves, fnm, fd)
+                                        } else ();
+                                        cellSet(leafCount, cellGet(leafCount) + 1)
+                                    } else (),
+                                None -> (),
+                            };
+                            cellSet(cf0, r)
+                        },
+                        Nil -> (),
+                    }
+                };
+                if (cellGet(leafCount) > 0) {
+                    let cf1 = cellNew(prog.coreFnNames);
+                    while (match cellGet(cf1) { Nil -> false, _ -> true }) {
+                        match cellGet(cf1) {
+                            Cons(fnm, r) -> {
+                                match strMapGet(fns2, fnm) {
+                                    Some(fd) -> {
+                                        let allowedLeaves = if (strMapContains(safeFns, fnm)) safeLeaves else unverifiedLeaves;
+                                        let newBody = rewriteTermInlineLeaves(fnm, fd.fnBody, allowedLeaves, nextBinderId);
+                                        strMapInsert(fns2, fnm, MkFunDef {
+                                            fnName: fd.fnName,
+                                            fnSpan: fd.fnSpan,
+                                            fnScm: fd.fnScm,
+                                            fnParams: fd.fnParams,
+                                            fnFvs: fd.fnFvs,
+                                            fnBody: newBody,
+                                        })
+                                    },
+                                    None -> (),
+                                };
+                                cellSet(cf1, r)
+                            },
+                            Nil -> (),
+                        }
+                    };
+                    let newGlobsRev = cellNew(Nil);
+                    let cg2 = cellNew(cellGet(curGlobals));
+                    while (match cellGet(cg2) { Nil -> false, _ -> true }) {
+                        match cellGet(cg2) {
+                            Cons(gv, r) -> {
+                                let newInit = rewriteTermInlineLeaves("", gv.gvInit, unverifiedLeaves, nextBinderId);
+                                cellSet(newGlobsRev, Cons(MkGlobalValDef {
+                                    gvName: gv.gvName,
+                                    gvSpan: gv.gvSpan,
+                                    gvTy: gv.gvTy,
+                                    gvInit: newInit,
+                                }, cellGet(newGlobsRev)));
+                                cellSet(cg2, r)
+                            },
+                            Nil -> (),
+                        }
+                    };
+                    cellSet(curGlobals, listRev(cellGet(newGlobsRev)))
+                } else ();
+                cellSet(pass, cellGet(pass) + 1)
+            };
+            // Run HOF combinator/closure/loop optimization on all functions (including `safeFns` for
+            // `$spec$`/`$flat$`/known-constructor reduction), while blocking regular function/closure
+            // inlining across the `safeFns` boundary in both directions (`coSkipFns = safeFns`).
+            let voptCtorMap: StrMap (String, VariantInfo) = strMapNew();
+            let adtVec: Vec String = vecNew();
+            let ca = cellNew(prog.coreAdtNames);
+            while (match cellGet(ca) { Nil -> false, _ -> true }) {
+                match cellGet(ca) {
+                    Cons(adtName, ra) -> {
+                        vecPush(adtVec, adtName);
+                        match strMapGet(prog.coreAdtReg, adtName) {
+                            Some(ainfo) -> {
+                                let cv = cellNew(ainfo.variants);
+                                while (match cellGet(cv) { Nil -> false, _ -> true }) {
+                                    match cellGet(cv) {
+                                        Cons(vi, rv) -> {
+                                            strMapInsert(voptCtorMap, vi.vname, (adtName, vi));
+                                            cellSet(cv, rv)
+                                        },
+                                        Nil -> (),
+                                    }
+                                }
+                            },
+                            None -> (),
+                        };
+                        cellSet(ca, ra)
+                    },
+                    Nil -> (),
+                }
+            };
+            let (nsOpt, gsOpt) = optimizeCoreCombinators(
+                fns2, prog.coreFnNames, cellGet(curGlobals), prog.coreExterns,
+                voptCtorMap, prog.coreCExports, safeFns, nextBinderId
+            );
+            let escOpt = runEscapeAnalysis(fns2, nsOpt, prog.coreExterns, prog.coreAdtReg, adtVec);
+            (nsOpt, gsOpt, escOpt)
+        } else (prog.coreFnNames, globs2, prog.coreEscape);
+    MkCoreProgram {
+        coreFns: fns2,
+        coreFnNames: finalNames,
+        coreGlobals: finalGlobs,
+        coreExterns: prog.coreExterns,
+        coreExternNames: prog.coreExternNames,
+        coreCExports: prog.coreCExports,
+        coreCtors: prog.coreCtors,
+        coreAdtReg: prog.coreAdtReg,
+        coreAdtNames: prog.coreAdtNames,
+        coreEscape: finalEscape,
+        coreVerifiedFns: prog.coreVerifiedFns,
+        coreOrigFnNames: prog.coreOrigFnNames,
+        coreUnseededPolyFns: prog.coreUnseededPolyFns,
+    }
+}
+
+// ============================================================================
+// Top-Level Entry Point (`lowerToCore`, `lowerToCoreOpt`, `lowerToCoreMode`, `lowerToCoreOptMode`, `lowerToCoreForCheck`)
+// ============================================================================
+
+pub def lowerToCoreOptMode(inf: InferOutput, runEscape: Bool, runInline: Bool, contractMode: String): Result CoreProgram String = {
+    let ctorMap: StrMap (String, VariantInfo) = strMapNew();
+    let ai = cellNew(0);
+    while (cellGet(ai) < vecLen(inf.adtNames)) {
+        let adtName = vecGetOr(inf.adtNames, cellGet(ai), "");
+        match strMapGet(inf.adtReg, adtName) {
+            Some(ainfo) -> {
+                let cv = cellNew(ainfo.variants);
+                while (match cellGet(cv) { Nil -> false, _ -> true }) {
+                    match cellGet(cv) {
+                        Cons(vi, r) -> {
+                            strMapInsert(ctorMap, vi.vname, (adtName, vi));
+                            cellSet(cv, r)
+                        },
+                        Nil -> (),
+                    }
+                }
+            },
+            None -> (),
+        };
+        cellSet(ai, cellGet(ai) + 1)
+    };
+
+    let globalValSet: StrMap Bool = strMapNew();
+    let cd0 = cellNew(inf.defs);
+    while (match cellGet(cd0) { Nil -> false, _ -> true }) {
+        match cellGet(cd0) {
+            Cons(d, r) -> {
+                match d.item {
+                    ItForm(f) -> match f.node {
+                        ExAbs(_, _, _) -> (),
+                        _ -> strMapInsert(globalValSet, d.ident, true),
+                    },
+                    _ -> (),
+                };
+                cellSet(cd0, r)
+            },
+            Nil -> (),
+        }
+    };
+
+    let ctx = MkKCtx {
+        kCount: cellNew(0),
+        kCurrentFn: cellNew(""),
+        kLocalEnv: cellNew(Nil),
+        kLocalDirect: cellNew(Nil),
+        kPolyLifted: cellNew(Nil),
+        kGlobalFns: strMapNew(),
+        kAllFnNames: vecNew(),
+        kGlobalValsRev: cellNew(Nil),
+        kGlobalValSet: globalValSet,
+        kExterns: strMapNew(),
+        kExternNamesRev: cellNew(Nil),
+        kTopDirect: strMapNew(),
+        kLiftedClosures: strMapNew(),
+        kAdtReg: inf.adtReg,
+        kAdtNames: inf.adtNames,
+        kCtorMap: ctorMap,
+        kConceptReg: inf.conceptReg,
+        kInstanceReg: inf.instanceReg,
+        kConceptMethods: inf.conceptMethods,
+        kContractMode: contractMode,
+        kVerifiedFns: strMapNew(),
+        kOrigFnNames: strMapNew(),
+        kInstantiatedPoly: strMapNew(),
+        kUnseededPolyRev: cellNew(Nil),
+        kErr: cellNew(None),
+    };
+
+    let cExportsRev: Cell (List (String, String)) = cellNew(Nil);
+    let ctorsRev: Cell (List (String, Int)) = cellNew(Nil);
+
+    // Pre-register direct top-level functions & externs
+    let cd1 = cellNew(inf.defs);
+    while (match cellGet(cd1) { Nil -> false, _ -> true }) {
+        match cellGet(cd1) {
+            Cons(d, r) -> {
+                match d.item {
+                    ItForm(_) ->
+                        if (!strMapContains(globalValSet, d.ident)) {
+                            strMapInsert(ctx.kTopDirect, d.ident, d.ident);
+                            let ca = cellNew(d.attrs);
+                            while (match cellGet(ca) { Nil -> false, _ -> true }) {
+                                match cellGet(ca) {
+                                    Cons(AttrExport(symOpt), ra) -> {
+                                        let cSym = match symOpt { Some(s) -> s, None -> d.ident };
+                                        cellSet(cExportsRev, Cons((d.ident, cSym), cellGet(cExportsRev)));
+                                        cellSet(ca, ra)
+                                    },
+                                    Cons(AttrCtor(prio), ra) -> {
+                                        cellSet(ctorsRev, Cons((d.ident, prio), cellGet(ctorsRev)));
+                                        cellSet(ca, ra)
+                                    },
+                                    Cons(AttrVerified, ra) -> {
+                                        strMapInsert(ctx.kVerifiedFns, d.ident, true);
+                                        cellSet(ca, ra)
+                                    },
+                                    Cons(_, ra) -> cellSet(ca, ra),
+                                    Nil -> (),
+                                }
+                            }
+                        } else (),
+                    ItExtern(linkName, scm, noAlloc, isFnPtr) -> {
+                        strMapInsert(ctx.kTopDirect, d.ident, d.ident);
+                        strMapInsert(ctx.kExterns, d.ident, MkExternDef {
+                            extName: d.ident,
+                            extLink: linkName,
+                            extTy: schemeBody(scm),
+                            extNoAlloc: noAlloc,
+                            extIsFnPtr: isFnPtr,
+                        });
+                        cellSet(ctx.kExternNamesRev, Cons(d.ident, cellGet(ctx.kExternNamesRev)))
+                    },
+                    _ -> (),
+                };
+                cellSet(cd1, r)
+            },
+            Nil -> (),
+        }
+    };
+
+    // Convert each top-level `ItForm`
+    let cd2 = cellNew(inf.defs);
+    while (match cellGet(cd2) { Nil -> false, _ -> true }) {
+        match cellGet(cd2) {
+            Cons(d, r) -> {
+                match d.item {
+                    ItForm(f) -> {
+                        cellSet(ctx.kCurrentFn, d.ident);
+                        cellSet(ctx.kCount, 0);
+                        match f.node {
+                            ExAbs(ps, _, bd) -> {
+                                let (lps, _, lbd) = transLambda(ctx, ps, bd, false);
+                                let _ = defineFn(ctx, d.ident, d.dpos, f.ty, lps, Nil, lbd);
+                                ()
+                            },
+                            _ -> {
+                                let initTerm = transformForm(ctx, f);
+                                cellSet(ctx.kGlobalValsRev, Cons(MkGlobalValDef {
+                                    gvName: d.ident,
+                                    gvSpan: d.dpos,
+                                    gvTy: schemeBody(f.ty),
+                                    gvInit: initTerm,
+                                }, cellGet(ctx.kGlobalValsRev)))
+                            },
+                        }
+                    },
+                    _ -> (),
+                };
+                cellSet(cd2, r)
+            },
+            Nil -> (),
+        }
+    };
+
+    match cellGet(ctx.kErr) {
+        Some(emsg) -> Err(emsg),
+        None -> {
+            let (concreteFns0, concreteNames0, concreteGlobals0) = runMonomorphizationWorklist(ctx);
+            match cellGet(ctx.kErr) {
+                Some(emsg2) -> Err(emsg2),
+                None -> {
+                    let (concreteFns, concreteNames1, concreteGlobals1) = lowerContractsInProgramFns(ctx, concreteFns0, concreteNames0, concreteGlobals0, ctx.kExterns, contractMode);
+                    match cellGet(ctx.kErr) {
+                        Some(emsg3) -> Err(emsg3),
+                        None -> {
+                            verifyConcurrentClosures(concreteFns, concreteNames1, concreteGlobals1, inf.adtReg)?;
+                            let cExportList = listRev(cellGet(cExportsRev));
+                            let (concreteNames, concreteGlobals) =
+                                if (runInline && contractMode != "keep") {
+                                    let nextBinderId = cellNew(0);
+                                    let emptySkip: StrMap Bool = strMapNew();
+                                    let g2 = inlineTinyLeafFns(concreteFns, concreteNames1, concreteGlobals1, ctx.kExterns, nextBinderId);
+                                    let (ns3, g3) = optimizeCoreCombinators(
+                                        concreteFns, concreteNames1, g2, ctx.kExterns, ctorMap, cExportList, emptySkip, nextBinderId
+                                    );
+                                    let g4 = inlineTinyLeafFns(concreteFns, ns3, g3, ctx.kExterns, nextBinderId);
+                                    (ns3, g4)
+                                } else (concreteNames1, concreteGlobals1);
+                    verifyConcurrentClosures(concreteFns, concreteNames, concreteGlobals, inf.adtReg)?;
+                    let escapeInfo =
+                        if (runEscape) runEscapeAnalysis(concreteFns, concreteNames, ctx.kExterns, inf.adtReg, inf.adtNames)
+                        else MkEscapeInfo {
+                            escRecAdts: strMapNew(),
+                            escFnStackVars: strMapNew(),
+                            escFnHasStack: strMapNew(),
+                            escFnScopedAllocs: strMapNew(),
+                            escContainerPlans: strMapNew(),
+                            escRegionScopes: strMapNew(),
+                            escRegionCallees: strMapNew(),
+                        };
+
+                    let adtNamesListRev: Cell (List String) = cellNew(Nil);
+                    let anIdx = cellNew(0);
+                    while (cellGet(anIdx) < vecLen(inf.adtNames)) {
+                        cellSet(adtNamesListRev, Cons(vecGetOr(inf.adtNames, cellGet(anIdx), ""), cellGet(adtNamesListRev)));
+                        cellSet(anIdx, cellGet(anIdx) + 1)
+                    };
+
+                    Ok(MkCoreProgram {
+                        coreFns: concreteFns,
+                        coreFnNames: concreteNames,
+                        coreGlobals: concreteGlobals,
+                        coreExterns: ctx.kExterns,
+                        coreExternNames: sortUniqueStrings(cellGet(ctx.kExternNamesRev)),
+                        coreCExports: cExportList,
+                        coreCtors: listRev(cellGet(ctorsRev)),
+                        coreAdtReg: inf.adtReg,
+                        coreAdtNames: listRev(cellGet(adtNamesListRev)),
+                        coreEscape: escapeInfo,
+                        coreVerifiedFns: ctx.kVerifiedFns,
+                        coreOrigFnNames: ctx.kOrigFnNames,
+                        coreUnseededPolyFns: listRev(cellGet(ctx.kUnseededPolyRev)),
+                    })
+                        },
+                    }
+                },
+            }
+        },
+    }
+}
+
+pub def lowerToCore(inf: InferOutput): Result CoreProgram String =
+    lowerToCoreOptMode(inf, true, true, "erase")
+
+pub def lowerToCoreOpt(inf: InferOutput, runEscape: Bool, runInline: Bool): Result CoreProgram String =
+    lowerToCoreOptMode(inf, runEscape, runInline, "erase")
+
+pub def lowerToCoreMode(inf: InferOutput, contractMode: String): Result CoreProgram String =
+    lowerToCoreOptMode(inf, true, contractMode != "keep", contractMode)
+
+pub def lowerToCoreForCheck(inf: InferOutput): Result Void String = {
+    let _ = lowerToCoreOptMode(inf, false, false, "erase")?;
+    Ok(())
+}
