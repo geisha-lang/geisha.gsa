@@ -24,6 +24,7 @@
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <poll.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -76,13 +77,11 @@ const char *gs_sys_host_arch(void)
 #endif
 }
 
-const char *gs_sys_exe_path(void)
+static char gs_exe_path_buf[4096];
+static pthread_once_t gs_exe_path_once = PTHREAD_ONCE_INIT;
+
+static void gs_sys_exe_path_init(void)
 {
-    static char resolved_buf[4096];
-    static int initialized = 0;
-    if (__atomic_load_n(&initialized, __ATOMIC_ACQUIRE) == 1) {
-        return resolved_buf[0] != '\0' ? resolved_buf : NULL;
-    }
     char tmp[4096];
     tmp[0] = '\0';
 #if defined(__APPLE__)
@@ -90,20 +89,24 @@ const char *gs_sys_exe_path(void)
     if (_NSGetExecutablePath(tmp, &sz) == 0) {
         char real_tmp[4096];
         if (realpath(tmp, real_tmp) != NULL) {
-            snprintf(resolved_buf, sizeof(resolved_buf), "%s", real_tmp);
+            snprintf(gs_exe_path_buf, sizeof(gs_exe_path_buf), "%s", real_tmp);
         } else {
-            snprintf(resolved_buf, sizeof(resolved_buf), "%s", tmp);
+            snprintf(gs_exe_path_buf, sizeof(gs_exe_path_buf), "%s", tmp);
         }
     }
 #elif defined(__linux__)
     ssize_t n = readlink("/proc/self/exe", tmp, sizeof(tmp) - 1);
     if (n > 0) {
         tmp[n] = '\0';
-        snprintf(resolved_buf, sizeof(resolved_buf), "%s", tmp);
+        snprintf(gs_exe_path_buf, sizeof(gs_exe_path_buf), "%s", tmp);
     }
 #endif
-    __atomic_store_n(&initialized, 1, __ATOMIC_RELEASE);
-    return resolved_buf[0] != '\0' ? resolved_buf : NULL;
+}
+
+const char *gs_sys_exe_path(void)
+{
+    pthread_once(&gs_exe_path_once, gs_sys_exe_path_init);
+    return gs_exe_path_buf[0] != '\0' ? gs_exe_path_buf : NULL;
 }
 
 int32_t gs_sys_getpid(void)
@@ -813,10 +816,10 @@ int32_t gs_dlclose(void *handle)
 
 /* ---- Subprocess & Pipe Primitives (`sys.proc`) ---- */
 
-static void gs_ensure_sigpipe_ignored(void)
+static pthread_once_t gs_sigpipe_once = PTHREAD_ONCE_INIT;
+
+static void gs_sigpipe_ignore_init(void)
 {
-    static int initialized = 0;
-    if (__atomic_load_n(&initialized, __ATOMIC_ACQUIRE) == 1) return;
     struct sigaction cur;
     if (sigaction(SIGPIPE, NULL, &cur) == 0 && cur.sa_handler == SIG_DFL) {
         struct sigaction ign;
@@ -825,7 +828,11 @@ static void gs_ensure_sigpipe_ignored(void)
         sigemptyset(&ign.sa_mask);
         (void)sigaction(SIGPIPE, &ign, NULL);
     }
-    __atomic_store_n(&initialized, 1, __ATOMIC_RELEASE);
+}
+
+static void gs_ensure_sigpipe_ignored(void)
+{
+    pthread_once(&gs_sigpipe_once, gs_sigpipe_ignore_init);
 }
 
 #if !(defined(__APPLE__) && TARGET_OS_IPHONE)

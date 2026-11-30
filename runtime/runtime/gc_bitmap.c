@@ -182,6 +182,7 @@ typedef struct gc_scoped_ptr_array {
     const uint32_t *offsets;
     size_t slot_count;
     size_t stride;
+    size_t alloc_bytes;
     header_t barrier_word;
     uint64_t payload[];
 } gc_scoped_ptr_array;
@@ -2928,15 +2929,15 @@ void *gs_scoped_ptr_alloc(int64_t length, int64_t stride,
                           const uint32_t *offsets, int64_t slot_count)
 {
     gc_thread_t *self = _tls_thread;
-    const size_t prefix = offsetof(gc_scoped_ptr_array, payload) + sizeof(uint64_t);
+    const size_t prefix = offsetof(gc_scoped_ptr_array, payload);
     if (self == NULL || length < 0 || stride < (int64_t)sizeof(uintptr_t) ||
         slot_count <= 0 || (offsets == NULL && slot_count != 1) ||
-        (uint64_t)length > (SIZE_MAX - prefix) / (uint64_t)stride) {
+        (uint64_t)length > (SIZE_MAX - prefix - sizeof(uint64_t)) / (uint64_t)stride) {
         fprintf(stderr, "Invalid Geisha scoped pointer array allocation\n");
         abort();
     }
     size_t bytes = (size_t)length * (size_t)stride + sizeof(uint64_t);
-    gc_scoped_ptr_array *array = calloc(1, prefix - sizeof(uint64_t) + bytes);
+    gc_scoped_ptr_array *array = calloc(1, prefix + bytes);
     if (array == NULL) {
         fprintf(stderr, "Geisha scoped pointer array allocation failed\n");
         abort();
@@ -2944,6 +2945,7 @@ void *gs_scoped_ptr_alloc(int64_t length, int64_t stride,
     array->offsets = offsets;
     array->slot_count = (size_t)slot_count;
     array->stride = (size_t)stride;
+    array->alloc_bytes = bytes;
     array->payload[0] = (uint64_t)length;
     /* New arrays start young and are scanned at the next collection. */
     array->barrier_word = SCOPED_PTR_ARRAY_HEADER;
@@ -2957,11 +2959,17 @@ void *gs_scoped_ptr_alloc(int64_t length, int64_t stride,
 
 void gs_scoped_ptr_free(void *memory)
 {
+    if (memory == NULL) return;
+    gc_thread_t *self = _tls_thread;
+    if (self == NULL) {
+        fprintf(stderr, "Invalid Geisha scoped pointer array free outside GC thread\n");
+        abort();
+    }
     gc_scoped_ptr_array *array =
         (gc_scoped_ptr_array *)((unsigned char *)memory - offsetof(gc_scoped_ptr_array, payload));
     *array->link = array->next;
     if (array->next != NULL) array->next->link = array->link;
-    _tls_thread->scoped_ptr_bytes -= (size_t)array->payload[0] * array->stride + sizeof(uint64_t);
+    self->scoped_ptr_bytes -= array->alloc_bytes;
     free(array);
 }
 
