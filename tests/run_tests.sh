@@ -7826,6 +7826,10 @@ def main(): Void = {
     let usat64B: U64x4 = splat(intToI64(5));
     let usat64Sub: U64x4 = usat64A -| usat64B;
     let fma32: F32x4 = simdFma(splat(floatToF32(4097.0)), splat(floatToF32(4097.0)), splat(floatToF32(-16785408.0)));
+    let fma32Odd: F32x4 = simdFma(splat(floatToF32(4097.0)), splat(floatToF32(4097.0)), splat(floatToF32(1.0 / 1099511627776.0)));
+    let fma32x8Odd: F32x8 = simdFma(splat(floatToF32(4097.0)), splat(floatToF32(4097.0)), splat(floatToF32(1.0 / 1099511627776.0)));
+    let fma64: F64x2 = simdFma(splat(134217729.0), splat(134217729.0), splat(-18014398777917440.0));
+    let fma64x4: F64x4 = simdFma(splat(134217729.0), splat(134217729.0), splat(-18014398777917440.0));
     let nan64 = 0.0 / 0.0;
     let vNum64: F64x2 = splat(3.5);
     let minNan64 = simdMin(replace(vNum64, 0, nan64), vNum64);
@@ -7859,14 +7863,18 @@ def main(): Void = {
         intToStr(extract(sat64x8, 0)) + "," + intToStr(extract(sat64x8, 7)) + "|" +
         intToStr(extract(sat32Add, 0)) + "," + intToStr(extract(sat32Max, 0)) + "," + intToStr(extract(usat32Add, 0)) + "|" +
         i64ToStr(extract(sat64Sub, 0)) + "," + i64ToStr(extract(usat64Sub, 0)) + "|" +
-        floatToStr(f32ToFloat(extract(fma32, 0))) + "|" +
+        floatToStr(f32ToFloat(extract(fma32, 0))) + "," +
+        floatToStr(f32ToFloat(extract(fma32Odd, 0))) + "," +
+        floatToStr(f32ToFloat(extract(fma32x8Odd, 7))) + "," +
+        floatToStr(extract(fma64, 0)) + "," +
+        floatToStr(extract(fma64x4, 3)) + "|" +
         floatToStr(extract(minNan64, 0)) + "," + floatToStr(extract(maxNan64, 0)) + "," + floatToStr(f32ToFloat(extract(minNan32, 0))) + "|" +
         floatToStr(f32ToFloat(reduceAdd(rAddVec)))
     )
 }
 EOF
 
-EXPECTED_SIMD="5|5|9|1399|120|36.0|21.0|8|105|254|305419896|0|29,5,17|33|21|28|1|56|2147483647,-2147483648,42,-42|-1,123,-1,0|2147483647,-2147483648|65536,2147483647,-1|65535,0|1.0|3.5,3.5,3.5|0.0"
+EXPECTED_SIMD="5|5|9|1399|120|36.0|21.0|8|105|254|305419896|0|29,5,17|33|21|28|1|56|2147483647,-2147483648,42,-42|-1,123,-1,0|2147483647,-2147483648|65536,2147483647,-1|65535,0|1.0,16785410.0,16785410.0,1.0,1.0|3.5,3.5,3.5|0.0"
 
 "$GEISHA_BIN" -e -o "$TMP_DIR/t48_std_simd.ll" "$TMP_DIR/t48_std_simd.gsa"
 T48_SCAN_FN="$(sed -n '/^define .*@scanQuoteOrSlash16(/,/^}/p' "$TMP_DIR/t48_std_simd.ll")"
