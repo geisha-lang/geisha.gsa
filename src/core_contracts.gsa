@@ -940,32 +940,44 @@ def alphaRenamePat(
     alphaRenamePattern(pat, (_) -> "__gs_inl_" + intToStr(kUnique(ctx)), alphaSub)
 
 def substCaptureFreeFvs(
+    fresh: String -> String,
     fvs: List String,
     curAlpha: List (String, String),
     paramSub: List (String, TaggedTerm)
-): List String = {
-    let rev: Cell (List String) = cellNew(Nil);
+): (List String, List (VarDecl, TaggedTerm), List (String, String)) = {
+    let revFvs: Cell (List String) = cellNew(Nil);
+    let revBinds: Cell (List (VarDecl, TaggedTerm)) = cellNew(Nil);
+    let extraAlpha: Cell (List (String, String)) = cellNew(Nil);
     let cur = cellNew(fvs);
     while (match cellGet(cur) { Nil -> false, _ -> true }) {
         match cellGet(cur) {
             Cons(fvName, r) -> {
                 let nextName = match assocLookupStr(curAlpha, fvName) {
                     Some(renamed) -> renamed,
-                    None -> match assocLookupTermPair(paramSub, fvName) {
-                        Some(rep) -> match rep.tnode {
-                            TmVar(vname) -> vname,
-                            _ -> fvName,
+                    None -> match assocLookupStr(cellGet(extraAlpha), fvName) {
+                        Some(boundFv) -> boundFv,
+                        None -> match assocLookupTermPair(paramSub, fvName) {
+                            Some(rep) -> match rep.tnode {
+                                TmVar(vname) -> vname,
+                                _ -> {
+                                    let freshFv = fresh(fvName);
+                                    let fvVd = MkVarDecl { vname: freshFv, vscm: rep.tscm };
+                                    cellSet(revBinds, Cons((fvVd, rep), cellGet(revBinds)));
+                                    cellSet(extraAlpha, Cons((fvName, freshFv), cellGet(extraAlpha)));
+                                    freshFv
+                                },
+                            },
+                            None -> fvName,
                         },
-                        None -> fvName,
                     },
                 };
-                cellSet(rev, Cons(nextName, cellGet(rev)));
+                cellSet(revFvs, Cons(nextName, cellGet(revFvs)));
                 cellSet(cur, r)
             },
             Nil -> (),
         }
     };
-    listRev(cellGet(rev))
+    (listRev(cellGet(revFvs)), cellGet(revBinds), cellGet(extraAlpha))
 }
 
 /// Capture-avoiding substitution: alpha-renames every internal `let`, `match`, and closure binder
@@ -1015,9 +1027,22 @@ def substCaptureFreeTerm(
                 let fv = fresh(vd.vname);
                 let vd2 = MkVarDecl { vname: fv, vscm: vd.vscm };
                 let envBody = Cons((vd.vname, fv), curAlpha);
-                let newFvs = substCaptureFreeFvs(cls.clsFvs, envBody, paramSub);
+                let (newFvs, revBinds, extraAlpha) = substCaptureFreeFvs(fresh, cls.clsFvs, envBody, paramSub);
+                let nextEnvBody = listAppend(extraAlpha, envBody);
                 let cls2 = MkClosureSpec { clsEntry: cls.clsEntry, clsFvs: newFvs };
-                TmMakeCls(vd2, cls2, recurse(body, envBody))
+                let body2 = recurse(body, nextEnvBody);
+                let accNode: Cell Term = cellNew(TmMakeCls(vd2, cls2, body2));
+                let curBinds = cellNew(revBinds);
+                while (match cellGet(curBinds) { Nil -> false, _ -> true }) {
+                    match cellGet(curBinds) {
+                        Cons((bVd, bVal), r) -> {
+                            cellSet(accNode, TmLet(bVd, bVal, MkTerm { tspan: body2.tspan, tscm: body2.tscm, tnode: cellGet(accNode) }));
+                            cellSet(curBinds, r)
+                        },
+                        Nil -> (),
+                    }
+                };
+                cellGet(accNode)
             }),
         },
         tm,
