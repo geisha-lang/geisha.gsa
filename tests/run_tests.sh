@@ -7674,7 +7674,7 @@ use std.str.{intToStr, i64ToStr, floatToStr}
 use std.simd.{
     L4, L8, L16, L32, I8, U8, I16, U16, U32, U64,
     I8x16, U8x16, I16x8, U16x8, I32x4, U32x4, I64x2, U64x2, F32x4, F64x2,
-    U8x32, I32x8, I64x4, F32x8, F64x4,
+    U8x32, I32x8, I64x4, U64x4, F32x8, F64x4,
     Mask, Mask8x16, Mask8x32,
     lanes, byteWidth, splat, zero, iota, extract, replace,
     bitmask, any, all, none, countTrue, firstTrue, lastTrue, select,
@@ -7817,6 +7817,24 @@ def main(): Void = {
     let px64 = prefixXor64((intToI64(1) << 3) | (intToI64(1) << 40));
     let bz = trailingZeros64(intToI64(1) << 42) + leadingZeros(1 << 20) + leadingZeros64(intToI64(1) << 60);
 
+    // 8. Route B2 numerical parity regressions (32/64-bit sat, f32 FMA, NaN min/max, f32 reduceAdd)
+    let sat32Add: I32x4 = splat(65535) +| splat(1);
+    let sat32Max: I32x4 = splat(2147483647) +| splat(1);
+    let usat32Add: U32x4 = splat(-1) +| splat(1);
+    let sat64Sub: I64x4 = splat(intToI64(65536)) -| splat(intToI64(1));
+    let usat64A: U64x4 = splat(intToI64(1));
+    let usat64B: U64x4 = splat(intToI64(5));
+    let usat64Sub: U64x4 = usat64A -| usat64B;
+    let fma32: F32x4 = simdFma(splat(floatToF32(4097.0)), splat(floatToF32(4097.0)), splat(floatToF32(-16785408.0)));
+    let nan64 = 0.0 / 0.0;
+    let vNum64: F64x2 = splat(3.5);
+    let minNan64 = simdMin(replace(vNum64, 0, nan64), vNum64);
+    let maxNan64 = simdMax(replace(vNum64, 0, nan64), vNum64);
+    let nan32 = floatToF32(0.0 / 0.0);
+    let vNum32: F32x4 = splat(floatToF32(3.5));
+    let minNan32 = simdMin(replace(vNum32, 0, nan32), vNum32);
+    let rAddVec: F32x4 = replace(replace(replace(replace(zero(), 0, floatToF32(33554432.0)), 1, floatToF32(1.0)), 2, floatToF32(-33554432.0)), 3, floatToF32(1.0));
+
     printLn(
         intToStr(countTrue(m1)) + "|" +
         intToStr(firstTrue(m1)) + "|" +
@@ -7838,12 +7856,17 @@ def main(): Void = {
         intToStr(bz) + "|" +
         intToStr(extract(sat64, 0)) + "," + intToStr(extract(sat64, 1)) + "," + intToStr(extract(sat64, 2)) + "," + intToStr(extract(sat64, 3)) + "|" +
         intToStr(extract(uSat64, 0)) + "," + intToStr(extract(uSat64, 1)) + "," + intToStr(extract(uSat64, 2)) + "," + intToStr(extract(uSat64, 3)) + "|" +
-        intToStr(extract(sat64x8, 0)) + "," + intToStr(extract(sat64x8, 7))
+        intToStr(extract(sat64x8, 0)) + "," + intToStr(extract(sat64x8, 7)) + "|" +
+        intToStr(extract(sat32Add, 0)) + "," + intToStr(extract(sat32Max, 0)) + "," + intToStr(extract(usat32Add, 0)) + "|" +
+        i64ToStr(extract(sat64Sub, 0)) + "," + i64ToStr(extract(usat64Sub, 0)) + "|" +
+        floatToStr(f32ToFloat(extract(fma32, 0))) + "|" +
+        floatToStr(extract(minNan64, 0)) + "," + floatToStr(extract(maxNan64, 0)) + "," + floatToStr(f32ToFloat(extract(minNan32, 0))) + "|" +
+        floatToStr(f32ToFloat(reduceAdd(rAddVec)))
     )
 }
 EOF
 
-EXPECTED_SIMD="5|5|9|1399|120|36.0|21.0|8|105|254|305419896|0|29,5,17|33|21|28|1|56|2147483647,-2147483648,42,-42|-1,123,-1,0|2147483647,-2147483648"
+EXPECTED_SIMD="5|5|9|1399|120|36.0|21.0|8|105|254|305419896|0|29,5,17|33|21|28|1|56|2147483647,-2147483648,42,-42|-1,123,-1,0|2147483647,-2147483648|65536,2147483647,-1|65535,0|1.0|3.5,3.5,3.5|0.0"
 
 "$GEISHA_BIN" -e -o "$TMP_DIR/t48_std_simd.ll" "$TMP_DIR/t48_std_simd.gsa"
 T48_SCAN_FN="$(sed -n '/^define .*@scanQuoteOrSlash16(/,/^}/p' "$TMP_DIR/t48_std_simd.ll")"
