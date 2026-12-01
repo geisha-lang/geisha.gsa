@@ -11609,5 +11609,135 @@ if command -v node >/dev/null 2>&1; then
     assert_eq "contract_lambda_try_check_js" "42" "$(node "$TMP_DIR/t_contract_lambda_try.mjs")"
 fi
 
+# Wave 2B: Backend Capability Contracts & Node JS stdin (`gs_pipe_read`, `foreignPtrNew`, `__conc*`)
+cat > "$TMP_DIR/t_wave2b_stdin.gsa" << 'EOF'
+use sys.io.{readLine, readStdinAll}
+
+def main(): Void = {
+    let l1 = match readLine() { Some(s) -> s, None -> "<eof>" };
+    let l2 = match readLine() { Some(s) -> s, None -> "<eof>" };
+    let rest = match readStdinAll() { Ok(s) -> s, Err(e) -> "err:" + e };
+    printLn(l1 + "|" + l2 + "|" + rest)
+}
+EOF
+"$GEISHA_BIN" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/t_wave2b_stdin$EXE_EXT" "$TMP_DIR/t_wave2b_stdin.gsa"
+W2B_NATIVE_OUT="$(printf 'first line\r\nsecond line\nrest of stdin' | "$TMP_DIR/t_wave2b_stdin$EXE_EXT")"
+assert_eq "wave2b_stdin_native" "first line|second line|rest of stdin" "$W2B_NATIVE_OUT"
+W2B_NATIVE_EOF="$(printf '' | "$TMP_DIR/t_wave2b_stdin$EXE_EXT")"
+assert_eq "wave2b_stdin_eof_native" "<eof>|<eof>|" "$W2B_NATIVE_EOF"
+
+if command -v node >/dev/null 2>&1; then
+    "$GEISHA_BIN" --target js -o "$TMP_DIR/t_wave2b_stdin.mjs" "$TMP_DIR/t_wave2b_stdin.gsa"
+    W2B_JS_OUT="$(printf 'first line\r\nsecond line\nrest of stdin' | node "$TMP_DIR/t_wave2b_stdin.mjs")"
+    assert_eq "wave2b_stdin_js_parity" "$W2B_NATIVE_OUT" "$W2B_JS_OUT"
+    W2B_JS_EOF="$(printf '' | node "$TMP_DIR/t_wave2b_stdin.mjs")"
+    assert_eq "wave2b_stdin_eof_js_parity" "$W2B_NATIVE_EOF" "$W2B_JS_EOF"
+
+    cat > "$TMP_DIR/t_wave2b_foreign_ptr.gsa" << 'EOF'
+use std.str.intToStr
+
+def fpSide: Cell Int = cellNew(0)
+
+pub def getFpSide(): Int = cellGet(fpSide)
+
+pub def testBorrowed(): Int = {
+    let raw = ptrAllocBytes(8);
+    ptrSetByte(raw, 0, 77);
+    let fp = foreignPtrBorrowed(raw);
+    withForeignPtr(fp, (sp) -> scopedPtrByteAt(sp, 0))
+}
+
+pub def testNonNullFin(): Int = {
+    cellSet(fpSide, 0);
+    let raw = ptrAllocBytes(8);
+    let fin = ptrAllocBytes(8);
+    let fp = foreignPtrNew(
+        { cellSet(fpSide, cellGet(fpSide) + 1); raw },
+        { cellSet(fpSide, cellGet(fpSide) + 10); fin },
+        { cellSet(fpSide, cellGet(fpSide) + 100); intToI64(8) }
+    );
+    withForeignPtr(fp, (sp) -> scopedPtrByteAt(sp, 0))
+}
+
+def main(): Void = printLn(intToStr(testBorrowed()))
+EOF
+    "$GEISHA_BIN" --target js -o "$TMP_DIR/t_wave2b_foreign_ptr.mjs" "$TMP_DIR/t_wave2b_foreign_ptr.gsa"
+    W2B_FP_JS="$(node --input-type=module -e '
+import { pathToFileURL } from "node:url";
+const m = await import(pathToFileURL(process.argv[1]).href);
+const ok = m.testBorrowed();
+let errMsg = "";
+try { m.testNonNullFin(); } catch (e) { errMsg = String(e.message || e); }
+const side = m.getFpSide();
+console.log(ok + "|" + side + "|" + (errMsg.includes("does not support non-null C finalizers in foreignPtrNew") ? "rejected" : errMsg));
+' "$TMP_DIR/t_wave2b_foreign_ptr.mjs" | tail -n 1)"
+    assert_eq "wave2b_foreign_ptr_js" "77|111|rejected" "$W2B_FP_JS"
+
+    "$GEISHA_BIN" --target wasm-gc -o "$TMP_DIR/t_wave2b_foreign_ptr_wgc.wasm" "$TMP_DIR/t_wave2b_foreign_ptr.gsa"
+    W2B_FP_WGC="$(node --input-type=module -e '
+import { pathToFileURL } from "node:url";
+const m = await import(pathToFileURL(process.argv[1]).href);
+const ok = m.testBorrowed();
+let errMsg = "";
+try { m.testNonNullFin(); } catch (e) { errMsg = String(e.message || e); }
+const side = m.getFpSide();
+console.log(ok + "|" + side + "|" + (errMsg.includes("does not support non-null C finalizers in foreignPtrNew") ? "rejected" : errMsg));
+' "$TMP_DIR/t_wave2b_foreign_ptr_wgc.mjs" | tail -n 1)"
+    assert_eq "wave2b_foreign_ptr_wasmgc" "77|111|rejected" "$W2B_FP_WGC"
+
+    cat > "$TMP_DIR/t_wave2b_js_conc.gsa" << 'EOF'
+use std.sync.{atomicNew, atomicAdd, atomicCas, atomicLoad, chanNew}
+use std.task.{numCpu, spawn, sleepMs}
+
+pub def testAtomics(): Int = {
+    let a = atomicNew(5);
+    let prev = atomicAdd(a, 7);
+    let casOk = if (atomicCas(a, 12, 20)) 1 else 0;
+    numCpu() * 1000 + prev * 100 + casOk * 10 + atomicLoad(a)
+}
+
+pub def testSpawn(): Int = {
+    let _ = spawn(() -> 1);
+    0
+}
+
+pub def testChan(): Int = {
+    let _: Chan Int = chanNew(4);
+    0
+}
+
+pub def testSleepDirect(f: () -> Int): Void = __concSleepMs(f())
+
+pub def testSleepPublic(f: () -> Int): Void = sleepMs(f())
+
+def main(): Void = ()
+EOF
+    "$GEISHA_BIN" --target js -o "$TMP_DIR/t_wave2b_js_conc.mjs" "$TMP_DIR/t_wave2b_js_conc.gsa"
+    W2B_CONC_JS="$(node --input-type=module -e '
+import { pathToFileURL } from "node:url";
+const m = await import(pathToFileURL(process.argv[1]).href);
+const a = m.testAtomics();
+let e1 = "", e2 = "", e3 = "", e4 = "", e5 = "", e6 = "";
+let n = 0;
+try { m.testSpawn(); } catch (e) { e1 = String(e.message || e); }
+try { m.testChan(); } catch (e) { e2 = String(e.message || e); }
+try { m.testSleepDirect(() => { n += 1; return 5; }); } catch (e) { e3 = String(e.message || e); }
+try { m.testSleepPublic(() => { n += 10; return 5; }); } catch (e) { e4 = String(e.message || e); }
+try { m.testSleepDirect(() => { throw new Error("cb_boom_direct"); }); } catch (e) { e5 = String(e.message || e); }
+try { m.testSleepPublic(() => { throw new Error("cb_boom_public"); }); } catch (e) { e6 = String(e.message || e); }
+console.log([
+  a,
+  e1.includes("__concTaskSpawn") ? "spawn_err" : e1,
+  e2.includes("__concChanNew") ? "chan_err" : e2,
+  n,
+  e3.includes("__concSleepMs") ? "sleep_dir_err" : e3,
+  e4.includes("__concSleepMs") ? "sleep_pub_err" : e4,
+  e5.includes("cb_boom_direct") ? "cb_dir_first" : e5,
+  e6.includes("cb_boom_public") ? "cb_pub_first" : e6,
+].join("|"));
+' "$TMP_DIR/t_wave2b_js_conc.mjs")"
+    assert_eq "wave2b_js_conc_contract" "1530|spawn_err|chan_err|11|sleep_dir_err|sleep_pub_err|cb_dir_first|cb_pub_first" "$W2B_CONC_JS"
+fi
+
 echo "All $PASS end-to-end test suites passed!"
 
