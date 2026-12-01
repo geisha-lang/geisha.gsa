@@ -86,7 +86,7 @@ static void run_expect_wb_violation(const char *label, const char *expected_subs
         fprintf(stderr, "FAIL [%s]: expected SIGABRT, got status=0x%x, stderr:\n%s\n", label, status, buf);
         exit(1);
     }
-    if (strstr(buf, "GC WRITE-BARRIER VIOLATION") == NULL || strstr(buf, expected_substr) == NULL) {
+    if (strstr(buf, expected_substr) == NULL) {
         fprintf(stderr, "FAIL [%s]: missing expected diagnostic '%s' in stderr:\n%s\n", label, expected_substr, buf);
         exit(1);
     }
@@ -103,6 +103,17 @@ static void violate_masked_old_nursery(void *stack)
     void *young = gc_alloc_atomic(32);
     /* Deliberately OMIT gc_write_barrier(old_obj)! */
     old_obj[1] = (uintptr_t)young;
+    trigger_minor_with_owner_idle(stack);
+}
+
+static void violate_slab_old_object(void *stack)
+{
+    uintptr_t *old_slab = (uintptr_t *)gc_alloc(1024);
+    gc_collect_major(); /* Promote 1024-byte slab object to Old */
+
+    void *young = gc_alloc_atomic(32);
+    /* Deliberately OMIT gc_write_barrier(old_slab)! */
+    old_slab[5] = (uintptr_t)young;
     trigger_minor_with_owner_idle(stack);
 }
 
@@ -126,6 +137,119 @@ static void violate_scoped_ptr_array(void *stack)
     /* Deliberately OMIT gc_write_barrier(arr)! */
     ((void **)(arr + 1))[2] = young;
     trigger_minor_with_owner_idle(stack);
+}
+
+static void violate_scanned_region_prefix(void *stack)
+{
+    gs_scanned_region_t reg;
+    gs_region_scanned_enter(&reg);
+    /* 2 words, mask = bit 1 (word 1 is a GC pointer) */
+    uint64_t *node = (uint64_t *)gs_region_scanned_alloc(&reg, (UINT64_C(2) << 8) | 2u);
+    node[0] = 1;
+    node[1] = 0;
+    gc_collect_major(); /* Advances scanned_used past node */
+
+    void *young = gc_alloc_atomic(32);
+    /* Mutating an already-scanned region node violates scanned-region immutability */
+    node[1] = (uintptr_t)young;
+    trigger_minor_with_owner_idle(stack);
+    gs_region_scanned_release(&reg);
+}
+
+static void violate_stale_remembered_bit(void *stack)
+{
+    void *old_noscan = gc_alloc_atomic(32);
+    gc_collect_major(); /* Promote to Old */
+
+    /* Corrupt header: set HEADER_REMEMBERED_BIT without inserting into any remset */
+    header_t *hp = (header_t *)old_noscan - 1;
+    __atomic_fetch_or(hp, HEADER_REMEMBERED_BIT, __ATOMIC_RELAXED);
+    trigger_minor_with_owner_idle(stack);
+}
+
+static void *orphan_remset_worker(void *arg)
+{
+    uintptr_t *old_box = (uintptr_t *)arg;
+    gc_thread_attach(&arg);
+    void *young = gc_alloc_atomic(32);
+    memset(young, 0x77, 32);
+    old_box[1] = (uintptr_t)young;
+    gc_write_barrier(old_box);
+    /* Detach transfers old_box from worker remset to _orphan_remset */
+    gc_thread_detach();
+    return NULL;
+}
+
+static uintptr_t alloc_and_hide_nursery_obj(void);
+
+static void test_orphan_remset_and_live_nursery_poison(void)
+{
+    pid_t pid = fork();
+    assert(pid >= 0);
+    if (pid == 0) {
+        volatile int stack_anchor = 0;
+        setenv("GEISHA_GC_VERIFY_WB", "1", 1);
+        setenv("GEISHA_GC_POISON", "1", 1);
+        setenv("GEISHA_GC_STRESS", "0", 1);
+        gc_init_with_stack(4096, (void *)&stack_anchor);
+        gc_enable_generational();
+
+        /* Explicitly root anchor & old_box so they stay live across owner-idle GCs */
+        static void *g_anchor = NULL;
+        static void *g_old_box = NULL;
+        gc_register_root(&g_anchor);
+        gc_register_root(&g_old_box);
+
+        g_anchor = gc_alloc_atomic(32);
+        memset(g_anchor, 0x55, 32);
+        uintptr_t hidden_victim = alloc_and_hide_nursery_obj();
+        uintptr_t *old_box = (uintptr_t *)gc_alloc_masked(16, 0x2ULL);
+        old_box[0] = 9;
+        old_box[1] = 0;
+        g_old_box = old_box;
+
+        /* Major GC with g_anchor live in the SAME nursery as hidden_victim exercises
+         * the live_count > 0 per-object nursery poisoning path! */
+        trigger_major_with_owner_idle((void *)&stack_anchor);
+
+        const unsigned char *live_bytes = (const unsigned char *)g_anchor;
+        for (size_t i = 0; i < 32; ++i) {
+            if (live_bytes[i] != 0x55) {
+                fprintf(stderr, "FAIL [live_nursery_poison]: live anchor corrupted at %zu (0x%02x)\n", i, live_bytes[i]);
+                _exit(2);
+            }
+        }
+        const volatile unsigned char *dead_bytes =
+            (const volatile unsigned char *)(hidden_victim ^ 0x5A5A5A5A5A5A5A5AULL);
+        for (size_t i = 0; i < 32; ++i) {
+            if (dead_bytes[i] != 0xDE) {
+                fprintf(stderr, "FAIL [live_nursery_poison]: dead victim not poisoned at %zu (0x%02x)\n", i, dead_bytes[i]);
+                _exit(3);
+            }
+        }
+
+        /* Orphan remset positive test: detached worker records Old -> Young in _orphan_remset */
+        pthread_t worker;
+        assert(pthread_create(&worker, NULL, orphan_remset_worker, old_box) == 0);
+        assert(pthread_join(worker, NULL) == 0);
+        trigger_minor_with_owner_idle((void *)&stack_anchor);
+        assert(gc_wb_verify_count() >= 1);
+        const unsigned char *child = (const unsigned char *)old_box[1];
+        for (size_t i = 0; i < 32; ++i) {
+            if (child[i] != 0x77) {
+                fprintf(stderr, "FAIL [orphan_remset]: young child corrupted at %zu (0x%02x)\n", i, child[i]);
+                _exit(4);
+            }
+        }
+        _exit(0);
+    }
+
+    int status = 0;
+    assert(waitpid(pid, &status, 0) == pid);
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        fprintf(stderr, "FAIL [orphan_remset_and_live_nursery_poison]: child exited with status=0x%x\n", status);
+        exit(1);
+    }
 }
 
 static uintptr_t alloc_and_hide_nursery_obj(void)
@@ -236,9 +360,13 @@ static void test_positive_stress_and_poison(void)
 int main(void)
 {
     run_expect_wb_violation("wb_masked_old_nursery", "mask=0x0000000002", violate_masked_old_nursery);
+    run_expect_wb_violation("wb_slab_old_object", "region=slab", violate_slab_old_object);
     run_expect_wb_violation("wb_large_old_object", "region=large", violate_large_old_object);
     run_expect_wb_violation("wb_scoped_ptr_array", "scoped_ptr_array", violate_scoped_ptr_array);
+    run_expect_wb_violation("wb_scanned_region_prefix", "scanned_region", violate_scanned_region_prefix);
+    run_expect_wb_violation("wb_stale_remembered_bit", "missing from remsets", violate_stale_remembered_bit);
     test_positive_stress_and_poison();
+    test_orphan_remset_and_live_nursery_poison();
     test_interior_pointer_stack_roots();
     puts("GC_STRESS_VERIFIER_OK");
     return 0;

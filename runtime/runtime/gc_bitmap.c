@@ -1535,9 +1535,10 @@ static gc_page_t *acquire_page_for_class_locked(size_t cls, gc_thread_t *self, j
     /* 1. Try popping an unswept partial page for this size class and lazily sweep it */
     while (_unswept_pages[cls] != NULL) {
         gc_page_t *p = page_list_pop(&_unswept_pages[cls]);
-        size_t reclaimed = lazy_sweep_page(p);
+        (void)lazy_sweep_page(p);
         if (p->free_list != NULL || p->bump_idx < p->num_slots) {
-            _bytes_alloc_since_gc += (reclaimed * p->slot_size) + ((size_t)(p->num_slots - p->bump_idx) * p->slot_size);
+            size_t avail_slots = (p->num_slots > p->live_count) ? (size_t)(p->num_slots - p->live_count) : 0u;
+            _bytes_alloc_since_gc += avail_slots * p->slot_size;
             page_list_push(&_active_pages[cls], p, PAGE_LIST_NONE);
             return p;
         }
@@ -2454,6 +2455,16 @@ static void verify_old_object_locked(uintptr_t hdr_addr, size_t large_words, con
         abort();
     }
 
+    if (Is_remembered_hdr(hdr) && !is_in_remsets_locked(payload_ptr)) {
+        fprintf(stderr,
+                "GC WRITE-BARRIER VERIFIER ERROR (minor #%zu, major #%zu): old object has HEADER_REMEMBERED_BIT set but is missing from remsets\n"
+                "  old object : %p (region=%s, hdr=0x%016llx, noscan=%d)\n",
+                _minor_collections, _major_collections,
+                (void *)payload_ptr, obj_region, (unsigned long long)hdr,
+                Is_noscan_hdr(hdr) ? 1 : 0);
+        abort();
+    }
+
     if (Is_noscan_hdr(hdr)) return;
 
     const uintptr_t *fields = (const uintptr_t *)payload_ptr;
@@ -2471,7 +2482,7 @@ static void verify_old_object_locked(uintptr_t hdr_addr, size_t large_words, con
                 bool in_rem = is_in_remsets_locked(payload_ptr);
                 if (!rem_bit || !in_rem) {
                     fprintf(stderr,
-                            "GC WRITE-BARRIER VIOLATION (shadow verifier, minor #%zu, major #%zu):\n"
+                            "GC WRITE-BARRIER VIOLATION (shadow verifier, exact mask, minor #%zu, major #%zu):\n"
                             "  old object : %p (region=%s, hdr=0x%016llx, has_mask=1, mask=0x%010llx, words=%zu)\n"
                             "  field slot : word %u (byte offset +%zu)\n"
                             "  young ptr  : %p (region=%s)\n"
@@ -2495,7 +2506,7 @@ static void verify_old_object_locked(uintptr_t hdr_addr, size_t large_words, con
                 bool in_rem = is_in_remsets_locked(payload_ptr);
                 if (!rem_bit || !in_rem) {
                     fprintf(stderr,
-                            "GC WRITE-BARRIER VIOLATION (shadow verifier, minor #%zu, major #%zu):\n"
+                            "GC WRITE-BARRIER VIOLATION (shadow verifier, conservative scan, minor #%zu, major #%zu):\n"
                             "  old object : %p (region=%s, hdr=0x%016llx, has_mask=0, words=%zu)\n"
                             "  field slot : word %zu (byte offset +%zu)\n"
                             "  young ptr  : %p (region=%s)\n"
@@ -2696,11 +2707,12 @@ static void gc_collect_locked(gc_thread_t *collector, bool force_major)
 
     /* Decide Minor vs Major GC */
     bool gen_enabled = __atomic_load_n(&_generational_enabled, __ATOMIC_RELAXED);
-    size_t minor_limit = (_gc_stress_interval > 0) ? _gc_stress_major_every : MAX_CONSECUTIVE_MINORS;
+    size_t minor_limit = (_gc_stress_interval > 0)
+                       ? ((_gc_stress_major_every > 0) ? (_gc_stress_major_every - 1u) : 0u)
+                       : MAX_CONSECUTIVE_MINORS;
     bool is_major = force_major
                  || !gen_enabled
                  || (_major_collections == 0 && _minor_collections == 0)
-                 || (_gc_stress_interval > 0 && _gc_stress_major_every <= 1)
                  || (_consecutive_minors >= minor_limit)
                  || (gc_budget_add(_last_live_bytes, scoped_live_bytes) >= _major_threshold_bytes)
                  || (gc_budget_add(_large_total_bytes, scoped_live_bytes) >= _major_threshold_bytes);

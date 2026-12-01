@@ -287,13 +287,20 @@ EOF
 "$GEISHA_BIN" -e -o "$TMP_DIR/san_conc_stress.ll" "$TMP_DIR/san_conc_stress.gsa"
 
 echo "[3/5] Compiling & running ASan + UBSan stress suite (heap + FFI + concurrency + WB verifier)..."
+sed 's/^\(define .*\) nounwind {/\1 nounwind sanitize_address {/' "$TMP_DIR/san_heap_stress.ll" \
+    > "$TMP_DIR/san_heap_stress_asan.ll"
+sed 's/^\(define .*\) nounwind {/\1 nounwind sanitize_address {/' "$TMP_DIR/san_conc_stress.ll" \
+    > "$TMP_DIR/san_conc_stress_asan.ll"
+sed 's/^\(define .*\) nounwind {/\1 nounwind sanitize_thread {/' "$TMP_DIR/san_conc_stress.ll" \
+    > "$TMP_DIR/san_conc_stress_tsan.ll"
+
 "$CC" $COMMON_CFLAGS $ASAN_FLAGS -Wno-override-module -pthread \
-    -x ir "$TMP_DIR/san_heap_stress.ll" \
+    -x ir "$TMP_DIR/san_heap_stress_asan.ll" \
     -x none "$TMP_DIR/asan_ffi_helper.o" "$TMP_DIR/libgeisha_rt_asan.a" $HOST_CC_LIBS \
     -o "$TMP_DIR/san_heap_asan"
 
 "$CC" $COMMON_CFLAGS $ASAN_FLAGS -Wno-override-module -pthread \
-    -x ir "$TMP_DIR/san_conc_stress.ll" \
+    -x ir "$TMP_DIR/san_conc_stress_asan.ll" \
     -x none "$TMP_DIR/libgeisha_rt_asan.a" $HOST_CC_LIBS \
     -o "$TMP_DIR/san_conc_asan"
 
@@ -316,7 +323,7 @@ echo "PASS [asan_ubsan_conc_stress]: $OUT_A2"
 
 echo "[4/5] Compiling & running TSan concurrency + generational GC stress suite..."
 "$CC" $COMMON_CFLAGS $TSAN_FLAGS -Wno-override-module -pthread \
-    -x ir "$TMP_DIR/san_conc_stress.ll" \
+    -x ir "$TMP_DIR/san_conc_stress_tsan.ll" \
     -x none "$TMP_DIR/libgeisha_rt_tsan.a" $HOST_CC_LIBS \
     -o "$TMP_DIR/san_conc_tsan"
 
