@@ -18,6 +18,8 @@ LANGUAGE_SURFACE_FILES = {
     "src/lexer.gsa",
     "src/parser.gsa",
     "src/infer.gsa",
+    "src/infer/unify.gsa",
+    "src/infer/concepts.gsa",
     "src/core.gsa",
     "src/core/contracts.gsa",
     "src/core/escape.gsa",
@@ -92,7 +94,7 @@ def check_cli_coverage(errors: list[str]) -> None:
 
 
 def check_no_raw_byte_errors(errors: list[str]) -> None:
-    for rel in ("src/lexer.gsa", "src/parser.gsa", "src/infer.gsa"):
+    for rel in ("src/lexer.gsa", "src/parser.gsa", "src/infer.gsa", "src/infer/unify.gsa", "src/infer/concepts.gsa"):
         text = (ROOT / rel).read_text(encoding="utf-8")
         for lineno, line in enumerate(text.splitlines(), 1):
             if "at byte " in line and not line.lstrip().startswith("//"):
