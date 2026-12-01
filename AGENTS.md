@@ -38,6 +38,7 @@ You **MUST** in the same commit / PR:
    make runtime wasm-runtime bootstrap
    make test
    ```
+   Also run `geisha check` (the built-in typechecker & linter) on modified/new `.gsa` code and resolve any `warning[deprecated]`, `warning[style]` (e.g. `Mk*` constructor prefix), or `warning[unused-result]` diagnostics before finishing.
 
 ## Enforcement
 

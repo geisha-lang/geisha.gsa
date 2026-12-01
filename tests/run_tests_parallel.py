@@ -130,22 +130,53 @@ def run_section(idx, title, body_lines, work_dir, base_env):
         f.write('\necho "__GEISHA_PASS_COUNT__=$PASS"\n')
 
     t0 = time.monotonic()
-    res = subprocess.run(["sh", script_path], env=base_env, capture_output=True, text=True)
+    sec_timeout = int(os.environ.get("GEISHA_SECTION_TIMEOUT") or 300)
+    out_path = os.path.join(work_dir, f"sec_{idx:03d}.out")
+    err_path = os.path.join(work_dir, f"sec_{idx:03d}.err")
+    with open(out_path, "w", encoding="utf-8") as fout, open(err_path, "w", encoding="utf-8") as ferr:
+        proc = subprocess.Popen(
+            ["sh", script_path],
+            env=base_env,
+            stdout=fout,
+            stderr=ferr,
+        )
+        try:
+            rc = proc.wait(timeout=sec_timeout)
+            timed_out = False
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                pass
+            rc = 124
+            timed_out = True
     dt = time.monotonic() - t0
+
+    with open(out_path, "r", encoding="utf-8", errors="replace") as f:
+        out_raw = f.read()
+    with open(err_path, "r", encoding="utf-8", errors="replace") as f:
+        err_raw = f.read()
+    if timed_out:
+        err_raw += f"\n[run_tests_parallel] SECTION TIMED OUT after {sec_timeout}s: {title}\n"
 
     pass_count = 0
     out_lines = []
-    for line in res.stdout.splitlines():
+    for line in out_raw.splitlines():
         m = PASS_MARKER_RE.match(line)
         if m:
             pass_count = int(m.group(1))
         else:
             out_lines.append(line)
 
-    return idx, title, res.returncode, dt, pass_count, "\n".join(out_lines), res.stderr
+    return idx, title, rc, dt, pass_count, "\n".join(out_lines), err_raw
 
 
 def main():
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    if hasattr(sys.stderr, "reconfigure"):
+        sys.stderr.reconfigure(encoding="utf-8", errors="replace")
     repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     os.chdir(repo_root)
     run_tests_path = os.path.join(repo_root, "tests", "run_tests.sh")

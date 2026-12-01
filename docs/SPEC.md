@@ -1,6 +1,6 @@
 # The Geisha Language Specification
 
-**Version:** `0.2` (matches `geisha.gsa` `v0.2.0`)
+**Version:** `0.4` (matches `geisha.gsa` `v0.4.x`)
 **Status:** Living normative reference for the Geisha programming language, type system, memory & concurrency model, package manager, and compiler targets.
 **Formal Core:** See [`formal/SPEC.md`](../formal/SPEC.md) for the machine-checked Lean 4 formalization of Core Geisha.
 
@@ -26,7 +26,7 @@
 
 ## 1. Overview & Design Philosophy
 
-**Geisha** (`.gsa`) is a statically typed, functional-imperative programming language compiled ahead-of-time via **LLVM 20 opaque-pointer IR** to native binaries/libraries (`native`, `ios`, `ios-sim`) and WebAssembly (`wasm32`).
+**Geisha** (`.gsa`) is a statically typed, functional-imperative programming language compiled ahead-of-time via **LLVM 20 opaque-pointer IR** to native binaries/libraries (`native` on Linux, macOS, and Windows `x86_64-pc-windows-msvc`, `ios`, `ios-sim`, `macos-app`, `ios-app`, `ios-sim-app`), WebAssembly (`wasm32`), native WebAssembly GC (`wasm-gc`), and ES Module JavaScript (`js`).
 
 Geisha is built around five core invariants:
 
@@ -140,7 +140,7 @@ Unary prefix operators: `!` (logical NOT), `-` (negation), `~` (bitwise NOT).
 ### 3.6 Contracts, Specifications & In-Place Static Verification
 - **Function modifier**: `[pub] verified def` marks a function for selective static verification by `geisha verify` within mixed pure/impure modules (`geisha verify --all` verifies all functions in scope).
 - **Contract clauses**:
-  - Functions: `requires <Bool>`, `ensures <Bool>` / `ensures r -> <Bool>` / `ensures |r| <Bool>`, `decreases <Int>`.
+  - Functions: `requires <Bool>`, `ensures <Bool>` / `ensures r -> <Bool>`, `decreases <Int>` (`ensures |r|` is deprecated).
   - `while` loops: `invariant <Bool>`, `decreases <Int>`.
 - **Pre-state & Quantifiers**:
   - `old(expr)` in `ensures` evaluates `expr` in the function's entry heap state (post-`requires`, pre-body), supporting both scalar cells (`old(cellGet(c))`) and element-wise array reads (`old(arrayGet(arr, i))`).
@@ -165,7 +165,7 @@ Geisha supports two execution forms:
 
 ### 5.1 Primitive & Built-in Types
 - **Scalars**: `Int`, `Int64`, `Float` (IEEE 754 `f64`), `Float32` (`f32`), `Bool`, `Char`, `String`, `Void` (`()`).
-- **Mutable & Array Containers**: `Cell a`, `MutArray a` (legacy alias `Array a`), `ImmArray a`, `List a` (`Nil`, `Cons(a, List a)`).
+- **Mutable & Array Containers**: `Cell a`, `MutArray a`, `ImmArray a`, `List a` (`Nil`, `Cons(a, List a)`).
 - **FFI & Regions**: `Ptr`, `ForeignPtr`, `ScopedPtr`, `Arena`.
 - **Concurrency**: `AtomicInt`, `MVar a`, `Chan a`, `Task a`, `Actor s`.
 - **Generic Representation**: `Unit`, `Named a`, `Prod a b`, `Sum a b`.
@@ -262,7 +262,7 @@ The compiler runs **Maranget's pattern-matrix specialization algorithm** (`src/i
 - **Imports**:
   - `use foo.bar` — qualified import (`bar.sym`)
   - `use foo.bar.{a, b as c}` — selective import
-  - `use foo.bar.*` or `open foo.bar` — glob import
+  - `use foo.bar.*` — glob import (`open foo.bar` is deprecated)
 - **Visibility**: Top-level declarations are private by default; prefix with `pub` (`pub def`, `pub data`, `pub type`, `pub concept`, `pub instance`, `pub use`) to export.
 - **Hermetic Package Scoping**: Dependencies are resolved per-package by alias; transitive dependencies do not leak into a consumer's namespace.
 
@@ -327,11 +327,11 @@ extern init def registerRuntimeClasses(): Void = ()
 - Multiple `extern` imports may alias the same C symbol (such as `"objc_msgSend"`) with distinct non-variadic signatures.
 - `extern ptr [noalloc] def ...` invokes parameter 0 (`Ptr`) as a typed C function pointer.
 - `extern ["sym"] def ... = body` emits a pure C ABI symbol without a trailing closure-environment parameter, automatically wrapped in `gc_host_enter`/`gc_host_leave`.
-- `cFnPtr(fn)` obtains a C function pointer (`Ptr`) for an `extern` function or a top-level monomorphic Geisha function (synthesizing a C ABI callback trampoline).
+- `cFnPtrTyped(fn)` obtains a signature-preserving `CFnPtr` for an `extern` function or a top-level monomorphic Geisha function (`cFnPtrRaw` downgrades to `Ptr`; legacy `cFnPtr` is deprecated).
 - `extern data` enforces C ABI value-struct layout & calling conventions (ARM64 HFA / SysV AMD64 / `sret` / `byval`) across FFI boundaries.
 - `extern init[(priority)] def ...` registers a `() -> Void` static constructor in `@llvm.global_ctors`.
 - `ForeignPtr` parameters in `extern` calls can auto-borrow as `ScopedPtr` with compiler-inserted keep-alives.
-- `gcHandleNew`, `gcHandleGet`, and `gcHandleFree` pin GC-managed values across C callbacks.
+- `gcPin`, `gcDeref`, `gcUnpin`, `gcHandleIsValid`, and `gcHandleRaw` pin GC-managed values across C callbacks via typed `GCHandle a` with generational UAF checks (legacy `gcHandleNew`/`gcHandleGet`/`gcHandleFree` are deprecated).
 
 ### 11.2 Targets
 - `native` (default): Host executable, object file (`-c`), or static/shared library (`--no-main`, `--export <fn>`, `--boot-sym <sym>`).

@@ -8,6 +8,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import threading
 from pathlib import Path
 
 
@@ -21,8 +22,19 @@ class LspClient:
             stderr=subprocess.PIPE,
             cwd=cwd,
         )
+        self._stderr_chunks: list[bytes] = []
+        self._stderr_thread = threading.Thread(target=self._drain_stderr, daemon=True)
+        self._stderr_thread.start()
         self.next_id = 1
         self.notifications: list[dict] = []
+
+    def _drain_stderr(self) -> None:
+        assert self.proc.stderr is not None
+        while True:
+            chunk = self.proc.stderr.read(4096)
+            if not chunk:
+                break
+            self._stderr_chunks.append(chunk)
 
     def send(self, payload: dict) -> None:
         body = json.dumps(payload).encode("utf-8")
@@ -37,7 +49,8 @@ class LspClient:
         while True:
             line = self.proc.stdout.readline()
             if not line:
-                stderr_out = self.proc.stderr.read().decode("utf-8", errors="replace") if self.proc.stderr else ""
+                self._stderr_thread.join(timeout=0.5)
+                stderr_out = b"".join(self._stderr_chunks).decode("utf-8", errors="replace")
                 raise RuntimeError(f"Unexpected EOF from geisha lsp (stderr={stderr_out!r})")
             decoded = line.decode("ascii").strip()
             if decoded == "":

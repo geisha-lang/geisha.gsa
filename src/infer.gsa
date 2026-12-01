@@ -36,7 +36,7 @@ use ast.{
     Def, MkDef
 }
 use parser.parseTypeSchemeFromStr
-use diag.{formatSpanDiag, formatSpanDiagNoNear, formatSpanDiagHint, formatSpanWarnHint, diagSpanTerm}
+use diag.{formatSpanDiag, formatSpanDiagNoNear, formatSpanDiagHint, formatSpanWarnHint, diagSpanTerm, diagGetFile}
 
 pub data VariantInfo {
     MkVariantInfo {
@@ -118,6 +118,7 @@ data InferCtx {
         conceptReg: StrMap ConceptInfo,
         instanceReg: Cell (List InstanceInfo),
         conceptMethods: StrMap (String, Int),
+        warnedDep: StrMap Bool,
     },
 }
 
@@ -483,6 +484,23 @@ def pickExpandedMode(ctx: InferCtx, fixedModeOpt: Option Type): Type = match fix
     None -> freshModeVar(ctx),
 }
 
+def stripStdMapPrefix(name: String): String =
+    if (strStartsWith(name, "std.map.")) strSlice(name, 8, strLen(name)) else name
+
+def isBuiltinSpan(sp: Span): Bool = match diagGetFile(sp.fileId) {
+    Some(sf) -> strStartsWith(sf.sfPath, "<builtin>/"),
+    None -> false,
+}
+
+def warnDeprecatedOnce(ctx: InferCtx, sp: Span, key: String, msg: String, hint: String): Void =
+    if (!isBuiltinSpan(sp)) {
+        let dedupKey = intToStr(sp.fileId) + ":" + key;
+        if (!strMapContains(ctx.warnedDep, dedupKey)) {
+            strMapInsert(ctx.warnedDep, dedupKey, true);
+            eprintLn(formatSpanWarnHint("deprecated", sp, msg, hint))
+        } else ()
+    } else ()
+
 def expandTypeWithMode(ctx: InferCtx, ty: Type, visiting: List String, sp: Span, fixedModeOpt: Option Type): Result Type String = match ty {
     TyVoid -> Ok(TyVoid),
     TyVar(_) -> Ok(ty),
@@ -530,6 +548,12 @@ def expandTypeWithMode(ctx: InferCtx, ty: Type, visiting: List String, sp: Span,
                     } else if (listContainsStr(visiting, name)) {
                         Err(typeErr(sp, "Cyclic type alias involving '" + name + "'"))
                     } else {
+                        let baseName = stripStdMapPrefix(name);
+                        if (baseName == "StrMap") {
+                            warnDeprecatedOnce(ctx, sp, "StrMap", "'StrMap v' is deprecated", "use generic 'Map String v' instead")
+                        } else if (baseName == "IntMap") {
+                            warnDeprecatedOnce(ctx, sp, "IntMap", "'IntMap v' is deprecated", "use generic 'Map Int v' instead")
+                        } else ();
                         let sub = buildPairMap(params, argList);
                         let applied = applyExplicitSubst(target, sub);
                         expandTypeWithMode(ctx, applied, Cons(name, visiting), sp, fixedModeOpt)
@@ -795,11 +819,48 @@ def validateSimdAppIfConcrete(ty: Type, sp: Span): Result Void String = match ty
     _ -> Ok(()),
 }
 
+def deprecatedSymbolHint(rawName: String): Option (String, String) = {
+    let name = stripStdMapPrefix(rawName);
+    if (name == "gcHandleNew") Some(("'gcHandleNew' is deprecated", "use typed 'gcPin' returning 'GCHandle a' instead"))
+    else if (name == "gcHandleGet") Some(("'gcHandleGet' is deprecated", "use 'gcDeref' (or 'sys.ffi.gcTryDeref') on 'GCHandle a' instead"))
+    else if (name == "gcHandleFree") Some(("'gcHandleFree' is deprecated", "use 'gcUnpin' on 'GCHandle a' instead"))
+    else if (name == "cFnPtr") Some(("'cFnPtr' is deprecated", "use typed 'cFnPtrTyped' returning 'CFnPtr ...' instead (and 'cFnPtrRaw' if a raw 'Ptr' is needed)"))
+    else if (name == "strMapNew") Some(("'strMapNew' is deprecated", "use generic 'mapNew()' with 'Map String v' instead"))
+    else if (name == "strMapLen") Some(("'strMapLen' is deprecated", "use generic 'mapLen' instead"))
+    else if (name == "strMapGet") Some(("'strMapGet' is deprecated", "use generic 'mapGet' instead"))
+    else if (name == "strMapContains") Some(("'strMapContains' is deprecated", "use generic 'mapContains' instead"))
+    else if (name == "strMapInsert") Some(("'strMapInsert' is deprecated", "use generic 'mapInsert' instead"))
+    else if (name == "strMapRemove") Some(("'strMapRemove' is deprecated", "use generic 'mapRemove' instead"))
+    else if (name == "strMapClear") Some(("'strMapClear' is deprecated", "use generic 'mapClear' instead"))
+    else if (name == "strMapEntries") Some(("'strMapEntries' is deprecated", "use generic 'mapEntries' instead"))
+    else if (name == "strMapKeys") Some(("'strMapKeys' is deprecated", "use generic 'mapKeys' instead"))
+    else if (name == "intMapNew") Some(("'intMapNew' is deprecated", "use generic 'mapNew()' with 'Map Int v' instead"))
+    else if (name == "intMapLen") Some(("'intMapLen' is deprecated", "use generic 'mapLen' instead"))
+    else if (name == "intMapGet") Some(("'intMapGet' is deprecated", "use generic 'mapGet' instead"))
+    else if (name == "intMapContains") Some(("'intMapContains' is deprecated", "use generic 'mapContains' instead"))
+    else if (name == "intMapInsert") Some(("'intMapInsert' is deprecated", "use generic 'mapInsert' instead"))
+    else if (name == "intMapRemove") Some(("'intMapRemove' is deprecated", "use generic 'mapRemove' instead"))
+    else if (name == "intMapClear") Some(("'intMapClear' is deprecated", "use generic 'mapClear' instead"))
+    else if (name == "intMapEntries") Some(("'intMapEntries' is deprecated", "use generic 'mapEntries' instead"))
+    else if (name == "intMapKeys") Some(("'intMapKeys' is deprecated", "use generic 'mapKeys' instead"))
+    else None
+}
+
 def inferTypeKind(ctx: InferCtx, ty: Type, tvKinds: StrMap Kind, sp: Span): Result Kind String = match ty {
     TyVoid -> Ok(KStar),
-    TyCon(name) -> match strMapGet(ctx.tyConKinds, name) {
-        Some(k) -> Ok(k),
-        None -> Ok(KStar),
+    TyCon(name) -> {
+        if (name == "StrMap") {
+            warnDeprecatedOnce(ctx, sp, "StrMap", "'StrMap v' is deprecated", "use generic 'Map String v' instead")
+        } else if (name == "IntMap") {
+            warnDeprecatedOnce(ctx, sp, "IntMap", "'IntMap v' is deprecated", "use generic 'Map Int v' instead")
+        } else ();
+        match strMapGet(ctx.tyConKinds, name) {
+            Some(k) -> Ok(k),
+            None ->
+                if (name == "Array") {
+                    Err(typeErrHint(sp, "unknown type constructor `Array`", "`Array` was unified into `MutArray`; use `MutArray a`"))
+                } else Ok(KStar),
+        }
     },
     TyVar(v) -> match strMapGet(tvKinds, v) {
         Some(k) -> Ok(k),
@@ -1000,6 +1061,7 @@ def initInferCtx(): InferCtx = {
         conceptReg: strMapNew(),
         instanceReg: cellNew(Nil),
         conceptMethods: strMapNew(),
+        warnedDep: strMapNew(),
     };
     let kStarNames = ["Int", "Int64", "Float", "Float32", "Char", "String", "Bool", "Void", "Ptr", "ForeignPtr", "ScopedPtr", "Arena", "AtomicInt", "Unit", "$Local", "$Shared", "$Scoped"];
     let ck0 = cellNew(kStarNames);
@@ -3633,6 +3695,10 @@ def inferForm(ctx: InferCtx, env: TypeEnv, f: Form): Result Form String = {
         ExLit(lit) -> Ok(MkForm { pos: sp, ty: ScmMono(litType(lit)), annot: f.annot, node: ExLit(lit) }),
         ExVar(name) -> match envLookup(env, name) {
             Some(scm) -> {
+                match deprecatedSymbolHint(name) {
+                    Some((msg, hint)) -> warnDeprecatedOnce(ctx, sp, name, msg, hint),
+                    None -> (),
+                };
                 let instTy = instantiateScheme(ctx, scm, sp);
                 Ok(MkForm { pos: sp, ty: ScmMono(instTy), annot: f.annot, node: ExVar(name) })
             },
@@ -5763,7 +5829,30 @@ def inferPass1Aliases(ctx: InferCtx, rawDefs: List Def): Result Void String = {
                         strMapInsert(aliasParamKindMaps, d.ident, cellGet(pPairs));
                         cellSet(aliasNames, listAppend(cellGet(aliasNames), [(d.ident, ps, d.dpos)]))
                     },
-                    ItAlg(ps, _) -> {
+                    ItAlg(ps, variants) -> {
+                        let isBuiltin = match diagGetFile(d.dpos.fileId) {
+                            Some(sf) -> strStartsWith(sf.sfPath, "<builtin>/"),
+                            None -> false,
+                        };
+                        if (!isBuiltin) {
+                            let cv = cellNew(variants);
+                            while (match cellGet(cv) { Nil -> false, _ -> true }) {
+                                match cellGet(cv) {
+                                    Cons(v, rv) -> {
+                                        if (strStartsWith(v.vname, "Mk") && strLen(v.vname) > 2) {
+                                            eprintLn(formatSpanWarnHint(
+                                                "style",
+                                                d.dpos,
+                                                "ADT constructor '" + v.vname + "' uses discouraged 'Mk' prefix",
+                                                "for single-constructor types use 'data " + d.ident + " { ... }' / 'data " + d.ident + "(...)'; for sum types use semantic variant names"
+                                            ))
+                                        } else ();
+                                        cellSet(cv, rv)
+                                    },
+                                    Nil -> (),
+                                }
+                            }
+                        } else ();
                         let pks = cellNew(Nil);
                         let cp = cellNew(ps);
                         while (match cellGet(cp) { Nil -> false, _ -> true }) {
