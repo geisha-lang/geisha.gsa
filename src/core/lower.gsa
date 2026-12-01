@@ -1,0 +1,1858 @@
+// Core IR K-Conversion, Closure Conversion, and Lambda Lifting (`core.lower`)
+
+use std.option.{Option, Some, None}
+use std.result.{Result, Ok, Err}
+use std.list.{listRev, listAppend, listLen}
+use std.vec.{vecPush}
+use std.map.{StrMap, strMapNew, strMapGet, strMapInsert, strMapContains}
+use std.str.{intToStr, strStartsWith}
+use ast.{
+    Type, TyVoid, TyVar, TyCon, TyArr, TyTuple, TyComp, isModeVarName,
+    Scheme, ScmMono, ScmPoly, ScmPolyConstrained, ScmSlot,
+    schemeBody, schemeTypeParams, listContainsStr, addUniqueStr, sortUniqueStrings, typeToString, typesEqual, isFnScheme,
+    Lit, LitInt, LitFloat, LitChar, LitStr, LitBool, LitUnit,
+    BinOp, OpAdd, OpSub, OpMul, OpDiv, OpRem, OpAnd, OpOr,
+    OpBitAnd, OpBitOr, OpBitXor, OpShl, OpShr, OpUshr,
+    OpEq, OpNe, OpLt, OpLe, OpGt, OpGe,
+    UnOp, UnNot, UnNeg, UnBitNot,
+    VarDecl, MkVarDecl,
+    Pattern, PatVar, PatWild, PatLit, PatTuple, PatCtor, PatStruct,
+    MatchArm, MkMatchArm,
+    Form, MkForm, Expr,
+    ExLit, ExVar, ExTuple, ExStructInit, ExList, ExBlock, ExApply,
+    ExAbs, ExBin, ExUn, ExLet, ExIf, ExWhile, ExMatch, ExField, ExTry,
+    ExContract, ExLoopContract, EnsuresClause, MkEnsuresClause, FnContract,
+    Span, emptySpan
+}
+use infer.{
+    VariantInfo, AdtInfo,
+    applyExplicitSubst, buildPairMap, computeObjcMethodEncoding
+}
+use diag.{formatSpanDiagHint}
+use core.ir.{
+    ClosureSpec, MkClosureSpec, TaggedTerm, MkTerm, CoreArm, MkCoreArm,
+    Term, TmLit, TmVar, TmGlobalVar, TmTuple, TmBlock,
+    TmMakeCls, TmApplyCls, TmApplyDir, TmBin, TmUn,
+    TmLet, TmIf, TmWhile, TmMatch, TmMakeData, TmGetTag,
+    FunDef, MkFunDef, GlobalValDef, MkGlobalValDef,
+    ContractMode, ContractKeep, ContractErase, ContractCheck,
+    KCtx, extractTypeArgs, mkUnitTerm, mkContractCheckTerm, mkDecreasesCheckTerm
+}
+
+pub def kUnique(ctx: KCtx): Int = {
+    let n = cellGet(ctx.kCount) + 1;
+    cellSet(ctx.kCount, n);
+    n
+}
+
+def kFresh(ctx: KCtx): String = ".tmp" + intToStr(kUnique(ctx))
+
+def makeClsName(ctx: KCtx, bound: String): String = {
+    let base = cellGet(ctx.kCurrentFn);
+    let cname = base + ".inner.closure." + bound + intToStr(kUnique(ctx));
+    let prev = match strMapGet(ctx.kLiftedClosures, base) {
+        Some(xs) -> xs,
+        None -> Nil,
+    };
+    strMapInsert(ctx.kLiftedClosures, base, listAppend(prev, [cname]));
+    cname
+}
+
+def removeLiftedClosure(ctx: KCtx, parent: String, child: String): Void = {
+    match strMapGet(ctx.kLiftedClosures, parent) {
+        None -> (),
+        Some(xs) -> {
+            let rev = cellNew(Nil);
+            let cur = cellNew(xs);
+            while (match cellGet(cur) { Nil -> false, _ -> true }) {
+                match cellGet(cur) {
+                    Cons(x, r) -> {
+                        if (x != child) cellSet(rev, Cons(x, cellGet(rev))) else ();
+                        cellSet(cur, r)
+                    },
+                    Nil -> (),
+                }
+            };
+            strMapInsert(ctx.kLiftedClosures, parent, listRev(cellGet(rev)))
+        },
+    }
+}
+
+pub def defineFn(ctx: KCtx, name: String, fnSpan: Span, scm: Scheme, params: List VarDecl, fvs: List VarDecl, body: TaggedTerm): (String, List String) = {
+    if (!strMapContains(ctx.kGlobalFns, name)) {
+        let fd = MkFunDef {
+            fnName: name,
+            fnSpan: fnSpan,
+            fnScm: scm,
+            fnParams: params,
+            fnFvs: fvs,
+            fnBody: body,
+        };
+        strMapInsert(ctx.kGlobalFns, name, fd);
+        vecPush(ctx.kAllFnNames, name)
+    } else ();
+    let fvNamesRev = cellNew(Nil);
+    let cur = cellNew(fvs);
+    while (match cellGet(cur) { Nil -> false, _ -> true }) {
+        match cellGet(cur) {
+            Cons(vd, r) -> {
+                cellSet(fvNamesRev, Cons(vd.vname, cellGet(fvNamesRev)));
+                cellSet(cur, r)
+            },
+            Nil -> (),
+        }
+    };
+    (name, listRev(cellGet(fvNamesRev)))
+}
+
+def assocLookupScheme(xs: List (String, Scheme), key: String): Option Scheme = match xs {
+    Nil -> None,
+    Cons((k, v), r) -> if (k == key) Some(v) else assocLookupScheme(r, key),
+}
+
+pub def assocLookupStr(xs: List (String, String), key: String): Option String = match xs {
+    Nil -> None,
+    Cons((k, v), r) -> if (k == key) Some(v) else assocLookupStr(r, key),
+}
+
+def assocLookupPoly(
+    xs: List (String, (String, List VarDecl, Scheme)),
+    key: String
+): Option (String, List VarDecl, Scheme) = match xs {
+    Nil -> None,
+    Cons((k, v), r) -> if (k == key) Some(v) else assocLookupPoly(r, key),
+}
+
+def lookupDirectTarget(ctx: KCtx, name: String): Option String =
+    match assocLookupStr(cellGet(ctx.kLocalDirect), name) {
+        Some(t) -> Some(t),
+        None -> strMapGet(ctx.kTopDirect, name),
+    }
+
+// Collect free local variables (present in `localEnv`) inside `tm`
+def collectFvWithBound(localEnv: List (String, Scheme), tm: TaggedTerm, boundVars: List String, seen: StrMap Bool, outKeys: Cell (List String)): Void = match tm.tnode {
+    TmLit(_) -> (),
+    TmGlobalVar(_) -> (),
+    TmVar(v) ->
+        if (!listContainsStr(boundVars, v) && !strMapContains(seen, v)) {
+            match assocLookupScheme(localEnv, v) {
+                Some(_) -> {
+                    strMapInsert(seen, v, true);
+                    cellSet(outKeys, Cons(v, cellGet(outKeys)))
+                },
+                None -> (),
+            }
+        } else (),
+    TmTuple(es) -> collectFvListWithBound(localEnv, es, boundVars, seen, outKeys),
+    TmBlock(es) -> collectFvListWithBound(localEnv, es, boundVars, seen, outKeys),
+    TmApplyDir(_, es) -> collectFvListWithBound(localEnv, es, boundVars, seen, outKeys),
+    TmMakeData(_, _, es, _, _) -> collectFvListWithBound(localEnv, es, boundVars, seen, outKeys),
+    TmApplyCls(c, args) -> {
+        collectFvWithBound(localEnv, c, boundVars, seen, outKeys);
+        collectFvListWithBound(localEnv, args, boundVars, seen, outKeys)
+    },
+    TmBin(_, l, r) -> {
+        collectFvWithBound(localEnv, l, boundVars, seen, outKeys);
+        collectFvWithBound(localEnv, r, boundVars, seen, outKeys)
+    },
+    TmUn(_, e) -> collectFvWithBound(localEnv, e, boundVars, seen, outKeys),
+    TmGetTag(e) -> collectFvWithBound(localEnv, e, boundVars, seen, outKeys),
+    TmIf(c, t, e) -> {
+        collectFvWithBound(localEnv, c, boundVars, seen, outKeys);
+        collectFvWithBound(localEnv, t, boundVars, seen, outKeys);
+        collectFvWithBound(localEnv, e, boundVars, seen, outKeys)
+    },
+    TmWhile(c, b) -> {
+        collectFvWithBound(localEnv, c, boundVars, seen, outKeys);
+        collectFvWithBound(localEnv, b, boundVars, seen, outKeys)
+    },
+    TmLet(vd, val, exp) -> {
+        collectFvWithBound(localEnv, val, boundVars, seen, outKeys);
+        collectFvWithBound(localEnv, exp, Cons(vd.vname, boundVars), seen, outKeys)
+    },
+    TmMakeCls(vd, cls, exp) -> {
+        let nextBound = Cons(vd.vname, boundVars);
+        let curFv = cellNew(cls.clsFvs);
+        while (match cellGet(curFv) { Nil -> false, _ -> true }) {
+            match cellGet(curFv) {
+                Cons(fvId, r) -> {
+                    if (!listContainsStr(nextBound, fvId) && !strMapContains(seen, fvId)) {
+                        match assocLookupScheme(localEnv, fvId) {
+                            Some(_) -> {
+                                strMapInsert(seen, fvId, true);
+                                cellSet(outKeys, Cons(fvId, cellGet(outKeys)))
+                            },
+                            None -> (),
+                        }
+                    } else ();
+                    cellSet(curFv, r)
+                },
+                Nil -> (),
+            }
+        };
+        collectFvWithBound(localEnv, exp, nextBound, seen, outKeys)
+    },
+    TmMatch(scrut, arms) -> {
+        collectFvWithBound(localEnv, scrut, boundVars, seen, outKeys);
+        let cur = cellNew(arms);
+        while (match cellGet(cur) { Nil -> false, _ -> true }) {
+            match cellGet(cur) {
+                Cons(a, r) -> {
+                    let armBound = collectPatVarsList(a.caPat, boundVars);
+                    match a.caGuard {
+                        Some(g) -> collectFvWithBound(localEnv, g, armBound, seen, outKeys),
+                        None -> (),
+                    };
+                    collectFvWithBound(localEnv, a.caBody, armBound, seen, outKeys);
+                    cellSet(cur, r)
+                },
+                Nil -> (),
+            }
+        }
+    },
+}
+
+def collectFvListWithBound(localEnv: List (String, Scheme), es: List TaggedTerm, boundVars: List String, seen: StrMap Bool, outKeys: Cell (List String)): Void = match es {
+    Nil -> (),
+    Cons(h, t) -> {
+        collectFvWithBound(localEnv, h, boundVars, seen, outKeys);
+        collectFvListWithBound(localEnv, t, boundVars, seen, outKeys)
+    },
+}
+
+pub def collectPatVarsList(pat: Pattern, acc: List String): List String = match pat {
+    PatVar(v, _) -> Cons(v, acc),
+    PatWild -> acc,
+    PatLit(_) -> acc,
+    PatTuple(ps) -> collectPatVarsInList(ps, acc),
+    PatCtor(_, ps) -> collectPatVarsInList(ps, acc),
+    PatStruct(_, fs) -> collectPatVarsInNamed(fs, acc),
+}
+
+def collectPatVarsInList(ps: List Pattern, acc: List String): List String = match ps {
+    Nil -> acc,
+    Cons(h, t) -> collectPatVarsInList(t, collectPatVarsList(h, acc)),
+}
+
+def collectPatVarsInNamed(fs: List (String, Pattern, Span, Bool), acc: List String): List String = match fs {
+    Nil -> acc,
+    Cons((_, p, _, _), t) -> collectPatVarsInNamed(t, collectPatVarsList(p, acc)),
+}
+
+// Pattern normalization (converts `PatStruct` -> positional `PatCtor` and collects typed local bindings)
+def instantiatedVariantFields(ctx: KCtx, cname: String, scrutTy: Type): List Type =
+    match strMapGet(ctx.kCtorMap, cname) {
+        None -> Nil,
+        Some((adtName, vinfo)) -> match strMapGet(ctx.kAdtReg, adtName) {
+            None -> Nil,
+            Some(ainfo) -> {
+                let targs = extractTypeArgs(scrutTy);
+                let sub = buildPairMap(ainfo.typeParams, targs);
+                let rev = cellNew(Nil);
+                let cur = cellNew(vinfo.fieldTypes);
+                while (match cellGet(cur) { Nil -> false, _ -> true }) {
+                    match cellGet(cur) {
+                        Cons(ft, r) -> {
+                            cellSet(rev, Cons(applyExplicitSubst(ft, sub), cellGet(rev)));
+                            cellSet(cur, r)
+                        },
+                        Nil -> (),
+                    }
+                };
+                listRev(cellGet(rev))
+            },
+        },
+    }
+
+def listNthTypeOrVoid(ts: List Type, idx: Int): Type = match ts {
+    Nil -> TyVoid,
+    Cons(h, t) -> if (idx == 0) h else listNthTypeOrVoid(t, idx - 1),
+}
+
+def lookupNamedPatOrWild(named: List (String, Pattern, Span, Bool), target: String): Pattern = match named {
+    Nil -> PatWild,
+    Cons((k, p, _, _), r) -> if (k == target) p else lookupNamedPatOrWild(r, target),
+}
+
+def normalizeAndCollectPattern(ctx: KCtx, pat: Pattern, scrutTy: Type): (Pattern, List (String, Scheme)) = match pat {
+    PatVar(v, sp) -> (PatVar(v, sp), [(v, ScmMono(scrutTy))]),
+    PatWild -> (PatWild, Nil),
+    PatLit(l) -> (PatLit(l), Nil),
+    PatTuple(ps) -> {
+        let elemTys = match scrutTy {
+            TyTuple(es) -> es,
+            _ -> Nil,
+        };
+        let normRev = cellNew(Nil);
+        let bindsRev = cellNew(Nil);
+        let idx = cellNew(0);
+        let cur = cellNew(ps);
+        while (match cellGet(cur) { Nil -> false, _ -> true }) {
+            match cellGet(cur) {
+                Cons(p, r) -> {
+                    let i = cellGet(idx);
+                    let et = listNthTypeOrVoid(elemTys, i);
+                    let (np, bs) = normalizeAndCollectPattern(ctx, p, et);
+                    cellSet(normRev, Cons(np, cellGet(normRev)));
+                    cellSet(bindsRev, listAppend(listRev(bs), cellGet(bindsRev)));
+                    cellSet(idx, i + 1);
+                    cellSet(cur, r)
+                },
+                Nil -> (),
+            }
+        };
+        (PatTuple(listRev(cellGet(normRev))), listRev(cellGet(bindsRev)))
+    },
+    PatCtor(cname, subPats) -> {
+        let ftys = instantiatedVariantFields(ctx, cname, scrutTy);
+        let normRev = cellNew(Nil);
+        let bindsRev = cellNew(Nil);
+        let idx = cellNew(0);
+        let cur = cellNew(subPats);
+        while (match cellGet(cur) { Nil -> false, _ -> true }) {
+            match cellGet(cur) {
+                Cons(p, r) -> {
+                    let i = cellGet(idx);
+                    let ft = listNthTypeOrVoid(ftys, i);
+                    let (np, bs) = normalizeAndCollectPattern(ctx, p, ft);
+                    cellSet(normRev, Cons(np, cellGet(normRev)));
+                    cellSet(bindsRev, listAppend(listRev(bs), cellGet(bindsRev)));
+                    cellSet(idx, i + 1);
+                    cellSet(cur, r)
+                },
+                Nil -> (),
+            }
+        };
+        (PatCtor(cname, listRev(cellGet(normRev))), listRev(cellGet(bindsRev)))
+    },
+    PatStruct(cname, namedPats) -> {
+        let ftys = instantiatedVariantFields(ctx, cname, scrutTy);
+        let declNames = match strMapGet(ctx.kCtorMap, cname) {
+            Some((_, vi)) -> match vi.fieldNames {
+                Some(ns) -> ns,
+                None -> Nil,
+            },
+            None -> Nil,
+        };
+        let normRev = cellNew(Nil);
+        let bindsRev = cellNew(Nil);
+        let idx = cellNew(0);
+        let cur = cellNew(declNames);
+        while (match cellGet(cur) { Nil -> false, _ -> true }) {
+            match cellGet(cur) {
+                Cons(dn, r) -> {
+                    let i = cellGet(idx);
+                    let subP = lookupNamedPatOrWild(namedPats, dn);
+                    let ft = listNthTypeOrVoid(ftys, i);
+                    let (np, bs) = normalizeAndCollectPattern(ctx, subP, ft);
+                    cellSet(normRev, Cons(np, cellGet(normRev)));
+                    cellSet(bindsRev, listAppend(listRev(bs), cellGet(bindsRev)));
+                    cellSet(idx, i + 1);
+                    cellSet(cur, r)
+                },
+                Nil -> (),
+            }
+        };
+        (PatCtor(cname, listRev(cellGet(normRev))), listRev(cellGet(bindsRev)))
+    },
+}
+
+pub def transLambda(ctx: KCtx, params: List VarDecl, bodyForm: Form, capFv: Bool): (List VarDecl, List VarDecl, TaggedTerm) = {
+    let outerEnv = cellGet(ctx.kLocalEnv);
+    let innerEnv = cellNew(outerEnv);
+    let paramNames = cellNew(Nil);
+    let cp = cellNew(params);
+    while (match cellGet(cp) { Nil -> false, _ -> true }) {
+        match cellGet(cp) {
+            Cons(vd, r) -> {
+                cellSet(innerEnv, Cons((vd.vname, vd.vscm), cellGet(innerEnv)));
+                cellSet(paramNames, Cons(vd.vname, cellGet(paramNames)));
+                cellSet(cp, r)
+            },
+            Nil -> (),
+        }
+    };
+    cellSet(ctx.kLocalEnv, cellGet(innerEnv));
+    let bodyTerm = transformForm(ctx, bodyForm);
+    cellSet(ctx.kLocalEnv, outerEnv);
+
+    let fvs = if (!capFv) Nil else {
+        let seen: StrMap Bool = strMapNew();
+        let rawKeys = cellNew(Nil);
+        collectFvWithBound(outerEnv, bodyTerm, cellGet(paramNames), seen, rawKeys);
+        let sortedNames = sortUniqueStrings(cellGet(rawKeys));
+        let fvDeclsRev = cellNew(Nil);
+        let cf = cellNew(sortedNames);
+        while (match cellGet(cf) { Nil -> false, _ -> true }) {
+            match cellGet(cf) {
+                Cons(vn, r) -> {
+                    match assocLookupScheme(outerEnv, vn) {
+                        Some(scm) -> cellSet(fvDeclsRev, Cons(MkVarDecl { vname: vn, vscm: scm }, cellGet(fvDeclsRev))),
+                        None -> (),
+                    };
+                    cellSet(cf, r)
+                },
+                Nil -> (),
+            }
+        };
+        listRev(cellGet(fvDeclsRev))
+    };
+    (params, fvs, bodyTerm)
+}
+
+def etaWrapGlobalFn(ctx: KCtx, sp: Span, fnName: String, fnScm: Scheme): Term = match schemeBody(fnScm) {
+    TyArr(_, paramTys, retTy) -> {
+        let clsId = makeClsName(ctx, "eta");
+        let paramsRev = cellNew(Nil);
+        let argsRev = cellNew(Nil);
+        let idx = cellNew(0);
+        let cur = cellNew(paramTys);
+        while (match cellGet(cur) { Nil -> false, _ -> true }) {
+            match cellGet(cur) {
+                Cons(pt, r) -> {
+                    let i = cellGet(idx);
+                    let pid = ".eta_arg" + intToStr(i);
+                    cellSet(paramsRev, Cons(MkVarDecl { vname: pid, vscm: ScmMono(pt) }, cellGet(paramsRev)));
+                    cellSet(argsRev, Cons(MkTerm { tspan: sp, tscm: ScmMono(pt), tnode: TmVar(pid) }, cellGet(argsRev)));
+                    cellSet(idx, i + 1);
+                    cellSet(cur, r)
+                },
+                Nil -> (),
+            }
+        };
+        let callBody = MkTerm {
+            tspan: sp,
+            tscm: ScmMono(retTy),
+            tnode: TmApplyDir(MkVarDecl { vname: fnName, vscm: fnScm }, listRev(cellGet(argsRev))),
+        };
+        let _ = defineFn(ctx, clsId, sp, fnScm, listRev(cellGet(paramsRev)), Nil, callBody);
+        let tmp = kFresh(ctx);
+        TmMakeCls(
+            MkVarDecl { vname: tmp, vscm: fnScm },
+            MkClosureSpec { clsEntry: clsId, clsFvs: Nil },
+            MkTerm { tspan: sp, tscm: fnScm, tnode: TmVar(tmp) }
+        )
+    },
+    _ -> TmVar(fnName),
+}
+
+def lookupNamedForm(fs: List (String, Form), target: String): Option Form = match fs {
+    Nil -> None,
+    Cons((k, v), r) -> if (k == target) Some(v) else lookupNamedForm(r, target),
+}
+
+def buildWildcardPatWithVar(len: Int, targetIdx: Int, varName: String, curIdx: Int): List Pattern =
+    if (curIdx >= len) Nil
+    else {
+        let p = if (curIdx == targetIdx) PatVar(varName, emptySpan()) else PatWild;
+        Cons(p, buildWildcardPatWithVar(len, targetIdx, varName, curIdx + 1))
+    }
+
+def listIndexOfStr(xs: List String, target: String, idx: Int): Int = match xs {
+    Nil -> 0,
+    Cons(h, t) -> if (h == target) idx else listIndexOfStr(t, target, idx + 1),
+}
+
+def transformFormList(ctx: KCtx, fs: List Form): List TaggedTerm = {
+    let rev = cellNew(Nil);
+    let cur = cellNew(fs);
+    while (match cellGet(cur) { Nil -> false, _ -> true }) {
+        match cellGet(cur) {
+            Cons(f, r) -> {
+                cellSet(rev, Cons(transformForm(ctx, f), cellGet(rev)));
+                cellSet(cur, r)
+            },
+            Nil -> (),
+        }
+    };
+    listRev(cellGet(rev))
+}
+
+def resolveDirectCallee(ctx: KCtx, calleeExpr: Expr): Option String = match calleeExpr {
+    ExVar(n) ->
+        if (n == "$builtin.withForeignPtr") Some("$builtin.withForeignPtr")
+        else match assocLookupScheme(cellGet(ctx.kLocalEnv), n) {
+            None -> Some(n),
+            Some(_) -> lookupDirectTarget(ctx, n),
+        },
+    _ -> None,
+}
+
+def collectAstFreeLocals(
+    localEnv: List (String, Scheme),
+    f: Form,
+    boundNames: List String,
+    seen: StrMap Bool,
+    outKeys: Cell (List String)
+): Void = match f.node {
+    ExLit(_) -> (),
+    ExVar(v) ->
+        if (!listContainsStr(boundNames, v) && !strMapContains(seen, v)) {
+            match assocLookupScheme(localEnv, v) {
+                Some(_) -> {
+                    strMapInsert(seen, v, true);
+                    cellSet(outKeys, Cons(v, cellGet(outKeys)))
+                },
+                None -> (),
+            }
+        } else (),
+    ExTuple(es) -> collectAstFreeLocalsList(localEnv, es, boundNames, seen, outKeys),
+    ExList(es) -> collectAstFreeLocalsList(localEnv, es, boundNames, seen, outKeys),
+    ExBlock(es) -> collectAstFreeLocalsList(localEnv, es, boundNames, seen, outKeys),
+    ExStructInit(_, fs) -> {
+        let cur = cellNew(fs);
+        while (match cellGet(cur) { Nil -> false, _ -> true }) {
+            match cellGet(cur) {
+                Cons((_, vf), r) -> {
+                    collectAstFreeLocals(localEnv, vf, boundNames, seen, outKeys);
+                    cellSet(cur, r)
+                },
+                Nil -> (),
+            }
+        }
+    },
+    ExApply(c, args) -> {
+        collectAstFreeLocals(localEnv, c, boundNames, seen, outKeys);
+        collectAstFreeLocalsList(localEnv, args, boundNames, seen, outKeys)
+    },
+    ExBin(_, l, r) -> {
+        collectAstFreeLocals(localEnv, l, boundNames, seen, outKeys);
+        collectAstFreeLocals(localEnv, r, boundNames, seen, outKeys)
+    },
+    ExUn(_, e) -> collectAstFreeLocals(localEnv, e, boundNames, seen, outKeys),
+    ExField(e, _) -> collectAstFreeLocals(localEnv, e, boundNames, seen, outKeys),
+    ExTry(e) -> collectAstFreeLocals(localEnv, e, boundNames, seen, outKeys),
+    ExIf(c, t, e) -> {
+        collectAstFreeLocals(localEnv, c, boundNames, seen, outKeys);
+        collectAstFreeLocals(localEnv, t, boundNames, seen, outKeys);
+        collectAstFreeLocals(localEnv, e, boundNames, seen, outKeys)
+    },
+    ExWhile(c, b) -> {
+        collectAstFreeLocals(localEnv, c, boundNames, seen, outKeys);
+        collectAstFreeLocals(localEnv, b, boundNames, seen, outKeys)
+    },
+    ExContract(fc, b) -> {
+        let cr = cellNew(fc.fcRequires);
+        while (match cellGet(cr) { Nil -> false, _ -> true }) {
+            match cellGet(cr) { Cons((_, e), r) -> { collectAstFreeLocals(localEnv, e, boundNames, seen, outKeys); cellSet(cr, r) }, Nil -> () }
+        };
+        let cd = cellNew(fc.fcDecreases);
+        while (match cellGet(cd) { Nil -> false, _ -> true }) {
+            match cellGet(cd) { Cons((_, e), r) -> { collectAstFreeLocals(localEnv, e, boundNames, seen, outKeys); cellSet(cd, r) }, Nil -> () }
+        };
+        let ce = cellNew(fc.fcEnsures);
+        while (match cellGet(ce) { Nil -> false, _ -> true }) {
+            match cellGet(ce) {
+                Cons(ec, r) -> {
+                    let eb = match ec.ecBind { Some(bn) -> Cons(bn, boundNames), None -> boundNames };
+                    collectAstFreeLocals(localEnv, ec.ecExpr, eb, seen, outKeys);
+                    cellSet(ce, r)
+                },
+                Nil -> (),
+            }
+        };
+        collectAstFreeLocals(localEnv, b, boundNames, seen, outKeys)
+    },
+    ExLoopContract(invs, decs, b) -> {
+        let ci = cellNew(invs);
+        while (match cellGet(ci) { Nil -> false, _ -> true }) {
+            match cellGet(ci) { Cons((_, e), r) -> { collectAstFreeLocals(localEnv, e, boundNames, seen, outKeys); cellSet(ci, r) }, Nil -> () }
+        };
+        let cd = cellNew(decs);
+        while (match cellGet(cd) { Nil -> false, _ -> true }) {
+            match cellGet(cd) { Cons((_, e), r) -> { collectAstFreeLocals(localEnv, e, boundNames, seen, outKeys); cellSet(cd, r) }, Nil -> () }
+        };
+        collectAstFreeLocals(localEnv, b, boundNames, seen, outKeys)
+    },
+    ExLet(vd, val, body) -> {
+        let nextBound = Cons(vd.vname, boundNames);
+        collectAstFreeLocals(localEnv, val, nextBound, seen, outKeys);
+        collectAstFreeLocals(localEnv, body, nextBound, seen, outKeys)
+    },
+    ExAbs(ps, _, body) -> {
+        let nextBound = cellNew(boundNames);
+        let cp = cellNew(ps);
+        while (match cellGet(cp) { Nil -> false, _ -> true }) {
+            match cellGet(cp) {
+                Cons(pvd, r) -> {
+                    cellSet(nextBound, Cons(pvd.vname, cellGet(nextBound)));
+                    cellSet(cp, r)
+                },
+                Nil -> (),
+            }
+        };
+        collectAstFreeLocals(localEnv, body, cellGet(nextBound), seen, outKeys)
+    },
+    ExMatch(s, arms) -> {
+        collectAstFreeLocals(localEnv, s, boundNames, seen, outKeys);
+        let cur = cellNew(arms);
+        while (match cellGet(cur) { Nil -> false, _ -> true }) {
+            match cellGet(cur) {
+                Cons(a, r) -> {
+                    let armBound = collectPatVarsList(a.pat, boundNames);
+                    match a.guard {
+                        Some(g) -> collectAstFreeLocals(localEnv, g, armBound, seen, outKeys),
+                        None -> (),
+                    };
+                    collectAstFreeLocals(localEnv, a.body, armBound, seen, outKeys);
+                    cellSet(cur, r)
+                },
+                Nil -> (),
+            }
+        }
+    },
+}
+
+def collectAstFreeLocalsList(
+    localEnv: List (String, Scheme),
+    es: List Form,
+    boundNames: List String,
+    seen: StrMap Bool,
+    outKeys: Cell (List String)
+): Void = match es {
+    Nil -> (),
+    Cons(h, t) -> {
+        collectAstFreeLocals(localEnv, h, boundNames, seen, outKeys);
+        collectAstFreeLocalsList(localEnv, t, boundNames, seen, outKeys)
+    },
+}
+
+def isUnshadowedOldInCore(ctx: KCtx, innerBound: List String): Bool =
+    !listContainsStr(innerBound, "old")
+    && (match assocLookupScheme(cellGet(ctx.kLocalEnv), "old") { Some(_) -> false, None -> true })
+    && !strMapContains(ctx.kTopDirect, "old")
+
+def formMentionsAnyBound(f: Form, targets: List String, shadowed: List String): Bool = match f.node {
+    ExVar(v) -> !listContainsStr(shadowed, v) && listContainsStr(targets, v),
+    ExTuple(es) -> formListMentionsAnyBound(es, targets, shadowed),
+    ExList(es) -> formListMentionsAnyBound(es, targets, shadowed),
+    ExBlock(es) -> formListMentionsAnyBound(es, targets, shadowed),
+    ExStructInit(_, fs) -> {
+        let hit = cellNew(false);
+        let cur = cellNew(fs);
+        while (!cellGet(hit) && match cellGet(cur) { Nil -> false, _ -> true }) {
+            match cellGet(cur) {
+                Cons((_, vf), r) -> {
+                    if (formMentionsAnyBound(vf, targets, shadowed)) cellSet(hit, true) else ();
+                    cellSet(cur, r)
+                },
+                Nil -> (),
+            }
+        };
+        cellGet(hit)
+    },
+    ExApply(c, args) -> formMentionsAnyBound(c, targets, shadowed) || formListMentionsAnyBound(args, targets, shadowed),
+    ExAbs(ps, _, b) -> {
+        let nextSh = cellNew(shadowed);
+        let cp = cellNew(ps);
+        while (match cellGet(cp) { Nil -> false, _ -> true }) {
+            match cellGet(cp) {
+                Cons(vd, r) -> { cellSet(nextSh, Cons(vd.vname, cellGet(nextSh))); cellSet(cp, r) },
+                Nil -> (),
+            }
+        };
+        formMentionsAnyBound(b, targets, cellGet(nextSh))
+    },
+    ExBin(_, l, r) -> formMentionsAnyBound(l, targets, shadowed) || formMentionsAnyBound(r, targets, shadowed),
+    ExUn(_, e) -> formMentionsAnyBound(e, targets, shadowed),
+    ExField(e, _) -> formMentionsAnyBound(e, targets, shadowed),
+    ExTry(e) -> formMentionsAnyBound(e, targets, shadowed),
+    ExLet(vd, v, b) ->
+        formMentionsAnyBound(v, targets, shadowed)
+        || formMentionsAnyBound(b, targets, Cons(vd.vname, shadowed)),
+    ExIf(c, t, e) ->
+        formMentionsAnyBound(c, targets, shadowed)
+        || formMentionsAnyBound(t, targets, shadowed)
+        || formMentionsAnyBound(e, targets, shadowed),
+    ExMatch(s, arms) ->
+        if (formMentionsAnyBound(s, targets, shadowed)) true
+        else {
+            let hit = cellNew(false);
+            let cur = cellNew(arms);
+            while (!cellGet(hit) && match cellGet(cur) { Nil -> false, _ -> true }) {
+                match cellGet(cur) {
+                    Cons(a, r) -> {
+                        let sh2 = collectPatVarsList(a.pat, shadowed);
+                        let gHit = match a.guard {
+                            Some(g) -> formMentionsAnyBound(g, targets, sh2),
+                            None -> false,
+                        };
+                        if (gHit || formMentionsAnyBound(a.body, targets, sh2)) cellSet(hit, true) else ();
+                        cellSet(cur, r)
+                    },
+                    Nil -> (),
+                }
+            };
+            cellGet(hit)
+        },
+    _ -> false,
+}
+
+def formListMentionsAnyBound(es: List Form, targets: List String, shadowed: List String): Bool = match es {
+    Nil -> false,
+    Cons(h, t) -> if (formMentionsAnyBound(h, targets, shadowed)) true else formListMentionsAnyBound(t, targets, shadowed),
+}
+
+pub def kAdtHeadAndArgs(ty: Type): (Option String, List Type) = match ty {
+    TyCon(n) -> (Some(n), Nil),
+    TyComp(b, a) -> {
+        let (h, args) = kAdtHeadAndArgs(b);
+        (h, listAppend(args, [a]))
+    },
+    _ -> (None, Nil),
+}
+
+def kTypeListHasMutContainer(ctx: KCtx, tys: List Type, visited: List String): Bool = match tys {
+    Nil -> false,
+    Cons(t, r) -> if (kTypeHasMutContainer(ctx, t, visited)) true else kTypeListHasMutContainer(ctx, r, visited),
+}
+
+pub def kTypeHasMutContainer(ctx: KCtx, ty: Type, visited: List String): Bool = match ty {
+    TyComp(TyCon("Cell"), _) -> true,
+    TyComp(TyCon("MutArray"), _) -> true,
+    TyTuple(ts) -> kTypeListHasMutContainer(ctx, ts, visited),
+    _ -> {
+        let (hOpt, targs) = kAdtHeadAndArgs(ty);
+        if (kTypeListHasMutContainer(ctx, targs, visited)) true
+        else match hOpt {
+            Some(adtNm) ->
+                if (listContainsStr(visited, adtNm)) false
+                else match strMapGet(ctx.kAdtReg, adtNm) {
+                    Some(ainfo) -> {
+                        let nextVis = Cons(adtNm, visited);
+                        let hit = cellNew(false);
+                        let cv = cellNew(ainfo.variants);
+                        while (!cellGet(hit) && match cellGet(cv) { Nil -> false, _ -> true }) {
+                            match cellGet(cv) {
+                                Cons(vi, rv) -> {
+                                    if (kTypeListHasMutContainer(ctx, vi.fieldTypes, nextVis)) cellSet(hit, true) else ();
+                                    cellSet(cv, rv)
+                                },
+                                Nil -> (),
+                            }
+                        };
+                        cellGet(hit)
+                    },
+                    None -> false,
+                },
+            None -> false,
+        }
+    },
+}
+
+def kTypeListCloneablePreState(ctx: KCtx, tys: List Type, depth: Int): Bool = match tys {
+    Nil -> true,
+    Cons(t, r) -> if (kTypeIsCloneablePreState(ctx, t, depth)) kTypeListCloneablePreState(ctx, r, depth) else false,
+}
+
+pub def kTypeIsCloneablePreState(ctx: KCtx, ty: Type, depth: Int): Bool =
+    if (!kTypeHasMutContainer(ctx, ty, Nil)) true
+    else if (depth > 6) false
+    else match ty {
+        TyComp(TyCon("Cell"), et) -> kTypeIsCloneablePreState(ctx, et, depth + 1),
+        TyComp(TyCon("MutArray"), et) -> kTypeIsCloneablePreState(ctx, et, depth + 1),
+        TyComp(TyCon("ImmArray"), et) -> kTypeIsCloneablePreState(ctx, et, depth + 1),
+        TyTuple(ts) -> kTypeListCloneablePreState(ctx, ts, depth + 1),
+        _ -> match kAdtHeadAndArgs(ty) {
+            (Some(adtNm), targs) -> match strMapGet(ctx.kAdtReg, adtNm) {
+                Some(ainfo) -> {
+                    let sub = buildPairMap(ainfo.typeParams, targs);
+                    let ok = cellNew(true);
+                    let cv = cellNew(ainfo.variants);
+                    while (cellGet(ok) && match cellGet(cv) { Nil -> false, _ -> true }) {
+                        match cellGet(cv) {
+                            Cons(vi, rv) -> {
+                                let cf = cellNew(vi.fieldTypes);
+                                while (cellGet(ok) && match cellGet(cf) { Nil -> false, _ -> true }) {
+                                    match cellGet(cf) {
+                                        Cons(ft, rf) -> {
+                                            let instFt = applyExplicitSubst(ft, sub);
+                                            if (!kTypeIsCloneablePreState(ctx, instFt, depth + 1)) cellSet(ok, false) else ();
+                                            cellSet(cf, rf)
+                                        },
+                                        Nil -> (),
+                                    }
+                                };
+                                cellSet(cv, rv)
+                            },
+                            Nil -> (),
+                        }
+                    };
+                    cellGet(ok)
+                },
+                None -> false,
+            },
+            _ -> false,
+        },
+    }
+
+def mkCloneImmArrayTerm(ctx: KCtx, sp: Span, immScm: Scheme, immTerm: TaggedTerm, depth: Int): TaggedTerm = {
+    let immTy = schemeBody(immScm);
+    let elemTy = match immTy {
+        TyComp(_, et) -> et,
+        _ -> TyCon("Int"),
+    };
+    let mutTy = TyComp(TyCon("MutArray"), elemTy);
+    let mutScm = ScmMono(mutTy);
+    let intScm = ScmMono(TyCon("Int"));
+    let boolScm = ScmMono(TyCon("Bool"));
+    let voidScm = ScmMono(TyVoid);
+    let cellIntScm = ScmMono(TyComp(TyCon("Cell"), TyCon("Int")));
+
+    let srcName = "__gs_old_isrc_" + intToStr(kUnique(ctx));
+    let lenName = "__gs_old_ilen_" + intToStr(kUnique(ctx));
+    let cpName = "__gs_old_icp_" + intToStr(kUnique(ctx));
+    let idxName = "__gs_old_iidx_" + intToStr(kUnique(ctx));
+
+    let srcVar = MkTerm { tspan: sp, tscm: immScm, tnode: TmVar(srcName) };
+    let lenVar = MkTerm { tspan: sp, tscm: intScm, tnode: TmVar(lenName) };
+    let cpVar = MkTerm { tspan: sp, tscm: mutScm, tnode: TmVar(cpName) };
+    let idxVar = MkTerm { tspan: sp, tscm: cellIntScm, tnode: TmVar(idxName) };
+
+    let zeroLit = MkTerm { tspan: sp, tscm: intScm, tnode: TmLit(LitInt(0)) };
+    let oneLit = MkTerm { tspan: sp, tscm: intScm, tnode: TmLit(LitInt(1)) };
+
+    let immLenCall = MkTerm {
+        tspan: sp, tscm: intScm,
+        tnode: TmApplyDir(MkVarDecl { vname: "immArrayLen", vscm: ScmMono(TyArr(TyVoid, [immTy], TyCon("Int"))) }, [srcVar]),
+    };
+    let freezeTerm = (mTerm: TaggedTerm) -> MkTerm {
+        tspan: sp, tscm: immScm,
+        tnode: TmApplyDir(MkVarDecl { vname: "arrayFreeze", vscm: ScmMono(TyArr(TyVoid, [mutTy], immTy)) }, [mTerm]),
+    };
+    let emptyMut = MkTerm {
+        tspan: sp, tscm: mutScm,
+        tnode: TmApplyDir(MkVarDecl { vname: "arrayNewZeroed", vscm: ScmMono(TyArr(TyVoid, [TyCon("Int")], mutTy)) }, [zeroLit]),
+    };
+    let emptyCall = freezeTerm(emptyMut);
+    let elem0Raw = MkTerm {
+        tspan: sp, tscm: ScmMono(elemTy),
+        tnode: TmApplyDir(MkVarDecl { vname: "immArrayGet", vscm: ScmMono(TyArr(TyVoid, [immTy, TyCon("Int")], elemTy)) }, [srcVar, zeroLit]),
+    };
+    let elem0Call = mkDeepClonePreStateTerm(ctx, sp, ScmMono(elemTy), elem0Raw, depth + 1);
+    let allocCall = MkTerm {
+        tspan: sp, tscm: mutScm,
+        tnode: TmApplyDir(MkVarDecl { vname: "arrayNew", vscm: ScmMono(TyArr(TyVoid, [TyCon("Int"), elemTy], mutTy)) }, [lenVar, elem0Call]),
+    };
+    let idxInit = MkTerm {
+        tspan: sp, tscm: cellIntScm,
+        tnode: TmApplyDir(MkVarDecl { vname: "cellNew", vscm: ScmMono(TyArr(TyVoid, [TyCon("Int")], TyComp(TyCon("Cell"), TyCon("Int")))) }, [oneLit]),
+    };
+    let idxGet = () -> MkTerm {
+        tspan: sp, tscm: intScm,
+        tnode: TmApplyDir(MkVarDecl { vname: "cellGet", vscm: ScmMono(TyArr(TyVoid, [TyComp(TyCon("Cell"), TyCon("Int"))], TyCon("Int"))) }, [idxVar]),
+    };
+    let elemIRaw = MkTerm {
+        tspan: sp, tscm: ScmMono(elemTy),
+        tnode: TmApplyDir(MkVarDecl { vname: "immArrayGet", vscm: ScmMono(TyArr(TyVoid, [immTy, TyCon("Int")], elemTy)) }, [srcVar, idxGet()]),
+    };
+    let elemICall = mkDeepClonePreStateTerm(ctx, sp, ScmMono(elemTy), elemIRaw, depth + 1);
+    let setICall = MkTerm {
+        tspan: sp, tscm: voidScm,
+        tnode: TmApplyDir(MkVarDecl { vname: "arraySet", vscm: ScmMono(TyArr(TyVoid, [mutTy, TyCon("Int"), elemTy], TyVoid)) }, [cpVar, idxGet(), elemICall]),
+    };
+    let incExpr = MkTerm { tspan: sp, tscm: intScm, tnode: TmBin(OpAdd, idxGet(), oneLit) };
+    let idxIncCall = MkTerm {
+        tspan: sp, tscm: voidScm,
+        tnode: TmApplyDir(MkVarDecl { vname: "cellSet", vscm: ScmMono(TyArr(TyVoid, [TyComp(TyCon("Cell"), TyCon("Int")), TyCon("Int")], TyVoid)) }, [idxVar, incExpr]),
+    };
+    let loopCond = MkTerm { tspan: sp, tscm: boolScm, tnode: TmBin(OpLt, idxGet(), lenVar) };
+    let loopTerm = MkTerm {
+        tspan: sp, tscm: voidScm,
+        tnode: TmWhile(loopCond, MkTerm { tspan: sp, tscm: voidScm, tnode: TmBlock([setICall, idxIncCall]) }),
+    };
+    let nonEmptyBranch = MkTerm {
+        tspan: sp, tscm: immScm,
+        tnode: TmLet(
+            MkVarDecl { vname: cpName, vscm: mutScm },
+            allocCall,
+            MkTerm {
+                tspan: sp, tscm: immScm,
+                tnode: TmLet(
+                    MkVarDecl { vname: idxName, vscm: cellIntScm },
+                    idxInit,
+                    MkTerm { tspan: sp, tscm: immScm, tnode: TmBlock([loopTerm, freezeTerm(cpVar)]) }
+                ),
+            }
+        ),
+    };
+    let condZero = MkTerm { tspan: sp, tscm: boolScm, tnode: TmBin(OpLe, lenVar, zeroLit) };
+    let branchTerm = MkTerm { tspan: sp, tscm: immScm, tnode: TmIf(condZero, emptyCall, nonEmptyBranch) };
+    MkTerm {
+        tspan: sp, tscm: immScm,
+        tnode: TmLet(
+            MkVarDecl { vname: srcName, vscm: immScm },
+            immTerm,
+            MkTerm {
+                tspan: sp, tscm: immScm,
+                tnode: TmLet(MkVarDecl { vname: lenName, vscm: intScm }, immLenCall, branchTerm),
+            }
+        ),
+    }
+}
+
+def mkCloneMutArrayTerm(ctx: KCtx, sp: Span, arrScm: Scheme, arrTerm: TaggedTerm, depth: Int): TaggedTerm = {
+    let arrTy = schemeBody(arrScm);
+    let elemTy = match arrTy {
+        TyComp(_, et) -> et,
+        _ -> TyCon("Int"),
+    };
+    let intScm = ScmMono(TyCon("Int"));
+    let boolScm = ScmMono(TyCon("Bool"));
+    let voidScm = ScmMono(TyVoid);
+    let cellIntScm = ScmMono(TyComp(TyCon("Cell"), TyCon("Int")));
+
+    let srcName = "__gs_old_src_" + intToStr(kUnique(ctx));
+    let lenName = "__gs_old_len_" + intToStr(kUnique(ctx));
+    let cpName = "__gs_old_cp_" + intToStr(kUnique(ctx));
+    let idxName = "__gs_old_idx_" + intToStr(kUnique(ctx));
+
+    let srcVar = MkTerm { tspan: sp, tscm: arrScm, tnode: TmVar(srcName) };
+    let lenVar = MkTerm { tspan: sp, tscm: intScm, tnode: TmVar(lenName) };
+    let cpVar = MkTerm { tspan: sp, tscm: arrScm, tnode: TmVar(cpName) };
+    let idxVar = MkTerm { tspan: sp, tscm: cellIntScm, tnode: TmVar(idxName) };
+
+    let zeroLit = MkTerm { tspan: sp, tscm: intScm, tnode: TmLit(LitInt(0)) };
+    let oneLit = MkTerm { tspan: sp, tscm: intScm, tnode: TmLit(LitInt(1)) };
+
+    let arrLenCall = MkTerm {
+        tspan: sp, tscm: intScm,
+        tnode: TmApplyDir(MkVarDecl { vname: "arrayLen", vscm: ScmMono(TyArr(TyVoid, [arrTy], TyCon("Int"))) }, [srcVar]),
+    };
+    let emptyCall = MkTerm {
+        tspan: sp, tscm: arrScm,
+        tnode: TmApplyDir(MkVarDecl { vname: "arrayNewZeroed", vscm: ScmMono(TyArr(TyVoid, [TyCon("Int")], arrTy)) }, [zeroLit]),
+    };
+    let elem0Raw = MkTerm {
+        tspan: sp, tscm: ScmMono(elemTy),
+        tnode: TmApplyDir(MkVarDecl { vname: "arrayGet", vscm: ScmMono(TyArr(TyVoid, [arrTy, TyCon("Int")], elemTy)) }, [srcVar, zeroLit]),
+    };
+    let elem0Call = mkDeepClonePreStateTerm(ctx, sp, ScmMono(elemTy), elem0Raw, depth + 1);
+    let allocCall = MkTerm {
+        tspan: sp, tscm: arrScm,
+        tnode: TmApplyDir(MkVarDecl { vname: "arrayNew", vscm: ScmMono(TyArr(TyVoid, [TyCon("Int"), elemTy], arrTy)) }, [lenVar, elem0Call]),
+    };
+    let idxInit = MkTerm {
+        tspan: sp, tscm: cellIntScm,
+        tnode: TmApplyDir(MkVarDecl { vname: "cellNew", vscm: ScmMono(TyArr(TyVoid, [TyCon("Int")], TyComp(TyCon("Cell"), TyCon("Int")))) }, [oneLit]),
+    };
+    let idxGet = () -> MkTerm {
+        tspan: sp, tscm: intScm,
+        tnode: TmApplyDir(MkVarDecl { vname: "cellGet", vscm: ScmMono(TyArr(TyVoid, [TyComp(TyCon("Cell"), TyCon("Int"))], TyCon("Int"))) }, [idxVar]),
+    };
+    let elemIRaw = MkTerm {
+        tspan: sp, tscm: ScmMono(elemTy),
+        tnode: TmApplyDir(MkVarDecl { vname: "arrayGet", vscm: ScmMono(TyArr(TyVoid, [arrTy, TyCon("Int")], elemTy)) }, [srcVar, idxGet()]),
+    };
+    let elemICall = mkDeepClonePreStateTerm(ctx, sp, ScmMono(elemTy), elemIRaw, depth + 1);
+    let setICall = MkTerm {
+        tspan: sp, tscm: voidScm,
+        tnode: TmApplyDir(MkVarDecl { vname: "arraySet", vscm: ScmMono(TyArr(TyVoid, [arrTy, TyCon("Int"), elemTy], TyVoid)) }, [cpVar, idxGet(), elemICall]),
+    };
+    let incExpr = MkTerm { tspan: sp, tscm: intScm, tnode: TmBin(OpAdd, idxGet(), oneLit) };
+    let idxIncCall = MkTerm {
+        tspan: sp, tscm: voidScm,
+        tnode: TmApplyDir(MkVarDecl { vname: "cellSet", vscm: ScmMono(TyArr(TyVoid, [TyComp(TyCon("Cell"), TyCon("Int")), TyCon("Int")], TyVoid)) }, [idxVar, incExpr]),
+    };
+    let loopCond = MkTerm { tspan: sp, tscm: boolScm, tnode: TmBin(OpLt, idxGet(), lenVar) };
+    let loopTerm = MkTerm {
+        tspan: sp, tscm: voidScm,
+        tnode: TmWhile(loopCond, MkTerm { tspan: sp, tscm: voidScm, tnode: TmBlock([setICall, idxIncCall]) }),
+    };
+    let nonEmptyBranch = MkTerm {
+        tspan: sp, tscm: arrScm,
+        tnode: TmLet(
+            MkVarDecl { vname: cpName, vscm: arrScm },
+            allocCall,
+            MkTerm {
+                tspan: sp, tscm: arrScm,
+                tnode: TmLet(
+                    MkVarDecl { vname: idxName, vscm: cellIntScm },
+                    idxInit,
+                    MkTerm { tspan: sp, tscm: arrScm, tnode: TmBlock([loopTerm, cpVar]) }
+                ),
+            }
+        ),
+    };
+    let condZero = MkTerm { tspan: sp, tscm: boolScm, tnode: TmBin(OpLe, lenVar, zeroLit) };
+    let branchTerm = MkTerm { tspan: sp, tscm: arrScm, tnode: TmIf(condZero, emptyCall, nonEmptyBranch) };
+    MkTerm {
+        tspan: sp, tscm: arrScm,
+        tnode: TmLet(
+            MkVarDecl { vname: srcName, vscm: arrScm },
+            arrTerm,
+            MkTerm {
+                tspan: sp, tscm: arrScm,
+                tnode: TmLet(MkVarDecl { vname: lenName, vscm: intScm }, arrLenCall, branchTerm),
+            }
+        ),
+    }
+}
+
+pub def mkDeepClonePreStateTerm(ctx: KCtx, sp: Span, scm: Scheme, srcTerm: TaggedTerm, depth: Int): TaggedTerm = {
+    let ty = schemeBody(scm);
+    if (!kTypeHasMutContainer(ctx, ty, Nil) || depth > 6) srcTerm
+    else match ty {
+        TyComp(TyCon("Cell"), et) -> {
+            let getCall = MkTerm {
+                tspan: sp, tscm: ScmMono(et),
+                tnode: TmApplyDir(MkVarDecl { vname: "cellGet", vscm: ScmMono(TyArr(TyVoid, [ty], et)) }, [srcTerm]),
+            };
+            let clonedInner = mkDeepClonePreStateTerm(ctx, sp, ScmMono(et), getCall, depth + 1);
+            MkTerm {
+                tspan: sp, tscm: scm,
+                tnode: TmApplyDir(MkVarDecl { vname: "cellNew", vscm: ScmMono(TyArr(TyVoid, [et], ty)) }, [clonedInner]),
+            }
+        },
+        TyComp(TyCon("MutArray"), _) -> mkCloneMutArrayTerm(ctx, sp, scm, srcTerm, depth),
+        TyComp(TyCon("ImmArray"), _) -> mkCloneImmArrayTerm(ctx, sp, scm, srcTerm, depth),
+        TyTuple(ts) -> {
+            let patsRev: Cell (List Pattern) = cellNew(Nil);
+            let elemsRev: Cell (List TaggedTerm) = cellNew(Nil);
+            let ct = cellNew(ts);
+            while (match cellGet(ct) { Nil -> false, _ -> true }) {
+                match cellGet(ct) {
+                    Cons(et, rt) -> {
+                        let pn = "__gs_old_tp_" + intToStr(kUnique(ctx));
+                        cellSet(patsRev, Cons(PatVar(pn, sp), cellGet(patsRev)));
+                        let pv = MkTerm { tspan: sp, tscm: ScmMono(et), tnode: TmVar(pn) };
+                        cellSet(elemsRev, Cons(mkDeepClonePreStateTerm(ctx, sp, ScmMono(et), pv, depth + 1), cellGet(elemsRev)));
+                        cellSet(ct, rt)
+                    },
+                    Nil -> (),
+                }
+            };
+            let arm = MkCoreArm {
+                caPat: PatTuple(listRev(cellGet(patsRev))),
+                caGuard: None,
+                caBody: MkTerm { tspan: sp, tscm: scm, tnode: TmTuple(listRev(cellGet(elemsRev))) },
+            };
+            MkTerm { tspan: sp, tscm: scm, tnode: TmMatch(srcTerm, [arm]) }
+        },
+        _ -> match kAdtHeadAndArgs(ty) {
+            (Some(adtNm), targs) -> match strMapGet(ctx.kAdtReg, adtNm) {
+                Some(ainfo) -> {
+                    let sub = buildPairMap(ainfo.typeParams, targs);
+                    let armsRev: Cell (List CoreArm) = cellNew(Nil);
+                    let cv = cellNew(ainfo.variants);
+                    while (match cellGet(cv) { Nil -> false, _ -> true }) {
+                        match cellGet(cv) {
+                            Cons(vi, rv) -> {
+                                let patsRev: Cell (List Pattern) = cellNew(Nil);
+                                let ftermsRev: Cell (List TaggedTerm) = cellNew(Nil);
+                                let ftysRev: Cell (List Type) = cellNew(Nil);
+                                let cf = cellNew(vi.fieldTypes);
+                                while (match cellGet(cf) { Nil -> false, _ -> true }) {
+                                    match cellGet(cf) {
+                                        Cons(ft, rf) -> {
+                                            let instFt = applyExplicitSubst(ft, sub);
+                                            let pn = "__gs_old_fd_" + intToStr(kUnique(ctx));
+                                            cellSet(patsRev, Cons(PatVar(pn, sp), cellGet(patsRev)));
+                                            let pv = MkTerm { tspan: sp, tscm: ScmMono(instFt), tnode: TmVar(pn) };
+                                            cellSet(ftermsRev, Cons(mkDeepClonePreStateTerm(ctx, sp, ScmMono(instFt), pv, depth + 1), cellGet(ftermsRev)));
+                                            cellSet(ftysRev, Cons(instFt, cellGet(ftysRev)));
+                                            cellSet(cf, rf)
+                                        },
+                                        Nil -> (),
+                                    }
+                                };
+                                let armBody = MkTerm {
+                                    tspan: sp, tscm: scm,
+                                    tnode: TmMakeData(adtNm, vi.tag, listRev(cellGet(ftermsRev)), listRev(cellGet(ftysRev)), targs),
+                                };
+                                cellSet(armsRev, Cons(MkCoreArm {
+                                    caPat: PatCtor(vi.vname, listRev(cellGet(patsRev))),
+                                    caGuard: None,
+                                    caBody: armBody,
+                                }, cellGet(armsRev)));
+                                cellSet(cv, rv)
+                            },
+                            Nil -> (),
+                        }
+                    };
+                    MkTerm { tspan: sp, tscm: scm, tnode: TmMatch(srcTerm, listRev(cellGet(armsRev))) }
+                },
+                None -> srcTerm,
+            },
+            _ -> srcTerm,
+        },
+    }
+}
+
+pub def transformForm(ctx: KCtx, form: Form): TaggedTerm = {
+    let tform = form.ty;
+    match form.node {
+        ExLit(l) -> MkTerm { tspan: form.pos, tscm: tform, tnode: TmLit(l) },
+        ExTuple(es) -> MkTerm { tspan: form.pos, tscm: tform, tnode: TmTuple(transformFormList(ctx, es)) },
+        ExBlock(es) -> MkTerm { tspan: form.pos, tscm: tform, tnode: TmBlock(transformFormList(ctx, es)) },
+        ExUn(op, e) -> MkTerm { tspan: form.pos, tscm: tform, tnode: TmUn(op, transformForm(ctx, e)) },
+        ExBin(op, l, r) -> MkTerm { tspan: form.pos, tscm: tform, tnode: TmBin(op, transformForm(ctx, l), transformForm(ctx, r)) },
+        ExIf(c, t, e) -> MkTerm { tspan: form.pos, tscm: tform, tnode: TmIf(transformForm(ctx, c), transformForm(ctx, t), transformForm(ctx, e)) },
+        ExWhile(c, b) -> {
+            let tc = transformForm(ctx, c);
+            match b.node {
+                ExLoopContract(invs, decs, innerBody) ->
+                    match ctx.kContractMode {
+                        ContractErase ->
+                            MkTerm { tspan: form.pos, tscm: tform, tnode: TmWhile(tc, transformForm(ctx, innerBody)) },
+                        ContractCheck -> {
+                            let invChecksRev: Cell (List TaggedTerm) = cellNew(Nil);
+                            let ci = cellNew(invs);
+                            while (match cellGet(ci) { Nil -> false, _ -> true }) {
+                                match cellGet(ci) {
+                                    Cons((isp, ie), r) -> {
+                                        cellSet(invChecksRev, Cons(mkContractCheckTerm(isp, "invariant", transformForm(ctx, ie)), cellGet(invChecksRev)));
+                                        cellSet(ci, r)
+                                    },
+                                    Nil -> (),
+                                }
+                            };
+                            let invChecks = listRev(cellGet(invChecksRev));
+                            let tb = transformForm(ctx, innerBody);
+                            // Wrap loop body with decreases nonneg + strict decrease checks + invariant checks
+                            let bodyWithDec = match decs {
+                                Nil -> MkTerm { tspan: b.pos, tscm: b.ty, tnode: TmBlock(listAppend([tb], invChecks)) },
+                                Cons((dsp, de), _) -> {
+                                    let dName = "__gs_dec_" + intToStr(kUnique(ctx));
+                                    let dVd = MkVarDecl { vname: dName, vscm: ScmMono(TyCon("Int")) };
+                                    let dVar = MkTerm { tspan: dsp, tscm: ScmMono(TyCon("Int")), tnode: TmVar(dName) };
+                                    let dBefore = transformForm(ctx, de);
+                                    let dAfter = transformForm(ctx, de);
+                                    let nonNegChk = mkDecreasesCheckTerm(dsp, dVar);
+                                    let decCond = MkTerm { tspan: dsp, tscm: ScmMono(TyCon("Bool")), tnode: TmBin(OpLt, dAfter, dVar) };
+                                    let stepChk = mkContractCheckTerm(dsp, "decreases", decCond);
+                                    let innerSeq = MkTerm {
+                                        tspan: b.pos, tscm: b.ty,
+                                        tnode: TmBlock(listAppend([nonNegChk, tb, stepChk], invChecks)),
+                                    };
+                                    MkTerm { tspan: b.pos, tscm: b.ty, tnode: TmLet(dVd, dBefore, innerSeq) }
+                                },
+                            };
+                            let wTerm = MkTerm { tspan: form.pos, tscm: tform, tnode: TmWhile(tc, bodyWithDec) };
+                            match invChecks {
+                                Nil -> wTerm,
+                                _ -> MkTerm { tspan: form.pos, tscm: tform, tnode: TmBlock(listAppend(invChecks, [wTerm])) },
+                            }
+                        },
+                        ContractKeep -> {
+                            // `keep` mode for `geisha verify`: canonical order [invs..., decs..., innerBody]
+                            let stmtsRev: Cell (List TaggedTerm) = cellNew(Nil);
+                            let ci = cellNew(invs);
+                            while (match cellGet(ci) { Nil -> false, _ -> true }) {
+                                match cellGet(ci) {
+                                    Cons((isp, ie), r) -> {
+                                        let ivd = MkVarDecl { vname: "__gs_invariant", vscm: ScmMono(TyArr(TyVoid, [TyCon("Bool")], TyVoid)) };
+                                        cellSet(stmtsRev, Cons(MkTerm { tspan: isp, tscm: ScmMono(TyVoid), tnode: TmApplyDir(ivd, [transformForm(ctx, ie)]) }, cellGet(stmtsRev)));
+                                        cellSet(ci, r)
+                                    },
+                                    Nil -> (),
+                                }
+                            };
+                            let cd = cellNew(decs);
+                            while (match cellGet(cd) { Nil -> false, _ -> true }) {
+                                match cellGet(cd) {
+                                    Cons((dsp, de), r) -> {
+                                        let dvd = MkVarDecl { vname: "__gs_decreases", vscm: ScmMono(TyArr(TyVoid, [TyCon("Int")], TyVoid)) };
+                                        cellSet(stmtsRev, Cons(MkTerm { tspan: dsp, tscm: ScmMono(TyVoid), tnode: TmApplyDir(dvd, [transformForm(ctx, de)]) }, cellGet(stmtsRev)));
+                                        cellSet(cd, r)
+                                    },
+                                    Nil -> (),
+                                }
+                            };
+                            let tb = transformForm(ctx, innerBody);
+                            let loopBody = MkTerm { tspan: b.pos, tscm: b.ty, tnode: TmBlock(listAppend(listRev(cellGet(stmtsRev)), [tb])) };
+                            MkTerm { tspan: form.pos, tscm: tform, tnode: TmWhile(tc, loopBody) }
+                        },
+                    },
+                _ -> MkTerm { tspan: form.pos, tscm: tform, tnode: TmWhile(tc, transformForm(ctx, b)) },
+            }
+        },
+        ExContract(fc, innerBody) ->
+            match ctx.kContractMode {
+                ContractErase -> transformForm(ctx, innerBody),
+                _ -> {
+                // Both `check` and `keep` emit canonical markers (`__gs_requires`, `__gs_decreases`,
+                // `let __gs_res = tBody in { __gs_ensures...; __gs_res }`) so `runMonomorphizationWorklist`
+                // specializes all polymorphic types & calls FIRST; `lowerContractsInProgramFns` then lowers `check`!
+                let prefixRev: Cell (List TaggedTerm) = cellNew(Nil);
+                let cr = cellNew(fc.fcRequires);
+                while (match cellGet(cr) { Nil -> false, _ -> true }) {
+                    match cellGet(cr) {
+                        Cons((rsp, re), r) -> {
+                            let rvd = MkVarDecl { vname: "__gs_requires", vscm: ScmMono(TyArr(TyVoid, [TyCon("Bool")], TyVoid)) };
+                            cellSet(prefixRev, Cons(MkTerm { tspan: rsp, tscm: ScmMono(TyVoid), tnode: TmApplyDir(rvd, [transformForm(ctx, re)]) }, cellGet(prefixRev)));
+                            cellSet(cr, r)
+                        },
+                        Nil -> (),
+                    }
+                };
+                let cd = cellNew(fc.fcDecreases);
+                while (match cellGet(cd) { Nil -> false, _ -> true }) {
+                    match cellGet(cd) {
+                        Cons((dsp, de), r) -> {
+                            let dvd = MkVarDecl { vname: "__gs_decreases", vscm: ScmMono(TyArr(TyVoid, [TyCon("Int")], TyVoid)) };
+                            cellSet(prefixRev, Cons(MkTerm { tspan: dsp, tscm: ScmMono(TyVoid), tnode: TmApplyDir(dvd, [transformForm(ctx, de)]) }, cellGet(prefixRev)));
+                            cellSet(cd, r)
+                        },
+                        Nil -> (),
+                    }
+                };
+                let tBody = transformForm(ctx, innerBody);
+                let bodyWithEns = match fc.fcEnsures {
+                    Nil -> tBody,
+                    ensList -> {
+                        let resVd = MkVarDecl { vname: "__gs_res", vscm: tBody.tscm };
+                        let resVar = MkTerm { tspan: innerBody.pos, tscm: tBody.tscm, tnode: TmVar("__gs_res") };
+                        let ensStmtsRev: Cell (List TaggedTerm) = cellNew(Nil);
+                        let ce = cellNew(ensList);
+                        while (match cellGet(ce) { Nil -> false, _ -> true }) {
+                            match cellGet(ce) {
+                                Cons(ec, r) -> {
+                                    let evd = MkVarDecl { vname: "__gs_ensures", vscm: ScmMono(TyArr(TyVoid, [TyCon("Bool")], TyVoid)) };
+                                    let savedEnv = cellGet(ctx.kLocalEnv);
+                                    let st = match ec.ecBind {
+                                        Some(bn) -> {
+                                            cellSet(ctx.kLocalEnv, Cons((bn, tBody.tscm), savedEnv));
+                                            let te = transformForm(ctx, ec.ecExpr);
+                                            cellSet(ctx.kLocalEnv, savedEnv);
+                                            let callE = MkTerm { tspan: ec.ecSpan, tscm: ScmMono(TyVoid), tnode: TmApplyDir(evd, [te]) };
+                                            let bvd = MkVarDecl { vname: bn, vscm: tBody.tscm };
+                                            MkTerm { tspan: ec.ecSpan, tscm: ScmMono(TyVoid), tnode: TmLet(bvd, resVar, callE) }
+                                        },
+                                        None -> MkTerm { tspan: ec.ecSpan, tscm: ScmMono(TyVoid), tnode: TmApplyDir(evd, [transformForm(ctx, ec.ecExpr)]) },
+                                    };
+                                    cellSet(ensStmtsRev, Cons(st, cellGet(ensStmtsRev)));
+                                    cellSet(ce, r)
+                                },
+                                Nil -> (),
+                            }
+                        };
+                        let after = MkTerm {
+                            tspan: innerBody.pos, tscm: tBody.tscm,
+                            tnode: TmBlock(listAppend(listRev(cellGet(ensStmtsRev)), [resVar])),
+                        };
+                        MkTerm { tspan: innerBody.pos, tscm: tBody.tscm, tnode: TmLet(resVd, tBody, after) }
+                    },
+                };
+                match ctx.kContractMode {
+                    ContractCheck -> match cellGet(prefixRev) {
+                        Nil -> bodyWithEns,
+                        pr -> MkTerm { tspan: form.pos, tscm: tform, tnode: TmBlock(listAppend(listRev(pr), [bodyWithEns])) },
+                    },
+                    _ -> MkTerm { tspan: form.pos, tscm: tform, tnode: TmBlock(listAppend(listRev(cellGet(prefixRev)), [bodyWithEns])) },
+                }
+            },
+        },
+        ExLoopContract(_, _, innerBody) -> transformForm(ctx, innerBody),
+        ExTry(e) -> transformForm(ctx, e),
+
+        ExStructInit(cname, namedFields) -> match strMapGet(ctx.kCtorMap, cname) {
+            None -> MkTerm { tspan: form.pos, tscm: tform, tnode: TmLit(LitInt(0)) },
+            Some((adtName, vinfo)) -> {
+                let declNames = match vinfo.fieldNames {
+                    Some(ns) -> ns,
+                    None -> Nil,
+                };
+                let termsRev = cellNew(Nil);
+                let ftysRev = cellNew(Nil);
+                let cur = cellNew(declNames);
+                while (match cellGet(cur) { Nil -> false, _ -> true }) {
+                    match cellGet(cur) {
+                        Cons(dn, r) -> {
+                            match lookupNamedForm(namedFields, dn) {
+                                Some(ff) -> {
+                                    let tt = transformForm(ctx, ff);
+                                    cellSet(ftysRev, Cons(schemeBody(tt.tscm), cellGet(ftysRev)));
+                                    cellSet(termsRev, Cons(tt, cellGet(termsRev)))
+                                },
+                                None -> (),
+                            };
+                            cellSet(cur, r)
+                        },
+                        Nil -> (),
+                    }
+                };
+                let targs = extractTypeArgs(schemeBody(tform));
+                MkTerm {
+                    tspan: form.pos,
+                    tscm: tform,
+                    tnode: TmMakeData(adtName, vinfo.tag, listRev(cellGet(termsRev)), listRev(cellGet(ftysRev)), targs),
+                }
+            },
+        },
+
+        ExList(elems) -> {
+            let listTy = schemeBody(tform);
+            let targs = extractTypeArgs(listTy);
+            let elemTy = match targs {
+                Cons(et, _) -> et,
+                Nil -> TyVoid,
+            };
+            let nilTag = match strMapGet(ctx.kCtorMap, "Nil") {
+                Some((_, vi)) -> vi.tag,
+                None -> 0,
+            };
+            let consTag = match strMapGet(ctx.kCtorMap, "Cons") {
+                Some((_, vi)) -> vi.tag,
+                None -> 1,
+            };
+            let transElems = transformFormList(ctx, elems);
+            let revElems = listRev(transElems);
+            let acc = cellNew(MkTerm {
+                tspan: form.pos,
+                tscm: ScmMono(listTy),
+                tnode: TmMakeData("List", nilTag, Nil, Nil, targs),
+            });
+            let cur = cellNew(revElems);
+            while (match cellGet(cur) { Nil -> false, _ -> true }) {
+                match cellGet(cur) {
+                    Cons(ht, r) -> {
+                        cellSet(acc, MkTerm {
+                            tspan: form.pos,
+                            tscm: ScmMono(listTy),
+                            tnode: TmMakeData("List", consTag, [ht, cellGet(acc)], [elemTy, listTy], targs),
+                        });
+                        cellSet(cur, r)
+                    },
+                    Nil -> (),
+                }
+            };
+            cellGet(acc)
+        },
+
+        ExField(base, fieldName) -> {
+            let baseTy = schemeBody(base.ty);
+            let curr = cellNew(baseTy);
+            while (match cellGet(curr) { TyComp(_, _) -> true, _ -> false }) {
+                match cellGet(curr) {
+                    TyComp(b, _) -> cellSet(curr, b),
+                    _ -> (),
+                }
+            };
+            let adtName = match cellGet(curr) {
+                TyCon(n) -> n,
+                _ -> "",
+            };
+            match strMapGet(ctx.kAdtReg, adtName) {
+                Some(ainfo) -> match ainfo.variants {
+                    Cons(vinfo, _) -> {
+                        let declNames = match vinfo.fieldNames {
+                            Some(ns) -> ns,
+                            None -> Nil,
+                        };
+                        let idx = listIndexOfStr(declNames, fieldName, 0);
+                        let baseTerm = transformForm(ctx, base);
+                        let resId = kFresh(ctx);
+                        let pats = buildWildcardPatWithVar(listLen(declNames), idx, resId, 0);
+                        let arm = MkCoreArm {
+                            caPat: PatCtor(vinfo.vname, pats),
+                            caGuard: None,
+                            caBody: MkTerm { tspan: form.pos, tscm: tform, tnode: TmVar(resId) },
+                        };
+                        MkTerm { tspan: form.pos, tscm: tform, tnode: TmMatch(baseTerm, [arm]) }
+                    },
+                    Nil -> transformForm(ctx, base),
+                },
+                None -> transformForm(ctx, base),
+            }
+        },
+
+        ExVar(varName) -> if (varName == "$builtin.withForeignPtr") {
+            MkTerm { tspan: form.pos, tscm: tform, tnode: TmVar("withForeignPtr") }
+        } else {
+            // 1. ADT constructor?
+            match strMapGet(ctx.kCtorMap, varName) {
+                Some((adtName, vinfo)) ->
+                    match vinfo.fieldTypes {
+                        Nil -> {
+                            let targs = extractTypeArgs(schemeBody(tform));
+                            MkTerm { tspan: form.pos, tscm: tform, tnode: TmMakeData(adtName, vinfo.tag, Nil, Nil, targs) }
+                        },
+                        _ -> match schemeBody(tform) {
+                            TyArr(_, paramTys, retTy) -> {
+                                let clsId = makeClsName(ctx, "ctor");
+                                let paramsRev = cellNew(Nil);
+                                let fieldsRev = cellNew(Nil);
+                                let idx = cellNew(0);
+                                let cur = cellNew(paramTys);
+                                while (match cellGet(cur) { Nil -> false, _ -> true }) {
+                                    match cellGet(cur) {
+                                        Cons(pt, r) -> {
+                                            let i = cellGet(idx);
+                                            let pid = ".ctor_arg" + intToStr(i);
+                                            cellSet(paramsRev, Cons(MkVarDecl { vname: pid, vscm: ScmMono(pt) }, cellGet(paramsRev)));
+                                            cellSet(fieldsRev, Cons(MkTerm { tspan: form.pos, tscm: ScmMono(pt), tnode: TmVar(pid) }, cellGet(fieldsRev)));
+                                            cellSet(idx, i + 1);
+                                            cellSet(cur, r)
+                                        },
+                                        Nil -> (),
+                                    }
+                                };
+                                let targs = extractTypeArgs(retTy);
+                                let body = MkTerm {
+                                    tspan: form.pos,
+                                    tscm: ScmMono(retTy),
+                                    tnode: TmMakeData(adtName, vinfo.tag, listRev(cellGet(fieldsRev)), paramTys, targs),
+                                };
+                                let _ = defineFn(ctx, clsId, form.pos, tform, listRev(cellGet(paramsRev)), Nil, body);
+                                let tmp = kFresh(ctx);
+                                MkTerm {
+                                    tspan: form.pos,
+                                    tscm: tform,
+                                    tnode: TmMakeCls(
+                                        MkVarDecl { vname: tmp, vscm: tform },
+                                        MkClosureSpec { clsEntry: clsId, clsFvs: Nil },
+                                        MkTerm { tspan: form.pos, tscm: tform, tnode: TmVar(tmp) }
+                                    ),
+                                }
+                            },
+                            _ -> MkTerm { tspan: form.pos, tscm: tform, tnode: TmVar(varName) },
+                        },
+                    },
+                None -> {
+                    // 2. Lambda-lifted polymorphic local `let` function referenced as first-class value?
+                    match assocLookupPoly(cellGet(ctx.kPolyLifted), varName) {
+                        Some((liftedFnId, fvDecls, liftedScm)) -> match schemeBody(tform) {
+                            TyArr(_, paramTys, retTy) -> {
+                                let etaId = makeClsName(ctx, "poly_eta");
+                                let paramsRev = cellNew(Nil);
+                                let allArgsRev = cellNew(Nil);
+                                let fvIdsRev = cellNew(Nil);
+                                let cf = cellNew(fvDecls);
+                                while (match cellGet(cf) { Nil -> false, _ -> true }) {
+                                    match cellGet(cf) {
+                                        Cons(fvd, r) -> {
+                                            cellSet(allArgsRev, Cons(MkTerm { tspan: form.pos, tscm: fvd.vscm, tnode: TmVar(fvd.vname) }, cellGet(allArgsRev)));
+                                            cellSet(fvIdsRev, Cons(fvd.vname, cellGet(fvIdsRev)));
+                                            cellSet(cf, r)
+                                        },
+                                        Nil -> (),
+                                    }
+                                };
+                                let idx = cellNew(0);
+                                let cp = cellNew(paramTys);
+                                while (match cellGet(cp) { Nil -> false, _ -> true }) {
+                                    match cellGet(cp) {
+                                        Cons(pt, r) -> {
+                                            let i = cellGet(idx);
+                                            let pid = ".poly_eta_arg" + intToStr(i);
+                                            cellSet(paramsRev, Cons(MkVarDecl { vname: pid, vscm: ScmMono(pt) }, cellGet(paramsRev)));
+                                            cellSet(allArgsRev, Cons(MkTerm { tspan: form.pos, tscm: ScmMono(pt), tnode: TmVar(pid) }, cellGet(allArgsRev)));
+                                            cellSet(idx, i + 1);
+                                            cellSet(cp, r)
+                                        },
+                                        Nil -> (),
+                                    }
+                                };
+                                let callBody = MkTerm {
+                                    tspan: form.pos,
+                                    tscm: ScmMono(retTy),
+                                    tnode: TmApplyDir(MkVarDecl { vname: liftedFnId, vscm: liftedScm }, listRev(cellGet(allArgsRev))),
+                                };
+                                let _ = defineFn(ctx, etaId, form.pos, tform, listRev(cellGet(paramsRev)), fvDecls, callBody);
+                                let tmp = kFresh(ctx);
+                                MkTerm {
+                                    tspan: form.pos,
+                                    tscm: tform,
+                                    tnode: TmMakeCls(
+                                        MkVarDecl { vname: tmp, vscm: tform },
+                                        MkClosureSpec { clsEntry: etaId, clsFvs: listRev(cellGet(fvIdsRev)) },
+                                        MkTerm { tspan: form.pos, tscm: tform, tnode: TmVar(tmp) }
+                                    ),
+                                }
+                            },
+                            _ -> MkTerm { tspan: form.pos, tscm: tform, tnode: TmVar(varName) },
+                        },
+                        None -> {
+                            // 3. Lexical local vs top-level global val vs first-class top-level function
+                            match assocLookupScheme(cellGet(ctx.kLocalEnv), varName) {
+                                Some(_) -> MkTerm { tspan: form.pos, tscm: tform, tnode: TmVar(varName) },
+                                None ->
+                                    if (strMapContains(ctx.kGlobalValSet, varName)) {
+                                        MkTerm { tspan: form.pos, tscm: tform, tnode: TmGlobalVar(varName) }
+                                    } else if (isFnScheme(tform)) {
+                                        let target = match lookupDirectTarget(ctx, varName) {
+                                            Some(t) -> t,
+                                            None -> varName,
+                                        };
+                                        MkTerm { tspan: form.pos, tscm: tform, tnode: etaWrapGlobalFn(ctx, form.pos, target, tform) }
+                                    } else {
+                                        MkTerm { tspan: form.pos, tscm: tform, tnode: TmVar(varName) }
+                                    },
+                            }
+                        },
+                    }
+                },
+            }
+        },
+
+        ExLet(vd, val, exp) -> {
+            let vname = vd.vname;
+            let scm = vd.vscm;
+            let isPolyAbs = match (schemeTypeParams(scm), val.node) {
+                (Cons(_, _), ExAbs(_, _, _)) -> true,
+                _ -> false,
+            };
+            if (isPolyAbs) {
+                match val.node {
+                    ExAbs(ps, _, bd) -> {
+                        let clsFnId = makeClsName(ctx, vname);
+                        let parentFn = cellGet(ctx.kCurrentFn);
+                        removeLiftedClosure(ctx, parentFn, clsFnId);
+
+                        let outerEnv = cellGet(ctx.kLocalEnv);
+                        let initBound = cellNew([vname]);
+                        let cp0 = cellNew(ps);
+                        while (match cellGet(cp0) { Nil -> false, _ -> true }) {
+                            match cellGet(cp0) {
+                                Cons(pvd, r) -> {
+                                    cellSet(initBound, Cons(pvd.vname, cellGet(initBound)));
+                                    cellSet(cp0, r)
+                                },
+                                Nil -> (),
+                            }
+                        };
+                        let seenAstFv: StrMap Bool = strMapNew();
+                        let rawAstFvs = cellNew(Nil);
+                        collectAstFreeLocals(outerEnv, bd, cellGet(initBound), seenAstFv, rawAstFvs);
+                        let sortedFvNames = sortUniqueStrings(cellGet(rawAstFvs));
+                        let fvDeclsRev = cellNew(Nil);
+                        let cf0 = cellNew(sortedFvNames);
+                        while (match cellGet(cf0) { Nil -> false, _ -> true }) {
+                            match cellGet(cf0) {
+                                Cons(fvn, r) -> {
+                                    match assocLookupScheme(outerEnv, fvn) {
+                                        Some(fscm) -> cellSet(fvDeclsRev, Cons(MkVarDecl { vname: fvn, vscm: fscm }, cellGet(fvDeclsRev))),
+                                        None -> (),
+                                    };
+                                    cellSet(cf0, r)
+                                },
+                                Nil -> (),
+                            }
+                        };
+                        let fvDecls = listRev(cellGet(fvDeclsRev));
+
+                        let liftedScm = match fvDecls {
+                            Nil -> scm,
+                            _ -> {
+                                let fvTysRev = cellNew(Nil);
+                                let cf = cellNew(fvDecls);
+                                while (match cellGet(cf) { Nil -> false, _ -> true }) {
+                                    match cellGet(cf) {
+                                        Cons(fvd, r) -> {
+                                            cellSet(fvTysRev, Cons(schemeBody(fvd.vscm), cellGet(fvTysRev)));
+                                            cellSet(cf, r)
+                                        },
+                                        Nil -> (),
+                                    }
+                                };
+                                let newBody = match schemeBody(scm) {
+                                    TyArr(m, ptys, rty) -> TyArr(m, listAppend(listRev(cellGet(fvTysRev)), ptys), rty),
+                                    other -> other,
+                                };
+                                match scm {
+                                    ScmPoly(vs, _) -> ScmPoly(vs, newBody),
+                                    ScmPolyConstrained(vs, cs, _) -> ScmPolyConstrained(vs, cs, newBody),
+                                    other -> other,
+                                }
+                            },
+                        };
+
+                        let savedPoly = cellGet(ctx.kPolyLifted);
+                        cellSet(ctx.kPolyLifted, Cons((vname, (clsFnId, fvDecls, liftedScm)), savedPoly));
+                        cellSet(ctx.kCurrentFn, clsFnId);
+                        let (lps, _, lbd) = transLambda(ctx, ps, bd, false);
+                        cellSet(ctx.kCurrentFn, parentFn);
+
+                        let allParams = listAppend(fvDecls, lps);
+                        let _ = defineFn(ctx, clsFnId, val.pos, liftedScm, allParams, Nil, lbd);
+                        let expTerm = transformForm(ctx, exp);
+                        cellSet(ctx.kPolyLifted, savedPoly);
+                        expTerm
+                    },
+                    _ -> transformForm(ctx, exp),
+                }
+            } else {
+                let savedEnv = cellGet(ctx.kLocalEnv);
+                cellSet(ctx.kLocalEnv, Cons((vname, scm), savedEnv));
+                let resNode = match val.node {
+                    ExAbs(ps, _, bd) -> {
+                        let clsFnId = makeClsName(ctx, vname);
+                        let savedDirect = cellGet(ctx.kLocalDirect);
+                        cellSet(ctx.kLocalDirect, Cons((vname, clsFnId), savedDirect));
+                        let (ps1, fv1, bd1) = transLambda(ctx, ps, bd, true);
+                        cellSet(ctx.kLocalDirect, savedDirect);
+
+                        let (clsName, clsFvs) = match fv1 {
+                            Nil -> defineFn(ctx, clsFnId, val.pos, scm, ps1, Nil, bd1),
+                            _ -> {
+                                let (ps2, fv2, bd2) = transLambda(ctx, ps, bd, true);
+                                defineFn(ctx, clsFnId, val.pos, scm, ps2, fv2, bd2)
+                            },
+                        };
+
+                        let expTerm = match clsFvs {
+                            Nil -> {
+                                let sd2 = cellGet(ctx.kLocalDirect);
+                                cellSet(ctx.kLocalDirect, Cons((vname, clsName), sd2));
+                                let et = transformForm(ctx, exp);
+                                cellSet(ctx.kLocalDirect, sd2);
+                                et
+                            },
+                            _ -> transformForm(ctx, exp),
+                        };
+                        TmMakeCls(vd, MkClosureSpec { clsEntry: clsName, clsFvs: clsFvs }, expTerm)
+                    },
+                    _ -> {
+                        let valTerm = transformForm(ctx, val);
+                        let expTerm = transformForm(ctx, exp);
+                        TmLet(vd, valTerm, expTerm)
+                    },
+                };
+                cellSet(ctx.kLocalEnv, savedEnv);
+                MkTerm { tspan: form.pos, tscm: tform, tnode: resNode }
+            }
+        },
+
+        ExApply(callee, args) -> {
+            // 1. ADT Constructor application?
+            let ctorOpt = match callee.node {
+                ExVar(cn) -> strMapGet(ctx.kCtorMap, cn),
+                _ -> None,
+            };
+            match ctorOpt {
+                Some((adtName, vinfo)) -> {
+                    let argTerms = transformFormList(ctx, args);
+                    let ftysRev = cellNew(Nil);
+                    let cur = cellNew(argTerms);
+                    while (match cellGet(cur) { Nil -> false, _ -> true }) {
+                        match cellGet(cur) {
+                            Cons(at, r) -> {
+                                cellSet(ftysRev, Cons(schemeBody(at.tscm), cellGet(ftysRev)));
+                                cellSet(cur, r)
+                            },
+                            Nil -> (),
+                        }
+                    };
+                    let targs = extractTypeArgs(schemeBody(tform));
+                    MkTerm {
+                        tspan: form.pos,
+                        tscm: tform,
+                        tnode: TmMakeData(adtName, vinfo.tag, argTerms, listRev(cellGet(ftysRev)), targs),
+                    }
+                },
+                None -> {
+                    // 2. Lambda-lifted polymorphic local `let` call?
+                    let polyOpt = match callee.node {
+                        ExVar(cn) -> assocLookupPoly(cellGet(ctx.kPolyLifted), cn),
+                        _ -> None,
+                    };
+                    match polyOpt {
+                        Some((liftedFnId, fvDecls, liftedScm)) -> {
+                            let fvArgsRev = cellNew(Nil);
+                            let cf = cellNew(fvDecls);
+                            while (match cellGet(cf) { Nil -> false, _ -> true }) {
+                                match cellGet(cf) {
+                                    Cons(fvd, r) -> {
+                                        cellSet(fvArgsRev, Cons(MkTerm { tspan: form.pos, tscm: fvd.vscm, tnode: TmVar(fvd.vname) }, cellGet(fvArgsRev)));
+                                        cellSet(cf, r)
+                                    },
+                                    Nil -> (),
+                                }
+                            };
+                            let allArgs = listAppend(listRev(cellGet(fvArgsRev)), transformFormList(ctx, args));
+                            MkTerm {
+                                tspan: form.pos,
+                                tscm: tform,
+                                tnode: TmApplyDir(MkVarDecl { vname: liftedFnId, vscm: liftedScm }, allArgs),
+                            }
+                        },
+                        None -> {
+                            // 3. Direct function / concept method / intrinsic call?
+                            match resolveDirectCallee(ctx, callee.node) {
+                                Some(directName) ->
+                                    if (directName == "$gs$forall" || directName == "$gs$exists") {
+                                        match args {
+                                            Cons(lamF, Nil) -> match lamF.node {
+                                                ExAbs(Cons(vd, Nil), _, qbody) ->
+                                                    match ctx.kContractMode {
+                                                        ContractErase ->
+                                                            MkTerm { tspan: form.pos, tscm: ScmMono(TyCon("Bool")), tnode: TmLit(LitBool(true)) },
+                                                        _ -> {
+                                                            let savedEnv = cellGet(ctx.kLocalEnv);
+                                                            cellSet(ctx.kLocalEnv, Cons((vd.vname, vd.vscm), savedEnv));
+                                                            let tqb = transformForm(ctx, qbody);
+                                                            cellSet(ctx.kLocalEnv, savedEnv);
+                                                            let qFnScm = ScmMono(TyArr(TyVoid, [schemeBody(vd.vscm), TyCon("Bool")], TyCon("Bool")));
+                                                            let qVarTerm = MkTerm { tspan: form.pos, tscm: vd.vscm, tnode: TmVar(vd.vname) };
+                                                            MkTerm {
+                                                                tspan: form.pos,
+                                                                tscm: ScmMono(TyCon("Bool")),
+                                                                tnode: TmApplyDir(MkVarDecl { vname: directName, vscm: qFnScm }, [qVarTerm, tqb]),
+                                                            }
+                                                        },
+                                                    },
+                                                _ -> MkTerm { tspan: form.pos, tscm: ScmMono(TyCon("Bool")), tnode: TmLit(LitBool(true)) },
+                                            },
+                                            _ -> MkTerm { tspan: form.pos, tscm: ScmMono(TyCon("Bool")), tnode: TmLit(LitBool(true)) },
+                                        }
+                                    } else if (directName == "old" && (match ctx.kContractMode { ContractErase -> false, _ -> true }) && isUnshadowedOldInCore(ctx, Nil)) {
+                                        match args {
+                                            Cons(arg0, Nil) -> {
+                                                let ta = transformForm(ctx, arg0);
+                                                let oldScm = ScmMono(TyArr(TyVoid, [schemeBody(ta.tscm)], schemeBody(tform)));
+                                                MkTerm {
+                                                    tspan: form.pos,
+                                                    tscm: tform,
+                                                    tnode: TmApplyDir(MkVarDecl { vname: "$gs$old", vscm: oldScm }, [ta]),
+                                                }
+                                            },
+                                            _ -> MkTerm { tspan: form.pos, tscm: tform, tnode: TmLit(LitUnit) },
+                                        }
+                                    } else if (directName == "objcMethodEncoding") {
+                                        match args {
+                                            Cons(argF, Nil) -> match computeObjcMethodEncoding(ctx.kAdtReg, schemeBody(argF.ty)) {
+                                                Ok(encStr) -> MkTerm { tspan: form.pos, tscm: tform, tnode: TmLit(LitStr(encStr)) },
+                                                Err(msg) -> {
+                                                    match cellGet(ctx.kErr) {
+                                                        None -> cellSet(ctx.kErr, Some(msg)),
+                                                        Some(_) -> (),
+                                                    };
+                                                    MkTerm { tspan: form.pos, tscm: tform, tnode: TmLit(LitStr("")) }
+                                                },
+                                            },
+                                            _ -> MkTerm { tspan: form.pos, tscm: tform, tnode: TmLit(LitStr("")) },
+                                        }
+                                    } else if (directName == "objcCheckEncoding") {
+                                        match args {
+                                            Cons(_, Cons(encF, Nil)) -> match encF.node {
+                                                ExLit(LitStr(encStr)) -> MkTerm { tspan: form.pos, tscm: tform, tnode: TmLit(LitStr(encStr)) },
+                                                _ -> MkTerm { tspan: form.pos, tscm: tform, tnode: TmLit(LitStr("")) },
+                                            },
+                                            _ -> MkTerm { tspan: form.pos, tscm: tform, tnode: TmLit(LitStr("")) },
+                                        }
+                                    } else if (directName == "cFnPtr" || directName == "cFnPtrTyped") {
+                                        match args {
+                                            Cons(argF, Nil) -> match argF.node {
+                                                ExVar(fnNm) -> {
+                                                    let isLocal = match assocLookupScheme(cellGet(ctx.kLocalEnv), fnNm) {
+                                                        Some(_) -> true,
+                                                        None -> false,
+                                                    };
+                                                    let isTop = strMapContains(ctx.kTopDirect, fnNm);
+                                                    let isExtFnPtr = match strMapGet(ctx.kExterns, fnNm) {
+                                                        Some(ed) -> ed.extIsFnPtr,
+                                                        None -> false,
+                                                    };
+                                                    if (isLocal || !isTop) {
+                                                        match cellGet(ctx.kErr) {
+                                                            None -> cellSet(ctx.kErr, Some(directName + " requires a top-level or extern function (got local/non-top-level '" + fnNm + "')")),
+                                                            Some(_) -> (),
+                                                        }
+                                                    } else if (isExtFnPtr) {
+                                                        match cellGet(ctx.kErr) {
+                                                            None -> cellSet(ctx.kErr, Some(directName + " cannot take an 'extern ptr' declaration ('" + fnNm + "')")),
+                                                            Some(_) -> (),
+                                                        }
+                                                    } else ();
+                                                    MkTerm {
+                                                        tspan: form.pos,
+                                                        tscm: tform,
+                                                        tnode: TmApplyDir(
+                                                            MkVarDecl { vname: directName, vscm: callee.ty },
+                                                            [MkTerm { tspan: form.pos, tscm: argF.ty, tnode: TmLit(LitStr(fnNm)) }]
+                                                        ),
+                                                    }
+                                                },
+                                                _ -> {
+                                                    let argTerms = transformFormList(ctx, args);
+                                                    MkTerm { tspan: form.pos, tscm: tform, tnode: TmApplyDir(MkVarDecl { vname: directName, vscm: callee.ty }, argTerms) }
+                                                },
+                                            },
+                                            _ -> {
+                                                let argTerms = transformFormList(ctx, args);
+                                                MkTerm { tspan: form.pos, tscm: tform, tnode: TmApplyDir(MkVarDecl { vname: directName, vscm: callee.ty }, argTerms) }
+                                            },
+                                        }
+                                    } else if (directName == "$builtin.withForeignPtr") {
+                                        let argTerms = transformFormList(ctx, args);
+                                        MkTerm {
+                                            tspan: form.pos,
+                                            tscm: tform,
+                                            tnode: TmApplyDir(MkVarDecl { vname: "withForeignPtr", vscm: callee.ty }, argTerms),
+                                        }
+                                    } else if (!strMapContains(ctx.kGlobalValSet, directName)) {
+                                        let target = match lookupDirectTarget(ctx, directName) {
+                                            Some(t) -> t,
+                                            None -> directName,
+                                        };
+                                        let argTerms = transformFormList(ctx, args);
+                                        MkTerm {
+                                            tspan: form.pos,
+                                            tscm: tform,
+                                            tnode: TmApplyDir(MkVarDecl { vname: target, vscm: callee.ty }, argTerms),
+                                        }
+                                    } else {
+                                        let ct = transformForm(ctx, callee);
+                                        MkTerm { tspan: form.pos, tscm: tform, tnode: TmApplyCls(ct, transformFormList(ctx, args)) }
+                                    },
+                                None -> {
+                                    let ct = transformForm(ctx, callee);
+                                    MkTerm { tspan: form.pos, tscm: tform, tnode: TmApplyCls(ct, transformFormList(ctx, args)) }
+                                },
+                            }
+                        },
+                    }
+                },
+            }
+        },
+
+        ExMatch(scrut, arms) -> {
+            let scrutTy = schemeBody(scrut.ty);
+            let scrutTerm = transformForm(ctx, scrut);
+            let armsRev = cellNew(Nil);
+            let cur = cellNew(arms);
+            while (match cellGet(cur) { Nil -> false, _ -> true }) {
+                match cellGet(cur) {
+                    Cons(a, r) -> {
+                        let (normPat, binds) = normalizeAndCollectPattern(ctx, a.pat, scrutTy);
+                        let savedEnv = cellGet(ctx.kLocalEnv);
+                        cellSet(ctx.kLocalEnv, listAppend(binds, savedEnv));
+                        let gTerm = match a.guard {
+                            Some(g) -> Some(transformForm(ctx, g)),
+                            None -> None,
+                        };
+                        let bTerm = transformForm(ctx, a.body);
+                        cellSet(ctx.kLocalEnv, savedEnv);
+                        cellSet(armsRev, Cons(MkCoreArm { caPat: normPat, caGuard: gTerm, caBody: bTerm }, cellGet(armsRev)));
+                        cellSet(cur, r)
+                    },
+                    Nil -> (),
+                }
+            };
+            MkTerm { tspan: form.pos, tscm: tform, tnode: TmMatch(scrutTerm, listRev(cellGet(armsRev))) }
+        },
+
+        ExAbs(ps, _, bd) -> {
+            let frName = kFresh(ctx);
+            let tmpFnId = makeClsName(ctx, frName);
+            let (lps, fvs, lbd) = transLambda(ctx, ps, bd, true);
+            let (clsName, clsFvs) = defineFn(ctx, tmpFnId, form.pos, tform, lps, fvs, lbd);
+            let clsVar = kFresh(ctx);
+            MkTerm {
+                tspan: form.pos,
+                tscm: tform,
+                tnode: TmMakeCls(
+                    MkVarDecl { vname: clsVar, vscm: tform },
+                    MkClosureSpec { clsEntry: clsName, clsFvs: clsFvs },
+                    MkTerm { tspan: form.pos, tscm: tform, tnode: TmVar(clsVar) }
+                ),
+            }
+        },
+    }
+}
+
+// ============================================================================
+// Worklist Monomorphization & Static Concept Method Dispatch
+// ============================================================================
+
