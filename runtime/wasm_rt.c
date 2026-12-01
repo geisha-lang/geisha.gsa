@@ -1211,3 +1211,11 @@ void gs_bench_black_box_void(void)
 {
     __asm__ volatile("" : : : "memory");
 }
+
+int32_t gs_pipe_read(int32_t fd, void *buf, int32_t cap)
+{
+    (void)fd;
+    (void)buf;
+    (void)cap;
+    return 0;
+}

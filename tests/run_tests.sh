@@ -9851,4 +9851,101 @@ else
 fi
 PASS=$((PASS + 1))
 
+# Wave 0: `?` left-to-right argument evaluation order (native + JS), `use foo.*`, `check --json` warnings,
+# single-arg unparenthesized lambda `x -> e`, auto-loaded `std.generic` deriving, clean `geisha doc`, and `sys.io` stdin
+cat > "$TMP_DIR/t_wave0_try_order.gsa" << 'EOF'
+use std.str.intToStr
+
+def log: Cell String = cellNew("")
+def pushLog(s: String): Void = cellSet(log, cellGet(log) + s + ",")
+
+def left(): Int = {
+    pushLog("L");
+    10
+}
+
+def right(fail: Bool): Result Int String = {
+    pushLog("R");
+    if (fail) Err("bad") else Ok(20)
+}
+
+def pairSum(a: Int, b: Int): Int = a + b
+
+def runCase(fail: Bool): Result Int String =
+    Ok(pairSum(left(), right(fail)?))
+
+def main(): Void = {
+    let r1 = match runCase(false) { Ok(v) -> "ok:" + intToStr(v), Err(e) -> "err:" + e };
+    let l1 = cellGet(log);
+    cellSet(log, "");
+    let r2 = match runCase(true) { Ok(v) -> "ok:" + intToStr(v), Err(e) -> "err:" + e };
+    let l2 = cellGet(log);
+    printLn(l1 + r1 + "|" + l2 + r2)
+}
+EOF
+"$GEISHA_BIN" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/t_wave0_try_order$EXE_EXT" "$TMP_DIR/t_wave0_try_order.gsa"
+assert_eq "wave0_try_eval_order_native" "L,R,ok:30|L,R,err:bad" "$("$TMP_DIR/t_wave0_try_order$EXE_EXT")"
+if command -v node >/dev/null 2>&1; then
+    "$GEISHA_BIN" --target js -o "$TMP_DIR/t_wave0_try_order.mjs" "$TMP_DIR/t_wave0_try_order.gsa"
+    assert_eq "wave0_try_eval_order_js" "L,R,ok:30|L,R,err:bad" "$(node "$TMP_DIR/t_wave0_try_order.mjs")"
+fi
+
+cat > "$TMP_DIR/t_wave0_syntax.gsa" << 'EOF'
+use std.str.*
+
+data Pair : Eq, Ord {
+    a: Int,
+    b: Int,
+}
+
+def apply(f: Int -> Int, x: Int): Int = f(x)
+
+def main(): Void = {
+    let f = x -> x + 1;
+    let add = x -> y -> x + y;
+    let p1 = Pair { a: 1, b: 2 };
+    let p2 = Pair { a: 1, b: 3 };
+    let okEq = p1 == p1 && p1 != p2 && compare(p1, p2) < 0;
+    let v = apply(f, add(10)(5));
+    printLn(intToStr(v) + ":" + (if (okEq) "ok" else "fail"))
+}
+EOF
+"$GEISHA_BIN" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/t_wave0_syntax$EXE_EXT" "$TMP_DIR/t_wave0_syntax.gsa"
+assert_eq "wave0_use_glob_lambda_derive" "16:ok" "$("$TMP_DIR/t_wave0_syntax$EXE_EXT")"
+
+cat > "$TMP_DIR/t_wave0_open_warn.gsa" << 'EOF'
+open std.str
+def main(): Void = printLn(intToStr(42))
+EOF
+W0_WARN_JSON="$("$GEISHA_BIN" check --json "$TMP_DIR/t_wave0_open_warn.gsa")"
+if ! printf '%s' "$W0_WARN_JSON" | grep -q '"warnings":\[.*deprecated.*open std\.str'; then
+    echo "FAIL [wave0_check_json_warnings]: expected deprecation warning in check --json output, got: $W0_WARN_JSON" >&2
+    exit 1
+fi
+PASS=$((PASS + 1))
+
+W0_DOC_CTRL="$("$GEISHA_BIN" doc std.control)"
+if printf '%s' "$W0_DOC_CTRL" | grep -q '\$op\$'; then
+    echo "FAIL [wave0_doc_op_name]: geisha doc leaked mangled \$op\$ name" >&2
+    exit 1
+fi
+W0_DOC_VEC="$("$GEISHA_BIN" doc std.vec)"
+if printf '%s' "$W0_DOC_VEC" | grep -q 'Vec (a)'; then
+    echo "FAIL [wave0_doc_type_parens]: geisha doc printed redundant parens 'Vec (a)'" >&2
+    exit 1
+fi
+PASS=$((PASS + 1))
+
+cat > "$TMP_DIR/t_wave0_stdin.gsa" << 'EOF'
+use sys.io.{readLine, readStdinAll}
+
+def main(): Void = {
+    let l1 = match readLine() { Some(s) -> s, None -> "<eof>" };
+    let rest = match readStdinAll() { Ok(s) -> s, Err(e) -> "err:" + e };
+    printLn(l1 + "|" + rest)
+}
+EOF
+"$GEISHA_BIN" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/t_wave0_stdin$EXE_EXT" "$TMP_DIR/t_wave0_stdin.gsa"
+assert_eq "wave0_sys_io_stdin" "hello|world" "$(printf 'hello\nworld' | "$TMP_DIR/t_wave0_stdin$EXE_EXT")"
+
 echo "All $PASS end-to-end test suites passed!"

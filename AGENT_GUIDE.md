@@ -62,7 +62,7 @@ Geisha (`.gsa`) is a statically typed, Hindley-Milner functional-imperative lang
   - Loop contracts (between `while (cond)` and body): `invariant <Bool>`, `decreases <Int>`.
   - Specification expressions: logical implication `a ==> b` (right-associative, short-circuit) and equivalence `a <==> b` (below `||` and `&&`); pre-state snapshots `old(expr)` inside `ensures` (including `old(cellGet(c))` and `old(arrayGet(arr, i))` across modular calls and `--contracts=check`); and first-order quantifiers `forall (i: Int) -> ...` / `exists (i: Int) -> ...` inside `requires`/`ensures`/`invariant`/`assert`/`assume` (with runtime execution for `Bool`, `Char`, and bounded `Int` ranges under `--contracts=check`).
   - Contracts are purity-checked (only pure expressions and read-only lookups such as `cellGet`/`arrayLen`/`arrayGet`/`immArrayLen`/`immArrayGet`/`strLen`/`strByteAt`), erased at zero cost in `build`/`run`/`bench` (`--contracts=erase`), enabled by default in `geisha test` and `geisha test --doc` (`--contracts=check`), and statically proved via `geisha verify` (covering `Option`/`Result`/tuples/non-recursive ADTs, 1-step pure helper unfolding + UF congruence, `String`/bitwise/char intrinsics, and Concept-constrained generics). Note: `assert(cond)` is erased under `--contracts=erase`, so never place required side effects inside `assert(...)`.
-  - **Verification-Driven Optimization (`--verified-opt`)**: available in `geisha build`, `geisha run`, `geisha eval`, and direct compilation (`geisha --verified-opt file.gsa`). Runs SMT verification (`vcCheckImplicit = true`) before LLVM IR emission and marks a function *Verified-Safe* only when all soundness invariants hold: (1) all explicit and implicit VCs are `proved` with downward `CalleeSound` convergence (stripping `ensures` and pure-unfolding eligibility of unverified/`assume`-tainted callees and re-verifying callers) and an upward closed call-graph fixed point (any function with non-empty `requires` or implicit non-aliasing mutable parameters must not be open-world/`--no-main`/`-c`, zero-caller, `main`, exported/extern/ctor, escaped as a closure/global, called from a global initializer, or called by any non-Verified-Safe caller); (2) the function contains no `assume(...)` or side-effecting `assert(...)`; (3) only proven-safe array bounds/length guards (`arr.oob_trap`, `arr.bad_len`) and division/remainder-by-zero guards (`div.zero`, `rem.zero`) are elided while preserving `INT_MIN / -1` overflow guards (`div.ov`, `rem.ov`), pure-scalar `requires`/`assert` conditions are emitted as `@llvm.assume(i1 ...)`, and `__gs_res` `ensures` wrappers are unwrapped to preserve `tail call` TCO. `--verified-opt` is included in all CGU, project, script, and eval cache keys. (Core-level semantic equivalence of `assert`/`.divByZero` check elision under `ValidObs`, `CalleeSound`, `fc.req`, and non-aliasing `StateMatches.loc_inj` is machine-checked in `formal/CoreGeisha/VCG.lean`'s `verified_opt_sound`; `computeVerifiedSafeFns` enforces these closed-world & purity preconditions in the compiler driver before LLVM IR emission.)
+  - **Verification-Driven Optimization (`--verified-opt`)**: available in `geisha build`, `geisha run`, `geisha eval`, and direct compilation (`geisha --verified-opt file.gsa`). Runs SMT verification (`vcCheckImplicit = true`) before LLVM IR emission and marks a function *Verified-Safe* only when all VCs are `proved` under closed-world call-graph & purity checks (no `assume`/side-effecting `assert`, downward `CalleeSound` convergence, and safe callers for functions with `requires` or non-aliasing mutable params). Proven-safe array bounds/length and div/rem-by-zero guards are elided (preserving `INT_MIN / -1` overflow guards), pure-scalar `requires`/`assert` emit `@llvm.assume`, and `__gs_res` wrappers are unwrapped to preserve `tail call` TCO (machine-checked in `formal/CoreGeisha/VCG.lean`'s `verified_opt_sound`).
 - Operators: `+`, `-`, `*`, `/` (works on `Int`, `Float`, `Float32`, and `String` concatenation via `+`), `%`, `==`, `!=`, `<`, `<=`, `>`, `>=`, `&&`, `||`, `==>`, `<==>`, `!`, `&`, `|`, `^`, `<<`, `>>`, `>>>`, `~`. Custom symbolic operators can be defined with `def (<op>)(a, b) = ...`.
 
 ### Functions, Bindings & Control Flow
@@ -81,7 +81,8 @@ def sumTo(n: Int): Int = {
 }
 ```
 - Destructuring `let`: `let (a, b) = pair;` and `let Point { x, y } = p;`.
-- `?` operator: unwraps `Ok(v)` or early-returns `Err(e)` inside a function returning `Result _ E`.
+- Lambdas: `(x, y) -> x + y`, `(x: Int) -> x + 1`, or unparenthesized single-arg `x -> x + 1`.
+- `?` operator: unwraps `Ok(v)` or early-returns `Err(e)` inside a function returning `Result _ E` (preserving strict left-to-right argument evaluation order).
 - Pattern guards: `Some(x) if (x > 0) -> x`.
 
 ### Algebraic Data Types, Records & Generic Deriving
@@ -97,8 +98,8 @@ pub data Expr {
 pub data Point { x: Float, y: Float }
 pub data Wrapper a (a)
 
-// Zero-keyword Generic deriving via `: Concept1, Concept2`
-pub data User : Eq, Show {
+// Zero-keyword Generic deriving via `: Concept1, Concept2` (`Eq`/`Ord` auto-load `std.generic`)
+pub data User : Eq, Ord {
     name: String,
     age: Int,
 }

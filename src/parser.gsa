@@ -41,8 +41,7 @@ use lexer.{
     TkTrue, TkFalse, TkVoid, TkEof,
     Token, MkToken, tokenizeInFile
 }
-use diag.{formatSpanDiag, formatSpanDiagHint, formatSpanWarnHint}
-use sys.io.eprintLn
+use diag.{formatSpanDiag, formatSpanDiagHint, formatSpanWarnHint, diagEmitWarn}
 use parsec.core.{
     Span as PSpan, ParseFail, ParseError, TokEntry, TokCursor, InfixInfo,
     curAtEnd, curOffset, newTokCursorEof, newTokCursorLazy, parseTokensFile, finishErrorFor,
@@ -638,14 +637,27 @@ def parseTypeSchemeCur(s: GsCursor): GsResult Scheme =
         }
     }
 
+extern "gs_panic" def c_parser_panic(msg: String): Void
+
 pub def parseTypeSchemeFromStr(src: String): Scheme = match tokenizeInFile(src, 0) {
-    Err(_) -> ScmMono(TyVoid),
+    Err(e) -> {
+        c_parser_panic("internal compiler error: failed to lex builtin type scheme '" + src + "': " + e);
+        ScmMono(TyVoid)
+    },
     Ok(toks) -> {
         let frozen = freezeLexTokens(toks);
         let cur = newTokCursorEof(src, frozen, strLen(src), "<scheme>", 0, describeGsTok);
         match parseTypeSchemeCur(cur) {
-            Ok(scm) -> scm,
-            Err(_) -> ScmMono(TyVoid),
+            Ok(scm) ->
+                if (curAtEnd(cur)) scm
+                else {
+                    c_parser_panic("internal compiler error: trailing tokens in builtin type scheme '" + src + "'");
+                    ScmMono(TyVoid)
+                },
+            Err(_) -> {
+                c_parser_panic("internal compiler error: failed to parse builtin type scheme '" + src + "': " + formatParseErrorDiag(finishErrorFor(cur)));
+                ScmMono(TyVoid)
+            },
         }
     },
 }
@@ -1182,6 +1194,10 @@ def parseAtomExpr(s: GsCursor, freshId: Cell Int): GsResult Form = match peekTok
                     let (fields, rawClose) = sepEndByUntil((sc) -> parseStructInitField(sc, freshId), skipTok(TkComma), tok(TkRBrace))(s)?;
                     let closeSp = toAstSpan(rawClose);
                     Ok(mkForm(unionSpan(tSp, closeSp), ExStructInit(name, fields)))
+                } else if (!isUpperByte(strByteAt(name, 0)) && tryEatSym(s, "->")) {
+                    commit(s);
+                    let body: Form = parseExprCur(s, freshId)?;
+                    Ok(mkForm(unionSpan(tSp, body.pos), ExAbs([MkVarDecl { vname: name, vscm: ScmSlot }], None, body)))
                 } else Ok(mkForm(tSp, ExVar(name)))
             },
             _ -> fail("expression")(s),
@@ -1378,7 +1394,7 @@ def parseFnContractLoop(
             if (tryEatSym(s, "|")) {
                 let rname = parseIdent(s)?;
                 let _ = eatSym(s, "|")?;
-                eprintLn(formatSpanWarnHint(
+                diagEmitWarn(formatSpanWarnHint(
                     "deprecated",
                     kwSp,
                     "Rust-style 'ensures |" + rname + "| ...' binder syntax is deprecated",
@@ -1808,6 +1824,8 @@ def parseUseTailLoop(
         if (atTok(s, TkLBrace)) {
             let specs = between(tok(TkLBrace), tok(TkRBrace), sepEndBy(parseUseSpec, skipTok(TkComma)))(s)?;
             Ok(UseMulti(listRev(segsRev), specs))
+        } else if (tryEatSym(s, "*")) {
+            Ok(UseGlob(listRev(segsRev)))
         } else {
             let nextSp = curAstSpan(s);
             let seg = parseIdent(s)?;
@@ -1872,7 +1890,7 @@ def parseModuleItem(s: GsCursor, freshId: Cell Int): GsResult (List ModuleItem) 
         commit(s);
         let mp = parseModPath(s)?;
         let modPathStr = strJoin(mp, ".");
-        eprintLn(formatSpanWarnHint(
+        diagEmitWarn(formatSpanWarnHint(
             "deprecated",
             startSp,
             "'open " + modPathStr + "' is deprecated",
@@ -1886,7 +1904,7 @@ def parseModuleItem(s: GsCursor, freshId: Cell Int): GsResult (List ModuleItem) 
             let subItems = parseSubModItemsLoop(s, freshId, Nil)?;
             let closeSp = toAstSpan(eatTok(s, TkRBrace)?);
             let fullSp = unionSpan(startSp, closeSp);
-            eprintLn(formatSpanWarnHint(
+            diagEmitWarn(formatSpanWarnHint(
                 "deprecated",
                 startSp,
                 "inline 'mod " + mname + " { ... }' is deprecated",
@@ -1894,7 +1912,7 @@ def parseModuleItem(s: GsCursor, freshId: Cell Int): GsResult (List ModuleItem) 
             ));
             Ok([ModSub(vis, mname, subItems, fullSp)])
         } else {
-            eprintLn(formatSpanWarnHint(
+            diagEmitWarn(formatSpanWarnHint(
                 "deprecated",
                 startSp,
                 "'mod " + mname + "' declaration is deprecated",
@@ -2159,19 +2177,30 @@ def freshTryHelper(ctx: TryCtx, prefix: String): String = {
     "." + prefix + "_" + intToStr(n)
 }
 
-def wrapTryBinds(ctx: TryCtx, binds: List (String, Span, Form), cont0: Form): Form = {
+def isPureAtomicForTryOrder(f: Form): Bool = match f.node {
+    ExLit(_) -> true,
+    ExVar(_) -> true,
+    ExAbs(_, _, _) -> true,
+    _ -> false,
+}
+
+def wrapTryBinds(ctx: TryCtx, binds: List (Bool, String, Span, Form), cont0: Form): Form = {
     let rev = listRev(binds);
     let cont = cellNew(cont0);
     let cur = cellNew(rev);
     while (match cellGet(cur) { Nil -> false, _ -> true }) {
         match cellGet(cur) {
-            Cons((okName, sp, scrut), rest) -> {
-                let (_, errName) = freshTryNames(ctx);
-                let errBody = mkForm(sp, ExApply(mkForm(sp, ExVar(ctx.errCtor)), [mkForm(sp, ExVar(errName))]));
-                let errArm = MkMatchArm { pat: PatCtor(ctx.errCtor, [PatVar(errName, emptySpan())]), guard: None, body: errBody };
+            Cons((isTry, okName, sp, scrut), rest) -> {
                 let prevCont = cellGet(cont);
-                let okArm = MkMatchArm { pat: PatCtor(ctx.okCtor, [PatVar(okName, emptySpan())]), guard: None, body: prevCont };
-                cellSet(cont, mkForm(unionSpan(sp, prevCont.pos), ExMatch(scrut, [errArm, okArm])));
+                if (isTry) {
+                    let (_, errName) = freshTryNames(ctx);
+                    let errBody = mkForm(sp, ExApply(mkForm(sp, ExVar(ctx.errCtor)), [mkForm(sp, ExVar(errName))]));
+                    let errArm = MkMatchArm { pat: PatCtor(ctx.errCtor, [PatVar(errName, emptySpan())]), guard: None, body: errBody };
+                    let okArm = MkMatchArm { pat: PatCtor(ctx.okCtor, [PatVar(okName, emptySpan())]), guard: None, body: prevCont };
+                    cellSet(cont, mkForm(unionSpan(sp, prevCont.pos), ExMatch(scrut, [errArm, okArm])))
+                } else {
+                    cellSet(cont, mkForm(unionSpan(sp, prevCont.pos), ExLet(MkVarDecl { vname: okName, vscm: ScmSlot }, scrut, prevCont)))
+                };
                 cellSet(cur, rest)
             },
             Nil -> (),
@@ -2180,18 +2209,32 @@ def wrapTryBinds(ctx: TryCtx, binds: List (String, Span, Form), cont0: Form): Fo
     cellGet(cont)
 }
 
-def extractTriesInList(ctx: TryCtx, es: List Form, binds: Cell (List (String, Span, Form))): List Form = match es {
+def extractValueTryOrdered(
+    ctx: TryCtx,
+    f: Form,
+    hasLaterTry: Bool,
+    binds: Cell (List (Bool, String, Span, Form))
+): Form = {
+    let cf = extractValueTries(ctx, f, binds);
+    if (hasLaterTry && !isPureAtomicForTryOrder(cf)) {
+        let tmpName = freshTryHelper(ctx, "try_val");
+        cellSet(binds, listAppend(cellGet(binds), [(false, tmpName, cf.pos, cf)]));
+        MkForm { pos: cf.pos, ty: cf.ty, annot: cf.annot, node: ExVar(tmpName) }
+    } else cf
+}
+
+def extractTriesInList(ctx: TryCtx, es: List Form, binds: Cell (List (Bool, String, Span, Form))): List Form = match es {
     Nil -> Nil,
     Cons(h, t) -> {
-        let ch = extractValueTries(ctx, h, binds);
+        let ch = extractValueTryOrdered(ctx, h, listContainsTry(t), binds);
         Cons(ch, extractTriesInList(ctx, t, binds))
     },
 }
 
-def extractTriesInNamed(ctx: TryCtx, fs: List (String, Form), binds: Cell (List (String, Span, Form))): List (String, Form) = match fs {
+def extractTriesInNamed(ctx: TryCtx, fs: List (String, Form), binds: Cell (List (Bool, String, Span, Form))): List (String, Form) = match fs {
     Nil -> Nil,
     Cons((k, v), t) -> {
-        let cv = extractValueTries(ctx, v, binds);
+        let cv = extractValueTryOrdered(ctx, v, namedFieldsContainTry(t), binds);
         Cons((k, cv), extractTriesInNamed(ctx, t, binds))
     },
 }
@@ -2249,11 +2292,11 @@ def desugarNonResultExpr(ctx: TryCtx, f: Form): Form = {
 def wrapInOkForm(ctx: TryCtx, expr: Form): Form =
     mkForm(expr.pos, ExApply(mkForm(expr.pos, ExVar(ctx.okCtor)), [expr]))
 
-def extractValueTries(ctx: TryCtx, f: Form, binds: Cell (List (String, Span, Form))): Form = match f.node {
+def extractValueTries(ctx: TryCtx, f: Form, binds: Cell (List (Bool, String, Span, Form))): Form = match f.node {
     ExTry(inner) -> {
         let cleanInner = extractValueTries(ctx, inner, binds);
         let (okName, _) = freshTryNames(ctx);
-        cellSet(binds, listAppend(cellGet(binds), [(okName, f.pos, cleanInner)]));
+        cellSet(binds, listAppend(cellGet(binds), [(true, okName, f.pos, cleanInner)]));
         MkForm { pos: f.pos, ty: f.ty, annot: f.annot, node: ExVar(okName) }
     },
     ExLit(_) -> f,
@@ -2285,12 +2328,12 @@ def extractValueTries(ctx: TryCtx, f: Form, binds: Cell (List (String, Span, For
             extractValueTries(ctx, rw, binds)
         },
     ExBin(op, l, r) -> {
-        let cl = extractValueTries(ctx, l, binds);
+        let cl = extractValueTryOrdered(ctx, l, formContainsTry(r), binds);
         let cr = extractValueTries(ctx, r, binds);
         MkForm { pos: f.pos, ty: f.ty, annot: f.annot, node: ExBin(op, cl, cr) }
     },
     ExApply(c, args) -> {
-        let cc = extractValueTries(ctx, c, binds);
+        let cc = extractValueTryOrdered(ctx, c, listContainsTry(args), binds);
         let cargs = extractTriesInList(ctx, args, binds);
         MkForm { pos: f.pos, ty: f.ty, annot: f.annot, node: ExApply(cc, cargs) }
     },
@@ -2302,7 +2345,7 @@ def extractValueTries(ctx: TryCtx, f: Form, binds: Cell (List (String, Span, For
         if (formContainsTry(c) || formContainsTry(t) || formContainsTry(e)) {
             let lifted = desugarResultScope(ctx, mkForm(f.pos, ExIf(c, wrapInOkForm(ctx, t), wrapInOkForm(ctx, e))));
             let (okName, _) = freshTryNames(ctx);
-            cellSet(binds, listAppend(cellGet(binds), [(okName, f.pos, lifted)]));
+            cellSet(binds, listAppend(cellGet(binds), [(true, okName, f.pos, lifted)]));
             MkForm { pos: f.pos, ty: f.ty, annot: f.annot, node: ExVar(okName) }
         } else desugarNonResultExpr(ctx, f),
     ExMatch(s, arms) ->
@@ -2320,14 +2363,14 @@ def extractValueTries(ctx: TryCtx, f: Form, binds: Cell (List (String, Span, For
             };
             let lifted = desugarResultScope(ctx, mkForm(f.pos, ExMatch(s, cellGet(liftedArms))));
             let (okName, _) = freshTryNames(ctx);
-            cellSet(binds, listAppend(cellGet(binds), [(okName, f.pos, lifted)]));
+            cellSet(binds, listAppend(cellGet(binds), [(true, okName, f.pos, lifted)]));
             MkForm { pos: f.pos, ty: f.ty, annot: f.annot, node: ExVar(okName) }
         } else desugarNonResultExpr(ctx, f),
     ExLet(vd, v, b) ->
         if (formContainsTry(v) || formContainsTry(b)) {
             let lifted = desugarResultScope(ctx, mkForm(f.pos, ExLet(vd, v, wrapInOkForm(ctx, b))));
             let (okName, _) = freshTryNames(ctx);
-            cellSet(binds, listAppend(cellGet(binds), [(okName, f.pos, lifted)]));
+            cellSet(binds, listAppend(cellGet(binds), [(true, okName, f.pos, lifted)]));
             MkForm { pos: f.pos, ty: f.ty, annot: f.annot, node: ExVar(okName) }
         } else desugarNonResultExpr(ctx, f),
     ExBlock(es) ->
@@ -2339,7 +2382,7 @@ def extractValueTries(ctx: TryCtx, f: Form, binds: Cell (List (String, Span, For
                     let wrapped = listAppend(listRev(restRev), [wrapInOkForm(ctx, last)]);
                     let lifted = desugarResultScope(ctx, mkForm(f.pos, ExBlock(wrapped)));
                     let (okName, _) = freshTryNames(ctx);
-                    cellSet(binds, listAppend(cellGet(binds), [(okName, f.pos, lifted)]));
+                    cellSet(binds, listAppend(cellGet(binds), [(true, okName, f.pos, lifted)]));
                     MkForm { pos: f.pos, ty: f.ty, annot: f.annot, node: ExVar(okName) }
                 },
             }
