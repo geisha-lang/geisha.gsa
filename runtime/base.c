@@ -135,3 +135,14 @@ void gs_panic(const char *msg)
     fprintf(stderr, "Panic: %s\n", msg ? msg : "explicit panic");
     abort();
 }
+
+void *gs_ptr_from_int(int64_t addr)
+{
+    if (addr == 0)
+        return NULL;
+#if UINTPTR_MAX < UINT64_MAX
+    if ((uint64_t)addr > (uint64_t)UINTPTR_MAX)
+        return NULL;
+#endif
+    return (void *)(uintptr_t)addr;
+}
