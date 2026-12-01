@@ -7971,6 +7971,24 @@ if command -v node >/dev/null 2>&1; then
     "$GEISHA_BIN" --target js -o "$TMP_DIR/t48_std_simd.mjs" "$TMP_DIR/t48_std_simd.gsa"
     assert_eq "std_simd_js" "$EXPECTED_SIMD" "$(node "$TMP_DIR/t48_std_simd.mjs")"
 
+    cat > "$TMP_DIR/t48_js_simd_isolation.gsa" << 'EOF'
+use std.simd.{U8x16, U8x32, splat, splitHalves, extract}
+
+def privVec: Cell U8x32 = cellNew(splat(42))
+
+pub def savedHi(): U8x16 = {
+    let (_, hi) = splitHalves(cellGet(privVec));
+    hi
+}
+
+pub def storeVec(v: U8x32): Void = cellSet(privVec, v)
+
+pub def readLane16(): Int = extract(cellGet(privVec), 16)
+EOF
+    "$GEISHA_BIN" --target js --no-main --export savedHi --export storeVec --export readLane16 -o "$TMP_DIR/t48_js_simd_isolation.mjs" "$TMP_DIR/t48_js_simd_isolation.gsa"
+    JS_ISO_OUT="$(node --input-type=module -e "import { savedHi, storeVec, readLane16 } from '$TMP_DIR/t48_js_simd_isolation.mjs'; const hi = savedHi(); hi.setUint8(0, 77); const a = readLane16(); const buf = new Uint8Array(32).fill(99); const dv = new DataView(buf.buffer); storeVec(dv); dv.setUint8(16, 11); const b = readLane16(); console.log(a + '|' + b);")"
+    assert_eq "std_simd_js_boundary_isolation" "42|99" "$JS_ISO_OUT"
+
     "$GEISHA_BIN" --target wasm-gc -o "$TMP_DIR/t48_std_simd_wgc.wasm" "$TMP_DIR/t48_std_simd.gsa"
     assert_eq "std_simd_wasmgc" "$EXPECTED_SIMD" "$(node "$TMP_DIR/t48_std_simd_wgc.mjs")"
 
