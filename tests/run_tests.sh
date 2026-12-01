@@ -9686,4 +9686,94 @@ EOF
 "$GEISHA_BIN" --src-root "$TMP_DIR/pub_use_qual_type" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/pub_use_qual_type_bin$EXE_EXT" "$TMP_DIR/pub_use_qual_type/main.gsa"
 assert_eq "pub_use_qual_type" "ok" "$("$TMP_DIR/pub_use_qual_type_bin$EXE_EXT")"
 
+# ---- Core drift fixes, NoScoped, instance unknown method, i64ToFloat/floatToI64, panic ----
+cat > "$TMP_DIR/t_pr1_primitives.gsa" << 'EOF'
+use std.str.{intToStr, i64ToStr}
+use std.codec
+use std.result.{Ok, Err}
+
+def keepNonScoped: forall a. (NoScoped a) => a -> a = (x) -> x
+
+verified def existsDotOk(n: Int): Bool
+    requires n >= 0
+    ensures exists (k: Int). k == n
+= true
+
+def maybePanic(flag: Bool): Int =
+    if (flag) panic("boom-int") else 42
+
+def main(): Void = {
+    let big: Int64 = intToI64(1500000000) * intToI64(2);
+    let neg: Int64 = -big;
+    let fBig = i64ToFloat(big);
+    let fNeg = i64ToFloat(neg);
+    let backBig = floatToI64(fBig);
+    let backNeg = floatToI64(fNeg);
+    let decOk = match std.codec.run(std.codec.float, std.codec.VInt(big)) {
+        Ok(v) -> floatToI64(v) == big,
+        Err(_) -> false,
+    };
+    let ok = keepNonScoped(maybePanic(false)) == 42
+        && existsDotOk(3)
+        && backBig == big
+        && backNeg == neg
+        && decOk;
+    printLn(if (ok) "ok" else "fail")
+}
+EOF
+"$GEISHA_BIN" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/t_pr1_primitives$EXE_EXT" "$TMP_DIR/t_pr1_primitives.gsa"
+assert_eq "pr1_primitives_native" "ok" "$("$TMP_DIR/t_pr1_primitives$EXE_EXT")"
+if command -v node >/dev/null 2>&1; then
+    "$GEISHA_BIN" --target js -o "$TMP_DIR/t_pr1_primitives.mjs" "$TMP_DIR/t_pr1_primitives.gsa"
+    assert_eq "pr1_primitives_js" "ok" "$(node "$TMP_DIR/t_pr1_primitives.mjs")"
+    "$GEISHA_BIN" --target wasm-gc -o "$TMP_DIR/t_pr1_primitives_wgc.wasm" "$TMP_DIR/t_pr1_primitives.gsa"
+    assert_eq "pr1_primitives_wasmgc" "ok" "$(node "$TMP_DIR/t_pr1_primitives_wgc.mjs")"
+fi
+
+cat > "$TMP_DIR/t_pr1_panic.gsa" << 'EOF'
+def main(): Void = {
+    let x: Int = panic("explicit-panic-msg");
+    printLn(if (x == 0) "never" else "never")
+}
+EOF
+"$GEISHA_BIN" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/t_pr1_panic$EXE_EXT" "$TMP_DIR/t_pr1_panic.gsa"
+PANIC_OUT="$("$TMP_DIR/t_pr1_panic$EXE_EXT" 2>&1 || true)"
+if echo "$PANIC_OUT" | grep -q "Panic: explicit-panic-msg"; then
+    PASS=$((PASS + 1))
+else
+    echo "FAIL: pr1_panic_native expected 'Panic: explicit-panic-msg', got: $PANIC_OUT"
+    exit 1
+fi
+
+cat > "$TMP_DIR/t_pr1_unknown_method.gsa" << 'EOF'
+data Box(Int)
+instance Eq Box {
+    def eq(a: Box, b: Box): Bool = match (a, b) { (Box(x), Box(y)) -> x == y }
+    def bogus(a: Box): Bool = true
+}
+def main(): Void = ()
+EOF
+UNK_ERR="$("$GEISHA_BIN" check "$TMP_DIR/t_pr1_unknown_method.gsa" 2>&1 || true)"
+if echo "$UNK_ERR" | grep -q "defines unknown method 'bogus'"; then
+    PASS=$((PASS + 1))
+else
+    echo "FAIL: pr1_unknown_method expected unknown method error, got: $UNK_ERR"
+    exit 1
+fi
+
+cat > "$TMP_DIR/t_pr1_impure_contract.gsa" << 'EOF'
+use std.sync.{atomicNew, atomicStore}
+def bad(a: Int): Int
+    requires { let c = atomicNew(0); atomicStore(c, a); true }
+= a
+def main(): Void = ()
+EOF
+IMP_ERR="$("$GEISHA_BIN" check "$TMP_DIR/t_pr1_impure_contract.gsa" 2>&1 || true)"
+if echo "$IMP_ERR" | grep -q "impure"; then
+    PASS=$((PASS + 1))
+else
+    echo "FAIL: pr1_impure_contract expected impure contract error, got: $IMP_ERR"
+    exit 1
+fi
+
 echo "All $PASS end-to-end test suites passed!"
