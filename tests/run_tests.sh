@@ -10410,4 +10410,103 @@ EOF
     fi
 fi
 
+# Cell expression sugar (`cell e`, `@c`, `c <- e`) + unified prefix `=>` constraints (`def (C) => ...`, `concept (C) => ...`)
+cat > "$TMP_DIR/t_cell_sugar_and_prefix_cs.gsa" << 'EOF'
+use std.str.intToStr
+use std.map.{Map, mapNew, mapInsert, mapGet}
+use std.hash.Hash
+
+pub concept (Eq a) => MyOrd a {
+    myLt: (a, a) -> Bool
+}
+
+instance MyOrd Int {
+    def myLt(x, y) = x < y
+}
+
+pub def (Eq a) => same(x: a, y: a): Bool = x == y
+
+pub def MyOrd a => minOf(x: a, y: a): a = if (myLt(x, y)) x else y
+
+pub def (Eq k, Hash k) => lookupOr(m: Map k v, key: k, fallback: v): v = match mapGet(m, key) {
+    Some(v) -> v,
+    None -> fallback,
+}
+
+data Counter {
+    Counter { cnt: Cell Int },
+}
+
+def bump(c: Cell Int, delta: Int): Void
+    requires delta >= 0
+    ensures @c == old(@c) + delta
+= c <- @c + delta
+
+def sumTo(n: Int): Int = {
+    let acc = cell 0;
+    let i = cell 1;
+    while (@i <= n) {
+        acc <- @acc + @i;
+        i <- @i + 1
+    };
+    @acc
+}
+
+def cellAsVarName(cell: Int): Int = cell - 3
+
+def main(): Void = {
+    let s = sumTo(10);
+    let box = Counter { cnt: cell 5 };
+    bump(box.cnt, 7);
+    let nested = cell (cell 42);
+    let flag = cell false;
+    let inv = !@flag;
+    let m: Map String Int = mapNew();
+    mapInsert(m, "k", 99);
+    let v1 = lookupOr(m, "k", 0);
+    let v2 = lookupOr(m, "miss", 7);
+    let eqOk = same(3, 3) && !same(3, 4);
+    let mn = minOf(8, 2);
+    let cv = cellAsVarName(10);
+    printLn(
+        intToStr(s) + "|" + intToStr(@box.cnt) + "|" + intToStr(@@nested) + "|"
+        + (if (inv && eqOk) "ok" else "bad") + "|" + intToStr(v1) + "," + intToStr(v2)
+        + "|" + intToStr(mn) + "|" + intToStr(cv)
+    )
+}
+EOF
+"$GEISHA_BIN" --contracts=check --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/t_cell_sugar_and_prefix_cs$EXE_EXT" "$TMP_DIR/t_cell_sugar_and_prefix_cs.gsa"
+assert_eq "cell_sugar_and_prefix_constraints_native" "55|12|42|ok|99,7|2|7" "$("$TMP_DIR/t_cell_sugar_and_prefix_cs$EXE_EXT")"
+if command -v node >/dev/null 2>&1; then
+    "$GEISHA_BIN" --target js -o "$TMP_DIR/t_cell_sugar_and_prefix_cs.mjs" "$TMP_DIR/t_cell_sugar_and_prefix_cs.gsa"
+    assert_eq "cell_sugar_and_prefix_constraints_js" "55|12|42|ok|99,7|2|7" "$(node "$TMP_DIR/t_cell_sugar_and_prefix_cs.mjs")"
+fi
+
+FMT_CELL="$("$GEISHA_BIN" fmt --stdout "$TMP_DIR/t_cell_sugar_and_prefix_cs.gsa")"
+if ! printf '%s' "$FMT_CELL" | grep -q 'acc <- @acc + @i'; then
+    echo "FAIL [cell_sugar_fmt]: expected 'acc <- @acc + @i' to stay compact in geisha fmt" >&2
+    exit 1
+fi
+PASS=$((PASS + 1))
+
+DOC_CS="$("$GEISHA_BIN" doc "$TMP_DIR/t_cell_sugar_and_prefix_cs.gsa")"
+if ! printf '%s' "$DOC_CS" | grep -q 'pub def (Eq a) => same(x: a, y: a): Bool'; then
+    echo "FAIL [prefix_constraints_doc]: expected 'pub def (Eq a) => same(x: a, y: a): Bool' in geisha doc, got: $DOC_CS" >&2
+    exit 1
+fi
+PASS=$((PASS + 1))
+
+cat > "$TMP_DIR/t_cell_sugar_send_reject.gsa" << 'EOF'
+def main(): Void = {
+    let c = cell 0;
+    let _ = parTabulate(4, (i) -> @c + i);
+    ()
+}
+EOF
+if "$GEISHA_BIN" check "$TMP_DIR/t_cell_sugar_send_reject.gsa" >/dev/null 2>&1; then
+    echo "FAIL [cell_sugar_send_reject]: expected parTabulate capturing cell sugar to fail Send check" >&2
+    exit 1
+fi
+PASS=$((PASS + 1))
+
 echo "All $PASS end-to-end test suites passed!"
