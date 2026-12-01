@@ -1219,3 +1219,11 @@ int32_t gs_pipe_read(int32_t fd, void *buf, int32_t cap)
     (void)cap;
     return 0;
 }
+
+void *gs_ptr_from_int(int64_t addr)
+{
+    uint64_t u = (uint64_t)addr;
+    if (u == 0 || (u >> 32) != 0)
+        return (void *)0;
+    return (void *)(uintptr_t)(uint32_t)u;
+}
