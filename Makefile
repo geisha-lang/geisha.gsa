@@ -127,7 +127,7 @@ $(BUILD_DIR)/geisha0$(EXE_EXT): $(BUILD_DIR)/stage0.ll $(RUNTIME_LIB)
 
 stage1: $(BUILD_DIR)/geisha1$(EXE_EXT)
 
-$(BUILD_DIR)/stage1.ll: $(STAGE0_DEP) src/*.gsa geisha.toml geisha.lock | $(BUILD_DIR)
+$(BUILD_DIR)/stage1.ll: $(STAGE0_DEP) $(wildcard src/*.gsa src/*/*.gsa) geisha.toml geisha.lock | $(BUILD_DIR)
 	$(STAGE0) build -e -o $(BUILD_DIR)/stage1.ll
 
 $(BUILD_DIR)/geisha1$(EXE_EXT): $(BUILD_DIR)/stage1.ll $(RUNTIME_LIB)
@@ -135,7 +135,7 @@ $(BUILD_DIR)/geisha1$(EXE_EXT): $(BUILD_DIR)/stage1.ll $(RUNTIME_LIB)
 
 stage2: $(BUILD_DIR)/geisha2$(EXE_EXT)
 
-$(BUILD_DIR)/stage2.ll: $(BUILD_DIR)/geisha1$(EXE_EXT) src/*.gsa geisha.toml geisha.lock
+$(BUILD_DIR)/stage2.ll: $(BUILD_DIR)/geisha1$(EXE_EXT) $(wildcard src/*.gsa src/*/*.gsa) geisha.toml geisha.lock
 	$(BUILD_DIR)/geisha1$(EXE_EXT) build -e -o $(BUILD_DIR)/stage2.ll
 
 $(BUILD_DIR)/geisha2$(EXE_EXT): $(BUILD_DIR)/stage2.ll $(RUNTIME_LIB)
@@ -143,7 +143,7 @@ $(BUILD_DIR)/geisha2$(EXE_EXT): $(BUILD_DIR)/stage2.ll $(RUNTIME_LIB)
 
 stage3: $(BUILD_DIR)/geisha3$(EXE_EXT)
 
-$(BUILD_DIR)/stage3.ll: $(BUILD_DIR)/geisha2$(EXE_EXT) src/*.gsa geisha.toml geisha.lock
+$(BUILD_DIR)/stage3.ll: $(BUILD_DIR)/geisha2$(EXE_EXT) $(wildcard src/*.gsa src/*/*.gsa) geisha.toml geisha.lock
 	$(BUILD_DIR)/geisha2$(EXE_EXT) build -e -o $(BUILD_DIR)/stage3.ll
 
 $(BUILD_DIR)/geisha3$(EXE_EXT): $(BUILD_DIR)/stage3.ll $(RUNTIME_LIB)
