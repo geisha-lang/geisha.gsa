@@ -380,16 +380,18 @@ def eval_program(src: str, cfg: dict, is_core: bool, tag: str):
                 return f"[{tag}] lean geisha-check rejected valid Core IR:\n{err_chk or out_chk}\n--- SRC ---\n{src}"
             results["lean_eval"] = run_cmd([cfg["checker"], "--eval", "compute", str(gscore)])
 
-        # 3. Native -O2 --verified-opt
+        # 3. Native -O2 (with --verified-opt when z3 is available, else --contracts=erase)
         bin_o2 = tmp / f"prog_o2{EXE_EXT}"
-        cmd2 = [cfg["geisha"], "--no-cache", "-O2", "--verified-opt"]
+        cmd2 = [cfg["geisha"], "--no-cache", "-O2"]
+        cmd2.append("--verified-opt" if cfg["has_z3"] else "--contracts=erase")
         if cfg["runtime"]:
             cmd2 += ["--runtime", cfg["runtime"]]
         cmd2 += ["-o", str(bin_o2), str(gsa)]
         rc2, _, err2 = run_cmd(cmd2)
+        o2_key = "native_o2_vopt" if cfg["has_z3"] else "native_o2"
         if rc2 != 0:
-            return f"[{tag}] native -O2 --verified-opt compile failed:\n{err2}\n--- SRC ---\n{src}"
-        results["native_o2_vopt"] = run_cmd([str(bin_o2)])
+            return f"[{tag}] {o2_key} compile failed:\n{err2}\n--- SRC ---\n{src}"
+        results[o2_key] = run_cmd([str(bin_o2)])
 
         # 4. JS & WasmGC (when node is available)
         if cfg["has_node"]:
@@ -505,6 +507,7 @@ def main():
         "wasm_rt": str(Path(args.wasm_rt).resolve()) if (args.wasm_rt and Path(args.wasm_rt).is_file()) else "",
         "checker": str(Path(args.checker).resolve()) if (args.checker and Path(args.checker).is_file()) else "",
         "has_node": shutil.which("node") is not None,
+        "has_z3": shutil.which("z3") is not None,
     }
 
     t0 = time.time()
@@ -535,7 +538,7 @@ def main():
         print(f"FAIL [diff_fuzz]: {len(failures)}/{args.count} randomized programs failed", file=sys.stderr)
         sys.exit(1)
 
-    backends = ["native-O0", "native-O2+vopt"]
+    backends = ["native-O0", "native-O2+vopt" if cfg["has_z3"] else "native-O2"]
     if cfg["has_node"]:
         backends += ["js", "wasm-gc"]
         if cfg["wasm_rt"]:
