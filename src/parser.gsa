@@ -1307,7 +1307,7 @@ def parseAtomExpr(s: GsCursor, freshId: Cell Int): GsResult Form = match peekTok
                 } else if (name == "cell" && canStartCellExprArg(s, tSp.end)) {
                     commit(s);
                     let arg: Form = parseUnaryExpr(s, freshId)?;
-                    Ok(mkForm(unionSpan(tSp, arg.pos), ExApply(mkForm(tSp, ExVar("cellNew")), [arg])))
+                    Ok(mkForm(unionSpan(tSp, arg.pos), ExApply(mkForm(tSp, ExVar("$gs$cellNew")), [arg])))
                 } else if (!isUpperByte(strByteAt(name, 0)) && tryEatSym(s, "->")) {
                     commit(s);
                     let body: Form = parseExprCur(s, freshId)?;
@@ -1395,7 +1395,7 @@ def parseUnaryExpr(s: GsCursor, freshId: Cell Int): GsResult Form = match peekTo
                 consumeUnaryPrefixChar(s, sym, e.span)?;
                 commit(s);
                 let operand: Form = parseUnaryExpr(s, freshId)?;
-                Ok(mkForm(unionSpan(opSp, operand.pos), ExApply(mkForm(opSp, ExVar("cellGet")), [operand])))
+                Ok(mkForm(unionSpan(opSp, operand.pos), ExApply(mkForm(opSp, ExVar("$gs$cellGet")), [operand])))
             } else if (b0 == 45 && sym != "->") {
                 consumeUnaryPrefixChar(s, sym, e.span)?;
                 commit(s);
@@ -1486,7 +1486,7 @@ def parseExprCur(s: GsCursor, freshId: Cell Int): GsResult Form = {
                 let opSp = toAstSpan(bumpTok(s)?.span);
                 commit(s);
                 let rhs = parseExprCur(s, freshId)?;
-                Ok(mkForm(unionSpan(lhs.pos, rhs.pos), ExApply(mkForm(opSp, ExVar("cellSet")), [lhs, rhs])))
+                Ok(mkForm(unionSpan(lhs.pos, rhs.pos), ExApply(mkForm(opSp, ExVar("$gs$cellSet")), [lhs, rhs])))
             },
             _ -> Ok(lhs),
         },
@@ -2448,6 +2448,21 @@ def armsContainTry(arms: List MatchArm): Bool = match arms {
     },
 }
 
+def spanFormListContainsTry(xs: List (Span, Form)): Bool = match xs {
+    Nil -> false,
+    Cons((_, e), t) -> if (formContainsTry(e)) true else spanFormListContainsTry(t),
+}
+
+def ensuresListContainsTry(xs: List EnsuresClause): Bool = match xs {
+    Nil -> false,
+    Cons(ec, t) -> if (formContainsTry(ec.ecExpr)) true else ensuresListContainsTry(t),
+}
+
+def fnContractContainsTry(fc: FnContract): Bool =
+    spanFormListContainsTry(fc.fcRequires)
+    || ensuresListContainsTry(fc.fcEnsures)
+    || spanFormListContainsTry(fc.fcDecreases)
+
 pub def formContainsTry(f: Form): Bool = match f.node {
     ExTry(_) -> true,
     ExLit(_) -> false,
@@ -2462,8 +2477,8 @@ pub def formContainsTry(f: Form): Bool = match f.node {
     ExAbs(_, _, b) -> formContainsTry(b),
     ExBin(_, l, r) -> formContainsTry(l) || formContainsTry(r),
     ExWhile(c, b) -> formContainsTry(c) || formContainsTry(b),
-    ExContract(_, b) -> formContainsTry(b),
-    ExLoopContract(_, _, b) -> formContainsTry(b),
+    ExContract(fc, b) -> fnContractContainsTry(fc) || formContainsTry(b),
+    ExLoopContract(invs, decs, b) -> spanFormListContainsTry(invs) || spanFormListContainsTry(decs) || formContainsTry(b),
     ExLet(_, v, b) -> formContainsTry(v) || formContainsTry(b),
     ExIf(c, t, e) -> formContainsTry(c) || formContainsTry(t) || formContainsTry(e),
     ExMatch(s, arms) -> formContainsTry(s) || armsContainTry(arms),
@@ -2514,6 +2529,9 @@ data TryCtx {
         isOption: Bool,
         optionTypeNames: List String,
         resultTypeNames: List String,
+        assertShadowed: Bool,
+        assumeShadowed: Bool,
+        errors: Cell (List String),
         counter: Cell Int,
     },
 }
@@ -2527,8 +2545,214 @@ def withTryMode(ctx: TryCtx, isOpt: Bool): TryCtx =
         isOption: isOpt,
         optionTypeNames: ctx.optionTypeNames,
         resultTypeNames: ctx.resultTypeNames,
+        assertShadowed: ctx.assertShadowed,
+        assumeShadowed: ctx.assumeShadowed,
+        errors: ctx.errors,
         counter: ctx.counter,
     }
+
+def withTryShadow(ctx: TryCtx, addAssert: Bool, addAssume: Bool): TryCtx =
+    if (!addAssert && !addAssume) ctx
+    else MkTryCtx {
+        okCtor: ctx.okCtor,
+        errCtor: ctx.errCtor,
+        someCtor: ctx.someCtor,
+        noneCtor: ctx.noneCtor,
+        isOption: ctx.isOption,
+        optionTypeNames: ctx.optionTypeNames,
+        resultTypeNames: ctx.resultTypeNames,
+        assertShadowed: ctx.assertShadowed || addAssert,
+        assumeShadowed: ctx.assumeShadowed || addAssume,
+        errors: ctx.errors,
+        counter: ctx.counter,
+    }
+
+def withTryVarShadow(ctx: TryCtx, name: String): TryCtx =
+    withTryShadow(ctx, name == "assert", name == "assume")
+
+def withTryParamsShadow(ctx: TryCtx, ps: List VarDecl): TryCtx = match ps {
+    Nil -> ctx,
+    Cons(vd, rest) -> withTryParamsShadow(withTryVarShadow(ctx, vd.vname), rest),
+}
+
+def patBindsNameTry(p: Pattern, target: String): Bool = match p {
+    PatVar(nm, _) -> nm == target,
+    PatWild -> false,
+    PatLit(_) -> false,
+    PatTuple(ps) -> patListBindsNameTry(ps, target),
+    PatCtor(_, ps) -> patListBindsNameTry(ps, target),
+    PatStruct(_, fs) -> patNamedBindsNameTry(fs, target),
+}
+
+def patListBindsNameTry(ps: List Pattern, target: String): Bool = match ps {
+    Nil -> false,
+    Cons(h, t) -> if (patBindsNameTry(h, target)) true else patListBindsNameTry(t, target),
+}
+
+def patNamedBindsNameTry(fs: List (String, Pattern, Span, Bool), target: String): Bool = match fs {
+    Nil -> false,
+    Cons((_, v, _, _), t) -> if (patBindsNameTry(v, target)) true else patNamedBindsNameTry(t, target),
+}
+
+def withTryPatShadow(ctx: TryCtx, p: Pattern): TryCtx =
+    withTryShadow(ctx, patBindsNameTry(p, "assert"), patBindsNameTry(p, "assume"))
+
+def recordTryErr(ctx: TryCtx, msg: String): Void =
+    cellSet(ctx.errors, listAppend(cellGet(ctx.errors), [msg]))
+
+def findDirectTrySpanList(es: List Form): Option Span = match es {
+    Nil -> None,
+    Cons(h, t) -> match findDirectTrySpan(h) {
+        Some(sp) -> Some(sp),
+        None -> findDirectTrySpanList(t),
+    },
+}
+
+def findDirectTrySpanNamed(fs: List (String, Form)): Option Span = match fs {
+    Nil -> None,
+    Cons((_, v), t) -> match findDirectTrySpan(v) {
+        Some(sp) -> Some(sp),
+        None -> findDirectTrySpanNamed(t),
+    },
+}
+
+def findDirectTrySpanArms(arms: List MatchArm): Option Span = match arms {
+    Nil -> None,
+    Cons(a, r) -> {
+        let gHit = match a.guard {
+            Some(g) -> findDirectTrySpan(g),
+            None -> None,
+        };
+        match gHit {
+            Some(sp) -> Some(sp),
+            None -> match findDirectTrySpan(a.body) {
+                Some(sp) -> Some(sp),
+                None -> findDirectTrySpanArms(r),
+            },
+        }
+    },
+}
+
+def findDirectTrySpan(f: Form): Option Span = match f.node {
+    ExTry(_) -> Some(f.pos),
+    ExAbs(_, _, _) -> None,
+    ExLit(_) -> None,
+    ExVar(_) -> None,
+    ExField(e, _) -> findDirectTrySpan(e),
+    ExUn(_, e) -> findDirectTrySpan(e),
+    ExTuple(es) -> findDirectTrySpanList(es),
+    ExList(es) -> findDirectTrySpanList(es),
+    ExBlock(es) -> findDirectTrySpanList(es),
+    ExStructInit(_, fs) -> findDirectTrySpanNamed(fs),
+    ExApply(c, args) -> match findDirectTrySpan(c) {
+        Some(sp) -> Some(sp),
+        None -> findDirectTrySpanList(args),
+    },
+    ExBin(_, l, r) -> match findDirectTrySpan(l) {
+        Some(sp) -> Some(sp),
+        None -> findDirectTrySpan(r),
+    },
+    ExWhile(c, b) -> match findDirectTrySpan(c) {
+        Some(sp) -> Some(sp),
+        None -> findDirectTrySpan(b),
+    },
+    ExLet(_, v, b) -> match findDirectTrySpan(v) {
+        Some(sp) -> Some(sp),
+        None -> findDirectTrySpan(b),
+    },
+    ExIf(c, t, e) -> match findDirectTrySpan(c) {
+        Some(sp) -> Some(sp),
+        None -> match findDirectTrySpan(t) {
+            Some(sp) -> Some(sp),
+            None -> findDirectTrySpan(e),
+        },
+    },
+    ExMatch(s, arms) -> match findDirectTrySpan(s) {
+        Some(sp) -> Some(sp),
+        None -> findDirectTrySpanArms(arms),
+    },
+    ExContract(_, b) -> findDirectTrySpan(b),
+    ExLoopContract(_, _, b) -> findDirectTrySpan(b),
+}
+
+def checkContractFormNoTry(ctx: TryCtx, e: Form): Void =
+    match findDirectTrySpan(e) {
+        Some(sp) -> recordTryErr(ctx, formatSpanDiagHint(
+            "Contract error", sp,
+            "'?' operator is not allowed inside contract clauses",
+            "contract clauses (`requires`, `ensures`, `invariant`, `decreases`) must be pure and cannot perform early-return control flow"
+        )),
+        None -> (),
+    }
+
+def checkSpanFormListNoTry(ctx: TryCtx, xs: List (Span, Form)): Void = match xs {
+    Nil -> (),
+    Cons((_, e), r) -> { checkContractFormNoTry(ctx, e); checkSpanFormListNoTry(ctx, r) },
+}
+
+def checkEnsuresListNoTry(ctx: TryCtx, xs: List EnsuresClause): Void = match xs {
+    Nil -> (),
+    Cons(ec, r) -> { checkContractFormNoTry(ctx, ec.ecExpr); checkEnsuresListNoTry(ctx, r) },
+}
+
+def checkFnContractNoTry(ctx: TryCtx, fc: FnContract): Void = {
+    checkSpanFormListNoTry(ctx, fc.fcRequires);
+    checkEnsuresListNoTry(ctx, fc.fcEnsures);
+    checkSpanFormListNoTry(ctx, fc.fcDecreases)
+}
+
+def isUnshadowedAssertOrAssume(ctx: TryCtx, c: Form): Option String = match c.node {
+    ExVar(nm) ->
+        if (nm == "assert" && !ctx.assertShadowed) Some("assert")
+        else if (nm == "assume" && !ctx.assumeShadowed) Some("assume")
+        else None,
+    _ -> None,
+}
+
+def rejectTryInAssertOrAssume(ctx: TryCtx, nm: String, args: List Form): Void =
+    match findDirectTrySpanList(args) {
+        Some(sp) -> recordTryErr(ctx, formatSpanDiagHint(
+            "Contract error", sp,
+            "'?' operator is not allowed inside `" + nm + "(...)`",
+            "erased assertions and assumptions cannot perform early-return control flow; evaluate the '?' expression in a `let` binding before `" + nm + "(...)`"
+        )),
+        None -> (),
+    }
+
+def armGuardHasDirectTry(a: MatchArm): Bool = match a.guard {
+    Some(g) -> match findDirectTrySpan(g) { Some(_) -> true, None -> false },
+    None -> false,
+}
+
+def armsHaveGuardTry(arms: List MatchArm): Bool = match arms {
+    Nil -> false,
+    Cons(a, r) -> if (armGuardHasDirectTry(a)) true else armsHaveGuardTry(r),
+}
+
+def wildPatList(ps: List Pattern): List Pattern = match ps {
+    Nil -> Nil,
+    Cons(h, t) -> Cons(wildPat(h), wildPatList(t)),
+}
+
+def wildPatNamed(fs: List (String, Pattern, Span, Bool)): List (String, Pattern, Span, Bool) = match fs {
+    Nil -> Nil,
+    Cons((k, v, sp, sh), t) -> Cons((k, wildPat(v), sp, sh), wildPatNamed(t)),
+}
+
+def wildPat(p: Pattern): Pattern = match p {
+    PatVar(_, _) -> PatWild,
+    PatWild -> PatWild,
+    PatLit(l) -> PatLit(l),
+    PatTuple(ps) -> PatTuple(wildPatList(ps)),
+    PatCtor(cn, ps) -> PatCtor(cn, wildPatList(ps)),
+    PatStruct(cn, fs) -> PatStruct(cn, wildPatNamed(fs)),
+}
+
+def isIrrefutablePat(p: Pattern): Bool = match p {
+    PatVar(_, _) -> true,
+    PatWild -> true,
+    _ -> false,
+}
 
 def headTypeConName(ty: Type): Option String = match ty {
     TyCon(nm) -> Some(nm),
@@ -2695,25 +2919,33 @@ def desugarNonResultExpr(ctx: TryCtx, f: Form): Form = {
                 Some(_) -> rt,
                 None -> match f.annot { Some(sc) -> schemeRetTypeOpt(sc), None -> None },
             };
-            let bodyCtx = selectScopeTryCtx(ctx, effRt, body);
+            let bodyCtx = withTryParamsShadow(selectScopeTryCtx(ctx, effRt, body), ps);
             ExAbs(ps, rt, desugarResultScope(bodyCtx, body))
         },
         ExWhile(c, b) -> ExWhile(desugarNonResultExpr(ctx, c), desugarNonResultExpr(ctx, b)),
-        ExContract(fc, b) -> ExContract(fc, desugarResultScope(ctx, b)),
-        ExLoopContract(invs, decs, b) -> ExLoopContract(invs, decs, desugarNonResultExpr(ctx, b)),
+        ExContract(fc, b) -> {
+            checkFnContractNoTry(ctx, fc);
+            ExContract(fc, desugarResultScope(ctx, b))
+        },
+        ExLoopContract(invs, decs, b) -> {
+            checkSpanFormListNoTry(ctx, invs);
+            checkSpanFormListNoTry(ctx, decs);
+            ExLoopContract(invs, decs, desugarNonResultExpr(ctx, b))
+        },
         ExIf(c, t, e) -> ExIf(desugarNonResultExpr(ctx, c), desugarNonResultExpr(ctx, t), desugarNonResultExpr(ctx, e)),
-        ExLet(vd, v, b) -> ExLet(vd, desugarNonResultExpr(ctx, v), desugarNonResultExpr(ctx, b)),
+        ExLet(vd, v, b) -> ExLet(vd, desugarNonResultExpr(ctx, v), desugarNonResultExpr(withTryVarShadow(ctx, vd.vname), b)),
         ExMatch(s, arms) -> {
             let newArms = cellNew(Nil);
             let cur = cellNew(arms);
             while (match cellGet(cur) { Nil -> false, _ -> true }) {
                 match cellGet(cur) {
                     Cons(a, r) -> {
+                        let armCtx = withTryPatShadow(ctx, a.pat);
                         let ng = match a.guard {
-                            Some(g) -> Some(desugarNonResultExpr(ctx, g)),
+                            Some(g) -> Some(desugarNonResultExpr(armCtx, g)),
                             None -> None,
                         };
-                        let na = MkMatchArm { pat: a.pat, guard: ng, body: desugarNonResultExpr(ctx, a.body) };
+                        let na = MkMatchArm { pat: a.pat, guard: ng, body: desugarNonResultExpr(armCtx, a.body) };
                         cellSet(newArms, listAppend(cellGet(newArms), [na]));
                         cellSet(cur, r)
                     },
@@ -2726,7 +2958,13 @@ def desugarNonResultExpr(ctx: TryCtx, f: Form): Form = {
         ExTuple(es) -> ExTuple(desugarNonResultList(ctx, es)),
         ExList(es) -> ExList(desugarNonResultList(ctx, es)),
         ExStructInit(c, fs) -> ExStructInit(c, desugarNonResultNamed(ctx, fs)),
-        ExApply(c, args) -> ExApply(desugarNonResultExpr(ctx, c), desugarNonResultList(ctx, args)),
+        ExApply(c, args) -> {
+            match isUnshadowedAssertOrAssume(ctx, c) {
+                Some(nm) -> rejectTryInAssertOrAssume(ctx, nm, args),
+                None -> (),
+            };
+            ExApply(desugarNonResultExpr(ctx, c), desugarNonResultList(ctx, args))
+        },
         ExBin(op, l, r) -> ExBin(op, desugarNonResultExpr(ctx, l), desugarNonResultExpr(ctx, r)),
         ExUn(op, e) -> ExUn(op, desugarNonResultExpr(ctx, e)),
         ExField(e, nm) -> ExField(desugarNonResultExpr(ctx, e), nm),
@@ -2780,10 +3018,16 @@ def extractValueTries(ctx: TryCtx, f: Form, binds: Cell (List (Bool, String, Spa
         let cr = extractValueTries(ctx, r, binds);
         MkForm { pos: f.pos, ty: f.ty, annot: f.annot, node: ExBin(op, cl, cr) }
     },
-    ExApply(c, args) -> {
-        let cc = extractValueTryOrdered(ctx, c, listContainsTry(args), binds);
-        let cargs = extractTriesInList(ctx, args, binds);
-        MkForm { pos: f.pos, ty: f.ty, annot: f.annot, node: ExApply(cc, cargs) }
+    ExApply(c, args) -> match isUnshadowedAssertOrAssume(ctx, c) {
+        Some(nm) -> {
+            rejectTryInAssertOrAssume(ctx, nm, args);
+            MkForm { pos: f.pos, ty: f.ty, annot: f.annot, node: ExApply(c, desugarNonResultList(ctx, args)) }
+        },
+        None -> {
+            let cc = extractValueTryOrdered(ctx, c, listContainsTry(args), binds);
+            let cargs = extractTriesInList(ctx, args, binds);
+            MkForm { pos: f.pos, ty: f.ty, annot: f.annot, node: ExApply(cc, cargs) }
+        },
     },
     ExTuple(es) -> MkForm { pos: f.pos, ty: f.ty, annot: f.annot, node: ExTuple(extractTriesInList(ctx, es, binds)) },
     ExList(es) -> MkForm { pos: f.pos, ty: f.ty, annot: f.annot, node: ExList(extractTriesInList(ctx, es, binds)) },
@@ -2793,7 +3037,7 @@ def extractValueTries(ctx: TryCtx, f: Form, binds: Cell (List (Bool, String, Spa
             Some(_) -> rt,
             None -> match f.annot { Some(sc) -> schemeRetTypeOpt(sc), None -> None },
         };
-        let bodyCtx = selectScopeTryCtx(ctx, effRt, body);
+        let bodyCtx = withTryParamsShadow(selectScopeTryCtx(ctx, effRt, body), ps);
         MkForm { pos: f.pos, ty: f.ty, annot: f.annot, node: ExAbs(ps, rt, desugarResultScope(bodyCtx, body)) }
     },
     ExIf(c, t, e) ->
@@ -2859,7 +3103,7 @@ def sequenceVoidBeforeResult(ctx: TryCtx, stmt: Form, cont: Form): Form = {
             ExLet(vd, val, body) -> {
                 let binds = cellNew(Nil);
                 let cleanVal = extractValueTries(ctx, val, binds);
-                let nextCont = sequenceVoidBeforeResult(ctx, body, cont);
+                let nextCont = sequenceVoidBeforeResult(withTryVarShadow(ctx, vd.vname), body, cont);
                 wrapTryBinds(ctx, cellGet(binds), mkForm(sp, ExLet(vd, cleanVal, nextCont)))
             },
             ExBlock(items) -> {
@@ -2879,7 +3123,11 @@ def sequenceVoidBeforeResult(ctx: TryCtx, stmt: Form, cont: Form): Form = {
             },
             ExWhile(wcond, wbody) -> {
                 let (invs, decs, innerBody) = match wbody.node {
-                    ExLoopContract(is, ds, b) -> (is, ds, b),
+                    ExLoopContract(is, ds, b) -> {
+                        checkSpanFormListNoTry(ctx, is);
+                        checkSpanFormListNoTry(ctx, ds);
+                        (is, ds, b)
+                    },
                     _ -> (Nil, Nil, wbody),
                 };
                 let loopName = freshTryHelper(ctx, "try_while");
@@ -2943,23 +3191,44 @@ def sequenceVoidBeforeResult(ctx: TryCtx, stmt: Form, cont: Form): Form = {
                 let callJoin = mkForm(sPos, ExApply(mkForm(sPos, ExVar(joinName)), Nil));
                 let binds = cellNew(Nil);
                 let cs = extractValueTries(ctx, scrut, binds);
-                let cleanArms = cellNew(Nil);
-                let cur = cellNew(arms);
-                while (match cellGet(cur) { Nil -> false, _ -> true }) {
-                    match cellGet(cur) {
-                        Cons(a, r) -> {
-                            let ng = match a.guard {
-                                Some(g) -> Some(desugarNonResultExpr(ctx, g)),
-                                None -> None,
-                            };
-                            let nb = sequenceVoidBeforeResult(ctx, a.body, callJoin);
-                            cellSet(cleanArms, listAppend(cellGet(cleanArms), [MkMatchArm { pat: a.pat, guard: ng, body: nb }]));
-                            cellSet(cur, r)
-                        },
-                        Nil -> (),
-                    }
+                let mf = if (!armsHaveGuardTry(arms)) {
+                    let cleanArms = cellNew(Nil);
+                    let cur = cellNew(arms);
+                    while (match cellGet(cur) { Nil -> false, _ -> true }) {
+                        match cellGet(cur) {
+                            Cons(a, r) -> {
+                                let armCtx = withTryPatShadow(ctx, a.pat);
+                                let ng = match a.guard {
+                                    Some(g) -> Some(desugarNonResultExpr(armCtx, g)),
+                                    None -> None,
+                                };
+                                let nb = sequenceVoidBeforeResult(armCtx, a.body, callJoin);
+                                cellSet(cleanArms, listAppend(cellGet(cleanArms), [MkMatchArm { pat: a.pat, guard: ng, body: nb }]));
+                                cellSet(cur, r)
+                            },
+                            Nil -> (),
+                        }
+                    };
+                    wrapTryBinds(ctx, cellGet(binds), mkForm(sPos, ExMatch(cs, cellGet(cleanArms))))
+                } else {
+                    let seqArms = cellNew(Nil);
+                    let cur = cellNew(arms);
+                    while (match cellGet(cur) { Nil -> false, _ -> true }) {
+                        match cellGet(cur) {
+                            Cons(a, r) -> {
+                                let armCtx = withTryPatShadow(ctx, a.pat);
+                                let nb = sequenceVoidBeforeResult(armCtx, a.body, callJoin);
+                                cellSet(seqArms, listAppend(cellGet(seqArms), [MkMatchArm { pat: a.pat, guard: a.guard, body: nb }]));
+                                cellSet(cur, r)
+                            },
+                            Nil -> (),
+                        }
+                    };
+                    let scrutName = freshTryHelper(ctx, "try_scrut");
+                    let scrutVar = mkForm(cs.pos, ExVar(scrutName));
+                    let lowered = desugarMatchArmsWithGuardTries(ctx, sPos, scrutVar, cellGet(seqArms), Nil, None);
+                    wrapTryBinds(ctx, cellGet(binds), mkForm(sPos, ExLet(MkVarDecl { vname: scrutName, vscm: ScmSlot }, cs, lowered)))
                 };
-                let mf = wrapTryBinds(ctx, cellGet(binds), mkForm(sPos, ExMatch(cs, cellGet(cleanArms))));
                 let joinLam = mkForm(sp, ExAbs(Nil, None, cont));
                 mkForm(sp, ExLet(MkVarDecl { vname: joinName, vscm: ScmSlot }, joinLam, mf))
             },
@@ -2976,6 +3245,83 @@ def sequenceVoidBeforeResult(ctx: TryCtx, stmt: Form, cont: Form): Form = {
     }
 }
 
+def desugarMatchArmsWithGuardTries(
+    ctx: TryCtx,
+    sp: Span,
+    scrutVar: Form,
+    arms: List MatchArm,
+    handledPats: List Pattern,
+    fallNameOpt: Option String
+): Form = {
+    let prefixArms = cellNew(Nil);
+    let nextHandled = cellNew(handledPats);
+    let hitArm: Cell (Option (MatchArm, List MatchArm)) = cellNew(None);
+    let cur = cellNew(arms);
+    while (match cellGet(cur) { Nil -> false, _ -> match cellGet(hitArm) { None -> true, Some(_) -> false } }) {
+        match cellGet(cur) {
+            Cons(a, r) -> {
+                if (armGuardHasDirectTry(a)) {
+                    cellSet(hitArm, Some((a, r)))
+                } else {
+                    let armCtx = withTryPatShadow(ctx, a.pat);
+                    let ng = match a.guard {
+                        Some(g) -> Some(desugarNonResultExpr(armCtx, g)),
+                        None -> {
+                            cellSet(nextHandled, listAppend(cellGet(nextHandled), [wildPat(a.pat)]));
+                            None
+                        },
+                    };
+                    let na = MkMatchArm { pat: a.pat, guard: ng, body: desugarResultScope(armCtx, a.body) };
+                    cellSet(prefixArms, listAppend(cellGet(prefixArms), [na]));
+                    cellSet(cur, r)
+                }
+            },
+            Nil -> (),
+        }
+    };
+    match cellGet(hitArm) {
+        None -> {
+            let finalArms = cellNew(cellGet(prefixArms));
+            match fallNameOpt {
+                Some(fallNm) -> {
+                    let callSelf = mkForm(sp, ExApply(mkForm(sp, ExVar(fallNm)), Nil));
+                    let cp = cellNew(cellGet(nextHandled));
+                    while (match cellGet(cp) { Nil -> false, _ -> true }) {
+                        match cellGet(cp) {
+                            Cons(hp, rp) -> {
+                                cellSet(finalArms, listAppend(cellGet(finalArms), [MkMatchArm { pat: hp, guard: None, body: callSelf }]));
+                                cellSet(cp, rp)
+                            },
+                            Nil -> (),
+                        }
+                    }
+                },
+                None -> (),
+            };
+            mkForm(sp, ExMatch(scrutVar, cellGet(finalArms)))
+        },
+        Some((armK, suffixArms)) -> {
+            let fallName = freshTryHelper(ctx, "try_fall");
+            let callFall = mkForm(sp, ExApply(mkForm(sp, ExVar(fallName)), Nil));
+            let restMatch = desugarMatchArmsWithGuardTries(ctx, sp, scrutVar, suffixArms, cellGet(nextHandled), Some(fallName));
+            let fallLam = mkForm(sp, ExAbs(Nil, None, restMatch));
+            let gK = match armK.guard {
+                Some(g) -> g,
+                None -> mkForm(sp, ExLit(LitBool(true))),
+            };
+            let armCtx = withTryPatShadow(ctx, armK.pat);
+            let armIf = desugarResultScope(armCtx, mkForm(unionSpan(gK.pos, armK.body.pos), ExIf(gK, armK.body, callFall)));
+            let rewrittenArmK = MkMatchArm { pat: armK.pat, guard: None, body: armIf };
+            let outerArms = if (isIrrefutablePat(armK.pat)) {
+                listAppend(cellGet(prefixArms), [rewrittenArmK])
+            } else {
+                listAppend(cellGet(prefixArms), [rewrittenArmK, MkMatchArm { pat: PatWild, guard: None, body: callFall }])
+            };
+            mkForm(sp, ExLet(MkVarDecl { vname: fallName, vscm: ScmSlot }, fallLam, mkForm(sp, ExMatch(scrutVar, outerArms))))
+        },
+    }
+}
+
 def desugarResultScope(ctx: TryCtx, f: Form): Form =
     if (!formContainsTry(f)) f
     else match f.node {
@@ -2984,13 +3330,13 @@ def desugarResultScope(ctx: TryCtx, f: Form): Form =
                 Some(_) -> rt,
                 None -> match f.annot { Some(sc) -> schemeRetTypeOpt(sc), None -> None },
             };
-            let bodyCtx = selectScopeTryCtx(ctx, effRt, body);
+            let bodyCtx = withTryParamsShadow(selectScopeTryCtx(ctx, effRt, body), ps);
             MkForm { pos: f.pos, ty: f.ty, annot: f.annot, node: ExAbs(ps, rt, desugarResultScope(bodyCtx, body)) }
         },
         ExLet(vd, val, body) -> {
             let binds = cellNew(Nil);
             let cleanVal = extractValueTries(ctx, val, binds);
-            let cleanBody = desugarResultScope(ctx, body);
+            let cleanBody = desugarResultScope(withTryVarShadow(ctx, vd.vname), body);
             let rebuilt = MkForm { pos: f.pos, ty: f.ty, annot: f.annot, node: ExLet(vd, cleanVal, cleanBody) };
             wrapTryBinds(ctx, cellGet(binds), rebuilt)
         },
@@ -3023,29 +3369,40 @@ def desugarResultScope(ctx: TryCtx, f: Form): Form =
             let rebuilt = MkForm { pos: f.pos, ty: f.ty, annot: f.annot, node: ExIf(cc, ct, ce) };
             wrapTryBinds(ctx, cellGet(binds), rebuilt)
         },
-        ExContract(fc, innerBody) ->
-            MkForm { pos: f.pos, ty: f.ty, annot: f.annot, node: ExContract(fc, desugarResultScope(ctx, innerBody)) },
+        ExContract(fc, innerBody) -> {
+            checkFnContractNoTry(ctx, fc);
+            MkForm { pos: f.pos, ty: f.ty, annot: f.annot, node: ExContract(fc, desugarResultScope(ctx, innerBody)) }
+        },
         ExMatch(scrut, arms) -> {
             let binds = cellNew(Nil);
             let cs = extractValueTries(ctx, scrut, binds);
-            let cleanArms = cellNew(Nil);
-            let cur = cellNew(arms);
-            while (match cellGet(cur) { Nil -> false, _ -> true }) {
-                match cellGet(cur) {
-                    Cons(a, r) -> {
-                        let ng = match a.guard {
-                            Some(g) -> Some(desugarNonResultExpr(ctx, g)),
-                            None -> None,
-                        };
-                        let na = MkMatchArm { pat: a.pat, guard: ng, body: desugarResultScope(ctx, a.body) };
-                        cellSet(cleanArms, listAppend(cellGet(cleanArms), [na]));
-                        cellSet(cur, r)
-                    },
-                    Nil -> (),
-                }
-            };
-            let rebuilt = MkForm { pos: f.pos, ty: f.ty, annot: f.annot, node: ExMatch(cs, cellGet(cleanArms)) };
-            wrapTryBinds(ctx, cellGet(binds), rebuilt)
+            if (!armsHaveGuardTry(arms)) {
+                let cleanArms = cellNew(Nil);
+                let cur = cellNew(arms);
+                while (match cellGet(cur) { Nil -> false, _ -> true }) {
+                    match cellGet(cur) {
+                        Cons(a, r) -> {
+                            let armCtx = withTryPatShadow(ctx, a.pat);
+                            let ng = match a.guard {
+                                Some(g) -> Some(desugarNonResultExpr(armCtx, g)),
+                                None -> None,
+                            };
+                            let na = MkMatchArm { pat: a.pat, guard: ng, body: desugarResultScope(armCtx, a.body) };
+                            cellSet(cleanArms, listAppend(cellGet(cleanArms), [na]));
+                            cellSet(cur, r)
+                        },
+                        Nil -> (),
+                    }
+                };
+                let rebuilt = MkForm { pos: f.pos, ty: f.ty, annot: f.annot, node: ExMatch(cs, cellGet(cleanArms)) };
+                wrapTryBinds(ctx, cellGet(binds), rebuilt)
+            } else {
+                let scrutName = freshTryHelper(ctx, "try_scrut");
+                let scrutVar = mkForm(cs.pos, ExVar(scrutName));
+                let lowered = desugarMatchArmsWithGuardTries(ctx, f.pos, scrutVar, arms, Nil, None);
+                let rebuilt = MkForm { pos: f.pos, ty: f.ty, annot: f.annot, node: ExLet(MkVarDecl { vname: scrutName, vscm: ScmSlot }, cs, lowered) };
+                wrapTryBinds(ctx, cellGet(binds), rebuilt)
+            }
         },
         _ -> {
             let binds = cellNew(Nil);
@@ -3061,7 +3418,10 @@ pub def desugarTryInDef(
     someCtor: String,
     noneCtor: String,
     optionTypeNames: List String,
-    resultTypeNames: List String
+    resultTypeNames: List String,
+    assertShadowed: Bool,
+    assumeShadowed: Bool,
+    errsOut: Cell (List String)
 ): Def =
     if (!defContainsTry(d)) d
     else {
@@ -3073,6 +3433,9 @@ pub def desugarTryInDef(
             isOption: false,
             optionTypeNames: optionTypeNames,
             resultTypeNames: resultTypeNames,
+            assertShadowed: assertShadowed,
+            assumeShadowed: assumeShadowed,
+            errors: errsOut,
             counter: cellNew(0),
         };
         match d.item {
