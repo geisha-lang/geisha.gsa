@@ -517,7 +517,13 @@ def variantListUsesAnyName(vs: List VariantDef, names: List String): Bool = matc
 
 def methodDeclListUsesAnyName(ms: List MethodDecl, names: List String): Bool = match ms {
     Nil -> false,
-    Cons(m, r) -> if (schemeUsesAnyName(m.mty, names)) true else methodDeclListUsesAnyName(r, names),
+    Cons(m, r) -> {
+        let defUses = match m.mdefault {
+            Some(body) -> formUsesAnyName(body, names),
+            None -> false,
+        };
+        if (schemeUsesAnyName(m.mty, names) || defUses) true else methodDeclListUsesAnyName(r, names)
+    },
 }
 
 def methodImplListUsesAnyName(ms: List MethodImpl, names: List String): Bool = match ms {
@@ -775,6 +781,21 @@ def collectCandidateModPathsFromMod(m: LoadedMod): List (List String) = {
             Cons((_, d), r) -> {
                 match d.item {
                     ItForm(f) -> collectExprChainsInForm(f, Nil, exprChains),
+                    ItConcept(_, _, _, ms) -> {
+                        let cm = cellNew(ms);
+                        while (match cellGet(cm) { Nil -> false, _ -> true }) {
+                            match cellGet(cm) {
+                                Cons(md, rm) -> {
+                                    match md.mdefault {
+                                        Some(body) -> collectExprChainsInForm(body, Nil, exprChains),
+                                        None -> (),
+                                    };
+                                    cellSet(cm, rm)
+                                },
+                                Nil -> (),
+                            }
+                        }
+                    },
                     ItInstance(_, _, _, ms) -> {
                         let cm = cellNew(ms);
                         while (match cellGet(cm) { Nil -> false, _ -> true }) {
@@ -1755,7 +1776,11 @@ def rewriteDefInMod(ctx: ModRewriteCtx, d: Def): Def = {
                 match cellGet(cur) {
                     Cons(m, r) -> {
                         let qmn = match mapGet(ctx.valMap, m.mname) { Some(q) -> q, None -> m.mname };
-                        cellSet(newMs, listAppend(cellGet(newMs), [MkMethodDecl { mname: qmn, mty: rewriteSchemeInMod(ctx, m.mty) }]));
+                        let rwDefault = match m.mdefault {
+                            Some(body) -> Some(rewriteFormInMod(ctx, body, Nil)),
+                            None -> None,
+                        };
+                        cellSet(newMs, listAppend(cellGet(newMs), [MkMethodDecl { mname: qmn, mty: rewriteSchemeInMod(ctx, m.mty), mdefault: rwDefault }]));
                         cellSet(cur, r)
                     },
                     Nil -> (),
@@ -1933,6 +1958,9 @@ def compileLoadedCache(
                     Some(p) -> p,
                     None -> fallbackRoot,
                 };
+                if (mapContains(cache, "std.option") && mk != "std.option" && moduleNeedsStdOption(m.defs)) {
+                    cellSet(deps, addUniqueStr(cellGet(deps), "std.option"))
+                } else ();
                 if (mapContains(cache, "std.result") && mk != "std.result" && moduleUsesTry(m.defs)) {
                     cellSet(deps, addUniqueStr(cellGet(deps), "std.result"))
                 } else ();
@@ -2314,6 +2342,57 @@ def compileLoadedCache(
                                     Some(q) -> q,
                                     None -> if (mapContains(avail, "std.result.Err") && !mapContains(avail, "Err")) "std.result.Err" else "Err",
                                 };
+                                let someCtor = match mapGet(ctorMap, "Some") {
+                                    Some(q) -> q,
+                                    None -> if (mapContains(avail, "std.option.Some") && !mapContains(avail, "Some")) "std.option.Some" else "Some",
+                                };
+                                let noneCtor = match mapGet(ctorMap, "None") {
+                                    Some(q) -> q,
+                                    None -> if (mapContains(avail, "std.option.None") && !mapContains(avail, "None")) "std.option.None" else "None",
+                                };
+                                let optionTypeNames = cellNew(["Option", "std.option.Option"]);
+                                let resultTypeNames = cellNew(["Result", "std.result.Result"]);
+                                let scanAl = cellNew(m.defs);
+                                while (match cellGet(scanAl) { Nil -> false, _ -> true }) {
+                                    match cellGet(scanAl) {
+                                        Cons((_, ad), rAl) -> {
+                                            match ad.item {
+                                                ItAlias(_, scm) -> {
+                                                    let recHead = (t: Type) -> {
+                                                        let c = cellNew(t);
+                                                        let go = cellNew(true);
+                                                        while (cellGet(go)) {
+                                                            match cellGet(c) {
+                                                                TyComp(b, _) -> cellSet(c, b),
+                                                                _ -> cellSet(go, false),
+                                                            }
+                                                        };
+                                                        match cellGet(c) {
+                                                            TyCon(nm) -> nm,
+                                                            _ -> "",
+                                                        }
+                                                    };
+                                                    let hd = match scm {
+                                                        ScmMono(bt) -> recHead(bt),
+                                                        ScmPoly(_, bt) -> recHead(bt),
+                                                        ScmPolyConstrained(_, _, bt) -> recHead(bt),
+                                                        ScmSlot -> "",
+                                                    };
+                                                    if (listContainsStr(cellGet(optionTypeNames), hd)) {
+                                                        cellSet(optionTypeNames, addUniqueStr(cellGet(optionTypeNames), ad.ident))
+                                                    } else if (listContainsStr(cellGet(resultTypeNames), hd)) {
+                                                        cellSet(resultTypeNames, addUniqueStr(cellGet(resultTypeNames), ad.ident))
+                                                    } else ()
+                                                },
+                                                _ -> (),
+                                            };
+                                            cellSet(scanAl, rAl)
+                                        },
+                                        Nil -> (),
+                                    }
+                                };
+                                let optTypeList = cellGet(optionTypeNames);
+                                let resTypeList = cellGet(resultTypeNames);
 
                                 let errsCell: Cell (List String) = cellNew(Nil);
                                 let rctx = MkModRewriteCtx {
@@ -2334,7 +2413,7 @@ def compileLoadedCache(
                                 while (match cellGet(curDefs) { Nil -> false, _ -> true }) {
                                     match cellGet(curDefs) {
                                         Cons((_, rawDef), rDef) -> {
-                                            let desugared = desugarTryInDef(rawDef, okCtor, errCtor);
+                                            let desugared = desugarTryInDef(rawDef, okCtor, errCtor, someCtor, noneCtor, optTypeList, resTypeList);
                                             let rw = rewriteDefInMod(rctx, desugared);
                                             match rw.item {
                                                 ItAlias(_, ScmMono(bodyTy)) -> mapInsert(aliasBodies, rw.ident, bodyTy),

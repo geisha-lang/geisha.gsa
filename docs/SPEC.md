@@ -68,7 +68,7 @@ use      mod      open     as       true     false    Void
 
 ### 2.5 Symbolic Operators
 Operator characters: `! # $ % & * + - / : < = > ? @ \ ^ | ~`.
-- Standalone `?` (not followed by `?`, `>`, `=`, `:`) is lexed as `TkQuestion` (Result early-return operator).
+- Standalone `?` (not followed by `?`, `>`, `=`, `:`) is lexed as `TkQuestion` (`Result`/`Option` early-return operator).
 - Reserved non-definable tokens: `=`, `:`, `->`, `=>`, `==>`, `<==>`, `&&`, `||`, `!`, `?`.
 - All other operator sequences can be defined as custom functions using parenthesized names: `def (|>)(x, f) = f(x)`.
 
@@ -106,7 +106,7 @@ A block `{ s1; s2; expr }` evaluates statements separated by `;` and yields the 
   ```
 - Lambda: `(x, y) -> x + y` or `x -> x + 1`.
 - Operator sections / values: `(+)`, `(<|)` treat an infix operator as a first-class 2-argument function.
-- Error propagation (`?`): `expr?` unwraps `Ok(v)` or early-returns `Err(e)` from the enclosing function returning `Result _ E`.
+- Error / absence propagation (`?`): `expr?` unwraps `Ok(v)` or early-returns `Err(e)` from an enclosing function returning `Result _ E`, and unwraps `Some(v)` or early-returns `None` from an enclosing function returning `Option _` (preserving strict left-to-right argument evaluation order).
 
 ### 3.4 Data Construction & Field Projection
 - Tuple: `(a, b, c)`
@@ -215,6 +215,12 @@ pub concept Collect c e | c -> e {
     empty: () -> c,
     insert: (c, e) -> c,
 }
+
+// Concept default methods (automatically inherited by instances unless overridden)
+pub concept Greet a {
+    greet: a -> String,
+    def greetLoud(x: a): String = greet(x) + "!"
+}
 ```
 
 ### 6.2 Built-in Operator Concepts
@@ -236,8 +242,9 @@ pub data User : Eq, Ord {
 pub instance Eq User
 ```
 
-### 6.4 Orphan Rule
-In library packages, an `instance C T1 ... Tn` is valid **only if** the current package owns the Concept `C` or at least one of the head type constructors `T1 ... Tn`. Violations are rejected at load/check time.
+### 6.4 Coherence & Orphan Rule
+- **Coherence (No Overlapping Instances)**: Two instances for the same Concept whose head type arguments unify (including duplicate instances or overlaps with built-in instances) are rejected with a compile-time type error.
+- **Orphan Rule**: In library packages, an `instance C T1 ... Tn` is valid **only if** the current package owns the Concept `C` or at least one of the head type constructors `T1 ... Tn`. Violations are rejected at load/check time.
 
 ---
 

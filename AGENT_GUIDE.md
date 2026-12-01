@@ -45,7 +45,7 @@ Geisha (`.gsa`) is a statically typed, Hindley-Milner functional-imperative lang
 | `x :: xs` / `[]` | `Cons(x, xs)` / `Nil` (list literals `[1, 2, 3]` work; empty is `Nil` or `[]`) |
 | Trailing `;` on final block expression `{ a; b; }` | `{ a; b }` (`;` separates statements; last item in `{ ... }` must be an expression with no trailing `;`) |
 | Creating `mod.gsa` or `mod foo;` boilerplate | Path-as-module: just write `use foo.bar.{baz}` and place `foo/bar.gsa` |
-| `return Err(e)` | Early return only via `?` on `Result`; otherwise `if`/`match` expressions |
+| `return Err(e)` | Early return only via `?` on `Result` or `Option`; otherwise `if`/`match` expressions |
 | `Array a` | `MutArray a` (`arrayNew`, `arrayGet`, `arraySet`, `arrayLen`, `arrayFreeze`) or `ImmArray a` |
 | `open foo.bar` | `use foo.bar.*` (`open` is deprecated) |
 | `ptrOffset64(ptrNull(), addr)` / `Some(ptrNull())` | Use `Option Ptr` (zero-cost C `void*` null niche: `None` = `NULL`) or `sys.ffi.ptrFromInt(addr)` (`Int64 -> Option Ptr`) |
@@ -84,7 +84,7 @@ def sumTo(n: Int): Int = {
 - `Cell` expression sugar: `cell e` (`cellNew(e)`; write `cell (e)` with a space so `cell(e)` stays a regular function call), `@c` (`cellGet(c)`), and `c <- e` (`cellSet(c, e)`) preserve exact `Cell a` types, `Send` checks, escape-analysis stack allocation, and `old(@c)` contracts.
 - Destructuring `let`: `let (a, b) = pair;` and `let Point { x, y } = p;`.
 - Lambdas: `(x, y) -> x + y`, `(x: Int) -> x + 1`, or unparenthesized single-arg `x -> x + 1`.
-- `?` operator: unwraps `Ok(v)` or early-returns `Err(e)` inside a function returning `Result _ E` (preserving strict left-to-right argument evaluation order).
+- `?` operator: unwraps `Ok(v)` (or early-returns `Err(e)`) inside a function returning `Result _ E`, and unwraps `Some(v)` (or early-returns `None`) inside a function returning `Option _` (preserving strict left-to-right argument evaluation order).
 - Pattern guards: `Some(x) if (x > 0) -> x`.
 
 ### Algebraic Data Types, Records & Generic Deriving
@@ -117,12 +117,14 @@ pub type StrPair = (String, String)
 
 ### Concepts & Instances (Typeclasses)
 ```geisha
-pub concept Show a {
-    show: a -> String
+pub concept Greet a {
+    greet: a -> String,
+    def greetLoud(x: a): String = greet(x) + "!"   // default method (inherited or overridden)
 }
 
-pub instance Show Int {
-    def show(x: Int): String = intToStr(x)
+pub instance Greet String {
+    def greet(s: String): String = "hello, " + s
+    // greetLoud is synthesized automatically unless overridden
 }
 
 // Constrained polymorphic function & superclass concept (unified prefix `=>`; annotate param & return types)
@@ -132,7 +134,8 @@ pub def (Eq k, Hash k) => lookupOr(m: Map k v, key: k, fallback: v): v = ...
 // Multi-param concepts support functional dependencies (`| a b -> c`)
 ```
 - Arithmetic/comparison/bitwise operators are backed by open Concepts (`Add`, `Sub`, `Mul`, `Div`, `Eq`, `Ord`, etc.).
-- **Orphan Rule**: In library packages, an `instance Concept Type` must be defined in the package that defines either `Concept` or `Type`.
+- **Default Methods**: Concepts may provide default method bodies (`def method(x: a): Ret = ...`); instances inherit defaults automatically for omitted methods or override them explicitly.
+- **Coherence & Orphan Rule**: Duplicate or overlapping instances for the same concept (including overlaps with built-in instances) are rejected at compile time. In library packages, an `instance Concept Type` must be defined in the package that defines either `Concept` or `Type`.
 
 ### Modules & Imports
 - **Path-as-module**: `use pkg.sub.mod.{sym1, sym2 as s2}` loads `pkg/sub/mod.gsa` on demand (no `mod.gsa` required).
