@@ -368,10 +368,7 @@ pub def tryEmitBuiltinWgc(
         emitHostImportCall(fctx, "geisha.math_pow");
         bufPushByte(c, 0xB6);
         true
-    } else if (name == "ptrNull") {
-        bufPushByte(c, 0xD0); emitSleb(c, 1);
-        true
-    } else if (name == "ptrIsNull") {
+    } else if (name == "__ptrIsNull") {
         emitHookVal(hooks, fctx, nthArgTerm(args, 0), locals);
         bufPushByte(c, 0xD1);
         true
@@ -621,7 +618,7 @@ pub def tryEmitBuiltinWgc(
         };
         bufPushByte(c, 0x10); emitUleb(c, h);
         true
-    } else if (name == "foreignPtrNew" || name == "cFnPtr" || name == "cFnPtrTyped" || name == "cFnPtrRaw" || name == "__blackBox") {
+    } else if (name == "foreignPtrNew" || name == "foreignPtrBorrowed" || name == "cFnPtr" || name == "cFnPtrTyped" || name == "cFnPtrRaw" || name == "__blackBox") {
         let emitExpr = hooks.wehEmitExpr;
         emitExpr(fctx, nthArgTerm(args, 0), locals, false);
         true
@@ -722,6 +719,68 @@ pub def tryEmitBuiltinWgc(
     }
 }
 
+def wgcFindVarTyIdx(vs: List (Int, Int, List WgcValType), targetTag: Int): Int = match vs {
+    Nil -> 0,
+    Cons((tg, idx, _), rest) -> if (tg == targetTag) idx else wgcFindVarTyIdx(rest, targetTag),
+}
+
+def wgcIsPtrSingleField(ts: List Type, tps: List String, targs: List Type): Bool = match ts {
+    Cons(ft, Nil) -> {
+        let sub = buildPairMap(tps, targs);
+        match applyExplicitSubst(ft, sub) {
+            TyCon("Ptr") -> true,
+            _ -> false,
+        }
+    },
+    _ -> false,
+}
+
+def wgcFindNullNicheTags(adtReg: Map String AdtInfo, ty: Type): Option (String, List Type, Int, Int) = {
+    let adtName = tyConName(ty);
+    let targs = extractTypeArgs(ty);
+    match mapGet(adtReg, adtName) {
+        Some(ai) if (!ai.isCStruct) -> match ai.variants {
+            Cons(v0, Cons(v1, Nil)) ->
+                if (match v0.fieldTypes { Nil -> true, _ -> false } && wgcIsPtrSingleField(v1.fieldTypes, ai.typeParams, targs))
+                    Some((adtName, targs, v0.tag, v1.tag))
+                else if (match v1.fieldTypes { Nil -> true, _ -> false } && wgcIsPtrSingleField(v0.fieldTypes, ai.typeParams, targs))
+                    Some((adtName, targs, v1.tag, v0.tag))
+                else None,
+            _ -> None,
+        },
+        _ -> None,
+    }
+}
+
+def emitUnwrapNullNichePtrWgc(hooks: WgcEmitHooks, fctx: WgcFnCtx, argTerm: TaggedTerm, locals: List (String, Int, WgcValType)): Void = {
+    let wm = fctx.fcMod;
+    let c = fctx.fcCode;
+    match wgcFindNullNicheTags(wm.wmProg.coreAdtReg, schemeBody(argTerm.tscm)) {
+        Some((adtName, targs, emptyTag, someTag)) -> match resolveAdtLayout(wm, adtName, targs) {
+            WALMultiAdt(baseTyIdx, varList) -> {
+                let someVarTyIdx = wgcFindVarTyIdx(varList, someTag);
+                let optLoc = fcAllocLocal(fctx, WTRefNull(baseTyIdx));
+                emitHookVal(hooks, fctx, argTerm, locals);
+                bufPushByte(c, 0x21); emitUleb(c, optLoc);
+                bufPushByte(c, 0x20); emitUleb(c, optLoc);
+                bufPushByte(c, 0xFB); bufPushByte(c, 0x02); emitUleb(c, baseTyIdx); emitUleb(c, 0);
+                bufPushByte(c, 0x41); emitSleb(c, emptyTag);
+                bufPushByte(c, 0x46);
+                bufPushByte(c, 0x04);
+                emitBlockType(wm, c, Some(WTRefNull(1)));
+                bufPushByte(c, 0xD0); emitSleb(c, 1);
+                bufPushByte(c, 0x05);
+                bufPushByte(c, 0x20); emitUleb(c, optLoc);
+                bufPushByte(c, 0xFB); bufPushByte(c, 0x16); emitSleb(c, someVarTyIdx);
+                bufPushByte(c, 0xFB); bufPushByte(c, 0x02); emitUleb(c, someVarTyIdx); emitUleb(c, 1);
+                bufPushByte(c, 0x0B)
+            },
+            _ -> emitHookVal(hooks, fctx, argTerm, locals),
+        },
+        None -> emitHookVal(hooks, fctx, argTerm, locals),
+    }
+}
+
 pub def emitExternCallWgc(hooks: WgcEmitHooks, fctx: WgcFnCtx, ext: ExternDef, args: List TaggedTerm, retTy: Type, sp: Span, locals: List (String, Int, WgcValType)): Void = {
     let c = fctx.fcCode;
     let link = ext.extLink;
@@ -733,7 +792,9 @@ pub def emitExternCallWgc(hooks: WgcEmitHooks, fctx: WgcFnCtx, ext: ExternDef, a
         if (listLen(args) > 1) emitHookDiscard(hooks, fctx, nthArgTerm(args, 1), locals) else ();
         emitHostImportCall(fctx, "geisha.strtod")
     } else if (link == "gs_fmt_f64") {
-        emitHookArgs(hooks, fctx, args, locals);
+        emitHookVal(hooks, fctx, nthArgTerm(args, 0), locals);
+        emitUnwrapNullNichePtrWgc(hooks, fctx, nthArgTerm(args, 1), locals);
+        emitHookVal(hooks, fctx, nthArgTerm(args, 2), locals);
         let h = getOrCreateHelper(fctx.fcMod, "fmtF64Wrapper");
         bufPushByte(c, 0x10); emitUleb(c, h)
     } else if (link == "gs_sys_time_now_ms") {
