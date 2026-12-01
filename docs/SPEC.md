@@ -207,7 +207,7 @@ pub concept Eq a {
 }
 
 // Superclasses & functional dependencies
-pub concept (Eq a) => Ord a {
+pub concept Ord a : Eq a {
     compare: (a, a) -> Int
 }
 
@@ -227,7 +227,7 @@ Binary/unary operators desugar to open Concepts, allowing user types to overload
 ### 6.3 Generic Deriving (Zero-Keyword)
 Structural `Generic` representations (`Unit`, `Named`, `Prod`, `Sum`) are synthesized automatically by the compiler. Types can derive Concepts inline or via bodyless instances:
 ```geisha
-pub data User : Eq, Show {
+pub data User : Eq, Ord {
     name: String,
     age: Int,
 }
