@@ -35,14 +35,14 @@ RT_CFLAGS="$COMMON_CFLAGS -Iruntime/include"
 ASAN_FLAGS="-fsanitize=address,undefined -fsanitize-address-use-after-return=never -fno-sanitize-recover=all"
 TSAN_FLAGS="-fsanitize=thread -fno-sanitize-recover=all"
 
-echo "[1/4] Building runtime with ASan + UBSan..."
+echo "[1/5] Building runtime with ASan + UBSan..."
 for src in runtime/base.c runtime/gs_sys.c runtime/runtime/gc_bitmap.c runtime/runtime/gs_conc.c; do
     obj="$TMP_DIR/asan_$(basename "$src" .c).o"
     "$CC" $RT_CFLAGS $ASAN_FLAGS -c "$src" -o "$obj"
 done
 ar rcs "$TMP_DIR/libgeisha_rt_asan.a" "$TMP_DIR"/asan_*.o
 
-echo "[2/4] Building runtime with TSan..."
+echo "[2/5] Building runtime with TSan..."
 for src in runtime/base.c runtime/gs_sys.c runtime/runtime/gc_bitmap.c runtime/runtime/gs_conc.c; do
     obj="$TMP_DIR/tsan_$(basename "$src" .c).o"
     "$CC" $RT_CFLAGS $TSAN_FLAGS -c "$src" -o "$obj"
@@ -286,42 +286,49 @@ EOF
 "$GEISHA_BIN" -e -o "$TMP_DIR/san_heap_stress.ll" "$TMP_DIR/san_heap_stress.gsa"
 "$GEISHA_BIN" -e -o "$TMP_DIR/san_conc_stress.ll" "$TMP_DIR/san_conc_stress.gsa"
 
-echo "[3/4] Compiling & running ASan + UBSan stress suite (heap + FFI + concurrency)..."
+echo "[3/5] Compiling & running ASan + UBSan stress suite (heap + FFI + concurrency + WB verifier)..."
+sed 's/^\(define .*\) nounwind {/\1 nounwind sanitize_address {/' "$TMP_DIR/san_heap_stress.ll" \
+    > "$TMP_DIR/san_heap_stress_asan.ll"
+sed 's/^\(define .*\) nounwind {/\1 nounwind sanitize_address {/' "$TMP_DIR/san_conc_stress.ll" \
+    > "$TMP_DIR/san_conc_stress_asan.ll"
+sed 's/^\(define .*\) nounwind {/\1 nounwind sanitize_thread {/' "$TMP_DIR/san_conc_stress.ll" \
+    > "$TMP_DIR/san_conc_stress_tsan.ll"
+
 "$CC" $COMMON_CFLAGS $ASAN_FLAGS -Wno-override-module -pthread \
-    -x ir "$TMP_DIR/san_heap_stress.ll" \
+    -x ir "$TMP_DIR/san_heap_stress_asan.ll" \
     -x none "$TMP_DIR/asan_ffi_helper.o" "$TMP_DIR/libgeisha_rt_asan.a" $HOST_CC_LIBS \
     -o "$TMP_DIR/san_heap_asan"
 
 "$CC" $COMMON_CFLAGS $ASAN_FLAGS -Wno-override-module -pthread \
-    -x ir "$TMP_DIR/san_conc_stress.ll" \
+    -x ir "$TMP_DIR/san_conc_stress_asan.ll" \
     -x none "$TMP_DIR/libgeisha_rt_asan.a" $HOST_CC_LIBS \
     -o "$TMP_DIR/san_conc_asan"
 
 ASAN_ENV="detect_stack_use_after_return=0:detect_leaks=0:halt_on_error=1"
 UBSAN_ENV="print_stacktrace=1:halt_on_error=1"
 
-OUT_A1="$(ASAN_OPTIONS="$ASAN_ENV" UBSAN_OPTIONS="$UBSAN_ENV" GEISHA_GC_HEAP_WORDS=4096 "$TMP_DIR/san_heap_asan")"
+OUT_A1="$(ASAN_OPTIONS="$ASAN_ENV" UBSAN_OPTIONS="$UBSAN_ENV" GEISHA_GC_VERIFY_WB=1 GEISHA_GC_POISON=1 GEISHA_GC_HEAP_WORDS=4096 "$TMP_DIR/san_heap_asan")"
 if [ "$OUT_A1" != "ASAN_HEAP_OK" ]; then
     echo "FAIL [asan_heap_stress]: expected ASAN_HEAP_OK, got '$OUT_A1'" >&2
     exit 1
 fi
 echo "PASS [asan_ubsan_heap_stress]: $OUT_A1"
 
-OUT_A2="$(ASAN_OPTIONS="$ASAN_ENV" UBSAN_OPTIONS="$UBSAN_ENV" GEISHA_GC_HEAP_WORDS=4096 GEISHA_THREADS=4 "$TMP_DIR/san_conc_asan")"
+OUT_A2="$(ASAN_OPTIONS="$ASAN_ENV" UBSAN_OPTIONS="$UBSAN_ENV" GEISHA_GC_VERIFY_WB=1 GEISHA_GC_POISON=1 GEISHA_GC_HEAP_WORDS=4096 GEISHA_THREADS=4 "$TMP_DIR/san_conc_asan")"
 if [ "$OUT_A2" != "CONC_SAN_OK" ]; then
     echo "FAIL [asan_conc_stress]: expected CONC_SAN_OK, got '$OUT_A2'" >&2
     exit 1
 fi
 echo "PASS [asan_ubsan_conc_stress]: $OUT_A2"
 
-echo "[4/4] Compiling & running TSan concurrency + generational GC stress suite..."
+echo "[4/5] Compiling & running TSan concurrency + generational GC stress suite..."
 "$CC" $COMMON_CFLAGS $TSAN_FLAGS -Wno-override-module -pthread \
-    -x ir "$TMP_DIR/san_conc_stress.ll" \
+    -x ir "$TMP_DIR/san_conc_stress_tsan.ll" \
     -x none "$TMP_DIR/libgeisha_rt_tsan.a" $HOST_CC_LIBS \
     -o "$TMP_DIR/san_conc_tsan"
 
 TSAN_ENV="halt_on_error=1:second_deadlock_stack=1"
-OUT_T1="$(TSAN_OPTIONS="$TSAN_ENV" GEISHA_GC_HEAP_WORDS=4096 GEISHA_THREADS=4 "$TMP_DIR/san_conc_tsan")"
+OUT_T1="$(TSAN_OPTIONS="$TSAN_ENV" GEISHA_GC_VERIFY_WB=1 GEISHA_GC_POISON=1 GEISHA_GC_HEAP_WORDS=4096 GEISHA_THREADS=4 "$TMP_DIR/san_conc_tsan")"
 if [ "$OUT_T1" != "CONC_SAN_OK" ]; then
     echo "FAIL [tsan_conc_stress]: expected CONC_SAN_OK, got '$OUT_T1'" >&2
     exit 1
@@ -356,7 +363,7 @@ for program in scope_alloc pointer_array_scope warm33 owned_container container_
             -x none "$TMP_DIR/libgeisha_rt_$sanitizer.a" $HOST_CC_LIBS \
             -o "$TMP_DIR/${program}_$sanitizer"
         OUT_SCOPE="$(ASAN_OPTIONS="$ASAN_ENV" UBSAN_OPTIONS="$UBSAN_ENV" TSAN_OPTIONS="$TSAN_ENV" \
-            GEISHA_GC_HEAP_WORDS=4096 GEISHA_THREADS=4 "$TMP_DIR/${program}_$sanitizer")"
+            GEISHA_GC_VERIFY_WB=1 GEISHA_GC_POISON=1 GEISHA_GC_HEAP_WORDS=4096 GEISHA_THREADS=4 "$TMP_DIR/${program}_$sanitizer")"
         if [ "$OUT_SCOPE" != "$expected" ]; then
             echo "FAIL [${sanitizer}_$program]: expected $expected, got '$OUT_SCOPE'" >&2
             exit 1
@@ -459,5 +466,54 @@ if ! grep -q "Runtime error:.*out of bounds" "$TMP_DIR/san_b3_oob.out"; then
     exit 1
 fi
 echo "PASS [asan_ubsan_b3_oob]: simdLoadSpan OOB trapped cleanly without ASan/UBSan errors"
+
+echo "[5/5] Running adversarial GEISHA_GC_STRESS + write-barrier shadow verifier + 0xDE poison checks..."
+"$CC" $RT_CFLAGS $ASAN_FLAGS -pthread "tests/gc_stress_verifier.c" \
+    "$TMP_DIR/libgeisha_rt_asan.a" $HOST_CC_LIBS -o "$TMP_DIR/gc_stress_verifier_asan"
+OUT_V="$(ASAN_OPTIONS="$ASAN_ENV" UBSAN_OPTIONS="$UBSAN_ENV" "$TMP_DIR/gc_stress_verifier_asan")"
+if [ "$OUT_V" != "GC_STRESS_VERIFIER_OK" ]; then
+    echo "FAIL [asan_gc_stress_verifier]: expected GC_STRESS_VERIFIER_OK, got '$OUT_V'" >&2
+    exit 1
+fi
+echo "PASS [asan_gc_stress_verifier]: $OUT_V"
+
+OUT_S1="$(ASAN_OPTIONS="$ASAN_ENV" UBSAN_OPTIONS="$UBSAN_ENV" GEISHA_GC_STRESS=1 GEISHA_GC_STRESS_MAJOR=4 "$TMP_DIR/san_heap_asan")"
+if [ "$OUT_S1" != "ASAN_HEAP_OK" ]; then
+    echo "FAIL [asan_gc_stress_heap]: expected ASAN_HEAP_OK, got '$OUT_S1'" >&2
+    exit 1
+fi
+echo "PASS [asan_gc_stress_heap]: $OUT_S1 (GEISHA_GC_STRESS=1)"
+
+OUT_S2="$(ASAN_OPTIONS="$ASAN_ENV" UBSAN_OPTIONS="$UBSAN_ENV" GEISHA_GC_STRESS=8 GEISHA_GC_STRESS_MAJOR=4 GEISHA_THREADS=4 "$TMP_DIR/san_conc_asan")"
+if [ "$OUT_S2" != "CONC_SAN_OK" ]; then
+    echo "FAIL [asan_gc_stress_conc]: expected CONC_SAN_OK, got '$OUT_S2'" >&2
+    exit 1
+fi
+echo "PASS [asan_gc_stress_conc]: $OUT_S2 (GEISHA_GC_STRESS=8)"
+
+OUT_S3="$(TSAN_OPTIONS="$TSAN_ENV" GEISHA_GC_STRESS=16 GEISHA_GC_STRESS_MAJOR=4 GEISHA_THREADS=4 "$TMP_DIR/san_conc_tsan")"
+if [ "$OUT_S3" != "CONC_SAN_OK" ]; then
+    echo "FAIL [tsan_gc_stress_conc]: expected CONC_SAN_OK, got '$OUT_S3'" >&2
+    exit 1
+fi
+echo "PASS [tsan_gc_stress_conc]: $OUT_S3 (GEISHA_GC_STRESS=16)"
+
+for program in scope_alloc owned_container container_cert_edges guarded_container scope_region scanned_region; do
+    case "$program" in
+        scope_alloc) expected=SCOPE_ALLOC_OK ;;
+        owned_container) expected=OWNED_CONTAINER_OK ;;
+        container_cert_edges) expected=CONTAINER_CERT_EDGES_OK ;;
+        guarded_container) expected=GUARD_OK ;;
+        scope_region) expected=SCOPE_REGION_OK ;;
+        scanned_region) expected=SCANNED_REGION_OK ;;
+    esac
+    OUT_SP="$(ASAN_OPTIONS="$ASAN_ENV" UBSAN_OPTIONS="$UBSAN_ENV" \
+        GEISHA_GC_STRESS=1 GEISHA_GC_STRESS_MAJOR=4 GEISHA_THREADS=4 "$TMP_DIR/${program}_asan")"
+    if [ "$OUT_SP" != "$expected" ]; then
+        echo "FAIL [asan_gc_stress_$program]: expected $expected, got '$OUT_SP'" >&2
+        exit 1
+    fi
+    echo "PASS [asan_gc_stress_$program]: $OUT_SP (GEISHA_GC_STRESS=1)"
+done
 
 echo "All ASan + UBSan + TSan runtime & LLVM IR stress checks passed with zero diagnostics!"
