@@ -8041,10 +8041,13 @@ const big = new Uint8Array(64);
 for (let i = 0; i < 64; i++) big[i] = i;
 const hiOver = splitOversizedHi(new DataView(big.buffer, 8, 40));
 const catOver = concatOversized(new DataView(big.buffer, 0, 20), new DataView(big.buffer, 32, 20));
-console.log(a + '|' + c + '|' + d + '|' + b + '|' + mutRes + '|' + rem + '|' + hiOver.getUint8(0) + ',' + hiOver.byteLength + '|' + catOver);
+let shortSplitErr = 0, shortCatErr = 0;
+try { splitOversizedHi(new DataView(new ArrayBuffer(31))); } catch (e) { if (e instanceof RangeError) shortSplitErr = 1; }
+try { concatOversized(new DataView(new ArrayBuffer(15)), new DataView(new ArrayBuffer(16))); } catch (e) { if (e instanceof RangeError) shortCatErr = 1; }
+console.log(a + '|' + c + '|' + d + '|' + b + '|' + mutRes + '|' + rem + '|' + hiOver.getUint8(0) + ',' + hiOver.byteLength + '|' + catOver + '|' + shortSplitErr + ',' + shortCatErr);
 EOF
     JS_ISO_OUT="$(node "$TMP_DIR/t48_js_simd_isolation_driver.mjs")"
-    assert_eq "std_simd_js_boundary_isolation" "42|42|42|99|42,73|0|24,16|32" "$JS_ISO_OUT"
+    assert_eq "std_simd_js_boundary_isolation" "42|42|42|99|42,73|0|24,16|32|1,1" "$JS_ISO_OUT"
 
     "$GEISHA_BIN" --target wasm-gc -o "$TMP_DIR/t48_std_simd_wgc.wasm" "$TMP_DIR/t48_std_simd.gsa"
     assert_eq "std_simd_wasmgc" "$EXPECTED_SIMD" "$(node "$TMP_DIR/t48_std_simd_wgc.mjs")"
