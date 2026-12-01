@@ -133,7 +133,7 @@ pub def (Eq a) => same(x: a, y: a): Bool = x == y
 pub def (Eq k, Hash k) => lookupOr(m: Map k v, key: k, fallback: v): v = ...
 // Multi-param concepts support functional dependencies (`| a b -> c`)
 ```
-- Arithmetic/comparison/bitwise operators are backed by open Concepts (`Add`, `Sub`, `Mul`, `Div`, `Eq`, `Ord`, etc.).
+- Arithmetic/comparison/bitwise operators are backed by open Concepts (`Add`, `Sub`, `Mul`, `Div`, `Eq`, `Ord`, etc.). Note: IEEE `==` on `Float`/`Float32` returns `false` for `NaN == NaN`, whereas `Ord` 3-way `compare` defines a consistent antisymmetric total order (`-inf < finite < +inf < NaN`, with `compare(NaN, NaN) == 0`) so container `Ord` instances (`Option`, `Result`, `List`, `Vec`) remain strictly transitive and antisymmetric.
 - **Default Methods**: Concepts may provide default method bodies (`def method(x: a): Ret = ...`); instances inherit defaults automatically for omitted methods or override them explicitly.
 - **Coherence & Orphan Rule**: Duplicate or overlapping instances for the same concept (including overlaps with built-in instances) are rejected at compile time. In library packages, an `instance Concept Type` must be defined in the package that defines either `Concept` or `Type`.
 
