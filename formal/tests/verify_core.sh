@@ -419,7 +419,7 @@ done
 "$GEISHA_BIN" verify --src-root . --fn groupWidth --fn scalarBufferPosition \
     --fn byteCopyPosition --fn advanceBufferEpoch --fn joinBufferEpoch src/unique_container.gsa
 "$GEISHA_BIN" verify --src-root . --fn containerCellFlagOffset --fn scopedPointerSlotFits \
-    --dump-core "$TMP_DIR/pointer_layout.gscore" src/codegen.gsa
+    --dump-core "$TMP_DIR/pointer_layout.gscore" src/codegen/ir.gsa
 "$CHECKER_BIN" --verify-vcg "$TMP_DIR/pointer_layout.gscore"
 
 sed 's/^= 2 <= fields \&\& fields <= 8$/= 1 <= fields \&\& fields <= 8/' \
@@ -1236,7 +1236,7 @@ fi
 
 "$GEISHA_BIN" verify --src-root . \
     --fn alignUp8 --fn alignUp16 --fn bitmapWordIdx --fn bitmapBitMask \
-    --dump-core "$TMP_DIR/vk_codegen.gscore" src/codegen.gsa
+    --dump-core "$TMP_DIR/vk_codegen.gscore" src/codegen/ir.gsa
 "$CHECKER_BIN" --verify-vcg "$TMP_DIR/vk_codegen.gscore"
 
 "$GEISHA_BIN" verify --src-root . \
