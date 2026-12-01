@@ -1162,26 +1162,35 @@ def jsFindNullNicheInfo(adtReg: Map String AdtInfo, ty: Type): Option (Int, Int,
     }
 }
 
-def jsMarshalExternArg(adtReg: Map String AdtInfo, paramTy: Type, argExpr: String): String =
-    match jsFindNullNicheInfo(adtReg, paramTy) {
+def jsMarshalExternArg(adtReg: Map String AdtInfo, argTy: Type, paramTy: Type, argExpr: String): String = {
+    let info = match jsFindNullNicheInfo(adtReg, argTy) {
+        Some(i) -> Some(i),
+        None -> jsFindNullNicheInfo(adtReg, paramTy),
+    };
+    match info {
         Some((emptyTag, _, prop)) ->
             "((_a) => _a.$ === " + intToStr(emptyTag) + " ? null : _a." + prop + ")(" + argExpr + ")",
         None -> argExpr,
     }
+}
 
-def jsMarshalExternArgs(adtReg: Map String AdtInfo, paramTys: List Type, argExprs: List String): List String =
-    match (paramTys, argExprs) {
-        (Cons(pt, rpt), Cons(ae, rae)) ->
-            Cons(jsMarshalExternArg(adtReg, pt, ae), jsMarshalExternArgs(adtReg, rpt, rae)),
-        (_, rest) -> rest,
+def jsMarshalExternArgs(adtReg: Map String AdtInfo, argTerms: List TaggedTerm, paramTys: List Type, argExprs: List String): List String =
+    match (argTerms, paramTys, argExprs) {
+        (Cons(at, rat), Cons(pt, rpt), Cons(ae, rae)) ->
+            Cons(jsMarshalExternArg(adtReg, schemeBody(at.tscm), pt, ae), jsMarshalExternArgs(adtReg, rat, rpt, rae)),
+        (Cons(at, rat), Nil, Cons(ae, rae)) -> {
+            let aty = schemeBody(at.tscm);
+            Cons(jsMarshalExternArg(adtReg, aty, aty, ae), jsMarshalExternArgs(adtReg, rat, Nil, rae))
+        },
+        (_, _, rest) -> rest,
     }
 
-def emitExternCallJs(ctx: JsEmitCtx, ext: ExternDef, argExprs: List String): String = {
+def emitExternCallJs(ctx: JsEmitCtx, ext: ExternDef, argTerms: List TaggedTerm, argExprs: List String, resTy: Type): String = {
     let paramTys = match ext.extTy {
         TyArr(_, ps, _) -> ps,
         _ -> Nil,
     };
-    let mArgs = jsMarshalExternArgs(ctx.jcProg.coreAdtReg, paramTys, argExprs);
+    let mArgs = jsMarshalExternArgs(ctx.jcProg.coreAdtReg, argTerms, paramTys, argExprs);
     let rawCall =
         if (ext.extIsFnPtr) {
             match mArgs {
@@ -1191,7 +1200,11 @@ def emitExternCallJs(ctx: JsEmitCtx, ext: ExternDef, argExprs: List String): Str
         } else {
             let link = ext.extLink;
             let joined = strJoin(mArgs, ", ");
-            if (link == "strtod") "_gs_strtod(" + nthStr(mArgs, 0) + ")"
+            if (link == "strtod")
+                match mArgs {
+                    Cons(a0, Cons(a1, _)) -> "((_s, _e) => _gs_strtod(_s))(" + a0 + ", " + a1 + ")",
+                    _ -> "_gs_strtod(" + nthStr(mArgs, 0) + ")",
+                }
             else if (link == "gs_fmt_f64") "_gs_fmt_f64(" + joined + ")"
             else if (link == "gs_sys_rand_seed") "_gs_rand_seed()"
             else if (link == "gs_sys_time_now_ms") "BigInt(Date.now())"
@@ -1210,13 +1223,17 @@ def emitExternCallJs(ctx: JsEmitCtx, ext: ExternDef, argExprs: List String): Str
                 "_gs_hostCall(" + jsStringLit(link) + ", [" + joined + "])"
             }
         };
-    match ext.extTy {
-        TyArr(_, _, retTy) -> match jsFindNullNicheInfo(ctx.jcProg.coreAdtReg, retTy) {
-            Some((emptyTag, someTag, prop)) ->
-                "((_p) => _p == null ? { $: " + intToStr(emptyTag) + " } : { $: " + intToStr(someTag) + ", " + prop + ": _p })(" + rawCall + ")",
-            None -> rawCall,
+    let retInfo = match jsFindNullNicheInfo(ctx.jcProg.coreAdtReg, resTy) {
+        Some(i) -> Some(i),
+        None -> match ext.extTy {
+            TyArr(_, _, retTy) -> jsFindNullNicheInfo(ctx.jcProg.coreAdtReg, retTy),
+            _ -> None,
         },
-        _ -> rawCall,
+    };
+    match retInfo {
+        Some((emptyTag, someTag, prop)) ->
+            "((_p) => _p == null ? { $: " + intToStr(emptyTag) + " } : { $: " + intToStr(someTag) + ", " + prop + ": _p })(" + rawCall + ")",
+        None -> rawCall,
     }
 }
 
@@ -1373,7 +1390,7 @@ def emitJsExpr(ctx: JsEmitCtx, tm: TaggedTerm, locals: List (String, String)): S
                 None -> {
                     let avs = evalArgsJs(ctx, args, locals);
                     match mapGet(ctx.jcProg.coreExterns, vd.vname) {
-                        Some(ext) -> emitExternCallJs(ctx, ext, avs),
+                        Some(ext) -> emitExternCallJs(ctx, ext, args, avs, resTy),
                         None -> jsFnIdent(vd.vname) + "(" + strJoin(avs, ", ") + ")",
                     }
                 },

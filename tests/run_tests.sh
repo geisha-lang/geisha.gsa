@@ -10629,10 +10629,17 @@ data MaybePtr a {
 }
 
 extern "review_echo" def echoOpt(p: Option Ptr): Option Ptr
+extern "review_echo" def echoPoly(p: Option t): Option t
 extern "review_undef" def retUndef(): Option Ptr
 extern "review_get_fn" def getEchoFn(): Ptr
 extern ptr def echoViaPtr(fp: Ptr, p: Option Ptr): Option Ptr
 extern "review_echo" def echoCustom(p: MaybePtr Ptr): MaybePtr Ptr
+extern "strtod" def cStrtodCheck(s: String, endptr: Option Ptr): Float
+
+def tickNone(c: Cell Int): Option Ptr = {
+    cellSet(c, cellGet(c) + 1);
+    None
+}
 
 pub def runCheck(): String = {
     let buf = ptrAllocBytes(4);
@@ -10645,7 +10652,13 @@ pub def runCheck(): String = {
     let r5 = match echoViaPtr(fp, Some(buf)) { None -> 0, Some(p) -> ptrByteAt(p, 0) };
     let r6 = match echoCustom(Empty) { Empty -> 0, Full { raw: _ } -> 1 };
     let r7 = match echoCustom(Full { raw: buf }) { Empty -> 0, Full { raw: p } -> ptrByteAt(p, 0) };
-    intToStr(r1) + "," + intToStr(r2) + "," + intToStr(r3) + "," + intToStr(r4) + "," + intToStr(r5) + "," + intToStr(r6) + "," + intToStr(r7)
+    let emptyOpt: Option Ptr = None;
+    let r8 = match echoPoly(emptyOpt) { None -> 0, Some(_) -> 1 };
+    let r9 = match echoPoly(Some(buf)) { None -> 0, Some(p) -> ptrByteAt(p, 0) };
+    let sc = cellNew(0);
+    let f = cStrtodCheck("4.0", tickNone(sc));
+    let r10 = if (f == 4.0) cellGet(sc) else -1;
+    intToStr(r1) + "," + intToStr(r2) + "," + intToStr(r3) + "," + intToStr(r4) + "," + intToStr(r5) + "," + intToStr(r6) + "," + intToStr(r7) + "," + intToStr(r8) + "," + intToStr(r9) + "," + intToStr(r10)
 }
 EOF
     "$GEISHA_BIN" --target js --no-main -o "$TMP_DIR/js_extern_opt_ptr.mjs" "$TMP_DIR/js_extern_opt_ptr.gsa"
@@ -10659,7 +10672,7 @@ EOF
         const mod = await import(pathToFileURL(process.argv[1]).href);
         console.log(mod.runCheck() + "|" + calls + "|" + sawNull);
     ' "$TMP_DIR/js_extern_opt_ptr.mjs")"
-    assert_eq "js_extern_opt_ptr_roundtrip" "0,71,0,0,71,0,71|7|3" "$JS_EXT_OUT"
+    assert_eq "js_extern_opt_ptr_roundtrip" "0,71,0,0,71,0,71,0,71,1|9|4" "$JS_EXT_OUT"
 fi
 
 echo "All $PASS end-to-end test suites passed!"
