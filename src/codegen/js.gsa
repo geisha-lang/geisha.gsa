@@ -21,7 +21,8 @@ use std.str.{intToStr, i64ToStr, floatToHex16, strJoin, strStartsWith}
 use ast.{
     Type, TyVoid, TyVar, TyCon, TyArr, TyTuple, TyComp,
     Scheme, ScmMono, schemeBody,
-    Lit, LitInt, LitInt64, LitFloat, LitFloat32, LitChar, LitStr, LitBool, LitUnit,
+    Lit, LitInt, LitInt64, LitPendingInt, LitFloat, LitFloat32, LitChar, LitStr, LitBool, LitUnit,
+    prettySymbolName,
     BinOp, OpAdd, OpSub, OpMul, OpDiv, OpRem, OpAnd, OpOr,
     OpBitAnd, OpBitOr, OpBitXor, OpShl, OpShr, OpUshr,
     OpEq, OpNe, OpLt, OpLe, OpGt, OpGe,
@@ -498,6 +499,9 @@ def emitPatternCondAndBinds(
 def emitLitJs(lit: Lit, ty: Type): String = match lit {
     LitInt(n) -> if (isInt64Ty(ty)) intToStr(n) + "n" else intToStr(n),
     LitInt64(n) ->
+        if (n < intToI64(0)) "(" + i64ToStr(n) + "n)"
+        else i64ToStr(n) + "n",
+    LitPendingInt(_, n, _) ->
         if (n < intToI64(0)) "(" + i64ToStr(n) + "n)"
         else i64ToStr(n) + "n",
     LitFloat(f) ->
@@ -2201,7 +2205,10 @@ def collectAdtsInType(adtReg: Map String AdtInfo, ty: Type, seen: Map String Boo
             mapInsert(seen, n, true);
             vecPush(order, n);
             match mapGet(adtReg, n) {
-                Some(ainfo) -> collectAdtsInVariants(adtReg, ainfo.variants, seen, order),
+                Some(ainfo) ->
+                    if (!ainfo.isOpaque) {
+                        collectAdtsInVariants(adtReg, ainfo.variants, seen, order)
+                    } else (),
                 None -> (),
             }
         } else (),
@@ -2290,8 +2297,8 @@ def mapTypesToTs(adtReg: Map String AdtInfo, ts: List Type): List String = match
 }
 
 def emitAdtDts(adtReg: Map String AdtInfo, out: StringBuf, ainfo: AdtInfo): Void = {
-    let tparamsStr = match ainfo.typeParams {
-        Nil -> "",
+    let tparamNames = match ainfo.typeParams {
+        Nil -> Nil,
         ps -> {
             let mappedRev = cellNew(Nil);
             let cur = cellNew(ps);
@@ -2301,35 +2308,48 @@ def emitAdtDts(adtReg: Map String AdtInfo, out: StringBuf, ainfo: AdtInfo): Void
                     Nil -> (),
                 }
             };
-            "<" + strJoin(listRev(cellGet(mappedRev)), ", ") + ">"
+            listRev(cellGet(mappedRev))
         },
     };
-    let variantsRev = cellNew(Nil);
-    let cv = cellNew(ainfo.variants);
-    while (match cellGet(cv) { Nil -> false, _ -> true }) {
-        match cellGet(cv) {
-            Cons(vi, rv) -> {
-                let fieldsRev = cellNew(["readonly $: " + intToStr(vi.tag)]);
-                let idx = cellNew(0);
-                let cf = cellNew(vi.fieldTypes);
-                while (match cellGet(cf) { Nil -> false, _ -> true }) {
-                    match cellGet(cf) {
-                        Cons(ft, rf) -> {
-                            let prop = variantFieldProp(Some(vi), cellGet(idx));
-                            cellSet(fieldsRev, Cons("readonly " + prop + ": " + typeToTs(adtReg, ft), cellGet(fieldsRev)));
-                            cellSet(idx, cellGet(idx) + 1);
-                            cellSet(cf, rf)
-                        },
-                        Nil -> (),
-                    }
-                };
-                cellSet(variantsRev, Cons("{ " + strJoin(listRev(cellGet(fieldsRev)), "; ") + " }", cellGet(variantsRev)));
-                cellSet(cv, rv)
-            },
-            Nil -> (),
-        }
+    let tparamsStr = match tparamNames {
+        Nil -> "",
+        ps -> "<" + strJoin(ps, ", ") + ">",
     };
-    bufPushStr(out, "export type " + tsTypeIdent(ainfo.adtName) + tparamsStr + " =\n  | " + strJoin(listRev(cellGet(variantsRev)), "\n  | ") + ";\n\n")
+    if (ainfo.isOpaque) {
+        let brand = jsStringLit(prettySymbolName(ainfo.adtName));
+        let phantom = match tparamNames {
+            Nil -> "",
+            ps -> "; readonly __typeParams?: [" + strJoin(ps, ", ") + "]",
+        };
+        bufPushStr(out, "export type " + tsTypeIdent(ainfo.adtName) + tparamsStr + " = { readonly __opaque: " + brand + phantom + " };\n\n")
+    } else {
+        let variantsRev = cellNew(Nil);
+        let cv = cellNew(ainfo.variants);
+        while (match cellGet(cv) { Nil -> false, _ -> true }) {
+            match cellGet(cv) {
+                Cons(vi, rv) -> {
+                    let fieldsRev = cellNew(["readonly $: " + intToStr(vi.tag)]);
+                    let idx = cellNew(0);
+                    let cf = cellNew(vi.fieldTypes);
+                    while (match cellGet(cf) { Nil -> false, _ -> true }) {
+                        match cellGet(cf) {
+                            Cons(ft, rf) -> {
+                                let prop = variantFieldProp(Some(vi), cellGet(idx));
+                                cellSet(fieldsRev, Cons("readonly " + prop + ": " + typeToTs(adtReg, ft), cellGet(fieldsRev)));
+                                cellSet(idx, cellGet(idx) + 1);
+                                cellSet(cf, rf)
+                            },
+                            Nil -> (),
+                        }
+                    };
+                    cellSet(variantsRev, Cons("{ " + strJoin(listRev(cellGet(fieldsRev)), "; ") + " }", cellGet(variantsRev)));
+                    cellSet(cv, rv)
+                },
+                Nil -> (),
+            }
+        };
+        bufPushStr(out, "export type " + tsTypeIdent(ainfo.adtName) + tparamsStr + " =\n  | " + strJoin(listRev(cellGet(variantsRev)), "\n  | ") + ";\n\n")
+    }
 }
 
 pub def emitProgramDts(prog: CoreProgram, exports: List String, noMain: Bool): String = {

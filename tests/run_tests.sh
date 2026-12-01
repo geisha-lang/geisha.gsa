@@ -11960,5 +11960,195 @@ if command -v node >/dev/null 2>&1; then
     assert_eq "wave2a_nan_nul_wasmgc" "$EXPECTED_NAN_NUL" "$(node "$TMP_DIR/t_wave2a_nan_nul_wgc.mjs")"
 fi
 
+# 58. Wave 1B Astra review regressions (#85/#86/#88)
+# (1) Int64 hex/radix masks in expressions & patterns + bidirectional numeric literals (native / JS / WasmGC)
+cat > "$TMP_DIR/w1b_int64_hex_bidir.gsa" << 'EOF'
+use std.str.{intToStr, i64ToStr}
+
+data Box a { value: a }
+
+def ltI64(x: Int64): Bool = 1 < x
+def addI64(x: Int64): Int64 = 1 + x
+def mkBox(): Box Int64 = Box { value: 6 }
+def mkOpt(): Option Int64 = Some(4000000000)
+
+def matchI64(x: Int64): Int = match x {
+    0x7fffffff -> 1,
+    0x80000000 -> 2,
+    0xffffffff -> 3,
+    4000000000 -> 4,
+    _ -> 0,
+}
+
+def matchI32(x: Int): Int = match x {
+    0x7fffffff -> 1,
+    0x80000000 -> 2,
+    0xffffffff -> 3,
+    _ -> 0,
+}
+
+def main(): Void = {
+    let a: Int64 = 0xffffffff;
+    let b: Int64 = 0xffffffffi64;
+    let c: Int64 = 0x80000000;
+    let d: Int64 = 0x7fffffff;
+    let e: Int = 0xffffffff;
+    let f: Int = 0x80000000;
+    let bx = mkBox();
+    let ov = match mkOpt() { Some(v) -> v, None -> 0i64 };
+    printLn(
+        i64ToStr(a) + "|" + i64ToStr(b) + "|" + i64ToStr(c) + "|" + i64ToStr(d)
+        + "|" + intToStr(e) + "|" + intToStr(f)
+        + "|" + intToStr(matchI64(0x7fffffffi64)) + intToStr(matchI64(0x80000000i64))
+        + intToStr(matchI64(0xffffffffi64)) + intToStr(matchI64(4000000000i64))
+        + "|" + intToStr(matchI32(2147483647)) + intToStr(matchI32(-2147483648)) + intToStr(matchI32(-1))
+        + "|" + (if (ltI64(2i64)) "T" else "F")
+        + "|" + i64ToStr(addI64(41i64))
+        + "|" + i64ToStr(bx.value)
+        + "|" + i64ToStr(ov)
+    )
+}
+EOF
+W1B_EXP="4294967295|4294967295|2147483648|2147483647|-1|-2147483648|1234|123|T|42|6|4000000000"
+"$GEISHA_BIN" "$TMP_DIR/w1b_int64_hex_bidir.gsa" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/w1b_int64_hex_bidir$EXE_EXT"
+assert_eq "w1b_int64_hex_bidir_native" "$W1B_EXP" "$("$TMP_DIR/w1b_int64_hex_bidir$EXE_EXT")"
+if command -v node >/dev/null 2>&1; then
+    "$GEISHA_BIN" --target js "$TMP_DIR/w1b_int64_hex_bidir.gsa" -o "$TMP_DIR/w1b_int64_hex_bidir.mjs"
+    assert_eq "w1b_int64_hex_bidir_js" "$W1B_EXP" "$(node "$TMP_DIR/w1b_int64_hex_bidir.mjs")"
+    "$GEISHA_BIN" --target wasm-gc "$TMP_DIR/w1b_int64_hex_bidir.gsa" -o "$TMP_DIR/w1b_int64_hex_bidir_wgc.wasm"
+    assert_eq "w1b_int64_hex_bidir_wasmgc" "$W1B_EXP" "$(node "$TMP_DIR/w1b_int64_hex_bidir_wgc.mjs")"
+fi
+
+# Out-of-range integer pattern in 32-bit Int context must still be rejected
+cat > "$TMP_DIR/w1b_bad_int_pat.gsa" << 'EOF'
+def f(x: Int): Int = match x { 4000000000 -> 1, _ -> 0 }
+def main(): Void = ()
+EOF
+if "$GEISHA_BIN" check "$TMP_DIR/w1b_bad_int_pat.gsa" >/dev/null 2>&1; then
+    echo "FAIL [w1b_bad_int_pat]: expected out-of-range Int pattern to be rejected" >&2
+    exit 1
+fi
+PASS=$((PASS + 1))
+
+# (2) Concept default method lexical visibility for pub opaque data (pass inherited, reject override)
+ABS_GEISHA_W1B="$(cd "$(dirname "$GEISHA_BIN")" && pwd)/$(basename "$GEISHA_BIN")"
+ABS_RT_W1B="$(cd "$(dirname "$GEISHA_RUNTIME")" && pwd)/$(basename "$GEISHA_RUNTIME")"
+W1B_OPQ_DIR="$TMP_DIR/w1b_opaque_default"
+mkdir -p "$W1B_OPQ_DIR/src"
+cat > "$W1B_OPQ_DIR/geisha.toml" << 'EOF'
+name = "w1b_opaque_default"
+version = "0.1.0"
+entry = "src/main.gsa"
+EOF
+cat > "$W1B_OPQ_DIR/src/api.gsa" << 'EOF'
+pub opaque data Secret { value: Int }
+pub def create(v: Int): Secret = Secret { value: v }
+pub concept Measure a {
+    def weight(x: a, s: Secret): Int = match s { Secret { value: v } -> v }
+}
+EOF
+cat > "$W1B_OPQ_DIR/src/main.gsa" << 'EOF'
+use std.str.intToStr
+use api.{Measure, weight, create}
+data Packet(Int)
+instance Measure Packet
+def main(): Void = printLn(intToStr(weight(Packet(0), create(42))))
+EOF
+(cd "$W1B_OPQ_DIR" && "$ABS_GEISHA_W1B" build --runtime "$ABS_RT_W1B" -o "$W1B_OPQ_DIR/main$EXE_EXT")
+assert_eq "w1b_opaque_concept_default" "42" "$("$W1B_OPQ_DIR/main$EXE_EXT")"
+cat > "$W1B_OPQ_DIR/src/bad_override.gsa" << 'EOF'
+use api.{Measure, weight, create, Secret}
+data Packet(Int)
+instance Measure Packet {
+    def weight(x: Packet, s: Secret): Int = match s { Secret { value: v } -> v + 1 }
+}
+def main(): Void = ()
+EOF
+printf 'name = "w1b_opaque_default"\nversion = "0.1.0"\nentry = "src/bad_override.gsa"\n' > "$W1B_OPQ_DIR/geisha.toml"
+if (cd "$W1B_OPQ_DIR" && "$ABS_GEISHA_W1B" check >/dev/null 2>&1); then
+    echo "FAIL [w1b_opaque_override_reject]: expected explicit override matching opaque type to be rejected" >&2
+    exit 1
+fi
+PASS=$((PASS + 1))
+
+# (3) Type alias declaration order for `?` on Option
+cat > "$TMP_DIR/w1b_alias_order_try.gsa" << 'EOF'
+use std.str.intToStr
+type B a = A a
+type A a = Option a
+def f(x: B Int): B Int = {
+    let y = x?;
+    Some(y + 1)
+}
+def main(): Void = match f(Some(41)) {
+    Some(n) -> printLn(intToStr(n)),
+    None -> printLn("none"),
+}
+EOF
+"$GEISHA_BIN" "$TMP_DIR/w1b_alias_order_try.gsa" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/w1b_alias_order_try$EXE_EXT"
+assert_eq "w1b_alias_order_try" "42" "$("$TMP_DIR/w1b_alias_order_try$EXE_EXT")"
+
+# (4) FunDep coherence check rejects conflicting instances
+cat > "$TMP_DIR/w1b_fundep_conflict.gsa" << 'EOF'
+concept Pick a b | a -> b {
+    pick: a -> b
+}
+instance Pick Int String {
+    def pick(x: Int): String = "hi"
+}
+instance Pick Int Bool {
+    def pick(x: Int): Bool = true
+}
+def main(): Void = ()
+EOF
+set +e
+FD_ERR="$("$GEISHA_BIN" check "$TMP_DIR/w1b_fundep_conflict.gsa" 2>&1)"
+FD_RC=$?
+set -e
+if [ "$FD_RC" -eq 0 ] || ! printf '%s' "$FD_ERR" | grep -q "Functional dependency conflict"; then
+    echo "FAIL [w1b_fundep_conflict]: expected FunDep conflict error, got rc=$FD_RC: $FD_ERR" >&2
+    exit 1
+fi
+PASS=$((PASS + 1))
+
+# (5) First-class use of compile-time sys.objc intrinsics rejected at compile time
+cat > "$TMP_DIR/w1b_objc_first_class.gsa" << 'EOF'
+use sys.objc.{methodEncoding}
+def foo(self: Ptr, cmd: Ptr): Void = ()
+def app(f: ((Ptr, Ptr) -> Void) -> String): String = f(foo)
+def main(): Void = printLn(app(methodEncoding))
+EOF
+set +e
+OBJC_ERR="$("$GEISHA_BIN" check "$TMP_DIR/w1b_objc_first_class.gsa" 2>&1)"
+OBJC_RC=$?
+set -e
+if [ "$OBJC_RC" -eq 0 ] || ! printf '%s' "$OBJC_ERR" | grep -q "cannot be used as a first-class value"; then
+    echo "FAIL [w1b_objc_first_class]: expected first-class intrinsic error, got rc=$OBJC_RC: $OBJC_ERR" >&2
+    exit 1
+fi
+PASS=$((PASS + 1))
+
+# (6) JS `.d.ts` emission brands pub opaque data without leaking private layout
+cat > "$TMP_DIR/w1b_opaque_dts.gsa" << 'EOF'
+data PrivateInner { secretNum: Int }
+pub opaque data Secret { inner: PrivateInner }
+pub opaque data Vault a { item: a }
+pub def create(v: Int): Secret = Secret { inner: PrivateInner { secretNum: v } }
+pub def wrap(v: Int): Vault Int = Vault { item: v }
+EOF
+"$GEISHA_BIN" --target js "$TMP_DIR/w1b_opaque_dts.gsa" -o "$TMP_DIR/w1b_opaque_dts.mjs"
+if ! grep -q 'readonly __opaque: "Secret"' "$TMP_DIR/w1b_opaque_dts.d.ts" \
+    || ! grep -q 'readonly __opaque: "Vault"; readonly __typeParams?: \[a\]' "$TMP_DIR/w1b_opaque_dts.d.ts"; then
+    echo "FAIL [w1b_opaque_dts_brand]: expected opaque branded types in .d.ts" >&2
+    cat "$TMP_DIR/w1b_opaque_dts.d.ts" >&2
+    exit 1
+fi
+if grep -q 'PrivateInner\|secretNum\|readonly \$:' "$TMP_DIR/w1b_opaque_dts.d.ts"; then
+    echo "FAIL [w1b_opaque_dts_no_leak]: .d.ts leaked private opaque layout" >&2
+    cat "$TMP_DIR/w1b_opaque_dts.d.ts" >&2
+    exit 1
+fi
+PASS=$((PASS + 1))
+
 echo "All $PASS end-to-end test suites passed!"
 

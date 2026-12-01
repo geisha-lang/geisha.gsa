@@ -16,7 +16,7 @@ use ast.{
     ConstraintSpec, MkConstraint, FunDep, MkFunDep,
     Scheme, ScmMono, ScmPoly, ScmPolyConstrained, ScmSlot,
     schemeBody, schemeTypeParams, schemeConstraints,
-    Lit, LitInt, LitInt64, LitFloat, LitFloat32, LitChar, LitStr, LitBool, LitUnit, litType,
+    Lit, LitInt, LitInt64, LitPendingInt, LitFloat, LitFloat32, LitChar, LitStr, LitBool, LitUnit, litType,
     BinOp, OpAdd, OpSub, OpMul, OpDiv, OpRem, OpAnd, OpOr,
     OpBitAnd, OpBitOr, OpBitXor, OpShl, OpShr, OpUshr,
     OpEq, OpNe, OpLt, OpLe, OpGt, OpGe,
@@ -101,12 +101,74 @@ def isInt64OrFloat32(ty: Type): Bool = match ty {
     _ -> false,
 }
 
-def pendingIntRaw(f: Form): Option String = match f.ty {
-    ScmMono(TyCon(tag)) ->
-        if (strStartsWith(tag, "$PendingInt:")) Some(strSlice(tag, 12, strLen(tag)))
-        else None,
-    _ -> None,
+def collectExpectedBindings(template: Type, actual: Type, out: Map String Type): Void = match (template, actual) {
+    (TyVar(v), t) -> if (!mapContains(out, v)) mapInsert(out, v, t) else (),
+    (TyComp(b1, a1), TyComp(b2, a2)) -> {
+        collectExpectedBindings(b1, b2, out);
+        collectExpectedBindings(a1, a2, out)
+    },
+    (TyTuple(es1), TyTuple(es2)) -> collectExpectedBindingsList(es1, es2, out),
+    (TyArr(_, ps1, r1), TyArr(_, ps2, r2)) -> {
+        collectExpectedBindingsList(ps1, ps2, out);
+        collectExpectedBindings(r1, r2, out)
+    },
+    _ -> (),
 }
+
+def collectExpectedBindingsList(xs: List Type, ys: List Type, out: Map String Type): Void = match (xs, ys) {
+    (Cons(x, xr), Cons(y, yr)) -> {
+        collectExpectedBindings(x, y, out);
+        collectExpectedBindingsList(xr, yr, out)
+    },
+    _ -> (),
+}
+
+def isUnsuffixedNumLit(f: Form): Bool = match f.node {
+    ExLit(LitInt(_)) -> true,
+    ExLit(LitPendingInt(_, _, _)) -> true,
+    ExLit(LitFloat(_)) -> true,
+    _ -> false,
+}
+
+def isObjcCompileTimeIntrinsic(name: String): Bool =
+    isObjcMethodEncodingIntrinsic(name) || isObjcCheckEncodingIntrinsic(name)
+
+def isRadixDisp(s: String): Bool = {
+    let off = if (strLen(s) > 0 && strByteAt(s, 0) == 45) 1 else 0;
+    if (strLen(s) >= off + 3 && strByteAt(s, off) == 48) {
+        let b1 = strByteAt(s, off + 1);
+        b1 == 120 || b1 == 111 || b1 == 98
+    } else false
+}
+
+def resolvePendingIntLit(
+    ctx: InferCtx,
+    rawDisp: String,
+    v64: Int64,
+    opt32: Option Int,
+    expectedOpt: Option Type,
+    sp: Span
+): Result (Lit, Type) String =
+    match resolveExpectedType(ctx, expectedOpt) {
+        Some(TyCon("Int64")) -> Ok((LitInt64(v64), TyCon("Int64"))),
+        _ -> match opt32 {
+            Some(n) -> Ok((LitInt(n), TyCon("Int"))),
+            None ->
+                if (isRadixDisp(rawDisp)) {
+                    Err(typeErrHint(
+                        sp,
+                        "integer literal '" + rawDisp + "' out of 32-bit Int range",
+                        "append 'i64' for Int64"
+                    ))
+                } else {
+                    Err(typeErrHint(
+                        sp,
+                        "integer literal '" + rawDisp + "' out of 32-bit Int range (-2147483648..2147483647)",
+                        "append '.0' for Float, append 'i64' for Int64, or parse via std.str.parseInt64"
+                    ))
+                },
+        },
+    }
 
 def inferPatternInner(
     ctx: InferCtx,
@@ -117,6 +179,10 @@ def inferPatternInner(
 ): Result (Pattern, Type, List (String, Scheme)) String = match pat {
     PatWild -> Ok((PatWild, freshVar(ctx), Nil)),
     PatLit(l) -> match l {
+        LitPendingInt(rawDisp, v64, opt32) -> {
+            let (resLit, resTy) = resolvePendingIntLit(ctx, rawDisp, v64, opt32, expectedOpt, sp)?;
+            Ok((PatLit(resLit), resTy, Nil))
+        },
         LitInt(n) -> match resolveExpectedType(ctx, expectedOpt) {
             Some(TyCon("Int64")) -> Ok((PatLit(LitInt64(intToI64(n))), TyCon("Int64"), Nil)),
             _ -> Ok((PatLit(l), TyCon("Int"), Nil)),
@@ -952,51 +1018,53 @@ def inferForm(ctx: InferCtx, env: TypeEnv, f: Form): Result Form String =
 def inferFormExpected(ctx: InferCtx, env: TypeEnv, f: Form, expectedOpt: Option Type): Result Form String = {
     let sp = f.pos;
     match f.node {
-        ExLit(lit) -> match pendingIntRaw(f) {
-            Some(rawDisp) -> match resolveExpectedType(ctx, expectedOpt) {
-                Some(TyCon("Int64")) -> Ok(MkForm { pos: sp, ty: ScmMono(TyCon("Int64")), annot: f.annot, node: ExLit(lit) }),
-                _ -> Err(typeErrHint(
-                    sp,
-                    "integer literal '" + rawDisp + "' out of 32-bit Int range (-2147483648..2147483647)",
-                    "append '.0' for Float, append 'i64' for Int64, or parse via std.str.parseInt64"
-                )),
+        ExLit(lit) -> match lit {
+            LitPendingInt(rawDisp, v64, opt32) -> {
+                let (resLit, resTy) = resolvePendingIntLit(ctx, rawDisp, v64, opt32, expectedOpt, sp)?;
+                Ok(MkForm { pos: sp, ty: ScmMono(resTy), annot: f.annot, node: ExLit(resLit) })
             },
-            None -> match lit {
-                LitInt(n) -> match resolveExpectedType(ctx, expectedOpt) {
-                    Some(TyCon("Int64")) -> Ok(MkForm { pos: sp, ty: ScmMono(TyCon("Int64")), annot: f.annot, node: ExLit(LitInt64(intToI64(n))) }),
-                    _ -> Ok(MkForm { pos: sp, ty: ScmMono(TyCon("Int")), annot: f.annot, node: ExLit(LitInt(n)) }),
-                },
-                LitFloat(fv) -> match resolveExpectedType(ctx, expectedOpt) {
-                    Some(TyCon("Float32")) -> Ok(MkForm { pos: sp, ty: ScmMono(TyCon("Float32")), annot: f.annot, node: ExLit(LitFloat32(floatToF32(fv))) }),
-                    _ -> Ok(MkForm { pos: sp, ty: ScmMono(TyCon("Float")), annot: f.annot, node: ExLit(LitFloat(fv)) }),
-                },
-                _ -> Ok(MkForm { pos: sp, ty: ScmMono(litType(lit)), annot: f.annot, node: ExLit(lit) }),
+            LitInt(n) -> match resolveExpectedType(ctx, expectedOpt) {
+                Some(TyCon("Int64")) -> Ok(MkForm { pos: sp, ty: ScmMono(TyCon("Int64")), annot: f.annot, node: ExLit(LitInt64(intToI64(n))) }),
+                _ -> Ok(MkForm { pos: sp, ty: ScmMono(TyCon("Int")), annot: f.annot, node: ExLit(LitInt(n)) }),
             },
+            LitFloat(fv) -> match resolveExpectedType(ctx, expectedOpt) {
+                Some(TyCon("Float32")) -> Ok(MkForm { pos: sp, ty: ScmMono(TyCon("Float32")), annot: f.annot, node: ExLit(LitFloat32(floatToF32(fv))) }),
+                _ -> Ok(MkForm { pos: sp, ty: ScmMono(TyCon("Float")), annot: f.annot, node: ExLit(LitFloat(fv)) }),
+            },
+            _ -> Ok(MkForm { pos: sp, ty: ScmMono(litType(lit)), annot: f.annot, node: ExLit(lit) }),
         },
         ExVar(name) -> {
-            let opaqueBlocked = match mapGet(ctx.ctorToAdt, name) {
-                Some(adtName) -> match mapGet(ctx.adtReg, adtName) {
-                    Some(ainfo) -> if (isOpaqueOutsideMod(ctx, adtName, ainfo.isOpaque)) Some(adtName) else None,
+            if (isObjcCompileTimeIntrinsic(name)) {
+                Err(typeErrHint(
+                    sp,
+                    "compile-time intrinsic '" + prettySymbolName(name) + "' cannot be used as a first-class value",
+                    "call '" + prettySymbolName(name) + "(...)' directly"
+                ))
+            } else {
+                let opaqueBlocked = match mapGet(ctx.ctorToAdt, name) {
+                    Some(adtName) -> match mapGet(ctx.adtReg, adtName) {
+                        Some(ainfo) -> if (isOpaqueOutsideMod(ctx, adtName, ainfo.isOpaque)) Some(adtName) else None,
+                        None -> None,
+                    },
                     None -> None,
-                },
-                None -> None,
-            };
-            match opaqueBlocked {
-                Some(adtName) -> Err(typeErr(sp, "cannot access constructor of opaque type '" + prettySymbolName(adtName) + "' outside its defining module")),
-                None -> match envLookup(env, name) {
-                    Some(scm) -> {
-                        match deprecatedSymbolHint(name) {
-                            Some((msg, hint)) -> warnDeprecatedOnce(ctx, sp, name, msg, hint),
-                            None -> (),
-                        };
-                        let instTy = instantiateScheme(ctx, scm, sp);
-                        Ok(MkForm { pos: sp, ty: ScmMono(instTy), annot: f.annot, node: ExVar(name) })
+                };
+                match opaqueBlocked {
+                    Some(adtName) -> Err(typeErr(sp, "cannot access constructor of opaque type '" + prettySymbolName(adtName) + "' outside its defining module")),
+                    None -> match envLookup(env, name) {
+                        Some(scm) -> {
+                            match deprecatedSymbolHint(name) {
+                                Some((msg, hint)) -> warnDeprecatedOnce(ctx, sp, name, msg, hint),
+                                None -> (),
+                            };
+                            let instTy = instantiateScheme(ctx, scm, sp);
+                            Ok(MkForm { pos: sp, ty: ScmMono(instTy), annot: f.annot, node: ExVar(name) })
+                        },
+                        None -> match pitfallNameHint(name) {
+                            Some(h) -> Err(typeErrHint(sp, "undefined name `" + name + "`", h)),
+                            None -> Err(typeErr(sp, "undefined name `" + name + "`")),
+                        },
                     },
-                    None -> match pitfallNameHint(name) {
-                        Some(h) -> Err(typeErrHint(sp, "undefined name `" + name + "`", h)),
-                        None -> Err(typeErr(sp, "undefined name `" + name + "`")),
-                    },
-                },
+                }
             }
         },
         ExTuple(elems) -> {
@@ -1072,6 +1140,11 @@ def inferFormExpected(ctx: InferCtx, env: TypeEnv, f: Form, expectedOpt: Option 
                                     let ctorTy = instantiateScheme(ctx, vinfo.ctorScm, sp);
                                     match ctorTy {
                                         TyArr(_, expectedTys, resTy) -> {
+                                            let expFieldSub: Map String Type = mapNew();
+                                            match resolveExpectedType(ctx, expectedOpt) {
+                                                Some(expTy) -> collectExpectedBindings(resTy, expTy, expFieldSub),
+                                                None -> (),
+                                            };
                                             let seen = cellNew(Nil);
                                             let newFs = cellNew(Nil);
                                             let cur = cellNew(fieldInits);
@@ -1085,7 +1158,8 @@ def inferFormExpected(ctx: InferCtx, env: TypeEnv, f: Form, expectedOpt: Option 
                                                             None -> returnPatErr(sp, "Variant '" + cname + "' has no field '" + fnm + "'")?,
                                                             Some(idx) -> {
                                                                 let expFty = listNthType(expectedTys, idx);
-                                                                let infVal = inferFormExpected(ctx, env, fexpr, Some(expFty))?;
+                                                                let hintFty = applyExplicitSubst(expFty, expFieldSub);
+                                                                let infVal = inferFormExpected(ctx, env, fexpr, Some(hintFty))?;
                                                                 unifyTypes(ctx.subst, expFty, schemeBody(infVal.ty), infVal.pos)?;
                                                                 cellSet(newFs, listAppend(cellGet(newFs), [(fnm, infVal)]))
                                                             },
@@ -1160,7 +1234,22 @@ def inferFormExpected(ctx: InferCtx, env: TypeEnv, f: Form, expectedOpt: Option 
             Ok(MkForm { pos: sp, ty: ScmMono(fnTy), annot: f.annot, node: ExAbs(cellGet(newParams), newRetAnn, infBody) })
         },
         ExApply(callee, args) -> {
-            let ic = inferForm(ctx, env, callee)?;
+            let ic = match callee.node {
+                ExVar(fnNm) if (isObjcCompileTimeIntrinsic(fnNm)) -> match envLookup(env, fnNm) {
+                    Some(scm) -> {
+                        let instTy = instantiateScheme(ctx, scm, callee.pos);
+                        Ok(MkForm { pos: callee.pos, ty: ScmMono(instTy), annot: callee.annot, node: ExVar(fnNm) })
+                    },
+                    None -> Err(typeErr(callee.pos, "undefined name `" + fnNm + "`")),
+                },
+                _ -> inferForm(ctx, env, callee),
+            }?;
+            let expArgSub: Map String Type = mapNew();
+            match (callee.node, resolveExpectedType(ctx, expectedOpt), zonkType(ctx.subst, schemeBody(ic.ty))) {
+                (ExVar(cname), Some(expTy), TyArr(_, _, fnRetTy)) if (mapContains(ctx.ctorToAdt, cname)) ->
+                    collectExpectedBindings(fnRetTy, expTy, expArgSub),
+                _ -> (),
+            };
             let expArgTysOpt = match zonkType(ctx.subst, schemeBody(ic.ty)) {
                 TyArr(_, fnParamTys, _) if (listLen(fnParamTys) == listLen(args)) -> Some(fnParamTys),
                 _ -> None,
@@ -1175,7 +1264,7 @@ def inferFormExpected(ctx: InferCtx, env: TypeEnv, f: Form, expectedOpt: Option 
                     Cons(a, r) -> {
                         let eOpt = if (hasExp) {
                             match cellGet(curExp) {
-                                Cons(pt, pr) -> { cellSet(curExp, pr); Some(pt) },
+                                Cons(pt, pr) -> { cellSet(curExp, pr); Some(applyExplicitSubst(pt, expArgSub)) },
                                 Nil -> None,
                             }
                         } else None;
@@ -1341,14 +1430,32 @@ def inferFormExpected(ctx: InferCtx, env: TypeEnv, f: Form, expectedOpt: Option 
                 },
                 _ -> None,
             };
-            let il = inferFormExpected(ctx, env, left, leftExpOpt)?;
-            let tlZ = zonkType(ctx.subst, schemeBody(il.ty));
-            let rightExpOpt = match opKind {
-                BgShift(_) -> Some(TyCon("Int")),
-                BgBoolLogic -> Some(TyCon("Bool")),
-                _ -> if (isInt64OrFloat32(tlZ)) Some(tlZ) else leftExpOpt,
+            let rightFirst = match (leftExpOpt, opKind) {
+                (None, BgCmp(_)) -> isUnsuffixedNumLit(left),
+                (None, BgArith(_)) -> isUnsuffixedNumLit(left),
+                (None, BgBitRem(_)) -> isUnsuffixedNumLit(left),
+                _ -> false,
             };
-            let ir = inferFormExpected(ctx, env, right, rightExpOpt)?;
+            let (il, ir) = if (rightFirst) {
+                let ir0 = inferFormExpected(ctx, env, right, None)?;
+                let trZ = zonkType(ctx.subst, schemeBody(ir0.ty));
+                let lExp = match opKind {
+                    BgBitRem(_) -> if (typesEqual(trZ, TyCon("Int64"))) Some(trZ) else None,
+                    _ -> if (isInt64OrFloat32(trZ)) Some(trZ) else None,
+                };
+                let il0 = inferFormExpected(ctx, env, left, lExp)?;
+                (il0, ir0)
+            } else {
+                let il0 = inferFormExpected(ctx, env, left, leftExpOpt)?;
+                let tlZ = zonkType(ctx.subst, schemeBody(il0.ty));
+                let rightExpOpt = match opKind {
+                    BgShift(_) -> Some(TyCon("Int")),
+                    BgBoolLogic -> Some(TyCon("Bool")),
+                    _ -> if (isInt64OrFloat32(tlZ)) Some(tlZ) else leftExpOpt,
+                };
+                let ir0 = inferFormExpected(ctx, env, right, rightExpOpt)?;
+                (il0, ir0)
+            };
             let tl = schemeBody(il.ty);
             let tr = schemeBody(ir.ty);
             let resTy = match opKind {
