@@ -11739,5 +11739,164 @@ console.log([
     assert_eq "wave2b_js_conc_contract" "1530|spawn_err|chan_err|11|sleep_dir_err|sleep_pub_err|cb_dir_first|cb_pub_first" "$W2B_CONC_JS"
 fi
 
+# ---- 56. Wave 2A: Stdlib Polymorphism (`std.show`, `Eq`/`Ord` containers, `std.len`, `std.control.(|>)`) ----
+echo "[Test 56] Stdlib polymorphism: std.show, Option/Result/List/Vec Eq/Ord, std.len, std.control.(|>)..."
+
+cat > "$TMP_DIR/t_wave2a_show.gsa" << 'EOF'
+use std.show.{Show, show}
+use std.option.{Option, Some, None}
+use std.result.{Result, Ok, Err}
+use std.vec.{Vec, vecNew, vecPush}
+
+data Tag { name: String }
+instance Show Tag {
+    def show(t) = "#" + t.name
+}
+
+def (Show a) => bracket(x: a): String = "<" + show(x) + ">"
+
+def main(): Void = {
+    let vEmpty: Vec Int = vecNew();
+    let vNums: Vec Int = vecNew();
+    vecPush(vNums, 10);
+    vecPush(vNums, 20);
+    vecPush(vNums, 30);
+
+    let oNone: Option Int = None;
+    let oSome: Option Int = Some(42);
+    let rOk: Result Int String = Ok(7);
+    let rErr: Result Int String = Err("oops");
+    let lEmpty: List Int = [];
+    let lNested: List (Option (Int, String)) = [Some((1, "a")), None, Some((2, "b"))];
+    let f32v: Float32 = 1.5f32;
+    let i64v: Int64 = 10_000_000_000i64;
+
+    printLn(
+        show(-42) + "|" + show(i64v) + "|" + show(3.5) + "|" + show(f32v) + "|"
+        + show(true) + "," + show(false) + "|" + show('Z') + "|" + show("hi") + "|" + show(()) + "|"
+        + show(oNone) + "," + show(oSome) + "|" + show(rOk) + "," + show(rErr) + "|"
+        + show(lEmpty) + "," + show([1, 2, 3]) + "|"
+        + show(vEmpty) + "," + show(vNums) + "|"
+        + show((9, "ok")) + "|" + show(lNested) + "|" + bracket(Tag { name: "geisha" })
+    )
+}
+EOF
+"$GEISHA_BIN" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/t_wave2a_show$EXE_EXT" "$TMP_DIR/t_wave2a_show.gsa"
+EXPECTED_SHOW="-42|10000000000|3.5|1.5|true,false|Z|hi|()|None,Some(42)|Ok(7),Err(oops)|[],[1, 2, 3]|[],[10, 20, 30]|(9, ok)|[Some((1, a)), None, Some((2, b))]|<#geisha>"
+assert_eq "wave2a_show_native" "$EXPECTED_SHOW" "$("$TMP_DIR/t_wave2a_show$EXE_EXT")"
+if command -v node >/dev/null 2>&1; then
+    "$GEISHA_BIN" --target js -o "$TMP_DIR/t_wave2a_show.mjs" "$TMP_DIR/t_wave2a_show.gsa"
+    assert_eq "wave2a_show_js" "$EXPECTED_SHOW" "$(node "$TMP_DIR/t_wave2a_show.mjs")"
+fi
+
+DOC_SHOW="$("$GEISHA_BIN" doc std.show)"
+if ! printf '%s' "$DOC_SHOW" | grep -q 'pub concept Show a' || ! printf '%s' "$DOC_SHOW" | grep -q 'pub instance (Show a) => Show Vec a'; then
+    echo "FAIL [wave2a_doc_show]: unexpected geisha doc std.show output: $DOC_SHOW" >&2
+    exit 1
+fi
+PASS=$((PASS + 1))
+
+cat > "$TMP_DIR/t_wave2a_eq_ord.gsa" << 'EOF'
+use std.option.{Option, Some, None}
+use std.result.{Result, Ok, Err}
+use std.list.*
+use std.vec.{Vec, vecNew, vecPush}
+use std.show.{show}
+
+def b(x: Bool): String = if (x) "1" else "0"
+
+def main(): Void = {
+    let o0: Option Int = None;
+    let o1: Option Int = Some(1);
+    let o2: Option Int = Some(2);
+    let optChecks = b(o0 == None) + b(o0 != o1) + b(o1 == Some(1)) + b(o0 < o1) + b(o1 < o2) + b(o2 > o1) + b(o1 <= Some(1));
+
+    let r1: Result Int String = Ok(1);
+    let r2: Result Int String = Ok(2);
+    let e1: Result Int String = Err("a");
+    let e2: Result Int String = Err("b");
+    let resChecks = b(r1 == Ok(1)) + b(r1 != r2) + b(r1 != e1) + b(r1 < r2) + b(r2 < e1) + b(e1 < e2) + b(e2 > r1);
+
+    let l0: List Int = [];
+    let l1: List Int = [1, 2];
+    let l2: List Int = [1, 2, 0];
+    let l3: List Int = [1, 3];
+    let listChecks = b(l0 == []) + b(l1 == [1, 2]) + b(l1 != l2) + b(l0 < l1) + b(l1 < l2) + b(l2 < l3) + b([Some(1), None] < [Some(1), Some(0)]);
+
+    let v0: Vec Int = vecNew();
+    let v1: Vec Int = vecNew();
+    vecPush(v1, 1); vecPush(v1, 2);
+    let v1b: Vec Int = vecNew();
+    vecPush(v1b, 1); vecPush(v1b, 2);
+    let v2: Vec Int = vecNew();
+    vecPush(v2, 1); vecPush(v2, 2); vecPush(v2, 0);
+    let v3: Vec Int = vecNew();
+    vecPush(v3, 1); vecPush(v3, 3);
+    let vecChecks = b(v0 == vecNew()) + b(v1 == v1b) + b(v1 != v2) + b(v0 < v1) + b(v1 < v2) + b(v2 < v3) + b(compare(v1, v1b) == 0);
+
+    printLn(optChecks + "|" + resChecks + "|" + listChecks + "|" + vecChecks + "|" + show(compare(o0, o1)))
+}
+EOF
+"$GEISHA_BIN" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/t_wave2a_eq_ord$EXE_EXT" "$TMP_DIR/t_wave2a_eq_ord.gsa"
+assert_eq "wave2a_eq_ord_native" "1111111|1111111|1111111|1111111|-1" "$("$TMP_DIR/t_wave2a_eq_ord$EXE_EXT")"
+if command -v node >/dev/null 2>&1; then
+    "$GEISHA_BIN" --target js -o "$TMP_DIR/t_wave2a_eq_ord.mjs" "$TMP_DIR/t_wave2a_eq_ord.gsa"
+    assert_eq "wave2a_eq_ord_js" "1111111|1111111|1111111|1111111|-1" "$(node "$TMP_DIR/t_wave2a_eq_ord.mjs")"
+fi
+
+cat > "$TMP_DIR/t_wave2a_len_pipe.gsa" << 'EOF'
+use std.len.{Len, len, isEmpty}
+use std.control.{(|>)}
+use std.show.{show}
+use std.vec.{Vec, vecNew, vecPush}
+use std.map.{Map, mapNew, mapInsert}
+
+def (Len c) => describeLen(x: c): String =
+    show(len(x)) + ":" + show(isEmpty(x))
+
+def main(): Void = {
+    let s0 = "";
+    let s1 = "hello";
+    let ma0: MutArray Int = arrayNew(0, 0);
+    let ma1: MutArray Int = arrayNew(3, 9);
+    let ia0: ImmArray Int = arrayFreeze(arrayNew(0, 0));
+    let ia1: ImmArray Int = arrayFreeze(arrayNew(2, 7));
+    let l0: List Int = [];
+    let l1: List Int = [10, 20, 30, 40];
+    let v0: Vec Int = vecNew();
+    let v1: Vec Int = vecNew();
+    vecPush(v1, 1); vecPush(v1, 2);
+    let m0: Map String Int = mapNew();
+    let m1: Map String Int = mapNew();
+    let _ = mapInsert(m1, "k", 1);
+
+    let piped = 5 |> ((x) -> x * 3) |> ((x) -> x + 1) |> show;
+
+    printLn(
+        describeLen(s0) + "," + describeLen(s1) + "|"
+        + describeLen(ma0) + "," + describeLen(ma1) + "|"
+        + describeLen(ia0) + "," + describeLen(ia1) + "|"
+        + describeLen(l0) + "," + describeLen(l1) + "|"
+        + describeLen(v0) + "," + describeLen(v1) + "|"
+        + describeLen(m0) + "," + describeLen(m1) + "|"
+        + piped
+    )
+}
+EOF
+"$GEISHA_BIN" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/t_wave2a_len_pipe$EXE_EXT" "$TMP_DIR/t_wave2a_len_pipe.gsa"
+EXPECTED_LEN="0:true,5:false|0:true,3:false|0:true,2:false|0:true,4:false|0:true,2:false|0:true,1:false|16"
+assert_eq "wave2a_len_pipe_native" "$EXPECTED_LEN" "$("$TMP_DIR/t_wave2a_len_pipe$EXE_EXT")"
+if command -v node >/dev/null 2>&1; then
+    "$GEISHA_BIN" --target js -o "$TMP_DIR/t_wave2a_len_pipe.mjs" "$TMP_DIR/t_wave2a_len_pipe.gsa"
+    assert_eq "wave2a_len_pipe_js" "$EXPECTED_LEN" "$(node "$TMP_DIR/t_wave2a_len_pipe.mjs")"
+fi
+
+DOC_LEN="$("$GEISHA_BIN" doc std.len)"
+if ! printf '%s' "$DOC_LEN" | grep -q 'pub concept Len c' || ! printf '%s' "$DOC_LEN" | grep -q 'isEmpty:.*(default)'; then
+    echo "FAIL [wave2a_doc_len]: unexpected geisha doc std.len output: $DOC_LEN" >&2
+    exit 1
+fi
+PASS=$((PASS + 1))
+
 echo "All $PASS end-to-end test suites passed!"
 
