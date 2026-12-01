@@ -58,8 +58,12 @@ use      mod      open     as       true     false    Void
 ```
 
 ### 2.4 Literals & Escapes
-- **Integers**: Decimal (`[0-9][0-9_]*`), hexadecimal (`0[xX][0-9a-fA-F_]+`), octal (`0[oO][0-7_]+`), and binary (`0[bB][01_]+`), typed as `Int` (32-bit signed integer; non-negative radix literals accept full 32-bit bit patterns `0x00000000`–`0xFFFFFFFF`).
-- **Floats**: Decimal with fractional part and optional exponent (`[0-9][0-9_]*\.[0-9][0-9_]*([eE][+-]?[0-9][0-9_]*)?`), typed as `Float` (`f64`).
+- **Integers**: Decimal (`[0-9][0-9_]*`), hexadecimal (`0[xX][0-9a-fA-F_]+`), octal (`0[oO][0-7_]+`), and binary (`0[bB][01_]+`), defaulting to `Int` (32-bit signed integer; non-negative radix literals accept full 32-bit bit patterns `0x00000000`–`0xFFFFFFFF`).
+  - Append `i64` for explicit 64-bit signed `Int64` literals (e.g. `10_000_000_000i64`, `-9223372036854775808i64`, `0xFFFF_FFFF_FFFFi64`).
+  - When the expected type is `Int64` (via type annotation, function parameter/return, struct field, or binary operand), un-suffixed integer literals (including 64-bit values) are typed as `Int64`. Un-suffixed out-of-range literals without an `Int64` expected type are rejected with a 32-bit range diagnostic.
+- **Floats**: Decimal with fractional part and optional exponent (`[0-9][0-9_]*\.[0-9][0-9_]*([eE][+-]?[0-9][0-9_]*)?`), defaulting to `Float` (`f64`).
+  - Append `f32` for explicit 32-bit `Float32` literals (e.g. `1.5f32`, `-2.5f32`, `0f32`).
+  - When the expected type is `Float32`, un-suffixed float literals are typed as `Float32`.
 - **Booleans**: `true`, `false` (`Bool`).
 - **Unit**: `()` (`Void`).
 - **Characters**: Single ASCII byte `'a'` or escaped `'\n'` (`Char`).
@@ -84,9 +88,9 @@ A block `{ s1; s2; expr }` evaluates statements separated by `;` and yields the 
   - Destructuring: `let (a, b) = pair`, `let Point { x, y } = p`
 
 ### 3.2 Control Flow
-- **Conditional**: `if (cond) thenExpr else elseExpr`
+- **Conditional**: `if (cond) thenExpr` or `if (cond) thenExpr else elseExpr`
   - Parentheses around `cond` are **required**.
-  - The `else` branch is **always required** (use `else ()` for `Void` side effects).
+  - When `else` is omitted, `if (cond) thenExpr` desugars to `if (cond) thenExpr else ()` (so `thenExpr` must have type `Void`). Standard dangling-else resolution attaches `else` to the nearest enclosing `if`.
 - **Loop**: `while (cond) bodyExpr`
   - Parentheses around `cond` are **required**. Evaluates to `Void`.
 - **Pattern Match**:
@@ -270,7 +274,8 @@ The compiler runs **Maranget's pattern-matrix specialization algorithm** (`src/i
   - `use foo.bar` — qualified import (`bar.sym`)
   - `use foo.bar.{a, b as c}` — selective import
   - `use foo.bar.*` — glob import (`open foo.bar` is deprecated)
-- **Visibility**: Top-level declarations are private by default; prefix with `pub` (`pub def`, `pub data`, `pub type`, `pub concept`, `pub instance`, `pub use`) to export.
+- **Visibility**: Top-level declarations are private by default; prefix with `pub` (`pub def`, `pub data`, `pub opaque data`, `pub type`, `pub concept`, `pub instance`, `pub use`) to export.
+- **Opaque Types**: `pub opaque data Foo a { ... }` (contextual `opaque` modifier between `pub` and `data`) exports `Foo` as a public type while hiding its constructors and struct fields from other modules. Inside the defining module, construction, pattern matching, and `.field` access work normally; outside, they are rejected at compile time and omitted from public `geisha doc` output.
 - **Hermetic Package Scoping**: Dependencies are resolved per-package by alias; transitive dependencies do not leak into a consumer's namespace.
 
 ---

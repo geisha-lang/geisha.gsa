@@ -5,15 +5,15 @@ use std.option.{Option, Some, None}
 use std.result.{Result, Ok, Err}
 use std.list.{listRev, listAppend}
 use std.vec.{Vec, vecLen, vecGetOr}
-use std.str.{intToStr, parseInt, parseFloat, strJoin}
+use std.str.{intToStr, parseInt, parseInt64, parseFloat, strJoin}
 use std.char.{isUpperByte, isLowerByte}
 use ast.{
     Span, MkSpan, emptySpan, unionSpan,
-    Visibility, VisPrivate, VisPublic,
+    Visibility, VisPrivate, VisPublic, isPublicVis,
     Type, TyVoid, TyVar, TyCon, TyArr, TyTuple, TyComp, composeTypes, ftvOrdered, listContainsStr, addUniqueStr,
     ConstraintSpec, MkConstraint,
     Scheme, ScmMono, ScmPoly, ScmPolyConstrained, ScmSlot, schemeBody,
-    Lit, LitInt, LitFloat, LitChar, LitStr, LitBool, LitUnit,
+    Lit, LitInt, LitInt64, LitFloat, LitFloat32, LitChar, LitStr, LitBool, LitUnit,
     BinOp, OpAnd, OpOr, OpEq, OpLt, OpGe,
     UnOp, UnNot, UnNeg, UnBitNot,
     VarDecl, MkVarDecl,
@@ -27,13 +27,13 @@ use ast.{
     VariantDef, MkVariantDef, MethodDecl, MkMethodDecl, MethodImpl, MkMethodImpl,
     FunDep, MkFunDep,
     Item, ItForm, ItExtern, ItAlias, ItAlg, ItConcept, ItInstance,
-    DefAttr, AttrExport, AttrCtor, AttrCStruct, AttrVerified,
+    DefAttr, AttrExport, AttrCtor, AttrCStruct, AttrVerified, AttrOpaque,
     Def, MkDef, UseSpec, MkUseSpec, UseItem, UseSingle, UseMulti, UseGlob, UseAlias,
     ModuleItem, ModDef, ModUse, ModSub, ModDecl, FileModule, MkFileModule,
     encodeOpName, isDefinableOp, builtinBinOpFromStr, infixPrecedence, isRightAssocOp
 }
 use lexer.{
-    TokKind, TkIdent, TkInt, TkFloat, TkStr, TkChar, TkSym, TkQuestion,
+    TokKind, TkIdent, TkInt, TkInt64, TkFloat, TkFloat32, TkStr, TkChar, TkSym, TkQuestion,
     TkLParen, TkRParen, TkLBrace, TkRBrace, TkLBracket, TkRBracket,
     TkComma, TkSemi, TkDot,
     TkDef, TkExtern, TkIf, TkElse, TkWhile, TkLet, TkIn, TkType, TkData,
@@ -85,7 +85,9 @@ def curAstSpan(s: GsCursor): Span = match peekTok(s) {
 def describeGsTok(tk: TokKind): String = match tk {
     TkIdent(s) -> "'" + s + "'",
     TkInt(s) -> "integer '" + s + "'",
+    TkInt64(s) -> "int64 '" + s + "i64'",
     TkFloat(s) -> "float '" + s + "'",
+    TkFloat32(s) -> "float32 '" + s + "f32'",
     TkStr(_) -> "string literal",
     TkChar(_) -> "character literal",
     TkSym(s) -> "'" + s + "'",
@@ -288,7 +290,15 @@ def scanRadixLoop(raw: String, n: Int, radix: Int, rad64: Int64, limit: Int64, i
         else scanRadixLoop(raw, n, radix, rad64, limit, i + 1, next)
     }
 
-def parseStrictIntTok(s: GsCursor, raw: String, neg: Bool, sp: Span): GsResult Int =
+def scanRadix64Loop(raw: String, n: Int, radix: Int, shift: Int, i: Int, acc: Int64): Option Int64 =
+    if (i >= n) Some(acc)
+    else {
+        let dv = hexDigitVal(strByteAt(raw, i));
+        if (dv < 0 || dv >= radix || (acc >>> (64 - shift)) != intToI64(0)) None
+        else scanRadix64Loop(raw, n, radix, shift, i + 1, (acc << shift) | intToI64(dv))
+    }
+
+def parseStrictIntOpt(raw: String, neg: Bool): Option Int =
     if (isRadixIntRaw(raw)) {
         let b1 = strByteAt(raw, 1);
         let radix = if (b1 == 120) 16 else if (b1 == 111) 8 else 2;
@@ -296,25 +306,91 @@ def parseStrictIntTok(s: GsCursor, raw: String, neg: Bool, sp: Span): GsResult I
         let maxNegMag = intToI64(1) << 31;
         let limit = if (neg) maxNegMag else maxU32;
         match scanRadixLoop(raw, strLen(raw), radix, intToI64(radix), limit, 2, intToI64(0)) {
-            None -> {
-                let disp = if (neg) "-" + raw else raw;
-                failSpanMsg(s, sp, "integer literal '" + disp + "' out of 32-bit Int range")
-            },
+            None -> None,
             Some(v64) ->
-                if (neg) Ok(i64ToInt(intToI64(0) - v64))
-                else Ok(i64ToInt(v64)),
+                if (neg) Some(i64ToInt(intToI64(0) - v64))
+                else Some(i64ToInt(v64)),
         }
     } else {
         let full = if (neg) "-" + raw else raw;
         match parseInt(full) {
-            Ok(n) -> Ok(n),
-            Err(_) -> failSpanMsgHint(
-                s,
-                sp,
-                "integer literal '" + full + "' out of 32-bit Int range (-2147483648..2147483647)",
-                "append '.0' for Float, or parse via std.str.parseInt64 for 64-bit integers"
-            ),
+            Ok(n) -> Some(n),
+            Err(_) -> None,
         }
+    }
+
+def parseStrictInt64Opt(raw: String, neg: Bool): Option Int64 =
+    if (isRadixIntRaw(raw)) {
+        let b1 = strByteAt(raw, 1);
+        let radix = if (b1 == 120) 16 else if (b1 == 111) 8 else 2;
+        let shift = if (radix == 16) 4 else if (radix == 8) 3 else 1;
+        match scanRadix64Loop(raw, strLen(raw), radix, shift, 2, intToI64(0)) {
+            None -> None,
+            Some(v64) ->
+                if (neg) {
+                    let min64 = intToI64(1) << 63;
+                    if (v64 == min64) Some(min64)
+                    else if (v64 < intToI64(0)) None
+                    else Some(intToI64(0) - v64)
+                } else Some(v64),
+        }
+    } else {
+        let full = if (neg) "-" + raw else raw;
+        match parseInt64(full) {
+            Ok(n) -> Some(n),
+            Err(_) -> None,
+        }
+    }
+
+def parseStrictIntTok(s: GsCursor, raw: String, neg: Bool, sp: Span): GsResult Int =
+    match parseStrictIntOpt(raw, neg) {
+        Some(n) -> Ok(n),
+        None -> {
+            let full = if (neg) "-" + raw else raw;
+            if (isRadixIntRaw(raw)) {
+                failSpanMsg(s, sp, "integer literal '" + full + "' out of 32-bit Int range")
+            } else {
+                failSpanMsgHint(
+                    s,
+                    sp,
+                    "integer literal '" + full + "' out of 32-bit Int range (-2147483648..2147483647)",
+                    "append '.0' for Float, append 'i64' for Int64, or parse via std.str.parseInt64"
+                )
+            }
+        },
+    }
+
+def parseStrictInt64Tok(s: GsCursor, raw: String, neg: Bool, sp: Span): GsResult Int64 =
+    match parseStrictInt64Opt(raw, neg) {
+        Some(n) -> Ok(n),
+        None -> {
+            let full = if (neg) "-" + raw else raw;
+            failSpanMsg(s, sp, "integer literal '" + full + "i64' out of 64-bit Int64 range (-9223372036854775808..9223372036854775807)")
+        },
+    }
+
+def parseIntExprForm(s: GsCursor, raw: String, neg: Bool, sp: Span): GsResult Form =
+    match parseStrictIntOpt(raw, neg) {
+        Some(n) -> Ok(mkForm(sp, ExLit(LitInt(n)))),
+        None -> match parseStrictInt64Opt(raw, neg) {
+            Some(v64) -> {
+                let full = if (neg) "-" + raw else raw;
+                Ok(MkForm { pos: sp, ty: ScmMono(TyCon("$PendingInt:" + full)), annot: None, node: ExLit(LitInt64(v64)) })
+            },
+            None -> {
+                let full = if (neg) "-" + raw else raw;
+                if (isRadixIntRaw(raw)) {
+                    failSpanMsg(s, sp, "integer literal '" + full + "' out of 32-bit Int range")
+                } else {
+                    failSpanMsgHint(
+                        s,
+                        sp,
+                        "integer literal '" + full + "' out of 32-bit Int range (-2147483648..2147483647)",
+                        "append '.0' for Float, append 'i64' for Int64, or parse via std.str.parseInt64"
+                    )
+                }
+            },
+        },
     }
 
 def parseFloatTok(s: GsCursor, raw: String, sp: Span): GsResult Float =
@@ -720,10 +796,20 @@ def parsePatternCur(s: GsCursor): GsResult Pattern = match peekTok(s) {
             let n = parseStrictIntTok(s, raw, false, toAstSpan(e.span))?;
             Ok(PatLit(LitInt(n)))
         },
+        TkInt64(raw) -> {
+            let _ = bumpTok(s)?;
+            let n = parseStrictInt64Tok(s, raw, false, toAstSpan(e.span))?;
+            Ok(PatLit(LitInt64(n)))
+        },
         TkFloat(raw) -> {
             let _ = bumpTok(s)?;
             let f = parseFloatTok(s, raw, toAstSpan(e.span))?;
             Ok(PatLit(LitFloat(f)))
+        },
+        TkFloat32(raw) -> {
+            let _ = bumpTok(s)?;
+            let f = parseFloatTok(s, raw, toAstSpan(e.span))?;
+            Ok(PatLit(LitFloat32(floatToF32(f))))
         },
         TkSym(sym) ->
             if (sym == "-") {
@@ -737,10 +823,20 @@ def parsePatternCur(s: GsCursor): GsResult Pattern = match peekTok(s) {
                             let n = parseStrictIntTok(s, raw, true, unionSpan(negSp, toAstSpan(ne.span)))?;
                             Ok(PatLit(LitInt(n)))
                         },
+                        TkInt64(raw) -> {
+                            let _ = bumpTok(s)?;
+                            let n = parseStrictInt64Tok(s, raw, true, unionSpan(negSp, toAstSpan(ne.span)))?;
+                            Ok(PatLit(LitInt64(n)))
+                        },
                         TkFloat(raw) -> {
                             let _ = bumpTok(s)?;
                             let f = parseFloatTok(s, "-" + raw, unionSpan(negSp, toAstSpan(ne.span)))?;
                             Ok(PatLit(LitFloat(f)))
+                        },
+                        TkFloat32(raw) -> {
+                            let _ = bumpTok(s)?;
+                            let f = parseFloatTok(s, "-" + raw, unionSpan(negSp, toAstSpan(ne.span)))?;
+                            Ok(PatLit(LitFloat32(floatToF32(f))))
                         },
                         _ -> failMsg(s, "expected numeric literal after '-' in pattern"),
                     },
@@ -1069,7 +1165,7 @@ def parseAtomExpr(s: GsCursor, freshId: Cell Int): GsResult Form = match peekTok
                     let elseE: Form = parseExprCur(s, freshId)?;
                     Ok(mkForm(unionSpan(tSp, elseE.pos), ExIf(cond, thenE, elseE)))
                 } else {
-                    failMsgHint(s, "missing `else` branch in `if` expression", "add `else ()` if no value is needed")
+                    Ok(mkForm(unionSpan(tSp, thenE.pos), ExIf(cond, thenE, mkForm(thenE.pos, ExLit(LitUnit)))))
                 }
             },
             TkWhile -> {
@@ -1151,13 +1247,22 @@ def parseAtomExpr(s: GsCursor, freshId: Cell Int): GsResult Form = match peekTok
             },
             TkInt(raw) -> {
                 let _ = bumpTok(s)?;
-                let n = parseStrictIntTok(s, raw, false, tSp)?;
-                Ok(mkForm(tSp, ExLit(LitInt(n))))
+                parseIntExprForm(s, raw, false, tSp)
+            },
+            TkInt64(raw) -> {
+                let _ = bumpTok(s)?;
+                let n = parseStrictInt64Tok(s, raw, false, tSp)?;
+                Ok(mkForm(tSp, ExLit(LitInt64(n))))
             },
             TkFloat(raw) -> {
                 let _ = bumpTok(s)?;
                 let f = parseFloatTok(s, raw, tSp)?;
                 Ok(mkForm(tSp, ExLit(LitFloat(f))))
+            },
+            TkFloat32(raw) -> {
+                let _ = bumpTok(s)?;
+                let f = parseFloatTok(s, raw, tSp)?;
+                Ok(mkForm(tSp, ExLit(LitFloat32(floatToF32(f)))))
             },
             TkChar(c) -> {
                 let _ = bumpTok(s)?;
@@ -1220,7 +1325,9 @@ def canStartCellExprArg(s: GsCursor, cellEndByte: Int): Bool =
         None -> false,
         Some(e) -> match e.kind {
             TkInt(_) -> true,
+            TkInt64(_) -> true,
             TkFloat(_) -> true,
+            TkFloat32(_) -> true,
             TkChar(_) -> true,
             TkStr(_) -> true,
             TkTrue -> true,
@@ -1297,14 +1404,25 @@ def parseUnaryExpr(s: GsCursor, freshId: Cell Int): GsResult Form = match peekTo
                         TkInt(raw) if (!ne.hadNewline && ne.span.start == e.span.start + 1) -> {
                             let _ = bumpTok(s)?;
                             let fullSp = unionSpan(opSp, toAstSpan(ne.span));
-                            let n = parseStrictIntTok(s, raw, true, fullSp)?;
-                            Ok(mkForm(fullSp, ExLit(LitInt(n))))
+                            parseIntExprForm(s, raw, true, fullSp)
+                        },
+                        TkInt64(raw) if (!ne.hadNewline && ne.span.start == e.span.start + 1) -> {
+                            let _ = bumpTok(s)?;
+                            let fullSp = unionSpan(opSp, toAstSpan(ne.span));
+                            let n = parseStrictInt64Tok(s, raw, true, fullSp)?;
+                            Ok(mkForm(fullSp, ExLit(LitInt64(n))))
                         },
                         TkFloat(raw) if (!ne.hadNewline && ne.span.start == e.span.start + 1) -> {
                             let _ = bumpTok(s)?;
                             let fullSp = unionSpan(opSp, toAstSpan(ne.span));
                             let f = parseFloatTok(s, "-" + raw, fullSp)?;
                             Ok(mkForm(fullSp, ExLit(LitFloat(f))))
+                        },
+                        TkFloat32(raw) if (!ne.hadNewline && ne.span.start == e.span.start + 1) -> {
+                            let _ = bumpTok(s)?;
+                            let fullSp = unionSpan(opSp, toAstSpan(ne.span));
+                            let f = parseFloatTok(s, "-" + raw, fullSp)?;
+                            Ok(mkForm(fullSp, ExLit(LitFloat32(floatToF32(f)))))
                         },
                         _ -> {
                             let operand: Form = parseUnaryExpr(s, freshId)?;
@@ -1804,6 +1922,18 @@ def isVerifiedDefAhead(s: GsCursor): Bool =
         None -> false,
     }
 
+def isOpaqueDataAhead(s: GsCursor): Bool =
+    match peekTok(s) {
+        Some(t0) -> match t0.kind {
+            TkIdent(w) if (w == "opaque") -> match peekNthTok(s, 1) {
+                Some(t1) -> t1.kind == TkData,
+                None -> false,
+            },
+            _ -> false,
+        },
+        None -> false,
+    }
+
 def parseDefinitionCur(s: GsCursor, freshId: Cell Int, knownVis: Option Visibility): GsResult (Def, List ModuleItem) = {
     let fwdOpt: Option (String, Scheme) = match knownVis {
         Some(_) -> None,
@@ -1956,6 +2086,19 @@ def parseDefinitionCur(s: GsCursor, freshId: Cell Int, knownVis: Option Visibili
                 Ok((MkDef { ident: tname, dpos: startSp, vis: vis, attrs: Nil, item: ItAlias(tparams, target) }, Nil))
             } else if (atTok(s, TkData)) {
                 parseDataDefBody(s, vis, startSp, Nil)
+            } else if (isOpaqueDataAhead(s)) {
+                let opSp = toAstSpan(bumpTok(s)?.span);
+                commit(s);
+                if (!isPublicVis(vis)) {
+                    failSpanMsgHint(
+                        s,
+                        opSp,
+                        "`opaque` modifier is only valid on `pub data` definitions",
+                        "write `pub opaque data ...` or remove `opaque` on private data types"
+                    )
+                } else {
+                    parseDataDefBody(s, vis, unionSpan(startSp, opSp), [AttrOpaque])
+                }
             } else if (tryEatTok(s, TkConcept)) {
                 commit(s);
                 let prefixSupers = optOr(backtrack(parseConstraintPrefix), Nil)(s)?;
@@ -2125,7 +2268,7 @@ def isTopLevelModuleItemStart(s: GsCursor): Bool = match peekTok(s) {
         TkConcept -> true,
         TkInstance -> true,
         TkIdent(_) ->
-            if (isVerifiedDefAhead(s)) true
+            if (isVerifiedDefAhead(s) || isOpaqueDataAhead(s)) true
             else match peek(parseForwardDecl)(s) { Ok(_) -> true, Err(_) -> false },
         TkLParen -> match peek(parseForwardDecl)(s) { Ok(_) -> true, Err(_) -> false },
         _ -> false,

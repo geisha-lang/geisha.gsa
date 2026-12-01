@@ -2101,18 +2101,18 @@ if [ "$CHK_CALL_RC" -eq 0 ] || ! printf '%s' "$CHK_CALL" | grep -q 't31_bad_call
     exit 1
 fi
 
-# Verify actionable hint on common pitfall (missing `else` in `if`)
+# Verify actionable hint on common pitfall (missing parens in `if` condition)
 cat > "$TMP_DIR/t31_bad_if.gsa" << 'EOF'
 def main(): Void = {
-    if (true) printLn("hi")
+    if true printLn("hi")
 }
 EOF
 set +e
 CHK_IF="$("$GEISHA_BIN" check "$TMP_DIR/t31_bad_if.gsa" 2>&1)"
 CHK_IF_RC=$?
 set -e
-if [ "$CHK_IF_RC" -eq 0 ] || ! printf '%s' "$CHK_IF" | grep -q 'hint: add `else ()`'; then
-    echo "FAIL [geisha_diag_hint]: expected actionable else() hint, got: $CHK_IF" >&2
+if [ "$CHK_IF_RC" -eq 0 ] || ! printf '%s' "$CHK_IF" | grep -q 'hint: conditions require parentheses'; then
+    echo "FAIL [geisha_diag_hint]: expected actionable parens hint, got: $CHK_IF" >&2
     exit 1
 fi
 echo "PASS [agent_tooling_and_diagnostics]: geisha guide, doc, check (--json), and 1D file:line:col + near + hint diagnostics verified"
@@ -10973,4 +10973,233 @@ if command -v node >/dev/null 2>&1; then
     assert_eq "option_try_js" "None:A|Some(13):AC|Some(34),None|Some(10),None|Some(112),None" "$(node "$TMP_DIR/t_option_try.mjs")"
 fi
 
+# ---- 55. Optional `else` on `if`, Typed Numeric Literals (`i64`/`f32` + expected-type), and Opaque Types ----
+echo "[Test 55] Optional else on if, typed numeric literals (i64/f32 + expected-type), and pub opaque data..."
+
+# (a) Optional `else` on `if` (single, block, dangling-else, else-if, fmt, non-Void reject)
+cat > "$TMP_DIR/t_opt_else.gsa" << 'EOF'
+use std.str.intToStr
+
+def main(): Void = {
+    let acc = cell 0;
+    if (true) acc <- @acc + 10;
+    if (false) acc <- @acc + 100;
+    // Dangling else attaches to inner `if`: outer is false, so inner else must NOT run
+    if (false) if (true) acc <- @acc + 1 else acc <- @acc + 2;
+    // Outer true, inner false -> inner else runs (+20)
+    if (true) if (false) acc <- @acc + 1 else acc <- @acc + 20;
+    // Standard if / else if / else still works
+    let v = if (@acc == 30) 7 else if (@acc == 10) 8 else 9;
+    // if / else if without final else
+    if (@acc == 99) acc <- @acc + 1 else if (@acc == 30) acc <- @acc + 5;
+    printLn(intToStr(@acc) + "|" + intToStr(v))
+}
+EOF
+"$GEISHA_BIN" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/t_opt_else$EXE_EXT" "$TMP_DIR/t_opt_else.gsa"
+assert_eq "opt_else_native" "35|7" "$("$TMP_DIR/t_opt_else$EXE_EXT")"
+if command -v node >/dev/null 2>&1; then
+    "$GEISHA_BIN" --target js -o "$TMP_DIR/t_opt_else.mjs" "$TMP_DIR/t_opt_else.gsa"
+    assert_eq "opt_else_js" "35|7" "$(node "$TMP_DIR/t_opt_else.mjs")"
+fi
+
+FMT_OPT_ELSE="$("$GEISHA_BIN" fmt --stdout "$TMP_DIR/t_opt_else.gsa")"
+if ! printf '%s' "$FMT_OPT_ELSE" | grep -q 'if (true) acc <- @acc + 10;'; then
+    echo "FAIL [opt_else_fmt]: unexpected geisha fmt output: $FMT_OPT_ELSE" >&2
+    exit 1
+fi
+PASS=$((PASS + 1))
+
+cat > "$TMP_DIR/t_opt_else_nonvoid.gsa" << 'EOF'
+def bad(b: Bool): Int = if (b) 42
+def main(): Void = ()
+EOF
+if "$GEISHA_BIN" check "$TMP_DIR/t_opt_else_nonvoid.gsa" >/dev/null 2>&1; then
+    echo "FAIL [opt_else_nonvoid]: expected non-Void if without else to fail typecheck" >&2
+    exit 1
+fi
+PASS=$((PASS + 1))
+
+# (b) Numeric literal suffixes (`i64`, `f32`) & expected-type numeric literal typing
+cat > "$TMP_DIR/t_typed_lits.gsa" << 'EOF'
+use std.str.{intToStr, i64ToStr, floatToStr}
+
+data Vec2F { x: Float32, y: Float32 }
+
+def add64(a: Int64, b: Int64): Int64 = a + b + 1
+def scaleF32(v: Vec2F, s: Float32): Float32 = v.x * s + v.y
+def retBig64(): Int64 = 10_000_000_000
+def retSmallF32(): Float32 = 2.5
+
+def matchI64(n: Int64): String = match n {
+    0 -> "zero",
+    10_000_000_000i64 -> "tenB",
+    -9223372036854775808i64 -> "min64",
+    _ -> "other",
+}
+
+def main(): Void = {
+    let a = 100i64;
+    let b = 10_000_000_000i64;
+    let c = -9223372036854775808i64;
+    let h = 0xFFFF_FFFF_FFFFi64;
+    let x: Int64 = 5;
+    let big: Int64 = 10_000_000_000;
+    let f1 = 1.5f32;
+    let f2 = -2.5f32;
+    let f3: Float32 = 1.5;
+    let sum64 = add64(x, 10) + a;
+    let v = Vec2F { x: 1.5, y: 2.0 };
+    let sc = scaleF32(v, 2.0) + f1 + f2 + f3 + retSmallF32();
+    printLn(
+        i64ToStr(sum64) + "|" + i64ToStr(b) + "|" + i64ToStr(big) + "|"
+        + i64ToStr(retBig64()) + "|" + i64ToStr(c) + "|" + i64ToStr(h) + "|"
+        + matchI64(0) + "," + matchI64(b) + "," + matchI64(c) + "|"
+        + intToStr(f32ToInt(sc))
+    )
+}
+EOF
+"$GEISHA_BIN" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/t_typed_lits$EXE_EXT" "$TMP_DIR/t_typed_lits.gsa"
+assert_eq "typed_lits_native" "116|10000000000|10000000000|10000000000|-9223372036854775808|281474976710655|zero,tenB,min64|8" "$("$TMP_DIR/t_typed_lits$EXE_EXT")"
+if command -v node >/dev/null 2>&1; then
+    "$GEISHA_BIN" --target js -o "$TMP_DIR/t_typed_lits.mjs" "$TMP_DIR/t_typed_lits.gsa"
+    assert_eq "typed_lits_js" "116|10000000000|10000000000|10000000000|-9223372036854775808|281474976710655|zero,tenB,min64|8" "$(node "$TMP_DIR/t_typed_lits.mjs")"
+fi
+
+FMT_TYPED_LITS="$("$GEISHA_BIN" fmt --stdout "$TMP_DIR/t_typed_lits.gsa")"
+if ! printf '%s' "$FMT_TYPED_LITS" | grep -q '10_000_000_000i64' || ! printf '%s' "$FMT_TYPED_LITS" | grep -q '0xFFFF_FFFF_FFFFi64' || ! printf '%s' "$FMT_TYPED_LITS" | grep -q '1.5f32'; then
+    echo "FAIL [typed_lits_fmt]: expected suffixes preserved by geisha fmt, got: $FMT_TYPED_LITS" >&2
+    exit 1
+fi
+PASS=$((PASS + 1))
+
+if command -v z3 >/dev/null 2>&1; then
+    cat > "$TMP_DIR/t_typed_lits_verify.gsa" << 'EOF'
+pub verified def incBig(x: Int64): Int64
+    requires x >= 0i64 && x < 10_000_000_000i64
+    ensures r -> r == x + 1i64 && r > 0i64
+= x + 1
+
+def main(): Void = ()
+EOF
+    if ! "$GEISHA_BIN" verify "$TMP_DIR/t_typed_lits_verify.gsa" >/dev/null 2>&1; then
+        echo "FAIL [typed_lits_verify]: expected geisha verify to prove Int64 literal contract" >&2
+        exit 1
+    fi
+    PASS=$((PASS + 1))
+fi
+
+# (c) Opaque Types (`pub opaque data Foo { ... }`)
+ABS_GEISHA_OPQ="$(cd "$(dirname "$GEISHA_BIN")" && pwd)/$(basename "$GEISHA_BIN")"
+ABS_RT_OPQ="$(cd "$(dirname "$GEISHA_RUNTIME")" && pwd)/$(basename "$GEISHA_RUNTIME")"
+OPAQUE_DIR="$TMP_DIR/t_opaque_mod"
+mkdir -p "$OPAQUE_DIR/src"
+cat > "$OPAQUE_DIR/geisha.toml" << 'EOF'
+name = "opaque_test"
+version = "0.1.0"
+entry = "src/main_ok.gsa"
+EOF
+cat > "$OPAQUE_DIR/src/secret.gsa" << 'EOF'
+pub opaque data Secret : Eq {
+    value: Int,
+}
+
+pub opaque data UserId(Int)
+
+pub opaque data Token a {
+    TokVal(a),
+    TokEmpty,
+}
+
+pub def mkSecret(v: Int): Secret = Secret { value: v }
+pub def reveal(s: Secret): Int = s.value
+pub def bumpSecret(s: Secret, d: Int): Secret = match s {
+    Secret { value: v } -> Secret { value: v + d },
+}
+
+pub def mkUserId(n: Int): UserId = UserId(n)
+pub def userIdRaw(u: UserId): Int = match u { UserId(n) -> n }
+
+pub def mkTok(x: a): Token a = TokVal(x)
+pub def readTok(t: Token Int): Int = match t {
+    TokVal(n) -> n,
+    TokEmpty -> -1,
+}
+EOF
+
+cat > "$OPAQUE_DIR/src/main_ok.gsa" << 'EOF'
+use std.str.intToStr
+use secret.{Secret, UserId, Token, mkSecret, reveal, bumpSecret, mkUserId, userIdRaw, mkTok, readTok}
+
+def main(): Void = {
+    let s1: Secret = mkSecret(10);
+    let s2: Secret = bumpSecret(s1, 5);
+    let eqStr = if (s1 == mkSecret(10) && !(s1 == s2)) "eq" else "neq";
+    let u: UserId = mkUserId(7);
+    let t: Token Int = mkTok(99);
+    // Contextual keyword `opaque` can still be used as a normal identifier
+    let opaque = 3;
+    printLn(intToStr(reveal(s2)) + "|" + eqStr + "|" + intToStr(userIdRaw(u)) + "|" + intToStr(readTok(t)) + "|" + intToStr(opaque))
+}
+EOF
+(cd "$OPAQUE_DIR" && "$ABS_GEISHA_OPQ" build --runtime "$ABS_RT_OPQ" -o "$OPAQUE_DIR/main_ok$EXE_EXT")
+assert_eq "opaque_type_native" "15|eq|7|99|3" "$("$OPAQUE_DIR/main_ok$EXE_EXT")"
+if command -v node >/dev/null 2>&1; then
+    (cd "$OPAQUE_DIR" && "$ABS_GEISHA_OPQ" build --target js -o "$OPAQUE_DIR/main_ok.mjs")
+    assert_eq "opaque_type_js" "15|eq|7|99|3" "$(node "$OPAQUE_DIR/main_ok.mjs")"
+fi
+
+# Negative compile-fail tests for opaque type encapsulation
+cat > "$OPAQUE_DIR/src/bad_struct_ctor.gsa" << 'EOF'
+use secret.{Secret}
+def main(): Void = { let _ = Secret { value: 1 }; () }
+EOF
+cat > "$OPAQUE_DIR/src/bad_field_access.gsa" << 'EOF'
+use secret.{Secret, mkSecret}
+def main(): Void = { let s = mkSecret(1); let _ = s.value; () }
+EOF
+cat > "$OPAQUE_DIR/src/bad_pat_match.gsa" << 'EOF'
+use secret.{Secret, mkSecret}
+def main(): Void = { let s = mkSecret(1); let _ = match s { Secret { value: v } -> v }; () }
+EOF
+cat > "$OPAQUE_DIR/src/bad_tuple_ctor.gsa" << 'EOF'
+use secret.{UserId}
+def main(): Void = { let _ = UserId(1); () }
+EOF
+cat > "$OPAQUE_DIR/src/bad_sum_ctor_import.gsa" << 'EOF'
+use secret.{Token, TokVal}
+def main(): Void = { let _: Token Int = TokVal(1); () }
+EOF
+for obad_pair in \
+    "bad_struct_ctor:cannot construct opaque type" \
+    "bad_field_access:cannot access field" \
+    "bad_pat_match:cannot pattern-match opaque type" \
+    "bad_tuple_ctor:cannot access constructor of opaque type" \
+    "bad_sum_ctor_import:cannot import private item"; do
+    obad="${obad_pair%%:*}"
+    oexp="${obad_pair#*:}"
+    printf 'name = "opaque_test"\nversion = "0.1.0"\nentry = "src/%s.gsa"\n' "$obad" > "$OPAQUE_DIR/geisha.toml"
+    set +e
+    OERR="$(cd "$OPAQUE_DIR" && "$ABS_GEISHA_OPQ" check 2>&1)"
+    ORC=$?
+    set -e
+    if [ "$ORC" -eq 0 ] || ! printf '%s' "$OERR" | grep -q "$oexp"; then
+        echo "FAIL [opaque_reject_$obad]: expected '$oexp' error, got rc=$ORC: $OERR" >&2
+        exit 1
+    fi
+done
+PASS=$((PASS + 1))
+
+# `geisha doc` must print `pub opaque data ...` without leaking private constructors/fields
+DOC_OPAQUE="$(cd "$OPAQUE_DIR" && "$ABS_GEISHA_OPQ" doc "$OPAQUE_DIR/src/secret.gsa")"
+if ! printf '%s' "$DOC_OPAQUE" | grep -q 'pub opaque data Secret' || ! printf '%s' "$DOC_OPAQUE" | grep -q 'pub opaque data Token a'; then
+    echo "FAIL [opaque_doc_sig]: expected pub opaque data signatures in geisha doc, got: $DOC_OPAQUE" >&2
+    exit 1
+fi
+if printf '%s' "$DOC_OPAQUE" | grep -q 'TokVal\|value: Int'; then
+    echo "FAIL [opaque_doc_no_leak]: geisha doc leaked private constructors/fields of opaque data: $DOC_OPAQUE" >&2
+    exit 1
+fi
+PASS=$((PASS + 1))
+
 echo "All $PASS end-to-end test suites passed!"
+

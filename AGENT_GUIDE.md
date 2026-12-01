@@ -36,7 +36,7 @@ Geisha (`.gsa`) is a statically typed, Hindley-Milner functional-imperative lang
 | `let mut x = 0; x = x + 1` | `let x = cellNew(0); cellSet(x, cellGet(x) + 1)` |
 | `fn add(a: Int, b: Int) -> Int { a + b }` | `def add(a: Int, b: Int): Int = a + b` |
 | `if x > 0 { 1 } else { 0 }` | `if (x > 0) { 1 } else { 0 }` (parens around condition required) |
-| `if (cond) { doThing() }` (missing `else`) | `if (cond) { doThing() } else ()` (`else` is always required) |
+| `if (cond) { 42 }` (value without `else`) | `if (cond) { doThing() }` omits `else` only for `Void` bodies (desugars to `else ()`); non-`Void` branches require `else` |
 | `while i < n { ... }` | `while (cellGet(i) < n) { ... }` (parens required) |
 | `match opt { Some(v) => v, None => 0 }` | `match opt { Some(v) -> v, None -> 0 }` (`->` not `=>`) |
 | `\|x, y\| x + y` or `\x -> x` | `(x, y) -> x + y` |
@@ -55,7 +55,7 @@ Geisha (`.gsa`) is a statically typed, Hindley-Milner functional-imperative lang
 ## 3. Core Syntax & Semantics
 
 ### Primitives & Built-ins
-- Types: `Int` (32-bit signed int `-2147483648..2147483647`, checked at parse time; literals support decimal `1_000_000`, hex `0xFF_00`, octal `0o600`, and binary `0b1010_0101`), `Int64`, `Float` (f64, supports `_` separators like `1_000.5`), `Float32`, `Bool`, `Char`, `String`, `Void` (`()`), `Ptr`, `ForeignPtr`, `ScopedPtr`, `GCHandle a` (typed GC-pinned handle with runtime `slot|generation` UAF/double-free checks), `CFnPtr a` (typed C function pointer preserving signature), `Simd n e` (128-bit & 256-bit hardware SIMD vectors via `std.simd`), `Cell a`, `MutArray a`, `ImmArray a`, `List a` (`Nil`, `Cons(h, t)`), `Option a` (`Some(v)`, `None` — available in prelude without `use std.option`), `Result a e` (`Ok(v)`, `Err(e)` — available in prelude without `use std.result`).
+- Types: `Int` (32-bit signed int `-2147483648..2147483647`; literals support decimal `1_000_000`, hex `0xFF_00`, octal `0o600`, and binary `0b1010_0101`), `Int64` (64-bit signed int; explicit suffix `10_000_000_000i64`, `0xFFFF_FFFF_FFFFi64`, `-9223372036854775808i64`, or un-suffixed literals when the expected type is `Int64`, e.g. `let x: Int64 = 10_000_000_000`), `Float` (f64, supports `_` separators like `1_000.5`), `Float32` (f32; explicit suffix `1.5f32`, `-2.5f32`, or un-suffixed float literals when the expected type is `Float32`, e.g. `let f: Float32 = 1.5`), `Bool`, `Char`, `String`, `Void` (`()`), `Ptr`, `ForeignPtr`, `ScopedPtr`, `GCHandle a` (typed GC-pinned handle with runtime `slot|generation` UAF/double-free checks), `CFnPtr a` (typed C function pointer preserving signature), `Simd n e` (128-bit & 256-bit hardware SIMD vectors via `std.simd`), `Cell a`, `MutArray a`, `ImmArray a`, `List a` (`Nil`, `Cons(h, t)`), `Option a` (`Some(v)`, `None` — available in prelude without `use std.option`), `Result a e` (`Ok(v)`, `Err(e)` — available in prelude without `use std.result`).
 - Built-in primitives (no import needed): `printLn`, `strLen`, `strByteAt`, `strSlice`, `strConcat`, `withStrPtr`, `withForeignPtr`, `withAlloca`, `withArena`, `ptrSliceFromStr`, `ptrSliceToString`, `ptrIsNull`, `ptrNull`, `ptrToInt`, `ptrToString`, `ptrAllocBytes`, `ptrByteAt`, `gcPin`, `gcDeref`, `gcUnpin`, `gcHandleIsValid`, `gcHandleRaw`, `cFnPtrTyped`, `cFnPtrRaw`, `objcMethodEncoding`, `objcCheckEncoding`, `cellNew`, `cellGet`, `cellSet`, `arrayNew`, `arrayGet`, `arraySet`, `arrayLen`, `intToI64`, `i64ToInt`, `i64ToFloat`, `floatToI64`, `parTabulate`, `assert`, `assume`, `panic`.
 - **Contracts & Static Verification**:
   - In-place verified functions: `[pub] verified def f(...) = ...` marks pure/algorithmic functions inside mixed modules so `geisha verify` proves them selectively without failing on sibling IO/FFI code (pass `--all` to verify every function in scope).
@@ -140,7 +140,8 @@ pub def (Eq k, Hash k) => lookupOr(m: Map k v, key: k, fallback: v): v = ...
 ### Modules & Imports
 - **Path-as-module**: `use pkg.sub.mod.{sym1, sym2 as s2}` loads `pkg/sub/mod.gsa` on demand (no `mod.gsa` required).
 - `use foo.bar` imports `bar` qualified; `use foo.bar.*` imports all public symbols (`open foo.bar` is deprecated).
-- Visibility: top-level items are private by default; prefix with `pub` to export (`pub def`, `pub data`, `pub type`, `pub concept`, `pub instance`, `pub use`).
+- Visibility: top-level items are private by default; prefix with `pub` to export (`pub def`, `pub data`, `pub opaque data`, `pub type`, `pub concept`, `pub instance`, `pub use`).
+- **Opaque types** (`pub opaque data Foo a { ... }`): `opaque` is a contextual modifier between `pub` and `data` (zero new reserved keywords). Exports the type name `Foo` publicly while keeping its constructors and struct fields private to the defining module (outside modules cannot construct, pattern-match constructors, or access `.field`; `geisha doc` prints `pub opaque data Foo a` without leaking private constructors/fields).
 
 ### Concurrency & FFI
 - `Send` concept is checked statically by the compiler for closures/values crossing thread boundaries (`std.task`, `std.actor`, `std.sync`).
