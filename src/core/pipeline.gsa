@@ -26,7 +26,7 @@ use core.{
     ContractMode, ContractKeep, ContractErase, ContractCheck, parseContractMode,
     CoreProgram, FunDef, GlobalValDef, KCtx, MkKCtx, MkCoreProgram, MkEscapeInfo, MkExternDef, MkFunDef, MkGlobalValDef, defineFn, eraseContractsTerm, inlineTinyLeafFns, isEligibleTinyLeafFn, rewriteTermInlineLeaves, runMonomorphizationWorklist, termHasCheckedOp, transLambda, transformForm, verifyConcurrentClosures
 }
-use core.contracts.{lowerContractsInProgramFns, lowerTailRecInProgramFns}
+use core.contracts.{lowerContractsInProgramFns, lowerTailRecInProgramFns, tryLowerTailRecFn}
 use core.escape.runEscapeAnalysis
 use core.hof.optimizeCoreCombinators
 
@@ -401,7 +401,7 @@ pub def lowerToCoreOptMode(inf: InferOutput, runEscape: Bool, runInline: Bool, c
                         }
                     } else ();
                     verifyConcurrentClosures(concreteFns, concreteNames, concreteGlobals, inf.adtReg)?;
-                    let escapeInfo =
+                    let escapeInfo0 =
                         if (runEscape) runEscapeAnalysis(concreteFns, concreteNames, ctx.kExterns, inf.adtReg, inf.adtNames)
                         else MkEscapeInfo {
                             escRecAdts: mapNew(),
@@ -412,6 +412,38 @@ pub def lowerToCoreOptMode(inf: InferOutput, runEscape: Bool, runInline: Bool, c
                             escRegionScopes: mapNew(),
                             escRegionCallees: mapNew(),
                         };
+                    // Under `-O` (`runInline`), LLVM suppresses `tail call` whenever escape analysis
+                    // places a stack allocation in the function (`escFnHasStack`). Lower those
+                    // self-tail-recursive functions to Core `while` loops so `-O` never stack-overflows
+                    // where `--dev` succeeded.
+                    let escapeInfo =
+                        if (runInline && runEscape && match parsedContractMode { ContractKeep -> false, _ -> true }) {
+                            let keepInLoop = match parsedContractMode { ContractCheck -> true, _ -> false };
+                            let loweredAny = cellNew(false);
+                            let cs = cellNew(concreteNames);
+                            while (match cellGet(cs) { Nil -> false, _ -> true }) {
+                                match cellGet(cs) {
+                                    Cons(nm, rs) -> {
+                                        if (mapContains(escapeInfo0.escFnHasStack, nm)) {
+                                            match mapGet(concreteFns, nm) {
+                                                Some(fd) -> match tryLowerTailRecFn(ctx, fd, false, keepInLoop) {
+                                                    Some(trFd) -> {
+                                                        mapInsert(concreteFns, nm, trFd);
+                                                        cellSet(loweredAny, true)
+                                                    },
+                                                    None -> (),
+                                                },
+                                                None -> (),
+                                            }
+                                        } else ();
+                                        cellSet(cs, rs)
+                                    },
+                                    Nil -> (),
+                                }
+                            };
+                            if (cellGet(loweredAny)) runEscapeAnalysis(concreteFns, concreteNames, ctx.kExterns, inf.adtReg, inf.adtNames)
+                            else escapeInfo0
+                        } else escapeInfo0;
 
                     let adtNamesListRev: Cell (List String) = cellNew(Nil);
                     let anIdx = cellNew(0);

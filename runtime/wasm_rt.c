@@ -710,6 +710,7 @@ void gs_bounds_fail(int32_t idx, int32_t len) { (void)idx; (void)len; __builtin_
 void gs_div_zero_fail(void) { __builtin_trap(); }
 void gs_contract_fail(const char *msg) { (void)msg; __builtin_trap(); }
 void gs_panic(const char *msg) { (void)msg; __builtin_trap(); }
+void gs_conc_sleep_ms(int32_t ms) { (void)ms; }
 
 /* ---- Optional host logging bridge (dropped by --gc-sections if unused) ---- */
 
