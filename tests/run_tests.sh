@@ -10674,6 +10674,128 @@ EOF
     ' "$TMP_DIR/js_extern_opt_ptr.mjs")"
     assert_eq "js_extern_opt_ptr_roundtrip" "0,71,0,0,71,0,71,0,71,1|9|4" "$JS_EXT_OUT"
 fi
+# Canonical module exports (`sys.gc`, `sys.objc`, `sys.ffi`) + `geisha doc` coverage
+cat > "$TMP_DIR/t_sys_gc_objc_ffi.gsa" << 'EOF'
+use std.option.{Option, Some, None}
+use std.str.{intToStr, i64ToStr}
+use sys.gc
+use sys.objc.{methodEncoding, checkEncoding}
+use sys.ffi.{nullPtr, isNull, ptrSize, allocBytes, sliceToString, foreignAlloc, withForeign, withStr, withStack, withRegion, allocInArena, fnPtrRaw}
+
+extern data DemoPoint {
+    x: Float,
+    y: Float,
+}
+
+def demoObjcImp(self: Ptr, cmd: Ptr, pt: DemoPoint, flag: Bool): Int64 =
+    if (flag) intToI64(1) else intToI64(0)
+
+def main(): Void = {
+    let h = sys.gc.pin("hello-gc");
+    let valid1 = sys.gc.isValid(h);
+    let raw1 = sys.gc.raw(h);
+    let d1 = sys.gc.deref(h);
+    let td1 = match sys.gc.tryDeref(h) {
+        Some(v) -> v,
+        None -> "none",
+    };
+    sys.gc.unpin(h);
+    let valid2 = sys.gc.isValid(h);
+    let td2 = match sys.gc.tryDeref(h) {
+        Some(v) -> v,
+        None -> "none",
+    };
+    sys.gc.trim();
+    let live = sys.gc.heapLiveBytes();
+    let ext = sys.gc.externalLiveBytes();
+
+    let fp = cFnPtrTyped(demoObjcImp);
+    let rawFp = fnPtrRaw(fp);
+    let enc1 = methodEncoding(demoObjcImp);
+    let enc2 = sys.objc.methodEncoding(fp);
+    let enc3 = checkEncoding(demoObjcImp, "q@:{DemoPoint=dd}B");
+    let enc4 = sys.objc.checkEncoding(fp, "q@:{DemoPoint=dd}B");
+
+    let n = nullPtr();
+    let nullOk = isNull(n) && !isNull(rawFp) && ptrSize() >= 4;
+    let buf = allocBytes(3);
+    ptrSetByte(buf, 0, 97);
+    ptrSetByte(buf, 1, 98);
+    ptrSetByte(buf, 2, 99);
+    let sbuf = sliceToString(buf, 3);
+    let fmem = foreignAlloc(intToI64(16));
+    let fb = withForeign(fmem, sp -> {
+        scopedPtrSetByte(sp, 0, 42);
+        scopedPtrByteAt(sp, 0)
+    });
+    let sb = withStr("Z", sp -> scopedPtrByteAt(sp, 0));
+    let st = withStack(8, sp -> {
+        scopedPtrSetByte(sp, 0, 77);
+        scopedPtrByteAt(sp, 0)
+    });
+    let ar = withRegion(a -> {
+        let sp = allocInArena(a, intToI64(8));
+        scopedPtrSetByte(sp, 0, 88);
+        scopedPtrByteAt(sp, 0)
+    });
+
+    printLn(
+        (if (valid1 && !valid2 && raw1 != intToI64(0) && live >= intToI64(0) && ext >= intToI64(0)) "gc_ok" else "gc_bad")
+        + "|" + d1 + "|" + td1 + "|" + td2
+        + "|" + enc1 + "|" + (if (enc1 == enc2 && enc2 == enc3 && enc3 == enc4) "objc_ok" else "objc_bad")
+        + "|" + (if (nullOk) "ffi_ok" else "ffi_bad") + "|" + sbuf
+        + "|" + intToStr(fb) + "," + intToStr(sb) + "," + intToStr(st) + "," + intToStr(ar)
+    )
+}
+EOF
+"$GEISHA_BIN" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/t_sys_gc_objc_ffi$EXE_EXT" "$TMP_DIR/t_sys_gc_objc_ffi.gsa"
+assert_eq "sys_gc_objc_ffi_canonical_exports" "gc_ok|hello-gc|hello-gc|none|q@:{DemoPoint=dd}B|objc_ok|ffi_ok|abc|42,90,77,88" "$("$TMP_DIR/t_sys_gc_objc_ffi$EXE_EXT")"
+
+cat > "$TMP_DIR/t_sys_objc_mismatch.gsa" << 'EOF'
+use sys.objc.{checkEncoding}
+def badImp(self: Ptr, cmd: Ptr): Void = ()
+def main(): Void = {
+    let _ = checkEncoding(badImp, "i@:");
+    ()
+}
+EOF
+if "$GEISHA_BIN" check "$TMP_DIR/t_sys_objc_mismatch.gsa" >/dev/null 2>&1; then
+    echo "FAIL [sys_objc_check_encoding_mismatch]: expected sys.objc.checkEncoding mismatch to fail typecheck" >&2
+    exit 1
+fi
+PASS=$((PASS + 1))
+
+cat > "$TMP_DIR/t_sys_gc_noscoped_reject.gsa" << 'EOF'
+use sys.gc
+use sys.ffi.{withStr}
+def main(): Void = {
+    let _ = withStr("hi", sp -> sys.gc.pin(sp));
+    ()
+}
+EOF
+if "$GEISHA_BIN" check "$TMP_DIR/t_sys_gc_noscoped_reject.gsa" >/dev/null 2>&1; then
+    echo "FAIL [sys_gc_pin_noscoped_reject]: expected sys.gc.pin(ScopedPtr) to fail NoScoped check" >&2
+    exit 1
+fi
+PASS=$((PASS + 1))
+
+DOC_SYS_GC="$("$GEISHA_BIN" doc sys.gc)"
+for sym in "pub def pin(" "pub def deref(" "pub def tryDeref(" "pub def unpin(" "pub def isValid(" "pub def raw(" "pub def trim(" "pub def heapLiveBytes("; do
+    if ! printf '%s' "$DOC_SYS_GC" | grep -q "$sym"; then
+        echo "FAIL [sys_gc_doc]: missing '$sym' in 'geisha doc sys.gc'" >&2
+        exit 1
+    fi
+done
+PASS=$((PASS + 1))
+
+DOC_SYS_OBJC="$("$GEISHA_BIN" doc sys.objc)"
+for sym in "pub def methodEncoding(" "pub def checkEncoding("; do
+    if ! printf '%s' "$DOC_SYS_OBJC" | grep -q "$sym"; then
+        echo "FAIL [sys_objc_doc]: missing '$sym' in 'geisha doc sys.objc'" >&2
+        exit 1
+    fi
+done
+PASS=$((PASS + 1))
 
 # ---- Wave 1B PR B: concept default methods, instance overlap check, Option `?` ----
 cat > "$TMP_DIR/t_concept_defaults.gsa" << 'EOF'

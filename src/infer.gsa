@@ -35,6 +35,7 @@ use ast.{
     Def, MkDef
 }
 use diag.{formatSpanDiag, formatSpanDiagNoNear, formatSpanDiagHint, formatSpanWarnHint, diagSpanTerm, diagGetFile, diagEmitWarn}
+use builtins.{isImpureContractPrim, isMutableAllocCallee, isObjcMethodEncodingIntrinsic, isObjcCheckEncodingIntrinsic}
 pub use infer.unify.{
     VariantInfo, MkVariantInfo,
     AdtInfo, MkAdtInfo,
@@ -73,6 +74,8 @@ use infer.concepts.{
     typeContainsScoped,
     inferPass3Concepts, inferPass4Instances
 }
+pub use infer.objc.{computeObjcMethodEncoding}
+use infer.objc.{checkObjcMethodEncodingCall, checkObjcCheckEncodingCall}
 
 def listIndexStr(xs: List String, target: String, idx: Int): Option Int = match xs {
     Nil -> None,
@@ -205,18 +208,6 @@ def inferPatternInner(
             },
         }
     },
-}
-
-def stripModulePrefix(name: String): String = {
-    let n = strLen(name);
-    let i = cellNew(n - 1);
-    let lastDot = cellNew(-1);
-    while (cellGet(i) >= 0 && cellGet(lastDot) < 0) {
-        if (strByteAt(name, cellGet(i)) == 46) cellSet(lastDot, cellGet(i)) else ();
-        cellSet(i, cellGet(i) - 1)
-    };
-    let d = cellGet(lastDot);
-    if (d >= 0 && d + 1 < n) strSlice(name, d + 1, n) else name
 }
 
 def typesEqualIgnoreMode(a: Type, b: Type): Bool = match (a, b) {
@@ -846,101 +837,6 @@ def desugarAutoBorrowApply(
     }
 }
 
-def isObjcPtrLikeType(adtReg: Map String AdtInfo, ty: Type): Bool =
-    match unwrapTransparentNewtype(adtReg, ty) {
-        TyCon(n) -> n == "Ptr" || n == "ScopedPtr" || n == "ForeignPtr",
-        _ -> false,
-    }
-
-def encodeObjcCAbiTypeRec(adtReg: Map String AdtInfo, rawTy: Type, visiting: List String): Result String String = {
-    let ty = unwrapTransparentNewtype(adtReg, rawTy);
-    match ty {
-        TyVoid -> Ok("v"),
-        TyCon(n) ->
-            if (n == "Void") Ok("v")
-            else if (n == "Bool") Ok("B")
-            else if (n == "Char") Ok("c")
-            else if (n == "Int") Ok("i")
-            else if (n == "Int64") Ok("q")
-            else if (n == "Float32") Ok("f")
-            else if (n == "Float") Ok("d")
-            else if (n == "String") Ok("*")
-            else if (n == "Ptr" || n == "ScopedPtr" || n == "ForeignPtr") Ok("@")
-            else if (listContainsStr(visiting, n)) {
-                Err("recursive struct '" + n + "' is not supported in Objective-C method encoding")
-            } else match mapGet(adtReg, n) {
-                Some(ai) if (ai.isCStruct) -> match ai.variants {
-                    Cons(vi, Nil) -> {
-                        let fieldsBuf = cellNew("");
-                        let cur = cellNew(vi.fieldTypes);
-                        let errOpt: Cell (Option String) = cellNew(None);
-                        while (match cellGet(errOpt) { None -> true, Some(_) -> false } && match cellGet(cur) { Nil -> false, _ -> true }) {
-                            match cellGet(cur) {
-                                Cons(ft, r) -> {
-                                    match encodeObjcCAbiTypeRec(adtReg, ft, Cons(n, visiting)) {
-                                        Ok(fe) -> cellSet(fieldsBuf, cellGet(fieldsBuf) + fe),
-                                        Err(e) -> cellSet(errOpt, Some(e)),
-                                    };
-                                    cellSet(cur, r)
-                                },
-                                Nil -> (),
-                            }
-                        };
-                        match cellGet(errOpt) {
-                            Some(e) -> Err(e),
-                            None -> Ok("{" + stripModulePrefix(n) + "=" + cellGet(fieldsBuf) + "}"),
-                        }
-                    },
-                    _ -> Err("invalid extern data '" + n + "' in Objective-C method encoding"),
-                },
-                _ -> Err("type '" + typeToString(rawTy) + "' is not a valid Objective-C / C ABI type for method encoding"),
-            },
-        TyComp(TyCon("GCHandle"), _) -> Ok("q"),
-        TyComp(TyCon("CFnPtr"), _) -> Ok("^?"),
-        _ -> Err("type '" + typeToString(rawTy) + "' is not a valid Objective-C / C ABI type for method encoding"),
-    }
-}
-
-pub def computeObjcMethodEncoding(adtReg: Map String AdtInfo, rawTy: Type): Result String String = {
-    let unwrapped = match unwrapTransparentNewtype(adtReg, rawTy) {
-        TyComp(TyCon("CFnPtr"), innerFn) -> innerFn,
-        other -> other,
-    };
-    match unwrapped {
-        TyArr(_, params, retTy) -> match params {
-            Cons(selfTy, Cons(cmdTy, restParams)) ->
-                if (!isObjcPtrLikeType(adtReg, selfTy)) {
-                    Err("Objective-C method first parameter (self) must be Ptr/ForeignPtr/ScopedPtr or a transparent newtype thereof, got '" + typeToString(selfTy) + "'")
-                } else if (!isObjcPtrLikeType(adtReg, cmdTy)) {
-                    Err("Objective-C method second parameter (_cmd/SEL) must be Ptr/ScopedPtr or a transparent newtype thereof, got '" + typeToString(cmdTy) + "'")
-                } else {
-                    let retEnc = encodeObjcCAbiTypeRec(adtReg, retTy, Nil)?;
-                    let argsBuf = cellNew("");
-                    let cur = cellNew(restParams);
-                    let errOpt: Cell (Option String) = cellNew(None);
-                    while (match cellGet(errOpt) { None -> true, Some(_) -> false } && match cellGet(cur) { Nil -> false, _ -> true }) {
-                        match cellGet(cur) {
-                            Cons(pt, r) -> {
-                                match encodeObjcCAbiTypeRec(adtReg, pt, Nil) {
-                                    Ok(pe) -> cellSet(argsBuf, cellGet(argsBuf) + pe),
-                                    Err(e) -> cellSet(errOpt, Some(e)),
-                                };
-                                cellSet(cur, r)
-                            },
-                            Nil -> (),
-                        }
-                    };
-                    match cellGet(errOpt) {
-                        Some(e) -> Err(e),
-                        None -> Ok(retEnc + "@:" + cellGet(argsBuf)),
-                    }
-                },
-            _ -> Err("Objective-C method implementation must take at least 2 parameters (self, _cmd), got " + intToStr(listLen(params))),
-        },
-        _ -> Err("objcMethodEncoding expects a function or CFnPtr, got '" + typeToString(rawTy) + "'"),
-    }
-}
-
 def checkCFnPtrCall(ctx: InferCtx, env: TypeEnv, sp: Span, iargs: List Form): Result Void String =
     match iargs {
         Cons(argF, Nil) -> match argF.node {
@@ -961,37 +857,6 @@ def checkCFnPtrCall(ctx: InferCtx, env: TypeEnv, sp: Span, iargs: List Form): Re
             _ -> Err(typeErr(argF.pos, "cFnPtr requires a direct top-level or extern function reference (closures are not allowed)")),
         },
         _ -> Err(typeErr(sp, "cFnPtr expects exactly 1 function argument")),
-    }
-
-def checkObjcMethodEncodingCall(ctx: InferCtx, sp: Span, iargs: List Form): Result Void String =
-    match iargs {
-        Cons(argF, Nil) -> {
-            let zArg = zonkType(ctx.subst, schemeBody(argF.ty));
-            match computeObjcMethodEncoding(ctx.adtReg, zArg) {
-                Ok(_) -> Ok(()),
-                Err(msg) -> Err(typeErr(sp, msg)),
-            }
-        },
-        _ -> Err(typeErr(sp, "objcMethodEncoding expects exactly 1 function or CFnPtr argument")),
-    }
-
-def checkObjcCheckEncodingCall(ctx: InferCtx, sp: Span, iargs: List Form): Result Void String =
-    match iargs {
-        Cons(argF, Cons(encF, Nil)) -> match encF.node {
-            ExLit(LitStr(expectedEnc)) -> {
-                let zArg = zonkType(ctx.subst, schemeBody(argF.ty));
-                match computeObjcMethodEncoding(ctx.adtReg, zArg) {
-                    Ok(actualEnc) ->
-                        if (actualEnc == expectedEnc) Ok(())
-                        else Err(formatSpanDiagHint("Type error", sp,
-                            "Objective-C method type encoding mismatch: function encodes as '" + actualEnc + "', but expected '" + expectedEnc + "'",
-                            "replace with '" + actualEnc + "' or use objcMethodEncoding(...) directly")),
-                    Err(msg) -> Err(typeErr(sp, msg)),
-                }
-            },
-            _ -> Err(typeErr(encF.pos, "objcCheckEncoding requires a string literal as its second argument")),
-        },
-        _ -> Err(typeErr(sp, "objcCheckEncoding expects exactly 2 arguments (fn, \"encoding\")")),
     }
 
 data BinGroup {
@@ -1273,8 +1138,8 @@ def inferForm(ctx: InferCtx, env: TypeEnv, f: Form): Result Form String = {
             let resZ = zonkType(ctx.subst, retVar);
             let _ = match ic.node {
                 ExVar(fnNm) if (fnNm == "cFnPtr" || fnNm == "cFnPtrTyped") -> checkCFnPtrCall(ctx, env, sp, cellGet(iargs)),
-                ExVar(fnNm) if (fnNm == "objcMethodEncoding") -> checkObjcMethodEncodingCall(ctx, sp, cellGet(iargs)),
-                ExVar(fnNm) if (fnNm == "objcCheckEncoding") -> checkObjcCheckEncodingCall(ctx, sp, cellGet(iargs)),
+                ExVar(fnNm) if (isObjcMethodEncodingIntrinsic(fnNm)) -> checkObjcMethodEncodingCall(ctx, sp, cellGet(iargs)),
+                ExVar(fnNm) if (isObjcCheckEncodingIntrinsic(fnNm)) -> checkObjcCheckEncodingCall(ctx, sp, cellGet(iargs)),
                 _ -> Ok(()),
             }?;
             match ic.node {
@@ -2470,26 +2335,6 @@ def checkExhaustivenessInList(ctx: InferCtx, es: List Form): Result Void String 
     Cons(h, t) -> { checkExhaustivenessInForm(ctx, h)?; checkExhaustivenessInList(ctx, t) },
 }
 
-def isImpureContractPrim(nm: String): Bool =
-    nm == "cellNew" || nm == "cellSet"
-    || nm == "arrayNew" || nm == "arrayNewZeroed" || nm == "arraySet" || nm == "arrayClearSlot" || nm == "arrayFreeze"
-    || nm == "printLn" || nm == "putNumber" || nm == "putFloat" || nm == "putF32" || nm == "putChar"
-    || nm == "ptrAllocBytes" || nm == "ptrAllocBytes64" || nm == "ptrSetByte"
-    || nm == "ptrWriteU16Le" || nm == "ptrWriteU32Le" || nm == "ptrWriteI64Le" || nm == "ptrWriteF32Le" || nm == "ptrWriteF64Le"
-    || nm == "ptrWriteI64Le64" || nm == "ptrWriteF32Le64" || nm == "ptrWriteF64Le64"
-    || nm == "ptrCopyBytes" || nm == "ptrCopyBytes64" || nm == "ptrCopyFromStr"
-    || nm == "foreignPtrAlloc" || nm == "foreignPtrNew" || nm == "arenaAlloc"
-    || nm == "scopedPtrSetByte" || nm == "scopedPtrWriteI32Le" || nm == "scopedPtrWriteI64Le"
-    || nm == "scopedPtrWriteF32Le" || nm == "scopedPtrWriteF64Le" || nm == "scopedPtrCopyBytes"
-    || nm == "__concTaskSpawn" || nm == "__concTaskAwait" || nm == "__concTaskCancel" || nm == "__concTaskWaitAny"
-    || nm == "__concActorSpawn" || nm == "__concActorSend" || nm == "__concActorCall" || nm == "__concActorStop"
-    || nm == "__concChanNew" || nm == "__concChanSend" || nm == "__concChanRecv" || nm == "__concChanTryRecv" || nm == "__concChanClose"
-    || nm == "__concMVarNew" || nm == "__concMVarPut" || nm == "__concMVarTake" || nm == "__concMVarRead" || nm == "__concMVarTryTake"
-    || nm == "__concAtomicNew" || nm == "__concAtomicStore" || nm == "__concAtomicAdd" || nm == "__concAtomicCas"
-    || nm == "__concSleepMs"
-    || nm == "gcHandleNew" || nm == "gcHandleFree" || nm == "gcPin" || nm == "gcUnpin" || nm == "gcDeref" || nm == "gcHandleIsValid" || nm == "__gcHandleTryGetPtr" || nm == "__gcUnboxHandlePtr" || nm == "gcTrim" || nm == "gcSetThresholds"
-    || nm == "assert" || nm == "assume" || nm == "panic"
-
 def collectDirectImpurityAndCalls(
     f: Form,
     bound: List String,
@@ -3622,14 +3467,6 @@ def inferPass2Adts(ctx: InferCtx, baseMap: Map String Scheme, rawDefs: List Def)
 
     Ok(())
 }
-
-def isMutableAllocCallee(nm: String): Bool =
-    nm == "cellNew" || nm == "arrayNew" || nm == "arrayNewZeroed"
-    || nm == "ptrAllocBytes" || nm == "ptrAllocBytes64" || nm == "foreignPtrAlloc"
-    || nm == "std.vec.vecNew" || nm == "std.vec.vecWithCap" || nm == "vecNew" || nm == "vecWithCap"
-    || nm == "std.map.mapNew" || nm == "std.map.mapWithCapacity" || nm == "mapNew" || nm == "mapWithCapacity"
-    || nm == "std.map.strMapNew" || nm == "std.map.intMapNew" || nm == "strMapNew" || nm == "intMapNew"
-    || nm == "std.buf.bufNew" || nm == "std.buf.bufWithCap" || nm == "bufNew" || nm == "bufWithCap"
 
 def formCallsMutableAlloc(f: Form): Bool = match f.node {
     ExLit(_) -> false,
