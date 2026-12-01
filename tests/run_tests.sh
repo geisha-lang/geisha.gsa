@@ -9643,4 +9643,47 @@ fi
 echo "PASS [b3_oob_byte_at]: strSpanByteAt(sp, 5) trapped cleanly"
 PASS=$((PASS + 1))
 
+# Qualified type annotations (`Mod.Type` and `alias.Type`) through `pub use` re-exports
+mkdir -p "$TMP_DIR/pub_use_qual_type/reexp"
+cat > "$TMP_DIR/pub_use_qual_type/reexp/inner.gsa" << 'EOF'
+pub data VariantInfo { MkVariantInfo { vname: String } }
+pub data AdtInfo { MkAdtInfo { aname: String } }
+pub data ConceptInfo { MkConceptInfo { cname: String } }
+pub data InstanceInfo { MkInstanceInfo { iname: String } }
+pub data InferOutput { MkInferOutput { ok: Bool } }
+pub data UnboxedAdtSpec { MkUnboxedAdtSpec { size: Int } }
+EOF
+cat > "$TMP_DIR/pub_use_qual_type/reexp/mod.gsa" << 'EOF'
+pub mod inner
+pub use inner.{
+    VariantInfo, MkVariantInfo,
+    AdtInfo, MkAdtInfo,
+    ConceptInfo, MkConceptInfo,
+    InstanceInfo, MkInstanceInfo,
+    InferOutput, MkInferOutput,
+    UnboxedAdtSpec, MkUnboxedAdtSpec
+}
+EOF
+cat > "$TMP_DIR/pub_use_qual_type/main.gsa" << 'EOF'
+use reexp
+use reexp.{VariantInfo, AdtInfo, MkAdtInfo, ConceptInfo, InstanceInfo, InferOutput, UnboxedAdtSpec, MkUnboxedAdtSpec}
+use reexp as r
+
+def convVariant(x: VariantInfo): reexp.VariantInfo = x
+def convAdt(x: AdtInfo): reexp.AdtInfo = x
+def convConcept(x: ConceptInfo): reexp.ConceptInfo = x
+def convInstance(x: InstanceInfo): reexp.InstanceInfo = x
+def convOutput(x: InferOutput): reexp.InferOutput = x
+def convUnboxed(x: UnboxedAdtSpec): r.UnboxedAdtSpec = x
+
+def main(): Void = {
+    let a = convAdt(MkAdtInfo { aname: "ok" });
+    let u = convUnboxed(MkUnboxedAdtSpec { size: 42 });
+    if (u.size == 42) printLn(a.aname) else printLn("fail")
+}
+EOF
+"$GEISHA_BIN" check --src-root "$TMP_DIR/pub_use_qual_type" "$TMP_DIR/pub_use_qual_type/main.gsa" >/dev/null
+"$GEISHA_BIN" --src-root "$TMP_DIR/pub_use_qual_type" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/pub_use_qual_type_bin$EXE_EXT" "$TMP_DIR/pub_use_qual_type/main.gsa"
+assert_eq "pub_use_qual_type" "ok" "$("$TMP_DIR/pub_use_qual_type_bin$EXE_EXT")"
+
 echo "All $PASS end-to-end test suites passed!"
