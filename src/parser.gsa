@@ -1194,6 +1194,10 @@ def parseAtomExpr(s: GsCursor, freshId: Cell Int): GsResult Form = match peekTok
                     let (fields, rawClose) = sepEndByUntil((sc) -> parseStructInitField(sc, freshId), skipTok(TkComma), tok(TkRBrace))(s)?;
                     let closeSp = toAstSpan(rawClose);
                     Ok(mkForm(unionSpan(tSp, closeSp), ExStructInit(name, fields)))
+                } else if (name == "cell" && canStartCellExprArg(s)) {
+                    commit(s);
+                    let arg: Form = parseUnaryExpr(s, freshId)?;
+                    Ok(mkForm(unionSpan(tSp, arg.pos), ExApply(mkForm(tSp, ExVar("cellNew")), [arg])))
                 } else if (!isUpperByte(strByteAt(name, 0)) && tryEatSym(s, "->")) {
                     commit(s);
                     let body: Form = parseExprCur(s, freshId)?;
@@ -1204,6 +1208,31 @@ def parseAtomExpr(s: GsCursor, freshId: Cell Int): GsResult Form = match peekTok
         }
     },
 }
+
+def canStartCellExprArg(s: GsCursor): Bool =
+    if (hadNewline(s)) false
+    else match peekTok(s) {
+        None -> false,
+        Some(e) -> match e.kind {
+            TkInt(_) -> true,
+            TkFloat(_) -> true,
+            TkChar(_) -> true,
+            TkStr(_) -> true,
+            TkTrue -> true,
+            TkFalse -> true,
+            TkIdent(_) -> true,
+            TkLParen -> true,
+            TkLBracket -> true,
+            TkIf -> true,
+            TkMatch -> true,
+            TkLet -> true,
+            TkSym(sym) -> {
+                let b0 = strByteAt(sym, 0);
+                (b0 == 33 && sym != "!=") || b0 == 126 || b0 == 64
+            },
+            _ -> false,
+        },
+    }
 
 def parsePostfixStep(s: GsCursor, freshId: Cell Int, prev: Form): GsResult (Option Form) =
     if (!hadNewline(s) && atTok(s, TkLParen)) {
@@ -1250,6 +1279,11 @@ def parseUnaryExpr(s: GsCursor, freshId: Cell Int): GsResult Form = match peekTo
                 commit(s);
                 let operand: Form = parseUnaryExpr(s, freshId)?;
                 Ok(mkForm(unionSpan(opSp, operand.pos), ExUn(UnBitNot, operand)))
+            } else if (b0 == 64) {
+                consumeUnaryPrefixChar(s, sym, e.span)?;
+                commit(s);
+                let operand: Form = parseUnaryExpr(s, freshId)?;
+                Ok(mkForm(unionSpan(opSp, operand.pos), ExApply(mkForm(opSp, ExVar("cellGet")), [operand])))
             } else if (b0 == 45 && sym != "->") {
                 consumeUnaryPrefixChar(s, sym, e.span)?;
                 commit(s);
@@ -1321,8 +1355,21 @@ def combineGeishaInfix(freshId: Cell Int, lhs: Form, opInfo: (String, Span), rhs
     }
 }
 
-def parseExprCur(s: GsCursor, freshId: Cell Int): GsResult Form =
-    prattInfix((sc) -> parseUnaryExpr(sc, freshId), parseGeishaInfixOp, (lhs, opInfo, rhs) -> combineGeishaInfix(freshId, lhs, opInfo, rhs))(s)
+def parseExprCur(s: GsCursor, freshId: Cell Int): GsResult Form = {
+    let lhs = prattInfix((sc) -> parseUnaryExpr(sc, freshId), parseGeishaInfixOp, (l, opInfo, r) -> combineGeishaInfix(freshId, l, opInfo, r))(s)?;
+    match peekTok(s) {
+        Some(e) -> match e.kind {
+            TkSym(sym) if (sym == "<-") -> {
+                let opSp = toAstSpan(bumpTok(s)?.span);
+                commit(s);
+                let rhs = parseExprCur(s, freshId)?;
+                Ok(mkForm(unionSpan(lhs.pos, rhs.pos), ExApply(mkForm(opSp, ExVar("cellSet")), [lhs, rhs])))
+            },
+            _ -> Ok(lhs),
+        },
+        None -> Ok(lhs),
+    }
+}
 
 // ============================================================================
 // Layer 4: Top-Level Declarations, Modules & Script Mode
@@ -1429,9 +1476,34 @@ def wrapFnContractBody(fc: FnContract, rawBody: Form): Form =
     if (!hasFnContract(fc)) rawBody
     else mkForm(rawBody.pos, ExContract(fc, rawBody))
 
+def collectParamTypesForConstrainedDef(ps: List VarDecl, idx: Int): List Type = match ps {
+    Nil -> Nil,
+    Cons(vd, rest) -> {
+        let pt = match vd.vscm {
+            ScmMono(t) -> t,
+            ScmPoly(_, t) -> t,
+            ScmPolyConstrained(_, _, t) -> t,
+            ScmSlot -> TyVar("_p" + intToStr(idx)),
+        };
+        Cons(pt, collectParamTypesForConstrainedDef(rest, idx + 1))
+    },
+}
+
+def attachPrefixConstraintsToVal(prefixCs: List ConstraintSpec, valAnn: Option Scheme): Option Scheme = match prefixCs {
+    Nil -> valAnn,
+    _ -> match valAnn {
+        None -> None,
+        Some(ScmMono(t)) -> Some(buildConstrainedScheme(Nil, prefixCs, t)),
+        Some(ScmPoly(vs, t)) -> Some(buildConstrainedScheme(vs, prefixCs, t)),
+        Some(ScmPolyConstrained(vs, moreCs, t)) -> Some(buildConstrainedScheme(vs, listAppend(prefixCs, moreCs), t)),
+        Some(ScmSlot) -> None,
+    },
+}
+
 def parseFormDefBody(s: GsCursor, freshId: Cell Int, vis: Visibility, startSp: Span): GsResult Def = {
     let _ = eatTok(s, TkDef)?;
     commit(s);
+    let prefixCs = optOr(backtrack(parseConstraintPrefix), Nil)(s)?;
     let name = parseCallableIdent(s)?;
     if (atTok(s, TkLParen)) {
         let ps = between(tok(TkLParen), tok(TkRParen), parseParamSeq)(s)?;
@@ -1440,15 +1512,29 @@ def parseFormDefBody(s: GsCursor, freshId: Cell Int, vis: Visibility, startSp: S
         let _ = eatSym(s, "=")?;
         let rawBody = parseExprCur(s, freshId)?;
         let body = wrapFnContractBody(fc, rawBody);
-        let (retTy, fnScmAnn) = match retScmOpt {
-            Some(ScmMono(t)) -> (Some(t), None),
-            Some(poly) -> (None, Some(poly)),
-            None -> (None, None),
+        let (retTy, fnScmAnn) = match prefixCs {
+            Nil -> match retScmOpt {
+                Some(ScmMono(t)) -> (Some(t), None),
+                Some(poly) -> (None, Some(poly)),
+                None -> (None, None),
+            },
+            _ -> {
+                let paramTys = collectParamTypesForConstrainedDef(ps, 0);
+                let (allCs, rt, explicitRet) = match retScmOpt {
+                    Some(ScmMono(t)) -> (prefixCs, t, Some(t)),
+                    Some(ScmPoly(_, t)) -> (prefixCs, t, Some(t)),
+                    Some(ScmPolyConstrained(_, moreCs, t)) -> (listAppend(prefixCs, moreCs), t, Some(t)),
+                    _ -> (prefixCs, TyVar("_ret"), None),
+                };
+                let fullScm = buildConstrainedScheme(Nil, allCs, TyArr(TyVoid, paramTys, rt));
+                (explicitRet, Some(fullScm))
+            },
         };
         let form = MkForm { pos: rawBody.pos, ty: ScmSlot, annot: fnScmAnn, node: ExAbs(ps, retTy, body) };
         Ok(MkDef { ident: name, dpos: unionSpan(startSp, rawBody.pos), vis: vis, attrs: Nil, item: ItForm(form) })
     } else {
-        let valAnn = if (tryEatSym(s, ":")) Some(parseTypeSchemeCur(s)?) else None;
+        let valAnn0 = if (tryEatSym(s, ":")) Some(parseTypeSchemeCur(s)?) else None;
+        let valAnn = attachPrefixConstraintsToVal(prefixCs, valAnn0);
         let _ = eatSym(s, "=")?;
         let val = parseExprCur(s, freshId)?;
         let annotatedVal = MkForm { pos: val.pos, ty: val.ty, annot: valAnn, node: val.node };
@@ -1775,9 +1861,11 @@ def parseDefinitionCur(s: GsCursor, freshId: Cell Int, knownVis: Option Visibili
                 parseDataDefBody(s, vis, startSp, Nil)
             } else if (tryEatTok(s, TkConcept)) {
                 commit(s);
+                let prefixSupers = optOr(backtrack(parseConstraintPrefix), Nil)(s)?;
                 let cname = parseUpperIdent(s)?;
                 let tparams = parseInlineTypeParams(s)?;
-                let supers = parseConceptSupersClause(s)?;
+                let suffixSupers = parseConceptSupersClause(s)?;
+                let supers = listAppend(prefixSupers, suffixSupers);
                 let fundeps = parseFunDepsClause(s)?;
                 let _ = eatTok(s, TkLBrace)?;
                 let methods = parseConceptMethodsLoop(s, Nil)?;

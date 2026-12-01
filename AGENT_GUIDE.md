@@ -72,15 +72,16 @@ pub def factorial(n: Int): Int =
     if (n <= 1) 1 else n * factorial(n - 1)
 
 def sumTo(n: Int): Int = {
-    let acc = cellNew(0);
-    let i = cellNew(1);
-    while (cellGet(i) <= n) {
-        cellSet(acc, cellGet(acc) + cellGet(i));
-        cellSet(i, cellGet(i) + 1)
+    let acc = cell 0;   // desugars to cellNew(0)
+    let i = cell 1;
+    while (@i <= n) {   // @c desugars to cellGet(c)
+        acc <- @acc + @i; // c <- e desugars to cellSet(c, e)
+        i <- @i + 1
     };
-    cellGet(acc)
+    @acc
 }
 ```
+- `Cell` expression sugar: `cell e` (`cellNew(e)`), `@c` (`cellGet(c)`), and `c <- e` (`cellSet(c, e)`) preserve exact `Cell a` types, `Send` checks, escape-analysis stack allocation, and `old(@c)` contracts.
 - Destructuring `let`: `let (a, b) = pair;` and `let Point { x, y } = p;`.
 - Lambdas: `(x, y) -> x + y`, `(x: Int) -> x + 1`, or unparenthesized single-arg `x -> x + 1`.
 - `?` operator: unwraps `Ok(v)` or early-returns `Err(e)` inside a function returning `Result _ E` (preserving strict left-to-right argument evaluation order).
@@ -124,8 +125,10 @@ pub instance Show Int {
     def show(x: Int): String = intToStr(x)
 }
 
-// Constrained polymorphic function
-pub def printShow(x: a): Void = ... // or with explicit scheme:
+// Constrained polymorphic function & superclass concept (unified prefix `=>`)
+pub concept (Eq a) => Ord a { compare: (a, a) -> Int }
+pub def (Eq a) => same(x: a, y: a): Bool = x == y
+pub def (Eq k, Hash k) => lookupOr(m: Map k v, key: k, fallback: v): v = ...
 // Multi-param concepts support functional dependencies (`| a b -> c`)
 ```
 - Arithmetic/comparison/bitwise operators are backed by open Concepts (`Add`, `Sub`, `Mul`, `Div`, `Eq`, `Ord`, etc.).

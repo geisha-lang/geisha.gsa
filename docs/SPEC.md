@@ -206,8 +206,8 @@ pub concept Eq a {
     eq: (a, a) -> Bool
 }
 
-// Superclasses & functional dependencies
-pub concept Ord a : Eq a {
+// Superclasses & functional dependencies (prefix `(Eq a) =>` or suffix `: Eq a`)
+pub concept (Eq a) => Ord a {
     compare: (a, a) -> Int
 }
 
