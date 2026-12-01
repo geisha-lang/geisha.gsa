@@ -1140,34 +1140,66 @@ def tryEmitBuiltinJs(
         None
     }
 
-def emitExternCallJs(ext: ExternDef, argExprs: List String): String =
-    if (ext.extIsFnPtr) {
-        match argExprs {
-            Cons(fp, rest) -> "(" + fp + ")(" + strJoin(rest, ", ") + ")",
-            Nil -> "(() => { throw new Error(\"Geisha extern ptr call missing function pointer\"); })()",
-        }
-    } else {
-        let link = ext.extLink;
-        let joined = strJoin(argExprs, ", ");
-        if (link == "strtod") "_gs_strtod(" + nthStr(argExprs, 0) + ")"
-        else if (link == "gs_fmt_f64") "_gs_fmt_f64(" + joined + ")"
-        else if (link == "gs_sys_rand_seed") "_gs_rand_seed()"
-        else if (link == "gs_sys_time_now_ms") "BigInt(Date.now())"
-        else if (link == "gs_sys_time_mono_ms") "BigInt(Math.trunc(performance.now()))"
-        else if (link == "gs_sys_time_mono_ns") "BigInt(Math.trunc(performance.now() * 1e6))"
-        else if (link == "gs_sys_fd_write" || link == "write") "_gs_sys_write(" + joined + ")"
-        else if (link == "gs_sys_host_os") "_gs_host_os()"
-        else if (link == "gs_sys_host_arch") "_gs_host_arch()"
-        else if (link == "gs_sys_exe_path") "_gs_exe_path()"
-        else if (link == "getenv") "_gs_getenv(" + nthStr(argExprs, 0) + ")"
-        else if (link == "exit") "_gs_sys_exit(" + nthStr(argExprs, 0) + ")"
-        else if (strStartsWith(link, "js:")) {
-            let jsPath = strSlice(link, 3, strLen(link));
-            "_gs_hostCall(" + jsStringLit(jsPath) + ", [" + joined + "])"
-        } else {
-            "_gs_hostCall(" + jsStringLit(link) + ", [" + joined + "])"
-        }
+def jsTypeHeadAndArgs(ty: Type, acc: List Type): (String, List Type) = match ty {
+    TyCon(n) -> (n, acc),
+    TyComp(b, a) -> jsTypeHeadAndArgs(b, Cons(a, acc)),
+    _ -> ("", acc),
+}
+
+def jsFindNullNicheInfo(adtReg: Map String AdtInfo, ty: Type): Option (Int, Int, String) = {
+    let (adtName, targs) = jsTypeHeadAndArgs(ty, Nil);
+    match mapGet(adtReg, adtName) {
+        Some(ai) if (!ai.isCStruct) -> match ai.variants {
+            Cons(v0, Cons(v1, Nil)) ->
+                if (match v0.fieldTypes { Nil -> true, _ -> false } && jsIsPtrSingleField(v1.fieldTypes, ai.typeParams, targs))
+                    Some((v0.tag, v1.tag, variantFieldProp(Some(v1), 0)))
+                else if (match v1.fieldTypes { Nil -> true, _ -> false } && jsIsPtrSingleField(v0.fieldTypes, ai.typeParams, targs))
+                    Some((v1.tag, v0.tag, variantFieldProp(Some(v0), 0)))
+                else None,
+            _ -> None,
+        },
+        _ -> None,
     }
+}
+
+def emitExternCallJs(ctx: JsEmitCtx, ext: ExternDef, argExprs: List String): String = {
+    let rawCall =
+        if (ext.extIsFnPtr) {
+            match argExprs {
+                Cons(fp, rest) -> "(" + fp + ")(" + strJoin(rest, ", ") + ")",
+                Nil -> "(() => { throw new Error(\"Geisha extern ptr call missing function pointer\"); })()",
+            }
+        } else {
+            let link = ext.extLink;
+            let joined = strJoin(argExprs, ", ");
+            if (link == "strtod") "_gs_strtod(" + nthStr(argExprs, 0) + ")"
+            else if (link == "gs_fmt_f64") "_gs_fmt_f64(" + joined + ")"
+            else if (link == "gs_sys_rand_seed") "_gs_rand_seed()"
+            else if (link == "gs_sys_time_now_ms") "BigInt(Date.now())"
+            else if (link == "gs_sys_time_mono_ms") "BigInt(Math.trunc(performance.now()))"
+            else if (link == "gs_sys_time_mono_ns") "BigInt(Math.trunc(performance.now() * 1e6))"
+            else if (link == "gs_sys_fd_write" || link == "write") "_gs_sys_write(" + joined + ")"
+            else if (link == "gs_sys_host_os") "_gs_host_os()"
+            else if (link == "gs_sys_host_arch") "_gs_host_arch()"
+            else if (link == "gs_sys_exe_path") "_gs_exe_path()"
+            else if (link == "getenv" || link == "gs_sys_getenv") "_gs_getenv(" + nthStr(argExprs, 0) + ")"
+            else if (link == "exit") "_gs_sys_exit(" + nthStr(argExprs, 0) + ")"
+            else if (strStartsWith(link, "js:")) {
+                let jsPath = strSlice(link, 3, strLen(link));
+                "_gs_hostCall(" + jsStringLit(jsPath) + ", [" + joined + "])"
+            } else {
+                "_gs_hostCall(" + jsStringLit(link) + ", [" + joined + "])"
+            }
+        };
+    match ext.extTy {
+        TyArr(_, _, retTy) -> match jsFindNullNicheInfo(ctx.jcProg.coreAdtReg, retTy) {
+            Some((emptyTag, someTag, prop)) ->
+                "((_p) => _p === null ? { $: " + intToStr(emptyTag) + " } : { $: " + intToStr(someTag) + ", " + prop + ": _p })(" + rawCall + ")",
+            None -> rawCall,
+        },
+        _ -> rawCall,
+    }
+}
 
 // ============================================================================
 // Expression & Statement Code Generation
@@ -1322,7 +1354,7 @@ def emitJsExpr(ctx: JsEmitCtx, tm: TaggedTerm, locals: List (String, String)): S
                 None -> {
                     let avs = evalArgsJs(ctx, args, locals);
                     match mapGet(ctx.jcProg.coreExterns, vd.vname) {
-                        Some(ext) -> emitExternCallJs(ext, avs),
+                        Some(ext) -> emitExternCallJs(ctx, ext, avs),
                         None -> jsFnIdent(vd.vname) + "(" + strJoin(avs, ", ") + ")",
                     }
                 },

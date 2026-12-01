@@ -188,7 +188,7 @@ Run `geisha doc <module>` to get exact public signatures before using any module
 - `sys.proc` — structured subprocesses, pipes, timeouts, signals, and decoded-exit-code shell execution (`Command`, `command`, `spawn`, `run`, `runTimeout`, `childSignal`, `Pipe`, `exit`, `shell`)
 - `sys.time` — monotonic/wall clock and sleep (`nowMs`, `monotonicMs`, `monotonicNanos`, `sleepMs`)
 - `sys.net` — TCP/UDP networking sockets
-- `sys.ffi` — dynamic library loading & pointer interop (`dlOpen`, `dlOpenSelf`, `dlSym`, `dlClose`, `ptrFromInt`, `ptrToStrOpt`, `gcTryDeref`)
+- `sys.ffi` — dynamic library loading & pointer interop (`dlOpen`, `dlOpenSelf`, `dlSym`, `dlSymDefault`, `dlClose`, `ptrFromInt`, `ptrToStrOpt`, `gcTryDeref`)
 
 ---
 
