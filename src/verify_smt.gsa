@@ -1,0 +1,1328 @@
+// SMT-LIB2 Data Structures, Helpers, Pruning, Solver & Model Decoding (`verify_smt`)
+//
+// Extracted from `verify.gsa` to keep verification data types, BitVec/SymState
+// helpers, obligation pruning, Z3/CVC5 invocation, and model decoding acyclic.
+
+use std.option.{Option, Some, None}
+use std.result.{Result, Ok, Err}
+use std.list.{listRev, listAppend, listLen}
+use std.buf.{bufNew, bufPushStr, bufPushByte, bufToString}
+use std.str.{intToStr, i64ToStr, strStartsWith, strIndexOfByte, strSplitChar}
+use std.map.{StrMap, strMapNew, strMapGet, strMapInsert, strMapContains}
+use std.path.{pathJoin, pathBasename}
+use sys.fs.{writeFile, removeFile, mkdirAll}
+use sys.proc.{command, runTimeout, Exited}
+use pkg.{geishaHomeDir}
+use ast.{
+    Span,
+    Type,
+    TyVoid,
+    TyCon,
+    TyTuple,
+    TyComp,
+    VarDecl,
+    Pattern
+}
+use infer.{AdtInfo}
+use core.{TaggedTerm, TmTuple, TmMakeData, ExternDef}
+use diag.{hexNibbleVal}
+use smt.{
+    SmtSort,
+    SmtBv,
+    SmtBool,
+    LocSort,
+    LocScalar,
+    LocNonScalar,
+    CellVal,
+    CellKnown,
+    CellUnknownNonScalar,
+    ArrMemVal,
+    ArrMemKnown,
+    ArrMemNonScalar,
+    SmtSymKind,
+    SymUnmodeled,
+    SmtDecl,
+    SmtDeclConst,
+    SmtDeclFun,
+    smtSortArr32,
+    smtDeclSym,
+    renderSmtDecl,
+    isSmtIdentByte
+}
+
+extern "gs_sys_getpid" def c_verify_getpid(): Int
+pub data EnsClause {
+    MkEnsClause {
+        ecBind: Option String,
+        ecSpan: Span,
+        ecExpr: TaggedTerm,
+    },
+}
+pub data FnSpec {
+    MkFnSpec {
+        fsName: String,
+        fsSpan: Span,
+        fsParams: List VarDecl,
+        fsFvs: List VarDecl,
+        fsRetTy: Type,
+        fsRequires: List (Span, TaggedTerm),
+        fsDecreases: Option (Span, TaggedTerm),
+        fsEnsures: List EnsClause,
+        fsBody: TaggedTerm,
+    },
+}
+pub data ObResult {
+    MkObResult {
+        obFn: String,
+        obKind: String,
+        obStatus: String,
+        obSpan: Span,
+        obMsg: String,
+        obHint: Option String,
+        obModel: List (String, String),
+    },
+}
+pub data SymState {
+    MkSymState {
+        stDecls: List SmtDecl,
+        // Source variable name -> SMT symbol (for scalars/ADTs/Strings), unique locId (for Cell/Array), or SymUnmodeled
+        stVars: List (String, SmtSymKind),
+        // locId -> current SMT value of Cell
+        stCells: List (String, CellVal),
+        // locId -> SMT sort of Cell or Array element
+        stLocSorts: List (String, LocSort),
+        // locId -> SMT BitVec32 length of Array
+        stArrLens: List (String, String),
+        // locId -> SMT (Array (_ BitVec 32) ElemSort) memory of Array
+        stArrMems: List (String, ArrMemVal),
+        // ADT/Tuple symbol -> tag SMT BitVec32
+        stDataTags: List (String, String),
+        // ADT/Tuple symbol -> static constructor tag (when directly constructed by TmMakeData/TmTuple)
+        stDataCtorTags: List (String, Int),
+        // ADT/Tuple symbol -> field SMT values (for stDataCtorTags variant)
+        stDataFields: List (String, List (Option String)),
+        // Path conditions (conjunction)
+        stPath: List String,
+        // (displayName, smtSymbol) for counterexample decoding
+        stUserVars: List (String, String),
+    },
+}
+data PendingOb {
+    MkPendingOb {
+        poFn: String,
+        poKind: String,
+        poSpan: Span,
+        poMsg: String,
+        poSt: SymState,
+        poGoal: String,
+        poExtraHint: Option String,
+    },
+}
+pub data VerifyCtx {
+    MkVerifyCtx {
+        vcSpecs: StrMap FnSpec,
+        vcExterns: StrMap ExternDef,
+        vcCtorTags: StrMap Int,
+        vcCtorAdt: StrMap String,
+        vcCtorFieldTypes: StrMap (List Type),
+        vcAdtVariantCount: StrMap Int,
+        vcAdtTypeParams: StrMap (List String),
+        vcAdtReg: StrMap AdtInfo,
+        vcCallGraph: StrMap (List String),
+        vcAmbientMutFns: StrMap Bool,
+        vcAliasRiskCallees: StrMap Bool,
+        vcProvedFns: Option (StrMap Bool),
+        vcTermProvedFns: StrMap Bool,
+        vcUnfoldStack: List String,
+        vcOldState: Option SymState,
+        vcInQuantifier: Bool,
+        vcCurFn: String,
+        vcCurDecExpr: Option TaggedTerm,
+        vcCurDecVal: Option String,
+        vcSolver: String,
+        vcTimeoutMs: Int,
+        vcCheckImplicit: Bool,
+        vcNextSym: Cell Int,
+        vcPendingObsRev: Cell (List PendingOb),
+        vcResultsRev: Cell (List ObResult),
+        vcSolverErr: Cell (Option String),
+    },
+}
+
+// ============================================================================
+// Persistent Association List & BitVec Helpers
+// ============================================================================
+pub def assocGet(xs: List (String, a), key: String): Option a = match xs {
+    Nil -> None,
+    Cons((k, v), r) -> if (k == key) Some(v) else assocGet(r, key),
+}
+pub def assocGetFields(xs: List (String, List (Option String)), key: String): Option (List (Option String)) = match xs {
+    Nil -> None,
+    Cons((k, v), r) -> if (k == key) Some(v) else assocGetFields(r, key),
+}
+pub def assocGetInt(xs: List (String, Int), key: String): Option Int = match xs {
+    Nil -> None,
+    Cons((k, v), r) -> if (k == key) Some(v) else assocGetInt(r, key),
+}
+pub def assocSetInt(xs: List (String, Int), key: String, val: Int): List (String, Int) =
+    Cons((key, val), xs)
+pub def isInternalVarName(s: String): Bool =
+    strLen(s) == 0
+    || strStartsWith(s, "__")
+    || strStartsWith(s, ".")
+    || strStartsWith(s, "$")
+pub def ctxWithOldState(ctx: VerifyCtx, oldOpt: Option SymState): VerifyCtx = MkVerifyCtx {
+    vcSpecs: ctx.vcSpecs, vcExterns: ctx.vcExterns,
+    vcCtorTags: ctx.vcCtorTags, vcCtorAdt: ctx.vcCtorAdt,
+    vcCtorFieldTypes: ctx.vcCtorFieldTypes, vcAdtVariantCount: ctx.vcAdtVariantCount,
+    vcAdtTypeParams: ctx.vcAdtTypeParams, vcAdtReg: ctx.vcAdtReg,
+    vcCallGraph: ctx.vcCallGraph, vcAmbientMutFns: ctx.vcAmbientMutFns, vcAliasRiskCallees: ctx.vcAliasRiskCallees,
+    vcProvedFns: ctx.vcProvedFns, vcTermProvedFns: ctx.vcTermProvedFns, vcUnfoldStack: ctx.vcUnfoldStack,
+    vcOldState: oldOpt, vcInQuantifier: ctx.vcInQuantifier,
+    vcCurFn: ctx.vcCurFn, vcCurDecExpr: ctx.vcCurDecExpr, vcCurDecVal: ctx.vcCurDecVal,
+    vcSolver: ctx.vcSolver, vcTimeoutMs: ctx.vcTimeoutMs, vcCheckImplicit: ctx.vcCheckImplicit,
+    vcNextSym: ctx.vcNextSym, vcPendingObsRev: ctx.vcPendingObsRev,
+    vcResultsRev: ctx.vcResultsRev, vcSolverErr: ctx.vcSolverErr,
+}
+pub def ctxPushUnfold(ctx: VerifyCtx, fnNm: String): VerifyCtx = MkVerifyCtx {
+    vcSpecs: ctx.vcSpecs, vcExterns: ctx.vcExterns,
+    vcCtorTags: ctx.vcCtorTags, vcCtorAdt: ctx.vcCtorAdt,
+    vcCtorFieldTypes: ctx.vcCtorFieldTypes, vcAdtVariantCount: ctx.vcAdtVariantCount,
+    vcAdtTypeParams: ctx.vcAdtTypeParams, vcAdtReg: ctx.vcAdtReg,
+    vcCallGraph: ctx.vcCallGraph, vcAmbientMutFns: ctx.vcAmbientMutFns, vcAliasRiskCallees: ctx.vcAliasRiskCallees,
+    vcProvedFns: ctx.vcProvedFns, vcTermProvedFns: ctx.vcTermProvedFns, vcUnfoldStack: Cons(fnNm, ctx.vcUnfoldStack),
+    vcOldState: None, vcInQuantifier: ctx.vcInQuantifier,
+    vcCurFn: ctx.vcCurFn, vcCurDecExpr: ctx.vcCurDecExpr, vcCurDecVal: ctx.vcCurDecVal,
+    vcSolver: ctx.vcSolver, vcTimeoutMs: ctx.vcTimeoutMs, vcCheckImplicit: ctx.vcCheckImplicit,
+    vcNextSym: ctx.vcNextSym, vcPendingObsRev: ctx.vcPendingObsRev,
+    vcResultsRev: ctx.vcResultsRev, vcSolverErr: ctx.vcSolverErr,
+}
+pub def ctxEnterQuantifier(ctx: VerifyCtx): VerifyCtx = MkVerifyCtx {
+    vcSpecs: ctx.vcSpecs, vcExterns: ctx.vcExterns,
+    vcCtorTags: ctx.vcCtorTags, vcCtorAdt: ctx.vcCtorAdt,
+    vcCtorFieldTypes: ctx.vcCtorFieldTypes, vcAdtVariantCount: ctx.vcAdtVariantCount,
+    vcAdtTypeParams: ctx.vcAdtTypeParams, vcAdtReg: ctx.vcAdtReg,
+    vcCallGraph: ctx.vcCallGraph, vcAmbientMutFns: ctx.vcAmbientMutFns, vcAliasRiskCallees: ctx.vcAliasRiskCallees,
+    vcProvedFns: ctx.vcProvedFns, vcTermProvedFns: ctx.vcTermProvedFns, vcUnfoldStack: ctx.vcUnfoldStack,
+    vcOldState: ctx.vcOldState, vcInQuantifier: true,
+    vcCurFn: ctx.vcCurFn, vcCurDecExpr: ctx.vcCurDecExpr, vcCurDecVal: ctx.vcCurDecVal,
+    vcSolver: ctx.vcSolver, vcTimeoutMs: ctx.vcTimeoutMs, vcCheckImplicit: ctx.vcCheckImplicit,
+    vcNextSym: ctx.vcNextSym, vcPendingObsRev: ctx.vcPendingObsRev,
+    vcResultsRev: ctx.vcResultsRev, vcSolverErr: ctx.vcSolverErr,
+}
+pub def assocSet(xs: List (String, a), key: String, val: a): List (String, a) =
+    Cons((key, val), xs)
+def assocRemove(xs: List (String, a), key: String): List (String, a) = match xs {
+    Nil -> Nil,
+    Cons((k, v), r) ->
+        if (k == key) assocRemove(r, key)
+        else Cons((k, v), assocRemove(r, key)),
+}
+pub def listHasStr(xs: List String, s: String): Bool = match xs {
+    Nil -> false,
+    Cons(h, r) -> if (h == s) true else listHasStr(r, s),
+}
+pub def addUnique(xs: List String, s: String): List String =
+    if (listHasStr(xs, s)) xs else Cons(s, xs)
+pub def assocKeysUnique(xs: List (String, a)): List String = {
+    let acc = cellNew(Nil);
+    let cur = cellNew(xs);
+    while (match cellGet(cur) { Nil -> false, _ -> true }) {
+        match cellGet(cur) {
+            Cons((k, _), r) -> { cellSet(acc, addUnique(cellGet(acc), k)); cellSet(cur, r) },
+            Nil -> (),
+        }
+    };
+    cellGet(acc)
+}
+def hexByteUpper(d: Int): Int =
+    if (d < 10) 48 + d else 55 + d
+
+/// Strictly injective (bijective onto image) SMT-LIB2 simple-symbol encoding for Core function identities:
+/// ASCII `[0-9A-Za-z]` map to themselves; EVERY other byte (including `_`, `.`, `$`, etc.) maps to `_XX`
+/// in 2-digit uppercase hex, guaranteeing e.g. `a.b` (`a_2Eb`) != `a_b` (`a_5Fb`).
+/// Strictly injective (bijective onto image) SMT-LIB2 simple-symbol encoding for Core function identities:
+/// ASCII `[0-9A-Za-z]` map to themselves; EVERY other byte (including `_`, `.`, `$`, etc.) maps to `_XX`
+/// in 2-digit uppercase hex, guaranteeing e.g. `a.b` (`a_2Eb`) != `a_b` (`a_5Fb`).
+pub def encodeLosslessSmtIdent(s: String): String = {
+    let b = bufNew();
+    let n = strLen(s);
+    let i = cellNew(0);
+    while (cellGet(i) < n) {
+        let ch = strByteAt(s, cellGet(i));
+        let isAlnum = (ch >= 48 && ch <= 57) || (ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122);
+        if (isAlnum) {
+            bufPushByte(b, ch)
+        } else {
+            bufPushByte(b, 95);
+            bufPushByte(b, hexByteUpper((ch / 16) % 16));
+            bufPushByte(b, hexByteUpper(ch % 16))
+        };
+        cellSet(i, cellGet(i) + 1)
+    };
+    bufToString(b)
+}
+pub def sanitizeSmtIdent(s: String): String = {
+    let b = bufNew();
+    let n = strLen(s);
+    if (n == 0) "v"
+    else {
+        bufPushStr(b, "v_");
+        let i = cellNew(0);
+        while (cellGet(i) < n) {
+            let ch = strByteAt(s, cellGet(i));
+            let ok = (ch >= 48 && ch <= 57) || (ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122) || ch == 95;
+            if (ok) bufPushByte(b, ch) else bufPushByte(b, 95);
+            cellSet(i, cellGet(i) + 1)
+        };
+        bufToString(b)
+    }
+}
+pub def freshSym(ctx: VerifyCtx, base: String): String = {
+    let id = cellGet(ctx.vcNextSym);
+    cellSet(ctx.vcNextSym, id + 1);
+    sanitizeSmtIdent(base) + "_" + intToStr(id)
+}
+pub def freshLoc(ctx: VerifyCtx, base: String): String = {
+    let id = cellGet(ctx.vcNextSym);
+    cellSet(ctx.vcNextSym, id + 1);
+    "__hloc_" + sanitizeSmtIdent(base) + "_" + intToStr(id)
+}
+pub def bvLitForBits(n: Int, bits: Int): String =
+    if (bits == 64) {
+        if (n == -2147483648) "(bvneg (_ bv2147483648 64))"
+        else if (n < 0) "(bvneg (_ bv" + intToStr(0 - n) + " 64))"
+        else "(_ bv" + intToStr(n) + " 64)"
+    } else {
+        if (n == -2147483648) "#x80000000"
+        else if (n < 0) "(bvneg (_ bv" + intToStr(0 - n) + " 32))"
+        else "(_ bv" + intToStr(n) + " 32)"
+    }
+pub def bvZero(bits: Int): String =
+    if (bits == 64) "#x0000000000000000" else "#x00000000"
+pub def typeBitWidth(ty: Type): Int = match ty {
+    TyCon("Int64") -> 64,
+    _ -> 32,
+}
+pub def typeToSmtSort(ty: Type): Option SmtSort = match ty {
+    TyCon("Int") -> Some(SmtBv(32)),
+    TyCon("Int64") -> Some(SmtBv(64)),
+    TyCon("Bool") -> Some(SmtBool),
+    TyCon("Char") -> Some(SmtBv(32)),
+    TyVoid -> Some(SmtBv(32)),
+    _ -> None,
+}
+pub def isArrayType(ty: Type): Bool = match ty {
+    TyComp(TyCon("MutArray"), _) -> true,
+    TyComp(TyCon("ImmArray"), _) -> true,
+    _ -> false,
+}
+pub def isMutArrayType(ty: Type): Bool = match ty {
+    TyComp(TyCon("MutArray"), _) -> true,
+    _ -> false,
+}
+pub def isCellType(ty: Type): Bool = match ty {
+    TyComp(TyCon("Cell"), _) -> true,
+    _ -> false,
+}
+pub def elemTypeOf(ty: Type): Type = match ty {
+    TyComp(_, elemTy) -> elemTy,
+    _ -> TyCon("Int"),
+}
+pub def elemSortForContainer(ctx: VerifyCtx, ty: Type): LocSort = {
+    let eTy = elemTypeOf(ty);
+    if (!isPureSmtIteType(ctx, eTy)) LocNonScalar
+    else match typeToSmtSort(eTy) {
+        Some(s) -> LocScalar(s),
+        None -> LocScalar(SmtBv(32)),
+    }
+}
+pub def zeroValForElemTy(ctx: VerifyCtx, ty: Type): Option String = {
+    let eTy = elemTypeOf(ty);
+    if (!isPureSmtIteType(ctx, eTy)) None
+    else match eTy {
+        TyCon("Bool") -> Some("false"),
+        TyCon("Int64") -> Some("#x0000000000000000"),
+        _ -> Some("#x00000000"),
+    }
+}
+pub def isStringType(ty: Type): Bool = match ty {
+    TyCon("String") -> true,
+    _ -> false,
+}
+pub def isTupleType(ty: Type): Bool = match ty {
+    TyTuple(_) -> true,
+    _ -> false,
+}
+pub def stRestoreVars(st: SymState, savedVars: List (String, SmtSymKind)): SymState = MkSymState {
+    stDecls: st.stDecls,
+    stVars: savedVars,
+    stCells: st.stCells,
+    stLocSorts: st.stLocSorts,
+    stArrLens: st.stArrLens,
+    stArrMems: st.stArrMems,
+    stDataTags: st.stDataTags,
+    stDataCtorTags: st.stDataCtorTags,
+    stDataFields: st.stDataFields,
+    stPath: st.stPath,
+    stUserVars: st.stUserVars,
+}
+pub def smtNot(s: String): String =
+    if (s == "true") "false"
+    else if (s == "false") "true"
+    else if (strStartsWith(s, "(not ") && strLen(s) > 6 && strByteAt(s, strLen(s) - 1) == 41)
+        strSlice(s, 5, strLen(s) - 1)
+    else "(not " + s + ")"
+def smtStripConn(s: String, prefix: String): String = {
+    let pn = strLen(prefix);
+    let sn = strLen(s);
+    if (sn > pn + 1 && strStartsWith(s, prefix) && strByteAt(s, sn - 1) == 41)
+        strSlice(s, pn, sn - 1)
+    else s
+}
+def smtAnd(a: String, b: String): String =
+    if (a == "false" || b == "false") "false"
+    else if (a == "true") b
+    else if (b == "true" || a == b) a
+    else "(and " + smtStripConn(a, "(and ") + " " + smtStripConn(b, "(and ") + ")"
+def smtOr(a: String, b: String): String =
+    if (a == "true" || b == "true") "true"
+    else if (a == "false") b
+    else if (b == "false" || a == b) a
+    else "(or " + smtStripConn(a, "(or ") + " " + smtStripConn(b, "(or ") + ")"
+pub def smtBoolIte(cs: String, ts: String, es: String): String =
+    if (cs == "true") ts
+    else if (cs == "false") es
+    else if (ts == es) ts
+    else if (ts == "true" && es == "false") cs
+    else if (ts == "false" && es == "true") smtNot(cs)
+    else if (es == "false") smtAnd(cs, ts)
+    else if (ts == "true") smtOr(cs, es)
+    else if (ts == "false") smtAnd(smtNot(cs), es)
+    else if (es == "true") "(=> " + cs + " " + ts + ")"
+    else "(ite " + cs + " " + ts + " " + es + ")"
+pub def stWithPath(st: SymState, cond: String): SymState = MkSymState {
+    stDecls: st.stDecls,
+    stVars: st.stVars,
+    stCells: st.stCells,
+    stLocSorts: st.stLocSorts,
+    stArrLens: st.stArrLens,
+    stArrMems: st.stArrMems,
+    stDataTags: st.stDataTags,
+    stDataCtorTags: st.stDataCtorTags,
+    stDataFields: st.stDataFields,
+    stPath: Cons(cond, st.stPath),
+    stUserVars: st.stUserVars,
+}
+pub def havocLocs(ctx: VerifyCtx, st: SymState, cellLocs: List String, arrLocs: List String, tag: String): SymState = {
+    let dAcc = cellNew(st.stDecls);
+    let cAcc = cellNew(st.stCells);
+    let mAcc = cellNew(st.stArrMems);
+    let uAcc = cellNew(st.stUserVars);
+
+    let cc = cellNew(cellLocs);
+    while (match cellGet(cc) { Nil -> false, _ -> true }) {
+        match cellGet(cc) {
+            Cons(loc, r) -> {
+                match assocGet(st.stLocSorts, loc) {
+                    Some(LocNonScalar) ->
+                        cellSet(cAcc, assocSet(cellGet(cAcc), loc, CellUnknownNonScalar)),
+                    Some(LocScalar(srt)) -> {
+                        let sym = freshSym(ctx, loc + "_" + tag);
+                        cellSet(dAcc, Cons(SmtDeclConst(sym, srt), cellGet(dAcc)));
+                        cellSet(cAcc, assocSet(cellGet(cAcc), loc, CellKnown(sym)));
+                        cellSet(uAcc, assocSet(cellGet(uAcc), loc, sym))
+                    },
+                    None -> {
+                        let sym = freshSym(ctx, loc + "_" + tag);
+                        cellSet(dAcc, Cons(SmtDeclConst(sym, SmtBv(32)), cellGet(dAcc)));
+                        cellSet(cAcc, assocSet(cellGet(cAcc), loc, CellKnown(sym)));
+                        cellSet(uAcc, assocSet(cellGet(uAcc), loc, sym))
+                    },
+                };
+                cellSet(cc, r)
+            },
+            Nil -> (),
+        }
+    };
+
+    let ca = cellNew(arrLocs);
+    while (match cellGet(ca) { Nil -> false, _ -> true }) {
+        match cellGet(ca) {
+            Cons(loc, r) -> {
+                match assocGet(st.stLocSorts, loc) {
+                    Some(LocNonScalar) ->
+                        cellSet(mAcc, assocSet(cellGet(mAcc), loc, ArrMemNonScalar)),
+                    Some(LocScalar(eSrt)) -> {
+                        let sym = freshSym(ctx, loc + "_mem_" + tag);
+                        cellSet(dAcc, Cons(SmtDeclConst(sym, smtSortArr32(eSrt)), cellGet(dAcc)));
+                        cellSet(mAcc, assocSet(cellGet(mAcc), loc, ArrMemKnown(sym)))
+                    },
+                    None -> {
+                        let sym = freshSym(ctx, loc + "_mem_" + tag);
+                        cellSet(dAcc, Cons(SmtDeclConst(sym, smtSortArr32(SmtBv(32))), cellGet(dAcc)));
+                        cellSet(mAcc, assocSet(cellGet(mAcc), loc, ArrMemKnown(sym)))
+                    },
+                };
+                cellSet(ca, r)
+            },
+            Nil -> (),
+        }
+    };
+
+    MkSymState {
+        stDecls: cellGet(dAcc),
+        stVars: st.stVars,
+        stCells: cellGet(cAcc),
+        stLocSorts: st.stLocSorts,
+        stArrLens: st.stArrLens,
+        stArrMems: cellGet(mAcc),
+        stDataTags: st.stDataTags,
+        stDataCtorTags: st.stDataCtorTags,
+        stDataFields: st.stDataFields,
+        stPath: st.stPath,
+        stUserVars: cellGet(uAcc),
+    }
+}
+
+// ============================================================================
+// Extracting Structured Function Contracts & Call Graph from Core IR
+// ============================================================================
+def countSmtSymsInStr(s: String, counts: StrMap Int): Void = {
+    let n = strLen(s);
+    let i = cellNew(0);
+    while (cellGet(i) < n) {
+        let curI = cellGet(i);
+        let ch = strByteAt(s, curI);
+        if (isSmtIdentByte(ch)) {
+            let j = cellNew(curI + 1);
+            while (cellGet(j) < n && isSmtIdentByte(strByteAt(s, cellGet(j)))) {
+                cellSet(j, cellGet(j) + 1)
+            };
+            let endJ = cellGet(j);
+            let prevIsHash = curI > 0 && strByteAt(s, curI - 1) == 35;
+            if (!prevIsHash && endJ - curI >= 2 && (ch == 118 || ch == 95)) {
+                let tok = strSlice(s, curI, endJ);
+                let prevCnt = match strMapGet(counts, tok) { Some(c) -> c, None -> 0 };
+                strMapInsert(counts, tok, prevCnt + 1)
+            } else ();
+            cellSet(i, endJ)
+        } else {
+            cellSet(i, curI + 1)
+        }
+    }
+}
+def countSmtSymsInList(xs: List String, counts: StrMap Int): Void = {
+    let cur = cellNew(xs);
+    while (match cellGet(cur) { Nil -> false, _ -> true }) {
+        match cellGet(cur) {
+            Cons(h, r) -> { countSmtSymsInStr(h, counts); cellSet(cur, r) },
+            Nil -> (),
+        }
+    }
+}
+def extractTopLevelUfBindSym(p: String): Option String = {
+    let n = strLen(p);
+    if (n < 14 || !strStartsWith(p, "(= v_") || strByteAt(p, n - 1) != 41) None
+    else {
+        let i = cellNew(3);
+        while (cellGet(i) < n && isSmtIdentByte(strByteAt(p, cellGet(i)))) {
+            cellSet(i, cellGet(i) + 1)
+        };
+        let spIdx = cellGet(i);
+        if (spIdx >= n || strByteAt(p, spIdx) != 32) None
+        else {
+            let rhsIdx = spIdx + 1;
+            let pref9 = strSlice(p, rhsIdx, if (rhsIdx + 9 <= n) rhsIdx + 9 else n);
+            let pref8 = strSlice(p, rhsIdx, if (rhsIdx + 8 <= n) rhsIdx + 8 else n);
+            if (pref9 == "(__uf_fn_") {
+                let uStart = rhsIdx + 1;
+                let uEnd = cellNew(uStart);
+                while (cellGet(uEnd) < n && isSmtIdentByte(strByteAt(p, cellGet(uEnd)))) {
+                    cellSet(uEnd, cellGet(uEnd) + 1)
+                };
+                Some(strSlice(p, uStart, cellGet(uEnd)))
+            } else if (pref8 == "__uf_fn_") {
+                let uStart = rhsIdx;
+                let uEnd = cellNew(uStart);
+                while (cellGet(uEnd) < n && isSmtIdentByte(strByteAt(p, cellGet(uEnd)))) {
+                    cellSet(uEnd, cellGet(uEnd) + 1)
+                };
+                Some(strSlice(p, uStart, cellGet(uEnd)))
+            } else None
+        }
+    }
+}
+
+/// Equisatisfiable per-obligation SMT pruning:
+/// 1. Drops `(= rsym (__uf_fn_f ...))` when `__uf_fn_f` occurs nowhere else in `pathIn` or `goalExpr`
+///    (conservative extension: single-application uninterpreted function carries zero congruence constraint).
+/// 2. Drops unused `SmtDeclConst` / `SmtDeclFun` declarations (e.g. unreferenced array memories
+///    or havoc temporaries) so pure bitvector obligations stay in `QF_BV`.
+/// Equisatisfiable per-obligation SMT pruning:
+/// 1. Drops `(= rsym (__uf_fn_f ...))` when `__uf_fn_f` occurs nowhere else in `pathIn` or `goalExpr`
+///    (conservative extension: single-application uninterpreted function carries zero congruence constraint).
+/// 2. Drops unused `SmtDeclConst` / `SmtDeclFun` declarations (e.g. unreferenced array memories
+///    or havoc temporaries) so pure bitvector obligations stay in `QF_BV`.
+def pruneObligationSmt(
+    declsIn: List SmtDecl,
+    pathIn: List String,
+    goalExpr: String,
+    keepUserVars: List (String, String)
+): (List SmtDecl, List String) = {
+    let counts0: StrMap Int = strMapNew();
+    countSmtSymsInList(pathIn, counts0);
+    countSmtSymsInStr(goalExpr, counts0);
+
+    let droppedUf = cellNew(false);
+    let pathRev: Cell (List String) = cellNew(Nil);
+    let cp = cellNew(pathIn);
+    while (match cellGet(cp) { Nil -> false, _ -> true }) {
+        match cellGet(cp) {
+            Cons(p, rp) -> {
+                let dropThis = match extractTopLevelUfBindSym(p) {
+                    Some(ufSym) -> match strMapGet(counts0, ufSym) {
+                        Some(1) -> true,
+                        _ -> false,
+                    },
+                    None -> false,
+                };
+                if (dropThis) cellSet(droppedUf, true)
+                else cellSet(pathRev, Cons(p, cellGet(pathRev)));
+                cellSet(cp, rp)
+            },
+            Nil -> (),
+        }
+    };
+    let pathOut = if (cellGet(droppedUf)) listRev(cellGet(pathRev)) else pathIn;
+
+    let finalCounts = if (cellGet(droppedUf)) {
+        let c1: StrMap Int = strMapNew();
+        countSmtSymsInList(pathOut, c1);
+        countSmtSymsInStr(goalExpr, c1);
+        c1
+    } else counts0;
+
+    let cuv = cellNew(keepUserVars);
+    while (match cellGet(cuv) { Nil -> false, _ -> true }) {
+        match cellGet(cuv) {
+            Cons((_, smtSym), ruv) -> {
+                strMapInsert(finalCounts, smtSym, 1);
+                cellSet(cuv, ruv)
+            },
+            Nil -> (),
+        }
+    };
+
+    let declsRev: Cell (List SmtDecl) = cellNew(Nil);
+    let cd = cellNew(declsIn);
+    while (match cellGet(cd) { Nil -> false, _ -> true }) {
+        match cellGet(cd) {
+            Cons(d, rd) -> {
+                let sym = smtDeclSym(d);
+                let keep = match strMapGet(finalCounts, sym) {
+                    Some(cnt) -> cnt > 0,
+                    None -> false,
+                };
+                if (keep) cellSet(declsRev, Cons(d, cellGet(declsRev))) else ();
+                cellSet(cd, rd)
+            },
+            Nil -> (),
+        }
+    };
+    (listRev(cellGet(declsRev)), pathOut)
+}
+def z3CheckSatCmd(isCvc5: Bool): String =
+    if (isCvc5) "(check-sat)"
+    else "(check-sat-using (or-else (try-for smt 25) (par-or (then simplify solve-eqs (or-else qfbv fail)) smt)))"
+def buildSmtScript(st: SymState, goalExpr: String, isCvc5: Bool): String = {
+    let (decls, path) = pruneObligationSmt(listRev(st.stDecls), listRev(st.stPath), goalExpr, st.stUserVars);
+    let b = bufNew();
+    bufPushStr(b, "(set-logic ALL)\n");
+    let ds = cellNew(decls);
+    while (match cellGet(ds) { Nil -> false, _ -> true }) {
+        match cellGet(ds) {
+            Cons(d, r) -> { bufPushStr(b, renderSmtDecl(d)); bufPushByte(b, 10); cellSet(ds, r) },
+            Nil -> (),
+        }
+    };
+    let ps = cellNew(path);
+    while (match cellGet(ps) { Nil -> false, _ -> true }) {
+        match cellGet(ps) {
+            Cons(p, r) -> {
+                bufPushStr(b, "(assert ");
+                bufPushStr(b, p);
+                bufPushStr(b, ")\n");
+                cellSet(ps, r)
+            },
+            Nil -> (),
+        }
+    };
+    bufPushStr(b, "(assert ");
+    bufPushStr(b, smtNot(goalExpr));
+    bufPushStr(b, ")\n");
+    bufPushStr(b, z3CheckSatCmd(isCvc5));
+    bufPushStr(b, "\n(get-model)\n");
+    bufToString(b)
+}
+def trimLine(s: String): String = {
+    let n = strLen(s);
+    let lo = cellNew(0);
+    let hi = cellNew(n);
+    while (cellGet(lo) < cellGet(hi) && (strByteAt(s, cellGet(lo)) == 32 || strByteAt(s, cellGet(lo)) == 9 || strByteAt(s, cellGet(lo)) == 13)) {
+        cellSet(lo, cellGet(lo) + 1)
+    };
+    while (cellGet(hi) > cellGet(lo) && (strByteAt(s, cellGet(hi) - 1) == 32 || strByteAt(s, cellGet(hi) - 1) == 9 || strByteAt(s, cellGet(hi) - 1) == 13)) {
+        cellSet(hi, cellGet(hi) - 1)
+    };
+    strSlice(s, cellGet(lo), cellGet(hi))
+}
+def hexDigitVal(b: Int): Int =
+    hexNibbleVal(b)
+def decodeBvLiteral(s: String): String =
+    if (strStartsWith(s, "#x")) {
+        let hex = strSlice(s, 2, strLen(s));
+        let n = strLen(hex);
+        if (n == 8) {
+            let acc: Cell Int64 = cellNew(intToI64(0));
+            let i = cellNew(0);
+            let ok = cellNew(true);
+            while (cellGet(i) < 8 && cellGet(ok)) {
+                let d = hexDigitVal(strByteAt(hex, cellGet(i)));
+                if (d < 0) cellSet(ok, false)
+                else {
+                    cellSet(acc, cellGet(acc) * intToI64(16) + intToI64(d));
+                    cellSet(i, cellGet(i) + 1)
+                }
+            };
+            if (cellGet(ok)) {
+                let u = cellGet(acc);
+                let half = intToI64(2147483647) + intToI64(1);
+                let full = half + half;
+                let signed = if (u >= half) u - full else u;
+                i64ToStr(signed)
+            } else s
+        } else s
+    } else if (strStartsWith(s, "#b")) {
+        let bin = strSlice(s, 2, strLen(s));
+        let n = strLen(bin);
+        if (n == 32) {
+            let acc: Cell Int64 = cellNew(intToI64(0));
+            let i = cellNew(0);
+            let ok = cellNew(true);
+            while (cellGet(i) < 32 && cellGet(ok)) {
+                let ch = strByteAt(bin, cellGet(i));
+                if (ch == 48 || ch == 49) {
+                    cellSet(acc, cellGet(acc) * intToI64(2) + intToI64(ch - 48));
+                    cellSet(i, cellGet(i) + 1)
+                } else cellSet(ok, false)
+            };
+            if (cellGet(ok)) {
+                let u = cellGet(acc);
+                let half = intToI64(2147483647) + intToI64(1);
+                let full = half + half;
+                let signed = if (u >= half) u - full else u;
+                i64ToStr(signed)
+            } else s
+        } else s
+    } else if (strStartsWith(s, "(_ bv")) {
+        let rest = trimLine(strSlice(s, 5, strLen(s)));
+        match strIndexOfByte(rest, 32, 0) {
+            Some(spIdx) -> {
+                let decStr = strSlice(rest, 0, spIdx);
+                let wStr = trimLine(strSlice(rest, spIdx + 1, strLen(rest)));
+                let acc: Cell Int64 = cellNew(intToI64(0));
+                let i = cellNew(0);
+                let ok = cellNew(strLen(decStr) > 0);
+                while (cellGet(i) < strLen(decStr) && cellGet(ok)) {
+                    let ch = strByteAt(decStr, cellGet(i));
+                    if (ch >= 48 && ch <= 57) {
+                        cellSet(acc, cellGet(acc) * intToI64(10) + intToI64(ch - 48));
+                        cellSet(i, cellGet(i) + 1)
+                    } else cellSet(ok, false)
+                };
+                if (cellGet(ok)) {
+                    let u = cellGet(acc);
+                    if (wStr == "32") {
+                        let half = intToI64(2147483647) + intToI64(1);
+                        let full = half + half;
+                        let signed = if (u >= half) u - full else u;
+                        i64ToStr(signed)
+                    } else i64ToStr(u)
+                } else s
+            },
+            None -> s,
+        }
+    } else s
+def cleanSmtVal(raw: String): String = {
+    let t = trimLine(raw);
+    let n = strLen(t);
+    let end = cellNew(n);
+    while (cellGet(end) > 0 && strByteAt(t, cellGet(end) - 1) == 41) {
+        cellSet(end, cellGet(end) - 1)
+    };
+    let s = trimLine(strSlice(t, 0, cellGet(end)));
+    if (strStartsWith(s, "(- ")) {
+        "-" + trimLine(strSlice(s, 3, strLen(s)))
+    } else if (strStartsWith(s, "#x") || strStartsWith(s, "#b") || strStartsWith(s, "(_ bv")) {
+        decodeBvLiteral(s)
+    } else s
+}
+def parseSmtModel(out: String, userVars: List (String, String)): List (String, String) = {
+    let lines = strSplitChar(out, '\n');
+    let symVals: StrMap String = strMapNew();
+    let cur = cellNew(lines);
+    let pendingSym: Cell (Option String) = cellNew(None);
+    while (match cellGet(cur) { Nil -> false, _ -> true }) {
+        match cellGet(cur) {
+            Cons(rawLn, r) -> {
+                let ln = trimLine(rawLn);
+                if (strStartsWith(ln, "(define-fun ")) {
+                    let rest = strSlice(ln, 12, strLen(ln));
+                    match strIndexOfByte(rest, 32, 0) {
+                        Some(spIdx) -> {
+                            let sym = strSlice(rest, 0, spIdx);
+                            // Find `()` then skip return sort (which may be `(_ BitVec 32)` or `Bool`)
+                            match strIndexOfByte(rest, 41, spIdx) {
+                                Some(rpIdx) -> {
+                                    let afterArgs = trimLine(strSlice(rest, rpIdx + 1, strLen(rest)));
+                                    // If line ends with `)` after `(_ BitVec 32)` (no value on same line), value is on next line
+                                    if (strStartsWith(afterArgs, "(_ ")) {
+                                        match strIndexOfByte(afterArgs, 41, 0) {
+                                            Some(sortRp) -> {
+                                                let tail = trimLine(strSlice(afterArgs, sortRp + 1, strLen(afterArgs)));
+                                                if (strLen(tail) > 0) {
+                                                    let v = cleanSmtVal(tail);
+                                                    if (strLen(v) > 0 && !strStartsWith(v, "(")) {
+                                                        strMapInsert(symVals, sym, v);
+                                                        cellSet(pendingSym, None)
+                                                    } else cellSet(pendingSym, Some(sym))
+                                                } else cellSet(pendingSym, Some(sym))
+                                            },
+                                            None -> cellSet(pendingSym, Some(sym)),
+                                        }
+                                    } else match strIndexOfByte(afterArgs, 32, 0) {
+                                        Some(sortEnd) -> {
+                                            let valPart = cleanSmtVal(strSlice(afterArgs, sortEnd + 1, strLen(afterArgs)));
+                                            if (strLen(valPart) > 0 && !strStartsWith(valPart, "(")) {
+                                                strMapInsert(symVals, sym, valPart);
+                                                cellSet(pendingSym, None)
+                                            } else cellSet(pendingSym, Some(sym))
+                                        },
+                                        None -> cellSet(pendingSym, Some(sym)),
+                                    }
+                                },
+                                None -> cellSet(pendingSym, Some(sym)),
+                            }
+                        },
+                        None -> cellSet(pendingSym, None),
+                    }
+                } else {
+                    match cellGet(pendingSym) {
+                        Some(sym) -> {
+                            let v = cleanSmtVal(ln);
+                            if (strLen(v) > 0 && !strStartsWith(v, "(")) {
+                                strMapInsert(symVals, sym, v)
+                            } else ();
+                            cellSet(pendingSym, None)
+                        },
+                        None -> (),
+                    }
+                };
+                cellSet(cur, r)
+            },
+            Nil -> (),
+        }
+    };
+    let outModelRev: Cell (List (String, String)) = cellNew(Nil);
+    let seenNames: StrMap Bool = strMapNew();
+    let cu = cellNew(listRev(userVars));
+    while (match cellGet(cu) { Nil -> false, _ -> true }) {
+        match cellGet(cu) {
+            Cons((srcName, smtSym), r) -> {
+                if (!strMapContains(seenNames, srcName) && !isInternalVarName(srcName)) {
+                    match strMapGet(symVals, smtSym) {
+                        Some(v) -> {
+                            strMapInsert(seenNames, srcName, true);
+                            cellSet(outModelRev, Cons((srcName, v), cellGet(outModelRev)))
+                        },
+                        None -> (),
+                    }
+                } else ();
+                cellSet(cu, r)
+            },
+            Nil -> (),
+        }
+    };
+    listRev(cellGet(outModelRev))
+}
+def formatModelSummary(model: List (String, String)): Option String = match model {
+    Nil -> None,
+    _ -> {
+        let b = bufNew();
+        bufPushStr(b, "counterexample: ");
+        let cur = cellNew(model);
+        let first = cellNew(true);
+        while (match cellGet(cur) { Nil -> false, _ -> true }) {
+            match cellGet(cur) {
+                Cons((k, v), r) -> {
+                    if (!cellGet(first)) bufPushStr(b, ", ") else cellSet(first, false);
+                    bufPushStr(b, k);
+                    bufPushStr(b, " = ");
+                    bufPushStr(b, v);
+                    cellSet(cur, r)
+                },
+                Nil -> (),
+            }
+        };
+        Some(bufToString(b))
+    },
+}
+def isCvc5Binary(bin: String): Bool = {
+    let base = pathBasename(bin);
+    strStartsWith(base, "cvc5") || strStartsWith(base, "cvc4")
+}
+def querySmtSolver(ctx: VerifyCtx, script: String): Result (String, String) String = {
+    let seq = cellGet(ctx.vcNextSym);
+    cellSet(ctx.vcNextSym, seq + 1);
+    let tmpDir = pathJoin(geishaHomeDir(), "tmp");
+    let _ = mkdirAll(tmpDir)?;
+    let smtPath = pathJoin(tmpDir, "geisha_verify_" + intToStr(c_verify_getpid()) + "_" + intToStr(seq) + ".smt2");
+    let _ = writeFile(smtPath, script)?;
+    let solverArgs =
+        if (isCvc5Binary(ctx.vcSolver)) ["--lang", "smt2", "--produce-models", smtPath]
+        else ["-smt2", smtPath];
+    let cmd = command(ctx.vcSolver, solverArgs);
+    let runRes = runTimeout(cmd, ctx.vcTimeoutMs);
+    let _ = removeFile(smtPath);
+    match runRes {
+        Err(e) -> Err("failed to invoke SMT solver '" + ctx.vcSolver + "': " + e + " (install Z3/CVC5 or pass --solver <path>)"),
+        Ok(None) -> Ok(("unknown", "timeout")),
+        Ok(Some(out)) -> {
+            let firstLn = match strSplitChar(out.stdout, '\n') {
+                Cons(h, _) -> trimLine(h),
+                Nil -> "",
+            };
+            if (firstLn == "unsat") Ok(("proved", out.stdout))
+            else if (firstLn == "sat") Ok(("failed", out.stdout))
+            else Ok(("unknown", out.stdout))
+        },
+    }
+}
+pub def recordUnknown(ctx: VerifyCtx, kind: String, sp: Span, msg: String, reason: String): Void =
+    cellSet(ctx.vcResultsRev, Cons(MkObResult {
+        obFn: ctx.vcCurFn,
+        obKind: kind,
+        obStatus: "unknown",
+        obSpan: sp,
+        obMsg: msg,
+        obHint: Some(reason),
+        obModel: Nil,
+    }, cellGet(ctx.vcResultsRev)))
+pub def recordFailed(ctx: VerifyCtx, kind: String, sp: Span, msg: String, hint: Option String): Void =
+    cellSet(ctx.vcResultsRev, Cons(MkObResult {
+        obFn: ctx.vcCurFn,
+        obKind: kind,
+        obStatus: "failed",
+        obSpan: sp,
+        obMsg: msg,
+        obHint: hint,
+        obModel: Nil,
+    }, cellGet(ctx.vcResultsRev)))
+def dischargeSinglePendingOb(ctx: VerifyCtx, po: PendingOb): Void =
+    match cellGet(ctx.vcSolverErr) {
+        Some(_) -> (),
+        None -> {
+            let script = buildSmtScript(po.poSt, po.poGoal, isCvc5Binary(ctx.vcSolver));
+            match querySmtSolver(ctx, script) {
+                Err(e) -> cellSet(ctx.vcSolverErr, Some(e)),
+                Ok((status, rawOut)) -> {
+                    let model = if (status == "failed") parseSmtModel(rawOut, po.poSt.stUserVars) else Nil;
+                    let hintOpt =
+                        if (status == "failed") {
+                            match (formatModelSummary(model), po.poExtraHint) {
+                                (Some(ce), Some(eh)) -> Some(ce + "; " + eh),
+                                (Some(ce), None) -> Some(ce),
+                                (None, eh) -> eh,
+                            }
+                        } else if (status == "unknown") {
+                            Some("SMT solver returned unknown or timed out")
+                        } else None;
+                    cellSet(ctx.vcResultsRev, Cons(MkObResult {
+                        obFn: po.poFn,
+                        obKind: po.poKind,
+                        obStatus: status,
+                        obSpan: po.poSpan,
+                        obMsg: po.poMsg,
+                        obHint: hintOpt,
+                        obModel: model,
+                    }, cellGet(ctx.vcResultsRev)))
+                },
+            }
+        },
+    }
+def stripEchoQuotes(s: String): String = {
+    let n = strLen(s);
+    if (n >= 2 && strByteAt(s, 0) == 34 && strByteAt(s, n - 1) == 34) strSlice(s, 1, n - 1)
+    else s
+}
+def isAllAsciiDigits(s: String): Bool = {
+    let n = strLen(s);
+    if (n == 0) false
+    else {
+        let ok = cellNew(true);
+        let i = cellNew(0);
+        while (cellGet(i) < n && cellGet(ok)) {
+            let ch = strByteAt(s, cellGet(i));
+            if (ch < 48 || ch > 57) cellSet(ok, false) else ();
+            cellSet(i, cellGet(i) + 1)
+        };
+        cellGet(ok)
+    }
+}
+def extractExactFrameMarker(tok: String, prefix: String): Option String = {
+    let tn = strLen(tok);
+    let pn = strLen(prefix);
+    if (tn > pn + 2 && strStartsWith(tok, prefix) && strSlice(tok, tn - 2, tn) == "@@") {
+        let mid = strSlice(tok, pn, tn - 2);
+        if (isAllAsciiDigits(mid)) Some(mid) else None
+    } else None
+}
+def buildBatchedSmtScript(obs: List PendingOb, perTimeoutMs: Int): String = {
+    let b = bufNew();
+    bufPushStr(b, "(set-logic ALL)\n(set-option :global-declarations false)\n(set-option :timeout ");
+    bufPushStr(b, intToStr(perTimeoutMs));
+    bufPushStr(b, ")\n");
+    let idx = cellNew(0);
+    let cur = cellNew(obs);
+    while (match cellGet(cur) { Nil -> false, _ -> true }) {
+        match cellGet(cur) {
+            Cons(po, r) -> {
+                let i = cellGet(idx);
+                let istr = intToStr(i);
+                let (decls, path) = pruneObligationSmt(listRev(po.poSt.stDecls), listRev(po.poSt.stPath), po.poGoal, Nil);
+                bufPushStr(b, "(push 1)\n(echo \"@@GS_BEGIN_");
+                bufPushStr(b, istr);
+                bufPushStr(b, "@@\")\n");
+                let ds = cellNew(decls);
+                while (match cellGet(ds) { Nil -> false, _ -> true }) {
+                    match cellGet(ds) {
+                        Cons(d, rd) -> { bufPushStr(b, renderSmtDecl(d)); bufPushByte(b, 10); cellSet(ds, rd) },
+                        Nil -> (),
+                    }
+                };
+                let ps = cellNew(path);
+                while (match cellGet(ps) { Nil -> false, _ -> true }) {
+                    match cellGet(ps) {
+                        Cons(p, rp) -> {
+                            bufPushStr(b, "(assert ");
+                            bufPushStr(b, p);
+                            bufPushStr(b, ")\n");
+                            cellSet(ps, rp)
+                        },
+                        Nil -> (),
+                    }
+                };
+                bufPushStr(b, "(assert ");
+                bufPushStr(b, smtNot(po.poGoal));
+                bufPushStr(b, ")\n(echo \"@@GS_CHECK_");
+                bufPushStr(b, istr);
+                bufPushStr(b, "@@\")\n");
+                bufPushStr(b, z3CheckSatCmd(false));
+                bufPushStr(b, "\n(echo \"@@GS_END_");
+                bufPushStr(b, istr);
+                bufPushStr(b, "@@\")\n(pop 1)\n");
+                cellSet(idx, i + 1);
+                cellSet(cur, r)
+            },
+            Nil -> (),
+        }
+    };
+    bufToString(b)
+}
+def parseBatchedStatuses(stdoutText: String): StrMap String = {
+    let res: StrMap String = strMapNew();
+    let lines = strSplitChar(stdoutText, '\n');
+    let cur = cellNew(lines);
+    // Phase: 0 = idle, 1 = setup (between BEGIN_k and CHECK_k), 2 = awaiting sat status, 3 = awaiting END_k
+    let phase = cellNew(0);
+    let curKey = cellNew("");
+    let curStatus = cellNew("");
+    let tainted = cellNew(false);
+    while (match cellGet(cur) { Nil -> false, _ -> true }) {
+        match cellGet(cur) {
+            Cons(rawLn, r) -> {
+                let tok = stripEchoQuotes(trimLine(rawLn));
+                if (strLen(tok) == 0) {
+                    ()
+                } else {
+                    match extractExactFrameMarker(tok, "@@GS_BEGIN_") {
+                        Some(k) -> {
+                            cellSet(phase, 1);
+                            cellSet(curKey, k);
+                            cellSet(curStatus, "");
+                            cellSet(tainted, false)
+                        },
+                        None -> {
+                            let ph = cellGet(phase);
+                            let k = cellGet(curKey);
+                            if (ph == 1) {
+                                if (tok == "@@GS_CHECK_" + k + "@@") {
+                                    cellSet(phase, 2)
+                                } else {
+                                    cellSet(tainted, true)
+                                }
+                            } else if (ph == 2) {
+                                if (!cellGet(tainted) && (tok == "unsat" || tok == "sat" || tok == "unknown")) {
+                                    cellSet(curStatus, tok);
+                                    cellSet(phase, 3)
+                                } else {
+                                    cellSet(tainted, true);
+                                    cellSet(phase, 0)
+                                }
+                            } else if (ph == 3) {
+                                if (!cellGet(tainted) && tok == "@@GS_END_" + k + "@@") {
+                                    strMapInsert(res, k, cellGet(curStatus))
+                                } else ();
+                                cellSet(phase, 0)
+                            } else ()
+                        },
+                    }
+                };
+                cellSet(cur, r)
+            },
+            Nil -> (),
+        }
+    };
+    res
+}
+pub def flushPendingObligations(ctx: VerifyCtx): Void = {
+    let obs = listRev(cellGet(ctx.vcPendingObsRev));
+    cellSet(ctx.vcPendingObsRev, Nil);
+    match (obs, cellGet(ctx.vcSolverErr)) {
+        (Nil, _) -> (),
+        (_, Some(_)) -> (),
+        (Cons(onlyOb, Nil), None) -> dischargeSinglePendingOb(ctx, onlyOb),
+        (_, None) ->
+            if (isCvc5Binary(ctx.vcSolver)) {
+                let c0 = cellNew(obs);
+                while (match cellGet(c0) { Nil -> false, _ -> true } && match cellGet(ctx.vcSolverErr) { None -> true, Some(_) -> false }) {
+                    match cellGet(c0) {
+                        Cons(po, r) -> { dischargeSinglePendingOb(ctx, po); cellSet(c0, r) },
+                        Nil -> (),
+                    }
+                }
+            } else {
+                let seq = cellGet(ctx.vcNextSym);
+                cellSet(ctx.vcNextSym, seq + 1);
+                let tmpDir = pathJoin(geishaHomeDir(), "tmp");
+                match mkdirAll(tmpDir) {
+                    Err(e) -> cellSet(ctx.vcSolverErr, Some(e)),
+                    Ok(_) -> {
+                        let smtPath = pathJoin(tmpDir, "geisha_verify_batch_" + intToStr(c_verify_getpid()) + "_" + intToStr(seq) + ".smt2");
+                        let script = buildBatchedSmtScript(obs, ctx.vcTimeoutMs);
+                        match writeFile(smtPath, script) {
+                            Err(e) -> cellSet(ctx.vcSolverErr, Some(e)),
+                            Ok(_) -> {
+                                let cnt = listLen(obs);
+                                let mult = if (cnt > 16) 16 else cnt;
+                                let totalTimeout = ctx.vcTimeoutMs * mult + 2000;
+                                let cmd = command(ctx.vcSolver, ["-smt2", smtPath]);
+                                let runRes = runTimeout(cmd, totalTimeout);
+                                let _ = removeFile(smtPath);
+                                match runRes {
+                                    Err(e) -> cellSet(
+                                        ctx.vcSolverErr,
+                                        Some("failed to invoke SMT solver '" + ctx.vcSolver + "': " + e + " (install Z3/CVC5 or pass --solver <path>)")
+                                    ),
+                                    Ok(None) -> {
+                                        // Batch process timed out overall: fall back per obligation so individual timeouts/proofs stay exact
+                                        let cf = cellNew(obs);
+                                        while (match cellGet(cf) { Nil -> false, _ -> true } && match cellGet(ctx.vcSolverErr) { None -> true, Some(_) -> false }) {
+                                            match cellGet(cf) {
+                                                Cons(po, r) -> { dischargeSinglePendingOb(ctx, po); cellSet(cf, r) },
+                                                Nil -> (),
+                                            }
+                                        }
+                                    },
+                                    Ok(Some(out)) -> {
+                                        let exitOk = match out.status { Exited(0) -> true, _ -> false };
+                                        let stderrClean = strLen(trimLine(out.stderr)) == 0;
+                                        if (!exitOk || !stderrClean) {
+                                            let cfErr = cellNew(obs);
+                                            while (match cellGet(cfErr) { Nil -> false, _ -> true } && match cellGet(ctx.vcSolverErr) { None -> true, Some(_) -> false }) {
+                                                match cellGet(cfErr) {
+                                                    Cons(po, r) -> { dischargeSinglePendingOb(ctx, po); cellSet(cfErr, r) },
+                                                    Nil -> (),
+                                                }
+                                            }
+                                        } else {
+                                            let statusMap = parseBatchedStatuses(out.stdout);
+                                            let idx = cellNew(0);
+                                            let cf = cellNew(obs);
+                                            while (match cellGet(cf) { Nil -> false, _ -> true } && match cellGet(ctx.vcSolverErr) { None -> true, Some(_) -> false }) {
+                                                match cellGet(cf) {
+                                                    Cons(po, r) -> {
+                                                        let k = intToStr(cellGet(idx));
+                                                        cellSet(idx, cellGet(idx) + 1);
+                                                        match strMapGet(statusMap, k) {
+                                                            Some("unsat") ->
+                                                                cellSet(ctx.vcResultsRev, Cons(MkObResult {
+                                                                    obFn: po.poFn,
+                                                                    obKind: po.poKind,
+                                                                    obStatus: "proved",
+                                                                    obSpan: po.poSpan,
+                                                                    obMsg: po.poMsg,
+                                                                    obHint: None,
+                                                                    obModel: Nil,
+                                                                }, cellGet(ctx.vcResultsRev))),
+                                                            Some("unknown") ->
+                                                                cellSet(ctx.vcResultsRev, Cons(MkObResult {
+                                                                    obFn: po.poFn,
+                                                                    obKind: po.poKind,
+                                                                    obStatus: "unknown",
+                                                                    obSpan: po.poSpan,
+                                                                    obMsg: po.poMsg,
+                                                                    obHint: Some("SMT solver returned unknown or timed out"),
+                                                                    obModel: Nil,
+                                                                }, cellGet(ctx.vcResultsRev))),
+                                                            _ ->
+                                                                // `sat` (extract counterexample model!) or missing/tainted frame -> exact single query
+                                                                dischargeSinglePendingOb(ctx, po),
+                                                        };
+                                                        cellSet(cf, r)
+                                                    },
+                                                    Nil -> (),
+                                                }
+                                            }
+                                        }
+                                    },
+                                }
+                            },
+                        }
+                    },
+                }
+            },
+    }
+}
+pub def dischargeObligation(
+    ctx: VerifyCtx,
+    st: SymState,
+    kind: String,
+    sp: Span,
+    msg: String,
+    goalExpr: String,
+    extraHint: Option String
+): Void =
+    match cellGet(ctx.vcSolverErr) {
+        Some(_) -> (),
+        None -> cellSet(ctx.vcPendingObsRev, Cons(MkPendingOb {
+            poFn: ctx.vcCurFn,
+            poKind: kind,
+            poSpan: sp,
+            poMsg: msg,
+            poSt: st,
+            poGoal: goalExpr,
+            poExtraHint: extraHint,
+        }, cellGet(ctx.vcPendingObsRev))),
+    }
+pub def dischargeOptGoal(
+    ctx: VerifyCtx,
+    st: SymState,
+    kind: String,
+    sp: Span,
+    msg: String,
+    goalOpt: Option String,
+    extraHint: Option String
+): Void = match goalOpt {
+    Some(g) -> dischargeObligation(ctx, st, kind, sp, msg, g, extraHint),
+    None -> recordUnknown(ctx, kind, sp, msg, "expression contains constructs not yet modeled by SMT backend"),
+}
+
+// ============================================================================
+// Pattern Matching Support in SMT
+// ============================================================================
+pub def adtHeadNameAndArgs(ty: Type): (Option String, List Type) = match ty {
+    TyCon(n) -> (Some(n), Nil),
+    TyComp(b, a) -> {
+        let (h, args) = adtHeadNameAndArgs(b);
+        (h, listAppend(args, [a]))
+    },
+    _ -> (None, Nil),
+}
+pub def isPureSmtIteType(ctx: VerifyCtx, ty: Type): Bool =
+    match typeToSmtSort(ty) {
+        Some(_) -> true,
+        None -> match adtHeadNameAndArgs(ty) {
+            (Some(nm), _) -> match strMapGet(ctx.vcAdtReg, nm) {
+                Some(info) -> match info.variants {
+                    Nil -> false,
+                    _ -> {
+                        let allFieldless = cellNew(true);
+                        let cv = cellNew(info.variants);
+                        while (cellGet(allFieldless) && match cellGet(cv) { Nil -> false, _ -> true }) {
+                            match cellGet(cv) {
+                                Cons(v, r) -> {
+                                    match v.fieldTypes {
+                                        Nil -> (),
+                                        _ -> cellSet(allFieldless, false),
+                                    };
+                                    cellSet(cv, r)
+                                },
+                                Nil -> (),
+                            }
+                        };
+                        cellGet(allFieldless)
+                    },
+                },
+                None -> false,
+            },
+            _ -> false,
+        },
+    }
+/// Exact multiplier-free 32-bit SWAR population count (`0..32` as `(_ BitVec 32)`).
+pub def smtExactPopCount32(x: String): String =
+    "(let ((__pc0 " + x + "))"
+    + " (let ((__pc1 (bvsub __pc0 (bvand (bvlshr __pc0 #x00000001) #x55555555))))"
+    + " (let ((__pc2 (bvadd (bvand __pc1 #x33333333) (bvand (bvlshr __pc1 #x00000002) #x33333333))))"
+    + " (let ((__pc3 (bvand (bvadd __pc2 (bvlshr __pc2 #x00000004)) #x0f0f0f0f)))"
+    + " (let ((__pc4 (bvadd __pc3 (bvlshr __pc3 #x00000008))))"
+    + " (bvand (bvadd __pc4 (bvlshr __pc4 #x00000010)) #x0000003f))))))"
+
+/// Exact 32-bit trailing-zero count (`0..32` as `(_ BitVec 32)`, `ctz(0) == 32`).
+/// Exact 32-bit trailing-zero count (`0..32` as `(_ BitVec 32)`, `ctz(0) == 32`).
+pub def smtExactCtz32(x: String): String =
+    "(let ((__ctz0 " + x + "))"
+    + " (ite (= __ctz0 #x00000000) #x00000020 "
+    + smtExactPopCount32("(bvsub (bvand __ctz0 (bvneg __ctz0)) #x00000001)")
+    + "))"
+
+/// Exact 32-bit leading-zero count (`0..32` as `(_ BitVec 32)`, `clz(0) == 32`).
+/// Exact 32-bit leading-zero count (`0..32` as `(_ BitVec 32)`, `clz(0) == 32`).
+pub def smtExactClz32(x: String): String =
+    "(let ((__clz0 " + x + "))"
+    + " (ite (= __clz0 #x00000000) #x00000020"
+    + " (let ((__clz_x1 (ite (bvuge __clz0 #x00010000) (bvlshr __clz0 #x00000010) __clz0))"
+    + " (__clz_n1 (ite (bvuge __clz0 #x00010000) #x00000000 #x00000010)))"
+    + " (let ((__clz_x2 (ite (bvuge __clz_x1 #x00000100) (bvlshr __clz_x1 #x00000008) __clz_x1))"
+    + " (__clz_n2 (ite (bvuge __clz_x1 #x00000100) __clz_n1 (bvadd __clz_n1 #x00000008))))"
+    + " (let ((__clz_x3 (ite (bvuge __clz_x2 #x00000010) (bvlshr __clz_x2 #x00000004) __clz_x2))"
+    + " (__clz_n3 (ite (bvuge __clz_x2 #x00000010) __clz_n2 (bvadd __clz_n2 #x00000004))))"
+    + " (let ((__clz_x4 (ite (bvuge __clz_x3 #x00000004) (bvlshr __clz_x3 #x00000002) __clz_x3))"
+    + " (__clz_n4 (ite (bvuge __clz_x3 #x00000004) __clz_n3 (bvadd __clz_n3 #x00000002))))"
+    + " (ite (bvuge __clz_x4 #x00000002) __clz_n4 (bvadd __clz_n4 #x00000001))))))))"
+
+/// True iff `fnNm` participates in a non-empty call cycle (`fnNm ->+ fnNm`, 1 or more call edges).
+pub def stWithDecls(st: SymState, decls: List SmtDecl): SymState = MkSymState {
+    stDecls: decls,
+    stVars: st.stVars,
+    stCells: st.stCells,
+    stLocSorts: st.stLocSorts,
+    stArrLens: st.stArrLens,
+    stArrMems: st.stArrMems,
+    stDataTags: st.stDataTags,
+    stDataCtorTags: st.stDataCtorTags,
+    stDataFields: st.stDataFields,
+    stPath: st.stPath,
+    stUserVars: st.stUserVars,
+}
