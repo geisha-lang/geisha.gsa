@@ -7674,7 +7674,7 @@ use std.str.{intToStr, i64ToStr, floatToStr}
 use std.simd.{
     L4, L8, L16, L32, I8, U8, I16, U16, U32, U64,
     I8x16, U8x16, I16x8, U16x8, I32x4, U32x4, I64x2, U64x2, F32x4, F64x2,
-    U8x32, I32x8, F32x8, F64x4,
+    U8x32, I32x8, I64x4, U64x4, F32x8, F64x4,
     Mask, Mask8x16, Mask8x32,
     lanes, byteWidth, splat, zero, iota, extract, replace,
     bitmask, any, all, none, countTrue, firstTrue, lastTrue, select,
@@ -7745,6 +7745,15 @@ def main(): Void = {
     let uWideLo: U16x8 = splat(10);
     let uWideHi: U16x8 = splat(500);
     let uSatNarrow: U8x16 = narrowSat(uWideLo, uWideHi);
+    let bigPos64 = intToI64(1000000) * intToI64(1000000);
+    let bigNeg64 = intToI64(-1000000) * intToI64(1000000);
+    let i64Lo: I64x2 = replace(replace(zero(), 0, bigPos64), 1, bigNeg64);
+    let i64Hi: I64x2 = replace(replace(zero(), 0, intToI64(42)), 1, intToI64(-42));
+    let sat64: I32x4 = narrowSat(i64Lo, i64Hi);
+    let u64Lo: U64x2 = replace(replace(zero(), 0, bigPos64), 1, intToI64(123));
+    let u64Hi: U64x2 = replace(replace(zero(), 0, intToI64(-1)), 1, intToI64(0));
+    let uSat64: U32x4 = narrowSat(u64Lo, u64Hi);
+    let sat64x8: I32x8 = narrowSat(concatHalves(i64Lo, i64Hi), concatHalves(i64Hi, i64Lo));
     let rotTest: U32x4 = rotr(rotl(splat(0x12345678), 8), 8);
 
     // 4. Universal 256-byte SimdByteSet (test high-rank >8 ASCII + non-ASCII bytes 0..255!)
@@ -7808,6 +7817,49 @@ def main(): Void = {
     let px64 = prefixXor64((intToI64(1) << 3) | (intToI64(1) << 40));
     let bz = trailingZeros64(intToI64(1) << 42) + leadingZeros(1 << 20) + leadingZeros64(intToI64(1) << 60);
 
+    // 8. Route B2 numerical parity regressions (32/64-bit sat, f32 FMA, NaN min/max, f32 reduceAdd)
+    let sat32Add: I32x4 = splat(65535) +| splat(1);
+    let sat32Max: I32x4 = splat(2147483647) +| splat(1);
+    let usat32Add: U32x4 = splat(-1) +| splat(1);
+    let sat64Sub: I64x4 = splat(intToI64(65536)) -| splat(intToI64(1));
+    let usat64A: U64x4 = splat(intToI64(1));
+    let usat64B: U64x4 = splat(intToI64(5));
+    let usat64Sub: U64x4 = usat64A -| usat64B;
+    let fma32: F32x4 = simdFma(splat(floatToF32(4097.0)), splat(floatToF32(4097.0)), splat(floatToF32(-16785408.0)));
+    let fma32Odd: F32x4 = simdFma(splat(floatToF32(4097.0)), splat(floatToF32(4097.0)), splat(floatToF32(1.0 / 1099511627776.0)));
+    let fma32x8Odd: F32x8 = simdFma(splat(floatToF32(4097.0)), splat(floatToF32(4097.0)), splat(floatToF32(1.0 / 1099511627776.0)));
+    let fma32Sub: F32x4 = simdFma(splat(floatToF32(4097.0)), splat(floatToF32(4097.0)), splat(floatToF32(0.0 - 1.0 / 1099511627776.0)));
+    let fma32x8Sub: F32x8 = simdFma(splat(floatToF32(4097.0)), splat(floatToF32(4097.0)), splat(floatToF32(0.0 - 1.0 / 1099511627776.0)));
+    let fma64: F64x2 = simdFma(splat(134217729.0), splat(134217729.0), splat(-18014398777917440.0));
+    let fma64x4: F64x4 = simdFma(splat(134217729.0), splat(134217729.0), splat(-18014398777917440.0));
+    let fma64Tie: F64x2 = simdFma(splat(134217729.0), splat(134217729.0), splat(1.0 + 1.0 / 4503599627370496.0));
+    let fma64x4Tie: F64x4 = simdFma(splat(134217729.0), splat(134217729.0), splat(1.0 + 1.0 / 4503599627370496.0));
+    let dblMax = 1.7976931348623157e308;
+    let fma64Max: F64x2 = simdFma(splat(dblMax), splat(2.0), splat(0.0 - dblMax));
+    let fma64x4Max: F64x4 = simdFma(splat(dblMax), splat(2.0), splat(0.0 - dblMax));
+    let dblMinSub = 5.0e-324;
+    let dblMaxSub = 2.225073858507201e-308;
+    let posInf = 1.0 / 0.0;
+    let negInf = -1.0 / 0.0;
+    let fma64Sub: F64x2 = simdFma(splat(dblMinSub), splat(0.5), splat(dblMinSub));
+    let fma64x4Sub: F64x4 = simdFma(splat(dblMinSub), splat(0.5), splat(dblMinSub));
+    let fma64SubSq: F64x2 = simdFma(splat(dblMinSub), splat(dblMinSub), splat(dblMaxSub));
+    let fma64x4SubSq: F64x4 = simdFma(splat(dblMinSub), splat(dblMinSub), splat(dblMaxSub));
+    let fma64NegSubSq: F64x2 = simdFma(splat(0.0 - dblMinSub), splat(dblMinSub), splat(0.0 - dblMaxSub));
+    let fma64x4NegSubSq: F64x4 = simdFma(splat(0.0 - dblMinSub), splat(dblMinSub), splat(0.0 - dblMaxSub));
+    let fma64InfNeg: F64x2 = simdFma(splat(dblMax), splat(2.0), splat(negInf));
+    let fma64x4InfNeg: F64x4 = simdFma(splat(dblMax), splat(2.0), splat(negInf));
+    let fma64InfPos: F64x2 = simdFma(splat(0.0 - dblMax), splat(2.0), splat(posInf));
+    let fma64x4InfPos: F64x4 = simdFma(splat(0.0 - dblMax), splat(2.0), splat(posInf));
+    let nan64 = 0.0 / 0.0;
+    let vNum64: F64x2 = splat(3.5);
+    let minNan64 = simdMin(replace(vNum64, 0, nan64), vNum64);
+    let maxNan64 = simdMax(replace(vNum64, 0, nan64), vNum64);
+    let nan32 = floatToF32(0.0 / 0.0);
+    let vNum32: F32x4 = splat(floatToF32(3.5));
+    let minNan32 = simdMin(replace(vNum32, 0, nan32), vNum32);
+    let rAddVec: F32x4 = replace(replace(replace(replace(zero(), 0, floatToF32(33554432.0)), 1, floatToF32(1.0)), 2, floatToF32(-33554432.0)), 3, floatToF32(1.0));
+
     printLn(
         intToStr(countTrue(m1)) + "|" +
         intToStr(firstTrue(m1)) + "|" +
@@ -7826,12 +7878,34 @@ def main(): Void = {
         intToStr(extract(pv7, 0) + pi7) + "|" +
         intToStr(px) + "|" +
         i64ToStr(px64 >> 39) + "|" +
-        intToStr(bz)
+        intToStr(bz) + "|" +
+        intToStr(extract(sat64, 0)) + "," + intToStr(extract(sat64, 1)) + "," + intToStr(extract(sat64, 2)) + "," + intToStr(extract(sat64, 3)) + "|" +
+        intToStr(extract(uSat64, 0)) + "," + intToStr(extract(uSat64, 1)) + "," + intToStr(extract(uSat64, 2)) + "," + intToStr(extract(uSat64, 3)) + "|" +
+        intToStr(extract(sat64x8, 0)) + "," + intToStr(extract(sat64x8, 7)) + "|" +
+        intToStr(extract(sat32Add, 0)) + "," + intToStr(extract(sat32Max, 0)) + "," + intToStr(extract(usat32Add, 0)) + "|" +
+        i64ToStr(extract(sat64Sub, 0)) + "," + i64ToStr(extract(usat64Sub, 0)) + "|" +
+        floatToStr(f32ToFloat(extract(fma32, 0))) + "," +
+        floatToStr(f32ToFloat(extract(fma32Odd, 0))) + "," +
+        floatToStr(f32ToFloat(extract(fma32x8Odd, 7))) + "," +
+        floatToStr(f32ToFloat(extract(fma32Sub, 0))) + "," +
+        floatToStr(f32ToFloat(extract(fma32x8Sub, 7))) + "," +
+        floatToStr(extract(fma64, 0)) + "," +
+        floatToStr(extract(fma64x4, 3)) + "," +
+        floatToStr(extract(fma64Tie, 0)) + "," +
+        floatToStr(extract(fma64x4Tie, 3)) + "," +
+        (if (extract(fma64Max, 0) == dblMax && extract(fma64x4Max, 3) == dblMax) "1" else "0") + "," +
+        (if (extract(fma64Sub, 0) == 2.0 * dblMinSub && extract(fma64x4Sub, 3) == 2.0 * dblMinSub) "1" else "0") + "," +
+        (if (extract(fma64SubSq, 0) == dblMaxSub && extract(fma64x4SubSq, 3) == dblMaxSub &&
+             extract(fma64NegSubSq, 0) == 0.0 - dblMaxSub && extract(fma64x4NegSubSq, 3) == 0.0 - dblMaxSub &&
+             extract(fma64InfNeg, 0) == negInf && extract(fma64x4InfNeg, 3) == negInf &&
+             extract(fma64InfPos, 0) == posInf && extract(fma64x4InfPos, 3) == posInf) "1" else "0") + "|" +
+        floatToStr(extract(minNan64, 0)) + "," + floatToStr(extract(maxNan64, 0)) + "," + floatToStr(f32ToFloat(extract(minNan32, 0))) + "|" +
+        floatToStr(f32ToFloat(reduceAdd(rAddVec)))
     )
 }
 EOF
 
-EXPECTED_SIMD="5|5|9|1399|120|36.0|21.0|8|105|254|305419896|0|29,5,17|33|21|28|1|56"
+EXPECTED_SIMD="5|5|9|1399|120|36.0|21.0|8|105|254|305419896|0|29,5,17|33|21|28|1|56|2147483647,-2147483648,42,-42|-1,123,-1,0|2147483647,-2147483648|65536,2147483647,-1|65535,0|1.0,16785410.0,16785410.0,16785408.0,16785408.0,1.0,1.0,18014398777917444.0,18014398777917444.0,1,1,1|3.5,3.5,3.5|0.0"
 
 "$GEISHA_BIN" -e -o "$TMP_DIR/t48_std_simd.ll" "$TMP_DIR/t48_std_simd.gsa"
 T48_SCAN_FN="$(sed -n '/^define .*@scanQuoteOrSlash16(/,/^}/p' "$TMP_DIR/t48_std_simd.ll")"
@@ -7854,6 +7928,51 @@ fi
 if command -v node >/dev/null 2>&1; then
     "$GEISHA_BIN" --target js -o "$TMP_DIR/t48_std_simd.mjs" "$TMP_DIR/t48_std_simd.gsa"
     assert_eq "std_simd_js" "$EXPECTED_SIMD" "$(node "$TMP_DIR/t48_std_simd.mjs")"
+
+    "$GEISHA_BIN" --target wasm-gc -o "$TMP_DIR/t48_std_simd_wgc.wasm" "$TMP_DIR/t48_std_simd.gsa"
+    assert_eq "std_simd_wasmgc" "$EXPECTED_SIMD" "$(node "$TMP_DIR/t48_std_simd_wgc.mjs")"
+
+    cat > "$TMP_DIR/t48_wgc_simd_str_contracts.gsa" << 'EOF'
+use std.simd.{U8x16, I32x4, iota, extract, reduceAdd, simdLoadScoped}
+use std.bits.{trailingZeros64, leadingZeros, leadingZeros64}
+use std.str.intToStr
+
+def simdCheckedSum(v: I32x4): Int
+    requires extract(v, 0) >= 0
+    ensures r -> r >= 0
+= {
+    assert(extract(v, 3) >= 0);
+    reduceAdd(v)
+}
+
+def main(): Void = {
+    let s = "0123456789ABCDEF";
+    let sumBytes = withStrPtr(s, (p) -> {
+        let v: U8x16 = simdLoadScoped(p, intToI64(0));
+        reduceAdd(v)
+    });
+    let iv: I32x4 = iota();
+    let cs = simdCheckedSum(iv);
+    let bz = trailingZeros64(intToI64(1) << 42) + leadingZeros(1 << 20) + leadingZeros64(intToI64(1) << 60);
+    printLn(intToStr(sumBytes) + "|" + intToStr(cs) + "|" + intToStr(bz))
+}
+EOF
+    "$GEISHA_BIN" --contracts=check --target wasm-gc -o "$TMP_DIR/t48_wgc_simd_str_contracts.wasm" "$TMP_DIR/t48_wgc_simd_str_contracts.gsa"
+    assert_eq "std_simd_with_str_ptr_contracts_wasmgc" "162|6|56" "$(node "$TMP_DIR/t48_wgc_simd_str_contracts.mjs")"
+
+    cat > "$TMP_DIR/t48_wgc_unsupported.gsa" << 'EOF'
+def main(): Void = __concSleepMs(1)
+EOF
+    WGC_UNSUP_ERR="$("$GEISHA_BIN" --target wasm-gc -o "$TMP_DIR/t48_wgc_unsupported.wasm" "$TMP_DIR/t48_wgc_unsupported.gsa" 2>&1 || true)"
+    if "$GEISHA_BIN" --target wasm-gc -o "$TMP_DIR/t48_wgc_unsupported.wasm" "$TMP_DIR/t48_wgc_unsupported.gsa" >/dev/null 2>&1; then
+        echo "FAIL [wasmgc_unsupported_intrinsic]: expected __concSleepMs to fail codegen on wasm-gc" >&2
+        exit 1
+    fi
+    if ! printf "%s\n" "$WGC_UNSUP_ERR" | grep -q "does not support builtin/intrinsic '__concSleepMs'"; then
+        echo "FAIL [wasmgc_unsupported_intrinsic_msg]: unexpected error: $WGC_UNSUP_ERR" >&2
+        exit 1
+    fi
+    PASS=$((PASS + 1))
 fi
 
 # 49. Transparent Value-Type Unboxing for `Option a` & Small Non-Recursive Sum Types (`Result`, `Either`, SIMD, GC, Concurrency)
