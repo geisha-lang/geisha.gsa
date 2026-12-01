@@ -7972,7 +7972,7 @@ if command -v node >/dev/null 2>&1; then
     assert_eq "std_simd_js" "$EXPECTED_SIMD" "$(node "$TMP_DIR/t48_std_simd.mjs")"
 
     cat > "$TMP_DIR/t48_js_simd_isolation.gsa" << 'EOF'
-use std.simd.{U8x16, U8x32, splat, splitHalves, extract}
+use std.simd.{U8x16, U8x32, splat, splitHalves, concatHalves, extract}
 
 extern "js:globalThis.__gs_test_withPart" def jsWithPart(f: () -> U8x16): Void
 extern "js:globalThis.__gs_test_mutCb" def jsMutCb(f: (Cell Int, MutArray Int) -> Void): Void
@@ -8004,9 +8004,16 @@ pub def testHandlerIdentity(): Int = {
 
 pub def storeVec(v: U8x32): Void = cellSet(privVec, v)
 
+pub def splitOversizedHi(v: U8x32): U8x16 = {
+    let (_, hi) = splitHalves(v);
+    hi
+}
+
+pub def concatOversized(a: U8x16, b: U8x16): Int = extract(concatHalves(a, b), 16)
+
 pub def readLane16(): Int = extract(cellGet(privVec), 16)
 EOF
-    "$GEISHA_BIN" --target js --no-main --export savedHi --export savedTuple --export callExternCb --export callMutCb --export testHandlerIdentity --export storeVec --export readLane16 -o "$TMP_DIR/t48_js_simd_isolation.mjs" "$TMP_DIR/t48_js_simd_isolation.gsa"
+    "$GEISHA_BIN" --target js --no-main --export savedHi --export savedTuple --export callExternCb --export callMutCb --export testHandlerIdentity --export storeVec --export splitOversizedHi --export concatOversized --export readLane16 -o "$TMP_DIR/t48_js_simd_isolation.mjs" "$TMP_DIR/t48_js_simd_isolation.gsa"
     cat > "$TMP_DIR/t48_js_simd_isolation_driver.mjs" << 'EOF'
 const hs = new Set();
 let mutRes = "";
@@ -8014,7 +8021,7 @@ globalThis.__gs_test_withPart = (f) => { f().setUint8(0, 77); };
 globalThis.__gs_test_mutCb = (f) => { const c = { v: 1 }; const a = [2]; f(c, a); mutRes = c.v + "," + a[0]; };
 globalThis.__gs_test_reg = (f) => { hs.add(f); };
 globalThis.__gs_test_unreg = (f) => { hs.delete(f); return hs.size; };
-import { savedHi, savedTuple, callExternCb, callMutCb, testHandlerIdentity, storeVec, readLane16 } from './t48_js_simd_isolation.mjs';
+import { savedHi, savedTuple, callExternCb, callMutCb, testHandlerIdentity, storeVec, splitOversizedHi, concatOversized, readLane16 } from './t48_js_simd_isolation.mjs';
 const hi = savedHi();
 hi.setUint8(0, 77);
 const a = readLane16();
@@ -8030,10 +8037,14 @@ dv.setUint8(16, 11);
 const b = readLane16();
 callMutCb();
 const rem = testHandlerIdentity();
-console.log(a + '|' + c + '|' + d + '|' + b + '|' + mutRes + '|' + rem);
+const big = new Uint8Array(64);
+for (let i = 0; i < 64; i++) big[i] = i;
+const hiOver = splitOversizedHi(new DataView(big.buffer, 8, 40));
+const catOver = concatOversized(new DataView(big.buffer, 0, 20), new DataView(big.buffer, 32, 20));
+console.log(a + '|' + c + '|' + d + '|' + b + '|' + mutRes + '|' + rem + '|' + hiOver.getUint8(0) + ',' + hiOver.byteLength + '|' + catOver);
 EOF
     JS_ISO_OUT="$(node "$TMP_DIR/t48_js_simd_isolation_driver.mjs")"
-    assert_eq "std_simd_js_boundary_isolation" "42|42|42|99|42,73|0" "$JS_ISO_OUT"
+    assert_eq "std_simd_js_boundary_isolation" "42|42|42|99|42,73|0|24,16|32" "$JS_ISO_OUT"
 
     "$GEISHA_BIN" --target wasm-gc -o "$TMP_DIR/t48_std_simd_wgc.wasm" "$TMP_DIR/t48_std_simd.gsa"
     assert_eq "std_simd_wasmgc" "$EXPECTED_SIMD" "$(node "$TMP_DIR/t48_std_simd_wgc.mjs")"
