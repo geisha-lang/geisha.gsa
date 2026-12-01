@@ -381,4 +381,83 @@ for sanitizer in asan tsan; do
     done
 done
 
+# B3: StrSpan & O(1) bounds-checked SIMD string scanning under ASan + UBSan
+cat > "$TMP_DIR/san_b3_span.gsa" << 'EOF'
+use std.simd.{
+    U8x16, U8x32,
+    strSpan, strSpanLen, strSpanStr, strSpanByteAt,
+    simdLoadSpan, simdLoadSpanTail, simdLoadStrBounded,
+    spanFindByte, spanFindByteSet16,
+    byteSetFromStr, extract
+}
+
+def main(): Void = {
+    let sp0 = strSpan("");
+    assert(strSpanLen(sp0) == 0 && spanFindByte(sp0, 0, charToInt('a')) == -1);
+    let t0: U8x16 = simdLoadSpanTail(sp0, 0);
+    assert(extract(t0, 0) == 0 && extract(t0, 15) == 0);
+
+    let sp5 = strSpan("hello");
+    assert(strSpanLen(sp5) == 5 && strSpanByteAt(sp5, 4) == charToInt('o'));
+    let t5: U8x16 = simdLoadSpanTail(sp5, 0);
+    assert(extract(t5, 0) == charToInt('h') && extract(t5, 4) == charToInt('o') && extract(t5, 5) == 0);
+    assert(spanFindByte(sp5, 0, charToInt('l')) == 2);
+
+    let longS = "0123456789abcdefGHIJKLMNOPQRSTUVwxyz!@#";
+    let spL = strSpan(longS);
+    let v16: U8x16 = simdLoadSpan(spL, 0);
+    let v32: U8x32 = simdLoadSpan(spL, 7);
+    let b16: U8x16 = simdLoadStrBounded(longS, 39, 23);
+    let t32: U8x32 = simdLoadSpanTail(spL, 32);
+    assert(extract(v16, 15) == charToInt('f') && extract(v32, 0) == charToInt('7') && extract(b16, 15) == charToInt('#'));
+    assert(extract(t32, 0) == charToInt('w') && extract(t32, 6) == charToInt('#') && extract(t32, 7) == 0);
+    assert(spanFindByte(spL, 0, charToInt('!')) == 36);
+    assert(spanFindByteSet16(spL, 0, byteSetFromStr("w!#")) == 32);
+
+    printLn("ASAN_B3_SPAN_OK")
+}
+EOF
+"$GEISHA_BIN" --contracts=check -e -o "$TMP_DIR/san_b3_span.ll" "$TMP_DIR/san_b3_span.gsa"
+sed 's/^\(define .*\) nounwind {/\1 nounwind sanitize_address {/' "$TMP_DIR/san_b3_span.ll" > "$TMP_DIR/san_b3_span_asan.ll"
+"$CC" $COMMON_CFLAGS $ASAN_FLAGS -Wno-override-module -pthread \
+    -x ir "$TMP_DIR/san_b3_span_asan.ll" \
+    -x none "$TMP_DIR/libgeisha_rt_asan.a" $HOST_CC_LIBS \
+    -o "$TMP_DIR/san_b3_span_asan"
+OUT_B3="$(ASAN_OPTIONS="$ASAN_ENV" UBSAN_OPTIONS="$UBSAN_ENV" "$TMP_DIR/san_b3_span_asan")"
+if [ "$OUT_B3" != "ASAN_B3_SPAN_OK" ]; then
+    echo "FAIL [asan_b3_span]: expected ASAN_B3_SPAN_OK, got '$OUT_B3'" >&2
+    exit 1
+fi
+echo "PASS [asan_ubsan_b3_span]: $OUT_B3"
+
+cat > "$TMP_DIR/san_b3_oob.gsa" << 'EOF'
+use std.simd.{U8x16, strSpan, simdLoadSpan, extract}
+def main(): Void = {
+    let sp = strSpan("0123456789abcdef");
+    let v: U8x16 = simdLoadSpan(sp, 1);
+    printLn(if (extract(v, 0) == 0) "ok" else "no")
+}
+EOF
+"$GEISHA_BIN" -e -o "$TMP_DIR/san_b3_oob.ll" "$TMP_DIR/san_b3_oob.gsa"
+sed 's/^\(define .*\) nounwind {/\1 nounwind sanitize_address {/' "$TMP_DIR/san_b3_oob.ll" > "$TMP_DIR/san_b3_oob_asan.ll"
+"$CC" $COMMON_CFLAGS $ASAN_FLAGS -Wno-override-module -pthread \
+    -x ir "$TMP_DIR/san_b3_oob_asan.ll" \
+    -x none "$TMP_DIR/libgeisha_rt_asan.a" $HOST_CC_LIBS \
+    -o "$TMP_DIR/san_b3_oob_asan"
+if ASAN_OPTIONS="$ASAN_ENV" UBSAN_OPTIONS="$UBSAN_ENV" "$TMP_DIR/san_b3_oob_asan" > "$TMP_DIR/san_b3_oob.out" 2>&1; then
+    echo "FAIL [asan_b3_oob]: expected OOB trap for simdLoadSpan(sp, 1) on 16B string" >&2
+    exit 1
+fi
+if grep -q "AddressSanitizer\|UndefinedBehaviorSanitizer" "$TMP_DIR/san_b3_oob.out"; then
+    cat "$TMP_DIR/san_b3_oob.out" >&2
+    echo "FAIL [asan_b3_oob]: sanitizer diagnostic triggered instead of clean trap" >&2
+    exit 1
+fi
+if ! grep -q "Runtime error:.*out of bounds" "$TMP_DIR/san_b3_oob.out"; then
+    cat "$TMP_DIR/san_b3_oob.out" >&2
+    echo "FAIL [asan_b3_oob]: expected bounds-trap diagnostic in stderr" >&2
+    exit 1
+fi
+echo "PASS [asan_ubsan_b3_oob]: simdLoadSpan OOB trapped cleanly without ASan/UBSan errors"
+
 echo "All ASan + UBSan + TSan runtime & LLVM IR stress checks passed with zero diagnostics!"
