@@ -129,3 +129,9 @@ void gs_contract_fail(const char *msg)
     fprintf(stderr, "Contract error: %s\n", msg ? msg : "assertion failed");
     abort();
 }
+
+void gs_panic(const char *msg)
+{
+    fprintf(stderr, "Panic: %s\n", msg ? msg : "explicit panic");
+    abort();
+}
