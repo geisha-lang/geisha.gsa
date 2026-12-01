@@ -15,13 +15,13 @@ export GEISHA_RUNTIME
 TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/geisha_formal_verify.XXXXXX")"
 trap 'rm -rf "$TMP_DIR"' EXIT
 
-# 0. Static anti-bypass guardrail: core_dump.gsa MUST NOT silently pre-filter escFnStackVars
-if grep -qE 'checkStackVarInCoreDump|onlyDirectCellOpsDump' src/core_dump.gsa; then
-    echo "FAIL [no_silent_escape_filter]: src/core_dump.gsa must emit raw escFnStackVars without pre-filtering!" >&2
+# 0. Static anti-bypass guardrail: core/dump.gsa MUST NOT silently pre-filter escFnStackVars
+if grep -qE 'checkStackVarInCoreDump|onlyDirectCellOpsDump' src/core/dump.gsa; then
+    echo "FAIL [no_silent_escape_filter]: src/core/dump.gsa must emit raw escFnStackVars without pre-filtering!" >&2
     exit 1
 fi
-if ! grep -q 'isKnownCoreIntrinsic' src/core_dump.gsa; then
-    echo "FAIL [fail_closed_intrinsic_allowlist]: src/core_dump.gsa must enforce isKnownCoreIntrinsic allowlist!" >&2
+if ! grep -q 'isKnownCoreIntrinsic' src/core/dump.gsa; then
+    echo "FAIL [fail_closed_intrinsic_allowlist]: src/core/dump.gsa must enforce isKnownCoreIntrinsic allowlist!" >&2
     exit 1
 fi
 echo "PASS [anti_bypass_guardrails]: raw unfiltered stack-allocs & fail-closed intrinsic allowlist enforced"
@@ -296,7 +296,7 @@ echo "PASS [duplicate_scoped_binding_rejected]"
 "$GEISHA_BIN" verify --src-root . --fn scopeSlotLimit --fn fitsScopeSlot \
     --fn scalarWidth --fn fixedArraySlot src/core.gsa
 "$GEISHA_BIN" verify --src-root . --fn escapeRank --fn joinEscape \
-    --fn scopeBorrowPosition src/core_escape.gsa
+    --fn scopeBorrowPosition src/core/escape.gsa
 
 cat > "$TMP_DIR/scoped_guard.gsa" <<'EOF'
 use std.option.{Option, Some, None}
@@ -1227,7 +1227,7 @@ if ! grep -q "^VCG ERROR" "$TMP_DIR/vcg_err.txt"; then
     exit 1
 fi
 
-# D1: Production compiler verified kernels in-place inside host modules (`diag.gsa`, `codegen.gsa`, `codegen_wasmgc.gsa`, `core.gsa`)
+# D1: Production compiler verified kernels in-place inside host modules (`diag.gsa`, `codegen.gsa`, `codegen/wasmgc.gsa`, `core.gsa`)
 #     AND mixed-module `verified def` root-sliced `.gscore`, 100% cross-verified by Z3 and Lean 4 VCG!
 "$GEISHA_BIN" verify --src-root . \
     --fn clampOffset --fn clampSpanEnd --fn hexDigitUpperByte --fn hexNibbleVal \
@@ -1243,7 +1243,7 @@ fi
     --fn uleb32Next --fn uleb32Byte --fn uleb32Len \
     --fn sleb32Done --fn sleb32Next --fn sleb32Byte --fn sleb32Len \
     --fn sleb64Done --fn sleb64Next --fn sleb64Byte --fn sleb64Len \
-    --dump-core "$TMP_DIR/vk_wasmgc.gscore" src/codegen_wasmgc.gsa
+    --dump-core "$TMP_DIR/vk_wasmgc.gscore" src/codegen/wasmgc.gsa
 "$CHECKER_BIN" --verify-vcg "$TMP_DIR/vk_wasmgc.gscore"
 
 "$GEISHA_BIN" verify --src-root . \

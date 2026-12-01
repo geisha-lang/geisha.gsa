@@ -5968,7 +5968,7 @@ use std.option.None
 use std.result.{Ok, Err}
 use loader.{loadSingleSourceProgramWithPkgsNamed, MkPkgSpec}
 use infer.inferProgram
-use core_pipeline.lowerToCore
+use core.pipeline.lowerToCore
 use codegen.emitProgramLlvmIrForTarget
 
 def containsSub(hay: String, needle: String): Bool = {

@@ -881,7 +881,7 @@ def _run_d1(geisha: str, geisha_abs: str, runtime: str, runtime_abs: str, repo_r
                 ["alignUp8", "alignUp16", "bitmapWordIdx", "bitmapBitMask"],
             ),
             (
-                repo_root / "src" / "codegen_wasmgc.gsa",
+                repo_root / "src" / "codegen" / "wasmgc.gsa",
                 [
                     "uleb32Next", "uleb32Byte", "uleb32Len",
                     "sleb32Done", "sleb32Next", "sleb32Byte", "sleb32Len",
