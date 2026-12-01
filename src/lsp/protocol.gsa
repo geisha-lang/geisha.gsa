@@ -1,0 +1,387 @@
+// Geisha LSP: Buffered stdio JSON-RPC 2.0 framing, JSON helpers, URI & UTF-8/UTF-16 mapping
+
+use std.option.{Option, Some, None}
+use std.result.{Ok, Err}
+use std.buf.{bufNew, bufPushByte, bufToString}
+use std.str.{
+    intToStr,
+    parseInt,
+    strStartsWith,
+    strIndexOfByte,
+    strTrim
+}
+use std.codec.{Value, VInt, VStr, VObj}
+use json.{stringify as jsonStringify}
+use sys.env.hostOs
+use diag.{clampOffset, hexDigitUpperByte, hexNibbleVal}
+use pkg.{pctDecodeUri, lookupVal, asStrOpt}
+
+extern "gs_pipe_read" def gs_pipe_read(fd: Int, buf: Ptr, cap: Int): Int
+extern "gs_pipe_write" def gs_pipe_write(fd: Int, buf: String, len: Int): Int
+
+// ============================================================================
+// Buffered stdio JSON-RPC 2.0 Framing (Content-Length)
+// ============================================================================
+
+pub data StdinReader {
+    MkStdinReader {
+        srBuf: Ptr,
+        srCap: Int,
+        srPos: Cell Int,
+        srLen: Cell Int,
+    },
+}
+
+pub def stdinReaderNew(): StdinReader = {
+    let cap = 65536;
+    MkStdinReader {
+        srBuf: ptrAllocBytes(cap),
+        srCap: cap,
+        srPos: cellNew(0),
+        srLen: cellNew(0),
+    }
+}
+
+def stdinReadByte(r: StdinReader): Int = {
+    let pos = cellGet(r.srPos);
+    let len = cellGet(r.srLen);
+    if (pos < len) {
+        cellSet(r.srPos, pos + 1);
+        ptrByteAt(r.srBuf, pos)
+    } else {
+        let got = gs_pipe_read(0, r.srBuf, r.srCap);
+        if (got <= 0) {
+            -1
+        } else {
+            cellSet(r.srPos, 1);
+            cellSet(r.srLen, got);
+            ptrByteAt(r.srBuf, 0)
+        }
+    }
+}
+
+def stdinReadLine(r: StdinReader): Option String = {
+    let b = bufNew();
+    let any = cellNew(false);
+    let done = cellNew(false);
+    while (!cellGet(done)) {
+        let ch = stdinReadByte(r);
+        if (ch < 0) {
+            cellSet(done, true)
+        } else {
+            cellSet(any, true);
+            if (ch == 10) {
+                cellSet(done, true)
+            } else if (ch != 13) {
+                bufPushByte(b, ch)
+            } else ()
+        }
+    };
+    if (!cellGet(any)) None else Some(bufToString(b))
+}
+
+def stdinReadExact(r: StdinReader, n: Int): Option String = {
+    let b = bufNew();
+    let rem = cellNew(n);
+    let ok = cellNew(true);
+    while (cellGet(rem) > 0 && cellGet(ok)) {
+        let ch = stdinReadByte(r);
+        if (ch < 0) {
+            cellSet(ok, false)
+        } else {
+            bufPushByte(b, ch);
+            cellSet(rem, cellGet(rem) - 1)
+        }
+    };
+    if (cellGet(ok)) Some(bufToString(b)) else None
+}
+
+def writeAllStdout(s: String): Void = {
+    let total = strLen(s);
+    if (total > 0) {
+        let _ = gs_pipe_write(1, s, total);
+        ()
+    } else ()
+}
+
+def sendRpcValue(v: Value): Void = {
+    let body = jsonStringify(v);
+    let frame = "Content-Length: " + intToStr(strLen(body)) + "\r\n\r\n" + body;
+    writeAllStdout(frame)
+}
+
+pub def sendRpcResponse(idVal: Value, resultVal: Value): Void =
+    sendRpcValue(VObj([
+        ("jsonrpc", VStr("2.0")),
+        ("id", idVal),
+        ("result", resultVal),
+    ]))
+
+pub def sendRpcError(idVal: Value, code: Int, message: String): Void =
+    sendRpcValue(VObj([
+        ("jsonrpc", VStr("2.0")),
+        ("id", idVal),
+        ("error", VObj([
+            ("code", VInt(intToI64(code))),
+            ("message", VStr(message)),
+        ])),
+    ]))
+
+pub def sendRpcNotification(method: String, paramsVal: Value): Void =
+    sendRpcValue(VObj([
+        ("jsonrpc", VStr("2.0")),
+        ("method", VStr(method)),
+        ("params", paramsVal),
+    ]))
+
+pub def toLowerAscii(s: String): String = {
+    let n = strLen(s);
+    let b = bufNew();
+    let i = cellNew(0);
+    while (cellGet(i) < n) {
+        let idx = cellGet(i);
+        let c = strByteAt(s, idx);
+        if (c >= 65 && c <= 90) bufPushByte(b, c + 32) else bufPushByte(b, c);
+        cellSet(i, idx + 1)
+    };
+    bufToString(b)
+}
+
+pub def readLspMessage(r: StdinReader): Option String = {
+    let contentLen = cellNew(-1);
+    let eof = cellNew(false);
+    let inHeaders = cellNew(true);
+    while (cellGet(inHeaders) && !cellGet(eof)) {
+        match stdinReadLine(r) {
+            None -> cellSet(eof, true),
+            Some(line) -> {
+                if (strLen(line) == 0) {
+                    if (cellGet(contentLen) >= 0) cellSet(inHeaders, false) else ()
+                } else {
+                    match strIndexOfByte(line, 58, 0) {
+                        Some(col) -> {
+                            let k = toLowerAscii(strTrim(strSlice(line, 0, col)));
+                            let v = strTrim(strSlice(line, col + 1, strLen(line)));
+                            if (k == "content-length") {
+                                match parseInt(v) {
+                                    Ok(n) -> cellSet(contentLen, n),
+                                    Err(_) -> (),
+                                }
+                            } else ()
+                        },
+                        None -> (),
+                    }
+                }
+            },
+        }
+    };
+    if (cellGet(eof) || cellGet(contentLen) < 0) None
+    else stdinReadExact(r, cellGet(contentLen))
+}
+
+// ============================================================================
+// JSON Value Helpers
+// ============================================================================
+
+pub def objGet(v: Value, key: String): Option Value = match v {
+    VObj(fields) -> lookupVal(fields, key),
+    _ -> None,
+}
+
+pub def objGetStr(v: Value, key: String): Option String = asStrOpt(objGet(v, key))
+
+pub def objGetInt(v: Value, key: String): Option Int = match objGet(v, key) {
+    Some(VInt(n)) -> Some(i64ToInt(n)),
+    _ -> None,
+}
+
+// ============================================================================
+// URI <-> Path & UTF-8 / UTF-16 Position Mapping (with CRLF & UTF-8 defense)
+// ============================================================================
+
+def hexDigitVal(b: Int): Int =
+    hexNibbleVal(b)
+
+def hexUpperByte(n: Int): Int =
+    hexDigitUpperByte(n & 15)
+
+def percentDecode(s: String): String = pctDecodeUri(s)
+
+def isUriSafeByte(c: Int): Bool =
+    (c >= 65 && c <= 90)
+    || (c >= 97 && c <= 122)
+    || (c >= 48 && c <= 57)
+    || c == 47 || c == 45 || c == 95 || c == 46 || c == 126 || c == 58
+
+def percentEncodePath(s: String): String = {
+    let n = strLen(s);
+    let b = bufNew();
+    let i = cellNew(0);
+    while (cellGet(i) < n) {
+        let idx = cellGet(i);
+        let c = strByteAt(s, idx);
+        if (isUriSafeByte(c)) {
+            bufPushByte(b, c)
+        } else {
+            bufPushByte(b, 37);
+            bufPushByte(b, hexUpperByte((c >>> 4) & 15));
+            bufPushByte(b, hexUpperByte(c & 15))
+        };
+        cellSet(i, idx + 1)
+    };
+    bufToString(b)
+}
+
+pub def isAsciiLetter(c: Int): Bool =
+    (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
+
+def stripWinLeadingSlash(dec: String): String =
+    if (strLen(dec) >= 3 && strByteAt(dec, 0) == 47 && isAsciiLetter(strByteAt(dec, 1)) && strByteAt(dec, 2) == 58) {
+        strSlice(dec, 1, strLen(dec))
+    } else dec
+
+pub def uriToPath(uri: String): String =
+    if (strStartsWith(uri, "file://")) {
+        let rest = strSlice(uri, 7, strLen(uri));
+        if (strStartsWith(rest, "/")) {
+            // Local file URI: `file:///Users/...` or `file:///C:/...`
+            stripWinLeadingSlash(percentDecode(rest))
+        } else if (strStartsWith(rest, "localhost/")) {
+            let localPart = strSlice(rest, 9, strLen(rest));
+            stripWinLeadingSlash(percentDecode(localPart))
+        } else {
+            // UNC authority URI: `file://server/share/...` -> `//server/share/...`
+            "//" + percentDecode(rest)
+        }
+    } else uri
+
+def normalizeUriPath(path: String): String =
+    if (hostOs() != "windows") path
+    else {
+        let n = strLen(path);
+        let b = bufNew();
+        let i = cellNew(0);
+        while (cellGet(i) < n) {
+            let c = strByteAt(path, cellGet(i));
+            bufPushByte(b, if (c == 92) 47 else c);
+            cellSet(i, cellGet(i) + 1)
+        };
+        bufToString(b)
+    }
+
+pub def pathToUri(path: String): String =
+    if (strStartsWith(path, "file://")) path
+    else {
+        let norm = normalizeUriPath(path);
+        if (strStartsWith(norm, "//")) "file://" + percentEncodePath(strSlice(norm, 2, strLen(norm)))
+        else if (strStartsWith(norm, "/")) "file://" + percentEncodePath(norm)
+        else "file:///" + percentEncodePath(norm)
+    }
+
+def isUtf8Cont(b: Int): Bool = b >= 128 && b < 192
+
+// Returns `(byteStep, utf16Width)` for the UTF-8 sequence starting at `idx`.
+// Defends against stray continuation bytes, truncated sequences, and `\r\n`.
+def utf8StepAt(src: String, n: Int, idx: Int): (Int, Int) = {
+    let b = strByteAt(src, idx);
+    if (b == 13 && idx + 1 < n && strByteAt(src, idx + 1) == 10) {
+        (1, 0)
+    } else if (b < 128) {
+        (1, 1)
+    } else if (b >= 192 && b < 224) {
+        if (idx + 1 < n && isUtf8Cont(strByteAt(src, idx + 1))) (2, 1) else (1, 1)
+    } else if (b >= 224 && b < 240) {
+        if (idx + 2 < n && isUtf8Cont(strByteAt(src, idx + 1)) && isUtf8Cont(strByteAt(src, idx + 2))) (3, 1)
+        else (1, 1)
+    } else if (b >= 240 && b < 248) {
+        if (idx + 3 < n && isUtf8Cont(strByteAt(src, idx + 1)) && isUtf8Cont(strByteAt(src, idx + 2)) && isUtf8Cont(strByteAt(src, idx + 3))) (4, 2)
+        else (1, 1)
+    } else {
+        // Stray continuation byte (0x80..0xBF) or invalid lead (>= 0xF8)
+        (1, 0)
+    }
+}
+
+pub def offsetToLspPos(src: String, byteOff: Int): (Int, Int)
+    ensures p -> match p { (l, c) -> l >= 0 && c >= 0 }
+= {
+    let n = strLen(src);
+    let target = clampOffset(byteOff, n);
+    let line = cellNew(0);
+    let col = cellNew(0);
+    let i = cellNew(0);
+    while (cellGet(i) < target) {
+        let idx = cellGet(i);
+        let b = strByteAt(src, idx);
+        if (b == 10) {
+            cellSet(line, cellGet(line) + 1);
+            cellSet(col, 0);
+            cellSet(i, idx + 1)
+        } else {
+            let (step, w16) = utf8StepAt(src, n, idx);
+            cellSet(col, cellGet(col) + w16);
+            cellSet(i, idx + step)
+        }
+    };
+    (cellGet(line), cellGet(col))
+}
+
+pub def lspPosToOffset(src: String, targetLine: Int, targetChar: Int): Int
+    ensures off -> 0 <= off && off <= strLen(src)
+= {
+    let n = strLen(src);
+    let line = cellNew(0);
+    let col = cellNew(0);
+    let i = cellNew(0);
+    let done = cellNew(false);
+    while (cellGet(i) < n && !cellGet(done)) {
+        let curLine = cellGet(line);
+        let curCol = cellGet(col);
+        if (curLine > targetLine || (curLine == targetLine && curCol >= targetChar)) {
+            cellSet(done, true)
+        } else {
+            let idx = cellGet(i);
+            let b = strByteAt(src, idx);
+            if (b == 10) {
+                if (curLine == targetLine) {
+                    cellSet(done, true)
+                } else {
+                    cellSet(line, curLine + 1);
+                    cellSet(col, 0);
+                    cellSet(i, idx + 1)
+                }
+            } else if (b == 13 && idx + 1 < n && strByteAt(src, idx + 1) == 10) {
+                if (curLine == targetLine) {
+                    cellSet(done, true)
+                } else {
+                    cellSet(i, idx + 1)
+                }
+            } else {
+                let (step, w16) = utf8StepAt(src, n, idx);
+                cellSet(col, curCol + w16);
+                cellSet(i, idx + step)
+            }
+        }
+    };
+    let res = cellGet(i);
+    if (res > n) n else res
+}
+
+pub def makeLspPos(line: Int, ch: Int): Value =
+    VObj([
+        ("line", VInt(intToI64(line))),
+        ("character", VInt(intToI64(ch))),
+    ])
+
+pub def makeLspRange(src: String, startByte: Int, endByte: Int): Value = {
+    let n = strLen(src);
+    let s = if (startByte < 0) 0 else if (startByte > n) n else startByte;
+    let e0 = if (endByte < s) s else if (endByte > n) n else endByte;
+    let e = if (e0 == s && s < n) s + 1 else e0;
+    let (sl, sc) = offsetToLspPos(src, s);
+    let (el, ec) = offsetToLspPos(src, e);
+    VObj([
+        ("start", makeLspPos(sl, sc)),
+        ("end", makeLspPos(el, ec)),
+    ])
+}

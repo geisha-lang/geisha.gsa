@@ -1,0 +1,735 @@
+// Geisha LSP: AST traversal, local bindings, identifier lookup & doc comments
+
+use std.option.{Option, Some, None}
+use std.list.{listRev}
+use std.vec.{Vec}
+use std.str.{strStartsWith, strEndsWith, strSplitChar, strJoin}
+use std.char.{isIdentStartByte, isIdentContByte}
+use ast.{
+    Span,
+    MkSpan,
+    isPublicVis,
+    Scheme,
+    ScmSlot,
+    Pattern,
+    PatVar,
+    PatWild,
+    PatLit,
+    PatTuple,
+    PatCtor,
+    PatStruct,
+    Form,
+    ExLit,
+    ExVar,
+    ExTuple,
+    ExStructInit,
+    ExList,
+    ExBlock,
+    ExApply,
+    ExAbs,
+    ExBin,
+    ExUn,
+    ExLet,
+    ExIf,
+    ExWhile,
+    ExMatch,
+    ExField,
+    ExTry,
+    ExContract,
+    ExLoopContract,
+    FnContract,
+    ItForm,
+    ItAlg,
+    ItConcept,
+    ItInstance,
+    Def,
+    ModuleItem,
+    ModDef,
+    ModSub
+}
+use diag.{SourceFile}
+use doc.{extractDocComment, stripDocPrefix}
+use lsp.state.{getSourceFileFromVec}
+
+pub def contractNonEnsForms(fc: FnContract, b: Form): List Form = {
+    let outRev: Cell (List Form) = cellNew(Nil);
+    let cr = cellNew(fc.fcRequires);
+    while (match cellGet(cr) { Nil -> false, _ -> true }) {
+        match cellGet(cr) { Cons((_, e), r) -> { cellSet(outRev, Cons(e, cellGet(outRev))); cellSet(cr, r) }, Nil -> () }
+    };
+    let cd = cellNew(fc.fcDecreases);
+    while (match cellGet(cd) { Nil -> false, _ -> true }) {
+        match cellGet(cd) { Cons((_, e), r) -> { cellSet(outRev, Cons(e, cellGet(outRev))); cellSet(cd, r) }, Nil -> () }
+    };
+    cellSet(outRev, Cons(b, cellGet(outRev)));
+    listRev(cellGet(outRev))
+}
+
+pub def contractFormsAll(fc: FnContract, b: Form): List Form = {
+    let outRev: Cell (List Form) = cellNew(Nil);
+    let cr = cellNew(fc.fcRequires);
+    while (match cellGet(cr) { Nil -> false, _ -> true }) {
+        match cellGet(cr) { Cons((_, e), r) -> { cellSet(outRev, Cons(e, cellGet(outRev))); cellSet(cr, r) }, Nil -> () }
+    };
+    let cd = cellNew(fc.fcDecreases);
+    while (match cellGet(cd) { Nil -> false, _ -> true }) {
+        match cellGet(cd) { Cons((_, e), r) -> { cellSet(outRev, Cons(e, cellGet(outRev))); cellSet(cd, r) }, Nil -> () }
+    };
+    let ce = cellNew(fc.fcEnsures);
+    while (match cellGet(ce) { Nil -> false, _ -> true }) {
+        match cellGet(ce) { Cons(ec, r) -> { cellSet(outRev, Cons(ec.ecExpr, cellGet(outRev))); cellSet(ce, r) }, Nil -> () }
+    };
+    cellSet(outRev, Cons(b, cellGet(outRev)));
+    listRev(cellGet(outRev))
+}
+
+pub def loopContractFormsAll(invs: List (Span, Form), decs: List (Span, Form), b: Form): List Form = {
+    let outRev: Cell (List Form) = cellNew(Nil);
+    let ci = cellNew(invs);
+    while (match cellGet(ci) { Nil -> false, _ -> true }) {
+        match cellGet(ci) { Cons((_, e), r) -> { cellSet(outRev, Cons(e, cellGet(outRev))); cellSet(ci, r) }, Nil -> () }
+    };
+    let cd = cellNew(decs);
+    while (match cellGet(cd) { Nil -> false, _ -> true }) {
+        match cellGet(cd) { Cons((_, e), r) -> { cellSet(outRev, Cons(e, cellGet(outRev))); cellSet(cd, r) }, Nil -> () }
+    };
+    cellSet(outRev, Cons(b, cellGet(outRev)));
+    listRev(cellGet(outRev))
+}
+
+// ============================================================================
+// Identifier Scanning, Word-Boundary Search & Doc Comment Formatting
+// ============================================================================
+
+pub def identAtOffset(src: String, off: Int): Option (String, Int, Int) = {
+    let n = strLen(src);
+    if (n == 0) None
+    else {
+        let p0 = if (off < 0) 0 else if (off >= n) n - 1 else off;
+        let p =
+            if (isIdentContByte(strByteAt(src, p0))) p0
+            else if (p0 > 0 && isIdentContByte(strByteAt(src, p0 - 1))) p0 - 1
+            else -1;
+        if (p < 0) None
+        else {
+            let s = cellNew(p);
+            while (cellGet(s) > 0 && isIdentContByte(strByteAt(src, cellGet(s) - 1))) {
+                cellSet(s, cellGet(s) - 1)
+            };
+            let e = cellNew(p + 1);
+            while (cellGet(e) < n && isIdentContByte(strByteAt(src, cellGet(e)))) {
+                cellSet(e, cellGet(e) + 1)
+            };
+            let st = cellGet(s);
+            let en = cellGet(e);
+            if (en > st && isIdentStartByte(strByteAt(src, st))) {
+                Some((strSlice(src, st, en), st, en))
+            } else None
+        }
+    }
+}
+
+// Word-boundary identifier search within `[startByte, endByte)`.
+pub def findIdentInSpan(src: String, ident: String, startByte: Int, endByte: Int): (Int, Int) = {
+    let n = strLen(src);
+    let nl = strLen(ident);
+    let s = if (startByte < 0) 0 else if (startByte > n) n else startByte;
+    let e = if (endByte < s) s else if (endByte > n) n else endByte;
+    if (nl == 0 || s + nl > e) (s, if (e > s) e else s)
+    else {
+        let isWordIdent = isIdentStartByte(strByteAt(ident, 0));
+        let i = cellNew(s);
+        let found = cellNew(-1);
+        let limit = e - nl;
+        while (cellGet(i) <= limit && cellGet(found) < 0) {
+            let cur = cellGet(i);
+            let b = strByteAt(src, cur);
+            if (b == 47 && cur + 1 < e && strByteAt(src, cur + 1) == 47) {
+                let j = cellNew(cur + 2);
+                while (cellGet(j) < e && strByteAt(src, cellGet(j)) != 10) {
+                    cellSet(j, cellGet(j) + 1)
+                };
+                cellSet(i, cellGet(j))
+            } else if (b == 47 && cur + 1 < e && strByteAt(src, cur + 1) == 42) {
+                let j = cellNew(cur + 2);
+                let closed = cellNew(false);
+                while (cellGet(j) + 1 < e && !cellGet(closed)) {
+                    if (strByteAt(src, cellGet(j)) == 42 && strByteAt(src, cellGet(j) + 1) == 47) {
+                        cellSet(j, cellGet(j) + 2);
+                        cellSet(closed, true)
+                    } else cellSet(j, cellGet(j) + 1)
+                };
+                cellSet(i, if (cellGet(closed)) cellGet(j) else e)
+            } else if (b == 34) {
+                let j = cellNew(cur + 1);
+                let closed = cellNew(false);
+                while (cellGet(j) < e && !cellGet(closed)) {
+                    let cb = strByteAt(src, cellGet(j));
+                    if (cb == 92 && cellGet(j) + 1 < e) {
+                        cellSet(j, cellGet(j) + 2)
+                    } else if (cb == 34) {
+                        cellSet(j, cellGet(j) + 1);
+                        cellSet(closed, true)
+                    } else cellSet(j, cellGet(j) + 1)
+                };
+                cellSet(i, if (cellGet(closed)) cellGet(j) else e)
+            } else {
+                let matched = strStartsWith(strSlice(src, cur, cur + nl), ident);
+                let leftOk = !isWordIdent || cur == 0 || !isIdentContByte(strByteAt(src, cur - 1));
+                let rightOk = !isWordIdent || (cur + nl) >= n || !isIdentContByte(strByteAt(src, cur + nl));
+                if (matched && leftOk && rightOk) {
+                    cellSet(found, cur)
+                } else {
+                    cellSet(i, cur + 1)
+                }
+            }
+        };
+        let f = cellGet(found);
+        if (f >= 0) (f, f + nl) else (s, if (e > s) e else s)
+    }
+}
+
+pub def formatDocCommentMarkdown(src: String, startByte: Int): String = {
+    let lines = extractDocComment(src, startByte);
+    match lines {
+        Nil -> "",
+        _ -> {
+            let cleanedRev = cellNew(Nil);
+            let cur = cellNew(lines);
+            while (match cellGet(cur) { Nil -> false, _ -> true }) {
+                match cellGet(cur) {
+                    Cons(l, r) -> {
+                        cellSet(cleanedRev, Cons(stripDocPrefix(l), cellGet(cleanedRev)));
+                        cellSet(cur, r)
+                    },
+                    Nil -> (),
+                }
+            };
+            strJoin(listRev(cellGet(cleanedRev)), "\n")
+        },
+    }
+}
+
+pub def shortSymName(qname: String): String = {
+    let segs = strSplitChar(qname, '.');
+    let last = cellNew(qname);
+    let cur = cellNew(segs);
+    while (match cellGet(cur) { Nil -> false, _ -> true }) {
+        match cellGet(cur) {
+            Cons(s, r) -> { cellSet(last, s); cellSet(cur, r) },
+            Nil -> (),
+        }
+    };
+    cellGet(last)
+}
+
+// ============================================================================
+// AST Traversal for Innermost Expression & Local Bindings
+// ============================================================================
+
+pub data LocalBind {
+    MkLocalBind {
+        lbName: String,
+        lbSpan: Span,
+        lbScheme: Scheme,
+    },
+}
+
+pub data FoundForm {
+    MkFoundForm {
+        ffForm: Form,
+        ffSize: Int,
+        ffLocals: List LocalBind,
+    },
+}
+
+pub def spanContains(sp: Span, fileId: Int, off: Int): Bool =
+    sp.fileId == fileId && sp.start <= off && off <= sp.end
+
+def spanSize(sp: Span): Int =
+    if (sp.end >= sp.start) sp.end - sp.start else 0
+
+pub def locateBinderSpan(src: String, fileId: Int, name: String, lo: Int, hi: Int): Span = {
+    let (s, e) = findIdentInSpan(src, name, lo, hi);
+    MkSpan { fileId: fileId, start: s, end: e }
+}
+
+pub def collectPatVarBinds(pat: Pattern, acc: Cell (List (String, Span, Option String))): Void = match pat {
+    PatVar(v, sp) -> cellSet(acc, Cons((v, sp, None), cellGet(acc))),
+    PatWild -> (),
+    PatLit(_) -> (),
+    PatTuple(ps) -> {
+        let cur = cellNew(ps);
+        while (match cellGet(cur) { Nil -> false, _ -> true }) {
+            match cellGet(cur) {
+                Cons(p, r) -> { collectPatVarBinds(p, acc); cellSet(cur, r) },
+                Nil -> (),
+            }
+        }
+    },
+    PatCtor(_, ps) -> {
+        let cur = cellNew(ps);
+        while (match cellGet(cur) { Nil -> false, _ -> true }) {
+            match cellGet(cur) {
+                Cons(p, r) -> { collectPatVarBinds(p, acc); cellSet(cur, r) },
+                Nil -> (),
+            }
+        }
+    },
+    PatStruct(_, fs) -> {
+        let cur = cellNew(fs);
+        while (match cellGet(cur) { Nil -> false, _ -> true }) {
+            match cellGet(cur) {
+                Cons((fname, subPat, fSp, isShort), r) -> {
+                    if (isShort) {
+                        cellSet(acc, Cons((fname, fSp, Some(fname)), cellGet(acc)))
+                    } else {
+                        collectPatVarBinds(subPat, acc)
+                    };
+                    cellSet(cur, r)
+                },
+                Nil -> (),
+            }
+        }
+    },
+}
+
+pub def collectPatVarNames(pat: Pattern, acc: Cell (List String)): Void = match pat {
+    PatVar(v, _) -> cellSet(acc, Cons(v, cellGet(acc))),
+    PatWild -> (),
+    PatLit(_) -> (),
+    PatTuple(ps) -> {
+        let cur = cellNew(ps);
+        while (match cellGet(cur) { Nil -> false, _ -> true }) {
+            match cellGet(cur) {
+                Cons(p, r) -> { collectPatVarNames(p, acc); cellSet(cur, r) },
+                Nil -> (),
+            }
+        }
+    },
+    PatCtor(_, ps) -> {
+        let cur = cellNew(ps);
+        while (match cellGet(cur) { Nil -> false, _ -> true }) {
+            match cellGet(cur) {
+                Cons(p, r) -> { collectPatVarNames(p, acc); cellSet(cur, r) },
+                Nil -> (),
+            }
+        }
+    },
+    PatStruct(_, fs) -> {
+        let cur = cellNew(fs);
+        while (match cellGet(cur) { Nil -> false, _ -> true }) {
+            match cellGet(cur) {
+                Cons((_, p, _, _), r) -> { collectPatVarNames(p, acc); cellSet(cur, r) },
+                Nil -> (),
+            }
+        }
+    },
+}
+
+def searchFormList(src: String, fs: List Form, fileId: Int, off: Int, locals: List LocalBind, best: Cell (Option FoundForm)): Void = {
+    let cur = cellNew(fs);
+    while (match cellGet(cur) { Nil -> false, _ -> true }) {
+        match cellGet(cur) {
+            Cons(h, r) -> {
+                searchFormAt(src, h, fileId, off, locals, best);
+                cellSet(cur, r)
+            },
+            Nil -> (),
+        }
+    }
+}
+
+pub def searchFormAt(src: String, f: Form, fileId: Int, off: Int, locals: List LocalBind, best: Cell (Option FoundForm)): Void = {
+    if (spanContains(f.pos, fileId, off)) {
+        let sz = spanSize(f.pos);
+        let better = match cellGet(best) {
+            None -> true,
+            Some(prev) -> sz <= prev.ffSize,
+        };
+        if (better) {
+            cellSet(best, Some(MkFoundForm { ffForm: f, ffSize: sz, ffLocals: locals }))
+        } else ()
+    } else ();
+    match f.node {
+        ExLit(_) -> (),
+        ExVar(_) -> (),
+        ExTuple(es) -> searchFormList(src, es, fileId, off, locals, best),
+        ExList(es) -> searchFormList(src, es, fileId, off, locals, best),
+        ExBlock(es) -> searchFormList(src, es, fileId, off, locals, best),
+        ExStructInit(_, fields) -> {
+            let cur = cellNew(fields);
+            while (match cellGet(cur) { Nil -> false, _ -> true }) {
+                match cellGet(cur) {
+                    Cons((_, fv), r) -> {
+                        searchFormAt(src, fv, fileId, off, locals, best);
+                        cellSet(cur, r)
+                    },
+                    Nil -> (),
+                }
+            }
+        },
+        ExApply(callee, args) -> {
+            searchFormAt(src, callee, fileId, off, locals, best);
+            searchFormList(src, args, fileId, off, locals, best)
+        },
+        ExAbs(ps, _, body) -> {
+            let nextLocals = cellNew(locals);
+            if (f.pos.start < body.pos.start) {
+                let cur = cellNew(ps);
+                while (match cellGet(cur) { Nil -> false, _ -> true }) {
+                    match cellGet(cur) {
+                        Cons(vd, r) -> {
+                            let bsp = locateBinderSpan(src, fileId, vd.vname, f.pos.start, body.pos.start);
+                            cellSet(nextLocals, Cons(MkLocalBind { lbName: vd.vname, lbSpan: bsp, lbScheme: vd.vscm }, cellGet(nextLocals)));
+                            cellSet(cur, r)
+                        },
+                        Nil -> (),
+                    }
+                }
+            } else ();
+            searchFormAt(src, body, fileId, off, cellGet(nextLocals), best)
+        },
+        ExBin(_, lhs, rhs) -> {
+            searchFormAt(src, lhs, fileId, off, locals, best);
+            searchFormAt(src, rhs, fileId, off, locals, best)
+        },
+        ExUn(_, sub) -> searchFormAt(src, sub, fileId, off, locals, best),
+        ExLet(vd, rhs, body) -> {
+            searchFormAt(src, rhs, fileId, off, locals, best);
+            let bindEnd = if (rhs.pos.start > f.pos.start) rhs.pos.start else f.pos.end;
+            let bsp = locateBinderSpan(src, fileId, vd.vname, f.pos.start, bindEnd);
+            let bindScm = match vd.vscm { ScmSlot -> rhs.ty, sc -> sc };
+            let nextLocals = Cons(MkLocalBind { lbName: vd.vname, lbSpan: bsp, lbScheme: bindScm }, locals);
+            searchFormAt(src, body, fileId, off, nextLocals, best)
+        },
+        ExIf(c, t, e) -> {
+            searchFormAt(src, c, fileId, off, locals, best);
+            searchFormAt(src, t, fileId, off, locals, best);
+            searchFormAt(src, e, fileId, off, locals, best)
+        },
+        ExWhile(c, b) -> {
+            searchFormAt(src, c, fileId, off, locals, best);
+            searchFormAt(src, b, fileId, off, locals, best)
+        },
+        ExContract(fc, b) -> {
+            let cr = cellNew(fc.fcRequires);
+            while (match cellGet(cr) { Nil -> false, _ -> true }) {
+                match cellGet(cr) { Cons((_, e), r) -> { searchFormAt(src, e, fileId, off, locals, best); cellSet(cr, r) }, Nil -> () }
+            };
+            let cd = cellNew(fc.fcDecreases);
+            while (match cellGet(cd) { Nil -> false, _ -> true }) {
+                match cellGet(cd) { Cons((_, e), r) -> { searchFormAt(src, e, fileId, off, locals, best); cellSet(cd, r) }, Nil -> () }
+            };
+            let ce = cellNew(fc.fcEnsures);
+            while (match cellGet(ce) { Nil -> false, _ -> true }) {
+                match cellGet(ce) { Cons(ec, r) -> { searchFormAt(src, ec.ecExpr, fileId, off, locals, best); cellSet(ce, r) }, Nil -> () }
+            };
+            searchFormAt(src, b, fileId, off, locals, best)
+        },
+        ExLoopContract(invs, decs, b) -> {
+            let ci = cellNew(invs);
+            while (match cellGet(ci) { Nil -> false, _ -> true }) {
+                match cellGet(ci) { Cons((_, e), r) -> { searchFormAt(src, e, fileId, off, locals, best); cellSet(ci, r) }, Nil -> () }
+            };
+            let cd = cellNew(decs);
+            while (match cellGet(cd) { Nil -> false, _ -> true }) {
+                match cellGet(cd) { Cons((_, e), r) -> { searchFormAt(src, e, fileId, off, locals, best); cellSet(cd, r) }, Nil -> () }
+            };
+            searchFormAt(src, b, fileId, off, locals, best)
+        },
+        ExMatch(scrut, arms) -> {
+            searchFormAt(src, scrut, fileId, off, locals, best);
+            let prevArmEnd = cellNew(if (scrut.pos.end > f.pos.start) scrut.pos.end else f.pos.start);
+            let cur = cellNew(arms);
+            while (match cellGet(cur) { Nil -> false, _ -> true }) {
+                match cellGet(cur) {
+                    Cons(arm, r) -> {
+                        let patBinds: Cell (List (String, Span, Option String)) = cellNew(Nil);
+                        collectPatVarBinds(arm.pat, patBinds);
+                        let armLocals = cellNew(locals);
+                        let cn = cellNew(listRev(cellGet(patBinds)));
+                        while (match cellGet(cn) { Nil -> false, _ -> true }) {
+                            match cellGet(cn) {
+                                Cons((vn, rawSp, _), rn) -> {
+                                    let bsp = if (rawSp.end > rawSp.start) rawSp else locateBinderSpan(src, fileId, vn, f.pos.start, f.pos.end);
+                                    cellSet(armLocals, Cons(MkLocalBind { lbName: vn, lbSpan: bsp, lbScheme: ScmSlot }, cellGet(armLocals)));
+                                    cellSet(cn, rn)
+                                },
+                                Nil -> (),
+                            }
+                        };
+                        let al = cellGet(armLocals);
+                        match arm.guard {
+                            Some(g) -> searchFormAt(src, g, fileId, off, al, best),
+                            None -> (),
+                        };
+                        searchFormAt(src, arm.body, fileId, off, al, best);
+                        if (arm.body.pos.end > cellGet(prevArmEnd)) cellSet(prevArmEnd, arm.body.pos.end) else ();
+                        cellSet(cur, r)
+                    },
+                    Nil -> (),
+                }
+            }
+        },
+        ExField(base, _) -> searchFormAt(src, base, fileId, off, locals, best),
+        ExTry(inner) -> searchFormAt(src, inner, fileId, off, locals, best),
+    }
+}
+
+pub def findInnermostFormInDefs(src: String, defs: List Def, fileId: Int, off: Int): Option FoundForm = {
+    let best: Cell (Option FoundForm) = cellNew(None);
+    let cur = cellNew(defs);
+    while (match cellGet(cur) { Nil -> false, _ -> true }) {
+        match cellGet(cur) {
+            Cons(d, r) -> {
+                match d.item {
+                    ItForm(f) -> {
+                        let defLocals: List LocalBind = match f.node {
+                            ExAbs(ps, _, body) -> {
+                                let headEnd = if (body.pos.start > d.dpos.start) body.pos.start else d.dpos.end;
+                                let acc = cellNew(Nil);
+                                let cp = cellNew(ps);
+                                while (match cellGet(cp) { Nil -> false, _ -> true }) {
+                                    match cellGet(cp) {
+                                        Cons(vd, rp) -> {
+                                            let bsp = locateBinderSpan(src, fileId, vd.vname, d.dpos.start, headEnd);
+                                            cellSet(acc, Cons(MkLocalBind { lbName: vd.vname, lbSpan: bsp, lbScheme: vd.vscm }, cellGet(acc)));
+                                            cellSet(cp, rp)
+                                        },
+                                        Nil -> (),
+                                    }
+                                };
+                                cellGet(acc)
+                            },
+                            _ -> Nil,
+                        };
+                        searchFormAt(src, f, fileId, off, defLocals, best)
+                    },
+                    ItInstance(_, _, _, impls) -> {
+                        let ci = cellNew(impls);
+                        while (match cellGet(ci) { Nil -> false, _ -> true }) {
+                            match cellGet(ci) {
+                                Cons(mi, ri) -> {
+                                    searchFormAt(src, mi.implBody, fileId, off, Nil, best);
+                                    cellSet(ci, ri)
+                                },
+                                Nil -> (),
+                            }
+                        }
+                    },
+                    _ -> (),
+                };
+                cellSet(cur, r)
+            },
+            Nil -> (),
+        }
+    };
+    cellGet(best)
+}
+
+pub def defHasVariant(d: Def, name: String): Bool = match d.item {
+    ItAlg(_, vs) -> {
+        let cur = cellNew(vs);
+        let found = cellNew(false);
+        while (match cellGet(cur) { Nil -> false, _ -> !cellGet(found) }) {
+            match cellGet(cur) {
+                Cons(v, r) -> {
+                    if (v.vname == name) cellSet(found, true) else ();
+                    cellSet(cur, r)
+                },
+                Nil -> (),
+            }
+        };
+        cellGet(found)
+    },
+    _ -> false,
+}
+
+def defHasVariantSuffix(d: Def, suffix: String): Bool = match d.item {
+    ItAlg(_, vs) -> {
+        let cur = cellNew(vs);
+        let found = cellNew(false);
+        while (match cellGet(cur) { Nil -> false, _ -> !cellGet(found) }) {
+            match cellGet(cur) {
+                Cons(v, r) -> {
+                    if (strEndsWith(v.vname, suffix)) cellSet(found, true) else ();
+                    cellSet(cur, r)
+                },
+                Nil -> (),
+            }
+        };
+        cellGet(found)
+    },
+    _ -> false,
+}
+
+pub def defHasMethod(d: Def, name: String): Bool = match d.item {
+    ItConcept(_, _, _, ms) -> {
+        let cur = cellNew(ms);
+        let found = cellNew(false);
+        while (match cellGet(cur) { Nil -> false, _ -> !cellGet(found) }) {
+            match cellGet(cur) {
+                Cons(m, r) -> {
+                    if (m.mname == name) cellSet(found, true) else ();
+                    cellSet(cur, r)
+                },
+                Nil -> (),
+            }
+        };
+        cellGet(found)
+    },
+    _ -> false,
+}
+
+def defHasMethodSuffix(d: Def, suffix: String): Bool = match d.item {
+    ItConcept(_, _, _, ms) -> {
+        let cur = cellNew(ms);
+        let found = cellNew(false);
+        while (match cellGet(cur) { Nil -> false, _ -> !cellGet(found) }) {
+            match cellGet(cur) {
+                Cons(m, r) -> {
+                    if (strEndsWith(m.mname, suffix)) cellSet(found, true) else ();
+                    cellSet(cur, r)
+                },
+                Nil -> (),
+            }
+        };
+        cellGet(found)
+    },
+    _ -> false,
+}
+
+pub def lookupDefExact(defs: List Def, name: String): Option Def = {
+    let cur = cellNew(defs);
+    let found: Cell (Option Def) = cellNew(None);
+    while (match cellGet(found) { None -> true, Some(_) -> false } && match cellGet(cur) { Nil -> false, _ -> true }) {
+        match cellGet(cur) {
+            Cons(d, r) -> {
+                if (d.ident == name || defHasVariant(d, name) || defHasMethod(d, name)) {
+                    cellSet(found, Some(d))
+                } else ();
+                cellSet(cur, r)
+            },
+            Nil -> (),
+        }
+    };
+    cellGet(found)
+}
+
+pub def lookupDefLoose(defs: List Def, name: String): Option Def =
+    match lookupDefExact(defs, name) {
+        Some(d) -> Some(d),
+        None -> {
+            let suffix = "." + name;
+            let cur = cellNew(defs);
+            let found: Cell (Option Def) = cellNew(None);
+            while (match cellGet(found) { None -> true, Some(_) -> false } && match cellGet(cur) { Nil -> false, _ -> true }) {
+                match cellGet(cur) {
+                    Cons(d, r) -> {
+                        if (strEndsWith(d.ident, suffix) || defHasVariantSuffix(d, suffix) || defHasMethodSuffix(d, suffix)) {
+                            cellSet(found, Some(d))
+                        } else ();
+                        cellSet(cur, r)
+                    },
+                    Nil -> (),
+                }
+            };
+            cellGet(found)
+        },
+    }
+
+pub def lookupDefAtOffset(defs: List Def, fileId: Int, off: Int): Option Def = {
+    let cur = cellNew(defs);
+    let found: Cell (Option Def) = cellNew(None);
+    while (match cellGet(found) { None -> true, Some(_) -> false } && match cellGet(cur) { Nil -> false, _ -> true }) {
+        match cellGet(cur) {
+            Cons(d, r) -> {
+                if (spanContains(d.dpos, fileId, off)) cellSet(found, Some(d)) else ();
+                cellSet(cur, r)
+            },
+            Nil -> (),
+        }
+    };
+    cellGet(found)
+}
+
+pub def lookupLocalBind(locals: List LocalBind, name: String): Option LocalBind = match locals {
+    Nil -> None,
+    Cons(lb, r) -> if (lb.lbName == name) Some(lb) else lookupLocalBind(r, name),
+}
+
+pub def docForDef(files: Vec SourceFile, d: Def): String =
+    match getSourceFileFromVec(files, d.dpos.fileId) {
+        Some(sf) -> formatDocCommentMarkdown(sf.sfContent, d.dpos.start),
+        None -> "",
+    }
+
+pub def findParsedDefByName(items: List ModuleItem, name: String): Option Def = {
+    let cur = cellNew(items);
+    let found: Cell (Option Def) = cellNew(None);
+    while (match cellGet(found) { None -> true, Some(_) -> false } && match cellGet(cur) { Nil -> false, _ -> true }) {
+        match cellGet(cur) {
+            Cons(ModDef(_, d), r) -> {
+                if (d.ident == name || defHasVariant(d, name) || defHasMethod(d, name)) {
+                    cellSet(found, Some(d))
+                } else ();
+                cellSet(cur, r)
+            },
+            Cons(ModSub(_, _, subItems, _), r) -> {
+                match findParsedDefByName(subItems, name) {
+                    Some(sd) -> cellSet(found, Some(sd)),
+                    None -> (),
+                };
+                cellSet(cur, r)
+            },
+            Cons(_, r) -> cellSet(cur, r),
+            Nil -> (),
+        }
+    };
+    cellGet(found)
+}
+
+// ============================================================================
+// Inlay Hints (`textDocument/inlayHint`)
+// ============================================================================
+
+pub def hasColonBeforeEq(src: String, startOff: Int, endOff: Int): Bool = {
+    let n = strLen(src);
+    let s = if (startOff < 0) 0 else if (startOff > n) n else startOff;
+    let e = if (endOff < s) s else if (endOff > n) n else endOff;
+    let i = cellNew(s);
+    let foundColon = cellNew(false);
+    let done = cellNew(false);
+    while (cellGet(i) < e && !cellGet(done)) {
+        let b = strByteAt(src, cellGet(i));
+        if (b == 58) {
+            cellSet(foundColon, true);
+            cellSet(done, true)
+        } else if (b == 61) {
+            cellSet(done, true)
+        } else ();
+        cellSet(i, cellGet(i) + 1)
+    };
+    cellGet(foundColon)
+}
+
+pub def moduleItemsExportName(items: List ModuleItem, symName: String): Bool = {
+    let cur = cellNew(items);
+    let found = cellNew(false);
+    while (!cellGet(found) && match cellGet(cur) { Nil -> false, _ -> true }) {
+        match cellGet(cur) {
+            Cons(ModDef(vis, d), r) -> {
+                if (isPublicVis(vis)) {
+                    if (d.ident == symName || defHasVariant(d, symName) || defHasMethod(d, symName)) {
+                        cellSet(found, true)
+                    } else ()
+                } else ();
+                cellSet(cur, r)
+            },
+            Cons(_, r) -> cellSet(cur, r),
+            Nil -> (),
+        }
+    };
+    cellGet(found)
+}
