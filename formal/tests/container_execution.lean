@@ -656,3 +656,20 @@ example : ExecuteOwnership copyValues noCalls ordinarySource
 set_option maxRecDepth 4096 in
 example : copyProjected [] = .seq (.ordinary (.applyDir copyName) (atoms (copyArgs 0 0)))
     ordinaryByteRead := by cbv
+
+-- Regression checks for scopeBuiltin epoch stability in ContainerOwnership.lean:
+-- (a) a scope builtin with no buffer operands (e.g. printLn) allows an argument
+--     that calls a borrower and advances the container's epoch;
+-- (b) a scope builtin with a buffer operand (e.g. arrayGet) rejects a sibling
+--     argument that advances the container's epoch.
+private def borrowTouchSpec : ContainerSpec :=
+  ⟨"$gs$owned$0$0$touch", some (0, some 0), [], [], [], []⟩
+
+private def scopeEpochInput : OwnershipInput :=
+  ⟨[borrowTouchSpec], [], [], some "record"⟩
+
+#guard (checkOwnedExpr 16 scopeEpochInput layout 0 false
+  (.applyDir "$gs$scope$printLn" [.applyDir "$gs$owned$0$0$touch" [.var "record"]])).isSome
+
+#guard (checkOwnedExpr 16 scopeEpochInput layout 0 false
+  (.applyDir readName [.var "snapshot", .applyDir "$gs$owned$0$0$touch" [.var "record"]])).isNone

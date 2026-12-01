@@ -300,9 +300,9 @@ def inferOwnedExpr (fuel : Nat) (input : OwnershipInput) (env : OwnershipContext
       let intendedBorrow := (input.plans.find? (·.name == f)).any (·.borrower.isSome)
       if usedOwner != intendedBorrow then none
       else if (scopeBuiltin f).isSome then
-        if result.epoch != epoch then none
-        else if operands.isEmpty then
+        if operands.isEmpty then
           some { result with effects := .ordinary (.applyDir f) argumentNode }
+        else if result.epoch != epoch then none
         else some { result with effects := .primitive f operands argumentNode }
       else
         let replaces := usedOwner && input.tracked.any (fun name => args.any (fun arg => asVar? arg == some name))

@@ -133,7 +133,7 @@ pub def (Eq a) => same(x: a, y: a): Bool = x == y
 pub def (Eq k, Hash k) => lookupOr(m: Map k v, key: k, fallback: v): v = ...
 // Multi-param concepts support functional dependencies (`| a b -> c`)
 ```
-- Arithmetic/comparison/bitwise operators are backed by open Concepts (`Add`, `Sub`, `Mul`, `Div`, `Eq`, `Ord`, etc.).
+- Arithmetic/comparison/bitwise operators are backed by open Concepts (`Add`, `Sub`, `Mul`, `Div`, `Eq`, `Ord`, etc.). Note: IEEE `==` on `Float`/`Float32` returns `false` for `NaN == NaN`, whereas `Ord` 3-way `compare` defines a consistent antisymmetric total order (`-inf < finite < +inf < NaN`, with `compare(NaN, NaN) == 0`) so container `Ord` instances (`Option`, `Result`, `List`, `Vec`) remain strictly transitive and antisymmetric.
 - **Default Methods**: Concepts may provide default method bodies (`def method(x: a): Ret = ...`); instances inherit defaults automatically for omitted methods or override them explicitly.
 - **Coherence & Orphan Rule**: Duplicate or overlapping instances for the same concept (including overlaps with built-in instances) are rejected at compile time. In library packages, an `instance Concept Type` must be defined in the package that defines either `Concept` or `Type`.
 
@@ -169,17 +169,19 @@ pub def (Eq k, Hash k) => lookupOr(m: Map k v, key: k, fallback: v): v = ...
 Run `geisha doc <module>` to get exact public signatures before using any module.
 
 ### `std.*`
-- `std.option` — `Option a` (`Some`, `None`) and helpers
-- `std.result` — `Result a e` (`Ok`, `Err`) and helpers
-- `std.list` — singly-linked `List a` (`listLen`, `listRev`, `listAppend`, ...)
-- `std.control` — higher-order combinators (`fmap`, ...)
+- `std.option` — `Option a` (`Some`, `None`), helpers, and `Eq`/`Ord` instances
+- `std.result` — `Result a e` (`Ok`, `Err`), helpers, and `Eq`/`Ord` instances
+- `std.list` — singly-linked `List a` (`listLen`, `listRev`, `listAppend`, ...) and `Eq`/`Ord` instances
+- `std.control` — higher-order combinators (`Functor`, `Applicative`, `Monad`, `fmap`, `(|>)`, ...)
 - `std.bits` — bitwise & bit-scanning utilities (`hasFlag`, `setFlag`, `clearFlag`, `toggleFlag`, `popCount`, `popCount64`, `trailingZeros`, `trailingZeros64`, `leadingZeros`, `leadingZeros64`, `prefixXor`, `prefixXor64`)
 - `std.simd` — portable hardware SIMD vectors & masks (`Simd n e`, `I8x16..F64x4`, `Mask n e`, scalar-broadcasting `+ - * /`, lane-wise `==~ !=~ <~ <=~ >~ >=~`, `+| -|`, `select`, `bitmask`, `any`/`all`/`firstTrue`/`countTrue`, `reduceAdd`/`reduceAddWide`/`simdDot`/`simdFma`, `swizzleZero`/`swizzle32`, `widenLo`/`widenHi`/`narrow`/`narrowSat`/`splitHalves`/`concatHalves`/`castSimd`/`bitcastSimd`, O(1) bounds-checked string scanning via `StrSpan` (`strSpan`, `strSpanLen`, `strSpanStr`, `strSpanByteAt`, `simdLoadSpan`, `simdLoadSpanTail`, `spanFindByte`, `spanFindByteSet16`), `simdLoadStrBounded`, legacy `simdLoadStr`/`simdLoadStrTail`, and exact 256-byte `SimdByteSet` LUT classifier)
 - `std.path` — host-OS-aware path manipulation (`isAbsPath`, `pathJoin`, `pathDirname`, `pathBasename`, `pathStem`, `pathWithExt`) plus explicit Windows-style `*Win` variants (`isAbsPathWin`, `pathJoinWin`, `pathDirnameWin`, `pathBasenameWin`, `pathStemWin`, `pathWithExtWin`)
 - `std.char` — ASCII/byte classification (`isDigitByte`, `isUpperByte`, `isLowerByte`, ...)
 - `std.buf` — mutable `StringBuf` (`bufNew`, `bufPushStr`, `bufPushByte`, `bufToString`)
 - `std.str` — string & numeric utilities (`intToStr`, `i64ToStr`, round-trip `floatToStr`, overflow-checked `parseInt` / `parseInt64`, `parseFloat`, `strJoin`, `strSplitChar`, `strStartsWith`, `strEndsWith`, `strIndexOfByte`, ...)
-- `std.vec` — growable `Vec a` (`vecNew`, `vecPush`, `vecLen`, `vecGetOr`, ...)
+- `std.show` — `Show a` concept (`show: a -> String`) with instances for `Int`, `Int64`, `Float`, `Float32`, `Bool`, `Char`, `String`, `Void`, `Option a`, `Result a e`, `List a`, `Vec a`, and `(a, b)`
+- `std.len` — `Len c` concept (`len: c -> Int` and default `isEmpty(x: c): Bool`) with instances for `String`, `MutArray a`, `ImmArray a`, `List a`, `Vec a`, and `Map k v`
+- `std.vec` — growable `Vec a` (`vecNew`, `vecPush`, `vecLen`, `vecGetOr`, ...) and `Eq`/`Ord` instances
 - `std.hash` — `Hash a : Eq a` and `hash(x)`, with instances for `String`, `Int`, `Int64`, `Char`, `Bool` and pairs of hashable keys. Equal keys must have equal hashes. The standard hashes are deterministic and non-cryptographic.
 - `std.map` — mutable hash tables `Map k v`. `mapNew` and `mapClear` leave the table unallocated until the next insert. `mapWithCapacity(n)` reserves room for `n` entries, subject to the target runtime’s address space. Use `mapGet`, `mapContains`, `mapInsert`, `mapRemove`, `mapClear`, `mapLen` and `mapIsEmpty`. `mapEntries`, `mapKeys` and `mapValues` return `Vec` snapshots in unspecified order. `StrMap v` / `IntMap v` and `strMap*` / `intMap*` are deprecated; use generic `Map String v` / `Map Int v` and `map*` instead. `Hash` and `hash` are also exported here.
 - `std.sync` — mutexes, channels, atomics

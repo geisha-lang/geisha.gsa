@@ -20,6 +20,8 @@ MODULES = [
     ("std.char", "std/char.gsa"),
     ("std.buf", "std/buf.gsa"),
     ("std.str", "std/str.gsa"),
+    ("std.show", "std/show.gsa"),
+    ("std.len", "std/len.gsa"),
     ("std.vec", "std/vec.gsa"),
     ("std.hash", "std/hash.gsa"),
     ("std.map", "std/map.gsa"),
