@@ -11245,5 +11245,369 @@ if printf '%s' "$DOC_OPAQUE" | grep -q 'TokVal\|value: Int'; then
 fi
 PASS=$((PASS + 1))
 
+# --- Wave 2C: Compiler Semantic Fixes (Astra #4, #6, #7, #8) ---
+
+# (1) Astra #4: Cell expression sugar (`cell e`, `@c`, `c <- e`) cannot be hijacked by local or top-level shadowing
+cat > "$TMP_DIR/t_cell_sugar_shadow.gsa" << 'EOF'
+use std.str.intToStr
+
+def cellGet(x: Int): Int = x + 900
+def cellNew(x: Int): Int = x + 800
+def cellSet(a: Int, b: Int): Int = a + b + 700
+
+def testLocalShadow(): Int = {
+    let cellNew = (x: Int) -> x + 100;
+    let cellGet = (x: Int) -> x + 200;
+    let cellSet = (a: Int, b: Int) -> a + b + 300;
+    let c = cell 10;
+    c <- @c + 32;
+    let shadowSum = cellNew(1) + cellGet(2) + cellSet(3, 4);
+    @c * 10000 + shadowSum
+}
+
+def testTopShadow(): Int = {
+    let c = cell 5;
+    c <- @c * 3;
+    let topSum = cellNew(1) + cellGet(2) + cellSet(3, 4);
+    @c * 10000 + topSum
+}
+
+def main(): Void =
+    printLn(intToStr(testLocalShadow()) + "|" + intToStr(testTopShadow()))
+EOF
+"$GEISHA_BIN" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/t_cell_sugar_shadow$EXE_EXT" "$TMP_DIR/t_cell_sugar_shadow.gsa"
+assert_eq "cell_sugar_shadow_native" "420610|152410" "$("$TMP_DIR/t_cell_sugar_shadow$EXE_EXT")"
+if command -v node >/dev/null 2>&1; then
+    "$GEISHA_BIN" --target js -o "$TMP_DIR/t_cell_sugar_shadow.mjs" "$TMP_DIR/t_cell_sugar_shadow.gsa"
+    assert_eq "cell_sugar_shadow_js" "420610|152410" "$(node "$TMP_DIR/t_cell_sugar_shadow.mjs")"
+fi
+
+# Verify `old(@c)` still works under `--contracts=check` and `geisha verify`
+cat > "$TMP_DIR/t_cell_sugar_old.gsa" << 'EOF'
+use std.str.intToStr
+
+pub verified def bumpCell(c: Cell Int): Void
+    requires @c >= 0 && @c < 1000
+    ensures _ -> @c == old(@c) + 1
+= {
+    c <- @c + 1
+}
+
+def main(): Void = {
+    let c = cell 41;
+    bumpCell(c);
+    printLn(intToStr(@c))
+}
+EOF
+"$GEISHA_BIN" --contracts=check --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/t_cell_sugar_old$EXE_EXT" "$TMP_DIR/t_cell_sugar_old.gsa"
+assert_eq "cell_sugar_old_contracts" "42" "$("$TMP_DIR/t_cell_sugar_old$EXE_EXT")"
+if command -v z3 >/dev/null 2>&1; then
+    if ! "$GEISHA_BIN" verify "$TMP_DIR/t_cell_sugar_old.gsa" >/dev/null 2>&1; then
+        echo "FAIL [cell_sugar_old_verify]: expected geisha verify to prove old(@c) contract" >&2
+        exit 1
+    fi
+    PASS=$((PASS + 1))
+fi
+
+# (2) Astra #6: Record construction preserves source-written field evaluation order
+cat > "$TMP_DIR/t_struct_eval_order.gsa" << 'EOF'
+use std.result.{Result, Ok, Err}
+use std.str.intToStr
+
+data Rec { a: Int, b: Int, c: Int }
+
+def logPush(log: Cell String, tag: String, val: Int): Int = {
+    let prev = @log;
+    log <- (if (prev == "") tag else prev + "," + tag);
+    val
+}
+
+def stepOk(log: Cell String, tag: String, val: Int): Result Int String =
+    Ok(logPush(log, tag, val))
+
+def buildPlain(log: Cell String): Rec =
+    Rec {
+        c: logPush(log, "c", 30),
+        b: logPush(log, "b", 20),
+        a: logPush(log, "a", 10),
+    }
+
+def buildWithTry(log: Cell String): Result Rec String =
+    Ok(Rec {
+        c: stepOk(log, "c", 3)?,
+        b: logPush(log, "b", 2),
+        a: logPush(log, "a", 1),
+    })
+
+def main(): Void = {
+    let log1 = cell "";
+    let r1 = buildPlain(log1);
+    let log2 = cell "";
+    let r2s = match buildWithTry(log2) {
+        Ok(r) -> intToStr(r.a) + intToStr(r.b) + intToStr(r.c),
+        Err(e) -> e,
+    };
+    printLn(@log1 + ":" + intToStr(r1.a) + "," + intToStr(r1.b) + "," + intToStr(r1.c) + "|" + @log2 + ":" + r2s)
+}
+EOF
+"$GEISHA_BIN" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/t_struct_eval_order$EXE_EXT" "$TMP_DIR/t_struct_eval_order.gsa"
+assert_eq "struct_eval_order_native" "c,b,a:10,20,30|c,b,a:123" "$("$TMP_DIR/t_struct_eval_order$EXE_EXT")"
+if command -v node >/dev/null 2>&1; then
+    "$GEISHA_BIN" --target js -o "$TMP_DIR/t_struct_eval_order.mjs" "$TMP_DIR/t_struct_eval_order.gsa"
+    assert_eq "struct_eval_order_js" "c,b,a:10,20,30|c,b,a:123" "$(node "$TMP_DIR/t_struct_eval_order.mjs")"
+fi
+
+# (3) Astra #7: Reject `?` inside erased `assert(...)` / `assume(...)` and contract clauses, while allowing shadowed `assert`
+cat > "$TMP_DIR/t_bad_assert_try.gsa" << 'EOF'
+use std.result.{Result, Ok, Err}
+def gate(): Result Bool String = Err("boom")
+def f(): Result Int String = {
+    assert(gate()?);
+    Ok(42)
+}
+def main(): Void = ()
+EOF
+cat > "$TMP_DIR/t_bad_assume_try.gsa" << 'EOF'
+use std.result.{Result, Ok, Err}
+def gate(): Result Bool String = Err("boom")
+def f(): Result Int String = {
+    assume(gate()?);
+    Ok(42)
+}
+def main(): Void = ()
+EOF
+cat > "$TMP_DIR/t_bad_contract_try.gsa" << 'EOF'
+use std.result.{Result, Ok, Err}
+def gate(): Result Bool String = Err("boom")
+def f(x: Int): Result Int String
+    requires gate()?
+= Ok(x)
+def main(): Void = ()
+EOF
+for bad_try_pair in \
+    "t_bad_assert_try:not allowed inside \`assert(...)\`" \
+    "t_bad_assume_try:not allowed inside \`assume(...)\`" \
+    "t_bad_contract_try:not allowed inside contract clauses"; do
+    btf="${bad_try_pair%%:*}"
+    bte="${bad_try_pair#*:}"
+    set +e
+    BTERR="$("$GEISHA_BIN" check "$TMP_DIR/$btf.gsa" 2>&1)"
+    BTRC=$?
+    set -e
+    if [ "$BTRC" -eq 0 ] || ! printf '%s' "$BTERR" | grep -q "$bte"; then
+        echo "FAIL [reject_$btf]: expected '$bte', got rc=$BTRC: $BTERR" >&2
+        exit 1
+    fi
+done
+PASS=$((PASS + 1))
+
+cat > "$TMP_DIR/t_shadowed_assert_try.gsa" << 'EOF'
+use std.result.{Result, Ok, Err}
+def gate(ok: Bool): Result Bool String = if (ok) Ok(true) else Err("boom")
+def f(ok: Bool): Result Int String = {
+    let assert = (b: Bool) -> if (b) () else ();
+    assert(gate(ok)?);
+    Ok(42)
+}
+def main(): Void = {
+    let s1 = match f(true) { Ok(n) -> "ok", Err(e) -> e };
+    let s2 = match f(false) { Ok(_) -> "ok", Err(e) -> e };
+    printLn(s1 + "|" + s2)
+}
+EOF
+"$GEISHA_BIN" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/t_shadowed_assert_try$EXE_EXT" "$TMP_DIR/t_shadowed_assert_try.gsa"
+assert_eq "shadowed_assert_try_native" "ok|boom" "$("$TMP_DIR/t_shadowed_assert_try$EXE_EXT")"
+
+# (4) Astra #8: `?` inside `match` guards (Result + Option, early-return on Err/None, fallthrough on false, native + JS)
+cat > "$TMP_DIR/t_match_guard_try.gsa" << 'EOF'
+use std.option.{Option, Some, None}
+use std.result.{Result, Ok, Err}
+use std.str.intToStr
+
+def flagRes(x: Int): Result Bool String =
+    if (x < 0) Err("neg")
+    else Ok(x > 10)
+
+def flagOpt(x: Int): Option Bool =
+    if (x < 0) None
+    else Some(x > 10)
+
+def testResGuard(v: Int): Result Int String =
+    match v {
+        x if (flagRes(x)?) -> Ok(x * 10),
+        y -> Ok(y),
+    }
+
+def testRefutableResGuard(v: Option Int): Result Int String =
+    match v {
+        None -> Ok(0),
+        Some(x) if (flagRes(x)?) -> Ok(x * 10),
+        Some(x) -> Ok(x + 1),
+    }
+
+def testOptGuard(v: Int): Option Int =
+    match v {
+        x if (flagOpt(x)?) -> Some(x * 10),
+        y -> Some(y),
+    }
+
+def testStmtMatchGuard(v: Int): Result Int String = {
+    let out = cell 0;
+    match v {
+        x if (flagRes(x)?) -> { out <- x * 100 },
+        y -> { out <- y },
+    };
+    Ok(@out)
+}
+
+def fmtRes(r: Result Int String): String = match r {
+    Ok(n) -> "Ok(" + intToStr(n) + ")",
+    Err(e) -> "Err(" + e + ")",
+}
+
+def fmtOpt(o: Option Int): String = match o {
+    Some(n) -> "Some(" + intToStr(n) + ")",
+    None -> "None",
+}
+
+def main(): Void = {
+    let a = fmtRes(testResGuard(20)) + "," + fmtRes(testResGuard(5)) + "," + fmtRes(testResGuard(-1));
+    let b = fmtRes(testRefutableResGuard(None)) + "," + fmtRes(testRefutableResGuard(Some(20))) + "," + fmtRes(testRefutableResGuard(Some(5))) + "," + fmtRes(testRefutableResGuard(Some(-1)));
+    let c = fmtOpt(testOptGuard(20)) + "," + fmtOpt(testOptGuard(5)) + "," + fmtOpt(testOptGuard(-1));
+    let d = fmtRes(testStmtMatchGuard(20)) + "," + fmtRes(testStmtMatchGuard(5)) + "," + fmtRes(testStmtMatchGuard(-1));
+    printLn(a + "|" + b + "|" + c + "|" + d)
+}
+EOF
+"$GEISHA_BIN" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/t_match_guard_try$EXE_EXT" "$TMP_DIR/t_match_guard_try.gsa"
+assert_eq "match_guard_try_native" "Ok(200),Ok(5),Err(neg)|Ok(0),Ok(200),Ok(6),Err(neg)|Some(200),Some(5),None|Ok(2000),Ok(5),Err(neg)" "$("$TMP_DIR/t_match_guard_try$EXE_EXT")"
+if command -v node >/dev/null 2>&1; then
+    "$GEISHA_BIN" --target js -o "$TMP_DIR/t_match_guard_try.mjs" "$TMP_DIR/t_match_guard_try.gsa"
+    assert_eq "match_guard_try_js" "Ok(200),Ok(5),Err(neg)|Ok(0),Ok(200),Ok(6),Err(neg)|Some(200),Some(5),None|Ok(2000),Ok(5),Err(neg)" "$(node "$TMP_DIR/t_match_guard_try.mjs")"
+fi
+
+# Non-exhaustive match with `?` in guard must still be rejected
+cat > "$TMP_DIR/t_match_guard_try_nonexh.gsa" << 'EOF'
+use std.option.{Option, Some, None}
+use std.result.{Result, Ok, Err}
+def flagRes(x: Int): Result Bool String = Ok(x > 0)
+def bad(v: Option Int): Result Int String =
+    match v {
+        None -> Ok(0),
+        Some(x) if (flagRes(x)?) -> Ok(x),
+    }
+def main(): Void = ()
+EOF
+set +e
+NGERR="$("$GEISHA_BIN" check "$TMP_DIR/t_match_guard_try_nonexh.gsa" 2>&1)"
+NGRC=$?
+set -e
+if [ "$NGRC" -eq 0 ] || ! printf '%s' "$NGERR" | grep -q "Non-exhaustive"; then
+    echo "FAIL [match_guard_try_nonexh]: expected Non-exhaustive error, got rc=$NGRC: $NGERR" >&2
+    exit 1
+fi
+PASS=$((PASS + 1))
+
+# (5) Astra PR #92 P0 #2: Guard `?` fallback must preserve self-TCO on JS, Native, and WasmGC (both irrefutable & refutable)
+cat > "$TMP_DIR/t_guard_try_tco.gsa" << 'EOF'
+use std.option.{Option, Some, None}
+use std.str.intToStr
+
+def irrefLoop(n: Int, gate: Option Bool): Option Int = match n {
+    0 -> Some(123),
+    x if (gate?) -> Some(x),
+    x -> irrefLoop(x - 1, gate),
+}
+
+def refutLoop(v: Option Int, gate: Option Bool): Option Int = match v {
+    Some(0) -> Some(456),
+    Some(x) if (gate?) -> Some(x),
+    Some(x) -> refutLoop(Some(x - 1), gate),
+    None -> Some(0),
+}
+
+def fmtOpt(o: Option Int): String = match o {
+    Some(n) -> "Some(" + intToStr(n) + ")",
+    None -> "None",
+}
+
+def main(): Void = {
+    let a = fmtOpt(irrefLoop(20000, Some(false)));
+    let b = fmtOpt(irrefLoop(20000, Some(true)));
+    let c = fmtOpt(irrefLoop(20000, None));
+    let d = fmtOpt(refutLoop(Some(20000), Some(false)));
+    let e = fmtOpt(refutLoop(Some(20000), Some(true)));
+    let f = fmtOpt(refutLoop(Some(20000), None));
+    printLn(a + "," + b + "," + c + "|" + d + "," + e + "," + f)
+}
+EOF
+"$GEISHA_BIN" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/t_guard_try_tco$EXE_EXT" "$TMP_DIR/t_guard_try_tco.gsa"
+assert_eq "guard_try_tco_native" "Some(123),Some(20000),None|Some(456),Some(20000),None" "$("$TMP_DIR/t_guard_try_tco$EXE_EXT")"
+if command -v node >/dev/null 2>&1; then
+    "$GEISHA_BIN" --target js -o "$TMP_DIR/t_guard_try_tco.mjs" "$TMP_DIR/t_guard_try_tco.gsa"
+    assert_eq "guard_try_tco_js" "Some(123),Some(20000),None|Some(456),Some(20000),None" "$(node "$TMP_DIR/t_guard_try_tco.mjs")"
+    "$GEISHA_BIN" --target wasm-gc -o "$TMP_DIR/t_guard_try_tco_wgc.wasm" "$TMP_DIR/t_guard_try_tco.gsa"
+    assert_eq "guard_try_tco_wasmgc" "Some(123),Some(20000),None|Some(456),Some(20000),None" "$(node "$TMP_DIR/t_guard_try_tco_wgc.mjs")"
+fi
+
+# (6) Astra PR #92 P1 #12: `while` `invariant` with `?` uses unshadowable `$gs$assert`/`$gs$assume`
+cat > "$TMP_DIR/t_while_inv_try_shadow.gsa" << 'EOF'
+use std.option.{Option, Some, None}
+use std.str.intToStr
+
+def assert(b: Bool): Void = {
+    if (b) panic("user assert called!") else panic("user assert called!")
+}
+
+def assume(b: Bool): Void = {
+    if (b) panic("user assume called!") else panic("user assume called!")
+}
+
+def g(i: Int): Option Int = Some(i)
+
+def f(): Option Int = {
+    let i = cell 0;
+    while (@i < 3) invariant @i >= 0 {
+        let v = g(@i)?;
+        i <- v + 1
+    };
+    Some(@i)
+}
+
+def main(): Void = match f() {
+    Some(n) -> printLn(intToStr(n)),
+    None -> printLn("None"),
+}
+EOF
+"$GEISHA_BIN" --contracts=erase --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/t_while_inv_erase$EXE_EXT" "$TMP_DIR/t_while_inv_try_shadow.gsa"
+assert_eq "while_inv_try_shadow_erase_native" "3" "$("$TMP_DIR/t_while_inv_erase$EXE_EXT")"
+"$GEISHA_BIN" --contracts=check --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/t_while_inv_check$EXE_EXT" "$TMP_DIR/t_while_inv_try_shadow.gsa"
+assert_eq "while_inv_try_shadow_check_native" "3" "$("$TMP_DIR/t_while_inv_check$EXE_EXT")"
+if command -v node >/dev/null 2>&1; then
+    "$GEISHA_BIN" --contracts=erase --target js -o "$TMP_DIR/t_while_inv_erase.mjs" "$TMP_DIR/t_while_inv_try_shadow.gsa"
+    assert_eq "while_inv_try_shadow_erase_js" "3" "$(node "$TMP_DIR/t_while_inv_erase.mjs")"
+    "$GEISHA_BIN" --contracts=check --target js -o "$TMP_DIR/t_while_inv_check.mjs" "$TMP_DIR/t_while_inv_try_shadow.gsa"
+    assert_eq "while_inv_try_shadow_check_js" "3" "$(node "$TMP_DIR/t_while_inv_check.mjs")"
+fi
+
+# (7) Astra PR #92 P2: Nested lambda with `?` inside `requires`/`ensures`/`invariant`
+cat > "$TMP_DIR/t_contract_lambda_try.gsa" << 'EOF'
+use std.option.{Option, Some, None}
+use std.str.intToStr
+
+def holds(_: () -> Option Bool): Bool = true
+
+def acceptOpt(x: Option Bool): Int
+    requires holds(() -> Some(x?))
+= 42
+
+def main(): Void = printLn(intToStr(acceptOpt(Some(true))))
+EOF
+"$GEISHA_BIN" --contracts=check --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/t_contract_lambda_try$EXE_EXT" "$TMP_DIR/t_contract_lambda_try.gsa"
+assert_eq "contract_lambda_try_check_native" "42" "$("$TMP_DIR/t_contract_lambda_try$EXE_EXT")"
+if command -v node >/dev/null 2>&1; then
+    "$GEISHA_BIN" --contracts=check --target js -o "$TMP_DIR/t_contract_lambda_try.mjs" "$TMP_DIR/t_contract_lambda_try.gsa"
+    assert_eq "contract_lambda_try_check_js" "42" "$(node "$TMP_DIR/t_contract_lambda_try.mjs")"
+fi
+
 echo "All $PASS end-to-end test suites passed!"
 

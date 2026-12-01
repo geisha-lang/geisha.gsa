@@ -442,6 +442,23 @@ def lookupNamedForm(fs: List (String, Form), target: String): Option Form = matc
     Cons((k, v), r) -> if (k == target) Some(v) else lookupNamedForm(r, target),
 }
 
+def lookupNamedTerm(ts: List (String, TaggedTerm), target: String): Option TaggedTerm = match ts {
+    Nil -> None,
+    Cons((k, v), r) -> if (k == target) Some(v) else lookupNamedTerm(r, target),
+}
+
+def namedFieldsMatchDeclOrder(declNames: List String, namedFields: List (String, Form)): Bool = match (declNames, namedFields) {
+    (Nil, Nil) -> true,
+    (Cons(dn, dr), Cons((fnm, _), fr)) -> dn == fnm && namedFieldsMatchDeclOrder(dr, fr),
+    _ -> false,
+}
+
+def isAtomicStructFieldTerm(t: TaggedTerm): Bool = match t.tnode {
+    TmLit(_) -> true,
+    TmVar(_) -> true,
+    _ -> false,
+}
+
 def buildWildcardPatWithVar(len: Int, targetIdx: Int, varName: String, curIdx: Int): List Pattern =
     if (curIdx >= len) Nil
     else {
@@ -1254,30 +1271,90 @@ pub def transformForm(ctx: KCtx, form: Form): TaggedTerm = {
                     Some(ns) -> ns,
                     None -> Nil,
                 };
-                let termsRev = cellNew(Nil);
-                let ftysRev = cellNew(Nil);
-                let cur = cellNew(declNames);
-                while (match cellGet(cur) { Nil -> false, _ -> true }) {
-                    match cellGet(cur) {
-                        Cons(dn, r) -> {
-                            match lookupNamedForm(namedFields, dn) {
-                                Some(ff) -> {
-                                    let tt = transformForm(ctx, ff);
-                                    cellSet(ftysRev, Cons(schemeBody(tt.tscm), cellGet(ftysRev)));
-                                    cellSet(termsRev, Cons(tt, cellGet(termsRev)))
-                                },
-                                None -> (),
-                            };
-                            cellSet(cur, r)
-                        },
-                        Nil -> (),
-                    }
-                };
                 let targs = extractTypeArgs(schemeBody(tform));
-                MkTerm {
-                    tspan: form.pos,
-                    tscm: tform,
-                    tnode: TmMakeData(adtName, vinfo.tag, listRev(cellGet(termsRev)), listRev(cellGet(ftysRev)), targs),
+                if (namedFieldsMatchDeclOrder(declNames, namedFields)) {
+                    let termsRev = cellNew(Nil);
+                    let ftysRev = cellNew(Nil);
+                    let cur = cellNew(declNames);
+                    while (match cellGet(cur) { Nil -> false, _ -> true }) {
+                        match cellGet(cur) {
+                            Cons(dn, r) -> {
+                                match lookupNamedForm(namedFields, dn) {
+                                    Some(ff) -> {
+                                        let tt = transformForm(ctx, ff);
+                                        cellSet(ftysRev, Cons(schemeBody(tt.tscm), cellGet(ftysRev)));
+                                        cellSet(termsRev, Cons(tt, cellGet(termsRev)))
+                                    },
+                                    None -> (),
+                                };
+                                cellSet(cur, r)
+                            },
+                            Nil -> (),
+                        }
+                    };
+                    MkTerm {
+                        tspan: form.pos,
+                        tscm: tform,
+                        tnode: TmMakeData(adtName, vinfo.tag, listRev(cellGet(termsRev)), listRev(cellGet(ftysRev)), targs),
+                    }
+                } else {
+                    // Evaluate fields in source-written order via let-bindings before reordering into declaration order.
+                    let fieldTerms = cellNew(Nil);
+                    let bindingsRev = cellNew(Nil);
+                    let curSrc = cellNew(namedFields);
+                    while (match cellGet(curSrc) { Nil -> false, _ -> true }) {
+                        match cellGet(curSrc) {
+                            Cons((fnm, ff), r) -> {
+                                let tt = transformForm(ctx, ff);
+                                if (isAtomicStructFieldTerm(tt)) {
+                                    cellSet(fieldTerms, Cons((fnm, tt), cellGet(fieldTerms)))
+                                } else {
+                                    let tmpName = ".sf_" + intToStr(kUnique(ctx));
+                                    let tmpVd = MkVarDecl { vname: tmpName, vscm: tt.tscm };
+                                    let tmpVar = MkTerm { tspan: tt.tspan, tscm: tt.tscm, tnode: TmVar(tmpName) };
+                                    cellSet(bindingsRev, Cons((tmpVd, tt), cellGet(bindingsRev)));
+                                    cellSet(fieldTerms, Cons((fnm, tmpVar), cellGet(fieldTerms)))
+                                };
+                                cellSet(curSrc, r)
+                            },
+                            Nil -> (),
+                        }
+                    };
+                    let evaledFields = cellGet(fieldTerms);
+                    let termsRev = cellNew(Nil);
+                    let ftysRev = cellNew(Nil);
+                    let curDecl = cellNew(declNames);
+                    while (match cellGet(curDecl) { Nil -> false, _ -> true }) {
+                        match cellGet(curDecl) {
+                            Cons(dn, r) -> {
+                                match lookupNamedTerm(evaledFields, dn) {
+                                    Some(ft) -> {
+                                        cellSet(ftysRev, Cons(schemeBody(ft.tscm), cellGet(ftysRev)));
+                                        cellSet(termsRev, Cons(ft, cellGet(termsRev)))
+                                    },
+                                    None -> (),
+                                };
+                                cellSet(curDecl, r)
+                            },
+                            Nil -> (),
+                        }
+                    };
+                    let acc = cellNew(MkTerm {
+                        tspan: form.pos,
+                        tscm: tform,
+                        tnode: TmMakeData(adtName, vinfo.tag, listRev(cellGet(termsRev)), listRev(cellGet(ftysRev)), targs),
+                    });
+                    let curBind = cellNew(cellGet(bindingsRev));
+                    while (match cellGet(curBind) { Nil -> false, _ -> true }) {
+                        match cellGet(curBind) {
+                            Cons((bvd, bval), r) -> {
+                                cellSet(acc, MkTerm { tspan: form.pos, tscm: tform, tnode: TmLet(bvd, bval, cellGet(acc)) });
+                                cellSet(curBind, r)
+                            },
+                            Nil -> (),
+                        }
+                    };
+                    cellGet(acc)
                 }
             },
         },
