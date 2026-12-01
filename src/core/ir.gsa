@@ -1,0 +1,497 @@
+// Core IR Data Types, Substitution Helpers, and Contract Term Builders (`core.ir`)
+
+use std.option.{Option, Some, None}
+use std.result.{Result, Ok, Err}
+use std.list.{listRev, listAppend, listLen}
+use std.vec.{Vec}
+use std.map.{StrMap, strMapGet, strMapInsert, strMapContains}
+use std.str.{intToStr, strStartsWith}
+use ast.{
+    Type, TyVoid, TyVar, TyCon, TyArr, TyTuple, TyComp,
+    Scheme, ScmMono, ScmPoly, ScmPolyConstrained, ScmSlot,
+    ConstraintSpec, MkConstraint, schemeBody, listContainsStr, addUniqueStr,
+    Lit, LitInt, LitStr, LitUnit,
+    BinOp, OpGe,
+    UnOp,
+    VarDecl, MkVarDecl,
+    Pattern, PatVar, PatTuple, PatCtor, PatStruct,
+    Span
+}
+use infer.{
+    VariantInfo, AdtInfo, ConceptInfo, InstanceInfo,
+    mangleType, applyExplicitSubst
+}
+use diag.{diagGetFile, diagSpanLineCol}
+
+pub data ClosureSpec {
+    MkClosureSpec { clsEntry: String, clsFvs: List String },
+}
+
+pub data TaggedTerm {
+    MkTerm { tspan: Span, tscm: Scheme, tnode: Term },
+}
+
+pub data CoreArm {
+    MkCoreArm { caPat: Pattern, caGuard: Option TaggedTerm, caBody: TaggedTerm },
+}
+
+pub data Term {
+    TmLit(Lit),
+    TmVar(String),
+    TmGlobalVar(String),
+    TmTuple(List TaggedTerm),
+    TmBlock(List TaggedTerm),
+    TmMakeCls(VarDecl, ClosureSpec, TaggedTerm),
+    TmApplyCls(TaggedTerm, List TaggedTerm),
+    TmApplyDir(VarDecl, List TaggedTerm),
+    TmBin(BinOp, TaggedTerm, TaggedTerm),
+    TmUn(UnOp, TaggedTerm),
+    TmLet(VarDecl, TaggedTerm, TaggedTerm),
+    TmIf(TaggedTerm, TaggedTerm, TaggedTerm),
+    TmWhile(TaggedTerm, TaggedTerm),
+    TmMatch(TaggedTerm, List CoreArm),
+    TmMakeData(String, Int, List TaggedTerm, List Type, List Type),
+    TmGetTag(TaggedTerm),
+}
+
+pub data FunDef {
+    MkFunDef {
+        fnName: String,
+        fnSpan: Span,
+        fnScm: Scheme,
+        fnParams: List VarDecl,
+        fnFvs: List VarDecl,
+        fnBody: TaggedTerm,
+    },
+}
+
+pub data GlobalValDef {
+    MkGlobalValDef { gvName: String, gvSpan: Span, gvTy: Type, gvInit: TaggedTerm },
+}
+
+pub data ExternDef {
+    MkExternDef { extName: String, extLink: String, extTy: Type, extNoAlloc: Bool, extIsFnPtr: Bool },
+}
+
+pub data AllocStrategy { ScopeStack(Int), ScopeScratch, ScopeFree }
+
+pub data ScopedAllocKind { ScalarArray, PointerArray, RawBytes, CopiedString }
+
+pub data ScopedAllocPlan { sapKind: ScopedAllocKind, sapStrategy: AllocStrategy }
+
+pub data ContainerCell {
+    ccName: String,
+    ccPayloadTy: Type,
+    ccOwnedBuffer: Bool,
+}
+
+pub data ContainerGroup {
+    cgOwner: String,
+    cgCells: List ContainerCell,
+}
+
+pub data ContainerPlan {
+    cpGroups: List ContainerGroup,
+    cpBorrowParam: Option Int,
+    cpStackCells: StrMap Bool,
+    cpBufferField: Option Int,
+    cpOwnedCells: StrMap Bool,
+    cpOwnedValues: StrMap Bool,
+    cpStackNames: List String,
+    cpOwnedNames: List String,
+    cpMoveNames: List String,
+}
+
+pub data RegionVariantLayout {
+    rvlTag: Int,
+    rvlWords: Int,
+    rvlOutbound: Int64,
+}
+
+pub data ScopeRegion {
+    srFamily: Type,
+    srBindings: List String,
+    srScanned: Bool,
+    srLayouts: List RegionVariantLayout,
+}
+
+pub def regionScopeNamed(scopes: List (String, ScopeRegion), name: String): Option ScopeRegion =
+    match scopes {
+        Nil -> None,
+        Cons((binding, scope), rest) -> if (binding == name) Some(scope)
+            else regionScopeNamed(rest, name),
+    }
+
+pub data EscapeInfo {
+    MkEscapeInfo {
+        escRecAdts: StrMap Bool,
+        escFnStackVars: StrMap (StrMap Bool),
+        escFnHasStack: StrMap Bool,
+        escFnScopedAllocs: StrMap (StrMap ScopedAllocPlan),
+        escContainerPlans: StrMap ContainerPlan,
+        escRegionScopes: StrMap (List (String, ScopeRegion)),
+        escRegionCallees: StrMap ScopeRegion,
+    },
+}
+
+pub def copyEscapeFnMetadata(escape: EscapeInfo, srcFn: String, dstFn: String): Void = {
+    match strMapGet(escape.escFnStackVars, srcFn) {
+        Some(vars) -> strMapInsert(escape.escFnStackVars, dstFn, vars),
+        None -> (),
+    };
+    if (strMapContains(escape.escFnHasStack, srcFn)) strMapInsert(escape.escFnHasStack, dstFn, true) else ();
+    match strMapGet(escape.escFnScopedAllocs, srcFn) {
+        Some(plans) -> strMapInsert(escape.escFnScopedAllocs, dstFn, plans),
+        None -> (),
+    }
+}
+
+pub data CoreProgram {
+    MkCoreProgram {
+        coreFns: StrMap FunDef,
+        coreFnNames: List String,
+        coreGlobals: List GlobalValDef,
+        coreExterns: StrMap ExternDef,
+        coreExternNames: List String,
+        coreCExports: List (String, String),
+        coreCtors: List (String, Int),
+        coreAdtReg: StrMap AdtInfo,
+        coreAdtNames: List String,
+        coreEscape: EscapeInfo,
+        coreVerifiedFns: StrMap Bool,
+        coreOrigFnNames: StrMap String,
+        coreUnseededPolyFns: List (String, Span, Bool),
+    },
+}
+
+pub data Instantiation {
+    MkInst { instFn: String, instArgs: List Type, instMangled: String },
+}
+
+pub def mkInst(fnName: String, targs: List Type): Instantiation = {
+    let mangled = match targs {
+        Nil -> fnName,
+        _ -> fnName + "_" + joinMangledArgs(targs),
+    };
+    MkInst { instFn: fnName, instArgs: targs, instMangled: mangled }
+}
+
+def joinMangledArgs(ts: List Type): String = match ts {
+    Nil -> "",
+    Cons(h, Nil) -> mangleType(h),
+    Cons(h, t) -> mangleType(h) + "_" + joinMangledArgs(t),
+}
+
+// ============================================================================
+// Type Helpers for K-Conversion & Monomorphization
+// ============================================================================
+
+pub def isTypeConcrete(ty: Type): Bool = match ty {
+    TyVar(_) -> false,
+    TyVoid -> true,
+    TyCon(_) -> true,
+    TyArr(_, ps, r) -> isTypeListConcrete(ps) && isTypeConcrete(r),
+    TyTuple(es) -> isTypeListConcrete(es),
+    TyComp(b, a) -> isTypeConcrete(b) && isTypeConcrete(a),
+}
+
+pub def isTypeListConcrete(ts: List Type): Bool = match ts {
+    Nil -> true,
+    Cons(h, t) -> isTypeConcrete(h) && isTypeListConcrete(t),
+}
+
+pub def isBuiltinOpPrimitive(ty: Type): Bool = match ty {
+    TyCon(n) -> n == "Int" || n == "Int64" || n == "Float" || n == "Float32" || n == "Bool" || n == "Char" || n == "String",
+    _ -> false,
+}
+
+pub def defaultPhantomType(ty: Type): Type = match ty {
+    TyVar(_) -> TyVoid,
+    TyVoid -> TyVoid,
+    TyCon(_) -> ty,
+    TyArr(_, ps, r) -> TyArr(TyVoid, defaultPhantomTypeList(ps), defaultPhantomType(r)),
+    TyTuple(es) -> TyTuple(defaultPhantomTypeList(es)),
+    TyComp(b, a) -> TyComp(defaultPhantomType(b), defaultPhantomType(a)),
+}
+
+def defaultPhantomTypeList(ts: List Type): List Type = match ts {
+    Nil -> Nil,
+    Cons(h, t) -> Cons(defaultPhantomType(h), defaultPhantomTypeList(t)),
+}
+
+pub def extractTypeArgs(ty: Type): List Type = {
+    let acc = cellNew(Nil);
+    let curr = cellNew(ty);
+    let looping = cellNew(true);
+    while (cellGet(looping)) {
+        match cellGet(curr) {
+            TyComp(b, a) -> {
+                cellSet(acc, Cons(a, cellGet(acc)));
+                cellSet(curr, b)
+            },
+            _ -> cellSet(looping, false),
+        }
+    };
+    cellGet(acc)
+}
+
+pub def unifyTypesInto(pat: Type, concrete: Type, sub: StrMap Type): Void = match (pat, concrete) {
+    (TyVar(nm), _) ->
+        if (strMapContains(sub, nm)) ()
+        else strMapInsert(sub, nm, concrete),
+    (TyArr(_, ps1, r1), TyArr(_, ps2, r2)) ->
+        if (listLen(ps1) == listLen(ps2)) {
+            unifyListsInto(ps1, ps2, sub);
+            unifyTypesInto(r1, r2, sub)
+        } else (),
+    (TyTuple(es1), TyTuple(es2)) ->
+        if (listLen(es1) == listLen(es2)) unifyListsInto(es1, es2, sub) else (),
+    (TyComp(b1, a1), TyComp(b2, a2)) -> {
+        unifyTypesInto(b1, b2, sub);
+        unifyTypesInto(a1, a2, sub)
+    },
+    _ -> (),
+}
+
+def unifyListsInto(xs: List Type, ys: List Type, sub: StrMap Type): Void = match (xs, ys) {
+    (Cons(x, xr), Cons(y, yr)) -> {
+        unifyTypesInto(x, y, sub);
+        unifyListsInto(xr, yr, sub)
+    },
+    _ -> (),
+}
+
+pub def applySchemeSubst(scm: Scheme, sub: StrMap Type): Scheme = match scm {
+    ScmMono(t) -> ScmMono(applyExplicitSubst(t, sub)),
+    ScmPoly(vs, t) -> ScmPoly(vs, applyExplicitSubstExcept(t, vs, sub)),
+    ScmPolyConstrained(vs, cs, t) -> ScmPolyConstrained(vs, cs, applyExplicitSubstExcept(t, vs, sub)),
+    ScmSlot -> ScmSlot,
+}
+
+def applyExplicitSubstExcept(ty: Type, bound: List String, sub: StrMap Type): Type = match ty {
+    TyVoid -> TyVoid,
+    TyCon(_) -> ty,
+    TyVar(v) ->
+        if (listContainsStr(bound, v)) ty
+        else match strMapGet(sub, v) {
+            Some(target) -> target,
+            None -> ty,
+        },
+    TyArr(m, ps, r) -> TyArr(applyExplicitSubstExcept(m, bound, sub), applyExplicitSubstListExcept(ps, bound, sub), applyExplicitSubstExcept(r, bound, sub)),
+    TyTuple(es) -> TyTuple(applyExplicitSubstListExcept(es, bound, sub)),
+    TyComp(b, a) -> TyComp(applyExplicitSubstExcept(b, bound, sub), applyExplicitSubstExcept(a, bound, sub)),
+}
+
+def applyExplicitSubstListExcept(ts: List Type, bound: List String, sub: StrMap Type): List Type = match ts {
+    Nil -> Nil,
+    Cons(h, t) -> Cons(applyExplicitSubstExcept(h, bound, sub), applyExplicitSubstListExcept(t, bound, sub)),
+}
+
+// ============================================================================
+// Sanitize Phantom Type Variables in Concrete Terms
+// ============================================================================
+
+pub def sanitizePhantomTerm(tm: TaggedTerm): TaggedTerm = {
+    let nscm = ScmMono(defaultPhantomType(schemeBody(tm.tscm)));
+    let nnode = match tm.tnode {
+        TmLit(_) -> tm.tnode,
+        TmVar(_) -> tm.tnode,
+        TmGlobalVar(_) -> tm.tnode,
+        TmTuple(es) -> TmTuple(sanitizePhantomList(es)),
+        TmBlock(es) -> TmBlock(sanitizePhantomList(es)),
+        TmMakeCls(vd, cls, body) ->
+            TmMakeCls(
+                MkVarDecl { vname: vd.vname, vscm: ScmMono(defaultPhantomType(schemeBody(vd.vscm))) },
+                cls,
+                sanitizePhantomTerm(body)
+            ),
+        TmApplyCls(c, args) -> TmApplyCls(sanitizePhantomTerm(c), sanitizePhantomList(args)),
+        TmApplyDir(vd, args) ->
+            TmApplyDir(
+                MkVarDecl { vname: vd.vname, vscm: ScmMono(defaultPhantomType(schemeBody(vd.vscm))) },
+                sanitizePhantomList(args)
+            ),
+        TmBin(op, l, r) -> TmBin(op, sanitizePhantomTerm(l), sanitizePhantomTerm(r)),
+        TmUn(op, e) -> TmUn(op, sanitizePhantomTerm(e)),
+        TmGetTag(e) -> TmGetTag(sanitizePhantomTerm(e)),
+        TmLet(vd, val, body) ->
+            TmLet(
+                MkVarDecl { vname: vd.vname, vscm: ScmMono(defaultPhantomType(schemeBody(vd.vscm))) },
+                sanitizePhantomTerm(val),
+                sanitizePhantomTerm(body)
+            ),
+        TmIf(c, t, e) -> TmIf(sanitizePhantomTerm(c), sanitizePhantomTerm(t), sanitizePhantomTerm(e)),
+        TmWhile(c, b) -> TmWhile(sanitizePhantomTerm(c), sanitizePhantomTerm(b)),
+        TmMatch(s, arms) -> {
+            let rev = cellNew(Nil);
+            let cur = cellNew(arms);
+            while (match cellGet(cur) { Nil -> false, _ -> true }) {
+                match cellGet(cur) {
+                    Cons(a, r) -> {
+                        let ng = match a.caGuard { Some(g) -> Some(sanitizePhantomTerm(g)), None -> None };
+                        cellSet(rev, Cons(MkCoreArm { caPat: a.caPat, caGuard: ng, caBody: sanitizePhantomTerm(a.caBody) }, cellGet(rev)));
+                        cellSet(cur, r)
+                    },
+                    Nil -> (),
+                }
+            };
+            TmMatch(sanitizePhantomTerm(s), listRev(cellGet(rev)))
+        },
+        TmMakeData(tn, tg, fs, ftys, targs) ->
+            TmMakeData(
+                tn,
+                tg,
+                sanitizePhantomList(fs),
+                defaultPhantomTypeList(ftys),
+                defaultPhantomTypeList(targs)
+            ),
+    };
+    MkTerm { tspan: tm.tspan, tscm: nscm, tnode: nnode }
+}
+
+def sanitizePhantomList(es: List TaggedTerm): List TaggedTerm = match es {
+    Nil -> Nil,
+    Cons(h, t) -> Cons(sanitizePhantomTerm(h), sanitizePhantomList(t)),
+}
+
+// ============================================================================
+// K-Conversion Context & Helpers
+// ============================================================================
+
+pub data ContractMode {
+    ContractKeep,
+    ContractErase,
+    ContractCheck,
+}
+
+pub def parseContractMode(mode: String): ContractMode =
+    if (mode == "keep") ContractKeep
+    else if (mode == "check") ContractCheck
+    else ContractErase
+
+pub data KCtx {
+    MkKCtx {
+        kCount: Cell Int,
+        kCurrentFn: Cell String,
+        kLocalEnv: Cell (List (String, Scheme)),
+        kLocalDirect: Cell (List (String, String)),
+        kPolyLifted: Cell (List (String, (String, List VarDecl, Scheme))),
+        kGlobalFns: StrMap FunDef,
+        kAllFnNames: Vec String,
+        kGlobalValsRev: Cell (List GlobalValDef),
+        kGlobalValSet: StrMap Bool,
+        kExterns: StrMap ExternDef,
+        kExternNamesRev: Cell (List String),
+        kTopDirect: StrMap String,
+        kLiftedClosures: StrMap (List String),
+        kAdtReg: StrMap AdtInfo,
+        kAdtNames: Vec String,
+        kCtorMap: StrMap (String, VariantInfo),
+        kConceptReg: StrMap ConceptInfo,
+        kInstanceReg: List InstanceInfo,
+        kConceptMethods: StrMap (String, Int),
+        kContractMode: ContractMode,
+        kVerifiedFns: StrMap Bool,
+        kOrigFnNames: StrMap String,
+        kInstantiatedPoly: StrMap Bool,
+        kUnseededPolyRev: Cell (List (String, Span, Bool)),
+        kErr: Cell (Option String),
+    },
+}
+
+
+pub def isShadowedBuiltin(nm: String, fns: StrMap FunDef, externs: StrMap ExternDef): Bool =
+    !strStartsWith(nm, "__gs_") && !strStartsWith(nm, "$gs$") && (strMapContains(externs, nm) || strMapContains(fns, nm))
+
+
+
+// ============================================================================
+// Contract Lowering (`erase` | `check` | `keep`)
+// ============================================================================
+
+pub def mkUnitTerm(sp: Span): TaggedTerm =
+    MkTerm { tspan: sp, tscm: ScmMono(TyVoid), tnode: TmLit(LitUnit) }
+
+def formatContractLoc(sp: Span): String =
+    match diagGetFile(sp.fileId) {
+        Some(sf) -> {
+            let (ln, col) = diagSpanLineCol(sp);
+            sf.sfPath + ":" + intToStr(ln) + ":" + intToStr(col)
+        },
+        None -> "<unknown>",
+    }
+
+def mkContractFailCall(sp: Span, kind: String): TaggedTerm = {
+    let msg = kind + " violated at " + formatContractLoc(sp);
+    let failDecl = MkVarDecl {
+        vname: "$gs$contract_fail",
+        vscm: ScmMono(TyArr(TyVoid, [TyCon("String")], TyVoid)),
+    };
+    let msgTerm = MkTerm { tspan: sp, tscm: ScmMono(TyCon("String")), tnode: TmLit(LitStr(msg)) };
+    MkTerm { tspan: sp, tscm: ScmMono(TyVoid), tnode: TmApplyDir(failDecl, [msgTerm]) }
+}
+
+pub def mkContractCheckTerm(sp: Span, kind: String, cond: TaggedTerm): TaggedTerm =
+    MkTerm {
+        tspan: sp,
+        tscm: ScmMono(TyVoid),
+        tnode: TmIf(cond, mkUnitTerm(sp), mkContractFailCall(sp, kind)),
+    }
+
+pub def mkDecreasesCheckTerm(sp: Span, expr: TaggedTerm): TaggedTerm = {
+    let zero = MkTerm { tspan: sp, tscm: ScmMono(TyCon("Int")), tnode: TmLit(LitInt(0)) };
+    let cond = MkTerm { tspan: sp, tscm: ScmMono(TyCon("Bool")), tnode: TmBin(OpGe, expr, zero) };
+    mkContractCheckTerm(sp, "decreases", cond)
+}
+
+
+
+def coCollectDirectCallees(tm: TaggedTerm, out: Cell (List String)): Void = match tm.tnode {
+    TmApplyDir(vd, args) -> {
+        cellSet(out, addUniqueStr(cellGet(out), vd.vname));
+        coCollectDirectCalleesList(args, out)
+    },
+    TmMakeCls(_, cls, body) -> {
+        cellSet(out, addUniqueStr(cellGet(out), cls.clsEntry));
+        coCollectDirectCallees(body, out)
+    },
+    TmApplyCls(c, args) -> {
+        coCollectDirectCallees(c, out);
+        coCollectDirectCalleesList(args, out)
+    },
+    TmTuple(es) -> coCollectDirectCalleesList(es, out),
+    TmBlock(es) -> coCollectDirectCalleesList(es, out),
+    TmBin(_, l, r) -> { coCollectDirectCallees(l, out); coCollectDirectCallees(r, out) },
+    TmUn(_, e1) -> coCollectDirectCallees(e1, out),
+    TmLet(_, e1, e2) -> { coCollectDirectCallees(e1, out); coCollectDirectCallees(e2, out) },
+    TmIf(c, t, e) -> { coCollectDirectCallees(c, out); coCollectDirectCallees(t, out); coCollectDirectCallees(e, out) },
+    TmWhile(c, b) -> { coCollectDirectCallees(c, out); coCollectDirectCallees(b, out) },
+    TmMatch(s, arms) -> {
+        coCollectDirectCallees(s, out);
+        let cur = cellNew(arms);
+        while (match cellGet(cur) { Nil -> false, _ -> true }) {
+            match cellGet(cur) {
+                Cons(a, r) -> {
+                    match a.caGuard { Some(g) -> coCollectDirectCallees(g, out), None -> () };
+                    coCollectDirectCallees(a.caBody, out);
+                    cellSet(cur, r)
+                },
+                Nil -> (),
+            }
+        }
+    },
+    TmMakeData(_, _, es, _, _) -> coCollectDirectCalleesList(es, out),
+    TmGetTag(e1) -> coCollectDirectCallees(e1, out),
+    _ -> (),
+}
+
+def coCollectDirectCalleesList(es: List TaggedTerm, out: Cell (List String)): Void = match es {
+    Nil -> (),
+    Cons(h, t) -> { coCollectDirectCallees(h, out); coCollectDirectCalleesList(t, out) },
+}
+
+pub def coComputeDirectCallees(tm: TaggedTerm): List String = {
+    let out: Cell (List String) = cellNew(Nil);
+    coCollectDirectCallees(tm, out);
+    cellGet(out)
+}
