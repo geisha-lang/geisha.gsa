@@ -1,0 +1,3461 @@
+// Static LP64 ABI Layout Calculator, LLVM IR Builder Primitives & Runtime Declarations (`codegen_ir`)
+use std.option.{Option, Some, None}
+use std.list.{listRev, listLen}
+use std.vec.{Vec, vecNew, vecPush, vecLen, vecGetOr, vecToList}
+use std.map.{StrMap, strMapNew, strMapGet, strMapInsert, strMapContains}
+use std.buf.{StringBuf, bufNew, bufLen, bufPushStr, bufPushByte, bufPushBuf, bufToString}
+use std.str.{intToStr, i64ToStr, floatToHex16, strJoin, strIndexOfByte, strStartsWith}
+use scope_region.{optimizeScopeRegions, regionWordCount, regionMaskFits, regionNodeHeader}
+use diag.{diagGetFile, diagSpanLineCol, hexDigitUpperByte}
+use ast.{
+    Span, emptySpan, typeToString,
+    Type, TyVoid, TyVar, TyCon, TyArr, TyTuple, TyComp,
+    Scheme, ScmMono, schemeBody, sortUniqueStrings, typesEqual,
+    Lit, LitInt, LitFloat, LitChar, LitStr, LitBool, LitUnit,
+    BinOp, OpAdd, OpSub, OpMul, OpDiv, OpRem, OpAnd, OpOr,
+    OpBitAnd, OpBitOr, OpBitXor, OpShl, OpShr, OpUshr,
+    OpEq, OpNe, OpLt, OpLe, OpGt, OpGe,
+    UnOp, UnNot, UnNeg, UnBitNot,
+    VarDecl,
+    Pattern, PatVar, PatWild, PatLit, PatTuple, PatCtor, PatStruct
+}
+use infer.{
+    VariantInfo, AdtInfo, findVariantByName, applyExplicitSubst, buildPairMap, unwrapTransparentNewtype
+}
+use core.{
+    ClosureSpec, TaggedTerm, MkTerm, CoreArm, Term,
+    TmLit, TmVar, TmGlobalVar, TmTuple, TmBlock, TmMakeCls, TmApplyCls, TmApplyDir,
+    TmBin, TmUn, TmLet, TmIf, TmWhile, TmMatch, TmMakeData, TmGetTag,
+    FunDef, GlobalValDef, ExternDef, EscapeInfo, CoreProgram,
+    extractTypeArgs, isStackAlloc, fnHasStackAlloc, isRecursiveAdt,
+    ScopeStack, ScopeScratch, ScopeFree, ScopedAllocPlan, scopeSlotLimit, scalarStorageBytes, ContainerGroup, ContainerCell, ContainerPlan, ScopeRegion, RegionVariantLayout, regionScopeNamed
+}
+
+pub def alignUp8(n: Int): Int
+    requires 0 <= n && n <= 2147483640
+    ensures r -> r >= n && (r & 7) == 0 && r - n < 8
+= (n + 7) & ~7
+
+pub def alignUp16(n: Int): Int
+    requires 0 <= n && n <= 2147483632
+    ensures r -> r >= n && (r & 15) == 0 && r - n < 16
+= (n + 15) & ~15
+
+pub def bitmapWordIdx(byteOff: Int): Int
+    requires 0 <= byteOff && byteOff < 320 && (byteOff & 7) == 0
+    ensures r -> 0 <= r && r < 40 && r * 8 == byteOff
+= byteOff >> 3
+
+pub def bitmapBitMask(wordIdx: Int): Int64
+    requires 0 <= wordIdx && wordIdx < 40
+    ensures r -> r != intToI64(0) && (r & (r - intToI64(1))) == intToI64(0)
+= intToI64(1) << wordIdx
+
+// ============================================================================
+// LLVM Identifier Formatting & String Escaping
+// ============================================================================
+
+def isSimpleLlvmIdentByte(b: Int, isFirst: Bool): Bool =
+    if (b >= 65 && b <= 90) true
+    else if (b >= 97 && b <= 122) true
+    else if (b == 95 || b == 46) true
+    else if (!isFirst && b >= 48 && b <= 57) true
+    else false
+
+pub def llvmSym(name: String): String = {
+    let n = strLen(name);
+    if (n == 0) "@\"\""
+    else {
+        let simple = cellNew(true);
+        let i = cellNew(0);
+        while (cellGet(i) < n && cellGet(simple)) {
+            let idx = cellGet(i);
+            if (!isSimpleLlvmIdentByte(strByteAt(name, idx), idx == 0)) {
+                cellSet(simple, false)
+            } else ();
+            cellSet(i, idx + 1)
+        };
+        if (cellGet(simple)) "@" + name
+        else {
+            let b = bufNew();
+            bufPushByte(b, 64);
+            bufPushByte(b, 34);
+            let k = cellNew(0);
+            while (cellGet(k) < n) {
+                let c = strByteAt(name, cellGet(k));
+                if (c == 34 || c == 92) {
+                    bufPushByte(b, 92);
+                    pushHexByteUpper(b, c)
+                } else {
+                    bufPushByte(b, c)
+                };
+                cellSet(k, cellGet(k) + 1)
+            };
+            bufPushByte(b, 34);
+            bufToString(b)
+        }
+    }
+}
+
+def hexDigitUpper(nib: Int): Int =
+    hexDigitUpperByte(nib & 15)
+
+def pushHexByteUpper(b: StringBuf, byteVal: Int): Void = {
+    let v = byteVal & 255;
+    bufPushByte(b, hexDigitUpper((v >>> 4) & 15));
+    bufPushByte(b, hexDigitUpper(v & 15))
+}
+
+def encodeLlvmCString(s: String): String = {
+    let b = bufNew();
+    bufPushStr(b, "c\"");
+    let n = strLen(s);
+    let i = cellNew(0);
+    while (cellGet(i) < n) {
+        let c = strByteAt(s, cellGet(i));
+        if (c >= 32 && c <= 126 && c != 34 && c != 92) {
+            bufPushByte(b, c)
+        } else {
+            bufPushByte(b, 92);
+            pushHexByteUpper(b, c)
+        };
+        cellSet(i, cellGet(i) + 1)
+    };
+    bufPushStr(b, "\\00\"");
+    bufToString(b)
+}
+
+// ============================================================================
+// Geisha `Type` -> LLVM 20 Opaque-Pointer Type & Static LP64 ABI Calculator
+// ============================================================================
+
+pub def isVoidGeishaType(ty: Type): Bool = match ty {
+    TyVoid -> true,
+    TyCon(n) -> n == "Void",
+    _ -> false,
+}
+
+pub data SimdInfo {
+    SimdInfo {
+        siLanes: Int,
+        siElemBytes: Int,
+        siTotalBytes: Int,
+        siElemLlvm: String,
+        siIntElemLlvm: String,
+        siVecLlvm: String,
+        siIntVecLlvm: String,
+        siLlvmSuf: String,
+        siIntLlvmSuf: String,
+        siUnsigned: Bool,
+        siFloat: Bool,
+        siSpec: String,
+    },
+}
+
+def stripSimdModPrefix(s: String): String = {
+    let n = strLen(s);
+    let lastDot = cellNew(-1);
+    let i = cellNew(0);
+    while (cellGet(i) < n) {
+        if (strByteAt(s, cellGet(i)) == 46) cellSet(lastDot, cellGet(i)) else ();
+        cellSet(i, cellGet(i) + 1)
+    };
+    let d = cellGet(lastDot);
+    if (d >= 0) strSlice(s, d + 1, n) else s
+}
+
+pub def parseSimdType(ty: Type): Option SimdInfo = match ty {
+    TyComp(TyComp(TyCon("Simd"), TyCon(rawLane)), TyCon(rawElem)) -> {
+        let ln = stripSimdModPrefix(rawLane);
+        let en = stripSimdModPrefix(rawElem);
+        let lanes =
+            if (ln == "L2") 2
+            else if (ln == "L4") 4
+            else if (ln == "L8") 8
+            else if (ln == "L16") 16
+            else if (ln == "L32") 32
+            else 0;
+        let (ebytes, ellvm, iellvm, esuf, iesuf, isUns, isFlt, spTag) =
+            if (en == "I8") (1, "i8", "i8", "i8", "i8", false, false, "i8")
+            else if (en == "U8") (1, "i8", "i8", "i8", "i8", true, false, "u8")
+            else if (en == "I16") (2, "i16", "i16", "i16", "i16", false, false, "i16")
+            else if (en == "U16") (2, "i16", "i16", "i16", "i16", true, false, "u16")
+            else if (en == "Int" || en == "I32") (4, "i32", "i32", "i32", "i32", false, false, "i32")
+            else if (en == "U32") (4, "i32", "i32", "i32", "i32", true, false, "u32")
+            else if (en == "Int64" || en == "I64") (8, "i64", "i64", "i64", "i64", false, false, "i64")
+            else if (en == "U64") (8, "i64", "i64", "i64", "i64", true, false, "u64")
+            else if (en == "Float32" || en == "F32") (4, "float", "i32", "f32", "i32", false, true, "f32")
+            else if (en == "Float" || en == "F64") (8, "double", "i64", "f64", "i64", false, true, "f64")
+            else (0, "", "", "", "", false, false, "");
+        let total = lanes * ebytes;
+        if (lanes > 0 && ebytes > 0 && (total == 16 || total == 32)) {
+            let ls = intToStr(lanes);
+            Some(SimdInfo {
+                siLanes: lanes,
+                siElemBytes: ebytes,
+                siTotalBytes: total,
+                siElemLlvm: ellvm,
+                siIntElemLlvm: iellvm,
+                siVecLlvm: "<" + ls + " x " + ellvm + ">",
+                siIntVecLlvm: "<" + ls + " x " + iellvm + ">",
+                siLlvmSuf: "v" + ls + esuf,
+                siIntLlvmSuf: "v" + ls + iesuf,
+                siUnsigned: isUns,
+                siFloat: isFlt,
+                siSpec: spTag + "x" + ls,
+            })
+        } else None
+    },
+    _ -> None,
+}
+
+def getCompBaseName(ty: Type): String = match ty {
+    TyComp(b, _) -> getCompBaseName(b),
+    TyCon(n) -> n,
+    _ -> "",
+}
+
+def isAdtGeishaType(ty: Type): Bool = match ty {
+    TyCon(n) ->
+        !(n == "Int" || n == "Int64" || n == "Float" || n == "Float32" || n == "Char"
+          || n == "String" || n == "Void" || n == "Bool" || n == "Ptr" || n == "AtomicInt"),
+    TyComp(_, _) -> {
+        let base = getCompBaseName(ty);
+        !(base == "Int" || base == "Int64" || base == "Float" || base == "Float32" || base == "Char"
+          || base == "String" || base == "Void" || base == "Bool" || base == "Ptr"
+          || base == "Cell" || base == "MutArray" || base == "ImmArray" || base == "MVar"
+          || base == "Chan" || base == "Task" || base == "Actor" || base == "Simd"
+          || base == "GCHandle" || base == "CFnPtr")
+    },
+    _ -> false,
+}
+
+pub data UnboxedVariantSlice {
+    MkUnboxedVariantSlice {
+        uvTag: Int,
+        uvStartIdx: Int,
+        uvFieldTys: List Type,
+    },
+}
+
+pub data UnboxedAdtSpec {
+    MkUnboxedAdtSpec {
+        uaHasTag: Bool,
+        uaFlatFields: List Type,
+        uaVariants: List UnboxedVariantSlice,
+    },
+}
+
+pub def gActiveAdtReg: Cell (StrMap AdtInfo) = cellNew(strMapNew())
+pub def gActiveEscape: Cell (Option EscapeInfo) = cellNew(None)
+pub def gActivePtrSize: Cell Int = cellNew(8)
+pub def gUnboxMemo: Cell (StrMap (Option UnboxedAdtSpec)) = cellNew(strMapNew())
+
+def typeHasTyVar(ty: Type): Bool = match ty {
+    TyVar(_) -> true,
+    TyTuple(es) -> typeListHasTyVar(es),
+    TyComp(b, a) -> typeHasTyVar(b) || typeHasTyVar(a),
+    TyArr(e, ps, r) -> typeHasTyVar(e) || typeListHasTyVar(ps) || typeHasTyVar(r),
+    _ -> false,
+}
+
+def typeListHasTyVar(ts: List Type): Bool = match ts {
+    Nil -> false,
+    Cons(h, t) -> typeHasTyVar(h) || typeListHasTyVar(t),
+}
+
+def unboxTypeKey(ty: Type): String = match ty {
+    TyVoid -> "V",
+    TyVar(v) -> "?" + v,
+    TyCon(n) -> n,
+    TyComp(b, a) -> "(" + unboxTypeKey(b) + " " + unboxTypeKey(a) + ")",
+    TyTuple(es) -> "{" + unboxTypeListKey(es) + "}",
+    TyArr(_, _, _) -> "Fn",
+}
+
+def unboxTypeListKey(ts: List Type): String = match ts {
+    Nil -> "",
+    Cons(h, Nil) -> unboxTypeKey(h),
+    Cons(h, t) -> unboxTypeKey(h) + "," + unboxTypeListKey(t),
+}
+
+def listContainsStr(xs: List String, target: String): Bool = match xs {
+    Nil -> false,
+    Cons(h, t) -> if (h == target) true else listContainsStr(t, target),
+}
+
+pub def findUnboxedVariant(vs: List UnboxedVariantSlice, tag: Int): Option UnboxedVariantSlice = match vs {
+    Nil -> None,
+    Cons(v, r) -> if (v.uvTag == tag) Some(v) else findUnboxedVariant(r, tag),
+}
+
+def buildMultiVariantUnboxSpec(ainfo: AdtInfo, typeArgs: List Type): Option (UnboxedAdtSpec, Int) = {
+    let nVars = listLen(ainfo.variants);
+    if (ainfo.isCStruct || nVars < 2 || nVars > 4) None
+    else {
+        let sub = buildPairMap(ainfo.typeParams, typeArgs);
+        let nextIdx = cellNew(1);
+        let flatRev: Cell (List Type) = cellNew([TyCon("Int")]);
+        let slicesRev: Cell (List UnboxedVariantSlice) = cellNew(Nil);
+        let payloadVars = cellNew(0);
+        let hasTyVar = cellNew(false);
+        let cv = cellNew(ainfo.variants);
+        while (!cellGet(hasTyVar) && match cellGet(cv) { Nil -> false, _ -> true }) {
+            match cellGet(cv) {
+                Cons(vi, r) -> {
+                    let instFts = substTypeList(vi.fieldTypes, sub);
+                    if (typeListHasTyVar(instFts)) {
+                        cellSet(hasTyVar, true)
+                    } else {
+                        let startIdx = cellGet(nextIdx);
+                        let cnt = listLen(instFts);
+                        if (cnt > 0) cellSet(payloadVars, cellGet(payloadVars) + 1) else ();
+                        let cf = cellNew(instFts);
+                        while (match cellGet(cf) { Nil -> false, _ -> true }) {
+                            match cellGet(cf) {
+                                Cons(ft, fr) -> {
+                                    cellSet(flatRev, Cons(ft, cellGet(flatRev)));
+                                    cellSet(cf, fr)
+                                },
+                                Nil -> (),
+                            }
+                        };
+                        cellSet(nextIdx, startIdx + cnt);
+                        cellSet(slicesRev, Cons(MkUnboxedVariantSlice {
+                            uvTag: vi.tag,
+                            uvStartIdx: startIdx,
+                            uvFieldTys: instFts,
+                        }, cellGet(slicesRev)))
+                    };
+                    cellSet(cv, r)
+                },
+                Nil -> (),
+            }
+        };
+        let pv = cellGet(payloadVars);
+        if (cellGet(hasTyVar) || pv == 0) None
+        else Some((MkUnboxedAdtSpec {
+            uaHasTag: true,
+            uaFlatFields: listRev(cellGet(flatRev)),
+            uaVariants: listRev(cellGet(slicesRev)),
+        }, pv))
+    }
+}
+
+// Transparent value-type unboxing for small, non-recursive ADTs:
+// - Single-constructor structs (`<= 64B` on LP64, or `@repr(C)`): `{ f0, f1, ... }` (no tag).
+// - Multi-constructor sums (`2..4` variants, `>= 1` payload variant, `<= 48B` for 1-payload sums
+//   such as `Option a` and `<= 32B` for 2+ payload sums such as `Result a e`): disjoint-slot
+//   tagged value `{ i32 tag, ...variantPayloads }` so GC pointer offsets are statically exact
+//   and `Some(ptrNull)` / `Some(None)` never collide with `None`.
+def unboxedAdtSpecRec(ty: Type, visiting: List String): Option UnboxedAdtSpec =
+    if (!isAdtGeishaType(ty)) None
+    else match cellGet(gActiveEscape) {
+        None -> None,
+        Some(esc) -> {
+            let key = unboxTypeKey(ty);
+            let memo = cellGet(gUnboxMemo);
+            match strMapGet(memo, key) {
+                Some(cached) -> cached,
+                None if (listContainsStr(visiting, key)) -> {
+                    // The nominal recursion check handles declared cycles.
+                    // If an instantiated type is revisited, fix it to boxed
+                    // before computing any more enclosing representations.
+                    strMapInsert(memo, key, None);
+                    None
+                },
+                None -> {
+                    let adtReg = cellGet(gActiveAdtReg);
+                    let (adtName, typeArgs) = match ty {
+                        TyCon(n) -> (n, Nil),
+                        TyComp(_, _) -> (getCompBaseName(ty), extractTypeArgs(ty)),
+                        _ -> ("", Nil),
+                    };
+                    let res =
+                        if (strLen(adtName) == 0 || isRecursiveAdt(esc, adtName)) None
+                        else match strMapGet(adtReg, adtName) {
+                            None -> None,
+                            Some(ainfo) -> match ainfo.variants {
+                                Cons(vinfo, Nil) -> match vinfo.fieldTypes {
+                                    Nil -> None,
+                                    _ -> {
+                                        let sub = buildPairMap(ainfo.typeParams, typeArgs);
+                                        let concreteFields = substTypeList(vinfo.fieldTypes, sub);
+                                        if (typeListHasTyVar(concreteFields)) None
+                                        else {
+                                            let nextVis = Cons(key, visiting);
+                                            let (sz64, _) = structSizeAndAlignRec(concreteFields, 8, nextVis);
+                                            if (ainfo.isCStruct || (sz64 > 0 && sz64 <= 64))
+                                                Some(MkUnboxedAdtSpec {
+                                                    uaHasTag: false,
+                                                    uaFlatFields: concreteFields,
+                                                    uaVariants: [MkUnboxedVariantSlice {
+                                                        uvTag: vinfo.tag,
+                                                        uvStartIdx: 0,
+                                                        uvFieldTys: concreteFields,
+                                                    }],
+                                                })
+                                            else None
+                                        }
+                                    },
+                                },
+                                _ -> match buildMultiVariantUnboxSpec(ainfo, typeArgs) {
+                                    None -> None,
+                                    Some((spec, pv)) -> {
+                                        let nextVis = Cons(key, visiting);
+                                        let (sz64, _) = structSizeAndAlignRec(spec.uaFlatFields, 8, nextVis);
+                                        let maxBytes = if (pv == 1) 48 else 32;
+                                        if (sz64 > 0 && sz64 <= maxBytes) Some(spec) else None
+                                    },
+                                },
+                            },
+                        };
+                    // Memoize completed children too. Any caller must
+                    // see the same representation, regardless of traversal.
+                    match strMapGet(memo, key) {
+                        Some(boxed) -> boxed,
+                        None -> { strMapInsert(memo, key, res); res },
+                    }
+                },
+            }
+        },
+    }
+
+pub def unboxedAdtSpec(ty: Type): Option UnboxedAdtSpec = unboxedAdtSpecRec(ty, Nil)
+
+def unboxedAdtFieldsRec(ty: Type, visiting: List String): Option (List Type) =
+    match unboxedAdtSpecRec(ty, visiting) {
+        Some(spec) -> Some(spec.uaFlatFields),
+        None -> None,
+    }
+
+pub def unboxedAdtFields(ty: Type): Option (List Type) = unboxedAdtFieldsRec(ty, Nil)
+
+pub def isNoscanElemType(ty: Type): Bool = match ty {
+    TyVoid -> true,
+    TyCon(n) ->
+        if (n == "Int" || n == "Int64" || n == "Float" || n == "Float32" || n == "Char" || n == "Bool" || n == "Void" || n == "ScopedPtr" || n == "Arena") true
+        else match unboxedAdtFields(ty) {
+            Some(fs) -> isNoscanList(fs),
+            None -> false,
+        },
+    TyComp(_, _) -> {
+        let base = getCompBaseName(ty);
+        if (base == "GCHandle" || base == "CFnPtr") true
+        else match parseSimdType(ty) {
+            Some(_) -> true,
+            None -> match unboxedAdtFields(ty) {
+                Some(fs) -> isNoscanList(fs),
+                None -> false,
+            },
+        }
+    },
+    TyTuple(es) -> isNoscanList(es),
+    _ -> false,
+}
+
+def isNoscanList(ts: List Type): Bool = match ts {
+    Nil -> true,
+    Cons(h, t) -> isNoscanElemType(h) && isNoscanList(t),
+}
+
+pub def isGcPointerType(ty: Type): Bool = match ty {
+    TyArr(_, _, _) -> true,
+    TyCon(n) ->
+        if (n == "String" || n == "AtomicInt" || n == "ForeignPtr") true
+        else if (isAdtGeishaType(ty)) match unboxedAdtFields(ty) { Some(_) -> false, None -> true }
+        else false,
+    TyComp(_, _) -> {
+        let base = getCompBaseName(ty);
+        if (base == "Cell" || base == "MutArray" || base == "ImmArray" || base == "MVar"
+            || base == "Chan" || base == "Task" || base == "Actor") true
+        else if (isAdtGeishaType(ty)) match unboxedAdtFields(ty) { Some(_) -> false, None -> true }
+        else false
+    },
+    _ -> false,
+}
+
+pub def getValLlvmType(ty: Type): String = match ty {
+    TyVoid -> "i8",
+    TyCon(n) ->
+        if (n == "Int") "i32"
+        else if (n == "Int64") "i64"
+        else if (n == "Float") "double"
+        else if (n == "Float32") "float"
+        else if (n == "Char") "i8"
+        else if (n == "Bool") "i1"
+        else if (n == "Void") "i8"
+        else match unboxedAdtFields(ty) {
+            Some(fs) -> formatLlvmStructType(mapValLlvmTypes(fs)),
+            None -> "ptr",
+        },
+    TyArr(_, _, _) -> "ptr",
+    TyComp(_, _) -> {
+        let base = getCompBaseName(ty);
+        if (base == "GCHandle") "i64"
+        else if (base == "CFnPtr") "ptr"
+        else match parseSimdType(ty) {
+            Some(si) -> si.siVecLlvm,
+            None -> match unboxedAdtFields(ty) {
+                Some(fs) -> formatLlvmStructType(mapValLlvmTypes(fs)),
+                None -> "ptr",
+            },
+        }
+    },
+    TyTuple(elems) -> formatLlvmStructType(mapValLlvmTypes(elems)),
+    TyVar(_) -> "i64",
+}
+
+// Inside LLVM struct types (`{ ... }`), SIMD vectors are stored as pointer-aligned word arrays
+// (`[2 x i64]` / `[4 x i64]` on LP64, `[4 x i32]` / `[8 x i32]` on wasm32) so struct field offsets
+// and ABI alignment match Geisha's 8B/4B heap allocator and GC pointer-word bitmap invariants.
+pub def getStructFieldLlvmType(ty: Type): String = match parseSimdType(ty) {
+    Some(si) ->
+        if (cellGet(gActivePtrSize) == 4) {
+            if (si.siTotalBytes == 32) "[8 x i32]" else "[4 x i32]"
+        } else {
+            if (si.siTotalBytes == 32) "[4 x i64]" else "[2 x i64]"
+        },
+    None -> getValLlvmType(ty),
+}
+
+pub def mapValLlvmTypes(ts: List Type): List String = {
+    let rev = cellNew(Nil);
+    let cur = cellNew(ts);
+    while (match cellGet(cur) { Nil -> false, _ -> true }) {
+        match cellGet(cur) {
+            Cons(t, r) -> {
+                cellSet(rev, Cons(getStructFieldLlvmType(t), cellGet(rev)));
+                cellSet(cur, r)
+            },
+            Nil -> (),
+        }
+    };
+    listRev(cellGet(rev))
+}
+
+pub def formatLlvmStructType(fieldLlvmTys: List String): String = match fieldLlvmTys {
+    Nil -> "{}",
+    _ -> "{ " + strJoin(fieldLlvmTys, ", ") + " }",
+}
+
+pub def getFnRetLlvmType(retTy: Type): String =
+    if (isVoidGeishaType(retTy)) "void" else getValLlvmType(retTy)
+
+pub def llvmZeroValue(llvmTy: String): String =
+    if (llvmTy == "i1") "false"
+    else if (llvmTy == "i8" || llvmTy == "i32" || llvmTy == "i64") "0"
+    else if (llvmTy == "double") "0x0000000000000000"
+    else if (llvmTy == "float") "0.000000e+00"
+    else if (llvmTy == "ptr") "null"
+    else "zeroinitializer"
+
+pub def alignUp(offset: Int, align: Int): Int =
+    if (align <= 1) offset
+    else if (align == 8 && offset >= 0 && offset <= 2147483640) alignUp8(offset)
+    else if (align == 16 && offset >= 0 && offset <= 2147483632) alignUp16(offset)
+    else {
+        let rem = offset % align;
+        if (rem == 0) offset else offset + (align - rem)
+    }
+
+// Returns `(byteSize, abiAlign)` for target pointer size (`8` on LP64, `4` on wasm32)
+def typeSizeAndAlignRec(ty: Type, ptrSize: Int, visiting: List String): (Int, Int) = match ty {
+    TyVoid -> (1, 1),
+    TyCon(_) -> match scalarStorageBytes(ty) {
+        Some(width) -> (width, width),
+        None -> match unboxedAdtFieldsRec(ty, visiting) {
+            Some(fs) -> structSizeAndAlignRec(fs, ptrSize, Cons(unboxTypeKey(ty), visiting)),
+            None -> (ptrSize, ptrSize),
+        },
+    },
+    TyArr(_, _, _) -> (ptrSize, ptrSize),
+    TyComp(_, _) -> {
+        let base = getCompBaseName(ty);
+        if (base == "GCHandle") (8, 8)
+        else if (base == "CFnPtr") (ptrSize, ptrSize)
+        else match parseSimdType(ty) {
+            Some(si) -> (si.siTotalBytes, ptrSize),
+            None -> match unboxedAdtFieldsRec(ty, visiting) {
+                Some(fs) -> structSizeAndAlignRec(fs, ptrSize, Cons(unboxTypeKey(ty), visiting)),
+                None -> (ptrSize, ptrSize),
+            },
+        }
+    },
+    TyVar(_) -> (8, 8),
+    TyTuple(elems) -> structSizeAndAlignRec(elems, ptrSize, visiting),
+}
+
+def structSizeAndAlignRec(elems: List Type, ptrSize: Int, visiting: List String): (Int, Int) = match elems {
+    Nil -> (0, 1),
+    _ -> {
+        let off = cellNew(0);
+        let maxAl = cellNew(1);
+        let cur = cellNew(elems);
+        while (match cellGet(cur) { Nil -> false, _ -> true }) {
+            match cellGet(cur) {
+                Cons(el, r) -> {
+                    let (sz, al) = typeSizeAndAlignRec(el, ptrSize, visiting);
+                    let aligned = alignUp(cellGet(off), al);
+                    cellSet(off, aligned + sz);
+                    if (al > cellGet(maxAl)) cellSet(maxAl, al) else ();
+                    cellSet(cur, r)
+                },
+                Nil -> (),
+            }
+        };
+        let finalAl = cellGet(maxAl);
+        (alignUp(cellGet(off), finalAl), finalAl)
+    },
+}
+
+pub def typeSizeAndAlignFor(ty: Type, ptrSize: Int): (Int, Int)
+    requires ptrSize == 4 || ptrSize == 8
+    ensures r -> match r { (sz, al) -> sz >= 0 && al >= 1 }
+= typeSizeAndAlignRec(ty, ptrSize, Nil)
+
+pub def structSizeAndAlignFor(elems: List Type, ptrSize: Int): (Int, Int)
+    requires ptrSize == 4 || ptrSize == 8
+    ensures r -> match r { (sz, al) -> sz >= 0 && al >= 1 }
+= structSizeAndAlignRec(elems, ptrSize, Nil)
+
+pub def typeSizeAndAlign(ty: Type): (Int, Int) = typeSizeAndAlignFor(ty, 8)
+
+pub def structSizeAndAlign(elems: List Type): (Int, Int) = structSizeAndAlignFor(elems, 8)
+
+// Compute exact 40-bit GC pointer word mask on LP64 (`ptrSize == 8`).
+// Returns `None` to fall back to conservative `@gc_alloc` if layout is unknown or >40 words.
+def accumPtrMaskType(ty: Type, baseOff: Int, maskAcc: Int64): Option Int64 = match ty {
+    TyVoid -> Some(maskAcc),
+    TyVar(_) -> None,
+    TyTuple(es) -> accumPtrMaskFields(es, baseOff, maskAcc),
+    _ -> match unboxedAdtFields(ty) {
+        Some(fs) -> accumPtrMaskFields(fs, baseOff, maskAcc),
+        None ->
+            if (isNoscanElemType(ty)) Some(maskAcc)
+            else {
+                if (baseOff < 0 || baseOff >= 320 || (baseOff & 7) != 0) None
+                else {
+                    let wordIdx = bitmapWordIdx(baseOff);
+                    Some(maskAcc | bitmapBitMask(wordIdx))
+                }
+            },
+    },
+}
+
+def accumPtrMaskFields(ts: List Type, startOff: Int, initMask: Int64): Option Int64 = {
+    let off = cellNew(startOff);
+    let mask = cellNew(initMask);
+    let ok = cellNew(true);
+    let cur = cellNew(ts);
+    while (cellGet(ok) && match cellGet(cur) { Nil -> false, _ -> true }) {
+        match cellGet(cur) {
+            Cons(el, r) -> {
+                let (sz, al) = typeSizeAndAlignFor(el, 8);
+                let aligned = alignUp(cellGet(off), al);
+                match accumPtrMaskType(el, aligned, cellGet(mask)) {
+                    Some(m2) -> {
+                        cellSet(mask, m2);
+                        cellSet(off, aligned + sz)
+                    },
+                    None -> cellSet(ok, false),
+                };
+                cellSet(cur, r)
+            },
+            Nil -> (),
+        }
+    };
+    if (cellGet(ok)) Some(cellGet(mask)) else None
+}
+
+def emitInlineNurseryAlloc(
+    mctx: ModEmitCtx,
+    fctx: FnEmitCtx,
+    byteSz: Int,
+    noscan: Bool,
+    isMasked: Bool,
+    ptrMask: Int64,
+    fallbackCall: String
+): String = {
+    let payloadWords = if (byteSz <= 0) 1 else (byteSz + 7) / 8;
+    let totalBytes = (payloadWords + 1) * 8;
+    if (mctx.mcIsWasm || mctx.mcPtrSize != 8 || totalBytes > 512) {
+        emitAssign(fctx, fallbackCall)
+    } else {
+        let wBits = intToI64(payloadWords) << 3;
+        if (noscan) {
+            let hdrConst = wBits | intToI64(1);
+            emitAssign(fctx, "call ptr @__gs_tlab_alloc_atomic(i64 " + intToStr(totalBytes) + ", i64 " + i64ToStr(hdrConst) + ", i64 " + intToStr(byteSz) + ")")
+        } else if (isMasked) {
+            let hdrConst = wBits | intToI64(4) | (ptrMask << 24);
+            emitAssign(fctx, "call ptr @__gs_tlab_alloc_masked(i64 " + intToStr(totalBytes) + ", i64 " + i64ToStr(hdrConst) + ", i64 " + intToStr(byteSz) + ", i64 " + i64ToStr(ptrMask) + ")")
+        } else {
+            emitAssign(fctx, fallbackCall)
+        }
+    }
+}
+
+pub def emitGcAllocForType(mctx: ModEmitCtx, fctx: FnEmitCtx, byteSz: Int, ty: Type): String =
+    if (isNoscanElemType(ty)) {
+        emitInlineNurseryAlloc(mctx, fctx, byteSz, true, false, intToI64(0), "call ptr @gc_alloc_atomic_uninit(i64 " + intToStr(byteSz) + ")")
+    } else if (!mctx.mcIsWasm) {
+        match accumPtrMaskType(ty, 0, intToI64(0)) {
+            Some(mask) ->
+                if (mask == intToI64(0)) emitInlineNurseryAlloc(mctx, fctx, byteSz, true, false, intToI64(0), "call ptr @gc_alloc_atomic_uninit(i64 " + intToStr(byteSz) + ")")
+                else emitInlineNurseryAlloc(mctx, fctx, byteSz, false, true, mask, "call ptr @gc_alloc_masked(i64 " + intToStr(byteSz) + ", i64 " + i64ToStr(mask) + ")"),
+            None -> emitAssign(fctx, "call ptr @gc_alloc(i64 " + intToStr(byteSz) + ")"),
+        }
+    } else {
+        emitAssign(fctx, "call ptr @gc_alloc(i64 " + intToStr(byteSz) + ")")
+    }
+
+def applyTypeArgs(base: Type, targs: List Type): Type = match targs {
+    Nil -> base,
+    Cons(a, r) -> applyTypeArgs(TyComp(base, a), r),
+}
+
+def computeFieldsGcMask64(fieldTys: List Type, startOff: Int): Option Int64 =
+    if (isNoscanList(fieldTys)) Some(intToI64(0))
+    else accumPtrMaskFields(fieldTys, startOff, intToI64(0))
+
+pub def initCodegenLayoutContext(prog: CoreProgram): Void = {
+    cellSet(gActiveAdtReg, prog.coreAdtReg);
+    cellSet(gActiveEscape, Some(prog.coreEscape));
+    cellSet(gActivePtrSize, 8);
+    cellSet(gUnboxMemo, strMapNew())
+}
+
+pub def computeCodegenVariantGcMaskSExpr(baseName: String, targs: List Type, fieldTys: List Type): String = {
+    let adtTy = applyTypeArgs(TyCon(baseName), targs);
+    match unboxedAdtFields(adtTy) {
+        Some(_) -> "unboxed",
+        None -> match fieldTys {
+            Nil -> "static",
+            _ -> match computeFieldsGcMask64(fieldTys, 8) {
+                Some(m) -> "(mask " + i64ToStr(m) + ")",
+                None -> "conservative",
+            },
+        },
+    }
+}
+
+pub def emitGcAllocForFields(mctx: ModEmitCtx, fctx: FnEmitCtx, byteSz: Int, fieldTys: List Type, startOff: Int): String =
+    if (isNoscanList(fieldTys)) {
+        emitInlineNurseryAlloc(mctx, fctx, byteSz, true, false, intToI64(0), "call ptr @gc_alloc_atomic_uninit(i64 " + intToStr(byteSz) + ")")
+    } else if (!mctx.mcIsWasm) {
+        match computeFieldsGcMask64(fieldTys, startOff) {
+            Some(mask) ->
+                if (mask == intToI64(0)) emitInlineNurseryAlloc(mctx, fctx, byteSz, true, false, intToI64(0), "call ptr @gc_alloc_atomic_uninit(i64 " + intToStr(byteSz) + ")")
+                else emitInlineNurseryAlloc(mctx, fctx, byteSz, false, true, mask, "call ptr @gc_alloc_masked(i64 " + intToStr(byteSz) + ", i64 " + i64ToStr(mask) + ")"),
+            None -> emitAssign(fctx, "call ptr @gc_alloc(i64 " + intToStr(byteSz) + ")"),
+        }
+    } else {
+        emitAssign(fctx, "call ptr @gc_alloc(i64 " + intToStr(byteSz) + ")")
+    }
+
+// Compute `{ i32 tag, [N x word] }` LLVM struct type, its byte size, and max payload alignment
+def getAdtStorageLayout(adtReg: StrMap AdtInfo, adtName: String, typeArgs: List Type, ptrSize: Int): (String, Int, Int) =
+    match strMapGet(adtReg, adtName) {
+        None -> ("{ i32 }", 4, 1),
+        Some(ainfo) -> {
+            let sub = buildPairMap(ainfo.typeParams, typeArgs);
+            let maxBytes = cellNew(0);
+            let maxAlign = cellNew(1);
+            let cv = cellNew(ainfo.variants);
+            while (match cellGet(cv) { Nil -> false, _ -> true }) {
+                match cellGet(cv) {
+                    Cons(vi, r) -> {
+                        match vi.fieldTypes {
+                            Nil -> (),
+                            fts -> {
+                                let instTys = substTypeList(fts, sub);
+                                let (sz, al) = structSizeAndAlignFor(instTys, ptrSize);
+                                if (sz > cellGet(maxBytes)) cellSet(maxBytes, sz) else ();
+                                if (al > cellGet(maxAlign)) cellSet(maxAlign, al) else ()
+                            },
+                        };
+                        cellSet(cv, r)
+                    },
+                    Nil -> (),
+                }
+            };
+            let mb = cellGet(maxBytes);
+            let ma = cellGet(maxAlign);
+            if (mb == 0) {
+                ("{ i32 }", 4, 1)
+            } else if (ma >= 8) {
+                let words = (mb + 7) / 8;
+                ("{ i32, [" + intToStr(words) + " x i64] }", 8 + words * 8, ma)
+            } else {
+                let words = (mb + 3) / 4;
+                ("{ i32, [" + intToStr(words) + " x i32] }", 4 + words * 4, ma)
+            }
+        },
+    }
+
+pub def getAdtStorageTypeAndSize(adtReg: StrMap AdtInfo, adtName: String, typeArgs: List Type, ptrSize: Int): (String, Int) = {
+    let (st, sz, _) = getAdtStorageLayout(adtReg, adtName, typeArgs, ptrSize);
+    (st, sz)
+}
+
+pub def substTypeList(ts: List Type, sub: StrMap Type): List Type = {
+    let rev = cellNew(Nil);
+    let cur = cellNew(ts);
+    while (match cellGet(cur) { Nil -> false, _ -> true }) {
+        match cellGet(cur) {
+            Cons(t, r) -> {
+                cellSet(rev, Cons(applyExplicitSubst(t, sub), cellGet(rev)));
+                cellSet(cur, r)
+            },
+            Nil -> (),
+        }
+    };
+    listRev(cellGet(rev))
+}
+
+// A direct recursive field has the layout of a pointer but is visited by
+// walking the slabs. Nested aggregates keep their normal GC pointer layout.
+def regionMaskFields(fields: List Type, family: Type): List Type = match fields {
+    Nil -> Nil,
+    Cons(field, rest) -> Cons(if (typesEqual(field, family)) TyCon("Int64") else field,
+        regionMaskFields(rest, family)),
+}
+
+def regionVariantLayouts(
+    variants: List VariantInfo, subst: StrMap Type, family: Type, words: Int, recursive: Cell Bool
+): Option (List RegionVariantLayout) = match variants {
+    Nil -> Some(Nil),
+    Cons(variant, rest) -> {
+        let fields = substTypeList(variant.fieldTypes, subst);
+        if (regionHasSelfField(fields, family)) cellSet(recursive, true) else ();
+        let (nodeWords, mask) = match fields {
+            Nil -> (0, Some(intToI64(0))),
+            _ -> (words, computeFieldsGcMask64(regionMaskFields(fields, family), 8)),
+        };
+        match mask {
+            Some(outbound) if (nodeWords == 0 || regionMaskFits(nodeWords, outbound)) ->
+                match regionVariantLayouts(rest, subst, family, words, recursive) {
+                    Some(layouts) -> Some(Cons(RegionVariantLayout { rvlTag: variant.tag,
+                        rvlWords: nodeWords, rvlOutbound: outbound }, layouts)),
+                    None -> None,
+                },
+            _ -> None,
+        }
+    },
+}
+
+def regionHasSelfField(fields: List Type, family: Type): Bool = match fields {
+    Nil -> false,
+    Cons(field, rest) -> typesEqual(field, family) || regionHasSelfField(rest, family),
+}
+
+def codegenRegionLayouts(prog: CoreProgram, family: Type, info: AdtInfo): Option (List RegionVariantLayout) = {
+    let args = extractTypeArgs(family);
+    if (listLen(args) != listLen(info.typeParams) || typeHasTyVar(family)) None else {
+        let (_, bytes) = getAdtStorageTypeAndSize(prog.coreAdtReg, info.adtName, args, 8);
+        if (bytes < 1 || bytes > 320) None else {
+            let recursive = cellNew(false);
+            let layouts = regionVariantLayouts(info.variants, buildPairMap(info.typeParams, args),
+                family, regionWordCount(bytes), recursive);
+            if (cellGet(recursive)) layouts else None
+        }
+    }
+}
+
+pub def optimizeNativeScopeRegions(prog: CoreProgram): CoreProgram = {
+    initCodegenLayoutContext(prog);
+    optimizeScopeRegions(prog, (family: Type, info: AdtInfo) -> codegenRegionLayouts(prog, family, info))
+}
+
+// ============================================================================
+// Module & Function IR Builder Contexts
+// ============================================================================
+
+pub data VarSlot {
+    MkVarSlot { vsPtr: String, vsLlvmTy: String, vsGeishaTy: Type, vsOwnedFlag: Option String },
+}
+
+pub data BasicBlockBuf {
+    MkBlockBuf { bbLabel: String, bbInstrs: StringBuf, bbTerm: Cell Bool },
+}
+
+// Lowered storage for this single initializer. Child expressions start with
+// GC storage unless they have a scoped binding of their own.
+pub data BindingStorage { GcStorage, StackStorage(String), ScratchStorage(String), HeapStorage, OwnedStorage }
+
+pub data LoweredBytes { lbPtr: String, lbReleaseCond: Option String }
+
+pub data FnEmitCtx {
+    MkFnEmitCtx {
+        fcName: String,
+        fcScopePlans: Cell (Option (StrMap ScopedAllocPlan)),
+        fcRegionScopes: Cell (List (String, ScopeRegion)),
+        fcRegions: Cell (List (ScopeRegion, String)),
+        fcContainerSlots: Cell (Option (StrMap String)),
+        fcContainerPlan: Cell (Option ContainerPlan),
+        fcRegCnt: Cell Int,
+        fcBlkCnt: Cell Int,
+        fcAllocas: StringBuf,
+        fcBlocks: Vec BasicBlockBuf,
+        fcCurBlk: Cell Int,
+        fcPendingLet: Cell (Option String),
+        fcDummyBlk: BasicBlockBuf,
+        fcDebug: Bool,
+        fcSubprogramId: Int,
+        fcSrcFileId: Int,
+        fcDiFileId: Int,
+        fcDefLine: Int,
+        fcCurLocId: Cell Int,
+        fcCurSpan: Cell Span,
+        fcVerifiedSafe: Bool,
+    },
+}
+
+def gVerifiedSafeFns: Cell (StrMap Bool) = cellNew(strMapNew())
+
+pub def setVerifiedSafeFns(safeFns: StrMap Bool): Void =
+    cellSet(gVerifiedSafeFns, safeFns)
+
+pub def clearVerifiedSafeFns(): Void =
+    cellSet(gVerifiedSafeFns, strMapNew())
+
+pub def gPortableSimd: Cell Bool = cellNew(false)
+
+pub def setPortableSimd(v: Bool): Void =
+    cellSet(gPortableSimd, v)
+
+pub data ModEmitCtx {
+    MkModEmitCtx {
+        mcStrCnt: Cell Int,
+        mcStrDecls: StringBuf,
+        mcStrPool: StrMap String,
+        mcConstPool: StrMap String,
+        mcConstCnt: Cell Int,
+        mcSynthFns: StringBuf,
+        mcSynthSet: StrMap Bool,
+        mcGlobalSlots: StrMap VarSlot,
+        mcFns: StrMap FunDef,
+        mcExterns: StrMap ExternDef,
+        mcMultiExternLinks: StrMap Bool,
+        mcAdtReg: StrMap AdtInfo,
+        mcEscape: EscapeInfo,
+        mcIsWasm: Bool,
+        mcTargetArch: String,
+        mcTargetOs: String,
+        mcPtrSize: Int,
+        mcWasmExports: StrMap Bool,
+        mcHasExplicitExports: Bool,
+        mcCExportSyms: StrMap Bool,
+        mcUseGlobalsOnce: Bool,
+        mcDebug: Bool,
+        mcDbgCwd: String,
+        mcDbgNextId: Cell Int,
+        mcDbgDecls: StringBuf,
+        mcDbgCuId: Cell Int,
+        mcDbgSubTyId: Cell Int,
+        mcDbgFileIds: StrMap Int,
+        mcDbgLexFileIds: StrMap Int,
+        mcDbgLocCache: StrMap Int,
+        mcDbgTypeCache: StrMap Int,
+        mcMultiCgu: Bool,
+        mcIsBootCgu: Bool,
+        mcDefinedInCgu: StrMap Bool,
+        mcUsedFnSet: StrMap Bool,
+        mcUsedFnList: Cell (List (String, String)),
+        mcUsedGlobalSet: StrMap Bool,
+        mcUsedGlobalList: Cell (List String),
+        mcUsedExternSet: StrMap Bool,
+        mcUsedExternList: Cell (List String),
+    },
+}
+
+// ============================================================================
+// C ABI Lowering for `extern data`, Pure `extern` Exports, `extern init`, & `cFnPtr`
+// ============================================================================
+
+pub data CAbiParamMode {
+    CAbiDirect(String),
+    CAbiPair(String, String),
+    CAbiIndirectPtr(String, Int, Bool),
+}
+
+pub data CAbiRetMode {
+    CAbiRetVoid,
+    CAbiRetDirect(String),
+    CAbiRetSret(String, Int),
+}
+
+pub def isCStructType(ty: Type): Bool = match ty {
+    TyCon(n) -> match strMapGet(cellGet(gActiveAdtReg), n) {
+        Some(ai) -> ai.isCStruct,
+        None -> false,
+    },
+    _ -> false,
+}
+
+def flattenCStructLeavesRec(ty: Type, baseOff: Int, ptrSize: Int, acc: Cell (List (Int, Int, String))): Void =
+    match ty {
+        TyCon(n) ->
+            if (n == "Float") {
+                cellSet(acc, consLeaf(cellGet(acc), (baseOff, 8, "f64")))
+            } else if (n == "Float32") {
+                cellSet(acc, consLeaf(cellGet(acc), (baseOff, 4, "f32")))
+            } else if (n == "Int") {
+                cellSet(acc, consLeaf(cellGet(acc), (baseOff, 4, "int")))
+            } else if (n == "Int64") {
+                cellSet(acc, consLeaf(cellGet(acc), (baseOff, 8, "int")))
+            } else if (n == "Char" || n == "Bool") {
+                cellSet(acc, consLeaf(cellGet(acc), (baseOff, 1, "int")))
+            } else if (n == "Ptr" || n == "ScopedPtr") {
+                cellSet(acc, consLeaf(cellGet(acc), (baseOff, ptrSize, "int")))
+            } else match unboxedAdtFields(ty) {
+                Some(fs) -> {
+                    let off = cellNew(baseOff);
+                    let cur = cellNew(fs);
+                    while (match cellGet(cur) { Nil -> false, _ -> true }) {
+                        match cellGet(cur) {
+                            Cons(ft, r) -> {
+                                let (fsz, fal) = typeSizeAndAlignFor(ft, ptrSize);
+                                let aligned = alignUp(cellGet(off), fal);
+                                flattenCStructLeavesRec(ft, aligned, ptrSize, acc);
+                                cellSet(off, aligned + fsz);
+                                cellSet(cur, r)
+                            },
+                            Nil -> (),
+                        }
+                    }
+                },
+                None -> cellSet(acc, consLeaf(cellGet(acc), (baseOff, ptrSize, "int"))),
+            },
+        TyComp(_, _) -> match unboxedAdtFields(ty) {
+            Some(fs) -> {
+                let off = cellNew(baseOff);
+                let cur = cellNew(fs);
+                while (match cellGet(cur) { Nil -> false, _ -> true }) {
+                    match cellGet(cur) {
+                        Cons(ft, r) -> {
+                            let (fsz, fal) = typeSizeAndAlignFor(ft, ptrSize);
+                            let aligned = alignUp(cellGet(off), fal);
+                            flattenCStructLeavesRec(ft, aligned, ptrSize, acc);
+                            cellSet(off, aligned + fsz);
+                            cellSet(cur, r)
+                        },
+                        Nil -> (),
+                    }
+                }
+            },
+            None -> cellSet(acc, consLeaf(cellGet(acc), (baseOff, ptrSize, "int"))),
+        },
+        _ -> cellSet(acc, consLeaf(cellGet(acc), (baseOff, ptrSize, "int"))),
+    }
+
+def consLeaf(xs: List (Int, Int, String), item: (Int, Int, String)): List (Int, Int, String) =
+    Cons(item, xs)
+
+def classifyHfaKind(leaves: List (Int, Int, String)): Option (String, Int) = {
+    let n = listLen(leaves);
+    if (n < 1 || n > 4) None
+    else {
+        let allF64 = cellNew(true);
+        let allF32 = cellNew(true);
+        let cur = cellNew(leaves);
+        while (match cellGet(cur) { Nil -> false, _ -> true }) {
+            match cellGet(cur) {
+                Cons((_, _, k), r) -> {
+                    if (k != "f64") cellSet(allF64, false) else ();
+                    if (k != "f32") cellSet(allF32, false) else ();
+                    cellSet(cur, r)
+                },
+                Nil -> (),
+            }
+        };
+        if (cellGet(allF64)) Some(("double", n))
+        else if (cellGet(allF32)) Some(("float", n))
+        else None
+    }
+}
+
+def classifyX64Eightbyte(leaves: List (Int, Int, String), ebStart: Int, totalSz: Int): String = {
+    let ebEnd = ebStart + 8;
+    let hasInt = cellNew(false);
+    let hasF64 = cellNew(false);
+    let f32Cnt = cellNew(0);
+    let cur = cellNew(leaves);
+    while (match cellGet(cur) { Nil -> false, _ -> true }) {
+        match cellGet(cur) {
+            Cons((off, fsz, k), r) -> {
+                if (off < ebEnd && off + fsz > ebStart) {
+                    if (k == "int") cellSet(hasInt, true)
+                    else if (k == "f64") cellSet(hasF64, true)
+                    else cellSet(f32Cnt, cellGet(f32Cnt) + 1)
+                } else ();
+                cellSet(cur, r)
+            },
+            Nil -> (),
+        }
+    };
+    let ebBytes = if (totalSz - ebStart < 8) totalSz - ebStart else 8;
+    if (cellGet(hasInt)) {
+        if (ebBytes <= 1) "i8"
+        else if (ebBytes <= 2) "i16"
+        else if (ebBytes <= 4) "i32"
+        else "i64"
+    } else if (cellGet(hasF64)) {
+        "double"
+    } else if (cellGet(f32Cnt) >= 2 || ebBytes > 4) {
+        "<2 x float>"
+    } else {
+        "float"
+    }
+}
+
+def unwrapTransparentStep(ty: Type): Option Type = {
+    let base = match ty {
+        TyCon(n) -> n,
+        TyComp(_, _) -> getCompBaseName(ty),
+        _ -> "",
+    };
+    if (strLen(base) == 0) None
+    else match strMapGet(cellGet(gActiveAdtReg), base) {
+        Some(ai) if (!ai.isCStruct) -> match ai.variants {
+            Cons(vi, Nil) -> match vi.fieldTypes {
+                Cons(ft, Nil) -> {
+                    let targs = extractTypeArgs(ty);
+                    let sub = buildPairMap(ai.typeParams, targs);
+                    Some(applyExplicitSubst(ft, sub))
+                },
+                _ -> None,
+            },
+            _ -> None,
+        },
+        _ -> None,
+    }
+}
+
+def emitUnwrapTransparentNewtypeRec(mctx: ModEmitCtx, fctx: FnEmitCtx, ty: Type, val: String, visiting: List String): (Type, String) = {
+    let tyKey = typeToString(ty);
+    if (listContainsStr(visiting, tyKey)) (ty, val)
+    else match unwrapTransparentStep(ty) {
+        Some(innerTy) -> {
+            let outerLlvm = getValLlvmType(ty);
+            let innerLlvm = getValLlvmType(innerTy);
+            let extracted =
+                if (outerLlvm == "ptr") {
+                    // Boxed single-field wrapper (e.g. wrapping >64B extern data): payload starts after the tag field (field 1 of ADT storage).
+                    let adtName = match ty { TyCon(n) -> n, TyComp(_, _) -> getCompBaseName(ty), _ -> "" };
+                    let typeArgs = extractTypeArgs(ty);
+                    let (adtStorageTy, _) = getAdtStorageTypeAndSize(mctx.mcAdtReg, adtName, typeArgs, mctx.mcPtrSize);
+                    let payloadPtr = emitStructFieldPtr(fctx, adtStorageTy, val, 1);
+                    let fPtr = emitStructFieldPtr(fctx, "{ " + innerLlvm + " }", payloadPtr, 0);
+                    emitLoad(fctx, innerLlvm, fPtr)
+                } else {
+                    emitAssign(fctx, "extractvalue " + outerLlvm + " " + val + ", 0")
+                };
+            emitUnwrapTransparentNewtypeRec(mctx, fctx, innerTy, extracted, Cons(tyKey, visiting))
+        },
+        None -> (ty, val),
+    }
+}
+
+pub def emitUnwrapTransparentNewtype(mctx: ModEmitCtx, fctx: FnEmitCtx, ty: Type, val: String): (Type, String) =
+    emitUnwrapTransparentNewtypeRec(mctx, fctx, ty, val, Nil)
+
+def emitWrapTransparentNewtypeRec(mctx: ModEmitCtx, fctx: FnEmitCtx, targetTy: Type, innerVal: String, visiting: List String): String = {
+    let tyKey = typeToString(targetTy);
+    if (listContainsStr(visiting, tyKey)) innerVal
+    else match unwrapTransparentStep(targetTy) {
+        Some(innerTy) -> {
+            let subVal = emitWrapTransparentNewtypeRec(mctx, fctx, innerTy, innerVal, Cons(tyKey, visiting));
+            let outerLlvm = getValLlvmType(targetTy);
+            let innerLlvm = getValLlvmType(innerTy);
+            if (outerLlvm == "ptr") {
+                // Boxed single-field wrapper: allocate exact ADT storage (tag + payload) matching ordinary constructor layout.
+                let adtName = match targetTy { TyCon(n) -> n, TyComp(_, _) -> getCompBaseName(targetTy), _ -> "" };
+                let typeArgs = extractTypeArgs(targetTy);
+                let (adtStorageTy, adtByteSz) = getAdtStorageTypeAndSize(mctx.mcAdtReg, adtName, typeArgs, mctx.mcPtrSize);
+                let adtPtr = emitGcAllocForFields(mctx, fctx, adtByteSz, [innerTy], 8);
+                let tagPtr = emitStructFieldPtr(fctx, adtStorageTy, adtPtr, 0);
+                emitStore(fctx, "i32", "0", tagPtr);
+                let payloadPtr = emitStructFieldPtr(fctx, adtStorageTy, adtPtr, 1);
+                let fPtr = emitStructFieldPtr(fctx, "{ " + innerLlvm + " }", payloadPtr, 0);
+                emitStore(fctx, innerLlvm, subVal, fPtr);
+                adtPtr
+            } else {
+                emitAssign(fctx, "insertvalue " + outerLlvm + " undef, " + innerLlvm + " " + subVal + ", 0")
+            }
+        },
+        None -> innerVal,
+    }
+}
+
+pub def emitWrapTransparentNewtype(mctx: ModEmitCtx, fctx: FnEmitCtx, targetTy: Type, innerVal: String): String =
+    emitWrapTransparentNewtypeRec(mctx, fctx, targetTy, innerVal, Nil)
+
+pub def classifyCAbiParam(arch: String, targetOs: String, ptrSize: Int, rawTy: Type): CAbiParamMode = {
+    let ty = unwrapTransparentNewtype(cellGet(gActiveAdtReg), rawTy);
+    if (!isCStructType(ty)) CAbiDirect(getValLlvmType(ty))
+    else {
+        let sLlvm = getValLlvmType(ty);
+        let (sz, aln) = typeSizeAndAlignFor(ty, ptrSize);
+        let leavesRev = cellNew(Nil);
+        flattenCStructLeavesRec(ty, 0, ptrSize, leavesRev);
+        let leaves = listRev(cellGet(leavesRev));
+        if (arch == "arm64") {
+            match classifyHfaKind(leaves) {
+                Some((elemTy, n)) -> CAbiDirect("[" + intToStr(n) + " x " + elemTy + "]"),
+                None ->
+                    if (sz <= 1) CAbiDirect("i8")
+                    else if (sz <= 2) CAbiDirect("i16")
+                    else if (sz <= 4) CAbiDirect("i32")
+                    else if (sz <= 8) CAbiDirect("i64")
+                    else if (sz <= 16) CAbiDirect("[2 x i64]")
+                    else CAbiIndirectPtr(sLlvm, aln, false),
+            }
+        } else if (arch == "x86_64" && targetOs == "windows") {
+            // Win64 x64 C ABI: only power-of-2 sizes (1, 2, 4, 8 bytes) are passed directly in integer registers;
+            // all other aggregate sizes (3, 5, 6, 7, >8 bytes) are passed indirectly by pointer (no `byval`).
+            if (sz == 1) CAbiDirect("i8")
+            else if (sz == 2) CAbiDirect("i16")
+            else if (sz == 4) CAbiDirect("i32")
+            else if (sz == 8) CAbiDirect("i64")
+            else CAbiIndirectPtr(sLlvm, aln, false)
+        } else if (arch == "x86_64") {
+            if (sz > 16) CAbiIndirectPtr(sLlvm, aln, true)
+            else if (sz <= 8) CAbiDirect(classifyX64Eightbyte(leaves, 0, sz))
+            else {
+                let eb0 = classifyX64Eightbyte(leaves, 0, sz);
+                let eb1 = classifyX64Eightbyte(leaves, 8, sz);
+                CAbiPair(eb0, eb1)
+            }
+        } else {
+            CAbiIndirectPtr(sLlvm, aln, false)
+        }
+    }
+}
+
+pub def classifyCAbiRet(arch: String, targetOs: String, ptrSize: Int, rawTy: Type): CAbiRetMode = {
+    let ty = unwrapTransparentNewtype(cellGet(gActiveAdtReg), rawTy);
+    if (isVoidGeishaType(ty)) CAbiRetVoid
+    else if (!isCStructType(ty)) CAbiRetDirect(getValLlvmType(ty))
+    else {
+        let sLlvm = getValLlvmType(ty);
+        let (sz, aln) = typeSizeAndAlignFor(ty, ptrSize);
+        let leavesRev = cellNew(Nil);
+        flattenCStructLeavesRec(ty, 0, ptrSize, leavesRev);
+        let leaves = listRev(cellGet(leavesRev));
+        if (arch == "arm64") {
+            match classifyHfaKind(leaves) {
+                Some((elemTy, n)) -> CAbiRetDirect("[" + intToStr(n) + " x " + elemTy + "]"),
+                None ->
+                    if (sz <= 1) CAbiRetDirect("i8")
+                    else if (sz <= 2) CAbiRetDirect("i16")
+                    else if (sz <= 4) CAbiRetDirect("i32")
+                    else if (sz <= 8) CAbiRetDirect("i64")
+                    else if (sz <= 16) CAbiRetDirect("[2 x i64]")
+                    else CAbiRetSret(sLlvm, aln),
+            }
+        } else if (arch == "x86_64" && targetOs == "windows") {
+            // Win64 x64 C ABI: only 1, 2, 4, 8 byte structs are returned in RAX;
+            // all other sizes (3, 5, 6, 7, >8 bytes) use hidden `sret` pointer in RCX.
+            if (sz == 1) CAbiRetDirect("i8")
+            else if (sz == 2) CAbiRetDirect("i16")
+            else if (sz == 4) CAbiRetDirect("i32")
+            else if (sz == 8) CAbiRetDirect("i64")
+            else CAbiRetSret(sLlvm, aln)
+        } else if (arch == "x86_64") {
+            if (sz > 16) CAbiRetSret(sLlvm, aln)
+            else if (sz <= 8) CAbiRetDirect(classifyX64Eightbyte(leaves, 0, sz))
+            else {
+                let eb0 = classifyX64Eightbyte(leaves, 0, sz);
+                let eb1 = classifyX64Eightbyte(leaves, 8, sz);
+                CAbiRetDirect("{ " + eb0 + ", " + eb1 + " }")
+            }
+        } else {
+            CAbiRetSret(sLlvm, aln)
+        }
+    }
+}
+
+def cAbiDeclParamStrings(arch: String, targetOs: String, ptrSize: Int, paramTys: List Type, retTy: Type): (String, List String) = {
+    let partsRev = cellNew(Nil);
+    let retMode = classifyCAbiRet(arch, targetOs, ptrSize, retTy);
+    let retStr = match retMode {
+        CAbiRetVoid -> "void",
+        CAbiRetDirect(rt) -> rt,
+        CAbiRetSret(sTy, aln) -> {
+            cellSet(partsRev, Cons("ptr sret(" + sTy + ") align " + intToStr(aln), cellGet(partsRev)));
+            "void"
+        },
+    };
+    let cur = cellNew(paramTys);
+    while (match cellGet(cur) { Nil -> false, _ -> true }) {
+        match cellGet(cur) {
+            Cons(pt, r) -> {
+                match classifyCAbiParam(arch, targetOs, ptrSize, pt) {
+                    CAbiDirect(lt) -> cellSet(partsRev, Cons(lt, cellGet(partsRev))),
+                    CAbiPair(t0, t1) -> {
+                        cellSet(partsRev, Cons(t0, cellGet(partsRev)));
+                        cellSet(partsRev, Cons(t1, cellGet(partsRev)))
+                    },
+                    CAbiIndirectPtr(sTy, aln, useByval) ->
+                        if (useByval) cellSet(partsRev, Cons("ptr byval(" + sTy + ") align " + intToStr(aln), cellGet(partsRev)))
+                        else cellSet(partsRev, Cons("ptr", cellGet(partsRev))),
+                };
+                cellSet(cur, r)
+            },
+            Nil -> (),
+        }
+    };
+    (retStr, listRev(cellGet(partsRev)))
+}
+
+pub def emitMarshalStructToDirect(fctx: FnEmitCtx, geishaTy: Type, rawVal: String, cTy: String): String = {
+    let sTy = getValLlvmType(geishaTy);
+    if (sTy == cTy) rawVal
+    else {
+        let buf = emitEntryAlloca(fctx, "[4 x i64]");
+        emitLine(fctx, "store [4 x i64] zeroinitializer, ptr " + buf + ", align 8");
+        emitLine(fctx, "store " + sTy + " " + rawVal + ", ptr " + buf + ", align 8");
+        emitAssign(fctx, "load " + cTy + ", ptr " + buf + ", align 8")
+    }
+}
+
+pub def emitUnmarshalDirectToStruct(fctx: FnEmitCtx, geishaTy: Type, cVal: String, cTy: String): String = {
+    let sTy = getValLlvmType(geishaTy);
+    if (sTy == cTy) cVal
+    else {
+        let buf = emitEntryAlloca(fctx, "[4 x i64]");
+        emitLine(fctx, "store [4 x i64] zeroinitializer, ptr " + buf + ", align 8");
+        emitLine(fctx, "store " + cTy + " " + cVal + ", ptr " + buf + ", align 8");
+        emitAssign(fctx, "load " + sTy + ", ptr " + buf + ", align 8")
+    }
+}
+
+pub def emitMarshalStructToPair(fctx: FnEmitCtx, geishaTy: Type, rawVal: String, t0: String, t1: String): (String, String) = {
+    let sTy = getValLlvmType(geishaTy);
+    let buf = emitEntryAlloca(fctx, "[2 x i64]");
+    emitLine(fctx, "store [2 x i64] zeroinitializer, ptr " + buf + ", align 8");
+    emitLine(fctx, "store " + sTy + " " + rawVal + ", ptr " + buf + ", align 8");
+    let v0 = emitAssign(fctx, "load " + t0 + ", ptr " + buf + ", align 8");
+    let p1 = emitAssign(fctx, "getelementptr inbounds i8, ptr " + buf + ", i64 8");
+    let v1 = emitAssign(fctx, "load " + t1 + ", ptr " + p1 + ", align 8");
+    (v0, v1)
+}
+
+pub def emitUnmarshalPairToStruct(fctx: FnEmitCtx, geishaTy: Type, v0: String, t0: String, v1: String, t1: String): String = {
+    let sTy = getValLlvmType(geishaTy);
+    let buf = emitEntryAlloca(fctx, "[2 x i64]");
+    emitLine(fctx, "store [2 x i64] zeroinitializer, ptr " + buf + ", align 8");
+    emitLine(fctx, "store " + t0 + " " + v0 + ", ptr " + buf + ", align 8");
+    let p1 = emitAssign(fctx, "getelementptr inbounds i8, ptr " + buf + ", i64 8");
+    emitLine(fctx, "store " + t1 + " " + v1 + ", ptr " + p1 + ", align 8");
+    emitAssign(fctx, "load " + sTy + ", ptr " + buf + ", align 8")
+}
+
+pub def emitCAbiTrampoline(
+    out: StringBuf,
+    mctx: ModEmitCtx,
+    fd: FunDef,
+    cSymName: String,
+    isExternal: Bool
+): Void = {
+    let fctx = newFnEmitCtx(cSymName);
+    let funTy = schemeBody(fd.fnScm);
+    let retGeishaTy = match funTy {
+        TyArr(_, _, r) -> r,
+        _ -> TyVoid,
+    };
+    let retMode = classifyCAbiRet(mctx.mcTargetArch, mctx.mcTargetOs, mctx.mcPtrSize, retGeishaTy);
+    let sigPartsRev = cellNew(Nil);
+    let sretRegOpt = match retMode {
+        CAbiRetSret(sTy, aln) -> {
+            cellSet(sigPartsRev, Cons("ptr sret(" + sTy + ") align " + intToStr(aln) + " %__sret", cellGet(sigPartsRev)));
+            Some("%__sret")
+        },
+        _ -> None,
+    };
+    let retLlvm = match retMode {
+        CAbiRetVoid -> "void",
+        CAbiRetDirect(rt) -> rt,
+        CAbiRetSret(_, _) -> "void",
+    };
+
+    let tokReg = if (!mctx.mcIsWasm) {
+        let anchor = emitEntryAlloca(fctx, "i64");
+        emitLine(fctx, "store i64 0, ptr " + anchor + ", align 8");
+        let tok = emitAssign(fctx, "call i64 @gc_host_enter(ptr " + anchor + ")");
+        if (mctx.mcUseGlobalsOnce) {
+            emitLine(fctx, "call void @__gs_init_globals_once()")
+        } else ();
+        tok
+    } else "0";
+
+    let gsArgTysRev = cellNew(Nil);
+    let gsArgValsRev = cellNew(Nil);
+    let pIdx = cellNew(0);
+    let cp = cellNew(fd.fnParams);
+    while (match cellGet(cp) { Nil -> false, _ -> true }) {
+        match cellGet(cp) {
+            Cons(vd, r) -> {
+                let i = cellGet(pIdx);
+                let pTy = schemeBody(vd.vscm);
+                let innerPTy = unwrapTransparentNewtype(cellGet(gActiveAdtReg), pTy);
+                let gsTy = getValLlvmType(pTy);
+                let innerVal = match classifyCAbiParam(mctx.mcTargetArch, mctx.mcTargetOs, mctx.mcPtrSize, pTy) {
+                    CAbiDirect(cTy) -> {
+                        let reg = "%carg" + intToStr(i);
+                        cellSet(sigPartsRev, Cons(cTy + " " + reg, cellGet(sigPartsRev)));
+                        if (isCStructType(innerPTy)) emitUnmarshalDirectToStruct(fctx, innerPTy, reg, cTy)
+                        else reg
+                    },
+                    CAbiPair(t0, t1) -> {
+                        let r0 = "%carg" + intToStr(i) + "_0";
+                        let r1 = "%carg" + intToStr(i) + "_1";
+                        cellSet(sigPartsRev, Cons(t0 + " " + r0, cellGet(sigPartsRev)));
+                        cellSet(sigPartsRev, Cons(t1 + " " + r1, cellGet(sigPartsRev)));
+                        emitUnmarshalPairToStruct(fctx, innerPTy, r0, t0, r1, t1)
+                    },
+                    CAbiIndirectPtr(sTy, aln, useByval) -> {
+                        let reg = "%carg" + intToStr(i);
+                        let pDecl = if (useByval) "ptr byval(" + sTy + ") align " + intToStr(aln) + " " + reg else "ptr " + reg;
+                        cellSet(sigPartsRev, Cons(pDecl, cellGet(sigPartsRev)));
+                        emitAssign(fctx, "load " + sTy + ", ptr " + reg + ", align " + intToStr(aln))
+                    },
+                };
+                let gsVal = emitWrapTransparentNewtype(mctx, fctx, pTy, innerVal);
+                cellSet(gsArgTysRev, Cons(gsTy, cellGet(gsArgTysRev)));
+                cellSet(gsArgValsRev, Cons(gsVal, cellGet(gsArgValsRev)));
+                cellSet(pIdx, i + 1);
+                cellSet(cp, r)
+            },
+            Nil -> (),
+        }
+    };
+
+    let allGsTys = listRev(Cons("ptr", cellGet(gsArgTysRev)));
+    let allGsVals = listRev(Cons("null", cellGet(gsArgValsRev)));
+    let gsCallArgs = formatTypedArgs(allGsTys, allGsVals);
+    let gsRetLlvm = getFnRetLlvmType(retGeishaTy);
+    let targetSym = geishaCallImplSym(mctx, fd.fnName);
+
+    let gsRes =
+        if (gsRetLlvm == "void") {
+            emitLine(fctx, "call void " + targetSym + "(" + gsCallArgs + ")");
+            "0"
+        } else {
+            emitAssign(fctx, "call " + gsRetLlvm + " " + targetSym + "(" + gsCallArgs + ")")
+        };
+
+    match retMode {
+        CAbiRetVoid -> {
+            if (!mctx.mcIsWasm) emitLine(fctx, "call void @gc_host_leave(i64 " + tokReg + ")") else ();
+            emitTermLine(fctx, "ret void")
+        },
+        CAbiRetDirect(cRetTy) -> {
+            let (innerRetTy, unwrappedRes) = emitUnwrapTransparentNewtype(mctx, fctx, retGeishaTy, gsRes);
+            let finalRes =
+                if (isCStructType(innerRetTy)) emitMarshalStructToDirect(fctx, innerRetTy, unwrappedRes, cRetTy)
+                else unwrappedRes;
+            if (!mctx.mcIsWasm) emitLine(fctx, "call void @gc_host_leave(i64 " + tokReg + ")") else ();
+            emitTermLine(fctx, "ret " + cRetTy + " " + finalRes)
+        },
+        CAbiRetSret(sTy, aln) -> {
+            let (_, unwrappedRes) = emitUnwrapTransparentNewtype(mctx, fctx, retGeishaTy, gsRes);
+            let sretP = match sretRegOpt { Some(r) -> r, None -> "null" };
+            emitLine(fctx, "store " + sTy + " " + unwrappedRes + ", ptr " + sretP + ", align " + intToStr(aln));
+            if (!mctx.mcIsWasm) emitLine(fctx, "call void @gc_host_leave(i64 " + tokReg + ")") else ();
+            emitTermLine(fctx, "ret void")
+        },
+    };
+
+    let linkage = if (isExternal) "" else "internal ";
+    let wasmAttr = if (mctx.mcIsWasm && isExternal) " \"wasm-export-name\"=\"" + cSymName + "\"" else "";
+    let header = "define " + linkage + retLlvm + " " + llvmSym(cSymName) + "(" + strJoin(listRev(cellGet(sigPartsRev)), ", ") + ") nounwind" + wasmAttr;
+    flushFunctionToBuf(out, header, fctx)
+}
+
+pub def ensureCCallbackTrampoline(mctx: ModEmitCtx, fnName: String): String = {
+    let cbName = "__gs_cb_" + fnName;
+    if (!strMapContains(mctx.mcSynthSet, cbName)) {
+        strMapInsert(mctx.mcSynthSet, cbName, true);
+        match strMapGet(mctx.mcFns, fnName) {
+            Some(fd) -> emitCAbiTrampoline(mctx.mcSynthFns, mctx, fd, cbName, false),
+            None -> (),
+        }
+    } else ();
+    llvmSym(cbName)
+}
+
+pub def strlenSym(mctx: ModEmitCtx): String =
+    if (mctx.mcIsWasm) "@gs_strlen" else "@strlen"
+
+pub def emitLlvmMemcpy(fctx: FnEmitCtx, dst: String, src: String, len64: String): Void =
+    emitLine(fctx, "call void @llvm.memcpy.p0.p0.i64(ptr " + dst + ", ptr " + src + ", i64 " + len64 + ", i1 false)")
+
+pub def emitLlvmMemmove(fctx: FnEmitCtx, dst: String, src: String, len64: String): Void =
+    emitLine(fctx, "call void @llvm.memmove.p0.p0.i64(ptr " + dst + ", ptr " + src + ", i64 " + len64 + ", i1 false)")
+
+pub def emitLlvmMemsetZero(fctx: FnEmitCtx, dst: String, len64: String): Void =
+    emitLine(fctx, "call void @llvm.memset.p0.i64(ptr " + dst + ", i8 0, i64 " + len64 + ", i1 false)")
+
+pub def isAllZeroBitsTerm(tm: TaggedTerm): Bool = match tm.tnode {
+    TmLit(LitInt(n)) -> n == 0,
+    TmLit(LitBool(b)) -> !b,
+    TmLit(LitChar(c)) -> (c & 255) == 0,
+    TmLit(LitFloat(f)) -> floatToBits64(f) == intToI64(0),
+    TmLit(LitUnit) -> true,
+    TmMakeData(_, 0, Nil, _, _) -> match unboxedAdtSpec(schemeBody(tm.tscm)) {
+        Some(_) -> true,
+        None -> false,
+    },
+    TmApplyDir(vd, Cons(arg, Nil)) ->
+        if (vd.vname == "intToI64" || vd.vname == "intToFloat" || vd.vname == "intToF32" || vd.vname == "floatToF32" || vd.vname == "intToChar" || vd.vname == "i64ToInt")
+            isAllZeroBitsTerm(arg)
+        else false,
+    _ -> false,
+}
+
+pub def isDefaultWasmExport(fnName: String): Bool = {
+    let eff = if (strStartsWith(fnName, "$root.")) strSlice(fnName, 6, strLen(fnName)) else fnName;
+    let n = strLen(eff);
+    if (n == 0 || eff == "main") false
+    else if (n >= 2 && strByteAt(eff, 0) == 95 && strByteAt(eff, 1) == 95) false
+    else {
+        let ok = cellNew(true);
+        let i = cellNew(0);
+        while (cellGet(i) < n && cellGet(ok)) {
+            let c = strByteAt(eff, cellGet(i));
+            if (c == 46 || c == 36) cellSet(ok, false) else ();
+            cellSet(i, cellGet(i) + 1)
+        };
+        cellGet(ok)
+    }
+}
+
+pub def shouldExportSymbol(mctx: ModEmitCtx, fnName: String): Bool = {
+    let stripped = if (strStartsWith(fnName, "$root.")) strSlice(fnName, 6, strLen(fnName)) else fnName;
+    let inExplicit = strMapContains(mctx.mcWasmExports, fnName) || strMapContains(mctx.mcWasmExports, stripped);
+    if (mctx.mcIsWasm) {
+        if (mctx.mcHasExplicitExports) inExplicit
+        else isDefaultWasmExport(fnName)
+    } else {
+        inExplicit
+    }
+}
+
+def recordUsedGeishaFnSym(mctx: ModEmitCtx, fnName: String, symName: String): String = {
+    if (mctx.mcMultiCgu && !strMapContains(mctx.mcDefinedInCgu, symName) && !strMapContains(mctx.mcUsedFnSet, symName)) {
+        strMapInsert(mctx.mcUsedFnSet, symName, true);
+        cellSet(mctx.mcUsedFnList, Cons((fnName, symName), cellGet(mctx.mcUsedFnList)))
+    } else ();
+    llvmSym(symName)
+}
+
+pub def geishaFnSym(mctx: ModEmitCtx, fnName: String): String = {
+    let rawSym =
+        if (strMapContains(mctx.mcCExportSyms, fnName)) "__gs_fn_" + fnName
+        else fnName;
+    recordUsedGeishaFnSym(mctx, fnName, rawSym)
+}
+
+pub def geishaCallImplSym(mctx: ModEmitCtx, fnName: String): String = {
+    let rawSym =
+        if (strMapContains(mctx.mcCExportSyms, fnName)) "__gs_fn_" + fnName
+        else if (!mctx.mcIsWasm && shouldExportSymbol(mctx, fnName)) "__gs_exp_" + fnName
+        else fnName;
+    recordUsedGeishaFnSym(mctx, fnName, rawSym)
+}
+
+extern "gs_sys_realpath" def c_realpath(path: String): Ptr
+extern "free" def c_dbg_free(p: Ptr): Void
+
+pub def resolveDbgCwd(): String = {
+    let p = c_realpath(".");
+    if (ptrIsNull(p)) "."
+    else {
+        let s = ptrToString(p);
+        c_dbg_free(p);
+        s
+    }
+}
+
+// ============================================================================
+// DWARF Debug Info Metadata Emitter (LLVM 18-21 `@llvm.dbg.declare` + `!DILocation`)
+// ============================================================================
+
+def escapeDbgStr(s: String): String = {
+    let b = bufNew();
+    let n = strLen(s);
+    let i = cellNew(0);
+    while (cellGet(i) < n) {
+        let ch = strByteAt(s, cellGet(i));
+        if (ch == 92) bufPushStr(b, "\\\\")
+        else if (ch == 34) bufPushStr(b, "\\\"")
+        else if (ch == 10) bufPushStr(b, "\\n")
+        else if (ch == 13) bufPushStr(b, "\\r")
+        else if (ch == 9) bufPushStr(b, "\\t")
+        else bufPushByte(b, ch);
+        cellSet(i, cellGet(i) + 1)
+    };
+    bufToString(b)
+}
+
+def splitDbgPath(path: String, cwd: String): (String, String) = {
+    let n = strLen(path);
+    if (n == 0) (if (strLen(cwd) > 0) cwd else ".", "<unknown>")
+    else if (strByteAt(path, 0) == 60) (".", path)
+    else {
+        let lastSlash = cellNew(-1);
+        let i = cellNew(0);
+        while (cellGet(i) < n) {
+            if (strByteAt(path, cellGet(i)) == 47) cellSet(lastSlash, cellGet(i)) else ();
+            cellSet(i, cellGet(i) + 1)
+        };
+        let sl = cellGet(lastSlash);
+        if (sl < 0) {
+            (if (strLen(cwd) > 0) cwd else ".", path)
+        } else {
+            let rawDir = if (sl == 0) "/" else strSlice(path, 0, sl);
+            let base = strSlice(path, sl + 1, n);
+            let fullDir =
+                if (strLen(rawDir) > 0 && strByteAt(rawDir, 0) != 47 && strLen(cwd) > 0) cwd + "/" + rawDir
+                else rawDir;
+            (fullDir, base)
+        }
+    }
+}
+
+pub def dbgAllocId(mctx: ModEmitCtx): Int = {
+    let id = cellGet(mctx.mcDbgNextId);
+    cellSet(mctx.mcDbgNextId, id + 1);
+    id
+}
+
+pub def dbgEmitNode(mctx: ModEmitCtx, id: Int, body: String): Void = {
+    bufPushStr(mctx.mcDbgDecls, "!");
+    bufPushStr(mctx.mcDbgDecls, intToStr(id));
+    bufPushStr(mctx.mcDbgDecls, " = ");
+    bufPushStr(mctx.mcDbgDecls, body);
+    bufPushByte(mctx.mcDbgDecls, 10)
+}
+
+def dbgGetOrCreateFile(mctx: ModEmitCtx, fileId: Int): Int = {
+    let key = intToStr(fileId);
+    match strMapGet(mctx.mcDbgFileIds, key) {
+        Some(id) -> id,
+        None -> {
+            let sfPath = match diagGetFile(fileId) {
+                Some(sf) -> sf.sfPath,
+                None -> "<unknown>",
+            };
+            let (dir, fname) = splitDbgPath(sfPath, mctx.mcDbgCwd);
+            let id = dbgAllocId(mctx);
+            dbgEmitNode(mctx, id, "!DIFile(filename: \"" + escapeDbgStr(fname) + "\", directory: \"" + escapeDbgStr(dir) + "\")");
+            strMapInsert(mctx.mcDbgFileIds, key, id);
+            id
+        },
+    }
+}
+
+pub def dbgInitModule(mctx: ModEmitCtx, primaryFileId: Int): Void =
+    if (mctx.mcDebug) {
+        let cuId = dbgAllocId(mctx);
+        let fileNodeId = dbgGetOrCreateFile(mctx, primaryFileId);
+        let subTyId = dbgAllocId(mctx);
+        dbgEmitNode(mctx, cuId, "distinct !DICompileUnit(language: DW_LANG_C99, file: !" + intToStr(fileNodeId) + ", producer: \"geisha\", isOptimized: false, runtimeVersion: 0, emissionKind: FullDebug)");
+        dbgEmitNode(mctx, subTyId, "!DISubroutineType(types: !{null})");
+        cellSet(mctx.mcDbgCuId, cuId);
+        cellSet(mctx.mcDbgSubTyId, subTyId)
+    } else ()
+
+pub def dbgCreateSubprogram(mctx: ModEmitCtx, displayName: String, linkageName: String, sp: Span): (Int, Int, Int) = {
+    let diFileId = dbgGetOrCreateFile(mctx, sp.fileId);
+    let (line0, _) = diagSpanLineCol(sp);
+    let ln = if (line0 > 0) line0 else 1;
+    let spId = dbgAllocId(mctx);
+    let body =
+        "distinct !DISubprogram(name: \"" + escapeDbgStr(displayName)
+        + "\", linkageName: \"" + escapeDbgStr(linkageName)
+        + "\", scope: !" + intToStr(diFileId)
+        + ", file: !" + intToStr(diFileId)
+        + ", line: " + intToStr(ln)
+        + ", type: !" + intToStr(cellGet(mctx.mcDbgSubTyId))
+        + ", scopeLine: " + intToStr(ln)
+        + ", spFlags: DISPFlagDefinition, unit: !" + intToStr(cellGet(mctx.mcDbgCuId)) + ")";
+    dbgEmitNode(mctx, spId, body);
+    (spId, diFileId, ln)
+}
+
+def dbgGetOrCreateScopeForFile(mctx: ModEmitCtx, fctx: FnEmitCtx, srcFileId: Int): Int =
+    if (srcFileId == 0 || srcFileId == fctx.fcSrcFileId) fctx.fcSubprogramId
+    else {
+        let key = intToStr(fctx.fcSubprogramId) + ":" + intToStr(srcFileId);
+        match strMapGet(mctx.mcDbgLexFileIds, key) {
+            Some(id) -> id,
+            None -> {
+                let diFileId = dbgGetOrCreateFile(mctx, srcFileId);
+                let id = dbgAllocId(mctx);
+                dbgEmitNode(mctx, id, "!DILexicalBlockFile(scope: !" + intToStr(fctx.fcSubprogramId) + ", file: !" + intToStr(diFileId) + ", discriminator: 0)");
+                strMapInsert(mctx.mcDbgLexFileIds, key, id);
+                id
+            },
+        }
+    }
+
+pub def dbgGetOrCreateLoc(mctx: ModEmitCtx, fctx: FnEmitCtx, sp: Span): Int = {
+    let scopeId = dbgGetOrCreateScopeForFile(mctx, fctx, sp.fileId);
+    let (line0, col0) = diagSpanLineCol(sp);
+    let ln = if (line0 > 0) line0 else fctx.fcDefLine;
+    let col = if (line0 > 0) col0 else 1;
+    let key = intToStr(scopeId) + ":" + intToStr(ln) + ":" + intToStr(col);
+    match strMapGet(mctx.mcDbgLocCache, key) {
+        Some(id) -> id,
+        None -> {
+            let id = dbgAllocId(mctx);
+            dbgEmitNode(mctx, id, "!DILocation(line: " + intToStr(ln) + ", column: " + intToStr(col) + ", scope: !" + intToStr(scopeId) + ")");
+            strMapInsert(mctx.mcDbgLocCache, key, id);
+            id
+        },
+    }
+}
+
+def dbgEmitStructType(
+    mctx: ModEmitCtx,
+    structId: Int,
+    typeName: String,
+    fieldNames: List String,
+    fieldTys: List Type
+): Void = {
+    let memIdsRev: Cell (List String) = cellNew(Nil);
+    let off = cellNew(0);
+    let maxAl = cellNew(1);
+    let idx = cellNew(0);
+    let cf = cellNew(fieldTys);
+    let cn = cellNew(fieldNames);
+    while (match cellGet(cf) { Nil -> false, _ -> true }) {
+        match cellGet(cf) {
+            Cons(ft, rft) -> {
+                let fname = match cellGet(cn) {
+                    Cons(nm, rnm) -> { cellSet(cn, rnm); nm },
+                    Nil -> "_" + intToStr(cellGet(idx)),
+                };
+                let (fsz, fal) = typeSizeAndAlignFor(ft, mctx.mcPtrSize);
+                let alignedOff = alignUp(cellGet(off), fal);
+                let fDbgTy = dbgTypeForGeishaType(mctx, ft);
+                let memId = dbgAllocId(mctx);
+                let offClause = if (alignedOff > 0) ", offset: " + intToStr(alignedOff * 8) else "";
+                dbgEmitNode(
+                    mctx,
+                    memId,
+                    "!DIDerivedType(tag: DW_TAG_member, name: \"" + escapeDbgStr(fname)
+                    + "\", scope: !" + intToStr(structId)
+                    + ", baseType: !" + intToStr(fDbgTy)
+                    + ", size: " + intToStr(fsz * 8)
+                    + offClause + ")"
+                );
+                cellSet(memIdsRev, Cons("!" + intToStr(memId), cellGet(memIdsRev)));
+                cellSet(off, alignedOff + fsz);
+                if (fal > cellGet(maxAl)) cellSet(maxAl, fal) else ();
+                cellSet(idx, cellGet(idx) + 1);
+                cellSet(cf, rft)
+            },
+            Nil -> (),
+        }
+    };
+    let totalBytes = alignUp(cellGet(off), cellGet(maxAl));
+    let totalBits = if (totalBytes > 0) totalBytes * 8 else 8;
+    let elemsId = dbgAllocId(mctx);
+    dbgEmitNode(mctx, elemsId, "!{" + strJoin(listRev(cellGet(memIdsRev)), ", ") + "}");
+    dbgEmitNode(
+        mctx,
+        structId,
+        "distinct !DICompositeType(tag: DW_TAG_structure_type, name: \"" + escapeDbgStr(typeName)
+        + "\", size: " + intToStr(totalBits)
+        + ", elements: !" + intToStr(elemsId) + ")"
+    )
+}
+
+def dbgTypeForGeishaType(mctx: ModEmitCtx, ty: Type): Int = {
+    let key = typeToString(ty);
+    match strMapGet(mctx.mcDbgTypeCache, key) {
+        Some(id) -> id,
+        None -> {
+            let ptrBits = mctx.mcPtrSize * 8;
+            match ty {
+                TyVoid -> {
+                    let id = dbgAllocId(mctx);
+                    dbgEmitNode(mctx, id, "!DIBasicType(name: \"Void\", size: 8, encoding: DW_ATE_unsigned)");
+                    strMapInsert(mctx.mcDbgTypeCache, key, id);
+                    id
+                },
+                TyCon(n) ->
+                    if (n == "Int") {
+                        let id = dbgAllocId(mctx);
+                        dbgEmitNode(mctx, id, "!DIBasicType(name: \"Int\", size: 32, encoding: DW_ATE_signed)");
+                        strMapInsert(mctx.mcDbgTypeCache, key, id);
+                        id
+                    } else if (n == "Int64") {
+                        let id = dbgAllocId(mctx);
+                        dbgEmitNode(mctx, id, "!DIBasicType(name: \"Int64\", size: 64, encoding: DW_ATE_signed)");
+                        strMapInsert(mctx.mcDbgTypeCache, key, id);
+                        id
+                    } else if (n == "Float") {
+                        let id = dbgAllocId(mctx);
+                        dbgEmitNode(mctx, id, "!DIBasicType(name: \"Float\", size: 64, encoding: DW_ATE_float)");
+                        strMapInsert(mctx.mcDbgTypeCache, key, id);
+                        id
+                    } else if (n == "Float32") {
+                        let id = dbgAllocId(mctx);
+                        dbgEmitNode(mctx, id, "!DIBasicType(name: \"Float32\", size: 32, encoding: DW_ATE_float)");
+                        strMapInsert(mctx.mcDbgTypeCache, key, id);
+                        id
+                    } else if (n == "Bool") {
+                        let id = dbgAllocId(mctx);
+                        dbgEmitNode(mctx, id, "!DIBasicType(name: \"Bool\", size: 8, encoding: DW_ATE_boolean)");
+                        strMapInsert(mctx.mcDbgTypeCache, key, id);
+                        id
+                    } else if (n == "Char") {
+                        let id = dbgAllocId(mctx);
+                        dbgEmitNode(mctx, id, "!DIBasicType(name: \"Char\", size: 8, encoding: DW_ATE_signed_char)");
+                        strMapInsert(mctx.mcDbgTypeCache, key, id);
+                        id
+                    } else if (n == "Void") {
+                        let id = dbgAllocId(mctx);
+                        dbgEmitNode(mctx, id, "!DIBasicType(name: \"Void\", size: 8, encoding: DW_ATE_unsigned)");
+                        strMapInsert(mctx.mcDbgTypeCache, key, id);
+                        id
+                    } else if (n == "String") {
+                        let charId = dbgTypeForGeishaType(mctx, TyCon("Char"));
+                        let ptrId = dbgAllocId(mctx);
+                        dbgEmitNode(mctx, ptrId, "!DIDerivedType(tag: DW_TAG_pointer_type, baseType: !" + intToStr(charId) + ", size: " + intToStr(ptrBits) + ")");
+                        let tdId = dbgAllocId(mctx);
+                        dbgEmitNode(mctx, tdId, "!DIDerivedType(tag: DW_TAG_typedef, name: \"String\", baseType: !" + intToStr(ptrId) + ")");
+                        strMapInsert(mctx.mcDbgTypeCache, key, tdId);
+                        tdId
+                    } else {
+                        dbgTypeForAdtOrOpaque(mctx, ty, key, ptrBits)
+                    },
+                TyTuple(elems) -> {
+                    let structId = dbgAllocId(mctx);
+                    strMapInsert(mctx.mcDbgTypeCache, key, structId);
+                    dbgEmitStructType(mctx, structId, key, Nil, elems);
+                    structId
+                },
+                TyComp(_, elemTy) -> match parseSimdType(ty) {
+                    Some(si) -> {
+                        let id = dbgAllocId(mctx);
+                        dbgEmitNode(mctx, id, "!DIBasicType(name: \"" + escapeDbgStr(key) + "\", size: " + intToStr(si.siTotalBytes * 8) + ", encoding: DW_ATE_unsigned)");
+                        strMapInsert(mctx.mcDbgTypeCache, key, id);
+                        id
+                    },
+                    None -> {
+                        let base = getCompBaseName(ty);
+                        if (base == "Cell") {
+                            let ptrId = dbgAllocId(mctx);
+                            strMapInsert(mctx.mcDbgTypeCache, key, ptrId);
+                            let innerId = dbgTypeForGeishaType(mctx, elemTy);
+                            dbgEmitNode(mctx, ptrId, "!DIDerivedType(tag: DW_TAG_pointer_type, baseType: !" + intToStr(innerId) + ", size: " + intToStr(ptrBits) + ")");
+                            ptrId
+                        } else if (base == "MutArray" || base == "ImmArray") {
+                            let ptrId = dbgAllocId(mctx);
+                            strMapInsert(mctx.mcDbgTypeCache, key, ptrId);
+                            let structId = dbgAllocId(mctx);
+                            dbgEmitStructType(mctx, structId, "gs_array<" + typeToString(elemTy) + ">", ["len", "elem0"], [TyCon("Int64"), elemTy]);
+                            dbgEmitNode(mctx, ptrId, "!DIDerivedType(tag: DW_TAG_pointer_type, baseType: !" + intToStr(structId) + ", size: " + intToStr(ptrBits) + ")");
+                            ptrId
+                        } else {
+                            dbgTypeForAdtOrOpaque(mctx, ty, key, ptrBits)
+                        }
+                    },
+                },
+                _ -> {
+                    let id = dbgAllocId(mctx);
+                    dbgEmitNode(mctx, id, "!DIDerivedType(tag: DW_TAG_pointer_type, baseType: null, size: " + intToStr(ptrBits) + ")");
+                    strMapInsert(mctx.mcDbgTypeCache, key, id);
+                    id
+                },
+            }
+        },
+    }
+}
+
+def buildUnboxedDbgFieldNames(vs: List UnboxedVariantSlice): List String = {
+    let rev: Cell (List String) = cellNew(["tag"]);
+    let cv = cellNew(vs);
+    while (match cellGet(cv) { Nil -> false, _ -> true }) {
+        match cellGet(cv) {
+            Cons(s, r) -> {
+                let k = cellNew(0);
+                let cf = cellNew(s.uvFieldTys);
+                while (match cellGet(cf) { Nil -> false, _ -> true }) {
+                    match cellGet(cf) {
+                        Cons(_, fr) -> {
+                            let idx = cellGet(k);
+                            cellSet(rev, Cons("v" + intToStr(s.uvTag) + "_" + intToStr(idx), cellGet(rev)));
+                            cellSet(k, idx + 1);
+                            cellSet(cf, fr)
+                        },
+                        Nil -> (),
+                    }
+                };
+                cellSet(cv, r)
+            },
+            Nil -> (),
+        }
+    };
+    listRev(cellGet(rev))
+}
+
+def dbgTypeForAdtOrOpaque(mctx: ModEmitCtx, ty: Type, key: String, ptrBits: Int): Int =
+    match unboxedAdtSpec(ty) {
+        Some(spec) -> {
+            let structId = dbgAllocId(mctx);
+            strMapInsert(mctx.mcDbgTypeCache, key, structId);
+            if (!spec.uaHasTag) {
+                let adtBase = getCompBaseName(ty);
+                let fnames = match strMapGet(mctx.mcAdtReg, adtBase) {
+                    Some(ainfo) -> match ainfo.variants {
+                        Cons(v, _) -> match v.fieldNames { Some(ns) -> ns, None -> Nil },
+                        Nil -> Nil,
+                    },
+                    None -> Nil,
+                };
+                dbgEmitStructType(mctx, structId, key, fnames, spec.uaFlatFields)
+            } else {
+                dbgEmitStructType(mctx, structId, "gs_val_adt<" + key + ">", buildUnboxedDbgFieldNames(spec.uaVariants), spec.uaFlatFields)
+            };
+            structId
+        },
+        None ->
+            if (isAdtGeishaType(ty)) {
+                let ptrId = dbgAllocId(mctx);
+                strMapInsert(mctx.mcDbgTypeCache, key, ptrId);
+                let structId = dbgAllocId(mctx);
+                let adtBase = getCompBaseName(ty);
+                let targs = extractTypeArgs(ty);
+                let (_, _, maxAlign) = getAdtStorageLayout(mctx.mcAdtReg, adtBase, targs, mctx.mcPtrSize);
+                let payTy = if (maxAlign >= 8) TyCon("Int64") else TyCon("Int");
+                dbgEmitStructType(mctx, structId, "gs_adt<" + key + ">", ["tag", "payload"], [TyCon("Int"), payTy]);
+                dbgEmitNode(mctx, ptrId, "!DIDerivedType(tag: DW_TAG_pointer_type, baseType: !" + intToStr(structId) + ", size: " + intToStr(ptrBits) + ")");
+                ptrId
+            } else {
+                let id = dbgAllocId(mctx);
+                dbgEmitNode(mctx, id, "!DIDerivedType(tag: DW_TAG_pointer_type, baseType: null, size: " + intToStr(ptrBits) + ")");
+                strMapInsert(mctx.mcDbgTypeCache, key, id);
+                id
+            },
+    }
+
+pub def dbgEmitLocalVar(
+    mctx: ModEmitCtx,
+    fctx: FnEmitCtx,
+    varName: String,
+    varTy: Type,
+    slotPtr: String,
+    sp: Span,
+    argNum: Int
+): Void =
+    if (mctx.mcDebug && fctx.fcDebug && fctx.fcSubprogramId >= 0 && strLen(varName) > 0 && strByteAt(varName, 0) != 46) {
+        let bb = vecGetOr(fctx.fcBlocks, cellGet(fctx.fcCurBlk), fctx.fcDummyBlk);
+        if (!cellGet(bb.bbTerm)) {
+            let varDbgTy = dbgTypeForGeishaType(mctx, varTy);
+            let (line0, _) = diagSpanLineCol(sp);
+            let ln = if (line0 > 0) line0 else fctx.fcDefLine;
+            let argClause = if (argNum > 0) ", arg: " + intToStr(argNum) else "";
+            let varId = dbgAllocId(mctx);
+            dbgEmitNode(
+                mctx,
+                varId,
+                "!DILocalVariable(name: \"" + escapeDbgStr(varName) + "\"" + argClause
+                + ", scope: !" + intToStr(fctx.fcSubprogramId)
+                + ", file: !" + intToStr(fctx.fcDiFileId)
+                + ", line: " + intToStr(ln)
+                + ", type: !" + intToStr(varDbgTy) + ")"
+            );
+            let locId = dbgGetOrCreateLoc(mctx, fctx, sp);
+            bufPushStr(bb.bbInstrs, "  call void @llvm.dbg.declare(metadata ptr ");
+            bufPushStr(bb.bbInstrs, slotPtr);
+            bufPushStr(bb.bbInstrs, ", metadata !");
+            bufPushStr(bb.bbInstrs, intToStr(varId));
+            bufPushStr(bb.bbInstrs, ", metadata !DIExpression()), !dbg !");
+            bufPushStr(bb.bbInstrs, intToStr(locId));
+            bufPushByte(bb.bbInstrs, 10)
+        } else ()
+    } else ()
+
+pub def newFnEmitCtx(fnName: String): FnEmitCtx = newFnEmitCtxWithScopes(fnName, None)
+
+def newFnEmitCtxWithScopes(fnName: String, scopes: Option (StrMap ScopedAllocPlan)): FnEmitCtx = {
+    let blks: Vec BasicBlockBuf = vecNew();
+    let entryBb = MkBlockBuf { bbLabel: "entry", bbInstrs: bufNew(), bbTerm: cellNew(false) };
+    vecPush(blks, entryBb);
+    MkFnEmitCtx {
+        fcName: fnName,
+        fcScopePlans: cellNew(scopes),
+        fcRegionScopes: cellNew(Nil),
+        fcRegions: cellNew(Nil),
+        fcContainerSlots: cellNew(None),
+        fcContainerPlan: cellNew(None),
+        fcRegCnt: cellNew(0),
+        fcBlkCnt: cellNew(0),
+        fcAllocas: bufNew(),
+        fcBlocks: blks,
+        fcCurBlk: cellNew(0),
+        fcPendingLet: cellNew(None),
+        fcDummyBlk: entryBb,
+        fcDebug: false,
+        fcSubprogramId: -1,
+        fcSrcFileId: 0,
+        fcDiFileId: -1,
+        fcDefLine: 1,
+        fcCurLocId: cellNew(-1),
+        fcCurSpan: cellNew(emptySpan()),
+        fcVerifiedSafe: strMapContains(cellGet(gVerifiedSafeFns), fnName),
+    }
+}
+
+def dbgGetOrCreatePrologueLoc(mctx: ModEmitCtx, scopeId: Int): Int = {
+    let key = intToStr(scopeId) + ":0:0";
+    match strMapGet(mctx.mcDbgLocCache, key) {
+        Some(id) -> id,
+        None -> {
+            let id = dbgAllocId(mctx);
+            dbgEmitNode(mctx, id, "!DILocation(line: 0, column: 0, scope: !" + intToStr(scopeId) + ")");
+            strMapInsert(mctx.mcDbgLocCache, key, id);
+            id
+        },
+    }
+}
+
+pub def newFnEmitCtxDebug(mctx: ModEmitCtx, fnName: String, displayName: String, linkageName: String, sp: Span): FnEmitCtx = {
+    let scopes = strMapGet(mctx.mcEscape.escFnScopedAllocs, fnName);
+    if (!mctx.mcDebug) newFnEmitCtxWithScopes(fnName, scopes)
+    else {
+        let blks: Vec BasicBlockBuf = vecNew();
+        let entryBb = MkBlockBuf { bbLabel: "entry", bbInstrs: bufNew(), bbTerm: cellNew(false) };
+        vecPush(blks, entryBb);
+        let (spId, diFileId, defLine) = dbgCreateSubprogram(mctx, displayName, linkageName, sp);
+        let fctx = MkFnEmitCtx {
+            fcName: fnName,
+            fcScopePlans: cellNew(scopes),
+            fcRegionScopes: cellNew(Nil),
+            fcRegions: cellNew(Nil),
+            fcContainerSlots: cellNew(None),
+            fcContainerPlan: cellNew(None),
+            fcRegCnt: cellNew(0),
+            fcBlkCnt: cellNew(0),
+            fcAllocas: bufNew(),
+            fcBlocks: blks,
+            fcCurBlk: cellNew(0),
+            fcPendingLet: cellNew(None),
+            fcDummyBlk: entryBb,
+            fcDebug: true,
+            fcSubprogramId: spId,
+            fcSrcFileId: sp.fileId,
+            fcDiFileId: diFileId,
+            fcDefLine: defLine,
+            fcCurLocId: cellNew(-1),
+            fcCurSpan: cellNew(sp),
+            fcVerifiedSafe: strMapContains(cellGet(gVerifiedSafeFns), fnName),
+        };
+        let prologueLoc = dbgGetOrCreatePrologueLoc(mctx, spId);
+        cellSet(fctx.fcCurLocId, prologueLoc);
+        fctx
+    }
+}
+
+def freshReg(fctx: FnEmitCtx): String
+    requires cellGet(fctx.fcRegCnt) >= 0
+    ensures r -> cellGet(fctx.fcRegCnt) > 0 && strLen(r) >= 3
+= {
+    let n = cellGet(fctx.fcRegCnt) + 1;
+    cellSet(fctx.fcRegCnt, n);
+    "%r" + intToStr(n)
+}
+
+pub def appendBlock(fctx: FnEmitCtx, prefix: String): Int
+    requires cellGet(fctx.fcBlkCnt) >= 0
+    ensures idx -> idx >= 0 && cellGet(fctx.fcBlkCnt) > 0
+= {
+    let n = cellGet(fctx.fcBlkCnt) + 1;
+    cellSet(fctx.fcBlkCnt, n);
+    let lbl = prefix + "." + intToStr(n);
+    let idx = vecLen(fctx.fcBlocks);
+    vecPush(fctx.fcBlocks, MkBlockBuf { bbLabel: lbl, bbInstrs: bufNew(), bbTerm: cellNew(false) });
+    idx
+}
+
+pub def setInsertBlock(fctx: FnEmitCtx, blkIdx: Int): Void =
+    cellSet(fctx.fcCurBlk, blkIdx)
+
+pub def getInsertBlock(fctx: FnEmitCtx): Int =
+    cellGet(fctx.fcCurBlk)
+
+pub def blockLabel(fctx: FnEmitCtx, blkIdx: Int): String = {
+    let bb = vecGetOr(fctx.fcBlocks, blkIdx, fctx.fcDummyBlk);
+    bb.bbLabel
+}
+
+pub def curBlockHasTerm(fctx: FnEmitCtx): Bool = {
+    let bb = vecGetOr(fctx.fcBlocks, cellGet(fctx.fcCurBlk), fctx.fcDummyBlk);
+    cellGet(bb.bbTerm)
+}
+
+pub def emitLine(fctx: FnEmitCtx, line: String): Void = {
+    let bb = vecGetOr(fctx.fcBlocks, cellGet(fctx.fcCurBlk), fctx.fcDummyBlk);
+    if (!cellGet(bb.bbTerm)) {
+        bufPushStr(bb.bbInstrs, "  ");
+        bufPushStr(bb.bbInstrs, line);
+        if (fctx.fcDebug) {
+            let loc = cellGet(fctx.fcCurLocId);
+            if (loc >= 0) {
+                bufPushStr(bb.bbInstrs, ", !dbg !");
+                bufPushStr(bb.bbInstrs, intToStr(loc))
+            } else ()
+        } else ();
+        bufPushByte(bb.bbInstrs, 10)
+    } else ()
+}
+
+pub def emitTermLine(fctx: FnEmitCtx, line: String): Void = {
+    let bb = vecGetOr(fctx.fcBlocks, cellGet(fctx.fcCurBlk), fctx.fcDummyBlk);
+    if (!cellGet(bb.bbTerm)) {
+        bufPushStr(bb.bbInstrs, "  ");
+        bufPushStr(bb.bbInstrs, line);
+        if (fctx.fcDebug) {
+            let loc = cellGet(fctx.fcCurLocId);
+            if (loc >= 0) {
+                bufPushStr(bb.bbInstrs, ", !dbg !");
+                bufPushStr(bb.bbInstrs, intToStr(loc))
+            } else ()
+        } else ();
+        bufPushByte(bb.bbInstrs, 10);
+        cellSet(bb.bbTerm, true)
+    } else ()
+}
+
+pub def emitAssign(fctx: FnEmitCtx, rhs: String): String = {
+    let reg = freshReg(fctx);
+    emitLine(fctx, reg + " = " + rhs);
+    reg
+}
+
+pub def emitEntryAlloca(fctx: FnEmitCtx, llvmTy: String): String = {
+    let reg = freshReg(fctx);
+    bufPushStr(fctx.fcAllocas, "  ");
+    bufPushStr(fctx.fcAllocas, reg);
+    bufPushStr(fctx.fcAllocas, " = alloca ");
+    bufPushStr(fctx.fcAllocas, llvmTy);
+    bufPushByte(fctx.fcAllocas, 10);
+    reg
+}
+
+pub def emitBr(fctx: FnEmitCtx, targetBlk: Int): Void =
+    emitTermLine(fctx, "br label %" + blockLabel(fctx, targetBlk))
+
+pub def emitCondBr(fctx: FnEmitCtx, condVal: String, thenBlk: Int, elseBlk: Int): Void =
+    emitTermLine(fctx, "br i1 " + condVal + ", label %" + blockLabel(fctx, thenBlk) + ", label %" + blockLabel(fctx, elseBlk))
+
+pub def emitStructFieldPtr(fctx: FnEmitCtx, structTy: String, basePtr: String, fieldIdx: Int): String =
+    emitAssign(fctx, "getelementptr inbounds " + structTy + ", ptr " + basePtr + ", i32 0, i32 " + intToStr(fieldIdx))
+
+pub def emitGep(fctx: FnEmitCtx, elemTy: String, basePtr: String, idx64Val: String): String =
+    emitAssign(fctx, "getelementptr " + elemTy + ", ptr " + basePtr + ", i64 " + idx64Val)
+
+def isLlvmVectorType(llvmTy: String): Bool =
+    strLen(llvmTy) > 0 && strByteAt(llvmTy, 0) == 60
+
+pub def emitLoad(fctx: FnEmitCtx, llvmTy: String, ptrVal: String): String =
+    if (isLlvmVectorType(llvmTy)) {
+        emitAssign(fctx, "load " + llvmTy + ", ptr " + ptrVal + ", align " + intToStr(cellGet(gActivePtrSize)))
+    } else {
+        emitAssign(fctx, "load " + llvmTy + ", ptr " + ptrVal)
+    }
+
+pub def emitStore(fctx: FnEmitCtx, llvmTy: String, val: String, ptrVal: String): Void = {
+    let normVal = if (llvmTy == "ptr" && val == "0") "null" else val;
+    if (isLlvmVectorType(llvmTy)) {
+        emitLine(fctx, "store " + llvmTy + " " + normVal + ", ptr " + ptrVal + ", align " + intToStr(cellGet(gActivePtrSize)))
+    } else {
+        emitLine(fctx, "store " + llvmTy + " " + normVal + ", ptr " + ptrVal)
+    }
+}
+
+pub def packStructFieldVal(fctx: FnEmitCtx, ty: Type, val: String): String = match parseSimdType(ty) {
+    None -> val,
+    Some(si) -> {
+        let is32 = cellGet(gActivePtrSize) == 4;
+        let wordTy = if (is32) "i32" else "i64";
+        let words = if (is32) (si.siTotalBytes / 4) else (si.siTotalBytes / 8);
+        let vecWordTy = "<" + intToStr(words) + " x " + wordTy + ">";
+        let arrTy = "[" + intToStr(words) + " x " + wordTy + "]";
+        let vw = if (si.siVecLlvm == vecWordTy) val else emitAssign(fctx, "bitcast " + si.siVecLlvm + " " + val + " to " + vecWordTy);
+        let agg = cellNew("undef");
+        let i = cellNew(0);
+        while (cellGet(i) < words) {
+            let k = cellGet(i);
+            let w = emitAssign(fctx, "extractelement " + vecWordTy + " " + vw + ", i32 " + intToStr(k));
+            cellSet(agg, emitAssign(fctx, "insertvalue " + arrTy + " " + cellGet(agg) + ", " + wordTy + " " + w + ", " + intToStr(k)));
+            cellSet(i, k + 1)
+        };
+        cellGet(agg)
+    },
+}
+
+pub def unpackStructFieldVal(fctx: FnEmitCtx, ty: Type, rawVal: String): String = match parseSimdType(ty) {
+    None -> rawVal,
+    Some(si) -> {
+        let is32 = cellGet(gActivePtrSize) == 4;
+        let wordTy = if (is32) "i32" else "i64";
+        let words = if (is32) (si.siTotalBytes / 4) else (si.siTotalBytes / 8);
+        let vecWordTy = "<" + intToStr(words) + " x " + wordTy + ">";
+        let arrTy = "[" + intToStr(words) + " x " + wordTy + "]";
+        let vw = cellNew("undef");
+        let i = cellNew(0);
+        while (cellGet(i) < words) {
+            let k = cellGet(i);
+            let w = emitAssign(fctx, "extractvalue " + arrTy + " " + rawVal + ", " + intToStr(k));
+            cellSet(vw, emitAssign(fctx, "insertelement " + vecWordTy + " " + cellGet(vw) + ", " + wordTy + " " + w + ", i32 " + intToStr(k)));
+            cellSet(i, k + 1)
+        };
+        let packedVec = cellGet(vw);
+        if (si.siVecLlvm == vecWordTy) packedVec
+        else emitAssign(fctx, "bitcast " + vecWordTy + " " + packedVec + " to " + si.siVecLlvm)
+    },
+}
+
+pub def ensureLlvmIntrinsicDecl(mctx: ModEmitCtx, symName: String, declLine: String): Void = {
+    let key = "intrin:" + symName;
+    match strMapGet(mctx.mcConstPool, key) {
+        Some(_) -> (),
+        None -> {
+            strMapInsert(mctx.mcConstPool, key, symName);
+            bufPushStr(mctx.mcStrDecls, declLine);
+            bufPushByte(mctx.mcStrDecls, 10)
+        },
+    }
+}
+
+pub def flushFunctionToBuf(out: StringBuf, header: String, fctx: FnEmitCtx): Void = {
+    bufPushStr(out, header);
+    if (fctx.fcDebug && fctx.fcSubprogramId >= 0) {
+        bufPushStr(out, " !dbg !");
+        bufPushStr(out, intToStr(fctx.fcSubprogramId))
+    } else ();
+    bufPushStr(out, " {\nentry:\n");
+    bufPushBuf(out, fctx.fcAllocas);
+    let entryBb = vecGetOr(fctx.fcBlocks, 0, fctx.fcDummyBlk);
+    bufPushBuf(out, entryBb.bbInstrs);
+    let total = vecLen(fctx.fcBlocks);
+    let i = cellNew(1);
+    while (cellGet(i) < total) {
+        let bb = vecGetOr(fctx.fcBlocks, cellGet(i), fctx.fcDummyBlk);
+        bufPushByte(out, 10);
+        bufPushStr(out, bb.bbLabel);
+        bufPushStr(out, ":\n");
+        bufPushBuf(out, bb.bbInstrs);
+        cellSet(i, cellGet(i) + 1)
+    };
+    bufPushStr(out, "}\n\n")
+}
+
+// ============================================================================
+// Lexical Symbol Table Lookup & Global String Pool
+// ============================================================================
+
+pub def lookupGlobalSlot(mctx: ModEmitCtx, name: String): Option VarSlot =
+    match strMapGet(mctx.mcGlobalSlots, name) {
+        Some(s) -> {
+            if (mctx.mcMultiCgu && !mctx.mcIsBootCgu && !strMapContains(mctx.mcUsedGlobalSet, name)) {
+                strMapInsert(mctx.mcUsedGlobalSet, name, true);
+                cellSet(mctx.mcUsedGlobalList, Cons(name, cellGet(mctx.mcUsedGlobalList)))
+            } else ();
+            Some(s)
+        },
+        None -> None,
+    }
+
+pub def lookupVarSlot(locals: List (String, VarSlot), mctx: ModEmitCtx, name: String): Option VarSlot =
+    match lookupLocalSlot(locals, name) {
+        Some(s) -> Some(s),
+        None -> lookupGlobalSlot(mctx, name),
+    }
+
+def lookupLocalSlot(locals: List (String, VarSlot), name: String): Option VarSlot = match locals {
+    Nil -> None,
+    Cons((k, v), r) -> if (k == name) Some(v) else lookupLocalSlot(r, name),
+}
+
+def emitGlobalStringConst(mctx: ModEmitCtx, s: String): String =
+    match strMapGet(mctx.mcStrPool, s) {
+        Some(existing) -> existing,
+        None -> {
+            let id = cellGet(mctx.mcStrCnt);
+            cellSet(mctx.mcStrCnt, id + 1);
+            let sym = "@.str." + intToStr(id);
+            let byteLen = strLen(s) + 1;
+            bufPushStr(mctx.mcStrDecls, sym);
+            bufPushStr(mctx.mcStrDecls, " = private unnamed_addr constant [");
+            bufPushStr(mctx.mcStrDecls, intToStr(byteLen));
+            bufPushStr(mctx.mcStrDecls, " x i8] ");
+            bufPushStr(mctx.mcStrDecls, encodeLlvmCString(s));
+            bufPushStr(mctx.mcStrDecls, ", align 1\n");
+            strMapInsert(mctx.mcStrPool, s, sym);
+            sym
+        },
+    }
+
+pub def emitNullaryAdtConst(mctx: ModEmitCtx, tag: Int): String = {
+    let tagStr = intToStr(tag);
+    let key = "adt:" + tagStr;
+    match strMapGet(mctx.mcConstPool, key) {
+        Some(sym) -> sym,
+        None -> {
+            let sym = "@.adt.tag." + tagStr;
+            bufPushStr(mctx.mcStrDecls, sym);
+            bufPushStr(mctx.mcStrDecls, " = private unnamed_addr constant { i32 } { i32 ");
+            bufPushStr(mctx.mcStrDecls, tagStr);
+            bufPushStr(mctx.mcStrDecls, " }, align 4\n");
+            strMapInsert(mctx.mcConstPool, key, sym);
+            sym
+        },
+    }
+}
+
+pub def emitStaticClosureConst(mctx: ModEmitCtx, entryName: String): String = {
+    let key = "cls:" + entryName;
+    match strMapGet(mctx.mcConstPool, key) {
+        Some(sym) -> sym,
+        None -> {
+            let id = cellGet(mctx.mcConstCnt);
+            cellSet(mctx.mcConstCnt, id + 1);
+            let sym = "@.cls." + intToStr(id);
+            bufPushStr(mctx.mcStrDecls, sym);
+            if (mctx.mcIsWasm) {
+                bufPushStr(mctx.mcStrDecls, " = private unnamed_addr constant { ptr, i32, {} } { ptr ");
+                bufPushStr(mctx.mcStrDecls, geishaFnSym(mctx, entryName));
+                bufPushStr(mctx.mcStrDecls, ", i32 0, {} zeroinitializer }, align 8\n")
+            } else {
+                bufPushStr(mctx.mcStrDecls, " = private unnamed_addr constant { ptr, {} } { ptr ");
+                bufPushStr(mctx.mcStrDecls, geishaFnSym(mctx, entryName));
+                bufPushStr(mctx.mcStrDecls, ", {} zeroinitializer }, align 8\n")
+            };
+            strMapInsert(mctx.mcConstPool, key, sym);
+            sym
+        },
+    }
+}
+
+pub def genLit(mctx: ModEmitCtx, lit: Lit): String = match lit {
+    LitInt(i) -> intToStr(i),
+    LitFloat(f) -> floatToHex16(f),
+    LitChar(c) -> intToStr(c & 255),
+    LitBool(b) -> if (b) "true" else "false",
+    LitUnit -> "0",
+    LitStr(s) -> emitGlobalStringConst(mctx, s),
+}
+
+// ============================================================================
+// GC Safepoint Poll & Concurrency Helpers (`box`, `unbox`, Trampolines)
+// ============================================================================
+
+pub def emitInlineWriteBarrier(fctx: FnEmitCtx, containerPtr: String): Void = {
+    let hdrPtr = emitAssign(fctx, "getelementptr i8, ptr " + containerPtr + ", i64 -8");
+    let hdrVal = emitAssign(fctx, "load atomic i64, ptr " + hdrPtr + " monotonic, align 8");
+    let bits = emitAssign(fctx, "and i64 " + hdrVal + ", 8388610");
+    let need = emitAssign(fctx, "icmp eq i64 " + bits + ", 8388608");
+    let slowBlk = appendBlock(fctx, "wb.slow");
+    let doneBlk = appendBlock(fctx, "wb.done");
+    emitCondBr(fctx, need, slowBlk, doneBlk);
+    setInsertBlock(fctx, slowBlk);
+    emitLine(fctx, "call void @gc_write_barrier(ptr " + containerPtr + ")");
+    emitBr(fctx, doneBlk);
+    setInsertBlock(fctx, doneBlk)
+}
+
+pub def emitGcSafepointPoll(mctx: ModEmitCtx, fctx: FnEmitCtx): Void =
+    if (mctx.mcIsWasm) ()
+    else {
+        let flag = emitAssign(fctx, "load atomic i32, ptr @__gs_gc_stw_requested monotonic, align 4");
+        let needSp = emitAssign(fctx, "icmp ne i32 " + flag + ", 0");
+        let slowBlk = appendBlock(fctx, "gc.sp.slow");
+        let contBlk = appendBlock(fctx, "gc.sp.cont");
+        emitCondBr(fctx, needSp, slowBlk, contBlk);
+
+        setInsertBlock(fctx, slowBlk);
+        emitLine(fctx, "call void @gc_safepoint_slow()");
+        emitBr(fctx, contBlk);
+
+        setInsertBlock(fctx, contBlk)
+    }
+
+def mangleConcTypeSym(ty: Type): String = match ty {
+    TyVoid -> "Void",
+    TyCon(n) -> replaceDotsUnderscore(n),
+    TyVar(v) -> "V_" + v,
+    TyTuple(es) -> "Tup" + intToStr(listLen(es)) + "_" + joinConcTypes(es),
+    TyArr(_, ps, r) -> "Fn" + intToStr(listLen(ps)) + "_" + joinConcTypes(ps) + "_to_" + mangleConcTypeSym(r),
+    TyComp(b, a) -> mangleConcTypeSym(b) + "_of_" + mangleConcTypeSym(a),
+}
+
+def joinConcTypes(ts: List Type): String = match ts {
+    Nil -> "",
+    Cons(h, Nil) -> mangleConcTypeSym(h),
+    Cons(h, t) -> mangleConcTypeSym(h) + "_" + joinConcTypes(t),
+}
+
+def replaceDotsUnderscore(s: String): String = {
+    let n = strLen(s);
+    let b = bufNew();
+    let i = cellNew(0);
+    while (cellGet(i) < n) {
+        let c = strByteAt(s, cellGet(i));
+        bufPushByte(b, if (c == 46) 95 else c);
+        cellSet(i, cellGet(i) + 1)
+    };
+    bufToString(b)
+}
+
+pub def boxGeishaValue(mctx: ModEmitCtx, fctx: FnEmitCtx, val: String, ty: Type): String =
+    if (isVoidGeishaType(ty)) "null"
+    else {
+        let elemLlvmTy = getValLlvmType(ty);
+        let (rawSz, _) = typeSizeAndAlign(ty);
+        let byteSz = if (rawSz < 8) 8 else rawSz;
+        let boxPtr = emitGcAllocForType(mctx, fctx, byteSz, ty);
+        emitStore(fctx, elemLlvmTy, val, boxPtr);
+        boxPtr
+    }
+
+pub def unboxGeishaValue(fctx: FnEmitCtx, boxPtr: String, ty: Type): String =
+    if (isVoidGeishaType(ty)) "0"
+    else emitLoad(fctx, getValLlvmType(ty), boxPtr)
+
+pub def emitNullableBoxToPair(fctx: FnEmitCtx, boxPtr: String, pairRetTy: Type): String = {
+    let elemTy = match pairRetTy {
+        TyTuple(Cons(_, Cons(et, _))) -> et,
+        _ -> TyVoid,
+    };
+    let pairLlvmTy = getValLlvmType(pairRetTy);
+    let elemLlvmTy = getValLlvmType(elemTy);
+    let hasVal = emitAssign(fctx, "icmp ne ptr " + boxPtr + ", null");
+
+    let someBlk = appendBlock(fctx, "conc.some");
+    let noneBlk = appendBlock(fctx, "conc.none");
+    let mergeBlk = appendBlock(fctx, "conc.merge");
+    emitCondBr(fctx, hasVal, someBlk, noneBlk);
+
+    setInsertBlock(fctx, someBlk);
+    let loadedVal = if (isVoidGeishaType(elemTy)) "0" else emitLoad(fctx, elemLlvmTy, boxPtr);
+    let someEnd = getInsertBlock(fctx);
+    emitBr(fctx, mergeBlk);
+
+    setInsertBlock(fctx, noneBlk);
+    let zeroVal = llvmZeroValue(elemLlvmTy);
+    let noneEnd = getInsertBlock(fctx);
+    emitBr(fctx, mergeBlk);
+
+    setInsertBlock(fctx, mergeBlk);
+    let valPhi = emitAssign(
+        fctx,
+        "phi " + elemLlvmTy + " [ " + loadedVal + ", %" + blockLabel(fctx, someEnd) + " ], [ " + zeroVal + ", %" + blockLabel(fctx, noneEnd) + " ]"
+    );
+    let agg0 = emitAssign(fctx, "insertvalue " + pairLlvmTy + " undef, i1 " + hasVal + ", 0");
+    let packedPhi = packStructFieldVal(fctx, elemTy, valPhi);
+    let fieldElemTy = getStructFieldLlvmType(elemTy);
+    emitAssign(fctx, "insertvalue " + pairLlvmTy + " " + agg0 + ", " + fieldElemTy + " " + packedPhi + ", 1")
+}
+
+pub def emitClosureFnSlot(mctx: ModEmitCtx, fctx: FnEmitCtx, clsPtr: String): String =
+    if (mctx.mcIsWasm) emitStructFieldPtr(fctx, "{ ptr, i32, {} }", clsPtr, 0)
+    else emitStructFieldPtr(fctx, "{ ptr, ptr }", clsPtr, 0)
+
+pub def emitClosureFvsPtr(mctx: ModEmitCtx, fctx: FnEmitCtx, clsPtr: String): String =
+    if (mctx.mcIsWasm) emitStructFieldPtr(fctx, "{ ptr, i32, {} }", clsPtr, 2)
+    else emitStructFieldPtr(fctx, "{ ptr, ptr }", clsPtr, 1)
+
+pub def getOrEmitThunkRunner(mctx: ModEmitCtx, retTy: Type): String = {
+    let rawSym = "__gs_thunk_runner__" + mangleConcTypeSym(retTy);
+    let sym = llvmSym(rawSym);
+    if (!strMapContains(mctx.mcSynthSet, rawSym)) {
+        strMapInsert(mctx.mcSynthSet, rawSym, true);
+        let rf = newFnEmitCtx(rawSym);
+        let fvsPtr = emitClosureFvsPtr(mctx, rf, "%cls_ptr");
+        let fnSlot = emitClosureFnSlot(mctx, rf, "%cls_ptr");
+        let fnEntry = emitLoad(rf, "ptr", fnSlot);
+        let retLlvm = getFnRetLlvmType(retTy);
+        let callVal =
+            if (retLlvm == "void") {
+                emitLine(rf, "call void " + fnEntry + "(ptr " + fvsPtr + ")");
+                "0"
+            } else {
+                emitAssign(rf, "call " + retLlvm + " " + fnEntry + "(ptr " + fvsPtr + ")")
+            };
+        let boxed =
+            if (isVoidGeishaType(retTy)) {
+                emitAssign(rf, "call ptr @gc_alloc_atomic_uninit(i64 8)")
+            } else {
+                boxGeishaValue(mctx, rf, callVal, retTy)
+            };
+        emitTermLine(rf, "ret ptr " + boxed);
+        flushFunctionToBuf(mctx.mcSynthFns, "define internal ptr " + sym + "(ptr %cls_ptr) nounwind", rf)
+    } else ();
+    sym
+}
+
+pub def getOrEmitActorRunner(mctx: ModEmitCtx, stateTy: Type, retTy: Type): String = {
+    let rawSym = "__gs_actor_runner__" + mangleConcTypeSym(stateTy) + "__" + mangleConcTypeSym(retTy);
+    let sym = llvmSym(rawSym);
+    if (!strMapContains(mctx.mcSynthSet, rawSym)) {
+        strMapInsert(mctx.mcSynthSet, rawSym, true);
+        let rf = newFnEmitCtx(rawSym);
+        let stVal = unboxGeishaValue(rf, "%state_box", stateTy);
+        let stLlvm = getValLlvmType(stateTy);
+        let fvsPtr = emitClosureFvsPtr(mctx, rf, "%cls_ptr");
+        let fnSlot = emitClosureFnSlot(mctx, rf, "%cls_ptr");
+        let fnEntry = emitLoad(rf, "ptr", fnSlot);
+        let retLlvm = getFnRetLlvmType(retTy);
+        let callVal =
+            if (retLlvm == "void") {
+                emitLine(rf, "call void " + fnEntry + "(" + stLlvm + " " + stVal + ", ptr " + fvsPtr + ")");
+                "0"
+            } else {
+                emitAssign(rf, "call " + retLlvm + " " + fnEntry + "(" + stLlvm + " " + stVal + ", ptr " + fvsPtr + ")")
+            };
+        let boxed =
+            if (isVoidGeishaType(retTy)) "null"
+            else boxGeishaValue(mctx, rf, callVal, retTy);
+        emitTermLine(rf, "ret ptr " + boxed);
+        flushFunctionToBuf(mctx.mcSynthFns, "define internal ptr " + sym + "(ptr %state_box, ptr %cls_ptr) nounwind", rf)
+    } else ();
+    sym
+}
+
+pub def getOrEmitTabulateRunner(mctx: ModEmitCtx, elemTy: Type): String = {
+    let rawSym = "__gs_tabulate_runner__" + mangleConcTypeSym(elemTy);
+    let sym = llvmSym(rawSym);
+    if (!strMapContains(mctx.mcSynthSet, rawSym)) {
+        strMapInsert(mctx.mcSynthSet, rawSym, true);
+        let rf = newFnEmitCtx(rawSym);
+        let elemLlvm = getValLlvmType(elemTy);
+        let retLlvm = getFnRetLlvmType(elemTy);
+        let fvsPtr = emitClosureFvsPtr(mctx, rf, "%cls_ptr");
+        let fnSlot = emitClosureFnSlot(mctx, rf, "%cls_ptr");
+        let fnEntry = emitLoad(rf, "ptr", fnSlot);
+        let elemsBase = emitGep(rf, "i8", "%arr_ptr", "8");
+        let idxSlot = emitEntryAlloca(rf, "i32");
+        emitStore(rf, "i32", "%lo", idxSlot);
+
+        let condBlk = appendBlock(rf, "tab.cond");
+        let bodyBlk = appendBlock(rf, "tab.body");
+        let doneBlk = appendBlock(rf, "tab.done");
+        emitBr(rf, condBlk);
+
+        setInsertBlock(rf, condBlk);
+        emitGcSafepointPoll(mctx, rf);
+        let curI = emitLoad(rf, "i32", idxSlot);
+        let more = emitAssign(rf, "icmp slt i32 " + curI + ", %hi");
+        emitCondBr(rf, more, bodyBlk, doneBlk);
+
+        setInsertBlock(rf, bodyBlk);
+        let callVal =
+            if (retLlvm == "void") {
+                emitLine(rf, "call void " + fnEntry + "(i32 " + curI + ", ptr " + fvsPtr + ")");
+                "0"
+            } else {
+                emitAssign(rf, "call " + retLlvm + " " + fnEntry + "(i32 " + curI + ", ptr " + fvsPtr + ")")
+            };
+        let i64Idx = emitAssign(rf, "sext i32 " + curI + " to i64");
+        let slotPtr = emitGep(rf, elemLlvm, elemsBase, i64Idx);
+        emitStore(rf, elemLlvm, callVal, slotPtr);
+        if (!mctx.mcIsWasm && !isNoscanElemType(elemTy)) {
+            emitInlineWriteBarrier(rf, "%arr_ptr")
+        } else ();
+        let nextI = emitAssign(rf, "add i32 " + curI + ", 1");
+        emitStore(rf, "i32", nextI, idxSlot);
+        emitBr(rf, condBlk);
+
+        setInsertBlock(rf, doneBlk);
+        emitTermLine(rf, "ret void");
+        flushFunctionToBuf(mctx.mcSynthFns, "define internal void " + sym + "(ptr %arr_ptr, i32 %lo, i32 %hi, ptr %cls_ptr) nounwind", rf)
+    } else ();
+    sym
+}
+
+
+pub verified def containerCellFlagOffset(payloadOffset: Int): Int
+    requires 0 <= payloadOffset && payloadOffset % 8 == 0
+    ensures flag -> flag < payloadOffset && flag % 8 == 0 && flag + 8 == payloadOffset
+= payloadOffset - 8
+
+def containerCellLlvmType(field: ContainerCell): String = "{ i64, " + getValLlvmType(field.ccPayloadTy) + " }"
+
+def containerCellPrefix(fctx: FnEmitCtx, payload: String): String =
+    emitGep(fctx, "i8", payload, intToStr(containerCellFlagOffset(0)))
+
+def containerCellLlvmTypes(cells: List ContainerCell): List String = match cells {
+    Nil -> Nil,
+    Cons(field, rest) ->
+        Cons(containerCellLlvmType(field), containerCellLlvmTypes(rest)),
+}
+
+def emitContainerSlots(
+    fctx: FnEmitCtx, out: StrMap String, recordTy: String, frame: String,
+    cells: List ContainerCell, index: Int
+): Void = match cells {
+    Nil -> (),
+    Cons(field, rest) -> {
+        let fieldPtr = emitStructFieldPtr(fctx, recordTy, frame, index);
+        let payload = emitStructFieldPtr(fctx, containerCellLlvmType(field), fieldPtr, 1);
+        emitStore(fctx, "i64", "0", containerCellPrefix(fctx, payload));
+        strMapInsert(out, field.ccName, payload);
+        emitContainerSlots(fctx, out, recordTy, frame, rest, index + 1)
+    },
+}
+
+def emitContainerGroups(fctx: FnEmitCtx, out: StrMap String, groups: List ContainerGroup): Void =
+    match groups {
+        Nil -> (),
+        Cons(group, rest) -> {
+            let ty = formatLlvmStructType(containerCellLlvmTypes(group.cgCells));
+            let frame = emitEntryAlloca(fctx, ty);
+            emitContainerSlots(fctx, out, ty, frame, group.cgCells, 0);
+            emitContainerGroups(fctx, out, rest)
+        },
+    }
+
+pub def regionHandle(regions: List (ScopeRegion, String), family: Type): Option (ScopeRegion, String) = match regions {
+    Nil -> None,
+    Cons((scope, handle), rest) -> if (typesEqual(scope.srFamily, family)) Some((scope, handle))
+        else regionHandle(rest, family),
+}
+
+pub def scopedRegion(fctx: FnEmitCtx, binding: String): Option ScopeRegion =
+    regionScopeNamed(cellGet(fctx.fcRegionScopes), binding)
+
+pub def enterRegion(fctx: FnEmitCtx, scope: ScopeRegion): String = {
+    let frame = if (scope.srScanned) {
+        let ptr = emitEntryAlloca(fctx, "{ ptr, ptr, ptr, ptr, i64 }");
+        emitLine(fctx, "call void @gs_region_scanned_enter(ptr " + ptr + ")");
+        ptr
+    } else {
+        let ptr = emitEntryAlloca(fctx, "{ ptr, ptr }");
+        emitStore(fctx, "{ ptr, ptr }", "zeroinitializer", ptr);
+        ptr
+    };
+    cellSet(fctx.fcRegions, Cons((scope, frame), cellGet(fctx.fcRegions)));
+    frame
+}
+
+pub def installRegionPlans(mctx: ModEmitCtx, fctx: FnEmitCtx, name: String): Void = {
+    match strMapGet(mctx.mcEscape.escRegionScopes, name) {
+        Some(scopes) -> cellSet(fctx.fcRegionScopes, scopes), None -> (),
+    };
+    match strMapGet(mctx.mcEscape.escRegionCallees, name) {
+        Some(callee) -> cellSet(fctx.fcRegions, [(callee, "%fvs")]),
+        None -> (),
+    }
+}
+
+pub def regionCallEnvironment(mctx: ModEmitCtx, fctx: FnEmitCtx, callee: String): String =
+    match cellGet(fctx.fcRegions) {
+        Nil -> "null",
+        regions -> match strMapGet(mctx.mcEscape.escRegionCallees, callee) {
+            None -> "null",
+            Some(plan) -> match regionHandle(regions, plan.srFamily) {
+                Some((_, handle)) -> handle, None -> "null",
+            },
+        },
+    }
+
+def regionLayoutForTag(layouts: List RegionVariantLayout, tag: Int): Option RegionVariantLayout = match layouts {
+    Cons(layout, rest) -> if (layout.rvlTag == tag) Some(layout) else regionLayoutForTag(rest, tag),
+    Nil -> None,
+}
+
+pub def emitRegionAlloc(fctx: FnEmitCtx, plan: ScopeRegion, handle: String, tag: Int): String =
+    match regionLayoutForTag(plan.srLayouts, tag) {
+        Some(layout) if (plan.srScanned) -> {
+            let header = regionNodeHeader(layout.rvlWords, layout.rvlOutbound);
+            emitAssign(fctx, "call ptr @gs_region_scanned_alloc(ptr " + handle + ", i64 " + i64ToStr(header) + ")")
+        },
+        Some(layout) -> emitAssign(fctx, "call ptr @gs_region_alloc(ptr " + handle + ", i64 "
+            + intToStr(layout.rvlWords * 8) + ")"),
+        // A missing entry is an inconsistent compiler plan. Fail closed
+        // instead of publishing a regional edge in a GC object.
+        None if (plan.srScanned) -> emitAssign(fctx, "call ptr @gs_region_scanned_alloc(ptr " + handle + ", i64 0)"),
+        None -> emitAssign(fctx, "call ptr @gs_region_alloc(ptr " + handle + ", i64 0)"),
+    }
+
+pub def installContainerPlan(mctx: ModEmitCtx, fctx: FnEmitCtx, fnName: String): Void =
+    match strMapGet(mctx.mcEscape.escContainerPlans, fnName) {
+        None -> (),
+        Some(plan) -> {
+            cellSet(fctx.fcContainerPlan, Some(plan));
+            match plan.cpGroups {
+                Nil -> (),
+                groups -> {
+                    let slots = strMapNew();
+                    emitContainerGroups(fctx, slots, groups);
+                    cellSet(fctx.fcContainerSlots, Some(slots))
+                },
+            }
+        },
+    }
+
+pub def containerSlot(fctx: FnEmitCtx, binding: Option String): Option String =
+    match (cellGet(fctx.fcContainerSlots), binding) {
+        (Some(slots), Some(name)) -> strMapGet(slots, name),
+        _ -> None,
+    }
+
+pub def isContainerCell(fctx: FnEmitCtx, name: String): Bool = match cellGet(fctx.fcContainerPlan) {
+    Some(plan) -> strMapContains(plan.cpStackCells, name),
+    None -> false,
+}
+
+pub def isOwnedCell(fctx: FnEmitCtx, name: String): Bool = match cellGet(fctx.fcContainerPlan) {
+    Some(plan) -> strMapContains(plan.cpOwnedCells, name),
+    None -> false,
+}
+
+pub def isOwnedValue(fctx: FnEmitCtx, name: String): Bool = match cellGet(fctx.fcContainerPlan) {
+    Some(plan) -> strMapContains(plan.cpOwnedValues, name),
+    None -> false,
+}
+
+def ownedMember(cells: List ContainerCell): Option ContainerCell = match cells {
+    Nil -> None,
+    Cons(field, rest) -> if (field.ccOwnedBuffer) Some(field) else ownedMember(rest),
+}
+
+def ownedGroupMember(groups: List ContainerGroup, binding: String): Option ContainerCell = match groups {
+    Nil -> None,
+    Cons(group, rest) ->
+        if (group.cgOwner == binding) ownedMember(group.cgCells) else ownedGroupMember(rest, binding),
+}
+
+pub def finalOwnedSlot(fctx: FnEmitCtx, binding: String): Option (String, Type) = match cellGet(fctx.fcContainerPlan) {
+    Some(plan) -> match ownedGroupMember(plan.cpGroups, binding) {
+        Some(field) -> match containerSlot(fctx, Some(field.ccName)) {
+            Some(slot) -> Some((slot, field.ccPayloadTy)),
+            None -> None,
+        },
+        None -> None,
+    },
+    None -> None,
+}
+
+def emitScopeSlot(fctx: FnEmitCtx, capacity: Int): String = {
+    // Word storage keeps scalar arrays aligned even on wasm32.
+    let words = if (capacity == 0) 1 else (capacity + 7) / 8;
+    emitEntryAlloca(fctx, "[" + intToStr(words) + " x i64]")
+}
+
+pub def lowerBindingStorage(fctx: FnEmitCtx, name: String): BindingStorage = {
+    let plan = match cellGet(fctx.fcScopePlans) {
+        Some(scopes) -> strMapGet(scopes, name),
+        None -> None,
+    };
+    match plan {
+        Some(plan) -> match plan.sapStrategy {
+            ScopeStack(capacity) -> StackStorage(emitScopeSlot(fctx, capacity)),
+            ScopeScratch -> ScratchStorage(emitScopeSlot(fctx, scopeSlotLimit())),
+            ScopeFree -> HeapStorage,
+        },
+        None -> GcStorage,
+    }
+}
+
+def emitScopedAlloc(fctx: FnEmitCtx, byteSize: String): String =
+    emitAssign(fctx, "call ptr @gs_scoped_alloc(i64 " + byteSize + ")")
+
+pub def unmanagedBytes(ptr: String): LoweredBytes = LoweredBytes { lbPtr: ptr, lbReleaseCond: None }
+
+pub def emitAtomicBytes(fctx: FnEmitCtx, storage: BindingStorage, byteSize: String, gcAllocator: String): LoweredBytes =
+    match storage {
+        GcStorage -> unmanagedBytes(emitAssign(fctx, "call ptr " + gcAllocator + "(i64 " + byteSize + ")")),
+        HeapStorage -> LoweredBytes { lbPtr: emitScopedAlloc(fctx, byteSize), lbReleaseCond: Some("true") },
+        OwnedStorage -> LoweredBytes { lbPtr: emitScopedAlloc(fctx, byteSize), lbReleaseCond: Some("true") },
+        StackStorage(slot) -> unmanagedBytes(slot),
+        ScratchStorage(slot) -> {
+            let heapRequired = emitAssign(fctx, "icmp ugt i64 " + byteSize + ", " + intToStr(scopeSlotLimit()));
+            let start = getInsertBlock(fctx);
+            let heap = appendBlock(fctx, "scope.alloc");
+            let ready = appendBlock(fctx, "scope.ready");
+            emitCondBr(fctx, heapRequired, heap, ready);
+            setInsertBlock(fctx, heap);
+            let ptr = emitScopedAlloc(fctx, byteSize);
+            emitBr(fctx, ready);
+            setInsertBlock(fctx, ready);
+            let chosen = emitAssign(fctx, "phi ptr [ " + slot + ", %" + blockLabel(fctx, start)
+                + " ], [ " + ptr + ", %" + blockLabel(fctx, heap) + " ]");
+            LoweredBytes { lbPtr: chosen, lbReleaseCond: Some(heapRequired) }
+        },
+    }
+
+// Negative raw byte counts keep their legacy GC allocation and ownership.
+pub def emitRawBytes(fctx: FnEmitCtx, storage: BindingStorage, byteSize: String): LoweredBytes =
+    match storage {
+        ScratchStorage(_) -> emitSignedRawBytes(fctx, storage, byteSize),
+        OwnedStorage -> emitSignedRawBytes(fctx, storage, byteSize),
+        _ -> emitAtomicBytes(fctx, storage, byteSize, "@gc_alloc_atomic_uninit"),
+    }
+
+def emitSignedRawBytes(fctx: FnEmitCtx, storage: BindingStorage, byteSize: String): LoweredBytes = {
+    let isNegative = emitAssign(fctx, "icmp slt i64 " + byteSize + ", 0");
+    let legacy = appendBlock(fctx, "scope.legacy");
+    let valid = appendBlock(fctx, "scope.valid");
+    let ready = appendBlock(fctx, "scope.raw");
+    emitCondBr(fctx, isNegative, legacy, valid);
+    setInsertBlock(fctx, legacy);
+    let gc = emitAtomicBytes(fctx, GcStorage, byteSize, "@gc_alloc_atomic_uninit");
+    emitBr(fctx, ready);
+    setInsertBlock(fctx, valid);
+    let scoped = emitAtomicBytes(fctx, storage, byteSize, "@gc_alloc_atomic_uninit");
+    let scopedEnd = getInsertBlock(fctx);
+    emitBr(fctx, ready);
+    setInsertBlock(fctx, ready);
+    let branches = ", %" + blockLabel(fctx, legacy) + " ], [ ";
+    let tail = ", %" + blockLabel(fctx, scopedEnd) + " ]";
+    let release = match scoped.lbReleaseCond {
+        Some(cond) -> emitAssign(fctx, "phi i1 [ false" + branches + cond + tail),
+        None -> "false",
+    };
+    let ptr = emitAssign(fctx, "phi ptr [ " + gc.lbPtr + branches + scoped.lbPtr + tail);
+    LoweredBytes { lbPtr: ptr, lbReleaseCond: Some(release) }
+}
+
+pub def isScopedStorage(storage: BindingStorage): Bool = match storage {
+    GcStorage -> false,
+    _ -> true,
+}
+
+pub def emitScopeRelease(mctx: ModEmitCtx, fctx: FnEmitCtx, alloc: LoweredBytes, ty: Type): Void = {
+    let pointerArray = match ty {
+        TyComp(TyCon("MutArray"), element) -> !isNoscanElemType(element),
+        _ -> false,
+    };
+    let symbol = if (!mctx.mcIsWasm && pointerArray) "@gs_scoped_ptr_free" else "@gs_scoped_free";
+    let release = "call void " + symbol + "(ptr " + alloc.lbPtr + ")";
+    match alloc.lbReleaseCond {
+        Some(cond) if (cond == "true") -> emitLine(fctx, release),
+        Some(cond) -> {
+            let freeBlock = appendBlock(fctx, "scope.free");
+            let done = appendBlock(fctx, "scope.done");
+            emitCondBr(fctx, cond, freeBlock, done);
+            setInsertBlock(fctx, freeBlock);
+            emitLine(fctx, release);
+            emitBr(fctx, done);
+            setInsertBlock(fctx, done)
+        },
+        None -> (),
+    }
+}
+
+// The prefix belongs to the compiler's stack record. It records whether
+// the current buffer uses deterministic release or the legacy raw fallback.
+pub def storeOwnerFlag(fctx: FnEmitCtx, cell: String, flag: Option String): Void = {
+    let marker = containerCellPrefix(fctx, cell);
+    let value = match flag {
+        Some(cond) -> emitAssign(fctx, "zext i1 " + cond + " to i64"),
+        None -> "0",
+    };
+    emitStore(fctx, "i64", value, marker)
+}
+
+pub def loadOwnedBuffer(fctx: FnEmitCtx, cell: String): LoweredBytes = {
+    let ptr = emitLoad(fctx, "ptr", cell);
+    let marker = emitLoad(fctx, "i64", containerCellPrefix(fctx, cell));
+    let release = emitAssign(fctx, "icmp ne i64 " + marker + ", 0");
+    LoweredBytes { lbPtr: ptr, lbReleaseCond: Some(release) }
+}
+
+pub def emitStrConcat(mctx: ModEmitCtx, fctx: FnEmitCtx, storage: BindingStorage, lhs: String, rhs: String): LoweredBytes = {
+    let sl = strlenSym(mctx);
+    let la = emitAssign(fctx, "call i64 " + sl + "(ptr " + lhs + ")");
+    let lb = emitAssign(fctx, "call i64 " + sl + "(ptr " + rhs + ")");
+    let lab = emitAssign(fctx, "add i64 " + la + ", " + lb);
+    let allocSz = emitAssign(fctx, "add i64 " + lab + ", 1");
+    let dst = emitAtomicBytes(fctx, storage, allocSz, "@gc_alloc_atomic_uninit");
+    emitLlvmMemcpy(fctx, dst.lbPtr, lhs, la);
+    let dstB = emitGep(fctx, "i8", dst.lbPtr, la);
+    emitLlvmMemcpy(fctx, dstB, rhs, lb);
+    let termPtr = emitGep(fctx, "i8", dst.lbPtr, lab);
+    emitStore(fctx, "i8", "0", termPtr);
+    dst
+}
+
+pub def emitBinOperator(
+    mctx: ModEmitCtx, fctx: FnEmitCtx, op: BinOp, lhs: String, rhs: String, operandTy: Type
+): String = {
+    let tyName = match operandTy {
+        TyCon(n) -> n,
+        _ -> "Int",
+    };
+    if (tyName == "String") {
+        match op {
+            OpAdd -> emitStrConcat(mctx, fctx, GcStorage, lhs, rhs).lbPtr,
+            _ -> {
+                let cmpVal = emitAssign(fctx, "call i32 @gs_str_cmp(ptr " + lhs + ", ptr " + rhs + ")");
+                let pred = match op {
+                    OpEq -> "eq",
+                    OpNe -> "ne",
+                    OpLt -> "slt",
+                    OpLe -> "sle",
+                    OpGt -> "sgt",
+                    OpGe -> "sge",
+                    _ -> "eq",
+                };
+                emitAssign(fctx, "icmp " + pred + " i32 " + cmpVal + ", 0")
+            },
+        }
+    } else if (tyName == "Float") {
+        match op {
+            OpAdd -> emitAssign(fctx, "fadd double " + lhs + ", " + rhs),
+            OpSub -> emitAssign(fctx, "fsub double " + lhs + ", " + rhs),
+            OpMul -> emitAssign(fctx, "fmul double " + lhs + ", " + rhs),
+            OpDiv -> emitAssign(fctx, "fdiv double " + lhs + ", " + rhs),
+            OpEq -> emitAssign(fctx, "fcmp oeq double " + lhs + ", " + rhs),
+            OpNe -> emitAssign(fctx, "fcmp une double " + lhs + ", " + rhs),
+            OpLt -> emitAssign(fctx, "fcmp olt double " + lhs + ", " + rhs),
+            OpLe -> emitAssign(fctx, "fcmp ole double " + lhs + ", " + rhs),
+            OpGt -> emitAssign(fctx, "fcmp ogt double " + lhs + ", " + rhs),
+            OpGe -> emitAssign(fctx, "fcmp oge double " + lhs + ", " + rhs),
+            _ -> emitAssign(fctx, "fadd double " + lhs + ", " + rhs),
+        }
+    } else if (tyName == "Float32") {
+        match op {
+            OpAdd -> emitAssign(fctx, "fadd float " + lhs + ", " + rhs),
+            OpSub -> emitAssign(fctx, "fsub float " + lhs + ", " + rhs),
+            OpMul -> emitAssign(fctx, "fmul float " + lhs + ", " + rhs),
+            OpDiv -> emitAssign(fctx, "fdiv float " + lhs + ", " + rhs),
+            OpEq -> emitAssign(fctx, "fcmp oeq float " + lhs + ", " + rhs),
+            OpNe -> emitAssign(fctx, "fcmp une float " + lhs + ", " + rhs),
+            OpLt -> emitAssign(fctx, "fcmp olt float " + lhs + ", " + rhs),
+            OpLe -> emitAssign(fctx, "fcmp ole float " + lhs + ", " + rhs),
+            OpGt -> emitAssign(fctx, "fcmp ogt float " + lhs + ", " + rhs),
+            OpGe -> emitAssign(fctx, "fcmp oge float " + lhs + ", " + rhs),
+            _ -> emitAssign(fctx, "fadd float " + lhs + ", " + rhs),
+        }
+    } else if (tyName == "Bool" || tyName == "Char") {
+        let lty = if (tyName == "Bool") "i1" else "i8";
+        match op {
+            OpEq -> emitAssign(fctx, "icmp eq " + lty + " " + lhs + ", " + rhs),
+            OpNe -> emitAssign(fctx, "icmp ne " + lty + " " + lhs + ", " + rhs),
+            OpLt -> emitAssign(fctx, "icmp ult " + lty + " " + lhs + ", " + rhs),
+            OpLe -> emitAssign(fctx, "icmp ule " + lty + " " + lhs + ", " + rhs),
+            OpGt -> emitAssign(fctx, "icmp ugt " + lty + " " + lhs + ", " + rhs),
+            OpGe -> emitAssign(fctx, "icmp uge " + lty + " " + lhs + ", " + rhs),
+            OpAnd -> emitAssign(fctx, "and " + lty + " " + lhs + ", " + rhs),
+            OpOr -> emitAssign(fctx, "or " + lty + " " + lhs + ", " + rhs),
+            OpBitAnd -> emitAssign(fctx, "and " + lty + " " + lhs + ", " + rhs),
+            OpBitOr -> emitAssign(fctx, "or " + lty + " " + lhs + ", " + rhs),
+            OpBitXor -> emitAssign(fctx, "xor " + lty + " " + lhs + ", " + rhs),
+            _ -> emitAssign(fctx, "icmp eq " + lty + " " + lhs + ", " + rhs),
+        }
+    } else {
+        // `Int` (`i32`) or `Int64` (`i64`)
+        let ity = if (tyName == "Int64") "i64" else "i32";
+        match op {
+            OpAdd -> emitAssign(fctx, "add " + ity + " " + lhs + ", " + rhs),
+            OpSub -> emitAssign(fctx, "sub " + ity + " " + lhs + ", " + rhs),
+            OpMul -> emitAssign(fctx, "mul " + ity + " " + lhs + ", " + rhs),
+            OpDiv -> {
+                if (!fctx.fcVerifiedSafe) {
+                    let divZeroBlk = appendBlock(fctx, "div.zero");
+                    let divNonZeroBlk = appendBlock(fctx, "div.nonzero");
+                    let isZero = emitAssign(fctx, "icmp eq " + ity + " " + rhs + ", 0");
+                    emitCondBr(fctx, isZero, divZeroBlk, divNonZeroBlk);
+
+                    setInsertBlock(fctx, divZeroBlk);
+                    emitLine(fctx, "call void @gs_div_zero_fail()");
+                    emitTermLine(fctx, "unreachable");
+
+                    setInsertBlock(fctx, divNonZeroBlk)
+                } else ();
+                let divOvBlk = appendBlock(fctx, "div.ov");
+                let divNormalBlk = appendBlock(fctx, "div.normal");
+                let divDoneBlk = appendBlock(fctx, "div.done");
+                let minLit = if (tyName == "Int64") "-9223372036854775808" else "-2147483648";
+                let isMin = emitAssign(fctx, "icmp eq " + ity + " " + lhs + ", " + minLit);
+                let isNeg1 = emitAssign(fctx, "icmp eq " + ity + " " + rhs + ", -1");
+                let isOv = emitAssign(fctx, "and i1 " + isMin + ", " + isNeg1);
+                emitCondBr(fctx, isOv, divOvBlk, divNormalBlk);
+
+                setInsertBlock(fctx, divOvBlk);
+                emitBr(fctx, divDoneBlk);
+
+                setInsertBlock(fctx, divNormalBlk);
+                let q = emitAssign(fctx, "sdiv " + ity + " " + lhs + ", " + rhs);
+                emitBr(fctx, divDoneBlk);
+
+                setInsertBlock(fctx, divDoneBlk);
+                emitAssign(fctx, "phi " + ity + " [ " + minLit + ", %" + blockLabel(fctx, divOvBlk) + " ], [ " + q + ", %" + blockLabel(fctx, divNormalBlk) + " ]")
+            },
+            OpRem -> {
+                if (!fctx.fcVerifiedSafe) {
+                    let remZeroBlk = appendBlock(fctx, "rem.zero");
+                    let remNonZeroBlk = appendBlock(fctx, "rem.nonzero");
+                    let isZero = emitAssign(fctx, "icmp eq " + ity + " " + rhs + ", 0");
+                    emitCondBr(fctx, isZero, remZeroBlk, remNonZeroBlk);
+
+                    setInsertBlock(fctx, remZeroBlk);
+                    emitLine(fctx, "call void @gs_div_zero_fail()");
+                    emitTermLine(fctx, "unreachable");
+
+                    setInsertBlock(fctx, remNonZeroBlk)
+                } else ();
+                let remOvBlk = appendBlock(fctx, "rem.ov");
+                let remNormalBlk = appendBlock(fctx, "rem.normal");
+                let remDoneBlk = appendBlock(fctx, "rem.done");
+                let minLit = if (tyName == "Int64") "-9223372036854775808" else "-2147483648";
+                let isMin = emitAssign(fctx, "icmp eq " + ity + " " + lhs + ", " + minLit);
+                let isNeg1 = emitAssign(fctx, "icmp eq " + ity + " " + rhs + ", -1");
+                let isOv = emitAssign(fctx, "and i1 " + isMin + ", " + isNeg1);
+                emitCondBr(fctx, isOv, remOvBlk, remNormalBlk);
+
+                setInsertBlock(fctx, remOvBlk);
+                emitBr(fctx, remDoneBlk);
+
+                setInsertBlock(fctx, remNormalBlk);
+                let r = emitAssign(fctx, "srem " + ity + " " + lhs + ", " + rhs);
+                emitBr(fctx, remDoneBlk);
+
+                setInsertBlock(fctx, remDoneBlk);
+                emitAssign(fctx, "phi " + ity + " [ 0, %" + blockLabel(fctx, remOvBlk) + " ], [ " + r + ", %" + blockLabel(fctx, remNormalBlk) + " ]")
+            },
+            OpBitAnd -> emitAssign(fctx, "and " + ity + " " + lhs + ", " + rhs),
+            OpBitOr -> emitAssign(fctx, "or " + ity + " " + lhs + ", " + rhs),
+            OpBitXor -> emitAssign(fctx, "xor " + ity + " " + lhs + ", " + rhs),
+            OpShl ->
+                if (tyName == "Int64") {
+                    let m32 = emitAssign(fctx, "and i32 " + rhs + ", 63");
+                    let cnt64 = emitAssign(fctx, "zext i32 " + m32 + " to i64");
+                    emitAssign(fctx, "shl i64 " + lhs + ", " + cnt64)
+                } else {
+                    let m32 = emitAssign(fctx, "and i32 " + rhs + ", 31");
+                    emitAssign(fctx, "shl i32 " + lhs + ", " + m32)
+                },
+            OpShr ->
+                if (tyName == "Int64") {
+                    let m32 = emitAssign(fctx, "and i32 " + rhs + ", 63");
+                    let cnt64 = emitAssign(fctx, "zext i32 " + m32 + " to i64");
+                    emitAssign(fctx, "ashr i64 " + lhs + ", " + cnt64)
+                } else {
+                    let m32 = emitAssign(fctx, "and i32 " + rhs + ", 31");
+                    emitAssign(fctx, "ashr i32 " + lhs + ", " + m32)
+                },
+            OpUshr ->
+                if (tyName == "Int64") {
+                    let m32 = emitAssign(fctx, "and i32 " + rhs + ", 63");
+                    let cnt64 = emitAssign(fctx, "zext i32 " + m32 + " to i64");
+                    emitAssign(fctx, "lshr i64 " + lhs + ", " + cnt64)
+                } else {
+                    let m32 = emitAssign(fctx, "and i32 " + rhs + ", 31");
+                    emitAssign(fctx, "lshr i32 " + lhs + ", " + m32)
+                },
+            OpEq -> emitAssign(fctx, "icmp eq " + ity + " " + lhs + ", " + rhs),
+            OpNe -> emitAssign(fctx, "icmp ne " + ity + " " + lhs + ", " + rhs),
+            OpLt -> emitAssign(fctx, "icmp slt " + ity + " " + lhs + ", " + rhs),
+            OpLe -> emitAssign(fctx, "icmp sle " + ity + " " + lhs + ", " + rhs),
+            OpGt -> emitAssign(fctx, "icmp sgt " + ity + " " + lhs + ", " + rhs),
+            OpGe -> emitAssign(fctx, "icmp sge " + ity + " " + lhs + ", " + rhs),
+            _ -> emitAssign(fctx, "add " + ity + " " + lhs + ", " + rhs),
+        }
+    }
+}
+
+pub def nthArgTerm(args: List TaggedTerm, idx: Int): TaggedTerm = match args {
+    Cons(h, t) -> if (idx == 0) h else nthArgTerm(t, idx - 1),
+    Nil -> MkTerm { tspan: emptySpan(), tscm: ScmMono(TyVoid), tnode: TmLit(LitUnit) },
+}
+
+def isPureScalarAssumeTermList(mctx: ModEmitCtx, ts: List TaggedTerm): Bool = match ts {
+    Nil -> true,
+    Cons(t, r) -> if (isPureScalarAssumeTerm(mctx, t)) isPureScalarAssumeTermList(mctx, r) else false,
+}
+
+def isAllowedScalarAssumeType(ty: Type): Bool = match ty {
+    TyCon("Int") -> true,
+    TyCon("Int64") -> true,
+    TyCon("Bool") -> true,
+    TyCon("Char") -> true,
+    _ -> false,
+}
+
+pub def isPureScalarAssumeTerm(mctx: ModEmitCtx, tm: TaggedTerm): Bool = match tm.tnode {
+    TmLit(_) -> isAllowedScalarAssumeType(schemeBody(tm.tscm)),
+    TmVar(_) -> isAllowedScalarAssumeType(schemeBody(tm.tscm)),
+    TmBin(op, a, b) -> {
+        let isDiv = match op { OpDiv -> true, OpRem -> true, _ -> false };
+        !isDiv
+        && isAllowedScalarAssumeType(schemeBody(tm.tscm))
+        && isAllowedScalarAssumeType(schemeBody(a.tscm))
+        && isAllowedScalarAssumeType(schemeBody(b.tscm))
+        && isPureScalarAssumeTerm(mctx, a)
+        && isPureScalarAssumeTerm(mctx, b)
+    },
+    TmUn(_, a) ->
+        isAllowedScalarAssumeType(schemeBody(tm.tscm))
+        && isAllowedScalarAssumeType(schemeBody(a.tscm))
+        && isPureScalarAssumeTerm(mctx, a),
+    TmIf(c, t, e) ->
+        isAllowedScalarAssumeType(schemeBody(tm.tscm))
+        && isPureScalarAssumeTerm(mctx, c)
+        && isPureScalarAssumeTerm(mctx, t)
+        && isPureScalarAssumeTerm(mctx, e),
+    TmGetTag(e) ->
+        isAllowedScalarAssumeType(schemeBody(tm.tscm))
+        && match e.tnode { TmVar(_) -> true, _ -> false },
+    TmApplyDir(vd, args) ->
+        if (strMapContains(mctx.mcExterns, vd.vname) || strMapContains(mctx.mcFns, vd.vname)) false
+        else if (vd.vname == "cellGet") {
+            isAllowedScalarAssumeType(schemeBody(tm.tscm))
+            && match args { Cons(a0, Nil) -> match a0.tnode { TmVar(_) -> true, _ -> false }, _ -> false }
+        } else if (vd.vname == "arrayLen" || vd.vname == "immArrayLen") {
+            match args { Cons(a0, Nil) -> match a0.tnode { TmVar(_) -> true, _ -> false }, _ -> false }
+        } else false,
+    _ -> false,
+}
+
+// This layout uses the same field alignment as the LLVM aggregate emitted
+// by getValLlvmType. Inactive variant pointer fields are initialized to zero.
+def collectArrayPointerOffsets(ty: Type, offset: Int, slots: Vec Int): Void = match ty {
+    TyTuple(fields) -> collectArrayFieldOffsets(fields, offset, slots),
+    _ -> match unboxedAdtFields(ty) {
+        Some(fields) -> collectArrayFieldOffsets(fields, offset, slots),
+        None -> if (!isNoscanElemType(ty)) vecPush(slots, offset) else (),
+    },
+}
+
+def collectArrayFieldOffsets(fields: List Type, offset: Int, slots: Vec Int): Void = match fields {
+    Nil -> (),
+    Cons(field, rest) -> {
+        let (size, alignment) = typeSizeAndAlignFor(field, 8);
+        let start = alignUp(offset, alignment);
+        collectArrayPointerOffsets(field, start, slots);
+        collectArrayFieldOffsets(rest, start + size, slots)
+    },
+}
+
+pub verified def scopedPointerSlotFits(offset: Int, stride: Int): Bool
+    ensures fits -> fits == (stride >= 8 && offset >= 0 && offset % 8 == 0 && offset <= stride - 8)
+        && (!fits || offset < stride)
+= stride >= 8 && offset >= 0 && offset % 8 == 0 && offset <= stride - 8
+
+pub data ScopedArrayLayout {
+    salStride: Int,
+    salPointerOffsets: List Int,
+}
+
+def scopedPointerSlotsFit(offsets: List Int, stride: Int): Bool = match offsets {
+    Nil -> true,
+    Cons(offset, rest) -> scopedPointerSlotFits(offset, stride) && scopedPointerSlotsFit(rest, stride),
+}
+
+// Shared by native LLVM lowering and the LP64 Core translation certificate.
+pub def nativeScopedArrayLayout(element: Type): Option ScopedArrayLayout = {
+    let (size, _) = typeSizeAndAlignFor(element, 8);
+    let stride = if (size < 1) 1 else size;
+    let offsets =
+        if (isNoscanElemType(element)) Nil
+        else if (getValLlvmType(element) == "ptr") [0]
+        else {
+            let slots: Vec Int = vecNew();
+            collectArrayPointerOffsets(element, 0, slots);
+            vecToList(slots)
+        };
+    if (scopedPointerSlotsFit(offsets, stride))
+        Some(ScopedArrayLayout { salStride: stride, salPointerOffsets: offsets })
+    else None
+}
+
+def emitArrayPointerOffsets(out: StringBuf, slots: List Int): Void = match slots {
+    Nil -> (),
+    Cons(offset, rest) -> {
+        bufPushStr(out, "i32 " + intToStr(offset));
+        match rest {
+            Nil -> (),
+            _ -> { bufPushStr(out, ", "); emitArrayPointerOffsets(out, rest) },
+        }
+    },
+}
+
+def emitArrayPointerTable(mctx: ModEmitCtx, slots: List Int, count: Int): String = match slots {
+    Cons(0, Nil) -> "null",
+    _ -> {
+        let fields = bufNew();
+        emitArrayPointerOffsets(fields, slots);
+        let values = bufToString(fields);
+        let key = "scoped-array:" + values;
+        match strMapGet(mctx.mcConstPool, key) {
+            Some(existing) -> existing,
+            None -> {
+                let id = cellGet(mctx.mcConstCnt);
+                cellSet(mctx.mcConstCnt, id + 1);
+                let sym = "@.scoped.array." + intToStr(id);
+                bufPushStr(mctx.mcStrDecls, sym + " = private unnamed_addr constant ["
+                    + intToStr(count) + " x i32] [" + values + "], align 4\n");
+                strMapInsert(mctx.mcConstPool, key, sym);
+                sym
+            },
+        }
+    },
+}
+
+def emitRegisteredArray(
+    fctx: FnEmitCtx, stride: Int, length: String, offsets: String, count: Int
+): String =
+    emitAssign(fctx, "call ptr @gs_scoped_ptr_alloc(i64 " + length + ", i64 "
+        + intToStr(stride) + ", ptr " + offsets + ", i64 " + intToStr(count) + ")")
+
+pub def emitArrayAllocation(
+    mctx: ModEmitCtx, fctx: FnEmitCtx, storage: BindingStorage, elemTy: Type,
+    elemSize: Int, length: String, totalBytes: String, gcAllocator: String
+): LoweredBytes =
+    if (!isScopedStorage(storage) || isNoscanElemType(elemTy)) {
+        emitAtomicBytes(fctx, storage, totalBytes, gcAllocator)
+    } else if (mctx.mcIsWasm) {
+        unmanagedBytes(emitRegisteredArray(fctx, elemSize, length, "null", 1))
+    } else match nativeScopedArrayLayout(elemTy) {
+        Some(layout) -> {
+            let count = listLen(layout.salPointerOffsets);
+            let offsets = emitArrayPointerTable(mctx, layout.salPointerOffsets, count);
+            let ptr = emitRegisteredArray(fctx, layout.salStride, length, offsets, count);
+            LoweredBytes { lbPtr: ptr, lbReleaseCond: Some("true") }
+        },
+        None -> emitAtomicBytes(fctx, GcStorage, totalBytes, gcAllocator),
+    }
+
+
+pub def formatTypedArgs(argTys: List String, argVals: List String): String = {
+    let pairsRev = cellNew(Nil);
+    let ct = cellNew(argTys);
+    let cv = cellNew(argVals);
+    while (match (cellGet(ct), cellGet(cv)) { (Cons(_, _), Cons(_, _)) -> true, _ -> false }) {
+        match (cellGet(ct), cellGet(cv)) {
+            (Cons(t, rt), Cons(v, rv)) -> {
+                let normV = if (t == "ptr" && v == "0") "null" else v;
+                cellSet(pairsRev, Cons(t + " " + normV, cellGet(pairsRev)));
+                cellSet(ct, rt);
+                cellSet(cv, rv)
+            },
+            _ -> (),
+        }
+    };
+    strJoin(listRev(cellGet(pairsRev)), ", ")
+}
+
+
+def emitDeclareEntries(out: StringBuf, declaredSyms: StrMap Bool, definedFns: StrMap FunDef, decls: List (String, String)): Void = {
+    let cur = cellNew(decls);
+    while (match cellGet(cur) { Nil -> false, _ -> true }) {
+        match cellGet(cur) {
+            Cons((sym, line), r) -> {
+                strMapInsert(declaredSyms, sym, true);
+                if (!strMapContains(definedFns, sym)) {
+                    bufPushStr(out, line);
+                    bufPushByte(out, 10)
+                } else ();
+                cellSet(cur, r)
+            },
+            Nil -> (),
+        }
+    }
+}
+
+def commonRuntimeDeclares(): List (String, String) = [
+    ("gc_init_with_stack", "declare void @gc_init_with_stack(i64, ptr) nounwind"),
+    ("gc_register_root", "declare void @gc_register_root(ptr) nounwind"),
+    ("gc_handle_new", "declare i64 @gc_handle_new(ptr) nounwind"),
+    ("gc_handle_get", "declare ptr @gc_handle_get(i64) nounwind"),
+    ("gc_handle_try_get", "declare ptr @gc_handle_try_get(i64) nounwind"),
+    ("gc_handle_is_valid", "declare i32 @gc_handle_is_valid(i64) nounwind"),
+    ("gc_handle_free", "declare void @gc_handle_free(i64) nounwind"),
+    ("gc_trim", "declare void @gc_trim() nounwind"),
+    ("gc_set_thresholds", "declare void @gc_set_thresholds(i64, i64) nounwind"),
+    ("gc_heap_live_bytes", "declare i64 @gc_heap_live_bytes() nounwind"),
+    ("gc_alloc", "declare noalias nonnull ptr @gc_alloc(i64) nounwind"),
+    ("gc_alloc_atomic", "declare noalias nonnull ptr @gc_alloc_atomic(i64) nounwind"),
+    ("gc_alloc_atomic_uninit", "declare noalias nonnull ptr @gc_alloc_atomic_uninit(i64) nounwind"),
+    ("gs_str_cmp", "declare i32 @gs_str_cmp(ptr, ptr) nounwind willreturn memory(argmem: read)"),
+    ("gs_match_fail", "declare void @gs_match_fail() cold noreturn nounwind"),
+    ("gs_bounds_fail", "declare void @gs_bounds_fail(i32, i32) cold noreturn nounwind"),
+    ("gs_div_zero_fail", "declare void @gs_div_zero_fail() cold noreturn nounwind"),
+    ("gs_contract_fail", "declare void @gs_contract_fail(ptr) cold noreturn nounwind"),
+    ("gs_bench_black_box_mem", "declare void @gs_bench_black_box_mem(ptr) nounwind"),
+    ("gs_bench_black_box_void", "declare void @gs_bench_black_box_void() nounwind"),
+    ("llvm.memcpy.p0.p0.i64", "declare void @llvm.memcpy.p0.p0.i64(ptr noalias writeonly, ptr noalias readonly, i64, i1 immarg) nounwind"),
+    ("llvm.assume", "declare void @llvm.assume(i1) nounwind"),
+    ("llvm.memmove.p0.p0.i64", "declare void @llvm.memmove.p0.p0.i64(ptr writeonly, ptr readonly, i64, i1 immarg) nounwind"),
+    ("llvm.memset.p0.i64", "declare void @llvm.memset.p0.i64(ptr writeonly, i8, i64, i1 immarg) nounwind"),
+    ("llvm.ctpop.i32", "declare i32 @llvm.ctpop.i32(i32) nounwind willreturn memory(none)"),
+    ("llvm.ctpop.i64", "declare i64 @llvm.ctpop.i64(i64) nounwind willreturn memory(none)"),
+    ("llvm.cttz.i32", "declare i32 @llvm.cttz.i32(i32, i1 immarg) nounwind willreturn memory(none)"),
+    ("llvm.stacksave.p0", "declare ptr @llvm.stacksave.p0() nounwind"),
+    ("llvm.stackrestore.p0", "declare void @llvm.stackrestore.p0(ptr) nounwind"),
+    ("llvm.exp.f64", "declare double @llvm.exp.f64(double) nounwind willreturn memory(none)"),
+    ("llvm.log.f64", "declare double @llvm.log.f64(double) nounwind willreturn memory(none)"),
+    ("llvm.sqrt.f64", "declare double @llvm.sqrt.f64(double) nounwind willreturn memory(none)"),
+    ("llvm.sin.f64", "declare double @llvm.sin.f64(double) nounwind willreturn memory(none)"),
+    ("llvm.cos.f64", "declare double @llvm.cos.f64(double) nounwind willreturn memory(none)"),
+    ("llvm.pow.f64", "declare double @llvm.pow.f64(double, double) nounwind willreturn memory(none)"),
+    ("llvm.fabs.f64", "declare double @llvm.fabs.f64(double) nounwind willreturn memory(none)"),
+    ("llvm.floor.f64", "declare double @llvm.floor.f64(double) nounwind willreturn memory(none)"),
+    ("llvm.ceil.f64", "declare double @llvm.ceil.f64(double) nounwind willreturn memory(none)"),
+    ("llvm.fma.f64", "declare double @llvm.fma.f64(double, double, double) nounwind willreturn memory(none)"),
+    ("llvm.exp.f32", "declare float @llvm.exp.f32(float) nounwind willreturn memory(none)"),
+    ("llvm.log.f32", "declare float @llvm.log.f32(float) nounwind willreturn memory(none)"),
+    ("llvm.sqrt.f32", "declare float @llvm.sqrt.f32(float) nounwind willreturn memory(none)"),
+    ("llvm.sin.f32", "declare float @llvm.sin.f32(float) nounwind willreturn memory(none)"),
+    ("llvm.cos.f32", "declare float @llvm.cos.f32(float) nounwind willreturn memory(none)"),
+    ("llvm.pow.f32", "declare float @llvm.pow.f32(float, float) nounwind willreturn memory(none)"),
+    ("llvm.fabs.f32", "declare float @llvm.fabs.f32(float) nounwind willreturn memory(none)"),
+    ("llvm.floor.f32", "declare float @llvm.floor.f32(float) nounwind willreturn memory(none)"),
+    ("llvm.ceil.f32", "declare float @llvm.ceil.f32(float) nounwind willreturn memory(none)"),
+    ("llvm.fma.f32", "declare float @llvm.fma.f32(float, float, float) nounwind willreturn memory(none)"),
+    ("tanh", "declare double @tanh(double) nounwind willreturn memory(none)"),
+    ("tanhf", "declare float @tanhf(float) nounwind willreturn memory(none)"),
+    ("gc_foreign_ptr_new", "declare ptr @gc_foreign_ptr_new(ptr, ptr, i64) nounwind"),
+    ("gc_foreign_ptr_alloc", "declare ptr @gc_foreign_ptr_alloc(i64) nounwind"),
+    ("gc_foreign_ptr_get", "declare ptr @gc_foreign_ptr_get(ptr) nounwind"),
+    ("gc_external_live_bytes", "declare i64 @gc_external_live_bytes() nounwind"),
+    ("gs_scoped_alloc", "declare noalias ptr @gs_scoped_alloc(i64) nounwind"),
+    ("gs_scoped_ptr_alloc", "declare noalias ptr @gs_scoped_ptr_alloc(i64, i64, ptr, i64) nounwind"),
+    ("gs_scoped_free", "declare void @gs_scoped_free(ptr) nounwind"),
+    ("gc_arena_new", "declare ptr @gc_arena_new() nounwind"),
+    ("gc_arena_alloc", "declare ptr @gc_arena_alloc(ptr, i64) nounwind"),
+    ("gc_arena_destroy", "declare void @gc_arena_destroy(ptr) nounwind"),
+    ("gs_conc_par_tabulate", "declare void @gs_conc_par_tabulate(ptr, i32, ptr, ptr)"),
+    ("printLn", "declare void @printLn(ptr, ptr) nounwind"),
+    ("putNumber", "declare void @putNumber(i32, ptr) nounwind"),
+    ("putFloat", "declare void @putFloat(double, ptr) nounwind"),
+    ("putF32", "declare void @putF32(float, ptr) nounwind"),
+    ("putChar", "declare void @putChar(i8, ptr) nounwind")
+]
+
+def targetRuntimeDeclares(isWasm: Bool): List (String, String) =
+    if (isWasm) [
+        ("gs_strlen", "declare i64 @gs_strlen(ptr) nounwind willreturn memory(argmem: read)")
+    ] else [
+        ("gs_sys_normalize_args", "declare void @gs_sys_normalize_args(ptr, ptr) nounwind"),
+        ("gc_enable_generational", "declare void @gc_enable_generational() nounwind"),
+        ("gc_run_globals_init_once", "declare void @gc_run_globals_init_once(ptr, ptr) nounwind"),
+        ("gc_host_enter", "declare i64 @gc_host_enter(ptr) nounwind"),
+        ("gc_host_leave", "declare void @gc_host_leave(i64) nounwind"),
+        ("gc_alloc_masked", "declare noalias nonnull ptr @gc_alloc_masked(i64, i64) nounwind"),
+        ("gc_write_barrier", "declare void @gc_write_barrier(ptr) cold nounwind"),
+        ("gc_safepoint_slow", "declare void @gc_safepoint_slow() cold nounwind"),
+        ("gc_enter_blocking_capture", "declare void @gc_enter_blocking_capture() nounwind"),
+        ("gc_leave_blocking", "declare void @gc_leave_blocking() nounwind"),
+        ("strlen", "declare i64 @strlen(ptr) nounwind willreturn memory(argmem: read)"),
+        ("gs_scoped_ptr_free", "declare void @gs_scoped_ptr_free(ptr) nounwind"),
+        ("gs_region_alloc", "declare noalias nonnull ptr @gs_region_alloc(ptr, i64) nounwind"),
+        ("gs_region_release", "declare void @gs_region_release(ptr) nounwind"),
+        ("gs_region_scanned_enter", "declare void @gs_region_scanned_enter(ptr) nounwind"),
+        ("gs_region_scanned_alloc", "declare nonnull ptr @gs_region_scanned_alloc(ptr, i64) nounwind"),
+        ("gs_region_scanned_release", "declare void @gs_region_scanned_release(ptr) nounwind"),
+        ("gs_atomic_new", "declare ptr @gs_atomic_new(i32)"),
+        ("gs_atomic_load", "declare i32 @gs_atomic_load(ptr)"),
+        ("gs_atomic_store", "declare void @gs_atomic_store(ptr, i32)"),
+        ("gs_atomic_add", "declare i32 @gs_atomic_add(ptr, i32)"),
+        ("gs_atomic_cas", "declare i32 @gs_atomic_cas(ptr, i32, i32)"),
+        ("gs_mvar_new", "declare ptr @gs_mvar_new(ptr, i32)"),
+        ("gs_mvar_take", "declare ptr @gs_mvar_take(ptr)"),
+        ("gs_mvar_put", "declare void @gs_mvar_put(ptr, ptr)"),
+        ("gs_mvar_read", "declare ptr @gs_mvar_read(ptr)"),
+        ("gs_mvar_try_take", "declare ptr @gs_mvar_try_take(ptr)"),
+        ("gs_chan_new", "declare ptr @gs_chan_new(i32)"),
+        ("gs_chan_send", "declare i32 @gs_chan_send(ptr, ptr)"),
+        ("gs_chan_recv", "declare ptr @gs_chan_recv(ptr)"),
+        ("gs_chan_try_recv", "declare ptr @gs_chan_try_recv(ptr)"),
+        ("gs_chan_close", "declare void @gs_chan_close(ptr)"),
+        ("gs_chan_is_closed", "declare i32 @gs_chan_is_closed(ptr)"),
+        ("gs_task_spawn", "declare ptr @gs_task_spawn(ptr, ptr)"),
+        ("gs_task_await", "declare ptr @gs_task_await(ptr)"),
+        ("gs_task_is_ready", "declare i32 @gs_task_is_ready(ptr)"),
+        ("gs_task_wait_any", "declare void @gs_task_wait_any(ptr, i32, i32)"),
+        ("gs_conc_num_cpu", "declare i32 @gs_conc_num_cpu()"),
+        ("gs_conc_sleep_ms", "declare void @gs_conc_sleep_ms(i32)"),
+        ("gs_actor_spawn", "declare ptr @gs_actor_spawn(ptr, ptr)"),
+        ("gs_actor_call", "declare ptr @gs_actor_call(ptr, ptr, ptr)"),
+        ("gs_actor_send", "declare void @gs_actor_send(ptr, ptr, ptr)"),
+        ("gs_actor_stop", "declare void @gs_actor_stop(ptr)")
+    ]
+
+pub def emitRuntimeDeclares(out: StringBuf, declaredSyms: StrMap Bool, definedFns: StrMap FunDef, isWasm: Bool): Void = {
+    emitDeclareEntries(out, declaredSyms, definedFns, commonRuntimeDeclares());
+    emitDeclareEntries(out, declaredSyms, definedFns, targetRuntimeDeclares(isWasm));
+    bufPushByte(out, 10)
+}
+
+pub def computeMultiExternLinks(externs: StrMap ExternDef, externNames: List String): StrMap Bool = {
+    let seen: StrMap Bool = strMapNew();
+    let multi: StrMap Bool = strMapNew();
+    let cur = cellNew(externNames);
+    while (match cellGet(cur) { Nil -> false, _ -> true }) {
+        match cellGet(cur) {
+            Cons(ename, r) -> {
+                match strMapGet(externs, ename) {
+                    Some(ed) if (!ed.extIsFnPtr) ->
+                        if (strMapContains(seen, ed.extLink)) strMapInsert(multi, ed.extLink, true)
+                        else strMapInsert(seen, ed.extLink, true),
+                    _ -> (),
+                };
+                cellSet(cur, r)
+            },
+            Nil -> (),
+        }
+    };
+    multi
+}
+
+pub def emitUserExternDeclares(
+    out: StringBuf,
+    declaredSyms: StrMap Bool,
+    definedFns: StrMap FunDef,
+    externs: StrMap ExternDef,
+    externNames: List String,
+    multiLinks: StrMap Bool,
+    targetArch: String,
+    targetOs: String,
+    ptrSize: Int
+): Void = {
+    let cur = cellNew(externNames);
+    while (match cellGet(cur) { Nil -> false, _ -> true }) {
+        match cellGet(cur) {
+            Cons(ename, r) -> {
+                match strMapGet(externs, ename) {
+                    Some(ed) if (!ed.extIsFnPtr) -> {
+                        if (!strMapContains(declaredSyms, ed.extLink) && !strMapContains(definedFns, ed.extLink)) {
+                            strMapInsert(declaredSyms, ed.extLink, true);
+                            if (strMapContains(multiLinks, ed.extLink)) {
+                                bufPushStr(out, "declare ptr " + llvmSym(ed.extLink) + "()\n")
+                            } else {
+                                match ed.extTy {
+                                    TyArr(_, ps, ret) -> {
+                                        let (rTy, pTys) = cAbiDeclParamStrings(targetArch, targetOs, ptrSize, ps, ret);
+                                        bufPushStr(out, "declare ");
+                                        bufPushStr(out, rTy);
+                                        bufPushByte(out, 32);
+                                        bufPushStr(out, llvmSym(ed.extLink));
+                                        bufPushByte(out, 40);
+                                        bufPushStr(out, strJoin(pTys, ", "));
+                                        bufPushStr(out, if (ed.extNoAlloc) ") nounwind\n" else ")\n")
+                                    },
+                                    _ -> (),
+                                }
+                            }
+                        } else ()
+                    },
+                    _ -> (),
+                };
+                cellSet(cur, r)
+            },
+            Nil -> (),
+        }
+    };
+    bufPushByte(out, 10)
+}
+
