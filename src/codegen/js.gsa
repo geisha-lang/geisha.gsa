@@ -667,6 +667,20 @@ def evalArgsJs(ctx: JsEmitCtx, args: List TaggedTerm, locals: List (String, Stri
     listRev(cellGet(rev))
 }
 
+def evalArgsForSideEffectsJs(ctx: JsEmitCtx, args: List TaggedTerm, locals: List (String, String)): Void = {
+    let vs = evalArgsJs(ctx, args, locals);
+    let cur = cellNew(vs);
+    while (match cellGet(cur) { Nil -> false, _ -> true }) {
+        match cellGet(cur) {
+            Cons(v, r) -> {
+                jcEmitLine(ctx, "void (" + v + ");");
+                cellSet(cur, r)
+            },
+            Nil -> (),
+        }
+    }
+}
+
 def nthStr(xs: List String, idx: Int): String = match xs {
     Cons(h, t) -> if (idx == 0) h else nthStr(t, idx - 1),
     Nil -> "undefined",
@@ -1066,11 +1080,12 @@ def tryEmitBuiltinJs(
         Some("(" + nthStr(vs, 1) + ")(_gs_ptrAlloc(Number(" + nthStr(vs, 0) + ")))")
     } else if (name == "arenaAlloc") {
         let vs = evalArgsJs(ctx, args, locals);
+        jcEmitLine(ctx, "void (" + nthStr(vs, 0) + ");");
         Some("_gs_ptrAlloc(Number(" + nthStr(vs, 1) + "))")
-    } else if (name == "foreignPtrNew" || name == "foreignPtrBorrowed") {
+    } else if (name == "foreignPtrNew") {
         let vs = evalArgsJs(ctx, args, locals);
-        Some(nthStr(vs, 0))
-    } else if (name == "cFnPtr" || name == "cFnPtrTyped" || name == "cFnPtrRaw" || name == "gcHandleRaw") {
+        Some("_gs_foreignPtrNew(" + nthStr(vs, 0) + ", " + nthStr(vs, 1) + ", " + nthStr(vs, 2) + ")")
+    } else if (name == "foreignPtrBorrowed" || name == "cFnPtr" || name == "cFnPtrTyped" || name == "cFnPtrRaw" || name == "gcHandleRaw") {
         let vs = evalArgsJs(ctx, args, locals);
         Some(nthStr(vs, 0))
     } else if (name == "gcHandleNew" || name == "gcPin") {
@@ -1090,7 +1105,7 @@ def tryEmitBuiltinJs(
         let vs = evalArgsJs(ctx, args, locals);
         Some("(" + nthStr(vs, 0) + ").v")
     } else if (name == "gcTrim" || name == "gcSetThresholds") {
-        let _ = evalArgsJs(ctx, args, locals);
+        evalArgsForSideEffectsJs(ctx, args, locals);
         Some("undefined")
     } else if (name == "gcHeapLiveBytes" || name == "gcExternalLiveBytes") {
         Some("0n")
@@ -1132,6 +1147,7 @@ def tryEmitBuiltinJs(
         let vs = evalArgsJs(ctx, args, locals);
         Some("_gs_atomicCas(" + nthStr(vs, 0) + ", " + nthStr(vs, 1) + ", " + nthStr(vs, 2) + ")")
     } else if (strStartsWith(name, "__conc")) {
+        evalArgsForSideEffectsJs(ctx, args, locals);
         Some("(() => { throw new Error(" + jsStringLit("Geisha JS target does not support blocking multicore primitive '" + name + "'") + "); })()")
     } else {
         None
@@ -1208,6 +1224,7 @@ def emitExternCallJs(ctx: JsEmitCtx, ext: ExternDef, argTerms: List TaggedTerm, 
             else if (link == "gs_sys_time_mono_ms") "BigInt(Math.trunc(performance.now()))"
             else if (link == "gs_sys_time_mono_ns") "BigInt(Math.trunc(performance.now() * 1e6))"
             else if (link == "gs_sys_fd_write" || link == "write") "_gs_sys_write(" + joined + ")"
+            else if (link == "gs_pipe_read") "_gs_pipe_read(" + joined + ")"
             else if (link == "gs_sys_host_os") "_gs_host_os()"
             else if (link == "gs_sys_host_arch") "_gs_host_arch()"
             else if (link == "gs_sys_exe_path") "_gs_exe_path()"
@@ -1687,6 +1704,7 @@ def emitJsRuntimePrelude(out: StringBuf): Void = {
     bufPushStr(out, "function _gs_strFromBytes(arr, n) { if (n < 0 || n > arr.length) throw new RangeError(\"Geisha strFromBytes bounds\"); const u = new Uint8Array(n); for (let i = 0; i < n; i++) u[i] = arr[i] & 255; return u; }\n");
     bufPushStr(out, "function _gs_strCmp(a, b) { if (a === b) return 0; const m = Math.min(a.length, b.length); for (let i = 0; i < m; i++) { if (a[i] !== b[i]) return a[i] < b[i] ? -1 : 1; } return a.length < b.length ? -1 : (a.length > b.length ? 1 : 0); }\n");
     bufPushStr(out, "function _gs_ptrAlloc(n) { const sz = Math.max(0, n | 0); return { buf: new Uint8Array(sz), off: 0 }; }\n");
+    bufPushStr(out, "function _gs_foreignPtrNew(raw, fin, _ext) { if (fin !== null && fin !== undefined) throw new Error(\"Geisha JS target does not support non-null C finalizers in foreignPtrNew\"); return raw; }\n");
     bufPushStr(out, "function _gs_ptrOffset(p, d) { return p === null ? null : { buf: p.buf, off: p.off + d }; }\n");
     bufPushStr(out, "function _gs_ptrFromInt(v) { if (v === 0n) return null; throw new Error(\"ptrFromInt is not supported for non-zero addresses on the JS backend\"); }\n");
     bufPushStr(out, "function _gs_ptrToInt(p) { if (p === null) return 0n; throw new Error(\"ptrToInt is not supported for non-null JS buffer pointers\"); }\n");
@@ -1729,6 +1747,9 @@ def emitJsRuntimePrelude(out: StringBuf): Void = {
     bufPushStr(out, "function _gs_printLn(s) { const t = _gs_toJsStr(s); if (typeof globalThis.__geisha_print === \"function\") globalThis.__geisha_print(t); else console.log(t); }\n");
     bufPushStr(out, "function _gs_putStr(s) { const t = _gs_toJsStr(s); if (typeof globalThis.__geisha_write === \"function\") globalThis.__geisha_write(t); else if (typeof globalThis.__geisha_print === \"function\") globalThis.__geisha_print(t); else if (typeof process !== \"undefined\" && process.stdout) process.stdout.write(t); else console.log(t); }\n");
     bufPushStr(out, "function _gs_sys_write(fd, s, n) { const len = Math.max(0, Math.min(s.length, Number(n))); const t = _gs_dec.decode(s.subarray(0, len)); if (fd === 2) { if (typeof globalThis.__geisha_err === \"function\") globalThis.__geisha_err(t); else if (typeof process !== \"undefined\" && process.stderr) process.stderr.write(t); else console.error(t); } else { _gs_putStr(t); } return BigInt(len); }\n");
+    bufPushStr(out, "let _gs_nodeFs = undefined;\n");
+    bufPushStr(out, "function _gs_getNodeFs() { if (_gs_nodeFs !== undefined) return _gs_nodeFs; try { if (typeof process !== \"undefined\" && typeof process.getBuiltinModule === \"function\") { _gs_nodeFs = process.getBuiltinModule(\"node:fs\") || null; return _gs_nodeFs; } if (typeof require === \"function\") { _gs_nodeFs = require(\"fs\") || null; return _gs_nodeFs; } } catch (_) {} _gs_nodeFs = null; return null; }\n");
+    bufPushStr(out, "function _gs_pipe_read(fd, p, cap) { const fs = _gs_getNodeFs(); if (!fs || typeof fs.readSync !== \"function\") throw new Error(\"Geisha JS target: gs_pipe_read requires Node.js 'node:fs' (not available in this environment)\"); fd |= 0; cap |= 0; if (fd < 0 || !p || cap <= 0) return -1; const maxLen = Math.min(cap, p.buf.length - p.off); if (p.off < 0 || maxLen <= 0) return -1; for (;;) { try { return fs.readSync(fd, p.buf, p.off, maxLen, null) | 0; } catch (e) { if (e && e.code === \"EINTR\") continue; if (e && e.code === \"EOF\") return 0; return -1; } } }\n");
     bufPushStr(out, "function _gs_sys_exit(c) { if (typeof process !== \"undefined\" && typeof process.exit === \"function\") process.exit(c | 0); throw new Error(\"Geisha exit(\" + (c | 0) + \")\"); }\n");
     bufPushStr(out, "function _gs_sysArgc() { return (typeof process !== \"undefined\" && Array.isArray(process.argv)) ? Math.max(0, process.argv.length - 1) | 0 : 0; }\n");
     bufPushStr(out, "function _gs_sysArgv(i) { return (typeof process !== \"undefined\" && Array.isArray(process.argv) && i >= 0 && i + 1 < process.argv.length) ? _gs_enc.encode(process.argv[i + 1]) : _gs_emptyStr; }\n");

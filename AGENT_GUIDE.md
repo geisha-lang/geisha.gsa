@@ -155,6 +155,13 @@ pub def (Eq k, Hash k) => lookupOr(m: Map k v, key: k, fallback: v): v = ...
   - **Typed GC handles**: `sys.gc` (`pin`, `deref`, `tryDeref`, `unpin`, `isValid`, `raw`, `trim`, `setThresholds`, `heapLiveBytes`, `externalLiveBytes`; bare prelude aliases `gcPin(v) -> GCHandle a`, `gcDeref`, `gcUnpin`, `gcHandleIsValid`, `gcHandleRaw`, and `sys.ffi.gcTryDeref` remain supported) backs GC-rooted handles with `slot|generation` tracking so use-after-free and double-free trap deterministically (supported on `native`, `wasm32`, `js`; rejected at compile time on `wasm-gc`).
   - **Unused `Result` & Apple bundle guards**: unused `Result` values in statement position fail with a targeted hint and unused named `Result` `let`-bindings emit a compiler warning; Apple bundle builds (`macos-app` / `ios-app` / `ios-sim-app`) statically reject wildcard `keychain-access-groups` entries (preventing `-34018`) and Mach-O `LC_BUILD_VERSION minos` exceeding configured `min_os` (preventing `-10825`).
 
+### Backend Capability Matrix (`native` / `js` / `wasm-gc` / `wasm32`)
+| Capability | `native` | `js` | `wasm-gc` | `wasm32` |
+|---|---|---|---|---|
+| `sys.io` stdin (`readLine`, `readStdin`, `readStdinAll`) | Full (`fd 0` via `gs_pipe_read`) | Node.js `fs.readSync` (`node:fs` via `process.getBuiltinModule` on Node >= 22.3 or global `require` in CJS, matching native); throws clear error in browsers/environments without `node:fs` | Rejected at compile time (unsupported extern `gs_pipe_read`) | Stubbed to immediate EOF (`0` bytes) |
+| `foreignPtrNew` / `foreignPtrBorrowed` finalizers | Full GC C finalizers (`foreignPtrNew`); borrowed non-owning wrapper (`foreignPtrBorrowed`) | `foreignPtrBorrowed` succeeds; `foreignPtrNew` evaluates all args and throws a runtime error for non-null C finalizers | `foreignPtrBorrowed` succeeds; `foreignPtrNew` evaluates all args (preserving side effects) and panics/traps at runtime for non-null C finalizers | `foreignPtrBorrowed` and `foreignPtrNew` wrap raw pointer without running C finalizers |
+| Concurrency (`std.sync`, `std.task`, `std.actor`, `parTabulate`) | Full multicore tasks, actors, `MVar`, `Chan`, lock-free `AtomicInt`, `parTabulate`, `numCpu() >= 1` | Single-threaded `AtomicInt` (32-bit cell semantics), `numCpu() == 1`, sequential `parTabulate`; blocking/multicore `__conc*` (`spawn`, `MVar`, `Chan`, `Actor`, `sleepMs`) evaluate args left-to-right and throw a runtime error | Single-threaded `AtomicInt` (i32 GC cell semantics), `numCpu() == 1`, sequential `parTabulate`; all other `__conc*` rejected at compile time | Sequential `parTabulate`; `std.sync` (`AtomicInt`, `MVar`, `Chan`), `std.task` (`numCpu`, `sleepMs`, `spawn`), and `std.actor` are unsupported on `wasm32` |
+
 ---
 
 ## 4. Standard Library Quick Index
@@ -186,7 +193,7 @@ Run `geisha doc <module>` to get exact public signatures before using any module
 - `std.bench` — microbenchmarking (polymorphic `blackBox`, `blackBoxBarrier`, `BenchConfig`, `BenchStats`, `measure`, `bench`, `benchWith`, `benchGroup`, `formatStatsText`, `formatStatsJson`, `formatStatsJsonInFile`)
 
 ### `sys.*`
-- `sys.io` — stdout/stderr/stdin (`eprintLn`, ...)
+- `sys.io` — stdout/stderr/stdin (`print`, `eprint`, `eprintLn`, `readLine`, `readStdin`, `readStdinAll`)
 - `sys.fs` — files, directories, atomic writes, permissions/mtime/size, and zero-copy `Mmap` (`readFile`, `writeFile`, `writeFileAtomic`, `writeFileAtomicMode`, `renameFile`, `chmod`, `fileMtimeMs`, `fileSize`, `fileExists`, `isDir`, `mkdirAll`, `readDir`, `removeFile`, `removeDir`, `removeDirAll`, `withMmap`)
 - `sys.env` — CLI args and env vars (`argCount`, `argAt`, `getEnv`)
 - `sys.proc` — structured subprocesses, pipes, timeouts, signals, and decoded-exit-code shell execution (`Command`, `command`, `spawn`, `run`, `runTimeout`, `childSignal`, `Pipe`, `exit`, `shell`)
