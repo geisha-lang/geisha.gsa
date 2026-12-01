@@ -693,8 +693,7 @@ void *gs_sys_mmap_open(const char *path)
 
 int32_t gs_sys_mmap_close(void *ptr, int64_t len)
 {
-    (void)len;
-    if (ptr == NULL) return 0;
+    if (ptr == NULL || len <= 0) return 0;
     return UnmapViewOfFile(ptr) ? 0 : -1;
 }
 
