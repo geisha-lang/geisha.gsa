@@ -10589,4 +10589,90 @@ if ! printf '%s' "$CLI_L_JSON" | grep -q '"warnings":\[.*-L.*deprecated'; then
 fi
 PASS=$((PASS + 1))
 
+# Phase 2a regression: empty-file mmapOpen/mmapClose (POSIX & Windows)
+cat > "$TMP_DIR/mmap_empty.gsa" << 'EOF'
+use std.result.{Result, Ok, Err}
+use std.str.intToStr
+use sys.fs.{writeFile, mmapOpen, mmapLen, mmapClose}
+use sys.env.args
+use sys.io.print
+
+def main(): Void = match args() {
+    Cons(_, Cons(path, _)) -> {
+        match writeFile(path, "") {
+            Err(e) -> print("write_err:" + e + "\n"),
+            Ok(_) -> match mmapOpen(path) {
+                Err(e) -> print("open_err:" + e + "\n"),
+                Ok(m) -> {
+                    let n = mmapLen(m);
+                    mmapClose(m);
+                    print(intToStr(i64ToInt(n)) + "\n")
+                },
+            },
+        }
+    },
+    _ -> print("missing_arg\n"),
+}
+EOF
+"$GEISHA_BIN" -o "$TMP_DIR/mmap_empty" "$TMP_DIR/mmap_empty.gsa"
+assert_eq "mmap_empty_file_close" "0" "$("$TMP_DIR/mmap_empty" "$TMP_DIR/empty_mmap.bin")"
+
+# Phase 2a regression: JS extern Option Ptr / custom null-niche argument + return marshaling & undefined normalization
+if command -v node >/dev/null 2>&1; then
+    cat > "$TMP_DIR/js_extern_opt_ptr.gsa" << 'EOF'
+use std.option.{Option, Some, None}
+use std.str.intToStr
+
+data MaybePtr a {
+    Full { raw: a },
+    Empty,
+}
+
+extern "review_echo" def echoOpt(p: Option Ptr): Option Ptr
+extern "review_echo" def echoPoly(p: Option t): Option t
+extern "review_undef" def retUndef(): Option Ptr
+extern "review_get_fn" def getEchoFn(): Ptr
+extern ptr def echoViaPtr(fp: Ptr, p: Option Ptr): Option Ptr
+extern "review_echo" def echoCustom(p: MaybePtr Ptr): MaybePtr Ptr
+extern "strtod" def cStrtodCheck(s: String, endptr: Option Ptr): Float
+
+def tickNone(c: Cell Int): Option Ptr = {
+    cellSet(c, cellGet(c) + 1);
+    None
+}
+
+pub def runCheck(): String = {
+    let buf = ptrAllocBytes(4);
+    ptrSetByte(buf, 0, 71);
+    let r1 = match echoOpt(None) { None -> 0, Some(_) -> 1 };
+    let r2 = match echoOpt(Some(buf)) { None -> 0, Some(p) -> ptrByteAt(p, 0) };
+    let r3 = match retUndef() { None -> 0, Some(_) -> 1 };
+    let fp = getEchoFn();
+    let r4 = match echoViaPtr(fp, None) { None -> 0, Some(_) -> 1 };
+    let r5 = match echoViaPtr(fp, Some(buf)) { None -> 0, Some(p) -> ptrByteAt(p, 0) };
+    let r6 = match echoCustom(Empty) { Empty -> 0, Full { raw: _ } -> 1 };
+    let r7 = match echoCustom(Full { raw: buf }) { Empty -> 0, Full { raw: p } -> ptrByteAt(p, 0) };
+    let emptyOpt: Option Ptr = None;
+    let r8 = match echoPoly(emptyOpt) { None -> 0, Some(_) -> 1 };
+    let r9 = match echoPoly(Some(buf)) { None -> 0, Some(p) -> ptrByteAt(p, 0) };
+    let sc = cellNew(0);
+    let f = cStrtodCheck("4.0", tickNone(sc));
+    let r10 = if (f == 4.0) cellGet(sc) else -1;
+    intToStr(r1) + "," + intToStr(r2) + "," + intToStr(r3) + "," + intToStr(r4) + "," + intToStr(r5) + "," + intToStr(r6) + "," + intToStr(r7) + "," + intToStr(r8) + "," + intToStr(r9) + "," + intToStr(r10)
+}
+EOF
+    "$GEISHA_BIN" --target js --no-main -o "$TMP_DIR/js_extern_opt_ptr.mjs" "$TMP_DIR/js_extern_opt_ptr.gsa"
+    JS_EXT_OUT="$(node --input-type=module -e '
+        import { pathToFileURL } from "url";
+        let calls = 0;
+        let sawNull = 0;
+        globalThis.review_echo = (p) => { calls++; if (p === null) sawNull++; return p; };
+        globalThis.review_undef = () => { calls++; return undefined; };
+        globalThis.review_get_fn = () => (p) => { calls++; if (p === null) sawNull++; return p; };
+        const mod = await import(pathToFileURL(process.argv[1]).href);
+        console.log(mod.runCheck() + "|" + calls + "|" + sawNull);
+    ' "$TMP_DIR/js_extern_opt_ptr.mjs")"
+    assert_eq "js_extern_opt_ptr_roundtrip" "0,71,0,0,71,0,71,0,71,1|9|4" "$JS_EXT_OUT"
+fi
+
 echo "All $PASS end-to-end test suites passed!"
