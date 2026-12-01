@@ -10675,4 +10675,180 @@ EOF
     assert_eq "js_extern_opt_ptr_roundtrip" "0,71,0,0,71,0,71,0,71,1|9|4" "$JS_EXT_OUT"
 fi
 
+# ---- Wave 1B PR B: concept default methods, instance overlap check, Option `?` ----
+cat > "$TMP_DIR/t_concept_defaults.gsa" << 'EOF'
+use std.str.{intToStr}
+
+pub concept Greet a {
+    greet: a -> String,
+    def greetLoud(x: a): String = greet(x) + "!",
+    def greetTwice(x: a): String = greetLoud(x) + " " + greetLoud(x)
+}
+
+data Person { name: String }
+data Robot { id: Int }
+data Box a (a)
+
+pub instance Greet Person {
+    def greet(p) = "hi " + p.name
+}
+
+pub instance Greet Robot {
+    def greet(r) = "unit-" + intToStr(r.id)
+    def greetLoud(r) = "BEEP " + greet(r)
+}
+
+pub instance (Greet a) => Greet (Box a) {
+    def greet(b) = match b { Box(x) -> "[" + greet(x) + "]" }
+}
+
+pub concept Label a {
+    def label(_: a): String = "default-label"
+}
+
+pub instance Label Int {}
+
+def main(): Void = {
+    let p = Person { name: "ada" };
+    let r = Robot { id: 7 };
+    let b = Box(p);
+    printLn(greetLoud(p) + "|" + greetTwice(p) + "|" + greetLoud(r) + "|" + greetTwice(r) + "|" + greetLoud(b) + "|" + label(42))
+}
+EOF
+"$GEISHA_BIN" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/t_concept_defaults$EXE_EXT" "$TMP_DIR/t_concept_defaults.gsa"
+assert_eq "concept_defaults_native" "hi ada!|hi ada! hi ada!|BEEP unit-7|BEEP unit-7 BEEP unit-7|[hi ada]!|default-label" "$("$TMP_DIR/t_concept_defaults$EXE_EXT")"
+if command -v node >/dev/null 2>&1; then
+    "$GEISHA_BIN" --target js -o "$TMP_DIR/t_concept_defaults.mjs" "$TMP_DIR/t_concept_defaults.gsa"
+    assert_eq "concept_defaults_js" "hi ada!|hi ada! hi ada!|BEEP unit-7|BEEP unit-7 BEEP unit-7|[hi ada]!|default-label" "$(node "$TMP_DIR/t_concept_defaults.mjs")"
+fi
+
+DOC_DEF="$("$GEISHA_BIN" doc "$TMP_DIR/t_concept_defaults.gsa")"
+if ! printf '%s' "$DOC_DEF" | grep -q 'greetLoud:.*(default)'; then
+    echo "FAIL [concept_defaults_doc]: expected greetLoud to be marked (default) in geisha doc, got: $DOC_DEF" >&2
+    exit 1
+fi
+PASS=$((PASS + 1))
+
+FMT_DEF1="$("$GEISHA_BIN" fmt --stdout "$TMP_DIR/t_concept_defaults.gsa")"
+printf '%s\n' "$FMT_DEF1" > "$TMP_DIR/t_concept_defaults_fmt.gsa"
+FMT_DEF2="$("$GEISHA_BIN" fmt --stdout "$TMP_DIR/t_concept_defaults_fmt.gsa")"
+assert_eq "concept_defaults_fmt_idempotent" "$FMT_DEF1" "$FMT_DEF2"
+
+# Instance overlap / coherence checks
+cat > "$TMP_DIR/t_overlap_dup.gsa" << 'EOF'
+concept Tag a { tag: a -> Int }
+instance Tag Int { def tag(x) = x }
+instance Tag Int { def tag(x) = x + 1 }
+def main(): Void = ()
+EOF
+OVERLAP_DUP_ERR="$("$GEISHA_BIN" check "$TMP_DIR/t_overlap_dup.gsa" 2>&1 || true)"
+if "$GEISHA_BIN" check "$TMP_DIR/t_overlap_dup.gsa" >/dev/null 2>&1 || ! printf '%s' "$OVERLAP_DUP_ERR" | grep -q 'Overlapping instance'; then
+    echo "FAIL [overlap_dup_rejected]: expected duplicate instance to fail with Overlapping instance, got: $OVERLAP_DUP_ERR" >&2
+    exit 1
+fi
+PASS=$((PASS + 1))
+
+cat > "$TMP_DIR/t_overlap_poly.gsa" << 'EOF'
+data Box a (a)
+concept Wrap a { unwrapVal: a -> Int }
+instance Wrap (Box a) { def unwrapVal(_) = 1 }
+instance Wrap (Box Int) { def unwrapVal(b) = match b { Box(x) -> x } }
+def main(): Void = ()
+EOF
+OVERLAP_POLY_ERR="$("$GEISHA_BIN" check "$TMP_DIR/t_overlap_poly.gsa" 2>&1 || true)"
+if "$GEISHA_BIN" check "$TMP_DIR/t_overlap_poly.gsa" >/dev/null 2>&1 || ! printf '%s' "$OVERLAP_POLY_ERR" | grep -q 'Overlapping instance'; then
+    echo "FAIL [overlap_poly_rejected]: expected overlapping generic+concrete instance to fail, got: $OVERLAP_POLY_ERR" >&2
+    exit 1
+fi
+PASS=$((PASS + 1))
+
+cat > "$TMP_DIR/t_overlap_builtin.gsa" << 'EOF'
+instance Eq Int { def eq(a, b) = false }
+def main(): Void = ()
+EOF
+OVERLAP_BI_ERR="$("$GEISHA_BIN" check "$TMP_DIR/t_overlap_builtin.gsa" 2>&1 || true)"
+if "$GEISHA_BIN" check "$TMP_DIR/t_overlap_builtin.gsa" >/dev/null 2>&1 || ! printf '%s' "$OVERLAP_BI_ERR" | grep -q 'Overlapping instance'; then
+    echo "FAIL [overlap_builtin_rejected]: expected user instance overlapping builtin Eq Int to fail, got: $OVERLAP_BI_ERR" >&2
+    exit 1
+fi
+PASS=$((PASS + 1))
+
+# Option `?` operator (chaining, eval order, while, type alias, nested Result/Option lambdas)
+cat > "$TMP_DIR/t_option_try.gsa" << 'EOF'
+use std.str.{intToStr}
+
+type Maybe a = Option a
+
+def optStr(o: Option Int): String = match o {
+    Some(v) -> "Some(" + intToStr(v) + ")",
+    None -> "None",
+}
+
+def bump(log: Cell String, tag: String, val: Int): Int = {
+    log <- @log + tag;
+    val
+}
+
+def add3(a: Int, b: Int, c: Int): Int = a + b + c
+
+def evalOrderTest(log: Cell String, mid: Option Int): Option Int =
+    Some(add3(bump(log, "A", 1), mid?, bump(log, "C", 2)))
+
+def aliasTry(a: Maybe Int, b: Maybe Int): Maybe Int = {
+    let x = a?;
+    let y = b?;
+    Some(x * 10 + y)
+}
+
+def whileTry(n: Int, failAt: Int): Option Int = {
+    let i = cell 0;
+    let sum = cell 0;
+    while (@i < n) {
+        let step = if (@i == failAt) None else Some(@i + 1);
+        sum <- @sum + step?;
+        i <- @i + 1
+    };
+    Some(@sum)
+}
+
+def nestedTry(opt: Option Int, res: Result Int String): Option Int = {
+    let f = (r: Result Int String) -> {
+        let v = r?;
+        Ok(v + 100)
+    };
+    let a = opt?;
+    let b = match f(res) {
+        Ok(v) -> Some(v),
+        Err(_) -> None,
+    }?;
+    Some(a + b)
+}
+
+def main(): Void = {
+    let log1 = cell "";
+    let r1 = evalOrderTest(log1, None);
+    let log2 = cell "";
+    let r2 = evalOrderTest(log2, Some(10));
+    let a1 = aliasTry(Some(3), Some(4));
+    let a2 = aliasTry(Some(3), None);
+    let w1 = whileTry(4, 99);
+    let w2 = whileTry(4, 2);
+    let n1 = nestedTry(Some(5), Ok(7));
+    let n2 = nestedTry(Some(5), Err("boom"));
+    printLn(
+        optStr(r1) + ":" + @log1
+        + "|" + optStr(r2) + ":" + @log2
+        + "|" + optStr(a1) + "," + optStr(a2)
+        + "|" + optStr(w1) + "," + optStr(w2)
+        + "|" + optStr(n1) + "," + optStr(n2)
+    )
+}
+EOF
+"$GEISHA_BIN" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/t_option_try$EXE_EXT" "$TMP_DIR/t_option_try.gsa"
+assert_eq "option_try_native" "None:A|Some(13):AC|Some(34),None|Some(10),None|Some(112),None" "$("$TMP_DIR/t_option_try$EXE_EXT")"
+if command -v node >/dev/null 2>&1; then
+    "$GEISHA_BIN" --target js -o "$TMP_DIR/t_option_try.mjs" "$TMP_DIR/t_option_try.gsa"
+    assert_eq "option_try_js" "None:A|Some(13):AC|Some(34),None|Some(10),None|Some(112),None" "$(node "$TMP_DIR/t_option_try.mjs")"
+fi
+
 echo "All $PASS end-to-end test suites passed!"

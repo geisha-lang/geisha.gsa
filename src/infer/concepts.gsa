@@ -12,16 +12,18 @@ use ast.{
     Span, emptySpan,
     Visibility, VisPublic,
     Type, TyVoid, TyVar, TyCon, TyArr, TyTuple, TyComp,
-    isModeVarName, composeTypes, ftvOrdered, listContainsStr, addUniqueStr, typeToString, typesEqual, typeListsEqual,
+    isModeVarName, composeTypes, ftvOrdered, listContainsStr, addUniqueStr, typeToString, prettySymbolName, prettyType, typesEqual, typeListsEqual,
     ConstraintSpec, MkConstraint, FunDep, MkFunDep,
     Scheme, ScmMono, ScmPoly, ScmPolyConstrained, ScmSlot,
     schemeBody, schemeTypeParams, schemeConstraints,
     VarDecl, MkVarDecl,
     Pattern, PatVar, PatWild, PatTuple, PatCtor, PatStruct,
     MatchArm, MkMatchArm,
+    EnsuresClause, MkEnsuresClause, FnContract, MkFnContract,
     Form, MkForm, mkTypedForm,
-    Expr, ExLit, ExVar, ExTuple, ExStructInit, ExApply,
-    ExAbs, ExMatch, ExField,
+    Expr, ExLit, ExVar, ExTuple, ExStructInit, ExList, ExBlock, ExApply,
+    ExAbs, ExBin, ExUn, ExLet, ExIf, ExWhile, ExMatch, ExField, ExTry,
+    ExContract, ExLoopContract,
     LitInt, LitStr, LitBool, LitUnit,
     MethodDecl, MethodImpl, MkMethodImpl,
     Item, ItForm, ItConcept, ItInstance,
@@ -1432,6 +1434,7 @@ pub def inferPass3Concepts(ctx: InferCtx, baseMap: Map String Scheme, rawDefs: L
                             }
                         };
                         let mInfos = cellNew(Nil);
+                        let defImpls: Map String Form = mapNew();
                         let cm = cellNew(methods);
                         while (match cellGet(cm) { Nil -> false, _ -> true }) {
                             match cellGet(cm) {
@@ -1466,6 +1469,10 @@ pub def inferPass3Concepts(ctx: InferCtx, baseMap: Map String Scheme, rawDefs: L
                                     mapInsert(baseMap, md.mname, fullScm);
                                     mapInsert(ctx.conceptMethods, md.mname, (d.ident, 0));
                                     cellSet(mInfos, listAppend(cellGet(mInfos), [(md.mname, fullScm)]));
+                                    match md.mdefault {
+                                        Some(defBody) -> mapInsert(defImpls, md.mname, defBody),
+                                        None -> (),
+                                    };
                                     cellSet(cm, rm)
                                 },
                                 Nil -> (),
@@ -1502,6 +1509,7 @@ pub def inferPass3Concepts(ctx: InferCtx, baseMap: Map String Scheme, rawDefs: L
                             superclasses: cellGet(expSupers),
                             fundeps: fundeps,
                             methods: cellGet(mInfos),
+                            defaultImpls: defImpls,
                         })
                     },
                     _ -> (),
@@ -1739,6 +1747,214 @@ def synthesizeDerivedMethodImpls(
     _ -> Err(typeErr(sp, "Generic deriving currently supports single-parameter concepts, got '" + cname + "'")),
 }
 
+def substSchemeAnnots(scm: Scheme, sub: Map String Type): Scheme = match scm {
+    ScmMono(t) -> ScmMono(applyExplicitSubst(t, sub)),
+    ScmPoly(tvs, t) -> ScmPoly(tvs, applyExplicitSubst(t, sub)),
+    ScmPolyConstrained(tvs, cs, t) -> ScmPolyConstrained(tvs, cs, applyExplicitSubst(t, sub)),
+    ScmSlot -> ScmSlot,
+}
+
+def substVarDeclAnnots(vd: VarDecl, sub: Map String Type): VarDecl =
+    MkVarDecl { vname: vd.vname, vscm: substSchemeAnnots(vd.vscm, sub) }
+
+def substVarDeclListAnnots(vds: List VarDecl, sub: Map String Type): List VarDecl = match vds {
+    Nil -> Nil,
+    Cons(vd, r) -> Cons(substVarDeclAnnots(vd, sub), substVarDeclListAnnots(r, sub)),
+}
+
+def substFormListAnnots(fs: List Form, sub: Map String Type): List Form = match fs {
+    Nil -> Nil,
+    Cons(h, t) -> Cons(substFormTypeAnnotations(h, sub), substFormListAnnots(t, sub)),
+}
+
+def substNamedFormsAnnots(fs: List (String, Form), sub: Map String Type): List (String, Form) = match fs {
+    Nil -> Nil,
+    Cons((k, v), t) -> Cons((k, substFormTypeAnnotations(v, sub)), substNamedFormsAnnots(t, sub)),
+}
+
+def substSpanFormsAnnots(fs: List (Span, Form), sub: Map String Type): List (Span, Form) = match fs {
+    Nil -> Nil,
+    Cons((sp, f), t) -> Cons((sp, substFormTypeAnnotations(f, sub)), substSpanFormsAnnots(t, sub)),
+}
+
+def substEnsuresAnnots(es: List EnsuresClause, sub: Map String Type): List EnsuresClause = match es {
+    Nil -> Nil,
+    Cons(e, t) -> Cons(
+        MkEnsuresClause { ecBind: e.ecBind, ecSpan: e.ecSpan, ecExpr: substFormTypeAnnotations(e.ecExpr, sub) },
+        substEnsuresAnnots(t, sub)
+    ),
+}
+
+def substArmsAnnots(arms: List MatchArm, sub: Map String Type): List MatchArm = match arms {
+    Nil -> Nil,
+    Cons(a, r) -> {
+        let ng = match a.guard {
+            Some(g) -> Some(substFormTypeAnnotations(g, sub)),
+            None -> None,
+        };
+        Cons(MkMatchArm { pat: a.pat, guard: ng, body: substFormTypeAnnotations(a.body, sub) }, substArmsAnnots(r, sub))
+    },
+}
+
+def substFormTypeAnnotations(f: Form, sub: Map String Type): Form = {
+    let nAnnot = match f.annot {
+        Some(sc) -> Some(substSchemeAnnots(sc, sub)),
+        None -> None,
+    };
+    let nNode = match f.node {
+        ExLit(l) -> ExLit(l),
+        ExVar(v) -> ExVar(v),
+        ExTuple(es) -> ExTuple(substFormListAnnots(es, sub)),
+        ExStructInit(c, fs) -> ExStructInit(c, substNamedFormsAnnots(fs, sub)),
+        ExList(es) -> ExList(substFormListAnnots(es, sub)),
+        ExBlock(es) -> ExBlock(substFormListAnnots(es, sub)),
+        ExApply(c, args) -> ExApply(substFormTypeAnnotations(c, sub), substFormListAnnots(args, sub)),
+        ExAbs(ps, rtOpt, body) -> {
+            let nRt = match rtOpt {
+                Some(rt) -> Some(applyExplicitSubst(rt, sub)),
+                None -> None,
+            };
+            ExAbs(substVarDeclListAnnots(ps, sub), nRt, substFormTypeAnnotations(body, sub))
+        },
+        ExBin(op, l, r) -> ExBin(op, substFormTypeAnnotations(l, sub), substFormTypeAnnotations(r, sub)),
+        ExUn(op, e) -> ExUn(op, substFormTypeAnnotations(e, sub)),
+        ExLet(vd, v, b) -> ExLet(substVarDeclAnnots(vd, sub), substFormTypeAnnotations(v, sub), substFormTypeAnnotations(b, sub)),
+        ExIf(c, t, e) -> ExIf(substFormTypeAnnotations(c, sub), substFormTypeAnnotations(t, sub), substFormTypeAnnotations(e, sub)),
+        ExWhile(c, b) -> ExWhile(substFormTypeAnnotations(c, sub), substFormTypeAnnotations(b, sub)),
+        ExMatch(s, arms) -> ExMatch(substFormTypeAnnotations(s, sub), substArmsAnnots(arms, sub)),
+        ExField(e, nm) -> ExField(substFormTypeAnnotations(e, sub), nm),
+        ExTry(e) -> ExTry(substFormTypeAnnotations(e, sub)),
+        ExContract(fc, b) -> ExContract(
+            MkFnContract {
+                fcRequires: substSpanFormsAnnots(fc.fcRequires, sub),
+                fcEnsures: substEnsuresAnnots(fc.fcEnsures, sub),
+                fcDecreases: substSpanFormsAnnots(fc.fcDecreases, sub),
+            },
+            substFormTypeAnnotations(b, sub)
+        ),
+        ExLoopContract(invs, decs, b) -> ExLoopContract(
+            substSpanFormsAnnots(invs, sub),
+            substSpanFormsAnnots(decs, sub),
+            substFormTypeAnnotations(b, sub)
+        ),
+    };
+    MkForm { pos: f.pos, ty: f.ty, annot: nAnnot, node: nNode }
+}
+
+def allConceptMethodsHaveDefaults(cinfo: ConceptInfo): Bool = match cinfo.methods {
+    Nil -> false,
+    ms -> {
+        let cur = cellNew(ms);
+        let all = cellNew(true);
+        while (match cellGet(cur) { Nil -> false, _ -> cellGet(all) }) {
+            match cellGet(cur) {
+                Cons((mn, _), r) -> {
+                    if (!mapContains(cinfo.defaultImpls, mn)) cellSet(all, false) else ();
+                    cellSet(cur, r)
+                },
+                Nil -> (),
+            }
+        };
+        cellGet(all)
+    },
+}
+
+def renameTypeVarsForOverlap(ty: Type, prefix: String): Type = match ty {
+    TyVoid -> TyVoid,
+    TyCon(n) -> TyCon(n),
+    TyVar(v) -> TyVar(prefix + v),
+    TyComp(b, a) -> TyComp(renameTypeVarsForOverlap(b, prefix), renameTypeVarsForOverlap(a, prefix)),
+    TyTuple(es) -> TyTuple(renameTypeListForOverlap(es, prefix)),
+    TyArr(m, ps, r) -> TyArr(renameTypeVarsForOverlap(m, prefix), renameTypeListForOverlap(ps, prefix), renameTypeVarsForOverlap(r, prefix)),
+}
+
+def renameTypeListForOverlap(ts: List Type, prefix: String): List Type = match ts {
+    Nil -> Nil,
+    Cons(h, t) -> Cons(renameTypeVarsForOverlap(h, prefix), renameTypeListForOverlap(t, prefix)),
+}
+
+def overlapResolve(sub: Map String Type, ty: Type): Type = match ty {
+    TyVar(v) -> match mapGet(sub, v) {
+        Some(t) -> overlapResolve(sub, t),
+        None -> ty,
+    },
+    _ -> ty,
+}
+
+def overlapOccursList(sub: Map String Type, v: String, ts: List Type): Bool = match ts {
+    Nil -> false,
+    Cons(h, t) -> if (overlapOccurs(sub, v, h)) true else overlapOccursList(sub, v, t),
+}
+
+def overlapOccurs(sub: Map String Type, v: String, ty: Type): Bool = match overlapResolve(sub, ty) {
+    TyVoid -> false,
+    TyCon(_) -> false,
+    TyVar(u) -> u == v,
+    TyComp(b, a) -> overlapOccurs(sub, v, b) || overlapOccurs(sub, v, a),
+    TyTuple(es) -> overlapOccursList(sub, v, es),
+    TyArr(m, ps, r) -> overlapOccurs(sub, v, m) || overlapOccursList(sub, v, ps) || overlapOccurs(sub, v, r),
+}
+
+def overlapUnifyLists(sub: Map String Type, xs: List Type, ys: List Type): Bool = match (xs, ys) {
+    (Nil, Nil) -> true,
+    (Cons(x, xr), Cons(y, yr)) -> if (overlapUnify(sub, x, y)) overlapUnifyLists(sub, xr, yr) else false,
+    _ -> false,
+}
+
+def overlapUnify(sub: Map String Type, a0: Type, b0: Type): Bool = {
+    let a = overlapResolve(sub, a0);
+    let b = overlapResolve(sub, b0);
+    match (a, b) {
+        (TyVoid, TyVoid) -> true,
+        (TyCon(x), TyCon(y)) -> x == y,
+        (TyVar(x), TyVar(y)) -> if (x == y) true else { mapInsert(sub, x, b); true },
+        (TyVar(x), _) -> if (overlapOccurs(sub, x, b)) false else { mapInsert(sub, x, b); true },
+        (_, TyVar(y)) -> if (overlapOccurs(sub, y, a)) false else { mapInsert(sub, y, a); true },
+        (TyComp(b1, a1), TyComp(b2, a2)) -> overlapUnify(sub, b1, b2) && overlapUnify(sub, a1, a2),
+        (TyTuple(es1), TyTuple(es2)) -> overlapUnifyLists(sub, es1, es2),
+        (TyArr(m1, ps1, r1), TyArr(m2, ps2, r2)) ->
+            overlapUnify(sub, m1, m2) && overlapUnifyLists(sub, ps1, ps2) && overlapUnify(sub, r1, r2),
+        _ -> false,
+    }
+}
+
+def instancesOverlap(ts1: List Type, ts2: List Type): Bool = {
+    let sub: Map String Type = mapNew();
+    overlapUnifyLists(sub, renameTypeListForOverlap(ts1, "$ovL_"), renameTypeListForOverlap(ts2, "$ovR_"))
+}
+
+def joinPrettyTypeListStr(ts: List Type): String = match ts {
+    Nil -> "",
+    Cons(t, Nil) -> prettyType(t),
+    Cons(t, r) -> prettyType(t) + ", " + joinPrettyTypeListStr(r),
+}
+
+def checkInstanceOverlap(
+    existingInsts: List InstanceInfo,
+    cname: String,
+    newArgs: List Type,
+    sp: Span
+): Result Void String = {
+    let cur = cellNew(existingInsts);
+    while (match cellGet(cur) { Nil -> false, _ -> true }) {
+        match cellGet(cur) {
+            Cons(inst, r) -> {
+                if (inst.conceptName == cname && instancesOverlap(inst.targetTypes, newArgs)) {
+                    returnPatErr(
+                        sp,
+                        "Overlapping instance for concept '" + prettySymbolName(cname) + "' ("
+                            + joinPrettyTypeListStr(newArgs) + ") conflicts with existing instance ("
+                            + joinPrettyTypeListStr(inst.targetTypes) + ")"
+                    )?
+                } else ();
+                cellSet(cur, r)
+            },
+            Nil -> (),
+        }
+    };
+    Ok(())
+}
+
 pub def inferPass4Instances(ctx: InferCtx, rawDefs: List Def): Result (List Def) String = {
     // Pass 4: Process Instance declarations & synthesize concrete/generic method `Def`s
     let synthDefsRev = cellNew(Nil);
@@ -1833,7 +2049,9 @@ pub def inferPass4Instances(ctx: InferCtx, rawDefs: List Def): Result (List Def)
                             let implMap: Map String String = mapNew();
 
                             let effectiveImpls = match impls {
-                                Nil -> synthesizeDerivedMethodImpls(ctx, cname, cinfo, expArgsFinal, d.dpos)?,
+                                Nil ->
+                                    if (allConceptMethodsHaveDefaults(cinfo)) Nil
+                                    else synthesizeDerivedMethodImpls(ctx, cname, cinfo, expArgsFinal, d.dpos)?,
                                 _ -> impls,
                             };
                             let cu = cellNew(effectiveImpls);
@@ -1862,9 +2080,16 @@ pub def inferPass4Instances(ctx: InferCtx, rawDefs: List Def): Result (List Def)
                             while (match cellGet(cm) { Nil -> false, _ -> true }) {
                                 match cellGet(cm) {
                                     Cons((expectedName, expectedScm), rm) -> {
-                                        match findMatchingMethodImpl(effectiveImpls, expectedName) {
+                                        let resolvedBodyOpt: Option Form = match findMatchingMethodImpl(effectiveImpls, expectedName) {
+                                            Some(mi) -> Some(mi.implBody),
+                                            None -> match mapGet(cinfo.defaultImpls, expectedName) {
+                                                Some(defBody) -> Some(substFormTypeAnnotations(defBody, paramSub)),
+                                                None -> None,
+                                            },
+                                        };
+                                        match resolvedBodyOpt {
                                             None -> returnPatErr(d.dpos, "Instance of '" + cname + "' missing method '" + expectedName + "'")?,
-                                            Some(mi) -> {
+                                            Some(implBodyForm) -> {
                                                 let mangledFn = "__inst_" + replaceDots(cname) + "_" + mangledArgs + "_" + expectedName;
                                                 mapInsert(implMap, expectedName, mangledFn);
                                                 let instBodyTy = applyExplicitSubst(schemeBody(expectedScm), paramSub);
@@ -1885,10 +2110,10 @@ pub def inferPass4Instances(ctx: InferCtx, rawDefs: List Def): Result (List Def)
                                                     },
                                                 };
                                                 let bform = MkForm {
-                                                    pos: mi.implBody.pos,
-                                                    ty: mi.implBody.ty,
+                                                    pos: implBodyForm.pos,
+                                                    ty: implBodyForm.ty,
                                                     annot: Some(mScm),
-                                                    node: mi.implBody.node,
+                                                    node: implBodyForm.node,
                                                 };
                                                 cellSet(synthDefsRev, Cons(MkDef {
                                                     ident: mangledFn,
@@ -1905,7 +2130,9 @@ pub def inferPass4Instances(ctx: InferCtx, rawDefs: List Def): Result (List Def)
                                 }
                             };
 
-                            // Prepend user instance so it takes priority over built-in placeholders!
+                            // Coherence / overlap check against all previously registered instances (builtin + user)
+                            checkInstanceOverlap(cellGet(ctx.instanceReg), cname, expArgsFinal, d.dpos)?;
+
                             let instInfo = MkInstanceInfo {
                                 conceptName: cname,
                                 typeParams: cellGet(instTvs),
