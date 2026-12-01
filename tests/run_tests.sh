@@ -9776,4 +9776,67 @@ else
     exit 1
 fi
 
+# ---- Prelude Option/Result, -O stack-alloc TCO, sys.fs.fileSize, sys.time.sleepMs ----
+cat > "$TMP_DIR/t_pr2_prelude_opt_res.gsa" << 'EOF'
+use sys.fs.{writeFile, fileSize}
+use sys.time.{sleepMs}
+
+def parsePos(x: Int): Result Int String =
+    if (x > 0) Ok(x) else Err("non-positive")
+
+def wrap(x: Int): Option Int =
+    match parsePos(x) {
+        Ok(v) -> Some(v + 1),
+        Err(_) -> None,
+    }
+
+def tryChain(x: Int): Result Int String = {
+    let a = parsePos(x)?;
+    Ok(a * 2)
+}
+
+def main(): Void = {
+    let ok1 = match wrap(5) { Some(6) -> true, _ -> false };
+    let ok2 = match wrap(0) { None -> true, _ -> false };
+    let ok3 = match tryChain(4) { Ok(8) -> true, _ -> false };
+    sleepMs(1);
+    printLn(if (ok1 && ok2 && ok3) "ok" else "fail")
+}
+EOF
+"$GEISHA_BIN" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/t_pr2_prelude_opt_res$EXE_EXT" "$TMP_DIR/t_pr2_prelude_opt_res.gsa"
+assert_eq "pr2_prelude_option_result" "ok" "$("$TMP_DIR/t_pr2_prelude_opt_res$EXE_EXT")"
+
+cat > "$TMP_DIR/t_pr2_shadow_opt.gsa" << 'EOF'
+data Option a {
+    MySome(a),
+    MyNone,
+}
+
+def main(): Void = {
+    let v: Option Int = MySome(7);
+    match v {
+        MySome(x) -> printLn(if (x == 7) "shadow-ok" else "fail"),
+        MyNone -> printLn("fail"),
+    }
+}
+EOF
+"$GEISHA_BIN" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/t_pr2_shadow_opt$EXE_EXT" "$TMP_DIR/t_pr2_shadow_opt.gsa"
+assert_eq "pr2_prelude_option_shadow" "shadow-ok" "$("$TMP_DIR/t_pr2_shadow_opt$EXE_EXT")"
+
+cat > "$TMP_DIR/t_pr2_stack_tco.gsa" << 'EOF'
+use std.str.intToStr
+
+def sumWithLocalCell(n: Int, acc: Int): Int =
+    if (n <= 0) acc
+    else {
+        let tmp = cellNew(n);
+        let next = acc + cellGet(tmp);
+        sumWithLocalCell(n - 1, next)
+    }
+
+def main(): Void = printLn(intToStr(sumWithLocalCell(200000, 0)))
+EOF
+"$GEISHA_BIN" -O2 --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/t_pr2_stack_tco$EXE_EXT" "$TMP_DIR/t_pr2_stack_tco.gsa"
+assert_eq "pr2_stack_alloc_tco_O2" "-1474736480" "$( (ulimit -s 512 2>/dev/null || true; "$TMP_DIR/t_pr2_stack_tco$EXE_EXT") )"
+
 echo "All $PASS end-to-end test suites passed!"
