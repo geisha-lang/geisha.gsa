@@ -172,7 +172,31 @@ def emitPatternCheck(
     },
     PatCtor(ctorName, subPats) -> match unboxedAdtSpec(valTy) {
         Some(spec) ->
-            if (!spec.uaHasTag) {
+            if (spec.uaNullNiche) {
+                let (adtName, _) = extractAdtNameAndArgs(mctx.mcAdtReg, valTy, ctorName);
+                match mapGet(mctx.mcAdtReg, adtName) {
+                    None -> (),
+                    Some(ainfo) -> match findVariantByName(ainfo.variants, ctorName) {
+                        None -> (),
+                        Some(vinfo) -> {
+                            let isNull = vinfo.tag == spec.uaNullTag;
+                            let cmp = emitAssign(fctx, (if (isNull) "icmp eq ptr " else "icmp ne ptr ") + val + ", null");
+                            let tagOkBlk = appendBlock(fctx, "pat.niche.ok");
+                            emitCondBr(fctx, cmp, tagOkBlk, failBlk);
+                            setInsertBlock(fctx, tagOkBlk);
+                            if (!isNull) {
+                                match subPats {
+                                    Cons(sp, _) -> match sp {
+                                        PatWild -> (),
+                                        _ -> emitPatternCheck(mctx, fctx, val, TyCon("Ptr"), sp, localsCell, failBlk),
+                                    },
+                                    Nil -> (),
+                                }
+                            } else ()
+                        },
+                    },
+                }
+            } else if (!spec.uaHasTag) {
                 let structLlvm = getValLlvmType(valTy);
                 let idx = cellNew(0);
                 let cp = cellNew(subPats);
@@ -428,7 +452,9 @@ def bindUnboxedCtorSubPats(
                         match sp {
                             PatWild -> (),
                             _ -> {
-                                let rawFVal = emitAssign(fctx, "extractvalue " + structLlvm + " " + scrutVal + ", " + intToStr(slice.uvStartIdx + i));
+                                let rawFVal =
+                                    if (spec.uaNullNiche) scrutVal
+                                    else emitAssign(fctx, "extractvalue " + structLlvm + " " + scrutVal + ", " + intToStr(slice.uvStartIdx + i));
                                 let fVal = unpackStructFieldVal(fctx, gt, rawFVal);
                                 emitPatternCheck(mctx, fctx, fVal, gt, sp, localsCell, failBlk)
                             },
@@ -462,7 +488,13 @@ def emitAdtSwitchMatch(
             let scrutStructLlvm = getValLlvmType(scrutTy);
             let (adtStorageTy, tagVal) = match unboxSpecOpt {
                 Some(spec) -> {
-                    let tv = if (spec.uaHasTag) emitAssign(fctx, "extractvalue " + scrutStructLlvm + " " + scrutVal + ", 0") else "0";
+                    let tv =
+                        if (spec.uaNullNiche) {
+                            let isNull = emitAssign(fctx, "icmp eq ptr " + scrutVal + ", null");
+                            emitAssign(fctx, "select i1 " + isNull + ", i32 " + intToStr(spec.uaNullTag) + ", i32 " + intToStr(spec.uaSomeTag))
+                        } else if (spec.uaHasTag) {
+                            emitAssign(fctx, "extractvalue " + scrutStructLlvm + " " + scrutVal + ", 0")
+                        } else "0";
                     ("", tv)
                 },
                 None -> {
@@ -1148,7 +1180,13 @@ def genExprWithOwnedResult(
                     };
                     let fieldVals = listRev(cellGet(fvalsRev));
                     let structLlvm = getValLlvmType(resTy);
-                    if (!spec.uaHasTag) {
+                    if (spec.uaNullNiche) {
+                        if (tag == spec.uaNullTag) "null"
+                        else match fieldVals {
+                            Cons(fv, _) -> fv,
+                            Nil -> "null",
+                        }
+                    } else if (!spec.uaHasTag) {
                         let fLlvmTys = mapValLlvmTypes(spec.uaFlatFields);
                         let agg = cellNew("undef");
                         let idx = cellNew(0);
@@ -1266,7 +1304,10 @@ def genExprWithOwnedResult(
             match unboxedAdtSpec(nodeTy) {
                 Some(spec) -> {
                     let v = genExpr(mctx, fctx, node, locals, false);
-                    if (spec.uaHasTag) {
+                    if (spec.uaNullNiche) {
+                        let isNull = emitAssign(fctx, "icmp eq ptr " + v + ", null");
+                        emitAssign(fctx, "select i1 " + isNull + ", i32 " + intToStr(spec.uaNullTag) + ", i32 " + intToStr(spec.uaSomeTag))
+                    } else if (spec.uaHasTag) {
                         emitAssign(fctx, "extractvalue " + getValLlvmType(nodeTy) + " " + v + ", 0")
                     } else {
                         "0"
@@ -1404,7 +1445,7 @@ def isPureBuiltinIntrinsic(name: String): Bool =
     || name == "mathTanh" || name == "mathPow" || name == "mathAbs" || name == "mathFloor" || name == "mathCeil" || name == "mathFma"
     || name == "mathExpF32" || name == "mathLogF32" || name == "mathSqrtF32" || name == "mathSinF32" || name == "mathCosF32"
     || name == "mathTanhF32" || name == "mathPowF32" || name == "mathAbsF32" || name == "mathFloorF32" || name == "mathCeilF32" || name == "mathFmaF32"
-    || name == "ptrNull" || name == "ptrIsNull" || name == "ptrOffset" || name == "ptrOffset64" || name == "cFnPtr" || name == "cFnPtrTyped" || name == "cFnPtrRaw" || name == "gcHandleRaw" || name == "gcHandleIsValid" || name == "ptrAllocBytes" || name == "ptrAllocBytes64"
+    || name == "ptrNull" || name == "ptrIsNull" || name == "ptrOffset" || name == "ptrOffset64" || name == "__ptrFromIntRaw" || name == "ptrToInt" || name == "cFnPtr" || name == "cFnPtrTyped" || name == "cFnPtrRaw" || name == "gcHandleRaw" || name == "gcHandleIsValid" || name == "ptrAllocBytes" || name == "ptrAllocBytes64"
     || name == "ptrByteAt" || name == "ptrSetByte"
     || name == "ptrReadI8" || name == "ptrReadU16Le" || name == "ptrReadU32Le"
     || name == "ptrReadI64Le" || name == "ptrReadF32Le" || name == "ptrReadF64Le"
@@ -1452,7 +1493,7 @@ def isNonAllocLeafIntrinsic(name: String): Bool =
     || name == "mathTanh" || name == "mathPow" || name == "mathAbs" || name == "mathFloor" || name == "mathCeil" || name == "mathFma"
     || name == "mathExpF32" || name == "mathLogF32" || name == "mathSqrtF32" || name == "mathSinF32" || name == "mathCosF32"
     || name == "mathTanhF32" || name == "mathPowF32" || name == "mathAbsF32" || name == "mathFloorF32" || name == "mathCeilF32" || name == "mathFmaF32"
-    || name == "ptrNull" || name == "ptrIsNull" || name == "ptrOffset" || name == "ptrOffset64" || name == "cFnPtr" || name == "cFnPtrTyped" || name == "cFnPtrRaw" || name == "gcHandleRaw" || name == "gcHandleIsValid"
+    || name == "ptrNull" || name == "ptrIsNull" || name == "ptrOffset" || name == "ptrOffset64" || name == "__ptrFromIntRaw" || name == "ptrToInt" || name == "cFnPtr" || name == "cFnPtrTyped" || name == "cFnPtrRaw" || name == "gcHandleRaw" || name == "gcHandleIsValid"
     || name == "ptrByteAt" || name == "ptrSetByte"
     || name == "ptrReadI8" || name == "ptrReadU16Le" || name == "ptrReadU32Le"
     || name == "ptrReadI64Le" || name == "ptrReadF32Le" || name == "ptrReadF64Le"

@@ -8124,9 +8124,9 @@ def classifyNestedOpt(opt: Option (Option Int)): Int = match opt {
 }
 
 def main(): Void = {
-    // 1. Null-pointer & nested-None soundness (`Some(ptrNull) != None`, `Some(None) != None`)
+    // 1. Null-niche Option Ptr & nested-None soundness (`Some(None) != None`)
     let p0 = classifyPtrOpt(None);
-    let p1 = classifyPtrOpt(Some(ptrNull()));
+    let p1 = classifyPtrOpt(Some(ptrAllocBytes(8)));
     let n0 = classifyNestedOpt(None);
     let n1 = classifyNestedOpt(Some(None));
     let n2 = classifyNestedOpt(Some(Some(7)));
@@ -8194,7 +8194,7 @@ def main(): Void = {
 }
 EOF
 
-EXPECTED_UNBOX49="0,1|0,1,107|13|32|item-12|err-99|376"
+EXPECTED_UNBOX49="0,2|0,1,107|13|32|item-12|err-99|376"
 
 "$GEISHA_BIN" -e -o "$TMP_DIR/t49_unbox.ll" "$TMP_DIR/t49_unboxed_option_result.gsa"
 if awk '/^define .*@makeOptSpan\(/,/^}/' "$TMP_DIR/t49_unbox.ll" | grep -q "gc_alloc\|__gs_tlab_alloc"; then
@@ -9927,6 +9927,143 @@ if [ -n "$DIFF_FUZZ_WASM_ARG" ]; then
 else
     "$PYTHON" tests/test_diff_fuzz.py "$GEISHA_BIN" --runtime "$GEISHA_RUNTIME" --count 16
 fi
+
+# Option Ptr zero-cost null-pointer niche, C ABI interop, ptrFromInt/ptrToInt, and compile/runtime null-GEP guards
+cat > "$TMP_DIR/opt_ptr_niche.gsa" << 'EOF'
+use std.option.{Option, Some, None}
+use std.str.intToStr
+use sys.ffi.ptrFromInt
+
+extern noalloc "malloc" def c_malloc_opt(sz: Int64): Option Ptr
+extern noalloc "free" def c_free_opt(p: Option Ptr): Void
+
+pub def idOptPtr(p: Option Ptr): Option Ptr = p
+
+def classifyNestedPtr(opt: Option (Option Ptr)): Int = match opt {
+    None -> 0,
+    Some(None) -> 1,
+    Some(Some(_)) -> 2,
+}
+
+def main(): Void = {
+    // 1. C ABI Option Ptr round-trip (None == NULL, Some(p) == non-null void*)
+    c_free_opt(None);
+    let allocRes = match c_malloc_opt(intToI64(16)) {
+        None -> -1,
+        Some(p) -> {
+            ptrWriteI64Le64(p, intToI64(0), intToI64(123456));
+            let addr = ptrToInt(p);
+            let rt = match ptrFromInt(addr) {
+                None -> -2,
+                Some(p2) -> i64ToInt(ptrReadI64Le64(p2, intToI64(0))),
+            };
+            let zeroCheck = match ptrFromInt(intToI64(0)) {
+                None -> 1,
+                Some(_) -> 0,
+            };
+            c_free_opt(Some(p));
+            if (zeroCheck == 1) rt else -3
+        },
+    };
+    // 2. Nested Option (Option Ptr) preserves None != Some(None) != Some(Some(p))
+    let buf = ptrAllocBytes(8);
+    let n0 = classifyNestedPtr(None);
+    let n1 = classifyNestedPtr(Some(None));
+    let n2 = classifyNestedPtr(Some(Some(buf)));
+    // 3. idOptPtr null-niche pass-through
+    let passNone = match idOptPtr(None) { None -> 1, Some(_) -> 0 };
+    let passSome = match idOptPtr(Some(buf)) { None -> 0, Some(_) -> 1 };
+    printLn(intToStr(allocRes) + "|" + intToStr(n0) + "," + intToStr(n1) + "," + intToStr(n2) + "|" + intToStr(passNone) + "," + intToStr(passSome))
+}
+EOF
+"$GEISHA_BIN" -e -o "$TMP_DIR/opt_ptr_niche.ll" "$TMP_DIR/opt_ptr_niche.gsa"
+if ! grep -qE "define .*ptr @idOptPtr\(ptr " "$TMP_DIR/opt_ptr_niche.ll"; then
+    echo "FAIL [opt_ptr_niche_ir]: expected Option Ptr to lower to bare LLVM ptr niche" >&2
+    exit 1
+fi
+if ! grep -q "declare ptr @malloc(i64)" "$TMP_DIR/opt_ptr_niche.ll"; then
+    echo "FAIL [opt_ptr_niche_cabi]: expected extern Option Ptr return to lower to C ABI ptr" >&2
+    exit 1
+fi
+if ! grep -q "declare void @free(ptr)" "$TMP_DIR/opt_ptr_niche.ll"; then
+    echo "FAIL [opt_ptr_niche_cabi_free]: expected extern Option Ptr param to lower to C ABI ptr" >&2
+    exit 1
+fi
+"$GEISHA_BIN" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/opt_ptr_niche$EXE_EXT" "$TMP_DIR/opt_ptr_niche.gsa"
+assert_eq "opt_ptr_niche_native" "123456|0,1,2|1,1" "$("$TMP_DIR/opt_ptr_niche$EXE_EXT")"
+
+# Compile-time rejection of null-pointer GEP / deref / Some(ptrNull())
+cat > "$TMP_DIR/null_gep_direct.gsa" << 'EOF'
+def main(): Void = {
+    let _ = ptrOffset64(ptrNull(), intToI64(8));
+    ()
+}
+EOF
+if "$GEISHA_BIN" check "$TMP_DIR/null_gep_direct.gsa" >/dev/null 2>"$TMP_DIR/null_gep_direct.err"; then
+    echo "FAIL [null_gep_direct]: expected compile-time error for ptrOffset64(ptrNull(), 8)" >&2
+    exit 1
+fi
+if ! grep -q "Null pointer error" "$TMP_DIR/null_gep_direct.err"; then
+    echo "FAIL [null_gep_direct]: expected 'Null pointer error' diagnostic" >&2
+    exit 1
+fi
+echo "PASS [null_gep_direct]: rejected ptrOffset64(ptrNull(), 8) at compile time"
+PASS=$((PASS + 1))
+
+cat > "$TMP_DIR/null_gep_let.gsa" << 'EOF'
+def main(): Void = {
+    let p = ptrNull();
+    let _ = ptrOffset64(p, intToI64(16));
+    ()
+}
+EOF
+if "$GEISHA_BIN" check "$TMP_DIR/null_gep_let.gsa" >/dev/null 2>"$TMP_DIR/null_gep_let.err"; then
+    echo "FAIL [null_gep_let]: expected compile-time error for let p = ptrNull(); ptrOffset64(p, 16)" >&2
+    exit 1
+fi
+if ! grep -q "Null pointer error" "$TMP_DIR/null_gep_let.err"; then
+    echo "FAIL [null_gep_let]: expected 'Null pointer error' diagnostic" >&2
+    exit 1
+fi
+echo "PASS [null_gep_let]: rejected local null binding offset at compile time"
+PASS=$((PASS + 1))
+
+cat > "$TMP_DIR/null_some_err.gsa" << 'EOF'
+use std.option.{Option, Some}
+def main(): Void = {
+    let _: Option Ptr = Some(ptrNull());
+    ()
+}
+EOF
+if "$GEISHA_BIN" check "$TMP_DIR/null_some_err.gsa" >/dev/null 2>"$TMP_DIR/null_some_err.err"; then
+    echo "FAIL [null_some_err]: expected compile-time error for Some(ptrNull())" >&2
+    exit 1
+fi
+if ! grep -q "Null pointer error" "$TMP_DIR/null_some_err.err"; then
+    echo "FAIL [null_some_err]: expected 'Null pointer error' diagnostic" >&2
+    exit 1
+fi
+echo "PASS [null_some_err]: rejected Some(ptrNull()) at compile time"
+PASS=$((PASS + 1))
+
+# Runtime --contracts=check trap on dynamic null-pointer offset
+cat > "$TMP_DIR/null_gep_runtime.gsa" << 'EOF'
+def getNull(): Ptr = ptrNull()
+def main(): Void = {
+    let _ = ptrOffset64(getNull(), intToI64(8));
+    ()
+}
+EOF
+"$GEISHA_BIN" --contracts=check --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/null_gep_runtime$EXE_EXT" "$TMP_DIR/null_gep_runtime.gsa"
+if "$TMP_DIR/null_gep_runtime$EXE_EXT" >/dev/null 2>"$TMP_DIR/null_gep_runtime.err"; then
+    echo "FAIL [null_gep_runtime]: expected non-zero trap on dynamic null ptrOffset64 under --contracts=check" >&2
+    exit 1
+fi
+if ! grep -q "non-null ptrOffset64" "$TMP_DIR/null_gep_runtime.err"; then
+    echo "FAIL [null_gep_runtime]: expected 'non-null ptrOffset64' contract failure message" >&2
+    exit 1
+fi
+echo "PASS [null_gep_runtime]: dynamic null ptrOffset64 trapped cleanly under --contracts=check"
 PASS=$((PASS + 1))
 
 # Wave 0: `?` left-to-right argument evaluation order (native + JS), `use foo.*`, `check --json` warnings,

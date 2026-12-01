@@ -3204,6 +3204,33 @@ def lowerQuantifierTermForCheck(
     }
 }
 
+def isNonNullPtrDerefBuiltin(nm: String): Bool =
+    nm == "ptrByteAt" || nm == "ptrSetByte"
+    || nm == "ptrReadI8" || nm == "ptrReadU16Le" || nm == "ptrReadU32Le"
+    || nm == "ptrReadI64Le" || nm == "ptrReadF32Le" || nm == "ptrReadF64Le"
+    || nm == "ptrWriteU16Le" || nm == "ptrWriteU32Le" || nm == "ptrWriteI64Le"
+    || nm == "ptrWriteF32Le" || nm == "ptrWriteF64Le"
+    || nm == "ptrReadI64Le64" || nm == "ptrWriteI64Le64"
+    || nm == "ptrReadF32Le64" || nm == "ptrWriteF32Le64"
+    || nm == "ptrReadF64Le64" || nm == "ptrWriteF64Le64"
+    || nm == "ptrSliceToString" || nm == "ptrToString"
+
+def freshNullCheckName(cctx: CheckLowerCtx, prefix: String): String = {
+    let id = cellGet(cctx.clKCtx.kCount);
+    cellSet(cctx.clKCtx.kCount, id + 1);
+    "__gs_" + prefix + "_" + intToStr(id)
+}
+
+def mkPtrNonNullCheckCond(sp: Span, pVar: TaggedTerm): TaggedTerm = {
+    let boolScm = ScmMono(TyCon("Bool"));
+    let isNullVd = MkVarDecl {
+        vname: "ptrIsNull",
+        vscm: ScmMono(TyArr(TyCon("Pure"), [TyCon("Ptr")], TyCon("Bool"))),
+    };
+    let isNullCall = MkTerm { tspan: sp, tscm: boolScm, tnode: TmApplyDir(isNullVd, [pVar]) };
+    MkTerm { tspan: sp, tscm: boolScm, tnode: TmUn(UnNot, isNullCall) }
+}
+
 def lowerContractsInTerm(cctx: CheckLowerCtx, t: TaggedTerm): TaggedTerm = {
     let mode = cctx.clMode;
     let fns = cctx.clRawFns;
@@ -3251,6 +3278,54 @@ def lowerContractsInTerm(cctx: CheckLowerCtx, t: TaggedTerm): TaggedTerm = {
                     } else mkUnitTerm(sp)
                 } else if (nm == "assume" && !isShadowedBuiltin(nm, fns, externs)) {
                     mkUnitTerm(sp)
+                } else if (isCheck && (nm == "ptrOffset" || nm == "ptrOffset64") && !isShadowedBuiltin(nm, fns, externs)) {
+                    let lArgs = lowerContractsInList(cctx, args);
+                    match lArgs {
+                        Cons(pTerm, Cons(offTerm, Nil)) -> {
+                            let pName = freshNullCheckName(cctx, "nptr");
+                            let offName = freshNullCheckName(cctx, "noff");
+                            let pVd = MkVarDecl { vname: pName, vscm: pTerm.tscm };
+                            let offVd = MkVarDecl { vname: offName, vscm: offTerm.tscm };
+                            let pVar = MkTerm { tspan: sp, tscm: pTerm.tscm, tnode: TmVar(pName) };
+                            let offVar = MkTerm { tspan: sp, tscm: offTerm.tscm, tnode: TmVar(offName) };
+                            let zeroOff =
+                                if (nm == "ptrOffset64")
+                                    MkTerm {
+                                        tspan: sp,
+                                        tscm: ScmMono(TyCon("Int64")),
+                                        tnode: TmApplyDir(
+                                            MkVarDecl { vname: "intToI64", vscm: ScmMono(TyArr(TyCon("Pure"), [TyCon("Int")], TyCon("Int64"))) },
+                                            [MkTerm { tspan: sp, tscm: ScmMono(TyCon("Int")), tnode: TmLit(LitInt(0)) }]
+                                        ),
+                                    }
+                                else MkTerm { tspan: sp, tscm: ScmMono(TyCon("Int")), tnode: TmLit(LitInt(0)) };
+                            let offIsZero = MkTerm { tspan: sp, tscm: ScmMono(TyCon("Bool")), tnode: TmBin(OpEq, offVar, zeroOff) };
+                            let cond = MkTerm { tspan: sp, tscm: ScmMono(TyCon("Bool")), tnode: TmBin(OpOr, mkPtrNonNullCheckCond(sp, pVar), offIsZero) };
+                            let chk = mkContractCheckTerm(sp, "non-null " + nm, cond);
+                            let call = MkTerm { tspan: sp, tscm: scm, tnode: TmApplyDir(vd, [pVar, offVar]) };
+                            let body = MkTerm { tspan: sp, tscm: scm, tnode: TmBlock([chk, call]) };
+                            MkTerm {
+                                tspan: sp,
+                                tscm: scm,
+                                tnode: TmLet(pVd, pTerm, MkTerm { tspan: sp, tscm: scm, tnode: TmLet(offVd, offTerm, body) }),
+                            }
+                        },
+                        _ -> MkTerm { tspan: sp, tscm: scm, tnode: TmApplyDir(vd, lArgs) },
+                    }
+                } else if (isCheck && isNonNullPtrDerefBuiltin(nm) && !isShadowedBuiltin(nm, fns, externs)) {
+                    let lArgs = lowerContractsInList(cctx, args);
+                    match lArgs {
+                        Cons(pTerm, restArgs) -> {
+                            let pName = freshNullCheckName(cctx, "nptr");
+                            let pVd = MkVarDecl { vname: pName, vscm: pTerm.tscm };
+                            let pVar = MkTerm { tspan: sp, tscm: pTerm.tscm, tnode: TmVar(pName) };
+                            let chk = mkContractCheckTerm(sp, "non-null " + nm, mkPtrNonNullCheckCond(sp, pVar));
+                            let call = MkTerm { tspan: sp, tscm: scm, tnode: TmApplyDir(vd, Cons(pVar, restArgs)) };
+                            let body = MkTerm { tspan: sp, tscm: scm, tnode: TmBlock([chk, call]) };
+                            MkTerm { tspan: sp, tscm: scm, tnode: TmLet(pVd, pTerm, body) }
+                        },
+                        Nil -> MkTerm { tspan: sp, tscm: scm, tnode: TmApplyDir(vd, lArgs) },
+                    }
                 } else {
                     MkTerm { tspan: sp, tscm: scm, tnode: TmApplyDir(vd, lowerContractsInList(cctx, args)) }
                 }

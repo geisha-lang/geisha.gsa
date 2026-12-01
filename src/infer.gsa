@@ -2123,6 +2123,185 @@ def checkWildFallback(ctx: InferCtx, matrix: List (List Pattern), restTys: List 
     findMissingPattern(ctx, cellGet(wildM), restTys)
 }
 
+def isNullDisallowedPtrBuiltin(nm: String): Bool =
+    nm == "ptrOffset" || nm == "ptrOffset64"
+    || nm == "ptrByteAt" || nm == "ptrSetByte"
+    || nm == "ptrReadI8" || nm == "ptrReadU16Le" || nm == "ptrReadU32Le"
+    || nm == "ptrReadI64Le" || nm == "ptrReadF32Le" || nm == "ptrReadF64Le"
+    || nm == "ptrWriteU16Le" || nm == "ptrWriteU32Le" || nm == "ptrWriteI64Le"
+    || nm == "ptrWriteF32Le" || nm == "ptrWriteF64Le"
+    || nm == "ptrReadI64Le64" || nm == "ptrWriteI64Le64"
+    || nm == "ptrReadF32Le64" || nm == "ptrWriteF32Le64"
+    || nm == "ptrReadF64Le64" || nm == "ptrWriteF64Le64"
+    || nm == "ptrCopyBytes" || nm == "ptrCopyBytes64" || nm == "ptrCopyFromStr"
+    || nm == "ptrSliceToString" || nm == "ptrToString"
+
+def removeNullVar(xs: List String, target: String): List String = match xs {
+    Nil -> Nil,
+    Cons(h, t) -> if (h == target) removeNullVar(t, target) else Cons(h, removeNullVar(t, target)),
+}
+
+def removePatNullVars(xs: List String, p: Pattern): List String = match p {
+    PatVar(vn, _) -> removeNullVar(xs, vn),
+    PatTuple(ps) -> removePatListNullVars(xs, ps),
+    PatCtor(_, ps) -> removePatListNullVars(xs, ps),
+    PatStruct(_, fs) -> removeNamedPatNullVars(xs, fs),
+    _ -> xs,
+}
+
+def removePatListNullVars(xs: List String, ps: List Pattern): List String = match ps {
+    Nil -> xs,
+    Cons(p, r) -> removePatListNullVars(removePatNullVars(xs, p), r),
+}
+
+def removeNamedPatNullVars(xs: List String, fs: List (String, Pattern, Span, Bool)): List String = match fs {
+    Nil -> xs,
+    Cons((_, p, _, _), r) -> removeNamedPatNullVars(removePatNullVars(xs, p), r),
+}
+
+def isKnownNullPtrForm(f: Form, nullVars: List String): Bool = match f.node {
+    ExApply(c, _) -> match c.node {
+        ExVar(nm) -> nm == "ptrNull",
+        _ -> false,
+    },
+    ExVar(vn) -> listContainsStr(nullVars, vn),
+    _ -> false,
+}
+
+def checkNullPtrSafetyInList(fs: List Form, nullVars: List String): Result Void String = {
+    let cur = cellNew(fs);
+    while (match cellGet(cur) { Nil -> false, _ -> true }) {
+        match cellGet(cur) {
+            Cons(h, r) -> {
+                checkNullPtrSafetyInForm(h, nullVars)?;
+                cellSet(cur, r)
+            },
+            Nil -> (),
+        }
+    };
+    Ok(())
+}
+
+def checkNullPtrSafetyInNamed(fs: List (String, Form), nullVars: List String): Result Void String = {
+    let cur = cellNew(fs);
+    while (match cellGet(cur) { Nil -> false, _ -> true }) {
+        match cellGet(cur) {
+            Cons((_, h), r) -> {
+                checkNullPtrSafetyInForm(h, nullVars)?;
+                cellSet(cur, r)
+            },
+            Nil -> (),
+        }
+    };
+    Ok(())
+}
+
+def checkNullPtrSafetyInForm(f: Form, nullVars: List String): Result Void String = match f.node {
+    ExApply(c, args) -> {
+        checkNullPtrSafetyInForm(c, nullVars)?;
+        checkNullPtrSafetyInList(args, nullVars)?;
+        match c.node {
+            ExVar(nm) ->
+                if (isNullDisallowedPtrBuiltin(nm)) {
+                    match args {
+                        Cons(a0, rest0) -> {
+                            if (isKnownNullPtrForm(a0, nullVars)) {
+                                Err(formatSpanDiagHint(
+                                    "Null pointer error",
+                                    f.pos,
+                                    "cannot pass null pointer (`ptrNull()`) to `" + nm + "`",
+                                    "offsetting or dereferencing a null pointer is undefined behavior in LLVM; pass a valid `Ptr` directly or convert an integer address with `sys.ffi.ptrFromInt(addr)`"
+                                ))
+                            } else if (nm == "ptrCopyBytes" || nm == "ptrCopyBytes64") {
+                                match rest0 {
+                                    Cons(_, Cons(a2, _)) if (isKnownNullPtrForm(a2, nullVars)) ->
+                                        Err(formatSpanDiagHint(
+                                            "Null pointer error",
+                                            f.pos,
+                                            "cannot pass null pointer (`ptrNull()`) as source to `" + nm + "`",
+                                            "pass a valid non-null `Ptr`"
+                                        )),
+                                    _ -> Ok(()),
+                                }
+                            } else Ok(())
+                        },
+                        Nil -> Ok(()),
+                    }
+                } else if (nm == "Some" || nm == "std.option.Some") {
+                    match args {
+                        Cons(a0, Nil) if (isKnownNullPtrForm(a0, nullVars)) ->
+                            Err(formatSpanDiagHint(
+                                "Null pointer error",
+                                f.pos,
+                                "cannot wrap `ptrNull()` in `Some`",
+                                "`Option Ptr` uses a zero-cost null-pointer niche where `None` represents null; use `None` instead of `Some(ptrNull())`"
+                            )),
+                        _ -> Ok(()),
+                    }
+                } else Ok(()),
+            _ -> Ok(()),
+        }
+    },
+    ExLet(vd, v, b) -> {
+        checkNullPtrSafetyInForm(v, nullVars)?;
+        let vn = vd.vname;
+        let nextNulls =
+            if (isKnownNullPtrForm(v, nullVars)) Cons(vn, removeNullVar(nullVars, vn))
+            else removeNullVar(nullVars, vn);
+        checkNullPtrSafetyInForm(b, nextNulls)
+    },
+    ExAbs(ps, _, b) -> {
+        let nextNulls = cellNew(nullVars);
+        let cp = cellNew(ps);
+        while (match cellGet(cp) { Nil -> false, _ -> true }) {
+            match cellGet(cp) {
+                Cons(pvd, r) -> {
+                    cellSet(nextNulls, removeNullVar(cellGet(nextNulls), pvd.vname));
+                    cellSet(cp, r)
+                },
+                Nil -> (),
+            }
+        };
+        checkNullPtrSafetyInForm(b, cellGet(nextNulls))
+    },
+    ExMatch(scrut, arms) -> {
+        checkNullPtrSafetyInForm(scrut, nullVars)?;
+        let cur = cellNew(arms);
+        while (match cellGet(cur) { Nil -> false, _ -> true }) {
+            match cellGet(cur) {
+                Cons(a, r) -> {
+                    let armNulls = removePatNullVars(nullVars, a.pat);
+                    match a.guard {
+                        Some(g) -> checkNullPtrSafetyInForm(g, armNulls)?,
+                        None -> (),
+                    };
+                    checkNullPtrSafetyInForm(a.body, armNulls)?;
+                    cellSet(cur, r)
+                },
+                Nil -> (),
+            }
+        };
+        Ok(())
+    },
+    ExTuple(es) -> checkNullPtrSafetyInList(es, nullVars),
+    ExList(es) -> checkNullPtrSafetyInList(es, nullVars),
+    ExBlock(es) -> checkNullPtrSafetyInList(es, nullVars),
+    ExStructInit(_, fs) -> checkNullPtrSafetyInNamed(fs, nullVars),
+    ExBin(_, l, r) -> { checkNullPtrSafetyInForm(l, nullVars)?; checkNullPtrSafetyInForm(r, nullVars) },
+    ExUn(_, e) -> checkNullPtrSafetyInForm(e, nullVars),
+    ExField(e, _) -> checkNullPtrSafetyInForm(e, nullVars),
+    ExTry(e) -> checkNullPtrSafetyInForm(e, nullVars),
+    ExIf(c, t, e) -> {
+        checkNullPtrSafetyInForm(c, nullVars)?;
+        checkNullPtrSafetyInForm(t, nullVars)?;
+        checkNullPtrSafetyInForm(e, nullVars)
+    },
+    ExWhile(c, b) -> { checkNullPtrSafetyInForm(c, nullVars)?; checkNullPtrSafetyInForm(b, nullVars) },
+    ExContract(_, b) -> checkNullPtrSafetyInForm(b, nullVars),
+    ExLoopContract(_, _, b) -> checkNullPtrSafetyInForm(b, nullVars),
+    _ -> Ok(()),
+}
+
 def checkExhaustivenessInForm(ctx: InferCtx, f: Form): Result Void String = match f.node {
     ExMatch(scrut, arms) -> {
         checkExhaustivenessInForm(ctx, scrut)?;
@@ -4271,6 +4450,7 @@ pub def inferProgram(rawDefs: List Def): Result InferOutput String = {
                     ItForm(f) -> {
                         let zf = zonkForm(ctx.subst, f);
                         checkExhaustivenessInForm(ctx, zf)?;
+                        checkNullPtrSafetyInForm(zf, Nil)?;
                         if (hasAttrExport(d.attrs) || hasAttrCtor(d.attrs)) {
                             let bodyTy = schemeBody(zf.ty);
                             let nonModeTps = filterNonModeStrings(schemeTypeParams(zf.ty));
