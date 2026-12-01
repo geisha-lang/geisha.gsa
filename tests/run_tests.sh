@@ -11507,5 +11507,107 @@ if [ "$NGRC" -eq 0 ] || ! printf '%s' "$NGERR" | grep -q "Non-exhaustive"; then
 fi
 PASS=$((PASS + 1))
 
+# (5) Astra PR #92 P0 #2: Guard `?` fallback must preserve self-TCO on JS, Native, and WasmGC (both irrefutable & refutable)
+cat > "$TMP_DIR/t_guard_try_tco.gsa" << 'EOF'
+use std.option.{Option, Some, None}
+use std.str.intToStr
+
+def irrefLoop(n: Int, gate: Option Bool): Option Int = match n {
+    0 -> Some(123),
+    x if (gate?) -> Some(x),
+    x -> irrefLoop(x - 1, gate),
+}
+
+def refutLoop(v: Option Int, gate: Option Bool): Option Int = match v {
+    Some(0) -> Some(456),
+    Some(x) if (gate?) -> Some(x),
+    Some(x) -> refutLoop(Some(x - 1), gate),
+    None -> Some(0),
+}
+
+def fmtOpt(o: Option Int): String = match o {
+    Some(n) -> "Some(" + intToStr(n) + ")",
+    None -> "None",
+}
+
+def main(): Void = {
+    let a = fmtOpt(irrefLoop(20000, Some(false)));
+    let b = fmtOpt(irrefLoop(20000, Some(true)));
+    let c = fmtOpt(irrefLoop(20000, None));
+    let d = fmtOpt(refutLoop(Some(20000), Some(false)));
+    let e = fmtOpt(refutLoop(Some(20000), Some(true)));
+    let f = fmtOpt(refutLoop(Some(20000), None));
+    printLn(a + "," + b + "," + c + "|" + d + "," + e + "," + f)
+}
+EOF
+"$GEISHA_BIN" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/t_guard_try_tco$EXE_EXT" "$TMP_DIR/t_guard_try_tco.gsa"
+assert_eq "guard_try_tco_native" "Some(123),Some(20000),None|Some(456),Some(20000),None" "$("$TMP_DIR/t_guard_try_tco$EXE_EXT")"
+if command -v node >/dev/null 2>&1; then
+    "$GEISHA_BIN" --target js -o "$TMP_DIR/t_guard_try_tco.mjs" "$TMP_DIR/t_guard_try_tco.gsa"
+    assert_eq "guard_try_tco_js" "Some(123),Some(20000),None|Some(456),Some(20000),None" "$(node "$TMP_DIR/t_guard_try_tco.mjs")"
+    "$GEISHA_BIN" --target wasm-gc -o "$TMP_DIR/t_guard_try_tco_wgc.wasm" "$TMP_DIR/t_guard_try_tco.gsa"
+    assert_eq "guard_try_tco_wasmgc" "Some(123),Some(20000),None|Some(456),Some(20000),None" "$(node "$TMP_DIR/t_guard_try_tco_wgc.mjs")"
+fi
+
+# (6) Astra PR #92 P1 #12: `while` `invariant` with `?` uses unshadowable `$gs$assert`/`$gs$assume`
+cat > "$TMP_DIR/t_while_inv_try_shadow.gsa" << 'EOF'
+use std.option.{Option, Some, None}
+use std.str.intToStr
+
+def assert(b: Bool): Void = {
+    if (b) panic("user assert called!") else panic("user assert called!")
+}
+
+def assume(b: Bool): Void = {
+    if (b) panic("user assume called!") else panic("user assume called!")
+}
+
+def g(i: Int): Option Int = Some(i)
+
+def f(): Option Int = {
+    let i = cell 0;
+    while (@i < 3) invariant @i >= 0 {
+        let v = g(@i)?;
+        i <- v + 1
+    };
+    Some(@i)
+}
+
+def main(): Void = match f() {
+    Some(n) -> printLn(intToStr(n)),
+    None -> printLn("None"),
+}
+EOF
+"$GEISHA_BIN" --contracts=erase --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/t_while_inv_erase$EXE_EXT" "$TMP_DIR/t_while_inv_try_shadow.gsa"
+assert_eq "while_inv_try_shadow_erase_native" "3" "$("$TMP_DIR/t_while_inv_erase$EXE_EXT")"
+"$GEISHA_BIN" --contracts=check --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/t_while_inv_check$EXE_EXT" "$TMP_DIR/t_while_inv_try_shadow.gsa"
+assert_eq "while_inv_try_shadow_check_native" "3" "$("$TMP_DIR/t_while_inv_check$EXE_EXT")"
+if command -v node >/dev/null 2>&1; then
+    "$GEISHA_BIN" --contracts=erase --target js -o "$TMP_DIR/t_while_inv_erase.mjs" "$TMP_DIR/t_while_inv_try_shadow.gsa"
+    assert_eq "while_inv_try_shadow_erase_js" "3" "$(node "$TMP_DIR/t_while_inv_erase.mjs")"
+    "$GEISHA_BIN" --contracts=check --target js -o "$TMP_DIR/t_while_inv_check.mjs" "$TMP_DIR/t_while_inv_try_shadow.gsa"
+    assert_eq "while_inv_try_shadow_check_js" "3" "$(node "$TMP_DIR/t_while_inv_check.mjs")"
+fi
+
+# (7) Astra PR #92 P2: Nested lambda with `?` inside `requires`/`ensures`/`invariant`
+cat > "$TMP_DIR/t_contract_lambda_try.gsa" << 'EOF'
+use std.option.{Option, Some, None}
+use std.str.intToStr
+
+def holds(_: () -> Option Bool): Bool = true
+
+def acceptOpt(x: Option Bool): Int
+    requires holds(() -> Some(x?))
+= 42
+
+def main(): Void = printLn(intToStr(acceptOpt(Some(true))))
+EOF
+"$GEISHA_BIN" --contracts=check --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/t_contract_lambda_try$EXE_EXT" "$TMP_DIR/t_contract_lambda_try.gsa"
+assert_eq "contract_lambda_try_check_native" "42" "$("$TMP_DIR/t_contract_lambda_try$EXE_EXT")"
+if command -v node >/dev/null 2>&1; then
+    "$GEISHA_BIN" --contracts=check --target js -o "$TMP_DIR/t_contract_lambda_try.mjs" "$TMP_DIR/t_contract_lambda_try.gsa"
+    assert_eq "contract_lambda_try_check_js" "42" "$(node "$TMP_DIR/t_contract_lambda_try.mjs")"
+fi
+
 echo "All $PASS end-to-end test suites passed!"
 
