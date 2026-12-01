@@ -1,0 +1,360 @@
+// Geisha LSP: Document & server state, package resolution, frontend analysis & diagnostics
+
+use std.option.{Option, Some, None}
+use std.result.{Result, Ok, Err}
+use std.list.{listRev, listAppend}
+use std.vec.{Vec, vecLen, vecGetOr}
+use std.map.{StrMap, strMapGet, strMapInsert}
+use std.str.{strStartsWith, strEndsWith}
+use std.path.{pathDirname, pathJoin}
+use std.codec.{Value, VInt, VStr, VArr, VObj}
+use sys.fs.{fileExists, isDir, readDir}
+use ast.{FileModule}
+use diag.{
+    SourceFile,
+    MkSourceFile,
+    diagReset,
+    diagRegisterFile,
+    diagRegisteredFiles,
+    diagLastError
+}
+use parser.parseFileModuleInFile
+use loader.{
+    PkgSpec,
+    MkPkgSpec,
+    NameInfo,
+    loadSingleSourceProgramWithPkgsNamed,
+    loaderCanonicalPath,
+    loaderSetOverlay,
+    loaderLastPublicExports
+}
+use infer.{InferOutput, inferProgram}
+use core.pipeline.lowerToCoreForCheck
+use pkg.{findProjectRoot, resolveProjectGraph, toLoaderPkgSpecs, sanitizeIdentAlias}
+use lsp.protocol.{makeLspRange, pathToUri, sendRpcNotification, uriToPath}
+
+// ============================================================================
+// Document State & Frontend Analysis
+// ============================================================================
+
+pub data DocState {
+    MkDocState {
+        dsUri: String,
+        dsPath: String,
+        dsText: String,
+        dsVersion: Int,
+        dsParsed: Option FileModule,
+        dsInfer: Option InferOutput,
+        dsExports: StrMap NameInfo,
+        dsFiles: Vec SourceFile,
+        dsFileId: Int,
+        dsDiagTargetUri: Option String,
+    },
+}
+
+pub data ServerState {
+    MkServerState {
+        ssDocs: StrMap DocState,
+        ssCanonToUri: StrMap String,
+        ssOpenUris: Cell (List String),
+        ssShuttingDown: Cell Bool,
+        ssRootDir: Cell (Option String),
+    },
+}
+
+pub def resolveClientUriForPath(ss: ServerState, path: String): String =
+    match strMapGet(ss.ssCanonToUri, loaderCanonicalPath(path)) {
+        Some(clientUri) -> clientUri,
+        None -> pathToUri(path),
+    }
+
+def trackOpenUri(ss: ServerState, uri: String): Void = {
+    let cur = cellGet(ss.ssOpenUris);
+    let found = cellNew(false);
+    let it = cellNew(cur);
+    while (match cellGet(it) { Nil -> false, _ -> !cellGet(found) }) {
+        match cellGet(it) {
+            Cons(u, r) -> { if (u == uri) cellSet(found, true) else (); cellSet(it, r) },
+            Nil -> (),
+        }
+    };
+    if (!cellGet(found)) cellSet(ss.ssOpenUris, Cons(uri, cur)) else ()
+}
+
+pub def untrackOpenUri(ss: ServerState, uri: String): Void = {
+    let accRev = cellNew(Nil);
+    let it = cellNew(cellGet(ss.ssOpenUris));
+    while (match cellGet(it) { Nil -> false, _ -> true }) {
+        match cellGet(it) {
+            Cons(u, r) -> {
+                if (u != uri) cellSet(accRev, Cons(u, cellGet(accRev))) else ();
+                cellSet(it, r)
+            },
+            Nil -> (),
+        }
+    };
+    cellSet(ss.ssOpenUris, listRev(cellGet(accRev)))
+}
+
+pub def resolveDocPkgSpecs(filePath: String): (PkgSpec, List PkgSpec) = {
+    let dir = pathDirname(filePath);
+    let searchDir = if (strLen(dir) == 0) "." else dir;
+    match findProjectRoot(searchDir) {
+        Some(projDir) -> match resolveProjectGraph(projDir, false, None, false) {
+            Ok((rootMf, rootSpec, resolvedPkgs)) -> {
+                let extSpecs0 = toLoaderPkgSpecs(resolvedPkgs);
+                let roots = listAppend(rootSpec.srcRoots, [searchDir]);
+                if (rootMf.mfName != "") {
+                    let selfPkgId = "__self_" + sanitizeIdentAlias(rootMf.mfName);
+                    let selfPkgSpec = MkPkgSpec {
+                        pkgId: selfPkgId,
+                        pkgName: rootMf.mfName,
+                        srcRoots: rootSpec.srcRoots,
+                        deps: rootSpec.deps,
+                    };
+                    let mergedRoot = MkPkgSpec {
+                        pkgId: rootSpec.pkgId,
+                        pkgName: rootSpec.pkgName,
+                        srcRoots: roots,
+                        deps: listAppend(rootSpec.deps, [(rootMf.mfName, selfPkgId)]),
+                    };
+                    (mergedRoot, Cons(selfPkgSpec, extSpecs0))
+                } else {
+                    let mergedRoot = MkPkgSpec {
+                        pkgId: rootSpec.pkgId,
+                        pkgName: rootSpec.pkgName,
+                        srcRoots: roots,
+                        deps: rootSpec.deps,
+                    };
+                    (mergedRoot, extSpecs0)
+                }
+            },
+            Err(_) -> (MkPkgSpec { pkgId: "", pkgName: "", srcRoots: [searchDir], deps: Nil }, Nil),
+        },
+        None -> (MkPkgSpec { pkgId: "", pkgName: "", srcRoots: [searchDir], deps: Nil }, Nil),
+    }
+}
+
+pub def getSourceFileFromVec(files: Vec SourceFile, fileId: Int): Option SourceFile =
+    if (fileId <= 0 || fileId > vecLen(files)) None
+    else Some(vecGetOr(files, fileId - 1, MkSourceFile { sfPath: "", sfContent: "" }))
+
+pub def buildDiagWithTarget(ss: ServerState, docUri: String, docPath: String, docText: String, errMsg: String, files: Vec SourceFile): (String, Value) =
+    match diagLastError() {
+        Some(rec) -> {
+            let fullMsg = match rec.drHint {
+                Some(h) -> rec.drMsg + "\nhint: " + h,
+                None -> rec.drMsg,
+            };
+            let docCanon = loaderCanonicalPath(docPath);
+            match getSourceFileFromVec(files, rec.drFileId) {
+                Some(sf) if (sf.sfPath == docPath || loaderCanonicalPath(sf.sfPath) == docCanon) ->
+                    (docUri, VObj([
+                        ("range", makeLspRange(docText, rec.drStart, rec.drEnd)),
+                        ("severity", VInt(intToI64(1))),
+                        ("code", VStr(rec.drKind)),
+                        ("source", VStr("geisha")),
+                        ("message", VStr(fullMsg)),
+                    ])),
+                Some(sf) if (strLen(sf.sfPath) > 0 && (strStartsWith(sf.sfPath, "/") || strStartsWith(sf.sfPath, "//") || fileExists(sf.sfPath))) ->
+                    (resolveClientUriForPath(ss, sf.sfPath), VObj([
+                        ("range", makeLspRange(sf.sfContent, rec.drStart, rec.drEnd)),
+                        ("severity", VInt(intToI64(1))),
+                        ("code", VStr(rec.drKind)),
+                        ("source", VStr("geisha")),
+                        ("message", VStr(fullMsg)),
+                    ])),
+                Some(sf) if (strLen(sf.sfPath) > 0) ->
+                    (docUri, VObj([
+                        ("range", makeLspRange(docText, 0, 1)),
+                        ("severity", VInt(intToI64(1))),
+                        ("code", VStr(rec.drKind)),
+                        ("source", VStr("geisha")),
+                        ("message", VStr(sf.sfPath + ": " + fullMsg)),
+                    ])),
+                _ ->
+                    (docUri, VObj([
+                        ("range", makeLspRange(docText, 0, 1)),
+                        ("severity", VInt(intToI64(1))),
+                        ("code", VStr(rec.drKind)),
+                        ("source", VStr("geisha")),
+                        ("message", VStr(fullMsg)),
+                    ])),
+            }
+        },
+        None ->
+            (docUri, VObj([
+                ("range", makeLspRange(docText, 0, 1)),
+                ("severity", VInt(intToI64(1))),
+                ("source", VStr("geisha")),
+                ("message", VStr(errMsg)),
+            ])),
+    }
+
+pub def runFrontendCheck(path: String, text: String, rootSpec: PkgSpec, extSpecs: List PkgSpec): Result InferOutput String = {
+    let rawDefs = loadSingleSourceProgramWithPkgsNamed(path, text, rootSpec, extSpecs, Nil)?;
+    let inf = inferProgram(rawDefs)?;
+    lowerToCoreForCheck(inf)?;
+    Ok(inf)
+}
+
+pub def clearStaleForeignDiag(prevDocOpt: Option DocState, currentUri: String, newTargetUri: Option String): Void =
+    match prevDocOpt {
+        Some(prev) -> match prev.dsDiagTargetUri {
+            Some(oldTarget) if (oldTarget != currentUri) -> {
+                let stillSame = match newTargetUri {
+                    Some(nt) -> nt == oldTarget,
+                    None -> false,
+                };
+                if (!stillSame) {
+                    sendRpcNotification("textDocument/publishDiagnostics", VObj([
+                        ("uri", VStr(oldTarget)),
+                        ("diagnostics", VArr(Nil)),
+                    ]))
+                } else ()
+            },
+            _ -> (),
+        },
+        None -> (),
+    }
+
+pub def analyzeSingleDoc(ss: ServerState, uri: String, text: String, version: Int): Void = {
+    let path = uriToPath(uri);
+    let prevDocOpt = strMapGet(ss.ssDocs, uri);
+
+    // Always try a standalone parse for DocumentSymbol / Completion resilience
+    diagReset();
+    let parseFid = diagRegisterFile(path, text);
+    let parsedOpt = match parseFileModuleInFile(text, Nil, parseFid) {
+        Ok(fm) -> Some(fm),
+        Err(_) -> match prevDocOpt {
+            Some(prev) -> prev.dsParsed,
+            None -> None,
+        },
+    };
+
+    // Full frontend analysis: load (with in-memory overlays) + infer + core lowering
+    diagReset();
+    let (rootSpec, extSpecs) = resolveDocPkgSpecs(path);
+    let checkRes = runFrontendCheck(path, text, rootSpec, extSpecs);
+    let filesSnap = diagRegisteredFiles();
+    let exportsSnap = loaderLastPublicExports();
+
+    match checkRes {
+        Ok(inf) -> {
+            clearStaleForeignDiag(prevDocOpt, uri, None);
+            let st = MkDocState {
+                dsUri: uri,
+                dsPath: path,
+                dsText: text,
+                dsVersion: version,
+                dsParsed: parsedOpt,
+                dsInfer: Some(inf),
+                dsExports: exportsSnap,
+                dsFiles: filesSnap,
+                dsFileId: 1,
+                dsDiagTargetUri: None,
+            };
+            strMapInsert(ss.ssDocs, uri, st);
+            sendRpcNotification("textDocument/publishDiagnostics", VObj([
+                ("uri", VStr(uri)),
+                ("diagnostics", VArr(Nil)),
+            ]))
+        },
+        Err(errMsg) -> {
+            let (targetUri, diagObj) = buildDiagWithTarget(ss, uri, path, text, errMsg, filesSnap);
+            let foreignOpt = if (targetUri != uri) Some(targetUri) else None;
+            clearStaleForeignDiag(prevDocOpt, uri, foreignOpt);
+            let keepInf = match prevDocOpt {
+                Some(prev) -> prev.dsInfer,
+                None -> None,
+            };
+            let keepExports = match prevDocOpt {
+                Some(prev) -> prev.dsExports,
+                None -> exportsSnap,
+            };
+            let keepFiles = match prevDocOpt {
+                Some(prev) -> if (vecLen(prev.dsFiles) > 0) prev.dsFiles else filesSnap,
+                None -> filesSnap,
+            };
+            let st = MkDocState {
+                dsUri: uri,
+                dsPath: path,
+                dsText: text,
+                dsVersion: version,
+                dsParsed: parsedOpt,
+                dsInfer: keepInf,
+                dsExports: keepExports,
+                dsFiles: keepFiles,
+                dsFileId: 1,
+                dsDiagTargetUri: foreignOpt,
+            };
+            strMapInsert(ss.ssDocs, uri, st);
+            if (targetUri != uri) {
+                sendRpcNotification("textDocument/publishDiagnostics", VObj([
+                    ("uri", VStr(uri)),
+                    ("diagnostics", VArr(Nil)),
+                ]))
+            } else ();
+            sendRpcNotification("textDocument/publishDiagnostics", VObj([
+                ("uri", VStr(targetUri)),
+                ("diagnostics", VArr([diagObj])),
+            ]))
+        },
+    }
+}
+
+pub def refreshOtherOpenDocs(ss: ServerState, skipUri: String): Void = {
+    let cur = cellNew(cellGet(ss.ssOpenUris));
+    while (match cellGet(cur) { Nil -> false, _ -> true }) {
+        match cellGet(cur) {
+            Cons(otherUri, r) -> {
+                if (otherUri != skipUri) {
+                    match strMapGet(ss.ssDocs, otherUri) {
+                        Some(doc) -> analyzeSingleDoc(ss, doc.dsUri, doc.dsText, doc.dsVersion),
+                        None -> (),
+                    }
+                } else ();
+                cellSet(cur, r)
+            },
+            Nil -> (),
+        }
+    }
+}
+
+pub def analyzeAndPublish(ss: ServerState, uri: String, text: String, version: Int): Void = {
+    let path = uriToPath(uri);
+    strMapInsert(ss.ssCanonToUri, loaderCanonicalPath(path), uri);
+    loaderSetOverlay(path, text);
+    trackOpenUri(ss, uri);
+    analyzeSingleDoc(ss, uri, text, version);
+    refreshOtherOpenDocs(ss, uri)
+}
+
+pub def isIgnoredWorkspaceDir(name: String): Bool =
+    name == ".git" || name == "build" || name == "dist" || name == "target"
+    || name == "node_modules" || strStartsWith(name, ".")
+
+pub def collectWorkspaceGsaFiles(dir: String, outRev: Cell (List String)): Void =
+    match readDir(dir) {
+        Err(_) -> (),
+        Ok(entries) -> {
+            let cur = cellNew(entries);
+            while (match cellGet(cur) { Nil -> false, _ -> true }) {
+                match cellGet(cur) {
+                    Cons(nm, r) -> {
+                        if (!isIgnoredWorkspaceDir(nm)) {
+                            let full = pathJoin(dir, nm);
+                            if (isDir(full)) {
+                                collectWorkspaceGsaFiles(full, outRev)
+                            } else if (strEndsWith(nm, ".gsa")) {
+                                cellSet(outRev, Cons(full, cellGet(outRev)))
+                            } else ()
+                        } else ();
+                        cellSet(cur, r)
+                    },
+                    Nil -> (),
+                }
+            }
+        },
+    }
