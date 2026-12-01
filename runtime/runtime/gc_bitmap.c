@@ -235,12 +235,21 @@ typedef struct gc_thread_t {
 
     struct gc_thread_t *next;
     struct gc_thread_t *prev;
+
+    /* Stress-mode private caches (keep `nursery` / `local_pages` NULL so inline TLAB
+     * and `gc_alloc_inline` fast paths always enter slow paths with zero normal-mode overhead) */
+    gc_nursery_t *stress_nursery;
+    gc_page_t *stress_pages[GC_NUM_CLASSES];
 } gc_thread_t;
 
 _Static_assert(offsetof(gc_thread_t, nursery) == 0, "inline TLAB assumes nursery at offset 0 of gc_thread_t");
 _Static_assert(offsetof(gc_nursery_t, cur) == 0, "inline TLAB assumes cur at offset 0 of gc_nursery_t");
 _Static_assert(offsetof(gc_nursery_t, end) == 8, "inline TLAB assumes end at offset 8 of gc_nursery_t");
 _Static_assert(offsetof(gc_nursery_t, alloc_bits) == 24, "inline TLAB assumes alloc_bits at offset 24 of gc_nursery_t");
+_Static_assert(GC_NURSERY_SIZE == 262144u, "inline TLAB assumes 256 KB nursery (mask 262143)");
+_Static_assert(GC_NURSERY_MAX_BYTES == 512u, "emitInlineNurseryAlloc assumes 512-byte nursery cap");
+_Static_assert(GS_REGION_NODE_WORDS == 40 && GS_REGION_MASK_SHIFT == 8,
+               "regionNodeHeader in src/codegen/ir.gsa assumes 40-word cap and shift 8");
 
 static gs_mutex_t _gc_mu = GS_MUTEX_INIT;
 static gs_cond_t _stw_park_cv = GS_COND_INIT;
@@ -367,6 +376,28 @@ static size_t _init_threshold_bytes = MIN_GC_THRESHOLD_BYTES;
 static bool _gc_heap_inited = false;
 static bool _thresholds_custom = false;
 
+/* Adversarial GC stress, reclaimed-memory poisoning (0xDE), and write-barrier shadow verifier */
+#ifndef GEISHA_GC_STRESS_DEFAULT
+#define GEISHA_GC_STRESS_DEFAULT 0u
+#endif
+#ifndef GEISHA_GC_STRESS_MAJOR_DEFAULT
+#define GEISHA_GC_STRESS_MAJOR_DEFAULT 5u
+#endif
+#ifndef GEISHA_GC_VERIFY_WB_DEFAULT
+#define GEISHA_GC_VERIFY_WB_DEFAULT 0
+#endif
+#ifndef GEISHA_GC_POISON_DEFAULT
+#define GEISHA_GC_POISON_DEFAULT 0
+#endif
+#define GC_POISON_BYTE 0xDE
+
+static size_t _gc_stress_interval = GEISHA_GC_STRESS_DEFAULT;
+static size_t _gc_stress_major_every = GEISHA_GC_STRESS_MAJOR_DEFAULT;
+static size_t _gc_stress_alloc_count = 0;
+static bool _gc_verify_wb = (GEISHA_GC_VERIFY_WB_DEFAULT != 0);
+static bool _gc_poison_reclaimed = (GEISHA_GC_POISON_DEFAULT != 0);
+static size_t _wb_verify_count = 0;
+
 static gs_mutex_t _ginit_mu = GS_MUTEX_INIT;
 static gs_cond_t _ginit_cv = GS_COND_INIT;
 static gs_thread_id_t _ginit_owner;
@@ -414,6 +445,33 @@ static void init_size_tables_once(void)
     for (size_t i = 0; i < GC_NUM_CLASSES; i++) {
         uint64_t d = _class_slot_sizes[i];
         _class_inv_mul[i] = (uint32_t)((((uint64_t)1 << 32) + d - 1) / d);
+    }
+
+    const char *env_stress = getenv("GEISHA_GC_STRESS");
+    if (env_stress != NULL && env_stress[0] != '\0') {
+        long long parsed = strtoll(env_stress, NULL, 10);
+        if (parsed > 0) {
+            _gc_stress_interval = (size_t)parsed;
+            _gc_verify_wb = true;
+            _gc_poison_reclaimed = true;
+        } else {
+            _gc_stress_interval = 0;
+        }
+    }
+    const char *env_stress_major = getenv("GEISHA_GC_STRESS_MAJOR");
+    if (env_stress_major != NULL && env_stress_major[0] != '\0') {
+        long long parsed = strtoll(env_stress_major, NULL, 10);
+        if (parsed >= 1) {
+            _gc_stress_major_every = (size_t)parsed;
+        }
+    }
+    const char *env_verify_wb = getenv("GEISHA_GC_VERIFY_WB");
+    if (env_verify_wb != NULL && env_verify_wb[0] != '\0') {
+        _gc_verify_wb = (strtoll(env_verify_wb, NULL, 10) != 0);
+    }
+    const char *env_poison = getenv("GEISHA_GC_POISON");
+    if (env_poison != NULL && env_poison[0] != '\0') {
+        _gc_poison_reclaimed = (strtoll(env_poison, NULL, 10) != 0);
     }
 }
 
@@ -774,7 +832,8 @@ static void large_table_insert_locked(gc_large_t *obj)
     _large_table[h] = obj;
     _large_count++;
     if (obj->payload_ptr < _min_large_addr) _min_large_addr = obj->payload_ptr;
-    if (obj->payload_ptr >= _max_large_addr) _max_large_addr = obj->payload_ptr + 1;
+    uintptr_t obj_end = obj->payload_ptr + obj->payload_words * WORD_SIZE;
+    if (obj_end > _max_large_addr) _max_large_addr = obj_end;
 }
 
 static void large_table_remove_locked(gc_large_t *obj)
@@ -869,6 +928,7 @@ static void retire_thread_local_pages_locked(gc_thread_t *t)
             /* Keep it on `_active_pages[c]`? Actually active pages are already linked in `_active_pages[c]`! */
             (void)p;
         }
+        t->stress_pages[c] = NULL;
     }
 }
 
@@ -909,6 +969,14 @@ size_t gc_heap_live_bytes(void)
     size_t b = _last_live_bytes;
     gs_mutex_unlock(&_gc_mu);
     return b;
+}
+
+size_t gc_wb_verify_count(void)
+{
+    gs_mutex_lock(&_gc_mu);
+    size_t c = _wb_verify_count;
+    gs_mutex_unlock(&_gc_mu);
+    return c;
 }
 
 void gc_register_root(void **slot)
@@ -1094,6 +1162,10 @@ void gc_thread_detach(void)
     if (thr->nursery != NULL) {
         thr->nursery->owned = false;
         thr->nursery = NULL;
+    }
+    if (thr->stress_nursery != NULL) {
+        thr->stress_nursery->owned = false;
+        thr->stress_nursery = NULL;
     }
     retire_thread_local_pages_locked(thr);
     if (thr->remset_len > 0) {
@@ -1408,6 +1480,9 @@ static size_t lazy_sweep_page(gc_page_t *p)
                 dead &= dead - 1;
                 uint16_t slot_idx = (uint16_t)((w << 6) + bit);
                 gc_free_slot_t *s = (gc_free_slot_t *)(base + (size_t)slot_idx * slot_size);
+                if (__builtin_expect(_gc_poison_reclaimed, 0)) {
+                    memset(s, GC_POISON_BYTE, slot_size);
+                }
                 s->next = p->free_list;
                 s->slot_idx = slot_idx;
                 p->free_list = s;
@@ -1508,6 +1583,28 @@ static gc_page_t *acquire_page_for_class_locked(size_t cls, gc_thread_t *self, j
     return p;
 }
 
+static inline bool maybe_stress_collect_locked(
+    gc_thread_t *self, jmp_buf *regs, bool *regs_saved, uintptr_t sp_marker)
+{
+    if (__builtin_expect(_gc_stress_interval == 0, 1)) {
+        return false;
+    }
+    _gc_stress_alloc_count++;
+    if ((_gc_stress_alloc_count % _gc_stress_interval) != 0) {
+        return false;
+    }
+    if (self != NULL) {
+        if (!*regs_saved) {
+            GS_SAVE_REGS(*regs);
+            *regs_saved = true;
+        }
+        memcpy(&self->safepoint_regs, regs, sizeof(jmp_buf));
+        self->safepoint_sp = sp_marker;
+    }
+    gc_collect_locked(self, false);
+    return true;
+}
+
 static void *alloc_large_object(size_t size_bytes, size_t payload_words, bool noscan, bool zero_init, bool has_mask, uint64_t ptr_mask)
 {
     gc_thread_t *self = _tls_thread;
@@ -1534,7 +1631,8 @@ static void *alloc_large_object(size_t size_bytes, size_t payload_words, bool no
         if (self != NULL) __atomic_store_n(&self->state, THR_RUNNING, __ATOMIC_SEQ_CST);
     }
 
-    if (_bytes_alloc_since_gc + map_size >= _gc_threshold_bytes) {
+    bool stress_collected = maybe_stress_collect_locked(self, &regs, &regs_saved, sp_here);
+    if (!stress_collected && _bytes_alloc_since_gc + map_size >= _gc_threshold_bytes) {
         if (self != NULL) {
             if (!regs_saved) {
                 GS_SAVE_REGS(regs);
@@ -1636,18 +1734,24 @@ __attribute__((noinline)) static void *alloc_small_slow(
         if (self != NULL) __atomic_store_n(&self->state, THR_RUNNING, __ATOMIC_SEQ_CST);
     }
 
+    (void)maybe_stress_collect_locked(self, &regs, &regs_saved, sp_here);
+
     /* Move exhausted local page (if any) from `_active_pages[cls]` to `_full_pages[cls]` */
-    if (self != NULL && self->local_pages[cls] != NULL) {
-        gc_page_t *old_p = self->local_pages[cls];
+    gc_page_t **slot_page = NULL;
+    if (self != NULL) {
+        slot_page = (_gc_stress_interval > 0) ? &self->stress_pages[cls] : &self->local_pages[cls];
+    }
+    if (slot_page != NULL && *slot_page != NULL) {
+        gc_page_t *old_p = *slot_page;
         if (old_p->free_list == NULL && old_p->bump_idx >= old_p->num_slots) {
             page_list_remove(&_active_pages[cls], old_p);
             page_list_push(&_full_pages[cls], old_p, PAGE_LIST_FULL);
-            self->local_pages[cls] = NULL;
+            *slot_page = NULL;
         }
     }
 
-    gc_page_t *p = (self != NULL && self->local_pages[cls] != NULL)
-                 ? self->local_pages[cls]
+    gc_page_t *p = (slot_page != NULL && *slot_page != NULL)
+                 ? *slot_page
                  : acquire_page_for_class_locked(cls, self, &regs, &regs_saved, sp_here);
 
     if (p == NULL) {
@@ -1656,8 +1760,8 @@ __attribute__((noinline)) static void *alloc_small_slow(
         abort();
     }
 
-    if (self != NULL) {
-        self->local_pages[cls] = p;
+    if (slot_page != NULL) {
+        *slot_page = p;
     }
 
     void *slot_raw;
@@ -1713,7 +1817,8 @@ __attribute__((noinline)) static void *alloc_nursery_slow(
         if (self != NULL) __atomic_store_n(&self->state, THR_RUNNING, __ATOMIC_SEQ_CST);
     }
 
-    if (_bytes_alloc_since_gc >= _gc_threshold_bytes) {
+    bool stress_collected = maybe_stress_collect_locked(self, &regs, &regs_saved, sp_here);
+    if (!stress_collected && _bytes_alloc_since_gc >= _gc_threshold_bytes) {
         if (self != NULL) {
             if (!regs_saved) {
                 GS_SAVE_REGS(regs);
@@ -1725,10 +1830,14 @@ __attribute__((noinline)) static void *alloc_nursery_slow(
         gc_collect_locked(self, false);
     }
 
-    gc_nursery_t *n = (self != NULL) ? self->nursery : NULL;
+    gc_nursery_t **nurs_slot = NULL;
+    if (self != NULL) {
+        nurs_slot = (_gc_stress_interval > 0) ? &self->stress_nursery : &self->nursery;
+    }
+    gc_nursery_t *n = (nurs_slot != NULL) ? *nurs_slot : NULL;
     if (n != NULL && n->cur + total_bytes > n->end) {
         n->owned = false;
-        self->nursery = NULL;
+        *nurs_slot = NULL;
         n = NULL;
     }
     if (n == NULL) {
@@ -1738,8 +1847,8 @@ __attribute__((noinline)) static void *alloc_nursery_slow(
             size_t cls = _words_to_class[payload_words + 1];
             return alloc_small_slow(size_bytes, payload_words, cls, noscan, zero_init, has_mask, ptr_mask);
         }
-        if (self != NULL) {
-            self->nursery = n;
+        if (nurs_slot != NULL) {
+            *nurs_slot = n;
         } else {
             n->owned = false;
         }
@@ -2073,6 +2182,119 @@ GC_NO_SANITIZE_STACK static uintptr_t load_raw_stack_word(uintptr_t addr)
     return *(const uintptr_t *)addr;
 }
 
+/* Mark a conservative stack/register root candidate, recognizing both exact base pointers
+ * and interior pointers (e.g. ARM64 post-indexed `ldr w1, [x20], #8` or byte-cursor GEPs
+ * hoisted across a GC allocation safepoint by LLVM -O1/-O2). */
+static bool try_mark_root_ptr_push(uintptr_t candidate, size_t *sp)
+{
+    if (candidate == 0) {
+        return false;
+    }
+
+    gc_nursery_t *nurs = find_nursery(candidate);
+    if (nurs != NULL) {
+        if (candidate < nurs->base || candidate >= nurs->cur) return false;
+        uintptr_t hdr_addr = 0;
+        size_t slot = 0;
+        if ((candidate & (WORD_SIZE - 1)) == 0 && candidate >= nurs->base + Header_size) {
+            uintptr_t exact_hdr = candidate - Header_size;
+            size_t exact_slot = (exact_hdr - nurs->base) >> 3;
+            if ((nurs->alloc_bits[exact_slot >> 6] & (1ULL << (exact_slot & 63u))) != 0) {
+                hdr_addr = exact_hdr;
+                slot = exact_slot;
+            }
+        }
+        if (hdr_addr == 0) {
+            size_t cand_slot = (candidate - nurs->base) >> 3;
+            size_t widx = cand_slot >> 6;
+            unsigned bitpos = (unsigned)(cand_slot & 63u);
+            uint64_t lo_mask = (bitpos == 63u) ? ~0ULL : ((1ULL << (bitpos + 1u)) - 1ULL);
+            uint64_t m = nurs->alloc_bits[widx] & lo_mask;
+            size_t prev_slot;
+            if (m != 0) {
+                prev_slot = (widx << 6) + (63u - (unsigned)__builtin_clzll(m));
+            } else if (widx > 0 && nurs->alloc_bits[widx - 1u] != 0) {
+                prev_slot = ((widx - 1u) << 6) + (63u - (unsigned)__builtin_clzll(nurs->alloc_bits[widx - 1u]));
+            } else {
+                return false;
+            }
+            uintptr_t prev_hdr = nurs->base + (prev_slot << 3);
+            header_t hdr = __atomic_load_n((const header_t *)prev_hdr, __ATOMIC_RELAXED);
+            size_t obj_bytes = (Get_payload_words_hdr(hdr) + 1u) * WORD_SIZE;
+            if (candidate >= prev_hdr + obj_bytes) return false;
+            hdr_addr = prev_hdr;
+            slot = prev_slot;
+        }
+        size_t widx = slot >> 6;
+        uint64_t bit = 1ULL << (slot & 63u);
+        if ((nurs->mark_bits[widx] & bit) != 0) return false;
+        nurs->mark_bits[widx] |= bit;
+        nurs->live_count++;
+        header_t *hp = (header_t *)hdr_addr;
+        header_t hdr = __atomic_load_n(hp, __ATOMIC_RELAXED) | HEADER_OLD_BIT;
+        __atomic_store_n(hp, hdr, __ATOMIC_RELAXED);
+        if (!Is_noscan_hdr(hdr)) {
+            __builtin_prefetch((const void *)(hdr_addr + Header_size), 0, 1);
+            mark_stack_push(hdr_addr, 0, sp);
+        }
+        return true;
+    }
+
+    gc_chunk_t *chunk = find_chunk(candidate);
+    if (chunk != NULL) {
+        size_t pidx = (candidate - chunk->base) >> GC_PAGE_SHIFT;
+        if (pidx < chunk->first_data_page) return false;
+        gc_page_t *page = &chunk->pages[pidx];
+        if (page->state != GC_PAGE_INUSE || candidate < page->base) return false;
+        size_t off = candidate - page->base;
+        size_t slot_sz = page->slot_size;
+        size_t slot_idx = fast_slot_index(off, page->size_class);
+        if (slot_idx >= page->num_slots) return false;
+        size_t widx = slot_idx >> 6;
+        uint64_t bit = 1ULL << (slot_idx & 63u);
+        if ((page->alloc_bits[widx] & bit) == 0) return false;
+        if ((page->mark_bits[widx] & bit) != 0) return false;
+
+        page->mark_bits[widx] |= bit;
+        page->live_count++;
+        uintptr_t hdr_addr = page->base + slot_idx * slot_sz;
+        header_t *hp = (header_t *)hdr_addr;
+        header_t hdr = __atomic_load_n(hp, __ATOMIC_RELAXED) | HEADER_OLD_BIT;
+        __atomic_store_n(hp, hdr, __ATOMIC_RELAXED);
+        if (!Is_noscan_hdr(hdr)) {
+            __builtin_prefetch((const void *)(hdr_addr + Header_size), 0, 1);
+            mark_stack_push(hdr_addr, 0, sp);
+        }
+        return true;
+    }
+
+    if (_large_count > 0 && candidate >= _min_large_addr && candidate < _max_large_addr) {
+        gc_large_t *lo = ((candidate & (WORD_SIZE - 1)) == 0) ? find_large_obj(candidate) : NULL;
+        if (lo == NULL) {
+            for (gc_large_t *cur = _large_head; cur != NULL; cur = cur->next) {
+                if (candidate >= cur->payload_ptr &&
+                    candidate < cur->payload_ptr + cur->payload_words * WORD_SIZE) {
+                    lo = cur;
+                    break;
+                }
+            }
+        }
+        if (lo != NULL && !lo->marked) {
+            lo->marked = true;
+            uintptr_t hdr_addr = lo->payload_ptr - Header_size;
+            header_t *hp = (header_t *)hdr_addr;
+            header_t hdr = __atomic_load_n(hp, __ATOMIC_RELAXED) | HEADER_OLD_BIT;
+            __atomic_store_n(hp, hdr, __ATOMIC_RELAXED);
+            if (!Is_noscan_hdr(hdr)) {
+                mark_stack_push(hdr_addr, lo->payload_words, sp);
+            }
+            return true;
+        }
+    }
+
+    return false;
+}
+
 static void mark_stack_range(uintptr_t sp_low, uintptr_t sp_high)
 {
     size_t sp = 0;
@@ -2080,7 +2302,7 @@ static void mark_stack_range(uintptr_t sp_low, uintptr_t sp_high)
     for (; cur <= sp_high; cur += WORD_SIZE) {
         uintptr_t candidate = load_raw_stack_word(cur);
         if (candidate != 0) {
-            try_mark_ptr_push(candidate, &sp);
+            try_mark_root_ptr_push(candidate, &sp);
         }
     }
     if (sp > 0) {
@@ -2154,6 +2376,304 @@ static size_t gc_budget_add(size_t a, size_t b)
     return a > SIZE_MAX - b ? SIZE_MAX : a + b;
 }
 
+/* ---- Write-Barrier Shadow Verifier (runs at STW before Minor GC when enabled) ---- */
+static bool is_young_heap_obj_locked(uintptr_t candidate, const char **region_out)
+{
+    if (candidate == 0 || (candidate & (WORD_SIZE - 1)) != 0) {
+        return false;
+    }
+
+    gc_nursery_t *nurs = find_nursery(candidate);
+    if (nurs != NULL) {
+        uintptr_t hdr_addr = candidate - Header_size;
+        if (hdr_addr < nurs->base || hdr_addr >= nurs->cur) return false;
+        size_t slot = (hdr_addr - nurs->base) >> 3;
+        size_t widx = slot >> 6;
+        uint64_t bit = 1ULL << (slot & 63u);
+        if ((nurs->alloc_bits[widx] & bit) != 0 && (nurs->mark_bits[widx] & bit) == 0) {
+            *region_out = "nursery";
+            return true;
+        }
+        return false;
+    }
+
+    gc_chunk_t *chunk = find_chunk(candidate);
+    if (chunk != NULL) {
+        size_t pidx = (candidate - chunk->base) >> GC_PAGE_SHIFT;
+        if (pidx < chunk->first_data_page) return false;
+        gc_page_t *page = &chunk->pages[pidx];
+        if (page->state != GC_PAGE_INUSE) return false;
+        uintptr_t hdr_addr = candidate - Header_size;
+        if (hdr_addr < page->base) return false;
+        size_t off = hdr_addr - page->base;
+        size_t slot_sz = page->slot_size;
+        size_t slot_idx = fast_slot_index(off, page->size_class);
+        if (slot_idx * slot_sz != off) return false;
+        size_t widx = slot_idx >> 6;
+        uint64_t bit = 1ULL << (slot_idx & 63u);
+        if ((page->alloc_bits[widx] & bit) != 0 && (page->mark_bits[widx] & bit) == 0) {
+            *region_out = "slab";
+            return true;
+        }
+        return false;
+    }
+
+    gc_large_t *lo = find_large_obj(candidate);
+    if (lo != NULL && !lo->marked) {
+        *region_out = "large";
+        return true;
+    }
+
+    return false;
+}
+
+static bool is_in_remsets_locked(uintptr_t payload_ptr)
+{
+    for (gc_thread_t *t = _threads_head; t != NULL; t = t->next) {
+        for (size_t i = 0; i < t->remset_len; i++) {
+            if (t->remset[i] == payload_ptr) return true;
+        }
+    }
+    for (size_t i = 0; i < _orphan_remset_len; i++) {
+        if (_orphan_remset[i] == payload_ptr) return true;
+    }
+    return false;
+}
+
+static void verify_old_object_locked(uintptr_t hdr_addr, size_t large_words, const char *obj_region)
+{
+    uintptr_t payload_ptr = hdr_addr + Header_size;
+    header_t hdr = __atomic_load_n((const header_t *)hdr_addr, __ATOMIC_RELAXED);
+
+    if ((hdr & HEADER_OLD_BIT) == 0) {
+        fprintf(stderr,
+                "GC WRITE-BARRIER VERIFIER ERROR (minor #%zu, major #%zu): old object missing HEADER_OLD_BIT\n"
+                "  old object : %p (region=%s, hdr=0x%016llx)\n",
+                _minor_collections, _major_collections,
+                (void *)payload_ptr, obj_region, (unsigned long long)hdr);
+        abort();
+    }
+
+    if (Is_noscan_hdr(hdr)) return;
+
+    const uintptr_t *fields = (const uintptr_t *)payload_ptr;
+    const char *target_region = NULL;
+    if (Has_ptr_mask_hdr(hdr)) {
+        uint64_t full_mask = Get_ptr_mask_hdr(hdr);
+        uint64_t mask = full_mask;
+        size_t payload_words = Get_payload_words_hdr(hdr);
+        while (mask != 0) {
+            unsigned i = (unsigned)__builtin_ctzll(mask);
+            mask &= mask - 1;
+            uintptr_t val = fields[i];
+            if (is_young_heap_obj_locked(val, &target_region)) {
+                bool rem_bit = Is_remembered_hdr(hdr);
+                bool in_rem = is_in_remsets_locked(payload_ptr);
+                if (!rem_bit || !in_rem) {
+                    fprintf(stderr,
+                            "GC WRITE-BARRIER VIOLATION (shadow verifier, minor #%zu, major #%zu):\n"
+                            "  old object : %p (region=%s, hdr=0x%016llx, has_mask=1, mask=0x%010llx, words=%zu)\n"
+                            "  field slot : word %u (byte offset +%zu)\n"
+                            "  young ptr  : %p (region=%s)\n"
+                            "  wb state   : remembered_bit=%d, in_remset=%d\n",
+                            _minor_collections, _major_collections,
+                            (void *)payload_ptr, obj_region, (unsigned long long)hdr,
+                            (unsigned long long)full_mask, payload_words,
+                            i, (size_t)i * WORD_SIZE,
+                            (void *)val, target_region,
+                            rem_bit ? 1 : 0, in_rem ? 1 : 0);
+                    abort();
+                }
+            }
+        }
+    } else {
+        size_t payload_words = (large_words != 0) ? large_words : Get_payload_words_hdr(hdr);
+        for (size_t i = 0; i < payload_words; i++) {
+            uintptr_t val = fields[i];
+            if (is_young_heap_obj_locked(val, &target_region)) {
+                bool rem_bit = Is_remembered_hdr(hdr);
+                bool in_rem = is_in_remsets_locked(payload_ptr);
+                if (!rem_bit || !in_rem) {
+                    fprintf(stderr,
+                            "GC WRITE-BARRIER VIOLATION (shadow verifier, minor #%zu, major #%zu):\n"
+                            "  old object : %p (region=%s, hdr=0x%016llx, has_mask=0, words=%zu)\n"
+                            "  field slot : word %zu (byte offset +%zu)\n"
+                            "  young ptr  : %p (region=%s)\n"
+                            "  wb state   : remembered_bit=%d, in_remset=%d\n",
+                            _minor_collections, _major_collections,
+                            (void *)payload_ptr, obj_region, (unsigned long long)hdr, payload_words,
+                            i, i * WORD_SIZE,
+                            (void *)val, target_region,
+                            rem_bit ? 1 : 0, in_rem ? 1 : 0);
+                    abort();
+                }
+            }
+        }
+    }
+}
+
+static void verify_scanned_region_slab_range_locked(
+    const gs_scanned_region_t *region, const gs_scanned_region_slab *slab, size_t limit)
+{
+    size_t cursor = 0;
+    const char *target_region = NULL;
+    while (cursor < limit) {
+        uint64_t header = slab->words[cursor++];
+        size_t words = header & UINT64_C(255);
+        uint64_t full_mask = header >> GS_REGION_MASK_SHIFT;
+        uint64_t mask = full_mask;
+        while (mask != 0) {
+            unsigned word = (unsigned)__builtin_ctzll(mask);
+            uintptr_t pointer = (uintptr_t)slab->words[cursor + word];
+            if (is_young_heap_obj_locked(pointer, &target_region)) {
+                fprintf(stderr,
+                        "GC WRITE-BARRIER VIOLATION (scanned_region, minor #%zu, major #%zu):\n"
+                        "  region     : %p (slab=%p, node_cursor=%zu, mask=0x%llx, words=%zu)\n"
+                        "  field slot : word %u (byte offset +%zu)\n"
+                        "  young ptr  : %p (region=%s)\n",
+                        _minor_collections, _major_collections,
+                        (const void *)region, (const void *)slab, cursor - 1u,
+                        (unsigned long long)full_mask, words,
+                        word, (size_t)word * WORD_SIZE,
+                        (void *)pointer, target_region);
+                abort();
+            }
+            mask &= mask - 1;
+        }
+        cursor += words;
+    }
+}
+
+static void verify_write_barriers_locked(void)
+{
+    /* 1. Verify all Old objects in nurseries */
+    for (gc_nursery_t *n = _nurseries_head; n != NULL; n = n->next) {
+        if (n->live_count == 0) continue;
+        for (size_t w = 0; w < GC_NURSERY_BMAP_WORDS; w++) {
+            uint64_t old = n->alloc_bits[w] & n->mark_bits[w];
+            while (old != 0) {
+                unsigned bit = (unsigned)__builtin_ctzll(old);
+                old &= old - 1;
+                size_t slot = (w << 6) + bit;
+                uintptr_t hdr_addr = n->base + (slot << 3);
+                verify_old_object_locked(hdr_addr, 0, "nursery");
+            }
+        }
+    }
+
+    /* 2. Verify all Old objects in 16 KB slab pages */
+    for (gc_chunk_t *ch = _chunks_head; ch != NULL; ch = ch->next) {
+        for (size_t i = ch->first_data_page; i < GC_PAGES_PER_CHUNK; i++) {
+            gc_page_t *p = &ch->pages[i];
+            if (p->state != GC_PAGE_INUSE || p->live_count == 0) continue;
+            for (size_t w = 0; w < GC_BITMAP_WORDS; w++) {
+                uint64_t old = p->alloc_bits[w] & p->mark_bits[w];
+                while (old != 0) {
+                    unsigned bit = (unsigned)__builtin_ctzll(old);
+                    old &= old - 1;
+                    size_t slot_idx = (w << 6) + bit;
+                    uintptr_t hdr_addr = p->base + slot_idx * p->slot_size;
+                    verify_old_object_locked(hdr_addr, 0, "slab");
+                }
+            }
+        }
+    }
+
+    /* 3. Verify all Old large objects */
+    for (gc_large_t *lo = _large_head; lo != NULL; lo = lo->next) {
+        if (!lo->marked) continue;
+        verify_old_object_locked(lo->payload_ptr - Header_size, lo->payload_words, "large");
+    }
+
+    /* 4. Verify clean Old scoped pointer arrays and already-scanned region prefixes */
+    const char *target_region = NULL;
+    for (gc_thread_t *t = _threads_head; t != NULL; t = t->next) {
+        for (gc_scoped_ptr_array *array = t->scoped_ptr_arrays; array != NULL; array = array->next) {
+            header_t state = __atomic_load_n(&array->barrier_word, __ATOMIC_RELAXED);
+            if ((state & (HEADER_OLD_BIT | HEADER_REMEMBERED_BIT)) != HEADER_OLD_BIT) {
+                continue;
+            }
+            const size_t length = (size_t)array->payload[0];
+            const size_t stride = array->stride;
+            const unsigned char *element = (const unsigned char *)(array->payload + 1);
+            if (array->offsets == NULL) {
+                for (size_t i = 0; i < length; i++, element += stride) {
+                    uintptr_t value;
+                    memcpy(&value, element, sizeof(value));
+                    if (is_young_heap_obj_locked(value, &target_region)) {
+                        fprintf(stderr,
+                                "GC WRITE-BARRIER VIOLATION (scoped_ptr_array, minor #%zu, major #%zu):\n"
+                                "  array      : %p (len=%zu, stride=%zu, barrier_word=0x%016llx)\n"
+                                "  element    : idx %zu (byte offset +%zu)\n"
+                                "  young ptr  : %p (region=%s)\n",
+                                _minor_collections, _major_collections,
+                                (void *)array->payload, length, stride, (unsigned long long)state,
+                                i, sizeof(uint64_t) + i * stride,
+                                (void *)value, target_region);
+                        abort();
+                    }
+                }
+            } else {
+                for (size_t i = 0; i < length; i++, element += stride) {
+                    for (size_t slot = 0; slot < array->slot_count; slot++) {
+                        uintptr_t value;
+                        memcpy(&value, element + array->offsets[slot], sizeof(value));
+                        if (is_young_heap_obj_locked(value, &target_region)) {
+                            fprintf(stderr,
+                                    "GC WRITE-BARRIER VIOLATION (scoped_ptr_array, minor #%zu, major #%zu):\n"
+                                    "  array      : %p (len=%zu, stride=%zu, barrier_word=0x%016llx)\n"
+                                    "  element    : idx %zu, slot %zu (byte offset +%zu)\n"
+                                    "  young ptr  : %p (region=%s)\n",
+                                    _minor_collections, _major_collections,
+                                    (void *)array->payload, length, stride, (unsigned long long)state,
+                                    i, slot, sizeof(uint64_t) + i * stride + (size_t)array->offsets[slot],
+                                    (void *)value, target_region);
+                            abort();
+                        }
+                    }
+                }
+            }
+        }
+
+        for (gs_scanned_region_t *region = t->scanned_regions; region != NULL; region = region->next) {
+            bool past_boundary = false;
+            for (gs_scanned_region_slab *slab = region->head; slab != NULL; slab = slab->next) {
+                size_t limit = past_boundary ? slab->used : slab->scanned_used;
+                if (limit > 0) {
+                    verify_scanned_region_slab_range_locked(region, slab, limit);
+                }
+                if (slab == region->minor_boundary) {
+                    past_boundary = true;
+                }
+            }
+        }
+
+        /* 5. Verify remset entries carry HEADER_REMEMBERED_BIT */
+        for (size_t i = 0; i < t->remset_len; i++) {
+            uintptr_t obj_ptr = t->remset[i];
+            header_t hdr = __atomic_load_n((const header_t *)(obj_ptr - Header_size), __ATOMIC_RELAXED);
+            if (!Is_remembered_hdr(hdr)) {
+                fprintf(stderr,
+                        "GC WRITE-BARRIER VERIFIER ERROR (minor #%zu, major #%zu): remset entry %p missing HEADER_REMEMBERED_BIT (hdr=0x%016llx)\n",
+                        _minor_collections, _major_collections, (void *)obj_ptr, (unsigned long long)hdr);
+                abort();
+            }
+        }
+    }
+    for (size_t i = 0; i < _orphan_remset_len; i++) {
+        uintptr_t obj_ptr = _orphan_remset[i];
+        header_t hdr = __atomic_load_n((const header_t *)(obj_ptr - Header_size), __ATOMIC_RELAXED);
+        if (!Is_remembered_hdr(hdr)) {
+            fprintf(stderr,
+                    "GC WRITE-BARRIER VERIFIER ERROR (minor #%zu, major #%zu): orphan remset entry %p missing HEADER_REMEMBERED_BIT (hdr=0x%016llx)\n",
+                    _minor_collections, _major_collections, (void *)obj_ptr, (unsigned long long)hdr);
+            abort();
+        }
+    }
+
+    _wb_verify_count++;
+}
+
 static void gc_collect_locked(gc_thread_t *collector, bool force_major)
 {
     _stw_in_progress = true;
@@ -2176,10 +2696,12 @@ static void gc_collect_locked(gc_thread_t *collector, bool force_major)
 
     /* Decide Minor vs Major GC */
     bool gen_enabled = __atomic_load_n(&_generational_enabled, __ATOMIC_RELAXED);
+    size_t minor_limit = (_gc_stress_interval > 0) ? _gc_stress_major_every : MAX_CONSECUTIVE_MINORS;
     bool is_major = force_major
                  || !gen_enabled
                  || (_major_collections == 0 && _minor_collections == 0)
-                 || (_consecutive_minors >= MAX_CONSECUTIVE_MINORS)
+                 || (_gc_stress_interval > 0 && _gc_stress_major_every <= 1)
+                 || (_consecutive_minors >= minor_limit)
                  || (gc_budget_add(_last_live_bytes, scoped_live_bytes) >= _major_threshold_bytes)
                  || (gc_budget_add(_large_total_bytes, scoped_live_bytes) >= _major_threshold_bytes);
 
@@ -2187,7 +2709,12 @@ static void gc_collect_locked(gc_thread_t *collector, bool force_major)
     for (gc_thread_t *t = _threads_head; t != NULL; t = t->next) {
         for (size_t c = 0; c < GC_NUM_CLASSES; c++) {
             t->local_pages[c] = NULL;
+            t->stress_pages[c] = NULL;
         }
+    }
+
+    if (!is_major && __builtin_expect(_gc_verify_wb, 0)) {
+        verify_write_barriers_locked();
     }
 
     if (is_major) {
@@ -2238,7 +2765,7 @@ static void gc_collect_locked(gc_thread_t *collector, bool force_major)
         for (size_t i = 0; i < reg_count; i++) {
             uintptr_t rw = load_raw_stack_word(reg_base + i * sizeof(uintptr_t));
             if (rw != 0) {
-                try_mark_ptr_push(rw, &sp);
+                try_mark_root_ptr_push(rw, &sp);
             }
         }
         if (sp > 0) drain_mark_stack(&sp);
@@ -2355,7 +2882,13 @@ static void gc_collect_locked(gc_thread_t *collector, bool force_major)
                 p->bump_idx = 0;
                 memset(p->alloc_bits, 0, sizeof(p->alloc_bits));
                 memset(p->mark_bits, 0, sizeof(p->mark_bits));
-                if (rel_bytes > 0 && rel_base + rel_bytes == p->base) {
+                if (__builtin_expect(_gc_poison_reclaimed, 0)) {
+                    if (rel_bytes > 0) {
+                        release_page_memory((void *)rel_base, rel_bytes);
+                        rel_bytes = 0;
+                    }
+                    memset((void *)p->base, GC_POISON_BYTE, GC_PAGE_SIZE);
+                } else if (rel_bytes > 0 && rel_base + rel_bytes == p->base) {
                     rel_bytes += GC_PAGE_SIZE;
                 } else {
                     if (rel_bytes > 0) {
@@ -2373,6 +2906,9 @@ static void gc_collect_locked(gc_thread_t *collector, bool force_major)
                 }
                 total_live_bytes += (size_t)p->live_count * p->slot_size;
                 if (p->live_count < p->num_slots) {
+                    if (__builtin_expect(_gc_poison_reclaimed, 0)) {
+                        lazy_sweep_page(p);
+                    }
                     page_list_push(&_unswept_pages[p->size_class], p, PAGE_LIST_UNSWEPT);
                 } else {
                     page_list_push(&_full_pages[p->size_class], p, PAGE_LIST_FULL);
@@ -2392,6 +2928,9 @@ static void gc_collect_locked(gc_thread_t *collector, bool force_major)
             if (n->live_count == 0) {
                 if (n->owned) {
                     /* All young objects in this nursery died: O(1) Arena reset! */
+                    if (__builtin_expect(_gc_poison_reclaimed, 0) && n->cur > n->base) {
+                        memset((void *)n->base, GC_POISON_BYTE, n->cur - n->base);
+                    }
                     n->cur = n->base;
                     memset(n->alloc_bits, 0, sizeof(n->alloc_bits));
                     memset(n->mark_bits, 0, sizeof(n->mark_bits));
@@ -2404,12 +2943,37 @@ static void gc_collect_locked(gc_thread_t *collector, bool force_major)
                     free(n);
                 }
             } else {
+                if (__builtin_expect(_gc_poison_reclaimed, 0)) {
+                    for (size_t w = 0; w < GC_NURSERY_BMAP_WORDS; w++) {
+                        uint64_t dead = n->alloc_bits[w] & ~n->mark_bits[w];
+                        if (dead != 0) {
+                            n->alloc_bits[w] &= ~dead;
+                            while (dead != 0) {
+                                unsigned bit = (unsigned)__builtin_ctzll(dead);
+                                dead &= dead - 1;
+                                size_t slot = (w << 6) + bit;
+                                uintptr_t hdr_addr = n->base + (slot << 3);
+                                if (hdr_addr + Header_size <= n->cur) {
+                                    header_t hdr = *(const header_t *)hdr_addr;
+                                    size_t obj_bytes = (Get_payload_words_hdr(hdr) + 1u) * WORD_SIZE;
+                                    if (obj_bytes > n->cur - hdr_addr) {
+                                        obj_bytes = n->cur - hdr_addr;
+                                    }
+                                    memset((void *)hdr_addr, GC_POISON_BYTE, obj_bytes);
+                                }
+                            }
+                        }
+                    }
+                }
                 total_live_bytes += (size_t)n->live_count * 32u;
                 if (n->owned && (n->end - n->cur) < 16384u) {
                     /* Detach nearly-full nursery with survivors so thread gets a fresh one */
                     for (gc_thread_t *t = _threads_head; t != NULL; t = t->next) {
                         if (t->nursery == n) {
                             t->nursery = NULL;
+                        }
+                        if (t->stress_nursery == n) {
+                            t->stress_nursery = NULL;
                         }
                     }
                     n->owned = false;
@@ -2474,7 +3038,8 @@ static void gc_collect_locked(gc_thread_t *collector, bool force_major)
             size_t msz = lo->map_size;
             if (_large_total_bytes >= msz) _large_total_bytes -= msz;
             else _large_total_bytes = 0;
-            if (msz >= GC_PAGE_SIZE && msz <= LARGE_CACHE_MAX_BYTES &&
+            if (!__builtin_expect(_gc_poison_reclaimed, 0) &&
+                msz >= GC_PAGE_SIZE && msz <= LARGE_CACHE_MAX_BYTES &&
                 _large_cache_bytes + msz <= _large_cache_limit_bytes) {
                 size_t b = (msz >> GC_PAGE_SHIFT) - 1u;
                 *(void **)lo = _large_cache_buckets[b];

@@ -27,6 +27,20 @@ typedef header_t value_t;
 #define HEADER_WORDS_MASK      ((header_t)0xFFFFFULL)
 #define HEADER_MASK_SHIFT      24u
 
+/* ABI / Layout guards shared with LLVM IR codegen (`src/codegen/ir.gsa` & `src/codegen.gsa`) */
+#if UINTPTR_MAX == UINT64_MAX
+_Static_assert(sizeof(void *) == 8u, "LP64 WORD_SIZE must be 8 bytes");
+_Static_assert(sizeof(header_t) == 8u, "LP64 object header must be 8 bytes");
+_Static_assert(HEADER_NOSCAN_BIT == 1ULL, "emitInlineNurseryAlloc assumes HEADER_NOSCAN_BIT == 1");
+_Static_assert(HEADER_REMEMBERED_BIT == 2ULL, "emitInlineWriteBarrier assumes HEADER_REMEMBERED_BIT == 2");
+_Static_assert(HEADER_HAS_MASK_BIT == 4ULL, "emitInlineNurseryAlloc assumes HEADER_HAS_MASK_BIT == 4");
+_Static_assert(HEADER_WORDS_SHIFT == 3u, "emitInlineNurseryAlloc assumes HEADER_WORDS_SHIFT == 3");
+_Static_assert(HEADER_OLD_BIT == 8388608ULL, "emitInlineWriteBarrier assumes HEADER_OLD_BIT == 8388608");
+_Static_assert((HEADER_OLD_BIT | HEADER_REMEMBERED_BIT) == 8388610ULL,
+               "emitInlineWriteBarrier assumes (HEADER_OLD_BIT | HEADER_REMEMBERED_BIT) == 8388610");
+_Static_assert(HEADER_MASK_SHIFT == 24u, "emitInlineNurseryAlloc assumes HEADER_MASK_SHIFT == 24");
+#endif
+
 /* Pointer `p` points to object payload right after the 1-word header */
 #define Get_head(p) (*((header_t *)(p) - 1))
 #define Header_size (sizeof(header_t))

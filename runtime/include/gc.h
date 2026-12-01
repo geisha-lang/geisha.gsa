@@ -51,6 +51,7 @@ size_t gc_collection_count(void);
 size_t gc_minor_collection_count(void);
 size_t gc_major_collection_count(void);
 size_t gc_heap_live_bytes(void);
+size_t gc_wb_verify_count(void);
 
 /* Embedded C/Swift host lifecycle & StableHandle table (GC-rooted opaque handles) */
 void geisha_rt_init(void);
