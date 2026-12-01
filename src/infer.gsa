@@ -12,11 +12,11 @@ use ast.{
     Span, emptySpan,
     Visibility, VisPublic,
     Type, TyVoid, TyVar, TyCon, TyArr, TyTuple, TyComp,
-    isModeVarName, composeTypes, ftvOrdered, listContainsStr, addUniqueStr, typeToString, typesEqual, typeListsEqual,
+    isModeVarName, composeTypes, ftvOrdered, listContainsStr, addUniqueStr, typeToString, prettySymbolName, typesEqual, typeListsEqual,
     ConstraintSpec, MkConstraint, FunDep, MkFunDep,
     Scheme, ScmMono, ScmPoly, ScmPolyConstrained, ScmSlot,
     schemeBody, schemeTypeParams, schemeConstraints,
-    Lit, LitInt, LitFloat, LitChar, LitStr, LitBool, LitUnit, litType,
+    Lit, LitInt, LitInt64, LitFloat, LitFloat32, LitChar, LitStr, LitBool, LitUnit, litType,
     BinOp, OpAdd, OpSub, OpMul, OpDiv, OpRem, OpAnd, OpOr,
     OpBitAnd, OpBitOr, OpBitXor, OpShl, OpShr, OpUshr,
     OpEq, OpNe, OpLt, OpLe, OpGt, OpGe,
@@ -31,7 +31,7 @@ use ast.{
     FieldDecl, VariantBody, VarUnit, VarTuple, VarStruct,
     VariantDef, MethodDecl, MethodImpl, MkMethodImpl,
     Item, ItForm, ItExtern, ItAlias, ItAlg, ItConcept, ItInstance,
-    DefAttr, AttrExport, AttrCtor, AttrCStruct, AttrVerified, hasAttrVerified,
+    DefAttr, AttrExport, AttrCtor, AttrCStruct, AttrVerified, hasAttrVerified, AttrOpaque, hasAttrOpaque,
     Def, MkDef
 }
 use diag.{formatSpanDiag, formatSpanDiagNoNear, formatSpanDiagHint, formatSpanWarnHint, diagSpanTerm, diagGetFile, diagEmitWarn}
@@ -48,7 +48,7 @@ pub use infer.unify.{
 use infer.unify.{
     Kind, KStar, KArr, KVar,
     WantedConstraint, MkWanted,
-    InferCtx, MkInferCtx,
+    InferCtx, MkInferCtx, modulePrefixOf,
     TypeEnv, MkTypeEnv,
     envLookup, envExtend, envExtendMany,
     freshVar, freshModeVar, typeErr, typeErrHint, pitfallNameHint,
@@ -87,30 +87,76 @@ def listNthType(ts: List Type, idx: Int): Type = match ts {
     Cons(h, t) -> if (idx == 0) h else listNthType(t, idx - 1),
 }
 
+def isOpaqueOutsideMod(ctx: InferCtx, adtName: String, isOpaque: Bool): Bool =
+    isOpaque && modulePrefixOf(adtName) != cellGet(ctx.curMod)
+
+def resolveExpectedType(ctx: InferCtx, expectedOpt: Option Type): Option Type = match expectedOpt {
+    Some(t) -> Some(zonkType(ctx.subst, t)),
+    None -> None,
+}
+
+def isInt64OrFloat32(ty: Type): Bool = match ty {
+    TyCon("Int64") -> true,
+    TyCon("Float32") -> true,
+    _ -> false,
+}
+
+def pendingIntRaw(f: Form): Option String = match f.ty {
+    ScmMono(TyCon(tag)) ->
+        if (strStartsWith(tag, "$PendingInt:")) Some(strSlice(tag, 12, strLen(tag)))
+        else None,
+    _ -> None,
+}
+
 def inferPatternInner(
     ctx: InferCtx,
     pat: Pattern,
+    expectedOpt: Option Type,
     seenVars: Cell (List String),
     sp: Span
-): Result (Type, List (String, Scheme)) String = match pat {
-    PatWild -> Ok((freshVar(ctx), Nil)),
-    PatLit(l) -> Ok((litType(l), Nil)),
-    PatVar(v, _) ->
+): Result (Pattern, Type, List (String, Scheme)) String = match pat {
+    PatWild -> Ok((PatWild, freshVar(ctx), Nil)),
+    PatLit(l) -> match l {
+        LitInt(n) -> match resolveExpectedType(ctx, expectedOpt) {
+            Some(TyCon("Int64")) -> Ok((PatLit(LitInt64(intToI64(n))), TyCon("Int64"), Nil)),
+            _ -> Ok((PatLit(l), TyCon("Int"), Nil)),
+        },
+        LitFloat(fv) -> match resolveExpectedType(ctx, expectedOpt) {
+            Some(TyCon("Float32")) -> Ok((PatLit(LitFloat32(floatToF32(fv))), TyCon("Float32"), Nil)),
+            _ -> Ok((PatLit(l), TyCon("Float"), Nil)),
+        },
+        _ -> Ok((PatLit(l), litType(l), Nil)),
+    },
+    PatVar(v, vsp) ->
         if (listContainsStr(cellGet(seenVars), v)) {
             Err(typeErr(sp, "Duplicate variable '" + v + "' in pattern"))
         } else {
             cellSet(seenVars, Cons(v, cellGet(seenVars)));
             let fv = freshVar(ctx);
-            Ok((fv, [(v, ScmMono(fv))]))
+            Ok((PatVar(v, vsp), fv, [(v, ScmMono(fv))]))
         },
     PatTuple(ps) -> {
+        let expElemsOpt = match resolveExpectedType(ctx, expectedOpt) {
+            Some(TyTuple(es)) if (listLen(es) == listLen(ps)) -> Some(es),
+            _ -> None,
+        };
+        let newPs = cellNew(Nil);
         let elemTys = cellNew(Nil);
         let binds = cellNew(Nil);
         let cur = cellNew(ps);
+        let curExp = cellNew(match expElemsOpt { Some(es) -> es, None -> Nil });
+        let hasExp = match expElemsOpt { Some(_) -> true, None -> false };
         while (match cellGet(cur) { Nil -> false, _ -> true }) {
             match cellGet(cur) {
                 Cons(p, r) -> {
-                    let (t, b) = inferPatternInner(ctx, p, seenVars, sp)?;
+                    let eOpt = if (hasExp) {
+                        match cellGet(curExp) {
+                            Cons(et, er) -> { cellSet(curExp, er); Some(et) },
+                            Nil -> None,
+                        }
+                    } else None;
+                    let (np, t, b) = inferPatternInner(ctx, p, eOpt, seenVars, sp)?;
+                    cellSet(newPs, listAppend(cellGet(newPs), [np]));
                     cellSet(elemTys, listAppend(cellGet(elemTys), [t]));
                     cellSet(binds, listAppend(cellGet(binds), b));
                     cellSet(cur, r)
@@ -118,52 +164,57 @@ def inferPatternInner(
                 Nil -> (),
             }
         };
-        Ok((TyTuple(cellGet(elemTys)), cellGet(binds)))
+        Ok((PatTuple(cellGet(newPs)), TyTuple(cellGet(elemTys)), cellGet(binds)))
     },
     PatCtor(cname, subPats) -> {
         match mapGet(ctx.ctorToAdt, cname) {
             None -> Err(typeErr(sp, "Unknown constructor '" + cname + "' in pattern")),
             Some(adtName) -> match mapGet(ctx.adtReg, adtName) {
                 None -> Err(typeErr(sp, "Unknown ADT '" + adtName + "'")),
-                Some(ainfo) -> {
-                    let vOpt = findVariantByName(ainfo.variants, cname);
-                    match vOpt {
-                        None -> Err(typeErr(sp, "Unknown variant '" + cname + "'")),
-                        Some(vinfo) -> {
-                            let ctorTy = instantiateScheme(ctx, vinfo.ctorScm, sp);
-                            match subPats {
-                                Nil ->
-                                    if (listLen(vinfo.fieldTypes) != 0) {
-                                        Err(typeErr(sp, "Constructor '" + cname + "' expects arguments"))
-                                    } else Ok((ctorTy, Nil)),
-                                _ -> match ctorTy {
-                                    TyArr(_, expectedTys, resTy) ->
-                                        if (listLen(expectedTys) != listLen(subPats)) {
-                                            Err(typeErr(sp, "Constructor '" + cname + "' arity mismatch"))
-                                        } else {
-                                            let binds = cellNew(Nil);
-                                            let cp = cellNew(subPats);
-                                            let ct = cellNew(expectedTys);
-                                            while (match (cellGet(cp), cellGet(ct)) { (Cons(_, _), Cons(_, _)) -> true, _ -> false }) {
-                                                match (cellGet(cp), cellGet(ct)) {
-                                                    (Cons(sp0, pr), Cons(et0, tr)) -> {
-                                                        let (pt, pb) = inferPatternInner(ctx, sp0, seenVars, sp)?;
-                                                        unifyTypes(ctx.subst, pt, et0, sp)?;
-                                                        cellSet(binds, listAppend(cellGet(binds), pb));
-                                                        cellSet(cp, pr);
-                                                        cellSet(ct, tr)
-                                                    },
-                                                    _ -> (),
-                                                }
-                                            };
-                                            Ok((resTy, cellGet(binds)))
-                                        },
-                                    _ -> Err(typeErr(sp, "Unit constructor '" + cname + "' takes no arguments")),
-                                },
-                            }
-                        },
-                    }
-                },
+                Some(ainfo) ->
+                    if (isOpaqueOutsideMod(ctx, adtName, ainfo.isOpaque)) {
+                        Err(typeErr(sp, "cannot pattern-match opaque type '" + prettySymbolName(adtName) + "' outside its defining module"))
+                    } else {
+                        let vOpt = findVariantByName(ainfo.variants, cname);
+                        match vOpt {
+                            None -> Err(typeErr(sp, "Unknown variant '" + cname + "'")),
+                            Some(vinfo) -> {
+                                let ctorTy = instantiateScheme(ctx, vinfo.ctorScm, sp);
+                                match subPats {
+                                    Nil ->
+                                        if (listLen(vinfo.fieldTypes) != 0) {
+                                            Err(typeErr(sp, "Constructor '" + cname + "' expects arguments"))
+                                        } else Ok((PatCtor(cname, Nil), ctorTy, Nil)),
+                                    _ -> match ctorTy {
+                                        TyArr(_, expectedTys, resTy) ->
+                                            if (listLen(expectedTys) != listLen(subPats)) {
+                                                Err(typeErr(sp, "Constructor '" + cname + "' arity mismatch"))
+                                            } else {
+                                                let newSubPats = cellNew(Nil);
+                                                let binds = cellNew(Nil);
+                                                let cp = cellNew(subPats);
+                                                let ct = cellNew(expectedTys);
+                                                while (match (cellGet(cp), cellGet(ct)) { (Cons(_, _), Cons(_, _)) -> true, _ -> false }) {
+                                                    match (cellGet(cp), cellGet(ct)) {
+                                                        (Cons(sp0, pr), Cons(et0, tr)) -> {
+                                                            let (np0, pt, pb) = inferPatternInner(ctx, sp0, Some(et0), seenVars, sp)?;
+                                                            unifyTypes(ctx.subst, pt, et0, sp)?;
+                                                            cellSet(newSubPats, listAppend(cellGet(newSubPats), [np0]));
+                                                            cellSet(binds, listAppend(cellGet(binds), pb));
+                                                            cellSet(cp, pr);
+                                                            cellSet(ct, tr)
+                                                        },
+                                                        _ -> (),
+                                                    }
+                                                };
+                                                Ok((PatCtor(cname, cellGet(newSubPats)), resTy, cellGet(binds)))
+                                            },
+                                        _ -> Err(typeErr(sp, "Unit constructor '" + cname + "' takes no arguments")),
+                                    },
+                                }
+                            },
+                        }
+                    },
             },
         }
     },
@@ -172,39 +223,45 @@ def inferPatternInner(
             None -> Err(typeErr(sp, "Unknown struct constructor '" + cname + "'")),
             Some(adtName) -> match mapGet(ctx.adtReg, adtName) {
                 None -> Err(typeErr(sp, "Unknown ADT '" + adtName + "'")),
-                Some(ainfo) -> match findVariantByName(ainfo.variants, cname) {
-                    None -> Err(typeErr(sp, "Unknown variant '" + cname + "'")),
-                    Some(vinfo) -> match vinfo.fieldNames {
-                        None -> Err(typeErr(sp, "Variant '" + cname + "' is not a struct variant")),
-                        Some(declNames) -> {
-                            let ctorTy = instantiateScheme(ctx, vinfo.ctorScm, sp);
-                            match ctorTy {
-                                TyArr(_, expectedTys, resTy) -> {
-                                    let binds = cellNew(Nil);
-                                    let cur = cellNew(namedPats);
-                                    while (match cellGet(cur) { Nil -> false, _ -> true }) {
-                                        match cellGet(cur) {
-                                            Cons((fnm, fpat, _, _), r) -> {
-                                                match listIndexStr(declNames, fnm, 0) {
-                                                    None -> returnPatErr(sp, "Variant '" + cname + "' has no field '" + fnm + "'")?,
-                                                    Some(idx) -> {
-                                                        let (pt, pb) = inferPatternInner(ctx, fpat, seenVars, sp)?;
-                                                        unifyTypes(ctx.subst, pt, listNthType(expectedTys, idx), sp)?;
-                                                        cellSet(binds, listAppend(cellGet(binds), pb))
-                                                    },
-                                                };
-                                                cellSet(cur, r)
-                                            },
-                                            Nil -> (),
-                                        }
-                                    };
-                                    Ok((resTy, cellGet(binds)))
-                                },
-                                _ -> Err(typeErr(sp, "Variant '" + cname + "' has no fields")),
-                            }
+                Some(ainfo) ->
+                    if (isOpaqueOutsideMod(ctx, adtName, ainfo.isOpaque)) {
+                        Err(typeErr(sp, "cannot pattern-match opaque type '" + prettySymbolName(adtName) + "' outside its defining module"))
+                    } else match findVariantByName(ainfo.variants, cname) {
+                        None -> Err(typeErr(sp, "Unknown variant '" + cname + "'")),
+                        Some(vinfo) -> match vinfo.fieldNames {
+                            None -> Err(typeErr(sp, "Variant '" + cname + "' is not a struct variant")),
+                            Some(declNames) -> {
+                                let ctorTy = instantiateScheme(ctx, vinfo.ctorScm, sp);
+                                match ctorTy {
+                                    TyArr(_, expectedTys, resTy) -> {
+                                        let newNamed = cellNew(Nil);
+                                        let binds = cellNew(Nil);
+                                        let cur = cellNew(namedPats);
+                                        while (match cellGet(cur) { Nil -> false, _ -> true }) {
+                                            match cellGet(cur) {
+                                                Cons((fnm, fpat, fsp, isPun), r) -> {
+                                                    match listIndexStr(declNames, fnm, 0) {
+                                                        None -> returnPatErr(sp, "Variant '" + cname + "' has no field '" + fnm + "'")?,
+                                                        Some(idx) -> {
+                                                            let expFty = listNthType(expectedTys, idx);
+                                                            let (nfpat, pt, pb) = inferPatternInner(ctx, fpat, Some(expFty), seenVars, sp)?;
+                                                            unifyTypes(ctx.subst, pt, expFty, sp)?;
+                                                            cellSet(newNamed, listAppend(cellGet(newNamed), [(fnm, nfpat, fsp, isPun)]));
+                                                            cellSet(binds, listAppend(cellGet(binds), pb))
+                                                        },
+                                                    };
+                                                    cellSet(cur, r)
+                                                },
+                                                Nil -> (),
+                                            }
+                                        };
+                                        Ok((PatStruct(cname, cellGet(newNamed)), resTy, cellGet(binds)))
+                                    },
+                                    _ -> Err(typeErr(sp, "Variant '" + cname + "' has no fields")),
+                                }
+                            },
                         },
                     },
-                },
             },
         }
     },
@@ -889,32 +946,79 @@ def classifyBinOp(op: BinOp): BinGroup = match op {
     OpBitXor -> BgBitRem("BitXor"),
 }
 
-def inferForm(ctx: InferCtx, env: TypeEnv, f: Form): Result Form String = {
+def inferForm(ctx: InferCtx, env: TypeEnv, f: Form): Result Form String =
+    inferFormExpected(ctx, env, f, None)
+
+def inferFormExpected(ctx: InferCtx, env: TypeEnv, f: Form, expectedOpt: Option Type): Result Form String = {
     let sp = f.pos;
     match f.node {
-        ExLit(lit) -> Ok(MkForm { pos: sp, ty: ScmMono(litType(lit)), annot: f.annot, node: ExLit(lit) }),
-        ExVar(name) -> match envLookup(env, name) {
-            Some(scm) -> {
-                match deprecatedSymbolHint(name) {
-                    Some((msg, hint)) -> warnDeprecatedOnce(ctx, sp, name, msg, hint),
-                    None -> (),
-                };
-                let instTy = instantiateScheme(ctx, scm, sp);
-                Ok(MkForm { pos: sp, ty: ScmMono(instTy), annot: f.annot, node: ExVar(name) })
+        ExLit(lit) -> match pendingIntRaw(f) {
+            Some(rawDisp) -> match resolveExpectedType(ctx, expectedOpt) {
+                Some(TyCon("Int64")) -> Ok(MkForm { pos: sp, ty: ScmMono(TyCon("Int64")), annot: f.annot, node: ExLit(lit) }),
+                _ -> Err(typeErrHint(
+                    sp,
+                    "integer literal '" + rawDisp + "' out of 32-bit Int range (-2147483648..2147483647)",
+                    "append '.0' for Float, append 'i64' for Int64, or parse via std.str.parseInt64"
+                )),
             },
-            None -> match pitfallNameHint(name) {
-                Some(h) -> Err(typeErrHint(sp, "undefined name `" + name + "`", h)),
-                None -> Err(typeErr(sp, "undefined name `" + name + "`")),
+            None -> match lit {
+                LitInt(n) -> match resolveExpectedType(ctx, expectedOpt) {
+                    Some(TyCon("Int64")) -> Ok(MkForm { pos: sp, ty: ScmMono(TyCon("Int64")), annot: f.annot, node: ExLit(LitInt64(intToI64(n))) }),
+                    _ -> Ok(MkForm { pos: sp, ty: ScmMono(TyCon("Int")), annot: f.annot, node: ExLit(LitInt(n)) }),
+                },
+                LitFloat(fv) -> match resolveExpectedType(ctx, expectedOpt) {
+                    Some(TyCon("Float32")) -> Ok(MkForm { pos: sp, ty: ScmMono(TyCon("Float32")), annot: f.annot, node: ExLit(LitFloat32(floatToF32(fv))) }),
+                    _ -> Ok(MkForm { pos: sp, ty: ScmMono(TyCon("Float")), annot: f.annot, node: ExLit(LitFloat(fv)) }),
+                },
+                _ -> Ok(MkForm { pos: sp, ty: ScmMono(litType(lit)), annot: f.annot, node: ExLit(lit) }),
             },
         },
+        ExVar(name) -> {
+            let opaqueBlocked = match mapGet(ctx.ctorToAdt, name) {
+                Some(adtName) -> match mapGet(ctx.adtReg, adtName) {
+                    Some(ainfo) -> if (isOpaqueOutsideMod(ctx, adtName, ainfo.isOpaque)) Some(adtName) else None,
+                    None -> None,
+                },
+                None -> None,
+            };
+            match opaqueBlocked {
+                Some(adtName) -> Err(typeErr(sp, "cannot access constructor of opaque type '" + prettySymbolName(adtName) + "' outside its defining module")),
+                None -> match envLookup(env, name) {
+                    Some(scm) -> {
+                        match deprecatedSymbolHint(name) {
+                            Some((msg, hint)) -> warnDeprecatedOnce(ctx, sp, name, msg, hint),
+                            None -> (),
+                        };
+                        let instTy = instantiateScheme(ctx, scm, sp);
+                        Ok(MkForm { pos: sp, ty: ScmMono(instTy), annot: f.annot, node: ExVar(name) })
+                    },
+                    None -> match pitfallNameHint(name) {
+                        Some(h) -> Err(typeErrHint(sp, "undefined name `" + name + "`", h)),
+                        None -> Err(typeErr(sp, "undefined name `" + name + "`")),
+                    },
+                },
+            }
+        },
         ExTuple(elems) -> {
+            let expElemsOpt = match resolveExpectedType(ctx, expectedOpt) {
+                Some(TyTuple(es)) if (listLen(es) == listLen(elems)) -> Some(es),
+                _ -> None,
+            };
             let newElems = cellNew(Nil);
             let elemTys = cellNew(Nil);
             let cur = cellNew(elems);
+            let curExp = cellNew(match expElemsOpt { Some(es) -> es, None -> Nil });
+            let hasExp = match expElemsOpt { Some(_) -> true, None -> false };
             while (match cellGet(cur) { Nil -> false, _ -> true }) {
                 match cellGet(cur) {
                     Cons(el, r) -> {
-                        let iel = inferForm(ctx, env, el)?;
+                        let eOpt = if (hasExp) {
+                            match cellGet(curExp) {
+                                Cons(et, er) -> { cellSet(curExp, er); Some(et) },
+                                Nil -> None,
+                            }
+                        } else None;
+                        let iel = inferFormExpected(ctx, env, el, eOpt)?;
                         cellSet(newElems, listAppend(cellGet(newElems), [iel]));
                         cellSet(elemTys, listAppend(cellGet(elemTys), [schemeBody(iel.ty)]));
                         cellSet(cur, r)
@@ -925,13 +1029,17 @@ def inferForm(ctx: InferCtx, env: TypeEnv, f: Form): Result Form String = {
             Ok(MkForm { pos: sp, ty: ScmMono(TyTuple(cellGet(elemTys))), annot: f.annot, node: ExTuple(cellGet(newElems)) })
         },
         ExList(elems) -> {
+            let expElemOpt = match resolveExpectedType(ctx, expectedOpt) {
+                Some(TyComp(TyCon("List"), et)) -> Some(et),
+                _ -> None,
+            };
             let elemTy = freshVar(ctx);
             let newElems = cellNew(Nil);
             let cur = cellNew(elems);
             while (match cellGet(cur) { Nil -> false, _ -> true }) {
                 match cellGet(cur) {
                     Cons(el, r) -> {
-                        let iel = inferForm(ctx, env, el)?;
+                        let iel = inferFormExpected(ctx, env, el, expElemOpt)?;
                         unifyTypes(ctx.subst, elemTy, schemeBody(iel.ty), iel.pos)?;
                         cellSet(newElems, listAppend(cellGet(newElems), [iel]));
                         cellSet(cur, r)
@@ -946,51 +1054,55 @@ def inferForm(ctx: InferCtx, env: TypeEnv, f: Form): Result Form String = {
             None -> Err(typeErr(sp, "Unknown struct constructor '" + cname + "'")),
             Some(adtName) -> match mapGet(ctx.adtReg, adtName) {
                 None -> Err(typeErr(sp, "Unknown ADT '" + adtName + "'")),
-                Some(ainfo) -> match findVariantByName(ainfo.variants, cname) {
-                    None -> Err(typeErr(sp, "Unknown variant '" + cname + "'")),
-                    Some(vinfo) -> match vinfo.fieldNames {
-                        None -> Err(typeErr(sp, "Variant '" + cname + "' is not a struct variant")),
-                        Some(declNames) -> {
-                            if (listLen(fieldInits) != listLen(declNames)) {
-                                Err(typeErrHint(
-                                    sp,
-                                    "struct `" + cname + "` expects " + intToStr(listLen(declNames)) + " field(s), found " + intToStr(listLen(fieldInits)),
-                                    "expected fields: " + strJoin(declNames, ", ")
-                                ))
-                            } else {
-                                let ctorTy = instantiateScheme(ctx, vinfo.ctorScm, sp);
-                                match ctorTy {
-                                    TyArr(_, expectedTys, resTy) -> {
-                                        let seen = cellNew(Nil);
-                                        let newFs = cellNew(Nil);
-                                        let cur = cellNew(fieldInits);
-                                        while (match cellGet(cur) { Nil -> false, _ -> true }) {
-                                            match cellGet(cur) {
-                                                Cons((fnm, fexpr), r) -> {
-                                                    if (listContainsStr(cellGet(seen), fnm)) {
-                                                        returnPatErr(sp, "Duplicate field '" + fnm + "' in '" + cname + "'")?
-                                                    } else cellSet(seen, Cons(fnm, cellGet(seen)));
-                                                    match listIndexStr(declNames, fnm, 0) {
-                                                        None -> returnPatErr(sp, "Variant '" + cname + "' has no field '" + fnm + "'")?,
-                                                        Some(idx) -> {
-                                                            let infVal = inferForm(ctx, env, fexpr)?;
-                                                            unifyTypes(ctx.subst, listNthType(expectedTys, idx), schemeBody(infVal.ty), infVal.pos)?;
-                                                            cellSet(newFs, listAppend(cellGet(newFs), [(fnm, infVal)]))
-                                                        },
-                                                    };
-                                                    cellSet(cur, r)
-                                                },
-                                                Nil -> (),
-                                            }
-                                        };
-                                        Ok(MkForm { pos: sp, ty: ScmMono(zonkType(ctx.subst, resTy)), annot: f.annot, node: ExStructInit(cname, cellGet(newFs)) })
-                                    },
-                                    _ -> Err(typeErr(sp, "Variant '" + cname + "' has no fields")),
+                Some(ainfo) ->
+                    if (isOpaqueOutsideMod(ctx, adtName, ainfo.isOpaque)) {
+                        Err(typeErr(sp, "cannot construct opaque type '" + prettySymbolName(adtName) + "' outside its defining module"))
+                    } else match findVariantByName(ainfo.variants, cname) {
+                        None -> Err(typeErr(sp, "Unknown variant '" + cname + "'")),
+                        Some(vinfo) -> match vinfo.fieldNames {
+                            None -> Err(typeErr(sp, "Variant '" + cname + "' is not a struct variant")),
+                            Some(declNames) -> {
+                                if (listLen(fieldInits) != listLen(declNames)) {
+                                    Err(typeErrHint(
+                                        sp,
+                                        "struct `" + cname + "` expects " + intToStr(listLen(declNames)) + " field(s), found " + intToStr(listLen(fieldInits)),
+                                        "expected fields: " + strJoin(declNames, ", ")
+                                    ))
+                                } else {
+                                    let ctorTy = instantiateScheme(ctx, vinfo.ctorScm, sp);
+                                    match ctorTy {
+                                        TyArr(_, expectedTys, resTy) -> {
+                                            let seen = cellNew(Nil);
+                                            let newFs = cellNew(Nil);
+                                            let cur = cellNew(fieldInits);
+                                            while (match cellGet(cur) { Nil -> false, _ -> true }) {
+                                                match cellGet(cur) {
+                                                    Cons((fnm, fexpr), r) -> {
+                                                        if (listContainsStr(cellGet(seen), fnm)) {
+                                                            returnPatErr(sp, "Duplicate field '" + fnm + "' in '" + cname + "'")?
+                                                        } else cellSet(seen, Cons(fnm, cellGet(seen)));
+                                                        match listIndexStr(declNames, fnm, 0) {
+                                                            None -> returnPatErr(sp, "Variant '" + cname + "' has no field '" + fnm + "'")?,
+                                                            Some(idx) -> {
+                                                                let expFty = listNthType(expectedTys, idx);
+                                                                let infVal = inferFormExpected(ctx, env, fexpr, Some(expFty))?;
+                                                                unifyTypes(ctx.subst, expFty, schemeBody(infVal.ty), infVal.pos)?;
+                                                                cellSet(newFs, listAppend(cellGet(newFs), [(fnm, infVal)]))
+                                                            },
+                                                        };
+                                                        cellSet(cur, r)
+                                                    },
+                                                    Nil -> (),
+                                                }
+                                            };
+                                            Ok(MkForm { pos: sp, ty: ScmMono(zonkType(ctx.subst, resTy)), annot: f.annot, node: ExStructInit(cname, cellGet(newFs)) })
+                                        },
+                                        _ -> Err(typeErr(sp, "Variant '" + cname + "' has no fields")),
+                                    }
                                 }
-                            }
+                            },
                         },
                     },
-                },
             },
         },
         ExAbs(params, retAnnOpt, body) -> {
@@ -1016,10 +1128,20 @@ def inferForm(ctx: InferCtx, env: TypeEnv, f: Form): Result Form String = {
                 }
             };
             let innerEnv = envExtendMany(env, cellGet(binds));
-            let infBody = inferForm(ctx, innerEnv, body)?;
-            let newRetAnn = match retAnnOpt {
-                Some(rt) -> {
-                    let ert = expandType(ctx, rt, sp)?;
+            let expandedRetOpt = match retAnnOpt {
+                Some(rt) -> Some(expandType(ctx, rt, sp)?),
+                None -> None,
+            };
+            let bodyExpOpt = match expandedRetOpt {
+                Some(ert) -> Some(ert),
+                None -> match resolveExpectedType(ctx, expectedOpt) {
+                    Some(TyArr(_, _, expRet)) -> Some(expRet),
+                    _ -> None,
+                },
+            };
+            let infBody = inferFormExpected(ctx, innerEnv, body, bodyExpOpt)?;
+            let newRetAnn = match expandedRetOpt {
+                Some(ert) -> {
                     unifyTypes(ctx.subst, ert, schemeBody(infBody.ty), infBody.pos)?;
                     Some(ert)
                 },
@@ -1039,13 +1161,25 @@ def inferForm(ctx: InferCtx, env: TypeEnv, f: Form): Result Form String = {
         },
         ExApply(callee, args) -> {
             let ic = inferForm(ctx, env, callee)?;
+            let expArgTysOpt = match zonkType(ctx.subst, schemeBody(ic.ty)) {
+                TyArr(_, fnParamTys, _) if (listLen(fnParamTys) == listLen(args)) -> Some(fnParamTys),
+                _ -> None,
+            };
             let iargs = cellNew(Nil);
             let argTys = cellNew(Nil);
             let cur = cellNew(args);
+            let curExp = cellNew(match expArgTysOpt { Some(ps) -> ps, None -> Nil });
+            let hasExp = match expArgTysOpt { Some(_) -> true, None -> false };
             while (match cellGet(cur) { Nil -> false, _ -> true }) {
                 match cellGet(cur) {
                     Cons(a, r) -> {
-                        let ia = inferForm(ctx, env, a)?;
+                        let eOpt = if (hasExp) {
+                            match cellGet(curExp) {
+                                Cons(pt, pr) -> { cellSet(curExp, pr); Some(pt) },
+                                Nil -> None,
+                            }
+                        } else None;
+                        let ia = inferFormExpected(ctx, env, a, eOpt)?;
                         cellSet(iargs, listAppend(cellGet(iargs), [ia]));
                         cellSet(argTys, listAppend(cellGet(argTys), [schemeBody(ia.ty)]));
                         cellSet(cur, r)
@@ -1191,11 +1325,33 @@ def inferForm(ctx: InferCtx, env: TypeEnv, f: Form): Result Form String = {
             }
         },
         ExBin(op, left, right) -> {
-            let il = inferForm(ctx, env, left)?;
-            let ir = inferForm(ctx, env, right)?;
+            let opKind = classifyBinOp(op);
+            let leftExpOpt = match opKind {
+                BgArith(_) -> match resolveExpectedType(ctx, expectedOpt) {
+                    Some(t) if (isInt64OrFloat32(t)) -> Some(t),
+                    _ -> None,
+                },
+                BgBitRem(_) -> match resolveExpectedType(ctx, expectedOpt) {
+                    Some(TyCon("Int64")) -> Some(TyCon("Int64")),
+                    _ -> None,
+                },
+                BgShift(_) -> match resolveExpectedType(ctx, expectedOpt) {
+                    Some(TyCon("Int64")) -> Some(TyCon("Int64")),
+                    _ -> None,
+                },
+                _ -> None,
+            };
+            let il = inferFormExpected(ctx, env, left, leftExpOpt)?;
+            let tlZ = zonkType(ctx.subst, schemeBody(il.ty));
+            let rightExpOpt = match opKind {
+                BgShift(_) -> Some(TyCon("Int")),
+                BgBoolLogic -> Some(TyCon("Bool")),
+                _ -> if (isInt64OrFloat32(tlZ)) Some(tlZ) else leftExpOpt,
+            };
+            let ir = inferFormExpected(ctx, env, right, rightExpOpt)?;
             let tl = schemeBody(il.ty);
             let tr = schemeBody(ir.ty);
-            let resTy = match classifyBinOp(op) {
+            let resTy = match opKind {
                 BgBoolLogic -> {
                     unifyTypes(ctx.subst, TyCon("Bool"), tl, il.pos)?;
                     unifyTypes(ctx.subst, TyCon("Bool"), tr, ir.pos)?;
@@ -1236,7 +1392,18 @@ def inferForm(ctx: InferCtx, env: TypeEnv, f: Form): Result Form String = {
             Ok(MkForm { pos: sp, ty: ScmMono(resTy), annot: f.annot, node: ExBin(op, il, ir) })
         },
         ExUn(op, operand) -> {
-            let io = inferForm(ctx, env, operand)?;
+            let opExpOpt = match op {
+                UnNeg -> match resolveExpectedType(ctx, expectedOpt) {
+                    Some(t) if (isInt64OrFloat32(t)) -> Some(t),
+                    _ -> None,
+                },
+                UnBitNot -> match resolveExpectedType(ctx, expectedOpt) {
+                    Some(TyCon("Int64")) -> Some(TyCon("Int64")),
+                    _ -> None,
+                },
+                UnNot -> Some(TyCon("Bool")),
+            };
+            let io = inferFormExpected(ctx, env, operand, opExpOpt)?;
             let to = schemeBody(io.ty);
             let resTy = match op {
                 UnNot -> {
@@ -1266,7 +1433,9 @@ def inferForm(ctx: InferCtx, env: TypeEnv, f: Form): Result Form String = {
                 Some((adtName, typeArgs)) -> match mapGet(ctx.adtReg, adtName) {
                     None -> Err(typeErr(sp, "Unknown struct type '" + adtName + "'")),
                     Some(ainfo) ->
-                        if (listLen(ainfo.variants) != 1) {
+                        if (isOpaqueOutsideMod(ctx, adtName, ainfo.isOpaque)) {
+                            Err(typeErr(sp, "cannot access field '." + fieldName + "' of opaque type '" + prettySymbolName(adtName) + "' outside its defining module"))
+                        } else if (listLen(ainfo.variants) != 1) {
                             Err(typeErr(sp, "Dot field access '." + fieldName + "' requires a single-variant struct, got '" + adtName + "'"))
                         } else match ainfo.variants {
                             Cons(vinfo, _) -> match vinfo.fieldNames {
@@ -1292,7 +1461,7 @@ def inferForm(ctx: InferCtx, env: TypeEnv, f: Form): Result Form String = {
                             let anm = vecGetOr(ctx.adtNames, cellGet(k), "");
                             match mapGet(ctx.adtReg, anm) {
                                 Some(ai) ->
-                                    if (listLen(ai.variants) == 1) {
+                                    if (listLen(ai.variants) == 1 && !isOpaqueOutsideMod(ctx, ai.adtName, ai.isOpaque)) {
                                         match ai.variants {
                                             Cons(vi, _) -> match vi.fieldNames {
                                                 Some(fns) -> match listIndexStr(fns, fieldName, 0) {
@@ -1346,12 +1515,16 @@ def inferForm(ctx: InferCtx, env: TypeEnv, f: Form): Result Form String = {
                 ScmSlot -> freshVar(ctx),
                 s -> instantiateScheme(ctx, s, sp),
             };
+            let valExpOpt = match expandedVarScm {
+                ScmSlot -> None,
+                _ -> Some(placeholderTy),
+            };
             match val.node {
                 ExAbs(_, _, _) -> {
                     let savedWanted = cellGet(ctx.wanted);
                     cellSet(ctx.wanted, Nil);
                     let recEnv = envExtend(env, vd.vname, ScmMono(placeholderTy));
-                    let infVal0 = inferForm(ctx, recEnv, val)?;
+                    let infVal0 = inferFormExpected(ctx, recEnv, val, valExpOpt)?;
                     unifyTypes(ctx.subst, placeholderTy, schemeBody(infVal0.ty), infVal0.pos)?;
                     let infVal = zonkForm(ctx.subst, infVal0);
                     let envFtvs = collectEnvFtv(ctx, env);
@@ -1360,7 +1533,7 @@ def inferForm(ctx: InferCtx, env: TypeEnv, f: Form): Result Form String = {
                     cellSet(ctx.wanted, listAppend(savedWanted, remWanted));
                     let infValTyped = MkForm { pos: infVal.pos, ty: genScm, annot: infVal.annot, node: infVal.node };
                     let bodyEnv = envExtend(env, vd.vname, genScm);
-                    let infBody = inferForm(ctx, bodyEnv, body)?;
+                    let infBody = inferFormExpected(ctx, bodyEnv, body, expectedOpt)?;
                     Ok(MkForm {
                         pos: sp,
                         ty: infBody.ty,
@@ -1369,13 +1542,13 @@ def inferForm(ctx: InferCtx, env: TypeEnv, f: Form): Result Form String = {
                     })
                 },
                 _ -> {
-                    let infVal0 = inferForm(ctx, env, val)?;
+                    let infVal0 = inferFormExpected(ctx, env, val, valExpOpt)?;
                     unifyTypes(ctx.subst, placeholderTy, schemeBody(infVal0.ty), infVal0.pos)?;
                     let monoTy = zonkType(ctx.subst, placeholderTy);
                     let monoScm = ScmMono(monoTy);
                     let infVal = zonkForm(ctx.subst, infVal0);
                     let bodyEnv = envExtend(env, vd.vname, monoScm);
-                    let infBody = inferForm(ctx, bodyEnv, body)?;
+                    let infBody = inferFormExpected(ctx, bodyEnv, body, expectedOpt)?;
                     if (vd.vname != "_" && !strStartsWith(vd.vname, "_") && isResultTy(monoTy)) {
                         let singleton: Map String Bool = mapNew();
                         mapInsert(singleton, vd.vname, true);
@@ -1399,8 +1572,15 @@ def inferForm(ctx: InferCtx, env: TypeEnv, f: Form): Result Form String = {
         },
         ExIf(cond, thenE, elseE) -> {
             let ic = inferForm(ctx, env, cond)?;
-            let it = inferForm(ctx, env, thenE)?;
-            let ie = inferForm(ctx, env, elseE)?;
+            let it = inferFormExpected(ctx, env, thenE, expectedOpt)?;
+            let elseExpOpt = match expectedOpt {
+                Some(_) -> expectedOpt,
+                None -> {
+                    let tz = zonkType(ctx.subst, schemeBody(it.ty));
+                    if (isInt64OrFloat32(tz)) Some(tz) else None
+                },
+            };
+            let ie = inferFormExpected(ctx, env, elseE, elseExpOpt)?;
             unifyTypes(ctx.subst, TyCon("Bool"), schemeBody(ic.ty), ic.pos)?;
             unifyTypes(ctx.subst, schemeBody(it.ty), schemeBody(ie.ty), ie.pos)?;
             Ok(MkForm { pos: sp, ty: ScmMono(zonkType(ctx.subst, schemeBody(it.ty))), annot: f.annot, node: ExIf(ic, it, ie) })
@@ -1439,7 +1619,7 @@ def inferForm(ctx: InferCtx, env: TypeEnv, f: Form): Result Form String = {
                     Nil -> (),
                 }
             };
-            let infBody = inferForm(ctx, env, body)?;
+            let infBody = inferFormExpected(ctx, env, body, expectedOpt)?;
             let retTy = zonkType(ctx.subst, schemeBody(infBody.ty));
             let infEnsRev: Cell (List EnsuresClause) = cellNew(Nil);
             let ce = cellNew(fc.fcEnsures);
@@ -1505,7 +1685,9 @@ def inferForm(ctx: InferCtx, env: TypeEnv, f: Form): Result Form String = {
                 match cellGet(cur) {
                     Cons(it, r) -> {
                         let i = cellGet(idx);
-                        let infIt = inferForm(ctx, env, it)?;
+                        let infIt =
+                            if (i + 1 < total) inferForm(ctx, env, it)?
+                            else inferFormExpected(ctx, env, it, expectedOpt)?;
                         if (i + 1 < total) {
                             let stmtTy = zonkType(ctx.subst, schemeBody(infIt.ty));
                             if (isResultTy(stmtTy)) {
@@ -1540,7 +1722,7 @@ def inferForm(ctx: InferCtx, env: TypeEnv, f: Form): Result Form String = {
                 match cellGet(cur) {
                     Cons(arm, r) -> {
                         let seenVars = cellNew(Nil);
-                        let (patTy, patBinds) = inferPatternInner(ctx, arm.pat, seenVars, sp)?;
+                        let (newPat, patTy, patBinds) = inferPatternInner(ctx, arm.pat, Some(zonkType(ctx.subst, scrutTy)), seenVars, sp)?;
                         unifyTypes(ctx.subst, scrutTy, patTy, sp)?;
                         let armEnv = envExtendMany(env, patBinds);
                         let ng = match arm.guard {
@@ -1551,9 +1733,9 @@ def inferForm(ctx: InferCtx, env: TypeEnv, f: Form): Result Form String = {
                             },
                             None -> None,
                         };
-                        let ib = inferForm(ctx, armEnv, arm.body)?;
+                        let ib = inferFormExpected(ctx, armEnv, arm.body, expectedOpt)?;
                         unifyTypes(ctx.subst, resTy, schemeBody(ib.ty), ib.pos)?;
-                        cellSet(newArms, listAppend(cellGet(newArms), [MkMatchArm { pat: arm.pat, guard: ng, body: ib }]));
+                        cellSet(newArms, listAppend(cellGet(newArms), [MkMatchArm { pat: newPat, guard: ng, body: ib }]));
                         cellSet(cur, r)
                     },
                     Nil -> (),
@@ -3454,6 +3636,7 @@ def inferPass2Adts(ctx: InferCtx, baseMap: Map String Scheme, rawDefs: List Def)
                             typeParams: tparams,
                             variants: cellGet(vinfos),
                             isCStruct: isCS,
+                            isOpaque: hasAttrOpaque(d.attrs),
                         })
                     },
                     _ -> (),
@@ -3995,6 +4178,7 @@ def eraseInferOutput(ctx: InferCtx, rawOutDefs: List Def): InferOutput = {
                     typeParams: filterNonModeStrings(ai.typeParams),
                     variants: evs,
                     isCStruct: ai.isCStruct,
+                    isOpaque: ai.isOpaque,
                 })
             },
             None -> (),
@@ -4209,10 +4393,15 @@ pub def inferProgram(rawDefs: List Def): Result InferOutput String = {
                             },
                             None -> (Nil, Nil, None),
                         };
+                        let dMod = match mapGet(ctx.defModOwner, d.ident) {
+                            Some(m) -> m,
+                            None -> modulePrefixOf(d.ident),
+                        };
+                        cellSet(ctx.curMod, dMod);
                         cellSet(ctx.wanted, Nil);
                         let unannotatedForm = MkForm { pos: f.pos, ty: f.ty, annot: None, node: f.node };
                         let env0 = MkTypeEnv { locals: Nil, base: baseMap };
-                        let inf0 = inferForm(ctx, env0, unannotatedForm)?;
+                        let inf0 = inferFormExpected(ctx, env0, unannotatedForm, annotBodyOpt)?;
 
                         if (mapContains(ctx.taintedTopSet, d.ident)) {
                             match zonkType(ctx.subst, schemeBody(inf0.ty)) {
