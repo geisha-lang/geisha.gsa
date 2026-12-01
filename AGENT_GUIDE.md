@@ -81,7 +81,7 @@ def sumTo(n: Int): Int = {
     @acc
 }
 ```
-- `Cell` expression sugar: `cell e` (`cellNew(e)`), `@c` (`cellGet(c)`), and `c <- e` (`cellSet(c, e)`) preserve exact `Cell a` types, `Send` checks, escape-analysis stack allocation, and `old(@c)` contracts.
+- `Cell` expression sugar: `cell e` (`cellNew(e)`; write `cell (e)` with a space so `cell(e)` stays a regular function call), `@c` (`cellGet(c)`), and `c <- e` (`cellSet(c, e)`) preserve exact `Cell a` types, `Send` checks, escape-analysis stack allocation, and `old(@c)` contracts.
 - Destructuring `let`: `let (a, b) = pair;` and `let Point { x, y } = p;`.
 - Lambdas: `(x, y) -> x + y`, `(x: Int) -> x + 1`, or unparenthesized single-arg `x -> x + 1`.
 - `?` operator: unwraps `Ok(v)` or early-returns `Err(e)` inside a function returning `Result _ E` (preserving strict left-to-right argument evaluation order).
@@ -125,7 +125,7 @@ pub instance Show Int {
     def show(x: Int): String = intToStr(x)
 }
 
-// Constrained polymorphic function & superclass concept (unified prefix `=>`)
+// Constrained polymorphic function & superclass concept (unified prefix `=>`; annotate param & return types)
 pub concept (Eq a) => Ord a { compare: (a, a) -> Int }
 pub def (Eq a) => same(x: a, y: a): Bool = x == y
 pub def (Eq k, Hash k) => lookupOr(m: Map k v, key: k, fallback: v): v = ...

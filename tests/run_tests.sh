@@ -10509,4 +10509,84 @@ if "$GEISHA_BIN" check "$TMP_DIR/t_cell_sugar_send_reject.gsa" >/dev/null 2>&1; 
 fi
 PASS=$((PASS + 1))
 
+# Astra review regressions for #82 and #83
+cat > "$TMP_DIR/t_astra_missing_ret.gsa" << 'EOF'
+pub def (Eq a) => truth(x: a) = true
+def main(): Void = ()
+EOF
+if "$GEISHA_BIN" check "$TMP_DIR/t_astra_missing_ret.gsa" >/dev/null 2>&1; then
+    echo "FAIL [astra_p0_missing_ret]: expected prefix-constrained def without return type to fail" >&2
+    exit 1
+fi
+PASS=$((PASS + 1))
+
+cat > "$TMP_DIR/t_astra_fwd_conflict.gsa" << 'EOF'
+concept Flag a { flag: a -> Bool }
+keep: forall a. a -> a
+def (Flag a) => keep(x: a): a = x
+def main(): Void = ()
+EOF
+if "$GEISHA_BIN" check "$TMP_DIR/t_astra_fwd_conflict.gsa" >/dev/null 2>&1; then
+    echo "FAIL [astra_p0_fwd_conflict]: expected conflicting forward decl + inline prefix constraint to fail" >&2
+    exit 1
+fi
+PASS=$((PASS + 1))
+
+cat > "$TMP_DIR/t_astra_val_no_annot.gsa" << 'EOF'
+pub def (NoSuch a) => nine = 9
+def main(): Void = ()
+EOF
+if "$GEISHA_BIN" check "$TMP_DIR/t_astra_val_no_annot.gsa" >/dev/null 2>&1; then
+    echo "FAIL [astra_p0_val_no_annot]: expected unannotated constrained val binding to fail" >&2
+    exit 1
+fi
+PASS=$((PASS + 1))
+
+cat > "$TMP_DIR/t_astra_cell_fn_and_at.gsa" << 'EOF'
+use std.str.intToStr
+use sys.io.readLine
+
+def cell(n: Int): Int = {
+    printLn("called:" + intToStr(n));
+    n + 1
+}
+
+def (@)(a: Int, b: Int): Int = a * 10 + b
+
+def main(): Void = {
+    let r = cell(3);
+    let c = cell (4 + 1);
+    let f = exists -> exists + 1;
+    let lineLen = match readLine() { Some(s) -> strLen(s), None -> -1 };
+    printLn(intToStr(r) + "|" + intToStr(@c) + "|" + intToStr(1 @ 2) + "|" + intToStr(f(9)) + "|" + intToStr(lineLen))
+}
+EOF
+"$GEISHA_BIN" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/t_astra_cell_fn_and_at$EXE_EXT" "$TMP_DIR/t_astra_cell_fn_and_at.gsa"
+assert_eq "astra_cell_call_crlf_exists_at" "$(printf 'called:3\n4|5|12|10|1')" "$(printf 'A\r\n' | "$TMP_DIR/t_astra_cell_fn_and_at$EXE_EXT")"
+
+FMT_AT="$("$GEISHA_BIN" fmt --stdout "$TMP_DIR/t_astra_cell_fn_and_at.gsa")"
+if ! printf '%s' "$FMT_AT" | grep -q '1 @ 2'; then
+    echo "FAIL [astra_fmt_infix_at]: expected infix '1 @ 2' to keep spaces in geisha fmt, got: $FMT_AT" >&2
+    exit 1
+fi
+PASS=$((PASS + 1))
+
+cat > "$TMP_DIR/t_astra_doc_comp.gsa" << 'EOF'
+pub concept Tag a { tag: a -> Int }
+pub def (Tag (List a)) => taggedLen(xs: List a): Int = tag(xs)
+EOF
+DOC_COMP="$("$GEISHA_BIN" doc "$TMP_DIR/t_astra_doc_comp.gsa")"
+if ! printf '%s' "$DOC_COMP" | grep -q 'Tag (List a)'; then
+    echo "FAIL [astra_doc_comp_constraint]: expected 'Tag (List a)' in geisha doc, got: $DOC_COMP" >&2
+    exit 1
+fi
+PASS=$((PASS + 1))
+
+CLI_L_JSON="$("$GEISHA_BIN" check -L "$TMP_DIR" --json "$TMP_DIR/t_astra_doc_comp.gsa" 2>"$TMP_DIR/t_astra_cli_l.err")"
+if ! printf '%s' "$CLI_L_JSON" | grep -q '"warnings":\[.*-L.*deprecated'; then
+    echo "FAIL [astra_cli_l_json_warn]: expected -L deprecation warning in check --json output, got: $CLI_L_JSON" >&2
+    exit 1
+fi
+PASS=$((PASS + 1))
+
 echo "All $PASS end-to-end test suites passed!"
