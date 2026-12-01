@@ -10033,6 +10033,31 @@ fi
 echo "PASS [ptrnull_ptrisnull_removed]: ptrNull, ptrIsNull, and __ptrIsNull rejected at compile time"
 PASS=$((PASS + 1))
 
+# Phase 3: internal __ptrFromIntRaw is restricted to sys.ffi.ptrFromInt
+cat > "$TMP_DIR/ptrfromintraw_call_err.gsa" << 'EOF'
+def main(): Void = {
+    let _ = __ptrFromIntRaw(intToI64(0));
+    ()
+}
+EOF
+if "$GEISHA_BIN" check "$TMP_DIR/ptrfromintraw_call_err.gsa" >/dev/null 2>"$TMP_DIR/ptrfromintraw_call_err.err"; then
+    echo "FAIL [ptrfromintraw_restricted]: expected __ptrFromIntRaw(0) to be rejected in user code" >&2
+    exit 1
+fi
+cat > "$TMP_DIR/ptrfromintraw_ref_err.gsa" << 'EOF'
+def main(): Void = {
+    let f = __ptrFromIntRaw;
+    let _ = f(intToI64(0));
+    ()
+}
+EOF
+if "$GEISHA_BIN" check "$TMP_DIR/ptrfromintraw_ref_err.gsa" >/dev/null 2>"$TMP_DIR/ptrfromintraw_ref_err.err"; then
+    echo "FAIL [ptrfromintraw_restricted]: expected first-class __ptrFromIntRaw reference to be rejected in user code" >&2
+    exit 1
+fi
+echo "PASS [ptrfromintraw_restricted]: __ptrFromIntRaw rejected in user code"
+PASS=$((PASS + 1))
+
 # Phase 3: foreignPtrBorrowed creates an unowned ForeignPtr without a finalizer (native + wasm32)
 cat > "$TMP_DIR/foreign_ptr_borrowed.gsa" << 'EOF'
 use std.str.intToStr
@@ -10697,7 +10722,7 @@ use std.option.{Option, Some, None}
 use std.str.{intToStr, i64ToStr}
 use sys.gc
 use sys.objc.{methodEncoding, checkEncoding}
-use sys.ffi.{nullPtr, isNull, ptrSize, allocBytes, sliceToString, foreignAlloc, withForeign, withStr, withStack, withRegion, allocInArena, fnPtrRaw}
+use sys.ffi.{ptrFromInt, toInt, ptrSize, allocBytes, sliceToString, foreignAlloc, foreignBorrowed, withForeign, withStr, withStack, withRegion, allocInArena, fnPtrRaw}
 
 extern data DemoPoint {
     x: Float,
@@ -10733,13 +10758,15 @@ def main(): Void = {
     let enc3 = checkEncoding(demoObjcImp, "q@:{DemoPoint=dd}B");
     let enc4 = sys.objc.checkEncoding(fp, "q@:{DemoPoint=dd}B");
 
-    let n = nullPtr();
-    let nullOk = isNull(n) && !isNull(rawFp) && ptrSize() >= 4;
+    let n = ptrFromInt(intToI64(0));
+    let nullOk = (match n { None -> true, Some(_) -> false }) && toInt(rawFp) != intToI64(0) && ptrSize() >= 4;
     let buf = allocBytes(3);
     ptrSetByte(buf, 0, 97);
     ptrSetByte(buf, 1, 98);
     ptrSetByte(buf, 2, 99);
     let sbuf = sliceToString(buf, 3);
+    let fbor = foreignBorrowed(buf);
+    let borByte = withForeign(fbor, sp -> scopedPtrByteAt(sp, 0));
     let fmem = foreignAlloc(intToI64(16));
     let fb = withForeign(fmem, sp -> {
         scopedPtrSetByte(sp, 0, 42);
@@ -10760,7 +10787,7 @@ def main(): Void = {
         (if (valid1 && !valid2 && raw1 != intToI64(0) && live >= intToI64(0) && ext >= intToI64(0)) "gc_ok" else "gc_bad")
         + "|" + d1 + "|" + td1 + "|" + td2
         + "|" + enc1 + "|" + (if (enc1 == enc2 && enc2 == enc3 && enc3 == enc4) "objc_ok" else "objc_bad")
-        + "|" + (if (nullOk) "ffi_ok" else "ffi_bad") + "|" + sbuf
+        + "|" + (if (nullOk && borByte == 97) "ffi_ok" else "ffi_bad") + "|" + sbuf
         + "|" + intToStr(fb) + "," + intToStr(sb) + "," + intToStr(st) + "," + intToStr(ar)
     )
 }

@@ -192,7 +192,7 @@ Run `geisha doc <module>` to get exact public signatures before using any module
 - `sys.proc` — structured subprocesses, pipes, timeouts, signals, and decoded-exit-code shell execution (`Command`, `command`, `spawn`, `run`, `runTimeout`, `childSignal`, `Pipe`, `exit`, `shell`)
 - `sys.time` — monotonic/wall clock and sleep (`nowMs`, `monotonicMs`, `monotonicNanos`, `sleepMs`)
 - `sys.net` — TCP/UDP networking sockets
-- `sys.ffi` — dynamic library loading, raw/foreign/scoped pointer interop & arenas (`dlOpen`, `dlOpenSelf`, `dlSym`, `dlSymDefault`, `dlClose`, `ptrFromInt`, `ptrToStrOpt`, `gcTryDeref`, `nullPtr`, `isNull`, `offset`, `offset64`, `toInt`, `ptrSize`, `allocBytes`, `allocBytes64`, `toString`, `sliceToString`, `foreignAlloc`, `foreignNew`, `fnPtrRaw`, `withForeign`, `withStr`, `withStack`, `withRegion`, `allocInArena`)
+- `sys.ffi` — dynamic library loading, raw/foreign/scoped pointer interop & arenas (`dlOpen`, `dlOpenSelf`, `dlSym`, `dlSymDefault`, `dlClose`, `ptrFromInt`, `ptrToStrOpt`, `gcTryDeref`, `offset`, `offset64`, `toInt`, `ptrSize`, `allocBytes`, `allocBytes64`, `toString`, `sliceToString`, `foreignAlloc`, `foreignNew`, `foreignBorrowed`, `fnPtrRaw`, `withForeign`, `withStr`, `withStack`, `withRegion`, `allocInArena`)
 - `sys.gc` — typed GC-rooted handles (`GCHandle a`) and heap telemetry/tuning (`pin`, `deref`, `tryDeref`, `unpin`, `isValid`, `raw`, `trim`, `setThresholds`, `heapLiveBytes`, `externalLiveBytes`)
 - `sys.objc` — compile-time Objective-C method type encoding intrinsics (`methodEncoding`, `checkEncoding`)
 
