@@ -10250,6 +10250,12 @@ ERASE_DEV="$("$TMP_DIR/null_erase_dev$EXE_EXT")"
 ERASE_OPT="$("$TMP_DIR/null_erase_opt$EXE_EXT")"
 assert_eq "null_erase_parity_dev" "0|0" "$ERASE_DEV"
 assert_eq "null_erase_parity_opt" "$ERASE_DEV" "$ERASE_OPT"
+if command -v node >/dev/null 2>&1; then
+    "$GEISHA_BIN" --target js --contracts=erase -o "$TMP_DIR/null_erase_js.mjs" "$TMP_DIR/null_erase_parity.gsa"
+    assert_eq "null_erase_parity_js" "0|0" "$(node "$TMP_DIR/null_erase_js.mjs")"
+    "$GEISHA_BIN" --target wasm-gc --contracts=erase -o "$TMP_DIR/null_erase_wgc.wasm" "$TMP_DIR/null_erase_parity.gsa"
+    assert_eq "null_erase_parity_wasmgc" "0|0" "$(node "$TMP_DIR/null_erase_wgc.mjs")"
+fi
 
 # Astra PR #80 regression 3: extern data struct with Option Ptr & non-generic Ref C ABI round-trip (size, align, offset)
 cat > "$TMP_DIR/opt_ptr_cstruct_shim.c" << 'EOF'
