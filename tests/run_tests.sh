@@ -10033,7 +10033,7 @@ fi
 echo "PASS [ptrnull_ptrisnull_removed]: ptrNull, ptrIsNull, and __ptrIsNull rejected at compile time"
 PASS=$((PASS + 1))
 
-# Phase 3: foreignPtrBorrowed creates an unowned ForeignPtr without a finalizer
+# Phase 3: foreignPtrBorrowed creates an unowned ForeignPtr without a finalizer (native + wasm32)
 cat > "$TMP_DIR/foreign_ptr_borrowed.gsa" << 'EOF'
 use std.str.intToStr
 def main(): Void = {
@@ -10046,6 +10046,70 @@ def main(): Void = {
 EOF
 "$GEISHA_BIN" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/foreign_ptr_borrowed$EXE_EXT" "$TMP_DIR/foreign_ptr_borrowed.gsa"
 assert_eq "foreign_ptr_borrowed" "99" "$("$TMP_DIR/foreign_ptr_borrowed$EXE_EXT")"
+
+if command -v node >/dev/null 2>&1 && [ -f "./build/wasm_rt.o" ]; then
+    cat > "$TMP_DIR/foreign_ptr_borrowed_wasm32.gsa" << 'EOF'
+use std.option.{Option, Some, None}
+use std.str.floatToStr
+extern "gs_fmt_f64" def raw_fmt_f64(f: Float, buf: Option Ptr, cap: Int): Int
+
+pub def checkBorrowedAndFmt(): Int = {
+    let raw = ptrAllocBytes(32);
+    ptrSetByte(raw, 0, 99);
+    let fp = foreignPtrBorrowed(raw);
+    let b = withForeignPtr(fp, sp -> scopedPtrByteAt(sp, 0));
+    let n0 = raw_fmt_f64(12.25, None, 0);
+    let n1 = raw_fmt_f64(12.25, Some(raw), 32);
+    let s = floatToStr(1.5);
+    if (b == 99 && n0 == 0 && n1 == 5 && ptrByteAt(raw, 0) == 49 && strLen(s) == 3) 1 else 0
+}
+EOF
+    "$GEISHA_BIN" --target wasm32 --opt 0 --runtime ./build/wasm_rt.o -o "$TMP_DIR/foreign_ptr_borrowed_wasm32.wasm" "$TMP_DIR/foreign_ptr_borrowed_wasm32.gsa"
+    W32_BORROW_OUT="$(node -e '
+        const fs = require("fs");
+        const mod = new WebAssembly.Module(fs.readFileSync(process.argv[1]));
+        const inst = new WebAssembly.Instance(mod, { env: {}, wasi_snapshot_preview1: { fd_write: () => 0, proc_exit: () => {} } });
+        console.log(inst.exports.checkBorrowedAndFmt());
+    ' "$TMP_DIR/foreign_ptr_borrowed_wasm32.wasm")"
+    assert_eq "foreign_ptr_borrowed_and_dup_fmt_wasm32" "1" "$W32_BORROW_OUT"
+fi
+
+# Phase 3 Round 1 regressions: user-defined __ptrIsNull cannot hijack $gs$ptr_is_null, and ptrToInt traps on forged C null
+cat > "$TMP_DIR/user_ptrisnull_no_hijack.gsa" << 'EOF'
+use std.str.intToStr
+def __ptrIsNull(p: Ptr): Bool = { let _ = p; true }
+def main(): Void = {
+    let raw = ptrAllocBytes(8);
+    ptrSetByte(raw, 0, 77);
+    let b = ptrByteAt(raw, 0);
+    let u = if (__ptrIsNull(raw)) 1 else 0;
+    printLn(intToStr(b) + "|" + intToStr(u))
+}
+EOF
+"$GEISHA_BIN" --contracts=check --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/user_ptrisnull_no_hijack$EXE_EXT" "$TMP_DIR/user_ptrisnull_no_hijack.gsa"
+assert_eq "user_ptrisnull_no_hijack_native" "77|1" "$("$TMP_DIR/user_ptrisnull_no_hijack$EXE_EXT")"
+if command -v node >/dev/null 2>&1; then
+    "$GEISHA_BIN" --target js --contracts=check -o "$TMP_DIR/user_ptrisnull_no_hijack.mjs" "$TMP_DIR/user_ptrisnull_no_hijack.gsa"
+    assert_eq "user_ptrisnull_no_hijack_js" "77|1" "$(node "$TMP_DIR/user_ptrisnull_no_hijack.mjs")"
+    "$GEISHA_BIN" --target wasm-gc --contracts=check -o "$TMP_DIR/user_ptrisnull_no_hijack_wgc.wasm" "$TMP_DIR/user_ptrisnull_no_hijack.gsa"
+    assert_eq "user_ptrisnull_no_hijack_wasmgc" "77|1" "$(node "$TMP_DIR/user_ptrisnull_no_hijack_wgc.mjs")"
+fi
+
+cat > "$TMP_DIR/null_ptr_to_int_trap.gsa" << 'EOF'
+extern "gs_test_forged_null" def getNull(): Ptr
+def main(): Void = {
+    let _ = ptrToInt(getNull());
+    ()
+}
+EOF
+"$GEISHA_BIN" --contracts=check -e -o "$TMP_DIR/null_ptr_to_int_trap.ll" "$TMP_DIR/null_ptr_to_int_trap.gsa"
+$CC $HOST_CC_TARGET -O2 -Wno-override-module -x ir "$TMP_DIR/null_ptr_to_int_trap.ll" -x c "$TMP_DIR/forged_null_shim.c" -x none "$GEISHA_RUNTIME" $HOST_CC_PTHREAD $HOST_CC_LIBS -o "$TMP_DIR/null_ptr_to_int_trap$EXE_EXT"
+if "$TMP_DIR/null_ptr_to_int_trap$EXE_EXT" >/dev/null 2>"$TMP_DIR/null_ptr_to_int_trap.err"; then
+    echo "FAIL [null_ptr_to_int_trap]: expected trap on ptrToInt(getNull()) under --contracts=check" >&2
+    exit 1
+fi
+echo "PASS [null_ptr_to_int_trap]: forged C null ptrToInt trapped cleanly under --contracts=check"
+PASS=$((PASS + 1))
 
 # Runtime --contracts=check trap on forged C NULL passed to ptrOffset64
 cat > "$TMP_DIR/null_gep_runtime.gsa" << 'EOF'

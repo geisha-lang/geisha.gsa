@@ -1100,7 +1100,7 @@ size_t gc_external_live_bytes(void)
     return 0;
 }
 
-void *gc_foreign_ptr_new(void *raw_ptr, gc_cleanup_fn fn, size_t external_bytes)
+void *gc_foreign_ptr_new(void *raw_ptr, gc_cleanup_fn fn, int64_t external_bytes)
 {
     (void)fn;
     (void)external_bytes;
@@ -1113,7 +1113,7 @@ void *gc_foreign_ptr_alloc(int64_t size_bytes)
 {
     if (size_bytes <= 0) size_bytes = 1;
     void *raw = gc_alloc_atomic(size_bytes);
-    return gc_foreign_ptr_new(raw, NULL, (size_t)size_bytes);
+    return gc_foreign_ptr_new(raw, NULL, size_bytes);
 }
 
 void *gc_foreign_ptr_get(void *fp_void)
