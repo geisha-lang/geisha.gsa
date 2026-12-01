@@ -33,7 +33,7 @@ IS_WIN = sys.platform == "win32"
 EXE_EXT = ".exe" if IS_WIN else ""
 
 
-def run_cmd(cmd, timeout=30):
+def run_cmd(cmd, timeout=30, env=None):
     try:
         p = subprocess.run(
             cmd,
@@ -43,6 +43,7 @@ def run_cmd(cmd, timeout=30):
             timeout=timeout,
             encoding="utf-8",
             errors="replace",
+            env=env,
         )
         return p.returncode, p.stdout.strip().replace("\r\n", "\n"), p.stderr.strip().replace("\r\n", "\n")
     except subprocess.TimeoutExpired:
@@ -358,6 +359,9 @@ def eval_program(src: str, cfg: dict, is_core: bool, tag: str):
         gsa = tmp / "prog.gsa"
         gsa.write_text(src, encoding="utf-8")
         gscore = tmp / "prog.gscore"
+        ghome = tmp / "ghome"
+        ghome.mkdir()
+        iso_env = dict(os.environ, GEISHA_HOME=str(ghome))
         results = {}
 
         # 1. Native -O0 --contracts=check
@@ -368,7 +372,7 @@ def eval_program(src: str, cfg: dict, is_core: bool, tag: str):
         if is_core and cfg["checker"]:
             cmd0 += ["--dump-core", str(gscore)]
         cmd0 += ["-o", str(bin_o0), str(gsa)]
-        rc, _, err = run_cmd(cmd0)
+        rc, _, err = run_cmd(cmd0, env=iso_env)
         if rc != 0:
             return f"[{tag}] native -O0 compile failed:\n{err}\n--- SRC ---\n{src}"
         results["native_o0"] = run_cmd([str(bin_o0)])
@@ -387,7 +391,7 @@ def eval_program(src: str, cfg: dict, is_core: bool, tag: str):
         if cfg["runtime"]:
             cmd2 += ["--runtime", cfg["runtime"]]
         cmd2 += ["-o", str(bin_o2), str(gsa)]
-        rc2, _, err2 = run_cmd(cmd2)
+        rc2, _, err2 = run_cmd(cmd2, env=iso_env)
         o2_key = "native_o2_vopt" if cfg["has_z3"] else "native_o2"
         if rc2 != 0:
             return f"[{tag}] {o2_key} compile failed:\n{err2}\n--- SRC ---\n{src}"
@@ -396,14 +400,14 @@ def eval_program(src: str, cfg: dict, is_core: bool, tag: str):
         # 4. JS & WasmGC (when node is available)
         if cfg["has_node"]:
             js_out = tmp / "prog_js.mjs"
-            rc_js, _, err_js = run_cmd([cfg["geisha"], "--no-cache", "--target", "js", "--no-dts", "-o", str(js_out), str(gsa)])
+            rc_js, _, err_js = run_cmd([cfg["geisha"], "--no-cache", "--target", "js", "--no-dts", "-o", str(js_out), str(gsa)], env=iso_env)
             if rc_js != 0:
                 return f"[{tag}] js compile failed:\n{err_js}\n--- SRC ---\n{src}"
             results["js"] = run_cmd(["node", "--input-type=module", "-e", f'await import("{js_out.resolve().as_uri()}");'])
 
             wgc_wasm = tmp / "prog_wgc.wasm"
             wgc_mjs = tmp / "prog_wgc.mjs"
-            rc_wgc, _, err_wgc = run_cmd([cfg["geisha"], "--no-cache", "--target", "wasm-gc", "--no-dts", "-o", str(wgc_wasm), str(gsa)])
+            rc_wgc, _, err_wgc = run_cmd([cfg["geisha"], "--no-cache", "--target", "wasm-gc", "--no-dts", "-o", str(wgc_wasm), str(gsa)], env=iso_env)
             if rc_wgc != 0:
                 return f"[{tag}] wasm-gc compile failed:\n{err_wgc}\n--- SRC ---\n{src}"
             results["wasmgc"] = run_cmd(["node", "--input-type=module", "-e", f'await import("{wgc_mjs.resolve().as_uri()}");'])
@@ -413,7 +417,7 @@ def eval_program(src: str, cfg: dict, is_core: bool, tag: str):
                 rc_w32, _, err_w32 = run_cmd([
                     cfg["geisha"], "--no-cache", "--target", "wasm32", "--export", "compute",
                     "--runtime", cfg["wasm_rt"], "-o", str(w32_wasm), str(gsa),
-                ])
+                ], env=iso_env)
                 if rc_w32 != 0:
                     return f"[{tag}] wasm32 compile failed:\n{err_w32}\n--- SRC ---\n{src}"
                 w32_js = (
@@ -446,7 +450,9 @@ pub def compute(): String = {
     let b = -(-145);
     let c = -(-1.5);
     let d = -(-intToI64(42));
-    intToStr(a) + "|" + intToStr(b) + "|" + floatToStr(c) + "|" + i64ToStr(d)
+    let f32v: Float32 = -(-floatToF32(2.5));
+    let f32bit = if (f32v > floatToF32(2.0)) 1 else 0;
+    intToStr(a) + "|" + intToStr(b) + "|" + floatToStr(c) + "|" + i64ToStr(d) + "|" + intToStr(f32bit)
 }
 def main(): Void = printLn(compute())
 '''
@@ -454,23 +460,34 @@ def main(): Void = printLn(compute())
     if err:
         return err
 
-    # 2. floatToStr exact cross-backend parity (1e20, 1e-5, 1e15, -0.0, NaN, inf, subnormal)
-    f2s_src = '''use std.str.{floatToStr}
+    # 2. floatToStr exact cross-backend parity (incl. exact decimal midpoints, subnormals, max finite, & null/cap<=0 ABI guards)
+    f2s_src = '''use std.str.{floatToStr, intToStr}
+extern "gs_fmt_f64" def raw_fmt_f64(f: Float, buf: Ptr, cap: Int): Int
 pub def compute(): String = {
+    let mid = 1.0 + 1.0 / 131072.0;
+    let buf = ptrAllocBytes(8);
+    let n_null = raw_fmt_f64(12.25, ptrNull(), 0);
+    let n_neg = raw_fmt_f64(12.25, buf, -1);
     floatToStr(0.0)
         + "|" + floatToStr(-0.0)
         + "|" + floatToStr(1.0)
         + "|" + floatToStr(1.5)
         + "|" + floatToStr(0.1 + 0.2)
+        + "|" + floatToStr(mid)
+        + "|" + floatToStr(-mid)
+        + "|" + floatToStr(9.999999999999999e-5)
         + "|" + floatToStr(1.0e-4)
         + "|" + floatToStr(1.0e-5)
         + "|" + floatToStr(1.0e-6)
         + "|" + floatToStr(1.0e14)
         + "|" + floatToStr(1.0e15)
         + "|" + floatToStr(1.0e20)
+        + "|" + floatToStr(5.0e-324)
+        + "|" + floatToStr(1.7976931348623157e+308)
         + "|" + floatToStr(1.0 / 0.0)
         + "|" + floatToStr(-1.0 / 0.0)
         + "|" + floatToStr(0.0 / 0.0)
+        + "|" + intToStr(n_null) + ":" + intToStr(n_neg)
 }
 def main(): Void = printLn(compute())
 '''
@@ -478,14 +495,22 @@ def main(): Void = printLn(compute())
     if err:
         return err
 
-    # 3. Shift RHS type error must report actual=Int64, expected=Int (not swapped)
-    with tempfile.TemporaryDirectory(prefix="gsa_diff_shift_diag_") as d:
-        p = Path(d) / "bad_shift.gsa"
-        p.write_text("def main(): Void = { let _ = intToI64(1) << intToI64(3); () }\n", encoding="utf-8")
-        rc, out, err_s = run_cmd([cfg["geisha"], "check", str(p)])
-        combined = out + "\n" + err_s
-        if rc == 0 or "has type `Int64`, expected `Int`" not in combined:
-            return f"[reg_shift_diag_order] expected 'has type `Int64`, expected `Int`', got rc={rc}:\n{combined}"
+    # 3. Binary & unary op type errors must report actual vs expected in the right order
+    diag_cases = [
+        ("bad_shift", "def main(): Void = { let _ = intToI64(1) << intToI64(3); () }\n", "has type `Int64`, expected `Int`"),
+        ("bad_and", "def main(): Void = { let _ = 42 && true; () }\n", "has type `Int`, expected `Bool`"),
+        ("bad_not", "def main(): Void = { let _ = !42; () }\n", "has type `Int`, expected `Bool`"),
+        ("bad_cmp", "def main(): Void = { let _ = 1 == true; () }\n", "has type `Bool`, expected `Int`"),
+        ("bad_bit", "def main(): Void = { let _ = 1 & true; () }\n", "has type `Bool`, expected `Int`"),
+    ]
+    with tempfile.TemporaryDirectory(prefix="gsa_diff_diag_") as d:
+        for name, code, expect in diag_cases:
+            p = Path(d) / f"{name}.gsa"
+            p.write_text(code, encoding="utf-8")
+            rc, out, err_s = run_cmd([cfg["geisha"], "check", str(p)])
+            combined = out + "\n" + err_s
+            if rc == 0 or expect not in combined:
+                return f"[reg_diag_{name}] expected {expect!r}, got rc={rc}:\n{combined}"
 
     return None
 
@@ -501,11 +526,16 @@ def main():
     ap.add_argument("--workers", type=int, default=4, help="Parallel worker processes")
     args = ap.parse_args()
 
+    if args.wasm_rt and not Path(args.wasm_rt).is_file():
+        ap.error(f"--wasm-rt path does not exist: {args.wasm_rt}")
+    if args.checker and not Path(args.checker).is_file():
+        ap.error(f"--checker path does not exist: {args.checker}")
+
     cfg = {
         "geisha": str(Path(args.geisha_bin).resolve()),
         "runtime": str(Path(args.runtime).resolve()) if args.runtime else "",
-        "wasm_rt": str(Path(args.wasm_rt).resolve()) if (args.wasm_rt and Path(args.wasm_rt).is_file()) else "",
-        "checker": str(Path(args.checker).resolve()) if (args.checker and Path(args.checker).is_file()) else "",
+        "wasm_rt": str(Path(args.wasm_rt).resolve()) if args.wasm_rt else "",
+        "checker": str(Path(args.checker).resolve()) if args.checker else "",
         "has_node": shutil.which("node") is not None,
         "has_z3": shutil.which("z3") is not None,
     }
@@ -519,7 +549,7 @@ def main():
     tasks = []
     for i in range(args.count):
         s = args.seed + i
-        is_core = (i % 2 == 0)
+        is_core = (s % 2 == 0)
         gen = ProgramGen(random.Random(s))
         src = gen.gen_core_program() if is_core else gen.gen_rich_program()
         tasks.append((src, is_core, f"{'core' if is_core else 'rich'}_s{s}"))

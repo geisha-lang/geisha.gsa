@@ -9839,7 +9839,7 @@ EOF
 "$GEISHA_BIN" -O2 --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/t_pr2_stack_tco$EXE_EXT" "$TMP_DIR/t_pr2_stack_tco.gsa"
 assert_eq "pr2_stack_alloc_tco_O2" "-1474736480" "$( (ulimit -s 512 2>/dev/null || true; "$TMP_DIR/t_pr2_stack_tco$EXE_EXT") )"
 
-# Multi-backend differential fuzzer & parity regressions (JS UnNeg, shift diagnostic order, floatToStr parity)
+# 52. Multi-backend differential fuzzer & parity regressions (JS UnNeg, binop/unop diagnostic order, floatToStr parity)
 DIFF_FUZZ_WASM_ARG=""
 if [ -f "./build/wasm_rt.o" ]; then
     DIFF_FUZZ_WASM_ARG="./build/wasm_rt.o"
