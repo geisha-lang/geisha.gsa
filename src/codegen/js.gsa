@@ -900,6 +900,14 @@ def tryEmitBuiltinJs(
     } else if (name == "ptrOffset" || name == "ptrOffset64" || name == "scopedPtrOffset" || name == "scopedPtrOffset64") {
         let vs = evalArgsJs(ctx, args, locals);
         Some("_gs_ptrOffset(" + nthStr(vs, 0) + ", Number(" + nthStr(vs, 1) + "))")
+    } else if (name == "__ptrFromIntRaw") {
+        let vs = evalArgsJs(ctx, args, locals);
+        Some("_gs_ptrFromInt(" + nthStr(vs, 0) + ")")
+    } else if (name == "ptrToInt") {
+        let vs = evalArgsJs(ctx, args, locals);
+        Some("_gs_ptrToInt(" + nthStr(vs, 0) + ")")
+    } else if (name == "__ptrSize") {
+        Some("8")
     } else if (name == "ptrByteAt" || name == "scopedPtrByteAt") {
         let vs = evalArgsJs(ctx, args, locals);
         Some("_gs_ptrByteAt(" + nthStr(vs, 0) + ", Number(" + nthStr(vs, 1) + "))")
@@ -1165,6 +1173,36 @@ def emitExternCallJs(ext: ExternDef, argExprs: List String): String =
 // Expression & Statement Code Generation
 // ============================================================================
 
+def jsLookupTypeParam(tps: List String, targs: List Type, target: String): Option Type =
+    match (tps, targs) {
+        (Cons(tp, rtp), Cons(ta, rta)) ->
+            if (tp == target) Some(ta) else jsLookupTypeParam(rtp, rta, target),
+        _ -> None,
+    }
+
+def jsIsPtrSingleField(ts: List Type, tps: List String, targs: List Type): Bool = match ts {
+    Cons(TyCon("Ptr"), Nil) -> true,
+    Cons(TyVar(v), Nil) -> match jsLookupTypeParam(tps, targs, v) {
+        Some(TyCon("Ptr")) -> true,
+        _ -> false,
+    },
+    _ -> false,
+}
+
+def jsFindNullNicheEmptyTag(adtReg: Map String AdtInfo, adtName: String, targs: List Type): Option Int =
+    match mapGet(adtReg, adtName) {
+        Some(ai) if (!ai.isCStruct) -> match ai.variants {
+            Cons(v0, Cons(v1, Nil)) ->
+                if (match v0.fieldTypes { Nil -> true, _ -> false } && jsIsPtrSingleField(v1.fieldTypes, ai.typeParams, targs))
+                    Some(v0.tag)
+                else if (match v1.fieldTypes { Nil -> true, _ -> false } && jsIsPtrSingleField(v0.fieldTypes, ai.typeParams, targs))
+                    Some(v1.tag)
+                else None,
+            _ -> None,
+        },
+        _ -> None,
+    }
+
 def emitJsExpr(ctx: JsEmitCtx, tm: TaggedTerm, locals: List (String, String)): String = {
     let resTy = schemeBody(tm.tscm);
     match tm.tnode {
@@ -1225,13 +1263,25 @@ def emitJsExpr(ctx: JsEmitCtx, tm: TaggedTerm, locals: List (String, String)): S
             let nv = emitJsExpr(ctx, node, locals);
             "(" + nv + ".$)"
         },
-        TmMakeData(adtName, tag, fields, _, _) -> {
+        TmMakeData(adtName, tag, fields, _, targs) -> {
             let vinfoOpt = match mapGet(ctx.jcProg.coreAdtReg, adtName) {
                 Some(ainfo) -> findVariantByTag(ainfo.variants, tag),
                 None -> None,
             };
             match fields {
                 Nil -> "{ $: " + intToStr(tag) + " }",
+                Cons(f0, Nil) -> match jsFindNullNicheEmptyTag(ctx.jcProg.coreAdtReg, adtName, targs) {
+                    Some(emptyTag) -> {
+                        let fv = emitJsExpr(ctx, f0, locals);
+                        let prop = variantFieldProp(vinfoOpt, 0);
+                        "((_p) => _p === null ? { $: " + intToStr(emptyTag) + " } : { $: " + intToStr(tag) + ", " + prop + ": _p })(" + fv + ")"
+                    },
+                    None -> {
+                        let fv = emitJsExpr(ctx, f0, locals);
+                        let prop = variantFieldProp(vinfoOpt, 0);
+                        "{ $: " + intToStr(tag) + ", " + prop + ": " + fv + " }"
+                    },
+                },
                 _ -> {
                     let fvals = evalArgsJs(ctx, fields, locals);
                     let partsRev = cellNew(["$: " + intToStr(tag)]);
@@ -1571,6 +1621,8 @@ def emitJsRuntimePrelude(out: StringBuf): Void = {
     bufPushStr(out, "function _gs_strCmp(a, b) { if (a === b) return 0; const m = Math.min(a.length, b.length); for (let i = 0; i < m; i++) { if (a[i] !== b[i]) return a[i] < b[i] ? -1 : 1; } return a.length < b.length ? -1 : (a.length > b.length ? 1 : 0); }\n");
     bufPushStr(out, "function _gs_ptrAlloc(n) { const sz = Math.max(0, n | 0); return { buf: new Uint8Array(sz), off: 0 }; }\n");
     bufPushStr(out, "function _gs_ptrOffset(p, d) { return p === null ? null : { buf: p.buf, off: p.off + d }; }\n");
+    bufPushStr(out, "function _gs_ptrFromInt(v) { if (v === 0n) return null; throw new Error(\"ptrFromInt is not supported for non-zero addresses on the JS backend\"); }\n");
+    bufPushStr(out, "function _gs_ptrToInt(p) { if (p === null) return 0n; throw new Error(\"ptrToInt is not supported for non-null JS buffer pointers\"); }\n");
     bufPushStr(out, "function _gs_ptrDv(p) { return new DataView(p.buf.buffer, p.buf.byteOffset, p.buf.byteLength); }\n");
     bufPushStr(out, "function _gs_ptrByteAt(p, i) { return p.buf[p.off + i] | 0; }\n");
     bufPushStr(out, "function _gs_ptrSetByte(p, i, v) { p.buf[p.off + i] = v & 255; }\n");

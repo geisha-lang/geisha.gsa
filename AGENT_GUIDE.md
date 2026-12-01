@@ -48,6 +48,7 @@ Geisha (`.gsa`) is a statically typed, Hindley-Milner functional-imperative lang
 | `return Err(e)` | Early return only via `?` on `Result`; otherwise `if`/`match` expressions |
 | `Array a` | `MutArray a` (`arrayNew`, `arrayGet`, `arraySet`, `arrayLen`, `arrayFreeze`) or `ImmArray a` |
 | `open foo.bar` | `use foo.bar.*` (`open` is deprecated) |
+| `ptrOffset64(ptrNull(), addr)` / `Some(ptrNull())` | Use `Option Ptr` (zero-cost C `void*` null niche: `None` = `NULL`) or `sys.ffi.ptrFromInt(addr)` (`Int64 -> Option Ptr`) |
 
 ---
 
@@ -55,7 +56,7 @@ Geisha (`.gsa`) is a statically typed, Hindley-Milner functional-imperative lang
 
 ### Primitives & Built-ins
 - Types: `Int` (32-bit signed int `-2147483648..2147483647`, checked at parse time; literals support decimal `1_000_000`, hex `0xFF_00`, octal `0o600`, and binary `0b1010_0101`), `Int64`, `Float` (f64, supports `_` separators like `1_000.5`), `Float32`, `Bool`, `Char`, `String`, `Void` (`()`), `Ptr`, `ForeignPtr`, `ScopedPtr`, `GCHandle a` (typed GC-pinned handle with runtime `slot|generation` UAF/double-free checks), `CFnPtr a` (typed C function pointer preserving signature), `Simd n e` (128-bit & 256-bit hardware SIMD vectors via `std.simd`), `Cell a`, `MutArray a`, `ImmArray a`, `List a` (`Nil`, `Cons(h, t)`), `Option a` (`Some(v)`, `None` — available in prelude without `use std.option`), `Result a e` (`Ok(v)`, `Err(e)` — available in prelude without `use std.result`).
-- Built-in primitives (no import needed): `printLn`, `strLen`, `strByteAt`, `strSlice`, `strConcat`, `withStrPtr`, `withForeignPtr`, `withAlloca`, `withArena`, `ptrSliceFromStr`, `ptrSliceToString`, `ptrIsNull`, `ptrNull`, `ptrToString`, `ptrAllocBytes`, `ptrByteAt`, `gcPin`, `gcDeref`, `gcUnpin`, `gcHandleIsValid`, `gcHandleRaw`, `cFnPtrTyped`, `cFnPtrRaw`, `objcMethodEncoding`, `objcCheckEncoding`, `cellNew`, `cellGet`, `cellSet`, `arrayNew`, `arrayGet`, `arraySet`, `arrayLen`, `intToI64`, `i64ToInt`, `i64ToFloat`, `floatToI64`, `parTabulate`, `assert`, `assume`, `panic`.
+- Built-in primitives (no import needed): `printLn`, `strLen`, `strByteAt`, `strSlice`, `strConcat`, `withStrPtr`, `withForeignPtr`, `withAlloca`, `withArena`, `ptrSliceFromStr`, `ptrSliceToString`, `ptrIsNull`, `ptrNull`, `ptrToInt`, `ptrToString`, `ptrAllocBytes`, `ptrByteAt`, `gcPin`, `gcDeref`, `gcUnpin`, `gcHandleIsValid`, `gcHandleRaw`, `cFnPtrTyped`, `cFnPtrRaw`, `objcMethodEncoding`, `objcCheckEncoding`, `cellNew`, `cellGet`, `cellSet`, `arrayNew`, `arrayGet`, `arraySet`, `arrayLen`, `intToI64`, `i64ToInt`, `i64ToFloat`, `floatToI64`, `parTabulate`, `assert`, `assume`, `panic`.
 - **Contracts & Static Verification**:
   - In-place verified functions: `[pub] verified def f(...) = ...` marks pure/algorithmic functions inside mixed modules so `geisha verify` proves them selectively without failing on sibling IO/FFI code (pass `--all` to verify every function in scope).
   - Function contracts (contextual clauses between signature and `=`): `requires <Bool>`, `ensures <Bool>` / `ensures res -> <Bool>`, `decreases <Int>` (`ensures |res|` is deprecated).
@@ -111,7 +112,7 @@ pub type StrPair = (String, String)
 ```
 - Field access: `p.x` (resolved statically by type).
 - Pattern matching is checked for exhaustiveness (Maranget algorithm).
-- **Transparent Value Unboxing**: Non-recursive single-constructor structs (`<= 64B`), `Option a` (`<= 48B`), and small non-recursive sum types such as `Result a e` (`2..4` variants, `<= 32B`) unbox transparently into SSA registers and flat array/struct slots with zero `gc_alloc` overhead, while preserving exact generational GC pointer masks (`Some(ptrNull)` and `Some(None)` remain distinct from `None`).
+- **Transparent Value Unboxing & `Option Ptr` Null Niche**: Non-recursive single-constructor structs (`<= 64B`), `Option a` (`<= 48B`), and small non-recursive sum types such as `Result a e` (`2..4` variants, `<= 32B`) unbox transparently into SSA registers and flat array/struct slots with zero `gc_alloc` overhead, while preserving exact generational GC pointer masks (`Some(None)` remains distinct from `None`). `Option Ptr` uses a zero-cost null-pointer niche (`ptr` in LLVM IR and C ABI `void*`, where `None` is `NULL` and `Some(p)` is a non-null `Ptr`), so `extern def` C FFI signatures can pass and return `Option Ptr` directly. Offsetting or dereferencing `ptrNull()` or wrapping `Some(ptrNull())` is rejected at compile time (and guarded at runtime under `--contracts=check`); use `sys.ffi.ptrFromInt(addr: Int64): Option Ptr` for integer-to-pointer conversion.
 
 ### Concepts & Instances (Typeclasses)
 ```geisha
@@ -184,7 +185,7 @@ Run `geisha doc <module>` to get exact public signatures before using any module
 - `sys.proc` — structured subprocesses, pipes, timeouts, signals, and decoded-exit-code shell execution (`Command`, `command`, `spawn`, `run`, `runTimeout`, `childSignal`, `Pipe`, `exit`, `shell`)
 - `sys.time` — monotonic/wall clock and sleep (`nowMs`, `monotonicMs`, `monotonicNanos`, `sleepMs`)
 - `sys.net` — TCP/UDP networking sockets
-- `sys.ffi` — dynamic library loading (`dlOpen`, `dlOpenSelf`, `dlSym`, `dlClose`, `ptrToStrOpt`, `gcTryDeref`)
+- `sys.ffi` — dynamic library loading & pointer interop (`dlOpen`, `dlOpenSelf`, `dlSym`, `dlClose`, `ptrFromInt`, `ptrToStrOpt`, `gcTryDeref`)
 
 ---
 

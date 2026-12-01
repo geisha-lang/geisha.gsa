@@ -3204,6 +3204,104 @@ def lowerQuantifierTermForCheck(
     }
 }
 
+def isNonNullPtrDerefBuiltin(nm: String): Bool =
+    nm == "ptrByteAt" || nm == "ptrSetByte"
+    || nm == "ptrReadI8" || nm == "ptrReadU16Le" || nm == "ptrReadU32Le"
+    || nm == "ptrReadI64Le" || nm == "ptrReadF32Le" || nm == "ptrReadF64Le"
+    || nm == "ptrWriteU16Le" || nm == "ptrWriteU32Le" || nm == "ptrWriteI64Le"
+    || nm == "ptrWriteF32Le" || nm == "ptrWriteF64Le"
+    || nm == "ptrReadI64Le64" || nm == "ptrWriteI64Le64"
+    || nm == "ptrReadF32Le64" || nm == "ptrWriteF32Le64"
+    || nm == "ptrReadF64Le64" || nm == "ptrWriteF64Le64"
+    || nm == "ptrCopyFromStr"
+    || nm == "ptrSliceToString" || nm == "ptrToString"
+
+def lookupTypeParamArg(tps: List String, targs: List Type, target: String): Option Type =
+    match (tps, targs) {
+        (Cons(tp, rtp), Cons(ta, rta)) ->
+            if (tp == target) Some(ta) else lookupTypeParamArg(rtp, rta, target),
+        _ -> None,
+    }
+
+def isCorePtrSingleField(ts: List Type, tps: List String, targs: List Type): Bool = match ts {
+    Cons(TyCon("Ptr"), Nil) -> true,
+    Cons(TyVar(v), Nil) -> match lookupTypeParamArg(tps, targs, v) {
+        Some(TyCon("Ptr")) -> true,
+        _ -> false,
+    },
+    _ -> false,
+}
+
+def coreTypeHeadName(ty: Type): String = match ty {
+    TyCon(n) -> n,
+    TyComp(b, _) -> coreTypeHeadName(b),
+    _ -> "",
+}
+
+def coreTypeArgsRec(ty: Type, acc: List Type): List Type = match ty {
+    TyComp(b, a) -> coreTypeArgsRec(b, Cons(a, acc)),
+    _ -> acc,
+}
+
+def isCoreNullNicheAdtType(adtReg: Map String AdtInfo, ty: Type): Bool = {
+    let base = coreTypeHeadName(ty);
+    let targs = coreTypeArgsRec(ty, Nil);
+    match mapGet(adtReg, base) {
+        Some(ai) if (!ai.isCStruct) -> match ai.variants {
+            Cons(v0, Cons(v1, Nil)) ->
+                (match v0.fieldTypes { Nil -> true, _ -> false } && isCorePtrSingleField(v1.fieldTypes, ai.typeParams, targs))
+                || (match v1.fieldTypes { Nil -> true, _ -> false } && isCorePtrSingleField(v0.fieldTypes, ai.typeParams, targs)),
+            _ -> false,
+        },
+        _ -> false,
+    }
+}
+
+def freshNullCheckName(cctx: CheckLowerCtx, prefix: String): String = {
+    let id = cellGet(cctx.clKCtx.kCount);
+    cellSet(cctx.clKCtx.kCount, id + 1);
+    "__gs_" + prefix + "_" + intToStr(id)
+}
+
+def mkPtrNonNullCheckCond(sp: Span, pVar: TaggedTerm): TaggedTerm = {
+    let boolScm = ScmMono(TyCon("Bool"));
+    let isNullVd = MkVarDecl {
+        vname: "ptrIsNull",
+        vscm: ScmMono(TyArr(TyCon("Pure"), [TyCon("Ptr")], TyCon("Bool"))),
+    };
+    let isNullCall = MkTerm { tspan: sp, tscm: boolScm, tnode: TmApplyDir(isNullVd, [pVar]) };
+    MkTerm { tspan: sp, tscm: boolScm, tnode: TmUn(UnNot, isNullCall) }
+}
+
+def wrapLetBindingsInOrder(sp: Span, scm: Scheme, bindings: List (VarDecl, TaggedTerm), body: TaggedTerm): TaggedTerm = match bindings {
+    Nil -> body,
+    Cons((bvd, bval), rest) -> MkTerm {
+        tspan: sp,
+        tscm: scm,
+        tnode: TmLet(bvd, bval, wrapLetBindingsInOrder(sp, scm, rest, body)),
+    },
+}
+
+def bindArgsInOrder(cctx: CheckLowerCtx, sp: Span, lArgs: List TaggedTerm): (List (VarDecl, TaggedTerm), List TaggedTerm) = {
+    let bindsRev = cellNew(Nil);
+    let varsRev = cellNew(Nil);
+    let cur = cellNew(lArgs);
+    while (match cellGet(cur) { Nil -> false, _ -> true }) {
+        match cellGet(cur) {
+            Cons(a, r) -> {
+                let aname = freshNullCheckName(cctx, "narg");
+                let avd = MkVarDecl { vname: aname, vscm: a.tscm };
+                let avar = MkTerm { tspan: sp, tscm: a.tscm, tnode: TmVar(aname) };
+                cellSet(bindsRev, Cons((avd, a), cellGet(bindsRev)));
+                cellSet(varsRev, Cons(avar, cellGet(varsRev)));
+                cellSet(cur, r)
+            },
+            Nil -> (),
+        }
+    };
+    (listRev(cellGet(bindsRev)), listRev(cellGet(varsRev)))
+}
+
 def lowerContractsInTerm(cctx: CheckLowerCtx, t: TaggedTerm): TaggedTerm = {
     let mode = cctx.clMode;
     let fns = cctx.clRawFns;
@@ -3251,6 +3349,65 @@ def lowerContractsInTerm(cctx: CheckLowerCtx, t: TaggedTerm): TaggedTerm = {
                     } else mkUnitTerm(sp)
                 } else if (nm == "assume" && !isShadowedBuiltin(nm, fns, externs)) {
                     mkUnitTerm(sp)
+                } else if (isCheck && (nm == "ptrOffset" || nm == "ptrOffset64") && !isShadowedBuiltin(nm, fns, externs)) {
+                    let lArgs = lowerContractsInList(cctx, args);
+                    match lArgs {
+                        Cons(pTerm, Cons(offTerm, Nil)) -> {
+                            let pName = freshNullCheckName(cctx, "nptr");
+                            let offName = freshNullCheckName(cctx, "noff");
+                            let pVd = MkVarDecl { vname: pName, vscm: pTerm.tscm };
+                            let offVd = MkVarDecl { vname: offName, vscm: offTerm.tscm };
+                            let pVar = MkTerm { tspan: sp, tscm: pTerm.tscm, tnode: TmVar(pName) };
+                            let offVar = MkTerm { tspan: sp, tscm: offTerm.tscm, tnode: TmVar(offName) };
+                            let zeroOff =
+                                if (nm == "ptrOffset64")
+                                    MkTerm {
+                                        tspan: sp,
+                                        tscm: ScmMono(TyCon("Int64")),
+                                        tnode: TmApplyDir(
+                                            MkVarDecl { vname: "intToI64", vscm: ScmMono(TyArr(TyCon("Pure"), [TyCon("Int")], TyCon("Int64"))) },
+                                            [MkTerm { tspan: sp, tscm: ScmMono(TyCon("Int")), tnode: TmLit(LitInt(0)) }]
+                                        ),
+                                    }
+                                else MkTerm { tspan: sp, tscm: ScmMono(TyCon("Int")), tnode: TmLit(LitInt(0)) };
+                            let offIsZero = MkTerm { tspan: sp, tscm: ScmMono(TyCon("Bool")), tnode: TmBin(OpEq, offVar, zeroOff) };
+                            let cond = MkTerm { tspan: sp, tscm: ScmMono(TyCon("Bool")), tnode: TmBin(OpOr, mkPtrNonNullCheckCond(sp, pVar), offIsZero) };
+                            let chk = mkContractCheckTerm(sp, "non-null " + nm, cond);
+                            let call = MkTerm { tspan: sp, tscm: scm, tnode: TmApplyDir(vd, [pVar, offVar]) };
+                            let body = MkTerm { tspan: sp, tscm: scm, tnode: TmBlock([chk, call]) };
+                            MkTerm {
+                                tspan: sp,
+                                tscm: scm,
+                                tnode: TmLet(pVd, pTerm, MkTerm { tspan: sp, tscm: scm, tnode: TmLet(offVd, offTerm, body) }),
+                            }
+                        },
+                        _ -> MkTerm { tspan: sp, tscm: scm, tnode: TmApplyDir(vd, lArgs) },
+                    }
+                } else if (isCheck && (nm == "ptrCopyBytes" || nm == "ptrCopyBytes64") && !isShadowedBuiltin(nm, fns, externs)) {
+                    let lArgs = lowerContractsInList(cctx, args);
+                    let (binds, argVars) = bindArgsInOrder(cctx, sp, lArgs);
+                    match argVars {
+                        Cons(dstVar, Cons(_, Cons(srcVar, _))) -> {
+                            let chkDst = mkContractCheckTerm(sp, "non-null " + nm + " dst", mkPtrNonNullCheckCond(sp, dstVar));
+                            let chkSrc = mkContractCheckTerm(sp, "non-null " + nm + " src", mkPtrNonNullCheckCond(sp, srcVar));
+                            let call = MkTerm { tspan: sp, tscm: scm, tnode: TmApplyDir(vd, argVars) };
+                            let body = MkTerm { tspan: sp, tscm: scm, tnode: TmBlock([chkDst, chkSrc, call]) };
+                            wrapLetBindingsInOrder(sp, scm, binds, body)
+                        },
+                        _ -> MkTerm { tspan: sp, tscm: scm, tnode: TmApplyDir(vd, lArgs) },
+                    }
+                } else if (isCheck && isNonNullPtrDerefBuiltin(nm) && !isShadowedBuiltin(nm, fns, externs)) {
+                    let lArgs = lowerContractsInList(cctx, args);
+                    let (binds, argVars) = bindArgsInOrder(cctx, sp, lArgs);
+                    match argVars {
+                        Cons(pVar, _) -> {
+                            let chk = mkContractCheckTerm(sp, "non-null " + nm, mkPtrNonNullCheckCond(sp, pVar));
+                            let call = MkTerm { tspan: sp, tscm: scm, tnode: TmApplyDir(vd, argVars) };
+                            let body = MkTerm { tspan: sp, tscm: scm, tnode: TmBlock([chk, call]) };
+                            wrapLetBindingsInOrder(sp, scm, binds, body)
+                        },
+                        Nil -> MkTerm { tspan: sp, tscm: scm, tnode: TmApplyDir(vd, lArgs) },
+                    }
                 } else {
                     MkTerm { tspan: sp, tscm: scm, tnode: TmApplyDir(vd, lowerContractsInList(cctx, args)) }
                 }
@@ -3348,8 +3505,23 @@ def lowerContractsInTerm(cctx: CheckLowerCtx, t: TaggedTerm): TaggedTerm = {
                 };
                 MkTerm { tspan: sp, tscm: scm, tnode: TmMatch(lowerContractsInTerm(cctx, s), listRev(cellGet(rev))) }
             },
-            TmMakeData(adt, tag, fs, ftys, targs) ->
-                MkTerm { tspan: sp, tscm: scm, tnode: TmMakeData(adt, tag, lowerContractsInList(cctx, fs), ftys, targs) },
+            TmMakeData(adt, tag, fs, ftys, targs) -> {
+                let lfs = lowerContractsInList(cctx, fs);
+                if (isCheck && isCoreNullNicheAdtType(cctx.clKCtx.kAdtReg, schemeBody(scm))) {
+                    match lfs {
+                        Cons(pTerm, Nil) -> {
+                            let pName = freshNullCheckName(cctx, "niche_ptr");
+                            let pVd = MkVarDecl { vname: pName, vscm: pTerm.tscm };
+                            let pVar = MkTerm { tspan: sp, tscm: pTerm.tscm, tnode: TmVar(pName) };
+                            let chk = mkContractCheckTerm(sp, "non-null niche constructor", mkPtrNonNullCheckCond(sp, pVar));
+                            let mk = MkTerm { tspan: sp, tscm: scm, tnode: TmMakeData(adt, tag, [pVar], ftys, targs) };
+                            let body = MkTerm { tspan: sp, tscm: scm, tnode: TmBlock([chk, mk]) };
+                            MkTerm { tspan: sp, tscm: scm, tnode: TmLet(pVd, pTerm, body) }
+                        },
+                        _ -> MkTerm { tspan: sp, tscm: scm, tnode: TmMakeData(adt, tag, lfs, ftys, targs) },
+                    }
+                } else MkTerm { tspan: sp, tscm: scm, tnode: TmMakeData(adt, tag, lfs, ftys, targs) }
+            },
             TmGetTag(e) -> MkTerm { tspan: sp, tscm: scm, tnode: TmGetTag(lowerContractsInTerm(cctx, e)) },
             _ -> t,
         }

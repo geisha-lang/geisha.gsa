@@ -1776,6 +1776,13 @@ private def abiUnboxedFieldsFromSet (adts : List AdtDef) (unboxedSet : List Iden
     match adts.find? (·.name == adtName) with
     | some { variants := [vinfo], .. } =>
       if vinfo.fields.isEmpty then none else some vinfo.fields
+    | some { variants := [v0, v1], .. } =>
+      if (v0.fields.isEmpty && v1.fields == [.ptr]) ||
+         (v1.fields.isEmpty && v0.fields == [.ptr]) then
+        some [.ptr]
+      else
+        let payloads := v0.fields ++ v1.fields
+        if payloads.isEmpty then none else some (.int :: payloads)
     | some { variants := vs, .. } =>
       if 2 ≤ vs.length && vs.length ≤ 4 then
         let payloads := vs.foldr (fun v acc => v.fields ++ acc) []
