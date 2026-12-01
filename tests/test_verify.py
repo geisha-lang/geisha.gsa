@@ -4030,7 +4030,213 @@ def main() -> int:
             f.result()
         print("PASS [e19_verifier_precision_multimod_and_stdlib]")
 
+    test_b1_tailrec_contract_loop(geisha, runtime)
+
     return 0
+
+
+def test_b1_tailrec_contract_loop(geisha: str, runtime: str) -> None:
+    """B1 regression: direct self-tail-recursive functions run in O(1) stack under --dev and --contracts=check."""
+    with tempfile.TemporaryDirectory(prefix="geisha_b1_tailrec_") as td:
+        tmp = Path(td)
+        ok_src = tmp / "b1_tailrec_ok.gsa"
+        ok_src.write_text(
+            "use std.str.{intToStr}\n"
+            "use std.list.{listLen, listRev, listFold}\n"
+            "\n"
+            "def sumAcc(n: Int, acc: Int): Int\n"
+            "    requires n >= 0\n"
+            "    decreases n\n"
+            "    ensures r -> r >= 0\n"
+            "= if (n == 0) acc else sumAcc(n - 1, acc + (if (n % 2 == 0) 1 else 2))\n"
+            "\n"
+            "def swapLoop(n: Int, a: Int, b: Int): Int\n"
+            "    requires n >= 0\n"
+            "    decreases n\n"
+            "= if (n == 0) a else swapLoop(n - 1, b, a)\n"
+            "\n"
+            "def buildListLoop(n: Int, acc: List Int): List Int\n"
+            "    requires n >= 0\n"
+            "    decreases n\n"
+            "= if (n == 0) acc else buildListLoop(n - 1, Cons(n, acc))\n"
+            "\n"
+            "def main(): Void = {\n"
+            "    let s = sumAcc(200000, 10);\n"
+            "    let sw = swapLoop(200000, 42, 99);\n"
+            "    let xs = buildListLoop(120000, Nil);\n"
+            "    let n = listLen(xs);\n"
+            "    let rev = listRev(xs);\n"
+            "    let revLen = listLen(rev);\n"
+            "    let tot = listFold(rev, 0, (acc: Int, _: Int) -> acc + 1);\n"
+            "    printLn(intToStr(s) + \",\" + intToStr(sw) + \",\" + intToStr(n) + \",\" + intToStr(revLen) + \",\" + intToStr(tot))\n"
+            "}\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        expected = "300010,42,120000,120000,120000"
+        for tag, flags in [
+            ("dev_erase", ["--dev"]),
+            ("dev_check", ["--dev", "--contracts=check"]),
+            ("opt_check", ["--contracts=check"]),
+        ]:
+            bin_path = tmp / (f"b1_{tag}.exe" if sys.platform == "win32" else f"b1_{tag}")
+            r_build = run([geisha, *flags, "--runtime", runtime, "-o", str(bin_path), str(ok_src)])
+            assert r_build.returncode == 0, f"B1 {tag} build failed:\n{r_build.stdout}\n{r_build.stderr}"
+            if sys.platform != "win32":
+                import resource
+
+                def _limit_stack_512k() -> None:
+                    _, hard = resource.getrlimit(resource.RLIMIT_STACK)
+                    lim = 512 * 1024 if hard == resource.RLIM_INFINITY or hard >= 512 * 1024 else hard
+                    resource.setrlimit(resource.RLIMIT_STACK, (lim, hard))
+
+                r_run = subprocess.run([str(bin_path)], capture_output=True, text=True, preexec_fn=_limit_stack_512k)
+            else:
+                r_run = run([str(bin_path)])
+            assert r_run.returncode == 0 and r_run.stdout.strip() == expected, (
+                f"B1 {tag} run failed (rc={r_run.returncode}):\nstdout={r_run.stdout}\nstderr={r_run.stderr}"
+            )
+
+        bad_src = tmp / "b1_tailrec_bad_ens.gsa"
+        bad_src.write_text(
+            "use std.str.{intToStr}\n"
+            "def badSum(n: Int, acc: Int): Int\n"
+            "    requires n >= 0\n"
+            "    decreases n\n"
+            "    ensures r -> r < old(acc)\n"
+            "= if (n == 0) acc else badSum(n - 1, acc + n)\n"
+            "def main(): Void = printLn(intToStr(badSum(10, 5)))\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        bad_bin = tmp / ("b1_bad.exe" if sys.platform == "win32" else "b1_bad")
+        r_bad_build = run([geisha, "--dev", "--contracts=check", "--runtime", runtime, "-o", str(bad_bin), str(bad_src)])
+        assert r_bad_build.returncode == 0, f"B1 bad_ens build failed:\n{r_bad_build.stdout}\n{r_bad_build.stderr}"
+        r_bad_run = run([str(bad_bin)])
+        assert r_bad_run.returncode != 0 and "Contract error: ensures violated" in (r_bad_run.stdout + r_bad_run.stderr), (
+            f"B1 bad_ens expected contract failure, got rc={r_bad_run.returncode}:\n{r_bad_run.stdout}\n{r_bad_run.stderr}"
+        )
+
+        mid_bad_src = tmp / "b1_tailrec_mid_bad_ens.gsa"
+        mid_bad_src.write_text(
+            "use std.str.{intToStr}\n"
+            "def badMid(n: Int): Int\n"
+            "    requires n >= 0\n"
+            "    decreases n\n"
+            "    ensures r -> if (n == 5) r == 999 else true\n"
+            "= if (n == 0) 0 else badMid(n - 1)\n"
+            "def main(): Void = printLn(intToStr(badMid(10)))\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        mid_bad_bin = tmp / ("b1_mid_bad.exe" if sys.platform == "win32" else "b1_mid_bad")
+        r_mid_build = run([geisha, "--dev", "--contracts=check", "--runtime", runtime, "-o", str(mid_bad_bin), str(mid_bad_src)])
+        assert r_mid_build.returncode == 0, f"B1 mid_bad_ens build failed:\n{r_mid_build.stdout}\n{r_mid_build.stderr}"
+        r_mid_run = run([str(mid_bad_bin)])
+        assert r_mid_run.returncode != 0 and "Contract error: ensures violated" in (r_mid_run.stdout + r_mid_run.stderr), (
+            f"B1 mid_bad_ens expected contract failure, got rc={r_mid_run.returncode}:\n{r_mid_run.stdout}\n{r_mid_run.stderr}"
+        )
+
+        ens_only_src = tmp / "b1_tailrec_ens_only_param.gsa"
+        ens_only_src.write_text(
+            "use std.str.{intToStr}\n"
+            "def f(n: Int): Int\n"
+            "    ensures r -> n != 5\n"
+            "= if (n == 0) 0 else f(n - 1)\n"
+            "def main(): Void = printLn(intToStr(f(10)))\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        ens_only_bin = tmp / ("b1_ens_only.exe" if sys.platform == "win32" else "b1_ens_only")
+        r_eo_build = run([geisha, "--dev", "--contracts=check", "--runtime", runtime, "-o", str(ens_only_bin), str(ens_only_src)])
+        assert r_eo_build.returncode == 0, f"B1 ens_only build failed:\n{r_eo_build.stdout}\n{r_eo_build.stderr}"
+        r_eo_run = run([str(ens_only_bin)])
+        assert r_eo_run.returncode != 0 and "Contract error: ensures violated" in (r_eo_run.stdout + r_eo_run.stderr), (
+            f"B1 ens_only expected contract failure on intermediate n==5, got rc={r_eo_run.returncode}:\n{r_eo_run.stdout}\n{r_eo_run.stderr}"
+        )
+
+        old_glob_src = tmp / "b1_tailrec_old_global.gsa"
+        old_glob_src.write_text(
+            "use std.str.{intToStr}\n"
+            "def counter: Cell Int = cellNew(0)\n"
+            "def tick(n: Int): Int\n"
+            "    ensures _ -> old(cellGet(counter)) != 1\n"
+            "= if (n == 0) 0 else {\n"
+            "    cellSet(counter, cellGet(counter) + 1);\n"
+            "    tick(n - 1)\n"
+            "}\n"
+            "def main(): Void = printLn(intToStr(tick(5)))\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        old_glob_bin = tmp / ("b1_old_glob.exe" if sys.platform == "win32" else "b1_old_glob")
+        r_og_build = run([geisha, "--dev", "--contracts=check", "--runtime", runtime, "-o", str(old_glob_bin), str(old_glob_src)])
+        assert r_og_build.returncode == 0, f"B1 old_global build failed:\n{r_og_build.stdout}\n{r_og_build.stderr}"
+        r_og_run = run([str(old_glob_bin)])
+        assert r_og_run.returncode != 0 and "Contract error: ensures violated" in (r_og_run.stdout + r_og_run.stderr), (
+            f"B1 old_global expected contract failure on intermediate frame, got rc={r_og_run.returncode}:\n{r_og_run.stdout}\n{r_og_run.stderr}"
+        )
+
+        user_gs_res_src = tmp / "b1_user_gs_res.gsa"
+        user_gs_res_src.write_text(
+            "use std.str.{intToStr}\n"
+            "def f(n: Int): Int = {\n"
+            "    let __gs_res = if (n == 0) 0 else f(n - 1);\n"
+            "    __gs_res + 1\n"
+            "}\n"
+            "def fCtrl(n: Int): Int = {\n"
+            "    let answer = if (n == 0) 0 else fCtrl(n - 1);\n"
+            "    answer + 1\n"
+            "}\n"
+            "def main(): Void = printLn(intToStr(f(3)) + \",\" + intToStr(fCtrl(3)))\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        for tag, flags in [
+            ("dev_erase", ["--dev"]),
+            ("dev_check", ["--dev", "--contracts=check"]),
+            ("opt_erase", []),
+            ("opt_check", ["--contracts=check"]),
+        ]:
+            u_bin = tmp / (f"b1_u_{tag}.exe" if sys.platform == "win32" else f"b1_u_{tag}")
+            r_u_build = run([geisha, *flags, "--runtime", runtime, "-o", str(u_bin), str(user_gs_res_src)])
+            assert r_u_build.returncode == 0, f"B1 user_gs_res {tag} build failed:\n{r_u_build.stdout}\n{r_u_build.stderr}"
+            r_u_run = run([str(u_bin)])
+            assert r_u_run.returncode == 0 and r_u_run.stdout.strip() == "4,4", (
+                f"B1 user_gs_res {tag} run failed (rc={r_u_run.returncode}):\nstdout={r_u_run.stdout}\nstderr={r_u_run.stderr}"
+            )
+
+        for var_name, src_name in [("__gs_res", "b1_user_gs_res_assert.gsa"), ("answer", "b1_user_answer_assert.gsa")]:
+            ua_src = tmp / src_name
+            ua_src.write_text(
+                "use std.str.{intToStr}\n"
+                "def counter: Cell Int = cellNew(0)\n"
+                "def tick(): Bool = {\n"
+                "    let c = cellGet(counter) + 1;\n"
+                "    cellSet(counter, c);\n"
+                "    c != 2\n"
+                "}\n"
+                "def f(n: Int): Int = {\n"
+                f"    let {var_name} = if (n == 0) 0 else f(n - 1);\n"
+                "    assert(tick());\n"
+                f"    {var_name}\n"
+                "}\n"
+                "def main(): Void = printLn(intToStr(f(3)))\n",
+                encoding="utf-8",
+                newline="\n",
+            )
+            for tag, flags in [
+                ("dev_check", ["--dev", "--contracts=check"]),
+                ("opt_check", ["--contracts=check"]),
+            ]:
+                ua_bin = tmp / (f"b1_ua_{var_name}_{tag}.exe" if sys.platform == "win32" else f"b1_ua_{var_name}_{tag}")
+                r_ua_build = run([geisha, *flags, "--runtime", runtime, "-o", str(ua_bin), str(ua_src)])
+                assert r_ua_build.returncode == 0, f"B1 {var_name} assert {tag} build failed:\n{r_ua_build.stdout}\n{r_ua_build.stderr}"
+                r_ua_run = run([str(ua_bin)])
+                assert r_ua_run.returncode != 0 and "assert violated" in (r_ua_run.stdout + r_ua_run.stderr), (
+                    f"B1 {var_name} assert {tag} expected assert failure, got rc={r_ua_run.returncode}:\nstdout={r_ua_run.stdout}\nstderr={r_ua_run.stderr}"
+                )
+        print("PASS [b1_tailrec_contract_loop]: 200k contracted tailrec + 120k std.list (512KiB stack) under --dev and --contracts=check, plus ensures failure")
 
 
 if __name__ == "__main__":
