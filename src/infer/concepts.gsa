@@ -7,7 +7,7 @@ use std.list.{listRev, listAppend, listLen}
 use std.control.{fmap}
 use std.vec.{Vec, vecNew, vecPush, vecLen, vecGetOr}
 use std.map.{Map, mapNew, mapGet, mapInsert, mapContains}
-use std.str.{intToStr, strStartsWith, strEndsWith}
+use std.str.{intToStr, strJoin, strStartsWith, strEndsWith}
 use ast.{
     Span, emptySpan,
     Visibility, VisPublic,
@@ -1929,9 +1929,70 @@ def joinPrettyTypeListStr(ts: List Type): String = match ts {
     Cons(t, r) -> prettyType(t) + ", " + joinPrettyTypeListStr(r),
 }
 
+def overlapZonk(sub: Map String Type, ty: Type): Type = match overlapResolve(sub, ty) {
+    TyVoid -> TyVoid,
+    TyCon(n) -> TyCon(n),
+    TyVar(v) -> TyVar(v),
+    TyComp(b, a) -> TyComp(overlapZonk(sub, b), overlapZonk(sub, a)),
+    TyTuple(es) -> TyTuple(overlapZonkList(sub, es)),
+    TyArr(m, ps, r) -> TyArr(overlapZonk(sub, m), overlapZonkList(sub, ps), overlapZonk(sub, r)),
+}
+
+def overlapZonkList(sub: Map String Type, ts: List Type): List Type = match ts {
+    Nil -> Nil,
+    Cons(h, t) -> Cons(overlapZonk(sub, h), overlapZonkList(sub, t)),
+}
+
+def projectFunDepArgs(paramNames: List String, args: List Type, wanted: List String): List Type = {
+    let pmap = buildPairMap(paramNames, args);
+    let outRev = cellNew(Nil);
+    let cur = cellNew(wanted);
+    while (match cellGet(cur) { Nil -> false, _ -> true }) {
+        match cellGet(cur) {
+            Cons(w, r) -> {
+                let ty = match mapGet(pmap, w) {
+                    Some(t) -> t,
+                    None -> TyVoid,
+                };
+                cellSet(outRev, Cons(ty, cellGet(outRev)));
+                cellSet(cur, r)
+            },
+            Nil -> (),
+        }
+    };
+    listRev(cellGet(outRev))
+}
+
+def checkFunDepCoherencePair(cinfo: ConceptInfo, ts1: List Type, ts2: List Type): Option FunDep = {
+    let r1 = renameTypeListForOverlap(ts1, "$ovL_");
+    let r2 = renameTypeListForOverlap(ts2, "$ovR_");
+    let cur = cellNew(cinfo.fundeps);
+    let conflict: Cell (Option FunDep) = cellNew(None);
+    while (match (cellGet(cur), cellGet(conflict)) { (Cons(_, _), None) -> true, _ -> false }) {
+        match cellGet(cur) {
+            Cons(fd, r) -> {
+                let lhs1 = projectFunDepArgs(cinfo.typeParams, r1, fd.fdLhs);
+                let lhs2 = projectFunDepArgs(cinfo.typeParams, r2, fd.fdLhs);
+                let sub: Map String Type = mapNew();
+                if (overlapUnifyLists(sub, lhs1, lhs2)) {
+                    let rhs1 = overlapZonkList(sub, projectFunDepArgs(cinfo.typeParams, r1, fd.fdRhs));
+                    let rhs2 = overlapZonkList(sub, projectFunDepArgs(cinfo.typeParams, r2, fd.fdRhs));
+                    if (!typeListsEqual(rhs1, rhs2)) {
+                        cellSet(conflict, Some(fd))
+                    } else ()
+                } else ();
+                cellSet(cur, r)
+            },
+            Nil -> (),
+        }
+    };
+    cellGet(conflict)
+}
+
 def checkInstanceOverlap(
     existingInsts: List InstanceInfo,
     cname: String,
+    cinfo: ConceptInfo,
     newArgs: List Type,
     sp: Span
 ): Result Void String = {
@@ -1939,13 +2000,24 @@ def checkInstanceOverlap(
     while (match cellGet(cur) { Nil -> false, _ -> true }) {
         match cellGet(cur) {
             Cons(inst, r) -> {
-                if (inst.conceptName == cname && instancesOverlap(inst.targetTypes, newArgs)) {
-                    returnPatErr(
-                        sp,
-                        "Overlapping instance for concept '" + prettySymbolName(cname) + "' ("
-                            + joinPrettyTypeListStr(newArgs) + ") conflicts with existing instance ("
-                            + joinPrettyTypeListStr(inst.targetTypes) + ")"
-                    )?
+                if (inst.conceptName == cname) {
+                    if (instancesOverlap(inst.targetTypes, newArgs)) {
+                        returnPatErr(
+                            sp,
+                            "Overlapping instance for concept '" + prettySymbolName(cname) + "' ("
+                                + joinPrettyTypeListStr(newArgs) + ") conflicts with existing instance ("
+                                + joinPrettyTypeListStr(inst.targetTypes) + ")"
+                        )?
+                    } else match checkFunDepCoherencePair(cinfo, inst.targetTypes, newArgs) {
+                        Some(fd) -> returnPatErr(
+                            sp,
+                            "Functional dependency conflict for concept '" + prettySymbolName(cname) + "' ("
+                                + joinPrettyTypeListStr(newArgs) + ") conflicts with existing instance ("
+                                + joinPrettyTypeListStr(inst.targetTypes) + ") on "
+                                + strJoin(fd.fdLhs, " ") + " -> " + strJoin(fd.fdRhs, " ")
+                        )?,
+                        None -> (),
+                    }
                 } else ();
                 cellSet(cur, r)
             },
@@ -2080,19 +2152,19 @@ pub def inferPass4Instances(ctx: InferCtx, rawDefs: List Def): Result (List Def)
                             while (match cellGet(cm) { Nil -> false, _ -> true }) {
                                 match cellGet(cm) {
                                     Cons((expectedName, expectedScm), rm) -> {
-                                        let resolvedBodyOpt: Option Form = match findMatchingMethodImpl(effectiveImpls, expectedName) {
-                                            Some(mi) -> Some(mi.implBody),
+                                        let resolvedBodyOpt: Option (Form, String) = match findMatchingMethodImpl(effectiveImpls, expectedName) {
+                                            Some(mi) -> Some((mi.implBody, modulePrefixOf(d.ident))),
                                             None -> match mapGet(cinfo.defaultImpls, expectedName) {
-                                                Some(defBody) -> Some(substFormTypeAnnotations(defBody, paramSub)),
+                                                Some(defBody) -> Some((substFormTypeAnnotations(defBody, paramSub), modulePrefixOf(cname))),
                                                 None -> None,
                                             },
                                         };
                                         match resolvedBodyOpt {
                                             None -> returnPatErr(d.dpos, "Instance of '" + cname + "' missing method '" + expectedName + "'")?,
-                                            Some(implBodyForm) -> {
+                                            Some((implBodyForm, ownerMod)) -> {
                                                 let mangledFn = "__inst_" + replaceDots(cname) + "_" + mangledArgs + "_" + expectedName;
                                                 mapInsert(implMap, expectedName, mangledFn);
-                                                mapInsert(ctx.defModOwner, mangledFn, modulePrefixOf(d.ident));
+                                                mapInsert(ctx.defModOwner, mangledFn, ownerMod);
                                                 let instBodyTy = applyExplicitSubst(schemeBody(expectedScm), paramSub);
                                                 let mTvs = cellNew(cellGet(instTvs));
                                                 let cf = cellNew(ftvOrdered(instBodyTy));
@@ -2132,7 +2204,7 @@ pub def inferPass4Instances(ctx: InferCtx, rawDefs: List Def): Result (List Def)
                             };
 
                             // Coherence / overlap check against all previously registered instances (builtin + user)
-                            checkInstanceOverlap(cellGet(ctx.instanceReg), cname, expArgsFinal, d.dpos)?;
+                            checkInstanceOverlap(cellGet(ctx.instanceReg), cname, cinfo, expArgsFinal, d.dpos)?;
 
                             let instInfo = MkInstanceInfo {
                                 conceptName: cname,
