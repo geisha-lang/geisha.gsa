@@ -10200,7 +10200,58 @@ fi
 echo "PASS [null_poly_wrap_trap]: polymorphic wrap(getNull()) trapped consistently in --dev and -O2 under --contracts=check"
 PASS=$((PASS + 1))
 
-# Astra PR #80 regression 3: extern data struct with Option Ptr field C ABI round-trip (size, align, offset)
+# Astra PR #80 Round 2 regression 1 & 2:
+# - normal function nullable(ptrNull()) accepted
+# - named-field Full { raw: ptrNull() } rejected at compile time
+# - erase-mode --dev and -O2 match identically on dynamic null payload
+cat > "$TMP_DIR/null_normalizer_ok.gsa" << 'EOF'
+use std.option.{Option, Some, None}
+use std.str.intToStr
+def nullable(p: Ptr): Option Ptr = if (ptrIsNull(p)) None else Some(p)
+def main(): Void = {
+    let a = match nullable(ptrNull()) { None -> 0, Some(_) -> 1 };
+    let b = match nullable(ptrAllocBytes(8)) { None -> 0, Some(_) -> 1 };
+    printLn(intToStr(a) + "|" + intToStr(b))
+}
+EOF
+"$GEISHA_BIN" check "$TMP_DIR/null_normalizer_ok.gsa" >/dev/null
+"$GEISHA_BIN" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/null_normalizer_ok$EXE_EXT" "$TMP_DIR/null_normalizer_ok.gsa"
+assert_eq "null_normalizer_ok" "0|1" "$("$TMP_DIR/null_normalizer_ok$EXE_EXT")"
+
+cat > "$TMP_DIR/null_named_ctor_err.gsa" << 'EOF'
+data Ref { Empty, Full { raw: Ptr } }
+def main(): Void = {
+    let _: Ref = Full { raw: ptrNull() };
+    ()
+}
+EOF
+if "$GEISHA_BIN" check "$TMP_DIR/null_named_ctor_err.gsa" >/dev/null 2>"$TMP_DIR/null_named_ctor_err.err"; then
+    echo "FAIL [null_named_ctor_err]: expected compile-time error for Full { raw: ptrNull() }" >&2
+    exit 1
+fi
+echo "PASS [null_named_ctor_err]: rejected named-field niche constructor Full { raw: ptrNull() } at compile time"
+PASS=$((PASS + 1))
+
+cat > "$TMP_DIR/null_erase_parity.gsa" << 'EOF'
+use std.option.{Option, Some, None}
+use std.str.intToStr
+data Ref { Empty, Full { raw: Ptr } }
+def getNull(): Ptr = ptrNull()
+def wrap(x: a): Option a = Some(x)
+def main(): Void = {
+    let a = match wrap(getNull()) { Some(_) -> 1, None -> 0 };
+    let b = match Full { raw: getNull() } { Full { raw: _ } -> 1, Empty -> 0 };
+    printLn(intToStr(a) + "|" + intToStr(b))
+}
+EOF
+"$GEISHA_BIN" --dev --contracts=erase --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/null_erase_dev$EXE_EXT" "$TMP_DIR/null_erase_parity.gsa"
+"$GEISHA_BIN" --contracts=erase --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/null_erase_opt$EXE_EXT" "$TMP_DIR/null_erase_parity.gsa"
+ERASE_DEV="$("$TMP_DIR/null_erase_dev$EXE_EXT")"
+ERASE_OPT="$("$TMP_DIR/null_erase_opt$EXE_EXT")"
+assert_eq "null_erase_parity_dev" "0|0" "$ERASE_DEV"
+assert_eq "null_erase_parity_opt" "$ERASE_DEV" "$ERASE_OPT"
+
+# Astra PR #80 regression 3: extern data struct with Option Ptr & non-generic Ref C ABI round-trip (size, align, offset)
 cat > "$TMP_DIR/opt_ptr_cstruct_shim.c" << 'EOF'
 #include <stddef.h>
 #include <stdint.h>
@@ -10214,27 +10265,37 @@ int32_t gs_test_packet_check(GsPacket pkt) {
     return sz_ok + null_bit + pkt.kind;
 }
 EOF
-$CC $HOST_TARGET -O2 -c "$TMP_DIR/opt_ptr_cstruct_shim.c" -o "$TMP_DIR/opt_ptr_cstruct_shim.o"
 cat > "$TMP_DIR/opt_ptr_cstruct.gsa" << 'EOF'
 use std.option.{Option, Some, None}
 use std.str.intToStr
+
+data Ref { Empty, Full(Ptr) }
 
 extern data Packet {
     kind: Int,
     p: Option Ptr,
 }
 
+extern data PacketRef {
+    kind: Int,
+    r: Ref,
+}
+
 extern noalloc "gs_test_packet_check" def c_packet_check(pkt: Packet): Int
+extern noalloc "gs_test_packet_check" def c_packet_ref_check(pkt: PacketRef): Int
 
 def main(): Void = {
     let a = c_packet_check(Packet { kind: 3, p: None });
     let buf = ptrAllocBytes(8);
     let b = c_packet_check(Packet { kind: 4, p: Some(buf) });
-    printLn(intToStr(a) + "|" + intToStr(b))
+    let c = c_packet_ref_check(PacketRef { kind: 5, r: Empty });
+    let d = c_packet_ref_check(PacketRef { kind: 6, r: Full(buf) });
+    printLn(intToStr(a) + "|" + intToStr(b) + "|" + intToStr(c) + "|" + intToStr(d))
 }
 EOF
-"$GEISHA_BIN" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/opt_ptr_cstruct$EXE_EXT" "$TMP_DIR/opt_ptr_cstruct.gsa" "$TMP_DIR/opt_ptr_cstruct_shim.o"
-assert_eq "opt_ptr_cstruct_cabi" "113|124" "$("$TMP_DIR/opt_ptr_cstruct$EXE_EXT")"
+"$GEISHA_BIN" -e -o "$TMP_DIR/opt_ptr_cstruct.ll" "$TMP_DIR/opt_ptr_cstruct.gsa"
+$CC $HOST_CC_TARGET -O2 -Wno-override-module -x ir "$TMP_DIR/opt_ptr_cstruct.ll" -x c "$TMP_DIR/opt_ptr_cstruct_shim.c" -x none "$GEISHA_RUNTIME" $HOST_CC_PTHREAD $HOST_CC_LIBS -o "$TMP_DIR/opt_ptr_cstruct$EXE_EXT"
+assert_eq "opt_ptr_cstruct_cabi" "113|124|115|126" "$("$TMP_DIR/opt_ptr_cstruct$EXE_EXT")"
 
 # Astra PR #80 regression 4: ptrCopyBytes/ptrCopyFromStr null traps & source-order arg evaluation
 cat > "$TMP_DIR/null_copy_and_order.gsa" << 'EOF'
@@ -10322,7 +10383,7 @@ EOF
     echo "PASS [js_ptr_to_int]: JS ptrToInt evaluates once and rejects non-null buffer pointers"
     PASS=$((PASS + 1))
 
-    if [ -f "$WASM_RT" ]; then
+    if [ -f "./build/wasm_rt.o" ]; then
         cat > "$TMP_DIR/wasm32_ptr_from_int.gsa" << 'EOF'
 use std.option.{Option, Some, None}
 use sys.ffi.ptrFromInt
@@ -10331,7 +10392,7 @@ pub def checkAddr(a: Int64): Int = match ptrFromInt(a) {
     Some(_) -> 1,
 }
 EOF
-        "$GEISHA_BIN" --target wasm32 --opt 0 -o "$TMP_DIR/wasm32_ptr_from_int.wasm" "$TMP_DIR/wasm32_ptr_from_int.gsa"
+        "$GEISHA_BIN" --target wasm32 --opt 0 --runtime ./build/wasm_rt.o -o "$TMP_DIR/wasm32_ptr_from_int.wasm" "$TMP_DIR/wasm32_ptr_from_int.gsa"
         WASM32_OUT="$(node -e '
             const fs = require("fs");
             const mod = new WebAssembly.Module(fs.readFileSync(process.argv[1]));

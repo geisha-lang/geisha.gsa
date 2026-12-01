@@ -1295,5 +1295,25 @@ EOF
 "$GEISHA_BIN" --dump-core "$TMP_DIR/opt_ptr_array_niche.gscore" -o "$TMP_DIR/opt_ptr_array_niche" "$TMP_DIR/opt_ptr_array_niche.gsa"
 "$TMP_DIR/opt_ptr_array_niche"
 "$CHECKER_BIN" "$TMP_DIR/opt_ptr_array_niche.gscore"
-echo "PASS [opt_ptr_array_niche_lean]: Lean geisha-check verified MutArray (Option Ptr) null-niche stride 8 / offset 0 layout"
+
+# Distinguish Option (CFnPtr ...) (16B tagged noscan) from Option Ptr (8B null-niche)
+cat > "$TMP_DIR/opt_cfnptr_array.gsa" << 'EOF'
+use std.option.{Option, Some, None}
+
+def idInt(x: Int): Int = x
+
+def main(): Void = {
+    let arr: MutArray (Option (CFnPtr (Int -> Int))) = arrayNew(4, None);
+    arraySet(arr, 1, Some(cFnPtrTyped(idInt)));
+    let _ = match arrayGet(arr, 1) {
+        Some(_) -> 1,
+        None -> 0,
+    };
+    ()
+}
+EOF
+"$GEISHA_BIN" --dump-core "$TMP_DIR/opt_cfnptr_array.gscore" -o "$TMP_DIR/opt_cfnptr_array" "$TMP_DIR/opt_cfnptr_array.gsa"
+"$TMP_DIR/opt_cfnptr_array"
+"$CHECKER_BIN" "$TMP_DIR/opt_cfnptr_array.gscore"
+echo "PASS [opt_ptr_array_niche_lean]: Lean geisha-check verified MutArray (Option Ptr) null-niche & MutArray (Option (CFnPtr ...)) 16B noscan layout"
 echo "PASS [vcg_live_cross_verification]: geisha verify --dump-core <-> Lean geisha-check --verify-vcg cross-checked (positive + fail-closed + violated ensures/divZero/entryInv + T1 local cell + T2 Int64 shift/casts + T3 mutual-rec decreases + Z6b shadowed assume + in-place compiler kernels + mixed verified def)"

@@ -161,13 +161,19 @@ def run_section(idx, title, body_lines, work_dir, base_env):
         err_raw += f"\n[run_tests_parallel] SECTION TIMED OUT after {sec_timeout}s: {title}\n"
 
     pass_count = 0
+    saw_marker = False
     out_lines = []
     for line in out_raw.splitlines():
         m = PASS_MARKER_RE.match(line)
         if m:
             pass_count = int(m.group(1))
+            saw_marker = True
         else:
             out_lines.append(line)
+
+    if rc == 0 and not saw_marker:
+        rc = 1
+        err_raw += f"\n[run_tests_parallel] SECTION EXITED WITHOUT COMPLETION MARKER: {title}\n"
 
     return idx, title, rc, dt, pass_count, "\n".join(out_lines), err_raw
 
