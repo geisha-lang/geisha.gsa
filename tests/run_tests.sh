@@ -10163,4 +10163,184 @@ EOF
 "$GEISHA_BIN" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/t_wave0_stdin$EXE_EXT" "$TMP_DIR/t_wave0_stdin.gsa"
 assert_eq "wave0_sys_io_stdin" "hello|world" "$(printf 'hello\nworld' | "$TMP_DIR/t_wave0_stdin$EXE_EXT")"
 
+# Astra PR #80 regression 1: custom null-niche ADT & polymorphic wrap(getNull()) consistent dev/release trap
+cat > "$TMP_DIR/null_custom_niche_err.gsa" << 'EOF'
+data Pick a { Have(a), Empty }
+def main(): Void = {
+    let _: Pick Ptr = Have(ptrNull());
+    ()
+}
+EOF
+if "$GEISHA_BIN" check "$TMP_DIR/null_custom_niche_err.gsa" >/dev/null 2>"$TMP_DIR/null_custom_niche_err.err"; then
+    echo "FAIL [null_custom_niche_err]: expected compile-time error for Have(ptrNull())" >&2
+    exit 1
+fi
+echo "PASS [null_custom_niche_err]: rejected custom niche constructor Have(ptrNull()) at compile time"
+PASS=$((PASS + 1))
+
+cat > "$TMP_DIR/null_poly_wrap_trap.gsa" << 'EOF'
+use std.option.{Option, Some, None}
+def getNull(): Ptr = ptrNull()
+def wrap(x: a): Option a = Some(x)
+def main(): Void = {
+    let _ = match wrap(getNull()) { Some(_) -> 1, None -> 0 };
+    ()
+}
+EOF
+"$GEISHA_BIN" --dev --contracts=check --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/null_poly_wrap_dev$EXE_EXT" "$TMP_DIR/null_poly_wrap_trap.gsa"
+"$GEISHA_BIN" --contracts=check --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/null_poly_wrap_opt$EXE_EXT" "$TMP_DIR/null_poly_wrap_trap.gsa"
+if "$TMP_DIR/null_poly_wrap_dev$EXE_EXT" >/dev/null 2>"$TMP_DIR/null_poly_wrap_dev.err"; then
+    echo "FAIL [null_poly_wrap_dev]: expected trap on wrap(getNull()) under --dev --contracts=check" >&2
+    exit 1
+fi
+if "$TMP_DIR/null_poly_wrap_opt$EXE_EXT" >/dev/null 2>"$TMP_DIR/null_poly_wrap_opt.err"; then
+    echo "FAIL [null_poly_wrap_opt]: expected trap on wrap(getNull()) under -O2 --contracts=check" >&2
+    exit 1
+fi
+echo "PASS [null_poly_wrap_trap]: polymorphic wrap(getNull()) trapped consistently in --dev and -O2 under --contracts=check"
+PASS=$((PASS + 1))
+
+# Astra PR #80 regression 3: extern data struct with Option Ptr field C ABI round-trip (size, align, offset)
+cat > "$TMP_DIR/opt_ptr_cstruct_shim.c" << 'EOF'
+#include <stddef.h>
+#include <stdint.h>
+typedef struct {
+    int32_t kind;
+    void *p;
+} GsPacket;
+int32_t gs_test_packet_check(GsPacket pkt) {
+    int32_t sz_ok = (sizeof(GsPacket) == 16 && offsetof(GsPacket, p) == 8) ? 100 : 0;
+    int32_t null_bit = (pkt.p == NULL) ? 10 : 20;
+    return sz_ok + null_bit + pkt.kind;
+}
+EOF
+$CC $HOST_TARGET -O2 -c "$TMP_DIR/opt_ptr_cstruct_shim.c" -o "$TMP_DIR/opt_ptr_cstruct_shim.o"
+cat > "$TMP_DIR/opt_ptr_cstruct.gsa" << 'EOF'
+use std.option.{Option, Some, None}
+use std.str.intToStr
+
+extern data Packet {
+    kind: Int,
+    p: Option Ptr,
+}
+
+extern noalloc "gs_test_packet_check" def c_packet_check(pkt: Packet): Int
+
+def main(): Void = {
+    let a = c_packet_check(Packet { kind: 3, p: None });
+    let buf = ptrAllocBytes(8);
+    let b = c_packet_check(Packet { kind: 4, p: Some(buf) });
+    printLn(intToStr(a) + "|" + intToStr(b))
+}
+EOF
+"$GEISHA_BIN" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/opt_ptr_cstruct$EXE_EXT" "$TMP_DIR/opt_ptr_cstruct.gsa" "$TMP_DIR/opt_ptr_cstruct_shim.o"
+assert_eq "opt_ptr_cstruct_cabi" "113|124" "$("$TMP_DIR/opt_ptr_cstruct$EXE_EXT")"
+
+# Astra PR #80 regression 4: ptrCopyBytes/ptrCopyFromStr null traps & source-order arg evaluation
+cat > "$TMP_DIR/null_copy_and_order.gsa" << 'EOF'
+def getNull(): Ptr = ptrNull()
+def sideIdx(): Int = { printLn("side_eval"); 0 }
+def main(): Void = {
+    let _ = ptrByteAt(getNull(), sideIdx());
+    ()
+}
+EOF
+"$GEISHA_BIN" --contracts=check --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/null_copy_and_order$EXE_EXT" "$TMP_DIR/null_copy_and_order.gsa"
+if "$TMP_DIR/null_copy_and_order$EXE_EXT" >"$TMP_DIR/null_order.out" 2>"$TMP_DIR/null_order.err"; then
+    echo "FAIL [null_arg_order]: expected trap on ptrByteAt(getNull(), sideIdx())" >&2
+    exit 1
+fi
+if ! grep -q "side_eval" "$TMP_DIR/null_order.out"; then
+    echo "FAIL [null_arg_order]: expected second arg sideIdx() to evaluate in source order before trap" >&2
+    exit 1
+fi
+cat > "$TMP_DIR/null_copy_src.gsa" << 'EOF'
+def getNull(): Ptr = ptrNull()
+def main(): Void = {
+    let dst = ptrAllocBytes(8);
+    ptrCopyBytes(dst, 0, getNull(), 0, 4);
+    ()
+}
+EOF
+"$GEISHA_BIN" --contracts=check --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/null_copy_src$EXE_EXT" "$TMP_DIR/null_copy_src.gsa"
+if "$TMP_DIR/null_copy_src$EXE_EXT" >/dev/null 2>"$TMP_DIR/null_copy_src.err"; then
+    echo "FAIL [null_copy_src]: expected trap on ptrCopyBytes with dynamic null src" >&2
+    exit 1
+fi
+echo "PASS [null_copy_and_order]: ptrCopyBytes dynamic null trap & source-order arg evaluation verified"
+PASS=$((PASS + 1))
+
+# Astra PR #80 regression 5: shadowed local ptrNull accepted & contract requires null-GEP rejected
+cat > "$TMP_DIR/shadow_ptrnull_ok.gsa" << 'EOF'
+use std.option.{Option, Some}
+use std.str.intToStr
+def main(): Void = {
+    let ptrNull = (n: Int) -> n + 1;
+    let opt: Option Int = Some(ptrNull(6));
+    match opt { Some(v) -> printLn(intToStr(v)), _ -> () }
+}
+EOF
+"$GEISHA_BIN" check "$TMP_DIR/shadow_ptrnull_ok.gsa" >/dev/null
+"$GEISHA_BIN" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/shadow_ptrnull_ok$EXE_EXT" "$TMP_DIR/shadow_ptrnull_ok.gsa"
+assert_eq "shadow_ptrnull_ok" "7" "$("$TMP_DIR/shadow_ptrnull_ok$EXE_EXT")"
+
+cat > "$TMP_DIR/null_in_contract_err.gsa" << 'EOF'
+def bad(x: Int): Int
+    requires ptrIsNull(ptrOffset(ptrNull(), 0))
+= x
+def main(): Void = { let _ = bad(1); () }
+EOF
+if "$GEISHA_BIN" check "$TMP_DIR/null_in_contract_err.gsa" >/dev/null 2>"$TMP_DIR/null_in_contract_err.err"; then
+    echo "FAIL [null_in_contract_err]: expected compile-time error for ptrOffset(ptrNull(), 0) inside requires" >&2
+    exit 1
+fi
+echo "PASS [null_in_contract_err]: rejected null-GEP inside requires contract"
+PASS=$((PASS + 1))
+
+# Astra PR #80 regression 6 & 7: JS ptrToInt single-eval + fail on non-null, and wasm32 ptrFromInt range check
+if command -v node >/dev/null 2>&1; then
+    cat > "$TMP_DIR/js_ptr_to_int.gsa" << 'EOF'
+def allocWithTick(c: Cell Int): Ptr = {
+    cellSet(c, cellGet(c) + 1);
+    ptrAllocBytes(8)
+}
+def main(): Void = {
+    let c = cellNew(0);
+    let _ = ptrToInt(allocWithTick(c));
+    ()
+}
+EOF
+    "$GEISHA_BIN" --target js -o "$TMP_DIR/js_ptr_to_int.mjs" "$TMP_DIR/js_ptr_to_int.gsa"
+    if node "$TMP_DIR/js_ptr_to_int.mjs" >/dev/null 2>"$TMP_DIR/js_ptr_to_int.err"; then
+        echo "FAIL [js_ptr_to_int]: expected JS ptrToInt on non-null allocation to throw" >&2
+        exit 1
+    fi
+    if ! grep -q "ptrToInt is not supported for non-null JS buffer pointers" "$TMP_DIR/js_ptr_to_int.err"; then
+        echo "FAIL [js_ptr_to_int]: unexpected JS error message" >&2
+        exit 1
+    fi
+    echo "PASS [js_ptr_to_int]: JS ptrToInt evaluates once and rejects non-null buffer pointers"
+    PASS=$((PASS + 1))
+
+    if [ -f "$WASM_RT" ]; then
+        cat > "$TMP_DIR/wasm32_ptr_from_int.gsa" << 'EOF'
+use std.option.{Option, Some, None}
+use sys.ffi.ptrFromInt
+pub def checkAddr(a: Int64): Int = match ptrFromInt(a) {
+    None -> 0,
+    Some(_) -> 1,
+}
+EOF
+        "$GEISHA_BIN" --target wasm32 --opt 0 -o "$TMP_DIR/wasm32_ptr_from_int.wasm" "$TMP_DIR/wasm32_ptr_from_int.gsa"
+        WASM32_OUT="$(node -e '
+            const fs = require("fs");
+            const mod = new WebAssembly.Module(fs.readFileSync(process.argv[1]));
+            const inst = new WebAssembly.Instance(mod, { env: {}, wasi_snapshot_preview1: { fd_write: () => 0, proc_exit: () => {} } });
+            const f = inst.exports.checkAddr;
+            console.log([f(0n), f(1n), f(4294967296n), f(-1n)].join(","));
+        ' "$TMP_DIR/wasm32_ptr_from_int.wasm")"
+        assert_eq "wasm32_ptr_from_int_range" "0,1,0,0" "$WASM32_OUT"
+    fi
+fi
+
 echo "All $PASS end-to-end test suites passed!"

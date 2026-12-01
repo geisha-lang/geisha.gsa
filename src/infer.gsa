@@ -2159,21 +2159,70 @@ def removeNamedPatNullVars(xs: List String, fs: List (String, Pattern, Span, Boo
     Cons((_, p, _, _), r) -> removeNamedPatNullVars(removePatNullVars(xs, p), r),
 }
 
-def isKnownNullPtrForm(f: Form, nullVars: List String): Bool = match f.node {
-    ExApply(c, _) -> match c.node {
-        ExVar(nm) -> nm == "ptrNull",
+def isSubstPtrSingleField(ts: List Type, sub: Map String Type): Bool = match ts {
+    Cons(ft, Nil) -> match applyExplicitSubst(ft, sub) {
+        TyCon("Ptr") -> true,
         _ -> false,
     },
-    ExVar(vn) -> listContainsStr(nullVars, vn),
     _ -> false,
 }
 
-def checkNullPtrSafetyInList(fs: List Form, nullVars: List String): Result Void String = {
+def isNullNicheAdtType(adtReg: Map String AdtInfo, ty: Type): Bool = {
+    let (h, targs) = unrollTyComp(ty, Nil);
+    match h {
+        TyCon(n) -> match mapGet(adtReg, n) {
+            Some(ai) if (!ai.isCStruct) -> match ai.variants {
+                Cons(v0, Cons(v1, Nil)) -> {
+                    let sub = buildPairMap(ai.typeParams, targs);
+                    (match v0.fieldTypes { Nil -> true, _ -> false } && isSubstPtrSingleField(v1.fieldTypes, sub))
+                    || (match v1.fieldTypes { Nil -> true, _ -> false } && isSubstPtrSingleField(v0.fieldTypes, sub))
+                },
+                _ -> false,
+            },
+            _ -> false,
+        },
+        _ -> false,
+    }
+}
+
+def isPtrScheme(scm: Scheme): Bool = match schemeBody(scm) {
+    TyCon("Ptr") -> true,
+    _ -> false,
+}
+
+def addPatBoundNames(xs: List String, p: Pattern): List String = match p {
+    PatVar(vn, _) -> Cons(vn, xs),
+    PatTuple(ps) -> addPatListBoundNames(xs, ps),
+    PatCtor(_, ps) -> addPatListBoundNames(xs, ps),
+    PatStruct(_, fs) -> addNamedPatBoundNames(xs, fs),
+    _ -> xs,
+}
+
+def addPatListBoundNames(xs: List String, ps: List Pattern): List String = match ps {
+    Nil -> xs,
+    Cons(p, r) -> addPatListBoundNames(addPatBoundNames(xs, p), r),
+}
+
+def addNamedPatBoundNames(xs: List String, fs: List (String, Pattern, Span, Bool)): List String = match fs {
+    Nil -> xs,
+    Cons((_, p, _, _), r) -> addNamedPatBoundNames(addPatBoundNames(xs, p), r),
+}
+
+def isKnownNullPtrForm(f: Form, nullVars: List String, shadowed: List String): Bool = match f.node {
+    ExApply(c, args) -> match (c.node, args) {
+        (ExVar(nm), Nil) -> nm == "ptrNull" && !listContainsStr(shadowed, "ptrNull") && isPtrScheme(f.ty),
+        _ -> false,
+    },
+    ExVar(vn) -> listContainsStr(nullVars, vn) && isPtrScheme(f.ty),
+    _ -> false,
+}
+
+def checkNullPtrSafetyInList(ctx: InferCtx, fs: List Form, nullVars: List String, shadowed: List String): Result Void String = {
     let cur = cellNew(fs);
     while (match cellGet(cur) { Nil -> false, _ -> true }) {
         match cellGet(cur) {
             Cons(h, r) -> {
-                checkNullPtrSafetyInForm(h, nullVars)?;
+                checkNullPtrSafetyInForm(ctx, h, nullVars, shadowed)?;
                 cellSet(cur, r)
             },
             Nil -> (),
@@ -2182,12 +2231,12 @@ def checkNullPtrSafetyInList(fs: List Form, nullVars: List String): Result Void 
     Ok(())
 }
 
-def checkNullPtrSafetyInNamed(fs: List (String, Form), nullVars: List String): Result Void String = {
+def checkNullPtrSafetyInNamed(ctx: InferCtx, fs: List (String, Form), nullVars: List String, shadowed: List String): Result Void String = {
     let cur = cellNew(fs);
     while (match cellGet(cur) { Nil -> false, _ -> true }) {
         match cellGet(cur) {
             Cons((_, h), r) -> {
-                checkNullPtrSafetyInForm(h, nullVars)?;
+                checkNullPtrSafetyInForm(ctx, h, nullVars, shadowed)?;
                 cellSet(cur, r)
             },
             Nil -> (),
@@ -2196,16 +2245,16 @@ def checkNullPtrSafetyInNamed(fs: List (String, Form), nullVars: List String): R
     Ok(())
 }
 
-def checkNullPtrSafetyInForm(f: Form, nullVars: List String): Result Void String = match f.node {
+def checkNullPtrSafetyInForm(ctx: InferCtx, f: Form, nullVars: List String, shadowed: List String): Result Void String = match f.node {
     ExApply(c, args) -> {
-        checkNullPtrSafetyInForm(c, nullVars)?;
-        checkNullPtrSafetyInList(args, nullVars)?;
+        checkNullPtrSafetyInForm(ctx, c, nullVars, shadowed)?;
+        checkNullPtrSafetyInList(ctx, args, nullVars, shadowed)?;
         match c.node {
             ExVar(nm) ->
-                if (isNullDisallowedPtrBuiltin(nm)) {
+                if (!listContainsStr(shadowed, nm) && isNullDisallowedPtrBuiltin(nm)) {
                     match args {
                         Cons(a0, rest0) -> {
-                            if (isKnownNullPtrForm(a0, nullVars)) {
+                            if (isKnownNullPtrForm(a0, nullVars, shadowed)) {
                                 Err(formatSpanDiagHint(
                                     "Null pointer error",
                                     f.pos,
@@ -2214,7 +2263,7 @@ def checkNullPtrSafetyInForm(f: Form, nullVars: List String): Result Void String
                                 ))
                             } else if (nm == "ptrCopyBytes" || nm == "ptrCopyBytes64") {
                                 match rest0 {
-                                    Cons(_, Cons(a2, _)) if (isKnownNullPtrForm(a2, nullVars)) ->
+                                    Cons(_, Cons(a2, _)) if (isKnownNullPtrForm(a2, nullVars, shadowed)) ->
                                         Err(formatSpanDiagHint(
                                             "Null pointer error",
                                             f.pos,
@@ -2227,14 +2276,14 @@ def checkNullPtrSafetyInForm(f: Form, nullVars: List String): Result Void String
                         },
                         Nil -> Ok(()),
                     }
-                } else if (nm == "Some" || nm == "std.option.Some") {
+                } else if (!listContainsStr(shadowed, nm) && isNullNicheAdtType(ctx.adtReg, schemeBody(f.ty))) {
                     match args {
-                        Cons(a0, Nil) if (isKnownNullPtrForm(a0, nullVars)) ->
+                        Cons(a0, Nil) if (isKnownNullPtrForm(a0, nullVars, shadowed)) ->
                             Err(formatSpanDiagHint(
                                 "Null pointer error",
                                 f.pos,
-                                "cannot wrap `ptrNull()` in `Some`",
-                                "`Option Ptr` uses a zero-cost null-pointer niche where `None` represents null; use `None` instead of `Some(ptrNull())`"
+                                "cannot wrap `ptrNull()` in `" + nm + "`",
+                                "null-pointer niche types like `Option Ptr` represent null with their empty variant (`None`); use the empty variant instead of passing `ptrNull()`"
                             )),
                         _ -> Ok(()),
                     }
@@ -2243,39 +2292,43 @@ def checkNullPtrSafetyInForm(f: Form, nullVars: List String): Result Void String
         }
     },
     ExLet(vd, v, b) -> {
-        checkNullPtrSafetyInForm(v, nullVars)?;
+        checkNullPtrSafetyInForm(ctx, v, nullVars, shadowed)?;
         let vn = vd.vname;
+        let nextShadow = Cons(vn, shadowed);
         let nextNulls =
-            if (isKnownNullPtrForm(v, nullVars)) Cons(vn, removeNullVar(nullVars, vn))
+            if (isKnownNullPtrForm(v, nullVars, shadowed)) Cons(vn, removeNullVar(nullVars, vn))
             else removeNullVar(nullVars, vn);
-        checkNullPtrSafetyInForm(b, nextNulls)
+        checkNullPtrSafetyInForm(ctx, b, nextNulls, nextShadow)
     },
     ExAbs(ps, _, b) -> {
         let nextNulls = cellNew(nullVars);
+        let nextShadow = cellNew(shadowed);
         let cp = cellNew(ps);
         while (match cellGet(cp) { Nil -> false, _ -> true }) {
             match cellGet(cp) {
                 Cons(pvd, r) -> {
                     cellSet(nextNulls, removeNullVar(cellGet(nextNulls), pvd.vname));
+                    cellSet(nextShadow, Cons(pvd.vname, cellGet(nextShadow)));
                     cellSet(cp, r)
                 },
                 Nil -> (),
             }
         };
-        checkNullPtrSafetyInForm(b, cellGet(nextNulls))
+        checkNullPtrSafetyInForm(ctx, b, cellGet(nextNulls), cellGet(nextShadow))
     },
     ExMatch(scrut, arms) -> {
-        checkNullPtrSafetyInForm(scrut, nullVars)?;
+        checkNullPtrSafetyInForm(ctx, scrut, nullVars, shadowed)?;
         let cur = cellNew(arms);
         while (match cellGet(cur) { Nil -> false, _ -> true }) {
             match cellGet(cur) {
                 Cons(a, r) -> {
                     let armNulls = removePatNullVars(nullVars, a.pat);
+                    let armShadow = addPatBoundNames(shadowed, a.pat);
                     match a.guard {
-                        Some(g) -> checkNullPtrSafetyInForm(g, armNulls)?,
+                        Some(g) -> checkNullPtrSafetyInForm(ctx, g, armNulls, armShadow)?,
                         None -> (),
                     };
-                    checkNullPtrSafetyInForm(a.body, armNulls)?;
+                    checkNullPtrSafetyInForm(ctx, a.body, armNulls, armShadow)?;
                     cellSet(cur, r)
                 },
                 Nil -> (),
@@ -2283,22 +2336,46 @@ def checkNullPtrSafetyInForm(f: Form, nullVars: List String): Result Void String
         };
         Ok(())
     },
-    ExTuple(es) -> checkNullPtrSafetyInList(es, nullVars),
-    ExList(es) -> checkNullPtrSafetyInList(es, nullVars),
-    ExBlock(es) -> checkNullPtrSafetyInList(es, nullVars),
-    ExStructInit(_, fs) -> checkNullPtrSafetyInNamed(fs, nullVars),
-    ExBin(_, l, r) -> { checkNullPtrSafetyInForm(l, nullVars)?; checkNullPtrSafetyInForm(r, nullVars) },
-    ExUn(_, e) -> checkNullPtrSafetyInForm(e, nullVars),
-    ExField(e, _) -> checkNullPtrSafetyInForm(e, nullVars),
-    ExTry(e) -> checkNullPtrSafetyInForm(e, nullVars),
+    ExTuple(es) -> checkNullPtrSafetyInList(ctx, es, nullVars, shadowed),
+    ExList(es) -> checkNullPtrSafetyInList(ctx, es, nullVars, shadowed),
+    ExBlock(es) -> checkNullPtrSafetyInList(ctx, es, nullVars, shadowed),
+    ExStructInit(_, fs) -> checkNullPtrSafetyInNamed(ctx, fs, nullVars, shadowed),
+    ExBin(_, l, r) -> { checkNullPtrSafetyInForm(ctx, l, nullVars, shadowed)?; checkNullPtrSafetyInForm(ctx, r, nullVars, shadowed) },
+    ExUn(_, e) -> checkNullPtrSafetyInForm(ctx, e, nullVars, shadowed),
+    ExField(e, _) -> checkNullPtrSafetyInForm(ctx, e, nullVars, shadowed),
+    ExTry(e) -> checkNullPtrSafetyInForm(ctx, e, nullVars, shadowed),
     ExIf(c, t, e) -> {
-        checkNullPtrSafetyInForm(c, nullVars)?;
-        checkNullPtrSafetyInForm(t, nullVars)?;
-        checkNullPtrSafetyInForm(e, nullVars)
+        checkNullPtrSafetyInForm(ctx, c, nullVars, shadowed)?;
+        checkNullPtrSafetyInForm(ctx, t, nullVars, shadowed)?;
+        checkNullPtrSafetyInForm(ctx, e, nullVars, shadowed)
     },
-    ExWhile(c, b) -> { checkNullPtrSafetyInForm(c, nullVars)?; checkNullPtrSafetyInForm(b, nullVars) },
-    ExContract(_, b) -> checkNullPtrSafetyInForm(b, nullVars),
-    ExLoopContract(_, _, b) -> checkNullPtrSafetyInForm(b, nullVars),
+    ExWhile(c, b) -> { checkNullPtrSafetyInForm(ctx, c, nullVars, shadowed)?; checkNullPtrSafetyInForm(ctx, b, nullVars, shadowed) },
+    ExContract(fc, b) -> {
+        let cr = cellNew(fc.fcRequires);
+        while (match cellGet(cr) { Nil -> false, _ -> true }) {
+            match cellGet(cr) { Cons((_, e), r) -> { checkNullPtrSafetyInForm(ctx, e, nullVars, shadowed)?; cellSet(cr, r) }, Nil -> () }
+        };
+        let cd = cellNew(fc.fcDecreases);
+        while (match cellGet(cd) { Nil -> false, _ -> true }) {
+            match cellGet(cd) { Cons((_, e), r) -> { checkNullPtrSafetyInForm(ctx, e, nullVars, shadowed)?; cellSet(cd, r) }, Nil -> () }
+        };
+        let ce = cellNew(fc.fcEnsures);
+        while (match cellGet(ce) { Nil -> false, _ -> true }) {
+            match cellGet(ce) { Cons(ec, r) -> { checkNullPtrSafetyInForm(ctx, ec.ecExpr, nullVars, shadowed)?; cellSet(ce, r) }, Nil -> () }
+        };
+        checkNullPtrSafetyInForm(ctx, b, nullVars, shadowed)
+    },
+    ExLoopContract(invs, decs, b) -> {
+        let ci = cellNew(invs);
+        while (match cellGet(ci) { Nil -> false, _ -> true }) {
+            match cellGet(ci) { Cons((_, e), r) -> { checkNullPtrSafetyInForm(ctx, e, nullVars, shadowed)?; cellSet(ci, r) }, Nil -> () }
+        };
+        let cd = cellNew(decs);
+        while (match cellGet(cd) { Nil -> false, _ -> true }) {
+            match cellGet(cd) { Cons((_, e), r) -> { checkNullPtrSafetyInForm(ctx, e, nullVars, shadowed)?; cellSet(cd, r) }, Nil -> () }
+        };
+        checkNullPtrSafetyInForm(ctx, b, nullVars, shadowed)
+    },
     _ -> Ok(()),
 }
 
@@ -3981,7 +4058,9 @@ def checkCStructFieldType(ctx: InferCtx, rawTy: Type, visiting: List String, sp:
             },
         TyComp(TyCon("GCHandle"), _) -> Ok(()),
         TyComp(TyCon("CFnPtr"), _) -> Ok(()),
-        _ -> Err(formatSpanDiag("Type error", sp, "'extern data' '" + ownerName + "' field type '" + typeToString(rawTy) + "' is not a valid C ABI type")),
+        _ ->
+            if (isNullNicheAdtType(ctx.adtReg, ty)) Ok(())
+            else Err(formatSpanDiag("Type error", sp, "'extern data' '" + ownerName + "' field type '" + typeToString(rawTy) + "' is not a valid C ABI type")),
     }
 }
 
@@ -4450,7 +4529,7 @@ pub def inferProgram(rawDefs: List Def): Result InferOutput String = {
                     ItForm(f) -> {
                         let zf = zonkForm(ctx.subst, f);
                         checkExhaustivenessInForm(ctx, zf)?;
-                        checkNullPtrSafetyInForm(zf, Nil)?;
+                        checkNullPtrSafetyInForm(ctx, zf, Nil, Nil)?;
                         if (hasAttrExport(d.attrs) || hasAttrCtor(d.attrs)) {
                             let bodyTy = schemeBody(zf.ty);
                             let nonModeTps = filterNonModeStrings(schemeTypeParams(zf.ty));
