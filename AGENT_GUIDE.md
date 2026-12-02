@@ -1,6 +1,6 @@
 # Geisha Language — Agent Quick Reference (`geisha guide`)
 
-Geisha (`.gsa`) is a statically typed, Hindley-Milner functional-imperative language with open Concepts/Instances, algebraic data types, exhaustive pattern matching, GC + `$Scoped` regions, `Send`-checked concurrency, and a decentralized Git/MVS package manager (`geisha.toml`), compiling to LLVM 20 IR (`native` on Linux, macOS, and Windows `x86_64-pc-windows-msvc`, `wasm32`, `ios`, `ios-sim`), native WebAssembly GC (`wasm-gc`, zero linear-memory GC runtime + companion `.mjs`/`.d.ts`), and zero-dependency ES Module JavaScript + TypeScript `.d.ts` (`js`).
+Geisha (`.gsa`) is a statically typed, Hindley-Milner functional-imperative language with open Concepts/Instances, algebraic data types, exhaustive pattern matching, GC + `$Scoped` regions, `Send`-checked concurrency, and a decentralized Git/MVS package manager (`geisha.toml`), compiling to LLVM 20 IR (`native` on Linux, macOS, and Windows `x86_64-pc-windows-msvc`, `wasm32`, `ios`, `ios-sim`, `macos-app`, `ios-app`, `ios-sim-app`), native WebAssembly GC (`wasm-gc`, zero linear-memory GC runtime + companion `.mjs`/`.d.ts`), and zero-dependency ES Module JavaScript + TypeScript `.d.ts` (`js`).
 
 ## 1. Agent Workflow (Use These First!)
 
@@ -34,11 +34,11 @@ Geisha (`.gsa`) is a statically typed, Hindley-Milner functional-imperative lang
 
 | ❌ Habit from Rust / OCaml / Haskell / Swift | ✅ Correct Geisha Syntax |
 | --- | --- |
-| `let mut x = 0; x = x + 1` | `let x = cellNew(0); cellSet(x, cellGet(x) + 1)` |
+| `let mut x = 0; x = x + 1` | `let x = cell 0; x <- @x + 1` (sugar for `cellNew`/`cellGet`/`cellSet`) |
 | `fn add(a: Int, b: Int) -> Int { a + b }` | `def add(a: Int, b: Int): Int = a + b` |
 | `if x > 0 { 1 } else { 0 }` | `if (x > 0) { 1 } else { 0 }` (parens around condition required) |
 | `if (cond) { 42 }` (value without `else`) | `if (cond) { doThing() }` omits `else` only for `Void` bodies (desugars to `else ()`); non-`Void` branches require `else` |
-| `while i < n { ... }` | `while (cellGet(i) < n) { ... }` (parens required) |
+| `while i < n { ... }` | `while (@i < n) { ... }` (parens required) |
 | `match opt { Some(v) => v, None => 0 }` | `match opt { Some(v) -> v, None -> 0 }` (`->` not `=>`) |
 | `\|x, y\| x + y` or `\x -> x` | `(x, y) -> x + y` |
 | `x.len()` / `v.push(1)` (method call) | `strLen(x)` / `vecPush(v, 1)` (`.field` is for record fields only) |

@@ -1,6 +1,6 @@
 # Packages, Targets & FFI Interop
 
-This document covers Geisha's decentralized Git/MVS package manager (`geisha.toml`), local overrides (`geisha.local.toml`), conditional native builds, and cross-compilation to `wasm32`, `js` (ES Module + `.d.ts`), `ios`, and `ios-sim`.
+This document covers Geisha's decentralized Git/MVS package manager (`geisha.toml`), local overrides (`geisha.local.toml`), conditional native builds (Linux, macOS, and Windows `x86_64-pc-windows-msvc`), and cross-compilation to `wasm32`, `wasm-gc`, `js` (ES Module + `.d.ts`), `ios`, `ios-sim`, and native Apple `.app`/`.appex` bundles (`macos-app`, `ios-app`, `ios-sim-app`).
 
 ---
 
@@ -118,7 +118,27 @@ Requires LLVM `clang` with `wasm32` target support and `wasm-ld` (`lld`), plus `
 
 ---
 
-## 4. JavaScript / TypeScript (`[target.js]`) & Zero-Server Playground
+## 4. WebAssembly GC (`[target.wasm-gc]`)
+
+Compile directly to native WebAssembly GC (`.wasm`, zero linear-memory GC runtime) with companion `.mjs` host glue and `.d.ts` TypeScript declarations:
+
+```toml
+[target.wasm-gc]
+exports    = ["add", "parseDoc"]   # defaults to root module `pub def`s when omitted
+web_assets = ["host/web/index.html"]
+dts        = true                  # emit companion `.d.ts` alongside `.wasm` + `.mjs` glue (default: true)
+owns_main  = false                 # true skips auto-invoking `main()` in companion `.mjs` glue
+```
+
+Build directly or as a project:
+```sh
+geisha --target wasm-gc -o app.wasm app.gsa    # emits app.wasm + app.mjs + app.d.ts
+geisha build --target wasm-gc                  # emits build/<name>.wasm + .mjs + .d.ts
+```
+
+---
+
+## 5. JavaScript / TypeScript (`[target.js]`) & Zero-Server Playground
 
 ```toml
 [target.js]
@@ -136,7 +156,7 @@ geisha build --target js                   # emits build/<name>.mjs + build/<nam
 
 ---
 
-## 5. iOS, macOS `.app` & `.appex` Bundles (`ios`, `ios-sim`, `macos-app`, `ios-app`, `ios-sim-app`)
+## 6. iOS, macOS `.app` & `.appex` Bundles (`ios`, `ios-sim`, `macos-app`, `ios-app`, `ios-sim-app`)
 
 Build static runtime archives once in `geisha.gsa`:
 ```sh
@@ -189,7 +209,7 @@ geisha build --target ios-app
 
 ---
 
-## 5. Module Layout & Package Scoping
+## 7. Module Layout & Package Scoping
 
 - **Path-as-module**: `use my_lib.math.vec2.{Vec2, dot}` loads `src/math/vec2.gsa` (or from `my_lib`'s `src_dir`).
 - **Hermeticity**: A package only sees dependencies declared in its own `geisha.toml` `[deps]`.

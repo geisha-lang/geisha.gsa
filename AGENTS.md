@@ -5,20 +5,20 @@ Because Geisha is a custom language not present in LLM pretraining corpora, **ke
 
 ## Branch, Worktree & Pull Request Workflow (No Direct Push to `main`)
 
-`main` is protected on GitHub and gated by cross-platform CI (`linux-x86_64`, `linux-arm64`, `darwin-arm64`), `ASan + UBSan & TSan` sanitizers, and Lean 4 formal proofs + full self-hosting compiler translation validation.
+`main` is protected on GitHub and gated by 6 core CI checks: cross-platform bootstrap & test (`linux-x86_64`, `linux-arm64`, `darwin-arm64`, `windows-x86_64`), `Sanitizers (ASan+UBSan & TSan)`, and `Lean 4 Formal Proofs & Translation Validation` (plus `Ecosystem CI`).
 
 1. **Never edit or commit on `main` in the shared `~/code/geisha.gsa` checkout**:
    - Keep `~/code/geisha.gsa` strictly on clean `main` (used only to `git pull --ff-only` and `make runtime wasm-runtime bootstrap && make install` into `~/.geisha`).
    - Always create an isolated `git worktree` in your session workspace on a feature/fix branch (`git -C ~/code/geisha.gsa worktree add -b <type>/<topic> <workspace>/geisha-wt origin/main`).
-2. **Open a Pull Request & wait for all 5 CI jobs before merging**:
-   - Push your branch (`git push -u origin <branch>`), open a PR with `gh pr create`, and enable auto-merge (`gh pr merge --squash --auto --delete-branch`) or merge only after all 5 required checks succeed.
+2. **Open a Pull Request & wait for all required CI checks before merging**:
+   - Push your branch (`git push -u origin <branch>`), open a PR with `gh pr create`, and enable auto-merge (`gh pr merge --squash --auto --delete-branch`) or merge only after all required checks succeed.
    - Never bypass branch protection or push directly to `main`.
 
 ## Mandatory Sync Rules When Changing Language Features
 
 Whenever you modify any language-facing surface:
 - **Syntax / Lexer / Parser** (`src/lexer.gsa`, `src/parser.gsa`, `src/ast.gsa`)
-- **Type System / Concepts / Deriving / Ownership / Concurrency** (`src/infer.gsa`, `src/core.gsa`, `src/loader.gsa`)
+- **Type System / Concepts / Deriving / Ownership / Concurrency** (`src/infer.gsa`, `src/infer/*.gsa`, `src/core.gsa`, `src/core/*.gsa`, `src/loader.gsa`)
 - **CLI / Package Manifest** (`src/geisha.gsa`, `src/pkg.gsa`)
 - **Standard Library** (`stdlib/std/*.gsa`, `stdlib/sys/*.gsa`)
 

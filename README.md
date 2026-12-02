@@ -39,7 +39,6 @@ Light as ML on the surface; exact to the metal underneath:
 ## Quick Taste
 
 ```geisha
-use std.result.{Result, Ok, Err}
 use std.str.intToStr
 
 pub data Shape : Eq {
@@ -74,7 +73,8 @@ geisha run hello.gsa
 | --- | --- |
 | [**Language Specification**](docs/SPEC.md) | Complete normative reference for syntax, types, Concepts, `$Scoped` regions, `Send` concurrency, FFI, and `geisha.toml` |
 | [**Getting Started**](docs/GETTING_STARTED.md) | Installation, script mode, projects, and a hands-on tour of Geisha |
-| [**Packages & Targets**](docs/PACKAGES_AND_TARGETS.md) | Decentralized Git/MVS packages, `geisha.local.toml`, `[[target.native.when]]`, `wasm32`, `ios` / `ios-sim` |
+| [**Packages & Targets**](docs/PACKAGES_AND_TARGETS.md) | Decentralized Git/MVS packages, `geisha.local.toml`, `[[target.native.when]]`, `wasm32`, `wasm-gc`, `js`, `ios`/`ios-sim`, and Apple `.app`/`.appex` bundles |
+| [**Debugging Guide**](docs/DEBUGGING.md) | DWARF debug builds (`-g`), LLDB formatters (`geisha_lldb.py`), GDB, and VS Code CodeLLDB setup |
 | [**Agent Quick Reference**](AGENT_GUIDE.md) | Compact syntax, pitfalls, and `std.*`/`sys.*` index (also built into `geisha guide`) |
 | [**Formal Semantics (`formal/`)**](formal/SPEC.md) | Machine-checked Lean 4 proofs of Core Geisha & `--dump-core` validation |
 
@@ -88,24 +88,24 @@ geisha run hello.gsa
 | --- | --- |
 | `src/ast.gsa` | Core AST, Hindley-Milner `Type`/`Scheme`, patterns, module items, and 15-level operator precedence |
 | `src/lexer.gsa` | Linear-time tokenizer with `hadNewline` tracking, shebang skipping, block comments, escapes, and symbolic ops |
-| `src/parser.gsa` | `parsec`-based parser, `(op)` sections, destructuring `let`, script mode, and `?` desugaring |
+| `src/parser.gsa` | `parsec`-based parser, `(op)` sections, `Cell` sugar (`cell`/`@`/`<-`), destructuring `let`, script mode, and `?` desugaring |
 | `src/diag.gsa` | Compact 1D span diagnostics (`file:line:col: error[kind]: ...` + `near:` + `hint:`) |
 | `src/loader.gsa` | Path-as-module `use` loader, sibling umbrella modules, hermetic package scoping, and Orphan Rule checking |
-| `src/infer.gsa` | HM type inference, open Concepts/Instances, `Generic` deriving, `$Scoped` & `Send` checking, and Maranget exhaustiveness |
-| `src/verify.gsa` | Z3-backed SMT static contract & safety verifier (`requires`/`ensures`/`invariant`/`decreases`/`assert`, `--verified-opt`) |
+| `src/infer.gsa` (`src/infer/`) | HM type inference, unification, open Concepts/Instances & default methods, `Generic` deriving, ObjC encoding intrinsics, `$Scoped` & `Send` checking, and Maranget exhaustiveness |
+| `src/verify.gsa` (`src/verify/`, `src/smt.gsa`) | Z3-backed SMT static contract & safety verifier (`requires`/`ensures`/`invariant`/`decreases`/`assert`, `--verified-opt`) |
 | `src/builtins.gsa` | Shared compiler builtin & intrinsic registry |
-| `src/core.gsa` | K-conversion, lambda lifting, closure conversion, worklist monomorphization, static Concept dispatch, and 2-phase escape analysis |
-| `src/codegen.gsa` | LP64 / Wasm32 ABI layout calculator, 40-bit pointer masks, and LLVM 20 opaque-pointer IR (`.ll`) emitter |
-| `src/codegen_wasmgc.gsa` | Core IR to native WebAssembly GC (`.wasm`) + companion `.mjs` / `.d.ts` emitter |
-| `src/codegen_js.gsa` | Core IR to zero-dependency ES Module JavaScript (`.mjs`) and TypeScript `.d.ts` emitter |
+| `src/core.gsa` (`src/core/`) | K-conversion, lambda lifting, closure conversion, worklist monomorphization, static Concept dispatch, HOF specialization, and 2-phase escape analysis |
+| `src/scope_region.gsa`, `src/unique_container.gsa` | Implicit scoped-region analysis and unique container ownership / packed-cell optimization passes |
+| `src/codegen.gsa` (`src/codegen/{ir,intrinsics}.gsa`) | LP64 / Wasm32 ABI layout calculator, 40-bit pointer masks, and LLVM 20 opaque-pointer IR (`.ll`) emitter |
+| `src/codegen/wasmgc.gsa` (`src/codegen/wasmgc/`) | Core IR to native WebAssembly GC (`.wasm`) + companion `.mjs` / `.d.ts` emitter |
+| `src/codegen/js.gsa` | Core IR to zero-dependency ES Module JavaScript (`.mjs`) and TypeScript `.d.ts` emitter |
 | `src/pkg.gsa` | Zero-server Git/MVS package manager (`geisha.toml`, `geisha.local.toml`, `geisha.lock`), `~/.geisha/cache`, and multi-target builder |
-| `src/doc.gsa` | Built-in `geisha doc` signature & `///` doc-comment extractor |
+| `src/doc.gsa` (`src/doc/site.gsa`) | Built-in `geisha doc` signature & `///` doc-comment extractor, JSON metadata, and static HTML site generator |
 | `src/fmt.gsa` | Built-in `geisha fmt` source formatter |
 | `src/doctest.gsa` | Built-in `geisha test --doc` fenced doctest runner |
-| `src/lsp.gsa` | Built-in `geisha lsp` JSON-RPC 2.0 Language Server |
 | `src/bench.gsa` | Built-in `geisha bench` microbenchmark discovery, harness synthesis, and text/`--json` runner |
-| `src/lsp.gsa` | Built-in `geisha lsp` JSON-RPC 2.0 Language Server over stdio (diagnostics, hover, definition, document symbols, completion) |
-| `src/geisha.gsa` | Unified CLI driver (`init`, `add`, `remove`, `fetch`, `update`, `build`, `check`, `run`, `eval`, `test`, `bench`, `doc`, `fmt`, `guide`, `lsp`) |
+| `src/lsp.gsa` (`src/lsp/`) | Built-in `geisha lsp` JSON-RPC 2.0 Language Server over stdio (diagnostics, hover, definition, references, rename, inlay hints, code actions, document symbols, completion) |
+| `src/geisha.gsa` | Unified CLI driver (`init`, `add`, `remove`, `fetch`, `update`, `build`, `check`, `verify`, `run`, `eval`, `test`, `bench`, `doc`, `fmt`, `cache`, `guide`, `lsp`) |
 
 ---
 
@@ -132,8 +132,8 @@ make test-sanitizers  # ASan + UBSan & TSan runtime + generated LLVM IR stress s
 make verify-core      # Lean 4 zero-sorry proofs + full self-hosted compiler translation validation
 ```
 
-Package a relocatable release archive (`dist/geisha-<version>-<os>-<arch>.tar.gz`):
+Package a relocatable release archive (`dist/geisha-<version>-<os>-<arch>.tar.gz`, or `.zip` on Windows):
 
 ```sh
-make dist VERSION=v0.2.0
+make dist VERSION=v0.4.0
 ```

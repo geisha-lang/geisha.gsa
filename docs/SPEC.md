@@ -73,7 +73,7 @@ use      mod      open     as       true     false    Void
 ### 2.5 Symbolic Operators
 Operator characters: `! # $ % & * + - / : < = > ? @ \ ^ | ~`.
 - Standalone `?` (not followed by `?`, `>`, `=`, `:`) is lexed as `TkQuestion` (`Result`/`Option` early-return operator).
-- Reserved non-definable tokens: `=`, `:`, `->`, `=>`, `==>`, `<==>`, `&&`, `||`, `!`, `?`.
+- Reserved non-definable tokens: `=`, `:`, `->`, `=>`, `<-`, `==>`, `<==>`, `&&`, `||`, `!`, `?`.
 - All other operator sequences can be defined as custom functions using parenthesized names: `def (|>)(x, f) = f(x)`.
 
 ---
@@ -110,7 +110,8 @@ A block `{ s1; s2; expr }` evaluates statements separated by `;` and yields the 
   ```
 - Lambda: `(x, y) -> x + y` or `x -> x + 1`.
 - Operator sections / values: `(+)`, `(<|)` treat an infix operator as a first-class 2-argument function.
-- Error / absence propagation (`?`): `expr?` unwraps `Ok(v)` or early-returns `Err(e)` from an enclosing function returning `Result _ E`, and unwraps `Some(v)` or early-returns `None` from an enclosing function returning `Option _` (preserving strict left-to-right argument evaluation order).
+- Error / absence propagation (`?`): `expr?` unwraps `Ok(v)` or early-returns `Err(e)` from an enclosing function returning `Result _ E`, and unwraps `Some(v)` or early-returns `None` from an enclosing function returning `Option _` (preserving strict left-to-right argument and source-written record-field evaluation order, including inside `match` guards; rejected inside `assert(...)`, `assume(...)`, and contract clauses).
+- `Cell` expression sugar: `cell e` (`cellNew(e)`; write `cell (e)` with a space so `cell(e)` remains a regular call), `@c` (`cellGet(c)`), and `c <- e` (`cellSet(c, e)`) desugar to unshadowable internal builtins and preserve exact `Cell a` types, `Send` checks, escape-analysis stack promotion, and `old(@c)` contracts.
 
 ### 3.4 Data Construction & Field Projection
 - Tuple: `(a, b, c)`
@@ -139,7 +140,7 @@ Infix operators have 15 precedence levels (1 = lowest, 15 = highest). `==>` and 
 | 14 | `*`, `/`, `%`-leading multiplicative |
 | 15 | `@`, `#`, `$`, multi-char `?`, multi-char `~`, `\` |
 
-Unary prefix operators: `!` (logical NOT), `-` (negation), `~` (bitwise NOT).
+Unary prefix operators: `!` (logical NOT), `-` (negation), `~` (bitwise NOT), `@` (`Cell` dereference sugar for `cellGet`).
 
 ### 3.6 Contracts, Specifications & In-Place Static Verification
 - **Function modifier**: `[pub] verified def` marks a function for selective static verification by `geisha verify` within mixed pure/impure modules (`geisha verify --all` verifies all functions in scope).
@@ -169,8 +170,9 @@ Geisha supports two execution forms:
 
 ### 5.1 Primitive & Built-in Types
 - **Scalars**: `Int`, `Int64`, `Float` (IEEE 754 `f64`), `Float32` (`f32`), `Bool`, `Char`, `String`, `Void` (`()`).
-- **Mutable & Array Containers**: `Cell a`, `MutArray a`, `ImmArray a`, `List a` (`Nil`, `Cons(a, List a)`).
-- **FFI & Regions**: `Ptr`, `ForeignPtr`, `ScopedPtr`, `Arena`.
+- **Prelude ADTs & Containers**: `Option a` (`Some(v)`, `None`), `Result a e` (`Ok(v)`, `Err(e)`), `List a` (`Nil`, `Cons(a, List a)`), `Cell a`, `MutArray a`, `ImmArray a`.
+- **Hardware Vectors**: `Simd n e` (128-bit & 256-bit portable SIMD vectors via `std.simd`).
+- **FFI & Regions**: `Ptr` (strictly non-null; nullable C `void*` uses zero-cost `Option Ptr`), `ForeignPtr`, `ScopedPtr`, `Arena`, `GCHandle a`, `CFnPtr a`.
 - **Concurrency**: `AtomicInt`, `MVar a`, `Chan a`, `Task a`, `Actor s`.
 - **Generic Representation**: `Unit`, `Named a`, `Prod a b`, `Sum a b`.
 
@@ -290,10 +292,11 @@ Escaping heap objects are managed by `runtime/runtime/gc_bitmap.c`:
 - **Nursery**: 256 KB thread-local allocation buffer (TLAB) with fast bump-pointer allocation; minor GC sweeps young objects.
 - **Old Generation**: 31 segregated size classes (16 B to 4096 B) + size-classed large-object cache, with sticky-mark generational write barriers and major mark-sweep collection for cyclic old-gen graphs.
 - **Exact Pointer Masks**: Every heap object carries an 8-byte header with a 40-bit exact pointer bitmap (`src/codegen.gsa`), preventing scalar values from being misinterpreted as pointers.
-- **Runtime Controls**: `gcTrim()`, `gcSetThresholds(minor, major)`, `gcHeapLiveBytes()`, `gcExternalLiveBytes()`.
+- **Runtime Controls**: `sys.gc.{trim, setThresholds, heapLiveBytes, externalLiveBytes}` (also available via bare prelude builtins `gcTrim()`, `gcSetThresholds(minor, major)`, `gcHeapLiveBytes()`, `gcExternalLiveBytes()`).
 
 ### 9.3 Scoped Regions (`ForeignPtr`, `ScopedPtr`, `Arena`)
-- `ForeignPtr` wraps an unmanaged C allocation (`foreignPtrAlloc`, `foreignPtrNew`) tracked by GC finalizers and external-memory pressure.
+- `Ptr` is strictly non-null (`ptrNull`/`ptrIsNull` do not exist); nullable C pointers use `Option Ptr` with a zero-cost null-pointer niche (`None` = C `NULL`, `Some(p)` = non-null `Ptr`), and integer-to-pointer conversion uses `sys.ffi.ptrFromInt(addr: Int64): Option Ptr`.
+- `ForeignPtr` wraps an unmanaged C allocation (`foreignPtrAlloc`, `foreignPtrNew`) tracked by GC finalizers and external-memory pressure, or an unowned foreign view without a finalizer (`foreignPtrBorrowed`).
 - `withForeignPtr(fp, p -> ...)` borrows a `ScopedPtr` while keeping `fp` alive across the callback.
 - `withAlloca(bytes, p -> ...)` allocates stack-scoped scratch memory.
 - `withArena(arena -> ...)` provides bump-allocated scratch memory via `arenaAlloc(arena, bytes)`.
@@ -342,12 +345,17 @@ extern init def registerRuntimeClasses(): Void = ()
 - `cFnPtrTyped(fn)` obtains a signature-preserving `CFnPtr` for an `extern` function or a top-level monomorphic Geisha function (`cFnPtrRaw` downgrades to `Ptr`; legacy `cFnPtr` is deprecated).
 - `extern data` enforces C ABI value-struct layout & calling conventions (ARM64 HFA / SysV AMD64 / `sret` / `byval`) across FFI boundaries.
 - `extern init[(priority)] def ...` registers a `() -> Void` static constructor in `@llvm.global_ctors`.
-- `ForeignPtr` parameters in `extern` calls can auto-borrow as `ScopedPtr` with compiler-inserted keep-alives.
-- `gcPin`, `gcDeref`, `gcUnpin`, `gcHandleIsValid`, and `gcHandleRaw` pin GC-managed values across C callbacks via typed `GCHandle a` with generational UAF checks (legacy `gcHandleNew`/`gcHandleGet`/`gcHandleFree` are deprecated).
+- `Ptr` is strictly non-null; `Option Ptr` uses a zero-cost null-pointer niche (`ptr` in LLVM IR / C ABI `void*`, where `None` is `NULL`) so `extern def` C FFI signatures pass and return `Option Ptr` directly.
+- Single-constructor 1-field `data` newtypes (e.g. `data ViewHandle(Ptr)`, `data OSStatus(Int)`) pass transparently across `extern` / `extern ptr` / `extern data` boundaries with zero overhead.
+- `ForeignPtr` parameters in `extern` and regular calls can auto-borrow as `ScopedPtr` with compiler-inserted keep-alives (`NoScoped` prevents escape).
+- `sys.gc.{pin, deref, tryDeref, unpin, isValid, raw}` (and bare prelude aliases `gcPin`, `gcDeref`, `gcUnpin`, `gcHandleIsValid`, `gcHandleRaw`) pin GC-managed values across C callbacks via typed `GCHandle a` with generational UAF checks (legacy `gcHandleNew`/`gcHandleGet`/`gcHandleFree` are deprecated).
+- `sys.objc.{methodEncoding, checkEncoding}` (bare aliases `objcMethodEncoding`, `objcCheckEncoding`) derive and statically verify compile-time Objective-C `@encode` strings from function or `CFnPtr` signatures.
 
 ### 11.2 Targets
-- `native` (default): Host executable, object file (`-c`), or static/shared library (`--no-main`, `--export <fn>`, `--boot-sym <sym>`).
-- `wasm32`: Freestanding WebAssembly module (`--target=wasm32 -mbulk-memory -mnontrapping-fptoint`) linked against `wasm_rt.o`, with configurable `exports` and `web_assets`.
+- `native` (default): Host executable (Linux, macOS, Windows `x86_64-pc-windows-msvc`), object file (`-c`), or static/shared library (`--no-main`, `--export <fn>`, `--boot-sym <sym>`).
+- `wasm32`: Freestanding WebAssembly module (`--target=wasm32 -mbulk-memory -mnontrapping-fptoint`) linked against `wasm_rt.o`, with configurable `exports`, `web_assets`, `--opt`, `--strip`, and `--slim-runtime`.
+- `wasm-gc`: Native WebAssembly GC (`.wasm`, zero linear-memory GC runtime) with companion `.mjs` host glue and `.d.ts` TypeScript declarations (`[target.wasm-gc]`).
+- `js`: Zero-dependency ES Module JavaScript (`.mjs`) and TypeScript `.d.ts` declarations (`[target.js]`).
 - `ios` / `ios-sim`: ARM64 iOS device (`arm64-apple-ios16.0`) and simulator (`arm64-apple-ios16.0-simulator`) static archives (`libgeisha_runtime_ios.a` / `libgeisha_runtime_ios_sim.a`) for embedding into Xcode/Swift hosts.
 - `macos-app` / `ios-app` / `ios-sim-app`: Native Apple `.app` and `.appex` bundles configured via `[target.macos]` / `[target.ios]` in `geisha.toml` (with `Info.plist`, frameworks, resources, nested `PlugIns/*.appex`, and `codesign`).
 
@@ -402,9 +410,13 @@ web_assets = ["host/web/runtime.js"]
 
 ## 13. Compiler Diagnostics & Agent Tooling
 
-- `geisha check [file.gsa] [--json]`: Runs lex, parse, load, HM inference, exhaustiveness, and `Send` checks without invoking LLVM/clang. Diagnostics use compact 1D `file:line:col: error[kind]: ...` + `near:` + `line N:` + `hint:`.
-- `geisha doc [module|file] [--all]`: Prints public signatures and `///` doc comments for `std.*`, `sys.*`, and project/dependency modules.
+- `geisha check [file.gsa] [--json]`: Runs lex, parse, load, HM inference, exhaustiveness, `Send`, contract purity, and lint checks without invoking LLVM/clang. Diagnostics use compact 1D `file:line:col: error[kind]: ...` + `near:` + `line N:` + `hint:`.
+- `geisha verify [file.gsa] [--all] [--fn <name> ...] [--json] [--solver z3] [--timeout 5000] [--no-implicit]`: Runs Z3-backed SMT static verification on `verified def` functions (or all functions with `--all`) for `requires`/`ensures`/`invariant`/`decreases`/`assert`, division-by-zero, and bounds safety.
+- `geisha test [--watch] [--doc] [--filter <pat>] [--timeout <ms>] [--contracts=check|erase]`: Runs `tests/*.gsa` or fenced `///` doctests (`--doc`) with `--contracts=check` enabled by default.
 - `geisha bench [file.gsa|filter] [--iters N] [--warmup N] [--rounds N] [--filter <pat>] [--json]`: Runs microbenchmarks in project mode (`benches/*.gsa`, `benches = [...]`, or `bench_*` functions) or standalone script mode using `std.bench` (`blackBox` polymorphic optimization barrier, warmup + multi-round stats).
+- `geisha doc [module|file] [--all] [--html [--out <dir>]] [--json]`: Prints public signatures and `///` doc comments for `std.*`, `sys.*`, and project/dependency modules, emits JSON metadata (`--json`), or generates a static searchable HTML documentation site (`--html`).
+- `geisha fmt [--check] [--write] [--stdout] [paths...]`: Formats `.gsa` source files consistently.
+- `geisha cache [status | clean [--scripts|--cgu|--native|--proj|--packages|--all]]`: Inspects or cleans `~/.geisha/cache/`.
 - `geisha guide`: Prints the built-in [`AGENT_GUIDE.md`](../AGENT_GUIDE.md).
-- `geisha lsp [--stdio]`: Starts the built-in JSON-RPC 2.0 Language Server over stdio (live diagnostics, hover with inferred types and `///` docs, go-to-definition, document symbols, and completion).
+- `geisha lsp`: Starts the built-in JSON-RPC 2.0 Language Server over stdio (live diagnostics, hover with inferred types and `///` docs, go-to-definition, find references, scope-aware rename, inlay hints, quick-fix code actions, document symbols, and completion).
 - `geisha build --dump-core <file.gscore>`: Emits Core Geisha S-expressions for translation validation against the Lean 4 checker (`make verify-core`).
