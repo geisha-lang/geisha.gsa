@@ -74,19 +74,19 @@ geisha init --lib my_lib
 
 ### Functions, Control Flow & Mutable Cells
 
-Bindings with `let` are immutable. For local mutable state, use `Cell a`:
+Bindings with `let` are immutable. For local mutable state, use `Cell a` via `cell`, `@`, and `<-` (sugar for `cellNew`, `cellGet`, `cellSet`):
 
 ```geisha
 use std.str.intToStr
 
 def sumTo(n: Int): Int = {
-    let acc = cellNew(0);
-    let i = cellNew(1);
-    while (cellGet(i) <= n) {
-        cellSet(acc, cellGet(acc) + cellGet(i));
-        cellSet(i, cellGet(i) + 1)
+    let acc = cell 0;
+    let i = cell 1;
+    while (@i <= n) {
+        acc <- @acc + @i;
+        i <- @i + 1
     };
-    cellGet(acc)
+    @acc
 }
 
 def main(): Void = {
@@ -99,7 +99,7 @@ def main(): Void = {
 }
 ```
 
-> **Note**: Parentheses around `if (...)` and `while (...)` conditions are required, `else` is always required, and the final item in a `{ ... }` block has no trailing `;`.
+> **Note**: Parentheses around `if (...)` and `while (...)` conditions are required. `else` may be omitted only when the `then` branch has type `Void` (desugaring to `else ()`); value-producing `if` expressions require `else`. The final item in a `{ ... }` block has no trailing `;`.
 
 ### Algebraic Data Types, Records & Exhaustive Matching
 
@@ -120,18 +120,19 @@ Missing a variant in `match` is a compile-time error.
 ### Concepts & Zero-Keyword Deriving
 
 ```geisha
-pub data User : Eq {
+pub data User : Eq, Ord {
     name: String,
     age: Int,
 }
 ```
 
-Use `geisha doc std.generic` or `geisha doc std.codec` to inspect derivable concepts.
+Use `geisha doc std.generic`, `geisha doc std.show`, `geisha doc std.len`, or `geisha doc std.codec` to inspect standard concepts and derivable traits.
 
-### Error Handling with `Result` and `?`
+### Error Handling with `Result`, `Option`, and `?`
+
+`Option` (`Some`, `None`) and `Result` (`Ok`, `Err`) are available in the prelude without an explicit `use`:
 
 ```geisha
-use std.result.{Result, Ok, Err}
 use std.str.parseInt
 
 def parsePair(a: String, b: String): Result Int String = {
@@ -140,6 +141,8 @@ def parsePair(a: String, b: String): Result Int String = {
     Ok(x + y)
 }
 ```
+
+`?` works in both `Result`-returning and `Option`-returning functions (as well as top-level script mode).
 
 ### Safe Concurrency (`Task`, `Actor`, `parTabulate`)
 
@@ -150,7 +153,7 @@ def parsePair(a: String, b: String): Result Int String = {
 
 ```geisha
 def readHeader(): Int = {
-    let fp = foreignPtrAlloc(intToI64(64));
+    let fp = foreignPtrAlloc(64i64);
     withForeignPtr(fp, p -> {
         scopedPtrSetByte(p, 0, 42);
         scopedPtrByteAt(p, 0)
@@ -177,5 +180,7 @@ geisha doc std.codec    # Inspect Value / Encode / Decoder codec APIs
 ## 6. Next Steps
 
 - Read the full [Language Specification](SPEC.md)
-- Configure dependencies, C/ObjC interop, Wasm32 & iOS targets in [Packages & Targets](PACKAGES_AND_TARGETS.md)
+- Configure dependencies, C/ObjC interop, Wasm32, WasmGC, JS & Apple targets in [Packages & Targets](PACKAGES_AND_TARGETS.md)
+- Debug Geisha programs with LLDB, GDB & VS Code CodeLLDB in [Debugging Guide](DEBUGGING.md)
+- Browse the compact [Agent Quick Reference](../AGENT_GUIDE.md) (`geisha guide`)
 - Explore the Lean 4 safety proofs in [`formal/SPEC.md`](../formal/SPEC.md)
