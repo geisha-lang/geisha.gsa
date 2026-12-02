@@ -1,35 +1,34 @@
 // WasmGC SIMD128 / SIMD256 Emitter (`codegen.wasmgc.simd`)
 
 use std.control.{Foldable, forEach}
-use std.option.{Option, Some, None}
+use std.option.{Some, None}
 use std.list.{listRev}
 use std.buf.{StringBuf, bufPushByte}
 use ast.{Type, TyCon, schemeBody, LitInt, Span}
 use core.{TaggedTerm, TmLit}
+use codegen.shared.{tyConName, nthArgTerm, SimdShape, parseSimdShape}
 use codegen.wasmgc.types.{
     emitUleb,
     WgcValType, WTI32, WTI64, WTF32, WTF64, WTV128, WTRefNull, emitDefaultVal,
-    WgcModule, setWgcErr, tyConName,
-    WgcSimdInfo, parseWgcSimdType, internSimd256Type, emitBlockType,
-    WgcFnCtx, fcAllocLocal, nthArgTerm, WgcEmitHooks, emitHookVal,
-    emitGet, emitSet, emitTee, emitCall, emitI32Const
+    WgcModule, setWgcErr, internSimd256Type, emitBlockType,
+    WgcFnCtx, fcAllocLocal, WgcEmitHooks, emitHookVal,
+    emitGet, emitSet, emitTee, emitCall, emitI32Const, emitStructNew, emitStructGet
 }
 use codegen.wasmgc.runtime.{getOrCreateHelper}
 
 // --- Compact Wasm instruction & lookup helpers ---
 
-def emitStructNew(c: StringBuf, tyIdx: Int): Void = { bufPushByte(c, 0xFB); bufPushByte(c, 0x00); emitUleb(c, tyIdx) }
-def emitStructGet(c: StringBuf, tyIdx: Int, fIdx: Int): Void = { bufPushByte(c, 0xFB); bufPushByte(c, 0x02); emitUleb(c, tyIdx); emitUleb(c, fIdx) }
 def emitGet256Half(c: StringBuf, sLoc: Int, ty256: Int, fIdx: Int): Void = { emitGet(c, sLoc); emitStructGet(c, ty256, fIdx) }
 def emitLoad256Half(c: StringBuf, sLoc: Int, ty256: Int, fIdx: Int, dstLoc: Int): Void = { emitGet256Half(c, sLoc, ty256, fIdx); emitSet(c, dstLoc) }
 def emitGetPair(c: StringBuf, aLoc: Int, bLoc: Int): Void = { emitGet(c, aLoc); emitGet(c, bLoc) }
 def emitI32Mask(c: StringBuf, mask: Int): Void = { emitI32Const(c, mask); bufPushByte(c, 0x71) }
+def emitSimdLaneImm(c: StringBuf, subop: Int, lane: Int): Void = { emitSimdOp(c, subop); bufPushByte(c, lane) }
 
-def simdLaneOp4(si: WgcSimdInfo, b1: Int, b2: Int, b4: Int, b8: Int): Int =
-    if (si.wsElemBytes == 1) b1 else if (si.wsElemBytes == 2) b2 else if (si.wsElemBytes == 4) b4 else b8
+def simdLaneOp4(si: SimdShape, b1: Int, b2: Int, b4: Int, b8: Int): Int =
+    if (si.ssElemBytes == 1) b1 else if (si.ssElemBytes == 2) b2 else if (si.ssElemBytes == 4) b4 else b8
 
-def simdIntFloatOp(si: WgcSimdInfo, i1: Int, i2: Int, i4: Int, i8: Int, f4: Int, f8: Int): Int =
-    if (si.wsFloat) (if (si.wsElemBytes == 4) f4 else f8)
+def simdIntFloatOp(si: SimdShape, i1: Int, i2: Int, i4: Int, i8: Int, f4: Int, f8: Int): Int =
+    if (si.ssFloat) (if (si.ssElemBytes == 4) f4 else f8)
     else simdLaneOp4(si, i1, i2, i4, i8)
 
 def simdReduceBinOp(op: Int): Int =
@@ -43,6 +42,17 @@ def buildLaneList(n: Int, f: Int -> Int): List Int = {
     let rev = cell Nil;
     let i = cell 0;
     while (@i < n) { rev <- Cons(f(@i), @rev); i <- @i + 1 };
+    listRev(@rev)
+}
+
+def interleaveLaneList(count: Int, base: Int, stride: Int): List Int = {
+    let rev = cell Nil;
+    let i = cell 0;
+    while (@i < count) {
+        let k = @i;
+        rev <- Cons(stride + base + k, Cons(base + k, @rev));
+        i <- k + 1
+    };
     listRev(@rev)
 }
 
@@ -67,28 +77,28 @@ def emitLaneSwitch128(fctx: WgcFnCtx, lanes128: Int, resWt: WgcValType, idxLoc: 
     bufPushByte(c, 0x0B) // close $done
 }
 
-def emitLaneLoop2(c: StringBuf, si: WgcSimdInfo, aLoc: Int, bLoc: Int, emitScalarOp: () -> Void): Void = {
-    let lanes128 = 16 / si.wsElemBytes;
+def emitLaneLoop2(c: StringBuf, si: SimdShape, aLoc: Int, bLoc: Int, emitScalarOp: () -> Void): Void = {
+    let lanes128 = 16 / si.ssElemBytes;
     let extOp = simdExtractSubop(si);
     let repOp = simdReplaceSubop(si);
     emitDefaultVal(c, WTV128);
     let k = cell 0;
     while (@k < lanes128) {
         let lane = @k;
-        emitGet(c, aLoc); emitSimdOp(c, extOp); bufPushByte(c, lane);
-        emitGet(c, bLoc); emitSimdOp(c, extOp); bufPushByte(c, lane);
+        emitGet(c, aLoc); emitSimdLaneImm(c, extOp, lane);
+        emitGet(c, bLoc); emitSimdLaneImm(c, extOp, lane);
         emitScalarOp();
-        emitSimdOp(c, repOp); bufPushByte(c, lane);
+        emitSimdLaneImm(c, repOp, lane);
         k <- lane + 1
     }
 }
 
 def emitSimdUnary128Or256(
-    hooks: WgcEmitHooks, fctx: WgcFnCtx, si: WgcSimdInfo,
+    hooks: WgcEmitHooks, fctx: WgcFnCtx, si: SimdShape,
     a1: TaggedTerm, locals: List (String, Int, WgcValType), emit128: () -> Void
 ): Void = {
     let c = fctx.fcCode;
-    if (si.wsTotalBytes == 32) {
+    if (si.ssTotalBytes == 32) {
         let ty256 = internSimd256Type(fctx.fcMod);
         let sLoc = fcAllocLocal(fctx, WTRefNull(ty256));
         emitHookVal(hooks, fctx, a1, locals); emitSet(c, sLoc);
@@ -102,12 +112,12 @@ def emitSimdUnary128Or256(
 }
 
 def emitSimdBinary128Or256(
-    hooks: WgcEmitHooks, fctx: WgcFnCtx, si: WgcSimdInfo,
+    hooks: WgcEmitHooks, fctx: WgcFnCtx, si: SimdShape,
     a1: TaggedTerm, a2: TaggedTerm, locals: List (String, Int, WgcValType),
     emit128: (Int, Int) -> Void
 ): Void = {
     let c = fctx.fcCode;
-    if (si.wsTotalBytes == 32) {
+    if (si.ssTotalBytes == 32) {
         let ty256 = internSimd256Type(fctx.fcMod);
         let saLoc = fcAllocLocal(fctx, WTRefNull(ty256));
         let sbLoc = fcAllocLocal(fctx, WTRefNull(ty256));
@@ -183,75 +193,73 @@ pub def extractConstIntWgc(tm: TaggedTerm): Int = match tm.tnode {
     _ -> 0,
 }
 
-pub def simdElemWgcType(si: WgcSimdInfo): WgcValType =
-    if (si.wsFloat) (if (si.wsElemBytes == 4) WTF32 else WTF64)
-    else if (si.wsElemBytes == 8) WTI64
+pub def simdElemWgcType(si: SimdShape): WgcValType =
+    if (si.ssFloat) (if (si.ssElemBytes == 4) WTF32 else WTF64)
+    else if (si.ssElemBytes == 8) WTI64
     else WTI32
 
-pub def emitCoerceScalarToSimdElem(c: StringBuf, si: WgcSimdInfo, scalarTy: Type): Void = {
+pub def emitCoerceScalarToSimdElem(c: StringBuf, si: SimdShape, scalarTy: Type): Void = {
     let sn = tyConName(scalarTy);
-    if (si.wsFloat) {
-        if (si.wsElemBytes == 4 && sn == "Float") bufPushByte(c, 0xB6) // f32.demote_f64
-        else if (si.wsElemBytes == 8 && sn == "Float32") bufPushByte(c, 0xBB) // f64.promote_f32
-    } else if (si.wsElemBytes == 8) {
-        if (sn != "Int" && sn != "Int64") bufPushByte(c, if (si.wsUnsigned) 0xAD else 0xAC)
+    if (si.ssFloat) {
+        if (si.ssElemBytes == 4 && sn == "Float") bufPushByte(c, 0xB6) // f32.demote_f64
+        else if (si.ssElemBytes == 8 && sn == "Float32") bufPushByte(c, 0xBB) // f64.promote_f32
+    } else if (si.ssElemBytes == 8) {
+        if (sn != "Int" && sn != "Int64") bufPushByte(c, if (si.ssUnsigned) 0xAD else 0xAC)
     } else {
         if (sn == "Int" || sn == "Int64") bufPushByte(c, 0xA7)
     }
 }
 
-pub def emitCoerceSimdElemToScalar(c: StringBuf, si: WgcSimdInfo, retTy: Type): Void = {
+pub def emitCoerceSimdElemToScalar(c: StringBuf, si: SimdShape, retTy: Type): Void = {
     let rn = tyConName(retTy);
-    if (si.wsFloat) {
-        if (si.wsElemBytes == 4 && rn == "Float") bufPushByte(c, 0xBB)
-        else if (si.wsElemBytes == 8 && rn == "Float32") bufPushByte(c, 0xB6)
-    } else if (si.wsElemBytes == 8) {
+    if (si.ssFloat) {
+        if (si.ssElemBytes == 4 && rn == "Float") bufPushByte(c, 0xBB)
+        else if (si.ssElemBytes == 8 && rn == "Float32") bufPushByte(c, 0xB6)
+    } else if (si.ssElemBytes == 8) {
         if (rn != "Int" && rn != "Int64") bufPushByte(c, 0xA7)
     } else {
-        if (rn == "Int" || rn == "Int64") bufPushByte(c, if (si.wsUnsigned) 0xAD else 0xAC)
+        if (rn == "Int" || rn == "Int64") bufPushByte(c, if (si.ssUnsigned) 0xAD else 0xAC)
     }
 }
 
-pub def simdSplatSubop(si: WgcSimdInfo): Int =
+pub def simdSplatSubop(si: SimdShape): Int =
     simdIntFloatOp(si, 0x0F, 0x10, 0x11, 0x12, 0x13, 0x14)
 
-pub def simdExtractSubop(si: WgcSimdInfo): Int =
+pub def simdExtractSubop(si: SimdShape): Int =
     simdIntFloatOp(si,
-        if (si.wsUnsigned) 0x16 else 0x15,
-        if (si.wsUnsigned) 0x19 else 0x18,
+        if (si.ssUnsigned) 0x16 else 0x15,
+        if (si.ssUnsigned) 0x19 else 0x18,
         0x1B, 0x1D, 0x1F, 0x21)
 
-pub def simdReplaceSubop(si: WgcSimdInfo): Int =
+pub def simdReplaceSubop(si: SimdShape): Int =
     simdIntFloatOp(si, 0x17, 0x1A, 0x1C, 0x1E, 0x20, 0x22)
 
-pub def emitSimd128ExtractDyn(fctx: WgcFnCtx, si: WgcSimdInfo, vLoc: Int, idxLoc: Int): Void = {
+pub def emitSimd128ExtractDyn(fctx: WgcFnCtx, si: SimdShape, vLoc: Int, idxLoc: Int): Void = {
     let c = fctx.fcCode;
     let extOp = simdExtractSubop(si);
-    emitLaneSwitch128(fctx, 16 / si.wsElemBytes, simdElemWgcType(si), idxLoc, (lane: Int) -> {
-        emitGet(c, vLoc);
-        emitSimdOp(c, extOp); bufPushByte(c, lane)
+    emitLaneSwitch128(fctx, 16 / si.ssElemBytes, simdElemWgcType(si), idxLoc, (lane: Int) -> {
+        emitGet(c, vLoc); emitSimdLaneImm(c, extOp, lane)
     })
 }
 
-pub def emitSimd128ReplaceDyn(fctx: WgcFnCtx, si: WgcSimdInfo, vLoc: Int, idxLoc: Int, valLoc: Int): Void = {
+pub def emitSimd128ReplaceDyn(fctx: WgcFnCtx, si: SimdShape, vLoc: Int, idxLoc: Int, valLoc: Int): Void = {
     let c = fctx.fcCode;
     let repOp = simdReplaceSubop(si);
-    emitLaneSwitch128(fctx, 16 / si.wsElemBytes, WTV128, idxLoc, (lane: Int) -> {
-        emitGetPair(c, vLoc, valLoc);
-        emitSimdOp(c, repOp); bufPushByte(c, lane)
+    emitLaneSwitch128(fctx, 16 / si.ssElemBytes, WTV128, idxLoc, (lane: Int) -> {
+        emitGetPair(c, vLoc, valLoc); emitSimdLaneImm(c, repOp, lane)
     })
 }
 
 pub def emitSimd128SignBit64(c: StringBuf): Void =
     emitSimdConstBytes(c, [0, 0, 0, 0, 0, 0, 0, 128, 0, 0, 0, 0, 0, 0, 0, 128])
 
-pub def emitSimd128CmpOp(c: StringBuf, si: WgcSimdInfo, op: Int, aLoc: Int, bLoc: Int): Void = {
+pub def emitSimd128CmpOp(c: StringBuf, si: SimdShape, op: Int, aLoc: Int, bLoc: Int): Void = {
     let off = simdCmpOff(op);
-    if (si.wsFloat) {
+    if (si.ssFloat) {
         emitGetPair(c, aLoc, bLoc);
-        emitSimdOp(c, (if (si.wsElemBytes == 4) 0x41 else 0x47) + off)
-    } else if (si.wsElemBytes == 8) {
-        if (op == 0 || op == 1 || !si.wsUnsigned) {
+        emitSimdOp(c, (if (si.ssElemBytes == 4) 0x41 else 0x47) + off)
+    } else if (si.ssElemBytes == 8) {
+        if (op == 0 || op == 1 || !si.ssUnsigned) {
             emitGetPair(c, aLoc, bLoc);
             emitSimdOp(c, 0xD6 + off)
         } else {
@@ -260,26 +268,26 @@ pub def emitSimd128CmpOp(c: StringBuf, si: WgcSimdInfo, op: Int, aLoc: Int, bLoc
             emitSimdOp(c, 0xD6 + off)
         }
     } else {
-        let base = if (si.wsElemBytes == 1) 0x23 else if (si.wsElemBytes == 2) 0x2D else 0x37;
-        let iOff = if (off < 2) off else (off - 1) * 2 + (if (si.wsUnsigned) 1 else 0);
+        let base = if (si.ssElemBytes == 1) 0x23 else if (si.ssElemBytes == 2) 0x2D else 0x37;
+        let iOff = if (off < 2) off else (off - 1) * 2 + (if (si.ssUnsigned) 1 else 0);
         emitGetPair(c, aLoc, bLoc);
         emitSimdOp(c, base + iOff)
     }
 }
 
-pub def emitSimd128UnaryOp(c: StringBuf, si: WgcSimdInfo, op: Int): Void = {
+pub def emitSimd128UnaryOp(c: StringBuf, si: SimdShape, op: Int): Void = {
     let subop =
         if (op == 1) 0x4D // v128.not
         else if (op == 0) simdIntFloatOp(si, 0x61, 0x81, 0xA1, 0xC1, 0xE1, 0xED)
         else if (op == 2) simdIntFloatOp(si, 0x60, 0x80, 0xA0, 0xC0, 0xE0, 0xEC)
-        else if (op == 3) (if (si.wsElemBytes == 4) 0xE3 else 0xEF)
-        else if (op == 4) (if (si.wsElemBytes == 4) 0x68 else 0x75)
-        else if (op == 5) (if (si.wsElemBytes == 4) 0x67 else 0x74)
-        else (if (si.wsElemBytes == 4) 0x6A else 0x94);
+        else if (op == 3) (if (si.ssElemBytes == 4) 0xE3 else 0xEF)
+        else if (op == 4) (if (si.ssElemBytes == 4) 0x68 else 0x75)
+        else if (op == 5) (if (si.ssElemBytes == 4) 0x67 else 0x74)
+        else (if (si.ssElemBytes == 4) 0x6A else 0x94);
     emitSimdOp(c, subop)
 }
 
-pub def emitSimd128BinOp(fctx: WgcFnCtx, si: WgcSimdInfo, op: Int, aLoc: Int, bLoc: Int): Void = {
+pub def emitSimd128BinOp(fctx: WgcFnCtx, si: SimdShape, op: Int, aLoc: Int, bLoc: Int): Void = {
     let c = fctx.fcCode;
     let wm = fctx.fcMod;
     if (op == 5 || op == 6 || op == 7) {
@@ -292,7 +300,7 @@ pub def emitSimd128BinOp(fctx: WgcFnCtx, si: WgcSimdInfo, op: Int, aLoc: Int, bL
         emitGetPair(c, aLoc, bLoc);
         emitSimdOp(c, simdIntFloatOp(si, 0x71, 0x91, 0xB1, 0xD1, 0xE5, 0xF1))
     } else if (op == 2) {
-        if (!si.wsFloat && si.wsElemBytes == 1) {
+        if (!si.ssFloat && si.ssElemBytes == 1) {
             // i8x16.mul via i16x8.extend_low/high_u + i16x8.mul + i8x16.shuffle even bytes
             emitGet(c, aLoc); emitSimdOp(c, 0x89);
             emitGet(c, bLoc); emitSimdOp(c, 0x89);
@@ -306,8 +314,8 @@ pub def emitSimd128BinOp(fctx: WgcFnCtx, si: WgcSimdInfo, op: Int, aLoc: Int, bL
             emitSimdOp(c, simdIntFloatOp(si, 0xD5, 0x95, 0xB5, 0xD5, 0xE6, 0xF2))
         }
     } else if (op == 3 || op == 4) {
-        if (si.wsFloat) {
-            let f4 = si.wsElemBytes == 4;
+        if (si.ssFloat) {
+            let f4 = si.ssElemBytes == 4;
             if (op == 3) {
                 emitGetPair(c, aLoc, bLoc);
                 emitSimdOp(c, if (f4) 0xE7 else 0xF3)
@@ -323,20 +331,20 @@ pub def emitSimd128BinOp(fctx: WgcFnCtx, si: WgcSimdInfo, op: Int, aLoc: Int, bL
         } else {
             // Integer lane-wise div / rem with div-by-zero trap
             emitLaneLoop2(c, si, aLoc, bLoc, () -> {
-                if (si.wsUnsigned) {
-                    if (si.wsElemBytes == 8) bufPushByte(c, if (op == 3) 0x80 else 0x82)
+                if (si.ssUnsigned) {
+                    if (si.ssElemBytes == 8) bufPushByte(c, if (op == 3) 0x80 else 0x82)
                     else bufPushByte(c, if (op == 3) 0x6E else 0x70)
                 } else {
                     let hName =
-                        if (si.wsElemBytes == 8) (if (op == 3) "idiv64" else "irem64")
+                        if (si.ssElemBytes == 8) (if (op == 3) "idiv64" else "irem64")
                         else (if (op == 3) "idiv32" else "irem32");
                     emitCall(c, getOrCreateHelper(wm, hName))
                 }
             })
         }
     } else if (op == 8 || op == 9) {
-        if (si.wsFloat) {
-            let f4 = si.wsElemBytes == 4;
+        if (si.ssFloat) {
+            let f4 = si.ssElemBytes == 4;
             let subop = (if (f4) 0xE8 else 0xF4) + (if (op == 8) 0 else 1);
             let neOp = if (f4) 0x42 else 0x48;
             emitGetPair(c, aLoc, bLoc);
@@ -344,31 +352,31 @@ pub def emitSimd128BinOp(fctx: WgcFnCtx, si: WgcSimdInfo, op: Int, aLoc: Int, bL
             emitSimdOp(c, subop);
             emitGetPair(c, aLoc, aLoc); emitSimdOp(c, neOp); emitSimdOp(c, 0x52);
             emitGetPair(c, bLoc, bLoc); emitSimdOp(c, neOp); emitSimdOp(c, 0x52)
-        } else if (si.wsElemBytes == 8) {
+        } else if (si.ssElemBytes == 8) {
             emitGetPair(c, aLoc, bLoc);
             emitSimd128CmpOp(c, si, if (op == 8) 2 else 4, aLoc, bLoc);
             emitSimdOp(c, 0x52) // v128.bitselect
         } else {
             emitGetPair(c, aLoc, bLoc);
-            let base = if (si.wsElemBytes == 1) 0x76 else if (si.wsElemBytes == 2) 0x96 else 0xB6;
-            emitSimdOp(c, base + (if (op == 8) 0 else 2) + (if (si.wsUnsigned) 1 else 0))
+            let base = if (si.ssElemBytes == 1) 0x76 else if (si.ssElemBytes == 2) 0x96 else 0xB6;
+            emitSimdOp(c, base + (if (op == 8) 0 else 2) + (if (si.ssUnsigned) 1 else 0))
         }
-    } else if (si.wsElemBytes == 4 || si.wsElemBytes == 8) {
+    } else if (si.ssElemBytes == 4 || si.ssElemBytes == 8) {
         // op == 10 (add_sat) or op == 11 (sub_sat) for 32/64-bit lanes
-        let pfx = if (si.wsUnsigned) "u" else "s";
+        let pfx = if (si.ssUnsigned) "u" else "s";
         let kind = if (op == 10) "add_sat_i" else "sub_sat_i";
-        let bits = if (si.wsElemBytes == 4) "32" else "64";
+        let bits = if (si.ssElemBytes == 4) "32" else "64";
         let h = getOrCreateHelper(wm, pfx + kind + bits);
         emitLaneLoop2(c, si, aLoc, bLoc, () -> emitCall(c, h))
     } else {
         // op == 10 (add_sat) or op == 11 (sub_sat) for 8/16-bit lanes
         emitGetPair(c, aLoc, bLoc);
-        let base = if (si.wsElemBytes == 1) 0x6F else 0x8F;
-        emitSimdOp(c, base + (if (op == 10) 0 else 3) + (if (si.wsUnsigned) 1 else 0))
+        let base = if (si.ssElemBytes == 1) 0x6F else 0x8F;
+        emitSimdOp(c, base + (if (op == 10) 0 else 3) + (if (si.ssUnsigned) 1 else 0))
     }
 }
 
-pub def emitSimd128Shift(c: StringBuf, si: WgcSimdInfo, op: Int): Void = {
+pub def emitSimd128Shift(c: StringBuf, si: SimdShape, op: Int): Void = {
     let off = if (op == 0) 0 else if (op == 1) 1 else 2;
     emitSimdOp(c, simdLaneOp4(si, 0x6B, 0x8B, 0xAB, 0xCB) + off)
 }
@@ -383,19 +391,19 @@ pub def emitSimd128Fma(wm: WgcModule, fctx: WgcFnCtx, isF32: Bool, aLoc: Int, bL
     let k = cell 0;
     while (@k < lanes128) {
         let lane = @k;
-        emitGet(c, aLoc); emitSimdOp(c, extOp); bufPushByte(c, lane);
-        emitGet(c, bLoc); emitSimdOp(c, extOp); bufPushByte(c, lane);
-        emitGet(c, cLoc); emitSimdOp(c, extOp); bufPushByte(c, lane);
+        emitGet(c, aLoc); emitSimdLaneImm(c, extOp, lane);
+        emitGet(c, bLoc); emitSimdLaneImm(c, extOp, lane);
+        emitGet(c, cLoc); emitSimdLaneImm(c, extOp, lane);
         emitCall(c, fmaFn);
-        emitSimdOp(c, repOp); bufPushByte(c, lane);
+        emitSimdLaneImm(c, repOp, lane);
         k <- lane + 1
     }
 }
 
-pub def emitSimd128ReduceVal(fctx: WgcFnCtx, si: WgcSimdInfo, op: Int, vLoc: Int, retTy: Type): Void = {
+pub def emitSimd128ReduceVal(fctx: WgcFnCtx, si: SimdShape, op: Int, vLoc: Int, retTy: Type): Void = {
     let c = fctx.fcCode;
-    let lanes128 = 16 / si.wsElemBytes;
-    if (op == 0 && si.wsFloat) {
+    let lanes128 = 16 / si.ssElemBytes;
+    if (op == 0 && si.ssFloat) {
         let foldStep = (eb: Int, shuf: List Int, addOp: Int) -> {
             emitGet(c, vLoc); emitGetPair(c, vLoc, vLoc);
             emitLaneShuffle128(c, eb, shuf);
@@ -416,7 +424,7 @@ pub def emitSimd128ReduceVal(fctx: WgcFnCtx, si: WgcSimdInfo, op: Int, vLoc: Int
         while (@step >= 1) {
             let s = @step;
             emitGetPair(c, vLoc, vLoc);
-            emitLaneShuffle128(c, si.wsElemBytes, buildLaneList(lanes128, (k: Int) -> if (k < s) (k + s) else k));
+            emitLaneShuffle128(c, si.ssElemBytes, buildLaneList(lanes128, (k: Int) -> if (k < s) (k + s) else k));
             emitSet(c, tmpLoc);
             emitSimd128BinOp(fctx, si, binOp, vLoc, tmpLoc);
             emitSet(c, vLoc);
@@ -424,7 +432,7 @@ pub def emitSimd128ReduceVal(fctx: WgcFnCtx, si: WgcSimdInfo, op: Int, vLoc: Int
         }
     };
     emitGet(c, vLoc);
-    emitSimdOp(c, simdExtractSubop(si)); bufPushByte(c, 0);
+    emitSimdLaneImm(c, simdExtractSubop(si), 0);
     emitCoerceSimdElemToScalar(c, si, retTy)
 }
 
@@ -439,14 +447,14 @@ pub def tryEmitSimdWgc(
 ): Bool = {
     let c = fctx.fcCode;
     let wm = fctx.fcMod;
-    let withSimd = (ty: Type, fnName: String, body: WgcSimdInfo -> Void) -> {
-        match parseWgcSimdType(ty) {
+    let withSimd = (ty: Type, fnName: String, body: SimdShape -> Void) -> {
+        match parseSimdShape(ty) {
             None -> { setWgcErr(wm, sp, "Invalid SIMD type in " + fnName); bufPushByte(c, 0x00); true },
             Some(si) -> { body(si); true },
         }
     };
-    let withSimdPair = (srcTy: Type, dstTy: Type, fnName: String, body: (WgcSimdInfo, WgcSimdInfo) -> Void) -> {
-        match (parseWgcSimdType(srcTy), parseWgcSimdType(dstTy)) {
+    let withSimdPair = (srcTy: Type, dstTy: Type, fnName: String, body: (SimdShape, SimdShape) -> Void) -> {
+        match (parseSimdShape(srcTy), parseSimdShape(dstTy)) {
             (Some(srcSi), Some(dstSi)) -> { body(srcSi, dstSi); true },
             _ -> { setWgcErr(wm, sp, "Invalid SIMD type in " + fnName); bufPushByte(c, 0x00); true },
         }
@@ -457,12 +465,12 @@ pub def tryEmitSimdWgc(
         emitI32Mask(c, mask)
     };
     if (name == "__simdSplat") {
-        withSimd(retTy, name, (si: WgcSimdInfo) -> {
+        withSimd(retTy, name, (si: SimdShape) -> {
             let a0 = nthArgTerm(args, 0);
             emitHookVal(hooks, fctx, a0, locals);
             emitCoerceScalarToSimdElem(c, si, schemeBody(a0.tscm));
             emitSimdOp(c, simdSplatSubop(si));
-            if (si.wsTotalBytes == 32) {
+            if (si.ssTotalBytes == 32) {
                 let ty256 = internSimd256Type(wm);
                 let vLoc = fcAllocLocal(fctx, WTV128);
                 emitSet(c, vLoc); emitGetPair(c, vLoc, vLoc);
@@ -471,29 +479,29 @@ pub def tryEmitSimdWgc(
         })
     } else if (name == "__simdExtract") {
         let a0 = nthArgTerm(args, 0);
-        withSimd(schemeBody(a0.tscm), name, (si: WgcSimdInfo) -> {
+        withSimd(schemeBody(a0.tscm), name, (si: SimdShape) -> {
             let a1 = nthArgTerm(args, 1);
-            let lanes128 = 16 / si.wsElemBytes;
+            let lanes128 = 16 / si.ssElemBytes;
             match a1.tnode {
                 TmLit(LitInt(k)) -> {
-                    let mIdx = i64ToInt(k) & (si.wsLanes - 1);
+                    let mIdx = i64ToInt(k) & (si.ssLanes - 1);
                     emitHookVal(hooks, fctx, a0, locals);
-                    if (si.wsTotalBytes == 32) {
+                    if (si.ssTotalBytes == 32) {
                         let ty256 = internSimd256Type(wm);
                         emitStructGet(c, ty256, if (mIdx < lanes128) 0 else 1);
-                        emitSimdOp(c, simdExtractSubop(si)); bufPushByte(c, mIdx & (lanes128 - 1))
+                        emitSimdLaneImm(c, simdExtractSubop(si), mIdx & (lanes128 - 1))
                     } else {
-                        emitSimdOp(c, simdExtractSubop(si)); bufPushByte(c, mIdx)
+                        emitSimdLaneImm(c, simdExtractSubop(si), mIdx)
                     }
                 },
                 _ -> {
                     let idxLoc = fcAllocLocal(fctx, WTI32);
                     let v128Loc = fcAllocLocal(fctx, WTV128);
-                    if (si.wsTotalBytes == 32) {
+                    if (si.ssTotalBytes == 32) {
                         let ty256 = internSimd256Type(wm);
                         let sLoc = fcAllocLocal(fctx, WTRefNull(ty256));
                         emitHookVal(hooks, fctx, a0, locals); emitSet(c, sLoc);
-                        emitMaskedIdx(a1, si.wsLanes - 1); emitTee(c, idxLoc);
+                        emitMaskedIdx(a1, si.ssLanes - 1); emitTee(c, idxLoc);
                         emitI32Const(c, lanes128); bufPushByte(c, 0x48); // i32.lt_s
                         bufPushByte(c, 0x04); bufPushByte(c, 0x7B); // if (result v128)
                         emitGet256Half(c, sLoc, ty256, 0);
@@ -504,7 +512,7 @@ pub def tryEmitSimdWgc(
                         emitSet(c, v128Loc)
                     } else {
                         emitHookVal(hooks, fctx, a0, locals); emitSet(c, v128Loc);
-                        emitMaskedIdx(a1, si.wsLanes - 1); emitSet(c, idxLoc)
+                        emitMaskedIdx(a1, si.ssLanes - 1); emitSet(c, idxLoc)
                     };
                     emitSimd128ExtractDyn(fctx, si, v128Loc, idxLoc)
                 },
@@ -512,44 +520,44 @@ pub def tryEmitSimdWgc(
             emitCoerceSimdElemToScalar(c, si, retTy)
         })
     } else if (name == "__simdReplace") {
-        withSimd(retTy, name, (si: WgcSimdInfo) -> {
+        withSimd(retTy, name, (si: SimdShape) -> {
             let a0 = nthArgTerm(args, 0);
             let a1 = nthArgTerm(args, 1);
             let a2 = nthArgTerm(args, 2);
-            let lanes128 = 16 / si.wsElemBytes;
+            let lanes128 = 16 / si.ssElemBytes;
             let elemWt = simdElemWgcType(si);
             let emitVal2 = () -> { emitHookVal(hooks, fctx, a2, locals); emitCoerceScalarToSimdElem(c, si, schemeBody(a2.tscm)) };
             match a1.tnode {
                 TmLit(LitInt(k)) -> {
-                    let mIdx = i64ToInt(k) & (si.wsLanes - 1);
-                    if (si.wsTotalBytes == 32) {
+                    let mIdx = i64ToInt(k) & (si.ssLanes - 1);
+                    if (si.ssTotalBytes == 32) {
                         let ty256 = internSimd256Type(wm);
                         let sLoc = fcAllocLocal(fctx, WTRefNull(ty256));
                         emitHookVal(hooks, fctx, a0, locals); emitSet(c, sLoc);
                         emitGet256Half(c, sLoc, ty256, 0);
                         if (mIdx < lanes128) {
-                            emitVal2(); emitSimdOp(c, simdReplaceSubop(si)); bufPushByte(c, mIdx);
+                            emitVal2(); emitSimdLaneImm(c, simdReplaceSubop(si), mIdx);
                             emitGet256Half(c, sLoc, ty256, 1)
                         } else {
                             emitGet256Half(c, sLoc, ty256, 1);
-                            emitVal2(); emitSimdOp(c, simdReplaceSubop(si)); bufPushByte(c, mIdx - lanes128)
+                            emitVal2(); emitSimdLaneImm(c, simdReplaceSubop(si), mIdx - lanes128)
                         };
                         emitStructNew(c, ty256)
                     } else {
                         emitHookVal(hooks, fctx, a0, locals);
                         emitVal2();
-                        emitSimdOp(c, simdReplaceSubop(si)); bufPushByte(c, mIdx)
+                        emitSimdLaneImm(c, simdReplaceSubop(si), mIdx)
                     }
                 },
                 _ -> {
                     let idxLoc = fcAllocLocal(fctx, WTI32);
                     let valLoc = fcAllocLocal(fctx, elemWt);
                     let v128Loc = fcAllocLocal(fctx, WTV128);
-                    if (si.wsTotalBytes == 32) {
+                    if (si.ssTotalBytes == 32) {
                         let ty256 = internSimd256Type(wm);
                         let sLoc = fcAllocLocal(fctx, WTRefNull(ty256));
                         emitHookVal(hooks, fctx, a0, locals); emitSet(c, sLoc);
-                        emitMaskedIdx(a1, si.wsLanes - 1); emitSet(c, idxLoc);
+                        emitMaskedIdx(a1, si.ssLanes - 1); emitSet(c, idxLoc);
                         emitVal2(); emitSet(c, valLoc);
                         emitGet(c, idxLoc); emitI32Const(c, lanes128); bufPushByte(c, 0x48);
                         bufPushByte(c, 0x04); emitBlockType(wm, c, Some(WTRefNull(ty256)));
@@ -566,7 +574,7 @@ pub def tryEmitSimdWgc(
                         bufPushByte(c, 0x0B)
                     } else {
                         emitHookVal(hooks, fctx, a0, locals); emitSet(c, v128Loc);
-                        emitMaskedIdx(a1, si.wsLanes - 1); emitSet(c, idxLoc);
+                        emitMaskedIdx(a1, si.ssLanes - 1); emitSet(c, idxLoc);
                         emitVal2(); emitSet(c, valLoc);
                         emitSimd128ReplaceDyn(fctx, si, v128Loc, idxLoc, valLoc)
                     }
@@ -574,23 +582,23 @@ pub def tryEmitSimdWgc(
             }
         })
     } else if (name == "__simdUnary") {
-        withSimd(retTy, name, (si: WgcSimdInfo) -> {
+        withSimd(retTy, name, (si: SimdShape) -> {
             let op = extractConstIntWgc(nthArgTerm(args, 0));
             emitSimdUnary128Or256(hooks, fctx, si, nthArgTerm(args, 1), locals, () -> emitSimd128UnaryOp(c, si, op))
         })
     } else if (name == "__simdBin") {
-        withSimd(retTy, name, (si: WgcSimdInfo) -> {
+        withSimd(retTy, name, (si: SimdShape) -> {
             let op = extractConstIntWgc(nthArgTerm(args, 0));
             emitSimdBinary128Or256(hooks, fctx, si, nthArgTerm(args, 1), nthArgTerm(args, 2), locals,
                 (vaLoc: Int, vbLoc: Int) -> emitSimd128BinOp(fctx, si, op, vaLoc, vbLoc))
         })
     } else if (name == "__simdShift") {
-        withSimd(retTy, name, (si: WgcSimdInfo) -> {
+        withSimd(retTy, name, (si: SimdShape) -> {
             let op = extractConstIntWgc(nthArgTerm(args, 0));
             let a1 = nthArgTerm(args, 1);
             let a2 = nthArgTerm(args, 2);
-            let maskBits = (si.wsElemBytes * 8) - 1;
-            if (si.wsTotalBytes == 32) {
+            let maskBits = (si.ssElemBytes * 8) - 1;
+            if (si.ssTotalBytes == 32) {
                 let ty256 = internSimd256Type(wm);
                 let sLoc = fcAllocLocal(fctx, WTRefNull(ty256));
                 let amtLoc = fcAllocLocal(fctx, WTI32);
@@ -606,12 +614,12 @@ pub def tryEmitSimdWgc(
             }
         })
     } else if (name == "__simdFma") {
-        withSimd(retTy, name, (si: WgcSimdInfo) -> {
+        withSimd(retTy, name, (si: SimdShape) -> {
             let a0 = nthArgTerm(args, 0);
             let a1 = nthArgTerm(args, 1);
             let a2 = nthArgTerm(args, 2);
-            let isF32 = si.wsElemBytes == 4;
-            if (si.wsTotalBytes == 32) {
+            let isF32 = si.ssElemBytes == 4;
+            if (si.ssTotalBytes == 32) {
                 let ty256 = internSimd256Type(wm);
                 let saLoc = fcAllocLocal(fctx, WTRefNull(ty256));
                 let sbLoc = fcAllocLocal(fctx, WTRefNull(ty256));
@@ -641,24 +649,24 @@ pub def tryEmitSimdWgc(
             }
         })
     } else if (name == "__simdCmp") {
-        withSimd(retTy, name, (si: WgcSimdInfo) -> {
+        withSimd(retTy, name, (si: SimdShape) -> {
             let op = extractConstIntWgc(nthArgTerm(args, 0));
             emitSimdBinary128Or256(hooks, fctx, si, nthArgTerm(args, 1), nthArgTerm(args, 2), locals,
                 (vaLoc: Int, vbLoc: Int) -> emitSimd128CmpOp(c, si, op, vaLoc, vbLoc))
         })
     } else if (name == "__simdReduce") {
         let a1 = nthArgTerm(args, 1);
-        withSimd(schemeBody(a1.tscm), name, (si: WgcSimdInfo) -> {
+        withSimd(schemeBody(a1.tscm), name, (si: SimdShape) -> {
             let op = extractConstIntWgc(nthArgTerm(args, 0));
             if (op == 5) {
                 let bmOp = simdLaneOp4(si, 0x64, 0x84, 0xA4, 0xC4);
-                if (si.wsTotalBytes == 32) {
+                if (si.ssTotalBytes == 32) {
                     let ty256 = internSimd256Type(wm);
                     let sLoc = fcAllocLocal(fctx, WTRefNull(ty256));
                     emitHookVal(hooks, fctx, a1, locals); emitSet(c, sLoc);
                     emitGet256Half(c, sLoc, ty256, 0); emitSimdOp(c, bmOp);
                     emitGet256Half(c, sLoc, ty256, 1); emitSimdOp(c, bmOp);
-                    emitI32Const(c, si.wsLanes / 2); bufPushByte(c, 0x74); // shl
+                    emitI32Const(c, si.ssLanes / 2); bufPushByte(c, 0x74); // shl
                     bufPushByte(c, 0x72); // or
                     bufPushByte(c, 0xAD) // i64.extend_i32_u
                 } else {
@@ -668,14 +676,14 @@ pub def tryEmitSimdWgc(
                 }
             } else {
                 let vLoc = fcAllocLocal(fctx, WTV128);
-                if (si.wsTotalBytes == 32) {
+                if (si.ssTotalBytes == 32) {
                     let ty256 = internSimd256Type(wm);
                     let sLoc = fcAllocLocal(fctx, WTRefNull(ty256));
                     let hiLoc = fcAllocLocal(fctx, WTV128);
                     emitHookVal(hooks, fctx, a1, locals); emitSet(c, sLoc);
                     emitLoad256Half(c, sLoc, ty256, 0, vLoc);
                     emitLoad256Half(c, sLoc, ty256, 1, hiLoc);
-                    if (op == 0 && si.wsFloat) {
+                    if (op == 0 && si.ssFloat) {
                         emitSimd128ReduceVal(fctx, si, op, vLoc, retTy);
                         emitSimd128ReduceVal(fctx, si, op, hiLoc, retTy);
                         bufPushByte(c, if (tyConName(retTy) == "Float32") 0x92 else 0xA0)
@@ -691,27 +699,21 @@ pub def tryEmitSimdWgc(
             }
         })
     } else if (name == "__simdPermute") {
-        withSimd(retTy, name, (si: WgcSimdInfo) -> {
+        withSimd(retTy, name, (si: SimdShape) -> {
             let op = extractConstIntWgc(nthArgTerm(args, 0));
             let a1 = nthArgTerm(args, 1);
             let a2 = nthArgTerm(args, 2);
-            let n = si.wsLanes;
-            let eb = si.wsElemBytes;
+            let n = si.ssLanes;
+            let eb = si.ssElemBytes;
             if (op == 6) {
                 emitHookVal(hooks, fctx, a1, locals);
                 emitHookVal(hooks, fctx, a2, locals);
                 emitSimdOp(c, 0x0E)
-            } else if (si.wsTotalBytes == 16) {
+            } else if (si.ssTotalBytes == 16) {
                 let lanes =
                     if (op == 0) buildLaneList(n, (k: Int) -> n - 1 - k)
-                    else if (op == 1 || op == 2) {
-                        let half = n / 2;
-                        let base = if (op == 1) 0 else half;
-                        let rev = cell Nil;
-                        let i = cell 0;
-                        while (@i < half) { let k = @i; rev <- Cons(n + base + k, Cons(base + k, @rev)); i <- k + 1 };
-                        listRev(@rev)
-                    } else if (op == 3) buildLaneList(n, (k: Int) -> k * 2)
+                    else if (op == 1 || op == 2) interleaveLaneList(n / 2, if (op == 1) 0 else n / 2, n)
+                    else if (op == 3) buildLaneList(n, (k: Int) -> k * 2)
                     else if (op == 4) buildLaneList(n, (k: Int) -> k * 2 + 1)
                     else {
                         let imm = extractConstIntWgc(nthArgTerm(args, 3));
@@ -741,17 +743,8 @@ pub def tryEmitSimdWgc(
                 } else if (op == 1 || op == 2) {
                     let fIdx = if (op == 1) 0 else 1;
                     let q = half / 2;
-                    let loRev = cell Nil;
-                    let hiRev = cell Nil;
-                    let i = cell 0;
-                    while (@i < q) {
-                        let k = @i;
-                        loRev <- Cons(half + k, Cons(k, @loRev));
-                        hiRev <- Cons(half + q + k, Cons(q + k, @hiRev));
-                        i <- k + 1
-                    };
-                    emitGet256Half(c, saLoc, ty256, fIdx); emitGet256Half(c, sbLoc, ty256, fIdx); emitLaneShuffle128(c, eb, listRev(@loRev));
-                    emitGet256Half(c, saLoc, ty256, fIdx); emitGet256Half(c, sbLoc, ty256, fIdx); emitLaneShuffle128(c, eb, listRev(@hiRev))
+                    emitGet256Half(c, saLoc, ty256, fIdx); emitGet256Half(c, sbLoc, ty256, fIdx); emitLaneShuffle128(c, eb, interleaveLaneList(q, 0, half));
+                    emitGet256Half(c, saLoc, ty256, fIdx); emitGet256Half(c, sbLoc, ty256, fIdx); emitLaneShuffle128(c, eb, interleaveLaneList(q, q, half))
                 } else {
                     let off = if (op == 3) 0 else 1;
                     let lanes = buildLaneList(half, (k: Int) -> k * 2 + off);
@@ -763,40 +756,40 @@ pub def tryEmitSimdWgc(
         })
     } else if (name == "__simdConvert") {
         let a1 = nthArgTerm(args, 1);
-        withSimdPair(schemeBody(a1.tscm), retTy, name, (srcSi: WgcSimdInfo, dstSi: WgcSimdInfo) -> {
+        withSimdPair(schemeBody(a1.tscm), retTy, name, (srcSi: SimdShape, dstSi: SimdShape) -> {
             let op = extractConstIntWgc(nthArgTerm(args, 0));
             if (op == 0) {
                 emitHookVal(hooks, fctx, a1, locals)
             } else if (op == 1) {
                 let emitCast128 = () -> {
-                    if (!srcSi.wsFloat && dstSi.wsFloat && srcSi.wsElemBytes == 4 && dstSi.wsElemBytes == 4) {
-                        emitSimdOp(c, if (srcSi.wsUnsigned) 0xFB else 0xFA)
-                    } else if (srcSi.wsFloat && !dstSi.wsFloat && srcSi.wsElemBytes == 4 && dstSi.wsElemBytes == 4) {
-                        emitSimdOp(c, if (dstSi.wsUnsigned) 0xF9 else 0xF8)
+                    if (!srcSi.ssFloat && dstSi.ssFloat && srcSi.ssElemBytes == 4 && dstSi.ssElemBytes == 4) {
+                        emitSimdOp(c, if (srcSi.ssUnsigned) 0xFB else 0xFA)
+                    } else if (srcSi.ssFloat && !dstSi.ssFloat && srcSi.ssElemBytes == 4 && dstSi.ssElemBytes == 4) {
+                        emitSimdOp(c, if (dstSi.ssUnsigned) 0xF9 else 0xF8)
                     } else {
                         // General lane-wise fallback for 64-bit int<->float or mismatched int widths
                         let vLoc = fcAllocLocal(fctx, WTV128);
                         emitSet(c, vLoc);
-                        let lanes128 = 16 / srcSi.wsElemBytes;
+                        let lanes128 = 16 / srcSi.ssElemBytes;
                         emitDefaultVal(c, WTV128);
                         let k = cell 0;
                         while (@k < lanes128) {
                             let lane = @k;
                             emitGet(c, vLoc);
-                            emitSimdOp(c, simdExtractSubop(srcSi)); bufPushByte(c, lane);
-                            if (srcSi.wsFloat && !dstSi.wsFloat) {
+                            emitSimdLaneImm(c, simdExtractSubop(srcSi), lane);
+                            if (srcSi.ssFloat && !dstSi.ssFloat) {
                                 bufPushByte(c, 0xFC);
-                                let base = if (srcSi.wsElemBytes == 8 && dstSi.wsElemBytes == 8) 0x06
-                                    else if (srcSi.wsElemBytes == 4 && dstSi.wsElemBytes == 8) 0x04
+                                let base = if (srcSi.ssElemBytes == 8 && dstSi.ssElemBytes == 8) 0x06
+                                    else if (srcSi.ssElemBytes == 4 && dstSi.ssElemBytes == 8) 0x04
                                     else 0x02;
-                                bufPushByte(c, base + (if (dstSi.wsUnsigned) 1 else 0))
-                            } else if (!srcSi.wsFloat && dstSi.wsFloat) {
-                                let base = if (srcSi.wsElemBytes == 8 && dstSi.wsElemBytes == 8) 0xB9
-                                    else if (srcSi.wsElemBytes == 8 && dstSi.wsElemBytes == 4) 0xB4
+                                bufPushByte(c, base + (if (dstSi.ssUnsigned) 1 else 0))
+                            } else if (!srcSi.ssFloat && dstSi.ssFloat) {
+                                let base = if (srcSi.ssElemBytes == 8 && dstSi.ssElemBytes == 8) 0xB9
+                                    else if (srcSi.ssElemBytes == 8 && dstSi.ssElemBytes == 4) 0xB4
                                     else 0xB7;
-                                bufPushByte(c, base + (if (srcSi.wsUnsigned) 1 else 0))
+                                bufPushByte(c, base + (if (srcSi.ssUnsigned) 1 else 0))
                             };
-                            emitSimdOp(c, simdReplaceSubop(dstSi)); bufPushByte(c, lane);
+                            emitSimdLaneImm(c, simdReplaceSubop(dstSi), lane);
                             k <- lane + 1
                         }
                     }
@@ -806,7 +799,7 @@ pub def tryEmitSimdWgc(
                 // widenLo (op == 2) / widenHi (op == 3): 128-bit -> 128-bit
                 let isHi = op == 3;
                 emitHookVal(hooks, fctx, a1, locals);
-                if (srcSi.wsFloat) {
+                if (srcSi.ssFloat) {
                     if (isHi) {
                         let vLoc = fcAllocLocal(fctx, WTV128);
                         emitTee(c, vLoc); emitGet(c, vLoc);
@@ -814,8 +807,8 @@ pub def tryEmitSimdWgc(
                     };
                     emitSimdOp(c, 0x5F) // f64x2.promote_low_f32x4
                 } else {
-                    let base = if (srcSi.wsElemBytes == 1) 0x87 else if (srcSi.wsElemBytes == 2) 0xA7 else 0xC7;
-                    emitSimdOp(c, base + (if (isHi) 1 else 0) + (if (srcSi.wsUnsigned) 2 else 0))
+                    let base = if (srcSi.ssElemBytes == 1) 0x87 else if (srcSi.ssElemBytes == 2) 0xA7 else 0xC7;
+                    emitSimdOp(c, base + (if (isHi) 1 else 0) + (if (srcSi.ssUnsigned) 2 else 0))
                 }
             } else {
                 // op == 4 (split lo) or op == 5 (split hi): 256 -> 128
@@ -826,7 +819,7 @@ pub def tryEmitSimdWgc(
         })
     } else if (name == "__simdCombine") {
         let a1 = nthArgTerm(args, 1);
-        withSimdPair(schemeBody(a1.tscm), retTy, name, (_srcSi: WgcSimdInfo, dstSi: WgcSimdInfo) -> {
+        withSimdPair(schemeBody(a1.tscm), retTy, name, (_srcSi: SimdShape, dstSi: SimdShape) -> {
             let op = extractConstIntWgc(nthArgTerm(args, 0));
             let a2 = nthArgTerm(args, 2);
             if (op == 0) {
@@ -834,7 +827,7 @@ pub def tryEmitSimdWgc(
                 emitHookVal(hooks, fctx, a1, locals);
                 emitHookVal(hooks, fctx, a2, locals);
                 emitStructNew(c, ty256)
-            } else if (dstSi.wsFloat) {
+            } else if (dstSi.ssFloat) {
                 emitHookVal(hooks, fctx, a1, locals); emitSimdOp(c, 0x5E);
                 emitHookVal(hooks, fctx, a2, locals); emitSimdOp(c, 0x5E);
                 emitLaneShuffle128(c, 4, [0, 1, 4, 5])
@@ -842,14 +835,14 @@ pub def tryEmitSimdWgc(
                 emitHookVal(hooks, fctx, a1, locals);
                 emitHookVal(hooks, fctx, a2, locals);
                 let shuf =
-                    if (dstSi.wsElemBytes == 1) [0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30]
-                    else if (dstSi.wsElemBytes == 2) [0, 1, 4, 5, 8, 9, 12, 13, 16, 17, 20, 21, 24, 25, 28, 29]
+                    if (dstSi.ssElemBytes == 1) [0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30]
+                    else if (dstSi.ssElemBytes == 2) [0, 1, 4, 5, 8, 9, 12, 13, 16, 17, 20, 21, 24, 25, 28, 29]
                     else [0, 1, 2, 3, 8, 9, 10, 11, 16, 17, 18, 19, 24, 25, 26, 27];
                 emitSimdShuffleBytes(c, shuf)
             }
         })
     } else if (name == "__simdLoad" || name == "__simdLoadRaw" || name == "__simdLoadStr") {
-        withSimd(retTy, name, (si: WgcSimdInfo) -> {
+        withSimd(retTy, name, (si: SimdShape) -> {
             let hLoad = getOrCreateHelper(wm, "simdLoad128");
             let aBase = nthArgTerm(args, 0);
             let aOff = nthArgTerm(args, 1);
@@ -865,7 +858,7 @@ pub def tryEmitSimdWgc(
                 emitUnpackPtrOff(hooks, fctx, locals, aBase, aOff, pLoc, bufLoc, offLoc, true)
             };
             emitGetPair(c, bufLoc, offLoc); emitCall(c, hLoad);
-            if (si.wsTotalBytes == 32) {
+            if (si.ssTotalBytes == 32) {
                 let ty256 = internSimd256Type(wm);
                 emitGetPair(c, bufLoc, offLoc); emitI32Const(c, 16); bufPushByte(c, 0x6A);
                 emitCall(c, hLoad);
@@ -874,13 +867,13 @@ pub def tryEmitSimdWgc(
         })
     } else if (name == "__simdStore" || name == "__simdStoreRaw") {
         let a2 = nthArgTerm(args, 2);
-        withSimd(schemeBody(a2.tscm), name, (si: WgcSimdInfo) -> {
+        withSimd(schemeBody(a2.tscm), name, (si: SimdShape) -> {
             let hStore = getOrCreateHelper(wm, "simdStore128");
             let pLoc = fcAllocLocal(fctx, WTRefNull(1));
             let bufLoc = fcAllocLocal(fctx, WTRefNull(0));
             let offLoc = fcAllocLocal(fctx, WTI32);
             emitUnpackPtrOff(hooks, fctx, locals, nthArgTerm(args, 0), nthArgTerm(args, 1), pLoc, bufLoc, offLoc, false);
-            if (si.wsTotalBytes == 32) {
+            if (si.ssTotalBytes == 32) {
                 let ty256 = internSimd256Type(wm);
                 let sLoc = fcAllocLocal(fctx, WTRefNull(ty256));
                 emitHookVal(hooks, fctx, a2, locals); emitSet(c, sLoc);

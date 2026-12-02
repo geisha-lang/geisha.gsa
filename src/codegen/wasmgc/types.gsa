@@ -1,36 +1,17 @@
 // WasmGC Binary Encoding, Type Representation, Module State, and Emit Hooks (`codegen.wasmgc.types`)
 
-use std.control.{Foldable, Lookup, forEach, all, lookup}
+use std.control.{Foldable, forEach, all}
 use std.option.{Option, Some, None}
-use std.result.{Result, Ok, Err}
-use std.list.{listRev, listLen, listAppend, listMap}
+use std.list.{listLen, listMap}
 use std.vec.{Vec, vecNew, vecPush, vecLen, vecGetOr, vecSet}
 use std.map.{Map, mapNew, mapGet, mapInsert, mapContains}
-use std.buf.{StringBuf, bufNew, bufLen, bufPushStr, bufPushByte, bufPushBuf, bufToString}
-use std.str.{intToStr, strJoin, strStartsWith}
-use ast.{
-    Type, TyVoid, TyVar, TyCon, TyArr, TyTuple, TyComp,
-    Scheme, ScmMono, schemeBody,
-    Lit, LitInt, LitFloat, LitChar, LitStr, LitBool, LitUnit,
-    BinOp, OpAdd, OpSub, OpMul, OpDiv, OpRem, OpAnd, OpOr,
-    OpBitAnd, OpBitOr, OpBitXor, OpShl, OpShr, OpUshr,
-    OpEq, OpNe, OpLt, OpLe, OpGt, OpGe,
-    UnOp, UnNot, UnNeg, UnBitNot,
-    VarDecl,
-    Pattern, PatVar, PatWild, PatLit, PatTuple, PatCtor, PatStruct,
-    Span, emptySpan
-}
-use diag.{formatSpanDiag, hexDigitUpperByte}
-use infer.{
-    VariantInfo, AdtInfo, findVariantByName, applyExplicitSubst, buildPairMap
-}
-use core.{
-    ClosureSpec, TaggedTerm, MkTerm, CoreArm, Term,
-    TmLit, TmVar, TmGlobalVar, TmTuple, TmBlock, TmMakeCls, TmApplyCls, TmApplyDir,
-    TmBin, TmUn, TmLet, TmIf, TmWhile, TmMatch, TmMakeData, TmGetTag,
-    FunDef, GlobalValDef, ExternDef, CoreProgram,
-    extractTypeArgs
-}
+use std.buf.{StringBuf, bufNew, bufLen, bufPushStr, bufPushByte, bufPushBuf}
+use std.str.{intToStr, strJoin}
+use ast.{Type, TyVoid, TyVar, TyCon, TyArr, TyTuple, TyComp, schemeBody, Span}
+use diag.{formatSpanDiag}
+use infer.{VariantInfo, buildPairMap}
+use core.{TaggedTerm, CoreProgram, extractTypeArgs}
+use codegen.shared.{isVoidTy, tyConName, substTypeList, parseSimdShape}
 
 pub def uleb32Next(cur: Int): Int
     ensures r -> r == (cur >>> 7)
@@ -531,21 +512,6 @@ pub def internClsEnvType(wm: WgcModule, baseIdx: Int, fnIdx: Int, fvWts: List Wg
 // Geisha Type -> WasmGC Type Mapping
 // ============================================================================
 
-pub def isVoidTy(ty: Type): Bool = match ty {
-    TyVoid -> true,
-    TyCon(n) -> n == "Void",
-    _ -> false,
-}
-
-pub def tyConName(ty: Type): String = match ty {
-    TyCon(n) -> n,
-    TyComp(b, _) -> tyConName(b),
-    _ -> "",
-}
-
-pub def substTypeList(ts: List Type, sub: Map String Type): List Type =
-    listMap(ts, (h: Type) -> applyExplicitSubst(h, sub))
-
 pub def adtMangleKey(adtName: String, targs: List Type): String = match targs {
     Nil -> adtName,
     _ -> adtName + "<" + joinTypeKeys(targs) + ">",
@@ -612,69 +578,6 @@ pub def resolveAdtLayout(wm: WgcModule, adtName: String, targs: List Type): WgcA
 pub def mapGeishaTypesToWgc(wm: WgcModule, ts: List Type): List WgcValType =
     listMap(ts, (h: Type) -> geishaTypeToWgc(wm, h))
 
-pub data WgcSimdInfo {
-    MkWgcSimdInfo {
-        wsLanes: Int,
-        wsElemBytes: Int,
-        wsTotalBytes: Int,
-        wsUnsigned: Bool,
-        wsFloat: Bool,
-    },
-}
-
-pub def stripWgcModPrefix(s: String): String = {
-    let n = strLen(s);
-    let d = cell (-1);
-    let i = cell 0;
-    while (@i < n) {
-        let k = @i;
-        if (strByteAt(s, k) == 46) d <- k;
-        i <- k + 1
-    };
-    let dp = @d;
-    if (dp >= 0) strSlice(s, dp + 1, n) else s
-}
-
-pub def parseWgcSimdType(ty: Type): Option WgcSimdInfo = match ty {
-    TyComp(TyComp(TyCon(rawSimd), TyCon(rawLane)), TyCon(rawElem)) -> {
-        if (stripWgcModPrefix(rawSimd) != "Simd") None
-        else {
-            let ln = stripWgcModPrefix(rawLane);
-            let en = stripWgcModPrefix(rawElem);
-            let lanes =
-                if (ln == "L2") 2
-                else if (ln == "L4") 4
-                else if (ln == "L8") 8
-                else if (ln == "L16") 16
-                else if (ln == "L32") 32
-                else 0;
-            let (ebytes, isUns, isFlt) =
-                if (en == "I8") (1, false, false)
-                else if (en == "U8") (1, true, false)
-                else if (en == "I16") (2, false, false)
-                else if (en == "U16") (2, true, false)
-                else if (en == "I32" || en == "Int32") (4, false, false)
-                else if (en == "U32") (4, true, false)
-                else if (en == "Int" || en == "Int64" || en == "I64") (8, false, false)
-                else if (en == "U64") (8, true, false)
-                else if (en == "Float32" || en == "F32") (4, false, true)
-                else if (en == "Float" || en == "F64") (8, false, true)
-                else (0, false, false);
-            let total = lanes * ebytes;
-            if (lanes > 0 && ebytes > 0 && (total == 16 || total == 32)) {
-                Some(MkWgcSimdInfo {
-                    wsLanes: lanes,
-                    wsElemBytes: ebytes,
-                    wsTotalBytes: total,
-                    wsUnsigned: isUns,
-                    wsFloat: isFlt,
-                })
-            } else None
-        }
-    },
-    _ -> None,
-}
-
 pub def internSimd256Type(wm: WgcModule): Int = internTupleType(wm, [WTV128, WTV128])
 
 def adtLayoutToWgc(lay: WgcAdtLayout): WgcValType = match lay {
@@ -710,8 +613,8 @@ pub def geishaTypeToWgc(wm: WgcModule, ty: Type): WgcValType = match ty {
             let elemWt = match targs { Cons(t, _) -> geishaTypeToWgc(wm, t), Nil -> WTI32 };
             WTRefNull(internArrayType(wm, elemWt))
         } else if (base == "Simd") {
-            match parseWgcSimdType(ty) {
-                Some(si) -> if (si.wsTotalBytes == 16) WTV128 else WTRefNull(internSimd256Type(wm)),
+            match parseSimdShape(ty) {
+                Some(si) -> if (si.ssTotalBytes == 16) WTV128 else WTRefNull(internSimd256Type(wm)),
                 None -> WTAny,
             }
         } else if (mapContains(wm.wmProg.coreAdtReg, base)) {
@@ -830,9 +733,9 @@ pub def lookupLocalWgc(locals: List (String, Int, WgcValType), name: String): Op
     Cons((k, idx, wt), r) -> if (k == name) Some((idx, wt)) else lookupLocalWgc(r, name),
 }
 
-pub def nthArgTerm(args: List TaggedTerm, idx: Int): TaggedTerm = match lookup(args, idx) {
-    Some(h) -> h,
-    None -> MkTerm { tspan: emptySpan(), tscm: ScmMono(TyVoid), tnode: TmLit(LitUnit) },
+pub def findVariantTypeIdx(vars: List (Int, Int, List WgcValType), tag: Int): (Int, List WgcValType) = match vars {
+    Nil -> (0, Nil),
+    Cons((t, idx, fwts), r) -> if (t == tag) (idx, fwts) else findVariantTypeIdx(r, tag),
 }
 
 pub def emitHostImportCall(fctx: WgcFnCtx, impKey: String): Void =
@@ -877,3 +780,10 @@ pub def emitSet(c: StringBuf, loc: Int): Void = { bufPushByte(c, 0x21); emitUleb
 pub def emitTee(c: StringBuf, loc: Int): Void = { bufPushByte(c, 0x22); emitUleb(c, loc) }
 pub def emitCall(c: StringBuf, fnIdx: Int): Void = { bufPushByte(c, 0x10); emitUleb(c, fnIdx) }
 pub def emitI32Const(c: StringBuf, n: Int): Void = { bufPushByte(c, 0x41); emitSleb(c, n) }
+pub def emitStructNew(c: StringBuf, tyIdx: Int): Void = { bufPushByte(c, 0xFB); bufPushByte(c, 0x00); emitUleb(c, tyIdx) }
+pub def emitStructGet(c: StringBuf, tyIdx: Int, fIdx: Int): Void = { bufPushByte(c, 0xFB); bufPushByte(c, 0x02); emitUleb(c, tyIdx); emitUleb(c, fIdx) }
+pub def emitStructSet(c: StringBuf, tyIdx: Int, fIdx: Int): Void = { bufPushByte(c, 0xFB); bufPushByte(c, 0x05); emitUleb(c, tyIdx); emitUleb(c, fIdx) }
+pub def emitRefCast(c: StringBuf, tyIdx: Int): Void = { bufPushByte(c, 0xFB); bufPushByte(c, 0x16); emitSleb(c, tyIdx) }
+pub def emitArrayNewDefault(c: StringBuf, tyIdx: Int): Void = { bufPushByte(c, 0xFB); bufPushByte(c, 0x07); emitUleb(c, tyIdx) }
+pub def emitArrayGet(c: StringBuf, tyIdx: Int): Void = { bufPushByte(c, 0xFB); bufPushByte(c, 0x0B); emitUleb(c, tyIdx) }
+pub def emitArraySet(c: StringBuf, tyIdx: Int): Void = { bufPushByte(c, 0xFB); bufPushByte(c, 0x0E); emitUleb(c, tyIdx) }

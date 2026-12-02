@@ -12,16 +12,16 @@
 //   - Direct self-tail-call optimization (`while (true)` + `continue`) for stack safety in V8/JSC/SM
 //   - Automatic TypeScript `.d.ts` declaration generation for exported functions and ADTs
 
-use std.control.{Foldable, Lookup, forEach, lookup}
+use std.control.{Foldable, Lookup, forEach, any, contains, lookup}
 use std.option.{Option, Some, None}
-use std.list.{listRev, listLen, listAppend}
-use std.vec.{Vec, vecNew, vecPush, vecLen, vecGetOr}
+use std.list.{listRev, listMap}
+use std.vec.{Vec, vecNew, vecPush}
 use std.map.{Map, mapNew, mapGet, mapInsert, mapContains}
-use std.buf.{StringBuf, bufNew, bufPushStr, bufPushByte, bufPushInt, bufToString}
-use std.str.{intToStr, i64ToStr, floatToHex16, strJoin, strStartsWith}
+use std.buf.{StringBuf, bufNew, bufPushStr, bufPushByte, bufToString}
+use std.str.{intToStr, i64ToStr, floatToHex16, strJoin, strStartsWith, strIndexOfByte}
 use ast.{
     Type, TyVoid, TyVar, TyCon, TyArr, TyTuple, TyComp,
-    Scheme, ScmMono, schemeBody,
+    schemeBody,
     Lit, LitInt, LitInt32, LitInt64, LitPendingInt, LitFloat, LitFloat32, LitChar, LitStr, LitBool, LitUnit,
     prettySymbolName,
     BinOp, OpAdd, OpSub, OpMul, OpDiv, OpRem, OpAnd, OpOr,
@@ -30,17 +30,22 @@ use ast.{
     UnOp, UnNot, UnNeg, UnBitNot,
     VarDecl,
     Pattern, PatVar, PatWild, PatLit, PatTuple, PatCtor, PatStruct,
-    Def, ItForm, ExAbs, isPublicVis, emptySpan
+    Def, ItForm, ExAbs, isPublicVis
 }
 use infer.{
-    VariantInfo, AdtInfo, findVariantByName, applyExplicitSubst, buildPairMap
+    VariantInfo, AdtInfo, findVariantByName, buildPairMap
 }
 use core.{
-    ClosureSpec, TaggedTerm, MkTerm, CoreArm, Term,
+    TaggedTerm, CoreArm,
     TmLit, TmVar, TmGlobalVar, TmTuple, TmBlock, TmMakeCls, TmApplyCls, TmApplyDir,
     TmBin, TmUn, TmLet, TmIf, TmWhile, TmMatch, TmMakeData, TmGetTag,
-    FunDef, GlobalValDef, ExternDef, CoreProgram,
+    FunDef, ExternDef, CoreProgram,
     extractTypeArgs
+}
+use codegen.shared.{
+    assocLookup, eachListIndexed, eachZippedIndexed, tyConName, substTypeList,
+    nthArgTerm, findVariantByTag, extractAdtNameAndArgs,
+    parseSimdShape, findNullNiche, findNullNicheByName, collectExportPairs, jsStringLit
 }
 
 // ============================================================================
@@ -106,31 +111,6 @@ def jsFnIdent(name: String): String = jsSanitizeIdent(name, "$f_")
 def jsGlobalIdent(name: String): String = jsSanitizeIdent(name, "$g_")
 def jsLocalIdent(name: String): String = jsSanitizeIdent(name, "$v_")
 
-def jsStringLit(s: String): String = {
-    let b = bufNew();
-    bufPushByte(b, 34);
-    let n = strLen(s);
-    let i = cell 0;
-    while (@i < n) {
-        let c = strByteAt(s, @i);
-        if (c == 34) bufPushStr(b, "\\\"")
-        else if (c == 92) bufPushStr(b, "\\\\")
-        else if (c == 10) bufPushStr(b, "\\n")
-        else if (c == 13) bufPushStr(b, "\\r")
-        else if (c == 9) bufPushStr(b, "\\t")
-        else if (c == 0) bufPushStr(b, "\\0")
-        else if (c < 32 || c == 127) {
-            bufPushStr(b, "\\x");
-            pushHex2(b, c)
-        } else {
-            bufPushByte(b, c)
-        };
-        i <- @i + 1
-    };
-    bufPushByte(b, 34);
-    bufToString(b)
-}
-
 def jsFloatLit(f: Float): String = {
     let bits = floatToBits64(f);
     if (bits == intToI64(0)) "0.0"
@@ -148,18 +128,6 @@ def jsFloatLit(f: Float): String = {
 // Type Helpers
 // ============================================================================
 
-def isVoidTy(ty: Type): Bool = match ty {
-    TyVoid -> true,
-    TyCon(n) -> n == "Void",
-    _ -> false,
-}
-
-def tyConName(ty: Type): String = match ty {
-    TyCon(n) -> n,
-    TyComp(b, _) -> tyConName(b),
-    _ -> "",
-}
-
 def isInt64Ty(ty: Type): Bool = match ty {
     TyCon("Int") -> true,
     TyCon("Int64") -> true,
@@ -169,50 +137,6 @@ def isInt64Ty(ty: Type): Bool = match ty {
 def isFloat32Ty(ty: Type): Bool = match ty {
     TyCon("Float32") -> true,
     _ -> false,
-}
-
-def jsStripModPrefix(s: String): String = {
-    let n = strLen(s);
-    let lastDot = cell (-1);
-    let i = cell 0;
-    while (@i < n) {
-        if (strByteAt(s, @i) == 46) lastDot <- @i;
-        i <- @i + 1
-    };
-    let d = @lastDot;
-    if (d >= 0) strSlice(s, d + 1, n) else s
-}
-
-// Returns `Some((lanes, elemKind, totalBytes))` where `elemKind` is:
-// 0=I8, 1=U8, 2=I16, 3=U16, 4=I32/Int, 5=U32, 6=I64/Int64, 7=U64, 8=F32/Float32, 9=F64/Float
-def jsParseSimd(ty: Type): Option (Int, Int, Int) = match ty {
-    TyComp(TyComp(TyCon("Simd"), TyCon(rawLane)), TyCon(rawElem)) -> {
-        let ln = jsStripModPrefix(rawLane);
-        let en = jsStripModPrefix(rawElem);
-        let lanes =
-            if (ln == "L2") 2
-            else if (ln == "L4") 4
-            else if (ln == "L8") 8
-            else if (ln == "L16") 16
-            else if (ln == "L32") 32
-            else 0;
-        let (ek, eb) =
-            if (en == "I8") (0, 1)
-            else if (en == "U8") (1, 1)
-            else if (en == "I16") (2, 2)
-            else if (en == "U16") (3, 2)
-            else if (en == "Int32" || en == "I32") (4, 4)
-            else if (en == "U32") (5, 4)
-            else if (en == "Int" || en == "Int64" || en == "I64") (6, 8)
-            else if (en == "U64") (7, 8)
-            else if (en == "Float32" || en == "F32") (8, 4)
-            else if (en == "Float" || en == "F64") (9, 8)
-            else (-1, 0);
-        let tb = lanes * eb;
-        if (lanes > 0 && ek >= 0 && (tb == 16 || tb == 32)) Some((lanes, ek, tb))
-        else None
-    },
-    _ -> None,
 }
 
 def jsZeroForType(ty: Type): String = match ty {
@@ -225,25 +149,12 @@ def jsZeroForType(ty: Type): String = match ty {
         else if (n == "String") "_gs_emptyStr"
         else if (n == "Ptr" || n == "ScopedPtr" || n == "ForeignPtr" || n == "Arena") "null"
         else "undefined",
-    TyComp(_, _) -> match jsParseSimd(ty) {
-        Some((_, _, tb)) -> "new DataView(new ArrayBuffer(" + intToStr(tb) + "))",
+    TyComp(_, _) -> match parseSimdShape(ty) {
+        Some(sh) -> "new DataView(new ArrayBuffer(" + intToStr(sh.ssTotalBytes) + "))",
         None -> "undefined",
     },
     _ -> "undefined",
 }
-
-def findVariantByTag(vs: List VariantInfo, tag: Int): Option VariantInfo = match vs {
-    Nil -> None,
-    Cons(v, r) -> if (v.tag == tag) Some(v) else findVariantByTag(r, tag),
-}
-
-def nthArgTerm(args: List TaggedTerm, idx: Int): TaggedTerm = match lookup(args, idx) {
-    Some(h) -> h,
-    None -> panicPlaceholderTerm(),
-}
-
-def panicPlaceholderTerm(): TaggedTerm =
-    MkTerm { tspan: emptySpan(), tscm: ScmMono(TyVoid), tnode: TmLit(LitUnit) }
 
 def variantFieldProp(vinfoOpt: Option VariantInfo, idx: Int): String = match vinfoOpt {
     Some(vi) -> match vi.fieldNames {
@@ -256,35 +167,6 @@ def variantFieldProp(vinfoOpt: Option VariantInfo, idx: Int): String = match vin
     None -> "_" + intToStr(idx),
 }
 
-def extractAdtNameAndArgs(adtReg: Map String AdtInfo, ty: Type, ctorHint: String): (String, List Type) = match ty {
-    TyCon(n) ->
-        if (mapContains(adtReg, n)) (n, Nil)
-        else (findAdtByCtorName(adtReg, ctorHint), Nil),
-    TyComp(_, _) -> {
-        let base = tyConName(ty);
-        if (mapContains(adtReg, base)) (base, extractTypeArgs(ty))
-        else (findAdtByCtorName(adtReg, ctorHint), extractTypeArgs(ty))
-    },
-    _ -> (findAdtByCtorName(adtReg, ctorHint), Nil),
-}
-
-def findAdtByCtorName(adtReg: Map String AdtInfo, ctorName: String): String =
-    // Fast fallback when scrutinee type is already known; unused if tyConName hit
-    if (ctorName == "Cons" || ctorName == "Nil") "List"
-    else if (ctorName == "Some" || ctorName == "None") "std.option.Option"
-    else if (ctorName == "Ok" || ctorName == "Err") "std.result.Result"
-    else ""
-
-def substTypeList(ts: List Type, sub: Map String Type): List Type = match ts {
-    Nil -> Nil,
-    Cons(h, t) -> Cons(applyExplicitSubst(h, sub), substTypeList(t, sub)),
-}
-
-def listContainsStr(xs: List String, target: String): Bool = match xs {
-    Nil -> false,
-    Cons(h, t) -> if (h == target) true else listContainsStr(t, target),
-}
-
 // ============================================================================
 // Self-Tail-Call Detection
 // ============================================================================
@@ -295,7 +177,7 @@ def hasSelfTailCall(fnName: String, tm: TaggedTerm): Bool = match tm.tnode {
     TmMakeCls(_, _, body) -> hasSelfTailCall(fnName, body),
     TmIf(_, t, e) -> hasSelfTailCall(fnName, t) || hasSelfTailCall(fnName, e),
     TmBlock(es) -> hasSelfTailCallLast(fnName, es),
-    TmMatch(_, arms) -> hasSelfTailCallArms(fnName, arms),
+    TmMatch(_, arms) -> any(arms, a -> hasSelfTailCall(fnName, a.caBody)),
     _ -> false,
 }
 
@@ -303,11 +185,6 @@ def hasSelfTailCallLast(fnName: String, es: List TaggedTerm): Bool = match es {
     Nil -> false,
     Cons(h, Nil) -> hasSelfTailCall(fnName, h),
     Cons(_, t) -> hasSelfTailCallLast(fnName, t),
-}
-
-def hasSelfTailCallArms(fnName: String, arms: List CoreArm): Bool = match arms {
-    Nil -> false,
-    Cons(a, r) -> hasSelfTailCall(fnName, a.caBody) || hasSelfTailCallArms(fnName, r),
 }
 
 // ============================================================================
@@ -323,7 +200,7 @@ data JsEmitCtx {
         jcIndent: Cell Int,
         jcCurFnName: String,
         jcTcoActive: Bool,
-        jcTcoParamJs: List String,
+        jcTcoParamJs: Cell (List String),
     },
 }
 
@@ -350,11 +227,6 @@ def jcEmitLine(ctx: JsEmitCtx, line: String): Void = {
 
 def jcIncIndent(ctx: JsEmitCtx): Void = ctx.jcIndent <- @ctx.jcIndent + 1
 def jcDecIndent(ctx: JsEmitCtx): Void = ctx.jcIndent <- @ctx.jcIndent - 1
-
-def lookupLocalJs(locals: List (String, String), name: String): Option String = match locals {
-    Nil -> None,
-    Cons((k, v), r) -> if (k == name) Some(v) else lookupLocalJs(r, name),
-}
 
 def bindLocalJs(ctx: JsEmitCtx, locals: List (String, String), origName: String): (String, List (String, String)) = {
     let base = jsLocalIdent(origName);
@@ -418,33 +290,15 @@ def emitPatternCondAndBinds(
         }
     },
     PatTuple(subPats) -> {
-        let elemTys = match scrutTy {
-            TyTuple(es) -> es,
-            _ -> Nil,
-        };
-        let idx = cell 0;
-        let cp = cell subPats;
+        let elemTys = match scrutTy { TyTuple(es) -> es, _ -> Nil };
         let ct = cell elemTys;
-        while (match @cp { Nil -> false, _ -> true }) {
-            match @cp {
-                Cons(sp, rp) -> {
-                    let i = @idx;
-                    let et = match @ct {
-                        Cons(t, rt) -> { ct <- rt; t },
-                        Nil -> TyVoid,
-                    };
-                    match sp {
-                        PatWild -> (),
-                        _ -> emitPatternCondAndBinds(
-                            ctx, scrutExpr + "[" + intToStr(i) + "]", et, sp, condsRev, bindsRev, localsCell
-                        ),
-                    };
-                    idx <- i + 1;
-                    cp <- rp
-                },
-                Nil -> (),
+        eachListIndexed(subPats, (i: Int, sp: Pattern) -> {
+            let et = match @ct { Cons(t, rt) -> { ct <- rt; t }, Nil -> TyVoid };
+            match sp {
+                PatWild -> (),
+                _ -> emitPatternCondAndBinds(ctx, scrutExpr + "[" + intToStr(i) + "]", et, sp, condsRev, bindsRev, localsCell),
             }
-        }
+        })
     },
     PatCtor(ctorName, subPats) -> {
         let (adtName, typeArgs) = extractAdtNameAndArgs(ctx.jcProg.coreAdtReg, scrutTy, ctorName);
@@ -455,33 +309,16 @@ def emitPatternCondAndBinds(
                 Some(vinfo) -> {
                     condsRev <- Cons("(" + scrutExpr + ".$ === " + intToStr(vinfo.tag) + ")", @condsRev);
                     let sub = buildPairMap(ainfo.typeParams, typeArgs);
-                    let concreteFieldTys = substTypeList(vinfo.fieldTypes, sub);
-                    let idx = cell 0;
-                    let cp = cell subPats;
-                    let cft = cell concreteFieldTys;
-                    while (match @cp { Nil -> false, _ -> true }) {
-                        match @cp {
-                            Cons(sp, rp) -> {
-                                let i = @idx;
-                                let ft = match @cft {
-                                    Cons(t, rt) -> { cft <- rt; t },
-                                    Nil -> TyVoid,
-                                };
-                                match sp {
-                                    PatWild -> (),
-                                    _ -> {
-                                        let prop = variantFieldProp(Some(vinfo), i);
-                                        emitPatternCondAndBinds(
-                                            ctx, scrutExpr + "." + prop, ft, sp, condsRev, bindsRev, localsCell
-                                        )
-                                    },
-                                };
-                                idx <- i + 1;
-                                cp <- rp
-                            },
-                            Nil -> (),
+                    let cft = cell (substTypeList(vinfo.fieldTypes, sub));
+                    eachListIndexed(subPats, (i: Int, sp: Pattern) -> {
+                        let ft = match @cft { Cons(t, rt) -> { cft <- rt; t }, Nil -> TyVoid };
+                        match sp {
+                            PatWild -> (),
+                            _ -> emitPatternCondAndBinds(
+                                ctx, scrutExpr + "." + variantFieldProp(Some(vinfo), i), ft, sp, condsRev, bindsRev, localsCell
+                            ),
                         }
-                    }
+                    })
                 },
             },
         }
@@ -516,6 +353,16 @@ def emitLitJs(lit: Lit, ty: Type): String = match lit {
     LitUnit -> "undefined",
 }
 
+def jsCmpOp(op: BinOp): Option String = match op {
+    OpEq -> Some("==="),
+    OpNe -> Some("!=="),
+    OpLt -> Some("<"),
+    OpLe -> Some("<="),
+    OpGt -> Some(">"),
+    OpGe -> Some(">="),
+    _ -> None,
+}
+
 def emitBinOpJs(op: BinOp, lhs: String, rhs: String, opTy: Type): String = {
     let tyName = match opTy {
         TyCon(n) -> n,
@@ -532,92 +379,50 @@ def emitBinOpJs(op: BinOp, lhs: String, rhs: String, opTy: Type): String = {
             OpGe -> "(_gs_strCmp(" + lhs + ", " + rhs + ") >= 0)",
             _ -> "_gs_strEq(" + lhs + ", " + rhs + ")",
         }
-    } else if (tyName == "Float") {
-        match op {
-            OpAdd -> "(" + lhs + " + " + rhs + ")",
-            OpSub -> "(" + lhs + " - " + rhs + ")",
-            OpMul -> "(" + lhs + " * " + rhs + ")",
-            OpDiv -> "(" + lhs + " / " + rhs + ")",
-            OpEq -> "(" + lhs + " === " + rhs + ")",
-            OpNe -> "(" + lhs + " !== " + rhs + ")",
-            OpLt -> "(" + lhs + " < " + rhs + ")",
-            OpLe -> "(" + lhs + " <= " + rhs + ")",
-            OpGt -> "(" + lhs + " > " + rhs + ")",
-            OpGe -> "(" + lhs + " >= " + rhs + ")",
-            _ -> "(" + lhs + " + " + rhs + ")",
-        }
-    } else if (tyName == "Float32") {
-        match op {
-            OpAdd -> "Math.fround(" + lhs + " + " + rhs + ")",
-            OpSub -> "Math.fround(" + lhs + " - " + rhs + ")",
-            OpMul -> "Math.fround(" + lhs + " * " + rhs + ")",
-            OpDiv -> "Math.fround(" + lhs + " / " + rhs + ")",
-            OpEq -> "(" + lhs + " === " + rhs + ")",
-            OpNe -> "(" + lhs + " !== " + rhs + ")",
-            OpLt -> "(" + lhs + " < " + rhs + ")",
-            OpLe -> "(" + lhs + " <= " + rhs + ")",
-            OpGt -> "(" + lhs + " > " + rhs + ")",
-            OpGe -> "(" + lhs + " >= " + rhs + ")",
-            _ -> "Math.fround(" + lhs + " + " + rhs + ")",
-        }
-    } else if (tyName == "Bool" || tyName == "Char") {
-        match op {
-            OpEq -> "(" + lhs + " === " + rhs + ")",
-            OpNe -> "(" + lhs + " !== " + rhs + ")",
-            OpLt -> "(" + lhs + " < " + rhs + ")",
-            OpLe -> "(" + lhs + " <= " + rhs + ")",
-            OpGt -> "(" + lhs + " > " + rhs + ")",
-            OpGe -> "(" + lhs + " >= " + rhs + ")",
-            OpAnd -> "(" + lhs + " && " + rhs + ")",
-            OpOr -> "(" + lhs + " || " + rhs + ")",
-            OpBitAnd -> "(" + lhs + " & " + rhs + ")",
-            OpBitOr -> "(" + lhs + " | " + rhs + ")",
-            OpBitXor -> "(" + lhs + " ^ " + rhs + ")",
-            _ -> "(" + lhs + " === " + rhs + ")",
-        }
-    } else if (tyName == "Int" || tyName == "Int64") {
-        match op {
-            OpAdd -> "BigInt.asIntN(64, " + lhs + " + " + rhs + ")",
-            OpSub -> "BigInt.asIntN(64, " + lhs + " - " + rhs + ")",
-            OpMul -> "BigInt.asIntN(64, " + lhs + " * " + rhs + ")",
-            OpDiv -> "_gs_idiv64(" + lhs + ", " + rhs + ")",
-            OpRem -> "_gs_irem64(" + lhs + ", " + rhs + ")",
-            OpBitAnd -> "BigInt.asIntN(64, " + lhs + " & " + rhs + ")",
-            OpBitOr -> "BigInt.asIntN(64, " + lhs + " | " + rhs + ")",
-            OpBitXor -> "BigInt.asIntN(64, " + lhs + " ^ " + rhs + ")",
-            OpShl -> "BigInt.asIntN(64, " + lhs + " << (" + rhs + " & 63n))",
-            OpShr -> "BigInt.asIntN(64, " + lhs + " >> (" + rhs + " & 63n))",
-            OpUshr -> "BigInt.asIntN(64, BigInt.asUintN(64, " + lhs + ") >> (" + rhs + " & 63n))",
-            OpEq -> "(" + lhs + " === " + rhs + ")",
-            OpNe -> "(" + lhs + " !== " + rhs + ")",
-            OpLt -> "(" + lhs + " < " + rhs + ")",
-            OpLe -> "(" + lhs + " <= " + rhs + ")",
-            OpGt -> "(" + lhs + " > " + rhs + ")",
-            OpGe -> "(" + lhs + " >= " + rhs + ")",
-            _ -> "BigInt.asIntN(64, " + lhs + " + " + rhs + ")",
-        }
-    } else {
-        // `Int32` (32-bit signed)
-        match op {
-            OpAdd -> "((" + lhs + " + " + rhs + ") | 0)",
-            OpSub -> "((" + lhs + " - " + rhs + ") | 0)",
-            OpMul -> "Math.imul(" + lhs + ", " + rhs + ")",
-            OpDiv -> "_gs_idiv32(" + lhs + ", " + rhs + ")",
-            OpRem -> "_gs_irem32(" + lhs + ", " + rhs + ")",
-            OpBitAnd -> "(" + lhs + " & " + rhs + ")",
-            OpBitOr -> "(" + lhs + " | " + rhs + ")",
-            OpBitXor -> "(" + lhs + " ^ " + rhs + ")",
-            OpShl -> "(" + lhs + " << Number(" + rhs + " & 31n))",
-            OpShr -> "(" + lhs + " >> Number(" + rhs + " & 31n))",
-            OpUshr -> "((" + lhs + " >>> Number(" + rhs + " & 31n)) | 0)",
-            OpEq -> "(" + lhs + " === " + rhs + ")",
-            OpNe -> "(" + lhs + " !== " + rhs + ")",
-            OpLt -> "(" + lhs + " < " + rhs + ")",
-            OpLe -> "(" + lhs + " <= " + rhs + ")",
-            OpGt -> "(" + lhs + " > " + rhs + ")",
-            OpGe -> "(" + lhs + " >= " + rhs + ")",
-            _ -> "((" + lhs + " + " + rhs + ") | 0)",
-        }
+    } else match jsCmpOp(op) {
+        Some(cmp) -> "(" + lhs + " " + cmp + " " + rhs + ")",
+        None ->
+            if (tyName == "Float" || tyName == "Float32") {
+                let sym = match op { OpSub -> " - ", OpMul -> " * ", OpDiv -> " / ", _ -> " + " };
+                let e = lhs + sym + rhs;
+                if (tyName == "Float32") "Math.fround(" + e + ")" else "(" + e + ")"
+            } else if (tyName == "Bool" || tyName == "Char") {
+                let sym = match op {
+                    OpAnd -> " && ", OpOr -> " || ",
+                    OpBitAnd -> " & ", OpBitOr -> " | ", OpBitXor -> " ^ ",
+                    _ -> " === ",
+                };
+                "(" + lhs + sym + rhs + ")"
+            } else if (tyName == "Int" || tyName == "Int64") {
+                match op {
+                    OpSub -> "BigInt.asIntN(64, " + lhs + " - " + rhs + ")",
+                    OpMul -> "BigInt.asIntN(64, " + lhs + " * " + rhs + ")",
+                    OpDiv -> "_gs_idiv64(" + lhs + ", " + rhs + ")",
+                    OpRem -> "_gs_irem64(" + lhs + ", " + rhs + ")",
+                    OpBitAnd -> "BigInt.asIntN(64, " + lhs + " & " + rhs + ")",
+                    OpBitOr -> "BigInt.asIntN(64, " + lhs + " | " + rhs + ")",
+                    OpBitXor -> "BigInt.asIntN(64, " + lhs + " ^ " + rhs + ")",
+                    OpShl -> "BigInt.asIntN(64, " + lhs + " << (" + rhs + " & 63n))",
+                    OpShr -> "BigInt.asIntN(64, " + lhs + " >> (" + rhs + " & 63n))",
+                    OpUshr -> "BigInt.asIntN(64, BigInt.asUintN(64, " + lhs + ") >> (" + rhs + " & 63n))",
+                    _ -> "BigInt.asIntN(64, " + lhs + " + " + rhs + ")",
+                }
+            } else {
+                // `Int32` (32-bit signed)
+                match op {
+                    OpSub -> "((" + lhs + " - " + rhs + ") | 0)",
+                    OpMul -> "Math.imul(" + lhs + ", " + rhs + ")",
+                    OpDiv -> "_gs_idiv32(" + lhs + ", " + rhs + ")",
+                    OpRem -> "_gs_irem32(" + lhs + ", " + rhs + ")",
+                    OpBitAnd -> "(" + lhs + " & " + rhs + ")",
+                    OpBitOr -> "(" + lhs + " | " + rhs + ")",
+                    OpBitXor -> "(" + lhs + " ^ " + rhs + ")",
+                    OpShl -> "(" + lhs + " << Number(" + rhs + " & 31n))",
+                    OpShr -> "(" + lhs + " >> Number(" + rhs + " & 31n))",
+                    OpUshr -> "((" + lhs + " >>> Number(" + rhs + " & 31n)) | 0)",
+                    _ -> "((" + lhs + " + " + rhs + ") | 0)",
+                }
+            },
     }
 }
 
@@ -648,32 +453,22 @@ def isPureImmutableJsExpr(tm: TaggedTerm): Bool = match tm.tnode {
     _ -> false,
 }
 
-def anyNonPureJsExpr(ts: List TaggedTerm): Bool = match ts {
-    Nil -> false,
-    Cons(h, t) -> if (!isPureImmutableJsExpr(h)) true else anyNonPureJsExpr(t),
+def evalArgsJsRec(ctx: JsEmitCtx, args: List TaggedTerm, locals: List (String, String), rev: List String): List String = match args {
+    Nil -> listRev(rev),
+    Cons(a, r) -> {
+        let exprStr = emitJsExpr(ctx, a, locals);
+        let finalExpr =
+            if (!isPureImmutableJsExpr(a) && any(r, t -> !isPureImmutableJsExpr(t))) {
+                let t = jcFreshTmp(ctx);
+                jcEmitLine(ctx, "const " + t + " = " + exprStr + ";");
+                t
+            } else exprStr;
+        evalArgsJsRec(ctx, r, locals, Cons(finalExpr, rev))
+    },
 }
 
-def evalArgsJs(ctx: JsEmitCtx, args: List TaggedTerm, locals: List (String, String)): List String = {
-    let rev = cell Nil;
-    let cur = cell args;
-    while (match @cur { Nil -> false, _ -> true }) {
-        match @cur {
-            Cons(a, r) -> {
-                let exprStr = emitJsExpr(ctx, a, locals);
-                let finalExpr =
-                    if (!isPureImmutableJsExpr(a) && anyNonPureJsExpr(r)) {
-                        let t = jcFreshTmp(ctx);
-                        jcEmitLine(ctx, "const " + t + " = " + exprStr + ";");
-                        t
-                    } else exprStr;
-                rev <- Cons(finalExpr, @rev);
-                cur <- r
-            },
-            Nil -> (),
-        }
-    };
-    listRev(@rev)
-}
+def evalArgsJs(ctx: JsEmitCtx, args: List TaggedTerm, locals: List (String, String)): List String =
+    evalArgsJsRec(ctx, args, locals, Nil)
 
 def evalArgsForSideEffectsJs(ctx: JsEmitCtx, args: List TaggedTerm, locals: List (String, String)): Void = {
     let vs = evalArgsJs(ctx, args, locals);
@@ -792,13 +587,13 @@ def tryEmitBuiltinJs(
     } else if (name == "withStrPtr") { a(vs -> "(" + nthStr(vs, 1) + ")({ buf: " + nthStr(vs, 0) + ", off: 0 })")
     } else if (strStartsWith(name, "__simd")) {
         let vs = ev();
-        let simdLnEk = (ty: Type, fnNm: String, argStr: String, fallback: String) -> match jsParseSimd(ty) {
-            Some((ln, ek, _)) -> Some(fnNm + "(" + intToStr(ln) + ", " + intToStr(ek) + ", " + argStr + ")"),
+        let simdLnEk = (ty: Type, fnNm: String, argStr: String, fallback: String) -> match parseSimdShape(ty) {
+            Some(sh) -> Some(fnNm + "(" + intToStr(sh.ssLanes) + ", " + intToStr(sh.ssElemKind) + ", " + argStr + ")"),
             None -> Some(fallback),
         };
-        let simd2Ty = (fnNm: String, argStr: String) -> match (jsParseSimd(schemeBody(nthArgTerm(args, 1).tscm)), jsParseSimd(retTy)) {
-            (Some((sln, sek, _)), Some((dln, dek, _))) ->
-                Some(fnNm + "(" + intToStr(sln) + ", " + intToStr(sek) + ", " + intToStr(dln) + ", " + intToStr(dek) + ", " + argStr + ")"),
+        let simd2Ty = (fnNm: String, argStr: String) -> match (parseSimdShape(schemeBody(nthArgTerm(args, 1).tscm)), parseSimdShape(retTy)) {
+            (Some(s), Some(d)) ->
+                Some(fnNm + "(" + intToStr(s.ssLanes) + ", " + intToStr(s.ssElemKind) + ", " + intToStr(d.ssLanes) + ", " + intToStr(d.ssElemKind) + ", " + argStr + ")"),
             _ -> Some("undefined"),
         };
         if (name == "__simdSplat") simdLnEk(retTy, "_gs_simdSplat", nthStr(vs, 0), "undefined")
@@ -815,14 +610,14 @@ def tryEmitBuiltinJs(
         else if (name == "__simdCombine") simd2Ty("_gs_simdCombine", nthStr(vs, 0) + ", " + nthStr(vs, 1) + ", " + nthStr(vs, 2))
         else if (name == "__simdLoad" || name == "__simdLoadRaw" || name == "__simdLoadStr") {
             let fnNm = if (name == "__simdLoadStr") "_gs_simdLoadStr" else "_gs_simdLoadPtr";
-            match jsParseSimd(retTy) {
-                Some((_, _, tb)) -> Some(fnNm + "(" + intToStr(tb) + ", " + nthStr(vs, 0) + ", Number(" + nthStr(vs, 1) + "))"),
+            match parseSimdShape(retTy) {
+                Some(sh) -> Some(fnNm + "(" + intToStr(sh.ssTotalBytes) + ", " + nthStr(vs, 0) + ", Number(" + nthStr(vs, 1) + "))"),
                 None -> Some("undefined"),
             }
         } else if (name == "__simdStore" || name == "__simdStoreRaw") {
-            match jsParseSimd(schemeBody(nthArgTerm(args, 2).tscm)) {
-                Some((_, _, tb)) -> {
-                    jcEmitLine(ctx, "_gs_simdStorePtr(" + intToStr(tb) + ", " + nthStr(vs, 0) + ", Number(" + nthStr(vs, 1) + "), " + nthStr(vs, 2) + ");");
+            match parseSimdShape(schemeBody(nthArgTerm(args, 2).tscm)) {
+                Some(sh) -> {
+                    jcEmitLine(ctx, "_gs_simdStorePtr(" + intToStr(sh.ssTotalBytes) + ", " + nthStr(vs, 0) + ", Number(" + nthStr(vs, 1) + "), " + nthStr(vs, 2) + ");");
                     Some("undefined")
                 },
                 None -> Some("undefined"),
@@ -863,36 +658,16 @@ def tryEmitBuiltinJs(
     } else None
 }
 
-def jsTypeHeadAndArgs(ty: Type, acc: List Type): (String, List Type) = match ty {
-    TyCon(n) -> (n, acc),
-    TyComp(b, a) -> jsTypeHeadAndArgs(b, Cons(a, acc)),
-    _ -> ("", acc),
-}
-
-def jsFindNullNicheInfo(adtReg: Map String AdtInfo, ty: Type): Option (Int, Int, String) = {
-    let (adtName, targs) = jsTypeHeadAndArgs(ty, Nil);
-    match mapGet(adtReg, adtName) {
-        Some(ai) if (!ai.isCStruct) -> match ai.variants {
-            Cons(v0, Cons(v1, Nil)) ->
-                if (match v0.fieldTypes { Nil -> true, _ -> false } && jsIsPtrSingleField(v1.fieldTypes, ai.typeParams, targs))
-                    Some((v0.tag, v1.tag, variantFieldProp(Some(v1), 0)))
-                else if (match v1.fieldTypes { Nil -> true, _ -> false } && jsIsPtrSingleField(v0.fieldTypes, ai.typeParams, targs))
-                    Some((v1.tag, v0.tag, variantFieldProp(Some(v0), 0)))
-                else None,
-            _ -> None,
-        },
-        _ -> None,
-    }
-}
-
 def jsMarshalExternArg(adtReg: Map String AdtInfo, argTy: Type, paramTy: Type, argExpr: String): String = {
-    let info = match jsFindNullNicheInfo(adtReg, argTy) {
+    let info = match findNullNiche(adtReg, argTy) {
         Some(i) -> Some(i),
-        None -> jsFindNullNicheInfo(adtReg, paramTy),
+        None -> findNullNiche(adtReg, paramTy),
     };
     match info {
-        Some((emptyTag, _, prop)) ->
-            "((_a) => _a.$ === " + intToStr(emptyTag) + " ? null : _a." + prop + ")(" + argExpr + ")",
+        Some(ni) -> {
+            let prop = variantFieldProp(Some(ni.nnSomeVariant), 0);
+            "((_a) => _a.$ === " + intToStr(ni.nnEmptyTag) + " ? null : _a." + prop + ")(" + argExpr + ")"
+        },
         None -> argExpr,
     }
 }
@@ -952,16 +727,18 @@ def emitExternCallJs(ctx: JsEmitCtx, ext: ExternDef, argTerms: List TaggedTerm, 
                 "_gs_hostCall(" + jsStringLit(link) + ", [" + joined + "])"
             }
         };
-    let retInfo = match jsFindNullNicheInfo(ctx.jcProg.coreAdtReg, resTy) {
+    let retInfo = match findNullNiche(ctx.jcProg.coreAdtReg, resTy) {
         Some(i) -> Some(i),
         None -> match ext.extTy {
-            TyArr(_, _, retTy) -> jsFindNullNicheInfo(ctx.jcProg.coreAdtReg, retTy),
+            TyArr(_, _, retTy) -> findNullNiche(ctx.jcProg.coreAdtReg, retTy),
             _ -> None,
         },
     };
     match retInfo {
-        Some((emptyTag, someTag, prop)) ->
-            "((_p) => _p == null ? { $: " + intToStr(emptyTag) + " } : { $: " + intToStr(someTag) + ", " + prop + ": _p })(" + rawCall + ")",
+        Some(ni) -> {
+            let prop = variantFieldProp(Some(ni.nnSomeVariant), 0);
+            "((_p) => _p == null ? { $: " + intToStr(ni.nnEmptyTag) + " } : { $: " + intToStr(ni.nnSomeTag) + ", " + prop + ": _p })(" + rawCall + ")"
+        },
         None -> rawCall,
     }
 }
@@ -970,41 +747,23 @@ def emitExternCallJs(ctx: JsEmitCtx, ext: ExternDef, argTerms: List TaggedTerm, 
 // Expression & Statement Code Generation
 // ============================================================================
 
-def jsLookupTypeParam(tps: List String, targs: List Type, target: String): Option Type =
-    match (tps, targs) {
-        (Cons(tp, rtp), Cons(ta, rta)) ->
-            if (tp == target) Some(ta) else jsLookupTypeParam(rtp, rta, target),
-        _ -> None,
-    }
-
-def jsIsPtrSingleField(ts: List Type, tps: List String, targs: List Type): Bool = match ts {
-    Cons(TyCon("Ptr"), Nil) -> true,
-    Cons(TyVar(v), Nil) -> match jsLookupTypeParam(tps, targs, v) {
-        Some(TyCon("Ptr")) -> true,
-        _ -> false,
-    },
-    _ -> false,
+def emitJsShortCircuit(ctx: JsEmitCtx, isAnd: Bool, l: TaggedTerm, r: TaggedTerm, locals: List (String, String)): String = {
+    let tmp = jcFreshTmp(ctx);
+    let lv = emitJsExpr(ctx, l, locals);
+    jcEmitLine(ctx, "let " + tmp + " = " + (if (isAnd) "false" else "true") + ";");
+    jcEmitLine(ctx, "if (" + (if (isAnd) lv else "!(" + lv + ")") + ") {");
+    jcIncIndent(ctx);
+    emitJsStmt(ctx, r, locals, TgtAssign(tmp));
+    jcDecIndent(ctx);
+    jcEmitLine(ctx, "}");
+    tmp
 }
-
-def jsFindNullNicheEmptyTag(adtReg: Map String AdtInfo, adtName: String, targs: List Type): Option Int =
-    match mapGet(adtReg, adtName) {
-        Some(ai) if (!ai.isCStruct) -> match ai.variants {
-            Cons(v0, Cons(v1, Nil)) ->
-                if (match v0.fieldTypes { Nil -> true, _ -> false } && jsIsPtrSingleField(v1.fieldTypes, ai.typeParams, targs))
-                    Some(v0.tag)
-                else if (match v1.fieldTypes { Nil -> true, _ -> false } && jsIsPtrSingleField(v0.fieldTypes, ai.typeParams, targs))
-                    Some(v1.tag)
-                else None,
-            _ -> None,
-        },
-        _ -> None,
-    }
 
 def emitJsExpr(ctx: JsEmitCtx, tm: TaggedTerm, locals: List (String, String)): String = {
     let resTy = schemeBody(tm.tscm);
     match tm.tnode {
         TmLit(lit) -> emitLitJs(lit, resTy),
-        TmVar(vname) -> match lookupLocalJs(locals, vname) {
+        TmVar(vname) -> match assocLookup(locals, vname) {
             Some(jsNm) -> jsNm,
             None ->
                 if (mapContains(ctx.jcProg.coreFns, vname)) jsFnIdent(vname)
@@ -1022,28 +781,8 @@ def emitJsExpr(ctx: JsEmitCtx, tm: TaggedTerm, locals: List (String, String)): S
             emitUnOpJs(op, ev, schemeBody(e.tscm))
         },
         TmBin(op, l, r) -> match op {
-            OpAnd -> {
-                let tmp = jcFreshTmp(ctx);
-                let lv = emitJsExpr(ctx, l, locals);
-                jcEmitLine(ctx, "let " + tmp + " = false;");
-                jcEmitLine(ctx, "if (" + lv + ") {");
-                jcIncIndent(ctx);
-                emitJsStmt(ctx, r, locals, TgtAssign(tmp));
-                jcDecIndent(ctx);
-                jcEmitLine(ctx, "}");
-                tmp
-            },
-            OpOr -> {
-                let tmp = jcFreshTmp(ctx);
-                let lv = emitJsExpr(ctx, l, locals);
-                jcEmitLine(ctx, "let " + tmp + " = true;");
-                jcEmitLine(ctx, "if (!(" + lv + ")) {");
-                jcIncIndent(ctx);
-                emitJsStmt(ctx, r, locals, TgtAssign(tmp));
-                jcDecIndent(ctx);
-                jcEmitLine(ctx, "}");
-                tmp
-            },
+            OpAnd -> emitJsShortCircuit(ctx, true, l, r, locals),
+            OpOr -> emitJsShortCircuit(ctx, false, l, r, locals),
             _ -> {
                 let lv0 = emitJsExpr(ctx, l, locals);
                 let lv =
@@ -1067,11 +806,11 @@ def emitJsExpr(ctx: JsEmitCtx, tm: TaggedTerm, locals: List (String, String)): S
             };
             match fields {
                 Nil -> "{ $: " + intToStr(tag) + " }",
-                Cons(f0, Nil) -> match jsFindNullNicheEmptyTag(ctx.jcProg.coreAdtReg, adtName, targs) {
-                    Some(emptyTag) -> {
+                Cons(f0, Nil) -> match findNullNicheByName(ctx.jcProg.coreAdtReg, adtName, targs) {
+                    Some(ni) -> {
                         let fv = emitJsExpr(ctx, f0, locals);
                         let prop = variantFieldProp(vinfoOpt, 0);
-                        "((_p) => _p === null ? { $: " + intToStr(emptyTag) + " } : { $: " + intToStr(tag) + ", " + prop + ": _p })(" + fv + ")"
+                        "((_p) => _p === null ? { $: " + intToStr(ni.nnEmptyTag) + " } : { $: " + intToStr(tag) + ", " + prop + ": _p })(" + fv + ")"
                     },
                     None -> {
                         let fv = emitJsExpr(ctx, f0, locals);
@@ -1082,11 +821,8 @@ def emitJsExpr(ctx: JsEmitCtx, tm: TaggedTerm, locals: List (String, String)): S
                 _ -> {
                     let fvals = evalArgsJs(ctx, fields, locals);
                     let partsRev = cell (["$: " + intToStr(tag)]);
-                    let idx = cell 0;
-                    forEach(fvals, fv -> {
-                        let prop = variantFieldProp(vinfoOpt, @idx);
-                        partsRev <- Cons(prop + ": " + fv, @partsRev);
-                        idx <- @idx + 1
+                    eachListIndexed(fvals, (i: Int, fv: String) -> {
+                        partsRev <- Cons(variantFieldProp(vinfoOpt, i) + ": " + fv, @partsRev)
                     });
                     "{ " + strJoin(listRev(@partsRev), ", ") + " }"
                 },
@@ -1095,7 +831,7 @@ def emitJsExpr(ctx: JsEmitCtx, tm: TaggedTerm, locals: List (String, String)): S
         TmApplyCls(clsTm, args) -> {
             let cv0 = emitJsExpr(ctx, clsTm, locals);
             let cv =
-                if (!isPureImmutableJsExpr(clsTm) && anyNonPureJsExpr(args)) {
+                if (!isPureImmutableJsExpr(clsTm) && any(args, t -> !isPureImmutableJsExpr(t))) {
                     let t = jcFreshTmp(ctx);
                     jcEmitLine(ctx, "const " + t + " = " + cv0 + ";");
                     t
@@ -1118,35 +854,11 @@ def emitJsExpr(ctx: JsEmitCtx, tm: TaggedTerm, locals: List (String, String)): S
                 },
             }
         },
-        TmBlock(_) -> {
-            let tmp = jcFreshTmp(ctx);
-            jcEmitLine(ctx, "let " + tmp + ";");
-            emitJsStmt(ctx, tm, locals, TgtAssign(tmp));
-            tmp
-        },
-        TmLet(_, _, _) -> {
-            let tmp = jcFreshTmp(ctx);
-            jcEmitLine(ctx, "let " + tmp + ";");
-            emitJsStmt(ctx, tm, locals, TgtAssign(tmp));
-            tmp
-        },
-        TmMakeCls(_, _, _) -> {
-            let tmp = jcFreshTmp(ctx);
-            jcEmitLine(ctx, "let " + tmp + ";");
-            emitJsStmt(ctx, tm, locals, TgtAssign(tmp));
-            tmp
-        },
-        TmIf(_, _, _) -> {
-            let tmp = jcFreshTmp(ctx);
-            jcEmitLine(ctx, "let " + tmp + ";");
-            emitJsStmt(ctx, tm, locals, TgtAssign(tmp));
-            tmp
-        },
         TmWhile(_, _) -> {
             emitJsStmt(ctx, tm, locals, TgtDiscard);
             "undefined"
         },
-        TmMatch(_, _) -> {
+        _ -> {
             let tmp = jcFreshTmp(ctx);
             jcEmitLine(ctx, "let " + tmp + ";");
             emitJsStmt(ctx, tm, locals, TgtAssign(tmp));
@@ -1178,7 +890,7 @@ def emitJsStmt(ctx: JsEmitCtx, tm: TaggedTerm, locals: List (String, String), ta
                         elemsRev <- Cons("null", @elemsRev);
                         selfIdxRev <- Cons(@idx, @selfIdxRev)
                     } else {
-                        let fvExpr = match lookupLocalJs(locals, fv) {
+                        let fvExpr = match assocLookup(locals, fv) {
                             Some(locJs) -> locJs,
                             None ->
                                 if (mapContains(ctx.jcProg.coreFns, fv)) jsFnIdent(fv)
@@ -1236,18 +948,9 @@ def emitJsStmt(ctx: JsEmitCtx, tm: TaggedTerm, locals: List (String, String), ta
                 jcEmitLine(ctx, "const " + t + " = " + ae + ";");
                 tmpsRev <- Cons(t, @tmpsRev)
             });
-            let cp = cell ctx.jcTcoParamJs;
-            let ct = cell (listRev(@tmpsRev));
-            while (match (@cp, @ct) { (Cons(_, _), Cons(_, _)) -> true, _ -> false }) {
-                match (@cp, @ct) {
-                    (Cons(pjs, rp), Cons(tjs, rt)) -> {
-                        jcEmitLine(ctx, pjs + " = " + tjs + ";");
-                        cp <- rp;
-                        ct <- rt
-                    },
-                    _ -> (),
-                }
-            };
+            eachZippedIndexed(@ctx.jcTcoParamJs, listRev(@tmpsRev), (_, pjs, tjs) -> {
+                jcEmitLine(ctx, pjs + " = " + tjs + ";")
+            });
             jcEmitLine(ctx, "continue;")
         },
         _ -> {
@@ -1280,53 +983,39 @@ def emitJsMatchArms(
 ): Void = {
     let matchedVar = jcFreshTmp(ctx);
     jcEmitLine(ctx, "let " + matchedVar + " = false;");
-    let cur = cell arms;
-    while (match @cur { Nil -> false, _ -> true }) {
-        match @cur {
-            Cons(arm, rest) -> {
-                let condsRev: Cell (List String) = cell Nil;
-                let bindsRev: Cell (List (String, String)) = cell Nil;
-                let armLocals = cell locals;
-                emitPatternCondAndBinds(ctx, scrutTmp, scrutTy, arm.caPat, condsRev, bindsRev, armLocals);
-                let condList = listRev(@condsRev);
-                let condStr = match condList {
-                    Nil -> "!" + matchedVar,
-                    _ -> "!" + matchedVar + " && " + strJoin(condList, " && "),
-                };
-                jcEmitLine(ctx, "if (" + condStr + ") {");
+    forEach(arms, (arm: CoreArm) -> {
+        let condsRev: Cell (List String) = cell Nil;
+        let bindsRev: Cell (List (String, String)) = cell Nil;
+        let armLocals = cell locals;
+        emitPatternCondAndBinds(ctx, scrutTmp, scrutTy, arm.caPat, condsRev, bindsRev, armLocals);
+        let condList = listRev(@condsRev);
+        let condStr = match condList {
+            Nil -> "!" + matchedVar,
+            _ -> "!" + matchedVar + " && " + strJoin(condList, " && "),
+        };
+        jcEmitLine(ctx, "if (" + condStr + ") {");
+        jcIncIndent(ctx);
+        forEach(listRev(@bindsRev), ((bname, bexpr)) -> {
+            jcEmitLine(ctx, "const " + bname + " = " + bexpr + ";")
+        });
+        match arm.caGuard {
+            Some(gTerm) -> {
+                let gv = emitJsExpr(ctx, gTerm, @armLocals);
+                jcEmitLine(ctx, "if (" + gv + ") {");
                 jcIncIndent(ctx);
-                let cb = cell (listRev(@bindsRev));
-                while (match @cb { Nil -> false, _ -> true }) {
-                    match @cb {
-                        Cons((bname, bexpr), rb) -> {
-                            jcEmitLine(ctx, "const " + bname + " = " + bexpr + ";");
-                            cb <- rb
-                        },
-                        Nil -> (),
-                    }
-                };
-                match arm.caGuard {
-                    Some(gTerm) -> {
-                        let gv = emitJsExpr(ctx, gTerm, @armLocals);
-                        jcEmitLine(ctx, "if (" + gv + ") {");
-                        jcIncIndent(ctx);
-                        jcEmitLine(ctx, matchedVar + " = true;");
-                        emitJsStmt(ctx, arm.caBody, @armLocals, target);
-                        jcDecIndent(ctx);
-                        jcEmitLine(ctx, "}")
-                    },
-                    None -> {
-                        jcEmitLine(ctx, matchedVar + " = true;");
-                        emitJsStmt(ctx, arm.caBody, @armLocals, target)
-                    },
-                };
+                jcEmitLine(ctx, matchedVar + " = true;");
+                emitJsStmt(ctx, arm.caBody, @armLocals, target);
                 jcDecIndent(ctx);
-                jcEmitLine(ctx, "}");
-                cur <- rest
+                jcEmitLine(ctx, "}")
             },
-            Nil -> (),
-        }
-    };
+            None -> {
+                jcEmitLine(ctx, matchedVar + " = true;");
+                emitJsStmt(ctx, arm.caBody, @armLocals, target)
+            },
+        };
+        jcDecIndent(ctx);
+        jcEmitLine(ctx, "}")
+    });
     jcEmitLine(ctx, "if (!" + matchedVar + ") throw new Error(\"Geisha non-exhaustive match failure\");")
 }
 
@@ -1362,9 +1051,7 @@ def emitJsRuntimePrelude(out: StringBuf): Void = {
     bufPushStr(out, "  if (a === -9223372036854775808n && b === -1n) return 0n;\n");
     bufPushStr(out, "  return BigInt.asIntN(64, a % b);\n");
     bufPushStr(out, "}\n");
-    bufPushStr(out, "function _gs_popcnt32(x) { x = x - ((x >>> 1) & 0x55555555); x = (x & 0x33333333) + ((x >>> 2) & 0x33333333); return (Math.imul((x + (x >>> 4)) & 0x0f0f0f0f, 0x01010101) >>> 24) | 0; }\n");
     bufPushStr(out, "function _gs_popcnt64(x) { let u = BigInt.asUintN(64, x), c = 0n; while (u !== 0n) { u &= u - 1n; c++; } return c; }\n");
-    bufPushStr(out, "function _gs_ctz32(x) { x |= 0; return x === 0 ? 32 : (31 - Math.clz32(x & -x)) | 0; }\n");
     bufPushStr(out, "function _gs_floatToBits64(f) { _gs_fdv.setFloat64(0, f, true); return _gs_fdv.getBigInt64(0, true); }\n");
     bufPushStr(out, "function _gs_bits64ToFloat(b) { _gs_fdv.setBigInt64(0, b, true); return _gs_fdv.getFloat64(0, true); }\n");
     bufPushStr(out, "function _gs_f32ToBits32(f) { _gs_fdv.setFloat32(0, f, true); return _gs_fdv.getInt32(0, true); }\n");
@@ -1482,63 +1169,35 @@ def emitJsRuntimePrelude(out: StringBuf): Void = {
 def emitJsFunction(prog: CoreProgram, out: StringBuf, fd: FunDef): Void = {
     let paramsRev: Cell (List String) = cell Nil;
     let initLocals: Cell (List (String, String)) = cell Nil;
-    let tmpCnt = cell 0;
-    let usedIdents: Map String Bool = mapNew();
     let hasFvs = match fd.fnFvs { Nil -> false, _ -> true };
     let tco = !hasFvs && hasSelfTailCall(fd.fnName, fd.fnBody);
-    let tmpCtx = MkJsEmitCtx {
-        jcProg: prog,
-        jcBuf: out,
-        jcTmpCnt: tmpCnt,
-        jcUsedIdents: usedIdents,
-        jcIndent: cell 1,
-        jcCurFnName: fd.fnName,
-        jcTcoActive: tco,
-        jcTcoParamJs: Nil,
-    };
-    let cp = cell fd.fnParams;
-    while (match @cp { Nil -> false, _ -> true }) {
-        match @cp {
-            Cons(pvd, r) -> {
-                let (pjs, nextLocs) = bindLocalJs(tmpCtx, @initLocals, pvd.vname);
-                paramsRev <- Cons(pjs, @paramsRev);
-                initLocals <- nextLocs;
-                cp <- r
-            },
-            Nil -> (),
-        }
-    };
-    let paramJsList = listRev(@paramsRev);
-    let sigParams = if (hasFvs) listAppend(paramJsList, ["$env"]) else paramJsList;
-
-    bufPushStr(out, "function " + jsFnIdent(fd.fnName) + "(" + strJoin(sigParams, ", ") + ") {\n");
-
     let ctx = MkJsEmitCtx {
         jcProg: prog,
         jcBuf: out,
-        jcTmpCnt: tmpCnt,
-        jcUsedIdents: usedIdents,
+        jcTmpCnt: cell 0,
+        jcUsedIdents: mapNew(),
         jcIndent: cell 1,
         jcCurFnName: fd.fnName,
         jcTcoActive: tco,
-        jcTcoParamJs: paramJsList,
+        jcTcoParamJs: cell Nil,
     };
+    forEach(fd.fnParams, (pvd: VarDecl) -> {
+        let (pjs, nextLocs) = bindLocalJs(ctx, @initLocals, pvd.vname);
+        paramsRev <- Cons(pjs, @paramsRev);
+        initLocals <- nextLocs
+    });
+    let paramJsList = listRev(@paramsRev);
+    ctx.jcTcoParamJs <- paramJsList;
+    let sigParams = if (hasFvs) listRev(Cons("$env", @paramsRev)) else paramJsList;
+
+    bufPushStr(out, "function " + jsFnIdent(fd.fnName) + "(" + strJoin(sigParams, ", ") + ") {\n");
 
     if (hasFvs) {
-        let idx = cell 0;
-        let cf = cell fd.fnFvs;
-        while (match @cf { Nil -> false, _ -> true }) {
-            match @cf {
-                Cons(fv, r) -> {
-                    let (fjs, nextL) = bindLocalJs(ctx, @initLocals, fv.vname);
-                    initLocals <- nextL;
-                    jcEmitLine(ctx, "const " + fjs + " = $env[" + intToStr(@idx) + "];");
-                    idx <- @idx + 1;
-                    cf <- r
-                },
-                Nil -> (),
-            }
-        }
+        eachListIndexed(fd.fnFvs, (i: Int, fv: VarDecl) -> {
+            let (fjs, nextL) = bindLocalJs(ctx, @initLocals, fv.vname);
+            initLocals <- nextL;
+            jcEmitLine(ctx, "const " + fjs + " = $env[" + intToStr(i) + "];")
+        })
     };
 
     if (tco) {
@@ -1554,44 +1213,27 @@ def emitJsFunction(prog: CoreProgram, out: StringBuf, fd: FunDef): Void = {
     bufPushStr(out, "}\n\n")
 }
 
-def hasDotByte(s: String): Bool = {
-    let n = strLen(s);
-    let i = cell 0;
-    let found = cell false;
-    while (@i < n && !@found) {
-        if (strByteAt(s, @i) == 46) found <- true;
-        i <- @i + 1
-    };
-    @found
-}
-
 pub def collectRootPubFnNames(rawDefs: List Def, prog: CoreProgram): List String = {
     let seen: Map String Bool = mapNew();
     let accRev: Cell (List String) = cell Nil;
-    let cur = cell rawDefs;
-    while (match @cur { Nil -> false, _ -> true }) {
-        match @cur {
-            Cons(d, r) -> {
-                let isRoot = !hasDotByte(d.ident) || strStartsWith(d.ident, "$root.");
-                let expNm = if (strStartsWith(d.ident, "$root.")) strSlice(d.ident, 6, strLen(d.ident)) else d.ident;
-                if (isPublicVis(d.vis) && isRoot && expNm != "main" && !mapContains(seen, expNm)) {
-                    match d.item {
-                        ItForm(f) -> match f.node {
-                            ExAbs(_, _, _) ->
-                                if (mapContains(prog.coreFns, d.ident)) {
-                                    mapInsert(seen, expNm, true);
-                                    accRev <- Cons(expNm, @accRev)
-                                },
-                            _ -> (),
+    forEach(rawDefs, (d: Def) -> {
+        let hasDot = match strIndexOfByte(d.ident, 46, 0) { Some(_) -> true, None -> false };
+        let isRoot = !hasDot || strStartsWith(d.ident, "$root.");
+        let expNm = if (strStartsWith(d.ident, "$root.")) strSlice(d.ident, 6, strLen(d.ident)) else d.ident;
+        if (isPublicVis(d.vis) && isRoot && expNm != "main" && !mapContains(seen, expNm)) {
+            match d.item {
+                ItForm(f) -> match f.node {
+                    ExAbs(_, _, _) ->
+                        if (mapContains(prog.coreFns, d.ident)) {
+                            mapInsert(seen, expNm, true);
+                            accRev <- Cons(expNm, @accRev)
                         },
-                        _ -> (),
-                    }
-                };
-                cur <- r
-            },
-            Nil -> (),
+                    _ -> (),
+                },
+                _ -> (),
+            }
         }
-    };
+    });
     listRev(@accRev)
 }
 
@@ -1603,117 +1245,48 @@ def emitGlobalCtorsJs(prog: CoreProgram, out: StringBuf): Void = {
     })
 }
 
-def collectExportPairs(prog: CoreProgram, cliExports: List String): List (String, String) = {
-    let seen: Map String Bool = mapNew();
-    let accRev: Cell (List (String, String)) = cell Nil;
-    // 1. `pub extern ["sym"] def ...` pairs from CoreProgram
-    forEach(prog.coreCExports, ((fnName, expName)) -> {
-        if (mapContains(prog.coreFns, fnName) && !mapContains(seen, expName)) {
-            mapInsert(seen, expName, true);
-            accRev <- Cons((fnName, expName), @accRev)
-        }
-    });
-    // 2. CLI `--export` / `[target.js] exports`
-    forEach(cliExports, nm -> {
-        let (fnName, expName) =
-            if (strStartsWith(nm, "$root.")) (nm, strSlice(nm, 6, strLen(nm)))
-            else if (mapContains(prog.coreFns, nm)) (nm, nm)
-            else if (mapContains(prog.coreFns, "$root." + nm)) ("$root." + nm, nm)
-            else (nm, nm);
-        if (mapContains(prog.coreFns, fnName) && !mapContains(seen, expName)) {
-            mapInsert(seen, expName, true);
-            accRev <- Cons((fnName, expName), @accRev)
-        }
-    });
-    listRev(@accRev)
-}
-
 def isJsScalarNoMarshal(ty: Type): Bool = match ty {
     TyVoid -> true,
     TyCon(n) -> n == "Int" || n == "Int32" || n == "Int64" || n == "Float" || n == "Float32" || n == "Bool" || n == "Char" || n == "Void" || n == "Ptr" || n == "ScopedPtr" || n == "ForeignPtr" || n == "AtomicInt",
     _ -> false,
 }
 
-def wrapArgFromJs(ty: Type, expr: String, depth: Int): String = match ty {
-    TyCon("String") -> "_gs_fromJsStr(" + expr + ")",
-    TyArr(_, ps, r) -> {
-        let pNamesRev = cell Nil;
-        let pCallsRev = cell Nil;
-        let idx = cell 0;
-        forEach(ps, pt -> {
-            let pn = "$c" + intToStr(depth) + "_" + intToStr(@idx);
-            pNamesRev <- Cons(pn, @pNamesRev);
-            pCallsRev <- Cons(wrapRetToJs(pt, pn, depth + 1), @pCallsRev);
-            idx <- @idx + 1
-        });
-        let fnVar = "$fn" + intToStr(depth);
-        let callJs = "(" + fnVar + ")(" + strJoin(listRev(@pCallsRev), ", ") + ")";
-        "(((" + fnVar + ") => ((" + strJoin(listRev(@pNamesRev), ", ") + ") => " + wrapArgFromJs(r, callJs, depth + 1) + "))(" + expr + "))"
-    },
-    TyComp(_, elemTy) -> {
-        let base = tyConName(ty);
-        if (base == "MutArray") {
-            if (isJsScalarNoMarshal(elemTy)) expr
-            else {
-                let x = "$e" + intToStr(depth);
-                "_gs_mutArrProxy(" + expr + ", (" + x + ") => " + wrapArgFromJs(elemTy, x, depth + 1) + ", (" + x + ") => " + wrapRetToJs(elemTy, x, depth + 1) + ")"
-            }
-        } else if (base == "Cell") {
-            if (isJsScalarNoMarshal(elemTy)) expr
-            else {
-                let x = "$e" + intToStr(depth);
-                "_gs_cellProxy(" + expr + ", (" + x + ") => " + wrapArgFromJs(elemTy, x, depth + 1) + ", (" + x + ") => " + wrapRetToJs(elemTy, x, depth + 1) + ")"
-            }
-        } else if (base == "ImmArray") {
-            if (isJsScalarNoMarshal(elemTy)) expr
-            else {
-                let x = "$e" + intToStr(depth);
-                "(" + expr + ").map((" + x + ") => " + wrapArgFromJs(elemTy, x, depth + 1) + ")"
-            }
-        } else "_gs_fromJs(" + expr + ")"
-    },
-    _ -> if (isJsScalarNoMarshal(ty)) expr else "_gs_fromJs(" + expr + ")",
-}
-
-def wrapRetToJs(ty: Type, expr: String, depth: Int): String = match ty {
-    TyCon("String") -> "_gs_toJsStr(" + expr + ")",
-    TyArr(_, ps, r) -> {
-        let pNamesRev = cell Nil;
-        let pCallsRev = cell Nil;
-        let idx = cell 0;
-        forEach(ps, pt -> {
-            let pn = "$r" + intToStr(depth) + "_" + intToStr(@idx);
-            pNamesRev <- Cons(pn, @pNamesRev);
-            pCallsRev <- Cons(wrapArgFromJs(pt, pn, depth + 1), @pCallsRev);
-            idx <- @idx + 1
-        });
-        let fnVar = "$rfn" + intToStr(depth);
-        let callGs = "(" + fnVar + ")(" + strJoin(listRev(@pCallsRev), ", ") + ")";
-        "(((" + fnVar + ") => ((" + strJoin(listRev(@pNamesRev), ", ") + ") => " + wrapRetToJs(r, callGs, depth + 1) + "))(" + expr + "))"
-    },
-    TyComp(_, elemTy) -> {
-        let base = tyConName(ty);
-        if (base == "MutArray") {
-            if (isJsScalarNoMarshal(elemTy)) expr
-            else {
-                let x = "$e" + intToStr(depth);
-                "_gs_mutArrProxy(" + expr + ", (" + x + ") => " + wrapRetToJs(elemTy, x, depth + 1) + ", (" + x + ") => " + wrapArgFromJs(elemTy, x, depth + 1) + ")"
-            }
-        } else if (base == "Cell") {
-            if (isJsScalarNoMarshal(elemTy)) expr
-            else {
-                let x = "$e" + intToStr(depth);
-                "_gs_cellProxy(" + expr + ", (" + x + ") => " + wrapRetToJs(elemTy, x, depth + 1) + ", (" + x + ") => " + wrapArgFromJs(elemTy, x, depth + 1) + ")"
-            }
-        } else if (base == "ImmArray") {
-            if (isJsScalarNoMarshal(elemTy)) expr
-            else {
-                let x = "$e" + intToStr(depth);
-                "(" + expr + ").map((" + x + ") => " + wrapRetToJs(elemTy, x, depth + 1) + ")"
-            }
-        } else "_gs_toJs(" + expr + ")"
-    },
-    _ -> if (isJsScalarNoMarshal(ty)) expr else "_gs_toJs(" + expr + ")",
+def wrapJsBoundary(fromJs: Bool, ty: Type, expr: String, depth: Int): String = {
+    let fallback = if (fromJs) "_gs_fromJs(" + expr + ")" else "_gs_toJs(" + expr + ")";
+    match ty {
+        TyCon("String") -> (if (fromJs) "_gs_fromJsStr(" else "_gs_toJsStr(") + expr + ")",
+        TyArr(_, ps, r) -> {
+            let pNamesRev = cell Nil;
+            let pCallsRev = cell Nil;
+            let pPfx = if (fromJs) "$c" else "$r";
+            eachListIndexed(ps, (i: Int, pt: Type) -> {
+                let pn = pPfx + intToStr(depth) + "_" + intToStr(i);
+                pNamesRev <- Cons(pn, @pNamesRev);
+                pCallsRev <- Cons(wrapJsBoundary(!fromJs, pt, pn, depth + 1), @pCallsRev)
+            });
+            let fnVar = (if (fromJs) "$fn" else "$rfn") + intToStr(depth);
+            let callJs = "(" + fnVar + ")(" + strJoin(listRev(@pCallsRev), ", ") + ")";
+            "(((" + fnVar + ") => ((" + strJoin(listRev(@pNamesRev), ", ") + ") => " + wrapJsBoundary(fromJs, r, callJs, depth + 1) + "))(" + expr + "))"
+        },
+        TyComp(_, elemTy) -> {
+            let base = tyConName(ty);
+            if (base == "MutArray" || base == "Cell") {
+                if (isJsScalarNoMarshal(elemTy)) expr
+                else {
+                    let x = "$e" + intToStr(depth);
+                    let helper = if (base == "MutArray") "_gs_mutArrProxy" else "_gs_cellProxy";
+                    helper + "(" + expr + ", (" + x + ") => " + wrapJsBoundary(fromJs, elemTy, x, depth + 1) + ", (" + x + ") => " + wrapJsBoundary(!fromJs, elemTy, x, depth + 1) + ")"
+                }
+            } else if (base == "ImmArray") {
+                if (isJsScalarNoMarshal(elemTy)) expr
+                else {
+                    let x = "$e" + intToStr(depth);
+                    "(" + expr + ").map((" + x + ") => " + wrapJsBoundary(fromJs, elemTy, x, depth + 1) + ")"
+                }
+            } else fallback
+        },
+        _ -> if (isJsScalarNoMarshal(ty)) expr else fallback,
+    }
 }
 
 def emitJsExportWrapper(prog: CoreProgram, out: StringBuf, fnName: String, expName: String): Void =
@@ -1726,27 +1299,15 @@ def emitJsExportWrapper(prog: CoreProgram, out: StringBuf, fnName: String, expNa
             };
             let pNamesRev = cell Nil;
             let pCallsRev = cell Nil;
-            let idx = cell 0;
-            let cp = cell fd.fnParams;
             let cpt = cell paramTys;
-            while (match @cp { Nil -> false, _ -> true }) {
-                match @cp {
-                    Cons(pvd, rp) -> {
-                        let pty = match @cpt {
-                            Cons(t, rt) -> { cpt <- rt; t },
-                            Nil -> schemeBody(pvd.vscm),
-                        };
-                        let pn = "a" + intToStr(@idx);
-                        pNamesRev <- Cons(pn, @pNamesRev);
-                        pCallsRev <- Cons(wrapArgFromJs(pty, pn, 0), @pCallsRev);
-                        idx <- @idx + 1;
-                        cp <- rp
-                    },
-                    Nil -> (),
-                }
-            };
+            eachListIndexed(fd.fnParams, (i: Int, pvd: VarDecl) -> {
+                let pty = match @cpt { Cons(t, rt) -> { cpt <- rt; t }, Nil -> schemeBody(pvd.vscm) };
+                let pn = "a" + intToStr(i);
+                pNamesRev <- Cons(pn, @pNamesRev);
+                pCallsRev <- Cons(wrapJsBoundary(true, pty, pn, 0), @pCallsRev)
+            });
             let callExpr = jsFnIdent(fnName) + "(" + strJoin(listRev(@pCallsRev), ", ") + ")";
-            let retExpr = wrapRetToJs(retTy, "$res", 0);
+            let retExpr = wrapJsBoundary(false, retTy, "$res", 0);
             bufPushStr(out, "export function " + expName + "(" + strJoin(listRev(@pNamesRev), ", ") + ") { const $res = " + callExpr + "; return " + retExpr + "; }\n")
         },
     }
@@ -1756,16 +1317,9 @@ pub def emitProgramJs(prog: CoreProgram, exports: List String, noMain: Bool): St
     emitJsRuntimePrelude(out);
 
     // 1. Global value declarations
-    let cg0 = cell prog.coreGlobals;
-    while (match @cg0 { Nil -> false, _ -> true }) {
-        match @cg0 {
-            Cons(gv, r) -> {
-                bufPushStr(out, "let " + jsGlobalIdent(gv.gvName) + ";\n");
-                cg0 <- r
-            },
-            Nil -> (),
-        }
-    };
+    forEach(prog.coreGlobals, gv -> {
+        bufPushStr(out, "let " + jsGlobalIdent(gv.gvName) + ";\n")
+    });
     bufPushByte(out, 10);
 
     // 2. Function definitions
@@ -1789,20 +1343,13 @@ pub def emitProgramJs(prog: CoreProgram, exports: List String, noMain: Bool): St
         jcIndent: cell 1,
         jcCurFnName: "__geisha_init",
         jcTcoActive: false,
-        jcTcoParamJs: Nil,
+        jcTcoParamJs: cell Nil,
     };
-    let cg1 = cell prog.coreGlobals;
-    while (match @cg1 { Nil -> false, _ -> true }) {
-        match @cg1 {
-            Cons(gv, r) -> {
-                bufPushStr(out, "  {\n");
-                emitJsStmt(initCtx, gv.gvInit, Nil, TgtAssign(jsGlobalIdent(gv.gvName)));
-                bufPushStr(out, "  }\n");
-                cg1 <- r
-            },
-            Nil -> (),
-        }
-    };
+    forEach(prog.coreGlobals, gv -> {
+        bufPushStr(out, "  {\n");
+        emitJsStmt(initCtx, gv.gvInit, Nil, TgtAssign(jsGlobalIdent(gv.gvName)));
+        bufPushStr(out, "  }\n")
+    });
     emitGlobalCtorsJs(prog, out);
     bufPushStr(out, "}\n");
     bufPushStr(out, "__geisha_init();\n\n");
@@ -1816,7 +1363,7 @@ pub def emitProgramJs(prog: CoreProgram, exports: List String, noMain: Bool): St
     // 5. Optional `main` export and auto-invocation
     let hasMain = mapContains(prog.coreFns, "main");
     if (hasMain) {
-        if (!listContainsStr(exports, "main")) {
+        if (!contains(exports, "main")) {
             bufPushStr(out, "export const main = " + jsFnIdent("main") + ";\n")
         };
         if (!noMain) {
@@ -1863,37 +1410,19 @@ def collectAdtsInType(adtReg: Map String AdtInfo, ty: Type, seen: Map String Boo
             mapInsert(seen, n, true);
             vecPush(order, n);
             match mapGet(adtReg, n) {
-                Some(ainfo) ->
-                    if (!ainfo.isOpaque) {
-                        collectAdtsInVariants(adtReg, ainfo.variants, seen, order)
-                    },
-                None -> (),
+                Some(ainfo) if (!ainfo.isOpaque) ->
+                    forEach(ainfo.variants, vi -> forEach(vi.fieldTypes, ft -> collectAdtsInType(adtReg, ft, seen, order))),
+                _ -> (),
             }
         },
     TyComp(b, a) -> {
         collectAdtsInType(adtReg, b, seen, order);
         collectAdtsInType(adtReg, a, seen, order)
     },
-    TyTuple(es) -> collectAdtsInTypeList(adtReg, es, seen, order),
+    TyTuple(es) -> forEach(es, e -> collectAdtsInType(adtReg, e, seen, order)),
     TyArr(_, ps, r) -> {
-        collectAdtsInTypeList(adtReg, ps, seen, order);
+        forEach(ps, p -> collectAdtsInType(adtReg, p, seen, order));
         collectAdtsInType(adtReg, r, seen, order)
-    },
-}
-
-def collectAdtsInTypeList(adtReg: Map String AdtInfo, ts: List Type, seen: Map String Bool, order: Vec String): Void = match ts {
-    Nil -> (),
-    Cons(h, t) -> {
-        collectAdtsInType(adtReg, h, seen, order);
-        collectAdtsInTypeList(adtReg, t, seen, order)
-    },
-}
-
-def collectAdtsInVariants(adtReg: Map String AdtInfo, vs: List VariantInfo, seen: Map String Bool, order: Vec String): Void = match vs {
-    Nil -> (),
-    Cons(vi, r) -> {
-        collectAdtsInTypeList(adtReg, vi.fieldTypes, seen, order);
-        collectAdtsInVariants(adtReg, r, seen, order)
     },
 }
 
@@ -1926,36 +1455,21 @@ def typeToTs(adtReg: Map String AdtInfo, ty: Type): String = match ty {
         } else if (base == "Simd") {
             "DataView"
         } else if (mapContains(adtReg, base)) {
-            let argsTs = mapTypesToTs(adtReg, targs);
-            tsTypeIdent(base) + "<" + strJoin(argsTs, ", ") + ">"
+            tsTypeIdent(base) + "<" + strJoin(listMap(targs, t -> typeToTs(adtReg, t)), ", ") + ">"
         } else "unknown"
     },
-    TyTuple(es) -> "[" + strJoin(mapTypesToTs(adtReg, es), ", ") + "]",
+    TyTuple(es) -> "[" + strJoin(listMap(es, t -> typeToTs(adtReg, t)), ", ") + "]",
     TyArr(_, ps, r) -> {
         let pPartsRev = cell Nil;
-        let idx = cell 0;
-        forEach(ps, pt -> {
-            pPartsRev <- Cons("arg" + intToStr(@idx) + ": " + typeToTs(adtReg, pt), @pPartsRev);
-            idx <- @idx + 1
+        eachListIndexed(ps, (i: Int, pt: Type) -> {
+            pPartsRev <- Cons("arg" + intToStr(i) + ": " + typeToTs(adtReg, pt), @pPartsRev)
         });
         "(" + strJoin(listRev(@pPartsRev), ", ") + ") => " + typeToTs(adtReg, r)
     },
 }
 
-def mapTypesToTs(adtReg: Map String AdtInfo, ts: List Type): List String = match ts {
-    Nil -> Nil,
-    Cons(h, t) -> Cons(typeToTs(adtReg, h), mapTypesToTs(adtReg, t)),
-}
-
 def emitAdtDts(adtReg: Map String AdtInfo, out: StringBuf, ainfo: AdtInfo): Void = {
-    let tparamNames = match ainfo.typeParams {
-        Nil -> Nil,
-        ps -> {
-            let mappedRev = cell Nil;
-            forEach(ps, p -> mappedRev <- Cons(tsTypeIdent(p), @mappedRev));
-            listRev(@mappedRev)
-        },
-    };
+    let tparamNames = listMap(ainfo.typeParams, tsTypeIdent);
     let tparamsStr = match tparamNames {
         Nil -> "",
         ps -> "<" + strJoin(ps, ", ") + ">",
@@ -1969,30 +1483,13 @@ def emitAdtDts(adtReg: Map String AdtInfo, out: StringBuf, ainfo: AdtInfo): Void
         bufPushStr(out, "export type " + tsTypeIdent(ainfo.adtName) + tparamsStr + " = { readonly __opaque: " + brand + phantom + " };\n\n")
     } else {
         let variantsRev = cell Nil;
-        let cv = cell ainfo.variants;
-        while (match @cv { Nil -> false, _ -> true }) {
-            match @cv {
-                Cons(vi, rv) -> {
-                    let fieldsRev = cell (["readonly $: " + intToStr(vi.tag)]);
-                    let idx = cell 0;
-                    let cf = cell vi.fieldTypes;
-                    while (match @cf { Nil -> false, _ -> true }) {
-                        match @cf {
-                            Cons(ft, rf) -> {
-                                let prop = variantFieldProp(Some(vi), @idx);
-                                fieldsRev <- Cons("readonly " + prop + ": " + typeToTs(adtReg, ft), @fieldsRev);
-                                idx <- @idx + 1;
-                                cf <- rf
-                            },
-                            Nil -> (),
-                        }
-                    };
-                    variantsRev <- Cons("{ " + strJoin(listRev(@fieldsRev), "; ") + " }", @variantsRev);
-                    cv <- rv
-                },
-                Nil -> (),
-            }
-        };
+        forEach(ainfo.variants, (vi: VariantInfo) -> {
+            let fieldsRev = cell (["readonly $: " + intToStr(vi.tag)]);
+            eachListIndexed(vi.fieldTypes, (i: Int, ft: Type) -> {
+                fieldsRev <- Cons("readonly " + variantFieldProp(Some(vi), i) + ": " + typeToTs(adtReg, ft), @fieldsRev)
+            });
+            variantsRev <- Cons("{ " + strJoin(listRev(@fieldsRev), "; ") + " }", @variantsRev)
+        });
         bufPushStr(out, "export type " + tsTypeIdent(ainfo.adtName) + tparamsStr + " =\n  | " + strJoin(listRev(@variantsRev), "\n  | ") + ";\n\n")
     }
 }
@@ -2015,49 +1512,31 @@ pub def emitProgramDts(prog: CoreProgram, exports: List String, noMain: Bool): S
         }
     });
 
-    let ai = cell 0;
-    while (@ai < vecLen(adtOrder)) {
-        let anm = vecGetOr(adtOrder, @ai, "");
+    forEach(adtOrder, anm -> {
         match mapGet(prog.coreAdtReg, anm) {
             Some(ainfo) -> emitAdtDts(prog.coreAdtReg, out, ainfo),
             None -> (),
-        };
-        ai <- @ai + 1
-    };
+        }
+    });
 
     // Exported function declarations
     forEach(expPairs, ((fnName, expName)) -> {
         match mapGet(prog.coreFns, fnName) {
             Some(fd) -> {
-                let fnTy = schemeBody(fd.fnScm);
-                let (paramTys, retTy) = match fnTy {
+                let (paramTys, retTy) = match schemeBody(fd.fnScm) {
                     TyArr(_, ps, rt) -> (ps, rt),
                     other -> (Nil, other),
                 };
                 let paramsRev = cell Nil;
                 let seenParams: Map String Bool = mapNew();
-                let cp = cell fd.fnParams;
                 let cpt = cell paramTys;
-                let idx = cell 0;
-                while (match @cp { Nil -> false, _ -> true }) {
-                    match @cp {
-                        Cons(pvd, rp) -> {
-                            let pty = match @cpt {
-                                Cons(t, rt) -> { cpt <- rt; t },
-                                Nil -> schemeBody(pvd.vscm),
-                            };
-                            let basePnm = jsSanitizeIdent(pvd.vname, "");
-                            let pnm =
-                                if (!mapContains(seenParams, basePnm)) basePnm
-                                else basePnm + "_" + intToStr(@idx);
-                            mapInsert(seenParams, pnm, true);
-                            paramsRev <- Cons(pnm + ": " + typeToTs(prog.coreAdtReg, pty), @paramsRev);
-                            idx <- @idx + 1;
-                            cp <- rp
-                        },
-                        Nil -> (),
-                    }
-                };
+                eachListIndexed(fd.fnParams, (i: Int, pvd: VarDecl) -> {
+                    let pty = match @cpt { Cons(t, rt) -> { cpt <- rt; t }, Nil -> schemeBody(pvd.vscm) };
+                    let basePnm = jsSanitizeIdent(pvd.vname, "");
+                    let pnm = if (!mapContains(seenParams, basePnm)) basePnm else basePnm + "_" + intToStr(i);
+                    mapInsert(seenParams, pnm, true);
+                    paramsRev <- Cons(pnm + ": " + typeToTs(prog.coreAdtReg, pty), @paramsRev)
+                });
                 bufPushStr(
                     out,
                     "export declare function " + expName + "(" + strJoin(listRev(@paramsRev), ", ") + "): "
@@ -2069,7 +1548,7 @@ pub def emitProgramDts(prog: CoreProgram, exports: List String, noMain: Bool): S
     });
 
     let hasMain = mapContains(prog.coreFns, "main");
-    if (hasMain && !listContainsStr(exports, "main")) {
+    if (hasMain && !contains(exports, "main")) {
         bufPushStr(out, "export declare function main(): void;\n")
     };
 
