@@ -33,7 +33,9 @@ static uint64_t gc_monotonic_ns(void)
     if (freq.QuadPart == 0) QueryPerformanceFrequency(&freq);
     LARGE_INTEGER now;
     QueryPerformanceCounter(&now);
-    return (uint64_t)((now.QuadPart * 1000000000ULL) / (uint64_t)freq.QuadPart);
+    uint64_t q = (uint64_t)now.QuadPart / (uint64_t)freq.QuadPart;
+    uint64_t r = (uint64_t)now.QuadPart % (uint64_t)freq.QuadPart;
+    return q * 1000000000ULL + (r * 1000000000ULL) / (uint64_t)freq.QuadPart;
 #else
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -471,6 +473,7 @@ static size_t _last_live_bytes = 0;
 static size_t _last_major_live_bytes = 0;
 static size_t _last_major_retired_nursery_bytes = 0;
 static size_t _old_bytes_grown_since_major = 0;
+static size_t _alloc_bytes_since_major = 0;
 static size_t _init_threshold_bytes = 2u * 1024u * 1024u;
 static double _ema_minor_survival = 0.25;
 static bool _gc_heap_inited = false;
@@ -2726,6 +2729,17 @@ static size_t gc_budget_add(size_t a, size_t b)
     return a > SIZE_MAX - b ? SIZE_MAX : a + b;
 }
 
+static size_t gc_budget_mul_pct(size_t base, size_t pct)
+{
+    if (pct == 0 || base == 0) return 0;
+    size_t q = base / 100u;
+    size_t r = base % 100u;
+    if (q > SIZE_MAX / pct) return SIZE_MAX;
+    size_t hi = q * pct;
+    size_t lo = (r * pct) / 100u;
+    return gc_budget_add(hi, lo);
+}
+
 /* ---- Write-Barrier Shadow Verifier (runs at STW before Minor GC when enabled) ---- */
 static bool is_young_heap_obj_locked(uintptr_t candidate, const char **region_out)
 {
@@ -2827,21 +2841,30 @@ static void verify_old_object_locked(uintptr_t hdr_addr, size_t large_words, con
             mask &= mask - 1;
             uintptr_t val = fields[i];
             if (is_young_heap_obj_locked(val, &target_region)) {
-                bool rem_bit = Is_remembered_hdr(hdr);
-                bool in_rem = is_in_remsets_locked(payload_ptr);
-                if (!rem_bit || !in_rem) {
+                bool covered = false;
+                if (Is_large_card_hdr(hdr)) {
+                    gc_large_t *lo = (gc_large_t *)(payload_ptr - GC_LARGE_HDR_OFFSET);
+                    size_t cidx = ((size_t)i * WORD_SIZE) >> GC_CARD_SHIFT;
+                    bool card_dirty = (lo->card_all_dirty != 0)
+                                   || (lo->cards != NULL && cidx < lo->card_count && lo->cards[cidx] != 0);
+                    covered = (lo->card_queued != 0 && card_dirty && is_in_remsets_locked(payload_ptr));
+                } else {
+                    covered = (Is_remembered_hdr(hdr) && is_in_remsets_locked(payload_ptr));
+                }
+                if (!covered) {
                     fprintf(stderr,
                             "GC WRITE-BARRIER VIOLATION (shadow verifier, exact mask, minor #%zu, major #%zu):\n"
-                            "  old object : %p (region=%s, hdr=0x%016llx, has_mask=1, mask=0x%010llx, words=%zu)\n"
+                            "  old object : %p (region=%s, hdr=0x%016llx, has_mask=1, large_card=%d, mask=0x%010llx, words=%zu)\n"
                             "  field slot : word %u (byte offset +%zu)\n"
                             "  young ptr  : %p (region=%s)\n"
                             "  wb state   : remembered_bit=%d, in_remset=%d\n",
                             _minor_collections, _major_collections,
                             (void *)payload_ptr, obj_region, (unsigned long long)hdr,
+                            Is_large_card_hdr(hdr) ? 1 : 0,
                             (unsigned long long)full_mask, payload_words,
                             i, (size_t)i * WORD_SIZE,
                             (void *)val, target_region,
-                            rem_bit ? 1 : 0, in_rem ? 1 : 0);
+                            Is_remembered_hdr(hdr) ? 1 : 0, is_in_remsets_locked(payload_ptr) ? 1 : 0);
                     abort();
                 }
             }
@@ -3078,8 +3101,9 @@ static void gc_collect_locked(gc_thread_t *collector, bool force_major)
                                          t->scanned_region_slabs * sizeof(gs_scanned_region_slab));
     }
 
-    /* Decide Minor vs Major GC using principled old-gen growth & effective live budget
-     * (no fixed MAX_CONSECUTIVE_MINORS thrashing!) */
+    /* Decide Minor vs Major GC using principled old-gen growth, effective live budget,
+     * and bounded Major cadence whenever external cleanups are registered. */
+    _alloc_bytes_since_major = gc_budget_add(_alloc_bytes_since_major, alloc_before_gc);
     bool gen_enabled = __atomic_load_n(&_generational_enabled, __ATOMIC_RELAXED);
     bool stress_major = (_gc_stress_interval > 0)
                      && (_gc_stress_major_every > 0)
@@ -3087,10 +3111,13 @@ static void gc_collect_locked(gc_thread_t *collector, bool force_major)
     size_t eff_live_now = gc_budget_add(gc_budget_add(_last_live_bytes, scoped_live_bytes),
                                         _external_bytes_live);
     size_t projected_old = gc_budget_add(_last_major_live_bytes, _old_bytes_grown_since_major);
+    bool cleanup_major_due = (_cleanup_active_head != NULL)
+                          && (_alloc_bytes_since_major >= _major_threshold_bytes);
     bool is_major = force_major
                  || !gen_enabled
                  || (_major_collections == 0 && _minor_collections == 0)
                  || stress_major
+                 || cleanup_major_due
                  || (eff_live_now >= _major_threshold_bytes)
                  || (projected_old >= _major_threshold_bytes)
                  || (gc_budget_add(_large_total_bytes, scoped_live_bytes) >= _major_threshold_bytes);
@@ -3467,6 +3494,7 @@ static void gc_collect_locked(gc_thread_t *collector, bool force_major)
         _last_major_live_bytes = effective_live;
         _last_major_retired_nursery_bytes = retired_nursery_bytes;
         _old_bytes_grown_since_major = 0;
+        _alloc_bytes_since_major = 0;
 
         /* Target next Major heap = effective_live * (100 + gc_percent) / 100
          * When unconstrained (mem_limit == 0), floor at 4 MB (like Go's minHeapSize) so tiny-live
@@ -3474,8 +3502,7 @@ static void gc_collect_locked(gc_thread_t *collector, bool force_major)
         size_t min_major_floor = (_soft_mem_limit_bytes == 0 && !_thresholds_custom)
                                ? (4u * 1024u * 1024u)
                                : (GC_PACER_MIN_FLOOR_BYTES * 2u);
-        size_t growth_budget = (effective_live / 100u) * _gc_percent
-                             + ((effective_live % 100u) * _gc_percent) / 100u;
+        size_t growth_budget = gc_budget_mul_pct(effective_live, _gc_percent);
         if (growth_budget < min_major_floor) {
             growth_budget = min_major_floor;
         }
