@@ -2005,7 +2005,7 @@ static void *alloc_large_object(size_t size_bytes, size_t payload_words, bool no
     lo->card_count = 0;
     lo->card_queued = 0;
     lo->card_all_dirty = 0;
-    if (!noscan) {
+    if (!noscan && !has_mask) {
         size_t ccnt = (payload_words * WORD_SIZE + GC_CARD_SIZE - 1u) >> GC_CARD_SHIFT;
         uint8_t *cbuf = (uint8_t *)calloc(ccnt, 1u);
         if (cbuf != NULL) {

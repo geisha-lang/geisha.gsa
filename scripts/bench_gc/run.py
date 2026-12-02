@@ -58,11 +58,13 @@ def run_once(scenario_id: int, count: int):
 
 
 def main():
-    default_bin = os.path.join(ROOT, "build", "geisha2")
+    exe = ".exe" if sys.platform == "win32" else ""
+    default_bin = os.path.join(ROOT, "build", f"geisha2{exe}")
     if not os.path.exists(default_bin):
-        default_bin = os.path.expanduser("~/.geisha/bin/geisha")
+        default_bin = os.path.expanduser(f"~/.geisha/bin/geisha{exe}")
     geisha_bin = sys.argv[1] if len(sys.argv) > 1 else default_bin
     repeats = int(sys.argv[2]) if len(sys.argv) > 2 else 3
+    print(f"Compiler: {geisha_bin}")
     build(geisha_bin)
     print(f"{'Scenario':<24} {'Wall(ms)':>10} {'MaxRSS(MB)':>12} {'Footprint(MB)':>14} {'Out':>14}")
     print("-" * 78)
