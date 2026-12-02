@@ -56,6 +56,19 @@ static void reg_insert(gs_conc_hdr_t *node)
     gs_mutex_unlock(&_reg_mu);
 }
 
+static void *conc_obj_alloc(gs_conc_kind_t kind, size_t obj_size, bool pinned_active, void **out_handle)
+{
+    void **handle = (void **)gc_alloc_atomic(sizeof(void *));
+    gs_conc_hdr_t *hdr = (gs_conc_hdr_t *)calloc(1, obj_size);
+    if (hdr == NULL) abort();
+    hdr->kind = kind;
+    hdr->gc_handle = (void *)handle;
+    hdr->pinned_active = pinned_active;
+    *handle = hdr;
+    *out_handle = (void *)handle;
+    return (void *)hdr;
+}
+
 /* Lock-order-safe condition wait:
  * Releases `mu` BEFORE `gc_leave_blocking()` so a waking thread NEVER holds an object mutex while waiting for STW!
  */
@@ -85,36 +98,6 @@ static bool cond_timedwait_ms_gc_safe(gs_cond_t *cv, gs_mutex_t *mu, uint32_t ti
 /* ============================================================================
  * AtomicInt (`std.sync`)
  * ============================================================================ */
-
-void *gs_atomic_new(int32_t init)
-{
-    int32_t *slot = (int32_t *)gc_alloc_atomic(sizeof(int64_t));
-    __atomic_store_n(slot, init, __ATOMIC_SEQ_CST);
-    return (void *)slot;
-}
-
-int32_t gs_atomic_load(void *a)
-{
-    return __atomic_load_n((int32_t *)a, __ATOMIC_SEQ_CST);
-}
-
-void gs_atomic_store(void *a, int32_t val)
-{
-    __atomic_store_n((int32_t *)a, val, __ATOMIC_SEQ_CST);
-}
-
-int32_t gs_atomic_add(void *a, int32_t delta)
-{
-    return __atomic_fetch_add((int32_t *)a, delta, __ATOMIC_SEQ_CST);
-}
-
-int32_t gs_atomic_cas(void *a, int32_t expected, int32_t desired)
-{
-    int32_t exp = expected;
-    bool ok = __atomic_compare_exchange_n(
-        (int32_t *)a, &exp, desired, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
-    return ok ? 1 : 0;
-}
 
 void *gs_atomic64_new(int64_t init)
 {
@@ -162,22 +145,17 @@ typedef struct {
 void *gs_mvar_new(void *init_box, int32_t is_full)
 {
     volatile void *keep_box = init_box;
-    void **handle = (void **)gc_alloc_atomic(sizeof(void *));
-    gs_mvar_t *m = (gs_mvar_t *)calloc(1, sizeof(gs_mvar_t));
-    if (m == NULL) abort();
+    void *handle = NULL;
+    gs_mvar_t *m = (gs_mvar_t *)conc_obj_alloc(CONC_KIND_MVAR, sizeof(gs_mvar_t), false, &handle);
 
-    m->hdr.kind = CONC_KIND_MVAR;
-    m->hdr.gc_handle = (void *)handle;
-    m->hdr.pinned_active = false;
     gs_mutex_init(&m->mu);
     gs_cond_init(&m->full_cv);
     gs_cond_init(&m->empty_cv);
     m->is_full = (is_full != 0);
     m->val_box = (is_full != 0) ? (void *)keep_box : NULL;
 
-    *handle = m;
     reg_insert(&m->hdr);
-    return (void *)handle;
+    return handle;
 }
 
 void *gs_mvar_take(void *mvar_handle)
@@ -253,23 +231,20 @@ typedef struct {
     void **buf;
 } gs_chan_t;
 
-void *gs_chan_new(int32_t capacity)
+void *gs_chan_new64(int64_t capacity)
 {
-    void **handle = (void **)gc_alloc_atomic(sizeof(void *));
-    gs_chan_t *ch = (gs_chan_t *)calloc(1, sizeof(gs_chan_t));
-    if (ch == NULL) abort();
+    int32_t cap32 = capacity > INT32_MAX ? INT32_MAX : (capacity < 0 ? 0 : (int32_t)capacity);
+    void *handle = NULL;
+    gs_chan_t *ch = (gs_chan_t *)conc_obj_alloc(CONC_KIND_CHAN, sizeof(gs_chan_t), false, &handle);
 
-    ch->hdr.kind = CONC_KIND_CHAN;
-    ch->hdr.gc_handle = (void *)handle;
-    ch->hdr.pinned_active = false;
     gs_mutex_init(&ch->mu);
     gs_cond_init(&ch->not_empty_cv);
     gs_cond_init(&ch->not_full_cv);
 
-    if (capacity > 0) {
+    if (cap32 > 0) {
         ch->bounded = true;
-        ch->max_cap = (size_t)capacity;
-        ch->buf_cap = (size_t)capacity;
+        ch->max_cap = (size_t)cap32;
+        ch->buf_cap = (size_t)cap32;
     } else {
         ch->bounded = false;
         ch->max_cap = 0;
@@ -278,9 +253,8 @@ void *gs_chan_new(int32_t capacity)
     ch->buf = (void **)calloc(ch->buf_cap, sizeof(void *));
     if (ch->buf == NULL) abort();
 
-    *handle = ch;
     reg_insert(&ch->hdr);
-    return (void *)handle;
+    return handle;
 }
 
 static void chan_grow_locked(gs_chan_t *ch)
@@ -319,12 +293,14 @@ int32_t gs_chan_send(void *chan_handle, void *val_box)
     return 1;
 }
 
-void *gs_chan_recv(void *chan_handle)
+static void *chan_recv_impl(void *chan_handle, bool blocking)
 {
     gs_chan_t *ch = *(gs_chan_t **)chan_handle;
     gs_mutex_lock(&ch->mu);
-    while (ch->len == 0 && !ch->closed) {
-        cond_wait_gc_safe(&ch->not_empty_cv, &ch->mu);
+    if (blocking) {
+        while (ch->len == 0 && !ch->closed) {
+            cond_wait_gc_safe(&ch->not_empty_cv, &ch->mu);
+        }
     }
     if (ch->len == 0) {
         gs_mutex_unlock(&ch->mu);
@@ -341,23 +317,14 @@ void *gs_chan_recv(void *chan_handle)
     return item;
 }
 
+void *gs_chan_recv(void *chan_handle)
+{
+    return chan_recv_impl(chan_handle, true);
+}
+
 void *gs_chan_try_recv(void *chan_handle)
 {
-    gs_chan_t *ch = *(gs_chan_t **)chan_handle;
-    gs_mutex_lock(&ch->mu);
-    if (ch->len == 0) {
-        gs_mutex_unlock(&ch->mu);
-        return NULL;
-    }
-    void *item = ch->buf[ch->head];
-    ch->buf[ch->head] = NULL;
-    ch->head = (ch->head + 1) % ch->buf_cap;
-    ch->len--;
-    if (ch->bounded) {
-        gs_cond_signal(&ch->not_full_cv);
-    }
-    gs_mutex_unlock(&ch->mu);
-    return item;
+    return chan_recv_impl(chan_handle, false);
 }
 
 void gs_chan_close(void *chan_handle)
@@ -487,18 +454,9 @@ static void pool_init_once(void)
 
 static gs_task_t *alloc_empty_task_with_handle(void **out_handle)
 {
-    void **handle = (void **)gc_alloc_atomic(sizeof(void *));
-    gs_task_t *t = (gs_task_t *)calloc(1, sizeof(gs_task_t));
-    if (t == NULL) abort();
-
-    t->hdr.kind = CONC_KIND_TASK;
-    t->hdr.gc_handle = (void *)handle;
-    t->hdr.pinned_active = true;
+    gs_task_t *t = (gs_task_t *)conc_obj_alloc(CONC_KIND_TASK, sizeof(gs_task_t), true, out_handle);
     t->done = 0;
-
-    *handle = t;
     reg_insert(&t->hdr);
-    *out_handle = (void *)handle;
     return t;
 }
 
@@ -558,19 +516,21 @@ int32_t gs_task_is_ready(void *task_handle)
     return __atomic_load_n(&t->done, __ATOMIC_ACQUIRE) != 0 ? 1 : 0;
 }
 
-void gs_task_wait_any(void *mut_arr_ptr, int32_t count, int32_t timeout_ms)
+void gs_task_wait_any64(void *mut_arr_ptr, int64_t count, int64_t timeout_ms)
 {
+    int32_t c32 = count > INT32_MAX ? INT32_MAX : (count < 0 ? 0 : (int32_t)count);
+    int32_t t32 = timeout_ms > INT32_MAX ? INT32_MAX : (timeout_ms < -1 ? -1 : (int32_t)timeout_ms);
     int64_t len64 = *(int64_t *)mut_arr_ptr;
     void **handles = (void **)((uintptr_t)mut_arr_ptr + 8);
     int32_t n = (int32_t)len64;
-    if (n <= 0 || count <= 0) {
+    if (n <= 0 || c32 <= 0) {
         return;
     }
-    int32_t target = (count < n) ? count : n;
+    int32_t target = (c32 < n) ? c32 : n;
 
-    bool has_deadline = (timeout_ms >= 0);
+    bool has_deadline = (t32 >= 0);
     int64_t deadline_ns = has_deadline
-        ? (gs_sys_time_mono_ns() + (int64_t)timeout_ms * 1000000LL)
+        ? (gs_sys_time_mono_ns() + (int64_t)t32 * 1000000LL)
         : 0;
 
     gs_mutex_lock(&_pool_mu);
@@ -582,7 +542,7 @@ void gs_task_wait_any(void *mut_arr_ptr, int32_t count, int32_t timeout_ms)
                 ready_cnt++;
             }
         }
-        if (ready_cnt >= target || (has_deadline && timeout_ms == 0)) {
+        if (ready_cnt >= target || (has_deadline && t32 == 0)) {
             break;
         }
         if (!has_deadline) {
@@ -693,26 +653,42 @@ static void *actor_thread_main(void *arg)
 void *gs_actor_spawn(gs_thunk_runner_fn init_runner, void *init_cls)
 {
     volatile void *keep_cls = init_cls;
-    void **handle = (void **)gc_alloc_atomic(sizeof(void *));
-    gs_actor_t *a = (gs_actor_t *)calloc(1, sizeof(gs_actor_t));
-    if (a == NULL) abort();
+    void *handle = NULL;
+    gs_actor_t *a = (gs_actor_t *)conc_obj_alloc(CONC_KIND_ACTOR, sizeof(gs_actor_t), true, &handle);
 
-    a->hdr.kind = CONC_KIND_ACTOR;
-    a->hdr.gc_handle = (void *)handle;
-    a->hdr.pinned_active = true;
     gs_mutex_init(&a->mu);
     gs_cond_init(&a->cv);
     a->init_runner = init_runner;
     a->init_cls = (void *)keep_cls;
 
-    *handle = a;
     reg_insert(&a->hdr);
 
     if (gs_thread_create(&a->tid, actor_thread_main, a, false) != 0) {
         fprintf(stderr, "Failed to spawn Geisha actor thread\n");
         abort();
     }
-    return (void *)handle;
+    return handle;
+}
+
+static void actor_enqueue_msg(
+    gs_actor_t *a, gs_actor_runner_fn runner, void *handler_cls, gs_task_t *reply_task)
+{
+    gs_actor_msg_t *msg = (gs_actor_msg_t *)calloc(1, sizeof(gs_actor_msg_t));
+    if (msg == NULL) abort();
+    msg->runner = runner;
+    msg->handler_cls = handler_cls;
+    msg->reply_task = reply_task;
+
+    gs_mutex_lock(&a->mu);
+    if (a->q_tail == NULL) {
+        a->q_head = msg;
+        a->q_tail = msg;
+    } else {
+        a->q_tail->next = msg;
+        a->q_tail = msg;
+    }
+    gs_cond_signal(&a->cv);
+    gs_mutex_unlock(&a->mu);
 }
 
 void *gs_actor_call(void *actor_handle, gs_actor_runner_fn runner, void *handler_cls)
@@ -722,47 +698,13 @@ void *gs_actor_call(void *actor_handle, gs_actor_runner_fn runner, void *handler
 
     void *task_handle = NULL;
     gs_task_t *reply = alloc_empty_task_with_handle(&task_handle);
-
-    gs_actor_t *a = *(gs_actor_t **)keep_actor;
-    gs_actor_msg_t *msg = (gs_actor_msg_t *)calloc(1, sizeof(gs_actor_msg_t));
-    if (msg == NULL) abort();
-    msg->runner = runner;
-    msg->handler_cls = (void *)keep_cls;
-    msg->reply_task = reply;
-
-    gs_mutex_lock(&a->mu);
-    if (a->q_tail == NULL) {
-        a->q_head = msg;
-        a->q_tail = msg;
-    } else {
-        a->q_tail->next = msg;
-        a->q_tail = msg;
-    }
-    gs_cond_signal(&a->cv);
-    gs_mutex_unlock(&a->mu);
-
+    actor_enqueue_msg(*(gs_actor_t **)keep_actor, runner, (void *)keep_cls, reply);
     return task_handle;
 }
 
 void gs_actor_send(void *actor_handle, gs_actor_runner_fn runner, void *handler_cls)
 {
-    gs_actor_t *a = *(gs_actor_t **)actor_handle;
-    gs_actor_msg_t *msg = (gs_actor_msg_t *)calloc(1, sizeof(gs_actor_msg_t));
-    if (msg == NULL) abort();
-    msg->runner = runner;
-    msg->handler_cls = handler_cls;
-    msg->reply_task = NULL;
-
-    gs_mutex_lock(&a->mu);
-    if (a->q_tail == NULL) {
-        a->q_head = msg;
-        a->q_tail = msg;
-    } else {
-        a->q_tail->next = msg;
-        a->q_tail = msg;
-    }
-    gs_cond_signal(&a->cv);
-    gs_mutex_unlock(&a->mu);
+    actor_enqueue_msg(*(gs_actor_t **)actor_handle, runner, handler_cls, NULL);
 }
 
 void gs_actor_stop(void *actor_handle)
@@ -901,94 +843,6 @@ void gs_conc_sweep_unreachable(void)
         }
         cur = next;
     }
-}
-
-typedef struct {
-    void *arr_ptr;
-    int32_t lo;
-    int32_t hi;
-    gs_tabulate_chunk_fn chunk_fn;
-    void *cls_ptr;
-} gs_tabulate_arg_t;
-
-static void *tabulate_worker_entry(void *arg_void)
-{
-    gs_tabulate_arg_t *arg = (gs_tabulate_arg_t *)arg_void;
-    gc_thread_attach(__builtin_frame_address(0));
-    arg->chunk_fn(arg->arr_ptr, arg->lo, arg->hi, arg->cls_ptr);
-    gc_thread_detach();
-    return NULL;
-}
-
-void gs_conc_par_tabulate(void *arr_ptr, int32_t n, gs_tabulate_chunk_fn chunk_fn, void *cls_ptr)
-{
-    if (n <= 0 || chunk_fn == NULL) return;
-    if (n < 64) {
-        chunk_fn(arr_ptr, 0, n, cls_ptr);
-        return;
-    }
-    int32_t workers = gs_conc_num_cpu();
-    if (workers <= 1) {
-        chunk_fn(arr_ptr, 0, n, cls_ptr);
-        return;
-    }
-    if (workers > 32) workers = 32;
-    if (workers > n) workers = n;
-
-    volatile void *keep_arr = arr_ptr;
-    volatile void *keep_cls = cls_ptr;
-
-    int32_t spawned = workers - 1;
-    gs_thread_t tids[32];
-    gs_tabulate_arg_t args[32];
-    int32_t chunk = (n + workers - 1) / workers;
-    int32_t launched = 0;
-
-    for (int32_t w = 0; w < spawned; w++) {
-        int32_t lo = w * chunk;
-        int32_t hi = lo + chunk;
-        if (lo >= n) break;
-        if (hi > n) hi = n;
-        args[launched].arr_ptr = arr_ptr;
-        args[launched].lo = lo;
-        args[launched].hi = hi;
-        args[launched].chunk_fn = chunk_fn;
-        args[launched].cls_ptr = cls_ptr;
-        if (gs_thread_create(&tids[launched], tabulate_worker_entry, &args[launched], false) == 0) {
-            launched++;
-        } else {
-            chunk_fn(arr_ptr, lo, hi, cls_ptr);
-        }
-    }
-
-    int32_t tail_lo = spawned * chunk;
-    if (tail_lo < n) {
-        chunk_fn(arr_ptr, tail_lo, n, cls_ptr);
-    }
-
-    jmp_buf jb;
-    GS_SAVE_REGS(jb);
-    gc_enter_blocking(&jb);
-    for (int32_t i = 0; i < launched; i++) {
-        gs_thread_join(tids[i]);
-    }
-    gc_leave_blocking();
-
-    (void)keep_arr;
-    (void)keep_cls;
-}
-
-void *gs_chan_new64(int64_t capacity)
-{
-    int32_t cap32 = capacity > INT32_MAX ? INT32_MAX : (capacity < 0 ? 0 : (int32_t)capacity);
-    return gs_chan_new(cap32);
-}
-
-void gs_task_wait_any64(void *mut_arr_ptr, int64_t count, int64_t timeout_ms)
-{
-    int32_t c32 = count > INT32_MAX ? INT32_MAX : (count < 0 ? 0 : (int32_t)count);
-    int32_t t32 = timeout_ms > INT32_MAX ? INT32_MAX : (timeout_ms < -1 ? -1 : (int32_t)timeout_ms);
-    gs_task_wait_any(mut_arr_ptr, c32, t32);
 }
 
 void gs_conc_sleep_ms64(int64_t ms)

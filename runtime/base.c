@@ -113,12 +113,6 @@ void gs_match_fail(void)
     abort();
 }
 
-void gs_bounds_fail(int32_t idx, int32_t len)
-{
-    fprintf(stderr, "Runtime error: array index %d out of bounds (length %d)\n", idx, len);
-    abort();
-}
-
 void gs_bounds_fail64(int64_t idx, int64_t len)
 {
     fprintf(stderr, "Runtime error: array index %lld out of bounds (length %lld)\n",
