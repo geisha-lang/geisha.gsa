@@ -191,11 +191,11 @@ Run `geisha doc <module>` to get exact public signatures before using any module
 - `std.path` — host-OS-aware path manipulation (`isAbsPath`, `pathJoin`, `pathDirname`, `pathBasename`, `pathStem`, `pathWithExt`) plus explicit Windows-style `*Win` variants (`isAbsPathWin`, `pathJoinWin`, `pathDirnameWin`, `pathBasenameWin`, `pathStemWin`, `pathWithExtWin`)
 - `std.char` — ASCII/byte classification (`isDigitByte`, `isUpperByte`, `isLowerByte`, ...)
 - `std.buf` — mutable `StringBuf` (`bufNew`, `bufPushStr`, `bufPushByte`, `bufToString`)
-- `std.str` — string & numeric utilities (`intToStr`, `i64ToStr`, round-trip `floatToStr`, overflow-checked `parseInt` / `parseInt64`, `parseFloat`, `strJoin`, `strSplitChar`, `strStartsWith`, `strEndsWith`, `strIndexOfByte`, ...)
-- `std.show` — `Show a` concept (`show: a -> String`) with instances for `Int`, `Int64`, `Float`, `Float32`, `Bool`, `Char`, `String`, `Void`, `Option a`, `Result a e`, `List a`, `Vec a`, and `(a, b)`
+- `std.str` — string & numeric utilities (`intToStr`, `i32ToStr`, `i64ToStr`, round-trip `floatToStr`, overflow-checked `parseInt` / `parseInt32` / `parseInt64`, `parseFloat`, `strJoin`, `strSplitChar`, `strStartsWith`, `strEndsWith`, `strIndexOfByte`, ...)
+- `std.show` — `Show a` concept (`show: a -> String`) with instances for `Int`, `Int32`, `Int64`, `Float`, `Float32`, `Bool`, `Char`, `String`, `Void`, `Option a`, `Result a e`, `List a`, `Vec a`, and `(a, b)`
 - `std.len` — `Len c` concept (`len: c -> Int` and default `isEmpty(x: c): Bool`) with instances for `String`, `MutArray a`, `ImmArray a`, `List a`, `Vec a`, and `Map k v`
 - `std.vec` — growable `Vec a` (`vecNew`, `vecPush`, `vecLen`, `vecGetOr`, ...) and `Eq`/`Ord` instances
-- `std.hash` — `Hash a : Eq a` and `hash(x)`, with instances for `String`, `Int`, `Int64`, `Char`, `Bool` and pairs of hashable keys. Equal keys must have equal hashes. The standard hashes are deterministic and non-cryptographic.
+- `std.hash` — `Hash a : Eq a` and `hash(x)`, with instances for `String`, `Int`, `Int32`, `Int64`, `Char`, `Bool` and pairs of hashable keys. Equal keys must have equal hashes. The standard hashes are deterministic and non-cryptographic.
 - `std.map` — mutable hash tables `Map k v`. `mapNew` and `mapClear` leave the table unallocated until the next insert. `mapWithCapacity(n)` reserves room for `n` entries, subject to the target runtime’s address space. Use `mapGet`, `mapContains`, `mapInsert`, `mapRemove`, `mapClear`, `mapLen` and `mapIsEmpty`. `mapEntries`, `mapKeys` and `mapValues` return `Vec` snapshots in unspecified order. `StrMap v` / `IntMap v` and `strMap*` / `intMap*` are deprecated; use generic `Map String v` / `Map Int v` and `map*` instead. `Hash` and `hash` are also exported here.
 - `std.sync` — mutexes, channels, atomics
 - `std.task` — structured concurrency tasks & parallel execution

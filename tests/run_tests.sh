@@ -13602,7 +13602,10 @@ PASS=$((PASS + 1))
 
 # ---- Test: first-class Int32 type (literals, bidirectional inference, ops, conversions, C ABI, verify, JS, WasmGC) ----
 cat > "$TMP_DIR/t_int32.gsa" << 'EOF'
-use std.str.intToStr
+use std.str.{intToStr, i32ToStr, parseInt32}
+use std.show.show
+use std.hash.hash
+use std.result.{Ok, Err}
 
 extern data Point32 { x: Int32, y: Int32 }
 
@@ -13628,25 +13631,29 @@ def main(): Void = {
     let g = floatToI32(i32ToFloat(c) + 0.5);
     let p = Point32 { x: a, y: b };
     let enc = objcMethodEncoding((_: Ptr, _: Ptr, _: Int32) -> 0i32);
-    let s = intToStr(i32ToInt(c))
-        + "|" + intToStr(i32ToInt(d))
-        + "|" + intToStr(i32ToInt(e))
-        + "|" + intToStr(i32ToInt(f))
-        + "|" + intToStr(i32ToInt(g))
-        + "|" + intToStr(i32ToInt(p.x + p.y))
+    let parsedOk = match parseInt32("-2147483648") { Ok(v) -> v == -2147483648i32, Err(_) -> false };
+    let parsedOob = match parseInt32("2147483648") { Err(_) -> true, Ok(_) -> false };
+    let hashOk = hash(c) == hash(42) && show(c) == i32ToStr(c);
+    let s = show(c)
+        + "|" + i32ToStr(d)
+        + "|" + i32ToStr(e)
+        + "|" + i32ToStr(f)
+        + "|" + i32ToStr(g)
+        + "|" + i32ToStr(p.x + p.y)
         + "|" + classify32(c)
         + "|" + classify32(-2147483648i32)
-        + "|" + enc;
+        + "|" + enc
+        + "|" + (if (parsedOk && parsedOob && hashOk) "ok" else "bad");
     printLn(s)
 }
 EOF
 "$GEISHA_BIN" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/t_int32$EXE_EXT" "$TMP_DIR/t_int32.gsa"
-assert_eq "int32_native" "42|31|-2|52|42|42|answer|min|i@:i" "$("$TMP_DIR/t_int32$EXE_EXT")"
+assert_eq "int32_native" "42|31|-2|52|42|42|answer|min|i@:i|ok" "$("$TMP_DIR/t_int32$EXE_EXT")"
 if command -v node >/dev/null 2>&1; then
     "$GEISHA_BIN" --target js -o "$TMP_DIR/t_int32.mjs" "$TMP_DIR/t_int32.gsa"
-    assert_eq "int32_js" "42|31|-2|52|42|42|answer|min|i@:i" "$(node "$TMP_DIR/t_int32.mjs")"
+    assert_eq "int32_js" "42|31|-2|52|42|42|answer|min|i@:i|ok" "$(node "$TMP_DIR/t_int32.mjs")"
     "$GEISHA_BIN" --target wasm-gc -o "$TMP_DIR/t_int32_wgc.wasm" "$TMP_DIR/t_int32.gsa"
-    assert_eq "int32_wasmgc" "42|31|-2|52|42|42|answer|min|i@:i" "$(node "$TMP_DIR/t_int32_wgc.mjs")"
+    assert_eq "int32_wasmgc" "42|31|-2|52|42|42|answer|min|i@:i|ok" "$(node "$TMP_DIR/t_int32_wgc.mjs")"
 fi
 if command -v z3 >/dev/null 2>&1; then
     "$GEISHA_BIN" verify "$TMP_DIR/t_int32.gsa" >/dev/null
