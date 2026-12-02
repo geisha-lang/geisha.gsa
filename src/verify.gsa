@@ -216,6 +216,12 @@ def stWithHeapFrom(
         stPath: path, stUserVars: meta.stUserVars,
     }
 
+def stWithVars(st: SymState, vars: List (String, SmtSymKind)): SymState =
+    stRestoreVars(st, vars)
+
+def stWithVar(st: SymState, name: String, kind: SmtSymKind): SymState =
+    stWithVars(st, assocSet(st.stVars, name, kind))
+
 def andOptCond(a: Option String, b: Option String): Option String = match (a, b) {
     (Some("true"), Some(c2)) -> Some(c2),
     (Some(c1), Some("true")) -> Some(c1),
@@ -548,93 +554,17 @@ def evalTerm(ctx: VerifyCtx, st: SymState, t: TaggedTerm, emitObs: Bool): (SymSt
             match valT.tnode {
                 TmApplyDir(cvd, cargs) if ((cvd.vname == "cellNew" || cvd.vname == "$gs$cellNew") && !isShadowedByDecl(ctx.vcSpecs, ctx.vcExterns, cvd.vname)) -> match cargs {
                     Cons(initT, _) -> {
-                        let (st1, iv) = evalTerm(ctx, st, initT, emitObs);
-                        let loc = freshLoc(ctx, vname);
-                        let eSort = elemSortForContainer(ctx, vty);
-                        let (decls2, initSym) = match eSort {
-                            LocNonScalar -> match iv {
-                                Some(s) -> (st1.stDecls, CellKnown(s)),
-                                None -> (st1.stDecls, CellUnknownNonScalar),
-                            },
-                            LocScalar(srt) -> match iv {
-                                Some(s) -> (st1.stDecls, CellKnown(s)),
-                                None -> {
-                                    let fs = freshSym(ctx, vname);
-                                    (Cons(SmtDeclConst(fs, srt), st1.stDecls), CellKnown(fs))
-                                },
-                            },
-                        };
-                        let st2 = MkSymState {
-                            stDecls: decls2,
-                            stVars: assocSet(st1.stVars, vname, SymModeled(loc)),
-                            stCells: assocSet(st1.stCells, loc, initSym),
-                            stLocSorts: assocSet(st1.stLocSorts, loc, eSort),
-                            stArrLens: st1.stArrLens, stArrMems: st1.stArrMems,
-                            stDataTags: st1.stDataTags, stDataCtorTags: st1.stDataCtorTags,
-                            stDataFields: st1.stDataFields,
-                            stPath: st1.stPath, stUserVars: st1.stUserVars,
-                        };
-                        let (stOut, rv) = evalTerm(ctx, st2, bodyT, emitObs);
-                        (stRestoreVars(stOut, st1.stVars), rv)
+                        let (st1, loc) = allocSymCell(ctx, st, vname, vname, vty, initT, emitObs);
+                        let (stOut, rv) = evalTerm(ctx, stWithVar(st1, vname, SymModeled(loc)), bodyT, emitObs);
+                        (stWithVars(stOut, st1.stVars), rv)
                     },
                     Nil -> evalTerm(ctx, st, bodyT, emitObs),
                 },
                 TmApplyDir(avd, aargs) if ((avd.vname == "arrayNew" || avd.vname == "arrayNewZeroed") && !isShadowedByDecl(ctx.vcSpecs, ctx.vcExterns, avd.vname)) -> match aargs {
                     Cons(lenT, restA) -> {
-                        let (st1, lenV) = evalTerm(ctx, st, lenT, emitObs);
-                        let (st2, initV) = match restA {
-                            Cons(initT, _) -> evalTerm(ctx, st1, initT, emitObs),
-                            Nil -> (st1, zeroValForElemTy(ctx, vty)),
-                        };
-                        let loc = freshLoc(ctx, vname);
-                        let eSort = elemSortForContainer(ctx, vty);
-                        let (decls2, lenSym) = match lenV {
-                            Some(ls) -> {
-                                if (emitObs && ctx.vcCheckImplicit) {
-                                    dischargeObligation(
-                                        ctx, st2, "bounds", valT.tspan,
-                                        "array length may be negative in `" + ctx.vcCurFn + "`",
-                                        "(bvsge " + ls + " #x0000000000000000)", None
-                                    )
-                                };
-                                (st2.stDecls, ls)
-                            },
-                            None -> {
-                                if (emitObs && ctx.vcCheckImplicit) {
-                                    recordUnknown(
-                                        ctx, "bounds", valT.tspan,
-                                        "array length non-negativity could not be verified in `" + ctx.vcCurFn + "`",
-                                        "array length expression is not modeled in SMT"
-                                    )
-                                };
-                                let fl = freshSym(ctx, vname + "_len");
-                                (Cons(SmtDeclConst(fl, SmtBv(64)), st2.stDecls), fl)
-                            },
-                        };
-                        let (decls3, memExpr) = match eSort {
-                            LocNonScalar -> (decls2, ArrMemNonScalar),
-                            LocScalar(srt) -> match initV {
-                                Some(iv) -> (decls2, ArrMemKnown(renderSmtTerm(SmtAsConst(SmtBv(64), srt, SmtRaw(iv))))),
-                                None -> {
-                                    let ms = freshSym(ctx, vname + "_mem");
-                                    (Cons(SmtDeclConst(ms, smtSortArr32(srt)), decls2), ArrMemKnown(ms))
-                                },
-                            },
-                        };
-                        let st3 = MkSymState {
-                            stDecls: decls3,
-                            stVars: assocSet(st2.stVars, vname, SymModeled(loc)),
-                            stCells: st2.stCells,
-                            stLocSorts: assocSet(st2.stLocSorts, loc, eSort),
-                            stArrLens: assocSet(st2.stArrLens, loc, lenSym),
-                            stArrMems: assocSet(st2.stArrMems, loc, memExpr),
-                            stDataTags: st2.stDataTags, stDataCtorTags: st2.stDataCtorTags,
-                            stDataFields: st2.stDataFields,
-                            stPath: Cons("(bvsge " + lenSym + " #x0000000000000000)", st2.stPath),
-                            stUserVars: st2.stUserVars,
-                        };
-                        let (stOut, rv) = evalTerm(ctx, st3, bodyT, emitObs);
-                        (stRestoreVars(stOut, st2.stVars), rv)
+                        let (st1, loc) = allocSymArray(ctx, st, valT.tspan, vname, vty, lenT, restA, emitObs);
+                        let (stOut, rv) = evalTerm(ctx, stWithVar(st1, vname, SymModeled(loc)), bodyT, emitObs);
+                        (stWithVars(stOut, st1.stVars), rv)
                     },
                     Nil -> evalTerm(ctx, st, bodyT, emitObs),
                 },
@@ -644,15 +574,7 @@ def evalTerm(ctx: VerifyCtx, st: SymState, t: TaggedTerm, emitObs: Bool): (SymSt
                         Some(exprStr) ->
                             if (ctx.vcInQuantifier || isCellType(vty) || isArrayType(vty)) {
                                 // Inside quantifiers (inline substitution) or mutable containers (exact locId alias)
-                                MkSymState {
-                                    stDecls: st1.stDecls,
-                                    stVars: assocSet(st1.stVars, vname, SymModeled(exprStr)),
-                                    stCells: st1.stCells, stLocSorts: st1.stLocSorts,
-                                    stArrLens: st1.stArrLens, stArrMems: st1.stArrMems,
-                                    stDataTags: st1.stDataTags, stDataCtorTags: st1.stDataCtorTags,
-                                    stDataFields: st1.stDataFields,
-                                    stPath: st1.stPath, stUserVars: st1.stUserVars,
-                                }
+                                stWithVar(st1, vname, SymModeled(exprStr))
                             } else match typeToSmtSort(vty) {
                                 Some(sort) -> {
                                     let sym = freshSym(ctx, vname);
@@ -670,28 +592,12 @@ def evalTerm(ctx: VerifyCtx, st: SymState, t: TaggedTerm, emitObs: Bool): (SymSt
                                         stUserVars: uvars,
                                     }
                                 },
-                                None -> MkSymState {
-                                    stDecls: st1.stDecls,
-                                    stVars: assocSet(st1.stVars, vname, SymModeled(exprStr)),
-                                    stCells: st1.stCells, stLocSorts: st1.stLocSorts,
-                                    stArrLens: st1.stArrLens, stArrMems: st1.stArrMems,
-                                    stDataTags: st1.stDataTags, stDataCtorTags: st1.stDataCtorTags,
-                                    stDataFields: st1.stDataFields,
-                                    stPath: st1.stPath, stUserVars: st1.stUserVars,
-                                },
+                                None -> stWithVar(st1, vname, SymModeled(exprStr)),
                             },
-                        None -> MkSymState {
-                            stDecls: st1.stDecls,
-                            stVars: assocSet(st1.stVars, vname, SymUnmodeled),
-                            stCells: st1.stCells, stLocSorts: st1.stLocSorts,
-                            stArrLens: st1.stArrLens, stArrMems: st1.stArrMems,
-                            stDataTags: st1.stDataTags, stDataCtorTags: st1.stDataCtorTags,
-                            stDataFields: st1.stDataFields,
-                            stPath: st1.stPath, stUserVars: st1.stUserVars,
-                        },
+                        None -> stWithVar(st1, vname, SymUnmodeled),
                     };
                     let (stOut, rv) = evalTerm(ctx, st2, bodyT, emitObs);
-                    (stRestoreVars(stOut, st1.stVars), rv)
+                    (stWithVars(stOut, st1.stVars), rv)
                 },
             }
         },
@@ -715,15 +621,7 @@ def evalIf(
         Some(cs) -> {
             let stThenIn = stWithPath(st1, cs);
             let (stThenOut, tv) = evalTerm(ctx, stThenIn, th, emitObs);
-            let stElseIn = MkSymState {
-                stDecls: stThenOut.stDecls, stVars: st1.stVars,
-                stCells: st1.stCells, stLocSorts: st1.stLocSorts,
-                stArrLens: st1.stArrLens, stArrMems: st1.stArrMems,
-                stDataTags: stThenOut.stDataTags, stDataCtorTags: stThenOut.stDataCtorTags,
-                stDataFields: stThenOut.stDataFields,
-                stPath: Cons(smtNot(cs), st1.stPath),
-                stUserVars: stThenOut.stUserVars,
-            };
+            let stElseIn = stWithHeapFrom(stThenOut, st1, st1.stVars, stThenOut.stDecls, Cons(smtNot(cs), st1.stPath));
             let (stElseOut, ev) = evalTerm(ctx, stElseIn, el, emitObs);
 
             // Merge BOTH modified Cells and modified MutArrays with `(ite cs thenVal elseVal)`
@@ -807,14 +705,7 @@ def evalIf(
                         let dstSym = freshSym(ctx, "ite_comp");
                         let decls0 = Cons(SmtDeclConst(dstSym, SmtBv(32)), stMerged.stDecls);
                         let (decls1, path1) = addTypeRangeInvariants(ctx, dstSym, resTy, decls0, stMerged.stPath);
-                        let stC0 = MkSymState {
-                            stDecls: decls1, stVars: stMerged.stVars,
-                            stCells: stMerged.stCells, stLocSorts: stMerged.stLocSorts,
-                            stArrLens: stMerged.stArrLens, stArrMems: stMerged.stArrMems,
-                            stDataTags: stMerged.stDataTags, stDataCtorTags: stMerged.stDataCtorTags,
-                            stDataFields: stMerged.stDataFields,
-                            stPath: path1, stUserVars: stMerged.stUserVars,
-                        };
+                        let stC0 = stWithDeclsAndPath(stMerged, decls1, path1);
                         let stC1 = equateCompositeUnderGuard(ctx, stC0, cs, dstSym, ts, resTy);
                         let stC2 = equateCompositeUnderGuard(ctx, stC1, smtNot(cs), dstSym, es, resTy);
                         (stC2, Some(dstSym))
@@ -826,14 +717,7 @@ def evalIf(
             // Even when condition is unmodeled, verify BOTH branches so no obligations are missed;
             // only havoc Cells/MutArrays actually mutated in at least one branch!
             let (stT, _) = evalTerm(ctx, st1, th, emitObs);
-            let (stE, _) = evalTerm(ctx, MkSymState {
-                stDecls: stT.stDecls, stVars: st1.stVars,
-                stCells: st1.stCells, stLocSorts: st1.stLocSorts,
-                stArrLens: st1.stArrLens, stArrMems: st1.stArrMems,
-                stDataTags: stT.stDataTags, stDataCtorTags: stT.stDataCtorTags,
-                stDataFields: stT.stDataFields,
-                stPath: st1.stPath, stUserVars: stT.stUserVars,
-            }, el, emitObs);
+            let (stE, _) = evalTerm(ctx, stWithHeapFrom(stT, st1, st1.stVars, stT.stDecls, st1.stPath), el, emitObs);
             let modCellsRev: Cell (List String) = cell Nil;
             forEach(assocKeysUnique(st1.stCells), loc -> {
                 let unchanged = match (assocGet(st1.stCells, loc), assocGet(stT.stCells, loc), assocGet(stE.stCells, loc)) {
@@ -850,14 +734,7 @@ def evalIf(
                 };
                 if (!unchanged) modArrsRev <- Cons(loc, @modArrsRev)
             });
-            let stHavoc = havocLocs(ctx, MkSymState {
-                stDecls: stE.stDecls, stVars: st1.stVars,
-                stCells: st1.stCells, stLocSorts: st1.stLocSorts,
-                stArrLens: st1.stArrLens, stArrMems: st1.stArrMems,
-                stDataTags: stE.stDataTags, stDataCtorTags: stE.stDataCtorTags,
-                stDataFields: stE.stDataFields,
-                stPath: st1.stPath, stUserVars: stE.stUserVars,
-            }, listRev(@modCellsRev), listRev(@modArrsRev), "if");
+            let stHavoc = havocLocs(ctx, stWithHeapFrom(stE, st1, st1.stVars, stE.stDecls, st1.stPath), listRev(@modCellsRev), listRev(@modArrsRev), "if");
             (stHavoc, None)
         },
     }
@@ -1054,33 +931,9 @@ def evalOldIntrinsic(
     emitObs: Bool
 ): (SymState, Option String) = match (args, ctx.vcOldState) {
     (Cons(arg0, _), Some(oldSt)) -> {
-        let stInOld = MkSymState {
-            stDecls: st.stDecls,
-            stVars: st.stVars,
-            stCells: oldSt.stCells,
-            stLocSorts: oldSt.stLocSorts,
-            stArrLens: oldSt.stArrLens,
-            stArrMems: oldSt.stArrMems,
-            stDataTags: st.stDataTags,
-            stDataCtorTags: st.stDataCtorTags,
-            stDataFields: st.stDataFields,
-            stPath: st.stPath,
-            stUserVars: st.stUserVars,
-        };
+        let stInOld = stWithHeapFrom(st, oldSt, st.stVars, st.stDecls, st.stPath);
         let (stOldOut, valOpt) = evalTerm(ctxWithOldState(ctx, None), stInOld, arg0, emitObs);
-        let stRestored = MkSymState {
-            stDecls: stOldOut.stDecls,
-            stVars: st.stVars,
-            stCells: st.stCells,
-            stLocSorts: st.stLocSorts,
-            stArrLens: st.stArrLens,
-            stArrMems: st.stArrMems,
-            stDataTags: stOldOut.stDataTags,
-            stDataCtorTags: stOldOut.stDataCtorTags,
-            stDataFields: stOldOut.stDataFields,
-            stPath: stOldOut.stPath,
-            stUserVars: stOldOut.stUserVars,
-        };
+        let stRestored = stWithHeapFrom(stOldOut, st, st.stVars, stOldOut.stDecls, stOldOut.stPath);
         (stRestored, valOpt)
     },
     _ -> (st, None),
@@ -1118,41 +971,20 @@ def evalQuantIntrinsic(
                                 stPath: pathChk, stUserVars: uvarsChk,
                             };
                             let (stChkOut, _) = evalTerm(ctx, stChkIn, qBodyTerm, true);
-                            MkSymState {
-                                stDecls: stChkOut.stDecls, stVars: st.stVars,
-                                stCells: st.stCells, stLocSorts: st.stLocSorts,
-                                stArrLens: st.stArrLens, stArrMems: st.stArrMems,
-                                stDataTags: stChkOut.stDataTags, stDataCtorTags: stChkOut.stDataCtorTags,
-                                stDataFields: stChkOut.stDataFields,
-                                stPath: st.stPath, stUserVars: stChkOut.stUserVars,
-                            }
+                            stWithHeapFrom(stChkOut, st, st.stVars, stChkOut.stDecls, st.stPath)
                         } else st;
                     // 2. Build the SMT-LIB2 quantified formula with scoped bound variable `qBoundSym`
                     let qBoundSym = freshSym(ctx, "qv_" + qname);
-                    let qStIn = MkSymState {
-                        stDecls: stAfterChk.stDecls,
-                        stVars: assocSet(stAfterChk.stVars, qname, SymModeled(qBoundSym)),
-                        stCells: stAfterChk.stCells, stLocSorts: stAfterChk.stLocSorts,
-                        stArrLens: stAfterChk.stArrLens, stArrMems: stAfterChk.stArrMems,
-                        stDataTags: stAfterChk.stDataTags, stDataCtorTags: stAfterChk.stDataCtorTags,
-                        stDataFields: stAfterChk.stDataFields,
-                        stPath: Nil, stUserVars: stAfterChk.stUserVars,
-                    };
+                    let qStIn = stWithDeclsAndPath(stWithVar(stAfterChk, qname, SymModeled(qBoundSym)), stAfterChk.stDecls, Nil);
                     let (stQOut, bodyOpt) = evalTerm(ctxEnterQuantifier(ctx), qStIn, qBodyTerm, false);
                     let leakedBound = smtListContainsSym(stQOut.stPath, qBoundSym) || smtDeclListContainsSym(stQOut.stDecls, qBoundSym);
                     if (leakedBound) {
                         (stAfterChk, None)
                     } else {
-                        let stMerged = MkSymState {
-                            stDecls: stQOut.stDecls,
-                            stVars: stAfterChk.stVars,
-                            stCells: stAfterChk.stCells, stLocSorts: stAfterChk.stLocSorts,
-                            stArrLens: stAfterChk.stArrLens, stArrMems: stAfterChk.stArrMems,
-                            stDataTags: stQOut.stDataTags, stDataCtorTags: stQOut.stDataCtorTags,
-                            stDataFields: stQOut.stDataFields,
-                            stPath: listAppend(stQOut.stPath, stAfterChk.stPath),
-                            stUserVars: stQOut.stUserVars,
-                        };
+                        let stMerged = stWithHeapFrom(
+                            stQOut, stAfterChk, stAfterChk.stVars, stQOut.stDecls,
+                            listAppend(stQOut.stPath, stAfterChk.stPath)
+                        );
                         match bodyOpt {
                             Some(bodySmt) -> {
                                 let guardTermOpt = match quantRangeGuard(ctx, qBoundSym, qty) {
@@ -1172,6 +1004,44 @@ def evalQuantIntrinsic(
     },
     _ -> (st, None),
 }
+def allocSymCell(
+    ctx: VerifyCtx,
+    st: SymState,
+    label: String,
+    initSymLabel: String,
+    cellTy: Type,
+    initT: TaggedTerm,
+    emitObs: Bool
+): (SymState, String) = {
+    let (st1, iv) = evalTerm(ctx, st, initT, emitObs);
+    let loc = freshLoc(ctx, label);
+    let eSort = elemSortForContainer(ctx, cellTy);
+    let (decls2, initSym) = match eSort {
+        LocNonScalar -> match iv {
+            Some(s) -> (st1.stDecls, CellKnown(s)),
+            None -> (st1.stDecls, CellUnknownNonScalar),
+        },
+        LocScalar(srt) -> match iv {
+            Some(s) -> (st1.stDecls, CellKnown(s)),
+            None -> {
+                let fs = freshSym(ctx, initSymLabel);
+                (Cons(SmtDeclConst(fs, srt), st1.stDecls), CellKnown(fs))
+            },
+        },
+    };
+    let st2 = MkSymState {
+        stDecls: decls2,
+        stVars: st1.stVars,
+        stCells: assocSet(st1.stCells, loc, initSym),
+        stLocSorts: assocSet(st1.stLocSorts, loc, eSort),
+        stArrLens: st1.stArrLens, stArrMems: st1.stArrMems,
+        stDataTags: st1.stDataTags, stDataCtorTags: st1.stDataCtorTags,
+        stDataFields: st1.stDataFields,
+        stPath: st1.stPath, stUserVars: st1.stUserVars,
+    };
+    (st2, loc)
+}
+
 def evalCellIntrinsic(
     ctx: VerifyCtx,
     st: SymState,
@@ -1183,32 +1053,7 @@ def evalCellIntrinsic(
     if (nm == "cellNew" || nm == "$gs$cellNew") {
         match args {
             Cons(initT, _) -> {
-                let (st1, initV) = evalTerm(ctx, st, initT, emitObs);
-                let loc = freshLoc(ctx, "cell");
-                let eSort = elemSortForContainer(ctx, retTy);
-                let (decls2, initSym) = match eSort {
-                    LocNonScalar -> match initV {
-                        Some(iv) -> (st1.stDecls, CellKnown(iv)),
-                        None -> (st1.stDecls, CellUnknownNonScalar),
-                    },
-                    LocScalar(srt) -> match initV {
-                        Some(iv) -> (st1.stDecls, CellKnown(iv)),
-                        None -> {
-                            let fs = freshSym(ctx, "cell_init");
-                            (Cons(SmtDeclConst(fs, srt), st1.stDecls), CellKnown(fs))
-                        },
-                    },
-                };
-                let st2 = MkSymState {
-                    stDecls: decls2,
-                    stVars: st1.stVars,
-                    stCells: assocSet(st1.stCells, loc, initSym),
-                    stLocSorts: assocSet(st1.stLocSorts, loc, eSort),
-                    stArrLens: st1.stArrLens, stArrMems: st1.stArrMems,
-                    stDataTags: st1.stDataTags, stDataCtorTags: st1.stDataCtorTags,
-                    stDataFields: st1.stDataFields,
-                    stPath: st1.stPath, stUserVars: st1.stUserVars,
-                };
+                let (st2, loc) = allocSymCell(ctx, st, "cell", "cell_init", retTy, initT, emitObs);
                 (st2, Some(loc))
             },
             Nil -> (st, None),
@@ -1307,6 +1152,56 @@ def checkArrayLenNonNeg(
             ),
         }
     }
+def allocSymArray(
+    ctx: VerifyCtx,
+    st: SymState,
+    sp: Span,
+    label: String,
+    arrTy: Type,
+    lenT: TaggedTerm,
+    restA: List TaggedTerm,
+    emitObs: Bool
+): (SymState, String) = {
+    let (st1, lenV) = evalTerm(ctx, st, lenT, emitObs);
+    let (st2, initV) = match restA {
+        Cons(initT, _) -> evalTerm(ctx, st1, initT, emitObs),
+        Nil -> (st1, zeroValForElemTy(ctx, arrTy)),
+    };
+    let loc = freshLoc(ctx, label);
+    let eSort = elemSortForContainer(ctx, arrTy);
+    checkArrayLenNonNeg(ctx, st2, sp, lenV, emitObs);
+    let (decls2, lenSym) = match lenV {
+        Some(ls) -> (st2.stDecls, ls),
+        None -> {
+            let fl = freshSym(ctx, label + "_len");
+            (Cons(SmtDeclConst(fl, SmtBv(64)), st2.stDecls), fl)
+        },
+    };
+    let (decls3, memExpr) = match eSort {
+        LocNonScalar -> (decls2, ArrMemNonScalar),
+        LocScalar(srt) -> match initV {
+            Some(iv) -> (decls2, ArrMemKnown(renderSmtTerm(SmtAsConst(SmtBv(64), srt, SmtRaw(iv))))),
+            None -> {
+                let ms = freshSym(ctx, label + "_mem");
+                (Cons(SmtDeclConst(ms, smtSortArr32(srt)), decls2), ArrMemKnown(ms))
+            },
+        },
+    };
+    let st3 = MkSymState {
+        stDecls: decls3,
+        stVars: st2.stVars,
+        stCells: st2.stCells,
+        stLocSorts: assocSet(st2.stLocSorts, loc, eSort),
+        stArrLens: assocSet(st2.stArrLens, loc, lenSym),
+        stArrMems: assocSet(st2.stArrMems, loc, memExpr),
+        stDataTags: st2.stDataTags, stDataCtorTags: st2.stDataCtorTags,
+        stDataFields: st2.stDataFields,
+        stPath: Cons("(bvsge " + lenSym + " #x0000000000000000)", st2.stPath),
+        stUserVars: st2.stUserVars,
+    };
+    (st3, loc)
+}
+
 def evalArrayIntrinsic(
     ctx: VerifyCtx,
     st: SymState,
@@ -1319,43 +1214,7 @@ def evalArrayIntrinsic(
     if (nm == "arrayNew" || nm == "arrayNewZeroed") {
         match args {
             Cons(lenT, restA) -> {
-                let (st1, lenV) = evalTerm(ctx, st, lenT, emitObs);
-                let (st2, initV) = match restA {
-                    Cons(initT, _) -> evalTerm(ctx, st1, initT, emitObs),
-                    Nil -> (st1, zeroValForElemTy(ctx, retTy)),
-                };
-                let loc = freshLoc(ctx, "arr");
-                let eSort = elemSortForContainer(ctx, retTy);
-                checkArrayLenNonNeg(ctx, st2, sp, lenV, emitObs);
-                let (decls2, lenSym) = match lenV {
-                    Some(ls) -> (st2.stDecls, ls),
-                    None -> {
-                        let fl = freshSym(ctx, "arr_len");
-                        (Cons(SmtDeclConst(fl, SmtBv(64)), st2.stDecls), fl)
-                    },
-                };
-                let (decls3, memExpr) = match eSort {
-                    LocNonScalar -> (decls2, ArrMemNonScalar),
-                    LocScalar(srt) -> match initV {
-                        Some(iv) -> (decls2, ArrMemKnown(renderSmtTerm(SmtAsConst(SmtBv(64), srt, SmtRaw(iv))))),
-                        None -> {
-                            let ms = freshSym(ctx, "arr_mem");
-                            (Cons(SmtDeclConst(ms, smtSortArr32(srt)), decls2), ArrMemKnown(ms))
-                        },
-                    },
-                };
-                let st3 = MkSymState {
-                    stDecls: decls3,
-                    stVars: st2.stVars,
-                    stCells: st2.stCells,
-                    stLocSorts: assocSet(st2.stLocSorts, loc, eSort),
-                    stArrLens: assocSet(st2.stArrLens, loc, lenSym),
-                    stArrMems: assocSet(st2.stArrMems, loc, memExpr),
-                    stDataTags: st2.stDataTags, stDataCtorTags: st2.stDataCtorTags,
-                    stDataFields: st2.stDataFields,
-                    stPath: Cons("(bvsge " + lenSym + " #x0000000000000000)", st2.stPath),
-                    stUserVars: st2.stUserVars,
-                };
+                let (st3, loc) = allocSymArray(ctx, st, sp, "arr", retTy, lenT, restA, emitObs);
                 (st3, Some(loc))
             },
             Nil -> (st, None),

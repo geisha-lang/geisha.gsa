@@ -10,8 +10,8 @@ use std.control.{Foldable, forEach, foldl, any, all, findMap, contains}
 use std.option.{Option, Some, None}
 use std.result.{Result, Ok, Err}
 use std.list.{listRev, listAppend, listLen, listMap, listFilter}
-use std.map.{Map, mapNew, mapGet, mapInsert, mapContains, mapKeys}
-use std.vec.{vecLen, vecGetOr}
+use std.hash.Hash
+use std.map.{Map, mapNew, mapGet, mapInsert, mapContains, mapIsEmpty, mapKeys, mapEntries}
 use std.buf.{StringBuf, bufNew, bufPushStr, bufPushByte, bufToString}
 use std.str.{strStartsWith, strEndsWith, strContains, strTrim, strIndexOfByte, strSplitChar, strJoin, intToStr, i64ToStr}
 use sys.fs.readFile
@@ -72,11 +72,7 @@ pub data ReplSession {
     rsLastFile: Cell (Option String),
 }
 
-pub def newReplSession(
-    rootSpec: PkgSpec,
-    extSpecs: List PkgSpec,
-    libPaths: List String
-): ReplSession = {
+def resetReplGlobals(): Void = {
     gMonoReplDeclGen <- 0;
     gMonoReplTemplates <- mapNew();
     gMonoReplLifted <- mapNew();
@@ -86,6 +82,43 @@ pub def newReplSession(
     gMonoReplGlobalTypes <- mapNew();
     gMonoReplClosureOwnSpec <- mapNew();
     gMonoReplSpecDispatch <- mapNew();
+    gAbsArrElemTys <- mapNew();
+    gAbsCurrentInf <- None
+}
+
+def resetReplSession(sess: ReplSession): Void = {
+    sess.rsUses <- Nil;
+    sess.rsDecls <- Nil;
+    sess.rsVars <- Nil;
+    sess.rsWeakTvCount <- 0;
+    sess.rsWeakTvList <- Nil;
+    sess.rsWeakCs <- Nil;
+    sess.rsGlobals <- mapNew();
+    sess.rsGlobalTypes <- mapNew();
+    sess.rsAdtSigs <- mapNew();
+    sess.rsAdtReg <- mapNew();
+    sess.rsFileDefs <- mapNew();
+    sess.rsRanCtors <- mapNew();
+    sess.rsSavedFns <- mapNew();
+    sess.rsClosureTypes <- Nil;
+    sess.rsAbsEnv <- mapNew();
+    sess.rsAbsVarTypeCells <- mapNew();
+    sess.rsAbsRetiredTypeCells <- Nil;
+    sess.rsGlobalBindingCells <- mapNew();
+    sess.rsAllGlobalBindingCells <- Nil;
+    sess.rsGlobalGenSnapshots <- mapNew();
+    sess.rsLastEvalAbsVal <- AbsOther;
+    sess.rsHasMain <- false;
+    sess.rsLastFile <- None;
+    resetReplGlobals()
+}
+
+pub def newReplSession(
+    rootSpec: PkgSpec,
+    extSpecs: List PkgSpec,
+    libPaths: List String
+): ReplSession = {
+    resetReplGlobals();
     ReplSession {
         rsRootSpec: rootSpec,
         rsExtSpecs: extSpecs,
@@ -100,21 +133,21 @@ pub def newReplSession(
         rsGlobalTypes: cell mapNew(),
         rsAdtSigs: cell mapNew(),
         rsAdtReg: cell mapNew(),
-    rsFileDefs: cell mapNew(),
-    rsRanCtors: cell mapNew(),
-    rsSavedFns: cell mapNew(),
-    rsClosureTypes: cell Nil,
-    rsAbsEnv: cell mapNew(),
-    rsAbsVarTypeCells: cell mapNew(),
-    rsAbsRetiredTypeCells: cell Nil,
-    rsGlobalBindingCells: cell mapNew(),
-    rsAllGlobalBindingCells: cell Nil,
-    rsGlobalGenSnapshots: cell mapNew(),
-    rsLastEvalAbsVal: cell AbsOther,
-    rsStep: cell 0,
-    rsHasMain: cell false,
-    rsLastFile: cell None,
-}
+        rsFileDefs: cell mapNew(),
+        rsRanCtors: cell mapNew(),
+        rsSavedFns: cell mapNew(),
+        rsClosureTypes: cell Nil,
+        rsAbsEnv: cell mapNew(),
+        rsAbsVarTypeCells: cell mapNew(),
+        rsAbsRetiredTypeCells: cell Nil,
+        rsGlobalBindingCells: cell mapNew(),
+        rsAllGlobalBindingCells: cell Nil,
+        rsGlobalGenSnapshots: cell mapNew(),
+        rsLastEvalAbsVal: cell AbsOther,
+        rsStep: cell 0,
+        rsHasMain: cell false,
+        rsLastFile: cell None,
+    }
 }
 
 def isIdentCharByte(b: Int): Bool =
@@ -422,28 +455,25 @@ def removeVarByName(vars: List (String, List ConstraintSpec, Type, Val), name: S
 def upsertVar(vars: List (String, List ConstraintSpec, Type, Val), name: String, cs: List ConstraintSpec, ty: Type, v: Val): List (String, List ConstraintSpec, Type, Val) =
     listAppend(removeVarByName(vars, name), [(name, cs, ty, v)])
 
-def mapWithoutKey(m: Map String a, dropKey: String): Map String a = {
-    let out: Map String a = mapNew();
-    forEach(mapKeys(m), k ->
-        if (k != dropKey) {
-            forEach(mapGet(m, k), v -> mapInsert(out, k, v))
-        }
-    );
-    out
+def (Hash k) => copyMapInto(dst: Map k v, src: Map k v): Void =
+    forEach(mapEntries(src), e -> {
+        let (k, v) = e;
+        mapInsert(dst, k, v)
+    })
+
+def (Hash k) => cloneMap(src: Map k v): Map k v = {
+    let dst = mapNew();
+    copyMapInto(dst, src);
+    dst
 }
 
-def saveCoreFnsInto(dst: Map String FunDef, src: Map String FunDef): Void = {
-    let ks = mapKeys(src);
-    let n = vecLen(ks);
-    let i = cell 0;
-    while (@i < n) {
-        let k = vecGetOr(ks, @i, "");
-        match mapGet(src, k) {
-            Some(fd) -> mapInsert(dst, k, fd),
-            None -> (),
-        };
-        i <- @i + 1
-    }
+def mapWithoutKey(m: Map String a, dropKey: String): Map String a = {
+    let out: Map String a = mapNew();
+    forEach(mapEntries(m), e -> {
+        let (k, v) = e;
+        if (k != dropKey) mapInsert(out, k, v)
+    });
+    out
 }
 
 def typeContainsMutableDepth(adtReg: Map String AdtInfo, ty: Type, visited: List String, depth: Int): Bool =
@@ -1134,36 +1164,20 @@ def computeAdtSig(ai: AdtInfo): String = {
     bufToString(b)
 }
 
-def findAdtRedefConflict(oldSigs: Map String String, newReg: Map String AdtInfo): Option String = {
-    let ks = mapKeys(oldSigs);
-    let n = vecLen(ks);
-    let i = cell 0;
-    let hit: Cell (Option String) = cell None;
-    while (@i < n && match @hit { None -> true, Some(_) -> false }) {
-        let k = vecGetOr(ks, @i, "");
-        match (mapGet(oldSigs, k), mapGet(newReg, k)) {
-            (Some(oldSig), Some(newInfo)) ->
-                if (computeAdtSig(newInfo) != oldSig) hit <- Some(k),
-            _ -> (),
-        };
-        i <- @i + 1
-    };
-    @hit
-}
+def findAdtRedefConflict(oldSigs: Map String String, newReg: Map String AdtInfo): Option String =
+    findMap(mapEntries(oldSigs), e -> {
+        let (k, oldSig) = e;
+        match mapGet(newReg, k) {
+            Some(newInfo) if (computeAdtSig(newInfo) != oldSig) -> Some(k),
+            _ -> None,
+        }
+    })
 
-def updateAdtSigsFromReg(sigs: Map String String, reg: Map String AdtInfo): Void = {
-    let ks = mapKeys(reg);
-    let n = vecLen(ks);
-    let i = cell 0;
-    while (@i < n) {
-        let k = vecGetOr(ks, @i, "");
-        match mapGet(reg, k) {
-            Some(ai) -> mapInsert(sigs, k, computeAdtSig(ai)),
-            None -> (),
-        };
-        i <- @i + 1
-    }
-}
+def updateAdtSigsFromReg(sigs: Map String String, reg: Map String AdtInfo): Void =
+    forEach(mapEntries(reg), e -> {
+        let (k, ai) = e;
+        mapInsert(sigs, k, computeAdtSig(ai))
+    })
 
 def isLiveVarName(vars: List (String, List ConstraintSpec, Type, Val), name: String): Bool =
     any(vars, entry -> { let (nm, _, _, _) = entry; nm == name })
@@ -1271,13 +1285,10 @@ def refineWeakTvsFromInfer(sess: ReplSession, inf: infer.InferOutput): Map Strin
         let kept = listRev(@keptIdsRev);
         // Rebuild rsWeakTvList from kept + any newly allocated w_<id> in `sub`
         let newWNames: Cell (List String) = cell Nil;
-        let sks = mapKeys(sub);
-        let sn = vecLen(sks);
-        let si = cell 0;
-        while (@si < sn) {
-            forEach(mapGet(sub, vecGetOr(sks, @si, "")), t -> collectWeakVarNamesInType(t, newWNames));
-            si <- @si + 1
-        };
+        forEach(mapEntries(sub), e -> {
+            let (_, t) = e;
+            collectWeakVarNamesInType(t, newWNames)
+        });
         let nextIds = cell kept;
         forEach(@newWNames, wn -> match std.str.parseInt(strSlice(wn, 2, strLen(wn))) {
             Ok(nid) if (!contains(@nextIds, nid)) -> nextIds <- listAppend(@nextIds, [nid]),
@@ -1363,13 +1374,10 @@ def collectLiveReplClosureNames(
         let (_, _, _, v) = entry;
         collectValClosureNames(adtReg, v, seen, outRev)
     });
-    let gks = mapKeys(globals);
-    let gn = vecLen(gks);
-    let gi = cell 0;
-    while (@gi < gn) {
-        forEach(mapGet(globals, vecGetOr(gks, @gi, "")), gv -> collectValClosureNames(adtReg, gv, seen, outRev));
-        gi <- @gi + 1
-    };
+    forEach(mapEntries(globals), e -> {
+        let (_, gv) = e;
+        collectValClosureNames(adtReg, gv, seen, outRev)
+    });
     listRev(@outRev)
 }
 
@@ -1586,40 +1594,32 @@ def applySpanReplacements(src: String, editsDesc: List (Int, Int, String)): Stri
 
 def collectFormAliasEdits(
     f: Form,
-    ks: std.vec.Vec String,
     impMap: Map String String,
     shadowedOpt: Option (Map String Bool),
     edits: Cell (List (Int, Int, String))
-): Void = {
-    let i = cell 0;
-    let n = vecLen(ks);
-    while (@i < n) {
-        let nm = vecGetOr(ks, @i, "");
+): Void =
+    forEach(mapEntries(impMap), e -> {
+        let (nm, qual) = e;
         let isShadowed = match shadowedOpt { Some(sm) -> mapContains(sm, nm), None -> false };
         if (strLen(nm) > 0 && !isShadowed) {
-            forEach(mapGet(impMap, nm), qual -> {
-                let spOut: Cell (List (Int, Int)) = cell Nil;
-                collectFreeVarSpans(f, nm, spOut);
-                forEach(@spOut, (sp: (Int, Int)) -> {
-                    let (st, en) = sp;
-                    edits <- insertSpanEditDesc((st, en, qual), @edits)
-                })
+            let spOut: Cell (List (Int, Int)) = cell Nil;
+            collectFreeVarSpans(f, nm, spOut);
+            forEach(@spOut, (sp: (Int, Int)) -> {
+                let (st, en) = sp;
+                edits <- insertSpanEditDesc((st, en, qual), @edits)
             })
-        };
-        i <- @i + 1
-    }
-}
+        }
+    })
 
 def pinImportedAliasesInDef(sess: ReplSession, defSrc: String, defNm: String): String = {
     let impMap = collectActiveImportQualMap(sess, defNm);
-    let ks = mapKeys(impMap);
-    if (vecLen(ks) == 0) defSrc
+    if (mapIsEmpty(impMap)) defSrc
     else match parseFileModule(defSrc + "\n", Nil) {
         Ok(pm) -> match pm.items {
             Cons(ModDef(_, d), Nil) -> match d.item {
                 ItForm(f) -> {
                     let edits: Cell (List (Int, Int, String)) = cell Nil;
-                    collectFormAliasEdits(f, ks, impMap, None, edits);
+                    collectFormAliasEdits(f, impMap, None, edits);
                     match @edits { Nil -> defSrc, es -> applySpanReplacements(defSrc, es) }
                 },
                 _ -> defSrc,
@@ -1632,8 +1632,7 @@ def pinImportedAliasesInDef(sess: ReplSession, defSrc: String, defNm: String): S
 
 def pinImportedAliasesInLoadedSource(sess: ReplSession, content: String, fileDefs: List String): String = {
     let impMap = collectActiveImportQualMap(sess, "");
-    let ks = mapKeys(impMap);
-    if (vecLen(ks) == 0) content
+    if (mapIsEmpty(impMap)) content
     else match parseFileModule(content, Nil) {
         Err(_) -> content,
         Ok(pm) -> {
@@ -1653,7 +1652,7 @@ def pinImportedAliasesInLoadedSource(sess: ReplSession, content: String, fileDef
             let edits: Cell (List (Int, Int, String)) = cell Nil;
             forEach(pm.items, item -> match item {
                 ModDef(_, d) -> match d.item {
-                    ItForm(f) -> collectFormAliasEdits(f, ks, impMap, Some(fileShadowed), edits),
+                    ItForm(f) -> collectFormAliasEdits(f, impMap, Some(fileShadowed), edits),
                     _ -> (),
                 },
                 _ -> (),
@@ -1667,22 +1666,6 @@ def hasAnyNonVarType(ts: List Type): Bool = match ts {
     Nil -> false,
     Cons(TyVar(_), r) -> hasAnyNonVarType(r),
     Cons(_, _) -> true,
-}
-
-def cloneTypeMap(src: Map String Type): Map String Type = {
-    let dst: Map String Type = mapNew();
-    let ks = mapKeys(src);
-    let n = vecLen(ks);
-    let i = cell 0;
-    while (@i < n) {
-        let k = vecGetOr(ks, @i, "");
-        match mapGet(src, k) {
-            Some(v) -> mapInsert(dst, k, v),
-            None -> (),
-        };
-        i <- @i + 1
-    };
-    dst
 }
 
 def prefixConstraintsVars(cs: List ConstraintSpec, pref: String): List ConstraintSpec = match cs {
@@ -1726,7 +1709,7 @@ def solveWeakConstraintsCollect(
     maxSols: Int
 ): Void =
     match cs {
-        Nil -> solsOut <- Cons(cloneTypeMap(sub), @solsOut),
+        Nil -> solsOut <- Cons(cloneMap(sub), @solsOut),
         Cons((c, pDepth), rest) ->
             if (listLen(@solsOut) >= maxSols) ()
             else if (pDepth > 12 || @steps > 4000) truncated <- true
@@ -1738,7 +1721,7 @@ def solveWeakConstraintsCollect(
                         if (inst.conceptName == c.conceptName && listLen(inst.targetTypes) == listLen(c.typeArgs)) {
                             let stepId = @steps + 1;
                             steps <- stepId;
-                            let branchSub = cloneTypeMap(sub);
+                            let branchSub = cloneMap(sub);
                             let pPref = "p" + intToStr(stepId) + ":";
                             let pTys = prefixTyVarsList(inst.targetTypes, pPref);
                             if (replTypeArgListCompatibleSub(pTys, c.typeArgs, branchSub)) {
@@ -1884,17 +1867,10 @@ def gAbsCurrentInf: Cell (Option infer.InferOutput) = cell None
 def gAbsTySub: Cell (Map String Type) = cell mapNew()
 
 def substSessionAbsTypeCells(sess: ReplSession, sub: Map String Type): Void = {
-    let vtMap = @sess.rsAbsVarTypeCells;
-    let vtKeys = mapKeys(vtMap);
-    let vtN = vecLen(vtKeys);
-    let vtI = cell 0;
-    while (@vtI < vtN) {
-        match mapGet(vtMap, vecGetOr(vtKeys, @vtI, "")) {
-            Some(Some(tc)) -> tc <- substWeakType(@tc, sub),
-            _ -> (),
-        };
-        vtI <- @vtI + 1
-    };
+    forEach(mapEntries(@sess.rsAbsVarTypeCells), e -> {
+        let (_, tcOpt) = e;
+        forEach(tcOpt, tc -> tc <- substWeakType(@tc, sub))
+    });
     forEach(@sess.rsAbsRetiredTypeCells, tc -> tc <- substWeakType(@tc, sub));
     forEach(@sess.rsAllGlobalBindingCells, tc -> tc <- substWeakType(@tc, sub))
 }
@@ -1908,22 +1884,6 @@ def retireAbsVarTypeCell(sess: ReplSession, nm: String): Void = {
         },
         _ -> (),
     }
-}
-
-def cloneAbsArrSlots(m: Map String AbsAmbigVal): Map String AbsAmbigVal = {
-    let out: Map String AbsAmbigVal = mapNew();
-    let ks = mapKeys(m);
-    let n = vecLen(ks);
-    let i = cell 0;
-    while (@i < n) {
-        let k = vecGetOr(ks, @i, "");
-        match mapGet(m, k) {
-            Some(v) -> mapInsert(out, k, v),
-            None -> (),
-        };
-        i <- @i + 1
-    };
-    out
 }
 
 def absSetCellWithUndo(id: Int, c: Cell AbsAmbigVal, newVal: AbsAmbigVal, undoRev: Cell (List AbsStoreUndo)): Void = {
@@ -1966,28 +1926,18 @@ def absJoinArrStates(
     let (defA, slotsA) = a;
     let (defB, slotsB) = b;
     let outSlots: Map String AbsAmbigVal = mapNew();
-    let ksA = mapKeys(slotsA);
-    let nA = vecLen(ksA);
-    let iA = cell 0;
-    while (@iA < nA) {
-        let sk = vecGetOr(ksA, @iA, "");
-        let vA = match mapGet(slotsA, sk) { Some(v) -> v, None -> defA };
+    forEach(mapEntries(slotsA), e -> {
+        let (sk, vA) = e;
         let vB = match mapGet(slotsB, sk) { Some(v) -> v, None -> defB };
-        mapInsert(outSlots, sk, absJoinTwo(vA, vB));
-        iA <- @iA + 1
-    };
-    let ksB = mapKeys(slotsB);
-    let nB = vecLen(ksB);
-    let iB = cell 0;
-    while (@iB < nB) {
-        let sk = vecGetOr(ksB, @iB, "");
+        mapInsert(outSlots, sk, absJoinTwo(vA, vB))
+    });
+    forEach(mapEntries(slotsB), e -> {
+        let (sk, vB) = e;
         if (!mapContains(outSlots, sk)) {
             let vA = match mapGet(slotsA, sk) { Some(v) -> v, None -> defA };
-            let vB = match mapGet(slotsB, sk) { Some(v) -> v, None -> defB };
             mapInsert(outSlots, sk, absJoinTwo(vA, vB))
-        };
-        iB <- @iB + 1
-    };
+        }
+    });
     (absJoinTwo(defA, defB), outSlots)
 }
 
@@ -1997,25 +1947,20 @@ def absApplyFinalUpdates(updates: List AbsStoreUndo): Void =
         UndoAbsArr(_, c, newV) -> c <- newV,
     })
 
-def absApplyBranchMap(m: Map String AbsStoreUndo, weak: Bool, undoRev: Cell (List AbsStoreUndo)): Void = {
-    let ks = mapKeys(m);
-    let n = vecLen(ks);
-    let i = cell 0;
-    while (@i < n) {
-        match mapGet(m, vecGetOr(ks, @i, "")) {
-            Some(UndoAbsCell(id, c, newV)) -> {
+def absApplyBranchMap(m: Map String AbsStoreUndo, weak: Bool, undoRev: Cell (List AbsStoreUndo)): Void =
+    forEach(mapEntries(m), e -> {
+        let (_, u) = e;
+        match u {
+            UndoAbsCell(id, c, newV) -> {
                 let nextV = if (weak) absJoinTwo(@c, newV) else newV;
                 absSetCellWithUndo(id, c, nextV, undoRev)
             },
-            Some(UndoAbsArr(id, c, newV)) -> {
+            UndoAbsArr(id, c, newV) -> {
                 let nextV = if (weak) absJoinArrStates(@c, newV) else newV;
                 absSetArrWithUndo(id, c, nextV, undoRev)
             },
-            None -> (),
-        };
-        i <- @i + 1
-    }
-}
+        }
+    })
 
 def absMergeIfStoreMaps(
     tMap: Map String AbsStoreUndo,
@@ -2023,46 +1968,37 @@ def absMergeIfStoreMaps(
     inBranch: Bool,
     undoRev: Cell (List AbsStoreUndo)
 ): Void = {
-    let tKeys = mapKeys(tMap);
-    let tN = vecLen(tKeys);
-    let ti = cell 0;
-    while (@ti < tN) {
-        let k = vecGetOr(tKeys, @ti, "");
-        match (mapGet(tMap, k), mapGet(eMap, k)) {
-            (Some(UndoAbsCell(id, c, vT)), Some(UndoAbsCell(_, _, vE))) -> {
+    forEach(mapEntries(tMap), e -> {
+        let (k, uT) = e;
+        match (uT, mapGet(eMap, k)) {
+            (UndoAbsCell(id, c, vT), Some(UndoAbsCell(_, _, vE))) -> {
                 let merged = absJoinTwo(vT, vE);
                 let nextV = if (inBranch) absJoinTwo(@c, merged) else merged;
                 absSetCellWithUndo(id, c, nextV, undoRev)
             },
-            (Some(UndoAbsArr(id, c, stT)), Some(UndoAbsArr(_, _, stE))) -> {
+            (UndoAbsArr(id, c, stT), Some(UndoAbsArr(_, _, stE))) -> {
                 let merged = absJoinArrStates(stT, stE);
                 let nextV = if (inBranch) absJoinArrStates(@c, merged) else merged;
                 absSetArrWithUndo(id, c, nextV, undoRev)
             },
-            (Some(UndoAbsCell(id, c, vT)), None) ->
+            (UndoAbsCell(id, c, vT), None) ->
                 absSetCellWithUndo(id, c, absJoinTwo(@c, vT), undoRev),
-            (Some(UndoAbsArr(id, c, stT)), None) ->
+            (UndoAbsArr(id, c, stT), None) ->
                 absSetArrWithUndo(id, c, absJoinArrStates(@c, stT), undoRev),
             _ -> (),
-        };
-        ti <- @ti + 1
-    };
-    let eKeys = mapKeys(eMap);
-    let eN = vecLen(eKeys);
-    let ei = cell 0;
-    while (@ei < eN) {
-        let k = vecGetOr(eKeys, @ei, "");
+        }
+    });
+    forEach(mapEntries(eMap), e -> {
+        let (k, uE) = e;
         if (!mapContains(tMap, k)) {
-            match mapGet(eMap, k) {
-                Some(UndoAbsCell(id, c, vE)) ->
+            match uE {
+                UndoAbsCell(id, c, vE) ->
                     absSetCellWithUndo(id, c, absJoinTwo(@c, vE), undoRev),
-                Some(UndoAbsArr(id, c, stE)) ->
+                UndoAbsArr(id, c, stE) ->
                     absSetArrWithUndo(id, c, absJoinArrStates(@c, stE), undoRev),
-                None -> (),
             }
-        };
-        ei <- @ei + 1
-    }
+        }
+    })
 }
 
 def absMergeMatchStoreMaps(
@@ -2071,17 +2007,8 @@ def absMergeMatchStoreMaps(
     undoRev: Cell (List AbsStoreUndo)
 ): Void = {
     let allKeys: Map String Bool = mapNew();
-    forEach(armMaps, m -> {
-        let ks = mapKeys(m);
-        let n = vecLen(ks);
-        let i = cell 0;
-        while (@i < n) { mapInsert(allKeys, vecGetOr(ks, @i, ""), true); i <- @i + 1 }
-    });
-    let uks = mapKeys(allKeys);
-    let un = vecLen(uks);
-    let ui = cell 0;
-    while (@ui < un) {
-        let k = vecGetOr(uks, @ui, "");
+    forEach(armMaps, m -> forEach(mapKeys(m), k -> mapInsert(allKeys, k, true)));
+    forEach(mapKeys(allKeys), k -> {
         let inAll = cell true;
         let cellAcc: Cell (Option (Int, Cell AbsAmbigVal, AbsAmbigVal)) = cell None;
         let arrAcc: Cell (Option (Int, Cell (AbsAmbigVal, Map String AbsAmbigVal), (AbsAmbigVal, Map String AbsAmbigVal))) = cell None;
@@ -2103,9 +2030,8 @@ def absMergeMatchStoreMaps(
         forEach(@arrAcc, (entry: (Int, Cell (AbsAmbigVal, Map String AbsAmbigVal), (AbsAmbigVal, Map String AbsAmbigVal))) -> {
             let (id, c, mergedSt) = entry;
             absSetArrWithUndo(id, c, if (@inAll && !inBranch) mergedSt else absJoinArrStates(@c, mergedSt), undoRev)
-        });
-        ui <- @ui + 1
-    }
+        })
+    })
 }
 
 def absApplyErrLog(entries: List (Bool, AbsStoreUndo)): Void =
@@ -2137,7 +2063,7 @@ def absRecordArrErrWrite(
 ): Void = match v {
     AbsArr(id, c) -> {
         let (defV, slots) = @c;
-        errLogRev <- Cons((false, UndoAbsArr(id, c, (defV, cloneAbsArrSlots(slots)))), @errLogRev)
+        errLogRev <- Cons((false, UndoAbsArr(id, c, (defV, cloneMap(slots)))), @errLogRev)
     },
     AbsJoin(alts) -> forEach(alts, a -> absRecordArrErrWrite(a, errLogRev)),
     _ -> (),
@@ -2167,7 +2093,7 @@ def absJoinMap(alts: List AbsAmbigVal, f: AbsAmbigVal -> AbsAmbigVal): AbsAmbigV
 def absFreezeArr(v: AbsAmbigVal): AbsAmbigVal = match v {
     AbsArr(_, c) -> {
         let (defV, slots) = @c;
-        AbsArr(nextAbsStoreId(), cell (defV, cloneAbsArrSlots(slots)))
+        AbsArr(nextAbsStoreId(), cell (defV, cloneMap(slots)))
     },
     AbsJoin(alts) -> absJoinMap(alts, absFreezeArr),
     _ -> v,
@@ -2211,17 +2137,7 @@ def absArrReadAt(v: AbsAmbigVal, idxOpt: Option String): AbsAmbigVal = match v {
         let (defV, slots) = @c;
         match idxOpt {
             Some(k) -> match mapGet(slots, k) { Some(sv) -> sv, None -> defV },
-            None -> {
-                let out: Cell AbsAmbigVal = cell defV;
-                let ks = mapKeys(slots);
-                let n = vecLen(ks);
-                let i = cell 0;
-                while (@i < n) {
-                    forEach(mapGet(slots, vecGetOr(ks, @i, "")), sv -> out <- absJoinTwo(@out, sv));
-                    i <- @i + 1
-                };
-                @out
-            },
+            None -> foldl(mapEntries(slots), defV, (acc, e) -> { let (_, sv) = e; absJoinTwo(acc, sv) }),
         }
     },
     AbsJoin(alts) -> absJoinMap(alts, a -> absArrReadAt(a, idxOpt)),
@@ -2231,7 +2147,7 @@ def absArrReadAt(v: AbsAmbigVal, idxOpt: Option String): AbsAmbigVal = match v {
 def absArrWriteAt(v: AbsAmbigVal, idxOpt: Option String, newVal: AbsAmbigVal, inBranch: Bool, undoRev: Cell (List AbsStoreUndo)): Void = match v {
     AbsArr(id, c) -> {
         let (defV, slots) = @c;
-        let slots2 = cloneAbsArrSlots(slots);
+        let slots2 = cloneMap(slots);
         match idxOpt {
             Some(k) -> {
                 let nextSlot =
@@ -2243,14 +2159,10 @@ def absArrWriteAt(v: AbsAmbigVal, idxOpt: Option String, newVal: AbsAmbigVal, in
                 absSetArrWithUndo(id, c, (defV, slots2), undoRev)
             },
             None -> {
-                let ks = mapKeys(slots2);
-                let n = vecLen(ks);
-                let i = cell 0;
-                while (@i < n) {
-                    let k = vecGetOr(ks, @i, "");
-                    forEach(mapGet(slots2, k), sv -> mapInsert(slots2, k, absJoinTwo(sv, newVal)));
-                    i <- @i + 1
-                };
+                forEach(mapEntries(slots2), e -> {
+                    let (k, sv) = e;
+                    mapInsert(slots2, k, absJoinTwo(sv, newVal))
+                });
                 absSetArrWithUndo(id, c, (absJoinTwo(defV, newVal), slots2), undoRev)
             },
         }
@@ -2289,17 +2201,10 @@ def absValHasAmbigFlag(v: AbsAmbigVal, weakVars: Map String Bool, depth: Int): B
     else match v {
         AbsAmbig(tc) -> typeMentionsAnyKey(@tc, weakVars),
         AbsLam(_, _, bd, capEnv, _, _, _, _, _) -> absFormHasAmbigRef(bd, capEnv, weakVars, depth + 1),
-        AbsRecord(fm) -> {
-            let ks = mapKeys(fm);
-            let n = vecLen(ks);
-            let hit = cell false;
-            let i = cell 0;
-            while (!@hit && @i < n) {
-                forEach(mapGet(fm, vecGetOr(ks, @i, "")), cv -> if (absValHasAmbigFlag(cv, weakVars, depth + 1)) { hit <- true });
-                i <- @i + 1
-            };
-            @hit
-        },
+        AbsRecord(fm) -> any(mapEntries(fm), e -> {
+            let (_, cv) = e;
+            absValHasAmbigFlag(cv, weakVars, depth + 1)
+        }),
         AbsTuple(vs) -> any(vs, e -> absValHasAmbigFlag(e, weakVars, depth + 1)),
         AbsCtor(_, vs) -> any(vs, e -> absValHasAmbigFlag(e, weakVars, depth + 1)),
         AbsCons(h, t) -> absValHasAmbigFlag(h, weakVars, depth + 1) || absValHasAmbigFlag(t, weakVars, depth + 1),
@@ -2333,45 +2238,28 @@ def absValAmbigSig(b: StringBuf, v: AbsAmbigVal, weakVars: Map String Bool, dept
                     bufPushStr(b, intToStr(bd.pos.end))
                 },
             };
-            let tks = mapKeys(capTySub);
-            let tn = vecLen(tks);
-            if (tn > 0) {
+            if (!mapIsEmpty(capTySub)) {
                 bufPushByte(b, 91);
-                let ti = cell 0;
-                while (@ti < tn) {
-                    let tk = vecGetOr(tks, @ti, "");
-                    match mapGet(capTySub, tk) {
-                        Some(tv) -> {
-                            bufPushStr(b, tk);
-                            bufPushByte(b, 58);
-                            bufPushStr(b, prettyType(tv));
-                            bufPushByte(b, 44)
-                        },
-                        None -> (),
-                    };
-                    ti <- @ti + 1
-                };
+                forEach(mapEntries(capTySub), e -> {
+                    let (tk, tv) = e;
+                    bufPushStr(b, tk);
+                    bufPushByte(b, 58);
+                    bufPushStr(b, prettyType(tv));
+                    bufPushByte(b, 44)
+                });
                 bufPushByte(b, 93)
             };
             bufPushByte(b, 123);
             let refs: Map String Bool = mapNew();
             collectFormVarRefs(bd, refs, 0, trunc);
-            let rks = mapKeys(refs);
-            let rn = vecLen(rks);
-            let ri = cell 0;
-            while (@ri < rn) {
-                let rk = vecGetOr(rks, @ri, "");
-                match mapGet(capEnv, rk) {
-                    Some(cv) -> {
-                        bufPushStr(b, rk);
-                        bufPushByte(b, 61);
-                        absValAmbigSig(b, cv, weakVars, depth + 1, trunc);
-                        bufPushByte(b, 59)
-                    },
-                    None -> (),
-                };
-                ri <- @ri + 1
-            };
+            forEach(mapKeys(refs), rk ->
+                forEach(mapGet(capEnv, rk), cv -> {
+                    bufPushStr(b, rk);
+                    bufPushByte(b, 61);
+                    absValAmbigSig(b, cv, weakVars, depth + 1, trunc);
+                    bufPushByte(b, 59)
+                })
+            );
             bufPushByte(b, 125)
         },
         AbsTuple(vs) -> {
@@ -2394,20 +2282,13 @@ def absValAmbigSig(b: StringBuf, v: AbsAmbigVal, weakVars: Map String Bool, dept
         },
         AbsRecord(fm) -> {
             bufPushByte(b, 123);
-            let ks = mapKeys(fm);
-            let n = vecLen(ks);
-            let i = cell 0;
-            while (@i < n) {
-                let k = vecGetOr(ks, @i, "");
+            forEach(mapEntries(fm), e -> {
+                let (k, cv) = e;
                 bufPushStr(b, k);
                 bufPushByte(b, 61);
-                match mapGet(fm, k) {
-                    Some(cv) -> absValAmbigSig(b, cv, weakVars, depth + 1, trunc),
-                    None -> bufPushByte(b, 48),
-                };
-                bufPushByte(b, 59);
-                i <- @i + 1
-            };
+                absValAmbigSig(b, cv, weakVars, depth + 1, trunc);
+                bufPushByte(b, 59)
+            });
             bufPushByte(b, 125)
         },
         AbsCell(id, c) -> {
@@ -2423,20 +2304,13 @@ def absValAmbigSig(b: StringBuf, v: AbsAmbigVal, weakVars: Map String Bool, dept
             bufPushStr(b, intToStr(id));
             bufPushByte(b, 40);
             absValAmbigSig(b, defV, weakVars, depth + 1, trunc);
-            let ks = mapKeys(slots);
-            let n = vecLen(ks);
-            let i = cell 0;
-            while (@i < n) {
-                let k = vecGetOr(ks, @i, "");
+            forEach(mapEntries(slots), e -> {
+                let (k, sv) = e;
                 bufPushByte(b, 59);
                 bufPushStr(b, k);
                 bufPushByte(b, 61);
-                match mapGet(slots, k) {
-                    Some(sv) -> absValAmbigSig(b, sv, weakVars, depth + 1, trunc),
-                    None -> bufPushByte(b, 48),
-                };
-                i <- @i + 1
-            };
+                absValAmbigSig(b, sv, weakVars, depth + 1, trunc)
+            });
             bufPushByte(b, 41)
         },
         AbsJoin(alts) -> {
@@ -2467,32 +2341,14 @@ def absLamVisitKey(fnm: String, argVals: List AbsAmbigVal, weakVars: Map String 
     if (@trunc) None else Some(bufToString(b))
 }
 
-def cloneAbsEnv(env: Map String AbsAmbigVal): Map String AbsAmbigVal = {
-    let out: Map String AbsAmbigVal = mapNew();
-    let ks = mapKeys(env);
-    let n = vecLen(ks);
-    let i = cell 0;
-    while (@i < n) {
-        let k = vecGetOr(ks, @i, "");
-        forEach(mapGet(env, k), v -> mapInsert(out, k, v));
-        i <- @i + 1
-    };
-    out
-}
-
 def paramVarNames(ps: List VarDecl): List String = listMap(ps, (vd: VarDecl) -> vd.vname)
 
 def collectAdtCtorNamesForAbs(adtReg: Map String AdtInfo): Map String Bool = {
     let out: Map String Bool = mapNew();
-    let ks = mapKeys(adtReg);
-    let n = vecLen(ks);
-    let i = cell 0;
-    while (@i < n) {
-        forEach(mapGet(adtReg, vecGetOr(ks, @i, "")), (ai: AdtInfo) ->
-            forEach(ai.variants, (v: VariantInfo) -> mapInsert(out, v.vname, true))
-        );
-        i <- @i + 1
-    };
+    forEach(mapEntries(adtReg), e -> {
+        let (_, ai) = e;
+        forEach(ai.variants, (v: VariantInfo) -> mapInsert(out, v.vname, true))
+    });
     out
 }
 
@@ -2532,30 +2388,7 @@ def bindAbsPatternInto(pat: Pattern, val: AbsAmbigVal, out: Map String AbsAmbigV
 def bindAbsPattern(pat: Pattern, val: AbsAmbigVal, env: Map String AbsAmbigVal): Void = {
     let patMap: Map String AbsAmbigVal = mapNew();
     bindAbsPatternInto(pat, val, patMap);
-    let ks = mapKeys(patMap);
-    let n = vecLen(ks);
-    let i = cell 0;
-    while (@i < n) {
-        let k = vecGetOr(ks, @i, "");
-        match mapGet(patMap, k) {
-            Some(v) -> mapInsert(env, k, v),
-            None -> (),
-        };
-        i <- @i + 1
-    }
-}
-
-def cloneBoolMap(m: Map String Bool): Map String Bool = {
-    let out: Map String Bool = mapNew();
-    let ks = mapKeys(m);
-    let n = vecLen(ks);
-    let i = cell 0;
-    while (@i < n) {
-        let k = vecGetOr(ks, @i, "");
-        mapInsert(out, k, true);
-        i <- @i + 1
-    };
-    out
+    copyMapInto(env, patMap)
 }
 
 def allIrrefutablePats(adtReg: Map String AdtInfo, ts: List Type, ps: List Pattern): Bool = match ps {
@@ -2978,13 +2811,13 @@ def absApplyVal(
             if (alreadyVisiting) (false, AbsOther, false)
             else {
                 let nextVisiting = match vKeyOpt {
-                    Some(vk) -> { let v2 = cloneBoolMap(ctx.acVisiting); mapInsert(v2, vk, true); v2 },
+                    Some(vk) -> { let v2 = cloneMap(ctx.acVisiting); mapInsert(v2, vk, true); v2 },
                     None -> ctx.acVisiting,
                 };
-                let callEnv = cloneAbsEnv(capEnv);
+                let callEnv = cloneMap(capEnv);
                 insertCallParams(pnames, argVals, callEnv);
                 let savedTySub = @gAbsTySub;
-                let nextSub = cloneTypeMap(capTySub);
+                let nextSub = cloneMap(capTySub);
                 match lamTy {
                     TyVoid -> match (fnNmOpt, @gAbsCurrentInf) {
                         (Some(fnm), Some(inf)) -> forEach(findDefSchemeInDefs(inf.defs, fnm), defScm -> unifyTypesInto(schemeBody(defScm), calleeTy, nextSub)),
@@ -3090,7 +2923,7 @@ def absEvalAmbig(
                     else (false, AbsOther, false),
             },
         },
-        ExAbs(ps, _, bd) -> (false, AbsLam(None, paramVarNames(ps), bd, cloneAbsEnv(env), ctx.acTopEnv, ctx.acTopFns, ctx.acTopFnsGen, schemeBody(f.ty), cloneTypeMap(@gAbsTySub)), false),
+        ExAbs(ps, _, bd) -> (false, AbsLam(None, paramVarNames(ps), bd, cloneMap(env), ctx.acTopEnv, ctx.acTopFns, ctx.acTopFnsGen, schemeBody(f.ty), cloneMap(@gAbsTySub)), false),
         ExApply(callee, args) -> {
             let (tC, vC, dC) = absEvalAmbig(callee, env, ctx, inBranch, canPreFail, undoRev, errLogRev, callDepth);
             if (tC) (true, AbsOther, false)
@@ -3143,17 +2976,17 @@ def absEvalAmbig(
             let (tR, vR, dR) = absEvalAmbig(rhs, env, ctx, inBranch, canPreFail, undoRev, errLogRev, callDepth);
             if (tR) (true, AbsOther, false)
             else if (dR) {
-                let env2 = cloneAbsEnv(env);
+                let env2 = cloneMap(env);
                 mapInsert(env2, vd.vname, AbsOther);
                 (absEvalDead(bd, env2, ctx, callDepth), AbsOther, true)
             } else {
-                let env2 = cloneAbsEnv(env);
+                let env2 = cloneMap(env);
                 mapInsert(env2, vd.vname, vR);
                 absEvalAmbig(bd, env2, ctx, inBranch, canPreFail, undoRev, errLogRev, callDepth)
             }
         },
         ExBlock(es) -> {
-            let curEnv = cloneAbsEnv(env);
+            let curEnv = cloneMap(env);
             let div = cell false;
             let deadUndo: Cell (List AbsStoreUndo) = cell Nil;
             let deadErr: Cell (List (Bool, AbsStoreUndo)) = cell Nil;
@@ -3294,7 +3127,7 @@ def absEvalAmbig(
             if (tS) (true, AbsOther, false)
             else if (dS) {
                 let trig = any(arms, (arm: MatchArm) -> {
-                    let armEnv = cloneAbsEnv(env);
+                    let armEnv = cloneMap(env);
                     bindAbsPattern(arm.pat, AbsOther, armEnv);
                     let gTrig = match arm.guard { Some(g) -> absEvalDead(g, armEnv, ctx, callDepth), None -> false };
                     gTrig || absEvalDead(arm.body, armEnv, ctx, callDepth)
@@ -3313,7 +3146,7 @@ def absEvalAmbig(
                     let firstMustMatch = @isFirstArm && isIrrefutablePat(ctx.acAdtReg, scrTy, arm.pat);
                     isFirstArm <- false;
                     anyArm <- true;
-                    let armEnv = cloneAbsEnv(env);
+                    let armEnv = cloneMap(env);
                     bindAbsPattern(arm.pat, vS, armEnv);
                     let gInBranch = if (firstMustMatch) inBranch else true;
                     let gCanPre = if (firstMustMatch) canPreFail else false;
@@ -3472,18 +3305,18 @@ def collectFormConceptConstraintsInto(
             }),
         },
     ExAbs(ps, _, bd) -> {
-        let sh2 = cloneBoolMap(shadowed);
+        let sh2 = cloneMap(shadowed);
         forEach(ps, (vd: VarDecl) -> mapInsert(sh2, vd.vname, true));
         collectFormConceptConstraintsInto(bd, inf, tvToWeak, sh2, outRev)
     },
     ExLet(vd, rhs, bd) -> {
         collectFormConceptConstraintsInto(rhs, inf, tvToWeak, shadowed, outRev);
-        let sh2 = cloneBoolMap(shadowed);
+        let sh2 = cloneMap(shadowed);
         mapInsert(sh2, vd.vname, true);
         collectFormConceptConstraintsInto(bd, inf, tvToWeak, sh2, outRev)
     },
     ExBlock(es) -> {
-        let blockSh = cloneBoolMap(shadowed);
+        let blockSh = cloneMap(shadowed);
         forEach(es, (e: Form) -> match e.node {
             ExLet(vd, rhs, bd) -> {
                 collectFormConceptConstraintsInto(rhs, inf, tvToWeak, blockSh, outRev);
@@ -3496,7 +3329,7 @@ def collectFormConceptConstraintsInto(
     ExMatch(sc, arms) -> {
         collectFormConceptConstraintsInto(sc, inf, tvToWeak, shadowed, outRev);
         forEach(arms, (arm: MatchArm) -> {
-            let armSh = cloneBoolMap(shadowed);
+            let armSh = cloneMap(shadowed);
             collectPatVarNamesInto(arm.pat, armSh);
             forEach(arm.guard, g -> collectFormConceptConstraintsInto(g, inf, tvToWeak, armSh, outRev));
             collectFormConceptConstraintsInto(arm.body, inf, tvToWeak, armSh, outRev)
@@ -3594,13 +3427,9 @@ def analyzeReplDefAmbiguity(
     let weakVars: Map String Bool = mapNew();
     collectWeakVarNamesFromConstraints(@sess.rsWeakCs, weakVars);
     collectWeakVarNamesFromConstraints(mappedExtra, weakVars);
-    let wKeys = mapKeys(weakVars);
-    let wN = vecLen(wKeys);
-    let wI = cell 0;
-    while (@wI < wN) {
-        forEach(mapGet(weakToInfTv, vecGetOr(wKeys, @wI, "")), tvNm -> mapInsert(weakVars, tvNm, true));
-        wI <- @wI + 1
-    };
+    forEach(mapKeys(weakVars), wk ->
+        forEach(mapGet(weakToInfTv, wk), tvNm -> mapInsert(weakVars, tvNm, true))
+    );
     let savedAbs = @sess.rsAbsEnv;
     let vtMap = @sess.rsAbsVarTypeCells;
     let initEnv: Map String AbsAmbigVal = mapNew();
@@ -3749,19 +3578,8 @@ def formatInterpErr(e: InterpErr): String = match e {
     InterpUnsupportedExtern(sym) -> "unsupported native extern in REPL: '" + sym + "'",
 }
 
-def snapshotGlobalBindingCells(sess: ReplSession): Map String (Cell Type) = {
-    let snap: Map String (Cell Type) = mapNew();
-    let gbMap = @sess.rsGlobalBindingCells;
-    let gbKs = mapKeys(gbMap);
-    let gbN = vecLen(gbKs);
-    let gbI = cell 0;
-    while (@gbI < gbN) {
-        let gk = vecGetOr(gbKs, @gbI, "");
-        forEach(mapGet(gbMap, gk), tc -> mapInsert(snap, gk, tc));
-        gbI <- @gbI + 1
-    };
-    snap
-}
+def snapshotGlobalBindingCells(sess: ReplSession): Map String (Cell Type) =
+    cloneMap(@sess.rsGlobalBindingCells)
 
 def evalReplExpr(
     sess: ReplSession,
@@ -3879,29 +3697,18 @@ def evalReplExpr(
                     });
                     let snapMap = @sess.rsGlobalGenSnapshots;
                     let prunedSnaps: Map String (Map String (Cell Type)) = mapNew();
-                    let sKs = mapKeys(liveGens);
-                    let sN = vecLen(sKs);
-                    let sI = cell 0;
-                    while (@sI < sN) {
-                        let genK = vecGetOr(sKs, @sI, "");
+                    forEach(mapKeys(liveGens), genK ->
                         forEach(mapGet(snapMap, genK), perGenCells -> {
                             mapInsert(prunedSnaps, genK, perGenCells);
                             let perGenTys: Map String Type = mapNew();
-                            let pKs = mapKeys(perGenCells);
-                            let pN = vecLen(pKs);
-                            let pI = cell 0;
-                            while (@pI < pN) {
-                                let pnm = vecGetOr(pKs, @pI, "");
-                                forEach(mapGet(perGenCells, pnm), tc -> {
-                                    let effGty = substWeakType(@tc, gtySub);
-                                    if (isTypeConcrete(effGty)) mapInsert(perGenTys, pnm, effGty)
-                                });
-                                pI <- @pI + 1
-                            };
+                            forEach(mapEntries(perGenCells), e -> {
+                                let (pnm, tc) = e;
+                                let effGty = substWeakType(@tc, gtySub);
+                                if (isTypeConcrete(effGty)) mapInsert(perGenTys, pnm, effGty)
+                            });
                             mapInsert(gtyByGen, genK, perGenTys)
-                        });
-                        sI <- @sI + 1
-                    };
+                        })
+                    );
                     sess.rsGlobalGenSnapshots <- prunedSnaps
                 } else {
                     sess.rsGlobalGenSnapshots <- mapNew()
@@ -3959,7 +3766,7 @@ def evalReplExpr(
                                                 },
                                                 None -> (),
                                             };
-                                            saveCoreFnsInto(@sess.rsSavedFns, coreProg.coreFns);
+                                            copyMapInto(@sess.rsSavedFns, coreProg.coreFns);
                                             Ok((Some((v, inferredCs, inferredRetTy, coreProg, backMap)), inferredRetTy))
                                         },
                                         Err(ie) -> { absApplyErrLog(absErrLog); Err(formatInterpErr(ie)) },
@@ -3992,7 +3799,7 @@ def checkReplTypeExpr(sess: ReplSession, exprSrc: String): Result infer.InferOut
         _ -> Nil,
     };
     let typeCs0 = listAppend(typeCsBase, collectDirectConceptConstraintsFromDef(sess, inf2, "__repl_type"));
-    let savedArrElemTys = cloneTypeMap(@gAbsArrElemTys);
+    let savedArrElemTys = cloneMap(@gAbsArrElemTys);
     let rejectTypeAmbig = hasEagerConstrainedUseInReplDef(sess, inf2, "__repl_type", typeCs0);
     gAbsArrElemTys <- savedArrElemTys;
     let _ = verifyActiveWeakConstraintsWithExtra(sess, inf2, typeCs0, rejectTypeAmbig)?;
@@ -4135,7 +3942,7 @@ def printReplHelp(): Void = {
 def sessionHasLiveBindings(sess: ReplSession): Bool =
     match @sess.rsVars {
         Cons(_, _) -> true,
-        Nil -> vecLen(mapKeys(@sess.rsGlobals)) > 0,
+        Nil -> !mapIsEmpty(@sess.rsGlobals),
     }
 
 def bindReplLiveVar(sess: ReplSession, varName: String, cs: List ConstraintSpec, ty: Type, v: Val): Void = {
@@ -4175,39 +3982,7 @@ def handleReplInput(sess: ReplSession, rawInput: String): Bool = {
             printReplHelp();
             true
         } else if (trimmed == ":reset") {
-            sess.rsUses <- Nil;
-            sess.rsDecls <- Nil;
-            sess.rsVars <- Nil;
-            sess.rsWeakTvCount <- 0;
-            sess.rsWeakTvList <- Nil;
-            sess.rsWeakCs <- Nil;
-            sess.rsGlobals <- mapNew();
-            sess.rsGlobalTypes <- mapNew();
-            sess.rsAdtSigs <- mapNew();
-            sess.rsAdtReg <- mapNew();
-            sess.rsFileDefs <- mapNew();
-            sess.rsRanCtors <- mapNew();
-            sess.rsSavedFns <- mapNew();
-            sess.rsClosureTypes <- Nil;
-            sess.rsAbsEnv <- mapNew();
-            sess.rsAbsVarTypeCells <- mapNew();
-            sess.rsAbsRetiredTypeCells <- Nil;
-            sess.rsGlobalBindingCells <- mapNew();
-            sess.rsAllGlobalBindingCells <- Nil;
-            sess.rsGlobalGenSnapshots <- mapNew();
-            sess.rsLastEvalAbsVal <- AbsOther;
-            sess.rsHasMain <- false;
-            sess.rsLastFile <- None;
-            gMonoReplDeclGen <- 0;
-            gMonoReplTemplates <- mapNew();
-            gMonoReplLifted <- mapNew();
-            gMonoReplOrigClosure <- mapNew();
-            gMonoReplLiveClosures <- Nil;
-            gMonoReplLiveClosureTypes <- Nil;
-            gMonoReplClosureOwnSpec <- mapNew();
-            gMonoReplSpecDispatch <- mapNew();
-            gAbsArrElemTys <- mapNew();
-            gAbsCurrentInf <- None;
+            resetReplSession(sess);
             printLn("Session reset.");
             true
         } else if (trimmed == ":env") {

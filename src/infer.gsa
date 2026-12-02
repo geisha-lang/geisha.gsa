@@ -1,10 +1,10 @@
 // Hindley-Milner Type Inference, Auto-Borrow / `ScopedPtr` Solver,
 // Maranget Pattern Exhaustiveness, Contract Purity, and Mode Erasure (`infer`)
 
-use std.option.{Option, Some, None, mapOption}
+use std.option.{Option, Some, None, mapOption, unwrapOr}
 use std.result.{Result, Ok, Err}
 use std.list.{listRev, listAppend, listLen, listMap, listFilter}
-use std.control.{fmap, Foldable, forEach, foldl, any, all}
+use std.control.{fmap, Foldable, Lookup, lookup, forEach, tryForEach, foldl, any, all}
 use std.vec.{Vec, vecNew, vecPush, vecLen, vecGetOr}
 use std.map.{Map, mapNew, mapGet, mapInsert, mapContains, mapRemove}
 use std.str.{intToStr, strJoin, strStartsWith, strEndsWith}
@@ -83,11 +83,6 @@ use infer.objc.{checkObjcMethodEncodingCall, checkObjcCheckEncodingCall}
 def listIndexStr(xs: List String, target: String, idx: Int): Option Int = match xs {
     Nil -> None,
     Cons(h, t) -> if (h == target) Some(idx) else listIndexStr(t, target, idx + 1),
-}
-
-def listNthType(ts: List Type, idx: Int): Type = match ts {
-    Nil -> TyVoid,
-    Cons(h, t) -> if (idx == 0) h else listNthType(t, idx - 1),
 }
 
 def isOpaqueOutsideMod(ctx: InferCtx, adtName: String, isOpaque: Bool): Bool =
@@ -313,7 +308,7 @@ def inferPatternInner(
                                                     match listIndexStr(declNames, fnm, 0) {
                                                         None -> returnPatErr(sp, "Variant '" + cname + "' has no field '" + fnm + "'")?,
                                                         Some(idx) -> {
-                                                            let expFty = listNthType(expectedTys, idx);
+                                                            let expFty = unwrapOr(lookup(expectedTys, idx), TyVoid);
                                                             let (nfpat, pt, pb) = inferPatternInner(ctx, fpat, Some(expFty), seenVars, sp)?;
                                                             unifyTypes(ctx.subst, pt, expFty, sp)?;
                                                             newNamedRev <- Cons((fnm, nfpat, fsp, isPun), @newNamedRev);
@@ -1089,7 +1084,7 @@ def inferFormExpected(ctx: InferCtx, env: TypeEnv, f: Form, expectedOpt: Option 
                                                         match listIndexStr(declNames, fnm, 0) {
                                                             None -> returnPatErr(sp, "Variant '" + cname + "' has no field '" + fnm + "'")?,
                                                             Some(idx) -> {
-                                                                let expFty = listNthType(expectedTys, idx);
+                                                                let expFty = unwrapOr(lookup(expectedTys, idx), TyVoid);
                                                                 let hintFty = applyExplicitSubst(expFty, expFieldSub);
                                                                 let infVal = inferFormExpected(ctx, env, fexpr, Some(hintFty))?;
                                                                 unifyTypes(ctx.subst, expFty, schemeBody(infVal.ty), infVal.pos)?;
@@ -1532,7 +1527,7 @@ def inferFormExpected(ctx: InferCtx, env: TypeEnv, f: Form, expectedOpt: Option 
                                     None -> Err(typeErrHint(sp, "struct `" + adtName + "` has no field `" + fieldName + "`", "available fields: " + strJoin(declNames, ", "))),
                                     Some(idx) -> {
                                         let sub = buildPairMap(ainfo.typeParams, typeArgs);
-                                        let fty = zonkType(ctx.subst, applyExplicitSubst(listNthType(vinfo.fieldTypes, idx), sub));
+                                        let fty = zonkType(ctx.subst, applyExplicitSubst(unwrapOr(lookup(vinfo.fieldTypes, idx), TyVoid), sub));
                                         Ok(MkForm { pos: sp, ty: ScmMono(fty), annot: f.annot, node: ExField(ib, fieldName) })
                                     },
                                 },
@@ -1569,7 +1564,7 @@ def inferFormExpected(ctx: InferCtx, env: TypeEnv, f: Form, expectedOpt: Option 
                                 let targetAdt = composeTypes(Cons(TyCon(ai.adtName), fargs));
                                 unifyTypes(ctx.subst, resolvedBase, targetAdt, ib.pos)?;
                                 let sub = buildPairMap(ai.typeParams, fargs);
-                                let fty = zonkType(ctx.subst, applyExplicitSubst(listNthType(vi.fieldTypes, idx), sub));
+                                let fty = zonkType(ctx.subst, applyExplicitSubst(unwrapOr(lookup(vi.fieldTypes, idx), TyVoid), sub));
                                 let ibZonked = zonkForm(ctx.subst, ib);
                                 Ok(MkForm { pos: sp, ty: ScmMono(fty), annot: f.annot, node: ExField(ibZonked, fieldName) })
                             },
@@ -2295,22 +2290,35 @@ def buildImpureFnSet(ctx: InferCtx, defs: List Def): Map String Bool = {
     impure
 }
 
-data PurityCtx {
-    MkPurityCtx {
-        pcImpure: Map String Bool,
-        pcUserDefs: Map String Bool,
-        pcFnTypeParams: List String,
-        pcEntryVars: List String,
-        pcEnsBind: Option String,
-        pcInSpec: Bool,
-        pcAllowQuant: Bool,
-        pcInEnsures: Bool,
-        pcInOld: Bool,
-    },
+data PurityEnv {
+    peImpure: Map String Bool,
+    peUserDefs: Map String Bool,
+    peFnTypeParams: List String,
 }
 
-def isUnshadowedSpecPrim(pctx: PurityCtx, bound: List String, nm: String): Bool =
-    !listContainsStr(bound, nm) && !mapContains(pctx.pcUserDefs, nm)
+data PurityMode {
+    PmBody,
+    PmAssert,
+    PmSpec(Bool),
+    PmEnsures(Option String, Bool),
+}
+
+def purityModeInSpec(mode: PurityMode): Bool = match mode {
+    PmBody -> false,
+    PmAssert -> false,
+    PmSpec(_) -> true,
+    PmEnsures(_, _) -> true,
+}
+
+def purityModeAllowsQuant(mode: PurityMode): Bool = match mode {
+    PmBody -> false,
+    PmAssert -> true,
+    PmSpec(aq) -> aq,
+    PmEnsures(_, inOld) -> !inOld,
+}
+
+def isUnshadowedSpecPrim(env: PurityEnv, bound: List String, nm: String): Bool =
+    !listContainsStr(bound, nm) && !mapContains(env.peUserDefs, nm)
 
 def exprRefsNonEntryVar(
     f: Form,
@@ -2368,10 +2376,17 @@ def exprRefsNonEntryVar(
     },
 }
 
-def checkOldArgScope(pctx: PurityCtx, bound: List String, callSp: Span, arg0: Form): Result Void String = {
-    let (usesEnsBind, usesEnsLocal) = exprRefsNonEntryVar(arg0, pctx.pcEntryVars, bound, Nil, pctx.pcEnsBind);
+def checkOldArgScope(
+    env: PurityEnv,
+    entryVars: List String,
+    ensBind: Option String,
+    bound: List String,
+    callSp: Span,
+    arg0: Form
+): Result Void String = {
+    let (usesEnsBind, usesEnsLocal) = exprRefsNonEntryVar(arg0, entryVars, bound, Nil, ensBind);
     if (usesEnsBind) {
-        let rname = match pctx.pcEnsBind { Some(rn) -> rn, None -> "result" };
+        let rname = unwrapOr(ensBind, "result");
         Err(formatSpanDiagHint(
             "Contract error", callSp,
             "`old(...)` evaluates in the pre-state before the function body runs and cannot reference the `ensures` return binding `" + rname + "`",
@@ -2383,8 +2398,8 @@ def checkOldArgScope(pctx: PurityCtx, bound: List String, callSp: Span, arg0: Fo
         // Allow `old(arrayGet(arrExpr, idxExpr))` when `arrExpr` depends only on entry-scope variables!
         let okArrIdx = match arg0.node {
             ExApply(cF, Cons(arrF, Cons(_, Nil))) -> match cF.node {
-                ExVar(anm) if ((anm == "arrayGet" || anm == "immArrayGet") && isUnshadowedSpecPrim(pctx, bound, anm)) -> {
-                    let (ab1, ab2) = exprRefsNonEntryVar(arrF, pctx.pcEntryVars, bound, Nil, pctx.pcEnsBind);
+                ExVar(anm) if ((anm == "arrayGet" || anm == "immArrayGet") && isUnshadowedSpecPrim(env, bound, anm)) -> {
+                    let (ab1, ab2) = exprRefsNonEntryVar(arrF, entryVars, bound, Nil, ensBind);
                     !ab1 && !ab2
                 },
                 _ -> false,
@@ -2400,9 +2415,15 @@ def checkOldArgScope(pctx: PurityCtx, bound: List String, callSp: Span, arg0: Fo
     }
 }
 
-def checkContractExprCtx(pctx: PurityCtx, bound: List String, f: Form): Result Void String = match f.node {
+def checkContractExprCtx(
+    env: PurityEnv,
+    entryVars: List String,
+    mode: PurityMode,
+    bound: List String,
+    f: Form
+): Result Void String = match f.node {
     ExVar(nm) ->
-        if (nm == "old" && isUnshadowedSpecPrim(pctx, bound, "old")) {
+        if (nm == "old" && isUnshadowedSpecPrim(env, bound, "old")) {
             Err(formatSpanDiagHint(
                 "Contract error", f.pos,
                 "`old` cannot be used as a first-class value; call `old(expr)` inside an `ensures` postcondition",
@@ -2410,11 +2431,11 @@ def checkContractExprCtx(pctx: PurityCtx, bound: List String, f: Form): Result V
             ))
         } else Ok(()),
     ExWhile(c, b) ->
-        if (pctx.pcInSpec) {
+        if (purityModeInSpec(mode)) {
             Err(formatSpanDiagHint("Purity error", f.pos, "`while` loop is not allowed inside a contract specification", "contracts (`requires`, `ensures`, `invariant`, `decreases`) must be pure and terminating"))
         } else {
-            checkContractExprCtx(pctx, bound, c)?;
-            checkContractExprCtx(pctx, bound, b)
+            checkContractExprCtx(env, entryVars, mode, bound, c)?;
+            checkContractExprCtx(env, entryVars, mode, bound, b)
         },
     ExApply(callee, args) -> {
         let isQuant = match callee.node {
@@ -2422,16 +2443,16 @@ def checkContractExprCtx(pctx: PurityCtx, bound: List String, f: Form): Result V
             _ -> false,
         };
         let isOldCall = match callee.node {
-            ExVar(onm) -> onm == "old" && isUnshadowedSpecPrim(pctx, bound, "old"),
+            ExVar(onm) -> onm == "old" && isUnshadowedSpecPrim(env, bound, "old"),
             _ -> false,
         };
         let isAssertOrAssume = match callee.node {
             ExVar(anm) -> anm == "$gs$assert" || anm == "$gs$assume"
-                || ((anm == "assert" || anm == "assume") && isUnshadowedSpecPrim(pctx, bound, anm)),
+                || ((anm == "assert" || anm == "assume") && isUnshadowedSpecPrim(env, bound, anm)),
             _ -> false,
         };
         if (isQuant) {
-            if (!pctx.pcAllowQuant) {
+            if (!purityModeAllowsQuant(mode)) {
                 Err(formatSpanDiagHint(
                     "Contract error", f.pos,
                     "quantifier expressions (`forall` / `exists`) are only allowed inside contract specifications (`requires`, `ensures`, `invariant`) and `assert`/`assume`",
@@ -2440,246 +2461,119 @@ def checkContractExprCtx(pctx: PurityCtx, bound: List String, f: Form): Result V
             } else match args {
                 Cons(lamF, Nil) -> match lamF.node {
                     ExAbs(Cons(vd, Nil), _, qbody) -> {
-                        let fvs = ftvOrdered(schemeBody(vd.vscm));
-                        let cf = cell fvs;
-                        while (match @cf { Nil -> false, _ -> true }) {
-                            match @cf {
-                                Cons(tv, rf) -> {
-                                    if (!isModeVarName(tv) && !listContainsStr(pctx.pcFnTypeParams, tv)) {
-                                        Err(formatSpanDiagHint(
-                                            "Type error", f.pos,
-                                            "cannot infer concrete type for quantified variable `" + vd.vname + "`",
-                                            "add an explicit type annotation, e.g. `forall (" + vd.vname + ": Int) -> ...`"
-                                        ))?
-                                    };
-                                    cf <- rf
-                                },
-                                Nil -> (),
-                            }
+                        tryForEach(ftvOrdered(schemeBody(vd.vscm)), tv ->
+                            if (!isModeVarName(tv) && !listContainsStr(env.peFnTypeParams, tv)) {
+                                Err(formatSpanDiagHint(
+                                    "Type error", f.pos,
+                                    "cannot infer concrete type for quantified variable `" + vd.vname + "`",
+                                    "add an explicit type annotation, e.g. `forall (" + vd.vname + ": Int) -> ...`"
+                                ))
+                            } else Ok(()))?;
+                        let qMode = match mode {
+                            PmEnsures(eb, _) -> PmEnsures(eb, false),
+                            _ -> PmSpec(true),
                         };
-                        let qCtx = MkPurityCtx {
-                            pcImpure: pctx.pcImpure,
-                            pcUserDefs: pctx.pcUserDefs,
-                            pcFnTypeParams: pctx.pcFnTypeParams,
-                            pcEntryVars: pctx.pcEntryVars,
-                            pcEnsBind: pctx.pcEnsBind,
-                            pcInSpec: true,
-                            pcAllowQuant: true,
-                            pcInEnsures: pctx.pcInEnsures,
-                            pcInOld: pctx.pcInOld,
-                        };
-                        checkContractExprCtx(qCtx, Cons(vd.vname, bound), qbody)
+                        checkContractExprCtx(env, entryVars, qMode, Cons(vd.vname, bound), qbody)
                     },
                     _ -> Err(formatSpanDiag("Contract error", f.pos, "malformed quantifier binder")),
                 },
                 _ -> Err(formatSpanDiag("Contract error", f.pos, "malformed quantifier expression")),
             }
         } else if (isOldCall) {
-            if (!pctx.pcInEnsures) {
-                Err(formatSpanDiagHint(
-                    "Contract error", f.pos,
-                    "`old(expr)` is only allowed inside an `ensures` postcondition",
-                    "move `old(...)` into an `ensures` clause"
-                ))
-            } else if (pctx.pcInOld) {
-                Err(formatSpanDiagHint(
+            match mode {
+                PmEnsures(_, true) -> Err(formatSpanDiagHint(
                     "Contract error", f.pos,
                     "nested `old(old(...))` is not allowed",
                     "use a single `old(...)` around the pre-state expression"
-                ))
-            } else match args {
-                Cons(arg0, Nil) -> {
-                    checkOldArgScope(pctx, bound, f.pos, arg0)?;
-                    let oldCtx = MkPurityCtx {
-                        pcImpure: pctx.pcImpure,
-                        pcUserDefs: pctx.pcUserDefs,
-                        pcFnTypeParams: pctx.pcFnTypeParams,
-                        pcEntryVars: pctx.pcEntryVars,
-                        pcEnsBind: pctx.pcEnsBind,
-                        pcInSpec: true,
-                        pcAllowQuant: false,
-                        pcInEnsures: true,
-                        pcInOld: true,
-                    };
-                    checkContractExprCtx(oldCtx, bound, arg0)
+                )),
+                PmEnsures(ensBind, false) -> match args {
+                    Cons(arg0, Nil) -> {
+                        checkOldArgScope(env, entryVars, ensBind, bound, f.pos, arg0)?;
+                        checkContractExprCtx(env, entryVars, PmEnsures(ensBind, true), bound, arg0)
+                    },
+                    _ -> Err(formatSpanDiag("Contract error", f.pos, "`old(...)` expects exactly 1 argument")),
                 },
-                _ -> Err(formatSpanDiag("Contract error", f.pos, "`old(...)` expects exactly 1 argument")),
+                _ -> Err(formatSpanDiagHint(
+                    "Contract error", f.pos,
+                    "`old(expr)` is only allowed inside an `ensures` postcondition",
+                    "move `old(...)` into an `ensures` clause"
+                )),
             }
-        } else if (pctx.pcInSpec) {
+        } else if (purityModeInSpec(mode)) {
             let calleeChk: Result Void String = match callee.node {
                 ExVar(nm) ->
                     if (isImpureContractPrim(nm)) {
                         Err(formatSpanDiagHint("Purity error", f.pos, "side-effecting primitive `" + nm + "` is not allowed inside a contract specification", "only pure expressions and read-only lookups (`cellGet`, `arrayLen`, `arrayGet`, `immArrayLen`, `immArrayGet`) are permitted in contracts"))
                     } else if (listContainsStr(bound, nm)) {
                         Err(formatSpanDiagHint("Purity error", f.pos, "calling higher-order local function `" + nm + "` is not allowed inside a contract specification", "contract specifications cannot invoke arbitrary closures with unknown side effects"))
-                    } else if (mapContains(pctx.pcImpure, nm)) {
+                    } else if (mapContains(env.peImpure, nm)) {
                         Err(formatSpanDiagHint("Purity error", f.pos, "impure function `" + nm + "` is not allowed inside a contract specification", "`" + nm + "` directly or transitively performs mutation, I/O, extern FFI, or looping"))
                     } else Ok(()),
                 _ -> Err(formatSpanDiagHint("Purity error", f.pos, "indirect function call is not allowed inside a contract specification", "only calls to statically known pure functions are permitted in contracts")),
             };
             calleeChk?;
-            checkContractExprCtxList(pctx, bound, args)
+            tryForEach(args, a -> checkContractExprCtx(env, entryVars, mode, bound, a))
         } else if (isAssertOrAssume) {
-            let aaCtx = MkPurityCtx {
-                pcImpure: pctx.pcImpure,
-                pcUserDefs: pctx.pcUserDefs,
-                pcFnTypeParams: pctx.pcFnTypeParams,
-                pcEntryVars: pctx.pcEntryVars,
-                pcEnsBind: None,
-                pcInSpec: false,
-                pcAllowQuant: true,
-                pcInEnsures: false,
-                pcInOld: false,
-            };
-            checkContractExprCtxList(aaCtx, bound, args)
+            tryForEach(args, a -> checkContractExprCtx(env, entryVars, PmAssert, bound, a))
         } else {
-            checkContractExprCtx(pctx, bound, callee)?;
-            checkContractExprCtxList(pctx, bound, args)
+            checkContractExprCtx(env, entryVars, mode, bound, callee)?;
+            tryForEach(args, a -> checkContractExprCtx(env, entryVars, mode, bound, a))
         }
     },
-    ExTuple(es) -> checkContractExprCtxList(pctx, bound, es),
-    ExList(es) -> checkContractExprCtxList(pctx, bound, es),
-    ExBlock(es) -> checkContractExprCtxList(pctx, bound, es),
-    ExStructInit(_, fs) -> checkContractExprCtxNamed(pctx, bound, fs),
+    ExTuple(es) -> tryForEach(es, e -> checkContractExprCtx(env, entryVars, mode, bound, e)),
+    ExList(es) -> tryForEach(es, e -> checkContractExprCtx(env, entryVars, mode, bound, e)),
+    ExBlock(es) -> tryForEach(es, e -> checkContractExprCtx(env, entryVars, mode, bound, e)),
+    ExStructInit(_, fs) -> tryForEach(fs, kv -> { let (_, v) = kv; checkContractExprCtx(env, entryVars, mode, bound, v) }),
     ExAbs(ps, _, b) -> {
         let nextBound = extendBoundWithVarDecls(ps, bound);
-        let subCtx = match b.node {
-            ExContract(_, _) -> MkPurityCtx {
-                pcImpure: pctx.pcImpure,
-                pcUserDefs: pctx.pcUserDefs,
-                pcFnTypeParams: pctx.pcFnTypeParams,
-                pcEntryVars: nextBound,
-                pcEnsBind: None,
-                pcInSpec: pctx.pcInSpec,
-                pcAllowQuant: pctx.pcAllowQuant,
-                pcInEnsures: false,
-                pcInOld: false,
-            },
-            _ -> pctx,
+        let (subEntry, subMode) = match b.node {
+            ExContract(_, _) -> (
+                nextBound,
+                match mode { PmEnsures(_, inOld) -> PmSpec(!inOld), _ -> mode }
+            ),
+            _ -> (entryVars, mode),
         };
-        checkContractExprCtx(subCtx, nextBound, b)
+        checkContractExprCtx(env, subEntry, subMode, nextBound, b)
     },
-    ExBin(_, l, r) -> { checkContractExprCtx(pctx, bound, l)?; checkContractExprCtx(pctx, bound, r) },
-    ExUn(_, e) -> checkContractExprCtx(pctx, bound, e),
-    ExField(e, _) -> checkContractExprCtx(pctx, bound, e),
-    ExTry(e) -> checkContractExprCtx(pctx, bound, e),
+    ExBin(_, l, r) -> {
+        checkContractExprCtx(env, entryVars, mode, bound, l)?;
+        checkContractExprCtx(env, entryVars, mode, bound, r)
+    },
+    ExUn(_, e) -> checkContractExprCtx(env, entryVars, mode, bound, e),
+    ExField(e, _) -> checkContractExprCtx(env, entryVars, mode, bound, e),
+    ExTry(e) -> checkContractExprCtx(env, entryVars, mode, bound, e),
     ExLet(vd, v, b) -> {
-        checkContractExprCtx(pctx, bound, v)?;
-        checkContractExprCtx(pctx, Cons(vd.vname, bound), b)
+        checkContractExprCtx(env, entryVars, mode, bound, v)?;
+        checkContractExprCtx(env, entryVars, mode, Cons(vd.vname, bound), b)
     },
     ExIf(c, t, e) -> {
-        checkContractExprCtx(pctx, bound, c)?;
-        checkContractExprCtx(pctx, bound, t)?;
-        checkContractExprCtx(pctx, bound, e)
+        checkContractExprCtx(env, entryVars, mode, bound, c)?;
+        checkContractExprCtx(env, entryVars, mode, bound, t)?;
+        checkContractExprCtx(env, entryVars, mode, bound, e)
     },
     ExMatch(scrut, arms) -> {
-        checkContractExprCtx(pctx, bound, scrut)?;
-        let cur = cell arms;
-        while (match @cur { Nil -> false, _ -> true }) {
-            match @cur {
-                Cons(a, r) -> {
-                    let ab = patBoundNames(a.pat, bound);
-                    match a.guard { Some(g) -> checkContractExprCtx(pctx, ab, g)?, None -> () };
-                    checkContractExprCtx(pctx, ab, a.body)?;
-                    cur <- r
-                },
-                Nil -> (),
-            }
-        };
-        Ok(())
+        checkContractExprCtx(env, entryVars, mode, bound, scrut)?;
+        tryForEach(arms, (a: MatchArm) -> {
+            let ab = patBoundNames(a.pat, bound);
+            match a.guard { Some(g) -> checkContractExprCtx(env, entryVars, mode, ab, g)?, None -> () };
+            checkContractExprCtx(env, entryVars, mode, ab, a.body)
+        })
     },
     ExContract(fc, b) -> {
-        let reqCtx = MkPurityCtx {
-            pcImpure: pctx.pcImpure,
-            pcUserDefs: pctx.pcUserDefs,
-            pcFnTypeParams: pctx.pcFnTypeParams,
-            pcEntryVars: bound,
-            pcEnsBind: None,
-            pcInSpec: true,
-            pcAllowQuant: true,
-            pcInEnsures: false,
-            pcInOld: false,
-        };
-        let decCtx = MkPurityCtx {
-            pcImpure: pctx.pcImpure,
-            pcUserDefs: pctx.pcUserDefs,
-            pcFnTypeParams: pctx.pcFnTypeParams,
-            pcEntryVars: bound,
-            pcEnsBind: None,
-            pcInSpec: true,
-            pcAllowQuant: false,
-            pcInEnsures: false,
-            pcInOld: false,
-        };
-        checkContractSpanned(reqCtx, bound, fc.fcRequires)?;
-        checkContractSpanned(decCtx, bound, fc.fcDecreases)?;
-        let ce = cell fc.fcEnsures;
-        while (match @ce { Nil -> false, _ -> true }) {
-            match @ce {
-                Cons(ec, r) -> {
-                    let eb = match ec.ecBind { Some(bn) -> Cons(bn, bound), None -> bound };
-                    let ensCtx = MkPurityCtx {
-                        pcImpure: pctx.pcImpure,
-                        pcUserDefs: pctx.pcUserDefs,
-                        pcFnTypeParams: pctx.pcFnTypeParams,
-                        pcEntryVars: bound,
-                        pcEnsBind: ec.ecBind,
-                        pcInSpec: true,
-                        pcAllowQuant: true,
-                        pcInEnsures: true,
-                        pcInOld: false,
-                    };
-                    checkContractExprCtx(ensCtx, eb, ec.ecExpr)?;
-                    ce <- r
-                },
-                Nil -> (),
-            }
-        };
-        checkContractExprCtx(pctx, bound, b)
+        tryForEach(fc.fcRequires, c -> { let (_, e) = c; checkContractExprCtx(env, bound, PmSpec(true), bound, e) })?;
+        tryForEach(fc.fcDecreases, c -> { let (_, e) = c; checkContractExprCtx(env, bound, PmSpec(false), bound, e) })?;
+        tryForEach(fc.fcEnsures, (ec: EnsuresClause) -> {
+            let eb = match ec.ecBind { Some(bn) -> Cons(bn, bound), None -> bound };
+            checkContractExprCtx(env, bound, PmEnsures(ec.ecBind, false), eb, ec.ecExpr)
+        })?;
+        checkContractExprCtx(env, entryVars, mode, bound, b)
     },
     ExLoopContract(invs, decs, b) -> {
-        let invCtx = MkPurityCtx {
-            pcImpure: pctx.pcImpure,
-            pcUserDefs: pctx.pcUserDefs,
-            pcFnTypeParams: pctx.pcFnTypeParams,
-            pcEntryVars: pctx.pcEntryVars,
-            pcEnsBind: None,
-            pcInSpec: true,
-            pcAllowQuant: true,
-            pcInEnsures: false,
-            pcInOld: false,
-        };
-        let decCtx = MkPurityCtx {
-            pcImpure: pctx.pcImpure,
-            pcUserDefs: pctx.pcUserDefs,
-            pcFnTypeParams: pctx.pcFnTypeParams,
-            pcEntryVars: pctx.pcEntryVars,
-            pcEnsBind: None,
-            pcInSpec: true,
-            pcAllowQuant: false,
-            pcInEnsures: false,
-            pcInOld: false,
-        };
-        checkContractSpanned(invCtx, bound, invs)?;
-        checkContractSpanned(decCtx, bound, decs)?;
-        checkContractExprCtx(pctx, bound, b)
+        tryForEach(invs, c -> { let (_, e) = c; checkContractExprCtx(env, entryVars, PmSpec(true), bound, e) })?;
+        tryForEach(decs, c -> { let (_, e) = c; checkContractExprCtx(env, entryVars, PmSpec(false), bound, e) })?;
+        checkContractExprCtx(env, entryVars, mode, bound, b)
     },
     _ -> Ok(()),
-}
-
-def checkContractSpanned(pctx: PurityCtx, bound: List String, clauses: List (Span, Form)): Result Void String = match clauses {
-    Nil -> Ok(()),
-    Cons((_, e), r) -> { checkContractExprCtx(pctx, bound, e)?; checkContractSpanned(pctx, bound, r) },
-}
-
-def checkContractExprCtxList(pctx: PurityCtx, bound: List String, es: List Form): Result Void String = match es {
-    Nil -> Ok(()),
-    Cons(h, t) -> { checkContractExprCtx(pctx, bound, h)?; checkContractExprCtxList(pctx, bound, t) },
-}
-
-def checkContractExprCtxNamed(pctx: PurityCtx, bound: List String, fs: List (String, Form)): Result Void String = match fs {
-    Nil -> Ok(()),
-    Cons((_, v), t) -> { checkContractExprCtx(pctx, bound, v)?; checkContractExprCtxNamed(pctx, bound, t) },
 }
 
 def checkAllContractPurity(ctx: InferCtx, defs: List Def): Result Void String = {
@@ -2690,33 +2584,17 @@ def checkAllContractPurity(ctx: InferCtx, defs: List Def): Result Void String = 
         ItExtern(_, _, _, _) -> mapInsert(userDefs, d.ident, true),
         _ -> (),
     });
-    let cd = cell defs;
-    while (match @cd { Nil -> false, _ -> true }) {
-        match @cd {
-            Cons(d, r) -> {
-                match d.item {
-                    ItForm(f) -> {
-                        let pctx = MkPurityCtx {
-                            pcImpure: impure,
-                            pcUserDefs: userDefs,
-                            pcFnTypeParams: schemeTypeParams(f.ty),
-                            pcEntryVars: Nil,
-                            pcEnsBind: None,
-                            pcInSpec: false,
-                            pcAllowQuant: false,
-                            pcInEnsures: false,
-                            pcInOld: false,
-                        };
-                        checkContractExprCtx(pctx, Nil, f)?
-                    },
-                    _ -> (),
-                };
-                cd <- r
-            },
-            Nil -> (),
-        }
-    };
-    Ok(())
+    tryForEach(defs, (d: Def) -> match d.item {
+        ItForm(f) -> {
+            let env = PurityEnv {
+                peImpure: impure,
+                peUserDefs: userDefs,
+                peFnTypeParams: schemeTypeParams(f.ty),
+            };
+            checkContractExprCtx(env, Nil, PmBody, Nil, f)
+        },
+        _ -> Ok(()),
+    })
 }
 
 def checkExhaustivenessInNamed(ctx: InferCtx, fs: List (String, Form)): Result Void String = match fs {

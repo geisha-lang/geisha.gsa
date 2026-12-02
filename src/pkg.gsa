@@ -189,7 +189,7 @@ pub def emptyAppleBundleCfg(): AppleBundleCfg = MkAppleBundleCfg {
     abCodesign: None,
 }
 
-def emptyTargetCfg(): TargetCfg = MkTargetCfg {
+pub def emptyTargetCfg(): TargetCfg = MkTargetCfg {
     tcCSources: Nil,
     tcCFlags: Nil,
     tcLinkFlags: Nil,
@@ -2886,17 +2886,13 @@ def discoverTestFiles(projectDir: String, mf: Manifest): Result (List String) St
         },
     }
 
-pub def cmdTest(rtOverrideOpt: Option String, cbs: CompileCallbacks): Result Void String = {
-    let projDir = match findProjectRoot(".") {
-        Some(d) -> d,
-        None -> returnMatErr("no geisha.toml found in current or parent directories")?,
-    };
-    let (rootMf, rootSpec0, resolvedPkgs) = resolveProjectGraph(projDir, false, None, true)?;
-    let testFiles = discoverTestFiles(projDir, rootMf)?;
-    let extSpecs0 = toLoaderPkgSpecs(resolvedPkgs);
-
-    // Expose the project itself as an importable package `<rootMf.mfName>` to its own `tests/*.gsa`,
-    // AND allow `tests/` helper modules to be imported directly!
+def buildSelfPkgGraph(
+    rootMf: Manifest,
+    rootSpec0: PkgSpec,
+    extSpecs0: List PkgSpec,
+    extraSrcRootOpt: Option String,
+    alwaysIncludeSelf: Bool
+): (PkgSpec, List PkgSpec) = {
     let selfPkgId = "__self_" + sanitizeIdentAlias(rootMf.mfName);
     let selfPkgSpec = MkPkgSpec {
         pkgId: selfPkgId,
@@ -2904,24 +2900,38 @@ pub def cmdTest(rtOverrideOpt: Option String, cbs: CompileCallbacks): Result Voi
         srcRoots: rootSpec0.srcRoots,
         deps: rootSpec0.deps,
     };
-    let testRootDeps =
-        if (rootMf.mfName != "") listAppend(rootSpec0.deps, [(rootMf.mfName, selfPkgId)])
+    let hasName = rootMf.mfName != "";
+    let rootDeps =
+        if (hasName) listAppend(rootSpec0.deps, [(rootMf.mfName, selfPkgId)])
         else rootSpec0.deps;
-    let testsDir = pathJoin(projDir, "tests");
-    let testSrcRoots =
-        if (isDir(testsDir)) listAppend([testsDir], rootSpec0.srcRoots)
-        else rootSpec0.srcRoots;
-    let testRootSpec = MkPkgSpec {
+    let srcRoots = match extraSrcRootOpt {
+        Some(d) if (strLen(d) > 0) -> Cons(d, rootSpec0.srcRoots),
+        _ -> rootSpec0.srcRoots,
+    };
+    let rootSpec = MkPkgSpec {
         pkgId: "",
         pkgName: "",
-        srcRoots: testSrcRoots,
-        deps: testRootDeps,
+        srcRoots: srcRoots,
+        deps: rootDeps,
     };
-    let allExtSpecs = Cons(selfPkgSpec, extSpecs0);
+    let allExtSpecs =
+        if (alwaysIncludeSelf || hasName) Cons(selfPkgSpec, extSpecs0)
+        else extSpecs0;
+    (rootSpec, allExtSpecs)
+}
 
-    // Note: for unit/spec executables we always want a normal CLI `main()` entry (not GUI `owns_main`)!
+pub def buildSelfHarnessEnv(
+    projDir: String,
+    rootMf: Manifest,
+    rootSpec0: PkgSpec,
+    resolvedPkgs: List ResolvedPkg,
+    extraSrcRootOpt: Option String
+): (PkgSpec, List PkgSpec, TargetCfg) = {
+    let extSpecs0 = toLoaderPkgSpecs(resolvedPkgs);
+    let (harnessRootSpec, allExtSpecs) = buildSelfPkgGraph(rootMf, rootSpec0, extSpecs0, extraSrcRootOpt, true);
+    // Note: for test/bench executables we always want a normal CLI `main()` entry (not GUI `owns_main`).
     let mergedNative = mergeTargetConfigs(projDir, rootMf, resolvedPkgs, false, Nil, false, None);
-    let testTc = MkTargetCfg {
+    let harnessTc = MkTargetCfg {
         tcCSources: if (mergedNative.tcOwnsMain) Nil else mergedNative.tcCSources,
         tcCFlags: mergedNative.tcCFlags,
         tcLinkFlags: if (mergedNative.tcOwnsMain) Nil else mergedNative.tcLinkFlags,
@@ -2935,6 +2945,22 @@ pub def cmdTest(rtOverrideOpt: Option String, cbs: CompileCallbacks): Result Voi
         tcSlimRuntime: false,
         tcEmitDts: false,
     };
+    (harnessRootSpec, allExtSpecs, harnessTc)
+}
+
+pub def cmdTest(rtOverrideOpt: Option String, cbs: CompileCallbacks): Result Void String = {
+    let projDir = match findProjectRoot(".") {
+        Some(d) -> d,
+        None -> returnMatErr("no geisha.toml found in current or parent directories")?,
+    };
+    let (rootMf, rootSpec0, resolvedPkgs) = resolveProjectGraph(projDir, false, None, true)?;
+    let testFiles = discoverTestFiles(projDir, rootMf)?;
+
+    // Expose the project itself as an importable package `<rootMf.mfName>` to its own `tests/*.gsa`,
+    // AND allow `tests/` helper modules to be imported directly!
+    let testsDir = pathJoin(projDir, "tests");
+    let extraRoot = if (isDir(testsDir)) Some(testsDir) else None;
+    let (testRootSpec, allExtSpecs, testTc) = buildSelfHarnessEnv(projDir, rootMf, rootSpec0, resolvedPkgs, extraRoot);
 
     let buildDir = pathJoin(projDir, "build/tests");
     mkdirAll(buildDir)?;
@@ -3490,29 +3516,7 @@ pub def resolveScriptProjectContext(
         Some(projDir) -> {
             let (rootMf, rootSpec0, resolvedPkgs) = resolveProjectGraph(projDir, false, None, false)?;
             let extSpecs0 = toLoaderPkgSpecs(resolvedPkgs);
-            let selfPkgId = "__self_" + sanitizeIdentAlias(rootMf.mfName);
-            let selfPkgSpec = MkPkgSpec {
-                pkgId: selfPkgId,
-                pkgName: rootMf.mfName,
-                srcRoots: rootSpec0.srcRoots,
-                deps: rootSpec0.deps,
-            };
-            let scriptDeps =
-                if (rootMf.mfName != "") listAppend(rootSpec0.deps, [(rootMf.mfName, selfPkgId)])
-                else rootSpec0.deps;
-            let scriptSrcRoots = match extraSrcDirOpt {
-                Some(d) if (strLen(d) > 0) -> Cons(d, rootSpec0.srcRoots),
-                _ -> rootSpec0.srcRoots,
-            };
-            let scriptRootSpec = MkPkgSpec {
-                pkgId: "",
-                pkgName: "",
-                srcRoots: scriptSrcRoots,
-                deps: scriptDeps,
-            };
-            let allExtSpecs =
-                if (rootMf.mfName != "") Cons(selfPkgSpec, extSpecs0)
-                else extSpecs0;
+            let (scriptRootSpec, allExtSpecs) = buildSelfPkgGraph(rootMf, rootSpec0, extSpecs0, extraSrcDirOpt, false);
             // When the root manifest sets `owns_main = true`, exclude only the root package's
             // conflicting native entry C sources/extra units while preserving all dependencies'
             // native C sources, flags, and link inputs.
