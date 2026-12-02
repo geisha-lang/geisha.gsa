@@ -495,7 +495,7 @@ theorem stepsN_getTag_terminal {Δ : AdtEnv} {Φ : FunEnv} {n : Nat} {e res : Ex
     (h : StepsN Δ Φ n (.getTag e) σ res σ') :
     (∃ k < n, ∃ tr, StepsN Δ Φ k e σ (.trap tr) σ' ∧ res = .trap tr) ∨
     (∃ k < n, ∃ adt tag vs, (∀ v ∈ vs, IsValue v) ∧
-      StepsN Δ Φ k e σ (.makeData adt tag vs) σ' ∧ res = .lit (.int (Int32.ofNat tag))) := by
+      StepsN Δ Φ k e σ (.makeData adt tag vs) σ' ∧ res = .lit (.int (Int64.ofNat tag))) := by
   induction n generalizing e σ with
   | zero =>
     cases h
@@ -727,7 +727,7 @@ def isModeledScalarTy : Ty → Bool
 /-- Runtime value typing predicate for modeled scalar types (including `Char < 256`
     matching Geisha's unsigned 8-bit `i8` codegen representation). -/
 def valHasTy (v : Expr) : Ty → Prop
-  | .int   => ∃ n : Int32, v = .lit (.int n)
+  | .int   => ∃ n : Int64, v = .lit (.int n)
   | .int64 => ∃ n : Int64, v = .lit (.int64 n)
   | .bool  => ∃ b : Bool, v = .lit (.bool b)
   | .char  => ∃ c : UInt32, v = .lit (.char c) ∧ c.toNat < 256
@@ -1263,7 +1263,7 @@ def evalSVal (M : Model) (L : Loc → Loc := id) : SVal → Option Expr
     | _ => none
   | .getTag v =>
     match evalSVal M L v with
-    | some (.makeData _ tag _) => some (.lit (.int (Int32.ofNat tag)))
+    | some (.makeData _ tag _) => some (.lit (.int (Int64.ofNat tag)))
     | _ => none
 
 /-- Evaluating `SVal` to a literal or ADT value is independent of the location map `L`. -/
@@ -1509,7 +1509,7 @@ def evalSForm (M : Model) : SForm → Prop
   | .isFalse v => evalSVal M id v = some (.lit (.bool false))
   | .neZero op v =>
     match op with
-    | .div | .rem => ∃ n : Int32, evalSVal M id v = some (.lit (.int n)) ∧ n ≠ 0
+    | .div | .rem => ∃ n : Int64, evalSVal M id v = some (.lit (.int n)) ∧ n ≠ 0
     | .div64 | .rem64 => ∃ n : Int64, evalSVal M id v = some (.lit (.int64 n)) ∧ n ≠ 0
     | _ => True
   | .hasTy v ty => ∃ val, evalSVal M id v = some val ∧ valHasTy val ty
@@ -7233,7 +7233,7 @@ def idWitnessFc : FnContract :=
        and ANY `n : Int32`, proving `SafeExec` and `ensures r -> r == x`! -/
 theorem identity_verified_nonvacuous
     {Φ : FunEnv} (hIntr : IntrinsicsOk Φ) (hΦ : Φ "identity" = some idWitnessFd)
-    (σ : Store) (hσ : StoreClosed σ) (n : Int32) :
+    (σ : Store) (hσ : StoreClosed σ) (n : Int64) :
     ∃ obs, verifyFn {} idWitnessFd idWitnessFc = some obs ∧ ValidObs obs ∧
       SafeExec emptyAdtEnv Φ (.applyDir "identity" [.lit (.int n)]) σ
         (fun v σ' =>
@@ -7550,25 +7550,25 @@ private def vcgEmptyFunEnv : FunEnv := fun _ => none
     `-2147483648 < 0` — proving why an unbounded-`Int` VCG is unsound and exact
     `BitVec 32` modeling is mandatory. -/
 theorem int32_overflow_counterexample :
-    ∃ v : Int32,
+    ∃ v : Int64,
       Steps emptyAdtEnv vcgEmptyFunEnv
-        (.bin .add (.lit (.int (2147483647 : Int32))) (.lit (.int (1 : Int32))))
+        (.bin .add (.lit (.int (9223372036854775807 : Int64))) (.lit (.int (1 : Int64))))
         [] (.lit (.int v)) [] ∧
       v < 0 := by
-  refine ⟨(-2147483648 : Int32), ?_, by decide⟩
+  refine ⟨(-9223372036854775808 : Int64), ?_, by decide⟩
   exact .trans (.binVal (by rfl)) (.refl _ _)
 
 /-- **Counterexample 2 (`truncating_rem_and_masked_shift_counterexample`)**:
     Demonstrates two exact LLVM/Geisha bit-level semantics enforced by S1:
     1. `(-7) % 3` evaluates to `-1` (truncating toward zero, NOT Euclidean `+2`);
-    2. `1 << 32` evaluates to `1` (shift amount masked by `&&& 31`, NOT `0`). -/
+    2. `1 << 64` evaluates to `1` (shift amount masked by `&&& 63`, NOT `0`). -/
 theorem truncating_rem_and_masked_shift_counterexample :
     Steps emptyAdtEnv vcgEmptyFunEnv
-      (.bin .rem (.lit (.int (-7 : Int32))) (.lit (.int (3 : Int32))))
-      [] (.lit (.int (-1 : Int32))) [] ∧
+      (.bin .rem (.lit (.int (-7 : Int64))) (.lit (.int (3 : Int64))))
+      [] (.lit (.int (-1 : Int64))) [] ∧
     Steps emptyAdtEnv vcgEmptyFunEnv
-      (.bin .shlInt (.lit (.int (1 : Int32))) (.lit (.int (32 : Int32))))
-      [] (.lit (.int (1 : Int32))) [] := by
+      (.bin .shlInt (.lit (.int (1 : Int64))) (.lit (.int (64 : Int64))))
+      [] (.lit (.int (1 : Int64))) [] := by
   constructor
   · exact .trans (.binVal (by rfl)) (.refl _ _)
   · exact .trans (.binVal (by rfl)) (.refl _ _)
@@ -7897,7 +7897,7 @@ def evalSValClosed : SVal → Option Expr
     | _ => none
   | .getTag v =>
     match evalSValClosed v with
-    | some (.makeData _ tag _) => some (.lit (.int (Int32.ofNat tag)))
+    | some (.makeData _ tag _) => some (.lit (.int (Int64.ofNat tag)))
     | _ => none
 
 def evalSFormClosed : SForm → Option Bool
@@ -8130,7 +8130,7 @@ private def natToHexWidth (n : Nat) (digits : Nat) : String :=
 
 /-- Export an `SVal` to SMT-LIB2 BitVec/Bool syntax (fail-closed `none` on unmodeled nodes). -/
 def svalToSmt2 : SVal → Option String
-  | .lit (.int n) => some (natToHexWidth n.toBitVec.toNat 8)
+  | .lit (.int n) => some (natToHexWidth n.toBitVec.toNat 16)
   | .lit (.int64 n) => some (natToHexWidth n.toBitVec.toNat 16)
   | .lit (.bool b) => some (if b then "true" else "false")
   | .lit (.char c) => some (natToHexWidth (c.toNat % 256) 8)
@@ -8146,8 +8146,8 @@ def svalToSmt2 : SVal → Option String
     | .bitNot => some s!"(bvnot {s})"
     | .neg64 => some s!"(bvneg {s})"
     | .bitNot64 => some s!"(bvnot {s})"
-    | .intToI64 => some s!"((_ sign_extend 32) {s})"
-    | .i64ToInt => some s!"((_ extract 31 0) {s})"
+    | .intToI64 => some s
+    | .i64ToInt => some s
     | _ => none
   | .bin op e1 e2 => do
     let s1 ← svalToSmt2 e1
@@ -8161,12 +8161,9 @@ def svalToSmt2 : SVal → Option String
     | .bitAnd | .bitAnd64 => some s!"(bvand {s1} {s2})"
     | .bitOr | .bitOr64 => some s!"(bvor {s1} {s2})"
     | .bitXor | .bitXor64 => some s!"(bvxor {s1} {s2})"
-    | .shlInt => some s!"(bvshl {s1} (bvand {s2} #x0000001f))"
-    | .shrInt => some s!"(bvashr {s1} (bvand {s2} #x0000001f))"
-    | .ushrInt => some s!"(bvlshr {s1} (bvand {s2} #x0000001f))"
-    | .shl64 => some s!"(bvshl {s1} ((_ zero_extend 32) (bvand {s2} #x0000003f)))"
-    | .shr64 => some s!"(bvashr {s1} ((_ zero_extend 32) (bvand {s2} #x0000003f)))"
-    | .ushr64 => some s!"(bvlshr {s1} ((_ zero_extend 32) (bvand {s2} #x0000003f)))"
+    | .shlInt | .shl64 => some s!"(bvshl {s1} (bvand {s2} #x000000000000003f))"
+    | .shrInt | .shr64 => some s!"(bvashr {s1} (bvand {s2} #x000000000000003f))"
+    | .ushrInt | .ushr64 => some s!"(bvlshr {s1} (bvand {s2} #x000000000000003f))"
     | .eqInt | .eq64 | .eqBool | .eqChar => some s!"(= {s1} {s2})"
     | .neInt | .ne64 | .neBool | .neChar => some s!"(not (= {s1} {s2}))"
     | .ltInt | .lt64 => some s!"(bvslt {s1} {s2})"
@@ -8197,8 +8194,7 @@ def sformToSmt2 : SForm → Option String
   | .neZero op v => do
     let s ← svalToSmt2 v
     match op with
-    | .div | .rem => some s!"(not (= {s} #x00000000))"
-    | .div64 | .rem64 => some s!"(not (= {s} #x0000000000000000))"
+    | .div | .rem | .div64 | .rem64 => some s!"(not (= {s} #x0000000000000000))"
     | _ => some "true"
   | .hasTy v ty =>
     match ty with
@@ -8224,6 +8220,7 @@ private def collectSFormSyms : SForm → List SymId
   | .and p q | .imp p q => collectSFormSyms p ++ collectSFormSyms q
 
 private def tyToSmtSort : Ty → String
+  | .int => "(_ BitVec 64)"
   | .int64 => "(_ BitVec 64)"
   | .bool => "Bool"
   | _ => "(_ BitVec 32)"
@@ -8577,7 +8574,7 @@ inductive StepUnchecked (Δ : AdtEnv) (Φ : FunEnv) : Expr → Store → Expr �
       StepUnchecked Δ Φ (.getTag (.trap t)) σ (.trap t) σ
   | getTagVal {adt : Ident} {tag : Nat} {vs : List Expr} {σ : Store} :
       (∀ v ∈ vs, IsValue v) →
-      StepUnchecked Δ Φ (.getTag (.makeData adt tag vs)) σ (.lit (.int (Int32.ofNat tag))) σ
+      StepUnchecked Δ Φ (.getTag (.makeData adt tag vs)) σ (.lit (.int (Int64.ofNat tag))) σ
   | cellNewStep {e e' : Expr} {σ σ' : Store} :
       StepUnchecked Δ Φ e σ e' σ' → StepUnchecked Δ Φ (.cellNew e) σ (.cellNew e') σ'
   | cellNewTrap {t : Trap} {σ : Store} :

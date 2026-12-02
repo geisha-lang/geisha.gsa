@@ -463,12 +463,12 @@ def main(): Void = printLn(compute())
     # 2. floatToStr exact cross-backend parity (incl. exact decimal midpoints, subnormals, max finite, & null/cap<=0 ABI guards)
     f2s_src = '''use std.option.{Option, Some, None}
 use std.str.{floatToStr, intToStr}
-extern "gs_fmt_f64" def raw_fmt_f64(f: Float, buf: Option Ptr, cap: Int): Int
+extern "gs_fmt_f64" def raw_fmt_f64(f: Float, buf: Option Ptr, cap: Int32): Int32
 pub def compute(): String = {
     let mid = 1.0 + 1.0 / 131072.0;
     let buf = ptrAllocBytes(8);
-    let n_null = raw_fmt_f64(12.25, None, 0);
-    let n_neg = raw_fmt_f64(12.25, Some(buf), -1);
+    let n_null = i32ToInt(raw_fmt_f64(12.25, None, 0i32));
+    let n_neg = i32ToInt(raw_fmt_f64(12.25, Some(buf), -1i32));
     floatToStr(0.0)
         + "|" + floatToStr(-0.0)
         + "|" + floatToStr(1.0)

@@ -166,10 +166,10 @@ private def wordIndex : Expr → Option Int
   | .lit (.int64 n) => some n.toInt
   | _ => none
 
-private def rawByte (n : UInt8) : Expr := .lit (.int (Int32.ofNat n.toNat))
+private def rawByte (n : UInt8) : Expr := .lit (.int (Int64.ofNat n.toNat))
 
 private def wordByte : Expr → Option UInt8
-  | .lit (.int n) => some (UInt8.ofNat n.toUInt32.toNat)
+  | .lit (.int n) => some (UInt8.ofNat n.toUInt64.toNat)
   | .lit (.char c) => some (UInt8.ofNat c.toNat)
   | _ => none
 
@@ -210,7 +210,7 @@ private instance (offset count : Int) (size : Nat) : Decidable (rangeFits offset
 def containerPrimitiveStep (op : ContainerPrimitive) (contents : Array Expr) :
     Option (Expr × Array Expr) :=
   match op with
-  | .length => some (.lit (.int (Int32.ofNat contents.size)), contents)
+  | .length => some (.lit (.int (Int64.ofNat contents.size)), contents)
   | .load index =>
     if 0 ≤ index ∧ index.toNat < contents.size then do
       let value ← contents[index.toNat]?
@@ -246,7 +246,7 @@ theorem arrayLen_isReadOnly {callee args contents aux value final}
     (builtin : scopeBuiltin callee = some "arrayLen")
     (evaluated : (containerPrimitive callee 0 args aux).bind
       (fun op => containerPrimitiveStep op contents) = some (value, final)) :
-    final = contents ∧ value = .lit (.int (Int32.ofNat contents.size)) := by
+    final = contents ∧ value = .lit (.int (Int64.ofNat contents.size)) := by
   cases args with
   | nil => simp [containerPrimitive, builtin] at evaluated
   | cons arg rest =>

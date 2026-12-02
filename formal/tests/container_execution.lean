@@ -3,7 +3,7 @@ import CoreGeisha.Eval
 
 open CoreGeisha
 
-private def i (n : Int32) := Expr.lit (.int n)
+private def i (n : Int64) := Expr.lit (.int n)
 private def unitValue := Expr.lit .unit
 private def lengthName := "$gs$scope$arrayLen"
 private def readName := "$gs$scope$arrayGet"
@@ -240,7 +240,7 @@ private def incFlow := OwnershipFlow.ordinary .cellSet
 private def writeFlow := OwnershipFlow.primitive writeName [(some "snapshot", 0)]
   (atoms [.var "snapshot", i 0, i 99])
 
-private theorem counterExec (env : OwnershipVariables) (before : OwnershipState Store) (count : Int32)
+private theorem counterExec (env : OwnershipVariables) (before : OwnershipState Store) (count : Int64)
     (located : coreValues.eval before.ordinary env.values (.var "counter") (.loc 0) before.ordinary)
     (read : coreValues.eval before.ordinary [] (.cellGet (.loc 0)) (i count) before.ordinary) :
     ExecuteOwnership coreValues noCalls env readCounter before before 0 0 (i count) [] := by
@@ -252,7 +252,7 @@ private theorem counterExec (env : OwnershipVariables) (before : OwnershipState 
   exact .loc _
 
 private theorem counterOpExec (env : OwnershipVariables) (before : OwnershipState Store)
-    (op : BinOp) (count : Int32) (result : Lit)
+    (op : BinOp) (count : Int64) (result : Lit)
     (read : ExecuteOwnership coreValues noCalls env readCounter before before 0 0 (i count) [])
     (operation : coreValues.eval before.ordinary [] (.bin op (i count) (i 1))
       (.lit result) before.ordinary) :
@@ -475,9 +475,9 @@ private def managedSource : OwnershipVariables := ⟨copyBindings, [("src", (0, 
 private def managedBoth : OwnershipVariables :=
   ⟨copyBindings, [("dst", (0, true)), ("src", (0, false))]⟩
 
-private def copyArgs (dstOff srcOff : Int32) :=
+private def copyArgs (dstOff srcOff : Int64) :=
   [Expr.var "dst", i dstOff, .var "src", i srcOff, i 1]
-private def copyActual (dstOff srcOff : Int32) :=
+private def copyActual (dstOff srcOff : Int64) :=
   [Expr.loc 0, i dstOff, .loc 1, i srcOff, i 1]
 private def copyProgram := Expr.block
   [.applyDir copyName (copyArgs 0 0), .applyDir byteAtName [.var "dst", i 0]]
@@ -487,7 +487,7 @@ private def copyProjected (aliases : List BoundBuffer) : OwnershipFlow :=
   ((checkOwnedExpr 128 ⟨[], [], [], some "p"⟩ (copyLayout aliases) 0 false copyProgram).getD
     { epoch := 0 }).effects
 
-private def copyFromManaged (dstOff srcOff : Int32) := OwnershipFlow.primitive copyName [(some "src", 2)]
+private def copyFromManaged (dstOff srcOff : Int64) := OwnershipFlow.primitive copyName [(some "src", 2)]
   (atoms (copyArgs dstOff srcOff))
 private def copyBetweenManaged := OwnershipFlow.primitive copyName [(some "dst", 0), (some "src", 2)]
   (atoms (copyArgs 0 0))
@@ -506,7 +506,7 @@ example : Steps (fun _ => none) copyFunctions (substMany copyBindings copyProgra
     (i 99) [i 99, i 99] :=
   (runSteps_sound (fuel := 64) (by cbv)).2
 
-private theorem copyArgValues (dstOff srcOff : Int32) :
+private theorem copyArgValues (dstOff srcOff : Int64) :
     IsValue (.tuple (copyActual dstOff srcOff)) := by
   apply IsValue.tuple
   intro v h
@@ -514,7 +514,7 @@ private theorem copyArgValues (dstOff srcOff : Int32) :
   rcases h with rfl | rfl | rfl | rfl | rfl <;> constructor
 
 private theorem executeCopyArgs (env : OwnershipVariables) (bindings : env.values = copyBindings)
-    (before : OwnershipState Store) (dstOff srcOff : Int32) :
+    (before : OwnershipState Store) (dstOff srcOff : Int64) :
     ExecuteOwnership copyValues noCalls env (atoms (copyArgs dstOff srcOff))
       before before 0 0 (.tuple (copyActual dstOff srcOff)) [] := by
   apply argsOfAtoms
@@ -528,7 +528,7 @@ private theorem executeCopyArgs (env : OwnershipVariables) (bindings : env.value
       | tuple valid => exact valid v h)
 
 /-- Resolve the source-leg range directly from the evaluated signed arguments. -/
-private theorem copySourceLeg {values : OwnershipValues Store} {store : Store} (dstOff srcOff : Int32) :
+private theorem copySourceLeg {values : OwnershipValues Store} {store : Store} (dstOff srcOff : Int64) :
     primitiveResolved values store copyName 2 (copyActual dstOff srcOff) (.readRange srcOff.toInt 1) := by
   simp [primitiveResolved, containerPrimitive, copyBuiltin, copyActual]
   rfl

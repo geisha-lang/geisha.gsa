@@ -1782,11 +1782,12 @@ private def abiUnboxedFieldsFromSet (adts : List AdtDef) (unboxedSet : List Iden
         some [.ptr]
       else
         let payloads := v0.fields ++ v1.fields
-        if payloads.isEmpty then none else some (.int :: payloads)
+        -- 4-byte `i32` ADT discriminant tag (matches `flatRev` in `src/codegen/ir.gsa`)
+        if payloads.isEmpty then none else some (.float32 :: payloads)
     | some { variants := vs, .. } =>
       if 2 ≤ vs.length && vs.length ≤ 4 then
         let payloads := vs.foldr (fun v acc => v.fields ++ acc) []
-        if payloads.isEmpty then none else some (.int :: payloads)
+        if payloads.isEmpty then none else some (.float32 :: payloads)
       else
         none
     | none => none
@@ -1840,7 +1841,7 @@ def abiTypeSizeAlign (adts : List AdtDef) (unboxedSet : List Ident)
   | _, .void => (1, 1)
   | _, .bool => (1, 1)
   | _, .char => (1, 1)
-  | _, .int => (4, 4)
+  | _, .int => (8, 8)
   | _, .float32 => (4, 4)
   | _, .int64 => (8, 8)
   | _, .float => (8, 8)

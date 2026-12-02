@@ -743,7 +743,7 @@ inductive RStep (Φ : FunEnv) (specs : List FnStackSpec) :
       RStep Φ specs (.getTag (.trap t)) ρ n (.trap t) ρ n
   | getTagVal {adt : Ident} {tag : Nat} {vs : List RExpr} {ρ : RStore} {n : RegionId} :
       (∀ v ∈ vs, IsRValue v) →
-      RStep Φ specs (.getTag (.makeData adt tag vs)) ρ n (.lit (.int (Int32.ofNat tag))) ρ n
+      RStep Φ specs (.getTag (.makeData adt tag vs)) ρ n (.lit (.int (Int64.ofNat tag))) ρ n
 
   -- Heap Cell allocation
   | cellNewStep {e e' : RExpr} {ρ ρ' : RStore} {n n' : RegionId} :

@@ -15734,7 +15734,7 @@ inductive CoPatMatchM where
   | no
   | unknown
 
-def coPatMatchStatusM : CoPatMatchM → Int32
+def coPatMatchStatusM : CoPatMatchM → Int64
   | .yes _ => 0
   | .no => 1
   | .unknown => 2
@@ -17040,7 +17040,7 @@ def specLoopCollCbSlot (qVal : Expr) : CbSlotSpec := {
     Connects verbatim `before.gs` `specLoopColl` to verbatim `after.gs` `specLoopColl$spec$19`
     (including fresh-renamed state parameters `$co$20$n`, `$co$25$fv0_0_q`, capture `$co$22$q`,
     constant callback argument `2`, and inlined `$co$26$z`) across all `n, q, acc : Int32`! -/
-theorem exact_artifact_specLoopColl_spec19_obsEquiv (n q acc : Int32)
+theorem exact_artifact_specLoopColl_spec19_obsEquiv (n q acc : Int64)
     {σ σ' : Store} {out : Expr} (hσCl : ClosedStore σ)
     (hσDom : StoreInDom (fun nm => nm == "specLoopColl") σ)
     (hout : IsTerminal out) :
@@ -17222,7 +17222,7 @@ theorem inline1_reconstructed_cls_let_obsEquiv {Δ : AdtEnv} {Φ : FunEnv}
     reconstructed inside `specLoopColl$spec$19` and STILL called as `$co$21$f(2)` in the recursive
     branch before `coOptTerm` inlines `$co$21$f(2)` and drops the dead wrapper) is observationally
     equivalent to both `afterSpecLoopCollSpec19Fd` and original `beforeSpecLoopCollFd` across all iterations! -/
-theorem specFn_body_makeCls_wrapper_obsEquiv (n q acc : Int32)
+theorem specFn_body_makeCls_wrapper_obsEquiv (n q acc : Int64)
     {σ σ' : Store} {out : Expr} (hσCl : ClosedStore σ)
     (hσDom : StoreInDom (fun nm => nm == "specLoopColl") σ)
     (hout : IsTerminal out) :

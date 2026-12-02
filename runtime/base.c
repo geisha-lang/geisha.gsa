@@ -1,6 +1,7 @@
 #include "include/gsvalue.h"
 #include "include/gc.h"
 
+#include <inttypes.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -23,10 +24,10 @@ void putChar(const char c, void *fv)
     fflush(stdout);
 }
 
-void putNumber(const int32_t n, void *fv)
+void putNumber(const int64_t n, void *fv)
 {
     (void)fv;
-    printf("%d", n);
+    printf("%" PRId64, n);
     fflush(stdout);
 }
 
@@ -115,6 +116,13 @@ void gs_match_fail(void)
 void gs_bounds_fail(int32_t idx, int32_t len)
 {
     fprintf(stderr, "Runtime error: array index %d out of bounds (length %d)\n", idx, len);
+    abort();
+}
+
+void gs_bounds_fail64(int64_t idx, int64_t len)
+{
+    fprintf(stderr, "Runtime error: array index %lld out of bounds (length %lld)\n",
+            (long long)idx, (long long)len);
     abort();
 }
 

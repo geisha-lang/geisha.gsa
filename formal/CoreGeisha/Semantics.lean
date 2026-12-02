@@ -30,8 +30,8 @@ def evalUnOp : UnOp → Lit → Option Lit
   | .bitNot64, .int64 n => some (.int64 (~~~n))
   | .negFloat, .floatBits bits => some (.floatBits (-(Float.ofBits bits)).toBits)
   | .negFloat32, .float32Bits bits => some (.float32Bits (-(Float32.ofBits bits)).toBits)
-  | .intToI64, .int n => some (.int64 (Int64.ofInt n.toInt))
-  | .i64ToInt, .int64 n => some (.int (Int32.ofInt n.toInt))
+  | .intToI64, .int n => some (.int64 n)
+  | .i64ToInt, .int64 n => some (.int n)
   | _, _ => none
 
 /-- Result of evaluating a strict binary operator on two literal values. -/
@@ -52,9 +52,9 @@ def evalBinOp : BinOp → Lit → Lit → Option BinEvalResult
   | .bitAnd, .int a, .int b => some (.val (.int (a &&& b)))
   | .bitOr, .int a, .int b => some (.val (.int (a ||| b)))
   | .bitXor, .int a, .int b => some (.val (.int (a ^^^ b)))
-  | .shlInt, .int a, .int b => some (.val (.int (a <<< (b &&& 31))))
-  | .shrInt, .int a, .int b => some (.val (.int (a >>> (b &&& 31))))
-  | .ushrInt, .int a, .int b => some (.val (.int ((a.toUInt32 >>> (b.toUInt32 &&& 31)).toInt32)))
+  | .shlInt, .int a, .int b => some (.val (.int (a <<< (b &&& 63))))
+  | .shrInt, .int a, .int b => some (.val (.int (a >>> (b &&& 63))))
+  | .ushrInt, .int a, .int b => some (.val (.int ((a.toUInt64 >>> (b.toUInt64 &&& 63)).toInt64)))
   | .eqInt, .int a, .int b => some (.val (.bool (a == b)))
   | .neInt, .int a, .int b => some (.val (.bool (a != b)))
   | .ltInt, .int a, .int b => some (.val (.bool (a < b)))
@@ -71,9 +71,9 @@ def evalBinOp : BinOp → Lit → Lit → Option BinEvalResult
   | .bitAnd64, .int64 a, .int64 b => some (.val (.int64 (a &&& b)))
   | .bitOr64, .int64 a, .int64 b => some (.val (.int64 (a ||| b)))
   | .bitXor64, .int64 a, .int64 b => some (.val (.int64 (a ^^^ b)))
-  | .shl64, .int64 a, .int b => some (.val (.int64 (a <<< (b.toUInt32.toUInt64 &&& 63).toInt64)))
-  | .shr64, .int64 a, .int b => some (.val (.int64 (a >>> (b.toUInt32.toUInt64 &&& 63).toInt64)))
-  | .ushr64, .int64 a, .int b => some (.val (.int64 ((a.toUInt64 >>> (b.toUInt32.toUInt64 &&& 63)).toInt64)))
+  | .shl64, .int64 a, .int b => some (.val (.int64 (a <<< (b &&& 63))))
+  | .shr64, .int64 a, .int b => some (.val (.int64 (a >>> (b &&& 63))))
+  | .ushr64, .int64 a, .int b => some (.val (.int64 ((a.toUInt64 >>> (b.toUInt64 &&& 63)).toInt64)))
   | .eq64, .int64 a, .int64 b => some (.val (.bool (a == b)))
   | .ne64, .int64 a, .int64 b => some (.val (.bool (a != b)))
   | .lt64, .int64 a, .int64 b => some (.val (.bool (a < b)))
@@ -287,7 +287,7 @@ inductive StepConcPrim (pool : ConcPool) : ConcPrim → List Expr → Expr → C
       pool.mvars[mid]? = some none →
       IsValue v →
       StepConcPrim pool .mvarPut [.syncRef .mvar mid, v] (.lit .unit) (.putMVar mid v)
-  | chanNew (τ : Ty) (n : Int32) :
+  | chanNew (τ : Ty) (n : Int64) :
       StepConcPrim pool (.chanNew τ) [.lit (.int n)]
         (.syncRef .chan pool.chans.length) (.allocChan n.toInt.toNat)
   | chanSendClosed {cid : Nat} {ch : ChanState} {v : Expr} :
@@ -487,7 +487,7 @@ inductive Step (Δ : AdtEnv) (Φ : FunEnv) (pool : ConcPool) :
       Step Δ Φ pool (.getTag (.trap t)) σ (.trap t) σ .none
   | getTagVal {adt : Ident} {tag : Nat} {vs : List Expr} {σ : Store} :
       (∀ v ∈ vs, IsValue v) →
-      Step Δ Φ pool (.getTag (.makeData adt tag vs)) σ (.lit (.int (Int32.ofNat tag))) σ .none
+      Step Δ Φ pool (.getTag (.makeData adt tag vs)) σ (.lit (.int (Int64.ofNat tag))) σ .none
 
   -- Mutable Cell store operations
   | cellNewStep {e e' : Expr} {σ σ' : Store} {eff : ConcEff} :

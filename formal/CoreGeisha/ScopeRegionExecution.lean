@@ -262,7 +262,7 @@ inductive ExecuteRegion (host : RegionHost σ) (callees : RegionCallees)
       ExecuteRegion host callees adts masks heap handles env expr start finish (.values [value]) history →
       resident finish value = some node →
       ExecuteRegion host callees adts masks heap handles env (.tag expr) start finish
-        (.values [.ordinary (.lit (.int (Int32.ofNat node.tag)))]) history
+        (.values [.ordinary (.lit (.int (Int64.ofNat node.tag)))]) history
   | yes :
       ExecuteRegion host callees adts masks heap handles env test start mid (.values [.ordinary (.lit (.bool true))]) a →
       ExecuteRegion host callees adts masks heap handles env yes mid finish result b →

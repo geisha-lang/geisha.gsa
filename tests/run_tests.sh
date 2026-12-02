@@ -209,7 +209,7 @@ def main() = {
 }
 EOF
 "$GEISHA_BIN" -o "$TMP_DIR/t2_ops" "$TMP_DIR/t2_ops.gsa"
-assert_eq "concepts_custom_and_bitwise_ops" "3|1099511628031|15|-1|8|4|34" "$("$TMP_DIR/t2_ops")"
+assert_eq "concepts_custom_and_bitwise_ops" "3|1099511628031|68719476735|-1|8|4|34" "$("$TMP_DIR/t2_ops")"
 
 # 3. C `extern` FFI + Float IEEE-754 Bit Intrinsics
 cat > "$TMP_DIR/t3_ffi.gsa" << 'EOF'
@@ -712,12 +712,12 @@ WebAssembly.instantiate(bytes, {
   ex = instance.exports;
   mem = ex.memory;
   ex.__geisha_init();
-  const c = ex.bump(5);
+  const c = ex.bump(5n);
   const resPtr = ex.handle_json(writeStr("{\"name\":\"Tingfeng\"}"));
   const res = readStr(resPtr);
   const syncOk = (notified === res ? "sync" : "diff");
   const clsRes = readStr(ex.float_closure_probe(writeStr("card"), 25.0, 4.5));
-  const capRes = ex.scoped_capture_probe(7, 5);
+  const capRes = ex.scoped_capture_probe(7n, 5n);
   // Verify frame-boundary mark-sweep GC reclaims transient garbage while preserving global Cell root
   let totalReclaimed = 0;
   for (let i = 0; i < 200; i++) {
@@ -726,8 +726,8 @@ WebAssembly.instantiate(bytes, {
     totalReclaimed += ex.gs_wasm_gc_collect();
   }
   const liveAfter = ex.gs_wasm_heap_live();
-  const c2 = ex.bump(1);
-  const gcOk = (totalReclaimed > 20000 && liveAfter < 4096 && c2 === 16) ? "gc-ok" : ("gc-bad:" + totalReclaimed + ":" + liveAfter + ":" + c2);
+  const c2 = ex.bump(1n);
+  const gcOk = (totalReclaimed > 20000 && liveAfter < 4096 && c2 === 16n) ? "gc-ok" : ("gc-bad:" + totalReclaimed + ":" + liveAfter + ":" + c2);
   console.log(c + "|" + res + "|" + syncOk + "|" + clsRes + "|" + capRes + "|" + gcOk);
 });
 ' "$TMP_DIR/t12_wasm.wasm")"
@@ -1449,7 +1449,7 @@ EOF
 cat > "$TMP_DIR/t20_noalloc.gsa" << 'EOF'
 use std.str.intToStr
 
-extern noalloc "dot_i8_kernel" def c_dot_i8(a: Ptr, b: Ptr, n: Int): Int
+extern noalloc "dot_i8_kernel" def c_dot_i8(a: Ptr, b: Ptr, n: Int32): Int32
 
 def runDot(): Int = {
     let a = ptrAllocBytes(4);
@@ -1458,7 +1458,7 @@ def runDot(): Int = {
     ptrSetByte(a, 2, 5);  ptrSetByte(a, 3, 4);
     ptrSetByte(b, 0, 10); ptrSetByte(b, 1, 7);   // 30 - 14 + 10 + 12 = 38
     ptrSetByte(b, 2, 2);  ptrSetByte(b, 3, 3);
-    c_dot_i8(a, b, 4)
+    i32ToInt(c_dot_i8(a, b, 4i32))
 }
 
 def main(): Void = printLn(intToStr(runDot()))
@@ -1628,11 +1628,11 @@ if awk '/define .*@makeView\(/,/^}/' "$TMP_DIR/t23_unbox.ll" | grep -q "gc_alloc
     echo "FAIL [transparent_adt_unbox_ir]: makeView should not call gc_alloc for small non-recursive ADT" >&2
     exit 1
 fi
-if ! awk '/define .*@makeView\(/,/^}/' "$TMP_DIR/t23_unbox.ll" | grep -q "insertvalue { ptr, i32, i32 }"; then
-    echo "FAIL [transparent_adt_unbox_ir]: expected flat LLVM struct { ptr, i32, i32 } for BytesView" >&2
+if ! awk '/define .*@makeView\(/,/^}/' "$TMP_DIR/t23_unbox.ll" | grep -q "insertvalue { ptr, i64, i64 }"; then
+    echo "FAIL [transparent_adt_unbox_ir]: expected flat LLVM struct { ptr, i64, i64 } for BytesView" >&2
     exit 1
 fi
-echo "PASS [transparent_adt_unbox_ir]: BytesView compiled to zero-alloc flat { ptr, i32, i32 }"
+echo "PASS [transparent_adt_unbox_ir]: BytesView compiled to zero-alloc flat { ptr, i64, i64 }"
 PASS=$((PASS + 1))
 "$GEISHA_BIN" -o "$TMP_DIR/t23_unbox" "$TMP_DIR/t23_unbox.gsa"
 assert_eq "transparent_adt_unbox_exec" "42|100|cand-42|63" "$("$TMP_DIR/t23_unbox")"
@@ -2815,14 +2815,14 @@ def main(): Void = {
     // 3. Compile-time ObjC method encoding derivation & verification
     let encFn = objcMethodEncoding(objcDrawImp);
     let encFp = objcMethodEncoding(fp);
-    let encChecked = objcCheckEncoding(fp, "i@:{CGRect={CGPoint=dd}{CGSize=dd}}fB");
+    let encChecked = objcCheckEncoding(fp, "q@:{CGRect={CGPoint=dd}{CGSize=dd}}fB");
 
     printLn(v1 + "|" + (if (ok1 && !ok1After) "genok" else "genbad") + "|" + staleTag + "|" + liveTag + "|" + intToStr(st) + "|" + encFn + "|" + (if (encFn == encFp && encFp == encChecked) "encok" else "encbad"))
 }
 EOF
 "$GEISHA_BIN" "$TMP_DIR/t34b_ffi_safety.gsa" -o "$TMP_DIR/t34b_ffi_safety"
 T34B_OUT=$("$TMP_DIR/t34b_ffi_safety")
-T34B_EXP="alpha|genok|none|beta|41|i@:{CGRect={CGPoint=dd}{CGSize=dd}}fB|encok"
+T34B_EXP="alpha|genok|none|beta|41|q@:{CGRect={CGPoint=dd}{CGSize=dd}}fB|encok"
 if [ "$T34B_OUT" != "$T34B_EXP" ]; then
     echo "FAIL [ffi_safety]: got '$T34B_OUT', expected '$T34B_EXP'" >&2
     exit 1
@@ -3565,7 +3565,7 @@ PY
 fi
 
 # Negative lex/parse checks for malformed radix & separator literals
-for bad_lit in "0x" "0o78" "0b102" "123_" "0x1_0000_0000"; do
+for bad_lit in "0x" "0o78" "0b102" "123_" "0x1_0000_0000_0000_0000" "0x1_0000_0000i32"; do
     cat > "$TMP_DIR/t36_bad_lit.gsa" << EOF
 def main(): Int = $bad_lit
 EOF
@@ -3761,12 +3761,12 @@ if [ "$IS_WIN" = "0" ] && command -v lldb >/dev/null 2>&1; then
         "t37_dwarf.gsa:24" \
         "t37_dwarf.gsa:32" \
         "t37_dwarf.gsa:54" \
-        "(int) offset = 11" \
-        "(int) x = 5" \
-        "(int) w = 3" \
-        "(int) h = 4" \
-        "(int) da = 11" \
-        "(int) db = 22" \
+        "(long) offset = 11" \
+        "(long) x = 5" \
+        "(long) w = 3" \
+        "(long) h = 4" \
+        "(long) da = 11" \
+        "(long) db = 22" \
         "px = 10, py = 20" \
         "\"hello geisha\"" \
         "Vec(len=3) [100, 200, 300]" \
@@ -4834,7 +4834,7 @@ EOF
                 const s = await WebAssembly.instantiate(fs.readFileSync(process.argv[2]), { env: {} });
                 const hasDefaultGc = typeof d.instance.exports.gs_wasm_gc_collect === "function" && typeof d.instance.exports.gs_wasm_alloc === "function";
                 const noSlimGc = s.instance.exports.gs_wasm_gc_collect === undefined;
-                console.log([d.instance.exports.add(19, 23), s.instance.exports.add(19, 23), hasDefaultGc, noSlimGc].join("|"));
+                console.log([d.instance.exports.add(19n, 23n), s.instance.exports.add(19n, 23n), hasDefaultGc, noSlimGc].join("|"));
             })();
         ' "$TMP_DIR/t37_add_default.wasm" "$TMP_DIR/t37_add_slim.wasm")"
         assert_eq "wasm32_size_mode_and_compat" "42|42|true|true" "$T37_WASM_OUT"
@@ -4964,8 +4964,8 @@ def testUtf8RawByteSliceAndFromBytes(): String = {
 }
 
 def main(): Void = {
-    let wrap = 2147483647 + 1;
-    let minDiv = (-2147483647 - 1) / -1;
+    let wrap = 9223372036854775807 + 1;
+    let minDiv = (-9223372036854775807 - 1) / -1;
     let tco = sumTail(100000, intToI64(0));
     let add10 = makeAdder(10);
     let cjkBytes = strLen("你好");
@@ -5003,27 +5003,27 @@ EOF
         echo "FAIL [js_dts_missing]: expected $TMP_DIR/t37_js.d.ts" >&2
         exit 1
     fi
-    if ! grep -q "export declare function area(" "$TMP_DIR/t37_js.d.ts" || ! grep -q "export declare function constFirst(x: number, _: number, __2: number)" "$TMP_DIR/t37_js.d.ts" || ! grep -q "export type Shape" "$TMP_DIR/t37_js.d.ts" || ! grep -q "readonly w: number" "$TMP_DIR/t37_js.d.ts"; then
+    if ! grep -q "export declare function area(" "$TMP_DIR/t37_js.d.ts" || ! grep -q "export declare function constFirst(x: bigint, _: bigint, __2: bigint)" "$TMP_DIR/t37_js.d.ts" || ! grep -q "export type Shape" "$TMP_DIR/t37_js.d.ts" || ! grep -q "readonly w: bigint" "$TMP_DIR/t37_js.d.ts"; then
         echo "FAIL [js_dts_content]: unexpected .d.ts content:" >&2
         cat "$TMP_DIR/t37_js.d.ts" >&2
         exit 1
     fi
     T37_JS_MAIN="$(node "$TMP_DIR/t37_js.mjs")"
-    assert_eq "js_target_main_semantics" '-2147483648|-2147483648|5000050000|42|6|9|12|{"k":[1,true,"ok"]}|1105|fOk|1234|9|77|450000|1:eq:3:255:0:65' "$T37_JS_MAIN"
+    assert_eq "js_target_main_semantics" '-9223372036854775808|-9223372036854775808|5000050000|42|6|9|12|{"k":[1,true,"ok"]}|1105|fOk|1234|9|77|450000|1:eq:3:255:0:65' "$T37_JS_MAIN"
 
     T37_JS_EXPORTS="$(node --input-type=module -e '
         import * as mod from "'"${FILE_URL_PREFIX}$TMP_DIR"'/t37_js.mjs";
-        const pt = mod.makePoint(5, 6);
-        const a1 = mod.area({ $: 0, _0: 4 });
+        const pt = mod.makePoint(5n, 6n);
+        const a1 = mod.area({ $: 0, _0: 4n });
         const a2 = mod.area({ $: 1, w: pt.x, h: pt.y });
         const jr = mod.jsonRoundtrip("{\"msg\":\"é你好\"}");
         const cb = mod.applyStrCallback((s) => (typeof s) + ":" + s + ":" + s.length);
-        const ma = [1, 2];
-        mod.setFirstInt(ma, 42);
+        const ma = [1n, 2n];
+        mod.setFirstInt(ma, 42n);
         const msa = ["old"];
         mod.setFirstStr(msa, "é");
         const cnt = mod.makeCounter();
-        console.log([pt.x, pt.y, a1, a2, mod.constFirst(88, 1, 2), jr, cb, ma[0], msa[0], cnt(), cnt()].join("|"));
+        console.log([pt.x, pt.y, a1, a2, mod.constFirst(88n, 1n, 2n), jr, cb, ma[0], msa[0], cnt(), cnt()].join("|"));
     ')"
     # Note: importing module auto-runs main() first line, so check last line
     T37_JS_EXP_LAST="$(printf "%s\n" "$T37_JS_EXPORTS" | tail -n 1)"
@@ -5117,7 +5117,7 @@ EOF
     fi
     T37_PROJ_JS_OUT="$(node --input-type=module -e '
         import { doubleIt } from "'"${FILE_URL_PREFIX}$JS_PROJ"'/build/t37_js_proj.mjs";
-        console.log(String(doubleIt(21)));
+        console.log(String(doubleIt(21n)));
     ')"
     assert_eq "js_pkg_build_target_js" "42" "$T37_PROJ_JS_OUT"
 
@@ -6269,7 +6269,7 @@ def main(): Void = {
                 Ok(cp) -> {
                     let ir = emitProgramLlvmIrForTarget(cp, false, "x86_64", "windows", Nil, false, None);
                     let okBox8 = containsSub(ir, "declare i64 @c_box8(i64)");
-                    let okVec3 = containsSub(ir, "declare void @c_vec3(ptr sret({ i32, i32, i32 }) align 4, ptr)");
+                    let okVec3 = containsSub(ir, "declare void @c_vec3(ptr sret({ i64, i64, i64 }) align 8, ptr)");
                     let okPair16 = containsSub(ir, "declare void @c_pair16(ptr sret({ double, double }) align 8, ptr)");
                     let noByval = !containsSub(ir, "byval(");
                     let noSetjmp = !containsSub(ir, "@_setjmp");
@@ -6594,27 +6594,27 @@ EOF
 "$ABS_GEISHA_42" --runtime "$ABS_RT_42" -o "$TMP_DIR/t42_rt_perf" "$TMP_DIR/t42_rt_perf.gsa"
 assert_eq "par_tabulate_small_and_gc_coalesce" "4000" "$("$TMP_DIR/t42_rt_perf")"
 
-echo "[Test 43] Strict 32-bit Int literal diagnostics & cross-module Core leaf inlining / SIMD fabs..."
+echo "[Test 43] Strict 64-bit Int literal diagnostics & cross-module Core leaf inlining / SIMD fabs..."
 cat > "$TMP_DIR/t43_bad_int1.gsa" << 'EOF'
-def main(): Void = { let x = 3000000000; let _ = x; () }
+def main(): Void = { let x = 9223372036854775808; let _ = x; () }
 EOF
 cat > "$TMP_DIR/t43_bad_int2.gsa" << 'EOF'
 def main(): Void = { let x = 18446744073709551616; let _ = x; () }
 EOF
 cat > "$TMP_DIR/t43_bad_int3.gsa" << 'EOF'
-def main(): Void = { let x = -2147483649; let _ = x; () }
+def main(): Void = { let x = -9223372036854775809; let _ = x; () }
 EOF
 for bf in "$TMP_DIR/t43_bad_int1.gsa" "$TMP_DIR/t43_bad_int2.gsa" "$TMP_DIR/t43_bad_int3.gsa"; do
     set +e
     T43_ERR="$("$GEISHA_BIN" check "$bf" 2>&1)"
     T43_RC=$?
     set -e
-    if [ "$T43_RC" -eq 0 ] || ! printf "%s" "$T43_ERR" | grep -q "out of 32-bit Int range" || ! printf "%s" "$T43_ERR" | grep -q "append '.0' for Float"; then
-        echo "FAIL [strict_int32_literal_diag]: expected range error with hint for $bf, got rc=$T43_RC: $T43_ERR" >&2
+    if [ "$T43_RC" -eq 0 ] || ! printf "%s" "$T43_ERR" | grep -q "out of 64-bit"; then
+        echo "FAIL [strict_int64_literal_diag]: expected 64-bit range error for $bf, got rc=$T43_RC: $T43_ERR" >&2
         exit 1
     fi
 done
-echo "PASS [strict_int32_literal_diag]: out-of-range decimal integer literals rejected with span hint"
+echo "PASS [strict_int64_literal_diag]: out-of-range decimal integer literals rejected with span hint"
 PASS=$((PASS + 1))
 
 cat > "$TMP_DIR/t43_leaf_simd.gsa" << 'EOF'
@@ -6797,7 +6797,7 @@ const memImports = WebAssembly.Module.imports(mod).filter(i => i.kind === "memor
 if (memExports.length !== 0 || memImports.length !== 0) {
     throw new Error("Expected zero linear memory in WasmGC module");
 }
-console.log(add(19, 23) + "|" + greet("WasmGC") + "|" + gcStress(10000));
+console.log(add(19n, 23n) + "|" + greet("WasmGC") + "|" + gcStress(10000n));
 ' "$TMP_DIR/t44_wasmgc.mjs" "$TMP_DIR/t44_wasmgc.wasm")"
 WGC_MAIN_LINE="$(printf '%s\n' "$WGC_OUT" | sed -n '1p')"
 WGC_HOST_LINE="$(printf '%s\n' "$WGC_OUT" | sed -n '2p')"
@@ -6852,7 +6852,7 @@ const fs = require('fs');
 const bytes = fs.readFileSync('$WGC_PROJ/build/wgc_bench.wasm');
 const mod = new WebAssembly.Module(bytes);
 const inst = new WebAssembly.Instance(mod);
-console.log(inst.exports.runBench(5) + '|' + bytes.length);
+console.log(inst.exports.runBench(5n) + '|' + bytes.length);
 ")"
 WGC_RAW_VAL="$(printf '%s' "$WGC_RAW_RES" | cut -d'|' -f1)"
 WGC_RAW_SZ="$(printf '%s' "$WGC_RAW_RES" | cut -d'|' -f2)"
@@ -6863,9 +6863,9 @@ import { pathToFileURL } from 'url';
 const mod = await import(pathToFileURL('$WGC_PROJ/build/wgc_bench.mjs').href);
 const wasmMod = new WebAssembly.Module(fs.readFileSync('$WGC_PROJ/build/wgc_bench.wasm'));
 mod.instantiateSync(wasmMod);
-const r1 = mod.runBench(5);
+const r1 = mod.runBench(5n);
 await mod.instantiate(wasmMod);
-const r2 = mod.runBench(5);
+const r2 = mod.runBench(5n);
 console.log(r1 + '|' + r2 + '|' + (mod.wasmExports !== null));
 ")"
 assert_eq "wasmgc_module_instantiate" "1152|1152|true" "$WGC_MOD_RES"
@@ -6959,7 +6959,7 @@ PASS=$((PASS + 1))
 
 # 44c. WasmGC edge regressions: ptrOffset64/scopedPtrOffset64 overflow trap, raw fd_write UTF-8 byte preservation, reserved export collision diag, and #/% output filenames
 cat > "$TMP_DIR/t44_edge.gsa" << 'EOF'
-extern "gs_sys_fd_write" def raw_write(fd: Int, buf: String, n: Int64): Int64
+extern "gs_sys_fd_write" def raw_write(fd: Int32, buf: String, n: Int64): Int64
 
 pub def testOffset64Valid(): Int = {
     let p = ptrAllocBytes(16);
@@ -6983,7 +6983,7 @@ pub def testScopedOffset64Overflow(): Int = {
     })
 }
 
-pub def writeHalfUtf8(): Int64 = raw_write(1, "é", intToI64(1))
+pub def writeHalfUtf8(): Int64 = raw_write(1i32, "é", intToI64(1))
 
 def main(): Void = ()
 EOF
@@ -8079,7 +8079,7 @@ def main(): Void = {
             let chunk32: U8x32 = simdLoadScoped(p, intToI64(off));
             let mFull = bitmask(matchByteSet32(bsFull, chunk32));
             let mInv = bitmask(matchByteSet32(bsInv, chunk32));
-            if ((mFull ^ mInv) != -1) cellSet(bad, cellGet(bad) + 1) else ();
+            if ((mFull ^ mInv) != 0xFFFFFFFF) cellSet(bad, cellGet(bad) + 1) else ();
             let j = cellNew(0);
             while (cellGet(j) < 32) {
                 let lane = cellGet(j);
@@ -8207,7 +8207,7 @@ def main(): Void = {
 }
 EOF
 
-EXPECTED_SIMD="5|5|9|1399|120|36.0|21.0|8|105|254|305419896|0|29,5,17|33|21|28|1|56|2147483647,-2147483648,42,-42|-1,123,-1,0|2147483647,-2147483648|65536,2147483647,-1|65535,0|1.0,16785410.0,16785410.0,16785408.0,16785408.0,1.0,1.0,18014398777917444.0,18014398777917444.0,1,1,1|3.5,3.5,3.5|0.0"
+EXPECTED_SIMD="5|5|9|1399|120|36.0|21.0|8|105|254|305419896|0|29,5,17|33|21|28|1|88|2147483647,-2147483648,42,-42|4294967295,123,4294967295,0|2147483647,-2147483648|65536,2147483647,4294967295|65535,0|1.0,16785410.0,16785410.0,16785408.0,16785408.0,1.0,1.0,18014398777917444.0,18014398777917444.0,1,1,1|3.5,3.5,3.5|0.0"
 
 "$GEISHA_BIN" -e -o "$TMP_DIR/t48_std_simd.ll" "$TMP_DIR/t48_std_simd.gsa"
 T48_SCAN_FN="$(sed -n '/^define .*@scanQuoteOrSlash16(/,/^}/p' "$TMP_DIR/t48_std_simd.ll")"
@@ -8338,7 +8338,7 @@ def main(): Void = {
 }
 EOF
     "$GEISHA_BIN" --contracts=check --target wasm-gc -o "$TMP_DIR/t48_wgc_simd_str_contracts.wasm" "$TMP_DIR/t48_wgc_simd_str_contracts.gsa"
-    assert_eq "std_simd_with_str_ptr_contracts_wasmgc" "162|6|56" "$(node "$TMP_DIR/t48_wgc_simd_str_contracts.mjs")"
+    assert_eq "std_simd_with_str_ptr_contracts_wasmgc" "162|6|88" "$(node "$TMP_DIR/t48_wgc_simd_str_contracts.mjs")"
 
     cat > "$TMP_DIR/t48_wgc_unsupported.gsa" << 'EOF'
 def main(): Void = __concSleepMs(1)
@@ -9152,22 +9152,22 @@ assert_eq "cli_src_root_subdir_isolated_from_bad_lock" "sibling" "$("$TMP_DIR/t5
 assert_eq "cli_src_root_explicit_pkg_overrides_bad_lock" "dependency" "$("$TMP_DIR/t51_pkg_override$EXE_EXT")"
 rm -f "$TMP_DIR/t51_anc/geisha.lock"
 
-# Diagnostic spans & overflow hints: `-2147483649` full span, `[1,2147483648]` overflow hint, `open m.` EOF ident
+# Diagnostic spans & overflow hints: `-9223372036854775809` full span, `[1,2147483648]` `Int32` overflow hint, `open m.` EOF ident
 cat > "$TMP_DIR/t51_neg_ovf.gsa" << 'EOF'
-pub def x = -2147483649
+pub def x = -9223372036854775809
 EOF
 T51_NEG_DIAG="$("$GEISHA_BIN" check "$TMP_DIR/t51_neg_ovf.gsa" 2>&1 || true)"
 case "$T51_NEG_DIAG" in
-    *"near: -2147483649"*) ;;
-    *) echo "FAIL [neg_int_overflow_span]: expected 'near: -2147483649', got: $T51_NEG_DIAG" >&2; exit 1 ;;
+    *"near: -9223372036854775809"*) ;;
+    *) echo "FAIL [neg_int_overflow_span]: expected 'near: -9223372036854775809', got: $T51_NEG_DIAG" >&2; exit 1 ;;
 esac
 cat > "$TMP_DIR/t51_list_ovf.gsa" << 'EOF'
-pub def x = [1, 2147483648]
+pub def x: List Int32 = [1i32, 2147483648]
 EOF
 T51_LIST_DIAG="$("$GEISHA_BIN" check "$TMP_DIR/t51_list_ovf.gsa" 2>&1 || true)"
 case "$T51_LIST_DIAG" in
-    *"out of 32-bit Int range"*"parseInt64"*) ;;
-    *) echo "FAIL [list_int_overflow_hint]: expected overflow + parseInt64 hint, got: $T51_LIST_DIAG" >&2; exit 1 ;;
+    *"out of 32-bit"*) ;;
+    *) echo "FAIL [list_int_overflow_hint]: expected 32-bit overflow diagnostic, got: $T51_LIST_DIAG" >&2; exit 1 ;;
 esac
 cat > "$TMP_DIR/t51_open_dot.gsa" << 'EOF'
 open m.
@@ -9329,13 +9329,13 @@ assert_eq "array_get_parameter_effects" "PARAM_ESCAPE_OK" "$("$TMP_DIR/param_esc
 # Scoped array/string lowering and escape boundaries.
 "$GEISHA_BIN" -e -o "$TMP_DIR/scope_alloc.ll" tests/scope_alloc.gsa
 FIXED_SCOPE_IR="$(sed -n '/^define .*@fixedScratch(/,/^}/p' "$TMP_DIR/scope_alloc.ll")"
-assert_eq "scoped_fixed_slot" 1 "$(printf '%s\n' "$FIXED_SCOPE_IR" | grep -c 'alloca \[7 x i64\]')"
+assert_eq "scoped_fixed_slot" 1 "$(printf '%s\n' "$FIXED_SCOPE_IR" | grep -c 'alloca \[13 x i64\]')"
 "$GEISHA_BIN" --no-main --boot-sym scope_boot -e -o "$TMP_DIR/scope_boot.ll" tests/scope_alloc.gsa
 BOOT_SCOPE_IR="$(sed -n '/^define .*@__geisha_init(/,/^}/p' "$TMP_DIR/scope_boot.ll")"
-assert_eq "custom_boot_main_planned_storage" 1 "$(printf '%s\n' "$BOOT_SCOPE_IR" | grep -c 'alloca \[7 x i64\]')"
+assert_eq "custom_boot_main_planned_storage" 1 "$(printf '%s\n' "$BOOT_SCOPE_IR" | grep -c 'alloca \[13 x i64\]')"
 grep -q '^define void @scope_boot()' "$TMP_DIR/scope_boot.ll"
 TAIL_SCOPE_IR="$(sed -n '/^define .*@countTail(/,/^}/p' "$TMP_DIR/scope_alloc.ll")"
-if ! printf '%s\n' "$TAIL_SCOPE_IR" | grep -q 'tail call i32 @countTail('; then
+if ! printf '%s\n' "$TAIL_SCOPE_IR" | grep -q 'tail call i64 @countTail('; then
     echo "FAIL [scoped_tail_call]: countTail lost its tail call" >&2
     exit 1
 fi
@@ -9363,7 +9363,7 @@ assert_eq "scoped_aggregate_pointer_write_barrier" 1 "$(printf '%s\n' "$DIRTY_AG
 POINTER_ESCAPE_IR="$(sed -n '/^define .*@escaping(/,/^}/p' "$TMP_DIR/pointer_scope.ll")"
 assert_eq "escaping_pointer_array_keeps_gc_storage" 1 "$(printf '%s\n' "$POINTER_ESCAPE_IR" | grep -c 'call ptr @gc_alloc(')"
 POINTER_TAIL_IR="$(sed -n '/^define .*@tail(/,/^}/p' "$TMP_DIR/pointer_scope.ll")"
-printf '%s\n' "$POINTER_TAIL_IR" | grep -q 'tail call i32 @tail('
+printf '%s\n' "$POINTER_TAIL_IR" | grep -q 'tail call i64 @tail('
 if printf '%s\n' "$POINTER_TAIL_IR" | grep -q '@gs_scoped_ptr_'; then
     echo "FAIL [scoped_pointer_tail_call]: a live array would cross the tail call" >&2
     exit 1
@@ -9418,7 +9418,7 @@ def main(): Void = {
 EOF
     "$GEISHA_BIN" --target wasm32 -e -o "$TMP_DIR/scope_wasm.ll" "$TMP_DIR/scope_wasm.gsa"
     WASM_INIT_IR="$(sed -n '/^define .*@__geisha_init(/,/^}/p' "$TMP_DIR/scope_wasm.ll")"
-    assert_eq "wasm32_main_planned_storage" 1 "$(printf '%s\n' "$WASM_INIT_IR" | grep -c 'alloca \[7 x i64\]')"
+    assert_eq "wasm32_main_planned_storage" 1 "$(printf '%s\n' "$WASM_INIT_IR" | grep -c 'alloca \[13 x i64\]')"
     grep -q 'call ptr @gs_scoped_ptr_alloc' "$TMP_DIR/scope_wasm.ll"
     if grep -q '@gs_scoped_ptr_free' "$TMP_DIR/scope_wasm.ll"; then
         echo "FAIL [wasm32_pointer_array_fallback]: wasm32 IR contains native pointer-array release" >&2
@@ -9430,19 +9430,19 @@ EOF
         WebAssembly.instantiate(fs.readFileSync(process.argv[1]), { env: { gs_log() {} } })
             .then(({ instance: { exports: x } }) => {
                 x.__geisha_init();
-                if (x.initProbe() !== 49 || x.probe(12) !== 15) process.exit(1);
+                if (x.initProbe() !== 49n || x.probe(12n) !== 15n) process.exit(1);
                 const initial = x.memory.buffer.byteLength;
                 for (let n = 128; n <= 4096; n += 2) {
-                    if (x.probe(n) !== n + 3) process.exit(1);
+                    if (x.probe(BigInt(n)) !== BigInt(n + 3)) process.exit(1);
                 }
                 const used = x.memory.buffer.byteLength;
                 if (used - initial > 4 * 65536) process.exit(1);
                 for (let i = 0; i < 200; i++) {
-                    if (x.probe(4096) !== 4099) process.exit(1);
+                    if (x.probe(4096n) !== 4099n) process.exit(1);
                 }
                 const scopedReused = used === x.memory.buffer.byteLength;
                 for (let i = 0; i < 20; i++) {
-                    if (x.pointerProbe(17) !== 7) process.exit(1);
+                    if (x.pointerProbe(17n) !== 7n) process.exit(1);
                     x.gs_wasm_gc_collect();
                 }
                 console.log(scopedReused ? "reused" : "grew");
@@ -9463,7 +9463,7 @@ PASS=$((PASS + 1))
 
 "$GEISHA_BIN" -e -o "$TMP_DIR/owned_container.ll" tests/owned_container.gsa
 OWNED_IR="$(sed -n '/^define .*@scalarGrowth(/,/^}/p' "$TMP_DIR/owned_container.ll")"
-assert_eq "compact_container_slots" 1 "$(printf '%s\n' "$OWNED_IR" | grep -c 'alloca { { i64, ptr }, { i64, i32 } }')"
+assert_eq "compact_container_slots" 1 "$(printf '%s\n' "$OWNED_IR" | grep -c 'alloca { { i64, ptr }, { i64, i64 } }')"
 assert_eq "owned_container_exit_release" 1 "$(printf '%s\n' "$OWNED_IR" | grep -c 'call void @gs_scoped_free')"
 RESIZE_IR="$(sed -n '/^define .*\$gs\$owned\$0\$0\$addPocket/,/^}/p' "$TMP_DIR/owned_container.ll")"
 assert_eq "owned_container_resize_release" 1 "$(printf '%s\n' "$RESIZE_IR" | grep -c 'call void @gs_scoped_free')"
@@ -9530,7 +9530,7 @@ if command -v node >/dev/null 2>&1; then
             WebAssembly.instantiate(fs.readFileSync(process.argv[1]), { env: { gs_log() {} } })
                 .then(({ instance }) => {
                     instance.exports.__geisha_init();
-                    console.log(instance.exports.portableRegionScore(7));
+                    console.log(String(instance.exports.portableRegionScore(7n)));
                 });
         ' "$TMP_DIR/portable_region_w32.wasm")"
         assert_eq "portable_region_wasm32" 199 "$REGION_W32"
@@ -9539,7 +9539,7 @@ fi
 
 # Generic maps: collision chains, tombstones, alias APIs, and exact hash parity.
 "$GEISHA_BIN" --contracts=check --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/generic_map$EXE_EXT" tests/generic_map.gsa
-MAP_EXPECTED='1|754955950'
+MAP_EXPECTED='1|886618023'
 assert_eq "map_native" "$MAP_EXPECTED" "$(GEISHA_GC_HEAP_WORDS=4096 "$TMP_DIR/generic_map$EXE_EXT")"
 if command -v node >/dev/null 2>&1; then
     "$GEISHA_BIN" --contracts=check --target js -o "$TMP_DIR/generic_map_js.mjs" tests/generic_map.gsa
@@ -9590,7 +9590,7 @@ if command -v node >/dev/null 2>&1; then
             const fs = require("node:fs");
             WebAssembly.instantiate(fs.readFileSync(process.argv[1]), { env: { gs_log() {} } }).then(({ instance }) => {
                 instance.exports.__geisha_init();
-                console.log(instance.exports.autoBorrowSmoke());
+                console.log(String(instance.exports.autoBorrowSmoke()));
             });
         ' "$TMP_DIR/auto_borrow_w32.wasm")"
         assert_eq "auto_borrow_wasm32" 1 "$AB_W32"
@@ -10175,7 +10175,7 @@ def sumWithLocalCell(n: Int, acc: Int): Int =
 def main(): Void = printLn(intToStr(sumWithLocalCell(200000, 0)))
 EOF
 "$GEISHA_BIN" -O2 --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/t_pr2_stack_tco$EXE_EXT" "$TMP_DIR/t_pr2_stack_tco.gsa"
-assert_eq "pr2_stack_alloc_tco_O2" "-1474736480" "$( (ulimit -s 512 2>/dev/null || true; "$TMP_DIR/t_pr2_stack_tco$EXE_EXT") )"
+assert_eq "pr2_stack_alloc_tco_O2" "20000100000" "$( (ulimit -s 512 2>/dev/null || true; "$TMP_DIR/t_pr2_stack_tco$EXE_EXT") )"
 
 # 52. Multi-backend differential fuzzer & parity regressions (JS UnNeg, binop/unop diagnostic order, floatToStr parity)
 DIFF_FUZZ_WASM_ARG=""
@@ -10325,15 +10325,15 @@ if command -v node >/dev/null 2>&1 && [ -f "./build/wasm_rt.o" ]; then
     cat > "$TMP_DIR/foreign_ptr_borrowed_wasm32.gsa" << 'EOF'
 use std.option.{Option, Some, None}
 use std.str.floatToStr
-extern "gs_fmt_f64" def raw_fmt_f64(f: Float, buf: Option Ptr, cap: Int): Int
+extern "gs_fmt_f64" def raw_fmt_f64(f: Float, buf: Option Ptr, cap: Int32): Int32
 
 pub def checkBorrowedAndFmt(): Int = {
     let raw = ptrAllocBytes(32);
     ptrSetByte(raw, 0, 99);
     let fp = foreignPtrBorrowed(raw);
     let b = withForeignPtr(fp, sp -> scopedPtrByteAt(sp, 0));
-    let n0 = raw_fmt_f64(12.25, None, 0);
-    let n1 = raw_fmt_f64(12.25, Some(raw), 32);
+    let n0 = i32ToInt(raw_fmt_f64(12.25, None, 0i32));
+    let n1 = i32ToInt(raw_fmt_f64(12.25, Some(raw), 32i32));
     let s = floatToStr(1.5);
     if (b == 99 && n0 == 0 && n1 == 5 && ptrByteAt(raw, 0) == 49 && strLen(s) == 3) 1 else 0
 }
@@ -10343,7 +10343,7 @@ EOF
         const fs = require("fs");
         const mod = new WebAssembly.Module(fs.readFileSync(process.argv[1]));
         const inst = new WebAssembly.Instance(mod, { env: {}, wasi_snapshot_preview1: { fd_write: () => 0, proc_exit: () => {} } });
-        console.log(inst.exports.checkBorrowedAndFmt());
+        console.log(String(inst.exports.checkBorrowedAndFmt()));
     ' "$TMP_DIR/foreign_ptr_borrowed_wasm32.wasm")"
     assert_eq "foreign_ptr_borrowed_and_dup_fmt_wasm32" "1" "$W32_BORROW_OUT"
 fi
@@ -12229,10 +12229,10 @@ def matchI64(x: Int64): Int = match x {
     _ -> 0,
 }
 
-def matchI32(x: Int): Int = match x {
+def matchI32(x: Int32): Int = match x {
     0x7fffffff -> 1,
-    0x80000000 -> 2,
-    0xffffffff -> 3,
+    -2147483648 -> 2,
+    -1 -> 3,
     _ -> 0,
 }
 
@@ -12250,7 +12250,7 @@ def main(): Void = {
         + "|" + intToStr(e) + "|" + intToStr(f)
         + "|" + intToStr(matchI64(0x7fffffffi64)) + intToStr(matchI64(0x80000000i64))
         + intToStr(matchI64(0xffffffffi64)) + intToStr(matchI64(4000000000i64))
-        + "|" + intToStr(matchI32(2147483647)) + intToStr(matchI32(-2147483648)) + intToStr(matchI32(-1))
+        + "|" + intToStr(matchI32(2147483647i32)) + intToStr(matchI32(-2147483648i32)) + intToStr(matchI32(-1i32))
         + "|" + (if (ltI64(2i64)) "T" else "F")
         + "|" + i64ToStr(addI64(41i64))
         + "|" + i64ToStr(bx.value)
@@ -12258,7 +12258,7 @@ def main(): Void = {
     )
 }
 EOF
-W1B_EXP="4294967295|4294967295|2147483648|2147483647|-1|-2147483648|1234|123|T|42|6|4000000000"
+W1B_EXP="4294967295|4294967295|2147483648|2147483647|4294967295|2147483648|1234|123|T|42|6|4000000000"
 "$GEISHA_BIN" "$TMP_DIR/w1b_int64_hex_bidir.gsa" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/w1b_int64_hex_bidir$EXE_EXT"
 assert_eq "w1b_int64_hex_bidir_native" "$W1B_EXP" "$("$TMP_DIR/w1b_int64_hex_bidir$EXE_EXT")"
 if command -v node >/dev/null 2>&1; then
@@ -12268,9 +12268,9 @@ if command -v node >/dev/null 2>&1; then
     assert_eq "w1b_int64_hex_bidir_wasmgc" "$W1B_EXP" "$(node "$TMP_DIR/w1b_int64_hex_bidir_wgc.mjs")"
 fi
 
-# Out-of-range integer pattern in 32-bit Int context must still be rejected
+# Out-of-range integer pattern in 32-bit Int32 context must still be rejected
 cat > "$TMP_DIR/w1b_bad_int_pat.gsa" << 'EOF'
-def f(x: Int): Int = match x { 4000000000 -> 1, _ -> 0 }
+def f(x: Int32): Int = match x { 4000000000 -> 1, _ -> 0 }
 def main(): Void = ()
 EOF
 if "$GEISHA_BIN" check "$TMP_DIR/w1b_bad_int_pat.gsa" >/dev/null 2>&1; then
@@ -13672,6 +13672,74 @@ if [ "$I32_RC" -eq 0 ] || ! printf '%s' "$I32_ERR" | grep -q "out of 32-bit Int3
     exit 1
 fi
 PASS=$((PASS + 1))
+
+# 63. 64-bit `Int` Semantics Across All Backends (Native, JS, WasmGC, Core Interp, SMT Verify)
+cat > "$TMP_DIR/t_int64_default.gsa" << 'EOF'
+use std.str.{intToStr, parseInt}
+use std.buf.{bufNew, bufPushInt, bufToString}
+use std.bits.{popCount, trailingZeros, leadingZeros}
+use std.result.{Result, Ok, Err}
+
+verified def add64NoWrap32(x: Int): Int
+    requires x == 2147483647
+    ensures r -> r == 2147483648
+= x + 1
+
+verified def shift64Mask(x: Int): Int
+    requires x == 64
+    ensures r -> r == 1
+= 1 << x
+
+def main(): Void = {
+    let big = 5_000_000_000;
+    let maxI = 9223372036854775807;
+    let minI = -9223372036854775808;
+    let wrap = maxI + 1;
+    let minDiv = minI / -1;
+    let minRem = minI % -1;
+    let sh = 1 << 40;
+    let b = bufNew();
+    bufPushInt(b, minI);
+    let parsedOk = match parseInt("9223372036854775807") {
+        Ok(v) -> v == maxI,
+        Err(_) -> false,
+    };
+    let parsedMin = match parseInt("-9223372036854775808") {
+        Ok(v) -> v == minI,
+        Err(_) -> false,
+    };
+    let parsedOob = match parseInt("9223372036854775808") {
+        Ok(_) -> false,
+        Err(_) -> true,
+    };
+    let bitsStr = intToStr(popCount(sh)) + "," + intToStr(trailingZeros(sh)) + "," + intToStr(leadingZeros(sh));
+    printLn(
+        intToStr(big)
+        + "|" + intToStr(add64NoWrap32(2147483647))
+        + "|" + intToStr(wrap)
+        + "|" + intToStr(minDiv)
+        + "|" + intToStr(minRem)
+        + "|" + intToStr(sh)
+        + "|" + intToStr(shift64Mask(64))
+        + "|" + bufToString(b)
+        + "|" + bitsStr
+        + "|" + (if (parsedOk && parsedMin && parsedOob) "ok" else "bad")
+    )
+}
+EOF
+EXP_I64_DEF="5000000000|2147483648|-9223372036854775808|-9223372036854775808|0|1099511627776|1|-9223372036854775808|1,40,23|ok"
+"$GEISHA_BIN" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/t_int64_default$EXE_EXT" "$TMP_DIR/t_int64_default.gsa"
+assert_eq "int64_default_native" "$EXP_I64_DEF" "$("$TMP_DIR/t_int64_default$EXE_EXT")"
+if command -v node >/dev/null 2>&1; then
+    "$GEISHA_BIN" --target js -o "$TMP_DIR/t_int64_default.mjs" "$TMP_DIR/t_int64_default.gsa"
+    assert_eq "int64_default_js" "$EXP_I64_DEF" "$(node "$TMP_DIR/t_int64_default.mjs")"
+    "$GEISHA_BIN" --target wasm-gc -o "$TMP_DIR/t_int64_default_wgc.wasm" "$TMP_DIR/t_int64_default.gsa"
+    assert_eq "int64_default_wasmgc" "$EXP_I64_DEF" "$(node "$TMP_DIR/t_int64_default_wgc.mjs")"
+fi
+if command -v z3 >/dev/null 2>&1; then
+    "$GEISHA_BIN" verify "$TMP_DIR/t_int64_default.gsa" >/dev/null
+    PASS=$((PASS + 1))
+fi
 
 echo "All $PASS end-to-end test suites passed!"
 

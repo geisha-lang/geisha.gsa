@@ -245,15 +245,15 @@ import sys
 
 root = Path(sys.argv[1])
 core = (root / "scoped.gscore").read_text()
-for expected in ('(scope-let array (stack 56) "fixed"',
+for expected in ('(scope-let array (stack 104) "fixed"',
                  '(scope-let bytes (stack 16) "raw"', '(scope-let array (scratch 256) "temporary"',
                  '(scope-let string (scratch 256) "slice"',
                  '(scope-let aggregate-array free "pointers"',
-                 '(scope-let array (stack 56) "collisionStack"',
+                 '(scope-let array (stack 104) "collisionStack"',
                  '(scope-let array free "collisionHeap"'):
     assert expected in core, expected
 for label, original, forged in (
-    ("capacity", '(scope-let array (stack 56) "fixed"', '(scope-let array (stack 8) "fixed"'),
+    ("capacity", '(scope-let array (stack 104) "fixed"', '(scope-let array (stack 8) "fixed"'),
     ("capture", '(let "message"', '(scope-let string (scratch 256) "message"'),
     ("cross_iteration", '(let "escaping"', '(scope-let array (stack 12) "escaping"'),
     ("heap_pointer", '(scope-let aggregate-array free "pointers"', '(scope-let array (scratch 256) "pointers"'),
@@ -267,9 +267,9 @@ for name in ("collisionStack", "collisionHeap"):
 # still requires their binding labels to be distinct.
 duplicate = (
     '(fun "scopeDuplicate" () void (block '
-    '(scope-let array (stack 56) "again" '
+    '(scope-let array (stack 104) "again" '
     '(apply-dir "$gs$scope$arrayNew" (lit-int 12) (lit-int 0)) (lit-unit)) '
-    '(scope-let array (stack 56) "again" '
+    '(scope-let array (stack 104) "again" '
     '(apply-dir "$gs$scope$arrayNew" (lit-int 12) (lit-int 0)) (lit-unit))))'
 )
 (root / "scoped_duplicate.gscore").write_text(core.replace("(funs", "(funs " + duplicate, 1))
@@ -320,8 +320,8 @@ def main(): Void = {
 EOF
 "$GEISHA_BIN" --dump-core "$TMP_DIR/scoped_guard.gscore" -o "$TMP_DIR/scoped_guard" "$TMP_DIR/scoped_guard.gsa"
 test "$("$TMP_DIR/scoped_guard")" = GUARDED_SCOPE_OK
-grep -Eq '\(scope-let array \(stack 56\) "(\$co\$[0-9]+\$)?guardedTail"' "$TMP_DIR/scoped_guard.gscore"
-grep -Eq '\(scope-let array \(stack 56\) "__gs_scope\$[0-9]+\$(\$co\$[0-9]+\$)?guardedTail"' "$TMP_DIR/scoped_guard.gscore"
+grep -Eq '\(scope-let array \(stack 104\) "(\$co\$[0-9]+\$)?guardedTail"' "$TMP_DIR/scoped_guard.gscore"
+grep -Eq '\(scope-let array \(stack 104\) "__gs_scope\$[0-9]+\$(\$co\$[0-9]+\$)?guardedTail"' "$TMP_DIR/scoped_guard.gscore"
 "$CHECKER_BIN" "$TMP_DIR/scoped_guard.gscore"
 echo "PASS [guarded_match_scoped_continuation]"
 
@@ -675,14 +675,14 @@ use std.str.intToStr
 def safeDiv(a: Int, b: Int): Int = a / b
 def safeRem(a: Int, b: Int): Int = a % b
 def main() = {
-    let minVal = -2147483647 - 1;
+    let minVal = -9223372036854775807 - 1;
     printLn(intToStr(safeDiv(minVal, -1)) + "|" + intToStr(safeRem(minVal, -1)))
 }
 EOF
 "$GEISHA_BIN" -o "$TMP_DIR/div_ov" "$TMP_DIR/div_ov.gsa"
 OUT="$("$TMP_DIR/div_ov")"
-if [ "$OUT" != "-2147483648|0" ]; then
-    echo "FAIL [int_min_div_neg1]: expected '-2147483648|0', got '$OUT'" >&2
+if [ "$OUT" != "-9223372036854775808|0" ]; then
+    echo "FAIL [int_min_div_neg1]: expected '-9223372036854775808|0', got '$OUT'" >&2
     exit 1
 fi
 echo "PASS [int_min_div_neg1]: $OUT"
@@ -724,14 +724,14 @@ def classifyGuard(p: Pack): Int = match p {
 }
 
 def computeConformance(): String = {
-    let min32 = -2147483647 - 1;
-    let max32 = 2147483647;
-    let wrapAdd = max32 + 1;
-    let wrapDiv = min32 / (-1);
-    let wrapRem = min32 % (-1);
+    let min64 = -9223372036854775807 - 1;
+    let max64 = 9223372036854775807;
+    let wrapAdd = max64 + 1;
+    let wrapDiv = min64 / (-1);
+    let wrapRem = min64 % (-1);
     let sh1 = (-16) >> 2;
-    let sh2 = (-16) >>> 28;
-    let shMask = 1 << 35;
+    let sh2 = (-16) >>> 60;
+    let shMask = 1 << 67;
     let bitMix = ((0x5A ^ 0x0F) & (~0x03)) | 0x100;
     let sc1 = if (false && (1 / 0 == 0)) 99 else 11;
     let sc2 = if (true || (1 / 0 == 0)) 22 else 88;
@@ -749,8 +749,8 @@ def computeConformance(): String = {
     let g1 = classifyGuard(MkPack(10, 3, "hi"));
     let g2 = classifyGuard(MkPack(10, 3, "lo"));
     let ok =
-        wrapAdd == min32
-        && wrapDiv == min32
+        wrapAdd == min64
+        && wrapDiv == min64
         && wrapRem == 0
         && sh1 == -4
         && sh2 == 15

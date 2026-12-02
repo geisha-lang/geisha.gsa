@@ -22,6 +22,11 @@ int32_t gs_atomic_load(void *a);
 void gs_atomic_store(void *a, int32_t val);
 int32_t gs_atomic_add(void *a, int32_t delta);
 int32_t gs_atomic_cas(void *a, int32_t expected, int32_t desired);
+void *gs_atomic64_new(int64_t init);
+int64_t gs_atomic64_load(void *a);
+void gs_atomic64_store(void *a, int64_t val);
+int64_t gs_atomic64_add(void *a, int64_t delta);
+int32_t gs_atomic64_cas(void *a, int64_t expected, int64_t desired);
 
 /* MVar (`std.sync`) */
 void *gs_mvar_new(void *init_box, int32_t is_full);
@@ -32,6 +37,7 @@ void *gs_mvar_try_take(void *mvar_handle);
 
 /* Chan (`std.sync`) */
 void *gs_chan_new(int32_t capacity);
+void *gs_chan_new64(int64_t capacity);
 int32_t gs_chan_send(void *chan_handle, void *val_box);
 void *gs_chan_recv(void *chan_handle);
 void *gs_chan_try_recv(void *chan_handle);
@@ -43,12 +49,16 @@ void *gs_task_spawn(gs_thunk_runner_fn runner, void *cls_ptr);
 void *gs_task_await(void *task_handle);
 int32_t gs_task_is_ready(void *task_handle);
 void gs_task_wait_any(void *mut_arr_ptr, int32_t count, int32_t timeout_ms);
+void gs_task_wait_any64(void *mut_arr_ptr, int64_t count, int64_t timeout_ms);
 int32_t gs_conc_num_cpu(void);
 void gs_conc_sleep_ms(int32_t ms);
+void gs_conc_sleep_ms64(int64_t ms);
 
 /* Structured data-parallel array tabulation (disjoint chunk writes, GC-safe) */
 typedef void (*gs_tabulate_chunk_fn)(void *arr_ptr, int32_t lo, int32_t hi, void *cls_ptr);
 void gs_conc_par_tabulate(void *arr_ptr, int32_t n, gs_tabulate_chunk_fn chunk_fn, void *cls_ptr);
+typedef void (*gs_tabulate_chunk_fn64)(void *arr_ptr, int64_t lo, int64_t hi, void *cls_ptr);
+void gs_conc_par_tabulate64(void *arr_ptr, int64_t n, gs_tabulate_chunk_fn64 chunk_fn, void *cls_ptr);
 
 /* Actor (`std.actor`) */
 void *gs_actor_spawn(gs_thunk_runner_fn init_runner, void *init_cls);

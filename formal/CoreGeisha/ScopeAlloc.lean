@@ -15,8 +15,8 @@ inductive ScopeAllocStrategy where
 
 private def scalarStorageBytes : Ty → Option Nat
   | .void | .bool | .char => some 1
-  | .int | .float32 => some 4
-  | .int64 | .float => some 8
+  | .float32 => some 4
+  | .int | .int64 | .float => some 8
   | _ => none
 
 mutual
@@ -176,7 +176,7 @@ theorem scoped_argument_requires_borrow {kind : ScopeAllocKind} {x f : Ident}
     have hrest := ih h.2
     simpa [Nat.add_assoc, Nat.add_comm 1 rest.length] using hrest
 
-theorem array_stack_capacity_covers_payload (n : Int32) (width capacity : Nat)
+theorem array_stack_capacity_covers_payload (n : Int64) (width capacity : Nat)
     (h : arrayStrategy width (.lit (.int n)) = .stack capacity) :
     0 ≤ n.toInt ∧ 8 + width * n.toInt.toNat = capacity ∧ capacity ≤ 256 := by
   by_cases hb : 0 ≤ n.toInt ∧ 8 + width * n.toInt.toNat ≤ 256
