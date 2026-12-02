@@ -7951,11 +7951,13 @@ echo "PASS [geisha_doc_doctest_regressions]: compile_fail CC isolation, lexer do
 PASS=$((PASS + 1))
 
 # 47. Contracts (M1) & SMT Static Verifier (`geisha verify`, M2)
-"$PYTHON" tests/test_verify.py "$GEISHA_BIN"
-PASS=$((PASS + 1))
+if [ "${GEISHA_SKIP_VERIFY:-0}" != "1" ]; then
+    "$PYTHON" tests/test_verify.py "$GEISHA_BIN"
+    PASS=$((PASS + 1))
+fi
 
 # ---------------------------------------------------------------------------
-# Suite 48: Hardware SIMD (`std.simd` + `std.bits` + `withStrPtr`) Across Native, Debug, Wasm32 & JS
+# 48. Hardware SIMD (`std.simd` + `std.bits` + `withStrPtr`) Across Native, Debug, Wasm32 & JS
 # ---------------------------------------------------------------------------
 cat > "$TMP_DIR/t48_bad_simd.gsa" << 'EOF'
 def bad(x: Simd Int Int): Int = 0
