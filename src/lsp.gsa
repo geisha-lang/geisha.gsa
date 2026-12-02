@@ -50,6 +50,12 @@ use ast.{
     ExContract,
     ExLoopContract,
     VarStruct,
+    VariantDef,
+    MethodDecl,
+    MethodImpl,
+    VarDecl,
+    MatchArm,
+    EnsuresClause,
     ItForm,
     ItExtern,
     ItAlias,
@@ -66,7 +72,10 @@ use ast.{
     ModDef,
     ModUse,
     ModSub,
-    eachList
+    eachList,
+    mapList,
+    anyList,
+    eachOpt
 }
 use diag.{SourceFile, MkSourceFile}
 use parser.parseFileModuleInFile
@@ -409,56 +418,33 @@ def defSymbolName(d: Def): String = match d.item {
     _ -> d.ident,
 }
 
+def findMapList(xs: List a, f: a -> Option b): Option b = match xs {
+    Nil -> None,
+    Cons(h, t) -> match f(h) {
+        Some(v) -> Some(v),
+        None -> findMapList(t, f),
+    },
+}
+
 def buildDefSymbol(src: String, d: Def): Value = {
     let fullRange = makeLspRange(src, d.dpos.start, d.dpos.end);
     let selKey = match d.item { ItInstance(cname, _, _, _) -> cname, _ -> d.ident };
     let (selS, selE) = findIdentInSpan(src, selKey, d.dpos.start, d.dpos.end);
     let selRange = makeLspRange(src, selS, selE);
+    let mkChild = (name: String, detail: String, kind: Int) -> {
+        let (s1, e1) = findIdentInSpan(src, name, d.dpos.start, d.dpos.end);
+        let r = makeLspRange(src, s1, e1);
+        VObj([
+            ("name", VStr(name)),
+            ("detail", VStr(detail)),
+            ("kind", VInt(intToI64(kind))),
+            ("range", r),
+            ("selectionRange", r),
+        ])
+    };
     let children: List Value = match d.item {
-        ItAlg(_, vs) -> {
-            let accRev = cell Nil;
-            let cur = cell vs;
-            while (match @cur { Nil -> false, _ -> true }) {
-                match @cur {
-                    Cons(v, r) -> {
-                        let (vs1, ve1) = findIdentInSpan(src, v.vname, d.dpos.start, d.dpos.end);
-                        let vr = makeLspRange(src, vs1, ve1);
-                        accRev <- Cons(VObj([
-                            ("name", VStr(v.vname)),
-                            ("detail", VStr(formatVariant(v))),
-                            ("kind", VInt(intToI64(22))),
-                            ("range", vr),
-                            ("selectionRange", vr),
-                        ]), @accRev);
-                        cur <- r
-                    },
-                    Nil -> (),
-                }
-            };
-            listRev(@accRev)
-        },
-        ItConcept(_, _, _, ms) -> {
-            let accRev = cell Nil;
-            let cur = cell ms;
-            while (match @cur { Nil -> false, _ -> true }) {
-                match @cur {
-                    Cons(m, r) -> {
-                        let (ms1, me1) = findIdentInSpan(src, m.mname, d.dpos.start, d.dpos.end);
-                        let mr = makeLspRange(src, ms1, me1);
-                        accRev <- Cons(VObj([
-                            ("name", VStr(m.mname)),
-                            ("detail", VStr(formatScheme(m.mty))),
-                            ("kind", VInt(intToI64(6))),
-                            ("range", mr),
-                            ("selectionRange", mr),
-                        ]), @accRev);
-                        cur <- r
-                    },
-                    Nil -> (),
-                }
-            };
-            listRev(@accRev)
-        },
+        ItAlg(_, vs) -> mapList(vs, (v: VariantDef) -> mkChild(v.vname, formatVariant(v), 22)),
+        ItConcept(_, _, _, ms) -> mapList(ms, (m: MethodDecl) -> mkChild(m.mname, formatScheme(m.mty), 6)),
         _ -> Nil,
     };
     let baseFields = [
@@ -480,36 +466,25 @@ def isSyntheticDerivedDef(d: Def): Bool =
         _ -> true,
     }
 
-def buildModuleSymbols(src: String, items: List ModuleItem): List Value = {
-    let accRev = cell Nil;
-    let cur = cell items;
-    while (match @cur { Nil -> false, _ -> true }) {
-        match @cur {
-            Cons(ModDef(_, d), r) -> {
-                if (!isSyntheticDerivedDef(d)) {
-                    accRev <- Cons(buildDefSymbol(src, d), @accRev)
-                };
-                cur <- r
-            },
-            Cons(ModSub(_, subName, subItems, sp), r) -> {
-                let rng = makeLspRange(src, sp.start, sp.end);
-                let (selS, selE) = findIdentInSpan(src, subName, sp.start, sp.end);
-                let selRng = makeLspRange(src, selS, selE);
-                let subSyms = buildModuleSymbols(src, subItems);
-                accRev <- Cons(VObj([
-                    ("name", VStr(subName)),
-                    ("kind", VInt(intToI64(2))),
-                    ("range", rng),
-                    ("selectionRange", selRng),
-                    ("children", VArr(subSyms)),
-                ]), @accRev);
-                cur <- r
-            },
-            Cons(_, r) -> cur <- r,
-            Nil -> (),
-        }
-    };
-    listRev(@accRev)
+def buildModuleSymbols(src: String, items: List ModuleItem): List Value = match items {
+    Nil -> Nil,
+    Cons(ModDef(_, d), r) ->
+        if (isSyntheticDerivedDef(d)) buildModuleSymbols(src, r)
+        else Cons(buildDefSymbol(src, d), buildModuleSymbols(src, r)),
+    Cons(ModSub(_, subName, subItems, sp), r) -> {
+        let rng = makeLspRange(src, sp.start, sp.end);
+        let (selS, selE) = findIdentInSpan(src, subName, sp.start, sp.end);
+        let selRng = makeLspRange(src, selS, selE);
+        let sym = VObj([
+            ("name", VStr(subName)),
+            ("kind", VInt(intToI64(2))),
+            ("range", rng),
+            ("selectionRange", selRng),
+            ("children", VArr(buildModuleSymbols(src, subItems))),
+        ]);
+        Cons(sym, buildModuleSymbols(src, r))
+    },
+    Cons(_, r) -> buildModuleSymbols(src, r),
 }
 
 def handleDocumentSymbol(ss: ServerState, params: Value): Value = {
@@ -577,88 +552,44 @@ def collectDefsFromModuleItems(
     seen: Map String Bool,
     outRev: Cell (List Value),
     prefix: String
-): Void = {
-    let cur = cell items;
-    while (match @cur { Nil -> false, _ -> true }) {
-        match @cur {
-            Cons(ModDef(vis, d), r) -> {
-                if (!onlyPub || isPublicVis(vis)) {
-                    let sig = formatDefSig(d);
-                    let docMd = formatDocCommentMarkdown(src, d.dpos.start);
-                    match d.item {
-                        ItInstance(_, _, _, _) -> (),
-                        _ -> addUniqueComp(seen, outRev, d.ident, completionKindForDef(d), sig, docMd, prefix),
-                    };
-                    match d.item {
-                        ItAlg(_, vs) -> {
-                            let cv = cell vs;
-                            while (match @cv { Nil -> false, _ -> true }) {
-                                match @cv {
-                                    Cons(v, rv) -> {
-                                        addUniqueComp(seen, outRev, v.vname, 4, formatVariant(v), "", prefix);
-                                        cv <- rv
-                                    },
-                                    Nil -> (),
-                                }
-                            }
-                        },
-                        ItConcept(_, _, _, ms) -> {
-                            let cm = cell ms;
-                            while (match @cm { Nil -> false, _ -> true }) {
-                                match @cm {
-                                    Cons(m, rm) -> {
-                                        addUniqueComp(seen, outRev, m.mname, 2, formatScheme(m.mty), "", prefix);
-                                        cm <- rm
-                                    },
-                                    Nil -> (),
-                                }
-                            }
-                        },
-                        _ -> (),
-                    }
-                };
-                cur <- r
-            },
-            Cons(_, r) -> cur <- r,
-            Nil -> (),
+): Void = eachList(items, item -> match item {
+    ModDef(vis, d) if (!onlyPub || isPublicVis(vis)) -> {
+        let sig = formatDefSig(d);
+        let docMd = formatDocCommentMarkdown(src, d.dpos.start);
+        match d.item {
+            ItInstance(_, _, _, _) -> (),
+            _ -> addUniqueComp(seen, outRev, d.ident, completionKindForDef(d), sig, docMd, prefix),
+        };
+        match d.item {
+            ItAlg(_, vs) -> eachList(vs, (v: VariantDef) -> addUniqueComp(seen, outRev, v.vname, 4, formatVariant(v), "", prefix)),
+            ItConcept(_, _, _, ms) -> eachList(ms, (m: MethodDecl) -> addUniqueComp(seen, outRev, m.mname, 2, formatScheme(m.mty), "", prefix)),
+            _ -> (),
         }
-    }
-}
+    },
+    _ -> (),
+})
 
 def collectBuiltinModuleExports(modKey: String, seen: Map String Bool, outRev: Cell (List Value), prefix: String): Bool =
     match builtinModuleSource(modKey) {
         None -> false,
-        Some(src) -> {
-            match parseFileModuleInFile(src, Nil, 0) {
-                Ok(fm) -> {
-                    collectDefsFromModuleItems(src, fm.items, true, seen, outRev, prefix);
-                    true
-                },
-                Err(_) -> false,
-            }
+        Some(src) -> match parseFileModuleInFile(src, Nil, 0) {
+            Ok(fm) -> {
+                collectDefsFromModuleItems(src, fm.items, true, seen, outRev, prefix);
+                true
+            },
+            Err(_) -> false,
         },
     }
 
-def resolveImportedAliasModKey(items: List ModuleItem, aliasName: String): Option String = {
-    let cur = cell items;
-    let found: Cell (Option String) = cell None;
-    while (match @found { None -> true, Some(_) -> false } && match @cur { Nil -> false, _ -> true }) {
-        match @cur {
-            Cons(ModUse(_, UseAlias(segs, al, _)), r) -> {
-                if (al == aliasName) found <- Some(strJoin(segs, "."));
-                cur <- r
-            },
-            Cons(ModUse(_, UseSingle(segs, _)), r) -> {
-                let full = strJoin(segs, ".");
-                if (shortSymName(full) == aliasName) found <- Some(full);
-                cur <- r
-            },
-            Cons(_, r) -> cur <- r,
-            Nil -> (),
-        }
-    };
-    @found
-}
+def resolveImportedAliasModKey(items: List ModuleItem, aliasName: String): Option String =
+    findMapList(items, item -> match item {
+        ModUse(_, UseAlias(segs, al, _)) if (al == aliasName) -> Some(strJoin(segs, ".")),
+        ModUse(_, UseSingle(segs, _)) -> {
+            let full = strJoin(segs, ".");
+            if (shortSymName(full) == aliasName) Some(full) else None
+        },
+        _ -> None,
+    })
 
 def extractDotQualifier(src: String, off: Int): (String, String) = {
     let n = strLen(src);
@@ -690,37 +621,28 @@ def linePrefixBefore(src: String, off: Int): String = {
     strTrim(strSlice(src, @s, end))
 }
 
-def collectUseImportsCompletion(items: List ModuleItem, seen: Map String Bool, outRev: Cell (List Value), prefix: String): Void = {
-    let cur = cell items;
-    while (match @cur { Nil -> false, _ -> true }) {
-        match @cur {
-            Cons(ModUse(_, u), r) -> {
-                match u {
-                    UseMulti(modSegs, specs) -> {
-                        let modKey = strJoin(modSegs, ".");
-                        eachList(specs, sp -> addUniqueComp(seen, outRev, useSpecLocalName(sp), 3, "from " + modKey, "", prefix))
-                    },
-                    UseSingle(segs, _) -> {
-                        let full = strJoin(segs, ".");
-                        addUniqueComp(seen, outRev, shortSymName(full), 3, "from " + full, "", prefix)
-                    },
-                    UseAlias(segs, al, _) -> {
-                        let full = strJoin(segs, ".");
-                        addUniqueComp(seen, outRev, al, 9, "alias for " + full, "", prefix)
-                    },
-                    UseGlob(segs) -> {
-                        let modKey = strJoin(segs, ".");
-                        let _ = collectBuiltinModuleExports(modKey, seen, outRev, prefix);
-                        ()
-                    },
-                };
-                cur <- r
+def collectUseImportsCompletion(items: List ModuleItem, seen: Map String Bool, outRev: Cell (List Value), prefix: String): Void =
+    eachList(items, item -> match item {
+        ModUse(_, u) -> match u {
+            UseMulti(modSegs, specs) -> {
+                let modKey = strJoin(modSegs, ".");
+                eachList(specs, sp -> addUniqueComp(seen, outRev, useSpecLocalName(sp), 3, "from " + modKey, "", prefix))
             },
-            Cons(_, r) -> cur <- r,
-            Nil -> (),
-        }
-    }
-}
+            UseSingle(segs, _) -> {
+                let full = strJoin(segs, ".");
+                addUniqueComp(seen, outRev, shortSymName(full), 3, "from " + full, "", prefix)
+            },
+            UseAlias(segs, al, _) -> {
+                let full = strJoin(segs, ".");
+                addUniqueComp(seen, outRev, al, 9, "alias for " + full, "", prefix)
+            },
+            UseGlob(segs) -> {
+                let _ = collectBuiltinModuleExports(strJoin(segs, "."), seen, outRev, prefix);
+                ()
+            },
+        },
+        _ -> (),
+    })
 
 def addBuiltinSubmodules(rootPrefix: String, seen: Map String Bool, outRev: Cell (List Value), partial: String): Void = {
     let want = rootPrefix + ".";
@@ -944,20 +866,10 @@ collectInlayHintsInForm(src, inf, fv, fileId, reqStart, reqEnd, outRev)
         },
         ExMatch(scrut, arms) -> {
             collectInlayHintsInForm(src, inf, scrut, fileId, reqStart, reqEnd, outRev);
-            let ca = cell arms;
-            while (match @ca { Nil -> false, _ -> true }) {
-                match @ca {
-                    Cons(arm, r) -> {
-                        match arm.guard {
-                            Some(g) -> collectInlayHintsInForm(src, inf, g, fileId, reqStart, reqEnd, outRev),
-                            None -> (),
-                        };
-                        collectInlayHintsInForm(src, inf, arm.body, fileId, reqStart, reqEnd, outRev);
-                        ca <- r
-                    },
-                    Nil -> (),
-                }
-            }
+            eachList(arms, (arm: MatchArm) -> {
+                eachOpt(arm.guard, g -> collectInlayHintsInForm(src, inf, g, fileId, reqStart, reqEnd, outRev));
+                collectInlayHintsInForm(src, inf, arm.body, fileId, reqStart, reqEnd, outRev)
+            })
         },
         ExField(base, _) -> collectInlayHintsInForm(src, inf, base, fileId, reqStart, reqEnd, outRev),
         ExTry(inner) -> collectInlayHintsInForm(src, inf, inner, fileId, reqStart, reqEnd, outRev),
@@ -1000,18 +912,10 @@ def handleInlayHint(ss: ServerState, params: Value): Value = {
                         if (d.dpos.fileId == doc.dsFileId) {
                             match d.item {
                                 ItForm(f) -> collectInlayHintsInForm(doc.dsText, inf, f, doc.dsFileId, reqStart, reqEnd, hintsRev),
-                                ItInstance(_, _, _, impls) -> {
-                                    let ci = cell impls;
-                                    while (match @ci { Nil -> false, _ -> true }) {
-                                        match @ci {
-                                            Cons(mi, ri) -> {
-                                                collectInlayHintsInForm(doc.dsText, inf, mi.implBody, doc.dsFileId, reqStart, reqEnd, hintsRev);
-                                                ci <- ri
-                                            },
-                                            Nil -> (),
-                                        }
-                                    }
-                                },
+                                ItInstance(_, _, _, impls) ->
+                                    eachList(impls, (mi: MethodImpl) ->
+                                        collectInlayHintsInForm(doc.dsText, inf, mi.implBody, doc.dsFileId, reqStart, reqEnd, hintsRev)
+                                    ),
                                 _ -> (),
                             }
                         }
@@ -1064,101 +968,57 @@ def formUsesLocalName(f: Form, targetName: String): Bool = match f.node {
     ExTuple(es) -> formListUsesLocalName(es, targetName),
     ExList(es) -> formListUsesLocalName(es, targetName),
     ExBlock(es) -> formListUsesLocalName(es, targetName),
-    ExStructInit(_, fs) -> {
-        let cf = cell fs;
-        let used = cell false;
-        while (!@used && match @cf { Nil -> false, _ -> true }) {
-            match @cf {
-                Cons((_, fv), r) -> { if (formUsesLocalName(fv, targetName)) used <- true; cf <- r },
-                Nil -> (),
-            }
-        };
-        @used
-    },
+    ExStructInit(_, fs) -> anyList(fs, (entry: (String, Form)) -> { let (_, fv) = entry; formUsesLocalName(fv, targetName) }),
     ExApply(c, args) -> formUsesLocalName(c, targetName) || formListUsesLocalName(args, targetName),
-    ExAbs(ps, _, body) -> {
-        let shadowed = cell false;
-        let cp = cell ps;
-        while (!@shadowed && match @cp { Nil -> false, _ -> true }) {
-            match @cp {
-                Cons(vd, r) -> { if (vd.vname == targetName) shadowed <- true; cp <- r },
-                Nil -> (),
-            }
-        };
-        if (@shadowed) false else formUsesLocalName(body, targetName)
-    },
+    ExAbs(ps, _, body) ->
+        !anyList(ps, (vd: VarDecl) -> vd.vname == targetName) && formUsesLocalName(body, targetName),
     ExBin(_, l, r) -> formUsesLocalName(l, targetName) || formUsesLocalName(r, targetName),
     ExUn(_, s) -> formUsesLocalName(s, targetName),
     ExLet(vd, rhs, body) ->
-        formUsesLocalName(rhs, targetName)
-        || (if (vd.vname == targetName) false else formUsesLocalName(body, targetName)),
+        formUsesLocalName(rhs, targetName) || (vd.vname != targetName && formUsesLocalName(body, targetName)),
     ExIf(c, t, e) -> formUsesLocalName(c, targetName) || formUsesLocalName(t, targetName) || formUsesLocalName(e, targetName),
     ExWhile(c, b) -> formUsesLocalName(c, targetName) || formUsesLocalName(b, targetName),
     ExMatch(scrut, arms) ->
-        if (formUsesLocalName(scrut, targetName)) true
-        else {
-            let ca = cell arms;
-            let used = cell false;
-            while (!@used && match @ca { Nil -> false, _ -> true }) {
-                match @ca {
-                    Cons(arm, r) -> {
-                        let patNames: Cell (List String) = cell Nil;
-                        collectPatVarNames(arm.pat, patNames);
-                        let shadowed = cell false;
-                        let cn = cell (@patNames);
-                        while (!@shadowed && match @cn { Nil -> false, _ -> true }) {
-                            match @cn {
-                                Cons(vn, rn) -> { if (vn == targetName) shadowed <- true; cn <- rn },
-                                Nil -> (),
-                            }
-                        };
-                        if (!@shadowed) {
-                            let gUsed = match arm.guard { Some(g) -> formUsesLocalName(g, targetName), None -> false };
-                            if (gUsed || formUsesLocalName(arm.body, targetName)) used <- true
-                        };
-                        ca <- r
-                    },
-                    Nil -> (),
-                }
-            };
-            @used
-        },
+        formUsesLocalName(scrut, targetName) || anyList(arms, (arm: MatchArm) -> {
+            let patNames: Cell (List String) = cell Nil;
+            collectPatVarNames(arm.pat, patNames);
+            if (anyList(@patNames, vn -> vn == targetName)) false
+            else {
+                let gUsed = match arm.guard { Some(g) -> formUsesLocalName(g, targetName), None -> false };
+                gUsed || formUsesLocalName(arm.body, targetName)
+            }
+        }),
     ExField(base, _) -> formUsesLocalName(base, targetName),
     ExTry(inner) -> formUsesLocalName(inner, targetName),
     ExContract(fc, b) ->
-        if (formListUsesLocalName(contractNonEnsForms(fc, b), targetName)) true
-        else {
-            let ce = cell fc.fcEnsures;
-            let used = cell false;
-            while (!@used && match @ce { Nil -> false, _ -> true }) {
-                match @ce {
-                    Cons(ec, r) -> {
-                        let shadowed = match ec.ecBind { Some(bn) -> bn == targetName, None -> false };
-                        if (!shadowed && formUsesLocalName(ec.ecExpr, targetName)) used <- true;
-                        ce <- r
-                    },
-                    Nil -> (),
-                }
-            };
-            @used
-        },
+        formListUsesLocalName(contractNonEnsForms(fc, b), targetName)
+        || anyList(fc.fcEnsures, (ec: EnsuresClause) -> {
+            let shadowed = match ec.ecBind { Some(bn) -> bn == targetName, None -> false };
+            !shadowed && formUsesLocalName(ec.ecExpr, targetName)
+        }),
     ExLoopContract(invs, decs, b) -> formListUsesLocalName(loopContractFormsAll(invs, decs, b), targetName),
 }
 
-def formListUsesLocalName(fs: List Form, targetName: String): Bool = {
-    let cur = cell fs;
-    let used = cell false;
-    while (!@used && match @cur { Nil -> false, _ -> true }) {
-        match @cur {
-            Cons(h, r) -> { if (formUsesLocalName(h, targetName)) used <- true; cur <- r },
-            Nil -> (),
-        }
-    };
-    @used
-}
+def formListUsesLocalName(fs: List Form, targetName: String): Bool =
+    anyList(fs, h -> formUsesLocalName(h, targetName))
 
 def spansOverlap(s1: Int, e1: Int, s2: Int, e2: Int): Bool =
     s1 <= e2 && s2 <= e1
+
+def addUnusedVarQuickFix(
+    uri: String, src: String, name: String, bs: Int, be: Int,
+    reqStart: Int, reqEnd: Int, seen: Map String Bool, outRev: Cell (List Value)
+): Void =
+    if (be > bs && spansOverlap(bs, be, reqStart, reqEnd)) {
+        let key = "unused:" + intToStr(bs);
+        if (!mapContains(seen, key)) {
+            mapInsert(seen, key, true);
+            outRev <- Cons(makeQuickFixAction(
+                "Prefix unused variable '" + name + "' with '_'",
+                uri, src, bs, be, "_" + name, None
+            ), @outRev)
+        }
+    }
 
 def collectUnusedVarFixesInForm(
     uri: String, src: String, f: Form, fileId: Int,
@@ -1171,84 +1031,42 @@ def collectUnusedVarFixesInForm(
             if (!strStartsWith(vd.vname, "_") && !formUsesLocalName(body, vd.vname)) {
                 let bindEnd = if (rhs.pos.start > f.pos.start) rhs.pos.start else f.pos.end;
                 let (bs, be) = findIdentInSpan(src, vd.vname, f.pos.start, bindEnd);
-                if (be > bs && spansOverlap(bs, be, reqStart, reqEnd)) {
-                    let key = "unused:" + intToStr(bs);
-                    if (!mapContains(seen, key)) {
-                        mapInsert(seen, key, true);
-                        outRev <- Cons(makeQuickFixAction(
-                            "Prefix unused variable '" + vd.vname + "' with '_'",
-                            uri, src, bs, be, "_" + vd.vname, None
-                        ), @outRev)
-                    }
-                }
+                addUnusedVarQuickFix(uri, src, vd.vname, bs, be, reqStart, reqEnd, seen, outRev)
             };
             collectUnusedVarFixesInForm(uri, src, rhs, fileId, reqStart, reqEnd, seen, outRev);
             collectUnusedVarFixesInForm(uri, src, body, fileId, reqStart, reqEnd, seen, outRev)
         },
         ExAbs(ps, _, body) -> {
             let headEnd = if (body.pos.start > f.pos.start) body.pos.start else f.pos.end;
-            let cp = cell ps;
-            while (match @cp { Nil -> false, _ -> true }) {
-                match @cp {
-                    Cons(vd, r) -> {
-                        if (!strStartsWith(vd.vname, "_") && !strStartsWith(vd.vname, "$") && !formUsesLocalName(body, vd.vname)) {
-                            let (bs, be) = findIdentInSpan(src, vd.vname, f.pos.start, headEnd);
-                            if (be > bs && spansOverlap(bs, be, reqStart, reqEnd)) {
-                                let key = "unused:" + intToStr(bs);
-                                if (!mapContains(seen, key)) {
-                                    mapInsert(seen, key, true);
-                                    outRev <- Cons(makeQuickFixAction(
-                                        "Prefix unused variable '" + vd.vname + "' with '_'",
-                                        uri, src, bs, be, "_" + vd.vname, None
-                                    ), @outRev)
-                                }
-                            }
-                        };
-                        cp <- r
-                    },
-                    Nil -> (),
+            eachList(ps, (vd: VarDecl) ->
+                if (!strStartsWith(vd.vname, "_") && !strStartsWith(vd.vname, "$") && !formUsesLocalName(body, vd.vname)) {
+                    let (bs, be) = findIdentInSpan(src, vd.vname, f.pos.start, headEnd);
+                    addUnusedVarQuickFix(uri, src, vd.vname, bs, be, reqStart, reqEnd, seen, outRev)
                 }
-            };
+            );
             collectUnusedVarFixesInForm(uri, src, body, fileId, reqStart, reqEnd, seen, outRev)
         },
         ExMatch(scrut, arms) -> {
             collectUnusedVarFixesInForm(uri, src, scrut, fileId, reqStart, reqEnd, seen, outRev);
             let prevArmEnd = cell (if (scrut.pos.end > f.pos.start) scrut.pos.end else f.pos.start);
-            let ca = cell arms;
-            while (match @ca { Nil -> false, _ -> true }) {
-                match @ca {
-                    Cons(arm, r) -> {
-                        let patLo = @prevArmEnd;
-                        let patHi = if (arm.body.pos.start > patLo) arm.body.pos.start else f.pos.end;
-                        let patNames: Cell (List String) = cell Nil;
-                        collectPatVarNames(arm.pat, patNames);
-                        eachList(listRev(@patNames), vn -> {
-                            let gUsed = match arm.guard { Some(g) -> formUsesLocalName(g, vn), None -> false };
-                            if (!strStartsWith(vn, "_") && !gUsed && !formUsesLocalName(arm.body, vn)) {
-                                let (bs, be) = findIdentInSpan(src, vn, patLo, patHi);
-                                if (be > bs && strSlice(src, bs, be) == vn && spansOverlap(bs, be, reqStart, reqEnd)) {
-                                    let key = "unused:" + intToStr(bs);
-                                    if (!mapContains(seen, key)) {
-                                        mapInsert(seen, key, true);
-                                        outRev <- Cons(makeQuickFixAction(
-                                            "Prefix unused variable '" + vn + "' with '_'",
-                                            uri, src, bs, be, "_" + vn, None
-                                        ), @outRev)
-                                    }
-                                }
-                            }
-                        });
-                        match arm.guard {
-                            Some(g) -> collectUnusedVarFixesInForm(uri, src, g, fileId, reqStart, reqEnd, seen, outRev),
-                            None -> (),
-                        };
-                        collectUnusedVarFixesInForm(uri, src, arm.body, fileId, reqStart, reqEnd, seen, outRev);
-                        if (arm.body.pos.end > @prevArmEnd) prevArmEnd <- arm.body.pos.end;
-                        ca <- r
-                    },
-                    Nil -> (),
-                }
-            }
+            eachList(arms, (arm: MatchArm) -> {
+                let patLo = @prevArmEnd;
+                let patHi = if (arm.body.pos.start > patLo) arm.body.pos.start else f.pos.end;
+                let patNames: Cell (List String) = cell Nil;
+                collectPatVarNames(arm.pat, patNames);
+                eachList(listRev(@patNames), vn -> {
+                    let gUsed = match arm.guard { Some(g) -> formUsesLocalName(g, vn), None -> false };
+                    if (!strStartsWith(vn, "_") && !gUsed && !formUsesLocalName(arm.body, vn)) {
+                        let (bs, be) = findIdentInSpan(src, vn, patLo, patHi);
+                        if (be > bs && strSlice(src, bs, be) == vn) {
+                            addUnusedVarQuickFix(uri, src, vn, bs, be, reqStart, reqEnd, seen, outRev)
+                        }
+                    }
+                });
+                eachOpt(arm.guard, g -> collectUnusedVarFixesInForm(uri, src, g, fileId, reqStart, reqEnd, seen, outRev));
+                collectUnusedVarFixesInForm(uri, src, arm.body, fileId, reqStart, reqEnd, seen, outRev);
+                if (arm.body.pos.end > @prevArmEnd) prevArmEnd <- arm.body.pos.end
+            })
         },
         ExTuple(es) -> collectUnusedVarFixesInList(uri, src, es, fileId, reqStart, reqEnd, seen, outRev),
         ExList(es) -> collectUnusedVarFixesInList(uri, src, es, fileId, reqStart, reqEnd, seen, outRev),
@@ -1391,28 +1209,19 @@ def computeUseInsertOffset(src: String): Int = {
 
 def computeModuleKeyForFile(fp: String, srcRoots: List String): String = {
     let fc = loaderCanonicalPath(fp);
-    let cur = cell srcRoots;
-    let found: Cell (Option String) = cell None;
-    while (match @found { None -> true, Some(_) -> false } && match @cur { Nil -> false, _ -> true }) {
-        match @cur {
-            Cons(sr, r) -> {
-                let sr0 = loaderCanonicalPath(sr);
-                let srCanon =
-                    if (strLen(sr0) > 1 && strEndsWith(sr0, "/")) strSlice(sr0, 0, strLen(sr0) - 1)
-                    else sr0;
-                let pfx = srCanon + "/";
-                if (strStartsWith(fc, pfx) && strEndsWith(fc, ".gsa")) {
-                    let rel = strSlice(fc, strLen(pfx), strLen(fc) - 4);
-                    let segs = strSplitChar(rel, '/');
-                    let joined = strJoin(segs, ".");
-                    if (strLen(joined) > 0) found <- Some(joined)
-                };
-                cur <- r
-            },
-            Nil -> (),
-        }
-    };
-    match @found {
+    let found = findMapList(srcRoots, sr -> {
+        let sr0 = loaderCanonicalPath(sr);
+        let srCanon =
+            if (strLen(sr0) > 1 && strEndsWith(sr0, "/")) strSlice(sr0, 0, strLen(sr0) - 1)
+            else sr0;
+        let pfx = srCanon + "/";
+        if (strStartsWith(fc, pfx) && strEndsWith(fc, ".gsa")) {
+            let rel = strSlice(fc, strLen(pfx), strLen(fc) - 4);
+            let joined = strJoin(strSplitChar(rel, '/'), ".");
+            if (strLen(joined) > 0) Some(joined) else None
+        } else None
+    });
+    match found {
         Some(mk) -> mk,
         None -> pathStem(fp),
     }
@@ -1602,18 +1411,10 @@ def handleCodeAction(ss: ServerState, params: Value): Value = {
                             if (d.dpos.fileId == doc.dsFileId) {
                                 match d.item {
                                     ItForm(f) -> collectUnusedVarFixesInForm(doc.dsUri, doc.dsText, f, doc.dsFileId, reqStart, reqEnd, seen, actionsRev),
-                                    ItInstance(_, _, _, impls) -> {
-                                        let ci = cell impls;
-                                        while (match @ci { Nil -> false, _ -> true }) {
-                                            match @ci {
-                                                Cons(mi, ri) -> {
-                                                    collectUnusedVarFixesInForm(doc.dsUri, doc.dsText, mi.implBody, doc.dsFileId, reqStart, reqEnd, seen, actionsRev);
-                                                    ci <- ri
-                                                },
-                                                Nil -> (),
-                                            }
-                                        }
-                                    },
+                                    ItInstance(_, _, _, impls) ->
+                                        eachList(impls, (mi: MethodImpl) ->
+                                            collectUnusedVarFixesInForm(doc.dsUri, doc.dsText, mi.implBody, doc.dsFileId, reqStart, reqEnd, seen, actionsRev)
+                                        ),
                                     _ -> (),
                                 }
                             }
@@ -1748,28 +1549,12 @@ def handleDidClose(ss: ServerState, params: Value): Void =
         None -> (),
     }
 
-def validateLspArgs(args: List String): Result Void String = {
-    let cur = cell args;
-    let errOpt: Cell (Option String) = cell None;
-    while (match @errOpt { None -> true, Some(_) -> false } && match @cur { Nil -> false, _ -> true }) {
-        match @cur {
-            Cons(a, r) -> {
-                if (a == "--stdio") {
-                    ()
-                } else if (strStartsWith(a, "-")) {
-                    errOpt <- Some("unknown option for 'geisha lsp': '" + a + "' (usage: geisha lsp [--stdio])")
-                } else {
-                    errOpt <- Some("unexpected argument for 'geisha lsp': '" + a + "' (usage: geisha lsp [--stdio])")
-                };
-                cur <- r
-            },
-            Nil -> (),
-        }
-    };
-    match @errOpt {
-        Some(e) -> Err(e),
-        None -> Ok(()),
-    }
+def validateLspArgs(args: List String): Result Void String = match args {
+    Nil -> Ok(()),
+    Cons("--stdio", r) -> validateLspArgs(r),
+    Cons(a, _) ->
+        if (strStartsWith(a, "-")) Err("unknown option for 'geisha lsp': '" + a + "' (usage: geisha lsp [--stdio])")
+        else Err("unexpected argument for 'geisha lsp': '" + a + "' (usage: geisha lsp [--stdio])"),
 }
 
 pub def cmdLsp(args: List String): Result Int String = {

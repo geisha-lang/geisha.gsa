@@ -1236,6 +1236,14 @@ def resolveCompilerBin(raw: String): String =
 
 def resolveNativeCcBin(): String = resolveCompilerBin(resolveNativeCc())
 
+def findMapList(xs: List a, f: a -> Option b): Option b = match xs {
+    Nil -> None,
+    Cons(h, t) -> match f(h) {
+        Some(v) -> Some(v),
+        None -> findMapList(t, f),
+    },
+}
+
 def collectScriptNativeDepsForSources(
     ccProg: String,
     targetArgs: List String,
@@ -1247,50 +1255,48 @@ def collectScriptNativeDepsForSources(
 ): List String = {
     let acc: Cell (List String) = cell Nil;
     let idx = cell 0;
-    let cur = cell srcs;
-    while (match @cur { Nil -> false, _ -> true }) {
-        match @cur {
-            Cons(sp, r) -> {
-                acc <- addUniqueStr(@acc, sp);
-                let tmpD = absPath(outBin + ".natdep." + intToStr(@idx) + ".d");
-                idx <- @idx + 1;
-                let depArgs = concatArgLists([targetArgs, extraFlags, stripUserDepFlags(cflags), ["-M", "-MF", tmpD, sp]]);
-                let depCmd0 = command(ccProg, depArgs);
-                let depCmd1 = match envVars { Nil -> depCmd0, _ -> cmdEnv(depCmd0, envVars) };
-                let depCmd = match @gNativeCompileCwd {
-                    Some(d) if (strLen(d) > 0) -> sys.proc.cmdCwd(depCmd1, d),
-                    _ -> depCmd1,
-                };
-                let rc = match procRun(depCmd) {
-                    Ok(res) -> match res.status { Exited(c) -> c, Signaled(_) -> 1 },
-                    Err(_) -> 1,
-                };
-                if (rc == 0 && fileExists(tmpD)) {
-                    match readFile(tmpD) {
-                        Ok(content) -> {
-                            let ps = parseMakeDepfile(content);
-                            let cp = cell ps;
-                            while (match @cp { Nil -> false, _ -> true }) {
-                                match @cp {
-                                    Cons(dp, rp) -> {
-                                        let dpAbs = resolveUnderNativeCwd(dp);
-                                        if (fileExists(dpAbs)) acc <- addUniqueStr(@acc, dpAbs);
-                                        cp <- rp
-                                    },
-                                    Nil -> (),
-                                }
-                            }
-                        },
-                        Err(_) -> (),
-                    }
-                };
-                let _ = removeFile(tmpD);
-                cur <- r
-            },
-            Nil -> (),
-        }
-    };
+    eachList(srcs, sp -> {
+        acc <- addUniqueStr(@acc, sp);
+        let tmpD = absPath(outBin + ".natdep." + intToStr(@idx) + ".d");
+        idx <- @idx + 1;
+        let depArgs = concatArgLists([targetArgs, extraFlags, stripUserDepFlags(cflags), ["-M", "-MF", tmpD, sp]]);
+        let depCmd0 = command(ccProg, depArgs);
+        let depCmd1 = match envVars { Nil -> depCmd0, _ -> cmdEnv(depCmd0, envVars) };
+        let depCmd = match @gNativeCompileCwd {
+            Some(d) if (strLen(d) > 0) -> sys.proc.cmdCwd(depCmd1, d),
+            _ -> depCmd1,
+        };
+        let rc = match procRun(depCmd) {
+            Ok(res) -> match res.status { Exited(c) -> c, Signaled(_) -> 1 },
+            Err(_) -> 1,
+        };
+        if (rc == 0 && fileExists(tmpD)) {
+            match readFile(tmpD) {
+                Ok(content) -> eachList(parseMakeDepfile(content), dp -> {
+                    let dpAbs = resolveUnderNativeCwd(dp);
+                    if (fileExists(dpAbs)) acc <- addUniqueStr(@acc, dpAbs)
+                }),
+                Err(_) -> (),
+            }
+        };
+        let _ = removeFile(tmpD);
+        ()
+    });
     @acc
+}
+
+def scanLinkLibFlags(flags: List String, libDirsRev: Cell (List String), libNamesRev: Cell (List String)): Void = match flags {
+    Nil -> (),
+    Cons("-L", Cons(d, r2)) -> { libDirsRev <- Cons(d, @libDirsRev); scanLinkLibFlags(r2, libDirsRev, libNamesRev) },
+    Cons("-L", Nil) -> (),
+    Cons("-l", Cons(nm, r2)) -> { libNamesRev <- Cons(nm, @libNamesRev); scanLinkLibFlags(r2, libDirsRev, libNamesRev) },
+    Cons("-l", Nil) -> (),
+    Cons(fl, rlf) -> {
+        if (strStartsWith(fl, "-L") && strLen(fl) > 2) libDirsRev <- Cons(strSlice(fl, 2, strLen(fl)), @libDirsRev)
+        else if (strStartsWith(fl, "-l") && strLen(fl) > 2) libNamesRev <- Cons(strSlice(fl, 2, strLen(fl)), @libNamesRev)
+        else if (strLen(fl) > 0 && !strStartsWith(fl, "-") && fileExists(fl)) gLastNativeDepPaths <- addUniqueStr(@gLastNativeDepPaths, fl);
+        scanLinkLibFlags(rlf, libDirsRev, libNamesRev)
+    },
 }
 
 def emitNativeExecutableFromIrDebug(
@@ -1316,89 +1322,46 @@ def emitNativeExecutableFromIrDebug(
 
     // Compile any extra native compiler units (e.g. `compiler = "nvcc"` from `[[target.native.when]]`)
     let extraObjs: Cell (List String) = cell Nil;
-    let extraErr: Cell (Option String) = cell None;
     let uIdx = cell 0;
-    let cu = cell tc.tcExtraUnits;
-    while (match @extraErr { None -> true, Some(_) -> false } && match @cu { Nil -> false, _ -> true }) {
-        match @cu {
-            Cons(u, ru) -> {
-                let cs = cell u.nuSources;
-                while (match @extraErr { None -> true, Some(_) -> false } && match @cs { Nil -> false, _ -> true }) {
-                    match @cs {
-                        Cons(srcPath, rs) -> {
-                            let objPath = absPath(outBin + ".unit" + intToStr(@uIdx) + ".tmp.o");
-                            let depPath = absPath(outBin + ".unit" + intToStr(@uIdx) + ".tmp.d");
-                            uIdx <- @uIdx + 1;
-                            let uCompBin = resolveCompilerBin(if (strLen(u.nuCompiler) > 0) u.nuCompiler else resolveNativeCc());
-                            let compBase = pathBasename(uCompBin);
-                            let supportsMd =
-                                strStartsWith(compBase, "clang") || strStartsWith(compBase, "gcc")
-                                || strStartsWith(compBase, "g++") || compBase == "cc" || compBase == "c++";
-                            let uArgs =
-                                if (supportsMd) concatArgLists([u.nuFlags, ["-MD", "-MF", depPath, "-c", srcPath, "-o", objPath]])
-                                else concatArgLists([u.nuFlags, ["-c", srcPath, "-o", objPath]]);
-                            let rcu = runHostProcCwd(uCompBin, uArgs, envVars, @gNativeCompileCwd);
-                            if (rcu != 0) {
-                                let _ = removeFile(depPath);
-                                extraErr <- Some("Native compiler '" + uCompBin + "' failed on '" + srcPath + "'")
-                            } else {
-                                gLastNativeDepPaths <- addUniqueStr(@gLastNativeDepPaths, srcPath);
-                                if (supportsMd && fileExists(depPath)) {
-                                    match readFile(depPath) {
-                                        Ok(dc) -> eachList(parseMakeDepfile(dc), dp -> {
-                                            let dpAbs = resolveUnderNativeCwd(dp);
-                                            if (fileExists(dpAbs)) { gLastNativeDepPaths <- addUniqueStr(@gLastNativeDepPaths, dpAbs) }
-                                        }),
-                                        Err(_) -> (),
-                                    }
-                                };
-                                let _ = removeFile(depPath);
-                                extraObjs <- listAppend(@extraObjs, [objPath])
-                            };
-                            cs <- rs
-                        },
-                        Nil -> (),
+    let extraErr = findMapList(tc.tcExtraUnits, (u: NativeUnit) ->
+        findMapList(u.nuSources, srcPath -> {
+            let objPath = absPath(outBin + ".unit" + intToStr(@uIdx) + ".tmp.o");
+            let depPath = absPath(outBin + ".unit" + intToStr(@uIdx) + ".tmp.d");
+            uIdx <- @uIdx + 1;
+            let uCompBin = resolveCompilerBin(if (strLen(u.nuCompiler) > 0) u.nuCompiler else resolveNativeCc());
+            let compBase = pathBasename(uCompBin);
+            let supportsMd =
+                strStartsWith(compBase, "clang") || strStartsWith(compBase, "gcc")
+                || strStartsWith(compBase, "g++") || compBase == "cc" || compBase == "c++";
+            let uArgs =
+                if (supportsMd) concatArgLists([u.nuFlags, ["-MD", "-MF", depPath, "-c", srcPath, "-o", objPath]])
+                else concatArgLists([u.nuFlags, ["-c", srcPath, "-o", objPath]]);
+            let rcu = runHostProcCwd(uCompBin, uArgs, envVars, @gNativeCompileCwd);
+            if (rcu != 0) {
+                let _ = removeFile(depPath);
+                Some("Native compiler '" + uCompBin + "' failed on '" + srcPath + "'")
+            } else {
+                gLastNativeDepPaths <- addUniqueStr(@gLastNativeDepPaths, srcPath);
+                if (supportsMd && fileExists(depPath)) {
+                    match readFile(depPath) {
+                        Ok(dc) -> eachList(parseMakeDepfile(dc), dp -> {
+                            let dpAbs = resolveUnderNativeCwd(dp);
+                            if (fileExists(dpAbs)) { gLastNativeDepPaths <- addUniqueStr(@gLastNativeDepPaths, dpAbs) }
+                        }),
+                        Err(_) -> (),
                     }
                 };
-                cu <- ru
-            },
-            Nil -> (),
-        }
-    };
+                let _ = removeFile(depPath);
+                extraObjs <- listAppend(@extraObjs, [objPath]);
+                None
+            }
+        })
+    );
     let cleanupExtraObjs = () -> eachList(@extraObjs, op -> { let _ = removeFile(op); () });
     let recordLinkFlagFiles = () -> {
         let libDirsRev: Cell (List String) = cell Nil;
         let libNamesRev: Cell (List String) = cell Nil;
-        let clf = cell tc.tcLinkFlags;
-        while (match @clf { Nil -> false, _ -> true }) {
-            match @clf {
-                Cons(fl, rlf) -> {
-                    if (fl == "-L") {
-                        match rlf {
-                            Cons(d, r2) -> { libDirsRev <- Cons(d, @libDirsRev); clf <- r2 },
-                            Nil -> clf <- Nil,
-                        }
-                    } else if (strStartsWith(fl, "-L") && strLen(fl) > 2) {
-                        libDirsRev <- Cons(strSlice(fl, 2, strLen(fl)), @libDirsRev);
-                        clf <- rlf
-                    } else if (fl == "-l") {
-                        match rlf {
-                            Cons(nm, r2) -> { libNamesRev <- Cons(nm, @libNamesRev); clf <- r2 },
-                            Nil -> clf <- Nil,
-                        }
-                    } else if (strStartsWith(fl, "-l") && strLen(fl) > 2) {
-                        libNamesRev <- Cons(strSlice(fl, 2, strLen(fl)), @libNamesRev);
-                        clf <- rlf
-                    } else {
-                        if (strLen(fl) > 0 && !strStartsWith(fl, "-") && fileExists(fl)) {
-                            gLastNativeDepPaths <- addUniqueStr(@gLastNativeDepPaths, fl)
-                        };
-                        clf <- rlf
-                    }
-                },
-                Nil -> (),
-            }
-        };
+        scanLinkLibFlags(tc.tcLinkFlags, libDirsRev, libNamesRev);
         let libDirs = listAppend(listRev(@libDirsRev), splitEnvPathDirs("LIBRARY_PATH"));
         eachList(listRev(@libNamesRev), lnm -> eachList(libDirs, ld -> {
             let ldEff = resolveUnderNativeCwd(ld);
@@ -1412,7 +1375,7 @@ def emitNativeExecutableFromIrDebug(
         (Nil, Nil) -> false,
         _ -> true,
     };
-    match @extraErr {
+    match extraErr {
         Some(emsg) -> {
             let _ = removeFile(tmpLl);
             cleanupExtraObjs();
@@ -1686,27 +1649,18 @@ def findExeInPath(binName: String): Option String = match getEnv("PATH") {
     None -> None,
     Some(pathEnv) -> {
         let isWin = currentHostOs() == "windows";
-        let sepCh = if (isWin) ';' else ':';
-        let dirs = strSplitChar(pathEnv, sepCh);
-        let cur = cell dirs;
-        let found: Cell (Option String) = cell None;
-        while (match @cur { Nil -> false, _ -> match @found { None -> true, Some(_) -> false } }) {
-            match @cur {
-                Cons(d, r) -> {
-                    if (strLen(d) > 0) {
-                        let cand = pathJoin(d, binName);
-                        if (fileExists(cand)) found <- Some(cand)
-                        else if (isWin) {
-                            let candExe = pathJoin(d, binName + ".exe");
-                            if (fileExists(candExe)) found <- Some(candExe)
-                        }
-                    };
-                    cur <- r
-                },
-                Nil -> (),
+        let dirs = strSplitChar(pathEnv, if (isWin) ';' else ':');
+        findMapList(dirs, d ->
+            if (strLen(d) == 0) None
+            else {
+                let cand = pathJoin(d, binName);
+                if (fileExists(cand)) Some(cand)
+                else if (isWin) {
+                    let candExe = pathJoin(d, binName + ".exe");
+                    if (fileExists(candExe)) Some(candExe) else None
+                } else None
             }
-        };
-        @found
+        )
     },
 }
 
@@ -2499,30 +2453,20 @@ def writeNativeDepManifest(depsPath: String, depPaths: List String): Result Bool
         Nil -> Ok(false),
         _ -> {
             let out = bufNew();
-            let allOk = cell true;
-            let cur = cell sortUniqueStrings(depPaths);
-            while (@allOk && match @cur { Nil -> false, _ -> true }) {
-                match @cur {
-                    Cons(fp, r) -> {
-                        if (strLen(fp) == 0 || !fileExists(fp)) {
-                            allOk <- false
-                        } else {
-                            match readFile(fp) {
-                                Ok(bytes) -> {
-                                    bufPushStr(out, sha256Hex(bytes));
-                                    bufPushByte(out, 9);
-                                    bufPushStr(out, fp);
-                                    bufPushByte(out, 10)
-                                },
-                                Err(_) -> allOk <- false,
-                            }
-                        };
-                        cur <- r
+            let allOk = allList(sortUniqueStrings(depPaths), fp ->
+                if (strLen(fp) == 0 || !fileExists(fp)) false
+                else match readFile(fp) {
+                    Ok(bytes) -> {
+                        bufPushStr(out, sha256Hex(bytes));
+                        bufPushByte(out, 9);
+                        bufPushStr(out, fp);
+                        bufPushByte(out, 10);
+                        true
                     },
-                    Nil -> (),
+                    Err(_) -> false,
                 }
-            };
-            if (!@allOk) Ok(false)
+            );
+            if (!allOk) Ok(false)
             else {
                 let tmpDeps = depsPath + ".tmp." + intToStr(c_getpid());
                 writeFile(tmpDeps, bufToString(out))?;
@@ -2605,38 +2549,31 @@ def makeCompileIrJob(
 ): PendingCcJob = {
     let optFlag = optFlagForLevel(optLevel);
     let dbgArgs = if (optDebug) ["-g"] else Nil;
+    let mkJob = (prog: String, args: List String, env: List (String, String)) -> PendingCcJob {
+        pjTmpLl: cguLlPath,
+        pjTmpObj: tmpObjPath,
+        pjDstObj: dstObjPath,
+        pjProg: prog,
+        pjArgs: args,
+        pjEnv: env,
+    };
+    let irTail = ["-Wno-override-module", "-x", "ir", "-c", cguLlPath, "-o", tmpObjPath];
     if (target == "wasm32") {
-        let wasmCc = resolveWasmCc();
-        PendingCcJob {
-            pjTmpLl: cguLlPath,
-            pjTmpObj: tmpObjPath,
-            pjDstObj: dstObjPath,
-            pjProg: wasmCc,
-            pjArgs: listAppend(["--target=wasm32", optFlag], listAppend(dbgArgs, ["-mbulk-memory", "-mnontrapping-fptoint", "-msimd128", "-Wno-override-module", "-nostdlib", "-x", "ir", "-c", cguLlPath, "-o", tmpObjPath])),
-            pjEnv: Nil,
-        }
-    } else if (target == "ios" || target == "ios-app") {
-        let basePrefix = if (isExt) ["--sdk", "iphoneos", "clang", "-target", "arm64-apple-ios" + minOs, "-fapplication-extension"] else ["--sdk", "iphoneos", "clang", "-target", "arm64-apple-ios" + minOs];
-        let args = listAppend(basePrefix, listAppend(Cons(optFlag, dbgArgs), ["-Wno-override-module", "-x", "ir", "-c", cguLlPath, "-o", tmpObjPath]));
-        PendingCcJob {
-            pjTmpLl: cguLlPath,
-            pjTmpObj: tmpObjPath,
-            pjDstObj: dstObjPath,
-            pjProg: "xcrun",
-            pjArgs: args,
-            pjEnv: [("DEVELOPER_DIR", "/Applications/Xcode.app/Contents/Developer"), ("IPHONEOS_DEPLOYMENT_TARGET", minOs)],
-        }
-    } else if (target == "ios-sim" || target == "ios-sim-app") {
-        let basePrefix = if (isExt) ["--sdk", "iphonesimulator", "clang", "-target", "arm64-apple-ios" + minOs + "-simulator", "-fapplication-extension"] else ["--sdk", "iphonesimulator", "clang", "-target", "arm64-apple-ios" + minOs + "-simulator"];
-        let args = listAppend(basePrefix, listAppend(Cons(optFlag, dbgArgs), ["-Wno-override-module", "-x", "ir", "-c", cguLlPath, "-o", tmpObjPath]));
-        PendingCcJob {
-            pjTmpLl: cguLlPath,
-            pjTmpObj: tmpObjPath,
-            pjDstObj: dstObjPath,
-            pjProg: "xcrun",
-            pjArgs: args,
-            pjEnv: [("DEVELOPER_DIR", "/Applications/Xcode.app/Contents/Developer"), ("IPHONEOS_DEPLOYMENT_TARGET", minOs)],
-        }
+        mkJob(
+            resolveWasmCc(),
+            concatArgLists([["--target=wasm32", optFlag], dbgArgs, ["-mbulk-memory", "-mnontrapping-fptoint", "-msimd128", "-Wno-override-module", "-nostdlib", "-x", "ir", "-c", cguLlPath, "-o", tmpObjPath]]),
+            Nil
+        )
+    } else if (target == "ios" || target == "ios-app" || target == "ios-sim" || target == "ios-sim-app") {
+        let isSim = target == "ios-sim" || target == "ios-sim-app";
+        let sdk = if (isSim) "iphonesimulator" else "iphoneos";
+        let triple = "arm64-apple-ios" + minOs + (if (isSim) "-simulator" else "");
+        let extArgs = if (isExt) ["-fapplication-extension"] else Nil;
+        mkJob(
+            "xcrun",
+            concatArgLists([["--sdk", sdk, "clang", "-target", triple], extArgs, [optFlag], dbgArgs, irTail]),
+            [("DEVELOPER_DIR", "/Applications/Xcode.app/Contents/Developer"), ("IPHONEOS_DEPLOYMENT_TARGET", minOs)]
+        )
     } else {
         let ccBin = resolveNativeCcBin();
         let isMac = currentHostOs() == "macos";
@@ -2647,27 +2584,12 @@ def makeCompileIrJob(
             let tgtFlag = if (isMac && (hostArch == "arm64" || hostArch == "x86_64")) " -target " + hostArch + "-apple-macosx" + minOs else "";
             let dbgStr = if (optDebug) " -g" else "";
             let shCmd = ccBin + tgtFlag + " " + optFlag + dbgStr + " -Wno-override-module -x ir -c " + shellQuote(cguLlPath) + " -o " + shellQuote(tmpObjPath);
-            PendingCcJob {
-                pjTmpLl: cguLlPath,
-                pjTmpObj: tmpObjPath,
-                pjDstObj: dstObjPath,
-                pjProg: "/bin/sh",
-                pjArgs: ["-c", shCmd],
-                pjEnv: macEnv,
-            }
+            mkJob("/bin/sh", ["-c", shCmd], macEnv)
         } else {
             let macPrefix =
                 if (isMac && (hostArch == "arm64" || hostArch == "x86_64")) ["-target", hostArch + "-apple-macosx" + minOs]
                 else Nil;
-            let args = listAppend(macPrefix, listAppend(Cons(optFlag, dbgArgs), ["-Wno-override-module", "-x", "ir", "-c", cguLlPath, "-o", tmpObjPath]));
-            PendingCcJob {
-                pjTmpLl: cguLlPath,
-                pjTmpObj: tmpObjPath,
-                pjDstObj: dstObjPath,
-                pjProg: ccBin,
-                pjArgs: args,
-                pjEnv: macEnv,
-            }
+            mkJob(ccBin, concatArgLists([macPrefix, [optFlag], dbgArgs, irTail]), macEnv)
         }
     }
 }
@@ -2697,59 +2619,36 @@ def runPendingCcJobsParallel(jobs: List PendingCcJob, maxJobs: Int): Result Void
                 Nil -> (),
             }
         };
-        let ca = cell listRev(@activeRev);
-        while (match @ca { Nil -> false, _ -> true }) {
-            match @ca {
-                Cons(act, restA) -> {
-                    let j = act.ajJob;
-                    let rawW = c_proc_wait(act.ajPid, 0);
-                    let tag = i64ToInt(rawW >>> 32);
-                    let lowMask = (intToI64(65535) << 16) | intToI64(65535);
-                    let code = i64ToInt(rawW & lowMask);
-                    if (rawW <= intToI64(0)) {
-                        let _ = removeFile(j.pjTmpLl);
-                        let _ = removeFile(j.pjTmpObj);
-                        if (match @errOpt { None -> true, Some(_) -> false }) {
-                            errOpt <- Some("Failed waiting for C/LLVM backend")
-                        }
-                    } else if (tag == 1 && code == 0) {
-                        let _ = removeFile(j.pjTmpLl);
-                        if (c_rename(j.pjTmpObj, j.pjDstObj) != 0) {
-                            let _ = removeFile(j.pjTmpObj);
-                            if (match @errOpt { None -> true, Some(_) -> false }) {
-                                errOpt <- Some("Failed to commit cached object '" + j.pjDstObj + "'")
-                            }
-                        }
-                    } else if (tag == 2) {
-                        let _ = removeFile(j.pjTmpLl);
-                        let _ = removeFile(j.pjTmpObj);
-                        if (match @errOpt { None -> true, Some(_) -> false }) {
-                            errOpt <- Some("C/LLVM backend killed by signal " + intToStr(code))
-                        }
-                    } else {
-                        let _ = removeFile(j.pjTmpLl);
-                        let _ = removeFile(j.pjTmpObj);
-                        if (match @errOpt { None -> true, Some(_) -> false }) {
-                            errOpt <- Some("C/LLVM backend failed (exit " + intToStr(code) + ") while compiling CGU object")
-                        }
-                    };
-                    ca <- restA
-                },
-                Nil -> (),
-            }
-        }
-    };
-    let cr = cell @remaining;
-    while (match @cr { Nil -> false, _ -> true }) {
-        match @cr {
-            Cons(j, rest) -> {
-                let _ = removeFile(j.pjTmpLl);
+        let setFirstErr = (msg: String) -> match @errOpt { None -> errOpt <- Some(msg), Some(_) -> () };
+        eachList(listRev(@activeRev), (act: ActiveCcJob) -> {
+            let j = act.ajJob;
+            let rawW = c_proc_wait(act.ajPid, 0);
+            let tag = i64ToInt(rawW >>> 32);
+            let lowMask = (intToI64(65535) << 16) | intToI64(65535);
+            let code = i64ToInt(rawW & lowMask);
+            let _ = removeFile(j.pjTmpLl);
+            if (rawW <= intToI64(0)) {
                 let _ = removeFile(j.pjTmpObj);
-                cr <- rest
-            },
-            Nil -> (),
-        }
+                setFirstErr("Failed waiting for C/LLVM backend")
+            } else if (tag == 1 && code == 0) {
+                if (c_rename(j.pjTmpObj, j.pjDstObj) != 0) {
+                    let _ = removeFile(j.pjTmpObj);
+                    setFirstErr("Failed to commit cached object '" + j.pjDstObj + "'")
+                }
+            } else {
+                let _ = removeFile(j.pjTmpObj);
+                setFirstErr(
+                    if (tag == 2) "C/LLVM backend killed by signal " + intToStr(code)
+                    else "C/LLVM backend failed (exit " + intToStr(code) + ") while compiling CGU object"
+                )
+            }
+        })
     };
+    eachList(@remaining, (j: PendingCcJob) -> {
+        let _ = removeFile(j.pjTmpLl);
+        let _ = removeFile(j.pjTmpObj);
+        ()
+    });
     match @errOpt {
         Some(e) -> Err(e),
         None -> Ok(()),
@@ -2783,36 +2682,39 @@ def compileCgusToCachedObjs(
     let hits = cell 0;
     let misses = cell 0;
     let idx = cell 0;
-    let cur = cell cgus;
-    while (match @cur { Nil -> false, _ -> true }) {
-        match @cur {
-            Cons(cgu, rest) -> {
-                let i = @idx;
-                idx <- i + 1;
-                let h = strSlice(sha256Hex(keyPrefix + cgu.cguIr), 0, 24);
-                let objPath = pathJoin(cguDir, "cgu_" + h + ".o");
-                objsRev <- Cons(objPath, @objsRev);
-                if (!noCache && fileExists(objPath)) {
-                    hits <- @hits + 1
-                } else {
-                    let tmpLl = objPath + ".tmp." + pidStr + "." + intToStr(i) + ".ll";
-                    let tmpObj = objPath + ".tmp." + pidStr + "." + intToStr(i) + ".o";
-                    writeFile(tmpLl, cgu.cguIr)?;
-                    let job = makeCompileIrJob(tmpLl, tmpObj, objPath, target, optLevel, optDebug, minOs, isExt);
-                    jobsRev <- Cons(job, @jobsRev);
-                    misses <- @misses + 1
-                };
-                cur <- rest
-            },
-            Nil -> (),
+    let writeErr = findMapList(cgus, (cgu: CguIr) -> {
+        let i = @idx;
+        idx <- i + 1;
+        let h = strSlice(sha256Hex(keyPrefix + cgu.cguIr), 0, 24);
+        let objPath = pathJoin(cguDir, "cgu_" + h + ".o");
+        objsRev <- Cons(objPath, @objsRev);
+        if (!noCache && fileExists(objPath)) {
+            hits <- @hits + 1;
+            None
+        } else {
+            let tmpLl = objPath + ".tmp." + pidStr + "." + intToStr(i) + ".ll";
+            let tmpObj = objPath + ".tmp." + pidStr + "." + intToStr(i) + ".o";
+            match writeFile(tmpLl, cgu.cguIr) {
+                Err(e) -> Some(e),
+                Ok(_) -> {
+                    jobsRev <- Cons(makeCompileIrJob(tmpLl, tmpObj, objPath, target, optLevel, optDebug, minOs, isExt), @jobsRev);
+                    misses <- @misses + 1;
+                    None
+                },
+            }
         }
-    };
-    let jobs = listRev(@jobsRev);
-    match jobs {
-        Nil -> (),
-        _ -> runPendingCcJobsParallel(jobs, resolveMaxJobs())?,
-    };
-    Ok((listRev(@objsRev), @hits, @misses))
+    });
+    match writeErr {
+        Some(e) -> Err(e),
+        None -> {
+            let jobs = listRev(@jobsRev);
+            match jobs {
+                Nil -> (),
+                _ -> runPendingCcJobsParallel(jobs, resolveMaxJobs())?,
+            };
+            Ok((listRev(@objsRev), @hits, @misses))
+        },
+    }
 }
 
 def compileNativeUnitCached(
@@ -2914,58 +2816,31 @@ def compileTargetNativeSourcesCached(
     let allCacheable = cell true;
     let allDepPaths = cell Nil;
     let idx = cell 0;
-    let mergeDeps = (ps: List String) -> {
-        let cp = cell ps;
-        while (match @cp { Nil -> false, _ -> true }) {
-            match @cp {
-                Cons(p, r) -> { allDepPaths <- addUniqueStr(@allDepPaths, p); cp <- r },
-                Nil -> (),
-            }
-        }
-    };
-
-    let cFlagsAll = listAppend(targetFlags, Cons(optFlag, tc.tcCFlags));
-    let cs0 = cell tc.tcCSources;
-    while (match @cs0 { Nil -> false, _ -> true }) {
-        match @cs0 {
-            Cons(srcPath, rest) -> {
-                let (op, hit, cacheable, deps) = compileNativeUnitCached(cacheDir, noCache, ccBin, envPfx, cFlagsAll, optDebug, srcPath, @idx)?;
+    let compileOne = (compBin: String, flags: List String, srcPath: String) ->
+        match compileNativeUnitCached(cacheDir, noCache, compBin, envPfx, flags, optDebug, srcPath, @idx) {
+            Err(e) -> Some(e),
+            Ok((op, hit, cacheable, deps)) -> {
                 idx <- @idx + 1;
                 objsRev <- Cons(op, @objsRev);
                 if (hit) hits <- @hits + 1 else misses <- @misses + 1;
-                if (!cacheable) allCacheable <- false else mergeDeps(deps);
-                cs0 <- rest
+                if (!cacheable) allCacheable <- false
+                else eachList(deps, p -> allDepPaths <- addUniqueStr(@allDepPaths, p));
+                None
             },
-            Nil -> (),
-        }
+        };
+    let cFlagsAll = listAppend(targetFlags, Cons(optFlag, tc.tcCFlags));
+    let err1 = findMapList(tc.tcCSources, srcPath -> compileOne(ccBin, cFlagsAll, srcPath));
+    let errOpt = match err1 {
+        Some(e) -> Some(e),
+        None -> findMapList(tc.tcExtraUnits, (u: NativeUnit) -> {
+            let uCompBin = resolveCompilerBin(if (strLen(u.nuCompiler) > 0) u.nuCompiler else resolveNativeCc());
+            findMapList(u.nuSources, srcPath -> compileOne(uCompBin, u.nuFlags, srcPath))
+        }),
     };
-
-    let cu = cell tc.tcExtraUnits;
-    while (match @cu { Nil -> false, _ -> true }) {
-        match @cu {
-            Cons(u, ru) -> {
-                let cs = cell u.nuSources;
-                while (match @cs { Nil -> false, _ -> true }) {
-                    match @cs {
-                        Cons(srcPath, rs) -> {
-                            let uCompBin = resolveCompilerBin(if (strLen(u.nuCompiler) > 0) u.nuCompiler else resolveNativeCc());
-                            let (op, hit, cacheable, deps) = compileNativeUnitCached(cacheDir, noCache, uCompBin, envPfx, u.nuFlags, optDebug, srcPath, @idx)?;
-                            idx <- @idx + 1;
-                            objsRev <- Cons(op, @objsRev);
-                            if (hit) hits <- @hits + 1 else misses <- @misses + 1;
-                            if (!cacheable) allCacheable <- false else mergeDeps(deps);
-                            cs <- rs
-                        },
-                        Nil -> (),
-                    }
-                };
-                cu <- ru
-            },
-            Nil -> (),
-        }
-    };
-
-    Ok((listRev(@objsRev), @hits, @misses, @allCacheable, @allDepPaths))
+    match errOpt {
+        Some(e) -> Err(e),
+        None -> Ok((listRev(@objsRev), @hits, @misses, @allCacheable, @allDepPaths)),
+    }
 }
 
 def maybePrintCacheStats(cguTotal: Int, cguHit: Int, cguMiss: Int, natHit: Int, natMiss: Int, optLevel: String): Void =
@@ -3275,33 +3150,19 @@ def resolveExecOnPath(prog: String): String =
         None -> prog,
         Some(pathEnv) -> {
             let isWin = currentHostOs() == "windows";
-            let sep = if (isWin) ';' else ':';
-            let dirs = strSplitChar(pathEnv, sep);
-            let found: Cell (Option String) = cell None;
-            let cur = cell dirs;
-            while (match @found { None -> true, Some(_) -> false } && match @cur { Nil -> false, _ -> true }) {
-                match @cur {
-                    Cons(d, r) -> {
-                        let dRaw = if (strLen(d) == 0) (if (isWin) "" else ".") else d;
-                        if (strLen(dRaw) > 0) {
-                            let dEff = resolvePreservingSymlinkName(dRaw);
-                            let cand = pathJoin(dEff, prog);
-                            if (isWin) {
-                                if (strContains(prog, ".")) {
-                                    if (c_is_executable(cand) != 0) found <- Some(cand)
-                                } else {
-                                    if (c_is_executable(cand + ".exe") != 0) found <- Some(cand + ".exe")
-                                }
-                            } else {
-                                if (c_is_executable(cand) != 0) found <- Some(cand)
-                            }
-                        };
-                        cur <- r
-                    },
-                    Nil -> (),
+            let dirs = strSplitChar(pathEnv, if (isWin) ';' else ':');
+            match findMapList(dirs, d -> {
+                let dRaw = if (strLen(d) == 0) (if (isWin) "" else ".") else d;
+                if (strLen(dRaw) == 0) None
+                else {
+                    let cand = pathJoin(resolvePreservingSymlinkName(dRaw), prog);
+                    let target = if (isWin && !strContains(prog, ".")) cand + ".exe" else cand;
+                    if (c_is_executable(target) != 0) Some(target) else None
                 }
-            };
-            match @found { Some(p) -> p, None -> prog }
+            }) {
+                Some(p) -> p,
+                None -> prog,
+            }
         },
     }
 
@@ -3574,24 +3435,15 @@ def mergeMtimePairs(a: List (Int64, String), b: List (Int64, String)): List (Int
     listAppend(listRev(@outRev), rem)
 }
 
-def splitMtimePairs(xs: List (Int64, String)): (List (Int64, String), List (Int64, String)) = {
-    let left = cell Nil;
-    let right = cell Nil;
-    let cur = cell xs;
-    let toggle = cell true;
-    while (match @cur { Nil -> false, _ -> true }) {
-        match @cur {
-            Cons(h, t) -> {
-                if (@toggle) left <- Cons(h, @left)
-                else right <- Cons(h, @right);
-                toggle <- !@toggle;
-                cur <- t
-            },
-            Nil -> (),
-        }
-    };
-    (@left, @right)
-}
+def splitMtimePairs(xs: List (Int64, String)): (List (Int64, String), List (Int64, String)) =
+    match xs {
+        Nil -> (Nil, Nil),
+        Cons(h, Nil) -> ([h], Nil),
+        Cons(h1, Cons(h2, t)) -> {
+            let (l, r) = splitMtimePairs(t);
+            (Cons(h1, l), Cons(h2, r))
+        },
+    }
 
 def sortMtimePairs(xs: List (Int64, String)): List (Int64, String) = match xs {
     Nil -> Nil,
@@ -3650,54 +3502,42 @@ def evictScriptCacheIfNeeded(cacheDir: String, keepPath: String): Void = {
         Ok(entries) -> {
             let bins = cell Nil;
             let count = cell 0;
-            let cur = cell entries;
-            while (match @cur { Nil -> false, _ -> true }) {
-                match @cur {
-                    Cons(nm, r) -> {
-                        if (strContains(nm, ".tmp.")) {
-                            let full = pathJoin(cacheDir, nm);
-                            let mt = c_file_mtime_ms(full);
-                            let nowMs = c_now_ms();
-                            if (mt > intToI64(0) && nowMs - mt > intToI64(86400000)) {
-                                if (c_lstat_kind(full) == 2) { let _ = removeDirAll(full); () }
-                                else { let _ = removeFile(full); () }
-                            }
-                        } else if (isCachedScriptBinaryName(nm)) {
-                            let full = pathJoin(cacheDir, nm);
-                            let mt = c_file_mtime_ms(full);
-                            bins <- Cons((mt, full), @bins);
-                            count <- @count + 1
-                        };
-                        cur <- r
-                    },
-                    Nil -> (),
+            eachList(entries, nm ->
+                if (strContains(nm, ".tmp.")) {
+                    let full = pathJoin(cacheDir, nm);
+                    let mt = c_file_mtime_ms(full);
+                    if (mt > intToI64(0) && c_now_ms() - mt > intToI64(86400000)) {
+                        if (c_lstat_kind(full) == 2) { let _ = removeDirAll(full); () }
+                        else { let _ = removeFile(full); () }
+                    }
+                } else if (isCachedScriptBinaryName(nm)) {
+                    let full = pathJoin(cacheDir, nm);
+                    bins <- Cons((c_file_mtime_ms(full), full), @bins);
+                    count <- @count + 1
                 }
-            };
+            );
             let total = @count;
             if (total > maxEntries) {
                 let rawKeep = (maxEntries * 3) / 4;
                 let targetKeep = if (rawKeep < 1) 1 else rawKeep;
-                let toDelete = total - targetKeep;
-                let sorted = sortMtimePairs(@bins);
-                let rem = cell toDelete;
-                let cs = cell sorted;
-                while (@rem > 0 && match @cs { Nil -> false, _ -> true }) {
-                    match @cs {
-                        Cons((_, full), rest) -> {
-                            if (full != keepPath) {
-                                let _ = removeFile(full);
-                                maybeRemoveDepsForEvictedBin(cacheDir, full);
-                                if (currentHostOs() == "macos" && c_lstat_kind(full + ".dSYM") == 2) {
-                                    let _ = removeDirAll(full + ".dSYM");
-                                    ()
-                                };
-                                rem <- @rem - 1
+                let rem = cell (total - targetKeep);
+                let _ = allList(sortMtimePairs(@bins), (entry: (Int64, String)) -> {
+                    if (@rem <= 0) false
+                    else {
+                        let (_, full) = entry;
+                        if (full != keepPath) {
+                            let _ = removeFile(full);
+                            maybeRemoveDepsForEvictedBin(cacheDir, full);
+                            if (currentHostOs() == "macos" && c_lstat_kind(full + ".dSYM") == 2) {
+                                let _ = removeDirAll(full + ".dSYM");
+                                ()
                             };
-                            cs <- rest
-                        },
-                        Nil -> (),
+                            rem <- @rem - 1
+                        };
+                        true
                     }
-                }
+                });
+                ()
             }
         },
     }
@@ -3706,26 +3546,17 @@ def evictScriptCacheIfNeeded(cacheDir: String, keepPath: String): Void = {
 def dirStatsRec(dir: String, filesOut: Cell Int, bytesOut: Cell Int64): Void =
     match readDir(dir) {
         Err(_) -> (),
-        Ok(entries) -> {
-            let cur = cell entries;
-            while (match @cur { Nil -> false, _ -> true }) {
-                match @cur {
-                    Cons(nm, r) -> {
-                        let full = pathJoin(dir, nm);
-                        let kind = c_lstat_kind(full);
-                        if (kind == 2) {
-                            dirStatsRec(full, filesOut, bytesOut)
-                        } else if (kind == 1) {
-                            let sz = c_file_size(full);
-                            filesOut <- @filesOut + 1;
-                            if (sz > intToI64(0)) bytesOut <- @bytesOut + sz
-                        };
-                        cur <- r
-                    },
-                    Nil -> (),
-                }
+        Ok(entries) -> eachList(entries, nm -> {
+            let full = pathJoin(dir, nm);
+            let kind = c_lstat_kind(full);
+            if (kind == 2) {
+                dirStatsRec(full, filesOut, bytesOut)
+            } else if (kind == 1) {
+                let sz = c_file_size(full);
+                filesOut <- @filesOut + 1;
+                if (sz > intToI64(0)) bytesOut <- @bytesOut + sz
             }
-        },
+        }),
     }
 
 def formatByteSize(bytes: Int64): String =
@@ -3751,22 +3582,15 @@ def cmdCache(args: List String): Result Int String = {
         let totalFiles = cell 0;
         let totalBytes = cell intToI64(0);
         printLn("Geisha cache (" + baseDir + "):");
-        let cb = cell buckets;
-        while (match @cb { Nil -> false, _ -> true }) {
-            match @cb {
-                Cons(b, r) -> {
-                    let dir = pathJoin(baseDir, b);
-                    let fc = cell 0;
-                    let bc = cell intToI64(0);
-                    if (c_lstat_kind(dir) == 2) dirStatsRec(dir, fc, bc);
-                    totalFiles <- @totalFiles + @fc;
-                    totalBytes <- @totalBytes + @bc;
-                    printLn("  " + b + ": " + intToStr(@fc) + " files, " + formatByteSize(@bc));
-                    cb <- r
-                },
-                Nil -> (),
-            }
-        };
+        eachList(buckets, b -> {
+            let dir = pathJoin(baseDir, b);
+            let fc = cell 0;
+            let bc = cell intToI64(0);
+            if (c_lstat_kind(dir) == 2) dirStatsRec(dir, fc, bc);
+            totalFiles <- @totalFiles + @fc;
+            totalBytes <- @totalBytes + @bc;
+            printLn("  " + b + ": " + intToStr(@fc) + " files, " + formatByteSize(@bc))
+        });
         printLn("  total: " + intToStr(@totalFiles) + " files, " + formatByteSize(@totalBytes));
         Ok(0)
     } else if (mode == "clean") {
@@ -3777,67 +3601,45 @@ def cmdCache(args: List String): Result Int String = {
         let selProj = cell false;
         let selPkgs = cell false;
         let anyExplicit = cell false;
-        let badOpt: Cell (Option String) = cell None;
-        let cf = cell cleanFlags;
-        while (match @cf { Nil -> false, _ -> match @badOpt { None -> true, Some(_) -> false } }) {
-            match @cf {
-                Cons(fl, r) -> {
-                    if (fl == "--scripts") { selScripts <- true; anyExplicit <- true }
-                    else if (fl == "--cgu") { selCgu <- true; anyExplicit <- true }
-                    else if (fl == "--native") { selNative <- true; anyExplicit <- true }
-                    else if (fl == "--proj") { selProj <- true; anyExplicit <- true }
-                    else if (fl == "--packages") { selPkgs <- true; anyExplicit <- true }
-                    else if (fl == "--all") {
-                        selScripts <- true; selCgu <- true; selNative <- true;
-                        selProj <- true; selPkgs <- true; anyExplicit <- true
-                    } else {
-                        badOpt <- Some("unknown cache clean option: '" + fl + "' (expected --scripts|--cgu|--native|--proj|--packages|--all)")
-                    };
-                    cf <- r
-                },
-                Nil -> (),
-            }
-        };
-        match @badOpt {
+        let badOpt = findMapList(cleanFlags, fl ->
+            if (fl == "--scripts") { selScripts <- true; anyExplicit <- true; None }
+            else if (fl == "--cgu") { selCgu <- true; anyExplicit <- true; None }
+            else if (fl == "--native") { selNative <- true; anyExplicit <- true; None }
+            else if (fl == "--proj") { selProj <- true; anyExplicit <- true; None }
+            else if (fl == "--packages") { selPkgs <- true; anyExplicit <- true; None }
+            else if (fl == "--all") {
+                selScripts <- true; selCgu <- true; selNative <- true;
+                selProj <- true; selPkgs <- true; anyExplicit <- true;
+                None
+            } else Some("unknown cache clean option: '" + fl + "' (expected --scripts|--cgu|--native|--proj|--packages|--all)")
+        );
+        match badOpt {
             Some(e) -> Err(e),
             None -> {
                 if (!@anyExplicit) {
-                    selScripts <- true;
-                    selCgu <- true;
-                    selNative <- true;
-                    selProj <- true
+                    selScripts <- true; selCgu <- true; selNative <- true; selProj <- true
                 };
-                let targets = cell Nil;
-                if (@selScripts) targets <- listAppend(@targets, ["scripts"]);
-                if (@selCgu) targets <- listAppend(@targets, ["cgu"]);
-                if (@selNative) targets <- listAppend(@targets, ["native"]);
-                if (@selProj) targets <- listAppend(@targets, ["proj"]);
-                if (@selPkgs) targets <- listAppend(@targets, ["p"]);
+                let targets = filterList(
+                    [("scripts", @selScripts), ("cgu", @selCgu), ("native", @selNative), ("proj", @selProj), ("p", @selPkgs)],
+                    (entry: (String, Bool)) -> { let (_, on) = entry; on }
+                );
                 let freedFiles = cell 0;
                 let freedBytes = cell intToI64(0);
-                let cleanErr: Cell (Option String) = cell None;
-                let ct = cell @targets;
-                while (match @ct { Nil -> false, _ -> match @cleanErr { None -> true, Some(_) -> false } }) {
-                    match @ct {
-                        Cons(b, r) -> {
-                            let dir = pathJoin(baseDir, b);
-                            if (c_lstat_kind(dir) == 2) {
-                                let fc = cell 0;
-                                let bc = cell intToI64(0);
-                                dirStatsRec(dir, fc, bc);
-                                if (removeDirAll(dir)) {
-                                    freedFiles <- @freedFiles + @fc;
-                                    freedBytes <- @freedBytes + @bc
-                                } else {
-                                    cleanErr <- Some("failed to clean cache directory '" + dir + "'")
-                                }
-                            };
-                            ct <- r
-                        },
-                        Nil -> (),
-                    }
-                };
-                match @cleanErr {
+                let cleanErr = findMapList(targets, (entry: (String, Bool)) -> {
+                    let (b, _) = entry;
+                    let dir = pathJoin(baseDir, b);
+                    if (c_lstat_kind(dir) == 2) {
+                        let fc = cell 0;
+                        let bc = cell intToI64(0);
+                        dirStatsRec(dir, fc, bc);
+                        if (removeDirAll(dir)) {
+                            freedFiles <- @freedFiles + @fc;
+                            freedBytes <- @freedBytes + @bc;
+                            None
+                        } else Some("failed to clean cache directory '" + dir + "'")
+                    } else None
+                });
+                match cleanErr {
                     Some(e) -> Err(e),
                     None -> {
                         printLn("Cleaned " + intToStr(@freedFiles) + " file(s) (" + formatByteSize(@freedBytes) + ").");
@@ -3853,21 +3655,12 @@ def cmdCache(args: List String): Result Int String = {
 
 def scriptCliFlagsFingerprint(opts: CliOpts): String = {
     let b = bufNew();
-    match opts.optSrcRoot {
-        Some(sr) -> bufPushStr(b, "S:" + sr + "\n"),
-        None -> (),
-    };
-    let cp = cell opts.optPkgFlags;
-    while (match @cp { Nil -> false, _ -> true }) {
-        match @cp {
-            Cons((id, dir), r) -> {
-                bufPushStr(b, "P:" + id + "=" + dir + "\n");
-                cp <- r
-            },
-            Nil -> (),
-        }
-    };
-    eachList(opts.optDepFlags, entry -> {
+    eachOpt(opts.optSrcRoot, sr -> bufPushStr(b, "S:" + sr + "\n"));
+    eachList(opts.optPkgFlags, (entry: (String, String)) -> {
+        let (id, dir) = entry;
+        bufPushStr(b, "P:" + id + "=" + dir + "\n")
+    });
+    eachList(opts.optDepFlags, (entry: (String, String, String)) -> {
         let (fromId, al, toId) = entry;
         bufPushStr(b, "D:" + fromId + ":" + al + "=" + toId + "\n")
     });
@@ -3875,54 +3668,23 @@ def scriptCliFlagsFingerprint(opts: CliOpts): String = {
     bufToString(b)
 }
 
-def extractIncludeDirsFromFlags(flags: List String): List String = {
-    let outRev = cell Nil;
-    let cur = cell flags;
-    while (match @cur { Nil -> false, _ -> true }) {
-        match @cur {
-            Cons(fl, r) -> {
-                if (fl == "-I" || fl == "-isystem" || fl == "-iquote" || fl == "-idirafter") {
-                    match r {
-                        Cons(d, r2) -> { outRev <- Cons(d, @outRev); cur <- r2 },
-                        Nil -> cur <- Nil,
-                    }
-                } else if (strStartsWith(fl, "-I") && strLen(fl) > 2) {
-                    outRev <- Cons(strSlice(fl, 2, strLen(fl)), @outRev);
-                    cur <- r
-                } else if (strStartsWith(fl, "-isystem") && strLen(fl) > 8) {
-                    outRev <- Cons(strSlice(fl, 8, strLen(fl)), @outRev);
-                    cur <- r
-                } else if (strStartsWith(fl, "-iquote") && strLen(fl) > 7) {
-                    outRev <- Cons(strSlice(fl, 7, strLen(fl)), @outRev);
-                    cur <- r
-                } else if (strStartsWith(fl, "-idirafter") && strLen(fl) > 10) {
-                    outRev <- Cons(strSlice(fl, 10, strLen(fl)), @outRev);
-                    cur <- r
-                } else {
-                    cur <- r
-                }
-            },
-            Nil -> (),
-        }
-    };
-    listRev(@outRev)
+def extractIncludeDirsFromFlags(flags: List String): List String = match flags {
+    Nil -> Nil,
+    Cons(fl, Cons(d, r2)) if (fl == "-I" || fl == "-isystem" || fl == "-iquote" || fl == "-idirafter") ->
+        Cons(d, extractIncludeDirsFromFlags(r2)),
+    Cons(fl, r) ->
+        if (strStartsWith(fl, "-I") && strLen(fl) > 2) Cons(strSlice(fl, 2, strLen(fl)), extractIncludeDirsFromFlags(r))
+        else if (strStartsWith(fl, "-isystem") && strLen(fl) > 8) Cons(strSlice(fl, 8, strLen(fl)), extractIncludeDirsFromFlags(r))
+        else if (strStartsWith(fl, "-iquote") && strLen(fl) > 7) Cons(strSlice(fl, 7, strLen(fl)), extractIncludeDirsFromFlags(r))
+        else if (strStartsWith(fl, "-idirafter") && strLen(fl) > 10) Cons(strSlice(fl, 10, strLen(fl)), extractIncludeDirsFromFlags(r))
+        else extractIncludeDirsFromFlags(r),
 }
 
-def resolveHeaderInIncDirs(hdr: String, incDirs: List String): Option String = {
-    let found: Cell (Option String) = cell None;
-    let cur = cell incDirs;
-    while (match @cur { Nil -> false, _ -> match @found { None -> true, Some(_) -> false } }) {
-        match @cur {
-            Cons(d, r) -> {
-                let cand = pathJoin(d, hdr);
-                if (fileExists(cand)) found <- Some(cand);
-                cur <- r
-            },
-            Nil -> (),
-        }
-    };
-    @found
-}
+def resolveHeaderInIncDirs(hdr: String, incDirs: List String): Option String =
+    findMapList(incDirs, d -> {
+        let cand = pathJoin(d, hdr);
+        if (fileExists(cand)) Some(cand) else None
+    })
 
 def resolveLocalHeader(srcFile: String, hdr: String, incDirs: List String): Option String = {
     let rel1 = pathJoin(pathDirname(srcFile), hdr);
@@ -4042,71 +3804,41 @@ def expandResponseFlags(flags: List String, outBuf: std.buf.StringBuf, depth: In
     if (depth > 8) (Nil, false)
     else {
         let outRev = cell Nil;
-        let ok = cell true;
-        let cur = cell flags;
-        while (@ok && match @cur { Nil -> false, _ -> true }) {
-            match @cur {
-                Cons(fl, r) -> {
-                    if (strStartsWith(fl, "@") && strLen(fl) > 1) {
-                        let rspPath = strSlice(fl, 1, strLen(fl));
-                        match readFile(rspPath) {
-                            Err(_) -> ok <- false,
-                            Ok(raw) -> {
-                                if (strContains(raw, "\"") || strContains(raw, "'") || strContains(raw, "\\")) {
-                                    ok <- false
-                                } else {
-                                    bufPushStr(outBuf, "RSP:" + absPath(rspPath) + "=" + sha256FileOrMissing(rspPath) + "\n");
-                                    let (subToks, subOk) = expandResponseFlags(splitWhitespaceTokens(raw), outBuf, depth + 1);
-                                    if (!subOk) ok <- false
-                                    else {
-                                        let cs = cell subToks;
-                                        while (match @cs { Nil -> false, _ -> true }) {
-                                            match @cs {
-                                                Cons(t, rt) -> { outRev <- Cons(t, @outRev); cs <- rt },
-                                                Nil -> (),
-                                            }
-                                        }
-                                    }
-                                }
-                            },
-                        }
-                    } else {
-                        outRev <- Cons(fl, @outRev)
-                    };
-                    cur <- r
-                },
-                Nil -> (),
+        let ok = allList(flags, fl ->
+            if (strStartsWith(fl, "@") && strLen(fl) > 1) {
+                let rspPath = strSlice(fl, 1, strLen(fl));
+                match readFile(rspPath) {
+                    Err(_) -> false,
+                    Ok(raw) ->
+                        if (strContains(raw, "\"") || strContains(raw, "'") || strContains(raw, "\\")) false
+                        else {
+                            bufPushStr(outBuf, "RSP:" + absPath(rspPath) + "=" + sha256FileOrMissing(rspPath) + "\n");
+                            let (subToks, subOk) = expandResponseFlags(splitWhitespaceTokens(raw), outBuf, depth + 1);
+                            if (!subOk) false
+                            else { eachList(subToks, t -> outRev <- Cons(t, @outRev)); true }
+                        },
+                }
+            } else {
+                outRev <- Cons(fl, @outRev);
+                true
             }
-        };
-        if (@ok) (listRev(@outRev), true) else (Nil, false)
+        );
+        if (ok) (listRev(@outRev), true) else (Nil, false)
     }
 
-def stripUserDepFlags(flags: List String): List String = {
-    let outRev = cell Nil;
-    let cur = cell flags;
-    while (match @cur { Nil -> false, _ -> true }) {
-        match @cur {
-            Cons(fl, r) -> {
-                if (fl == "-MF" || fl == "-MT" || fl == "-MQ" || fl == "-MJ" || fl == "-o" || fl == "--output") {
-                    match r {
-                        Cons(_, r2) -> cur <- r2,
-                        Nil -> cur <- Nil,
-                    }
-                } else if (
-                    fl == "-M" || fl == "-MM" || fl == "-MD" || fl == "-MMD" || fl == "-MP" || fl == "-MG"
-                    || strStartsWith(fl, "-MF") || strStartsWith(fl, "-MT") || strStartsWith(fl, "-MQ")
-                    || strStartsWith(fl, "-o") || strStartsWith(fl, "--output=")
-                ) {
-                    cur <- r
-                } else {
-                    outRev <- Cons(fl, @outRev);
-                    cur <- r
-                }
-            },
-            Nil -> (),
-        }
-    };
-    listRev(@outRev)
+def stripUserDepFlags(flags: List String): List String = match flags {
+    Nil -> Nil,
+    Cons(fl, Cons(_, r2)) if (fl == "-MF" || fl == "-MT" || fl == "-MQ" || fl == "-MJ" || fl == "-o" || fl == "--output") ->
+        stripUserDepFlags(r2),
+    Cons(fl, Nil) if (fl == "-MF" || fl == "-MT" || fl == "-MQ" || fl == "-MJ" || fl == "-o" || fl == "--output") ->
+        Nil,
+    Cons(fl, r) ->
+        if (
+            fl == "-M" || fl == "-MM" || fl == "-MD" || fl == "-MMD" || fl == "-MP" || fl == "-MG"
+            || strStartsWith(fl, "-MF") || strStartsWith(fl, "-MT") || strStartsWith(fl, "-MQ")
+            || strStartsWith(fl, "-o") || strStartsWith(fl, "--output=")
+        ) stripUserDepFlags(r)
+        else Cons(fl, stripUserDepFlags(r)),
 }
 
 def cppRawStringQuoteIdx(ppOut: String, p: Int, n: Int): Int =
@@ -4125,29 +3857,11 @@ def cppRawStringQuoteIdx(ppOut: String, p: Int, n: Int): Int =
         else -1
     }
 
-def flagsSelectAssembler(flags: List String): Bool = {
-    let cur = cell flags;
-    let hit = cell false;
-    while (match @cur { Nil -> false, _ -> !@hit }) {
-        match @cur {
-            Cons(fl, r) -> {
-                if (fl == "-x") {
-                    match r {
-                        Cons(lang, r2) -> {
-                            if (strStartsWith(lang, "assembler")) hit <- true;
-                            cur <- r2
-                        },
-                        Nil -> cur <- Nil,
-                    }
-                } else if (strStartsWith(fl, "-xassembler")) {
-                    hit <- true;
-                    cur <- r
-                } else cur <- r
-            },
-            Nil -> (),
-        }
-    };
-    @hit
+def flagsSelectAssembler(flags: List String): Bool = match flags {
+    Nil -> false,
+    Cons("-x", Cons(lang, r2)) -> strStartsWith(lang, "assembler") || flagsSelectAssembler(r2),
+    Cons("-x", Nil) -> false,
+    Cons(fl, r) -> strStartsWith(fl, "-xassembler") || flagsSelectAssembler(r),
 }
 
 def isSystemHeaderPath(ap: String): Bool =
@@ -4382,52 +4096,79 @@ def fingerprintCSourceViaPreprocessor(
     }
 }
 
-def extractCompileRelevantLinkFlags(flags: List String): List String = {
-    let outRev = cell Nil;
-    let cur = cell flags;
-    while (match @cur { Nil -> false, _ -> true }) {
-        match @cur {
-            Cons(fl, r) -> {
-                if (
-                    fl == "-isysroot" || fl == "-arch" || fl == "-target"
-                    || fl == "-I" || fl == "-isystem" || fl == "-iquote" || fl == "-idirafter"
-                    || fl == "-D" || fl == "-U"
-                ) {
-                    match r {
-                        Cons(v, r2) -> {
-                            outRev <- Cons(v, Cons(fl, @outRev));
-                            cur <- r2
-                        },
-                        Nil -> cur <- Nil,
-                    }
-                } else if (
-                    strStartsWith(fl, "-I")
-                    || strStartsWith(fl, "-isystem")
-                    || strStartsWith(fl, "-iquote")
-                    || strStartsWith(fl, "-idirafter")
-                    || strStartsWith(fl, "-O")
-                    || strStartsWith(fl, "-fsanitize")
-                    || strStartsWith(fl, "-fno-sanitize")
-                    || strStartsWith(fl, "-f")
-                    || strStartsWith(fl, "-m")
-                    || strStartsWith(fl, "-D")
-                    || strStartsWith(fl, "-U")
-                    || strStartsWith(fl, "-std=")
-                    || (strStartsWith(fl, "-W") && !strStartsWith(fl, "-Wl,") && !strStartsWith(fl, "-Wp,") && !strStartsWith(fl, "-Wa,"))
-                    || strStartsWith(fl, "--sysroot=")
-                    || fl == "-pthread"
-                    || fl == "-g"
-                ) {
-                    outRev <- Cons(fl, @outRev);
-                    cur <- r
-                } else {
-                    cur <- r
-                }
-            },
-            Nil -> (),
-        }
-    };
-    listRev(@outRev)
+def extractCompileRelevantLinkFlags(flags: List String): List String = match flags {
+    Nil -> Nil,
+    Cons(fl, Cons(v, r2)) if (
+        fl == "-isysroot" || fl == "-arch" || fl == "-target"
+        || fl == "-I" || fl == "-isystem" || fl == "-iquote" || fl == "-idirafter"
+        || fl == "-D" || fl == "-U"
+    ) -> Cons(fl, Cons(v, extractCompileRelevantLinkFlags(r2))),
+    Cons(fl, Nil) if (
+        fl == "-isysroot" || fl == "-arch" || fl == "-target"
+        || fl == "-I" || fl == "-isystem" || fl == "-iquote" || fl == "-idirafter"
+        || fl == "-D" || fl == "-U"
+    ) -> Nil,
+    Cons(fl, r) ->
+        if (
+            strStartsWith(fl, "-I")
+            || strStartsWith(fl, "-isystem")
+            || strStartsWith(fl, "-iquote")
+            || strStartsWith(fl, "-idirafter")
+            || strStartsWith(fl, "-O")
+            || strStartsWith(fl, "-fsanitize")
+            || strStartsWith(fl, "-fno-sanitize")
+            || strStartsWith(fl, "-f")
+            || strStartsWith(fl, "-m")
+            || strStartsWith(fl, "-D")
+            || strStartsWith(fl, "-U")
+            || strStartsWith(fl, "-std=")
+            || (strStartsWith(fl, "-W") && !strStartsWith(fl, "-Wl,") && !strStartsWith(fl, "-Wp,") && !strStartsWith(fl, "-Wa,"))
+            || strStartsWith(fl, "--sysroot=")
+            || fl == "-pthread"
+            || fl == "-g"
+        ) Cons(fl, extractCompileRelevantLinkFlags(r))
+        else extractCompileRelevantLinkFlags(r),
+}
+
+def scanFingerprintLinkFlags(
+    flags: List String,
+    b: std.buf.StringBuf,
+    libDirsRev: Cell (List String),
+    libNamesRev: Cell (List String)
+): Void = match flags {
+    Nil -> (),
+    Cons("-L", Cons(d, r2)) -> { libDirsRev <- Cons(d, @libDirsRev); scanFingerprintLinkFlags(r2, b, libDirsRev, libNamesRev) },
+    Cons("-L", Nil) -> (),
+    Cons("-l", Cons(nm, r2)) -> { libNamesRev <- Cons(nm, @libNamesRev); scanFingerprintLinkFlags(r2, b, libDirsRev, libNamesRev) },
+    Cons("-l", Nil) -> (),
+    Cons(fl, Cons(_, r2)) if (
+        fl == "-I" || fl == "-isystem" || fl == "-iquote" || fl == "-idirafter"
+        || fl == "-D" || fl == "-U" || fl == "-MF" || fl == "-MT" || fl == "-MQ" || fl == "-MJ"
+    ) -> scanFingerprintLinkFlags(r2, b, libDirsRev, libNamesRev),
+    Cons(fl, Nil) if (
+        fl == "-I" || fl == "-isystem" || fl == "-iquote" || fl == "-idirafter"
+        || fl == "-D" || fl == "-U" || fl == "-MF" || fl == "-MT" || fl == "-MQ" || fl == "-MJ"
+    ) -> (),
+    Cons(fl, rlf) -> {
+        if (strStartsWith(fl, "-L") && strLen(fl) > 2) libDirsRev <- Cons(strSlice(fl, 2, strLen(fl)), @libDirsRev)
+        else if (strStartsWith(fl, "-l") && strLen(fl) > 2) libNamesRev <- Cons(strSlice(fl, 2, strLen(fl)), @libNamesRev)
+        else if (
+            fl == "-pthread" || fl == "-g" || fl == "-rdynamic" || fl == "-shared" || fl == "-static"
+            || fl == "-M" || fl == "-MM" || fl == "-MD" || fl == "-MMD" || fl == "-MP" || fl == "-MG"
+            || strStartsWith(fl, "-I") || strStartsWith(fl, "-isystem") || strStartsWith(fl, "-iquote") || strStartsWith(fl, "-idirafter")
+            || strStartsWith(fl, "-D") || strStartsWith(fl, "-U") || strStartsWith(fl, "-std=")
+            || (strStartsWith(fl, "-W") && !strStartsWith(fl, "-Wl,") && !strStartsWith(fl, "-Wp,") && !strStartsWith(fl, "-Wa,"))
+            || strStartsWith(fl, "-MF") || strStartsWith(fl, "-MT") || strStartsWith(fl, "-MQ")
+            || strStartsWith(fl, "-O") || strStartsWith(fl, "-fsanitize") || strStartsWith(fl, "-fno-sanitize")
+            || (strStartsWith(fl, "-Wl,-rpath,") && !strContains(strSlice(fl, 11, strLen(fl)), ","))
+        ) ()
+        else if (strLen(fl) > 0 && !strStartsWith(fl, "-") && fileExists(fl) && !isDir(fl)) {
+            bufPushStr(b, "LF_FILE:" + absPath(fl) + "=" + sha256FileOrMissing(fl) + "\n")
+        } else {
+            bufPushStr(b, "LF_UNVERIFIED:" + fl + "|" + i64ToStr(c_now_ms()) + "\n")
+        };
+        scanFingerprintLinkFlags(rlf, b, libDirsRev, libNamesRev)
+    },
 }
 
 def scriptTargetCfgFingerprint(tc: TargetCfg, ppExtraFlags: List String): String = {
@@ -4465,56 +4206,7 @@ def scriptTargetCfgFingerprint(tc: TargetCfg, ppExtraFlags: List String): String
     // Skip cross-run caching for unknown linker forwarding flags (e.g. `-Wl,-force_load,...`, `-Xlinker`).
     let libDirsRev: Cell (List String) = cell Nil;
     let libNamesRev: Cell (List String) = cell Nil;
-    let clf = cell listAppend(expCFlags, expLinkFlags);
-    while (match @clf { Nil -> false, _ -> true }) {
-        match @clf {
-            Cons(fl, rlf) -> {
-                if (fl == "-L") {
-                    match rlf {
-                        Cons(d, r2) -> { libDirsRev <- Cons(d, @libDirsRev); clf <- r2 },
-                        Nil -> clf <- Nil,
-                    }
-                } else if (strStartsWith(fl, "-L") && strLen(fl) > 2) {
-                    libDirsRev <- Cons(strSlice(fl, 2, strLen(fl)), @libDirsRev);
-                    clf <- rlf
-                } else if (fl == "-l") {
-                    match rlf {
-                        Cons(nm, r2) -> { libNamesRev <- Cons(nm, @libNamesRev); clf <- r2 },
-                        Nil -> clf <- Nil,
-                    }
-                } else if (strStartsWith(fl, "-l") && strLen(fl) > 2) {
-                    libNamesRev <- Cons(strSlice(fl, 2, strLen(fl)), @libNamesRev);
-                    clf <- rlf
-                } else if (
-                    fl == "-I" || fl == "-isystem" || fl == "-iquote" || fl == "-idirafter"
-                    || fl == "-D" || fl == "-U" || fl == "-MF" || fl == "-MT" || fl == "-MQ" || fl == "-MJ"
-                ) {
-                    match rlf {
-                        Cons(_, r2) -> clf <- r2,
-                        Nil -> clf <- Nil,
-                    }
-                } else if (
-                    fl == "-pthread" || fl == "-g" || fl == "-rdynamic" || fl == "-shared" || fl == "-static"
-                    || fl == "-M" || fl == "-MM" || fl == "-MD" || fl == "-MMD" || fl == "-MP" || fl == "-MG"
-                    || strStartsWith(fl, "-I") || strStartsWith(fl, "-isystem") || strStartsWith(fl, "-iquote") || strStartsWith(fl, "-idirafter")
-                    || strStartsWith(fl, "-D") || strStartsWith(fl, "-U") || strStartsWith(fl, "-std=")
-                    || (strStartsWith(fl, "-W") && !strStartsWith(fl, "-Wl,") && !strStartsWith(fl, "-Wp,") && !strStartsWith(fl, "-Wa,"))
-                    || strStartsWith(fl, "-MF") || strStartsWith(fl, "-MT") || strStartsWith(fl, "-MQ")
-                    || strStartsWith(fl, "-O") || strStartsWith(fl, "-fsanitize") || strStartsWith(fl, "-fno-sanitize")
-                    || (strStartsWith(fl, "-Wl,-rpath,") && !strContains(strSlice(fl, 11, strLen(fl)), ","))
-                ) {
-                    clf <- rlf
-                } else if (strLen(fl) > 0 && !strStartsWith(fl, "-") && fileExists(fl) && !isDir(fl)) {
-                    bufPushStr(b, "LF_FILE:" + absPath(fl) + "=" + sha256FileOrMissing(fl) + "\n");
-                    clf <- rlf
-                } else {
-                    bufPushStr(b, "LF_UNVERIFIED:" + fl + "|" + i64ToStr(c_now_ms()) + "\n");
-                    clf <- rlf
-                }
-            },
-            Nil -> (),
-        }
-    };
+    scanFingerprintLinkFlags(listAppend(expCFlags, expLinkFlags), b, libDirsRev, libNamesRev);
     let libDirs = listAppend(listRev(@libDirsRev), splitEnvPathDirs("LIBRARY_PATH"));
     eachList(listRev(@libNamesRev), lnm -> {
         let matchedAny = cell false;
@@ -5405,6 +5097,11 @@ def runWatchLoop(
     Ok(0)
 }
 
+def requireProjectRoot(): Result String String = match findProjectRoot(".") {
+    Some(d) -> Ok(d),
+    None -> Err("no geisha.toml found in current or parent directories"),
+}
+
 def runDriver(): Result Int String = {
     let opts = parseCliArgs()?;
     if (opts.optHelp) {
@@ -5431,27 +5128,11 @@ def runDriver(): Result Int String = {
             Some("fetch") -> { cmdFetch(false, opts.optSubArgs)?; Ok(0) },
             Some("update") -> { cmdFetch(true, opts.optSubArgs)?; Ok(0) },
             Some("build") -> {
-                let projDir = match findProjectRoot(".") {
-                    Some(d) -> d,
-                    None -> returnDriverErr("no geisha.toml found in current or parent directories")?,
-                };
+                let projDir = requireProjectRoot()?;
                 let _ = cmdBuildProject(
-                    projDir,
-                    opts.optTarget,
-                    opts.optEmitIr,
-                    opts.optCompileOnly,
-                    opts.optOutPath,
-                    opts.optDumpCore,
-                    opts.optRuntime,
-                    opts.optExports,
-                    opts.optNoMain,
-                    opts.optBootSym,
-                    opts.optLevel,
-                    opts.optStrip,
-                    opts.optSlimRuntime,
-                    opts.optNoDts,
-                    None,
-                    cbs
+                    projDir, opts.optTarget, opts.optEmitIr, opts.optCompileOnly, opts.optOutPath,
+                    opts.optDumpCore, opts.optRuntime, opts.optExports, opts.optNoMain, opts.optBootSym,
+                    opts.optLevel, opts.optStrip, opts.optSlimRuntime, opts.optNoDts, None, cbs
                 )?;
                 Ok(0)
             },
@@ -5468,33 +5149,29 @@ def runDriver(): Result Int String = {
                         else runCachedScriptFile(gsaFile, opts.optSubArgs, opts, effOptLevel),
                     None ->
                         if (opts.optTarget == "macos-app" || opts.optTarget == "ios-sim-app") {
-                            let projDir = match findProjectRoot(".") {
-                                Some(d) -> d,
-                                None -> returnDriverErr("no geisha.toml found in current or parent directories")?,
-                            };
+                            let projDir = requireProjectRoot()?;
                             let bundlePath = cmdBuildProject(
                                 projDir, opts.optTarget, false, false, opts.optOutPath, None,
                                 opts.optRuntime, opts.optExports, opts.optNoMain, opts.optBootSym,
                                 opts.optLevel, opts.optStrip, opts.optSlimRuntime, opts.optNoDts,
                                 None, cbs
                             )?;
-                            if (opts.optTarget == "macos-app") {
-                                let rc = shell("open " + shellQuote(bundlePath));
-                                Ok(if (rc == 0) 0 else 1)
+                            let rc = if (opts.optTarget == "macos-app") {
+                                shell("open " + shellQuote(bundlePath))
                             } else {
                                 let (rootMf, _, _) = resolveProjectGraph(projDir, false, None, false)?;
                                 let bid = match rootMf.mfIosBundle.abBundleId {
                                     Some(id) -> id,
                                     None -> "com.geisha." + rootMf.mfName,
                                 };
-                                let cmd =
+                                shell(
                                     "DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer xcrun simctl install booted "
                                     + shellQuote(bundlePath)
                                     + " && DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer xcrun simctl launch booted "
-                                    + shellQuote(bid);
-                                let rc = shell(cmd);
-                                Ok(if (rc == 0) 0 else 1)
-                            }
+                                    + shellQuote(bid)
+                                )
+                            };
+                            Ok(if (rc == 0) 0 else 1)
                         } else {
                             cmdRun(opts.optSubArgs, None, opts.optRuntime, opts.optLevel, cbs)
                         },
@@ -5515,196 +5192,125 @@ def runDriver(): Result Int String = {
                                     collectProjectWatchRoots(searchDir, watchRoot)
                                 };
                             runWatchProcessLoop(
-                                "geisha run " + gsaFile,
-                                getDirs,
-                                [gsaFile],
-                                opts.optSubArgs,
+                                "geisha run " + gsaFile, getDirs, [gsaFile], opts.optSubArgs,
                                 () -> buildCachedScriptBin(gsaFile, opts, effOptLevel)
                             )
                         },
                         None -> {
-                            let projDir = match findProjectRoot(".") {
-                                Some(d) -> d,
-                                None -> returnDriverErr("no geisha.toml found in current or parent directories")?,
-                            };
+                            let projDir = requireProjectRoot()?;
                             let getDirs = () -> collectProjectWatchRoots(projDir, projDir);
                             if (opts.optTarget == "macos-app" || opts.optTarget == "ios-sim-app") {
                                 runWatchLoop("geisha run", getDirs, [pathJoin(projDir, "geisha.toml")], runOnce)
                             } else {
                                 runWatchProcessLoop(
-                                    "geisha run",
-                                    getDirs,
-                                    [pathJoin(projDir, "geisha.toml")],
-                                    opts.optSubArgs,
-                                    () -> match cmdBuildProject(projDir, "native", false, false, None, None, opts.optRuntime, Nil, false, None, opts.optLevel, false, false, false, None, cbs) {
-                                        Ok(p) -> Ok((p, false)),
-                                        Err(e) -> Err(e),
+                                    "geisha run", getDirs, [pathJoin(projDir, "geisha.toml")], opts.optSubArgs,
+                                    () -> {
+                                        let p = cmdBuildProject(projDir, "native", false, false, None, None, opts.optRuntime, Nil, false, None, opts.optLevel, false, false, false, None, cbs)?;
+                                        Ok((p, false))
                                     }
                                 )
                             }
                         },
                     }
-                } else {
-                    runOnce()
-                }
+                } else runOnce()
             },
             Some("eval") -> runEvalSubcmd(opts, effOptLevel),
             Some("repl") -> runReplSubcmd(opts),
             Some("cache") -> cmdCache(opts.optSubArgs),
-            Some("test") ->
+            Some("test") -> {
+                let runTests = () -> {
+                    if (opts.optDocTest) cmdDocTest(opts.optSubArgs, opts.optRuntime, cbs)?
+                    else cmdTest(opts.optRuntime, cbs)?;
+                    Ok(0)
+                };
                 if (opts.optWatch) {
-                    let projDir = match findProjectRoot(".") {
-                        Some(d) -> d,
-                        None -> returnDriverErr("no geisha.toml found in current or parent directories")?,
-                    };
-                    let getDirs = () -> collectProjectWatchRoots(projDir, projDir);
-                    runWatchLoop("geisha test", getDirs, [pathJoin(projDir, "geisha.toml")], () -> {
-                        if (opts.optDocTest) { cmdDocTest(opts.optSubArgs, opts.optRuntime, cbs)?; Ok(0) }
-                        else { cmdTest(opts.optRuntime, cbs)?; Ok(0) }
-                    })
-                } else if (opts.optDocTest) {
-                    cmdDocTest(opts.optSubArgs, opts.optRuntime, cbs)?;
-                    Ok(0)
-                } else {
-                    cmdTest(opts.optRuntime, cbs)?;
-                    Ok(0)
-                },
+                    let projDir = requireProjectRoot()?;
+                    runWatchLoop("geisha test", () -> collectProjectWatchRoots(projDir, projDir), [pathJoin(projDir, "geisha.toml")], runTests)
+                } else runTests()
+            },
             Some("bench") -> cmdBench(opts.optSubArgs, opts.optJson, opts.optRuntime, cbs),
             Some("doc") -> { cmdDoc(opts.optSubArgs)?; Ok(0) },
             Some("fmt") -> cmdFmt(opts.optSubArgs),
             Some("guide") -> { printLn(embeddedAgentGuide()); Ok(0) },
             Some("lsp") -> cmdLsp(opts.optSubArgs),
             Some(other) -> Err("unknown subcommand: " + other),
-            None -> {
-                match opts.optInput {
-                    None -> runReplSubcmd(opts),
-                    Some(inputFile) -> {
-                let isWasm = opts.optTarget == "wasm32";
-                let isWasmGc = opts.optTarget == "wasm-gc";
-                let isJs = opts.optTarget == "js";
-                let useProjLoader = match opts.optSrcRoot { Some(_) -> true, None -> false };
-                let (rootSpec, extSpecs) = buildCliPkgGraph(inputFile, opts.optSrcRoot, opts.optPkgFlags, opts.optDepFlags)?;
-                let plainTc = MkTargetCfg {
-                    tcCSources: Nil,
-                    tcCFlags: Nil,
-                    tcLinkFlags: Nil,
-                    tcExtraUnits: Nil,
-                    tcExports: opts.optExports,
-                    tcWebAssets: Nil,
-                    tcOwnsMain: opts.optNoMain,
-                    tcBootSymbol: opts.optBootSym,
-                    tcOptLevel: opts.optLevel,
-                    tcStrip: if (opts.optStrip) Some(true) else None,
-                    tcSlimRuntime: opts.optSlimRuntime,
-                    tcEmitDts: !opts.optNoDts,
-                };
-                if (isWasmGc) {
-                    if (opts.optEmitIr) {
-                        Err("cannot combine '--emit-llvm' with '--target wasm-gc'")
-                    } else {
-                        let outWasm = match opts.optOutPath {
-                            Some(p) -> p,
-                            None -> pathStem(inputFile) + ".wasm",
-                        };
-                        compileWithPkgSpecsToWasmGc(
-                            inputFile, useProjLoader, rootSpec, extSpecs, opts.optLibPaths,
-                            opts.optDumpCore, plainTc, outWasm
-                        )?;
-                        Ok(0)
-                    }
-                } else if (isJs) {
-                    if (opts.optEmitIr) {
-                        Err("cannot combine '--emit-llvm' with '--target js'")
-                    } else {
-                        let outJs = match opts.optOutPath {
-                            Some(p) -> p,
-                            None -> pathStem(inputFile) + ".mjs",
-                        };
-                        compileWithPkgSpecsToJs(
-                            inputFile, useProjLoader, rootSpec, extSpecs, opts.optLibPaths,
-                            opts.optDumpCore, plainTc, outJs
-                        )?;
-                        Ok(0)
-                    }
-                } else {
-                let arch =
-                    if (isWasm) "wasm32"
-                    else if (opts.optTarget == "ios" || opts.optTarget == "ios-sim" || opts.optTarget == "ios-app" || opts.optTarget == "ios-sim-app") "arm64"
-                    else currentHostArch();
-                if (opts.optEmitIr) {
-                    let llText = withPortableSimd(!isWasm && opts.optTarget != "ios" && opts.optTarget != "ios-sim", () ->
-                        compileWithPkgSpecsToIrForArchDebug(
-                            inputFile, useProjLoader, rootSpec, extSpecs, opts.optLibPaths,
-                            opts.optDumpCore, isWasm, arch, opts.optExports, opts.optNoMain, opts.optBootSym, opts.optDebug
-                        )
-                    )?;
-                    match opts.optOutPath {
-                        Some(outLl) -> { writeFile(outLl, llText)?; Ok(0) },
-                        None -> { printLn(llText); Ok(0) },
-                    }
-                } else if (isWasm) {
-                    let outP = match opts.optOutPath {
-                        Some(p) -> p,
-                        None -> pathStem(inputFile) + (if (opts.optCompileOnly) ".o" else ".wasm"),
+            None -> match opts.optInput {
+                None -> runReplSubcmd(opts),
+                Some(inputFile) -> {
+                    let isWasm = opts.optTarget == "wasm32";
+                    let isWasmGc = opts.optTarget == "wasm-gc";
+                    let isJs = opts.optTarget == "js";
+                    let useProjLoader = match opts.optSrcRoot { Some(_) -> true, None -> false };
+                    let (rootSpec, extSpecs) = buildCliPkgGraph(inputFile, opts.optSrcRoot, opts.optPkgFlags, opts.optDepFlags)?;
+                    let outOr = (defPath: String) -> match opts.optOutPath { Some(p) -> p, None -> defPath };
+                    let plainTc = MkTargetCfg {
+                        tcCSources: Nil, tcCFlags: Nil, tcLinkFlags: Nil, tcExtraUnits: Nil,
+                        tcExports: opts.optExports, tcWebAssets: Nil, tcOwnsMain: opts.optNoMain,
+                        tcBootSymbol: opts.optBootSym, tcOptLevel: opts.optLevel,
+                        tcStrip: if (opts.optStrip) Some(true) else None,
+                        tcSlimRuntime: opts.optSlimRuntime, tcEmitDts: !opts.optNoDts,
                     };
-                    if (opts.optCompileOnly) {
-                        let llText = compileWithPkgSpecsToIrForArchDebug(
-                            inputFile, useProjLoader, rootSpec, extSpecs, opts.optLibPaths,
-                            opts.optDumpCore, true, "wasm32", opts.optExports, opts.optNoMain, opts.optBootSym, opts.optDebug
-                        )?;
-                        emitWasmFromIrOpt(llText, outP, true, plainTc, opts.optRuntime, optFlag)?;
-                        Ok(0)
-                    } else {
-                        let cgus = compileWithPkgSpecsToCgusForArchDebug(
-                            inputFile, useProjLoader, rootSpec, extSpecs, opts.optLibPaths,
-                            opts.optDumpCore, true, "wasm32", opts.optExports, opts.optNoMain, opts.optBootSym, opts.optDebug, effOptLevel != "0", opts.optSingleCgu
-                        )?;
-                        emitWasmFromCgus(cgus, outP, plainTc, opts.optRuntime, defaultGlobalCacheDir(), effOptLevel, opts.optDebug, opts.optNoCache)?;
-                        Ok(0)
-                    }
-                } else if (opts.optCompileOnly) {
-                    let llText = compileWithPkgSpecsToIrForArchDebug(
+                    let compileIr = (wasm: Bool, targetArch: String) -> compileWithPkgSpecsToIrForArchDebug(
                         inputFile, useProjLoader, rootSpec, extSpecs, opts.optLibPaths,
-                        opts.optDumpCore, false, arch, opts.optExports, opts.optNoMain, opts.optBootSym, opts.optDebug
-                    )?;
-                    let outObj = match opts.optOutPath {
-                        Some(p) -> p,
-                        None -> pathStem(inputFile) + ".o",
-                    };
-                    emitTargetObjFromIrOpt(llText, outObj, opts.optTarget, optFlag)?;
-                    Ok(0)
-                } else if (opts.optTarget == "ios" || opts.optTarget == "ios-sim" || (opts.optNoMain && match opts.optOutPath { Some(p) -> strEndsWithA(p), None -> false })) {
-                    let llText = compileWithPkgSpecsToIrForArchDebug(
+                        opts.optDumpCore, wasm, targetArch, opts.optExports, opts.optNoMain, opts.optBootSym, opts.optDebug
+                    );
+                    let compileCgus = (wasm: Bool, targetArch: String) -> compileWithPkgSpecsToCgusForArchDebug(
                         inputFile, useProjLoader, rootSpec, extSpecs, opts.optLibPaths,
-                        opts.optDumpCore, false, arch, opts.optExports, opts.optNoMain, opts.optBootSym, opts.optDebug
-                    )?;
-                    let outArc = match opts.optOutPath {
-                        Some(p) -> p,
-                        None -> "lib" + pathStem(inputFile) + ".a",
-                    };
-                    emitStaticLibFromIrOpt(llText, outArc, opts.optTarget, opts.optRuntime, optFlag)?;
-                    Ok(0)
-                } else {
-                    let outBin = match opts.optOutPath {
-                        Some(p) -> p,
-                        None -> pathStem(inputFile) + hostExeExt(),
-                    };
-                    let cgus = compileWithPkgSpecsToCgusForArchDebug(
-                        inputFile, useProjLoader, rootSpec, extSpecs, opts.optLibPaths,
-                        opts.optDumpCore, false, arch, opts.optExports, opts.optNoMain, opts.optBootSym, opts.optDebug, effOptLevel != "0", opts.optSingleCgu
-                    )?;
-                    let _ = emitNativeExecutableFromCgus(cgus, outBin, plainTc, opts.optRuntime, defaultGlobalCacheDir(), effOptLevel, opts.optDebug, opts.optNoCache)?;
-                    Ok(0)
-                }
-                }
-                    },
-                }
+                        opts.optDumpCore, wasm, targetArch, opts.optExports, opts.optNoMain, opts.optBootSym, opts.optDebug, effOptLevel != "0", opts.optSingleCgu
+                    );
+                    if (isWasmGc) {
+                        if (opts.optEmitIr) Err("cannot combine '--emit-llvm' with '--target wasm-gc'")
+                        else {
+                            compileWithPkgSpecsToWasmGc(inputFile, useProjLoader, rootSpec, extSpecs, opts.optLibPaths, opts.optDumpCore, plainTc, outOr(pathStem(inputFile) + ".wasm"))?;
+                            Ok(0)
+                        }
+                    } else if (isJs) {
+                        if (opts.optEmitIr) Err("cannot combine '--emit-llvm' with '--target js'")
+                        else {
+                            compileWithPkgSpecsToJs(inputFile, useProjLoader, rootSpec, extSpecs, opts.optLibPaths, opts.optDumpCore, plainTc, outOr(pathStem(inputFile) + ".mjs"))?;
+                            Ok(0)
+                        }
+                    } else {
+                        let arch =
+                            if (isWasm) "wasm32"
+                            else if (opts.optTarget == "ios" || opts.optTarget == "ios-sim" || opts.optTarget == "ios-app" || opts.optTarget == "ios-sim-app") "arm64"
+                            else currentHostArch();
+                        if (opts.optEmitIr) {
+                            let llText = withPortableSimd(!isWasm && opts.optTarget != "ios" && opts.optTarget != "ios-sim", () -> compileIr(isWasm, arch))?;
+                            match opts.optOutPath {
+                                Some(outLl) -> { writeFile(outLl, llText)?; Ok(0) },
+                                None -> { printLn(llText); Ok(0) },
+                            }
+                        } else if (isWasm) {
+                            let outP = outOr(pathStem(inputFile) + (if (opts.optCompileOnly) ".o" else ".wasm"));
+                            if (opts.optCompileOnly) {
+                                let llText = compileIr(true, "wasm32")?;
+                                emitWasmFromIrOpt(llText, outP, true, plainTc, opts.optRuntime, optFlag)?;
+                                Ok(0)
+                            } else {
+                                let cgus = compileCgus(true, "wasm32")?;
+                                emitWasmFromCgus(cgus, outP, plainTc, opts.optRuntime, defaultGlobalCacheDir(), effOptLevel, opts.optDebug, opts.optNoCache)?;
+                                Ok(0)
+                            }
+                        } else if (opts.optCompileOnly) {
+                            let llText = compileIr(false, arch)?;
+                            emitTargetObjFromIrOpt(llText, outOr(pathStem(inputFile) + ".o"), opts.optTarget, optFlag)?;
+                            Ok(0)
+                        } else if (opts.optTarget == "ios" || opts.optTarget == "ios-sim" || (opts.optNoMain && match opts.optOutPath { Some(p) -> strEndsWithA(p), None -> false })) {
+                            let llText = compileIr(false, arch)?;
+                            emitStaticLibFromIrOpt(llText, outOr("lib" + pathStem(inputFile) + ".a"), opts.optTarget, opts.optRuntime, optFlag)?;
+                            Ok(0)
+                        } else {
+                            let cgus = compileCgus(false, arch)?;
+                            let _ = emitNativeExecutableFromCgus(cgus, outOr(pathStem(inputFile) + hostExeExt()), plainTc, opts.optRuntime, defaultGlobalCacheDir(), effOptLevel, opts.optDebug, opts.optNoCache)?;
+                            Ok(0)
+                        }
+                    }
+                },
             },
         }
     }
 }
-
-def returnDriverErr(msg: String): Result String String = Err(msg)
 
 def main(): Void = match runDriver() {
     Ok(code) -> if (code != 0) exit(code),

@@ -15,7 +15,7 @@ use ast.{
     BinOp, OpAdd, OpAnd, OpOr, UnOp, UnNot, UnNeg, UnBitNot,
     VarDecl, MkVarDecl,
     Pattern, PatVar, PatWild, PatLit, PatTuple, PatCtor, PatStruct,
-    eachList, anyList
+    eachList, mapList, anyList, allList
 }
 use infer.{
     VariantInfo, AdtInfo, findVariantByName, applyExplicitSubst, buildPairMap, unwrapTransparentNewtype
@@ -95,16 +95,31 @@ pub data CguIr {
 }
 
 
+def eachListIndexed(xs: List a, f: (Int, a) -> Void): Void = {
+    let idx = cell 0;
+    eachList(xs, x -> {
+        let i = @idx;
+        f(i, x);
+        idx <- i + 1
+    })
+}
+
+def eachZippedIndexed(xs: List a, ys: List b, f: (Int, a, b) -> Void): Void = {
+    let rec = (i: Int, as_: List a, bs: List b) -> match (as_, bs) {
+        (Cons(x, rx), Cons(y, ry)) -> { f(i, x, y); rec(i + 1, rx, ry) },
+        _ -> (),
+    };
+    rec(0, xs, ys)
+}
+
+def stripTyCompBase(ty: Type): Type = match ty {
+    TyComp(b, _) -> stripTyCompBase(b),
+    _ -> ty,
+}
+
 def extractAdtNameAndArgs(adtReg: Map String AdtInfo, valTy: Type, ctorName: String): (String, List Type) = {
     let targs = extractTypeArgs(valTy);
-    let curr = cell valTy;
-    while (match @curr { TyComp(_, _) -> true, _ -> false }) {
-        match @curr {
-            TyComp(b, _) -> curr <- b,
-            _ -> (),
-        }
-    };
-    match @curr {
+    match stripTyCompBase(valTy) {
         TyCon(name) -> (name, targs),
         _ -> (ctorName, Nil),
     }
@@ -154,27 +169,12 @@ def emitPatternCheck(
     },
     PatTuple(subPats) -> {
         let tupleLlvm = getValLlvmType(valTy);
-        let elemTys = match valTy {
-            TyTuple(es) -> es,
-            _ -> Nil,
-        };
-        let idx = cell 0;
-        let cp = cell subPats;
-        let ct = cell elemTys;
-        while (match (@cp, @ct) { (Cons(_, _), Cons(_, _)) -> true, _ -> false }) {
-            match (@cp, @ct) {
-                (Cons(sp, rp), Cons(et, rt)) -> {
-                    let i = @idx;
-                    let rawElemVal = emitAssign(fctx, "extractvalue " + tupleLlvm + " " + val + ", " + intToStr(i));
-                    let elemVal = unpackStructFieldVal(fctx, et, rawElemVal);
-                    emitPatternCheck(mctx, fctx, elemVal, et, sp, localsCell, failBlk);
-                    idx <- i + 1;
-                    cp <- rp;
-                    ct <- rt
-                },
-                _ -> (),
-            }
-        }
+        let elemTys = match valTy { TyTuple(es) -> es, _ -> Nil };
+        eachZippedIndexed(subPats, elemTys, (i: Int, sp: Pattern, et: Type) -> {
+            let rawElemVal = emitAssign(fctx, "extractvalue " + tupleLlvm + " " + val + ", " + intToStr(i));
+            let elemVal = unpackStructFieldVal(fctx, et, rawElemVal);
+            emitPatternCheck(mctx, fctx, elemVal, et, sp, localsCell, failBlk)
+        })
     },
     PatCtor(ctorName, subPats) -> match unboxedAdtSpec(valTy) {
         Some(spec) ->
@@ -204,28 +204,14 @@ def emitPatternCheck(
                 }
             } else if (!spec.uaHasTag) {
                 let structLlvm = getValLlvmType(valTy);
-                let idx = cell 0;
-                let cp = cell subPats;
-                let cgt = cell spec.uaFlatFields;
-                while (match (@cp, @cgt) { (Cons(_, _), Cons(_, _)) -> true, _ -> false }) {
-                    match (@cp, @cgt) {
-                        (Cons(sp, rp), Cons(gt, rgt)) -> {
-                            let i = @idx;
-                            match sp {
-                                PatWild -> (),
-                                _ -> {
-                                    let rawFVal = emitAssign(fctx, "extractvalue " + structLlvm + " " + val + ", " + intToStr(i));
-                                    let fVal = unpackStructFieldVal(fctx, gt, rawFVal);
-                                    emitPatternCheck(mctx, fctx, fVal, gt, sp, localsCell, failBlk)
-                                },
-                            };
-                            idx <- i + 1;
-                            cp <- rp;
-                            cgt <- rgt
-                        },
-                        _ -> (),
-                    }
-                }
+                eachZippedIndexed(subPats, spec.uaFlatFields, (i: Int, sp: Pattern, gt: Type) -> match sp {
+                    PatWild -> (),
+                    _ -> {
+                        let rawFVal = emitAssign(fctx, "extractvalue " + structLlvm + " " + val + ", " + intToStr(i));
+                        let fVal = unpackStructFieldVal(fctx, gt, rawFVal);
+                        emitPatternCheck(mctx, fctx, fVal, gt, sp, localsCell, failBlk)
+                    },
+                })
             } else {
                 let (adtName, _) = extractAdtNameAndArgs(mctx.mcAdtReg, valTy, ctorName);
                 match mapGet(mctx.mcAdtReg, adtName) {
@@ -239,34 +225,7 @@ def emitPatternCheck(
                             let tagOkBlk = appendBlock(fctx, "pat.ctor.ok");
                             emitCondBr(fctx, tagEq, tagOkBlk, failBlk);
                             setInsertBlock(fctx, tagOkBlk);
-
-                            match findUnboxedVariant(spec.uaVariants, vinfo.tag) {
-                                None -> (),
-                                Some(slice) -> {
-                                    let idx = cell 0;
-                                    let cp = cell subPats;
-                                    let cgt = cell slice.uvFieldTys;
-                                    while (match (@cp, @cgt) { (Cons(_, _), Cons(_, _)) -> true, _ -> false }) {
-                                        match (@cp, @cgt) {
-                                            (Cons(sp, rp), Cons(gt, rgt)) -> {
-                                                let i = @idx;
-                                                match sp {
-                                                    PatWild -> (),
-                                                    _ -> {
-                                                        let rawFVal = emitAssign(fctx, "extractvalue " + structLlvm + " " + val + ", " + intToStr(slice.uvStartIdx + i));
-                                                        let fVal = unpackStructFieldVal(fctx, gt, rawFVal);
-                                                        emitPatternCheck(mctx, fctx, fVal, gt, sp, localsCell, failBlk)
-                                                    },
-                                                };
-                                                idx <- i + 1;
-                                                cp <- rp;
-                                                cgt <- rgt
-                                            },
-                                            _ -> (),
-                                        }
-                                    }
-                                },
-                            }
+                            bindUnboxedCtorSubPats(mctx, fctx, val, structLlvm, spec, vinfo.tag, subPats, localsCell, failBlk)
                         },
                     },
                 }
@@ -285,42 +244,7 @@ def emitPatternCheck(
                         let tagOkBlk = appendBlock(fctx, "pat.ctor.ok");
                         emitCondBr(fctx, tagEq, tagOkBlk, failBlk);
                         setInsertBlock(fctx, tagOkBlk);
-
-                        match subPats {
-                            Nil -> (),
-                            _ -> {
-                                let sub = buildPairMap(ainfo.typeParams, typeArgs);
-                                let concreteFieldTys = substTypeList(vinfo.fieldTypes, sub);
-                                let fieldLlvmTys = mapValLlvmTypes(concreteFieldTys);
-                                let payloadStructTy = formatLlvmStructType(fieldLlvmTys);
-                                let payloadPtr = emitStructFieldPtr(fctx, adtStorageTy, val, 1);
-
-                                let idx = cell 0;
-                                let cp = cell subPats;
-                                let cgt = cell concreteFieldTys;
-                                let clt = cell fieldLlvmTys;
-                                while (match (@cp, @cgt, @clt) { (Cons(_, _), Cons(_, _), Cons(_, _)) -> true, _ -> false }) {
-                                    match (@cp, @cgt, @clt) {
-                                        (Cons(sp, rp), Cons(gt, rgt), Cons(lt, rlt)) -> {
-                                            let i = @idx;
-                                            match sp {
-                                                PatWild -> (),
-                                                _ -> {
-                                                    let fPtr = emitStructFieldPtr(fctx, payloadStructTy, payloadPtr, i);
-                                                    let fVal = emitLoad(fctx, getValLlvmType(gt), fPtr);
-                                                    emitPatternCheck(mctx, fctx, fVal, gt, sp, localsCell, failBlk)
-                                                },
-                                            };
-                                            idx <- i + 1;
-                                            cp <- rp;
-                                            cgt <- rgt;
-                                            clt <- rlt
-                                        },
-                                        _ -> (),
-                                    }
-                                }
-                            },
-                        }
+                        bindCtorSubPats(mctx, fctx, val, adtStorageTy, ainfo, typeArgs, vinfo, subPats, localsCell, failBlk)
                     },
                 },
             }
@@ -336,10 +260,8 @@ def isInfalliblePat(pat: Pattern): Bool = match pat {
     _ -> false,
 }
 
-def isInfalliblePatList(ps: List Pattern): Bool = match ps {
-    Nil -> true,
-    Cons(h, t) -> isInfalliblePat(h) && isInfalliblePatList(t),
-}
+def isInfalliblePatList(ps: List Pattern): Bool =
+    allList(ps, isInfalliblePat)
 
 def canEmitAdtSwitch(mctx: ModEmitCtx, scrutTy: Type, arms: List CoreArm): Bool = {
     let (adtName, _) = extractAdtNameAndArgs(mctx.mcAdtReg, scrutTy, "");
@@ -350,37 +272,32 @@ def canEmitAdtSwitch(mctx: ModEmitCtx, scrutTy: Type, arms: List CoreArm): Bool 
             let ctorCount = cell 0;
             let ok = cell true;
             let sawDefault = cell false;
-            let cur = cell arms;
-            while (match @cur { Nil -> false, _ -> @ok }) {
-                match @cur {
-                    Cons(arm, rest) -> {
-                        if (@sawDefault) {
-                            ok <- false
-                        } else match arm.caGuard {
-                            Some(_) -> ok <- false,
-                            None -> match arm.caPat {
-                                PatCtor(cname, subPats) -> match findVariantByName(ainfo.variants, cname) {
-                                    None -> ok <- false,
-                                    Some(vinfo) -> {
-                                        let tk = intToStr(vinfo.tag);
-                                        if (mapContains(seenTags, tk) || !isInfalliblePatList(subPats)) {
-                                            ok <- false
-                                        } else {
-                                            mapInsert(seenTags, tk, true);
-                                            ctorCount <- @ctorCount + 1
-                                        }
-                                    },
+            eachList(arms, (arm: CoreArm) -> {
+                if (@ok) {
+                    if (@sawDefault) {
+                        ok <- false
+                    } else match arm.caGuard {
+                        Some(_) -> ok <- false,
+                        None -> match arm.caPat {
+                            PatCtor(cname, subPats) -> match findVariantByName(ainfo.variants, cname) {
+                                None -> ok <- false,
+                                Some(vinfo) -> {
+                                    let tk = intToStr(vinfo.tag);
+                                    if (mapContains(seenTags, tk) || !isInfalliblePatList(subPats)) {
+                                        ok <- false
+                                    } else {
+                                        mapInsert(seenTags, tk, true);
+                                        ctorCount <- @ctorCount + 1
+                                    }
                                 },
-                                PatWild -> sawDefault <- true,
-                                PatVar(_, _) -> sawDefault <- true,
-                                _ -> ok <- false,
                             },
-                        };
-                        cur <- rest
-                    },
-                    Nil -> (),
+                            PatWild -> sawDefault <- true,
+                            PatVar(_, _) -> sawDefault <- true,
+                            _ -> ok <- false,
+                        },
+                    }
                 }
-            };
+            });
             @ok && @ctorCount >= 2
         },
     }
@@ -402,34 +319,16 @@ def bindCtorSubPats(
     _ -> {
         let sub = buildPairMap(ainfo.typeParams, typeArgs);
         let concreteFieldTys = substTypeList(vinfo.fieldTypes, sub);
-        let fieldLlvmTys = mapValLlvmTypes(concreteFieldTys);
-        let payloadStructTy = formatLlvmStructType(fieldLlvmTys);
+        let payloadStructTy = formatLlvmStructType(mapValLlvmTypes(concreteFieldTys));
         let payloadPtr = emitStructFieldPtr(fctx, adtStorageTy, scrutVal, 1);
-
-        let idx = cell 0;
-        let cp = cell subPats;
-        let cgt = cell concreteFieldTys;
-        let clt = cell fieldLlvmTys;
-        while (match (@cp, @cgt, @clt) { (Cons(_, _), Cons(_, _), Cons(_, _)) -> true, _ -> false }) {
-            match (@cp, @cgt, @clt) {
-                (Cons(sp, rp), Cons(gt, rgt), Cons(lt, rlt)) -> {
-                    let i = @idx;
-                    match sp {
-                        PatWild -> (),
-                        _ -> {
-                            let fPtr = emitStructFieldPtr(fctx, payloadStructTy, payloadPtr, i);
-                            let fVal = emitLoad(fctx, getValLlvmType(gt), fPtr);
-                            emitPatternCheck(mctx, fctx, fVal, gt, sp, localsCell, failBlk)
-                        },
-                    };
-                    idx <- i + 1;
-                    cp <- rp;
-                    cgt <- rgt;
-                    clt <- rlt
-                },
-                _ -> (),
-            }
-        }
+        eachZippedIndexed(subPats, concreteFieldTys, (i: Int, sp: Pattern, gt: Type) -> match sp {
+            PatWild -> (),
+            _ -> {
+                let fPtr = emitStructFieldPtr(fctx, payloadStructTy, payloadPtr, i);
+                let fVal = emitLoad(fctx, getValLlvmType(gt), fPtr);
+                emitPatternCheck(mctx, fctx, fVal, gt, sp, localsCell, failBlk)
+            },
+        })
     },
 }
 
@@ -447,32 +346,17 @@ def bindUnboxedCtorSubPats(
     Nil -> (),
     _ -> match findUnboxedVariant(spec.uaVariants, tag) {
         None -> (),
-        Some(slice) -> {
-            let idx = cell 0;
-            let cp = cell subPats;
-            let cgt = cell slice.uvFieldTys;
-            while (match (@cp, @cgt) { (Cons(_, _), Cons(_, _)) -> true, _ -> false }) {
-                match (@cp, @cgt) {
-                    (Cons(sp, rp), Cons(gt, rgt)) -> {
-                        let i = @idx;
-                        match sp {
-                            PatWild -> (),
-                            _ -> {
-                                let rawFVal =
-                                    if (spec.uaNullNiche) scrutVal
-                                    else emitAssign(fctx, "extractvalue " + structLlvm + " " + scrutVal + ", " + intToStr(slice.uvStartIdx + i));
-                                let fVal = unpackStructFieldVal(fctx, gt, rawFVal);
-                                emitPatternCheck(mctx, fctx, fVal, gt, sp, localsCell, failBlk)
-                            },
-                        };
-                        idx <- i + 1;
-                        cp <- rp;
-                        cgt <- rgt
-                    },
-                    _ -> (),
-                }
-            }
-        },
+        Some(slice) ->
+            eachZippedIndexed(subPats, slice.uvFieldTys, (i: Int, sp: Pattern, gt: Type) -> match sp {
+                PatWild -> (),
+                _ -> {
+                    let rawFVal =
+                        if (spec.uaNullNiche) scrutVal
+                        else emitAssign(fctx, "extractvalue " + structLlvm + " " + scrutVal + ", " + intToStr(slice.uvStartIdx + i));
+                    let fVal = unpackStructFieldVal(fctx, gt, rawFVal);
+                    emitPatternCheck(mctx, fctx, fVal, gt, sp, localsCell, failBlk)
+                },
+            }),
     },
 }
 
@@ -515,29 +399,22 @@ def emitAdtSwitchMatch(
             let defaultBlkCell = cell (-1);
             let swCases = bufNew();
 
-            let ca0 = cell arms;
-            while (match @ca0 { Nil -> false, _ -> true }) {
-                match @ca0 {
-                    Cons(arm, r) -> {
-                        let ablk = appendBlock(fctx, "sw.arm");
-                        vecPush(armBlks, ablk);
-                        match arm.caPat {
-                            PatCtor(cname, _) -> match findVariantByName(ainfo.variants, cname) {
-                                Some(vinfo) -> {
-                                    bufPushStr(swCases, " i32 ");
-                                    bufPushStr(swCases, intToStr(vinfo.tag));
-                                    bufPushStr(swCases, ", label %");
-                                    bufPushStr(swCases, blockLabel(fctx, ablk))
-                                },
-                                None -> (),
-                            },
-                            _ -> defaultBlkCell <- ablk,
-                        };
-                        ca0 <- r
+            eachList(arms, (arm: CoreArm) -> {
+                let ablk = appendBlock(fctx, "sw.arm");
+                vecPush(armBlks, ablk);
+                match arm.caPat {
+                    PatCtor(cname, _) -> match findVariantByName(ainfo.variants, cname) {
+                        Some(vinfo) -> {
+                            bufPushStr(swCases, " i32 ");
+                            bufPushStr(swCases, intToStr(vinfo.tag));
+                            bufPushStr(swCases, ", label %");
+                            bufPushStr(swCases, blockLabel(fctx, ablk))
+                        },
+                        None -> (),
                     },
-                    Nil -> (),
+                    _ -> defaultBlkCell <- ablk,
                 }
-            };
+            });
 
             let hasDefault = @defaultBlkCell >= 0;
             let failBlk = if (hasDefault) @defaultBlkCell else appendBlock(fctx, "sw.fail");
@@ -545,35 +422,25 @@ def emitAdtSwitchMatch(
             emitTermLine(fctx, "switch i32 " + tagVal + ", label %" + defaultLbl + " [" + bufToString(swCases) + " ]");
 
             let incomingRev: Cell (List (String, String)) = cell Nil;
-            let idx = cell 0;
-            let ca = cell arms;
-            while (match @ca { Nil -> false, _ -> true }) {
-                match @ca {
-                    Cons(arm, r) -> {
-                        let i = @idx;
-                        setInsertBlock(fctx, vecGetOr(armBlks, i, failBlk));
-                        let armLocals = cell locals;
-                        match arm.caPat {
-                            PatCtor(cname, subPats) -> match findVariantByName(ainfo.variants, cname) {
-                                Some(vinfo) -> match unboxSpecOpt {
-                                    Some(spec) -> bindUnboxedCtorSubPats(mctx, fctx, scrutVal, scrutStructLlvm, spec, vinfo.tag, subPats, armLocals, failBlk),
-                                    None -> bindCtorSubPats(mctx, fctx, scrutVal, adtStorageTy, ainfo, typeArgs, vinfo, subPats, armLocals, failBlk),
-                                },
-                                None -> (),
-                            },
-                            PatVar(vname, sp) -> emitPatternCheck(mctx, fctx, scrutVal, scrutTy, PatVar(vname, sp), armLocals, failBlk),
-                            _ -> (),
-                        };
-                        let bodyVal = genExpr(mctx, fctx, arm.caBody, @armLocals, inTail);
-                        let bodyEnd = getInsertBlock(fctx);
-                        emitBr(fctx, contBlk);
-                        incomingRev <- Cons((bodyVal, blockLabel(fctx, bodyEnd)), @incomingRev);
-                        idx <- i + 1;
-                        ca <- r
+            eachListIndexed(arms, (i: Int, arm: CoreArm) -> {
+                setInsertBlock(fctx, vecGetOr(armBlks, i, failBlk));
+                let armLocals = cell locals;
+                match arm.caPat {
+                    PatCtor(cname, subPats) -> match findVariantByName(ainfo.variants, cname) {
+                        Some(vinfo) -> match unboxSpecOpt {
+                            Some(spec) -> bindUnboxedCtorSubPats(mctx, fctx, scrutVal, scrutStructLlvm, spec, vinfo.tag, subPats, armLocals, failBlk),
+                            None -> bindCtorSubPats(mctx, fctx, scrutVal, adtStorageTy, ainfo, typeArgs, vinfo, subPats, armLocals, failBlk),
+                        },
+                        None -> (),
                     },
-                    Nil -> (),
-                }
-            };
+                    PatVar(vname, sp) -> emitPatternCheck(mctx, fctx, scrutVal, scrutTy, PatVar(vname, sp), armLocals, failBlk),
+                    _ -> (),
+                };
+                let bodyVal = genExpr(mctx, fctx, arm.caBody, @armLocals, inTail);
+                let bodyEnd = getInsertBlock(fctx);
+                emitBr(fctx, contBlk);
+                incomingRev <- Cons((bodyVal, blockLabel(fctx, bodyEnd)), @incomingRev)
+            });
 
             if (!hasDefault) {
                 setInsertBlock(fctx, failBlk);
@@ -595,12 +462,40 @@ def emitAdtSwitchMatch(
 }
 
 
-def formatPhiIncoming(pairs: List (String, String)): String = {
-    let partsRev = cell Nil;
-    eachList(pairs, ((v, blkLbl)) -> {
-        partsRev <- Cons("[ " + v + ", %" + blkLbl + " ]", @partsRev)
+def formatPhiIncoming(pairs: List (String, String)): String =
+    strJoin(mapList(pairs, ((v, blkLbl)) -> "[ " + v + ", %" + blkLbl + " ]"), ", ")
+
+def emitInsertUnboxedFields(
+    fctx: FnEmitCtx, structLlvm: String, initAgg: String, startIdx: Int,
+    fieldVals: List String, fieldTys: List Type
+): String = {
+    let agg = cell initAgg;
+    eachZippedIndexed(fieldVals, fieldTys, (i: Int, fv: String, fgt: Type) -> {
+        let packedFv = packStructFieldVal(fctx, fgt, fv);
+        let flt = getStructFieldLlvmType(fgt);
+        agg <- emitAssign(fctx, "insertvalue " + structLlvm + " " + @agg + ", " + flt + " " + packedFv + ", " + intToStr(startIdx + i))
     });
-    strJoin(listRev(@partsRev), ", ")
+    @agg
+}
+
+def emitShortCircuitBool(
+    mctx: ModEmitCtx, fctx: FnEmitCtx, isAnd: Bool,
+    lhs: TaggedTerm, rhs: TaggedTerm, locals: List (String, VarSlot)
+): String = {
+    let lval = genExpr(mctx, fctx, lhs, locals, false);
+    let lhsEndBlk = getInsertBlock(fctx);
+    let pfx = if (isAnd) "and" else "or";
+    let rhsBlk = appendBlock(fctx, pfx + ".rhs");
+    let mergeBlk = appendBlock(fctx, pfx + ".end");
+    if (isAnd) emitCondBr(fctx, lval, rhsBlk, mergeBlk)
+    else emitCondBr(fctx, lval, mergeBlk, rhsBlk);
+    setInsertBlock(fctx, rhsBlk);
+    let rval = genExpr(mctx, fctx, rhs, locals, false);
+    let rhsEndBlk = getInsertBlock(fctx);
+    emitBr(fctx, mergeBlk);
+    setInsertBlock(fctx, mergeBlk);
+    let shortVal = if (isAnd) "false" else "true";
+    emitAssign(fctx, "phi i1 [ " + shortVal + ", %" + blockLabel(fctx, lhsEndBlk) + " ], [ " + rval + ", %" + blockLabel(fctx, rhsEndBlk) + " ]")
 }
 
 def genExpr(
@@ -647,23 +542,13 @@ def genExprWithOwnedResult(
         TmTuple(elems) -> {
             let tupleLlvm = getValLlvmType(schemeBody(tm.tscm));
             let agg = cell "undef";
-            let idx = cell 0;
-            let cur = cell elems;
-            while (match @cur { Nil -> false, _ -> true }) {
-                match @cur {
-                    Cons(el, r) -> {
-                        let i = @idx;
-                        let elTy = schemeBody(el.tscm);
-                        let v = genExpr(mctx, fctx, el, locals, false);
-                        let packedV = packStructFieldVal(fctx, elTy, v);
-                        let elLlvm = getStructFieldLlvmType(elTy);
-                        agg <- emitAssign(fctx, "insertvalue " + tupleLlvm + " " + @agg + ", " + elLlvm + " " + packedV + ", " + intToStr(i));
-                        idx <- i + 1;
-                        cur <- r
-                    },
-                    Nil -> (),
-                }
-            };
+            eachListIndexed(elems, (i: Int, el: TaggedTerm) -> {
+                let elTy = schemeBody(el.tscm);
+                let v = genExpr(mctx, fctx, el, locals, false);
+                let packedV = packStructFieldVal(fctx, elTy, v);
+                let elLlvm = getStructFieldLlvmType(elTy);
+                agg <- emitAssign(fctx, "insertvalue " + tupleLlvm + " " + @agg + ", " + elLlvm + " " + packedV + ", " + intToStr(i))
+            });
             @agg
         },
 
@@ -687,37 +572,9 @@ def genExprWithOwnedResult(
             }
         },
 
-        TmBin(OpAnd, lhs, rhs) -> {
-            let lval = genExpr(mctx, fctx, lhs, locals, false);
-            let lhsEndBlk = getInsertBlock(fctx);
-            let rhsBlk = appendBlock(fctx, "and.rhs");
-            let mergeBlk = appendBlock(fctx, "and.end");
-            emitCondBr(fctx, lval, rhsBlk, mergeBlk);
+        TmBin(OpAnd, lhs, rhs) -> emitShortCircuitBool(mctx, fctx, true, lhs, rhs, locals),
 
-            setInsertBlock(fctx, rhsBlk);
-            let rval = genExpr(mctx, fctx, rhs, locals, false);
-            let rhsEndBlk = getInsertBlock(fctx);
-            emitBr(fctx, mergeBlk);
-
-            setInsertBlock(fctx, mergeBlk);
-            emitAssign(fctx, "phi i1 [ false, %" + blockLabel(fctx, lhsEndBlk) + " ], [ " + rval + ", %" + blockLabel(fctx, rhsEndBlk) + " ]")
-        },
-
-        TmBin(OpOr, lhs, rhs) -> {
-            let lval = genExpr(mctx, fctx, lhs, locals, false);
-            let lhsEndBlk = getInsertBlock(fctx);
-            let rhsBlk = appendBlock(fctx, "or.rhs");
-            let mergeBlk = appendBlock(fctx, "or.end");
-            emitCondBr(fctx, lval, mergeBlk, rhsBlk);
-
-            setInsertBlock(fctx, rhsBlk);
-            let rval = genExpr(mctx, fctx, rhs, locals, false);
-            let rhsEndBlk = getInsertBlock(fctx);
-            emitBr(fctx, mergeBlk);
-
-            setInsertBlock(fctx, mergeBlk);
-            emitAssign(fctx, "phi i1 [ true, %" + blockLabel(fctx, lhsEndBlk) + " ], [ " + rval + ", %" + blockLabel(fctx, rhsEndBlk) + " ]")
-        },
+        TmBin(OpOr, lhs, rhs) -> emitShortCircuitBool(mctx, fctx, false, lhs, rhs, locals),
 
         TmBin(op, lhs, rhs) -> {
             let lval = genExpr(mctx, fctx, lhs, locals, false);
@@ -782,17 +639,10 @@ def genExprWithOwnedResult(
             let calleePtr = genExpr(mctx, fctx, callee, locals, false);
             let argValsRev = cell Nil;
             let argTysRev = cell Nil;
-            let cur = cell args;
-            while (match @cur { Nil -> false, _ -> true }) {
-                match @cur {
-                    Cons(a, r) -> {
-                        argValsRev <- Cons(genExpr(mctx, fctx, a, locals, false), @argValsRev);
-                        argTysRev <- Cons(getValLlvmType(schemeBody(a.tscm)), @argTysRev);
-                        cur <- r
-                    },
-                    Nil -> (),
-                }
-            };
+            eachList(args, (a: TaggedTerm) -> {
+                argValsRev <- Cons(genExpr(mctx, fctx, a, locals, false), @argValsRev);
+                argTysRev <- Cons(getValLlvmType(schemeBody(a.tscm)), @argTysRev)
+            });
             let fvsPtr = emitClosureFvsPtr(mctx, fctx, calleePtr);
             let fnEntryPtr = emitClosureFnSlot(mctx, fctx, calleePtr);
             let fnEntry = emitLoad(fctx, "ptr", fnEntryPtr);
@@ -874,59 +724,47 @@ def genExprWithOwnedResult(
                             _ -> None,
                         };
 
-                        let cur = cell callArgs;
                         let curP = cell extParamTys;
-                        while (match @cur { Nil -> false, _ -> true }) {
-                            match @cur {
-                                Cons(a, r) -> {
-                                    let actualTy = schemeBody(a.tscm);
-                                    let expectedTy = match @curP {
-                                        Cons(pt, rp) -> { curP <- rp; pt },
-                                        Nil -> actualTy,
-                                    };
-                                    let rawVal = genExpr(mctx, fctx, a, locals, false);
-                                    let (innerActualTy, unwrappedVal) = emitUnwrapTransparentNewtype(mctx, fctx, actualTy, rawVal);
-                                    let innerExpectedTy = unwrapTransparentNewtype(@gActiveAdtReg, expectedTy);
-                                    let passVal = match (innerExpectedTy, innerActualTy) {
-                                        (TyCon("ScopedPtr"), TyCon("ForeignPtr")) -> {
-                                            keepAliveFpsRev <- Cons(unwrappedVal, @keepAliveFpsRev);
-                                            emitAssign(fctx, "call ptr @gc_foreign_ptr_get(ptr " + unwrappedVal + ")")
-                                        },
-                                        _ -> unwrappedVal,
-                                    };
-                                    match classifyCAbiParam(mctx.mcTargetArch, mctx.mcTargetOs, mctx.mcPtrSize, expectedTy) {
-                                        CAbiDirect(cTy) -> {
-                                            let cVal =
-                                                if (isCStructType(innerExpectedTy)) emitMarshalStructToDirect(fctx, innerExpectedTy, passVal, cTy)
-                                                else passVal;
-                                            callArgPartsRev <- Cons(cTy + " " + cVal, @callArgPartsRev);
-                                            fnSigPartsRev <- Cons(cTy, @fnSigPartsRev)
-                                        },
-                                        CAbiPair(t0, t1) -> {
-                                            let (v0, v1) = emitMarshalStructToPair(fctx, innerExpectedTy, passVal, t0, t1);
-                                            callArgPartsRev <- Cons(t0 + " " + v0, @callArgPartsRev);
-                                            callArgPartsRev <- Cons(t1 + " " + v1, @callArgPartsRev);
-                                            fnSigPartsRev <- Cons(t0, @fnSigPartsRev);
-                                            fnSigPartsRev <- Cons(t1, @fnSigPartsRev)
-                                        },
-                                        CAbiIndirectPtr(sTy, aln, useByval) -> {
-                                            let tmp = emitEntryAlloca(fctx, sTy);
-                                            emitLine(fctx, "store " + sTy + " " + passVal + ", ptr " + tmp + ", align " + intToStr(aln));
-                                            if (useByval) {
-                                                let declP = "ptr byval(" + sTy + ") align " + intToStr(aln);
-                                                callArgPartsRev <- Cons(declP + " " + tmp, @callArgPartsRev);
-                                                fnSigPartsRev <- Cons("ptr", @fnSigPartsRev)
-                                            } else {
-                                                callArgPartsRev <- Cons("ptr " + tmp, @callArgPartsRev);
-                                                fnSigPartsRev <- Cons("ptr", @fnSigPartsRev)
-                                            }
-                                        },
-                                    };
-                                    cur <- r
+                        eachList(callArgs, (a: TaggedTerm) -> {
+                            let actualTy = schemeBody(a.tscm);
+                            let expectedTy = match @curP {
+                                Cons(pt, rp) -> { curP <- rp; pt },
+                                Nil -> actualTy,
+                            };
+                            let rawVal = genExpr(mctx, fctx, a, locals, false);
+                            let (innerActualTy, unwrappedVal) = emitUnwrapTransparentNewtype(mctx, fctx, actualTy, rawVal);
+                            let innerExpectedTy = unwrapTransparentNewtype(@gActiveAdtReg, expectedTy);
+                            let passVal = match (innerExpectedTy, innerActualTy) {
+                                (TyCon("ScopedPtr"), TyCon("ForeignPtr")) -> {
+                                    keepAliveFpsRev <- Cons(unwrappedVal, @keepAliveFpsRev);
+                                    emitAssign(fctx, "call ptr @gc_foreign_ptr_get(ptr " + unwrappedVal + ")")
                                 },
-                                Nil -> (),
+                                _ -> unwrappedVal,
+                            };
+                            match classifyCAbiParam(mctx.mcTargetArch, mctx.mcTargetOs, mctx.mcPtrSize, expectedTy) {
+                                CAbiDirect(cTy) -> {
+                                    let cVal =
+                                        if (isCStructType(innerExpectedTy)) emitMarshalStructToDirect(fctx, innerExpectedTy, passVal, cTy)
+                                        else passVal;
+                                    callArgPartsRev <- Cons(cTy + " " + cVal, @callArgPartsRev);
+                                    fnSigPartsRev <- Cons(cTy, @fnSigPartsRev)
+                                },
+                                CAbiPair(t0, t1) -> {
+                                    let (v0, v1) = emitMarshalStructToPair(fctx, innerExpectedTy, passVal, t0, t1);
+                                    callArgPartsRev <- Cons(t0 + " " + v0, @callArgPartsRev);
+                                    callArgPartsRev <- Cons(t1 + " " + v1, @callArgPartsRev);
+                                    fnSigPartsRev <- Cons(t0, @fnSigPartsRev);
+                                    fnSigPartsRev <- Cons(t1, @fnSigPartsRev)
+                                },
+                                CAbiIndirectPtr(sTy, aln, useByval) -> {
+                                    let tmp = emitEntryAlloca(fctx, sTy);
+                                    emitLine(fctx, "store " + sTy + " " + passVal + ", ptr " + tmp + ", align " + intToStr(aln));
+                                    let argPart = if (useByval) "ptr byval(" + sTy + ") align " + intToStr(aln) + " " + tmp else "ptr " + tmp;
+                                    callArgPartsRev <- Cons(argPart, @callArgPartsRev);
+                                    fnSigPartsRev <- Cons("ptr", @fnSigPartsRev)
+                                },
                             }
-                        };
+                        });
                         let typedArgsStr = strJoin(listRev(@callArgPartsRev), ", ");
                         let sigParamsStr = strJoin(listRev(@fnSigPartsRev), ", ");
                         let useBlocking = !mctx.mcIsWasm && !extDef.extNoAlloc;
@@ -975,17 +813,10 @@ def genExprWithOwnedResult(
                     None -> {
                         let argValsRev = cell Nil;
                         let argTysRev = cell Nil;
-                        let cur = cell args;
-                        while (match @cur { Nil -> false, _ -> true }) {
-                            match @cur {
-                                Cons(a, r) -> {
-                                    argValsRev <- Cons(genExpr(mctx, fctx, a, locals, false), @argValsRev);
-                                    argTysRev <- Cons(getValLlvmType(schemeBody(a.tscm)), @argTysRev);
-                                    cur <- r
-                                },
-                                Nil -> (),
-                            }
-                        };
+                        eachList(args, (a: TaggedTerm) -> {
+                            argValsRev <- Cons(genExpr(mctx, fctx, a, locals, false), @argValsRev);
+                            argTysRev <- Cons(getValLlvmType(schemeBody(a.tscm)), @argTysRev)
+                        });
                         let allTys = listRev(Cons("ptr", @argTysRev));
                         let envArg = regionCallEnvironment(mctx, fctx, calleeName);
                         let allVals = listRev(Cons(envArg, @argValsRev));
@@ -1019,18 +850,11 @@ def genExprWithOwnedResult(
         },
 
         TmBlock(items) -> {
+            let n = listLen(items);
             let ret = cell "0";
-            let cur = cell items;
-            while (match @cur { Nil -> false, _ -> true }) {
-                match @cur {
-                    Cons(it, r) -> {
-                        let isLast = match r { Nil -> true, _ -> false };
-                        ret <- genExpr(mctx, fctx, it, locals, inTail && isLast);
-                        cur <- r
-                    },
-                    Nil -> (),
-                }
-            };
+            eachListIndexed(items, (i: Int, it: TaggedTerm) -> {
+                ret <- genExpr(mctx, fctx, it, locals, inTail && (i + 1 == n))
+            });
             @ret
         },
 
@@ -1145,11 +969,7 @@ def genExprWithOwnedResult(
             let resTy = schemeBody(tm.tscm);
             match unboxedAdtSpec(resTy) {
                 Some(spec) -> {
-                    let fvalsRev = cell Nil;
-                    eachList(fields, f -> {
-                        fvalsRev <- Cons(genExpr(mctx, fctx, f, locals, false), @fvalsRev)
-                    });
-                    let fieldVals = listRev(@fvalsRev);
+                    let fieldVals = mapList(fields, (f: TaggedTerm) -> genExpr(mctx, fctx, f, locals, false));
                     let structLlvm = getValLlvmType(resTy);
                     if (spec.uaNullNiche) {
                         if (tag == spec.uaNullTag) "null"
@@ -1158,69 +978,23 @@ def genExprWithOwnedResult(
                             Nil -> "null",
                         }
                     } else if (!spec.uaHasTag) {
-                        let fLlvmTys = mapValLlvmTypes(spec.uaFlatFields);
-                        let agg = cell "undef";
-                        let idx = cell 0;
-                        let cv = cell fieldVals;
-                        let cg = cell spec.uaFlatFields;
-                        let ct = cell fLlvmTys;
-                        while (match (@cv, @cg, @ct) { (Cons(_, _), Cons(_, _), Cons(_, _)) -> true, _ -> false }) {
-                            match (@cv, @cg, @ct) {
-                                (Cons(fv, rv), Cons(fgt, rgt), Cons(flt, rt)) -> {
-                                    let i = @idx;
-                                    let packedFv = packStructFieldVal(fctx, fgt, fv);
-                                    agg <- emitAssign(fctx, "insertvalue " + structLlvm + " " + @agg + ", " + flt + " " + packedFv + ", " + intToStr(i));
-                                    idx <- i + 1;
-                                    cv <- rv;
-                                    cg <- rgt;
-                                    ct <- rt
-                                },
-                                _ -> (),
-                            }
-                        };
-                        @agg
+                        emitInsertUnboxedFields(fctx, structLlvm, "undef", 0, fieldVals, spec.uaFlatFields)
                     } else if (tag == 0 && match fields { Nil -> true, _ -> false }) {
                         "zeroinitializer"
                     } else {
-                        let agg = cell "zeroinitializer";
-                        if (tag != 0) {
-                            agg <- emitAssign(fctx, "insertvalue " + structLlvm + " zeroinitializer, i32 " + intToStr(tag) + ", 0")
-                        };
+                        let initAgg =
+                            if (tag != 0) emitAssign(fctx, "insertvalue " + structLlvm + " zeroinitializer, i32 " + intToStr(tag) + ", 0")
+                            else "zeroinitializer";
                         match findUnboxedVariant(spec.uaVariants, tag) {
-                            None -> (),
-                            Some(slice) -> {
-                                let fLlvmTys = mapValLlvmTypes(slice.uvFieldTys);
-                                let idx = cell 0;
-                                let cv = cell fieldVals;
-                                let cg = cell slice.uvFieldTys;
-                                let ct = cell fLlvmTys;
-                                while (match (@cv, @cg, @ct) { (Cons(_, _), Cons(_, _), Cons(_, _)) -> true, _ -> false }) {
-                                    match (@cv, @cg, @ct) {
-                                        (Cons(fv, rv), Cons(fgt, rgt), Cons(flt, rt)) -> {
-                                            let i = @idx;
-                                            let packedFv = packStructFieldVal(fctx, fgt, fv);
-                                            agg <- emitAssign(fctx, "insertvalue " + structLlvm + " " + @agg + ", " + flt + " " + packedFv + ", " + intToStr(slice.uvStartIdx + i));
-                                            idx <- i + 1;
-                                            cv <- rv;
-                                            cg <- rgt;
-                                            ct <- rt
-                                        },
-                                        _ -> (),
-                                    }
-                                }
-                            },
-                        };
-                        @agg
+                            None -> initAgg,
+                            Some(slice) -> emitInsertUnboxedFields(fctx, structLlvm, initAgg, slice.uvStartIdx, fieldVals, slice.uvFieldTys),
+                        }
                     }
                 },
                 None -> match fields {
                     Nil -> emitNullaryAdtConst(mctx, tag),
                     _ -> {
-                        let fvalsRev = cell Nil;
-                        eachList(fields, f -> {
-                            fvalsRev <- Cons(genExpr(mctx, fctx, f, locals, false), @fvalsRev)
-                        });
-                        let fieldVals = listRev(@fvalsRev);
+                        let fieldVals = mapList(fields, (f: TaggedTerm) -> genExpr(mctx, fctx, f, locals, false));
                         let (adtStorageTy, adtByteSz) = getAdtStorageTypeAndSize(mctx.mcAdtReg, adtName, typeArgs, mctx.mcPtrSize);
                         let useStack =
                             if (isRecursiveAdt(mctx.mcEscape, adtName)) false
@@ -1239,24 +1013,11 @@ def genExprWithOwnedResult(
                         emitStore(fctx, "i32", intToStr(tag), tagPtr);
 
                         let payloadPtr = emitStructFieldPtr(fctx, adtStorageTy, adtPtr, 1);
-                        let fLlvmTys = mapValLlvmTypes(fieldTys);
-                        let payloadStructTy = formatLlvmStructType(fLlvmTys);
-                        let idx = cell 0;
-                        let cv = cell fieldVals;
-                        let cg = cell fieldTys;
-                        while (match (@cv, @cg) { (Cons(_, _), Cons(_, _)) -> true, _ -> false }) {
-                            match (@cv, @cg) {
-                                (Cons(fv, rv), Cons(fgt, rgt)) -> {
-                                    let i = @idx;
-                                    let fPtr = emitStructFieldPtr(fctx, payloadStructTy, payloadPtr, i);
-                                    emitStore(fctx, getValLlvmType(fgt), fv, fPtr);
-                                    idx <- i + 1;
-                                    cv <- rv;
-                                    cg <- rgt
-                                },
-                                _ -> (),
-                            }
-                        };
+                        let payloadStructTy = formatLlvmStructType(mapValLlvmTypes(fieldTys));
+                        eachZippedIndexed(fieldVals, fieldTys, (i: Int, fv: String, fgt: Type) -> {
+                            let fPtr = emitStructFieldPtr(fctx, payloadStructTy, payloadPtr, i);
+                            emitStore(fctx, getValLlvmType(fgt), fv, fPtr)
+                        });
                         adtPtr
                     },
                 },
@@ -1304,38 +1065,28 @@ def genExprWithOwnedResult(
             else emitBr(fctx, vecGetOr(testBlks, 0, failBlk));
 
             let incomingRev: Cell (List (String, String)) = cell Nil;
-            let idx = cell 0;
-            let ca = cell arms;
-            while (match @ca { Nil -> false, _ -> true }) {
-                match @ca {
-                    Cons(arm, r) -> {
-                        let i = @idx;
-                        let nextFail = if (i + 1 < armCount) vecGetOr(testBlks, i + 1, failBlk) else failBlk;
-                        setInsertBlock(fctx, vecGetOr(testBlks, i, failBlk));
+            eachListIndexed(arms, (i: Int, arm: CoreArm) -> {
+                let nextFail = if (i + 1 < armCount) vecGetOr(testBlks, i + 1, failBlk) else failBlk;
+                setInsertBlock(fctx, vecGetOr(testBlks, i, failBlk));
 
-                        let armLocals = cell locals;
-                        emitPatternCheck(mctx, fctx, scrutVal, scrutTy, arm.caPat, armLocals, nextFail);
+                let armLocals = cell locals;
+                emitPatternCheck(mctx, fctx, scrutVal, scrutTy, arm.caPat, armLocals, nextFail);
 
-                        match arm.caGuard {
-                            Some(gTerm) -> {
-                                let gVal = genExpr(mctx, fctx, gTerm, @armLocals, false);
-                                let passBlk = appendBlock(fctx, "match.body");
-                                emitCondBr(fctx, gVal, passBlk, nextFail);
-                                setInsertBlock(fctx, passBlk)
-                            },
-                            None -> (),
-                        };
-
-                        let bodyVal = genExpr(mctx, fctx, arm.caBody, @armLocals, inTail);
-                        let bodyEnd = getInsertBlock(fctx);
-                        emitBr(fctx, contBlk);
-                        incomingRev <- Cons((bodyVal, blockLabel(fctx, bodyEnd)), @incomingRev);
-                        idx <- i + 1;
-                        ca <- r
+                match arm.caGuard {
+                    Some(gTerm) -> {
+                        let gVal = genExpr(mctx, fctx, gTerm, @armLocals, false);
+                        let passBlk = appendBlock(fctx, "match.body");
+                        emitCondBr(fctx, gVal, passBlk, nextFail);
+                        setInsertBlock(fctx, passBlk)
                     },
-                    Nil -> (),
-                }
-            };
+                    None -> (),
+                };
+
+                let bodyVal = genExpr(mctx, fctx, arm.caBody, @armLocals, inTail);
+                let bodyEnd = getInsertBlock(fctx);
+                emitBr(fctx, contBlk);
+                incomingRev <- Cons((bodyVal, blockLabel(fctx, bodyEnd)), @incomingRev)
+            });
 
             setInsertBlock(fctx, failBlk);
             emitLine(fctx, "call void @gs_match_fail()");
@@ -1460,69 +1211,37 @@ def emitTopLevelFunction(out: StringBuf, mctx: ModEmitCtx, fd: FunDef): Void = {
 
     let paramSigPartsRev = cell Nil;
     let localsRev = cell Nil;
-    let pIdx = cell 0;
-    let cp = cell fd.fnParams;
-    while (match @cp { Nil -> false, _ -> true }) {
-        match @cp {
-            Cons(vd, r) -> {
-                let i = @pIdx;
-                let argReg = "%arg" + intToStr(i);
-                let pGeishaTy = schemeBody(vd.vscm);
-                let pLlvmTy = getValLlvmType(pGeishaTy);
-                paramSigPartsRev <- Cons(pLlvmTy + " " + argReg, @paramSigPartsRev);
+    eachListIndexed(fd.fnParams, (i: Int, vd: VarDecl) -> {
+        let argReg = "%arg" + intToStr(i);
+        let pGeishaTy = schemeBody(vd.vscm);
+        let pLlvmTy = getValLlvmType(pGeishaTy);
+        paramSigPartsRev <- Cons(pLlvmTy + " " + argReg, @paramSigPartsRev);
 
-                let slotPtr = emitEntryAlloca(fctx, pLlvmTy);
-                dbgEmitLocalVar(mctx, fctx, vd.vname, pGeishaTy, slotPtr, fd.fnSpan, i + 1);
-                emitStore(fctx, pLlvmTy, argReg, slotPtr);
-                let slot = MkVarSlot { vsPtr: slotPtr, vsLlvmTy: pLlvmTy, vsGeishaTy: pGeishaTy, vsOwnedFlag: None };
-                localsRev <- Cons((vd.vname, slot), @localsRev);
-                pIdx <- i + 1;
-                cp <- r
-            },
-            Nil -> (),
-        }
-    };
+        let slotPtr = emitEntryAlloca(fctx, pLlvmTy);
+        dbgEmitLocalVar(mctx, fctx, vd.vname, pGeishaTy, slotPtr, fd.fnSpan, i + 1);
+        emitStore(fctx, pLlvmTy, argReg, slotPtr);
+        let slot = MkVarSlot { vsPtr: slotPtr, vsLlvmTy: pLlvmTy, vsGeishaTy: pGeishaTy, vsOwnedFlag: None };
+        localsRev <- Cons((vd.vname, slot), @localsRev)
+    });
     paramSigPartsRev <- Cons("ptr %fvs", @paramSigPartsRev);
 
     // Unpack captured closure environment from `ptr %fvs`
     match fd.fnFvs {
         Nil -> (),
         fvs -> {
-            let fvLlvmRev = cell Nil;
-            let cf0 = cell fvs;
-            while (match @cf0 { Nil -> false, _ -> true }) {
-                match @cf0 {
-                    Cons(vd, r) -> {
-                        fvLlvmRev <- Cons(getStructFieldLlvmType(schemeBody(vd.vscm)), @fvLlvmRev);
-                        cf0 <- r
-                    },
-                    Nil -> (),
-                }
-            };
-            let fvLlvmTys = listRev(@fvLlvmRev);
+            let fvLlvmTys = mapList(fvs, (vd: VarDecl) -> getStructFieldLlvmType(schemeBody(vd.vscm)));
             let fvStructTy = formatLlvmStructType(fvLlvmTys);
-
-            let idx = cell 0;
-            let cf1 = cell fvs;
-            while (match @cf1 { Nil -> false, _ -> true }) {
-                match @cf1 {
-                    Cons(vd, r1) -> {
-                        let i = @idx;
-                        let vdTy = schemeBody(vd.vscm);
-                        let elemTy = getValLlvmType(vdTy);
-                        let slotPtr = emitEntryAlloca(fctx, elemTy);
-                        let fPtr = emitStructFieldPtr(fctx, fvStructTy, "%fvs", i);
-                        let fvVal = emitLoad(fctx, elemTy, fPtr);
-                        dbgEmitLocalVar(mctx, fctx, vd.vname, vdTy, slotPtr, fd.fnSpan, 0);
-                        emitStore(fctx, elemTy, fvVal, slotPtr);
-                        let slot = MkVarSlot { vsPtr: slotPtr, vsLlvmTy: elemTy, vsGeishaTy: vdTy, vsOwnedFlag: None };
-                        localsRev <- Cons((vd.vname, slot), @localsRev);
-                        idx <- i + 1;
-                        cf1 <- r1
-                    },
-                    _ -> (),
-                }
-            }
+            eachListIndexed(fvs, (i: Int, vd: VarDecl) -> {
+                let vdTy = schemeBody(vd.vscm);
+                let elemTy = getValLlvmType(vdTy);
+                let slotPtr = emitEntryAlloca(fctx, elemTy);
+                let fPtr = emitStructFieldPtr(fctx, fvStructTy, "%fvs", i);
+                let fvVal = emitLoad(fctx, elemTy, fPtr);
+                dbgEmitLocalVar(mctx, fctx, vd.vname, vdTy, slotPtr, fd.fnSpan, 0);
+                emitStore(fctx, elemTy, fvVal, slotPtr);
+                let slot = MkVarSlot { vsPtr: slotPtr, vsLlvmTy: elemTy, vsGeishaTy: vdTy, vsOwnedFlag: None };
+                localsRev <- Cons((vd.vname, slot), @localsRev)
+            })
         },
     };
 
@@ -1601,24 +1320,17 @@ def emitRegisterStructFieldRoots(fctx: FnEmitCtx, fields: List Type, basePtr: St
 
 def emitEntryGlobals(mctx: ModEmitCtx, fctx: FnEmitCtx, globals: List GlobalValDef): Void = {
     fctx.fcScopePlans <- None;
-    let cg = cell globals;
-    while (match @cg { Nil -> false, _ -> true }) {
-        match @cg {
-            Cons(g, r) -> {
-                match mapGet(mctx.mcGlobalSlots, g.gvName) {
-                    Some(slot) -> {
-                        emitRegisterGlobalRoots(fctx, g.gvTy, slot.vsPtr);
-                        fctx.fcPendingLet <- None;
-                        let initVal = genExpr(mctx, fctx, g.gvInit, Nil, false);
-                        emitStore(fctx, slot.vsLlvmTy, initVal, slot.vsPtr)
-                    },
-                    None -> (),
-                };
-                cg <- r
+    eachList(globals, (g: GlobalValDef) -> {
+        match mapGet(mctx.mcGlobalSlots, g.gvName) {
+            Some(slot) -> {
+                emitRegisterGlobalRoots(fctx, g.gvTy, slot.vsPtr);
+                fctx.fcPendingLet <- None;
+                let initVal = genExpr(mctx, fctx, g.gvInit, Nil, false);
+                emitStore(fctx, slot.vsLlvmTy, initVal, slot.vsPtr)
             },
-            Nil -> (),
+            None -> (),
         }
-    }
+    })
 }
 
 def emitMainBody(mctx: ModEmitCtx, fctx: FnEmitCtx, mainFd: FunDef): Void = {
@@ -1792,24 +1504,7 @@ def emitGlobalsInitOnceHelper(
     globals: List GlobalValDef
 ): Void = {
     let bodyCtx = newFnEmitCtx("__gs_init_globals_body");
-    let cg = cell globals;
-    while (match @cg { Nil -> false, _ -> true }) {
-        match @cg {
-            Cons(g, r) -> {
-                match mapGet(mctx.mcGlobalSlots, g.gvName) {
-                    Some(slot) -> {
-                        emitRegisterGlobalRoots(bodyCtx, g.gvTy, slot.vsPtr);
-                        bodyCtx.fcPendingLet <- None;
-                        let initVal = genExpr(mctx, bodyCtx, g.gvInit, Nil, false);
-                        emitStore(bodyCtx, slot.vsLlvmTy, initVal, slot.vsPtr)
-                    },
-                    None -> (),
-                };
-                cg <- r
-            },
-            Nil -> (),
-        }
-    };
+    emitEntryGlobals(mctx, bodyCtx, globals);
     if (!curBlockHasTerm(bodyCtx)) emitTermLine(bodyCtx, "ret void");
     flushFunctionToBuf(out, "define internal void @__gs_init_globals_body() nounwind", bodyCtx);
 
@@ -2025,25 +1720,17 @@ pub def emitProgramLlvmIrForTargetDebug(
         mapInsert(exportMap, en, true)
     });
 
-    let cg = cell prog.coreGlobals;
-    while (match @cg { Nil -> false, _ -> true }) {
-        match @cg {
-            Cons(g, r) -> {
-                let rawGName = "__gval_" + g.gvName;
-                let gSym = llvmSym(rawGName);
-                let valLlvm = getValLlvmType(g.gvTy);
-                bufPushStr(globalsBuf, gSym + " = internal global " + valLlvm + " " + llvmZeroValue(valLlvm) + "\n");
-                mapInsert(globalSlots, g.gvName, MkVarSlot {
-                    vsPtr: gSym,
-                    vsLlvmTy: valLlvm,
-                    vsGeishaTy: g.gvTy,
-                    vsOwnedFlag: None,
-                });
-                cg <- r
-            },
-            Nil -> (),
-        }
-    };
+    eachList(prog.coreGlobals, (g: GlobalValDef) -> {
+        let gSym = llvmSym("__gval_" + g.gvName);
+        let valLlvm = getValLlvmType(g.gvTy);
+        bufPushStr(globalsBuf, gSym + " = internal global " + valLlvm + " " + llvmZeroValue(valLlvm) + "\n");
+        mapInsert(globalSlots, g.gvName, MkVarSlot {
+            vsPtr: gSym,
+            vsLlvmTy: valLlvm,
+            vsGeishaTy: g.gvTy,
+            vsOwnedFlag: None,
+        })
+    });
     bufPushByte(globalsBuf, 10);
 
     let multiLinks = computeMultiExternLinks(prog.coreExterns, prog.coreExternNames, targetArch, targetOs, if (isWasm) 4 else 8);
@@ -2371,25 +2058,16 @@ def cguBucketForFn(fnName: String): String =
     }
 
 def emitGeishaFnDeclare(out: StringBuf, fd: FunDef, symName: String): Void = {
-    let funTy = schemeBody(fd.fnScm);
-    let retGeishaTy = match funTy {
+    let retGeishaTy = match schemeBody(fd.fnScm) {
         TyArr(_, _, r) -> r,
         _ -> TyVoid,
     };
     let retLlvm = getFnRetLlvmType(retGeishaTy);
-    let paramTysRev = cell Nil;
-    let cp = cell fd.fnParams;
-    while (match @cp { Nil -> false, _ -> true }) {
-        match @cp {
-            Cons(vd, r) -> {
-                paramTysRev <- Cons(getValLlvmType(schemeBody(vd.vscm)), @paramTysRev);
-                cp <- r
-            },
-            Nil -> (),
-        }
+    let paramTys = mapList(fd.fnParams, (vd: VarDecl) -> getValLlvmType(schemeBody(vd.vscm)));
+    let sigStr = match paramTys {
+        Nil -> "ptr",
+        _ -> strJoin(paramTys, ", ") + ", ptr",
     };
-    paramTysRev <- Cons("ptr", @paramTysRev);
-    let sigStr = strJoin(listRev(@paramTysRev), ", ");
     bufPushStr(out, "declare " + retLlvm + " " + llvmSym(symName) + "(" + sigStr + ") nounwind\n")
 }
 
@@ -2568,20 +2246,13 @@ def emitSingleCguUnit(
     };
 
     if (isBoot) {
-        let cg = cell prog.coreGlobals;
-        while (match @cg { Nil -> false, _ -> true }) {
-            match @cg {
-                Cons(g, r) -> {
-                    match mapGet(globalSlots, g.gvName) {
-                        Some(slot) ->
-                            bufPushStr(globalsBuf, slot.vsPtr + " = hidden global " + slot.vsLlvmTy + " " + llvmZeroValue(slot.vsLlvmTy) + "\n"),
-                        None -> (),
-                    };
-                    cg <- r
-                },
-                Nil -> (),
+        eachList(prog.coreGlobals, (g: GlobalValDef) -> {
+            match mapGet(globalSlots, g.gvName) {
+                Some(slot) ->
+                    bufPushStr(globalsBuf, slot.vsPtr + " = hidden global " + slot.vsLlvmTy + " " + llvmZeroValue(slot.vsLlvmTy) + "\n"),
+                None -> (),
             }
-        }
+        })
     } else {
         let usedGlobals = sortUniqueStrings(@mctx.mcUsedGlobalList);
         eachList(usedGlobals, gname -> {
@@ -2693,23 +2364,16 @@ pub def emitProgramLlvmIrCgusForTargetDebug(
             });
 
             let globalSlots: Map String VarSlot = mapNew();
-            let cg = cell prog.coreGlobals;
-            while (match @cg { Nil -> false, _ -> true }) {
-                match @cg {
-                    Cons(g, r) -> {
-                        let gSym = llvmSym("__gval_" + g.gvName);
-                        let valLlvm = getValLlvmType(g.gvTy);
-                        mapInsert(globalSlots, g.gvName, MkVarSlot {
-                            vsPtr: gSym,
-                            vsLlvmTy: valLlvm,
-                            vsGeishaTy: g.gvTy,
-                            vsOwnedFlag: None,
-                        });
-                        cg <- r
-                    },
-                    Nil -> (),
-                }
-            };
+            eachList(prog.coreGlobals, (g: GlobalValDef) -> {
+                let gSym = llvmSym("__gval_" + g.gvName);
+                let valLlvm = getValLlvmType(g.gvTy);
+                mapInsert(globalSlots, g.gvName, MkVarSlot {
+                    vsPtr: gSym,
+                    vsLlvmTy: valLlvm,
+                    vsGeishaTy: g.gvTy,
+                    vsOwnedFlag: None,
+                })
+            });
 
             let multiLinks = computeMultiExternLinks(prog.coreExterns, prog.coreExternNames, targetArch, targetOs, if (isWasm) 4 else 8);
             let cExportSymMap: Map String Bool = mapNew();

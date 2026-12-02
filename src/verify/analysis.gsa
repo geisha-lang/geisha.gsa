@@ -32,13 +32,15 @@ use ast.{
     PatCtor,
     PatStruct,
     eachList,
+    mapList,
+    filterList,
     anyList,
     allList,
     foldList,
     eachOpt,
     patBoundNames
 }
-use infer.{AdtInfo, VariantInfo, applyExplicitSubst}
+use infer.{AdtInfo, VariantInfo, applyExplicitSubst, buildPairMap}
 use core.{
     TaggedTerm,
     MkTerm,
@@ -121,32 +123,25 @@ extern "gs_sys_host_os" def c_verify_host_os(): Option Ptr
 // ============================================================================
 def extractEnsuresFromBlock(stmts: List TaggedTerm): List EnsClause = {
     let outRev: Cell (List EnsClause) = cell Nil;
-    let cur = cell stmts;
-    while (match @cur { Nil -> false, _ -> true }) {
-        match @cur {
-            Cons(st, r) -> {
-                match st.tnode {
-                    TmApplyDir(vd, args) if (vd.vname == "__gs_ensures") -> match args {
-                        Cons(e, _) -> outRev <- Cons(MkEnsClause { ecBind: None, ecSpan: st.tspan, ecExpr: e }, @outRev),
+    eachList(stmts, (st: TaggedTerm) -> {
+        match st.tnode {
+            TmApplyDir(vd, args) if (vd.vname == "__gs_ensures") -> match args {
+                Cons(e, _) -> outRev <- Cons(MkEnsClause { ecBind: None, ecSpan: st.tspan, ecExpr: e }, @outRev),
+                Nil -> (),
+            },
+            TmLet(vd, valT, bodyT) -> match valT.tnode {
+                TmVar("__gs_res") -> match bodyT.tnode {
+                    TmApplyDir(evd, args) if (evd.vname == "__gs_ensures") -> match args {
+                        Cons(e, _) -> outRev <- Cons(MkEnsClause { ecBind: Some(vd.vname), ecSpan: st.tspan, ecExpr: e }, @outRev),
                         Nil -> (),
                     },
-                    TmLet(vd, valT, bodyT) -> match valT.tnode {
-                        TmVar("__gs_res") -> match bodyT.tnode {
-                            TmApplyDir(evd, args) if (evd.vname == "__gs_ensures") -> match args {
-                                Cons(e, _) -> outRev <- Cons(MkEnsClause { ecBind: Some(vd.vname), ecSpan: st.tspan, ecExpr: e }, @outRev),
-                                Nil -> (),
-                            },
-                            _ -> (),
-                        },
-                        _ -> (),
-                    },
                     _ -> (),
-                };
-                cur <- r
+                },
+                _ -> (),
             },
-            Nil -> (),
+            _ -> (),
         }
-    };
+    });
     listRev(@outRev)
 }
 pub def extractFnSpec(fd: FunDef): FnSpec = {
@@ -158,37 +153,30 @@ pub def extractFnSpec(fd: FunDef): FnSpec = {
     match fd.fnBody.tnode {
         TmBlock(stmts) -> {
             let restRev: Cell (List TaggedTerm) = cell Nil;
-            let cur = cell stmts;
             let inHeader = cell true;
-            while (match @cur { Nil -> false, _ -> true }) {
-                match @cur {
-                    Cons(st, r) -> {
-                        let handled =
-                            if (@inHeader) {
-                                match st.tnode {
-                                    TmApplyDir(vd, args) if (vd.vname == "__gs_requires") -> {
-                                        match args {
-                                            Cons(e, _) -> reqsRev <- Cons((st.tspan, e), @reqsRev),
-                                            Nil -> (),
-                                        };
-                                        true
-                                    },
-                                    TmApplyDir(vd, args) if (vd.vname == "__gs_decreases") -> {
-                                        match args {
-                                            Cons(e, _) -> decOpt <- Some((st.tspan, e)),
-                                            Nil -> (),
-                                        };
-                                        true
-                                    },
-                                    _ -> { inHeader <- false; false },
-                                }
-                            } else false;
-                        if (!handled) restRev <- Cons(st, @restRev);
-                        cur <- r
-                    },
-                    Nil -> (),
-                }
-            };
+            eachList(stmts, (st: TaggedTerm) -> {
+                let handled =
+                    if (@inHeader) {
+                        match st.tnode {
+                            TmApplyDir(vd, args) if (vd.vname == "__gs_requires") -> {
+                                match args {
+                                    Cons(e, _) -> reqsRev <- Cons((st.tspan, e), @reqsRev),
+                                    Nil -> (),
+                                };
+                                true
+                            },
+                            TmApplyDir(vd, args) if (vd.vname == "__gs_decreases") -> {
+                                match args {
+                                    Cons(e, _) -> decOpt <- Some((st.tspan, e)),
+                                    Nil -> (),
+                                };
+                                true
+                            },
+                            _ -> { inHeader <- false; false },
+                        }
+                    } else false;
+                if (!handled) restRev <- Cons(st, @restRev)
+            });
             let rest = listRev(@restRev);
             match rest {
                 Cons(single, Nil) -> match single.tnode {
@@ -438,24 +426,8 @@ def instantiateCtorFieldTypes(ctx: VerifyCtx, cname: String, scrutTy: Type): Lis
         Some(rawFtys) -> match (mapGet(ctx.vcCtorAdt, cname), adtHeadNameAndArgs(scrutTy)) {
             (Some(adtNm), (_, targs)) -> match mapGet(ctx.vcAdtTypeParams, adtNm) {
                 Some(tparams) -> {
-                    let sub: Map String Type = mapNew();
-                    let cp = cell tparams;
-                    let ca = cell targs;
-                    while (match (@cp, @ca) { (Cons(_, _), Cons(_, _)) -> true, _ -> false }) {
-                        match (@cp, @ca) {
-                            (Cons(tp, rp), Cons(ta, ra)) -> {
-                                mapInsert(sub, tp, ta);
-                                cp <- rp;
-                                ca <- ra
-                            },
-                            _ -> (),
-                        }
-                    };
-                    let outRev: Cell (List Type) = cell Nil;
-                    eachList(rawFtys, ft -> {
-                        outRev <- Cons(applyExplicitSubst(ft, sub), @outRev)
-                    });
-                    listRev(@outRev)
+                    let sub = buildPairMap(tparams, targs);
+                    mapList(rawFtys, (ft: Type) -> applyExplicitSubst(ft, sub))
                 },
                 None -> rawFtys,
             },
@@ -475,10 +447,9 @@ def typeKeyForModeled(ty: Type): String = match ty {
     TyArr(_, ps, r) -> "fn(" + typeKeyForModeledList(ps) + ")->" + typeKeyForModeled(r),
     _ -> "?",
 }
-def isModeledValueTypeList(ctx: VerifyCtx, tys: List Type, visited: List String): Bool = match tys {
-    Nil -> true,
-    Cons(t, r) -> if (isModeledValueType(ctx, t, visited)) isModeledValueTypeList(ctx, r, visited) else false,
-}
+def isModeledValueTypeList(ctx: VerifyCtx, tys: List Type, visited: List String): Bool =
+    allList(tys, (t: Type) -> isModeledValueType(ctx, t, visited))
+
 pub def isModeledValueType(ctx: VerifyCtx, ty: Type, visited: List String): Bool =
     if (isPureSmtIteType(ctx, ty) || isStringType(ty)) true
     else if (listLen(visited) > 12 || typeContainsMutableRec(ctx, ty, Nil)) false
@@ -496,19 +467,9 @@ pub def isModeledValueType(ctx: VerifyCtx, ty: Type, visited: List String): Bool
                         Nil -> false,
                         _ -> {
                             let nextVis = Cons(tkey, visited);
-                            let allOk = cell true;
-                            let cv = cell info.variants;
-                            while (@allOk && match @cv { Nil -> false, _ -> true }) {
-                                match @cv {
-                                    Cons(vi, rv) -> {
-                                        let ftys = instantiateCtorFieldTypes(ctx, vi.vname, ty);
-                                        if (!isModeledValueTypeList(ctx, ftys, nextVis)) allOk <- false;
-                                        cv <- rv
-                                    },
-                                    Nil -> (),
-                                }
-                            };
-                            @allOk
+                            allList(info.variants, (vi: VariantInfo) ->
+                                isModeledValueTypeList(ctx, instantiateCtorFieldTypes(ctx, vi.vname, ty), nextVis)
+                            )
                         },
                     },
                     None -> false,
@@ -559,21 +520,9 @@ def compositeVariantsOfType(ctx: VerifyCtx, ty: Type): List (Int, List Type) =
         TyTuple(ts) -> [(0, ts)],
         _ -> match adtHeadNameAndArgs(ty) {
             (Some(adtNm), _) -> match mapGet(ctx.vcAdtReg, adtNm) {
-                Some(info) -> {
-                    let outRev: Cell (List (Int, List Type)) = cell Nil;
-                    let cv = cell info.variants;
-                    while (match @cv { Nil -> false, _ -> true }) {
-                        match @cv {
-                            Cons(vi, rv) -> {
-                                let ftys = instantiateCtorFieldTypes(ctx, vi.vname, ty);
-                                outRev <- Cons((vi.tag, ftys), @outRev);
-                                cv <- rv
-                            },
-                            Nil -> (),
-                        }
-                    };
-                    listRev(@outRev)
-                },
+                Some(info) -> mapList(info.variants, (vi: VariantInfo) ->
+                    (vi.tag, instantiateCtorFieldTypes(ctx, vi.vname, ty))
+                ),
                 None -> Nil,
             },
             _ -> Nil,
@@ -643,31 +592,24 @@ pub def equateCompositeUnderGuard(
                 if (isTupleType(ty)) guardExpr
                 else if (guardExpr == "true") "(= " + srcTag + " " + bvLitForBits(vtag, 32) + ")"
                 else "(and " + guardExpr + " (= " + srcTag + " " + bvLitForBits(vtag, 32) + "))";
-            let cf = cell ftys;
             let fIdx = cell 0;
-            while (match @cf { Nil -> false, _ -> true }) {
-                match @cf {
-                    Cons(fTy, rf) -> {
-                        let k = @fIdx;
-                        fIdx <- k + 1;
-                        let (st1, dstFOpt) = projectCompositeField(ctx, @curSt, dstSym, vtag, k, fTy);
-                        let (st2, srcFOpt) = projectCompositeField(ctx, st1, srcSym, vtag, k, fTy);
-                        match (dstFOpt, srcFOpt) {
-                            (Some(df), Some(sf)) ->
-                                if (isPureSmtIteType(ctx, fTy) || isStringType(fTy)) {
-                                    curSt <- stWithPath(st2, guardImplies(vGuard, "(= " + df + " " + sf + ")"))
-                                } else if (isModeledValueType(ctx, fTy, Nil)) {
-                                    curSt <- equateCompositeUnderGuard(ctx, st2, vGuard, df, sf, fTy)
-                                } else {
-                                    curSt <- st2
-                                },
-                            _ -> curSt <- st2,
-                        };
-                        cf <- rf
-                    },
-                    Nil -> (),
+            eachList(ftys, (fTy: Type) -> {
+                let k = @fIdx;
+                fIdx <- k + 1;
+                let (st1, dstFOpt) = projectCompositeField(ctx, @curSt, dstSym, vtag, k, fTy);
+                let (st2, srcFOpt) = projectCompositeField(ctx, st1, srcSym, vtag, k, fTy);
+                curSt <- match (dstFOpt, srcFOpt) {
+                    (Some(df), Some(sf)) ->
+                        if (isPureSmtIteType(ctx, fTy) || isStringType(fTy)) {
+                            stWithPath(st2, guardImplies(vGuard, "(= " + df + " " + sf + ")"))
+                        } else if (isModeledValueType(ctx, fTy, Nil)) {
+                            equateCompositeUnderGuard(ctx, st2, vGuard, df, sf, fTy)
+                        } else {
+                            st2
+                        },
+                    _ -> st2,
                 }
-            }
+            })
         });
         @curSt
     }
@@ -820,40 +762,33 @@ def bindSubPatterns(
 ): (SymState, Option String) = {
     let curSt = cell st;
     let condAcc: Cell (Option String) = cell (Some(initCond));
-    let cp = cell pats;
     let cf = cell (match fieldsOpt { Some(fs) -> fs, None -> Nil });
     let cft = cell fieldTypes;
     let fIdx = cell 0;
-    while (match @cp { Nil -> false, _ -> true }) {
-        match @cp {
-            Cons(p, rp) -> {
-                let curIdx = @fIdx;
-                fIdx <- curIdx + 1;
-                let fTy = match @cft {
-                    Cons(t0, rt) -> { cft <- rt; t0 },
-                    Nil -> TyCon("Int"),
-                };
-                let fValOpt: Option String = match @cf {
-                    Cons(fv, rf) -> { cf <- rf; fv },
-                    Nil -> {
-                        let (stProj, pv) = projectCompositeField(ctx, @curSt, scrutSym, ctorTag, curIdx, fTy);
-                        curSt <- stProj;
-                        pv
-                    },
-                };
-                let (st1, pc) = bindPatternInSym(ctx, @curSt, p, fValOpt, fTy);
-                curSt <- st1;
-                condAcc <- match (@condAcc, pc) {
-                    (Some("true"), Some(c2)) -> Some(c2),
-                    (Some(c1), Some("true")) -> Some(c1),
-                    (Some(c1), Some(c2)) -> Some("(and " + c1 + " " + c2 + ")"),
-                    _ -> None,
-                };
-                cp <- rp
+    eachList(pats, (p: Pattern) -> {
+        let curIdx = @fIdx;
+        fIdx <- curIdx + 1;
+        let fTy = match @cft {
+            Cons(t0, rt) -> { cft <- rt; t0 },
+            Nil -> TyCon("Int"),
+        };
+        let fValOpt: Option String = match @cf {
+            Cons(fv, rf) -> { cf <- rf; fv },
+            Nil -> {
+                let (stProj, pv) = projectCompositeField(ctx, @curSt, scrutSym, ctorTag, curIdx, fTy);
+                curSt <- stProj;
+                pv
             },
-            Nil -> (),
+        };
+        let (st1, pc) = bindPatternInSym(ctx, @curSt, p, fValOpt, fTy);
+        curSt <- st1;
+        condAcc <- match (@condAcc, pc) {
+            (Some("true"), Some(c2)) -> Some(c2),
+            (Some(c1), Some("true")) -> Some(c1),
+            (Some(c1), Some(c2)) -> Some("(and " + c1 + " " + c2 + ")"),
+            _ -> None,
         }
-    };
+    });
     (@curSt, @condAcc)
 }
 
@@ -865,62 +800,22 @@ def typeContainsMutableFlagRec(ctx: VerifyCtx, ty: Type, includeImmArr: Bool, vi
         true
     } else match ty {
         TyArr(_, _, _) -> false,
-        TyTuple(ts) -> {
-            let found = cell false;
-            let cur = cell ts;
-            while (!@found && match @cur { Nil -> false, _ -> true }) {
-                match @cur {
-                    Cons(t, r) -> {
-                        if (typeContainsMutableFlagRec(ctx, t, includeImmArr, visited)) found <- true;
-                        cur <- r
-                    },
-                    Nil -> (),
-                }
-            };
-            @found
-        },
+        TyTuple(ts) -> anyList(ts, (t: Type) -> typeContainsMutableFlagRec(ctx, t, includeImmArr, visited)),
         _ -> {
             let (headOpt, targs) = adtHeadNameAndArgs(ty);
-            let found = cell false;
-            let ca = cell targs;
-            while (!@found && match @ca { Nil -> false, _ -> true }) {
-                match @ca {
-                    Cons(ta, ra) -> {
-                        if (typeContainsMutableFlagRec(ctx, ta, includeImmArr, visited)) found <- true;
-                        ca <- ra
-                    },
-                    Nil -> (),
-                }
-            };
-            if (@found) {
+            if (anyList(targs, (ta: Type) -> typeContainsMutableFlagRec(ctx, ta, includeImmArr, visited))) {
                 true
             } else match headOpt {
                 Some(adtName) ->
-                    if (listHasStr(visited, adtName)) {
-                        false
-                    } else match mapGet(ctx.vcAdtReg, adtName) {
+                    if (listHasStr(visited, adtName)) false
+                    else match mapGet(ctx.vcAdtReg, adtName) {
                         Some(info) -> {
                             let nextVis = Cons(adtName, visited);
-                            let cv = cell info.variants;
-                            while (!@found && match @cv { Nil -> false, _ -> true }) {
-                                match @cv {
-                                    Cons(v, rv) -> {
-                                        let cf = cell v.fieldTypes;
-                                        while (!@found && match @cf { Nil -> false, _ -> true }) {
-                                            match @cf {
-                                                Cons(ft, rf) -> {
-                                                    if (typeContainsMutableFlagRec(ctx, ft, includeImmArr, nextVis)) found <- true;
-                                                    cf <- rf
-                                                },
-                                                Nil -> (),
-                                            }
-                                        };
-                                        cv <- rv
-                                    },
-                                    Nil -> (),
-                                }
-                            };
-                            @found
+                            anyList(info.variants, (v: VariantInfo) ->
+                                anyList(v.fieldTypes, (ft: Type) ->
+                                    typeContainsMutableFlagRec(ctx, ft, includeImmArr, nextVis)
+                                )
+                            )
                         },
                         None -> false,
                     },
@@ -1009,29 +904,19 @@ pub def collectMutAndImmLocsFromSym(
         Some(fields) -> match resolveKnownSymFieldTypes(ctx, st, sym, ty) {
             Some(ftys) -> {
                 let nextVis = Cons(sym, visited);
-                let cf = cell fields;
-                let cft = cell ftys;
-                while (match (@cf, @cft) { (Cons(_, _), Cons(_, _)) -> true, _ -> false }) {
-                    match (@cf, @cft) {
-                        (Cons(Some(fsym), rf), Cons(fty, rft)) -> {
-                            collectMutAndImmLocsFromSym(
-                                ctx, st, fsym, fty,
-                                cellsOut, arrsOut, immArrsOut, unknownOut, nextVis
-                            );
-                            cf <- rf;
-                            cft <- rft
-                        },
-                        (Cons(None, rf), Cons(_, rft)) -> {
-                            unknownOut <- true;
-                            cf <- rf;
-                            cft <- rft
-                        },
-                        _ -> (),
-                    }
+                let walk = (fs: List (Option String), ts: List Type) -> match (fs, ts) {
+                    (Cons(Some(fsym), rf), Cons(fty, rft)) -> {
+                        collectMutAndImmLocsFromSym(
+                            ctx, st, fsym, fty,
+                            cellsOut, arrsOut, immArrsOut, unknownOut, nextVis
+                        );
+                        walk(rf, rft)
+                    },
+                    (Cons(None, rf), Cons(_, rft)) -> { unknownOut <- true; walk(rf, rft) },
+                    (Nil, Nil) -> (),
+                    _ -> unknownOut <- true,
                 };
-                if (match (@cf, @cft) { (Nil, Nil) -> false, _ -> true }) {
-                    unknownOut <- true
-                }
+                walk(fields, ftys)
             },
             None -> unknownOut <- true,
         },
@@ -1084,46 +969,28 @@ def maxSlotCount(xs: List (String, Int), key: String, cnt: Int): List (String, I
         if (k == key) Cons((k, if (v > cnt) v else capSlotCount(cnt)), r)
         else Cons((k, v), maxSlotCount(r, key, cnt)),
 }
-def mergeSlotCountsSum(acc: List (String, Int), more: List (String, Int)): List (String, Int) = match more {
-    Nil -> acc,
-    Cons((k, c), r) -> mergeSlotCountsSum(addSlotCount(acc, k, c), r),
-}
-def mergeSlotCountsMax(acc: List (String, Int), more: List (String, Int)): List (String, Int) = match more {
-    Nil -> acc,
-    Cons((k, c), r) -> mergeSlotCountsMax(maxSlotCount(acc, k, c), r),
-}
-def upgradeSlotCountsToMulti(xs: List (String, Int)): List (String, Int) = match xs {
-    Nil -> Nil,
-    Cons((k, _), r) -> Cons((k, 2), upgradeSlotCountsToMulti(r)),
-}
-def stripSlotKey(xs: List (String, Int), dropKey: String): List (String, Int) = match xs {
-    Nil -> Nil,
-    Cons((k, v), r) ->
-        if (k == dropKey) stripSlotKey(r, dropKey)
-        else Cons((k, v), stripSlotKey(r, dropKey)),
-}
-def hasSlotKey(xs: List (String, Int), key: String): Bool = match xs {
-    Nil -> false,
-    Cons((k, _), r) -> if (k == key) true else hasSlotKey(r, key),
-}
-def collectMutSlotCountsList(ctx: VerifyCtx, tys: List Type, visited: List String): List (String, Int) = match tys {
-    Nil -> Nil,
-    Cons(t, r) -> mergeSlotCountsSum(collectMutSlotCounts(ctx, t, visited), collectMutSlotCountsList(ctx, r, visited)),
-}
+def mergeSlotCountsSum(acc: List (String, Int), more: List (String, Int)): List (String, Int) =
+    foldList(more, acc, (a: List (String, Int), (k, c)) -> addSlotCount(a, k, c))
+def mergeSlotCountsMax(acc: List (String, Int), more: List (String, Int)): List (String, Int) =
+    foldList(more, acc, (a: List (String, Int), (k, c)) -> maxSlotCount(a, k, c))
+def upgradeSlotCountsToMulti(xs: List (String, Int)): List (String, Int) =
+    mapList(xs, ((k, _)) -> (k, 2))
+def stripSlotKey(xs: List (String, Int), dropKey: String): List (String, Int) =
+    filterList(xs, ((k, _)) -> k != dropKey)
+def hasSlotKey(xs: List (String, Int), key: String): Bool =
+    anyList(xs, ((k, _)) -> k == key)
+def collectMutSlotCountsList(ctx: VerifyCtx, tys: List Type, visited: List String): List (String, Int) =
+    foldList(tys, Nil, (acc: List (String, Int), t: Type) -> mergeSlotCountsSum(acc, collectMutSlotCounts(ctx, t, visited)))
 pub def collectMutSlotCounts(ctx: VerifyCtx, ty: Type, visited: List String): List (String, Int) =
     if (isCellType(ty)) {
         let eTy = elemTypeOf(ty);
         let key = "Cell:" + typeKeyForModeled(eTy);
         let sub = if (typeContainsMutOrImmRec(ctx, eTy, Nil)) collectMutSlotCounts(ctx, eTy, visited) else Nil;
         addSlotCount(sub, key, 1)
-    } else if (isMutArrayType(ty)) {
+    } else if (isMutArrayType(ty) || isArrayType(ty)) {
         let eTy = elemTypeOf(ty);
-        let key = "MutArr:" + typeKeyForModeled(eTy);
-        let sub = if (typeContainsMutOrImmRec(ctx, eTy, Nil)) upgradeSlotCountsToMulti(collectMutSlotCounts(ctx, eTy, visited)) else Nil;
-        addSlotCount(sub, key, 1)
-    } else if (isArrayType(ty)) {
-        let eTy = elemTypeOf(ty);
-        let key = "ImmArr:" + typeKeyForModeled(eTy);
+        let pfx = if (isMutArrayType(ty)) "MutArr:" else "ImmArr:";
+        let key = pfx + typeKeyForModeled(eTy);
         let sub = if (typeContainsMutOrImmRec(ctx, eTy, Nil)) upgradeSlotCountsToMulti(collectMutSlotCounts(ctx, eTy, visited)) else Nil;
         addSlotCount(sub, key, 1)
     } else match ty {
@@ -1140,22 +1007,13 @@ pub def collectMutSlotCounts(ctx: VerifyCtx, ty: Type, visited: List String): Li
                     } else match mapGet(ctx.vcAdtReg, adtName) {
                         Some(info) -> {
                             let nextVis = Cons(adtName, visited);
-                            let acc = cell targsSlots;
-                            let cv = cell info.variants;
-                            while (match @cv { Nil -> false, _ -> true }) {
-                                match @cv {
-                                    Cons(v, rv) -> {
-                                        let ftys = instantiateCtorFieldTypes(ctx, v.vname, ty);
-                                        let vs = collectMutSlotCountsList(ctx, ftys, nextVis);
-                                        acc <- mergeSlotCountsMax(@acc, vs);
-                                        cv <- rv
-                                    },
-                                    Nil -> (),
-                                }
-                            };
+                            let acc = foldList(info.variants, targsSlots, (a: List (String, Int), v: VariantInfo) -> {
+                                let ftys = instantiateCtorFieldTypes(ctx, v.vname, ty);
+                                mergeSlotCountsMax(a, collectMutSlotCountsList(ctx, ftys, nextVis))
+                            });
                             let recKey = "__rec:" + adtName;
-                            if (hasSlotKey(@acc, recKey)) stripSlotKey(upgradeSlotCountsToMulti(@acc), recKey)
-                            else @acc
+                            if (hasSlotKey(acc, recKey)) stripSlotKey(upgradeSlotCountsToMulti(acc), recKey)
+                            else acc
                         },
                         None -> targsSlots,
                     },
@@ -1335,18 +1193,11 @@ pub def buildAdtVerifyMaps(
             Some(info) -> {
                 mapInsert(adtCounts, adtName, listLen(info.variants));
                 mapInsert(adtTps, adtName, info.typeParams);
-                let cv = cell info.variants;
-                while (match @cv { Nil -> false, _ -> true }) {
-                    match @cv {
-                        Cons(vi, rv) -> {
-                            mapInsert(ctorTags, vi.vname, vi.tag);
-                            mapInsert(ctorAdt, vi.vname, adtName);
-                            mapInsert(ctorFtys, vi.vname, vi.fieldTypes);
-                            cv <- rv
-                        },
-                        Nil -> (),
-                    }
-                }
+                eachList(info.variants, (vi: VariantInfo) -> {
+                    mapInsert(ctorTags, vi.vname, vi.tag);
+                    mapInsert(ctorAdt, vi.vname, adtName);
+                    mapInsert(ctorFtys, vi.vname, vi.fieldTypes)
+                })
             },
             None -> (),
         }
