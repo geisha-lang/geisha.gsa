@@ -1246,7 +1246,11 @@ def inferFormExpected(ctx: InferCtx, env: TypeEnv, f: Form, expectedOpt: Option 
                         let argTy = zonkType(ctx.subst, schemeBody(ia.ty));
                         if (scriptRetKind == 1) {
                             match argTy {
-                                TyComp(TyComp(TyCon("std.result.Result"), _), _) -> Ok(ia),
+                                TyComp(TyComp(TyCon("std.result.Result"), _), _) -> {
+                                    let vd = MkVarDecl { vname: ".script_last", vscm: ScmMono(argTy) };
+                                    let varRef = MkForm { pos: sp, ty: ScmMono(argTy), annot: None, node: ExVar(".script_last") };
+                                    Ok(MkForm { pos: sp, ty: ScmMono(argTy), annot: f.annot, node: ExLet(vd, ia, varRef) })
+                                },
                                 TyComp(TyCon("std.option.Option"), _) ->
                                     Err(typeErr(sp, "cannot return Option from a Result-propagating top-level script")),
                                 _ -> {
@@ -1258,7 +1262,11 @@ def inferFormExpected(ctx: InferCtx, env: TypeEnv, f: Form, expectedOpt: Option 
                             }
                         } else {
                             match argTy {
-                                TyComp(TyCon("std.option.Option"), _) -> Ok(ia),
+                                TyComp(TyCon("std.option.Option"), _) -> {
+                                    let vd = MkVarDecl { vname: ".script_last", vscm: ScmMono(argTy) };
+                                    let varRef = MkForm { pos: sp, ty: ScmMono(argTy), annot: None, node: ExVar(".script_last") };
+                                    Ok(MkForm { pos: sp, ty: ScmMono(argTy), annot: f.annot, node: ExLet(vd, ia, varRef) })
+                                },
                                 TyComp(TyComp(TyCon("std.result.Result"), _), _) ->
                                     Err(typeErr(sp, "cannot return Result from an Option-propagating top-level script")),
                                 _ -> {
@@ -4413,6 +4421,8 @@ def inferProgramOnce(rawDefs: List Def): Result InferOutput String = {
     // Pass 6: Infer each top-level `ItForm` definition
     let inferredRev = cellNew(Nil);
     let deferredTopWanted: Cell (List WantedConstraint) = cellNew(Nil);
+    let delayedUnann: Cell (List String) = cellNew(Nil);
+    let pass6Constraints: Cell (List ConstraintSpec) = cellNew(Nil);
     let cur6 = cellNew(allDefs);
     while (match cellGet(cur6) { Nil -> false, _ -> true }) {
         match cellGet(cur6) {
@@ -4510,68 +4520,301 @@ def inferProgramOnce(rawDefs: List Def): Result InferOutput String = {
                                     _ -> ScmPolyConstrained(allVs, cellGet(allCs), zAbody),
                                 }
                             },
-                            None -> match infZonked0.node {
-                                ExAbs(_, _, _) -> {
-                                    // Collect free type vars ONLY from unannotated top-level forms not yet generalized!
-                                    let seenFtv: Map String Bool = mapNew();
-                                    let otherFtvs = cellNew(Nil);
-                                    let nextUnann = cellNew(Nil);
-                                    let co = cellNew(cellGet(unannotatedNames));
-                                    while (match cellGet(co) { Nil -> false, _ -> true }) {
-                                        match cellGet(co) {
-                                            Cons(onm, ro) -> {
-                                                if (onm != d.ident) {
-                                                    cellSet(nextUnann, Cons(onm, cellGet(nextUnann)));
-                                                    match mapGet(baseMap, onm) {
-                                                        Some(oscm) -> {
-                                                            let zos = zonkScheme(ctx.subst, oscm);
-                                                            let obound = schemeTypeParams(zos);
-                                                            let ofvs = ftvOrdered(schemeBody(zos));
-                                                            let cf = cellNew(ofvs);
-                                                            while (match cellGet(cf) { Nil -> false, _ -> true }) {
-                                                                match cellGet(cf) {
+                            None -> {
+                                // Collect free type vars ONLY from unannotated top-level forms not yet generalized!
+                                let seenFtv: Map String Bool = mapNew();
+                                let otherFtvs = cellNew(Nil);
+                                let nextUnann = cellNew(Nil);
+                                let co = cellNew(cellGet(unannotatedNames));
+                                while (match cellGet(co) { Nil -> false, _ -> true }) {
+                                    match cellGet(co) {
+                                        Cons(onm, ro) -> {
+                                            if (onm != d.ident) {
+                                                cellSet(nextUnann, Cons(onm, cellGet(nextUnann)));
+                                                match mapGet(baseMap, onm) {
+                                                    Some(oscm) -> {
+                                                        let zos = zonkScheme(ctx.subst, oscm);
+                                                        let obound = schemeTypeParams(zos);
+                                                        let ofvs = ftvOrdered(schemeBody(zos));
+                                                        let cf = cellNew(ofvs);
+                                                        while (match cellGet(cf) { Nil -> false, _ -> true }) {
+                                                            match cellGet(cf) {
+                                                                Cons(fv, rf) -> {
+                                                                    if (!listContainsStr(obound, fv) && !mapContains(seenFtv, fv)) {
+                                                                        mapInsert(seenFtv, fv, true);
+                                                                        cellSet(otherFtvs, Cons(fv, cellGet(otherFtvs)))
+                                                                    } else ();
+                                                                    cellSet(cf, rf)
+                                                                },
+                                                                Nil -> (),
+                                                            }
+                                                        }
+                                                    },
+                                                    None -> (),
+                                                }
+                                            } else ();
+                                            cellSet(co, ro)
+                                        },
+                                        Nil -> (),
+                                    }
+                                };
+                                match infZonked0.node {
+                                    ExAbs(_, _, _) -> {
+                                        cellSet(unannotatedNames, cellGet(nextUnann));
+                                        let (gscm, ow) = generalizeType(ctx, cellGet(otherFtvs), finalBodyTy0, defWanted, Nil)?;
+                                        cellSet(deferredTopWanted, listAppend(cellGet(deferredTopWanted), ow));
+                                        match cellGet(otherFtvs) {
+                                            Cons(_, _) -> {
+                                                let gbound = schemeTypeParams(gscm);
+                                                let gfvs = ftvOrdered(schemeBody(gscm));
+                                                let hasUnbound = cellNew(false);
+                                                let cgf = cellNew(gfvs);
+                                                while (!cellGet(hasUnbound) && match cellGet(cgf) { Nil -> false, _ -> true }) {
+                                                    match cellGet(cgf) {
+                                                        Cons(fv, rf) -> {
+                                                            if (!listContainsStr(gbound, fv)) cellSet(hasUnbound, true) else ();
+                                                            cellSet(cgf, rf)
+                                                        },
+                                                        Nil -> (),
+                                                    }
+                                                };
+                                                if (cellGet(hasUnbound)) cellSet(delayedUnann, Cons(d.ident, cellGet(delayedUnann))) else ()
+                                            },
+                                            Nil -> (),
+                                        };
+                                        match cellGet(delayedUnann) {
+                                            Cons(_, _) -> {
+                                                let cw = cellNew(defWanted);
+                                                while (match cellGet(cw) { Nil -> false, _ -> true }) {
+                                                    match cellGet(cw) {
+                                                        Cons(wc, rw) -> {
+                                                            cellSet(pass6Constraints, Cons(MkConstraint { conceptName: wc.wcConcept, typeArgs: wc.wcArgs }, cellGet(pass6Constraints)));
+                                                            cellSet(cw, rw)
+                                                        },
+                                                        Nil -> (),
+                                                    }
+                                                }
+                                            },
+                                            Nil -> (),
+                                        };
+                                        gscm
+                                    },
+                                    _ -> {
+                                        let remRes = dischargeWantedFixedPoint(ctx, defWanted, Nil, ftvOrdered(finalBodyTy0))?;
+                                        let zBody = zonkType(ctx.subst, finalBodyTy0);
+                                        match remRes {
+                                            Cons(unmet, _) -> {
+                                                returnPatErr(unmet.wcSpan, "Unsatisfied constraint '" + unmet.wcConcept + "'")?;
+                                                ScmMono(zBody)
+                                            },
+                                            Nil -> {
+                                                let mscm =
+                                                    if (mapContains(ctx.taintedTopSet, d.ident)) ScmMono(zBody)
+                                                    else quantifyModeVarsInScheme(ScmMono(zBody));
+                                                if (!mapContains(ctx.taintedTopSet, d.ident)) {
+                                                    match cellGet(otherFtvs) {
+                                                        Cons(_, _) -> {
+                                                            let mbound = schemeTypeParams(mscm);
+                                                            let mfvs = ftvOrdered(schemeBody(mscm));
+                                                            let hasShared = cellNew(false);
+                                                            let cmf = cellNew(mfvs);
+                                                            while (!cellGet(hasShared) && match cellGet(cmf) { Nil -> false, _ -> true }) {
+                                                                match cellGet(cmf) {
                                                                     Cons(fv, rf) -> {
-                                                                        if (!listContainsStr(obound, fv) && !mapContains(seenFtv, fv)) {
-                                                                            mapInsert(seenFtv, fv, true);
-                                                                            cellSet(otherFtvs, Cons(fv, cellGet(otherFtvs)))
-                                                                        } else ();
-                                                                        cellSet(cf, rf)
+                                                                        if (!listContainsStr(mbound, fv) && mapContains(seenFtv, fv)) cellSet(hasShared, true) else ();
+                                                                        cellSet(cmf, rf)
                                                                     },
                                                                     Nil -> (),
                                                                 }
-                                                            }
+                                                            };
+                                                            if (cellGet(hasShared)) cellSet(delayedUnann, Cons(d.ident, cellGet(delayedUnann))) else ()
                                                         },
-                                                        None -> (),
+                                                        Nil -> (),
                                                     }
                                                 } else ();
-                                                cellSet(co, ro)
+                                                match cellGet(delayedUnann) {
+                                                    Cons(_, _) -> {
+                                                        let cw = cellNew(defWanted);
+                                                        while (match cellGet(cw) { Nil -> false, _ -> true }) {
+                                                            match cellGet(cw) {
+                                                                Cons(wc, rw) -> {
+                                                                    cellSet(pass6Constraints, Cons(MkConstraint { conceptName: wc.wcConcept, typeArgs: wc.wcArgs }, cellGet(pass6Constraints)));
+                                                                    cellSet(cw, rw)
+                                                                },
+                                                                Nil -> (),
+                                                            }
+                                                        }
+                                                    },
+                                                    Nil -> (),
+                                                };
+                                                mscm
                                             },
-                                            Nil -> (),
                                         }
-                                    };
-                                    cellSet(unannotatedNames, cellGet(nextUnann));
-                                    let (gscm, ow) = generalizeType(ctx, cellGet(otherFtvs), finalBodyTy0, defWanted, Nil)?;
-                                    cellSet(deferredTopWanted, listAppend(cellGet(deferredTopWanted), ow));
-                                    gscm
-                                },
-                                _ -> {
-                                    let remRes = dischargeWantedFixedPoint(ctx, defWanted, Nil, ftvOrdered(finalBodyTy0))?;
-                                    let zBody = zonkType(ctx.subst, finalBodyTy0);
-                                    match remRes {
-                                        Cons(unmet, _) -> {
-                                            returnPatErr(unmet.wcSpan, "Unsatisfied constraint '" + unmet.wcConcept + "'")?;
-                                            ScmMono(zBody)
-                                        },
-                                        Nil ->
-                                            if (mapContains(ctx.taintedTopSet, d.ident)) ScmMono(zBody)
-                                            else quantifyModeVarsInScheme(ScmMono(zBody)),
-                                    }
-                                },
+                                    },
+                                }
                             },
                         };
 
                         let infZonked = zonkForm(ctx.subst, infZonked0);
                         mapInsert(baseMap, d.ident, generalScm);
+                        // Backfill any earlier unannotated forward-referencing defs once their shared
+                        // type vars are no longer in `unannotatedNames`, propagating constraints too.
+                        match cellGet(delayedUnann) {
+                            Cons(_, _) -> {
+                                let remUnannFtvs: Map String Bool = mapNew();
+                                let cu0 = cellNew(cellGet(unannotatedNames));
+                                while (match cellGet(cu0) { Nil -> false, _ -> true }) {
+                                    match cellGet(cu0) {
+                                        Cons(unm, ru) -> {
+                                            match mapGet(baseMap, unm) {
+                                                Some(uscm) -> {
+                                                    let zus = zonkScheme(ctx.subst, uscm);
+                                                    let ubound = schemeTypeParams(zus);
+                                                    let ufvs = ftvOrdered(schemeBody(zus));
+                                                    let cuf = cellNew(ufvs);
+                                                    while (match cellGet(cuf) { Nil -> false, _ -> true }) {
+                                                        match cellGet(cuf) {
+                                                            Cons(fv, rf) -> {
+                                                                if (!listContainsStr(ubound, fv)) mapInsert(remUnannFtvs, fv, true) else ();
+                                                                cellSet(cuf, rf)
+                                                            },
+                                                            Nil -> (),
+                                                        }
+                                                    }
+                                                },
+                                                None -> (),
+                                            };
+                                            cellSet(cu0, ru)
+                                        },
+                                        Nil -> (),
+                                    }
+                                };
+                                let stillDelayed = cellNew(Nil);
+                                let cd0 = cellNew(cellGet(delayedUnann));
+                                while (match cellGet(cd0) { Nil -> false, _ -> true }) {
+                                    match cellGet(cd0) {
+                                        Cons(dnm, rd) -> {
+                                            let upgraded = cellNew(false);
+                                            match mapGet(baseMap, dnm) {
+                                                Some(dscm) -> {
+                                                    let zds = zonkScheme(ctx.subst, dscm);
+                                                    let zbound = schemeTypeParams(zds);
+                                                    let zbody = schemeBody(zds);
+                                                    let allFvs = ftvOrdered(zbody);
+                                                    let unboundRev = cellNew(Nil);
+                                                    let caf = cellNew(allFvs);
+                                                    while (match cellGet(caf) { Nil -> false, _ -> true }) {
+                                                        match cellGet(caf) {
+                                                            Cons(fv, rf) -> {
+                                                                if (!listContainsStr(zbound, fv)) cellSet(unboundRev, Cons(fv, cellGet(unboundRev))) else ();
+                                                                cellSet(caf, rf)
+                                                            },
+                                                            Nil -> (),
+                                                        }
+                                                    };
+                                                    let dfvs = listRev(cellGet(unboundRev));
+                                                    let blocked = cellNew(false);
+                                                    let cu1 = cellNew(cellGet(unannotatedNames));
+                                                    while (!cellGet(blocked) && match cellGet(cu1) { Nil -> false, _ -> true }) {
+                                                        match cellGet(cu1) {
+                                                            Cons(unm, ru) -> {
+                                                                if (unm != dnm && !listContainsStr(cellGet(delayedUnann), unm)) {
+                                                                    match mapGet(baseMap, unm) {
+                                                                        Some(uscm) -> {
+                                                                            let zus = zonkScheme(ctx.subst, uscm);
+                                                                            let ubound = schemeTypeParams(zus);
+                                                                            let ufvs = ftvOrdered(schemeBody(zus));
+                                                                            let cuf = cellNew(ufvs);
+                                                                            while (!cellGet(blocked) && match cellGet(cuf) { Nil -> false, _ -> true }) {
+                                                                                match cellGet(cuf) {
+                                                                                    Cons(fv, rf) -> {
+                                                                                        if (!listContainsStr(ubound, fv) && listContainsStr(dfvs, fv)) cellSet(blocked, true) else ();
+                                                                                        cellSet(cuf, rf)
+                                                                                    },
+                                                                                    Nil -> (),
+                                                                                }
+                                                                            }
+                                                                        },
+                                                                        None -> (),
+                                                                    }
+                                                                } else ();
+                                                                cellSet(cu1, ru)
+                                                            },
+                                                            Nil -> (),
+                                                        }
+                                                    };
+                                                    if (!cellGet(blocked)) {
+                                                        cellSet(upgraded, true);
+                                                        // Remove dnm from unannotatedNames if it was a delayed non-ExAbs alias
+                                                        let keptUnann = cellNew(Nil);
+                                                        let cu2 = cellNew(cellGet(unannotatedNames));
+                                                        while (match cellGet(cu2) { Nil -> false, _ -> true }) {
+                                                            match cellGet(cu2) {
+                                                                Cons(unm, ru) -> {
+                                                                    if (unm != dnm) cellSet(keptUnann, Cons(unm, cellGet(keptUnann))) else ();
+                                                                    cellSet(cu2, ru)
+                                                                },
+                                                                Nil -> (),
+                                                            }
+                                                        };
+                                                        cellSet(unannotatedNames, listRev(cellGet(keptUnann)));
+                                                        match dfvs {
+                                                            Cons(_, _) -> {
+                                                                let matchedCsRev = cellNew(Nil);
+                                                                let cpc = cellNew(cellGet(pass6Constraints));
+                                                                while (match cellGet(cpc) { Nil -> false, _ -> true }) {
+                                                                    match cellGet(cpc) {
+                                                                        Cons(pc, rpc) -> {
+                                                                            let zargs = zonkTypeList(ctx.subst, pc.typeArgs);
+                                                                            let cftvs = ftvOrdered(TyTuple(zargs));
+                                                                            let hits = cellNew(false);
+                                                                            let ccf = cellNew(cftvs);
+                                                                            while (!cellGet(hits) && match cellGet(ccf) { Nil -> false, _ -> true }) {
+                                                                                match cellGet(ccf) {
+                                                                                    Cons(cfv, rcf) -> {
+                                                                                        if (listContainsStr(dfvs, cfv)) cellSet(hits, true) else ();
+                                                                                        cellSet(ccf, rcf)
+                                                                                    },
+                                                                                    Nil -> (),
+                                                                                }
+                                                                            };
+                                                                            if (cellGet(hits)) {
+                                                                                cellSet(matchedCsRev, Cons(MkConstraint { conceptName: pc.conceptName, typeArgs: zargs }, cellGet(matchedCsRev)))
+                                                                            } else ();
+                                                                            cellSet(cpc, rpc)
+                                                                        },
+                                                                        Nil -> (),
+                                                                    }
+                                                                };
+                                                                let allTps = listAppend(zbound, dfvs);
+                                                                let allCs = listAppend(schemeConstraints(zds), listRev(cellGet(matchedCsRev)));
+                                                                let upScm = match allCs {
+                                                                    Nil -> ScmPoly(allTps, zbody),
+                                                                    _ -> ScmPolyConstrained(allTps, allCs, zbody),
+                                                                };
+                                                                mapInsert(baseMap, dnm, upScm)
+                                                            },
+                                                            Nil -> (),
+                                                        }
+                                                    } else ()
+                                                },
+                                                None -> cellSet(upgraded, true),
+                                            };
+                                            if (!cellGet(upgraded)) cellSet(stillDelayed, Cons(dnm, cellGet(stillDelayed))) else ();
+                                            cellSet(cd0, rd)
+                                        },
+                                        Nil -> (),
+                                    }
+                                };
+                                let remDelayed = listRev(cellGet(stillDelayed));
+                                cellSet(delayedUnann, remDelayed);
+                                match remDelayed {
+                                    Nil -> cellSet(pass6Constraints, Nil),
+                                    _ -> (),
+                                }
+                            },
+                            Nil -> (),
+                        };
                         let finalForm = MkForm {
                             pos: infZonked.pos,
                             ty: generalScm,
@@ -4605,7 +4848,14 @@ def inferProgramOnce(rawDefs: List Def): Result InferOutput String = {
             Cons(d, r) -> {
                 match d.item {
                     ItForm(f) -> {
-                        let zf = zonkForm(ctx.subst, f);
+                        let zf0 = zonkForm(ctx.subst, f);
+                        let zf = match mapGet(baseMap, d.ident) {
+                            Some(bscm) ->
+                                if (listLen(schemeTypeParams(bscm)) > listLen(schemeTypeParams(zf0.ty))) {
+                                    MkForm { pos: zf0.pos, ty: zonkScheme(ctx.subst, bscm), annot: zf0.annot, node: zf0.node }
+                                } else zf0,
+                            None -> zf0,
+                        };
                         checkExhaustivenessInForm(ctx, zf)?;
                         if (hasAttrExport(d.attrs) || hasAttrCtor(d.attrs)) {
                             let bodyTy = schemeBody(zf.ty);

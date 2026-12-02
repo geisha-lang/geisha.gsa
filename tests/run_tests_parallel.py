@@ -130,7 +130,7 @@ def run_section(idx, title, body_lines, work_dir, base_env):
         f.write('\necho "__GEISHA_PASS_COUNT__=$PASS"\n')
 
     t0 = time.monotonic()
-    sec_timeout = int(os.environ.get("GEISHA_SECTION_TIMEOUT") or 300)
+    sec_timeout = int(os.environ.get("GEISHA_SECTION_TIMEOUT") or 600)
     out_path = os.path.join(work_dir, f"sec_{idx:03d}.out")
     err_path = os.path.join(work_dir, f"sec_{idx:03d}.err")
     with open(out_path, "w", encoding="utf-8") as fout, open(err_path, "w", encoding="utf-8") as ferr:

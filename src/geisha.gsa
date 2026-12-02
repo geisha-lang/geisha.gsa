@@ -21,7 +21,7 @@ use sys.proc.{
     spawn as procSpawn, childTryWait, childWait, childWaitTimeout, childSignal
 }
 use std.task.sleepMs
-use ast.{addUniqueStr, sortUniqueStrings}
+use ast.{addUniqueStr, sortUniqueStrings, TyVoid, TyCon, TyComp}
 use loader.{
     PkgSpec, MkPkgSpec,
     loadSingleSourceProgramWithPkgsNamed, loadProjectProgramWithPkgs
@@ -40,6 +40,11 @@ use doctest.cmdDocTest
 use bench.cmdBench
 use fmt.cmdFmt
 use lsp.cmdLsp
+use interp.{
+    Val, VInt, VStr, VData, InterpRuntimeErr, InterpExit, InterpUnsupportedExtern,
+    interpCheckProgramSupported, runCoreProgramInterp, formatVal
+}
+use repl.runRepl
 use verify.{verifyCoreProgramWithScopes, collectUserVerifyFnNamesWithScopes, computeVerifiedSafeFns}
 use diag.{isFormattedDiag, diagReset, diagRegisteredFiles, MkSourceFile, diagSetCaptureWarnings, diagTakeCapturedWarnings, diagEmitWarn}
 use guide_bundle.embeddedAgentGuide
@@ -124,6 +129,7 @@ data CliOpts {
     optSingleCgu: Bool,
     optNoCache: Bool,
     optNoProject: Bool,
+    optNative: Bool,
     optContracts: String,
     optVerifiedOpt: Bool,
     optVerifyFns: List String,
@@ -197,6 +203,7 @@ def isSubcommandWord(w: String): Bool =
     || w == "verify"
     || w == "run"
     || w == "eval"
+    || w == "repl"
     || w == "test"
     || w == "bench"
     || w == "doc"
@@ -241,6 +248,7 @@ data CliFlagAcc {
     cfaSingleCgu: Cell Bool,
     cfaNoCache: Cell Bool,
     cfaNoProject: Cell Bool,
+    cfaNative: Cell Bool,
     cfaWatchFlag: Cell Bool,
     cfaOptLevel: Cell (Option String),
     cfaDumpCore: Cell (Option String),
@@ -278,6 +286,7 @@ def newCliFlagAcc(initContractMode: String): CliFlagAcc = CliFlagAcc {
     cfaSingleCgu: cellNew(false),
     cfaNoCache: cellNew(false),
     cfaNoProject: cellNew(false),
+    cfaNative: cellNew(false),
     cfaWatchFlag: cellNew(false),
     cfaOptLevel: cellNew(None),
     cfaDumpCore: cellNew(None),
@@ -407,6 +416,8 @@ def tryParseCommonCliFlag(acc: CliFlagAcc, a: String, idx: Int, argc: Int): Opti
         cellSet(acc.cfaNoCache, true); Some(idx + 1)
     } else if (a == "--no-project") {
         cellSet(acc.cfaNoProject, true); Some(idx + 1)
+    } else if (a == "--native") {
+        cellSet(acc.cfaNative, true); Some(idx + 1)
     } else if (a == "--contracts") {
         if (idx + 1 >= argc) { cellSet(acc.cfaErrOpt, Some("Missing mode after '--contracts' (expected erase|check)")); Some(idx + 1) }
         else {
@@ -463,6 +474,7 @@ def finishCliOpts(acc: CliFlagAcc, subOpt: Option String, subArgs: List String):
             optSingleCgu: cellGet(acc.cfaSingleCgu),
             optNoCache: cellGet(acc.cfaNoCache),
             optNoProject: cellGet(acc.cfaNoProject),
+            optNative: cellGet(acc.cfaNative),
             optContracts: cellGet(acc.cfaContractMode),
             optVerifiedOpt: cellGet(acc.cfaVerifiedOpt),
             optVerifyFns: listRev(cellGet(acc.cfaVerifyFnsRev)),
@@ -515,7 +527,7 @@ def parseCliArgs(): Result CliOpts String = {
                         a == "-g" || a == "--debug" || a == "--dev" || a == "--release"
                         || a == "--opt" || strStartsWith(a, "--opt=")
                         || (strStartsWith(a, "-O") && strLen(a) == 3)
-                        || a == "--no-cache" || a == "--no-project"
+                        || a == "--no-cache" || a == "--no-project" || a == "--native"
                         || a == "--runtime" || a == "--contracts" || strStartsWith(a, "--contracts=")
                         || a == "--verified-opt" || a == "--solver" || a == "--timeout"
                         || a == "--src-root" || a == "--pkg" || a == "--dep" || a == "-L" || a == "--lib-path"
@@ -2511,7 +2523,8 @@ def effectiveCacheDir(cacheDirOpt: Option String): String =
     }
 
 def compilerSupportsDepfile(compiler: String): Bool = {
-    let b = pathBasename(compiler);
+    let b0 = pathBasename(compiler);
+    let b = if (strEndsWith(b0, ".exe") || strEndsWith(b0, ".EXE")) strSlice(b0, 0, strLen(b0) - 4) else b0;
     b == "clang" || b == "clang++" || b == "gcc" || b == "g++" || b == "cc" || b == "c++"
     || strStartsWith(b, "clang-") || strStartsWith(b, "clang++-")
     || strStartsWith(b, "gcc-") || strStartsWith(b, "g++-")
@@ -5608,6 +5621,94 @@ def runInlineSource(
     }
 }
 
+def evalShouldUseNative(opts: CliOpts): Bool =
+    opts.optNative
+    || opts.optDebug
+    || opts.optVerifiedOpt
+    || opts.optContracts != "erase"
+    || match opts.optLevel { Some(_) -> true, None -> false }
+
+def runInlineSourceInterp(
+    virtName: String,
+    code: String,
+    appArgs: List String,
+    opts: CliOpts,
+    optLevel: String
+): Result Int String = {
+    diagReset();
+    let (rootSpec, extSpecs, _, _) = resolveScriptEnv(".", Some("."), opts)?;
+    let rawDefs = loadSingleSourceProgramWithPkgsNamed(virtName, code, rootSpec, extSpecs, opts.optLibPaths)?;
+    let inf = inferProgram(rawDefs)?;
+    let coreProg = lowerToCoreOptMode(inf, false, false, "erase")?;
+    match interpCheckProgramSupported(coreProg) {
+        Some(_) -> runInlineSource(virtName, code, appArgs, opts, optLevel),
+        None -> {
+    let interpArgs = Cons(virtName, appArgs);
+    match runCoreProgramInterp(coreProg, interpArgs) {
+        Ok((mainVal, mainRetTy, scriptLastOpt)) -> {
+            match mainRetTy {
+                TyCon("Int") -> match mainVal { VInt(rc) -> Ok(rc), _ -> Ok(0) },
+                TyComp(TyComp(TyCon("std.result.Result"), _), _) -> match mainVal {
+                    VData(_, 0, _) -> {
+                        match scriptLastOpt {
+                            Some((lv, lty)) -> match lty {
+                                TyVoid -> (),
+                                _ -> printLn(formatVal(coreProg.coreAdtReg, lv)),
+                            },
+                            None -> (),
+                        };
+                        Ok(0)
+                    },
+                    VData(_, 1, Cons(VStr(msg), Nil)) -> {
+                        eprintLn("error: " + msg);
+                        Ok(1)
+                    },
+                    VData(_, 1, _) -> {
+                        eprintLn("error: main returned Err");
+                        Ok(1)
+                    },
+                    _ -> Ok(0),
+                },
+                TyComp(TyCon("std.option.Option"), _) -> match mainVal {
+                    VData(_, 0, _) -> {
+                        eprintLn("error: main returned None");
+                        Ok(1)
+                    },
+                    _ -> {
+                        match scriptLastOpt {
+                            Some((lv, lty)) -> match lty {
+                                TyVoid -> (),
+                                _ -> printLn(formatVal(coreProg.coreAdtReg, lv)),
+                            },
+                            None -> (),
+                        };
+                        Ok(0)
+                    },
+                },
+                _ -> {
+                    match scriptLastOpt {
+                        Some((lv, lty)) -> match lty {
+                            TyVoid -> (),
+                            _ -> printLn(formatVal(coreProg.coreAdtReg, lv)),
+                        },
+                        None -> (),
+                    };
+                    Ok(0)
+                },
+            }
+        },
+        Err(InterpExit(rc)) -> Ok(rc),
+        Err(InterpRuntimeErr(msg)) -> {
+            eprintLn("error: " + msg);
+            Ok(1)
+        },
+        Err(InterpUnsupportedExtern(_)) ->
+            runInlineSource(virtName, code, appArgs, opts, optLevel),
+    }
+        },
+    }
+}
+
 def runEvalSubcmd(opts: CliOpts, optLevel: String): Result Int String =
     match opts.optSubArgs {
         Nil -> Err("missing code argument (usage: geisha eval [options] '<code>'|'-' [args...])"),
@@ -5621,9 +5722,18 @@ def runEvalSubcmd(opts: CliOpts, optLevel: String): Result Int String =
                     let s = readStdinAll()?;
                     ("<stdin>", s)
                 } else ("<eval>", codeArg);
-            runInlineSource(virtName, code, appArgs, opts, optLevel)
+            if (evalShouldUseNative(opts)) {
+                runInlineSource(virtName, code, appArgs, opts, optLevel)
+            } else {
+                runInlineSourceInterp(virtName, code, appArgs, opts, optLevel)
+            }
         },
     }
+
+def runReplSubcmd(opts: CliOpts): Result Int String = {
+    let (rootSpec, extSpecs, _, _) = resolveScriptEnv(".", Some("."), opts)?;
+    runRepl(rootSpec, extSpecs, opts.optLibPaths)
+}
 
 def printUsage(): Void = {
     printLn("geisha — Self-hosting Geisha compiler & decentralized package manager");
@@ -5639,7 +5749,8 @@ def printUsage(): Void = {
     printLn("  geisha check [file.gsa]        Fast frontend type/exhaustiveness/Send check (--json)");
     printLn("  geisha verify [file.gsa]       SMT static contract & safety verifier (--fn <name> --all --json --solver z3 --timeout 5000 --no-implicit)");
     printLn("  geisha run [--watch] [file.gsa|-] [args..] Build & run project or cached standalone script (or '-' for stdin)");
-    printLn("  geisha eval [opts] '<code>'|'-' [args..] Evaluate inline or stdin Geisha script (cached)");
+    printLn("  geisha eval [opts] '<code>'|'-' [args..] Evaluate inline or stdin Geisha snippet (fast interpreter; --native for LLVM)");
+    printLn("  geisha repl [opts]             Start interactive stateful Geisha REPL (also default when run with no arguments)");
     printLn("  geisha test [--watch] [--doc]  Build & run project test suite (tests/*.gsa) or doctests (`--doc`), with --contracts=check by default");
     printLn("  geisha bench [file|filter]     Run microbenchmarks (--iters N --warmup N --rounds N --filter <pat> --json)");
     printLn("  geisha doc [module|file]       Inspect API signatures or generate static HTML/JSON docs (--html, --out <dir>, --json, --all)");
@@ -5675,7 +5786,8 @@ def printUsage(): Void = {
     printLn("  --runtime <path>               Path to libgeisha_runtime.a or wasm_rt.o");
     printLn("  --single-cgu                   Emit a single monolithic LLVM IR unit instead of per-module CGUs");
     printLn("  --no-cache                     Bypass incremental CGU/native/project object caches");
-    printLn("  --no-project                   Ignore enclosing geisha.toml when running standalone scripts or eval");
+    printLn("  --no-project                   Ignore enclosing geisha.toml when running standalone scripts, eval, or repl");
+    printLn("  --native                       Force native LLVM compilation for `geisha eval`");
     printLn("  -h, --help                     Show this help message")
 }
 
@@ -6140,6 +6252,7 @@ def runDriver(): Result Int String = {
                 }
             },
             Some("eval") -> runEvalSubcmd(opts, effOptLevel),
+            Some("repl") -> runReplSubcmd(opts),
             Some("cache") -> cmdCache(opts.optSubArgs),
             Some("test") ->
                 if (opts.optWatch) {
@@ -6166,10 +6279,9 @@ def runDriver(): Result Int String = {
             Some("lsp") -> cmdLsp(opts.optSubArgs),
             Some(other) -> Err("unknown subcommand: " + other),
             None -> {
-                let inputFile = match opts.optInput {
-                    Some(p) -> p,
-                    None -> returnDriverErr("No input .gsa file specified (run 'geisha --help' for usage)")?,
-                };
+                match opts.optInput {
+                    None -> runReplSubcmd(opts),
+                    Some(inputFile) -> {
                 let isWasm = opts.optTarget == "wasm32";
                 let isWasmGc = opts.optTarget == "wasm-gc";
                 let isJs = opts.optTarget == "js";
@@ -6287,6 +6399,8 @@ def runDriver(): Result Int String = {
                     let _ = emitNativeExecutableFromCgus(cgus, outBin, plainTc, opts.optRuntime, defaultGlobalCacheDir(), effOptLevel, opts.optDebug, opts.optNoCache)?;
                     Ok(0)
                 }
+                }
+                    },
                 }
             },
         }

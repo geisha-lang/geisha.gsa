@@ -4,7 +4,7 @@ use std.option.{Option, Some, None}
 use std.list.{listRev, listAppend, listLen}
 use std.control.{fmap, (>>=)}
 use std.vec.{Vec, vecNew, vecPush, vecLen, vecGetOr}
-use std.map.{Map, mapNew, mapGet, mapInsert, mapContains}
+use std.map.{Map, mapNew, mapGet, mapInsert, mapContains, mapKeys}
 use std.str.{intToStr, strStartsWith}
 use ast.{
     Type, TyVoid, TyVar, TyCon, TyArr, TyTuple, TyComp, isModeVarName,
@@ -292,10 +292,20 @@ def rewriteCallsInTerm(ctx: KCtx, tm: TaggedTerm, discovered: Cell (List Instant
         TmTuple(es) -> MkTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmTuple(rewriteTermList(ctx, es, discovered)) },
         TmBlock(es) -> MkTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmBlock(rewriteTermList(ctx, es, discovered)) },
         TmMakeCls(vd, cls, body) -> MkTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmMakeCls(vd, cls, rewriteCallsInTerm(ctx, body, discovered)) },
-        TmApplyCls(c, args) -> MkTerm {
-            tspan: tm.tspan,
-            tscm: tm.tscm,
-            tnode: TmApplyCls(rewriteCallsInTerm(ctx, c, discovered), rewriteTermList(ctx, args, discovered)),
+        TmApplyCls(c, args) -> {
+            let rc = rewriteCallsInTerm(ctx, c, discovered);
+            let rargs = rewriteTermList(ctx, args, discovered);
+            if (strLen(cellGet(gMonoReplEntry)) > 0) {
+                let calleeTy = schemeBody(rc.tscm);
+                if (isTypeConcrete(calleeTy)) {
+                    discoverReplClosureSpecs(ctx, calleeTy, discovered)
+                } else ()
+            } else ();
+            MkTerm {
+                tspan: tm.tspan,
+                tscm: tm.tscm,
+                tnode: TmApplyCls(rc, rargs),
+            }
         },
         TmApplyDir(calleeDecl, rawArgs) -> {
             let args = rewriteTermList(ctx, rawArgs, discovered);
@@ -717,9 +727,39 @@ def sanitizeVarDecls(vds: List VarDecl): List VarDecl = {
 
 def buildSpecializedFunDef(orig: FunDef, newName: String, sub: Map String Type, fnRename: Map String String): FunDef = {
     let specTy = defaultPhantomType(applyExplicitSubst(schemeBody(orig.fnScm), sub));
-    let specParams = sanitizeVarDecls(specializeVarDecls(orig.fnParams, sub));
-    let specFvs = sanitizeVarDecls(specializeVarDecls(orig.fnFvs, sub));
-    let specBody = sanitizePhantomTerm(specializeTerm(orig.fnBody, sub, fnRename));
+    let sub2: Map String Type = mapNew();
+    let sks = mapKeys(sub);
+    let sn = vecLen(sks);
+    let si = cellNew(0);
+    while (cellGet(si) < sn) {
+        let k = vecGetOr(sks, cellGet(si), "");
+        match mapGet(sub, k) {
+            Some(v) -> mapInsert(sub2, k, v),
+            None -> (),
+        };
+        cellSet(si, cellGet(si) + 1)
+    };
+    match specTy {
+        TyArr(_, specParamTys, specRetTy) -> {
+            let cp = cellNew(orig.fnParams);
+            let cs = cellNew(specParamTys);
+            while (match (cellGet(cp), cellGet(cs)) { (Cons(_, _), Cons(_, _)) -> true, _ -> false }) {
+                match (cellGet(cp), cellGet(cs)) {
+                    (Cons(p, rp), Cons(sp, rs)) -> {
+                        unifyTypesInto(schemeBody(p.vscm), sp, sub2);
+                        cellSet(cp, rp);
+                        cellSet(cs, rs)
+                    },
+                    _ -> (),
+                }
+            };
+            unifyTypesInto(schemeBody(orig.fnBody.tscm), specRetTy, sub2)
+        },
+        _ -> (),
+    };
+    let specParams = sanitizeVarDecls(specializeVarDecls(orig.fnParams, sub2));
+    let specFvs = sanitizeVarDecls(specializeVarDecls(orig.fnFvs, sub2));
+    let specBody = sanitizePhantomTerm(specializeTerm(orig.fnBody, sub2, fnRename));
     MkFunDef {
         fnName: newName,
         fnSpan: orig.fnSpan,
@@ -797,6 +837,13 @@ def materializeSpecialization(ctx: KCtx, inst: Instantiation): List String =
                                     let specCls = buildSpecializedFunDef(clsDef, specClsId, sub, fnRename);
                                     mapInsert(ctx.kTopDirect, specClsId, specClsId);
                                     mapInsert(ctx.kGlobalFns, specClsId, specCls);
+                                    if (strLen(cellGet(gMonoReplEntry)) > 0) {
+                                        let origCid = match mapGet(cellGet(gMonoReplOrigClosure), cid) {
+                                            Some(oc) -> oc,
+                                            None -> cid,
+                                        };
+                                        mapInsert(cellGet(gMonoReplOrigClosure), specClsId, origCid)
+                                    } else ();
                                     vecPush(ctx.kAllFnNames, specClsId);
                                     cellSet(createdRev, Cons(specClsId, cellGet(createdRev)))
                                 },
@@ -1281,7 +1328,815 @@ def isUserSourceFileForSeed(fileId: Int): Bool =
         None -> false,
     }
 
+pub def gMonoReplEntry: Cell String = cellNew("")
+pub def gMonoReplDeclGen: Cell Int = cellNew(0)
+pub def gMonoReplTemplates: Cell (Map String FunDef) = cellNew(mapNew())
+pub def gMonoReplLifted: Cell (Map String (List String)) = cellNew(mapNew())
+pub def gMonoReplOrigClosure: Cell (Map String String) = cellNew(mapNew())
+pub def gMonoReplLiveClosures: Cell (List (String, Int, List (String, Type))) = cellNew(Nil)
+pub def gMonoReplLiveClosureTypes: Cell (List (String, Int, Type)) = cellNew(Nil)
+pub def gMonoReplGlobalTypes: Cell (Map String (Map String Type)) = cellNew(mapNew())
+pub def gMonoReplClosureOwnSpec: Cell (Map String String) = cellNew(mapNew())
+pub def gMonoReplSpecDispatch: Cell (Map String String) = cellNew(mapNew())
+
+def collectTermGlobalTyVarsInto(tm: TaggedTerm, outRev: Cell (List String)): Void = match tm.tnode {
+    TmGlobalVar(_) -> collectTyVarsInto(schemeBody(tm.tscm), outRev),
+    TmTuple(ts) -> collectTermListGlobalTyVarsInto(ts, outRev),
+    TmBlock(ts) -> collectTermListGlobalTyVarsInto(ts, outRev),
+    TmMakeCls(_, _, body) -> collectTermGlobalTyVarsInto(body, outRev),
+    TmApplyCls(c, args) -> { collectTermGlobalTyVarsInto(c, outRev); collectTermListGlobalTyVarsInto(args, outRev) },
+    TmApplyDir(_, args) -> collectTermListGlobalTyVarsInto(args, outRev),
+    TmBin(_, l, r) -> { collectTermGlobalTyVarsInto(l, outRev); collectTermGlobalTyVarsInto(r, outRev) },
+    TmUn(_, e) -> collectTermGlobalTyVarsInto(e, outRev),
+    TmLet(_, rhs, bd) -> { collectTermGlobalTyVarsInto(rhs, outRev); collectTermGlobalTyVarsInto(bd, outRev) },
+    TmIf(c, t, e) -> { collectTermGlobalTyVarsInto(c, outRev); collectTermGlobalTyVarsInto(t, outRev); collectTermGlobalTyVarsInto(e, outRev) },
+    TmWhile(c, b) -> { collectTermGlobalTyVarsInto(c, outRev); collectTermGlobalTyVarsInto(b, outRev) },
+    TmMatch(sc, arms) -> {
+        collectTermGlobalTyVarsInto(sc, outRev);
+        let ca = cellNew(arms);
+        while (match cellGet(ca) { Nil -> false, _ -> true }) {
+            match cellGet(ca) {
+                Cons(a, r) -> {
+                    match a.caGuard { Some(g) -> collectTermGlobalTyVarsInto(g, outRev), None -> () };
+                    collectTermGlobalTyVarsInto(a.caBody, outRev);
+                    cellSet(ca, r)
+                },
+                Nil -> (),
+            }
+        }
+    },
+    TmMakeData(_, _, args, _, _) -> collectTermListGlobalTyVarsInto(args, outRev),
+    TmGetTag(e) -> collectTermGlobalTyVarsInto(e, outRev),
+    _ -> (),
+}
+
+def collectTermListGlobalTyVarsInto(ts: List TaggedTerm, outRev: Cell (List String)): Void = {
+    let c = cellNew(ts);
+    while (match cellGet(c) { Nil -> false, _ -> true }) {
+        match cellGet(c) {
+            Cons(h, r) -> { collectTermGlobalTyVarsInto(h, outRev); cellSet(c, r) },
+            Nil -> (),
+        }
+    }
+}
+
+def unifyTermGlobalVarsInto(tm: TaggedTerm, globalTys: Map String Type, sub: Map String Type): Void = match tm.tnode {
+    TmGlobalVar(gname) -> match mapGet(globalTys, gname) {
+        Some(gty) -> unifyTypesInto(schemeBody(tm.tscm), gty, sub),
+        None -> (),
+    },
+    TmTuple(ts) -> unifyTermListGlobalVarsInto(ts, globalTys, sub),
+    TmBlock(ts) -> unifyTermListGlobalVarsInto(ts, globalTys, sub),
+    TmMakeCls(_, _, body) -> unifyTermGlobalVarsInto(body, globalTys, sub),
+    TmApplyCls(c, args) -> { unifyTermGlobalVarsInto(c, globalTys, sub); unifyTermListGlobalVarsInto(args, globalTys, sub) },
+    TmApplyDir(_, args) -> unifyTermListGlobalVarsInto(args, globalTys, sub),
+    TmBin(_, l, r) -> { unifyTermGlobalVarsInto(l, globalTys, sub); unifyTermGlobalVarsInto(r, globalTys, sub) },
+    TmUn(_, e) -> unifyTermGlobalVarsInto(e, globalTys, sub),
+    TmLet(_, rhs, bd) -> { unifyTermGlobalVarsInto(rhs, globalTys, sub); unifyTermGlobalVarsInto(bd, globalTys, sub) },
+    TmIf(c, t, e) -> { unifyTermGlobalVarsInto(c, globalTys, sub); unifyTermGlobalVarsInto(t, globalTys, sub); unifyTermGlobalVarsInto(e, globalTys, sub) },
+    TmWhile(c, b) -> { unifyTermGlobalVarsInto(c, globalTys, sub); unifyTermGlobalVarsInto(b, globalTys, sub) },
+    TmMatch(sc, arms) -> {
+        unifyTermGlobalVarsInto(sc, globalTys, sub);
+        let ca = cellNew(arms);
+        while (match cellGet(ca) { Nil -> false, _ -> true }) {
+            match cellGet(ca) {
+                Cons(a, r) -> {
+                    match a.caGuard { Some(g) -> unifyTermGlobalVarsInto(g, globalTys, sub), None -> () };
+                    unifyTermGlobalVarsInto(a.caBody, globalTys, sub);
+                    cellSet(ca, r)
+                },
+                Nil -> (),
+            }
+        }
+    },
+    TmMakeData(_, _, args, _, _) -> unifyTermListGlobalVarsInto(args, globalTys, sub),
+    TmGetTag(e) -> unifyTermGlobalVarsInto(e, globalTys, sub),
+    _ -> (),
+}
+
+def unifyTermListGlobalVarsInto(ts: List TaggedTerm, globalTys: Map String Type, sub: Map String Type): Void = {
+    let c = cellNew(ts);
+    while (match cellGet(c) { Nil -> false, _ -> true }) {
+        match cellGet(c) {
+            Cons(h, r) -> { unifyTermGlobalVarsInto(h, globalTys, sub); cellSet(c, r) },
+            Nil -> (),
+        }
+    }
+}
+
+pub def mangleFvTypes(fvTys: List (String, Type)): String = {
+    let out = cellNew("");
+    let first = cellNew(true);
+    let cur = cellNew(fvTys);
+    while (match cellGet(cur) { Nil -> false, _ -> true }) {
+        match cellGet(cur) {
+            Cons((k, t), r) -> {
+                if (!cellGet(first)) cellSet(out, cellGet(out) + ",") else cellSet(first, false);
+                cellSet(out, cellGet(out) + k + "=" + mangleArrSig(t));
+                cellSet(cur, r)
+            },
+            Nil -> (),
+        }
+    };
+    cellGet(out)
+}
+
+pub def mangleArrSig(ty: Type): String = match ty {
+    TyArr(_, ps, r) -> {
+        let out = cellNew("(");
+        let first = cellNew(true);
+        let cur = cellNew(ps);
+        while (match cellGet(cur) { Nil -> false, _ -> true }) {
+            match cellGet(cur) {
+                Cons(p, rp) -> {
+                    if (!cellGet(first)) cellSet(out, cellGet(out) + ",") else cellSet(first, false);
+                    cellSet(out, cellGet(out) + mangleArrSig(p));
+                    cellSet(cur, rp)
+                },
+                Nil -> (),
+            }
+        };
+        cellGet(out) + ")->" + mangleArrSig(r)
+    },
+    TyTuple(es) -> {
+        let out = cellNew("T(");
+        let first = cellNew(true);
+        let cur = cellNew(es);
+        while (match cellGet(cur) { Nil -> false, _ -> true }) {
+            match cellGet(cur) {
+                Cons(e, re) -> {
+                    if (!cellGet(first)) cellSet(out, cellGet(out) + ",") else cellSet(first, false);
+                    cellSet(out, cellGet(out) + mangleArrSig(e));
+                    cellSet(cur, re)
+                },
+                Nil -> (),
+            }
+        };
+        cellGet(out) + ")"
+    },
+    TyComp(b, a) -> mangleArrSig(b) + "<" + mangleArrSig(a) + ">",
+    other -> mangleType(other),
+}
+
+def monoStrListHas(xs: List String, s: String): Bool = match xs {
+    Nil -> false,
+    Cons(h, t) -> if (h == s) true else monoStrListHas(t, s),
+}
+
+def collectTyVarsInto(ty: Type, outRev: Cell (List String)): Void = match ty {
+    TyVar(nm) -> if (!monoStrListHas(cellGet(outRev), nm)) cellSet(outRev, Cons(nm, cellGet(outRev))) else (),
+    TyTuple(es) -> {
+        let cur = cellNew(es);
+        while (match cellGet(cur) { Nil -> false, _ -> true }) {
+            match cellGet(cur) {
+                Cons(e, r) -> { collectTyVarsInto(e, outRev); cellSet(cur, r) },
+                Nil -> (),
+            }
+        }
+    },
+    TyArr(_, ps, r) -> {
+        let cur = cellNew(ps);
+        while (match cellGet(cur) { Nil -> false, _ -> true }) {
+            match cellGet(cur) {
+                Cons(p, rp) -> { collectTyVarsInto(p, outRev); cellSet(cur, rp) },
+                Nil -> (),
+            }
+        };
+        collectTyVarsInto(r, outRev)
+    },
+    TyComp(b, a) -> { collectTyVarsInto(b, outRev); collectTyVarsInto(a, outRev) },
+    _ -> (),
+}
+
+def constraintMentionsAnyVar(c: ConstraintSpec, vars: List String): Bool = {
+    let hit = cellNew(false);
+    let cur = cellNew(c.typeArgs);
+    while (match cellGet(cur) { Nil -> false, _ -> !cellGet(hit) }) {
+        match cellGet(cur) {
+            Cons(ta, r) -> {
+                let tvRev: Cell (List String) = cellNew(Nil);
+                collectTyVarsInto(ta, tvRev);
+                let ct = cellNew(cellGet(tvRev));
+                while (match cellGet(ct) { Nil -> false, _ -> !cellGet(hit) }) {
+                    match cellGet(ct) {
+                        Cons(v, rv) -> {
+                            if (monoStrListHas(vars, v)) cellSet(hit, true) else ();
+                            cellSet(ct, rv)
+                        },
+                        Nil -> (),
+                    }
+                };
+                cellSet(cur, r)
+            },
+            Nil -> (),
+        }
+    };
+    cellGet(hit)
+}
+
+def filterConstraintsForVars(cs: List ConstraintSpec, vars: List String): List ConstraintSpec = {
+    let outRev: Cell (List ConstraintSpec) = cellNew(Nil);
+    let cur = cellNew(cs);
+    while (match cellGet(cur) { Nil -> false, _ -> true }) {
+        match cellGet(cur) {
+            Cons(c, r) -> {
+                if (constraintMentionsAnyVar(c, vars)) cellSet(outRev, Cons(c, cellGet(outRev))) else ();
+                cellSet(cur, r)
+            },
+            Nil -> (),
+        }
+    };
+    listRev(cellGet(outRev))
+}
+
+def lookupFvRunTy(fvTys: List (String, Type), name: String): Option Type = match fvTys {
+    Nil -> None,
+    Cons((k, t), r) -> if (k == name) Some(t) else lookupFvRunTy(r, name),
+}
+
+def tryDiscoverOneReplClosure(
+    ctx: KCtx,
+    rawEntryName: String,
+    clsGen: Int,
+    fvTys: List (String, Type),
+    calleeTy: Type,
+    sig: String,
+    discovered: Cell (List Instantiation)
+): Void = {
+    let entryName = match mapGet(cellGet(gMonoReplOrigClosure), rawEntryName) {
+        Some(oc) -> oc,
+        None -> rawEntryName,
+    };
+    let genSuffix = "@g" + intToStr(clsGen);
+    let tplKey =
+        if (mapContains(ctx.kGlobalFns, entryName + genSuffix)) entryName + genSuffix
+        else entryName;
+    let fvSig = mangleFvTypes(fvTys);
+    let dispKey = entryName + genSuffix + "@" + sig + "@" + fvSig;
+    if (!mapContains(cellGet(gMonoReplSpecDispatch), dispKey)) {
+        match mapGet(ctx.kGlobalFns, tplKey) {
+            Some(orig) -> {
+                let tparams = schemeTypeParams(orig.fnScm);
+                let origTy = schemeBody(orig.fnScm);
+                match tparams {
+                    Cons(_, _) -> {
+                        let sub: Map String Type = mapNew();
+                        unifyTypesInto(origTy, calleeTy, sub);
+                        let cfv = cellNew(orig.fnFvs);
+                        while (match cellGet(cfv) { Nil -> false, _ -> true }) {
+                            match cellGet(cfv) {
+                                Cons(fvd, rf) -> {
+                                    match lookupFvRunTy(fvTys, fvd.vname) {
+                                        Some(rty) -> unifyTypesInto(schemeBody(fvd.vscm), rty, sub),
+                                        None -> (),
+                                    };
+                                    cellSet(cfv, rf)
+                                },
+                                Nil -> (),
+                            }
+                        };
+                        match mapGet(cellGet(gMonoReplGlobalTypes), intToStr(clsGen)) {
+                            Some(genGlobalTys) -> unifyTermGlobalVarsInto(orig.fnBody, genGlobalTys, sub),
+                            None -> (),
+                        };
+                        let argsRev: Cell (List Type) = cellNew(Nil);
+                        let ok = cellNew(true);
+                        let ct = cellNew(tparams);
+                        while (match cellGet(ct) { Nil -> false, _ -> cellGet(ok) }) {
+                            match cellGet(ct) {
+                                Cons(tv, rt) -> {
+                                    match mapGet(sub, tv) {
+                                        Some(at) if (isTypeConcrete(at)) ->
+                                            cellSet(argsRev, Cons(at, cellGet(argsRev))),
+                                        _ -> cellSet(ok, false),
+                                    };
+                                    cellSet(ct, rt)
+                                },
+                                Nil -> (),
+                            }
+                        };
+                        if (cellGet(ok)) {
+                            let instArgs = listRev(cellGet(argsRev));
+                            let appliedTy = applyExplicitSubst(origTy, sub);
+                            if (mangleArrSig(appliedTy) == sig) {
+                                let csOk = cellNew(true);
+                                let cc = cellNew(schemeConstraints(orig.fnScm));
+                                while (match cellGet(cc) { Nil -> false, _ -> cellGet(csOk) }) {
+                                    match cellGet(cc) {
+                                        Cons(c, rc) -> {
+                                            let concC = MkConstraint {
+                                                conceptName: c.conceptName,
+                                                typeArgs: applySubstToTypeList(c.typeArgs, sub),
+                                            };
+                                            if (!canSatisfyConcreteConstraintCore(ctx, concC, 0)) cellSet(csOk, false) else ();
+                                            cellSet(cc, rc)
+                                        },
+                                        Nil -> (),
+                                    }
+                                };
+                                if (cellGet(csOk)) {
+                                    let inst = mkInst(tplKey, instArgs);
+                                    mapInsert(cellGet(gMonoReplSpecDispatch), dispKey, inst.instMangled);
+                                    cellSet(discovered, Cons(inst, cellGet(discovered)))
+                                } else ()
+                            } else ()
+                        } else ()
+                    },
+                    Nil -> (),
+                }
+            },
+            None -> (),
+        }
+    } else ()
+}
+
+def prefixBeforeFirstDot(s: String): String = {
+    let n = strLen(s);
+    let i = cellNew(0);
+    let found = cellNew(-1);
+    while (cellGet(i) < n && cellGet(found) < 0) {
+        if (strByteAt(s, cellGet(i)) == 46) cellSet(found, cellGet(i)) else ();
+        cellSet(i, cellGet(i) + 1)
+    };
+    if (cellGet(found) > 0) strSlice(s, 0, cellGet(found)) else s
+}
+
+def discoverReplClosureSpecs(ctx: KCtx, calleeTy: Type, discovered: Cell (List Instantiation)): Void = {
+    let sig = mangleArrSig(calleeTy);
+    let savedLift = cellGet(gMonoReplLifted);
+    let cur = cellNew(cellGet(gMonoReplLiveClosures));
+    while (match cellGet(cur) { Nil -> false, _ -> true }) {
+        match cellGet(cur) {
+            Cons((entryName, clsGen, fvTys), r) -> {
+                tryDiscoverOneReplClosure(ctx, entryName, clsGen, fvTys, calleeTy, sig, discovered);
+                let inners = collectTransitiveClosures(ctx.kLiftedClosures, entryName);
+                let ci = cellNew(inners);
+                while (match cellGet(ci) { Nil -> false, _ -> true }) {
+                    match cellGet(ci) {
+                        Cons(innerNm, ri) -> {
+                            tryDiscoverOneReplClosure(ctx, innerNm, clsGen, fvTys, calleeTy, sig, discovered);
+                            cellSet(ci, ri)
+                        },
+                        Nil -> (),
+                    }
+                };
+                // Also check sibling/nested closures lifted under the same root function & generation (e.g. `make(2)(5)`)
+                let rootFn = prefixBeforeFirstDot(entryName);
+                let liftKey = rootFn + "@g" + intToStr(clsGen);
+                match mapGet(savedLift, liftKey) {
+                    Some(sibs) -> {
+                        let cs = cellNew(sibs);
+                        while (match cellGet(cs) { Nil -> false, _ -> true }) {
+                            match cellGet(cs) {
+                                Cons(sibNm, rs) -> {
+                                    if (sibNm != entryName) {
+                                        tryDiscoverOneReplClosure(ctx, sibNm, clsGen, fvTys, calleeTy, sig, discovered)
+                                    } else ();
+                                    cellSet(cs, rs)
+                                },
+                                Nil -> (),
+                            }
+                        }
+                    },
+                    None -> (),
+                };
+                cellSet(cur, r)
+            },
+            Nil -> (),
+        }
+    }
+}
+
+def collectVarDeclTyVarsInto(vds: List VarDecl, outRev: Cell (List String)): Void = {
+    let cur = cellNew(vds);
+    while (match cellGet(cur) { Nil -> false, _ -> true }) {
+        match cellGet(cur) {
+            Cons(vd, r) -> { collectTyVarsInto(schemeBody(vd.vscm), outRev); cellSet(cur, r) },
+            Nil -> (),
+        }
+    }
+}
+
+def collectTermMakeClsEntriesInto(tm: TaggedTerm, out: Cell (List String)): Void = match tm.tnode {
+    TmTuple(es) -> collectTermListMakeClsEntriesInto(es, out),
+    TmBlock(es) -> collectTermListMakeClsEntriesInto(es, out),
+    TmMakeCls(_, cls, body) -> {
+        if (!monoStrListHas(cellGet(out), cls.clsEntry)) cellSet(out, Cons(cls.clsEntry, cellGet(out))) else ();
+        collectTermMakeClsEntriesInto(body, out)
+    },
+    TmApplyCls(c, args) -> { collectTermMakeClsEntriesInto(c, out); collectTermListMakeClsEntriesInto(args, out) },
+    TmApplyDir(_, args) -> collectTermListMakeClsEntriesInto(args, out),
+    TmBin(_, l, r) -> { collectTermMakeClsEntriesInto(l, out); collectTermMakeClsEntriesInto(r, out) },
+    TmUn(_, e) -> collectTermMakeClsEntriesInto(e, out),
+    TmLet(_, v, b) -> { collectTermMakeClsEntriesInto(v, out); collectTermMakeClsEntriesInto(b, out) },
+    TmIf(c, t, e) -> { collectTermMakeClsEntriesInto(c, out); collectTermMakeClsEntriesInto(t, out); collectTermMakeClsEntriesInto(e, out) },
+    TmWhile(c, b) -> { collectTermMakeClsEntriesInto(c, out); collectTermMakeClsEntriesInto(b, out) },
+    TmMatch(s, arms) -> {
+        collectTermMakeClsEntriesInto(s, out);
+        let cur = cellNew(arms);
+        while (match cellGet(cur) { Nil -> false, _ -> true }) {
+            match cellGet(cur) {
+                Cons(a, r) -> {
+                    match a.caGuard { Some(g) -> collectTermMakeClsEntriesInto(g, out), None -> () };
+                    collectTermMakeClsEntriesInto(a.caBody, out);
+                    cellSet(cur, r)
+                },
+                Nil -> (),
+            }
+        }
+    },
+    TmMakeData(_, _, args, _, _) -> collectTermListMakeClsEntriesInto(args, out),
+    TmGetTag(e) -> collectTermMakeClsEntriesInto(e, out),
+    _ -> (),
+}
+
+def collectTermListMakeClsEntriesInto(ts: List TaggedTerm, out: Cell (List String)): Void = {
+    let cur = cellNew(ts);
+    while (match cellGet(cur) { Nil -> false, _ -> true }) {
+        match cellGet(cur) {
+            Cons(t, r) -> { collectTermMakeClsEntriesInto(t, out); cellSet(cur, r) },
+            Nil -> (),
+        }
+    }
+}
+
+def collectTermCalledFnsInto(tm: TaggedTerm, out: Map String Bool): Void = match tm.tnode {
+    TmVar(nm) -> mapInsert(out, nm, true),
+    TmGlobalVar(nm) -> mapInsert(out, nm, true),
+    TmTuple(es) -> collectTermListCalledFnsInto(es, out),
+    TmBlock(es) -> collectTermListCalledFnsInto(es, out),
+    TmMakeCls(_, cls, body) -> {
+        mapInsert(out, cls.clsEntry, true);
+        collectTermCalledFnsInto(body, out)
+    },
+    TmApplyCls(c, args) -> { collectTermCalledFnsInto(c, out); collectTermListCalledFnsInto(args, out) },
+    TmApplyDir(vd, args) -> { mapInsert(out, vd.vname, true); collectTermListCalledFnsInto(args, out) },
+    TmBin(_, l, r) -> { collectTermCalledFnsInto(l, out); collectTermCalledFnsInto(r, out) },
+    TmUn(_, e) -> collectTermCalledFnsInto(e, out),
+    TmLet(_, v, b) -> { collectTermCalledFnsInto(v, out); collectTermCalledFnsInto(b, out) },
+    TmIf(c, t, e) -> { collectTermCalledFnsInto(c, out); collectTermCalledFnsInto(t, out); collectTermCalledFnsInto(e, out) },
+    TmWhile(c, b) -> { collectTermCalledFnsInto(c, out); collectTermCalledFnsInto(b, out) },
+    TmMatch(s, arms) -> {
+        collectTermCalledFnsInto(s, out);
+        let cur = cellNew(arms);
+        while (match cellGet(cur) { Nil -> false, _ -> true }) {
+            match cellGet(cur) {
+                Cons(a, r) -> {
+                    match a.caGuard { Some(g) -> collectTermCalledFnsInto(g, out), None -> () };
+                    collectTermCalledFnsInto(a.caBody, out);
+                    cellSet(cur, r)
+                },
+                Nil -> (),
+            }
+        }
+    },
+    TmMakeData(_, _, args, _, _) -> collectTermListCalledFnsInto(args, out),
+    TmGetTag(e) -> collectTermCalledFnsInto(e, out),
+    _ -> (),
+}
+
+def collectTermListCalledFnsInto(ts: List TaggedTerm, out: Map String Bool): Void = {
+    let cur = cellNew(ts);
+    while (match cellGet(cur) { Nil -> false, _ -> true }) {
+        match cellGet(cur) {
+            Cons(t, r) -> { collectTermCalledFnsInto(t, out); cellSet(cur, r) },
+            Nil -> (),
+        }
+    }
+}
+
+def isMonoEntryTarget(fnm: String): Bool = {
+    let re = cellGet(gMonoReplEntry);
+    fnm == "main" || (strLen(re) > 0 && (fnm == re || strStartsWith(fnm, re + ".")))
+}
+
 pub def runMonomorphizationWorklist(ctx: KCtx): (Map String FunDef, List String, List GlobalValDef) = {
+    let re = cellGet(gMonoReplEntry);
+    if (strLen(re) > 0) {
+        cellSet(gMonoReplSpecDispatch, mapNew());
+        cellSet(gMonoReplClosureOwnSpec, mapNew());
+        // Inject previously saved REPL closure templates into kGlobalFns / kLiftedClosures
+        let curGen = cellGet(gMonoReplDeclGen);
+        let genSuffix = "@g" + intToStr(curGen);
+        let savedTpl = cellGet(gMonoReplTemplates);
+        let tks = mapKeys(savedTpl);
+        let tn = vecLen(tks);
+        let ti = cellNew(0);
+        while (cellGet(ti) < tn) {
+            let k = vecGetOr(tks, cellGet(ti), "");
+            if (!mapContains(ctx.kGlobalFns, k)) {
+                match mapGet(savedTpl, k) {
+                    Some(fd) -> mapInsert(ctx.kGlobalFns, k, fd),
+                    None -> (),
+                }
+            } else ();
+            cellSet(ti, cellGet(ti) + 1)
+        };
+        let savedLift = cellGet(gMonoReplLifted);
+        let lks = mapKeys(savedLift);
+        let ln = vecLen(lks);
+        let li = cellNew(0);
+        while (cellGet(li) < ln) {
+            let k = vecGetOr(lks, cellGet(li), "");
+            if (!mapContains(ctx.kLiftedClosures, k)) {
+                match mapGet(savedLift, k) {
+                    Some(cids) -> mapInsert(ctx.kLiftedClosures, k, cids),
+                    None -> (),
+                }
+            } else ();
+            cellSet(li, cellGet(li) + 1)
+        };
+        // Map lifted children to their parent function so named factories (e.g. `def build(k) = (x) -> tag(x)+k`)
+        // also snapshot their polymorphic lifted closures with parent constraints.
+        let childToParent: Map String String = mapNew();
+        let clks = mapKeys(ctx.kLiftedClosures);
+        let cln = vecLen(clks);
+        let cli = cellNew(0);
+        while (cellGet(cli) < cln) {
+            let pfn = vecGetOr(clks, cellGet(cli), "");
+            match mapGet(ctx.kLiftedClosures, pfn) {
+                Some(cids) -> {
+                    let cc = cellNew(cids);
+                    while (match cellGet(cc) { Nil -> false, _ -> true }) {
+                        match cellGet(cc) {
+                            Cons(cid, rc) -> { mapInsert(childToParent, cid, pfn); cellSet(cc, rc) },
+                            Nil -> (),
+                        }
+                    }
+                },
+                None -> (),
+            };
+            cellSet(cli, cellGet(cli) + 1)
+        };
+        // Snapshot any newly lifted polymorphic closures BEFORE phantom sanitization
+        let nSnap = vecLen(ctx.kAllFnNames);
+        let si = cellNew(0);
+        while (cellGet(si) < nSnap) {
+            let fnm = vecGetOr(ctx.kAllFnNames, cellGet(si), "");
+            let isLifted = strStartsWith(fnm, re + ".") || mapContains(childToParent, fnm);
+            let tplKey = fnm + genSuffix;
+            if (isLifted && !mapContains(savedTpl, tplKey)) {
+                match mapGet(ctx.kGlobalFns, fnm) {
+                    Some(fd) -> {
+                        let origTy = schemeBody(fd.fnScm);
+                        let tvRev: Cell (List String) = cellNew(Nil);
+                        collectTyVarsInto(origTy, tvRev);
+                        collectVarDeclTyVarsInto(fd.fnFvs, tvRev);
+                        collectTermGlobalTyVarsInto(fd.fnBody, tvRev);
+                        let tvs = listRev(cellGet(tvRev));
+                        match tvs {
+                            Cons(_, _) -> {
+                                // Walk up to root parent to collect enclosing constraints
+                                let rootP = cellNew(fnm);
+                                let depth = cellNew(0);
+                                while (cellGet(depth) < 16 && mapContains(childToParent, cellGet(rootP))) {
+                                    match mapGet(childToParent, cellGet(rootP)) {
+                                        Some(p) -> cellSet(rootP, p),
+                                        None -> (),
+                                    };
+                                    cellSet(depth, cellGet(depth) + 1)
+                                };
+                                let parentCs = match mapGet(ctx.kGlobalFns, cellGet(rootP)) {
+                                    Some(pfd) -> schemeConstraints(pfd.fnScm),
+                                    None -> Nil,
+                                };
+                                let fcs = filterConstraintsForVars(parentCs, tvs);
+                                // Transitively snapshot all polymorphic top-level functions AND all nested lifted
+                                // child closures reachable from this closure under immutable names so rebinding
+                                // any direct or indirect dependency (even inside nested lambdas) cannot alter it.
+                                let snapRename: Map String String = mapNew();
+                                let depQueue: Vec String = vecNew();
+                                let depQueued: Map String Bool = mapNew();
+                                let kidSet: Map String Bool = mapNew();
+                                let initCalled: Map String Bool = mapNew();
+                                collectTermCalledFnsInto(fd.fnBody, initCalled);
+                                let iks = mapKeys(initCalled);
+                                let ikn = vecLen(iks);
+                                let iki = cellNew(0);
+                                while (cellGet(iki) < ikn) {
+                                    let d0 = vecGetOr(iks, cellGet(iki), "");
+                                    if (!mapContains(depQueued, d0)) {
+                                        mapInsert(depQueued, d0, true);
+                                        vecPush(depQueue, d0)
+                                    } else ();
+                                    cellSet(iki, cellGet(iki) + 1)
+                                };
+                                let depOrder: Vec String = vecNew();
+                                let kidOrder: Vec String = vecNew();
+                                let dqHead = cellNew(0);
+                                while (cellGet(dqHead) < vecLen(depQueue)) {
+                                    let dep = vecGetOr(depQueue, cellGet(dqHead), "");
+                                    cellSet(dqHead, cellGet(dqHead) + 1);
+                                    if (dep != fnm && !strStartsWith(dep, "__repl_snap_") && !strStartsWith(dep, re + ".")) {
+                                        match mapGet(ctx.kGlobalFns, dep) {
+                                            Some(depFd) -> {
+                                                let depTvs = match schemeTypeParams(depFd.fnScm) {
+                                                    Cons(_, _) -> schemeTypeParams(depFd.fnScm),
+                                                    Nil -> {
+                                                        let tvR: Cell (List String) = cellNew(Nil);
+                                                        collectTyVarsInto(schemeBody(depFd.fnScm), tvR);
+                                                        listRev(cellGet(tvR))
+                                                    },
+                                                };
+                                                let isPolyDep = match depTvs { Cons(_, _) -> true, Nil -> false };
+                                                let isKidDep = mapContains(kidSet, dep);
+                                                if (isPolyDep && !isKidDep) {
+                                                    let snapNm = "__repl_snap_" + re + "_" + dep;
+                                                    if (!mapContains(snapRename, dep)) {
+                                                        mapInsert(snapRename, dep, snapNm);
+                                                        vecPush(depOrder, dep);
+                                                        let directK: Cell (List String) = cellNew(Nil);
+                                                        collectTermMakeClsEntriesInto(depFd.fnBody, directK);
+                                                        let ck0 = cellNew(cellGet(directK));
+                                                        while (match cellGet(ck0) { Nil -> false, _ -> true }) {
+                                                            match cellGet(ck0) {
+                                                                Cons(k0, rk0) -> { mapInsert(kidSet, k0, true); cellSet(ck0, rk0) },
+                                                                Nil -> (),
+                                                            }
+                                                        };
+                                                        let subCalled: Map String Bool = mapNew();
+                                                        collectTermCalledFnsInto(depFd.fnBody, subCalled);
+                                                        let sks = mapKeys(subCalled);
+                                                        let skn = vecLen(sks);
+                                                        let ski = cellNew(0);
+                                                        while (cellGet(ski) < skn) {
+                                                            let sd = vecGetOr(sks, cellGet(ski), "");
+                                                            if (!mapContains(depQueued, sd)) {
+                                                                mapInsert(depQueued, sd, true);
+                                                                vecPush(depQueue, sd)
+                                                            } else ();
+                                                            cellSet(ski, cellGet(ski) + 1)
+                                                        }
+                                                    } else ()
+                                                } else if (isKidDep) {
+                                                    let snapKidNm = "__repl_snap_" + re + "_" + dep;
+                                                    mapInsert(snapRename, dep, snapKidNm);
+                                                    vecPush(kidOrder, dep);
+                                                    let directK: Cell (List String) = cellNew(Nil);
+                                                    collectTermMakeClsEntriesInto(depFd.fnBody, directK);
+                                                    let ck0 = cellNew(cellGet(directK));
+                                                    while (match cellGet(ck0) { Nil -> false, _ -> true }) {
+                                                        match cellGet(ck0) {
+                                                            Cons(k0, rk0) -> { mapInsert(kidSet, k0, true); cellSet(ck0, rk0) },
+                                                            Nil -> (),
+                                                        }
+                                                    };
+                                                    let subCalled: Map String Bool = mapNew();
+                                                    collectTermCalledFnsInto(depFd.fnBody, subCalled);
+                                                    let sks = mapKeys(subCalled);
+                                                    let skn = vecLen(sks);
+                                                    let ski = cellNew(0);
+                                                    while (cellGet(ski) < skn) {
+                                                        let sd = vecGetOr(sks, cellGet(ski), "");
+                                                        if (!mapContains(depQueued, sd)) {
+                                                            mapInsert(depQueued, sd, true);
+                                                            vecPush(depQueue, sd)
+                                                        } else ();
+                                                        cellSet(ski, cellGet(ski) + 1)
+                                                    }
+                                                } else ()
+                                            },
+                                            None -> (),
+                                        }
+                                    } else ()
+                                };
+                                let emptySub: Map String Type = mapNew();
+                                let hasSnaps = vecLen(depOrder) > 0 || vecLen(kidOrder) > 0;
+                                let di = cellNew(0);
+                                while (cellGet(di) < vecLen(depOrder)) {
+                                    let dep = vecGetOr(depOrder, cellGet(di), "");
+                                    match (mapGet(snapRename, dep), mapGet(ctx.kGlobalFns, dep)) {
+                                        (Some(snapNm), Some(depFd)) ->
+                                            if (!mapContains(savedTpl, snapNm)) {
+                                                let snappedDepBody = specializeTerm(depFd.fnBody, emptySub, snapRename);
+                                                let snapScm = match schemeTypeParams(depFd.fnScm) {
+                                                    Cons(_, _) -> depFd.fnScm,
+                                                    Nil -> {
+                                                        let tvR: Cell (List String) = cellNew(Nil);
+                                                        collectTyVarsInto(schemeBody(depFd.fnScm), tvR);
+                                                        let dtvs = listRev(cellGet(tvR));
+                                                        match dtvs {
+                                                            Cons(_, _) -> ScmPolyConstrained(dtvs, schemeConstraints(depFd.fnScm), schemeBody(depFd.fnScm)),
+                                                            Nil -> depFd.fnScm,
+                                                        }
+                                                    },
+                                                };
+                                                let snapDef = MkFunDef {
+                                                    fnName: snapNm,
+                                                    fnSpan: depFd.fnSpan,
+                                                    fnScm: snapScm,
+                                                    fnParams: depFd.fnParams,
+                                                    fnFvs: depFd.fnFvs,
+                                                    fnBody: snappedDepBody,
+                                                };
+                                                mapInsert(savedTpl, snapNm, snapDef);
+                                                mapInsert(ctx.kGlobalFns, snapNm, snapDef);
+                                                let depKids: Cell (List String) = cellNew(Nil);
+                                                collectTermMakeClsEntriesInto(snappedDepBody, depKids);
+                                                let dkids = listRev(cellGet(depKids));
+                                                match dkids {
+                                                    Cons(_, _) -> {
+                                                        mapInsert(savedLift, snapNm, dkids);
+                                                        mapInsert(ctx.kLiftedClosures, snapNm, dkids)
+                                                    },
+                                                    Nil -> (),
+                                                }
+                                            } else (),
+                                        _ -> (),
+                                    };
+                                    cellSet(di, cellGet(di) + 1)
+                                };
+                                let ki = cellNew(0);
+                                while (cellGet(ki) < vecLen(kidOrder)) {
+                                    let dkid = vecGetOr(kidOrder, cellGet(ki), "");
+                                    match (mapGet(snapRename, dkid), mapGet(ctx.kGlobalFns, dkid)) {
+                                        (Some(snapKidNm), Some(kfd)) ->
+                                            if (!mapContains(savedTpl, snapKidNm)) {
+                                                let snappedKidBody = specializeTerm(kfd.fnBody, emptySub, snapRename);
+                                                let snappedKid = MkFunDef {
+                                                    fnName: snapKidNm,
+                                                    fnSpan: kfd.fnSpan,
+                                                    fnScm: kfd.fnScm,
+                                                    fnParams: kfd.fnParams,
+                                                    fnFvs: kfd.fnFvs,
+                                                    fnBody: snappedKidBody,
+                                                };
+                                                mapInsert(savedTpl, snapKidNm, snappedKid);
+                                                mapInsert(ctx.kGlobalFns, snapKidNm, snappedKid);
+                                                let nestedKids: Cell (List String) = cellNew(Nil);
+                                                collectTermMakeClsEntriesInto(snappedKidBody, nestedKids);
+                                                let nkids = listRev(cellGet(nestedKids));
+                                                match nkids {
+                                                    Cons(_, _) -> {
+                                                        mapInsert(savedLift, snapKidNm, nkids);
+                                                        mapInsert(ctx.kLiftedClosures, snapKidNm, nkids)
+                                                    },
+                                                    Nil -> (),
+                                                }
+                                            } else (),
+                                        _ -> (),
+                                    };
+                                    cellSet(ki, cellGet(ki) + 1)
+                                };
+                                let bodySnapped =
+                                    if (hasSnaps) specializeTerm(fd.fnBody, emptySub, snapRename)
+                                    else fd.fnBody;
+                                let tplFd = MkFunDef {
+                                    fnName: tplKey,
+                                    fnSpan: fd.fnSpan,
+                                    fnScm: ScmPolyConstrained(tvs, fcs, origTy),
+                                    fnParams: fd.fnParams,
+                                    fnFvs: fd.fnFvs,
+                                    fnBody: bodySnapped,
+                                };
+                                mapInsert(savedTpl, tplKey, tplFd);
+                                mapInsert(ctx.kGlobalFns, tplKey, tplFd);
+                                // Also preserve raw unsanitized child closures referenced by `TmMakeCls` inside `tplFd`
+                                // so `materializeSpecialization(ctx, mkInst(tplKey, ...))` specializes inner closures too.
+                                let directKids: Cell (List String) = cellNew(Nil);
+                                collectTermMakeClsEntriesInto(bodySnapped, directKids);
+                                let kids = listRev(cellGet(directKids));
+                                match kids {
+                                    Cons(_, _) -> {
+                                        mapInsert(savedLift, tplKey, kids);
+                                        mapInsert(ctx.kLiftedClosures, tplKey, kids);
+                                        let ck = cellNew(kids);
+                                        while (match cellGet(ck) { Nil -> false, _ -> true }) {
+                                            match cellGet(ck) {
+                                                Cons(kid, rk) -> {
+                                                    if (!mapContains(savedTpl, kid)) {
+                                                        match mapGet(ctx.kGlobalFns, kid) {
+                                                            Some(kfd) -> mapInsert(savedTpl, kid, kfd),
+                                                            None -> (),
+                                                        }
+                                                    } else ();
+                                                    cellSet(ck, rk)
+                                                },
+                                                Nil -> (),
+                                            }
+                                        }
+                                    },
+                                    Nil -> match mapGet(ctx.kLiftedClosures, fnm) {
+                                        Some(cids) -> mapInsert(savedLift, tplKey, cids),
+                                        None -> (),
+                                    },
+                                };
+                                let rootKey = cellGet(rootP) + genSuffix;
+                                let prevSibs = match mapGet(savedLift, rootKey) { Some(xs) -> xs, None -> Nil };
+                                if (!monoStrListHas(prevSibs, fnm)) {
+                                    mapInsert(savedLift, rootKey, Cons(fnm, prevSibs))
+                                } else ()
+                            },
+                            Nil -> (),
+                        }
+                    },
+                    None -> (),
+                }
+            } else ();
+            cellSet(si, cellGet(si) + 1)
+        }
+    } else ();
+
     let queue: Vec String = vecNew();
     let qHead = cellNew(0);
     let processed: Map String Bool = mapNew();
@@ -1296,7 +2151,9 @@ pub def runMonomorphizationWorklist(ctx: KCtx): (Map String FunDef, List String,
         match mapGet(ctx.kGlobalFns, fnm) {
             Some(fd) -> match schemeTypeParams(fd.fnScm) {
                 Cons(_, _) -> {
-                    let isUnconstrainedMain = fnm == "main" && match fd.fnScm { ScmPolyConstrained(_, _, _) -> false, _ -> true };
+                    let isUnconstrainedMain =
+                        (strLen(cellGet(gMonoReplEntry)) > 0 && isMonoEntryTarget(fnm))
+                        || (isMonoEntryTarget(fnm) && match fd.fnScm { ScmPolyConstrained(_, _, _) -> false, _ -> true });
                     if (!isUnconstrainedMain) markTransitiveTemplateClosures(ctx.kLiftedClosures, fnm, templateClosures) else ()
                 },
                 Nil -> (),
@@ -1314,7 +2171,7 @@ pub def runMonomorphizationWorklist(ctx: KCtx): (Map String FunDef, List String,
             match mapGet(ctx.kGlobalFns, fnm) {
                 Some(fd) -> {
                     let isMono =
-                        if (fnm == "main") match fd.fnScm { ScmPolyConstrained(_, _, _) -> false, _ -> true }
+                        if (isMonoEntryTarget(fnm)) (strLen(cellGet(gMonoReplEntry)) > 0 || match fd.fnScm { ScmPolyConstrained(_, _, _) -> false, _ -> true })
                         else match schemeTypeParams(fd.fnScm) {
                             Nil -> isTypeConcrete(schemeBody(fd.fnScm)),
                             _ -> false,
@@ -1337,6 +2194,72 @@ pub def runMonomorphizationWorklist(ctx: KCtx): (Map String FunDef, List String,
         } else ();
         cellSet(i, cellGet(i) + 1)
     };
+
+    if (strLen(re) > 0) {
+        let liveDisc: Cell (List Instantiation) = cellNew(Nil);
+        let clt = cellNew(cellGet(gMonoReplLiveClosureTypes));
+        while (match cellGet(clt) { Nil -> false, _ -> true }) {
+            match cellGet(clt) {
+                Cons((targetEntry, targetGen, vt), rt) -> {
+                    if (isTypeConcrete(vt)) {
+                        let sig = mangleArrSig(vt);
+                        let clc = cellNew(cellGet(gMonoReplLiveClosures));
+                        while (match cellGet(clc) { Nil -> false, _ -> true }) {
+                            match cellGet(clc) {
+                                Cons((entryName, clsGen, fvTys), rlc) -> {
+                                    let normEntry = match mapGet(cellGet(gMonoReplOrigClosure), entryName) {
+                                        Some(oc) -> oc,
+                                        None -> entryName,
+                                    };
+                                    if (normEntry == targetEntry && clsGen == targetGen) {
+                                        let fvSig = mangleFvTypes(fvTys);
+                                        let ownKey = targetEntry + "@g" + intToStr(targetGen) + "@" + fvSig;
+                                        let beforeDisc = cellGet(liveDisc);
+                                        tryDiscoverOneReplClosure(ctx, entryName, clsGen, fvTys, vt, sig, liveDisc);
+                                        match cellGet(liveDisc) {
+                                            Cons(inst, rest) if (listLen(cellGet(liveDisc)) > listLen(beforeDisc)) ->
+                                                mapInsert(cellGet(gMonoReplClosureOwnSpec), ownKey, inst.instMangled),
+                                            _ -> match mapGet(cellGet(gMonoReplSpecDispatch), targetEntry + "@g" + intToStr(targetGen) + "@" + sig + "@" + fvSig) {
+                                                Some(sn) -> mapInsert(cellGet(gMonoReplClosureOwnSpec), ownKey, sn),
+                                                None -> match mapGet(cellGet(gMonoReplSpecDispatch), targetEntry + "@g" + intToStr(targetGen) + "@" + sig + "@") {
+                                                    Some(sn) -> mapInsert(cellGet(gMonoReplClosureOwnSpec), ownKey, sn),
+                                                    None -> (),
+                                                },
+                                            },
+                                        }
+                                    } else ();
+                                    cellSet(clc, rlc)
+                                },
+                                Nil -> (),
+                            }
+                        }
+                    } else ();
+                    cellSet(clt, rt)
+                },
+                Nil -> (),
+            }
+        };
+        let cld = cellNew(listRev(cellGet(liveDisc)));
+        while (match cellGet(cld) { Nil -> false, _ -> true }) {
+            match cellGet(cld) {
+                Cons(inst, rd) -> {
+                    if (!mapContains(createdSpecs, inst.instMangled)) {
+                        mapInsert(createdSpecs, inst.instMangled, true);
+                        let created = materializeSpecialization(ctx, inst);
+                        let cc = cellNew(created);
+                        while (match cellGet(cc) { Nil -> false, _ -> true }) {
+                            match cellGet(cc) {
+                                Cons(cnm, rc) -> { vecPush(queue, cnm); cellSet(cc, rc) },
+                                Nil -> (),
+                            }
+                        }
+                    } else ();
+                    cellSet(cld, rd)
+                },
+                Nil -> (),
+            }
+        }
+    } else ();
 
     // Rewrite global value initializers
     let initDiscovered: Cell (List Instantiation) = cellNew(Nil);

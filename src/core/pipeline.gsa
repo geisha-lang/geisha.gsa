@@ -11,7 +11,7 @@ use ast.{
     Type, TyVoid, TyVar, TyCon, TyArr, TyTuple, TyComp,
     Scheme, ScmMono, ScmPoly, ScmPolyConstrained, ScmSlot,
     schemeBody, typeToString, typesEqual, listContainsStr, addUniqueStr, sortUniqueStrings,
-    Item, ItForm, ItExtern, Def, ExAbs, DefAttr, AttrExport, AttrCtor, AttrCStruct, AttrVerified,
+    Item, ItForm, ItExtern, Def, Form, ExAbs, ExVar, DefAttr, AttrExport, AttrCtor, AttrCStruct, AttrVerified,
     Lit, LitInt, LitFloat, LitChar, LitStr, LitBool, LitUnit,
     BinOp, OpAdd, OpSub, OpMul, OpDiv, OpRem, OpAnd, OpOr,
     OpBitAnd, OpBitOr, OpBitXor, OpShl, OpShr, OpUshr,
@@ -22,6 +22,7 @@ use ast.{
     Span, emptySpan
 }
 use infer.{InferOutput, AdtInfo, VariantInfo, mangleType, buildPairMap}
+use core.ir.{TaggedTerm, MkTerm, TmVar, TmApplyDir, TmApplyCls}
 use core.{
     ContractMode, ContractKeep, ContractErase, ContractCheck, parseContractMode,
     CoreProgram, FunDef, GlobalValDef, KCtx, MkKCtx, MkCoreProgram, MkEscapeInfo, MkExternDef, MkFunDef, MkGlobalValDef, defineFn, eraseContractsTerm, inlineTinyLeafFns, isEligibleTinyLeafFn, rewriteTermInlineLeaves, runMonomorphizationWorklist, termHasCheckedOp, transLambda, transformForm, verifyConcurrentClosures
@@ -213,6 +214,59 @@ pub def prepareVerifiedOptCore(
 // Top-Level Entry Point (`lowerToCore`, `lowerToCoreOpt`, `lowerToCoreMode`, `lowerToCoreOptMode`, `lowerToCoreForCheck`)
 // ============================================================================
 
+def isPolyFnAliasForm(f: Form): Bool = match (f.node, f.ty) {
+    (ExVar(_), ScmPoly(_, TyArr(_, _, _))) -> true,
+    (ExVar(_), ScmPolyConstrained(_, _, TyArr(_, _, _))) -> true,
+    _ -> false,
+}
+
+def lowerPolyFnAliasDef(ctx: KCtx, d: Def, f: Form, targetNm: String): Void = match schemeBody(f.ty) {
+    TyArr(_, paramTys, retTy) -> {
+        let paramsRev: Cell (List VarDecl) = cellNew(Nil);
+        let argsRev: Cell (List TaggedTerm) = cellNew(Nil);
+        let idx = cellNew(0);
+        let cp = cellNew(paramTys);
+        while (match cellGet(cp) { Nil -> false, _ -> true }) {
+            match cellGet(cp) {
+                Cons(pt, rp) -> {
+                    let pid = ".alias_arg" + intToStr(cellGet(idx));
+                    cellSet(paramsRev, Cons(MkVarDecl { vname: pid, vscm: ScmMono(pt) }, cellGet(paramsRev)));
+                    cellSet(argsRev, Cons(MkTerm { tspan: d.dpos, tscm: ScmMono(pt), tnode: TmVar(pid) }, cellGet(argsRev)));
+                    cellSet(idx, cellGet(idx) + 1);
+                    cellSet(cp, rp)
+                },
+                Nil -> (),
+            }
+        };
+        let args = listRev(cellGet(argsRev));
+        let callBody =
+            if (mapContains(ctx.kTopDirect, targetNm)) {
+                MkTerm {
+                    tspan: d.dpos,
+                    tscm: ScmMono(retTy),
+                    tnode: TmApplyDir(MkVarDecl { vname: targetNm, vscm: f.ty }, args),
+                }
+            } else {
+                MkTerm {
+                    tspan: d.dpos,
+                    tscm: ScmMono(retTy),
+                    tnode: TmApplyCls(transformForm(ctx, f), args),
+                }
+            };
+        let _ = defineFn(ctx, d.ident, d.dpos, f.ty, listRev(cellGet(paramsRev)), Nil, callBody);
+        ()
+    },
+    _ -> {
+        let initTerm = transformForm(ctx, f);
+        cellSet(ctx.kGlobalValsRev, Cons(MkGlobalValDef {
+            gvName: d.ident,
+            gvSpan: d.dpos,
+            gvTy: schemeBody(f.ty),
+            gvInit: initTerm,
+        }, cellGet(ctx.kGlobalValsRev)))
+    },
+}
+
 pub def lowerToCoreOptMode(inf: InferOutput, runEscape: Bool, runInline: Bool, contractMode: String): Result CoreProgram String = {
     let parsedContractMode = parseContractMode(contractMode);
     let ctorMap: Map String (String, VariantInfo) = mapNew();
@@ -245,7 +299,7 @@ pub def lowerToCoreOptMode(inf: InferOutput, runEscape: Bool, runInline: Bool, c
                 match d.item {
                     ItForm(f) -> match f.node {
                         ExAbs(_, _, _) -> (),
-                        _ -> mapInsert(globalValSet, d.ident, true),
+                        _ -> if (!isPolyFnAliasForm(f)) mapInsert(globalValSet, d.ident, true) else (),
                     },
                     _ -> (),
                 };
@@ -350,6 +404,8 @@ pub def lowerToCoreOptMode(inf: InferOutput, runEscape: Bool, runInline: Bool, c
                                 let _ = defineFn(ctx, d.ident, d.dpos, f.ty, lps, Nil, lbd);
                                 ()
                             },
+                            ExVar(targetNm) if (isPolyFnAliasForm(f)) ->
+                                lowerPolyFnAliasDef(ctx, d, f, targetNm),
                             _ -> {
                                 let initTerm = transformForm(ctx, f);
                                 cellSet(ctx.kGlobalValsRev, Cons(MkGlobalValDef {
