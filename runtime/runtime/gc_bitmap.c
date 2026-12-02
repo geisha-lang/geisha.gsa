@@ -198,9 +198,11 @@ typedef struct gc_nursery_t {
     void *raw_base;
     /* Immix-style 256 B line reclamation state (strictly after ABI-pinned prefix) */
     uint64_t line_mark_bits[GC_NURSERY_LINE_WORDS];
+    struct gc_nursery_t *recycle_next;
     uint32_t live_bytes;
     uint16_t scan_line;
     bool recyclable;
+    bool dirty_since_scan;
 } gc_nursery_t;
 
 /* Heap headers can use high bits only with HAS_MASK set, including large
@@ -295,6 +297,7 @@ static gs_once_t _host_key_once = GS_ONCE_INIT;
 
 /* Non-moving 256 KB aligned bump-pointer nurseries + O(1) bitset filter + hash table */
 static gc_nursery_t *_nurseries_head = NULL;
+static gc_nursery_t *_recyclable_nurseries = NULL;
 static gc_nursery_t **_nursery_table = NULL;
 static size_t _nursery_table_cap = 0;
 static size_t _nursery_table_mask = 0;
@@ -1005,6 +1008,7 @@ static bool nursery_advance_hole_locked(gc_nursery_t *n, size_t min_bytes, bool 
             n->cur = n->base + ((uintptr_t)start << GC_NURSERY_LINE_SHIFT);
             n->end = n->base + ((uintptr_t)line << GC_NURSERY_LINE_SHIFT);
             n->scan_line = (uint16_t)line;
+            n->dirty_since_scan = true;
             if (charge_budget) {
                 _bytes_alloc_since_gc = gc_budget_add(_bytes_alloc_since_gc, n->end - n->cur);
             }
@@ -1017,11 +1021,15 @@ static bool nursery_advance_hole_locked(gc_nursery_t *n, size_t min_bytes, bool 
 
 static gc_nursery_t *acquire_recyclable_nursery_locked(size_t min_bytes)
 {
-    for (gc_nursery_t *n = _nurseries_head; n != NULL; n = n->next) {
+    while (_recyclable_nurseries != NULL) {
+        gc_nursery_t *n = _recyclable_nurseries;
+        _recyclable_nurseries = n->recycle_next;
+        n->recycle_next = NULL;
         if (!n->owned && n->recyclable) {
             if (nursery_advance_hole_locked(n, min_bytes, true)) {
                 n->owned = true;
                 n->recyclable = false;
+                n->dirty_since_scan = true;
                 return n;
             }
             n->recyclable = false;
@@ -1051,6 +1059,8 @@ static gc_nursery_t *alloc_nursery_locked(void)
     n->scan_line = GC_NURSERY_LINES;
     n->owned = true;
     n->recyclable = false;
+    n->dirty_since_scan = true;
+    n->recycle_next = NULL;
     n->prev = NULL;
     n->next = _nurseries_head;
     if (_nurseries_head != NULL) _nurseries_head->prev = n;
@@ -3412,10 +3422,12 @@ static void gc_collect_locked(gc_thread_t *collector, bool force_major)
 
     /* 6b. Immix-style 256 B line reclamation & exact live-byte accounting in nurseries */
     size_t retired_nursery_bytes = 0;
+    _recyclable_nurseries = NULL;
     {
         gc_nursery_t *n = _nurseries_head;
         while (n != NULL) {
             gc_nursery_t *next = n->next;
+            n->recycle_next = NULL;
             if (n->live_count == 0) {
                 if (n->owned) {
                     /* All young objects in this nursery died: O(1) Arena reset! */
@@ -3427,6 +3439,7 @@ static void gc_collect_locked(gc_thread_t *collector, bool force_major)
                     n->scan_line = GC_NURSERY_LINES;
                     n->live_bytes = 0;
                     n->recyclable = false;
+                    n->dirty_since_scan = true;
                     memset(n->alloc_bits, 0, sizeof(n->alloc_bits));
                     memset(n->mark_bits, 0, sizeof(n->mark_bits));
                     memset(n->line_mark_bits, 0, sizeof(n->line_mark_bits));
@@ -3438,8 +3451,8 @@ static void gc_collect_locked(gc_thread_t *collector, bool force_major)
                     gc_vm_free_aligned((void *)n->base, n->raw_base, GC_NURSERY_SIZE);
                     free(n);
                 }
-            } else if (!is_major && !n->owned && !n->recyclable && n->live_bytes > 0) {
-                /* Packed old nursery: no allocations since last GC and sticky marks unchanged -> O(1) skip! */
+            } else if (!is_major && !n->owned && !n->recyclable && !n->dirty_since_scan && n->live_bytes > 0) {
+                /* Packed old nursery with zero allocations since last scan -> O(1) skip! */
                 total_live_bytes += n->live_bytes;
                 retired_nursery_bytes += GC_NURSERY_SIZE;
             } else {
@@ -3471,36 +3484,17 @@ static void gc_collect_locked(gc_thread_t *collector, bool force_major)
                 n->live_bytes = (uint32_t)exact_live;
                 total_live_bytes += exact_live;
 
-                /* Clear alloc_bits (and poison if enabled) on every completely dead 256 B line */
-                bool has_hole = false;
-                size_t run_dead = 0;
-                for (size_t ln = 0; ln < GC_NURSERY_LINES; ln++) {
-                    if ((n->line_mark_bits[ln >> 6] & (1ULL << (ln & 63u))) == 0) {
-                        size_t aw = ln >> 1;
-                        uint64_t half_mask = (ln & 1u) ? 0xFFFFFFFF00000000ULL : 0x00000000FFFFFFFFULL;
-                        if ((n->alloc_bits[aw] & half_mask) != 0) {
-                            n->alloc_bits[aw] &= ~half_mask;
-                            if (__builtin_expect(_gc_poison_reclaimed, 0)) {
-                                memset((void *)(n->base + (ln << GC_NURSERY_LINE_SHIFT)),
-                                       GC_POISON_BYTE, GC_NURSERY_LINE_SIZE);
-                            }
-                        }
-                        run_dead++;
-                        if (run_dead >= GC_NURSERY_MIN_HOLE_LINES) has_hole = true;
-                    } else {
-                        run_dead = 0;
-                    }
-                }
-
-                /* Also poison any remaining dead objects inside partially-live lines when poison mode is active */
-                if (__builtin_expect(_gc_poison_reclaimed, 0)) {
-                    for (size_t w = 0; w < GC_NURSERY_BMAP_WORDS; w++) {
-                        uint64_t dead = n->alloc_bits[w] & ~n->mark_bits[w];
-                        if (dead != 0) {
-                            n->alloc_bits[w] &= ~dead;
-                            while (dead != 0) {
-                                unsigned bit = (unsigned)__builtin_ctzll(dead);
-                                dead &= dead - 1;
+                /* Poison dead objects FIRST (preserving full header->tail spans across line boundaries),
+                 * then unconditionally clear ALL dead object start bits in alloc_bits so partially-live
+                 * lines never retain stale headers overlapping recycled holes. */
+                for (size_t w = 0; w < GC_NURSERY_BMAP_WORDS; w++) {
+                    uint64_t dead = n->alloc_bits[w] & ~n->mark_bits[w];
+                    if (dead != 0) {
+                        if (__builtin_expect(_gc_poison_reclaimed, 0)) {
+                            uint64_t dm = dead;
+                            while (dm != 0) {
+                                unsigned bit = (unsigned)__builtin_ctzll(dm);
+                                dm &= dm - 1;
                                 size_t slot = (w << 6) + bit;
                                 uintptr_t hdr_addr = n->base + (slot << 3);
                                 header_t hdr = *(const header_t *)hdr_addr;
@@ -3509,6 +3503,22 @@ static void gc_collect_locked(gc_thread_t *collector, bool force_major)
                                 memset((void *)hdr_addr, GC_POISON_BYTE, obj_bytes);
                             }
                         }
+                        n->alloc_bits[w] &= n->mark_bits[w];
+                    }
+                }
+
+                /* Detect contiguous dead-line holes (>= GC_NURSERY_MIN_HOLE_LINES) */
+                bool has_hole = false;
+                size_t run_dead = 0;
+                for (size_t ln = 0; ln < GC_NURSERY_LINES; ln++) {
+                    if ((n->line_mark_bits[ln >> 6] & (1ULL << (ln & 63u))) == 0) {
+                        run_dead++;
+                        if (run_dead >= GC_NURSERY_MIN_HOLE_LINES) {
+                            has_hole = true;
+                            break;
+                        }
+                    } else {
+                        run_dead = 0;
                     }
                 }
 
@@ -3522,12 +3532,17 @@ static void gc_collect_locked(gc_thread_t *collector, bool force_major)
                             }
                             n->owned = false;
                             n->recyclable = false;
+                            n->dirty_since_scan = false;
                         } else {
                             n->recyclable = false;
+                            n->dirty_since_scan = true;
                         }
                     } else {
-                        /* Mark unowned nursery recyclable so threads reuse its dead holes instead of mmap'ing */
+                        /* Push unowned nursery onto O(1) recyclable list */
                         n->recyclable = true;
+                        n->dirty_since_scan = false;
+                        n->recycle_next = _recyclable_nurseries;
+                        _recyclable_nurseries = n;
                     }
                 } else {
                     if (n->owned) {
@@ -3538,6 +3553,7 @@ static void gc_collect_locked(gc_thread_t *collector, bool force_major)
                         n->owned = false;
                     }
                     n->recyclable = false;
+                    n->dirty_since_scan = false;
                     n->scan_line = GC_NURSERY_LINES;
                 }
 
