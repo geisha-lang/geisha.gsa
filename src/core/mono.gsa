@@ -1,69 +1,51 @@
 // Demand-Driven Worklist Monomorphization & Static Concept Dispatch (`core.mono`)
 
-use std.option.{Option, Some, None}
-use std.list.{listRev, listAppend, listLen, listMap}
-use std.control.{fmap, (>>=), Foldable, forEach, foldl}
+use std.option.{Option, Some, None, unwrapOr}
+use std.list.{listRev, listAppend, listLen, listMap, listFilter}
+use std.control.{fmap, (>>=), Foldable, forEach, foldl, any, all, findMap}
 use std.vec.{Vec, vecNew, vecPush, vecLen, vecGetOr}
 use std.map.{Map, mapNew, mapGet, mapInsert, mapContains, mapKeys}
 use std.str.{intToStr, strStartsWith, strJoin}
 use ast.{
     Type, TyVoid, TyVar, TyCon, TyArr, TyTuple, TyComp, isModeVarName, isLabelTypeName, extractLabelTypeName,
-    Scheme, ScmMono, ScmPoly, ScmPolyConstrained, ScmSlot,
-    ConstraintSpec, MkConstraint, schemeBody, schemeTypeParams, schemeConstraints,
-    listContainsStr, addUniqueStr, sortUniqueStrings, typesEqual,
-    Lit, LitInt, LitStr, LitBool,
+    Scheme, ScmMono, ScmPolyConstrained,
+    ConstraintSpec, MkConstraint, FunDep, schemeBody, schemeTypeParams, schemeConstraints,
+    listContainsStr, sortUniqueStrings, typesEqual, assocLookup, forEachZip,
+    LitInt, LitStr,
     BinOp, OpAdd, OpSub, OpMul, OpDiv, OpRem, OpAnd, OpOr,
     OpBitAnd, OpBitOr, OpBitXor, OpShl, OpShr, OpUshr,
     OpEq, OpNe, OpLt, OpLe, OpGt, OpGe,
-    UnOp, UnNot, UnNeg, UnBitNot,
+    UnNot, UnNeg, UnBitNot,
     VarDecl, MkVarDecl,
-    Pattern, PatVar, PatWild, PatLit, PatTuple, PatCtor, PatStruct,
     Span,
     Plate, eachChild, anyChild, mapChildren
 }
 use infer.{
-    ConceptInfo, InstanceInfo,
+    InstanceInfo,
     mangleType, applyExplicitSubst, buildPairMap, matchInstancePatList, isConcreteTypeSend
 }
 use diag.{diagGetFile}
 use core.ir.{
-    ClosureSpec, MkClosureSpec, TaggedTerm, MkTerm, CoreArm, MkCoreArm,
-    Term, TmLit, TmVar, TmGlobalVar, TmTuple, TmBlock,
+    MkClosureSpec, TaggedTerm, MkTerm,
+    TmLit, TmVar, TmGlobalVar,
     TmMakeCls, TmApplyCls, TmApplyDir, TmBin, TmUn,
-    TmLet, TmIf, TmWhile, TmMatch, TmMakeData, TmGetTag,
-    FunDef, MkFunDef, GlobalValDef, MkGlobalValDef,
-    Instantiation, MkInst, mkInst,
+    TmLet, TmIf, TmMakeData,
+    FunDef, MkFunDef, withFunBody, GlobalValDef, MkGlobalValDef,
+    Instantiation, mkInst,
     isTypeConcrete, isTypeListConcrete, isBuiltinOpPrimitive,
-    defaultPhantomType, extractTypeArgs, unifyTypesInto,
+    defaultPhantomType, unifyTypesInto,
     applySchemeSubst, sanitizePhantomTerm,
-    ContractMode, ContractKeep, ContractErase, ContractCheck,
+    ContractKeep,
     KCtx
-}
-
-def findConceptMethodScm(ms: List (String, Scheme), mname: String): Option Scheme = match ms {
-    Nil -> None,
-    Cons((k, s), r) -> if (k == mname) Some(s) else findConceptMethodScm(r, mname),
 }
 
 def collectSubstArgs(tparams: List String, sub: Map String Type): Option (List Type) = {
     let rev = cell Nil;
-    let ok = cell true;
-    let cur = cell tparams;
-    while (match @cur { Nil -> false, _ -> @ok }) {
-        match @cur {
-            Cons(p, r) -> {
-                match mapGet(sub, p) {
-                    Some(t) ->
-                        if (isTypeConcrete(t)) rev <- Cons(t, @rev)
-                        else ok <- false,
-                    None -> ok <- false,
-                };
-                cur <- r
-            },
-            Nil -> (),
-        }
-    };
-    if (@ok) Some(listRev(@rev)) else None
+    let ok = all(tparams, p -> match mapGet(sub, p) {
+        Some(t) if (isTypeConcrete(t)) -> { rev <- Cons(t, @rev); true },
+        _ -> false,
+    });
+    if (ok) Some(listRev(@rev)) else None
 }
 
 def resolveConceptCall(
@@ -75,83 +57,44 @@ def resolveConceptCall(
     mapGet(ctx.kConceptMethods, methodName) >>= ((pair) -> {
         let (conceptName, _) = pair;
         mapGet(ctx.kConceptReg, conceptName) >>= (cinfo) ->
-        findConceptMethodScm(cinfo.methods, methodName) >>= (methodScm) -> {
+        assocLookup(cinfo.methods, methodName) >>= (methodScm) -> {
             let callSub: Map String Type = mapNew();
             let concreteFnTy = TyArr(TyVoid, argTys, retTy);
             unifyTypesInto(schemeBody(methodScm), concreteFnTy, callSub);
             resolveFunDepsInSubst(ctx, schemeConstraints(methodScm), callSub);
             collectSubstArgs(cinfo.typeParams, callSub) >>= (concreteTargetTys) ->
             if (!isTypeListConcrete(concreteTargetTys)) None
-            else {
-                let res: Cell (Option (String, Scheme, Option Instantiation)) = cell None;
-                let curI = cell ctx.kInstanceReg;
-                while (match @curI { Nil -> false, _ -> match @res { None -> true, Some(_) -> false } }) {
-                    match @curI {
-                        Cons(instInfo, rI) -> {
-                            if (instInfo.conceptName == conceptName && listLen(instInfo.targetTypes) == listLen(concreteTargetTys)) {
-                                let instSub: Map String Type = mapNew();
-                                if (matchInstancePatList(instInfo.targetTypes, concreteTargetTys, instSub)) {
-                                    let resolved = mapGet(instInfo.methodImpls, methodName) >>= (baseImplName) ->
-                                        mapGet(ctx.kGlobalFns, baseImplName) >>= (baseDef) -> {
-                                            unifyTypesInto(schemeBody(baseDef.fnScm), concreteFnTy, instSub);
-                                            resolveFunDepsInSubst(ctx, schemeConstraints(baseDef.fnScm), instSub);
-                                            let tparams = schemeTypeParams(baseDef.fnScm);
-                                            match tparams {
-                                                Nil -> Some((baseImplName, ScmMono(concreteFnTy), None)),
-                                                _ -> fmap((targs) -> {
-                                                    let specInst = mkInst(baseImplName, targs);
-                                                    (specInst.instMangled, ScmMono(concreteFnTy), Some(specInst))
-                                                }, collectSubstArgs(tparams, instSub)),
-                                            }
-                                        };
-                                    match resolved {
-                                        Some(v) -> res <- Some(v),
-                                        None -> (),
-                                    }
+            else findMap(ctx.kInstanceReg, (instInfo: InstanceInfo) ->
+                if (instInfo.conceptName == conceptName && listLen(instInfo.targetTypes) == listLen(concreteTargetTys)) {
+                    let instSub: Map String Type = mapNew();
+                    if (matchInstancePatList(instInfo.targetTypes, concreteTargetTys, instSub)) {
+                        mapGet(instInfo.methodImpls, methodName) >>= (baseImplName) ->
+                            mapGet(ctx.kGlobalFns, baseImplName) >>= (baseDef) -> {
+                                unifyTypesInto(schemeBody(baseDef.fnScm), concreteFnTy, instSub);
+                                resolveFunDepsInSubst(ctx, schemeConstraints(baseDef.fnScm), instSub);
+                                match schemeTypeParams(baseDef.fnScm) {
+                                    Nil -> Some((baseImplName, ScmMono(concreteFnTy), None)),
+                                    tparams -> fmap((targs) -> {
+                                        let specInst = mkInst(baseImplName, targs);
+                                        (specInst.instMangled, ScmMono(concreteFnTy), Some(specInst))
+                                    }, collectSubstArgs(tparams, instSub)),
                                 }
-                            };
-                            curI <- rI
-                        },
-                        Nil -> (),
-                    }
-                };
-                @res
-            }
+                            }
+                    } else None
+                } else None
+            )
         }
     })
 
-def selectCoreTypesByNames(params: List String, names: List String, args: List Type): List Type = match names {
-    Nil -> Nil,
-    Cons(nm, rest) -> {
+def selectCoreTypesByNames(params: List String, names: List String, args: List Type): List Type =
+    listMap(names, nm -> {
         let found = cell TyVoid;
-        let cp = cell params;
-        let ca = cell args;
-        while (match (@cp, @ca) { (Cons(_, _), Cons(_, _)) -> true, _ -> false }) {
-            match (@cp, @ca) {
-                (Cons(p, rp), Cons(a, ra)) -> {
-                    if (p == nm) found <- a;
-                    cp <- rp;
-                    ca <- ra
-                },
-                _ -> (),
-            }
-        };
-        Cons(@found, selectCoreTypesByNames(params, rest, args))
-    },
-}
+        forEachZip(params, args, (p, a) -> if (p == nm) found <- a);
+        @found
+    })
 
-def applySubstToTypeList(ts: List Type, sub: Map String Type): List Type = match ts {
-    Nil -> Nil,
-    Cons(h, t) -> Cons(applyExplicitSubst(h, sub), applySubstToTypeList(t, sub)),
-}
-
-def unifyTypeListsInto(pats: List Type, concs: List Type, sub: Map String Type): Void = match (pats, concs) {
-    (Cons(p, pr), Cons(c, cr)) -> {
-        unifyTypesInto(p, c, sub);
-        unifyTypeListsInto(pr, cr, sub)
-    },
-    _ -> (),
-}
+def applySubstToTypeList(ts: List Type, sub: Map String Type): List Type =
+    listMap(ts, h -> applyExplicitSubst(h, sub))
 
 def resolveFunDepsInSubst(ctx: KCtx, cs: List ConstraintSpec, sub: Map String Type): Void = match cs {
     Nil -> (),
@@ -159,53 +102,29 @@ def resolveFunDepsInSubst(ctx: KCtx, cs: List ConstraintSpec, sub: Map String Ty
         let round = cell 0;
         while (@round < 8) {
             round <- @round + 1;
-            let cc = cell cs;
-            while (match @cc { Nil -> false, _ -> true }) {
-                match @cc {
-                    Cons(c, rc) -> {
-                        match mapGet(ctx.kConceptReg, c.conceptName) {
-                            Some(cinfo) -> {
-                                let curArgs = applySubstToTypeList(c.typeArgs, sub);
-                                let cfds = cell cinfo.fundeps;
-                                while (match @cfds { Nil -> false, _ -> true }) {
-                                    match @cfds {
-                                        Cons(fd, rfd) -> {
-                                            let wLhs = selectCoreTypesByNames(cinfo.typeParams, fd.fdLhs, curArgs);
-                                            if (isTypeListConcrete(wLhs)) {
-                                                let ci = cell ctx.kInstanceReg;
-                                                let matched = cell false;
-                                                while (match @ci { Nil -> false, _ -> !@matched }) {
-                                                    match @ci {
-                                                        Cons(inst, ri) -> {
-                                                            if (inst.conceptName == c.conceptName) {
-                                                                let iLhs = selectCoreTypesByNames(cinfo.typeParams, fd.fdLhs, inst.targetTypes);
-                                                                let instSub: Map String Type = mapNew();
-                                                                if (matchInstancePatList(iLhs, wLhs, instSub)) {
-                                                                    let wRhs = selectCoreTypesByNames(cinfo.typeParams, fd.fdRhs, curArgs);
-                                                                    let iRhs = applySubstToTypeList(selectCoreTypesByNames(cinfo.typeParams, fd.fdRhs, inst.targetTypes), instSub);
-                                                                    unifyTypeListsInto(wRhs, iRhs, sub);
-                                                                    matched <- true
-                                                                }
-                                                            };
-                                                            ci <- ri
-                                                        },
-                                                        Nil -> (),
-                                                    }
-                                                }
-                                            };
-                                            cfds <- rfd
-                                        },
-                                        Nil -> (),
-                                    }
-                                }
-                            },
-                            None -> (),
-                        };
-                        cc <- rc
-                    },
-                    Nil -> (),
-                }
-            }
+            forEach(cs, (c: ConstraintSpec) ->
+                forEach(mapGet(ctx.kConceptReg, c.conceptName), cinfo -> {
+                    let curArgs = applySubstToTypeList(c.typeArgs, sub);
+                    forEach(cinfo.fundeps, (fd: FunDep) -> {
+                        let wLhs = selectCoreTypesByNames(cinfo.typeParams, fd.fdLhs, curArgs);
+                        if (isTypeListConcrete(wLhs)) {
+                            let _ = any(ctx.kInstanceReg, (inst: InstanceInfo) ->
+                                if (inst.conceptName == c.conceptName) {
+                                    let iLhs = selectCoreTypesByNames(cinfo.typeParams, fd.fdLhs, inst.targetTypes);
+                                    let instSub: Map String Type = mapNew();
+                                    if (matchInstancePatList(iLhs, wLhs, instSub)) {
+                                        let wRhs = selectCoreTypesByNames(cinfo.typeParams, fd.fdRhs, curArgs);
+                                        let iRhs = applySubstToTypeList(selectCoreTypesByNames(cinfo.typeParams, fd.fdRhs, inst.targetTypes), instSub);
+                                        forEachZip(wRhs, iRhs, (w, i) -> unifyTypesInto(w, i, sub));
+                                        true
+                                    } else false
+                                } else false
+                            );
+                            ()
+                        }
+                    })
+                })
+            )
         }
     },
 }
@@ -661,9 +580,6 @@ def rewriteOrdBinOp(
 def specializeTermList(es: List TaggedTerm, typeSub: Map String Type, fnRename: Map String String): List TaggedTerm =
     listMap(es, e -> specializeTerm(e, typeSub, fnRename))
 
-def applyExplicitSubstListCore(ts: List Type, sub: Map String Type): List Type =
-    listMap(ts, h -> applyExplicitSubst(h, sub))
-
 def specializeTerm(tm: TaggedTerm, typeSub: Map String Type, fnRename: Map String String): TaggedTerm = {
     let nscm = match tm.tnode {
         TmVar(id) -> match mapGet(fnRename, id) {
@@ -673,10 +589,7 @@ def specializeTerm(tm: TaggedTerm, typeSub: Map String Type, fnRename: Map Strin
         _ -> applySchemeSubst(tm.tscm, typeSub),
     };
     let nnode = match tm.tnode {
-        TmVar(id) -> match mapGet(fnRename, id) {
-            Some(nid) -> TmVar(nid),
-            None -> TmVar(id),
-        },
+        TmVar(id) -> TmVar(unwrapOr(mapGet(fnRename, id), id)),
         TmLet(vd, v, b) -> TmLet(
             MkVarDecl { vname: vd.vname, vscm: applySchemeSubst(vd.vscm, typeSub) },
             specializeTerm(v, typeSub, fnRename),
@@ -707,8 +620,8 @@ def specializeTerm(tm: TaggedTerm, typeSub: Map String Type, fnRename: Map Strin
             tn,
             tg,
             specializeTermList(fs, typeSub, fnRename),
-            applyExplicitSubstListCore(ftys, typeSub),
-            applyExplicitSubstListCore(targs, typeSub)
+            applySubstToTypeList(ftys, typeSub),
+            applySubstToTypeList(targs, typeSub)
         ),
         _ -> (mapChildren(tm, c -> specializeTerm(c, typeSub, fnRename))).tnode,
     };
@@ -724,31 +637,10 @@ def sanitizeVarDecls(vds: List VarDecl): List VarDecl =
 def buildSpecializedFunDef(orig: FunDef, newName: String, sub: Map String Type, fnRename: Map String String): FunDef = {
     let specTy = defaultPhantomType(applyExplicitSubst(schemeBody(orig.fnScm), sub));
     let sub2: Map String Type = mapNew();
-    let sks = mapKeys(sub);
-    let sn = vecLen(sks);
-    let si = cell 0;
-    while (@si < sn) {
-        let k = vecGetOr(sks, @si, "");
-        match mapGet(sub, k) {
-            Some(v) -> mapInsert(sub2, k, v),
-            None -> (),
-        };
-        si <- @si + 1
-    };
+    forEach(mapKeys(sub), k -> forEach(mapGet(sub, k), v -> mapInsert(sub2, k, v)));
     match specTy {
         TyArr(_, specParamTys, specRetTy) -> {
-            let cp = cell orig.fnParams;
-            let cs = cell specParamTys;
-            while (match (@cp, @cs) { (Cons(_, _), Cons(_, _)) -> true, _ -> false }) {
-                match (@cp, @cs) {
-                    (Cons(p, rp), Cons(sp, rs)) -> {
-                        unifyTypesInto(schemeBody(p.vscm), sp, sub2);
-                        cp <- rp;
-                        cs <- rs
-                    },
-                    _ -> (),
-                }
-            };
+            forEachZip(orig.fnParams, specParamTys, (p: VarDecl, sp) -> unifyTypesInto(schemeBody(p.vscm), sp, sub2));
             unifyTypesInto(schemeBody(orig.fnBody.tscm), specRetTy, sub2)
         },
         _ -> (),
@@ -856,11 +748,8 @@ def markTransitiveTemplateClosures(liftedMap: Map String (List String), fnId: St
         },
     }
 
-def isAllIntTypeArgs(ts: List Type): Bool = match ts {
-    Nil -> true,
-    Cons(TyCon("Int"), r) -> isAllIntTypeArgs(r),
-    _ -> false,
-}
+def isAllIntTypeArgs(ts: List Type): Bool =
+    all(ts, t -> match t { TyCon("Int") -> true, _ -> false })
 
 def canSatisfyConcreteConstraintCore(ctx: KCtx, c: ConstraintSpec, depth: Int): Bool =
     if (depth > 6) false
@@ -891,50 +780,21 @@ def canSatisfyConcreteConstraintCore(ctx: KCtx, c: ConstraintSpec, depth: Int): 
         && isAllIntTypeArgs(c.typeArgs)
     ) {
         true
-    } else {
-        let hit = cell false;
-        let ci = cell ctx.kInstanceReg;
-        while (!@hit && match @ci { Nil -> false, _ -> true }) {
-            match @ci {
-                Cons(inst, ri) -> {
-                    if (inst.conceptName == c.conceptName && listLen(inst.targetTypes) == listLen(c.typeArgs)) {
-                        let isub: Map String Type = mapNew();
-                        if (matchInstancePatList(inst.targetTypes, c.typeArgs, isub)) {
-                            let subOk = cell true;
-                            let csub = cell inst.constraints;
-                            while (@subOk && match @csub { Nil -> false, _ -> true }) {
-                                match @csub {
-                                    Cons(sc, rsc) -> {
-                                        let instSc = MkConstraint {
-                                            conceptName: sc.conceptName,
-                                            typeArgs: applySubstToTypeList(sc.typeArgs, isub),
-                                        };
-                                        if (!canSatisfyConcreteConstraintCore(ctx, instSc, depth + 1)) {
-                                            subOk <- false
-                                        };
-                                        csub <- rsc
-                                    },
-                                    Nil -> (),
-                                }
-                            };
-                            if (@subOk) hit <- true
-                        }
-                    };
-                    ci <- ri
-                },
-                Nil -> (),
-            }
-        };
-        @hit
-    }
-
-def assocGetType(xs: List (String, Type), k: String): Option Type = match xs {
-    Nil -> None,
-    Cons((nm, ty), r) -> if (nm == k) Some(ty) else assocGetType(r, k),
-}
+    } else any(ctx.kInstanceReg, (inst: InstanceInfo) ->
+        if (inst.conceptName == c.conceptName && listLen(inst.targetTypes) == listLen(c.typeArgs)) {
+            let isub: Map String Type = mapNew();
+            matchInstancePatList(inst.targetTypes, c.typeArgs, isub)
+            && all(inst.constraints, (sc: ConstraintSpec) ->
+                canSatisfyConcreteConstraintCore(ctx, MkConstraint {
+                    conceptName: sc.conceptName,
+                    typeArgs: applySubstToTypeList(sc.typeArgs, isub),
+                }, depth + 1)
+            )
+        } else false
+    )
 
 def resolveSeedType(sub: List (String, Type), ty: Type): Type = match ty {
-    TyVar(v) -> match assocGetType(sub, v) {
+    TyVar(v) -> match assocLookup(sub, v) {
         Some(t) -> resolveSeedType(sub, t),
         None -> ty,
     },
@@ -1018,15 +878,10 @@ def buildInstFreshSub(tparams: List String, counter: Cell Int): Map String Type 
 def applySubstToConstraintList(cs: List ConstraintSpec, subMap: Map String Type): List ConstraintSpec =
     listMap(cs, (c: ConstraintSpec) -> MkConstraint { conceptName: c.conceptName, typeArgs: applySubstToTypeList(c.typeArgs, subMap) })
 
-def checkAllSeedConstraintsOk(ctx: KCtx, cs: List ConstraintSpec, sub: List (String, Type)): Bool = match cs {
-    Nil -> true,
-    Cons(c, r) -> {
-        let cArgs = resolveSeedTypeList(sub, c.typeArgs);
-        let concC = MkConstraint { conceptName: c.conceptName, typeArgs: cArgs };
-        if (canSatisfyConcreteConstraintCore(ctx, concC, 0)) checkAllSeedConstraintsOk(ctx, r, sub)
-        else false
-    },
-}
+def checkAllSeedConstraintsOk(ctx: KCtx, cs: List ConstraintSpec, sub: List (String, Type)): Bool =
+    all(cs, (c: ConstraintSpec) ->
+        canSatisfyConcreteConstraintCore(ctx, MkConstraint { conceptName: c.conceptName, typeArgs: resolveSeedTypeList(sub, c.typeArgs) }, 0)
+    )
 
 def solveSeedConstraints(
     ctx: KCtx,
@@ -1044,8 +899,9 @@ def solveSeedConstraints(
         stepsLeft <- remSteps - 1;
         match remCs {
             Nil -> {
-                let finalSub = bindUnboundSeedVarsDefaultList(mapVarNamesToTypes(tps), sub);
-                let args = resolveSeedTypeList(finalSub, mapVarNamesToTypes(tps));
+                let tpTys = listMap(tps, v -> TyVar(v));
+                let finalSub = bindUnboundSeedVarsDefaultList(tpTys, sub);
+                let args = resolveSeedTypeList(finalSub, tpTys);
                 if (isTypeListConcrete(args) && checkAllSeedConstraintsOk(ctx, allCs, finalSub)) Some(args)
                 else None
             },
@@ -1056,46 +912,32 @@ def solveSeedConstraints(
                         solveSeedConstraints(ctx, tps, allCs, rest, sub, counter, depth, stepsLeft)
                     } else None
                 } else {
-                    let found: Cell (Option (List Type)) = cell None;
-                    if (isBuiltinIntSeedConcept(c.conceptName)) {
-                        let defSub = bindUnboundSeedVarsDefaultList(curArgs, sub);
-                        let defArgs = resolveSeedTypeList(defSub, c.typeArgs);
-                        if (isTypeListConcrete(defArgs)
-                            && canSatisfyConcreteConstraintCore(ctx, MkConstraint { conceptName: c.conceptName, typeArgs: defArgs }, 0)) {
-                            found <- solveSeedConstraints(ctx, tps, allCs, rest, defSub, counter, depth + 1, stepsLeft)
-                        }
-                    };
-                    let ci = cell ctx.kInstanceReg;
-                    while (match @found { None -> true, Some(_) -> false } && match @ci { Nil -> false, _ -> true }) {
-                        match @ci {
-                            Cons(inst, ri) -> {
-                                if (inst.conceptName == c.conceptName && listLen(inst.targetTypes) == listLen(curArgs)) {
-                                    let rmap = buildInstFreshSub(inst.typeParams, counter);
-                                    let instTargets = applySubstToTypeList(inst.targetTypes, rmap);
-                                    match unifySeedTypeList(curArgs, instTargets, sub) {
-                                        Some(sub1) -> {
-                                            let instCs = applySubstToConstraintList(inst.constraints, rmap);
-                                            let nextCs = listAppend(instCs, rest);
-                                            found <- solveSeedConstraints(ctx, tps, allCs, nextCs, sub1, counter, depth + 1, stepsLeft)
-                                        },
-                                        None -> (),
-                                    }
-                                };
-                                ci <- ri
-                            },
-                            Nil -> (),
-                        }
-                    };
-                    @found
+                    let builtInHit =
+                        if (isBuiltinIntSeedConcept(c.conceptName)) {
+                            let defSub = bindUnboundSeedVarsDefaultList(curArgs, sub);
+                            let defArgs = resolveSeedTypeList(defSub, c.typeArgs);
+                            if (isTypeListConcrete(defArgs)
+                                && canSatisfyConcreteConstraintCore(ctx, MkConstraint { conceptName: c.conceptName, typeArgs: defArgs }, 0)) {
+                                solveSeedConstraints(ctx, tps, allCs, rest, defSub, counter, depth + 1, stepsLeft)
+                            } else None
+                        } else None;
+                    match builtInHit {
+                        Some(res) -> Some(res),
+                        None -> findMap(ctx.kInstanceReg, (inst: InstanceInfo) ->
+                            if (inst.conceptName == c.conceptName && listLen(inst.targetTypes) == listLen(curArgs)) {
+                                let rmap = buildInstFreshSub(inst.typeParams, counter);
+                                let instTargets = applySubstToTypeList(inst.targetTypes, rmap);
+                                unifySeedTypeList(curArgs, instTargets, sub) >>= (sub1) -> {
+                                    let instCs = applySubstToConstraintList(inst.constraints, rmap);
+                                    solveSeedConstraints(ctx, tps, allCs, listAppend(instCs, rest), sub1, counter, depth + 1, stepsLeft)
+                                }
+                            } else None
+                        ),
+                    }
                 }
             },
         }
     }
-}
-
-def mapVarNamesToTypes(vs: List String): List Type = match vs {
-    Nil -> Nil,
-    Cons(v, r) -> Cons(TyVar(v), mapVarNamesToTypes(r)),
 }
 
 def solvePolySeedFromInstances(ctx: KCtx, tps: List String, cs: List ConstraintSpec): (Bool, List Type) = match cs {
@@ -1103,7 +945,7 @@ def solvePolySeedFromInstances(ctx: KCtx, tps: List String, cs: List ConstraintS
     _ -> {
         let initSub = cell Nil;
         forEach(tps, tv -> {
-if (isModeVarName(tv)) initSub <- Cons((tv, TyCon("$Local")), @initSub)
+            if (isModeVarName(tv)) initSub <- Cons((tv, TyCon("$Local")), @initSub)
         });
         match solveSeedConstraints(ctx, tps, cs, cs, @initSub, cell 0, 0, cell 512) {
             Some(args) -> (true, args),
@@ -1118,118 +960,49 @@ def canSeedPolySchemeWithInt(ctx: KCtx, scm: Scheme): (Bool, List Type) = {
         Nil -> (false, Nil),
         _ -> {
             let sub: Map String Type = mapNew();
-            let argsRev: Cell (List Type) = cell Nil;
-            forEach(tps, tv -> {
-                let conc = if (isModeVarName(tv)) TyCon("$Local") else TyCon("Int");
-                mapInsert(sub, tv, conc);
-                argsRev <- Cons(conc, @argsRev)
-            });
+            forEach(tps, tv -> mapInsert(sub, tv, if (isModeVarName(tv)) TyCon("$Local") else TyCon("Int")));
             // Allow fundeps to refine any dependent output type params from `Int` inputs!
-            let subFd: Map String Type = mapNew();
-            let ct2 = cell tps;
-            let hasMultiParamConcept = match schemeConstraints(scm) {
-                Nil -> false,
-                cs -> {
-                    let found = cell false;
-                    let cc0 = cell cs;
-                    while (!@found && match @cc0 { Nil -> false, _ -> true }) {
-                        match @cc0 {
-                            Cons(c0, rc0) -> {
-                                match mapGet(ctx.kConceptReg, c0.conceptName) {
-                                    Some(ci0) -> match ci0.fundeps {
-                                        Cons(_, _) -> found <- true,
-                                        Nil -> (),
-                                    },
-                                    None -> (),
-                                };
-                                cc0 <- rc0
-                            },
-                            Nil -> (),
-                        }
-                    };
-                    @found
-                },
-            };
+            let cs = schemeConstraints(scm);
+            let hasMultiParamConcept = any(cs, (c0: ConstraintSpec) -> match mapGet(ctx.kConceptReg, c0.conceptName) {
+                Some(ci0) -> match ci0.fundeps { Cons(_, _) -> true, Nil -> false },
+                None -> false,
+            });
             let finalSub =
                 if (!hasMultiParamConcept) sub
                 else {
                     // Seed non-fundep-rhs vars to Int, run fundep solver, then default remaining vars to Int
+                    let subFd: Map String Type = mapNew();
                     let rhsVars: Map String Bool = mapNew();
-                    let cc1 = cell (schemeConstraints(scm));
-                    while (match @cc1 { Nil -> false, _ -> true }) {
-                        match @cc1 {
-                            Cons(c1, rc1) -> {
-                                match mapGet(ctx.kConceptReg, c1.conceptName) {
-                                    Some(ci1) -> {
-                                        let cfd = cell ci1.fundeps;
-                                        while (match @cfd { Nil -> false, _ -> true }) {
-                                            match @cfd {
-                                                Cons(fd, rfd) -> {
-                                                    let sel = selectCoreTypesByNames(ci1.typeParams, fd.fdRhs, c1.typeArgs);
-                                                    let cs = cell sel;
-                                                    while (match @cs { Nil -> false, _ -> true }) {
-                                                        match @cs {
-                                                            Cons(TyVar(rv), rcs) -> { mapInsert(rhsVars, rv, true); cs <- rcs },
-                                                            Cons(_, rcs) -> cs <- rcs,
-                                                            Nil -> (),
-                                                        }
-                                                    };
-                                                    cfd <- rfd
-                                                },
-                                                Nil -> (),
-                                            }
-                                        }
-                                    },
-                                    None -> (),
-                                };
-                                cc1 <- rc1
-                            },
-                            Nil -> (),
-                        }
-                    };
-                    while (match @ct2 { Nil -> false, _ -> true }) {
-                        match @ct2 {
-                            Cons(tv, rt) -> {
-                                if (isModeVarName(tv)) mapInsert(subFd, tv, TyCon("$Local"))
-                                else if (!mapContains(rhsVars, tv)) mapInsert(subFd, tv, TyCon("Int"))
-;
-                                ct2 <- rt
-                            },
-                            Nil -> (),
-                        }
-                    };
-                    resolveFunDepsInSubst(ctx, schemeConstraints(scm), subFd);
-                    forEach(tps, tv -> {
+                    forEach(cs, (c1: ConstraintSpec) ->
+                        forEach(mapGet(ctx.kConceptReg, c1.conceptName), ci1 ->
+                            forEach(ci1.fundeps, (fd: FunDep) ->
+                                forEach(selectCoreTypesByNames(ci1.typeParams, fd.fdRhs, c1.typeArgs), t -> match t {
+                                    TyVar(rv) -> mapInsert(rhsVars, rv, true),
+                                    _ -> (),
+                                })
+                            )
+                        )
+                    );
+                    forEach(tps, tv ->
+                        if (isModeVarName(tv)) mapInsert(subFd, tv, TyCon("$Local"))
+                        else if (!mapContains(rhsVars, tv)) mapInsert(subFd, tv, TyCon("Int"))
+                    );
+                    resolveFunDepsInSubst(ctx, cs, subFd);
+                    forEach(tps, tv ->
                         if (!mapContains(subFd, tv)) {
                             mapInsert(subFd, tv, if (isModeVarName(tv)) TyCon("$Local") else TyCon("Int"))
                         }
-                    });
+                    );
                     subFd
                 };
-            let ok = cell true;
-            let cc = cell (schemeConstraints(scm));
-            while (@ok && match @cc { Nil -> false, _ -> true }) {
-                match @cc {
-                    Cons(c, rc) -> {
-                        let concC = MkConstraint {
-                            conceptName: c.conceptName,
-                            typeArgs: applySubstToTypeList(c.typeArgs, finalSub),
-                        };
-                        if (!canSatisfyConcreteConstraintCore(ctx, concC, 0)) ok <- false;
-                        cc <- rc
-                    },
-                    Nil -> (),
-                }
-            };
-            if (!@ok) solvePolySeedFromInstances(ctx, tps, schemeConstraints(scm))
-            else {
-                let finalArgsRev: Cell (List Type) = cell Nil;
-                forEach(tps, tv -> {
-                    let ta = match mapGet(finalSub, tv) { Some(t) -> t, None -> TyCon("Int") };
-                    finalArgsRev <- Cons(ta, @finalArgsRev)
-                });
-                (true, listRev(@finalArgsRev))
-            }
+            let ok = all(cs, (c: ConstraintSpec) ->
+                canSatisfyConcreteConstraintCore(ctx, MkConstraint {
+                    conceptName: c.conceptName,
+                    typeArgs: applySubstToTypeList(c.typeArgs, finalSub),
+                }, 0)
+            );
+            if (!ok) solvePolySeedFromInstances(ctx, tps, cs)
+            else (true, listMap(tps, tv -> unwrapOr(mapGet(finalSub, tv), TyCon("Int"))))
         },
     }
 }
@@ -1289,44 +1062,15 @@ def collectTyVarsInto(ty: Type, outRev: Cell (List String)): Void = match ty {
     _ -> (),
 }
 
-def constraintMentionsAnyVar(c: ConstraintSpec, vars: List String): Bool = {
-    let hit = cell false;
-    let cur = cell c.typeArgs;
-    while (match @cur { Nil -> false, _ -> !@hit }) {
-        match @cur {
-            Cons(ta, r) -> {
-                let tvRev: Cell (List String) = cell Nil;
-                collectTyVarsInto(ta, tvRev);
-                let ct = cell (@tvRev);
-                while (match @ct { Nil -> false, _ -> !@hit }) {
-                    match @ct {
-                        Cons(v, rv) -> {
-                            if (listContainsStr(vars, v)) hit <- true;
-                            ct <- rv
-                        },
-                        Nil -> (),
-                    }
-                };
-                cur <- r
-            },
-            Nil -> (),
-        }
-    };
-    @hit
-}
+def constraintMentionsAnyVar(c: ConstraintSpec, vars: List String): Bool =
+    any(c.typeArgs, ta -> {
+        let tvRev: Cell (List String) = cell Nil;
+        collectTyVarsInto(ta, tvRev);
+        any(@tvRev, v -> listContainsStr(vars, v))
+    })
 
-def filterConstraintsForVars(cs: List ConstraintSpec, vars: List String): List ConstraintSpec = {
-    let outRev: Cell (List ConstraintSpec) = cell Nil;
-    forEach(cs, c -> {
-if (constraintMentionsAnyVar(c, vars)) outRev <- Cons(c, @outRev)
-    });
-    listRev(@outRev)
-}
-
-def lookupFvRunTy(fvTys: List (String, Type), name: String): Option Type = match fvTys {
-    Nil -> None,
-    Cons((k, t), r) -> if (k == name) Some(t) else lookupFvRunTy(r, name),
-}
+def filterConstraintsForVars(cs: List ConstraintSpec, vars: List String): List ConstraintSpec =
+    listFilter(cs, c -> constraintMentionsAnyVar(c, vars))
 
 def tryDiscoverOneReplClosure(
     ctx: KCtx,
@@ -1337,10 +1081,7 @@ def tryDiscoverOneReplClosure(
     sig: String,
     discovered: Cell (List Instantiation)
 ): Void = {
-    let entryName = match mapGet(@gMonoReplOrigClosure, rawEntryName) {
-        Some(oc) -> oc,
-        None -> rawEntryName,
-    };
+    let entryName = unwrapOr(mapGet(@gMonoReplOrigClosure, rawEntryName), rawEntryName);
     let genSuffix = "@g" + intToStr(clsGen);
     let tplKey =
         if (mapContains(ctx.kGlobalFns, entryName + genSuffix)) entryName + genSuffix
@@ -1348,79 +1089,37 @@ def tryDiscoverOneReplClosure(
     let fvSig = mangleFvTypes(fvTys);
     let dispKey = entryName + genSuffix + "@" + sig + "@" + fvSig;
     if (!mapContains(@gMonoReplSpecDispatch, dispKey)) {
-        match mapGet(ctx.kGlobalFns, tplKey) {
-            Some(orig) -> {
-                let tparams = schemeTypeParams(orig.fnScm);
-                let origTy = schemeBody(orig.fnScm);
-                match tparams {
-                    Cons(_, _) -> {
-                        let sub: Map String Type = mapNew();
-                        unifyTypesInto(origTy, calleeTy, sub);
-                        let cfv = cell orig.fnFvs;
-                        while (match @cfv { Nil -> false, _ -> true }) {
-                            match @cfv {
-                                Cons(fvd, rf) -> {
-                                    match lookupFvRunTy(fvTys, fvd.vname) {
-                                        Some(rty) -> unifyTypesInto(schemeBody(fvd.vscm), rty, sub),
-                                        None -> (),
-                                    };
-                                    cfv <- rf
-                                },
-                                Nil -> (),
-                            }
-                        };
-                        match mapGet(@gMonoReplGlobalTypes, intToStr(clsGen)) {
-                            Some(genGlobalTys) -> unifyTermGlobalVarsInto(orig.fnBody, genGlobalTys, sub),
-                            None -> (),
-                        };
-                        let argsRev: Cell (List Type) = cell Nil;
-                        let ok = cell true;
-                        let ct = cell tparams;
-                        while (match @ct { Nil -> false, _ -> @ok }) {
-                            match @ct {
-                                Cons(tv, rt) -> {
-                                    match mapGet(sub, tv) {
-                                        Some(at) if (isTypeConcrete(at)) ->
-                                            argsRev <- Cons(at, @argsRev),
-                                        _ -> ok <- false,
-                                    };
-                                    ct <- rt
-                                },
-                                Nil -> (),
-                            }
-                        };
-                        if (@ok) {
-                            let instArgs = listRev(@argsRev);
-                            let appliedTy = applyExplicitSubst(origTy, sub);
-                            if (mangleArrSig(appliedTy) == sig) {
-                                let csOk = cell true;
-                                let cc = cell (schemeConstraints(orig.fnScm));
-                                while (match @cc { Nil -> false, _ -> @csOk }) {
-                                    match @cc {
-                                        Cons(c, rc) -> {
-                                            let concC = MkConstraint {
-                                                conceptName: c.conceptName,
-                                                typeArgs: applySubstToTypeList(c.typeArgs, sub),
-                                            };
-                                            if (!canSatisfyConcreteConstraintCore(ctx, concC, 0)) csOk <- false;
-                                            cc <- rc
-                                        },
-                                        Nil -> (),
-                                    }
-                                };
-                                if (@csOk) {
-                                    let inst = mkInst(tplKey, instArgs);
-                                    mapInsert(@gMonoReplSpecDispatch, dispKey, inst.instMangled);
-                                    discovered <- Cons(inst, @discovered)
-                                }
-                            }
+        forEach(mapGet(ctx.kGlobalFns, tplKey), (orig: FunDef) -> {
+            let tparams = schemeTypeParams(orig.fnScm);
+            let origTy = schemeBody(orig.fnScm);
+            match tparams {
+                Cons(_, _) -> {
+                    let sub: Map String Type = mapNew();
+                    unifyTypesInto(origTy, calleeTy, sub);
+                    forEach(orig.fnFvs, (fvd: VarDecl) ->
+                        forEach(assocLookup(fvTys, fvd.vname), rty -> unifyTypesInto(schemeBody(fvd.vscm), rty, sub))
+                    );
+                    forEach(mapGet(@gMonoReplGlobalTypes, intToStr(clsGen)), genGlobalTys ->
+                        unifyTermGlobalVarsInto(orig.fnBody, genGlobalTys, sub)
+                    );
+                    forEach(collectSubstArgs(tparams, sub), instArgs -> {
+                        let appliedTy = applyExplicitSubst(origTy, sub);
+                        if (mangleArrSig(appliedTy) == sig
+                            && all(schemeConstraints(orig.fnScm), (c: ConstraintSpec) ->
+                                canSatisfyConcreteConstraintCore(ctx, MkConstraint {
+                                    conceptName: c.conceptName,
+                                    typeArgs: applySubstToTypeList(c.typeArgs, sub),
+                                }, 0)
+                            )) {
+                            let inst = mkInst(tplKey, instArgs);
+                            mapInsert(@gMonoReplSpecDispatch, dispKey, inst.instMangled);
+                            discovered <- Cons(inst, @discovered)
                         }
-                    },
-                    Nil -> (),
-                }
-            },
-            None -> (),
-        }
+                    })
+                },
+                Nil -> (),
+            }
+        })
     }
 }
 
@@ -1496,297 +1195,184 @@ pub def runMonomorphizationWorklist(ctx: KCtx): (Map String FunDef, List String,
         let curGen = @gMonoReplDeclGen;
         let genSuffix = "@g" + intToStr(curGen);
         let savedTpl = @gMonoReplTemplates;
-        let tks = mapKeys(savedTpl);
-        let tn = vecLen(tks);
-        let ti = cell 0;
-        while (@ti < tn) {
-            let k = vecGetOr(tks, @ti, "");
+        forEach(mapKeys(savedTpl), k ->
             if (!mapContains(ctx.kGlobalFns, k)) {
-                match mapGet(savedTpl, k) {
-                    Some(fd) -> mapInsert(ctx.kGlobalFns, k, fd),
-                    None -> (),
-                }
-            };
-            ti <- @ti + 1
-        };
+                forEach(mapGet(savedTpl, k), fd -> mapInsert(ctx.kGlobalFns, k, fd))
+            }
+        );
         let savedLift = @gMonoReplLifted;
-        let lks = mapKeys(savedLift);
-        let ln = vecLen(lks);
-        let li = cell 0;
-        while (@li < ln) {
-            let k = vecGetOr(lks, @li, "");
+        forEach(mapKeys(savedLift), k ->
             if (!mapContains(ctx.kLiftedClosures, k)) {
-                match mapGet(savedLift, k) {
-                    Some(cids) -> mapInsert(ctx.kLiftedClosures, k, cids),
-                    None -> (),
-                }
-            };
-            li <- @li + 1
-        };
+                forEach(mapGet(savedLift, k), cids -> mapInsert(ctx.kLiftedClosures, k, cids))
+            }
+        );
         // Map lifted children to their parent function so named factories (e.g. `def build(k) = (x) -> tag(x)+k`)
         // also snapshot their polymorphic lifted closures with parent constraints.
         let childToParent: Map String String = mapNew();
-        let clks = mapKeys(ctx.kLiftedClosures);
-        let cln = vecLen(clks);
-        let cli = cell 0;
-        while (@cli < cln) {
-            let pfn = vecGetOr(clks, @cli, "");
-            match mapGet(ctx.kLiftedClosures, pfn) {
-                Some(cids) -> {
-                    forEach(cids, cid -> mapInsert(childToParent, cid, pfn))
-                },
-                None -> (),
-            };
-            cli <- @cli + 1
-        };
+        forEach(mapKeys(ctx.kLiftedClosures), pfn ->
+            forEach(mapGet(ctx.kLiftedClosures, pfn), cids ->
+                forEach(cids, cid -> mapInsert(childToParent, cid, pfn))
+            )
+        );
         // Snapshot any newly lifted polymorphic closures BEFORE phantom sanitization
-        let nSnap = vecLen(ctx.kAllFnNames);
-        let si = cell 0;
-        while (@si < nSnap) {
-            let fnm = vecGetOr(ctx.kAllFnNames, @si, "");
+        forEach(ctx.kAllFnNames, fnm -> {
             let isLifted = strStartsWith(fnm, re + ".") || mapContains(childToParent, fnm);
             let tplKey = fnm + genSuffix;
             if (isLifted && !mapContains(savedTpl, tplKey)) {
-                match mapGet(ctx.kGlobalFns, fnm) {
-                    Some(fd) -> {
-                        let origTy = schemeBody(fd.fnScm);
-                        let tvRev: Cell (List String) = cell Nil;
-                        collectTyVarsInto(origTy, tvRev);
-                        collectVarDeclTyVarsInto(fd.fnFvs, tvRev);
-                        collectTermGlobalTyVarsInto(fd.fnBody, tvRev);
-                        let tvs = listRev(@tvRev);
-                        match tvs {
-                            Cons(_, _) -> {
-                                // Walk up to root parent to collect enclosing constraints
-                                let rootP = cell fnm;
-                                let depth = cell 0;
-                                while (@depth < 16 && mapContains(childToParent, @rootP)) {
-                                    match mapGet(childToParent, @rootP) {
-                                        Some(p) -> rootP <- p,
-                                        None -> (),
-                                    };
-                                    depth <- @depth + 1
-                                };
-                                let parentCs = match mapGet(ctx.kGlobalFns, @rootP) {
-                                    Some(pfd) -> schemeConstraints(pfd.fnScm),
-                                    None -> Nil,
-                                };
-                                let fcs = filterConstraintsForVars(parentCs, tvs);
-                                // Transitively snapshot all polymorphic top-level functions AND all nested lifted
-                                // child closures reachable from this closure under immutable names so rebinding
-                                // any direct or indirect dependency (even inside nested lambdas) cannot alter it.
-                                let snapRename: Map String String = mapNew();
-                                let depQueue: Vec String = vecNew();
-                                let depQueued: Map String Bool = mapNew();
-                                let kidSet: Map String Bool = mapNew();
-                                let initCalled: Map String Bool = mapNew();
-                                collectTermCalledFnsInto(fd.fnBody, initCalled);
-                                let iks = mapKeys(initCalled);
-                                let ikn = vecLen(iks);
-                                let iki = cell 0;
-                                while (@iki < ikn) {
-                                    let d0 = vecGetOr(iks, @iki, "");
-                                    if (!mapContains(depQueued, d0)) {
-                                        mapInsert(depQueued, d0, true);
-                                        vecPush(depQueue, d0)
-                                    };
-                                    iki <- @iki + 1
-                                };
-                                let depOrder: Vec String = vecNew();
-                                let kidOrder: Vec String = vecNew();
-                                let dqHead = cell 0;
-                                while (@dqHead < vecLen(depQueue)) {
-                                    let dep = vecGetOr(depQueue, @dqHead, "");
-                                    dqHead <- @dqHead + 1;
-                                    if (dep != fnm && !strStartsWith(dep, "__repl_snap_") && !strStartsWith(dep, re + ".")) {
-                                        match mapGet(ctx.kGlobalFns, dep) {
-                                            Some(depFd) -> {
-                                                let depTvs = match schemeTypeParams(depFd.fnScm) {
-                                                    Cons(_, _) -> schemeTypeParams(depFd.fnScm),
-                                                    Nil -> {
-                                                        let tvR: Cell (List String) = cell Nil;
-                                                        collectTyVarsInto(schemeBody(depFd.fnScm), tvR);
-                                                        listRev(@tvR)
-                                                    },
-                                                };
-                                                let isPolyDep = match depTvs { Cons(_, _) -> true, Nil -> false };
-                                                let isKidDep = mapContains(kidSet, dep);
-                                                if (isPolyDep && !isKidDep) {
-                                                    let snapNm = "__repl_snap_" + re + "_" + dep;
-                                                    if (!mapContains(snapRename, dep)) {
-                                                        mapInsert(snapRename, dep, snapNm);
-                                                        vecPush(depOrder, dep);
-                                                        let directK: Cell (List String) = cell Nil;
-                                                        collectTermMakeClsEntriesInto(depFd.fnBody, directK);
-                                                        forEach(@directK, k0 -> mapInsert(kidSet, k0, true));
-                                                        let subCalled: Map String Bool = mapNew();
-                                                        collectTermCalledFnsInto(depFd.fnBody, subCalled);
-                                                        let sks = mapKeys(subCalled);
-                                                        let skn = vecLen(sks);
-                                                        let ski = cell 0;
-                                                        while (@ski < skn) {
-                                                            let sd = vecGetOr(sks, @ski, "");
-                                                            if (!mapContains(depQueued, sd)) {
-                                                                mapInsert(depQueued, sd, true);
-                                                                vecPush(depQueue, sd)
-                                                            };
-                                                            ski <- @ski + 1
-                                                        }
-                                                    }
-                                                } else if (isKidDep) {
-                                                    let snapKidNm = "__repl_snap_" + re + "_" + dep;
-                                                    mapInsert(snapRename, dep, snapKidNm);
-                                                    vecPush(kidOrder, dep);
-                                                    let directK: Cell (List String) = cell Nil;
-                                                    collectTermMakeClsEntriesInto(depFd.fnBody, directK);
-                                                    forEach(@directK, k0 -> mapInsert(kidSet, k0, true));
-                                                    let subCalled: Map String Bool = mapNew();
-                                                    collectTermCalledFnsInto(depFd.fnBody, subCalled);
-                                                    let sks = mapKeys(subCalled);
-                                                    let skn = vecLen(sks);
-                                                    let ski = cell 0;
-                                                    while (@ski < skn) {
-                                                        let sd = vecGetOr(sks, @ski, "");
-                                                        if (!mapContains(depQueued, sd)) {
-                                                            mapInsert(depQueued, sd, true);
-                                                            vecPush(depQueue, sd)
-                                                        };
-                                                        ski <- @ski + 1
-                                                    }
-                                                }
-                                            },
-                                            None -> (),
-                                        }
+                forEach(mapGet(ctx.kGlobalFns, fnm), (fd: FunDef) -> {
+                    let origTy = schemeBody(fd.fnScm);
+                    let tvRev: Cell (List String) = cell Nil;
+                    collectTyVarsInto(origTy, tvRev);
+                    collectVarDeclTyVarsInto(fd.fnFvs, tvRev);
+                    collectTermGlobalTyVarsInto(fd.fnBody, tvRev);
+                    let tvs = listRev(@tvRev);
+                    match tvs {
+                        Cons(_, _) -> {
+                            // Walk up to root parent to collect enclosing constraints
+                            let rootP = cell fnm;
+                            let depth = cell 0;
+                            while (@depth < 16 && mapContains(childToParent, @rootP)) {
+                                forEach(mapGet(childToParent, @rootP), p -> rootP <- p);
+                                depth <- @depth + 1
+                            };
+                            let parentCs = match mapGet(ctx.kGlobalFns, @rootP) {
+                                Some(pfd) -> schemeConstraints(pfd.fnScm),
+                                None -> Nil,
+                            };
+                            let fcs = filterConstraintsForVars(parentCs, tvs);
+                            // Transitively snapshot all polymorphic top-level functions AND all nested lifted
+                            // child closures reachable from this closure under immutable names so rebinding
+                            // any direct or indirect dependency (even inside nested lambdas) cannot alter it.
+                            let snapRename: Map String String = mapNew();
+                            let depQueue: Vec String = vecNew();
+                            let depQueued: Map String Bool = mapNew();
+                            let kidSet: Map String Bool = mapNew();
+                            let enqueueTermCalls = (tm: TaggedTerm) -> {
+                                let called: Map String Bool = mapNew();
+                                collectTermCalledFnsInto(tm, called);
+                                forEach(mapKeys(called), sd ->
+                                    if (!mapContains(depQueued, sd)) {
+                                        mapInsert(depQueued, sd, true);
+                                        vecPush(depQueue, sd)
                                     }
-                                };
-                                let emptySub: Map String Type = mapNew();
-                                let hasSnaps = vecLen(depOrder) > 0 || vecLen(kidOrder) > 0;
-                                let di = cell 0;
-                                while (@di < vecLen(depOrder)) {
-                                    let dep = vecGetOr(depOrder, @di, "");
-                                    match (mapGet(snapRename, dep), mapGet(ctx.kGlobalFns, dep)) {
-                                        (Some(snapNm), Some(depFd)) ->
-                                            if (!mapContains(savedTpl, snapNm)) {
-                                                let snappedDepBody = specializeTerm(depFd.fnBody, emptySub, snapRename);
-                                                let snapScm = match schemeTypeParams(depFd.fnScm) {
+                                )
+                            };
+                            enqueueTermCalls(fd.fnBody);
+                            let depOrder: Vec String = vecNew();
+                            let kidOrder: Vec String = vecNew();
+                            let dqHead = cell 0;
+                            while (@dqHead < vecLen(depQueue)) {
+                                let dep = vecGetOr(depQueue, @dqHead, "");
+                                dqHead <- @dqHead + 1;
+                                if (dep != fnm && !strStartsWith(dep, "__repl_snap_") && !strStartsWith(dep, re + ".")) {
+                                    forEach(mapGet(ctx.kGlobalFns, dep), (depFd: FunDef) -> {
+                                        let depTvs = match schemeTypeParams(depFd.fnScm) {
+                                            Cons(_, _) -> schemeTypeParams(depFd.fnScm),
+                                            Nil -> {
+                                                let tvR: Cell (List String) = cell Nil;
+                                                collectTyVarsInto(schemeBody(depFd.fnScm), tvR);
+                                                listRev(@tvR)
+                                            },
+                                        };
+                                        let isPolyDep = match depTvs { Cons(_, _) -> true, Nil -> false };
+                                        let isKidDep = mapContains(kidSet, dep);
+                                        if (isKidDep || (isPolyDep && !mapContains(snapRename, dep))) {
+                                            mapInsert(snapRename, dep, "__repl_snap_" + re + "_" + dep);
+                                            vecPush(if (isKidDep) kidOrder else depOrder, dep);
+                                            let directK: Cell (List String) = cell Nil;
+                                            collectTermMakeClsEntriesInto(depFd.fnBody, directK);
+                                            forEach(@directK, k0 -> mapInsert(kidSet, k0, true));
+                                            enqueueTermCalls(depFd.fnBody)
+                                        }
+                                    })
+                                }
+                            };
+                            let emptySub: Map String Type = mapNew();
+                            let hasSnaps = vecLen(depOrder) > 0 || vecLen(kidOrder) > 0;
+                            let materializeSnap = (dep: String, promotePolyScm: Bool) ->
+                                match (mapGet(snapRename, dep), mapGet(ctx.kGlobalFns, dep)) {
+                                    (Some(snapNm), Some(depFd)) ->
+                                        if (!mapContains(savedTpl, snapNm)) {
+                                            let snappedBody = specializeTerm(depFd.fnBody, emptySub, snapRename);
+                                            let snapScm =
+                                                if (!promotePolyScm) depFd.fnScm
+                                                else match schemeTypeParams(depFd.fnScm) {
                                                     Cons(_, _) -> depFd.fnScm,
                                                     Nil -> {
                                                         let tvR: Cell (List String) = cell Nil;
                                                         collectTyVarsInto(schemeBody(depFd.fnScm), tvR);
-                                                        let dtvs = listRev(@tvR);
-                                                        match dtvs {
-                                                            Cons(_, _) -> ScmPolyConstrained(dtvs, schemeConstraints(depFd.fnScm), schemeBody(depFd.fnScm)),
+                                                        match listRev(@tvR) {
+                                                            Cons(h, t) -> ScmPolyConstrained(Cons(h, t), schemeConstraints(depFd.fnScm), schemeBody(depFd.fnScm)),
                                                             Nil -> depFd.fnScm,
                                                         }
                                                     },
                                                 };
-                                                let snapDef = MkFunDef {
-                                                    fnName: snapNm,
-                                                    fnSpan: depFd.fnSpan,
-                                                    fnScm: snapScm,
-                                                    fnParams: depFd.fnParams,
-                                                    fnFvs: depFd.fnFvs,
-                                                    fnBody: snappedDepBody,
-                                                };
-                                                mapInsert(savedTpl, snapNm, snapDef);
-                                                mapInsert(ctx.kGlobalFns, snapNm, snapDef);
-                                                let depKids: Cell (List String) = cell Nil;
-                                                collectTermMakeClsEntriesInto(snappedDepBody, depKids);
-                                                let dkids = listRev(@depKids);
-                                                match dkids {
-                                                    Cons(_, _) -> {
-                                                        mapInsert(savedLift, snapNm, dkids);
-                                                        mapInsert(ctx.kLiftedClosures, snapNm, dkids)
-                                                    },
-                                                    Nil -> (),
-                                                }
-                                            },
-                                        _ -> (),
-                                    };
-                                    di <- @di + 1
-                                };
-                                let ki = cell 0;
-                                while (@ki < vecLen(kidOrder)) {
-                                    let dkid = vecGetOr(kidOrder, @ki, "");
-                                    match (mapGet(snapRename, dkid), mapGet(ctx.kGlobalFns, dkid)) {
-                                        (Some(snapKidNm), Some(kfd)) ->
-                                            if (!mapContains(savedTpl, snapKidNm)) {
-                                                let snappedKidBody = specializeTerm(kfd.fnBody, emptySub, snapRename);
-                                                let snappedKid = MkFunDef {
-                                                    fnName: snapKidNm,
-                                                    fnSpan: kfd.fnSpan,
-                                                    fnScm: kfd.fnScm,
-                                                    fnParams: kfd.fnParams,
-                                                    fnFvs: kfd.fnFvs,
-                                                    fnBody: snappedKidBody,
-                                                };
-                                                mapInsert(savedTpl, snapKidNm, snappedKid);
-                                                mapInsert(ctx.kGlobalFns, snapKidNm, snappedKid);
-                                                let nestedKids: Cell (List String) = cell Nil;
-                                                collectTermMakeClsEntriesInto(snappedKidBody, nestedKids);
-                                                let nkids = listRev(@nestedKids);
-                                                match nkids {
-                                                    Cons(_, _) -> {
-                                                        mapInsert(savedLift, snapKidNm, nkids);
-                                                        mapInsert(ctx.kLiftedClosures, snapKidNm, nkids)
-                                                    },
-                                                    Nil -> (),
-                                                }
-                                            },
-                                        _ -> (),
-                                    };
-                                    ki <- @ki + 1
-                                };
-                                let bodySnapped =
-                                    if (hasSnaps) specializeTerm(fd.fnBody, emptySub, snapRename)
-                                    else fd.fnBody;
-                                let tplFd = MkFunDef {
-                                    fnName: tplKey,
-                                    fnSpan: fd.fnSpan,
-                                    fnScm: ScmPolyConstrained(tvs, fcs, origTy),
-                                    fnParams: fd.fnParams,
-                                    fnFvs: fd.fnFvs,
-                                    fnBody: bodySnapped,
-                                };
-                                mapInsert(savedTpl, tplKey, tplFd);
-                                mapInsert(ctx.kGlobalFns, tplKey, tplFd);
-                                // Also preserve raw unsanitized child closures referenced by `TmMakeCls` inside `tplFd`
-                                // so `materializeSpecialization(ctx, mkInst(tplKey, ...))` specializes inner closures too.
-                                let directKids: Cell (List String) = cell Nil;
-                                collectTermMakeClsEntriesInto(bodySnapped, directKids);
-                                let kids = listRev(@directKids);
-                                match kids {
-                                    Cons(_, _) -> {
-                                        mapInsert(savedLift, tplKey, kids);
-                                        mapInsert(ctx.kLiftedClosures, tplKey, kids);
-                                        forEach(kids, kid -> {
-                                            if (!mapContains(savedTpl, kid)) {
-                                                match mapGet(ctx.kGlobalFns, kid) {
-                                                    Some(kfd) -> mapInsert(savedTpl, kid, kfd),
-                                                    None -> (),
-                                                }
+                                            let snapDef = MkFunDef {
+                                                fnName: snapNm,
+                                                fnSpan: depFd.fnSpan,
+                                                fnScm: snapScm,
+                                                fnParams: depFd.fnParams,
+                                                fnFvs: depFd.fnFvs,
+                                                fnBody: snappedBody,
+                                            };
+                                            mapInsert(savedTpl, snapNm, snapDef);
+                                            mapInsert(ctx.kGlobalFns, snapNm, snapDef);
+                                            let depKids: Cell (List String) = cell Nil;
+                                            collectTermMakeClsEntriesInto(snappedBody, depKids);
+                                            match listRev(@depKids) {
+                                                Cons(hk, tk) -> {
+                                                    let dkids = Cons(hk, tk);
+                                                    mapInsert(savedLift, snapNm, dkids);
+                                                    mapInsert(ctx.kLiftedClosures, snapNm, dkids)
+                                                },
+                                                Nil -> (),
                                             }
-                                        })
-                                    },
-                                    Nil -> match mapGet(ctx.kLiftedClosures, fnm) {
-                                        Some(cids) -> mapInsert(savedLift, tplKey, cids),
-                                        None -> (),
-                                    },
+                                        },
+                                    _ -> (),
                                 };
-                                let rootKey = @rootP + genSuffix;
-                                let prevSibs = match mapGet(savedLift, rootKey) { Some(xs) -> xs, None -> Nil };
-                                if (!listContainsStr(prevSibs, fnm)) {
-                                    mapInsert(savedLift, rootKey, Cons(fnm, prevSibs))
-                                }
-                            },
-                            Nil -> (),
-                        }
-                    },
-                    None -> (),
-                }
-            };
-            si <- @si + 1
-        }
+                            forEach(depOrder, dep -> materializeSnap(dep, true));
+                            forEach(kidOrder, dkid -> materializeSnap(dkid, false));
+                            let bodySnapped =
+                                if (hasSnaps) specializeTerm(fd.fnBody, emptySub, snapRename)
+                                else fd.fnBody;
+                            let tplFd = MkFunDef {
+                                fnName: tplKey,
+                                fnSpan: fd.fnSpan,
+                                fnScm: ScmPolyConstrained(tvs, fcs, origTy),
+                                fnParams: fd.fnParams,
+                                fnFvs: fd.fnFvs,
+                                fnBody: bodySnapped,
+                            };
+                            mapInsert(savedTpl, tplKey, tplFd);
+                            mapInsert(ctx.kGlobalFns, tplKey, tplFd);
+                            // Also preserve raw unsanitized child closures referenced by `TmMakeCls` inside `tplFd`
+                            // so `materializeSpecialization(ctx, mkInst(tplKey, ...))` specializes inner closures too.
+                            let directKids: Cell (List String) = cell Nil;
+                            collectTermMakeClsEntriesInto(bodySnapped, directKids);
+                            match listRev(@directKids) {
+                                Cons(hk, tk) -> {
+                                    let kids = Cons(hk, tk);
+                                    mapInsert(savedLift, tplKey, kids);
+                                    mapInsert(ctx.kLiftedClosures, tplKey, kids);
+                                    forEach(kids, kid ->
+                                        if (!mapContains(savedTpl, kid)) {
+                                            forEach(mapGet(ctx.kGlobalFns, kid), kfd -> mapInsert(savedTpl, kid, kfd))
+                                        }
+                                    )
+                                },
+                                Nil -> forEach(mapGet(ctx.kLiftedClosures, fnm), cids -> mapInsert(savedLift, tplKey, cids)),
+                            };
+                            let rootKey = @rootP + genSuffix;
+                            let prevSibs = unwrapOr(mapGet(savedLift, rootKey), Nil);
+                            if (!listContainsStr(prevSibs, fnm)) {
+                                mapInsert(savedLift, rootKey, Cons(fnm, prevSibs))
+                            }
+                        },
+                        Nil -> (),
+                    }
+                })
+            }
+        })
     };
 
     let queue: Vec String = vecNew();
@@ -1797,55 +1383,43 @@ pub def runMonomorphizationWorklist(ctx: KCtx): (Map String FunDef, List String,
     // Identify inner closures belonging to polymorphic templates so unspecialized templates are never seeded/emitted
     let templateClosures: Map String Bool = mapNew();
     let totalInitial = vecLen(ctx.kAllFnNames);
-    let t0 = cell 0;
-    while (@t0 < totalInitial) {
-        let fnm = vecGetOr(ctx.kAllFnNames, @t0, "");
-        match mapGet(ctx.kGlobalFns, fnm) {
-            Some(fd) -> match schemeTypeParams(fd.fnScm) {
-                Cons(_, _) -> {
-                    let isUnconstrainedMain =
-                        (strLen(@gMonoReplEntry) > 0 && isMonoEntryTarget(fnm))
-                        || (isMonoEntryTarget(fnm) && match fd.fnScm { ScmPolyConstrained(_, _, _) -> false, _ -> true });
-                    if (!isUnconstrainedMain) markTransitiveTemplateClosures(ctx.kLiftedClosures, fnm, templateClosures)
-                },
-                Nil -> (),
+    forEach(ctx.kAllFnNames, fnm ->
+        forEach(mapGet(ctx.kGlobalFns, fnm), (fd: FunDef) -> match schemeTypeParams(fd.fnScm) {
+            Cons(_, _) -> {
+                let isUnconstrainedMain =
+                    (strLen(@gMonoReplEntry) > 0 && isMonoEntryTarget(fnm))
+                    || (isMonoEntryTarget(fnm) && match fd.fnScm { ScmPolyConstrained(_, _, _) -> false, _ -> true });
+                if (!isUnconstrainedMain) markTransitiveTemplateClosures(ctx.kLiftedClosures, fnm, templateClosures)
             },
-            None -> (),
-        };
-        t0 <- @t0 + 1
-    };
+            Nil -> (),
+        })
+    );
 
     // Seed with concrete monomorphic top-level functions (preserving polymorphic templates intact!)
-    let i = cell 0;
-    while (@i < totalInitial) {
-        let fnm = vecGetOr(ctx.kAllFnNames, @i, "");
+    forEach(ctx.kAllFnNames, fnm ->
         if (!mapContains(templateClosures, fnm)) {
-            match mapGet(ctx.kGlobalFns, fnm) {
-                Some(fd) -> {
-                    let isMono =
-                        if (isMonoEntryTarget(fnm)) (strLen(@gMonoReplEntry) > 0 || match fd.fnScm { ScmPolyConstrained(_, _, _) -> false, _ -> true })
-                        else match schemeTypeParams(fd.fnScm) {
-                            Nil -> isTypeConcrete(schemeBody(fd.fnScm)),
-                            _ -> false,
-                        };
-                    if (isMono) {
-                        let cleanFd = MkFunDef {
-                            fnName: fd.fnName,
-                            fnSpan: fd.fnSpan,
-                            fnScm: ScmMono(defaultPhantomType(schemeBody(fd.fnScm))),
-                            fnParams: sanitizeVarDecls(fd.fnParams),
-                            fnFvs: sanitizeVarDecls(fd.fnFvs),
-                            fnBody: sanitizePhantomTerm(fd.fnBody),
-                        };
-                        mapInsert(ctx.kGlobalFns, fnm, cleanFd);
-                        vecPush(queue, fnm)
-                    }
-                },
-                None -> (),
-            }
-        };
-        i <- @i + 1
-    };
+            forEach(mapGet(ctx.kGlobalFns, fnm), (fd: FunDef) -> {
+                let isMono =
+                    if (isMonoEntryTarget(fnm)) (strLen(@gMonoReplEntry) > 0 || match fd.fnScm { ScmPolyConstrained(_, _, _) -> false, _ -> true })
+                    else match schemeTypeParams(fd.fnScm) {
+                        Nil -> isTypeConcrete(schemeBody(fd.fnScm)),
+                        _ -> false,
+                    };
+                if (isMono) {
+                    let cleanFd = MkFunDef {
+                        fnName: fd.fnName,
+                        fnSpan: fd.fnSpan,
+                        fnScm: ScmMono(defaultPhantomType(schemeBody(fd.fnScm))),
+                        fnParams: sanitizeVarDecls(fd.fnParams),
+                        fnFvs: sanitizeVarDecls(fd.fnFvs),
+                        fnBody: sanitizePhantomTerm(fd.fnBody),
+                    };
+                    mapInsert(ctx.kGlobalFns, fnm, cleanFd);
+                    vecPush(queue, fnm)
+                }
+            })
+        }
+    );
 
     if (strLen(re) > 0) {
         let liveDisc: Cell (List Instantiation) = cell Nil;
@@ -1855,47 +1429,36 @@ pub def runMonomorphizationWorklist(ctx: KCtx): (Map String FunDef, List String,
                 let sig = mangleArrSig(vt);
                 forEach(@gMonoReplLiveClosures, entry -> {
                     let (entryName, clsGen, fvTys) = entry;
-                    let normEntry = match mapGet(@gMonoReplOrigClosure, entryName) {
-                        Some(oc) -> oc,
-                        None -> entryName,
-                    };
+                    let normEntry = unwrapOr(mapGet(@gMonoReplOrigClosure, entryName), entryName);
                     if (normEntry == targetEntry && clsGen == targetGen) {
                         let fvSig = mangleFvTypes(fvTys);
                         let ownKey = targetEntry + "@g" + intToStr(targetGen) + "@" + fvSig;
                         let beforeDisc = @liveDisc;
                         tryDiscoverOneReplClosure(ctx, entryName, clsGen, fvTys, vt, sig, liveDisc);
                         match @liveDisc {
-                            Cons(inst, rest) if (listLen(@liveDisc) > listLen(beforeDisc)) ->
+                            Cons(inst, _) if (listLen(@liveDisc) > listLen(beforeDisc)) ->
                                 mapInsert(@gMonoReplClosureOwnSpec, ownKey, inst.instMangled),
                             _ -> match mapGet(@gMonoReplSpecDispatch, targetEntry + "@g" + intToStr(targetGen) + "@" + sig + "@" + fvSig) {
                                 Some(sn) -> mapInsert(@gMonoReplClosureOwnSpec, ownKey, sn),
-                                None -> match mapGet(@gMonoReplSpecDispatch, targetEntry + "@g" + intToStr(targetGen) + "@" + sig + "@") {
-                                    Some(sn) -> mapInsert(@gMonoReplClosureOwnSpec, ownKey, sn),
-                                    None -> (),
-                                },
+                                None -> forEach(mapGet(@gMonoReplSpecDispatch, targetEntry + "@g" + intToStr(targetGen) + "@" + sig + "@"), sn ->
+                                    mapInsert(@gMonoReplClosureOwnSpec, ownKey, sn)
+                                ),
                             },
                         }
                     }
                 })
             }
         });
-        forEach(listRev(@liveDisc), (inst: Instantiation) -> {
-            if (!mapContains(createdSpecs, inst.instMangled)) {
-                mapInsert(createdSpecs, inst.instMangled, true);
-                let created = materializeSpecialization(ctx, inst);
-                forEach(created, cnm -> vecPush(queue, cnm))
-            }
-        })
+        enqueueDiscoveredSpecs(ctx, listRev(@liveDisc), createdSpecs, queue)
     };
 
     // Rewrite global value initializers
     let initDiscovered: Cell (List Instantiation) = cell Nil;
-    let newGlobalsRev = cell Nil;
-    forEach(listRev(@ctx.kGlobalValsRev), (g: GlobalValDef) -> {
-        let cleanTy = defaultPhantomType(g.gvTy);
-        let cleanInit = sanitizePhantomTerm(g.gvInit);
-        let rwInit = rewriteCallsInTerm(ctx, cleanInit, initDiscovered);
-        newGlobalsRev <- Cons(MkGlobalValDef { gvName: g.gvName, gvSpan: g.gvSpan, gvTy: cleanTy, gvInit: rwInit }, @newGlobalsRev)
+    let newGlobals = listMap(listRev(@ctx.kGlobalValsRev), (g: GlobalValDef) -> MkGlobalValDef {
+        gvName: g.gvName,
+        gvSpan: g.gvSpan,
+        gvTy: defaultPhantomType(g.gvTy),
+        gvInit: rewriteCallsInTerm(ctx, sanitizePhantomTerm(g.gvInit), initDiscovered),
     });
 
     enqueueDiscoveredSpecs(ctx, listRev(@initDiscovered), createdSpecs, queue);
@@ -1907,22 +1470,12 @@ pub def runMonomorphizationWorklist(ctx: KCtx): (Map String FunDef, List String,
             let fnId = vecGetOr(queue, h, "");
             if (!mapContains(processed, fnId)) {
                 mapInsert(processed, fnId, true);
-                match mapGet(ctx.kGlobalFns, fnId) {
-                    Some(fd) -> {
-                        let disc: Cell (List Instantiation) = cell Nil;
-                        let rwBody = rewriteCallsInTerm(ctx, fd.fnBody, disc);
-                        mapInsert(ctx.kGlobalFns, fnId, MkFunDef {
-                            fnName: fd.fnName,
-                            fnSpan: fd.fnSpan,
-                            fnScm: fd.fnScm,
-                            fnParams: fd.fnParams,
-                            fnFvs: fd.fnFvs,
-                            fnBody: rwBody,
-                        });
-                        enqueueDiscoveredSpecs(ctx, listRev(@disc), createdSpecs, queue)
-                    },
-                    None -> (),
-                }
+                forEach(mapGet(ctx.kGlobalFns, fnId), (fd: FunDef) -> {
+                    let disc: Cell (List Instantiation) = cell Nil;
+                    let rwBody = rewriteCallsInTerm(ctx, fd.fnBody, disc);
+                    mapInsert(ctx.kGlobalFns, fnId, withFunBody(fd, rwBody));
+                    enqueueDiscoveredSpecs(ctx, listRev(@disc), createdSpecs, queue)
+                })
             }
         }
     };
@@ -1934,16 +1487,15 @@ pub def runMonomorphizationWorklist(ctx: KCtx): (Map String FunDef, List String,
     // and record any unseedable user polymorphic functions so `verify` fails closed with `unknown`.
     match ctx.kContractMode {
         ContractKeep -> {
-        let seedSpecsRev: Cell (List Instantiation) = cell Nil;
-        let pIdx = cell 0;
-        while (@pIdx < totalInitial) {
-            let fnm = vecGetOr(ctx.kAllFnNames, @pIdx, "");
-            if (!mapContains(templateClosures, fnm)
-                && !strStartsWith(fnm, "__inst_")
-                && !strStartsWith(fnm, "$derive")
-                && !mapContains(ctx.kInstantiatedPoly, fnm)) {
-                match mapGet(ctx.kGlobalFns, fnm) {
-                    Some(fd) -> match schemeTypeParams(fd.fnScm) {
+            let seedSpecsRev: Cell (List Instantiation) = cell Nil;
+            let pIdx = cell 0;
+            while (@pIdx < totalInitial) {
+                let fnm = vecGetOr(ctx.kAllFnNames, @pIdx, "");
+                if (!mapContains(templateClosures, fnm)
+                    && !strStartsWith(fnm, "__inst_")
+                    && !strStartsWith(fnm, "$derive")
+                    && !mapContains(ctx.kInstantiatedPoly, fnm)) {
+                    forEach(mapGet(ctx.kGlobalFns, fnm), (fd: FunDef) -> match schemeTypeParams(fd.fnScm) {
                         Cons(_, _) if (isUserSourceFileForSeed(fd.fnSpan.fileId)) -> {
                             let (canSeed, seedArgs) = canSeedPolySchemeWithInt(ctx, fd.fnScm);
                             if (canSeed) {
@@ -1953,44 +1505,36 @@ pub def runMonomorphizationWorklist(ctx: KCtx): (Map String FunDef, List String,
                             }
                         },
                         _ -> (),
-                    },
-                    None -> (),
-                }
+                    })
+                };
+                pIdx <- @pIdx + 1
             };
-            pIdx <- @pIdx + 1
-        };
-        enqueueDiscoveredSpecs(ctx, listRev(@seedSpecsRev), createdSpecs, queue);
-        drainWorklist()
-    },
+            enqueueDiscoveredSpecs(ctx, listRev(@seedSpecsRev), createdSpecs, queue);
+            drainWorklist()
+        },
         _ -> (),
     };
 
     // Keep only concrete monomorphic functions, sorted deterministically by name!
     let concreteFns: Map String FunDef = mapNew();
     let concreteNamesRev = cell Nil;
-    let k = cell 0;
-    while (@k < vecLen(ctx.kAllFnNames)) {
-        let fnm = vecGetOr(ctx.kAllFnNames, @k, "");
-        match mapGet(ctx.kGlobalFns, fnm) {
-            Some(fd) -> {
-                let keep = match schemeTypeParams(fd.fnScm) {
-                    Nil ->
-                        !mapContains(templateClosures, fnm)
-                        && isTypeConcrete(schemeBody(fd.fnScm))
-                        && !mapContains(concreteFns, fnm),
-                    _ -> false,
-                };
-                if (keep) {
-                    mapInsert(concreteFns, fnm, fd);
-                    concreteNamesRev <- Cons(fnm, @concreteNamesRev)
-                }
-            },
-            None -> (),
-        };
-        k <- @k + 1
-    };
+    forEach(ctx.kAllFnNames, fnm ->
+        forEach(mapGet(ctx.kGlobalFns, fnm), (fd: FunDef) -> {
+            let keep = match schemeTypeParams(fd.fnScm) {
+                Nil ->
+                    !mapContains(templateClosures, fnm)
+                    && isTypeConcrete(schemeBody(fd.fnScm))
+                    && !mapContains(concreteFns, fnm),
+                _ -> false,
+            };
+            if (keep) {
+                mapInsert(concreteFns, fnm, fd);
+                concreteNamesRev <- Cons(fnm, @concreteNamesRev)
+            }
+        })
+    );
 
-    (concreteFns, sortUniqueStrings(@concreteNamesRev), listRev(@newGlobalsRev))
+    (concreteFns, sortUniqueStrings(@concreteNamesRev), newGlobals)
 }
 
 def enqueueDiscoveredSpecs(

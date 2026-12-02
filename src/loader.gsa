@@ -11,9 +11,9 @@
 use std.option.{Option, Some, None}
 use std.result.{Result, Ok, Err}
 use std.list.{listRev, listAppend, listLen, listMap}
-use std.control.{fmap, Foldable, forEach, foldl, any}
-use std.str.{strJoin, strSplitChar, strStartsWith, strEndsWith}
-use std.path.{pathJoin, pathStem, pathDirname, pathBasename}
+use std.control.{fmap, Foldable, forEach, foldl, any, findMap, tryForEach}
+use std.str.{strJoin, strSplitChar, strStartsWith}
+use std.path.{pathJoin, pathDirname, pathBasename}
 use std.map.{Map, mapNew, mapGet, mapInsert, mapContains, mapRemove, mapKeys}
 use std.buf.{bufNew, bufPushByte, bufPushStr, bufToString}
 use std.vec.{Vec, vecNew, vecPush, vecLen, vecGetOr}
@@ -21,25 +21,25 @@ use sys.fs.{fileExists, readFile}
 use std.char.isUpperByte
 use ast.{
     Span, Visibility, VisPublic, isPublicVis,
-    Type, TyVoid, TyVar, TyCon, TyArr, TyTuple, TyComp,
+    Type, TyCon, headTypeConName,
     ConstraintSpec, MkConstraint,
-    Scheme, ScmMono, ScmPoly, ScmPolyConstrained, ScmSlot, schemeBody,
+    Scheme, ScmMono, ScmPoly, ScmPolyConstrained, ScmSlot,
     VarDecl, MkVarDecl,
-    Pattern, PatVar, PatWild, PatLit, PatTuple, PatCtor, PatStruct,
+    Pattern, PatVar, PatCtor, PatStruct,
     MatchArm, MkMatchArm,
     Form, MkForm, mkForm,
-    Expr, ExLit, ExVar, ExTuple, ExStructInit, ExList, ExBlock, ExApply,
-    ExAbs, ExBin, ExUn, ExLet, ExIf, ExWhile, ExMatch, ExField, ExTry,
+    Expr, ExVar, ExStructInit,
+    ExAbs, ExLet, ExMatch, ExField,
     ExContract, ExLoopContract, EnsuresClause, MkEnsuresClause, FnContract, MkFnContract,
-    FieldDecl, MkFieldDecl, VariantBody, VarUnit, VarTuple, VarStruct,
+    FieldDecl, MkFieldDecl, VarUnit, VarTuple, VarStruct,
     VariantDef, MkVariantDef, MethodDecl, MkMethodDecl, MethodImpl, MkMethodImpl,
     Item, ItForm, ItExtern, ItAlias, ItAlg, ItConcept, ItInstance,
     Def, MkDef, AttrExport, hasAttrOpaque, UseSpec, useSpecLocalName,
     UseItem, UseSingle, UseMulti, UseGlob, UseAlias,
     ModuleItem, ModDef, ModUse, ModSub, ModDecl,
-    listContainsStr, addUniqueStr,
+    listContainsStr, addUniqueStr, assocLookup,
     patBoundNames,
-    Plate, eachChild, anyChild, mapChildren
+    Plate, eachChild, anyChild, anyNode, mapChildren
 }
 use parser.{parseFileModuleInFile, defContainsTry, desugarTryInDef}
 use infer.preludePrimSpecs
@@ -142,9 +142,6 @@ def resolveRealPathRec(p: String): String = match c_loader_realpath(p) {
 pub def loaderCanonicalPath(path: String): String =
     normalizeOverlayPath(resolveRealPathRec(path))
 
-pub def loaderClearOverlays(): Void =
-    gLoaderOverlays <- mapNew()
-
 pub def loaderSetOverlay(path: String, src: String): Void =
     mapInsert(@gLoaderOverlays, loaderCanonicalPath(path), src)
 
@@ -161,11 +158,6 @@ def overlayReadFile(path: String): Result String String =
         Some(src) -> Ok(src),
         None -> readFile(path),
     }
-
-def lookupAssocStr(pairs: List (String, String), key: String): Option String = match pairs {
-    Nil -> None,
-    Cons((k, v), r) -> if (k == key) Some(v) else lookupAssocStr(r, key),
-}
 
 def listInit(xs: List String): List String = match xs {
     Nil -> Nil,
@@ -188,90 +180,55 @@ def extractModuleItems(
     pkgOwner: String,
     modPath: List String,
     items: List ModuleItem,
-    inlineOut: Cell (List LoadedMod)
+    inlineOutRev: Cell (List LoadedMod)
 ): (List (Visibility, Def), List (Visibility, UseItem), List String) = {
     let defsRev = cell Nil;
     let impsRev = cell Nil;
     let subs = cell Nil;
-    let cur = cell items;
     let curKey = strJoin(modPath, ".");
-
-    while (match @cur { Nil -> false, _ -> true }) {
-        match @cur {
-            Cons(ModDef(vis, d), r) -> {
-                defsRev <- Cons((vis, d), @defsRev);
-                cur <- r
-            },
-            Cons(ModUse(vis, u), r) -> {
-                impsRev <- Cons((vis, u), @impsRev);
-                cur <- r
-            },
-            Cons(ModDecl(_, childName), r) -> {
-                let childKey = joinKeyPrefix(curKey, childName);
-                subs <- addUniqueStr(@subs, childKey);
-                cur <- r
-            },
-            Cons(ModSub(_, subName, subItems, _), r) -> {
-                let subPath = listAppend(modPath, [subName]);
-                let subKey = strJoin(subPath, ".");
-                let (sDefs, sImps, sSubs) = extractModuleItems(pkgOwner, subPath, subItems, inlineOut);
-                let subLoaded = MkLoadedMod {
-                    key: subKey,
-                    pkgOwner: pkgOwner,
-                    modPath: subPath,
-                    defs: sDefs,
-                    imports: sImps,
-                    submodules: sSubs,
-                };
-                inlineOut <- listAppend(@inlineOut, [subLoaded]);
-                subs <- addUniqueStr(@subs, subKey);
-                cur <- r
-            },
-            Nil -> (),
-        }
-    };
+    forEach(items, item -> match item {
+        ModDef(vis, d) -> defsRev <- Cons((vis, d), @defsRev),
+        ModUse(vis, u) -> impsRev <- Cons((vis, u), @impsRev),
+        ModDecl(_, childName) -> subs <- addUniqueStr(@subs, joinKeyPrefix(curKey, childName)),
+        ModSub(_, subName, subItems, _) -> {
+            let subPath = listAppend(modPath, [subName]);
+            let subKey = strJoin(subPath, ".");
+            let (sDefs, sImps, sSubs) = extractModuleItems(pkgOwner, subPath, subItems, inlineOutRev);
+            let subLoaded = MkLoadedMod {
+                key: subKey,
+                pkgOwner: pkgOwner,
+                modPath: subPath,
+                defs: sDefs,
+                imports: sImps,
+                submodules: sSubs,
+            };
+            inlineOutRev <- Cons(subLoaded, @inlineOutRev);
+            subs <- addUniqueStr(@subs, subKey)
+        },
+    });
     (listRev(@defsRev), listRev(@impsRev), @subs)
 }
 
+def checkLegacyModFile(dirPath: String): Option String = {
+    let modFile = pathJoin(dirPath, "mod.gsa");
+    if (overlayFileExists(modFile)) {
+        diagEmitWarn("warning[deprecated]: directory module '" + modFile + "' ('mod.gsa') is deprecated\n  hint: use path-as-module ('foo/bar.gsa' or umbrella 'foo.gsa' + 'foo/*.gsa') instead");
+        Some(modFile)
+    } else None
+}
+
 def resolveModFilePathInDir(srcRoot: String, segs: List String): Option String = match segs {
-    Nil -> {
-        let modFile = pathJoin(srcRoot, "mod.gsa");
-        if (overlayFileExists(modFile)) {
-            diagEmitWarn("warning[deprecated]: directory module '" + modFile + "' ('mod.gsa') is deprecated\n  hint: use path-as-module ('foo/bar.gsa' or umbrella 'foo.gsa' + 'foo/*.gsa') instead");
-            Some(modFile)
-        } else None
-    },
+    Nil -> checkLegacyModFile(srcRoot),
     _ -> {
-        let cur = cell segs;
-        let p = cell srcRoot;
-        while (match @cur { Nil -> false, _ -> true }) {
-            match @cur {
-                Cons(s, r) -> {
-                    p <- pathJoin(@p, s);
-                    cur <- r
-                },
-                Nil -> (),
-            }
-        };
-        let directFile = @p + ".gsa";
+        let p = foldl(segs, srcRoot, pathJoin);
+        let directFile = p + ".gsa";
         if (overlayFileExists(directFile)) Some(directFile)
-        else {
-            let modFile = pathJoin(@p, "mod.gsa");
-            if (overlayFileExists(modFile)) {
-                diagEmitWarn("warning[deprecated]: directory module '" + modFile + "' ('mod.gsa') is deprecated\n  hint: use path-as-module ('foo/bar.gsa' or umbrella 'foo.gsa' + 'foo/*.gsa') instead");
-                Some(modFile)
-            } else None
-        }
+        else checkLegacyModFile(p)
     },
 }
 
-def resolveModFilePathInDirs(roots: List String, segs: List String): Option String = match roots {
-    Nil -> None,
-    Cons(r, rest) -> match resolveModFilePathInDir(r, segs) {
-        Some(fp) -> Some(fp),
-        None -> resolveModFilePathInDirs(rest, segs),
-    },
-}
+def resolveModFilePathInDirs(roots: List String, segs: List String): Option String =
+    findMap(roots, r -> resolveModFilePathInDir(r, segs))
 
 def resolvePkgRelModFile(pkg: PkgSpec, relSegs: List String): Option String = match relSegs {
     Nil -> {
@@ -289,13 +246,11 @@ def resolvePkgRelModFile(pkg: PkgSpec, relSegs: List String): Option String = ma
     },
 }
 
-def findLibRootForMod(libPaths: List String, segs: List String): Option String = match libPaths {
-    Nil -> None,
-    Cons(root, rest) -> match resolveModFilePathInDir(root, segs) {
+def findLibRootForMod(libPaths: List String, segs: List String): Option String =
+    findMap(libPaths, root -> match resolveModFilePathInDir(root, segs) {
         Some(_) -> Some(root),
-        None -> findLibRootForMod(rest, segs),
-    },
-}
+        None -> None,
+    })
 
 def stripPkgPrefixSegs(pkgId: String, fullKey: String): List String =
     if (pkgId == "") {
@@ -307,6 +262,32 @@ def stripPkgPrefixSegs(pkgId: String, fullKey: String): List String =
     } else {
         strSplitChar(fullKey, '.')
     }
+
+def registerParsedModule(
+    pkgOwner: String,
+    canonicalKey: String,
+    keySegs: List String,
+    items: List ModuleItem,
+    cache: Map String LoadedMod,
+    orderKeys: Vec String
+): List String = {
+    let inlinesRev: Cell (List LoadedMod) = cell Nil;
+    let (defs, imps, subs) = extractModuleItems(pkgOwner, keySegs, items, inlinesRev);
+    mapInsert(cache, canonicalKey, MkLoadedMod {
+        key: canonicalKey,
+        pkgOwner: pkgOwner,
+        modPath: keySegs,
+        defs: defs,
+        imports: imps,
+        submodules: subs,
+    });
+    vecPush(orderKeys, canonicalKey);
+    forEach(listRev(@inlinesRev), (im: LoadedMod) -> {
+        mapInsert(cache, im.key, im);
+        vecPush(orderKeys, im.key)
+    });
+    subs
+}
 
 def loadCanonicalFileModRec(
     pkg: PkgSpec,
@@ -325,24 +306,7 @@ def loadCanonicalFileModRec(
         let fid = diagRegisterFile(fpath, src);
         let keySegs = if (canonicalKey == "") Nil else strSplitChar(canonicalKey, '.');
         let fm = parseFileModuleInFile(src, keySegs, fid)?;
-        let inlines: Cell (List LoadedMod) = cell Nil;
-        let (defs, imps, subs) = extractModuleItems(pkg.pkgId, keySegs, fm.items, inlines);
-        let loaded = MkLoadedMod {
-            key: canonicalKey,
-            pkgOwner: pkg.pkgId,
-            modPath: keySegs,
-            defs: defs,
-            imports: imps,
-            submodules: subs,
-        };
-        mapInsert(cache, canonicalKey, loaded);
-        vecPush(orderKeys, canonicalKey);
-
-        forEach(@inlines, (im: LoadedMod) -> {
-            mapInsert(cache, im.key, im);
-            vecPush(orderKeys, im.key)
-        });
-
+        let subs = registerParsedModule(pkg.pkgId, canonicalKey, keySegs, fm.items, cache, orderKeys);
         loadExplicitSubmodules(pkg, subs, pkgMap, cache, orderKeys, Cons(canonicalKey, loadingStack))
     }
 
@@ -353,28 +317,20 @@ def loadExplicitSubmodules(
     cache: Map String LoadedMod,
     orderKeys: Vec String,
     loadingStack: List String
-): Result Void String = match subs {
-    Nil -> Ok(()),
-    Cons(childKey, rest) -> {
-        if (!mapContains(cache, childKey)) {
+): Result Void String =
+    tryForEach(subs, childKey ->
+        if (mapContains(cache, childKey)) Ok(())
+        else {
             let relSegs = stripPkgPrefixSegs(pkg.pkgId, childKey);
             match resolvePkgRelModFile(pkg, relSegs) {
-                Some(fp) -> loadCanonicalFileModRec(pkg, childKey, fp, pkgMap, cache, orderKeys, loadingStack)?,
-                None -> returnLoadErr("Module '" + childKey + "' not found for package '" + (if (pkg.pkgName == "") "<root>" else pkg.pkgName) + "'")?,
-            };
-            loadExplicitSubmodules(pkg, rest, pkgMap, cache, orderKeys, loadingStack)
-        } else {
-            loadExplicitSubmodules(pkg, rest, pkgMap, cache, orderKeys, loadingStack)
+                Some(fp) -> loadCanonicalFileModRec(pkg, childKey, fp, pkgMap, cache, orderKeys, loadingStack),
+                None -> Err("Module '" + childKey + "' not found for package '" + (if (pkg.pkgName == "") "<root>" else pkg.pkgName) + "'"),
+            }
         }
-    },
-}
+    )
 
-def returnLoadErr(msg: String): Result Void String = Err(msg)
-
-def moduleUsesTry(defs: List (Visibility, Def)): Bool = match defs {
-    Nil -> false,
-    Cons((_, d), r) -> if (defContainsTry(d)) true else moduleUsesTry(r),
-}
+def moduleUsesTry(defs: List (Visibility, Def)): Bool =
+    any(defs, entry -> { let (_, d) = entry; defContainsTry(d) })
 
 def typeUsesAnyName(ty: Type, names: List String): Bool = match ty {
     TyCon(n) -> listContainsStr(names, n),
@@ -390,13 +346,13 @@ def schemeUsesAnyName(scm: Scheme, names: List String): Bool = match scm {
         || typeUsesAnyName(t, names),
 }
 
-def patUsesAnyName(p: Pattern, names: List String): Bool = match p {
-    PatVar(n, _) -> listContainsStr(names, n),
-    PatTuple(ps) -> any(ps, sub -> patUsesAnyName(sub, names)),
-    PatCtor(n, ps) -> listContainsStr(names, n) || any(ps, sub -> patUsesAnyName(sub, names)),
-    PatStruct(n, fs) -> listContainsStr(names, n) || any(fs, entry -> { let (_, sub, _, _) = entry; patUsesAnyName(sub, names) }),
-    _ -> false,
-}
+def patUsesAnyName(p: Pattern, names: List String): Bool =
+    anyNode(p, sub -> match sub {
+        PatVar(n, _) -> listContainsStr(names, n),
+        PatCtor(n, _) -> listContainsStr(names, n),
+        PatStruct(n, _) -> listContainsStr(names, n),
+        _ -> false,
+    })
 
 def formUsesAnyName(f: Form, names: List String): Bool = {
     let localHit = (match f.annot { Some(s) -> schemeUsesAnyName(s, names), None -> false })
@@ -436,14 +392,15 @@ def defUsesAnyName(d: Def, names: List String): Bool = match d.item {
 def moduleDefsUseAnyName(defs: List (Visibility, Def), names: List String): Bool =
     any(defs, entry -> { let (_, d) = entry; defUsesAnyName(d, names) })
 
-def moduleDefinesTypeName(defs: List (Visibility, Def), target: String): Bool = match defs {
-    Nil -> false,
-    Cons((_, d), r) -> match d.item {
-        ItAlg(_, _) -> if (d.ident == target) true else moduleDefinesTypeName(r, target),
-        ItAlias(_, _) -> if (d.ident == target) true else moduleDefinesTypeName(r, target),
-        _ -> moduleDefinesTypeName(r, target),
-    },
-}
+def moduleDefinesTypeName(defs: List (Visibility, Def), target: String): Bool =
+    any(defs, entry -> {
+        let (_, d) = entry;
+        match d.item {
+            ItAlg(_, _) -> d.ident == target,
+            ItAlias(_, _) -> d.ident == target,
+            _ -> false,
+        }
+    })
 
 def moduleNeedsStdOption(defs: List (Visibility, Def)): Bool =
     !moduleDefinesTypeName(defs, "Option") && moduleDefsUseAnyName(defs, ["Option", "Some", "None"])
@@ -452,14 +409,14 @@ def moduleNeedsStdResult(defs: List (Visibility, Def)): Bool =
     !moduleDefinesTypeName(defs, "Result")
     && (moduleUsesTry(defs) || moduleDefsUseAnyName(defs, ["Result", "Ok", "Err"]))
 
-def moduleNeedsStdGeneric(defs: List (Visibility, Def)): Bool = match defs {
-    Nil -> false,
-    Cons((_, d), r) -> match d.item {
-        ItInstance(cname, _, _, Nil) ->
-            if (cname == "Eq" || cname == "Ord") true else moduleNeedsStdGeneric(r),
-        _ -> moduleNeedsStdGeneric(r),
-    },
-}
+def moduleNeedsStdGeneric(defs: List (Visibility, Def)): Bool =
+    any(defs, entry -> {
+        let (_, d) = entry;
+        match d.item {
+            ItInstance(cname, _, _, Nil) -> cname == "Eq" || cname == "Ord",
+            _ -> false,
+        }
+    })
 
 def collectExprChainsInForm(f: Form, bound: List String, out: Cell (List (List String))): Void = match f.node {
     ExField(base, fname) -> match flattenFieldChainPlain(base) {
@@ -541,37 +498,25 @@ def collectCandidateModPathsFromMod(m: LoadedMod): List (List String) = {
     });
 
     let exprChains: Cell (List (List String)) = cell Nil;
-    let curDef = cell m.defs;
-    while (match @curDef { Nil -> false, _ -> true }) {
-        match @curDef {
-            Cons((_, d), r) -> {
-                match d.item {
-                    ItForm(f) -> collectExprChainsInForm(f, Nil, exprChains),
-                    ItConcept(_, _, _, ms) -> {
-                        forEach(ms, (md: MethodDecl) -> {
-                            match md.mdefault {
-                                Some(body) -> collectExprChainsInForm(body, Nil, exprChains),
-                                None -> (),
-                            }
-                        })
-                    },
-                    ItInstance(_, _, _, ms) -> {
-                        forEach(ms, (mi: MethodImpl) -> collectExprChainsInForm(mi.implBody, Nil, exprChains))
-                    },
-                    _ -> (),
-                };
-                curDef <- r
-            },
-            Nil -> (),
+    forEach(m.defs, entry -> {
+        let (_, d) = entry;
+        match d.item {
+            ItForm(f) -> collectExprChainsInForm(f, Nil, exprChains),
+            ItConcept(_, _, _, ms) -> forEach(ms, (md: MethodDecl) ->
+                forEach(md.mdefault, body -> collectExprChainsInForm(body, Nil, exprChains))
+            ),
+            ItInstance(_, _, _, ms) ->
+                forEach(ms, (mi: MethodImpl) -> collectExprChainsInForm(mi.implBody, Nil, exprChains)),
+            _ -> (),
         }
-    };
+    });
 
     forEach(@exprChains, segs -> {
-        let pre = cell Nil;
+        let preRev = cell Nil;
         forEach(segs, s -> {
-            let nextPre = listAppend(@pre, [s]);
-            pre <- nextPre;
-            pushCand(nextPre)
+            let nextRev = Cons(s, @preRev);
+            preRev <- nextRev;
+            pushCand(listRev(nextRev))
         })
     });
 
@@ -602,7 +547,7 @@ def resolveDemandImportForPkg(
                 None -> None,
             }
         } else {
-            match lookupAssocStr(curPkg.deps, s0) {
+            match assocLookup(curPkg.deps, s0) {
                 Some(targetPkgId) -> match mapGet(pkgMap, targetPkgId) {
                     Some(targetPkg) -> {
                         let targetKey = joinKeyPrefix(targetPkg.pkgId, strJoin(rest, "."));
@@ -735,70 +680,37 @@ def loadAllReachableModules(
         let pending = listRev(@pendingRev);
         match pending {
             Nil -> keepGoing <- false,
-            _ -> {
-                let cp = cell pending;
-                while (match @cp { Nil -> false, _ -> match @errCell { None -> true, Some(_) -> false } }) {
-                    match @cp {
-                        Cons(LoadBuiltin(bkey), rp) -> {
-                            if (!mapContains(cache, bkey)) {
-                                match builtinModuleSource(bkey) {
-                                    Some(bsrc) -> {
-                                        let bfid = diagRegisterFile("<builtin>/" + bkey, bsrc);
-                                        let bsegs = strSplitChar(bkey, '.');
-                                        match parseFileModuleInFile(bsrc, bsegs, bfid) {
-                                            Ok(fm) -> {
-                                                let inlines: Cell (List LoadedMod) = cell Nil;
-                                                let (defs, imps, subs) = extractModuleItems("__stdlib", bsegs, fm.items, inlines);
-                                                mapInsert(cache, bkey, MkLoadedMod {
-                                                    key: bkey,
-                                                    pkgOwner: "__stdlib",
-                                                    modPath: bsegs,
-                                                    defs: defs,
-                                                    imports: imps,
-                                                    submodules: subs,
-                                                });
-                                                vecPush(orderKeys, bkey);
-                                                forEach(@inlines, (im: LoadedMod) -> {
-                                                    mapInsert(cache, im.key, im);
-                                                    vecPush(orderKeys, im.key)
-                                                })
-                                            },
-                                            Err(e) -> errCell <- Some("Stdlib '" + bkey + "': " + e),
-                                        }
-                                    },
-                                    None -> (),
-                                }
-                            };
-                            cp <- rp
-                        },
-                        Cons(LoadPkgFile(tpkg, tkey, fp), rp) -> {
-                            match loadCanonicalFileModRec(tpkg, tkey, fp, pkgMap, cache, orderKeys, Nil) {
-                                Ok(_) -> (),
-                                Err(e) -> errCell <- Some(e),
-                            };
-                            cp <- rp
-                        },
-                        Cons(LoadLegacyLib(lkey, lsegs, lroot), rp) -> {
-                            let rootSeg = match lsegs { Cons(h, _) -> h, Nil -> lkey };
-                            mapInsert(legacyLibRoots, rootSeg, true);
-                            let legacyPkg = MkPkgSpec {
-                                pkgId: "",
-                                pkgName: "",
-                                srcRoots: [lroot],
-                                deps: Nil,
-                            };
-                            match resolveModFilePathInDir(lroot, lsegs) {
-                                Some(fp) -> match loadCanonicalFileModRec(legacyPkg, lkey, fp, pkgMap, cache, orderKeys, Nil) {
-                                    Ok(_) -> (),
-                                    Err(e) -> errCell <- Some(e),
+            _ -> match tryForEach(pending, item -> match item {
+                LoadBuiltin(bkey) ->
+                    if (mapContains(cache, bkey)) Ok(())
+                    else match builtinModuleSource(bkey) {
+                        None -> Ok(()),
+                        Some(bsrc) -> {
+                            let bfid = diagRegisterFile("<builtin>/" + bkey, bsrc);
+                            let bsegs = strSplitChar(bkey, '.');
+                            match parseFileModuleInFile(bsrc, bsegs, bfid) {
+                                Ok(fm) -> {
+                                    let _ = registerParsedModule("__stdlib", bkey, bsegs, fm.items, cache, orderKeys);
+                                    Ok(())
                                 },
-                                None -> (),
-                            };
-                            cp <- rp
+                                Err(e) -> Err("Stdlib '" + bkey + "': " + e),
+                            }
                         },
-                        Nil -> (),
+                    },
+                LoadPkgFile(tpkg, tkey, fp) ->
+                    loadCanonicalFileModRec(tpkg, tkey, fp, pkgMap, cache, orderKeys, Nil),
+                LoadLegacyLib(lkey, lsegs, lroot) -> {
+                    let rootSeg = match lsegs { Cons(h, _) -> h, Nil -> lkey };
+                    mapInsert(legacyLibRoots, rootSeg, true);
+                    let legacyPkg = defaultRootPkg([lroot]);
+                    match resolveModFilePathInDir(lroot, lsegs) {
+                        Some(fp) -> loadCanonicalFileModRec(legacyPkg, lkey, fp, pkgMap, cache, orderKeys, Nil),
+                        None -> Ok(()),
                     }
-                }
+                },
+            }) {
+                Ok(_) -> (),
+                Err(e) -> errCell <- Some(e),
             },
         }
     };
@@ -831,7 +743,7 @@ def translateModSegsForPkg(
         } else if (s0 == "std" || s0 == "sys") {
             if (mapContains(cache, joined)) Some(joined) else None
         } else {
-            match lookupAssocStr(curPkg.deps, s0) {
+            match assocLookup(curPkg.deps, s0) {
                 Some(targetPkgId) -> {
                     let depKey = joinKeyPrefix(targetPkgId, strJoin(rest, "."));
                     if (cacheModOwnedBy(cache, depKey, targetPkgId)) Some(depKey) else None
@@ -886,7 +798,7 @@ def topoVisit(
     key: String,
     depsMap: Map String (List String),
     stateMap: Map String Int,
-    outOrder: Cell (List String)
+    outOrderRev: Cell (List String)
 ): Result Void String = {
     let st = match mapGet(stateMap, key) { Some(v) -> v, None -> 0 };
     if (st == 2) Ok(())
@@ -894,24 +806,11 @@ def topoVisit(
     else {
         mapInsert(stateMap, key, 1);
         let deps = match mapGet(depsMap, key) { Some(ds) -> ds, None -> Nil };
-        topoVisitList(deps, depsMap, stateMap, outOrder)?;
+        tryForEach(deps, dep -> topoVisit(dep, depsMap, stateMap, outOrderRev))?;
         mapInsert(stateMap, key, 2);
-        outOrder <- listAppend(@outOrder, [key]);
+        outOrderRev <- Cons(key, @outOrderRev);
         Ok(())
     }
-}
-
-def topoVisitList(
-    keys: List String,
-    depsMap: Map String (List String),
-    stateMap: Map String Int,
-    outOrder: Cell (List String)
-): Result Void String = match keys {
-    Nil -> Ok(()),
-    Cons(k, r) -> {
-        topoVisit(k, depsMap, stateMap, outOrder)?;
-        topoVisitList(r, depsMap, stateMap, outOrder)
-    },
 }
 
 def resolveModuleImports(
@@ -925,123 +824,81 @@ def resolveModuleImports(
 ): Result (List (String, String, Bool), List (String, String)) String = {
     let mappingsRev: Cell (List (String, String, Bool)) = cell Nil;
     let modAliasesRev: Cell (List (String, String)) = cell Nil;
-    let errCell: Cell (Option String) = cell None;
-    let cur = cell imports;
 
-    while (match @cur { Nil -> false, _ -> match @errCell { None -> true, Some(_) -> false } }) {
-        match @cur {
-            Cons((_, UseSingle(path, _)), r) -> {
-                let modSegs = listInit(path);
-                let itemName = listLastOr(path, "");
-                let modStr = strJoin(modSegs, ".");
-                match lookupScopedItem(curPkg, curMod, modSegs, itemName, cache, legacyLibRoots, avail) {
-                    Some(info) ->
-                        if (info.isPublic || info.definedInMod == curMod) {
-                            mappingsRev <- Cons((itemName, info.qualifiedName, info.viaExplicitAlias), @mappingsRev)
-                        } else errCell <- Some("cannot import private item '" + itemName + "' from module '" + modStr + "'"),
-                    None -> {
-                        match translateModSegsForPkg(curPkg, curMod, path, cache, legacyLibRoots) {
-                            Some(canonMod) ->
-                                modAliasesRev <- Cons((itemName, canonMod), @modAliasesRev),
-                            None ->
-                                errCell <- Some("item '" + itemName + "' not found in module '" + modStr + "'"),
-                        }
-                    },
-                };
-                cur <- r
+    let resolveSingleOrAlias = (path: List String, localName: String, forceViaAlias: Bool) -> {
+        let modSegs = listInit(path);
+        let itemName = listLastOr(path, "");
+        let modStr = strJoin(modSegs, ".");
+        match lookupScopedItem(curPkg, curMod, modSegs, itemName, cache, legacyLibRoots, avail) {
+            Some(info) ->
+                if (info.isPublic || info.definedInMod == curMod) {
+                    let viaAl = forceViaAlias || info.viaExplicitAlias;
+                    mappingsRev <- Cons((localName, info.qualifiedName, viaAl), @mappingsRev);
+                    Ok(())
+                } else Err("cannot import private item '" + itemName + "' from module '" + modStr + "'"),
+            None -> match translateModSegsForPkg(curPkg, curMod, path, cache, legacyLibRoots) {
+                Some(canonMod) -> { modAliasesRev <- Cons((localName, canonMod), @modAliasesRev); Ok(()) },
+                None -> Err("item '" + itemName + "' not found in module '" + modStr + "'"),
             },
-            Cons((_, UseAlias(path, alias, _)), r) -> {
-                let modSegs = listInit(path);
-                let itemName = listLastOr(path, "");
-                let modStr = strJoin(modSegs, ".");
-                match lookupScopedItem(curPkg, curMod, modSegs, itemName, cache, legacyLibRoots, avail) {
-                    Some(info) ->
-                        if (info.isPublic || info.definedInMod == curMod) {
-                            mappingsRev <- Cons((alias, info.qualifiedName, true), @mappingsRev)
-                        } else errCell <- Some("cannot import private item '" + itemName + "' from module '" + modStr + "'"),
-                    None -> {
-                        match translateModSegsForPkg(curPkg, curMod, path, cache, legacyLibRoots) {
-                            Some(canonMod) ->
-                                modAliasesRev <- Cons((alias, canonMod), @modAliasesRev),
-                            None ->
-                                errCell <- Some("item '" + itemName + "' not found in module '" + modStr + "'"),
-                        }
-                    },
-                };
-                cur <- r
-            },
-            Cons((_, UseMulti(basePath, specs)), r) -> {
+        }
+    };
+
+    tryForEach(imports, entry -> {
+        let (_, u) = entry;
+        match u {
+            UseSingle(path, _) -> resolveSingleOrAlias(path, listLastOr(path, ""), false),
+            UseAlias(path, alias, _) -> resolveSingleOrAlias(path, alias, true),
+            UseMulti(basePath, specs) -> {
                 let baseStr = strJoin(basePath, ".");
                 match translateModSegsForPkg(curPkg, curMod, basePath, cache, legacyLibRoots) {
-                    None -> errCell <- Some("module '" + baseStr + "' not found or not declared in [deps]"),
-                    Some(canonBase) -> {
-                        let curSp = cell specs;
-                        while (match @curSp { Nil -> false, _ -> match @errCell { None -> true, Some(_) -> false } }) {
-                            match @curSp {
-                                Cons(sp, sr) -> {
-                                    let fullKey = joinKeyPrefix(canonBase, sp.orig);
-                                    match mapGet(avail, fullKey) {
-                                        Some(info) ->
-                                            if (info.isPublic || info.definedInMod == curMod) {
-                                                let viaAl = match sp.alias { Some(_) -> true, None -> info.viaExplicitAlias };
-                                                mappingsRev <- Cons((useSpecLocalName(sp), info.qualifiedName, viaAl), @mappingsRev)
-                                            } else errCell <- Some("cannot import private item '" + sp.orig + "' from module '" + baseStr + "'"),
-                                        None -> errCell <- Some("item '" + sp.orig + "' not found in module '" + baseStr + "'"),
-                                    };
-                                    curSp <- sr
-                                },
-                                Nil -> (),
-                            }
+                    None -> Err("module '" + baseStr + "' not found or not declared in [deps]"),
+                    Some(canonBase) -> tryForEach(specs, (sp: UseSpec) -> {
+                        let fullKey = joinKeyPrefix(canonBase, sp.orig);
+                        match mapGet(avail, fullKey) {
+                            Some(info) ->
+                                if (info.isPublic || info.definedInMod == curMod) {
+                                    let viaAl = match sp.alias { Some(_) -> true, None -> info.viaExplicitAlias };
+                                    mappingsRev <- Cons((useSpecLocalName(sp), info.qualifiedName, viaAl), @mappingsRev);
+                                    Ok(())
+                                } else Err("cannot import private item '" + sp.orig + "' from module '" + baseStr + "'"),
+                            None -> Err("item '" + sp.orig + "' not found in module '" + baseStr + "'"),
                         }
-                    },
-                };
-                cur <- r
+                    }),
+                }
             },
-            Cons((_, UseGlob(basePath)), r) -> {
+            UseGlob(basePath) -> {
                 let baseStr = strJoin(basePath, ".");
                 match translateModSegsForPkg(curPkg, curMod, basePath, cache, legacyLibRoots) {
-                    None -> errCell <- Some("module '" + baseStr + "' not found or not declared in [deps]"),
+                    None -> Err("module '" + baseStr + "' not found or not declared in [deps]"),
                     Some(canonBase) -> {
                         let pref = if (canonBase == "") "" else canonBase + ".";
-                        let i = cell 0;
-                        while (@i < vecLen(allExportKeys)) {
-                            let k = vecGetOr(allExportKeys, @i, "");
+                        forEach(allExportKeys, k -> {
                             if (pref == "") {
                                 if (listLen(strSplitChar(k, '.')) == 1) {
                                     match mapGet(avail, k) {
-                                        Some(info) ->
-                                            if (info.isPublic && info.definedInMod == "") {
-                                                mappingsRev <- Cons((k, info.qualifiedName, info.viaExplicitAlias), @mappingsRev)
-                                            },
-                                        None -> (),
+                                        Some(info) if (info.isPublic && info.definedInMod == "") ->
+                                            mappingsRev <- Cons((k, info.qualifiedName, info.viaExplicitAlias), @mappingsRev),
+                                        _ -> (),
                                     }
                                 }
                             } else if (strStartsWith(k, pref)) {
                                 let rem = strSlice(k, strLen(pref), strLen(k));
                                 if (rem != "" && listLen(strSplitChar(rem, '.')) == 1) {
                                     match mapGet(avail, k) {
-                                        Some(info) ->
-                                            if (info.isPublic) {
-                                                mappingsRev <- Cons((rem, info.qualifiedName, info.viaExplicitAlias), @mappingsRev)
-                                            },
-                                        None -> (),
+                                        Some(info) if (info.isPublic) ->
+                                            mappingsRev <- Cons((rem, info.qualifiedName, info.viaExplicitAlias), @mappingsRev),
+                                        _ -> (),
                                     }
                                 }
-                            };
-                            i <- @i + 1
-                        }
+                            }
+                        });
+                        Ok(())
                     },
-                };
-                cur <- r
+                }
             },
-            Nil -> (),
         }
-    };
-
-    match @errCell {
-        Some(e) -> Err(e),
-        None -> Ok((listRev(@mappingsRev), listRev(@modAliasesRev))),
-    }
+    })?;
+    Ok((listRev(@mappingsRev), listRev(@modAliasesRev)))
 }
 
 data ModRewriteCtx {
@@ -1144,38 +1001,17 @@ def rewriteSchemeInMod(ctx: ModRewriteCtx, scm: Scheme): Scheme = match scm {
     ScmSlot -> ScmSlot,
 }
 
-def rewritePatInMod(ctx: ModRewriteCtx, pat: Pattern, bound: Cell (List String)): Pattern = match pat {
-    PatVar(v, sp) -> {
-        bound <- addUniqueStr(@bound, v);
-        PatVar(v, sp)
-    },
-    PatWild -> PatWild,
-    PatLit(_) -> pat,
-    PatTuple(ps) -> PatTuple(rewritePatListInMod(ctx, ps, bound)),
-    PatCtor(cn, ps) -> {
-        let qcn = match mapGet(ctx.ctorMap, cn) { Some(q) -> q, None -> cn };
-        PatCtor(qcn, rewritePatListInMod(ctx, ps, bound))
-    },
-    PatStruct(cn, fs) -> {
-        let qcn = match mapGet(ctx.ctorMap, cn) { Some(q) -> q, None -> cn };
-        PatStruct(qcn, rewritePatStructFields(ctx, fs, bound))
-    },
-}
-
-def rewritePatListInMod(ctx: ModRewriteCtx, ps: List Pattern, bound: Cell (List String)): List Pattern = match ps {
-    Nil -> Nil,
-    Cons(h, t) -> {
-        let nh = rewritePatInMod(ctx, h, bound);
-        Cons(nh, rewritePatListInMod(ctx, t, bound))
-    },
-}
-
-def rewritePatStructFields(ctx: ModRewriteCtx, fs: List (String, Pattern, Span, Bool), bound: Cell (List String)): List (String, Pattern, Span, Bool) = match fs {
-    Nil -> Nil,
-    Cons((k, p, fSp, isShort), t) -> {
-        let np = rewritePatInMod(ctx, p, bound);
-        Cons((k, np, fSp, isShort), rewritePatStructFields(ctx, t, bound))
-    },
+def rewritePatInMod(ctx: ModRewriteCtx, pat: Pattern, bound: Cell (List String)): Pattern = {
+    let mapped = mapChildren(pat, sub -> rewritePatInMod(ctx, sub, bound));
+    match mapped {
+        PatVar(v, sp) -> {
+            bound <- addUniqueStr(@bound, v);
+            PatVar(v, sp)
+        },
+        PatCtor(cn, ps) -> PatCtor(match mapGet(ctx.ctorMap, cn) { Some(q) -> q, None -> cn }, ps),
+        PatStruct(cn, fs) -> PatStruct(match mapGet(ctx.ctorMap, cn) { Some(q) -> q, None -> cn }, fs),
+        other -> other,
+    }
 }
 
 def flattenFieldChain(f: Form): Option (String, List (Span, String)) = match f.node {
@@ -1187,14 +1023,32 @@ def flattenFieldChain(f: Form): Option (String, List (Span, String)) = match f.n
     _ -> None,
 }
 
-def rewriteFormListInMod(ctx: ModRewriteCtx, es: List Form, bound: List String): List Form = match es {
-    Nil -> Nil,
-    Cons(h, t) -> Cons(rewriteFormInMod(ctx, h, bound), rewriteFormListInMod(ctx, t, bound)),
+def collectChainPrefixSegs(segVec: Vec (Span, String), count: Int, fallbackPos: Span): List String = {
+    let accRev = cell Nil;
+    let j = cell 0;
+    while (@j < count) {
+        let (_, sn) = vecGetOr(segVec, @j, (fallbackPos, ""));
+        accRev <- Cons(sn, @accRev);
+        j <- @j + 1
+    };
+    listRev(@accRev)
 }
 
-def rewriteNamedFormsInMod(ctx: ModRewriteCtx, fs: List (String, Form), bound: List String): List (String, Form) = match fs {
-    Nil -> Nil,
-    Cons((k, v), t) -> Cons((k, rewriteFormInMod(ctx, v, bound)), rewriteNamedFormsInMod(ctx, t, bound)),
+def resolveChainModKeyInMod(
+    ctx: ModRewriteCtx,
+    root: String,
+    segVec: Vec (Span, String),
+    modSegCount: Int,
+    fallbackPos: Span
+): Option String = {
+    let extra = collectChainPrefixSegs(segVec, modSegCount, fallbackPos);
+    match mapGet(ctx.modAliasMap, root) {
+        Some(aliasedMod) -> {
+            let cm = strJoin(listAppend(strSplitChar(aliasedMod, '.'), extra), ".");
+            if (mapContains(ctx.cache, cm)) Some(cm) else None
+        },
+        None -> translateModSegsForPkg(ctx.curPkg, ctx.curPrefix, Cons(root, extra), ctx.cache, ctx.legacyLibRoots),
+    }
 }
 
 def resolveChainInMod(
@@ -1205,71 +1059,15 @@ def resolveChainInMod(
     fallbackPos: Span
 ): Option NameInfo = {
     let (_, itemName) = vecGetOr(segVec, k, (fallbackPos, ""));
-    match mapGet(ctx.modAliasMap, root) {
-        Some(aliasedMod) -> {
-            let subModParts = cell (strSplitChar(aliasedMod, '.'));
-            let j = cell 0;
-            while (@j < k) {
-                let (_, sn) = vecGetOr(segVec, @j, (fallbackPos, ""));
-                subModParts <- listAppend(@subModParts, [sn]);
-                j <- @j + 1
-            };
-            let canonMod = strJoin(@subModParts, ".");
-            if (mapContains(ctx.cache, canonMod)) {
-                mapGet(ctx.avail, joinKeyPrefix(canonMod, itemName))
-            } else None
-        },
-        None -> {
-            let modSegs = cell ([root]);
-            let j = cell 0;
-            while (@j < k) {
-                let (_, sn) = vecGetOr(segVec, @j, (fallbackPos, ""));
-                modSegs <- listAppend(@modSegs, [sn]);
-                j <- @j + 1
-            };
-            lookupScopedItem(ctx.curPkg, ctx.curPrefix, @modSegs, itemName, ctx.cache, ctx.legacyLibRoots, ctx.avail)
-        },
+    match resolveChainModKeyInMod(ctx, root, segVec, k, fallbackPos) {
+        Some(canonMod) -> mapGet(ctx.avail, joinKeyPrefix(canonMod, itemName)),
+        None -> None,
     }
 }
 
-def resolveChainModKeyInMod(
-    ctx: ModRewriteCtx,
-    root: String,
-    segVec: Vec (Span, String),
-    modSegCount: Int,
-    fallbackPos: Span
-): Option String =
-    match mapGet(ctx.modAliasMap, root) {
-        Some(aliasedMod) -> {
-            let subParts = cell (strSplitChar(aliasedMod, '.'));
-            let j = cell 0;
-            while (@j < modSegCount) {
-                let (_, sn) = vecGetOr(segVec, @j, (fallbackPos, ""));
-                subParts <- listAppend(@subParts, [sn]);
-                j <- @j + 1
-            };
-            let cm = strJoin(@subParts, ".");
-            if (mapContains(ctx.cache, cm)) Some(cm) else None
-        },
-        None -> {
-            let modSegs = cell ([root]);
-            let j = cell 0;
-            while (@j < modSegCount) {
-                let (_, sn) = vecGetOr(segVec, @j, (fallbackPos, ""));
-                modSegs <- listAppend(@modSegs, [sn]);
-                j <- @j + 1
-            };
-            translateModSegsForPkg(ctx.curPkg, ctx.curPrefix, @modSegs, ctx.cache, ctx.legacyLibRoots)
-        },
-    }
-
 def rewriteFormInMod(ctx: ModRewriteCtx, f: Form, bound: List String): Form = {
-    let newAnn = match f.annot {
-        Some(a) -> Some(rewriteSchemeInMod(ctx, a)),
-        None -> None,
-    };
+    let newAnn = fmap(a -> rewriteSchemeInMod(ctx, a), f.annot);
     let newNode = match f.node {
-        ExLit(_) -> f.node,
         ExVar(name) ->
             if (listContainsStr(bound, name)) ExVar(name)
             else match mapGet(ctx.valMap, name) {
@@ -1321,16 +1119,14 @@ def rewriteFormInMod(ctx: ModRewriteCtx, f: Form, bound: List String): Form = {
                                 };
                                 Some((@rebuilt).node)
                             },
-                            None -> {
-                                match resolveChainModKeyInMod(ctx, root, segVec, totalSegs - 1, f.pos) {
-                                    Some(modCand) -> {
-                                        ctx.errors <- listAppend(@ctx.errors, [
-                                            "item '" + fname + "' not found in module '" + modCand + "'"
-                                        ]);
-                                        Some(ExVar(fname))
-                                    },
-                                    None -> None,
-                                }
+                            None -> match resolveChainModKeyInMod(ctx, root, segVec, totalSegs - 1, f.pos) {
+                                Some(modCand) -> {
+                                    ctx.errors <- listAppend(@ctx.errors, [
+                                        "item '" + fname + "' not found in module '" + modCand + "'"
+                                    ]);
+                                    Some(ExVar(fname))
+                                },
+                                None -> None,
                             },
                         }
                     }
@@ -1344,73 +1140,27 @@ def rewriteFormInMod(ctx: ModRewriteCtx, f: Form, bound: List String): Form = {
         },
         ExStructInit(cname, fs) -> {
             let qcn = match mapGet(ctx.ctorMap, cname) { Some(q) -> q, None -> cname };
-            ExStructInit(qcn, rewriteNamedFormsInMod(ctx, fs, bound))
+            ExStructInit(qcn, listMap(fs, entry -> { let (k, v) = entry; (k, rewriteFormInMod(ctx, v, bound)) }))
         },
-        ExTuple(es) -> ExTuple(rewriteFormListInMod(ctx, es, bound)),
-        ExList(es) -> ExList(rewriteFormListInMod(ctx, es, bound)),
-        ExBlock(es) -> ExBlock(rewriteFormListInMod(ctx, es, bound)),
-        ExApply(c, args) -> ExApply(rewriteFormInMod(ctx, c, bound), rewriteFormListInMod(ctx, args, bound)),
-        ExBin(op, l, r) -> ExBin(op, rewriteFormInMod(ctx, l, bound), rewriteFormInMod(ctx, r, bound)),
-        ExUn(op, e) -> ExUn(op, rewriteFormInMod(ctx, e, bound)),
-        ExTry(e) -> ExTry(rewriteFormInMod(ctx, e, bound)),
-        ExIf(c, t, e) -> ExIf(rewriteFormInMod(ctx, c, bound), rewriteFormInMod(ctx, t, bound), rewriteFormInMod(ctx, e, bound)),
-        ExWhile(c, b) -> ExWhile(rewriteFormInMod(ctx, c, bound), rewriteFormInMod(ctx, b, bound)),
         ExContract(fc, body) -> {
-            let nReq = cell Nil;
-            forEach(fc.fcRequires, entry -> {
-                let (sp, e) = entry;
-nReq <- listAppend(@nReq, [(sp, rewriteFormInMod(ctx, e, bound))])
-            });
-            let nDec = cell Nil;
-            forEach(fc.fcDecreases, entry -> {
-                let (sp, e) = entry;
-nDec <- listAppend(@nDec, [(sp, rewriteFormInMod(ctx, e, bound))])
-            });
-            let nEns = cell Nil;
-            let ce = cell fc.fcEnsures;
-            while (match @ce { Nil -> false, _ -> true }) {
-                match @ce {
-                    Cons(ec, r) -> {
-                        let eb = match ec.ecBind { Some(bn) -> addUniqueStr(bound, bn), None -> bound };
-                        nEns <- listAppend(@nEns, [MkEnsuresClause {
-                            ecBind: ec.ecBind, ecBindSpan: ec.ecBindSpan, ecSpan: ec.ecSpan, ecExpr: rewriteFormInMod(ctx, ec.ecExpr, eb),
-                        }]);
-                        ce <- r
-                    },
-                    Nil -> (),
+            let rwSp = (xs: List (Span, Form)) -> listMap(xs, entry -> { let (sp, e) = entry; (sp, rewriteFormInMod(ctx, e, bound)) });
+            let nEns = listMap(fc.fcEnsures, (ec: EnsuresClause) -> {
+                let eb = match ec.ecBind { Some(bn) -> addUniqueStr(bound, bn), None -> bound };
+                MkEnsuresClause {
+                    ecBind: ec.ecBind, ecBindSpan: ec.ecBindSpan, ecSpan: ec.ecSpan,
+                    ecExpr: rewriteFormInMod(ctx, ec.ecExpr, eb),
                 }
-            };
-            ExContract(MkFnContract { fcRequires: @nReq, fcEnsures: @nEns, fcDecreases: @nDec }, rewriteFormInMod(ctx, body, bound))
-        },
-        ExLoopContract(invs, decs, body) -> {
-            let nInv = cell Nil;
-            forEach(invs, entry -> {
-                let (sp, e) = entry;
-nInv <- listAppend(@nInv, [(sp, rewriteFormInMod(ctx, e, bound))])
             });
-            let nDec = cell Nil;
-            forEach(decs, entry -> {
-                let (sp, e) = entry;
-nDec <- listAppend(@nDec, [(sp, rewriteFormInMod(ctx, e, bound))])
-            });
-            ExLoopContract(@nInv, @nDec, rewriteFormInMod(ctx, body, bound))
+            ExContract(MkFnContract { fcRequires: rwSp(fc.fcRequires), fcEnsures: nEns, fcDecreases: rwSp(fc.fcDecreases) }, rewriteFormInMod(ctx, body, bound))
         },
         ExAbs(ps, rt, body) -> {
             let innerBound = cell bound;
-            let newPs = cell Nil;
-            let cur = cell ps;
-            while (match @cur { Nil -> false, _ -> true }) {
-                match @cur {
-                    Cons(vd, r) -> {
-                        innerBound <- addUniqueStr(@innerBound, vd.vname);
-                        newPs <- listAppend(@newPs, [MkVarDecl { vname: vd.vname, vscm: rewriteSchemeInMod(ctx, vd.vscm) }]);
-                        cur <- r
-                    },
-                    Nil -> (),
-                }
-            };
+            let newPs = listMap(ps, (vd: VarDecl) -> {
+                innerBound <- addUniqueStr(@innerBound, vd.vname);
+                MkVarDecl { vname: vd.vname, vscm: rewriteSchemeInMod(ctx, vd.vscm) }
+            });
             let newRt = fmap((t) -> rewriteTypeInMod(ctx, t), rt);
-            ExAbs(@newPs, newRt, rewriteFormInMod(ctx, body, @innerBound))
+            ExAbs(newPs, newRt, rewriteFormInMod(ctx, body, @innerBound))
         },
         ExLet(vd, val, body) -> {
             let nvd = MkVarDecl { vname: vd.vname, vscm: rewriteSchemeInMod(ctx, vd.vscm) };
@@ -1423,27 +1173,21 @@ nDec <- listAppend(@nDec, [(sp, rewriteFormInMod(ctx, e, bound))])
         },
         ExMatch(scrut, arms) -> {
             let cs = rewriteFormInMod(ctx, scrut, bound);
-            let newArms = cell Nil;
-            forEach(arms, (a: MatchArm) -> {
+            let newArms = listMap(arms, (a: MatchArm) -> {
                 let armBound = cell bound;
                 let np = rewritePatInMod(ctx, a.pat, armBound);
-                let ng = match a.guard {
-                    Some(g) -> Some(rewriteFormInMod(ctx, g, @armBound)),
-                    None -> None,
-                };
-                let nb = rewriteFormInMod(ctx, a.body, @armBound);
-                newArms <- listAppend(@newArms, [MkMatchArm { pat: np, guard: ng, body: nb }])
+                let ng = fmap(g -> rewriteFormInMod(ctx, g, @armBound), a.guard);
+                MkMatchArm { pat: np, guard: ng, body: rewriteFormInMod(ctx, a.body, @armBound) }
             });
-            ExMatch(cs, @newArms)
+            ExMatch(cs, newArms)
         },
+        _ -> (mapChildren(f, c -> rewriteFormInMod(ctx, c, bound))).node,
     };
     MkForm { pos: f.pos, ty: f.ty, annot: newAnn, node: newNode }
 }
 
-def rewriteFieldsInMod(ctx: ModRewriteCtx, fs: List FieldDecl): List FieldDecl = match fs {
-    Nil -> Nil,
-    Cons(f, r) -> Cons(MkFieldDecl { fname: f.fname, fty: rewriteTypeInMod(ctx, f.fty) }, rewriteFieldsInMod(ctx, r)),
-}
+def rewriteFieldsInMod(ctx: ModRewriteCtx, fs: List FieldDecl): List FieldDecl =
+    listMap(fs, (f: FieldDecl) -> MkFieldDecl { fname: f.fname, fty: rewriteTypeInMod(ctx, f.fty) })
 
 def rewriteDefInMod(ctx: ModRewriteCtx, d: Def): Def = {
     let qIdent = match mapGet(ctx.valMap, d.ident) {
@@ -1454,38 +1198,25 @@ def rewriteDefInMod(ctx: ModRewriteCtx, d: Def): Def = {
         ItForm(f) -> ItForm(rewriteFormInMod(ctx, f, Nil)),
         ItExtern(sym, scm, noAlloc, isFnPtr) -> ItExtern(sym, rewriteSchemeInMod(ctx, scm), noAlloc, isFnPtr),
         ItAlias(ps, scm) -> ItAlias(ps, rewriteSchemeInMod(ctx, scm)),
-        ItAlg(ps, vs) -> {
-            let newVs = cell Nil;
-            let cur = cell vs;
-            while (match @cur { Nil -> false, _ -> true }) {
-                match @cur {
-                    Cons(v, r) -> {
-                        let qvn = match mapGet(ctx.ctorMap, v.vname) { Some(q) -> q, None -> v.vname };
-                        let nvb = match v.vbody {
-                            VarUnit -> VarUnit,
-                            VarTuple(fs) -> VarTuple(rewriteFieldsInMod(ctx, fs)),
-                            VarStruct(fs) -> VarStruct(rewriteFieldsInMod(ctx, fs)),
-                        };
-                        newVs <- listAppend(@newVs, [MkVariantDef { vname: qvn, vbody: nvb }]);
-                        cur <- r
-                    },
-                    Nil -> (),
-                }
+        ItAlg(ps, vs) -> ItAlg(ps, listMap(vs, (v: VariantDef) -> {
+            let qvn = match mapGet(ctx.ctorMap, v.vname) { Some(q) -> q, None -> v.vname };
+            let nvb = match v.vbody {
+                VarUnit -> VarUnit,
+                VarTuple(fs) -> VarTuple(rewriteFieldsInMod(ctx, fs)),
+                VarStruct(fs) -> VarStruct(rewriteFieldsInMod(ctx, fs)),
             };
-            ItAlg(ps, @newVs)
-        },
-        ItConcept(ps, supers, fundeps, ms) -> {
-            let newMs = cell Nil;
-            forEach(ms, (m: MethodDecl) -> {
+            MkVariantDef { vname: qvn, vbody: nvb }
+        })),
+        ItConcept(ps, supers, fundeps, ms) -> ItConcept(
+            ps,
+            rewriteConstraintsInMod(ctx, supers),
+            fundeps,
+            listMap(ms, (m: MethodDecl) -> {
                 let qmn = match mapGet(ctx.valMap, m.mname) { Some(q) -> q, None -> m.mname };
-                let rwDefault = match m.mdefault {
-                    Some(body) -> Some(rewriteFormInMod(ctx, body, Nil)),
-                    None -> None,
-                };
-                newMs <- listAppend(@newMs, [MkMethodDecl { mname: qmn, mty: rewriteSchemeInMod(ctx, m.mty), mdefault: rwDefault }])
-            });
-            ItConcept(ps, rewriteConstraintsInMod(ctx, supers), fundeps, @newMs)
-        },
+                let rwDefault = fmap(body -> rewriteFormInMod(ctx, body, Nil), m.mdefault);
+                MkMethodDecl { mname: qmn, mty: rewriteSchemeInMod(ctx, m.mty), mdefault: rwDefault }
+            })
+        ),
         ItInstance(cname, targs, cs, impls) -> {
             let qcn = resolveQualifiedConceptName(ctx, cname);
             let qcnPrefix = {
@@ -1499,38 +1230,24 @@ def rewriteDefInMod(ctx: ModRewriteCtx, d: Def): Def = {
                 };
                 if (@lastDot > 0) strSlice(qcn, 0, @lastDot) else ""
             };
-            let newImpls = cell Nil;
-            forEach(impls, (mi: MethodImpl) -> {
+            let newImpls = listMap(impls, (mi: MethodImpl) -> {
                 let qImplName = match mapGet(ctx.valMap, mi.implName) {
                     Some(q) -> q,
                     None ->
                         if (strLen(qcnPrefix) > 0) qcnPrefix + "." + mi.implName
                         else mi.implName,
                 };
-                let nmi = MkMethodImpl { implName: qImplName, implBody: rewriteFormInMod(ctx, mi.implBody, Nil) };
-                newImpls <- listAppend(@newImpls, [nmi])
+                MkMethodImpl { implName: qImplName, implBody: rewriteFormInMod(ctx, mi.implBody, Nil) }
             });
-            ItInstance(qcn, rewriteTypeListInMod(ctx, targs), rewriteConstraintsInMod(ctx, cs), @newImpls)
+            ItInstance(qcn, rewriteTypeListInMod(ctx, targs), rewriteConstraintsInMod(ctx, cs), newImpls)
         },
     };
     let outAttrs =
         if (ctx.curPrefix == "" && qIdent != d.ident) {
-            let revA = cell Nil;
-            let ca = cell d.attrs;
-            while (match @ca { Nil -> false, _ -> true }) {
-                match @ca {
-                    Cons(AttrExport(None), ra) -> {
-                        revA <- Cons(AttrExport(Some(d.ident)), @revA);
-                        ca <- ra
-                    },
-                    Cons(a, ra) -> {
-                        revA <- Cons(a, @revA);
-                        ca <- ra
-                    },
-                    Nil -> (),
-                }
-            };
-            listRev(@revA)
+            listMap(d.attrs, a -> match a {
+                AttrExport(None) -> AttrExport(Some(d.ident)),
+                other -> other,
+            })
         } else d.attrs;
     MkDef { ident: qIdent, dpos: d.dpos, vis: d.vis, attrs: outAttrs, item: newItem }
 }
@@ -1541,39 +1258,12 @@ def collectTyConsExpanded(
     depth: Int,
     acc: Cell (List String)
 ): Void = match ty {
-    TyVoid -> (),
-    TyVar(_) -> (),
-    TyCon(tn) -> {
-        if (depth < 8) {
-            match mapGet(aliasBodies, tn) {
-                Some(bodyTy) -> collectTyConsExpanded(bodyTy, aliasBodies, depth + 1, acc),
-                None -> acc <- addUniqueStr(@acc, tn),
-            }
-        } else acc <- addUniqueStr(@acc, tn)
-    },
-    TyArr(m, ps, r) -> {
-        collectTyConsExpanded(m, aliasBodies, depth, acc);
-        collectTyConsList(ps, aliasBodies, depth, acc);
-        collectTyConsExpanded(r, aliasBodies, depth, acc)
-    },
-    TyTuple(es) -> collectTyConsList(es, aliasBodies, depth, acc),
-    TyComp(b, a) -> {
-        collectTyConsExpanded(b, aliasBodies, depth, acc);
-        collectTyConsExpanded(a, aliasBodies, depth, acc)
-    },
-}
-
-def collectTyConsList(
-    ts: List Type,
-    aliasBodies: Map String Type,
-    depth: Int,
-    acc: Cell (List String)
-): Void = match ts {
-    Nil -> (),
-    Cons(h, r) -> {
-        collectTyConsExpanded(h, aliasBodies, depth, acc);
-        collectTyConsList(r, aliasBodies, depth, acc)
-    },
+    TyCon(tn) ->
+        if (depth < 8) match mapGet(aliasBodies, tn) {
+            Some(bodyTy) -> collectTyConsExpanded(bodyTy, aliasBodies, depth + 1, acc),
+            None -> acc <- addUniqueStr(@acc, tn),
+        } else acc <- addUniqueStr(@acc, tn),
+    _ -> eachChild(ty, c -> collectTyConsExpanded(c, aliasBodies, depth, acc)),
 }
 
 def checkOrphanInstance(
@@ -1593,22 +1283,12 @@ def checkOrphanInstance(
         if (ownsConcept) None
         else {
             let tyCons: Cell (List String) = cell Nil;
-            collectTyConsList(typeArgs, aliasBodies, 0, tyCons);
-            let cur = cell (@tyCons);
-            let ownsAnyType = cell false;
-            while (match @cur { Nil -> false, _ -> !@ownsAnyType }) {
-                match @cur {
-                    Cons(tn, r) -> {
-                        match mapGet(typeOwners, tn) {
-                            Some(to) -> if (to == pkgOwner) ownsAnyType <- true,
-                            None -> (),
-                        };
-                        cur <- r
-                    },
-                    Nil -> (),
-                }
-            };
-            if (@ownsAnyType) None
+            forEach(typeArgs, ta -> collectTyConsExpanded(ta, aliasBodies, 0, tyCons));
+            let ownsAnyType = any(@tyCons, tn -> match mapGet(typeOwners, tn) {
+                Some(to) -> to == pkgOwner,
+                None -> false,
+            });
+            if (ownsAnyType) None
             else Some(
                 "Orphan instance in package '" + pkgOwner + "': cannot implement foreign concept '"
                 + conceptName + "' for foreign types (define the instance in the package owning the concept or one of its target types)"
@@ -1675,15 +1355,9 @@ if (ck != mk && mapContains(cache, ck)) deps <- addUniqueStr(@deps, ck)
     };
 
     let stateMap: Map String Int = mapNew();
-    let topoOut: Cell (List String) = cell Nil;
-    let allKeyListRev = cell Nil;
-    let i2 = cell 0;
-    while (@i2 < totalMods) {
-        allKeyListRev <- Cons(vecGetOr(orderKeys, @i2, ""), @allKeyListRev);
-        i2 <- @i2 + 1
-    };
-    topoVisitList(listRev(@allKeyListRev), depsMap, stateMap, topoOut)?;
-    let topoKeys = @topoOut;
+    let topoOutRev: Cell (List String) = cell Nil;
+    tryForEach(orderKeys, mk -> topoVisit(mk, depsMap, stateMap, topoOutRev))?;
+    let topoKeys = listRev(@topoOutRev);
 
     let avail: Map String NameInfo = mapNew();
     let allExportKeys: Vec String = vecNew();
@@ -1703,97 +1377,80 @@ if (ck != mk && mapContains(cache, ck)) deps <- addUniqueStr(@deps, ck)
         let ownTRev = cell Nil;
         let ownCRev = cell Nil;
         match mapGet(cache, mk) {
-            Some(m) -> {
-                let curD = cell m.defs;
-                while (match @curD { Nil -> false, _ -> true }) {
-                    match @curD {
-                        Cons((vis, d), rD) -> {
-                            let orig = d.ident;
-                            let isRootValueShadow =
-                                pref == ""
-                                && (mapContains(preludePrimSet, orig) || strStartsWith(orig, "__gs_"))
-                                && match d.item {
-                                    ItForm(_) -> true,
-                                    ItExtern(_, _, _, _) -> true,
-                                    _ -> false,
-                                };
-                            let qname = if (isRootValueShadow) "$root." + orig else joinKeyPrefix(pref, orig);
-                            let exportKey = if (isRootValueShadow) orig else qname;
-                            registerExport(avail, allExportKeys, exportKey, MkNameInfo {
-                                qualifiedName: qname,
+            Some(m) -> forEach(m.defs, entry -> {
+                let (vis, d) = entry;
+                let orig = d.ident;
+                let isRootValueShadow =
+                    pref == ""
+                    && (mapContains(preludePrimSet, orig) || strStartsWith(orig, "__gs_"))
+                    && match d.item {
+                        ItForm(_) -> true,
+                        ItExtern(_, _, _, _) -> true,
+                        _ -> false,
+                    };
+                let qname = if (isRootValueShadow) "$root." + orig else joinKeyPrefix(pref, orig);
+                let exportKey = if (isRootValueShadow) orig else qname;
+                registerExport(avail, allExportKeys, exportKey, MkNameInfo {
+                    qualifiedName: qname,
+                    isPublic: isPublicVis(vis),
+                    definedInMod: pref,
+                    viaExplicitAlias: false,
+                });
+                match d.item {
+                    ItAlg(_, _) -> mapInsert(typeOwners, qname, m.pkgOwner),
+                    ItConcept(_, _, _, _) -> mapInsert(conceptOwners, qname, m.pkgOwner),
+                    _ -> (),
+                };
+                if (pref != "") {
+                    ownVRev <- Cons((orig, qname), @ownVRev);
+                    match d.item {
+                        ItAlg(_, _) -> ownTRev <- Cons((orig, qname), @ownTRev),
+                        ItAlias(_, _) -> ownTRev <- Cons((orig, qname), @ownTRev),
+                        ItConcept(_, _, _, _) -> ownTRev <- Cons((orig, qname), @ownTRev),
+                        _ -> (),
+                    }
+                } else if (isRootValueShadow) {
+                    ownVRev <- Cons((orig, qname), @ownVRev)
+                };
+
+                match d.item {
+                    ItAlg(_, vs) -> {
+                        let isOpaque = hasAttrOpaque(d.attrs);
+                        forEach(vs, (vd: VariantDef) -> {
+                            let qctor = joinKeyPrefix(pref, vd.vname);
+                            if (!(isOpaque && vd.vname == orig)) {
+                                registerExport(avail, allExportKeys, qctor, MkNameInfo {
+                                    qualifiedName: qctor,
+                                    isPublic: if (isOpaque) false else isPublicVis(vis),
+                                    definedInMod: pref,
+                                    viaExplicitAlias: false,
+                                })
+                            };
+                            if (pref != "") {
+                                ownVRev <- Cons((vd.vname, qctor), @ownVRev);
+                                ownCRev <- Cons((vd.vname, qctor), @ownCRev)
+                            }
+                        })
+                    },
+                    ItConcept(_, _, _, ms) -> {
+                        forEach(ms, (md: MethodDecl) -> {
+                            let isRootMethodShadow = pref == "" && (mapContains(preludePrimSet, md.mname) || strStartsWith(md.mname, "__gs_"));
+                            let qm = if (isRootMethodShadow) "$root." + md.mname else joinKeyPrefix(pref, md.mname);
+                            let mExportKey = if (isRootMethodShadow) md.mname else qm;
+                            registerExport(avail, allExportKeys, mExportKey, MkNameInfo {
+                                qualifiedName: qm,
                                 isPublic: isPublicVis(vis),
                                 definedInMod: pref,
                                 viaExplicitAlias: false,
                             });
-                            match d.item {
-                                ItAlg(_, _) -> mapInsert(typeOwners, qname, m.pkgOwner),
-                                ItConcept(_, _, _, _) -> mapInsert(conceptOwners, qname, m.pkgOwner),
-                                _ -> (),
-                            };
-                            if (pref != "") {
-                                ownVRev <- Cons((orig, qname), @ownVRev);
-                                match d.item {
-                                    ItAlg(_, _) -> ownTRev <- Cons((orig, qname), @ownTRev),
-                                    ItAlias(_, _) -> ownTRev <- Cons((orig, qname), @ownTRev),
-                                    ItConcept(_, _, _, _) -> ownTRev <- Cons((orig, qname), @ownTRev),
-                                    _ -> (),
-                                }
-                            } else if (isRootValueShadow) {
-                                ownVRev <- Cons((orig, qname), @ownVRev)
-                            };
-
-                            match d.item {
-                                ItAlg(_, vs) -> {
-                                    let isOpaque = hasAttrOpaque(d.attrs);
-                                    let curV = cell vs;
-                                    while (match @curV { Nil -> false, _ -> true }) {
-                                        match @curV {
-                                            Cons(vd, rV) -> {
-                                                let qctor = joinKeyPrefix(pref, vd.vname);
-                                                if (isOpaque && vd.vname == orig) {
-                                                    ()
-                                                } else {
-                                                    registerExport(avail, allExportKeys, qctor, MkNameInfo {
-                                                        qualifiedName: qctor,
-                                                        isPublic: if (isOpaque) false else isPublicVis(vis),
-                                                        definedInMod: pref,
-                                                        viaExplicitAlias: false,
-                                                    })
-                                                };
-                                                if (pref != "") {
-                                                    ownVRev <- Cons((vd.vname, qctor), @ownVRev);
-                                                    ownCRev <- Cons((vd.vname, qctor), @ownCRev)
-                                                };
-                                                curV <- rV
-                                            },
-                                            Nil -> (),
-                                        }
-                                    }
-                                },
-                                ItConcept(_, _, _, ms) -> {
-                                    forEach(ms, (md: MethodDecl) -> {
-                                        let isRootMethodShadow = pref == "" && (mapContains(preludePrimSet, md.mname) || strStartsWith(md.mname, "__gs_"));
-                                        let qm = if (isRootMethodShadow) "$root." + md.mname else joinKeyPrefix(pref, md.mname);
-                                        let mExportKey = if (isRootMethodShadow) md.mname else qm;
-                                        registerExport(avail, allExportKeys, mExportKey, MkNameInfo {
-                                            qualifiedName: qm,
-                                            isPublic: isPublicVis(vis),
-                                            definedInMod: pref,
-                                            viaExplicitAlias: false,
-                                        });
-                                        if (pref != "" || isRootMethodShadow) {
-                                            ownVRev <- Cons((md.mname, qm), @ownVRev)
-                                        }
-                                    })
-                                },
-                                _ -> (),
-                            };
-                            curD <- rD
-                        },
-                        Nil -> (),
-                    }
+                            if (pref != "" || isRootMethodShadow) {
+                                ownVRev <- Cons((md.mname, qm), @ownVRev)
+                            }
+                        })
+                    },
+                    _ -> (),
                 }
-            },
+            }),
             None -> (),
         };
         mapInsert(modOwnVals, mk, listRev(@ownVRev));
@@ -1814,294 +1471,196 @@ if (ck != mk && mapContains(cache, ck)) deps <- addUniqueStr(@deps, ck)
     };
 
     let outDefsRev: Cell (List Def) = cell Nil;
-    let curM2 = cell topoKeys;
     let errFinal: Cell (Option String) = cell None;
 
-    while (match @curM2 { Nil -> false, _ -> match @errFinal { None -> true, Some(_) -> false } }) {
-        match @curM2 {
-            Cons(mk, rM2) -> {
-                match mapGet(cache, mk) {
-                    Some(m) -> {
-                        let pref = mk;
-                        let curPkg = match mapGet(pkgMap, m.pkgOwner) {
-                            Some(p) -> p,
-                            None -> fallbackRoot,
-                        };
-                        match resolveModuleImports(m.imports, curPkg, pref, cache, legacyLibRoots, avail, allExportKeys) {
-                            Err(e) -> errFinal <- Some(e),
-                            Ok((impPairs, modAliasPairs)) -> {
-                                let imapLookup: Map String (String, Bool) = mapNew();
-                                forEach(impPairs, entry -> { let (ln, qn, viaAl) = entry; mapInsert(imapLookup, ln, (qn, viaAl)) });
+    match tryForEach(topoKeys, mk -> match mapGet(cache, mk) {
+        None -> Ok(()),
+        Some(m) -> {
+            let pref = mk;
+            let curPkg = match mapGet(pkgMap, m.pkgOwner) {
+                Some(p) -> p,
+                None -> fallbackRoot,
+            };
+            let (impPairs, modAliasPairs) = resolveModuleImports(m.imports, curPkg, pref, cache, legacyLibRoots, avail, allExportKeys)?;
+            let imapLookup: Map String (String, Bool) = mapNew();
+            forEach(impPairs, entry -> { let (ln, qn, viaAl) = entry; mapInsert(imapLookup, ln, (qn, viaAl)) });
 
-                                let curPU = cell m.imports;
-                                while (match @curPU { Nil -> false, _ -> true }) {
-                                    match @curPU {
-                                        Cons((VisPublic, u), rPU) -> {
-                                            match u {
-                                                UseSingle(p, _) -> {
-                                                    let nm = listLastOr(p, "");
-                                                    match mapGet(imapLookup, nm) {
-                                                        Some((tq, viaAl)) -> {
-                                                            let ek = joinKeyPrefix(pref, nm);
-                                                            registerExport(avail, allExportKeys, ek, MkNameInfo { qualifiedName: tq, isPublic: true, definedInMod: pref, viaExplicitAlias: viaAl })
-                                                        },
-                                                        None -> (),
-                                                    }
-                                                },
-                                                UseAlias(_, al, _) -> match mapGet(imapLookup, al) {
-                                                    Some((tq, _)) -> {
-                                                        let ek = joinKeyPrefix(pref, al);
-                                                        registerExport(avail, allExportKeys, ek, MkNameInfo { qualifiedName: tq, isPublic: true, definedInMod: pref, viaExplicitAlias: true })
-                                                    },
-                                                    None -> (),
-                                                },
-                                                UseMulti(_, sps) -> {
-                                                    forEach(sps, (sp: UseSpec) -> {
-                                                        let ln = useSpecLocalName(sp);
-                                                        match mapGet(imapLookup, ln) {
-                                                            Some((tq, viaAl)) -> {
-                                                                let ek = joinKeyPrefix(pref, ln);
-                                                                let expViaAl = match sp.alias { Some(_) -> true, None -> viaAl };
-                                                                registerExport(avail, allExportKeys, ek, MkNameInfo { qualifiedName: tq, isPublic: true, definedInMod: pref, viaExplicitAlias: expViaAl })
-                                                            },
-                                                            None -> (),
-                                                        }
-                                                    })
-                                                },
-                                                UseGlob(_) -> {
-                                                    forEach(impPairs, entry -> {
-                                                        let (ln, tq, viaAl) = entry;
-                                                        let ek = joinKeyPrefix(pref, ln);
-                                                        if (!mapContains(avail, ek)) {
-                                                            registerExport(avail, allExportKeys, ek, MkNameInfo { qualifiedName: tq, isPublic: true, definedInMod: pref, viaExplicitAlias: viaAl })
-                                                        }
-                                                    })
-                                                },
-                                            };
-                                            curPU <- rPU
-                                        },
-                                        Cons(_, rPU) -> curPU <- rPU,
-                                        Nil -> (),
-                                    }
-                                };
-
-                                let valMap: Map String String = mapNew();
-                                let tyMap: Map String String = mapNew();
-                                let ctorMap: Map String String = mapNew();
-                                let modAliasMap: Map String String = mapNew();
-
-                                forEach(modAliasPairs, entry -> { let (al, cm) = entry; mapInsert(modAliasMap, al, cm) });
-
-                                forEach(impPairs, entry -> {
-                                    let (ln, qn, _) = entry;
-                                    mapInsert(valMap, ln, qn);
-                                    if (strLen(ln) > 0 && isUpperByte(strByteAt(ln, 0))) {
-                                        mapInsert(tyMap, ln, qn);
-                                        mapInsert(ctorMap, ln, qn)
-                                    }
-                                });
-
-                                match mapGet(modOwnVals, mk) {
-                                    Some(ovs) -> {
-                                        forEach(ovs, entry -> { let (k, v) = entry; mapInsert(valMap, k, v) })
-                                    },
-                                    None -> (),
-                                };
-                                match mapGet(modOwnTys, mk) {
-                                    Some(ots) -> {
-                                        forEach(ots, entry -> { let (k, v) = entry; mapInsert(tyMap, k, v) })
-                                    },
-                                    None -> (),
-                                };
-                                match mapGet(modOwnCtors, mk) {
-                                    Some(ocs) -> {
-                                        forEach(ocs, entry -> { let (k, v) = entry; mapInsert(ctorMap, k, v) })
-                                    },
-                                    None -> (),
-                                };
-
-                                // Prelude defaults for `Option`/`Some`/`None` and `Result`/`Ok`/`Err`
-                                // (lowest precedence: never override explicit `use` or local/root definitions).
-                                if (mk != "std.option" && mapContains(cache, "std.option")) {
-                                    let rootHasOpt = pref == "" && mapContains(avail, "Option");
-                                    if (!rootHasOpt && !mapContains(tyMap, "Option")) {
-                                        mapInsert(tyMap, "Option", "std.option.Option")
-                                    };
-                                    let rootHasSome = pref == "" && mapContains(avail, "Some");
-                                    if (!rootHasSome && !mapContains(valMap, "Some")) { mapInsert(valMap, "Some", "std.option.Some") };
-                                    if (!rootHasSome && !mapContains(ctorMap, "Some")) { mapInsert(ctorMap, "Some", "std.option.Some") };
-                                    let rootHasNone = pref == "" && mapContains(avail, "None");
-                                    if (!rootHasNone && !mapContains(valMap, "None")) { mapInsert(valMap, "None", "std.option.None") };
-                                    if (!rootHasNone && !mapContains(ctorMap, "None")) { mapInsert(ctorMap, "None", "std.option.None") }
-                                };
-                                if (mk != "std.result" && mapContains(cache, "std.result")) {
-                                    let rootHasRes = pref == "" && mapContains(avail, "Result");
-                                    if (!rootHasRes && !mapContains(tyMap, "Result")) {
-                                        mapInsert(tyMap, "Result", "std.result.Result")
-                                    };
-                                    let rootHasOk = pref == "" && mapContains(avail, "Ok");
-                                    if (!rootHasOk && !mapContains(valMap, "Ok")) { mapInsert(valMap, "Ok", "std.result.Ok") };
-                                    if (!rootHasOk && !mapContains(ctorMap, "Ok")) { mapInsert(ctorMap, "Ok", "std.result.Ok") };
-                                    let rootHasErr = pref == "" && mapContains(avail, "Err");
-                                    if (!rootHasErr && !mapContains(valMap, "Err")) { mapInsert(valMap, "Err", "std.result.Err") };
-                                    if (!rootHasErr && !mapContains(ctorMap, "Err")) { mapInsert(ctorMap, "Err", "std.result.Err") }
-                                };
-
-                                let okCtor = match mapGet(ctorMap, "Ok") {
-                                    Some(q) -> q,
-                                    None -> if (mapContains(avail, "std.result.Ok") && !mapContains(avail, "Ok")) "std.result.Ok" else "Ok",
-                                };
-                                let errCtor = match mapGet(ctorMap, "Err") {
-                                    Some(q) -> q,
-                                    None -> if (mapContains(avail, "std.result.Err") && !mapContains(avail, "Err")) "std.result.Err" else "Err",
-                                };
-                                let someCtor = match mapGet(ctorMap, "Some") {
-                                    Some(q) -> q,
-                                    None -> if (mapContains(avail, "std.option.Some") && !mapContains(avail, "Some")) "std.option.Some" else "Some",
-                                };
-                                let noneCtor = match mapGet(ctorMap, "None") {
-                                    Some(q) -> q,
-                                    None -> if (mapContains(avail, "std.option.None") && !mapContains(avail, "None")) "std.option.None" else "None",
-                                };
-                                let localAliasHead: Map String String = mapNew();
-                                let scanAl0 = cell m.defs;
-                                while (match @scanAl0 { Nil -> false, _ -> true }) {
-                                    match @scanAl0 {
-                                        Cons((_, ad), rAl) -> {
-                                            match ad.item {
-                                                ItAlias(_, scm) -> mapInsert(localAliasHead, ad.ident, schemeHeadConName(scm)),
-                                                _ -> (),
-                                            };
-                                            scanAl0 <- rAl
-                                        },
-                                        Nil -> (),
-                                    }
-                                };
-                                let optionTypeNames = cell (["Option", "std.option.Option"]);
-                                let resultTypeNames = cell (["Result", "std.result.Result"]);
-                                let scanAl = cell m.defs;
-                                while (match @scanAl { Nil -> false, _ -> true }) {
-                                    match @scanAl {
-                                        Cons((_, ad), rAl) -> {
-                                            match ad.item {
-                                                ItAlias(_, _) -> {
-                                                    let k = resolveTryAliasKind(ad.ident, localAliasHead, tyMap, modAliasMap, aliasBodies, Nil);
-                                                    if (k == 1) {
-                                                        optionTypeNames <- addUniqueStr(@optionTypeNames, ad.ident)
-                                                    } else if (k == 2) {
-                                                        resultTypeNames <- addUniqueStr(@resultTypeNames, ad.ident)
-                                                    }
-                                                },
-                                                _ -> (),
-                                            };
-                                            scanAl <- rAl
-                                        },
-                                        Nil -> (),
-                                    }
-                                };
-                                forEach(impPairs, entry -> {
-                                    let (ln, qn, _) = entry;
-                                    if (strLen(ln) > 0 && isUpperByte(strByteAt(ln, 0))) {
-                                        let k = resolveTryAliasKind(ln, localAliasHead, tyMap, modAliasMap, aliasBodies, Nil);
-                                        if (k == 1) {
-                                            optionTypeNames <- addUniqueStr(addUniqueStr(@optionTypeNames, ln), qn)
-                                        } else if (k == 2) {
-                                            resultTypeNames <- addUniqueStr(addUniqueStr(@resultTypeNames, ln), qn)
-                                        }
-                                    }
-                                });
-                                let extAlKeys = mapKeys(aliasBodies);
-                                let ei = cell 0;
-                                let en = vecLen(extAlKeys);
-                                while (@ei < en) {
-                                    let ak = vecGetOr(extAlKeys, @ei, "");
-                                    let k = resolveTryAliasKind(ak, localAliasHead, tyMap, modAliasMap, aliasBodies, Nil);
-                                    if (k == 1 || k == 2) {
-                                        if (k == 1) {
-                                            optionTypeNames <- addUniqueStr(@optionTypeNames, ak)
-                                        } else {
-                                            resultTypeNames <- addUniqueStr(@resultTypeNames, ak)
-                                        };
-                                        forEach(modAliasPairs, entry -> {
-                                            let (al, cm) = entry;
-                                            let cmDot = cm + ".";
-                                            if (strStartsWith(ak, cmDot)) {
-                                                let aliasedName = al + "." + strSlice(ak, strLen(cmDot), strLen(ak));
-                                                if (k == 1) {
-                                                    optionTypeNames <- addUniqueStr(@optionTypeNames, aliasedName)
-                                                } else {
-                                                    resultTypeNames <- addUniqueStr(@resultTypeNames, aliasedName)
-                                                }
-                                            }
-                                        })
-                                    };
-                                    ei <- @ei + 1
-                                };
-                                let optTypeList = @optionTypeNames;
-                                let resTypeList = @resultTypeNames;
-
-                                let errsCell: Cell (List String) = cell Nil;
-                                let rctx = MkModRewriteCtx {
-                                    curPkg: curPkg,
-                                    curPrefix: pref,
-                                    valMap: valMap,
-                                    tyMap: tyMap,
-                                    ctorMap: ctorMap,
-                                    modAliasMap: modAliasMap,
-                                    cache: cache,
-                                    legacyLibRoots: legacyLibRoots,
-                                    avail: avail,
-                                    conceptOwners: conceptOwners,
-                                    allExportKeys: allExportKeys,
-                                    errors: errsCell,
-                                };
-
-                                let assertShadowed = mapContains(valMap, "assert");
-                                let assumeShadowed = mapContains(valMap, "assume");
-                                forEach(m.defs, entry -> {
-                                    let (_, rawDef) = entry;
-                                    let desugared = desugarTryInDef(rawDef, okCtor, errCtor, someCtor, noneCtor, optTypeList, resTypeList, assertShadowed, assumeShadowed, errsCell);
-                                    let rw = rewriteDefInMod(rctx, desugared);
-                                    match rw.item {
-                                        ItAlias(_, ScmMono(bodyTy)) -> mapInsert(aliasBodies, rw.ident, bodyTy),
-                                        ItAlias(_, ScmPoly(_, bodyTy)) -> mapInsert(aliasBodies, rw.ident, bodyTy),
-                                        ItInstance(qcn, qtargs, _, _) -> {
-                                            match checkOrphanInstance(m.pkgOwner, qcn, qtargs, conceptOwners, typeOwners, aliasBodies) {
-                                                Some(oerr) -> errsCell <- listAppend(@errsCell, [oerr]),
-                                                None -> (),
-                                            }
-                                        },
-                                        _ -> (),
-                                    };
-                                    outDefsRev <- Cons(rw, @outDefsRev)
-                                });
-
-                                match @errsCell {
-                                    Nil -> (),
-                                    es -> errFinal <- Some(strJoin(es, "\n")),
-                                }
-                            },
+            forEach(m.imports, entry -> match entry {
+                (VisPublic, u) -> match u {
+                    UseSingle(p, _) -> {
+                        let nm = listLastOr(p, "");
+                        match mapGet(imapLookup, nm) {
+                            Some((tq, viaAl)) -> registerExport(avail, allExportKeys, joinKeyPrefix(pref, nm), MkNameInfo { qualifiedName: tq, isPublic: true, definedInMod: pref, viaExplicitAlias: viaAl }),
+                            None -> (),
                         }
                     },
-                    None -> (),
+                    UseAlias(_, al, _) -> match mapGet(imapLookup, al) {
+                        Some((tq, _)) -> registerExport(avail, allExportKeys, joinKeyPrefix(pref, al), MkNameInfo { qualifiedName: tq, isPublic: true, definedInMod: pref, viaExplicitAlias: true }),
+                        None -> (),
+                    },
+                    UseMulti(_, sps) -> forEach(sps, (sp: UseSpec) -> {
+                        let ln = useSpecLocalName(sp);
+                        match mapGet(imapLookup, ln) {
+                            Some((tq, viaAl)) -> {
+                                let expViaAl = match sp.alias { Some(_) -> true, None -> viaAl };
+                                registerExport(avail, allExportKeys, joinKeyPrefix(pref, ln), MkNameInfo { qualifiedName: tq, isPublic: true, definedInMod: pref, viaExplicitAlias: expViaAl })
+                            },
+                            None -> (),
+                        }
+                    }),
+                    UseGlob(_) -> forEach(impPairs, ip -> {
+                        let (ln, tq, viaAl) = ip;
+                        let ek = joinKeyPrefix(pref, ln);
+                        if (!mapContains(avail, ek)) {
+                            registerExport(avail, allExportKeys, ek, MkNameInfo { qualifiedName: tq, isPublic: true, definedInMod: pref, viaExplicitAlias: viaAl })
+                        }
+                    }),
+                },
+                _ -> (),
+            });
+
+            let valMap: Map String String = mapNew();
+            let tyMap: Map String String = mapNew();
+            let ctorMap: Map String String = mapNew();
+            let modAliasMap: Map String String = mapNew();
+
+            forEach(modAliasPairs, entry -> { let (al, cm) = entry; mapInsert(modAliasMap, al, cm) });
+            forEach(impPairs, entry -> {
+                let (ln, qn, _) = entry;
+                mapInsert(valMap, ln, qn);
+                if (strLen(ln) > 0 && isUpperByte(strByteAt(ln, 0))) {
+                    mapInsert(tyMap, ln, qn);
+                    mapInsert(ctorMap, ln, qn)
+                }
+            });
+            forEach(mapGet(modOwnVals, mk), ovs -> forEach(ovs, entry -> { let (k, v) = entry; mapInsert(valMap, k, v) }));
+            forEach(mapGet(modOwnTys, mk), ots -> forEach(ots, entry -> { let (k, v) = entry; mapInsert(tyMap, k, v) }));
+            forEach(mapGet(modOwnCtors, mk), ocs -> forEach(ocs, entry -> { let (k, v) = entry; mapInsert(ctorMap, k, v) }));
+
+            // Prelude defaults for `Option`/`Some`/`None` and `Result`/`Ok`/`Err`
+            // (lowest precedence: never override explicit `use` or local/root definitions).
+            let seedPreludeAdt = (modKey: String, tyName: String, ctors: List String) ->
+                if (mk != modKey && mapContains(cache, modKey)) {
+                    if (!(pref == "" && mapContains(avail, tyName)) && !mapContains(tyMap, tyName)) {
+                        mapInsert(tyMap, tyName, modKey + "." + tyName)
+                    };
+                    forEach(ctors, cn -> {
+                        let rootHas = pref == "" && mapContains(avail, cn);
+                        let qcn = modKey + "." + cn;
+                        if (!rootHas && !mapContains(valMap, cn)) mapInsert(valMap, cn, qcn);
+                        if (!rootHas && !mapContains(ctorMap, cn)) mapInsert(ctorMap, cn, qcn)
+                    })
                 };
-                curM2 <- rM2
-            },
-            Nil -> (),
-        }
+            seedPreludeAdt("std.option", "Option", ["Some", "None"]);
+            seedPreludeAdt("std.result", "Result", ["Ok", "Err"]);
+
+            let resolveDefaultCtor = (nm: String, modKey: String) -> match mapGet(ctorMap, nm) {
+                Some(q) -> q,
+                None -> {
+                    let qnm = modKey + "." + nm;
+                    if (mapContains(avail, qnm) && !mapContains(avail, nm)) qnm else nm
+                },
+            };
+            let okCtor = resolveDefaultCtor("Ok", "std.result");
+            let errCtor = resolveDefaultCtor("Err", "std.result");
+            let someCtor = resolveDefaultCtor("Some", "std.option");
+            let noneCtor = resolveDefaultCtor("None", "std.option");
+
+            let localAliasHead: Map String String = mapNew();
+            forEach(m.defs, entry -> {
+                let (_, ad) = entry;
+                match ad.item {
+                    ItAlias(_, scm) -> mapInsert(localAliasHead, ad.ident, schemeHeadConName(scm)),
+                    _ -> (),
+                }
+            });
+            let optionTypeNames = cell (["Option", "std.option.Option"]);
+            let resultTypeNames = cell (["Result", "std.result.Result"]);
+            let recordTryTypeName = (k: Int, nm: String) ->
+                if (k == 1) optionTypeNames <- addUniqueStr(@optionTypeNames, nm)
+                else if (k == 2) resultTypeNames <- addUniqueStr(@resultTypeNames, nm);
+
+            forEach(m.defs, entry -> {
+                let (_, ad) = entry;
+                match ad.item {
+                    ItAlias(_, _) -> recordTryTypeName(resolveTryAliasKind(ad.ident, localAliasHead, tyMap, modAliasMap, aliasBodies, Nil), ad.ident),
+                    _ -> (),
+                }
+            });
+            forEach(impPairs, entry -> {
+                let (ln, qn, _) = entry;
+                if (strLen(ln) > 0 && isUpperByte(strByteAt(ln, 0))) {
+                    let k = resolveTryAliasKind(ln, localAliasHead, tyMap, modAliasMap, aliasBodies, Nil);
+                    recordTryTypeName(k, ln);
+                    recordTryTypeName(k, qn)
+                }
+            });
+            forEach(mapKeys(aliasBodies), ak -> {
+                let k = resolveTryAliasKind(ak, localAliasHead, tyMap, modAliasMap, aliasBodies, Nil);
+                if (k == 1 || k == 2) {
+                    recordTryTypeName(k, ak);
+                    forEach(modAliasPairs, entry -> {
+                        let (al, cm) = entry;
+                        let cmDot = cm + ".";
+                        if (strStartsWith(ak, cmDot)) {
+                            recordTryTypeName(k, al + "." + strSlice(ak, strLen(cmDot), strLen(ak)))
+                        }
+                    })
+                }
+            });
+            let optTypeList = @optionTypeNames;
+            let resTypeList = @resultTypeNames;
+
+            let errsCell: Cell (List String) = cell Nil;
+            let rctx = MkModRewriteCtx {
+                curPkg: curPkg,
+                curPrefix: pref,
+                valMap: valMap,
+                tyMap: tyMap,
+                ctorMap: ctorMap,
+                modAliasMap: modAliasMap,
+                cache: cache,
+                legacyLibRoots: legacyLibRoots,
+                avail: avail,
+                conceptOwners: conceptOwners,
+                allExportKeys: allExportKeys,
+                errors: errsCell,
+            };
+
+            let assertShadowed = mapContains(valMap, "assert");
+            let assumeShadowed = mapContains(valMap, "assume");
+            forEach(m.defs, entry -> {
+                let (_, rawDef) = entry;
+                let desugared = desugarTryInDef(rawDef, okCtor, errCtor, someCtor, noneCtor, optTypeList, resTypeList, assertShadowed, assumeShadowed, errsCell);
+                let rw = rewriteDefInMod(rctx, desugared);
+                match rw.item {
+                    ItAlias(_, ScmMono(bodyTy)) -> mapInsert(aliasBodies, rw.ident, bodyTy),
+                    ItAlias(_, ScmPoly(_, bodyTy)) -> mapInsert(aliasBodies, rw.ident, bodyTy),
+                    ItInstance(qcn, qtargs, _, _) ->
+                        match checkOrphanInstance(m.pkgOwner, qcn, qtargs, conceptOwners, typeOwners, aliasBodies) {
+                            Some(oerr) -> errsCell <- listAppend(@errsCell, [oerr]),
+                            None -> (),
+                        },
+                    _ -> (),
+                };
+                outDefsRev <- Cons(rw, @outDefsRev)
+            });
+
+            match @errsCell {
+                Nil -> Ok(()),
+                es -> Err(strJoin(es, "\n")),
+            }
+        },
+    }) {
+        Ok(_) -> (),
+        Err(e) -> errFinal <- Some(e),
     };
 
     let pubExp: Map String NameInfo = mapNew();
-    let ekLen = vecLen(allExportKeys);
-    let ekIdx = cell 0;
-    while (@ekIdx < ekLen) {
-        let ek = vecGetOr(allExportKeys, @ekIdx, "");
-        match mapGet(avail, ek) {
-            Some(info) if (info.isPublic) -> mapInsert(pubExp, ek, info),
-            _ -> (),
-        };
-        ekIdx <- @ekIdx + 1
-    };
+    forEach(allExportKeys, ek -> match mapGet(avail, ek) {
+        Some(info) if (info.isPublic) -> mapInsert(pubExp, ek, info),
+        _ -> (),
+    });
     gLoaderLastExports <- pubExp;
 
     match @errFinal {
@@ -2122,10 +1681,9 @@ def findDotByte(s: String, i: Int): Int =
     else if (strByteAt(s, i) == 46) i
     else findDotByte(s, i + 1)
 
-def typeHeadConName(t: Type): String = match t {
-    TyComp(b, _) -> typeHeadConName(b),
-    TyCon(nm) -> nm,
-    _ -> "",
+def typeHeadConName(t: Type): String = match headTypeConName(t) {
+    Some(nm) -> nm,
+    None -> "",
 }
 
 def schemeHeadConName(scm: Scheme): String = match scm {
@@ -2182,29 +1740,6 @@ def resolveTryAliasKind(
         }
     }
 
-def computeRootSrcDirs(entryFile: String, srcRoot: String): List String = {
-    let entryDir = pathDirname(entryFile);
-    let dirs = cell Nil;
-    if (entryDir != "" && entryDir != ".") {
-        dirs <- addUniqueStr(@dirs, entryDir)
-    };
-    if (srcRoot != "") {
-        dirs <- addUniqueStr(@dirs, srcRoot)
-    };
-    match @dirs {
-        Nil -> ["."],
-        ds -> ds,
-    }
-}
-
-pub def loadSingleSourceProgramWithPkgs(
-    src: String,
-    rootPkg: PkgSpec,
-    extPkgs: List PkgSpec,
-    libPaths: List String
-): Result (List Def) String =
-    loadSingleSourceProgramWithPkgsNamed("<input>", src, rootPkg, extPkgs, libPaths)
-
 pub def loadSingleSourceProgramWithPkgsNamed(
     entryName: String,
     src: String,
@@ -2219,22 +1754,7 @@ pub def loadSingleSourceProgramWithPkgsNamed(
 
     let fid = diagRegisterFile(entryName, src);
     let fm = parseFileModuleInFile(src, Nil, fid)?;
-    let inlines: Cell (List LoadedMod) = cell Nil;
-    let (defs, imps, subs) = extractModuleItems("", Nil, fm.items, inlines);
-    mapInsert(cache, "", MkLoadedMod {
-        key: "",
-        pkgOwner: "",
-        modPath: Nil,
-        defs: defs,
-        imports: imps,
-        submodules: subs,
-    });
-    vecPush(orderKeys, "");
-
-    forEach(@inlines, (im: LoadedMod) -> {
-        mapInsert(cache, im.key, im);
-        vecPush(orderKeys, im.key)
-    });
+    let subs = registerParsedModule("", "", Nil, fm.items, cache, orderKeys);
 
     loadExplicitSubmodules(rootPkg, subs, pkgMap, cache, orderKeys, [""])?;
     loadAllReachableModules(pkgMap, cache, orderKeys, libPaths, legacyLibRoots)?;
@@ -2256,17 +1776,3 @@ pub def loadProjectProgramWithPkgs(
     loadAllReachableModules(pkgMap, cache, orderKeys, libPaths, legacyLibRoots)?;
     compileLoadedCache(pkgMap, cache, orderKeys, legacyLibRoots)
 }
-
-pub def loadSingleSourceProgramWithLibs(src: String, libPaths: List String): Result (List Def) String =
-    loadSingleSourceProgramWithPkgs(src, defaultRootPkg(Nil), Nil, libPaths)
-
-pub def loadSingleSourceProgram(src: String): Result (List Def) String =
-    loadSingleSourceProgramWithLibs(src, Nil)
-
-pub def loadProjectProgramWithLibs(entryFile: String, srcRoot: String, libPaths: List String): Result (List Def) String = {
-    let rootDirs = computeRootSrcDirs(entryFile, srcRoot);
-    loadProjectProgramWithPkgs(entryFile, defaultRootPkg(rootDirs), Nil, libPaths)
-}
-
-pub def loadProjectProgram(entryFile: String, srcRoot: String): Result (List Def) String =
-    loadProjectProgramWithLibs(entryFile, srcRoot, Nil)

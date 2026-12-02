@@ -1,17 +1,17 @@
 // Geisha Parser Built on Geisha-Native `parsec` v0.3 (`TokCursor` + `?` + `pratt` + `backtrack`)
 // & AST `?` (`ExTry`) Desugarer (`parser`)
 
-use std.control.{Foldable, forEach, foldl, any}
+use std.control.{Foldable, forEach, foldl, any, findMap}
 use std.option.{Option, Some, None}
 use std.result.{Result, Ok, Err}
 use std.list.{listRev, listAppend, listMap}
 use std.vec.{Vec, vecLen, vecGetOr}
-use std.str.{intToStr, parseInt, parseInt64, parseFloat, strJoin}
+use std.str.{intToStr, parseInt64, parseFloat, strJoin}
 use std.char.{isUpperByte, isLowerByte}
 use ast.{
     Span, MkSpan, emptySpan, unionSpan,
     Visibility, VisPrivate, VisPublic, isPublicVis,
-    Type, TyVoid, TyVar, TyCon, TyArr, TyTuple, TyComp, composeTypes, ftvOrdered, listContainsStr, addUniqueStr,
+    Type, TyVoid, TyVar, TyCon, TyArr, TyTuple, TyComp, composeTypes, headTypeConName, ftvOrdered, listContainsStr, addUniqueStr,
     ConstraintSpec, MkConstraint,
     Scheme, ScmMono, ScmPoly, ScmPolyConstrained, ScmSlot, schemeBody,
     Lit, LitInt, LitInt32, LitInt64, LitPendingInt, LitFloat, LitFloat32, LitChar, LitStr, LitBool, LitUnit,
@@ -33,7 +33,7 @@ use ast.{
     ModuleItem, ModDef, ModUse, ModSub, ModDecl, FileModule, MkFileModule,
     encodeOpName, isDefinableOp, builtinBinOpFromStr, infixPrecedence, isRightAssocOp,
     patBindsName,
-    Plate, anyChild, findMapChild, mapChildren
+    Plate, anyChild, findMapChild, mapChildren, transform
 }
 use lexer.{
     TokKind, TkIdent, TkInt, TkInt32, TkInt64, TkFloat, TkFloat32, TkStr, TkChar, TkSym, TkQuestion,
@@ -44,7 +44,7 @@ use lexer.{
     TkTrue, TkFalse, TkVoid, TkEof,
     Token, MkToken, tokenizeInFile
 }
-use diag.{formatSpanDiag, formatSpanDiagHint, formatSpanWarnHint, diagEmitWarn}
+use diag.{hexNibbleVal, formatSpanDiag, formatSpanDiagHint, formatSpanWarnHint, diagEmitWarn}
 use parsec.core.{
     Span as PSpan, ParseFail, ParseError, TokEntry, TokCursor, InfixInfo,
     curAtEnd, curOffset, newTokCursorEof, newTokCursorLazy, parseTokensFile, finishErrorFor,
@@ -273,12 +273,6 @@ def runCompatParser(p: Parser, f: GsCursor -> GsResult a): Result a String = {
 // Lexical Helpers & Strict 32-Bit Numeric Literals
 // ============================================================================
 
-def hexDigitVal(b: Int): Int =
-    if (b >= 48 && b <= 57) b - 48
-    else if (b >= 65 && b <= 70) b - 55
-    else if (b >= 97 && b <= 102) b - 87
-    else -1
-
 def isRadixIntRaw(raw: String): Bool =
     if (strLen(raw) >= 3 && strByteAt(raw, 0) == 48) {
         let b1 = strByteAt(raw, 1);
@@ -288,7 +282,7 @@ def isRadixIntRaw(raw: String): Bool =
 def scanRadixLoop(raw: String, n: Int, radix: Int, rad64: Int64, limit: Int64, i: Int, acc: Int64): Option Int64 =
     if (i >= n) Some(acc)
     else {
-        let dv = hexDigitVal(strByteAt(raw, i));
+        let dv = hexNibbleVal(strByteAt(raw, i));
         let next = acc * rad64 + intToI64(dv);
         if (dv < 0 || dv >= radix || next > limit) None
         else scanRadixLoop(raw, n, radix, rad64, limit, i + 1, next)
@@ -297,7 +291,7 @@ def scanRadixLoop(raw: String, n: Int, radix: Int, rad64: Int64, limit: Int64, i
 def scanRadix64Loop(raw: String, n: Int, radix: Int, shift: Int, i: Int, acc: Int64): Option Int64 =
     if (i >= n) Some(acc)
     else {
-        let dv = hexDigitVal(strByteAt(raw, i));
+        let dv = hexNibbleVal(strByteAt(raw, i));
         if (dv < 0 || dv >= radix || (acc >>> (64 - shift)) != intToI64(0)) None
         else scanRadix64Loop(raw, n, radix, shift, i + 1, (acc << shift) | intToI64(dv))
     }
@@ -411,16 +405,20 @@ def parseIntLit(s: GsCursor, raw: String, neg: Bool, sp: Span): GsResult Lit =
         },
     }
 
-def parseIntExprForm(s: GsCursor, raw: String, neg: Bool, sp: Span): GsResult Form = {
-    let lit = parseIntLit(s, raw, neg, sp)?;
-    Ok(mkForm(sp, ExLit(lit)))
-}
-
 def parseFloatTok(s: GsCursor, raw: String, sp: Span): GsResult Float =
     match parseFloat(raw) {
         Ok(f) -> Ok(f),
         Err(msg) -> failSpanMsg(s, sp, msg),
     }
+
+def parseNumTokLit(s: GsCursor, tk: TokKind, neg: Bool, sp: Span): Option (GsResult Lit) = match tk {
+    TkInt(raw) -> Some(parseIntLit(s, raw, neg, sp)),
+    TkInt32(raw) -> Some(match parseStrictInt32Tok(s, raw, neg, sp) { Ok(n) -> Ok(LitInt32(n)), Err(e) -> Err(e) }),
+    TkInt64(raw) -> Some(match parseStrictInt64Tok(s, raw, neg, sp) { Ok(n) -> Ok(LitInt64(n)), Err(e) -> Err(e) }),
+    TkFloat(raw) -> Some(match parseFloatTok(s, if (neg) "-" + raw else raw, sp) { Ok(f) -> Ok(LitFloat(f)), Err(e) -> Err(e) }),
+    TkFloat32(raw) -> Some(match parseFloatTok(s, if (neg) "-" + raw else raw, sp) { Ok(f) -> Ok(LitFloat32(floatToF32(f))), Err(e) -> Err(e) }),
+    _ -> None,
+}
 
 def skipSemis(s: GsCursor): GsResult Void =
     skipMany(skipTok(TkSemi))(s)
@@ -509,27 +507,12 @@ def parseCallableIdent(s: GsCursor): GsResult String =
 // Layer 1: Type, Constraint, FunDep & Scheme Grammar
 // ============================================================================
 
-def addFtvsFromTypes(ts: List Type, acc: List String): List String = match ts {
-    Nil -> acc,
-    Cons(ta, rest) -> {
-        let nextAcc = addStringsUnique(ftvOrdered(ta), acc);
-        addFtvsFromTypes(rest, nextAcc)
-    },
-}
-
-def addStringsUnique(xs: List String, acc: List String): List String = match xs {
-    Nil -> acc,
-    Cons(x, rest) -> addStringsUnique(rest, addUniqueStr(acc, x)),
-}
-
-def addFtvsFromConstraints(cs: List ConstraintSpec, acc: List String): List String = match cs {
-    Nil -> acc,
-    Cons(c, rest) -> addFtvsFromConstraints(rest, addFtvsFromTypes(c.typeArgs, acc)),
-}
+def addStringsUnique(xs: List String, acc: List String): List String =
+    foldl(xs, acc, addUniqueStr)
 
 def buildConstrainedScheme(explicitVars: List String, cs: List ConstraintSpec, body: Type): Scheme = {
     let v1 = addStringsUnique(explicitVars, Nil);
-    let v2 = addFtvsFromConstraints(cs, v1);
+    let v2 = foldl(cs, v1, (a, c: ConstraintSpec) -> foldl(c.typeArgs, a, (b, ta) -> addStringsUnique(ftvOrdered(ta), b)));
     let binders = addStringsUnique(ftvOrdered(body), v2);
     match cs {
         Nil -> match binders {
@@ -814,69 +797,23 @@ def parsePatternCur(s: GsCursor): GsResult Pattern = match peekTok(s) {
         TkFalse -> { let _ = bumpTok(s)?; Ok(PatLit(LitBool(false))) },
         TkChar(c) -> { let _ = bumpTok(s)?; Ok(PatLit(LitChar(c))) },
         TkStr(str) -> { let _ = bumpTok(s)?; Ok(PatLit(LitStr(str))) },
-        TkInt(raw) -> {
-            let _ = bumpTok(s)?;
-            let lit = parseIntLit(s, raw, false, toAstSpan(e.span))?;
-            Ok(PatLit(lit))
-        },
-        TkInt32(raw) -> {
-            let _ = bumpTok(s)?;
-            let n = parseStrictInt32Tok(s, raw, false, toAstSpan(e.span))?;
-            Ok(PatLit(LitInt32(n)))
-        },
-        TkInt64(raw) -> {
-            let _ = bumpTok(s)?;
-            let n = parseStrictInt64Tok(s, raw, false, toAstSpan(e.span))?;
-            Ok(PatLit(LitInt64(n)))
-        },
-        TkFloat(raw) -> {
-            let _ = bumpTok(s)?;
-            let f = parseFloatTok(s, raw, toAstSpan(e.span))?;
-            Ok(PatLit(LitFloat(f)))
-        },
-        TkFloat32(raw) -> {
-            let _ = bumpTok(s)?;
-            let f = parseFloatTok(s, raw, toAstSpan(e.span))?;
-            Ok(PatLit(LitFloat32(floatToF32(f))))
-        },
         TkSym(sym) ->
             if (sym == "-") {
                 let _ = bumpTok(s)?;
                 commit(s);
                 let negSp = toAstSpan(e.span);
                 match peekTok(s) {
-                    Some(ne) -> match ne.kind {
-                        TkInt(raw) -> {
-                            let _ = bumpTok(s)?;
-                            let lit = parseIntLit(s, raw, true, unionSpan(negSp, toAstSpan(ne.span)))?;
-                            Ok(PatLit(lit))
-                        },
-                        TkInt32(raw) -> {
-                            let _ = bumpTok(s)?;
-                            let n = parseStrictInt32Tok(s, raw, true, unionSpan(negSp, toAstSpan(ne.span)))?;
-                            Ok(PatLit(LitInt32(n)))
-                        },
-                        TkInt64(raw) -> {
-                            let _ = bumpTok(s)?;
-                            let n = parseStrictInt64Tok(s, raw, true, unionSpan(negSp, toAstSpan(ne.span)))?;
-                            Ok(PatLit(LitInt64(n)))
-                        },
-                        TkFloat(raw) -> {
-                            let _ = bumpTok(s)?;
-                            let f = parseFloatTok(s, "-" + raw, unionSpan(negSp, toAstSpan(ne.span)))?;
-                            Ok(PatLit(LitFloat(f)))
-                        },
-                        TkFloat32(raw) -> {
-                            let _ = bumpTok(s)?;
-                            let f = parseFloatTok(s, "-" + raw, unionSpan(negSp, toAstSpan(ne.span)))?;
-                            Ok(PatLit(LitFloat32(floatToF32(f))))
-                        },
-                        _ -> failMsg(s, "expected numeric literal after '-' in pattern"),
+                    Some(ne) -> match parseNumTokLit(s, ne.kind, true, unionSpan(negSp, toAstSpan(ne.span))) {
+                        Some(res) -> { let _ = bumpTok(s)?; let lit = res?; Ok(PatLit(lit)) },
+                        None -> failMsg(s, "expected numeric literal after '-' in pattern"),
                     },
                     None -> failMsg(s, "expected numeric literal after '-' in pattern"),
                 }
             } else failMsg(s, "unexpected symbol '" + sym + "' in pattern"),
-        _ -> fail("pattern")(s),
+        other -> match parseNumTokLit(s, other, false, toAstSpan(e.span)) {
+            Some(res) -> { let _ = bumpTok(s)?; let lit = res?; Ok(PatLit(lit)) },
+            None -> fail("pattern")(s),
+        },
     },
 }
 
@@ -1024,41 +961,36 @@ def wrapSpanFormsWithParamPats(patBinds: List (String, Span, Pattern), fs: List 
 def paramPatBindsName(patBinds: List (String, Span, Pattern), name: String): Bool =
     any(patBinds, entry -> { let (_, _, p) = entry; patBindsName(p, name) })
 
-def wrapEnsuresWithParamPats(freshId: Cell Int, patBinds: List (String, Span, Pattern), es: List EnsuresClause): List EnsuresClause = match es {
-    Nil -> Nil,
-    Cons(ec, r) -> {
-        let nextEc = match ec.ecBind {
-            Some(resName) if (paramPatBindsName(patBinds, resName)) -> {
-                let id = @freshId;
-                freshId <- id + 1;
-                let freshRes = "$ens_res$" + intToStr(id);
-                let bindSp = if (ec.ecBindSpan.end > ec.ecBindSpan.start) ec.ecBindSpan else ec.ecSpan;
-                let rhsSp = MkSpan { fileId: bindSp.fileId, start: bindSp.end, end: bindSp.end };
-                let rebindExpr = mkForm(
-                    unionSpan(bindSp, ec.ecExpr.pos),
-                    ExLet(
-                        MkVarDecl { vname: resName, vscm: ScmSlot },
-                        mkForm(rhsSp, ExVar(freshRes)),
-                        ec.ecExpr
-                    )
-                );
-                MkEnsuresClause {
-                    ecBind: Some(freshRes),
-                    ecBindSpan: ec.ecBindSpan,
-                    ecSpan: ec.ecSpan,
-                    ecExpr: wrapFormWithParamPats(patBinds, rebindExpr),
-                }
-            },
-            _ -> MkEnsuresClause {
-                ecBind: ec.ecBind,
+def wrapEnsuresWithParamPats(freshId: Cell Int, patBinds: List (String, Span, Pattern), es: List EnsuresClause): List EnsuresClause =
+    listMap(es, (ec: EnsuresClause) -> match ec.ecBind {
+        Some(resName) if (paramPatBindsName(patBinds, resName)) -> {
+            let id = @freshId;
+            freshId <- id + 1;
+            let freshRes = "$ens_res$" + intToStr(id);
+            let bindSp = if (ec.ecBindSpan.end > ec.ecBindSpan.start) ec.ecBindSpan else ec.ecSpan;
+            let rhsSp = MkSpan { fileId: bindSp.fileId, start: bindSp.end, end: bindSp.end };
+            let rebindExpr = mkForm(
+                unionSpan(bindSp, ec.ecExpr.pos),
+                ExLet(
+                    MkVarDecl { vname: resName, vscm: ScmSlot },
+                    mkForm(rhsSp, ExVar(freshRes)),
+                    ec.ecExpr
+                )
+            );
+            MkEnsuresClause {
+                ecBind: Some(freshRes),
                 ecBindSpan: ec.ecBindSpan,
                 ecSpan: ec.ecSpan,
-                ecExpr: wrapFormWithParamPats(patBinds, ec.ecExpr),
-            },
-        };
-        Cons(nextEc, wrapEnsuresWithParamPats(freshId, patBinds, r))
-    },
-}
+                ecExpr: wrapFormWithParamPats(patBinds, rebindExpr),
+            }
+        },
+        _ -> MkEnsuresClause {
+            ecBind: ec.ecBind,
+            ecBindSpan: ec.ecBindSpan,
+            ecSpan: ec.ecSpan,
+            ecExpr: wrapFormWithParamPats(patBinds, ec.ecExpr),
+        },
+    })
 
 def wrapBodyAndContractWithParamPats(freshId: Cell Int, patBinds: List (String, Span, Pattern), fc: FnContract, rawBody: Form): Form =
     match patBinds {
@@ -1104,31 +1036,32 @@ def parseLetBindingHead(s: GsCursor): GsResult (Bool, VarDecl, Pattern) = {
     }
 }
 
+def parseLetBlockStmt(s: GsCursor, freshId: Cell Int, doCommit: Bool): GsResult BlockStmtItem = {
+    let letSp = toAstSpan(bumpTok(s)?.span);
+    if (doCommit) commit(s);
+    let (isVar, vd, pat) = parseLetBindingHead(s)?;
+    let _ = eatSym(s, "=")?;
+    let val: Form = parseExprCur(s, freshId)?;
+    if (tryEatTok(s, TkIn)) {
+        let body: Form = parseExprCur(s, freshId)?;
+        let fullSp = unionSpan(letSp, body.pos);
+        let eForm =
+            if (isVar) mkForm(fullSp, ExLet(vd, val, body))
+            else mkForm(fullSp, ExMatch(val, [MkMatchArm { pat: pat, guard: None, body: body }]));
+        Ok(BsExpr(eForm))
+    } else {
+        let fullSp = unionSpan(letSp, val.pos);
+        Ok(if (isVar) BsLetVar(fullSp, vd, val) else BsLetPat(fullSp, pat, val))
+    }
+}
+
 def parseBlockItemsLoop(s: GsCursor, freshId: Cell Int, accRev: List BlockStmtItem): GsResult (List BlockStmtItem) = {
     skipSemis(s)?;
     if (atTok(s, TkRBrace) || curAtEnd(s)) Ok(listRev(accRev))
     else {
         let item =
-            if (atTok(s, TkLet)) {
-                let letSp = toAstSpan(bumpTok(s)?.span);
-                let (isVar, vd, pat) = parseLetBindingHead(s)?;
-                let _ = eatSym(s, "=")?;
-                let val: Form = parseExprCur(s, freshId)?;
-                if (tryEatTok(s, TkIn)) {
-                    let body: Form = parseExprCur(s, freshId)?;
-                    let fullSp = unionSpan(letSp, body.pos);
-                    let eForm =
-                        if (isVar) mkForm(fullSp, ExLet(vd, val, body))
-                        else mkForm(fullSp, ExMatch(val, [MkMatchArm { pat: pat, guard: None, body: body }]));
-                    BsExpr(eForm)
-                } else {
-                    let fullSp = unionSpan(letSp, val.pos);
-                    if (isVar) BsLetVar(fullSp, vd, val) else BsLetPat(fullSp, pat, val)
-                }
-            } else {
-                let e = parseExprCur(s, freshId)?;
-                BsExpr(e)
-            };
+            if (atTok(s, TkLet)) parseLetBlockStmt(s, freshId, false)?
+            else BsExpr(parseExprCur(s, freshId)?);
         if (atTok(s, TkRBrace) || curAtEnd(s)) {
             Ok(listRev(Cons(item, accRev)))
         } else {
@@ -1245,6 +1178,13 @@ def buildQuantifierForm(kwSp: Span, qPrim: String, ps: List VarDecl, body: Form)
     @acc
 }
 
+def eatQuantArrowOrDot(s: GsCursor): GsResult Void =
+    if (tryEatSym(s, "->") || tryEatTok(s, TkDot)) Ok(())
+    else {
+        let _ = eatSym(s, "->")?;
+        Ok(())
+    }
+
 def parseForallExpr(s: GsCursor, freshId: Cell Int, kwSp: Span): GsResult Form = {
     let _ = bumpTok(s)?;
     commit(s);
@@ -1268,12 +1208,7 @@ def parseForallExpr(s: GsCursor, freshId: Cell Int, kwSp: Span): GsResult Form =
         )?,
         _ -> (),
     };
-    if (tryEatSym(s, "->")) ()
-    else if (tryEatTok(s, TkDot)) ()
-    else {
-        let _ = eatSym(s, "->")?;
-        ()
-    };
+    eatQuantArrowOrDot(s)?;
     let body = parseExprCur(s, freshId)?;
     Ok(buildQuantifierForm(kwSp, "$gs$forall", ps, body))
 }
@@ -1287,12 +1222,7 @@ def parseExistsHead(s: GsCursor): GsResult (List VarDecl) =
             Nil -> fail("non-empty exists binders")(s),
             _ -> {
                 let _ = eatTok(s, TkRParen)?;
-                if (tryEatSym(s, "->")) ()
-                else if (tryEatTok(s, TkDot)) ()
-                else {
-                    let _ = eatSym(s, "->")?;
-                    ()
-                };
+                eatQuantArrowOrDot(s)?;
                 Ok(ps)
             },
         }
@@ -1303,12 +1233,7 @@ def parseExistsHead(s: GsCursor): GsResult (List VarDecl) =
                 let vscm =
                     if (tryEatSym(s, ":")) ScmMono(parseBTypeCur(s)?)
                     else ScmSlot;
-                if (tryEatSym(s, "->")) ()
-                else if (tryEatTok(s, TkDot)) ()
-                else {
-                    let _ = eatSym(s, "->")?;
-                    ()
-                };
+                eatQuantArrowOrDot(s)?;
                 Ok([MkVarDecl { vname: vname, vscm: vscm }])
             },
             _ -> fail("exists binder")(s),
@@ -1414,30 +1339,6 @@ def parseAtomExpr(s: GsCursor, freshId: Cell Int): GsResult Form = match peekTok
                     },
                 }
             },
-            TkInt(raw) -> {
-                let _ = bumpTok(s)?;
-                parseIntExprForm(s, raw, false, tSp)
-            },
-            TkInt32(raw) -> {
-                let _ = bumpTok(s)?;
-                let n = parseStrictInt32Tok(s, raw, false, tSp)?;
-                Ok(mkForm(tSp, ExLit(LitInt32(n))))
-            },
-            TkInt64(raw) -> {
-                let _ = bumpTok(s)?;
-                let n = parseStrictInt64Tok(s, raw, false, tSp)?;
-                Ok(mkForm(tSp, ExLit(LitInt64(n))))
-            },
-            TkFloat(raw) -> {
-                let _ = bumpTok(s)?;
-                let f = parseFloatTok(s, raw, tSp)?;
-                Ok(mkForm(tSp, ExLit(LitFloat(f))))
-            },
-            TkFloat32(raw) -> {
-                let _ = bumpTok(s)?;
-                let f = parseFloatTok(s, raw, tSp)?;
-                Ok(mkForm(tSp, ExLit(LitFloat32(floatToF32(f)))))
-            },
             TkChar(c) -> {
                 let _ = bumpTok(s)?;
                 Ok(mkForm(tSp, ExLit(LitChar(c))))
@@ -1488,7 +1389,10 @@ def parseAtomExpr(s: GsCursor, freshId: Cell Int): GsResult Form = match peekTok
                     Ok(mkForm(unionSpan(tSp, body.pos), ExAbs([MkVarDecl { vname: name, vscm: ScmSlot }], None, body)))
                 } else Ok(mkForm(tSp, ExVar(name)))
             },
-            _ -> fail("expression")(s),
+            other -> match parseNumTokLit(s, other, false, tSp) {
+                Some(res) -> { let _ = bumpTok(s)?; let lit = res?; Ok(mkForm(tSp, ExLit(lit))) },
+                None -> fail("expression")(s),
+            },
         }
     },
 }
@@ -1574,41 +1478,21 @@ def parseUnaryExpr(s: GsCursor, freshId: Cell Int): GsResult Form = match peekTo
             } else if (b0 == 45 && sym != "->") {
                 consumeUnaryPrefixChar(s, sym, e.span)?;
                 commit(s);
-                match peekTok(s) {
-                    Some(ne) -> match ne.kind {
-                        TkInt(raw) if (!ne.hadNewline && ne.span.start == e.span.start + 1) -> {
-                            let _ = bumpTok(s)?;
-                            let fullSp = unionSpan(opSp, toAstSpan(ne.span));
-                            parseIntExprForm(s, raw, true, fullSp)
-                        },
-                        TkInt32(raw) if (!ne.hadNewline && ne.span.start == e.span.start + 1) -> {
-                            let _ = bumpTok(s)?;
-                            let fullSp = unionSpan(opSp, toAstSpan(ne.span));
-                            let n = parseStrictInt32Tok(s, raw, true, fullSp)?;
-                            Ok(mkForm(fullSp, ExLit(LitInt32(n))))
-                        },
-                        TkInt64(raw) if (!ne.hadNewline && ne.span.start == e.span.start + 1) -> {
-                            let _ = bumpTok(s)?;
-                            let fullSp = unionSpan(opSp, toAstSpan(ne.span));
-                            let n = parseStrictInt64Tok(s, raw, true, fullSp)?;
-                            Ok(mkForm(fullSp, ExLit(LitInt64(n))))
-                        },
-                        TkFloat(raw) if (!ne.hadNewline && ne.span.start == e.span.start + 1) -> {
-                            let _ = bumpTok(s)?;
-                            let fullSp = unionSpan(opSp, toAstSpan(ne.span));
-                            let f = parseFloatTok(s, "-" + raw, fullSp)?;
-                            Ok(mkForm(fullSp, ExLit(LitFloat(f))))
-                        },
-                        TkFloat32(raw) if (!ne.hadNewline && ne.span.start == e.span.start + 1) -> {
-                            let _ = bumpTok(s)?;
-                            let fullSp = unionSpan(opSp, toAstSpan(ne.span));
-                            let f = parseFloatTok(s, "-" + raw, fullSp)?;
-                            Ok(mkForm(fullSp, ExLit(LitFloat32(floatToF32(f)))))
-                        },
-                        _ -> {
-                            let operand: Form = parseUnaryExpr(s, freshId)?;
-                            Ok(mkForm(unionSpan(opSp, operand.pos), ExUn(UnNeg, operand)))
-                        },
+                let negNumRes: Option (Span, GsResult Lit) = match peekTok(s) {
+                    Some(ne) if (!ne.hadNewline && ne.span.start == e.span.start + 1) -> {
+                        let fullSp = unionSpan(opSp, toAstSpan(ne.span));
+                        match parseNumTokLit(s, ne.kind, true, fullSp) {
+                            Some(res) -> Some((fullSp, res)),
+                            None -> None,
+                        }
+                    },
+                    _ -> None,
+                };
+                match negNumRes {
+                    Some((fullSp, res)) -> {
+                        let _ = bumpTok(s)?;
+                        let lit = res?;
+                        Ok(mkForm(fullSp, ExLit(lit)))
                     },
                     None -> {
                         let operand: Form = parseUnaryExpr(s, freshId)?;
@@ -1917,13 +1801,8 @@ def buildDerivedItems(
     tparams: List String,
     fullSp: Span,
     vis: Visibility
-): List ModuleItem = match derived {
-    Nil -> Nil,
-    Cons(cn, rest) -> Cons(
-        buildDerivedInstItem(dname, tparams, cn, fullSp, vis),
-        buildDerivedItems(rest, dname, tparams, fullSp, vis)
-    ),
-}
+): List ModuleItem =
+    listMap(derived, cn -> buildDerivedInstItem(dname, tparams, cn, fullSp, vis))
 
 def isRecordShorthandAfterLBrace(s: GsCursor): Bool =
     match (peekTok(s), peekNthTok(s, 1)) {
@@ -2026,11 +1905,8 @@ def parseConceptParamUnnamed(s: GsCursor): GsResult (Option ParsedFnParam, Type)
 def parseConceptParam(s: GsCursor): GsResult (Option ParsedFnParam, Type) =
     (backtrack(parseConceptParamNamed) <|> parseConceptParamUnnamed)(s)
 
-def findFirstFnParamPatSpan(ps: List ParsedFnParam): Option Span = match ps {
-    Nil -> None,
-    Cons(FnParamPat(sp, _, _), _) -> Some(sp),
-    Cons(_, r) -> findFirstFnParamPatSpan(r),
-}
+def findFirstFnParamPatSpan(ps: List ParsedFnParam): Option Span =
+    findMap(ps, p -> match p { FnParamPat(sp, _, _) -> Some(sp), _ -> None })
 
 def parseConceptMethodsLoop(s: GsCursor, freshId: Cell Int, accRev: List MethodDecl): GsResult (List MethodDecl) = {
     skipSemis(s)?;
@@ -2122,23 +1998,11 @@ def parseInstanceImplsLoop(s: GsCursor, freshId: Cell Int, accRev: List MethodIm
     } else failMsg(s, "expected 'def' or '}' inside instance block")
 }
 
-def isVerifiedDefAhead(s: GsCursor): Bool =
+def isWordFollowedBy(s: GsCursor, word: String, nextTk: TokKind): Bool =
     match peekTok(s) {
         Some(t0) -> match t0.kind {
-            TkIdent(w) if (w == "verified") -> match peekNthTok(s, 1) {
-                Some(t1) -> t1.kind == TkDef,
-                None -> false,
-            },
-            _ -> false,
-        },
-        None -> false,
-    }
-
-def isOpaqueDataAhead(s: GsCursor): Bool =
-    match peekTok(s) {
-        Some(t0) -> match t0.kind {
-            TkIdent(w) if (w == "opaque") -> match peekNthTok(s, 1) {
-                Some(t1) -> t1.kind == TkData,
+            TkIdent(w) if (w == word) -> match peekNthTok(s, 1) {
+                Some(t1) -> t1.kind == nextTk,
                 None -> false,
             },
             _ -> false,
@@ -2161,7 +2025,7 @@ def parseDefinitionCur(s: GsCursor, freshId: Cell Int, knownVis: Option Visibili
             let startSp = curAstSpan(s);
             let vis = parseVisibility(s);
             let isVer =
-                if (isVerifiedDefAhead(s)) {
+                if (isWordFollowedBy(s, "verified", TkDef)) {
                     let _ = bumpTok(s)?;
                     true
                 } else false;
@@ -2209,7 +2073,7 @@ def parseDefinitionCur(s: GsCursor, freshId: Cell Int, knownVis: Option Visibili
             if (atTok(s, TkDef)) {
                 let d = parseFormDefBody(s, freshId, vis, startSp)?;
                 Ok((d, Nil))
-            } else if (isVerifiedDefAhead(s)) {
+            } else if (isWordFollowedBy(s, "verified", TkDef)) {
                 let vSp = toAstSpan(bumpTok(s)?.span);
                 commit(s);
                 let d = parseFormDefBody(s, freshId, vis, unionSpan(startSp, vSp))?;
@@ -2299,7 +2163,7 @@ def parseDefinitionCur(s: GsCursor, freshId: Cell Int, knownVis: Option Visibili
                 Ok((MkDef { ident: tname, dpos: startSp, vis: vis, attrs: Nil, item: ItAlias(tparams, target) }, Nil))
             } else if (atTok(s, TkData)) {
                 parseDataDefBody(s, vis, startSp, Nil)
-            } else if (isOpaqueDataAhead(s)) {
+            } else if (isWordFollowedBy(s, "opaque", TkData)) {
                 let opSp = toAstSpan(bumpTok(s)?.span);
                 commit(s);
                 if (!isPublicVis(vis)) {
@@ -2481,7 +2345,7 @@ def isTopLevelModuleItemStart(s: GsCursor): Bool = match peekTok(s) {
         TkConcept -> true,
         TkInstance -> true,
         TkIdent(_) ->
-            if (isVerifiedDefAhead(s) || isOpaqueDataAhead(s)) true
+            if (isWordFollowedBy(s, "verified", TkDef) || isWordFollowedBy(s, "opaque", TkData)) true
             else match peek(parseForwardDecl)(s) { Ok(_) -> true, Err(_) -> false },
         TkLParen -> match peek(parseForwardDecl)(s) { Ok(_) -> true, Err(_) -> false },
         _ -> false,
@@ -2496,40 +2360,19 @@ def eatScriptStmtSep(s: GsCursor): GsResult Void =
         Ok(())
     }
 
-def parseTopLevelScriptStmt(s: GsCursor, freshId: Cell Int): GsResult BlockStmtItem =
-    if (atTok(s, TkLet)) {
-        let letSp = toAstSpan(bumpTok(s)?.span);
-        commit(s);
-        let (isVar, vd, pat) = parseLetBindingHead(s)?;
-        let _ = eatSym(s, "=")?;
-        let val = parseExprCur(s, freshId)?;
-        let res =
-            if (tryEatTok(s, TkIn)) {
-                let body = parseExprCur(s, freshId)?;
-                let fullSp = unionSpan(letSp, body.pos);
-                let eForm =
-                    if (isVar) mkForm(fullSp, ExLet(vd, val, body))
-                    else mkForm(fullSp, ExMatch(val, [MkMatchArm { pat: pat, guard: None, body: body }]));
-                BsExpr(eForm)
-            } else {
-                let fullSp = unionSpan(letSp, val.pos);
-                if (isVar) BsLetVar(fullSp, vd, val) else BsLetPat(fullSp, pat, val)
-            };
-        eatScriptStmtSep(s)?;
-        Ok(res)
-    } else {
-        let e = parseExprCur(s, freshId)?;
-        eatScriptStmtSep(s)?;
-        Ok(BsExpr(e))
-    }
-
-def findMainDefSpan(items: List ModuleItem): Option Span = match items {
-    Nil -> None,
-    Cons(ModDef(_, d), rest) ->
-        if (d.ident == "main") Some(d.dpos)
-        else findMainDefSpan(rest),
-    Cons(_, rest) -> findMainDefSpan(rest),
+def parseTopLevelScriptStmt(s: GsCursor, freshId: Cell Int): GsResult BlockStmtItem = {
+    let res =
+        if (atTok(s, TkLet)) parseLetBlockStmt(s, freshId, true)?
+        else BsExpr(parseExprCur(s, freshId)?);
+    eatScriptStmtSep(s)?;
+    Ok(res)
 }
+
+def findMainDefSpan(items: List ModuleItem): Option Span =
+    findMap(items, it -> match it {
+        ModDef(_, d) if (d.ident == "main") -> Some(d.dpos),
+        _ -> None,
+    })
 
 def formContainsDirectTry(f: Form): Bool = match f.node {
     ExTry(_) -> true,
@@ -2630,15 +2473,6 @@ def parseFileModuleBody(s: GsCursor, freshId: Cell Int, modPath: List String): G
         },
     }
 }
-
-pub def parseTypeExpr(p: Parser): Result Type String =
-    runCompatParser(p, parseTypeExprCur)
-
-pub def parseTypeScheme(p: Parser): Result Scheme String =
-    runCompatParser(p, parseTypeSchemeCur)
-
-pub def parsePattern(p: Parser): Result Pattern String =
-    runCompatParser(p, parsePatternCur)
 
 pub def parseExpr(p: Parser): Result Form String =
     runCompatParser(p, (s) -> parseExprCur(s, p.freshId))
@@ -2757,14 +2591,6 @@ def withTryPatShadow(ctx: TryCtx, p: Pattern): TryCtx =
 def recordTryErr(ctx: TryCtx, msg: String): Void =
     ctx.errors <- listAppend(@ctx.errors, [msg])
 
-def findDirectTrySpanList(es: List Form): Option Span = match es {
-    Nil -> None,
-    Cons(h, t) -> match findDirectTrySpan(h) {
-        Some(sp) -> Some(sp),
-        None -> findDirectTrySpanList(t),
-    },
-}
-
 def findDirectTrySpan(f: Form): Option Span = match f.node {
     ExTry(_) -> Some(f.pos),
     ExAbs(_, _, _) -> None,
@@ -2783,19 +2609,12 @@ def checkContractFormNoTry(ctx: TryCtx, e: Form): Void =
         None -> (),
     }
 
-def checkSpanFormListNoTry(ctx: TryCtx, xs: List (Span, Form)): Void = match xs {
-    Nil -> (),
-    Cons((_, e), r) -> { checkContractFormNoTry(ctx, e); checkSpanFormListNoTry(ctx, r) },
-}
-
-def checkEnsuresListNoTry(ctx: TryCtx, xs: List EnsuresClause): Void = match xs {
-    Nil -> (),
-    Cons(ec, r) -> { checkContractFormNoTry(ctx, ec.ecExpr); checkEnsuresListNoTry(ctx, r) },
-}
+def checkSpanFormListNoTry(ctx: TryCtx, xs: List (Span, Form)): Void =
+    forEach(xs, entry -> { let (_, e) = entry; checkContractFormNoTry(ctx, e) })
 
 def checkFnContractNoTry(ctx: TryCtx, fc: FnContract): Void = {
     checkSpanFormListNoTry(ctx, fc.fcRequires);
-    checkEnsuresListNoTry(ctx, fc.fcEnsures);
+    forEach(fc.fcEnsures, (ec: EnsuresClause) -> checkContractFormNoTry(ctx, ec.ecExpr));
     checkSpanFormListNoTry(ctx, fc.fcDecreases)
 }
 
@@ -2808,7 +2627,7 @@ def isUnshadowedAssertOrAssume(ctx: TryCtx, c: Form): Option String = match c.no
 }
 
 def rejectTryInAssertOrAssume(ctx: TryCtx, nm: String, args: List Form): Void =
-    match findDirectTrySpanList(args) {
+    match findMap(args, findDirectTrySpan) {
         Some(sp) -> recordTryErr(ctx, formatSpanDiagHint(
             "Contract error", sp,
             "'?' operator is not allowed inside `" + nm + "(...)`",
@@ -2822,29 +2641,11 @@ def armGuardHasDirectTry(a: MatchArm): Bool = match a.guard {
     None -> false,
 }
 
-def armsHaveGuardTry(arms: List MatchArm): Bool = match arms {
-    Nil -> false,
-    Cons(a, r) -> if (armGuardHasDirectTry(a)) true else armsHaveGuardTry(r),
-}
+def armsHaveGuardTry(arms: List MatchArm): Bool =
+    any(arms, armGuardHasDirectTry)
 
-def wildPatList(ps: List Pattern): List Pattern = match ps {
-    Nil -> Nil,
-    Cons(h, t) -> Cons(wildPat(h), wildPatList(t)),
-}
-
-def wildPatNamed(fs: List (String, Pattern, Span, Bool)): List (String, Pattern, Span, Bool) = match fs {
-    Nil -> Nil,
-    Cons((k, v, sp, sh), t) -> Cons((k, wildPat(v), sp, sh), wildPatNamed(t)),
-}
-
-def wildPat(p: Pattern): Pattern = match p {
-    PatVar(_, _) -> PatWild,
-    PatWild -> PatWild,
-    PatLit(l) -> PatLit(l),
-    PatTuple(ps) -> PatTuple(wildPatList(ps)),
-    PatCtor(cn, ps) -> PatCtor(cn, wildPatList(ps)),
-    PatStruct(cn, fs) -> PatStruct(cn, wildPatNamed(fs)),
-}
+def wildPat(p: Pattern): Pattern =
+    transform(p, sub -> match sub { PatVar(_, _) -> PatWild, _ -> sub })
 
 def isIrrefutablePat(p: Pattern): Bool = match p {
     PatVar(_, _) -> true,
@@ -2852,43 +2653,25 @@ def isIrrefutablePat(p: Pattern): Bool = match p {
     _ -> false,
 }
 
-def armsHaveIrrefutableUnguarded(arms: List MatchArm): Bool = match arms {
-    Nil -> false,
-    Cons(a, r) -> match a.guard {
-        None if (isIrrefutablePat(a.pat)) -> true,
-        _ -> armsHaveIrrefutableUnguarded(r),
-    },
-}
+def armsHaveIrrefutableUnguarded(arms: List MatchArm): Bool =
+    any(arms, (a: MatchArm) -> match a.guard { None -> isIrrefutablePat(a.pat), Some(_) -> false })
 
-def desugarSpanFormListInContract(ctx: TryCtx, xs: List (Span, Form)): List (Span, Form) = match xs {
-    Nil -> Nil,
-    Cons((sp, e), r) -> Cons((sp, desugarNonResultExpr(ctx, e)), desugarSpanFormListInContract(ctx, r)),
-}
-
-def desugarEnsuresListInContract(ctx: TryCtx, xs: List EnsuresClause): List EnsuresClause = match xs {
-    Nil -> Nil,
-    Cons(ec, r) -> {
-        let eCtx = match ec.ecBind {
-            Some(bn) -> withTryVarShadow(ctx, bn),
-            None -> ctx,
-        };
-        Cons(MkEnsuresClause { ecBind: ec.ecBind, ecBindSpan: ec.ecBindSpan, ecSpan: ec.ecSpan, ecExpr: desugarNonResultExpr(eCtx, ec.ecExpr) }, desugarEnsuresListInContract(ctx, r))
-    },
-}
+def desugarSpanFormListInContract(ctx: TryCtx, xs: List (Span, Form)): List (Span, Form) =
+    listMap(xs, entry -> { let (sp, e) = entry; (sp, desugarNonResultExpr(ctx, e)) })
 
 def desugarFnContract(ctx: TryCtx, fc: FnContract): FnContract = {
     checkFnContractNoTry(ctx, fc);
     MkFnContract {
         fcRequires: desugarSpanFormListInContract(ctx, fc.fcRequires),
-        fcEnsures: desugarEnsuresListInContract(ctx, fc.fcEnsures),
+        fcEnsures: listMap(fc.fcEnsures, (ec: EnsuresClause) -> {
+            let eCtx = match ec.ecBind {
+                Some(bn) -> withTryVarShadow(ctx, bn),
+                None -> ctx,
+            };
+            MkEnsuresClause { ecBind: ec.ecBind, ecBindSpan: ec.ecBindSpan, ecSpan: ec.ecSpan, ecExpr: desugarNonResultExpr(eCtx, ec.ecExpr) }
+        }),
         fcDecreases: desugarSpanFormListInContract(ctx, fc.fcDecreases),
     }
-}
-
-def headTypeConName(ty: Type): Option String = match ty {
-    TyCon(nm) -> Some(nm),
-    TyComp(b, _) -> headTypeConName(b),
-    _ -> None,
 }
 
 def schemeRetTypeOpt(scm: Scheme): Option Type = match schemeBody(scm) {
@@ -2896,43 +2679,38 @@ def schemeRetTypeOpt(scm: Scheme): Option Type = match schemeBody(scm) {
     _ -> None,
 }
 
-def armsTailCheck(arms: List MatchArm, pred: Form -> Bool): Bool = match arms {
-    Nil -> false,
-    Cons(a, r) -> if (pred(a.body)) true else armsTailCheck(r, pred),
-}
-
-def tailSuggestsOption(ctx: TryCtx, f: Form): Bool = match f.node {
-    ExVar(v) -> v == "None" || v == "std.option.None" || v == ctx.noneCtor,
-    ExApply(c, _) -> match c.node {
-        ExVar(v) -> v == "Some" || v == "std.option.Some" || v == ctx.someCtor || v == "$gs$script_ret_opt",
+def tailFormMatches(f: Form, pred: Form -> Bool): Bool =
+    if (pred(f)) true
+    else match f.node {
+        ExBlock(es) -> match listRev(es) {
+            Cons(last, _) -> tailFormMatches(last, pred),
+            Nil -> false,
+        },
+        ExLet(_, _, b) -> tailFormMatches(b, pred),
+        ExContract(_, b) -> tailFormMatches(b, pred),
+        ExIf(_, t, e) -> tailFormMatches(t, pred) || tailFormMatches(e, pred),
+        ExMatch(_, arms) -> any(arms, (a: MatchArm) -> tailFormMatches(a.body, pred)),
         _ -> false,
-    },
-    ExBlock(es) -> match listRev(es) {
-        Cons(last, _) -> tailSuggestsOption(ctx, last),
-        Nil -> false,
-    },
-    ExLet(_, _, b) -> tailSuggestsOption(ctx, b),
-    ExContract(_, b) -> tailSuggestsOption(ctx, b),
-    ExIf(_, t, e) -> tailSuggestsOption(ctx, t) || tailSuggestsOption(ctx, e),
-    ExMatch(_, arms) -> armsTailCheck(arms, (b: Form) -> tailSuggestsOption(ctx, b)),
-    _ -> false,
-}
+    }
 
-def tailSuggestsResult(ctx: TryCtx, f: Form): Bool = match f.node {
-    ExApply(c, _) -> match c.node {
-        ExVar(v) -> v == "Ok" || v == "Err" || v == "std.result.Ok" || v == "std.result.Err" || v == ctx.okCtor || v == ctx.errCtor || v == "$gs$script_ret_res",
+def tailSuggestsOption(ctx: TryCtx, f: Form): Bool =
+    tailFormMatches(f, leaf -> match leaf.node {
+        ExVar(v) -> v == "None" || v == "std.option.None" || v == ctx.noneCtor,
+        ExApply(c, _) -> match c.node {
+            ExVar(v) -> v == "Some" || v == "std.option.Some" || v == ctx.someCtor || v == "$gs$script_ret_opt",
+            _ -> false,
+        },
         _ -> false,
-    },
-    ExBlock(es) -> match listRev(es) {
-        Cons(last, _) -> tailSuggestsResult(ctx, last),
-        Nil -> false,
-    },
-    ExLet(_, _, b) -> tailSuggestsResult(ctx, b),
-    ExContract(_, b) -> tailSuggestsResult(ctx, b),
-    ExIf(_, t, e) -> tailSuggestsResult(ctx, t) || tailSuggestsResult(ctx, e),
-    ExMatch(_, arms) -> armsTailCheck(arms, (b: Form) -> tailSuggestsResult(ctx, b)),
-    _ -> false,
-}
+    })
+
+def tailSuggestsResult(ctx: TryCtx, f: Form): Bool =
+    tailFormMatches(f, leaf -> match leaf.node {
+        ExApply(c, _) -> match c.node {
+            ExVar(v) -> v == "Ok" || v == "Err" || v == "std.result.Ok" || v == "std.result.Err" || v == ctx.okCtor || v == ctx.errCtor || v == "$gs$script_ret_res",
+            _ -> false,
+        },
+        _ -> false,
+    })
 
 def selectScopeTryCtx(ctx: TryCtx, retOpt: Option Type, body: Form): TryCtx = match retOpt {
     Some(rt) -> match headTypeConName(rt) {
@@ -2971,10 +2749,9 @@ def isPureAtomicForTryOrder(f: Form): Bool = match f.node {
     _ -> false,
 }
 
-def wrapTryBinds(ctx: TryCtx, binds: List (Bool, String, Span, Form), cont0: Form): Form = {
-    let rev = listRev(binds);
+def wrapTryBinds(ctx: TryCtx, bindsRev: List (Bool, String, Span, Form), cont0: Form): Form = {
     let cont = cell cont0;
-    forEach(rev, entry -> {
+    forEach(bindsRev, entry -> {
         let (isTry, okName, sp, scrut) = entry;
         let prevCont = @cont;
         if (isTry) {
@@ -3001,46 +2778,43 @@ def extractValueTryOrdered(
     ctx: TryCtx,
     f: Form,
     hasLaterTry: Bool,
-    binds: Cell (List (Bool, String, Span, Form))
+    bindsRev: Cell (List (Bool, String, Span, Form))
 ): Form = {
-    let cf = extractValueTries(ctx, f, binds);
+    let cf = extractValueTries(ctx, f, bindsRev);
     if (hasLaterTry && !isPureAtomicForTryOrder(cf)) {
         let tmpName = freshTryHelper(ctx, "try_val");
-        binds <- listAppend(@binds, [(false, tmpName, cf.pos, cf)]);
+        bindsRev <- Cons((false, tmpName, cf.pos, cf), @bindsRev);
         MkForm { pos: cf.pos, ty: cf.ty, annot: cf.annot, node: ExVar(tmpName) }
     } else cf
 }
 
-def extractTriesInList(ctx: TryCtx, es: List Form, binds: Cell (List (Bool, String, Span, Form))): List Form = match es {
+def extractTriesInList(ctx: TryCtx, es: List Form, bindsRev: Cell (List (Bool, String, Span, Form))): List Form = match es {
     Nil -> Nil,
     Cons(h, t) -> {
-        let ch = extractValueTryOrdered(ctx, h, listContainsTry(t), binds);
-        Cons(ch, extractTriesInList(ctx, t, binds))
+        let ch = extractValueTryOrdered(ctx, h, listContainsTry(t), bindsRev);
+        Cons(ch, extractTriesInList(ctx, t, bindsRev))
     },
 }
 
-def extractTriesInNamed(ctx: TryCtx, fs: List (String, Form), binds: Cell (List (Bool, String, Span, Form))): List (String, Form) = match fs {
+def extractTriesInNamed(ctx: TryCtx, fs: List (String, Form), bindsRev: Cell (List (Bool, String, Span, Form))): List (String, Form) = match fs {
     Nil -> Nil,
     Cons((k, v), t) -> {
-        let cv = extractValueTryOrdered(ctx, v, namedFieldsContainTry(t), binds);
-        Cons((k, cv), extractTriesInNamed(ctx, t, binds))
+        let cv = extractValueTryOrdered(ctx, v, namedFieldsContainTry(t), bindsRev);
+        Cons((k, cv), extractTriesInNamed(ctx, t, bindsRev))
     },
 }
 
-def desugarNonResultList(ctx: TryCtx, es: List Form): List Form = match es {
-    Nil -> Nil,
-    Cons(h, t) -> Cons(desugarNonResultExpr(ctx, h), desugarNonResultList(ctx, t)),
+def desugarAbsTry(ctx: TryCtx, f: Form, ps: List VarDecl, rt: Option Type, body: Form): Form = {
+    let effRt = match rt {
+        Some(_) -> rt,
+        None -> match f.annot { Some(sc) -> schemeRetTypeOpt(sc), None -> None },
+    };
+    let bodyCtx = withTryParamsShadow(selectScopeTryCtx(ctx, effRt, body), ps);
+    MkForm { pos: f.pos, ty: f.ty, annot: f.annot, node: ExAbs(ps, rt, desugarResultScope(bodyCtx, body)) }
 }
 
 def desugarNonResultExpr(ctx: TryCtx, f: Form): Form = match f.node {
-    ExAbs(ps, rt, body) -> {
-        let effRt = match rt {
-            Some(_) -> rt,
-            None -> match f.annot { Some(sc) -> schemeRetTypeOpt(sc), None -> None },
-        };
-        let bodyCtx = withTryParamsShadow(selectScopeTryCtx(ctx, effRt, body), ps);
-        MkForm { pos: f.pos, ty: f.ty, annot: f.annot, node: ExAbs(ps, rt, desugarResultScope(bodyCtx, body)) }
-    },
+    ExAbs(ps, rt, body) -> desugarAbsTry(ctx, f, ps, rt, body),
     ExContract(fc, b) -> {
         let cleanFc = desugarFnContract(ctx, fc);
         MkForm { pos: f.pos, ty: f.ty, annot: f.annot, node: ExContract(cleanFc, desugarResultScope(ctx, b)) }
@@ -3062,17 +2836,15 @@ def desugarNonResultExpr(ctx: TryCtx, f: Form): Form = match f.node {
         node: ExLet(vd, desugarNonResultExpr(ctx, v), desugarNonResultExpr(withTryVarShadow(ctx, vd.vname), b)),
     },
     ExMatch(s, arms) -> {
-        let newArms = cell Nil;
-        forEach(arms, (a: MatchArm) -> {
+        let newArms = listMap(arms, (a: MatchArm) -> {
             let armCtx = withTryPatShadow(ctx, a.pat);
             let ng = match a.guard {
                 Some(g) -> Some(desugarNonResultExpr(armCtx, g)),
                 None -> None,
             };
-            let na = MkMatchArm { pat: a.pat, guard: ng, body: desugarNonResultExpr(armCtx, a.body) };
-            newArms <- listAppend(@newArms, [na])
+            MkMatchArm { pat: a.pat, guard: ng, body: desugarNonResultExpr(armCtx, a.body) }
         });
-        MkForm { pos: f.pos, ty: f.ty, annot: f.annot, node: ExMatch(desugarNonResultExpr(ctx, s), @newArms) }
+        MkForm { pos: f.pos, ty: f.ty, annot: f.annot, node: ExMatch(desugarNonResultExpr(ctx, s), newArms) }
     },
     ExApply(c, args) -> {
         match isUnshadowedAssertOrAssume(ctx, c) {
@@ -3090,104 +2862,90 @@ def wrapInOkForm(ctx: TryCtx, expr: Form): Form = {
     mkForm(expr.pos, ExApply(mkForm(expr.pos, ExVar(ctor)), [expr]))
 }
 
-def extractValueTries(ctx: TryCtx, f: Form, binds: Cell (List (Bool, String, Span, Form))): Form = match f.node {
+def liftTryForm(ctx: TryCtx, f: Form, wrapped: Form, bindsRev: Cell (List (Bool, String, Span, Form))): Form = {
+    let lifted = desugarResultScope(ctx, wrapped);
+    let (okName, _) = freshTryNames(ctx);
+    bindsRev <- Cons((true, okName, f.pos, lifted), @bindsRev);
+    MkForm { pos: f.pos, ty: f.ty, annot: f.annot, node: ExVar(okName) }
+}
+
+def extractValueTries(ctx: TryCtx, f: Form, bindsRev: Cell (List (Bool, String, Span, Form))): Form = match f.node {
     ExTry(inner) -> {
-        let cleanInner = extractValueTries(ctx, inner, binds);
+        let cleanInner = extractValueTries(ctx, inner, bindsRev);
         let (okName, _) = freshTryNames(ctx);
-        binds <- listAppend(@binds, [(true, okName, f.pos, cleanInner)]);
+        bindsRev <- Cons((true, okName, f.pos, cleanInner), @bindsRev);
         MkForm { pos: f.pos, ty: f.ty, annot: f.annot, node: ExVar(okName) }
     },
     ExLit(_) -> f,
     ExVar(_) -> f,
     ExField(b, nm) -> {
-        let cb = extractValueTries(ctx, b, binds);
+        let cb = extractValueTries(ctx, b, bindsRev);
         MkForm { pos: f.pos, ty: f.ty, annot: f.annot, node: ExField(cb, nm) }
     },
     ExUn(op, o) -> {
-        let co = extractValueTries(ctx, o, binds);
+        let co = extractValueTries(ctx, o, bindsRev);
         MkForm { pos: f.pos, ty: f.ty, annot: f.annot, node: ExUn(op, co) }
     },
     ExBin(OpAnd, l, r) ->
         if (!formContainsTry(r)) {
-            let cl = extractValueTries(ctx, l, binds);
+            let cl = extractValueTries(ctx, l, bindsRev);
             let cr = desugarNonResultExpr(ctx, r);
             MkForm { pos: f.pos, ty: f.ty, annot: f.annot, node: ExBin(OpAnd, cl, cr) }
         } else {
             let rw = mkForm(f.pos, ExIf(l, r, mkForm(f.pos, ExLit(LitBool(false)))));
-            extractValueTries(ctx, rw, binds)
+            extractValueTries(ctx, rw, bindsRev)
         },
     ExBin(OpOr, l, r) ->
         if (!formContainsTry(r)) {
-            let cl = extractValueTries(ctx, l, binds);
+            let cl = extractValueTries(ctx, l, bindsRev);
             let cr = desugarNonResultExpr(ctx, r);
             MkForm { pos: f.pos, ty: f.ty, annot: f.annot, node: ExBin(OpOr, cl, cr) }
         } else {
             let rw = mkForm(f.pos, ExIf(l, mkForm(f.pos, ExLit(LitBool(true))), r));
-            extractValueTries(ctx, rw, binds)
+            extractValueTries(ctx, rw, bindsRev)
         },
     ExBin(op, l, r) -> {
-        let cl = extractValueTryOrdered(ctx, l, formContainsTry(r), binds);
-        let cr = extractValueTries(ctx, r, binds);
+        let cl = extractValueTryOrdered(ctx, l, formContainsTry(r), bindsRev);
+        let cr = extractValueTries(ctx, r, bindsRev);
         MkForm { pos: f.pos, ty: f.ty, annot: f.annot, node: ExBin(op, cl, cr) }
     },
     ExApply(c, args) -> match isUnshadowedAssertOrAssume(ctx, c) {
         Some(nm) -> {
             rejectTryInAssertOrAssume(ctx, nm, args);
-            MkForm { pos: f.pos, ty: f.ty, annot: f.annot, node: ExApply(c, desugarNonResultList(ctx, args)) }
+            MkForm { pos: f.pos, ty: f.ty, annot: f.annot, node: ExApply(c, listMap(args, a -> desugarNonResultExpr(ctx, a))) }
         },
         None -> {
-            let cc = extractValueTryOrdered(ctx, c, listContainsTry(args), binds);
-            let cargs = extractTriesInList(ctx, args, binds);
+            let cc = extractValueTryOrdered(ctx, c, listContainsTry(args), bindsRev);
+            let cargs = extractTriesInList(ctx, args, bindsRev);
             MkForm { pos: f.pos, ty: f.ty, annot: f.annot, node: ExApply(cc, cargs) }
         },
     },
-    ExTuple(es) -> MkForm { pos: f.pos, ty: f.ty, annot: f.annot, node: ExTuple(extractTriesInList(ctx, es, binds)) },
-    ExList(es) -> MkForm { pos: f.pos, ty: f.ty, annot: f.annot, node: ExList(extractTriesInList(ctx, es, binds)) },
-    ExStructInit(c, fs) -> MkForm { pos: f.pos, ty: f.ty, annot: f.annot, node: ExStructInit(c, extractTriesInNamed(ctx, fs, binds)) },
-    ExAbs(ps, rt, body) -> {
-        let effRt = match rt {
-            Some(_) -> rt,
-            None -> match f.annot { Some(sc) -> schemeRetTypeOpt(sc), None -> None },
-        };
-        let bodyCtx = withTryParamsShadow(selectScopeTryCtx(ctx, effRt, body), ps);
-        MkForm { pos: f.pos, ty: f.ty, annot: f.annot, node: ExAbs(ps, rt, desugarResultScope(bodyCtx, body)) }
-    },
+    ExTuple(es) -> MkForm { pos: f.pos, ty: f.ty, annot: f.annot, node: ExTuple(extractTriesInList(ctx, es, bindsRev)) },
+    ExList(es) -> MkForm { pos: f.pos, ty: f.ty, annot: f.annot, node: ExList(extractTriesInList(ctx, es, bindsRev)) },
+    ExStructInit(c, fs) -> MkForm { pos: f.pos, ty: f.ty, annot: f.annot, node: ExStructInit(c, extractTriesInNamed(ctx, fs, bindsRev)) },
+    ExAbs(ps, rt, body) -> desugarAbsTry(ctx, f, ps, rt, body),
     ExIf(c, t, e) ->
         if (formContainsTry(c) || formContainsTry(t) || formContainsTry(e)) {
-            let lifted = desugarResultScope(ctx, mkForm(f.pos, ExIf(c, wrapInOkForm(ctx, t), wrapInOkForm(ctx, e))));
-            let (okName, _) = freshTryNames(ctx);
-            binds <- listAppend(@binds, [(true, okName, f.pos, lifted)]);
-            MkForm { pos: f.pos, ty: f.ty, annot: f.annot, node: ExVar(okName) }
+            liftTryForm(ctx, f, mkForm(f.pos, ExIf(c, wrapInOkForm(ctx, t), wrapInOkForm(ctx, e))), bindsRev)
         } else desugarNonResultExpr(ctx, f),
     ExMatch(s, arms) ->
         if (formContainsTry(s) || armsContainTry(arms)) {
-            let liftedArms = cell Nil;
-            forEach(arms, (a: MatchArm) -> {
-liftedArms <- listAppend(@liftedArms, [MkMatchArm { pat: a.pat, guard: a.guard, body: wrapInOkForm(ctx, a.body) }])
-            });
-            let lifted = desugarResultScope(ctx, mkForm(f.pos, ExMatch(s, @liftedArms)));
-            let (okName, _) = freshTryNames(ctx);
-            binds <- listAppend(@binds, [(true, okName, f.pos, lifted)]);
-            MkForm { pos: f.pos, ty: f.ty, annot: f.annot, node: ExVar(okName) }
+            let liftedArms = listMap(arms, (a: MatchArm) ->
+                MkMatchArm { pat: a.pat, guard: a.guard, body: wrapInOkForm(ctx, a.body) }
+            );
+            liftTryForm(ctx, f, mkForm(f.pos, ExMatch(s, liftedArms)), bindsRev)
         } else desugarNonResultExpr(ctx, f),
     ExLet(vd, v, b) ->
         if (formContainsTry(v) || formContainsTry(b)) {
-            let lifted = desugarResultScope(ctx, mkForm(f.pos, ExLet(vd, v, wrapInOkForm(ctx, b))));
-            let (okName, _) = freshTryNames(ctx);
-            binds <- listAppend(@binds, [(true, okName, f.pos, lifted)]);
-            MkForm { pos: f.pos, ty: f.ty, annot: f.annot, node: ExVar(okName) }
+            liftTryForm(ctx, f, mkForm(f.pos, ExLet(vd, v, wrapInOkForm(ctx, b))), bindsRev)
         } else desugarNonResultExpr(ctx, f),
     ExBlock(es) ->
         if (listContainsTry(es)) {
-            let rev = listRev(es);
-            match rev {
+            match listRev(es) {
                 Nil -> f,
                 Cons(last, restRev) -> {
-                    let wrapped = listAppend(listRev(restRev), [wrapInOkForm(ctx, last)]);
-                    let lifted = desugarResultScope(ctx, mkForm(f.pos, ExBlock(wrapped)));
-                    let (okName, _) = freshTryNames(ctx);
-                    binds <- listAppend(@binds, [(true, okName, f.pos, lifted)]);
-                    MkForm { pos: f.pos, ty: f.ty, annot: f.annot, node: ExVar(okName) }
+                    let wrapped = listRev(Cons(wrapInOkForm(ctx, last), restRev));
+                    liftTryForm(ctx, f, mkForm(f.pos, ExBlock(wrapped)), bindsRev)
                 },
             }
         } else desugarNonResultExpr(ctx, f),
@@ -3282,27 +3040,23 @@ def sequenceVoidBeforeResult(ctx: TryCtx, stmt: Form, cont: Form): Form = {
                 let binds = cell Nil;
                 let cs = extractValueTries(ctx, scrut, binds);
                 let mf = if (!armsHaveGuardTry(arms)) {
-                    let cleanArms = cell Nil;
-                    forEach(arms, (a: MatchArm) -> {
+                    let cleanArms = listMap(arms, (a: MatchArm) -> {
                         let armCtx = withTryPatShadow(ctx, a.pat);
                         let ng = match a.guard {
                             Some(g) -> Some(desugarNonResultExpr(armCtx, g)),
                             None -> None,
                         };
-                        let nb = sequenceVoidBeforeResult(armCtx, a.body, callJoin);
-                        cleanArms <- listAppend(@cleanArms, [MkMatchArm { pat: a.pat, guard: ng, body: nb }])
+                        MkMatchArm { pat: a.pat, guard: ng, body: sequenceVoidBeforeResult(armCtx, a.body, callJoin) }
                     });
-                    wrapTryBinds(ctx, @binds, mkForm(sPos, ExMatch(cs, @cleanArms)))
+                    wrapTryBinds(ctx, @binds, mkForm(sPos, ExMatch(cs, cleanArms)))
                 } else {
-                    let seqArms = cell Nil;
-                    forEach(arms, (a: MatchArm) -> {
+                    let seqArms = listMap(arms, (a: MatchArm) -> {
                         let armCtx = withTryPatShadow(ctx, a.pat);
-                        let nb = sequenceVoidBeforeResult(armCtx, a.body, callJoin);
-                        seqArms <- listAppend(@seqArms, [MkMatchArm { pat: a.pat, guard: a.guard, body: nb }])
+                        MkMatchArm { pat: a.pat, guard: a.guard, body: sequenceVoidBeforeResult(armCtx, a.body, callJoin) }
                     });
                     let scrutName = freshTryHelper(ctx, "try_scrut");
                     let scrutVar = mkForm(cs.pos, ExVar(scrutName));
-                    let lowered = desugarMatchArmsWithGuardTries(ctx, sPos, scrutVar, @seqArms, Nil, None, 0);
+                    let lowered = desugarMatchArmsWithGuardTries(ctx, sPos, scrutVar, seqArms, Nil, None, 0);
                     wrapTryBinds(ctx, @binds, mkForm(sPos, ExLet(MkVarDecl { vname: scrutName, vscm: ScmSlot }, cs, lowered)))
                 };
                 let joinLam = mkForm(sp, ExAbs(Nil, None, cont));
@@ -3330,8 +3084,8 @@ def desugarMatchArmsWithGuardTries(
     fallNameOpt: Option String,
     refutableDepth: Int
 ): Form = {
-    let prefixArms = cell Nil;
-    let nextHandled = cell handledPats;
+    let prefixArmsRev = cell Nil;
+    let addedHandledRev = cell Nil;
     let hitArm: Cell (Option (MatchArm, List MatchArm)) = cell None;
     let cur = cell arms;
     while (match @cur { Nil -> false, _ -> match @hitArm { None -> true, Some(_) -> false } }) {
@@ -3344,22 +3098,22 @@ def desugarMatchArmsWithGuardTries(
                     let ng = match a.guard {
                         Some(g) -> Some(desugarNonResultExpr(armCtx, g)),
                         None -> {
-                            nextHandled <- listAppend(@nextHandled, [wildPat(a.pat)]);
+                            addedHandledRev <- Cons(wildPat(a.pat), @addedHandledRev);
                             None
                         },
                     };
                     let na = MkMatchArm { pat: a.pat, guard: ng, body: desugarResultScope(armCtx, a.body) };
-                    prefixArms <- listAppend(@prefixArms, [na]);
+                    prefixArmsRev <- Cons(na, @prefixArmsRev);
                     cur <- r
                 }
             },
             Nil -> (),
         }
     };
+    let pArms = listRev(@prefixArmsRev);
+    let hPats = listAppend(handledPats, listRev(@addedHandledRev));
     match @hitArm {
         None -> {
-            let pArms = @prefixArms;
-            let hPats = @nextHandled;
             let needHandled = match hPats {
                 Nil -> false,
                 _ -> !armsHaveIrrefutableUnguarded(pArms),
@@ -3368,22 +3122,16 @@ def desugarMatchArmsWithGuardTries(
                 mkForm(sp, ExMatch(scrutVar, pArms))
             } else match fallNameOpt {
                 Some(fallNm) -> {
-                    let finalArms = cell pArms;
                     let callSelf = mkForm(sp, ExApply(mkForm(sp, ExVar(fallNm)), Nil));
-                    forEach(hPats, hp -> {
-finalArms <- listAppend(@finalArms, [MkMatchArm { pat: hp, guard: None, body: callSelf }])
-                    });
-                    mkForm(sp, ExMatch(scrutVar, @finalArms))
+                    let extraArms = listMap(hPats, hp -> MkMatchArm { pat: hp, guard: None, body: callSelf });
+                    mkForm(sp, ExMatch(scrutVar, listAppend(pArms, extraArms)))
                 },
                 None -> {
                     let unreachName = freshTryHelper(ctx, "try_unreach");
                     let callUnreach = mkForm(sp, ExApply(mkForm(sp, ExVar(unreachName)), Nil));
                     let unreachLam = mkForm(sp, ExAbs(Nil, None, callUnreach));
-                    let finalArms = cell pArms;
-                    forEach(hPats, hp -> {
-finalArms <- listAppend(@finalArms, [MkMatchArm { pat: hp, guard: None, body: callUnreach }])
-                    });
-                    mkForm(sp, ExLet(MkVarDecl { vname: unreachName, vscm: ScmSlot }, unreachLam, mkForm(sp, ExMatch(scrutVar, @finalArms))))
+                    let extraArms = listMap(hPats, hp -> MkMatchArm { pat: hp, guard: None, body: callUnreach });
+                    mkForm(sp, ExLet(MkVarDecl { vname: unreachName, vscm: ScmSlot }, unreachLam, mkForm(sp, ExMatch(scrutVar, listAppend(pArms, extraArms)))))
                 },
             }
         },
@@ -3398,29 +3146,29 @@ finalArms <- listAppend(@finalArms, [MkMatchArm { pat: hp, guard: None, body: ca
             // on subsequent arms (only falling back to a closure for deep refutable nesting).
             if (irref || refutableDepth < 3) {
                 let nextDepth = if (irref) refutableDepth else refutableDepth + 1;
-                let restMatch = desugarMatchArmsWithGuardTries(ctx, sp, scrutVar, suffixArms, @nextHandled, fallNameOpt, nextDepth);
+                let restMatch = desugarMatchArmsWithGuardTries(ctx, sp, scrutVar, suffixArms, hPats, fallNameOpt, nextDepth);
                 let gBinds = cell Nil;
                 let cleanGK = extractValueTries(armCtx, gK, gBinds);
                 let cleanBodyK = desugarResultScope(armCtx, armK.body);
                 let armIf = wrapTryBinds(armCtx, @gBinds, mkForm(unionSpan(gK.pos, armK.body.pos), ExIf(cleanGK, cleanBodyK, restMatch)));
                 let rewrittenArmK = MkMatchArm { pat: armK.pat, guard: None, body: armIf };
                 let outerArms = if (irref) {
-                    listAppend(@prefixArms, [rewrittenArmK])
+                    listAppend(pArms, [rewrittenArmK])
                 } else {
-                    listAppend(@prefixArms, [rewrittenArmK, MkMatchArm { pat: PatWild, guard: None, body: restMatch }])
+                    listAppend(pArms, [rewrittenArmK, MkMatchArm { pat: PatWild, guard: None, body: restMatch }])
                 };
                 mkForm(sp, ExMatch(scrutVar, outerArms))
             } else {
                 let fallName = freshTryHelper(ctx, "try_fall");
                 let callFall = mkForm(sp, ExApply(mkForm(sp, ExVar(fallName)), Nil));
-                let restMatch = desugarMatchArmsWithGuardTries(ctx, sp, scrutVar, suffixArms, @nextHandled, Some(fallName), refutableDepth + 1);
+                let restMatch = desugarMatchArmsWithGuardTries(ctx, sp, scrutVar, suffixArms, hPats, Some(fallName), refutableDepth + 1);
                 let fallLam = mkForm(sp, ExAbs(Nil, None, restMatch));
                 let gBinds = cell Nil;
                 let cleanGK = extractValueTries(armCtx, gK, gBinds);
                 let cleanBodyK = desugarResultScope(armCtx, armK.body);
                 let armIf = wrapTryBinds(armCtx, @gBinds, mkForm(unionSpan(gK.pos, armK.body.pos), ExIf(cleanGK, cleanBodyK, callFall)));
                 let rewrittenArmK = MkMatchArm { pat: armK.pat, guard: None, body: armIf };
-                let outerArms = listAppend(@prefixArms, [rewrittenArmK, MkMatchArm { pat: PatWild, guard: None, body: callFall }]);
+                let outerArms = listAppend(pArms, [rewrittenArmK, MkMatchArm { pat: PatWild, guard: None, body: callFall }]);
                 mkForm(sp, ExLet(MkVarDecl { vname: fallName, vscm: ScmSlot }, fallLam, mkForm(sp, ExMatch(scrutVar, outerArms))))
             }
         },
@@ -3430,14 +3178,7 @@ finalArms <- listAppend(@finalArms, [MkMatchArm { pat: hp, guard: None, body: ca
 def desugarResultScope(ctx: TryCtx, f: Form): Form =
     if (!formContainsTry(f)) f
     else match f.node {
-        ExAbs(ps, rt, body) -> {
-            let effRt = match rt {
-                Some(_) -> rt,
-                None -> match f.annot { Some(sc) -> schemeRetTypeOpt(sc), None -> None },
-            };
-            let bodyCtx = withTryParamsShadow(selectScopeTryCtx(ctx, effRt, body), ps);
-            MkForm { pos: f.pos, ty: f.ty, annot: f.annot, node: ExAbs(ps, rt, desugarResultScope(bodyCtx, body)) }
-        },
+        ExAbs(ps, rt, body) -> desugarAbsTry(ctx, f, ps, rt, body),
         ExLet(vd, val, body) -> {
             let binds = cell Nil;
             let cleanVal = extractValueTries(ctx, val, binds);
@@ -3473,17 +3214,15 @@ def desugarResultScope(ctx: TryCtx, f: Form): Form =
             let binds = cell Nil;
             let cs = extractValueTries(ctx, scrut, binds);
             if (!armsHaveGuardTry(arms)) {
-                let cleanArms = cell Nil;
-                forEach(arms, (a: MatchArm) -> {
+                let cleanArms = listMap(arms, (a: MatchArm) -> {
                     let armCtx = withTryPatShadow(ctx, a.pat);
                     let ng = match a.guard {
                         Some(g) -> Some(desugarNonResultExpr(armCtx, g)),
                         None -> None,
                     };
-                    let na = MkMatchArm { pat: a.pat, guard: ng, body: desugarResultScope(armCtx, a.body) };
-                    cleanArms <- listAppend(@cleanArms, [na])
+                    MkMatchArm { pat: a.pat, guard: ng, body: desugarResultScope(armCtx, a.body) }
                 });
-                let rebuilt = MkForm { pos: f.pos, ty: f.ty, annot: f.annot, node: ExMatch(cs, @cleanArms) };
+                let rebuilt = MkForm { pos: f.pos, ty: f.ty, annot: f.annot, node: ExMatch(cs, cleanArms) };
                 wrapTryBinds(ctx, @binds, rebuilt)
             } else {
                 let scrutName = freshTryHelper(ctx, "try_scrut");
@@ -3530,8 +3269,7 @@ pub def desugarTryInDef(
         match d.item {
             ItForm(f) -> MkDef { ident: d.ident, dpos: d.dpos, vis: d.vis, attrs: d.attrs, item: ItForm(desugarResultScope(ctx, f)) },
             ItConcept(tps, supers, fds, ms) -> {
-                let newMs = cell Nil;
-                forEach(ms, (m: MethodDecl) -> {
+                let newMs = listMap(ms, (m: MethodDecl) -> {
                     let newDef = match m.mdefault {
                         Some(body) -> {
                             let mCtx = selectScopeTryCtx(ctx, schemeRetTypeOpt(m.mty), body);
@@ -3539,18 +3277,15 @@ pub def desugarTryInDef(
                         },
                         None -> None,
                     };
-                    let nm = MkMethodDecl { mname: m.mname, mty: m.mty, mdefault: newDef };
-                    newMs <- listAppend(@newMs, [nm])
+                    MkMethodDecl { mname: m.mname, mty: m.mty, mdefault: newDef }
                 });
-                MkDef { ident: d.ident, dpos: d.dpos, vis: d.vis, attrs: d.attrs, item: ItConcept(tps, supers, fds, @newMs) }
+                MkDef { ident: d.ident, dpos: d.dpos, vis: d.vis, attrs: d.attrs, item: ItConcept(tps, supers, fds, newMs) }
             },
             ItInstance(cn, tas, cs, ms) -> {
-                let newMs = cell Nil;
-                forEach(ms, (m: MethodImpl) -> {
-                    let nm = MkMethodImpl { implName: m.implName, implBody: desugarResultScope(ctx, m.implBody) };
-                    newMs <- listAppend(@newMs, [nm])
-                });
-                MkDef { ident: d.ident, dpos: d.dpos, vis: d.vis, attrs: d.attrs, item: ItInstance(cn, tas, cs, @newMs) }
+                let newMs = listMap(ms, (m: MethodImpl) ->
+                    MkMethodImpl { implName: m.implName, implBody: desugarResultScope(ctx, m.implBody) }
+                );
+                MkDef { ident: d.ident, dpos: d.dpos, vis: d.vis, attrs: d.attrs, item: ItInstance(cn, tas, cs, newMs) }
             },
             _ -> d,
         }

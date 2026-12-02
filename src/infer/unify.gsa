@@ -3,24 +3,21 @@
 
 use std.option.{Option, Some, None, mapOption}
 use std.result.{Result, Ok, Err}
-use std.list.{listRev, listAppend, listLen, listMap}
-use std.control.{fmap, Foldable, forEach, foldl}
-use std.vec.{Vec, vecNew, vecPush, vecLen, vecGetOr}
-use std.map.{Map, mapNew, mapGet, mapInsert, mapContains, mapRemove}
-use std.str.{intToStr, strJoin, strStartsWith, strEndsWith}
+use std.list.{listAppend, listLen, listMap}
+use std.control.{Foldable, forEach, foldl, tryForEach, tryMap}
+use std.vec.{Vec, vecNew, vecPush}
+use std.map.{Map, mapNew, mapGet, mapInsert, mapContains}
+use std.str.{intToStr, strJoin, strStartsWith}
 use ast.{
-    Span, emptySpan,
+    Span,
     Type, TyVoid, TyVar, TyCon, TyArr, TyTuple, TyComp,
-    isModeVarName, isLabelTypeName, extractLabelTypeName, composeTypes, ftvOrdered, listContainsStr, addUniqueStr, typeToString, prettySymbolName, prettyType, typesEqual, typeListsEqual,
+    isModeVarName, extractLabelTypeName, composeTypes, ftvOrdered, listContainsStr, addUniqueStr, assocLookup, forEachZip, tryZipForEach, typeToString, prettySymbolName, prettyType,
     ConstraintSpec, MkConstraint, FunDep, MkFunDep,
     Scheme, ScmMono, ScmPoly, ScmPolyConstrained, ScmSlot,
-    schemeBody, schemeTypeParams, schemeConstraints,
-    VarDecl, MkVarDecl, Pattern, PatVar, PatWild, PatLit, PatTuple, PatCtor, PatStruct,
-    MatchArm, MkMatchArm,
+    schemeBody, schemeConstraints,
+    VarDecl, MkVarDecl,
     Form, MkForm,
-    Expr, ExLit, ExVar, ExTuple, ExStructInit, ExList, ExBlock, ExApply,
-    ExAbs, ExBin, ExUn, ExLet, ExIf, ExWhile, ExMatch, ExField, ExTry,
-    ExContract, ExLoopContract, EnsuresClause, MkEnsuresClause, FnContract, MkFnContract,
+    ExAbs, ExLet,
     Def,
     Plate, anyChild, mapChildren
 }
@@ -116,41 +113,39 @@ pub data InferCtx {
     },
 }
 
+def lastDotIndex(name: String): Int = {
+    let i = cell (strLen(name) - 1);
+    let lastDot = cell (-1);
+    while (@i >= 0 && @lastDot < 0) {
+        if (strByteAt(name, @i) == 46) { lastDot <- @i };
+        i <- @i - 1
+    };
+    @lastDot
+}
+
 pub def modulePrefixOf(name: String): String =
     if (strStartsWith(name, "$root.")) ""
     else {
-        let n = strLen(name);
-        let i = cell (n - 1);
-        let lastDot = cell (-1);
-        while (@i >= 0 && @lastDot < 0) {
-            if (strByteAt(name, @i) == 46) { lastDot <- @i };
-            i <- @i - 1
-        };
-        let d = @lastDot;
+        let d = lastDotIndex(name);
         if (d > 0) strSlice(name, 0, d) else ""
     }
+
+pub def stripDotPrefix(name: String): String = {
+    let n = strLen(name);
+    let d = lastDotIndex(name);
+    if (d >= 0 && d + 1 < n) strSlice(name, d + 1, n) else name
+}
 
 // Lexical type environment: chained list of `(name, Scheme)` frames + base `StrMap Scheme`
 pub data TypeEnv {
     MkTypeEnv { locals: List (String, Scheme), base: Map String Scheme },
 }
 
-pub def envLookup(env: TypeEnv, name: String): Option Scheme = {
-    let cur = cell env.locals;
-    let found: Cell (Option Scheme) = cell None;
-    while (match @cur { Nil -> false, _ -> match @found { None -> true, Some(_) -> false } }) {
-        match @cur {
-            Cons((k, v), r) ->
-                if (k == name) found <- Some(v)
-                else cur <- r,
-            Nil -> (),
-        }
-    };
-    match @found {
+pub def envLookup(env: TypeEnv, name: String): Option Scheme =
+    match assocLookup(env.locals, name) {
         Some(s) -> Some(s),
         None -> mapGet(env.base, name),
     }
-}
 
 pub def envExtend(env: TypeEnv, name: String, scm: Scheme): TypeEnv =
     MkTypeEnv { locals: Cons((name, scm), env.locals), base: env.base }
@@ -234,11 +229,8 @@ pub def replaceDots(s: String): String = {
     }
 }
 
-pub def joinMangledTypes(ts: List Type, sep: String): String = match ts {
-    Nil -> "",
-    Cons(h, Nil) -> mangleType(h),
-    Cons(h, t) -> mangleType(h) + sep + joinMangledTypes(t, sep),
-}
+pub def joinMangledTypes(ts: List Type, sep: String): String =
+    strJoin(listMap(ts, mangleType), sep)
 
 pub def freshVar(ctx: InferCtx): Type
     requires cellGet(ctx.unique) >= 0
@@ -331,71 +323,19 @@ def zonkTypeExcept(subst: Map String Type, bound: List String, ty: Type): Type =
 def zonkTypeListExcept(subst: Map String Type, bound: List String, ts: List Type): List Type =
     listMap(ts, t -> zonkTypeExcept(subst, bound, t))
 
-def zonkFormList(subst: Map String Type, es: List Form): List Form =
-    listMap(es, e -> zonkForm(subst, e))
-
-def zonkNamedForms(subst: Map String Type, fs: List (String, Form)): List (String, Form) =
-    listMap(fs, entry -> {
-        let (k, v) = entry;
-        (k, zonkForm(subst, v))
-    })
-
-def zonkSpannedForms(subst: Map String Type, ps: List (Span, Form)): List (Span, Form) =
-    listMap(ps, entry -> {
-        let (sp, e) = entry;
-        (sp, zonkForm(subst, e))
-    })
-
 pub def zonkForm(subst: Map String Type, f: Form): Form = {
-    let nty = zonkScheme(subst, f.ty);
-    let nnode = match f.node {
-        ExLit(_) -> f.node,
-        ExVar(_) -> f.node,
-        ExTuple(es) -> ExTuple(zonkFormList(subst, es)),
-        ExList(es) -> ExList(zonkFormList(subst, es)),
-        ExBlock(es) -> ExBlock(zonkFormList(subst, es)),
-        ExStructInit(c, fs) -> ExStructInit(c, zonkNamedForms(subst, fs)),
-        ExApply(c, args) -> ExApply(zonkForm(subst, c), zonkFormList(subst, args)),
-        ExBin(op, l, r) -> ExBin(op, zonkForm(subst, l), zonkForm(subst, r)),
-        ExUn(op, e) -> ExUn(op, zonkForm(subst, e)),
-        ExField(e, nm) -> ExField(zonkForm(subst, e), nm),
-        ExTry(e) -> ExTry(zonkForm(subst, e)),
-        ExIf(c, t, e) -> ExIf(zonkForm(subst, c), zonkForm(subst, t), zonkForm(subst, e)),
-        ExWhile(c, b) -> ExWhile(zonkForm(subst, c), zonkForm(subst, b)),
-        ExContract(fc, b) -> {
-            let zReqs = zonkSpannedForms(subst, fc.fcRequires);
-            let zDecs = zonkSpannedForms(subst, fc.fcDecreases);
-            let zEns = listMap(fc.fcEnsures, (ec: EnsuresClause) -> MkEnsuresClause {
-                ecBind: ec.ecBind, ecBindSpan: ec.ecBindSpan, ecSpan: ec.ecSpan, ecExpr: zonkForm(subst, ec.ecExpr),
-            });
-            ExContract(MkFnContract { fcRequires: zReqs, fcEnsures: zEns, fcDecreases: zDecs }, zonkForm(subst, b))
-        },
-        ExLoopContract(invs, decs, b) ->
-            ExLoopContract(zonkSpannedForms(subst, invs), zonkSpannedForms(subst, decs), zonkForm(subst, b)),
-        ExAbs(ps, rt, body) -> {
-            let nps = listMap(ps, (vd: VarDecl) -> MkVarDecl {
-                vname: vd.vname,
-                vscm: zonkScheme(subst, vd.vscm),
-            });
-            let nrt = mapOption(rt, t -> zonkType(subst, t));
-            ExAbs(nps, nrt, zonkForm(subst, body))
-        },
+    let mapped = mapChildren(f, c -> zonkForm(subst, c));
+    let nnode = match mapped.node {
+        ExAbs(ps, rt, body) -> ExAbs(
+            listMap(ps, (vd: VarDecl) -> MkVarDecl { vname: vd.vname, vscm: zonkScheme(subst, vd.vscm) }),
+            mapOption(rt, t -> zonkType(subst, t)),
+            body
+        ),
         ExLet(vd, val, body) ->
-            ExLet(
-                MkVarDecl { vname: vd.vname, vscm: zonkScheme(subst, vd.vscm) },
-                zonkForm(subst, val),
-                zonkForm(subst, body)
-            ),
-        ExMatch(scrut, arms) -> {
-            let nArms = listMap(arms, (a: MatchArm) -> MkMatchArm {
-                pat: a.pat,
-                guard: mapOption(a.guard, g -> zonkForm(subst, g)),
-                body: zonkForm(subst, a.body),
-            });
-            ExMatch(zonkForm(subst, scrut), nArms)
-        },
+            ExLet(MkVarDecl { vname: vd.vname, vscm: zonkScheme(subst, vd.vscm) }, val, body),
+        other -> other,
     };
-    MkForm { pos: f.pos, ty: nty, annot: f.annot, node: nnode }
+    MkForm { pos: f.pos, ty: zonkScheme(subst, f.ty), annot: f.annot, node: nnode }
 }
 
 def occursIn(v: String, ty: Type): Bool = match ty {
@@ -473,6 +413,56 @@ pub def unifyTypes(subst: Map String Type, a0: Type, b0: Type, sp: Span): Result
         _ -> Err(typeMismatchErr(sp, prettyType(a), prettyType(b))),
     }
 }
+
+pub def renameTypeVarsForOverlap(ty: Type, prefix: String): Type = match ty {
+    TyVar(v) -> TyVar(prefix + v),
+    _ -> mapChildren(ty, t -> renameTypeVarsForOverlap(t, prefix)),
+}
+
+pub def renameTypeListForOverlap(ts: List Type, prefix: String): List Type =
+    listMap(ts, t -> renameTypeVarsForOverlap(t, prefix))
+
+def overlapResolve(sub: Map String Type, ty: Type): Type = match ty {
+    TyVar(v) -> match mapGet(sub, v) {
+        Some(t) -> overlapResolve(sub, t),
+        None -> ty,
+    },
+    _ -> ty,
+}
+
+def overlapOccurs(sub: Map String Type, v: String, ty: Type): Bool = match overlapResolve(sub, ty) {
+    TyVar(u) -> u == v,
+    z -> anyChild(z, t -> overlapOccurs(sub, v, t)),
+}
+
+pub def overlapUnifyLists(sub: Map String Type, xs: List Type, ys: List Type): Bool = match (xs, ys) {
+    (Nil, Nil) -> true,
+    (Cons(x, xr), Cons(y, yr)) -> if (overlapUnify(sub, x, y)) overlapUnifyLists(sub, xr, yr) else false,
+    _ -> false,
+}
+
+pub def overlapUnify(sub: Map String Type, a0: Type, b0: Type): Bool = {
+    let a = overlapResolve(sub, a0);
+    let b = overlapResolve(sub, b0);
+    match (a, b) {
+        (TyVoid, TyVoid) -> true,
+        (TyCon(x), TyCon(y)) -> x == y,
+        (TyVar(x), TyVar(y)) -> if (x == y) true else { mapInsert(sub, x, b); true },
+        (TyVar(x), _) -> if (overlapOccurs(sub, x, b)) false else { mapInsert(sub, x, b); true },
+        (_, TyVar(y)) -> if (overlapOccurs(sub, y, a)) false else { mapInsert(sub, y, a); true },
+        (TyComp(b1, a1), TyComp(b2, a2)) -> overlapUnify(sub, b1, b2) && overlapUnify(sub, a1, a2),
+        (TyTuple(es1), TyTuple(es2)) -> overlapUnifyLists(sub, es1, es2),
+        (TyArr(m1, ps1, r1), TyArr(m2, ps2, r2)) ->
+            overlapUnify(sub, m1, m2) && overlapUnifyLists(sub, ps1, ps2) && overlapUnify(sub, r1, r2),
+        _ -> false,
+    }
+}
+
+pub def overlapZonk(sub: Map String Type, ty: Type): Type =
+    mapChildren(overlapResolve(sub, ty), t -> overlapZonk(sub, t))
+
+pub def overlapZonkList(sub: Map String Type, ts: List Type): List Type =
+    listMap(ts, t -> overlapZonk(sub, t))
 
 // ============================================================================
 // Type Alias Expansion & Built-in Concepts / Prelude
@@ -614,19 +604,11 @@ pub def expandScheme(ctx: InferCtx, scm: Scheme, sp: Span): Result Scheme String
     ScmMono(t) -> Ok(ScmMono(expandType(ctx, t, sp)?)),
     ScmPoly(vs, t) -> Ok(ScmPoly(vs, expandType(ctx, t, sp)?)),
     ScmPolyConstrained(vs, cs, t) -> {
-        let ecsRev = cell Nil;
-        let cur = cell cs;
-        while (match @cur { Nil -> false, _ -> true }) {
-            match @cur {
-                Cons(c, r) -> {
-                    let eargs = expandTypeListInner(ctx, c.typeArgs, Nil, sp)?;
-                    ecsRev <- Cons(MkConstraint { conceptName: c.conceptName, typeArgs: eargs }, @ecsRev);
-                    cur <- r
-                },
-                Nil -> (),
-            }
-        };
-        Ok(ScmPolyConstrained(vs, listRev(@ecsRev), expandType(ctx, t, sp)?))
+        let ecs = tryMap(cs, (c: ConstraintSpec) -> {
+            let eargs = expandTypeListInner(ctx, c.typeArgs, Nil, sp)?;
+            Ok(MkConstraint { conceptName: c.conceptName, typeArgs: eargs })
+        })?;
+        Ok(ScmPolyConstrained(vs, ecs, expandType(ctx, t, sp)?))
     },
     ScmSlot -> Ok(ScmSlot),
 }
@@ -661,18 +643,7 @@ pub def expandPolyScheme(ctx: InferCtx, scm: Scheme, sp: Span): Result Scheme St
 
 pub def buildPairMap(ks: List String, vs: List Type): Map String Type = {
     let m: Map String Type = mapNew();
-    let ck = cell ks;
-    let cv = cell vs;
-    while (match (@ck, @cv) { (Cons(_, _), Cons(_, _)) -> true, _ -> false }) {
-        match (@ck, @cv) {
-            (Cons(k, kr), Cons(v, vr)) -> {
-                mapInsert(m, k, v);
-                ck <- kr;
-                cv <- vr
-            },
-            _ -> (),
-        }
-    };
+    forEachZip(ks, vs, (k, v) -> mapInsert(m, k, v));
     m
 }
 
@@ -747,20 +718,8 @@ pub def buildArrowKind(paramKinds: List Kind, retKind: Kind): Kind = match param
     Cons(k, r) -> KArr(k, buildArrowKind(r, retKind)),
 }
 
-def stripSimdMarkerMod(s: String): String = {
-    let n = strLen(s);
-    let lastDot = cell (-1);
-    let i = cell 0;
-    while (@i < n) {
-        if (strByteAt(s, @i) == 46) { lastDot <- @i };
-        i <- @i + 1
-    };
-    let d = @lastDot;
-    if (d >= 0) strSlice(s, d + 1, n) else s
-}
-
 def simdMarkerLanes(ln: String): Int = {
-    let b = stripSimdMarkerMod(ln);
+    let b = stripDotPrefix(ln);
     if (b == "L2") 2
     else if (b == "L4") 4
     else if (b == "L8") 8
@@ -770,7 +729,7 @@ def simdMarkerLanes(ln: String): Int = {
 }
 
 def simdMarkerElemBytes(en: String): Int = {
-    let b = stripSimdMarkerMod(en);
+    let b = stripDotPrefix(en);
     if (b == "I8" || b == "U8") 1
     else if (b == "I16" || b == "U16") 2
     else if (b == "Int32" || b == "I32" || b == "U32" || b == "Float32" || b == "F32") 4
@@ -794,31 +753,24 @@ def validateSimdAppIfConcrete(ty: Type, sp: Span): Result Void String = match ty
     _ -> Ok(()),
 }
 
+def deprecatedMapOpSuffix(suffix: String, keyTy: String): Option String =
+    if (suffix == "New") Some("use generic 'mapNew()' with 'Map " + keyTy + " v' instead")
+    else if (suffix == "Len" || suffix == "Get" || suffix == "Contains" || suffix == "Insert"
+        || suffix == "Remove" || suffix == "Clear" || suffix == "Entries" || suffix == "Keys")
+        Some("use generic 'map" + suffix + "' instead")
+    else None
+
 pub def deprecatedSymbolHint(rawName: String): Option (String, String) = {
     let name = stripStdMapPrefix(rawName);
     if (name == "gcHandleNew") Some(("'gcHandleNew' is deprecated", "use typed 'gcPin' returning 'GCHandle a' instead"))
     else if (name == "gcHandleGet") Some(("'gcHandleGet' is deprecated", "use 'gcDeref' (or 'sys.ffi.gcTryDeref') on 'GCHandle a' instead"))
     else if (name == "gcHandleFree") Some(("'gcHandleFree' is deprecated", "use 'gcUnpin' on 'GCHandle a' instead"))
     else if (name == "cFnPtr") Some(("'cFnPtr' is deprecated", "use typed 'cFnPtrTyped' returning 'CFnPtr ...' instead (and 'cFnPtrRaw' if a raw 'Ptr' is needed)"))
-    else if (name == "strMapNew") Some(("'strMapNew' is deprecated", "use generic 'mapNew()' with 'Map String v' instead"))
-    else if (name == "strMapLen") Some(("'strMapLen' is deprecated", "use generic 'mapLen' instead"))
-    else if (name == "strMapGet") Some(("'strMapGet' is deprecated", "use generic 'mapGet' instead"))
-    else if (name == "strMapContains") Some(("'strMapContains' is deprecated", "use generic 'mapContains' instead"))
-    else if (name == "strMapInsert") Some(("'strMapInsert' is deprecated", "use generic 'mapInsert' instead"))
-    else if (name == "strMapRemove") Some(("'strMapRemove' is deprecated", "use generic 'mapRemove' instead"))
-    else if (name == "strMapClear") Some(("'strMapClear' is deprecated", "use generic 'mapClear' instead"))
-    else if (name == "strMapEntries") Some(("'strMapEntries' is deprecated", "use generic 'mapEntries' instead"))
-    else if (name == "strMapKeys") Some(("'strMapKeys' is deprecated", "use generic 'mapKeys' instead"))
-    else if (name == "intMapNew") Some(("'intMapNew' is deprecated", "use generic 'mapNew()' with 'Map Int v' instead"))
-    else if (name == "intMapLen") Some(("'intMapLen' is deprecated", "use generic 'mapLen' instead"))
-    else if (name == "intMapGet") Some(("'intMapGet' is deprecated", "use generic 'mapGet' instead"))
-    else if (name == "intMapContains") Some(("'intMapContains' is deprecated", "use generic 'mapContains' instead"))
-    else if (name == "intMapInsert") Some(("'intMapInsert' is deprecated", "use generic 'mapInsert' instead"))
-    else if (name == "intMapRemove") Some(("'intMapRemove' is deprecated", "use generic 'mapRemove' instead"))
-    else if (name == "intMapClear") Some(("'intMapClear' is deprecated", "use generic 'mapClear' instead"))
-    else if (name == "intMapEntries") Some(("'intMapEntries' is deprecated", "use generic 'mapEntries' instead"))
-    else if (name == "intMapKeys") Some(("'intMapKeys' is deprecated", "use generic 'mapKeys' instead"))
-    else None
+    else if (strStartsWith(name, "strMap")) {
+        mapOption(deprecatedMapOpSuffix(strSlice(name, 6, strLen(name)), "String"), h -> ("'" + name + "' is deprecated", h))
+    } else if (strStartsWith(name, "intMap")) {
+        mapOption(deprecatedMapOpSuffix(strSlice(name, 6, strLen(name)), "Int"), h -> ("'" + name + "' is deprecated", h))
+    } else None
 }
 
 def checkTypeListKindStar(ctx: InferCtx, ts: List Type, tvKinds: Map String Kind, sp: Span): Result Void String = match ts {
@@ -879,39 +831,17 @@ pub def checkTypeKindStar(ctx: InferCtx, ty: Type, tvKinds: Map String Kind, sp:
     unifyKinds(ctx.kindSubst, k, KStar, sp)
 }
 
-pub def checkConstraintsKinds(ctx: InferCtx, cs: List ConstraintSpec, tvKinds: Map String Kind, sp: Span): Result Void String = {
-    let cur = cell cs;
-    while (match @cur { Nil -> false, _ -> true }) {
-        match @cur {
-            Cons(c, r) -> {
-                match mapGet(ctx.conceptReg, c.conceptName) {
-                    None -> returnPatErr(sp, "Unknown concept '" + prettySymbolName(c.conceptName) + "' in constraint")?,
-                    Some(cinfo) -> {
-                        if (listLen(c.typeArgs) != listLen(cinfo.paramKinds)) {
-                            returnPatErr(sp, "Concept '" + prettySymbolName(c.conceptName) + "' arity mismatch in constraint")?
-                        };
-                        let ca = cell c.typeArgs;
-                        let ck = cell cinfo.paramKinds;
-                        while (match @ca { Nil -> false, _ -> true }) {
-                            match (@ca, @ck) {
-                                (Cons(ta, ra), Cons(pk, rk)) -> {
-                                    let ak = inferTypeKind(ctx, ta, tvKinds, sp)?;
-                                    unifyKinds(ctx.kindSubst, ak, pk, sp)?;
-                                    ca <- ra;
-                                    ck <- rk
-                                },
-                                _ -> ca <- Nil,
-                            }
-                        }
-                    },
-                };
-                cur <- r
-            },
-            Nil -> (),
-        }
-    };
-    Ok(())
-}
+pub def checkConstraintsKinds(ctx: InferCtx, cs: List ConstraintSpec, tvKinds: Map String Kind, sp: Span): Result Void String =
+    tryForEach(cs, (c: ConstraintSpec) -> match mapGet(ctx.conceptReg, c.conceptName) {
+        None -> returnPatErr(sp, "Unknown concept '" + prettySymbolName(c.conceptName) + "' in constraint"),
+        Some(cinfo) ->
+            if (listLen(c.typeArgs) != listLen(cinfo.paramKinds)) {
+                returnPatErr(sp, "Concept '" + prettySymbolName(c.conceptName) + "' arity mismatch in constraint")
+            } else tryZipForEach(c.typeArgs, cinfo.paramKinds, (ta, pk) -> {
+                let ak = inferTypeKind(ctx, ta, tvKinds, sp)?;
+                unifyKinds(ctx.kindSubst, ak, pk, sp)
+            }),
+    })
 
 pub def checkSchemeKinds(ctx: InferCtx, scm: Scheme, sp: Span): Result Void String = {
     let tvKinds: Map String Kind = mapNew();
@@ -1421,28 +1351,35 @@ pub def unrollTyComp(ty: Type, acc: List Type): (Type, List Type) = match ty {
 
 pub def returnPatErr(sp: Span, msg: String): Result Void String = Err(typeErr(sp, msg))
 
+pub def peelTransparentNewtypeStep(
+    adtReg: Map String AdtInfo,
+    ty: Type
+): Option (AdtInfo, VariantInfo, List Type, Type, Type) = {
+    let (headTy, targs) = unrollTyComp(ty, Nil);
+    match headTy {
+        TyCon(name) -> match mapGet(adtReg, name) {
+            Some(ai) if (!ai.isCStruct) -> match ai.variants {
+                Cons(vi, Nil) -> match vi.fieldTypes {
+                    Cons(ft, Nil) -> {
+                        let sub = buildPairMap(ai.typeParams, targs);
+                        Some((ai, vi, targs, ft, applyExplicitSubst(ft, sub)))
+                    },
+                    _ -> None,
+                },
+                _ -> None,
+            },
+            _ -> None,
+        },
+        _ -> None,
+    }
+}
+
 def unwrapTransparentNewtypeRec(adtReg: Map String AdtInfo, ty: Type, visiting: List String): Type = {
     let tyKey = typeToString(ty);
     if (listContainsStr(visiting, tyKey)) ty
-    else {
-        let (headTy, targs) = unrollTyComp(ty, Nil);
-        match headTy {
-            TyCon(name) -> match mapGet(adtReg, name) {
-                Some(ai) if (!ai.isCStruct) -> match ai.variants {
-                    Cons(vi, Nil) -> match vi.fieldTypes {
-                        Cons(ft, Nil) -> {
-                            let sub = buildPairMap(ai.typeParams, targs);
-                            let instFt = applyExplicitSubst(ft, sub);
-                            unwrapTransparentNewtypeRec(adtReg, instFt, Cons(tyKey, visiting))
-                        },
-                        _ -> ty,
-                    },
-                    _ -> ty,
-                },
-                _ -> ty,
-            },
-            _ -> ty,
-        }
+    else match peelTransparentNewtypeStep(adtReg, ty) {
+        Some((_, _, _, _, instFt)) -> unwrapTransparentNewtypeRec(adtReg, instFt, Cons(tyKey, visiting)),
+        None -> ty,
     }
 }
 

@@ -4,48 +4,45 @@
 use std.option.{Option, Some, None, mapOption, unwrapOr}
 use std.result.{Result, Ok, Err}
 use std.list.{listRev, listAppend, listLen, listMap}
-use std.control.{fmap, Foldable, Lookup, lookup, forEach, foldl, any, all}
-use std.vec.{Vec, vecNew, vecPush, vecLen, vecGetOr}
+use std.control.{fmap, Foldable, Lookup, lookup, forEach, foldl, any, all, findMap, tryForEach, tryMap}
 use std.map.{Map, mapNew, mapGet, mapInsert, mapContains}
-use std.str.{intToStr, strJoin, strStartsWith, strEndsWith}
+use std.str.{intToStr, strJoin, strEndsWith}
 use ast.{
     Span, emptySpan,
-    Visibility, VisPublic,
+    VisPublic,
     Type, TyVoid, TyVar, TyCon, TyArr, TyTuple, TyComp,
-    isModeVarName, isLabelTypeName, isSkolemTypeName, composeTypes, ftvOrdered, listContainsStr, addUniqueStr, typeToString, prettySymbolName, prettyType, typesEqual, typeListsEqual,
-    ConstraintSpec, MkConstraint, FunDep, MkFunDep,
+    isModeVarName, isLabelTypeName, isSkolemTypeName, composeTypes, headTypeConName, ftvOrdered, listContainsStr, addUniqueStr, findStrIndex, tryZipForEach, typeToString, prettySymbolName, prettyType, typesEqual, typeListsEqual,
+    ConstraintSpec, MkConstraint, FunDep,
     Scheme, ScmMono, ScmPoly, ScmPolyConstrained, ScmSlot,
     schemeBody, schemeTypeParams, schemeConstraints,
     VarDecl, MkVarDecl,
-    Pattern, PatVar, PatWild, PatTuple, PatCtor, PatStruct,
-    MatchArm, MkMatchArm,
-    EnsuresClause, MkEnsuresClause, FnContract, MkFnContract,
-    Form, MkForm, mkTypedForm,
-    Expr, ExLit, ExVar, ExTuple, ExStructInit, ExList, ExBlock, ExApply,
-    ExAbs, ExBin, ExUn, ExLet, ExIf, ExWhile, ExMatch, ExField, ExTry,
-    ExContract, ExLoopContract,
-    LitInt, LitStr, LitBool, LitUnit,
+    Pattern, PatVar, PatWild, PatCtor,
+    MkMatchArm,
+    Form, MkForm,
+    Expr, ExLit, ExVar, ExApply,
+    ExAbs, ExLet, ExMatch,
+    LitStr,
     MethodDecl, MethodImpl, MkMethodImpl,
-    Item, ItForm, ItConcept, ItInstance,
+    ItForm, ItConcept, ItInstance,
     Def, MkDef,
     Plate, anyChild, mapChildren
 }
-use diag.{formatSpanDiag, formatSpanDiagHint}
 use infer.unify.{
     warnDeprecatedOnce,
-    VariantInfo, MkVariantInfo,
-    AdtInfo, MkAdtInfo,
-    Kind, KStar, KArr, KVar,
+    VariantInfo,
+    AdtInfo,
+    Kind, KArr,
     ConceptInfo, MkConceptInfo,
     InstanceInfo, MkInstanceInfo,
     WantedConstraint, MkWanted,
-    InferCtx, MkInferCtx, modulePrefixOf,
-    TypeEnv, MkTypeEnv,
+    InferCtx, modulePrefixOf, stripDotPrefix,
+    TypeEnv,
     mangleType, replaceDots, joinMangledTypes,
     freshVar, freshModeVar, typeErr, typeErrHint, returnPatErr,
     applyExplicitSubst, applyExplicitSubstList,
     zonkType, zonkTypeList, zonkScheme,
     unifyTypeLists, unifyTypes,
+    renameTypeListForOverlap, overlapUnifyLists, overlapZonkList,
     expandTypeListInner, expandScheme, buildPairMap,
     freshKindVar, zonkKind, unifyKinds, defaultKindToStar,
     inferTypeKind, checkTypeKindStar, checkConstraintsKinds,
@@ -238,20 +235,12 @@ def hasAnyTyVarInList(ts: List Type): Bool = any(ts, hasAnyTyVar)
 def hasNonVarInList(ts: List Type): Bool =
     any(ts, h -> match h { TyVar(_) -> false, _ -> true })
 
-def findStrIndex(xs: List String, target: String, idx: Int): Option Int = match xs {
-    Nil -> None,
-    Cons(h, t) -> if (h == target) Some(idx) else findStrIndex(t, target, idx + 1),
-}
-
-pub def joinTypeListStr(ts: List Type): String = match ts {
-    Nil -> "",
-    Cons(h, Nil) -> prettyType(h),
-    Cons(h, t) -> prettyType(h) + ", " + joinTypeListStr(t),
-}
+pub def joinTypeListStr(ts: List Type): String =
+    strJoin(listMap(ts, prettyType), ", ")
 
 def selectTypesByNames(tparams: List String, names: List String, args: List Type): List Type = {
     let outRev = cell Nil;
-    forEach(names, nm -> match findStrIndex(tparams, nm, 0) {
+    forEach(names, nm -> match findStrIndex(tparams, nm) {
         Some(idx) -> match lookup(args, idx) {
             Some(t) -> outRev <- Cons(t, @outRev),
             None -> (),
@@ -278,94 +267,65 @@ pub def applyFunDeps(
             while (@changed && @rounds < 16) {
                 changed <- false;
                 rounds <- @rounds + 1;
-                let cfd = cell fds;
-                while (match @cfd { Nil -> false, _ -> true }) {
-                    match @cfd {
-                        Cons(fd, rfd) -> {
-                            let zArgs = zonkTypeList(ctx.subst, @curArgs);
-                            let wLhs = selectTypesByNames(cinfo.typeParams, fd.fdLhs, zArgs);
-                            let wRhs = selectTypesByNames(cinfo.typeParams, fd.fdRhs, zArgs);
+                tryForEach(fds, (fd: FunDep) -> {
+                    let zArgs = zonkTypeList(ctx.subst, @curArgs);
+                    let wLhs = selectTypesByNames(cinfo.typeParams, fd.fdLhs, zArgs);
+                    let wRhs = selectTypesByNames(cinfo.typeParams, fd.fdRhs, zArgs);
 
-                            // Step A: improve from given constraints (including superclasses)
-                            let cg = cell givenClosure;
-                            while (match @cg { Nil -> false, _ -> true }) {
-                                match @cg {
-                                    Cons(g, rg) -> {
-                                        if (g.conceptName == cname) {
-                                            let gLhs = selectTypesByNames(cinfo.typeParams, fd.fdLhs, g.typeArgs);
-                                            if (typeListsEqual(wLhs, gLhs)) {
-                                                let gRhs = selectTypesByNames(cinfo.typeParams, fd.fdRhs, g.typeArgs);
-                                                let cwr = cell wRhs;
-                                                let cgr = cell gRhs;
-                                                while (match @cwr { Nil -> false, _ -> true }) {
-                                                    match (@cwr, @cgr) {
-                                                        (Cons(wr, r1), Cons(gr, r2)) -> {
-                                                            let z1 = zonkType(ctx.subst, wr);
-                                                            let z2 = zonkType(ctx.subst, gr);
-                                                            if (!typesEqual(z1, z2)) {
-                                                                unifyTypes(ctx.subst, z1, z2, sp)?;
-                                                                changed <- true
-                                                            };
-                                                            cwr <- r1;
-                                                            cgr <- r2
-                                                        },
-                                                        _ -> cwr <- Nil,
-                                                    }
-                                                }
-                                            }
-                                        };
-                                        cg <- rg
-                                    },
-                                    Nil -> (),
-                                }
-                            };
-
-                            // Step B: improve from unique matching instance on LHS when LHS has concrete structure
-                            let zArgs2 = zonkTypeList(ctx.subst, @curArgs);
-                            let wLhs2 = selectTypesByNames(cinfo.typeParams, fd.fdLhs, zArgs2);
-                            if (hasNonVarInList(wLhs2)) {
-                                let matchesRev = cell Nil;
-                                forEach(@ctx.instanceReg, (inst: InstanceInfo) -> if (inst.conceptName == cname) {
-                                    let iLhs = selectTypesByNames(cinfo.typeParams, fd.fdLhs, inst.targetTypes);
-                                    let sub: Map String Type = mapNew();
-                                    if (matchInstancePatList(iLhs, wLhs2, sub)) {
-                                        matchesRev <- Cons((inst, sub), @matchesRev)
+                    // Step A: improve from given constraints (including superclasses)
+                    tryForEach(givenClosure, (g: ConstraintSpec) ->
+                        if (g.conceptName == cname && typeListsEqual(wLhs, selectTypesByNames(cinfo.typeParams, fd.fdLhs, g.typeArgs))) {
+                            let gRhs = selectTypesByNames(cinfo.typeParams, fd.fdRhs, g.typeArgs);
+                            tryZipForEach(wRhs, gRhs, (wr, gr) -> {
+                                let z1 = zonkType(ctx.subst, wr);
+                                let z2 = zonkType(ctx.subst, gr);
+                                if (!typesEqual(z1, z2)) {
+                                    match unifyTypes(ctx.subst, z1, z2, sp) {
+                                        Err(e) -> Err(e),
+                                        Ok(_) -> { changed <- true; Ok(()) },
                                     }
-                                });
-                                match @matchesRev {
-                                    Cons((inst, sub), Nil) -> {
-                                        let wRhs2 = selectTypesByNames(cinfo.typeParams, fd.fdRhs, zArgs2);
-                                        let iRhs = selectTypesByNames(cinfo.typeParams, fd.fdRhs, inst.targetTypes);
-                                        let cwr = cell wRhs2;
-                                        let cir = cell iRhs;
-                                        while (match @cwr { Nil -> false, _ -> true }) {
-                                            match (@cwr, @cir) {
-                                                (Cons(wr, r1), Cons(ir, r2)) -> {
-                                                    let expIr = applyExplicitSubst(ir, sub);
-                                                    if (!hasAnyTyVar(expIr)) {
-                                                        let z1 = zonkType(ctx.subst, wr);
-                                                        if (!typesEqual(z1, expIr)) {
-                                                            unifyTypes(ctx.subst, z1, expIr, sp)?;
-                                                            changed <- true
-                                                        }
-                                                    };
-                                                    cwr <- r1;
-                                                    cir <- r2
-                                                },
-                                                _ -> cwr <- Nil,
-                                            }
-                                        }
-                                    },
-                                    _ -> (),
-                                }
-                            };
+                                } else Ok(())
+                            })
+                        } else Ok(())
+                    )?;
 
-                            curArgs <- zonkTypeList(ctx.subst, @curArgs);
-                            cfd <- rfd
-                        },
-                        Nil -> (),
-                    }
-                }
+                    // Step B: improve from unique matching instance on LHS when LHS has concrete structure
+                    let zArgs2 = zonkTypeList(ctx.subst, @curArgs);
+                    let wLhs2 = selectTypesByNames(cinfo.typeParams, fd.fdLhs, zArgs2);
+                    let stepBRes = if (hasNonVarInList(wLhs2)) {
+                        let matchesRev = cell Nil;
+                        forEach(@ctx.instanceReg, (inst: InstanceInfo) -> if (inst.conceptName == cname) {
+                            let iLhs = selectTypesByNames(cinfo.typeParams, fd.fdLhs, inst.targetTypes);
+                            let sub: Map String Type = mapNew();
+                            if (matchInstancePatList(iLhs, wLhs2, sub)) {
+                                matchesRev <- Cons((inst, sub), @matchesRev)
+                            }
+                        });
+                        match @matchesRev {
+                            Cons((inst, sub), Nil) -> {
+                                let wRhs2 = selectTypesByNames(cinfo.typeParams, fd.fdRhs, zArgs2);
+                                let iRhs = selectTypesByNames(cinfo.typeParams, fd.fdRhs, inst.targetTypes);
+                                tryZipForEach(wRhs2, iRhs, (wr, ir) -> {
+                                    let expIr = applyExplicitSubst(ir, sub);
+                                    if (!hasAnyTyVar(expIr)) {
+                                        let z1 = zonkType(ctx.subst, wr);
+                                        if (!typesEqual(z1, expIr)) {
+                                            match unifyTypes(ctx.subst, z1, expIr, sp) {
+                                                Err(e) -> Err(e),
+                                                Ok(_) -> { changed <- true; Ok(()) },
+                                            }
+                                        } else Ok(())
+                                    } else Ok(())
+                                })
+                            },
+                            _ -> Ok(()),
+                        }
+                    } else Ok(());
+                    stepBRes?;
+
+                    curArgs <- zonkTypeList(ctx.subst, @curArgs);
+                    Ok(())
+                })?
             };
             Ok(zonkTypeList(ctx.subst, @curArgs))
         },
@@ -479,23 +439,14 @@ def dischargeConstraint(
             let zArgs = applyFunDeps(ctx, wc.wcConcept, zArgs0, givenClosure, wc.wcSpan)?;
             if (constraintListContains(givenClosure, wc.wcConcept, zArgs)) Ok(())
             else {
-                let matchedInst: Cell (Option (InstanceInfo, Map String Type)) = cell None;
-                let curI = cell @ctx.instanceReg;
-                while (match @curI { Nil -> false, _ -> match @matchedInst { None -> true, Some(_) -> false } }) {
-                    match @curI {
-                        Cons(inst, rI) -> {
-                            if (inst.conceptName == wc.wcConcept && listLen(inst.targetTypes) == listLen(zArgs)) {
-                                let sub: Map String Type = mapNew();
-                                if (matchInstancePatList(inst.targetTypes, zArgs, sub)) {
-                                    matchedInst <- Some((inst, sub))
-                                }
-                            };
-                            curI <- rI
-                        },
-                        Nil -> (),
-                    }
-                };
-                match @matchedInst {
+                let matchedInst = findMap(@ctx.instanceReg, (inst: InstanceInfo) ->
+                    if (inst.conceptName == wc.wcConcept && listLen(inst.targetTypes) == listLen(zArgs)) {
+                        let sub: Map String Type = mapNew();
+                        if (matchInstancePatList(inst.targetTypes, zArgs, sub)) Some((inst, sub))
+                        else None
+                    } else None
+                );
+                match matchedInst {
                     Some((inst, sub)) -> {
                         bindMatchedModesList(ctx.subst, applyExplicitSubstList(inst.targetTypes, sub), zArgs, wc.wcSpan)?;
                         dischargeSubConstraints(ctx, inst.constraints, sub, wc.wcSpan, given, residual, depth + 1)
@@ -814,16 +765,7 @@ def dischargeWantedPass(
     given: List ConstraintSpec
 ): Result (List WantedConstraint) String = {
     let residual: Cell (List WantedConstraint) = cell Nil;
-    let cur = cell ws;
-    while (match @cur { Nil -> false, _ -> true }) {
-        match @cur {
-            Cons(wc, r) -> {
-                dischargeConstraint(ctx, wc, given, residual, 0)?;
-                cur <- r
-            },
-            Nil -> (),
-        }
-    };
+    tryForEach(ws, wc -> dischargeConstraint(ctx, wc, given, residual, 0))?;
     Ok(listRev(@residual))
 }
 
@@ -844,71 +786,55 @@ def tryUniqueInstanceImprove(
     Cons(_, _) -> Ok(false),
     Nil -> {
         let improved = cell false;
-        let cur = cell ws;
-        while (match @cur { Nil -> false, _ -> true }) {
-            match @cur {
-                Cons(rw, rest) -> {
-                    if (rw.wcConcept != "Send" && rw.wcConcept != "SendIf" && rw.wcConcept != "NoScoped" && rw.wcConcept != "$builtin.KnownLabel") {
-                        let zArgs = zonkTypeList(ctx.subst, rw.wcArgs);
-                        let fvs = collectFtvsInTypeList(zArgs);
-                        if (hasNonVarInList(zArgs) && hasAmbigUnifVar(fvs, liveFtvs)) {
-                            let matchCount = cell 0;
-                            let bestTrial: Cell (Option (Map String Type)) = cell None;
-                            let ci = cell @ctx.instanceReg;
-                            while (match @ci { Nil -> false, _ -> @matchCount <= 1 }) {
-                                match @ci {
-                                    Cons(inst, ri) -> {
-                                        if (inst.conceptName == rw.wcConcept && listLen(inst.targetTypes) == listLen(zArgs)) {
-                                            let patMap: Map String Type = mapNew();
-                                            forEach(inst.typeParams, tp -> mapInsert(patMap, tp, TyVar(".uip_" + tp)));
-                                            let patArgs = applyExplicitSubstList(inst.targetTypes, patMap);
-                                            let trial: Map String Type = mapNew();
-                                            match unifyTypeLists(trial, patArgs, zArgs, rw.wcSpan) {
-                                                Ok(()) -> {
-                                                    matchCount <- @matchCount + 1;
-                                                    bestTrial <- Some(trial)
-                                                },
-                                                Err(_) -> (),
-                                            }
-                                        };
-                                        ci <- ri
-                                    },
-                                    Nil -> (),
-                                }
-                            };
-                            if (@matchCount == 1) {
-                                match @bestTrial {
-                                    Some(trial) -> {
-                                        let cf = cell fvs;
-                                        while (match @cf { Nil -> false, _ -> true }) {
-                                            match @cf {
-                                                Cons(fv, rf) -> {
-                                                    if (strLen(fv) > 0 && strByteAt(fv, 0) == 46 && !isModeVarName(fv)) {
-                                                        let resolved = zonkType(trial, TyVar(fv));
-                                                        if (!hasUipVar(resolved)) {
-                                                            let curZ = zonkType(ctx.subst, TyVar(fv));
-                                                            if (!typesEqual(curZ, resolved)) {
-                                                                unifyTypes(ctx.subst, curZ, resolved, rw.wcSpan)?;
-                                                                improved <- true
-                                                            }
-                                                        }
-                                                    };
-                                                    cf <- rf
-                                                },
-                                                Nil -> (),
-                                            }
-                                        }
-                                    },
-                                    None -> (),
-                                }
-                            }
+        tryForEach(ws, (rw: WantedConstraint) ->
+            if (rw.wcConcept == "Send" || rw.wcConcept == "SendIf" || rw.wcConcept == "NoScoped" || rw.wcConcept == "$builtin.KnownLabel") Ok(())
+            else {
+                let zArgs = zonkTypeList(ctx.subst, rw.wcArgs);
+                let fvs = collectFtvsInTypeList(zArgs);
+                if (hasNonVarInList(zArgs) && hasAmbigUnifVar(fvs, liveFtvs)) {
+                    let matchCount = cell 0;
+                    let bestTrial: Cell (Option (Map String Type)) = cell None;
+                    let ci = cell @ctx.instanceReg;
+                    while (match @ci { Nil -> false, _ -> @matchCount <= 1 }) {
+                        match @ci {
+                            Cons(inst, ri) -> {
+                                if (inst.conceptName == rw.wcConcept && listLen(inst.targetTypes) == listLen(zArgs)) {
+                                    let patMap: Map String Type = mapNew();
+                                    forEach(inst.typeParams, tp -> mapInsert(patMap, tp, TyVar(".uip_" + tp)));
+                                    let patArgs = applyExplicitSubstList(inst.targetTypes, patMap);
+                                    let trial: Map String Type = mapNew();
+                                    match unifyTypeLists(trial, patArgs, zArgs, rw.wcSpan) {
+                                        Ok(()) -> {
+                                            matchCount <- @matchCount + 1;
+                                            bestTrial <- Some(trial)
+                                        },
+                                        Err(_) -> (),
+                                    }
+                                };
+                                ci <- ri
+                            },
+                            Nil -> (),
                         }
                     };
-                    cur <- rest
-                },
-                Nil -> (),
+                    if (@matchCount == 1) match @bestTrial {
+                        Some(trial) -> tryForEach(fvs, fv ->
+                            if (strLen(fv) > 0 && strByteAt(fv, 0) == 46 && !isModeVarName(fv)) {
+                                let resolved = zonkType(trial, TyVar(fv));
+                                if (!hasUipVar(resolved)) {
+                                    let curZ = zonkType(ctx.subst, TyVar(fv));
+                                    if (!typesEqual(curZ, resolved)) {
+                                        unifyTypes(ctx.subst, curZ, resolved, rw.wcSpan)?;
+                                        improved <- true
+                                    }
+                                };
+                                Ok(())
+                            } else Ok(())
+                        ),
+                        None -> Ok(()),
+                    } else Ok(())
+                } else Ok(())
             }
-        };
+        )?;
         Ok(@improved)
     },
 }
@@ -1014,37 +940,30 @@ pub def generalizeType(
 
     let localCs = cell Nil;
     let outerWantedRev = cell Nil;
-    let curRes = cell remRes;
-    while (match @curRes { Nil -> false, _ -> true }) {
-        match @curRes {
-            Cons(rw, r) -> {
-                let zArgs = zonkTypeList(ctx.subst, rw.wcArgs);
-                let fvs = collectFtvsInTypeList(zArgs);
-                let isQuantifiedSendIf =
-                    if (rw.wcConcept == "SendIf") {
-                        match zArgs {
-                            Cons(TyVar(mv), _) -> listContainsStr(gvs, mv),
-                            _ -> false,
-                        }
-                    } else false;
-                match fvs {
-                    Nil -> (),
-                    _ ->
-                        if (allVarsInList(fvs, gvs) || isQuantifiedSendIf) {
-                            localCs <- addUniqueConstraint(@localCs, MkConstraint { conceptName: rw.wcConcept, typeArgs: zArgs })
-                        } else if (anyVarInList(fvs, reachableOuterFtvs)) {
-                            outerWantedRev <- Cons(MkWanted { wcConcept: rw.wcConcept, wcArgs: zArgs, wcSpan: rw.wcSpan }, @outerWantedRev)
-                        } else if (rw.wcConcept == "NoScoped") {
-                            ()
-                        } else {
-                            returnPatErr(rw.wcSpan, "Ambiguous constraint '" + prettySymbolName(rw.wcConcept) + "' for (" + joinTypeListStr(zArgs) + ")")?
-                        },
-                };
-                curRes <- r
-            },
-            Nil -> (),
+    tryForEach(remRes, (rw: WantedConstraint) -> {
+        let zArgs = zonkTypeList(ctx.subst, rw.wcArgs);
+        let fvs = collectFtvsInTypeList(zArgs);
+        let isQuantifiedSendIf =
+            if (rw.wcConcept == "SendIf") match zArgs {
+                Cons(TyVar(mv), _) -> listContainsStr(gvs, mv),
+                _ -> false,
+            } else false;
+        match fvs {
+            Nil -> Ok(()),
+            _ ->
+                if (allVarsInList(fvs, gvs) || isQuantifiedSendIf) {
+                    localCs <- addUniqueConstraint(@localCs, MkConstraint { conceptName: rw.wcConcept, typeArgs: zArgs });
+                    Ok(())
+                } else if (anyVarInList(fvs, reachableOuterFtvs)) {
+                    outerWantedRev <- Cons(MkWanted { wcConcept: rw.wcConcept, wcArgs: zArgs, wcSpan: rw.wcSpan }, @outerWantedRev);
+                    Ok(())
+                } else if (rw.wcConcept == "NoScoped") {
+                    Ok(())
+                } else {
+                    returnPatErr(rw.wcSpan, "Ambiguous constraint '" + prettySymbolName(rw.wcConcept) + "' for (" + joinTypeListStr(zArgs) + ")")
+                },
         }
-    };
+    })?;
 
     let scm = match gvs {
         Nil -> ScmMono(ty),
@@ -1118,53 +1037,21 @@ def typeContainsScopedRec(adtReg: Map String AdtInfo, subst: Map String Type, ra
 pub def typeContainsScopedCached(ctx: InferCtx, rawTy: Type): Bool = {
     let ty = zonkType(ctx.subst, rawTy);
     match ty {
-        TyVoid -> false,
-        TyVar(_) -> false,
-        TyArr(m, _, _) -> match zonkType(ctx.subst, m) {
-            TyCon(mn) -> mn == "$Scoped",
-            _ -> false,
-        },
-        TyCon(name) ->
-            if (name == "ScopedPtr" || name == "Arena" || name == "$Scoped") true
-            else match mapGet(ctx.scopedCache, name) {
-                Some(b) -> b,
-                None -> match mapGet(ctx.adtReg, name) {
-                    Some(ainfo) -> {
-                        let visited: Map String Bool = mapNew();
-                        mapInsert(visited, name, true);
-                        let emptySub: Map String Type = mapNew();
-                        let res = typeContainsScopedVariantsRec(ctx.adtReg, ctx.subst, ainfo.variants, emptySub, visited, ctx.scopedCache);
-                        match ainfo.typeParams {
-                            Nil -> mapInsert(ctx.scopedCache, name, res),
-                            _ -> (),
-                        };
-                        res
+        TyCon(name) -> match mapGet(ctx.scopedCache, name) {
+            Some(b) -> b,
+            None -> {
+                let res = typeContainsScopedRec(ctx.adtReg, ctx.subst, ty, mapNew(), ctx.scopedCache);
+                match mapGet(ctx.adtReg, name) {
+                    Some(ainfo) -> match ainfo.typeParams {
+                        Nil -> mapInsert(ctx.scopedCache, name, res),
+                        _ -> (),
                     },
-                    None -> false,
-                },
+                    None -> (),
+                };
+                res
             },
-        TyComp(_, _) -> {
-            let (headTy, targs) = unrollTyComp(ty, Nil);
-            if (any(targs, a -> typeContainsScopedCached(ctx, a))) true
-            else match headTy {
-                TyCon(baseName) ->
-                    if (baseName == "Simd") false
-                    else match mapGet(ctx.adtReg, baseName) {
-                        Some(ainfo) -> {
-                            let visited: Map String Bool = mapNew();
-                            mapInsert(visited, mangleType(ty), true);
-                            let sub = buildPairMap(ainfo.typeParams, targs);
-                            typeContainsScopedVariantsRec(ctx.adtReg, ctx.subst, ainfo.variants, sub, visited, ctx.scopedCache)
-                        },
-                        None -> false,
-                    },
-                _ -> false,
-            }
         },
-        _ -> {
-            let visited: Map String Bool = mapNew();
-            typeContainsScopedRec(ctx.adtReg, ctx.subst, ty, visited, ctx.scopedCache)
-        },
+        _ -> typeContainsScopedRec(ctx.adtReg, ctx.subst, ty, mapNew(), ctx.scopedCache),
     }
 }
 
@@ -1175,23 +1062,26 @@ pub def typeContainsScoped(adtReg: Map String AdtInfo, subst: Map String Type, r
     typeContainsScopedRec(adtReg, subst, rawTy, visited, emptyCache)
 }
 
+def canonicalMethodName(name: String): String =
+    if (name == "add") "$op$plus"
+    else if (name == "sub") "$op$minus"
+    else if (name == "mul") "$op$star"
+    else if (name == "div") "$op$slash"
+    else if (name == "rem") "$op$rem"
+    else if (name == "bitAnd") "$op$amp"
+    else if (name == "bitOr") "$op$bar"
+    else if (name == "bitXor") "$op$caret"
+    else if (name == "bitNot") "$op$tilde"
+    else if (name == "shl" || name == "bitShl") "$op$lt_lt"
+    else if (name == "shr" || name == "bitShr") "$op$gt_gt"
+    else if (name == "ushr" || name == "bitUshr") "$op$gt_gt_gt"
+    else if (name == "$op$eq_eq") "eq"
+    else name
+
 def methodNamesMatch(expected: String, actual: String): Bool =
-    if (expected == actual) true
-    else if ((expected == "$op$plus" && actual == "add") || (expected == "add" && actual == "$op$plus")) true
-    else if ((expected == "$op$minus" && actual == "sub") || (expected == "sub" && actual == "$op$minus")) true
-    else if ((expected == "$op$star" && actual == "mul") || (expected == "mul" && actual == "$op$star")) true
-    else if ((expected == "$op$slash" && actual == "div") || (expected == "div" && actual == "$op$slash")) true
-    else if ((expected == "$op$rem" && actual == "rem") || (expected == "rem" && actual == "$op$rem")) true
-    else if (expected == "neg" && actual == "$op$minus") true
-    else if ((expected == "$op$amp" && actual == "bitAnd") || (expected == "bitAnd" && actual == "$op$amp")) true
-    else if ((expected == "$op$bar" && actual == "bitOr") || (expected == "bitOr" && actual == "$op$bar")) true
-    else if ((expected == "$op$caret" && actual == "bitXor") || (expected == "bitXor" && actual == "$op$caret")) true
-    else if ((expected == "$op$tilde" && actual == "bitNot") || (expected == "bitNot" && actual == "$op$tilde")) true
-    else if ((expected == "$op$lt_lt" && (actual == "shl" || actual == "bitShl")) || (expected == "shl" && actual == "$op$lt_lt")) true
-    else if ((expected == "$op$gt_gt" && (actual == "shr" || actual == "bitShr")) || (expected == "shr" && actual == "$op$gt_gt")) true
-    else if ((expected == "$op$gt_gt_gt" && (actual == "ushr" || actual == "bitUshr")) || (expected == "ushr" && actual == "$op$gt_gt_gt")) true
-    else if ((expected == "eq" && actual == "$op$eq_eq") || (expected == "$op$eq_eq" && actual == "eq")) true
-    else false
+    expected == actual
+    || (expected == "neg" && actual == "$op$minus")
+    || canonicalMethodName(expected) == canonicalMethodName(actual)
 
 def conceptHasMatchingMethod(methods: List (String, Scheme), actualName: String): Bool =
     any(methods, entry -> {
@@ -1199,131 +1089,87 @@ def conceptHasMatchingMethod(methods: List (String, Scheme), actualName: String)
         methodNamesMatch(expectedName, actualName)
     })
 
-def findMatchingMethodImpl(impls: List MethodImpl, expectedName: String): Option MethodImpl = match impls {
-    Nil -> None,
-    Cons(mi, r) -> if (methodNamesMatch(expectedName, mi.implName)) Some(mi) else findMatchingMethodImpl(r, expectedName),
-}
+def findMatchingMethodImpl(impls: List MethodImpl, expectedName: String): Option MethodImpl =
+    findMap(impls, (mi: MethodImpl) -> if (methodNamesMatch(expectedName, mi.implName)) Some(mi) else None)
 
-def checkFunDepVars(vars: List String, tparams: List String, conceptName: String, sp: Span): Result Void String = match vars {
-    Nil -> Ok(()),
-    Cons(v, r) ->
+def checkFunDepVars(vars: List String, tparams: List String, conceptName: String, sp: Span): Result Void String =
+    tryForEach(vars, v ->
         if (!listContainsStr(tparams, v)) {
             returnPatErr(sp, "Unknown type parameter '" + v + "' in functional dependency of '" + conceptName + "'")
-        } else checkFunDepVars(r, tparams, conceptName, sp),
-}
+        } else Ok(())
+    )
 
-def expandConstraintList(ctx: InferCtx, cs: List ConstraintSpec, sp: Span): Result (List ConstraintSpec) String = match cs {
-    Nil -> Ok(Nil),
-    Cons(c, r) -> {
+def expandConstraintList(ctx: InferCtx, cs: List ConstraintSpec, sp: Span): Result (List ConstraintSpec) String =
+    tryMap(cs, (c: ConstraintSpec) -> {
         let eargs = expandTypeListInner(ctx, c.typeArgs, Nil, sp)?;
-        let rest = expandConstraintList(ctx, r, sp)?;
-        Ok(Cons(MkConstraint { conceptName: c.conceptName, typeArgs: eargs }, rest))
-    },
-}
+        Ok(MkConstraint { conceptName: c.conceptName, typeArgs: eargs })
+    })
 
 pub def inferPass3Concepts(ctx: InferCtx, baseMap: Map String Scheme, rawDefs: List Def): Result Void String = {
     // Pass 3: Process user Concept declarations (3a: register concepts & infer kinds; 3b: validate superclasses)
     let conceptTvKindMaps: Map String (Map String Kind) = mapNew();
-    let cur3 = cell rawDefs;
-    while (match @cur3 { Nil -> false, _ -> true }) {
-        match @cur3 {
-            Cons(d, r) -> {
-                match d.item {
-                    ItConcept(tparams, supers, fundeps, methods) -> {
-                        match tparams {
-                            Nil -> returnPatErr(d.dpos, "Concept '" + d.ident + "' must have at least one type parameter")?,
-                            _ -> (),
-                        };
-                        // Validate FunDeps refer to declared concept type parameters
-                        let cfd = cell fundeps;
-                        while (match @cfd { Nil -> false, _ -> true }) {
-                            match @cfd {
-                                Cons(fd, rfd) -> {
-                                    checkFunDepVars(fd.fdLhs, tparams, d.ident, d.dpos)?;
-                                    checkFunDepVars(fd.fdRhs, tparams, d.ident, d.dpos)?;
-                                    cfd <- rfd
-                                },
-                                Nil -> (),
-                            }
-                        };
-                        let tvKinds: Map String Kind = mapNew();
-                        let selfTypeArgs = listMap(tparams, tp -> TyVar(tp));
-                        let pKindVars = listMap(tparams, tp -> {
-                            let kv = freshKindVar(ctx);
-                            mapInsert(tvKinds, tp, kv);
-                            kv
-                        });
-                        let mInfosRev = cell Nil;
-                        let defImpls: Map String Form = mapNew();
-                        let cm = cell methods;
-                        while (match @cm { Nil -> false, _ -> true }) {
-                            match @cm {
-                                Cons(md, rm) -> {
-                                    let escm = expandScheme(ctx, md.mty, d.dpos)?;
-                                    let bty = schemeBody(escm);
-                                    checkConstraintsKinds(ctx, schemeConstraints(escm), tvKinds, d.dpos)?;
-                                    checkTypeKindStar(ctx, bty, tvKinds, d.dpos)?;
-                                    let binders = foldl(ftvOrdered(bty), tparams, addUniqueStr);
-                                    let cs = foldl(
-                                        schemeConstraints(escm),
-                                        [MkConstraint { conceptName: d.ident, typeArgs: selfTypeArgs }],
-                                        addUniqueConstraint
-                                    );
-                                    let fullScm = ScmPolyConstrained(binders, cs, bty);
-                                    mapInsert(baseMap, md.mname, fullScm);
-                                    mapInsert(ctx.conceptMethods, md.mname, (d.ident, 0));
-                                    mInfosRev <- Cons((md.mname, fullScm), @mInfosRev);
-                                    match md.mdefault {
-                                        Some(defBody) -> mapInsert(defImpls, md.mname, defBody),
-                                        None -> (),
-                                    };
-                                    cm <- rm
-                                },
-                                Nil -> (),
-                            }
-                        };
-                        let finalParamKinds = listMap(pKindVars, kv -> defaultKindToStar(ctx.kindSubst, kv));
-                        let expSupers = expandConstraintList(ctx, supers, d.dpos)?;
-                        mapInsert(conceptTvKindMaps, d.ident, tvKinds);
-                        mapInsert(ctx.conceptReg, d.ident, MkConceptInfo {
-                            conceptName: d.ident,
-                            typeParams: tparams,
-                            paramKinds: finalParamKinds,
-                            superclasses: expSupers,
-                            fundeps: fundeps,
-                            methods: listRev(@mInfosRev),
-                            defaultImpls: defImpls,
-                        })
-                    },
-                    _ -> (),
-                };
-                cur3 <- r
-            },
-            Nil -> (),
-        }
-    };
+    tryForEach(rawDefs, (d: Def) -> match d.item {
+        ItConcept(tparams, supers, fundeps, methods) -> {
+            match tparams {
+                Nil -> returnPatErr(d.dpos, "Concept '" + d.ident + "' must have at least one type parameter")?,
+                _ -> (),
+            };
+            // Validate FunDeps refer to declared concept type parameters
+            tryForEach(fundeps, (fd: FunDep) -> {
+                checkFunDepVars(fd.fdLhs, tparams, d.ident, d.dpos)?;
+                checkFunDepVars(fd.fdRhs, tparams, d.ident, d.dpos)
+            })?;
+            let tvKinds: Map String Kind = mapNew();
+            let selfTypeArgs = listMap(tparams, tp -> TyVar(tp));
+            let pKindVars = listMap(tparams, tp -> {
+                let kv = freshKindVar(ctx);
+                mapInsert(tvKinds, tp, kv);
+                kv
+            });
+            let mInfosRev = cell Nil;
+            let defImpls: Map String Form = mapNew();
+            tryForEach(methods, (md: MethodDecl) -> {
+                let escm = expandScheme(ctx, md.mty, d.dpos)?;
+                let bty = schemeBody(escm);
+                checkConstraintsKinds(ctx, schemeConstraints(escm), tvKinds, d.dpos)?;
+                checkTypeKindStar(ctx, bty, tvKinds, d.dpos)?;
+                let binders = foldl(ftvOrdered(bty), tparams, addUniqueStr);
+                let cs = foldl(
+                    schemeConstraints(escm),
+                    [MkConstraint { conceptName: d.ident, typeArgs: selfTypeArgs }],
+                    addUniqueConstraint
+                );
+                let fullScm = ScmPolyConstrained(binders, cs, bty);
+                mapInsert(baseMap, md.mname, fullScm);
+                mapInsert(ctx.conceptMethods, md.mname, (d.ident, 0));
+                mInfosRev <- Cons((md.mname, fullScm), @mInfosRev);
+                forEach(md.mdefault, defBody -> mapInsert(defImpls, md.mname, defBody));
+                Ok(())
+            })?;
+            let finalParamKinds = listMap(pKindVars, kv -> defaultKindToStar(ctx.kindSubst, kv));
+            let expSupers = expandConstraintList(ctx, supers, d.dpos)?;
+            mapInsert(conceptTvKindMaps, d.ident, tvKinds);
+            mapInsert(ctx.conceptReg, d.ident, MkConceptInfo {
+                conceptName: d.ident,
+                typeParams: tparams,
+                paramKinds: finalParamKinds,
+                superclasses: expSupers,
+                fundeps: fundeps,
+                methods: listRev(@mInfosRev),
+                defaultImpls: defImpls,
+            });
+            Ok(())
+        },
+        _ -> Ok(()),
+    })?;
     // Pass 3b: Validate superclass constraints & kinds after all concepts are registered
-    let cur3b = cell rawDefs;
-    while (match @cur3b { Nil -> false, _ -> true }) {
-        match @cur3b {
-            Cons(d, r) -> {
-                match d.item {
-                    ItConcept(_, _, _, _) -> match mapGet(ctx.conceptReg, d.ident) {
-                        Some(cinfo) -> match mapGet(conceptTvKindMaps, d.ident) {
-                            Some(tvKinds) -> checkConstraintsKinds(ctx, cinfo.superclasses, tvKinds, d.dpos)?,
-                            None -> (),
-                        },
-                        None -> (),
-                    },
-                    _ -> (),
-                };
-                cur3b <- r
-            },
-            Nil -> (),
-        }
-    };
-
-    Ok(())
+    tryForEach(rawDefs, (d: Def) -> match d.item {
+        ItConcept(_, _, _, _) -> match (mapGet(ctx.conceptReg, d.ident), mapGet(conceptTvKindMaps, d.ident)) {
+            (Some(cinfo), Some(tvKinds)) -> checkConstraintsKinds(ctx, cinfo.superclasses, tvKinds, d.dpos),
+            _ -> Ok(()),
+        },
+        _ -> Ok(()),
+    })
 }
 
 def mkSynthForm(sp: Span, node: Expr): Form =
@@ -1349,27 +1195,8 @@ data PendingInstance {
     }
 }
 
-def unqualifiedSymbolName(name: String): String = {
-    let n = strLen(name);
-    let lastDot = cell (-1);
-    let i = cell 0;
-    while (@i < n) {
-        if (strByteAt(name, @i) == 46) { lastDot <- @i };
-        i <- @i + 1
-    };
-    let d = @lastDot;
-    if (d >= 0 && d + 1 < n) strSlice(name, d + 1, n)
-    else name
-}
-
-def headTyConName(ty: Type): Option String = match ty {
-    TyCon(n) -> Some(n),
-    TyComp(b, _) -> headTyConName(b),
-    _ -> None,
-}
-
 def targetTypesUseTypedLabel(targetTypes: List Type): Bool = match targetTypes {
-    Cons(t0, Nil) -> match headTyConName(t0) {
+    Cons(t0, Nil) -> match headTypeConName(t0) {
         Some("Field") -> true,
         Some("Ctor") -> true,
         _ -> false,
@@ -1408,7 +1235,7 @@ def buildSumRepTypeLoop(vs: List VariantInfo, adtSub: Map String Type, usesTyped
     Nil -> TyCon("Unit"),
     Cons(v, rest) -> {
         let fieldsTy = buildVariantFieldsType(v, adtSub, usesTypedLabels);
-        let ctorLabel = unqualifiedSymbolName(v.vname);
+        let ctorLabel = stripDotPrefix(v.vname);
         let varTy =
             if (usesTypedLabels) TyComp(TyComp(TyCon("Ctor"), TyCon("$label:" + ctorLabel)), fieldsTy)
             else TyComp(TyCon("Named"), fieldsTy);
@@ -1621,82 +1448,75 @@ def synthesizeDerivedMethodImpls(
                 let usesTypedLabels = conceptUsesTypedLabels(ctx, pending, cname);
                 let repTy = buildAdtRepType(ainfo, adtTypeArgs, usesTypedLabels);
                 let implsRev = cell Nil;
-                let cm = cell cinfo.methods;
-                while (match @cm { Nil -> false, _ -> true }) {
-                    match @cm {
-                        Cons((mname, mscm), rm) -> {
-                            if (!mapContains(cinfo.defaultImpls, mname)) {
-                                match schemeBody(mscm) {
-                                    TyArr(_, paramTys, retTy) -> {
-                                        let pDeclsRev = cell Nil;
-                                        let callArgsRev = cell Nil;
-                                        let hasSelfParam = cell false;
-                                        let idx = cell 0;
-                                        forEach(paramTys, pt -> {
-                                            let pIdx = @idx;
-                                            let pName = "$dp" + intToStr(pIdx);
-                                            pDeclsRev <- Cons(MkVarDecl { vname: pName, vscm: ScmSlot }, @pDeclsRev);
-                                            let pVar = mkSynthForm(sp, ExVar(pName));
-                                            let argExpr =
-                                                if (isSelfTypeParam(pt, selfTv)) {
-                                                    hasSelfParam <- true;
-                                                    buildAdtToRepForm(ainfo, pVar, repTy, usesTypedLabels, "$drep_" + intToStr(pIdx), sp)
-                                                } else pVar;
-                                            callArgsRev <- Cons(argExpr, @callArgsRev);
-                                            idx <- pIdx + 1
-                                        });
-                                        let callForm = mkSynthForm(sp, ExApply(mkSynthForm(sp, ExVar(mname)), listRev(@callArgsRev)));
-                                        let bodyFormRes: Result Form String =
-                                            if (isSelfTypeParam(retTy, selfTv)) {
-                                                Ok(buildAdtFromRepForm(ainfo, callForm, repTy, usesTypedLabels, sp))
-                                            } else match matchResultOfSelf(ctx.adtReg, retTy, selfTv) {
-                                                Some((okCtor, errCtor)) -> {
-                                                    let okBody = mkSynthForm(sp, ExApply(
-                                                        mkSynthForm(sp, ExVar(okCtor)),
-                                                        [buildAdtFromRepForm(ainfo, mkSynthForm(sp, ExVar("$dr")), repTy, usesTypedLabels, sp)]
-                                                    ));
-                                                    let errBody = mkSynthForm(sp, ExApply(
-                                                        mkSynthForm(sp, ExVar(errCtor)),
-                                                        [mkSynthForm(sp, ExVar("$de"))]
-                                                    ));
-                                                    Ok(mkSynthForm(sp, ExMatch(callForm, [
-                                                        MkMatchArm { pat: PatCtor(okCtor, [PatVar("$dr", emptySpan())]), guard: None, body: okBody },
-                                                        MkMatchArm { pat: PatCtor(errCtor, [PatVar("$de", emptySpan())]), guard: None, body: errBody },
-                                                    ])))
-                                                },
-                                                None -> match matchOptionOfSelf(ctx.adtReg, retTy, selfTv) {
-                                                    Some((someCtor, noneCtor)) -> {
-                                                        let someBody = mkSynthForm(sp, ExApply(
-                                                            mkSynthForm(sp, ExVar(someCtor)),
-                                                            [buildAdtFromRepForm(ainfo, mkSynthForm(sp, ExVar("$dr")), repTy, usesTypedLabels, sp)]
-                                                        ));
-                                                        let noneBody = mkSynthForm(sp, ExVar(noneCtor));
-                                                        Ok(mkSynthForm(sp, ExMatch(callForm, [
-                                                            MkMatchArm { pat: PatCtor(someCtor, [PatVar("$dr", emptySpan())]), guard: None, body: someBody },
-                                                            MkMatchArm { pat: PatCtor(noneCtor, Nil), guard: None, body: noneBody },
-                                                        ])))
-                                                    },
-                                                    None ->
-                                                        if (@hasSelfParam) Ok(callForm)
-                                                        else Err(typeErrHint(
-                                                            sp,
-                                                            "Cannot derive method '" + mname + "' of concept '" + cname + "' with unsupported signature '" + prettyType(TyArr(TyVoid, paramTys, retTy)) + "'",
-                                                            "Generic deriving supports methods taking `" + selfTv + "` directly, or decode methods returning `" + selfTv + "`, `std.result.Result " + selfTv + " e`, or `std.option.Option " + selfTv + "`"
-                                                        )),
-                                                },
-                                            };
-                                        let bodyForm = bodyFormRes?;
-                                        let lamForm = mkSynthForm(sp, ExAbs(listRev(@pDeclsRev), None, bodyForm));
-                                        implsRev <- Cons(MkMethodImpl { implName: mname, implBody: lamForm }, @implsRev)
+                tryForEach(cinfo.methods, entry -> {
+                    let (mname, mscm) = entry;
+                    if (mapContains(cinfo.defaultImpls, mname)) Ok(())
+                    else match schemeBody(mscm) {
+                        TyArr(_, paramTys, retTy) -> {
+                            let pDeclsRev = cell Nil;
+                            let callArgsRev = cell Nil;
+                            let hasSelfParam = cell false;
+                            let idx = cell 0;
+                            forEach(paramTys, pt -> {
+                                let pIdx = @idx;
+                                let pName = "$dp" + intToStr(pIdx);
+                                pDeclsRev <- Cons(MkVarDecl { vname: pName, vscm: ScmSlot }, @pDeclsRev);
+                                let pVar = mkSynthForm(sp, ExVar(pName));
+                                let argExpr =
+                                    if (isSelfTypeParam(pt, selfTv)) {
+                                        hasSelfParam <- true;
+                                        buildAdtToRepForm(ainfo, pVar, repTy, usesTypedLabels, "$drep_" + intToStr(pIdx), sp)
+                                    } else pVar;
+                                callArgsRev <- Cons(argExpr, @callArgsRev);
+                                idx <- pIdx + 1
+                            });
+                            let callForm = mkSynthForm(sp, ExApply(mkSynthForm(sp, ExVar(mname)), listRev(@callArgsRev)));
+                            let bodyForm =
+                                if (isSelfTypeParam(retTy, selfTv)) {
+                                    buildAdtFromRepForm(ainfo, callForm, repTy, usesTypedLabels, sp)
+                                } else match matchResultOfSelf(ctx.adtReg, retTy, selfTv) {
+                                    Some((okCtor, errCtor)) -> {
+                                        let okBody = mkSynthForm(sp, ExApply(
+                                            mkSynthForm(sp, ExVar(okCtor)),
+                                            [buildAdtFromRepForm(ainfo, mkSynthForm(sp, ExVar("$dr")), repTy, usesTypedLabels, sp)]
+                                        ));
+                                        let errBody = mkSynthForm(sp, ExApply(
+                                            mkSynthForm(sp, ExVar(errCtor)),
+                                            [mkSynthForm(sp, ExVar("$de"))]
+                                        ));
+                                        mkSynthForm(sp, ExMatch(callForm, [
+                                            MkMatchArm { pat: PatCtor(okCtor, [PatVar("$dr", emptySpan())]), guard: None, body: okBody },
+                                            MkMatchArm { pat: PatCtor(errCtor, [PatVar("$de", emptySpan())]), guard: None, body: errBody },
+                                        ]))
                                     },
-                                    _ -> (),
-                                }
-                            };
-                            cm <- rm
+                                    None -> match matchOptionOfSelf(ctx.adtReg, retTy, selfTv) {
+                                        Some((someCtor, noneCtor)) -> {
+                                            let someBody = mkSynthForm(sp, ExApply(
+                                                mkSynthForm(sp, ExVar(someCtor)),
+                                                [buildAdtFromRepForm(ainfo, mkSynthForm(sp, ExVar("$dr")), repTy, usesTypedLabels, sp)]
+                                            ));
+                                            let noneBody = mkSynthForm(sp, ExVar(noneCtor));
+                                            mkSynthForm(sp, ExMatch(callForm, [
+                                                MkMatchArm { pat: PatCtor(someCtor, [PatVar("$dr", emptySpan())]), guard: None, body: someBody },
+                                                MkMatchArm { pat: PatCtor(noneCtor, Nil), guard: None, body: noneBody },
+                                            ]))
+                                        },
+                                        None ->
+                                            if (@hasSelfParam) callForm
+                                            else Err(typeErrHint(
+                                                sp,
+                                                "Cannot derive method '" + mname + "' of concept '" + cname + "' with unsupported signature '" + prettyType(TyArr(TyVoid, paramTys, retTy)) + "'",
+                                                "Generic deriving supports methods taking `" + selfTv + "` directly, or decode methods returning `" + selfTv + "`, `std.result.Result " + selfTv + " e`, or `std.option.Option " + selfTv + "`"
+                                            ))?,
+                                    },
+                                };
+                            let lamForm = mkSynthForm(sp, ExAbs(listRev(@pDeclsRev), None, bodyForm));
+                            implsRev <- Cons(MkMethodImpl { implName: mname, implBody: lamForm }, @implsRev);
+                            Ok(())
                         },
-                        Nil -> (),
+                        _ -> Ok(()),
                     }
-                };
+                })?;
                 Ok(listRev(@implsRev))
             },
         },
@@ -1714,74 +1534,18 @@ def substSchemeAnnots(scm: Scheme, sub: Map String Type): Scheme = match scm {
 def substVarDeclAnnots(vd: VarDecl, sub: Map String Type): VarDecl =
     MkVarDecl { vname: vd.vname, vscm: substSchemeAnnots(vd.vscm, sub) }
 
-def substVarDeclListAnnots(vds: List VarDecl, sub: Map String Type): List VarDecl =
-    listMap(vds, (vd: VarDecl) -> substVarDeclAnnots(vd, sub))
-
-def substFormListAnnots(fs: List Form, sub: Map String Type): List Form =
-    listMap(fs, h -> substFormTypeAnnotations(h, sub))
-
-def substNamedFormsAnnots(fs: List (String, Form), sub: Map String Type): List (String, Form) =
-    listMap(fs, entry -> {
-        let (k, v) = entry;
-        (k, substFormTypeAnnotations(v, sub))
-    })
-
-def substSpanFormsAnnots(fs: List (Span, Form), sub: Map String Type): List (Span, Form) =
-    listMap(fs, entry -> {
-        let (sp, f) = entry;
-        (sp, substFormTypeAnnotations(f, sub))
-    })
-
-def substEnsuresAnnots(es: List EnsuresClause, sub: Map String Type): List EnsuresClause =
-    listMap(es, (e: EnsuresClause) -> MkEnsuresClause {
-        ecBind: e.ecBind,
-        ecBindSpan: e.ecBindSpan,
-        ecSpan: e.ecSpan,
-        ecExpr: substFormTypeAnnotations(e.ecExpr, sub),
-    })
-
-def substArmsAnnots(arms: List MatchArm, sub: Map String Type): List MatchArm =
-    listMap(arms, (a: MatchArm) -> MkMatchArm {
-        pat: a.pat,
-        guard: mapOption(a.guard, g -> substFormTypeAnnotations(g, sub)),
-        body: substFormTypeAnnotations(a.body, sub),
-    })
-
 pub def substFormTypeAnnotations(f: Form, sub: Map String Type): Form = {
-    let nAnnot = mapOption(f.annot, sc -> substSchemeAnnots(sc, sub));
-    let nNode = match f.node {
-        ExLit(l) -> ExLit(l),
-        ExVar(v) -> ExVar(v),
-        ExTuple(es) -> ExTuple(substFormListAnnots(es, sub)),
-        ExStructInit(c, fs) -> ExStructInit(c, substNamedFormsAnnots(fs, sub)),
-        ExList(es) -> ExList(substFormListAnnots(es, sub)),
-        ExBlock(es) -> ExBlock(substFormListAnnots(es, sub)),
-        ExApply(c, args) -> ExApply(substFormTypeAnnotations(c, sub), substFormListAnnots(args, sub)),
-        ExAbs(ps, rtOpt, body) ->
-            ExAbs(substVarDeclListAnnots(ps, sub), mapOption(rtOpt, rt -> applyExplicitSubst(rt, sub)), substFormTypeAnnotations(body, sub)),
-        ExBin(op, l, r) -> ExBin(op, substFormTypeAnnotations(l, sub), substFormTypeAnnotations(r, sub)),
-        ExUn(op, e) -> ExUn(op, substFormTypeAnnotations(e, sub)),
-        ExLet(vd, v, b) -> ExLet(substVarDeclAnnots(vd, sub), substFormTypeAnnotations(v, sub), substFormTypeAnnotations(b, sub)),
-        ExIf(c, t, e) -> ExIf(substFormTypeAnnotations(c, sub), substFormTypeAnnotations(t, sub), substFormTypeAnnotations(e, sub)),
-        ExWhile(c, b) -> ExWhile(substFormTypeAnnotations(c, sub), substFormTypeAnnotations(b, sub)),
-        ExMatch(s, arms) -> ExMatch(substFormTypeAnnotations(s, sub), substArmsAnnots(arms, sub)),
-        ExField(e, nm) -> ExField(substFormTypeAnnotations(e, sub), nm),
-        ExTry(e) -> ExTry(substFormTypeAnnotations(e, sub)),
-        ExContract(fc, b) -> ExContract(
-            MkFnContract {
-                fcRequires: substSpanFormsAnnots(fc.fcRequires, sub),
-                fcEnsures: substEnsuresAnnots(fc.fcEnsures, sub),
-                fcDecreases: substSpanFormsAnnots(fc.fcDecreases, sub),
-            },
-            substFormTypeAnnotations(b, sub)
+    let mapped = mapChildren(f, c -> substFormTypeAnnotations(c, sub));
+    let nNode = match mapped.node {
+        ExAbs(ps, rtOpt, body) -> ExAbs(
+            listMap(ps, (vd: VarDecl) -> substVarDeclAnnots(vd, sub)),
+            mapOption(rtOpt, rt -> applyExplicitSubst(rt, sub)),
+            body
         ),
-        ExLoopContract(invs, decs, b) -> ExLoopContract(
-            substSpanFormsAnnots(invs, sub),
-            substSpanFormsAnnots(decs, sub),
-            substFormTypeAnnotations(b, sub)
-        ),
+        ExLet(vd, v, b) -> ExLet(substVarDeclAnnots(vd, sub), v, b),
+        other -> other,
     };
-    MkForm { pos: f.pos, ty: f.ty, annot: nAnnot, node: nNode }
+    MkForm { pos: f.pos, ty: f.ty, annot: mapOption(f.annot, sc -> substSchemeAnnots(sc, sub)), node: nNode }
 }
 
 def allConceptMethodsHaveDefaults(cinfo: ConceptInfo): Bool = match cinfo.methods {
@@ -1792,60 +1556,10 @@ def allConceptMethodsHaveDefaults(cinfo: ConceptInfo): Bool = match cinfo.method
     }),
 }
 
-def renameTypeVarsForOverlap(ty: Type, prefix: String): Type = match ty {
-    TyVar(v) -> TyVar(prefix + v),
-    _ -> mapChildren(ty, t -> renameTypeVarsForOverlap(t, prefix)),
-}
-
-def renameTypeListForOverlap(ts: List Type, prefix: String): List Type =
-    listMap(ts, t -> renameTypeVarsForOverlap(t, prefix))
-
-def overlapResolve(sub: Map String Type, ty: Type): Type = match ty {
-    TyVar(v) -> match mapGet(sub, v) {
-        Some(t) -> overlapResolve(sub, t),
-        None -> ty,
-    },
-    _ -> ty,
-}
-
-def overlapOccurs(sub: Map String Type, v: String, ty: Type): Bool = match overlapResolve(sub, ty) {
-    TyVar(u) -> u == v,
-    z -> anyChild(z, t -> overlapOccurs(sub, v, t)),
-}
-
-def overlapUnifyLists(sub: Map String Type, xs: List Type, ys: List Type): Bool = match (xs, ys) {
-    (Nil, Nil) -> true,
-    (Cons(x, xr), Cons(y, yr)) -> if (overlapUnify(sub, x, y)) overlapUnifyLists(sub, xr, yr) else false,
-    _ -> false,
-}
-
-def overlapUnify(sub: Map String Type, a0: Type, b0: Type): Bool = {
-    let a = overlapResolve(sub, a0);
-    let b = overlapResolve(sub, b0);
-    match (a, b) {
-        (TyVoid, TyVoid) -> true,
-        (TyCon(x), TyCon(y)) -> x == y,
-        (TyVar(x), TyVar(y)) -> if (x == y) true else { mapInsert(sub, x, b); true },
-        (TyVar(x), _) -> if (overlapOccurs(sub, x, b)) false else { mapInsert(sub, x, b); true },
-        (_, TyVar(y)) -> if (overlapOccurs(sub, y, a)) false else { mapInsert(sub, y, a); true },
-        (TyComp(b1, a1), TyComp(b2, a2)) -> overlapUnify(sub, b1, b2) && overlapUnify(sub, a1, a2),
-        (TyTuple(es1), TyTuple(es2)) -> overlapUnifyLists(sub, es1, es2),
-        (TyArr(m1, ps1, r1), TyArr(m2, ps2, r2)) ->
-            overlapUnify(sub, m1, m2) && overlapUnifyLists(sub, ps1, ps2) && overlapUnify(sub, r1, r2),
-        _ -> false,
-    }
-}
-
 def instancesOverlap(ts1: List Type, ts2: List Type): Bool = {
     let sub: Map String Type = mapNew();
     overlapUnifyLists(sub, renameTypeListForOverlap(ts1, "$ovL_"), renameTypeListForOverlap(ts2, "$ovR_"))
 }
-
-def overlapZonk(sub: Map String Type, ty: Type): Type =
-    mapChildren(overlapResolve(sub, ty), t -> overlapZonk(sub, t))
-
-def overlapZonkList(sub: Map String Type, ts: List Type): List Type =
-    listMap(ts, t -> overlapZonk(sub, t))
 
 def projectFunDepArgs(paramNames: List String, args: List Type, wanted: List String): List Type = {
     let pmap = buildPairMap(paramNames, args);
@@ -1858,27 +1572,16 @@ def projectFunDepArgs(paramNames: List String, args: List Type, wanted: List Str
 def checkFunDepCoherencePair(cinfo: ConceptInfo, ts1: List Type, ts2: List Type): Option FunDep = {
     let r1 = renameTypeListForOverlap(ts1, "$ovL_");
     let r2 = renameTypeListForOverlap(ts2, "$ovR_");
-    let cur = cell cinfo.fundeps;
-    let conflict: Cell (Option FunDep) = cell None;
-    while (match (@cur, @conflict) { (Cons(_, _), None) -> true, _ -> false }) {
-        match @cur {
-            Cons(fd, r) -> {
-                let lhs1 = projectFunDepArgs(cinfo.typeParams, r1, fd.fdLhs);
-                let lhs2 = projectFunDepArgs(cinfo.typeParams, r2, fd.fdLhs);
-                let sub: Map String Type = mapNew();
-                if (overlapUnifyLists(sub, lhs1, lhs2)) {
-                    let rhs1 = overlapZonkList(sub, projectFunDepArgs(cinfo.typeParams, r1, fd.fdRhs));
-                    let rhs2 = overlapZonkList(sub, projectFunDepArgs(cinfo.typeParams, r2, fd.fdRhs));
-                    if (!typeListsEqual(rhs1, rhs2)) {
-                        conflict <- Some(fd)
-                    }
-                };
-                cur <- r
-            },
-            Nil -> (),
-        }
-    };
-    @conflict
+    findMap(cinfo.fundeps, (fd: FunDep) -> {
+        let lhs1 = projectFunDepArgs(cinfo.typeParams, r1, fd.fdLhs);
+        let lhs2 = projectFunDepArgs(cinfo.typeParams, r2, fd.fdLhs);
+        let sub: Map String Type = mapNew();
+        if (overlapUnifyLists(sub, lhs1, lhs2)) {
+            let rhs1 = overlapZonkList(sub, projectFunDepArgs(cinfo.typeParams, r1, fd.fdRhs));
+            let rhs2 = overlapZonkList(sub, projectFunDepArgs(cinfo.typeParams, r2, fd.fdRhs));
+            if (!typeListsEqual(rhs1, rhs2)) Some(fd) else None
+        } else None
+    })
 }
 
 def checkInstanceOverlap(
@@ -1887,251 +1590,194 @@ def checkInstanceOverlap(
     cinfo: ConceptInfo,
     newArgs: List Type,
     sp: Span
-): Result Void String = {
-    let cur = cell existingInsts;
-    while (match @cur { Nil -> false, _ -> true }) {
-        match @cur {
-            Cons(inst, r) -> {
-                if (inst.conceptName == cname) {
-                    if (instancesOverlap(inst.targetTypes, newArgs)) {
-                        returnPatErr(
-                            sp,
-                            "Overlapping instance for concept '" + prettySymbolName(cname) + "' ("
-                                + joinTypeListStr(newArgs) + ") conflicts with existing instance ("
-                                + joinTypeListStr(inst.targetTypes) + ")"
-                        )?
-                    } else match checkFunDepCoherencePair(cinfo, inst.targetTypes, newArgs) {
-                        Some(fd) -> returnPatErr(
-                            sp,
-                            "Functional dependency conflict for concept '" + prettySymbolName(cname) + "' ("
-                                + joinTypeListStr(newArgs) + ") conflicts with existing instance ("
-                                + joinTypeListStr(inst.targetTypes) + ") on "
-                                + strJoin(fd.fdLhs, " ") + " -> " + strJoin(fd.fdRhs, " ")
-                        )?,
-                        None -> (),
-                    }
-                };
-                cur <- r
-            },
-            Nil -> (),
+): Result Void String =
+    tryForEach(existingInsts, (inst: InstanceInfo) ->
+        if (inst.conceptName != cname) Ok(())
+        else if (instancesOverlap(inst.targetTypes, newArgs)) {
+            returnPatErr(
+                sp,
+                "Overlapping instance for concept '" + prettySymbolName(cname) + "' ("
+                    + joinTypeListStr(newArgs) + ") conflicts with existing instance ("
+                    + joinTypeListStr(inst.targetTypes) + ")"
+            )
+        } else match checkFunDepCoherencePair(cinfo, inst.targetTypes, newArgs) {
+            Some(fd) -> returnPatErr(
+                sp,
+                "Functional dependency conflict for concept '" + prettySymbolName(cname) + "' ("
+                    + joinTypeListStr(newArgs) + ") conflicts with existing instance ("
+                    + joinTypeListStr(inst.targetTypes) + ") on "
+                    + strJoin(fd.fdLhs, " ") + " -> " + strJoin(fd.fdRhs, " ")
+            ),
+            None -> Ok(()),
         }
-    };
-    Ok(())
-}
+    )
 
 pub def inferPass4Instances(ctx: InferCtx, rawDefs: List Def): Result (List Def) String = {
     // Pass 4a: Validate, expand, kind-check and collect all instance headers first so
     // Generic deriving sees every `Field`/`Ctor` instance regardless of declaration order.
     let pendingRev: Cell (List PendingInstance) = cell Nil;
-    let cur4a = cell rawDefs;
-    while (match @cur4a { Nil -> false, _ -> true }) {
-        match @cur4a {
-            Cons(d, r) -> {
-                match d.item {
-                    ItInstance(cname, rawArgs, constraints, impls) -> {
-                        if (cname == "$builtin.KnownLabel") {
-                            returnPatErr(d.dpos, "Cannot define manual instance of built-in concept 'KnownLabel'; it is discharged automatically by the compiler for 'Field' and 'Ctor' labels")?
+    tryForEach(rawDefs, (d: Def) -> match d.item {
+        ItInstance(cname, rawArgs, constraints, impls) -> {
+            if (cname == "$builtin.KnownLabel") {
+                returnPatErr(d.dpos, "Cannot define manual instance of built-in concept 'KnownLabel'; it is discharged automatically by the compiler for 'Field' and 'Ctor' labels")?
+            };
+            match mapGet(ctx.conceptReg, cname) {
+                None -> returnPatErr(d.dpos, "Unknown concept '" + cname + "' in instance"),
+                Some(cinfo) -> {
+                    if (listLen(rawArgs) != listLen(cinfo.typeParams)) {
+                        returnPatErr(d.dpos, "Concept '" + cname + "' arity mismatch")?
+                    };
+                    let expArgs = expandTypeListInner(ctx, rawArgs, Nil, d.dpos)?;
+                    let instCs = expandConstraintList(ctx, constraints, d.dpos)?;
+
+                    // Kind-check instance target arguments & constraints
+                    let instTvKinds: Map String Kind = mapNew();
+                    checkConstraintsKinds(ctx, instCs, instTvKinds, d.dpos)?;
+                    let pinnedArgsRev = cell Nil;
+                    tryZipForEach(expArgs, cinfo.paramKinds, (ta, pk) -> {
+                        let ak = inferTypeKind(ctx, ta, instTvKinds, d.dpos)?;
+                        unifyKinds(ctx.kindSubst, ak, pk, d.dpos)?;
+                        let fixedTa = match zonkKind(ctx.kindSubst, pk) {
+                            KArr(_, _) -> pinHeadAdtModeToLocal(ctx.modeAdtSet, ta),
+                            _ -> ta,
                         };
-                        match mapGet(ctx.conceptReg, cname) {
-                            None -> returnPatErr(d.dpos, "Unknown concept '" + cname + "' in instance")?,
-                            Some(cinfo) -> {
-                                if (listLen(rawArgs) != listLen(cinfo.typeParams)) {
-                                    returnPatErr(d.dpos, "Concept '" + cname + "' arity mismatch")?
-                                };
-                                let expArgs = expandTypeListInner(ctx, rawArgs, Nil, d.dpos)?;
-                                let instCs = expandConstraintList(ctx, constraints, d.dpos)?;
+                        pinnedArgsRev <- Cons(fixedTa, @pinnedArgsRev);
+                        Ok(())
+                    })?;
+                    let expArgsFinal = listRev(@pinnedArgsRev);
 
-                                // Kind-check instance target arguments & constraints
-                                let instTvKinds: Map String Kind = mapNew();
-                                checkConstraintsKinds(ctx, instCs, instTvKinds, d.dpos)?;
-                                let pinnedArgsRev = cell Nil;
-                                let caKind = cell expArgs;
-                                let cpkKind = cell cinfo.paramKinds;
-                                while (match @caKind { Nil -> false, _ -> true }) {
-                                    match (@caKind, @cpkKind) {
-                                        (Cons(ta, ra), Cons(pk, rk)) -> {
-                                            let ak = inferTypeKind(ctx, ta, instTvKinds, d.dpos)?;
-                                            unifyKinds(ctx.kindSubst, ak, pk, d.dpos)?;
-                                            let zpk = zonkKind(ctx.kindSubst, pk);
-                                            let fixedTa = match zpk {
-                                                KArr(_, _) -> pinHeadAdtModeToLocal(ctx.modeAdtSet, ta),
-                                                _ -> ta,
-                                            };
-                                            pinnedArgsRev <- Cons(fixedTa, @pinnedArgsRev);
-                                            caKind <- ra;
-                                            cpkKind <- rk
-                                        },
-                                        _ -> caKind <- Nil,
-                                    }
-                                };
-                                let expArgsFinal = listRev(@pinnedArgsRev);
+                    let instTvs = foldl(instCs, collectFtvsInTypeList(expArgsFinal), (acc, c: ConstraintSpec) ->
+                        foldl(collectFtvsInTypeList(c.typeArgs), acc, addUniqueStr)
+                    );
 
-                                let instTvs0 = collectFtvsInTypeList(expArgsFinal);
-                                let instTvs = foldl(instCs, instTvs0, (acc, c: ConstraintSpec) ->
-                                    foldl(collectFtvsInTypeList(c.typeArgs), acc, addUniqueStr)
-                                );
-
-                                pendingRev <- Cons(PendingInstance {
-                                    piDef: d,
-                                    piConceptName: cname,
-                                    piConceptInfo: cinfo,
-                                    piArgs: expArgsFinal,
-                                    piTvs: instTvs,
-                                    piConstraints: instCs,
-                                    piImpls: impls,
-                                }, @pendingRev)
-                            },
-                        }
-                    },
-                    _ -> (),
-                };
-                cur4a <- r
-            },
-            Nil -> (),
-        }
-    };
+                    pendingRev <- Cons(PendingInstance {
+                        piDef: d,
+                        piConceptName: cname,
+                        piConceptInfo: cinfo,
+                        piArgs: expArgsFinal,
+                        piTvs: instTvs,
+                        piConstraints: instCs,
+                        piImpls: impls,
+                    }, @pendingRev);
+                    Ok(())
+                },
+            }
+        },
+        _ -> Ok(()),
+    })?;
 
     // Pass 4b: Synthesize concrete/generic method `Def`s & register instances with full visibility
     let pendingList = listRev(@pendingRev);
     let synthDefsRev = cell Nil;
     let userInstListRev = cell Nil;
-    let cur4 = cell pendingList;
-    while (match @cur4 { Nil -> false, _ -> true }) {
-        match @cur4 {
-            Cons(pi, r) -> {
-                let d = pi.piDef;
-                let cname = pi.piConceptName;
-                let cinfo = pi.piConceptInfo;
-                let expArgsFinal = pi.piArgs;
-                let instTvs = pi.piTvs;
-                let instCs = pi.piConstraints;
-                let impls = pi.piImpls;
+    tryForEach(pendingList, (pi: PendingInstance) -> {
+        let d = pi.piDef;
+        let cname = pi.piConceptName;
+        let cinfo = pi.piConceptInfo;
+        let expArgsFinal = pi.piArgs;
+        let instTvs = pi.piTvs;
+        let instCs = pi.piConstraints;
+        let impls = pi.piImpls;
 
-                let mangledArgs = joinMangledTypes(expArgsFinal, "_");
-                let paramSub = buildPairMap(cinfo.typeParams, expArgsFinal);
-                let implMap: Map String String = mapNew();
+        let mangledArgs = joinMangledTypes(expArgsFinal, "_");
+        let paramSub = buildPairMap(cinfo.typeParams, expArgsFinal);
+        let implMap: Map String String = mapNew();
 
-                let effectiveImpls = match impls {
-                    Nil ->
-                        if (allConceptMethodsHaveDefaults(cinfo)) Nil
-                        else synthesizeDerivedMethodImpls(ctx, pendingList, cname, cinfo, expArgsFinal, d.dpos)?,
-                    _ -> impls,
-                };
-                let cu = cell effectiveImpls;
-                while (match @cu { Nil -> false, _ -> true }) {
-                    match @cu {
-                        Cons(mi, ru) -> {
-                            if (!conceptHasMatchingMethod(cinfo.methods, mi.implName)) {
-                                if (cname == "Eq" && mi.implName == "$op$bang_eq") {
-                                    warnDeprecatedOnce(
-                                        ctx,
-                                        mi.implBody.pos,
-                                        "eq_ne_method",
-                                        "method '(!=)' in 'instance Eq' is redundant and ignored",
-                                        "remove 'def (!=)'; '!=' is derived automatically from '=='"
-                                    )
-                                } else {
-                                    returnPatErr(mi.implBody.pos, "Instance of '" + cname + "' defines unknown method '" + mi.implName + "'")?
-                                }
-                            };
-                            cu <- ru
+        let effectiveImpls = match impls {
+            Nil ->
+                if (allConceptMethodsHaveDefaults(cinfo)) Nil
+                else synthesizeDerivedMethodImpls(ctx, pendingList, cname, cinfo, expArgsFinal, d.dpos)?,
+            _ -> impls,
+        };
+        tryForEach(effectiveImpls, (mi: MethodImpl) ->
+            if (conceptHasMatchingMethod(cinfo.methods, mi.implName)) Ok(())
+            else if (cname == "Eq" && mi.implName == "$op$bang_eq") {
+                warnDeprecatedOnce(
+                    ctx,
+                    mi.implBody.pos,
+                    "eq_ne_method",
+                    "method '(!=)' in 'instance Eq' is redundant and ignored",
+                    "remove 'def (!=)'; '!=' is derived automatically from '=='"
+                );
+                Ok(())
+            } else returnPatErr(mi.implBody.pos, "Instance of '" + cname + "' defines unknown method '" + mi.implName + "'")
+        )?;
+        tryForEach(cinfo.methods, entry -> {
+            let (expectedName, expectedScm) = entry;
+            let resolvedBodyOpt: Option (Form, String) = match findMatchingMethodImpl(effectiveImpls, expectedName) {
+                Some(mi) -> Some((mi.implBody, modulePrefixOf(d.ident))),
+                None -> match mapGet(cinfo.defaultImpls, expectedName) {
+                    Some(defBody) -> Some((substFormTypeAnnotations(defBody, paramSub), modulePrefixOf(cname))),
+                    None -> None,
+                },
+            };
+            match resolvedBodyOpt {
+                None -> returnPatErr(d.dpos, "Instance of '" + cname + "' missing method '" + expectedName + "'"),
+                Some((implBodyForm, ownerMod)) -> {
+                    let mangledFn = "__inst_" + replaceDots(cname) + "_" + mangledArgs + "_" + expectedName;
+                    mapInsert(implMap, expectedName, mangledFn);
+                    mapInsert(ctx.defModOwner, mangledFn, ownerMod);
+                    let instBodyTy = applyExplicitSubst(schemeBody(expectedScm), paramSub);
+                    let tvList = foldl(ftvOrdered(instBodyTy), instTvs, addUniqueStr);
+                    let mScm = match tvList {
+                        Nil -> ScmMono(instBodyTy),
+                        _ -> match instCs {
+                            Nil -> ScmPoly(tvList, instBodyTy),
+                            _ -> ScmPolyConstrained(tvList, instCs, instBodyTy),
                         },
-                        Nil -> (),
-                    }
-                };
-                let cm = cell cinfo.methods;
-                while (match @cm { Nil -> false, _ -> true }) {
-                    match @cm {
-                        Cons((expectedName, expectedScm), rm) -> {
-                            let resolvedBodyOpt: Option (Form, String) = match findMatchingMethodImpl(effectiveImpls, expectedName) {
-                                Some(mi) -> Some((mi.implBody, modulePrefixOf(d.ident))),
-                                None -> match mapGet(cinfo.defaultImpls, expectedName) {
-                                    Some(defBody) -> Some((substFormTypeAnnotations(defBody, paramSub), modulePrefixOf(cname))),
-                                    None -> None,
-                                },
-                            };
-                            match resolvedBodyOpt {
-                                None -> returnPatErr(d.dpos, "Instance of '" + cname + "' missing method '" + expectedName + "'")?,
-                                Some((implBodyForm, ownerMod)) -> {
-                                    let mangledFn = "__inst_" + replaceDots(cname) + "_" + mangledArgs + "_" + expectedName;
-                                    mapInsert(implMap, expectedName, mangledFn);
-                                    mapInsert(ctx.defModOwner, mangledFn, ownerMod);
-                                    let instBodyTy = applyExplicitSubst(schemeBody(expectedScm), paramSub);
-                                    let tvList = foldl(ftvOrdered(instBodyTy), instTvs, addUniqueStr);
-                                    let mScm = match tvList {
-                                        Nil -> ScmMono(instBodyTy),
-                                        _ -> match instCs {
-                                            Nil -> ScmPoly(tvList, instBodyTy),
-                                            _ -> ScmPolyConstrained(tvList, instCs, instBodyTy),
-                                        },
-                                    };
-                                    let bform = MkForm {
-                                        pos: implBodyForm.pos,
-                                        ty: implBodyForm.ty,
-                                        annot: Some(mScm),
-                                        node: implBodyForm.node,
-                                    };
-                                    synthDefsRev <- Cons(MkDef {
-                                        ident: mangledFn,
-                                        dpos: d.dpos,
-                                        vis: VisPublic,
-                                        attrs: Nil,
-                                        item: ItForm(bform),
-                                    }, @synthDefsRev)
-                                },
-                            };
-                            cm <- rm
-                        },
-                        Nil -> (),
-                    }
-                };
+                    };
+                    let bform = MkForm {
+                        pos: implBodyForm.pos,
+                        ty: implBodyForm.ty,
+                        annot: Some(mScm),
+                        node: implBodyForm.node,
+                    };
+                    synthDefsRev <- Cons(MkDef {
+                        ident: mangledFn,
+                        dpos: d.dpos,
+                        vis: VisPublic,
+                        attrs: Nil,
+                        item: ItForm(bform),
+                    }, @synthDefsRev);
+                    Ok(())
+                },
+            }
+        })?;
 
-                // Coherence / overlap check against all previously registered instances (builtin + user)
-                checkInstanceOverlap(@ctx.instanceReg, cname, cinfo, expArgsFinal, d.dpos)?;
+        // Coherence / overlap check against all previously registered instances (builtin + user)
+        checkInstanceOverlap(@ctx.instanceReg, cname, cinfo, expArgsFinal, d.dpos)?;
 
-                let instInfo = MkInstanceInfo {
-                    conceptName: cname,
-                    typeParams: instTvs,
-                    constraints: instCs,
-                    targetTypes: expArgsFinal,
-                    methodImpls: implMap,
-                };
-                ctx.instanceReg <- Cons(instInfo, @ctx.instanceReg);
-                userInstListRev <- Cons((instInfo, d.dpos), @userInstListRev);
-                cur4 <- r
-            },
-            Nil -> (),
-        }
-    };
+        let instInfo = MkInstanceInfo {
+            conceptName: cname,
+            typeParams: instTvs,
+            constraints: instCs,
+            targetTypes: expArgsFinal,
+            methodImpls: implMap,
+        };
+        ctx.instanceReg <- Cons(instInfo, @ctx.instanceReg);
+        userInstListRev <- Cons((instInfo, d.dpos), @userInstListRev);
+        Ok(())
+    })?;
 
     // Pass 4.5: Verify every user instance satisfies all superclass instances
-    let cur4b = cell (listRev(@userInstListRev));
-    while (match @cur4b { Nil -> false, _ -> true }) {
-        match @cur4b {
-            Cons((instInfo, sp), r) -> {
-                match mapGet(ctx.conceptReg, instInfo.conceptName) {
-                    Some(cinfo) -> match cinfo.superclasses {
-                        Nil -> (),
-                        supers -> {
-                            let paramSub = buildPairMap(cinfo.typeParams, instInfo.targetTypes);
-                            let supRes: Cell (List WantedConstraint) = cell Nil;
-                            dischargeSubConstraints(ctx, supers, paramSub, sp, instInfo.constraints, supRes, 0)?;
-                            match @supRes {
-                                Cons(unmet, _) -> {
-                                    returnPatErr(sp, "Instance '" + prettySymbolName(instInfo.conceptName) + "' is missing superclass instance '" + prettySymbolName(unmet.wcConcept) + "' for (" + joinTypeListStr(unmet.wcArgs) + ")")?;
-                                    ()
-                                },
-                                Nil -> (),
-                            }
-                        },
-                    },
-                    None -> (),
-                };
-                cur4b <- r
+    tryForEach(listRev(@userInstListRev), (entry: (InstanceInfo, Span)) -> {
+        let (instInfo, sp) = entry;
+        match mapGet(ctx.conceptReg, instInfo.conceptName) {
+            Some(cinfo) -> match cinfo.superclasses {
+                Nil -> Ok(()),
+                supers -> {
+                    let paramSub = buildPairMap(cinfo.typeParams, instInfo.targetTypes);
+                    let supRes: Cell (List WantedConstraint) = cell Nil;
+                    dischargeSubConstraints(ctx, supers, paramSub, sp, instInfo.constraints, supRes, 0)?;
+                    match @supRes {
+                        Cons(unmet, _) -> returnPatErr(sp, "Instance '" + prettySymbolName(instInfo.conceptName) + "' is missing superclass instance '" + prettySymbolName(unmet.wcConcept) + "' for (" + joinTypeListStr(unmet.wcArgs) + ")"),
+                        Nil -> Ok(()),
+                    }
+                },
             },
-            Nil -> (),
+            None -> Ok(()),
         }
-    };
+    })?;
 
     Ok(listRev(@synthDefsRev))
 }

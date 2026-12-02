@@ -2,26 +2,20 @@
 
 use std.option.{Option, Some, None}
 use std.result.{Result, Ok, Err}
-use std.list.{listRev, listAppend}
+use std.control.{Foldable, tryForEach}
+use std.list.listRev
 use std.vec.{Vec, vecNew, vecPush, vecPop, vecLen, vecGetOr}
 use std.buf.{StringBuf, bufNew, bufPushByte, bufPushStr, bufToString}
 use std.char.{isDigitByte, isIdentStartByte, isIdentContByte, isUpperByte, isLowerByte}
-use std.str.{strStartsWith, strEndsWith, intToStr}
-use std.path.pathJoin
-use sys.fs.{fileExists, isDir, readFile, readDir}
+use std.str.strStartsWith
+use sys.fs.{fileExists, isDir, readFile, writeFileAtomic}
 use sys.io.{print, eprintLn}
 use ast.sortUniqueStrings
-use lexer.isOpByte
+use lexer.{isOpByte, isRadixDigitByte, isKeywordWord, hasNumSuffix, scanOpEnd, isStandaloneQuestion}
 use diag.{diagReset, diagRegisterFile}
 use parser.parseFileModuleInFile
 use pkg.findProjectRoot
 use doc.collectGsaFilesRec
-
-extern "gs_sys_write_atomic" def c_fmt_write_atomic(path: String, buf: String, len: Int64, mode: Int32): Int32
-
-def writeFileAtomicSafe(path: String, content: String): Result Void String =
-    if (c_fmt_write_atomic(path, content, intToI64(strLen(content)), -1i32) == 0i32) Ok(())
-    else Err("failed to atomically write file: " + path)
 
 // ============================================================================
 // Lossless Token Stream (Preserving Comments, Raw Literals, Shebang, Newlines)
@@ -60,29 +54,6 @@ def emptyFTok(): FTok = MkFTok { kind: FtNewline, raw: "" }
 def isContractClauseWord(w: String): Bool =
     w == "requires" || w == "ensures" || w == "invariant" || w == "decreases"
 
-def isKeywordWord(w: String): Bool =
-    w == "def"
-    || w == "extern"
-    || w == "if"
-    || w == "else"
-    || w == "while"
-    || w == "let"
-    || w == "in"
-    || w == "type"
-    || w == "data"
-    || w == "match"
-    || w == "concept"
-    || w == "instance"
-    || w == "forall"
-    || w == "pub"
-    || w == "use"
-    || w == "mod"
-    || w == "open"
-    || w == "as"
-    || w == "true"
-    || w == "false"
-    || w == "Void"
-
 def isTriviaTok(t: FTok): Bool = match t.kind {
     FtLineComment -> true,
     FtBlockComment -> true,
@@ -91,16 +62,18 @@ def isTriviaTok(t: FTok): Bool = match t.kind {
     _ -> false,
 }
 
-def isRadixDigit(b: Int, radix: Int): Bool =
-    if (radix == 16) {
-        (b >= 48 && b <= 57) || (b >= 65 && b <= 70) || (b >= 97 && b <= 102)
-    } else if (radix == 8) {
-        b >= 48 && b <= 55
-    } else if (radix == 2) {
-        b == 48 || b == 49
-    } else {
-        isDigitByte(b)
-    }
+def singleCharFTok(b: Int): Option FTok = match b {
+    40 -> Some(MkFTok { kind: FtLParen, raw: "(" }),
+    41 -> Some(MkFTok { kind: FtRParen, raw: ")" }),
+    123 -> Some(MkFTok { kind: FtLBrace, raw: "{" }),
+    125 -> Some(MkFTok { kind: FtRBrace, raw: "}" }),
+    91 -> Some(MkFTok { kind: FtLBracket, raw: "[" }),
+    93 -> Some(MkFTok { kind: FtRBracket, raw: "]" }),
+    44 -> Some(MkFTok { kind: FtComma, raw: "," }),
+    59 -> Some(MkFTok { kind: FtSemi, raw: ";" }),
+    46 -> Some(MkFTok { kind: FtDot, raw: "." }),
+    _ -> None,
+}
 
 def trimTrailingSpaces(src: String, start: Int, end: Int): String = {
     let e = cell end;
@@ -169,143 +142,106 @@ def lexForFmt(src: String): Vec FTok = {
             };
             if (!@closed) i <- len;
             vecPush(out, MkFTok { kind: FtBlockComment, raw: normalizeBlockComment(src, start, @i) })
-        } else if (b == 40) {
-            i <- start + 1;
-            vecPush(out, MkFTok { kind: FtLParen, raw: "(" })
-        } else if (b == 41) {
-            i <- start + 1;
-            vecPush(out, MkFTok { kind: FtRParen, raw: ")" })
-        } else if (b == 123) {
-            i <- start + 1;
-            vecPush(out, MkFTok { kind: FtLBrace, raw: "{" })
-        } else if (b == 125) {
-            i <- start + 1;
-            vecPush(out, MkFTok { kind: FtRBrace, raw: "}" })
-        } else if (b == 91) {
-            i <- start + 1;
-            vecPush(out, MkFTok { kind: FtLBracket, raw: "[" })
-        } else if (b == 93) {
-            i <- start + 1;
-            vecPush(out, MkFTok { kind: FtRBracket, raw: "]" })
-        } else if (b == 44) {
-            i <- start + 1;
-            vecPush(out, MkFTok { kind: FtComma, raw: "," })
-        } else if (b == 59) {
-            i <- start + 1;
-            vecPush(out, MkFTok { kind: FtSemi, raw: ";" })
-        } else if (b == 46) {
-            i <- start + 1;
-            vecPush(out, MkFTok { kind: FtDot, raw: "." })
-        } else if (isIdentStartByte(b)) {
-            i <- start + 1;
-            while (@i < len && isIdentContByte(strByteAt(src, @i))) {
-                i <- @i + 1
-            };
-            let word = strSlice(src, start, @i);
-            let k = if (isKeywordWord(word)) FtKeyword else FtIdent;
-            vecPush(out, MkFTok { kind: k, raw: word })
-        } else if (isDigitByte(b)) {
-            let radix =
-                if (b == 48 && start + 1 < len) {
-                    let b1 = strByteAt(src, start + 1);
-                    if (b1 == 120 || b1 == 88) 16
-                    else if (b1 == 111 || b1 == 79) 8
-                    else if (b1 == 98 || b1 == 66) 2
-                    else 10
-                } else 10;
-            if (radix != 10) {
-                i <- start + 2;
-                while (@i < len && (isRadixDigit(strByteAt(src, @i), radix) || strByteAt(src, @i) == 95)) {
-                    i <- @i + 1
-                };
-                if (@i + 3 <= len && strByteAt(src, @i) == 105 && ((strByteAt(src, @i + 1) == 54 && strByteAt(src, @i + 2) == 52) || (strByteAt(src, @i + 1) == 51 && strByteAt(src, @i + 2) == 50)) && (@i + 3 == len || !isIdentContByte(strByteAt(src, @i + 3)))) {
-                    i <- @i + 3
-                };
-                vecPush(out, MkFTok { kind: FtInt, raw: strSlice(src, start, @i) })
-            } else {
+        } else match singleCharFTok(b) {
+            Some(ft) -> {
                 i <- start + 1;
-                while (@i < len && (isDigitByte(strByteAt(src, @i)) || strByteAt(src, @i) == 95)) {
+                vecPush(out, ft)
+            },
+            None -> if (isIdentStartByte(b)) {
+                i <- start + 1;
+                while (@i < len && isIdentContByte(strByteAt(src, @i))) {
                     i <- @i + 1
                 };
-                let isFloat = cell false;
-                if (@i + 1 < len && strByteAt(src, @i) == 46 && isDigitByte(strByteAt(src, @i + 1))) {
-                    isFloat <- true;
-                    i <- @i + 1;
+                let word = strSlice(src, start, @i);
+                let k = if (isKeywordWord(word)) FtKeyword else FtIdent;
+                vecPush(out, MkFTok { kind: k, raw: word })
+            } else if (isDigitByte(b)) {
+                let radix =
+                    if (b == 48 && start + 1 < len) {
+                        let b1 = strByteAt(src, start + 1);
+                        if (b1 == 120 || b1 == 88) 16
+                        else if (b1 == 111 || b1 == 79) 8
+                        else if (b1 == 98 || b1 == 66) 2
+                        else 10
+                    } else 10;
+                if (radix != 10) {
+                    i <- start + 2;
+                    while (@i < len && (isRadixDigitByte(strByteAt(src, @i), radix) || strByteAt(src, @i) == 95)) {
+                        i <- @i + 1
+                    };
+                    if (hasNumSuffix(src, len, @i, 105, 54, 52) || hasNumSuffix(src, len, @i, 105, 51, 50)) {
+                        i <- @i + 3
+                    };
+                    vecPush(out, MkFTok { kind: FtInt, raw: strSlice(src, start, @i) })
+                } else {
+                    i <- start + 1;
                     while (@i < len && (isDigitByte(strByteAt(src, @i)) || strByteAt(src, @i) == 95)) {
                         i <- @i + 1
                     };
-                    if (@i < len && (strByteAt(src, @i) == 101 || strByteAt(src, @i) == 69)) {
-                        let expSave = @i;
-                        i <- expSave + 1;
-                        if (@i < len && (strByteAt(src, @i) == 43 || strByteAt(src, @i) == 45)) {
-                            i <- @i + 1
-                        };
-                        let dStart = @i;
+                    let isFloat = cell false;
+                    if (@i + 1 < len && strByteAt(src, @i) == 46 && isDigitByte(strByteAt(src, @i + 1))) {
+                        isFloat <- true;
+                        i <- @i + 1;
                         while (@i < len && (isDigitByte(strByteAt(src, @i)) || strByteAt(src, @i) == 95)) {
                             i <- @i + 1
                         };
-                        if (@i == dStart) i <- expSave
-                    }
-                };
-                if (@i + 3 <= len && (@i + 3 == len || !isIdentContByte(strByteAt(src, @i + 3)))) {
-                    let s0 = strByteAt(src, @i);
-                    let s1 = strByteAt(src, @i + 1);
-                    let s2 = strByteAt(src, @i + 2);
-                    if (s0 == 102 && s1 == 51 && s2 == 50) {
+                        if (@i < len && (strByteAt(src, @i) == 101 || strByteAt(src, @i) == 69)) {
+                            let expSave = @i;
+                            i <- expSave + 1;
+                            if (@i < len && (strByteAt(src, @i) == 43 || strByteAt(src, @i) == 45)) {
+                                i <- @i + 1
+                            };
+                            let dStart = @i;
+                            while (@i < len && (isDigitByte(strByteAt(src, @i)) || strByteAt(src, @i) == 95)) {
+                                i <- @i + 1
+                            };
+                            if (@i == dStart) i <- expSave
+                        }
+                    };
+                    if (hasNumSuffix(src, len, @i, 102, 51, 50)) {
                         isFloat <- true;
                         i <- @i + 3
-                    } else if (!@isFloat && s0 == 105 && ((s1 == 54 && s2 == 52) || (s1 == 51 && s2 == 50))) {
+                    } else if (!@isFloat && (hasNumSuffix(src, len, @i, 105, 54, 52) || hasNumSuffix(src, len, @i, 105, 51, 50))) {
                         i <- @i + 3
+                    };
+                    let k = if (@isFloat) FtFloat else FtInt;
+                    vecPush(out, MkFTok { kind: k, raw: strSlice(src, start, @i) })
+                }
+            } else if (b == 34) {
+                i <- start + 1;
+                let doneStr = cell false;
+                while (@i < len && !@doneStr) {
+                    let cur = @i;
+                    let ch = strByteAt(src, cur);
+                    if (ch == 34) {
+                        i <- cur + 1;
+                        doneStr <- true
+                    } else if (ch == 92 && cur + 1 < len) {
+                        i <- cur + 2
+                    } else {
+                        i <- cur + 1
                     }
                 };
-                let k = if (@isFloat) FtFloat else FtInt;
-                vecPush(out, MkFTok { kind: k, raw: strSlice(src, start, @i) })
-            }
-        } else if (b == 34) {
-            i <- start + 1;
-            let doneStr = cell false;
-            while (@i < len && !@doneStr) {
-                let cur = @i;
-                let ch = strByteAt(src, cur);
-                if (ch == 34) {
-                    i <- cur + 1;
-                    doneStr <- true
-                } else if (ch == 92 && cur + 1 < len) {
-                    i <- cur + 2
+                vecPush(out, MkFTok { kind: FtStr, raw: strSlice(src, start, @i) })
+            } else if (b == 39) {
+                if (start + 3 < len && strByteAt(src, start + 1) == 92 && strByteAt(src, start + 3) == 39) {
+                    i <- start + 4
+                } else if (start + 2 < len && strByteAt(src, start + 2) == 39) {
+                    i <- start + 3
                 } else {
-                    i <- cur + 1
-                }
-            };
-            vecPush(out, MkFTok { kind: FtStr, raw: strSlice(src, start, @i) })
-        } else if (b == 39) {
-            if (start + 3 < len && strByteAt(src, start + 1) == 92 && strByteAt(src, start + 3) == 39) {
-                i <- start + 4
-            } else if (start + 2 < len && strByteAt(src, start + 2) == 39) {
-                i <- start + 3
+                    i <- start + 1
+                };
+                vecPush(out, MkFTok { kind: FtChar, raw: strSlice(src, start, @i) })
+            } else if (isStandaloneQuestion(src, len, start)) {
+                i <- start + 1;
+                vecPush(out, MkFTok { kind: FtQuestion, raw: "?" })
+            } else if (isOpByte(b)) {
+                let end = scanOpEnd(src, len, start);
+                i <- end;
+                vecPush(out, MkFTok { kind: FtSym, raw: strSlice(src, start, end) })
             } else {
                 i <- start + 1
-            };
-            vecPush(out, MkFTok { kind: FtChar, raw: strSlice(src, start, @i) })
-        } else if (b == 63 && !(start + 1 < len && (strByteAt(src, start + 1) == 63 || strByteAt(src, start + 1) == 62 || strByteAt(src, start + 1) == 61 || strByteAt(src, start + 1) == 58))) {
-            i <- start + 1;
-            vecPush(out, MkFTok { kind: FtQuestion, raw: "?" })
-        } else if (isOpByte(b)) {
-            i <- start + 1;
-            let keepOp = cell true;
-            while (@i < len && @keepOp) {
-                let cur = @i;
-                let nb = strByteAt(src, cur);
-                if (nb == 47 && cur + 1 < len && (strByteAt(src, cur + 1) == 47 || strByteAt(src, cur + 1) == 42)) {
-                    keepOp <- false
-                } else if (isOpByte(nb)) {
-                    i <- cur + 1
-                } else {
-                    keepOp <- false
-                }
-            };
-            vecPush(out, MkFTok { kind: FtSym, raw: strSlice(src, start, @i) })
-        } else {
-            i <- start + 1
+            },
         }
     };
     out
@@ -438,21 +374,40 @@ data IndentFrame {
     },
 }
 
-def mkRootFrame(): IndentFrame = MkIndentFrame {
-    delim: 0,
-    baseIndent: 0,
-    bodyIndent: 0,
-    openedLine: -1,
-    isUseBrace: false,
-    isDataBrace: false,
-    isDataParen: false,
-    isConceptBrace: false,
-    isDefParamParen: false,
+def mkIndentFrame(
+    delim: Int,
+    baseIndent: Int,
+    bodyIndent: Int,
+    openedLine: Int,
+    isUseBrace: Bool,
+    isDataBrace: Bool,
+    isDataParen: Bool,
+    isConceptBrace: Bool,
+    isDefParamParen: Bool
+): IndentFrame = MkIndentFrame {
+    delim: delim,
+    baseIndent: baseIndent,
+    bodyIndent: bodyIndent,
+    openedLine: openedLine,
+    isUseBrace: isUseBrace,
+    isDataBrace: isDataBrace,
+    isDataParen: isDataParen,
+    isConceptBrace: isConceptBrace,
+    isDefParamParen: isDefParamParen,
     eqHanging: cell false,
     ifHanging: cell false,
     contHanging: cell false,
     typeHanging: cell false,
 }
+
+def mkRootFrame(): IndentFrame =
+    mkIndentFrame(0, 0, 0, -1, false, false, false, false, false)
+
+def popFrameBase(stack: Vec IndentFrame, baseOut: Cell Int): Bool =
+    if (vecLen(stack) > 1) match vecPop(stack) {
+        Some(fr) -> { baseOut <- fr.baseIndent; true },
+        None -> false,
+    } else false
 
 def clearHanging(f: IndentFrame): Void = {
     f.eqHanging <- false;
@@ -1101,14 +1056,8 @@ pub def formatSource(src: String): String = {
                     let t = vecGetOr(ln, @scanIdx, emptyFTok());
                     if (isTriviaTok(t)) {
                         scanIdx <- @scanIdx + 1
-                    } else if (isCloserTok(t) && vecLen(stack) > 1) {
-                        match vecPop(stack) {
-                            Some(fr) -> {
-                                poppedAny <- true;
-                                poppedBase <- fr.baseIndent
-                            },
-                            None -> (),
-                        };
+                    } else if (isCloserTok(t) && popFrameBase(stack, poppedBase)) {
+                        poppedAny <- true;
                         scanIdx <- @scanIdx + 1
                     } else {
                         leadDone <- true
@@ -1156,72 +1105,24 @@ pub def formatSource(src: String): String = {
                 while (@j < n) {
                     let t = vecGetOr(ln, @j, emptyFTok());
                     match t.kind {
-                        FtLBrace -> vecPush(stack, MkIndentFrame {
-                            delim: 123,
-                            baseIndent: @effectiveBase,
-                            bodyIndent: @effectiveBase + 1,
-                            openedLine: idx,
-                            isUseBrace: isUseLine,
-                            isDataBrace: isDataLine || stackTop(stack).isDataBrace,
-                            isDataParen: false,
-                            isConceptBrace: isConceptLine,
-                            isDefParamParen: false,
-                            eqHanging: cell false,
-                            ifHanging: cell false,
-                            contHanging: cell false,
-                            typeHanging: cell false,
-                        }),
+                        FtLBrace -> vecPush(stack, mkIndentFrame(
+                            123, @effectiveBase, @effectiveBase + 1, idx,
+                            isUseLine, isDataLine || stackTop(stack).isDataBrace, false, isConceptLine, false
+                        )),
                         FtLParen -> {
                             let curTop = stackTop(stack);
-                            vecPush(stack, MkIndentFrame {
-                                delim: 40,
-                                baseIndent: @effectiveBase,
-                                bodyIndent: @effectiveBase + 1,
-                                openedLine: idx,
-                                isUseBrace: false,
-                                isDataBrace: false,
-                                isDataParen: isDataLine || curTop.isDataBrace || curTop.isDataParen,
-                                isConceptBrace: false,
-                                isDefParamParen: isDefLine,
-                                eqHanging: cell false,
-                                ifHanging: cell false,
-                                contHanging: cell false,
-                                typeHanging: cell false,
-                            })
+                            vecPush(stack, mkIndentFrame(
+                                40, @effectiveBase, @effectiveBase + 1, idx,
+                                false, false, isDataLine || curTop.isDataBrace || curTop.isDataParen, false, isDefLine
+                            ))
                         },
-                        FtLBracket -> vecPush(stack, MkIndentFrame {
-                            delim: 91,
-                            baseIndent: @effectiveBase,
-                            bodyIndent: @effectiveBase + 1,
-                            openedLine: idx,
-                            isUseBrace: false,
-                            isDataBrace: false,
-                            isDataParen: false,
-                            isConceptBrace: false,
-                            isDefParamParen: false,
-                            eqHanging: cell false,
-                            ifHanging: cell false,
-                            contHanging: cell false,
-                            typeHanging: cell false,
-                        }),
-                        FtRBrace -> if (vecLen(stack) > 1) {
-                            match vecPop(stack) {
-                                Some(fr) -> effectiveBase <- fr.baseIndent,
-                                None -> (),
-                            }
-                        },
-                        FtRParen -> if (vecLen(stack) > 1) {
-                            match vecPop(stack) {
-                                Some(fr) -> effectiveBase <- fr.baseIndent,
-                                None -> (),
-                            }
-                        },
-                        FtRBracket -> if (vecLen(stack) > 1) {
-                            match vecPop(stack) {
-                                Some(fr) -> effectiveBase <- fr.baseIndent,
-                                None -> (),
-                            }
-                        },
+                        FtLBracket -> vecPush(stack, mkIndentFrame(
+                            91, @effectiveBase, @effectiveBase + 1, idx,
+                            false, false, false, false, false
+                        )),
+                        FtRBrace -> { let _ = popFrameBase(stack, effectiveBase); () },
+                        FtRParen -> { let _ = popFrameBase(stack, effectiveBase); () },
+                        FtRBracket -> { let _ = popFrameBase(stack, effectiveBase); () },
                         FtSym -> if (t.raw == "=") sawEqOnLine <- true,
                         _ -> (),
                     };
@@ -1305,30 +1206,12 @@ def collectTargetFiles(paths: List String): Result (List String) String = {
             Ok(sortUniqueStrings(@acc))
         },
         _ -> {
-            let cur = cell paths;
-            let errOpt: Cell (Option String) = cell None;
-            while (match @cur { Nil -> false, _ -> match @errOpt { None -> true, Some(_) -> false } }) {
-                match @cur {
-                    Cons(p, r) -> {
-                        if (isDir(p)) {
-                            match collectGsaFilesRec(p, true, true, false, acc) {
-                                Ok(_) -> (),
-                                Err(e) -> errOpt <- Some(e),
-                            }
-                        } else if (fileExists(p)) {
-                            acc <- Cons(p, @acc)
-                        } else {
-                            errOpt <- Some("path not found: '" + p + "'")
-                        };
-                        cur <- r
-                    },
-                    Nil -> (),
-                }
-            };
-            match @errOpt {
-                Some(e) -> Err(e),
-                None -> Ok(sortUniqueStrings(@acc)),
-            }
+            tryForEach(paths, p ->
+                if (isDir(p)) collectGsaFilesRec(p, true, true, false, acc)
+                else if (fileExists(p)) { acc <- Cons(p, @acc); Ok(()) }
+                else Err("path not found: '" + p + "'")
+            )?;
+            Ok(sortUniqueStrings(@acc))
         },
     }
 }
@@ -1352,77 +1235,47 @@ pub def cmdFmt(args: List String): Result Int String = {
     let writeMode = cell false;
     let stdoutMode = cell false;
     let pathsRev: Cell (List String) = cell Nil;
-    let errOpt: Cell (Option String) = cell None;
 
-    let cur = cell args;
-    while (match @cur { Nil -> false, _ -> match @errOpt { None -> true, Some(_) -> false } }) {
-        match @cur {
-            Cons(a, r) -> {
-                if (a == "--check") {
-                    checkMode <- true
-                } else if (a == "--write" || a == "-w") {
-                    writeMode <- true
-                } else if (a == "--stdout") {
-                    stdoutMode <- true
-                } else if (strStartsWith(a, "-")) {
-                    errOpt <- Some("unknown option for 'geisha fmt': '" + a + "' (expected --check, --write, or --stdout)")
-                } else {
-                    pathsRev <- Cons(a, @pathsRev)
-                };
-                cur <- r
-            },
-            Nil -> (),
+    tryForEach(args, a ->
+        if (a == "--check") { checkMode <- true; Ok(()) }
+        else if (a == "--write" || a == "-w") { writeMode <- true; Ok(()) }
+        else if (a == "--stdout") { stdoutMode <- true; Ok(()) }
+        else if (strStartsWith(a, "-")) {
+            Err("unknown option for 'geisha fmt': '" + a + "' (expected --check, --write, or --stdout)")
+        } else {
+            pathsRev <- Cons(a, @pathsRev);
+            Ok(())
         }
-    };
+    )?;
 
-    match @errOpt {
-        Some(e) -> Err(e),
-        None ->
-            if (@checkMode && @writeMode) {
-                Err("cannot combine '--check' and '--write'")
-            } else if (@checkMode && @stdoutMode) {
-                Err("cannot combine '--check' and '--stdout'")
-            } else if (@writeMode && @stdoutMode) {
-                Err("cannot combine '--write' and '--stdout'")
-            } else {
-                let files = collectTargetFiles(listRev(@pathsRev))?;
-                let unformattedCount = cell 0;
-                let fc = cell files;
-                let runErr: Cell (Option String) = cell None;
-                while (match @fc { Nil -> false, _ -> match @runErr { None -> true, Some(_) -> false } }) {
-                    match @fc {
-                        Cons(path, r) -> {
-                            match formatOneFile(path) {
-                                Err(e) -> runErr <- Some(e),
-                                Ok((orig, formatted)) -> {
-                                    if (@stdoutMode) {
-                                        print(formatted)
-                                    } else if (@checkMode) {
-                                        if (formatted != orig) {
-                                            eprintLn("needs formatting: " + path);
-                                            unformattedCount <- @unformattedCount + 1
-                                        }
-                                    } else {
-                                        if (formatted != orig) {
-                                            match writeFileAtomicSafe(path, formatted) {
-                                                Ok(_) -> (),
-                                                Err(we) -> runErr <- Some("failed to write '" + path + "': " + we),
-                                            }
-                                        }
-                                    }
-                                },
-                            };
-                            fc <- r
-                        },
-                        Nil -> (),
-                    }
+    if (@checkMode && @writeMode) {
+        Err("cannot combine '--check' and '--write'")
+    } else if (@checkMode && @stdoutMode) {
+        Err("cannot combine '--check' and '--stdout'")
+    } else if (@writeMode && @stdoutMode) {
+        Err("cannot combine '--write' and '--stdout'")
+    } else {
+        let files = collectTargetFiles(listRev(@pathsRev))?;
+        let unformattedCount = cell 0;
+        tryForEach(files, path -> {
+            let (orig, formatted) = formatOneFile(path)?;
+            if (@stdoutMode) {
+                print(formatted);
+                Ok(())
+            } else if (@checkMode) {
+                if (formatted != orig) {
+                    eprintLn("needs formatting: " + path);
+                    unformattedCount <- @unformattedCount + 1
                 };
-                match @runErr {
-                    Some(e) -> Err(e),
-                    None ->
-                        if (@checkMode && @unformattedCount > 0) Ok(1)
-                        else Ok(0),
+                Ok(())
+            } else if (formatted != orig) {
+                match writeFileAtomic(path, formatted) {
+                    Ok(_) -> Ok(()),
+                    Err(we) -> Err("failed to write '" + path + "': " + we),
                 }
-            },
+            } else Ok(())
+        })?;
+        if (@checkMode && @unformattedCount > 0) Ok(1)
+        else Ok(0)
     }
 }
