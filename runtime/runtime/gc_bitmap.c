@@ -549,9 +549,10 @@ static gc_mark_item_t *_mark_stack = NULL;
 static size_t _mark_stack_cap = 0;
 
 /* ---- Parallel Work-Stealing Major Mark Pool (engaged on large Major GCs >= 4 MB) ---- */
-#define PMARK_PACKET_CAP   256u
-#define PMARK_MIN_LIVE_BYTES (4u * 1024u * 1024u)
-#define PMARK_MAX_WORKERS  4u
+#define PMARK_PACKET_CAP       256u
+#define PMARK_FREE_POOL_LIMIT  64u
+#define PMARK_MIN_LIVE_BYTES   (4u * 1024u * 1024u)
+#define PMARK_MAX_WORKERS      4u
 
 typedef struct pmark_packet_t {
     struct pmark_packet_t *next;
@@ -565,6 +566,7 @@ static gs_cond_t _pmark_start_cv = GS_COND_INIT;
 static gs_cond_t _pmark_done_cv = GS_COND_INIT;
 static pmark_packet_t *_pmark_head = NULL;
 static pmark_packet_t *_pmark_free = NULL;
+static size_t _pmark_free_count = 0;
 static bool _pmark_parallel_active = false;
 static bool _pmark_pool_inited = false;
 static size_t _pmark_configured_threads = 0; /* 0 = auto (min(num_cpu, PMARK_MAX_WORKERS)) */
@@ -2513,6 +2515,7 @@ static inline pmark_packet_t *pmark_alloc_packet_locked(void)
     if (_pmark_free != NULL) {
         pmark_packet_t *p = _pmark_free;
         _pmark_free = p->next;
+        if (_pmark_free_count > 0) _pmark_free_count--;
         p->next = NULL;
         p->count = 0;
         return p;
@@ -2527,9 +2530,28 @@ static inline pmark_packet_t *pmark_alloc_packet_locked(void)
     return p;
 }
 
+static inline void pmark_release_packet_locked(pmark_packet_t *pkt)
+{
+    if (_pmark_free_count < PMARK_FREE_POOL_LIMIT) {
+        pkt->next = _pmark_free;
+        _pmark_free = pkt;
+        _pmark_free_count++;
+    } else {
+        free(pkt);
+    }
+}
+
 static void pmark_enqueue_items_locked(const gc_mark_item_t *items, size_t count)
 {
     size_t off = 0;
+    /* Pack small root batches into the existing head packet before allocating a new one */
+    if (_pmark_head != NULL && _pmark_head->count < PMARK_PACKET_CAP && off < count) {
+        size_t avail = PMARK_PACKET_CAP - _pmark_head->count;
+        size_t take = (count - off < avail) ? (count - off) : avail;
+        memcpy(_pmark_head->items + _pmark_head->count, items + off, take * sizeof(gc_mark_item_t));
+        _pmark_head->count += take;
+        off += take;
+    }
     while (off < count) {
         size_t chunk = count - off;
         if (chunk > PMARK_PACKET_CAP) chunk = PMARK_PACKET_CAP;
@@ -2640,13 +2662,22 @@ static void pmark_drain_worker(gc_mark_item_t **stack, size_t *cap)
     size_t sp = 0;
     for (;;) {
         while (sp > 0) {
-            /* Share half a packet when peers are idle */
-            if (__builtin_expect(sp >= PMARK_PACKET_CAP * 2u &&
+            /* Share shallowest subtrees (bottom of DFS stack) whenever peers are idle */
+            if (__builtin_expect(sp >= 16u &&
                                  __atomic_load_n(&_pmark_idle_workers, __ATOMIC_RELAXED) > 0, 0)) {
                 gs_mutex_lock(&_pmark_mu);
-                if (_pmark_idle_workers > 0 && sp >= PMARK_PACKET_CAP * 2u) {
-                    sp -= PMARK_PACKET_CAP;
-                    pmark_enqueue_items_locked(*stack + sp, PMARK_PACKET_CAP);
+                if (_pmark_idle_workers > 0 && sp >= 16u) {
+                    size_t share = sp >> 1;
+                    if (share > PMARK_PACKET_CAP) share = PMARK_PACKET_CAP;
+                    if (sp <= 64u) {
+                        /* Bottom of DFS stack holds the shallowest (largest) subtrees */
+                        pmark_enqueue_items_locked(*stack, share);
+                        sp -= share;
+                        memmove(*stack, *stack + share, sp * sizeof(gc_mark_item_t));
+                    } else {
+                        sp -= share;
+                        pmark_enqueue_items_locked(*stack + sp, share);
+                    }
                     gs_cond_signal(&_pmark_cv);
                 }
                 gs_mutex_unlock(&_pmark_mu);
@@ -2708,8 +2739,7 @@ static void pmark_drain_worker(gc_mark_item_t **stack, size_t *cap)
         }
         memcpy(*stack, pkt->items, pkt->count * sizeof(gc_mark_item_t));
         sp = pkt->count;
-        pkt->next = _pmark_free;
-        _pmark_free = pkt;
+        pmark_release_packet_locked(pkt);
         gs_mutex_unlock(&_pmark_mu);
     }
 }
