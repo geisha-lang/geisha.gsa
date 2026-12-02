@@ -13231,6 +13231,75 @@ if [ "$D2_SPOOF_RC" -eq 0 ] || ! printf '%s' "$D2_SPOOF_ERR" | grep -q "not a co
     echo "FAIL [d2_knownlabel_spoof_reject]: expected check to reject fieldName(Field Int Int) cleanly, got rc=$D2_SPOOF_RC: $D2_SPOOF_ERR" >&2
     exit 1
 fi
+
+# Round 5 P2 #1: Function, constructor, or data type named `KnownLabel` in entry/library must NOT suppress built-in `KnownLabel` concept
+D2_NS_DIR="$TMP_DIR/d2_knownlabel_ns"
+mkdir -p "$D2_NS_DIR/src"
+cat > "$D2_NS_DIR/geisha.toml" << 'EOF'
+name = "d2_knownlabel_ns"
+version = "0.1.0"
+entry = "src/main.gsa"
+EOF
+cat > "$D2_NS_DIR/src/ns_fn.gsa" << 'EOF'
+use std.str.intToStr
+pub def KnownLabel(): Int = 42
+pub concept KeyName a { keyName: a -> String }
+pub instance KeyName String { def keyName(_) = "" }
+pub instance (KnownLabel l, KeyName a) => KeyName (Field l a) { def keyName(f) = fieldName(f) }
+pub data User : KeyName { email: String }
+pub def readAll(): String = intToStr(KnownLabel()) + "|" + keyName(User { email: "a@b.c" })
+def main(): Void = printLn(readAll())
+EOF
+cat > "$D2_NS_DIR/src/main.gsa" << 'EOF'
+use ns_fn.{readAll}
+def main(): Void = printLn(readAll())
+EOF
+"$GEISHA_BIN" --runtime "$GEISHA_RUNTIME" -o "$D2_NS_DIR/entry_fn$EXE_EXT" "$D2_NS_DIR/src/ns_fn.gsa"
+assert_eq "d2_knownlabel_fn_entry" "42|email" "$("$D2_NS_DIR/entry_fn$EXE_EXT")"
+(cd "$D2_NS_DIR" && "$ABS_GEISHA_KL" build --runtime "$ABS_RT_KL" -o "$D2_NS_DIR/import_fn$EXE_EXT")
+assert_eq "d2_knownlabel_fn_imported" "42|email" "$("$D2_NS_DIR/import_fn$EXE_EXT")"
+
+cat > "$TMP_DIR/d2_knownlabel_ctor_ns.gsa" << 'EOF'
+data Flag { KnownLabel }
+concept KeyName a { keyName: a -> String }
+instance KeyName String { def keyName(_) = "" }
+instance (KnownLabel l, KeyName a) => KeyName (Field l a) { def keyName(f) = fieldName(f) }
+data User : KeyName { email: String }
+def main(): Void = match KnownLabel {
+    KnownLabel -> printLn(keyName(User { email: "a@b.c" })),
+}
+EOF
+"$GEISHA_BIN" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/d2_knownlabel_ctor_ns$EXE_EXT" "$TMP_DIR/d2_knownlabel_ctor_ns.gsa"
+assert_eq "d2_knownlabel_ctor_ns" "email" "$("$TMP_DIR/d2_knownlabel_ctor_ns$EXE_EXT")"
+
+cat > "$TMP_DIR/d2_knownlabel_type_ns.gsa" << 'EOF'
+use std.str.intToStr
+data KnownLabel { K(Int) }
+concept KeyName a { keyName: a -> String }
+instance KeyName String { def keyName(_) = "" }
+instance (KnownLabel l, KeyName a) => KeyName (Field l a) { def keyName(f) = fieldName(f) }
+data User : KeyName { email: String }
+def main(): Void = {
+    let v: KnownLabel = K(7);
+    match v { K(n) -> printLn(intToStr(n) + "|" + keyName(User { email: "a@b.c" })) }
+}
+EOF
+"$GEISHA_BIN" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/d2_knownlabel_type_ns$EXE_EXT" "$TMP_DIR/d2_knownlabel_type_ns.gsa"
+assert_eq "d2_knownlabel_type_ns" "7|email" "$("$TMP_DIR/d2_knownlabel_type_ns$EXE_EXT")"
+
+# Round 5 P2 #2: Constraint arity mismatch diagnostic for `KnownLabel` prints `'KnownLabel'` without `$builtin.` leak
+cat > "$TMP_DIR/d2_knownlabel_arity_err.gsa" << 'EOF'
+def (KnownLabel a b) => bad(x: a): a = x
+def main(): Void = ()
+EOF
+set +e
+D2_ARITY_ERR="$("$GEISHA_BIN" check "$TMP_DIR/d2_knownlabel_arity_err.gsa" 2>&1)"
+D2_ARITY_RC=$?
+set -e
+if [ "$D2_ARITY_RC" -eq 0 ] || ! printf '%s' "$D2_ARITY_ERR" | grep -q "Concept 'KnownLabel' arity mismatch in constraint" || printf '%s' "$D2_ARITY_ERR" | grep -q '\$builtin\.'; then
+    echo "FAIL [d2_knownlabel_arity_err]: expected clean 'KnownLabel' arity mismatch without \$builtin. leak, got rc=$D2_ARITY_RC: $D2_ARITY_ERR" >&2
+    exit 1
+fi
 PASS=$((PASS + 1))
 
 # D2 (5): Sum constructor labels stay unqualified for new `Ctor` while legacy `Named` preserves `v.vname` (P1 #4 & Round 2 P1 #1)

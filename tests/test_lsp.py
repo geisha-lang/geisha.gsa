@@ -2104,6 +2104,28 @@ def main() -> int:
         res_z2 = subprocess.run([abs_geisha_bin, "check", str(chk_z_dir / "main.gsa")], cwd=str(chk_z_dir), env=run_env, capture_output=True, text=True, timeout=60)
         assert res_z2.returncode == 0, f"2nd renamed ensures file failed `geisha check`: rc={res_z2.returncode} stdout={res_z2.stdout!r} stderr={res_z2.stderr!r}"
 
+        # (aa) LSP hover on `(KnownLabel l) => ...` must render `(KnownLabel l)` without leaking `$builtin.` (Round 5 P2 #2)
+        aa_dir = root / "knownlabel_hover_lsp"
+        aa_dir.mkdir(parents=True)
+        aa_path = aa_dir / "main.gsa"
+        aa_src = (
+            "pub def (KnownLabel l) => labelOf(f: Field l Int): String = fieldName(f)\n"
+            "def main(): Void = ()\n"
+        )
+        aa_path.write_text(aa_src, encoding="utf-8")
+        aa_uri = path_to_uri(aa_path)
+        client.notifications.clear()
+        client.notify("textDocument/didOpen", {"textDocument": {"uri": aa_uri, "languageId": "geisha", "version": 1, "text": aa_src}})
+        assert client.wait_diag_for(aa_uri) == []
+        hov_kl = client.request("textDocument/hover", {
+            "textDocument": {"uri": aa_uri},
+            "position": {"line": 0, "character": aa_src.index("labelOf")},
+        })
+        hov_kl_text = str(((hov_kl.get("result") or {}).get("contents") or ""))
+        assert "(KnownLabel l)" in hov_kl_text and "$builtin." not in hov_kl_text, (
+            f"expected hover with `(KnownLabel l)` and no `$builtin.` leak, got: {hov_kl}"
+        )
+
         # 12. shutdown -> requests return -32600; exit -> rc == 0
         shut = client.request("shutdown")
         assert shut["result"] is None
