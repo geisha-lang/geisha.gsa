@@ -12473,68 +12473,6 @@ if ! printf '%s' "$D1_FMT1" | grep -q 'def getUser(Path(uid): Path Int, Json(Cre
     || ! printf '%s' "$D1_FMT1" | grep -q 'def swap((a, b): (Int, String)): (String, Int) ='; then
     echo "FAIL [d1_fmt_spacing]: unexpected formatted parameter patterns:" >&2
     printf '%s\n' "$D1_FMT1" >&2
-# ---- Test: first-class Int32 type (literals, bidirectional inference, ops, conversions, C ABI, verify, JS, WasmGC) ----
-cat > "$TMP_DIR/t_int32.gsa" << 'EOF'
-use std.str.intToStr
-
-extern data Point32 { x: Int32, y: Int32 }
-
-verified def add32(a: Int32, b: Int32): Int32
-    requires a >= 0 && a <= 1000 && b >= 0 && b <= 1000
-    ensures r -> r == a + b && r >= 0
-= a + b
-
-def classify32(x: Int32): String = match x {
-    -2147483648i32 -> "min",
-    0 -> "zero",
-    42i32 -> "answer",
-    _ -> "other",
-}
-
-def main(): Void = {
-    let a: Int32 = 40;
-    let b = 2i32;
-    let c = add32(a, b);
-    let d = (0xFFi32 & 0x0Fi32) | (1i32 << 4);
-    let e = (-10i32) / 3 + (10i32 % 3);
-    let f = i64ToI32(i32ToI64(c) + 10i64);
-    let g = floatToI32(i32ToFloat(c) + 0.5);
-    let p = Point32 { x: a, y: b };
-    let enc = objcMethodEncoding((_: Ptr, _: Ptr, _: Int32) -> 0i32);
-    let s = intToStr(i32ToInt(c))
-        + "|" + intToStr(i32ToInt(d))
-        + "|" + intToStr(i32ToInt(e))
-        + "|" + intToStr(i32ToInt(f))
-        + "|" + intToStr(i32ToInt(g))
-        + "|" + intToStr(i32ToInt(p.x + p.y))
-        + "|" + classify32(c)
-        + "|" + classify32(-2147483648i32)
-        + "|" + enc;
-    printLn(s)
-}
-EOF
-"$GEISHA_BIN" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/t_int32$EXE_EXT" "$TMP_DIR/t_int32.gsa"
-assert_eq "int32_native" "42|31|-2|52|42|42|answer|min|i@:i" "$("$TMP_DIR/t_int32$EXE_EXT")"
-if command -v node >/dev/null 2>&1; then
-    "$GEISHA_BIN" --target js -o "$TMP_DIR/t_int32.mjs" "$TMP_DIR/t_int32.gsa"
-    assert_eq "int32_js" "42|31|-2|52|42|42|answer|min|i@:i" "$(node "$TMP_DIR/t_int32.mjs")"
-    "$GEISHA_BIN" --target wasm-gc -o "$TMP_DIR/t_int32_wgc.wasm" "$TMP_DIR/t_int32.gsa"
-    assert_eq "int32_wasmgc" "42|31|-2|52|42|42|answer|min|i@:i" "$(node "$TMP_DIR/t_int32_wgc.mjs")"
-fi
-if command -v z3 >/dev/null 2>&1; then
-    "$GEISHA_BIN" verify "$TMP_DIR/t_int32.gsa" >/dev/null
-    PASS=$((PASS + 1))
-fi
-
-cat > "$TMP_DIR/t_int32_oob.gsa" << 'EOF'
-def main(): Void = { let _ = 2147483648i32; () }
-EOF
-set +e
-I32_ERR="$("$GEISHA_BIN" check "$TMP_DIR/t_int32_oob.gsa" 2>&1)"
-I32_RC=$?
-set -e
-if [ "$I32_RC" -eq 0 ] || ! printf '%s' "$I32_ERR" | grep -q "out of 32-bit Int32 range"; then
-    echo "FAIL [int32_oob]: expected 32-bit Int32 range error, got rc=$I32_RC: $I32_ERR" >&2
     exit 1
 fi
 PASS=$((PASS + 1))
@@ -13660,6 +13598,72 @@ EOF
 "$GEISHA_BIN" check "$TMP_DIR/d3_sys_net_loopback.gsa" >/dev/null
 "$GEISHA_BIN" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/d3_sys_net_loopback$EXE_EXT" "$TMP_DIR/d3_sys_net_loopback.gsa"
 assert_eq "d3_sys_net_loopback" "1:TIMEOUT:111111:pong:EOF:ok1|1:111:ping:EOF:1111" "$("$TMP_DIR/d3_sys_net_loopback$EXE_EXT")"
+PASS=$((PASS + 1))
+
+# ---- Test: first-class Int32 type (literals, bidirectional inference, ops, conversions, C ABI, verify, JS, WasmGC) ----
+cat > "$TMP_DIR/t_int32.gsa" << 'EOF'
+use std.str.intToStr
+
+extern data Point32 { x: Int32, y: Int32 }
+
+verified def add32(a: Int32, b: Int32): Int32
+    requires a >= 0 && a <= 1000 && b >= 0 && b <= 1000
+    ensures r -> r == a + b && r >= 0
+= a + b
+
+def classify32(x: Int32): String = match x {
+    -2147483648i32 -> "min",
+    0 -> "zero",
+    42i32 -> "answer",
+    _ -> "other",
+}
+
+def main(): Void = {
+    let a: Int32 = 40;
+    let b = 2i32;
+    let c = add32(a, b);
+    let d = (0xFFi32 & 0x0Fi32) | (1i32 << 4);
+    let e = (-10i32) / 3 + (10i32 % 3);
+    let f = i64ToI32(i32ToI64(c) + 10i64);
+    let g = floatToI32(i32ToFloat(c) + 0.5);
+    let p = Point32 { x: a, y: b };
+    let enc = objcMethodEncoding((_: Ptr, _: Ptr, _: Int32) -> 0i32);
+    let s = intToStr(i32ToInt(c))
+        + "|" + intToStr(i32ToInt(d))
+        + "|" + intToStr(i32ToInt(e))
+        + "|" + intToStr(i32ToInt(f))
+        + "|" + intToStr(i32ToInt(g))
+        + "|" + intToStr(i32ToInt(p.x + p.y))
+        + "|" + classify32(c)
+        + "|" + classify32(-2147483648i32)
+        + "|" + enc;
+    printLn(s)
+}
+EOF
+"$GEISHA_BIN" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/t_int32$EXE_EXT" "$TMP_DIR/t_int32.gsa"
+assert_eq "int32_native" "42|31|-2|52|42|42|answer|min|i@:i" "$("$TMP_DIR/t_int32$EXE_EXT")"
+if command -v node >/dev/null 2>&1; then
+    "$GEISHA_BIN" --target js -o "$TMP_DIR/t_int32.mjs" "$TMP_DIR/t_int32.gsa"
+    assert_eq "int32_js" "42|31|-2|52|42|42|answer|min|i@:i" "$(node "$TMP_DIR/t_int32.mjs")"
+    "$GEISHA_BIN" --target wasm-gc -o "$TMP_DIR/t_int32_wgc.wasm" "$TMP_DIR/t_int32.gsa"
+    assert_eq "int32_wasmgc" "42|31|-2|52|42|42|answer|min|i@:i" "$(node "$TMP_DIR/t_int32_wgc.mjs")"
+fi
+if command -v z3 >/dev/null 2>&1; then
+    "$GEISHA_BIN" verify "$TMP_DIR/t_int32.gsa" >/dev/null
+    PASS=$((PASS + 1))
+fi
+
+cat > "$TMP_DIR/t_int32_oob.gsa" << 'EOF'
+def main(): Void = { let _ = 2147483648i32; () }
+EOF
+set +e
+I32_ERR="$("$GEISHA_BIN" check "$TMP_DIR/t_int32_oob.gsa" 2>&1)"
+I32_RC=$?
+set -e
+if [ "$I32_RC" -eq 0 ] || ! printf '%s' "$I32_ERR" | grep -q "out of 32-bit Int32 range"; then
+    echo "FAIL [int32_oob]: expected 32-bit Int32 range error, got rc=$I32_RC: $I32_ERR" >&2
+    exit 1
+fi
 PASS=$((PASS + 1))
 
 echo "All $PASS end-to-end test suites passed!"
