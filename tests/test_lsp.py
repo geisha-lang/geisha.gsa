@@ -2072,6 +2072,38 @@ def main() -> int:
         res_z = subprocess.run([abs_geisha_bin, "check", str(chk_z_dir / "main.gsa")], cwd=str(chk_z_dir), env=run_env, capture_output=True, text=True, timeout=60)
         assert res_z.returncode == 0, f"renamed shadowed ensures file failed `geisha check`: rc={res_z.returncode} stdout={res_z.stdout!r} stderr={res_z.stderr!r}"
 
+        # Second chained definition + rename after updating document (`ensures out -> out >= 0` -> `finalOut`, Round 3 P2 #3)
+        client.notifications.clear()
+        client.notify("textDocument/didChange", {
+            "textDocument": {"uri": z_uri, "version": 2},
+            "contentChanges": [{"text": new_z}],
+        })
+        assert client.wait_diag_for(z_uri) == []
+        ens_line2 = "    ensures out -> out >= 0"
+        lhs_out_col = ens_line2.index("out ->")
+        rhs_out_col = ens_line2.index("out >= 0")
+        def_ens2 = client.request("textDocument/definition", {
+            "textDocument": {"uri": z_uri},
+            "position": {"line": 2, "character": rhs_out_col},
+        })
+        def_ens2_res = def_ens2.get("result")
+        def_ens2_loc = def_ens2_res[0] if isinstance(def_ens2_res, list) else def_ens2_res
+        assert def_ens2_loc and def_ens2_loc["range"]["start"]["line"] == 2 and def_ens2_loc["range"]["start"]["character"] == lhs_out_col, (
+            f"expected 2nd definition on non-shadowed ensures RHS `out` to jump to LHS binder at col {lhs_out_col}, got: {def_ens2}"
+        )
+        ren_ens2 = client.request("textDocument/rename", {
+            "textDocument": {"uri": z_uri},
+            "position": {"line": 2, "character": rhs_out_col},
+            "newName": "finalOut",
+        })
+        assert "result" in ren_ens2, f"expected 2nd chained rename on `out` to succeed: {ren_ens2}"
+        new_z2 = apply_edits(new_z, ren_ens2["result"]["changes"][z_uri])
+        assert "def value(Box(x): Box): Int" in new_z2, f"parameter `Box(x)` should stay untouched on 2nd rename: {new_z2!r}"
+        assert "    ensures finalOut -> finalOut >= 0" in new_z2, f"2nd rename must update both sides of `ensures out -> out >= 0`: {new_z2!r}"
+        (chk_z_dir / "main.gsa").write_text(new_z2, encoding="utf-8")
+        res_z2 = subprocess.run([abs_geisha_bin, "check", str(chk_z_dir / "main.gsa")], cwd=str(chk_z_dir), env=run_env, capture_output=True, text=True, timeout=60)
+        assert res_z2.returncode == 0, f"2nd renamed ensures file failed `geisha check`: rc={res_z2.returncode} stdout={res_z2.stdout!r} stderr={res_z2.stderr!r}"
+
         # 12. shutdown -> requests return -32600; exit -> rc == 0
         shut = client.request("shutdown")
         assert shut["result"] is None

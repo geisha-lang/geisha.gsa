@@ -12584,7 +12584,7 @@ if [ "$D1_CRC2" -eq 0 ] || ! printf '%s' "$D1_CERR2" | grep -q "pattern paramete
     exit 1
 fi
 
-# Round 2 P2 #4: Skolemized concept default declaration validation rejects concrete-unifying patterns & returns
+# Round 2 P2 #4 & Round 3 P1/pretty: Skolemized concept default validation (rigid type errors without `$sk_` leak + `Send` superclass/method evidence)
 cat > "$TMP_DIR/d1_concept_default_skolem_pat.gsa" << 'EOF'
 data Box (Int)
 concept View a {
@@ -12592,8 +12592,12 @@ concept View a {
 }
 def main(): Void = ()
 EOF
-if "$GEISHA_BIN" check "$TMP_DIR/d1_concept_default_skolem_pat.gsa" >/dev/null 2>&1; then
-    echo "FAIL [d1_concept_default_skolem_pat]: expected type mismatch rejecting Box(n): a in concept default" >&2
+set +e
+D1_SKERR1="$("$GEISHA_BIN" check "$TMP_DIR/d1_concept_default_skolem_pat.gsa" 2>&1)"
+D1_SKRC1=$?
+set -e
+if [ "$D1_SKRC1" -eq 0 ] || printf '%s' "$D1_SKERR1" | grep -q '\$sk_' || ! printf '%s' "$D1_SKERR1" | grep -q '`a`'; then
+    echo "FAIL [d1_concept_default_skolem_pat]: expected clean type mismatch mentioning \`a\` without \$sk_ leak, got rc=$D1_SKRC1: $D1_SKERR1" >&2
     exit 1
 fi
 
@@ -12603,8 +12607,50 @@ concept BadRet a {
 }
 def main(): Void = ()
 EOF
-if "$GEISHA_BIN" check "$TMP_DIR/d1_concept_default_skolem_ret.gsa" >/dev/null 2>&1; then
-    echo "FAIL [d1_concept_default_skolem_ret]: expected type mismatch rejecting Int return for quantified a" >&2
+set +e
+D1_SKERR2="$("$GEISHA_BIN" check "$TMP_DIR/d1_concept_default_skolem_ret.gsa" 2>&1)"
+D1_SKRC2=$?
+set -e
+if [ "$D1_SKRC2" -eq 0 ] || printf '%s' "$D1_SKERR2" | grep -q '\$sk_' || ! printf '%s' "$D1_SKERR2" | grep -q '`a`'; then
+    echo "FAIL [d1_concept_default_skolem_ret]: expected clean type mismatch mentioning \`a\` without \$sk_ leak, got rc=$D1_SKRC2: $D1_SKERR2" >&2
+    exit 1
+fi
+
+cat > "$TMP_DIR/d1_concept_default_send_ok.gsa" << 'EOF'
+use std.task.{spawn, await}
+use std.str.intToStr
+def (Send t) => demand(x: t): t = x
+concept Ship a : Send a {
+    def ship(x: a): a = await(spawn(() -> x))
+}
+concept ShipMethod a {
+    def (Send a) => shipM(x: a): a = await(spawn(() -> x))
+}
+concept Demand a : Send a {
+    def ask(x: a): a = demand(x)
+}
+instance Ship Int
+instance ShipMethod Int
+instance Demand Int
+def main(): Void = printLn(intToStr(ship(4)) + "|" + intToStr(shipM(7)) + "|" + intToStr(ask(9)))
+EOF
+"$GEISHA_BIN" check "$TMP_DIR/d1_concept_default_send_ok.gsa" >/dev/null
+"$GEISHA_BIN" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/d1_concept_default_send_ok$EXE_EXT" "$TMP_DIR/d1_concept_default_send_ok.gsa"
+assert_eq "d1_concept_default_send_ok" "4|7|9" "$("$TMP_DIR/d1_concept_default_send_ok$EXE_EXT")"
+
+cat > "$TMP_DIR/d1_concept_default_send_err.gsa" << 'EOF'
+use std.task.{spawn, await}
+concept BadShip a {
+    def ship(x: a): a = await(spawn(() -> x))
+}
+def main(): Void = ()
+EOF
+set +e
+D1_SERR="$("$GEISHA_BIN" check "$TMP_DIR/d1_concept_default_send_err.gsa" 2>&1)"
+D1_SRC=$?
+set -e
+if [ "$D1_SRC" -eq 0 ] || ! printf '%s' "$D1_SERR" | grep -q "Unsatisfied constraint 'Send'" || printf '%s' "$D1_SERR" | grep -q '\$sk_'; then
+    echo "FAIL [d1_concept_default_send_err]: expected Unsatisfied constraint 'Send' without \$sk_ leak, got rc=$D1_SRC: $D1_SERR" >&2
     exit 1
 fi
 PASS=$((PASS + 1))
@@ -13057,7 +13103,7 @@ EOF
 "$GEISHA_BIN" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/d2_mixed_default_derive$EXE_EXT" "$TMP_DIR/d2_mixed_default_derive.gsa"
 assert_eq "d2_mixed_default_derive" "int|none" "$("$TMP_DIR/d2_mixed_default_derive$EXE_EXT")"
 
-# Round 2 P2 #3: User-defined cross-module `userlib.KnownLabel` is NOT misidentified as built-in `KnownLabel`
+# Round 2 P2 #3 & Round 3 P2 #2: User-defined `KnownLabel` works BOTH as imported library AND as standalone entry module
 ABS_GEISHA_KL="$(cd "$(dirname "$GEISHA_BIN")" && pwd)/$(basename "$GEISHA_BIN")"
 ABS_RT_KL="$(cd "$(dirname "$GEISHA_RUNTIME")" && pwd)/$(basename "$GEISHA_RUNTIME")"
 D2_UKL_DIR="$TMP_DIR/d2_user_knownlabel"
@@ -13074,11 +13120,14 @@ pub concept KnownLabel a {
 pub instance KnownLabel Int {
     def display(_) = "user-label"
 }
+def main(): Void = printLn(display(1))
 EOF
 cat > "$D2_UKL_DIR/src/main.gsa" << 'EOF'
 use userlib.{KnownLabel, display}
 def main(): Void = printLn(display(42))
 EOF
+"$GEISHA_BIN" --runtime "$GEISHA_RUNTIME" -o "$D2_UKL_DIR/entry$EXE_EXT" "$D2_UKL_DIR/src/userlib.gsa"
+assert_eq "d2_user_entry_knownlabel" "user-label" "$("$D2_UKL_DIR/entry$EXE_EXT")"
 (cd "$D2_UKL_DIR" && "$ABS_GEISHA_KL" build --runtime "$ABS_RT_KL" -o "$D2_UKL_DIR/main$EXE_EXT")
 assert_eq "d2_user_module_knownlabel" "user-label" "$("$D2_UKL_DIR/main$EXE_EXT")"
 PASS=$((PASS + 1))
