@@ -54,45 +54,50 @@ use infer.unify.{
 pub def instantiateScheme(ctx: InferCtx, scm: Scheme, sp: Span): Type = match scm {
     ScmMono(t) -> t,
     ScmPoly(tvs, t) -> {
-        let freshVars = cellNew(Nil);
+        let freshVarsRev = cellNew(Nil);
         let cur = cellNew(tvs);
         while (match cellGet(cur) { Nil -> false, _ -> true }) {
             match cellGet(cur) {
                 Cons(tv, r) -> {
                     let fv = if (isModeVarName(tv)) freshModeVar(ctx) else freshVar(ctx);
-                    cellSet(freshVars, listAppend(cellGet(freshVars), [fv]));
+                    cellSet(freshVarsRev, Cons(fv, cellGet(freshVarsRev)));
                     cellSet(cur, r)
                 },
                 Nil -> (),
             }
         };
-        let sub = buildPairMap(tvs, cellGet(freshVars));
+        let sub = buildPairMap(tvs, listRev(cellGet(freshVarsRev)));
         applyExplicitSubst(t, sub)
     },
     ScmPolyConstrained(tvs, cs, t) -> {
-        let freshVars = cellNew(Nil);
+        let freshVarsRev = cellNew(Nil);
         let cur = cellNew(tvs);
         while (match cellGet(cur) { Nil -> false, _ -> true }) {
             match cellGet(cur) {
                 Cons(tv, r) -> {
                     let fv = if (isModeVarName(tv)) freshModeVar(ctx) else freshVar(ctx);
-                    cellSet(freshVars, listAppend(cellGet(freshVars), [fv]));
+                    cellSet(freshVarsRev, Cons(fv, cellGet(freshVarsRev)));
                     cellSet(cur, r)
                 },
                 Nil -> (),
             }
         };
-        let sub = buildPairMap(tvs, cellGet(freshVars));
+        let sub = buildPairMap(tvs, listRev(cellGet(freshVarsRev)));
+        let newWantedRev = cellNew(Nil);
         let curC = cellNew(cs);
         while (match cellGet(curC) { Nil -> false, _ -> true }) {
             match cellGet(curC) {
                 Cons(c, r) -> {
                     let argTys = applyExplicitSubstList(c.typeArgs, sub);
-                    cellSet(ctx.wanted, listAppend(cellGet(ctx.wanted), [MkWanted { wcConcept: c.conceptName, wcArgs: argTys, wcSpan: sp }]));
+                    cellSet(newWantedRev, Cons(MkWanted { wcConcept: c.conceptName, wcArgs: argTys, wcSpan: sp }, cellGet(newWantedRev)));
                     cellSet(curC, r)
                 },
                 Nil -> (),
             }
+        };
+        match cellGet(newWantedRev) {
+            Nil -> (),
+            revW -> cellSet(ctx.wanted, listAppend(cellGet(ctx.wanted), listRev(revW))),
         };
         applyExplicitSubst(t, sub)
     },
@@ -155,10 +160,12 @@ def classifySendComp(baseName: String): SendCompKind =
     else if (baseName == "MVar" || baseName == "Chan" || baseName == "Task" || baseName == "ImmArray" || baseName == "GCHandle") SendCompElem
     else SendCompAdt
 
-pub def isConcreteTypeSend(adtReg: Map String AdtInfo, ty: Type): Bool =
-    checkTypeSendRec(adtReg, ty, Nil)
+pub def isConcreteTypeSend(adtReg: Map String AdtInfo, ty: Type): Bool = {
+    let visited: Map String Bool = mapNew();
+    checkTypeSendRec(adtReg, ty, visited)
+}
 
-def checkTypeSendRec(adtReg: Map String AdtInfo, ty: Type, visiting: List String): Bool = match ty {
+def checkTypeSendRec(adtReg: Map String AdtInfo, ty: Type, visited: Map String Bool): Bool = match ty {
     TyVoid -> true,
     TyVar(_) -> false,
     TyArr(m, _, _) -> match m {
@@ -172,7 +179,7 @@ def checkTypeSendRec(adtReg: Map String AdtInfo, ty: Type, visiting: List String
         while (match cellGet(cur) { Nil -> false, _ -> cellGet(ok) }) {
             match cellGet(cur) {
                 Cons(e, r) -> {
-                    if (!checkTypeSendRec(adtReg, e, visiting)) cellSet(ok, false) else ();
+                    if (!checkTypeSendRec(adtReg, e, visited)) cellSet(ok, false) else ();
                     cellSet(cur, r)
                 },
                 Nil -> (),
@@ -185,8 +192,11 @@ def checkTypeSendRec(adtReg: Map String AdtInfo, ty: Type, visiting: List String
         SendConYes -> true,
         SendConAdt -> match mapGet(adtReg, name) {
             Some(ainfo) ->
-                if (listContainsStr(visiting, name)) true
-                else checkAdtVariantsSend(adtReg, ainfo, Nil, Cons(name, visiting)),
+                if (mapContains(visited, name)) true
+                else {
+                    mapInsert(visited, name, true);
+                    checkAdtVariantsSend(adtReg, ainfo, Nil, visited)
+                },
             None -> true,
         },
     },
@@ -197,14 +207,17 @@ def checkTypeSendRec(adtReg: Map String AdtInfo, ty: Type, visiting: List String
                 SendCompNo -> false,
                 SendCompYes -> true,
                 SendCompElem -> match targs {
-                    Cons(elem, Nil) -> checkTypeSendRec(adtReg, elem, visiting),
+                    Cons(elem, Nil) -> checkTypeSendRec(adtReg, elem, visited),
                     _ -> false,
                 },
                 SendCompAdt -> match mapGet(adtReg, baseName) {
                     Some(ainfo) -> {
                         let key = mangleType(ty);
-                        if (listContainsStr(visiting, key)) true
-                        else checkAdtVariantsSend(adtReg, ainfo, targs, Cons(key, visiting))
+                        if (mapContains(visited, key)) true
+                        else {
+                            mapInsert(visited, key, true);
+                            checkAdtVariantsSend(adtReg, ainfo, targs, visited)
+                        }
                     },
                     None -> false,
                 },
@@ -214,7 +227,7 @@ def checkTypeSendRec(adtReg: Map String AdtInfo, ty: Type, visiting: List String
     },
 }
 
-def checkAdtVariantsSend(adtReg: Map String AdtInfo, ainfo: AdtInfo, targs: List Type, visiting: List String): Bool = {
+def checkAdtVariantsSend(adtReg: Map String AdtInfo, ainfo: AdtInfo, targs: List Type, visited: Map String Bool): Bool = {
     let sub = buildPairMap(ainfo.typeParams, targs);
     let curV = cellNew(ainfo.variants);
     let ok = cellNew(true);
@@ -226,7 +239,7 @@ def checkAdtVariantsSend(adtReg: Map String AdtInfo, ainfo: AdtInfo, targs: List
                     match cellGet(curF) {
                         Cons(ft, rF) -> {
                             let instFt = applyExplicitSubst(ft, sub);
-                            if (!checkTypeSendRec(adtReg, instFt, visiting)) cellSet(ok, false) else ();
+                            if (!checkTypeSendRec(adtReg, instFt, visited)) cellSet(ok, false) else ();
                             cellSet(curF, rF)
                         },
                         Nil -> (),
@@ -529,7 +542,7 @@ def dischargeConstraint(
                         } else ();
                         Ok(())
                     },
-                    _ -> dischargeSendConstraint(ctx, zty, wc.wcSpan, given, residual, Nil, depth),
+                    _ -> dischargeSendConstraint(ctx, zty, wc.wcSpan, given, residual, mapNew(), depth),
                 },
                 Nil -> Ok(()),
             }
@@ -543,7 +556,7 @@ def dischargeConstraint(
             match zArgs0 {
                 Cons(targetTy, _) -> {
                     let zt = zonkType(ctx.subst, targetTy);
-                    if (typeContainsScoped(ctx.adtReg, ctx.subst, zt, Nil)) {
+                    if (typeContainsScopedCached(ctx, zt)) {
                         Err(typeErr(wc.wcSpan, "Scoped value ('ScopedPtr' / 'Arena' / '$Scoped' closure) cannot escape its scope or be stored in a mutable container: '" + typeToString(zt) + "'"))
                     } else if (!hasNonModeTypeVar(ftvOrdered(zt))) {
                         Ok(())
@@ -651,6 +664,18 @@ def combineSendStatus(a: SendStatus, b: SendStatus): SendStatus = match (a, b) {
 }
 
 pub def evalSendStatus(ctx: InferCtx, rawTy: Type, assumeSharedVarOpt: Option String, visiting: List String): SendStatus = {
+    let visited: Map String Bool = mapNew();
+    let cur = cellNew(visiting);
+    while (match cellGet(cur) { Nil -> false, _ -> true }) {
+        match cellGet(cur) {
+            Cons(k, r) -> { mapInsert(visited, k, true); cellSet(cur, r) },
+            Nil -> (),
+        }
+    };
+    evalSendStatusRec(ctx, rawTy, assumeSharedVarOpt, visited)
+}
+
+def evalSendStatusRec(ctx: InferCtx, rawTy: Type, assumeSharedVarOpt: Option String, visited: Map String Bool): SendStatus = {
     let ty = zonkType(ctx.subst, rawTy);
     match ty {
         TyVoid -> SendYes,
@@ -672,66 +697,68 @@ pub def evalSendStatus(ctx: InferCtx, rawTy: Type, assumeSharedVarOpt: Option St
                 _ -> SendUnknown,
             }
         },
-        TyTuple(es) -> evalSendStatusList(ctx, es, assumeSharedVarOpt, visiting),
+        TyTuple(es) -> evalSendStatusList(ctx, es, assumeSharedVarOpt, visited),
         TyCon(name) ->
             if (isSkolemTypeName(name)) SendUnknown
             else match classifySendCon(name) {
             SendConNo -> SendNo,
             SendConYes -> SendYes,
             SendConAdt ->
-                if (listContainsStr(visiting, name)) SendYes
+                if (mapContains(visited, name)) SendYes
                 else match mapGet(ctx.adtReg, name) {
                     Some(ainfo) -> {
+                        mapInsert(visited, name, true);
                         let emptySub: Map String Type = mapNew();
-                        evalSendStatusVariants(ctx, ainfo.variants, emptySub, assumeSharedVarOpt, Cons(name, visiting))
+                        evalSendStatusVariants(ctx, ainfo.variants, emptySub, assumeSharedVarOpt, visited)
                     },
                     None -> SendYes,
                 },
         },
         TyComp(_, _) -> {
-            let key = mangleType(ty);
-            if (listContainsStr(visiting, key)) SendYes
-            else {
-                let (headTy, targs) = unrollTyComp(ty, Nil);
-                match headTy {
-                    TyCon(baseName) -> match classifySendComp(baseName) {
-                        SendCompNo -> SendNo,
-                        SendCompYes -> SendYes,
-                        SendCompElem -> evalSendStatusList(ctx, targs, assumeSharedVarOpt, Cons(key, visiting)),
-                        SendCompAdt -> match mapGet(ctx.adtReg, baseName) {
-                            Some(ainfo) -> {
+            let (headTy, targs) = unrollTyComp(ty, Nil);
+            match headTy {
+                TyCon(baseName) -> match classifySendComp(baseName) {
+                    SendCompNo -> SendNo,
+                    SendCompYes -> SendYes,
+                    SendCompElem -> evalSendStatusList(ctx, targs, assumeSharedVarOpt, visited),
+                    SendCompAdt -> match mapGet(ctx.adtReg, baseName) {
+                        Some(ainfo) -> {
+                            let key = mangleType(ty);
+                            if (mapContains(visited, key)) SendYes
+                            else {
+                                mapInsert(visited, key, true);
                                 let sub = buildPairMap(ainfo.typeParams, targs);
-                                evalSendStatusVariants(ctx, ainfo.variants, sub, assumeSharedVarOpt, Cons(key, visiting))
-                            },
-                            None -> SendNo,
+                                evalSendStatusVariants(ctx, ainfo.variants, sub, assumeSharedVarOpt, visited)
+                            }
                         },
+                        None -> SendNo,
                     },
-                    _ -> SendUnknown,
-                }
+                },
+                _ -> SendUnknown,
             }
         },
     }
 }
 
-def evalSendStatusList(ctx: InferCtx, ts: List Type, assumeSharedVarOpt: Option String, visiting: List String): SendStatus = match ts {
+def evalSendStatusList(ctx: InferCtx, ts: List Type, assumeSharedVarOpt: Option String, visited: Map String Bool): SendStatus = match ts {
     Nil -> SendYes,
     Cons(h, r) -> {
-        let sh = evalSendStatus(ctx, h, assumeSharedVarOpt, visiting);
+        let sh = evalSendStatusRec(ctx, h, assumeSharedVarOpt, visited);
         match sh {
             SendNo -> SendNo,
-            _ -> combineSendStatus(sh, evalSendStatusList(ctx, r, assumeSharedVarOpt, visiting)),
+            _ -> combineSendStatus(sh, evalSendStatusList(ctx, r, assumeSharedVarOpt, visited)),
         }
     },
 }
 
-def evalSendStatusVariants(ctx: InferCtx, vs: List VariantInfo, sub: Map String Type, assumeSharedVarOpt: Option String, visiting: List String): SendStatus = match vs {
+def evalSendStatusVariants(ctx: InferCtx, vs: List VariantInfo, sub: Map String Type, assumeSharedVarOpt: Option String, visited: Map String Bool): SendStatus = match vs {
     Nil -> SendYes,
     Cons(v, r) -> {
         let ftys = fmap((ft) -> applyExplicitSubst(ft, sub), v.fieldTypes);
-        let sv = evalSendStatusList(ctx, ftys, assumeSharedVarOpt, visiting);
+        let sv = evalSendStatusList(ctx, ftys, assumeSharedVarOpt, visited);
         match sv {
             SendNo -> SendNo,
-            _ -> combineSendStatus(sv, evalSendStatusVariants(ctx, r, sub, assumeSharedVarOpt, visiting)),
+            _ -> combineSendStatus(sv, evalSendStatusVariants(ctx, r, sub, assumeSharedVarOpt, visited)),
         }
     },
 }
@@ -752,7 +779,7 @@ pub def dischargeSendIf(
         match m {
             TyCon(mn) ->
                 if (mn == "$Local" || mn == "$Scoped") Ok(())
-                else if (mn == "$Shared") dischargeSendConstraint(ctx, t, sp, given, residual, Nil, depth + 1)
+                else if (mn == "$Shared") dischargeSendConstraint(ctx, t, sp, given, residual, mapNew(), depth + 1)
                 else Ok(()),
             _ -> {
                 let assumeOpt = match m {
@@ -779,7 +806,7 @@ def dischargeSendConstraint(
     sp: Span,
     given: List ConstraintSpec,
     residual: Cell (List WantedConstraint),
-    visiting: List String,
+    visited: Map String Bool,
     depth: Int
 ): Result Void String =
     if (depth > 32) Ok(())
@@ -793,7 +820,7 @@ def dischargeSendConstraint(
                 pushResidualWanted(residual, "Send", [TyVar(v)], sp);
                 Ok(())
             },
-            TyTuple(es) -> dischargeSendList(ctx, es, sp, given, residual, visiting, depth + 1),
+            TyTuple(es) -> dischargeSendList(ctx, es, sp, given, residual, visited, depth + 1),
             TyCon(name) ->
                 if (isSkolemTypeName(name)) {
                     Err(typeErr(sp, "Unsatisfied constraint 'Send' for (" + prettyType(TyCon(name)) + ")"))
@@ -801,41 +828,43 @@ def dischargeSendConstraint(
                 SendConNo -> Err(typeErr(sp, "No instance of 'Send' for non-thread-safe type '" + name + "'")),
                 SendConYes -> Ok(()),
                 SendConAdt ->
-                    if (listContainsStr(visiting, name)) Ok(())
+                    if (mapContains(visited, name)) Ok(())
                     else match mapGet(ctx.adtReg, name) {
                         Some(ainfo) -> {
+                            mapInsert(visited, name, true);
                             let emptySub: Map String Type = mapNew();
-                            dischargeAdtFieldsSend(ctx, ainfo.variants, emptySub, sp, given, residual, Cons(name, visiting), depth + 1)
+                            dischargeAdtFieldsSend(ctx, ainfo.variants, emptySub, sp, given, residual, visited, depth + 1)
                         },
                         None -> Ok(()),
                     },
             },
             TyComp(_, _) -> {
-                let key = mangleType(ty);
-                if (listContainsStr(visiting, key)) Ok(())
-                else {
-                    let (headTy, targs) = unrollTyComp(ty, Nil);
-                    match headTy {
-                        TyCon(baseName) -> match classifySendComp(baseName) {
-                            SendCompNo -> Err(typeErr(sp, "No instance of 'Send' for mutable container '" + typeToString(ty) + "'")),
-                            SendCompYes -> Ok(()),
-                            SendCompElem -> dischargeSendList(ctx, targs, sp, given, residual, Cons(key, visiting), depth + 1),
-                            SendCompAdt -> match mapGet(ctx.adtReg, baseName) {
-                                Some(ainfo) -> {
+                let (headTy, targs) = unrollTyComp(ty, Nil);
+                match headTy {
+                    TyCon(baseName) -> match classifySendComp(baseName) {
+                        SendCompNo -> Err(typeErr(sp, "No instance of 'Send' for mutable container '" + typeToString(ty) + "'")),
+                        SendCompYes -> Ok(()),
+                        SendCompElem -> dischargeSendList(ctx, targs, sp, given, residual, visited, depth + 1),
+                        SendCompAdt -> match mapGet(ctx.adtReg, baseName) {
+                            Some(ainfo) -> {
+                                let key = mangleType(ty);
+                                if (mapContains(visited, key)) Ok(())
+                                else {
+                                    mapInsert(visited, key, true);
                                     let sub = buildPairMap(ainfo.typeParams, targs);
-                                    dischargeAdtFieldsSend(ctx, ainfo.variants, sub, sp, given, residual, Cons(key, visiting), depth + 1)
-                                },
-                                None -> Err(typeErr(sp, "No instance of 'Send' for '" + typeToString(ty) + "'")),
+                                    dischargeAdtFieldsSend(ctx, ainfo.variants, sub, sp, given, residual, visited, depth + 1)
+                                }
                             },
+                            None -> Err(typeErr(sp, "No instance of 'Send' for '" + typeToString(ty) + "'")),
                         },
-                        TyVar(_) -> {
-                            if (!hasGivenConstraint(ctx, given, "Send", [ty])) {
-                                pushResidualWanted(residual, "Send", [ty], sp)
-                            } else ();
-                            Ok(())
-                        },
-                        _ -> Err(typeErr(sp, "No instance of 'Send' for '" + typeToString(ty) + "'")),
-                    }
+                    },
+                    TyVar(_) -> {
+                        if (!hasGivenConstraint(ctx, given, "Send", [ty])) {
+                            pushResidualWanted(residual, "Send", [ty], sp)
+                        } else ();
+                        Ok(())
+                    },
+                    _ -> Err(typeErr(sp, "No instance of 'Send' for '" + typeToString(ty) + "'")),
                 }
             },
         }
@@ -847,13 +876,13 @@ def dischargeSendList(
     sp: Span,
     given: List ConstraintSpec,
     residual: Cell (List WantedConstraint),
-    visiting: List String,
+    visited: Map String Bool,
     depth: Int
 ): Result Void String = match ts {
     Nil -> Ok(()),
     Cons(h, t) -> {
-        dischargeSendConstraint(ctx, h, sp, given, residual, visiting, depth)?;
-        dischargeSendList(ctx, t, sp, given, residual, visiting, depth)
+        dischargeSendConstraint(ctx, h, sp, given, residual, visited, depth)?;
+        dischargeSendList(ctx, t, sp, given, residual, visited, depth)
     },
 }
 
@@ -864,7 +893,7 @@ def dischargeAdtFieldsSend(
     sp: Span,
     given: List ConstraintSpec,
     residual: Cell (List WantedConstraint),
-    visiting: List String,
+    visited: Map String Bool,
     depth: Int
 ): Result Void String = match vs {
     Nil -> Ok(()),
@@ -880,8 +909,8 @@ def dischargeAdtFieldsSend(
                 Nil -> (),
             }
         };
-        dischargeSendList(ctx, listRev(cellGet(instFieldsRev)), sp, given, residual, visiting, depth)?;
-        dischargeAdtFieldsSend(ctx, rest, sub, sp, given, residual, visiting, depth)
+        dischargeSendList(ctx, listRev(cellGet(instFieldsRev)), sp, given, residual, visited, depth)?;
+        dischargeAdtFieldsSend(ctx, rest, sub, sp, given, residual, visited, depth)
     },
 }
 
@@ -1290,14 +1319,14 @@ pub def generalizeType(
     Ok((scm, cellGet(outerWanted)))
 }
 
-def typeContainsScopedList(adtReg: Map String AdtInfo, subst: Map String Type, ts: List Type, visiting: List String): Bool = match ts {
+def typeContainsScopedListRec(adtReg: Map String AdtInfo, subst: Map String Type, ts: List Type, visited: Map String Bool, cache: Map String Bool): Bool = match ts {
     Nil -> false,
     Cons(h, r) ->
-        if (typeContainsScoped(adtReg, subst, h, visiting)) true
-        else typeContainsScopedList(adtReg, subst, r, visiting),
+        if (typeContainsScopedRec(adtReg, subst, h, visited, cache)) true
+        else typeContainsScopedListRec(adtReg, subst, r, visited, cache),
 }
 
-def typeContainsScopedVariants(adtReg: Map String AdtInfo, subst: Map String Type, vs: List VariantInfo, sub: Map String Type, visiting: List String): Bool = match vs {
+def typeContainsScopedVariantsRec(adtReg: Map String AdtInfo, subst: Map String Type, vs: List VariantInfo, sub: Map String Type, visited: Map String Bool, cache: Map String Bool): Bool = match vs {
     Nil -> false,
     Cons(v, rv) -> {
         let curF = cellNew(v.fieldTypes);
@@ -1306,17 +1335,17 @@ def typeContainsScopedVariants(adtReg: Map String AdtInfo, subst: Map String Typ
             match cellGet(curF) {
                 Cons(ft, rF) -> {
                     let instFt = applyExplicitSubst(ft, sub);
-                    if (typeContainsScoped(adtReg, subst, instFt, visiting)) cellSet(hit, true) else ();
+                    if (typeContainsScopedRec(adtReg, subst, instFt, visited, cache)) cellSet(hit, true) else ();
                     cellSet(curF, rF)
                 },
                 Nil -> (),
             }
         };
-        if (cellGet(hit)) true else typeContainsScopedVariants(adtReg, subst, rv, sub, visiting)
+        if (cellGet(hit)) true else typeContainsScopedVariantsRec(adtReg, subst, rv, sub, visited, cache)
     },
 }
 
-pub def typeContainsScoped(adtReg: Map String AdtInfo, subst: Map String Type, rawTy: Type, visiting: List String): Bool = {
+def typeContainsScopedRec(adtReg: Map String AdtInfo, subst: Map String Type, rawTy: Type, visited: Map String Bool, cache: Map String Bool): Bool = {
     let ty = zonkType(subst, rawTy);
     match ty {
         TyVoid -> false,
@@ -1325,47 +1354,123 @@ pub def typeContainsScoped(adtReg: Map String AdtInfo, subst: Map String Type, r
             TyCon(mn) -> mn == "$Scoped",
             _ -> false,
         },
-        TyTuple(es) -> typeContainsScopedList(adtReg, subst, es, visiting),
+        TyTuple(es) -> typeContainsScopedListRec(adtReg, subst, es, visited, cache),
         TyCon(name) ->
             if (name == "ScopedPtr" || name == "Arena" || name == "$Scoped") true
-            else if (listContainsStr(visiting, name)) false
-            else match mapGet(adtReg, name) {
-                Some(ainfo) -> {
-                    let emptySub: Map String Type = mapNew();
-                    typeContainsScopedVariants(adtReg, subst, ainfo.variants, emptySub, Cons(name, visiting))
-                },
-                None -> false,
+            else match mapGet(cache, name) {
+                Some(b) -> b,
+                None ->
+                    if (mapContains(visited, name)) false
+                    else match mapGet(adtReg, name) {
+                        Some(ainfo) -> {
+                            mapInsert(visited, name, true);
+                            let emptySub: Map String Type = mapNew();
+                            typeContainsScopedVariantsRec(adtReg, subst, ainfo.variants, emptySub, visited, cache)
+                        },
+                        None -> false,
+                    },
             },
         TyComp(_, _) -> {
-            let key = mangleType(ty);
-            if (listContainsStr(visiting, key)) false
-            else {
-                let args = cellNew(Nil);
-                let curr = cellNew(ty);
-                let looping = cellNew(true);
-                while (cellGet(looping)) {
-                    match cellGet(curr) {
-                        TyComp(b, a) -> { cellSet(args, Cons(a, cellGet(args))); cellSet(curr, b) },
-                        _ -> cellSet(looping, false),
-                    }
-                };
-                let targs = cellGet(args);
-                if (typeContainsScopedList(adtReg, subst, targs, Cons(key, visiting))) true
-                else match cellGet(curr) {
-                    TyCon(baseName) ->
-                        if (baseName == "Simd") false
-                        else match mapGet(adtReg, baseName) {
-                            Some(ainfo) -> {
-                                let sub = buildPairMap(ainfo.typeParams, targs);
-                                typeContainsScopedVariants(adtReg, subst, ainfo.variants, sub, Cons(key, visiting))
-                            },
-                            None -> false,
+            let (headTy, targs) = unrollTyComp(ty, Nil);
+            match headTy {
+                TyCon(baseName) ->
+                    if (baseName == "Simd") false
+                    else match mapGet(adtReg, baseName) {
+                        Some(ainfo) -> {
+                            let key = mangleType(ty);
+                            if (mapContains(visited, key)) false
+                            else {
+                                mapInsert(visited, key, true);
+                                if (typeContainsScopedListRec(adtReg, subst, targs, visited, cache)) true
+                                else {
+                                    let sub = buildPairMap(ainfo.typeParams, targs);
+                                    typeContainsScopedVariantsRec(adtReg, subst, ainfo.variants, sub, visited, cache)
+                                }
+                            }
                         },
-                    _ -> false,
-                }
+                        None -> typeContainsScopedListRec(adtReg, subst, targs, visited, cache),
+                    },
+                _ -> typeContainsScopedListRec(adtReg, subst, targs, visited, cache),
             }
         },
     }
+}
+
+pub def typeContainsScopedCached(ctx: InferCtx, rawTy: Type): Bool = {
+    let ty = zonkType(ctx.subst, rawTy);
+    match ty {
+        TyVoid -> false,
+        TyVar(_) -> false,
+        TyArr(m, _, _) -> match zonkType(ctx.subst, m) {
+            TyCon(mn) -> mn == "$Scoped",
+            _ -> false,
+        },
+        TyCon(name) ->
+            if (name == "ScopedPtr" || name == "Arena" || name == "$Scoped") true
+            else match mapGet(ctx.scopedCache, name) {
+                Some(b) -> b,
+                None -> match mapGet(ctx.adtReg, name) {
+                    Some(ainfo) -> {
+                        let visited: Map String Bool = mapNew();
+                        mapInsert(visited, name, true);
+                        let emptySub: Map String Type = mapNew();
+                        let res = typeContainsScopedVariantsRec(ctx.adtReg, ctx.subst, ainfo.variants, emptySub, visited, ctx.scopedCache);
+                        match ainfo.typeParams {
+                            Nil -> mapInsert(ctx.scopedCache, name, res),
+                            _ -> (),
+                        };
+                        res
+                    },
+                    None -> false,
+                },
+            },
+        TyComp(_, _) -> {
+            let (headTy, targs) = unrollTyComp(ty, Nil);
+            let curA = cellNew(targs);
+            let hitArg = cellNew(false);
+            while (match cellGet(curA) { Nil -> false, _ -> !cellGet(hitArg) }) {
+                match cellGet(curA) {
+                    Cons(a, r) -> {
+                        if (typeContainsScopedCached(ctx, a)) cellSet(hitArg, true) else ();
+                        cellSet(curA, r)
+                    },
+                    Nil -> (),
+                }
+            };
+            if (cellGet(hitArg)) true
+            else match headTy {
+                TyCon(baseName) ->
+                    if (baseName == "Simd") false
+                    else match mapGet(ctx.adtReg, baseName) {
+                        Some(ainfo) -> {
+                            let visited: Map String Bool = mapNew();
+                            mapInsert(visited, mangleType(ty), true);
+                            let sub = buildPairMap(ainfo.typeParams, targs);
+                            typeContainsScopedVariantsRec(ctx.adtReg, ctx.subst, ainfo.variants, sub, visited, ctx.scopedCache)
+                        },
+                        None -> false,
+                    },
+                _ -> false,
+            }
+        },
+        _ -> {
+            let visited: Map String Bool = mapNew();
+            typeContainsScopedRec(ctx.adtReg, ctx.subst, ty, visited, ctx.scopedCache)
+        },
+    }
+}
+
+pub def typeContainsScoped(adtReg: Map String AdtInfo, subst: Map String Type, rawTy: Type, visiting: List String): Bool = {
+    let visited: Map String Bool = mapNew();
+    let cur = cellNew(visiting);
+    while (match cellGet(cur) { Nil -> false, _ -> true }) {
+        match cellGet(cur) {
+            Cons(k, r) -> { mapInsert(visited, k, true); cellSet(cur, r) },
+            Nil -> (),
+        }
+    };
+    let emptyCache: Map String Bool = mapNew();
+    typeContainsScopedRec(adtReg, subst, rawTy, visited, emptyCache)
 }
 
 def methodNamesMatch(expected: String, actual: String): Bool =

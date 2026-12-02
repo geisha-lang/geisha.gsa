@@ -288,12 +288,85 @@ static gc_page_t *_full_pages[GC_NUM_CLASSES];
 static gc_page_t *_active_pages[GC_NUM_CLASSES]; /* Pages currently owned by threads */
 
 /* Large objects (> 4096 B) + O(1) hash table keyed by payload_ptr */
+typedef struct {
+    uintptr_t start;
+    uintptr_t end;
+    gc_large_t *obj;
+} gc_large_range_t;
+
 static gc_large_t *_large_head = NULL;
 static gc_large_t **_large_table = NULL;
 static size_t _large_table_cap = 0;
 static size_t _large_table_mask = 0;
 static size_t _large_count = 0;
 static size_t _large_total_bytes = 0;
+static gc_large_range_t *_large_ranges = NULL;
+static size_t _large_ranges_cap = 0;
+static size_t _large_ranges_len = 0;
+static bool _large_ranges_ready = false;
+
+static int cmp_large_range(const void *a, const void *b)
+{
+    uintptr_t sa = ((const gc_large_range_t *)a)->start;
+    uintptr_t sb = ((const gc_large_range_t *)b)->start;
+    return (sa < sb) ? -1 : ((sa > sb) ? 1 : 0);
+}
+
+static gc_large_t *find_large_obj_interior_locked(uintptr_t candidate)
+{
+    if (_large_count <= 8) {
+        for (gc_large_t *cur = _large_head; cur != NULL; cur = cur->next) {
+            if (candidate >= cur->payload_ptr &&
+                candidate < cur->payload_ptr + cur->payload_words * WORD_SIZE) {
+                return cur;
+            }
+        }
+        return NULL;
+    }
+    if (!_large_ranges_ready) {
+        if (_large_ranges_cap < _large_count) {
+            size_t ncap = _large_count + (_large_count >> 1) + 16u;
+            gc_large_range_t *nr = (gc_large_range_t *)realloc(_large_ranges, ncap * sizeof(gc_large_range_t));
+            if (nr == NULL) {
+                for (gc_large_t *cur = _large_head; cur != NULL; cur = cur->next) {
+                    if (candidate >= cur->payload_ptr &&
+                        candidate < cur->payload_ptr + cur->payload_words * WORD_SIZE) {
+                        return cur;
+                    }
+                }
+                return NULL;
+            }
+            _large_ranges = nr;
+            _large_ranges_cap = ncap;
+        }
+        size_t n = 0;
+        for (gc_large_t *cur = _large_head; cur != NULL; cur = cur->next) {
+            _large_ranges[n].start = cur->payload_ptr;
+            _large_ranges[n].end = cur->payload_ptr + cur->payload_words * WORD_SIZE;
+            _large_ranges[n].obj = cur;
+            n++;
+        }
+        qsort(_large_ranges, n, sizeof(gc_large_range_t), cmp_large_range);
+        _large_ranges_len = n;
+        _large_ranges_ready = true;
+    }
+    size_t lo = 0, hi = _large_ranges_len;
+    while (lo < hi) {
+        size_t mid = lo + ((hi - lo) >> 1);
+        if (_large_ranges[mid].start <= candidate) {
+            lo = mid + 1u;
+        } else {
+            hi = mid;
+        }
+    }
+    if (lo > 0) {
+        const gc_large_range_t *r = &_large_ranges[lo - 1u];
+        if (candidate >= r->start && candidate < r->end) {
+            return r->obj;
+        }
+    }
+    return NULL;
+}
 
 /* Size-classed span cache for medium-large blocks (<= 1 MB, default 8 MB cap; tightened by gc_set_mem_limit; drained by gc_trim) */
 #define LARGE_CACHE_MAX_BYTES           (1024u * 1024u)
@@ -2272,13 +2345,7 @@ static bool try_mark_root_ptr_push(uintptr_t candidate, size_t *sp)
     if (_large_count > 0 && candidate >= _min_large_addr && candidate < _max_large_addr) {
         gc_large_t *lo = ((candidate & (WORD_SIZE - 1)) == 0) ? find_large_obj(candidate) : NULL;
         if (lo == NULL) {
-            for (gc_large_t *cur = _large_head; cur != NULL; cur = cur->next) {
-                if (candidate >= cur->payload_ptr &&
-                    candidate < cur->payload_ptr + cur->payload_words * WORD_SIZE) {
-                    lo = cur;
-                    break;
-                }
-            }
+            lo = find_large_obj_interior_locked(candidate);
         }
         if (lo != NULL && !lo->marked) {
             lo->marked = true;
@@ -2688,6 +2755,7 @@ static void verify_write_barriers_locked(void)
 static void gc_collect_locked(gc_thread_t *collector, bool force_major)
 {
     _stw_in_progress = true;
+    _large_ranges_ready = false;
     __atomic_store_n(&__gs_gc_stw_requested, 1, __ATOMIC_SEQ_CST);
 
     if (collector != NULL) {

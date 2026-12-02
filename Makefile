@@ -130,8 +130,8 @@ stage1: $(BUILD_DIR)/geisha1$(EXE_EXT)
 $(BUILD_DIR)/stage1.ll: $(STAGE0_DEP) $(wildcard src/*.gsa src/*/*.gsa src/*/*/*.gsa) geisha.toml geisha.lock | $(BUILD_DIR)
 	$(STAGE0) build -e -o $(BUILD_DIR)/stage1.ll
 
-$(BUILD_DIR)/geisha1$(EXE_EXT): $(BUILD_DIR)/stage1.ll $(RUNTIME_LIB)
-	$(HOST_ENV) $(CC) $(HOST_TARGET) $(STAGE1_OPT) -Wno-override-module $(HOST_PTHREAD) -x ir $(BUILD_DIR)/stage1.ll -x none $(RUNTIME_LIB) $(HOST_LIBS) -o $(BUILD_DIR)/geisha1$(EXE_EXT)
+$(BUILD_DIR)/geisha1$(EXE_EXT): $(STAGE0_DEP) $(RUNTIME_LIB) $(wildcard src/*.gsa src/*/*.gsa src/*/*/*.gsa) geisha.toml geisha.lock | $(BUILD_DIR)
+	$(HOST_ENV) CC="$(CC)" $(STAGE0) build --runtime $(RUNTIME_LIB) $(STAGE1_OPT) -o $(BUILD_DIR)/geisha1$(EXE_EXT)
 
 stage2: $(BUILD_DIR)/geisha2$(EXE_EXT)
 
