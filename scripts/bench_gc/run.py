@@ -46,8 +46,8 @@ def run_once(scenario_id: int, count: int):
     if proc.returncode != 0:
         print(f"Scenario {scenario_id} failed: {proc.stderr}", file=sys.stderr)
         sys.exit(1)
-    rss_mb = 0.0
-    foot_mb = 0.0
+    rss_mb = None
+    foot_mb = None
     m_rss = re.search(r"(\d+)\s+maximum resident set size", proc.stderr)
     if m_rss:
         rss_mb = int(m_rss.group(1)) / (1024.0 * 1024.0)
@@ -58,7 +58,10 @@ def run_once(scenario_id: int, count: int):
 
 
 def main():
-    geisha_bin = sys.argv[1] if len(sys.argv) > 1 else os.path.expanduser("~/.geisha/bin/geisha")
+    default_bin = os.path.join(ROOT, "build", "geisha2")
+    if not os.path.exists(default_bin):
+        default_bin = os.path.expanduser("~/.geisha/bin/geisha")
+    geisha_bin = sys.argv[1] if len(sys.argv) > 1 else default_bin
     repeats = int(sys.argv[2]) if len(sys.argv) > 2 else 3
     build(geisha_bin)
     print(f"{'Scenario':<24} {'Wall(ms)':>10} {'MaxRSS(MB)':>12} {'Footprint(MB)':>14} {'Out':>14}")
@@ -69,11 +72,15 @@ def main():
         for _ in range(repeats):
             dt, rss, foot, out = run_once(sid, count)
             times.append(dt)
-            rsss.append(rss)
-            foots.append(foot)
+            if rss is not None:
+                rsss.append(rss)
+            if foot is not None:
+                foots.append(foot)
+        rss_s = f"{statistics.median(rsss):>12.2f}" if rsss else f"{'N/A':>12}"
+        foot_s = f"{statistics.median(foots):>14.2f}" if foots else f"{'N/A':>14}"
         print(
             f"{name:<24} {statistics.median(times):>10.1f} "
-            f"{statistics.median(rsss):>12.2f} {statistics.median(foots):>14.2f} {out:>14}"
+            f"{rss_s} {foot_s} {out:>14}"
         )
 
 
