@@ -27,10 +27,17 @@ void gc_enter_blocking_capture(void);
 void gc_leave_blocking(void);
 
 /* Allocation APIs */
+typedef struct gc_type_desc_t {
+    uint32_t desc_id;
+    uint32_t bitmap_words;
+    uint64_t bitmap[];
+} gc_type_desc_t;
+
 void *gc_alloc(size_t size_bytes);
 void *gc_alloc_atomic(size_t size_bytes);
 void *gc_alloc_atomic_uninit(size_t size_bytes);
 void *gc_alloc_masked(size_t size_bytes, uint64_t ptr_mask);
+void *gc_alloc_typed(size_t size_bytes, gc_type_desc_t *desc);
 
 /* Compiler-owned MutArray storage. Offsets are static byte offsets of GC
  * pointer slots within each element. A single pointer at offset zero may

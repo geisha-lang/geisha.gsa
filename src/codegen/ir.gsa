@@ -735,15 +735,126 @@ def emitInlineNurseryAlloc(
     }
 }
 
+def accumWidePtrType(ty: Type, baseOff: Int, bmap: MutArray Int64, bwords: Int): Bool = match ty {
+    TyVoid -> true,
+    TyVar(_) -> false,
+    TyTuple(es) -> accumWidePtrFields(es, baseOff, bmap, bwords),
+    _ -> match unboxedAdtFields(ty) {
+        Some(fs) -> accumWidePtrFields(fs, baseOff, bmap, bwords),
+        None ->
+            if (isNoscanElemType(ty)) true
+            else if (baseOff < 0 || (baseOff & 7) != 0) false
+            else {
+                let wordIdx = baseOff / 8;
+                let bw = wordIdx / 64;
+                if (bw < 0 || bw >= bwords) false
+                else {
+                    let bit = wordIdx % 64;
+                    let cur = arrayGet(bmap, bw);
+                    arraySet(bmap, bw, cur | (intToI64(1) << bit));
+                    true
+                }
+            },
+    },
+}
+
+def accumWidePtrFields(ts: List Type, startOff: Int, bmap: MutArray Int64, bwords: Int): Bool = {
+    let off = cellNew(startOff);
+    let ok = cellNew(true);
+    let cur = cellNew(ts);
+    while (cellGet(ok) && match cellGet(cur) { Nil -> false, _ -> true }) {
+        match cellGet(cur) {
+            Cons(el, r) -> {
+                let (sz, al) = typeSizeAndAlignFor(el, 8);
+                let aligned = alignUp(cellGet(off), al);
+                if (accumWidePtrType(el, aligned, bmap, bwords)) {
+                    cellSet(off, aligned + sz)
+                } else {
+                    cellSet(ok, false)
+                };
+                cellSet(cur, r)
+            },
+            Nil -> (),
+        }
+    };
+    cellGet(ok)
+}
+
+def emitWideTypeDescGlobal(mctx: ModEmitCtx, bmap: MutArray Int64, bwords: Int): String = {
+    let keyBuf = bufNew();
+    bufPushStr(keyBuf, "tdesc:");
+    bufPushStr(keyBuf, intToStr(bwords));
+    let i = cellNew(0);
+    while (cellGet(i) < bwords) {
+        let idx = cellGet(i);
+        bufPushStr(keyBuf, ":");
+        bufPushStr(keyBuf, i64ToStr(arrayGet(bmap, idx)));
+        cellSet(i, idx + 1)
+    };
+    let key = bufToString(keyBuf);
+    match mapGet(mctx.mcConstPool, key) {
+        Some(sym) -> sym,
+        None -> {
+            let id = cellGet(mctx.mcStrCnt);
+            cellSet(mctx.mcStrCnt, id + 1);
+            let sym = "@.tdesc." + intToStr(id);
+            let bwStr = intToStr(bwords);
+            bufPushStr(mctx.mcStrDecls, sym);
+            bufPushStr(mctx.mcStrDecls, " = private global { i32, i32, [");
+            bufPushStr(mctx.mcStrDecls, bwStr);
+            bufPushStr(mctx.mcStrDecls, " x i64] } { i32 0, i32 ");
+            bufPushStr(mctx.mcStrDecls, bwStr);
+            bufPushStr(mctx.mcStrDecls, ", [");
+            bufPushStr(mctx.mcStrDecls, bwStr);
+            bufPushStr(mctx.mcStrDecls, " x i64] [");
+            let j = cellNew(0);
+            while (cellGet(j) < bwords) {
+                let jj = cellGet(j);
+                if (jj > 0) bufPushStr(mctx.mcStrDecls, ", ") else ();
+                bufPushStr(mctx.mcStrDecls, "i64 ");
+                bufPushStr(mctx.mcStrDecls, i64ToStr(arrayGet(bmap, jj)));
+                cellSet(j, jj + 1)
+            };
+            bufPushStr(mctx.mcStrDecls, "] }, align 8\n");
+            mapInsert(mctx.mcConstPool, key, sym);
+            sym
+        },
+    }
+}
+
+def emitWideGcAllocOrFallback(mctx: ModEmitCtx, fctx: FnEmitCtx, byteSz: Int, bmap: MutArray Int64, bwords: Int, ok: Bool): String =
+    if (!ok || bwords <= 0) emitAssign(fctx, "call ptr @gc_alloc(i64 " + intToStr(byteSz) + ")")
+    else {
+        let anyPtr = cellNew(false);
+        let i = cellNew(0);
+        while (cellGet(i) < bwords) {
+            let idx = cellGet(i);
+            if (arrayGet(bmap, idx) != intToI64(0)) cellSet(anyPtr, true) else ();
+            cellSet(i, idx + 1)
+        };
+        if (!cellGet(anyPtr)) {
+            emitInlineNurseryAlloc(mctx, fctx, byteSz, true, false, intToI64(0), "call ptr @gc_alloc_atomic_uninit(i64 " + intToStr(byteSz) + ")")
+        } else {
+            let sym = emitWideTypeDescGlobal(mctx, bmap, bwords);
+            emitAssign(fctx, "call ptr @gc_alloc_typed(i64 " + intToStr(byteSz) + ", ptr " + sym + ")")
+        }
+    }
+
 pub def emitGcAllocForType(mctx: ModEmitCtx, fctx: FnEmitCtx, byteSz: Int, ty: Type): String =
     if (isNoscanElemType(ty)) {
         emitInlineNurseryAlloc(mctx, fctx, byteSz, true, false, intToI64(0), "call ptr @gc_alloc_atomic_uninit(i64 " + intToStr(byteSz) + ")")
-    } else if (!mctx.mcIsWasm) {
+    } else if (!mctx.mcIsWasm && mctx.mcPtrSize == 8) {
         match accumPtrMaskType(ty, 0, intToI64(0)) {
             Some(mask) ->
                 if (mask == intToI64(0)) emitInlineNurseryAlloc(mctx, fctx, byteSz, true, false, intToI64(0), "call ptr @gc_alloc_atomic_uninit(i64 " + intToStr(byteSz) + ")")
                 else emitInlineNurseryAlloc(mctx, fctx, byteSz, false, true, mask, "call ptr @gc_alloc_masked(i64 " + intToStr(byteSz) + ", i64 " + i64ToStr(mask) + ")"),
-            None -> emitAssign(fctx, "call ptr @gc_alloc(i64 " + intToStr(byteSz) + ")"),
+            None -> {
+                let totalWords = if (byteSz <= 0) 1 else (byteSz + 7) / 8;
+                let bwords = (totalWords + 63) / 64;
+                let bmap: MutArray Int64 = arrayNewZeroed(bwords);
+                let ok = accumWidePtrType(ty, 0, bmap, bwords);
+                emitWideGcAllocOrFallback(mctx, fctx, byteSz, bmap, bwords, ok)
+            },
         }
     } else {
         emitAssign(fctx, "call ptr @gc_alloc(i64 " + intToStr(byteSz) + ")")
@@ -782,12 +893,18 @@ pub def computeCodegenVariantGcMaskSExpr(baseName: String, targs: List Type, fie
 pub def emitGcAllocForFields(mctx: ModEmitCtx, fctx: FnEmitCtx, byteSz: Int, fieldTys: List Type, startOff: Int): String =
     if (isNoscanList(fieldTys)) {
         emitInlineNurseryAlloc(mctx, fctx, byteSz, true, false, intToI64(0), "call ptr @gc_alloc_atomic_uninit(i64 " + intToStr(byteSz) + ")")
-    } else if (!mctx.mcIsWasm) {
+    } else if (!mctx.mcIsWasm && mctx.mcPtrSize == 8) {
         match computeFieldsGcMask64(fieldTys, startOff) {
             Some(mask) ->
                 if (mask == intToI64(0)) emitInlineNurseryAlloc(mctx, fctx, byteSz, true, false, intToI64(0), "call ptr @gc_alloc_atomic_uninit(i64 " + intToStr(byteSz) + ")")
                 else emitInlineNurseryAlloc(mctx, fctx, byteSz, false, true, mask, "call ptr @gc_alloc_masked(i64 " + intToStr(byteSz) + ", i64 " + i64ToStr(mask) + ")"),
-            None -> emitAssign(fctx, "call ptr @gc_alloc(i64 " + intToStr(byteSz) + ")"),
+            None -> {
+                let totalWords = if (byteSz <= 0) 1 else (byteSz + 7) / 8;
+                let bwords = (totalWords + 63) / 64;
+                let bmap: MutArray Int64 = arrayNewZeroed(bwords);
+                let ok = accumWidePtrFields(fieldTys, startOff, bmap, bwords);
+                emitWideGcAllocOrFallback(mctx, fctx, byteSz, bmap, bwords, ok)
+            },
         }
     } else {
         emitAssign(fctx, "call ptr @gc_alloc(i64 " + intToStr(byteSz) + ")")
@@ -3110,6 +3227,7 @@ def targetRuntimeDeclares(isWasm: Bool): List (String, String) =
         ("gc_host_enter", "declare i64 @gc_host_enter(ptr) nounwind"),
         ("gc_host_leave", "declare void @gc_host_leave(i64) nounwind"),
         ("gc_alloc_masked", "declare noalias nonnull ptr @gc_alloc_masked(i64, i64) nounwind"),
+        ("gc_alloc_typed", "declare noalias nonnull ptr @gc_alloc_typed(i64, ptr) nounwind"),
         ("gc_write_barrier", "declare void @gc_write_barrier(ptr) cold nounwind"),
         ("gc_write_barrier_slot", "declare void @gc_write_barrier_slot(ptr, ptr, i64) cold nounwind"),
         ("gc_safepoint_slow", "declare void @gc_safepoint_slow() cold nounwind"),
