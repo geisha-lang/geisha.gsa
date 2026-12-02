@@ -27,6 +27,9 @@ void gc_enter_blocking_capture(void);
 void gc_leave_blocking(void);
 
 /* Allocation APIs */
+/* Exact pointer-bitmap descriptor for >40-word objects.
+ * Contract: `desc` must have static/process lifetime, be writable (for lazy atomic
+ * registration of `desc_id`), and be zero-initialized (`desc_id == 0`). */
 typedef struct gc_type_desc_t {
     uint32_t desc_id;
     uint32_t bitmap_words;

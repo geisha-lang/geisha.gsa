@@ -2754,13 +2754,17 @@ static void pmark_drain_worker(gc_mark_item_t **stack, size_t *cap)
                 uint32_t did = Get_typedesc_id_hdr(hdr_val);
                 const gc_type_desc_t *desc = (did > 0 && did <= _type_desc_count) ? _type_descs[did] : NULL;
                 if (desc != NULL) {
+                    size_t payload_words = (large_words != 0) ? large_words : Get_payload_words_hdr(hdr_val);
                     for (uint32_t bw = 0; bw < desc->bitmap_words; bw++) {
-                        uint64_t mask = desc->bitmap[bw];
                         size_t base_w = (size_t)bw * 64u;
+                        if (base_w >= payload_words) break;
+                        uint64_t mask = desc->bitmap[bw];
                         while (mask != 0) {
                             unsigned b = (unsigned)__builtin_ctzll(mask);
                             mask &= mask - 1;
-                            uintptr_t val = fields[base_w + b];
+                            size_t idx = base_w + b;
+                            if (idx >= payload_words) break;
+                            uintptr_t val = fields[idx];
                             if (val != 0) {
                                 try_mark_ptr_parallel(val, stack, &sp, cap);
                             }
@@ -2926,13 +2930,17 @@ static void drain_mark_stack(size_t *sp)
             uint32_t did = Get_typedesc_id_hdr(hdr_val);
             const gc_type_desc_t *desc = (did > 0 && did <= _type_desc_count) ? _type_descs[did] : NULL;
             if (desc != NULL) {
+                size_t payload_words = (large_words != 0) ? large_words : Get_payload_words_hdr(hdr_val);
                 for (uint32_t bw = 0; bw < desc->bitmap_words; bw++) {
-                    uint64_t mask = desc->bitmap[bw];
                     size_t base_w = (size_t)bw * 64u;
+                    if (base_w >= payload_words) break;
+                    uint64_t mask = desc->bitmap[bw];
                     while (mask != 0) {
                         unsigned b = (unsigned)__builtin_ctzll(mask);
                         mask &= mask - 1;
-                        uintptr_t val = fields[base_w + b];
+                        size_t idx = base_w + b;
+                        if (idx >= payload_words) break;
+                        uintptr_t val = fields[idx];
                         if (val != 0) {
                             try_mark_ptr_push(val, sp);
                         }
@@ -2972,14 +2980,35 @@ static void scan_object_children_only(uintptr_t payload_ptr)
     if (Is_large_card_hdr(hdr_val)) {
         gc_large_t *lo = (gc_large_t *)(payload_ptr - GC_LARGE_HDR_OFFSET);
         size_t payload_words = lo->payload_words;
+        const gc_type_desc_t *tdesc = NULL;
+        if (Is_typedesc_hdr(hdr_val)) {
+            uint32_t did = Get_typedesc_id_hdr(hdr_val);
+            if (did > 0 && did <= _type_desc_count) tdesc = _type_descs[did];
+        }
         if (lo->card_all_dirty || lo->cards == NULL) {
             lo->card_all_dirty = 0;
             lo->card_queued = 0;
             if (lo->cards != NULL) memset(lo->cards, 0, lo->card_count);
-            for (size_t i = 0; i < payload_words; i++) {
-                uintptr_t val = fields[i];
-                if (val != 0) {
-                    try_mark_ptr_push(val, &sp);
+            if (tdesc != NULL) {
+                for (uint32_t bw = 0; bw < tdesc->bitmap_words; bw++) {
+                    size_t base_w = (size_t)bw * 64u;
+                    if (base_w >= payload_words) break;
+                    uint64_t mask = tdesc->bitmap[bw];
+                    while (mask != 0) {
+                        unsigned b = (unsigned)__builtin_ctzll(mask);
+                        mask &= mask - 1;
+                        size_t idx = base_w + b;
+                        if (idx >= payload_words) break;
+                        uintptr_t val = fields[idx];
+                        if (val != 0) try_mark_ptr_push(val, &sp);
+                    }
+                }
+            } else {
+                for (size_t i = 0; i < payload_words; i++) {
+                    uintptr_t val = fields[i];
+                    if (val != 0) {
+                        try_mark_ptr_push(val, &sp);
+                    }
                 }
             }
         } else {
@@ -2990,12 +3019,28 @@ static void scan_object_children_only(uintptr_t payload_ptr)
                 if (cards[c] == 0) continue;
                 cards[c] = 0;
                 size_t wstart = c * GC_CARD_WORDS;
-                size_t wend = wstart + GC_CARD_WORDS;
-                if (wend > payload_words) wend = payload_words;
-                for (size_t i = wstart; i < wend; i++) {
-                    uintptr_t val = fields[i];
-                    if (val != 0) {
-                        try_mark_ptr_push(val, &sp);
+                if (wstart >= payload_words) break;
+                if (tdesc != NULL) {
+                    /* 1 card (512 B = 64 words) maps 1:1 to 1 uint64_t bitmap word */
+                    if (c < tdesc->bitmap_words) {
+                        uint64_t mask = tdesc->bitmap[c];
+                        while (mask != 0) {
+                            unsigned b = (unsigned)__builtin_ctzll(mask);
+                            mask &= mask - 1;
+                            size_t idx = wstart + b;
+                            if (idx >= payload_words) break;
+                            uintptr_t val = fields[idx];
+                            if (val != 0) try_mark_ptr_push(val, &sp);
+                        }
+                    }
+                } else {
+                    size_t wend = wstart + GC_CARD_WORDS;
+                    if (wend > payload_words) wend = payload_words;
+                    for (size_t i = wstart; i < wend; i++) {
+                        uintptr_t val = fields[i];
+                        if (val != 0) {
+                            try_mark_ptr_push(val, &sp);
+                        }
                     }
                 }
             }
@@ -3014,13 +3059,18 @@ static void scan_object_children_only(uintptr_t payload_ptr)
         uint32_t did = Get_typedesc_id_hdr(hdr_val);
         const gc_type_desc_t *desc = (did > 0 && did <= _type_desc_count) ? _type_descs[did] : NULL;
         if (desc != NULL) {
+            gc_large_t *lo = find_large_obj(payload_ptr);
+            size_t payload_words = (lo != NULL) ? lo->payload_words : Get_payload_words_hdr(hdr_val);
             for (uint32_t bw = 0; bw < desc->bitmap_words; bw++) {
-                uint64_t mask = desc->bitmap[bw];
                 size_t base_w = (size_t)bw * 64u;
+                if (base_w >= payload_words) break;
+                uint64_t mask = desc->bitmap[bw];
                 while (mask != 0) {
                     unsigned b = (unsigned)__builtin_ctzll(mask);
                     mask &= mask - 1;
-                    uintptr_t val = fields[base_w + b];
+                    size_t idx = base_w + b;
+                    if (idx >= payload_words) break;
+                    uintptr_t val = fields[idx];
                     if (val != 0) {
                         try_mark_ptr_push(val, &sp);
                     }
@@ -3415,13 +3465,16 @@ static void verify_old_object_locked(uintptr_t hdr_addr, size_t large_words, con
         uint32_t did = Get_typedesc_id_hdr(hdr);
         const gc_type_desc_t *desc = (did > 0 && did <= _type_desc_count) ? _type_descs[did] : NULL;
         if (desc != NULL) {
+            size_t payload_words = (large_words != 0) ? large_words : Get_payload_words_hdr(hdr);
             for (uint32_t bw = 0; bw < desc->bitmap_words; bw++) {
-                uint64_t mask = desc->bitmap[bw];
                 size_t base_w = (size_t)bw * 64u;
+                if (base_w >= payload_words) break;
+                uint64_t mask = desc->bitmap[bw];
                 while (mask != 0) {
                     unsigned b = (unsigned)__builtin_ctzll(mask);
                     mask &= mask - 1;
                     size_t i = base_w + b;
+                    if (i >= payload_words) break;
                     uintptr_t val = fields[i];
                     if (is_young_heap_obj_locked(val, &target_region)) {
                         bool covered = Is_remembered_hdr(hdr) && is_in_remsets_locked(payload_ptr);

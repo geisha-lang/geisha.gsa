@@ -13836,5 +13836,13 @@ if command -v node >/dev/null 2>&1; then
     assert_eq "foldable_wasmgc" "$EXP_FOLDABLE" "$(node "$TMP_DIR/t_foldable_wgc.mjs")"
 fi
 
+# Wide >40-word exact gc_type_desc_t bitmap (spanning [2 x i64] words 63/64) + old-gen WB + parallel Major
+"$GEISHA_BIN" --no-cache -e -o "$TMP_DIR/t_wide_tdesc.ll" tests/gc_wide_typedesc.gsa
+grep -q "@gc_alloc_typed" "$TMP_DIR/t_wide_tdesc.ll" || fail "gc_wide_typedesc_ir" "missing @gc_alloc_typed"
+grep -q "\[2 x i64\]" "$TMP_DIR/t_wide_tdesc.ll" || fail "gc_wide_typedesc_ir" "missing [2 x i64] multi-word bitmap"
+"$GEISHA_BIN" --no-cache -O2 --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/t_wide_tdesc$EXE_EXT" tests/gc_wide_typedesc.gsa
+WIDE_OUT="$(GEISHA_GC_VERIFY_WB=1 GEISHA_GC_MARK_THREADS=4 "$TMP_DIR/t_wide_tdesc$EXE_EXT")"
+assert_eq "gc_wide_typedesc_exec" "67751378" "$WIDE_OUT"
+
 echo "All $PASS end-to-end test suites passed!"
 
