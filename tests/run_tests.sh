@@ -2434,6 +2434,30 @@ if [ "$OUT_EVAL_I32" != "(42, 42)" ]; then
     echo "FAIL [m2_eval_i32_whitelist]: expected '(42, 42)', got '$OUT_EVAL_I32'" >&2
     exit 1
 fi
+I32_EDGE_CODE='use std.str.intToStr
+let c = cell intToI32(2147483647); let ovf = @c + intToI32(1); let ushr = intToI32(-1) >>> 1; let shl = intToI32(1) << 32; let negMin = -ovf; let divMin = ovf / intToI32(-1); let remMin = ovf % intToI32(-1); printLn((if (ovf < intToI32(0)) "1" else "0") + "|" + intToStr(i32ToInt(ushr)) + "|" + intToStr(i32ToInt(shl)) + "|" + intToStr(i32ToInt(negMin)) + "|" + intToStr(i32ToInt(divMin)) + "|" + intToStr(i32ToInt(remMin)))'
+OUT_EVAL_I32_INTERP="$(HOME="$SCRIPT_HOME" "$GEISHA_BIN" eval "$I32_EDGE_CODE")"
+OUT_EVAL_I32_NATIVE="$(HOME="$SCRIPT_HOME" "$GEISHA_BIN" eval --native "$I32_EDGE_CODE")"
+if [ "$OUT_EVAL_I32_INTERP" != "1|2147483647|1|-2147483648|-2147483648|0" ] || [ "$OUT_EVAL_I32_INTERP" != "$OUT_EVAL_I32_NATIVE" ]; then
+    echo "FAIL [m2_eval_i32_semantics]: interp='$OUT_EVAL_I32_INTERP' native='$OUT_EVAL_I32_NATIVE'" >&2
+    exit 1
+fi
+mkdir -p "$TMP_DIR/user_simd_adt"
+cat > "$TMP_DIR/user_simd_adt/user.gsa" << 'EOF'
+pub data Simd a b { Empty, Full(String) }
+EOF
+cat > "$TMP_DIR/user_simd_adt/main.gsa" << 'EOF'
+use std.simd.{L4, I32}
+use user.{Simd, Empty, Full}
+def inspect(x: Simd L4 I32): String = match x { Empty -> "empty", Full(s) -> s }
+def main(): Void = printLn(inspect(Full("ok")))
+EOF
+"$GEISHA_BIN" --src-root "$TMP_DIR/user_simd_adt" -o "$TMP_DIR/user_simd_adt/bin" "$TMP_DIR/user_simd_adt/main.gsa"
+OUT_USER_SIMD="$("$TMP_DIR/user_simd_adt/bin")"
+if [ "$OUT_USER_SIMD" != "ok" ]; then
+    echo "FAIL [user_simd_adt_not_vector]: expected 'ok', got '$OUT_USER_SIMD'" >&2
+    exit 1
+fi
 OUT_REPL="$(printf '1 + 2\nit * 10\nlet c = cellNew(0)\ncellSet(c, 99)\ncellGet(c)\ndata Box { val: Int }\nBox { val: 7 }\ndef sq(n: Int): Int = n * n\nsq(6)\ndef sq(n: Int): Int = n * n * n\nsq(3)\n{\n  let a = 10;\n  a + 5\n}\n:t [1, 2, 3]\n:i Box\n:env\nunknown_sym_should_fail\ncellGet(c)\n:reset\n:q\n' | HOME="$SCRIPT_HOME" "$GEISHA_BIN" repl 2>/dev/null)"
 for expect in "=> 3 : Int" "=> 30 : Int" "let c : Cell Int = Cell(0)" "=> 99 : Int" "=> Box { val: 7 } : Box" "=> 36 : Int" "=> 27 : Int" "=> 15 : Int" "[1, 2, 3] : List Int" "data Box" "Session reset."; do
     if ! printf '%s' "$OUT_REPL" | grep -Fq "$expect"; then
