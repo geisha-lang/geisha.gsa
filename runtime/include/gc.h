@@ -41,11 +41,13 @@ void gs_scoped_ptr_free(void *array);
 
 /* Sticky generational write barrier (called on pointer mutations to Cell / MutArray) */
 void gc_write_barrier(void *container_ptr);
+void gc_write_barrier_slot(void *container_ptr, void *slot_ptr, size_t elem_bytes);
 
 /* Diagnostics & explicit collection */
 void gc_collect_major(void);
 void gc_trim(void);
 void gc_set_thresholds(size_t minor_bytes, size_t major_bytes);
+void gc_set_percent(size_t gc_percent);
 void gc_set_mem_limit(size_t soft_limit_bytes);
 size_t gc_collection_count(void);
 size_t gc_minor_collection_count(void);
