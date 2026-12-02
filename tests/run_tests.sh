@@ -2309,7 +2309,7 @@ EVICT_HOME="$TMP_DIR/evict_home"
 mkdir -p "$EVICT_HOME/.geisha/cache/p/fake_pkg"
 printf 'keep' > "$EVICT_HOME/.geisha/cache/p/fake_pkg/marker.txt"
 for k in 1 2 3 4 5 6; do
-    HOME="$EVICT_HOME" GEISHA_SCRIPT_CACHE_MAX=4 "$GEISHA_BIN" eval --runtime "$GEISHA_RUNTIME" "printLn(\"k$k\")" >/dev/null
+    HOME="$EVICT_HOME" GEISHA_SCRIPT_CACHE_MAX=4 "$GEISHA_BIN" eval --native --runtime "$GEISHA_RUNTIME" "printLn(\"k$k\")" >/dev/null
 done
 EVICT_CNT=$(find "$EVICT_HOME/.geisha/cache/scripts" -maxdepth 1 -type f -name 'e_*' ! -name '*.deps' | wc -l | tr -d ' ')
 if [ "$EVICT_CNT" -gt 4 ]; then
@@ -2337,7 +2337,7 @@ let chunk = readStdin(4)?
 let rest = readStdinAll()?
 printLn(l1 + "|" + intToStr(strLen(l2)) + "|" + chunk + "|" + rest)
 EOF
-OUT_BUF_IO="$("$PYTHON" -c 'import sys; sys.stdout.write("first\r\n" + ("x" * 5000) + "\r\nABCDtail\r")' | HOME="$SCRIPT_HOME" "$GEISHA_BIN" run --runtime "$GEISHA_RUNTIME" "$TMP_DIR/t32_buf_io.gsa")"
+OUT_BUF_IO="$("$PYTHON" -c 'import sys; sys.stdout.buffer.write(b"first\r\n" + (b"x" * 5000) + b"\r\nABCDtail\r")' | HOME="$SCRIPT_HOME" "$GEISHA_BIN" run --runtime "$GEISHA_RUNTIME" "$TMP_DIR/t32_buf_io.gsa")"
 EXP_BUF_IO="$(printf 'first|5000|ABCD|tail\r')"
 if [ "$OUT_BUF_IO" != "$EXP_BUF_IO" ]; then
     echo "FAIL [buffered_readline]: expected '$EXP_BUF_IO', got '$OUT_BUF_IO'" >&2
@@ -2369,8 +2369,8 @@ if [ "$OUT_PHANTOM_TRY" != "phantom-ok" ]; then
     exit 1
 fi
 MAX1_HOME="$TMP_DIR/max1_home"
-OUT_MAX1_A="$(HOME="$MAX1_HOME" GEISHA_SCRIPT_CACHE_MAX=1 "$GEISHA_BIN" eval --runtime "$GEISHA_RUNTIME" 'printLn("m1a")')"
-OUT_MAX1_B="$(HOME="$MAX1_HOME" GEISHA_SCRIPT_CACHE_MAX=1 "$GEISHA_BIN" eval --runtime "$GEISHA_RUNTIME" 'printLn("m1b")')"
+OUT_MAX1_A="$(HOME="$MAX1_HOME" GEISHA_SCRIPT_CACHE_MAX=1 "$GEISHA_BIN" eval --native --runtime "$GEISHA_RUNTIME" 'printLn("m1a")')"
+OUT_MAX1_B="$(HOME="$MAX1_HOME" GEISHA_SCRIPT_CACHE_MAX=1 "$GEISHA_BIN" eval --native --runtime "$GEISHA_RUNTIME" 'printLn("m1b")')"
 if [ "$OUT_MAX1_A" != "m1a" ] || [ "$OUT_MAX1_B" != "m1b" ]; then
     echo "FAIL [astra_cache_max1]: expected 'm1a'/'m1b', got '$OUT_MAX1_A'/'$OUT_MAX1_B'" >&2
     exit 1
@@ -2413,7 +2413,31 @@ EOF
     fi
 fi
 
-echo "PASS [script_mode]: shebang, top-level statements & ?, stdin, project auto-deps, cache clean/evict, and buffered readLine verified"
+# 32j: Milestone 2 — Core IR interpreter `geisha eval` auto-print & stateful `geisha repl`
+OUT_EVAL_EXPR="$(HOME="$SCRIPT_HOME" "$GEISHA_BIN" eval '1 + 2')"
+if [ "$OUT_EVAL_EXPR" != "3" ]; then
+    echo "FAIL [m2_eval_autoprint]: expected '3', got '$OUT_EVAL_EXPR'" >&2
+    exit 1
+fi
+OUT_EVAL_ADT="$(HOME="$SCRIPT_HOME" "$GEISHA_BIN" eval 'data Pt { x: Int, y: Int }; Pt { x: 3, y: 4 }')"
+if [ "$OUT_EVAL_ADT" != "Pt { x: 3, y: 4 }" ]; then
+    echo "FAIL [m2_eval_adt_print]: expected 'Pt { x: 3, y: 4 }', got '$OUT_EVAL_ADT'" >&2
+    exit 1
+fi
+OUT_EVAL_LIST="$(HOME="$SCRIPT_HOME" "$GEISHA_BIN" eval 'Some([1, 2, 3])')"
+if [ "$OUT_EVAL_LIST" != "Some([1, 2, 3])" ]; then
+    echo "FAIL [m2_eval_list_print]: expected 'Some([1, 2, 3])', got '$OUT_EVAL_LIST'" >&2
+    exit 1
+fi
+OUT_REPL="$(printf '1 + 2\nit * 10\nlet c = cellNew(0)\ncellSet(c, 99)\ncellGet(c)\ndata Box { val: Int }\nBox { val: 7 }\ndef sq(n: Int): Int = n * n\nsq(6)\ndef sq(n: Int): Int = n * n * n\nsq(3)\n{\n  let a = 10;\n  a + 5\n}\n:t [1, 2, 3]\n:i Box\n:env\nunknown_sym_should_fail\ncellGet(c)\n:reset\n:q\n' | HOME="$SCRIPT_HOME" "$GEISHA_BIN" repl 2>/dev/null)"
+for expect in "=> 3 : Int" "=> 30 : Int" "let c : Cell Int = Cell(0)" "=> 99 : Int" "=> Box { val: 7 } : Box" "=> 36 : Int" "=> 27 : Int" "=> 15 : Int" "[1, 2, 3] : List Int" "data Box" "Session reset."; do
+    if ! printf '%s' "$OUT_REPL" | grep -Fq "$expect"; then
+        echo "FAIL [m2_repl]: missing expected output '$expect' in:\n$OUT_REPL" >&2
+        exit 1
+    fi
+done
+
+echo "PASS [script_mode]: shebang, top-level statements & ?, stdin, project auto-deps, cache clean/evict, buffered readLine, Core IR interp & REPL verified"
 PASS=$((PASS + 1))
 
 # 33. Shadowed heap Cell write-barrier soundness + >4KB large-object GC survival + gc_set_mem_limit
