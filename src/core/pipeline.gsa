@@ -1,32 +1,23 @@
 // Top-Level Core Lowering & Optimization Pipeline (`core_pipeline`)
 
 use std.control.{Foldable, forEach}
-use std.option.{Option, Some, None}
+use std.option.{Some, None}
 use std.result.{Result, Ok, Err}
-use std.list.{listRev, listAppend, listLen, listMap}
-use std.vec.{Vec, vecNew, vecPush, vecLen, vecGetOr}
-use std.map.{Map, mapNew, mapGet, mapInsert, mapContains, mapRemove, mapLen}
-use std.str.{intToStr, strStartsWith}
-use builtins.{isInlineSafeIntrinsic}
+use std.list.{listRev, listMap}
+use std.vec.{Vec, vecNew, vecPush}
+use std.map.{Map, mapNew, mapGet, mapInsert, mapContains}
 use ast.{
-    Type, TyVoid, TyVar, TyCon, TyArr, TyTuple, TyComp,
-    Scheme, ScmMono, ScmPoly, ScmPolyConstrained, ScmSlot,
-    schemeBody, typeToString, typesEqual, listContainsStr, addUniqueStr, sortUniqueStrings,
-    Item, ItForm, ItExtern, Def, Form, ExAbs, ExVar, DefAttr, AttrExport, AttrCtor, AttrCStruct, AttrVerified,
-    Lit, LitInt, LitFloat, LitChar, LitStr, LitBool, LitUnit,
-    BinOp, OpAdd, OpSub, OpMul, OpDiv, OpRem, OpAnd, OpOr,
-    OpBitAnd, OpBitOr, OpBitXor, OpShl, OpShr, OpUshr,
-    OpEq, OpNe, OpLt, OpLe, OpGt, OpGe,
-    UnOp, UnNot, UnNeg, UnBitNot,
-    VarDecl, MkVarDecl,
-    Pattern, PatVar, PatWild, PatLit, PatTuple, PatCtor, PatStruct,
-    Span, emptySpan
+    TyArr,
+    ScmMono, ScmPoly, ScmPolyConstrained,
+    schemeBody, sortUniqueStrings,
+    ItForm, ItExtern, Def, Form, ExAbs, ExVar, AttrExport, AttrCtor, AttrVerified,
+    MkVarDecl
 }
-use infer.{InferOutput, AdtInfo, VariantInfo, mangleType, buildPairMap}
-use core.ir.{TaggedTerm, MkTerm, TmVar, TmApplyDir, TmApplyCls}
+use infer.{InferOutput, VariantInfo}
+use core.ir.{MkTerm, TmApplyDir, TmApplyCls}
 use core.{
-    ContractMode, ContractKeep, ContractErase, ContractCheck, parseContractMode,
-    CoreProgram, FunDef, GlobalValDef, KCtx, MkKCtx, MkCoreProgram, MkEscapeInfo, MkExternDef, MkFunDef, MkGlobalValDef, defineFn, eraseContractsTerm, inlineTinyLeafFns, isEligibleTinyLeafFn, rewriteTermInlineLeaves, runMonomorphizationWorklist, termHasCheckedOp, transLambda, transformForm, verifyConcurrentClosures
+    ContractKeep, ContractErase, ContractCheck, parseContractMode,
+    CoreProgram, FunDef, GlobalValDef, KCtx, MkKCtx, MkCoreProgram, MkEscapeInfo, MkExternDef, MkGlobalValDef, withFunBody, defineFn, mkEtaParamsAndArgs, eraseContractsTerm, inlineTinyLeafFns, isEligibleTinyLeafFn, rewriteTermInlineLeaves, runMonomorphizationWorklist, termHasCheckedOp, transLambda, transformForm, verifyConcurrentClosures
 }
 use core.contracts.{lowerContractsInProgramFns, lowerTailRecInProgramFns, tryLowerTailRecFn}
 use core.escape.runEscapeAnalysis
@@ -38,20 +29,10 @@ pub def prepareVerifiedOptCore(
     enableInline: Bool
 ): CoreProgram = {
     let fns2: Map String FunDef = mapNew();
-    forEach(prog.coreFnNames, nm -> match mapGet(prog.coreFns, nm) {
-        Some(fd) -> {
-            let keepReq = mapContains(safeFns, nm);
-            mapInsert(fns2, nm, MkFunDef {
-                fnName: fd.fnName,
-                fnSpan: fd.fnSpan,
-                fnScm: fd.fnScm,
-                fnParams: fd.fnParams,
-                fnFvs: fd.fnFvs,
-                fnBody: eraseContractsTerm(fd.fnBody, keepReq, prog.coreFns, prog.coreExterns),
-            })
-        },
-        None -> (),
-    });
+    forEach(prog.coreFnNames, nm -> forEach(mapGet(prog.coreFns, nm), (fd: FunDef) -> {
+        let keepReq = mapContains(safeFns, nm);
+        mapInsert(fns2, nm, withFunBody(fd, eraseContractsTerm(fd.fnBody, keepReq, prog.coreFns, prog.coreExterns)))
+    }));
     let globs2 = listMap(prog.coreGlobals, (gv: GlobalValDef) -> MkGlobalValDef {
         gvName: gv.gvName,
         gvSpan: gv.gvSpan,
@@ -69,35 +50,20 @@ pub def prepareVerifiedOptCore(
                 let unverifiedLeaves: Map String FunDef = mapNew();
                 let safeLeaves: Map String FunDef = mapNew();
                 let leafCount = cell 0;
-                forEach(prog.coreFnNames, fnm -> match mapGet(fns2, fnm) {
-                    Some(fd) ->
-                        if (isEligibleTinyLeafFn(fd, fns2, prog.coreExterns)) {
-                            if (!mapContains(safeFns, fnm)) {
-                                mapInsert(unverifiedLeaves, fnm, fd)
-                            };
-                            if (mapContains(safeFns, fnm) || !termHasCheckedOp(fd.fnBody, fns2, prog.coreExterns)) {
-                                mapInsert(safeLeaves, fnm, fd)
-                            };
-                            leafCount <- @leafCount + 1
-                        },
-                    None -> (),
-                });
+                forEach(prog.coreFnNames, fnm -> forEach(mapGet(fns2, fnm), (fd: FunDef) ->
+                    if (isEligibleTinyLeafFn(fd, fns2, prog.coreExterns)) {
+                        if (!mapContains(safeFns, fnm)) mapInsert(unverifiedLeaves, fnm, fd);
+                        if (mapContains(safeFns, fnm) || !termHasCheckedOp(fd.fnBody, fns2, prog.coreExterns)) {
+                            mapInsert(safeLeaves, fnm, fd)
+                        };
+                        leafCount <- @leafCount + 1
+                    }
+                ));
                 if (@leafCount > 0) {
-                    forEach(prog.coreFnNames, fnm -> match mapGet(fns2, fnm) {
-                        Some(fd) -> {
-                            let allowedLeaves = if (mapContains(safeFns, fnm)) safeLeaves else unverifiedLeaves;
-                            let newBody = rewriteTermInlineLeaves(fnm, fd.fnBody, allowedLeaves, nextBinderId);
-                            mapInsert(fns2, fnm, MkFunDef {
-                                fnName: fd.fnName,
-                                fnSpan: fd.fnSpan,
-                                fnScm: fd.fnScm,
-                                fnParams: fd.fnParams,
-                                fnFvs: fd.fnFvs,
-                                fnBody: newBody,
-                            })
-                        },
-                        None -> (),
-                    });
+                    forEach(prog.coreFnNames, fnm -> forEach(mapGet(fns2, fnm), (fd: FunDef) -> {
+                        let allowedLeaves = if (mapContains(safeFns, fnm)) safeLeaves else unverifiedLeaves;
+                        mapInsert(fns2, fnm, withFunBody(fd, rewriteTermInlineLeaves(fnm, fd.fnBody, allowedLeaves, nextBinderId)))
+                    }));
                     curGlobals <- listMap(@curGlobals, (gv: GlobalValDef) -> MkGlobalValDef {
                         gvName: gv.gvName,
                         gvSpan: gv.gvSpan,
@@ -155,16 +121,7 @@ def isPolyFnAliasForm(f: Form): Bool = match (f.node, f.ty) {
 
 def lowerPolyFnAliasDef(ctx: KCtx, d: Def, f: Form, targetNm: String): Void = match schemeBody(f.ty) {
     TyArr(_, paramTys, retTy) -> {
-        let paramsRev: Cell (List VarDecl) = cell Nil;
-        let argsRev: Cell (List TaggedTerm) = cell Nil;
-        let idx = cell 0;
-        forEach(paramTys, pt -> {
-            let pid = ".alias_arg" + intToStr(@idx);
-            paramsRev <- Cons(MkVarDecl { vname: pid, vscm: ScmMono(pt) }, @paramsRev);
-            argsRev <- Cons(MkTerm { tspan: d.dpos, tscm: ScmMono(pt), tnode: TmVar(pid) }, @argsRev);
-            idx <- @idx + 1
-        });
-        let args = listRev(@argsRev);
+        let (params, args) = mkEtaParamsAndArgs(d.dpos, ".alias_arg", paramTys);
         let callBody =
             if (mapContains(ctx.kTopDirect, targetNm)) {
                 MkTerm {
@@ -179,7 +136,7 @@ def lowerPolyFnAliasDef(ctx: KCtx, d: Def, f: Form, targetNm: String): Void = ma
                     tnode: TmApplyCls(transformForm(ctx, f), args),
                 }
             };
-        let _ = defineFn(ctx, d.ident, d.dpos, f.ty, listRev(@paramsRev), Nil, callBody);
+        let _ = defineFn(ctx, d.ident, d.dpos, f.ty, params, Nil, callBody);
         ()
     },
     _ -> {
@@ -196,15 +153,11 @@ def lowerPolyFnAliasDef(ctx: KCtx, d: Def, f: Form, targetNm: String): Void = ma
 pub def lowerToCoreOptMode(inf: InferOutput, runEscape: Bool, runInline: Bool, contractMode: String): Result CoreProgram String = {
     let parsedContractMode = parseContractMode(contractMode);
     let ctorMap: Map String (String, VariantInfo) = mapNew();
-    let ai = cell 0;
-    while (@ai < vecLen(inf.adtNames)) {
-        let adtName = vecGetOr(inf.adtNames, @ai, "");
-        match mapGet(inf.adtReg, adtName) {
-            Some(ainfo) -> forEach(ainfo.variants, (vi: VariantInfo) -> mapInsert(ctorMap, vi.vname, (adtName, vi))),
-            None -> (),
-        };
-        ai <- @ai + 1
-    };
+    forEach(inf.adtNames, adtName ->
+        forEach(mapGet(inf.adtReg, adtName), ainfo ->
+            forEach(ainfo.variants, (vi: VariantInfo) -> mapInsert(ctorMap, vi.vname, (adtName, vi)))
+        )
+    );
 
     let globalValSet: Map String Bool = mapNew();
     forEach(inf.defs, (d: Def) -> match d.item {
@@ -370,11 +323,7 @@ pub def lowerToCoreOptMode(inf: InferOutput, runEscape: Bool, runInline: Bool, c
                                 } else escapeInfo0;
 
                             let adtNamesListRev: Cell (List String) = cell Nil;
-                            let anIdx = cell 0;
-                            while (@anIdx < vecLen(inf.adtNames)) {
-                                adtNamesListRev <- Cons(vecGetOr(inf.adtNames, @anIdx, ""), @adtNamesListRev);
-                                anIdx <- @anIdx + 1
-                            };
+                            forEach(inf.adtNames, adtName -> adtNamesListRev <- Cons(adtName, @adtNamesListRev));
 
                             Ok(MkCoreProgram {
                                 coreFns: concreteFns,

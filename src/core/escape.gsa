@@ -5,25 +5,22 @@ use std.option.{Option, Some, None}
 use std.list.{listRev, listAppend, listLen, listFilter}
 use std.vec.{Vec, vecNew, vecPush, vecLen, vecGetOr}
 use std.map.{Map, mapNew, mapGet, mapInsert, mapContains, mapRemove, mapLen}
-use std.str.{strStartsWith}
 use ast.{
-    Type, TyVoid, TyVar, TyCon, TyArr, TyTuple, TyComp,
-    Scheme, ScmMono, ScmPoly, ScmPolyConstrained, ScmSlot,
-    schemeBody, listContainsStr, addUniqueStr,
-    Lit, LitInt, BinOp, OpAdd,
-    VarDecl, MkVarDecl, Pattern, PatVar, PatWild, PatLit, PatTuple, PatCtor, PatStruct,
-    Span,
+    Type, TyCon, TyArr, TyTuple, TyComp,
+    schemeBody, listContainsStr, patBindsName,
+    LitInt, OpAdd,
+    VarDecl,
     Plate, eachChild, anyChild
 }
 use infer.{AdtInfo, VariantInfo}
 use core.{
-    TaggedTerm, Term, CoreArm, FunDef, ExternDef, ClosureSpec,
-    TmLit, TmVar, TmGlobalVar, TmTuple, TmBlock, TmApplyDir, TmApplyCls,
+    TaggedTerm, CoreArm, FunDef, ExternDef, ClosureSpec,
+    TmLit, TmVar, TmTuple, TmBlock, TmApplyDir, TmApplyCls,
     TmMakeCls, TmLet, TmIf, TmWhile, TmBin, TmUn, TmMatch, TmMakeData, TmGetTag,
     AllocStrategy, ScopeStack, ScopeScratch, ScopeFree,
     ScopedAllocKind, ScalarArray, PointerArray, RawBytes, CopiedString,
     ScopedAllocPlan, EscapeInfo, MkEscapeInfo,
-    collectPatVarsList, coComputeDirectCallees, isShadowedBuiltin, isTypeConcrete,
+    collectPatVarsList, coComputeDirectCallees, isShadowedBuiltin,
     scalarStorageBytes, scopeScalar, scopedBytes, fixedArraySlot, mayHaveArrayPointers
 }
 
@@ -54,13 +51,17 @@ def canAdtReachTarget(adtReg: Map String AdtInfo, curr: String, target: String, 
 
 def computeRecursiveAdts(adtReg: Map String AdtInfo, adtNames: Vec String): Map String Bool = {
     let recMap: Map String Bool = mapNew();
-    let i = cell 0;
-    while (@i < vecLen(adtNames)) {
-        let nm = vecGetOr(adtNames, @i, "");
-        if (canAdtReachTarget(adtReg, nm, nm, mapNew())) mapInsert(recMap, nm, true);
-        i <- @i + 1
-    };
+    forEach(adtNames, nm -> if (canAdtReachTarget(adtReg, nm, nm, mapNew())) mapInsert(recMap, nm, true));
     recMap
+}
+
+def forEachBlockTail(items: List TaggedTerm, f: (TaggedTerm, Bool) -> Void): Void = match items {
+    Nil -> (),
+    Cons(last, Nil) -> f(last, true),
+    Cons(hd, rest) -> {
+        f(hd, false);
+        forEachBlockTail(rest, f)
+    },
 }
 
 // ParamEscape levels encoded as `Int`: 0 = NoEscape, 1 = EscapesReturn, 2 = EscapesCapture, 3 = EscapesStore
@@ -242,16 +243,6 @@ def analyzeParamEscapesInTerm(
         analyzeParamEscapesInTerm(t, taints, escapesArr, knownEscapes, recAdts, inTail);
         analyzeParamEscapesInTerm(e, taints, escapesArr, knownEscapes, recAdts, inTail)
     },
-    TmWhile(c, b) -> {
-        analyzeParamEscapesInTerm(c, taints, escapesArr, knownEscapes, recAdts, false);
-        analyzeParamEscapesInTerm(b, taints, escapesArr, knownEscapes, recAdts, false)
-    },
-    TmBin(_, l, r) -> {
-        analyzeParamEscapesInTerm(l, taints, escapesArr, knownEscapes, recAdts, false);
-        analyzeParamEscapesInTerm(r, taints, escapesArr, knownEscapes, recAdts, false)
-    },
-    TmUn(_, e) -> analyzeParamEscapesInTerm(e, taints, escapesArr, knownEscapes, recAdts, false),
-    TmGetTag(e) -> analyzeParamEscapesInTerm(e, taints, escapesArr, knownEscapes, recAdts, false),
     TmMatch(s, arms) -> {
         let scrutTaints = taintUnionForVars(varsOfTerm(s), taints);
         if (inTail) applyParamEscapeEffect(escapesArr, scrutTaints, Returned);
@@ -272,20 +263,9 @@ def analyzeParamEscapesInTerm(
         let isRec = mapContains(recAdts, tn);
         forEach(fs, f -> analyzeParamEscapesInTerm(f, taints, escapesArr, knownEscapes, recAdts, isRec || inTail))
     },
-    TmBlock(items) -> {
-        let cur = cell items;
-        while (match @cur { Nil -> false, _ -> true }) {
-            match @cur {
-                Cons(it, r) -> {
-                    let isLast = match r { Nil -> true, _ -> false };
-                    analyzeParamEscapesInTerm(it, taints, escapesArr, knownEscapes, recAdts, inTail && isLast);
-                    cur <- r
-                },
-                Nil -> (),
-            }
-        }
-    },
-    _ -> (),
+    TmBlock(items) ->
+        forEachBlockTail(items, (it, isLast) -> analyzeParamEscapesInTerm(it, taints, escapesArr, knownEscapes, recAdts, inTail && isLast)),
+    _ -> eachChild(tm, c -> analyzeParamEscapesInTerm(c, taints, escapesArr, knownEscapes, recAdts, false)),
 }
 
 def mergeEscapeTable(previous: EscapeTable, next: EscapeTable): Bool = {
@@ -357,44 +337,57 @@ def markEscaping(id: String, allocMap: Map String (Bool, List String), escaping:
 def markVarsEscaping(vars: List String, allocMap: Map String (Bool, List String), escaping: Map String Bool, escList: Cell (List String)): Void =
     forEach(vars, v -> markEscaping(v, allocMap, escaping, escList))
 
-def cellOnlyGetSet(vname: String, term: TaggedTerm): Bool = match term.tnode {
-    TmVar(n) -> n != vname,
-    TmMakeCls(_, spec, body) -> !listContainsStr(spec.clsFvs, vname) && cellOnlyGetSet(vname, body),
+def checkDirectCellOps(fnsOpt: Option (Map String FunDef), tm: TaggedTerm, x: String): Bool = match tm.tnode {
+    TmVar(y) -> y != x,
+    TmMakeCls(vd, cls, body) ->
+        (match fnsOpt {
+            Some(fns) -> escClsFreeOfVar(fns, vd, cls, x),
+            None -> !listContainsStr(cls.clsFvs, x),
+        }) && checkDirectCellOps(fnsOpt, body, x),
     TmApplyDir(vd, args) ->
         if (vd.vname == "cellGet" || vd.vname == "$gs$cellGet") {
             match args {
                 Cons(a0, Nil) -> match a0.tnode {
-                    TmVar(n) if (n == vname) -> true,
-                    _ -> cellOnlyGetSet(vname, a0),
+                    TmVar(y) if (y == x) -> true,
+                    _ -> checkDirectCellOps(fnsOpt, a0, x),
                 },
-                _ -> all(args, a -> cellOnlyGetSet(vname, a)),
+                _ -> match fnsOpt { Some(_) -> false, None -> all(args, a -> checkDirectCellOps(fnsOpt, a, x)) },
             }
         } else if (vd.vname == "cellSet" || vd.vname == "$gs$cellSet") {
             match args {
                 Cons(a0, Cons(a1, Nil)) -> match a0.tnode {
-                    TmVar(n) if (n == vname) -> cellOnlyGetSet(vname, a1),
-                    _ -> cellOnlyGetSet(vname, a0) && cellOnlyGetSet(vname, a1),
+                    TmVar(y) if (y == x) -> checkDirectCellOps(fnsOpt, a1, x),
+                    _ -> checkDirectCellOps(fnsOpt, a0, x) && checkDirectCellOps(fnsOpt, a1, x),
                 },
-                _ -> all(args, a -> cellOnlyGetSet(vname, a)),
+                _ -> match fnsOpt { Some(_) -> false, None -> all(args, a -> checkDirectCellOps(fnsOpt, a, x)) },
             }
-        } else {
-            all(args, a -> cellOnlyGetSet(vname, a))
-        },
-    TmLet(vd, val, body) ->
-        if (vd.vname == vname) {
-            match val.tnode {
-                TmApplyDir(cvd, cargs) if (cvd.vname == "cellNew" || cvd.vname == "$gs$cellNew") ->
-                    all(cargs, a -> cellOnlyGetSet(vname, a)) && cellOnlyGetSet(vname, body),
-                _ -> false,
+        } else all(args, a -> checkDirectCellOps(fnsOpt, a, x)),
+    TmLet(vd, e1, e2) ->
+        if (vd.vname == x) {
+            match fnsOpt {
+                Some(_) -> false,
+                None -> match e1.tnode {
+                    TmApplyDir(cvd, cargs) if (cvd.vname == "cellNew" || cvd.vname == "$gs$cellNew") ->
+                        all(cargs, a -> checkDirectCellOps(fnsOpt, a, x)) && checkDirectCellOps(fnsOpt, e2, x),
+                    _ -> false,
+                },
             }
-        } else {
-            cellOnlyGetSet(vname, val) && cellOnlyGetSet(vname, body)
-        },
-    _ -> !anyChild(term, c -> !cellOnlyGetSet(vname, c)),
+        } else checkDirectCellOps(fnsOpt, e1, x) && checkDirectCellOps(fnsOpt, e2, x),
+    TmMatch(s, arms) -> match fnsOpt {
+        Some(_) ->
+            checkDirectCellOps(fnsOpt, s, x)
+            && all(arms, (a: CoreArm) ->
+                !patBindsName(a.caPat, x)
+                && (match a.caGuard { Some(g) -> checkDirectCellOps(fnsOpt, g, x), None -> true })
+                && checkDirectCellOps(fnsOpt, a.caBody, x)
+            ),
+        None -> !anyChild(tm, c -> !checkDirectCellOps(fnsOpt, c, x)),
+    },
+    _ -> !anyChild(tm, c -> !checkDirectCellOps(fnsOpt, c, x)),
 }
 
 def collectPureLoopCells(b: TaggedTerm, loopKeys: List String): List String =
-    listFilter(loopKeys, k -> !cellOnlyGetSet(k, b))
+    listFilter(loopKeys, k -> !checkDirectCellOps(None, b, k))
 
 def analyzeAllocEscapes(
     tm: TaggedTerm,
@@ -497,12 +490,6 @@ def analyzeAllocEscapes(
         markVarsEscaping(collectPureLoopCells(b, @loopKeys), allocMap, escaping, escList);
         analyzeAllocEscapes(b, allocMap, escaping, escList, allParamEscapes, recAdts, true, allowCellOps)
     },
-    TmBin(_, l, r) -> {
-        analyzeAllocEscapes(l, allocMap, escaping, escList, allParamEscapes, recAdts, false, allowCellOps);
-        analyzeAllocEscapes(r, allocMap, escaping, escList, allParamEscapes, recAdts, false, allowCellOps)
-    },
-    TmUn(_, e) -> analyzeAllocEscapes(e, allocMap, escaping, escList, allParamEscapes, recAdts, false, allowCellOps),
-    TmGetTag(e) -> analyzeAllocEscapes(e, allocMap, escaping, escList, allParamEscapes, recAdts, false, allowCellOps),
     TmMatch(s, arms) -> {
         if (inTail) markVarsEscaping(varsOfTerm(s), allocMap, escaping, escList);
         let scrutVars = varsOfTerm(s);
@@ -525,29 +512,9 @@ def analyzeAllocEscapes(
             markVarsEscaping(varsOfTerm(f), allocMap, escaping, escList);
             analyzeAllocEscapes(f, allocMap, escaping, escList, allParamEscapes, recAdts, true, allowCellOps)
         }),
-    TmBlock(items) -> {
-        let cur = cell items;
-        while (match @cur { Nil -> false, _ -> true }) {
-            match @cur {
-                Cons(it, r) -> {
-                    let isLast = match r { Nil -> true, _ -> false };
-                    analyzeAllocEscapes(it, allocMap, escaping, escList, allParamEscapes, recAdts, inTail && isLast, allowCellOps);
-                    cur <- r
-                },
-                Nil -> (),
-            }
-        }
-    },
-    _ -> (),
-}
-
-def escPatBindsName(pat: Pattern, target: String): Bool = match pat {
-    PatWild -> false,
-    PatLit(_) -> false,
-    PatVar(x, _) -> x == target,
-    PatTuple(ps) -> any(ps, p -> escPatBindsName(p, target)),
-    PatCtor(_, ps) -> any(ps, p -> escPatBindsName(p, target)),
-    PatStruct(_, _) -> false,
+    TmBlock(items) ->
+        forEachBlockTail(items, (it, isLast) -> analyzeAllocEscapes(it, allocMap, escaping, escList, allParamEscapes, recAdts, inTail && isLast, allowCellOps)),
+    _ -> eachChild(tm, c -> analyzeAllocEscapes(c, allocMap, escaping, escList, allParamEscapes, recAdts, false, allowCellOps)),
 }
 
 def escTermMentionsVar(fns: Map String FunDef, tm: TaggedTerm, x: String, visitedCls: Map String Bool): Bool = match tm.tnode {
@@ -574,7 +541,7 @@ def escTermMentionsVar(fns: Map String FunDef, tm: TaggedTerm, x: String, visite
     TmMatch(s, arms) ->
         escTermMentionsVar(fns, s, x, visitedCls)
         || any(arms, (a: CoreArm) ->
-            escPatBindsName(a.caPat, x)
+            patBindsName(a.caPat, x)
             || (match a.caGuard { Some(g) -> escTermMentionsVar(fns, g, x, visitedCls), None -> false })
             || escTermMentionsVar(fns, a.caBody, x, visitedCls)
         ),
@@ -591,42 +558,6 @@ def escClsFreeOfVar(fns: Map String FunDef, vd: VarDecl, cls: ClosureSpec, x: St
         None -> false,
     })
 
-def escOnlyDirectCellOps(fns: Map String FunDef, tm: TaggedTerm, x: String): Bool = match tm.tnode {
-    TmVar(y) -> y != x,
-    TmMakeCls(vd, cls, body) ->
-        escClsFreeOfVar(fns, vd, cls, x) && escOnlyDirectCellOps(fns, body, x),
-    TmApplyDir(vd, args) ->
-        if (vd.vname == "cellGet" || vd.vname == "$gs$cellGet") {
-            match args {
-                Cons(a0, Nil) -> match a0.tnode {
-                    TmVar(y) -> if (y == x) true else escOnlyDirectCellOps(fns, a0, x),
-                    _ -> escOnlyDirectCellOps(fns, a0, x),
-                },
-                _ -> false,
-            }
-        } else if (vd.vname == "cellSet" || vd.vname == "$gs$cellSet") {
-            match args {
-                Cons(a0, Cons(a1, Nil)) -> match a0.tnode {
-                    TmVar(y) ->
-                        if (y == x) escOnlyDirectCellOps(fns, a1, x)
-                        else escOnlyDirectCellOps(fns, a0, x) && escOnlyDirectCellOps(fns, a1, x),
-                    _ -> escOnlyDirectCellOps(fns, a0, x) && escOnlyDirectCellOps(fns, a1, x),
-                },
-                _ -> false,
-            }
-        } else all(args, a -> escOnlyDirectCellOps(fns, a, x)),
-    TmLet(vd, e1, e2) ->
-        vd.vname != x && escOnlyDirectCellOps(fns, e1, x) && escOnlyDirectCellOps(fns, e2, x),
-    TmMatch(s, arms) ->
-        escOnlyDirectCellOps(fns, s, x)
-        && all(arms, (a: CoreArm) ->
-            !escPatBindsName(a.caPat, x)
-            && (match a.caGuard { Some(g) -> escOnlyDirectCellOps(fns, g, x), None -> true })
-            && escOnlyDirectCellOps(fns, a.caBody, x)
-        ),
-    _ -> !anyChild(tm, c -> !escOnlyDirectCellOps(fns, c, x)),
-}
-
 def escCheckStackVarInTerm(fns: Map String FunDef, tm: TaggedTerm, x: String): Bool = match tm.tnode {
     TmVar(y) -> y != x,
     TmMakeCls(vd, cls, body) ->
@@ -637,7 +568,7 @@ def escCheckStackVarInTerm(fns: Map String FunDef, tm: TaggedTerm, x: String): B
                 TmApplyDir(fvd, Cons(init, Nil)) ->
                     (fvd.vname == "cellNew" || fvd.vname == "$gs$cellNew")
                     && escCheckStackVarInTerm(fns, init, x)
-                    && escOnlyDirectCellOps(fns, e2, x),
+                    && checkDirectCellOps(Some(fns), e2, x),
                 _ -> false,
             }
         } else {
@@ -646,7 +577,7 @@ def escCheckStackVarInTerm(fns: Map String FunDef, tm: TaggedTerm, x: String): B
     TmMatch(s, arms) ->
         escCheckStackVarInTerm(fns, s, x)
         && all(arms, (a: CoreArm) ->
-            !escPatBindsName(a.caPat, x)
+            !patBindsName(a.caPat, x)
             && (match a.caGuard { Some(g) -> escCheckStackVarInTerm(fns, g, x), None -> true })
             && escCheckStackVarInTerm(fns, a.caBody, x)
         ),
@@ -850,32 +781,21 @@ def collectScopeCandidates(tm: TaggedTerm, candidates: ScopeCandidates, inTail: 
         inTail
     },
     TmBlock(items) -> collectCandidateList(items, candidates, inTail),
-    TmTuple(items) -> collectCandidateList(items, candidates, false),
-    TmMakeData(_, _, fields, _, _) -> collectCandidateList(fields, candidates, false),
     TmMakeCls(_, _, body) -> collectScopeCandidates(body, candidates, inTail),
-    TmBin(_, lhs, rhs) -> {
-        let _ = collectScopeCandidates(lhs, candidates, false);
-        let _ = collectScopeCandidates(rhs, candidates, false);
-        false
-    },
-    TmUn(_, value) -> collectScopeCandidates(value, candidates, false),
-    TmGetTag(value) -> collectScopeCandidates(value, candidates, false),
     TmIf(cond, yes, no) -> {
         let _ = collectScopeCandidates(cond, candidates, false);
         let left = collectScopeCandidates(yes, candidates, inTail);
         let right = collectScopeCandidates(no, candidates, inTail);
         left || right
     },
-    TmWhile(cond, body) -> {
-        let _ = collectScopeCandidates(cond, candidates, false);
-        let _ = collectScopeCandidates(body, candidates, false);
-        false
-    },
     TmMatch(value, arms) -> {
         let _ = collectScopeCandidates(value, candidates, false);
         collectCandidateArms(arms, candidates, inTail)
     },
-    _ -> false,
+    _ -> {
+        eachChild(tm, c -> { let _ = collectScopeCandidates(c, candidates, false); () });
+        false
+    },
 }
 
 def collectCandidateList(items: List TaggedTerm, candidates: ScopeCandidates, inTail: Bool): Bool = match items {

@@ -1,46 +1,42 @@
 // Core IR K-Conversion, Closure Conversion, and Lambda Lifting (`core.lower`)
 
-use std.control.{Foldable, Lookup, lookup, forEach, foldl, any}
-use std.option.{Option, Some, None, unwrapOr}
-use std.result.{Result, Ok, Err}
+use std.control.{Foldable, Lookup, lookup, forEach, foldl, any, all}
+use std.option.{Option, Some, None, mapOption, unwrapOr}
+use std.result.{Ok, Err}
 use std.list.{listRev, listAppend, listLen, listMap}
 use std.vec.{vecPush}
 use std.map.{Map, mapNew, mapGet, mapInsert, mapContains}
-use std.str.{intToStr, strStartsWith}
+use std.str.{intToStr}
 use ast.{
-    Type, TyVoid, TyVar, TyCon, TyArr, TyTuple, TyComp, isModeVarName,
-    Scheme, ScmMono, ScmPoly, ScmPolyConstrained, ScmSlot,
-    schemeBody, schemeTypeParams, listContainsStr, addUniqueStr, sortUniqueStrings, typeToString, typesEqual, isFnScheme,
-    patBoundNames,
-    Lit, LitInt, LitFloat, LitChar, LitStr, LitBool, LitUnit,
-    BinOp, OpAdd, OpSub, OpMul, OpDiv, OpRem, OpAnd, OpOr,
-    OpBitAnd, OpBitOr, OpBitXor, OpShl, OpShr, OpUshr,
-    OpEq, OpNe, OpLt, OpLe, OpGt, OpGe,
-    UnOp, UnNot, UnNeg, UnBitNot,
+    Type, TyVoid, TyCon, TyArr, TyTuple, TyComp,
+    Scheme, ScmMono, ScmPoly, ScmPolyConstrained,
+    schemeBody, schemeTypeParams, listContainsStr, sortUniqueStrings, isFnScheme,
+    assocLookup, findStrIndex, patBoundNames,
+    LitInt, LitStr, LitBool, LitUnit,
+    OpAdd, OpLt, OpLe,
     VarDecl, MkVarDecl,
     Pattern, PatVar, PatWild, PatLit, PatTuple, PatCtor, PatStruct,
-    MatchArm, MkMatchArm,
-    Form, MkForm, Expr,
+    MatchArm,
+    Form, Expr,
     ExLit, ExVar, ExTuple, ExStructInit, ExList, ExBlock, ExApply,
     ExAbs, ExBin, ExUn, ExLet, ExIf, ExWhile, ExMatch, ExField, ExTry,
-    ExContract, ExLoopContract, EnsuresClause, MkEnsuresClause, FnContract,
+    ExContract, ExLoopContract, EnsuresClause,
     Span, emptySpan,
     Plate, eachChild
 }
 use infer.{
-    VariantInfo, AdtInfo,
+    VariantInfo,
     applyExplicitSubst, buildPairMap, computeObjcMethodEncoding
 }
-use diag.{formatSpanDiagHint}
 use builtins.{isObjcMethodEncodingIntrinsic, isObjcCheckEncodingIntrinsic}
 use core.ir.{
-    ClosureSpec, MkClosureSpec, TaggedTerm, MkTerm, CoreArm, MkCoreArm,
+    MkClosureSpec, TaggedTerm, MkTerm, CoreArm, MkCoreArm,
     Term, TmLit, TmVar, TmGlobalVar, TmTuple, TmBlock,
     TmMakeCls, TmApplyCls, TmApplyDir, TmBin, TmUn,
-    TmLet, TmIf, TmWhile, TmMatch, TmMakeData, TmGetTag,
-    FunDef, MkFunDef, GlobalValDef, MkGlobalValDef,
-    ContractMode, ContractKeep, ContractErase, ContractCheck,
-    KCtx, extractTypeArgs, mkUnitTerm, mkContractCheckTerm, mkDecreasesCheckTerm
+    TmLet, TmIf, TmWhile, TmMatch, TmMakeData,
+    MkFunDef,
+    ContractErase, ContractCheck, ContractKeep,
+    KCtx, typeHeadName, adtHeadAndArgs, extractTypeArgs, mkContractCheckTerm, mkDecreasesCheckTerm
 }
 
 pub def kUnique(ctx: KCtx): Int = {
@@ -86,47 +82,20 @@ pub def defineFn(ctx: KCtx, name: String, fnSpan: Span, scm: Scheme, params: Lis
         mapInsert(ctx.kGlobalFns, name, fd);
         vecPush(ctx.kAllFnNames, name)
     };
-    let fvNamesRev = cell Nil;
-    let cur = cell fvs;
-    while (match @cur { Nil -> false, _ -> true }) {
-        match @cur {
-            Cons(vd, r) -> {
-                fvNamesRev <- Cons(vd.vname, @fvNamesRev);
-                cur <- r
-            },
-            Nil -> (),
-        }
-    };
-    (name, listRev(@fvNamesRev))
+    (name, listMap(fvs, (vd: VarDecl) -> vd.vname))
 }
 
-def assocLookupScheme(xs: List (String, Scheme), key: String): Option Scheme = match xs {
-    Nil -> None,
-    Cons((k, v), r) -> if (k == key) Some(v) else assocLookupScheme(r, key),
-}
-
-pub def assocLookupStr(xs: List (String, String), key: String): Option String = match xs {
-    Nil -> None,
-    Cons((k, v), r) -> if (k == key) Some(v) else assocLookupStr(r, key),
-}
-
-def assocLookupPoly(
-    xs: List (String, (String, List VarDecl, Scheme)),
-    key: String
-): Option (String, List VarDecl, Scheme) = match xs {
-    Nil -> None,
-    Cons((k, v), r) -> if (k == key) Some(v) else assocLookupPoly(r, key),
-}
+pub def assocLookupStr(xs: List (String, String), key: String): Option String = assocLookup(xs, key)
 
 def lookupDirectTarget(ctx: KCtx, name: String): Option String =
-    match assocLookupStr(@ctx.kLocalDirect, name) {
+    match assocLookup(@ctx.kLocalDirect, name) {
         Some(t) -> Some(t),
         None -> mapGet(ctx.kTopDirect, name),
     }
 
 def recordFreeLocal(localEnv: List (String, Scheme), v: String, boundVars: List String, seen: Map String Bool, outKeys: Cell (List String)): Void =
     if (!listContainsStr(boundVars, v) && !mapContains(seen, v)) {
-        forEach(assocLookupScheme(localEnv, v), _ -> {
+        forEach(assocLookup(localEnv, v), _ -> {
             mapInsert(seen, v, true);
             outKeys <- Cons(v, @outKeys)
         })
@@ -175,6 +144,20 @@ def lookupNamedPatOrWild(named: List (String, Pattern, Span, Bool), target: Stri
     Cons((k, p, _, _), r) -> if (k == target) p else lookupNamedPatOrWild(r, target),
 }
 
+def normalizePatternList(ctx: KCtx, pats: List Pattern, tys: List Type): (List Pattern, List (String, Scheme)) = {
+    let normRev = cell Nil;
+    let bindsRev = cell Nil;
+    let idx = cell 0;
+    forEach(pats, p -> {
+        let i = @idx;
+        let (np, bs) = normalizeAndCollectPattern(ctx, p, unwrapOr(lookup(tys, i), TyVoid));
+        normRev <- Cons(np, @normRev);
+        bindsRev <- listAppend(listRev(bs), @bindsRev);
+        idx <- i + 1
+    });
+    (listRev(@normRev), listRev(@bindsRev))
+}
+
 def normalizeAndCollectPattern(ctx: KCtx, pat: Pattern, scrutTy: Type): (Pattern, List (String, Scheme)) = match pat {
     PatVar(v, sp) -> (PatVar(v, sp), [(v, ScmMono(scrutTy))]),
     PatWild -> (PatWild, Nil),
@@ -184,56 +167,21 @@ def normalizeAndCollectPattern(ctx: KCtx, pat: Pattern, scrutTy: Type): (Pattern
             TyTuple(es) -> es,
             _ -> Nil,
         };
-        let normRev = cell Nil;
-        let bindsRev = cell Nil;
-        let idx = cell 0;
-        forEach(ps, p -> {
-            let i = @idx;
-            let et = unwrapOr(lookup(elemTys, i), TyVoid);
-            let (np, bs) = normalizeAndCollectPattern(ctx, p, et);
-            normRev <- Cons(np, @normRev);
-            bindsRev <- listAppend(listRev(bs), @bindsRev);
-            idx <- i + 1
-        });
-        (PatTuple(listRev(@normRev)), listRev(@bindsRev))
+        let (nps, bs) = normalizePatternList(ctx, ps, elemTys);
+        (PatTuple(nps), bs)
     },
     PatCtor(cname, subPats) -> {
-        let ftys = instantiatedVariantFields(ctx, cname, scrutTy);
-        let normRev = cell Nil;
-        let bindsRev = cell Nil;
-        let idx = cell 0;
-        forEach(subPats, p -> {
-            let i = @idx;
-            let ft = unwrapOr(lookup(ftys, i), TyVoid);
-            let (np, bs) = normalizeAndCollectPattern(ctx, p, ft);
-            normRev <- Cons(np, @normRev);
-            bindsRev <- listAppend(listRev(bs), @bindsRev);
-            idx <- i + 1
-        });
-        (PatCtor(cname, listRev(@normRev)), listRev(@bindsRev))
+        let (nps, bs) = normalizePatternList(ctx, subPats, instantiatedVariantFields(ctx, cname, scrutTy));
+        (PatCtor(cname, nps), bs)
     },
     PatStruct(cname, namedPats) -> {
-        let ftys = instantiatedVariantFields(ctx, cname, scrutTy);
         let declNames = match mapGet(ctx.kCtorMap, cname) {
-            Some((_, vi)) -> match vi.fieldNames {
-                Some(ns) -> ns,
-                None -> Nil,
-            },
+            Some((_, vi)) -> unwrapOr(vi.fieldNames, Nil),
             None -> Nil,
         };
-        let normRev = cell Nil;
-        let bindsRev = cell Nil;
-        let idx = cell 0;
-        forEach(declNames, dn -> {
-            let i = @idx;
-            let subP = lookupNamedPatOrWild(namedPats, dn);
-            let ft = unwrapOr(lookup(ftys, i), TyVoid);
-            let (np, bs) = normalizeAndCollectPattern(ctx, subP, ft);
-            normRev <- Cons(np, @normRev);
-            bindsRev <- listAppend(listRev(bs), @bindsRev);
-            idx <- i + 1
-        });
-        (PatCtor(cname, listRev(@normRev)), listRev(@bindsRev))
+        let subPats = listMap(declNames, dn -> lookupNamedPatOrWild(namedPats, dn));
+        let (nps, bs) = normalizePatternList(ctx, subPats, instantiatedVariantFields(ctx, cname, scrutTy));
+        (PatCtor(cname, nps), bs)
     },
 }
 
@@ -241,17 +189,10 @@ pub def transLambda(ctx: KCtx, params: List VarDecl, bodyForm: Form, capFv: Bool
     let outerEnv = @ctx.kLocalEnv;
     let innerEnv = cell outerEnv;
     let paramNames = cell Nil;
-    let cp = cell params;
-    while (match @cp { Nil -> false, _ -> true }) {
-        match @cp {
-            Cons(vd, r) -> {
-                innerEnv <- Cons((vd.vname, vd.vscm), @innerEnv);
-                paramNames <- Cons(vd.vname, @paramNames);
-                cp <- r
-            },
-            Nil -> (),
-        }
-    };
+    forEach(params, (vd: VarDecl) -> {
+        innerEnv <- Cons((vd.vname, vd.vscm), @innerEnv);
+        paramNames <- Cons(vd.vname, @paramNames)
+    });
     ctx.kLocalEnv <- @innerEnv;
     let bodyTerm = transformForm(ctx, bodyForm);
     ctx.kLocalEnv <- outerEnv;
@@ -263,53 +204,51 @@ pub def transLambda(ctx: KCtx, params: List VarDecl, bodyForm: Form, capFv: Bool
         let sortedNames = sortUniqueStrings(@rawKeys);
         let fvDeclsRev = cell Nil;
         forEach(sortedNames, vn -> {
-            match assocLookupScheme(outerEnv, vn) {
-                Some(scm) -> fvDeclsRev <- Cons(MkVarDecl { vname: vn, vscm: scm }, @fvDeclsRev),
-                None -> (),
-            }
+            forEach(assocLookup(outerEnv, vn), scm ->
+                fvDeclsRev <- Cons(MkVarDecl { vname: vn, vscm: scm }, @fvDeclsRev)
+            )
         });
         listRev(@fvDeclsRev)
     };
     (params, fvs, bodyTerm)
 }
 
+pub def mkEtaParamsAndArgs(sp: Span, argPrefix: String, paramTys: List Type): (List VarDecl, List TaggedTerm) = {
+    let paramsRev = cell Nil;
+    let argsRev = cell Nil;
+    let idx = cell 0;
+    forEach(paramTys, pt -> {
+        let i = @idx;
+        let pid = argPrefix + intToStr(i);
+        paramsRev <- Cons(MkVarDecl { vname: pid, vscm: ScmMono(pt) }, @paramsRev);
+        argsRev <- Cons(MkTerm { tspan: sp, tscm: ScmMono(pt), tnode: TmVar(pid) }, @argsRev);
+        idx <- i + 1
+    });
+    (listRev(@paramsRev), listRev(@argsRev))
+}
+
+def mkClosureRefNode(ctx: KCtx, sp: Span, scm: Scheme, clsEntry: String, clsFvs: List String): Term = {
+    let tmp = kFresh(ctx);
+    TmMakeCls(
+        MkVarDecl { vname: tmp, vscm: scm },
+        MkClosureSpec { clsEntry: clsEntry, clsFvs: clsFvs },
+        MkTerm { tspan: sp, tscm: scm, tnode: TmVar(tmp) }
+    )
+}
+
 def etaWrapGlobalFn(ctx: KCtx, sp: Span, fnName: String, fnScm: Scheme): Term = match schemeBody(fnScm) {
     TyArr(_, paramTys, retTy) -> {
         let clsId = makeClsName(ctx, "eta");
-        let paramsRev = cell Nil;
-        let argsRev = cell Nil;
-        let idx = cell 0;
-        forEach(paramTys, pt -> {
-            let i = @idx;
-            let pid = ".eta_arg" + intToStr(i);
-            paramsRev <- Cons(MkVarDecl { vname: pid, vscm: ScmMono(pt) }, @paramsRev);
-            argsRev <- Cons(MkTerm { tspan: sp, tscm: ScmMono(pt), tnode: TmVar(pid) }, @argsRev);
-            idx <- i + 1
-        });
+        let (params, args) = mkEtaParamsAndArgs(sp, ".eta_arg", paramTys);
         let callBody = MkTerm {
             tspan: sp,
             tscm: ScmMono(retTy),
-            tnode: TmApplyDir(MkVarDecl { vname: fnName, vscm: fnScm }, listRev(@argsRev)),
+            tnode: TmApplyDir(MkVarDecl { vname: fnName, vscm: fnScm }, args),
         };
-        let _ = defineFn(ctx, clsId, sp, fnScm, listRev(@paramsRev), Nil, callBody);
-        let tmp = kFresh(ctx);
-        TmMakeCls(
-            MkVarDecl { vname: tmp, vscm: fnScm },
-            MkClosureSpec { clsEntry: clsId, clsFvs: Nil },
-            MkTerm { tspan: sp, tscm: fnScm, tnode: TmVar(tmp) }
-        )
+        let _ = defineFn(ctx, clsId, sp, fnScm, params, Nil, callBody);
+        mkClosureRefNode(ctx, sp, fnScm, clsId, Nil)
     },
     _ -> TmVar(fnName),
-}
-
-def lookupNamedForm(fs: List (String, Form), target: String): Option Form = match fs {
-    Nil -> None,
-    Cons((k, v), r) -> if (k == target) Some(v) else lookupNamedForm(r, target),
-}
-
-def lookupNamedTerm(ts: List (String, TaggedTerm), target: String): Option TaggedTerm = match ts {
-    Nil -> None,
-    Cons((k, v), r) -> if (k == target) Some(v) else lookupNamedTerm(r, target),
 }
 
 def namedFieldsMatchDeclOrder(declNames: List String, namedFields: List (String, Form)): Bool = match (declNames, namedFields) {
@@ -331,19 +270,13 @@ def buildWildcardPatWithVar(len: Int, targetIdx: Int, varName: String, curIdx: I
         Cons(p, buildWildcardPatWithVar(len, targetIdx, varName, curIdx + 1))
     }
 
-def listIndexOfStr(xs: List String, target: String, idx: Int): Int = match xs {
-    Nil -> 0,
-    Cons(h, t) -> if (h == target) idx else listIndexOfStr(t, target, idx + 1),
-}
-
-def transformFormList(ctx: KCtx, fs: List Form): List TaggedTerm = {
+def transformFormList(ctx: KCtx, fs: List Form): List TaggedTerm =
     listMap(fs, f -> transformForm(ctx, f))
-}
 
 def resolveDirectCallee(ctx: KCtx, calleeExpr: Expr): Option String = match calleeExpr {
     ExVar(n) ->
         if (n == "$builtin.withForeignPtr") Some("$builtin.withForeignPtr")
-        else match assocLookupScheme(@ctx.kLocalEnv, n) {
+        else match assocLookup(@ctx.kLocalEnv, n) {
             None -> Some(n),
             Some(_) -> lookupDirectTarget(ctx, n),
         },
@@ -389,29 +322,20 @@ def collectAstFreeLocals(
 
 def isUnshadowedOldInCore(ctx: KCtx, innerBound: List String): Bool =
     !listContainsStr(innerBound, "old")
-    && (match assocLookupScheme(@ctx.kLocalEnv, "old") { Some(_) -> false, None -> true })
+    && (match assocLookup(@ctx.kLocalEnv, "old") { Some(_) -> false, None -> true })
     && !mapContains(ctx.kTopDirect, "old")
 
-pub def kAdtHeadAndArgs(ty: Type): (Option String, List Type) = match ty {
-    TyCon(n) -> (Some(n), Nil),
-    TyComp(b, a) -> {
-        let (h, args) = kAdtHeadAndArgs(b);
-        (h, listAppend(args, [a]))
-    },
-    _ -> (None, Nil),
-}
+pub def kAdtHeadAndArgs(ty: Type): (Option String, List Type) = adtHeadAndArgs(ty)
 
-def kTypeListHasMutContainer(ctx: KCtx, tys: List Type, visited: List String): Bool = match tys {
-    Nil -> false,
-    Cons(t, r) -> if (kTypeHasMutContainer(ctx, t, visited)) true else kTypeListHasMutContainer(ctx, r, visited),
-}
+def kTypeListHasMutContainer(ctx: KCtx, tys: List Type, visited: List String): Bool =
+    any(tys, t -> kTypeHasMutContainer(ctx, t, visited))
 
 pub def kTypeHasMutContainer(ctx: KCtx, ty: Type, visited: List String): Bool = match ty {
     TyComp(TyCon("Cell"), _) -> true,
     TyComp(TyCon("MutArray"), _) -> true,
     TyTuple(ts) -> kTypeListHasMutContainer(ctx, ts, visited),
     _ -> {
-        let (hOpt, targs) = kAdtHeadAndArgs(ty);
+        let (hOpt, targs) = adtHeadAndArgs(ty);
         if (kTypeListHasMutContainer(ctx, targs, visited)) true
         else match hOpt {
             Some(adtNm) ->
@@ -419,29 +343,13 @@ pub def kTypeHasMutContainer(ctx: KCtx, ty: Type, visited: List String): Bool = 
                 else match mapGet(ctx.kAdtReg, adtNm) {
                     Some(ainfo) -> {
                         let nextVis = Cons(adtNm, visited);
-                        let hit = cell false;
-                        let cv = cell ainfo.variants;
-                        while (!@hit && match @cv { Nil -> false, _ -> true }) {
-                            match @cv {
-                                Cons(vi, rv) -> {
-                                    if (kTypeListHasMutContainer(ctx, vi.fieldTypes, nextVis)) hit <- true;
-                                    cv <- rv
-                                },
-                                Nil -> (),
-                            }
-                        };
-                        @hit
+                        any(ainfo.variants, (vi: VariantInfo) -> kTypeListHasMutContainer(ctx, vi.fieldTypes, nextVis))
                     },
                     None -> false,
                 },
             None -> false,
         }
     },
-}
-
-def kTypeListCloneablePreState(ctx: KCtx, tys: List Type, depth: Int): Bool = match tys {
-    Nil -> true,
-    Cons(t, r) -> if (kTypeIsCloneablePreState(ctx, t, depth)) kTypeListCloneablePreState(ctx, r, depth) else false,
 }
 
 pub def kTypeIsCloneablePreState(ctx: KCtx, ty: Type, depth: Int): Bool =
@@ -451,33 +359,14 @@ pub def kTypeIsCloneablePreState(ctx: KCtx, ty: Type, depth: Int): Bool =
         TyComp(TyCon("Cell"), et) -> kTypeIsCloneablePreState(ctx, et, depth + 1),
         TyComp(TyCon("MutArray"), et) -> kTypeIsCloneablePreState(ctx, et, depth + 1),
         TyComp(TyCon("ImmArray"), et) -> kTypeIsCloneablePreState(ctx, et, depth + 1),
-        TyTuple(ts) -> kTypeListCloneablePreState(ctx, ts, depth + 1),
-        _ -> match kAdtHeadAndArgs(ty) {
+        TyTuple(ts) -> all(ts, t -> kTypeIsCloneablePreState(ctx, t, depth + 1)),
+        _ -> match adtHeadAndArgs(ty) {
             (Some(adtNm), targs) -> match mapGet(ctx.kAdtReg, adtNm) {
                 Some(ainfo) -> {
                     let sub = buildPairMap(ainfo.typeParams, targs);
-                    let ok = cell true;
-                    let cv = cell ainfo.variants;
-                    while (@ok && match @cv { Nil -> false, _ -> true }) {
-                        match @cv {
-                            Cons(vi, rv) -> {
-                                let cf = cell vi.fieldTypes;
-                                while (@ok && match @cf { Nil -> false, _ -> true }) {
-                                    match @cf {
-                                        Cons(ft, rf) -> {
-                                            let instFt = applyExplicitSubst(ft, sub);
-                                            if (!kTypeIsCloneablePreState(ctx, instFt, depth + 1)) ok <- false;
-                                            cf <- rf
-                                        },
-                                        Nil -> (),
-                                    }
-                                };
-                                cv <- rv
-                            },
-                            Nil -> (),
-                        }
-                    };
-                    @ok
+                    all(ainfo.variants, (vi: VariantInfo) ->
+                        all(vi.fieldTypes, ft -> kTypeIsCloneablePreState(ctx, applyExplicitSubst(ft, sub), depth + 1))
+                    )
                 },
                 None -> false,
             },
@@ -485,25 +374,29 @@ pub def kTypeIsCloneablePreState(ctx: KCtx, ty: Type, depth: Int): Bool =
         },
     }
 
-def mkCloneImmArrayTerm(ctx: KCtx, sp: Span, immScm: Scheme, immTerm: TaggedTerm, depth: Int): TaggedTerm = {
-    let immTy = schemeBody(immScm);
-    let elemTy = match immTy {
+def mkCloneArrayTerm(ctx: KCtx, sp: Span, arrScm: Scheme, arrTerm: TaggedTerm, depth: Int, isImm: Bool): TaggedTerm = {
+    let arrTy = schemeBody(arrScm);
+    let elemTy = match arrTy {
         TyComp(_, et) -> et,
         _ -> TyCon("Int"),
     };
-    let mutTy = TyComp(TyCon("MutArray"), elemTy);
+    let mutTy = if (isImm) TyComp(TyCon("MutArray"), elemTy) else arrTy;
     let mutScm = ScmMono(mutTy);
     let intScm = ScmMono(TyCon("Int"));
     let boolScm = ScmMono(TyCon("Bool"));
     let voidScm = ScmMono(TyVoid);
-    let cellIntScm = ScmMono(TyComp(TyCon("Cell"), TyCon("Int")));
+    let cellIntTy = TyComp(TyCon("Cell"), TyCon("Int"));
+    let cellIntScm = ScmMono(cellIntTy);
+    let pfx = if (isImm) "__gs_old_i" else "__gs_old_";
+    let lenFn = if (isImm) "immArrayLen" else "arrayLen";
+    let getFn = if (isImm) "immArrayGet" else "arrayGet";
 
-    let srcName = "__gs_old_isrc_" + intToStr(kUnique(ctx));
-    let lenName = "__gs_old_ilen_" + intToStr(kUnique(ctx));
-    let cpName = "__gs_old_icp_" + intToStr(kUnique(ctx));
-    let idxName = "__gs_old_iidx_" + intToStr(kUnique(ctx));
+    let srcName = pfx + "src_" + intToStr(kUnique(ctx));
+    let lenName = pfx + "len_" + intToStr(kUnique(ctx));
+    let cpName = pfx + "cp_" + intToStr(kUnique(ctx));
+    let idxName = pfx + "idx_" + intToStr(kUnique(ctx));
 
-    let srcVar = MkTerm { tspan: sp, tscm: immScm, tnode: TmVar(srcName) };
+    let srcVar = MkTerm { tspan: sp, tscm: arrScm, tnode: TmVar(srcName) };
     let lenVar = MkTerm { tspan: sp, tscm: intScm, tnode: TmVar(lenName) };
     let cpVar = MkTerm { tspan: sp, tscm: mutScm, tnode: TmVar(cpName) };
     let idxVar = MkTerm { tspan: sp, tscm: cellIntScm, tnode: TmVar(idxName) };
@@ -511,164 +404,41 @@ def mkCloneImmArrayTerm(ctx: KCtx, sp: Span, immScm: Scheme, immTerm: TaggedTerm
     let zeroLit = MkTerm { tspan: sp, tscm: intScm, tnode: TmLit(LitInt(intToI64(0))) };
     let oneLit = MkTerm { tspan: sp, tscm: intScm, tnode: TmLit(LitInt(intToI64(1))) };
 
-    let immLenCall = MkTerm {
-        tspan: sp, tscm: intScm,
-        tnode: TmApplyDir(MkVarDecl { vname: "immArrayLen", vscm: ScmMono(TyArr(TyVoid, [immTy], TyCon("Int"))) }, [srcVar]),
+    let mkCall = (name: String, argTys: List Type, retTy: Type, args: List TaggedTerm) -> MkTerm {
+        tspan: sp, tscm: ScmMono(retTy),
+        tnode: TmApplyDir(MkVarDecl { vname: name, vscm: ScmMono(TyArr(TyVoid, argTys, retTy)) }, args),
     };
-    let freezeTerm = (mTerm: TaggedTerm) -> MkTerm {
-        tspan: sp, tscm: immScm,
-        tnode: TmApplyDir(MkVarDecl { vname: "arrayFreeze", vscm: ScmMono(TyArr(TyVoid, [mutTy], immTy)) }, [mTerm]),
-    };
-    let emptyMut = MkTerm {
-        tspan: sp, tscm: mutScm,
-        tnode: TmApplyDir(MkVarDecl { vname: "arrayNewZeroed", vscm: ScmMono(TyArr(TyVoid, [TyCon("Int")], mutTy)) }, [zeroLit]),
-    };
-    let emptyCall = freezeTerm(emptyMut);
-    let elem0Raw = MkTerm {
-        tspan: sp, tscm: ScmMono(elemTy),
-        tnode: TmApplyDir(MkVarDecl { vname: "immArrayGet", vscm: ScmMono(TyArr(TyVoid, [immTy, TyCon("Int")], elemTy)) }, [srcVar, zeroLit]),
-    };
+    let wrapResult = (mTerm: TaggedTerm) ->
+        if (isImm) mkCall("arrayFreeze", [mutTy], arrTy, [mTerm]) else mTerm;
+
+    let arrLenCall = mkCall(lenFn, [arrTy], TyCon("Int"), [srcVar]);
+    let emptyCall = wrapResult(mkCall("arrayNewZeroed", [TyCon("Int")], mutTy, [zeroLit]));
+    let elem0Raw = mkCall(getFn, [arrTy, TyCon("Int")], elemTy, [srcVar, zeroLit]);
     let elem0Call = mkDeepClonePreStateTerm(ctx, sp, ScmMono(elemTy), elem0Raw, depth + 1);
-    let allocCall = MkTerm {
-        tspan: sp, tscm: mutScm,
-        tnode: TmApplyDir(MkVarDecl { vname: "arrayNew", vscm: ScmMono(TyArr(TyVoid, [TyCon("Int"), elemTy], mutTy)) }, [lenVar, elem0Call]),
-    };
-    let idxInit = MkTerm {
-        tspan: sp, tscm: cellIntScm,
-        tnode: TmApplyDir(MkVarDecl { vname: "cellNew", vscm: ScmMono(TyArr(TyVoid, [TyCon("Int")], TyComp(TyCon("Cell"), TyCon("Int")))) }, [oneLit]),
-    };
-    let idxGet = () -> MkTerm {
-        tspan: sp, tscm: intScm,
-        tnode: TmApplyDir(MkVarDecl { vname: "cellGet", vscm: ScmMono(TyArr(TyVoid, [TyComp(TyCon("Cell"), TyCon("Int"))], TyCon("Int"))) }, [idxVar]),
-    };
-    let elemIRaw = MkTerm {
-        tspan: sp, tscm: ScmMono(elemTy),
-        tnode: TmApplyDir(MkVarDecl { vname: "immArrayGet", vscm: ScmMono(TyArr(TyVoid, [immTy, TyCon("Int")], elemTy)) }, [srcVar, idxGet()]),
-    };
+    let allocCall = mkCall("arrayNew", [TyCon("Int"), elemTy], mutTy, [lenVar, elem0Call]);
+    let idxInit = mkCall("cellNew", [TyCon("Int")], cellIntTy, [oneLit]);
+    let idxGet = () -> mkCall("cellGet", [cellIntTy], TyCon("Int"), [idxVar]);
+    let elemIRaw = mkCall(getFn, [arrTy, TyCon("Int")], elemTy, [srcVar, idxGet()]);
     let elemICall = mkDeepClonePreStateTerm(ctx, sp, ScmMono(elemTy), elemIRaw, depth + 1);
-    let setICall = MkTerm {
-        tspan: sp, tscm: voidScm,
-        tnode: TmApplyDir(MkVarDecl { vname: "arraySet", vscm: ScmMono(TyArr(TyVoid, [mutTy, TyCon("Int"), elemTy], TyVoid)) }, [cpVar, idxGet(), elemICall]),
-    };
+    let setICall = mkCall("arraySet", [mutTy, TyCon("Int"), elemTy], TyVoid, [cpVar, idxGet(), elemICall]);
     let incExpr = MkTerm { tspan: sp, tscm: intScm, tnode: TmBin(OpAdd, idxGet(), oneLit) };
-    let idxIncCall = MkTerm {
-        tspan: sp, tscm: voidScm,
-        tnode: TmApplyDir(MkVarDecl { vname: "cellSet", vscm: ScmMono(TyArr(TyVoid, [TyComp(TyCon("Cell"), TyCon("Int")), TyCon("Int")], TyVoid)) }, [idxVar, incExpr]),
-    };
+    let idxIncCall = mkCall("cellSet", [cellIntTy, TyCon("Int")], TyVoid, [idxVar, incExpr]);
     let loopCond = MkTerm { tspan: sp, tscm: boolScm, tnode: TmBin(OpLt, idxGet(), lenVar) };
     let loopTerm = MkTerm {
         tspan: sp, tscm: voidScm,
         tnode: TmWhile(loopCond, MkTerm { tspan: sp, tscm: voidScm, tnode: TmBlock([setICall, idxIncCall]) }),
     };
     let nonEmptyBranch = MkTerm {
-        tspan: sp, tscm: immScm,
+        tspan: sp, tscm: arrScm,
         tnode: TmLet(
             MkVarDecl { vname: cpName, vscm: mutScm },
-            allocCall,
-            MkTerm {
-                tspan: sp, tscm: immScm,
-                tnode: TmLet(
-                    MkVarDecl { vname: idxName, vscm: cellIntScm },
-                    idxInit,
-                    MkTerm { tspan: sp, tscm: immScm, tnode: TmBlock([loopTerm, freezeTerm(cpVar)]) }
-                ),
-            }
-        ),
-    };
-    let condZero = MkTerm { tspan: sp, tscm: boolScm, tnode: TmBin(OpLe, lenVar, zeroLit) };
-    let branchTerm = MkTerm { tspan: sp, tscm: immScm, tnode: TmIf(condZero, emptyCall, nonEmptyBranch) };
-    MkTerm {
-        tspan: sp, tscm: immScm,
-        tnode: TmLet(
-            MkVarDecl { vname: srcName, vscm: immScm },
-            immTerm,
-            MkTerm {
-                tspan: sp, tscm: immScm,
-                tnode: TmLet(MkVarDecl { vname: lenName, vscm: intScm }, immLenCall, branchTerm),
-            }
-        ),
-    }
-}
-
-def mkCloneMutArrayTerm(ctx: KCtx, sp: Span, arrScm: Scheme, arrTerm: TaggedTerm, depth: Int): TaggedTerm = {
-    let arrTy = schemeBody(arrScm);
-    let elemTy = match arrTy {
-        TyComp(_, et) -> et,
-        _ -> TyCon("Int"),
-    };
-    let intScm = ScmMono(TyCon("Int"));
-    let boolScm = ScmMono(TyCon("Bool"));
-    let voidScm = ScmMono(TyVoid);
-    let cellIntScm = ScmMono(TyComp(TyCon("Cell"), TyCon("Int")));
-
-    let srcName = "__gs_old_src_" + intToStr(kUnique(ctx));
-    let lenName = "__gs_old_len_" + intToStr(kUnique(ctx));
-    let cpName = "__gs_old_cp_" + intToStr(kUnique(ctx));
-    let idxName = "__gs_old_idx_" + intToStr(kUnique(ctx));
-
-    let srcVar = MkTerm { tspan: sp, tscm: arrScm, tnode: TmVar(srcName) };
-    let lenVar = MkTerm { tspan: sp, tscm: intScm, tnode: TmVar(lenName) };
-    let cpVar = MkTerm { tspan: sp, tscm: arrScm, tnode: TmVar(cpName) };
-    let idxVar = MkTerm { tspan: sp, tscm: cellIntScm, tnode: TmVar(idxName) };
-
-    let zeroLit = MkTerm { tspan: sp, tscm: intScm, tnode: TmLit(LitInt(intToI64(0))) };
-    let oneLit = MkTerm { tspan: sp, tscm: intScm, tnode: TmLit(LitInt(intToI64(1))) };
-
-    let arrLenCall = MkTerm {
-        tspan: sp, tscm: intScm,
-        tnode: TmApplyDir(MkVarDecl { vname: "arrayLen", vscm: ScmMono(TyArr(TyVoid, [arrTy], TyCon("Int"))) }, [srcVar]),
-    };
-    let emptyCall = MkTerm {
-        tspan: sp, tscm: arrScm,
-        tnode: TmApplyDir(MkVarDecl { vname: "arrayNewZeroed", vscm: ScmMono(TyArr(TyVoid, [TyCon("Int")], arrTy)) }, [zeroLit]),
-    };
-    let elem0Raw = MkTerm {
-        tspan: sp, tscm: ScmMono(elemTy),
-        tnode: TmApplyDir(MkVarDecl { vname: "arrayGet", vscm: ScmMono(TyArr(TyVoid, [arrTy, TyCon("Int")], elemTy)) }, [srcVar, zeroLit]),
-    };
-    let elem0Call = mkDeepClonePreStateTerm(ctx, sp, ScmMono(elemTy), elem0Raw, depth + 1);
-    let allocCall = MkTerm {
-        tspan: sp, tscm: arrScm,
-        tnode: TmApplyDir(MkVarDecl { vname: "arrayNew", vscm: ScmMono(TyArr(TyVoid, [TyCon("Int"), elemTy], arrTy)) }, [lenVar, elem0Call]),
-    };
-    let idxInit = MkTerm {
-        tspan: sp, tscm: cellIntScm,
-        tnode: TmApplyDir(MkVarDecl { vname: "cellNew", vscm: ScmMono(TyArr(TyVoid, [TyCon("Int")], TyComp(TyCon("Cell"), TyCon("Int")))) }, [oneLit]),
-    };
-    let idxGet = () -> MkTerm {
-        tspan: sp, tscm: intScm,
-        tnode: TmApplyDir(MkVarDecl { vname: "cellGet", vscm: ScmMono(TyArr(TyVoid, [TyComp(TyCon("Cell"), TyCon("Int"))], TyCon("Int"))) }, [idxVar]),
-    };
-    let elemIRaw = MkTerm {
-        tspan: sp, tscm: ScmMono(elemTy),
-        tnode: TmApplyDir(MkVarDecl { vname: "arrayGet", vscm: ScmMono(TyArr(TyVoid, [arrTy, TyCon("Int")], elemTy)) }, [srcVar, idxGet()]),
-    };
-    let elemICall = mkDeepClonePreStateTerm(ctx, sp, ScmMono(elemTy), elemIRaw, depth + 1);
-    let setICall = MkTerm {
-        tspan: sp, tscm: voidScm,
-        tnode: TmApplyDir(MkVarDecl { vname: "arraySet", vscm: ScmMono(TyArr(TyVoid, [arrTy, TyCon("Int"), elemTy], TyVoid)) }, [cpVar, idxGet(), elemICall]),
-    };
-    let incExpr = MkTerm { tspan: sp, tscm: intScm, tnode: TmBin(OpAdd, idxGet(), oneLit) };
-    let idxIncCall = MkTerm {
-        tspan: sp, tscm: voidScm,
-        tnode: TmApplyDir(MkVarDecl { vname: "cellSet", vscm: ScmMono(TyArr(TyVoid, [TyComp(TyCon("Cell"), TyCon("Int")), TyCon("Int")], TyVoid)) }, [idxVar, incExpr]),
-    };
-    let loopCond = MkTerm { tspan: sp, tscm: boolScm, tnode: TmBin(OpLt, idxGet(), lenVar) };
-    let loopTerm = MkTerm {
-        tspan: sp, tscm: voidScm,
-        tnode: TmWhile(loopCond, MkTerm { tspan: sp, tscm: voidScm, tnode: TmBlock([setICall, idxIncCall]) }),
-    };
-    let nonEmptyBranch = MkTerm {
-        tspan: sp, tscm: arrScm,
-        tnode: TmLet(
-            MkVarDecl { vname: cpName, vscm: arrScm },
             allocCall,
             MkTerm {
                 tspan: sp, tscm: arrScm,
                 tnode: TmLet(
                     MkVarDecl { vname: idxName, vscm: cellIntScm },
                     idxInit,
-                    MkTerm { tspan: sp, tscm: arrScm, tnode: TmBlock([loopTerm, cpVar]) }
+                    MkTerm { tspan: sp, tscm: arrScm, tnode: TmBlock([loopTerm, wrapResult(cpVar)]) }
                 ),
             }
         ),
@@ -703,8 +473,8 @@ pub def mkDeepClonePreStateTerm(ctx: KCtx, sp: Span, scm: Scheme, srcTerm: Tagge
                 tnode: TmApplyDir(MkVarDecl { vname: "cellNew", vscm: ScmMono(TyArr(TyVoid, [et], ty)) }, [clonedInner]),
             }
         },
-        TyComp(TyCon("MutArray"), _) -> mkCloneMutArrayTerm(ctx, sp, scm, srcTerm, depth),
-        TyComp(TyCon("ImmArray"), _) -> mkCloneImmArrayTerm(ctx, sp, scm, srcTerm, depth),
+        TyComp(TyCon("MutArray"), _) -> mkCloneArrayTerm(ctx, sp, scm, srcTerm, depth, false),
+        TyComp(TyCon("ImmArray"), _) -> mkCloneArrayTerm(ctx, sp, scm, srcTerm, depth, true),
         TyTuple(ts) -> {
             let patsRev: Cell (List Pattern) = cell Nil;
             let elemsRev: Cell (List TaggedTerm) = cell Nil;
@@ -721,41 +491,32 @@ pub def mkDeepClonePreStateTerm(ctx: KCtx, sp: Span, scm: Scheme, srcTerm: Tagge
             };
             MkTerm { tspan: sp, tscm: scm, tnode: TmMatch(srcTerm, [arm]) }
         },
-        _ -> match kAdtHeadAndArgs(ty) {
+        _ -> match adtHeadAndArgs(ty) {
             (Some(adtNm), targs) -> match mapGet(ctx.kAdtReg, adtNm) {
                 Some(ainfo) -> {
                     let sub = buildPairMap(ainfo.typeParams, targs);
-                    let armsRev: Cell (List CoreArm) = cell Nil;
-                    let cv = cell ainfo.variants;
-                    while (match @cv { Nil -> false, _ -> true }) {
-                        match @cv {
-                            Cons(vi, rv) -> {
-                                let patsRev: Cell (List Pattern) = cell Nil;
-                                let ftermsRev: Cell (List TaggedTerm) = cell Nil;
-                                let ftysRev: Cell (List Type) = cell Nil;
-                                forEach(vi.fieldTypes, ft -> {
-                                    let instFt = applyExplicitSubst(ft, sub);
-                                    let pn = "__gs_old_fd_" + intToStr(kUnique(ctx));
-                                    patsRev <- Cons(PatVar(pn, sp), @patsRev);
-                                    let pv = MkTerm { tspan: sp, tscm: ScmMono(instFt), tnode: TmVar(pn) };
-                                    ftermsRev <- Cons(mkDeepClonePreStateTerm(ctx, sp, ScmMono(instFt), pv, depth + 1), @ftermsRev);
-                                    ftysRev <- Cons(instFt, @ftysRev)
-                                });
-                                let armBody = MkTerm {
-                                    tspan: sp, tscm: scm,
-                                    tnode: TmMakeData(adtNm, vi.tag, listRev(@ftermsRev), listRev(@ftysRev), targs),
-                                };
-                                armsRev <- Cons(MkCoreArm {
-                                    caPat: PatCtor(vi.vname, listRev(@patsRev)),
-                                    caGuard: None,
-                                    caBody: armBody,
-                                }, @armsRev);
-                                cv <- rv
+                    let arms = listMap(ainfo.variants, (vi: VariantInfo) -> {
+                        let patsRev: Cell (List Pattern) = cell Nil;
+                        let ftermsRev: Cell (List TaggedTerm) = cell Nil;
+                        let ftysRev: Cell (List Type) = cell Nil;
+                        forEach(vi.fieldTypes, ft -> {
+                            let instFt = applyExplicitSubst(ft, sub);
+                            let pn = "__gs_old_fd_" + intToStr(kUnique(ctx));
+                            patsRev <- Cons(PatVar(pn, sp), @patsRev);
+                            let pv = MkTerm { tspan: sp, tscm: ScmMono(instFt), tnode: TmVar(pn) };
+                            ftermsRev <- Cons(mkDeepClonePreStateTerm(ctx, sp, ScmMono(instFt), pv, depth + 1), @ftermsRev);
+                            ftysRev <- Cons(instFt, @ftysRev)
+                        });
+                        MkCoreArm {
+                            caPat: PatCtor(vi.vname, listRev(@patsRev)),
+                            caGuard: None,
+                            caBody: MkTerm {
+                                tspan: sp, tscm: scm,
+                                tnode: TmMakeData(adtNm, vi.tag, listRev(@ftermsRev), listRev(@ftysRev), targs),
                             },
-                            Nil -> (),
                         }
-                    };
-                    MkTerm { tspan: sp, tscm: scm, tnode: TmMatch(srcTerm, listRev(@armsRev)) }
+                    });
+                    MkTerm { tspan: sp, tscm: scm, tnode: TmMatch(srcTerm, arms) }
                 },
                 None -> srcTerm,
             },
@@ -858,33 +619,24 @@ invChecksRev <- Cons(mkContractCheckTerm(isp, "invariant", transformForm(ctx, ie
                     ensList -> {
                         let resVd = MkVarDecl { vname: "__gs_res", vscm: tBody.tscm };
                         let resVar = MkTerm { tspan: innerBody.pos, tscm: tBody.tscm, tnode: TmVar("__gs_res") };
-                        let ensStmtsRev: Cell (List TaggedTerm) = cell Nil;
-                        let ce = cell ensList;
-                        while (match @ce { Nil -> false, _ -> true }) {
-                            match @ce {
-                                Cons(ec, r) -> {
-                                    let evd = MkVarDecl { vname: "__gs_ensures", vscm: ScmMono(TyArr(TyVoid, [TyCon("Bool")], TyVoid)) };
-                                    let savedEnv = @ctx.kLocalEnv;
-                                    let st = match ec.ecBind {
-                                        Some(bn) -> {
-                                            ctx.kLocalEnv <- Cons((bn, tBody.tscm), savedEnv);
-                                            let te = transformForm(ctx, ec.ecExpr);
-                                            ctx.kLocalEnv <- savedEnv;
-                                            let callE = MkTerm { tspan: ec.ecSpan, tscm: ScmMono(TyVoid), tnode: TmApplyDir(evd, [te]) };
-                                            let bvd = MkVarDecl { vname: bn, vscm: tBody.tscm };
-                                            MkTerm { tspan: ec.ecSpan, tscm: ScmMono(TyVoid), tnode: TmLet(bvd, resVar, callE) }
-                                        },
-                                        None -> MkTerm { tspan: ec.ecSpan, tscm: ScmMono(TyVoid), tnode: TmApplyDir(evd, [transformForm(ctx, ec.ecExpr)]) },
-                                    };
-                                    ensStmtsRev <- Cons(st, @ensStmtsRev);
-                                    ce <- r
+                        let ensStmts = listMap(ensList, (ec: EnsuresClause) -> {
+                            let evd = MkVarDecl { vname: "__gs_ensures", vscm: ScmMono(TyArr(TyVoid, [TyCon("Bool")], TyVoid)) };
+                            let savedEnv = @ctx.kLocalEnv;
+                            match ec.ecBind {
+                                Some(bn) -> {
+                                    ctx.kLocalEnv <- Cons((bn, tBody.tscm), savedEnv);
+                                    let te = transformForm(ctx, ec.ecExpr);
+                                    ctx.kLocalEnv <- savedEnv;
+                                    let callE = MkTerm { tspan: ec.ecSpan, tscm: ScmMono(TyVoid), tnode: TmApplyDir(evd, [te]) };
+                                    let bvd = MkVarDecl { vname: bn, vscm: tBody.tscm };
+                                    MkTerm { tspan: ec.ecSpan, tscm: ScmMono(TyVoid), tnode: TmLet(bvd, resVar, callE) }
                                 },
-                                Nil -> (),
+                                None -> MkTerm { tspan: ec.ecSpan, tscm: ScmMono(TyVoid), tnode: TmApplyDir(evd, [transformForm(ctx, ec.ecExpr)]) },
                             }
-                        };
+                        });
                         let after = MkTerm {
                             tspan: innerBody.pos, tscm: tBody.tscm,
-                            tnode: TmBlock(listAppend(listRev(@ensStmtsRev), [resVar])),
+                            tnode: TmBlock(listAppend(ensStmts, [resVar])),
                         };
                         MkTerm { tspan: innerBody.pos, tscm: tBody.tscm, tnode: TmLet(resVd, tBody, after) }
                     },
@@ -913,14 +665,11 @@ invChecksRev <- Cons(mkContractCheckTerm(isp, "invariant", transformForm(ctx, ie
                     let termsRev = cell Nil;
                     let ftysRev = cell Nil;
                     forEach(declNames, dn -> {
-                        match lookupNamedForm(namedFields, dn) {
-                            Some(ff) -> {
-                                let tt = transformForm(ctx, ff);
-                                ftysRev <- Cons(schemeBody(tt.tscm), @ftysRev);
-                                termsRev <- Cons(tt, @termsRev)
-                            },
-                            None -> (),
-                        }
+                        forEach(assocLookup(namedFields, dn), ff -> {
+                            let tt = transformForm(ctx, ff);
+                            ftysRev <- Cons(schemeBody(tt.tscm), @ftysRev);
+                            termsRev <- Cons(tt, @termsRev)
+                        })
                     });
                     MkTerm {
                         tspan: form.pos,
@@ -948,13 +697,10 @@ invChecksRev <- Cons(mkContractCheckTerm(isp, "invariant", transformForm(ctx, ie
                     let termsRev = cell Nil;
                     let ftysRev = cell Nil;
                     forEach(declNames, dn -> {
-                        match lookupNamedTerm(evaledFields, dn) {
-                            Some(ft) -> {
-                                ftysRev <- Cons(schemeBody(ft.tscm), @ftysRev);
-                                termsRev <- Cons(ft, @termsRev)
-                            },
-                            None -> (),
-                        }
+                        forEach(assocLookup(evaledFields, dn), (ft: TaggedTerm) -> {
+                            ftysRev <- Cons(schemeBody(ft.tscm), @ftysRev);
+                            termsRev <- Cons(ft, @termsRev)
+                        })
                     });
                     let acc = cell (MkTerm {
                         tspan: form.pos,
@@ -1003,26 +749,12 @@ acc <- MkTerm { tspan: form.pos, tscm: tform, tnode: TmLet(bvd, bval, @acc) }
         },
 
         ExField(base, fieldName) -> {
-            let baseTy = schemeBody(base.ty);
-            let curr = cell baseTy;
-            while (match @curr { TyComp(_, _) -> true, _ -> false }) {
-                match @curr {
-                    TyComp(b, _) -> curr <- b,
-                    _ -> (),
-                }
-            };
-            let adtName = match @curr {
-                TyCon(n) -> n,
-                _ -> "",
-            };
+            let adtName = unwrapOr(typeHeadName(schemeBody(base.ty)), "");
             match mapGet(ctx.kAdtReg, adtName) {
                 Some(ainfo) -> match ainfo.variants {
                     Cons(vinfo, _) -> {
-                        let declNames = match vinfo.fieldNames {
-                            Some(ns) -> ns,
-                            None -> Nil,
-                        };
-                        let idx = listIndexOfStr(declNames, fieldName, 0);
+                        let declNames = unwrapOr(vinfo.fieldNames, Nil);
+                        let idx = unwrapOr(findStrIndex(declNames, fieldName), 0);
                         let baseTerm = transformForm(ctx, base);
                         let resId = kFresh(ctx);
                         let pats = buildWildcardPatWithVar(listLen(declNames), idx, resId, 0);
@@ -1053,96 +785,47 @@ acc <- MkTerm { tspan: form.pos, tscm: tform, tnode: TmLet(bvd, bval, @acc) }
                         _ -> match schemeBody(tform) {
                             TyArr(_, paramTys, retTy) -> {
                                 let clsId = makeClsName(ctx, "ctor");
-                                let paramsRev = cell Nil;
-                                let fieldsRev = cell Nil;
-                                let idx = cell 0;
-                                forEach(paramTys, pt -> {
-                                    let i = @idx;
-                                    let pid = ".ctor_arg" + intToStr(i);
-                                    paramsRev <- Cons(MkVarDecl { vname: pid, vscm: ScmMono(pt) }, @paramsRev);
-                                    fieldsRev <- Cons(MkTerm { tspan: form.pos, tscm: ScmMono(pt), tnode: TmVar(pid) }, @fieldsRev);
-                                    idx <- i + 1
-                                });
+                                let (params, fields) = mkEtaParamsAndArgs(form.pos, ".ctor_arg", paramTys);
                                 let targs = extractTypeArgs(retTy);
                                 let body = MkTerm {
                                     tspan: form.pos,
                                     tscm: ScmMono(retTy),
-                                    tnode: TmMakeData(adtName, vinfo.tag, listRev(@fieldsRev), paramTys, targs),
+                                    tnode: TmMakeData(adtName, vinfo.tag, fields, paramTys, targs),
                                 };
-                                let _ = defineFn(ctx, clsId, form.pos, tform, listRev(@paramsRev), Nil, body);
-                                let tmp = kFresh(ctx);
-                                MkTerm {
-                                    tspan: form.pos,
-                                    tscm: tform,
-                                    tnode: TmMakeCls(
-                                        MkVarDecl { vname: tmp, vscm: tform },
-                                        MkClosureSpec { clsEntry: clsId, clsFvs: Nil },
-                                        MkTerm { tspan: form.pos, tscm: tform, tnode: TmVar(tmp) }
-                                    ),
-                                }
+                                let _ = defineFn(ctx, clsId, form.pos, tform, params, Nil, body);
+                                MkTerm { tspan: form.pos, tscm: tform, tnode: mkClosureRefNode(ctx, form.pos, tform, clsId, Nil) }
                             },
                             _ -> MkTerm { tspan: form.pos, tscm: tform, tnode: TmVar(varName) },
                         },
                     },
                 None -> {
                     // 2. Lambda-lifted polymorphic local `let` function referenced as first-class value?
-                    match assocLookupPoly(@ctx.kPolyLifted, varName) {
+                    match assocLookup(@ctx.kPolyLifted, varName) {
                         Some((liftedFnId, fvDecls, liftedScm)) -> match schemeBody(tform) {
                             TyArr(_, paramTys, retTy) -> {
                                 let etaId = makeClsName(ctx, "poly_eta");
-                                let paramsRev = cell Nil;
-                                let allArgsRev = cell Nil;
-                                let fvIdsRev = cell Nil;
-                                let cf = cell fvDecls;
-                                while (match @cf { Nil -> false, _ -> true }) {
-                                    match @cf {
-                                        Cons(fvd, r) -> {
-                                            allArgsRev <- Cons(MkTerm { tspan: form.pos, tscm: fvd.vscm, tnode: TmVar(fvd.vname) }, @allArgsRev);
-                                            fvIdsRev <- Cons(fvd.vname, @fvIdsRev);
-                                            cf <- r
-                                        },
-                                        Nil -> (),
-                                    }
-                                };
-                                let idx = cell 0;
-                                forEach(paramTys, pt -> {
-                                    let i = @idx;
-                                    let pid = ".poly_eta_arg" + intToStr(i);
-                                    paramsRev <- Cons(MkVarDecl { vname: pid, vscm: ScmMono(pt) }, @paramsRev);
-                                    allArgsRev <- Cons(MkTerm { tspan: form.pos, tscm: ScmMono(pt), tnode: TmVar(pid) }, @allArgsRev);
-                                    idx <- i + 1
-                                });
+                                let fvArgs = listMap(fvDecls, (fvd: VarDecl) -> MkTerm { tspan: form.pos, tscm: fvd.vscm, tnode: TmVar(fvd.vname) });
+                                let fvIds = listMap(fvDecls, (fvd: VarDecl) -> fvd.vname);
+                                let (params, pArgs) = mkEtaParamsAndArgs(form.pos, ".poly_eta_arg", paramTys);
                                 let callBody = MkTerm {
                                     tspan: form.pos,
                                     tscm: ScmMono(retTy),
-                                    tnode: TmApplyDir(MkVarDecl { vname: liftedFnId, vscm: liftedScm }, listRev(@allArgsRev)),
+                                    tnode: TmApplyDir(MkVarDecl { vname: liftedFnId, vscm: liftedScm }, listAppend(fvArgs, pArgs)),
                                 };
-                                let _ = defineFn(ctx, etaId, form.pos, tform, listRev(@paramsRev), fvDecls, callBody);
-                                let tmp = kFresh(ctx);
-                                MkTerm {
-                                    tspan: form.pos,
-                                    tscm: tform,
-                                    tnode: TmMakeCls(
-                                        MkVarDecl { vname: tmp, vscm: tform },
-                                        MkClosureSpec { clsEntry: etaId, clsFvs: listRev(@fvIdsRev) },
-                                        MkTerm { tspan: form.pos, tscm: tform, tnode: TmVar(tmp) }
-                                    ),
-                                }
+                                let _ = defineFn(ctx, etaId, form.pos, tform, params, fvDecls, callBody);
+                                MkTerm { tspan: form.pos, tscm: tform, tnode: mkClosureRefNode(ctx, form.pos, tform, etaId, fvIds) }
                             },
                             _ -> MkTerm { tspan: form.pos, tscm: tform, tnode: TmVar(varName) },
                         },
                         None -> {
                             // 3. Lexical local vs top-level global val vs first-class top-level function
-                            match assocLookupScheme(@ctx.kLocalEnv, varName) {
+                            match assocLookup(@ctx.kLocalEnv, varName) {
                                 Some(_) -> MkTerm { tspan: form.pos, tscm: tform, tnode: TmVar(varName) },
                                 None ->
                                     if (mapContains(ctx.kGlobalValSet, varName)) {
                                         MkTerm { tspan: form.pos, tscm: tform, tnode: TmGlobalVar(varName) }
                                     } else if (isFnScheme(tform)) {
-                                        let target = match lookupDirectTarget(ctx, varName) {
-                                            Some(t) -> t,
-                                            None -> varName,
-                                        };
+                                        let target = unwrapOr(lookupDirectTarget(ctx, varName), varName);
                                         MkTerm { tspan: form.pos, tscm: tform, tnode: etaWrapGlobalFn(ctx, form.pos, target, tform) }
                                     } else {
                                         MkTerm { tspan: form.pos, tscm: tform, tnode: TmVar(varName) }
@@ -1169,37 +852,25 @@ acc <- MkTerm { tspan: form.pos, tscm: tform, tnode: TmLet(bvd, bval, @acc) }
                         removeLiftedClosure(ctx, parentFn, clsFnId);
 
                         let outerEnv = @ctx.kLocalEnv;
-                        let initBound = cell ([vname]);
-                        let cp0 = cell ps;
-                        while (match @cp0 { Nil -> false, _ -> true }) {
-                            match @cp0 {
-                                Cons(pvd, r) -> {
-                                    initBound <- Cons(pvd.vname, @initBound);
-                                    cp0 <- r
-                                },
-                                Nil -> (),
-                            }
-                        };
+                        let initBound = foldl(ps, [vname], (acc, pvd: VarDecl) -> Cons(pvd.vname, acc));
                         let seenAstFv: Map String Bool = mapNew();
                         let rawAstFvs = cell Nil;
-                        collectAstFreeLocals(outerEnv, bd, @initBound, seenAstFv, rawAstFvs);
+                        collectAstFreeLocals(outerEnv, bd, initBound, seenAstFv, rawAstFvs);
                         let sortedFvNames = sortUniqueStrings(@rawAstFvs);
                         let fvDeclsRev = cell Nil;
                         forEach(sortedFvNames, fvn -> {
-                            match assocLookupScheme(outerEnv, fvn) {
-                                Some(fscm) -> fvDeclsRev <- Cons(MkVarDecl { vname: fvn, vscm: fscm }, @fvDeclsRev),
-                                None -> (),
-                            }
+                            forEach(assocLookup(outerEnv, fvn), fscm ->
+                                fvDeclsRev <- Cons(MkVarDecl { vname: fvn, vscm: fscm }, @fvDeclsRev)
+                            )
                         });
                         let fvDecls = listRev(@fvDeclsRev);
 
                         let liftedScm = match fvDecls {
                             Nil -> scm,
                             _ -> {
-                                let fvTysRev = cell Nil;
-                                forEach(fvDecls, (fvd: VarDecl) -> fvTysRev <- Cons(schemeBody(fvd.vscm), @fvTysRev));
+                                let fvTys = listMap(fvDecls, (fvd: VarDecl) -> schemeBody(fvd.vscm));
                                 let newBody = match schemeBody(scm) {
-                                    TyArr(m, ptys, rty) -> TyArr(m, listAppend(listRev(@fvTysRev), ptys), rty),
+                                    TyArr(m, ptys, rty) -> TyArr(m, listAppend(fvTys, ptys), rty),
                                     other -> other,
                                 };
                                 match scm {
@@ -1300,35 +971,24 @@ acc <- MkTerm { tspan: form.pos, tscm: tform, tnode: TmLet(bvd, bval, @acc) }
             match ctorOpt {
                 Some((adtName, vinfo)) -> {
                     let argTerms = transformFormList(ctx, args);
-                    let ftysRev = cell Nil;
-                    forEach(argTerms, (at: TaggedTerm) -> ftysRev <- Cons(schemeBody(at.tscm), @ftysRev));
+                    let ftys = listMap(argTerms, (at: TaggedTerm) -> schemeBody(at.tscm));
                     let targs = extractTypeArgs(schemeBody(tform));
                     MkTerm {
                         tspan: form.pos,
                         tscm: tform,
-                        tnode: TmMakeData(adtName, vinfo.tag, argTerms, listRev(@ftysRev), targs),
+                        tnode: TmMakeData(adtName, vinfo.tag, argTerms, ftys, targs),
                     }
                 },
                 None -> {
                     // 2. Lambda-lifted polymorphic local `let` call?
                     let polyOpt = match callee.node {
-                        ExVar(cn) -> assocLookupPoly(@ctx.kPolyLifted, cn),
+                        ExVar(cn) -> assocLookup(@ctx.kPolyLifted, cn),
                         _ -> None,
                     };
                     match polyOpt {
                         Some((liftedFnId, fvDecls, liftedScm)) -> {
-                            let fvArgsRev = cell Nil;
-                            let cf = cell fvDecls;
-                            while (match @cf { Nil -> false, _ -> true }) {
-                                match @cf {
-                                    Cons(fvd, r) -> {
-                                        fvArgsRev <- Cons(MkTerm { tspan: form.pos, tscm: fvd.vscm, tnode: TmVar(fvd.vname) }, @fvArgsRev);
-                                        cf <- r
-                                    },
-                                    Nil -> (),
-                                }
-                            };
-                            let allArgs = listAppend(listRev(@fvArgsRev), transformFormList(ctx, args));
+                            let fvArgs = listMap(fvDecls, (fvd: VarDecl) -> MkTerm { tspan: form.pos, tscm: fvd.vscm, tnode: TmVar(fvd.vname) });
+                            let allArgs = listAppend(fvArgs, transformFormList(ctx, args));
                             MkTerm {
                                 tspan: form.pos,
                                 tscm: tform,
@@ -1403,7 +1063,7 @@ acc <- MkTerm { tspan: form.pos, tscm: tform, tnode: TmLet(bvd, bval, @acc) }
                                         match args {
                                             Cons(argF, Nil) -> match argF.node {
                                                 ExVar(fnNm) -> {
-                                                    let isLocal = match assocLookupScheme(@ctx.kLocalEnv, fnNm) {
+                                                    let isLocal = match assocLookup(@ctx.kLocalEnv, fnNm) {
                                                         Some(_) -> true,
                                                         None -> false,
                                                     };
@@ -1479,20 +1139,16 @@ acc <- MkTerm { tspan: form.pos, tscm: tform, tnode: TmLet(bvd, bval, @acc) }
         ExMatch(scrut, arms) -> {
             let scrutTy = schemeBody(scrut.ty);
             let scrutTerm = transformForm(ctx, scrut);
-            let armsRev = cell Nil;
-            forEach(arms, (a: MatchArm) -> {
+            let cArms = listMap(arms, (a: MatchArm) -> {
                 let (normPat, binds) = normalizeAndCollectPattern(ctx, a.pat, scrutTy);
                 let savedEnv = @ctx.kLocalEnv;
                 ctx.kLocalEnv <- listAppend(binds, savedEnv);
-                let gTerm = match a.guard {
-                    Some(g) -> Some(transformForm(ctx, g)),
-                    None -> None,
-                };
+                let gTerm = mapOption(a.guard, g -> transformForm(ctx, g));
                 let bTerm = transformForm(ctx, a.body);
                 ctx.kLocalEnv <- savedEnv;
-                armsRev <- Cons(MkCoreArm { caPat: normPat, caGuard: gTerm, caBody: bTerm }, @armsRev)
+                MkCoreArm { caPat: normPat, caGuard: gTerm, caBody: bTerm }
             });
-            MkTerm { tspan: form.pos, tscm: tform, tnode: TmMatch(scrutTerm, listRev(@armsRev)) }
+            MkTerm { tspan: form.pos, tscm: tform, tnode: TmMatch(scrutTerm, cArms) }
         },
 
         ExAbs(ps, _, bd) -> {
@@ -1500,16 +1156,7 @@ acc <- MkTerm { tspan: form.pos, tscm: tform, tnode: TmLet(bvd, bval, @acc) }
             let tmpFnId = makeClsName(ctx, frName);
             let (lps, fvs, lbd) = transLambda(ctx, ps, bd, true);
             let (clsName, clsFvs) = defineFn(ctx, tmpFnId, form.pos, tform, lps, fvs, lbd);
-            let clsVar = kFresh(ctx);
-            MkTerm {
-                tspan: form.pos,
-                tscm: tform,
-                tnode: TmMakeCls(
-                    MkVarDecl { vname: clsVar, vscm: tform },
-                    MkClosureSpec { clsEntry: clsName, clsFvs: clsFvs },
-                    MkTerm { tspan: form.pos, tscm: tform, tnode: TmVar(clsVar) }
-                ),
-            }
+            MkTerm { tspan: form.pos, tscm: tform, tnode: mkClosureRefNode(ctx, form.pos, tform, clsName, clsFvs) }
         },
     }
 }

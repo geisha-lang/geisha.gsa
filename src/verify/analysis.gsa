@@ -5,10 +5,9 @@
 
 use std.control.{Foldable, Lookup, lookup, forEach, foldl, any, all}
 use std.option.{Option, Some, None}
-use std.result.{Ok, Err}
-use std.list.{listRev, listAppend, listLen, listMap, listFilter}
+use std.list.{listRev, listLen, listMap, listFilter}
 use std.buf.{bufNew, bufPushStr, bufPushByte, bufToString}
-use std.str.{intToStr, strStartsWith, strIndexOfByte}
+use std.str.{intToStr, strStartsWith, strIndexOfByte, strJoin}
 use std.map.{Map, mapNew, mapGet, mapInsert, mapContains}
 use builtins.{isSideEffectFreeBuiltinIntrinsic, isLocalOnlyIntrinsic}
 use ast.{
@@ -33,6 +32,8 @@ use ast.{
     PatCtor,
     PatStruct,
     patBoundNames,
+    assocLookup,
+    listContainsStr,
     Plate, eachChild, anyChild
 }
 use infer.{AdtInfo, VariantInfo, applyExplicitSubst, buildPairMap}
@@ -40,25 +41,19 @@ use core.{
     TaggedTerm,
     MkTerm,
     CoreArm,
-    TmLit,
     TmVar,
     TmGlobalVar,
-    TmTuple,
     TmBlock,
     TmMakeCls,
     TmApplyCls,
     TmApplyDir,
-    TmBin,
-    TmUn,
     TmLet,
-    TmIf,
     TmWhile,
     TmMatch,
-    TmMakeData,
-    TmGetTag,
     FunDef,
     ExternDef,
-    CoreProgram
+    CoreProgram,
+    adtHeadAndArgs
 }
 use diag.{diagGetFile}
 use smt.{
@@ -83,18 +78,12 @@ use verify.solver.{
     FnSpec,
     MkFnSpec,
     SymState,
-    MkSymState,
     VerifyCtx,
-    assocGet,
-    assocGetFields,
-    assocGetInt,
     assocSet,
-    listHasStr,
     addUnique,
     sanitizeSmtIdent,
     bvLitForBits,
     bvLit64,
-    typeBitWidth,
     typeToSmtSort,
     isArrayType,
     isMutArrayType,
@@ -102,8 +91,9 @@ use verify.solver.{
     elemTypeOf,
     isStringType,
     isTupleType,
+    stWithVar,
+    stWithDeclsAndPath,
     stWithPath,
-    adtHeadNameAndArgs,
     isPureSmtIteType
 }
 
@@ -291,18 +281,7 @@ pub def computeAmbientHeapEffectFns(
         forEach(prog.coreFnNames, nm -> {
             if (!mapContains(ambient, nm)) {
                 let callees = match mapGet(callGraph, nm) { Some(xs) -> xs, None -> Nil };
-                let cc = cell callees;
-                let hit = cell false;
-                while (!@hit && match @cc { Nil -> false, _ -> true }) {
-                    match @cc {
-                        Cons(calleeNm, rc) -> {
-                            if (mapContains(ambient, calleeNm)) hit <- true;
-                            cc <- rc
-                        },
-                        Nil -> (),
-                    }
-                };
-                if (@hit) {
+                if (any(callees, calleeNm -> mapContains(ambient, calleeNm))) {
                     mapInsert(ambient, nm, true);
                     changed <- true
                 }
@@ -310,6 +289,21 @@ pub def computeAmbientHeapEffectFns(
         })
     };
     ambient
+}
+def recordMutArgLoc(
+    args: List TaggedTerm,
+    stVars: List (String, SmtSymKind),
+    modOut: Cell (List String),
+    hasOpaqueCall: Cell Bool
+): Void = match args {
+    Cons(arg0, _) -> match arg0.tnode {
+        TmVar(vn) -> match assocLookup(stVars, vn) {
+            Some(SymModeled(loc)) -> modOut <- addUnique(@modOut, loc),
+            _ -> hasOpaqueCall <- true,
+        },
+        _ -> hasOpaqueCall <- true,
+    },
+    Nil -> (),
 }
 pub def scanEffectsInTerm(
     ctx: VerifyCtx,
@@ -326,27 +320,9 @@ pub def scanEffectsInTerm(
         if (mapContains(ctx.vcExterns, nm)) {
             hasOpaqueCall <- true
         } else if (!shadowed && (nm == "cellSet" || nm == "$gs$cellSet")) {
-            match args {
-                Cons(cArg, _) -> match cArg.tnode {
-                    TmVar(cn) -> match assocGet(stVars, cn) {
-                        Some(SymModeled(loc)) -> modCells <- addUnique(@modCells, loc),
-                        _ -> hasOpaqueCall <- true,
-                    },
-                    _ -> hasOpaqueCall <- true,
-                },
-                Nil -> (),
-            }
+            recordMutArgLoc(args, stVars, modCells, hasOpaqueCall)
         } else if (!shadowed && nm == "arraySet") {
-            match args {
-                Cons(aArg, _) -> match aArg.tnode {
-                    TmVar(an) -> match assocGet(stVars, an) {
-                        Some(SymModeled(loc)) -> modArrs <- addUnique(@modArrs, loc),
-                        _ -> hasOpaqueCall <- true,
-                    },
-                    _ -> hasOpaqueCall <- true,
-                },
-                Nil -> (),
-            }
+            recordMutArgLoc(args, stVars, modArrs, hasOpaqueCall)
         } else if (mapContains(ctx.vcAmbientMutFns, nm) || (!mapContains(ctx.vcSpecs, nm) && !isKnownLocalOnlyIntrinsic(ctx.vcSpecs, ctx.vcExterns, nm))) {
             hasOpaqueCall <- true
         } else if (shadowed || (nm != "cellGet" && nm != "cellNew" && nm != "$gs$cellGet" && nm != "$gs$cellNew" && nm != "arrayLen" && nm != "immArrayLen"
@@ -384,7 +360,7 @@ pub def scanEffectsInTerm(
         // allocations are disjoint (`__fresh_`); any other expression (e.g. `if (b) c1 else c2`)
         // may alias an outer mutable location and is bound to `SymUnmodeled`.
         let innerVars = match v.tnode {
-            TmVar(srcName) -> match assocGet(stVars, srcName) {
+            TmVar(srcName) -> match assocLookup(stVars, srcName) {
                 Some(loc) -> assocSet(stVars, vd.vname, loc),
                 None -> assocSet(stVars, vd.vname, SymUnmodeled),
             },
@@ -409,14 +385,14 @@ pub def scanEffectsInTerm(
 // SMT-LIB2 Generation, Portable Solver Invocation & BitVec Model Decoding
 // ============================================================================
 def adtVariantCountForType(ctx: VerifyCtx, ty: Type): Option Int =
-    match adtHeadNameAndArgs(ty) {
+    match adtHeadAndArgs(ty) {
         (Some(nm), _) -> mapGet(ctx.vcAdtVariantCount, nm),
         _ -> None,
     }
 def instantiateCtorFieldTypes(ctx: VerifyCtx, cname: String, scrutTy: Type): List Type =
     match mapGet(ctx.vcCtorFieldTypes, cname) {
         None -> Nil,
-        Some(rawFtys) -> match (mapGet(ctx.vcCtorAdt, cname), adtHeadNameAndArgs(scrutTy)) {
+        Some(rawFtys) -> match (mapGet(ctx.vcCtorAdt, cname), adtHeadAndArgs(scrutTy)) {
             (Some(adtNm), (_, targs)) -> match mapGet(ctx.vcAdtTypeParams, adtNm) {
                 Some(tparams) -> {
                     let sub = buildPairMap(tparams, targs);
@@ -427,11 +403,8 @@ def instantiateCtorFieldTypes(ctx: VerifyCtx, cname: String, scrutTy: Type): Lis
             _ -> rawFtys,
         },
     }
-def typeKeyForModeledList(tys: List Type): String = match tys {
-    Nil -> "",
-    Cons(t, Nil) -> typeKeyForModeled(t),
-    Cons(t, r) -> typeKeyForModeled(t) + "," + typeKeyForModeledList(r),
-}
+def typeKeyForModeledList(tys: List Type): String =
+    strJoin(listMap(tys, typeKeyForModeled), ",")
 def typeKeyForModeled(ty: Type): String = match ty {
     TyVoid -> "Void",
     TyCon(n) -> n,
@@ -451,10 +424,10 @@ pub def isModeledValueType(ctx: VerifyCtx, ty: Type, visited: List String): Bool
             Nil -> false,
             _ -> isModeledValueTypeList(ctx, ts, visited),
         },
-        _ -> match adtHeadNameAndArgs(ty) {
+        _ -> match adtHeadAndArgs(ty) {
             (Some(adtNm), _) -> {
                 let tkey = typeKeyForModeled(ty);
-                if (listHasStr(visited, tkey)) false
+                if (listContainsStr(visited, tkey)) false
                 else match mapGet(ctx.vcAdtReg, adtNm) {
                     Some(info) -> match info.variants {
                         Nil -> false,
@@ -504,14 +477,14 @@ pub def addTypeRangeInvariants(
     (decls1, path1)
 }
 def getSymTagExpr(st: SymState, sym: String): String =
-    match assocGet(st.stDataTags, sym) {
+    match assocLookup(st.stDataTags, sym) {
         Some(te) -> te,
         None -> sym,
     }
 def compositeVariantsOfType(ctx: VerifyCtx, ty: Type): List (Int, List Type) =
     match ty {
         TyTuple(ts) -> [(0, ts)],
-        _ -> match adtHeadNameAndArgs(ty) {
+        _ -> match adtHeadAndArgs(ty) {
             (Some(adtNm), _) -> match mapGet(ctx.vcAdtReg, adtNm) {
                 Some(info) -> listMap(info.variants, (vi: VariantInfo) ->
                     (vi.tag, instantiateCtorFieldTypes(ctx, vi.vname, ty))
@@ -529,8 +502,8 @@ def projectCompositeField(
     fIdx: Int,
     fTy: Type
 ): (SymState, Option String) = {
-    let directHit: Option (Option String) = match assocGetInt(st.stDataCtorTags, sym) {
-        Some(actualTag) if (actualTag == ctorTag) -> match assocGetFields(st.stDataFields, sym) {
+    let directHit: Option (Option String) = match assocLookup(st.stDataCtorTags, sym) {
+        Some(actualTag) if (actualTag == ctorTag) -> match assocLookup(st.stDataFields, sym) {
             Some(fs) -> lookup(fs, fIdx),
             None -> None,
         },
@@ -547,15 +520,7 @@ def projectCompositeField(
                 let (decls1, path1) =
                     if (alreadyDecl) (decls0, st.stPath)
                     else addTypeRangeInvariants(ctx, projSym, fTy, decls0, st.stPath);
-                let stOut = MkSymState {
-                    stDecls: decls1, stVars: st.stVars,
-                    stCells: st.stCells, stLocSorts: st.stLocSorts,
-                    stArrLens: st.stArrLens, stArrMems: st.stArrMems,
-                    stDataTags: st.stDataTags, stDataCtorTags: st.stDataCtorTags,
-                    stDataFields: st.stDataFields,
-                    stPath: path1, stUserVars: st.stUserVars,
-                };
-                (stOut, Some(projSym))
+                (stWithDeclsAndPath(st, decls1, path1), Some(projSym))
             },
             None -> (st, None),
         },
@@ -609,45 +574,42 @@ def bindUnknownPatternVarsList(ctx: VerifyCtx, st: SymState, pats: List Pattern,
         Nil -> bindUnknownPatternVarsList(ctx, bindUnknownPatternVars(ctx, st, p, None), r, Nil),
     },
 }
-def bindUnknownPatternVarsNamed(ctx: VerifyCtx, st: SymState, namedPats: List (String, Pattern, Span, Bool), tys: List Type): SymState = match namedPats {
-    Nil -> st,
-    Cons((_, p, _, _), r) -> match tys {
-        Cons(t0, rt) -> bindUnknownPatternVarsNamed(ctx, bindUnknownPatternVars(ctx, st, p, Some(t0)), r, rt),
-        Nil -> bindUnknownPatternVarsNamed(ctx, bindUnknownPatternVars(ctx, st, p, None), r, Nil),
-    },
-}
 def bindUnknownPatternVars(ctx: VerifyCtx, st: SymState, pat: Pattern, tyOpt: Option Type): SymState = match pat {
-    PatVar(vn, _) -> MkSymState {
-        stDecls: st.stDecls,
-        stVars: assocSet(st.stVars, vn, SymUnmodeled),
-        stCells: st.stCells, stLocSorts: st.stLocSorts,
-        stArrLens: st.stArrLens, stArrMems: st.stArrMems,
-        stDataTags: st.stDataTags, stDataCtorTags: st.stDataCtorTags,
-        stDataFields: st.stDataFields,
-        stPath: st.stPath, stUserVars: st.stUserVars,
-    },
+    PatVar(vn, _) -> stWithVar(st, vn, SymUnmodeled),
     PatCtor(cname, subPats) -> {
-        let ftys = match tyOpt {
-            Some(sty) -> instantiateCtorFieldTypes(ctx, cname, sty),
-            None -> Nil,
-        };
-        bindUnknownPatternVarsList(ctx, st, subPats, ftys)
-    },
-    PatTuple(subPats) -> {
-        let ftys = match tyOpt {
-            Some(TyTuple(ts)) -> ts,
-            _ -> Nil,
-        };
+        let ftys = match tyOpt { Some(sty) -> instantiateCtorFieldTypes(ctx, cname, sty), None -> Nil };
         bindUnknownPatternVarsList(ctx, st, subPats, ftys)
     },
     PatStruct(cname, namedPats) -> {
-        let ftys = match tyOpt {
-            Some(sty) -> instantiateCtorFieldTypes(ctx, cname, sty),
-            None -> Nil,
-        };
-        bindUnknownPatternVarsNamed(ctx, st, namedPats, ftys)
+        let ftys = match tyOpt { Some(sty) -> instantiateCtorFieldTypes(ctx, cname, sty), None -> Nil };
+        bindUnknownPatternVarsList(ctx, st, listMap(namedPats, ((_, p, _, _)) -> p), ftys)
+    },
+    PatTuple(subPats) -> {
+        let ftys = match tyOpt { Some(TyTuple(ts)) -> ts, _ -> Nil };
+        bindUnknownPatternVarsList(ctx, st, subPats, ftys)
     },
     _ -> st,
+}
+def bindCtorPattern(
+    ctx: VerifyCtx,
+    st: SymState,
+    pat: Pattern,
+    cname: String,
+    subPats: List Pattern,
+    scrutOpt: Option String,
+    scrutTy: Type
+): (SymState, Option String) = match (mapGet(ctx.vcCtorTags, cname), scrutOpt) {
+    (Some(tag), Some(sv)) -> {
+        let tagExpr = getSymTagExpr(st, sv);
+        let tagCond = "(= " + tagExpr + " " + bvLitForBits(tag, 32) + ")";
+        let fieldsOpt = match assocLookup(st.stDataCtorTags, sv) {
+            Some(actualTag) if (actualTag == tag) -> assocLookup(st.stDataFields, sv),
+            _ -> None,
+        };
+        let ftys = instantiateCtorFieldTypes(ctx, cname, scrutTy);
+        bindSubPatterns(ctx, st, subPats, fieldsOpt, ftys, sv, tag, tagCond)
+    },
+    _ -> (bindUnknownPatternVars(ctx, st, pat, Some(scrutTy)), None),
 }
 pub def bindPatternInSym(
     ctx: VerifyCtx,
@@ -658,18 +620,7 @@ pub def bindPatternInSym(
 ): (SymState, Option String) = match pat {
     PatWild -> (st, Some("true")),
     PatVar(vn, _) -> match scrutOpt {
-        Some(sv) -> {
-            let st2 = MkSymState {
-                stDecls: st.stDecls,
-                stVars: assocSet(st.stVars, vn, SymModeled(sv)),
-                stCells: st.stCells, stLocSorts: st.stLocSorts,
-                stArrLens: st.stArrLens, stArrMems: st.stArrMems,
-                stDataTags: st.stDataTags, stDataCtorTags: st.stDataCtorTags,
-                stDataFields: st.stDataFields,
-                stPath: st.stPath, stUserVars: st.stUserVars,
-            };
-            (st2, Some("true"))
-        },
+        Some(sv) -> (stWithVar(st, vn, SymModeled(sv)), Some("true")),
         None -> (bindUnknownPatternVars(ctx, st, pat, Some(scrutTy)), Some("true")),
     },
     PatLit(LitInt(n)) -> match scrutOpt {
@@ -690,44 +641,13 @@ pub def bindPatternInSym(
     },
     PatLit(LitUnit) -> (st, Some("true")),
     PatLit(_) -> (st, None),
-    PatCtor(cname, subPats) -> match mapGet(ctx.vcCtorTags, cname) {
-        Some(tag) -> match scrutOpt {
-            Some(sv) -> {
-                let tagExpr = getSymTagExpr(st, sv);
-                let tagCond = "(= " + tagExpr + " " + bvLitForBits(tag, 32) + ")";
-                let fieldsOpt = match assocGetInt(st.stDataCtorTags, sv) {
-                    Some(actualTag) if (actualTag == tag) -> assocGetFields(st.stDataFields, sv),
-                    _ -> None,
-                };
-                let ftys = instantiateCtorFieldTypes(ctx, cname, scrutTy);
-                bindSubPatterns(ctx, st, subPats, fieldsOpt, ftys, sv, tag, tagCond)
-            },
-            None -> (bindUnknownPatternVars(ctx, st, pat, Some(scrutTy)), None),
-        },
-        None -> (bindUnknownPatternVars(ctx, st, pat, Some(scrutTy)), None),
-    },
-    PatStruct(cname, namedPats) -> match mapGet(ctx.vcCtorTags, cname) {
-        Some(tag) -> match scrutOpt {
-            Some(sv) -> {
-                let tagExpr = getSymTagExpr(st, sv);
-                let tagCond = "(= " + tagExpr + " " + bvLitForBits(tag, 32) + ")";
-                let subPats = cell Nil;
-                forEach(namedPats, ((_, p, _, _)) -> subPats <- listAppend(@subPats, [p]));
-                let fieldsOpt = match assocGetInt(st.stDataCtorTags, sv) {
-                    Some(actualTag) if (actualTag == tag) -> assocGetFields(st.stDataFields, sv),
-                    _ -> None,
-                };
-                let ftys = instantiateCtorFieldTypes(ctx, cname, scrutTy);
-                bindSubPatterns(ctx, st, @subPats, fieldsOpt, ftys, sv, tag, tagCond)
-            },
-            None -> (bindUnknownPatternVars(ctx, st, pat, Some(scrutTy)), None),
-        },
-        None -> (bindUnknownPatternVars(ctx, st, pat, Some(scrutTy)), None),
-    },
+    PatCtor(cname, subPats) -> bindCtorPattern(ctx, st, pat, cname, subPats, scrutOpt, scrutTy),
+    PatStruct(cname, namedPats) ->
+        bindCtorPattern(ctx, st, pat, cname, listMap(namedPats, ((_, p, _, _)) -> p), scrutOpt, scrutTy),
     PatTuple(subPats) -> match scrutOpt {
         Some(sv) -> {
-            let fieldsOpt = match assocGetInt(st.stDataCtorTags, sv) {
-                Some(0) -> assocGetFields(st.stDataFields, sv),
+            let fieldsOpt = match assocLookup(st.stDataCtorTags, sv) {
+                Some(0) -> assocLookup(st.stDataFields, sv),
                 _ -> None,
             };
             let ftys = match scrutTy {
@@ -791,12 +711,12 @@ def typeContainsMutableFlagRec(ctx: VerifyCtx, ty: Type, includeImmArr: Bool, vi
         TyArr(_, _, _) -> false,
         TyTuple(ts) -> any(ts, (t: Type) -> typeContainsMutableFlagRec(ctx, t, includeImmArr, visited)),
         _ -> {
-            let (headOpt, targs) = adtHeadNameAndArgs(ty);
+            let (headOpt, targs) = adtHeadAndArgs(ty);
             if (any(targs, (ta: Type) -> typeContainsMutableFlagRec(ctx, ta, includeImmArr, visited))) {
                 true
             } else match headOpt {
                 Some(adtName) ->
-                    if (listHasStr(visited, adtName)) false
+                    if (listContainsStr(visited, adtName)) false
                     else match mapGet(ctx.vcAdtReg, adtName) {
                         Some(info) -> {
                             let nextVis = Cons(adtName, visited);
@@ -822,10 +742,10 @@ def findVariantNameForTag(variants: List VariantInfo, tag: Int): Option String =
 }
 def resolveKnownSymFieldTypes(ctx: VerifyCtx, st: SymState, sym: String, ty: Type): Option (List Type) = match ty {
     TyTuple(ts) -> Some(ts),
-    _ -> match adtHeadNameAndArgs(ty) {
+    _ -> match adtHeadAndArgs(ty) {
         (Some(adtName), _) -> match mapGet(ctx.vcAdtReg, adtName) {
             Some(info) -> {
-                let ctorOpt = match assocGetInt(st.stDataCtorTags, sym) {
+                let ctorOpt = match assocLookup(st.stDataCtorTags, sym) {
                     Some(tag) -> findVariantNameForTag(info.variants, tag),
                     None -> match info.variants {
                         Cons(singleV, Nil) -> Some(singleV.vname),
@@ -853,13 +773,13 @@ pub def collectMutAndImmLocsFromSym(
     unknownOut: Cell Bool,
     visited: List String
 ): Void =
-    if (listHasStr(visited, sym)) {
+    if (listContainsStr(visited, sym)) {
         ()
     } else if (isCellType(ty)) {
-        match assocGet(st.stCells, sym) {
+        match assocLookup(st.stCells, sym) {
             Some(innerVal) -> {
                 cellsOut <- Cons(sym, @cellsOut);
-                match assocGet(st.stLocSorts, sym) {
+                match assocLookup(st.stLocSorts, sym) {
                     Some(LocNonScalar) -> match innerVal {
                         CellUnknownNonScalar -> unknownOut <- true,
                         CellKnown(iv) -> collectMutAndImmLocsFromSym(
@@ -873,7 +793,7 @@ pub def collectMutAndImmLocsFromSym(
             None -> unknownOut <- true,
         }
     } else if (isMutArrayType(ty)) {
-        match assocGet(st.stArrMems, sym) {
+        match assocLookup(st.stArrMems, sym) {
             Some(memVal) -> {
                 arrsOut <- Cons(sym, @arrsOut);
                 let isNonScalarMem = match memVal { ArrMemNonScalar -> true, ArrMemKnown(_) -> false };
@@ -882,14 +802,14 @@ pub def collectMutAndImmLocsFromSym(
             None -> unknownOut <- true,
         }
     } else if (isArrayType(ty)) {
-        match assocGet(st.stArrLens, sym) {
+        match assocLookup(st.stArrLens, sym) {
             Some(_) -> {
                 immArrsOut <- addUnique(@immArrsOut, sym);
                 if (typeContainsMutOrImmRec(ctx, elemTypeOf(ty), Nil)) unknownOut <- true
             },
             None -> unknownOut <- true,
         }
-    } else match assocGetFields(st.stDataFields, sym) {
+    } else match assocLookup(st.stDataFields, sym) {
         Some(fields) -> match resolveKnownSymFieldTypes(ctx, st, sym, ty) {
             Some(ftys) -> {
                 let nextVis = Cons(sym, visited);
@@ -921,47 +841,29 @@ pub def recordVisitedMutAndImmLocs(
     passedMutArrLocs: Cell (List String),
     knownMutAlias: Cell Bool
 ): Void = {
-    forEach(embCells, cloc -> {
-        if (listHasStr(@seenMutLocs, cloc) || listHasStr(@seenImmLocs, cloc)) {
-            knownMutAlias <- true
-        } else {
-            seenMutLocs <- Cons(cloc, @seenMutLocs)
-        };
-        passedCellLocs <- addUnique(@passedCellLocs, cloc)
-    });
-    forEach(embArrs, aloc -> {
-        if (listHasStr(@seenMutLocs, aloc) || listHasStr(@seenImmLocs, aloc)) {
-            knownMutAlias <- true
-        } else {
-            seenMutLocs <- Cons(aloc, @seenMutLocs)
-        };
-        passedMutArrLocs <- addUnique(@passedMutArrLocs, aloc)
-    });
+    let recordMutLoc = (loc: String, passedOut: Cell (List String)) -> {
+        if (listContainsStr(@seenMutLocs, loc) || listContainsStr(@seenImmLocs, loc)) knownMutAlias <- true
+        else seenMutLocs <- Cons(loc, @seenMutLocs);
+        passedOut <- addUnique(@passedOut, loc)
+    };
+    forEach(embCells, cloc -> recordMutLoc(cloc, passedCellLocs));
+    forEach(embArrs, aloc -> recordMutLoc(aloc, passedMutArrLocs));
     forEach(embImmArrs, iloc -> {
-        if (listHasStr(@seenMutLocs, iloc)) {
-            knownMutAlias <- true
-        } else {
-            seenImmLocs <- addUnique(@seenImmLocs, iloc)
-        }
+        if (listContainsStr(@seenMutLocs, iloc)) knownMutAlias <- true
+        else seenImmLocs <- addUnique(@seenImmLocs, iloc)
     })
 }
 def capSlotCount(n: Int): Int = if (n > 2) 2 else n
-def addSlotCount(xs: List (String, Int), key: String, addCnt: Int): List (String, Int) = match xs {
-    Nil -> [(key, capSlotCount(addCnt))],
-    Cons((k, v), r) ->
-        if (k == key) Cons((k, capSlotCount(v + addCnt)), r)
-        else Cons((k, v), addSlotCount(r, key, addCnt)),
-}
-def maxSlotCount(xs: List (String, Int), key: String, cnt: Int): List (String, Int) = match xs {
+def updateSlotCount(xs: List (String, Int), key: String, cnt: Int, isSum: Bool): List (String, Int) = match xs {
     Nil -> [(key, capSlotCount(cnt))],
     Cons((k, v), r) ->
-        if (k == key) Cons((k, if (v > cnt) v else capSlotCount(cnt)), r)
-        else Cons((k, v), maxSlotCount(r, key, cnt)),
+        if (k == key) {
+            let next = if (isSum) capSlotCount(v + cnt) else if (v > cnt) v else capSlotCount(cnt);
+            Cons((k, next), r)
+        } else Cons((k, v), updateSlotCount(r, key, cnt, isSum)),
 }
-def mergeSlotCountsSum(acc: List (String, Int), more: List (String, Int)): List (String, Int) =
-    foldl(more, acc, (a: List (String, Int), (k, c)) -> addSlotCount(a, k, c))
-def mergeSlotCountsMax(acc: List (String, Int), more: List (String, Int)): List (String, Int) =
-    foldl(more, acc, (a: List (String, Int), (k, c)) -> maxSlotCount(a, k, c))
+def mergeSlotCounts(acc: List (String, Int), more: List (String, Int), isSum: Bool): List (String, Int) =
+    foldl(more, acc, (a: List (String, Int), (k, c)) -> updateSlotCount(a, k, c, isSum))
 def upgradeSlotCountsToMulti(xs: List (String, Int)): List (String, Int) =
     listMap(xs, ((k, _)) -> (k, 2))
 def stripSlotKey(xs: List (String, Int), dropKey: String): List (String, Int) =
@@ -969,36 +871,36 @@ def stripSlotKey(xs: List (String, Int), dropKey: String): List (String, Int) =
 def hasSlotKey(xs: List (String, Int), key: String): Bool =
     any(xs, ((k, _)) -> k == key)
 def collectMutSlotCountsList(ctx: VerifyCtx, tys: List Type, visited: List String): List (String, Int) =
-    foldl(tys, Nil, (acc: List (String, Int), t: Type) -> mergeSlotCountsSum(acc, collectMutSlotCounts(ctx, t, visited)))
+    foldl(tys, Nil, (acc: List (String, Int), t: Type) -> mergeSlotCounts(acc, collectMutSlotCounts(ctx, t, visited), true))
 pub def collectMutSlotCounts(ctx: VerifyCtx, ty: Type, visited: List String): List (String, Int) =
     if (isCellType(ty)) {
         let eTy = elemTypeOf(ty);
         let key = "Cell:" + typeKeyForModeled(eTy);
         let sub = if (typeContainsMutOrImmRec(ctx, eTy, Nil)) collectMutSlotCounts(ctx, eTy, visited) else Nil;
-        addSlotCount(sub, key, 1)
+        updateSlotCount(sub, key, 1, true)
     } else if (isMutArrayType(ty) || isArrayType(ty)) {
         let eTy = elemTypeOf(ty);
         let pfx = if (isMutArrayType(ty)) "MutArr:" else "ImmArr:";
         let key = pfx + typeKeyForModeled(eTy);
         let sub = if (typeContainsMutOrImmRec(ctx, eTy, Nil)) upgradeSlotCountsToMulti(collectMutSlotCounts(ctx, eTy, visited)) else Nil;
-        addSlotCount(sub, key, 1)
+        updateSlotCount(sub, key, 1, true)
     } else match ty {
         TyArr(_, _, _) -> Nil,
         TyTuple(ts) -> collectMutSlotCountsList(ctx, ts, visited),
         _ -> {
-            let (headOpt, targs) = adtHeadNameAndArgs(ty);
+            let (headOpt, targs) = adtHeadAndArgs(ty);
             let targsSlots = collectMutSlotCountsList(ctx, targs, visited);
             match headOpt {
                 Some(adtName) ->
-                    if (listHasStr(visited, adtName)) {
-                        if (typeContainsMutOrImmRec(ctx, ty, Nil)) addSlotCount(targsSlots, "__rec:" + adtName, 2)
+                    if (listContainsStr(visited, adtName)) {
+                        if (typeContainsMutOrImmRec(ctx, ty, Nil)) updateSlotCount(targsSlots, "__rec:" + adtName, 2, true)
                         else targsSlots
                     } else match mapGet(ctx.vcAdtReg, adtName) {
                         Some(info) -> {
                             let nextVis = Cons(adtName, visited);
                             let acc = foldl(info.variants, targsSlots, (a: List (String, Int), v: VariantInfo) -> {
                                 let ftys = instantiateCtorFieldTypes(ctx, v.vname, ty);
-                                mergeSlotCountsMax(a, collectMutSlotCountsList(ctx, ftys, nextVis))
+                                mergeSlotCounts(a, collectMutSlotCountsList(ctx, ftys, nextVis), false)
                             });
                             let recKey = "__rec:" + adtName;
                             if (hasSlotKey(acc, recKey)) stripSlotKey(upgradeSlotCountsToMulti(acc), recKey)
@@ -1024,54 +926,45 @@ def slotElemsCompatible(e1: String, e2: String): Bool =
 pub def slotsMayAlias(sk1: String, sk2: String): Bool = {
     let (c1, e1) = parseSlotCatAndElem(sk1);
     let (c2, e2) = parseSlotCatAndElem(sk2);
-    if (c1 == 0 && c2 == 0) slotElemsCompatible(e1, e2)
-    else if (c1 == 1 && c2 == 1) slotElemsCompatible(e1, e2)
-    else if ((c1 == 1 && c2 == 2) || (c1 == 2 && c2 == 1)) slotElemsCompatible(e1, e2)
+    if ((c1 == 0 && c2 == 0) || (c1 == 1 && c2 == 1) || (c1 == 1 && c2 == 2) || (c1 == 2 && c2 == 1))
+        slotElemsCompatible(e1, e2)
     else false
 }
-pub def isSideEffectFreeVerifyTerm(specs: Map String FnSpec, externs: Map String ExternDef, tm: TaggedTerm, visited: List String): Bool = match tm.tnode {
+def checkVerifyTermPure(
+    specs: Map String FnSpec,
+    externs: Map String ExternDef,
+    tm: TaggedTerm,
+    visited: List String,
+    strictUnfold: Bool
+): Bool = match tm.tnode {
+    TmGlobalVar(_) if (strictUnfold) -> false,
     TmWhile(_, _) -> false,
     TmMakeCls(_, _, _) -> false,
     TmApplyCls(_, _) -> false,
     TmApplyDir(vd, args) -> {
         let nm = vd.vname;
-        if (!all(args, a -> isSideEffectFreeVerifyTerm(specs, externs, a, visited))) false
+        if (!all(args, a -> checkVerifyTermPure(specs, externs, a, visited, strictUnfold))) false
         else if (mapContains(externs, nm)) false
         else if (!strStartsWith(nm, "__gs_") && !strStartsWith(nm, "$gs$") && mapContains(specs, nm)) {
-            if (listHasStr(visited, nm)) true
-            else match mapGet(specs, nm) {
-                Some(sp) -> isSideEffectFreeVerifyTerm(specs, externs, sp.fsBody, Cons(nm, visited)),
-                None -> false,
-            }
-        } else isSideEffectFreeBuiltinIntrinsic(nm)
-    },
-    _ -> !anyChild(tm, c -> !isSideEffectFreeVerifyTerm(specs, externs, c, visited)),
-}
-
-/// Strictly pure, assertion-free, loop-free expression safe for 1-step definitional unfolding
-/// (never contains `assert`, `assume`, `while`, closures, globals, or mutations).
-pub def isPureUnfoldableTerm(specs: Map String FnSpec, externs: Map String ExternDef, tm: TaggedTerm, visited: List String): Bool = match tm.tnode {
-    TmGlobalVar(_) -> false,
-    TmWhile(_, _) -> false,
-    TmMakeCls(_, _, _) -> false,
-    TmApplyCls(_, _) -> false,
-    TmApplyDir(vd, args) -> {
-        let nm = vd.vname;
-        if (!all(args, a -> isPureUnfoldableTerm(specs, externs, a, visited))) false
-        else if (mapContains(externs, nm)) false
-        else if (!strStartsWith(nm, "__gs_") && !strStartsWith(nm, "$gs$") && mapContains(specs, nm)) {
-            if (listHasStr(visited, nm)) true
+            if (listContainsStr(visited, nm)) true
             else match mapGet(specs, nm) {
                 Some(sp) -> {
-                    let hasFvs = match sp.fsFvs { Nil -> false, _ -> true };
-                    !hasFvs && isPureUnfoldableTerm(specs, externs, sp.fsBody, Cons(nm, visited))
+                    let fvsOk = !strictUnfold || match sp.fsFvs { Nil -> true, _ -> false };
+                    fvsOk && checkVerifyTermPure(specs, externs, sp.fsBody, Cons(nm, visited), strictUnfold)
                 },
                 None -> false,
             }
         } else isSideEffectFreeBuiltinIntrinsic(nm)
     },
-    _ -> !anyChild(tm, c -> !isPureUnfoldableTerm(specs, externs, c, visited)),
+    _ -> !anyChild(tm, c -> !checkVerifyTermPure(specs, externs, c, visited, strictUnfold)),
 }
+pub def isSideEffectFreeVerifyTerm(specs: Map String FnSpec, externs: Map String ExternDef, tm: TaggedTerm, visited: List String): Bool =
+    checkVerifyTermPure(specs, externs, tm, visited, false)
+
+/// Strictly pure, assertion-free, loop-free expression safe for 1-step definitional unfolding
+/// (never contains `assert`, `assume`, `while`, closures, globals, or mutations).
+pub def isPureUnfoldableTerm(specs: Map String FnSpec, externs: Map String ExternDef, tm: TaggedTerm, visited: List String): Bool =
+    checkVerifyTermPure(specs, externs, tm, visited, true)
 
 /// True when `tm` reads `Cell` or `Array` contents (`cellGet`, `arrayGet`, `immArrayGet`, `arrayLen`, `immArrayLen`),
 /// so an uninterpreted function `(__uf_f args)` must NOT identify calls across heap states.
@@ -1083,7 +976,7 @@ pub def termReadsHeapContainer(specs: Map String FnSpec, externs: Map String Ext
         let nm = vd.vname;
         if (any(args, a -> termReadsHeapContainer(specs, externs, a, visited))) true
         else if (!strStartsWith(nm, "__gs_") && !strStartsWith(nm, "$gs$") && mapContains(specs, nm)) {
-            if (listHasStr(visited, nm)) false
+            if (listContainsStr(visited, nm)) false
             else match mapGet(specs, nm) {
                 Some(sp) -> termReadsHeapContainer(specs, externs, sp.fsBody, Cons(nm, visited)),
                 None -> true,
@@ -1101,28 +994,13 @@ pub def smtQuantSortForType(ctx: VerifyCtx, ty: Type): Option SmtSort =
         None -> if (isPureSmtIteType(ctx, ty)) Some(SmtBv(32)) else None,
     }
 
-/// Exact multiplier-free 32-bit SWAR population count (`0..32` as `(_ BitVec 32)`).
 /// True iff `fnNm` participates in a non-empty call cycle (`fnNm ->+ fnNm`, 1 or more call edges).
 pub def fnIsInCycle(graph: Map String (List String), fnNm: String): Bool =
     match mapGet(graph, fnNm) {
         None -> false,
-        Some(nexts) -> {
-            let hit = cell false;
-            let cn = cell nexts;
-            while (!@hit && match @cn { Nil -> false, _ -> true }) {
-                match @cn {
-                    Cons(nx, rn) -> {
-                        if (canReachFn(graph, nx, fnNm)) hit <- true;
-                        cn <- rn
-                    },
-                    Nil -> (),
-                }
-            };
-            @hit
-        },
+        Some(nexts) -> any(nexts, nx -> canReachFn(graph, nx, fnNm)),
     }
 
-/// True iff every recursive cycle reachable from `startFn` (0 or more steps) has proved termination (`vcTermProvedFns`).
 /// True iff every recursive cycle reachable from `startFn` (0 or more steps) has proved termination (`vcTermProvedFns`).
 pub def isTerminatingForReflect(ctx: VerifyCtx, startFn: String): Bool = {
     let visited: Map String Bool = mapNew();
@@ -1322,22 +1200,15 @@ def canonicalizeVerifyPathWith(pm: VerifyPathMatcher, raw: String): CanonVerifyP
             resolved
         },
     }
-def verifyStrListEq(xs: List String, ys: List String): Bool = match xs {
-    Nil -> match ys { Nil -> true, Cons(_, _) -> false },
-    Cons(x, xr) -> match ys {
-        Nil -> false,
-        Cons(y, yr) -> if (x == y) verifyStrListEq(xr, yr) else false,
-    },
-}
 def verifySegsIsPrefix(prefix: List String, full: List String): Bool = match prefix {
     Nil -> true,
     Cons(p, pr) -> match full {
         Nil -> false,
-        Cons(f, fr) -> if (p == f) verifySegsIsPrefix(pr, fr) else false,
+        Cons(f, fr) -> p == f && verifySegsIsPrefix(pr, fr),
     },
 }
 def canonVerifyPathEq(a: CanonVerifyPath, b: CanonVerifyPath): Bool =
-    a.cvpHead != "" && a.cvpHead == b.cvpHead && verifyStrListEq(a.cvpSegs, b.cvpSegs)
+    a.cvpHead != "" && a.cvpHead == b.cvpHead && a.cvpSegs == b.cvpSegs
 def pathMatchesScopeDir(pm: VerifyPathMatcher, sfPath: String, rawDir: String): Bool =
     if (sfPath == "" || rawDir == "") false
     else {
@@ -1354,20 +1225,7 @@ pub def isSpanInVerifyScopes(pm: VerifyPathMatcher, sp: Span, entryFile: String,
                 || canonVerifyPathEq(canonicalizeVerifyPathWith(pm, sf.sfPath), canonicalizeVerifyPathWith(pm, entryFile)))) true
             else match scopeDirs {
                 Nil -> true,
-                _ -> {
-                    let hit = cell false;
-                    let cd = cell scopeDirs;
-                    while (!@hit && match @cd { Nil -> false, _ -> true }) {
-                        match @cd {
-                            Cons(dir, r) -> {
-                                if (pathMatchesScopeDir(pm, sf.sfPath, dir)) hit <- true;
-                                cd <- r
-                            },
-                            Nil -> (),
-                        }
-                    };
-                    @hit
-                },
+                _ -> any(scopeDirs, dir -> pathMatchesScopeDir(pm, sf.sfPath, dir)),
             },
         None -> false,
     }
@@ -1379,26 +1237,15 @@ pub def isUserFnToVerify(pm: VerifyPathMatcher, fd: FunDef, entryFile: String, s
     else isSpanInVerifyScopes(pm, fd.fnSpan, entryFile, scopeDirs)
 def fnMatchesSingleName(name: String, filters: List String): Bool = match filters {
     Nil -> true,
-    _ -> {
-        let found = cell false;
-        let cf = cell filters;
-        while (!@found && match @cf { Nil -> false, _ -> true }) {
-            match @cf {
-                Cons(f, r) -> {
-                    if (name == f) found <- true
-                    else {
-                        let suf = "." + f;
-                        let nl = strLen(name);
-                        let sl = strLen(suf);
-                        if (nl > sl && strSlice(name, nl - sl, nl) == suf) found <- true
-                    };
-                    cf <- r
-                },
-                Nil -> (),
-            }
-        };
-        @found
-    },
+    _ -> any(filters, f ->
+        if (name == f) true
+        else {
+            let suf = "." + f;
+            let nl = strLen(name);
+            let sl = strLen(suf);
+            nl > sl && strSlice(name, nl - sl, nl) == suf
+        }
+    ),
 }
 def fnMatchesFilters(prog: CoreProgram, name: String, filters: List String): Bool =
     if (fnMatchesSingleName(name, filters)) true
@@ -1426,36 +1273,12 @@ pub def isMarkedOrNestedVerifiedFn(prog: CoreProgram, name: String): Bool =
             @hit
         },
     }
-pub def scopeHasMarkedVerifiedFn(pm: VerifyPathMatcher, prog: CoreProgram, entryFile: String, scopeDirs: List String): Bool = {
-    let hit = cell false;
-    let cf = cell prog.coreFnNames;
-    while (!@hit && match @cf { Nil -> false, _ -> true }) {
-        match @cf {
-            Cons(nm, r) -> {
-                match mapGet(prog.coreFns, nm) {
-                    Some(fd) ->
-                        if (isUserFnToVerify(pm, fd, entryFile, scopeDirs) && isMarkedOrNestedVerifiedFn(prog, nm)) {
-                            hit <- true
-                        },
-                    None -> (),
-                };
-                cf <- r
-            },
-            Nil -> (),
-        }
-    };
-    let cu = cell prog.coreUnseededPolyFns;
-    while (!@hit && match @cu { Nil -> false, _ -> true }) {
-        match @cu {
-            Cons((_, psp, pVer), r) -> {
-                if (pVer && isSpanInVerifyScopes(pm, psp, entryFile, scopeDirs)) hit <- true;
-                cu <- r
-            },
-            Nil -> (),
-        }
-    };
-    @hit
-}
+pub def scopeHasMarkedVerifiedFn(pm: VerifyPathMatcher, prog: CoreProgram, entryFile: String, scopeDirs: List String): Bool =
+    any(prog.coreFnNames, nm -> match mapGet(prog.coreFns, nm) {
+        Some(fd) -> isUserFnToVerify(pm, fd, entryFile, scopeDirs) && isMarkedOrNestedVerifiedFn(prog, nm),
+        None -> false,
+    })
+    || any(prog.coreUnseededPolyFns, ((_, psp, pVer)) -> pVer && isSpanInVerifyScopes(pm, psp, entryFile, scopeDirs))
 pub def shouldSelectFnForVerify(
     prog: CoreProgram,
     name: String,

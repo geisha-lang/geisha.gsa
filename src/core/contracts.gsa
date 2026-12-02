@@ -1,34 +1,35 @@
 // Post-Monomorphization Contract Lowering & Quantifier Lowering (`core_contracts`)
 
 use std.control.{Foldable, forEach, foldl, any, all}
-use std.option.{Option, Some, None, mapOption}
+use std.option.{Option, Some, None, mapOption, unwrapOr}
 use std.list.{listRev, listAppend, listLen, listMap}
 use std.map.{Map, mapNew, mapGet, mapInsert, mapContains}
 use std.str.{intToStr, strStartsWith}
 use builtins.{isTotalIntrinsicForBound}
 use ast.{
     Type, TyVoid, TyVar, TyCon, TyArr, TyTuple, TyComp,
-    Scheme, ScmMono, schemeBody, typesEqual, typeToString, listContainsStr, addUniqueStr,
+    Scheme, ScmMono, schemeBody, typesEqual, typeToString, listContainsStr, addUniqueStr, assocLookup, forEachZip,
     Lit, LitInt, LitInt32, LitInt64, LitFloat, LitFloat32, LitChar, LitBool, LitStr, LitUnit,
     BinOp, OpAdd, OpSub, OpMul, OpDiv, OpRem, OpAnd, OpOr,
     OpBitAnd, OpBitOr, OpBitXor, OpShl, OpShr, OpUshr,
     OpEq, OpNe, OpLt, OpLe, OpGt, OpGe,
     UnOp, UnNot, UnNeg, UnBitNot,
-    VarDecl, MkVarDecl, Pattern, PatVar, PatWild, PatLit, PatTuple, PatCtor, PatStruct,
+    VarDecl, MkVarDecl, Pattern, PatVar, PatCtor,
     Span, emptySpan,
     Plate, eachChild, anyChild, mapChildren
 }
 use infer.{AdtInfo, VariantInfo}
 use diag.formatSpanDiagHint
 use core.{
-    ContractMode, ContractKeep, ContractErase, ContractCheck,
+    ContractMode, ContractKeep, ContractCheck,
     KCtx, FunDef, GlobalValDef, ExternDef, CoreArm, TaggedTerm, Term, ClosureSpec, MkClosureSpec,
-    MkFunDef, MkGlobalValDef, MkTerm, MkCoreArm,
+    MkFunDef, MkGlobalValDef, MkTerm, MkCoreArm, withFunBody,
     TmLit, TmVar, TmGlobalVar, TmTuple, TmBlock, TmApplyDir, TmApplyCls,
     TmMakeCls, TmLet, TmIf, TmWhile, TmBin, TmUn, TmMatch, TmMakeData, TmGetTag,
     isShadowedBuiltin, mkUnitTerm, mkContractCheckTerm, mkDecreasesCheckTerm,
-    kUnique, collectPatVarsList, kTypeHasMutContainer, kTypeIsCloneablePreState, assocLookupStr, mkDeepClonePreStateTerm, kAdtHeadAndArgs,
-    CoreCloneOps, MkCoreCloneOps, coreCloneTerm, alphaRenamePattern,
+    kUnique, kTypeHasMutContainer, kTypeIsCloneablePreState, mkDeepClonePreStateTerm,
+    adtHeadAndArgs,
+    MkCoreCloneOps, coreCloneTerm, alphaRenamePattern,
     mapTermChildrenScoped, anyTermChildScoped
 }
 
@@ -241,7 +242,7 @@ def ensurePreStateSnapVar(
     if (!kTypeIsCloneablePreState(ctx, vty, 0)) {
         recordUncloneableOldErr(ctx, sp, displayNm, vty);
         None
-    } else match assocLookupStr(@varSnapMap, mapKey) {
+    } else match assocLookup(@varSnapMap, mapKey) {
         Some(existing) -> Some(existing),
         None -> {
             let snapName = "__gs_old_" + intToStr(kUnique(ctx));
@@ -341,8 +342,7 @@ def rewriteOldInEnsuresTerm(
 
 data QuantBoundStepTerm {
     QbtGuardIndep(TaggedTerm),
-    QbtLo(TaggedTerm, Bool, Bool, Bool, Bool, Option TaggedTerm),
-    QbtHi(TaggedTerm, Bool, Bool, Bool, Bool, Option TaggedTerm),
+    QbtBound(Bool, TaggedTerm, Bool, Bool, Bool, Bool, Option TaggedTerm),
 }
 
 data QuantPrefixNe {
@@ -352,9 +352,18 @@ data QuantPrefixNe {
     QpUnknown,
 }
 
-def assocLookupTermPair(xs: List (String, TaggedTerm), key: String): Option TaggedTerm = match xs {
-    Nil -> None,
-    Cons((k, v), r) -> if (k == key) Some(v) else assocLookupTermPair(r, key),
+data QuantStepState {
+    QuantStepState {
+        qsSeenAnyDep: Cell Bool,
+        qsSeenFilterDep: Cell Bool,
+        qsSeenLo: Cell Bool,
+        qsSeenHi: Cell Bool,
+        qsSeenUnliftedPartial: Cell Bool,
+        qsSeenUnprovedPriorCall: Cell Bool,
+        qsSawUnprovedPred: Cell Bool,
+        qsPrefixNe: Cell QuantPrefixNe,
+        qsStepsRev: Cell (List QuantBoundStepTerm),
+    },
 }
 
 def termHasOldCall(tm: TaggedTerm): Bool = match tm.tnode {
@@ -387,51 +396,52 @@ def extractEnsuresCondsFromResAfter(ensAfter: TaggedTerm): Option (List TaggedTe
     _ -> None,
 }
 
-/// Decompose a Core function body into `(reqs, decs, coreValBody, Some((resDecl, ensConds)) | None)`.
-/// Returns `None` for the last element when `ensures` uses `$gs$old` or an unexpected wrapper shape.
+def splitFnContractHeader(body: TaggedTerm): (List TaggedTerm, List TaggedTerm, TaggedTerm) = match body.tnode {
+    TmBlock(stmts) -> {
+        let reqsRev: Cell (List TaggedTerm) = cell Nil;
+        let decsRev: Cell (List TaggedTerm) = cell Nil;
+        let restRev: Cell (List TaggedTerm) = cell Nil;
+        let inHdr = cell true;
+        forEach(stmts, (st: TaggedTerm) -> {
+            let isHdr = if (@inHdr) {
+                match st.tnode {
+                    TmApplyDir(vd, _) if (vd.vname == "__gs_requires") -> { reqsRev <- Cons(st, @reqsRev); true },
+                    TmApplyDir(vd, _) if (vd.vname == "__gs_decreases") -> { decsRev <- Cons(st, @decsRev); true },
+                    _ -> { inHdr <- false; false },
+                }
+            } else false;
+            if (!isHdr) restRev <- Cons(st, @restRev)
+        });
+        let rest = listRev(@restRev);
+        let cand = match rest {
+            Cons(single, Nil) -> single,
+            _ -> MkTerm { tspan: body.tspan, tscm: body.tscm, tnode: TmBlock(rest) },
+        };
+        (listRev(@reqsRev), listRev(@decsRev), cand)
+    },
+    _ -> (Nil, Nil, body),
+}
+
+def extractFirstCallArgs(stmts: List TaggedTerm): List TaggedTerm = {
+    let rev: Cell (List TaggedTerm) = cell Nil;
+    forEach(stmts, (st: TaggedTerm) -> match st.tnode {
+        TmApplyDir(_, Cons(arg0, _)) -> rev <- Cons(arg0, @rev),
+        _ -> (),
+    });
+    listRev(@rev)
+}
+
+/// Decompose a Core function body into `(reqs, decs, coreValBody, ensOk, ensConds)`.
 def stripFnContractParts(body: TaggedTerm): (List TaggedTerm, List TaggedTerm, TaggedTerm, Bool, List TaggedTerm) = {
-    let extractRes = (coreCandidate: TaggedTerm) -> match coreCandidate.tnode {
+    let (reqStmts, decStmts, cand) = splitFnContractHeader(body);
+    let (valT, ensOk, ecs) = match cand.tnode {
         TmLet(vd, valT, ensAfter) if (vd.vname == "__gs_res") -> match extractEnsuresCondsFromResAfter(ensAfter) {
             Some(ecs) -> (valT, true, ecs),
             None -> (valT, false, Nil),
         },
-        _ -> (coreCandidate, true, Nil),
+        _ -> (cand, true, Nil),
     };
-    match body.tnode {
-        TmBlock(stmts) -> {
-            let reqsRev: Cell (List TaggedTerm) = cell Nil;
-            let decsRev: Cell (List TaggedTerm) = cell Nil;
-            let restRev: Cell (List TaggedTerm) = cell Nil;
-            let inHdr = cell true;
-            forEach(stmts, (st: TaggedTerm) -> {
-                let isHdr = if (@inHdr) {
-                    match st.tnode {
-                        TmApplyDir(vd, args) if (vd.vname == "__gs_requires") -> {
-                            match args { Cons(rc, _) -> reqsRev <- Cons(rc, @reqsRev), Nil -> () };
-                            true
-                        },
-                        TmApplyDir(vd, args) if (vd.vname == "__gs_decreases") -> {
-                            match args { Cons(dc, _) -> decsRev <- Cons(dc, @decsRev), Nil -> () };
-                            true
-                        },
-                        _ -> { inHdr <- false; false },
-                    }
-                } else false;
-                if (!isHdr) restRev <- Cons(st, @restRev)
-            });
-            let rest = listRev(@restRev);
-            let cand = match rest {
-                Cons(single, Nil) -> single,
-                _ -> MkTerm { tspan: body.tspan, tscm: body.tscm, tnode: TmBlock(rest) },
-            };
-            let (valT, ensOk, ecs) = extractRes(cand);
-            (listRev(@reqsRev), listRev(@decsRev), valT, ensOk, ecs)
-        },
-        _ -> {
-            let (valT, ensOk, ecs) = extractRes(body);
-            (Nil, Nil, valT, ensOk, ecs)
-        },
-    }
+    (extractFirstCallArgs(reqStmts), extractFirstCallArgs(decStmts), valT, ensOk, ecs)
 }
 
 def lookupCheckLowerFn(rawFns: Map String FunDef, extraFns: Map String FunDef, nm: String): Option FunDef =
@@ -493,11 +503,11 @@ def substCaptureFreeFvs(
     let revBinds: Cell (List (VarDecl, TaggedTerm)) = cell Nil;
     let extraAlpha: Cell (List (String, String)) = cell Nil;
     forEach(fvs, fvName -> {
-        let nextName = match assocLookupStr(curAlpha, fvName) {
+        let nextName = match assocLookup(curAlpha, fvName) {
             Some(renamed) -> renamed,
-            None -> match assocLookupStr(@extraAlpha, fvName) {
+            None -> match assocLookup(@extraAlpha, fvName) {
                 Some(boundFv) -> boundFv,
-                None -> match assocLookupTermPair(paramSub, fvName) {
+                None -> match assocLookup(paramSub, fvName) {
                     Some(rep) -> match rep.tnode {
                         TmVar(vname) -> vname,
                         _ -> {
@@ -531,12 +541,9 @@ def substCaptureFreeTerm(
         MkCoreCloneOps {
             ccSpan: None,
             ccFreshBinder: fresh,
-            ccLookupVar: (origTm: TaggedTerm, curAlpha: List (String, String), v: String) -> match assocLookupStr(curAlpha, v) {
+            ccLookupVar: (origTm: TaggedTerm, curAlpha: List (String, String), v: String) -> match assocLookup(curAlpha, v) {
                 Some(freshNm) -> MkTerm { tspan: origTm.tspan, tscm: origTm.tscm, tnode: TmVar(freshNm) },
-                None -> match assocLookupTermPair(paramSub, v) {
-                    Some(rep) -> rep,
-                    None -> origTm,
-                },
+                None -> unwrapOr(assocLookup(paramSub, v), origTm),
             },
             ccRewriteApplyDir: Some((origTm: TaggedTerm, vd: VarDecl, args: List TaggedTerm, curAlpha: List (String, String), recurse: (TaggedTerm, List (String, String)) -> TaggedTerm) ->
                 if ((vd.vname == "$gs$forall" || vd.vname == "$gs$exists") && listLen(args) == 2) {
@@ -586,25 +593,13 @@ def termHasLoopOrCls(tm: TaggedTerm): Bool = match tm.tnode {
     _ -> anyChild(tm, c -> termHasLoopOrCls(c)),
 }
 
-def buildParamTermSubst(ps: List VarDecl, args: List TaggedTerm): Option (List (String, TaggedTerm)) = {
+def buildParamTermSubst(ps: List VarDecl, args: List TaggedTerm): Option (List (String, TaggedTerm)) =
     if (listLen(ps) != listLen(args)) None
     else {
         let rev: Cell (List (String, TaggedTerm)) = cell Nil;
-        let cp = cell ps;
-        let ca = cell args;
-        while (match (@cp, @ca) { (Cons(_, _), Cons(_, _)) -> true, _ -> false }) {
-            match (@cp, @ca) {
-                (Cons(p, rp), Cons(a, ra)) -> {
-                    rev <- Cons((p.vname, a), @rev);
-                    cp <- rp;
-                    ca <- ra
-                },
-                _ -> (),
-            }
-        };
+        forEachZip(ps, args, (p: VarDecl, a: TaggedTerm) -> rev <- Cons((p.vname, a), @rev));
         Some(listRev(@rev))
     }
-}
 
 /// Synthesize an exact pure boolean guard necessary & sufficient to guarantee `tm` evaluates without
 /// aborting/trapping (covering `if`, `let`, `match`, short-circuit `&&`/`||`, division, array/string
@@ -821,10 +816,17 @@ def extractSafeEvalGuard(ctx: KCtx, tm: TaggedTerm, rawFns: Map String FunDef, e
         }
     }
 
-def extractBitAndOperands(t: TaggedTerm, rawFns: Map String FunDef): Option (TaggedTerm, TaggedTerm) = match t.tnode {
-    TmBin(OpBitAnd, a, b) -> Some((a, b)),
+def extractBitBinOperands(
+    t: TaggedTerm,
+    binOp: BinOp,
+    builtinName: String,
+    rawFns: Map String FunDef,
+    extraFns: Map String FunDef
+): Option (TaggedTerm, TaggedTerm) = match t.tnode {
+    TmBin(op, a, b) if (binOpsEqual(op, binOp)) -> Some((a, b)),
     TmApplyDir(vd, Cons(a, Cons(b, Nil))) ->
-        if (vd.vname == "bitAnd" && !mapContains(rawFns, "bitAnd")) Some((a, b)) else None,
+        if (vd.vname == builtinName && !hasCheckLowerFn(rawFns, extraFns, builtinName)) Some((a, b))
+        else None,
     _ -> None,
 }
 
@@ -846,31 +848,26 @@ def pushImpliedTotalBitGuards(
     cond: TaggedTerm,
     forbidVars: List String,
     rawFns: Map String FunDef,
+    extraFns: Map String FunDef,
     stepsRev: Cell (List QuantBoundStepTerm)
 ): Void = {
-    let boolScm = ScmMono(TyCon("Bool"));
-    let intScm = ScmMono(TyCon("Int"));
     let sp = cond.tspan;
-    let zeroLit = MkTerm { tspan: sp, tscm: intScm, tnode: TmLit(LitInt(intToI64(0))) };
+    let zeroLit = mkIntLitI(sp, 0);
     let isZeroLit = (e: TaggedTerm) -> match e.tnode { TmLit(LitInt(v)) -> v == intToI64(0), _ -> false };
     let isOneLit = (e: TaggedTerm) -> match e.tnode { TmLit(LitInt(v)) -> v == intToI64(1), _ -> false };
     let emitNonZeroIfFree = (x: TaggedTerm) -> {
         if (!termMentionsAnyBound(x, forbidVars, Nil) && typesEqual(schemeBody(x.tscm), TyCon("Int"))) {
-            let nz = MkTerm { tspan: sp, tscm: boolScm, tnode: TmBin(OpNe, x, zeroLit) };
-            stepsRev <- Cons(QbtGuardIndep(nz), @stepsRev)
+            stepsRev <- Cons(QbtGuardIndep(mkBoolBin(sp, OpNe, x, zeroLit)), @stepsRev)
         };
-        match extractShiftLhs(x, rawFns) {
-            Some(shLhs) ->
-                if (!termMentionsAnyBound(shLhs, forbidVars, Nil) && typesEqual(schemeBody(shLhs.tscm), TyCon("Int"))) {
-                    let nz = MkTerm { tspan: sp, tscm: boolScm, tnode: TmBin(OpNe, shLhs, zeroLit) };
-                    stepsRev <- Cons(QbtGuardIndep(nz), @stepsRev)
-                },
-            None -> (),
-        }
+        forEach(extractShiftLhs(x, rawFns), shLhs ->
+            if (!termMentionsAnyBound(shLhs, forbidVars, Nil) && typesEqual(schemeBody(shLhs.tscm), TyCon("Int"))) {
+                stepsRev <- Cons(QbtGuardIndep(mkBoolBin(sp, OpNe, shLhs, zeroLit)), @stepsRev)
+            }
+        )
     };
     let checkNonZeroExpr = (e: TaggedTerm) -> {
         emitNonZeroIfFree(e);
-        match extractBitAndOperands(e, rawFns) {
+        match extractBitBinOperands(e, OpBitAnd, "bitAnd", rawFns, extraFns) {
             Some((a, b)) -> { emitNonZeroIfFree(a); emitNonZeroIfFree(b) },
             None -> match e.tnode {
                 TmBin(OpMul, a, b) -> { emitNonZeroIfFree(a); emitNonZeroIfFree(b) },
@@ -899,25 +896,15 @@ def pushImpliedTotalBitGuards(
         TmBin(OpEq, l, r) -> {
             let checkAndEqConst = (andT: TaggedTerm, cT: TaggedTerm) ->
                 if (!termMentionsAnyBound(cT, forbidVars, Nil) && typesEqual(schemeBody(cT.tscm), TyCon("Int"))) {
-                    match extractBitAndOperands(andT, rawFns) {
-                        Some((a, b)) -> {
-                            if (!termMentionsAnyBound(b, forbidVars, Nil)) {
-                                let imp = MkTerm {
-                                    tspan: sp, tscm: boolScm,
-                                    tnode: TmBin(OpEq, MkTerm { tspan: sp, tscm: intScm, tnode: TmBin(OpBitAnd, cT, b) }, cT),
-                                };
-                                stepsRev <- Cons(QbtGuardIndep(imp), @stepsRev)
-                            };
-                            if (!termMentionsAnyBound(a, forbidVars, Nil)) {
-                                let imp = MkTerm {
-                                    tspan: sp, tscm: boolScm,
-                                    tnode: TmBin(OpEq, MkTerm { tspan: sp, tscm: intScm, tnode: TmBin(OpBitAnd, cT, a) }, cT),
-                                };
-                                stepsRev <- Cons(QbtGuardIndep(imp), @stepsRev)
-                            }
-                        },
-                        None -> (),
-                    }
+                    forEach(extractBitBinOperands(andT, OpBitAnd, "bitAnd", rawFns, extraFns), pair -> {
+                        let (a, b) = pair;
+                        if (!termMentionsAnyBound(b, forbidVars, Nil)) {
+                            stepsRev <- Cons(QbtGuardIndep(mkBoolBin(sp, OpEq, mkIntBin(sp, OpBitAnd, cT, b), cT)), @stepsRev)
+                        };
+                        if (!termMentionsAnyBound(a, forbidVars, Nil)) {
+                            stepsRev <- Cons(QbtGuardIndep(mkBoolBin(sp, OpEq, mkIntBin(sp, OpBitAnd, cT, a), cT)), @stepsRev)
+                        }
+                    })
                 };
             checkAndEqConst(l, r);
             checkAndEqConst(r, l)
@@ -1009,10 +996,7 @@ def termsEquiv(a: TaggedTerm, b: TaggedTerm): Bool = match (a.tnode, b.tnode) {
 }
 
 def inlinePureLetsTerm(tm: TaggedTerm, env: List (String, TaggedTerm)): TaggedTerm = match tm.tnode {
-    TmVar(v) -> match assocLookupTermPair(env, v) {
-        Some(rep) -> rep,
-        None -> tm,
-    },
+    TmVar(v) -> unwrapOr(assocLookup(env, v), tm),
     TmLet(vd, v, b) -> {
         let nv = inlinePureLetsTerm(v, env);
         inlinePureLetsTerm(b, Cons((vd.vname, nv), env))
@@ -1060,124 +1044,82 @@ def tryExtractScaledVarStep(
     rawFns: Map String FunDef,
     extraFns: Map String FunDef
 ): Option (Bool, TaggedTerm, Bool) = {
-    let intScm = ScmMono(TyCon("Int"));
     let min64 = intToI64(1) << 63;
     let max64 = min64 - intToI64(1);
     let zero64 = intToI64(0);
     let one64 = intToI64(1);
-    let minTerm = MkTerm { tspan: sp, tscm: intScm, tnode: TmLit(LitInt(min64)) };
-    let maxTerm = MkTerm { tspan: sp, tscm: intScm, tnode: TmLit(LitInt(max64)) };
+    let minTerm = mkIntLit(sp, min64);
+    let maxTerm = mkIntLit(sp, max64);
     let mkHiFrom64 = (hi64: Int64) ->
         if (hi64 < min64) Some((false, minTerm, false))
         else if (hi64 >= max64) Some((false, maxTerm, true))
-        else Some((false, MkTerm { tspan: sp, tscm: intScm, tnode: TmLit(LitInt(hi64)) }, true));
+        else Some((false, mkIntLit(sp, hi64), true));
     let mkLoFrom64 = (lo64: Int64) ->
         if (lo64 > max64) Some((true, maxTerm, true))
         else if (lo64 <= min64) Some((true, minTerm, false))
-        else Some((true, MkTerm { tspan: sp, tscm: intScm, tnode: TmLit(LitInt(lo64)) }, false));
-    let solveScaledVsConst = (exprT: TaggedTerm, cmpOp: BinOp, k64: Int64) -> {
-        match exprT.tnode {
-            TmBin(OpDiv, vT, dT) -> match (vT.tnode, dT.tnode) {
-                (TmVar(vn), TmLit(LitInt(d64))) ->
-                    if (vn == qvar && !listContainsStr(innerQVars, vn) && d64 > zero64) {
-                        match cmpOp {
-                            OpLt -> {
-                                if (k64 == min64) Some((false, minTerm, false))
-                                else {
-                                    let m64 = k64 - one64;
-                                    let hi64 = if (m64 >= zero64) m64 * d64 + (d64 - one64) else m64 * d64;
-                                    mkHiFrom64(hi64)
-                                }
-                            },
-                            OpLe -> {
-                                let hi64 = if (k64 >= zero64) k64 * d64 + (d64 - one64) else k64 * d64;
-                                mkHiFrom64(hi64)
-                            },
-                            OpGt -> {
-                                if (k64 == max64) Some((true, maxTerm, true))
-                                else {
-                                    let m64 = k64 + one64;
-                                    let lo64 = if (m64 <= zero64) m64 * d64 - (d64 - one64) else m64 * d64;
-                                    mkLoFrom64(lo64)
-                                }
-                            },
-                            OpGe -> {
-                                let lo64 = if (k64 <= zero64) k64 * d64 - (d64 - one64) else k64 * d64;
-                                mkLoFrom64(lo64)
-                            },
-                            _ -> None,
-                        }
-                    } else None,
+        else Some((true, mkIntLit(sp, lo64), false));
+    let solveScaledVsConst = (exprT: TaggedTerm, cmpOp: BinOp, k64: Int64) ->
+        match extractBitBinOperands(exprT, OpShr, "bitShr", rawFns, extraFns) {
+            Some((vT, sT)) -> match (vT.tnode, sT.tnode) {
+                (TmVar(vn), TmLit(LitInt(sv64)))
+                    if (vn == qvar && !listContainsStr(innerQVars, vn) && sv64 >= zero64 && sv64 < intToI64(63)) -> {
+                    let scale64 = bitShl64(one64, i64ToInt(sv64));
+                    match cmpOp {
+                        OpLt ->
+                            if (k64 == min64) Some((false, minTerm, false))
+                            else mkHiFrom64(k64 * scale64 - one64),
+                        OpLe -> mkHiFrom64((k64 + one64) * scale64 - one64),
+                        OpGt ->
+                            if (k64 == max64) Some((true, maxTerm, true))
+                            else mkLoFrom64((k64 + one64) * scale64),
+                        OpGe -> mkLoFrom64(k64 * scale64),
+                        _ -> None,
+                    }
+                },
                 _ -> None,
             },
-            TmBin(OpShr, vT, sT) -> match (vT.tnode, sT.tnode) {
-                (TmVar(vn), TmLit(LitInt(sv64))) ->
-                    if (vn == qvar && !listContainsStr(innerQVars, vn) && sv64 >= zero64 && sv64 < intToI64(63)) {
-                        let scale64 = bitShl64(one64, i64ToInt(sv64));
+            None -> match exprT.tnode {
+                TmBin(OpDiv, vT, dT) -> match (vT.tnode, dT.tnode) {
+                    (TmVar(vn), TmLit(LitInt(d64)))
+                        if (vn == qvar && !listContainsStr(innerQVars, vn) && d64 > zero64) ->
                         match cmpOp {
                             OpLt ->
                                 if (k64 == min64) Some((false, minTerm, false))
-                                else mkHiFrom64(k64 * scale64 - one64),
-                            OpLe -> mkHiFrom64((k64 + one64) * scale64 - one64),
+                                else {
+                                    let m64 = k64 - one64;
+                                    mkHiFrom64(if (m64 >= zero64) m64 * d64 + (d64 - one64) else m64 * d64)
+                                },
+                            OpLe -> mkHiFrom64(if (k64 >= zero64) k64 * d64 + (d64 - one64) else k64 * d64),
                             OpGt ->
                                 if (k64 == max64) Some((true, maxTerm, true))
-                                else mkLoFrom64((k64 + one64) * scale64),
-                            OpGe -> mkLoFrom64(k64 * scale64),
+                                else {
+                                    let m64 = k64 + one64;
+                                    mkLoFrom64(if (m64 <= zero64) m64 * d64 - (d64 - one64) else m64 * d64)
+                                },
+                            OpGe -> mkLoFrom64(if (k64 <= zero64) k64 * d64 - (d64 - one64) else k64 * d64),
                             _ -> None,
-                        }
-                    } else None,
+                        },
+                    _ -> None,
+                },
                 _ -> None,
             },
-            TmApplyDir(vd, Cons(vT, Cons(sT, Nil))) ->
-                if (vd.vname == "bitShr" && !hasCheckLowerFn(rawFns, extraFns, "bitShr")) {
-                    match (vT.tnode, sT.tnode) {
-                        (TmVar(vn), TmLit(LitInt(sv64))) ->
-                            if (vn == qvar && !listContainsStr(innerQVars, vn) && sv64 >= zero64 && sv64 < intToI64(63)) {
-                                let scale64 = bitShl64(one64, i64ToInt(sv64));
-                                match cmpOp {
-                                    OpLt ->
-                                        if (k64 == min64) Some((false, minTerm, false))
-                                        else mkHiFrom64(k64 * scale64 - one64),
-                                    OpLe -> mkHiFrom64((k64 + one64) * scale64 - one64),
-                                    OpGt ->
-                                        if (k64 == max64) Some((true, maxTerm, true))
-                                        else mkLoFrom64((k64 + one64) * scale64),
-                                    OpGe -> mkLoFrom64(k64 * scale64),
-                                    _ -> None,
-                                }
-                            } else None,
-                        _ -> None,
-                    }
-                } else None,
-            _ -> None,
-        }
-    };
+        };
     match rhs.tnode {
         TmLit(LitInt(kv)) -> solveScaledVsConst(lhs, op, kv),
         _ -> match lhs.tnode {
-            TmLit(LitInt(kv)) -> {
-                let flippedOp: Option BinOp = match op {
-                    OpLt -> Some(OpGt),
-                    OpLe -> Some(OpGe),
-                    OpGt -> Some(OpLt),
-                    OpGe -> Some(OpLe),
-                    _ -> None,
-                };
-                match flippedOp {
-                    Some(fop) -> solveScaledVsConst(rhs, fop, kv),
-                    None -> None,
-                }
+            TmLit(LitInt(kv)) -> match (match op {
+                OpLt -> Some(OpGt),
+                OpLe -> Some(OpGe),
+                OpGt -> Some(OpLt),
+                OpGe -> Some(OpLe),
+                _ -> None,
+            }) {
+                Some(fop) -> solveScaledVsConst(rhs, fop, kv),
+                None -> None,
             },
             _ -> None,
         },
     }
-}
-
-def extractBitOrOperands(t: TaggedTerm, rawFns: Map String FunDef, extraFns: Map String FunDef): Option (TaggedTerm, TaggedTerm) = match t.tnode {
-    TmBin(OpBitOr, a, b) -> Some((a, b)),
-    TmApplyDir(vd, Cons(a, Cons(b, Nil))) ->
-        if (vd.vname == "bitOr" && !hasCheckLowerFn(rawFns, extraFns, "bitOr")) Some((a, b)) else None,
-    _ -> None,
 }
 
 def extractBitMaskZeroCmpNe(
@@ -1190,32 +1132,22 @@ def extractBitMaskZeroCmpNe(
     extraFns: Map String FunDef
 ): QuantPrefixNe = {
     let sp = cond.tspan;
-    let boolScm = ScmMono(TyCon("Bool"));
-    let intScm = ScmMono(TyCon("Int"));
-    let zeroIntT = MkTerm { tspan: sp, tscm: intScm, tnode: TmLit(LitInt(intToI64(0))) };
-    let maxMaskT = MkTerm { tspan: sp, tscm: intScm, tnode: TmLit(LitInt((intToI64(1) << 63) - intToI64(1))) };
-    let trueLit = MkTerm { tspan: sp, tscm: boolScm, tnode: TmLit(LitBool(true)) };
-    let falseLit = MkTerm { tspan: sp, tscm: boolScm, tnode: TmLit(LitBool(false)) };
+    let zeroIntT = mkIntLitI(sp, 0);
+    let maxMaskT = mkIntLit(sp, (intToI64(1) << 63) - intToI64(1));
+    let trueLit = mkBoolLit(sp, true);
+    let falseLit = mkBoolLit(sp, false);
     let isZeroLit = (e: TaggedTerm) -> match e.tnode { TmLit(LitInt(v)) -> v == intToI64(0), _ -> false };
     let isOneLit = (e: TaggedTerm) -> match e.tnode { TmLit(LitInt(v)) -> v == intToI64(1), _ -> false };
     let isQV = (t: TaggedTerm) -> match t.tnode {
         TmVar(vn) -> vn == qvar && !listContainsStr(innerQVars, vn),
         _ -> false,
     };
-    let extractMaskOf = (e: TaggedTerm) -> {
-        let andOps: Option (TaggedTerm, TaggedTerm) = match e.tnode {
-            TmBin(OpBitAnd, a, b) -> Some((a, b)),
-            TmApplyDir(vd, Cons(a, Cons(b, Nil))) ->
-                if (vd.vname == "bitAnd" && !hasCheckLowerFn(rawFns, extraFns, "bitAnd")) Some((a, b)) else None,
-            _ -> None,
-        };
-        match andOps {
-            Some((a, b)) ->
-                if (isQV(a) && !termMentionsAnyBound(b, forbidVars, Nil) && typesEqual(schemeBody(b.tscm), TyCon("Int")) && isTriviallyTotalTerm(b, rawFns, extraFns, 0)) Some(b)
-                else if (isQV(b) && !termMentionsAnyBound(a, forbidVars, Nil) && typesEqual(schemeBody(a.tscm), TyCon("Int")) && isTriviallyTotalTerm(a, rawFns, extraFns, 0)) Some(a)
-                else None,
-            None -> None,
-        }
+    let extractMaskOf = (e: TaggedTerm) -> match extractBitBinOperands(e, OpBitAnd, "bitAnd", rawFns, extraFns) {
+        Some((a, b)) ->
+            if (isQV(a) && !termMentionsAnyBound(b, forbidVars, Nil) && typesEqual(schemeBody(b.tscm), TyCon("Int")) && isTriviallyTotalTerm(b, rawFns, extraFns, 0)) Some(b)
+            else if (isQV(b) && !termMentionsAnyBound(a, forbidVars, Nil) && typesEqual(schemeBody(a.tscm), TyCon("Int")) && isTriviallyTotalTerm(a, rawFns, extraFns, 0)) Some(a)
+            else None,
+        None -> None,
     };
     // Classify `(i & mask)` comparison kind:
     //   1 -> `!= 0` (witness `i = mask` if unconstrained, `i = mask & 0x7fffffff` if `0 <= i`)
@@ -1255,11 +1187,10 @@ def extractBitMaskZeroCmpNe(
     match cmpTagAndExpr {
         Some((kind, exprT)) -> match extractMaskOf(exprT) {
             Some(maskT) -> {
-                let low31 = MkTerm { tspan: sp, tscm: intScm, tnode: TmBin(OpBitAnd, maskT, maxMaskT) };
-                let low31Nz = MkTerm { tspan: sp, tscm: boolScm, tnode: TmBin(OpNe, low31, zeroIntT) };
+                let low31Nz = mkBoolBin(sp, OpNe, mkIntBin(sp, OpBitAnd, maskT, maxMaskT), zeroIntT);
                 if (kind == 1) {
                     match curPrefixNe {
-                        QpAlwaysTrue -> QpExact(MkTerm { tspan: sp, tscm: boolScm, tnode: TmBin(OpNe, maskT, zeroIntT) }),
+                        QpAlwaysTrue -> QpExact(mkBoolBin(sp, OpNe, maskT, zeroIntT)),
                         QpGeZero -> QpExact(low31Nz),
                         _ -> QpUnknown,
                     }
@@ -1277,7 +1208,7 @@ def extractBitMaskZeroCmpNe(
                     }
                 } else {
                     match curPrefixNe {
-                        QpAlwaysTrue -> QpExact(MkTerm { tspan: sp, tscm: boolScm, tnode: TmBin(OpLt, maskT, zeroIntT) }),
+                        QpAlwaysTrue -> QpExact(mkBoolBin(sp, OpLt, maskT, zeroIntT)),
                         QpGeZero -> QpExact(falseLit),
                         _ -> QpUnknown,
                     }
@@ -1318,24 +1249,16 @@ def tryExtractExtraBitOrEqSteps(
         else None;
     let mkHiClamped = (hi64: Int64) ->
         (false, if (hi64 >= max64) maxTerm else mkIntLit(sp, hi64), true);
-    let checkShiftLit = (vT: TaggedTerm, sT: TaggedTerm) -> match sT.tnode {
-        TmLit(LitInt(sv64)) -> if (isQVar(vT) && sv64 >= one64 && sv64 <= intToI64(63)) Some(i64ToInt(sv64)) else None,
-        _ -> None,
-    };
-    let extractUshrVarShift = (t: TaggedTerm) -> match t.tnode {
-        TmBin(OpUshr, vT, sT) -> checkShiftLit(vT, sT),
-        TmApplyDir(vd, Cons(vT, Cons(sT, Nil))) ->
-            if (vd.vname == "bitUshr" && !hasCheckLowerFn(rawFns, extraFns, "bitUshr")) checkShiftLit(vT, sT) else None,
-        _ -> None,
+    let extractUshrVarShift = (t: TaggedTerm) -> match extractBitBinOperands(t, OpUshr, "bitUshr", rawFns, extraFns) {
+        Some((vT, sT)) -> match sT.tnode {
+            TmLit(LitInt(sv64)) if (isQVar(vT) && sv64 >= one64 && sv64 <= intToI64(63)) -> Some(i64ToInt(sv64)),
+            _ -> None,
+        },
+        None -> None,
     };
     let checkMaskSelfEq = (andT: TaggedTerm, otherT: TaggedTerm) ->
         if (!isQVar(otherT)) Nil
-        else match (match andT.tnode {
-            TmBin(OpBitAnd, a, b) -> Some((a, b)),
-            TmApplyDir(vd, Cons(a, Cons(b, Nil))) ->
-                if (vd.vname == "bitAnd" && !hasCheckLowerFn(rawFns, extraFns, "bitAnd")) Some((a, b)) else None,
-            _ -> None,
-        }) {
+        else match extractBitBinOperands(andT, OpBitAnd, "bitAnd", rawFns, extraFns) {
             Some((a, b)) -> match qvarOtherInt(a, b) {
                 Some(mv) if (mv >= zero64) -> [(true, zeroTerm, false), (false, mkIntLit(sp, mv), true)],
                 _ -> Nil,
@@ -1343,7 +1266,7 @@ def tryExtractExtraBitOrEqSteps(
             None -> Nil,
         };
     let checkOrConstEq = (orT: TaggedTerm, otherT: TaggedTerm) -> match otherT.tnode {
-        TmLit(LitInt(mv)) if (mv >= zero64) -> match extractBitOrOperands(orT, rawFns, extraFns) {
+        TmLit(LitInt(mv)) if (mv >= zero64) -> match extractBitBinOperands(orT, OpBitOr, "bitOr", rawFns, extraFns) {
             Some((a, b)) -> match qvarOtherInt(a, b) {
                 Some(cv) ->
                     if ((cv | mv) == mv) [(true, mkIntLit(sp, mv ^ cv), false), (false, mkIntLit(sp, mv), true)]
@@ -1459,32 +1382,22 @@ def collectIntQuantStepsTerm(
     innerQVars: List String,
     rawFns: Map String FunDef,
     extraFns: Map String FunDef,
-    seenAnyDep: Cell Bool,
-    seenFilterDep: Cell Bool,
-    seenLo: Cell Bool,
-    seenHi: Cell Bool,
-    seenUnliftedPartial: Cell Bool,
-    seenUnprovedPriorCall: Cell Bool,
-    sawUnprovedPred: Cell Bool,
-    prefixNe: Cell QuantPrefixNe,
+    st: QuantStepState,
     inContractPred: Bool,
     extraPredGuard: Option TaggedTerm,
-    stepsRev: Cell (List QuantBoundStepTerm),
     unfoldDepth: Int
 ): Void = {
     let forbidVars = Cons(qvar, innerQVars);
-    let boolScm = ScmMono(TyCon("Bool"));
-    let intScm = ScmMono(TyCon("Int"));
     let noExtraPre = match extraPredGuard { None -> true, Some(_) -> false };
     let noteIndepUnlifted = (t: TaggedTerm) -> {
         if (!isTriviallyTotalTerm(t, rawFns, extraFns, 0)) {
-            seenUnliftedPartial <- true
+            st.qsSeenUnliftedPartial <- true
         }
     };
     let noteDepUnlifted = (t: TaggedTerm) -> {
         if (!isTriviallyTotalTerm(t, rawFns, extraFns, 0)) {
-            seenUnliftedPartial <- true;
-            seenUnprovedPriorCall <- true
+            st.qsSeenUnliftedPartial <- true;
+            st.qsSeenUnprovedPriorCall <- true
         }
     };
     let boundTermCanHoist = (bt: TaggedTerm, curDep: Bool) ->
@@ -1494,187 +1407,138 @@ def collectIntQuantStepsTerm(
             None -> false,
         };
     let pushIndepGuardIfSafe = (g: TaggedTerm) -> {
-        if (!@seenAnyDep && noExtraPre) {
-            stepsRev <- Cons(QbtGuardIndep(g), @stepsRev)
-        } else if (!@seenUnliftedPartial && noExtraPre && isTriviallyTotalTerm(g, rawFns, extraFns, 0)) {
-            stepsRev <- Cons(QbtGuardIndep(g), @stepsRev)
-        } else if (@seenLo && @seenHi) {
-            // Finite covering loop bounds `[Lo, Hi]` are ALREADY established before `g`:
-            // lock `[Lo, Hi]` (`seenUnprovedPriorCall = true`) so no post-`g` bound can shrink
-            // `[Lo, Hi]` and skip reachable calls to `g` (fixing Round 8 P1 `independent_middle`)!
+        if (!@st.qsSeenAnyDep && noExtraPre) {
+            st.qsStepsRev <- Cons(QbtGuardIndep(g), @st.qsStepsRev)
+        } else if (!@st.qsSeenUnliftedPartial && noExtraPre && isTriviallyTotalTerm(g, rawFns, extraFns, 0)) {
+            st.qsStepsRev <- Cons(QbtGuardIndep(g), @st.qsStepsRev)
+        } else if (@st.qsSeenLo && @st.qsSeenHi) {
             noteDepUnlifted(g);
-            prefixNe <- QpUnknown
-        } else if (!@seenUnliftedPartial && noExtraPre && match innerQVars { Nil -> true, _ -> false }) {
-            // `[Lo, Hi]` is not yet complete before `g`: when the prefix before `g` has a proven exact
-            // total non-emptiness guard `neTerm`, check `g` once at first reachability (`if (neTerm) if (g) ...`);
-            // otherwise lock `seenUnprovedPriorCall = true` so post-`g` bounds emit a compile error!
-            match @prefixNe {
-                QpAlwaysTrue -> {
-                    stepsRev <- Cons(QbtGuardIndep(g), @stepsRev)
-                },
-                QpGeZero -> {
-                    stepsRev <- Cons(QbtGuardIndep(g), @stepsRev)
-                },
+            st.qsPrefixNe <- QpUnknown
+        } else if (!@st.qsSeenUnliftedPartial && noExtraPre && match innerQVars { Nil -> true, _ -> false }) {
+            match @st.qsPrefixNe {
+                QpAlwaysTrue -> st.qsStepsRev <- Cons(QbtGuardIndep(g), @st.qsStepsRev),
+                QpGeZero -> st.qsStepsRev <- Cons(QbtGuardIndep(g), @st.qsStepsRev),
                 QpExact(neTerm) -> {
-                    stepsRev <- Cons(QbtGuardIndep(neTerm), @stepsRev);
-                    stepsRev <- Cons(QbtGuardIndep(g), @stepsRev)
+                    st.qsStepsRev <- Cons(QbtGuardIndep(neTerm), @st.qsStepsRev);
+                    st.qsStepsRev <- Cons(QbtGuardIndep(g), @st.qsStepsRev)
                 },
-                QpUnknown -> {
-                    noteDepUnlifted(g)
-                },
+                QpUnknown -> noteDepUnlifted(g),
             }
         } else {
             noteDepUnlifted(g);
-            prefixNe <- QpUnknown
+            st.qsPrefixNe <- QpUnknown
         }
     };
-    let recordLoStep = (lf: TaggedTerm, ls: Bool) -> {
-        if (@seenUnprovedPriorCall) {
-            if (!@seenLo) sawUnprovedPred <- true;
-            seenAnyDep <- true;
-            seenFilterDep <- true;
-            prefixNe <- QpUnknown;
-            noteIndepUnlifted(lf)
+    let recordBoundStep = (isLo: Bool, bf: TaggedTerm, flag: Bool) -> {
+        let seenSide = if (isLo) st.qsSeenLo else st.qsSeenHi;
+        let seenOther = if (isLo) st.qsSeenHi else st.qsSeenLo;
+        if (@st.qsSeenUnprovedPriorCall) {
+            if (!@seenSide) st.qsSawUnprovedPred <- true;
+            st.qsSeenAnyDep <- true;
+            st.qsSeenFilterDep <- true;
+            st.qsPrefixNe <- QpUnknown;
+            noteIndepUnlifted(bf)
         } else {
-            let wasSeenLo = @seenLo;
-            let curDep = @seenFilterDep || @seenUnliftedPartial || (wasSeenLo && @seenHi);
-            let noPart = !@seenUnliftedPartial;
-            let isTotLf = isTriviallyTotalTerm(lf, rawFns, extraFns, 0);
-            let maxIntLit = MkTerm { tspan: lf.tspan, tscm: intScm, tnode: TmLit(LitInt((intToI64(1) << 63) - intToI64(1))) };
-            if (ls && !@seenUnliftedPartial && noExtraPre && isTotLf) {
-                let nonEmptyLo = MkTerm { tspan: lf.tspan, tscm: boolScm, tnode: TmBin(OpLt, lf, maxIntLit) };
-                stepsRev <- Cons(QbtGuardIndep(nonEmptyLo), @stepsRev)
+            let wasSeen = @seenSide;
+            let curDep = @st.qsSeenFilterDep || @st.qsSeenUnliftedPartial || (wasSeen && @seenOther);
+            let noPart = !@st.qsSeenUnliftedPartial;
+            let isTotBf = isTriviallyTotalTerm(bf, rawFns, extraFns, 0);
+            let isStrict = if (isLo) flag else !flag;
+            let limitLit = mkIntLit(bf.tspan, if (isLo) (intToI64(1) << 63) - intToI64(1) else intToI64(1) << 63);
+            let nonEmptyCmp = mkBoolBin(bf.tspan, if (isLo) OpLt else OpGt, bf, limitLit);
+            if (isStrict && noPart && noExtraPre && isTotBf) {
+                st.qsStepsRev <- Cons(QbtGuardIndep(nonEmptyCmp), @st.qsStepsRev)
             };
             let nextNe =
-                if (noExtraPre && match innerQVars { Nil -> true, _ -> false } && !@seenUnliftedPartial && isTotLf) {
-                    let isGeZeroStep =
-                        if (!ls) match lf.tnode { TmLit(LitInt(v)) -> v == intToI64(0), _ -> false }
-                        else match lf.tnode { TmLit(LitInt(v)) -> v == intToI64(-1), _ -> false };
-                    match @prefixNe {
+                if (noExtraPre && match innerQVars { Nil -> true, _ -> false } && noPart && isTotBf) {
+                    let isGeZeroStep = isLo && match bf.tnode {
+                        TmLit(LitInt(v)) -> v == intToI64(if (!flag) 0 else -1),
+                        _ -> false,
+                    };
+                    match @st.qsPrefixNe {
                         QpAlwaysTrue ->
                             if (isGeZeroStep) QpGeZero
-                            else if (!ls) QpExact(MkTerm { tspan: lf.tspan, tscm: boolScm, tnode: TmLit(LitBool(true)) })
-                            else QpExact(MkTerm { tspan: lf.tspan, tscm: boolScm, tnode: TmBin(OpLt, lf, maxIntLit) }),
-                        QpGeZero ->
-                            if (isGeZeroStep) QpGeZero else QpUnknown,
+                            else if (!isStrict) QpExact(mkBoolLit(bf.tspan, true))
+                            else QpExact(nonEmptyCmp),
+                        QpGeZero -> if (isGeZeroStep) QpGeZero else QpUnknown,
                         _ -> QpUnknown,
                     }
                 } else QpUnknown;
-            prefixNe <- nextNe;
-            stepsRev <- Cons(QbtLo(lf, ls, curDep, noPart, inContractPred, extraPredGuard), @stepsRev);
-            if (wasSeenLo) {
-                if (ls) seenFilterDep <- true;
-                noteIndepUnlifted(lf)
+            st.qsPrefixNe <- nextNe;
+            st.qsStepsRev <- Cons(QbtBound(isLo, bf, flag, curDep, noPart, inContractPred, extraPredGuard), @st.qsStepsRev);
+            if (wasSeen) {
+                if (isStrict) st.qsSeenFilterDep <- true;
+                noteIndepUnlifted(bf)
             };
-            if (boundTermCanHoist(lf, curDep)) seenLo <- true else seenFilterDep <- true;
-            seenAnyDep <- true
-        }
-    };
-    let recordHiStep = (hf: TaggedTerm, hi: Bool) -> {
-        if (@seenUnprovedPriorCall) {
-            if (!@seenHi) sawUnprovedPred <- true;
-            seenAnyDep <- true;
-            seenFilterDep <- true;
-            prefixNe <- QpUnknown;
-            noteIndepUnlifted(hf)
-        } else {
-            let wasSeenHi = @seenHi;
-            let curDep = @seenFilterDep || @seenUnliftedPartial || (@seenLo && wasSeenHi);
-            let noPart = !@seenUnliftedPartial;
-            let isTotHf = isTriviallyTotalTerm(hf, rawFns, extraFns, 0);
-            let minIntLit = MkTerm { tspan: hf.tspan, tscm: intScm, tnode: TmLit(LitInt(intToI64(1) << 63)) };
-            if (!hi && !@seenUnliftedPartial && noExtraPre && isTotHf) {
-                let nonEmptyHi = MkTerm { tspan: hf.tspan, tscm: boolScm, tnode: TmBin(OpGt, hf, minIntLit) };
-                stepsRev <- Cons(QbtGuardIndep(nonEmptyHi), @stepsRev)
-            };
-            let nextNe =
-                if (noExtraPre && match innerQVars { Nil -> true, _ -> false } && !@seenUnliftedPartial && isTotHf) {
-                    match @prefixNe {
-                        QpAlwaysTrue ->
-                            if (hi) QpExact(MkTerm { tspan: hf.tspan, tscm: boolScm, tnode: TmLit(LitBool(true)) })
-                            else QpExact(MkTerm { tspan: hf.tspan, tscm: boolScm, tnode: TmBin(OpGt, hf, minIntLit) }),
-                        _ -> QpUnknown,
-                    }
-                } else QpUnknown;
-            prefixNe <- nextNe;
-            stepsRev <- Cons(QbtHi(hf, hi, curDep, noPart, inContractPred, extraPredGuard), @stepsRev);
-            if (wasSeenHi) {
-                if (!hi) seenFilterDep <- true;
-                noteIndepUnlifted(hf)
-            };
-            if (boundTermCanHoist(hf, curDep)) seenHi <- true else seenFilterDep <- true;
-            seenAnyDep <- true
+            if (boundTermCanHoist(bf, curDep)) seenSide <- true else st.qsSeenFilterDep <- true;
+            st.qsSeenAnyDep <- true
         }
     };
     let markGenDep = (t: TaggedTerm) -> {
-        seenAnyDep <- true;
-        seenFilterDep <- true;
-        prefixNe <- QpUnknown;
+        st.qsSeenAnyDep <- true;
+        st.qsSeenFilterDep <- true;
+        st.qsPrefixNe <- QpUnknown;
         noteDepUnlifted(t)
     };
+    let collectRec = (sub: TaggedTerm, inPred: Bool, extraG: Option TaggedTerm, nextDepth: Int) ->
+        collectIntQuantStepsTerm(ctx, sub, qvar, innerQVars, rawFns, extraFns, st, inPred, extraG, nextDepth);
     match cond.tnode {
         TmBin(OpAnd, l, r) -> {
-            collectIntQuantStepsTerm(ctx, l, qvar, innerQVars, rawFns, extraFns, seenAnyDep, seenFilterDep, seenLo, seenHi, seenUnliftedPartial, seenUnprovedPriorCall, sawUnprovedPred, prefixNe, inContractPred, extraPredGuard, stepsRev, unfoldDepth);
-            collectIntQuantStepsTerm(ctx, r, qvar, innerQVars, rawFns, extraFns, seenAnyDep, seenFilterDep, seenLo, seenHi, seenUnliftedPartial, seenUnprovedPriorCall, sawUnprovedPred, prefixNe, inContractPred, extraPredGuard, stepsRev, unfoldDepth)
+            collectRec(l, inContractPred, extraPredGuard, unfoldDepth);
+            collectRec(r, inContractPred, extraPredGuard, unfoldDepth)
         },
         TmIf(c, t, el) -> match el.tnode {
             TmLit(LitBool(false)) -> {
-                collectIntQuantStepsTerm(ctx, c, qvar, innerQVars, rawFns, extraFns, seenAnyDep, seenFilterDep, seenLo, seenHi, seenUnliftedPartial, seenUnprovedPriorCall, sawUnprovedPred, prefixNe, inContractPred, extraPredGuard, stepsRev, unfoldDepth);
-                collectIntQuantStepsTerm(ctx, t, qvar, innerQVars, rawFns, extraFns, seenAnyDep, seenFilterDep, seenLo, seenHi, seenUnliftedPartial, seenUnprovedPriorCall, sawUnprovedPred, prefixNe, inContractPred, extraPredGuard, stepsRev, unfoldDepth)
+                collectRec(c, inContractPred, extraPredGuard, unfoldDepth);
+                collectRec(t, inContractPred, extraPredGuard, unfoldDepth)
             },
             _ ->
-                if (!termMentionsAnyBound(cond, forbidVars, Nil)) {
-                    pushIndepGuardIfSafe(cond)
-                } else {
-                    markGenDep(cond)
-                },
+                if (!termMentionsAnyBound(cond, forbidVars, Nil)) pushIndepGuardIfSafe(cond)
+                else markGenDep(cond),
         },
         TmBin(op, l, r) -> {
             let lIsVar = match l.tnode { TmVar(v) -> v == qvar && !listContainsStr(innerQVars, v), _ -> false };
             let rIsVar = match r.tnode { TmVar(v) -> v == qvar && !listContainsStr(innerQVars, v), _ -> false };
             if (lIsVar && !termMentionsAnyBound(r, forbidVars, Nil)) {
                 match op {
-                    OpGe -> recordLoStep(r, false),
-                    OpGt -> recordLoStep(r, true),
-                    OpLt -> recordHiStep(r, false),
-                    OpLe -> recordHiStep(r, true),
+                    OpGe -> recordBoundStep(true, r, false),
+                    OpGt -> recordBoundStep(true, r, true),
+                    OpLt -> recordBoundStep(false, r, false),
+                    OpLe -> recordBoundStep(false, r, true),
                     _ -> markGenDep(cond),
                 }
             } else if (rIsVar && !termMentionsAnyBound(l, forbidVars, Nil)) {
                 match op {
-                    OpLe -> recordLoStep(l, false),
-                    OpLt -> recordLoStep(l, true),
-                    OpGt -> recordHiStep(l, false),
-                    OpGe -> recordHiStep(l, true),
+                    OpLe -> recordBoundStep(true, l, false),
+                    OpLt -> recordBoundStep(true, l, true),
+                    OpGt -> recordBoundStep(false, l, false),
+                    OpGe -> recordBoundStep(false, l, true),
                     _ -> markGenDep(cond),
                 }
             } else if (!termMentionsAnyBound(cond, forbidVars, Nil)) {
                 pushIndepGuardIfSafe(cond)
             } else {
                 match tryExtractScaledVarStep(cond.tspan, op, l, r, qvar, innerQVars, rawFns, extraFns) {
-                    Some((isLoScaled, bndTerm, flagB)) ->
-                        if (isLoScaled) recordLoStep(bndTerm, flagB)
-                        else recordHiStep(bndTerm, flagB),
+                    Some((isLoScaled, bndTerm, flagB)) -> recordBoundStep(isLoScaled, bndTerm, flagB),
                     None -> {
                         let extraSteps = tryExtractExtraBitOrEqSteps(cond.tspan, op, l, r, qvar, innerQVars, rawFns, extraFns);
                         match extraSteps {
                             Cons(_, _) -> {
                                 forEach(extraSteps, (entry: (Bool, TaggedTerm, Bool)) -> {
                                     let (isLoE, bndE, flagE) = entry;
-                                    if (isLoE) recordLoStep(bndE, flagE)
-                                    else recordHiStep(bndE, flagE)
+                                    recordBoundStep(isLoE, bndE, flagE)
                                 });
-                                seenFilterDep <- true;
-                                prefixNe <- QpUnknown
+                                st.qsSeenFilterDep <- true;
+                                st.qsPrefixNe <- QpUnknown
                             },
                             Nil -> {
                                 let nextPrefixNe =
-                                    if (!@seenUnliftedPartial && noExtraPre && match innerQVars { Nil -> true, _ -> false } && isTriviallyTotalTerm(cond, rawFns, extraFns, 0)) {
-                                        pushImpliedTotalBitGuards(cond, forbidVars, rawFns, stepsRev);
-                                        extractBitMaskZeroCmpNe(cond, @prefixNe, qvar, innerQVars, forbidVars, rawFns, extraFns)
+                                    if (!@st.qsSeenUnliftedPartial && noExtraPre && match innerQVars { Nil -> true, _ -> false } && isTriviallyTotalTerm(cond, rawFns, extraFns, 0)) {
+                                        pushImpliedTotalBitGuards(cond, forbidVars, rawFns, extraFns, st.qsStepsRev);
+                                        extractBitMaskZeroCmpNe(cond, @st.qsPrefixNe, qvar, innerQVars, forbidVars, rawFns, extraFns)
                                     } else QpUnknown;
                                 markGenDep(cond);
-                                prefixNe <- nextPrefixNe
+                                st.qsPrefixNe <- nextPrefixNe
                             },
                         }
                     },
@@ -1690,16 +1554,10 @@ def collectIntQuantStepsTerm(
                         (Nil, Some(sub)) ->
                             if (!termHasLoopOrCls(fd.fnBody) && isTriviallyTotalTerm(fd.fnBody, rawFns, extraFns, 0) && all(args, a -> isTriviallyTotalTerm(a, rawFns, extraFns, 0))) {
                                 let inl = substCaptureFreeTerm(ctx, fd.fnBody, sub, Nil);
-                                collectIntQuantStepsTerm(ctx, inl, qvar, innerQVars, rawFns, extraFns, seenAnyDep, seenFilterDep, seenLo, seenHi, seenUnliftedPartial, seenUnprovedPriorCall, sawUnprovedPred, prefixNe, inContractPred, extraPredGuard, stepsRev, unfoldDepth + 1)
-                            } else if (@seenLo && @seenHi) {
-                                // Finite covering `[Lo, Hi]` is ALREADY established before this contracted call:
-                                // lock `[Lo, Hi]` (`seenUnprovedPriorCall = true`) so no subsequent bound can shrink
-                                // `[Lo, Hi]` and skip reachable contract checks (fixing Round 9 P1 `helper_prefix`)!
+                                collectRec(inl, inContractPred, extraPredGuard, unfoldDepth + 1)
+                            } else if (@st.qsSeenLo && @st.qsSeenHi) {
                                 markGenDep(cond)
                             } else {
-                                // Contracted predicate helper (`below(i, cap)`): ONLY narrow enumeration from `coreB` when
-                                // EVERY `requires`/`decreases` is binder-free (guarded in `extraAcc`) AND EVERY `ensures`
-                                // is proved tautologically true & total for ALL `qvar: Int` (never omitting unproved checks!).
                                 let (reqs, decs, coreB, ensOk, ensConds) = stripFnContractParts(fd.fnBody);
                                 let subCoreB = substCaptureFreeTerm(ctx, coreB, sub, Nil);
                                 if (ensOk && !termHasLoopOrCls(coreB) && isTriviallyTotalTerm(subCoreB, rawFns, extraFns, 0) && all(args, a -> isTriviallyTotalTerm(a, rawFns, extraFns, 0))) {
@@ -1732,21 +1590,16 @@ def collectIntQuantStepsTerm(
                                             isTriviallyTotalTerm(ecSub, rawFns, extraFns, 0) && isTautologyBoolTerm(inlinePureLetsTerm(ecSub, Nil))
                                         });
                                     if (allSafe) {
-                                        collectIntQuantStepsTerm(ctx, subCoreB, qvar, innerQVars, rawFns, extraFns, seenAnyDep, seenFilterDep, seenLo, seenHi, seenUnliftedPartial, seenUnprovedPriorCall, sawUnprovedPred, prefixNe, true, @extraAcc, stepsRev, unfoldDepth + 1);
+                                        collectRec(subCoreB, true, @extraAcc, unfoldDepth + 1);
                                         let hasPendingPreCheck = match @extraAcc { Some(_) -> true, None -> false };
-                                        // Only lock `seenUnprovedPriorCall` / `seenUnliftedPartial` when an own or inherited
-                                        // runtime precondition (`requires`/`decreases` in `extraAcc`) still awaits execution;
-                                        // a pure total filter predicate whose `ensures` are all proved tautologies (e.g.
-                                        // `even(i)` in `0 <= i && even(i) && i < 4`) has zero unproved obligations and must
-                                        // allow subsequent explicit bounds to participate (fixing Round 10 P2 `total_filter`)!
                                         if (hasPendingPreCheck) {
-                                            seenUnprovedPriorCall <- true;
-                                            seenUnliftedPartial <- true;
-                                            prefixNe <- QpUnknown
+                                            st.qsSeenUnprovedPriorCall <- true;
+                                            st.qsSeenUnliftedPartial <- true;
+                                            st.qsPrefixNe <- QpUnknown
                                         };
-                                        seenAnyDep <- true
+                                        st.qsSeenAnyDep <- true
                                     } else {
-                                        sawUnprovedPred <- true;
+                                        st.qsSawUnprovedPred <- true;
                                         markGenDep(cond)
                                     }
                                 } else {
@@ -1765,12 +1618,12 @@ def collectIntQuantStepsTerm(
                 pushIndepGuardIfSafe(cond)
             } else {
                 let nextPrefixNe =
-                    if (!@seenUnliftedPartial && noExtraPre && match innerQVars { Nil -> true, _ -> false } && isTriviallyTotalTerm(cond, rawFns, extraFns, 0)) {
-                        pushImpliedTotalBitGuards(cond, forbidVars, rawFns, stepsRev);
-                        extractBitMaskZeroCmpNe(cond, @prefixNe, qvar, innerQVars, forbidVars, rawFns, extraFns)
+                    if (!@st.qsSeenUnliftedPartial && noExtraPre && match innerQVars { Nil -> true, _ -> false } && isTriviallyTotalTerm(cond, rawFns, extraFns, 0)) {
+                        pushImpliedTotalBitGuards(cond, forbidVars, rawFns, extraFns, st.qsStepsRev);
+                        extractBitMaskZeroCmpNe(cond, @st.qsPrefixNe, qvar, innerQVars, forbidVars, rawFns, extraFns)
                     } else QpUnknown;
                 markGenDep(cond);
-                prefixNe <- nextPrefixNe
+                st.qsPrefixNe <- nextPrefixNe
             },
     }
 }
@@ -1783,15 +1636,7 @@ def peelAndCollectIntQuantStepsTerm(
     innerQVars: List String,
     rawFns: Map String FunDef,
     extraFns: Map String FunDef,
-    seenAnyDep: Cell Bool,
-    seenFilterDep: Cell Bool,
-    seenLo: Cell Bool,
-    seenHi: Cell Bool,
-    seenUnliftedPartial: Cell Bool,
-    seenUnprovedPriorCall: Cell Bool,
-    sawUnprovedPred: Cell Bool,
-    prefixNe: Cell QuantPrefixNe,
-    stepsRev: Cell (List QuantBoundStepTerm)
+    st: QuantStepState
 ): Void = {
     let nestedOpt: Option (String, TaggedTerm) = match body.tnode {
         TmApplyDir(vd, Cons(qv, Cons(qb, Nil))) ->
@@ -1807,30 +1652,30 @@ def peelAndCollectIntQuantStepsTerm(
         Some((ivName, innerB)) ->
             if (ivName == qvar) ()
             else {
-                if (@seenAnyDep) prefixNe <- QpUnknown;
-                peelAndCollectIntQuantStepsTerm(ctx, isForall, innerB, qvar, Cons(ivName, innerQVars), rawFns, extraFns, seenAnyDep, seenFilterDep, seenLo, seenHi, seenUnliftedPartial, seenUnprovedPriorCall, sawUnprovedPred, prefixNe, stepsRev)
+                if (@st.qsSeenAnyDep) st.qsPrefixNe <- QpUnknown;
+                peelAndCollectIntQuantStepsTerm(ctx, isForall, innerB, qvar, Cons(ivName, innerQVars), rawFns, extraFns, st)
             },
         None ->
             if (isForall) {
                 match body.tnode {
                     TmIf(guardT, thT, elT) -> match elT.tnode {
                         TmLit(LitBool(true)) -> {
-                            collectIntQuantStepsTerm(ctx, guardT, qvar, innerQVars, rawFns, extraFns, seenAnyDep, seenFilterDep, seenLo, seenHi, seenUnliftedPartial, seenUnprovedPriorCall, sawUnprovedPred, prefixNe, false, None, stepsRev, 0);
-                            peelAndCollectIntQuantStepsTerm(ctx, true, thT, qvar, innerQVars, rawFns, extraFns, seenAnyDep, seenFilterDep, seenLo, seenHi, seenUnliftedPartial, seenUnprovedPriorCall, sawUnprovedPred, prefixNe, stepsRev)
+                            collectIntQuantStepsTerm(ctx, guardT, qvar, innerQVars, rawFns, extraFns, st, false, None, 0);
+                            peelAndCollectIntQuantStepsTerm(ctx, true, thT, qvar, innerQVars, rawFns, extraFns, st)
                         },
                         _ -> (),
                     },
                     TmBin(OpOr, negG, thT) -> match negG.tnode {
                         TmUn(UnNot, guardT) -> {
-                            collectIntQuantStepsTerm(ctx, guardT, qvar, innerQVars, rawFns, extraFns, seenAnyDep, seenFilterDep, seenLo, seenHi, seenUnliftedPartial, seenUnprovedPriorCall, sawUnprovedPred, prefixNe, false, None, stepsRev, 0);
-                            peelAndCollectIntQuantStepsTerm(ctx, true, thT, qvar, innerQVars, rawFns, extraFns, seenAnyDep, seenFilterDep, seenLo, seenHi, seenUnliftedPartial, seenUnprovedPriorCall, sawUnprovedPred, prefixNe, stepsRev)
+                            collectIntQuantStepsTerm(ctx, guardT, qvar, innerQVars, rawFns, extraFns, st, false, None, 0);
+                            peelAndCollectIntQuantStepsTerm(ctx, true, thT, qvar, innerQVars, rawFns, extraFns, st)
                         },
                         _ -> (),
                     },
                     _ -> (),
                 }
             } else {
-                collectIntQuantStepsTerm(ctx, body, qvar, innerQVars, rawFns, extraFns, seenAnyDep, seenFilterDep, seenLo, seenHi, seenUnliftedPartial, seenUnprovedPriorCall, sawUnprovedPred, prefixNe, false, None, stepsRev, 0)
+                collectIntQuantStepsTerm(ctx, body, qvar, innerQVars, rawFns, extraFns, st, false, None, 0)
             },
     }
 }
@@ -1908,17 +1753,19 @@ def lowerQuantifierTermForCheck(
                     mkTerm(sp, boolTy, TmBlock([wLoop, getR()]))))
         },
         TyCon("Int") -> {
-            let stepsRev: Cell (List QuantBoundStepTerm) = cell Nil;
-            let seenAnyDep = cell false;
-            let seenFilterDep = cell false;
-            let seenLo = cell false;
-            let seenHi = cell false;
-            let seenUnliftedPartial = cell false;
-            let seenUnprovedPriorCall = cell false;
-            let sawUnprovedPred = cell false;
-            let prefixNe: Cell QuantPrefixNe = cell QpAlwaysTrue;
-            peelAndCollectIntQuantStepsTerm(ctx, isForall, qbodyRaw, vd.vname, Nil, cctx.clRawFns, cctx.clExtraFns, seenAnyDep, seenFilterDep, seenLo, seenHi, seenUnliftedPartial, seenUnprovedPriorCall, sawUnprovedPred, prefixNe, stepsRev);
-            let steps = listRev(@stepsRev);
+            let st = QuantStepState {
+                qsSeenAnyDep: cell false,
+                qsSeenFilterDep: cell false,
+                qsSeenLo: cell false,
+                qsSeenHi: cell false,
+                qsSeenUnliftedPartial: cell false,
+                qsSeenUnprovedPriorCall: cell false,
+                qsSawUnprovedPred: cell false,
+                qsPrefixNe: cell QpAlwaysTrue,
+                qsStepsRev: cell Nil,
+            };
+            peelAndCollectIntQuantStepsTerm(ctx, isForall, qbodyRaw, vd.vname, Nil, cctx.clRawFns, cctx.clExtraFns, st);
+            let steps = listRev(@st.qsStepsRev);
             let loPick: Cell (Option (Int, TaggedTerm, Bool, Bool, Option TaggedTerm, Bool, Bool)) = cell None;
             let hiPick: Cell (Option (Int, TaggedTerm, Bool, Bool, Option TaggedTerm, Bool, Bool)) = cell None;
             let sawAnyLo = cell false;
@@ -1948,8 +1795,6 @@ def lowerQuantifierTermForCheck(
                             pickCell <- Some((k, bf, bFlag, true, Some(fg), noPart, fromPred))
                         }),
                     Some((_, _, _, _, _, _, prevFromPred)) ->
-                        // Prefer a direct total bound (`!fromPred && isTot`) over a narrowed predicate bound
-                        // (`prevFromPred`) so all reachable calls to the predicate execute!
                         if (prevFromPred && !fromPred && isTot) {
                             pickCell <- Some((k, bf, bFlag, false, None, noPart, false))
                         },
@@ -1959,8 +1804,8 @@ def lowerQuantifierTermForCheck(
             forEach(steps, stp -> {
                 let k = @sIdx;
                 match stp {
-                    QbtLo(lf, ls, depB, noPart, fromPred, extraGOpt) -> pickBound(loPick, sawAnyLo, k, lf, ls, depB, noPart, fromPred, extraGOpt),
-                    QbtHi(hf, hi, depB, noPart, fromPred, extraGOpt) -> pickBound(hiPick, sawAnyHi, k, hf, hi, depB, noPart, fromPred, extraGOpt),
+                    QbtBound(isLo, bf, bFlag, depB, noPart, fromPred, extraGOpt) ->
+                        pickBound(if (isLo) loPick else hiPick, if (isLo) sawAnyLo else sawAnyHi, k, bf, bFlag, depB, noPart, fromPred, extraGOpt),
                     QbtGuardIndep(_) -> (),
                 };
                 sIdx <- k + 1
@@ -2054,10 +1899,10 @@ def lowerQuantifierTermForCheck(
                         else {
                             if (k == loIdx) {
                                 let lfUse = if (reuseSameEndpoint && hiIdx < loIdx) hiVar else loRaw;
-                                selectedRev <- Cons(QbtLo(lfUse, loStrict0, loGuarded, loNoPart, loFromPred, None), @selectedRev)
+                                selectedRev <- Cons(QbtBound(true, lfUse, loStrict0, loGuarded, loNoPart, loFromPred, None), @selectedRev)
                             } else if (k == hiIdx) {
                                 let hfUse = if (reuseSameEndpoint && loIdx < hiIdx) loVar else hiRaw;
-                                selectedRev <- Cons(QbtHi(hfUse, hiIncl0, hiGuarded, hiNoPart, hiFromPred, None), @selectedRev)
+                                selectedRev <- Cons(QbtBound(false, hfUse, hiIncl0, hiGuarded, hiNoPart, hiFromPred, None), @selectedRev)
                             } else match stItem {
                                 QbtGuardIndep(gf) -> selectedRev <- Cons(QbtGuardIndep(gf), @selectedRev),
                                 _ -> (),
@@ -2082,38 +1927,29 @@ def lowerQuantifierTermForCheck(
                                     mkLetTerm(sp, flagName, boolTy, flagLit, innerBody))),
                     };
                     foldl(@selectedRev, loopInner, (acc, wStep) -> match wStep {
-                        QbtLo(lf, lStrict, lGuarded, lNoPart, _, _) -> {
-                            let lt = lowerContractsInTerm(cctx, lf);
-                            let lStrLit = mkBoolLit(sp, lStrict);
-                            let innerAfterLo = if (lNoPart) {
-                                // If `i > 2147483647` (`INT32_MAX`), NO `Int` satisfies the lower bound, so
-                                // short-circuit immediately before evaluating any subsequent upper bound!
-                                let loExcludesAll = mkBoolBin(sp, OpAnd, loOkVar, mkBoolBin(sp, OpAnd, loStrVar, mkBoolBin(sp, OpEq, loVar, maxIntLit)));
-                                mkIfTerm(sp, boolTy, loExcludesAll, vacuousLit, acc)
+                        QbtBound(isLo, bf, bFlag, bGuarded, bNoPart, _, _) -> {
+                            let bt = lowerContractsInTerm(cctx, bf);
+                            let flagLit = mkBoolLit(sp, bFlag);
+                            let (okNm, okV, bndNm, bndV, flagNm, flagV, safeGOpt, exclFlagCond, exclLim, fbVal, fbFlag) =
+                                if (isLo) (loOkName, loOkVar, loName, loVar, loStrName, loStrVar, loSafeGOpt, loStrVar, maxIntLit, minIntLit, falseTerm)
+                                else (hiOkName, hiOkVar, hiName, hiVar, hiIncName, hiIncVar, hiSafeGOpt, mkNotTerm(sp, hiIncVar), minIntLit, maxIntLit, trueTerm);
+                            let innerAfter = if (bNoPart) {
+                                let excludesAll = mkBoolBin(sp, OpAnd, okV, mkBoolBin(sp, OpAnd, exclFlagCond, mkBoolBin(sp, OpEq, bndV, exclLim)));
+                                mkIfTerm(sp, boolTy, excludesAll, vacuousLit, acc)
                             } else acc;
-                            wrapBoundLets(loOkName, loOkVar, loName, loStrName, lt, lStrLit, lGuarded, loSafeGOpt, minIntLit, falseTerm, innerAfterLo)
-                        },
-                        QbtHi(hf, hIncl, hGuarded, hNoPart, _, _) -> {
-                            let ht = lowerContractsInTerm(cctx, hf);
-                            let hIncLit = mkBoolLit(sp, hIncl);
-                            let innerAfterHi = if (hNoPart) {
-                                // Symmetrically, if `i < -2147483648` (`INT32_MIN`), NO `Int` satisfies the upper bound,
-                                // so short-circuit immediately before evaluating any subsequent lower bound!
-                                let hiExcludesAll = mkBoolBin(sp, OpAnd, hiOkVar, mkBoolBin(sp, OpAnd, mkNotTerm(sp, hiIncVar), mkBoolBin(sp, OpEq, hiVar, minIntLit)));
-                                mkIfTerm(sp, boolTy, hiExcludesAll, vacuousLit, acc)
-                            } else acc;
-                            wrapBoundLets(hiOkName, hiOkVar, hiName, hiIncName, ht, hIncLit, hGuarded, hiSafeGOpt, maxIntLit, trueTerm, innerAfterHi)
+                            let _ = flagV;
+                            wrapBoundLets(okNm, okV, bndNm, flagNm, bt, flagLit, bGuarded, safeGOpt, fbVal, fbFlag, innerAfter)
                         },
                         QbtGuardIndep(gf) -> mkIfTerm(sp, boolTy, lowerContractsInTerm(cctx, gf), acc, vacuousLit),
                     })
                 },
                 _ ->
-                    if ((@sawAnyLo && @sawAnyHi) || @sawUnprovedPred) recordUnsafeDepBoundCheckErr(ctx, sp, isForall, vd)
+                    if ((@sawAnyLo && @sawAnyHi) || @st.qsSawUnprovedPred) recordUnsafeDepBoundCheckErr(ctx, sp, isForall, vd)
                     else recordUnboundedQuantCheckErr(ctx, sp, isForall, vd),
             }
         },
         _ -> {
-            let (hOpt, targs) = kAdtHeadAndArgs(bty);
+            let (hOpt, targs) = adtHeadAndArgs(bty);
             let enumVariantsOpt: Option (String, List VariantInfo) = match hOpt {
                 Some(adtNm) -> match mapGet(ctx.kAdtReg, adtNm) {
                     Some(ainfo) -> match ainfo.variants {
@@ -2175,30 +2011,19 @@ def isCorePtrSingleField(ts: List Type, tps: List String, targs: List Type): Boo
     _ -> false,
 }
 
-def coreTypeHeadName(ty: Type): String = match ty {
-    TyCon(n) -> n,
-    TyComp(b, _) -> coreTypeHeadName(b),
-    _ -> "",
-}
-
-def coreTypeArgsRec(ty: Type, acc: List Type): List Type = match ty {
-    TyComp(b, a) -> coreTypeArgsRec(b, Cons(a, acc)),
-    _ -> acc,
-}
-
-def isCoreNullNicheAdtType(adtReg: Map String AdtInfo, ty: Type): Bool = {
-    let base = coreTypeHeadName(ty);
-    let targs = coreTypeArgsRec(ty, Nil);
-    match mapGet(adtReg, base) {
-        Some(ai) if (!ai.isCStruct) -> match ai.variants {
-            Cons(v0, Cons(v1, Nil)) ->
-                (match v0.fieldTypes { Nil -> true, _ -> false } && isCorePtrSingleField(v1.fieldTypes, ai.typeParams, targs))
-                || (match v1.fieldTypes { Nil -> true, _ -> false } && isCorePtrSingleField(v0.fieldTypes, ai.typeParams, targs)),
+def isCoreNullNicheAdtType(adtReg: Map String AdtInfo, ty: Type): Bool =
+    match adtHeadAndArgs(ty) {
+        (Some(base), targs) -> match mapGet(adtReg, base) {
+            Some(ai) if (!ai.isCStruct) -> match ai.variants {
+                Cons(v0, Cons(v1, Nil)) ->
+                    (match v0.fieldTypes { Nil -> true, _ -> false } && isCorePtrSingleField(v1.fieldTypes, ai.typeParams, targs))
+                    || (match v1.fieldTypes { Nil -> true, _ -> false } && isCorePtrSingleField(v0.fieldTypes, ai.typeParams, targs)),
+                _ -> false,
+            },
             _ -> false,
         },
         _ -> false,
     }
-}
 
 def freshNullCheckName(cctx: CheckLowerCtx, prefix: String): String = {
     let id = @cctx.clKCtx.kCount;
@@ -2207,13 +2032,11 @@ def freshNullCheckName(cctx: CheckLowerCtx, prefix: String): String = {
 }
 
 def mkPtrNonNullCheckCond(sp: Span, pVar: TaggedTerm): TaggedTerm = {
-    let boolScm = ScmMono(TyCon("Bool"));
     let isNullVd = MkVarDecl {
         vname: "$gs$ptr_is_null",
         vscm: ScmMono(TyArr(TyCon("Pure"), [TyCon("Ptr")], TyCon("Bool"))),
     };
-    let isNullCall = MkTerm { tspan: sp, tscm: boolScm, tnode: TmApplyDir(isNullVd, [pVar]) };
-    MkTerm { tspan: sp, tscm: boolScm, tnode: TmUn(UnNot, isNullCall) }
+    mkNotTerm(sp, mkTerm(sp, TyCon("Bool"), TmApplyDir(isNullVd, [pVar])))
 }
 
 def wrapLetBindingsInOrder(sp: Span, scm: Scheme, bindings: List (VarDecl, TaggedTerm), body: TaggedTerm): TaggedTerm = match bindings {
@@ -2224,6 +2047,15 @@ def wrapLetBindingsInOrder(sp: Span, scm: Scheme, bindings: List (VarDecl, Tagge
         tnode: TmLet(bvd, bval, wrapLetBindingsInOrder(sp, scm, rest, body)),
     },
 }
+
+def wrapCheckedCall(
+    sp: Span,
+    scm: Scheme,
+    bindings: List (VarDecl, TaggedTerm),
+    checks: List TaggedTerm,
+    call: TaggedTerm
+): TaggedTerm =
+    wrapLetBindingsInOrder(sp, scm, bindings, MkTerm { tspan: sp, tscm: scm, tnode: TmBlock(listAppend(checks, [call])) })
 
 def bindArgsInOrder(cctx: CheckLowerCtx, sp: Span, lArgs: List TaggedTerm): (List (VarDecl, TaggedTerm), List TaggedTerm) = {
     let bindsRev = cell Nil;
@@ -2297,25 +2129,15 @@ def lowerContractsInTerm(cctx: CheckLowerCtx, t: TaggedTerm): TaggedTerm = {
                             let offVar = MkTerm { tspan: sp, tscm: offTerm.tscm, tnode: TmVar(offName) };
                             let zeroOff =
                                 if (nm == "ptrOffset64")
-                                    MkTerm {
-                                        tspan: sp,
-                                        tscm: ScmMono(TyCon("Int64")),
-                                        tnode: TmApplyDir(
-                                            MkVarDecl { vname: "intToI64", vscm: ScmMono(TyArr(TyCon("Pure"), [TyCon("Int")], TyCon("Int64"))) },
-                                            [MkTerm { tspan: sp, tscm: ScmMono(TyCon("Int")), tnode: TmLit(LitInt(intToI64(0))) }]
-                                        ),
-                                    }
-                                else MkTerm { tspan: sp, tscm: ScmMono(TyCon("Int")), tnode: TmLit(LitInt(intToI64(0))) };
-                            let offIsZero = MkTerm { tspan: sp, tscm: ScmMono(TyCon("Bool")), tnode: TmBin(OpEq, offVar, zeroOff) };
-                            let cond = MkTerm { tspan: sp, tscm: ScmMono(TyCon("Bool")), tnode: TmBin(OpOr, mkPtrNonNullCheckCond(sp, pVar), offIsZero) };
+                                    mkTerm(sp, TyCon("Int64"), TmApplyDir(
+                                        MkVarDecl { vname: "intToI64", vscm: ScmMono(TyArr(TyCon("Pure"), [TyCon("Int")], TyCon("Int64"))) },
+                                        [mkIntLitI(sp, 0)]
+                                    ))
+                                else mkIntLitI(sp, 0);
+                            let cond = mkBoolBin(sp, OpOr, mkPtrNonNullCheckCond(sp, pVar), mkBoolBin(sp, OpEq, offVar, zeroOff));
                             let chk = mkContractCheckTerm(sp, "non-null " + nm, cond);
                             let call = MkTerm { tspan: sp, tscm: scm, tnode: TmApplyDir(vd, [pVar, offVar]) };
-                            let body = MkTerm { tspan: sp, tscm: scm, tnode: TmBlock([chk, call]) };
-                            MkTerm {
-                                tspan: sp,
-                                tscm: scm,
-                                tnode: TmLet(pVd, pTerm, MkTerm { tspan: sp, tscm: scm, tnode: TmLet(offVd, offTerm, body) }),
-                            }
+                            wrapCheckedCall(sp, scm, [(pVd, pTerm), (offVd, offTerm)], [chk], call)
                         },
                         _ -> MkTerm { tspan: sp, tscm: scm, tnode: TmApplyDir(vd, lArgs) },
                     }
@@ -2327,8 +2149,7 @@ def lowerContractsInTerm(cctx: CheckLowerCtx, t: TaggedTerm): TaggedTerm = {
                             let chkDst = mkContractCheckTerm(sp, "non-null " + nm + " dst", mkPtrNonNullCheckCond(sp, dstVar));
                             let chkSrc = mkContractCheckTerm(sp, "non-null " + nm + " src", mkPtrNonNullCheckCond(sp, srcVar));
                             let call = MkTerm { tspan: sp, tscm: scm, tnode: TmApplyDir(vd, argVars) };
-                            let body = MkTerm { tspan: sp, tscm: scm, tnode: TmBlock([chkDst, chkSrc, call]) };
-                            wrapLetBindingsInOrder(sp, scm, binds, body)
+                            wrapCheckedCall(sp, scm, binds, [chkDst, chkSrc], call)
                         },
                         _ -> MkTerm { tspan: sp, tscm: scm, tnode: TmApplyDir(vd, lArgs) },
                     }
@@ -2339,8 +2160,7 @@ def lowerContractsInTerm(cctx: CheckLowerCtx, t: TaggedTerm): TaggedTerm = {
                         Cons(pVar, _) -> {
                             let chk = mkContractCheckTerm(sp, "non-null " + nm, mkPtrNonNullCheckCond(sp, pVar));
                             let call = MkTerm { tspan: sp, tscm: scm, tnode: TmApplyDir(vd, argVars) };
-                            let body = MkTerm { tspan: sp, tscm: scm, tnode: TmBlock([chk, call]) };
-                            wrapLetBindingsInOrder(sp, scm, binds, body)
+                            wrapCheckedCall(sp, scm, binds, [chk], call)
                         },
                         Nil -> MkTerm { tspan: sp, tscm: scm, tnode: TmApplyDir(vd, lArgs) },
                     }
@@ -2465,40 +2285,13 @@ def isContractEnsuresPostBody(resName: String, postBody: TaggedTerm): Bool = mat
 }
 
 def decomposeFnContractsForTailRec(body: TaggedTerm): (List TaggedTerm, List TaggedTerm, TaggedTerm, Option (VarDecl, TaggedTerm)) = {
-    let splitEns = (cand: TaggedTerm) -> match cand.tnode {
+    let (reqs, decs, cand) = splitFnContractHeader(body);
+    let (valT, ensOpt) = match cand.tnode {
         TmLet(vd, valT, ensAfter) if (vd.vname == "__gs_res" && isContractEnsuresPostBody(vd.vname, ensAfter)) ->
             (valT, Some((vd, ensAfter))),
         _ -> (cand, None),
     };
-    match body.tnode {
-        TmBlock(stmts) -> {
-            let reqsRev: Cell (List TaggedTerm) = cell Nil;
-            let decsRev: Cell (List TaggedTerm) = cell Nil;
-            let restRev: Cell (List TaggedTerm) = cell Nil;
-            let inHdr = cell true;
-            forEach(stmts, (st: TaggedTerm) -> {
-                let isHdr = if (@inHdr) {
-                    match st.tnode {
-                        TmApplyDir(vd, _) if (vd.vname == "__gs_requires") -> { reqsRev <- Cons(st, @reqsRev); true },
-                        TmApplyDir(vd, _) if (vd.vname == "__gs_decreases") -> { decsRev <- Cons(st, @decsRev); true },
-                        _ -> { inHdr <- false; false },
-                    }
-                } else false;
-                if (!isHdr) restRev <- Cons(st, @restRev)
-            });
-            let rest = listRev(@restRev);
-            let cand = match rest {
-                Cons(single, Nil) -> single,
-                _ -> MkTerm { tspan: body.tspan, tscm: body.tscm, tnode: TmBlock(rest) },
-            };
-            let (valT, ensOpt) = splitEns(cand);
-            (listRev(@reqsRev), listRev(@decsRev), valT, ensOpt)
-        },
-        _ -> {
-            let (valT, ensOpt) = splitEns(body);
-            (Nil, Nil, valT, ensOpt)
-        },
-    }
+    (reqs, decs, valT, ensOpt)
 }
 
 def hasSelfTailCall(fnName: String, expectedArity: Int, t: TaggedTerm): Bool = match t.tnode {
@@ -2525,25 +2318,25 @@ def findNullaryVariantTag(variants: List VariantInfo): Option Int = match varian
 }
 
 def mkDummyDirectTerm(sp: Span, ty: Type, adtReg: Map String AdtInfo): Option TaggedTerm = match ty {
-    TyVoid -> Some(MkTerm { tspan: sp, tscm: ScmMono(TyVoid), tnode: TmLit(LitUnit) }),
+    TyVoid -> Some(mkUnitTerm(sp)),
     TyCon(nm) ->
-        if (nm == "Int") Some(MkTerm { tspan: sp, tscm: ScmMono(ty), tnode: TmLit(LitInt(intToI64(0))) })
-        else if (nm == "Int32") Some(MkTerm { tspan: sp, tscm: ScmMono(ty), tnode: TmLit(LitInt32(0)) })
-        else if (nm == "Int64") Some(MkTerm { tspan: sp, tscm: ScmMono(ty), tnode: TmLit(LitInt64(intToI64(0))) })
-        else if (nm == "Float") Some(MkTerm { tspan: sp, tscm: ScmMono(ty), tnode: TmLit(LitFloat(0.0)) })
-        else if (nm == "Bool") Some(MkTerm { tspan: sp, tscm: ScmMono(ty), tnode: TmLit(LitBool(false)) })
-        else if (nm == "String") Some(MkTerm { tspan: sp, tscm: ScmMono(ty), tnode: TmLit(LitStr("")) })
-        else if (nm == "Char") Some(MkTerm { tspan: sp, tscm: ScmMono(ty), tnode: TmLit(LitChar(0)) })
+        if (nm == "Int") Some(mkIntLitI(sp, 0))
+        else if (nm == "Int32") Some(mkTerm(sp, ty, TmLit(LitInt32(0))))
+        else if (nm == "Int64") Some(mkTerm(sp, ty, TmLit(LitInt64(intToI64(0)))))
+        else if (nm == "Float") Some(mkTerm(sp, ty, TmLit(LitFloat(0.0))))
+        else if (nm == "Bool") Some(mkBoolLit(sp, false))
+        else if (nm == "String") Some(mkTerm(sp, ty, TmLit(LitStr(""))))
+        else if (nm == "Char") Some(mkTerm(sp, ty, TmLit(LitChar(0))))
         else match mapGet(adtReg, nm) {
             Some(ainfo) -> mapOption(findNullaryVariantTag(ainfo.variants), tg ->
-                MkTerm { tspan: sp, tscm: ScmMono(ty), tnode: TmMakeData(nm, tg, Nil, Nil, Nil) }
+                mkTerm(sp, ty, TmMakeData(nm, tg, Nil, Nil, Nil))
             ),
             None -> None,
         },
-    TyComp(_, _) -> match kAdtHeadAndArgs(ty) {
+    TyComp(_, _) -> match adtHeadAndArgs(ty) {
         (Some(adtNm), targs) -> match mapGet(adtReg, adtNm) {
             Some(ainfo) -> mapOption(findNullaryVariantTag(ainfo.variants), tg ->
-                MkTerm { tspan: sp, tscm: ScmMono(ty), tnode: TmMakeData(adtNm, tg, Nil, Nil, targs) }
+                mkTerm(sp, ty, TmMakeData(adtNm, tg, Nil, Nil, targs))
             ),
             None -> None,
         },
@@ -2641,23 +2434,15 @@ def rewriteTailSelfCalls(
         TmApplyDir(vd, args) if (vd.vname == fnName && listLen(args) == listLen(paramCells)) -> {
             let tmpsRev: Cell (List (VarDecl, TaggedTerm)) = cell Nil;
             let setsRev: Cell (List TaggedTerm) = cell Nil;
-            let ca = cell args;
-            let cp = cell paramCells;
-            while (match (@ca, @cp) { (Cons(_, _), Cons(_, _)) -> true, _ -> false }) {
-                match (@ca, @cp) {
-                    (Cons(argT, ra), Cons((cellVd, pTy), rp)) -> {
-                        let tmpNm = "__tr_arg_" + intToStr(kUnique(ctx));
-                        let tmpVd = MkVarDecl { vname: tmpNm, vscm: ScmMono(pTy) };
-                        let tmpVar = MkTerm { tspan: sp, tscm: ScmMono(pTy), tnode: TmVar(tmpNm) };
-                        let cellVar = MkTerm { tspan: sp, tscm: cellVd.vscm, tnode: TmVar(cellVd.vname) };
-                        tmpsRev <- Cons((tmpVd, argT), @tmpsRev);
-                        setsRev <- Cons(mkTrCellSet(sp, pTy, cellVar, tmpVar), @setsRev);
-                        ca <- ra;
-                        cp <- rp
-                    },
-                    _ -> (),
-                }
-            };
+            forEachZip(args, paramCells, (argT: TaggedTerm, cellEntry: (VarDecl, Type)) -> {
+                let (cellVd, pTy) = cellEntry;
+                let tmpNm = "__tr_arg_" + intToStr(kUnique(ctx));
+                let tmpVd = MkVarDecl { vname: tmpNm, vscm: ScmMono(pTy) };
+                let tmpVar = mkVarTerm(sp, pTy, tmpNm);
+                let cellVar = MkTerm { tspan: sp, tscm: cellVd.vscm, tnode: TmVar(cellVd.vname) };
+                tmpsRev <- Cons((tmpVd, argT), @tmpsRev);
+                setsRev <- Cons(mkTrCellSet(sp, pTy, cellVar, tmpVar), @setsRev)
+            });
             let bodyBlock = match listRev(@setsRev) {
                 Nil -> mkUnitTerm(sp),
                 Cons(single, Nil) -> single,
@@ -2777,20 +2562,12 @@ pub def tryLowerTailRecFn(
                     } else rwBody;
 
                     let loopBodyAcc = cell loopInner;
-                    let revP = cell (listRev(fd.fnParams));
-                    let revC = cell (listRev(paramCells));
-                    while (match (@revP, @revC) { (Cons(_, _), Cons(_, _)) -> true, _ -> false }) {
-                        match (@revP, @revC) {
-                            (Cons(pvd, rp), Cons((cVd, pTy), rc)) -> {
-                                let cVar = MkTerm { tspan: sp, tscm: cVd.vscm, tnode: TmVar(cVd.vname) };
-                                let cGet = mkTrCellGet(sp, pTy, cVar);
-                                loopBodyAcc <- MkTerm { tspan: sp, tscm: voidScm, tnode: TmLet(pvd, cGet, @loopBodyAcc) };
-                                revP <- rp;
-                                revC <- rc
-                            },
-                            _ -> (),
-                        }
-                    };
+                    forEachZip(listRev(fd.fnParams), listRev(paramCells), (pvd: VarDecl, cellEntry: (VarDecl, Type)) -> {
+                        let (cVd, pTy) = cellEntry;
+                        let cVar = MkTerm { tspan: sp, tscm: cVd.vscm, tnode: TmVar(cVd.vname) };
+                        let cGet = mkTrCellGet(sp, pTy, cVar);
+                        loopBodyAcc <- MkTerm { tspan: sp, tscm: voidScm, tnode: TmLet(pvd, cGet, @loopBodyAcc) }
+                    });
 
                     let loopCond = MkTerm {
                         tspan: sp, tscm: ScmMono(boolTy),
@@ -2847,14 +2624,7 @@ pub def tryLowerTailRecFn(
                         None -> loopTerm,
                     };
 
-                    Some(MkFunDef {
-                        fnName: fd.fnName,
-                        fnSpan: fd.fnSpan,
-                        fnScm: fd.fnScm,
-                        fnParams: fd.fnParams,
-                        fnFvs: fd.fnFvs,
-                        fnBody: finalBody,
-                    })
+                    Some(withFunBody(fd, finalBody))
                 },
             }
         },
@@ -2907,18 +2677,8 @@ pub def lowerContractsInProgramFns(
             forEach(fnNames, nm ->
                 forEach(mapGet(fns, nm), (fd: FunDef) -> {
                     ctx.kCount <- 100000 + @ctx.kCount;
-                    let fdToLower = match tryLowerTailRecFn(ctx, fd, true, match mode { ContractCheck -> true, _ -> false }) {
-                        Some(trFd) -> trFd,
-                        None -> fd,
-                    };
-                    mapInsert(outFns, nm, MkFunDef {
-                        fnName: fdToLower.fnName,
-                        fnSpan: fdToLower.fnSpan,
-                        fnScm: fdToLower.fnScm,
-                        fnParams: fdToLower.fnParams,
-                        fnFvs: fdToLower.fnFvs,
-                        fnBody: lowerContractsInTerm(cctx, fdToLower.fnBody),
-                    })
+                    let fdToLower = unwrapOr(tryLowerTailRecFn(ctx, fd, true, match mode { ContractCheck -> true, _ -> false }), fd);
+                    mapInsert(outFns, nm, withFunBody(fdToLower, lowerContractsInTerm(cctx, fdToLower.fnBody)))
                 })
             );
             let outGlobals = listMap(globals, (g: GlobalValDef) -> MkGlobalValDef {
@@ -2938,14 +2698,7 @@ pub def lowerContractsInProgramFns(
                         mapInsert(processedExtra, enm, true);
                         anyNew <- true;
                         forEach(mapGet(cctx.clExtraFns, enm), (efd: FunDef) -> {
-                            mapInsert(outFns, enm, MkFunDef {
-                                fnName: efd.fnName,
-                                fnSpan: efd.fnSpan,
-                                fnScm: efd.fnScm,
-                                fnParams: efd.fnParams,
-                                fnFvs: efd.fnFvs,
-                                fnBody: lowerContractsInTerm(cctx, efd.fnBody),
-                            });
+                            mapInsert(outFns, enm, withFunBody(efd, lowerContractsInTerm(cctx, efd.fnBody)));
                             finalExtraNamesRev <- Cons(enm, @finalExtraNamesRev)
                         })
                     }

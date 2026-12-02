@@ -1,22 +1,21 @@
 // Core IR Data Types, Substitution Helpers, and Contract Term Builders (`core.ir`)
 
-use std.control.{Foldable, forEach, any}
+use std.control.{Foldable, any, all}
 use std.option.{Option, Some, None, mapOption}
-use std.result.{Result, Ok, Err}
-use std.list.{listRev, listAppend, listLen, listMap}
+use std.list.{listAppend, listLen, listMap}
 use std.vec.{Vec}
 use std.map.{Map, mapGet, mapInsert, mapContains}
-use std.str.{intToStr, strStartsWith}
+use std.str.{intToStr, strStartsWith, strJoin}
 use ast.{
     Type, TyVoid, TyVar, TyCon, TyArr, TyTuple, TyComp,
     Scheme, ScmMono, ScmPoly, ScmPolyConstrained, ScmSlot,
-    ConstraintSpec, MkConstraint, schemeBody, listContainsStr, addUniqueStr,
+    ConstraintSpec, schemeBody, listContainsStr, addUniqueStr, assocLookup, forEachZip,
     Lit, LitInt, LitStr, LitUnit,
     BinOp, OpGe,
     UnOp,
     VarDecl, MkVarDecl,
-    Pattern, PatVar, PatTuple, PatCtor, PatStruct, patBoundNames,
-    Span, Plate, eachChild, anyChild, mapChildren
+    Pattern, patBoundNames,
+    Span, Plate, eachChild, anyChild, mapChildren, anyNode, transform
 }
 use infer.{
     VariantInfo, AdtInfo, ConceptInfo, InstanceInfo,
@@ -117,11 +116,7 @@ pub data ScopeRegion {
 }
 
 pub def regionScopeNamed(scopes: List (String, ScopeRegion), name: String): Option ScopeRegion =
-    match scopes {
-        Nil -> None,
-        Cons((binding, scope), rest) -> if (binding == name) Some(scope)
-            else regionScopeNamed(rest, name),
-    }
+    assocLookup(scopes, name)
 
 pub data EscapeInfo {
     MkEscapeInfo {
@@ -177,64 +172,59 @@ pub def mkInst(fnName: String, targs: List Type): Instantiation = {
     MkInst { instFn: fnName, instArgs: targs, instMangled: mangled }
 }
 
-def joinMangledArgs(ts: List Type): String = match ts {
-    Nil -> "",
-    Cons(h, Nil) -> mangleType(h),
-    Cons(h, t) -> mangleType(h) + "_" + joinMangledArgs(t),
+def joinMangledArgs(ts: List Type): String =
+    strJoin(listMap(ts, mangleType), "_")
+
+pub def withFunBody(fd: FunDef, body: TaggedTerm): FunDef =
+    MkFunDef {
+        fnName: fd.fnName,
+        fnSpan: fd.fnSpan,
+        fnScm: fd.fnScm,
+        fnParams: fd.fnParams,
+        fnFvs: fd.fnFvs,
+        fnBody: body,
+    }
+
+pub def typeHeadName(ty: Type): Option String = match ty {
+    TyCon(name) -> Some(name),
+    TyComp(b, _) -> typeHeadName(b),
+    _ -> None,
 }
 
-// ============================================================================
-// Type Helpers for K-Conversion & Monomorphization
-// ============================================================================
-
-pub def isTypeConcrete(ty: Type): Bool = match ty {
-    TyVar(_) -> false,
-    TyVoid -> true,
-    TyCon(_) -> true,
-    TyArr(_, ps, r) -> isTypeListConcrete(ps) && isTypeConcrete(r),
-    TyTuple(es) -> isTypeListConcrete(es),
-    TyComp(b, a) -> isTypeConcrete(b) && isTypeConcrete(a),
+pub def adtHeadAndArgs(ty: Type): (Option String, List Type) = match ty {
+    TyCon(name) -> (Some(name), Nil),
+    TyComp(b, a) -> {
+        let (h, args) = adtHeadAndArgs(b);
+        (h, listAppend(args, [a]))
+    },
+    _ -> (None, Nil),
 }
 
-pub def isTypeListConcrete(ts: List Type): Bool = match ts {
-    Nil -> true,
-    Cons(h, t) -> isTypeConcrete(h) && isTypeListConcrete(t),
-}
+pub def isTypeConcrete(ty: Type): Bool =
+    !anyNode(ty, t -> match t { TyVar(_) -> true, _ -> false })
+
+pub def isTypeListConcrete(ts: List Type): Bool =
+    all(ts, isTypeConcrete)
 
 pub def isBuiltinOpPrimitive(ty: Type): Bool = match ty {
     TyCon(n) -> n == "Int" || n == "Int32" || n == "Int64" || n == "Float" || n == "Float32" || n == "Bool" || n == "Char" || n == "String",
     _ -> false,
 }
 
-pub def defaultPhantomType(ty: Type): Type = match ty {
-    TyVar(_) -> TyVoid,
-    TyVoid -> TyVoid,
-    TyCon(_) -> ty,
-    TyArr(_, ps, r) -> TyArr(TyVoid, defaultPhantomTypeList(ps), defaultPhantomType(r)),
-    TyTuple(es) -> TyTuple(defaultPhantomTypeList(es)),
-    TyComp(b, a) -> TyComp(defaultPhantomType(b), defaultPhantomType(a)),
+pub def defaultPhantomType(ty: Type): Type =
+    transform(ty, t -> match t {
+        TyVar(_) -> TyVoid,
+        TyArr(_, ps, r) -> TyArr(TyVoid, ps, r),
+        _ -> t,
+    })
+
+def extractTypeArgsAcc(ty: Type, acc: List Type): List Type = match ty {
+    TyComp(b, a) -> extractTypeArgsAcc(b, Cons(a, acc)),
+    _ -> acc,
 }
 
-def defaultPhantomTypeList(ts: List Type): List Type = match ts {
-    Nil -> Nil,
-    Cons(h, t) -> Cons(defaultPhantomType(h), defaultPhantomTypeList(t)),
-}
-
-pub def extractTypeArgs(ty: Type): List Type = {
-    let acc = cellNew(Nil);
-    let curr = cellNew(ty);
-    let looping = cellNew(true);
-    while (cellGet(looping)) {
-        match cellGet(curr) {
-            TyComp(b, a) -> {
-                cellSet(acc, Cons(a, cellGet(acc)));
-                cellSet(curr, b)
-            },
-            _ -> cellSet(looping, false),
-        }
-    };
-    cellGet(acc)
-}
+pub def extractTypeArgs(ty: Type): List Type =
+    extractTypeArgsAcc(ty, Nil)
 
 pub def unifyTypesInto(pat: Type, concrete: Type, sub: Map String Type): Void = match (pat, concrete) {
     (TyVar(nm), _) ->
@@ -242,22 +232,14 @@ pub def unifyTypesInto(pat: Type, concrete: Type, sub: Map String Type): Void = 
         else mapInsert(sub, nm, concrete),
     (TyArr(_, ps1, r1), TyArr(_, ps2, r2)) ->
         if (listLen(ps1) == listLen(ps2)) {
-            unifyListsInto(ps1, ps2, sub);
+            forEachZip(ps1, ps2, (x, y) -> unifyTypesInto(x, y, sub));
             unifyTypesInto(r1, r2, sub)
         } else (),
     (TyTuple(es1), TyTuple(es2)) ->
-        if (listLen(es1) == listLen(es2)) unifyListsInto(es1, es2, sub) else (),
+        if (listLen(es1) == listLen(es2)) forEachZip(es1, es2, (x, y) -> unifyTypesInto(x, y, sub)) else (),
     (TyComp(b1, a1), TyComp(b2, a2)) -> {
         unifyTypesInto(b1, b2, sub);
         unifyTypesInto(a1, a2, sub)
-    },
-    _ -> (),
-}
-
-def unifyListsInto(xs: List Type, ys: List Type, sub: Map String Type): Void = match (xs, ys) {
-    (Cons(x, xr), Cons(y, yr)) -> {
-        unifyTypesInto(x, y, sub);
-        unifyListsInto(xr, yr, sub)
     },
     _ -> (),
 }
@@ -269,24 +251,16 @@ pub def applySchemeSubst(scm: Scheme, sub: Map String Type): Scheme = match scm 
     ScmSlot -> ScmSlot,
 }
 
-def applyExplicitSubstExcept(ty: Type, bound: List String, sub: Map String Type): Type = match ty {
-    TyVoid -> TyVoid,
-    TyCon(_) -> ty,
-    TyVar(v) ->
-        if (listContainsStr(bound, v)) ty
-        else match mapGet(sub, v) {
-            Some(target) -> target,
-            None -> ty,
-        },
-    TyArr(m, ps, r) -> TyArr(applyExplicitSubstExcept(m, bound, sub), applyExplicitSubstListExcept(ps, bound, sub), applyExplicitSubstExcept(r, bound, sub)),
-    TyTuple(es) -> TyTuple(applyExplicitSubstListExcept(es, bound, sub)),
-    TyComp(b, a) -> TyComp(applyExplicitSubstExcept(b, bound, sub), applyExplicitSubstExcept(a, bound, sub)),
-}
-
-def applyExplicitSubstListExcept(ts: List Type, bound: List String, sub: Map String Type): List Type = match ts {
-    Nil -> Nil,
-    Cons(h, t) -> Cons(applyExplicitSubstExcept(h, bound, sub), applyExplicitSubstListExcept(t, bound, sub)),
-}
+def applyExplicitSubstExcept(ty: Type, bound: List String, sub: Map String Type): Type =
+    transform(ty, t -> match t {
+        TyVar(v) ->
+            if (listContainsStr(bound, v)) t
+            else match mapGet(sub, v) {
+                Some(target) -> target,
+                None -> t,
+            },
+        _ -> t,
+    })
 
 // ============================================================================
 // Sanitize Phantom Type Variables in Concrete Terms
@@ -299,7 +273,7 @@ pub def sanitizePhantomTerm(tm: TaggedTerm): TaggedTerm = {
         TmMakeCls(vd, cls, body) -> TmMakeCls(sanVd(vd), cls, body),
         TmApplyDir(vd, args) -> TmApplyDir(sanVd(vd), args),
         TmLet(vd, val, body) -> TmLet(sanVd(vd), val, body),
-        TmMakeData(tn, tg, fs, ftys, targs) -> TmMakeData(tn, tg, fs, defaultPhantomTypeList(ftys), defaultPhantomTypeList(targs)),
+        TmMakeData(tn, tg, fs, ftys, targs) -> TmMakeData(tn, tg, fs, listMap(ftys, defaultPhantomType), listMap(targs, defaultPhantomType)),
         other -> other,
     };
     MkTerm { tspan: tm.tspan, tscm: ScmMono(defaultPhantomType(schemeBody(tm.tscm))), tnode: nnode }
@@ -497,6 +471,32 @@ def coCollectDirectCallees(tm: TaggedTerm, out: Cell (List String)): Void = {
         _ -> (),
     };
     eachChild(tm, c -> coCollectDirectCallees(c, out))
+}
+
+pub def sumChildCosts(tm: TaggedTerm, baseCost: Int, costFn: TaggedTerm -> Int): Int = {
+    let total = cell baseCost;
+    let bad = cell false;
+    let _ = anyChild(tm, c -> {
+        let cc = costFn(c);
+        if (cc < 0) { bad <- true; true }
+        else { total <- @total + cc; false }
+    });
+    if (@bad) -1 else @total
+}
+
+def anyTailLast(es: List TaggedTerm, pred: TaggedTerm -> Bool): Bool = match es {
+    Nil -> false,
+    Cons(last, Nil) -> anyTailTerm(last, pred),
+    Cons(_, rest) -> anyTailLast(rest, pred),
+}
+
+pub def anyTailTerm(tm: TaggedTerm, pred: TaggedTerm -> Bool): Bool = match tm.tnode {
+    TmBlock(es) -> anyTailLast(es, pred),
+    TmLet(_, _, b) -> anyTailTerm(b, pred),
+    TmMakeCls(_, _, b) -> anyTailTerm(b, pred),
+    TmIf(_, t, e) -> anyTailTerm(t, pred) || anyTailTerm(e, pred),
+    TmMatch(_, arms) -> any(arms, (a: CoreArm) -> anyTailTerm(a.caBody, pred)),
+    _ -> pred(tm),
 }
 
 pub def coComputeDirectCallees(tm: TaggedTerm): List String = {

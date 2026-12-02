@@ -1,20 +1,20 @@
 // Recursive allocations confined to a lexical region and its Out-Region
 // callees. Only direct self fields can store a region address.
 use std.control.{Foldable, forEach, any}
-use std.option.{Option, Some, None}
+use std.option.{Option, Some, None, unwrapOr}
 use std.list.{listAppend, listRev, listMap}
 use std.map.{Map, mapNew, mapGet, mapInsert, mapContains}
 use std.vec.{Vec, vecNew, vecPush, vecToList}
 use std.str.intToStr
 use ast.{
-Type, TyVoid, TyCon, TyComp, TyArr, typesEqual, schemeBody, Pattern,
+    Type, TyVoid, TyArr, typesEqual, schemeBody, listContainsStr, Pattern,
     PatWild, PatVar, PatCtor, VarDecl, MkVarDecl,
     Plate, eachChild, mapChildren
 }
 use infer.{AdtInfo, applyExplicitSubst, buildPairMap, findVariantByName}
 use core.{
-CoreProgram, MkCoreProgram, copyEscapeFnMetadata, ScopeRegion, RegionVariantLayout, regionScopeNamed, FunDef, MkFunDef, TaggedTerm, MkTerm,
-    CoreArm, extractTypeArgs, isRecursiveAdt, TmVar, TmGlobalVar, TmLet,
+    CoreProgram, MkCoreProgram, copyEscapeFnMetadata, ScopeRegion, RegionVariantLayout, regionScopeNamed, FunDef, MkFunDef, withFunBody, TaggedTerm, MkTerm,
+    CoreArm, typeHeadName, extractTypeArgs, anyTailTerm, isRecursiveAdt, TmVar, TmGlobalVar, TmLet,
     TmApplyDir, TmApplyCls, TmMakeCls, TmMakeData, TmBlock, TmTuple, TmMatch,
     TmIf, TmWhile, TmBin, TmUn, TmGetTag
 }
@@ -82,11 +82,7 @@ data RegionRewrite {
     rwScopes: Cell (List (String, ScopeRegion)),
 }
 
-def regionBase(ty: Type): String = match ty {
-    TyCon(name) -> name,
-    TyComp(base, _) -> regionBase(base),
-    _ -> "",
-}
+def regionBase(ty: Type): String = unwrapOr(typeHeadName(ty), "")
 
 def scannedLayouts(layouts: List RegionVariantLayout): Bool =
     any(layouts, (l: RegionVariantLayout) -> l.rvlOutbound != intToI64(0))
@@ -165,11 +161,8 @@ def rememberRegionBinding(check: RegionCheck, name: String): Bool =
         _ -> false,
     }
 
-def regionContains(names: List String, target: String): Bool =
-    any(names, name -> name == target)
-
 def capturesRegional(captures: List String, names: List String): Bool =
-    any(captures, name -> regionContains(names, name))
+    any(captures, name -> listContainsStr(names, name))
 
 def regionalPat(check: RegionCheck, pat: Pattern, names: List String): Option (List String) = match pat {
     PatWild -> Some(names),
@@ -202,7 +195,7 @@ def regionalPatFields(
 def checkRegionTerm(check: RegionCheck, term: TaggedTerm, names: List String, allow: Bool): Bool = {
     let regional = typesEqual(regionTermType(term), check.rckFamily.rfType);
     if (regional && !allow) false else match term.tnode {
-        TmVar(name) -> regionContains(names, name) == regional,
+        TmVar(name) -> listContainsStr(names, name) == regional,
         TmGlobalVar(_) -> !regional,
         TmLet(vd, init, body) -> {
             let bind = typesEqual(schemeBody(vd.vscm), check.rckFamily.rfType);
@@ -417,22 +410,12 @@ def planRegionScope(rewrite: RegionRewrite, term: TaggedTerm, anchor: VarDecl, a
 
 // A scope in tail position must retain the caller's original tail-call
 // eligibility. Recursive calls within an Out-Region clone keep their ABI.
-def regionTailCall(term: TaggedTerm): Bool = match term.tnode {
-    TmApplyDir(_, _) -> true,
-    TmApplyCls(_, _) -> true,
-    TmLet(_, _, body) -> regionTailCall(body),
-    TmMakeCls(_, _, body) -> regionTailCall(body),
-    TmIf(_, left, right) -> regionTailCall(left) || regionTailCall(right),
-    TmBlock(items) -> regionTailList(items),
-    TmMatch(_, arms) -> any(arms, (arm: CoreArm) -> regionTailCall(arm.caBody)),
-    _ -> false,
-}
-
-def regionTailList(items: List TaggedTerm): Bool = match items {
-    Nil -> false,
-    Cons(term, Nil) -> regionTailCall(term),
-    Cons(_, rest) -> regionTailList(rest),
-}
+def regionTailCall(term: TaggedTerm): Bool =
+    anyTailTerm(term, leaf -> match leaf.tnode {
+        TmApplyDir(_, _) -> true,
+        TmApplyCls(_, _) -> true,
+        _ -> false,
+    })
 
 def rewriteRegions(rewrite: RegionRewrite, term: TaggedTerm, active: List Type): TaggedTerm =
     match term.tnode {
@@ -508,7 +491,7 @@ def optimizeRegionFunctions(pass: RegionPass, names: List String): Void =
                 let body = rewriteRegions(rewrite, fd.fnBody, Nil);
                 mapInsert(pass.rpProgram.coreEscape.escRegionScopes, name, Cons(scope, restScopes));
                 mapInsert(pass.rpOriginals, name, fd);
-                mapInsert(pass.rpProgram.coreFns, name, regionBody(fd, name, body))
+                mapInsert(pass.rpProgram.coreFns, name, withFunBody(fd, body))
             },
             Nil -> (),
         }

@@ -3,12 +3,12 @@
 // Extracted from `verify.gsa` to keep verification data types, BitVec/SymState
 // helpers, obligation pruning, Z3/CVC5 invocation, and model decoding acyclic.
 
-use std.control.{Foldable, forEach}
+use std.control.{Foldable, forEach, all}
 use std.option.{Option, Some, None}
 use std.result.{Result, Ok, Err}
-use std.list.{listRev, listAppend, listLen}
-use std.buf.{bufNew, bufPushStr, bufPushByte, bufToString}
-use std.str.{intToStr, i64ToStr, strStartsWith, strIndexOfByte, strSplitChar}
+use std.list.{listRev, listLen, listMap}
+use std.buf.{StringBuf, bufNew, bufPushStr, bufPushByte, bufToString}
+use std.str.{intToStr, i64ToStr, strStartsWith, strIndexOfByte, strSplitChar, strJoin}
 use std.map.{Map, mapNew, mapGet, mapInsert, mapContains}
 use std.path.{pathJoin, pathBasename}
 use sys.fs.{writeFile, removeFile, mkdirAll}
@@ -22,11 +22,12 @@ use ast.{
     TyTuple,
     TyComp,
     VarDecl,
-    Pattern
+    assocLookup,
+    listContainsStr
 }
-use infer.{AdtInfo}
-use core.{TaggedTerm, TmTuple, TmMakeData, ExternDef}
-use diag.{hexNibbleVal}
+use infer.{AdtInfo, VariantInfo}
+use core.{TaggedTerm, ExternDef, adtHeadAndArgs}
+use diag.{hexDigitUpperByte, hexNibbleVal}
 use smt.{
     SmtSort,
     SmtBv,
@@ -41,14 +42,14 @@ use smt.{
     ArrMemKnown,
     ArrMemNonScalar,
     SmtSymKind,
-    SymUnmodeled,
     SmtDecl,
     SmtDeclConst,
-    SmtDeclFun,
     smtSortArr32,
     smtDeclSym,
     renderSmtDecl,
-    isSmtIdentByte
+    isSmtIdentByte,
+    scanSmtIdentEnd,
+    forEachSmtIdent
 }
 
 extern "gs_sys_getpid" def c_raw_verify_getpid(): Int32
@@ -152,85 +153,68 @@ pub data VerifyCtx {
 }
 
 // ============================================================================
-// Persistent Association List & BitVec Helpers
+// Persistent Association List, Context/State Updaters & BitVec Helpers
 // ============================================================================
-pub def assocGet(xs: List (String, a), key: String): Option a = match xs {
-    Nil -> None,
-    Cons((k, v), r) -> if (k == key) Some(v) else assocGet(r, key),
-}
-pub def assocGetFields(xs: List (String, List (Option String)), key: String): Option (List (Option String)) = match xs {
-    Nil -> None,
-    Cons((k, v), r) -> if (k == key) Some(v) else assocGetFields(r, key),
-}
-pub def assocGetInt(xs: List (String, Int), key: String): Option Int = match xs {
-    Nil -> None,
-    Cons((k, v), r) -> if (k == key) Some(v) else assocGetInt(r, key),
-}
-pub def assocSetInt(xs: List (String, Int), key: String, val: Int): List (String, Int) =
-    Cons((key, val), xs)
 pub def isInternalVarName(s: String): Bool =
     strLen(s) == 0
     || strStartsWith(s, "__")
     || strStartsWith(s, ".")
     || strStartsWith(s, "$")
-pub def ctxWithOldState(ctx: VerifyCtx, oldOpt: Option SymState): VerifyCtx = MkVerifyCtx {
+
+pub def eachWhileNoErr(xs: List a, errCell: Cell (Option String), f: a -> Void): Void =
+    forEach(xs, x -> {
+        match @errCell {
+            None -> f(x),
+            Some(_) -> (),
+        }
+    })
+
+def ctxUpdateScope(
+    ctx: VerifyCtx,
+    unfoldStack: List String,
+    oldState: Option SymState,
+    inQuantifier: Bool,
+    curFn: String,
+    curDecExpr: Option TaggedTerm,
+    curDecVal: Option String
+): VerifyCtx = MkVerifyCtx {
     vcSpecs: ctx.vcSpecs, vcExterns: ctx.vcExterns,
     vcCtorTags: ctx.vcCtorTags, vcCtorAdt: ctx.vcCtorAdt,
     vcCtorFieldTypes: ctx.vcCtorFieldTypes, vcAdtVariantCount: ctx.vcAdtVariantCount,
     vcAdtTypeParams: ctx.vcAdtTypeParams, vcAdtReg: ctx.vcAdtReg,
     vcCallGraph: ctx.vcCallGraph, vcAmbientMutFns: ctx.vcAmbientMutFns, vcAliasRiskCallees: ctx.vcAliasRiskCallees,
-    vcProvedFns: ctx.vcProvedFns, vcTermProvedFns: ctx.vcTermProvedFns, vcUnfoldStack: ctx.vcUnfoldStack,
-    vcOldState: oldOpt, vcInQuantifier: ctx.vcInQuantifier,
-    vcCurFn: ctx.vcCurFn, vcCurDecExpr: ctx.vcCurDecExpr, vcCurDecVal: ctx.vcCurDecVal,
+    vcProvedFns: ctx.vcProvedFns, vcTermProvedFns: ctx.vcTermProvedFns, vcUnfoldStack: unfoldStack,
+    vcOldState: oldState, vcInQuantifier: inQuantifier,
+    vcCurFn: curFn, vcCurDecExpr: curDecExpr, vcCurDecVal: curDecVal,
     vcSolver: ctx.vcSolver, vcTimeoutMs: ctx.vcTimeoutMs, vcCheckImplicit: ctx.vcCheckImplicit,
     vcNextSym: ctx.vcNextSym, vcPendingObsRev: ctx.vcPendingObsRev,
     vcResultsRev: ctx.vcResultsRev, vcSolverErr: ctx.vcSolverErr,
 }
-pub def ctxPushUnfold(ctx: VerifyCtx, fnNm: String): VerifyCtx = MkVerifyCtx {
-    vcSpecs: ctx.vcSpecs, vcExterns: ctx.vcExterns,
-    vcCtorTags: ctx.vcCtorTags, vcCtorAdt: ctx.vcCtorAdt,
-    vcCtorFieldTypes: ctx.vcCtorFieldTypes, vcAdtVariantCount: ctx.vcAdtVariantCount,
-    vcAdtTypeParams: ctx.vcAdtTypeParams, vcAdtReg: ctx.vcAdtReg,
-    vcCallGraph: ctx.vcCallGraph, vcAmbientMutFns: ctx.vcAmbientMutFns, vcAliasRiskCallees: ctx.vcAliasRiskCallees,
-    vcProvedFns: ctx.vcProvedFns, vcTermProvedFns: ctx.vcTermProvedFns, vcUnfoldStack: Cons(fnNm, ctx.vcUnfoldStack),
-    vcOldState: None, vcInQuantifier: ctx.vcInQuantifier,
-    vcCurFn: ctx.vcCurFn, vcCurDecExpr: ctx.vcCurDecExpr, vcCurDecVal: ctx.vcCurDecVal,
-    vcSolver: ctx.vcSolver, vcTimeoutMs: ctx.vcTimeoutMs, vcCheckImplicit: ctx.vcCheckImplicit,
-    vcNextSym: ctx.vcNextSym, vcPendingObsRev: ctx.vcPendingObsRev,
-    vcResultsRev: ctx.vcResultsRev, vcSolverErr: ctx.vcSolverErr,
-}
-pub def ctxEnterQuantifier(ctx: VerifyCtx): VerifyCtx = MkVerifyCtx {
-    vcSpecs: ctx.vcSpecs, vcExterns: ctx.vcExterns,
-    vcCtorTags: ctx.vcCtorTags, vcCtorAdt: ctx.vcCtorAdt,
-    vcCtorFieldTypes: ctx.vcCtorFieldTypes, vcAdtVariantCount: ctx.vcAdtVariantCount,
-    vcAdtTypeParams: ctx.vcAdtTypeParams, vcAdtReg: ctx.vcAdtReg,
-    vcCallGraph: ctx.vcCallGraph, vcAmbientMutFns: ctx.vcAmbientMutFns, vcAliasRiskCallees: ctx.vcAliasRiskCallees,
-    vcProvedFns: ctx.vcProvedFns, vcTermProvedFns: ctx.vcTermProvedFns, vcUnfoldStack: ctx.vcUnfoldStack,
-    vcOldState: ctx.vcOldState, vcInQuantifier: true,
-    vcCurFn: ctx.vcCurFn, vcCurDecExpr: ctx.vcCurDecExpr, vcCurDecVal: ctx.vcCurDecVal,
-    vcSolver: ctx.vcSolver, vcTimeoutMs: ctx.vcTimeoutMs, vcCheckImplicit: ctx.vcCheckImplicit,
-    vcNextSym: ctx.vcNextSym, vcPendingObsRev: ctx.vcPendingObsRev,
-    vcResultsRev: ctx.vcResultsRev, vcSolverErr: ctx.vcSolverErr,
-}
+pub def ctxWithOldState(ctx: VerifyCtx, oldOpt: Option SymState): VerifyCtx =
+    ctxUpdateScope(ctx, ctx.vcUnfoldStack, oldOpt, ctx.vcInQuantifier, ctx.vcCurFn, ctx.vcCurDecExpr, ctx.vcCurDecVal)
+pub def ctxPushUnfold(ctx: VerifyCtx, fnNm: String): VerifyCtx =
+    ctxUpdateScope(ctx, Cons(fnNm, ctx.vcUnfoldStack), None, ctx.vcInQuantifier, ctx.vcCurFn, ctx.vcCurDecExpr, ctx.vcCurDecVal)
+pub def ctxEnterQuantifier(ctx: VerifyCtx): VerifyCtx =
+    ctxUpdateScope(ctx, ctx.vcUnfoldStack, ctx.vcOldState, true, ctx.vcCurFn, ctx.vcCurDecExpr, ctx.vcCurDecVal)
+pub def ctxForFn(ctx: VerifyCtx, fnName: String, decExpr: Option TaggedTerm, decVal: Option String): VerifyCtx =
+    ctxUpdateScope(ctx, Nil, None, false, fnName, decExpr, decVal)
+
+pub def assocGet(xs: List (String, a), key: String): Option a = assocLookup(xs, key)
+pub def assocGetFields(xs: List (String, List (Option String)), key: String): Option (List (Option String)) = assocLookup(xs, key)
+pub def assocGetInt(xs: List (String, Int), key: String): Option Int = assocLookup(xs, key)
 pub def assocSet(xs: List (String, a), key: String, val: a): List (String, a) =
     Cons((key, val), xs)
-pub def listHasStr(xs: List String, s: String): Bool = match xs {
-    Nil -> false,
-    Cons(h, r) -> if (h == s) true else listHasStr(r, s),
-}
+pub def assocSetInt(xs: List (String, Int), key: String, val: Int): List (String, Int) =
+    assocSet(xs, key, val)
+pub def listHasStr(xs: List String, s: String): Bool = listContainsStr(xs, s)
 pub def addUnique(xs: List String, s: String): List String =
-    if (listHasStr(xs, s)) xs else Cons(s, xs)
+    if (listContainsStr(xs, s)) xs else Cons(s, xs)
 pub def assocKeysUnique(xs: List (String, a)): List String = {
     let acc = cell Nil;
     forEach(xs, ((k, _)) -> acc <- addUnique(@acc, k));
     @acc
 }
-def hexByteUpper(d: Int): Int =
-    if (d < 10) 48 + d else 55 + d
 
-/// Strictly injective (bijective onto image) SMT-LIB2 simple-symbol encoding for Core function identities:
-/// ASCII `[0-9A-Za-z]` map to themselves; EVERY other byte (including `_`, `.`, `$`, etc.) maps to `_XX`
-/// in 2-digit uppercase hex, guaranteeing e.g. `a.b` (`a_2Eb`) != `a_b` (`a_5Fb`).
 /// Strictly injective (bijective onto image) SMT-LIB2 simple-symbol encoding for Core function identities:
 /// ASCII `[0-9A-Za-z]` map to themselves; EVERY other byte (including `_`, `.`, `$`, etc.) maps to `_XX`
 /// in 2-digit uppercase hex, guaranteeing e.g. `a.b` (`a_2Eb`) != `a_b` (`a_5Fb`).
@@ -245,8 +229,8 @@ pub def encodeLosslessSmtIdent(s: String): String = {
             bufPushByte(b, ch)
         } else {
             bufPushByte(b, 95);
-            bufPushByte(b, hexByteUpper((ch / 16) % 16));
-            bufPushByte(b, hexByteUpper(ch % 16))
+            bufPushByte(b, hexDigitUpperByte((ch / 16) % 16));
+            bufPushByte(b, hexDigitUpperByte(ch % 16))
         };
         i <- @i + 1
     };
@@ -353,19 +337,69 @@ pub def isTupleType(ty: Type): Bool = match ty {
     TyTuple(_) -> true,
     _ -> false,
 }
-pub def stRestoreVars(st: SymState, savedVars: List (String, SmtSymKind)): SymState = MkSymState {
-    stDecls: st.stDecls,
-    stVars: savedVars,
-    stCells: st.stCells,
-    stLocSorts: st.stLocSorts,
-    stArrLens: st.stArrLens,
-    stArrMems: st.stArrMems,
-    stDataTags: st.stDataTags,
-    stDataCtorTags: st.stDataCtorTags,
-    stDataFields: st.stDataFields,
-    stPath: st.stPath,
-    stUserVars: st.stUserVars,
+pub def stWithHeapFrom(
+    meta: SymState,
+    heap: SymState,
+    vars: List (String, SmtSymKind),
+    decls: List SmtDecl,
+    path: List String
+): SymState = MkSymState {
+    stDecls: decls, stVars: vars,
+    stCells: heap.stCells, stLocSorts: heap.stLocSorts,
+    stArrLens: heap.stArrLens, stArrMems: heap.stArrMems,
+    stDataTags: meta.stDataTags, stDataCtorTags: meta.stDataCtorTags,
+    stDataFields: meta.stDataFields,
+    stPath: path, stUserVars: meta.stUserVars,
 }
+pub def stWithHeapCellsArrs(
+    st: SymState,
+    decls: List SmtDecl,
+    cells: List (String, CellVal),
+    arrMems: List (String, ArrMemVal),
+    path: List String,
+    uvars: List (String, String)
+): SymState = MkSymState {
+    stDecls: decls, stVars: st.stVars,
+    stCells: cells, stLocSorts: st.stLocSorts,
+    stArrLens: st.stArrLens, stArrMems: arrMems,
+    stDataTags: st.stDataTags, stDataCtorTags: st.stDataCtorTags,
+    stDataFields: st.stDataFields,
+    stPath: path, stUserVars: uvars,
+}
+pub def stWithData(
+    st: SymState,
+    decls: List SmtDecl,
+    path: List String,
+    tags: List (String, String),
+    ctorTags: List (String, Int),
+    fields: List (String, List (Option String))
+): SymState = MkSymState {
+    stDecls: decls, stVars: st.stVars,
+    stCells: st.stCells, stLocSorts: st.stLocSorts,
+    stArrLens: st.stArrLens, stArrMems: st.stArrMems,
+    stDataTags: tags, stDataCtorTags: ctorTags, stDataFields: fields,
+    stPath: path, stUserVars: st.stUserVars,
+}
+pub def stWithVars(st: SymState, vars: List (String, SmtSymKind)): SymState =
+    stWithHeapFrom(st, st, vars, st.stDecls, st.stPath)
+pub def stRestoreVars(st: SymState, savedVars: List (String, SmtSymKind)): SymState =
+    stWithVars(st, savedVars)
+pub def adtHeadNameAndArgs(ty: Type): (Option String, List Type) = adtHeadAndArgs(ty)
+pub def stWithVar(st: SymState, name: String, kind: SmtSymKind): SymState =
+    stWithVars(st, assocSet(st.stVars, name, kind))
+pub def stWithDeclsPathUsers(st: SymState, decls: List SmtDecl, path: List String, uvars: List (String, String)): SymState =
+    stWithHeapCellsArrs(st, decls, st.stCells, st.stArrMems, path, uvars)
+pub def stWithDeclsAndPath(st: SymState, decls: List SmtDecl, path: List String): SymState =
+    stWithDeclsPathUsers(st, decls, path, st.stUserVars)
+pub def stWithDecls(st: SymState, decls: List SmtDecl): SymState =
+    stWithDeclsAndPath(st, decls, st.stPath)
+pub def stWithPath(st: SymState, cond: String): SymState =
+    stWithDeclsAndPath(st, st.stDecls, Cons(cond, st.stPath))
+pub def stWithCells(st: SymState, cells: List (String, CellVal)): SymState =
+    stWithHeapCellsArrs(st, st.stDecls, cells, st.stArrMems, st.stPath, st.stUserVars)
+pub def stWithArrMems(st: SymState, arrMems: List (String, ArrMemVal)): SymState =
+    stWithHeapCellsArrs(st, st.stDecls, st.stCells, arrMems, st.stPath, st.stUserVars)
+
 pub def smtNot(s: String): String =
     if (s == "true") "false"
     else if (s == "false") "true"
@@ -400,38 +434,23 @@ pub def smtBoolIte(cs: String, ts: String, es: String): String =
     else if (ts == "false") smtAnd(smtNot(cs), es)
     else if (es == "true") "(=> " + cs + " " + ts + ")"
     else "(ite " + cs + " " + ts + " " + es + ")"
-pub def stWithPath(st: SymState, cond: String): SymState = MkSymState {
-    stDecls: st.stDecls,
-    stVars: st.stVars,
-    stCells: st.stCells,
-    stLocSorts: st.stLocSorts,
-    stArrLens: st.stArrLens,
-    stArrMems: st.stArrMems,
-    stDataTags: st.stDataTags,
-    stDataCtorTags: st.stDataCtorTags,
-    stDataFields: st.stDataFields,
-    stPath: Cons(cond, st.stPath),
-    stUserVars: st.stUserVars,
-}
 pub def havocLocs(ctx: VerifyCtx, st: SymState, cellLocs: List String, arrLocs: List String, tag: String): SymState = {
     let dAcc = cell st.stDecls;
     let cAcc = cell st.stCells;
     let mAcc = cell st.stArrMems;
     let uAcc = cell st.stUserVars;
+    let scalarSortFor = (loc: String) -> match assocLookup(st.stLocSorts, loc) {
+        Some(LocNonScalar) -> None,
+        Some(LocScalar(s)) -> Some(s),
+        None -> Some(SmtBv(32)),
+    };
 
     forEach(cellLocs, loc -> {
-        match assocGet(st.stLocSorts, loc) {
-            Some(LocNonScalar) ->
-                cAcc <- assocSet(@cAcc, loc, CellUnknownNonScalar),
-            Some(LocScalar(srt)) -> {
+        match scalarSortFor(loc) {
+            None -> cAcc <- assocSet(@cAcc, loc, CellUnknownNonScalar),
+            Some(srt) -> {
                 let sym = freshSym(ctx, loc + "_" + tag);
                 dAcc <- Cons(SmtDeclConst(sym, srt), @dAcc);
-                cAcc <- assocSet(@cAcc, loc, CellKnown(sym));
-                uAcc <- assocSet(@uAcc, loc, sym)
-            },
-            None -> {
-                let sym = freshSym(ctx, loc + "_" + tag);
-                dAcc <- Cons(SmtDeclConst(sym, SmtBv(32)), @dAcc);
                 cAcc <- assocSet(@cAcc, loc, CellKnown(sym));
                 uAcc <- assocSet(@uAcc, loc, sym)
             },
@@ -439,105 +458,58 @@ pub def havocLocs(ctx: VerifyCtx, st: SymState, cellLocs: List String, arrLocs: 
     });
 
     forEach(arrLocs, loc -> {
-        match assocGet(st.stLocSorts, loc) {
-            Some(LocNonScalar) ->
-                mAcc <- assocSet(@mAcc, loc, ArrMemNonScalar),
-            Some(LocScalar(eSrt)) -> {
+        match scalarSortFor(loc) {
+            None -> mAcc <- assocSet(@mAcc, loc, ArrMemNonScalar),
+            Some(eSrt) -> {
                 let sym = freshSym(ctx, loc + "_mem_" + tag);
                 dAcc <- Cons(SmtDeclConst(sym, smtSortArr32(eSrt)), @dAcc);
-                mAcc <- assocSet(@mAcc, loc, ArrMemKnown(sym))
-            },
-            None -> {
-                let sym = freshSym(ctx, loc + "_mem_" + tag);
-                dAcc <- Cons(SmtDeclConst(sym, smtSortArr32(SmtBv(32))), @dAcc);
                 mAcc <- assocSet(@mAcc, loc, ArrMemKnown(sym))
             },
         }
     });
 
-    MkSymState {
-        stDecls: @dAcc,
-        stVars: st.stVars,
-        stCells: @cAcc,
-        stLocSorts: st.stLocSorts,
-        stArrLens: st.stArrLens,
-        stArrMems: @mAcc,
-        stDataTags: st.stDataTags,
-        stDataCtorTags: st.stDataCtorTags,
-        stDataFields: st.stDataFields,
-        stPath: st.stPath,
-        stUserVars: @uAcc,
-    }
+    stWithHeapCellsArrs(st, @dAcc, @cAcc, @mAcc, st.stPath, @uAcc)
 }
 
 // ============================================================================
-// Extracting Structured Function Contracts & Call Graph from Core IR
+// SMT-LIB2 Obligation Pruning, Script Generation, Solver & Model Decoding
 // ============================================================================
 def countSmtSymsInStr(s: String, counts: Map String Int): Void = {
-    let n = strLen(s);
-    let i = cell 0;
-    while (@i < n) {
-        let curI = @i;
+    let _ = forEachSmtIdent(s, (curI, endJ) -> {
         let ch = strByteAt(s, curI);
-        if (isSmtIdentByte(ch)) {
-            let j = cell (curI + 1);
-            while (@j < n && isSmtIdentByte(strByteAt(s, @j))) {
-                j <- @j + 1
-            };
-            let endJ = @j;
-            let prevIsHash = curI > 0 && strByteAt(s, curI - 1) == 35;
-            if (!prevIsHash && endJ - curI >= 2 && (ch == 118 || ch == 95)) {
-                let tok = strSlice(s, curI, endJ);
-                let prevCnt = match mapGet(counts, tok) { Some(c) -> c, None -> 0 };
-                mapInsert(counts, tok, prevCnt + 1)
-            };
-            i <- endJ
-        } else {
-            i <- curI + 1
-        }
-    }
+        if (endJ - curI >= 2 && (ch == 118 || ch == 95)) {
+            let tok = strSlice(s, curI, endJ);
+            let prevCnt = match mapGet(counts, tok) { Some(c) -> c, None -> 0 };
+            mapInsert(counts, tok, prevCnt + 1)
+        };
+        false
+    });
+    ()
 }
-def countSmtSymsInList(xs: List String, counts: Map String Int): Void = {
+def countSmtSymsInList(xs: List String, counts: Map String Int): Void =
     forEach(xs, h -> countSmtSymsInStr(h, counts))
-}
 def extractTopLevelUfBindSym(p: String): Option String = {
     let n = strLen(p);
     if (n < 14 || !strStartsWith(p, "(= v_") || strByteAt(p, n - 1) != 41) None
     else {
-        let i = cell 3;
-        while (@i < n && isSmtIdentByte(strByteAt(p, @i))) {
-            i <- @i + 1
-        };
-        let spIdx = @i;
+        let spIdx = scanSmtIdentEnd(p, 3);
         if (spIdx >= n || strByteAt(p, spIdx) != 32) None
         else {
             let rhsIdx = spIdx + 1;
             let pref9 = strSlice(p, rhsIdx, if (rhsIdx + 9 <= n) rhsIdx + 9 else n);
             let pref8 = strSlice(p, rhsIdx, if (rhsIdx + 8 <= n) rhsIdx + 8 else n);
-            if (pref9 == "(__uf_fn_") {
-                let uStart = rhsIdx + 1;
-                let uEnd = cell uStart;
-                while (@uEnd < n && isSmtIdentByte(strByteAt(p, @uEnd))) {
-                    uEnd <- @uEnd + 1
-                };
-                Some(strSlice(p, uStart, @uEnd))
-            } else if (pref8 == "__uf_fn_") {
-                let uStart = rhsIdx;
-                let uEnd = cell uStart;
-                while (@uEnd < n && isSmtIdentByte(strByteAt(p, @uEnd))) {
-                    uEnd <- @uEnd + 1
-                };
-                Some(strSlice(p, uStart, @uEnd))
-            } else None
+            let uStartOpt =
+                if (pref9 == "(__uf_fn_") Some(rhsIdx + 1)
+                else if (pref8 == "__uf_fn_") Some(rhsIdx)
+                else None;
+            match uStartOpt {
+                Some(uStart) -> Some(strSlice(p, uStart, scanSmtIdentEnd(p, uStart))),
+                None -> None,
+            }
         }
     }
 }
 
-/// Equisatisfiable per-obligation SMT pruning:
-/// 1. Drops `(= rsym (__uf_fn_f ...))` when `__uf_fn_f` occurs nowhere else in `pathIn` or `goalExpr`
-///    (conservative extension: single-application uninterpreted function carries zero congruence constraint).
-/// 2. Drops unused `SmtDeclConst` / `SmtDeclFun` declarations (e.g. unreferenced array memories
-///    or havoc temporaries) so pure bitvector obligations stay in `QF_BV`.
 /// Equisatisfiable per-obligation SMT pruning:
 /// 1. Drops `(= rsym (__uf_fn_f ...))` when `__uf_fn_f` occurs nowhere else in `pathIn` or `goalExpr`
 ///    (conservative extension: single-application uninterpreted function carries zero congruence constraint).
@@ -581,8 +553,7 @@ def pruneObligationSmt(
 
     let declsRev: Cell (List SmtDecl) = cell Nil;
     forEach(declsIn, d -> {
-        let sym = smtDeclSym(d);
-        let keep = match mapGet(finalCounts, sym) {
+        let keep = match mapGet(finalCounts, smtDeclSym(d)) {
             Some(cnt) -> cnt > 0,
             None -> false,
         };
@@ -593,10 +564,7 @@ def pruneObligationSmt(
 def z3CheckSatCmd(isCvc5: Bool): String =
     if (isCvc5) "(check-sat)"
     else "(check-sat-using (or-else (try-for smt 25) (par-or (then simplify solve-eqs (or-else qfbv fail)) smt)))"
-def buildSmtScript(st: SymState, goalExpr: String, isCvc5: Bool): String = {
-    let (decls, path) = pruneObligationSmt(listRev(st.stDecls), listRev(st.stPath), goalExpr, st.stUserVars);
-    let b = bufNew();
-    bufPushStr(b, "(set-logic ALL)\n");
+def emitDeclsAndPath(b: StringBuf, decls: List SmtDecl, path: List String, goalExpr: String): Void = {
     forEach(decls, d -> { bufPushStr(b, renderSmtDecl(d)); bufPushByte(b, 10) });
     forEach(path, p -> {
         bufPushStr(b, "(assert ");
@@ -605,7 +573,13 @@ def buildSmtScript(st: SymState, goalExpr: String, isCvc5: Bool): String = {
     });
     bufPushStr(b, "(assert ");
     bufPushStr(b, smtNot(goalExpr));
-    bufPushStr(b, ")\n");
+    bufPushStr(b, ")\n")
+}
+def buildSmtScript(st: SymState, goalExpr: String, isCvc5: Bool): String = {
+    let (decls, path) = pruneObligationSmt(listRev(st.stDecls), listRev(st.stPath), goalExpr, st.stUserVars);
+    let b = bufNew();
+    bufPushStr(b, "(set-logic ALL)\n");
+    emitDeclsAndPath(b, decls, path, goalExpr);
     bufPushStr(b, z3CheckSatCmd(isCvc5));
     bufPushStr(b, "\n(get-model)\n");
     bufToString(b)
@@ -622,79 +596,48 @@ def trimLine(s: String): String = {
     };
     strSlice(s, @lo, @hi)
 }
-def hexDigitVal(b: Int): Int =
-    hexNibbleVal(b)
+def parseRadixU64(s: String, radix: Int): Option Int64 = {
+    let n = strLen(s);
+    if (n == 0) None
+    else {
+        let acc: Cell Int64 = cell (intToI64(0));
+        let i = cell 0;
+        let ok = cell true;
+        while (@i < n && @ok) {
+            let d = hexNibbleVal(strByteAt(s, @i));
+            if (d < 0 || d >= radix) ok <- false
+            else {
+                acc <- @acc * intToI64(radix) + intToI64(d);
+                i <- @i + 1
+            }
+        };
+        if (@ok) Some(@acc) else None
+    }
+}
+def signedBv32ToStr(u: Int64): String = {
+    let half = intToI64(2147483647) + intToI64(1);
+    let full = half + half;
+    i64ToStr(if (u >= half) u - full else u)
+}
 def decodeBvLiteral(s: String): String =
     if (strStartsWith(s, "#x")) {
         let hex = strSlice(s, 2, strLen(s));
-        let n = strLen(hex);
-        if (n == 8) {
-            let acc: Cell Int64 = cell (intToI64(0));
-            let i = cell 0;
-            let ok = cell true;
-            while (@i < 8 && @ok) {
-                let d = hexDigitVal(strByteAt(hex, @i));
-                if (d < 0) ok <- false
-                else {
-                    acc <- @acc * intToI64(16) + intToI64(d);
-                    i <- @i + 1
-                }
-            };
-            if (@ok) {
-                let u = @acc;
-                let half = intToI64(2147483647) + intToI64(1);
-                let full = half + half;
-                let signed = if (u >= half) u - full else u;
-                i64ToStr(signed)
-            } else s
-        } else s
+        if (strLen(hex) == 8) match parseRadixU64(hex, 16) { Some(u) -> signedBv32ToStr(u), None -> s }
+        else s
     } else if (strStartsWith(s, "#b")) {
         let bin = strSlice(s, 2, strLen(s));
-        let n = strLen(bin);
-        if (n == 32) {
-            let acc: Cell Int64 = cell (intToI64(0));
-            let i = cell 0;
-            let ok = cell true;
-            while (@i < 32 && @ok) {
-                let ch = strByteAt(bin, @i);
-                if (ch == 48 || ch == 49) {
-                    acc <- @acc * intToI64(2) + intToI64(ch - 48);
-                    i <- @i + 1
-                } else ok <- false
-            };
-            if (@ok) {
-                let u = @acc;
-                let half = intToI64(2147483647) + intToI64(1);
-                let full = half + half;
-                let signed = if (u >= half) u - full else u;
-                i64ToStr(signed)
-            } else s
-        } else s
+        if (strLen(bin) == 32) match parseRadixU64(bin, 2) { Some(u) -> signedBv32ToStr(u), None -> s }
+        else s
     } else if (strStartsWith(s, "(_ bv")) {
         let rest = trimLine(strSlice(s, 5, strLen(s)));
         match strIndexOfByte(rest, 32, 0) {
             Some(spIdx) -> {
                 let decStr = strSlice(rest, 0, spIdx);
                 let wStr = trimLine(strSlice(rest, spIdx + 1, strLen(rest)));
-                let acc: Cell Int64 = cell (intToI64(0));
-                let i = cell 0;
-                let ok = cell (strLen(decStr) > 0);
-                while (@i < strLen(decStr) && @ok) {
-                    let ch = strByteAt(decStr, @i);
-                    if (ch >= 48 && ch <= 57) {
-                        acc <- @acc * intToI64(10) + intToI64(ch - 48);
-                        i <- @i + 1
-                    } else ok <- false
-                };
-                if (@ok) {
-                    let u = @acc;
-                    if (wStr == "32") {
-                        let half = intToI64(2147483647) + intToI64(1);
-                        let full = half + half;
-                        let signed = if (u >= half) u - full else u;
-                        i64ToStr(signed)
-                    } else i64ToStr(u)
-                } else s
+                match parseRadixU64(decStr, 10) {
+                    Some(u) -> if (wStr == "32") signedBv32ToStr(u) else i64ToStr(u),
+                    None -> s,
+                }
             },
             None -> s,
         }
@@ -714,71 +657,47 @@ def cleanSmtVal(raw: String): String = {
     } else s
 }
 def parseSmtModel(out: String, userVars: List (String, String)): List (String, String) = {
-    let lines = strSplitChar(out, '\n');
     let symVals: Map String String = mapNew();
-    let cur = cell lines;
     let pendingSym: Cell (Option String) = cell None;
-    while (match @cur { Nil -> false, _ -> true }) {
-        match @cur {
-            Cons(rawLn, r) -> {
-                let ln = trimLine(rawLn);
-                if (strStartsWith(ln, "(define-fun ")) {
-                    let rest = strSlice(ln, 12, strLen(ln));
-                    match strIndexOfByte(rest, 32, 0) {
-                        Some(spIdx) -> {
-                            let sym = strSlice(rest, 0, spIdx);
-                            // Find `()` then skip return sort (which may be `(_ BitVec 32)` or `Bool`)
-                            match strIndexOfByte(rest, 41, spIdx) {
-                                Some(rpIdx) -> {
-                                    let afterArgs = trimLine(strSlice(rest, rpIdx + 1, strLen(rest)));
-                                    // If line ends with `)` after `(_ BitVec 32)` (no value on same line), value is on next line
-                                    if (strStartsWith(afterArgs, "(_ ")) {
-                                        match strIndexOfByte(afterArgs, 41, 0) {
-                                            Some(sortRp) -> {
-                                                let tail = trimLine(strSlice(afterArgs, sortRp + 1, strLen(afterArgs)));
-                                                if (strLen(tail) > 0) {
-                                                    let v = cleanSmtVal(tail);
-                                                    if (strLen(v) > 0 && !strStartsWith(v, "(")) {
-                                                        mapInsert(symVals, sym, v);
-                                                        pendingSym <- None
-                                                    } else pendingSym <- Some(sym)
-                                                } else pendingSym <- Some(sym)
-                                            },
-                                            None -> pendingSym <- Some(sym),
-                                        }
-                                    } else match strIndexOfByte(afterArgs, 32, 0) {
-                                        Some(sortEnd) -> {
-                                            let valPart = cleanSmtVal(strSlice(afterArgs, sortEnd + 1, strLen(afterArgs)));
-                                            if (strLen(valPart) > 0 && !strStartsWith(valPart, "(")) {
-                                                mapInsert(symVals, sym, valPart);
-                                                pendingSym <- None
-                                            } else pendingSym <- Some(sym)
-                                        },
-                                        None -> pendingSym <- Some(sym),
-                                    }
-                                },
+    let tryBindInline = (sym: String, rawVal: String) -> {
+        let v = cleanSmtVal(rawVal);
+        if (strLen(v) > 0 && !strStartsWith(v, "(")) {
+            mapInsert(symVals, sym, v);
+            pendingSym <- None
+        } else pendingSym <- Some(sym)
+    };
+    forEach(strSplitChar(out, '\n'), (rawLn: String) -> {
+        let ln = trimLine(rawLn);
+        if (strStartsWith(ln, "(define-fun ")) {
+            let rest = strSlice(ln, 12, strLen(ln));
+            match strIndexOfByte(rest, 32, 0) {
+                Some(spIdx) -> {
+                    let sym = strSlice(rest, 0, spIdx);
+                    match strIndexOfByte(rest, 41, spIdx) {
+                        Some(rpIdx) -> {
+                            let afterArgs = trimLine(strSlice(rest, rpIdx + 1, strLen(rest)));
+                            let delim = if (strStartsWith(afterArgs, "(_ ")) 41 else 32;
+                            match strIndexOfByte(afterArgs, delim, 0) {
+                                Some(sortEnd) -> tryBindInline(sym, strSlice(afterArgs, sortEnd + 1, strLen(afterArgs))),
                                 None -> pendingSym <- Some(sym),
                             }
                         },
-                        None -> pendingSym <- None,
+                        None -> pendingSym <- Some(sym),
                     }
-                } else {
-                    match @pendingSym {
-                        Some(sym) -> {
-                            let v = cleanSmtVal(ln);
-                            if (strLen(v) > 0 && !strStartsWith(v, "(")) {
-                                mapInsert(symVals, sym, v)
-                            };
-                            pendingSym <- None
-                        },
-                        None -> (),
-                    }
-                };
-                cur <- r
-            },
-            Nil -> (),
+                },
+                None -> pendingSym <- None,
+            }
+        } else {
+            match @pendingSym {
+                Some(sym) -> {
+                    let v = cleanSmtVal(ln);
+                    if (strLen(v) > 0 && !strStartsWith(v, "(")) mapInsert(symVals, sym, v);
+                    pendingSym <- None
+                },
+                None -> (),
+            }
         }
-    };
+    });
     let outModelRev: Cell (List (String, String)) = cell Nil;
     let seenNames: Map String Bool = mapNew();
     forEach(listRev(userVars), ((srcName, smtSym)) -> {
@@ -796,25 +715,7 @@ def parseSmtModel(out: String, userVars: List (String, String)): List (String, S
 }
 def formatModelSummary(model: List (String, String)): Option String = match model {
     Nil -> None,
-    _ -> {
-        let b = bufNew();
-        bufPushStr(b, "counterexample: ");
-        let cur = cell model;
-        let first = cell true;
-        while (match @cur { Nil -> false, _ -> true }) {
-            match @cur {
-                Cons((k, v), r) -> {
-                    if (!@first) bufPushStr(b, ", ") else first <- false;
-                    bufPushStr(b, k);
-                    bufPushStr(b, " = ");
-                    bufPushStr(b, v);
-                    cur <- r
-                },
-                Nil -> (),
-            }
-        };
-        Some(bufToString(b))
-    },
+    _ -> Some("counterexample: " + strJoin(listMap(model, ((k, v)) -> k + " = " + v), ", ")),
 }
 def isCvc5Binary(bin: String): Bool = {
     let base = pathBasename(bin);
@@ -847,26 +748,24 @@ def querySmtSolver(ctx: VerifyCtx, script: String): Result (String, String) Stri
         },
     }
 }
+pub def recordObResult(
+    ctx: VerifyCtx,
+    fnNm: String,
+    kind: String,
+    status: String,
+    sp: Span,
+    msg: String,
+    hint: Option String,
+    model: List (String, String)
+): Void =
+    ctx.vcResultsRev <- Cons(MkObResult {
+        obFn: fnNm, obKind: kind, obStatus: status, obSpan: sp,
+        obMsg: msg, obHint: hint, obModel: model,
+    }, @ctx.vcResultsRev)
 pub def recordUnknown(ctx: VerifyCtx, kind: String, sp: Span, msg: String, reason: String): Void =
-    ctx.vcResultsRev <- Cons(MkObResult {
-        obFn: ctx.vcCurFn,
-        obKind: kind,
-        obStatus: "unknown",
-        obSpan: sp,
-        obMsg: msg,
-        obHint: Some(reason),
-        obModel: Nil,
-    }, @ctx.vcResultsRev)
+    recordObResult(ctx, ctx.vcCurFn, kind, "unknown", sp, msg, Some(reason), Nil)
 pub def recordFailed(ctx: VerifyCtx, kind: String, sp: Span, msg: String, hint: Option String): Void =
-    ctx.vcResultsRev <- Cons(MkObResult {
-        obFn: ctx.vcCurFn,
-        obKind: kind,
-        obStatus: "failed",
-        obSpan: sp,
-        obMsg: msg,
-        obHint: hint,
-        obModel: Nil,
-    }, @ctx.vcResultsRev)
+    recordObResult(ctx, ctx.vcCurFn, kind, "failed", sp, msg, hint, Nil)
 def dischargeSinglePendingOb(ctx: VerifyCtx, po: PendingOb): Void =
     match @ctx.vcSolverErr {
         Some(_) -> (),
@@ -886,19 +785,13 @@ def dischargeSinglePendingOb(ctx: VerifyCtx, po: PendingOb): Void =
                         } else if (status == "unknown") {
                             Some("SMT solver returned unknown or timed out")
                         } else None;
-                    ctx.vcResultsRev <- Cons(MkObResult {
-                        obFn: po.poFn,
-                        obKind: po.poKind,
-                        obStatus: status,
-                        obSpan: po.poSpan,
-                        obMsg: po.poMsg,
-                        obHint: hintOpt,
-                        obModel: model,
-                    }, @ctx.vcResultsRev)
+                    recordObResult(ctx, po.poFn, po.poKind, status, po.poSpan, po.poMsg, hintOpt, model)
                 },
             }
         },
     }
+def dischargeAllSingle(ctx: VerifyCtx, obs: List PendingOb): Void =
+    eachWhileNoErr(obs, ctx.vcSolverErr, (po: PendingOb) -> dischargeSinglePendingOb(ctx, po))
 def stripEchoQuotes(s: String): String = {
     let n = strLen(s);
     if (n >= 2 && strByteAt(s, 0) == 34 && strByteAt(s, n - 1) == 34) strSlice(s, 1, n - 1)
@@ -932,100 +825,66 @@ def buildBatchedSmtScript(obs: List PendingOb, perTimeoutMs: Int): String = {
     bufPushStr(b, intToStr(perTimeoutMs));
     bufPushStr(b, ")\n");
     let idx = cell 0;
-    let cur = cell obs;
-    while (match @cur { Nil -> false, _ -> true }) {
-        match @cur {
-            Cons(po, r) -> {
-                let i = @idx;
-                let istr = intToStr(i);
-                let (decls, path) = pruneObligationSmt(listRev(po.poSt.stDecls), listRev(po.poSt.stPath), po.poGoal, Nil);
-                bufPushStr(b, "(push 1)\n(echo \"@@GS_BEGIN_");
-                bufPushStr(b, istr);
-                bufPushStr(b, "@@\")\n");
-                forEach(decls, d -> { bufPushStr(b, renderSmtDecl(d)); bufPushByte(b, 10) });
-                let ps = cell path;
-                while (match @ps { Nil -> false, _ -> true }) {
-                    match @ps {
-                        Cons(p, rp) -> {
-                            bufPushStr(b, "(assert ");
-                            bufPushStr(b, p);
-                            bufPushStr(b, ")\n");
-                            ps <- rp
-                        },
-                        Nil -> (),
-                    }
-                };
-                bufPushStr(b, "(assert ");
-                bufPushStr(b, smtNot(po.poGoal));
-                bufPushStr(b, ")\n(echo \"@@GS_CHECK_");
-                bufPushStr(b, istr);
-                bufPushStr(b, "@@\")\n");
-                bufPushStr(b, z3CheckSatCmd(false));
-                bufPushStr(b, "\n(echo \"@@GS_END_");
-                bufPushStr(b, istr);
-                bufPushStr(b, "@@\")\n(pop 1)\n");
-                idx <- i + 1;
-                cur <- r
-            },
-            Nil -> (),
-        }
-    };
+    forEach(obs, (po: PendingOb) -> {
+        let i = @idx;
+        let istr = intToStr(i);
+        let (decls, path) = pruneObligationSmt(listRev(po.poSt.stDecls), listRev(po.poSt.stPath), po.poGoal, Nil);
+        bufPushStr(b, "(push 1)\n(echo \"@@GS_BEGIN_");
+        bufPushStr(b, istr);
+        bufPushStr(b, "@@\")\n");
+        emitDeclsAndPath(b, decls, path, po.poGoal);
+        bufPushStr(b, "(echo \"@@GS_CHECK_");
+        bufPushStr(b, istr);
+        bufPushStr(b, "@@\")\n");
+        bufPushStr(b, z3CheckSatCmd(false));
+        bufPushStr(b, "\n(echo \"@@GS_END_");
+        bufPushStr(b, istr);
+        bufPushStr(b, "@@\")\n(pop 1)\n");
+        idx <- i + 1
+    });
     bufToString(b)
 }
 def parseBatchedStatuses(stdoutText: String): Map String String = {
     let res: Map String String = mapNew();
-    let lines = strSplitChar(stdoutText, '\n');
-    let cur = cell lines;
     // Phase: 0 = idle, 1 = setup (between BEGIN_k and CHECK_k), 2 = awaiting sat status, 3 = awaiting END_k
     let phase = cell 0;
     let curKey = cell "";
     let curStatus = cell "";
     let tainted = cell false;
-    while (match @cur { Nil -> false, _ -> true }) {
-        match @cur {
-            Cons(rawLn, r) -> {
-                let tok = stripEchoQuotes(trimLine(rawLn));
-                if (strLen(tok) == 0) {
-                    ()
-                } else {
-                    match extractExactFrameMarker(tok, "@@GS_BEGIN_") {
-                        Some(k) -> {
-                            phase <- 1;
-                            curKey <- k;
-                            curStatus <- "";
-                            tainted <- false
-                        },
-                        None -> {
-                            let ph = @phase;
-                            let k = @curKey;
-                            if (ph == 1) {
-                                if (tok == "@@GS_CHECK_" + k + "@@") {
-                                    phase <- 2
-                                } else {
-                                    tainted <- true
-                                }
-                            } else if (ph == 2) {
-                                if (!@tainted && (tok == "unsat" || tok == "sat" || tok == "unknown")) {
-                                    curStatus <- tok;
-                                    phase <- 3
-                                } else {
-                                    tainted <- true;
-                                    phase <- 0
-                                }
-                            } else if (ph == 3) {
-                                if (!@tainted && tok == "@@GS_END_" + k + "@@") {
-                                    mapInsert(res, k, @curStatus)
-                                };
-                                phase <- 0
-                            }
-                        },
+    forEach(strSplitChar(stdoutText, '\n'), (rawLn: String) -> {
+        let tok = stripEchoQuotes(trimLine(rawLn));
+        if (strLen(tok) > 0) {
+            match extractExactFrameMarker(tok, "@@GS_BEGIN_") {
+                Some(k) -> {
+                    phase <- 1;
+                    curKey <- k;
+                    curStatus <- "";
+                    tainted <- false
+                },
+                None -> {
+                    let ph = @phase;
+                    let k = @curKey;
+                    if (ph == 1) {
+                        if (tok == "@@GS_CHECK_" + k + "@@") phase <- 2
+                        else tainted <- true
+                    } else if (ph == 2) {
+                        if (!@tainted && (tok == "unsat" || tok == "sat" || tok == "unknown")) {
+                            curStatus <- tok;
+                            phase <- 3
+                        } else {
+                            tainted <- true;
+                            phase <- 0
+                        }
+                    } else if (ph == 3) {
+                        if (!@tainted && tok == "@@GS_END_" + k + "@@") {
+                            mapInsert(res, k, @curStatus)
+                        };
+                        phase <- 0
                     }
-                };
-                cur <- r
-            },
-            Nil -> (),
+                },
+            }
         }
-    };
+    });
     res
 }
 pub def flushPendingObligations(ctx: VerifyCtx): Void = {
@@ -1037,13 +896,7 @@ pub def flushPendingObligations(ctx: VerifyCtx): Void = {
         (Cons(onlyOb, Nil), None) -> dischargeSinglePendingOb(ctx, onlyOb),
         (_, None) ->
             if (isCvc5Binary(ctx.vcSolver)) {
-                let c0 = cell obs;
-                while (match @c0 { Nil -> false, _ -> true } && match @ctx.vcSolverErr { None -> true, Some(_) -> false }) {
-                    match @c0 {
-                        Cons(po, r) -> { dischargeSinglePendingOb(ctx, po); c0 <- r },
-                        Nil -> (),
-                    }
-                }
+                dischargeAllSingle(ctx, obs)
             } else {
                 let seq = @ctx.vcNextSym;
                 ctx.vcNextSym <- seq + 1;
@@ -1064,66 +917,30 @@ pub def flushPendingObligations(ctx: VerifyCtx): Void = {
                                 let _ = removeFile(smtPath);
                                 match runRes {
                                     Err(e) -> ctx.vcSolverErr <- Some("failed to invoke SMT solver '" + ctx.vcSolver + "': " + e + " (install Z3/CVC5 or pass --solver <path>)"),
-                                    Ok(None) -> {
+                                    Ok(None) ->
                                         // Batch process timed out overall: fall back per obligation so individual timeouts/proofs stay exact
-                                        let cf = cell obs;
-                                        while (match @cf { Nil -> false, _ -> true } && match @ctx.vcSolverErr { None -> true, Some(_) -> false }) {
-                                            match @cf {
-                                                Cons(po, r) -> { dischargeSinglePendingOb(ctx, po); cf <- r },
-                                                Nil -> (),
-                                            }
-                                        }
-                                    },
+                                        dischargeAllSingle(ctx, obs),
                                     Ok(Some(out)) -> {
                                         let exitOk = match out.status { Exited(0) -> true, _ -> false };
                                         let stderrClean = strLen(trimLine(out.stderr)) == 0;
                                         if (!exitOk || !stderrClean) {
-                                            let cfErr = cell obs;
-                                            while (match @cfErr { Nil -> false, _ -> true } && match @ctx.vcSolverErr { None -> true, Some(_) -> false }) {
-                                                match @cfErr {
-                                                    Cons(po, r) -> { dischargeSinglePendingOb(ctx, po); cfErr <- r },
-                                                    Nil -> (),
-                                                }
-                                            }
+                                            dischargeAllSingle(ctx, obs)
                                         } else {
                                             let statusMap = parseBatchedStatuses(out.stdout);
                                             let idx = cell 0;
-                                            let cf = cell obs;
-                                            while (match @cf { Nil -> false, _ -> true } && match @ctx.vcSolverErr { None -> true, Some(_) -> false }) {
-                                                match @cf {
-                                                    Cons(po, r) -> {
-                                                        let k = intToStr(@idx);
-                                                        idx <- @idx + 1;
-                                                        match mapGet(statusMap, k) {
-                                                            Some("unsat") ->
-                                                                ctx.vcResultsRev <- Cons(MkObResult {
-                                                                    obFn: po.poFn,
-                                                                    obKind: po.poKind,
-                                                                    obStatus: "proved",
-                                                                    obSpan: po.poSpan,
-                                                                    obMsg: po.poMsg,
-                                                                    obHint: None,
-                                                                    obModel: Nil,
-                                                                }, @ctx.vcResultsRev),
-                                                            Some("unknown") ->
-                                                                ctx.vcResultsRev <- Cons(MkObResult {
-                                                                    obFn: po.poFn,
-                                                                    obKind: po.poKind,
-                                                                    obStatus: "unknown",
-                                                                    obSpan: po.poSpan,
-                                                                    obMsg: po.poMsg,
-                                                                    obHint: Some("SMT solver returned unknown or timed out"),
-                                                                    obModel: Nil,
-                                                                }, @ctx.vcResultsRev),
-                                                            _ ->
-                                                                // `sat` (extract counterexample model!) or missing/tainted frame -> exact single query
-                                                                dischargeSinglePendingOb(ctx, po),
-                                                        };
-                                                        cf <- r
-                                                    },
-                                                    Nil -> (),
+                                            eachWhileNoErr(obs, ctx.vcSolverErr, (po: PendingOb) -> {
+                                                let k = intToStr(@idx);
+                                                idx <- @idx + 1;
+                                                match mapGet(statusMap, k) {
+                                                    Some("unsat") ->
+                                                        recordObResult(ctx, po.poFn, po.poKind, "proved", po.poSpan, po.poMsg, None, Nil),
+                                                    Some("unknown") ->
+                                                        recordObResult(ctx, po.poFn, po.poKind, "unknown", po.poSpan, po.poMsg, Some("SMT solver returned unknown or timed out"), Nil),
+                                                    _ ->
+                                                        // `sat` (extract counterexample model!) or missing/tainted frame -> exact single query
+                                                        dischargeSinglePendingOb(ctx, po),
                                                 }
-                                            }
+                                            })
                                         }
                                     },
                                 }
@@ -1169,40 +986,16 @@ pub def dischargeOptGoal(
 }
 
 // ============================================================================
-// Pattern Matching Support in SMT
+// Pattern Matching Support & Exact Bitwise Helpers in SMT
 // ============================================================================
-pub def adtHeadNameAndArgs(ty: Type): (Option String, List Type) = match ty {
-    TyCon(n) -> (Some(n), Nil),
-    TyComp(b, a) -> {
-        let (h, args) = adtHeadNameAndArgs(b);
-        (h, listAppend(args, [a]))
-    },
-    _ -> (None, Nil),
-}
 pub def isPureSmtIteType(ctx: VerifyCtx, ty: Type): Bool =
     match typeToSmtSort(ty) {
         Some(_) -> true,
-        None -> match adtHeadNameAndArgs(ty) {
+        None -> match adtHeadAndArgs(ty) {
             (Some(nm), _) -> match mapGet(ctx.vcAdtReg, nm) {
                 Some(info) -> match info.variants {
                     Nil -> false,
-                    _ -> {
-                        let allFieldless = cell true;
-                        let cv = cell info.variants;
-                        while (@allFieldless && match @cv { Nil -> false, _ -> true }) {
-                            match @cv {
-                                Cons(v, r) -> {
-                                    match v.fieldTypes {
-                                        Nil -> (),
-                                        _ -> allFieldless <- false,
-                                    };
-                                    cv <- r
-                                },
-                                Nil -> (),
-                            }
-                        };
-                        @allFieldless
-                    },
+                    vs -> all(vs, (v: VariantInfo) -> match v.fieldTypes { Nil -> true, _ -> false }),
                 },
                 None -> false,
             },
@@ -1219,14 +1012,12 @@ pub def smtExactPopCount32(x: String): String =
     + " (bvand (bvadd __pc4 (bvlshr __pc4 #x00000010)) #x0000003f))))))"
 
 /// Exact 32-bit trailing-zero count (`0..32` as `(_ BitVec 32)`, `ctz(0) == 32`).
-/// Exact 32-bit trailing-zero count (`0..32` as `(_ BitVec 32)`, `ctz(0) == 32`).
 pub def smtExactCtz32(x: String): String =
     "(let ((__ctz0 " + x + "))"
     + " (ite (= __ctz0 #x00000000) #x00000020 "
     + smtExactPopCount32("(bvsub (bvand __ctz0 (bvneg __ctz0)) #x00000001)")
     + "))"
 
-/// Exact 32-bit leading-zero count (`0..32` as `(_ BitVec 32)`, `clz(0) == 32`).
 /// Exact 32-bit leading-zero count (`0..32` as `(_ BitVec 32)`, `clz(0) == 32`).
 pub def smtExactClz32(x: String): String =
     "(let ((__clz0 " + x + "))"
@@ -1240,18 +1031,3 @@ pub def smtExactClz32(x: String): String =
     + " (let ((__clz_x4 (ite (bvuge __clz_x3 #x00000004) (bvlshr __clz_x3 #x00000002) __clz_x3))"
     + " (__clz_n4 (ite (bvuge __clz_x3 #x00000004) __clz_n3 (bvadd __clz_n3 #x00000002))))"
     + " (ite (bvuge __clz_x4 #x00000002) __clz_n4 (bvadd __clz_n4 #x00000001))))))))"
-
-/// True iff `fnNm` participates in a non-empty call cycle (`fnNm ->+ fnNm`, 1 or more call edges).
-pub def stWithDecls(st: SymState, decls: List SmtDecl): SymState = MkSymState {
-    stDecls: decls,
-    stVars: st.stVars,
-    stCells: st.stCells,
-    stLocSorts: st.stLocSorts,
-    stArrLens: st.stArrLens,
-    stArrMems: st.stArrMems,
-    stDataTags: st.stDataTags,
-    stDataCtorTags: st.stDataCtorTags,
-    stDataFields: st.stDataFields,
-    stPath: st.stPath,
-    stUserVars: st.stUserVars,
-}
