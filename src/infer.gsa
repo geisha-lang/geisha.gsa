@@ -33,7 +33,8 @@ use ast.{
     Item, ItForm, ItExtern, ItAlias, ItAlg, ItConcept, ItInstance,
     DefAttr, AttrExport, AttrCtor, AttrCStruct, AttrVerified, hasAttrVerified, AttrOpaque, hasAttrOpaque,
     Def, MkDef,
-    patBoundNames, patBindsName, eachTypeChild, anyTypeChild, mapTypeChildren, eachFormChild
+    patBoundNames, patBindsName,
+    Plate, eachChild, anyChild, mapChildren
 }
 use diag.{formatSpanDiag, formatSpanDiagNoNear, formatSpanDiagHint, formatSpanWarnHint, diagSpanTerm, diagGetFile, diagEmitWarn}
 use builtins.{isImpureContractPrim, isMutableAllocCallee, isObjcMethodEncodingIntrinsic, isObjcCheckEncodingIntrinsic}
@@ -139,14 +140,6 @@ def isUnsuffixedNumLit(f: Form): Bool = match f.node {
 
 def isObjcCompileTimeIntrinsic(name: String): Bool =
     isObjcMethodEncodingIntrinsic(name) || isObjcCheckEncodingIntrinsic(name)
-
-def isRadixDisp(s: String): Bool = {
-    let off = if (strLen(s) > 0 && strByteAt(s, 0) == 45) 1 else 0;
-    if (strLen(s) >= off + 3 && strByteAt(s, off) == 48) {
-        let b1 = strByteAt(s, off + 1);
-        b1 == 120 || b1 == 111 || b1 == 98
-    } else false
-}
 
 def resolvePendingIntLit(
     ctx: InferCtx,
@@ -1828,11 +1821,7 @@ def closureCapturesScoped(ctx: InferCtx, env: TypeEnv, f: Form, boundNames: List
             };
             gHit || closureCapturesScoped(ctx, env, a.body, nb)
         }),
-    _ -> {
-        let hit = cell false;
-        eachFormChild(f, c -> if (!@hit && closureCapturesScoped(ctx, env, c, boundNames)) { hit <- true });
-        @hit
-    },
+    _ -> anyChild(f, c -> closureCapturesScoped(ctx, env, c, boundNames)),
 }
 
 def checkClosureCaptures(
@@ -2253,7 +2242,7 @@ def collectDirectImpurityAndCalls(
     },
     ExContract(_, b) -> collectDirectImpurityAndCalls(b, bound, isImpure, callees),
     ExLoopContract(_, _, b) -> collectDirectImpurityAndCalls(b, bound, isImpure, callees),
-    _ -> eachFormChild(f, c -> collectDirectImpurityAndCalls(c, bound, isImpure, callees)),
+    _ -> eachChild(f, c -> collectDirectImpurityAndCalls(c, bound, isImpure, callees)),
 }
 
 def buildImpureFnSet(ctx: InferCtx, defs: List Def): Map String Bool = {
@@ -2370,7 +2359,7 @@ def exprRefsNonEntryVar(
     _ -> {
         let eb = cell false;
         let loc = cell false;
-        eachFormChild(f, c -> {
+        eachChild(f, c -> {
             let (b1, b2) = exprRefsNonEntryVar(c, entryVars, outerBound, innerBound, ensBindOpt);
             if (b1) { eb <- true };
             if (b2) { loc <- true }
@@ -3027,11 +3016,7 @@ def formCallsMutableAlloc(f: Form): Bool = match f.node {
         };
         directHit || formCallsMutableAlloc(c) || any(args, formCallsMutableAlloc)
     },
-    _ -> {
-        let hit = cell false;
-        eachFormChild(f, c -> if (!@hit && formCallsMutableAlloc(c)) { hit <- true });
-        @hit
-    },
+    _ -> anyChild(f, c -> formCallsMutableAlloc(c)),
 }
 
 def formRefsAnySet(f: Form, bound: List String, targetSet: Map String Bool): Bool = match f.node {
@@ -3048,11 +3033,7 @@ def formRefsAnySet(f: Form, bound: List String, targetSet: Map String Bool): Boo
             let gHit = match a.guard { Some(g) -> formRefsAnySet(g, ab, targetSet), None -> false };
             gHit || formRefsAnySet(a.body, ab, targetSet)
         }),
-    _ -> {
-        let hit = cell false;
-        eachFormChild(f, c -> if (!@hit && formRefsAnySet(c, bound, targetSet)) { hit <- true });
-        @hit
-    },
+    _ -> anyChild(f, c -> formRefsAnySet(c, bound, targetSet)),
 }
 
 def precomputeTopTaint(ctx: InferCtx, allDefs: List Def, expandedAnnots: Map String Scheme): Void = {
@@ -3473,11 +3454,7 @@ def formMentionsScriptRetRes(f: Form): Bool = match f.node {
     ExLit(_) -> false,
     ExContract(_, b) -> formMentionsScriptRetRes(b),
     ExLoopContract(_, _, b) -> formMentionsScriptRetRes(b),
-    _ -> {
-        let hit = cell false;
-        eachFormChild(f, c -> if (!@hit && formMentionsScriptRetRes(c)) { hit <- true });
-        @hit
-    },
+    _ -> anyChild(f, c -> formMentionsScriptRetRes(c)),
 }
 
 def defsHaveScriptRetResMain(defs: List Def): Bool =
@@ -3486,59 +3463,29 @@ def defsHaveScriptRetResMain(defs: List Def): Bool =
         _ -> false,
     })
 
-def rewriteScriptMainFormResToOpt(f: Form): Form = {
-    let nnode = match f.node {
-        ExVar("$gs$script_ret_res") -> ExVar("$gs$script_ret_opt"),
-        ExVar(_) -> f.node,
-        ExLit(_) -> f.node,
-        ExAbs(_, _, _) -> f.node,
-        ExField(e, nm) -> ExField(rewriteScriptMainFormResToOpt(e), nm),
-        ExUn(op, e) -> ExUn(op, rewriteScriptMainFormResToOpt(e)),
-        ExTry(e) -> ExTry(rewriteScriptMainFormResToOpt(e)),
-        ExTuple(es) -> ExTuple(fmap((e) -> rewriteScriptMainFormResToOpt(e), es)),
-        ExList(es) -> ExList(fmap((e) -> rewriteScriptMainFormResToOpt(e), es)),
-        ExBlock(es) -> ExBlock(fmap((e) -> rewriteScriptMainFormResToOpt(e), es)),
-        ExStructInit(c, fs) -> ExStructInit(c, fmap((p) -> match p { (k, v) -> (k, rewriteScriptMainFormResToOpt(v)) }, fs)),
-        ExApply(c, args) -> ExApply(rewriteScriptMainFormResToOpt(c), fmap((a) -> rewriteScriptMainFormResToOpt(a), args)),
-        ExBin(op, l, r) -> ExBin(op, rewriteScriptMainFormResToOpt(l), rewriteScriptMainFormResToOpt(r)),
-        ExWhile(c, b) -> ExWhile(rewriteScriptMainFormResToOpt(c), rewriteScriptMainFormResToOpt(b)),
-        ExContract(fc, b) -> ExContract(fc, rewriteScriptMainFormResToOpt(b)),
-        ExLoopContract(invs, decs, b) -> ExLoopContract(invs, decs, rewriteScriptMainFormResToOpt(b)),
-        ExLet(vd, v, b) -> ExLet(vd, rewriteScriptMainFormResToOpt(v), rewriteScriptMainFormResToOpt(b)),
-        ExIf(c, t, e) -> ExIf(rewriteScriptMainFormResToOpt(c), rewriteScriptMainFormResToOpt(t), rewriteScriptMainFormResToOpt(e)),
-        ExMatch(scrut, arms) -> {
-            let s2 = rewriteScriptMainFormResToOpt(scrut);
-            match arms {
-                Cons(a1, Cons(a2, Nil)) -> match (a1.pat, a2.pat) {
-                    (PatCtor(_, Cons(PatVar(enm, _), Nil)), PatCtor(_, Cons(PatVar(onm, osp), Nil)))
-                        if (strStartsWith(enm, ".try_err_") && strStartsWith(onm, ".try_ok_")) -> {
-                        let noneArm = MkMatchArm {
-                            pat: PatCtor("std.option.None", Nil),
-                            guard: None,
-                            body: MkForm { pos: a1.body.pos, ty: ScmSlot, annot: None, node: ExVar("std.option.None") },
-                        };
-                        let someArm = MkMatchArm {
-                            pat: PatCtor("std.option.Some", [PatVar(onm, osp)]),
-                            guard: None,
-                            body: rewriteScriptMainFormResToOpt(a2.body),
-                        };
-                        ExMatch(s2, [noneArm, someArm])
-                    },
-                    _ -> ExMatch(s2, fmap((a: MatchArm) -> MkMatchArm {
-                        pat: a.pat,
-                        guard: fmap((g) -> rewriteScriptMainFormResToOpt(g), a.guard),
-                        body: rewriteScriptMainFormResToOpt(a.body),
-                    }, arms)),
-                },
-                _ -> ExMatch(s2, fmap((a: MatchArm) -> MkMatchArm {
-                    pat: a.pat,
-                    guard: fmap((g) -> rewriteScriptMainFormResToOpt(g), a.guard),
-                    body: rewriteScriptMainFormResToOpt(a.body),
-                }, arms)),
-            }
+def rewriteScriptMainFormResToOpt(f: Form): Form = match f.node {
+    ExVar("$gs$script_ret_res") -> MkForm { pos: f.pos, ty: f.ty, annot: f.annot, node: ExVar("$gs$script_ret_opt") },
+    ExAbs(_, _, _) -> f,
+    ExContract(fc, b) -> MkForm { pos: f.pos, ty: f.ty, annot: f.annot, node: ExContract(fc, rewriteScriptMainFormResToOpt(b)) },
+    ExLoopContract(invs, decs, b) -> MkForm { pos: f.pos, ty: f.ty, annot: f.annot, node: ExLoopContract(invs, decs, rewriteScriptMainFormResToOpt(b)) },
+    ExMatch(scrut, Cons(a1, Cons(a2, Nil))) -> match (a1.pat, a2.pat) {
+        (PatCtor(_, Cons(PatVar(enm, _), Nil)), PatCtor(_, Cons(PatVar(onm, osp), Nil)))
+            if (strStartsWith(enm, ".try_err_") && strStartsWith(onm, ".try_ok_")) -> {
+            let noneArm = MkMatchArm {
+                pat: PatCtor("std.option.None", Nil),
+                guard: None,
+                body: MkForm { pos: a1.body.pos, ty: ScmSlot, annot: None, node: ExVar("std.option.None") },
+            };
+            let someArm = MkMatchArm {
+                pat: PatCtor("std.option.Some", [PatVar(onm, osp)]),
+                guard: None,
+                body: rewriteScriptMainFormResToOpt(a2.body),
+            };
+            MkForm { pos: f.pos, ty: f.ty, annot: f.annot, node: ExMatch(rewriteScriptMainFormResToOpt(scrut), [noneArm, someArm]) }
         },
-    };
-    MkForm { pos: f.pos, ty: f.ty, annot: f.annot, node: nnode }
+        _ -> mapChildren(f, c -> rewriteScriptMainFormResToOpt(c)),
+    },
+    _ -> mapChildren(f, c -> rewriteScriptMainFormResToOpt(c)),
 }
 
 def rewriteDefsScriptMainResToOpt(defs: List Def): List Def =

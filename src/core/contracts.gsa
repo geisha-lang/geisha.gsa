@@ -15,7 +15,8 @@ use ast.{
     OpEq, OpNe, OpLt, OpLe, OpGt, OpGe,
     UnOp, UnNot, UnNeg, UnBitNot,
     VarDecl, MkVarDecl, Pattern, PatVar, PatWild, PatLit, PatTuple, PatCtor, PatStruct,
-    Span, emptySpan
+    Span, emptySpan,
+    Plate, eachChild, anyChild, mapChildren
 }
 use infer.{AdtInfo, VariantInfo}
 use diag.formatSpanDiagHint
@@ -28,7 +29,7 @@ use core.{
     isShadowedBuiltin, mkUnitTerm, mkContractCheckTerm, mkDecreasesCheckTerm,
     kUnique, collectPatVarsList, kTypeHasMutContainer, kTypeIsCloneablePreState, assocLookupStr, mkDeepClonePreStateTerm, kAdtHeadAndArgs,
     CoreCloneOps, MkCoreCloneOps, coreCloneTerm, alphaRenamePattern,
-    eachTermChild, anyTermChild, mapTermChildren, mapTermChildrenScoped, anyTermChildScoped
+    mapTermChildrenScoped, anyTermChildScoped
 }
 
 data CheckLowerCtx {
@@ -73,16 +74,6 @@ def mkTrCellSet(sp: Span, elemTy: Type, cellVar: TaggedTerm, valTerm: TaggedTerm
 def termMentionsAnyBound(tm: TaggedTerm, targets: List String, shadowed: List String): Bool = match tm.tnode {
     TmVar(v) -> !listContainsStr(shadowed, v) && listContainsStr(targets, v),
     TmWhile(_, _) -> false,
-    TmApplyDir(vd, args) ->
-        if ((vd.vname == "$gs$forall" || vd.vname == "$gs$exists") && listLen(args) == 2) {
-            match args {
-                Cons(qv, Cons(qb, _)) -> match qv.tnode {
-                    TmVar(qn) -> termMentionsAnyBound(qb, targets, Cons(qn, shadowed)),
-                    _ -> any(args, a -> termMentionsAnyBound(a, targets, shadowed)),
-                },
-                _ -> false,
-            }
-        } else any(args, a -> termMentionsAnyBound(a, targets, shadowed)),
     _ -> anyTermChildScoped(tm, shadowed, (c, sh) -> termMentionsAnyBound(c, targets, sh)),
 }
 
@@ -119,7 +110,7 @@ def scanDirectMutGlobsAndCallees(
         TmMakeCls(_, cs, _) -> calleesOut <- addUniqueStr(@calleesOut, cs.clsEntry),
         _ -> (),
     };
-    eachTermChild(tm, c -> scanDirectMutGlobsAndCallees(ctx, c, globTys, globsOut, calleesOut))
+    eachChild(tm, c -> scanDirectMutGlobsAndCallees(ctx, c, globTys, globsOut, calleesOut))
 }
 
 def computeTransitiveFnMutGlobs(
@@ -194,7 +185,7 @@ def rewriteBodyWithOldGlobalParams(cctx: CheckLowerCtx, tm: TaggedTerm, gs: List
                 },
             }
         },
-        _ -> mapTermChildren(tm, c -> rewriteBodyWithOldGlobalParams(cctx, c, gs)),
+        _ -> mapChildren(tm, c -> rewriteBodyWithOldGlobalParams(cctx, c, gs)),
     }
 }
 
@@ -292,50 +283,38 @@ def rewriteInsideOldTermForCheck(
             } else tm
         },
         TmWhile(_, _) -> tm,
-        TmApplyDir(vd, args) ->
-            if (vd.vname == "$gs$old") {
-                match args {
-                    Cons(a0, _) -> rewriteInsideOldTermForCheck(cctx, a0, innerBound, varSnapMap, snapsRev),
-                    Nil -> tm,
-                }
-            } else if ((vd.vname == "$gs$forall" || vd.vname == "$gs$exists") && listLen(args) == 2) {
-                match args {
-                    Cons(qv, Cons(qb, _)) -> match qv.tnode {
-                        TmVar(qn) -> MkTerm {
-                            tspan: sp, tscm: scm,
-                            tnode: TmApplyDir(vd, [qv, rewriteInsideOldTermForCheck(cctx, qb, Cons(qn, innerBound), varSnapMap, snapsRev)]),
-                        },
-                        _ -> tm,
-                    },
-                    _ -> tm,
-                }
-            } else {
-                let rwArgs = listMap(args, a -> rewriteInsideOldTermForCheck(cctx, a, innerBound, varSnapMap, snapsRev));
-                let gs = match mapGet(cctx.clFnMutGlobs, vd.vname) { Some(xs) -> xs, None -> Nil };
-                match gs {
-                    Nil -> MkTerm { tspan: sp, tscm: scm, tnode: TmApplyDir(vd, rwArgs) },
-                    _ -> {
-                        let extraSnapArgsRev: Cell (List TaggedTerm) = cell Nil;
-                        let allSnapped = cell true;
-                        forEach(gs, entry -> {
-                            let (gn, gty) = entry;
-                            let gScm = ScmMono(gty);
-                            let gRef = MkTerm { tspan: sp, tscm: gScm, tnode: TmGlobalVar(gn) };
-                            match ensurePreStateSnapVar(ctx, sp, "glob:" + gn, gn, gScm, gRef, varSnapMap, snapsRev) {
-                                Some(snm) -> extraSnapArgsRev <- Cons(MkTerm { tspan: sp, tscm: gScm, tnode: TmVar(snm) }, @extraSnapArgsRev),
-                                None -> allSnapped <- false,
-                            }
-                        });
-                        if (!@allSnapped) {
-                            MkTerm { tspan: sp, tscm: scm, tnode: TmApplyDir(vd, rwArgs) }
-                        } else {
-                            let specNm = ensureOldGlobalSpecializedFn(cctx, vd.vname, gs);
-                            let newVd = MkVarDecl { vname: specNm, vscm: appendExtraParamTypesToScm(vd.vscm, gs) };
-                            MkTerm { tspan: sp, tscm: scm, tnode: TmApplyDir(newVd, listAppend(rwArgs, listRev(@extraSnapArgsRev))) }
-                        }
-                    },
-                }
+        TmApplyDir(vd, args) if (vd.vname == "$gs$old") ->
+            match args {
+                Cons(a0, _) -> rewriteInsideOldTermForCheck(cctx, a0, innerBound, varSnapMap, snapsRev),
+                Nil -> tm,
             },
+        TmApplyDir(vd, args) if (vd.vname != "$gs$forall" && vd.vname != "$gs$exists") -> {
+            let rwArgs = listMap(args, a -> rewriteInsideOldTermForCheck(cctx, a, innerBound, varSnapMap, snapsRev));
+            let gs = match mapGet(cctx.clFnMutGlobs, vd.vname) { Some(xs) -> xs, None -> Nil };
+            match gs {
+                Nil -> MkTerm { tspan: sp, tscm: scm, tnode: TmApplyDir(vd, rwArgs) },
+                _ -> {
+                    let extraSnapArgsRev: Cell (List TaggedTerm) = cell Nil;
+                    let allSnapped = cell true;
+                    forEach(gs, entry -> {
+                        let (gn, gty) = entry;
+                        let gScm = ScmMono(gty);
+                        let gRef = MkTerm { tspan: sp, tscm: gScm, tnode: TmGlobalVar(gn) };
+                        match ensurePreStateSnapVar(ctx, sp, "glob:" + gn, gn, gScm, gRef, varSnapMap, snapsRev) {
+                            Some(snm) -> extraSnapArgsRev <- Cons(MkTerm { tspan: sp, tscm: gScm, tnode: TmVar(snm) }, @extraSnapArgsRev),
+                            None -> allSnapped <- false,
+                        }
+                    });
+                    if (!@allSnapped) {
+                        MkTerm { tspan: sp, tscm: scm, tnode: TmApplyDir(vd, rwArgs) }
+                    } else {
+                        let specNm = ensureOldGlobalSpecializedFn(cctx, vd.vname, gs);
+                        let newVd = MkVarDecl { vname: specNm, vscm: appendExtraParamTypesToScm(vd.vscm, gs) };
+                        MkTerm { tspan: sp, tscm: scm, tnode: TmApplyDir(newVd, listAppend(rwArgs, listRev(@extraSnapArgsRev))) }
+                    }
+                },
+            }
+        },
         _ -> mapTermChildrenScoped(tm, innerBound, (c, sh) -> rewriteInsideOldTermForCheck(cctx, c, sh, varSnapMap, snapsRev)),
     }
 }
@@ -348,25 +327,10 @@ def rewriteOldInEnsuresTerm(
     snapsRev: Cell (List (String, Scheme, TaggedTerm))
 ): TaggedTerm = match tm.tnode {
     TmWhile(_, _) -> tm,
-    TmApplyDir(vd, args) ->
-        if (vd.vname == "$gs$old") {
-            match args {
-                Cons(a0, _) -> rewriteInsideOldTermForCheck(cctx, a0, innerBound, varSnapMap, snapsRev),
-                Nil -> tm,
-            }
-        } else if ((vd.vname == "$gs$forall" || vd.vname == "$gs$exists") && listLen(args) == 2) {
-            match args {
-                Cons(qv, Cons(qb, _)) -> match qv.tnode {
-                    TmVar(qn) -> MkTerm {
-                        tspan: tm.tspan, tscm: tm.tscm,
-                        tnode: TmApplyDir(vd, [qv, rewriteOldInEnsuresTerm(cctx, qb, Cons(qn, innerBound), varSnapMap, snapsRev)]),
-                    },
-                    _ -> tm,
-                },
-                _ -> tm,
-            }
-        } else {
-            MkTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmApplyDir(vd, listMap(args, a -> rewriteOldInEnsuresTerm(cctx, a, innerBound, varSnapMap, snapsRev))) }
+    TmApplyDir(vd, args) if (vd.vname == "$gs$old") ->
+        match args {
+            Cons(a0, _) -> rewriteInsideOldTermForCheck(cctx, a0, innerBound, varSnapMap, snapsRev),
+            Nil -> tm,
         },
     _ -> mapTermChildrenScoped(tm, innerBound, (c, sh) -> rewriteOldInEnsuresTerm(cctx, c, sh, varSnapMap, snapsRev)),
 }
@@ -395,7 +359,7 @@ def assocLookupTermPair(xs: List (String, TaggedTerm), key: String): Option Tagg
 
 def termHasOldCall(tm: TaggedTerm): Bool = match tm.tnode {
     TmApplyDir(vd, args) -> vd.vname == "$gs$old" || any(args, a -> termHasOldCall(a)),
-    _ -> anyTermChild(tm, c -> termHasOldCall(c)),
+    _ -> anyChild(tm, c -> termHasOldCall(c)),
 }
 
 def extractEnsuresCondsFromStmts(stmts: List TaggedTerm, accRev: List TaggedTerm): Option (List TaggedTerm) = match stmts {
@@ -509,7 +473,7 @@ def isTriviallyTotalTerm(tm: TaggedTerm, rawFns: Map String FunDef, extraFns: Ma
                 },
                 None -> false,
             },
-        _ -> !anyTermChild(tm, c -> !isTriviallyTotalTerm(c, rawFns, extraFns, depth)),
+        _ -> !anyChild(tm, c -> !isTriviallyTotalTerm(c, rawFns, extraFns, depth)),
     }
 
 def alphaRenamePat(
@@ -619,7 +583,7 @@ def termHasLoopOrCls(tm: TaggedTerm): Bool = match tm.tnode {
     TmWhile(_, _) -> true,
     TmMakeCls(_, _, _) -> true,
     TmApplyCls(_, _) -> true,
-    _ -> anyTermChild(tm, c -> termHasLoopOrCls(c)),
+    _ -> anyChild(tm, c -> termHasLoopOrCls(c)),
 }
 
 def buildParamTermSubst(ps: List VarDecl, args: List TaggedTerm): Option (List (String, TaggedTerm)) = {
@@ -1058,7 +1022,7 @@ def inlinePureLetsTerm(tm: TaggedTerm, env: List (String, TaggedTerm)): TaggedTe
     TmApplyCls(_, _) -> tm,
     TmWhile(_, _) -> tm,
     TmMatch(_, _) -> tm,
-    _ -> mapTermChildren(tm, c -> inlinePureLetsTerm(c, env)),
+    _ -> mapChildren(tm, c -> inlinePureLetsTerm(c, env)),
 }
 
 /// Only types whose runtime `==` is universally reflexive (`forall v: T. (v == v) == true`).
@@ -2460,7 +2424,7 @@ def lowerContractsInTerm(cctx: CheckLowerCtx, t: TaggedTerm): TaggedTerm = {
                     }
                 } else MkTerm { tspan: sp, tscm: scm, tnode: TmMakeData(adt, tag, lfs, ftys, targs) }
             },
-            _ -> mapTermChildren(t, c -> lowerContractsInTerm(cctx, c)),
+            _ -> mapChildren(t, c -> lowerContractsInTerm(cctx, c)),
         }
         },
     }
