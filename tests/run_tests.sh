@@ -2195,7 +2195,225 @@ if [ "$MIX_RC" -eq 0 ] || ! printf '%s' "$MIX_ERR" | grep -q 'cannot mix top-lev
     exit 1
 fi
 
-echo "PASS [script_mode]: shebang, top-level statements, cached geisha run (+ dep invalidation), and geisha eval verified"
+# 32d: Top-level `?` error propagation (Result/Option) and explicit `def main(): Int` exit code
+cat > "$TMP_DIR/t32_try_ok.gsa" << 'EOF'
+use std.str.{parseInt, intToStr}
+let a = parseInt("20")?
+let b = parseInt("22")?
+printLn(intToStr(a + b))
+EOF
+OUT_TRY_OK="$(HOME="$SCRIPT_HOME" "$GEISHA_BIN" run --runtime "$GEISHA_RUNTIME" "$TMP_DIR/t32_try_ok.gsa")"
+if [ "$OUT_TRY_OK" != "42" ]; then
+    echo "FAIL [script_try_ok]: expected '42', got '$OUT_TRY_OK'" >&2
+    exit 1
+fi
+
+cat > "$TMP_DIR/t32_try_err.gsa" << 'EOF'
+use std.str.parseInt
+let a = parseInt("not_a_number")?
+printLn("unreachable")
+EOF
+set +e
+OUT_TRY_ERR="$(HOME="$SCRIPT_HOME" "$GEISHA_BIN" run --runtime "$GEISHA_RUNTIME" "$TMP_DIR/t32_try_err.gsa" 2>&1)"
+RC_TRY_ERR=$?
+set -e
+if [ "$RC_TRY_ERR" -eq 0 ] || ! printf '%s' "$OUT_TRY_ERR" | grep -q 'error:'; then
+    echo "FAIL [script_try_err]: expected non-zero exit + 'error:' on stderr, got rc=$RC_TRY_ERR out='$OUT_TRY_ERR'" >&2
+    exit 1
+fi
+
+# Trailing explicit Err in a `?` script must NOT be discarded
+cat > "$TMP_DIR/t32_try_tail_err.gsa" << 'EOF'
+let x = Ok(1)?
+if (x == 1) Err("tail-boom") else Ok(())
+EOF
+set +e
+OUT_TAIL_ERR="$(HOME="$SCRIPT_HOME" "$GEISHA_BIN" run --runtime "$GEISHA_RUNTIME" "$TMP_DIR/t32_try_tail_err.gsa" 2>&1)"
+RC_TAIL_ERR=$?
+set -e
+if [ "$RC_TAIL_ERR" -eq 0 ] || ! printf '%s' "$OUT_TAIL_ERR" | grep -q 'error: tail-boom'; then
+    echo "FAIL [script_try_tail_err]: expected rc!=0 + 'error: tail-boom', got rc=$RC_TAIL_ERR out='$OUT_TAIL_ERR'" >&2
+    exit 1
+fi
+
+# Explicit `def main(): Int` sets process exit code
+set +e
+HOME="$SCRIPT_HOME" "$GEISHA_BIN" eval --runtime "$GEISHA_RUNTIME" 'def main(): Int = 7'
+RC_MAIN_INT=$?
+set -e
+if [ "$RC_MAIN_INT" -ne 7 ]; then
+    echo "FAIL [main_int_exit]: expected exit code 7, got $RC_MAIN_INT" >&2
+    exit 1
+fi
+
+# 32e: `geisha run -` and `geisha eval -` reading from stdin with args + `--dev`/`--no-cache`
+OUT_RUN_STDIN="$(printf 'use sys.env.argAt\nprintLn("run:" + argAt(1))\n' | HOME="$SCRIPT_HOME" "$GEISHA_BIN" run --runtime "$GEISHA_RUNTIME" - stdinarg)"
+if [ "$OUT_RUN_STDIN" != "run:stdinarg" ]; then
+    echo "FAIL [run_stdin]: expected 'run:stdinarg', got '$OUT_RUN_STDIN'" >&2
+    exit 1
+fi
+OUT_EVAL_STDIN="$(printf 'use sys.env.argAt\nprintLn("eval:" + argAt(1))\n' | HOME="$SCRIPT_HOME" "$GEISHA_BIN" eval --dev --no-cache --runtime "$GEISHA_RUNTIME" - evalarg)"
+if [ "$OUT_EVAL_STDIN" != "eval:evalarg" ]; then
+    echo "FAIL [eval_stdin]: expected 'eval:evalarg', got '$OUT_EVAL_STDIN'" >&2
+    exit 1
+fi
+
+# 32f: Standalone script and `geisha eval` inside a `geisha.toml` project auto-attach project & deps
+T32_PROJ="$TMP_DIR/t32_proj"
+mkdir -p "$T32_PROJ/src" "$T32_PROJ/scripts" "$TMP_DIR/t32_dep/src"
+cat > "$TMP_DIR/t32_dep/geisha.toml" << 'EOF'
+name = "t32dep"
+version = "0.1.0"
+EOF
+cat > "$TMP_DIR/t32_dep/src/t32dep.gsa" << 'EOF'
+pub def depVal(): String = "from-dep"
+EOF
+cat > "$T32_PROJ/geisha.toml" << EOF
+name = "t32proj"
+version = "0.1.0"
+
+[deps]
+t32dep = { path = "$TMP_DIR/t32_dep" }
+EOF
+cat > "$T32_PROJ/src/t32proj.gsa" << 'EOF'
+use t32dep.depVal
+pub def projVal(): String = "from-proj+" + depVal()
+EOF
+cat > "$T32_PROJ/scripts/check_proj.gsa" << 'EOF'
+use t32proj.projVal
+printLn(projVal())
+EOF
+OUT_PROJ_SCR="$(HOME="$SCRIPT_HOME" "$GEISHA_BIN" run --runtime "$GEISHA_RUNTIME" "$T32_PROJ/scripts/check_proj.gsa")"
+if [ "$OUT_PROJ_SCR" != "from-proj+from-dep" ]; then
+    echo "FAIL [script_proj_auto]: expected 'from-proj+from-dep', got '$OUT_PROJ_SCR'" >&2
+    exit 1
+fi
+ABS_GEISHA_32="$(cd "$(dirname "$GEISHA_BIN")" && pwd)/$(basename "$GEISHA_BIN")"
+ABS_RT_32="$(cd "$(dirname "$GEISHA_RUNTIME")" && pwd)/$(basename "$GEISHA_RUNTIME")"
+OUT_PROJ_EVAL="$(cd "$T32_PROJ" && HOME="$SCRIPT_HOME" "$ABS_GEISHA_32" eval --runtime "$ABS_RT_32" 'use t32proj.projVal; printLn(projVal())')"
+if [ "$OUT_PROJ_EVAL" != "from-proj+from-dep" ]; then
+    echo "FAIL [eval_proj_auto]: expected 'from-proj+from-dep', got '$OUT_PROJ_EVAL'" >&2
+    exit 1
+fi
+set +e
+(cd "$T32_PROJ" && HOME="$SCRIPT_HOME" "$ABS_GEISHA_32" eval --no-project --runtime "$ABS_RT_32" 'use t32proj.projVal; printLn(projVal())' >/dev/null 2>&1)
+RC_NO_PROJ=$?
+set -e
+if [ "$RC_NO_PROJ" -eq 0 ]; then
+    echo "FAIL [eval_no_project]: expected --no-project to isolate eval from enclosing geisha.toml" >&2
+    exit 1
+fi
+
+# 32g: Bounded script cache eviction (`GEISHA_SCRIPT_CACHE_MAX`) + `geisha cache status/clean`
+EVICT_HOME="$TMP_DIR/evict_home"
+mkdir -p "$EVICT_HOME/.geisha/cache/p/fake_pkg"
+printf 'keep' > "$EVICT_HOME/.geisha/cache/p/fake_pkg/marker.txt"
+for k in 1 2 3 4 5 6; do
+    HOME="$EVICT_HOME" GEISHA_SCRIPT_CACHE_MAX=4 "$GEISHA_BIN" eval --runtime "$GEISHA_RUNTIME" "printLn(\"k$k\")" >/dev/null
+done
+EVICT_CNT=$(find "$EVICT_HOME/.geisha/cache/scripts" -maxdepth 1 -type f -name 'e_*' ! -name '*.deps' | wc -l | tr -d ' ')
+if [ "$EVICT_CNT" -gt 4 ]; then
+    echo "FAIL [script_cache_evict]: expected <= 4 cached binaries under GEISHA_SCRIPT_CACHE_MAX=4, got $EVICT_CNT" >&2
+    exit 1
+fi
+CACHE_ST="$(HOME="$EVICT_HOME" "$GEISHA_BIN" cache status)"
+if ! printf '%s' "$CACHE_ST" | grep -q 'scripts:'; then
+    echo "FAIL [cache_status]: expected scripts summary, got: $CACHE_ST" >&2
+    exit 1
+fi
+HOME="$EVICT_HOME" "$GEISHA_BIN" cache clean >/dev/null
+if [ -d "$EVICT_HOME/.geisha/cache/scripts" ] || [ ! -f "$EVICT_HOME/.geisha/cache/p/fake_pkg/marker.txt" ]; then
+    echo "FAIL [cache_clean]: expected scripts/ removed and cache/p/ preserved" >&2
+    exit 1
+fi
+
+# 32h: Buffered `sys.io.readLine()` interleaved with `readStdin` / `readStdinAll` + >4KB line
+cat > "$TMP_DIR/t32_buf_io.gsa" << 'EOF'
+use sys.io.{readLine, readStdin, readStdinAll}
+use std.str.intToStr
+let l1 = match readLine() { Some(s) -> s, None -> "NONE" }
+let l2 = match readLine() { Some(s) -> s, None -> "NONE" }
+let chunk = readStdin(4)?
+let rest = readStdinAll()?
+printLn(l1 + "|" + intToStr(strLen(l2)) + "|" + chunk + "|" + rest)
+EOF
+OUT_BUF_IO="$("$PYTHON" -c 'import sys; sys.stdout.write("first\r\n" + ("x" * 5000) + "\r\nABCDtail\r")' | HOME="$SCRIPT_HOME" "$GEISHA_BIN" run --runtime "$GEISHA_RUNTIME" "$TMP_DIR/t32_buf_io.gsa")"
+EXP_BUF_IO="$(printf 'first|5000|ABCD|tail\r')"
+if [ "$OUT_BUF_IO" != "$EXP_BUF_IO" ]; then
+    echo "FAIL [buffered_readline]: expected '$EXP_BUF_IO', got '$OUT_BUF_IO'" >&2
+    exit 1
+fi
+
+# 32i: Astra Round 1 regressions (Option ?, let Ok shadowing, trailing Err var, phantom-err Ok(1)?, MAX=1 eviction, Send spawn readLine, NUL-before-CR, JS main exit & Err string)
+OUT_OPT_TRY="$(HOME="$SCRIPT_HOME" "$GEISHA_BIN" eval --runtime "$GEISHA_RUNTIME" 'let a = Some(1)?; printLn("opt-ok")')"
+if [ "$OUT_OPT_TRY" != "opt-ok" ]; then
+    echo "FAIL [astra_opt_try]: expected 'opt-ok', got '$OUT_OPT_TRY'" >&2
+    exit 1
+fi
+OUT_OK_SHADOW="$(HOME="$SCRIPT_HOME" "$GEISHA_BIN" eval --runtime "$GEISHA_RUNTIME" 'use std.str.parseInt; let Ok = (v: Void) -> 3; let a = parseInt("1")?; printLn("shadow-ok")')"
+if [ "$OUT_OK_SHADOW" != "shadow-ok" ]; then
+    echo "FAIL [astra_ok_shadow]: expected 'shadow-ok', got '$OUT_OK_SHADOW'" >&2
+    exit 1
+fi
+set +e
+OUT_VAR_ERR="$(HOME="$SCRIPT_HOME" "$GEISHA_BIN" eval --runtime "$GEISHA_RUNTIME" 'use std.str.parseInt; let a = parseInt("1")?; let e: Result Int String = Err("var-boom"); e' 2>&1)"
+RC_VAR_ERR=$?
+set -e
+if [ "$RC_VAR_ERR" -eq 0 ] || ! printf '%s' "$OUT_VAR_ERR" | grep -q 'error: var-boom'; then
+    echo "FAIL [astra_trailing_err_var]: expected rc!=0 + 'error: var-boom', got rc=$RC_VAR_ERR out='$OUT_VAR_ERR'" >&2
+    exit 1
+fi
+OUT_PHANTOM_TRY="$(HOME="$SCRIPT_HOME" "$GEISHA_BIN" eval --runtime "$GEISHA_RUNTIME" 'let a = Ok(1)?; printLn("phantom-ok")')"
+if [ "$OUT_PHANTOM_TRY" != "phantom-ok" ]; then
+    echo "FAIL [astra_phantom_err_try]: expected 'phantom-ok', got '$OUT_PHANTOM_TRY'" >&2
+    exit 1
+fi
+MAX1_HOME="$TMP_DIR/max1_home"
+OUT_MAX1_A="$(HOME="$MAX1_HOME" GEISHA_SCRIPT_CACHE_MAX=1 "$GEISHA_BIN" eval --runtime "$GEISHA_RUNTIME" 'printLn("m1a")')"
+OUT_MAX1_B="$(HOME="$MAX1_HOME" GEISHA_SCRIPT_CACHE_MAX=1 "$GEISHA_BIN" eval --runtime "$GEISHA_RUNTIME" 'printLn("m1b")')"
+if [ "$OUT_MAX1_A" != "m1a" ] || [ "$OUT_MAX1_B" != "m1b" ]; then
+    echo "FAIL [astra_cache_max1]: expected 'm1a'/'m1b', got '$OUT_MAX1_A'/'$OUT_MAX1_B'" >&2
+    exit 1
+fi
+OUT_SEND_RL="$(printf 'from-bg\n' | HOME="$SCRIPT_HOME" "$GEISHA_BIN" eval --runtime "$GEISHA_RUNTIME" 'use sys.io.readLine; use std.task.{spawn, await}; let t = spawn(() -> readLine()); match await(t) { Some(s) -> printLn(s), None -> printLn("NONE") }')"
+if [ "$OUT_SEND_RL" != "from-bg" ]; then
+    echo "FAIL [astra_send_readline]: expected 'from-bg', got '$OUT_SEND_RL'" >&2
+    exit 1
+fi
+OUT_NUL_CR="$("$PYTHON" -c 'import sys; sys.stdout.buffer.write(b"a\r\x00b\n")' | HOME="$SCRIPT_HOME" "$GEISHA_BIN" eval --runtime "$GEISHA_RUNTIME" 'use sys.io.readLine; match readLine() { Some(s) -> printLn(s), None -> printLn("NONE") }')"
+EXP_NUL_CR="$(printf 'a\r')"
+if [ "$OUT_NUL_CR" != "$EXP_NUL_CR" ]; then
+    echo "FAIL [astra_nul_before_cr]: expected 'a\\r', got '$OUT_NUL_CR'" >&2
+    exit 1
+fi
+if command -v node >/dev/null 2>&1; then
+    cat > "$TMP_DIR/t32_js_int.gsa" << 'EOF'
+def main(): Int = 7
+EOF
+    "$GEISHA_BIN" --target js "$TMP_DIR/t32_js_int.gsa" -o "$TMP_DIR/t32_js_int.mjs" >/dev/null
+    set +e
+    node "$TMP_DIR/t32_js_int.mjs"
+    RC_JS_INT=$?
+    set -e
+    if [ "$RC_JS_INT" -ne 7 ]; then
+        echo "FAIL [astra_js_main_int]: expected Node exit code 7, got $RC_JS_INT" >&2
+        exit 1
+    fi
+    cat > "$TMP_DIR/t32_js_err.gsa" << 'EOF'
+def main(): Result Int String = Err("js-last")
+EOF
+    "$GEISHA_BIN" --target js "$TMP_DIR/t32_js_err.gsa" -o "$TMP_DIR/t32_js_err.mjs" >/dev/null
+    set +e
+    OUT_JS_ERR="$(node "$TMP_DIR/t32_js_err.mjs" 2>&1)"
+    RC_JS_ERR=$?
+    set -e
+    if [ "$RC_JS_ERR" -ne 1 ] || ! printf '%s' "$OUT_JS_ERR" | grep -q 'error: js-last'; then
+        echo "FAIL [astra_js_main_err]: expected rc=1 + 'error: js-last', got rc=$RC_JS_ERR out='$OUT_JS_ERR'" >&2
+        exit 1
+    fi
+fi
+
+echo "PASS [script_mode]: shebang, top-level statements & ?, stdin, project auto-deps, cache clean/evict, and buffered readLine verified"
 PASS=$((PASS + 1))
 
 # 33. Shadowed heap Cell write-barrier soundness + >4KB large-object GC survival + gc_set_mem_limit
@@ -3867,6 +4085,11 @@ EOF
 T37_SCR_COLD="$(GEISHA_CACHE_STATS=1 "$ABS_GEISHA_37" run --dev --no-cache --runtime "$ABS_RT_37" "$TMP_DIR/t37_script.gsa" 2>&1)"
 if ! echo "$T37_SCR_COLD" | grep -q "script-dev-ok" || ! echo "$T37_SCR_COLD" | grep -q "script_hit=0 opt=-O0"; then
     echo "FAIL [inc_cgu_run_dev_nocache]: expected script-dev-ok & script_hit=0 opt=-O0, got: $T37_SCR_COLD" >&2
+    exit 1
+fi
+T37_SCR_FILL="$(GEISHA_CACHE_STATS=1 "$ABS_GEISHA_37" run --dev --runtime "$ABS_RT_37" "$TMP_DIR/t37_script.gsa" 2>&1)"
+if ! echo "$T37_SCR_FILL" | grep -q "script-dev-ok" || ! echo "$T37_SCR_FILL" | grep -q "script_hit=0 opt=-O0"; then
+    echo "FAIL [inc_cgu_run_dev_fill]: expected script-dev-ok & script_hit=0 opt=-O0 after --no-cache, got: $T37_SCR_FILL" >&2
     exit 1
 fi
 T37_SCR_WARM="$(GEISHA_CACHE_STATS=1 "$ABS_GEISHA_37" run --dev --runtime "$ABS_RT_37" "$TMP_DIR/t37_script.gsa" 2>&1)"

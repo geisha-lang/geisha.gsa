@@ -274,6 +274,49 @@ int64_t gs_sys_file_size(const char *path)
     return (int64_t)st.st_size;
 }
 
+int32_t gs_sys_is_executable(const char *path)
+{
+    if (path == NULL || path[0] == '\0') return 0;
+    struct stat st;
+    if (stat(path, &st) != 0) return 0;
+    if (!S_ISREG(st.st_mode)) return 0;
+    return access(path, X_OK) == 0 ? 1 : 0;
+}
+
+char *gs_sys_file_identity(const char *path)
+{
+    if (path == NULL || path[0] == '\0') return NULL;
+    struct stat st;
+    if (stat(path, &st) != 0) return NULL;
+    if (!S_ISREG(st.st_mode)) return NULL;
+    long long m_sec = (long long)st.st_mtime;
+    long long m_nsec = 0;
+    long long c_sec = (long long)st.st_ctime;
+    long long c_nsec = 0;
+#if defined(__APPLE__)
+    m_sec = (long long)st.st_mtimespec.tv_sec;
+    m_nsec = (long long)st.st_mtimespec.tv_nsec;
+    c_sec = (long long)st.st_ctimespec.tv_sec;
+    c_nsec = (long long)st.st_ctimespec.tv_nsec;
+#elif defined(_POSIX_C_SOURCE) && _POSIX_C_SOURCE >= 200809L
+    m_sec = (long long)st.st_mtim.tv_sec;
+    m_nsec = (long long)st.st_mtim.tv_nsec;
+    c_sec = (long long)st.st_ctim.tv_sec;
+    c_nsec = (long long)st.st_ctim.tv_nsec;
+#endif
+    char buf[192];
+    int n = snprintf(buf, sizeof(buf), "%llu:%llu:%lld:%lld.%09lld:%lld.%09lld",
+        (unsigned long long)st.st_dev,
+        (unsigned long long)st.st_ino,
+        (long long)st.st_size,
+        m_sec, m_nsec, c_sec, c_nsec);
+    if (n <= 0) return NULL;
+    char *out = (char *)malloc((size_t)n + 1);
+    if (out == NULL) return NULL;
+    memcpy(out, buf, (size_t)n + 1);
+    return out;
+}
+
 void *gs_sys_mmap_open(const char *path)
 {
     if (path == NULL) return NULL;
@@ -402,6 +445,121 @@ int32_t gs_sys_rename(const char *src, const char *dst)
 {
     if (src == NULL || dst == NULL) return -1;
     return (rename(src, dst) == 0) ? 0 : -1;
+}
+
+int32_t gs_sys_copy_file(const char *src, const char *dst, int32_t make_exec)
+{
+    if (src == NULL || dst == NULL) return -1;
+    struct stat st;
+    if (stat(src, &st) != 0 || !S_ISREG(st.st_mode)) return -1;
+    if (make_exec && (st.st_mode & 0100) == 0) return -1;
+    (void)unlink(dst);
+    if (link(src, dst) == 0) {
+        return 0;
+    }
+    int sfd = open(src, O_RDONLY);
+    if (sfd < 0) return -1;
+    mode_t mode = (mode_t)(st.st_mode & 0777);
+    if (fstat(sfd, &st) == 0) {
+        mode = (mode_t)(st.st_mode & 0777);
+    }
+    if (make_exec && (mode & 0100) == 0) {
+        close(sfd);
+        return -1;
+    }
+    int dfd = open(dst, O_WRONLY | O_CREAT | O_TRUNC, mode);
+    if (dfd < 0) {
+        close(sfd);
+        return -1;
+    }
+    char buf[65536];
+    ssize_t n;
+    int ok = 1;
+    while ((n = read(sfd, buf, sizeof(buf))) > 0) {
+        ssize_t off = 0;
+        while (off < n) {
+            ssize_t w = write(dfd, buf + off, (size_t)(n - off));
+            if (w <= 0) {
+                if (w < 0 && errno == EINTR) continue;
+                ok = 0;
+                break;
+            }
+            off += w;
+        }
+        if (!ok) break;
+    }
+    if (n < 0) ok = 0;
+    if (ok) (void)fchmod(dfd, mode);
+    close(dfd);
+    close(sfd);
+    if (!ok) {
+        (void)unlink(dst);
+        return -1;
+    }
+    return 0;
+}
+
+static int gs_read_macho64_uuid(const char *path, unsigned char out_uuid[16])
+{
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return 0;
+    unsigned char hdr[32];
+    if (read(fd, hdr, 32) != 32) {
+        close(fd);
+        return 0;
+    }
+    uint32_t magic = 0, ncmds = 0, sizeofcmds = 0;
+    memcpy(&magic, hdr, 4);
+    memcpy(&ncmds, hdr + 16, 4);
+    memcpy(&sizeofcmds, hdr + 20, 4);
+    if (magic != 0xfeedfacfu || ncmds == 0 || sizeofcmds == 0 || sizeofcmds > 1024u * 1024u) {
+        close(fd);
+        return 0;
+    }
+    unsigned char *cmds = (unsigned char *)malloc(sizeofcmds);
+    if (cmds == NULL) {
+        close(fd);
+        return 0;
+    }
+    size_t got = 0;
+    while (got < sizeofcmds) {
+        ssize_t r = read(fd, cmds + got, sizeofcmds - got);
+        if (r <= 0) {
+            if (r < 0 && errno == EINTR) continue;
+            break;
+        }
+        got += (size_t)r;
+    }
+    close(fd);
+    if (got != sizeofcmds) {
+        free(cmds);
+        return 0;
+    }
+    int found = 0;
+    uint32_t off = 0;
+    for (uint32_t i = 0; i < ncmds && off + 8 <= sizeofcmds; i++) {
+        uint32_t cmd = 0, cmdsize = 0;
+        memcpy(&cmd, cmds + off, 4);
+        memcpy(&cmdsize, cmds + off + 4, 4);
+        if (cmdsize < 8 || off + cmdsize > sizeofcmds) break;
+        if (cmd == 0x1bu && cmdsize >= 24) {
+            memcpy(out_uuid, cmds + off + 8, 16);
+            found = 1;
+            break;
+        }
+        off += cmdsize;
+    }
+    free(cmds);
+    return found;
+}
+
+int32_t gs_sys_macho_uuid_match(const char *bin_path, const char *dwarf_path)
+{
+    if (bin_path == NULL || dwarf_path == NULL) return 0;
+    unsigned char u1[16], u2[16];
+    if (!gs_read_macho64_uuid(bin_path, u1)) return 0;
+    if (!gs_read_macho64_uuid(dwarf_path, u2)) return 0;
+    return (memcmp(u1, u2, 16) == 0) ? 1 : 0;
 }
 
 int32_t gs_sys_chmod(const char *path, int32_t mode)
@@ -1233,6 +1391,125 @@ int32_t gs_pipe_read(int32_t fd, void *buf, int32_t cap)
         if (errno == EINTR) continue;
         return -1;
     }
+}
+
+static pthread_mutex_t g_stdin_mu = PTHREAD_MUTEX_INITIALIZER;
+static unsigned char g_stdin_buf[4096];
+static int32_t g_stdin_pos = 0;
+static int32_t g_stdin_len = 0;
+
+int32_t gs_sys_stdin_read(void *buf, int32_t cap)
+{
+    if (buf == NULL || cap <= 0) return 0;
+    pthread_mutex_lock(&g_stdin_mu);
+    if (g_stdin_pos < g_stdin_len) {
+        int32_t avail = g_stdin_len - g_stdin_pos;
+        int32_t take = avail < cap ? avail : cap;
+        memcpy(buf, g_stdin_buf + g_stdin_pos, (size_t)take);
+        g_stdin_pos += take;
+        if (g_stdin_pos >= g_stdin_len) {
+            g_stdin_pos = 0;
+            g_stdin_len = 0;
+        }
+        pthread_mutex_unlock(&g_stdin_mu);
+        return take;
+    }
+    int32_t n = gs_pipe_read(0, buf, cap);
+    pthread_mutex_unlock(&g_stdin_mu);
+    return n;
+}
+
+/* Atomically reads one complete line from fd 0 while holding g_stdin_mu until '\n' or EOF.
+ * Returns NULL on immediate EOF or read error.
+ * Otherwise returns a malloc'd buffer with a 4-byte little-endian length header followed by
+ * the line bytes (trailing '\n' and immediately preceding raw '\r' stripped).
+ * Caller must free with gs_sys_stdin_free().
+ */
+void *gs_sys_stdin_readline_alloc(void)
+{
+    pthread_mutex_lock(&g_stdin_mu);
+    size_t cap = 4096;
+    size_t len = 0;
+    unsigned char *out = (unsigned char *)malloc(4 + cap + 1);
+    if (out == NULL) {
+        pthread_mutex_unlock(&g_stdin_mu);
+        return NULL;
+    }
+    int got_any = 0;
+    int saw_lf = 0;
+    int saw_err = 0;
+    for (;;) {
+        if (g_stdin_pos >= g_stdin_len) {
+            int32_t n = gs_pipe_read(0, g_stdin_buf, (int32_t)sizeof(g_stdin_buf));
+            if (n < 0) {
+                saw_err = 1;
+                break;
+            }
+            if (n == 0) {
+                break;
+            }
+            g_stdin_pos = 0;
+            g_stdin_len = n;
+        }
+        int32_t avail = g_stdin_len - g_stdin_pos;
+        int32_t i = 0;
+        while (i < avail && g_stdin_buf[g_stdin_pos + i] != (unsigned char)'\n') {
+            i++;
+        }
+        int found_lf = (i < avail);
+        if (i > 0 || found_lf) got_any = 1;
+        if (i > 0) {
+            if (len + (size_t)i > cap) {
+                size_t new_cap = cap;
+                while (len + (size_t)i > new_cap) new_cap *= 2;
+                unsigned char *nb = (unsigned char *)realloc(out, 4 + new_cap + 1);
+                if (nb == NULL) {
+                    free(out);
+                    pthread_mutex_unlock(&g_stdin_mu);
+                    return NULL;
+                }
+                out = nb;
+                cap = new_cap;
+            }
+            memcpy(out + 4 + len, g_stdin_buf + g_stdin_pos, (size_t)i);
+            len += (size_t)i;
+        }
+        g_stdin_pos += i + (found_lf ? 1 : 0);
+        if (g_stdin_pos >= g_stdin_len) {
+            g_stdin_pos = 0;
+            g_stdin_len = 0;
+        }
+        if (found_lf) {
+            saw_lf = 1;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_stdin_mu);
+    if (saw_err || !got_any) {
+        free(out);
+        return NULL;
+    }
+    if (saw_lf && len > 0 && out[4 + len - 1] == (unsigned char)'\r') {
+        len--;
+    }
+    out[4 + len] = '\0';
+    uint32_t ulen = (uint32_t)len;
+    out[0] = (unsigned char)(ulen & 0xffu);
+    out[1] = (unsigned char)((ulen >> 8) & 0xffu);
+    out[2] = (unsigned char)((ulen >> 16) & 0xffu);
+    out[3] = (unsigned char)((ulen >> 24) & 0xffu);
+    return out;
+}
+
+void gs_sys_stdin_free(void *p)
+{
+    if (p != NULL) free(p);
+}
+
+int32_t gs_sys_touch_file(const char *path)
+{
+    if (path == NULL || path[0] == '\0') return -1;
+    return utimensat(AT_FDCWD, path, NULL, 0) == 0 ? 0 : -1;
 }
 
 int32_t gs_pipe_write(int32_t fd, const void *buf, int32_t len)

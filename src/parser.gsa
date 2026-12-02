@@ -2326,23 +2326,178 @@ def findMainDefSpan(items: List ModuleItem): Option Span = match items {
     Cons(_, rest) -> findMainDefSpan(rest),
 }
 
-def normalizeScriptStmts(stmts: List BlockStmtItem): List BlockStmtItem = match listRev(stmts) {
-    Nil -> Nil,
-    Cons(lastItem, restRev) -> match lastItem {
-        BsExpr(lastE) -> {
-            let unitForm = mkForm(lastE.pos, ExLit(LitUnit));
-            let vd = MkVarDecl { vname: ".script_last", vscm: ScmSlot };
-            listRev(Cons(BsExpr(unitForm), Cons(BsLetVar(lastE.pos, vd, lastE), restRev)))
-        },
-        BsLetVar(sp, vd, val) -> {
-            let unitForm = mkForm(sp, ExLit(LitUnit));
-            listRev(Cons(BsExpr(unitForm), Cons(BsLetVar(sp, vd, val), restRev)))
-        },
-        BsLetPat(sp, pat, val) -> {
-            let unitForm = mkForm(sp, ExLit(LitUnit));
-            listRev(Cons(BsExpr(unitForm), Cons(BsLetPat(sp, pat, val), restRev)))
-        },
+def listContainsDirectTry(es: List Form): Bool = match es {
+    Nil -> false,
+    Cons(h, t) -> if (formContainsDirectTry(h)) true else listContainsDirectTry(t),
+}
+
+def namedFieldsContainDirectTry(fs: List (String, Form)): Bool = match fs {
+    Nil -> false,
+    Cons((_, v), t) -> if (formContainsDirectTry(v)) true else namedFieldsContainDirectTry(t),
+}
+
+def armsContainDirectTry(arms: List MatchArm): Bool = match arms {
+    Nil -> false,
+    Cons(a, rest) -> {
+        let gTry = match a.guard {
+            Some(g) -> formContainsDirectTry(g),
+            None -> false,
+        };
+        if (gTry || formContainsDirectTry(a.body)) true else armsContainDirectTry(rest)
     },
+}
+
+def formContainsDirectTry(f: Form): Bool = match f.node {
+    ExTry(_) -> true,
+    ExAbs(_, _, _) -> false,
+    ExLit(_) -> false,
+    ExVar(_) -> false,
+    ExField(e, _) -> formContainsDirectTry(e),
+    ExUn(_, e) -> formContainsDirectTry(e),
+    ExTuple(es) -> listContainsDirectTry(es),
+    ExList(es) -> listContainsDirectTry(es),
+    ExBlock(es) -> listContainsDirectTry(es),
+    ExStructInit(_, fs) -> namedFieldsContainDirectTry(fs),
+    ExApply(c, args) -> formContainsDirectTry(c) || listContainsDirectTry(args),
+    ExBin(_, l, r) -> formContainsDirectTry(l) || formContainsDirectTry(r),
+    ExWhile(c, b) -> formContainsDirectTry(c) || formContainsDirectTry(b),
+    ExContract(_, b) -> formContainsDirectTry(b),
+    ExLoopContract(_, _, b) -> formContainsDirectTry(b),
+    ExLet(_, v, b) -> formContainsDirectTry(v) || formContainsDirectTry(b),
+    ExIf(c, t, e) -> formContainsDirectTry(c) || formContainsDirectTry(t) || formContainsDirectTry(e),
+    ExMatch(s, arms) -> formContainsDirectTry(s) || armsContainDirectTry(arms),
+}
+
+def stmtsContainDirectTry(stmts: List BlockStmtItem): Bool = match stmts {
+    Nil -> false,
+    Cons(st, rest) -> {
+        let has = match st {
+            BsExpr(e) -> formContainsDirectTry(e),
+            BsLetVar(_, _, v) -> formContainsDirectTry(v),
+            BsLetPat(_, _, v) -> formContainsDirectTry(v),
+        };
+        if (has) true else stmtsContainDirectTry(rest)
+    },
+}
+
+def scriptTailSuggestsOption(f: Form): Bool = match f.node {
+    ExVar(v) -> v == "None" || v == "std.option.None",
+    ExApply(c, _) -> match c.node {
+        ExVar(v) -> v == "Some" || v == "std.option.Some",
+        _ -> false,
+    },
+    ExBlock(es) -> match listRev(es) {
+        Cons(last, _) -> scriptTailSuggestsOption(last),
+        Nil -> false,
+    },
+    ExLet(_, _, b) -> scriptTailSuggestsOption(b),
+    ExIf(_, t, e) -> scriptTailSuggestsOption(t) || scriptTailSuggestsOption(e),
+    ExMatch(_, arms) -> armsTailCheck(arms, scriptTailSuggestsOption),
+    _ -> false,
+}
+
+def scriptTailSuggestsResult(f: Form): Bool = match f.node {
+    ExApply(c, _) -> match c.node {
+        ExVar(v) -> v == "Ok" || v == "Err" || v == "std.result.Ok" || v == "std.result.Err",
+        _ -> false,
+    },
+    ExBlock(es) -> match listRev(es) {
+        Cons(last, _) -> scriptTailSuggestsResult(last),
+        Nil -> false,
+    },
+    ExLet(_, _, b) -> scriptTailSuggestsResult(b),
+    ExIf(_, t, e) -> scriptTailSuggestsResult(t) || scriptTailSuggestsResult(e),
+    ExMatch(_, arms) -> armsTailCheck(arms, scriptTailSuggestsResult),
+    _ -> false,
+}
+
+def formHasDirectOptionTry(f: Form): Bool = match f.node {
+    ExTry(inner) -> scriptTailSuggestsOption(inner) || formHasDirectOptionTry(inner),
+    ExAbs(_, _, _) -> false,
+    ExLit(_) -> false,
+    ExVar(_) -> false,
+    ExField(e, _) -> formHasDirectOptionTry(e),
+    ExUn(_, e) -> formHasDirectOptionTry(e),
+    ExTuple(es) -> listHasDirectOptionTry(es),
+    ExList(es) -> listHasDirectOptionTry(es),
+    ExBlock(es) -> listHasDirectOptionTry(es),
+    ExStructInit(_, fs) -> namedFieldsHaveDirectOptionTry(fs),
+    ExApply(c, args) -> formHasDirectOptionTry(c) || listHasDirectOptionTry(args),
+    ExBin(_, l, r) -> formHasDirectOptionTry(l) || formHasDirectOptionTry(r),
+    ExWhile(c, b) -> formHasDirectOptionTry(c) || formHasDirectOptionTry(b),
+    ExContract(_, b) -> formHasDirectOptionTry(b),
+    ExLoopContract(_, _, b) -> formHasDirectOptionTry(b),
+    ExLet(_, v, b) -> formHasDirectOptionTry(v) || formHasDirectOptionTry(b),
+    ExIf(c, t, e) -> formHasDirectOptionTry(c) || formHasDirectOptionTry(t) || formHasDirectOptionTry(e),
+    ExMatch(s, arms) -> formHasDirectOptionTry(s) || armsHaveDirectOptionTry(arms),
+}
+
+def listHasDirectOptionTry(es: List Form): Bool = match es {
+    Nil -> false,
+    Cons(h, t) -> if (formHasDirectOptionTry(h)) true else listHasDirectOptionTry(t),
+}
+
+def namedFieldsHaveDirectOptionTry(fs: List (String, Form)): Bool = match fs {
+    Nil -> false,
+    Cons((_, v), t) -> if (formHasDirectOptionTry(v)) true else namedFieldsHaveDirectOptionTry(t),
+}
+
+def armsHaveDirectOptionTry(arms: List MatchArm): Bool = match arms {
+    Nil -> false,
+    Cons(a, rest) -> {
+        let gOpt = match a.guard { Some(g) -> formHasDirectOptionTry(g), None -> false };
+        if (gOpt || formHasDirectOptionTry(a.body)) true else armsHaveDirectOptionTry(rest)
+    },
+}
+
+def stmtsSuggestOptionTry(stmts: List BlockStmtItem): Bool = match stmts {
+    Nil -> false,
+    Cons(st, rest) -> {
+        let has = match st {
+            BsExpr(e) -> formHasDirectOptionTry(e) || (match rest { Nil -> scriptTailSuggestsOption(e), _ -> false }),
+            BsLetVar(_, _, v) -> formHasDirectOptionTry(v),
+            BsLetPat(_, _, v) -> formHasDirectOptionTry(v),
+        };
+        if (has) true else stmtsSuggestOptionTry(rest)
+    },
+}
+
+def normalizeScriptStmts(stmts: List BlockStmtItem, hasDirectTry: Bool): List BlockStmtItem = match listRev(stmts) {
+    Nil -> Nil,
+    Cons(lastItem, restRev) ->
+        if (hasDirectTry) {
+            let wrapName = "$gs$script_ret_res";
+            match lastItem {
+                BsExpr(lastE) -> {
+                    let wrapped = mkForm(lastE.pos, ExApply(mkForm(lastE.pos, ExVar(wrapName)), [lastE]));
+                    listRev(Cons(BsExpr(wrapped), restRev))
+                },
+                BsLetVar(sp, vd, val) -> {
+                    let wrapped = mkForm(sp, ExApply(mkForm(sp, ExVar(wrapName)), [mkForm(sp, ExLit(LitUnit))]));
+                    listRev(Cons(BsExpr(wrapped), Cons(BsLetVar(sp, vd, val), restRev)))
+                },
+                BsLetPat(sp, pat, val) -> {
+                    let wrapped = mkForm(sp, ExApply(mkForm(sp, ExVar(wrapName)), [mkForm(sp, ExLit(LitUnit))]));
+                    listRev(Cons(BsExpr(wrapped), Cons(BsLetPat(sp, pat, val), restRev)))
+                },
+            }
+        } else {
+            match lastItem {
+                BsExpr(lastE) -> {
+                    let unitForm = mkForm(lastE.pos, ExLit(LitUnit));
+                    let vd = MkVarDecl { vname: ".script_last", vscm: ScmSlot };
+                    listRev(Cons(BsExpr(unitForm), Cons(BsLetVar(lastE.pos, vd, lastE), restRev)))
+                },
+                BsLetVar(sp, vd, val) -> {
+                    let unitForm = mkForm(sp, ExLit(LitUnit));
+                    listRev(Cons(BsExpr(unitForm), Cons(BsLetVar(sp, vd, val), restRev)))
+                },
+                BsLetPat(sp, pat, val) -> {
+                    let unitForm = mkForm(sp, ExLit(LitUnit));
+                    listRev(Cons(BsExpr(unitForm), Cons(BsLetPat(sp, pat, val), restRev)))
+                },
+            }
+        },
 }
 
 def parseFileLoop(
@@ -2371,9 +2526,11 @@ def parseFileModuleBody(s: GsCursor, freshId: Cell Int, modPath: List String): G
         _ -> match findMainDefSpan(items) {
             Some(mainSp) -> failSpanMsg(s, mainSp, "cannot mix top-level script statements with an explicit `def main`"),
             None -> {
-                let normStmts = normalizeScriptStmts(stmts);
+                let hasDirectTry = stmtsContainDirectTry(stmts);
+                let normStmts = normalizeScriptStmts(stmts, hasDirectTry);
                 let bodyForm = foldBlockItems(s, emptySpan(), normStmts)?;
-                let mainForm = mkForm(bodyForm.pos, ExAbs(Nil, Some(TyVoid), bodyForm));
+                let retAnn = if (hasDirectTry) None else Some(TyVoid);
+                let mainForm = mkForm(bodyForm.pos, ExAbs(Nil, retAnn, bodyForm));
                 let mainDef = MkDef {
                     ident: "main",
                     dpos: bodyForm.pos,
@@ -2814,7 +2971,7 @@ def armsTailCheck(arms: List MatchArm, pred: Form -> Bool): Bool = match arms {
 def tailSuggestsOption(ctx: TryCtx, f: Form): Bool = match f.node {
     ExVar(v) -> v == "None" || v == "std.option.None" || v == ctx.noneCtor,
     ExApply(c, _) -> match c.node {
-        ExVar(v) -> v == "Some" || v == "std.option.Some" || v == ctx.someCtor,
+        ExVar(v) -> v == "Some" || v == "std.option.Some" || v == ctx.someCtor || v == "$gs$script_ret_opt",
         _ -> false,
     },
     ExBlock(es) -> match listRev(es) {
@@ -2830,7 +2987,7 @@ def tailSuggestsOption(ctx: TryCtx, f: Form): Bool = match f.node {
 
 def tailSuggestsResult(ctx: TryCtx, f: Form): Bool = match f.node {
     ExApply(c, _) -> match c.node {
-        ExVar(v) -> v == "Ok" || v == "Err" || v == "std.result.Ok" || v == "std.result.Err" || v == ctx.okCtor || v == ctx.errCtor,
+        ExVar(v) -> v == "Ok" || v == "Err" || v == "std.result.Ok" || v == "std.result.Err" || v == ctx.okCtor || v == ctx.errCtor || v == "$gs$script_ret_res",
         _ -> false,
     },
     ExBlock(es) -> match listRev(es) {

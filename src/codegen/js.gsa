@@ -1229,6 +1229,9 @@ def emitExternCallJs(ctx: JsEmitCtx, ext: ExternDef, argTerms: List TaggedTerm, 
             else if (link == "gs_sys_time_mono_ns") "BigInt(Math.trunc(performance.now() * 1e6))"
             else if (link == "gs_sys_fd_write" || link == "write") "_gs_sys_write(" + joined + ")"
             else if (link == "gs_pipe_read") "_gs_pipe_read(" + joined + ")"
+            else if (link == "gs_sys_stdin_read") "_gs_sys_stdin_read(" + joined + ")"
+            else if (link == "gs_sys_stdin_readline_alloc") "_gs_sys_stdin_readline_alloc()"
+            else if (link == "gs_sys_stdin_free") "undefined"
             else if (link == "gs_sys_host_os") "_gs_host_os()"
             else if (link == "gs_sys_host_arch") "_gs_host_arch()"
             else if (link == "gs_sys_exe_path") "_gs_exe_path()"
@@ -1754,6 +1757,10 @@ def emitJsRuntimePrelude(out: StringBuf): Void = {
     bufPushStr(out, "let _gs_nodeFs = undefined;\n");
     bufPushStr(out, "function _gs_getNodeFs() { if (_gs_nodeFs !== undefined) return _gs_nodeFs; try { if (typeof process !== \"undefined\" && typeof process.getBuiltinModule === \"function\") { _gs_nodeFs = process.getBuiltinModule(\"node:fs\") || null; return _gs_nodeFs; } if (typeof require === \"function\") { _gs_nodeFs = require(\"fs\") || null; return _gs_nodeFs; } } catch (_) {} _gs_nodeFs = null; return null; }\n");
     bufPushStr(out, "function _gs_pipe_read(fd, p, cap) { const fs = _gs_getNodeFs(); if (!fs || typeof fs.readSync !== \"function\") throw new Error(\"Geisha JS target: gs_pipe_read requires Node.js 'node:fs' (not available in this environment)\"); fd |= 0; cap |= 0; if (fd < 0 || !p || cap <= 0) return -1; const maxLen = Math.min(cap, p.buf.length - p.off); if (p.off < 0 || maxLen <= 0) return -1; for (;;) { try { return fs.readSync(fd, p.buf, p.off, maxLen, null) | 0; } catch (e) { if (e && e.code === \"EINTR\") continue; if (e && e.code === \"EOF\") return 0; return -1; } } }\n");
+    bufPushStr(out, "const _gs_stdin_buf = new Uint8Array(4096); let _gs_stdin_pos = 0, _gs_stdin_len = 0;\n");
+    bufPushStr(out, "function _gs_stdin_raw(dst, cap) { const fn = globalThis.gs_pipe_read || (globalThis.__geisha_externs && globalThis.__geisha_externs.gs_pipe_read); if (typeof fn === \"function\") return fn(0, dst, cap); const fs = _gs_getNodeFs(); if (fs && typeof fs.readSync === \"function\") return _gs_pipe_read(0, dst, cap); return 0; }\n");
+    bufPushStr(out, "function _gs_sys_stdin_read(dst, cap) { if (cap <= 0) return 0; if (_gs_stdin_pos < _gs_stdin_len) { const take = Math.min(_gs_stdin_len - _gs_stdin_pos, cap); dst.buf.set(_gs_stdin_buf.subarray(_gs_stdin_pos, _gs_stdin_pos + take), dst.off); _gs_stdin_pos += take; if (_gs_stdin_pos >= _gs_stdin_len) { _gs_stdin_pos = 0; _gs_stdin_len = 0; } return take; } return _gs_stdin_raw(dst, cap); }\n");
+    bufPushStr(out, "function _gs_sys_stdin_readline_alloc() { const chunks = []; let total = 0, gotAny = false, sawLf = false, sawErr = false; for (;;) { if (_gs_stdin_pos >= _gs_stdin_len) { const n = _gs_stdin_raw({ buf: _gs_stdin_buf, off: 0 }, _gs_stdin_buf.length); if (n < 0) { sawErr = true; break; } if (n === 0) break; _gs_stdin_pos = 0; _gs_stdin_len = n; } let i = _gs_stdin_pos; while (i < _gs_stdin_len && _gs_stdin_buf[i] !== 10) i++; const foundLf = i < _gs_stdin_len; if (i > _gs_stdin_pos || foundLf) gotAny = true; if (i > _gs_stdin_pos) { const slice = _gs_stdin_buf.slice(_gs_stdin_pos, i); chunks.push(slice); total += slice.length; } _gs_stdin_pos = i + (foundLf ? 1 : 0); if (_gs_stdin_pos >= _gs_stdin_len) { _gs_stdin_pos = 0; _gs_stdin_len = 0; } if (foundLf) { sawLf = true; break; } } if (sawErr || !gotAny) return null; const out = new Uint8Array(4 + total + 1); let off = 4; for (const c of chunks) { out.set(c, off); off += c.length; } let len = total; if (sawLf && len > 0 && out[4 + len - 1] === 13) len--; out[4 + len] = 0; out[0] = len & 255; out[1] = (len >>> 8) & 255; out[2] = (len >>> 16) & 255; out[3] = (len >>> 24) & 255; return { buf: out, off: 0 }; }\n");
     bufPushStr(out, "function _gs_sys_exit(c) { if (typeof process !== \"undefined\" && typeof process.exit === \"function\") process.exit(c | 0); throw new Error(\"Geisha exit(\" + (c | 0) + \")\"); }\n");
     bufPushStr(out, "function _gs_sysArgc() { return (typeof process !== \"undefined\" && Array.isArray(process.argv)) ? Math.max(0, process.argv.length - 1) | 0 : 0; }\n");
     bufPushStr(out, "function _gs_sysArgv(i) { return (typeof process !== \"undefined\" && Array.isArray(process.argv) && i >= 0 && i + 1 < process.argv.length) ? _gs_enc.encode(process.argv[i + 1]) : _gs_emptyStr; }\n");
@@ -2184,7 +2191,29 @@ pub def emitProgramJs(prog: CoreProgram, exports: List String, noMain: Bool): St
             bufPushStr(out, "export const main = " + jsFnIdent("main") + ";\n")
         } else ();
         if (!noMain) {
-            bufPushStr(out, jsFnIdent("main") + "();\n")
+            match mapGet(prog.coreFns, "main") {
+                Some(mainFd) -> match schemeBody(mainFd.fnBody.tscm) {
+                    TyCon("Int") -> {
+                        bufPushStr(out, "const __gs_rc = " + jsFnIdent("main") + "();\n");
+                        bufPushStr(out, "if (__gs_rc !== 0 && typeof process !== 'undefined' && process) process.exitCode = __gs_rc;\n")
+                    },
+                    TyComp(TyComp(TyCon("std.result.Result"), _), errTy) -> {
+                        bufPushStr(out, "const __gs_res = " + jsFnIdent("main") + "();\n");
+                        match errTy {
+                            TyCon("String") ->
+                                bufPushStr(out, "if (__gs_res && __gs_res.$ === 1) { console.error('error: ' + _gs_toJsStr(__gs_res._0)); if (typeof process !== 'undefined' && process) process.exitCode = 1; }\n"),
+                            _ ->
+                                bufPushStr(out, "if (__gs_res && __gs_res.$ === 1) { console.error('error: main returned Err'); if (typeof process !== 'undefined' && process) process.exitCode = 1; }\n"),
+                        }
+                    },
+                    TyComp(TyCon("std.option.Option"), _) -> {
+                        bufPushStr(out, "const __gs_opt = " + jsFnIdent("main") + "();\n");
+                        bufPushStr(out, "if (__gs_opt && __gs_opt.$ === 0) { console.error('error: main returned None'); if (typeof process !== 'undefined' && process) process.exitCode = 1; }\n")
+                    },
+                    _ -> bufPushStr(out, jsFnIdent("main") + "();\n"),
+                },
+                None -> bufPushStr(out, jsFnIdent("main") + "();\n"),
+            }
         } else ()
     } else ();
 

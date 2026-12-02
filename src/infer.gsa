@@ -1234,6 +1234,44 @@ def inferFormExpected(ctx: InferCtx, env: TypeEnv, f: Form, expectedOpt: Option 
             Ok(MkForm { pos: sp, ty: ScmMono(fnTy), annot: f.annot, node: ExAbs(cellGet(newParams), newRetAnn, infBody) })
         },
         ExApply(callee, args) -> {
+            let scriptRetKind = match callee.node {
+                ExVar("$gs$script_ret_res") -> 1,
+                ExVar("$gs$script_ret_opt") -> 2,
+                _ -> 0,
+            };
+            if (scriptRetKind != 0) {
+                match args {
+                    Cons(arg0, Nil) -> {
+                        let ia = inferForm(ctx, env, arg0)?;
+                        let argTy = zonkType(ctx.subst, schemeBody(ia.ty));
+                        if (scriptRetKind == 1) {
+                            match argTy {
+                                TyComp(TyComp(TyCon("std.result.Result"), _), _) -> Ok(ia),
+                                TyComp(TyCon("std.option.Option"), _) ->
+                                    Err(typeErr(sp, "cannot return Option from a Result-propagating top-level script")),
+                                _ -> {
+                                    let errTv = freshVar(ctx);
+                                    let resTy = TyComp(TyComp(TyCon("std.result.Result"), TyVoid), errTv);
+                                    let cForm = MkForm { pos: callee.pos, ty: ScmMono(TyArr(TyCon("$Shared"), [argTy], resTy)), annot: None, node: callee.node };
+                                    Ok(MkForm { pos: sp, ty: ScmMono(resTy), annot: f.annot, node: ExApply(cForm, [ia]) })
+                                },
+                            }
+                        } else {
+                            match argTy {
+                                TyComp(TyCon("std.option.Option"), _) -> Ok(ia),
+                                TyComp(TyComp(TyCon("std.result.Result"), _), _) ->
+                                    Err(typeErr(sp, "cannot return Result from an Option-propagating top-level script")),
+                                _ -> {
+                                    let optTy = TyComp(TyCon("std.option.Option"), TyVoid);
+                                    let cForm = MkForm { pos: callee.pos, ty: ScmMono(TyArr(TyCon("$Shared"), [argTy], optTy)), annot: None, node: callee.node };
+                                    Ok(MkForm { pos: sp, ty: ScmMono(optTy), annot: f.annot, node: ExApply(cForm, [ia]) })
+                                },
+                            }
+                        }
+                    },
+                    _ -> Err(typeErr(sp, "internal error: malformed script return wrapper")),
+                }
+            } else {
             let ic = match callee.node {
                 ExVar(fnNm) if (isObjcCompileTimeIntrinsic(fnNm)) -> match envLookup(env, fnNm) {
                     Some(scm) -> {
@@ -1411,6 +1449,7 @@ def inferFormExpected(ctx: InferCtx, env: TypeEnv, f: Form, expectedOpt: Option 
                 }
             } else {
                 Ok(MkForm { pos: sp, ty: ScmMono(resZ), annot: f.annot, node: ExApply(ic, cellGet(iargs)) })
+            }
             }
         },
         ExBin(op, left, right) -> {
@@ -4127,7 +4166,138 @@ def eraseInferOutput(ctx: InferCtx, rawOutDefs: List Def): InferOutput = {
     }
 }
 
-pub def inferProgram(rawDefs: List Def): Result InferOutput String = {
+def formMentionsScriptRetRes(f: Form): Bool = match f.node {
+    ExVar(nm) -> nm == "$gs$script_ret_res",
+    ExLit(_) -> false,
+    ExField(e, _) -> formMentionsScriptRetRes(e),
+    ExUn(_, e) -> formMentionsScriptRetRes(e),
+    ExTry(e) -> formMentionsScriptRetRes(e),
+    ExTuple(es) -> formListMentionsScriptRetRes(es),
+    ExList(es) -> formListMentionsScriptRetRes(es),
+    ExBlock(es) -> formListMentionsScriptRetRes(es),
+    ExStructInit(_, fs) -> namedFormsMentionScriptRetRes(fs),
+    ExApply(c, args) -> formMentionsScriptRetRes(c) || formListMentionsScriptRetRes(args),
+    ExAbs(_, _, b) -> formMentionsScriptRetRes(b),
+    ExBin(_, l, r) -> formMentionsScriptRetRes(l) || formMentionsScriptRetRes(r),
+    ExWhile(c, b) -> formMentionsScriptRetRes(c) || formMentionsScriptRetRes(b),
+    ExContract(_, b) -> formMentionsScriptRetRes(b),
+    ExLoopContract(_, _, b) -> formMentionsScriptRetRes(b),
+    ExLet(_, v, b) -> formMentionsScriptRetRes(v) || formMentionsScriptRetRes(b),
+    ExIf(c, t, e) -> formMentionsScriptRetRes(c) || formMentionsScriptRetRes(t) || formMentionsScriptRetRes(e),
+    ExMatch(s, arms) -> formMentionsScriptRetRes(s) || armsMentionScriptRetRes(arms),
+}
+
+def formListMentionsScriptRetRes(es: List Form): Bool = match es {
+    Nil -> false,
+    Cons(h, t) -> formMentionsScriptRetRes(h) || formListMentionsScriptRetRes(t),
+}
+
+def namedFormsMentionScriptRetRes(fs: List (String, Form)): Bool = match fs {
+    Nil -> false,
+    Cons((_, v), t) -> formMentionsScriptRetRes(v) || namedFormsMentionScriptRetRes(t),
+}
+
+def armsMentionScriptRetRes(arms: List MatchArm): Bool = match arms {
+    Nil -> false,
+    Cons(a, r) -> {
+        let g = match a.guard { Some(gf) -> formMentionsScriptRetRes(gf), None -> false };
+        g || formMentionsScriptRetRes(a.body) || armsMentionScriptRetRes(r)
+    },
+}
+
+def defsHaveScriptRetResMain(defs: List Def): Bool = match defs {
+    Nil -> false,
+    Cons(d, r) ->
+        if (d.ident == "main") match d.item {
+            ItForm(f) -> formMentionsScriptRetRes(f),
+            _ -> defsHaveScriptRetResMain(r),
+        } else defsHaveScriptRetResMain(r),
+}
+
+def rewriteScriptMainFormResToOpt(f: Form): Form = {
+    let nnode = match f.node {
+        ExVar("$gs$script_ret_res") -> ExVar("$gs$script_ret_opt"),
+        ExVar(_) -> f.node,
+        ExLit(_) -> f.node,
+        ExAbs(_, _, _) -> f.node,
+        ExField(e, nm) -> ExField(rewriteScriptMainFormResToOpt(e), nm),
+        ExUn(op, e) -> ExUn(op, rewriteScriptMainFormResToOpt(e)),
+        ExTry(e) -> ExTry(rewriteScriptMainFormResToOpt(e)),
+        ExTuple(es) -> ExTuple(fmap((e) -> rewriteScriptMainFormResToOpt(e), es)),
+        ExList(es) -> ExList(fmap((e) -> rewriteScriptMainFormResToOpt(e), es)),
+        ExBlock(es) -> ExBlock(fmap((e) -> rewriteScriptMainFormResToOpt(e), es)),
+        ExStructInit(c, fs) -> ExStructInit(c, fmap((p) -> match p { (k, v) -> (k, rewriteScriptMainFormResToOpt(v)) }, fs)),
+        ExApply(c, args) -> ExApply(rewriteScriptMainFormResToOpt(c), fmap((a) -> rewriteScriptMainFormResToOpt(a), args)),
+        ExBin(op, l, r) -> ExBin(op, rewriteScriptMainFormResToOpt(l), rewriteScriptMainFormResToOpt(r)),
+        ExWhile(c, b) -> ExWhile(rewriteScriptMainFormResToOpt(c), rewriteScriptMainFormResToOpt(b)),
+        ExContract(fc, b) -> ExContract(fc, rewriteScriptMainFormResToOpt(b)),
+        ExLoopContract(invs, decs, b) -> ExLoopContract(invs, decs, rewriteScriptMainFormResToOpt(b)),
+        ExLet(vd, v, b) -> ExLet(vd, rewriteScriptMainFormResToOpt(v), rewriteScriptMainFormResToOpt(b)),
+        ExIf(c, t, e) -> ExIf(rewriteScriptMainFormResToOpt(c), rewriteScriptMainFormResToOpt(t), rewriteScriptMainFormResToOpt(e)),
+        ExMatch(scrut, arms) -> {
+            let s2 = rewriteScriptMainFormResToOpt(scrut);
+            match arms {
+                Cons(a1, Cons(a2, Nil)) -> match (a1.pat, a2.pat) {
+                    (PatCtor(_, Cons(PatVar(enm, _), Nil)), PatCtor(_, Cons(PatVar(onm, osp), Nil)))
+                        if (strStartsWith(enm, ".try_err_") && strStartsWith(onm, ".try_ok_")) -> {
+                        let noneArm = MkMatchArm {
+                            pat: PatCtor("std.option.None", Nil),
+                            guard: None,
+                            body: MkForm { pos: a1.body.pos, ty: ScmSlot, annot: None, node: ExVar("std.option.None") },
+                        };
+                        let someArm = MkMatchArm {
+                            pat: PatCtor("std.option.Some", [PatVar(onm, osp)]),
+                            guard: None,
+                            body: rewriteScriptMainFormResToOpt(a2.body),
+                        };
+                        ExMatch(s2, [noneArm, someArm])
+                    },
+                    _ -> ExMatch(s2, fmap((a: MatchArm) -> MkMatchArm {
+                        pat: a.pat,
+                        guard: fmap((g) -> rewriteScriptMainFormResToOpt(g), a.guard),
+                        body: rewriteScriptMainFormResToOpt(a.body),
+                    }, arms)),
+                },
+                _ -> ExMatch(s2, fmap((a: MatchArm) -> MkMatchArm {
+                    pat: a.pat,
+                    guard: fmap((g) -> rewriteScriptMainFormResToOpt(g), a.guard),
+                    body: rewriteScriptMainFormResToOpt(a.body),
+                }, arms)),
+            }
+        },
+    };
+    MkForm { pos: f.pos, ty: f.ty, annot: f.annot, node: nnode }
+}
+
+def rewriteDefsScriptMainResToOpt(defs: List Def): List Def = match defs {
+    Nil -> Nil,
+    Cons(d, r) ->
+        if (d.ident == "main") match d.item {
+            ItForm(f) -> match f.node {
+                ExAbs(ps, rt, body) -> {
+                    let body2 = rewriteScriptMainFormResToOpt(body);
+                    let f2 = MkForm { pos: f.pos, ty: f.ty, annot: f.annot, node: ExAbs(ps, rt, body2) };
+                    Cons(MkDef { ident: d.ident, dpos: d.dpos, vis: d.vis, attrs: d.attrs, item: ItForm(f2) }, rewriteDefsScriptMainResToOpt(r))
+                },
+                _ -> Cons(d, rewriteDefsScriptMainResToOpt(r)),
+            },
+            _ -> Cons(d, rewriteDefsScriptMainResToOpt(r)),
+        } else Cons(d, rewriteDefsScriptMainResToOpt(r)),
+}
+
+pub def inferProgram(rawDefs: List Def): Result InferOutput String =
+    match inferProgramOnce(rawDefs) {
+        Ok(out) -> Ok(out),
+        Err(firstErr) ->
+            if (defsHaveScriptRetResMain(rawDefs)) {
+                match inferProgramOnce(rewriteDefsScriptMainResToOpt(rawDefs)) {
+                    Ok(out2) -> Ok(out2),
+                    Err(_) -> Err(firstErr),
+                }
+            } else Err(firstErr),
+    }
+
+def inferProgramOnce(rawDefs: List Def): Result InferOutput String = {
     let ctx = initInferCtx();
     let baseMap = buildPreludeBaseMap();
 

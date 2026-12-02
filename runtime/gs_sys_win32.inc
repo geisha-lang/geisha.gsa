@@ -666,6 +666,45 @@ int64_t gs_sys_file_size(const char *path)
     return (int64_t)(((uint64_t)fad.nFileSizeHigh << 32) | (uint64_t)fad.nFileSizeLow);
 }
 
+int32_t gs_sys_is_executable(const char *path)
+{
+    if (path == NULL || path[0] == '\0') return 0;
+    wchar_t *wp = gs_utf8_to_wide(path);
+    if (wp == NULL) return 0;
+    DWORD attr = GetFileAttributesW(wp);
+    free(wp);
+    if (attr == INVALID_FILE_ATTRIBUTES) return 0;
+    return (attr & FILE_ATTRIBUTE_DIRECTORY) ? 0 : 1;
+}
+
+char *gs_sys_file_identity(const char *path)
+{
+    if (path == NULL || path[0] == '\0') return NULL;
+    wchar_t *wp = gs_utf8_to_wide(path);
+    if (wp == NULL) return NULL;
+    HANDLE h = CreateFileW(
+        wp, 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    free(wp);
+    if (h == INVALID_HANDLE_VALUE) return NULL;
+    BY_HANDLE_FILE_INFORMATION fi;
+    BOOL ok = GetFileInformationByHandle(h, &fi);
+    CloseHandle(h);
+    if (!ok || (fi.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) return NULL;
+    unsigned long long idx = ((unsigned long long)fi.nFileIndexHigh << 32) | (unsigned long long)fi.nFileIndexLow;
+    unsigned long long sz = ((unsigned long long)fi.nFileSizeHigh << 32) | (unsigned long long)fi.nFileSizeLow;
+    unsigned long long mt = ((unsigned long long)fi.ftLastWriteTime.dwHighDateTime << 32) | (unsigned long long)fi.ftLastWriteTime.dwLowDateTime;
+    unsigned long long ct = ((unsigned long long)fi.ftCreationTime.dwHighDateTime << 32) | (unsigned long long)fi.ftCreationTime.dwLowDateTime;
+    char buf[192];
+    int n = snprintf(buf, sizeof(buf), "%lu:%llu:%llu:%llu:%llu",
+        (unsigned long)fi.dwVolumeSerialNumber, idx, sz, mt, ct);
+    if (n <= 0) return NULL;
+    char *out = (char *)malloc((size_t)n + 1);
+    if (out == NULL) return NULL;
+    memcpy(out, buf, (size_t)n + 1);
+    return out;
+}
+
 void *gs_sys_mmap_open(const char *path)
 {
     if (path == NULL || path[0] == '\0') return NULL;
@@ -807,6 +846,34 @@ int32_t gs_sys_rename(const char *src, const char *dst)
     free(wsrc);
     free(wdst);
     return ok ? 0 : -1;
+}
+
+int32_t gs_sys_copy_file(const char *src, const char *dst, int32_t make_exec)
+{
+    (void)make_exec;
+    if (src == NULL || dst == NULL) return -1;
+    wchar_t *wsrc = gs_utf8_to_wide(src);
+    wchar_t *wdst = gs_utf8_to_wide(dst);
+    if (wsrc == NULL || wdst == NULL) {
+        free(wsrc);
+        free(wdst);
+        return -1;
+    }
+    (void)DeleteFileW(wdst);
+    BOOL ok = CreateHardLinkW(wdst, wsrc, NULL);
+    if (!ok) {
+        ok = CopyFileW(wsrc, wdst, FALSE);
+    }
+    free(wsrc);
+    free(wdst);
+    return ok ? 0 : -1;
+}
+
+int32_t gs_sys_macho_uuid_match(const char *bin_path, const char *dwarf_path)
+{
+    (void)bin_path;
+    (void)dwarf_path;
+    return 1;
 }
 
 int32_t gs_sys_chmod(const char *path, int32_t mode)
@@ -2316,6 +2383,128 @@ int32_t gs_pipe_read(int32_t fd, void *buf, int32_t cap)
     }
     gs_pipe_release(fd, is_stdio);
     return rc;
+}
+
+static SRWLOCK g_stdin_mu = SRWLOCK_INIT;
+static unsigned char g_stdin_buf[4096];
+static int32_t g_stdin_pos = 0;
+static int32_t g_stdin_len = 0;
+
+int32_t gs_sys_stdin_read(void *buf, int32_t cap)
+{
+    if (buf == NULL || cap <= 0) return 0;
+    AcquireSRWLockExclusive(&g_stdin_mu);
+    if (g_stdin_pos < g_stdin_len) {
+        int32_t avail = g_stdin_len - g_stdin_pos;
+        int32_t take = avail < cap ? avail : cap;
+        memcpy(buf, g_stdin_buf + g_stdin_pos, (size_t)take);
+        g_stdin_pos += take;
+        if (g_stdin_pos >= g_stdin_len) {
+            g_stdin_pos = 0;
+            g_stdin_len = 0;
+        }
+        ReleaseSRWLockExclusive(&g_stdin_mu);
+        return take;
+    }
+    int32_t n = gs_pipe_read(0, buf, cap);
+    ReleaseSRWLockExclusive(&g_stdin_mu);
+    return n;
+}
+
+void *gs_sys_stdin_readline_alloc(void)
+{
+    AcquireSRWLockExclusive(&g_stdin_mu);
+    size_t cap = 4096;
+    size_t len = 0;
+    unsigned char *out = (unsigned char *)malloc(4 + cap + 1);
+    if (out == NULL) {
+        ReleaseSRWLockExclusive(&g_stdin_mu);
+        return NULL;
+    }
+    int got_any = 0;
+    int saw_lf = 0;
+    int saw_err = 0;
+    for (;;) {
+        if (g_stdin_pos >= g_stdin_len) {
+            int32_t n = gs_pipe_read(0, g_stdin_buf, (int32_t)sizeof(g_stdin_buf));
+            if (n < 0) {
+                saw_err = 1;
+                break;
+            }
+            if (n == 0) {
+                break;
+            }
+            g_stdin_pos = 0;
+            g_stdin_len = n;
+        }
+        int32_t avail = g_stdin_len - g_stdin_pos;
+        int32_t i = 0;
+        while (i < avail && g_stdin_buf[g_stdin_pos + i] != (unsigned char)'\n') {
+            i++;
+        }
+        int found_lf = (i < avail);
+        if (i > 0 || found_lf) got_any = 1;
+        if (i > 0) {
+            if (len + (size_t)i > cap) {
+                size_t new_cap = cap;
+                while (len + (size_t)i > new_cap) new_cap *= 2;
+                unsigned char *nb = (unsigned char *)realloc(out, 4 + new_cap + 1);
+                if (nb == NULL) {
+                    free(out);
+                    ReleaseSRWLockExclusive(&g_stdin_mu);
+                    return NULL;
+                }
+                out = nb;
+                cap = new_cap;
+            }
+            memcpy(out + 4 + len, g_stdin_buf + g_stdin_pos, (size_t)i);
+            len += (size_t)i;
+        }
+        g_stdin_pos += i + (found_lf ? 1 : 0);
+        if (g_stdin_pos >= g_stdin_len) {
+            g_stdin_pos = 0;
+            g_stdin_len = 0;
+        }
+        if (found_lf) {
+            saw_lf = 1;
+            break;
+        }
+    }
+    ReleaseSRWLockExclusive(&g_stdin_mu);
+    if (saw_err || !got_any) {
+        free(out);
+        return NULL;
+    }
+    if (saw_lf && len > 0 && out[4 + len - 1] == (unsigned char)'\r') {
+        len--;
+    }
+    out[4 + len] = '\0';
+    uint32_t ulen = (uint32_t)len;
+    out[0] = (unsigned char)(ulen & 0xffu);
+    out[1] = (unsigned char)((ulen >> 8) & 0xffu);
+    out[2] = (unsigned char)((ulen >> 16) & 0xffu);
+    out[3] = (unsigned char)((ulen >> 24) & 0xffu);
+    return out;
+}
+
+void gs_sys_stdin_free(void *p)
+{
+    if (p != NULL) free(p);
+}
+
+int32_t gs_sys_touch_file(const char *path)
+{
+    if (path == NULL || path[0] == '\0') return -1;
+    wchar_t *wpath = gs_utf8_to_wide(path);
+    if (wpath == NULL) return -1;
+    HANDLE h = CreateFileW(wpath, FILE_WRITE_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    free(wpath);
+    if (h == INVALID_HANDLE_VALUE) return -1;
+    FILETIME ft;
+    GetSystemTimeAsFileTime(&ft);
+    int32_t ok = SetFileTime(h, NULL, NULL, &ft) ? 0 : -1;
+    CloseHandle(h);
+    return ok;
 }
 
 int32_t gs_pipe_write(int32_t fd, const void *buf, int32_t len)
