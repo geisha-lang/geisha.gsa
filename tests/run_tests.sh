@@ -13844,5 +13844,91 @@ grep -q "\[2 x i64\]" "$TMP_DIR/t_wide_tdesc.ll" || fail "gc_wide_typedesc_ir" "
 WIDE_OUT="$(GEISHA_GC_VERIFY_WB=1 GEISHA_GC_MARK_THREADS=4 "$TMP_DIR/t_wide_tdesc$EXE_EXT")"
 assert_eq "gc_wide_typedesc_exec" "67751378" "$WIDE_OUT"
 
+# Typed 8 KiB large object + card table Minor GC precision test (word 0 ptr survives, same-card word 1 scalar does NOT retain)
+cat > "$TMP_DIR/t_typed_card_minor.c" << 'EOF'
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include "gc.h"
+
+static volatile int g_cleanup_fired = 0;
+static void on_cleanup(void *arg) { (void)arg; g_cleanup_fired++; }
+
+static struct {
+    uint32_t desc_id;
+    uint32_t bitmap_words;
+    uint64_t bitmap[16];
+} g_desc = { 0, 16, { 1ULL } }; /* Only word 0 is a pointer; word 1 in card 0 is scalar */
+
+static void **g_root_slot = NULL;
+
+__attribute__((noinline))
+static void setup_and_mutate(void *old_typed, int use_slot_wb) {
+    uintptr_t *w = (uintptr_t *)old_typed;
+    int64_t *real_child = (int64_t *)gc_alloc_atomic(sizeof(int64_t));
+    *real_child = 42;
+    void *ghost = gc_alloc_atomic(32);
+    gc_cleanup_register(ghost, on_cleanup, NULL, 0);
+    uintptr_t ghost_bits = (uintptr_t)ghost;
+    w[0] = (uintptr_t)real_child;
+    w[1] = ghost_bits;
+    if (use_slot_wb) {
+        gc_write_barrier_slot(old_typed, &w[0], sizeof(uintptr_t));
+    } else {
+        gc_write_barrier(old_typed);
+    }
+    ghost = NULL;
+    ghost_bits = 0;
+}
+
+__attribute__((noinline))
+static void scrub_stack_and_churn(void) {
+    volatile uintptr_t scrub[256];
+    for (int i = 0; i < 256; i++) scrub[i] = 0;
+    size_t m0 = gc_minor_collection_count();
+    for (int i = 0; i < 200000 && gc_minor_collection_count() == m0; i++) {
+        (void)gc_alloc_atomic(64);
+    }
+}
+
+static int run_case(int use_slot_wb) {
+    g_cleanup_fired = 0;
+    void *obj = gc_alloc_typed(8192, (gc_type_desc_t *)&g_desc);
+    g_root_slot = (void **)obj;
+    gc_collect_major();
+    size_t minor0 = gc_minor_collection_count();
+    size_t major0 = gc_major_collection_count();
+    setup_and_mutate(obj, use_slot_wb);
+    scrub_stack_and_churn();
+    size_t minor1 = gc_minor_collection_count();
+    size_t major1 = gc_major_collection_count();
+    int64_t *child = (int64_t *)(((uintptr_t *)obj)[0]);
+    if (minor1 <= minor0 || major1 != major0) {
+        fprintf(stderr, "case %d: expected pure Minor GC (minor %zu->%zu, major %zu->%zu)\n",
+                use_slot_wb, minor0, minor1, major0, major1);
+        return 1;
+    }
+    if (*child != 42 || g_cleanup_fired != 1) {
+        fprintf(stderr, "case %d: child=%lld cleanup=%d\n",
+                use_slot_wb, (long long)*child, g_cleanup_fired);
+        return 1;
+    }
+    return 0;
+}
+
+int main(void) {
+    volatile int anchor = 0;
+    gc_init_with_stack(262144, (void *)&anchor);
+    gc_enable_generational();
+    gc_register_root((void **)&g_root_slot);
+    if (run_case(1) != 0) return 1;
+    if (run_case(0) != 0) return 1;
+    printf("TYPED_CARD_MINOR_OK\n");
+    return 0;
+}
+EOF
+"$CC" $HOST_CC_TARGET -O2 -Iruntime/include $HOST_CC_PTHREAD "$TMP_DIR/t_typed_card_minor.c" "$GEISHA_RUNTIME" $HOST_CC_LIBS -o "$TMP_DIR/t_typed_card_minor$EXE_EXT"
+assert_eq "gc_typed_card_minor" "TYPED_CARD_MINOR_OK" "$(GEISHA_GC_VERIFY_WB=1 "$TMP_DIR/t_typed_card_minor$EXE_EXT")"
+
 echo "All $PASS end-to-end test suites passed!"
 
