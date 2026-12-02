@@ -201,11 +201,13 @@ def main():
 
         # Run CPU-sensitive SMT/Z3 verifier section exclusively after parallel pool
         # so Z3 solver timeouts don't contend with concurrent clang/geisha builds.
+        skip_verify = os.environ.get("GEISHA_SKIP_VERIFY") == "1"
         parallel_sections = []
         serial_sections = []
         for idx, (title, body) in enumerate(sections):
             if any("test_verify.py" in line for line in body):
-                serial_sections.append((idx, title, body))
+                if not skip_verify:
+                    serial_sections.append((idx, title, body))
             else:
                 parallel_sections.append((idx, title, body))
 
