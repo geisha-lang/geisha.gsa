@@ -1,17 +1,23 @@
 // Specialize synchronous borrows of fresh records of Cells. The ordinary
 // functions keep their original ABI and remain available for shared values.
 
-use ast.{Type, TyCon, TyComp, Pattern, PatCtor, PatVar, PatWild, PatTuple, PatStruct,
-    VarDecl, MkVarDecl, schemeBody, listContainsStr, sortUniqueStrings}
-use core.{CoreProgram, MkCoreProgram, EscapeInfo, MkEscapeInfo, copyEscapeFnMetadata, FunDef, MkFunDef,
-    TaggedTerm, MkTerm, CoreArm, MkCoreArm, TmVar, TmLet, TmMakeData, TmMakeCls,
+use std.control.{Foldable, Lookup, lookup, forEach, any, all}
+use ast.{
+Type, TyCon, TyComp, Pattern, PatCtor, PatVar, PatWild, PatTuple, PatStruct,
+    VarDecl, MkVarDecl, schemeBody, listContainsStr, sortUniqueStrings,
+    Plate, eachChild, anyChild, mapChildren
+}
+use core.{
+CoreProgram, MkCoreProgram, EscapeInfo, MkEscapeInfo, copyEscapeFnMetadata, FunDef, MkFunDef,
+    TaggedTerm, MkTerm, CoreArm, TmVar, TmLet, TmMakeData, TmMakeCls,
     TmApplyDir, TmApplyCls, TmTuple, TmBlock, TmBin, TmUn, TmGetTag, TmIf, TmWhile, TmMatch,
-    ContainerCell, ContainerGroup, ContainerPlan, scalarStorageBytes, mayHaveArrayPointers, collectPatVarsList}
+    ContainerCell, ContainerGroup, ContainerPlan, scalarStorageBytes, mayHaveArrayPointers, collectPatVarsList
+}
 use core.escape.isScopePrimitive
 use builtins.{isOwnershipArrayPrimitive, isOwnershipBytePrimitive, isOwnershipBufferPrimitive}
-use std.list.{listLen, listRev, listAppend}
+use std.list.{listLen, listRev, listAppend, listMap}
 use std.map.{Map, mapNew, mapGet, mapInsert, mapContains}
-use std.option.{Option, Some, None}
+use std.option.{Option, Some, None, mapOption}
 use std.str.intToStr
 use std.vec.{Vec, vecNew, vecPush, vecLen, vecGetOr, vecToList}
 
@@ -58,13 +64,8 @@ def typeHead(ty: Type): String = match ty {
     _ -> "",
 }
 
-def fieldsAreCells(fields: List Type): Bool = match fields {
-    Nil -> true,
-    Cons(field, rest) -> match cellPayload(field) {
-        Some(_) -> fieldsAreCells(rest),
-        None -> false,
-    },
-}
+def fieldsAreCells(fields: List Type): Bool =
+    all(fields, f -> match cellPayload(f) { Some(_) -> true, None -> false })
 
 def constructorFor(pass: OwnershipPass, ty: Type): Option (String, Int) =
     match mapGet(pass.opProgram.coreAdtReg, typeHead(ty)) {
@@ -79,10 +80,8 @@ def constructorFor(pass: OwnershipPass, ty: Type): Option (String, Int) =
 def primitive(pass: OwnershipPass, name: String): Bool =
     !mapContains(pass.opProgram.coreFns, name) && !mapContains(pass.opProgram.coreExterns, name)
 
-def cellNames(fields: List ContainerCell): List String = match fields {
-    Nil -> Nil,
-    Cons(field, rest) -> Cons(field.ccName, cellNames(rest)),
-}
+def cellNames(fields: List ContainerCell): List String =
+    listMap(fields, (f: ContainerCell) -> f.ccName)
 
 def constructFromFields(fields: List TaggedTerm, cells: List ContainerCell): Bool =
     match (fields, cells) {
@@ -99,10 +98,8 @@ data FreshField {
     ffFlavor: Option BufferFlavor,
 }
 
-def preparedCells(fields: List FreshField): List ContainerCell = match fields {
-    Nil -> Nil,
-    Cons(field, rest) -> Cons(field.ffCell, preparedCells(rest)),
-}
+def preparedCells(fields: List FreshField): List ContainerCell =
+    listMap(fields, (f: FreshField) -> f.ffCell)
 
 def selectOwnedField(fields: List FreshField, index: Int): Option OwnedField = match fields {
     Nil -> None,
@@ -159,36 +156,11 @@ def findOrigins(pass: OwnershipPass, tm: TaggedTerm, newCells: List FreshField):
 def mentionsBorrow(tm: TaggedTerm, names: List String): Bool = match tm.tnode {
     TmVar(name) -> listContainsStr(names, name),
     TmMakeCls(_, spec, body) -> capturesBorrow(spec.clsFvs, names) || mentionsBorrow(body, names),
-    TmApplyDir(_, es) -> mentionsBorrowList(es, names),
-    TmApplyCls(fn, es) -> mentionsBorrow(fn, names) || mentionsBorrowList(es, names),
-    TmLet(_, lhs, rhs) -> mentionsBorrow(lhs, names) || mentionsBorrow(rhs, names),
-    TmBin(_, lhs, rhs) -> mentionsBorrow(lhs, names) || mentionsBorrow(rhs, names),
-    TmWhile(lhs, rhs) -> mentionsBorrow(lhs, names) || mentionsBorrow(rhs, names),
-    TmUn(_, e) -> mentionsBorrow(e, names),
-    TmGetTag(e) -> mentionsBorrow(e, names),
-    TmIf(c, t, e) -> mentionsBorrow(c, names) || mentionsBorrow(t, names) || mentionsBorrow(e, names),
-    TmTuple(es) -> mentionsBorrowList(es, names),
-    TmBlock(es) -> mentionsBorrowList(es, names),
-    TmMakeData(_, _, es, _, _) -> mentionsBorrowList(es, names),
-    TmMatch(scrut, arms) -> mentionsBorrow(scrut, names) || mentionsBorrowArms(arms, names),
-    _ -> false,
+    _ -> anyChild(tm, c -> mentionsBorrow(c, names)),
 }
 
-def mentionsBorrowList(items: List TaggedTerm, names: List String): Bool = match items {
-    Nil -> false,
-    Cons(item, rest) -> mentionsBorrow(item, names) || mentionsBorrowList(rest, names),
-}
-
-def mentionsBorrowArms(arms: List CoreArm, names: List String): Bool = match arms {
-    Nil -> false,
-    Cons(arm, rest) -> (match arm.caGuard { Some(g) -> mentionsBorrow(g, names), None -> false })
-        || mentionsBorrow(arm.caBody, names) || mentionsBorrowArms(rest, names),
-}
-
-def capturesBorrow(captures: List String, names: List String): Bool = match captures {
-    Nil -> false,
-    Cons(name, rest) -> listContainsStr(names, name) || capturesBorrow(rest, names),
-}
+def capturesBorrow(captures: List String, names: List String): Bool =
+    any(captures, nm -> listContainsStr(names, nm))
 
 def borrowerName(name: String, index: Int, owned: Option OwnedField): String = {
     let prefix = match owned {
@@ -201,26 +173,16 @@ def borrowerName(name: String, index: Int, owned: Option OwnedField): String = {
 def borrowCallKey(owner: String, callee: String, index: Int): String =
     owner + "|" + callee + "|" + intToStr(index)
 
-def paramAt(params: List VarDecl, index: Int): Option VarDecl = match params {
-    Nil -> None,
-    Cons(p, rest) -> if (index == 0) Some(p) else paramAt(rest, index - 1),
-}
-
 def ordinaryName(check: BorrowCheck, name: String): Bool =
     if (name == check.bcOwner || mapContains(check.bcSlots, name)) false
     else { mapInsert(check.bcOrdinary, name, true); true }
 
 def ordinaryPattern(check: BorrowCheck, pat: Pattern): Bool = match pat {
     PatVar(name, _) -> ordinaryName(check, name),
-    PatCtor(_, children) -> ordinaryPatterns(check, children),
-    PatTuple(children) -> ordinaryPatterns(check, children),
+    PatCtor(_, children) -> all(children, p -> ordinaryPattern(check, p)),
+    PatTuple(children) -> all(children, p -> ordinaryPattern(check, p)),
     PatStruct(_, _) -> false,
     _ -> true,
-}
-
-def ordinaryPatterns(check: BorrowCheck, pats: List Pattern): Bool = match pats {
-    Nil -> true,
-    Cons(pat, rest) -> ordinaryPattern(check, pat) && ordinaryPatterns(check, rest),
 }
 
 def projectedCells(check: BorrowCheck, pats: List Pattern, names: List String): Option (List String) =
@@ -288,13 +250,9 @@ def checkBorrowList(check: BorrowCheck, items: List TaggedTerm, cells: List Stri
     }
 
 def checkBorrowArms(check: BorrowCheck, arms: List CoreArm, cells: List String, inTail: Bool): Bool =
-    match arms {
-        Nil -> true,
-        Cons(arm, rest) -> ordinaryPattern(check, arm.caPat)
-            && (match arm.caGuard { Some(g) -> checkBorrowUse(check, g, cells, false), None -> true })
-            && checkBorrowUse(check, arm.caBody, cells, inTail)
-            && checkBorrowArms(check, rest, cells, inTail),
-    }
+    all(arms, (arm: CoreArm) -> ordinaryPattern(check, arm.caPat)
+        && (match arm.caGuard { Some(g) -> checkBorrowUse(check, g, cells, false), None -> true })
+        && checkBorrowUse(check, arm.caBody, cells, inTail))
 
 def checkBorrowProjections(check: BorrowCheck, arms: List CoreArm, cells: List String, inTail: Bool): Bool =
     match arms {
@@ -313,13 +271,8 @@ def newBorrowCheck(pass: OwnershipPass, owner: String, ctor: String, owned: Opti
     BorrowCheck { bcPass: pass, bcOwner: owner, bcConstructor: ctor, bcOwnedField: owned,
         bcSlots: mapNew(), bcOrdinary: mapNew(), bcCalls: mapNew(), bcProjected: vecNew() }
 
-def seedOrdinaryParams(check: BorrowCheck, params: List VarDecl): Void = match params {
-    Nil -> (),
-    Cons(param, rest) -> {
-        if (param.vname != check.bcOwner) mapInsert(check.bcOrdinary, param.vname, true) else ();
-        seedOrdinaryParams(check, rest)
-    },
-}
+def seedOrdinaryParams(check: BorrowCheck, params: List VarDecl): Void =
+    forEach(params, (param: VarDecl) -> if (param.vname != check.bcOwner) mapInsert(check.bcOrdinary, param.vname, true))
 
 def hasOneContainerParam(pass: OwnershipPass, params: List VarDecl, seen: Bool): Bool = match params {
     Nil -> seen,
@@ -349,7 +302,7 @@ def specializeBorrow(pass: OwnershipPass, name: String, index: Int, owned: Optio
             mapInsert(pass.opStatus, target, Visiting);
             let done = match originalFunction(pass, name) {
                 Some(fd) if (hasOneContainerParam(pass, fd.fnParams, false)) ->
-                    match (fd.fnFvs, paramAt(fd.fnParams, index)) {
+                    match (fd.fnFvs, lookup(fd.fnParams, index)) {
                     (Nil, Some(param)) -> match constructorFor(pass, schemeBody(param.vscm)) {
                         Some((ctor, _)) -> {
                             let check = newBorrowCheck(pass, param.vname, ctor, owned);
@@ -368,7 +321,7 @@ def specializeBorrow(pass: OwnershipPass, name: String, index: Int, owned: Optio
                                             cpBufferField: ownedIndex(owned), cpOwnedCells: namesToMap(bufferCells), cpOwnedValues: namesToMap(bufferMoves),
                                             cpStackNames: vectorNames(check.bcProjected), cpOwnedNames: vectorNames(bufferCells),
                                             cpMoveNames: vectorNames(bufferMoves) });
-                                    cellSet(pass.opNewFns, Cons(target, cellGet(pass.opNewFns)));
+                                    pass.opNewFns <- Cons(target, @pass.opNewFns);
                                     true
                                 } else false
                             } else false
@@ -407,93 +360,38 @@ def withNode(tm: TaggedTerm, node) = MkTerm { tnode: node, tscm: tm.tscm, tspan:
 def rewriteBorrowCalls(tm: TaggedTerm, calls: Map String String): TaggedTerm = match tm.tnode {
     TmApplyDir(vd, args) -> {
         let target = emittedTarget(calls, vd.vname, args, 0);
-        withNode(tm, TmApplyDir(MkVarDecl { vname: target, vscm: vd.vscm }, rewriteBorrowList(args, calls)))
+        withNode(tm, TmApplyDir(MkVarDecl { vname: target, vscm: vd.vscm }, listMap(args, a -> rewriteBorrowCalls(a, calls))))
     },
-    TmLet(vd, init, body) -> withNode(tm, TmLet(vd, rewriteBorrowCalls(init, calls), rewriteBorrowCalls(body, calls))),
-    TmMakeCls(vd, spec, body) -> withNode(tm, TmMakeCls(vd, spec, rewriteBorrowCalls(body, calls))),
-    TmApplyCls(fn, args) -> withNode(tm, TmApplyCls(rewriteBorrowCalls(fn, calls), rewriteBorrowList(args, calls))),
-    TmTuple(items) -> withNode(tm, TmTuple(rewriteBorrowList(items, calls))),
-    TmBlock(items) -> withNode(tm, TmBlock(rewriteBorrowList(items, calls))),
-    TmBin(op, lhs, rhs) -> withNode(tm, TmBin(op, rewriteBorrowCalls(lhs, calls), rewriteBorrowCalls(rhs, calls))),
-    TmUn(op, e) -> withNode(tm, TmUn(op, rewriteBorrowCalls(e, calls))),
-    TmIf(c, t, e) -> withNode(tm, TmIf(rewriteBorrowCalls(c, calls), rewriteBorrowCalls(t, calls), rewriteBorrowCalls(e, calls))),
-    TmWhile(c, b) -> withNode(tm, TmWhile(rewriteBorrowCalls(c, calls), rewriteBorrowCalls(b, calls))),
-    TmMatch(scrut, arms) -> withNode(tm, TmMatch(rewriteBorrowCalls(scrut, calls), rewriteBorrowArms(arms, calls))),
-    TmMakeData(adt, tag, items, types, args) ->
-        withNode(tm, TmMakeData(adt, tag, rewriteBorrowList(items, calls), types, args)),
-    TmGetTag(e) -> withNode(tm, TmGetTag(rewriteBorrowCalls(e, calls))),
-    _ -> tm,
-}
-
-def rewriteBorrowList(items: List TaggedTerm, calls: Map String String): List TaggedTerm = match items {
-    Nil -> Nil,
-    Cons(item, rest) -> Cons(rewriteBorrowCalls(item, calls), rewriteBorrowList(rest, calls)),
-}
-
-def rewriteBorrowArms(arms: List CoreArm, calls: Map String String): List CoreArm = match arms {
-    Nil -> Nil,
-    Cons(arm, rest) -> Cons(MkCoreArm {
-        caPat: arm.caPat,
-        caGuard: match arm.caGuard { Some(g) -> Some(rewriteBorrowCalls(g, calls)), None -> None },
-        caBody: rewriteBorrowCalls(arm.caBody, calls),
-    }, rewriteBorrowArms(rest, calls)),
+    _ -> mapChildren(tm, c -> rewriteBorrowCalls(c, calls)),
 }
 
 def copyWithBody(fd: FunDef, name: String, body: TaggedTerm): FunDef =
     MkFunDef { fnName: name, fnSpan: fd.fnSpan, fnScm: fd.fnScm,
         fnParams: fd.fnParams, fnFvs: fd.fnFvs, fnBody: body }
 
-def markCells(out: Map String Bool, cells: List String): Void = match cells {
-    Nil -> (),
-    Cons(name, rest) -> { mapInsert(out, name, true); markCells(out, rest) },
-}
+def markCells(out: Map String Bool, cells: List String): Void =
+    forEach(cells, name -> mapInsert(out, name, true))
 
 def noteBinding(counts: Map String Int, name: String): Void = {
     let count = match mapGet(counts, name) { Some(n) -> n, None -> 0 };
     mapInsert(counts, name, count + 1)
 }
 
-def countLetBindings(tm: TaggedTerm, counts: Map String Int): Void = match tm.tnode {
-    TmLet(vd, init, body) -> { noteBinding(counts, vd.vname); countLetBindings(init, counts); countLetBindings(body, counts) },
-    TmApplyDir(_, args) -> countLetList(args, counts),
-    TmApplyCls(fn, args) -> { countLetBindings(fn, counts); countLetList(args, counts) },
-    TmMakeCls(vd, _, body) -> { noteBinding(counts, vd.vname); countLetBindings(body, counts) },
-    TmTuple(es) -> countLetList(es, counts),
-    TmBlock(es) -> countLetList(es, counts),
-    TmMakeData(_, _, es, _, _) -> countLetList(es, counts),
-    TmBin(_, l, r) -> { countLetBindings(l, counts); countLetBindings(r, counts) },
-    TmWhile(l, r) -> { countLetBindings(l, counts); countLetBindings(r, counts) },
-    TmIf(c, t, e) -> { countLetBindings(c, counts); countLetBindings(t, counts); countLetBindings(e, counts) },
-    TmMatch(e, arms) -> { countLetBindings(e, counts); countLetArms(arms, counts) },
-    TmUn(_, e) -> countLetBindings(e, counts),
-    TmGetTag(e) -> countLetBindings(e, counts),
-    _ -> (),
+def countLetBindings(tm: TaggedTerm, counts: Map String Int): Void = {
+    match tm.tnode {
+        TmLet(vd, _, _) -> noteBinding(counts, vd.vname),
+        TmMakeCls(vd, _, _) -> noteBinding(counts, vd.vname),
+        TmMatch(_, arms) -> forEach(arms, (arm: CoreArm) -> noteBindings(counts, collectPatVarsList(arm.caPat, Nil))),
+        _ -> (),
+    };
+    eachChild(tm, c -> countLetBindings(c, counts))
 }
 
-def countLetList(es: List TaggedTerm, counts: Map String Int): Void = match es {
-    Nil -> (),
-    Cons(e, rest) -> { countLetBindings(e, counts); countLetList(rest, counts) },
-}
+def noteBindings(counts: Map String Int, names: List String): Void =
+    forEach(names, name -> noteBinding(counts, name))
 
-def countLetArms(arms: List CoreArm, counts: Map String Int): Void = match arms {
-    Nil -> (),
-    Cons(arm, rest) -> {
-        noteBindings(counts, collectPatVarsList(arm.caPat, Nil));
-        match arm.caGuard { Some(g) -> countLetBindings(g, counts), None -> () };
-        countLetBindings(arm.caBody, counts);
-        countLetArms(rest, counts)
-    },
-}
-
-def noteBindings(counts: Map String Int, names: List String): Void = match names {
-    Nil -> (),
-    Cons(name, rest) -> { noteBinding(counts, name); noteBindings(counts, rest) },
-}
-
-def noteParamBindings(counts: Map String Int, params: List VarDecl): Void = match params {
-    Nil -> (),
-    Cons(param, rest) -> { noteBinding(counts, param.vname); noteParamBindings(counts, rest) },
-}
+def noteParamBindings(counts: Map String Int, params: List VarDecl): Void =
+    forEach(params, (param: VarDecl) -> noteBinding(counts, param.vname))
 
 pub def functionBindingCounts(fd: FunDef): Map String Int = {
     let counts = mapNew();
@@ -503,13 +401,8 @@ pub def functionBindingCounts(fd: FunDef): Map String Int = {
     counts
 }
 
-def onlyOnce(counts: Map String Int, names: List String): Bool = match names {
-    Nil -> true,
-    Cons(name, rest) -> match mapGet(counts, name) {
-        Some(1) -> onlyOnce(counts, rest),
-        _ -> false,
-    },
-}
+def onlyOnce(counts: Map String Int, names: List String): Bool =
+    all(names, name -> match mapGet(counts, name) { Some(1) -> true, _ -> false })
 
 data BufferFlavor { ArrayBuffer, ByteBuffer }
 
@@ -587,10 +480,8 @@ def bufferBinding(bindings: List BufferBinding, name: String): Option BufferBind
     Cons(binding, rest) -> if (binding.bbName == name) Some(binding) else bufferBinding(rest, name),
 }
 
-def bufferNames(bindings: List BufferBinding): List String = match bindings {
-    Nil -> Nil,
-    Cons(binding, rest) -> Cons(binding.bbName, bufferNames(rest)),
-}
+def bufferNames(bindings: List BufferBinding): List String =
+    listMap(bindings, (b: BufferBinding) -> b.bbName)
 
 def readsOwnedCell(pass: OwnershipPass, env: BufferEnv, tm: TaggedTerm): Bool =
     match tm.tnode {
@@ -623,16 +514,9 @@ def definitelyMoves(pass: OwnershipPass, env: BufferEnv, tm: TaggedTerm, binding
         Some(name) -> name == binding,
         None -> match tm.tnode {
             TmLet(_, _, body) -> definitelyMoves(pass, env, body, binding),
-            TmBlock(items) -> definitelyMovesInList(pass, env, items, binding),
+            TmBlock(items) -> any(items, item -> definitelyMoves(pass, env, item, binding)),
             _ -> false,
         },
-    }
-
-def definitelyMovesInList(pass: OwnershipPass, env: BufferEnv, terms: List TaggedTerm, binding: String): Bool =
-    match terms {
-        Nil -> false,
-        Cons(term, rest) -> definitelyMoves(pass, env, term, binding)
-            || definitelyMovesInList(pass, env, rest, binding),
     }
 
 def borrowedBuffer(ctx: BufferContext, env: BufferEnv, tm: TaggedTerm): Bool =
@@ -655,19 +539,12 @@ def withBufferBinding(env: BufferEnv, name: String, epoch: Int, fresh: Bool): Bu
         bbName: name, bbEpoch: epoch, bbFresh: fresh,
     }, env.beBindings) }
 
-def isOwnerArg(owner: String, args: List TaggedTerm): Bool = match args {
-    Nil -> false,
-    Cons(arg, rest) -> match arg.tnode {
-        TmVar(name) if (name == owner) -> true,
-        _ -> isOwnerArg(owner, rest),
-    },
-}
+def isOwnerArg(owner: String, args: List TaggedTerm): Bool =
+    any(args, (arg: TaggedTerm) -> match arg.tnode { TmVar(name) -> name == owner, _ -> false })
 
-def projectedBuffer(pats: List Pattern, index: Int): Option String = match pats {
-    Nil -> None,
-    Cons(pat, rest) ->
-        if (index == 0) match pat { PatVar(name, _) -> Some(name), _ -> None }
-        else projectedBuffer(rest, index - 1),
+def projectedBuffer(pats: List Pattern, index: Int): Option String = match lookup(pats, index) {
+    Some(PatVar(name, _)) -> Some(name),
+    _ -> None,
 }
 
 def bufferFlow(ctx: BufferContext, env: BufferEnv, tm: TaggedTerm, epoch: Int): Option Int = {
@@ -787,15 +664,10 @@ def bufferFlowList(ctx: BufferContext, env: BufferEnv, terms: List TaggedTerm, e
 
 def patternBindsBuffer(pat: Pattern, names: List String): Bool = match pat {
     PatVar(name, _) -> listContainsStr(names, name),
-    PatCtor(_, pats) -> patternsBindBuffer(pats, names),
-    PatTuple(pats) -> patternsBindBuffer(pats, names),
+    PatCtor(_, pats) -> any(pats, p -> patternBindsBuffer(p, names)),
+    PatTuple(pats) -> any(pats, p -> patternBindsBuffer(p, names)),
     PatStruct(_, _) -> true,
     _ -> false,
-}
-
-def patternsBindBuffer(pats: List Pattern, names: List String): Bool = match pats {
-    Nil -> false,
-    Cons(pat, rest) -> patternBindsBuffer(pat, names) || patternsBindBuffer(rest, names),
 }
 
 def bufferFlowArms(ctx: BufferContext, env: BufferEnv, arms: List CoreArm, epoch: Int): Option Int =
@@ -814,10 +686,8 @@ def bufferFlowArms(ctx: BufferContext, env: BufferEnv, arms: List CoreArm, epoch
         _ -> None,
     }
 
-def ownedIndex(owned: Option OwnedField): Option Int = match owned {
-    Some(field) -> Some(field.ofIndex),
-    None -> None,
-}
+def ownedIndex(owned: Option OwnedField): Option Int =
+    mapOption(owned, (field: OwnedField) -> field.ofIndex)
 
 def verifyBuffers(check: BorrowCheck, body: TaggedTerm, cell: Option String,
     counts: Map String Int, fields: Vec String, moves: Vec String): Bool =
@@ -833,17 +703,12 @@ def verifyBuffers(check: BorrowCheck, body: TaggedTerm, cell: Option String,
         },
     }
 
-def ownedCellAt(cells: List ContainerCell, index: Int): Option String = match cells {
-    Nil -> None,
-    Cons(cell, rest) -> if (index == 0) Some(cell.ccName) else ownedCellAt(rest, index - 1),
-}
-
-def markOwnedField(cells: List ContainerCell, owner: Option String): List ContainerCell = match cells {
-    Nil -> Nil,
-    Cons(cell, rest) -> Cons(ContainerCell { ccName: cell.ccName, ccPayloadTy: cell.ccPayloadTy,
-        ccOwnedBuffer: match owner { Some(name) -> name == cell.ccName, None -> false },
-    }, markOwnedField(rest, owner)),
-}
+def markOwnedField(cells: List ContainerCell, owner: Option String): List ContainerCell =
+    listMap(cells, (c: ContainerCell) -> ContainerCell {
+        ccName: c.ccName,
+        ccPayloadTy: c.ccPayloadTy,
+        ccOwnedBuffer: match owner { Some(name) -> name == c.ccName, None -> false },
+    })
 
 def canTailExit(pass: OwnershipPass, tm: TaggedTerm): Bool = match tm.tnode {
     TmApplyDir(vd, _) -> !primitive(pass, vd.vname)
@@ -853,7 +718,7 @@ def canTailExit(pass: OwnershipPass, tm: TaggedTerm): Bool = match tm.tnode {
     TmMakeCls(_, _, body) -> canTailExit(pass, body),
     TmBlock(es) -> canTailExitList(pass, es),
     TmIf(_, t, e) -> canTailExit(pass, t) || canTailExit(pass, e),
-    TmMatch(_, arms) -> canTailExitArms(pass, arms),
+    TmMatch(_, arms) -> any(arms, (arm: CoreArm) -> canTailExit(pass, arm.caBody)),
     _ -> false,
 }
 
@@ -863,26 +728,19 @@ def canTailExitList(pass: OwnershipPass, es: List TaggedTerm): Bool = match es {
     Cons(_, rest) -> canTailExitList(pass, rest),
 }
 
-def canTailExitArms(pass: OwnershipPass, arms: List CoreArm): Bool = match arms {
-    Nil -> false,
-    Cons(arm, rest) -> canTailExit(pass, arm.caBody) || canTailExitArms(pass, rest),
-}
-
 def markVectorNames(out: Map String Bool, names: Vec String): Void = {
-    let i = cellNew(0);
-    while (cellGet(i) < vecLen(names)) {
-        let index = cellGet(i);
+    let i = cell 0;
+    while (@i < vecLen(names)) {
+        let index = @i;
         mapInsert(out, vecGetOr(names, index, ""), true);
-        cellSet(i, index + 1)
+        i <- index + 1
     }
 }
 
 def vectorNames(names: Vec String): List String = sortUniqueStrings(vecToList(names))
 
-def addVectorNames(out: Vec String, names: List String): Void = match names {
-    Nil -> (),
-    Cons(name, rest) -> { vecPush(out, name); addVectorNames(out, rest) },
-}
+def addVectorNames(out: Vec String, names: List String): Void =
+    forEach(names, name -> vecPush(out, name))
 
 def namesToMap(names: Vec String): Map String Bool = {
     let map = mapNew();
@@ -907,7 +765,7 @@ def attemptOrigin(
     let names = cellNames(origin.origCells);
     let fields = vecNew();
     let moves = vecNew();
-    let ownedName = match owned { Some(field) -> ownedCellAt(origin.origCells, field.ofIndex), None -> None };
+    let ownedName = match owned { Some(field) -> mapOption(lookup(origin.origCells, field.ofIndex), (c: ContainerCell) -> c.ccName), None -> None };
     match ownedName { Some(name) -> vecPush(fields, name), None -> () };
     markCells(check.bcSlots, names);
     if (onlyOnce(counts, Cons(origin.origName, names))
@@ -964,43 +822,38 @@ def optimizeOrigins(
     },
 }
 
-def optimizeFunctions(pass: OwnershipPass, names: List String): Void = match names {
-    Nil -> (),
-    Cons(name, rest) -> {
-        match mapGet(pass.opProgram.coreFns, name) {
-            Some(fd) if (hasContainerOrigin(pass, fd.fnBody, 0)) -> match findOrigins(pass, fd.fnBody, Nil) {
-                Nil -> (),
-                origins -> {
-                    let output = OriginPlans {
-                        opSlots: mapNew(), opOwnedCells: mapNew(), opOwnedValues: mapNew(), opCounts: functionBindingCounts(fd),
-                        opStackNames: vecNew(), opOwnedNames: vecNew(), opMoveNames: vecNew(),
-                    };
-                    let (groups, body) = optimizeOrigins(pass, origins, fd.fnParams, fd.fnFvs, output, fd.fnBody);
-                    match groups {
-                        Nil -> (),
-                        _ -> {
-                            mapInsert(pass.opOriginals, name, fd);
-                            mapInsert(pass.opProgram.coreFns, name, copyWithBody(fd, name, body));
-                            mapInsert(pass.opProgram.coreEscape.escContainerPlans, name,
-                                ContainerPlan { cpGroups: groups, cpBorrowParam: None, cpStackCells: output.opSlots,
-                                    cpBufferField: None, cpOwnedCells: output.opOwnedCells, cpOwnedValues: output.opOwnedValues,
-                                    cpStackNames: vectorNames(output.opStackNames), cpOwnedNames: vectorNames(output.opOwnedNames),
-                                    cpMoveNames: vectorNames(output.opMoveNames) })
-                        },
-                    }
-                },
+def optimizeFunctions(pass: OwnershipPass, names: List String): Void =
+    forEach(names, name -> match mapGet(pass.opProgram.coreFns, name) {
+        Some(fd) if (hasContainerOrigin(pass, fd.fnBody, 0)) -> match findOrigins(pass, fd.fnBody, Nil) {
+            Nil -> (),
+            origins -> {
+                let output = OriginPlans {
+                    opSlots: mapNew(), opOwnedCells: mapNew(), opOwnedValues: mapNew(), opCounts: functionBindingCounts(fd),
+                    opStackNames: vecNew(), opOwnedNames: vecNew(), opMoveNames: vecNew(),
+                };
+                let (groups, body) = optimizeOrigins(pass, origins, fd.fnParams, fd.fnFvs, output, fd.fnBody);
+                match groups {
+                    Nil -> (),
+                    _ -> {
+                        mapInsert(pass.opOriginals, name, fd);
+                        mapInsert(pass.opProgram.coreFns, name, copyWithBody(fd, name, body));
+                        mapInsert(pass.opProgram.coreEscape.escContainerPlans, name,
+                            ContainerPlan { cpGroups: groups, cpBorrowParam: None, cpStackCells: output.opSlots,
+                                cpBufferField: None, cpOwnedCells: output.opOwnedCells, cpOwnedValues: output.opOwnedValues,
+                                cpStackNames: vectorNames(output.opStackNames), cpOwnedNames: vectorNames(output.opOwnedNames),
+                                cpMoveNames: vectorNames(output.opMoveNames) })
+                    },
+                }
             },
-            _ -> (),
-        };
-        optimizeFunctions(pass, rest)
-    },
-}
+        },
+        _ -> (),
+    })
 
 pub def optimizeUniqueContainers(prog: CoreProgram): CoreProgram = {
-    let pass = OwnershipPass { opProgram: prog, opStatus: mapNew(), opOriginals: mapNew(), opNewFns: cellNew(Nil) };
+    let pass = OwnershipPass { opProgram: prog, opStatus: mapNew(), opOriginals: mapNew(), opNewFns: cell Nil };
     optimizeFunctions(pass, prog.coreFnNames);
     MkCoreProgram {
-        coreFns: prog.coreFns, coreFnNames: listAppend(prog.coreFnNames, listRev(cellGet(pass.opNewFns))),
+        coreFns: prog.coreFns, coreFnNames: listAppend(prog.coreFnNames, listRev(@pass.opNewFns)),
         coreGlobals: prog.coreGlobals, coreExterns: prog.coreExterns, coreExternNames: prog.coreExternNames,
         coreCExports: prog.coreCExports, coreCtors: prog.coreCtors, coreAdtReg: prog.coreAdtReg,
         coreAdtNames: prog.coreAdtNames, coreEscape: prog.coreEscape, coreVerifiedFns: prog.coreVerifiedFns,

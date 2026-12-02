@@ -1,80 +1,94 @@
 // Lazy Internal WasmGC Runtime Helpers (`codegen.wasmgc.runtime`)
 
+use std.control.{Foldable, forEach}
 use std.option.{Option, Some, None}
-use std.result.{Result, Ok, Err}
-use std.list.{listRev, listLen, listAppend}
-use std.vec.{Vec, vecNew, vecPush, vecLen, vecGetOr, vecSet}
-use std.map.{Map, mapNew, mapGet, mapInsert, mapContains}
-use std.buf.{StringBuf, bufNew, bufLen, bufPushStr, bufPushByte, bufPushBuf, bufToString}
-use std.str.{intToStr, strJoin, strStartsWith}
-use ast.{
-    Type, TyVoid, TyVar, TyCon, TyArr, TyTuple, TyComp,
-    Scheme, ScmMono, schemeBody,
-    Lit, LitInt, LitFloat, LitChar, LitStr, LitBool, LitUnit,
-    BinOp, OpAdd, OpSub, OpMul, OpDiv, OpRem, OpAnd, OpOr,
-    OpBitAnd, OpBitOr, OpBitXor, OpShl, OpShr, OpUshr,
-    OpEq, OpNe, OpLt, OpLe, OpGt, OpGe,
-    UnOp, UnNot, UnNeg, UnBitNot,
-    VarDecl,
-    Pattern, PatVar, PatWild, PatLit, PatTuple, PatCtor, PatStruct,
-    Span, emptySpan
-}
-use diag.{formatSpanDiag, hexDigitUpperByte}
-use infer.{
-    VariantInfo, AdtInfo, findVariantByName, applyExplicitSubst, buildPairMap
-}
-use core.{
-    ClosureSpec, TaggedTerm, MkTerm, CoreArm, Term,
-    TmLit, TmVar, TmGlobalVar, TmTuple, TmBlock, TmMakeCls, TmApplyCls, TmApplyDir,
-    TmBin, TmUn, TmLet, TmIf, TmWhile, TmMatch, TmMakeData, TmGetTag,
-    FunDef, GlobalValDef, ExternDef, CoreProgram,
-    extractTypeArgs
-}
+use std.list.{listLen}
+use std.map.{mapGet, mapInsert}
+use std.buf.{StringBuf, bufNew, bufPushByte, bufPushBuf}
+use ast.{TyArr, schemeBody}
+use core.{FunDef}
 use codegen.wasmgc.types.{
-    uleb32Next, uleb32Byte, uleb32Len,
-    sleb32Done, sleb32Next, sleb32Byte, sleb32Len,
-    sleb64Done, sleb64Next, sleb64Byte, sleb64Len,
-    emitUleb, emitSleb, emitSleb64, emitF32Le, emitF64Le, emitWasmName, emitSection,
-    WgcValType, WTI32, WTI64, WTF32, WTF64, WTV128, WTI31, WTAny, WTRefNull, WTRef,
-    WgcStorageType, WSVal, WSI8,
-    WgcFieldType, MkWgcField,
-    WgcTypeDef, WTDPlaceholder, WTDArray, WTDStruct, WTDSubStruct, WTDFunc,
-    valTypeKey, valTypeListKey, emitValType, emitFieldType, emitFieldList, emitValTypeVec, emitTypeDef, emitDefaultVal,
-    WgcAdtLayout, WALEnumI31, WALSingleStruct, WALMultiAdt,
-    WgcImport, MkWgcImport,
-    WgcDefinedFn, MkWgcDefinedFn,
-    WgcGlobal, MkWgcGlobal,
-    WgcExport, MkWgcExport,
-    WgcModule, MkWgcModule,
-    newWgcModule, setWgcErr, addRawType, internFuncType, internCellType, internArrayType,
-    mapMutFields, internTupleType, internClsTypes, internClsEnvType,
-    isVoidTy, tyConName, substTypeList, adtMangleKey, joinTypeKeys, allVariantsUnit,
-    resolveAdtLayout, mapGeishaTypesToWgc,
-    WgcSimdInfo, MkWgcSimdInfo,
-    stripWgcModPrefix, parseWgcSimdType, internSimd256Type, geishaTypeToWgc, geishaRetToWgc, emitBlockType,
-    registerRefFunc, allocDefinedFn, setDefinedFnBody, internStringLit, addHostImport,
-    WgcFnCtx, MkWgcFnCtx, fcAllocLocal, lookupLocalWgc, nthArgTerm, emitHostImportCall,
-    WgcEmitHooks, emitHookVal, emitHookDiscard, emitHookArgs
+    emitUleb, emitSleb, emitSleb64, emitF64Le,
+    WgcValType, WTI32, WTI64, WTF32, WTF64, WTV128, WTRefNull, emitValType, emitDefaultVal,
+    WgcModule, internFuncType, internClsTypes, mapGeishaTypesToWgc, geishaRetToWgc,
+    registerRefFunc, allocDefinedFn, setDefinedFnBody,
+    emitGet, emitSet, emitTee, emitCall, emitI32Const
 }
 
 // ============================================================================
 // Lazy Internal WasmGC Runtime Helpers (Zero Linear Memory!)
 // ============================================================================
 
+def emitI64Const(c: StringBuf, n: Int64): Void = { bufPushByte(c, 0x42); emitSleb64(c, n) }
+def emitF64Const(c: StringBuf, x: Float): Void = { bufPushByte(c, 0x44); emitF64Le(c, x) }
+def emitIfTrap(c: StringBuf): Void = {
+    bufPushByte(c, 0x04); bufPushByte(c, 0x40); bufPushByte(c, 0x00); bufPushByte(c, 0x0B)
+}
+def emitIfRetI32(c: StringBuf, v: Int): Void = {
+    bufPushByte(c, 0x04); bufPushByte(c, 0x40); emitI32Const(c, v); bufPushByte(c, 0x0F); bufPushByte(c, 0x0B)
+}
+def emitArrayNew0(c: StringBuf): Void = { bufPushByte(c, 0xFB); bufPushByte(c, 0x07); emitUleb(c, 0) }
+def emitArrayGetU0(c: StringBuf): Void = { bufPushByte(c, 0xFB); bufPushByte(c, 0x0D); emitUleb(c, 0) }
+def emitArraySet0(c: StringBuf): Void = { bufPushByte(c, 0xFB); bufPushByte(c, 0x0E); emitUleb(c, 0) }
+def emitArrayLen(c: StringBuf): Void = { bufPushByte(c, 0xFB); bufPushByte(c, 0x0F) }
+def emitArrayCopy0(c: StringBuf): Void = {
+    bufPushByte(c, 0xFB); bufPushByte(c, 0x11); emitUleb(c, 0); emitUleb(c, 0)
+}
+def emitPtrField(c: StringBuf, pLoc: Int, fIdx: Int): Void = {
+    emitGet(c, pLoc); bufPushByte(c, 0xFB); bufPushByte(c, 0x02); emitUleb(c, 1); emitUleb(c, fIdx)
+}
+def emitPtrUnpack(c: StringBuf, pLoc: Int, offLoc: Int, bufDst: Int, baseDst: Int): Void = {
+    emitPtrField(c, pLoc, 0); emitSet(c, bufDst);
+    emitPtrField(c, pLoc, 1); emitGet(c, offLoc); bufPushByte(c, 0x6A); emitSet(c, baseDst)
+}
+def emitReadLeBytes(c: StringBuf, bufLoc: Int, baseLoc: Int, nBytes: Int): Void = {
+    let i = cell 0;
+    while (@i < nBytes) {
+        let k = @i;
+        emitGet(c, bufLoc);
+        emitGet(c, baseLoc);
+        if (k > 0) { emitI32Const(c, k); bufPushByte(c, 0x6A) };
+        emitArrayGetU0(c);
+        if (k > 0) { emitI32Const(c, k * 8); bufPushByte(c, 0x74); bufPushByte(c, 0x72) };
+        i <- k + 1
+    }
+}
+def emitWriteLeBytes(c: StringBuf, bufLoc: Int, baseLoc: Int, valLoc: Int, nBytes: Int): Void = {
+    let i = cell 0;
+    while (@i < nBytes) {
+        let k = @i;
+        emitGet(c, bufLoc);
+        emitGet(c, baseLoc);
+        if (k > 0) { emitI32Const(c, k); bufPushByte(c, 0x6A) };
+        emitGet(c, valLoc);
+        if (k > 0) { emitI32Const(c, k * 8); bufPushByte(c, 0x76) };
+        emitArraySet0(c);
+        i <- k + 1
+    }
+}
+
+def defineHelperFn(
+    wm: WgcModule,
+    params: List WgcValType,
+    rets: List WgcValType,
+    extraLocals: List (Int, WgcValType),
+    emitBody: StringBuf -> Void
+): Int = {
+    let fty = internFuncType(wm, params, rets);
+    let id = allocDefinedFn(wm, fty);
+    let c = bufNew();
+    emitBody(c);
+    setDefinedFnBody(wm, id, wrapSimpleBody(extraLocals, c));
+    id
+}
+
 pub def wrapSimpleBody(extraLocals: List (Int, WgcValType), instrs: StringBuf): StringBuf = {
     let out = bufNew();
     emitUleb(out, listLen(extraLocals));
-    let cur = cellNew(extraLocals);
-    while (match cellGet(cur) { Nil -> false, _ -> true }) {
-        match cellGet(cur) {
-            Cons((cnt, wt), r) -> {
-                emitUleb(out, cnt);
-                emitValType(out, wt);
-                cellSet(cur, r)
-            },
-            Nil -> (),
-        }
-    };
+    forEach(extraLocals, ((cnt, wt)) -> {
+        emitUleb(out, cnt);
+        emitValType(out, wt)
+    });
     bufPushBuf(out, instrs);
     bufPushByte(out, 0x0B);
     out
@@ -90,1008 +104,581 @@ pub def emitF64Pow2(c: StringBuf, exp: Int): Void = {
 }
 
 pub def emitWgcTwoSum(c: StringBuf, aIdx: Int, bIdx: Int, sIdx: Int, bbIdx: Int, eIdx: Int): Void = {
-    bufPushByte(c, 0x20); emitUleb(c, aIdx); bufPushByte(c, 0x20); emitUleb(c, bIdx); bufPushByte(c, 0xA0);
-    bufPushByte(c, 0x22); emitUleb(c, sIdx);
-    bufPushByte(c, 0x20); emitUleb(c, aIdx); bufPushByte(c, 0xA1); bufPushByte(c, 0x21); emitUleb(c, bbIdx);
-    bufPushByte(c, 0x20); emitUleb(c, aIdx);
-    bufPushByte(c, 0x20); emitUleb(c, sIdx); bufPushByte(c, 0x20); emitUleb(c, bbIdx); bufPushByte(c, 0xA1);
+    emitGet(c, aIdx); emitGet(c, bIdx); bufPushByte(c, 0xA0);
+    emitTee(c, sIdx);
+    emitGet(c, aIdx); bufPushByte(c, 0xA1); emitSet(c, bbIdx);
+    emitGet(c, aIdx);
+    emitGet(c, sIdx); emitGet(c, bbIdx); bufPushByte(c, 0xA1);
     bufPushByte(c, 0xA1);
-    bufPushByte(c, 0x20); emitUleb(c, bIdx); bufPushByte(c, 0x20); emitUleb(c, bbIdx); bufPushByte(c, 0xA1);
-    bufPushByte(c, 0xA0); bufPushByte(c, 0x21); emitUleb(c, eIdx)
+    emitGet(c, bIdx); emitGet(c, bbIdx); bufPushByte(c, 0xA1);
+    bufPushByte(c, 0xA0); emitSet(c, eIdx)
 }
 
 pub def getOrCreateHelper(wm: WgcModule, name: String): Int = match mapGet(wm.wmHelperMap, name) {
     Some(idx) -> idx,
     None -> {
         let fidx =
-            if (name == "idiv32") {
-                let fty = internFuncType(wm, [WTI32, WTI32], [WTI32]);
-                let id = allocDefinedFn(wm, fty);
-                let c = bufNew();
-                // if (b == 0) unreachable
-                bufPushByte(c, 0x20); emitUleb(c, 1); bufPushByte(c, 0x45);
-                bufPushByte(c, 0x04); bufPushByte(c, 0x40); bufPushByte(c, 0x00); bufPushByte(c, 0x0B);
-                // if (a == INT32_MIN && b == -1) return INT32_MIN
-                bufPushByte(c, 0x20); emitUleb(c, 0); bufPushByte(c, 0x41); emitSleb(c, -2147483647 - 1); bufPushByte(c, 0x46);
-                bufPushByte(c, 0x20); emitUleb(c, 1); bufPushByte(c, 0x41); emitSleb(c, -1); bufPushByte(c, 0x46);
-                bufPushByte(c, 0x71);
-                bufPushByte(c, 0x04); bufPushByte(c, 0x40);
-                bufPushByte(c, 0x41); emitSleb(c, -2147483647 - 1); bufPushByte(c, 0x0F);
-                bufPushByte(c, 0x0B);
-                bufPushByte(c, 0x20); emitUleb(c, 0);
-                bufPushByte(c, 0x20); emitUleb(c, 1);
-                bufPushByte(c, 0x6D); // i32.div_s
-                setDefinedFnBody(wm, id, wrapSimpleBody(Nil, c));
-                id
-            } else if (name == "irem32") {
-                let fty = internFuncType(wm, [WTI32, WTI32], [WTI32]);
-                let id = allocDefinedFn(wm, fty);
-                let c = bufNew();
-                bufPushByte(c, 0x20); emitUleb(c, 1); bufPushByte(c, 0x45);
-                bufPushByte(c, 0x04); bufPushByte(c, 0x40); bufPushByte(c, 0x00); bufPushByte(c, 0x0B);
-                bufPushByte(c, 0x20); emitUleb(c, 0); bufPushByte(c, 0x41); emitSleb(c, -2147483647 - 1); bufPushByte(c, 0x46);
-                bufPushByte(c, 0x20); emitUleb(c, 1); bufPushByte(c, 0x41); emitSleb(c, -1); bufPushByte(c, 0x46);
-                bufPushByte(c, 0x71);
-                bufPushByte(c, 0x04); bufPushByte(c, 0x40);
-                bufPushByte(c, 0x41); bufPushByte(c, 0x00); bufPushByte(c, 0x0F);
-                bufPushByte(c, 0x0B);
-                bufPushByte(c, 0x20); emitUleb(c, 0);
-                bufPushByte(c, 0x20); emitUleb(c, 1);
-                bufPushByte(c, 0x6F); // i32.rem_s
-                setDefinedFnBody(wm, id, wrapSimpleBody(Nil, c));
-                id
-            } else if (name == "idiv64") {
-                let fty = internFuncType(wm, [WTI64, WTI64], [WTI64]);
-                let id = allocDefinedFn(wm, fty);
-                let c = bufNew();
-                let min64 = bitShl64(intToI64(1), 63);
-                bufPushByte(c, 0x20); emitUleb(c, 1); bufPushByte(c, 0x50); // i64.eqz
-                bufPushByte(c, 0x04); bufPushByte(c, 0x40); bufPushByte(c, 0x00); bufPushByte(c, 0x0B);
-                bufPushByte(c, 0x20); emitUleb(c, 0); bufPushByte(c, 0x42); emitSleb64(c, min64); bufPushByte(c, 0x51);
-                bufPushByte(c, 0x20); emitUleb(c, 1); bufPushByte(c, 0x42); emitSleb64(c, intToI64(-1)); bufPushByte(c, 0x51);
-                bufPushByte(c, 0x71);
-                bufPushByte(c, 0x04); bufPushByte(c, 0x40);
-                bufPushByte(c, 0x42); emitSleb64(c, min64); bufPushByte(c, 0x0F);
-                bufPushByte(c, 0x0B);
-                bufPushByte(c, 0x20); emitUleb(c, 0);
-                bufPushByte(c, 0x20); emitUleb(c, 1);
-                bufPushByte(c, 0x7F); // i64.div_s
-                setDefinedFnBody(wm, id, wrapSimpleBody(Nil, c));
-                id
-            } else if (name == "irem64") {
-                let fty = internFuncType(wm, [WTI64, WTI64], [WTI64]);
-                let id = allocDefinedFn(wm, fty);
-                let c = bufNew();
-                let min64 = bitShl64(intToI64(1), 63);
-                bufPushByte(c, 0x20); emitUleb(c, 1); bufPushByte(c, 0x50);
-                bufPushByte(c, 0x04); bufPushByte(c, 0x40); bufPushByte(c, 0x00); bufPushByte(c, 0x0B);
-                bufPushByte(c, 0x20); emitUleb(c, 0); bufPushByte(c, 0x42); emitSleb64(c, min64); bufPushByte(c, 0x51);
-                bufPushByte(c, 0x20); emitUleb(c, 1); bufPushByte(c, 0x42); emitSleb64(c, intToI64(-1)); bufPushByte(c, 0x51);
-                bufPushByte(c, 0x71);
-                bufPushByte(c, 0x04); bufPushByte(c, 0x40);
-                bufPushByte(c, 0x42); bufPushByte(c, 0x00); bufPushByte(c, 0x0F);
-                bufPushByte(c, 0x0B);
-                bufPushByte(c, 0x20); emitUleb(c, 0);
-                bufPushByte(c, 0x20); emitUleb(c, 1);
-                bufPushByte(c, 0x81); // i64.rem_s
-                setDefinedFnBody(wm, id, wrapSimpleBody(Nil, c));
-                id
+            if (name == "idiv32" || name == "irem32") {
+                let isDiv = name == "idiv32";
+                defineHelperFn(wm, [WTI32, WTI32], [WTI32], Nil, (c: StringBuf) -> {
+                    // if (b == 0) unreachable
+                    emitGet(c, 1); bufPushByte(c, 0x45); emitIfTrap(c);
+                    // if (a == INT32_MIN && b == -1) return (isDiv ? INT32_MIN : 0)
+                    emitGet(c, 0); emitI32Const(c, -2147483647 - 1); bufPushByte(c, 0x46);
+                    emitGet(c, 1); emitI32Const(c, -1); bufPushByte(c, 0x46);
+                    bufPushByte(c, 0x71);
+                    emitIfRetI32(c, if (isDiv) (-2147483647 - 1) else 0);
+                    emitGet(c, 0); emitGet(c, 1);
+                    bufPushByte(c, if (isDiv) 0x6D else 0x6F) // i32.div_s / i32.rem_s
+                })
+            } else if (name == "idiv64" || name == "irem64") {
+                let isDiv = name == "idiv64";
+                defineHelperFn(wm, [WTI64, WTI64], [WTI64], Nil, (c: StringBuf) -> {
+                    let min64 = bitShl64(intToI64(1), 63);
+                    emitGet(c, 1); bufPushByte(c, 0x50); emitIfTrap(c); // i64.eqz
+                    emitGet(c, 0); emitI64Const(c, min64); bufPushByte(c, 0x51);
+                    emitGet(c, 1); emitI64Const(c, intToI64(-1)); bufPushByte(c, 0x51);
+                    bufPushByte(c, 0x71);
+                    bufPushByte(c, 0x04); bufPushByte(c, 0x40);
+                    emitI64Const(c, if (isDiv) min64 else intToI64(0)); bufPushByte(c, 0x0F);
+                    bufPushByte(c, 0x0B);
+                    emitGet(c, 0); emitGet(c, 1);
+                    bufPushByte(c, if (isDiv) 0x7F else 0x81) // i64.div_s / i64.rem_s
+                })
             } else if (name == "uadd_sat_i32") {
-                let fty = internFuncType(wm, [WTI32, WTI32], [WTI32]);
-                let id = allocDefinedFn(wm, fty);
-                let c = bufNew();
-                bufPushByte(c, 0x20); emitUleb(c, 0); bufPushByte(c, 0xAD);
-                bufPushByte(c, 0x20); emitUleb(c, 1); bufPushByte(c, 0xAD);
-                bufPushByte(c, 0x7C);
-                bufPushByte(c, 0x22); emitUleb(c, 2);
-                bufPushByte(c, 0x42); emitSleb64(c, bitShl64(intToI64(1), 32) - intToI64(1));
-                bufPushByte(c, 0x56);
-                bufPushByte(c, 0x04); bufPushByte(c, 0x7F);
-                bufPushByte(c, 0x41); bufPushByte(c, 0x7F);
-                bufPushByte(c, 0x05);
-                bufPushByte(c, 0x20); emitUleb(c, 2); bufPushByte(c, 0xA7);
-                bufPushByte(c, 0x0B);
-                setDefinedFnBody(wm, id, wrapSimpleBody([(1, WTI64)], c));
-                id
+                defineHelperFn(wm, [WTI32, WTI32], [WTI32], [(1, WTI64)], (c: StringBuf) -> {
+                    emitGet(c, 0); bufPushByte(c, 0xAD);
+                    emitGet(c, 1); bufPushByte(c, 0xAD);
+                    bufPushByte(c, 0x7C); emitTee(c, 2);
+                    emitI64Const(c, bitShl64(intToI64(1), 32) - intToI64(1));
+                    bufPushByte(c, 0x56);
+                    bufPushByte(c, 0x04); bufPushByte(c, 0x7F);
+                    bufPushByte(c, 0x41); bufPushByte(c, 0x7F);
+                    bufPushByte(c, 0x05);
+                    emitGet(c, 2); bufPushByte(c, 0xA7);
+                    bufPushByte(c, 0x0B)
+                })
             } else if (name == "usub_sat_i32") {
-                let fty = internFuncType(wm, [WTI32, WTI32], [WTI32]);
-                let id = allocDefinedFn(wm, fty);
-                let c = bufNew();
-                bufPushByte(c, 0x20); emitUleb(c, 0);
-                bufPushByte(c, 0x20); emitUleb(c, 1);
-                bufPushByte(c, 0x49);
-                bufPushByte(c, 0x04); bufPushByte(c, 0x7F);
-                bufPushByte(c, 0x41); bufPushByte(c, 0x00);
-                bufPushByte(c, 0x05);
-                bufPushByte(c, 0x20); emitUleb(c, 0);
-                bufPushByte(c, 0x20); emitUleb(c, 1);
-                bufPushByte(c, 0x6B);
-                bufPushByte(c, 0x0B);
-                setDefinedFnBody(wm, id, wrapSimpleBody(Nil, c));
-                id
+                defineHelperFn(wm, [WTI32, WTI32], [WTI32], Nil, (c: StringBuf) -> {
+                    emitGet(c, 0); emitGet(c, 1); bufPushByte(c, 0x49);
+                    bufPushByte(c, 0x04); bufPushByte(c, 0x7F);
+                    emitI32Const(c, 0);
+                    bufPushByte(c, 0x05);
+                    emitGet(c, 0); emitGet(c, 1); bufPushByte(c, 0x6B);
+                    bufPushByte(c, 0x0B)
+                })
             } else if (name == "sadd_sat_i32" || name == "ssub_sat_i32") {
-                let fty = internFuncType(wm, [WTI32, WTI32], [WTI32]);
-                let id = allocDefinedFn(wm, fty);
-                let c = bufNew();
-                bufPushByte(c, 0x20); emitUleb(c, 0); bufPushByte(c, 0xAC);
-                bufPushByte(c, 0x20); emitUleb(c, 1); bufPushByte(c, 0xAC);
-                bufPushByte(c, if (name == "sadd_sat_i32") 0x7C else 0x7D);
-                bufPushByte(c, 0x22); emitUleb(c, 2);
-                bufPushByte(c, 0x42); emitSleb64(c, intToI64(2147483647));
-                bufPushByte(c, 0x55);
-                bufPushByte(c, 0x04); bufPushByte(c, 0x7F);
-                bufPushByte(c, 0x41); emitSleb(c, 2147483647);
-                bufPushByte(c, 0x05);
-                bufPushByte(c, 0x20); emitUleb(c, 2);
-                bufPushByte(c, 0x42); emitSleb64(c, intToI64(-2147483647 - 1));
-                bufPushByte(c, 0x53);
-                bufPushByte(c, 0x04); bufPushByte(c, 0x7F);
-                bufPushByte(c, 0x41); emitSleb(c, -2147483647 - 1);
-                bufPushByte(c, 0x05);
-                bufPushByte(c, 0x20); emitUleb(c, 2); bufPushByte(c, 0xA7);
-                bufPushByte(c, 0x0B);
-                bufPushByte(c, 0x0B);
-                setDefinedFnBody(wm, id, wrapSimpleBody([(1, WTI64)], c));
-                id
+                defineHelperFn(wm, [WTI32, WTI32], [WTI32], [(1, WTI64)], (c: StringBuf) -> {
+                    emitGet(c, 0); bufPushByte(c, 0xAC);
+                    emitGet(c, 1); bufPushByte(c, 0xAC);
+                    bufPushByte(c, if (name == "sadd_sat_i32") 0x7C else 0x7D);
+                    emitTee(c, 2);
+                    emitI64Const(c, intToI64(2147483647)); bufPushByte(c, 0x55);
+                    bufPushByte(c, 0x04); bufPushByte(c, 0x7F);
+                    emitI32Const(c, 2147483647);
+                    bufPushByte(c, 0x05);
+                    emitGet(c, 2); emitI64Const(c, intToI64(-2147483647 - 1)); bufPushByte(c, 0x53);
+                    bufPushByte(c, 0x04); bufPushByte(c, 0x7F);
+                    emitI32Const(c, -2147483647 - 1);
+                    bufPushByte(c, 0x05);
+                    emitGet(c, 2); bufPushByte(c, 0xA7);
+                    bufPushByte(c, 0x0B); bufPushByte(c, 0x0B)
+                })
             } else if (name == "uadd_sat_i64") {
-                let fty = internFuncType(wm, [WTI64, WTI64], [WTI64]);
-                let id = allocDefinedFn(wm, fty);
-                let c = bufNew();
-                bufPushByte(c, 0x20); emitUleb(c, 0);
-                bufPushByte(c, 0x20); emitUleb(c, 1);
-                bufPushByte(c, 0x7C);
-                bufPushByte(c, 0x22); emitUleb(c, 2);
-                bufPushByte(c, 0x20); emitUleb(c, 0);
-                bufPushByte(c, 0x54);
-                bufPushByte(c, 0x04); bufPushByte(c, 0x7E);
-                bufPushByte(c, 0x42); bufPushByte(c, 0x7F);
-                bufPushByte(c, 0x05);
-                bufPushByte(c, 0x20); emitUleb(c, 2);
-                bufPushByte(c, 0x0B);
-                setDefinedFnBody(wm, id, wrapSimpleBody([(1, WTI64)], c));
-                id
+                defineHelperFn(wm, [WTI64, WTI64], [WTI64], [(1, WTI64)], (c: StringBuf) -> {
+                    emitGet(c, 0); emitGet(c, 1); bufPushByte(c, 0x7C);
+                    emitTee(c, 2);
+                    emitGet(c, 0); bufPushByte(c, 0x54);
+                    bufPushByte(c, 0x04); bufPushByte(c, 0x7E);
+                    bufPushByte(c, 0x42); bufPushByte(c, 0x7F);
+                    bufPushByte(c, 0x05);
+                    emitGet(c, 2);
+                    bufPushByte(c, 0x0B)
+                })
             } else if (name == "usub_sat_i64") {
-                let fty = internFuncType(wm, [WTI64, WTI64], [WTI64]);
-                let id = allocDefinedFn(wm, fty);
-                let c = bufNew();
-                bufPushByte(c, 0x20); emitUleb(c, 0);
-                bufPushByte(c, 0x20); emitUleb(c, 1);
-                bufPushByte(c, 0x54);
-                bufPushByte(c, 0x04); bufPushByte(c, 0x7E);
-                bufPushByte(c, 0x42); bufPushByte(c, 0x00);
-                bufPushByte(c, 0x05);
-                bufPushByte(c, 0x20); emitUleb(c, 0);
-                bufPushByte(c, 0x20); emitUleb(c, 1);
-                bufPushByte(c, 0x7D);
-                bufPushByte(c, 0x0B);
-                setDefinedFnBody(wm, id, wrapSimpleBody(Nil, c));
-                id
+                defineHelperFn(wm, [WTI64, WTI64], [WTI64], Nil, (c: StringBuf) -> {
+                    emitGet(c, 0); emitGet(c, 1); bufPushByte(c, 0x54);
+                    bufPushByte(c, 0x04); bufPushByte(c, 0x7E);
+                    bufPushByte(c, 0x42); bufPushByte(c, 0x00);
+                    bufPushByte(c, 0x05);
+                    emitGet(c, 0); emitGet(c, 1); bufPushByte(c, 0x7D);
+                    bufPushByte(c, 0x0B)
+                })
             } else if (name == "sadd_sat_i64" || name == "ssub_sat_i64") {
-                let fty = internFuncType(wm, [WTI64, WTI64], [WTI64]);
-                let id = allocDefinedFn(wm, fty);
-                let c = bufNew();
                 let isAdd = name == "sadd_sat_i64";
-                let max64 = bitXor64(bitShl64(intToI64(1), 63), intToI64(-1));
-                bufPushByte(c, 0x20); emitUleb(c, 0);
-                bufPushByte(c, 0x20); emitUleb(c, 1);
-                bufPushByte(c, if (isAdd) 0x7C else 0x7D);
-                bufPushByte(c, 0x21); emitUleb(c, 2);
-                if (isAdd) {
-                    bufPushByte(c, 0x20); emitUleb(c, 0); bufPushByte(c, 0x20); emitUleb(c, 2); bufPushByte(c, 0x85);
-                    bufPushByte(c, 0x20); emitUleb(c, 1); bufPushByte(c, 0x20); emitUleb(c, 2); bufPushByte(c, 0x85)
-                } else {
-                    bufPushByte(c, 0x20); emitUleb(c, 0); bufPushByte(c, 0x20); emitUleb(c, 1); bufPushByte(c, 0x85);
-                    bufPushByte(c, 0x20); emitUleb(c, 0); bufPushByte(c, 0x20); emitUleb(c, 2); bufPushByte(c, 0x85)
-                };
-                bufPushByte(c, 0x83);
-                bufPushByte(c, 0x42); bufPushByte(c, 0x00);
-                bufPushByte(c, 0x53);
-                bufPushByte(c, 0x04); bufPushByte(c, 0x7E);
-                bufPushByte(c, 0x42); emitSleb64(c, max64);
-                bufPushByte(c, 0x20); emitUleb(c, 0);
-                bufPushByte(c, 0x42); bufPushByte(c, 0x3F);
-                bufPushByte(c, 0x87);
-                bufPushByte(c, 0x85);
-                bufPushByte(c, 0x05);
-                bufPushByte(c, 0x20); emitUleb(c, 2);
-                bufPushByte(c, 0x0B);
-                setDefinedFnBody(wm, id, wrapSimpleBody([(1, WTI64)], c));
-                id
+                defineHelperFn(wm, [WTI64, WTI64], [WTI64], [(1, WTI64)], (c: StringBuf) -> {
+                    let max64 = bitXor64(bitShl64(intToI64(1), 63), intToI64(-1));
+                    emitGet(c, 0); emitGet(c, 1);
+                    bufPushByte(c, if (isAdd) 0x7C else 0x7D);
+                    emitSet(c, 2);
+                    if (isAdd) {
+                        emitGet(c, 0); emitGet(c, 2); bufPushByte(c, 0x85);
+                        emitGet(c, 1); emitGet(c, 2); bufPushByte(c, 0x85)
+                    } else {
+                        emitGet(c, 0); emitGet(c, 1); bufPushByte(c, 0x85);
+                        emitGet(c, 0); emitGet(c, 2); bufPushByte(c, 0x85)
+                    };
+                    bufPushByte(c, 0x83);
+                    bufPushByte(c, 0x42); bufPushByte(c, 0x00); bufPushByte(c, 0x53);
+                    bufPushByte(c, 0x04); bufPushByte(c, 0x7E);
+                    emitI64Const(c, max64);
+                    emitGet(c, 0); bufPushByte(c, 0x42); bufPushByte(c, 0x3F);
+                    bufPushByte(c, 0x87); bufPushByte(c, 0x85);
+                    bufPushByte(c, 0x05);
+                    emitGet(c, 2);
+                    bufPushByte(c, 0x0B)
+                })
             } else if (name == "strConcat") {
-                // (a: (ref null 0), b: (ref null 0)) -> (ref null 0)
-                // locals: 2 = lenA: i32, 3 = lenB: i32, 4 = out: (ref null 0)
-                let fty = internFuncType(wm, [WTRefNull(0), WTRefNull(0)], [WTRefNull(0)]);
-                let id = allocDefinedFn(wm, fty);
-                let c = bufNew();
-                bufPushByte(c, 0x20); emitUleb(c, 0); bufPushByte(c, 0xFB); bufPushByte(c, 0x0F); bufPushByte(c, 0x21); emitUleb(c, 2);
-                bufPushByte(c, 0x20); emitUleb(c, 1); bufPushByte(c, 0xFB); bufPushByte(c, 0x0F); bufPushByte(c, 0x21); emitUleb(c, 3);
-                bufPushByte(c, 0x20); emitUleb(c, 2); bufPushByte(c, 0x20); emitUleb(c, 3); bufPushByte(c, 0x6A);
-                bufPushByte(c, 0xFB); bufPushByte(c, 0x07); emitUleb(c, 0); // array.new_default 0
-                bufPushByte(c, 0x21); emitUleb(c, 4);
-                // array.copy 0 0 (out, 0, a, 0, lenA)
-                bufPushByte(c, 0x20); emitUleb(c, 4);
-                bufPushByte(c, 0x41); bufPushByte(c, 0x00);
-                bufPushByte(c, 0x20); emitUleb(c, 0);
-                bufPushByte(c, 0x41); bufPushByte(c, 0x00);
-                bufPushByte(c, 0x20); emitUleb(c, 2);
-                bufPushByte(c, 0xFB); bufPushByte(c, 0x11); emitUleb(c, 0); emitUleb(c, 0);
-                // array.copy 0 0 (out, lenA, b, 0, lenB)
-                bufPushByte(c, 0x20); emitUleb(c, 4);
-                bufPushByte(c, 0x20); emitUleb(c, 2);
-                bufPushByte(c, 0x20); emitUleb(c, 1);
-                bufPushByte(c, 0x41); bufPushByte(c, 0x00);
-                bufPushByte(c, 0x20); emitUleb(c, 3);
-                bufPushByte(c, 0xFB); bufPushByte(c, 0x11); emitUleb(c, 0); emitUleb(c, 0);
-                bufPushByte(c, 0x20); emitUleb(c, 4);
-                setDefinedFnBody(wm, id, wrapSimpleBody([(2, WTI32), (1, WTRefNull(0))], c));
-                id
+                // (a: (ref null 0), b: (ref null 0)) -> (ref null 0); locals: 2=lenA, 3=lenB, 4=out
+                defineHelperFn(wm, [WTRefNull(0), WTRefNull(0)], [WTRefNull(0)], [(2, WTI32), (1, WTRefNull(0))], (c: StringBuf) -> {
+                    emitGet(c, 0); emitArrayLen(c); emitSet(c, 2);
+                    emitGet(c, 1); emitArrayLen(c); emitSet(c, 3);
+                    emitGet(c, 2); emitGet(c, 3); bufPushByte(c, 0x6A);
+                    emitArrayNew0(c); emitSet(c, 4);
+                    // array.copy 0 0 (out, 0, a, 0, lenA)
+                    emitGet(c, 4); emitI32Const(c, 0); emitGet(c, 0); emitI32Const(c, 0); emitGet(c, 2); emitArrayCopy0(c);
+                    // array.copy 0 0 (out, lenA, b, 0, lenB)
+                    emitGet(c, 4); emitGet(c, 2); emitGet(c, 1); emitI32Const(c, 0); emitGet(c, 3); emitArrayCopy0(c);
+                    emitGet(c, 4)
+                })
             } else if (name == "strSlice") {
-                // (s: (ref null 0), start: i32, end: i32) -> (ref null 0)
-                // locals: 3 = len: i32, 4 = out: (ref null 0)
-                let fty = internFuncType(wm, [WTRefNull(0), WTI32, WTI32], [WTRefNull(0)]);
-                let id = allocDefinedFn(wm, fty);
-                let c = bufNew();
-                bufPushByte(c, 0x20); emitUleb(c, 2); bufPushByte(c, 0x20); emitUleb(c, 1); bufPushByte(c, 0x6B); // end - start
-                bufPushByte(c, 0x22); emitUleb(c, 3); // local.tee 3
-                bufPushByte(c, 0xFB); bufPushByte(c, 0x07); emitUleb(c, 0); // array.new_default 0
-                bufPushByte(c, 0x22); emitUleb(c, 4); // local.tee 4
-                bufPushByte(c, 0x41); bufPushByte(c, 0x00);
-                bufPushByte(c, 0x20); emitUleb(c, 0);
-                bufPushByte(c, 0x20); emitUleb(c, 1);
-                bufPushByte(c, 0x20); emitUleb(c, 3);
-                bufPushByte(c, 0xFB); bufPushByte(c, 0x11); emitUleb(c, 0); emitUleb(c, 0);
-                bufPushByte(c, 0x20); emitUleb(c, 4);
-                setDefinedFnBody(wm, id, wrapSimpleBody([(1, WTI32), (1, WTRefNull(0))], c));
-                id
+                // (s, start, end) -> (ref null 0); locals: 3=len, 4=out
+                defineHelperFn(wm, [WTRefNull(0), WTI32, WTI32], [WTRefNull(0)], [(1, WTI32), (1, WTRefNull(0))], (c: StringBuf) -> {
+                    emitGet(c, 2); emitGet(c, 1); bufPushByte(c, 0x6B);
+                    emitTee(c, 3); emitArrayNew0(c); emitTee(c, 4);
+                    emitI32Const(c, 0); emitGet(c, 0); emitGet(c, 1); emitGet(c, 3); emitArrayCopy0(c);
+                    emitGet(c, 4)
+                })
             } else if (name == "strEq") {
-                // (a: (ref null 0), b: (ref null 0)) -> i32
-                // locals: 2 = len: i32, 3 = i: i32
-                let fty = internFuncType(wm, [WTRefNull(0), WTRefNull(0)], [WTI32]);
-                let id = allocDefinedFn(wm, fty);
-                let c = bufNew();
-                // if (ref.eq a b) return 1
-                bufPushByte(c, 0x20); emitUleb(c, 0); bufPushByte(c, 0x20); emitUleb(c, 1); bufPushByte(c, 0xD3);
-                bufPushByte(c, 0x04); bufPushByte(c, 0x40); bufPushByte(c, 0x41); bufPushByte(c, 0x01); bufPushByte(c, 0x0F); bufPushByte(c, 0x0B);
-                // len = array.len a; if (len != array.len b) return 0
-                bufPushByte(c, 0x20); emitUleb(c, 0); bufPushByte(c, 0xFB); bufPushByte(c, 0x0F); bufPushByte(c, 0x22); emitUleb(c, 2);
-                bufPushByte(c, 0x20); emitUleb(c, 1); bufPushByte(c, 0xFB); bufPushByte(c, 0x0F); bufPushByte(c, 0x47);
-                bufPushByte(c, 0x04); bufPushByte(c, 0x40); bufPushByte(c, 0x41); bufPushByte(c, 0x00); bufPushByte(c, 0x0F); bufPushByte(c, 0x0B);
-                // loop i < len
-                bufPushByte(c, 0x02); bufPushByte(c, 0x40); // block
-                bufPushByte(c, 0x03); bufPushByte(c, 0x40); // loop
-                bufPushByte(c, 0x20); emitUleb(c, 3); bufPushByte(c, 0x20); emitUleb(c, 2); bufPushByte(c, 0x4E); // i >= len
-                bufPushByte(c, 0x0D); emitUleb(c, 1); // br_if block
-                bufPushByte(c, 0x20); emitUleb(c, 0); bufPushByte(c, 0x20); emitUleb(c, 3); bufPushByte(c, 0xFB); bufPushByte(c, 0x0D); emitUleb(c, 0);
-                bufPushByte(c, 0x20); emitUleb(c, 1); bufPushByte(c, 0x20); emitUleb(c, 3); bufPushByte(c, 0xFB); bufPushByte(c, 0x0D); emitUleb(c, 0);
-                bufPushByte(c, 0x47); // ne
-                bufPushByte(c, 0x04); bufPushByte(c, 0x40); bufPushByte(c, 0x41); bufPushByte(c, 0x00); bufPushByte(c, 0x0F); bufPushByte(c, 0x0B);
-                bufPushByte(c, 0x20); emitUleb(c, 3); bufPushByte(c, 0x41); bufPushByte(c, 0x01); bufPushByte(c, 0x6A); bufPushByte(c, 0x21); emitUleb(c, 3);
-                bufPushByte(c, 0x0C); emitUleb(c, 0); // br loop
-                bufPushByte(c, 0x0B); bufPushByte(c, 0x0B);
-                bufPushByte(c, 0x41); bufPushByte(c, 0x01);
-                setDefinedFnBody(wm, id, wrapSimpleBody([(2, WTI32)], c));
-                id
+                // (a, b) -> i32; locals: 2=len, 3=i
+                defineHelperFn(wm, [WTRefNull(0), WTRefNull(0)], [WTI32], [(2, WTI32)], (c: StringBuf) -> {
+                    emitGet(c, 0); emitGet(c, 1); bufPushByte(c, 0xD3); emitIfRetI32(c, 1);
+                    emitGet(c, 0); emitArrayLen(c); emitTee(c, 2);
+                    emitGet(c, 1); emitArrayLen(c); bufPushByte(c, 0x47); emitIfRetI32(c, 0);
+                    bufPushByte(c, 0x02); bufPushByte(c, 0x40);
+                    bufPushByte(c, 0x03); bufPushByte(c, 0x40);
+                    emitGet(c, 3); emitGet(c, 2); bufPushByte(c, 0x4E); bufPushByte(c, 0x0D); emitUleb(c, 1);
+                    emitGet(c, 0); emitGet(c, 3); emitArrayGetU0(c);
+                    emitGet(c, 1); emitGet(c, 3); emitArrayGetU0(c);
+                    bufPushByte(c, 0x47); emitIfRetI32(c, 0);
+                    emitGet(c, 3); emitI32Const(c, 1); bufPushByte(c, 0x6A); emitSet(c, 3);
+                    bufPushByte(c, 0x0C); emitUleb(c, 0);
+                    bufPushByte(c, 0x0B); bufPushByte(c, 0x0B);
+                    emitI32Const(c, 1)
+                })
             } else if (name == "strCmp") {
-                // (a: (ref null 0), b: (ref null 0)) -> i32 (-1, 0, 1)
-                // locals: 2 = lenA, 3 = lenB, 4 = minLen, 5 = i, 6 = ca, 7 = cb
-                let fty = internFuncType(wm, [WTRefNull(0), WTRefNull(0)], [WTI32]);
-                let id = allocDefinedFn(wm, fty);
-                let c = bufNew();
-                bufPushByte(c, 0x20); emitUleb(c, 0); bufPushByte(c, 0x20); emitUleb(c, 1); bufPushByte(c, 0xD3);
-                bufPushByte(c, 0x04); bufPushByte(c, 0x40); bufPushByte(c, 0x41); bufPushByte(c, 0x00); bufPushByte(c, 0x0F); bufPushByte(c, 0x0B);
-                bufPushByte(c, 0x20); emitUleb(c, 0); bufPushByte(c, 0xFB); bufPushByte(c, 0x0F); bufPushByte(c, 0x21); emitUleb(c, 2);
-                bufPushByte(c, 0x20); emitUleb(c, 1); bufPushByte(c, 0xFB); bufPushByte(c, 0x0F); bufPushByte(c, 0x21); emitUleb(c, 3);
-                // minLen = lenA < lenB ? lenA : lenB
-                bufPushByte(c, 0x20); emitUleb(c, 2); bufPushByte(c, 0x20); emitUleb(c, 3);
-                bufPushByte(c, 0x20); emitUleb(c, 2); bufPushByte(c, 0x20); emitUleb(c, 3); bufPushByte(c, 0x48); // lt_s
-                bufPushByte(c, 0x1B); // select
-                bufPushByte(c, 0x21); emitUleb(c, 4);
-                bufPushByte(c, 0x02); bufPushByte(c, 0x40);
-                bufPushByte(c, 0x03); bufPushByte(c, 0x40);
-                bufPushByte(c, 0x20); emitUleb(c, 5); bufPushByte(c, 0x20); emitUleb(c, 4); bufPushByte(c, 0x4E);
-                bufPushByte(c, 0x0D); emitUleb(c, 1);
-                bufPushByte(c, 0x20); emitUleb(c, 0); bufPushByte(c, 0x20); emitUleb(c, 5); bufPushByte(c, 0xFB); bufPushByte(c, 0x0D); emitUleb(c, 0); bufPushByte(c, 0x21); emitUleb(c, 6);
-                bufPushByte(c, 0x20); emitUleb(c, 1); bufPushByte(c, 0x20); emitUleb(c, 5); bufPushByte(c, 0xFB); bufPushByte(c, 0x0D); emitUleb(c, 0); bufPushByte(c, 0x21); emitUleb(c, 7);
-                bufPushByte(c, 0x20); emitUleb(c, 6); bufPushByte(c, 0x20); emitUleb(c, 7); bufPushByte(c, 0x48);
-                bufPushByte(c, 0x04); bufPushByte(c, 0x40); bufPushByte(c, 0x41); emitSleb(c, -1); bufPushByte(c, 0x0F); bufPushByte(c, 0x0B);
-                bufPushByte(c, 0x20); emitUleb(c, 6); bufPushByte(c, 0x20); emitUleb(c, 7); bufPushByte(c, 0x4A);
-                bufPushByte(c, 0x04); bufPushByte(c, 0x40); bufPushByte(c, 0x41); bufPushByte(c, 0x01); bufPushByte(c, 0x0F); bufPushByte(c, 0x0B);
-                bufPushByte(c, 0x20); emitUleb(c, 5); bufPushByte(c, 0x41); bufPushByte(c, 0x01); bufPushByte(c, 0x6A); bufPushByte(c, 0x21); emitUleb(c, 5);
-                bufPushByte(c, 0x0C); emitUleb(c, 0);
-                bufPushByte(c, 0x0B); bufPushByte(c, 0x0B);
-                bufPushByte(c, 0x20); emitUleb(c, 2); bufPushByte(c, 0x20); emitUleb(c, 3); bufPushByte(c, 0x48);
-                bufPushByte(c, 0x04); bufPushByte(c, 0x40); bufPushByte(c, 0x41); emitSleb(c, -1); bufPushByte(c, 0x0F); bufPushByte(c, 0x0B);
-                bufPushByte(c, 0x20); emitUleb(c, 2); bufPushByte(c, 0x20); emitUleb(c, 3); bufPushByte(c, 0x4A);
-                bufPushByte(c, 0x04); bufPushByte(c, 0x40); bufPushByte(c, 0x41); bufPushByte(c, 0x01); bufPushByte(c, 0x0F); bufPushByte(c, 0x0B);
-                bufPushByte(c, 0x41); bufPushByte(c, 0x00);
-                setDefinedFnBody(wm, id, wrapSimpleBody([(6, WTI32)], c));
-                id
+                // (a, b) -> i32 (-1, 0, 1); locals: 2=lenA, 3=lenB, 4=minLen, 5=i, 6=ca, 7=cb
+                defineHelperFn(wm, [WTRefNull(0), WTRefNull(0)], [WTI32], [(6, WTI32)], (c: StringBuf) -> {
+                    emitGet(c, 0); emitGet(c, 1); bufPushByte(c, 0xD3); emitIfRetI32(c, 0);
+                    emitGet(c, 0); emitArrayLen(c); emitSet(c, 2);
+                    emitGet(c, 1); emitArrayLen(c); emitSet(c, 3);
+                    emitGet(c, 2); emitGet(c, 3);
+                    emitGet(c, 2); emitGet(c, 3); bufPushByte(c, 0x48); bufPushByte(c, 0x1B); emitSet(c, 4);
+                    bufPushByte(c, 0x02); bufPushByte(c, 0x40);
+                    bufPushByte(c, 0x03); bufPushByte(c, 0x40);
+                    emitGet(c, 5); emitGet(c, 4); bufPushByte(c, 0x4E); bufPushByte(c, 0x0D); emitUleb(c, 1);
+                    emitGet(c, 0); emitGet(c, 5); emitArrayGetU0(c); emitSet(c, 6);
+                    emitGet(c, 1); emitGet(c, 5); emitArrayGetU0(c); emitSet(c, 7);
+                    emitGet(c, 6); emitGet(c, 7); bufPushByte(c, 0x48); emitIfRetI32(c, -1);
+                    emitGet(c, 6); emitGet(c, 7); bufPushByte(c, 0x4A); emitIfRetI32(c, 1);
+                    emitGet(c, 5); emitI32Const(c, 1); bufPushByte(c, 0x6A); emitSet(c, 5);
+                    bufPushByte(c, 0x0C); emitUleb(c, 0);
+                    bufPushByte(c, 0x0B); bufPushByte(c, 0x0B);
+                    emitGet(c, 2); emitGet(c, 3); bufPushByte(c, 0x48); emitIfRetI32(c, -1);
+                    emitGet(c, 2); emitGet(c, 3); bufPushByte(c, 0x4A); emitIfRetI32(c, 1);
+                    emitI32Const(c, 0)
+                })
             } else if (name == "strFromBytes") {
-                // (arr: (ref null 3), n: i32) -> (ref null 0)
-                // locals: 2 = out: (ref null 0), 3 = i: i32
-                let fty = internFuncType(wm, [WTRefNull(3), WTI32], [WTRefNull(0)]);
-                let id = allocDefinedFn(wm, fty);
-                let c = bufNew();
-                bufPushByte(c, 0x20); emitUleb(c, 1); bufPushByte(c, 0xFB); bufPushByte(c, 0x07); emitUleb(c, 0); bufPushByte(c, 0x21); emitUleb(c, 2);
-                bufPushByte(c, 0x02); bufPushByte(c, 0x40);
-                bufPushByte(c, 0x03); bufPushByte(c, 0x40);
-                bufPushByte(c, 0x20); emitUleb(c, 3); bufPushByte(c, 0x20); emitUleb(c, 1); bufPushByte(c, 0x4E);
-                bufPushByte(c, 0x0D); emitUleb(c, 1);
-                bufPushByte(c, 0x20); emitUleb(c, 2);
-                bufPushByte(c, 0x20); emitUleb(c, 3);
-                bufPushByte(c, 0x20); emitUleb(c, 0); bufPushByte(c, 0x20); emitUleb(c, 3); bufPushByte(c, 0xFB); bufPushByte(c, 0x0B); emitUleb(c, 3);
-                bufPushByte(c, 0xA7); // i32.wrap_i64
-                bufPushByte(c, 0xFB); bufPushByte(c, 0x0E); emitUleb(c, 0);
-                bufPushByte(c, 0x20); emitUleb(c, 3); bufPushByte(c, 0x41); bufPushByte(c, 0x01); bufPushByte(c, 0x6A); bufPushByte(c, 0x21); emitUleb(c, 3);
-                bufPushByte(c, 0x0C); emitUleb(c, 0);
-                bufPushByte(c, 0x0B); bufPushByte(c, 0x0B);
-                bufPushByte(c, 0x20); emitUleb(c, 2);
-                setDefinedFnBody(wm, id, wrapSimpleBody([(1, WTRefNull(0)), (1, WTI32)], c));
-                id
+                // (arr: (ref null 3), n: i32) -> (ref null 0); locals: 2=out, 3=i
+                defineHelperFn(wm, [WTRefNull(3), WTI32], [WTRefNull(0)], [(1, WTRefNull(0)), (1, WTI32)], (c: StringBuf) -> {
+                    emitGet(c, 1); emitArrayNew0(c); emitSet(c, 2);
+                    bufPushByte(c, 0x02); bufPushByte(c, 0x40);
+                    bufPushByte(c, 0x03); bufPushByte(c, 0x40);
+                    emitGet(c, 3); emitGet(c, 1); bufPushByte(c, 0x4E); bufPushByte(c, 0x0D); emitUleb(c, 1);
+                    emitGet(c, 2); emitGet(c, 3);
+                    emitGet(c, 0); emitGet(c, 3); bufPushByte(c, 0xFB); bufPushByte(c, 0x0B); emitUleb(c, 3);
+                    bufPushByte(c, 0xA7); emitArraySet0(c);
+                    emitGet(c, 3); emitI32Const(c, 1); bufPushByte(c, 0x6A); emitSet(c, 3);
+                    bufPushByte(c, 0x0C); emitUleb(c, 0);
+                    bufPushByte(c, 0x0B); bufPushByte(c, 0x0B);
+                    emitGet(c, 2)
+                })
             } else if (name == "ptrAlloc") {
-                let fty = internFuncType(wm, [WTI32], [WTRefNull(1)]);
-                let id = allocDefinedFn(wm, fty);
-                let c = bufNew();
-                // if (n < 0) unreachable
-                bufPushByte(c, 0x20); emitUleb(c, 0);
-                bufPushByte(c, 0x41); bufPushByte(c, 0x00);
-                bufPushByte(c, 0x48); // i32.lt_s
-                bufPushByte(c, 0x04); bufPushByte(c, 0x40); bufPushByte(c, 0x00); bufPushByte(c, 0x0B);
-                bufPushByte(c, 0x20); emitUleb(c, 0);
-                bufPushByte(c, 0xFB); bufPushByte(c, 0x07); emitUleb(c, 0);
-                bufPushByte(c, 0x41); bufPushByte(c, 0x00);
-                bufPushByte(c, 0xFB); bufPushByte(c, 0x00); emitUleb(c, 1);
-                setDefinedFnBody(wm, id, wrapSimpleBody(Nil, c));
-                id
+                defineHelperFn(wm, [WTI32], [WTRefNull(1)], Nil, (c: StringBuf) -> {
+                    emitGet(c, 0); emitI32Const(c, 0); bufPushByte(c, 0x48); emitIfTrap(c);
+                    emitGet(c, 0); emitArrayNew0(c); emitI32Const(c, 0);
+                    bufPushByte(c, 0xFB); bufPushByte(c, 0x00); emitUleb(c, 1)
+                })
             } else if (name == "ptrAlloc64") {
-                // Checked i64 -> i32 length conversion: trap if n < 0 or n > 2147483647
                 let conv = getOrCreateHelper(wm, "i64ToI32Checked");
                 let p32 = getOrCreateHelper(wm, "ptrAlloc");
-                let fty = internFuncType(wm, [WTI64], [WTRefNull(1)]);
-                let id = allocDefinedFn(wm, fty);
-                let c = bufNew();
-                bufPushByte(c, 0x20); emitUleb(c, 0);
-                bufPushByte(c, 0x10); emitUleb(c, conv);
-                bufPushByte(c, 0x10); emitUleb(c, p32);
-                setDefinedFnBody(wm, id, wrapSimpleBody(Nil, c));
-                id
+                defineHelperFn(wm, [WTI64], [WTRefNull(1)], Nil, (c: StringBuf) -> {
+                    emitGet(c, 0); emitCall(c, conv); emitCall(c, p32)
+                })
             } else if (name == "i64ToI32Checked") {
-                let fty = internFuncType(wm, [WTI64], [WTI32]);
-                let id = allocDefinedFn(wm, fty);
-                let c = bufNew();
-                bufPushByte(c, 0x20); emitUleb(c, 0);
-                bufPushByte(c, 0x42); emitSleb64(c, intToI64(0));
-                bufPushByte(c, 0x53); // i64.lt_s
-                bufPushByte(c, 0x20); emitUleb(c, 0);
-                bufPushByte(c, 0x42); emitSleb64(c, intToI64(2147483647));
-                bufPushByte(c, 0x55); // i64.gt_s
-                bufPushByte(c, 0x72); // i32.or
-                bufPushByte(c, 0x04); bufPushByte(c, 0x40); bufPushByte(c, 0x00); bufPushByte(c, 0x0B);
-                bufPushByte(c, 0x20); emitUleb(c, 0);
-                bufPushByte(c, 0xA7); // i32.wrap_i64
-                setDefinedFnBody(wm, id, wrapSimpleBody(Nil, c));
-                id
-            } else if (name == "ptrReadU16Le") {
-                let fty = internFuncType(wm, [WTRefNull(1), WTI32], [WTI32]);
-                let id = allocDefinedFn(wm, fty);
-                let c = bufNew();
-                bufPushByte(c, 0x20); emitUleb(c, 0); bufPushByte(c, 0xFB); bufPushByte(c, 0x02); emitUleb(c, 1); emitUleb(c, 0); bufPushByte(c, 0x21); emitUleb(c, 2);
-                bufPushByte(c, 0x20); emitUleb(c, 0); bufPushByte(c, 0xFB); bufPushByte(c, 0x02); emitUleb(c, 1); emitUleb(c, 1); bufPushByte(c, 0x20); emitUleb(c, 1); bufPushByte(c, 0x6A); bufPushByte(c, 0x21); emitUleb(c, 3);
-                bufPushByte(c, 0x20); emitUleb(c, 2); bufPushByte(c, 0x20); emitUleb(c, 3); bufPushByte(c, 0xFB); bufPushByte(c, 0x0D); emitUleb(c, 0);
-                bufPushByte(c, 0x20); emitUleb(c, 2); bufPushByte(c, 0x20); emitUleb(c, 3); bufPushByte(c, 0x41); bufPushByte(c, 0x01); bufPushByte(c, 0x6A); bufPushByte(c, 0xFB); bufPushByte(c, 0x0D); emitUleb(c, 0); bufPushByte(c, 0x41); bufPushByte(c, 0x08); bufPushByte(c, 0x74); bufPushByte(c, 0x72);
-                setDefinedFnBody(wm, id, wrapSimpleBody([(1, WTRefNull(0)), (1, WTI32)], c));
-                id
-            } else if (name == "ptrWriteU16Le") {
-                let fty = internFuncType(wm, [WTRefNull(1), WTI32, WTI32], Nil);
-                let id = allocDefinedFn(wm, fty);
-                let c = bufNew();
-                bufPushByte(c, 0x20); emitUleb(c, 0); bufPushByte(c, 0xFB); bufPushByte(c, 0x02); emitUleb(c, 1); emitUleb(c, 0); bufPushByte(c, 0x21); emitUleb(c, 3);
-                bufPushByte(c, 0x20); emitUleb(c, 0); bufPushByte(c, 0xFB); bufPushByte(c, 0x02); emitUleb(c, 1); emitUleb(c, 1); bufPushByte(c, 0x20); emitUleb(c, 1); bufPushByte(c, 0x6A); bufPushByte(c, 0x21); emitUleb(c, 4);
-                bufPushByte(c, 0x20); emitUleb(c, 3); bufPushByte(c, 0x20); emitUleb(c, 4); bufPushByte(c, 0x20); emitUleb(c, 2); bufPushByte(c, 0xFB); bufPushByte(c, 0x0E); emitUleb(c, 0);
-                bufPushByte(c, 0x20); emitUleb(c, 3); bufPushByte(c, 0x20); emitUleb(c, 4); bufPushByte(c, 0x41); bufPushByte(c, 0x01); bufPushByte(c, 0x6A); bufPushByte(c, 0x20); emitUleb(c, 2); bufPushByte(c, 0x41); bufPushByte(c, 0x08); bufPushByte(c, 0x76); bufPushByte(c, 0xFB); bufPushByte(c, 0x0E); emitUleb(c, 0);
-                setDefinedFnBody(wm, id, wrapSimpleBody([(1, WTRefNull(0)), (1, WTI32)], c));
-                id
+                defineHelperFn(wm, [WTI64], [WTI32], Nil, (c: StringBuf) -> {
+                    emitGet(c, 0); emitI64Const(c, intToI64(0)); bufPushByte(c, 0x53);
+                    emitGet(c, 0); emitI64Const(c, intToI64(2147483647)); bufPushByte(c, 0x55);
+                    bufPushByte(c, 0x72); emitIfTrap(c);
+                    emitGet(c, 0); bufPushByte(c, 0xA7)
+                })
+            } else if (name == "ptrReadU16Le" || name == "ptrReadI32Le") {
+                let nBytes = if (name == "ptrReadU16Le") 2 else 4;
+                defineHelperFn(wm, [WTRefNull(1), WTI32], [WTI32], [(1, WTRefNull(0)), (1, WTI32)], (c: StringBuf) -> {
+                    emitPtrUnpack(c, 0, 1, 2, 3);
+                    emitReadLeBytes(c, 2, 3, nBytes)
+                })
+            } else if (name == "ptrWriteU16Le" || name == "ptrWriteI32Le") {
+                let nBytes = if (name == "ptrWriteU16Le") 2 else 4;
+                defineHelperFn(wm, [WTRefNull(1), WTI32, WTI32], Nil, [(1, WTRefNull(0)), (1, WTI32)], (c: StringBuf) -> {
+                    emitPtrUnpack(c, 0, 1, 3, 4);
+                    emitWriteLeBytes(c, 3, 4, 2, nBytes)
+                })
             } else if (name == "ptrOffset") {
-                let fty = internFuncType(wm, [WTRefNull(1), WTI32], [WTRefNull(1)]);
-                let id = allocDefinedFn(wm, fty);
-                let c = bufNew();
-                bufPushByte(c, 0x20); emitUleb(c, 0); bufPushByte(c, 0xD1); // ref.is_null
-                bufPushByte(c, 0x04); bufPushByte(c, 0x40);
-                bufPushByte(c, 0xD0); emitSleb(c, 1); bufPushByte(c, 0x0F);
-                bufPushByte(c, 0x0B);
-                bufPushByte(c, 0x20); emitUleb(c, 0); bufPushByte(c, 0xFB); bufPushByte(c, 0x02); emitUleb(c, 1); emitUleb(c, 0);
-                bufPushByte(c, 0x20); emitUleb(c, 0); bufPushByte(c, 0xFB); bufPushByte(c, 0x02); emitUleb(c, 1); emitUleb(c, 1);
-                bufPushByte(c, 0x20); emitUleb(c, 1); bufPushByte(c, 0x6A);
-                bufPushByte(c, 0xFB); bufPushByte(c, 0x00); emitUleb(c, 1);
-                setDefinedFnBody(wm, id, wrapSimpleBody(Nil, c));
-                id
+                defineHelperFn(wm, [WTRefNull(1), WTI32], [WTRefNull(1)], Nil, (c: StringBuf) -> {
+                    emitGet(c, 0); bufPushByte(c, 0xD1);
+                    bufPushByte(c, 0x04); bufPushByte(c, 0x40);
+                    bufPushByte(c, 0xD0); emitSleb(c, 1); bufPushByte(c, 0x0F);
+                    bufPushByte(c, 0x0B);
+                    emitPtrField(c, 0, 0);
+                    emitPtrField(c, 0, 1); emitGet(c, 1); bufPushByte(c, 0x6A);
+                    bufPushByte(c, 0xFB); bufPushByte(c, 0x00); emitUleb(c, 1)
+                })
             } else if (name == "ptrOffset64") {
-                // (p: (ref null 1), d: i64) -> (ref null 1)
                 // Checks signed i32 range for d AND final offset in [0, array.len(p.buf)]
-                let fty = internFuncType(wm, [WTRefNull(1), WTI64], [WTRefNull(1)]);
-                let id = allocDefinedFn(wm, fty);
-                let c = bufNew();
-                let minI32_64 = intToI64(-2147483647 - 1);
-                let maxI32_64 = intToI64(2147483647);
-                // if (ref.is_null p) return null
-                bufPushByte(c, 0x20); emitUleb(c, 0); bufPushByte(c, 0xD1);
-                bufPushByte(c, 0x04); bufPushByte(c, 0x40);
-                bufPushByte(c, 0xD0); emitSleb(c, 1); bufPushByte(c, 0x0F);
-                bufPushByte(c, 0x0B);
-                // if (d < INT32_MIN || d > INT32_MAX) unreachable
-                bufPushByte(c, 0x20); emitUleb(c, 1); bufPushByte(c, 0x42); emitSleb64(c, minI32_64); bufPushByte(c, 0x53);
-                bufPushByte(c, 0x20); emitUleb(c, 1); bufPushByte(c, 0x42); emitSleb64(c, maxI32_64); bufPushByte(c, 0x55);
-                bufPushByte(c, 0x72);
-                bufPushByte(c, 0x04); bufPushByte(c, 0x40); bufPushByte(c, 0x00); bufPushByte(c, 0x0B);
-                // buf = p.buf (local 2)
-                bufPushByte(c, 0x20); emitUleb(c, 0); bufPushByte(c, 0xFB); bufPushByte(c, 0x02); emitUleb(c, 1); emitUleb(c, 0);
-                bufPushByte(c, 0x21); emitUleb(c, 2);
-                // next64 = i64.extend_i32_s(p.off) + d (local 3)
-                bufPushByte(c, 0x20); emitUleb(c, 0); bufPushByte(c, 0xFB); bufPushByte(c, 0x02); emitUleb(c, 1); emitUleb(c, 1);
-                bufPushByte(c, 0xAC); // i64.extend_i32_s
-                bufPushByte(c, 0x20); emitUleb(c, 1);
-                bufPushByte(c, 0x7C); // i64.add
-                bufPushByte(c, 0x22); emitUleb(c, 3);
-                // if (next64 < 0 || next64 > i64.extend_i32_s(array.len(buf))) unreachable
-                bufPushByte(c, 0x42); emitSleb64(c, intToI64(0)); bufPushByte(c, 0x53);
-                bufPushByte(c, 0x20); emitUleb(c, 3);
-                bufPushByte(c, 0x20); emitUleb(c, 2); bufPushByte(c, 0xFB); bufPushByte(c, 0x0F); bufPushByte(c, 0xAC);
-                bufPushByte(c, 0x55);
-                bufPushByte(c, 0x72);
-                bufPushByte(c, 0x04); bufPushByte(c, 0x40); bufPushByte(c, 0x00); bufPushByte(c, 0x0B);
-                // return struct.new 1 (buf, i32.wrap_i64(next64))
-                bufPushByte(c, 0x20); emitUleb(c, 2);
-                bufPushByte(c, 0x20); emitUleb(c, 3); bufPushByte(c, 0xA7);
-                bufPushByte(c, 0xFB); bufPushByte(c, 0x00); emitUleb(c, 1);
-                setDefinedFnBody(wm, id, wrapSimpleBody([(1, WTRefNull(0)), (1, WTI64)], c));
-                id
+                defineHelperFn(wm, [WTRefNull(1), WTI64], [WTRefNull(1)], [(1, WTRefNull(0)), (1, WTI64)], (c: StringBuf) -> {
+                    emitGet(c, 0); bufPushByte(c, 0xD1);
+                    bufPushByte(c, 0x04); bufPushByte(c, 0x40);
+                    bufPushByte(c, 0xD0); emitSleb(c, 1); bufPushByte(c, 0x0F);
+                    bufPushByte(c, 0x0B);
+                    emitGet(c, 1); emitI64Const(c, intToI64(-2147483647 - 1)); bufPushByte(c, 0x53);
+                    emitGet(c, 1); emitI64Const(c, intToI64(2147483647)); bufPushByte(c, 0x55);
+                    bufPushByte(c, 0x72); emitIfTrap(c);
+                    emitPtrField(c, 0, 0); emitSet(c, 2);
+                    emitPtrField(c, 0, 1); bufPushByte(c, 0xAC); emitGet(c, 1); bufPushByte(c, 0x7C); emitTee(c, 3);
+                    emitI64Const(c, intToI64(0)); bufPushByte(c, 0x53);
+                    emitGet(c, 3); emitGet(c, 2); emitArrayLen(c); bufPushByte(c, 0xAC); bufPushByte(c, 0x55);
+                    bufPushByte(c, 0x72); emitIfTrap(c);
+                    emitGet(c, 2); emitGet(c, 3); bufPushByte(c, 0xA7);
+                    bufPushByte(c, 0xFB); bufPushByte(c, 0x00); emitUleb(c, 1)
+                })
             } else if (name == "ptrByteAt") {
-                let fty = internFuncType(wm, [WTRefNull(1), WTI32], [WTI32]);
-                let id = allocDefinedFn(wm, fty);
-                let c = bufNew();
-                bufPushByte(c, 0x20); emitUleb(c, 0); bufPushByte(c, 0xFB); bufPushByte(c, 0x02); emitUleb(c, 1); emitUleb(c, 0);
-                bufPushByte(c, 0x20); emitUleb(c, 0); bufPushByte(c, 0xFB); bufPushByte(c, 0x02); emitUleb(c, 1); emitUleb(c, 1);
-                bufPushByte(c, 0x20); emitUleb(c, 1); bufPushByte(c, 0x6A);
-                bufPushByte(c, 0xFB); bufPushByte(c, 0x0D); emitUleb(c, 0);
-                setDefinedFnBody(wm, id, wrapSimpleBody(Nil, c));
-                id
+                defineHelperFn(wm, [WTRefNull(1), WTI32], [WTI32], Nil, (c: StringBuf) -> {
+                    emitPtrField(c, 0, 0);
+                    emitPtrField(c, 0, 1); emitGet(c, 1); bufPushByte(c, 0x6A);
+                    emitArrayGetU0(c)
+                })
             } else if (name == "ptrSetByte") {
-                let fty = internFuncType(wm, [WTRefNull(1), WTI32, WTI32], Nil);
-                let id = allocDefinedFn(wm, fty);
-                let c = bufNew();
-                bufPushByte(c, 0x20); emitUleb(c, 0); bufPushByte(c, 0xFB); bufPushByte(c, 0x02); emitUleb(c, 1); emitUleb(c, 0);
-                bufPushByte(c, 0x20); emitUleb(c, 0); bufPushByte(c, 0xFB); bufPushByte(c, 0x02); emitUleb(c, 1); emitUleb(c, 1);
-                bufPushByte(c, 0x20); emitUleb(c, 1); bufPushByte(c, 0x6A);
-                bufPushByte(c, 0x20); emitUleb(c, 2);
-                bufPushByte(c, 0xFB); bufPushByte(c, 0x0E); emitUleb(c, 0);
-                setDefinedFnBody(wm, id, wrapSimpleBody(Nil, c));
-                id
+                defineHelperFn(wm, [WTRefNull(1), WTI32, WTI32], Nil, Nil, (c: StringBuf) -> {
+                    emitPtrField(c, 0, 0);
+                    emitPtrField(c, 0, 1); emitGet(c, 1); bufPushByte(c, 0x6A);
+                    emitGet(c, 2); emitArraySet0(c)
+                })
             } else if (name == "ptrCopyBytes") {
                 // (dst, dOff, src, sOff, len) -> ()
-                let fty = internFuncType(wm, [WTRefNull(1), WTI32, WTRefNull(1), WTI32, WTI32], Nil);
-                let id = allocDefinedFn(wm, fty);
-                let c = bufNew();
-                bufPushByte(c, 0x20); emitUleb(c, 0); bufPushByte(c, 0xFB); bufPushByte(c, 0x02); emitUleb(c, 1); emitUleb(c, 0);
-                bufPushByte(c, 0x20); emitUleb(c, 0); bufPushByte(c, 0xFB); bufPushByte(c, 0x02); emitUleb(c, 1); emitUleb(c, 1);
-                bufPushByte(c, 0x20); emitUleb(c, 1); bufPushByte(c, 0x6A);
-                bufPushByte(c, 0x20); emitUleb(c, 2); bufPushByte(c, 0xFB); bufPushByte(c, 0x02); emitUleb(c, 1); emitUleb(c, 0);
-                bufPushByte(c, 0x20); emitUleb(c, 2); bufPushByte(c, 0xFB); bufPushByte(c, 0x02); emitUleb(c, 1); emitUleb(c, 1);
-                bufPushByte(c, 0x20); emitUleb(c, 3); bufPushByte(c, 0x6A);
-                bufPushByte(c, 0x20); emitUleb(c, 4);
-                bufPushByte(c, 0xFB); bufPushByte(c, 0x11); emitUleb(c, 0); emitUleb(c, 0);
-                setDefinedFnBody(wm, id, wrapSimpleBody(Nil, c));
-                id
+                defineHelperFn(wm, [WTRefNull(1), WTI32, WTRefNull(1), WTI32, WTI32], Nil, Nil, (c: StringBuf) -> {
+                    emitPtrField(c, 0, 0); emitPtrField(c, 0, 1); emitGet(c, 1); bufPushByte(c, 0x6A);
+                    emitPtrField(c, 2, 0); emitPtrField(c, 2, 1); emitGet(c, 3); bufPushByte(c, 0x6A);
+                    emitGet(c, 4); emitArrayCopy0(c)
+                })
             } else if (name == "ptrCopyFromStr") {
                 // (dst, dOff, s, len) -> ()
-                let fty = internFuncType(wm, [WTRefNull(1), WTI32, WTRefNull(0), WTI32], Nil);
-                let id = allocDefinedFn(wm, fty);
-                let c = bufNew();
-                bufPushByte(c, 0x20); emitUleb(c, 0); bufPushByte(c, 0xFB); bufPushByte(c, 0x02); emitUleb(c, 1); emitUleb(c, 0);
-                bufPushByte(c, 0x20); emitUleb(c, 0); bufPushByte(c, 0xFB); bufPushByte(c, 0x02); emitUleb(c, 1); emitUleb(c, 1);
-                bufPushByte(c, 0x20); emitUleb(c, 1); bufPushByte(c, 0x6A);
-                bufPushByte(c, 0x20); emitUleb(c, 2);
-                bufPushByte(c, 0x41); bufPushByte(c, 0x00);
-                bufPushByte(c, 0x20); emitUleb(c, 3);
-                bufPushByte(c, 0xFB); bufPushByte(c, 0x11); emitUleb(c, 0); emitUleb(c, 0);
-                setDefinedFnBody(wm, id, wrapSimpleBody(Nil, c));
-                id
+                defineHelperFn(wm, [WTRefNull(1), WTI32, WTRefNull(0), WTI32], Nil, Nil, (c: StringBuf) -> {
+                    emitPtrField(c, 0, 0); emitPtrField(c, 0, 1); emitGet(c, 1); bufPushByte(c, 0x6A);
+                    emitGet(c, 2); emitI32Const(c, 0); emitGet(c, 3); emitArrayCopy0(c)
+                })
             } else if (name == "ptrSliceFromStr") {
                 // (s, start, len) -> (ref null 0)
-                let fty = internFuncType(wm, [WTRefNull(0), WTI32, WTI32], [WTRefNull(0)]);
-                let id = allocDefinedFn(wm, fty);
-                let c = bufNew();
-                bufPushByte(c, 0x20); emitUleb(c, 2);
-                bufPushByte(c, 0xFB); bufPushByte(c, 0x07); emitUleb(c, 0);
-                bufPushByte(c, 0x22); emitUleb(c, 3);
-                bufPushByte(c, 0x41); bufPushByte(c, 0x00);
-                bufPushByte(c, 0x20); emitUleb(c, 0);
-                bufPushByte(c, 0x20); emitUleb(c, 1);
-                bufPushByte(c, 0x20); emitUleb(c, 2);
-                bufPushByte(c, 0xFB); bufPushByte(c, 0x11); emitUleb(c, 0); emitUleb(c, 0);
-                bufPushByte(c, 0x20); emitUleb(c, 3);
-                setDefinedFnBody(wm, id, wrapSimpleBody([(1, WTRefNull(0))], c));
-                id
+                defineHelperFn(wm, [WTRefNull(0), WTI32, WTI32], [WTRefNull(0)], [(1, WTRefNull(0))], (c: StringBuf) -> {
+                    emitGet(c, 2); emitArrayNew0(c); emitTee(c, 3);
+                    emitI32Const(c, 0); emitGet(c, 0); emitGet(c, 1); emitGet(c, 2); emitArrayCopy0(c);
+                    emitGet(c, 3)
+                })
             } else if (name == "ptrSliceToString") {
                 // (p, len) -> (ref null 0)
-                let fty = internFuncType(wm, [WTRefNull(1), WTI32], [WTRefNull(0)]);
-                let id = allocDefinedFn(wm, fty);
-                let c = bufNew();
-                bufPushByte(c, 0x20); emitUleb(c, 1);
-                bufPushByte(c, 0xFB); bufPushByte(c, 0x07); emitUleb(c, 0);
-                bufPushByte(c, 0x22); emitUleb(c, 2);
-                bufPushByte(c, 0x41); bufPushByte(c, 0x00);
-                bufPushByte(c, 0x20); emitUleb(c, 0); bufPushByte(c, 0xFB); bufPushByte(c, 0x02); emitUleb(c, 1); emitUleb(c, 0);
-                bufPushByte(c, 0x20); emitUleb(c, 0); bufPushByte(c, 0xFB); bufPushByte(c, 0x02); emitUleb(c, 1); emitUleb(c, 1);
-                bufPushByte(c, 0x20); emitUleb(c, 1);
-                bufPushByte(c, 0xFB); bufPushByte(c, 0x11); emitUleb(c, 0); emitUleb(c, 0);
-                bufPushByte(c, 0x20); emitUleb(c, 2);
-                setDefinedFnBody(wm, id, wrapSimpleBody([(1, WTRefNull(0))], c));
-                id
+                defineHelperFn(wm, [WTRefNull(1), WTI32], [WTRefNull(0)], [(1, WTRefNull(0))], (c: StringBuf) -> {
+                    emitGet(c, 1); emitArrayNew0(c); emitTee(c, 2);
+                    emitI32Const(c, 0); emitPtrField(c, 0, 0); emitPtrField(c, 0, 1); emitGet(c, 1); emitArrayCopy0(c);
+                    emitGet(c, 2)
+                })
             } else if (name == "ptrToString") {
-                // (p: (ref null 1)) -> (ref null 0)
-                // locals: 1 = buf, 2 = start, 3 = cap, 4 = end, 5 = out
-                let fty = internFuncType(wm, [WTRefNull(1)], [WTRefNull(0)]);
-                let id = allocDefinedFn(wm, fty);
-                let c = bufNew();
-                bufPushByte(c, 0x20); emitUleb(c, 0); bufPushByte(c, 0xD1);
-                bufPushByte(c, 0x04); bufPushByte(c, 0x40);
-                bufPushByte(c, 0x41); bufPushByte(c, 0x00); bufPushByte(c, 0xFB); bufPushByte(c, 0x07); emitUleb(c, 0); bufPushByte(c, 0x0F);
-                bufPushByte(c, 0x0B);
-                bufPushByte(c, 0x20); emitUleb(c, 0); bufPushByte(c, 0xFB); bufPushByte(c, 0x02); emitUleb(c, 1); emitUleb(c, 0); bufPushByte(c, 0x22); emitUleb(c, 1);
-                bufPushByte(c, 0xFB); bufPushByte(c, 0x0F); bufPushByte(c, 0x21); emitUleb(c, 3);
-                bufPushByte(c, 0x20); emitUleb(c, 0); bufPushByte(c, 0xFB); bufPushByte(c, 0x02); emitUleb(c, 1); emitUleb(c, 1); bufPushByte(c, 0x22); emitUleb(c, 2); bufPushByte(c, 0x21); emitUleb(c, 4);
-                bufPushByte(c, 0x02); bufPushByte(c, 0x40);
-                bufPushByte(c, 0x03); bufPushByte(c, 0x40);
-                bufPushByte(c, 0x20); emitUleb(c, 4); bufPushByte(c, 0x20); emitUleb(c, 3); bufPushByte(c, 0x4E); bufPushByte(c, 0x0D); emitUleb(c, 1);
-                bufPushByte(c, 0x20); emitUleb(c, 1); bufPushByte(c, 0x20); emitUleb(c, 4); bufPushByte(c, 0xFB); bufPushByte(c, 0x0D); emitUleb(c, 0); bufPushByte(c, 0x45); bufPushByte(c, 0x0D); emitUleb(c, 1);
-                bufPushByte(c, 0x20); emitUleb(c, 4); bufPushByte(c, 0x41); bufPushByte(c, 0x01); bufPushByte(c, 0x6A); bufPushByte(c, 0x21); emitUleb(c, 4);
-                bufPushByte(c, 0x0C); emitUleb(c, 0);
-                bufPushByte(c, 0x0B); bufPushByte(c, 0x0B);
-                bufPushByte(c, 0x20); emitUleb(c, 4); bufPushByte(c, 0x20); emitUleb(c, 2); bufPushByte(c, 0x6B);
-                bufPushByte(c, 0xFB); bufPushByte(c, 0x07); emitUleb(c, 0); bufPushByte(c, 0x22); emitUleb(c, 5);
-                bufPushByte(c, 0x41); bufPushByte(c, 0x00);
-                bufPushByte(c, 0x20); emitUleb(c, 1);
-                bufPushByte(c, 0x20); emitUleb(c, 2);
-                bufPushByte(c, 0x20); emitUleb(c, 4); bufPushByte(c, 0x20); emitUleb(c, 2); bufPushByte(c, 0x6B);
-                bufPushByte(c, 0xFB); bufPushByte(c, 0x11); emitUleb(c, 0); emitUleb(c, 0);
-                bufPushByte(c, 0x20); emitUleb(c, 5);
-                setDefinedFnBody(wm, id, wrapSimpleBody([(1, WTRefNull(0)), (3, WTI32), (1, WTRefNull(0))], c));
-                id
-            } else if (name == "ptrReadI32Le") {
-                let fty = internFuncType(wm, [WTRefNull(1), WTI32], [WTI32]);
-                let id = allocDefinedFn(wm, fty);
-                let c = bufNew();
-                // locals: 2 = buf, 3 = base
-                bufPushByte(c, 0x20); emitUleb(c, 0); bufPushByte(c, 0xFB); bufPushByte(c, 0x02); emitUleb(c, 1); emitUleb(c, 0); bufPushByte(c, 0x21); emitUleb(c, 2);
-                bufPushByte(c, 0x20); emitUleb(c, 0); bufPushByte(c, 0xFB); bufPushByte(c, 0x02); emitUleb(c, 1); emitUleb(c, 1); bufPushByte(c, 0x20); emitUleb(c, 1); bufPushByte(c, 0x6A); bufPushByte(c, 0x21); emitUleb(c, 3);
-                // b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
-                bufPushByte(c, 0x20); emitUleb(c, 2); bufPushByte(c, 0x20); emitUleb(c, 3); bufPushByte(c, 0xFB); bufPushByte(c, 0x0D); emitUleb(c, 0);
-                bufPushByte(c, 0x20); emitUleb(c, 2); bufPushByte(c, 0x20); emitUleb(c, 3); bufPushByte(c, 0x41); bufPushByte(c, 0x01); bufPushByte(c, 0x6A); bufPushByte(c, 0xFB); bufPushByte(c, 0x0D); emitUleb(c, 0); bufPushByte(c, 0x41); bufPushByte(c, 0x08); bufPushByte(c, 0x74); bufPushByte(c, 0x72);
-                bufPushByte(c, 0x20); emitUleb(c, 2); bufPushByte(c, 0x20); emitUleb(c, 3); bufPushByte(c, 0x41); bufPushByte(c, 0x02); bufPushByte(c, 0x6A); bufPushByte(c, 0xFB); bufPushByte(c, 0x0D); emitUleb(c, 0); bufPushByte(c, 0x41); bufPushByte(c, 0x10); bufPushByte(c, 0x74); bufPushByte(c, 0x72);
-                bufPushByte(c, 0x20); emitUleb(c, 2); bufPushByte(c, 0x20); emitUleb(c, 3); bufPushByte(c, 0x41); bufPushByte(c, 0x03); bufPushByte(c, 0x6A); bufPushByte(c, 0xFB); bufPushByte(c, 0x0D); emitUleb(c, 0); bufPushByte(c, 0x41); bufPushByte(c, 0x18); bufPushByte(c, 0x74); bufPushByte(c, 0x72);
-                setDefinedFnBody(wm, id, wrapSimpleBody([(1, WTRefNull(0)), (1, WTI32)], c));
-                id
-            } else if (name == "ptrWriteI32Le") {
-                let fty = internFuncType(wm, [WTRefNull(1), WTI32, WTI32], Nil);
-                let id = allocDefinedFn(wm, fty);
-                let c = bufNew();
-                bufPushByte(c, 0x20); emitUleb(c, 0); bufPushByte(c, 0xFB); bufPushByte(c, 0x02); emitUleb(c, 1); emitUleb(c, 0); bufPushByte(c, 0x21); emitUleb(c, 3);
-                bufPushByte(c, 0x20); emitUleb(c, 0); bufPushByte(c, 0xFB); bufPushByte(c, 0x02); emitUleb(c, 1); emitUleb(c, 1); bufPushByte(c, 0x20); emitUleb(c, 1); bufPushByte(c, 0x6A); bufPushByte(c, 0x21); emitUleb(c, 4);
-                bufPushByte(c, 0x20); emitUleb(c, 3); bufPushByte(c, 0x20); emitUleb(c, 4); bufPushByte(c, 0x20); emitUleb(c, 2); bufPushByte(c, 0xFB); bufPushByte(c, 0x0E); emitUleb(c, 0);
-                bufPushByte(c, 0x20); emitUleb(c, 3); bufPushByte(c, 0x20); emitUleb(c, 4); bufPushByte(c, 0x41); bufPushByte(c, 0x01); bufPushByte(c, 0x6A); bufPushByte(c, 0x20); emitUleb(c, 2); bufPushByte(c, 0x41); bufPushByte(c, 0x08); bufPushByte(c, 0x76); bufPushByte(c, 0xFB); bufPushByte(c, 0x0E); emitUleb(c, 0);
-                bufPushByte(c, 0x20); emitUleb(c, 3); bufPushByte(c, 0x20); emitUleb(c, 4); bufPushByte(c, 0x41); bufPushByte(c, 0x02); bufPushByte(c, 0x6A); bufPushByte(c, 0x20); emitUleb(c, 2); bufPushByte(c, 0x41); bufPushByte(c, 0x10); bufPushByte(c, 0x76); bufPushByte(c, 0xFB); bufPushByte(c, 0x0E); emitUleb(c, 0);
-                bufPushByte(c, 0x20); emitUleb(c, 3); bufPushByte(c, 0x20); emitUleb(c, 4); bufPushByte(c, 0x41); bufPushByte(c, 0x03); bufPushByte(c, 0x6A); bufPushByte(c, 0x20); emitUleb(c, 2); bufPushByte(c, 0x41); bufPushByte(c, 0x18); bufPushByte(c, 0x76); bufPushByte(c, 0xFB); bufPushByte(c, 0x0E); emitUleb(c, 0);
-                setDefinedFnBody(wm, id, wrapSimpleBody([(1, WTRefNull(0)), (1, WTI32)], c));
-                id
+                // (p) -> (ref null 0); locals: 1=buf, 2=start, 3=cap, 4=end, 5=out
+                defineHelperFn(wm, [WTRefNull(1)], [WTRefNull(0)], [(1, WTRefNull(0)), (3, WTI32), (1, WTRefNull(0))], (c: StringBuf) -> {
+                    emitGet(c, 0); bufPushByte(c, 0xD1);
+                    bufPushByte(c, 0x04); bufPushByte(c, 0x40);
+                    emitI32Const(c, 0); emitArrayNew0(c); bufPushByte(c, 0x0F);
+                    bufPushByte(c, 0x0B);
+                    emitPtrField(c, 0, 0); emitTee(c, 1); emitArrayLen(c); emitSet(c, 3);
+                    emitPtrField(c, 0, 1); emitTee(c, 2); emitSet(c, 4);
+                    bufPushByte(c, 0x02); bufPushByte(c, 0x40);
+                    bufPushByte(c, 0x03); bufPushByte(c, 0x40);
+                    emitGet(c, 4); emitGet(c, 3); bufPushByte(c, 0x4E); bufPushByte(c, 0x0D); emitUleb(c, 1);
+                    emitGet(c, 1); emitGet(c, 4); emitArrayGetU0(c); bufPushByte(c, 0x45); bufPushByte(c, 0x0D); emitUleb(c, 1);
+                    emitGet(c, 4); emitI32Const(c, 1); bufPushByte(c, 0x6A); emitSet(c, 4);
+                    bufPushByte(c, 0x0C); emitUleb(c, 0);
+                    bufPushByte(c, 0x0B); bufPushByte(c, 0x0B);
+                    emitGet(c, 4); emitGet(c, 2); bufPushByte(c, 0x6B);
+                    emitArrayNew0(c); emitTee(c, 5);
+                    emitI32Const(c, 0); emitGet(c, 1); emitGet(c, 2);
+                    emitGet(c, 4); emitGet(c, 2); bufPushByte(c, 0x6B); emitArrayCopy0(c);
+                    emitGet(c, 5)
+                })
             } else if (name == "ptrReadI64Le") {
                 let rd32 = getOrCreateHelper(wm, "ptrReadI32Le");
-                let fty = internFuncType(wm, [WTRefNull(1), WTI32], [WTI64]);
-                let id = allocDefinedFn(wm, fty);
-                let c = bufNew();
-                // lo = i64.extend_i32_u(rd32(p, off))
-                bufPushByte(c, 0x20); emitUleb(c, 0); bufPushByte(c, 0x20); emitUleb(c, 1); bufPushByte(c, 0x10); emitUleb(c, rd32); bufPushByte(c, 0xAD);
-                // hi = i64.extend_i32_u(rd32(p, off+4)) << 32
-                bufPushByte(c, 0x20); emitUleb(c, 0); bufPushByte(c, 0x20); emitUleb(c, 1); bufPushByte(c, 0x41); bufPushByte(c, 0x04); bufPushByte(c, 0x6A); bufPushByte(c, 0x10); emitUleb(c, rd32); bufPushByte(c, 0xAD);
-                bufPushByte(c, 0x42); emitSleb64(c, intToI64(32)); bufPushByte(c, 0x86); // i64.shl
-                bufPushByte(c, 0x84); // i64.or
-                setDefinedFnBody(wm, id, wrapSimpleBody(Nil, c));
-                id
+                defineHelperFn(wm, [WTRefNull(1), WTI32], [WTI64], Nil, (c: StringBuf) -> {
+                    emitGet(c, 0); emitGet(c, 1); emitCall(c, rd32); bufPushByte(c, 0xAD);
+                    emitGet(c, 0); emitGet(c, 1); emitI32Const(c, 4); bufPushByte(c, 0x6A); emitCall(c, rd32); bufPushByte(c, 0xAD);
+                    emitI64Const(c, intToI64(32)); bufPushByte(c, 0x86); bufPushByte(c, 0x84)
+                })
             } else if (name == "ptrWriteI64Le") {
                 let wr32 = getOrCreateHelper(wm, "ptrWriteI32Le");
-                let fty = internFuncType(wm, [WTRefNull(1), WTI32, WTI64], Nil);
-                let id = allocDefinedFn(wm, fty);
-                let c = bufNew();
-                bufPushByte(c, 0x20); emitUleb(c, 0); bufPushByte(c, 0x20); emitUleb(c, 1); bufPushByte(c, 0x20); emitUleb(c, 2); bufPushByte(c, 0xA7); bufPushByte(c, 0x10); emitUleb(c, wr32);
-                bufPushByte(c, 0x20); emitUleb(c, 0); bufPushByte(c, 0x20); emitUleb(c, 1); bufPushByte(c, 0x41); bufPushByte(c, 0x04); bufPushByte(c, 0x6A); bufPushByte(c, 0x20); emitUleb(c, 2); bufPushByte(c, 0x42); emitSleb64(c, intToI64(32)); bufPushByte(c, 0x88); bufPushByte(c, 0xA7); bufPushByte(c, 0x10); emitUleb(c, wr32);
-                setDefinedFnBody(wm, id, wrapSimpleBody(Nil, c));
-                id
+                defineHelperFn(wm, [WTRefNull(1), WTI32, WTI64], Nil, Nil, (c: StringBuf) -> {
+                    emitGet(c, 0); emitGet(c, 1); emitGet(c, 2); bufPushByte(c, 0xA7); emitCall(c, wr32);
+                    emitGet(c, 0); emitGet(c, 1); emitI32Const(c, 4); bufPushByte(c, 0x6A);
+                    emitGet(c, 2); emitI64Const(c, intToI64(32)); bufPushByte(c, 0x88); bufPushByte(c, 0xA7); emitCall(c, wr32)
+                })
             } else if (name == "fmtF64Wrapper") {
-                // (f: f64, p: (ref null 1), cap: i32) -> i32
-                // calls import geisha.fmt_f64(f) -> anyref (string), copies into p.buf at p.off, returns len
                 let impIdx = match mapGet(wm.wmImportMap, "geisha.fmt_f64") { Some(i) -> i, None -> 0 };
-                let fty = internFuncType(wm, [WTF64, WTRefNull(1), WTI32], [WTI32]);
-                let id = allocDefinedFn(wm, fty);
-                let c = bufNew();
-                // locals: 3 = s: (ref null 0), 4 = n: i32
-                // if (p == null) return 0
-                bufPushByte(c, 0x20); emitUleb(c, 1); bufPushByte(c, 0xD1);
-                bufPushByte(c, 0x04); bufPushByte(c, 0x40); bufPushByte(c, 0x41); bufPushByte(c, 0x00); bufPushByte(c, 0x0F); bufPushByte(c, 0x0B);
-                // if (cap <= 0) return 0
-                bufPushByte(c, 0x20); emitUleb(c, 2); bufPushByte(c, 0x41); bufPushByte(c, 0x00); bufPushByte(c, 0x4C);
-                bufPushByte(c, 0x04); bufPushByte(c, 0x40); bufPushByte(c, 0x41); bufPushByte(c, 0x00); bufPushByte(c, 0x0F); bufPushByte(c, 0x0B);
-                bufPushByte(c, 0x20); emitUleb(c, 0);
-                bufPushByte(c, 0x10); emitUleb(c, impIdx);
-                bufPushByte(c, 0xFB); bufPushByte(c, 0x17); emitSleb(c, 0); // ref.cast (ref null 0)
-                bufPushByte(c, 0x22); emitUleb(c, 3);
-                bufPushByte(c, 0xFB); bufPushByte(c, 0x0F); // array.len
-                bufPushByte(c, 0x21); emitUleb(c, 4);
-                // if (n > cap) n = cap
-                bufPushByte(c, 0x20); emitUleb(c, 4); bufPushByte(c, 0x20); emitUleb(c, 2); bufPushByte(c, 0x4A);
-                bufPushByte(c, 0x04); bufPushByte(c, 0x40); bufPushByte(c, 0x20); emitUleb(c, 2); bufPushByte(c, 0x21); emitUleb(c, 4); bufPushByte(c, 0x0B);
-                // array.copy 0 0 (p.buf, p.off, s, 0, n)
-                bufPushByte(c, 0x20); emitUleb(c, 1); bufPushByte(c, 0xFB); bufPushByte(c, 0x02); emitUleb(c, 1); emitUleb(c, 0);
-                bufPushByte(c, 0x20); emitUleb(c, 1); bufPushByte(c, 0xFB); bufPushByte(c, 0x02); emitUleb(c, 1); emitUleb(c, 1);
-                bufPushByte(c, 0x20); emitUleb(c, 3);
-                bufPushByte(c, 0x41); bufPushByte(c, 0x00);
-                bufPushByte(c, 0x20); emitUleb(c, 4);
-                bufPushByte(c, 0xFB); bufPushByte(c, 0x11); emitUleb(c, 0); emitUleb(c, 0);
-                bufPushByte(c, 0x20); emitUleb(c, 4);
-                setDefinedFnBody(wm, id, wrapSimpleBody([(1, WTRefNull(0)), (1, WTI32)], c));
-                id
+                defineHelperFn(wm, [WTF64, WTRefNull(1), WTI32], [WTI32], [(1, WTRefNull(0)), (1, WTI32)], (c: StringBuf) -> {
+                    emitGet(c, 1); bufPushByte(c, 0xD1); emitIfRetI32(c, 0);
+                    emitGet(c, 2); emitI32Const(c, 0); bufPushByte(c, 0x4C); emitIfRetI32(c, 0);
+                    emitGet(c, 0); emitCall(c, impIdx);
+                    bufPushByte(c, 0xFB); bufPushByte(c, 0x17); emitSleb(c, 0); // ref.cast (ref null 0)
+                    emitTee(c, 3); emitArrayLen(c); emitSet(c, 4);
+                    emitGet(c, 4); emitGet(c, 2); bufPushByte(c, 0x4A);
+                    bufPushByte(c, 0x04); bufPushByte(c, 0x40); emitGet(c, 2); emitSet(c, 4); bufPushByte(c, 0x0B);
+                    emitPtrField(c, 1, 0); emitPtrField(c, 1, 1); emitGet(c, 3); emitI32Const(c, 0); emitGet(c, 4); emitArrayCopy0(c);
+                    emitGet(c, 4)
+                })
             } else if (name == "arrReadI32Le") {
-                let fty = internFuncType(wm, [WTRefNull(0), WTI32], [WTI32]);
-                let id = allocDefinedFn(wm, fty);
-                let c = bufNew();
-                bufPushByte(c, 0x20); emitUleb(c, 0); bufPushByte(c, 0x20); emitUleb(c, 1); bufPushByte(c, 0xFB); bufPushByte(c, 0x0D); emitUleb(c, 0);
-                bufPushByte(c, 0x20); emitUleb(c, 0); bufPushByte(c, 0x20); emitUleb(c, 1); bufPushByte(c, 0x41); bufPushByte(c, 0x01); bufPushByte(c, 0x6A); bufPushByte(c, 0xFB); bufPushByte(c, 0x0D); emitUleb(c, 0); bufPushByte(c, 0x41); bufPushByte(c, 0x08); bufPushByte(c, 0x74); bufPushByte(c, 0x72);
-                bufPushByte(c, 0x20); emitUleb(c, 0); bufPushByte(c, 0x20); emitUleb(c, 1); bufPushByte(c, 0x41); bufPushByte(c, 0x02); bufPushByte(c, 0x6A); bufPushByte(c, 0xFB); bufPushByte(c, 0x0D); emitUleb(c, 0); bufPushByte(c, 0x41); bufPushByte(c, 0x10); bufPushByte(c, 0x74); bufPushByte(c, 0x72);
-                bufPushByte(c, 0x20); emitUleb(c, 0); bufPushByte(c, 0x20); emitUleb(c, 1); bufPushByte(c, 0x41); bufPushByte(c, 0x03); bufPushByte(c, 0x6A); bufPushByte(c, 0xFB); bufPushByte(c, 0x0D); emitUleb(c, 0); bufPushByte(c, 0x41); bufPushByte(c, 0x18); bufPushByte(c, 0x74); bufPushByte(c, 0x72);
-                setDefinedFnBody(wm, id, wrapSimpleBody(Nil, c));
-                id
+                defineHelperFn(wm, [WTRefNull(0), WTI32], [WTI32], Nil, (c: StringBuf) -> {
+                    emitReadLeBytes(c, 0, 1, 4)
+                })
             } else if (name == "arrWriteI32Le") {
-                let fty = internFuncType(wm, [WTRefNull(0), WTI32, WTI32], Nil);
-                let id = allocDefinedFn(wm, fty);
-                let c = bufNew();
-                bufPushByte(c, 0x20); emitUleb(c, 0); bufPushByte(c, 0x20); emitUleb(c, 1); bufPushByte(c, 0x20); emitUleb(c, 2); bufPushByte(c, 0xFB); bufPushByte(c, 0x0E); emitUleb(c, 0);
-                bufPushByte(c, 0x20); emitUleb(c, 0); bufPushByte(c, 0x20); emitUleb(c, 1); bufPushByte(c, 0x41); bufPushByte(c, 0x01); bufPushByte(c, 0x6A); bufPushByte(c, 0x20); emitUleb(c, 2); bufPushByte(c, 0x41); bufPushByte(c, 0x08); bufPushByte(c, 0x76); bufPushByte(c, 0xFB); bufPushByte(c, 0x0E); emitUleb(c, 0);
-                bufPushByte(c, 0x20); emitUleb(c, 0); bufPushByte(c, 0x20); emitUleb(c, 1); bufPushByte(c, 0x41); bufPushByte(c, 0x02); bufPushByte(c, 0x6A); bufPushByte(c, 0x20); emitUleb(c, 2); bufPushByte(c, 0x41); bufPushByte(c, 0x10); bufPushByte(c, 0x76); bufPushByte(c, 0xFB); bufPushByte(c, 0x0E); emitUleb(c, 0);
-                bufPushByte(c, 0x20); emitUleb(c, 0); bufPushByte(c, 0x20); emitUleb(c, 1); bufPushByte(c, 0x41); bufPushByte(c, 0x03); bufPushByte(c, 0x6A); bufPushByte(c, 0x20); emitUleb(c, 2); bufPushByte(c, 0x41); bufPushByte(c, 0x18); bufPushByte(c, 0x76); bufPushByte(c, 0xFB); bufPushByte(c, 0x0E); emitUleb(c, 0);
-                setDefinedFnBody(wm, id, wrapSimpleBody(Nil, c));
-                id
+                defineHelperFn(wm, [WTRefNull(0), WTI32, WTI32], Nil, Nil, (c: StringBuf) -> {
+                    emitWriteLeBytes(c, 0, 1, 2, 4)
+                })
             } else if (name == "simdLoad128") {
                 let rd32 = getOrCreateHelper(wm, "arrReadI32Le");
-                let fty = internFuncType(wm, [WTRefNull(0), WTI32], [WTV128]);
-                let id = allocDefinedFn(wm, fty);
-                let c = bufNew();
-                emitDefaultVal(c, WTV128);
-                let k = cellNew(0);
-                while (cellGet(k) < 4) {
-                    let lane = cellGet(k);
-                    bufPushByte(c, 0x20); emitUleb(c, 0);
-                    bufPushByte(c, 0x20); emitUleb(c, 1);
-                    if (lane > 0) {
-                        bufPushByte(c, 0x41); emitSleb(c, lane * 4); bufPushByte(c, 0x6A)
-                    } else ();
-                    bufPushByte(c, 0x10); emitUleb(c, rd32);
-                    bufPushByte(c, 0xFD); bufPushByte(c, 0x1C); bufPushByte(c, lane); // i32x4.replace_lane
-                    cellSet(k, lane + 1)
-                };
-                setDefinedFnBody(wm, id, wrapSimpleBody(Nil, c));
-                id
+                defineHelperFn(wm, [WTRefNull(0), WTI32], [WTV128], Nil, (c: StringBuf) -> {
+                    emitDefaultVal(c, WTV128);
+                    let k = cell 0;
+                    while (@k < 4) {
+                        let lane = @k;
+                        emitGet(c, 0); emitGet(c, 1);
+                        if (lane > 0) { emitI32Const(c, lane * 4); bufPushByte(c, 0x6A) };
+                        emitCall(c, rd32);
+                        bufPushByte(c, 0xFD); bufPushByte(c, 0x1C); bufPushByte(c, lane);
+                        k <- lane + 1
+                    }
+                })
             } else if (name == "simdStore128") {
                 let wr32 = getOrCreateHelper(wm, "arrWriteI32Le");
-                let fty = internFuncType(wm, [WTRefNull(0), WTI32, WTV128], Nil);
-                let id = allocDefinedFn(wm, fty);
-                let c = bufNew();
-                let k = cellNew(0);
-                while (cellGet(k) < 4) {
-                    let lane = cellGet(k);
-                    bufPushByte(c, 0x20); emitUleb(c, 0);
-                    bufPushByte(c, 0x20); emitUleb(c, 1);
-                    if (lane > 0) {
-                        bufPushByte(c, 0x41); emitSleb(c, lane * 4); bufPushByte(c, 0x6A)
-                    } else ();
-                    bufPushByte(c, 0x20); emitUleb(c, 2);
-                    bufPushByte(c, 0xFD); bufPushByte(c, 0x1B); bufPushByte(c, lane); // i32x4.extract_lane
-                    bufPushByte(c, 0x10); emitUleb(c, wr32);
-                    cellSet(k, lane + 1)
-                };
-                setDefinedFnBody(wm, id, wrapSimpleBody(Nil, c));
-                id
+                defineHelperFn(wm, [WTRefNull(0), WTI32, WTV128], Nil, Nil, (c: StringBuf) -> {
+                    let k = cell 0;
+                    while (@k < 4) {
+                        let lane = @k;
+                        emitGet(c, 0); emitGet(c, 1);
+                        if (lane > 0) { emitI32Const(c, lane * 4); bufPushByte(c, 0x6A) };
+                        emitGet(c, 2);
+                        bufPushByte(c, 0xFD); bufPushByte(c, 0x1B); bufPushByte(c, lane);
+                        emitCall(c, wr32);
+                        k <- lane + 1
+                    }
+                })
             } else if (name == "rto_f64") {
-                // Boldo-Melquiond round-to-odd on x:f64 given residual e:f64
-                // params: 0=x:f64, 1=e:f64; local: 2=bits:i64
-                let fty = internFuncType(wm, [WTF64, WTF64], [WTF64]);
-                let id = allocDefinedFn(wm, fty);
-                let c = bufNew();
-                // if (x - x == 0.0 && e != 0.0)
-                bufPushByte(c, 0x20); emitUleb(c, 0); bufPushByte(c, 0x20); emitUleb(c, 0); bufPushByte(c, 0xA1);
-                bufPushByte(c, 0x44); emitF64Le(c, 0.0); bufPushByte(c, 0x61);
-                bufPushByte(c, 0x20); emitUleb(c, 1); bufPushByte(c, 0x44); emitF64Le(c, 0.0); bufPushByte(c, 0x62);
-                bufPushByte(c, 0x71);
-                bufPushByte(c, 0x04); bufPushByte(c, 0x40);
-                // bits = i64.reinterpret_f64(x); if ((bits & 1) == 0)
-                bufPushByte(c, 0x20); emitUleb(c, 0); bufPushByte(c, 0xBD); bufPushByte(c, 0x22); emitUleb(c, 2);
-                bufPushByte(c, 0x42); bufPushByte(c, 0x01); bufPushByte(c, 0x83); bufPushByte(c, 0x50);
-                bufPushByte(c, 0x04); bufPushByte(c, 0x40);
-                // if ((x > 0.0 && e > 0.0) || (x < 0.0 && e < 0.0)) bits + 1 else bits - 1
-                bufPushByte(c, 0x20); emitUleb(c, 0); bufPushByte(c, 0x44); emitF64Le(c, 0.0); bufPushByte(c, 0x64);
-                bufPushByte(c, 0x20); emitUleb(c, 1); bufPushByte(c, 0x44); emitF64Le(c, 0.0); bufPushByte(c, 0x64);
-                bufPushByte(c, 0x71);
-                bufPushByte(c, 0x20); emitUleb(c, 0); bufPushByte(c, 0x44); emitF64Le(c, 0.0); bufPushByte(c, 0x63);
-                bufPushByte(c, 0x20); emitUleb(c, 1); bufPushByte(c, 0x44); emitF64Le(c, 0.0); bufPushByte(c, 0x63);
-                bufPushByte(c, 0x71);
-                bufPushByte(c, 0x72);
-                bufPushByte(c, 0x04); bufPushByte(c, 0x7E);
-                bufPushByte(c, 0x20); emitUleb(c, 2); bufPushByte(c, 0x42); bufPushByte(c, 0x01); bufPushByte(c, 0x7C);
-                bufPushByte(c, 0x05);
-                bufPushByte(c, 0x20); emitUleb(c, 2); bufPushByte(c, 0x42); bufPushByte(c, 0x01); bufPushByte(c, 0x7D);
-                bufPushByte(c, 0x0B);
-                bufPushByte(c, 0xBF); bufPushByte(c, 0x0F);
-                bufPushByte(c, 0x0B);
-                bufPushByte(c, 0x0B);
-                bufPushByte(c, 0x20); emitUleb(c, 0);
-                setDefinedFnBody(wm, id, wrapSimpleBody([(1, WTI64)], c));
-                id
+                // Boldo-Melquiond round-to-odd on x:f64 given residual e:f64; local 2=bits:i64
+                defineHelperFn(wm, [WTF64, WTF64], [WTF64], [(1, WTI64)], (c: StringBuf) -> {
+                    emitGet(c, 0); emitGet(c, 0); bufPushByte(c, 0xA1); emitF64Const(c, 0.0); bufPushByte(c, 0x61);
+                    emitGet(c, 1); emitF64Const(c, 0.0); bufPushByte(c, 0x62); bufPushByte(c, 0x71);
+                    bufPushByte(c, 0x04); bufPushByte(c, 0x40);
+                    emitGet(c, 0); bufPushByte(c, 0xBD); emitTee(c, 2);
+                    bufPushByte(c, 0x42); bufPushByte(c, 0x01); bufPushByte(c, 0x83); bufPushByte(c, 0x50);
+                    bufPushByte(c, 0x04); bufPushByte(c, 0x40);
+                    emitGet(c, 0); emitF64Const(c, 0.0); bufPushByte(c, 0x64);
+                    emitGet(c, 1); emitF64Const(c, 0.0); bufPushByte(c, 0x64); bufPushByte(c, 0x71);
+                    emitGet(c, 0); emitF64Const(c, 0.0); bufPushByte(c, 0x63);
+                    emitGet(c, 1); emitF64Const(c, 0.0); bufPushByte(c, 0x63); bufPushByte(c, 0x71);
+                    bufPushByte(c, 0x72);
+                    bufPushByte(c, 0x04); bufPushByte(c, 0x7E);
+                    emitGet(c, 2); bufPushByte(c, 0x42); bufPushByte(c, 0x01); bufPushByte(c, 0x7C);
+                    bufPushByte(c, 0x05);
+                    emitGet(c, 2); bufPushByte(c, 0x42); bufPushByte(c, 0x01); bufPushByte(c, 0x7D);
+                    bufPushByte(c, 0x0B);
+                    bufPushByte(c, 0xBF); bufPushByte(c, 0x0F);
+                    bufPushByte(c, 0x0B); bufPushByte(c, 0x0B);
+                    emitGet(c, 0)
+                })
             } else if (name == "fma_f32") {
-                // Boldo-Melquiond round-to-odd in f64, then f32.demote_f64
-                // params: 0=a:f32, 1=b:f32, 2=c:f32
-                // locals: 3=p:f64, 4=cf:f64, 5=s:f64, 6=bb:f64, 7=e:f64
                 let rtoFn = getOrCreateHelper(wm, "rto_f64");
-                let fty = internFuncType(wm, [WTF32, WTF32, WTF32], [WTF32]);
-                let id = allocDefinedFn(wm, fty);
-                let c = bufNew();
-                bufPushByte(c, 0x20); emitUleb(c, 0); bufPushByte(c, 0xBB);
-                bufPushByte(c, 0x20); emitUleb(c, 1); bufPushByte(c, 0xBB);
-                bufPushByte(c, 0xA2); bufPushByte(c, 0x21); emitUleb(c, 3);
-                bufPushByte(c, 0x20); emitUleb(c, 2); bufPushByte(c, 0xBB);
-                bufPushByte(c, 0x21); emitUleb(c, 4);
-                emitWgcTwoSum(c, 3, 4, 5, 6, 7);
-                bufPushByte(c, 0x20); emitUleb(c, 5);
-                bufPushByte(c, 0x20); emitUleb(c, 7);
-                bufPushByte(c, 0x10); emitUleb(c, rtoFn);
-                bufPushByte(c, 0xB6);
-                setDefinedFnBody(wm, id, wrapSimpleBody([(5, WTF64)], c));
-                id
+                defineHelperFn(wm, [WTF32, WTF32, WTF32], [WTF32], [(5, WTF64)], (c: StringBuf) -> {
+                    emitGet(c, 0); bufPushByte(c, 0xBB);
+                    emitGet(c, 1); bufPushByte(c, 0xBB);
+                    bufPushByte(c, 0xA2); emitSet(c, 3);
+                    emitGet(c, 2); bufPushByte(c, 0xBB); emitSet(c, 4);
+                    emitWgcTwoSum(c, 3, 4, 5, 6, 7);
+                    emitGet(c, 5); emitGet(c, 7); emitCall(c, rtoFn); bufPushByte(c, 0xB6)
+                })
             } else if (name == "fma_f64") {
                 // Exponent-scaled Dekker TwoProd + 3-term TwoSum + Boldo-Melquiond round-to-odd
-                // params: 0=a, 1=b, 2=c
-                // f64 locals (45): 3=aa, 4=ab, 5=ap, 6=bp, 7=ac, 8=cp, 9=ca, 10=ah, 11=al, 12=cb, 13=bh, 14=bl,
-                //   15=ph, 16=pl, 17=s1, 18=e1, 19=s2, 20=e2, 21=hi, 22=lo, 23=bb, 24=r,
-                //   25=lo1, 26=lo2, 27=hi1, 28=loMid, 29=loFin, 30=loTiny, 31=T, 32=D, 33=sd, 34=ed,
-                //   35=t1, 36=ea_, 37=t2, 38=eb_, 39=rem1, 40=rem2, 41=r1, 42=r2, 43=sRem, 44=sErr, 45=f1, 46=f2, 47=remRto
-                // i32 locals (4): 48=ea, 49=eb, 50=sc, 51=sub
+                // f64 locals (45): 3..47, i32 locals (4): 48=ea, 49=eb, 50=sc, 51=sub
                 let rtoFn = getOrCreateHelper(wm, "rto_f64");
-                let fty = internFuncType(wm, [WTF64, WTF64, WTF64], [WTF64]);
-                let id = allocDefinedFn(wm, fty);
-                let c = bufNew();
-                // ea = (a - a == 0.0 && b - b == 0.0)
-                bufPushByte(c, 0x20); emitUleb(c, 0); bufPushByte(c, 0x20); emitUleb(c, 0); bufPushByte(c, 0xA1);
-                bufPushByte(c, 0x44); emitF64Le(c, 0.0); bufPushByte(c, 0x61);
-                bufPushByte(c, 0x20); emitUleb(c, 1); bufPushByte(c, 0x20); emitUleb(c, 1); bufPushByte(c, 0xA1);
-                bufPushByte(c, 0x44); emitF64Le(c, 0.0); bufPushByte(c, 0x61); bufPushByte(c, 0x71);
-                bufPushByte(c, 0x22); emitUleb(c, 48);
-                // if (!(ea && c - c == 0.0)) { if (ea && c == c) return c; return a * b + c }
-                bufPushByte(c, 0x20); emitUleb(c, 2); bufPushByte(c, 0x20); emitUleb(c, 2); bufPushByte(c, 0xA1);
-                bufPushByte(c, 0x44); emitF64Le(c, 0.0); bufPushByte(c, 0x61); bufPushByte(c, 0x71);
-                bufPushByte(c, 0x45);
-                bufPushByte(c, 0x04); bufPushByte(c, 0x40);
-                bufPushByte(c, 0x20); emitUleb(c, 48);
-                bufPushByte(c, 0x20); emitUleb(c, 2); bufPushByte(c, 0x20); emitUleb(c, 2); bufPushByte(c, 0x61);
-                bufPushByte(c, 0x71);
-                bufPushByte(c, 0x04); bufPushByte(c, 0x40);
-                bufPushByte(c, 0x20); emitUleb(c, 2); bufPushByte(c, 0x0F);
-                bufPushByte(c, 0x0B);
-                bufPushByte(c, 0x20); emitUleb(c, 0); bufPushByte(c, 0x20); emitUleb(c, 1); bufPushByte(c, 0xA2);
-                bufPushByte(c, 0x20); emitUleb(c, 2); bufPushByte(c, 0xA0); bufPushByte(c, 0x0F);
-                bufPushByte(c, 0x0B);
-                // if (a == 0.0 || b == 0.0) return a * b + c
-                bufPushByte(c, 0x20); emitUleb(c, 0); bufPushByte(c, 0x44); emitF64Le(c, 0.0); bufPushByte(c, 0x61);
-                bufPushByte(c, 0x20); emitUleb(c, 1); bufPushByte(c, 0x44); emitF64Le(c, 0.0); bufPushByte(c, 0x61);
-                bufPushByte(c, 0x72);
-                bufPushByte(c, 0x04); bufPushByte(c, 0x40);
-                bufPushByte(c, 0x20); emitUleb(c, 0); bufPushByte(c, 0x20); emitUleb(c, 1); bufPushByte(c, 0xA2);
-                bufPushByte(c, 0x20); emitUleb(c, 2); bufPushByte(c, 0xA0); bufPushByte(c, 0x0F);
-                bufPushByte(c, 0x0B);
-                // Scale a -> (ea=48, ap=5)
-                bufPushByte(c, 0x20); emitUleb(c, 0); bufPushByte(c, 0x99); bufPushByte(c, 0x22); emitUleb(c, 3);
-                emitF64Pow2(c, -450); bufPushByte(c, 0x63);
-                bufPushByte(c, 0x04); bufPushByte(c, 0x40);
-                bufPushByte(c, 0x41); emitSleb(c, 768); bufPushByte(c, 0x21); emitUleb(c, 48);
-                bufPushByte(c, 0x20); emitUleb(c, 0); emitF64Pow2(c, 768); bufPushByte(c, 0xA2); bufPushByte(c, 0x21); emitUleb(c, 5);
-                bufPushByte(c, 0x05);
-                bufPushByte(c, 0x20); emitUleb(c, 3); emitF64Pow2(c, 450); bufPushByte(c, 0x64);
-                bufPushByte(c, 0x04); bufPushByte(c, 0x40);
-                bufPushByte(c, 0x41); emitSleb(c, -768); bufPushByte(c, 0x21); emitUleb(c, 48);
-                bufPushByte(c, 0x20); emitUleb(c, 0); emitF64Pow2(c, -768); bufPushByte(c, 0xA2); bufPushByte(c, 0x21); emitUleb(c, 5);
-                bufPushByte(c, 0x05);
-                bufPushByte(c, 0x41); emitSleb(c, 0); bufPushByte(c, 0x21); emitUleb(c, 48);
-                bufPushByte(c, 0x20); emitUleb(c, 0); bufPushByte(c, 0x21); emitUleb(c, 5);
-                bufPushByte(c, 0x0B);
-                bufPushByte(c, 0x0B);
-                // Scale b -> (eb=49, bp=6)
-                bufPushByte(c, 0x20); emitUleb(c, 1); bufPushByte(c, 0x99); bufPushByte(c, 0x22); emitUleb(c, 4);
-                emitF64Pow2(c, -450); bufPushByte(c, 0x63);
-                bufPushByte(c, 0x04); bufPushByte(c, 0x40);
-                bufPushByte(c, 0x41); emitSleb(c, 768); bufPushByte(c, 0x21); emitUleb(c, 49);
-                bufPushByte(c, 0x20); emitUleb(c, 1); emitF64Pow2(c, 768); bufPushByte(c, 0xA2); bufPushByte(c, 0x21); emitUleb(c, 6);
-                bufPushByte(c, 0x05);
-                bufPushByte(c, 0x20); emitUleb(c, 4); emitF64Pow2(c, 450); bufPushByte(c, 0x64);
-                bufPushByte(c, 0x04); bufPushByte(c, 0x40);
-                bufPushByte(c, 0x41); emitSleb(c, -768); bufPushByte(c, 0x21); emitUleb(c, 49);
-                bufPushByte(c, 0x20); emitUleb(c, 1); emitF64Pow2(c, -768); bufPushByte(c, 0xA2); bufPushByte(c, 0x21); emitUleb(c, 6);
-                bufPushByte(c, 0x05);
-                bufPushByte(c, 0x41); emitSleb(c, 0); bufPushByte(c, 0x21); emitUleb(c, 49);
-                bufPushByte(c, 0x20); emitUleb(c, 1); bufPushByte(c, 0x21); emitUleb(c, 6);
-                bufPushByte(c, 0x0B);
-                bufPushByte(c, 0x0B);
-                // sc = ea + eb; ac = abs(c)
-                bufPushByte(c, 0x20); emitUleb(c, 48); bufPushByte(c, 0x20); emitUleb(c, 49); bufPushByte(c, 0x6A); bufPushByte(c, 0x21); emitUleb(c, 50);
-                bufPushByte(c, 0x20); emitUleb(c, 2); bufPushByte(c, 0x99); bufPushByte(c, 0x21); emitUleb(c, 7);
-                // Scale c -> cp
-                bufPushByte(c, 0x20); emitUleb(c, 50); bufPushByte(c, 0x45); // sc == 0
-                bufPushByte(c, 0x04); bufPushByte(c, 0x40);
-                bufPushByte(c, 0x20); emitUleb(c, 2); bufPushByte(c, 0x21); emitUleb(c, 8);
-                bufPushByte(c, 0x05);
-                bufPushByte(c, 0x20); emitUleb(c, 50); bufPushByte(c, 0x41); emitSleb(c, 768); bufPushByte(c, 0x46); // sc == 768
-                bufPushByte(c, 0x04); bufPushByte(c, 0x40);
-                bufPushByte(c, 0x20); emitUleb(c, 7); emitF64Pow2(c, 255); bufPushByte(c, 0x64);
-                bufPushByte(c, 0x04); bufPushByte(c, 0x40); bufPushByte(c, 0x20); emitUleb(c, 2); bufPushByte(c, 0x0F); bufPushByte(c, 0x0B);
-                bufPushByte(c, 0x20); emitUleb(c, 2); emitF64Pow2(c, 768); bufPushByte(c, 0xA2); bufPushByte(c, 0x21); emitUleb(c, 8);
-                bufPushByte(c, 0x05);
-                bufPushByte(c, 0x20); emitUleb(c, 50); bufPushByte(c, 0x41); emitSleb(c, 1536); bufPushByte(c, 0x46); // sc == 1536
-                bufPushByte(c, 0x04); bufPushByte(c, 0x40);
-                bufPushByte(c, 0x20); emitUleb(c, 7); emitF64Pow2(c, -512); bufPushByte(c, 0x66);
-                bufPushByte(c, 0x04); bufPushByte(c, 0x40); bufPushByte(c, 0x20); emitUleb(c, 2); bufPushByte(c, 0x0F); bufPushByte(c, 0x0B);
-                bufPushByte(c, 0x20); emitUleb(c, 2); emitF64Pow2(c, 768); bufPushByte(c, 0xA2); emitF64Pow2(c, 768); bufPushByte(c, 0xA2); bufPushByte(c, 0x21); emitUleb(c, 8);
-                bufPushByte(c, 0x05);
-                bufPushByte(c, 0x20); emitUleb(c, 50); bufPushByte(c, 0x41); emitSleb(c, -768); bufPushByte(c, 0x46); // sc == -768
-                bufPushByte(c, 0x04); bufPushByte(c, 0x40);
-                bufPushByte(c, 0x20); emitUleb(c, 7); emitF64Pow2(c, -254); bufPushByte(c, 0x66);
-                bufPushByte(c, 0x04); bufPushByte(c, 0x7C);
-                bufPushByte(c, 0x20); emitUleb(c, 2); emitF64Pow2(c, -768); bufPushByte(c, 0xA2);
-                bufPushByte(c, 0x05);
-                bufPushByte(c, 0x20); emitUleb(c, 2); bufPushByte(c, 0x44); emitF64Le(c, 0.0); bufPushByte(c, 0x61);
-                bufPushByte(c, 0x04); bufPushByte(c, 0x7C);
-                bufPushByte(c, 0x44); emitF64Le(c, 0.0);
-                bufPushByte(c, 0x05);
-                emitF64Pow2(c, -1022); bufPushByte(c, 0x20); emitUleb(c, 2); bufPushByte(c, 0xA6);
-                bufPushByte(c, 0x0B);
-                bufPushByte(c, 0x0B);
-                bufPushByte(c, 0x21); emitUleb(c, 8);
-                bufPushByte(c, 0x05); // sc == -1536
-                bufPushByte(c, 0x20); emitUleb(c, 7); emitF64Pow2(c, 514); bufPushByte(c, 0x66);
-                bufPushByte(c, 0x04); bufPushByte(c, 0x7C);
-                bufPushByte(c, 0x20); emitUleb(c, 2); emitF64Pow2(c, -768); bufPushByte(c, 0xA2); emitF64Pow2(c, -768); bufPushByte(c, 0xA2);
-                bufPushByte(c, 0x05);
-                bufPushByte(c, 0x20); emitUleb(c, 2); bufPushByte(c, 0x44); emitF64Le(c, 0.0); bufPushByte(c, 0x61);
-                bufPushByte(c, 0x04); bufPushByte(c, 0x7C);
-                bufPushByte(c, 0x44); emitF64Le(c, 0.0);
-                bufPushByte(c, 0x05);
-                emitF64Pow2(c, -1022); bufPushByte(c, 0x20); emitUleb(c, 2); bufPushByte(c, 0xA6);
-                bufPushByte(c, 0x0B);
-                bufPushByte(c, 0x0B);
-                bufPushByte(c, 0x21); emitUleb(c, 8);
-                bufPushByte(c, 0x0B);
-                bufPushByte(c, 0x0B);
-                bufPushByte(c, 0x0B);
-                bufPushByte(c, 0x0B);
-                // TwoProd(ap=5, bp=6) -> (ph=15, pl=16)
-                bufPushByte(c, 0x44); emitF64Le(c, 134217729.0); bufPushByte(c, 0x20); emitUleb(c, 5); bufPushByte(c, 0xA2);
-                bufPushByte(c, 0x22); emitUleb(c, 9);
-                bufPushByte(c, 0x20); emitUleb(c, 9); bufPushByte(c, 0x20); emitUleb(c, 5); bufPushByte(c, 0xA1);
-                bufPushByte(c, 0xA1); bufPushByte(c, 0x21); emitUleb(c, 10);
-                bufPushByte(c, 0x20); emitUleb(c, 5); bufPushByte(c, 0x20); emitUleb(c, 10); bufPushByte(c, 0xA1);
-                bufPushByte(c, 0x21); emitUleb(c, 11);
-                bufPushByte(c, 0x44); emitF64Le(c, 134217729.0); bufPushByte(c, 0x20); emitUleb(c, 6); bufPushByte(c, 0xA2);
-                bufPushByte(c, 0x22); emitUleb(c, 12);
-                bufPushByte(c, 0x20); emitUleb(c, 12); bufPushByte(c, 0x20); emitUleb(c, 6); bufPushByte(c, 0xA1);
-                bufPushByte(c, 0xA1); bufPushByte(c, 0x21); emitUleb(c, 13);
-                bufPushByte(c, 0x20); emitUleb(c, 6); bufPushByte(c, 0x20); emitUleb(c, 13); bufPushByte(c, 0xA1);
-                bufPushByte(c, 0x21); emitUleb(c, 14);
-                bufPushByte(c, 0x20); emitUleb(c, 5); bufPushByte(c, 0x20); emitUleb(c, 6); bufPushByte(c, 0xA2);
-                bufPushByte(c, 0x21); emitUleb(c, 15);
-                bufPushByte(c, 0x20); emitUleb(c, 10); bufPushByte(c, 0x20); emitUleb(c, 13); bufPushByte(c, 0xA2);
-                bufPushByte(c, 0x20); emitUleb(c, 15); bufPushByte(c, 0xA1);
-                bufPushByte(c, 0x20); emitUleb(c, 10); bufPushByte(c, 0x20); emitUleb(c, 14); bufPushByte(c, 0xA2); bufPushByte(c, 0xA0);
-                bufPushByte(c, 0x20); emitUleb(c, 11); bufPushByte(c, 0x20); emitUleb(c, 13); bufPushByte(c, 0xA2); bufPushByte(c, 0xA0);
-                bufPushByte(c, 0x20); emitUleb(c, 11); bufPushByte(c, 0x20); emitUleb(c, 14); bufPushByte(c, 0xA2); bufPushByte(c, 0xA0);
-                bufPushByte(c, 0x21); emitUleb(c, 16);
-                // 3-term TwoSum: (s1, e1) = TwoSum(ph, cp); (s2, e2) = TwoSum(pl, e1); (hi, lo) = TwoSum(s1, s2)
-                emitWgcTwoSum(c, 15, 8, 17, 23, 18);
-                emitWgcTwoSum(c, 16, 18, 19, 23, 20);
-                emitWgcTwoSum(c, 17, 19, 21, 23, 22);
-                // Reduce (hi, lo, e2) -> (hi1=27, loFin=29, loTiny=30)
-                emitWgcTwoSum(c, 22, 20, 25, 23, 26);
-                emitWgcTwoSum(c, 21, 25, 27, 23, 28);
-                emitWgcTwoSum(c, 28, 26, 29, 23, 30);
-                // T (local 31) = (sc == 768 ? 2^-254 : 2^514)
-                bufPushByte(c, 0x20); emitUleb(c, 50); bufPushByte(c, 0x41); emitSleb(c, 768); bufPushByte(c, 0x46);
-                bufPushByte(c, 0x04); bufPushByte(c, 0x7C); emitF64Pow2(c, -254); bufPushByte(c, 0x05); emitF64Pow2(c, 514); bufPushByte(c, 0x0B);
-                bufPushByte(c, 0x21); emitUleb(c, 31);
-                // sub (local 51) = (sc > 0 && hi1 != 0.0) && (abs(hi1) < T || (abs(hi1) == T && (hi1 > 0.0 ? loFin < 0.0 : loFin > 0.0)))
-                bufPushByte(c, 0x20); emitUleb(c, 50); bufPushByte(c, 0x41); emitSleb(c, 0); bufPushByte(c, 0x4A);
-                bufPushByte(c, 0x20); emitUleb(c, 27); bufPushByte(c, 0x44); emitF64Le(c, 0.0); bufPushByte(c, 0x62);
-                bufPushByte(c, 0x71);
-                bufPushByte(c, 0x04); bufPushByte(c, 0x7F);
-                bufPushByte(c, 0x20); emitUleb(c, 27); bufPushByte(c, 0x99); bufPushByte(c, 0x20); emitUleb(c, 31); bufPushByte(c, 0x63);
-                bufPushByte(c, 0x20); emitUleb(c, 27); bufPushByte(c, 0x99); bufPushByte(c, 0x20); emitUleb(c, 31); bufPushByte(c, 0x61);
-                bufPushByte(c, 0x20); emitUleb(c, 27); bufPushByte(c, 0x44); emitF64Le(c, 0.0); bufPushByte(c, 0x64);
-                bufPushByte(c, 0x04); bufPushByte(c, 0x7F);
-                bufPushByte(c, 0x20); emitUleb(c, 29); bufPushByte(c, 0x44); emitF64Le(c, 0.0); bufPushByte(c, 0x63);
-                bufPushByte(c, 0x05);
-                bufPushByte(c, 0x20); emitUleb(c, 29); bufPushByte(c, 0x44); emitF64Le(c, 0.0); bufPushByte(c, 0x64);
-                bufPushByte(c, 0x0B);
-                bufPushByte(c, 0x71);
-                bufPushByte(c, 0x72);
-                bufPushByte(c, 0x05);
-                bufPushByte(c, 0x41); emitSleb(c, 0);
-                bufPushByte(c, 0x0B);
-                bufPushByte(c, 0x21); emitUleb(c, 51);
-                // if (sub) { D-trick single rounding } else { r = hi1 + rto_f64(loFin, loTiny) }
-                bufPushByte(c, 0x20); emitUleb(c, 51);
-                bufPushByte(c, 0x04); bufPushByte(c, 0x40);
-                // D = (hi1 > 0.0 ? T : -T)
-                bufPushByte(c, 0x20); emitUleb(c, 27); bufPushByte(c, 0x44); emitF64Le(c, 0.0); bufPushByte(c, 0x64);
-                bufPushByte(c, 0x04); bufPushByte(c, 0x7C);
-                bufPushByte(c, 0x20); emitUleb(c, 31);
-                bufPushByte(c, 0x05);
-                bufPushByte(c, 0x20); emitUleb(c, 31); bufPushByte(c, 0x9A);
-                bufPushByte(c, 0x0B);
-                bufPushByte(c, 0x21); emitUleb(c, 32);
-                emitWgcTwoSum(c, 32, 27, 33, 23, 34); // (sd=33, ed=34)
-                emitWgcTwoSum(c, 34, 29, 35, 23, 36); // (t1=35, ea_=36)
-                emitWgcTwoSum(c, 30, 36, 37, 23, 38); // (t2=37, eb_=38)
-                emitWgcTwoSum(c, 35, 37, 39, 23, 40); // (rem1=39, rem2=40)
-                emitWgcTwoSum(c, 40, 38, 41, 23, 42); // (r1=41, r2=42)
-                emitWgcTwoSum(c, 39, 41, 43, 23, 44); // (sRem=43, sErr=44)
-                emitWgcTwoSum(c, 44, 42, 45, 23, 46); // (f1=45, f2=46)
-                // remRto = rto_f64(sRem, f1 != 0.0 ? f1 : f2)
-                bufPushByte(c, 0x20); emitUleb(c, 43);
-                bufPushByte(c, 0x20); emitUleb(c, 45); bufPushByte(c, 0x44); emitF64Le(c, 0.0); bufPushByte(c, 0x62);
-                bufPushByte(c, 0x04); bufPushByte(c, 0x7C); bufPushByte(c, 0x20); emitUleb(c, 45); bufPushByte(c, 0x05); bufPushByte(c, 0x20); emitUleb(c, 46); bufPushByte(c, 0x0B);
-                bufPushByte(c, 0x10); emitUleb(c, rtoFn); bufPushByte(c, 0x21); emitUleb(c, 47);
-                // r = (sd + remRto) - D
-                bufPushByte(c, 0x20); emitUleb(c, 33); bufPushByte(c, 0x20); emitUleb(c, 47); bufPushByte(c, 0xA0);
-                bufPushByte(c, 0x20); emitUleb(c, 32); bufPushByte(c, 0xA1);
-                bufPushByte(c, 0x22); emitUleb(c, 24);
-                // if (r == 0.0 && hi1 < 0.0) r = -0.0
-                bufPushByte(c, 0x44); emitF64Le(c, 0.0); bufPushByte(c, 0x61);
-                bufPushByte(c, 0x20); emitUleb(c, 27); bufPushByte(c, 0x44); emitF64Le(c, 0.0); bufPushByte(c, 0x63);
-                bufPushByte(c, 0x71);
-                bufPushByte(c, 0x04); bufPushByte(c, 0x40);
-                bufPushByte(c, 0x44); emitF64Le(c, -0.0); bufPushByte(c, 0x21); emitUleb(c, 24);
-                bufPushByte(c, 0x0B);
-                bufPushByte(c, 0x05);
-                // r = hi1 + rto_f64(loFin, loTiny)
-                bufPushByte(c, 0x20); emitUleb(c, 27);
-                bufPushByte(c, 0x20); emitUleb(c, 29); bufPushByte(c, 0x20); emitUleb(c, 30); bufPushByte(c, 0x10); emitUleb(c, rtoFn);
-                bufPushByte(c, 0xA0); bufPushByte(c, 0x21); emitUleb(c, 24);
-                bufPushByte(c, 0x0B);
-                // Unscale r by 2^-sc
-                bufPushByte(c, 0x20); emitUleb(c, 50); bufPushByte(c, 0x45);
-                bufPushByte(c, 0x04); bufPushByte(c, 0x7C);
-                bufPushByte(c, 0x20); emitUleb(c, 24);
-                bufPushByte(c, 0x05);
-                bufPushByte(c, 0x20); emitUleb(c, 50); bufPushByte(c, 0x41); emitSleb(c, 768); bufPushByte(c, 0x46);
-                bufPushByte(c, 0x04); bufPushByte(c, 0x7C);
-                bufPushByte(c, 0x20); emitUleb(c, 24); emitF64Pow2(c, -768); bufPushByte(c, 0xA2);
-                bufPushByte(c, 0x05);
-                bufPushByte(c, 0x20); emitUleb(c, 50); bufPushByte(c, 0x41); emitSleb(c, 1536); bufPushByte(c, 0x46);
-                bufPushByte(c, 0x04); bufPushByte(c, 0x7C);
-                bufPushByte(c, 0x20); emitUleb(c, 24); emitF64Pow2(c, -768); bufPushByte(c, 0xA2); emitF64Pow2(c, -768); bufPushByte(c, 0xA2);
-                bufPushByte(c, 0x05);
-                bufPushByte(c, 0x20); emitUleb(c, 50); bufPushByte(c, 0x41); emitSleb(c, -768); bufPushByte(c, 0x46);
-                bufPushByte(c, 0x04); bufPushByte(c, 0x7C);
-                bufPushByte(c, 0x20); emitUleb(c, 24); emitF64Pow2(c, 768); bufPushByte(c, 0xA2);
-                bufPushByte(c, 0x05);
-                bufPushByte(c, 0x20); emitUleb(c, 24); emitF64Pow2(c, 768); bufPushByte(c, 0xA2); emitF64Pow2(c, 768); bufPushByte(c, 0xA2);
-                bufPushByte(c, 0x0B);
-                bufPushByte(c, 0x0B);
-                bufPushByte(c, 0x0B);
-                bufPushByte(c, 0x0B);
-                setDefinedFnBody(wm, id, wrapSimpleBody([(45, WTF64), (4, WTI32)], c));
-                id
+                defineHelperFn(wm, [WTF64, WTF64, WTF64], [WTF64], [(45, WTF64), (4, WTI32)], (c: StringBuf) -> {
+                    let emitIsFinite = (loc: Int) -> {
+                        emitGet(c, loc); emitGet(c, loc); bufPushByte(c, 0xA1); emitF64Const(c, 0.0); bufPushByte(c, 0x61)
+                    };
+                    let emitScaleInput = (inLoc: Int, absLoc: Int, expLoc: Int, outLoc: Int) -> {
+                        emitGet(c, inLoc); bufPushByte(c, 0x99); emitTee(c, absLoc);
+                        emitF64Pow2(c, -450); bufPushByte(c, 0x63);
+                        bufPushByte(c, 0x04); bufPushByte(c, 0x40);
+                        emitI32Const(c, 768); emitSet(c, expLoc);
+                        emitGet(c, inLoc); emitF64Pow2(c, 768); bufPushByte(c, 0xA2); emitSet(c, outLoc);
+                        bufPushByte(c, 0x05);
+                        emitGet(c, absLoc); emitF64Pow2(c, 450); bufPushByte(c, 0x64);
+                        bufPushByte(c, 0x04); bufPushByte(c, 0x40);
+                        emitI32Const(c, -768); emitSet(c, expLoc);
+                        emitGet(c, inLoc); emitF64Pow2(c, -768); bufPushByte(c, 0xA2); emitSet(c, outLoc);
+                        bufPushByte(c, 0x05);
+                        emitI32Const(c, 0); emitSet(c, expLoc);
+                        emitGet(c, inLoc); emitSet(c, outLoc);
+                        bufPushByte(c, 0x0B); bufPushByte(c, 0x0B)
+                    };
+                    let emitDekkerSplit = (xLoc: Int, tLoc: Int, hiLoc: Int, loLoc: Int) -> {
+                        emitF64Const(c, 134217729.0); emitGet(c, xLoc); bufPushByte(c, 0xA2); emitTee(c, tLoc);
+                        emitGet(c, tLoc); emitGet(c, xLoc); bufPushByte(c, 0xA1); bufPushByte(c, 0xA1); emitSet(c, hiLoc);
+                        emitGet(c, xLoc); emitGet(c, hiLoc); bufPushByte(c, 0xA1); emitSet(c, loLoc)
+                    };
+                    let emitScaleUnderflowC = () -> {
+                        emitGet(c, 2); emitF64Const(c, 0.0); bufPushByte(c, 0x61);
+                        bufPushByte(c, 0x04); bufPushByte(c, 0x7C);
+                        emitF64Const(c, 0.0);
+                        bufPushByte(c, 0x05);
+                        emitF64Pow2(c, -1022); emitGet(c, 2); bufPushByte(c, 0xA6);
+                        bufPushByte(c, 0x0B)
+                    };
+                    // ea = isFinite(a) && isFinite(b)
+                    emitIsFinite(0); emitIsFinite(1); bufPushByte(c, 0x71); emitTee(c, 48);
+                    // if (!(ea && isFinite(c))) { if (ea && c == c) return c; return a * b + c }
+                    emitIsFinite(2); bufPushByte(c, 0x71); bufPushByte(c, 0x45);
+                    bufPushByte(c, 0x04); bufPushByte(c, 0x40);
+                    emitGet(c, 48); emitGet(c, 2); emitGet(c, 2); bufPushByte(c, 0x61); bufPushByte(c, 0x71);
+                    bufPushByte(c, 0x04); bufPushByte(c, 0x40); emitGet(c, 2); bufPushByte(c, 0x0F); bufPushByte(c, 0x0B);
+                    emitGet(c, 0); emitGet(c, 1); bufPushByte(c, 0xA2); emitGet(c, 2); bufPushByte(c, 0xA0); bufPushByte(c, 0x0F);
+                    bufPushByte(c, 0x0B);
+                    // if (a == 0.0 || b == 0.0) return a * b + c
+                    emitGet(c, 0); emitF64Const(c, 0.0); bufPushByte(c, 0x61);
+                    emitGet(c, 1); emitF64Const(c, 0.0); bufPushByte(c, 0x61); bufPushByte(c, 0x72);
+                    bufPushByte(c, 0x04); bufPushByte(c, 0x40);
+                    emitGet(c, 0); emitGet(c, 1); bufPushByte(c, 0xA2); emitGet(c, 2); bufPushByte(c, 0xA0); bufPushByte(c, 0x0F);
+                    bufPushByte(c, 0x0B);
+                    // Scale a -> (48, 5), b -> (49, 6); sc = ea + eb; ac = abs(c)
+                    emitScaleInput(0, 3, 48, 5);
+                    emitScaleInput(1, 4, 49, 6);
+                    emitGet(c, 48); emitGet(c, 49); bufPushByte(c, 0x6A); emitSet(c, 50);
+                    emitGet(c, 2); bufPushByte(c, 0x99); emitSet(c, 7);
+                    // Scale c -> cp (local 8)
+                    emitGet(c, 50); bufPushByte(c, 0x45);
+                    bufPushByte(c, 0x04); bufPushByte(c, 0x40);
+                    emitGet(c, 2); emitSet(c, 8);
+                    bufPushByte(c, 0x05);
+                    emitGet(c, 50); emitI32Const(c, 768); bufPushByte(c, 0x46);
+                    bufPushByte(c, 0x04); bufPushByte(c, 0x40);
+                    emitGet(c, 7); emitF64Pow2(c, 255); bufPushByte(c, 0x64);
+                    bufPushByte(c, 0x04); bufPushByte(c, 0x40); emitGet(c, 2); bufPushByte(c, 0x0F); bufPushByte(c, 0x0B);
+                    emitGet(c, 2); emitF64Pow2(c, 768); bufPushByte(c, 0xA2); emitSet(c, 8);
+                    bufPushByte(c, 0x05);
+                    emitGet(c, 50); emitI32Const(c, 1536); bufPushByte(c, 0x46);
+                    bufPushByte(c, 0x04); bufPushByte(c, 0x40);
+                    emitGet(c, 7); emitF64Pow2(c, -512); bufPushByte(c, 0x66);
+                    bufPushByte(c, 0x04); bufPushByte(c, 0x40); emitGet(c, 2); bufPushByte(c, 0x0F); bufPushByte(c, 0x0B);
+                    emitGet(c, 2); emitF64Pow2(c, 768); bufPushByte(c, 0xA2); emitF64Pow2(c, 768); bufPushByte(c, 0xA2); emitSet(c, 8);
+                    bufPushByte(c, 0x05);
+                    emitGet(c, 50); emitI32Const(c, -768); bufPushByte(c, 0x46);
+                    bufPushByte(c, 0x04); bufPushByte(c, 0x40);
+                    emitGet(c, 7); emitF64Pow2(c, -254); bufPushByte(c, 0x66);
+                    bufPushByte(c, 0x04); bufPushByte(c, 0x7C);
+                    emitGet(c, 2); emitF64Pow2(c, -768); bufPushByte(c, 0xA2);
+                    bufPushByte(c, 0x05); emitScaleUnderflowC(); bufPushByte(c, 0x0B); emitSet(c, 8);
+                    bufPushByte(c, 0x05);
+                    emitGet(c, 7); emitF64Pow2(c, 514); bufPushByte(c, 0x66);
+                    bufPushByte(c, 0x04); bufPushByte(c, 0x7C);
+                    emitGet(c, 2); emitF64Pow2(c, -768); bufPushByte(c, 0xA2); emitF64Pow2(c, -768); bufPushByte(c, 0xA2);
+                    bufPushByte(c, 0x05); emitScaleUnderflowC(); bufPushByte(c, 0x0B); emitSet(c, 8);
+                    bufPushByte(c, 0x0B); bufPushByte(c, 0x0B); bufPushByte(c, 0x0B); bufPushByte(c, 0x0B);
+                    // TwoProd(ap=5, bp=6) -> (ph=15, pl=16)
+                    emitDekkerSplit(5, 9, 10, 11);
+                    emitDekkerSplit(6, 12, 13, 14);
+                    emitGet(c, 5); emitGet(c, 6); bufPushByte(c, 0xA2); emitSet(c, 15);
+                    emitGet(c, 10); emitGet(c, 13); bufPushByte(c, 0xA2); emitGet(c, 15); bufPushByte(c, 0xA1);
+                    emitGet(c, 10); emitGet(c, 14); bufPushByte(c, 0xA2); bufPushByte(c, 0xA0);
+                    emitGet(c, 11); emitGet(c, 13); bufPushByte(c, 0xA2); bufPushByte(c, 0xA0);
+                    emitGet(c, 11); emitGet(c, 14); bufPushByte(c, 0xA2); bufPushByte(c, 0xA0);
+                    emitSet(c, 16);
+                    // 3-term TwoSum & reduction -> (hi1=27, loFin=29, loTiny=30)
+                    emitWgcTwoSum(c, 15, 8, 17, 23, 18);
+                    emitWgcTwoSum(c, 16, 18, 19, 23, 20);
+                    emitWgcTwoSum(c, 17, 19, 21, 23, 22);
+                    emitWgcTwoSum(c, 22, 20, 25, 23, 26);
+                    emitWgcTwoSum(c, 21, 25, 27, 23, 28);
+                    emitWgcTwoSum(c, 28, 26, 29, 23, 30);
+                    // T (31) = (sc == 768 ? 2^-254 : 2^514)
+                    emitGet(c, 50); emitI32Const(c, 768); bufPushByte(c, 0x46);
+                    bufPushByte(c, 0x04); bufPushByte(c, 0x7C); emitF64Pow2(c, -254); bufPushByte(c, 0x05); emitF64Pow2(c, 514); bufPushByte(c, 0x0B);
+                    emitSet(c, 31);
+                    // sub (51)
+                    emitGet(c, 50); emitI32Const(c, 0); bufPushByte(c, 0x4A);
+                    emitGet(c, 27); emitF64Const(c, 0.0); bufPushByte(c, 0x62); bufPushByte(c, 0x71);
+                    bufPushByte(c, 0x04); bufPushByte(c, 0x7F);
+                    emitGet(c, 27); bufPushByte(c, 0x99); emitGet(c, 31); bufPushByte(c, 0x63);
+                    emitGet(c, 27); bufPushByte(c, 0x99); emitGet(c, 31); bufPushByte(c, 0x61);
+                    emitGet(c, 27); emitF64Const(c, 0.0); bufPushByte(c, 0x64);
+                    bufPushByte(c, 0x04); bufPushByte(c, 0x7F);
+                    emitGet(c, 29); emitF64Const(c, 0.0); bufPushByte(c, 0x63);
+                    bufPushByte(c, 0x05);
+                    emitGet(c, 29); emitF64Const(c, 0.0); bufPushByte(c, 0x64);
+                    bufPushByte(c, 0x0B);
+                    bufPushByte(c, 0x71); bufPushByte(c, 0x72);
+                    bufPushByte(c, 0x05); emitI32Const(c, 0); bufPushByte(c, 0x0B);
+                    emitSet(c, 51);
+                    // if (sub) D-trick else r = hi1 + rto_f64(loFin, loTiny)
+                    emitGet(c, 51); bufPushByte(c, 0x04); bufPushByte(c, 0x40);
+                    emitGet(c, 27); emitF64Const(c, 0.0); bufPushByte(c, 0x64);
+                    bufPushByte(c, 0x04); bufPushByte(c, 0x7C); emitGet(c, 31); bufPushByte(c, 0x05); emitGet(c, 31); bufPushByte(c, 0x9A); bufPushByte(c, 0x0B);
+                    emitSet(c, 32);
+                    emitWgcTwoSum(c, 32, 27, 33, 23, 34);
+                    emitWgcTwoSum(c, 34, 29, 35, 23, 36);
+                    emitWgcTwoSum(c, 30, 36, 37, 23, 38);
+                    emitWgcTwoSum(c, 35, 37, 39, 23, 40);
+                    emitWgcTwoSum(c, 40, 38, 41, 23, 42);
+                    emitWgcTwoSum(c, 39, 41, 43, 23, 44);
+                    emitWgcTwoSum(c, 44, 42, 45, 23, 46);
+                    emitGet(c, 43);
+                    emitGet(c, 45); emitF64Const(c, 0.0); bufPushByte(c, 0x62);
+                    bufPushByte(c, 0x04); bufPushByte(c, 0x7C); emitGet(c, 45); bufPushByte(c, 0x05); emitGet(c, 46); bufPushByte(c, 0x0B);
+                    emitCall(c, rtoFn); emitSet(c, 47);
+                    emitGet(c, 33); emitGet(c, 47); bufPushByte(c, 0xA0); emitGet(c, 32); bufPushByte(c, 0xA1); emitTee(c, 24);
+                    emitF64Const(c, 0.0); bufPushByte(c, 0x61);
+                    emitGet(c, 27); emitF64Const(c, 0.0); bufPushByte(c, 0x63); bufPushByte(c, 0x71);
+                    bufPushByte(c, 0x04); bufPushByte(c, 0x40); emitF64Const(c, -0.0); emitSet(c, 24); bufPushByte(c, 0x0B);
+                    bufPushByte(c, 0x05);
+                    emitGet(c, 27); emitGet(c, 29); emitGet(c, 30); emitCall(c, rtoFn); bufPushByte(c, 0xA0); emitSet(c, 24);
+                    bufPushByte(c, 0x0B);
+                    // Unscale r by 2^-sc
+                    emitGet(c, 50); bufPushByte(c, 0x45);
+                    bufPushByte(c, 0x04); bufPushByte(c, 0x7C); emitGet(c, 24);
+                    bufPushByte(c, 0x05);
+                    emitGet(c, 50); emitI32Const(c, 768); bufPushByte(c, 0x46);
+                    bufPushByte(c, 0x04); bufPushByte(c, 0x7C); emitGet(c, 24); emitF64Pow2(c, -768); bufPushByte(c, 0xA2);
+                    bufPushByte(c, 0x05);
+                    emitGet(c, 50); emitI32Const(c, 1536); bufPushByte(c, 0x46);
+                    bufPushByte(c, 0x04); bufPushByte(c, 0x7C); emitGet(c, 24); emitF64Pow2(c, -768); bufPushByte(c, 0xA2); emitF64Pow2(c, -768); bufPushByte(c, 0xA2);
+                    bufPushByte(c, 0x05);
+                    emitGet(c, 50); emitI32Const(c, -768); bufPushByte(c, 0x46);
+                    bufPushByte(c, 0x04); bufPushByte(c, 0x7C); emitGet(c, 24); emitF64Pow2(c, 768); bufPushByte(c, 0xA2);
+                    bufPushByte(c, 0x05);
+                    emitGet(c, 24); emitF64Pow2(c, 768); bufPushByte(c, 0xA2); emitF64Pow2(c, 768); bufPushByte(c, 0xA2);
+                    bufPushByte(c, 0x0B); bufPushByte(c, 0x0B); bufPushByte(c, 0x0B); bufPushByte(c, 0x0B)
+                })
             } else {
                 0
             };
@@ -1121,11 +708,10 @@ pub def getOrCreateTopFnThunk(wm: WgcModule, fnName: String, fd: FunDef): (Int, 
                     let targetFidx = match mapGet(wm.wmFnIdxMap, fnName) { Some(fi) -> fi, None -> 0 };
                     let c = bufNew();
                     let nParams = listLen(pWts);
-                    let i = cellNew(0);
-                    while (cellGet(i) < nParams) {
-                        bufPushByte(c, 0x20);
-                        emitUleb(c, cellGet(i) + 1); // param 0 is $env, forward params 1..n
-                        cellSet(i, cellGet(i) + 1)
+                    let i = cell 0;
+                    while (@i < nParams) {
+                        emitGet(c, @i + 1); // param 0 is $env, forward params 1..n
+                        i <- @i + 1
                     };
                     bufPushByte(c, 0x12); // return_call targetFidx
                     emitUleb(c, targetFidx);

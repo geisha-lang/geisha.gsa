@@ -10,8 +10,8 @@
 
 use std.option.{Option, Some, None}
 use std.result.{Result, Ok, Err}
-use std.list.{listRev, listAppend, listLen}
-use std.control.{fmap}
+use std.list.{listRev, listAppend, listLen, listMap}
+use std.control.{fmap, Foldable, forEach, foldl, any}
 use std.str.{strJoin, strSplitChar, strStartsWith, strEndsWith}
 use std.path.{pathJoin, pathStem, pathDirname, pathBasename}
 use std.map.{Map, mapNew, mapGet, mapInsert, mapContains, mapRemove, mapKeys}
@@ -37,7 +37,9 @@ use ast.{
     Def, MkDef, AttrExport, hasAttrOpaque, UseSpec, useSpecLocalName,
     UseItem, UseSingle, UseMulti, UseGlob, UseAlias,
     ModuleItem, ModDef, ModUse, ModSub, ModDecl,
-    listContainsStr, addUniqueStr
+    listContainsStr, addUniqueStr,
+    patBoundNames,
+    Plate, eachChild, anyChild, mapChildren
 }
 use parser.{parseFileModuleInFile, defContainsTry, desugarTryInDef}
 use infer.preludePrimSpecs
@@ -82,39 +84,39 @@ def defaultRootPkg(srcRoots: List String): PkgSpec = MkPkgSpec {
 extern "gs_sys_realpath" def c_loader_realpath(path: String): Option Ptr
 extern "free" def c_loader_free(p: Ptr): Void
 
-def gLoaderOverlays: Cell (Map String String) = cellNew(mapNew())
-def gLoaderLastExports: Cell (Map String NameInfo) = cellNew(mapNew())
+def gLoaderOverlays: Cell (Map String String) = cell mapNew()
+def gLoaderLastExports: Cell (Map String NameInfo) = cell mapNew()
 
-pub def loaderLastPublicExports(): Map String NameInfo = cellGet(gLoaderLastExports)
+pub def loaderLastPublicExports(): Map String NameInfo = @gLoaderLastExports
 
 def normalizeOverlayPath(path: String): String = {
     let n = strLen(path);
     let b = bufNew();
-    let i = cellNew(0);
-    let prevSlash = cellNew(false);
+    let i = cell 0;
+    let prevSlash = cell false;
     // Preserve leading `//` for UNC paths
     if (n >= 2 && (strByteAt(path, 0) == 47 || strByteAt(path, 0) == 92) && (strByteAt(path, 1) == 47 || strByteAt(path, 1) == 92)) {
         bufPushStr(b, "//");
-        cellSet(i, 2);
-        cellSet(prevSlash, true)
-    } else ();
-    while (cellGet(i) < n) {
-        let idx = cellGet(i);
+        i <- 2;
+        prevSlash <- true
+    };
+    while (@i < n) {
+        let idx = @i;
         let ch0 = strByteAt(path, idx);
         let ch = if (ch0 == 92) 47 else ch0;
         if (ch == 47) {
-            if (!cellGet(prevSlash)) {
+            if (!@prevSlash) {
                 bufPushByte(b, 47);
-                cellSet(prevSlash, true)
-            } else ();
-            cellSet(i, idx + 1)
-        } else if (ch == 46 && idx + 1 < n && (strByteAt(path, idx + 1) == 47 || strByteAt(path, idx + 1) == 92) && (idx == 0 || cellGet(prevSlash))) {
+                prevSlash <- true
+            };
+            i <- idx + 1
+        } else if (ch == 46 && idx + 1 < n && (strByteAt(path, idx + 1) == 47 || strByteAt(path, idx + 1) == 92) && (idx == 0 || @prevSlash)) {
             // Skip `./` segments
-            cellSet(i, idx + 2)
+            i <- idx + 2
         } else {
             bufPushByte(b, ch);
-            cellSet(prevSlash, false);
-            cellSet(i, idx + 1)
+            prevSlash <- false;
+            i <- idx + 1
         }
     };
     bufToString(b)
@@ -141,21 +143,21 @@ pub def loaderCanonicalPath(path: String): String =
     normalizeOverlayPath(resolveRealPathRec(path))
 
 pub def loaderClearOverlays(): Void =
-    cellSet(gLoaderOverlays, mapNew())
+    gLoaderOverlays <- mapNew()
 
 pub def loaderSetOverlay(path: String, src: String): Void =
-    mapInsert(cellGet(gLoaderOverlays), loaderCanonicalPath(path), src)
+    mapInsert(@gLoaderOverlays, loaderCanonicalPath(path), src)
 
 pub def loaderRemoveOverlay(path: String): Void = {
-    let _ = mapRemove(cellGet(gLoaderOverlays), loaderCanonicalPath(path));
+    let _ = mapRemove(@gLoaderOverlays, loaderCanonicalPath(path));
     ()
 }
 
 def overlayFileExists(path: String): Bool =
-    mapContains(cellGet(gLoaderOverlays), loaderCanonicalPath(path)) || fileExists(path)
+    mapContains(@gLoaderOverlays, loaderCanonicalPath(path)) || fileExists(path)
 
 def overlayReadFile(path: String): Result String String =
-    match mapGet(cellGet(gLoaderOverlays), loaderCanonicalPath(path)) {
+    match mapGet(@gLoaderOverlays, loaderCanonicalPath(path)) {
         Some(src) -> Ok(src),
         None -> readFile(path),
     }
@@ -188,26 +190,26 @@ def extractModuleItems(
     items: List ModuleItem,
     inlineOut: Cell (List LoadedMod)
 ): (List (Visibility, Def), List (Visibility, UseItem), List String) = {
-    let defsRev = cellNew(Nil);
-    let impsRev = cellNew(Nil);
-    let subs = cellNew(Nil);
-    let cur = cellNew(items);
+    let defsRev = cell Nil;
+    let impsRev = cell Nil;
+    let subs = cell Nil;
+    let cur = cell items;
     let curKey = strJoin(modPath, ".");
 
-    while (match cellGet(cur) { Nil -> false, _ -> true }) {
-        match cellGet(cur) {
+    while (match @cur { Nil -> false, _ -> true }) {
+        match @cur {
             Cons(ModDef(vis, d), r) -> {
-                cellSet(defsRev, Cons((vis, d), cellGet(defsRev)));
-                cellSet(cur, r)
+                defsRev <- Cons((vis, d), @defsRev);
+                cur <- r
             },
             Cons(ModUse(vis, u), r) -> {
-                cellSet(impsRev, Cons((vis, u), cellGet(impsRev)));
-                cellSet(cur, r)
+                impsRev <- Cons((vis, u), @impsRev);
+                cur <- r
             },
             Cons(ModDecl(_, childName), r) -> {
                 let childKey = joinKeyPrefix(curKey, childName);
-                cellSet(subs, addUniqueStr(cellGet(subs), childKey));
-                cellSet(cur, r)
+                subs <- addUniqueStr(@subs, childKey);
+                cur <- r
             },
             Cons(ModSub(_, subName, subItems, _), r) -> {
                 let subPath = listAppend(modPath, [subName]);
@@ -221,14 +223,14 @@ def extractModuleItems(
                     imports: sImps,
                     submodules: sSubs,
                 };
-                cellSet(inlineOut, listAppend(cellGet(inlineOut), [subLoaded]));
-                cellSet(subs, addUniqueStr(cellGet(subs), subKey));
-                cellSet(cur, r)
+                inlineOut <- listAppend(@inlineOut, [subLoaded]);
+                subs <- addUniqueStr(@subs, subKey);
+                cur <- r
             },
             Nil -> (),
         }
     };
-    (listRev(cellGet(defsRev)), listRev(cellGet(impsRev)), cellGet(subs))
+    (listRev(@defsRev), listRev(@impsRev), @subs)
 }
 
 def resolveModFilePathInDir(srcRoot: String, segs: List String): Option String = match segs {
@@ -240,21 +242,21 @@ def resolveModFilePathInDir(srcRoot: String, segs: List String): Option String =
         } else None
     },
     _ -> {
-        let cur = cellNew(segs);
-        let p = cellNew(srcRoot);
-        while (match cellGet(cur) { Nil -> false, _ -> true }) {
-            match cellGet(cur) {
+        let cur = cell segs;
+        let p = cell srcRoot;
+        while (match @cur { Nil -> false, _ -> true }) {
+            match @cur {
                 Cons(s, r) -> {
-                    cellSet(p, pathJoin(cellGet(p), s));
-                    cellSet(cur, r)
+                    p <- pathJoin(@p, s);
+                    cur <- r
                 },
                 Nil -> (),
             }
         };
-        let directFile = cellGet(p) + ".gsa";
+        let directFile = @p + ".gsa";
         if (overlayFileExists(directFile)) Some(directFile)
         else {
-            let modFile = pathJoin(cellGet(p), "mod.gsa");
+            let modFile = pathJoin(@p, "mod.gsa");
             if (overlayFileExists(modFile)) {
                 diagEmitWarn("warning[deprecated]: directory module '" + modFile + "' ('mod.gsa') is deprecated\n  hint: use path-as-module ('foo/bar.gsa' or umbrella 'foo.gsa' + 'foo/*.gsa') instead");
                 Some(modFile)
@@ -323,7 +325,7 @@ def loadCanonicalFileModRec(
         let fid = diagRegisterFile(fpath, src);
         let keySegs = if (canonicalKey == "") Nil else strSplitChar(canonicalKey, '.');
         let fm = parseFileModuleInFile(src, keySegs, fid)?;
-        let inlines: Cell (List LoadedMod) = cellNew(Nil);
+        let inlines: Cell (List LoadedMod) = cell Nil;
         let (defs, imps, subs) = extractModuleItems(pkg.pkgId, keySegs, fm.items, inlines);
         let loaded = MkLoadedMod {
             key: canonicalKey,
@@ -336,17 +338,10 @@ def loadCanonicalFileModRec(
         mapInsert(cache, canonicalKey, loaded);
         vecPush(orderKeys, canonicalKey);
 
-        let curInl = cellNew(cellGet(inlines));
-        while (match cellGet(curInl) { Nil -> false, _ -> true }) {
-            match cellGet(curInl) {
-                Cons(im, r) -> {
-                    mapInsert(cache, im.key, im);
-                    vecPush(orderKeys, im.key);
-                    cellSet(curInl, r)
-                },
-                Nil -> (),
-            }
-        };
+        forEach(@inlines, (im: LoadedMod) -> {
+            mapInsert(cache, im.key, im);
+            vecPush(orderKeys, im.key)
+        });
 
         loadExplicitSubmodules(pkg, subs, pkgMap, cache, orderKeys, Cons(canonicalKey, loadingStack))
     }
@@ -382,168 +377,64 @@ def moduleUsesTry(defs: List (Visibility, Def)): Bool = match defs {
 }
 
 def typeUsesAnyName(ty: Type, names: List String): Bool = match ty {
-    TyVoid -> false,
-    TyVar(_) -> false,
     TyCon(n) -> listContainsStr(names, n),
-    TyArr(m, ps, ret) -> typeUsesAnyName(m, names) || typeListUsesAnyName(ps, names) || typeUsesAnyName(ret, names),
-    TyTuple(es) -> typeListUsesAnyName(es, names),
-    TyComp(b, a) -> typeUsesAnyName(b, names) || typeUsesAnyName(a, names),
-}
-
-def typeListUsesAnyName(ts: List Type, names: List String): Bool = match ts {
-    Nil -> false,
-    Cons(h, r) -> if (typeUsesAnyName(h, names)) true else typeListUsesAnyName(r, names),
+    _ -> anyChild(ty, c -> typeUsesAnyName(c, names)),
 }
 
 def schemeUsesAnyName(scm: Scheme, names: List String): Bool = match scm {
     ScmSlot -> false,
     ScmMono(t) -> typeUsesAnyName(t, names),
     ScmPoly(_, t) -> typeUsesAnyName(t, names),
-    ScmPolyConstrained(_, cs, t) -> constraintListUsesAnyName(cs, names) || typeUsesAnyName(t, names),
-}
-
-def constraintListUsesAnyName(cs: List ConstraintSpec, names: List String): Bool = match cs {
-    Nil -> false,
-    Cons(c, r) -> if (typeListUsesAnyName(c.typeArgs, names)) true else constraintListUsesAnyName(r, names),
+    ScmPolyConstrained(_, cs, t) ->
+        any(cs, (c: ConstraintSpec) -> any(c.typeArgs, a -> typeUsesAnyName(a, names)))
+        || typeUsesAnyName(t, names),
 }
 
 def patUsesAnyName(p: Pattern, names: List String): Bool = match p {
     PatVar(n, _) -> listContainsStr(names, n),
-    PatWild -> false,
-    PatLit(_) -> false,
-    PatTuple(ps) -> patListUsesAnyName(ps, names),
-    PatCtor(n, ps) -> listContainsStr(names, n) || patListUsesAnyName(ps, names),
-    PatStruct(n, fs) -> listContainsStr(names, n) || patStructFieldsUseAnyName(fs, names),
-}
-
-def patListUsesAnyName(ps: List Pattern, names: List String): Bool = match ps {
-    Nil -> false,
-    Cons(h, r) -> if (patUsesAnyName(h, names)) true else patListUsesAnyName(r, names),
-}
-
-def patStructFieldsUseAnyName(fs: List (String, Pattern, Span, Bool), names: List String): Bool = match fs {
-    Nil -> false,
-    Cons((_, p, _, _), r) -> if (patUsesAnyName(p, names)) true else patStructFieldsUseAnyName(r, names),
+    PatTuple(ps) -> any(ps, sub -> patUsesAnyName(sub, names)),
+    PatCtor(n, ps) -> listContainsStr(names, n) || any(ps, sub -> patUsesAnyName(sub, names)),
+    PatStruct(n, fs) -> listContainsStr(names, n) || any(fs, entry -> { let (_, sub, _, _) = entry; patUsesAnyName(sub, names) }),
+    _ -> false,
 }
 
 def formUsesAnyName(f: Form, names: List String): Bool = {
-    let annHit = match f.annot {
-        Some(s) -> schemeUsesAnyName(s, names),
-        None -> false,
-    };
-    if (annHit) true
-    else match f.node {
-        ExLit(_) -> false,
-        ExVar(n) -> listContainsStr(names, n),
-        ExTuple(es) -> formListUsesAnyName(es, names),
-        ExList(es) -> formListUsesAnyName(es, names),
-        ExBlock(es) -> formListUsesAnyName(es, names),
-        ExStructInit(n, fs) -> listContainsStr(names, n) || namedFormListUsesAnyName(fs, names),
-        ExApply(c, args) -> formUsesAnyName(c, names) || formListUsesAnyName(args, names),
-        ExAbs(ps, retOpt, b) -> {
-            let retHit = match retOpt { Some(rt) -> typeUsesAnyName(rt, names), None -> false };
-            retHit || varDeclListUsesAnyName(ps, names) || formUsesAnyName(b, names)
-        },
-        ExBin(_, l, r) -> formUsesAnyName(l, names) || formUsesAnyName(r, names),
-        ExUn(_, e) -> formUsesAnyName(e, names),
-        ExLet(vd, v, b) -> schemeUsesAnyName(vd.vscm, names) || formUsesAnyName(v, names) || formUsesAnyName(b, names),
-        ExIf(c, t, e) -> formUsesAnyName(c, names) || formUsesAnyName(t, names) || formUsesAnyName(e, names),
-        ExWhile(c, b) -> formUsesAnyName(c, names) || formUsesAnyName(b, names),
-        ExMatch(s, arms) -> formUsesAnyName(s, names) || matchArmListUsesAnyName(arms, names),
-        ExField(e, _) -> formUsesAnyName(e, names),
-        ExTry(e) -> formUsesAnyName(e, names),
-        ExContract(fc, b) ->
-            spannedFormListUsesAnyName(fc.fcRequires, names)
-            || ensuresListUsesAnyName(fc.fcEnsures, names)
-            || spannedFormListUsesAnyName(fc.fcDecreases, names)
-            || formUsesAnyName(b, names),
-        ExLoopContract(invs, decs, b) ->
-            spannedFormListUsesAnyName(invs, names)
-            || spannedFormListUsesAnyName(decs, names)
-            || formUsesAnyName(b, names),
-    }
-}
-
-def formListUsesAnyName(fs: List Form, names: List String): Bool = match fs {
-    Nil -> false,
-    Cons(h, r) -> if (formUsesAnyName(h, names)) true else formListUsesAnyName(r, names),
-}
-
-def namedFormListUsesAnyName(fs: List (String, Form), names: List String): Bool = match fs {
-    Nil -> false,
-    Cons((_, h), r) -> if (formUsesAnyName(h, names)) true else namedFormListUsesAnyName(r, names),
-}
-
-def varDeclListUsesAnyName(ps: List VarDecl, names: List String): Bool = match ps {
-    Nil -> false,
-    Cons(vd, r) -> if (schemeUsesAnyName(vd.vscm, names)) true else varDeclListUsesAnyName(r, names),
-}
-
-def matchArmListUsesAnyName(arms: List MatchArm, names: List String): Bool = match arms {
-    Nil -> false,
-    Cons(a, r) -> {
-        let gHit = match a.guard { Some(g) -> formUsesAnyName(g, names), None -> false };
-        if (patUsesAnyName(a.pat, names) || gHit || formUsesAnyName(a.body, names)) true
-        else matchArmListUsesAnyName(r, names)
-    },
-}
-
-def spannedFormListUsesAnyName(fs: List (Span, Form), names: List String): Bool = match fs {
-    Nil -> false,
-    Cons((_, h), r) -> if (formUsesAnyName(h, names)) true else spannedFormListUsesAnyName(r, names),
-}
-
-def ensuresListUsesAnyName(es: List EnsuresClause, names: List String): Bool = match es {
-    Nil -> false,
-    Cons(e, r) -> if (formUsesAnyName(e.ecExpr, names)) true else ensuresListUsesAnyName(r, names),
-}
-
-def fieldDeclListUsesAnyName(fs: List FieldDecl, names: List String): Bool = match fs {
-    Nil -> false,
-    Cons(fd, r) -> if (typeUsesAnyName(fd.fty, names)) true else fieldDeclListUsesAnyName(r, names),
-}
-
-def variantListUsesAnyName(vs: List VariantDef, names: List String): Bool = match vs {
-    Nil -> false,
-    Cons(v, r) -> {
-        let hit = match v.vbody {
-            VarUnit -> false,
-            VarTuple(fs) -> fieldDeclListUsesAnyName(fs, names),
-            VarStruct(fs) -> fieldDeclListUsesAnyName(fs, names),
+    let localHit = (match f.annot { Some(s) -> schemeUsesAnyName(s, names), None -> false })
+        || match f.node {
+            ExVar(n) -> listContainsStr(names, n),
+            ExStructInit(n, _) -> listContainsStr(names, n),
+            ExAbs(ps, retOpt, _) ->
+                (match retOpt { Some(rt) -> typeUsesAnyName(rt, names), None -> false })
+                || any(ps, (vd: VarDecl) -> schemeUsesAnyName(vd.vscm, names)),
+            ExLet(vd, _, _) -> schemeUsesAnyName(vd.vscm, names),
+            ExMatch(_, arms) -> any(arms, (a: MatchArm) -> patUsesAnyName(a.pat, names)),
+            _ -> false,
         };
-        if (hit) true else variantListUsesAnyName(r, names)
-    },
-}
-
-def methodDeclListUsesAnyName(ms: List MethodDecl, names: List String): Bool = match ms {
-    Nil -> false,
-    Cons(m, r) -> {
-        let defUses = match m.mdefault {
-            Some(body) -> formUsesAnyName(body, names),
-            None -> false,
-        };
-        if (schemeUsesAnyName(m.mty, names) || defUses) true else methodDeclListUsesAnyName(r, names)
-    },
-}
-
-def methodImplListUsesAnyName(ms: List MethodImpl, names: List String): Bool = match ms {
-    Nil -> false,
-    Cons(m, r) -> if (formUsesAnyName(m.implBody, names)) true else methodImplListUsesAnyName(r, names),
+    localHit || anyChild(f, c -> formUsesAnyName(c, names))
 }
 
 def defUsesAnyName(d: Def, names: List String): Bool = match d.item {
     ItForm(f) -> formUsesAnyName(f, names),
     ItExtern(_, scm, _, _) -> schemeUsesAnyName(scm, names),
     ItAlias(_, scm) -> schemeUsesAnyName(scm, names),
-    ItAlg(_, vs) -> variantListUsesAnyName(vs, names),
-    ItConcept(_, supers, _, ms) -> constraintListUsesAnyName(supers, names) || methodDeclListUsesAnyName(ms, names),
-    ItInstance(_, tys, cs, ms) -> typeListUsesAnyName(tys, names) || constraintListUsesAnyName(cs, names) || methodImplListUsesAnyName(ms, names),
+    ItAlg(_, vs) -> any(vs, (v: VariantDef) -> match v.vbody {
+        VarUnit -> false,
+        VarTuple(fs) -> any(fs, (fd: FieldDecl) -> typeUsesAnyName(fd.fty, names)),
+        VarStruct(fs) -> any(fs, (fd: FieldDecl) -> typeUsesAnyName(fd.fty, names)),
+    }),
+    ItConcept(_, supers, _, ms) ->
+        any(supers, (c: ConstraintSpec) -> any(c.typeArgs, a -> typeUsesAnyName(a, names)))
+        || any(ms, (m: MethodDecl) ->
+            schemeUsesAnyName(m.mty, names)
+            || match m.mdefault { Some(body) -> formUsesAnyName(body, names), None -> false }),
+    ItInstance(_, tys, cs, ms) ->
+        any(tys, t -> typeUsesAnyName(t, names))
+        || any(cs, (c: ConstraintSpec) -> any(c.typeArgs, a -> typeUsesAnyName(a, names)))
+        || any(ms, (m: MethodImpl) -> formUsesAnyName(m.implBody, names)),
 }
 
-def moduleDefsUseAnyName(defs: List (Visibility, Def), names: List String): Bool = match defs {
-    Nil -> false,
-    Cons((_, d), r) -> if (defUsesAnyName(d, names)) true else moduleDefsUseAnyName(r, names),
-}
+def moduleDefsUseAnyName(defs: List (Visibility, Def), names: List String): Bool =
+    any(defs, entry -> { let (_, d) = entry; defUsesAnyName(d, names) })
 
 def moduleDefinesTypeName(defs: List (Visibility, Def), target: String): Bool = match defs {
     Nil -> false,
@@ -574,158 +465,39 @@ def collectExprChainsInForm(f: Form, bound: List String, out: Cell (List (List S
     ExField(base, fname) -> match flattenFieldChainPlain(base) {
         Some((root, segs0)) -> {
             if (!listContainsStr(bound, root)) {
-                let fullChain = Cons(root, listAppend(segs0, [fname]));
-                let modPrefix = listInit(fullChain);
+                let modPrefix = listInit(Cons(root, listAppend(segs0, [fname])));
                 match modPrefix {
                     Nil -> (),
-                    _ -> cellSet(out, Cons(modPrefix, cellGet(out))),
+                    _ -> out <- Cons(modPrefix, @out),
                 }
-            } else ()
+            }
         },
         None -> collectExprChainsInForm(base, bound, out),
     },
-    ExTuple(es) -> collectExprChainsInList(es, bound, out),
-    ExList(es) -> collectExprChainsInList(es, bound, out),
-    ExBlock(es) -> collectExprChainsInList(es, bound, out),
-    ExStructInit(_, fs) -> {
-        let cur = cellNew(fs);
-        while (match cellGet(cur) { Nil -> false, _ -> true }) {
-            match cellGet(cur) {
-                Cons((_, vf), r) -> { collectExprChainsInForm(vf, bound, out); cellSet(cur, r) },
-                Nil -> (),
-            }
-        }
-    },
-    ExApply(c, args) -> {
-        collectExprChainsInForm(c, bound, out);
-        collectExprChainsInList(args, bound, out)
-    },
-    ExBin(_, l, r) -> {
-        collectExprChainsInForm(l, bound, out);
-        collectExprChainsInForm(r, bound, out)
-    },
-    ExUn(_, e) -> collectExprChainsInForm(e, bound, out),
-    ExTry(e) -> collectExprChainsInForm(e, bound, out),
-    ExIf(c, t, e) -> {
-        collectExprChainsInForm(c, bound, out);
-        collectExprChainsInForm(t, bound, out);
-        collectExprChainsInForm(e, bound, out)
-    },
-    ExWhile(c, b) -> {
-        collectExprChainsInForm(c, bound, out);
-        collectExprChainsInForm(b, bound, out)
-    },
     ExContract(fc, body) -> {
-        let cr = cellNew(fc.fcRequires);
-        while (match cellGet(cr) { Nil -> false, _ -> true }) {
-            match cellGet(cr) {
-                Cons((_, e), r) -> { collectExprChainsInForm(e, bound, out); cellSet(cr, r) },
-                Nil -> (),
-            }
-        };
-        let cd = cellNew(fc.fcDecreases);
-        while (match cellGet(cd) { Nil -> false, _ -> true }) {
-            match cellGet(cd) {
-                Cons((_, e), r) -> { collectExprChainsInForm(e, bound, out); cellSet(cd, r) },
-                Nil -> (),
-            }
-        };
-        let ce = cellNew(fc.fcEnsures);
-        while (match cellGet(ce) { Nil -> false, _ -> true }) {
-            match cellGet(ce) {
-                Cons(ec, r) -> {
-                    let eb = match ec.ecBind { Some(bn) -> addUniqueStr(bound, bn), None -> bound };
-                    collectExprChainsInForm(ec.ecExpr, eb, out);
-                    cellSet(ce, r)
-                },
-                Nil -> (),
-            }
-        };
+        forEach(fc.fcRequires, entry -> { let (_, e) = entry; collectExprChainsInForm(e, bound, out) });
+        forEach(fc.fcDecreases, entry -> { let (_, e) = entry; collectExprChainsInForm(e, bound, out) });
+        forEach(fc.fcEnsures, (ec: EnsuresClause) -> {
+            let eb = match ec.ecBind { Some(bn) -> addUniqueStr(bound, bn), None -> bound };
+            collectExprChainsInForm(ec.ecExpr, eb, out)
+        });
         collectExprChainsInForm(body, bound, out)
     },
-    ExLoopContract(invs, decs, body) -> {
-        let ci = cellNew(invs);
-        while (match cellGet(ci) { Nil -> false, _ -> true }) {
-            match cellGet(ci) {
-                Cons((_, e), r) -> { collectExprChainsInForm(e, bound, out); cellSet(ci, r) },
-                Nil -> (),
-            }
-        };
-        let cd = cellNew(decs);
-        while (match cellGet(cd) { Nil -> false, _ -> true }) {
-            match cellGet(cd) {
-                Cons((_, e), r) -> { collectExprChainsInForm(e, bound, out); cellSet(cd, r) },
-                Nil -> (),
-            }
-        };
-        collectExprChainsInForm(body, bound, out)
-    },
-    ExAbs(ps, _, body) -> {
-        let nb = cellNew(bound);
-        let cur = cellNew(ps);
-        while (match cellGet(cur) { Nil -> false, _ -> true }) {
-            match cellGet(cur) {
-                Cons(vd, r) -> { cellSet(nb, addUniqueStr(cellGet(nb), vd.vname)); cellSet(cur, r) },
-                Nil -> (),
-            }
-        };
-        collectExprChainsInForm(body, cellGet(nb), out)
-    },
+    ExAbs(ps, _, body) ->
+        collectExprChainsInForm(body, foldl(ps, bound, (acc, vd: VarDecl) -> addUniqueStr(acc, vd.vname)), out),
     ExLet(vd, val, body) -> {
         collectExprChainsInForm(val, bound, out);
         collectExprChainsInForm(body, addUniqueStr(bound, vd.vname), out)
     },
     ExMatch(scrut, arms) -> {
         collectExprChainsInForm(scrut, bound, out);
-        let cur = cellNew(arms);
-        while (match cellGet(cur) { Nil -> false, _ -> true }) {
-            match cellGet(cur) {
-                Cons(a, r) -> {
-                    let ab = cellNew(bound);
-                    collectPatVars(a.pat, ab);
-                    match a.guard {
-                        Some(g) -> collectExprChainsInForm(g, cellGet(ab), out),
-                        None -> (),
-                    };
-                    collectExprChainsInForm(a.body, cellGet(ab), out);
-                    cellSet(cur, r)
-                },
-                Nil -> (),
-            }
-        }
+        forEach(arms, (a: MatchArm) -> {
+            let ab = patBoundNames(a.pat, bound);
+            forEach(a.guard, g -> collectExprChainsInForm(g, ab, out));
+            collectExprChainsInForm(a.body, ab, out)
+        })
     },
-    _ -> (),
-}
-
-def collectExprChainsInList(es: List Form, bound: List String, out: Cell (List (List String))): Void = match es {
-    Nil -> (),
-    Cons(h, t) -> {
-        collectExprChainsInForm(h, bound, out);
-        collectExprChainsInList(t, bound, out)
-    },
-}
-
-def collectPatVars(p: Pattern, bound: Cell (List String)): Void = match p {
-    PatVar(v, _) -> cellSet(bound, addUniqueStr(cellGet(bound), v)),
-    PatTuple(ps) -> {
-        let c = cellNew(ps);
-        while (match cellGet(c) { Nil -> false, _ -> true }) {
-            match cellGet(c) { Cons(h, r) -> { collectPatVars(h, bound); cellSet(c, r) }, Nil -> () }
-        }
-    },
-    PatCtor(_, ps) -> {
-        let c = cellNew(ps);
-        while (match cellGet(c) { Nil -> false, _ -> true }) {
-            match cellGet(c) { Cons(h, r) -> { collectPatVars(h, bound); cellSet(c, r) }, Nil -> () }
-        }
-    },
-    PatStruct(_, fs) -> {
-        let c = cellNew(fs);
-        while (match cellGet(c) { Nil -> false, _ -> true }) {
-            match cellGet(c) { Cons((_, sp, _, _), r) -> { collectPatVars(sp, bound); cellSet(c, r) }, Nil -> () }
-        }
-    },
-    _ -> (),
+    _ -> eachChild(f, c -> collectExprChainsInForm(c, bound, out)),
 }
 
 def flattenFieldChainPlain(f: Form): Option (String, List String) = match f.node {
@@ -739,7 +511,7 @@ def flattenFieldChainPlain(f: Form): Option (String, List String) = match f.node
 
 def collectCandidateModPathsFromMod(m: LoadedMod): List (List String) = {
     let seen: Map String Bool = mapNew();
-    let acc: Cell (List (List String)) = cellNew(Nil);
+    let acc: Cell (List (List String)) = cell Nil;
 
     let pushCand = (segs: List String) -> match segs {
         Nil -> (),
@@ -747,96 +519,63 @@ def collectCandidateModPathsFromMod(m: LoadedMod): List (List String) = {
             let k = strJoin(segs, ".");
             if (!mapContains(seen, k)) {
                 mapInsert(seen, k, true);
-                cellSet(acc, Cons(segs, cellGet(acc)))
-            } else ()
+                acc <- Cons(segs, @acc)
+            }
         },
     };
 
-    let curImp = cellNew(m.imports);
-    while (match cellGet(curImp) { Nil -> false, _ -> true }) {
-        match cellGet(curImp) {
-            Cons((_, u), r) -> {
-                match u {
-                    UseMulti(p, _) -> pushCand(p),
-                    UseGlob(p) -> pushCand(p),
-                    UseSingle(p, _) -> {
-                        if (listLen(p) >= 2) pushCand(listInit(p)) else ();
-                        pushCand(p)
-                    },
-                    UseAlias(p, _, _) -> {
-                        if (listLen(p) >= 2) pushCand(listInit(p)) else ();
-                        pushCand(p)
-                    },
-                };
-                cellSet(curImp, r)
+    forEach(m.imports, entry -> {
+        let (_, u) = entry;
+        match u {
+            UseMulti(p, _) -> pushCand(p),
+            UseGlob(p) -> pushCand(p),
+            UseSingle(p, _) -> {
+                if (listLen(p) >= 2) pushCand(listInit(p));
+                pushCand(p)
             },
-            Nil -> (),
+            UseAlias(p, _, _) -> {
+                if (listLen(p) >= 2) pushCand(listInit(p));
+                pushCand(p)
+            },
         }
-    };
+    });
 
-    let exprChains: Cell (List (List String)) = cellNew(Nil);
-    let curDef = cellNew(m.defs);
-    while (match cellGet(curDef) { Nil -> false, _ -> true }) {
-        match cellGet(curDef) {
+    let exprChains: Cell (List (List String)) = cell Nil;
+    let curDef = cell m.defs;
+    while (match @curDef { Nil -> false, _ -> true }) {
+        match @curDef {
             Cons((_, d), r) -> {
                 match d.item {
                     ItForm(f) -> collectExprChainsInForm(f, Nil, exprChains),
                     ItConcept(_, _, _, ms) -> {
-                        let cm = cellNew(ms);
-                        while (match cellGet(cm) { Nil -> false, _ -> true }) {
-                            match cellGet(cm) {
-                                Cons(md, rm) -> {
-                                    match md.mdefault {
-                                        Some(body) -> collectExprChainsInForm(body, Nil, exprChains),
-                                        None -> (),
-                                    };
-                                    cellSet(cm, rm)
-                                },
-                                Nil -> (),
+                        forEach(ms, (md: MethodDecl) -> {
+                            match md.mdefault {
+                                Some(body) -> collectExprChainsInForm(body, Nil, exprChains),
+                                None -> (),
                             }
-                        }
+                        })
                     },
                     ItInstance(_, _, _, ms) -> {
-                        let cm = cellNew(ms);
-                        while (match cellGet(cm) { Nil -> false, _ -> true }) {
-                            match cellGet(cm) {
-                                Cons(mi, rm) -> { collectExprChainsInForm(mi.implBody, Nil, exprChains); cellSet(cm, rm) },
-                                Nil -> (),
-                            }
-                        }
+                        forEach(ms, (mi: MethodImpl) -> collectExprChainsInForm(mi.implBody, Nil, exprChains))
                     },
                     _ -> (),
                 };
-                cellSet(curDef, r)
+                curDef <- r
             },
             Nil -> (),
         }
     };
 
-    let curCh = cellNew(cellGet(exprChains));
-    while (match cellGet(curCh) { Nil -> false, _ -> true }) {
-        match cellGet(curCh) {
-            Cons(segs, r) -> {
-                let pre = cellNew(Nil);
-                let cs = cellNew(segs);
-                while (match cellGet(cs) { Nil -> false, _ -> true }) {
-                    match cellGet(cs) {
-                        Cons(s, rs) -> {
-                            let nextPre = listAppend(cellGet(pre), [s]);
-                            cellSet(pre, nextPre);
-                            pushCand(nextPre);
-                            cellSet(cs, rs)
-                        },
-                        Nil -> (),
-                    }
-                };
-                cellSet(curCh, r)
-            },
-            Nil -> (),
-        }
-    };
+    forEach(@exprChains, segs -> {
+        let pre = cell Nil;
+        forEach(segs, s -> {
+            let nextPre = listAppend(@pre, [s]);
+            pre <- nextPre;
+            pushCand(nextPre)
+        })
+    });
 
-    listRev(cellGet(acc))
+    listRev(@acc)
 }
 
 data PendingLoad {
@@ -932,81 +671,74 @@ def loadAllReachableModules(
     libPaths: List String,
     legacyLibRoots: Map String Bool
 ): Result Void String = {
-    let keepGoing = cellNew(true);
-    let errCell: Cell (Option String) = cellNew(None);
+    let keepGoing = cell true;
+    let errCell: Cell (Option String) = cell None;
     let fallbackRoot = match mapGet(pkgMap, "") {
         Some(rp) -> rp,
         None -> defaultRootPkg(Nil),
     };
 
-    while (cellGet(keepGoing) && match cellGet(errCell) { None -> true, Some(_) -> false }) {
-        let pendingRev: Cell (List PendingLoad) = cellNew(Nil);
+    while (@keepGoing && match @errCell { None -> true, Some(_) -> false }) {
+        let pendingRev: Cell (List PendingLoad) = cell Nil;
         let queuedKeys: Map String Bool = mapNew();
         let n = vecLen(orderKeys);
-        let i = cellNew(0);
+        let i = cell 0;
 
-        while (cellGet(i) < n) {
-            let k = vecGetOr(orderKeys, cellGet(i), "");
+        while (@i < n) {
+            let k = vecGetOr(orderKeys, @i, "");
             match mapGet(cache, k) {
                 Some(m) -> {
                     if (k != "std.option" && !mapContains(cache, "std.option") && !mapContains(queuedKeys, "std.option") && moduleNeedsStdOption(m.defs)) {
                         mapInsert(queuedKeys, "std.option", true);
-                        cellSet(pendingRev, Cons(LoadBuiltin("std.option"), cellGet(pendingRev)))
-                    } else ();
+                        pendingRev <- Cons(LoadBuiltin("std.option"), @pendingRev)
+                    };
                     if (k != "std.result" && !mapContains(cache, "std.result") && !mapContains(queuedKeys, "std.result") && moduleNeedsStdResult(m.defs)) {
                         mapInsert(queuedKeys, "std.result", true);
-                        cellSet(pendingRev, Cons(LoadBuiltin("std.result"), cellGet(pendingRev)))
-                    } else ();
+                        pendingRev <- Cons(LoadBuiltin("std.result"), @pendingRev)
+                    };
                     if (k != "std.generic" && !mapContains(cache, "std.generic") && !mapContains(queuedKeys, "std.generic") && moduleNeedsStdGeneric(m.defs)) {
                         mapInsert(queuedKeys, "std.generic", true);
-                        cellSet(pendingRev, Cons(LoadBuiltin("std.generic"), cellGet(pendingRev)))
-                    } else ();
+                        pendingRev <- Cons(LoadBuiltin("std.generic"), @pendingRev)
+                    };
 
                     let curPkg = match mapGet(pkgMap, m.pkgOwner) {
                         Some(p) -> p,
                         None -> fallbackRoot,
                     };
                     let cands = collectCandidateModPathsFromMod(m);
-                    let cc = cellNew(cands);
-                    while (match cellGet(cc) { Nil -> false, _ -> true }) {
-                        match cellGet(cc) {
-                            Cons(segs, rc) -> {
-                                match resolveDemandImportForPkg(curPkg, m.key, segs, pkgMap, cache, libPaths) {
-                                    Some(LoadBuiltin(bk)) ->
-                                        if (!mapContains(queuedKeys, bk)) {
-                                            mapInsert(queuedKeys, bk, true);
-                                            cellSet(pendingRev, Cons(LoadBuiltin(bk), cellGet(pendingRev)))
-                                        } else (),
-                                    Some(LoadPkgFile(tp, tk, fp)) ->
-                                        if (!mapContains(queuedKeys, tk)) {
-                                            mapInsert(queuedKeys, tk, true);
-                                            cellSet(pendingRev, Cons(LoadPkgFile(tp, tk, fp), cellGet(pendingRev)))
-                                        } else (),
-                                    Some(LoadLegacyLib(lk, lsegs, lroot)) ->
-                                        if (!mapContains(queuedKeys, lk)) {
-                                            mapInsert(queuedKeys, lk, true);
-                                            cellSet(pendingRev, Cons(LoadLegacyLib(lk, lsegs, lroot), cellGet(pendingRev)))
-                                        } else (),
-                                    None -> (),
-                                };
-                                cellSet(cc, rc)
-                            },
-                            Nil -> (),
+                    forEach(cands, segs -> {
+                        match resolveDemandImportForPkg(curPkg, m.key, segs, pkgMap, cache, libPaths) {
+                            Some(LoadBuiltin(bk)) ->
+                                if (!mapContains(queuedKeys, bk)) {
+                                    mapInsert(queuedKeys, bk, true);
+                                    pendingRev <- Cons(LoadBuiltin(bk), @pendingRev)
+                                },
+                            Some(LoadPkgFile(tp, tk, fp)) ->
+                                if (!mapContains(queuedKeys, tk)) {
+                                    mapInsert(queuedKeys, tk, true);
+                                    pendingRev <- Cons(LoadPkgFile(tp, tk, fp), @pendingRev)
+                                },
+                            Some(LoadLegacyLib(lk, lsegs, lroot)) ->
+                                if (!mapContains(queuedKeys, lk)) {
+                                    mapInsert(queuedKeys, lk, true);
+                                    pendingRev <- Cons(LoadLegacyLib(lk, lsegs, lroot), @pendingRev)
+                                },
+                            None -> (),
                         }
-                    }
+                    })
                 },
                 None -> (),
             };
-            cellSet(i, cellGet(i) + 1)
+            i <- @i + 1
         };
 
-        let pending = listRev(cellGet(pendingRev));
+        let pending = listRev(@pendingRev);
         match pending {
-            Nil -> cellSet(keepGoing, false),
+            Nil -> keepGoing <- false,
             _ -> {
-                let cp = cellNew(pending);
-                while (match cellGet(cp) { Nil -> false, _ -> match cellGet(errCell) { None -> true, Some(_) -> false } }) {
-                    match cellGet(cp) {
+                let cp = cell pending;
+                while (match @cp { Nil -> false, _ -> match @errCell { None -> true, Some(_) -> false } }) {
+                    match @cp {
                         Cons(LoadBuiltin(bkey), rp) -> {
                             if (!mapContains(cache, bkey)) {
                                 match builtinModuleSource(bkey) {
@@ -1015,7 +747,7 @@ def loadAllReachableModules(
                                         let bsegs = strSplitChar(bkey, '.');
                                         match parseFileModuleInFile(bsrc, bsegs, bfid) {
                                             Ok(fm) -> {
-                                                let inlines: Cell (List LoadedMod) = cellNew(Nil);
+                                                let inlines: Cell (List LoadedMod) = cell Nil;
                                                 let (defs, imps, subs) = extractModuleItems("__stdlib", bsegs, fm.items, inlines);
                                                 mapInsert(cache, bkey, MkLoadedMod {
                                                     key: bkey,
@@ -1026,32 +758,25 @@ def loadAllReachableModules(
                                                     submodules: subs,
                                                 });
                                                 vecPush(orderKeys, bkey);
-                                                let ci = cellNew(cellGet(inlines));
-                                                while (match cellGet(ci) { Nil -> false, _ -> true }) {
-                                                    match cellGet(ci) {
-                                                        Cons(im, ri) -> {
-                                                            mapInsert(cache, im.key, im);
-                                                            vecPush(orderKeys, im.key);
-                                                            cellSet(ci, ri)
-                                                        },
-                                                        Nil -> (),
-                                                    }
-                                                }
+                                                forEach(@inlines, (im: LoadedMod) -> {
+                                                    mapInsert(cache, im.key, im);
+                                                    vecPush(orderKeys, im.key)
+                                                })
                                             },
-                                            Err(e) -> cellSet(errCell, Some("Stdlib '" + bkey + "': " + e)),
+                                            Err(e) -> errCell <- Some("Stdlib '" + bkey + "': " + e),
                                         }
                                     },
                                     None -> (),
                                 }
-                            } else ();
-                            cellSet(cp, rp)
+                            };
+                            cp <- rp
                         },
                         Cons(LoadPkgFile(tpkg, tkey, fp), rp) -> {
                             match loadCanonicalFileModRec(tpkg, tkey, fp, pkgMap, cache, orderKeys, Nil) {
                                 Ok(_) -> (),
-                                Err(e) -> cellSet(errCell, Some(e)),
+                                Err(e) -> errCell <- Some(e),
                             };
-                            cellSet(cp, rp)
+                            cp <- rp
                         },
                         Cons(LoadLegacyLib(lkey, lsegs, lroot), rp) -> {
                             let rootSeg = match lsegs { Cons(h, _) -> h, Nil -> lkey };
@@ -1065,11 +790,11 @@ def loadAllReachableModules(
                             match resolveModFilePathInDir(lroot, lsegs) {
                                 Some(fp) -> match loadCanonicalFileModRec(legacyPkg, lkey, fp, pkgMap, cache, orderKeys, Nil) {
                                     Ok(_) -> (),
-                                    Err(e) -> cellSet(errCell, Some(e)),
+                                    Err(e) -> errCell <- Some(e),
                                 },
                                 None -> (),
                             };
-                            cellSet(cp, rp)
+                            cp <- rp
                         },
                         Nil -> (),
                     }
@@ -1078,7 +803,7 @@ def loadAllReachableModules(
         }
     };
 
-    match cellGet(errCell) {
+    match @errCell {
         Some(e) -> Err(e),
         None -> Ok(()),
     }
@@ -1171,7 +896,7 @@ def topoVisit(
         let deps = match mapGet(depsMap, key) { Some(ds) -> ds, None -> Nil };
         topoVisitList(deps, depsMap, stateMap, outOrder)?;
         mapInsert(stateMap, key, 2);
-        cellSet(outOrder, listAppend(cellGet(outOrder), [key]));
+        outOrder <- listAppend(@outOrder, [key]);
         Ok(())
     }
 }
@@ -1189,231 +914,6 @@ def topoVisitList(
     },
 }
 
-def typeIsOptionHead(ty: Type, optNames: List String): Bool = match ty {
-    TyCon(nm) -> nm == "Option" || nm == "std.option.Option" || listContainsStr(optNames, nm),
-    TyComp(b, _) -> typeIsOptionHead(b, optNames),
-    _ -> false,
-}
-
-def collectParamNames(ps: List VarDecl): List String = match ps {
-    Nil -> Nil,
-    Cons(vd, r) -> Cons(vd.vname, collectParamNames(r)),
-}
-
-def defReturnsOption(d: Def, optNames: List String, optFns: Map String Bool): Bool = match d.item {
-    ItForm(f) -> match f.node {
-        ExAbs(_, Some(rt), _) -> typeIsOptionHead(rt, optNames),
-        ExAbs(ps, None, body) -> match f.annot {
-            Some(scm) -> match schemeBody(scm) {
-                TyArr(_, _, rt) -> typeIsOptionHead(rt, optNames),
-                other -> typeIsOptionHead(other, optNames),
-            },
-            None -> formSuggestsOptionVal(body, optFns, Nil, collectParamNames(ps)),
-        },
-        _ -> match f.annot {
-            Some(scm) -> match schemeBody(scm) {
-                TyArr(_, _, rt) -> typeIsOptionHead(rt, optNames),
-                other -> typeIsOptionHead(other, optNames),
-            },
-            None -> formSuggestsOptionVal(f, optFns, Nil, Nil),
-        },
-    },
-    ItExtern(_, scm, _, _) -> match schemeBody(scm) {
-        TyArr(_, _, rt) -> typeIsOptionHead(rt, optNames),
-        _ -> false,
-    },
-    _ -> false,
-}
-
-def collectOptionReturningNames(
-    cache: Map String LoadedMod,
-    valMap: Map String String,
-    curDefs: List (Visibility, Def),
-    optNames: List String
-): Map String Bool = {
-    let optFns: Map String Bool = mapNew();
-    let allModDefs: Map String Bool = mapNew();
-    let keys = mapKeys(cache);
-    let kn = vecLen(keys);
-    let ki = cellNew(0);
-    while (cellGet(ki) < kn) {
-        let mk = vecGetOr(keys, cellGet(ki), "");
-        match mapGet(cache, mk) {
-            Some(lm) -> {
-                let pfx = if (strLen(lm.key) == 0) "" else lm.key + ".";
-                let cm = cellNew(lm.defs);
-                while (match cellGet(cm) { Nil -> false, _ -> true }) {
-                    match cellGet(cm) {
-                        Cons((_, md), rm) -> {
-                            if (defReturnsOption(md, optNames, optFns)) {
-                                mapInsert(allModDefs, pfx + md.ident, true)
-                            } else ();
-                            cellSet(cm, rm)
-                        },
-                        Nil -> (),
-                    }
-                }
-            },
-            None -> (),
-        };
-        cellSet(ki, cellGet(ki) + 1)
-    };
-    let vkeys = mapKeys(valMap);
-    let vn = vecLen(vkeys);
-    let vi = cellNew(0);
-    while (cellGet(vi) < vn) {
-        let localNm = vecGetOr(vkeys, cellGet(vi), "");
-        match mapGet(valMap, localNm) {
-            Some(canon) ->
-                if (mapContains(allModDefs, canon)) mapInsert(optFns, localNm, true) else (),
-            None -> (),
-        };
-        cellSet(vi, cellGet(vi) + 1)
-    };
-    let ak = mapKeys(allModDefs);
-    let an = vecLen(ak);
-    let ai = cellNew(0);
-    while (cellGet(ai) < an) {
-        mapInsert(optFns, vecGetOr(ak, cellGet(ai), ""), true);
-        cellSet(ai, cellGet(ai) + 1)
-    };
-    // Fixed-point pass over current module defs (handles annotated & unannotated defs, plus def chains)
-    let changed = cellNew(true);
-    let iters = cellNew(0);
-    while (cellGet(changed) && cellGet(iters) < 8) {
-        cellSet(changed, false);
-        cellSet(iters, cellGet(iters) + 1);
-        let cd = cellNew(curDefs);
-        while (match cellGet(cd) { Nil -> false, _ -> true }) {
-            match cellGet(cd) {
-                Cons((_, d), r) -> {
-                    if (!mapContains(optFns, d.ident) && defReturnsOption(d, optNames, optFns)) {
-                        mapInsert(optFns, d.ident, true);
-                        cellSet(changed, true)
-                    } else ();
-                    cellSet(cd, r)
-                },
-                Nil -> (),
-            }
-        }
-    };
-    optFns
-}
-
-def formSuggestsOptionVal(f: Form, optFns: Map String Bool, optLocals: List String, shadowed: List String): Bool = match f.node {
-    ExVar(nm) ->
-        if (listContainsStr(shadowed, nm)) false
-        else listContainsStr(optLocals, nm) || nm == "None" || nm == "std.option.None" || mapContains(optFns, nm),
-    ExApply(callee, _) -> match callee.node {
-        ExVar(nm) ->
-            if (listContainsStr(shadowed, nm)) false
-            else nm == "Some" || nm == "std.option.Some" || listContainsStr(optLocals, nm) || mapContains(optFns, nm),
-        _ -> false,
-    },
-    ExBlock(es) -> match listRev(es) {
-        Cons(last, _) -> formSuggestsOptionVal(last, optFns, optLocals, shadowed),
-        Nil -> false,
-    },
-    ExLet(vd, v, b) -> {
-        let isOpt = formSuggestsOptionVal(v, optFns, optLocals, shadowed);
-        let nl = if (isOpt) Cons(vd.vname, optLocals) else optLocals;
-        let ns = if (isOpt) shadowed else Cons(vd.vname, shadowed);
-        formSuggestsOptionVal(b, optFns, nl, ns)
-    },
-    ExIf(_, t, e) -> formSuggestsOptionVal(t, optFns, optLocals, shadowed) || formSuggestsOptionVal(e, optFns, optLocals, shadowed),
-    ExMatch(_, arms) -> match arms {
-        Nil -> false,
-        Cons(a, _) -> formSuggestsOptionVal(a.body, optFns, optLocals, shadowed),
-    },
-    _ -> false,
-}
-
-def formUsesOptionTry(f: Form, optFns: Map String Bool, optLocals: List String, shadowed: List String, optNames: List String): Bool = match f.node {
-    ExTry(inner) -> formSuggestsOptionVal(inner, optFns, optLocals, shadowed) || formUsesOptionTry(inner, optFns, optLocals, shadowed, optNames),
-    ExAbs(_, _, _) -> false,
-    ExLet(vd, v, b) -> {
-        let isOptAnnot = match vd.vscm {
-            ScmMono(t) -> typeIsOptionHead(t, optNames),
-            _ -> match v.annot { Some(sc) -> typeIsOptionHead(schemeBody(sc), optNames), None -> false },
-        };
-        let isOptVar = isOptAnnot || formSuggestsOptionVal(v, optFns, optLocals, shadowed);
-        let nextLocals = if (isOptVar) Cons(vd.vname, optLocals) else optLocals;
-        let nextShadowed = if (isOptVar) shadowed else Cons(vd.vname, shadowed);
-        formUsesOptionTry(v, optFns, optLocals, shadowed, optNames) || formUsesOptionTry(b, optFns, nextLocals, nextShadowed, optNames)
-    },
-    ExBlock(es) -> formListUsesOptionTry(es, optFns, optLocals, shadowed, optNames),
-    ExTuple(es) -> formListUsesOptionTry(es, optFns, optLocals, shadowed, optNames),
-    ExList(es) -> formListUsesOptionTry(es, optFns, optLocals, shadowed, optNames),
-    ExApply(c, args) -> formUsesOptionTry(c, optFns, optLocals, shadowed, optNames) || formListUsesOptionTry(args, optFns, optLocals, shadowed, optNames),
-    ExBin(_, l, r) -> formUsesOptionTry(l, optFns, optLocals, shadowed, optNames) || formUsesOptionTry(r, optFns, optLocals, shadowed, optNames),
-    ExUn(_, e) -> formUsesOptionTry(e, optFns, optLocals, shadowed, optNames),
-    ExField(e, _) -> formUsesOptionTry(e, optFns, optLocals, shadowed, optNames),
-    ExIf(c, t, e) -> formUsesOptionTry(c, optFns, optLocals, shadowed, optNames) || formUsesOptionTry(t, optFns, optLocals, shadowed, optNames) || formUsesOptionTry(e, optFns, optLocals, shadowed, optNames),
-    ExWhile(c, b) -> formUsesOptionTry(c, optFns, optLocals, shadowed, optNames) || formUsesOptionTry(b, optFns, optLocals, shadowed, optNames),
-    ExMatch(s, arms) -> formUsesOptionTry(s, optFns, optLocals, shadowed, optNames) || armsUseOptionTry(arms, optFns, optLocals, shadowed, optNames),
-    _ -> false,
-}
-
-def formListUsesOptionTry(es: List Form, optFns: Map String Bool, optLocals: List String, shadowed: List String, optNames: List String): Bool = match es {
-    Nil -> false,
-    Cons(h, t) -> if (formUsesOptionTry(h, optFns, optLocals, shadowed, optNames)) true else formListUsesOptionTry(t, optFns, optLocals, shadowed, optNames),
-}
-
-def armsUseOptionTry(arms: List MatchArm, optFns: Map String Bool, optLocals: List String, shadowed: List String, optNames: List String): Bool = match arms {
-    Nil -> false,
-    Cons(a, r) -> if (formUsesOptionTry(a.body, optFns, optLocals, shadowed, optNames)) true else armsUseOptionTry(r, optFns, optLocals, shadowed, optNames),
-}
-
-def switchScriptRetResToOpt(f: Form): Form = match f.node {
-    ExVar("$gs$script_ret_res") -> MkForm { pos: f.pos, ty: f.ty, annot: f.annot, node: ExVar("$gs$script_ret_opt") },
-    ExAbs(ps, rt, b) -> MkForm { pos: f.pos, ty: f.ty, annot: f.annot, node: ExAbs(ps, rt, switchScriptRetResToOpt(b)) },
-    ExLet(vd, v, b) -> MkForm { pos: f.pos, ty: f.ty, annot: f.annot, node: ExLet(vd, v, switchScriptRetResToOpt(b)) },
-    ExBlock(es) -> MkForm { pos: f.pos, ty: f.ty, annot: f.annot, node: ExBlock(switchScriptRetResList(es)) },
-    ExApply(c, args) -> MkForm { pos: f.pos, ty: f.ty, annot: f.annot, node: ExApply(switchScriptRetResToOpt(c), args) },
-    ExMatch(s, arms) -> MkForm { pos: f.pos, ty: f.ty, annot: f.annot, node: ExMatch(s, switchScriptRetResArms(arms)) },
-    ExIf(c, t, e) -> MkForm { pos: f.pos, ty: f.ty, annot: f.annot, node: ExIf(c, switchScriptRetResToOpt(t), switchScriptRetResToOpt(e)) },
-    _ -> f,
-}
-
-def switchScriptRetResList(es: List Form): List Form = match es {
-    Nil -> Nil,
-    Cons(h, t) -> Cons(switchScriptRetResToOpt(h), switchScriptRetResList(t)),
-}
-
-def switchScriptRetResArms(arms: List MatchArm): List MatchArm = match arms {
-    Nil -> Nil,
-    Cons(a, r) -> Cons(MkMatchArm { pat: a.pat, guard: a.guard, body: switchScriptRetResToOpt(a.body) }, switchScriptRetResArms(r)),
-}
-
-def maybeAdjustScriptTryMode(
-    d: Def,
-    _cache: Map String LoadedMod,
-    _valMap: Map String String,
-    _curDefs: List (Visibility, Def),
-    _optNames: List String
-): Def = d
-
-def unusedOldAdjustScriptTryMode(
-    d: Def,
-    cache: Map String LoadedMod,
-    valMap: Map String String,
-    curDefs: List (Visibility, Def),
-    optNames: List String
-): Def =
-    if (d.ident != "main") d
-    else match d.item {
-        ItForm(f) -> match f.node {
-            ExAbs(Nil, None, body) -> {
-                let optFns = collectOptionReturningNames(cache, valMap, curDefs, optNames);
-                if (formUsesOptionTry(body, optFns, Nil, Nil, optNames)) {
-                    MkDef { ident: d.ident, dpos: d.dpos, vis: d.vis, attrs: d.attrs, item: ItForm(switchScriptRetResToOpt(f)) }
-                } else d
-            },
-            _ -> d,
-        },
-        _ -> d,
-    }
-
 def resolveModuleImports(
     imports: List (Visibility, UseItem),
     curPkg: PkgSpec,
@@ -1423,13 +923,13 @@ def resolveModuleImports(
     avail: Map String NameInfo,
     allExportKeys: Vec String
 ): Result (List (String, String, Bool), List (String, String)) String = {
-    let mappingsRev: Cell (List (String, String, Bool)) = cellNew(Nil);
-    let modAliasesRev: Cell (List (String, String)) = cellNew(Nil);
-    let errCell: Cell (Option String) = cellNew(None);
-    let cur = cellNew(imports);
+    let mappingsRev: Cell (List (String, String, Bool)) = cell Nil;
+    let modAliasesRev: Cell (List (String, String)) = cell Nil;
+    let errCell: Cell (Option String) = cell None;
+    let cur = cell imports;
 
-    while (match cellGet(cur) { Nil -> false, _ -> match cellGet(errCell) { None -> true, Some(_) -> false } }) {
-        match cellGet(cur) {
+    while (match @cur { Nil -> false, _ -> match @errCell { None -> true, Some(_) -> false } }) {
+        match @cur {
             Cons((_, UseSingle(path, _)), r) -> {
                 let modSegs = listInit(path);
                 let itemName = listLastOr(path, "");
@@ -1437,18 +937,18 @@ def resolveModuleImports(
                 match lookupScopedItem(curPkg, curMod, modSegs, itemName, cache, legacyLibRoots, avail) {
                     Some(info) ->
                         if (info.isPublic || info.definedInMod == curMod) {
-                            cellSet(mappingsRev, Cons((itemName, info.qualifiedName, info.viaExplicitAlias), cellGet(mappingsRev)))
-                        } else cellSet(errCell, Some("cannot import private item '" + itemName + "' from module '" + modStr + "'")),
+                            mappingsRev <- Cons((itemName, info.qualifiedName, info.viaExplicitAlias), @mappingsRev)
+                        } else errCell <- Some("cannot import private item '" + itemName + "' from module '" + modStr + "'"),
                     None -> {
                         match translateModSegsForPkg(curPkg, curMod, path, cache, legacyLibRoots) {
                             Some(canonMod) ->
-                                cellSet(modAliasesRev, Cons((itemName, canonMod), cellGet(modAliasesRev))),
+                                modAliasesRev <- Cons((itemName, canonMod), @modAliasesRev),
                             None ->
-                                cellSet(errCell, Some("item '" + itemName + "' not found in module '" + modStr + "'")),
+                                errCell <- Some("item '" + itemName + "' not found in module '" + modStr + "'"),
                         }
                     },
                 };
-                cellSet(cur, r)
+                cur <- r
             },
             Cons((_, UseAlias(path, alias, _)), r) -> {
                 let modSegs = listInit(path);
@@ -1457,90 +957,90 @@ def resolveModuleImports(
                 match lookupScopedItem(curPkg, curMod, modSegs, itemName, cache, legacyLibRoots, avail) {
                     Some(info) ->
                         if (info.isPublic || info.definedInMod == curMod) {
-                            cellSet(mappingsRev, Cons((alias, info.qualifiedName, true), cellGet(mappingsRev)))
-                        } else cellSet(errCell, Some("cannot import private item '" + itemName + "' from module '" + modStr + "'")),
+                            mappingsRev <- Cons((alias, info.qualifiedName, true), @mappingsRev)
+                        } else errCell <- Some("cannot import private item '" + itemName + "' from module '" + modStr + "'"),
                     None -> {
                         match translateModSegsForPkg(curPkg, curMod, path, cache, legacyLibRoots) {
                             Some(canonMod) ->
-                                cellSet(modAliasesRev, Cons((alias, canonMod), cellGet(modAliasesRev))),
+                                modAliasesRev <- Cons((alias, canonMod), @modAliasesRev),
                             None ->
-                                cellSet(errCell, Some("item '" + itemName + "' not found in module '" + modStr + "'")),
+                                errCell <- Some("item '" + itemName + "' not found in module '" + modStr + "'"),
                         }
                     },
                 };
-                cellSet(cur, r)
+                cur <- r
             },
             Cons((_, UseMulti(basePath, specs)), r) -> {
                 let baseStr = strJoin(basePath, ".");
                 match translateModSegsForPkg(curPkg, curMod, basePath, cache, legacyLibRoots) {
-                    None -> cellSet(errCell, Some("module '" + baseStr + "' not found or not declared in [deps]")),
+                    None -> errCell <- Some("module '" + baseStr + "' not found or not declared in [deps]"),
                     Some(canonBase) -> {
-                        let curSp = cellNew(specs);
-                        while (match cellGet(curSp) { Nil -> false, _ -> match cellGet(errCell) { None -> true, Some(_) -> false } }) {
-                            match cellGet(curSp) {
+                        let curSp = cell specs;
+                        while (match @curSp { Nil -> false, _ -> match @errCell { None -> true, Some(_) -> false } }) {
+                            match @curSp {
                                 Cons(sp, sr) -> {
                                     let fullKey = joinKeyPrefix(canonBase, sp.orig);
                                     match mapGet(avail, fullKey) {
                                         Some(info) ->
                                             if (info.isPublic || info.definedInMod == curMod) {
                                                 let viaAl = match sp.alias { Some(_) -> true, None -> info.viaExplicitAlias };
-                                                cellSet(mappingsRev, Cons((useSpecLocalName(sp), info.qualifiedName, viaAl), cellGet(mappingsRev)))
-                                            } else cellSet(errCell, Some("cannot import private item '" + sp.orig + "' from module '" + baseStr + "'")),
-                                        None -> cellSet(errCell, Some("item '" + sp.orig + "' not found in module '" + baseStr + "'")),
+                                                mappingsRev <- Cons((useSpecLocalName(sp), info.qualifiedName, viaAl), @mappingsRev)
+                                            } else errCell <- Some("cannot import private item '" + sp.orig + "' from module '" + baseStr + "'"),
+                                        None -> errCell <- Some("item '" + sp.orig + "' not found in module '" + baseStr + "'"),
                                     };
-                                    cellSet(curSp, sr)
+                                    curSp <- sr
                                 },
                                 Nil -> (),
                             }
                         }
                     },
                 };
-                cellSet(cur, r)
+                cur <- r
             },
             Cons((_, UseGlob(basePath)), r) -> {
                 let baseStr = strJoin(basePath, ".");
                 match translateModSegsForPkg(curPkg, curMod, basePath, cache, legacyLibRoots) {
-                    None -> cellSet(errCell, Some("module '" + baseStr + "' not found or not declared in [deps]")),
+                    None -> errCell <- Some("module '" + baseStr + "' not found or not declared in [deps]"),
                     Some(canonBase) -> {
                         let pref = if (canonBase == "") "" else canonBase + ".";
-                        let i = cellNew(0);
-                        while (cellGet(i) < vecLen(allExportKeys)) {
-                            let k = vecGetOr(allExportKeys, cellGet(i), "");
+                        let i = cell 0;
+                        while (@i < vecLen(allExportKeys)) {
+                            let k = vecGetOr(allExportKeys, @i, "");
                             if (pref == "") {
                                 if (listLen(strSplitChar(k, '.')) == 1) {
                                     match mapGet(avail, k) {
                                         Some(info) ->
                                             if (info.isPublic && info.definedInMod == "") {
-                                                cellSet(mappingsRev, Cons((k, info.qualifiedName, info.viaExplicitAlias), cellGet(mappingsRev)))
-                                            } else (),
+                                                mappingsRev <- Cons((k, info.qualifiedName, info.viaExplicitAlias), @mappingsRev)
+                                            },
                                         None -> (),
                                     }
-                                } else ()
+                                }
                             } else if (strStartsWith(k, pref)) {
                                 let rem = strSlice(k, strLen(pref), strLen(k));
                                 if (rem != "" && listLen(strSplitChar(rem, '.')) == 1) {
                                     match mapGet(avail, k) {
                                         Some(info) ->
                                             if (info.isPublic) {
-                                                cellSet(mappingsRev, Cons((rem, info.qualifiedName, info.viaExplicitAlias), cellGet(mappingsRev)))
-                                            } else (),
+                                                mappingsRev <- Cons((rem, info.qualifiedName, info.viaExplicitAlias), @mappingsRev)
+                                            },
                                         None -> (),
                                     }
-                                } else ()
-                            } else ();
-                            cellSet(i, cellGet(i) + 1)
+                                }
+                            };
+                            i <- @i + 1
                         }
                     },
                 };
-                cellSet(cur, r)
+                cur <- r
             },
             Nil -> (),
         }
     };
 
-    match cellGet(errCell) {
+    match @errCell {
         Some(e) -> Err(e),
-        None -> Ok((listRev(cellGet(mappingsRev)), listRev(cellGet(modAliasesRev)))),
+        None -> Ok((listRev(@mappingsRev), listRev(@modAliasesRev))),
     }
 }
 
@@ -1596,10 +1096,10 @@ def resolveQualifiedTypeName(ctx: ModRewriteCtx, name: String): String =
                                 match found {
                                     Some(info) -> {
                                         if (!info.isPublic && info.definedInMod != ctx.curPrefix) {
-                                            cellSet(ctx.errors, listAppend(cellGet(ctx.errors), [
+                                            ctx.errors <- listAppend(@ctx.errors, [
                                                 "cannot access private item '" + itemName + "' from module '" + info.definedInMod + "'"
-                                            ]))
-                                        } else ();
+                                            ])
+                                        };
                                         info.qualifiedName
                                     },
                                     None -> name,
@@ -1614,16 +1114,12 @@ def resolveQualifiedTypeName(ctx: ModRewriteCtx, name: String): String =
     }
 
 def rewriteTypeInMod(ctx: ModRewriteCtx, ty: Type): Type = match ty {
-    TyVoid -> TyVoid,
-    TyVar(_) -> ty,
     TyCon(n) -> TyCon(resolveQualifiedTypeName(ctx, n)),
-    TyArr(m, ps, r) -> TyArr(rewriteTypeInMod(ctx, m), rewriteTypeListInMod(ctx, ps), rewriteTypeInMod(ctx, r)),
-    TyTuple(es) -> TyTuple(rewriteTypeListInMod(ctx, es)),
-    TyComp(b, a) -> TyComp(rewriteTypeInMod(ctx, b), rewriteTypeInMod(ctx, a)),
+    _ -> mapChildren(ty, t -> rewriteTypeInMod(ctx, t)),
 }
 
 def rewriteTypeListInMod(ctx: ModRewriteCtx, ts: List Type): List Type =
-    fmap((t) -> rewriteTypeInMod(ctx, t), ts)
+    listMap(ts, t -> rewriteTypeInMod(ctx, t))
 
 def resolveQualifiedConceptName(ctx: ModRewriteCtx, name: String): String =
     if (name == "KnownLabel") {
@@ -1635,13 +1131,11 @@ def resolveQualifiedConceptName(ctx: ModRewriteCtx, name: String): String =
         }
     } else resolveQualifiedTypeName(ctx, name)
 
-def rewriteConstraintsInMod(ctx: ModRewriteCtx, cs: List ConstraintSpec): List ConstraintSpec = match cs {
-    Nil -> Nil,
-    Cons(c, r) -> {
-        let qc = resolveQualifiedConceptName(ctx, c.conceptName);
-        Cons(MkConstraint { conceptName: qc, typeArgs: rewriteTypeListInMod(ctx, c.typeArgs) }, rewriteConstraintsInMod(ctx, r))
-    },
-}
+def rewriteConstraintsInMod(ctx: ModRewriteCtx, cs: List ConstraintSpec): List ConstraintSpec =
+    listMap(cs, (c: ConstraintSpec) -> MkConstraint {
+        conceptName: resolveQualifiedConceptName(ctx, c.conceptName),
+        typeArgs: rewriteTypeListInMod(ctx, c.typeArgs),
+    })
 
 def rewriteSchemeInMod(ctx: ModRewriteCtx, scm: Scheme): Scheme = match scm {
     ScmMono(t) -> ScmMono(rewriteTypeInMod(ctx, t)),
@@ -1652,7 +1146,7 @@ def rewriteSchemeInMod(ctx: ModRewriteCtx, scm: Scheme): Scheme = match scm {
 
 def rewritePatInMod(ctx: ModRewriteCtx, pat: Pattern, bound: Cell (List String)): Pattern = match pat {
     PatVar(v, sp) -> {
-        cellSet(bound, addUniqueStr(cellGet(bound), v));
+        bound <- addUniqueStr(@bound, v);
         PatVar(v, sp)
     },
     PatWild -> PatWild,
@@ -1713,27 +1207,27 @@ def resolveChainInMod(
     let (_, itemName) = vecGetOr(segVec, k, (fallbackPos, ""));
     match mapGet(ctx.modAliasMap, root) {
         Some(aliasedMod) -> {
-            let subModParts = cellNew(strSplitChar(aliasedMod, '.'));
-            let j = cellNew(0);
-            while (cellGet(j) < k) {
-                let (_, sn) = vecGetOr(segVec, cellGet(j), (fallbackPos, ""));
-                cellSet(subModParts, listAppend(cellGet(subModParts), [sn]));
-                cellSet(j, cellGet(j) + 1)
+            let subModParts = cell (strSplitChar(aliasedMod, '.'));
+            let j = cell 0;
+            while (@j < k) {
+                let (_, sn) = vecGetOr(segVec, @j, (fallbackPos, ""));
+                subModParts <- listAppend(@subModParts, [sn]);
+                j <- @j + 1
             };
-            let canonMod = strJoin(cellGet(subModParts), ".");
+            let canonMod = strJoin(@subModParts, ".");
             if (mapContains(ctx.cache, canonMod)) {
                 mapGet(ctx.avail, joinKeyPrefix(canonMod, itemName))
             } else None
         },
         None -> {
-            let modSegs = cellNew([root]);
-            let j = cellNew(0);
-            while (cellGet(j) < k) {
-                let (_, sn) = vecGetOr(segVec, cellGet(j), (fallbackPos, ""));
-                cellSet(modSegs, listAppend(cellGet(modSegs), [sn]));
-                cellSet(j, cellGet(j) + 1)
+            let modSegs = cell ([root]);
+            let j = cell 0;
+            while (@j < k) {
+                let (_, sn) = vecGetOr(segVec, @j, (fallbackPos, ""));
+                modSegs <- listAppend(@modSegs, [sn]);
+                j <- @j + 1
             };
-            lookupScopedItem(ctx.curPkg, ctx.curPrefix, cellGet(modSegs), itemName, ctx.cache, ctx.legacyLibRoots, ctx.avail)
+            lookupScopedItem(ctx.curPkg, ctx.curPrefix, @modSegs, itemName, ctx.cache, ctx.legacyLibRoots, ctx.avail)
         },
     }
 }
@@ -1747,25 +1241,25 @@ def resolveChainModKeyInMod(
 ): Option String =
     match mapGet(ctx.modAliasMap, root) {
         Some(aliasedMod) -> {
-            let subParts = cellNew(strSplitChar(aliasedMod, '.'));
-            let j = cellNew(0);
-            while (cellGet(j) < modSegCount) {
-                let (_, sn) = vecGetOr(segVec, cellGet(j), (fallbackPos, ""));
-                cellSet(subParts, listAppend(cellGet(subParts), [sn]));
-                cellSet(j, cellGet(j) + 1)
+            let subParts = cell (strSplitChar(aliasedMod, '.'));
+            let j = cell 0;
+            while (@j < modSegCount) {
+                let (_, sn) = vecGetOr(segVec, @j, (fallbackPos, ""));
+                subParts <- listAppend(@subParts, [sn]);
+                j <- @j + 1
             };
-            let cm = strJoin(cellGet(subParts), ".");
+            let cm = strJoin(@subParts, ".");
             if (mapContains(ctx.cache, cm)) Some(cm) else None
         },
         None -> {
-            let modSegs = cellNew([root]);
-            let j = cellNew(0);
-            while (cellGet(j) < modSegCount) {
-                let (_, sn) = vecGetOr(segVec, cellGet(j), (fallbackPos, ""));
-                cellSet(modSegs, listAppend(cellGet(modSegs), [sn]));
-                cellSet(j, cellGet(j) + 1)
+            let modSegs = cell ([root]);
+            let j = cell 0;
+            while (@j < modSegCount) {
+                let (_, sn) = vecGetOr(segVec, @j, (fallbackPos, ""));
+                modSegs <- listAppend(@modSegs, [sn]);
+                j <- @j + 1
             };
-            translateModSegsForPkg(ctx.curPkg, ctx.curPrefix, cellGet(modSegs), ctx.cache, ctx.legacyLibRoots)
+            translateModSegsForPkg(ctx.curPkg, ctx.curPrefix, @modSegs, ctx.cache, ctx.legacyLibRoots)
         },
     }
 
@@ -1794,51 +1288,45 @@ def rewriteFormInMod(ctx: ModRewriteCtx, f: Form, bound: List String): Form = {
                         None
                     } else {
                         let segVec: Vec (Span, String) = vecNew();
-                        let curS = cellNew(segs);
-                        while (match cellGet(curS) { Nil -> false, _ -> true }) {
-                            match cellGet(curS) {
-                                Cons(pair, r) -> { vecPush(segVec, pair); cellSet(curS, r) },
-                                Nil -> (),
-                            }
-                        };
+                        forEach(segs, pair -> vecPush(segVec, pair));
                         let totalSegs = vecLen(segVec);
-                        let matchedK = cellNew(-1);
-                        let matchedInfo: Cell (Option NameInfo) = cellNew(None);
-                        let k = cellNew(totalSegs - 1);
-                        while (cellGet(k) >= 0 && cellGet(matchedK) < 0) {
-                            match resolveChainInMod(ctx, root, segVec, cellGet(k), f.pos) {
+                        let matchedK = cell (-1);
+                        let matchedInfo: Cell (Option NameInfo) = cell None;
+                        let k = cell (totalSegs - 1);
+                        while (@k >= 0 && @matchedK < 0) {
+                            match resolveChainInMod(ctx, root, segVec, @k, f.pos) {
                                 Some(info) -> {
-                                    cellSet(matchedK, cellGet(k));
-                                    cellSet(matchedInfo, Some(info))
+                                    matchedK <- @k;
+                                    matchedInfo <- Some(info)
                                 },
-                                None -> cellSet(k, cellGet(k) - 1),
+                                None -> k <- @k - 1,
                             }
                         };
 
-                        match cellGet(matchedInfo) {
+                        match @matchedInfo {
                             Some(info) -> {
-                                let mk = cellGet(matchedK);
+                                let mk = @matchedK;
                                 let (mkSp, mkName) = vecGetOr(segVec, mk, (f.pos, fname));
                                 if (!info.isPublic && info.definedInMod != ctx.curPrefix) {
-                                    cellSet(ctx.errors, listAppend(cellGet(ctx.errors), [
+                                    ctx.errors <- listAppend(@ctx.errors, [
                                         "cannot access private item '" + mkName + "' from module '" + info.definedInMod + "'"
-                                    ]))
-                                } else ();
-                                let rebuilt = cellNew(mkForm(mkSp, ExVar(info.qualifiedName)));
-                                let remIdx = cellNew(mk + 1);
-                                while (cellGet(remIdx) < totalSegs) {
-                                    let (rsp, rname) = vecGetOr(segVec, cellGet(remIdx), (f.pos, ""));
-                                    cellSet(rebuilt, mkForm(rsp, ExField(cellGet(rebuilt), rname)));
-                                    cellSet(remIdx, cellGet(remIdx) + 1)
+                                    ])
                                 };
-                                Some(cellGet(rebuilt).node)
+                                let rebuilt = cell (mkForm(mkSp, ExVar(info.qualifiedName)));
+                                let remIdx = cell (mk + 1);
+                                while (@remIdx < totalSegs) {
+                                    let (rsp, rname) = vecGetOr(segVec, @remIdx, (f.pos, ""));
+                                    rebuilt <- mkForm(rsp, ExField(@rebuilt, rname));
+                                    remIdx <- @remIdx + 1
+                                };
+                                Some((@rebuilt).node)
                             },
                             None -> {
                                 match resolveChainModKeyInMod(ctx, root, segVec, totalSegs - 1, f.pos) {
                                     Some(modCand) -> {
-                                        cellSet(ctx.errors, listAppend(cellGet(ctx.errors), [
+                                        ctx.errors <- listAppend(@ctx.errors, [
                                             "item '" + fname + "' not found in module '" + modCand + "'"
-                                        ]));
+                                        ]);
                                         Some(ExVar(fname))
                                     },
                                     None -> None,
@@ -1868,73 +1356,61 @@ def rewriteFormInMod(ctx: ModRewriteCtx, f: Form, bound: List String): Form = {
         ExIf(c, t, e) -> ExIf(rewriteFormInMod(ctx, c, bound), rewriteFormInMod(ctx, t, bound), rewriteFormInMod(ctx, e, bound)),
         ExWhile(c, b) -> ExWhile(rewriteFormInMod(ctx, c, bound), rewriteFormInMod(ctx, b, bound)),
         ExContract(fc, body) -> {
-            let nReq = cellNew(Nil);
-            let cr = cellNew(fc.fcRequires);
-            while (match cellGet(cr) { Nil -> false, _ -> true }) {
-                match cellGet(cr) {
-                    Cons((sp, e), r) -> { cellSet(nReq, listAppend(cellGet(nReq), [(sp, rewriteFormInMod(ctx, e, bound))])); cellSet(cr, r) },
-                    Nil -> (),
-                }
-            };
-            let nDec = cellNew(Nil);
-            let cd = cellNew(fc.fcDecreases);
-            while (match cellGet(cd) { Nil -> false, _ -> true }) {
-                match cellGet(cd) {
-                    Cons((sp, e), r) -> { cellSet(nDec, listAppend(cellGet(nDec), [(sp, rewriteFormInMod(ctx, e, bound))])); cellSet(cd, r) },
-                    Nil -> (),
-                }
-            };
-            let nEns = cellNew(Nil);
-            let ce = cellNew(fc.fcEnsures);
-            while (match cellGet(ce) { Nil -> false, _ -> true }) {
-                match cellGet(ce) {
+            let nReq = cell Nil;
+            forEach(fc.fcRequires, entry -> {
+                let (sp, e) = entry;
+nReq <- listAppend(@nReq, [(sp, rewriteFormInMod(ctx, e, bound))])
+            });
+            let nDec = cell Nil;
+            forEach(fc.fcDecreases, entry -> {
+                let (sp, e) = entry;
+nDec <- listAppend(@nDec, [(sp, rewriteFormInMod(ctx, e, bound))])
+            });
+            let nEns = cell Nil;
+            let ce = cell fc.fcEnsures;
+            while (match @ce { Nil -> false, _ -> true }) {
+                match @ce {
                     Cons(ec, r) -> {
                         let eb = match ec.ecBind { Some(bn) -> addUniqueStr(bound, bn), None -> bound };
-                        cellSet(nEns, listAppend(cellGet(nEns), [MkEnsuresClause {
+                        nEns <- listAppend(@nEns, [MkEnsuresClause {
                             ecBind: ec.ecBind, ecBindSpan: ec.ecBindSpan, ecSpan: ec.ecSpan, ecExpr: rewriteFormInMod(ctx, ec.ecExpr, eb),
-                        }]));
-                        cellSet(ce, r)
+                        }]);
+                        ce <- r
                     },
                     Nil -> (),
                 }
             };
-            ExContract(MkFnContract { fcRequires: cellGet(nReq), fcEnsures: cellGet(nEns), fcDecreases: cellGet(nDec) }, rewriteFormInMod(ctx, body, bound))
+            ExContract(MkFnContract { fcRequires: @nReq, fcEnsures: @nEns, fcDecreases: @nDec }, rewriteFormInMod(ctx, body, bound))
         },
         ExLoopContract(invs, decs, body) -> {
-            let nInv = cellNew(Nil);
-            let ci = cellNew(invs);
-            while (match cellGet(ci) { Nil -> false, _ -> true }) {
-                match cellGet(ci) {
-                    Cons((sp, e), r) -> { cellSet(nInv, listAppend(cellGet(nInv), [(sp, rewriteFormInMod(ctx, e, bound))])); cellSet(ci, r) },
-                    Nil -> (),
-                }
-            };
-            let nDec = cellNew(Nil);
-            let cd = cellNew(decs);
-            while (match cellGet(cd) { Nil -> false, _ -> true }) {
-                match cellGet(cd) {
-                    Cons((sp, e), r) -> { cellSet(nDec, listAppend(cellGet(nDec), [(sp, rewriteFormInMod(ctx, e, bound))])); cellSet(cd, r) },
-                    Nil -> (),
-                }
-            };
-            ExLoopContract(cellGet(nInv), cellGet(nDec), rewriteFormInMod(ctx, body, bound))
+            let nInv = cell Nil;
+            forEach(invs, entry -> {
+                let (sp, e) = entry;
+nInv <- listAppend(@nInv, [(sp, rewriteFormInMod(ctx, e, bound))])
+            });
+            let nDec = cell Nil;
+            forEach(decs, entry -> {
+                let (sp, e) = entry;
+nDec <- listAppend(@nDec, [(sp, rewriteFormInMod(ctx, e, bound))])
+            });
+            ExLoopContract(@nInv, @nDec, rewriteFormInMod(ctx, body, bound))
         },
         ExAbs(ps, rt, body) -> {
-            let innerBound = cellNew(bound);
-            let newPs = cellNew(Nil);
-            let cur = cellNew(ps);
-            while (match cellGet(cur) { Nil -> false, _ -> true }) {
-                match cellGet(cur) {
+            let innerBound = cell bound;
+            let newPs = cell Nil;
+            let cur = cell ps;
+            while (match @cur { Nil -> false, _ -> true }) {
+                match @cur {
                     Cons(vd, r) -> {
-                        cellSet(innerBound, addUniqueStr(cellGet(innerBound), vd.vname));
-                        cellSet(newPs, listAppend(cellGet(newPs), [MkVarDecl { vname: vd.vname, vscm: rewriteSchemeInMod(ctx, vd.vscm) }]));
-                        cellSet(cur, r)
+                        innerBound <- addUniqueStr(@innerBound, vd.vname);
+                        newPs <- listAppend(@newPs, [MkVarDecl { vname: vd.vname, vscm: rewriteSchemeInMod(ctx, vd.vscm) }]);
+                        cur <- r
                     },
                     Nil -> (),
                 }
             };
             let newRt = fmap((t) -> rewriteTypeInMod(ctx, t), rt);
-            ExAbs(cellGet(newPs), newRt, rewriteFormInMod(ctx, body, cellGet(innerBound)))
+            ExAbs(@newPs, newRt, rewriteFormInMod(ctx, body, @innerBound))
         },
         ExLet(vd, val, body) -> {
             let nvd = MkVarDecl { vname: vd.vname, vscm: rewriteSchemeInMod(ctx, vd.vscm) };
@@ -1947,25 +1423,18 @@ def rewriteFormInMod(ctx: ModRewriteCtx, f: Form, bound: List String): Form = {
         },
         ExMatch(scrut, arms) -> {
             let cs = rewriteFormInMod(ctx, scrut, bound);
-            let newArms = cellNew(Nil);
-            let cur = cellNew(arms);
-            while (match cellGet(cur) { Nil -> false, _ -> true }) {
-                match cellGet(cur) {
-                    Cons(a, r) -> {
-                        let armBound = cellNew(bound);
-                        let np = rewritePatInMod(ctx, a.pat, armBound);
-                        let ng = match a.guard {
-                            Some(g) -> Some(rewriteFormInMod(ctx, g, cellGet(armBound))),
-                            None -> None,
-                        };
-                        let nb = rewriteFormInMod(ctx, a.body, cellGet(armBound));
-                        cellSet(newArms, listAppend(cellGet(newArms), [MkMatchArm { pat: np, guard: ng, body: nb }]));
-                        cellSet(cur, r)
-                    },
-                    Nil -> (),
-                }
-            };
-            ExMatch(cs, cellGet(newArms))
+            let newArms = cell Nil;
+            forEach(arms, (a: MatchArm) -> {
+                let armBound = cell bound;
+                let np = rewritePatInMod(ctx, a.pat, armBound);
+                let ng = match a.guard {
+                    Some(g) -> Some(rewriteFormInMod(ctx, g, @armBound)),
+                    None -> None,
+                };
+                let nb = rewriteFormInMod(ctx, a.body, @armBound);
+                newArms <- listAppend(@newArms, [MkMatchArm { pat: np, guard: ng, body: nb }])
+            });
+            ExMatch(cs, @newArms)
         },
     };
     MkForm { pos: f.pos, ty: f.ty, annot: newAnn, node: newNode }
@@ -1986,10 +1455,10 @@ def rewriteDefInMod(ctx: ModRewriteCtx, d: Def): Def = {
         ItExtern(sym, scm, noAlloc, isFnPtr) -> ItExtern(sym, rewriteSchemeInMod(ctx, scm), noAlloc, isFnPtr),
         ItAlias(ps, scm) -> ItAlias(ps, rewriteSchemeInMod(ctx, scm)),
         ItAlg(ps, vs) -> {
-            let newVs = cellNew(Nil);
-            let cur = cellNew(vs);
-            while (match cellGet(cur) { Nil -> false, _ -> true }) {
-                match cellGet(cur) {
+            let newVs = cell Nil;
+            let cur = cell vs;
+            while (match @cur { Nil -> false, _ -> true }) {
+                match @cur {
                     Cons(v, r) -> {
                         let qvn = match mapGet(ctx.ctorMap, v.vname) { Some(q) -> q, None -> v.vname };
                         let nvb = match v.vbody {
@@ -1997,85 +1466,71 @@ def rewriteDefInMod(ctx: ModRewriteCtx, d: Def): Def = {
                             VarTuple(fs) -> VarTuple(rewriteFieldsInMod(ctx, fs)),
                             VarStruct(fs) -> VarStruct(rewriteFieldsInMod(ctx, fs)),
                         };
-                        cellSet(newVs, listAppend(cellGet(newVs), [MkVariantDef { vname: qvn, vbody: nvb }]));
-                        cellSet(cur, r)
+                        newVs <- listAppend(@newVs, [MkVariantDef { vname: qvn, vbody: nvb }]);
+                        cur <- r
                     },
                     Nil -> (),
                 }
             };
-            ItAlg(ps, cellGet(newVs))
+            ItAlg(ps, @newVs)
         },
         ItConcept(ps, supers, fundeps, ms) -> {
-            let newMs = cellNew(Nil);
-            let cur = cellNew(ms);
-            while (match cellGet(cur) { Nil -> false, _ -> true }) {
-                match cellGet(cur) {
-                    Cons(m, r) -> {
-                        let qmn = match mapGet(ctx.valMap, m.mname) { Some(q) -> q, None -> m.mname };
-                        let rwDefault = match m.mdefault {
-                            Some(body) -> Some(rewriteFormInMod(ctx, body, Nil)),
-                            None -> None,
-                        };
-                        cellSet(newMs, listAppend(cellGet(newMs), [MkMethodDecl { mname: qmn, mty: rewriteSchemeInMod(ctx, m.mty), mdefault: rwDefault }]));
-                        cellSet(cur, r)
-                    },
-                    Nil -> (),
-                }
-            };
-            ItConcept(ps, rewriteConstraintsInMod(ctx, supers), fundeps, cellGet(newMs))
+            let newMs = cell Nil;
+            forEach(ms, (m: MethodDecl) -> {
+                let qmn = match mapGet(ctx.valMap, m.mname) { Some(q) -> q, None -> m.mname };
+                let rwDefault = match m.mdefault {
+                    Some(body) -> Some(rewriteFormInMod(ctx, body, Nil)),
+                    None -> None,
+                };
+                newMs <- listAppend(@newMs, [MkMethodDecl { mname: qmn, mty: rewriteSchemeInMod(ctx, m.mty), mdefault: rwDefault }])
+            });
+            ItConcept(ps, rewriteConstraintsInMod(ctx, supers), fundeps, @newMs)
         },
         ItInstance(cname, targs, cs, impls) -> {
             let qcn = resolveQualifiedConceptName(ctx, cname);
             let qcnPrefix = {
                 let n = strLen(qcn);
-                let lastDot = cellNew(-1);
-                let idx = cellNew(0);
-                while (cellGet(idx) < n) {
-                    let k = cellGet(idx);
-                    if (strByteAt(qcn, k) == 46) cellSet(lastDot, k) else ();
-                    cellSet(idx, k + 1)
+                let lastDot = cell (-1);
+                let idx = cell 0;
+                while (@idx < n) {
+                    let k = @idx;
+                    if (strByteAt(qcn, k) == 46) lastDot <- k;
+                    idx <- k + 1
                 };
-                if (cellGet(lastDot) > 0) strSlice(qcn, 0, cellGet(lastDot)) else ""
+                if (@lastDot > 0) strSlice(qcn, 0, @lastDot) else ""
             };
-            let newImpls = cellNew(Nil);
-            let cur = cellNew(impls);
-            while (match cellGet(cur) { Nil -> false, _ -> true }) {
-                match cellGet(cur) {
-                    Cons(mi, r) -> {
-                        let qImplName = match mapGet(ctx.valMap, mi.implName) {
-                            Some(q) -> q,
-                            None ->
-                                if (strLen(qcnPrefix) > 0) qcnPrefix + "." + mi.implName
-                                else mi.implName,
-                        };
-                        let nmi = MkMethodImpl { implName: qImplName, implBody: rewriteFormInMod(ctx, mi.implBody, Nil) };
-                        cellSet(newImpls, listAppend(cellGet(newImpls), [nmi]));
-                        cellSet(cur, r)
-                    },
-                    Nil -> (),
-                }
-            };
-            ItInstance(qcn, rewriteTypeListInMod(ctx, targs), rewriteConstraintsInMod(ctx, cs), cellGet(newImpls))
+            let newImpls = cell Nil;
+            forEach(impls, (mi: MethodImpl) -> {
+                let qImplName = match mapGet(ctx.valMap, mi.implName) {
+                    Some(q) -> q,
+                    None ->
+                        if (strLen(qcnPrefix) > 0) qcnPrefix + "." + mi.implName
+                        else mi.implName,
+                };
+                let nmi = MkMethodImpl { implName: qImplName, implBody: rewriteFormInMod(ctx, mi.implBody, Nil) };
+                newImpls <- listAppend(@newImpls, [nmi])
+            });
+            ItInstance(qcn, rewriteTypeListInMod(ctx, targs), rewriteConstraintsInMod(ctx, cs), @newImpls)
         },
     };
     let outAttrs =
         if (ctx.curPrefix == "" && qIdent != d.ident) {
-            let revA = cellNew(Nil);
-            let ca = cellNew(d.attrs);
-            while (match cellGet(ca) { Nil -> false, _ -> true }) {
-                match cellGet(ca) {
+            let revA = cell Nil;
+            let ca = cell d.attrs;
+            while (match @ca { Nil -> false, _ -> true }) {
+                match @ca {
                     Cons(AttrExport(None), ra) -> {
-                        cellSet(revA, Cons(AttrExport(Some(d.ident)), cellGet(revA)));
-                        cellSet(ca, ra)
+                        revA <- Cons(AttrExport(Some(d.ident)), @revA);
+                        ca <- ra
                     },
                     Cons(a, ra) -> {
-                        cellSet(revA, Cons(a, cellGet(revA)));
-                        cellSet(ca, ra)
+                        revA <- Cons(a, @revA);
+                        ca <- ra
                     },
                     Nil -> (),
                 }
             };
-            listRev(cellGet(revA))
+            listRev(@revA)
         } else d.attrs;
     MkDef { ident: qIdent, dpos: d.dpos, vis: d.vis, attrs: outAttrs, item: newItem }
 }
@@ -2092,9 +1547,9 @@ def collectTyConsExpanded(
         if (depth < 8) {
             match mapGet(aliasBodies, tn) {
                 Some(bodyTy) -> collectTyConsExpanded(bodyTy, aliasBodies, depth + 1, acc),
-                None -> cellSet(acc, addUniqueStr(cellGet(acc), tn)),
+                None -> acc <- addUniqueStr(@acc, tn),
             }
-        } else cellSet(acc, addUniqueStr(cellGet(acc), tn))
+        } else acc <- addUniqueStr(@acc, tn)
     },
     TyArr(m, ps, r) -> {
         collectTyConsExpanded(m, aliasBodies, depth, acc);
@@ -2137,23 +1592,23 @@ def checkOrphanInstance(
         };
         if (ownsConcept) None
         else {
-            let tyCons: Cell (List String) = cellNew(Nil);
+            let tyCons: Cell (List String) = cell Nil;
             collectTyConsList(typeArgs, aliasBodies, 0, tyCons);
-            let cur = cellNew(cellGet(tyCons));
-            let ownsAnyType = cellNew(false);
-            while (match cellGet(cur) { Nil -> false, _ -> !cellGet(ownsAnyType) }) {
-                match cellGet(cur) {
+            let cur = cell (@tyCons);
+            let ownsAnyType = cell false;
+            while (match @cur { Nil -> false, _ -> !@ownsAnyType }) {
+                match @cur {
                     Cons(tn, r) -> {
                         match mapGet(typeOwners, tn) {
-                            Some(to) -> if (to == pkgOwner) cellSet(ownsAnyType, true) else (),
+                            Some(to) -> if (to == pkgOwner) ownsAnyType <- true,
                             None -> (),
                         };
-                        cellSet(cur, r)
+                        cur <- r
                     },
                     Nil -> (),
                 }
             };
-            if (cellGet(ownsAnyType)) None
+            if (@ownsAnyType) None
             else Some(
                 "Orphan instance in package '" + pkgOwner + "': cannot implement foreign concept '"
                 + conceptName + "' for foreign types (define the instance in the package owning the concept or one of its target types)"
@@ -2167,7 +1622,7 @@ def registerExport(
     key: String,
     info: NameInfo
 ): Void = {
-    if (!mapContains(avail, key)) vecPush(allExportKeys, key) else ();
+    if (!mapContains(avail, key)) vecPush(allExportKeys, key);
     mapInsert(avail, key, info)
 }
 
@@ -2184,10 +1639,10 @@ def compileLoadedCache(
     let totalMods = vecLen(orderKeys);
 
     let depsMap: Map String (List String) = mapNew();
-    let i1 = cellNew(0);
-    while (cellGet(i1) < totalMods) {
-        let mk = vecGetOr(orderKeys, cellGet(i1), "");
-        let deps = cellNew(Nil);
+    let i1 = cell 0;
+    while (@i1 < totalMods) {
+        let mk = vecGetOr(orderKeys, @i1, "");
+        let deps = cell Nil;
         match mapGet(cache, mk) {
             Some(m) -> {
                 let curPkg = match mapGet(pkgMap, m.pkgOwner) {
@@ -2195,54 +1650,40 @@ def compileLoadedCache(
                     None -> fallbackRoot,
                 };
                 if (mapContains(cache, "std.option") && mk != "std.option" && moduleNeedsStdOption(m.defs)) {
-                    cellSet(deps, addUniqueStr(cellGet(deps), "std.option"))
-                } else ();
+                    deps <- addUniqueStr(@deps, "std.option")
+                };
                 if (mapContains(cache, "std.result") && mk != "std.result" && moduleUsesTry(m.defs)) {
-                    cellSet(deps, addUniqueStr(cellGet(deps), "std.result"))
-                } else ();
-
-                let curSub = cellNew(m.submodules);
-                while (match cellGet(curSub) { Nil -> false, _ -> true }) {
-                    match cellGet(curSub) {
-                        Cons(ck, r) -> {
-                            if (ck != mk && mapContains(cache, ck)) cellSet(deps, addUniqueStr(cellGet(deps), ck)) else ();
-                            cellSet(curSub, r)
-                        },
-                        Nil -> (),
-                    }
+                    deps <- addUniqueStr(@deps, "std.result")
                 };
 
+                forEach(m.submodules, ck -> {
+if (ck != mk && mapContains(cache, ck)) deps <- addUniqueStr(@deps, ck)
+                });
+
                 let cands = collectCandidateModPathsFromMod(m);
-                let cc = cellNew(cands);
-                while (match cellGet(cc) { Nil -> false, _ -> true }) {
-                    match cellGet(cc) {
-                        Cons(segs, rc) -> {
-                            match translateModSegsForPkg(curPkg, mk, segs, cache, legacyLibRoots) {
-                                Some(tk) -> if (tk != mk) cellSet(deps, addUniqueStr(cellGet(deps), tk)) else (),
-                                None -> (),
-                            };
-                            cellSet(cc, rc)
-                        },
-                        Nil -> (),
+                forEach(cands, segs -> {
+                    match translateModSegsForPkg(curPkg, mk, segs, cache, legacyLibRoots) {
+                        Some(tk) -> if (tk != mk) deps <- addUniqueStr(@deps, tk),
+                        None -> (),
                     }
-                }
+                })
             },
             None -> (),
         };
-        mapInsert(depsMap, mk, cellGet(deps));
-        cellSet(i1, cellGet(i1) + 1)
+        mapInsert(depsMap, mk, @deps);
+        i1 <- @i1 + 1
     };
 
     let stateMap: Map String Int = mapNew();
-    let topoOut: Cell (List String) = cellNew(Nil);
-    let allKeyListRev = cellNew(Nil);
-    let i2 = cellNew(0);
-    while (cellGet(i2) < totalMods) {
-        cellSet(allKeyListRev, Cons(vecGetOr(orderKeys, cellGet(i2), ""), cellGet(allKeyListRev)));
-        cellSet(i2, cellGet(i2) + 1)
+    let topoOut: Cell (List String) = cell Nil;
+    let allKeyListRev = cell Nil;
+    let i2 = cell 0;
+    while (@i2 < totalMods) {
+        allKeyListRev <- Cons(vecGetOr(orderKeys, @i2, ""), @allKeyListRev);
+        i2 <- @i2 + 1
     };
-    topoVisitList(listRev(cellGet(allKeyListRev)), depsMap, stateMap, topoOut)?;
-    let topoKeys = cellGet(topoOut);
+    topoVisitList(listRev(@allKeyListRev), depsMap, stateMap, topoOut)?;
+    let topoKeys = @topoOut;
 
     let avail: Map String NameInfo = mapNew();
     let allExportKeys: Vec String = vecNew();
@@ -2254,153 +1695,130 @@ def compileLoadedCache(
     let aliasBodies: Map String Type = mapNew();
 
     let preludePrimSet: Map String Bool = mapNew();
-    let cpPrim = cellNew(preludePrimSpecs());
-    while (match cellGet(cpPrim) { Nil -> false, _ -> true }) {
-        match cellGet(cpPrim) {
-            Cons((pnm, _), rp) -> {
-                mapInsert(preludePrimSet, pnm, true);
-                cellSet(cpPrim, rp)
-            },
-            Nil -> (),
-        }
-    };
+    forEach(preludePrimSpecs(), entry -> { let (pnm, _) = entry; mapInsert(preludePrimSet, pnm, true) });
 
-    let curT = cellNew(topoKeys);
-    while (match cellGet(curT) { Nil -> false, _ -> true }) {
-        match cellGet(curT) {
-            Cons(mk, rT) -> {
-                let pref = mk;
-                let ownVRev = cellNew(Nil);
-                let ownTRev = cellNew(Nil);
-                let ownCRev = cellNew(Nil);
-                match mapGet(cache, mk) {
-                    Some(m) -> {
-                        let curD = cellNew(m.defs);
-                        while (match cellGet(curD) { Nil -> false, _ -> true }) {
-                            match cellGet(curD) {
-                                Cons((vis, d), rD) -> {
-                                    let orig = d.ident;
-                                    let isRootValueShadow =
-                                        pref == ""
-                                        && (mapContains(preludePrimSet, orig) || strStartsWith(orig, "__gs_"))
-                                        && match d.item {
-                                            ItForm(_) -> true,
-                                            ItExtern(_, _, _, _) -> true,
-                                            _ -> false,
-                                        };
-                                    let qname = if (isRootValueShadow) "$root." + orig else joinKeyPrefix(pref, orig);
-                                    let exportKey = if (isRootValueShadow) orig else qname;
-                                    registerExport(avail, allExportKeys, exportKey, MkNameInfo {
-                                        qualifiedName: qname,
-                                        isPublic: isPublicVis(vis),
-                                        definedInMod: pref,
-                                        viaExplicitAlias: false,
-                                    });
-                                    match d.item {
-                                        ItAlg(_, _) -> mapInsert(typeOwners, qname, m.pkgOwner),
-                                        ItConcept(_, _, _, _) -> mapInsert(conceptOwners, qname, m.pkgOwner),
-                                        _ -> (),
-                                    };
-                                    if (pref != "") {
-                                        cellSet(ownVRev, Cons((orig, qname), cellGet(ownVRev)));
-                                        match d.item {
-                                            ItAlg(_, _) -> cellSet(ownTRev, Cons((orig, qname), cellGet(ownTRev))),
-                                            ItAlias(_, _) -> cellSet(ownTRev, Cons((orig, qname), cellGet(ownTRev))),
-                                            ItConcept(_, _, _, _) -> cellSet(ownTRev, Cons((orig, qname), cellGet(ownTRev))),
-                                            _ -> (),
+    forEach(topoKeys, mk -> {
+        let pref = mk;
+        let ownVRev = cell Nil;
+        let ownTRev = cell Nil;
+        let ownCRev = cell Nil;
+        match mapGet(cache, mk) {
+            Some(m) -> {
+                let curD = cell m.defs;
+                while (match @curD { Nil -> false, _ -> true }) {
+                    match @curD {
+                        Cons((vis, d), rD) -> {
+                            let orig = d.ident;
+                            let isRootValueShadow =
+                                pref == ""
+                                && (mapContains(preludePrimSet, orig) || strStartsWith(orig, "__gs_"))
+                                && match d.item {
+                                    ItForm(_) -> true,
+                                    ItExtern(_, _, _, _) -> true,
+                                    _ -> false,
+                                };
+                            let qname = if (isRootValueShadow) "$root." + orig else joinKeyPrefix(pref, orig);
+                            let exportKey = if (isRootValueShadow) orig else qname;
+                            registerExport(avail, allExportKeys, exportKey, MkNameInfo {
+                                qualifiedName: qname,
+                                isPublic: isPublicVis(vis),
+                                definedInMod: pref,
+                                viaExplicitAlias: false,
+                            });
+                            match d.item {
+                                ItAlg(_, _) -> mapInsert(typeOwners, qname, m.pkgOwner),
+                                ItConcept(_, _, _, _) -> mapInsert(conceptOwners, qname, m.pkgOwner),
+                                _ -> (),
+                            };
+                            if (pref != "") {
+                                ownVRev <- Cons((orig, qname), @ownVRev);
+                                match d.item {
+                                    ItAlg(_, _) -> ownTRev <- Cons((orig, qname), @ownTRev),
+                                    ItAlias(_, _) -> ownTRev <- Cons((orig, qname), @ownTRev),
+                                    ItConcept(_, _, _, _) -> ownTRev <- Cons((orig, qname), @ownTRev),
+                                    _ -> (),
+                                }
+                            } else if (isRootValueShadow) {
+                                ownVRev <- Cons((orig, qname), @ownVRev)
+                            };
+
+                            match d.item {
+                                ItAlg(_, vs) -> {
+                                    let isOpaque = hasAttrOpaque(d.attrs);
+                                    let curV = cell vs;
+                                    while (match @curV { Nil -> false, _ -> true }) {
+                                        match @curV {
+                                            Cons(vd, rV) -> {
+                                                let qctor = joinKeyPrefix(pref, vd.vname);
+                                                if (isOpaque && vd.vname == orig) {
+                                                    ()
+                                                } else {
+                                                    registerExport(avail, allExportKeys, qctor, MkNameInfo {
+                                                        qualifiedName: qctor,
+                                                        isPublic: if (isOpaque) false else isPublicVis(vis),
+                                                        definedInMod: pref,
+                                                        viaExplicitAlias: false,
+                                                    })
+                                                };
+                                                if (pref != "") {
+                                                    ownVRev <- Cons((vd.vname, qctor), @ownVRev);
+                                                    ownCRev <- Cons((vd.vname, qctor), @ownCRev)
+                                                };
+                                                curV <- rV
+                                            },
+                                            Nil -> (),
                                         }
-                                    } else if (isRootValueShadow) {
-                                        cellSet(ownVRev, Cons((orig, qname), cellGet(ownVRev)))
-                                    } else ();
-
-                                    match d.item {
-                                        ItAlg(_, vs) -> {
-                                            let isOpaque = hasAttrOpaque(d.attrs);
-                                            let curV = cellNew(vs);
-                                            while (match cellGet(curV) { Nil -> false, _ -> true }) {
-                                                match cellGet(curV) {
-                                                    Cons(vd, rV) -> {
-                                                        let qctor = joinKeyPrefix(pref, vd.vname);
-                                                        if (isOpaque && vd.vname == orig) {
-                                                            ()
-                                                        } else {
-                                                            registerExport(avail, allExportKeys, qctor, MkNameInfo {
-                                                                qualifiedName: qctor,
-                                                                isPublic: if (isOpaque) false else isPublicVis(vis),
-                                                                definedInMod: pref,
-                                                                viaExplicitAlias: false,
-                                                            })
-                                                        };
-                                                        if (pref != "") {
-                                                            cellSet(ownVRev, Cons((vd.vname, qctor), cellGet(ownVRev)));
-                                                            cellSet(ownCRev, Cons((vd.vname, qctor), cellGet(ownCRev)))
-                                                        } else ();
-                                                        cellSet(curV, rV)
-                                                    },
-                                                    Nil -> (),
-                                                }
-                                            }
-                                        },
-                                        ItConcept(_, _, _, ms) -> {
-                                            let curM = cellNew(ms);
-                                            while (match cellGet(curM) { Nil -> false, _ -> true }) {
-                                                match cellGet(curM) {
-                                                    Cons(md, rM) -> {
-                                                        let isRootMethodShadow = pref == "" && (mapContains(preludePrimSet, md.mname) || strStartsWith(md.mname, "__gs_"));
-                                                        let qm = if (isRootMethodShadow) "$root." + md.mname else joinKeyPrefix(pref, md.mname);
-                                                        let mExportKey = if (isRootMethodShadow) md.mname else qm;
-                                                        registerExport(avail, allExportKeys, mExportKey, MkNameInfo {
-                                                            qualifiedName: qm,
-                                                            isPublic: isPublicVis(vis),
-                                                            definedInMod: pref,
-                                                            viaExplicitAlias: false,
-                                                        });
-                                                        if (pref != "" || isRootMethodShadow) {
-                                                            cellSet(ownVRev, Cons((md.mname, qm), cellGet(ownVRev)))
-                                                        } else ();
-                                                        cellSet(curM, rM)
-                                                    },
-                                                    Nil -> (),
-                                                }
-                                            }
-                                        },
-                                        _ -> (),
-                                    };
-                                    cellSet(curD, rD)
+                                    }
                                 },
-                                Nil -> (),
-                            }
-                        }
-                    },
-                    None -> (),
-                };
-                mapInsert(modOwnVals, mk, listRev(cellGet(ownVRev)));
-                mapInsert(modOwnTys, mk, listRev(cellGet(ownTRev)));
-                mapInsert(modOwnCtors, mk, listRev(cellGet(ownCRev)));
-                cellSet(curT, rT)
+                                ItConcept(_, _, _, ms) -> {
+                                    forEach(ms, (md: MethodDecl) -> {
+                                        let isRootMethodShadow = pref == "" && (mapContains(preludePrimSet, md.mname) || strStartsWith(md.mname, "__gs_"));
+                                        let qm = if (isRootMethodShadow) "$root." + md.mname else joinKeyPrefix(pref, md.mname);
+                                        let mExportKey = if (isRootMethodShadow) md.mname else qm;
+                                        registerExport(avail, allExportKeys, mExportKey, MkNameInfo {
+                                            qualifiedName: qm,
+                                            isPublic: isPublicVis(vis),
+                                            definedInMod: pref,
+                                            viaExplicitAlias: false,
+                                        });
+                                        if (pref != "" || isRootMethodShadow) {
+                                            ownVRev <- Cons((md.mname, qm), @ownVRev)
+                                        }
+                                    })
+                                },
+                                _ -> (),
+                            };
+                            curD <- rD
+                        },
+                        Nil -> (),
+                    }
+                }
             },
-            Nil -> (),
-        }
-    };
+            None -> (),
+        };
+        mapInsert(modOwnVals, mk, listRev(@ownVRev));
+        mapInsert(modOwnTys, mk, listRev(@ownTRev));
+        mapInsert(modOwnCtors, mk, listRev(@ownCRev))
+    });
 
     if (mapContains(cache, "std.sync")) {
         registerExport(avail, allExportKeys, "std.sync.AtomicInt", MkNameInfo { qualifiedName: "AtomicInt", isPublic: true, definedInMod: "std.sync", viaExplicitAlias: false });
         registerExport(avail, allExportKeys, "std.sync.MVar", MkNameInfo { qualifiedName: "MVar", isPublic: true, definedInMod: "std.sync", viaExplicitAlias: false });
         registerExport(avail, allExportKeys, "std.sync.Chan", MkNameInfo { qualifiedName: "Chan", isPublic: true, definedInMod: "std.sync", viaExplicitAlias: false })
-    } else ();
+    };
     if (mapContains(cache, "std.task")) {
         registerExport(avail, allExportKeys, "std.task.Task", MkNameInfo { qualifiedName: "Task", isPublic: true, definedInMod: "std.task", viaExplicitAlias: false })
-    } else ();
+    };
     if (mapContains(cache, "std.actor")) {
         registerExport(avail, allExportKeys, "std.actor.Actor", MkNameInfo { qualifiedName: "Actor", isPublic: true, definedInMod: "std.actor", viaExplicitAlias: false })
-    } else ();
+    };
 
-    let outDefsRev: Cell (List Def) = cellNew(Nil);
-    let curM2 = cellNew(topoKeys);
-    let errFinal: Cell (Option String) = cellNew(None);
+    let outDefsRev: Cell (List Def) = cell Nil;
+    let curM2 = cell topoKeys;
+    let errFinal: Cell (Option String) = cell None;
 
-    while (match cellGet(curM2) { Nil -> false, _ -> match cellGet(errFinal) { None -> true, Some(_) -> false } }) {
-        match cellGet(curM2) {
+    while (match @curM2 { Nil -> false, _ -> match @errFinal { None -> true, Some(_) -> false } }) {
+        match @curM2 {
             Cons(mk, rM2) -> {
                 match mapGet(cache, mk) {
                     Some(m) -> {
@@ -2410,23 +1828,14 @@ def compileLoadedCache(
                             None -> fallbackRoot,
                         };
                         match resolveModuleImports(m.imports, curPkg, pref, cache, legacyLibRoots, avail, allExportKeys) {
-                            Err(e) -> cellSet(errFinal, Some(e)),
+                            Err(e) -> errFinal <- Some(e),
                             Ok((impPairs, modAliasPairs)) -> {
                                 let imapLookup: Map String (String, Bool) = mapNew();
-                                let curIP = cellNew(impPairs);
-                                while (match cellGet(curIP) { Nil -> false, _ -> true }) {
-                                    match cellGet(curIP) {
-                                        Cons((ln, qn, viaAl), rIP) -> {
-                                            mapInsert(imapLookup, ln, (qn, viaAl));
-                                            cellSet(curIP, rIP)
-                                        },
-                                        Nil -> (),
-                                    }
-                                };
+                                forEach(impPairs, entry -> { let (ln, qn, viaAl) = entry; mapInsert(imapLookup, ln, (qn, viaAl)) });
 
-                                let curPU = cellNew(m.imports);
-                                while (match cellGet(curPU) { Nil -> false, _ -> true }) {
-                                    match cellGet(curPU) {
+                                let curPU = cell m.imports;
+                                while (match @curPU { Nil -> false, _ -> true }) {
+                                    match @curPU {
                                         Cons((VisPublic, u), rPU) -> {
                                             match u {
                                                 UseSingle(p, _) -> {
@@ -2447,44 +1856,31 @@ def compileLoadedCache(
                                                     None -> (),
                                                 },
                                                 UseMulti(_, sps) -> {
-                                                    let curS = cellNew(sps);
-                                                    while (match cellGet(curS) { Nil -> false, _ -> true }) {
-                                                        match cellGet(curS) {
-                                                            Cons(sp, rS) -> {
-                                                                let ln = useSpecLocalName(sp);
-                                                                match mapGet(imapLookup, ln) {
-                                                                    Some((tq, viaAl)) -> {
-                                                                        let ek = joinKeyPrefix(pref, ln);
-                                                                        let expViaAl = match sp.alias { Some(_) -> true, None -> viaAl };
-                                                                        registerExport(avail, allExportKeys, ek, MkNameInfo { qualifiedName: tq, isPublic: true, definedInMod: pref, viaExplicitAlias: expViaAl })
-                                                                    },
-                                                                    None -> (),
-                                                                };
-                                                                cellSet(curS, rS)
+                                                    forEach(sps, (sp: UseSpec) -> {
+                                                        let ln = useSpecLocalName(sp);
+                                                        match mapGet(imapLookup, ln) {
+                                                            Some((tq, viaAl)) -> {
+                                                                let ek = joinKeyPrefix(pref, ln);
+                                                                let expViaAl = match sp.alias { Some(_) -> true, None -> viaAl };
+                                                                registerExport(avail, allExportKeys, ek, MkNameInfo { qualifiedName: tq, isPublic: true, definedInMod: pref, viaExplicitAlias: expViaAl })
                                                             },
-                                                            Nil -> (),
+                                                            None -> (),
                                                         }
-                                                    }
+                                                    })
                                                 },
                                                 UseGlob(_) -> {
-                                                    let curG = cellNew(impPairs);
-                                                    while (match cellGet(curG) { Nil -> false, _ -> true }) {
-                                                        match cellGet(curG) {
-                                                            Cons((ln, tq, viaAl), rG) -> {
-                                                                let ek = joinKeyPrefix(pref, ln);
-                                                                if (!mapContains(avail, ek)) {
-                                                                    registerExport(avail, allExportKeys, ek, MkNameInfo { qualifiedName: tq, isPublic: true, definedInMod: pref, viaExplicitAlias: viaAl })
-                                                                } else ();
-                                                                cellSet(curG, rG)
-                                                            },
-                                                            Nil -> (),
+                                                    forEach(impPairs, entry -> {
+                                                        let (ln, tq, viaAl) = entry;
+                                                        let ek = joinKeyPrefix(pref, ln);
+                                                        if (!mapContains(avail, ek)) {
+                                                            registerExport(avail, allExportKeys, ek, MkNameInfo { qualifiedName: tq, isPublic: true, definedInMod: pref, viaExplicitAlias: viaAl })
                                                         }
-                                                    }
+                                                    })
                                                 },
                                             };
-                                            cellSet(curPU, rPU)
+                                            curPU <- rPU
                                         },
-                                        Cons(_, rPU) -> cellSet(curPU, rPU),
+                                        Cons(_, rPU) -> curPU <- rPU,
                                         Nil -> (),
                                     }
                                 };
@@ -2494,56 +1890,32 @@ def compileLoadedCache(
                                 let ctorMap: Map String String = mapNew();
                                 let modAliasMap: Map String String = mapNew();
 
-                                let curMA = cellNew(modAliasPairs);
-                                while (match cellGet(curMA) { Nil -> false, _ -> true }) {
-                                    match cellGet(curMA) {
-                                        Cons((al, cm), rMA) -> {
-                                            mapInsert(modAliasMap, al, cm);
-                                            cellSet(curMA, rMA)
-                                        },
-                                        Nil -> (),
-                                    }
-                                };
+                                forEach(modAliasPairs, entry -> { let (al, cm) = entry; mapInsert(modAliasMap, al, cm) });
 
-                                let curP = cellNew(impPairs);
-                                while (match cellGet(curP) { Nil -> false, _ -> true }) {
-                                    match cellGet(curP) {
-                                        Cons((ln, qn, _), rP) -> {
-                                            mapInsert(valMap, ln, qn);
-                                            if (strLen(ln) > 0 && isUpperByte(strByteAt(ln, 0))) {
-                                                mapInsert(tyMap, ln, qn);
-                                                mapInsert(ctorMap, ln, qn)
-                                            } else ();
-                                            cellSet(curP, rP)
-                                        },
-                                        Nil -> (),
+                                forEach(impPairs, entry -> {
+                                    let (ln, qn, _) = entry;
+                                    mapInsert(valMap, ln, qn);
+                                    if (strLen(ln) > 0 && isUpperByte(strByteAt(ln, 0))) {
+                                        mapInsert(tyMap, ln, qn);
+                                        mapInsert(ctorMap, ln, qn)
                                     }
-                                };
+                                });
 
                                 match mapGet(modOwnVals, mk) {
                                     Some(ovs) -> {
-                                        let c = cellNew(ovs);
-                                        while (match cellGet(c) { Nil -> false, _ -> true }) {
-                                            match cellGet(c) { Cons((k, v), r) -> { mapInsert(valMap, k, v); cellSet(c, r) }, Nil -> () }
-                                        }
+                                        forEach(ovs, entry -> { let (k, v) = entry; mapInsert(valMap, k, v) })
                                     },
                                     None -> (),
                                 };
                                 match mapGet(modOwnTys, mk) {
                                     Some(ots) -> {
-                                        let c = cellNew(ots);
-                                        while (match cellGet(c) { Nil -> false, _ -> true }) {
-                                            match cellGet(c) { Cons((k, v), r) -> { mapInsert(tyMap, k, v); cellSet(c, r) }, Nil -> () }
-                                        }
+                                        forEach(ots, entry -> { let (k, v) = entry; mapInsert(tyMap, k, v) })
                                     },
                                     None -> (),
                                 };
                                 match mapGet(modOwnCtors, mk) {
                                     Some(ocs) -> {
-                                        let c = cellNew(ocs);
-                                        while (match cellGet(c) { Nil -> false, _ -> true }) {
-                                            match cellGet(c) { Cons((k, v), r) -> { mapInsert(ctorMap, k, v); cellSet(c, r) }, Nil -> () }
-                                        }
+                                        forEach(ocs, entry -> { let (k, v) = entry; mapInsert(ctorMap, k, v) })
                                     },
                                     None -> (),
                                 };
@@ -2554,26 +1926,26 @@ def compileLoadedCache(
                                     let rootHasOpt = pref == "" && mapContains(avail, "Option");
                                     if (!rootHasOpt && !mapContains(tyMap, "Option")) {
                                         mapInsert(tyMap, "Option", "std.option.Option")
-                                    } else ();
+                                    };
                                     let rootHasSome = pref == "" && mapContains(avail, "Some");
-                                    if (!rootHasSome && !mapContains(valMap, "Some")) { mapInsert(valMap, "Some", "std.option.Some") } else ();
-                                    if (!rootHasSome && !mapContains(ctorMap, "Some")) { mapInsert(ctorMap, "Some", "std.option.Some") } else ();
+                                    if (!rootHasSome && !mapContains(valMap, "Some")) { mapInsert(valMap, "Some", "std.option.Some") };
+                                    if (!rootHasSome && !mapContains(ctorMap, "Some")) { mapInsert(ctorMap, "Some", "std.option.Some") };
                                     let rootHasNone = pref == "" && mapContains(avail, "None");
-                                    if (!rootHasNone && !mapContains(valMap, "None")) { mapInsert(valMap, "None", "std.option.None") } else ();
-                                    if (!rootHasNone && !mapContains(ctorMap, "None")) { mapInsert(ctorMap, "None", "std.option.None") } else ()
-                                } else ();
+                                    if (!rootHasNone && !mapContains(valMap, "None")) { mapInsert(valMap, "None", "std.option.None") };
+                                    if (!rootHasNone && !mapContains(ctorMap, "None")) { mapInsert(ctorMap, "None", "std.option.None") }
+                                };
                                 if (mk != "std.result" && mapContains(cache, "std.result")) {
                                     let rootHasRes = pref == "" && mapContains(avail, "Result");
                                     if (!rootHasRes && !mapContains(tyMap, "Result")) {
                                         mapInsert(tyMap, "Result", "std.result.Result")
-                                    } else ();
+                                    };
                                     let rootHasOk = pref == "" && mapContains(avail, "Ok");
-                                    if (!rootHasOk && !mapContains(valMap, "Ok")) { mapInsert(valMap, "Ok", "std.result.Ok") } else ();
-                                    if (!rootHasOk && !mapContains(ctorMap, "Ok")) { mapInsert(ctorMap, "Ok", "std.result.Ok") } else ();
+                                    if (!rootHasOk && !mapContains(valMap, "Ok")) { mapInsert(valMap, "Ok", "std.result.Ok") };
+                                    if (!rootHasOk && !mapContains(ctorMap, "Ok")) { mapInsert(ctorMap, "Ok", "std.result.Ok") };
                                     let rootHasErr = pref == "" && mapContains(avail, "Err");
-                                    if (!rootHasErr && !mapContains(valMap, "Err")) { mapInsert(valMap, "Err", "std.result.Err") } else ();
-                                    if (!rootHasErr && !mapContains(ctorMap, "Err")) { mapInsert(ctorMap, "Err", "std.result.Err") } else ()
-                                } else ();
+                                    if (!rootHasErr && !mapContains(valMap, "Err")) { mapInsert(valMap, "Err", "std.result.Err") };
+                                    if (!rootHasErr && !mapContains(ctorMap, "Err")) { mapInsert(ctorMap, "Err", "std.result.Err") }
+                                };
 
                                 let okCtor = match mapGet(ctorMap, "Ok") {
                                     Some(q) -> q,
@@ -2592,95 +1964,83 @@ def compileLoadedCache(
                                     None -> if (mapContains(avail, "std.option.None") && !mapContains(avail, "None")) "std.option.None" else "None",
                                 };
                                 let localAliasHead: Map String String = mapNew();
-                                let scanAl0 = cellNew(m.defs);
-                                while (match cellGet(scanAl0) { Nil -> false, _ -> true }) {
-                                    match cellGet(scanAl0) {
+                                let scanAl0 = cell m.defs;
+                                while (match @scanAl0 { Nil -> false, _ -> true }) {
+                                    match @scanAl0 {
                                         Cons((_, ad), rAl) -> {
                                             match ad.item {
                                                 ItAlias(_, scm) -> mapInsert(localAliasHead, ad.ident, schemeHeadConName(scm)),
                                                 _ -> (),
                                             };
-                                            cellSet(scanAl0, rAl)
+                                            scanAl0 <- rAl
                                         },
                                         Nil -> (),
                                     }
                                 };
-                                let optionTypeNames = cellNew(["Option", "std.option.Option"]);
-                                let resultTypeNames = cellNew(["Result", "std.result.Result"]);
-                                let scanAl = cellNew(m.defs);
-                                while (match cellGet(scanAl) { Nil -> false, _ -> true }) {
-                                    match cellGet(scanAl) {
+                                let optionTypeNames = cell (["Option", "std.option.Option"]);
+                                let resultTypeNames = cell (["Result", "std.result.Result"]);
+                                let scanAl = cell m.defs;
+                                while (match @scanAl { Nil -> false, _ -> true }) {
+                                    match @scanAl {
                                         Cons((_, ad), rAl) -> {
                                             match ad.item {
                                                 ItAlias(_, _) -> {
                                                     let k = resolveTryAliasKind(ad.ident, localAliasHead, tyMap, modAliasMap, aliasBodies, Nil);
                                                     if (k == 1) {
-                                                        cellSet(optionTypeNames, addUniqueStr(cellGet(optionTypeNames), ad.ident))
+                                                        optionTypeNames <- addUniqueStr(@optionTypeNames, ad.ident)
                                                     } else if (k == 2) {
-                                                        cellSet(resultTypeNames, addUniqueStr(cellGet(resultTypeNames), ad.ident))
-                                                    } else ()
+                                                        resultTypeNames <- addUniqueStr(@resultTypeNames, ad.ident)
+                                                    }
                                                 },
                                                 _ -> (),
                                             };
-                                            cellSet(scanAl, rAl)
+                                            scanAl <- rAl
                                         },
                                         Nil -> (),
                                     }
                                 };
-                                let scanImpAl = cellNew(impPairs);
-                                while (match cellGet(scanImpAl) { Nil -> false, _ -> true }) {
-                                    match cellGet(scanImpAl) {
-                                        Cons((ln, qn, _), rImp) -> {
-                                            if (strLen(ln) > 0 && isUpperByte(strByteAt(ln, 0))) {
-                                                let k = resolveTryAliasKind(ln, localAliasHead, tyMap, modAliasMap, aliasBodies, Nil);
-                                                if (k == 1) {
-                                                    cellSet(optionTypeNames, addUniqueStr(addUniqueStr(cellGet(optionTypeNames), ln), qn))
-                                                } else if (k == 2) {
-                                                    cellSet(resultTypeNames, addUniqueStr(addUniqueStr(cellGet(resultTypeNames), ln), qn))
-                                                } else ()
-                                            } else ();
-                                            cellSet(scanImpAl, rImp)
-                                        },
-                                        Nil -> (),
+                                forEach(impPairs, entry -> {
+                                    let (ln, qn, _) = entry;
+                                    if (strLen(ln) > 0 && isUpperByte(strByteAt(ln, 0))) {
+                                        let k = resolveTryAliasKind(ln, localAliasHead, tyMap, modAliasMap, aliasBodies, Nil);
+                                        if (k == 1) {
+                                            optionTypeNames <- addUniqueStr(addUniqueStr(@optionTypeNames, ln), qn)
+                                        } else if (k == 2) {
+                                            resultTypeNames <- addUniqueStr(addUniqueStr(@resultTypeNames, ln), qn)
+                                        }
                                     }
-                                };
+                                });
                                 let extAlKeys = mapKeys(aliasBodies);
-                                let ei = cellNew(0);
+                                let ei = cell 0;
                                 let en = vecLen(extAlKeys);
-                                while (cellGet(ei) < en) {
-                                    let ak = vecGetOr(extAlKeys, cellGet(ei), "");
+                                while (@ei < en) {
+                                    let ak = vecGetOr(extAlKeys, @ei, "");
                                     let k = resolveTryAliasKind(ak, localAliasHead, tyMap, modAliasMap, aliasBodies, Nil);
                                     if (k == 1 || k == 2) {
                                         if (k == 1) {
-                                            cellSet(optionTypeNames, addUniqueStr(cellGet(optionTypeNames), ak))
+                                            optionTypeNames <- addUniqueStr(@optionTypeNames, ak)
                                         } else {
-                                            cellSet(resultTypeNames, addUniqueStr(cellGet(resultTypeNames), ak))
+                                            resultTypeNames <- addUniqueStr(@resultTypeNames, ak)
                                         };
-                                        let cma = cellNew(modAliasPairs);
-                                        while (match cellGet(cma) { Nil -> false, _ -> true }) {
-                                            match cellGet(cma) {
-                                                Cons((al, cm), rma) -> {
-                                                    let cmDot = cm + ".";
-                                                    if (strStartsWith(ak, cmDot)) {
-                                                        let aliasedName = al + "." + strSlice(ak, strLen(cmDot), strLen(ak));
-                                                        if (k == 1) {
-                                                            cellSet(optionTypeNames, addUniqueStr(cellGet(optionTypeNames), aliasedName))
-                                                        } else {
-                                                            cellSet(resultTypeNames, addUniqueStr(cellGet(resultTypeNames), aliasedName))
-                                                        }
-                                                    } else ();
-                                                    cellSet(cma, rma)
-                                                },
-                                                Nil -> (),
+                                        forEach(modAliasPairs, entry -> {
+                                            let (al, cm) = entry;
+                                            let cmDot = cm + ".";
+                                            if (strStartsWith(ak, cmDot)) {
+                                                let aliasedName = al + "." + strSlice(ak, strLen(cmDot), strLen(ak));
+                                                if (k == 1) {
+                                                    optionTypeNames <- addUniqueStr(@optionTypeNames, aliasedName)
+                                                } else {
+                                                    resultTypeNames <- addUniqueStr(@resultTypeNames, aliasedName)
+                                                }
                                             }
-                                        }
-                                    } else ();
-                                    cellSet(ei, cellGet(ei) + 1)
+                                        })
+                                    };
+                                    ei <- @ei + 1
                                 };
-                                let optTypeList = cellGet(optionTypeNames);
-                                let resTypeList = cellGet(resultTypeNames);
+                                let optTypeList = @optionTypeNames;
+                                let resTypeList = @resultTypeNames;
 
-                                let errsCell: Cell (List String) = cellNew(Nil);
+                                let errsCell: Cell (List String) = cell Nil;
                                 let rctx = MkModRewriteCtx {
                                     curPkg: curPkg,
                                     curPrefix: pref,
@@ -2698,41 +2058,34 @@ def compileLoadedCache(
 
                                 let assertShadowed = mapContains(valMap, "assert");
                                 let assumeShadowed = mapContains(valMap, "assume");
-                                let curDefs = cellNew(m.defs);
-                                while (match cellGet(curDefs) { Nil -> false, _ -> true }) {
-                                    match cellGet(curDefs) {
-                                        Cons((_, rawDef), rDef) -> {
-                                            let adjDef = maybeAdjustScriptTryMode(rawDef, cache, valMap, m.defs, optTypeList);
-                                            let desugared = desugarTryInDef(adjDef, okCtor, errCtor, someCtor, noneCtor, optTypeList, resTypeList, assertShadowed, assumeShadowed, errsCell);
-                                            let rw = rewriteDefInMod(rctx, desugared);
-                                            match rw.item {
-                                                ItAlias(_, ScmMono(bodyTy)) -> mapInsert(aliasBodies, rw.ident, bodyTy),
-                                                ItAlias(_, ScmPoly(_, bodyTy)) -> mapInsert(aliasBodies, rw.ident, bodyTy),
-                                                ItInstance(qcn, qtargs, _, _) -> {
-                                                    match checkOrphanInstance(m.pkgOwner, qcn, qtargs, conceptOwners, typeOwners, aliasBodies) {
-                                                        Some(oerr) -> cellSet(errsCell, listAppend(cellGet(errsCell), [oerr])),
-                                                        None -> (),
-                                                    }
-                                                },
-                                                _ -> (),
-                                            };
-                                            cellSet(outDefsRev, Cons(rw, cellGet(outDefsRev)));
-                                            cellSet(curDefs, rDef)
+                                forEach(m.defs, entry -> {
+                                    let (_, rawDef) = entry;
+                                    let desugared = desugarTryInDef(rawDef, okCtor, errCtor, someCtor, noneCtor, optTypeList, resTypeList, assertShadowed, assumeShadowed, errsCell);
+                                    let rw = rewriteDefInMod(rctx, desugared);
+                                    match rw.item {
+                                        ItAlias(_, ScmMono(bodyTy)) -> mapInsert(aliasBodies, rw.ident, bodyTy),
+                                        ItAlias(_, ScmPoly(_, bodyTy)) -> mapInsert(aliasBodies, rw.ident, bodyTy),
+                                        ItInstance(qcn, qtargs, _, _) -> {
+                                            match checkOrphanInstance(m.pkgOwner, qcn, qtargs, conceptOwners, typeOwners, aliasBodies) {
+                                                Some(oerr) -> errsCell <- listAppend(@errsCell, [oerr]),
+                                                None -> (),
+                                            }
                                         },
-                                        Nil -> (),
-                                    }
-                                };
+                                        _ -> (),
+                                    };
+                                    outDefsRev <- Cons(rw, @outDefsRev)
+                                });
 
-                                match cellGet(errsCell) {
+                                match @errsCell {
                                     Nil -> (),
-                                    es -> cellSet(errFinal, Some(strJoin(es, "\n"))),
+                                    es -> errFinal <- Some(strJoin(es, "\n")),
                                 }
                             },
                         }
                     },
                     None -> (),
                 };
-                cellSet(curM2, rM2)
+                curM2 <- rM2
             },
             Nil -> (),
         }
@@ -2740,36 +2093,27 @@ def compileLoadedCache(
 
     let pubExp: Map String NameInfo = mapNew();
     let ekLen = vecLen(allExportKeys);
-    let ekIdx = cellNew(0);
-    while (cellGet(ekIdx) < ekLen) {
-        let ek = vecGetOr(allExportKeys, cellGet(ekIdx), "");
+    let ekIdx = cell 0;
+    while (@ekIdx < ekLen) {
+        let ek = vecGetOr(allExportKeys, @ekIdx, "");
         match mapGet(avail, ek) {
             Some(info) if (info.isPublic) -> mapInsert(pubExp, ek, info),
             _ -> (),
         };
-        cellSet(ekIdx, cellGet(ekIdx) + 1)
+        ekIdx <- @ekIdx + 1
     };
-    cellSet(gLoaderLastExports, pubExp);
+    gLoaderLastExports <- pubExp;
 
-    match cellGet(errFinal) {
+    match @errFinal {
         Some(e) -> Err(e),
-        None -> Ok(listRev(cellGet(outDefsRev))),
+        None -> Ok(listRev(@outDefsRev)),
     }
 }
 
 def buildPkgMap(rootPkg: PkgSpec, extPkgs: List PkgSpec): Map String PkgSpec = {
     let mp: Map String PkgSpec = mapNew();
     mapInsert(mp, "", rootPkg);
-    let cur = cellNew(extPkgs);
-    while (match cellGet(cur) { Nil -> false, _ -> true }) {
-        match cellGet(cur) {
-            Cons(p, r) -> {
-                mapInsert(mp, p.pkgId, p);
-                cellSet(cur, r)
-            },
-            Nil -> (),
-        }
-    };
+    forEach(extPkgs, (p: PkgSpec) -> mapInsert(mp, p.pkgId, p));
     mp
 }
 
@@ -2840,14 +2184,14 @@ def resolveTryAliasKind(
 
 def computeRootSrcDirs(entryFile: String, srcRoot: String): List String = {
     let entryDir = pathDirname(entryFile);
-    let dirs = cellNew(Nil);
+    let dirs = cell Nil;
     if (entryDir != "" && entryDir != ".") {
-        cellSet(dirs, addUniqueStr(cellGet(dirs), entryDir))
-    } else ();
+        dirs <- addUniqueStr(@dirs, entryDir)
+    };
     if (srcRoot != "") {
-        cellSet(dirs, addUniqueStr(cellGet(dirs), srcRoot))
-    } else ();
-    match cellGet(dirs) {
+        dirs <- addUniqueStr(@dirs, srcRoot)
+    };
+    match @dirs {
         Nil -> ["."],
         ds -> ds,
     }
@@ -2875,7 +2219,7 @@ pub def loadSingleSourceProgramWithPkgsNamed(
 
     let fid = diagRegisterFile(entryName, src);
     let fm = parseFileModuleInFile(src, Nil, fid)?;
-    let inlines: Cell (List LoadedMod) = cellNew(Nil);
+    let inlines: Cell (List LoadedMod) = cell Nil;
     let (defs, imps, subs) = extractModuleItems("", Nil, fm.items, inlines);
     mapInsert(cache, "", MkLoadedMod {
         key: "",
@@ -2887,17 +2231,10 @@ pub def loadSingleSourceProgramWithPkgsNamed(
     });
     vecPush(orderKeys, "");
 
-    let curInl = cellNew(cellGet(inlines));
-    while (match cellGet(curInl) { Nil -> false, _ -> true }) {
-        match cellGet(curInl) {
-            Cons(im, r) -> {
-                mapInsert(cache, im.key, im);
-                vecPush(orderKeys, im.key);
-                cellSet(curInl, r)
-            },
-            Nil -> (),
-        }
-    };
+    forEach(@inlines, (im: LoadedMod) -> {
+        mapInsert(cache, im.key, im);
+        vecPush(orderKeys, im.key)
+    });
 
     loadExplicitSubmodules(rootPkg, subs, pkgMap, cache, orderKeys, [""])?;
     loadAllReachableModules(pkgMap, cache, orderKeys, libPaths, legacyLibRoots)?;

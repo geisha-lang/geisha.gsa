@@ -1,7 +1,9 @@
 // Core AST, Type, Scheme, and Operator Precedence definitions (`ast`)
 
-use std.option.{Option, Some, None}
-use std.list.{listRev, listAppend, listLen}
+use std.option.{Option, Some, None, mapOption}
+use std.result.{Result, Ok, Err}
+use std.list.{listRev, listAppend, listLen, listMap}
+use std.control.{Foldable, forEach, foldl, any}
 use std.buf.{bufNew, bufPushStr, bufPushByte, bufToString}
 
 pub data Span {
@@ -635,3 +637,162 @@ pub def infixPrecedence(op: String): Int =
 
 pub def isRightAssocOp(op: String): Bool =
     op == "==>" || (strLen(op) > 0 && strByteAt(op, strLen(op) - 1) == 58)
+
+// ============================================================================
+// Uniform Tree Traversal & Rewriting (`Plate`, Uniplate-style Concept)
+// ============================================================================
+
+/// Uniform single-layer tree traversal and rewriting over recursive AST/IR nodes.
+/// Laws: `mapChildren(x, id) == x`; `mapChildren(mapChildren(x, f), g) == mapChildren(x, c -> g(f(c)))`.
+pub concept Plate n {
+    def anyChild(node: n, pred: n -> Bool): Bool,
+    def mapChildren(node: n, f: n -> n): n,
+    def eachChild(node: n, f: n -> Void): Void = {
+        let _ = anyChild(node, c -> { f(c); false });
+        ()
+    },
+    def findMapChild(node: n, f: n -> Option r): Option r = {
+        let found = cell None;
+        let _ = anyChild(node, c -> match f(c) {
+            Some(r) -> { found <- Some(r); true },
+            None -> false,
+        });
+        @found
+    },
+    def tryEachChild(node: n, f: n -> Result Void e): Result Void e = {
+        let err = cell None;
+        let _ = anyChild(node, c -> match f(c) {
+            Ok(_) -> false,
+            Err(e) -> { err <- Some(e); true },
+        });
+        match @err { None -> Ok(()), Some(e) -> Err(e) }
+    },
+    def visitAll(node: n, f: n -> Void): Void = {
+        f(node);
+        eachChild(node, c -> visitAll(c, f))
+    },
+    def anyNode(node: n, pred: n -> Bool): Bool =
+        pred(node) || anyChild(node, c -> anyNode(c, pred)),
+    def transform(node: n, f: n -> n): n =
+        f(mapChildren(node, c -> transform(c, f)))
+}
+
+pub def patBoundNames(p: Pattern, acc: List String): List String = match p {
+    PatVar(nm, _) -> Cons(nm, acc),
+    PatWild -> acc,
+    PatLit(_) -> acc,
+    PatTuple(ps) -> foldl(ps, acc, (a, sub) -> patBoundNames(sub, a)),
+    PatCtor(_, ps) -> foldl(ps, acc, (a, sub) -> patBoundNames(sub, a)),
+    PatStruct(_, fs) -> foldl(fs, acc, (a, entry) -> {
+        let (_, sub, _, _) = entry;
+        patBoundNames(sub, a)
+    }),
+}
+
+pub def patBindsName(p: Pattern, nm: String): Bool = match p {
+    PatVar(v, _) -> v == nm,
+    PatTuple(ps) -> any(ps, sub -> patBindsName(sub, nm)),
+    PatCtor(_, ps) -> any(ps, sub -> patBindsName(sub, nm)),
+    PatStruct(_, fs) -> any(fs, entry -> {
+        let (_, sub, _, _) = entry;
+        patBindsName(sub, nm)
+    }),
+    _ -> false,
+}
+
+pub instance Plate Type {
+    def anyChild(ty, f) = match ty {
+        TyArr(m, ps, r) -> f(m) || any(ps, f) || f(r),
+        TyTuple(es) -> any(es, f),
+        TyComp(b, a) -> f(b) || f(a),
+        _ -> false,
+    }
+    def mapChildren(ty, f) = match ty {
+        TyArr(m, ps, r) -> TyArr(f(m), listMap(ps, f), f(r)),
+        TyTuple(es) -> TyTuple(listMap(es, f)),
+        TyComp(b, a) -> TyComp(f(b), f(a)),
+        _ -> ty,
+    }
+}
+
+pub instance Plate Pattern {
+    def anyChild(p, f) = match p {
+        PatTuple(ps) -> any(ps, f),
+        PatCtor(_, ps) -> any(ps, f),
+        PatStruct(_, fs) -> any(fs, entry -> { let (_, sub, _, _) = entry; f(sub) }),
+        _ -> false,
+    }
+    def mapChildren(p, f) = match p {
+        PatTuple(ps) -> PatTuple(listMap(ps, f)),
+        PatCtor(nm, ps) -> PatCtor(nm, listMap(ps, f)),
+        PatStruct(nm, fs) -> PatStruct(nm, listMap(fs, entry -> {
+            let (fnm, sub, sp, sh) = entry;
+            (fnm, f(sub), sp, sh)
+        })),
+        _ -> p,
+    }
+}
+
+pub instance Plate Form {
+    def anyChild(form, f) = match form.node {
+        ExTuple(es) -> any(es, f),
+        ExStructInit(_, fs) -> any(fs, entry -> { let (_, e) = entry; f(e) }),
+        ExList(es) -> any(es, f),
+        ExBlock(es) -> any(es, f),
+        ExApply(fnF, args) -> f(fnF) || any(args, f),
+        ExAbs(_, _, body) -> f(body),
+        ExBin(_, l, r) -> f(l) || f(r),
+        ExUn(_, e) -> f(e),
+        ExLet(_, v, b) -> f(v) || f(b),
+        ExIf(c, t, e) -> f(c) || f(t) || f(e),
+        ExWhile(c, b) -> f(c) || f(b),
+        ExMatch(s, arms) ->
+            f(s) || any(arms, (a: MatchArm) -> any(a.guard, f) || f(a.body)),
+        ExField(e, _) -> f(e),
+        ExTry(e) -> f(e),
+        ExContract(fc, body) ->
+            any(fc.fcRequires, entry -> { let (_, e) = entry; f(e) })
+            || any(fc.fcEnsures, (ec: EnsuresClause) -> f(ec.ecExpr))
+            || any(fc.fcDecreases, entry -> { let (_, e) = entry; f(e) })
+            || f(body),
+        ExLoopContract(invs, decs, body) ->
+            any(invs, entry -> { let (_, e) = entry; f(e) })
+            || any(decs, entry -> { let (_, e) = entry; f(e) })
+            || f(body),
+        _ -> false,
+    }
+    def mapChildren(form, f) = {
+        let nnode = match form.node {
+            ExTuple(es) -> ExTuple(listMap(es, f)),
+            ExStructInit(nm, fs) -> ExStructInit(nm, listMap(fs, entry -> { let (k, e) = entry; (k, f(e)) })),
+            ExList(es) -> ExList(listMap(es, f)),
+            ExBlock(es) -> ExBlock(listMap(es, f)),
+            ExApply(fnF, args) -> ExApply(f(fnF), listMap(args, f)),
+            ExAbs(ps, rt, body) -> ExAbs(ps, rt, f(body)),
+            ExBin(op, l, r) -> ExBin(op, f(l), f(r)),
+            ExUn(op, e) -> ExUn(op, f(e)),
+            ExLet(vd, v, b) -> ExLet(vd, f(v), f(b)),
+            ExIf(c, t, e) -> ExIf(f(c), f(t), f(e)),
+            ExWhile(c, b) -> ExWhile(f(c), f(b)),
+            ExMatch(s, arms) -> ExMatch(f(s), listMap(arms, (a: MatchArm) ->
+                MkMatchArm { pat: a.pat, guard: mapOption(a.guard, f), body: f(a.body) }
+            )),
+            ExField(e, fld) -> ExField(f(e), fld),
+            ExTry(e) -> ExTry(f(e)),
+            ExContract(fc, body) -> ExContract(MkFnContract {
+                fcRequires: listMap(fc.fcRequires, entry -> { let (sp, e) = entry; (sp, f(e)) }),
+                fcEnsures: listMap(fc.fcEnsures, (ec: EnsuresClause) ->
+                    MkEnsuresClause { ecBind: ec.ecBind, ecBindSpan: ec.ecBindSpan, ecSpan: ec.ecSpan, ecExpr: f(ec.ecExpr) }
+                ),
+                fcDecreases: listMap(fc.fcDecreases, entry -> { let (sp, e) = entry; (sp, f(e)) }),
+            }, f(body)),
+            ExLoopContract(invs, decs, body) -> ExLoopContract(
+                listMap(invs, entry -> { let (sp, e) = entry; (sp, f(e)) }),
+                listMap(decs, entry -> { let (sp, e) = entry; (sp, f(e)) }),
+                f(body)
+            ),
+            _ -> form.node,
+        };
+        MkForm { pos: form.pos, ty: form.ty, annot: form.annot, node: nnode }
+    }
+}

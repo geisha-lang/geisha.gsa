@@ -1,3 +1,4 @@
+use std.control.{Foldable, forEach}
 use builtins.{isOwnershipBufferPrimitive, isKnownCoreIntrinsic}
 // Core Geisha S-Expression Exporter (`--dump-core`)
 //
@@ -7,7 +8,7 @@ use builtins.{isOwnershipBufferPrimitive, isKnownCoreIntrinsic}
 
 use std.option.{Option, Some, None}
 use std.result.{Result, Ok, Err}
-use std.list.{listRev, listLen, listAppend}
+use std.list.{listRev, listLen, listAppend, listFilter}
 use std.buf.{StringBuf, bufNew, bufPushStr, bufPushByte, bufToString, bufLen}
 use std.map.{Map, mapNew, mapGet, mapInsert, mapContains}
 use std.str.{intToStr, i64ToStr, strStartsWith}
@@ -21,7 +22,8 @@ use ast.{
     UnOp, UnNot, UnNeg, UnBitNot,
     VarDecl, MkVarDecl,
     Pattern, PatVar, PatWild, PatLit, PatTuple, PatCtor, PatStruct,
-    emptySpan
+    emptySpan, listContainsStr,
+    Plate, eachChild
 }
 use infer.{
     VariantInfo, AdtInfo, mangleType, applyExplicitSubst, buildPairMap, findVariantByName
@@ -75,24 +77,24 @@ data DumpCtx {
 }
 
 def setDumpErr(ctx: DumpCtx, msg: String): Void =
-    match cellGet(ctx.dcErr) {
-        None -> cellSet(ctx.dcErr, Some(msg)),
+    match @ctx.dcErr {
+        None -> ctx.dcErr <- Some(msg),
         Some(_) -> (),
     }
 
 def pushQuotedStr(b: StringBuf, s: String): Void = {
     bufPushByte(b, 34);
     let n = strLen(s);
-    let i = cellNew(0);
-    while (cellGet(i) < n) {
-        let c = strByteAt(s, cellGet(i));
+    let i = cell 0;
+    while (@i < n) {
+        let c = strByteAt(s, @i);
         if (c == 34) bufPushStr(b, "\\\"")
         else if (c == 92) bufPushStr(b, "\\\\")
         else if (c == 10) bufPushStr(b, "\\n")
         else if (c == 13) bufPushStr(b, "\\r")
         else if (c == 9) bufPushStr(b, "\\t")
         else bufPushByte(b, c);
-        cellSet(i, cellGet(i) + 1)
+        i <- @i + 1
     };
     bufPushByte(b, 34)
 }
@@ -113,35 +115,21 @@ def registerCoreAdtMode(ctx: DumpCtx, baseName: String, targs: List Type, reqMod
     let fMode = if (useLocalClone || isInstAdtLocal(ctx, baseName, targs, baseMangled)) "local" else "shared";
     if (!mapContains(ctx.dcInstAdts, mangled)) {
         mapInsert(ctx.dcInstAdts, mangled, (baseName, targs, fMode));
-        cellSet(ctx.dcInstAdtOrder, Cons(mangled, cellGet(ctx.dcInstAdtOrder)));
+        ctx.dcInstAdtOrder <- Cons(mangled, @ctx.dcInstAdtOrder);
         match mapGet(ctx.dcProg.coreAdtReg, baseName) {
             Some(ainfo) -> {
                 let sub = buildPairMap(ainfo.typeParams, targs);
-                let cv = cellNew(ainfo.variants);
-                while (match cellGet(cv) { Nil -> false, _ -> true }) {
-                    match cellGet(cv) {
-                        Cons(vi, r) -> {
-                            let cf = cellNew(vi.fieldTypes);
-                            while (match cellGet(cf) { Nil -> false, _ -> true }) {
-                                match cellGet(cf) {
-                                    Cons(ft, fr) -> {
-                                        let instFt = applyExplicitSubst(ft, sub);
-                                        let tmp = bufNew();
-                                        emitCoreTyWithMode(ctx, tmp, instFt, fMode);
-                                        cellSet(cf, fr)
-                                    },
-                                    Nil -> (),
-                                }
-                            };
-                            cellSet(cv, r)
-                        },
-                        Nil -> (),
-                    }
-                }
+                forEach(ainfo.variants, (vi: VariantInfo) -> {
+                    forEach(vi.fieldTypes, ft -> {
+                        let instFt = applyExplicitSubst(ft, sub);
+                        let tmp = bufNew();
+                        emitCoreTyWithMode(ctx, tmp, instFt, fMode)
+                    })
+                })
             },
             None -> setDumpErr(ctx, "Unknown ADT '" + baseName + "'"),
         }
-    } else ();
+    };
     mangled
 }
 
@@ -162,35 +150,46 @@ def isDumpTermLocal(ctx: DumpCtx, fnName: String, tm: TaggedTerm): Bool = match 
     },
     TmIf(_, t, e) -> isDumpTermLocal(ctx, fnName, t) || isDumpTermLocal(ctx, fnName, e),
     TmMatch(_, arms) -> {
-        let hit = cellNew(false);
-        let cur = cellNew(arms);
-        while (match cellGet(cur) { Nil -> false, _ -> !cellGet(hit) }) {
-            match cellGet(cur) {
+        let hit = cell false;
+        let cur = cell arms;
+        while (match @cur { Nil -> false, _ -> !@hit }) {
+            match @cur {
                 Cons(a, r) -> {
-                    if (isDumpTermLocal(ctx, fnName, a.caBody)) cellSet(hit, true) else ();
-                    cellSet(cur, r)
+                    if (isDumpTermLocal(ctx, fnName, a.caBody)) hit <- true;
+                    cur <- r
                 },
                 Nil -> (),
             }
         };
-        cellGet(hit)
+        @hit
     },
     TmMakeData(adtName, _, args, _, targs) -> {
-        let hit = cellNew(isInstAdtLocal(ctx, adtName, targs, mangleCoreAdt(adtName, targs)));
-        let cur = cellNew(args);
-        while (match cellGet(cur) { Nil -> false, _ -> !cellGet(hit) }) {
-            match cellGet(cur) {
+        let hit = cell (isInstAdtLocal(ctx, adtName, targs, mangleCoreAdt(adtName, targs)));
+        let cur = cell args;
+        while (match @cur { Nil -> false, _ -> !@hit }) {
+            match @cur {
                 Cons(a, r) -> {
-                    if (isDumpTermLocal(ctx, fnName, a)) cellSet(hit, true) else ();
-                    cellSet(cur, r)
+                    if (isDumpTermLocal(ctx, fnName, a)) hit <- true;
+                    cur <- r
                 },
                 Nil -> (),
             }
         };
-        cellGet(hit)
+        @hit
     },
     TmApplyDir(vd, _) -> vd.vname == "cellNew" || vd.vname == "$gs$cellNew" || mapContains(ctx.dcRetLocal, vd.vname),
     _ -> false,
+}
+
+def unaryContainerCoreTag(base: String, fnMode: String): Option (String, String) = match base {
+    "Cell" -> Some(("(cell ", "local")),
+    "MutArray" -> Some(("(mut-array ", "local")),
+    "ImmArray" -> Some(("(imm-array ", fnMode)),
+    "Task" -> Some(("(task ", "shared")),
+    "MVar" -> Some(("(mvar ", "shared")),
+    "Chan" -> Some(("(chan ", "shared")),
+    "Actor" -> Some(("(actor ", "local")),
+    _ -> None,
 }
 
 def emitCoreTyWithMode(ctx: DumpCtx, b: StringBuf, ty: Type, fnMode: String): Void = match ty {
@@ -220,35 +219,21 @@ def emitCoreTyWithMode(ctx: DumpCtx, b: StringBuf, ty: Type, fnMode: String): Vo
         },
     TyTuple(es) -> {
         bufPushStr(b, "(tuple");
-        let cur = cellNew(es);
-        while (match cellGet(cur) { Nil -> false, _ -> true }) {
-            match cellGet(cur) {
-                Cons(t, r) -> {
-                    bufPushByte(b, 32);
-                    emitCoreTyWithMode(ctx, b, t, fnMode);
-                    cellSet(cur, r)
-                },
-                Nil -> (),
-            }
-        };
+        forEach(es, t -> {
+            bufPushByte(b, 32);
+            emitCoreTyWithMode(ctx, b, t, fnMode)
+        });
         bufPushByte(b, 41)
     },
     TyArr(_, ps, ret) -> {
         bufPushStr(b, "(fn ");
         bufPushStr(b, fnMode);
         bufPushStr(b, " (");
-        let first = cellNew(true);
-        let cur = cellNew(ps);
-        while (match cellGet(cur) { Nil -> false, _ -> true }) {
-            match cellGet(cur) {
-                Cons(p, r) -> {
-                    if (!cellGet(first)) bufPushByte(b, 32) else cellSet(first, false);
-                    emitCoreTyWithMode(ctx, b, p, fnMode);
-                    cellSet(cur, r)
-                },
-                Nil -> (),
-            }
-        };
+        let first = cell true;
+        forEach(ps, p -> {
+            if (!@first) bufPushByte(b, 32) else first <- false;
+            emitCoreTyWithMode(ctx, b, p, fnMode)
+        });
         bufPushStr(b, ") ");
         emitCoreTyWithMode(ctx, b, ret, fnMode);
         bufPushByte(b, 41)
@@ -256,115 +241,42 @@ def emitCoreTyWithMode(ctx: DumpCtx, b: StringBuf, ty: Type, fnMode: String): Vo
     TyComp(_, _) -> {
         let base = compBaseName(ty);
         let targs = extractTypeArgs(ty);
-        if (base == "Cell") {
-            match targs {
+        match unaryContainerCoreTag(base, fnMode) {
+            Some((head, elemMode)) -> match targs {
                 Cons(elemTy, Nil) -> {
-                    bufPushStr(b, "(cell ");
-                    emitCoreTyWithMode(ctx, b, elemTy, "local");
-                    bufPushByte(b, 41)
-                },
-                _ -> {
-                    setDumpErr(ctx, "Invalid Cell type application");
-                    bufPushStr(b, "void")
-                },
-            }
-        } else if (base == "MutArray") {
-            match targs {
-                Cons(elemTy, Nil) -> {
-                    bufPushStr(b, "(mut-array ");
-                    emitCoreTyWithMode(ctx, b, elemTy, "local");
-                    bufPushByte(b, 41)
-                },
-                _ -> {
-                    setDumpErr(ctx, "Invalid MutArray type application");
-                    bufPushStr(b, "void")
-                },
-            }
-        } else if (base == "ImmArray") {
-            match targs {
-                Cons(elemTy, Nil) -> {
-                    bufPushStr(b, "(imm-array ");
-                    emitCoreTyWithMode(ctx, b, elemTy, fnMode);
-                    bufPushByte(b, 41)
-                },
-                _ -> {
-                    setDumpErr(ctx, "Invalid ImmArray type application");
-                    bufPushStr(b, "void")
-                },
-            }
-        } else if (base == "Task") {
-            match targs {
-                Cons(elemTy, Nil) -> {
-                    bufPushStr(b, "(task ");
-                    emitCoreTyWithMode(ctx, b, elemTy, "shared");
-                    bufPushByte(b, 41)
-                },
-                _ -> {
-                    setDumpErr(ctx, "Invalid Task type application");
-                    bufPushStr(b, "void")
-                },
-            }
-        } else if (base == "MVar") {
-            match targs {
-                Cons(elemTy, Nil) -> {
-                    bufPushStr(b, "(mvar ");
-                    emitCoreTyWithMode(ctx, b, elemTy, "shared");
-                    bufPushByte(b, 41)
-                },
-                _ -> {
-                    setDumpErr(ctx, "Invalid MVar type application");
-                    bufPushStr(b, "void")
-                },
-            }
-        } else if (base == "Chan") {
-            match targs {
-                Cons(elemTy, Nil) -> {
-                    bufPushStr(b, "(chan ");
-                    emitCoreTyWithMode(ctx, b, elemTy, "shared");
-                    bufPushByte(b, 41)
-                },
-                _ -> {
-                    setDumpErr(ctx, "Invalid Chan type application");
-                    bufPushStr(b, "void")
-                },
-            }
-        } else if (base == "Actor") {
-            match targs {
-                Cons(stateTy, Nil) -> {
-                    bufPushStr(b, "(actor ");
-                    emitCoreTyWithMode(ctx, b, stateTy, "local");
-                    bufPushByte(b, 41)
-                },
-                _ -> {
-                    setDumpErr(ctx, "Invalid Actor type application");
-                    bufPushStr(b, "void")
-                },
-            }
-        } else if (base == "GCHandle") {
-            bufPushStr(b, "int64")
-        } else if (base == "CFnPtr") {
-            bufPushStr(b, "int64")
-        } else if (base == "Simd") {
-            match parseSimdType(ty) {
-                Some(si) -> {
-                    let head = if (si.siTotalBytes == 32) "(simd256 " else "(simd128 ";
                     bufPushStr(b, head);
-                    pushQuotedStr(b, si.siSpec);
+                    emitCoreTyWithMode(ctx, b, elemTy, elemMode);
                     bufPushByte(b, 41)
                 },
-                None -> {
-                    setDumpErr(ctx, "Invalid Simd type application in Core IR");
+                _ -> {
+                    setDumpErr(ctx, "Invalid " + base + " type application");
                     bufPushStr(b, "void")
                 },
-            }
-        } else if (mapContains(ctx.dcProg.coreAdtReg, base)) {
-            let m = registerCoreAdtMode(ctx, base, targs, fnMode);
-            bufPushStr(b, "(adt ");
-            pushQuotedStr(b, m);
-            bufPushByte(b, 41)
-        } else {
-            setDumpErr(ctx, "Parameterized type '" + base + "' is outside the Core Geisha subset");
-            bufPushStr(b, "void")
+            },
+            None -> if (base == "GCHandle" || base == "CFnPtr") {
+                bufPushStr(b, "int64")
+            } else if (base == "Simd") {
+                match parseSimdType(ty) {
+                    Some(si) -> {
+                        let head = if (si.siTotalBytes == 32) "(simd256 " else "(simd128 ";
+                        bufPushStr(b, head);
+                        pushQuotedStr(b, si.siSpec);
+                        bufPushByte(b, 41)
+                    },
+                    None -> {
+                        setDumpErr(ctx, "Invalid Simd type application in Core IR");
+                        bufPushStr(b, "void")
+                    },
+                }
+            } else if (mapContains(ctx.dcProg.coreAdtReg, base)) {
+                let m = registerCoreAdtMode(ctx, base, targs, fnMode);
+                bufPushStr(b, "(adt ");
+                pushQuotedStr(b, m);
+                bufPushByte(b, 41)
+            } else {
+                setDumpErr(ctx, "Parameterized type '" + base + "' is outside the Core Geisha subset");
+                bufPushStr(b, "void")
+            },
         }
     },
     TyVar(v) -> {
@@ -442,14 +354,14 @@ def emitCoreLit(ctx: DumpCtx, b: StringBuf, l: Lit, expectedTy: Type): Void = ma
 // records only new declarations, never an arbitrary use of a cloned name.
 def scopeDeclaresRegionName(scopes: List (String, ScopeRegion), name: String): Bool = match scopes {
     Nil -> false,
-    Cons((_, scope), rest) -> listContainsStrDump(scope.srBindings, name)
+    Cons((_, scope), rest) -> listContainsStr(scope.srBindings, name)
         || scopeDeclaresRegionName(rest, name),
 }
 
 def regionalDumpName(ctx: DumpCtx, owner: String, name: String): Bool = {
     let esc = ctx.dcProg.coreEscape;
     (match mapGet(esc.escRegionCallees, owner) {
-        Some(plan) -> listContainsStrDump(plan.srBindings, name),
+        Some(plan) -> listContainsStr(plan.srBindings, name),
         None -> false,
     }) || (match mapGet(esc.escRegionScopes, owner) {
         Some(scopes) -> scopeDeclaresRegionName(scopes, name),
@@ -509,8 +421,8 @@ def emitRegionCallee(ctx: DumpCtx, owner: String): Void =
     }
 
 def cloneDumpBinding(ctx: DumpCtx, original: String, scoped: Bool): String =
-    if (!cellGet(ctx.dcClonedContinuation)) original else {
-        let owner = cellGet(ctx.dcCurFn);
+    if (!@ctx.dcClonedContinuation) original else {
+        let owner = @ctx.dcCurFn;
         let certified = match mapGet(ctx.dcProg.coreEscape.escContainerPlans, owner) {
             Some(plan) -> mapContains(plan.cpStackCells, original)
                 || mapContains(plan.cpOwnedCells, original) || mapContains(plan.cpOwnedValues, original),
@@ -518,8 +430,8 @@ def cloneDumpBinding(ctx: DumpCtx, original: String, scoped: Bool): String =
         };
         let regional = regionalDumpName(ctx, owner, original);
         if (scoped || certified || regional) {
-            let id = cellGet(ctx.dcFreshCnt);
-            cellSet(ctx.dcFreshCnt, id + 1);
+            let id = @ctx.dcFreshCnt;
+            ctx.dcFreshCnt <- id + 1;
             let stem = if (scoped) "__gs_scope$"
                 else if (certified) "__gs_container$" else "__gs_region$";
             let fresh = stem + intToStr(id) + "$" + original;
@@ -529,17 +441,17 @@ def cloneDumpBinding(ctx: DumpCtx, original: String, scoped: Bool): String =
                     None -> Nil,
                 };
                 mapInsert(ctx.dcContainerClones, owner, Cons((original, fresh), preceding))
-            } else ();
+            };
             fresh
         } else original
     }
 
 def bindDumpName(ctx: DumpCtx, original: String, name: String): Void = {
-    let owner = cellGet(ctx.dcCurFn);
-    let aliases = cellGet(ctx.dcScopeAliases);
+    let owner = @ctx.dcCurFn;
+    let aliases = @ctx.dcScopeAliases;
     if (dumpScopeRef(aliases, owner, original) != name) {
-        cellSet(ctx.dcScopeAliases, Cons((owner, original, name), aliases))
-    } else ()
+        ctx.dcScopeAliases <- Cons((owner, original, name), aliases)
+    }
 }
 
 def emitCorePatMode(ctx: DumpCtx, b: StringBuf, pat: Pattern, scrutTy: Type, scrutMode: String): Void = match pat {
@@ -562,18 +474,18 @@ def emitCorePatMode(ctx: DumpCtx, b: StringBuf, pat: Pattern, scrutTy: Type, scr
             TyTuple(ts) -> ts,
             _ -> Nil,
         };
-        let cp = cellNew(ps);
-        let ct = cellNew(elemTys);
-        while (match cellGet(cp) { Nil -> false, _ -> true }) {
-            match cellGet(cp) {
+        let cp = cell ps;
+        let ct = cell elemTys;
+        while (match @cp { Nil -> false, _ -> true }) {
+            match @cp {
                 Cons(p, pr) -> {
-                    let et = match cellGet(ct) {
-                        Cons(t, tr) -> { cellSet(ct, tr); t },
+                    let et = match @ct {
+                        Cons(t, tr) -> { ct <- tr; t },
                         Nil -> TyVoid,
                     };
                     bufPushByte(b, 32);
                     emitCorePatMode(ctx, b, p, et, scrutMode);
-                    cellSet(cp, pr)
+                    cp <- pr
                 },
                 Nil -> (),
             }
@@ -588,34 +500,25 @@ def emitCorePatMode(ctx: DumpCtx, b: StringBuf, pat: Pattern, scrutTy: Type, scr
             Some(ainfo) -> match findVariantByName(ainfo.variants, cname) {
                 Some(vi) -> {
                     let sub = buildPairMap(ainfo.typeParams, targs);
-                    let rev = cellNew(Nil);
-                    let cf = cellNew(vi.fieldTypes);
-                    while (match cellGet(cf) { Nil -> false, _ -> true }) {
-                        match cellGet(cf) {
-                            Cons(ft, fr) -> {
-                                cellSet(rev, Cons(applyExplicitSubst(ft, sub), cellGet(rev)));
-                                cellSet(cf, fr)
-                            },
-                            Nil -> (),
-                        }
-                    };
-                    let fldTys = listRev(cellGet(rev));
+                    let rev = cell Nil;
+                    forEach(vi.fieldTypes, ft -> rev <- Cons(applyExplicitSubst(ft, sub), @rev));
+                    let fldTys = listRev(@rev);
                     bufPushStr(b, "(pctor ");
                     pushQuotedStr(b, mangled);
                     bufPushByte(b, 32);
                     bufPushStr(b, intToStr(vi.tag));
-                    let cp = cellNew(ps);
-                    let ct = cellNew(fldTys);
-                    while (match cellGet(cp) { Nil -> false, _ -> true }) {
-                        match cellGet(cp) {
+                    let cp = cell ps;
+                    let ct = cell fldTys;
+                    while (match @cp { Nil -> false, _ -> true }) {
+                        match @cp {
                             Cons(p, pr) -> {
-                                let ft = match cellGet(ct) {
-                                    Cons(t, tr) -> { cellSet(ct, tr); t },
+                                let ft = match @ct {
+                                    Cons(t, tr) -> { ct <- tr; t },
                                     Nil -> TyVoid,
                                 };
                                 bufPushByte(b, 32);
                                 emitCorePatMode(ctx, b, p, ft, scrutMode);
-                                cellSet(cp, pr)
+                                cp <- pr
                             },
                             Nil -> (),
                         }
@@ -642,117 +545,60 @@ def emitCorePatMode(ctx: DumpCtx, b: StringBuf, pat: Pattern, scrutTy: Type, scr
 def emitCorePat(ctx: DumpCtx, b: StringBuf, pat: Pattern, scrutTy: Type): Void =
     emitCorePatMode(ctx, b, pat, scrutTy, "shared")
 
+def binOpArithName(stem: String, tyName: String): Option String = match tyName {
+    "Int" -> Some(stem),
+    "Int64" -> Some(stem + "64"),
+    "Float" -> Some(stem + "Float"),
+    "Float32" -> Some(stem + "F32"),
+    _ -> None,
+}
+
+def binOpBitName(stem: String, tyName: String): Option String = match tyName {
+    "Int" -> Some(stem),
+    "Int64" -> Some(stem + "64"),
+    "Bool" -> Some(stem + "Bool"),
+    _ -> None,
+}
+
+def binOpShiftName(stem: String, tyName: String): Option String = match tyName {
+    "Int" -> Some(stem + "Int"),
+    "Int64" -> Some(stem + "64"),
+    _ -> None,
+}
+
+def binOpCmpName(stem: String, tyName: String, allowBool: Bool): Option String = match tyName {
+    "Int" -> Some(stem + "Int"),
+    "Int64" -> Some(stem + "64"),
+    "Float" -> Some(stem + "Float"),
+    "Float32" -> Some(stem + "F32"),
+    "Bool" -> if (allowBool) Some(stem + "Bool") else None,
+    "Char" -> Some(stem + "Char"),
+    "String" -> Some(stem + "Str"),
+    _ -> None,
+}
+
 def binOpCoreName(op: BinOp, lhsTy: Type): Option String = {
     let tyName = match lhsTy { TyCon("Int32") -> "Int", TyCon(n) -> n, _ -> "" };
     match op {
-        OpAdd ->
-            if (tyName == "String") Some("strConcat")
-            else if (tyName == "Int") Some("add")
-            else if (tyName == "Int64") Some("add64")
-            else if (tyName == "Float") Some("addFloat")
-            else if (tyName == "Float32") Some("addF32")
-            else None,
-        OpSub ->
-            if (tyName == "Int") Some("sub")
-            else if (tyName == "Int64") Some("sub64")
-            else if (tyName == "Float") Some("subFloat")
-            else if (tyName == "Float32") Some("subF32")
-            else None,
-        OpMul ->
-            if (tyName == "Int") Some("mul")
-            else if (tyName == "Int64") Some("mul64")
-            else if (tyName == "Float") Some("mulFloat")
-            else if (tyName == "Float32") Some("mulF32")
-            else None,
-        OpDiv ->
-            if (tyName == "Int") Some("div")
-            else if (tyName == "Int64") Some("div64")
-            else if (tyName == "Float") Some("divFloat")
-            else if (tyName == "Float32") Some("divF32")
-            else None,
-        OpRem ->
-            if (tyName == "Int") Some("rem")
-            else if (tyName == "Int64") Some("rem64")
-            else None,
-        OpBitAnd ->
-            if (tyName == "Int") Some("bitAnd")
-            else if (tyName == "Int64") Some("bitAnd64")
-            else if (tyName == "Bool") Some("bitAndBool")
-            else None,
-        OpBitOr ->
-            if (tyName == "Int") Some("bitOr")
-            else if (tyName == "Int64") Some("bitOr64")
-            else if (tyName == "Bool") Some("bitOrBool")
-            else None,
-        OpBitXor ->
-            if (tyName == "Int") Some("bitXor")
-            else if (tyName == "Int64") Some("bitXor64")
-            else if (tyName == "Bool") Some("bitXorBool")
-            else None,
-        OpShl ->
-            if (tyName == "Int") Some("shlInt")
-            else if (tyName == "Int64") Some("shl64")
-            else None,
-        OpShr ->
-            if (tyName == "Int") Some("shrInt")
-            else if (tyName == "Int64") Some("shr64")
-            else None,
-        OpUshr ->
-            if (tyName == "Int") Some("ushrInt")
-            else if (tyName == "Int64") Some("ushr64")
-            else None,
+        OpAdd -> if (tyName == "String") Some("strConcat") else binOpArithName("add", tyName),
+        OpSub -> binOpArithName("sub", tyName),
+        OpMul -> binOpArithName("mul", tyName),
+        OpDiv -> binOpArithName("div", tyName),
+        OpRem -> match tyName { "Int" -> Some("rem"), "Int64" -> Some("rem64"), _ -> None },
+        OpBitAnd -> binOpBitName("bitAnd", tyName),
+        OpBitOr -> binOpBitName("bitOr", tyName),
+        OpBitXor -> binOpBitName("bitXor", tyName),
+        OpShl -> binOpShiftName("shl", tyName),
+        OpShr -> binOpShiftName("shr", tyName),
+        OpUshr -> binOpShiftName("ushr", tyName),
         OpAnd -> Some("and"),
         OpOr -> Some("or"),
-        OpEq ->
-            if (tyName == "Int") Some("eqInt")
-            else if (tyName == "Int64") Some("eq64")
-            else if (tyName == "Float") Some("eqFloat")
-            else if (tyName == "Float32") Some("eqF32")
-            else if (tyName == "Bool") Some("eqBool")
-            else if (tyName == "Char") Some("eqChar")
-            else if (tyName == "String") Some("eqStr")
-            else None,
-        OpNe ->
-            if (tyName == "Int") Some("neInt")
-            else if (tyName == "Int64") Some("ne64")
-            else if (tyName == "Float") Some("neFloat")
-            else if (tyName == "Float32") Some("neF32")
-            else if (tyName == "Bool") Some("neBool")
-            else if (tyName == "Char") Some("neChar")
-            else if (tyName == "String") Some("neStr")
-            else None,
-        OpLt ->
-            if (tyName == "Int") Some("ltInt")
-            else if (tyName == "Int64") Some("lt64")
-            else if (tyName == "Float") Some("ltFloat")
-            else if (tyName == "Float32") Some("ltF32")
-            else if (tyName == "Char") Some("ltChar")
-            else if (tyName == "String") Some("ltStr")
-            else None,
-        OpLe ->
-            if (tyName == "Int") Some("leInt")
-            else if (tyName == "Int64") Some("le64")
-            else if (tyName == "Float") Some("leFloat")
-            else if (tyName == "Float32") Some("leF32")
-            else if (tyName == "Char") Some("leChar")
-            else if (tyName == "String") Some("leStr")
-            else None,
-        OpGt ->
-            if (tyName == "Int") Some("gtInt")
-            else if (tyName == "Int64") Some("gt64")
-            else if (tyName == "Float") Some("gtFloat")
-            else if (tyName == "Float32") Some("gtF32")
-            else if (tyName == "Char") Some("gtChar")
-            else if (tyName == "String") Some("gtStr")
-            else None,
-        OpGe ->
-            if (tyName == "Int") Some("geInt")
-            else if (tyName == "Int64") Some("ge64")
-            else if (tyName == "Float") Some("geFloat")
-            else if (tyName == "Float32") Some("geF32")
-            else if (tyName == "Char") Some("geChar")
-            else if (tyName == "String") Some("geStr")
-            else None,
+        OpEq -> binOpCmpName("eq", tyName, true),
+        OpNe -> binOpCmpName("ne", tyName, true),
+        OpLt -> binOpCmpName("lt", tyName, false),
+        OpLe -> binOpCmpName("le", tyName, false),
+        OpGt -> binOpCmpName("gt", tyName, false),
+        OpGe -> binOpCmpName("ge", tyName, false),
     }
 }
 
@@ -764,35 +610,28 @@ def getOrRegisterCoreExtern(
 ): String = {
     if (!mapContains(ctx.dcProg.coreExterns, rawName) && !isKnownCoreIntrinsic(rawName)) {
         setDumpErr(ctx, "Unhandled compiler intrinsic '" + rawName + "' in --dump-core (not in coreExterns or audited prelude allowlist)")
-    } else ();
-    let paramTysRev: Cell (List String) = cellNew(Nil);
+    };
+    let paramTysRev: Cell (List String) = cell Nil;
     let sigBuf = bufNew();
     bufPushStr(sigBuf, rawName);
     bufPushByte(sigBuf, 124);
-    let idx = cellNew(0);
-    let cur = cellNew(args);
-    while (match cellGet(cur) { Nil -> false, _ -> true }) {
-        match cellGet(cur) {
-            Cons(a, r) -> {
-                let i = cellGet(idx);
-                if (i > 0) bufPushByte(sigBuf, 44) else ();
-                let argMode = if (rawName == "parTabulate" && i == 1) "shared" else "local";
-                let actualArgTy =
-                    if (rawName == "cFnPtr" || rawName == "cFnPtrTyped") match a.tnode {
-                        TmLit(LitStr(_)) -> TyCon("String"),
-                        _ -> schemeBody(a.tscm),
-                    } else schemeBody(a.tscm);
-                let ab = bufNew();
-                emitCoreTyWithMode(ctx, ab, actualArgTy, argMode);
-                let atStr = bufToString(ab);
-                bufPushStr(sigBuf, atStr);
-                cellSet(paramTysRev, Cons(atStr, cellGet(paramTysRev)));
-                cellSet(idx, i + 1);
-                cellSet(cur, r)
-            },
-            Nil -> (),
-        }
-    };
+    let idx = cell 0;
+    forEach(args, (a: TaggedTerm) -> {
+        let i = @idx;
+        if (i > 0) bufPushByte(sigBuf, 44);
+        let argMode = if (rawName == "parTabulate" && i == 1) "shared" else "local";
+        let actualArgTy =
+            if (rawName == "cFnPtr" || rawName == "cFnPtrTyped") match a.tnode {
+                TmLit(LitStr(_)) -> TyCon("String"),
+                _ -> schemeBody(a.tscm),
+            } else schemeBody(a.tscm);
+        let ab = bufNew();
+        emitCoreTyWithMode(ctx, ab, actualArgTy, argMode);
+        let atStr = bufToString(ab);
+        bufPushStr(sigBuf, atStr);
+        paramTysRev <- Cons(atStr, @paramTysRev);
+        idx <- i + 1
+    });
     bufPushStr(sigBuf, "->");
     let retMode = if (rawName == "arrayGet" || rawName == "gcHandleGet" || rawName == "gcDeref" || rawName == "__gcUnboxHandlePtr") "local" else "shared";
     let rb = bufNew();
@@ -808,19 +647,19 @@ def getOrRegisterCoreExtern(
             let chosen =
                 if (!mapContains(ctx.dcUsedFnNames, stem)) stem
                 else {
-                    let k = cellNew(1);
-                    let cand = cellNew(stem + "$1");
-                    while (mapContains(ctx.dcUsedFnNames, cellGet(cand))) {
-                        let nextK = cellGet(k) + 1;
-                        cellSet(k, nextK);
-                        cellSet(cand, stem + "$" + intToStr(nextK))
+                    let k = cell 1;
+                    let cand = cell (stem + "$1");
+                    while (mapContains(ctx.dcUsedFnNames, @cand)) {
+                        let nextK = @k + 1;
+                        k <- nextK;
+                        cand <- stem + "$" + intToStr(nextK)
                     };
-                    cellGet(cand)
+                    @cand
                 };
             mapInsert(ctx.dcUsedFnNames, chosen, true);
             mapInsert(ctx.dcExternMap, sigKey, chosen);
-            mapInsert(ctx.dcExternDefs, chosen, (listRev(cellGet(paramTysRev)), retStr));
-            cellSet(ctx.dcExternOrder, Cons(chosen, cellGet(ctx.dcExternOrder)));
+            mapInsert(ctx.dcExternDefs, chosen, (listRev(@paramTysRev), retStr));
+            ctx.dcExternOrder <- Cons(chosen, @ctx.dcExternOrder);
             chosen
         },
     }
@@ -830,56 +669,56 @@ def isIrrefutableDumpPat(pat: Pattern): Bool = match pat {
     PatWild -> true,
     PatVar(_, _) -> true,
     PatTuple(ps) -> {
-        let ok = cellNew(true);
-        let cur = cellNew(ps);
-        while (match cellGet(cur) { Nil -> false, _ -> cellGet(ok) }) {
-            match cellGet(cur) {
+        let ok = cell true;
+        let cur = cell ps;
+        while (match @cur { Nil -> false, _ -> @ok }) {
+            match @cur {
                 Cons(p, r) -> {
-                    if (!isIrrefutableDumpPat(p)) cellSet(ok, false) else ();
-                    cellSet(cur, r)
+                    if (!isIrrefutableDumpPat(p)) ok <- false;
+                    cur <- r
                 },
                 Nil -> (),
             }
         };
-        cellGet(ok)
+        @ok
     },
     _ -> false,
 }
 
 def armsHasGuard(arms: List CoreArm): Bool = {
-    let hit = cellNew(false);
-    let cur = cellNew(arms);
-    while (match cellGet(cur) { Nil -> false, _ -> !cellGet(hit) }) {
-        match cellGet(cur) {
+    let hit = cell false;
+    let cur = cell arms;
+    while (match @cur { Nil -> false, _ -> !@hit }) {
+        match @cur {
             Cons(a, r) -> {
                 match a.caGuard {
-                    Some(_) -> cellSet(hit, true),
+                    Some(_) -> hit <- true,
                     None -> (),
                 };
-                cellSet(cur, r)
+                cur <- r
             },
             Nil -> (),
         }
     };
-    cellGet(hit)
+    @hit
 }
 
 def armsHasIrrefutable(arms: List CoreArm): Bool = {
-    let hit = cellNew(false);
-    let cur = cellNew(arms);
-    while (match cellGet(cur) { Nil -> false, _ -> !cellGet(hit) }) {
-        match cellGet(cur) {
+    let hit = cell false;
+    let cur = cell arms;
+    while (match @cur { Nil -> false, _ -> !@hit }) {
+        match @cur {
             Cons(a, r) -> {
                 match a.caGuard {
-                    None -> if (isIrrefutableDumpPat(a.caPat)) cellSet(hit, true) else (),
+                    None -> if (isIrrefutableDumpPat(a.caPat)) hit <- true,
                     Some(_) -> (),
                 };
-                cellSet(cur, r)
+                cur <- r
             },
             Nil -> (),
         }
     };
-    cellGet(hit)
+    @hit
 }
 
 // Resolve the nearest lexical binding in the current function.
@@ -893,10 +732,10 @@ def dumpScopeRef(aliases: List (String, String, String), owner: String, name: St
 def emitClonedMatchChain(
     ctx: DumpCtx, b: StringBuf, sv: String, scrutTy: Type, arms: List CoreArm, prior: List CoreArm
 ): Void = {
-    let wasCloned = cellGet(ctx.dcClonedContinuation);
-    cellSet(ctx.dcClonedContinuation, true);
+    let wasCloned = @ctx.dcClonedContinuation;
+    ctx.dcClonedContinuation <- true;
     emitGuardedMatchChain(ctx, b, sv, scrutTy, arms, prior);
-    cellSet(ctx.dcClonedContinuation, wasCloned)
+    ctx.dcClonedContinuation <- wasCloned
 }
 
 def emitGuardedMatchChain(
@@ -911,43 +750,29 @@ def emitGuardedMatchChain(
         bufPushStr(b, "(match (var ");
         pushQuotedStr(b, sv);
         bufPushByte(b, 41);
-        let cur = cellNew(remArms);
-        while (match cellGet(cur) { Nil -> false, _ -> true }) {
-            match cellGet(cur) {
-                Cons(arm, r) -> {
-                    bufPushStr(b, " (arm ");
-                    let aliases = cellGet(ctx.dcScopeAliases);
-                    emitCorePat(ctx, b, arm.caPat, scrutTy);
-                    bufPushByte(b, 32);
-                    emitCoreTerm(ctx, b, arm.caBody);
-                    cellSet(ctx.dcScopeAliases, aliases);
-                    bufPushByte(b, 41);
-                    cellSet(cur, r)
-                },
-                Nil -> (),
-            }
-        };
+        forEach(remArms, (arm: CoreArm) -> {
+            bufPushStr(b, " (arm ");
+            let aliases = @ctx.dcScopeAliases;
+            emitCorePat(ctx, b, arm.caPat, scrutTy);
+            bufPushByte(b, 32);
+            emitCoreTerm(ctx, b, arm.caBody);
+            ctx.dcScopeAliases <- aliases;
+            bufPushByte(b, 41)
+        });
         if (!armsHasIrrefutable(remArms)) {
-            let cp = cellNew(listRev(priorUnguardedRev));
-            while (match cellGet(cp) { Nil -> false, _ -> true }) {
-                match cellGet(cp) {
-                    Cons(parm, pr) -> {
-                        bufPushStr(b, " (arm ");
-                        let aliases = cellGet(ctx.dcScopeAliases);
-                        let wasCloned = cellGet(ctx.dcClonedContinuation);
-                        cellSet(ctx.dcClonedContinuation, true);
-                        emitCorePat(ctx, b, parm.caPat, scrutTy);
-                        bufPushByte(b, 32);
-                        emitCoreTerm(ctx, b, parm.caBody);
-                        cellSet(ctx.dcClonedContinuation, wasCloned);
-                        cellSet(ctx.dcScopeAliases, aliases);
-                        bufPushByte(b, 41);
-                        cellSet(cp, pr)
-                    },
-                    Nil -> (),
-                }
-            }
-        } else ();
+            forEach(listRev(priorUnguardedRev), (parm: CoreArm) -> {
+                bufPushStr(b, " (arm ");
+                let aliases = @ctx.dcScopeAliases;
+                let wasCloned = @ctx.dcClonedContinuation;
+                ctx.dcClonedContinuation <- true;
+                emitCorePat(ctx, b, parm.caPat, scrutTy);
+                bufPushByte(b, 32);
+                emitCoreTerm(ctx, b, parm.caBody);
+                ctx.dcClonedContinuation <- wasCloned;
+                ctx.dcScopeAliases <- aliases;
+                bufPushByte(b, 41)
+            })
+        };
         bufPushByte(b, 41)
     } else {
         match remArms {
@@ -957,13 +782,13 @@ def emitGuardedMatchChain(
                         bufPushStr(b, "(match (var ");
                         pushQuotedStr(b, sv);
                         bufPushStr(b, ") (arm ");
-                        let aliases = cellGet(ctx.dcScopeAliases);
+                        let aliases = @ctx.dcScopeAliases;
                         emitCorePat(ctx, b, arm.caPat, scrutTy);
                         bufPushStr(b, " (if ");
                         emitCoreTerm(ctx, b, g);
                         bufPushByte(b, 32);
                         emitCoreTerm(ctx, b, arm.caBody);
-                        cellSet(ctx.dcScopeAliases, aliases);
+                        ctx.dcScopeAliases <- aliases;
                         bufPushByte(b, 32);
                         emitGuardedMatchChain(ctx, b, sv, scrutTy, rest, priorUnguardedRev);
                         bufPushStr(b, ")))")
@@ -971,13 +796,13 @@ def emitGuardedMatchChain(
                         bufPushStr(b, "(match (var ");
                         pushQuotedStr(b, sv);
                         bufPushStr(b, ") (arm ");
-                        let aliases = cellGet(ctx.dcScopeAliases);
+                        let aliases = @ctx.dcScopeAliases;
                         emitCorePat(ctx, b, arm.caPat, scrutTy);
                         bufPushStr(b, " (if ");
                         emitCoreTerm(ctx, b, g);
                         bufPushByte(b, 32);
                         emitCoreTerm(ctx, b, arm.caBody);
-                        cellSet(ctx.dcScopeAliases, aliases);
+                        ctx.dcScopeAliases <- aliases;
                         bufPushByte(b, 32);
                         emitGuardedMatchChain(ctx, b, sv, scrutTy, rest, priorUnguardedRev);
                         bufPushStr(b, ")) (arm wild ");
@@ -989,21 +814,21 @@ def emitGuardedMatchChain(
                         bufPushStr(b, "(match (var ");
                         pushQuotedStr(b, sv);
                         bufPushStr(b, ") (arm ");
-                        let aliases = cellGet(ctx.dcScopeAliases);
+                        let aliases = @ctx.dcScopeAliases;
                         emitCorePat(ctx, b, arm.caPat, scrutTy);
                         bufPushByte(b, 32);
                         emitCoreTerm(ctx, b, arm.caBody);
-                        cellSet(ctx.dcScopeAliases, aliases);
+                        ctx.dcScopeAliases <- aliases;
                         bufPushStr(b, "))")
                     } else {
                         bufPushStr(b, "(match (var ");
                         pushQuotedStr(b, sv);
                         bufPushStr(b, ") (arm ");
-                        let aliases = cellGet(ctx.dcScopeAliases);
+                        let aliases = @ctx.dcScopeAliases;
                         emitCorePat(ctx, b, arm.caPat, scrutTy);
                         bufPushByte(b, 32);
                         emitCoreTerm(ctx, b, arm.caBody);
-                        cellSet(ctx.dcScopeAliases, aliases);
+                        ctx.dcScopeAliases <- aliases;
                         bufPushStr(b, ") (arm wild ");
                         emitGuardedMatchChain(ctx, b, sv, scrutTy, rest, Cons(arm, priorUnguardedRev));
                         bufPushStr(b, "))")
@@ -1015,19 +840,19 @@ def emitGuardedMatchChain(
 
 def emitParamList(ctx: DumpCtx, b: StringBuf, fnName: String, params: List VarDecl): Void = {
     bufPushByte(b, 40);
-    let first = cellNew(true);
-    let cur = cellNew(params);
-    while (match cellGet(cur) { Nil -> false, _ -> true }) {
-        match cellGet(cur) {
+    let first = cell true;
+    let cur = cell params;
+    while (match @cur { Nil -> false, _ -> true }) {
+        match @cur {
             Cons(vd, r) -> {
-                if (!cellGet(first)) bufPushByte(b, 32) else cellSet(first, false);
+                if (!@first) bufPushByte(b, 32) else first <- false;
                 let pMode = if (mapContains(ctx.dcParamShared, fnName + ":" + vd.vname)) "shared" else "local";
                 bufPushByte(b, 40);
                 pushQuotedStr(b, vd.vname);
                 bufPushByte(b, 32);
                 emitCoreTyWithMode(ctx, b, schemeBody(vd.vscm), pMode);
                 bufPushByte(b, 41);
-                cellSet(cur, r)
+                cur <- r
             },
             Nil -> (),
         }
@@ -1053,42 +878,35 @@ def emitRecClsSelfLam(
     emitCoreTyWithMode(ctx, b, retTy, rMode);
     bufPushStr(b, " (apply-dir ");
     pushQuotedStr(b, fd.fnName);
-    let cp = cellNew(fd.fnParams);
-    while (match cellGet(cp) { Nil -> false, _ -> true }) {
-        match cellGet(cp) {
+    let cp = cell fd.fnParams;
+    while (match @cp { Nil -> false, _ -> true }) {
+        match @cp {
             Cons(pvd, pr) -> {
                 bufPushStr(b, " (var ");
                 pushQuotedStr(b, pvd.vname);
                 bufPushByte(b, 41);
-                cellSet(cp, pr)
+                cp <- pr
             },
             Nil -> (),
         }
     };
-    let cf = cellNew(otherFvs);
-    while (match cellGet(cf) { Nil -> false, _ -> true }) {
-        match cellGet(cf) {
+    let cf = cell otherFvs;
+    while (match @cf { Nil -> false, _ -> true }) {
+        match @cf {
             Cons(fvd, fr) -> {
                 bufPushStr(b, " (var ");
                 pushQuotedStr(b, fvd.vname);
                 bufPushByte(b, 41);
-                cellSet(cf, fr)
+                cf <- fr
             },
             Nil -> (),
         }
     };
-    let cg = cellNew(extraGlobs);
-    while (match cellGet(cg) { Nil -> false, _ -> true }) {
-        match cellGet(cg) {
-            Cons(g, gr) -> {
-                bufPushStr(b, " (var ");
-                pushQuotedStr(b, "__glob$" + g.gvName);
-                bufPushByte(b, 41);
-                cellSet(cg, gr)
-            },
-            Nil -> (),
-        }
-    };
+    forEach(extraGlobs, (g: GlobalValDef) -> {
+        bufPushStr(b, " (var ");
+        pushQuotedStr(b, "__glob$" + g.gvName);
+        bufPushByte(b, 41)
+    });
     bufPushStr(b, "))")
 }
 
@@ -1122,7 +940,7 @@ def recordScopedArrayLayout(ctx: DumpCtx, value: TaggedTerm): Void = match value
                         None -> bufPushStr(out, " gc-array 0 (slots)"),
                     };
                     bufPushStr(out, ")\n")
-                } else ()
+                }
             },
             _ -> (),
         },
@@ -1139,11 +957,34 @@ def recordOwnedArrayLayout(ctx: DumpCtx, owner: String, name: String, value: Tag
         _ -> (),
     }
 
+def unaryPrimSExprTag(name: String, isShadowedBuiltin: Bool): Option (String, String) =
+    if (!isShadowedBuiltin && (name == "cellNew" || name == "$gs$cellNew")) Some(("(cell-new ", "cellNew"))
+    else if (!isShadowedBuiltin && (name == "cellGet" || name == "$gs$cellGet")) Some(("(cell-get ", "cellGet"))
+    else match name {
+        "__concTaskSpawn" -> Some(("(spawn ", name)),
+        "__concTaskAwait" -> Some(("(await ", name)),
+        "__concMVarNew" -> Some(("(conc-prim mvar-new ", name)),
+        "__concMVarTake" -> Some(("(conc-prim mvar-take ", name)),
+        "__concChanClose" -> Some(("(conc-prim chan-close ", name)),
+        "__concActorSpawn" -> Some(("(conc-prim actor-spawn ", name)),
+        _ -> None,
+    }
+
+def binaryPrimSExprTag(name: String, isShadowedBuiltin: Bool): Option (String, String) =
+    if (!isShadowedBuiltin && (name == "cellSet" || name == "$gs$cellSet")) Some(("(cell-set ", "cellSet"))
+    else match name {
+        "__concMVarPut" -> Some(("(conc-prim mvar-put ", name)),
+        "__concChanSend" -> Some(("(conc-prim chan-send ", name)),
+        "__concActorCall" -> Some(("(conc-prim actor-call ", name)),
+        "__concActorSend" -> Some(("(conc-prim actor-send ", name)),
+        _ -> None,
+    }
+
 def emitCoreTerm(ctx: DumpCtx, b: StringBuf, tm: TaggedTerm): Void = match tm.tnode {
     TmLit(l) -> emitCoreLit(ctx, b, l, schemeBody(tm.tscm)),
     TmVar(x) -> {
         bufPushStr(b, "(var ");
-        pushQuotedStr(b, dumpScopeRef(cellGet(ctx.dcScopeAliases), cellGet(ctx.dcCurFn), x));
+        pushQuotedStr(b, dumpScopeRef(@ctx.dcScopeAliases, @ctx.dcCurFn, x));
         bufPushByte(b, 41)
     },
     TmGlobalVar(g) -> {
@@ -1153,32 +994,18 @@ def emitCoreTerm(ctx: DumpCtx, b: StringBuf, tm: TaggedTerm): Void = match tm.tn
     },
     TmTuple(es) -> {
         bufPushStr(b, "(tuple");
-        let cur = cellNew(es);
-        while (match cellGet(cur) { Nil -> false, _ -> true }) {
-            match cellGet(cur) {
-                Cons(e, r) -> {
-                    bufPushByte(b, 32);
-                    emitCoreTerm(ctx, b, e);
-                    cellSet(cur, r)
-                },
-                Nil -> (),
-            }
-        };
+        forEach(es, e -> {
+            bufPushByte(b, 32);
+            emitCoreTerm(ctx, b, e)
+        });
         bufPushByte(b, 41)
     },
     TmBlock(es) -> {
         bufPushStr(b, "(block");
-        let cur = cellNew(es);
-        while (match cellGet(cur) { Nil -> false, _ -> true }) {
-            match cellGet(cur) {
-                Cons(e, r) -> {
-                    bufPushByte(b, 32);
-                    emitCoreTerm(ctx, b, e);
-                    cellSet(cur, r)
-                },
-                Nil -> (),
-            }
-        };
+        forEach(es, e -> {
+            bufPushByte(b, 32);
+            emitCoreTerm(ctx, b, e)
+        });
         bufPushByte(b, 41)
     },
     TmMakeCls(vd, cls, body) -> {
@@ -1190,7 +1017,7 @@ def emitCoreTerm(ctx: DumpCtx, b: StringBuf, tm: TaggedTerm): Void = match tm.tn
                 };
                 let clsMode = if (mapContains(ctx.dcClsLocal, cls.clsEntry)) "local" else "shared";
                 let rMode = if (mapContains(ctx.dcRetLocal, fd.fnName)) "local" else "shared";
-                let recursive = listContainsStrDump(cls.clsFvs, vd.vname);
+                let recursive = listContainsStr(cls.clsFvs, vd.vname);
                 let hasContainerPlan = mapContains(ctx.dcProg.coreEscape.escContainerPlans, fd.fnName);
                 let hasRegionPlan = mapContains(ctx.dcProg.coreEscape.escRegionScopes, fd.fnName);
                 if (!recursive && !hasContainerPlan && !hasRegionPlan) {
@@ -1203,28 +1030,28 @@ def emitCoreTerm(ctx: DumpCtx, b: StringBuf, tm: TaggedTerm): Void = match tm.tn
                     bufPushByte(b, 32);
                     emitCoreTyWithMode(ctx, b, retTy, rMode);
                     bufPushByte(b, 32);
-                    let prevFn = cellGet(ctx.dcCurFn);
-                    cellSet(ctx.dcCurFn, fd.fnName);
+                    let prevFn = @ctx.dcCurFn;
+                    ctx.dcCurFn <- fd.fnName;
                     emitCoreTerm(ctx, b, fd.fnBody);
-                    cellSet(ctx.dcCurFn, prevFn);
+                    ctx.dcCurFn <- prevFn;
                     bufPushStr(b, ") ");
                     emitCoreTerm(ctx, b, body);
                     bufPushByte(b, 41)
                 } else {
-                    let otherFvsRev: Cell (List VarDecl) = cellNew(Nil);
-                    let cfv = cellNew(fd.fnFvs);
-                    while (match cellGet(cfv) { Nil -> false, _ -> true }) {
-                        match cellGet(cfv) {
+                    let otherFvsRev: Cell (List VarDecl) = cell Nil;
+                    let cfv = cell fd.fnFvs;
+                    while (match @cfv { Nil -> false, _ -> true }) {
+                        match @cfv {
                             Cons(fvd, fr) -> {
                                 if (fvd.vname != vd.vname) {
-                                    cellSet(otherFvsRev, Cons(fvd, cellGet(otherFvsRev)))
-                                } else ();
-                                cellSet(cfv, fr)
+                                    otherFvsRev <- Cons(fvd, @otherFvsRev)
+                                };
+                                cfv <- fr
                             },
                             Nil -> (),
                         }
                     };
-                    let otherFvs = listRev(cellGet(otherFvsRev));
+                    let otherFvs = listRev(@otherFvsRev);
                     let extraGlobs = match mapGet(ctx.dcFnGlobs, fd.fnName) {
                         Some(gs) -> gs,
                         None -> Nil,
@@ -1237,54 +1064,47 @@ def emitCoreTerm(ctx: DumpCtx, b: StringBuf, tm: TaggedTerm): Void = match tm.tn
                         bufPushStr(rb, "    (fun ");
                         pushQuotedStr(rb, fd.fnName);
                         bufPushStr(rb, " (");
-                        let firstP = cellNew(true);
-                        let cp0 = cellNew(fd.fnParams);
-                        while (match cellGet(cp0) { Nil -> false, _ -> true }) {
-                            match cellGet(cp0) {
+                        let firstP = cell true;
+                        let cp0 = cell fd.fnParams;
+                        while (match @cp0 { Nil -> false, _ -> true }) {
+                            match @cp0 {
                                 Cons(pvd, pr) -> {
-                                    if (!cellGet(firstP)) bufPushByte(rb, 32) else cellSet(firstP, false);
+                                    if (!@firstP) bufPushByte(rb, 32) else firstP <- false;
                                     let pMode = if (mapContains(ctx.dcParamShared, fd.fnName + ":" + pvd.vname)) "shared" else "local";
                                     bufPushByte(rb, 40);
                                     pushQuotedStr(rb, pvd.vname);
                                     bufPushByte(rb, 32);
                                     emitCoreTyWithMode(ctx, rb, schemeBody(pvd.vscm), pMode);
                                     bufPushByte(rb, 41);
-                                    cellSet(cp0, pr)
+                                    cp0 <- pr
                                 },
                                 Nil -> (),
                             }
                         };
-                        let cf0 = cellNew(otherFvs);
-                        while (match cellGet(cf0) { Nil -> false, _ -> true }) {
-                            match cellGet(cf0) {
+                        let cf0 = cell otherFvs;
+                        while (match @cf0 { Nil -> false, _ -> true }) {
+                            match @cf0 {
                                 Cons(fvd, fr) -> {
-                                    if (!cellGet(firstP)) bufPushByte(rb, 32) else cellSet(firstP, false);
+                                    if (!@firstP) bufPushByte(rb, 32) else firstP <- false;
                                     let fMode = if (mapContains(ctx.dcFvNonSend, fd.fnName + ":" + fvd.vname)) "local" else "shared";
                                     bufPushByte(rb, 40);
                                     pushQuotedStr(rb, fvd.vname);
                                     bufPushByte(rb, 32);
                                     emitCoreTyWithMode(ctx, rb, schemeBody(fvd.vscm), fMode);
                                     bufPushByte(rb, 41);
-                                    cellSet(cf0, fr)
+                                    cf0 <- fr
                                 },
                                 Nil -> (),
                             }
                         };
-                        let cg0 = cellNew(extraGlobs);
-                        while (match cellGet(cg0) { Nil -> false, _ -> true }) {
-                            match cellGet(cg0) {
-                                Cons(g, gr) -> {
-                                    if (!cellGet(firstP)) bufPushByte(rb, 32) else cellSet(firstP, false);
-                                    bufPushByte(rb, 40);
-                                    pushQuotedStr(rb, "__glob$" + g.gvName);
-                                    bufPushByte(rb, 32);
-                                    emitCoreTyWithMode(ctx, rb, g.gvTy, "local");
-                                    bufPushByte(rb, 41);
-                                    cellSet(cg0, gr)
-                                },
-                                Nil -> (),
-                            }
-                        };
+                        forEach(extraGlobs, (g: GlobalValDef) -> {
+                            if (!@firstP) bufPushByte(rb, 32) else firstP <- false;
+                            bufPushByte(rb, 40);
+                            pushQuotedStr(rb, "__glob$" + g.gvName);
+                            bufPushByte(rb, 32);
+                            emitCoreTyWithMode(ctx, rb, g.gvTy, "local");
+                            bufPushByte(rb, 41)
+                        });
                         bufPushStr(rb, ") ");
                         emitCoreTyWithMode(ctx, rb, retTy, rMode);
                         bufPushByte(rb, 32);
@@ -1294,18 +1114,18 @@ def emitCoreTerm(ctx: DumpCtx, b: StringBuf, tm: TaggedTerm): Void = match tm.tn
                             bufPushByte(rb, 32);
                             emitRecClsSelfLam(ctx, rb, fd, clsMode, rMode, retTy, otherFvs, extraGlobs);
                             bufPushByte(rb, 32)
-                        } else ();
-                        let prevFn = cellGet(ctx.dcCurFn);
-                        let wasCloned = cellGet(ctx.dcClonedContinuation);
-                        cellSet(ctx.dcCurFn, fd.fnName);
-                        cellSet(ctx.dcClonedContinuation, false);
+                        };
+                        let prevFn = @ctx.dcCurFn;
+                        let wasCloned = @ctx.dcClonedContinuation;
+                        ctx.dcCurFn <- fd.fnName;
+                        ctx.dcClonedContinuation <- false;
                         emitCoreTerm(ctx, rb, fd.fnBody);
-                        cellSet(ctx.dcClonedContinuation, wasCloned);
-                        cellSet(ctx.dcCurFn, prevFn);
-                        if (recursive) bufPushByte(rb, 41) else ();
+                        ctx.dcClonedContinuation <- wasCloned;
+                        ctx.dcCurFn <- prevFn;
+                        if (recursive) bufPushByte(rb, 41);
                         bufPushStr(rb, ")\n");
                         bufPushStr(ctx.dcRecClsBuf, bufToString(rb))
-                    } else ();
+                    };
                     bufPushStr(b, "(let ");
                     pushQuotedStr(b, vd.vname);
                     bufPushByte(b, 32);
@@ -1324,291 +1144,123 @@ def emitCoreTerm(ctx: DumpCtx, b: StringBuf, tm: TaggedTerm): Void = match tm.tn
     TmApplyCls(fnTm, args) -> {
         bufPushStr(b, "(apply ");
         emitCoreTerm(ctx, b, fnTm);
-        let cur = cellNew(args);
-        while (match cellGet(cur) { Nil -> false, _ -> true }) {
-            match cellGet(cur) {
-                Cons(a, r) -> {
-                    bufPushByte(b, 32);
-                    emitCoreTerm(ctx, b, a);
-                    cellSet(cur, r)
-                },
-                Nil -> (),
-            }
-        };
+        forEach(args, a -> {
+            bufPushByte(b, 32);
+            emitCoreTerm(ctx, b, a)
+        });
         bufPushByte(b, 41)
     },
     TmApplyDir(vd, args) -> {
         let isShadowedBuiltin = !strStartsWith(vd.vname, "__gs_")
             && !strStartsWith(vd.vname, "$gs$")
             && (mapContains(ctx.dcProg.coreExterns, vd.vname) || mapContains(ctx.dcProg.coreFns, vd.vname));
-        if (!isShadowedBuiltin && (vd.vname == "cellNew" || vd.vname == "$gs$cellNew")) {
-            match args {
+        match (unaryPrimSExprTag(vd.vname, isShadowedBuiltin), binaryPrimSExprTag(vd.vname, isShadowedBuiltin)) {
+            (Some((head, label)), _) -> match args {
                 Cons(a0, Nil) -> {
-                    bufPushStr(b, "(cell-new ");
+                    bufPushStr(b, head);
                     emitCoreTerm(ctx, b, a0);
                     bufPushByte(b, 41)
                 },
                 _ -> {
-                    setDumpErr(ctx, "cellNew expects 1 argument");
+                    setDumpErr(ctx, label + " expects 1 argument");
                     bufPushStr(b, "(lit-unit)")
                 },
-            }
-        } else if (!isShadowedBuiltin && (vd.vname == "cellGet" || vd.vname == "$gs$cellGet")) {
-            match args {
-                Cons(a0, Nil) -> {
-                    bufPushStr(b, "(cell-get ");
-                    emitCoreTerm(ctx, b, a0);
-                    bufPushByte(b, 41)
-                },
-                _ -> {
-                    setDumpErr(ctx, "cellGet expects 1 argument");
-                    bufPushStr(b, "(lit-unit)")
-                },
-            }
-        } else if (!isShadowedBuiltin && (vd.vname == "cellSet" || vd.vname == "$gs$cellSet")) {
-            match args {
+            },
+            (_, Some((head, label))) -> match args {
                 Cons(a0, Cons(a1, Nil)) -> {
-                    bufPushStr(b, "(cell-set ");
+                    bufPushStr(b, head);
                     emitCoreTerm(ctx, b, a0);
                     bufPushByte(b, 32);
                     emitCoreTerm(ctx, b, a1);
                     bufPushByte(b, 41)
                 },
                 _ -> {
-                    setDumpErr(ctx, "cellSet expects 2 arguments");
+                    setDumpErr(ctx, label + " expects 2 arguments");
                     bufPushStr(b, "(lit-unit)")
                 },
-            }
-        } else if (vd.vname == "__concTaskSpawn") {
-            match args {
-                Cons(a0, Nil) -> {
-                    bufPushStr(b, "(spawn ");
-                    emitCoreTerm(ctx, b, a0);
-                    bufPushByte(b, 41)
-                },
-                _ -> {
-                    setDumpErr(ctx, "__concTaskSpawn expects 1 argument");
-                    bufPushStr(b, "(lit-unit)")
-                },
-            }
-        } else if (vd.vname == "__concTaskAwait") {
-            match args {
-                Cons(a0, Nil) -> {
-                    bufPushStr(b, "(await ");
-                    emitCoreTerm(ctx, b, a0);
-                    bufPushByte(b, 41)
-                },
-                _ -> {
-                    setDumpErr(ctx, "__concTaskAwait expects 1 argument");
-                    bufPushStr(b, "(lit-unit)")
-                },
-            }
-        } else if (vd.vname == "__concMVarNew") {
-            match args {
-                Cons(a0, Nil) -> {
-                    bufPushStr(b, "(conc-prim mvar-new ");
-                    emitCoreTerm(ctx, b, a0);
-                    bufPushByte(b, 41)
-                },
-                _ -> {
-                    setDumpErr(ctx, "__concMVarNew expects 1 argument");
-                    bufPushStr(b, "(lit-unit)")
-                },
-            }
-        } else if (vd.vname == "__concMVarEmpty") {
-            let retTy = schemeBody(tm.tscm);
-            match extractTypeArgs(retTy) {
-                Cons(elemTy, Nil) -> {
-                    bufPushStr(b, "(conc-prim (mvar-empty ");
-                    emitCoreTyWithMode(ctx, b, elemTy, "shared");
-                    bufPushStr(b, "))")
-                },
-                _ -> {
-                    setDumpErr(ctx, "__concMVarEmpty return type must be MVar");
-                    bufPushStr(b, "(lit-unit)")
-                },
-            }
-        } else if (vd.vname == "__concMVarTake") {
-            match args {
-                Cons(a0, Nil) -> {
-                    bufPushStr(b, "(conc-prim mvar-take ");
-                    emitCoreTerm(ctx, b, a0);
-                    bufPushByte(b, 41)
-                },
-                _ -> {
-                    setDumpErr(ctx, "__concMVarTake expects 1 argument");
-                    bufPushStr(b, "(lit-unit)")
-                },
-            }
-        } else if (vd.vname == "__concMVarPut") {
-            match args {
-                Cons(a0, Cons(a1, Nil)) -> {
-                    bufPushStr(b, "(conc-prim mvar-put ");
-                    emitCoreTerm(ctx, b, a0);
-                    bufPushByte(b, 32);
-                    emitCoreTerm(ctx, b, a1);
-                    bufPushByte(b, 41)
-                },
-                _ -> {
-                    setDumpErr(ctx, "__concMVarPut expects 2 arguments");
-                    bufPushStr(b, "(lit-unit)")
-                },
-            }
-        } else if (vd.vname == "__concChanNew") {
-            let retTy = schemeBody(tm.tscm);
-            match (args, extractTypeArgs(retTy)) {
-                (Cons(a0, Nil), Cons(elemTy, Nil)) -> {
-                    bufPushStr(b, "(conc-prim (chan-new ");
-                    emitCoreTyWithMode(ctx, b, elemTy, "shared");
-                    bufPushStr(b, ") ");
-                    emitCoreTerm(ctx, b, a0);
-                    bufPushByte(b, 41)
-                },
-                _ -> {
-                    setDumpErr(ctx, "__concChanNew invalid arguments or return type");
-                    bufPushStr(b, "(lit-unit)")
-                },
-            }
-        } else if (vd.vname == "__concChanSend") {
-            match args {
-                Cons(a0, Cons(a1, Nil)) -> {
-                    bufPushStr(b, "(conc-prim chan-send ");
-                    emitCoreTerm(ctx, b, a0);
-                    bufPushByte(b, 32);
-                    emitCoreTerm(ctx, b, a1);
-                    bufPushByte(b, 41)
-                },
-                _ -> {
-                    setDumpErr(ctx, "__concChanSend expects 2 arguments");
-                    bufPushStr(b, "(lit-unit)")
-                },
-            }
-        } else if (isChanRecvWrapper(ctx.dcProg, vd.vname)) {
-            let retTy = schemeBody(tm.tscm);
-            let optMangled = registerCoreAdt(ctx, compBaseName(retTy), extractTypeArgs(retTy));
-            match args {
-                Cons(a0, Nil) -> {
-                    bufPushStr(b, "(conc-prim (chan-recv ");
-                    pushQuotedStr(b, optMangled);
-                    bufPushStr(b, ") ");
-                    emitCoreTerm(ctx, b, a0);
-                    bufPushByte(b, 41)
-                },
-                _ -> {
-                    setDumpErr(ctx, "chanRecv expects 1 argument");
-                    bufPushStr(b, "(lit-unit)")
-                },
-            }
-        } else if (vd.vname == "__concChanClose") {
-            match args {
-                Cons(a0, Nil) -> {
-                    bufPushStr(b, "(conc-prim chan-close ");
-                    emitCoreTerm(ctx, b, a0);
-                    bufPushByte(b, 41)
-                },
-                _ -> {
-                    setDumpErr(ctx, "__concChanClose expects 1 argument");
-                    bufPushStr(b, "(lit-unit)")
-                },
-            }
-        } else if (vd.vname == "__concActorSpawn") {
-            match args {
-                Cons(a0, Nil) -> {
-                    bufPushStr(b, "(conc-prim actor-spawn ");
-                    emitCoreTerm(ctx, b, a0);
-                    bufPushByte(b, 41)
-                },
-                _ -> {
-                    setDumpErr(ctx, "__concActorSpawn expects 1 argument");
-                    bufPushStr(b, "(lit-unit)")
-                },
-            }
-        } else if (vd.vname == "__concActorCall") {
-            match args {
-                Cons(a0, Cons(a1, Nil)) -> {
-                    bufPushStr(b, "(conc-prim actor-call ");
-                    emitCoreTerm(ctx, b, a0);
-                    bufPushByte(b, 32);
-                    emitCoreTerm(ctx, b, a1);
-                    bufPushByte(b, 41)
-                },
-                _ -> {
-                    setDumpErr(ctx, "__concActorCall expects 2 arguments");
-                    bufPushStr(b, "(lit-unit)")
-                },
-            }
-        } else if (vd.vname == "__concActorSend") {
-            match args {
-                Cons(a0, Cons(a1, Nil)) -> {
-                    bufPushStr(b, "(conc-prim actor-send ");
-                    emitCoreTerm(ctx, b, a0);
-                    bufPushByte(b, 32);
-                    emitCoreTerm(ctx, b, a1);
-                    bufPushByte(b, 41)
-                },
-                _ -> {
-                    setDumpErr(ctx, "__concActorSend expects 2 arguments");
-                    bufPushStr(b, "(lit-unit)")
-                },
-            }
-        } else if (mapContains(ctx.dcProg.coreFns, vd.vname)) {
-            bufPushStr(b, "(apply-dir ");
-            pushQuotedStr(b, vd.vname);
-            let cur = cellNew(args);
-            while (match cellGet(cur) { Nil -> false, _ -> true }) {
-                match cellGet(cur) {
-                    Cons(a, r) -> {
-                        bufPushByte(b, 32);
-                        emitCoreTerm(ctx, b, a);
-                        cellSet(cur, r)
+            },
+            (None, None) -> if (vd.vname == "__concMVarEmpty") {
+                let retTy = schemeBody(tm.tscm);
+                match extractTypeArgs(retTy) {
+                    Cons(elemTy, Nil) -> {
+                        bufPushStr(b, "(conc-prim (mvar-empty ");
+                        emitCoreTyWithMode(ctx, b, elemTy, "shared");
+                        bufPushStr(b, "))")
                     },
-                    Nil -> (),
-                }
-            };
-            if (vd.vname != "main") {
-                match mapGet(ctx.dcFnGlobs, vd.vname) {
-                    Some(gs) -> {
-                        let cg = cellNew(gs);
-                        while (match cellGet(cg) { Nil -> false, _ -> true }) {
-                            match cellGet(cg) {
-                                Cons(g, gr) -> {
-                                    bufPushStr(b, " (var ");
-                                    pushQuotedStr(b, "__glob$" + g.gvName);
-                                    bufPushByte(b, 41);
-                                    cellSet(cg, gr)
-                                },
-                                Nil -> (),
-                            }
-                        }
+                    _ -> {
+                        setDumpErr(ctx, "__concMVarEmpty return type must be MVar");
+                        bufPushStr(b, "(lit-unit)")
                     },
-                    None -> (),
                 }
-            } else ();
-            bufPushByte(b, 41)
-        } else {
-            let dumpRawName =
-                if (vd.vname == "$gs$assert") "__gs_builtin_assert"
-                else if (vd.vname == "$gs$assume") "__gs_builtin_assume"
-                else if (!mapContains(ctx.dcProg.coreExterns, vd.vname)
-                    && !mapContains(ctx.dcProg.coreFns, vd.vname)
-                    && (vd.vname == "assert" || vd.vname == "assume" || vd.vname == "intToI64" || vd.vname == "i64ToInt"))
-                    "__gs_builtin_" + vd.vname
-                else vd.vname;
-            let extSym = getOrRegisterCoreExtern(ctx, dumpRawName, args, schemeBody(tm.tscm));
-            bufPushStr(b, "(apply-dir ");
-            pushQuotedStr(b, extSym);
-            let cur = cellNew(args);
-            while (match cellGet(cur) { Nil -> false, _ -> true }) {
-                match cellGet(cur) {
-                    Cons(a, r) -> {
-                        bufPushByte(b, 32);
-                        emitCoreTerm(ctx, b, a);
-                        cellSet(cur, r)
+            } else if (vd.vname == "__concChanNew") {
+                let retTy = schemeBody(tm.tscm);
+                match (args, extractTypeArgs(retTy)) {
+                    (Cons(a0, Nil), Cons(elemTy, Nil)) -> {
+                        bufPushStr(b, "(conc-prim (chan-new ");
+                        emitCoreTyWithMode(ctx, b, elemTy, "shared");
+                        bufPushStr(b, ") ");
+                        emitCoreTerm(ctx, b, a0);
+                        bufPushByte(b, 41)
                     },
-                    Nil -> (),
+                    _ -> {
+                        setDumpErr(ctx, "__concChanNew invalid arguments or return type");
+                        bufPushStr(b, "(lit-unit)")
+                    },
                 }
-            };
-            bufPushByte(b, 41)
+            } else if (isChanRecvWrapper(ctx.dcProg, vd.vname)) {
+                let retTy = schemeBody(tm.tscm);
+                let optMangled = registerCoreAdt(ctx, compBaseName(retTy), extractTypeArgs(retTy));
+                match args {
+                    Cons(a0, Nil) -> {
+                        bufPushStr(b, "(conc-prim (chan-recv ");
+                        pushQuotedStr(b, optMangled);
+                        bufPushStr(b, ") ");
+                        emitCoreTerm(ctx, b, a0);
+                        bufPushByte(b, 41)
+                    },
+                    _ -> {
+                        setDumpErr(ctx, "chanRecv expects 1 argument");
+                        bufPushStr(b, "(lit-unit)")
+                    },
+                }
+            } else if (mapContains(ctx.dcProg.coreFns, vd.vname)) {
+                bufPushStr(b, "(apply-dir ");
+                pushQuotedStr(b, vd.vname);
+                forEach(args, a -> {
+                    bufPushByte(b, 32);
+                    emitCoreTerm(ctx, b, a)
+                });
+                if (vd.vname != "main") {
+                    match mapGet(ctx.dcFnGlobs, vd.vname) {
+                        Some(gs) -> {
+                            forEach(gs, (g: GlobalValDef) -> {
+                                bufPushStr(b, " (var ");
+                                pushQuotedStr(b, "__glob$" + g.gvName);
+                                bufPushByte(b, 41)
+                            })
+                        },
+                        None -> (),
+                    }
+                };
+                bufPushByte(b, 41)
+            } else {
+                let dumpRawName =
+                    if (vd.vname == "$gs$assert") "__gs_builtin_assert"
+                    else if (vd.vname == "$gs$assume") "__gs_builtin_assume"
+                    else if (!mapContains(ctx.dcProg.coreExterns, vd.vname)
+                        && !mapContains(ctx.dcProg.coreFns, vd.vname)
+                        && (vd.vname == "assert" || vd.vname == "assume" || vd.vname == "intToI64" || vd.vname == "i64ToInt"))
+                        "__gs_builtin_" + vd.vname
+                    else vd.vname;
+                let extSym = getOrRegisterCoreExtern(ctx, dumpRawName, args, schemeBody(tm.tscm));
+                bufPushStr(b, "(apply-dir ");
+                pushQuotedStr(b, extSym);
+                forEach(args, a -> {
+                    bufPushByte(b, 32);
+                    emitCoreTerm(ctx, b, a)
+                });
+                bufPushByte(b, 41)
+            },
         }
     },
     TmBin(op, e1, e2) -> {
@@ -1648,7 +1300,7 @@ def emitCoreTerm(ctx: DumpCtx, b: StringBuf, tm: TaggedTerm): Void = match tm.tn
         bufPushByte(b, 41)
     },
     TmLet(vd, e1, e2) -> {
-        let owner = cellGet(ctx.dcCurFn);
+        let owner = @ctx.dcCurFn;
         recordOwnedArrayLayout(ctx, owner, vd.vname, e1);
         let name = match scopedAllocPlan(ctx.dcProg.coreEscape, owner, vd.vname) {
             None -> { bufPushStr(b, "(let "); cloneDumpBinding(ctx, vd.vname, false) },
@@ -1673,10 +1325,10 @@ def emitCoreTerm(ctx: DumpCtx, b: StringBuf, tm: TaggedTerm): Void = match tm.tn
         bufPushByte(b, 32);
         emitCoreTerm(ctx, b, e1);
         bufPushByte(b, 32);
-        let aliases = cellGet(ctx.dcScopeAliases);
+        let aliases = @ctx.dcScopeAliases;
         bindDumpName(ctx, vd.vname, name);
         emitCoreTerm(ctx, b, e2);
-        cellSet(ctx.dcScopeAliases, aliases);
+        ctx.dcScopeAliases <- aliases;
         bufPushByte(b, 41)
     },
     TmIf(c, t, e) -> {
@@ -1697,34 +1349,27 @@ def emitCoreTerm(ctx: DumpCtx, b: StringBuf, tm: TaggedTerm): Void = match tm.tn
     },
     TmMatch(scrut, arms) -> {
         let scrutTy = schemeBody(scrut.tscm);
-        let sMode = if (isDumpTermLocal(ctx, cellGet(ctx.dcCurFn), scrut)) "local" else "shared";
+        let sMode = if (isDumpTermLocal(ctx, @ctx.dcCurFn, scrut)) "local" else "shared";
         if (!armsHasGuard(arms)) {
             bufPushStr(b, "(match ");
             emitCoreTerm(ctx, b, scrut);
-            let cur = cellNew(arms);
-            while (match cellGet(cur) { Nil -> false, _ -> true }) {
-                match cellGet(cur) {
-                    Cons(arm, r) -> {
-                        bufPushStr(b, " (arm ");
-                        let aliases = cellGet(ctx.dcScopeAliases);
-                        emitCorePatMode(ctx, b, arm.caPat, scrutTy, sMode);
-                        bufPushByte(b, 32);
-                        emitCoreTerm(ctx, b, arm.caBody);
-                        cellSet(ctx.dcScopeAliases, aliases);
-                        bufPushByte(b, 41);
-                        cellSet(cur, r)
-                    },
-                    Nil -> (),
-                }
-            };
+            forEach(arms, (arm: CoreArm) -> {
+                bufPushStr(b, " (arm ");
+                let aliases = @ctx.dcScopeAliases;
+                emitCorePatMode(ctx, b, arm.caPat, scrutTy, sMode);
+                bufPushByte(b, 32);
+                emitCoreTerm(ctx, b, arm.caBody);
+                ctx.dcScopeAliases <- aliases;
+                bufPushByte(b, 41)
+            });
             bufPushByte(b, 41)
         } else {
-            let id = cellGet(ctx.dcFreshCnt);
-            cellSet(ctx.dcFreshCnt, id + 1);
+            let id = @ctx.dcFreshCnt;
+            ctx.dcFreshCnt <- id + 1;
             let sv = "__gs_scrut$" + intToStr(id);
             if (sMode == "local") {
-                mapInsert(ctx.dcFnLocalVars, cellGet(ctx.dcCurFn) + ":" + sv, true)
-            } else ();
+                mapInsert(ctx.dcFnLocalVars, @ctx.dcCurFn + ":" + sv, true)
+            };
             bufPushStr(b, "(let ");
             pushQuotedStr(b, sv);
             bufPushByte(b, 32);
@@ -1735,23 +1380,16 @@ def emitCoreTerm(ctx: DumpCtx, b: StringBuf, tm: TaggedTerm): Void = match tm.tn
         }
     },
     TmMakeData(adtName, tag, args, _, targs) -> {
-        let mkMode = if (isDumpTermLocal(ctx, cellGet(ctx.dcCurFn), tm)) "local" else "shared";
+        let mkMode = if (isDumpTermLocal(ctx, @ctx.dcCurFn, tm)) "local" else "shared";
         let mangled = registerCoreAdtMode(ctx, adtName, targs, mkMode);
         bufPushStr(b, "(make-data ");
         pushQuotedStr(b, mangled);
         bufPushByte(b, 32);
         bufPushStr(b, intToStr(tag));
-        let cur = cellNew(args);
-        while (match cellGet(cur) { Nil -> false, _ -> true }) {
-            match cellGet(cur) {
-                Cons(a, r) -> {
-                    bufPushByte(b, 32);
-                    emitCoreTerm(ctx, b, a);
-                    cellSet(cur, r)
-                },
-                Nil -> (),
-            }
-        };
+        forEach(args, a -> {
+            bufPushByte(b, 32);
+            emitCoreTerm(ctx, b, a)
+        });
         bufPushByte(b, 41)
     },
     TmGetTag(e1) -> {
@@ -1772,12 +1410,12 @@ def markReachFn(
     if (mapContains(prog.coreFns, name)) {
         if (isDir) {
             mapInsert(dirReach, name, true)
-        } else ();
+        };
         if (!mapContains(allReach, name)) {
             mapInsert(allReach, name, true);
-            cellSet(wl, Cons(name, cellGet(wl)))
-        } else ()
-    } else ()
+            wl <- Cons(name, @wl)
+        }
+    }
 
 def scanReachGlobal(
     prog: CoreProgram,
@@ -1789,60 +1427,10 @@ def scanReachGlobal(
 ): Void =
     if (!mapContains(reachGlobs, gname)) {
         mapInsert(reachGlobs, gname, true);
-        let cg = cellNew(prog.coreGlobals);
-        while (match cellGet(cg) { Nil -> false, _ -> true }) {
-            match cellGet(cg) {
-                Cons(g, r) -> {
-                    if (g.gvName == gname) scanReachTermWithGlobs(prog, allReach, dirReach, reachGlobs, wl, g.gvInit)
-                    else ();
-                    cellSet(cg, r)
-                },
-                Nil -> (),
-            }
-        }
-    } else ()
-
-def scanReachTermList(
-    prog: CoreProgram,
-    allReach: Map String Bool,
-    dirReach: Map String Bool,
-    wl: Cell (List String),
-    es: List TaggedTerm
-): Void = {
-    let dummyG: Map String Bool = mapNew();
-    scanReachTermListWithGlobs(prog, allReach, dirReach, dummyG, wl, es)
-}
-
-def scanReachTermListWithGlobs(
-    prog: CoreProgram,
-    allReach: Map String Bool,
-    dirReach: Map String Bool,
-    reachGlobs: Map String Bool,
-    wl: Cell (List String),
-    es: List TaggedTerm
-): Void = {
-    let cur = cellNew(es);
-    while (match cellGet(cur) { Nil -> false, _ -> true }) {
-        match cellGet(cur) {
-            Cons(e, r) -> {
-                scanReachTermWithGlobs(prog, allReach, dirReach, reachGlobs, wl, e);
-                cellSet(cur, r)
-            },
-            Nil -> (),
-        }
+        forEach(prog.coreGlobals, (g: GlobalValDef) -> {
+if (g.gvName == gname) scanReachTermWithGlobs(prog, allReach, dirReach, reachGlobs, wl, g.gvInit)
+        })
     }
-}
-
-def scanReachTerm(
-    prog: CoreProgram,
-    allReach: Map String Bool,
-    dirReach: Map String Bool,
-    wl: Cell (List String),
-    tm: TaggedTerm
-): Void = {
-    let dummyG: Map String Bool = mapNew();
-    scanReachTermWithGlobs(prog, allReach, dirReach, dummyG, wl, tm)
-}
 
 def scanReachTermWithGlobs(
     prog: CoreProgram,
@@ -1851,71 +1439,46 @@ def scanReachTermWithGlobs(
     reachGlobs: Map String Bool,
     wl: Cell (List String),
     tm: TaggedTerm
-): Void = match tm.tnode {
-    TmLit(_) -> (),
-    TmVar(_) -> (),
-    TmGlobalVar(gnm) -> scanReachGlobal(prog, allReach, dirReach, reachGlobs, wl, gnm),
-    TmTuple(es) -> scanReachTermListWithGlobs(prog, allReach, dirReach, reachGlobs, wl, es),
-    TmBlock(es) -> scanReachTermListWithGlobs(prog, allReach, dirReach, reachGlobs, wl, es),
-    TmMakeCls(_, cls, body) -> {
-        markReachFn(prog, allReach, dirReach, wl, cls.clsEntry, false);
-        scanReachTermWithGlobs(prog, allReach, dirReach, reachGlobs, wl, body)
-    },
-    TmApplyCls(fnTm, args) -> {
-        scanReachTermWithGlobs(prog, allReach, dirReach, reachGlobs, wl, fnTm);
-        scanReachTermListWithGlobs(prog, allReach, dirReach, reachGlobs, wl, args)
-    },
-    TmApplyDir(vd, args) -> {
-        if (vd.vname == "cFnPtr" || vd.vname == "cFnPtrTyped") {
-            match args {
-                Cons(a0, _) -> match a0.tnode {
-                    TmLit(LitStr(fnNm)) -> markReachFn(prog, allReach, dirReach, wl, fnNm, true),
-                    _ -> (),
-                },
-                Nil -> (),
-            }
-        } else if (!isChanRecvWrapper(prog, vd.vname)) {
-            markReachFn(prog, allReach, dirReach, wl, vd.vname, true)
-        } else ();
-        scanReachTermListWithGlobs(prog, allReach, dirReach, reachGlobs, wl, args)
-    },
-    TmBin(_, e1, e2) -> {
-        scanReachTermWithGlobs(prog, allReach, dirReach, reachGlobs, wl, e1);
-        scanReachTermWithGlobs(prog, allReach, dirReach, reachGlobs, wl, e2)
-    },
-    TmUn(_, e1) -> scanReachTermWithGlobs(prog, allReach, dirReach, reachGlobs, wl, e1),
-    TmLet(_, e1, e2) -> {
-        scanReachTermWithGlobs(prog, allReach, dirReach, reachGlobs, wl, e1);
-        scanReachTermWithGlobs(prog, allReach, dirReach, reachGlobs, wl, e2)
-    },
-    TmIf(c, t, e) -> {
-        scanReachTermWithGlobs(prog, allReach, dirReach, reachGlobs, wl, c);
-        scanReachTermWithGlobs(prog, allReach, dirReach, reachGlobs, wl, t);
-        scanReachTermWithGlobs(prog, allReach, dirReach, reachGlobs, wl, e)
-    },
-    TmWhile(c, body) -> {
-        scanReachTermWithGlobs(prog, allReach, dirReach, reachGlobs, wl, c);
-        scanReachTermWithGlobs(prog, allReach, dirReach, reachGlobs, wl, body)
-    },
-    TmMatch(scrut, arms) -> {
-        scanReachTermWithGlobs(prog, allReach, dirReach, reachGlobs, wl, scrut);
-        let cur = cellNew(arms);
-        while (match cellGet(cur) { Nil -> false, _ -> true }) {
-            match cellGet(cur) {
-                Cons(arm, r) -> {
-                    match arm.caGuard {
-                        Some(g) -> scanReachTermWithGlobs(prog, allReach, dirReach, reachGlobs, wl, g),
-                        None -> (),
-                    };
-                    scanReachTermWithGlobs(prog, allReach, dirReach, reachGlobs, wl, arm.caBody);
-                    cellSet(cur, r)
-                },
-                Nil -> (),
-            }
+): Void = {
+    match tm.tnode {
+        TmGlobalVar(gnm) -> scanReachGlobal(prog, allReach, dirReach, reachGlobs, wl, gnm),
+        TmMakeCls(_, cls, _) -> markReachFn(prog, allReach, dirReach, wl, cls.clsEntry, false),
+        TmApplyDir(vd, args) ->
+            if (vd.vname == "cFnPtr" || vd.vname == "cFnPtrTyped") {
+                match args {
+                    Cons(a0, _) -> match a0.tnode {
+                        TmLit(LitStr(fnNm)) -> markReachFn(prog, allReach, dirReach, wl, fnNm, true),
+                        _ -> (),
+                    },
+                    Nil -> (),
+                }
+            } else if (!isChanRecvWrapper(prog, vd.vname)) {
+                markReachFn(prog, allReach, dirReach, wl, vd.vname, true)
+            },
+        _ -> (),
+    };
+    eachChild(tm, c -> scanReachTermWithGlobs(prog, allReach, dirReach, reachGlobs, wl, c))
+}
+
+def drainReachWorklist(
+    prog: CoreProgram,
+    allReach: Map String Bool,
+    dirReach: Map String Bool,
+    reachGlobs: Map String Bool,
+    wl: Cell (List String)
+): List String = {
+    while (match @wl { Nil -> false, _ -> true }) {
+        match @wl {
+            Cons(fnName, rest) -> {
+                wl <- rest;
+                forEach(mapGet(prog.coreFns, fnName), (fd: FunDef) ->
+                    scanReachTermWithGlobs(prog, allReach, dirReach, reachGlobs, wl, fd.fnBody)
+                )
+            },
+            Nil -> (),
         }
-    },
-    TmMakeData(_, _, args, _, _) -> scanReachTermListWithGlobs(prog, allReach, dirReach, reachGlobs, wl, args),
-    TmGetTag(e1) -> scanReachTermWithGlobs(prog, allReach, dirReach, reachGlobs, wl, e1),
+    };
+    listFilter(prog.coreFnNames, fnName -> mapContains(allReach, fnName))
 }
 
 def collectReachableCoreFnsWithRoots(
@@ -1924,181 +1487,45 @@ def collectReachableCoreFnsWithRoots(
     dirReach: Map String Bool,
     reachGlobs: Map String Bool,
     extraRootsOpt: Option (List String)
-): List String = {
-    match extraRootsOpt {
-        Some(extraRoots) -> {
-            // Strict root-closure slicing (`geisha verify --dump-core`): ONLY trace `extraRoots`
-            // and the globals transitively referenced by them (empty `extraRoots` -> empty slice, never falls back to `main`)!
-            let wl: Cell (List String) = cellNew(Nil);
-            let cer = cellNew(extraRoots);
-            while (match cellGet(cer) { Nil -> false, _ -> true }) {
-                match cellGet(cer) {
-                    Cons(rname, rr) -> {
-                        markReachFn(prog, allReach, dirReach, wl, rname, true);
-                        cellSet(cer, rr)
-                    },
-                    Nil -> (),
-                }
-            };
-            while (match cellGet(wl) { Nil -> false, _ -> true }) {
-                match cellGet(wl) {
-                    Cons(fnName, rest) -> {
-                        cellSet(wl, rest);
-                        match mapGet(prog.coreFns, fnName) {
-                            Some(fd) -> scanReachTermWithGlobs(prog, allReach, dirReach, reachGlobs, wl, fd.fnBody),
-                            None -> (),
-                        }
-                    },
-                    Nil -> (),
-                }
-            };
-            let revAcc: Cell (List String) = cellNew(Nil);
-            let cf = cellNew(prog.coreFnNames);
-            while (match cellGet(cf) { Nil -> false, _ -> true }) {
-                match cellGet(cf) {
-                    Cons(fnName, r) -> {
-                        if (mapContains(allReach, fnName)) {
-                            cellSet(revAcc, Cons(fnName, cellGet(revAcc)))
-                        } else ();
-                        cellSet(cf, r)
-                    },
-                    Nil -> (),
-                }
-            };
-            listRev(cellGet(revAcc))
-        },
-        None -> if (!mapContains(prog.coreFns, "main")) {
-        let cf = cellNew(prog.coreFnNames);
-        while (match cellGet(cf) { Nil -> false, _ -> true }) {
-            match cellGet(cf) {
-                Cons(fnName, r) -> {
-                    mapInsert(allReach, fnName, true);
-                    mapInsert(dirReach, fnName, true);
-                    cellSet(cf, r)
-                },
-                Nil -> (),
-            }
-        };
-        let cg = cellNew(prog.coreGlobals);
-        while (match cellGet(cg) { Nil -> false, _ -> true }) {
-            match cellGet(cg) {
-                Cons(g, gr) -> { mapInsert(reachGlobs, g.gvName, true); cellSet(cg, gr) },
-                Nil -> (),
-            }
-        };
+): List String = match extraRootsOpt {
+    Some(extraRoots) -> {
+        // Strict root-closure slicing (`geisha verify --dump-core`): ONLY trace `extraRoots`
+        // and the globals transitively referenced by them (empty `extraRoots` -> empty slice, never falls back to `main`)!
+        let wl: Cell (List String) = cell Nil;
+        forEach(extraRoots, rname -> markReachFn(prog, allReach, dirReach, wl, rname, true));
+        drainReachWorklist(prog, allReach, dirReach, reachGlobs, wl)
+    },
+    None -> if (!mapContains(prog.coreFns, "main")) {
+        forEach(prog.coreFnNames, fnName -> {
+            mapInsert(allReach, fnName, true);
+            mapInsert(dirReach, fnName, true)
+        });
+        forEach(prog.coreGlobals, (g: GlobalValDef) -> mapInsert(reachGlobs, g.gvName, true));
         prog.coreFnNames
     } else {
-        let wl: Cell (List String) = cellNew(Nil);
+        let wl: Cell (List String) = cell Nil;
         markReachFn(prog, allReach, dirReach, wl, "main", true);
-        let cg = cellNew(prog.coreGlobals);
-        while (match cellGet(cg) { Nil -> false, _ -> true }) {
-            match cellGet(cg) {
-                Cons(g, gr) -> {
-                    mapInsert(reachGlobs, g.gvName, true);
-                    scanReachTermWithGlobs(prog, allReach, dirReach, reachGlobs, wl, g.gvInit);
-                    cellSet(cg, gr)
-                },
-                Nil -> (),
-            }
-        };
-        while (match cellGet(wl) { Nil -> false, _ -> true }) {
-            match cellGet(wl) {
-                Cons(fnName, rest) -> {
-                    cellSet(wl, rest);
-                    match mapGet(prog.coreFns, fnName) {
-                        Some(fd) -> scanReachTermWithGlobs(prog, allReach, dirReach, reachGlobs, wl, fd.fnBody),
-                        None -> (),
-                    }
-                },
-                Nil -> (),
-            }
-        };
-        let revAcc: Cell (List String) = cellNew(Nil);
-        let cf = cellNew(prog.coreFnNames);
-        while (match cellGet(cf) { Nil -> false, _ -> true }) {
-            match cellGet(cf) {
-                Cons(fnName, r) -> {
-                    if (mapContains(allReach, fnName)) {
-                        cellSet(revAcc, Cons(fnName, cellGet(revAcc)))
-                    } else ();
-                    cellSet(cf, r)
-                },
-                Nil -> (),
-            }
-        };
-        listRev(cellGet(revAcc))
+        forEach(prog.coreGlobals, (g: GlobalValDef) -> {
+            mapInsert(reachGlobs, g.gvName, true);
+            scanReachTermWithGlobs(prog, allReach, dirReach, reachGlobs, wl, g.gvInit)
+        });
+        drainReachWorklist(prog, allReach, dirReach, reachGlobs, wl)
     },
-    }
 }
 
-def listContainsStrDump(xs: List String, target: String): Bool = match xs {
-    Nil -> false,
-    Cons(h, t) -> if (h == target) true else listContainsStrDump(t, target),
-}
-
-def collectLetCellNewCandidates(tm: TaggedTerm, seen: Map String Bool, revOut: Cell (List String)): Void = match tm.tnode {
-    TmLet(vd, e1, e2) -> {
-        match e1.tnode {
+def collectLetCellNewCandidates(tm: TaggedTerm, seen: Map String Bool, revOut: Cell (List String)): Void = {
+    match tm.tnode {
+        TmLet(vd, e1, _) -> match e1.tnode {
             TmApplyDir(fvd, Cons(_, Nil)) ->
                 if ((fvd.vname == "cellNew" || fvd.vname == "$gs$cellNew") && !mapContains(seen, vd.vname)) {
                     mapInsert(seen, vd.vname, true);
-                    cellSet(revOut, Cons(vd.vname, cellGet(revOut)))
-                } else (),
-            _ -> (),
-        };
-        collectLetCellNewCandidates(e1, seen, revOut);
-        collectLetCellNewCandidates(e2, seen, revOut)
-    },
-    TmMakeCls(_, _, body) -> collectLetCellNewCandidates(body, seen, revOut),
-    TmTuple(es) -> collectLetCellNewList(es, seen, revOut),
-    TmBlock(es) -> collectLetCellNewList(es, seen, revOut),
-    TmApplyCls(c, args) -> {
-        collectLetCellNewCandidates(c, seen, revOut);
-        collectLetCellNewList(args, seen, revOut)
-    },
-    TmApplyDir(_, args) -> collectLetCellNewList(args, seen, revOut),
-    TmBin(_, e1, e2) -> {
-        collectLetCellNewCandidates(e1, seen, revOut);
-        collectLetCellNewCandidates(e2, seen, revOut)
-    },
-    TmUn(_, e1) -> collectLetCellNewCandidates(e1, seen, revOut),
-    TmIf(c, t, e) -> {
-        collectLetCellNewCandidates(c, seen, revOut);
-        collectLetCellNewCandidates(t, seen, revOut);
-        collectLetCellNewCandidates(e, seen, revOut)
-    },
-    TmWhile(c, b) -> {
-        collectLetCellNewCandidates(c, seen, revOut);
-        collectLetCellNewCandidates(b, seen, revOut)
-    },
-    TmMatch(s, arms) -> {
-        collectLetCellNewCandidates(s, seen, revOut);
-        let cur = cellNew(arms);
-        while (match cellGet(cur) { Nil -> false, _ -> true }) {
-            match cellGet(cur) {
-                Cons(a, r) -> {
-                    match a.caGuard {
-                        Some(g) -> collectLetCellNewCandidates(g, seen, revOut),
-                        None -> (),
-                    };
-                    collectLetCellNewCandidates(a.caBody, seen, revOut);
-                    cellSet(cur, r)
+                    revOut <- Cons(vd.vname, @revOut)
                 },
-                Nil -> (),
-            }
-        }
-    },
-    TmMakeData(_, _, args, _, _) -> collectLetCellNewList(args, seen, revOut),
-    TmGetTag(e1) -> collectLetCellNewCandidates(e1, seen, revOut),
-    _ -> (),
-}
-
-def collectLetCellNewList(es: List TaggedTerm, seen: Map String Bool, revOut: Cell (List String)): Void = match es {
-    Nil -> (),
-    Cons(h, t) -> {
-        collectLetCellNewCandidates(h, seen, revOut);
-        collectLetCellNewList(t, seen, revOut)
-    },
+            _ -> (),
+        },
+        _ -> (),
+    };
+    eachChild(tm, c -> collectLetCellNewCandidates(c, seen, revOut))
 }
 
 // Emit raw, unfiltered stack-promoted `Cell` bindings (and any erroneously
@@ -2109,38 +1536,18 @@ def collectRawStackCellVarsForFn(prog: CoreProgram, fd: FunDef): List String =
         None -> Nil,
         Some(stackSet) -> {
             let seen: Map String Bool = mapNew();
-            let revOut: Cell (List String) = cellNew(Nil);
-            let cp = cellNew(fd.fnParams);
-            while (match cellGet(cp) { Nil -> false, _ -> true }) {
-                match cellGet(cp) {
-                    Cons(pvd, pr) -> {
-                        if (mapContains(stackSet, pvd.vname) && !mapContains(seen, pvd.vname)) {
-                            mapInsert(seen, pvd.vname, true);
-                            cellSet(revOut, Cons(pvd.vname, cellGet(revOut)))
-                        } else ();
-                        cellSet(cp, pr)
-                    },
-                    Nil -> (),
-                }
-            };
+            let revOut: Cell (List String) = cell Nil;
+            let addIfStack = (vname: String) ->
+                if (mapContains(stackSet, vname) && !mapContains(seen, vname)) {
+                    mapInsert(seen, vname, true);
+                    revOut <- Cons(vname, @revOut)
+                };
+            forEach(fd.fnParams, (pvd: VarDecl) -> addIfStack(pvd.vname));
             let candSeen: Map String Bool = mapNew();
-            let revCand: Cell (List String) = cellNew(Nil);
+            let revCand: Cell (List String) = cell Nil;
             collectLetCellNewCandidates(fd.fnBody, candSeen, revCand);
-            let cands = listRev(cellGet(revCand));
-            let cc = cellNew(cands);
-            while (match cellGet(cc) { Nil -> false, _ -> true }) {
-                match cellGet(cc) {
-                    Cons(vname, r) -> {
-                        if (mapContains(stackSet, vname) && !mapContains(seen, vname)) {
-                            mapInsert(seen, vname, true);
-                            cellSet(revOut, Cons(vname, cellGet(revOut)))
-                        } else ();
-                        cellSet(cc, r)
-                    },
-                    Nil -> (),
-                }
-            };
-            listRev(cellGet(revOut))
+            forEach(listRev(@revCand), addIfStack);
+            listRev(@revOut)
         },
     }
 
@@ -2150,77 +1557,17 @@ def collectGlobalMentionsInTerm(
     gset: Map String Bool,
     fnGlobSets: Map String (Map String Bool),
     changed: Cell Bool
-): Void = match tm.tnode {
-    TmLit(_) -> (),
-    TmVar(_) -> (),
-    TmGlobalVar(g) -> markStrMap(gset, g, changed),
-    TmTuple(es) -> collectGlobalMentionsList(prog, es, gset, fnGlobSets, changed),
-    TmBlock(es) -> collectGlobalMentionsList(prog, es, gset, fnGlobSets, changed),
-    TmMakeCls(_, cls, body) -> {
-        unionGlobSetFrom(prog, cls.clsEntry, gset, fnGlobSets, changed);
-        collectGlobalMentionsInTerm(prog, body, gset, fnGlobSets, changed)
-    },
-    TmApplyCls(c, args) -> {
-        collectGlobalMentionsInTerm(prog, c, gset, fnGlobSets, changed);
-        collectGlobalMentionsList(prog, args, gset, fnGlobSets, changed)
-    },
-    TmApplyDir(vd, args) -> {
-        if (vd.vname != "main" && mapContains(prog.coreFns, vd.vname)) {
-            unionGlobSetFrom(prog, vd.vname, gset, fnGlobSets, changed)
-        } else ();
-        collectGlobalMentionsList(prog, args, gset, fnGlobSets, changed)
-    },
-    TmBin(_, e1, e2) -> {
-        collectGlobalMentionsInTerm(prog, e1, gset, fnGlobSets, changed);
-        collectGlobalMentionsInTerm(prog, e2, gset, fnGlobSets, changed)
-    },
-    TmUn(_, e1) -> collectGlobalMentionsInTerm(prog, e1, gset, fnGlobSets, changed),
-    TmLet(_, e1, e2) -> {
-        collectGlobalMentionsInTerm(prog, e1, gset, fnGlobSets, changed);
-        collectGlobalMentionsInTerm(prog, e2, gset, fnGlobSets, changed)
-    },
-    TmIf(c, t, e) -> {
-        collectGlobalMentionsInTerm(prog, c, gset, fnGlobSets, changed);
-        collectGlobalMentionsInTerm(prog, t, gset, fnGlobSets, changed);
-        collectGlobalMentionsInTerm(prog, e, gset, fnGlobSets, changed)
-    },
-    TmWhile(c, b) -> {
-        collectGlobalMentionsInTerm(prog, c, gset, fnGlobSets, changed);
-        collectGlobalMentionsInTerm(prog, b, gset, fnGlobSets, changed)
-    },
-    TmMatch(s, arms) -> {
-        collectGlobalMentionsInTerm(prog, s, gset, fnGlobSets, changed);
-        let cur = cellNew(arms);
-        while (match cellGet(cur) { Nil -> false, _ -> true }) {
-            match cellGet(cur) {
-                Cons(a, r) -> {
-                    match a.caGuard {
-                        Some(g) -> collectGlobalMentionsInTerm(prog, g, gset, fnGlobSets, changed),
-                        None -> (),
-                    };
-                    collectGlobalMentionsInTerm(prog, a.caBody, gset, fnGlobSets, changed);
-                    cellSet(cur, r)
-                },
-                Nil -> (),
-            }
-        }
-    },
-    TmMakeData(_, _, args, _, _) -> collectGlobalMentionsList(prog, args, gset, fnGlobSets, changed),
-    TmGetTag(e1) -> collectGlobalMentionsInTerm(prog, e1, gset, fnGlobSets, changed),
-}
-
-def collectGlobalMentionsList(
-    prog: CoreProgram,
-    es: List TaggedTerm,
-    gset: Map String Bool,
-    fnGlobSets: Map String (Map String Bool),
-    changed: Cell Bool
-): Void = match es {
-    Nil -> (),
-    Cons(h, t) -> {
-        collectGlobalMentionsInTerm(prog, h, gset, fnGlobSets, changed);
-        collectGlobalMentionsList(prog, t, gset, fnGlobSets, changed)
-    },
+): Void = {
+    match tm.tnode {
+        TmGlobalVar(g) -> markStrMap(gset, g, changed),
+        TmMakeCls(_, cls, _) -> unionGlobSetFrom(prog, cls.clsEntry, gset, fnGlobSets, changed),
+        TmApplyDir(vd, _) ->
+            if (vd.vname != "main" && mapContains(prog.coreFns, vd.vname)) {
+                unionGlobSetFrom(prog, vd.vname, gset, fnGlobSets, changed)
+            },
+        _ -> (),
+    };
+    eachChild(tm, c -> collectGlobalMentionsInTerm(prog, c, gset, fnGlobSets, changed))
 }
 
 def unionGlobSetFrom(
@@ -2232,18 +1579,11 @@ def unionGlobSetFrom(
 ): Void =
     match mapGet(fnGlobSets, callee) {
         Some(srcSet) -> {
-            let cg = cellNew(prog.coreGlobals);
-            while (match cellGet(cg) { Nil -> false, _ -> true }) {
-                match cellGet(cg) {
-                    Cons(g, gr) -> {
-                        if (mapContains(srcSet, g.gvName)) {
-                            markStrMap(dst, g.gvName, changed)
-                        } else ();
-                        cellSet(cg, gr)
-                    },
-                    Nil -> (),
+            forEach(prog.coreGlobals, (g: GlobalValDef) -> {
+                if (mapContains(srcSet, g.gvName)) {
+                    markStrMap(dst, g.gvName, changed)
                 }
-            }
+            })
         },
         None -> (),
     }
@@ -2254,68 +1594,40 @@ def computeFnGlobals(prog: CoreProgram, activeFnNames: List String): Map String 
         Nil -> out,
         _ -> {
             let fnGlobSets: Map String (Map String Bool) = mapNew();
-            let cf0 = cellNew(activeFnNames);
-            while (match cellGet(cf0) { Nil -> false, _ -> true }) {
-                match cellGet(cf0) {
-                    Cons(fnName, r) -> {
-                        if (fnName != "main") {
-                            mapInsert(fnGlobSets, fnName, mapNew())
-                        } else ();
-                        cellSet(cf0, r)
-                    },
-                    Nil -> (),
+            forEach(activeFnNames, fnName -> {
+                if (fnName != "main") {
+                    mapInsert(fnGlobSets, fnName, mapNew())
                 }
+            });
+            let changed = cell true;
+            while (@changed) {
+                changed <- false;
+                forEach(activeFnNames, fnName -> {
+                    if (fnName != "main") {
+                        match (mapGet(prog.coreFns, fnName), mapGet(fnGlobSets, fnName)) {
+                            (Some(fd), Some(gset)) ->
+                                collectGlobalMentionsInTerm(prog, fd.fnBody, gset, fnGlobSets, changed),
+                            _ -> (),
+                        }
+                    }
+                })
             };
-            let changed = cellNew(true);
-            while (cellGet(changed)) {
-                cellSet(changed, false);
-                let cf = cellNew(activeFnNames);
-                while (match cellGet(cf) { Nil -> false, _ -> true }) {
-                    match cellGet(cf) {
-                        Cons(fnName, r) -> {
-                            if (fnName != "main") {
-                                match (mapGet(prog.coreFns, fnName), mapGet(fnGlobSets, fnName)) {
-                                    (Some(fd), Some(gset)) ->
-                                        collectGlobalMentionsInTerm(prog, fd.fnBody, gset, fnGlobSets, changed),
-                                    _ -> (),
+            forEach(activeFnNames, fnName -> {
+                if (fnName != "main") {
+                    match mapGet(fnGlobSets, fnName) {
+                        Some(gset) -> {
+                            let revG: Cell (List GlobalValDef) = cell Nil;
+                            forEach(prog.coreGlobals, (g: GlobalValDef) -> {
+                                if (mapContains(gset, g.gvName)) {
+                                    revG <- Cons(g, @revG)
                                 }
-                            } else ();
-                            cellSet(cf, r)
+                            });
+                            mapInsert(out, fnName, listRev(@revG))
                         },
-                        Nil -> (),
+                        None -> (),
                     }
                 }
-            };
-            let cf2 = cellNew(activeFnNames);
-            while (match cellGet(cf2) { Nil -> false, _ -> true }) {
-                match cellGet(cf2) {
-                    Cons(fnName, r) -> {
-                        if (fnName != "main") {
-                            match mapGet(fnGlobSets, fnName) {
-                                Some(gset) -> {
-                                    let revG: Cell (List GlobalValDef) = cellNew(Nil);
-                                    let cg = cellNew(prog.coreGlobals);
-                                    while (match cellGet(cg) { Nil -> false, _ -> true }) {
-                                        match cellGet(cg) {
-                                            Cons(g, gr) -> {
-                                                if (mapContains(gset, g.gvName)) {
-                                                    cellSet(revG, Cons(g, cellGet(revG)))
-                                                } else ();
-                                                cellSet(cg, gr)
-                                            },
-                                            Nil -> (),
-                                        }
-                                    };
-                                    mapInsert(out, fnName, listRev(cellGet(revG)))
-                                },
-                                None -> (),
-                            }
-                        } else ();
-                        cellSet(cf2, r)
-                    },
-                    Nil -> (),
-                }
-            };
+            });
             out
         },
     }
@@ -2358,7 +1670,7 @@ def emitOwnershipClones(out: StringBuf, names: Map String Bool, clones: List (St
             if (mapContains(names, original)) {
                 bufPushByte(out, 32);
                 pushQuotedStr(out, fresh)
-            } else ();
+            };
             emitOwnershipClones(out, names, rest)
         },
     }
@@ -2403,10 +1715,10 @@ def emitMainBodyWithGlobals(ctx: DumpCtx, b: StringBuf, gs: List GlobalValDef, b
         bufPushStr(b, "(let ");
         pushQuotedStr(b, "__glob$" + g.gvName);
         bufPushByte(b, 32);
-        let fnName = cellGet(ctx.dcCurFn);
-        cellSet(ctx.dcCurFn, "");
+        let fnName = @ctx.dcCurFn;
+        ctx.dcCurFn <- "";
         emitCoreTerm(ctx, b, g.gvInit);
-        cellSet(ctx.dcCurFn, fnName);
+        ctx.dcCurFn <- fnName;
         bufPushByte(b, 32);
         emitMainBodyWithGlobals(ctx, b, rest, body);
         bufPushByte(b, 41)
@@ -2424,23 +1736,16 @@ def dumpCoreProgramSExprWithRootsOpt(prog: CoreProgram, extraRootsOpt: Option (L
     let dirReach: Map String Bool = mapNew();
     let reachGlobs: Map String Bool = mapNew();
     let activeFnNames = collectReachableCoreFnsWithRoots(prog, allReach, dirReach, reachGlobs, extraRootsOpt);
-    let activeGlobalsRev: Cell (List GlobalValDef) = cellNew(Nil);
+    let activeGlobalsRev: Cell (List GlobalValDef) = cell Nil;
 
     let globTypes: Map String Type = mapNew();
-    let cg0 = cellNew(prog.coreGlobals);
-    while (match cellGet(cg0) { Nil -> false, _ -> true }) {
-        match cellGet(cg0) {
-            Cons(g, gr) -> {
-                if (mapContains(reachGlobs, g.gvName)) {
-                    mapInsert(globTypes, g.gvName, g.gvTy);
-                    cellSet(activeGlobalsRev, Cons(g, cellGet(activeGlobalsRev)))
-                } else ();
-                cellSet(cg0, gr)
-            },
-            Nil -> (),
+    forEach(prog.coreGlobals, (g: GlobalValDef) -> {
+        if (mapContains(reachGlobs, g.gvName)) {
+            mapInsert(globTypes, g.gvName, g.gvTy);
+            activeGlobalsRev <- Cons(g, @activeGlobalsRev)
         }
-    };
-    let activeGlobals = listRev(cellGet(activeGlobalsRev));
+    });
+    let activeGlobals = listRev(@activeGlobalsRev);
 
     let fnGlobs = computeFnGlobals(prog, activeFnNames);
 
@@ -2456,21 +1761,12 @@ def dumpCoreProgramSExprWithRootsOpt(prog: CoreProgram, extraRootsOpt: Option (L
         clsLocal, retLocal, adtLocal, adtDualMode, fnLocalVars
     );
     let usedFnNames: Map String Bool = mapNew();
-    let cu = cellNew(activeFnNames);
-    while (match cellGet(cu) { Nil -> false, _ -> true }) {
-        match cellGet(cu) {
-            Cons(fnName, r) -> {
-                mapInsert(usedFnNames, fnName, true);
-                cellSet(cu, r)
-            },
-            Nil -> (),
-        }
-    };
+    forEach(activeFnNames, fnName -> mapInsert(usedFnNames, fnName, true));
 
     let ctx = MkDumpCtx {
         dcProg: prog,
         dcInstAdts: mapNew(),
-        dcInstAdtOrder: cellNew(Nil),
+        dcInstAdtOrder: cell Nil,
         dcParamShared: paramShared,
         dcFvNonSend: fvNonSend,
         dcClsLocal: clsLocal,
@@ -2478,259 +1774,189 @@ def dumpCoreProgramSExprWithRootsOpt(prog: CoreProgram, extraRootsOpt: Option (L
         dcAdtLocal: adtLocal,
         dcAdtDualMode: adtDualMode,
         dcFnLocalVars: fnLocalVars,
-        dcCurFn: cellNew(""),
+        dcCurFn: cell "",
         dcGlobTypes: globTypes,
         dcFnGlobs: fnGlobs,
         dcExternMap: mapNew(),
         dcExternDefs: mapNew(),
-        dcExternOrder: cellNew(Nil),
+        dcExternOrder: cell Nil,
         dcUsedFnNames: usedFnNames,
         dcEmittedRecCls: mapNew(),
         dcDirectFns: dirReach,
         dcRecClsBuf: bufNew(),
-        dcFreshCnt: cellNew(0),
-        dcClonedContinuation: cellNew(false),
-        dcScopeAliases: cellNew(Nil),
+        dcFreshCnt: cell 0,
+        dcClonedContinuation: cell false,
+        dcScopeAliases: cell Nil,
         dcContainerClones: mapNew(),
         dcRegionPlans: bufNew(),
         dcArrayLayouts: bufNew(),
         dcLayoutNames: mapNew(),
-        dcErr: cellNew(None),
+        dcErr: cell None,
     };
 
     initCodegenLayoutContext(prog);
     let funsBuf = bufNew();
     let stackBuf = bufNew();
     let containerBuf = bufNew();
-    let cf = cellNew(activeFnNames);
-    while (match cellGet(cf) { Nil -> false, _ -> true }) {
-        match cellGet(cf) {
-            Cons(fnName, r) -> {
-                if (mapContains(dirReach, fnName)) {
-                    match mapGet(prog.coreFns, fnName) {
-                        Some(fd) -> {
-                            // Lifted closures with captured free variables are inlined at `TmMakeCls`
-                            if (listLen(fd.fnFvs) == 0) {
-                                cellSet(ctx.dcCurFn, fd.fnName);
-                                let retTy = match schemeBody(fd.fnScm) {
-                                    TyArr(_, _, ret) -> ret,
-                                    other -> other,
-                                };
-                                let rMode = if (mapContains(ctx.dcRetLocal, fd.fnName)) "local" else "shared";
-                                let extParams =
-                                    if (fd.fnName == "main") fd.fnParams
-                                    else match mapGet(ctx.dcFnGlobs, fd.fnName) {
-                                        None -> fd.fnParams,
-                                        Some(gs) -> {
-                                            let revExtra: Cell (List VarDecl) = cellNew(Nil);
-                                            let cg = cellNew(gs);
-                                            while (match cellGet(cg) { Nil -> false, _ -> true }) {
-                                                match cellGet(cg) {
-                                                    Cons(g, gr) -> {
-                                                        cellSet(revExtra, Cons(MkVarDecl {
-                                                            vname: "__glob$" + g.gvName,
-                                                            vscm: ScmMono(g.gvTy),
-                                                        }, cellGet(revExtra)));
-                                                        cellSet(cg, gr)
-                                                    },
-                                                    Nil -> (),
-                                                }
-                                            };
-                                            listAppend(fd.fnParams, listRev(cellGet(revExtra)))
-                                        },
-                                    };
-                                bufPushStr(funsBuf, "    (fun ");
-                                pushQuotedStr(funsBuf, fd.fnName);
-                                bufPushByte(funsBuf, 32);
-                                emitParamList(ctx, funsBuf, fd.fnName, extParams);
-                                bufPushByte(funsBuf, 32);
-                                emitCoreTyWithMode(ctx, funsBuf, retTy, rMode);
-                                bufPushByte(funsBuf, 32);
-                                if (fd.fnName == "main") {
-                                    emitMainBodyWithGlobals(ctx, funsBuf, activeGlobals, fd.fnBody)
-                                } else {
-                                    emitCoreTerm(ctx, funsBuf, fd.fnBody)
-                                };
-                                bufPushStr(funsBuf, ")\n");
-                                emitOwnershipCertificate(ctx, containerBuf, fd.fnName);
-                                emitRegionCallee(ctx, fd.fnName);
-                                let svars = collectRawStackCellVarsForFn(prog, fd);
-                                match svars {
-                                    Nil -> (),
-                                    _ -> {
-                                        bufPushStr(stackBuf, "    (fn-stack ");
-                                        pushQuotedStr(stackBuf, fd.fnName);
-                                        let cs = cellNew(svars);
-                                        while (match cellGet(cs) { Nil -> false, _ -> true }) {
-                                            match cellGet(cs) {
-                                                Cons(sv, sr) -> {
-                                                    bufPushByte(stackBuf, 32);
-                                                    pushQuotedStr(stackBuf, sv);
-                                                    cellSet(cs, sr)
-                                                },
-                                                Nil -> (),
-                                            }
-                                        };
-                                        bufPushStr(stackBuf, ")\n")
-                                    },
-                                }
-                            } else ()
-                        },
-                        None -> (),
-                    }
-                } else if (mapContains(ctx.dcEmittedRecCls, fnName)) {
-                    ()
-                } else ();
-                cellSet(cf, r)
-            },
-            Nil -> (),
-        }
-    };
-
-    let cfRec = cellNew(activeFnNames);
-    while (match cellGet(cfRec) { Nil -> false, _ -> true }) {
-        match cellGet(cfRec) {
-            Cons(fnName, r) -> {
-                if (mapContains(ctx.dcEmittedRecCls, fnName)) {
-                    match mapGet(prog.coreFns, fnName) {
-                        Some(fd) -> {
-                            emitOwnershipCertificate(ctx, containerBuf, fd.fnName);
-                            let svars = collectRawStackCellVarsForFn(prog, fd);
-                            match svars {
-                                Nil -> (),
-                                _ -> {
-                                    bufPushStr(stackBuf, "    (fn-stack ");
-                                    pushQuotedStr(stackBuf, fd.fnName);
-                                    let cs = cellNew(svars);
-                                    while (match cellGet(cs) { Nil -> false, _ -> true }) {
-                                        match cellGet(cs) {
-                                            Cons(sv, sr) -> {
-                                                bufPushByte(stackBuf, 32);
-                                                pushQuotedStr(stackBuf, sv);
-                                                cellSet(cs, sr)
-                                            },
-                                            Nil -> (),
-                                        }
-                                    };
-                                    bufPushStr(stackBuf, ")\n")
+    forEach(activeFnNames, fnName -> {
+        if (mapContains(dirReach, fnName)) {
+            match mapGet(prog.coreFns, fnName) {
+                Some(fd) -> {
+                    // Lifted closures with captured free variables are inlined at `TmMakeCls`
+                    if (listLen(fd.fnFvs) == 0) {
+                        ctx.dcCurFn <- fd.fnName;
+                        let retTy = match schemeBody(fd.fnScm) {
+                            TyArr(_, _, ret) -> ret,
+                            other -> other,
+                        };
+                        let rMode = if (mapContains(ctx.dcRetLocal, fd.fnName)) "local" else "shared";
+                        let extParams =
+                            if (fd.fnName == "main") fd.fnParams
+                            else match mapGet(ctx.dcFnGlobs, fd.fnName) {
+                                None -> fd.fnParams,
+                                Some(gs) -> {
+                                    let revExtra: Cell (List VarDecl) = cell Nil;
+                                    forEach(gs, (g: GlobalValDef) -> {
+                                        revExtra <- Cons(MkVarDecl {
+                                            vname: "__glob$" + g.gvName,
+                                            vscm: ScmMono(g.gvTy),
+                                        }, @revExtra)
+                                    });
+                                    listAppend(fd.fnParams, listRev(@revExtra))
                                 },
-                            }
-                        },
-                        None -> (),
+                            };
+                        bufPushStr(funsBuf, "    (fun ");
+                        pushQuotedStr(funsBuf, fd.fnName);
+                        bufPushByte(funsBuf, 32);
+                        emitParamList(ctx, funsBuf, fd.fnName, extParams);
+                        bufPushByte(funsBuf, 32);
+                        emitCoreTyWithMode(ctx, funsBuf, retTy, rMode);
+                        bufPushByte(funsBuf, 32);
+                        if (fd.fnName == "main") {
+                            emitMainBodyWithGlobals(ctx, funsBuf, activeGlobals, fd.fnBody)
+                        } else {
+                            emitCoreTerm(ctx, funsBuf, fd.fnBody)
+                        };
+                        bufPushStr(funsBuf, ")\n");
+                        emitOwnershipCertificate(ctx, containerBuf, fd.fnName);
+                        emitRegionCallee(ctx, fd.fnName);
+                        let svars = collectRawStackCellVarsForFn(prog, fd);
+                        match svars {
+                            Nil -> (),
+                            _ -> {
+                                bufPushStr(stackBuf, "    (fn-stack ");
+                                pushQuotedStr(stackBuf, fd.fnName);
+                                forEach(svars, sv -> {
+                                    bufPushByte(stackBuf, 32);
+                                    pushQuotedStr(stackBuf, sv)
+                                });
+                                bufPushStr(stackBuf, ")\n")
+                            },
+                        }
                     }
-                } else ();
-                cellSet(cfRec, r)
-            },
-            Nil -> (),
+                },
+                None -> (),
+            }
+        } else if (mapContains(ctx.dcEmittedRecCls, fnName)) {
+            ()
         }
-    };
+    });
+
+    forEach(activeFnNames, fnName -> {
+        if (mapContains(ctx.dcEmittedRecCls, fnName)) {
+            match mapGet(prog.coreFns, fnName) {
+                Some(fd) -> {
+                    emitOwnershipCertificate(ctx, containerBuf, fd.fnName);
+                    let svars = collectRawStackCellVarsForFn(prog, fd);
+                    match svars {
+                        Nil -> (),
+                        _ -> {
+                            bufPushStr(stackBuf, "    (fn-stack ");
+                            pushQuotedStr(stackBuf, fd.fnName);
+                            forEach(svars, sv -> {
+                                bufPushByte(stackBuf, 32);
+                                pushQuotedStr(stackBuf, sv)
+                            });
+                            bufPushStr(stackBuf, ")\n")
+                        },
+                    }
+                },
+                None -> (),
+            }
+        }
+    });
 
     let externsBuf = bufNew();
-    let extOrder = listRev(cellGet(ctx.dcExternOrder));
-    let ce = cellNew(extOrder);
-    while (match cellGet(ce) { Nil -> false, _ -> true }) {
-        match cellGet(ce) {
-            Cons(extName, r) -> {
-                match mapGet(ctx.dcExternDefs, extName) {
-                    Some((paramTys, retStr)) -> {
-                        bufPushStr(externsBuf, "    (extern ");
-                        pushQuotedStr(externsBuf, extName);
-                        bufPushStr(externsBuf, " (");
-                        let pi = cellNew(0);
-                        let cp = cellNew(paramTys);
-                        while (match cellGet(cp) { Nil -> false, _ -> true }) {
-                            match cellGet(cp) {
-                                Cons(ptyStr, pr) -> {
-                                    let idx = cellGet(pi);
-                                    if (idx > 0) bufPushByte(externsBuf, 32) else ();
-                                    bufPushByte(externsBuf, 40);
-                                    pushQuotedStr(externsBuf, "p" + intToStr(idx));
-                                    bufPushByte(externsBuf, 32);
-                                    bufPushStr(externsBuf, ptyStr);
-                                    bufPushByte(externsBuf, 41);
-                                    cellSet(pi, idx + 1);
-                                    cellSet(cp, pr)
-                                },
-                                Nil -> (),
-                            }
-                        };
-                        bufPushStr(externsBuf, ") ");
-                        bufPushStr(externsBuf, retStr);
-                        bufPushStr(externsBuf, ")\n")
-                    },
-                    None -> (),
-                };
-                cellSet(ce, r)
+    let extOrder = listRev(@ctx.dcExternOrder);
+    forEach(extOrder, extName -> {
+        match mapGet(ctx.dcExternDefs, extName) {
+            Some((paramTys, retStr)) -> {
+                bufPushStr(externsBuf, "    (extern ");
+                pushQuotedStr(externsBuf, extName);
+                bufPushStr(externsBuf, " (");
+                let pi = cell 0;
+                forEach(paramTys, ptyStr -> {
+                    let idx = @pi;
+                    if (idx > 0) bufPushByte(externsBuf, 32);
+                    bufPushByte(externsBuf, 40);
+                    pushQuotedStr(externsBuf, "p" + intToStr(idx));
+                    bufPushByte(externsBuf, 32);
+                    bufPushStr(externsBuf, ptyStr);
+                    bufPushByte(externsBuf, 41);
+                    pi <- idx + 1
+                });
+                bufPushStr(externsBuf, ") ");
+                bufPushStr(externsBuf, retStr);
+                bufPushStr(externsBuf, ")\n")
             },
-            Nil -> (),
+            None -> (),
         }
-    };
+    });
 
     let adtsBuf = bufNew();
     let gcMasksBuf = bufNew();
-    let adtOrder = listRev(cellGet(ctx.dcInstAdtOrder));
-    let ca = cellNew(adtOrder);
-    while (match cellGet(ca) { Nil -> false, _ -> true }) {
-        match cellGet(ca) {
-            Cons(mangled, r) -> {
-                match mapGet(ctx.dcInstAdts, mangled) {
-                    Some((baseName, targs, fMode)) -> {
-                        match mapGet(prog.coreAdtReg, baseName) {
-                            Some(ainfo) -> {
-                                let sub = buildPairMap(ainfo.typeParams, targs);
-                                bufPushStr(adtsBuf, "    (adt ");
-                                pushQuotedStr(adtsBuf, mangled);
-                                bufPushStr(gcMasksBuf, "    (adt-masks ");
-                                if (ainfo.isCStruct) bufPushStr(gcMasksBuf, "cstruct ") else ();
-                                pushQuotedStr(gcMasksBuf, mangled);
-                                let cv = cellNew(ainfo.variants);
-                                while (match cellGet(cv) { Nil -> false, _ -> true }) {
-                                    match cellGet(cv) {
-                                        Cons(vi, vr) -> {
-                                            bufPushStr(adtsBuf, " (variant ");
-                                            bufPushStr(adtsBuf, intToStr(vi.tag));
-                                            let instFtRev: Cell (List Type) = cellNew(Nil);
-                                            let cft = cellNew(vi.fieldTypes);
-                                            while (match cellGet(cft) { Nil -> false, _ -> true }) {
-                                                match cellGet(cft) {
-                                                    Cons(ft, fr) -> {
-                                                        let instFt = applyExplicitSubst(ft, sub);
-                                                        cellSet(instFtRev, Cons(instFt, cellGet(instFtRev)));
-                                                        bufPushByte(adtsBuf, 32);
-                                                        emitCoreTyWithMode(ctx, adtsBuf, instFt, fMode);
-                                                        cellSet(cft, fr)
-                                                    },
-                                                    Nil -> (),
-                                                }
-                                            };
-                                            bufPushByte(adtsBuf, 41);
-                                            let instFts = listRev(cellGet(instFtRev));
-                                            let maskSpec = computeCodegenVariantGcMaskSExpr(baseName, targs, instFts);
-                                            bufPushStr(gcMasksBuf, " (vmask ");
-                                            bufPushStr(gcMasksBuf, intToStr(vi.tag));
-                                            bufPushByte(gcMasksBuf, 32);
-                                            bufPushStr(gcMasksBuf, maskSpec);
-                                            bufPushByte(gcMasksBuf, 41);
-                                            cellSet(cv, vr)
-                                        },
-                                        Nil -> (),
-                                    }
-                                };
-                                bufPushStr(adtsBuf, ")\n");
-                                bufPushStr(gcMasksBuf, ")\n")
-                            },
-                            None -> (),
-                        }
+    let adtOrder = listRev(@ctx.dcInstAdtOrder);
+    forEach(adtOrder, mangled -> {
+        match mapGet(ctx.dcInstAdts, mangled) {
+            Some((baseName, targs, fMode)) -> {
+                match mapGet(prog.coreAdtReg, baseName) {
+                    Some(ainfo) -> {
+                        let sub = buildPairMap(ainfo.typeParams, targs);
+                        bufPushStr(adtsBuf, "    (adt ");
+                        pushQuotedStr(adtsBuf, mangled);
+                        bufPushStr(gcMasksBuf, "    (adt-masks ");
+                        if (ainfo.isCStruct) bufPushStr(gcMasksBuf, "cstruct ");
+                        pushQuotedStr(gcMasksBuf, mangled);
+                        forEach(ainfo.variants, (vi: VariantInfo) -> {
+                            bufPushStr(adtsBuf, " (variant ");
+                            bufPushStr(adtsBuf, intToStr(vi.tag));
+                            let instFtRev: Cell (List Type) = cell Nil;
+                            forEach(vi.fieldTypes, ft -> {
+                                let instFt = applyExplicitSubst(ft, sub);
+                                instFtRev <- Cons(instFt, @instFtRev);
+                                bufPushByte(adtsBuf, 32);
+                                emitCoreTyWithMode(ctx, adtsBuf, instFt, fMode)
+                            });
+                            bufPushByte(adtsBuf, 41);
+                            let instFts = listRev(@instFtRev);
+                            let maskSpec = computeCodegenVariantGcMaskSExpr(baseName, targs, instFts);
+                            bufPushStr(gcMasksBuf, " (vmask ");
+                            bufPushStr(gcMasksBuf, intToStr(vi.tag));
+                            bufPushByte(gcMasksBuf, 32);
+                            bufPushStr(gcMasksBuf, maskSpec);
+                            bufPushByte(gcMasksBuf, 41)
+                        });
+                        bufPushStr(adtsBuf, ")\n");
+                        bufPushStr(gcMasksBuf, ")\n")
                     },
                     None -> (),
-                };
-                cellSet(ca, r)
+                }
             },
-            Nil -> (),
+            None -> (),
         }
-    };
+    });
 
-    match cellGet(ctx.dcErr) {
+    match @ctx.dcErr {
         Some(errMsg) -> Err(errMsg),
         None -> {
             let extStr = bufToString(externsBuf);
@@ -2740,7 +1966,7 @@ def dumpCoreProgramSExprWithRootsOpt(prog: CoreProgram, extraRootsOpt: Option (L
             if (strLen(extStr) > 0) {
                 bufPushStr(out, "  )\n  (externs\n");
                 bufPushStr(out, extStr)
-            } else ();
+            };
             bufPushStr(out, "  )\n  (funs\n");
             bufPushStr(out, bufToString(ctx.dcRecClsBuf));
             bufPushStr(out, bufToString(funsBuf));
@@ -2749,15 +1975,15 @@ def dumpCoreProgramSExprWithRootsOpt(prog: CoreProgram, extraRootsOpt: Option (L
             if (bufLen(containerBuf) > 0) {
                 bufPushStr(out, "  )\n  (container-plans\n");
                 bufPushStr(out, bufToString(containerBuf))
-            } else ();
+            };
             if (bufLen(ctx.dcArrayLayouts) > 0) {
                 bufPushStr(out, "  )\n  (array-layouts\n");
                 bufPushStr(out, bufToString(ctx.dcArrayLayouts))
-            } else ();
+            };
             if (bufLen(ctx.dcRegionPlans) > 0) {
                 bufPushStr(out, "  )\n  (region-plans\n");
                 bufPushStr(out, bufToString(ctx.dcRegionPlans))
-            } else ();
+            };
             bufPushStr(out, "  )\n  (gc-masks\n");
             bufPushStr(out, bufToString(gcMasksBuf));
             bufPushStr(out, "  )\n)\n");

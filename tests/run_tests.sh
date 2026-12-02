@@ -2436,6 +2436,22 @@ for expect in "=> 3 : Int" "=> 30 : Int" "let c : Cell Int = Cell(0)" "=> 99 : I
         exit 1
     fi
 done
+# Verify REPL handles desugared cell/@/<- both directly and via imported modules
+mkdir -p "$TMP_DIR/repl_cell_mod"
+cat > "$TMP_DIR/repl_cell_mod/cellhelper.gsa" << 'EOF'
+pub def bumpCell(x: Int): Int = {
+    let c = cell x;
+    c <- @c + 10;
+    @c
+}
+EOF
+OUT_REPL_CELL="$(GEISHA_ABS="$(cd "$(dirname "$GEISHA_BIN")" && pwd)/$(basename "$GEISHA_BIN")"; cd "$TMP_DIR/repl_cell_mod" && printf 'use cellhelper.bumpCell\nbumpCell(32)\nlet d = cell 5\nd <- @d + 2\n@d\n:q\n' | HOME="$SCRIPT_HOME" "$GEISHA_ABS" repl 2>/dev/null)"
+for expect in "=> 42 : Int" "=> 7 : Int"; do
+    if ! printf '%s' "$OUT_REPL_CELL" | grep -Fq "$expect"; then
+        echo "FAIL [m2_repl_cell_sugar]: missing expected output '$expect' in:\n$OUT_REPL_CELL" >&2
+        exit 1
+    fi
+done
 
 echo "PASS [script_mode]: shebang, top-level statements & ?, stdin, project auto-deps, cache clean/evict, buffered readLine, Core IR interp & REPL verified"
 PASS=$((PASS + 1))
