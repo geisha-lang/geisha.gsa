@@ -2,10 +2,29 @@
 // Requires self-hosted Geisha compiler (HKT, superclasses, multi-param concepts & FunDeps).
 
 use std.option.{Option, Some, None}
-use std.list.{listRev}
+use std.result.{Result, Ok, Err, mapResult}
+use std.list.{listRev, listFold, listAny, listAll}
+use std.vec.{Vec, MkVec}
 
 pub concept Functor f {
     def fmap(g: a -> b, fa: f a): f b
+}
+
+/// Polymorphic container folding, short-circuiting queries, and traversal (`Foldable`).
+pub concept Foldable f {
+    def foldl(fa: f a, init: b, step: (b, a) -> b): b,
+    def tryFoldl(fa: f a, init: b, step: (b, a) -> Result b e): Result b e =
+        foldl(fa, Ok(init), (acc, x) -> match acc { Err(_) -> acc, Ok(v) -> step(v, x) }),
+    def forEach(fa: f a, act: a -> Void): Void = {
+        let _ = foldl(fa, (), (_, x) -> act(x));
+        ()
+    },
+    def any(fa: f a, pred: a -> Bool): Bool =
+        foldl(fa, false, (acc, x) -> acc || pred(x)),
+    def all(fa: f a, pred: a -> Bool): Bool =
+        foldl(fa, true, (acc, x) -> acc && pred(x)),
+    def findMap(fa: f a, f: a -> Option b): Option b =
+        foldl(fa, None, (acc, x) -> match acc { Some(_) -> acc, None -> f(x) })
 }
 
 pub concept Applicative f : Functor f {
@@ -67,18 +86,30 @@ pub verified def sequenceM(ms: List (m a)): m (List a) = match ms {
         pure(Cons(x, xs)),
 }
 
+/// Return `true` if any element of `fa` equals `target`.
+pub def (Foldable f, Eq a) => contains(fa: f a, target: a): Bool =
+    any(fa, x -> eq(x, target))
+
+/// Apply fallible `act` to each element of `fa`, stopping at the first `Err`.
+pub def (Foldable f) => tryForEach(fa: f a, act: a -> Result Void e): Result Void e =
+    tryFoldl(fa, (), (_, x) -> act(x))
+
+/// Map fallible `f` over `fa`, collecting `Ok` values into a `List` or stopping at the first `Err`.
+pub def (Foldable f) => tryMap(fa: f a, f: a -> Result b e): Result (List b) e =
+    mapResult(tryFoldl(fa, Nil, (acc, x) -> mapResult(f(x), v -> Cons(v, acc))), listRev)
+
 // ============================================================================
 // Standard Instances for `Option` and `List`
 // ============================================================================
 
-instance Functor Option {
+pub instance Functor Option {
     def fmap(g, opt) = match opt {
         None -> None,
         Some(x) -> Some(g(x)),
     }
 }
 
-instance Applicative Option {
+pub instance Applicative Option {
     def pure(x) = Some(x)
     def ap(ofn, oa) = match (ofn, oa) {
         (Some(f), Some(a)) -> Some(f(a)),
@@ -86,14 +117,14 @@ instance Applicative Option {
     }
 }
 
-instance Monad Option {
+pub instance Monad Option {
     def (>>=)(ma, k) = match ma {
         None -> None,
         Some(x) -> k(x),
     }
 }
 
-instance Functor List {
+pub instance Functor List {
     def fmap(g, xs) = mapListRev(g, xs, Nil)
 }
 
@@ -102,7 +133,7 @@ def mapListRev(g: a -> b, xs: List a, acc: List b): List b = match xs {
     Cons(h, t) -> mapListRev(g, t, Cons(g(h), acc)),
 }
 
-instance Applicative List {
+pub instance Applicative List {
     def pure(x) = [x]
     def ap(fs, xs) = match fs {
         Nil -> Nil,
@@ -115,9 +146,129 @@ def appendLists(xs: List a, ys: List a): List a = match xs {
     Cons(h, t) -> Cons(h, appendLists(t, ys)),
 }
 
-instance Monad List {
+pub instance Monad List {
     def (>>=)(xs, k) = match xs {
         Nil -> Nil,
         Cons(h, t) -> appendLists(k(h), t >>= k),
     }
+}
+
+// ============================================================================
+// Foldable Instances (`List`, `Option`, `Vec`, `MutArray`, `ImmArray`)
+// ============================================================================
+
+def listTryFoldl(xs: List a, acc: b, step: (b, a) -> Result b e): Result b e = match xs {
+    Nil -> Ok(acc),
+    Cons(h, t) -> match step(acc, h) {
+        Ok(next) -> listTryFoldl(t, next, step),
+        Err(err) -> Err(err),
+    },
+}
+
+def listForEachLoop(xs: List a, act: a -> Void): Void = match xs {
+    Nil -> (),
+    Cons(h, t) -> { act(h); listForEachLoop(t, act) },
+}
+
+def listFindMapLoop(xs: List a, f: a -> Option b): Option b = match xs {
+    Nil -> None,
+    Cons(h, t) -> match f(h) {
+        Some(v) -> Some(v),
+        None -> listFindMapLoop(t, f),
+    },
+}
+
+def foldIndexed(n: Int, getAt: Int -> a, init: b, step: (b, a) -> b): b = {
+    let acc = cell init;
+    let i = cell 0;
+    while (@i < n) { acc <- step(@acc, getAt(@i)); i <- @i + 1 };
+    @acc
+}
+
+def tryFoldIndexed(n: Int, getAt: Int -> a, init: b, step: (b, a) -> Result b e): Result b e = {
+    let acc = cell (Ok(init));
+    let i = cell 0;
+    while (@i < n && match @acc { Ok(_) -> true, Err(_) -> false }) {
+        match @acc {
+            Ok(v) -> acc <- step(v, getAt(@i)),
+            Err(_) -> (),
+        };
+        i <- @i + 1
+    };
+    @acc
+}
+
+def forEachIndexed(n: Int, getAt: Int -> a, act: a -> Void): Void = {
+    let i = cell 0;
+    while (@i < n) { act(getAt(@i)); i <- @i + 1 }
+}
+
+def anyIndexed(n: Int, getAt: Int -> a, pred: a -> Bool): Bool = {
+    let hit = cell false;
+    let i = cell 0;
+    while (!@hit && @i < n) {
+        if (pred(getAt(@i))) { hit <- true };
+        i <- @i + 1
+    };
+    @hit
+}
+
+def findMapIndexed(n: Int, getAt: Int -> a, f: a -> Option b): Option b = {
+    let found = cell None;
+    let i = cell 0;
+    while (@i < n && match @found { None -> true, Some(_) -> false }) {
+        found <- f(getAt(@i));
+        i <- @i + 1
+    };
+    @found
+}
+
+/// `Foldable` instance for `List` with short-circuiting `tryFoldl`/`any`/`all`/`findMap`.
+pub instance Foldable List {
+    def foldl(xs, init, step) = listFold(xs, init, step)
+    def tryFoldl(xs, init, step) = listTryFoldl(xs, init, step)
+    def forEach(xs, act) = listForEachLoop(xs, act)
+    def any(xs, pred) = listAny(xs, pred)
+    def all(xs, pred) = listAll(xs, pred)
+    def findMap(xs, f) = listFindMapLoop(xs, f)
+}
+
+/// `Foldable` instance for `Option` (0 or 1 element).
+pub instance Foldable Option {
+    def foldl(opt, init, step) = match opt { None -> init, Some(x) -> step(init, x) }
+    def tryFoldl(opt, init, step) = match opt { None -> Ok(init), Some(x) -> step(init, x) }
+    def forEach(opt, act) = match opt { None -> (), Some(x) -> act(x) }
+    def any(opt, pred) = match opt { None -> false, Some(x) -> pred(x) }
+    def all(opt, pred) = match opt { None -> true, Some(x) -> pred(x) }
+    def findMap(opt, f) = match opt { None -> None, Some(x) -> f(x) }
+}
+
+/// `Foldable` instance for `Vec`.
+pub instance Foldable Vec {
+    def foldl(MkVec(arr, len), init, step) = { let a = @arr; foldIndexed(@len, i -> arrayGet(a, i), init, step) }
+    def tryFoldl(MkVec(arr, len), init, step) = { let a = @arr; tryFoldIndexed(@len, i -> arrayGet(a, i), init, step) }
+    def forEach(MkVec(arr, len), act) = { let a = @arr; forEachIndexed(@len, i -> arrayGet(a, i), act) }
+    def any(MkVec(arr, len), pred) = { let a = @arr; anyIndexed(@len, i -> arrayGet(a, i), pred) }
+    def all(v, pred) = !any(v, x -> !pred(x))
+    def findMap(MkVec(arr, len), f) = { let a = @arr; findMapIndexed(@len, i -> arrayGet(a, i), f) }
+}
+
+/// `Foldable` instance for `MutArray`.
+pub instance Foldable MutArray {
+    def foldl(a, init, step) = foldIndexed(arrayLen(a), i -> arrayGet(a, i), init, step)
+    def tryFoldl(a, init, step) = tryFoldIndexed(arrayLen(a), i -> arrayGet(a, i), init, step)
+    def forEach(a, act) = forEachIndexed(arrayLen(a), i -> arrayGet(a, i), act)
+    def any(a, pred) = anyIndexed(arrayLen(a), i -> arrayGet(a, i), pred)
+    def all(a, pred) = !any(a, x -> !pred(x))
+    def findMap(a, f) = findMapIndexed(arrayLen(a), i -> arrayGet(a, i), f)
+}
+
+/// `Foldable` instance for `ImmArray`.
+pub instance Foldable ImmArray {
+    def foldl(a, init, step) = foldIndexed(immArrayLen(a), i -> immArrayGet(a, i), init, step)
+    def tryFoldl(a, init, step) = tryFoldIndexed(immArrayLen(a), i -> immArrayGet(a, i), init, step)
+    def forEach(a, act) = forEachIndexed(immArrayLen(a), i -> immArrayGet(a, i), act)
+    def any(a, pred) = anyIndexed(immArrayLen(a), i -> immArrayGet(a, i), pred)
+    def all(a, pred) = !any(a, x -> !pred(x))
+    def findMap(a, f) = findMapIndexed(immArrayLen(a), i -> immArrayGet(a, i), f)
 }
