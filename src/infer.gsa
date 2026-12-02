@@ -72,6 +72,7 @@ use infer.concepts.{
     hasNonModeTypeVar, collectEnvFtv, addUniqueConstraint, collectFtvsInTypeList,
     dischargeWantedFixedPoint, generalizeType,
     typeContainsScoped,
+    substFormTypeAnnotations,
     inferPass3Concepts, inferPass4Instances
 }
 pub use infer.objc.{computeObjcMethodEncoding}
@@ -4901,6 +4902,146 @@ def inferProgramOnce(rawDefs: List Def): Result InferOutput String = {
     };
 
     let finalDefs = listRev(cellGet(finalRev));
-    checkAllContractPurity(ctx, finalDefs)?;
+    let validatedDefaultDefs = validateConceptDefaultMethods(ctx, baseMap, finalDefs)?;
+    checkAllContractPurity(ctx, listAppend(finalDefs, validatedDefaultDefs))?;
     Ok(eraseInferOutput(ctx, finalDefs))
+}
+
+def findMethodSchemeInList(ms: List (String, Scheme), mname: String): Option Scheme = match ms {
+    Nil -> None,
+    Cons((k, s), r) -> if (k == mname) Some(s) else findMethodSchemeInList(r, mname),
+}
+
+def renameConstraintList(cs: List ConstraintSpec, sub: Map String Type): List ConstraintSpec = match cs {
+    Nil -> Nil,
+    Cons(c, r) -> Cons(
+        MkConstraint { conceptName: c.conceptName, typeArgs: applyExplicitSubstList(c.typeArgs, sub) },
+        renameConstraintList(r, sub)
+    ),
+}
+
+def validateConceptDefaultMethods(ctx: InferCtx, baseMap: Map String Scheme, defs: List Def): Result (List Def) String = {
+    let outRev: Cell (List Def) = cellNew(Nil);
+    let defCounter = cellNew(0);
+    let cur = cellNew(defs);
+    while (match cellGet(cur) { Nil -> false, _ -> true }) {
+        match cellGet(cur) {
+            Cons(d, r) -> {
+                match d.item {
+                    ItConcept(_, _, _, methods) -> match mapGet(ctx.conceptReg, d.ident) {
+                        Some(cinfo) -> {
+                            let cm = cellNew(methods);
+                            while (match cellGet(cm) { Nil -> false, _ -> true }) {
+                                match cellGet(cm) {
+                                    Cons(md, rm) -> {
+                                        match md.mdefault {
+                                            Some(defBody) -> match findMethodSchemeInList(cinfo.methods, md.mname) {
+                                                Some(fullScm) -> {
+                                                    let cid = cellGet(defCounter);
+                                                    cellSet(defCounter, cid + 1);
+                                                    let renSub: Map String Type = mapNew();
+                                                    let newVsRev = cellNew(Nil);
+                                                    let cv = cellNew(schemeTypeParams(fullScm));
+                                                    while (match cellGet(cv) { Nil -> false, _ -> true }) {
+                                                        match cellGet(cv) {
+                                                            Cons(v, rv) -> {
+                                                                if (isModeVarName(v)) {
+                                                                    cellSet(newVsRev, Cons(v, cellGet(newVsRev)))
+                                                                } else {
+                                                                    let nv = "$cd_" + intToStr(cid) + "_" + v;
+                                                                    mapInsert(renSub, v, TyVar(nv));
+                                                                    cellSet(newVsRev, Cons(nv, cellGet(newVsRev)))
+                                                                };
+                                                                cellSet(cv, rv)
+                                                            },
+                                                            Nil -> (),
+                                                        }
+                                                    };
+                                                    let renScm = ScmPolyConstrained(
+                                                        listRev(cellGet(newVsRev)),
+                                                        renameConstraintList(schemeConstraints(fullScm), renSub),
+                                                        applyExplicitSubst(schemeBody(fullScm), renSub)
+                                                    );
+                                                    let renBody = substFormTypeAnnotations(defBody, renSub);
+                                                    let (userAnnotVs, givenCs, abody) = instOnlyModeVars(ctx, renScm);
+                                                    cellSet(ctx.curMod, modulePrefixOf(d.ident));
+                                                    cellSet(ctx.wanted, Nil);
+                                                    let env0 = MkTypeEnv { locals: Nil, base: baseMap };
+                                                    let inf0 = inferFormExpected(ctx, env0, renBody, Some(abody))?;
+                                                    unifyTypes(ctx.subst, abody, schemeBody(inf0.ty), renBody.pos)?;
+                                                    let zAbody0 = zonkType(ctx.subst, abody);
+                                                    let remRes = dischargeWantedFixedPoint(ctx, cellGet(ctx.wanted), givenCs, ftvOrdered(zAbody0))?;
+                                                    let zAbody = zonkType(ctx.subst, zAbody0);
+                                                    let allVs = collectModeFtvsInType(zAbody, userAnnotVs);
+                                                    let cr = cellNew(remRes);
+                                                    while (match cellGet(cr) { Nil -> false, _ -> true }) {
+                                                        match cellGet(cr) {
+                                                            Cons(unmet, rr) -> {
+                                                                let zArgs = zonkTypeList(ctx.subst, unmet.wcArgs);
+                                                                let canKeepSendIf =
+                                                                    if (unmet.wcConcept == "SendIf") {
+                                                                        match zArgs {
+                                                                            Cons(TyVar(mv), _) -> listContainsStr(allVs, mv),
+                                                                            _ -> false,
+                                                                        }
+                                                                    } else false;
+                                                                let canKeepNoScoped =
+                                                                    if (unmet.wcConcept == "NoScoped") {
+                                                                        let fvs = collectFtvsInTypeList(zArgs);
+                                                                        let allIn = cellNew(match fvs { Nil -> false, _ -> true });
+                                                                        let cf = cellNew(fvs);
+                                                                        while (cellGet(allIn) && match cellGet(cf) { Nil -> false, _ -> true }) {
+                                                                            match cellGet(cf) {
+                                                                                Cons(v, rv) -> {
+                                                                                    if (!listContainsStr(allVs, v)) cellSet(allIn, false) else ();
+                                                                                    cellSet(cf, rv)
+                                                                                },
+                                                                                Nil -> (),
+                                                                            }
+                                                                        };
+                                                                        cellGet(allIn)
+                                                                    } else false;
+                                                                if (!canKeepSendIf && !canKeepNoScoped) {
+                                                                    returnPatErr(unmet.wcSpan, "Unsatisfied constraint '" + unmet.wcConcept + "' for (" + joinTypeListStr(zArgs) + ")")?
+                                                                } else ();
+                                                                cellSet(cr, rr)
+                                                            },
+                                                            Nil -> (),
+                                                        }
+                                                    };
+                                                    let zf = zonkForm(ctx.subst, inf0);
+                                                    checkExhaustivenessInForm(ctx, zf)?;
+                                                    cellSet(outRev, Cons(MkDef {
+                                                        ident: d.ident + "$" + md.mname + "$default",
+                                                        dpos: defBody.pos,
+                                                        vis: d.vis,
+                                                        attrs: Nil,
+                                                        item: ItForm(MkForm {
+                                                            pos: zf.pos,
+                                                            ty: renScm,
+                                                            annot: Some(renScm),
+                                                            node: zf.node,
+                                                        }),
+                                                    }, cellGet(outRev)))
+                                                },
+                                                None -> (),
+                                            },
+                                            None -> (),
+                                        };
+                                        cellSet(cm, rm)
+                                    },
+                                    Nil -> (),
+                                }
+                            }
+                        },
+                        None -> (),
+                    },
+                    _ -> (),
+                };
+                cellSet(cur, r)
+            },
+            Nil -> (),
+        }
+    };
+    Ok(listRev(cellGet(outRev)))
 }

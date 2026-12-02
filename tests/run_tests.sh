@@ -12411,6 +12411,7 @@ pub data CreateUserReq { name: String, age: Int }
 pub data Point { x: Int, y: Int }
 pub data Inner (Int, Int)
 pub data Outer (Inner, Point)
+pub data Marker { Ready }
 
 pub concept Score a {
     def score(x: a): Int,
@@ -12433,15 +12434,18 @@ pub def swap((a, b): (Int, String)): (String, Int) = (b, a)
 
 pub def deep(Outer(Inner(x, _), Point { x: px, y }): Outer, _: Int): Int = x + px + y
 
+pub def ignoreMarker(Ready(): Marker): Int = 0
+
 pub def main(): Void = {
     let s1 = getUser(Path(7), Json(CreateUserReq { name: "ada", age: 36 }));
     let n = normSq(Point { x: 3, y: 4 });
     let (swS, swN) = swap((9, "hi"));
     let d = deep(Outer(Inner(10, 999), Point { x: 20, y: 30 }), 123);
     let sc = score(Point { x: 4, y: 5 });
+    let mk = ignoreMarker(Ready);
     let lam1 = (Path(a): Path Int, Point { x, y }: Point) -> a + x + y;
     let lam2 = ((u, v)) -> u * v;
-    let r = lam1(Path(1), Point { x: 2, y: 3 }) + lam2((4, 5));
+    let r = lam1(Path(1), Point { x: 2, y: 3 }) + lam2((4, 5)) + mk;
     printLn(s1 + "|" + intToStr(n) + "|" + swS + ":" + intToStr(swN) + "|" + intToStr(d) + "|" + intToStr(sc) + "|" + intToStr(r))
 }
 EOF
@@ -12471,14 +12475,112 @@ if ! printf '%s' "$D1_FMT1" | grep -q 'def getUser(Path(uid): Path Int, Json(Cre
 fi
 PASS=$((PASS + 1))
 
-# geisha doc renders pattern parameters cleanly without synthetic `$pat$`
+# geisha doc renders pattern parameters cleanly without synthetic `$pat$`, preserving `Ready(): Marker`
 D1_DOC="$("$GEISHA_BIN" doc "$TMP_DIR/d1_param_patterns.gsa")"
 if ! printf '%s' "$D1_DOC" | grep -q 'pub def getUser(Path(uid): Path Int, Json(CreateUserReq { name, age }): Json CreateUserReq): String' \
     || ! printf '%s' "$D1_DOC" | grep -q 'pub def normSq(Point { x, y }: Point): Int' \
     || ! printf '%s' "$D1_DOC" | grep -q 'pub def swap((a, b): (Int, String)): (String, Int)' \
+    || ! printf '%s' "$D1_DOC" | grep -q 'pub def ignoreMarker(Ready(): Marker): Int' \
     || printf '%s' "$D1_DOC" | grep -q '\$pat\$'; then
     echo "FAIL [d1_doc_params]: unexpected geisha doc output:" >&2
     printf '%s\n' "$D1_DOC" >&2
+    exit 1
+fi
+PASS=$((PASS + 1))
+
+# D1 (1b): `ensures x -> x == 7` with destructured `Box(x): Box` must trap across native, JS, and wasm-gc (P1 #1)
+cat > "$TMP_DIR/d1_ensures_shadow_pat.gsa" << 'EOF'
+data Box (Int)
+def value(Box(x): Box): Int
+    requires x == 7
+    ensures x -> x == 7
+= 0
+def main(): Void = { let _ = value(Box(7)); () }
+EOF
+cat > "$TMP_DIR/d1_ensures_shadow_plain.gsa" << 'EOF'
+def valuePlain(x: Int): Int
+    requires x == 7
+    ensures x -> x == 7
+= 0
+def main(): Void = { let _ = valuePlain(7); () }
+EOF
+cat > "$TMP_DIR/d1_ensures_shadow_ok.gsa" << 'EOF'
+use std.str.intToStr
+data Box (Int)
+def valueOk(Box(x): Box): Int
+    requires x == 7
+    ensures x -> x == 0
+= 0
+def main(): Void = printLn(intToStr(valueOk(Box(7))))
+EOF
+"$GEISHA_BIN" --contracts=check --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/d1_ensures_shadow_pat$EXE_EXT" "$TMP_DIR/d1_ensures_shadow_pat.gsa"
+"$GEISHA_BIN" --contracts=check --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/d1_ensures_shadow_plain$EXE_EXT" "$TMP_DIR/d1_ensures_shadow_plain.gsa"
+"$GEISHA_BIN" --contracts=check --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/d1_ensures_shadow_ok$EXE_EXT" "$TMP_DIR/d1_ensures_shadow_ok.gsa"
+assert_eq "d1_ensures_shadow_ok_native" "0" "$("$TMP_DIR/d1_ensures_shadow_ok$EXE_EXT")"
+if "$TMP_DIR/d1_ensures_shadow_pat$EXE_EXT" >/dev/null 2>&1; then
+    echo "FAIL [d1_ensures_shadow_pat_native]: expected ensures postcondition violation trap" >&2
+    exit 1
+fi
+if "$TMP_DIR/d1_ensures_shadow_plain$EXE_EXT" >/dev/null 2>&1; then
+    echo "FAIL [d1_ensures_shadow_plain_native]: expected plain-param control postcondition violation trap" >&2
+    exit 1
+fi
+if command -v node >/dev/null 2>&1; then
+    "$GEISHA_BIN" --contracts=check --target js -o "$TMP_DIR/d1_ensures_shadow_pat_js.mjs" "$TMP_DIR/d1_ensures_shadow_pat.gsa"
+    "$GEISHA_BIN" --contracts=check --target js -o "$TMP_DIR/d1_ensures_shadow_plain_js.mjs" "$TMP_DIR/d1_ensures_shadow_plain.gsa"
+    "$GEISHA_BIN" --contracts=check --target js -o "$TMP_DIR/d1_ensures_shadow_ok_js.mjs" "$TMP_DIR/d1_ensures_shadow_ok.gsa"
+    assert_eq "d1_ensures_shadow_ok_js" "0" "$(node "$TMP_DIR/d1_ensures_shadow_ok_js.mjs")"
+    if node "$TMP_DIR/d1_ensures_shadow_pat_js.mjs" >/dev/null 2>&1; then
+        echo "FAIL [d1_ensures_shadow_pat_js]: expected JS ensures violation trap" >&2
+        exit 1
+    fi
+    if node "$TMP_DIR/d1_ensures_shadow_plain_js.mjs" >/dev/null 2>&1; then
+        echo "FAIL [d1_ensures_shadow_plain_js]: expected JS plain-param control ensures violation trap" >&2
+        exit 1
+    fi
+    "$GEISHA_BIN" --contracts=check --target wasm-gc -o "$TMP_DIR/d1_ensures_shadow_pat_gc.wasm" "$TMP_DIR/d1_ensures_shadow_pat.gsa"
+    "$GEISHA_BIN" --contracts=check --target wasm-gc -o "$TMP_DIR/d1_ensures_shadow_plain_gc.wasm" "$TMP_DIR/d1_ensures_shadow_plain.gsa"
+    "$GEISHA_BIN" --contracts=check --target wasm-gc -o "$TMP_DIR/d1_ensures_shadow_ok_gc.wasm" "$TMP_DIR/d1_ensures_shadow_ok.gsa"
+    assert_eq "d1_ensures_shadow_ok_wasmgc" "0" "$(node "$TMP_DIR/d1_ensures_shadow_ok_gc.mjs")"
+    if node "$TMP_DIR/d1_ensures_shadow_pat_gc.mjs" >/dev/null 2>&1; then
+        echo "FAIL [d1_ensures_shadow_pat_wasmgc]: expected wasm-gc ensures violation trap" >&2
+        exit 1
+    fi
+    if node "$TMP_DIR/d1_ensures_shadow_plain_gc.mjs" >/dev/null 2>&1; then
+        echo "FAIL [d1_ensures_shadow_plain_wasmgc]: expected wasm-gc plain-param control ensures violation trap" >&2
+        exit 1
+    fi
+fi
+PASS=$((PASS + 1))
+
+# D1 (1c): Concept method parameter pattern checks (unused default refutable + bodyless pattern rejected, P2 #7)
+cat > "$TMP_DIR/d1_concept_default_refutable.gsa" << 'EOF'
+concept BadDefault a {
+    def fn(Some(x): Option a): a = x
+}
+def main(): Void = ()
+EOF
+set +e
+D1_CERR1="$("$GEISHA_BIN" check "$TMP_DIR/d1_concept_default_refutable.gsa" 2>&1)"
+D1_CRC1=$?
+set -e
+if [ "$D1_CRC1" -eq 0 ] || ! printf '%s' "$D1_CERR1" | grep -q "Refutable pattern in function parameter"; then
+    echo "FAIL [d1_concept_default_refutable]: expected refutable error on unused concept default, got rc=$D1_CRC1: $D1_CERR1" >&2
+    exit 1
+fi
+
+cat > "$TMP_DIR/d1_concept_bodyless_pat.gsa" << 'EOF'
+concept BadDecl a {
+    def get(Some(x): Option a): Int
+}
+def main(): Void = ()
+EOF
+set +e
+D1_CERR2="$("$GEISHA_BIN" check "$TMP_DIR/d1_concept_bodyless_pat.gsa" 2>&1)"
+D1_CRC2=$?
+set -e
+if [ "$D1_CRC2" -eq 0 ] || ! printf '%s' "$D1_CERR2" | grep -q "pattern parameter is not allowed in a concept method declaration without a default body"; then
+    echo "FAIL [d1_concept_bodyless_pat]: expected error on bodyless concept method pattern, got rc=$D1_CRC2: $D1_CERR2" >&2
     exit 1
 fi
 PASS=$((PASS + 1))
@@ -12785,13 +12887,13 @@ if command -v node >/dev/null 2>&1; then
 fi
 PASS=$((PASS + 1))
 
-# D2 (2): Missing instance diagnostic pretty-prints label as `"email"` without leaking `$label:`
+# D2 (2): Missing instance diagnostic pretty-prints label as `"email"` without leaking `$label:` (P2 #13)
 cat > "$TMP_DIR/d2_pretty_label_err.gsa" << 'EOF'
 concept Decode a {
     dec: String -> Option a
 }
-instance (KnownLabel l, Decode a) => Decode (Field l a) {
-    def dec(s) = withField((k, wrap) -> match dec(s) { Some(x) -> Some(wrap(x)), None -> None })
+instance (KnownLabel l, Decode a) => Decode (Ctor l a) {
+    def dec(s) = withCtor((k, wrap) -> match dec(s) { Some(x) -> Some(wrap(x)), None -> None })
 }
 instance (Decode a, Decode b) => Decode (Prod a b) {
     def dec(s) = {
@@ -12801,126 +12903,390 @@ instance (Decode a, Decode b) => Decode (Prod a b) {
     }
 }
 instance Decode Int { def dec(_) = Some(1) }
-data BadUser : Decode { id: Int, email: String }
+instance Decode String { def dec(s) = Some(s) }
+data BadUser : Decode { email: String, id: Int }
 def main(): Void = ()
 EOF
 set +e
 D2_ERR="$("$GEISHA_BIN" check "$TMP_DIR/d2_pretty_label_err.gsa" 2>&1)"
 D2_RC=$?
 set -e
-if [ "$D2_RC" -eq 0 ] || printf '%s' "$D2_ERR" | grep -q '\$label:'; then
-    echo "FAIL [d2_pretty_label_err]: expected error without raw \$label: prefix, got rc=$D2_RC: $D2_ERR" >&2
+if [ "$D2_RC" -eq 0 ] || ! printf '%s' "$D2_ERR" | grep -q '"email"' || printf '%s' "$D2_ERR" | grep -q '\$label:'; then
+    echo "FAIL [d2_pretty_label_err]: expected error containing \"email\" without raw \$label: prefix, got rc=$D2_RC: $D2_ERR" >&2
     exit 1
 fi
 PASS=$((PASS + 1))
 
-# D3: sys.net socket primitives loopback integration test (timeouts, TCP_NODELAY, tcpShutdown half-close)
+# D2 (3): Declaration order independence for Generic Rep selection (P1 #2)
+cat > "$TMP_DIR/d2_generic_decl_order.gsa" << 'EOF'
+use std.str.intToStr
+concept Label a {
+    lbl: a -> String
+}
+instance Label Int { def lbl(n) = intToStr(n) }
+instance (Label a) => Label (Named a) {
+    def lbl(x) = match x { Named(k, v) -> "named:" + k + "=" + lbl(v) }
+}
+// Derived BEFORE `instance Label (Field l a)` is declared
+data RecordBefore : Label { value: Int }
+instance (KnownLabel l, Label a) => Label (Field l a) {
+    def lbl(f) = match f { Field(v) -> "field:" + fieldName(f) + "=" + lbl(v) }
+}
+// Derived AFTER `instance Label (Field l a)` is declared
+data RecordAfter : Label { value: Int }
+def main(): Void = {
+    let a = lbl(RecordBefore { value: 7 });
+    let b = lbl(RecordAfter { value: 7 });
+    printLn(a + "|" + b)
+}
+EOF
+"$GEISHA_BIN" check "$TMP_DIR/d2_generic_decl_order.gsa" >/dev/null
+"$GEISHA_BIN" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/d2_generic_decl_order$EXE_EXT" "$TMP_DIR/d2_generic_decl_order.gsa"
+assert_eq "d2_generic_decl_order" "field:value=7|field:value=7" "$("$TMP_DIR/d2_generic_decl_order$EXE_EXT")"
+PASS=$((PASS + 1))
+
+# D2 (4): Unsupported decode return shapes & manual KnownLabel rejected cleanly (P1 #3, P2 #9)
+cat > "$TMP_DIR/d2_bad_ret_swapped_result.gsa" << 'EOF'
+concept BadSwapped a {
+    dec: Int -> Result String a
+}
+data User : BadSwapped { id: Int }
+def main(): Void = ()
+EOF
+set +e
+D2_UERR1="$("$GEISHA_BIN" check "$TMP_DIR/d2_bad_ret_swapped_result.gsa" 2>&1)"
+D2_URC1=$?
+set -e
+if [ "$D2_URC1" -eq 0 ] || ! printf '%s' "$D2_UERR1" | grep -q "Cannot derive method 'dec'"; then
+    echo "FAIL [d2_bad_ret_swapped_result]: expected rejection for Int -> Result String a, got rc=$D2_URC1: $D2_UERR1" >&2
+    exit 1
+fi
+
+cat > "$TMP_DIR/d2_bad_ret_maybe.gsa" << 'EOF'
+data Maybe a { Just(a), Nothing }
+concept BadMaybe a {
+    dec: Int -> Maybe a
+}
+data User : BadMaybe { id: Int }
+def main(): Void = ()
+EOF
+set +e
+D2_UERR2="$("$GEISHA_BIN" check "$TMP_DIR/d2_bad_ret_maybe.gsa" 2>&1)"
+D2_URC2=$?
+set -e
+if [ "$D2_URC2" -eq 0 ] || ! printf '%s' "$D2_UERR2" | grep -q "Cannot derive method 'dec'"; then
+    echo "FAIL [d2_bad_ret_maybe]: expected rejection for Int -> Maybe a, got rc=$D2_URC2: $D2_UERR2" >&2
+    exit 1
+fi
+
+cat > "$TMP_DIR/d2_bad_ret_shadowed_result.gsa" << 'EOF'
+data Result a e { Yes(a), Failed(e) }
+concept BadShadow a {
+    dec: Int -> Result a String
+}
+data User : BadShadow { id: Int }
+def main(): Void = ()
+EOF
+set +e
+D2_UERR3="$("$GEISHA_BIN" check "$TMP_DIR/d2_bad_ret_shadowed_result.gsa" 2>&1)"
+D2_URC3=$?
+set -e
+if [ "$D2_URC3" -eq 0 ] || ! printf '%s' "$D2_UERR3" | grep -q "Cannot derive method 'dec'"; then
+    echo "FAIL [d2_bad_ret_shadowed_result]: expected rejection for user-shadowed Result, got rc=$D2_URC3: $D2_UERR3" >&2
+    exit 1
+fi
+
+cat > "$TMP_DIR/d2_manual_knownlabel.gsa" << 'EOF'
+data MyTag {}
+instance KnownLabel MyTag {}
+def main(): Void = ()
+EOF
+set +e
+D2_KL_ERR="$("$GEISHA_BIN" check "$TMP_DIR/d2_manual_knownlabel.gsa" 2>&1)"
+D2_KL_RC=$?
+set -e
+if [ "$D2_KL_RC" -eq 0 ] || ! printf '%s' "$D2_KL_ERR" | grep -q "Cannot define manual instance of built-in concept 'KnownLabel'"; then
+    echo "FAIL [d2_manual_knownlabel]: expected rejection for manual KnownLabel instance, got rc=$D2_KL_RC: $D2_KL_ERR" >&2
+    exit 1
+fi
+PASS=$((PASS + 1))
+
+# D2 (5): Sum constructor labels stay unqualified across entry & imported modules (P1 #4)
+ABS_GEISHA_D2="$(cd "$(dirname "$GEISHA_BIN")" && pwd)/$(basename "$GEISHA_BIN")"
+ABS_RT_D2="$(cd "$(dirname "$GEISHA_RUNTIME")" && pwd)/$(basename "$GEISHA_RUNTIME")"
+D2_MOD_DIR="$TMP_DIR/d2_mod_sum"
+mkdir -p "$D2_MOD_DIR/src"
+cat > "$D2_MOD_DIR/geisha.toml" << 'EOF'
+name = "d2_mod_sum"
+version = "0.1.0"
+entry = "src/main.gsa"
+EOF
+cat > "$D2_MOD_DIR/src/models.gsa" << 'EOF'
+use std.str.intToStr
+
+pub concept Tag a {
+    tagOf: a -> String
+}
+pub instance Tag Unit { def tagOf(_) = "unit" }
+pub instance Tag Int { def tagOf(n) = intToStr(n) }
+pub instance (KnownLabel l, Tag a) => Tag (Field l a) {
+    def tagOf(f) = match f { Field(v) -> fieldName(f) + ":" + tagOf(v) }
+}
+pub instance (KnownLabel l, Tag a) => Tag (Ctor l a) {
+    def tagOf(c) = match c { Ctor(v) -> ctorName(c) + "(" + tagOf(v) + ")" }
+}
+pub instance (Tag a, Tag b) => Tag (Prod a b) {
+    def tagOf(p) = match p { Prod(a, b) -> tagOf(a) + "," + tagOf(b) }
+}
+pub instance (Tag a, Tag b) => Tag (Sum a b) {
+    def tagOf(s) = match s { InL(a) -> tagOf(a), InR(b) -> tagOf(b) }
+}
+
+pub concept Dec a {
+    dec: String -> Option a
+}
+pub instance Dec Unit { def dec(_) = Some(Unit) }
+pub instance Dec Int { def dec(_) = Some(9) }
+pub instance (KnownLabel l, Dec a) => Dec (Field l a) {
+    def dec(s) = withField((_, wrap) -> match dec(s) { Some(v) -> Some(wrap(v)), None -> None })
+}
+pub instance (KnownLabel l, Dec a) => Dec (Ctor l a) {
+    def dec(s) = withCtor((name, wrap) ->
+        if (s == name) match dec(s) { Some(v) -> Some(wrap(v)), None -> None }
+        else None
+    )
+}
+pub instance (Dec a, Dec b) => Dec (Prod a b) {
+    def dec(s) = {
+        let a = dec(s)?;
+        let b = dec(s)?;
+        Some(Prod(a, b))
+    }
+}
+pub instance (Dec a, Dec b) => Dec (Sum a b) {
+    def dec(s) = match dec(s) {
+        Some(a) -> Some(InL(a)),
+        None -> match dec(s) { Some(b) -> Some(InR(b)), None -> None },
+    }
+}
+
+pub data Shape : Tag, Dec {
+    Circle(Int),
+    Rect { w: Int, h: Int },
+    Empty
+}
+
+pub def runAll(): String = {
+    let e1 = tagOf(Circle(5));
+    let e2 = tagOf(Rect { w: 2, h: 3 });
+    let e3 = tagOf(Empty);
+    let r1: Option Shape = dec("Circle");
+    let r2: Option Shape = dec("Rect");
+    let r3: Option Shape = dec("Empty");
+    let d1 = match r1 { Some(Circle(n)) -> "Circle=" + intToStr(n), _ -> "bad1" };
+    let d2 = match r2 { Some(Rect { w, h }) -> "Rect=" + intToStr(w) + "x" + intToStr(h), _ -> "bad2" };
+    let d3 = match r3 { Some(Empty) -> "Empty=ok", _ -> "bad3" };
+    e1 + "|" + e2 + "|" + e3 + "|" + d1 + "|" + d2 + "|" + d3
+}
+
+def main(): Void = printLn(runAll())
+EOF
+cat > "$D2_MOD_DIR/src/main.gsa" << 'EOF'
+use models.{Shape, Circle, Rect, Empty, tagOf, dec}
+use std.str.intToStr
+
+def main(): Void = {
+    let e1 = tagOf(Circle(5));
+    let e2 = tagOf(Rect { w: 2, h: 3 });
+    let e3 = tagOf(Empty);
+    let r1: Option Shape = dec("Circle");
+    let r2: Option Shape = dec("Rect");
+    let r3: Option Shape = dec("Empty");
+    let d1 = match r1 { Some(Circle(n)) -> "Circle=" + intToStr(n), _ -> "bad1" };
+    let d2 = match r2 { Some(Rect { w, h }) -> "Rect=" + intToStr(w) + "x" + intToStr(h), _ -> "bad2" };
+    let d3 = match r3 { Some(Empty) -> "Empty=ok", _ -> "bad3" };
+    printLn(e1 + "|" + e2 + "|" + e3 + "|" + d1 + "|" + d2 + "|" + d3)
+}
+EOF
+D2_SUM_EXP="Circle(5)|Rect(w:2,h:3)|Empty(unit)|Circle=9|Rect=9x9|Empty=ok"
+"$GEISHA_BIN" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/d2_mod_sum_standalone$EXE_EXT" "$D2_MOD_DIR/src/models.gsa"
+(cd "$D2_MOD_DIR" && "$ABS_GEISHA_D2" build --runtime "$ABS_RT_D2" -o "$D2_MOD_DIR/imported$EXE_EXT")
+assert_eq "d2_sum_labels_standalone" "$D2_SUM_EXP" "$("$TMP_DIR/d2_mod_sum_standalone$EXE_EXT")"
+assert_eq "d2_sum_labels_imported" "$D2_SUM_EXP" "$("$D2_MOD_DIR/imported$EXE_EXT")"
+PASS=$((PASS + 1))
+
+# D2 (6): `withField`/`withCtor` wrapper symbol generation has no collision between `BoxOfInt` and `Box Int` (P1 #5)
+cat > "$TMP_DIR/d2_wrap_no_collision.gsa" << 'EOF'
+use std.str.intToStr
+data BoxOfInt { n: Int }
+data Box a { v: a }
+
+concept Dec a {
+    dec: Int -> Option a
+}
+instance Dec Int { def dec(k) = Some(k) }
+instance Dec BoxOfInt { def dec(k) = Some(BoxOfInt { n: k + 10 }) }
+instance (Dec a) => Dec (Box a) {
+    def dec(k) = match dec(k) { Some(v) -> Some(Box { v: v }), None -> None }
+}
+instance (KnownLabel l, Dec a) => Dec (Field l a) {
+    def dec(k) = withField((name, wrap) -> match dec(k) {
+        Some(v) -> if (name == "x") Some(wrap(v)) else None,
+        None -> None,
+    })
+}
+data WrapA : Dec { x: BoxOfInt }
+data WrapB : Dec { x: Box Int }
+
+def main(): Void = {
+    let a: Option WrapA = dec(5);
+    let b: Option WrapB = dec(7);
+    let sa = match a { Some(WrapA { x: BoxOfInt { n } }) -> intToStr(n), None -> "none" };
+    let sb = match b { Some(WrapB { x: Box { v } }) -> intToStr(v), None -> "none" };
+    printLn(sa + "|" + sb)
+}
+EOF
+"$GEISHA_BIN" check "$TMP_DIR/d2_wrap_no_collision.gsa" >/dev/null
+"$GEISHA_BIN" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/d2_wrap_no_collision$EXE_EXT" "$TMP_DIR/d2_wrap_no_collision.gsa"
+assert_eq "d2_wrap_no_collision_native" "15|7" "$("$TMP_DIR/d2_wrap_no_collision$EXE_EXT")"
+if command -v node >/dev/null 2>&1; then
+    "$GEISHA_BIN" --target js -o "$TMP_DIR/d2_wrap_no_collision_js.mjs" "$TMP_DIR/d2_wrap_no_collision.gsa"
+    assert_eq "d2_wrap_no_collision_js" "15|7" "$(node "$TMP_DIR/d2_wrap_no_collision_js.mjs")"
+    "$GEISHA_BIN" --target wasm-gc -o "$TMP_DIR/d2_wrap_no_collision_gc.wasm" "$TMP_DIR/d2_wrap_no_collision.gsa"
+    assert_eq "d2_wrap_no_collision_wasmgc" "15|7" "$(node "$TMP_DIR/d2_wrap_no_collision_gc.mjs")"
+fi
+PASS=$((PASS + 1))
+
+# D3: sys.net socket primitives loopback integration test (isolated read-timeout conn + readUntilEof loop, P2 #10 & #11)
 cat > "$TMP_DIR/d3_sys_net_loopback.gsa" << 'EOF'
 use sys.net.{
-    TcpShutdown, ShutdownRead, ShutdownWrite, ShutdownBoth,
+    TcpStream, TcpShutdown, ShutdownRead, ShutdownWrite, ShutdownBoth,
     tcpListen, tcpLocalPort, tcpAccept, tcpConnect,
     tcpRead, tcpWrite, tcpSetReadTimeout, tcpSetWriteTimeout,
     tcpSetNoDelay, tcpShutdown, tcpClose, tcpCloseListener
 }
 use std.task.{spawn, await}
-use std.str.intToStr
+
+def readUntilEof(stream: TcpStream): Result String String = {
+    let acc = cellNew("");
+    let done = cellNew(false);
+    let errMsg = cellNew("");
+    while (!cellGet(done) && strLen(cellGet(errMsg)) == 0) {
+        match tcpRead(stream, 64) {
+            Ok(chunk) ->
+                if (strLen(chunk) == 0) cellSet(done, true)
+                else cellSet(acc, cellGet(acc) + chunk),
+            Err(e) -> cellSet(errMsg, e),
+        }
+    };
+    if (strLen(cellGet(errMsg)) > 0) Err(cellGet(errMsg))
+    else Ok(cellGet(acc))
+}
 
 def main(): Void = match tcpListen("127.0.0.1", 0) {
     Err(e) -> printLn("listen-err:" + e),
     Ok(listener) -> {
         let port = tcpLocalPort(listener);
-        let serverTask = spawn(() -> match tcpAccept(listener) {
-            Err(e) -> "accept-err:" + e,
-            Ok(srv) -> {
-                let nd1 = match tcpSetNoDelay(srv, true) { Ok(()) -> "1", Err(_) -> "0" };
-                let wt1 = match tcpSetWriteTimeout(srv, 500) { Ok(()) -> "1", Err(_) -> "0" };
-                let wt0 = match tcpSetWriteTimeout(srv, 0) { Ok(()) -> "1", Err(_) -> "0" };
-                // First read waits for client's message after client's read-timeout check
-                let first = match tcpRead(srv, 64) { Ok(s) -> s, Err(e) -> "r1err:" + e };
-                // Client calls ShutdownWrite after sending "ping", so second read must see EOF ("")
-                let eofStr = match tcpRead(srv, 64) {
-                    Ok(s) -> if (strLen(s) == 0) "EOF" else "NOEOF:" + s,
-                    Err(e) -> "r2err:" + e,
-                };
-                // Server can still reply on its write half, then half-close write so client sees EOF
-                let wOk = match tcpWrite(srv, "pong") { Ok(()) -> "1", Err(_) -> "0" };
-                let shSrvWr = match tcpShutdown(srv, ShutdownWrite) { Ok(()) -> "1", Err(_) -> "0" };
-                tcpClose(srv);
-                // Second connection: server calls ShutdownRead while client waits on read, then signals "ok"
-                let c2Res = match tcpAccept(listener) {
-                    Err(e) -> "a2err:" + e,
-                    Ok(srv2) -> {
-                        let r2 = match tcpShutdown(srv2, ShutdownRead) { Ok(()) -> "1", Err(_) -> "0" };
-                        let _ = tcpWrite(srv2, "ok");
-                        tcpClose(srv2);
-                        r2
-                    },
-                };
-                // Third connection: client calls ShutdownBoth while server waits on read (observing EOF)
-                let c3Res = match tcpAccept(listener) {
-                    Err(e) -> "a3err:" + e,
-                    Ok(srv3) -> {
-                        let e3 = match tcpRead(srv3, 16) { Ok(s) -> if (strLen(s) == 0) "1" else "0", Err(_) -> "0" };
-                        tcpClose(srv3);
-                        e3
-                    },
-                };
-                nd1 + wt1 + wt0 + ":" + first + ":" + eofStr + ":" + wOk + shSrvWr + c2Res + c3Res
-            },
+        let serverTask = spawn(() -> {
+            // Connection 1 (dedicated read-timeout test): accept, wait for client to close after timeout, then close.
+            let c1 = match tcpAccept(listener) {
+                Err(e) -> "a1err:" + e,
+                Ok(srv0) -> {
+                    let _ = readUntilEof(srv0);
+                    tcpClose(srv0);
+                    "1"
+                },
+            };
+            // Connection 2: nodelay, write timeout, readUntilEof ("ping" + EOF after client ShutdownWrite), reply "pong" + ShutdownWrite.
+            let c2 = match tcpAccept(listener) {
+                Err(e) -> "a2err:" + e,
+                Ok(srv) -> {
+                    let nd1 = match tcpSetNoDelay(srv, true) { Ok(()) -> "1", Err(_) -> "0" };
+                    let wt1 = match tcpSetWriteTimeout(srv, 500) { Ok(()) -> "1", Err(_) -> "0" };
+                    let wt0 = match tcpSetWriteTimeout(srv, 0) { Ok(()) -> "1", Err(_) -> "0" };
+                    let got = match readUntilEof(srv) { Ok(s) -> s + ":EOF", Err(e) -> "rerr:" + e };
+                    let wOk = match tcpWrite(srv, "pong") { Ok(()) -> "1", Err(_) -> "0" };
+                    let shSrvWr = match tcpShutdown(srv, ShutdownWrite) { Ok(()) -> "1", Err(_) -> "0" };
+                    tcpClose(srv);
+                    nd1 + wt1 + wt0 + ":" + got + ":" + wOk + shSrvWr
+                },
+            };
+            // Connection 3: server calls ShutdownRead, writes "ok", closes.
+            let c3 = match tcpAccept(listener) {
+                Err(e) -> "a3err:" + e,
+                Ok(srv2) -> {
+                    let r2 = match tcpShutdown(srv2, ShutdownRead) { Ok(()) -> "1", Err(_) -> "0" };
+                    let _ = tcpWrite(srv2, "ok");
+                    tcpClose(srv2);
+                    r2
+                },
+            };
+            // Connection 4: client calls ShutdownBoth, server reads EOF.
+            let c4 = match tcpAccept(listener) {
+                Err(e) -> "a4err:" + e,
+                Ok(srv3) -> {
+                    let e3 = match readUntilEof(srv3) { Ok(s) -> if (strLen(s) == 0) "1" else "0", Err(_) -> "0" };
+                    tcpClose(srv3);
+                    e3
+                },
+            };
+            c1 + ":" + c2 + c3 + c4
         });
-        match tcpConnect("127.0.0.1", port) {
-            Err(e) -> {
-                tcpCloseListener(listener);
-                let _ = await(serverTask);
-                printLn("connect-err:" + e)
-            },
-            Ok(cli) -> {
-                let ndOff = match tcpSetNoDelay(cli, false) { Ok(()) -> "1", Err(_) -> "0" };
-                let ndOn = match tcpSetNoDelay(cli, true) { Ok(()) -> "1", Err(_) -> "0" };
-                // Read timeout must fail with Err when peer has not written anything
-                let rtSet = match tcpSetReadTimeout(cli, 80) { Ok(()) -> "1", Err(_) -> "0" };
-                let timedOut = match tcpRead(cli, 64) {
+        // Client Connection 1: dedicated read-timeout test; close immediately after timeout (Winsock2 safe)
+        let timeoutRes = match tcpConnect("127.0.0.1", port) {
+            Err(e) -> "c1err:" + e,
+            Ok(cli0) -> {
+                let rtSet = match tcpSetReadTimeout(cli0, 80) { Ok(()) -> "1", Err(_) -> "0" };
+                let timedOut = match tcpRead(cli0, 64) {
                     Err(_) -> "TIMEOUT",
                     Ok(s) -> "UNEXPECTED:" + s,
                 };
-                // Clear timeout (ms <= 0), write payload, half-close write direction
+                tcpClose(cli0);
+                rtSet + ":" + timedOut
+            },
+        };
+        // Client Connection 2: fresh connection for nodelay, set+clear timeout, write + ShutdownWrite, readUntilEof reply
+        let mainRes = match tcpConnect("127.0.0.1", port) {
+            Err(e) -> "c2err:" + e,
+            Ok(cli) -> {
+                let ndOff = match tcpSetNoDelay(cli, false) { Ok(()) -> "1", Err(_) -> "0" };
+                let ndOn = match tcpSetNoDelay(cli, true) { Ok(()) -> "1", Err(_) -> "0" };
+                let rtArm = match tcpSetReadTimeout(cli, 500) { Ok(()) -> "1", Err(_) -> "0" };
                 let rtClr = match tcpSetReadTimeout(cli, 0) { Ok(()) -> "1", Err(_) -> "0" };
                 let sent = match tcpWrite(cli, "ping") { Ok(()) -> "1", Err(_) -> "0" };
                 let shWr = match tcpShutdown(cli, ShutdownWrite) { Ok(()) -> "1", Err(_) -> "0" };
-                // Read server reply + EOF after our ShutdownWrite
-                let reply = match tcpRead(cli, 64) { Ok(s) -> s, Err(e) -> "reply-err:" + e };
-                let replyEof = match tcpRead(cli, 64) {
-                    Ok(s) -> if (strLen(s) == 0) "EOF" else "NOEOF:" + s,
-                    Err(e) -> "reof-err:" + e,
-                };
+                let reply = match readUntilEof(cli) { Ok(s) -> s + ":EOF", Err(e) -> "reply-err:" + e };
                 tcpClose(cli);
-                let msg2 = match tcpConnect("127.0.0.1", port) {
-                    Err(_) -> "err",
-                    Ok(cli2) -> {
-                        let s = match tcpRead(cli2, 16) { Ok(v) -> v, Err(_) -> "" };
-                        tcpClose(cli2);
-                        s
-                    },
-                };
-                let shBoth = match tcpConnect("127.0.0.1", port) {
-                    Err(_) -> "0",
-                    Ok(cli3) -> {
-                        let b = match tcpShutdown(cli3, ShutdownBoth) { Ok(()) -> "1", Err(_) -> "0" };
-                        tcpClose(cli3);
-                        b
-                    },
-                };
-                let srvRes = await(serverTask);
-                tcpCloseListener(listener);
-                printLn(ndOff + ndOn + rtSet + ":" + timedOut + ":" + rtClr + sent + shWr + ":" + reply + ":" + replyEof + ":" + msg2 + shBoth + "|" + srvRes)
+                ndOff + ndOn + rtArm + rtClr + sent + shWr + ":" + reply
             },
-        }
+        };
+        // Client Connection 3: ShutdownRead test
+        let msg2 = match tcpConnect("127.0.0.1", port) {
+            Err(_) -> "err",
+            Ok(cli2) -> {
+                let s = match readUntilEof(cli2) { Ok(v) -> v, Err(_) -> "" };
+                tcpClose(cli2);
+                s
+            },
+        };
+        // Client Connection 4: ShutdownBoth test
+        let shBoth = match tcpConnect("127.0.0.1", port) {
+            Err(_) -> "0",
+            Ok(cli3) -> {
+                let b = match tcpShutdown(cli3, ShutdownBoth) { Ok(()) -> "1", Err(_) -> "0" };
+                tcpClose(cli3);
+                b
+            },
+        };
+        let srvRes = await(serverTask);
+        tcpCloseListener(listener);
+        printLn(timeoutRes + ":" + mainRes + ":" + msg2 + shBoth + "|" + srvRes)
     },
 }
 EOF
 "$GEISHA_BIN" check "$TMP_DIR/d3_sys_net_loopback.gsa" >/dev/null
 "$GEISHA_BIN" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/d3_sys_net_loopback$EXE_EXT" "$TMP_DIR/d3_sys_net_loopback.gsa"
-assert_eq "d3_sys_net_loopback" "111:TIMEOUT:111:pong:EOF:ok1|111:ping:EOF:1111" "$("$TMP_DIR/d3_sys_net_loopback$EXE_EXT")"
+assert_eq "d3_sys_net_loopback" "1:TIMEOUT:111111:pong:EOF:ok1|1:111:ping:EOF:1111" "$("$TMP_DIR/d3_sys_net_loopback$EXE_EXT")"
 PASS=$((PASS + 1))
 
 echo "All $PASS end-to-end test suites passed!"

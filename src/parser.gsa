@@ -1011,15 +1011,63 @@ def wrapSpanFormsWithParamPats(patBinds: List (String, Span, Pattern), fs: List 
     Cons((sp, f), r) -> Cons((sp, wrapFormWithParamPats(patBinds, f)), wrapSpanFormsWithParamPats(patBinds, r)),
 }
 
-def wrapEnsuresWithParamPats(patBinds: List (String, Span, Pattern), es: List EnsuresClause): List EnsuresClause = match es {
-    Nil -> Nil,
-    Cons(ec, r) -> Cons(
-        MkEnsuresClause { ecBind: ec.ecBind, ecSpan: ec.ecSpan, ecExpr: wrapFormWithParamPats(patBinds, ec.ecExpr) },
-        wrapEnsuresWithParamPats(patBinds, r)
-    ),
+def patBindsName(p: Pattern, name: String): Bool = match p {
+    PatWild -> false,
+    PatLit(_) -> false,
+    PatVar(v, _) -> v == name,
+    PatTuple(ps) -> patListBindsName(ps, name),
+    PatCtor(_, ps) -> patListBindsName(ps, name),
+    PatStruct(_, fs) -> structPatFieldsBindName(fs, name),
 }
 
-def wrapBodyAndContractWithParamPats(patBinds: List (String, Span, Pattern), fc: FnContract, rawBody: Form): Form =
+def patListBindsName(ps: List Pattern, name: String): Bool = match ps {
+    Nil -> false,
+    Cons(p, r) -> if (patBindsName(p, name)) true else patListBindsName(r, name),
+}
+
+def structPatFieldsBindName(fs: List (String, Pattern, Span, Bool), name: String): Bool = match fs {
+    Nil -> false,
+    Cons((_, p, _, _), r) -> if (patBindsName(p, name)) true else structPatFieldsBindName(r, name),
+}
+
+def paramPatBindsName(patBinds: List (String, Span, Pattern), name: String): Bool = match patBinds {
+    Nil -> false,
+    Cons((_, _, p), r) -> if (patBindsName(p, name)) true else paramPatBindsName(r, name),
+}
+
+def wrapEnsuresWithParamPats(freshId: Cell Int, patBinds: List (String, Span, Pattern), es: List EnsuresClause): List EnsuresClause = match es {
+    Nil -> Nil,
+    Cons(ec, r) -> {
+        let nextEc = match ec.ecBind {
+            Some(resName) if (paramPatBindsName(patBinds, resName)) -> {
+                let id = cellGet(freshId);
+                cellSet(freshId, id + 1);
+                let freshRes = "$ens_res$" + intToStr(id);
+                let rebindExpr = mkForm(
+                    ec.ecExpr.pos,
+                    ExLet(
+                        MkVarDecl { vname: resName, vscm: ScmSlot },
+                        mkForm(ec.ecSpan, ExVar(freshRes)),
+                        ec.ecExpr
+                    )
+                );
+                MkEnsuresClause {
+                    ecBind: Some(freshRes),
+                    ecSpan: ec.ecSpan,
+                    ecExpr: wrapFormWithParamPats(patBinds, rebindExpr),
+                }
+            },
+            _ -> MkEnsuresClause {
+                ecBind: ec.ecBind,
+                ecSpan: ec.ecSpan,
+                ecExpr: wrapFormWithParamPats(patBinds, ec.ecExpr),
+            },
+        };
+        Cons(nextEc, wrapEnsuresWithParamPats(freshId, patBinds, r))
+    },
+}
+
+def wrapBodyAndContractWithParamPats(freshId: Cell Int, patBinds: List (String, Span, Pattern), fc: FnContract, rawBody: Form): Form =
     match patBinds {
         Nil -> wrapFnContractBody(fc, rawBody),
         _ ->
@@ -1028,7 +1076,7 @@ def wrapBodyAndContractWithParamPats(patBinds: List (String, Span, Pattern), fc:
                 let wrappedBody = wrapFormWithParamPats(patBinds, rawBody);
                 let wrappedFc = MkFnContract {
                     fcRequires: wrapSpanFormsWithParamPats(patBinds, fc.fcRequires),
-                    fcEnsures: wrapEnsuresWithParamPats(patBinds, fc.fcEnsures),
+                    fcEnsures: wrapEnsuresWithParamPats(freshId, patBinds, fc.fcEnsures),
                     fcDecreases: wrapSpanFormsWithParamPats(patBinds, fc.fcDecreases),
                 };
                 mkForm(wrappedBody.pos, ExContract(wrappedFc, wrappedBody))
@@ -1765,7 +1813,7 @@ def parseFormDefBody(s: GsCursor, freshId: Cell Int, vis: Visibility, startSp: S
         let fc = parseFnContractLoop(s, freshId, Nil, Nil, Nil)?;
         let _ = eatSym(s, "=")?;
         let rawBody = parseExprCur(s, freshId)?;
-        let body = wrapBodyAndContractWithParamPats(patBinds, fc, rawBody);
+        let body = wrapBodyAndContractWithParamPats(freshId, patBinds, fc, rawBody);
         let (retTy, fnScmAnn) = match prefixCs {
             Nil -> match retScmOpt {
                 Some(ScmMono(t)) -> (Some(t), None),
@@ -1977,6 +2025,12 @@ def parseConceptParamUnnamed(s: GsCursor): GsResult (Option ParsedFnParam, Type)
 def parseConceptParam(s: GsCursor): GsResult (Option ParsedFnParam, Type) =
     (backtrack(parseConceptParamNamed) <|> parseConceptParamUnnamed)(s)
 
+def findFirstFnParamPatSpan(ps: List ParsedFnParam): Option Span = match ps {
+    Nil -> None,
+    Cons(FnParamPat(sp, _, _), _) -> Some(sp),
+    Cons(_, r) -> findFirstFnParamPatSpan(r),
+}
+
 def parseConceptMethodsLoop(s: GsCursor, freshId: Cell Int, accRev: List MethodDecl): GsResult (List MethodDecl) = {
     skipSemis(s)?;
     if (atTok(s, TkRBrace)) Ok(listRev(accRev))
@@ -2018,14 +2072,25 @@ def parseConceptMethodsLoop(s: GsCursor, freshId: Cell Int, accRev: List MethodD
                 } else {
                     let (pDecls, patBinds) = materializeFnParams(freshId, listRev(cellGet(rawFnParamsRev)), false);
                     let rawMBody = parseExprCur(s, freshId)?;
-                    let mbody = wrapBodyAndContractWithParamPats(patBinds, mfc, rawMBody);
+                    let mbody = wrapBodyAndContractWithParamPats(freshId, patBinds, mfc, rawMBody);
                     Some(mkForm(unionSpan(mSp, rawMBody.pos), ExAbs(pDecls, None, mbody)))
                 }
             } else {
                 if (hasFnContract(mfc)) {
                     let _ = failSpanMsg(s, mSp, "expected '=' after contract on default concept method")?;
                     None
-                } else None
+                } else match findFirstFnParamPatSpan(listRev(cellGet(rawFnParamsRev))) {
+                    Some(patSp) -> {
+                        let _ = failSpanMsgHint(
+                            s,
+                            patSp,
+                            "pattern parameter is not allowed in a concept method declaration without a default body",
+                            "use a plain parameter name (e.g. `x: T`), or provide a default implementation with `= ...`"
+                        )?;
+                        None
+                    },
+                    None -> None,
+                }
             };
         let _ = tryEatTok(s, TkComma);
         skipSemis(s)?;
@@ -2054,7 +2119,7 @@ def parseInstanceImplsLoop(s: GsCursor, freshId: Cell Int, accRev: List MethodIm
         let mfc = parseFnContractLoop(s, freshId, Nil, Nil, Nil)?;
         let _ = eatSym(s, "=")?;
         let rawMBody = parseExprCur(s, freshId)?;
-        let mbody = wrapBodyAndContractWithParamPats(patBinds, mfc, rawMBody);
+        let mbody = wrapBodyAndContractWithParamPats(freshId, patBinds, mfc, rawMBody);
         let lam = mkForm(unionSpan(mSp, rawMBody.pos), ExAbs(mps, mret, mbody));
         let _ = tryEatTok(s, TkComma);
         skipSemis(s)?;
@@ -2197,7 +2262,7 @@ def parseDefinitionCur(s: GsCursor, freshId: Cell Int, knownVis: Option Visibili
                         Some((name, rawPs, retScmOpt, fc)) -> {
                             let (ps, patBinds) = materializeFnParams(freshId, rawPs, true);
                             let rawBody = parseExprCur(s, freshId)?;
-                            let body = wrapBodyAndContractWithParamPats(patBinds, fc, rawBody);
+                            let body = wrapBodyAndContractWithParamPats(freshId, patBinds, fc, rawBody);
                             let (retTy, fnScmAnn) = match retScmOpt {
                                 Some(ScmMono(t)) -> (Some(t), None),
                                 Some(poly) -> (None, Some(poly)),

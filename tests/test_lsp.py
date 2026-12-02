@@ -1987,6 +1987,48 @@ def main() -> int:
         new_x = apply_edits(x_src, ren_uid["result"]["changes"][x_uri])
         assert "Path(userId): Path Int" in new_x and "(userId + x + y) * scale" in new_x, f"unexpected pattern param rename result: {new_x!r}"
 
+        # (y) Constructor references & rename inside direct and nested parameter patterns (P2 #6)
+        y_dir = root / "param_pat_ctor_lsp"
+        y_dir.mkdir(parents=True)
+        y_path = y_dir / "main.gsa"
+        y_src = (
+            "use std.str.intToStr\n"
+            "data Box { Wrap(Int) }\n"
+            "data Outer { Out(Box) }\n"
+            "def score(Wrap(v): Box): Int = v\n"
+            "def deepScore(Out(Wrap(v)): Outer): Int = v * 2\n"
+            "def main(): Void = printLn(intToStr(score(Wrap(10)) + deepScore(Out(Wrap(5)))))\n"
+        )
+        y_path.write_text(y_src, encoding="utf-8")
+        y_uri = path_to_uri(y_path)
+        client.notifications.clear()
+        client.notify("textDocument/didOpen", {"textDocument": {"uri": y_uri, "languageId": "geisha", "version": 1, "text": y_src}})
+        assert client.wait_diag_for(y_uri) == []
+        wrap_col = "data Box { Wrap(Int) }".index("Wrap")
+        refs_wrap = client.request("textDocument/references", {
+            "textDocument": {"uri": y_uri},
+            "position": {"line": 1, "character": wrap_col},
+            "context": {"includeDeclaration": True},
+        })
+        ref_lines = sorted(r["range"]["start"]["line"] for r in (refs_wrap.get("result") or []))
+        assert 3 in ref_lines and 4 in ref_lines, f"expected Wrap references in direct (line 3) and nested (line 4) param patterns, got lines {ref_lines}: {refs_wrap}"
+        ren_wrap = client.request("textDocument/rename", {
+            "textDocument": {"uri": y_uri},
+            "position": {"line": 1, "character": wrap_col},
+            "newName": "Pack",
+        })
+        assert "result" in ren_wrap, f"expected Wrap constructor rename to succeed: {ren_wrap}"
+        new_y = apply_edits(y_src, ren_wrap["result"]["changes"][y_uri])
+        assert "data Box { Pack(Int) }" in new_y, f"missing renamed decl: {new_y!r}"
+        assert "def score(Pack(v): Box): Int = v" in new_y, f"missing renamed direct param pattern ctor: {new_y!r}"
+        assert "def deepScore(Out(Pack(v)): Outer): Int = v * 2" in new_y, f"missing renamed nested param pattern ctor: {new_y!r}"
+        assert "score(Pack(10)) + deepScore(Out(Pack(5)))" in new_y, f"missing renamed call-site ctors: {new_y!r}"
+        run_y_dir = root / "run_param_pat_ctor_rename"
+        run_y_dir.mkdir(parents=True)
+        (run_y_dir / "main.gsa").write_text(new_y, encoding="utf-8")
+        res_y = subprocess.run([abs_geisha_bin, "run", str(run_y_dir / "main.gsa")], cwd=str(run_y_dir), env=run_env, capture_output=True, text=True, timeout=60)
+        assert res_y.returncode == 0 and res_y.stdout.strip() == "20", f"renamed param-pat ctor failed to run: rc={res_y.returncode} stdout={res_y.stdout!r} stderr={res_y.stderr!r}"
+
         # 12. shutdown -> requests return -32600; exit -> rc == 0
         shut = client.request("shutdown")
         assert shut["result"] is None
