@@ -13749,8 +13749,9 @@ fi
 
 # 64. std.control.Foldable (List, Option, Vec, MutArray, ImmArray + short-circuiting)
 cat > "$TMP_DIR/t_foldable.gsa" << 'EOF'
-use std.control.{Foldable, foldl, tryFoldl, forEach, any, all, findMap, contains, tryForEach, tryMap}
+use std.control.{Functor, Foldable, Lookup, fmap, foldl, tryFoldl, forEach, any, all, findMap, contains, tryForEach, tryMap, lookup}
 use std.vec.{vecNew, vecPush}
+use std.map.{mapNew, mapInsert}
 use std.str.intToStr
 use std.option.{Option, Some, None}
 use std.result.{Result, Ok, Err}
@@ -13786,7 +13787,16 @@ def main(): Void = {
     arraySet(ma, 1, 8);
     let ia = arrayFreeze(ma);
     let sumA = foldl(ma, 0, (a, x) -> a + x) + foldl(ia, 0, (a, x) -> a + x);
-    let allPos = all(xs, x -> x > 0) && all(v, x -> x > 0) && all(ia, x -> x > 0) && all(noneInt, x -> x > 999);
+    let sumFmap = foldl(fmap(x -> x * 2, v), 0, (a, x) -> a + x)
+        + foldl(fmap(x -> x + 1, ma), 0, (a, x) -> a + x)
+        + foldl(fmap(x -> x + 1, ia), 0, (a, x) -> a + x);
+    let m = mapNew();
+    mapInsert(m, "k", 77);
+    let lkOk = match (lookup(xs, 2), lookup(v, 1), lookup(ma, 1), lookup(ia, 0), lookup(m, "k"), lookup(xs, 9)) {
+        (Some(3), Some(15), Some(8), Some(2), Some(77), None) -> true,
+        _ -> false,
+    };
+    let allPos = all(xs, x -> x > 0) && all(v, x -> x > 0) && all(ia, x -> x > 0) && all(noneInt, x -> x > 999) && sumFmap == 120 && lkOk;
 
     printLn(
         intToStr(sumL)
