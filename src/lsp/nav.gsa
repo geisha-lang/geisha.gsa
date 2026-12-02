@@ -1,8 +1,8 @@
 // Geisha LSP: AST traversal, local bindings, identifier lookup & doc comments
 
-use std.control.{Foldable, forEach}
+use std.control.{forEach, foldl, any, findMap}
 use std.option.{Option, Some, None}
-use std.list.{listRev}
+use std.list.{listRev, listMap}
 use std.vec.{Vec}
 use std.str.{strStartsWith, strEndsWith, strSplitChar, strJoin}
 use std.char.{isIdentStartByte, isIdentContByte}
@@ -15,33 +15,21 @@ use ast.{
     VarDecl,
     Pattern,
     PatVar,
-    PatWild,
-    PatLit,
     PatTuple,
     PatCtor,
     PatStruct,
     MatchArm,
     Form,
-    ExLit,
     ExVar,
-    ExTuple,
-    ExStructInit,
-    ExList,
-    ExBlock,
-    ExApply,
     ExAbs,
-    ExBin,
-    ExUn,
     ExLet,
-    ExIf,
-    ExWhile,
     ExMatch,
-    ExField,
-    ExTry,
     ExContract,
-    ExLoopContract,
     EnsuresClause,
     FnContract,
+    VariantDef,
+    MethodDecl,
+    MethodImpl,
     ItForm,
     ItAlg,
     ItConcept,
@@ -49,9 +37,12 @@ use ast.{
     Def,
     ModuleItem,
     ModDef,
+    ModUse,
     ModSub,
+    UseSingle,
+    UseAlias,
     patBoundNames,
-    Plate, eachChild
+    eachChild
 }
 use diag.{SourceFile}
 use doc.{extractDocComment, stripDocPrefix}
@@ -65,25 +56,15 @@ pub def contractNonEnsForms(fc: FnContract, b: Form): List Form = {
     listRev(@outRev)
 }
 
-pub def contractFormsAll(fc: FnContract, b: Form): List Form = {
-    let outRev: Cell (List Form) = cell Nil;
-    forEach(fc.fcRequires, entry -> { let (_, e) = entry; outRev <- Cons(e, @outRev) });
-    forEach(fc.fcDecreases, entry -> { let (_, e) = entry; outRev <- Cons(e, @outRev) });
-    let ce = cell fc.fcEnsures;
-    while (match @ce { Nil -> false, _ -> true }) {
-        match @ce { Cons(ec, r) -> { outRev <- Cons(ec.ecExpr, @outRev); ce <- r }, Nil -> () }
-    };
-    outRev <- Cons(b, @outRev);
-    listRev(@outRev)
-}
-
-pub def loopContractFormsAll(invs: List (Span, Form), decs: List (Span, Form), b: Form): List Form = {
-    let outRev: Cell (List Form) = cell Nil;
-    forEach(invs, entry -> { let (_, e) = entry; outRev <- Cons(e, @outRev) });
-    forEach(decs, entry -> { let (_, e) = entry; outRev <- Cons(e, @outRev) });
-    outRev <- Cons(b, @outRev);
-    listRev(@outRev)
-}
+pub def resolveImportedAliasModKey(items: List ModuleItem, aliasName: String): Option String =
+    foldl(items, None, (res, item) -> match item {
+        ModUse(_, UseAlias(segs, al, _)) if (al == aliasName) -> Some(strJoin(segs, ".")),
+        ModUse(_, UseSingle(segs, _)) -> {
+            let full = strJoin(segs, ".");
+            if (shortSymName(full) == aliasName) Some(full) else res
+        },
+        _ -> res,
+    })
 
 // ============================================================================
 // Identifier Scanning, Word-Boundary Search & Doc Comment Formatting
@@ -177,17 +158,8 @@ pub def findIdentInSpan(src: String, ident: String, startByte: Int, endByte: Int
     }
 }
 
-pub def formatDocCommentMarkdown(src: String, startByte: Int): String = {
-    let lines = extractDocComment(src, startByte);
-    match lines {
-        Nil -> "",
-        _ -> {
-            let cleanedRev = cell Nil;
-            forEach(lines, l -> cleanedRev <- Cons(stripDocPrefix(l), @cleanedRev));
-            strJoin(listRev(@cleanedRev), "\n")
-        },
-    }
-}
+pub def formatDocCommentMarkdown(src: String, startByte: Int): String =
+    strJoin(listMap(extractDocComment(src, startByte), stripDocPrefix), "\n")
 
 pub def shortSymName(qname: String): String = {
     let segs = strSplitChar(qname, '.');
@@ -245,12 +217,12 @@ pub def collectPatVarBinds(pat: Pattern, acc: Cell (List (String, Span, Option S
 pub def collectPatVarNames(pat: Pattern, acc: Cell (List String)): Void =
     acc <- patBoundNames(pat, @acc)
 
-def isSynthPatParamNameNav(nm: String): Bool = strStartsWith(nm, "$pat$")
+pub def isSynthPatParamName(nm: String): Bool = strStartsWith(nm, "$pat$")
 
-def peelParamPatBodyStartNav(body: Form): Int = match body.node {
-    ExContract(_, inner) -> peelParamPatBodyStartNav(inner),
+pub def peelParamPatBodyStart(body: Form): Int = match body.node {
+    ExContract(_, inner) -> peelParamPatBodyStart(inner),
     ExMatch(scrut, Cons(arm, Nil)) -> match scrut.node {
-        ExVar(sn) if (isSynthPatParamNameNav(sn)) -> peelParamPatBodyStartNav(arm.body),
+        ExVar(sn) if (isSynthPatParamName(sn)) -> peelParamPatBodyStart(arm.body),
         _ -> body.pos.start,
     },
     _ -> body.pos.start,
@@ -270,10 +242,10 @@ pub def searchFormAt(src: String, f: Form, fileId: Int, off: Int, locals: List L
     match f.node {
         ExAbs(ps, _, body) -> {
             let nextLocals = cell locals;
-            let rawStart = peelParamPatBodyStartNav(body);
+            let rawStart = peelParamPatBodyStart(body);
             if (f.pos.start < rawStart) {
                 forEach(ps, (vd: VarDecl) -> {
-                    if (!isSynthPatParamNameNav(vd.vname)) {
+                    if (!isSynthPatParamName(vd.vname)) {
                         let bsp = locateBinderSpan(src, fileId, vd.vname, f.pos.start, rawStart);
                         nextLocals <- Cons(MkLocalBind { lbName: vd.vname, lbSpan: bsp, lbScheme: vd.vscm }, @nextLocals)
                     }
@@ -306,7 +278,7 @@ pub def searchFormAt(src: String, f: Form, fileId: Int, off: Int, locals: List L
         },
         ExMatch(scrut, arms) -> {
             let isSynthPatScrut = match scrut.node {
-                ExVar(sn) -> isSynthPatParamNameNav(sn),
+                ExVar(sn) -> isSynthPatParamName(sn),
                 _ -> false,
             };
             if (!isSynthPatScrut) searchFormAt(src, scrut, fileId, off, locals, best);
@@ -330,181 +302,71 @@ pub def searchFormAt(src: String, f: Form, fileId: Int, off: Int, locals: List L
 
 pub def findInnermostFormInDefs(src: String, defs: List Def, fileId: Int, off: Int): Option FoundForm = {
     let best: Cell (Option FoundForm) = cell None;
-    forEach(defs, (d: Def) -> {
-        match d.item {
-            ItForm(f) -> {
-                let defLocals: List LocalBind = match f.node {
-                    ExAbs(ps, _, body) -> {
-                        let rawStart = peelParamPatBodyStartNav(body);
-                        let headEnd = if (rawStart > d.dpos.start) rawStart else d.dpos.end;
-                        let acc = cell Nil;
-                        let cp = cell ps;
-                        while (match @cp { Nil -> false, _ -> true }) {
-                            match @cp {
-                                Cons(vd, rp) -> {
-                                    if (!isSynthPatParamNameNav(vd.vname)) {
-                                        let bsp = locateBinderSpan(src, fileId, vd.vname, d.dpos.start, headEnd);
-                                        acc <- Cons(MkLocalBind { lbName: vd.vname, lbSpan: bsp, lbScheme: vd.vscm }, @acc)
-                                    };
-                                    cp <- rp
-                                },
-                                Nil -> (),
-                            }
-                        };
-                        @acc
-                    },
-                    _ -> Nil,
-                };
-                searchFormAt(src, f, fileId, off, defLocals, best)
-            },
-            ItInstance(_, _, _, impls) -> {
-                let ci = cell impls;
-                while (match @ci { Nil -> false, _ -> true }) {
-                    match @ci {
-                        Cons(mi, ri) -> {
-                            searchFormAt(src, mi.implBody, fileId, off, Nil, best);
-                            ci <- ri
-                        },
-                        Nil -> (),
-                    }
-                }
-            },
-            _ -> (),
-        }
+    forEach(defs, (d: Def) -> match d.item {
+        ItForm(f) -> {
+            let defLocals: List LocalBind = match f.node {
+                ExAbs(ps, _, body) -> {
+                    let rawStart = peelParamPatBodyStart(body);
+                    let headEnd = if (rawStart > d.dpos.start) rawStart else d.dpos.end;
+                    let acc = cell Nil;
+                    forEach(ps, (vd: VarDecl) -> if (!isSynthPatParamName(vd.vname)) {
+                        let bsp = locateBinderSpan(src, fileId, vd.vname, d.dpos.start, headEnd);
+                        acc <- Cons(MkLocalBind { lbName: vd.vname, lbSpan: bsp, lbScheme: vd.vscm }, @acc)
+                    });
+                    @acc
+                },
+                _ -> Nil,
+            };
+            searchFormAt(src, f, fileId, off, defLocals, best)
+        },
+        ItInstance(_, _, _, impls) ->
+            forEach(impls, (mi: MethodImpl) -> searchFormAt(src, mi.implBody, fileId, off, Nil, best)),
+        _ -> (),
     });
     @best
 }
 
 pub def defHasVariant(d: Def, name: String): Bool = match d.item {
-    ItAlg(_, vs) -> {
-        let cur = cell vs;
-        let found = cell false;
-        while (match @cur { Nil -> false, _ -> !@found }) {
-            match @cur {
-                Cons(v, r) -> {
-                    if (v.vname == name) found <- true;
-                    cur <- r
-                },
-                Nil -> (),
-            }
-        };
-        @found
-    },
+    ItAlg(_, vs) -> any(vs, (v: VariantDef) -> v.vname == name),
     _ -> false,
 }
 
 def defHasVariantSuffix(d: Def, suffix: String): Bool = match d.item {
-    ItAlg(_, vs) -> {
-        let cur = cell vs;
-        let found = cell false;
-        while (match @cur { Nil -> false, _ -> !@found }) {
-            match @cur {
-                Cons(v, r) -> {
-                    if (strEndsWith(v.vname, suffix)) found <- true;
-                    cur <- r
-                },
-                Nil -> (),
-            }
-        };
-        @found
-    },
+    ItAlg(_, vs) -> any(vs, (v: VariantDef) -> strEndsWith(v.vname, suffix)),
     _ -> false,
 }
 
 pub def defHasMethod(d: Def, name: String): Bool = match d.item {
-    ItConcept(_, _, _, ms) -> {
-        let cur = cell ms;
-        let found = cell false;
-        while (match @cur { Nil -> false, _ -> !@found }) {
-            match @cur {
-                Cons(m, r) -> {
-                    if (m.mname == name) found <- true;
-                    cur <- r
-                },
-                Nil -> (),
-            }
-        };
-        @found
-    },
+    ItConcept(_, _, _, ms) -> any(ms, (m: MethodDecl) -> m.mname == name),
     _ -> false,
 }
 
 def defHasMethodSuffix(d: Def, suffix: String): Bool = match d.item {
-    ItConcept(_, _, _, ms) -> {
-        let cur = cell ms;
-        let found = cell false;
-        while (match @cur { Nil -> false, _ -> !@found }) {
-            match @cur {
-                Cons(m, r) -> {
-                    if (strEndsWith(m.mname, suffix)) found <- true;
-                    cur <- r
-                },
-                Nil -> (),
-            }
-        };
-        @found
-    },
+    ItConcept(_, _, _, ms) -> any(ms, (m: MethodDecl) -> strEndsWith(m.mname, suffix)),
     _ -> false,
 }
 
-pub def lookupDefExact(defs: List Def, name: String): Option Def = {
-    let cur = cell defs;
-    let found: Cell (Option Def) = cell None;
-    while (match @found { None -> true, Some(_) -> false } && match @cur { Nil -> false, _ -> true }) {
-        match @cur {
-            Cons(d, r) -> {
-                if (d.ident == name || defHasVariant(d, name) || defHasMethod(d, name)) {
-                    found <- Some(d)
-                };
-                cur <- r
-            },
-            Nil -> (),
-        }
-    };
-    @found
-}
+pub def lookupDefExact(defs: List Def, name: String): Option Def =
+    findMap(defs, (d: Def) ->
+        if (d.ident == name || defHasVariant(d, name) || defHasMethod(d, name)) Some(d) else None
+    )
 
 pub def lookupDefLoose(defs: List Def, name: String): Option Def =
     match lookupDefExact(defs, name) {
         Some(d) -> Some(d),
         None -> {
             let suffix = "." + name;
-            let cur = cell defs;
-            let found: Cell (Option Def) = cell None;
-            while (match @found { None -> true, Some(_) -> false } && match @cur { Nil -> false, _ -> true }) {
-                match @cur {
-                    Cons(d, r) -> {
-                        if (strEndsWith(d.ident, suffix) || defHasVariantSuffix(d, suffix) || defHasMethodSuffix(d, suffix)) {
-                            found <- Some(d)
-                        };
-                        cur <- r
-                    },
-                    Nil -> (),
-                }
-            };
-            @found
+            findMap(defs, (d: Def) ->
+                if (strEndsWith(d.ident, suffix) || defHasVariantSuffix(d, suffix) || defHasMethodSuffix(d, suffix)) Some(d) else None
+            )
         },
     }
 
-pub def lookupDefAtOffset(defs: List Def, fileId: Int, off: Int): Option Def = {
-    let cur = cell defs;
-    let found: Cell (Option Def) = cell None;
-    while (match @found { None -> true, Some(_) -> false } && match @cur { Nil -> false, _ -> true }) {
-        match @cur {
-            Cons(d, r) -> {
-                if (spanContains(d.dpos, fileId, off)) found <- Some(d);
-                cur <- r
-            },
-            Nil -> (),
-        }
-    };
-    @found
-}
+pub def lookupDefAtOffset(defs: List Def, fileId: Int, off: Int): Option Def =
+    findMap(defs, (d: Def) -> if (spanContains(d.dpos, fileId, off)) Some(d) else None)
 
-pub def lookupLocalBind(locals: List LocalBind, name: String): Option LocalBind = match locals {
-    Nil -> None,
-    Cons(lb, r) -> if (lb.lbName == name) Some(lb) else lookupLocalBind(r, name),
-}
+pub def lookupLocalBind(locals: List LocalBind, name: String): Option LocalBind =
+    findMap(locals, (lb: LocalBind) -> if (lb.lbName == name) Some(lb) else None)
 
 pub def docForDef(files: Vec SourceFile, d: Def): String =
     match getSourceFileFromVec(files, d.dpos.fileId) {
@@ -512,30 +374,12 @@ pub def docForDef(files: Vec SourceFile, d: Def): String =
         None -> "",
     }
 
-pub def findParsedDefByName(items: List ModuleItem, name: String): Option Def = {
-    let cur = cell items;
-    let found: Cell (Option Def) = cell None;
-    while (match @found { None -> true, Some(_) -> false } && match @cur { Nil -> false, _ -> true }) {
-        match @cur {
-            Cons(ModDef(_, d), r) -> {
-                if (d.ident == name || defHasVariant(d, name) || defHasMethod(d, name)) {
-                    found <- Some(d)
-                };
-                cur <- r
-            },
-            Cons(ModSub(_, _, subItems, _), r) -> {
-                match findParsedDefByName(subItems, name) {
-                    Some(sd) -> found <- Some(sd),
-                    None -> (),
-                };
-                cur <- r
-            },
-            Cons(_, r) -> cur <- r,
-            Nil -> (),
-        }
-    };
-    @found
-}
+pub def findParsedDefByName(items: List ModuleItem, name: String): Option Def =
+    findMap(items, item -> match item {
+        ModDef(_, d) -> if (d.ident == name || defHasVariant(d, name) || defHasMethod(d, name)) Some(d) else None,
+        ModSub(_, _, subItems, _) -> findParsedDefByName(subItems, name),
+        _ -> None,
+    })
 
 // ============================================================================
 // Inlay Hints (`textDocument/inlayHint`)
@@ -561,22 +405,9 @@ pub def hasColonBeforeEq(src: String, startOff: Int, endOff: Int): Bool = {
     @foundColon
 }
 
-pub def moduleItemsExportName(items: List ModuleItem, symName: String): Bool = {
-    let cur = cell items;
-    let found = cell false;
-    while (!@found && match @cur { Nil -> false, _ -> true }) {
-        match @cur {
-            Cons(ModDef(vis, d), r) -> {
-                if (isPublicVis(vis)) {
-                    if (d.ident == symName || defHasVariant(d, symName) || defHasMethod(d, symName)) {
-                        found <- true
-                    }
-                };
-                cur <- r
-            },
-            Cons(_, r) -> cur <- r,
-            Nil -> (),
-        }
-    };
-    @found
-}
+pub def moduleItemsExportName(items: List ModuleItem, symName: String): Bool =
+    any(items, item -> match item {
+        ModDef(vis, d) ->
+            isPublicVis(vis) && (d.ident == symName || defHasVariant(d, symName) || defHasMethod(d, symName)),
+        _ -> false,
+    })

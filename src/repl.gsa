@@ -6,26 +6,27 @@
 // - OCaml-style type-directed value printing without requiring `Show` instances.
 // - Supports `:type`, `:info`, `:doc`, `:load`, `:reload`, `:env`, `:reset`, `:help`, `:quit`.
 
-use std.control.{Foldable, forEach, foldl, any, all, findMap, contains}
+use std.control.{forEach, foldl, any, all, findMap, contains}
 use std.option.{Option, Some, None}
 use std.result.{Result, Ok, Err}
 use std.list.{listRev, listAppend, listLen, listMap, listFilter}
 use std.hash.Hash
-use std.map.{Map, mapNew, mapGet, mapInsert, mapContains, mapIsEmpty, mapKeys, mapEntries}
+use std.map.{Map, mapNew, mapGet, mapInsert, mapRemove, mapContains, mapIsEmpty, mapKeys, mapEntries}
 use std.buf.{StringBuf, bufNew, bufPushStr, bufPushByte, bufToString}
+use std.char.{isDigitByte, isIdentContByte, isSpaceByte}
 use std.str.{strStartsWith, strEndsWith, strContains, strTrim, strIndexOfByte, strSplitChar, strJoin, intToStr, i64ToStr}
 use sys.fs.readFile
 use sys.io.{print, eprintLn, readLine}
 use ast.{
     Type, TyVoid, TyVar, TyCon, TyArr, TyTuple, TyComp,
     Def, DefAttr, AttrCtor, Scheme, ConstraintSpec, MkConstraint, ScmPolyConstrained, ItForm, ItExtern, ItAlg, ItConcept, VariantDef, MethodDecl, ModuleItem, ModDef, ModUse, ModSub,
-    Visibility, VisPublic, UseItem, UseSingle, UseMulti, UseGlob, UseAlias, UseSpec, useSpecLocalName, decodeOpName,
-    Form, Expr, LitInt, BinOp, OpAdd, OpSub, OpMul, OpDiv, OpRem, OpAnd, OpOr, OpBitAnd, OpBitOr, OpBitXor, OpShl, OpShr, OpUshr, OpEq, OpNe, OpLt, OpLe, OpGt, OpGe, UnOp, UnNeg, UnBitNot, ExLit, ExVar, ExTuple, ExStructInit, ExList, ExBlock, ExApply, ExAbs,
+    VisPublic, UseSingle, UseMulti, UseGlob, UseAlias, UseSpec, useSpecLocalName, decodeOpName,
+    Form, LitInt, BinOp, OpAdd, OpSub, OpMul, OpDiv, OpRem, OpAnd, OpOr, OpBitAnd, OpBitOr, OpBitXor, OpShl, OpShr, OpUshr, OpEq, OpNe, OpLt, OpLe, OpGt, OpGe, UnOp, UnNeg, UnBitNot, ExLit, ExVar, ExTuple, ExStructInit, ExList, ExBlock, ExApply, ExAbs,
     ExBin, ExUn, ExLet, ExIf, ExWhile, ExMatch, ExField, ExTry, ExContract, ExLoopContract,
     Pattern, PatVar, PatWild, PatLit, PatTuple, PatCtor, PatStruct, MatchArm, VarDecl,
     schemeBody, prettyType,
-    patBindsName,
-    Plate, eachChild, anyChild, mapChildren
+    patBindsName, patBoundNames,
+    eachChild, anyChild, mapChildren
 }
 use stdlib_bundle.builtinModuleSource
 use parser.{parseFileModule}
@@ -39,7 +40,7 @@ use diag.{diagReset, isFormattedDiag}
 use doc.cmdDoc
 use interp.{
     Val, VUnit, VTuple, VClosure, InterpErr, InterpRuntimeErr, InterpExit, InterpUnsupportedExtern,
-    newInterpStateWithEnv, initInterpGlobals, runInterpCtors, sortCtorsByPrio, evalFnCall, formatVal, valContainsMutable, defaultValTypeIfVar, collectValClosureNames
+    newInterpStateWithEnv, initInterpGlobals, sortCtorsByPrio, evalFnCall, formatVal, valContainsMutable, collectValClosureNames
 }
 
 pub data ReplSession {
@@ -150,60 +151,41 @@ pub def newReplSession(
     }
 }
 
-def isIdentCharByte(b: Int): Bool =
-    (b >= 97 && b <= 122) || (b >= 65 && b <= 90) || (b >= 48 && b <= 57) || b == 95
-
 def startsWithKeyword(s: String, kw: String): Bool =
     if (!strStartsWith(s, kw)) false
     else {
         let klen = strLen(kw);
-        if (strLen(s) == klen) true
-        else !isIdentCharByte(strByteAt(s, klen))
+        strLen(s) == klen || !isIdentContByte(strByteAt(s, klen))
     }
 
 def isTopDeclInput(s: String): Bool =
-    startsWithKeyword(s, "def")
-    || startsWithKeyword(s, "pub")
-    || startsWithKeyword(s, "data")
-    || startsWithKeyword(s, "type")
-    || startsWithKeyword(s, "concept")
-    || startsWithKeyword(s, "instance")
-    || startsWithKeyword(s, "extern")
-    || startsWithKeyword(s, "verified")
+    any(["def", "pub", "data", "type", "concept", "instance", "extern", "verified"], kw -> startsWithKeyword(s, kw))
 
 def extractIdentPrefix(s: String): Option String = {
     let n = strLen(s);
     let i = cell 0;
-    while (@i < n && isIdentCharByte(strByteAt(s, @i))) {
-        i <- @i + 1
-    };
+    while (@i < n && isIdentContByte(strByteAt(s, @i))) { i <- @i + 1 };
     let endIdx = @i;
     if (endIdx > 0) Some(strSlice(s, 0, endIdx)) else None
 }
 
 def extractDefName(s: String): Option String = {
-    let rest0 =
-        if (startsWithKeyword(s, "pub")) strTrim(strSlice(s, 3, strLen(s)))
-        else s;
-    let rest1 =
-        if (startsWithKeyword(rest0, "verified")) strTrim(strSlice(rest0, 8, strLen(rest0)))
-        else rest0;
+    let rest0 = if (startsWithKeyword(s, "pub")) strTrim(strSlice(s, 3, strLen(s))) else s;
+    let rest1 = if (startsWithKeyword(rest0, "verified")) strTrim(strSlice(rest0, 8, strLen(rest0))) else rest0;
     if (!startsWithKeyword(rest1, "def")) None
     else extractIdentPrefix(strTrim(strSlice(rest1, 3, strLen(rest1))))
 }
 
 def extractTypeDeclName(s: String): Option String = {
-    let rest0 =
-        if (startsWithKeyword(s, "pub")) strTrim(strSlice(s, 3, strLen(s)))
-        else s;
-    if (startsWithKeyword(rest0, "data")) {
-        extractIdentPrefix(strTrim(strSlice(rest0, 4, strLen(rest0))))
-    } else if (startsWithKeyword(rest0, "type")) {
+    let rest0 = if (startsWithKeyword(s, "pub")) strTrim(strSlice(s, 3, strLen(s))) else s;
+    if (startsWithKeyword(rest0, "data") || startsWithKeyword(rest0, "type")) {
         extractIdentPrefix(strTrim(strSlice(rest0, 4, strLen(rest0))))
     } else None
 }
 
-def hasTopLevelInKeyword(s: String): Bool = {
+/// Shared lexical scanner for comments, string/char literals, and delimiter balance.
+/// Returns `(foundTopLevelIn, needsMoreInput)`.
+def scanReplLexical(s: String, stopOnTopIn: Bool): (Bool, Bool) = {
     let n = strLen(s);
     let i = cell 0;
     let depth = cell 0;
@@ -212,8 +194,9 @@ def hasTopLevelInKeyword(s: String): Bool = {
     let inLineComment = cell false;
     let inStr = cell false;
     let inChar = cell false;
-    let found = cell false;
-    while (@i < n && !@found) {
+    let foundIn = cell false;
+    let wordBoundary = (pos: Int) -> pos < 0 || pos >= n || !isIdentContByte(strByteAt(s, pos));
+    while (@i < n && !(stopOnTopIn && @foundIn)) {
         let idx = @i;
         let b = strByteAt(s, idx);
         if (@inLineComment) {
@@ -221,70 +204,43 @@ def hasTopLevelInKeyword(s: String): Bool = {
             i <- idx + 1
         } else if (@blockCommentDepth > 0) {
             if (b == 47 && idx + 1 < n && strByteAt(s, idx + 1) == 42) {
-                blockCommentDepth <- @blockCommentDepth + 1;
-                i <- idx + 2
+                blockCommentDepth <- @blockCommentDepth + 1; i <- idx + 2
             } else if (b == 42 && idx + 1 < n && strByteAt(s, idx + 1) == 47) {
-                blockCommentDepth <- @blockCommentDepth - 1;
-                i <- idx + 2
-            } else {
-                i <- idx + 1
-            }
+                blockCommentDepth <- @blockCommentDepth - 1; i <- idx + 2
+            } else i <- idx + 1
         } else if (@inStr) {
             if (b == 92 && idx + 1 < n) i <- idx + 2
-            else {
-                if (b == 34) inStr <- false;
-                i <- idx + 1
-            }
+            else { if (b == 34) inStr <- false; i <- idx + 1 }
         } else if (@inChar) {
             if (b == 92 && idx + 1 < n) i <- idx + 2
-            else {
-                if (b == 39) inChar <- false;
-                i <- idx + 1
-            }
+            else { if (b == 39) inChar <- false; i <- idx + 1 }
         } else if (b == 47 && idx + 1 < n && strByteAt(s, idx + 1) == 47) {
-            inLineComment <- true;
-            i <- idx + 2
+            inLineComment <- true; i <- idx + 2
         } else if (b == 47 && idx + 1 < n && strByteAt(s, idx + 1) == 42) {
-            blockCommentDepth <- 1;
-            i <- idx + 2
+            blockCommentDepth <- 1; i <- idx + 2
         } else if (b == 34) {
-            inStr <- true;
-            i <- idx + 1
+            inStr <- true; i <- idx + 1
         } else if (b == 39) {
-            inChar <- true;
-            i <- idx + 1
+            inChar <- true; i <- idx + 1
         } else if (b == 40 || b == 91 || b == 123) {
-            depth <- @depth + 1;
-            i <- idx + 1
+            depth <- @depth + 1; i <- idx + 1
         } else if (b == 41 || b == 93 || b == 125) {
-            depth <- @depth - 1;
-            i <- idx + 1
+            depth <- @depth - 1; i <- idx + 1
+        } else if (stopOnTopIn && @depth == 0 && b == 108 && idx + 3 <= n && strSlice(s, idx, idx + 3) == "let" && wordBoundary(idx - 1) && wordBoundary(idx + 3)) {
+            letDepth <- @letDepth + 1; i <- idx + 3
+        } else if (stopOnTopIn && @depth == 0 && b == 105 && idx + 1 < n && strByteAt(s, idx + 1) == 110 && wordBoundary(idx - 1) && wordBoundary(idx + 2)) {
+            if (@letDepth > 0) letDepth <- @letDepth - 1 else foundIn <- true;
+            i <- idx + 2
         } else {
-            if (@depth == 0 && b == 108 && idx + 3 <= n && strSlice(s, idx, idx + 3) == "let") {
-                let prevOk = if (idx == 0) true else !isIdentCharByte(strByteAt(s, idx - 1));
-                let nextOk = if (idx + 3 >= n) true else !isIdentCharByte(strByteAt(s, idx + 3));
-                if (prevOk && nextOk) {
-                    letDepth <- @letDepth + 1;
-                    i <- idx + 3
-                } else i <- idx + 1
-            } else if (@depth == 0 && b == 105 && idx + 1 < n && strByteAt(s, idx + 1) == 110) {
-                let prevOk = if (idx == 0) true else !isIdentCharByte(strByteAt(s, idx - 1));
-                let nextOk = if (idx + 2 >= n) true else !isIdentCharByte(strByteAt(s, idx + 2));
-                if (prevOk && nextOk) {
-                    if (@letDepth > 0) {
-                        letDepth <- @letDepth - 1;
-                        i <- idx + 2
-                    } else {
-                        found <- true;
-                        i <- idx + 2
-                    }
-                } else i <- idx + 1
-            } else {
-                i <- idx + 1
-            }
+            i <- idx + 1
         }
     };
-    @found
+    (@foundIn, @depth > 0 || @inStr || @blockCommentDepth > 0)
+}
+
+def hasTopLevelInKeyword(s: String): Bool = {
+    let (found, _) = scanReplLexical(s, true);
+    found
 }
 
 /// Parse a simple top-level `let <ident> [: <ty>] = <rhs>` binding (excluding `let ... in ...`).
@@ -292,29 +248,24 @@ def parseSimpleReplLet(s: String): Option (String, Option String, String) =
     if (!startsWithKeyword(s, "let")) None
     else {
         let afterLet = strTrim(strSlice(s, 3, strLen(s)));
-        let n = strLen(afterLet);
-        let i = cell 0;
-        while (@i < n && isIdentCharByte(strByteAt(afterLet, @i))) {
-            i <- @i + 1
-        };
-        let nameEnd = @i;
-        if (nameEnd == 0) None
-        else {
-            let name = strSlice(afterLet, 0, nameEnd);
-            let rest = strTrim(strSlice(afterLet, nameEnd, n));
-            if (strStartsWith(rest, "=")) {
-                let rhs = strTrim(strSlice(rest, 1, strLen(rest)));
-                if (strLen(rhs) > 0 && !strStartsWith(rhs, "=") && !hasTopLevelInKeyword(rhs)) Some((name, None, rhs)) else None
-            } else if (strStartsWith(rest, ":")) {
-                match strIndexOfByte(rest, 61, 1) {
-                    Some(eqIdx) -> {
-                        let tyAnn = strTrim(strSlice(rest, 1, eqIdx));
-                        let rhs = strTrim(strSlice(rest, eqIdx + 1, strLen(rest)));
-                        if (strLen(tyAnn) > 0 && strLen(rhs) > 0 && !hasTopLevelInKeyword(rhs)) Some((name, Some(tyAnn), rhs)) else None
-                    },
-                    None -> None,
-                }
-            } else None
+        match extractIdentPrefix(afterLet) {
+            None -> None,
+            Some(name) -> {
+                let rest = strTrim(strSlice(afterLet, strLen(name), strLen(afterLet)));
+                if (strStartsWith(rest, "=")) {
+                    let rhs = strTrim(strSlice(rest, 1, strLen(rest)));
+                    if (strLen(rhs) > 0 && !strStartsWith(rhs, "=") && !hasTopLevelInKeyword(rhs)) Some((name, None, rhs)) else None
+                } else if (strStartsWith(rest, ":")) {
+                    match strIndexOfByte(rest, 61, 1) {
+                        Some(eqIdx) -> {
+                            let tyAnn = strTrim(strSlice(rest, 1, eqIdx));
+                            let rhs = strTrim(strSlice(rest, eqIdx + 1, strLen(rest)));
+                            if (strLen(tyAnn) > 0 && strLen(rhs) > 0 && !hasTopLevelInKeyword(rhs)) Some((name, Some(tyAnn), rhs)) else None
+                        },
+                        None -> None,
+                    }
+                } else None
+            },
         }
     }
 
@@ -373,62 +324,8 @@ def formatReplTypeAnnot(ty: Type): String = match ty {
 
 /// Return true if REPL input has unclosed delimiters, unclosed string literal, or unclosed `/* ... */` block comment.
 def needsMoreReplInput(s: String): Bool = {
-    let n = strLen(s);
-    let i = cell 0;
-    let depth = cell 0;
-    let blockCommentDepth = cell 0;
-    let inStr = cell false;
-    let inChar = cell false;
-    let inLineComment = cell false;
-    while (@i < n) {
-        let idx = @i;
-        let b = strByteAt(s, idx);
-        if (@inLineComment) {
-            if (b == 10) inLineComment <- false;
-            i <- idx + 1
-        } else if (@blockCommentDepth > 0) {
-            if (b == 47 && idx + 1 < n && strByteAt(s, idx + 1) == 42) {
-                blockCommentDepth <- @blockCommentDepth + 1;
-                i <- idx + 2
-            } else if (b == 42 && idx + 1 < n && strByteAt(s, idx + 1) == 47) {
-                blockCommentDepth <- @blockCommentDepth - 1;
-                i <- idx + 2
-            } else {
-                i <- idx + 1
-            }
-        } else if (@inStr) {
-            if (b == 92 && idx + 1 < n) i <- idx + 2
-            else {
-                if (b == 34) inStr <- false;
-                i <- idx + 1
-            }
-        } else if (@inChar) {
-            if (b == 92 && idx + 1 < n) i <- idx + 2
-            else {
-                if (b == 39) inChar <- false;
-                i <- idx + 1
-            }
-        } else {
-            if (b == 47 && idx + 1 < n && strByteAt(s, idx + 1) == 47) {
-                inLineComment <- true;
-                i <- idx + 2
-            } else if (b == 47 && idx + 1 < n && strByteAt(s, idx + 1) == 42) {
-                blockCommentDepth <- 1;
-                i <- idx + 2
-            } else if (b == 34) {
-                inStr <- true;
-                i <- idx + 1
-            } else if (b == 39) {
-                inChar <- true;
-                i <- idx + 1
-            } else {
-                if (b == 40 || b == 91 || b == 123) depth <- @depth + 1
-                else if (b == 41 || b == 93 || b == 125) depth <- @depth - 1;
-                i <- idx + 1
-            }
-        }
-    };
-    @depth > 0 || @inStr || @blockCommentDepth > 0
+    let (_, more) = scanReplLexical(s, false);
+    more
 }
 
 def removeDeclByName(decls: List (Option String, String), target: String): List (Option String, String) =
@@ -467,13 +364,9 @@ def (Hash k) => cloneMap(src: Map k v): Map k v = {
     dst
 }
 
-def mapWithoutKey(m: Map String a, dropKey: String): Map String a = {
-    let out: Map String a = mapNew();
-    forEach(mapEntries(m), e -> {
-        let (k, v) = e;
-        if (k != dropKey) mapInsert(out, k, v)
-    });
-    out
+def (Hash k) => mapDelete(m: Map k v, key: k): Void = {
+    let _ = mapRemove(m, key);
+    ()
 }
 
 def typeContainsMutableDepth(adtReg: Map String AdtInfo, ty: Type, visited: List String, depth: Int): Bool =
@@ -502,7 +395,7 @@ def stripLeadingCommentsAndWs(s: String): String = {
     while (@i < n && @keep) {
         let idx = @i;
         let b = strByteAt(s, idx);
-        if (b == 32 || b == 9 || b == 10 || b == 13) {
+        if (isSpaceByte(b)) {
             i <- idx + 1
         } else if (b == 47 && idx + 1 < n && strByteAt(s, idx + 1) == 47) {
             i <- idx + 2;
@@ -783,12 +676,11 @@ def findPkgSpecById(sess: ReplSession, pkgId: String): Option PkgSpec =
     if (sess.rsRootSpec.pkgId == pkgId) Some(sess.rsRootSpec)
     else findMap(sess.rsExtSpecs, (ps: PkgSpec) -> if (ps.pkgId == pkgId) Some(ps) else None)
 
-def lookupDepPkgSpec(sess: ReplSession, deps: List (String, String), alias: String): Option PkgSpec = match deps {
-    Nil -> None,
-    Cons((al, pid), r) ->
-        if (al == alias) findPkgSpecById(sess, pid)
-        else lookupDepPkgSpec(sess, r, alias),
-}
+def lookupDepPkgSpec(sess: ReplSession, deps: List (String, String), alias: String): Option PkgSpec =
+    findMap(deps, (e: (String, String)) -> {
+        let (al, pid) = e;
+        if (al == alias) findPkgSpecById(sess, pid) else None
+    })
 
 def tryReadPkgRootSource(ps: PkgSpec): Option String =
     match tryReadModPathFromRoots(ps.srcRoots, [ps.pkgName]) {
@@ -1135,15 +1027,14 @@ def checkReplSource(sess: ReplSession, src: String): Result infer.InferOutput St
     inferProgram(rawDefs)
 }
 
-def findDefSchemeInDefs(defs: List Def, name: String): Option Scheme = match defs {
-    Nil -> None,
-    Cons(d, r) ->
+def findDefSchemeInDefs(defs: List Def, name: String): Option Scheme =
+    findMap(defs, (d: Def) ->
         if (d.ident == name) match d.item {
             ItForm(f) -> Some(f.ty),
             ItExtern(_, scm, _, _) -> Some(scm),
-            _ -> findDefSchemeInDefs(r, name),
-        } else findDefSchemeInDefs(r, name),
-}
+            _ -> None,
+        } else None
+    )
 
 def nextReplEvalName(sess: ReplSession): String = {
     let s = @sess.rsStep + 1;
@@ -1198,11 +1089,11 @@ def extractAllDefNamesFromSource(src: String): List String =
 def dropGlobalsByNames(sess: ReplSession, names: List String): Void = {
     let vars = @sess.rsVars;
     forEach(names, nm -> {
-        sess.rsRanCtors <- mapWithoutKey(@sess.rsRanCtors, nm);
+        mapDelete(@sess.rsRanCtors, nm);
         if (!isLiveVarName(vars, nm)) {
-            sess.rsGlobals <- mapWithoutKey(@sess.rsGlobals, nm);
-            sess.rsGlobalTypes <- mapWithoutKey(@sess.rsGlobalTypes, nm);
-            sess.rsAbsEnv <- mapWithoutKey(@sess.rsAbsEnv, nm)
+            mapDelete(@sess.rsGlobals, nm);
+            mapDelete(@sess.rsGlobalTypes, nm);
+            mapDelete(@sess.rsAbsEnv, nm)
         }
     })
 }
@@ -1229,8 +1120,7 @@ def invalidateStaleTypedGlobals(sess: ReplSession, prog: core.CoreProgram): Void
         if (!isLiveVarName(vars, g.gvName)) {
             let curTy = prettyType(g.gvTy);
             match mapGet(gtypes, g.gvName) {
-                Some(oldTy) if (oldTy != curTy) ->
-                    sess.rsGlobals <- mapWithoutKey(@sess.rsGlobals, g.gvName),
+                Some(oldTy) if (oldTy != curTy) -> mapDelete(@sess.rsGlobals, g.gvName),
                 _ -> (),
             }
         }
@@ -1662,19 +1552,11 @@ def pinImportedAliasesInLoadedSource(sess: ReplSession, content: String, fileDef
     }
 }
 
-def hasAnyNonVarType(ts: List Type): Bool = match ts {
-    Nil -> false,
-    Cons(TyVar(_), r) -> hasAnyNonVarType(r),
-    Cons(_, _) -> true,
-}
+def hasAnyNonVarType(ts: List Type): Bool =
+    any(ts, t -> match t { TyVar(_) -> false, _ -> true })
 
-def prefixConstraintsVars(cs: List ConstraintSpec, pref: String): List ConstraintSpec = match cs {
-    Nil -> Nil,
-    Cons(c, r) -> Cons(
-        MkConstraint { conceptName: c.conceptName, typeArgs: prefixTyVarsList(c.typeArgs, pref) },
-        prefixConstraintsVars(r, pref)
-    ),
-}
+def prefixConstraintsVars(cs: List ConstraintSpec, pref: String): List ConstraintSpec =
+    listMap(cs, (c: ConstraintSpec) -> MkConstraint { conceptName: c.conceptName, typeArgs: prefixTyVarsList(c.typeArgs, pref) })
 
 def applyReplSubType(ty: Type, sub: Map String Type, depth: Int): Type =
     if (depth > 32) ty
@@ -1683,21 +1565,11 @@ def applyReplSubType(ty: Type, sub: Map String Type, depth: Int): Type =
             Some(t2) -> applyReplSubType(t2, sub, depth + 1),
             None -> ty,
         },
-        TyTuple(es) -> TyTuple(applyReplSubTypeList(es, sub, depth + 1)),
-        TyArr(m, ps, r) -> TyArr(applyReplSubType(m, sub, depth + 1), applyReplSubTypeList(ps, sub, depth + 1), applyReplSubType(r, sub, depth + 1)),
-        TyComp(b, a) -> TyComp(applyReplSubType(b, sub, depth + 1), applyReplSubType(a, sub, depth + 1)),
-        _ -> ty,
+        _ -> mapChildren(ty, c -> applyReplSubType(c, sub, depth + 1)),
     }
 
-def applyReplSubTypeList(ts: List Type, sub: Map String Type, depth: Int): List Type = match ts {
-    Nil -> Nil,
-    Cons(t, r) -> Cons(applyReplSubType(t, sub, depth), applyReplSubTypeList(r, sub, depth)),
-}
-
-def wrapConstraintsWithDepth(cs: List ConstraintSpec, d: Int): List (ConstraintSpec, Int) = match cs {
-    Nil -> Nil,
-    Cons(c, r) -> Cons((c, d), wrapConstraintsWithDepth(r, d)),
-}
+def wrapConstraintsWithDepth(cs: List ConstraintSpec, d: Int): List (ConstraintSpec, Int) =
+    listMap(cs, c -> (c, d))
 
 def solveWeakConstraintsCollect(
     cs: List (ConstraintSpec, Int),
@@ -1961,45 +1833,6 @@ def absApplyBranchMap(m: Map String AbsStoreUndo, weak: Bool, undoRev: Cell (Lis
             },
         }
     })
-
-def absMergeIfStoreMaps(
-    tMap: Map String AbsStoreUndo,
-    eMap: Map String AbsStoreUndo,
-    inBranch: Bool,
-    undoRev: Cell (List AbsStoreUndo)
-): Void = {
-    forEach(mapEntries(tMap), e -> {
-        let (k, uT) = e;
-        match (uT, mapGet(eMap, k)) {
-            (UndoAbsCell(id, c, vT), Some(UndoAbsCell(_, _, vE))) -> {
-                let merged = absJoinTwo(vT, vE);
-                let nextV = if (inBranch) absJoinTwo(@c, merged) else merged;
-                absSetCellWithUndo(id, c, nextV, undoRev)
-            },
-            (UndoAbsArr(id, c, stT), Some(UndoAbsArr(_, _, stE))) -> {
-                let merged = absJoinArrStates(stT, stE);
-                let nextV = if (inBranch) absJoinArrStates(@c, merged) else merged;
-                absSetArrWithUndo(id, c, nextV, undoRev)
-            },
-            (UndoAbsCell(id, c, vT), None) ->
-                absSetCellWithUndo(id, c, absJoinTwo(@c, vT), undoRev),
-            (UndoAbsArr(id, c, stT), None) ->
-                absSetArrWithUndo(id, c, absJoinArrStates(@c, stT), undoRev),
-            _ -> (),
-        }
-    });
-    forEach(mapEntries(eMap), e -> {
-        let (k, uE) = e;
-        if (!mapContains(tMap, k)) {
-            match uE {
-                UndoAbsCell(id, c, vE) ->
-                    absSetCellWithUndo(id, c, absJoinTwo(@c, vE), undoRev),
-                UndoAbsArr(id, c, stE) ->
-                    absSetArrWithUndo(id, c, absJoinArrStates(@c, stE), undoRev),
-            }
-        }
-    })
-}
 
 def absMergeMatchStoreMaps(
     armMaps: List (Map String AbsStoreUndo),
@@ -2440,16 +2273,8 @@ def isIrrefutablePat(adtReg: Map String AdtInfo, scrTy: Type, p: Pattern): Bool 
     _ -> false,
 }
 
-def collectPatVarNamesInto(p: Pattern, out: Map String Bool): Void = match p {
-    PatVar(nm, _) -> mapInsert(out, nm, true),
-    PatTuple(ps) -> forEach(ps, h -> collectPatVarNamesInto(h, out)),
-    PatCtor(_, ps) -> forEach(ps, h -> collectPatVarNamesInto(h, out)),
-    PatStruct(_, fs) -> forEach(fs, (entry: (String, Pattern, ast.Span, Bool)) -> {
-        let (_, fp, _, _) = entry;
-        collectPatVarNamesInto(fp, out)
-    }),
-    _ -> (),
-}
+def collectPatVarNamesInto(p: Pattern, out: Map String Bool): Void =
+    forEach(patBoundNames(p, Nil), nm -> mapInsert(out, nm, true))
 
 def splitTypeHeadAndArgs(ty: Type): (Option String, List Type) = {
     let argsRev: Cell (List Type) = cell Nil;
@@ -2517,30 +2342,33 @@ def absZeroValForType(adtReg: Map String AdtInfo, ty: Type, depth: Int): AbsAmbi
 def absArgListHasAmbigFlag(argVals: List AbsAmbigVal, weakVars: Map String Bool): Bool =
     any(argVals, av -> absValHasAmbigFlag(av, weakVars, 0))
 
-def binOpToConceptSpec(op: BinOp, lTy: Type, rTy: Type, resTy: Type): Option ConstraintSpec = match op {
-    OpAdd -> Some(MkConstraint { conceptName: "Add", typeArgs: [lTy, rTy, resTy] }),
-    OpSub -> Some(MkConstraint { conceptName: "Sub", typeArgs: [lTy, rTy, resTy] }),
-    OpMul -> Some(MkConstraint { conceptName: "Mul", typeArgs: [lTy, rTy, resTy] }),
-    OpDiv -> Some(MkConstraint { conceptName: "Div", typeArgs: [lTy, rTy, resTy] }),
-    OpRem -> Some(MkConstraint { conceptName: "Rem", typeArgs: [lTy] }),
-    OpBitAnd -> Some(MkConstraint { conceptName: "BitAnd", typeArgs: [lTy] }),
-    OpBitOr -> Some(MkConstraint { conceptName: "BitOr", typeArgs: [lTy] }),
-    OpBitXor -> Some(MkConstraint { conceptName: "BitXor", typeArgs: [lTy] }),
-    OpShl -> Some(MkConstraint { conceptName: "Shl", typeArgs: [lTy] }),
-    OpShr -> Some(MkConstraint { conceptName: "Shr", typeArgs: [lTy] }),
-    OpUshr -> Some(MkConstraint { conceptName: "Ushr", typeArgs: [lTy] }),
-    OpEq -> Some(MkConstraint { conceptName: "Eq", typeArgs: [lTy] }),
-    OpNe -> Some(MkConstraint { conceptName: "Eq", typeArgs: [lTy] }),
-    OpLt -> Some(MkConstraint { conceptName: "Ord", typeArgs: [lTy] }),
-    OpLe -> Some(MkConstraint { conceptName: "Ord", typeArgs: [lTy] }),
-    OpGt -> Some(MkConstraint { conceptName: "Ord", typeArgs: [lTy] }),
-    OpGe -> Some(MkConstraint { conceptName: "Ord", typeArgs: [lTy] }),
-    _ -> None,
+def binOpConceptMethod(op: BinOp, lTy: Type, rTy: Type, resTy: Type): Option (ConstraintSpec, String) = {
+    let mk = (cn: String, args: List Type, m: String) -> Some((MkConstraint { conceptName: cn, typeArgs: args }, m));
+    match op {
+        OpAdd -> mk("Add", [lTy, rTy, resTy], "$op$plus"),
+        OpSub -> mk("Sub", [lTy, rTy, resTy], "$op$minus"),
+        OpMul -> mk("Mul", [lTy, rTy, resTy], "$op$star"),
+        OpDiv -> mk("Div", [lTy, rTy, resTy], "$op$slash"),
+        OpRem -> mk("Rem", [lTy], "$op$rem"),
+        OpBitAnd -> mk("BitAnd", [lTy], "$op$amp"),
+        OpBitOr -> mk("BitOr", [lTy], "$op$bar"),
+        OpBitXor -> mk("BitXor", [lTy], "$op$caret"),
+        OpShl -> mk("Shl", [lTy], "$op$lt_lt"),
+        OpShr -> mk("Shr", [lTy], "$op$gt_gt"),
+        OpUshr -> mk("Ushr", [lTy], "$op$gt_gt_gt"),
+        OpEq -> mk("Eq", [lTy], "eq"),
+        OpNe -> mk("Eq", [lTy], "eq"),
+        OpLt -> mk("Ord", [lTy], "compare"),
+        OpLe -> mk("Ord", [lTy], "compare"),
+        OpGt -> mk("Ord", [lTy], "compare"),
+        OpGe -> mk("Ord", [lTy], "compare"),
+        _ -> None,
+    }
 }
 
-def unOpToConceptSpec(op: UnOp, eTy: Type): Option ConstraintSpec = match op {
-    UnNeg -> Some(MkConstraint { conceptName: "Neg", typeArgs: [eTy] }),
-    UnBitNot -> Some(MkConstraint { conceptName: "BitNot", typeArgs: [eTy] }),
+def unOpConceptMethod(op: UnOp, eTy: Type): Option (ConstraintSpec, String) = match op {
+    UnNeg -> Some((MkConstraint { conceptName: "Neg", typeArgs: [eTy] }, "neg")),
+    UnBitNot -> Some((MkConstraint { conceptName: "BitNot", typeArgs: [eTy] }, "$op$tilde")),
     _ -> None,
 }
 
@@ -2643,37 +2471,7 @@ def absApplyBuiltin(
         }
     } else (false, AbsOther, false)
 
-def isTypeListConcrete(ts: List Type): Bool = match ts {
-    Nil -> true,
-    Cons(t, r) -> isTypeConcrete(t) && isTypeListConcrete(r),
-}
-
-def binOpToMethodName(op: BinOp): Option String = match op {
-    OpAdd -> Some("$op$plus"),
-    OpSub -> Some("$op$minus"),
-    OpMul -> Some("$op$star"),
-    OpDiv -> Some("$op$slash"),
-    OpRem -> Some("$op$rem"),
-    OpBitAnd -> Some("$op$amp"),
-    OpBitOr -> Some("$op$bar"),
-    OpBitXor -> Some("$op$caret"),
-    OpShl -> Some("$op$lt_lt"),
-    OpShr -> Some("$op$gt_gt"),
-    OpUshr -> Some("$op$gt_gt_gt"),
-    OpEq -> Some("eq"),
-    OpNe -> Some("eq"),
-    OpLt -> Some("compare"),
-    OpLe -> Some("compare"),
-    OpGt -> Some("compare"),
-    OpGe -> Some("compare"),
-    _ -> None,
-}
-
-def unOpToMethodName(op: UnOp): Option String = match op {
-    UnNeg -> Some("neg"),
-    UnBitNot -> Some("$op$tilde"),
-    _ -> None,
-}
+def isTypeListConcrete(ts: List Type): Bool = all(ts, isTypeConcrete)
 
 def resolveConcreteSpecMethodImpl(inf: infer.InferOutput, cName: String, targetTys: List Type, methodName: String): Option String =
     if (!isTypeListConcrete(targetTys)) None
@@ -2865,8 +2663,10 @@ def absEvalDead(f: Form, env: Map String AbsAmbigVal, ctx: AbsCtx, callDepth: In
     t
 }
 
-def absEvalFormSeq(
+def absEvalFormSeqFrom(
     es: List Form,
+    initDiv: Bool,
+    deadInBranch: Bool,
     env: Map String AbsAmbigVal,
     ctx: AbsCtx,
     inBranch: Bool,
@@ -2876,14 +2676,14 @@ def absEvalFormSeq(
     callDepth: Int
 ): (Bool, List AbsAmbigVal, Bool) = {
     let vsRev: Cell (List AbsAmbigVal) = cell Nil;
-    let div = cell false;
+    let div = cell initDiv;
     let deadUndo: Cell (List AbsStoreUndo) = cell Nil;
     let deadErr: Cell (List (Bool, AbsStoreUndo)) = cell Nil;
     let trig = any(es, e -> {
         let isDead = @div;
         let (tE, vE, dE) = absEvalAmbig(
             e, env, ctx,
-            if (isDead) true else inBranch,
+            if (isDead) deadInBranch else inBranch,
             if (isDead) false else canPreFail,
             if (isDead) deadUndo else undoRev,
             if (isDead) deadErr else errLogRev,
@@ -2899,6 +2699,18 @@ def absEvalFormSeq(
     let _ = absSnapshotAndRollbackUndo(@deadUndo);
     (trig, @vsRev, @div)
 }
+
+def absEvalFormSeq(
+    es: List Form,
+    env: Map String AbsAmbigVal,
+    ctx: AbsCtx,
+    inBranch: Bool,
+    canPreFail: Bool,
+    undoRev: Cell (List AbsStoreUndo),
+    errLogRev: Cell (List (Bool, AbsStoreUndo)),
+    callDepth: Int
+): (Bool, List AbsAmbigVal, Bool) =
+    absEvalFormSeqFrom(es, false, true, env, ctx, inBranch, canPreFail, undoRev, errLogRev, callDepth)
 
 def absEvalAmbig(
     f: Form,
@@ -2928,46 +2740,25 @@ def absEvalAmbig(
             let (tC, vC, dC) = absEvalAmbig(callee, env, ctx, inBranch, canPreFail, undoRev, errLogRev, callDepth);
             if (tC) (true, AbsOther, false)
             else {
-                let argValsRev: Cell (List AbsAmbigVal) = cell Nil;
-                let argDiv = cell dC;
-                let deadUndo: Cell (List AbsStoreUndo) = cell Nil;
-                let deadErr: Cell (List (Bool, AbsStoreUndo)) = cell Nil;
-                let argsMentionWeak = cell false;
-                let argTrig = any(args, (a: Form) -> {
-                    if (typeMentionsAnyKey(schemeBody(a.ty), ctx.acWeakVars)) argsMentionWeak <- true;
-                    let isDead = @argDiv;
-                    let (tA, vA, dA) = absEvalAmbig(
-                        a, env, ctx, inBranch,
-                        if (isDead) false else canPreFail,
-                        if (isDead) deadUndo else undoRev,
-                        if (isDead) deadErr else errLogRev,
-                        callDepth
-                    );
-                    if (tA) true
-                    else {
-                        if (dA) argDiv <- true;
-                        argValsRev <- Cons(vA, @argValsRev);
-                        false
-                    }
-                });
-                let _ = absSnapshotAndRollbackUndo(@deadUndo);
+                let argsMentionWeak = any(args, (a: Form) -> typeMentionsAnyKey(schemeBody(a.ty), ctx.acWeakVars));
+                let (argTrig, argValsRev, argDiv) = absEvalFormSeqFrom(args, dC, inBranch, env, ctx, inBranch, canPreFail, undoRev, errLogRev, callDepth);
                 let curTySub = @gAbsTySub;
                 let calleeTy = substWeakType(schemeBody(callee.ty), curTySub);
                 let calleeTyWeak = typeMentionsAnyKey(calleeTy, ctx.acWeakVars);
                 let callRetTy = substWeakType(schemeBody(f.ty), curTySub);
                 if (argTrig) (true, AbsOther, false)
-                else if (@argDiv) {
-                    let argVals = listRev(@argValsRev);
+                else if (argDiv) {
+                    let argVals = listRev(argValsRev);
                     let deadCallUndo: Cell (List AbsStoreUndo) = cell Nil;
                     let deadCallErr: Cell (List (Bool, AbsStoreUndo)) = cell Nil;
                     let (tPost, _, _) =
-                        if (isAbsCallable(vC)) absApplyVal(vC, argVals, args, callRetTy, calleeTyWeak, calleeTy, @argsMentionWeak, ctx, true, false, deadCallUndo, deadCallErr, callDepth)
+                        if (isAbsCallable(vC)) absApplyVal(vC, argVals, args, callRetTy, calleeTyWeak, calleeTy, argsMentionWeak, ctx, true, false, deadCallUndo, deadCallErr, callDepth)
                         else (false, AbsOther, false);
                     let _ = absSnapshotAndRollbackUndo(@deadCallUndo);
                     (tPost, AbsOther, true)
                 } else {
-                    let argVals = listRev(@argValsRev);
-                    if (isAbsCallable(vC)) absApplyVal(vC, argVals, args, callRetTy, calleeTyWeak, calleeTy, @argsMentionWeak, ctx, inBranch, canPreFail, undoRev, errLogRev, callDepth)
+                    let argVals = listRev(argValsRev);
+                    if (isAbsCallable(vC)) absApplyVal(vC, argVals, args, callRetTy, calleeTyWeak, calleeTy, argsMentionWeak, ctx, inBranch, canPreFail, undoRev, errLogRev, callDepth)
                     else { ctx.acMayFail <- true; (false, AbsOther, false) }
                 }
             }
@@ -3046,32 +2837,15 @@ def absEvalAmbig(
             else (false, foldl(vsRev, AbsOther, (acc, vE) -> AbsCons(vE, acc)), false)
         },
         ExStructInit(_, fs) -> {
-            let fm: Map String AbsAmbigVal = mapNew();
-            let div = cell false;
-            let deadUndo: Cell (List AbsStoreUndo) = cell Nil;
-            let deadErr: Cell (List (Bool, AbsStoreUndo)) = cell Nil;
-            let trig = any(fs, (entry: (String, Form)) -> {
-                let (fnm, fe) = entry;
-                let isDead = @div;
-                let (tF, vF, dF) = absEvalAmbig(
-                    fe, env, ctx,
-                    if (isDead) true else inBranch,
-                    if (isDead) false else canPreFail,
-                    if (isDead) deadUndo else undoRev,
-                    if (isDead) deadErr else errLogRev,
-                    callDepth
-                );
-                if (tF) true
-                else {
-                    if (dF) div <- true;
-                    mapInsert(fm, fnm, vF);
-                    false
-                }
-            });
-            let _ = absSnapshotAndRollbackUndo(@deadUndo);
+            let fExprs = listMap(fs, (entry: (String, Form)) -> { let (_, fe) = entry; fe });
+            let (trig, vsRev, div) = absEvalFormSeq(fExprs, env, ctx, inBranch, canPreFail, undoRev, errLogRev, callDepth);
             if (trig) (true, AbsOther, false)
-            else if (@div) (false, AbsOther, true)
-            else (false, AbsRecord(fm), false)
+            else if (div) (false, AbsOther, true)
+            else {
+                let fm: Map String AbsAmbigVal = mapNew();
+                insertCallParams(listMap(fs, (entry: (String, Form)) -> { let (fnm, _) = entry; fnm }), listRev(vsRev), fm);
+                (false, AbsRecord(fm), false)
+            }
         },
         ExField(e, fnm) -> {
             let (tE, vE, dE) = absEvalAmbig(e, env, ctx, inBranch, canPreFail, undoRev, errLogRev, callDepth);
@@ -3096,7 +2870,7 @@ def absEvalAmbig(
                     let eMap = absSnapshotMapAndRollbackUndo(@eUndo);
                     if (tE) (true, AbsOther, false)
                     else if (dT && dE) {
-                        absMergeIfStoreMaps(tMap, eMap, inBranch, undoRev);
+                        absMergeMatchStoreMaps([tMap, eMap], inBranch, undoRev);
                         (false, AbsOther, true)
                     } else if (dT) {
                         ctx.acMayFail <- true;
@@ -3107,7 +2881,7 @@ def absEvalAmbig(
                         absApplyBranchMap(tMap, inBranch, undoRev);
                         (false, vT, false)
                     } else {
-                        absMergeIfStoreMaps(tMap, eMap, inBranch, undoRev);
+                        absMergeMatchStoreMaps([tMap, eMap], inBranch, undoRev);
                         (false, absJoinTwo(vT, vE), false)
                     }
                 }
@@ -3216,8 +2990,8 @@ def absEvalAmbig(
                     if (tR) (true, AbsOther, false)
                     else if (isShortCircuit) (false, AbsOther, false)
                     else if (dR) (false, AbsOther, true)
-                    else match (@gAbsCurrentInf, binOpToConceptSpec(op, lTy, rTy, resTy), binOpToMethodName(op)) {
-                        (Some(inf), Some(spec), Some(mname)) -> match resolveConcreteSpecMethodImpl(inf, spec.conceptName, spec.typeArgs, mname) {
+                    else match (@gAbsCurrentInf, binOpConceptMethod(op, lTy, rTy, resTy)) {
+                        (Some(inf), Some((spec, mname))) -> match resolveConcreteSpecMethodImpl(inf, spec.conceptName, spec.typeArgs, mname) {
                             Some(implNm) -> absApplyTopFnByName(implNm, [vL, vR], [l, r], resTy, TyArr(TyVoid, [lTy, rTy], resTy), ctx, inBranch, canPreFail, undoRev, errLogRev, callDepth),
                             None -> (false, AbsOther, false),
                         },
@@ -3235,8 +3009,8 @@ def absEvalAmbig(
                 let (tE, vE, dE) = absEvalAmbig(e, env, ctx, inBranch, canPreFail, undoRev, errLogRev, callDepth);
                 if (tE) (true, AbsOther, false)
                 else if (dE) (false, AbsOther, true)
-                else match (@gAbsCurrentInf, unOpToConceptSpec(op, eTy), unOpToMethodName(op)) {
-                    (Some(inf), Some(spec), Some(mname)) -> match resolveConcreteSpecMethodImpl(inf, spec.conceptName, spec.typeArgs, mname) {
+                else match (@gAbsCurrentInf, unOpConceptMethod(op, eTy)) {
+                    (Some(inf), Some((spec, mname))) -> match resolveConcreteSpecMethodImpl(inf, spec.conceptName, spec.typeArgs, mname) {
                         Some(implNm) -> absApplyTopFnByName(implNm, [vE], [e], resTy, TyArr(TyVoid, [eTy], resTy), ctx, inBranch, canPreFail, undoRev, errLogRev, callDepth),
                         None -> (false, AbsOther, false),
                     },
@@ -3257,10 +3031,8 @@ def unwrapReplEvalBodyForm(f: Form): Form = match f.node {
     _ -> f,
 }
 
-def findConceptMethodScheme(ms: List (String, Scheme), target: String): Option Scheme = match ms {
-    Nil -> None,
-    Cons((nm, scm), r) -> if (nm == target) Some(scm) else findConceptMethodScheme(r, target),
-}
+def findConceptMethodScheme(ms: List (String, Scheme), target: String): Option Scheme =
+    findMap(ms, (entry: (String, Scheme)) -> { let (nm, scm) = entry; if (nm == target) Some(scm) else None })
 
 def pushIfWeakConstraint(spec: ConstraintSpec, outRev: Cell (List ConstraintSpec)): Void = {
     let (wCs, _) = splitWeakConstraints([spec]);
@@ -3337,14 +3109,17 @@ def collectFormConceptConstraintsInto(
     },
     ExBin(op, l, r) -> {
         forEach(
-            binOpToConceptSpec(op, substWeakType(schemeBody(l.ty), tvToWeak), substWeakType(schemeBody(r.ty), tvToWeak), substWeakType(schemeBody(f.ty), tvToWeak)),
-            spec -> pushIfWeakConstraint(spec, outRev)
+            binOpConceptMethod(op, substWeakType(schemeBody(l.ty), tvToWeak), substWeakType(schemeBody(r.ty), tvToWeak), substWeakType(schemeBody(f.ty), tvToWeak)),
+            (entry: (ConstraintSpec, String)) -> { let (spec, _) = entry; pushIfWeakConstraint(spec, outRev) }
         );
         collectFormConceptConstraintsInto(l, inf, tvToWeak, shadowed, outRev);
         collectFormConceptConstraintsInto(r, inf, tvToWeak, shadowed, outRev)
     },
     ExUn(op, e) -> {
-        forEach(unOpToConceptSpec(op, substWeakType(schemeBody(e.ty), tvToWeak)), spec -> pushIfWeakConstraint(spec, outRev));
+        forEach(unOpConceptMethod(op, substWeakType(schemeBody(e.ty), tvToWeak)), (entry: (ConstraintSpec, String)) -> {
+            let (spec, _) = entry;
+            pushIfWeakConstraint(spec, outRev)
+        });
         collectFormConceptConstraintsInto(e, inf, tvToWeak, shadowed, outRev)
     },
     ExContract(_, _) -> (),
@@ -3385,8 +3160,7 @@ def isAllAsciiDigits(s: String): Bool = {
         let ok = cell true;
         let i = cell 0;
         while (@ok && @i < n) {
-            let ch = strByteAt(s, @i);
-            if (ch < 48 || ch > 57) ok <- false;
+            if (!isDigitByte(strByteAt(s, @i))) ok <- false;
             i <- @i + 1
         };
         @ok
@@ -3401,11 +3175,8 @@ def isInternalReplDefName(nm: String): Bool =
     || (strStartsWith(nm, "__repl_cw_") && isAllAsciiDigits(strSlice(nm, 10, strLen(nm))))
     || (strStartsWith(nm, "__repl_uniq_") && isAllAsciiDigits(strSlice(nm, 12, strLen(nm))))
 
-def findDefCtorPrio(attrs: List DefAttr): Option Int = match attrs {
-    Nil -> None,
-    Cons(AttrCtor(p), _) -> Some(p),
-    Cons(_, r) -> findDefCtorPrio(r),
-}
+def findDefCtorPrio(attrs: List DefAttr): Option Int =
+    findMap(attrs, a -> match a { AttrCtor(p) -> Some(p), _ -> None })
 
 def analyzeReplDefAmbiguity(
     sess: ReplSession,
@@ -3569,9 +3340,6 @@ def applyWeakRefsToSession(sess: ReplSession, refs: List (Int, Type)): Void =
         },
     }
 
-def verifyActiveWeakConstraintsSatisfiable(sess: ReplSession, inf: infer.InferOutput): Result (List (Int, Type)) String =
-    verifyActiveWeakConstraintsWithExtra(sess, inf, Nil, false)
-
 def formatInterpErr(e: InterpErr): String = match e {
     InterpRuntimeErr(m) -> m,
     InterpExit(c) -> "exited with status " + intToStr(c),
@@ -3581,51 +3349,47 @@ def formatInterpErr(e: InterpErr): String = match e {
 def snapshotGlobalBindingCells(sess: ReplSession): Map String (Cell Type) =
     cloneMap(@sess.rsGlobalBindingCells)
 
+def checkReplExprWithWitnesses(
+    sess: ReplSession,
+    fnName: String,
+    retPart: String,
+    evalBody: String
+): Result (String, String, String, String, infer.InferOutput, List ConstraintSpec) String = {
+    let preamble = buildReplPreamble(sess, None, None);
+    let fullSrc = preamble + "def " + fnName + "()" + retPart + " = {\n" + evalBody + "\n}\n" + mainStubForSession(sess);
+    let inf0 = checkReplSource(sess, fullSrc)?;
+    let (cwDeclsEff, cwCallsEff, cwMainEff, infBase) = match buildWeakConstraintWitnessSnippets(sess, inf0) {
+        None -> ("", "", mainStubForSession(sess), inf0),
+        Some((cwDecls, cwCalls)) -> {
+            let cwMain = if (@sess.rsHasMain) "" else "def main(): Void = { let _ = " + fnName + "(); () }\n";
+            let fullSrc2 = preamble + cwDecls + "def " + fnName + "()" + retPart + " = {\nlet __repl_res = {\n" + evalBody + "\n};\n" + cwCalls + "__repl_res\n}\n" + cwMain;
+            let inf2 = checkReplSource(sess, fullSrc2)?;
+            (cwDecls, cwCalls, cwMain, inf2)
+        },
+    };
+    let exprCsBase = match findDefSchemeInDefs(infBase.defs, fnName) {
+        Some(ScmPolyConstrained(_, cs, _)) -> cs,
+        _ -> Nil,
+    };
+    let exprCs0 = listAppend(exprCsBase, collectDirectConceptConstraintsFromDef(sess, infBase, fnName));
+    Ok((preamble, cwDeclsEff, cwCallsEff, cwMainEff, infBase, exprCs0))
+}
+
 def evalReplExpr(
     sess: ReplSession,
     exprSrc: String,
     retAnnotOpt: Option String,
     expectedTupleArity: Int,
-    bindNamesOpt: Option (List String),
-    allowConstrainedLambda: Bool
-): Result (Option (Val, List ConstraintSpec, Type, core.CoreProgram, Map String Type), Type) String = {
+    bindNamesOpt: Option (List String)
+): Result (Val, List ConstraintSpec, Type, core.CoreProgram, Map String Type) String = {
     let fnName = nextReplEvalName(sess);
-    let preamble = buildReplPreamble(sess, None, None);
-    let retPart = match retAnnotOpt {
-        Some(ta) -> ": " + ta,
-        None -> "",
-    };
-    let buildFullSrc = (body: String) ->
-        preamble
-        + "def " + fnName + "()" + retPart + " = {\n" + body + "\n}\n"
-        + mainStubForSession(sess);
+    let retPart = match retAnnotOpt { Some(ta) -> ": " + ta, None -> "" };
     let evalBody = match bindNamesOpt {
         Some(Cons(varName, Nil)) if (varName != "_" && isPureLambdaExpr(exprSrc) && exprHasFreeSelfRef(exprSrc, varName)) ->
             "let " + varName + " = " + exprSrc + ";\n" + varName,
         _ -> exprSrc,
     };
-    let inf0 = checkReplSource(sess, buildFullSrc(evalBody))?;
-    let (cwDeclsEff, cwCallsEff, cwMainEff, infBase) = match buildWeakConstraintWitnessSnippets(sess, inf0) {
-        None -> ("", "", mainStubForSession(sess), inf0),
-        Some((cwDecls, cwCalls)) -> {
-            let cwMain =
-                if (@sess.rsHasMain) ""
-                else "def main(): Void = { let _ = " + fnName + "(); () }\n";
-            let fullSrc2 =
-                preamble
-                + cwDecls
-                + "def " + fnName + "()" + retPart + " = {\nlet __repl_res = {\n" + evalBody + "\n};\n" + cwCalls + "__repl_res\n}\n"
-                + cwMain;
-            let inf2 = checkReplSource(sess, fullSrc2)?;
-            (cwDecls, cwCalls, cwMain, inf2)
-        },
-    };
-    let fnBaseScmOpt = findDefSchemeInDefs(infBase.defs, fnName);
-    let exprCsBase = match fnBaseScmOpt {
-        Some(ScmPolyConstrained(_, cs, _)) -> cs,
-        _ -> Nil,
-    };
-    let exprCs0 = listAppend(exprCsBase, collectDirectConceptConstraintsFromDef(sess, infBase, fnName));
+    let (preamble, cwDeclsEff, cwCallsEff, cwMainEff, infBase, exprCs0) = checkReplExprWithWitnesses(sess, fnName, retPart, evalBody)?;
     let (rejectAmbig, absResVal, absStoreUpdates, absErrLog, absNewDefVals) = analyzeReplDefAmbiguity(sess, infBase, fnName, exprCs0);
     let uniqRefs = verifyActiveWeakConstraintsWithExtra(sess, infBase, exprCs0, rejectAmbig)?;
     let inf = match uniqRefs {
@@ -3647,158 +3411,134 @@ def evalReplExpr(
     sess.rsAdtReg <- inf.adtReg;
     let fnScmOpt = findDefSchemeInDefs(inf.defs, fnName);
     let inferredRetTy = match fnScmOpt {
-        Some(scm) -> match schemeBody(scm) {
-            TyArr(_, _, r) -> r,
-            other -> other,
-        },
+        Some(scm) -> match schemeBody(scm) { TyArr(_, _, r) -> r, other -> other },
         None -> TyVoid,
     };
     let inferredCsBase = match fnScmOpt { Some(ScmPolyConstrained(_, cs, _)) -> cs, _ -> Nil };
     let inferredCs = listAppend(inferredCsBase, collectDirectConceptConstraintsFromDef(sess, inf, fnName));
-    let _ = allowConstrainedLambda;
-    let isConstrainedPureLambda = false;
-    if (isConstrainedPureLambda) {
-        Ok((None, inferredRetTy))
-    } else {
-        let arityErrOpt =
-            if (expectedTupleArity > 0) match inferredRetTy {
-                TyTuple(ts) ->
-                    if (listLen(ts) != expectedTupleArity) {
-                        Some("tuple pattern has " + intToStr(expectedTupleArity) + " element(s), expected " + intToStr(listLen(ts)))
-                    } else None,
-                _ -> Some("tuple destructuring requires a tuple value"),
-            } else None;
-        match arityErrOpt {
-            Some(ae) -> Err(ae),
-            None -> {
-                match bindNamesOpt {
-                    Some(bnames) -> {
-                        let btys = if (expectedTupleArity > 0) match inferredRetTy { TyTuple(ts) -> ts, _ -> Nil } else [inferredRetTy];
-                        precheckBindingsBeforeEval(sess, bnames, inferredCs, btys)?
-                    },
-                    None -> (),
-                };
-                let liveClosures = collectLiveReplClosureNames(@sess.rsAdtReg, @sess.rsVars, @sess.rsGlobals);
-                let gtyByGen: Map String (Map String Type) = mapNew();
-                let hasLiveClosures = match liveClosures { Cons(_, _) -> true, Nil -> false };
-                if (hasLiveClosures) {
-                    let gtySub: Map String Type = mapNew();
-                    forEach(@sess.rsWeakTvList, wid -> match extractWeakTvResolvedType(inf.defs, wid) {
-                        Some(rt) if (isTypeConcrete(rt)) -> mapInsert(gtySub, "w_" + intToStr(wid), rt),
-                        _ -> (),
-                    });
-                    let curGenKey = intToStr(@gMonoReplDeclGen);
-                    mapInsert(@sess.rsGlobalGenSnapshots, curGenKey, snapshotGlobalBindingCells(sess));
-                    let liveGens: Map String Bool = mapNew();
-                    mapInsert(liveGens, curGenKey, true);
-                    forEach(liveClosures, (entry: (String, Int, List (String, Type))) -> {
-                        let (_, cg, _) = entry;
-                        mapInsert(liveGens, intToStr(cg), true)
-                    });
-                    let snapMap = @sess.rsGlobalGenSnapshots;
-                    let prunedSnaps: Map String (Map String (Cell Type)) = mapNew();
-                    forEach(mapKeys(liveGens), genK ->
-                        forEach(mapGet(snapMap, genK), perGenCells -> {
-                            mapInsert(prunedSnaps, genK, perGenCells);
-                            let perGenTys: Map String Type = mapNew();
-                            forEach(mapEntries(perGenCells), e -> {
-                                let (pnm, tc) = e;
-                                let effGty = substWeakType(@tc, gtySub);
-                                if (isTypeConcrete(effGty)) mapInsert(perGenTys, pnm, effGty)
-                            });
-                            mapInsert(gtyByGen, genK, perGenTys)
-                        })
-                    );
-                    sess.rsGlobalGenSnapshots <- prunedSnaps
-                } else {
-                    sess.rsGlobalGenSnapshots <- mapNew()
-                };
-                gMonoReplGlobalTypes <- gtyByGen;
-                gMonoReplLiveClosures <- liveClosures;
-                gMonoReplLiveClosureTypes <- @sess.rsClosureTypes;
-                gMonoReplEntry <- fnName;
-                let lowerRes = lowerToCoreOptMode(inf, false, false, "erase");
-                gMonoReplEntry <- "";
-                gMonoReplLiveClosures <- Nil;
-                gMonoReplLiveClosureTypes <- Nil;
-                gMonoReplGlobalTypes <- mapNew();
-                let coreProg = lowerRes?;
-                invalidateStaleTypedGlobals(sess, coreProg);
-                let st = newInterpStateWithEnv(coreProg, ["geisha-repl"], @sess.rsGlobals, @sess.rsSavedFns);
-                let commitInitializedDefAbs = () -> {
-                    let gmap = @sess.rsGlobals;
-                    forEach(absNewDefVals, (entry: (String, AbsAmbigVal)) -> {
-                        let (dnm, dav) = entry;
-                        if (mapContains(gmap, dnm)) mapInsert(@sess.rsAbsEnv, dnm, dav)
+    let arityErrOpt =
+        if (expectedTupleArity > 0) match inferredRetTy {
+            TyTuple(ts) ->
+                if (listLen(ts) != expectedTupleArity) {
+                    Some("tuple pattern has " + intToStr(expectedTupleArity) + " element(s), expected " + intToStr(listLen(ts)))
+                } else None,
+            _ -> Some("tuple destructuring requires a tuple value"),
+        } else None;
+    match arityErrOpt {
+        Some(ae) -> Err(ae),
+        None -> {
+            match bindNamesOpt {
+                Some(bnames) -> {
+                    let btys = if (expectedTupleArity > 0) match inferredRetTy { TyTuple(ts) -> ts, _ -> Nil } else [inferredRetTy];
+                    precheckBindingsBeforeEval(sess, bnames, inferredCs, btys)?
+                },
+                None -> (),
+            };
+            let liveClosures = collectLiveReplClosureNames(@sess.rsAdtReg, @sess.rsVars, @sess.rsGlobals);
+            let gtyByGen: Map String (Map String Type) = mapNew();
+            let hasLiveClosures = match liveClosures { Cons(_, _) -> true, Nil -> false };
+            if (hasLiveClosures) {
+                let gtySub: Map String Type = mapNew();
+                forEach(@sess.rsWeakTvList, wid -> match extractWeakTvResolvedType(inf.defs, wid) {
+                    Some(rt) if (isTypeConcrete(rt)) -> mapInsert(gtySub, "w_" + intToStr(wid), rt),
+                    _ -> (),
+                });
+                let curGenKey = intToStr(@gMonoReplDeclGen);
+                mapInsert(@sess.rsGlobalGenSnapshots, curGenKey, snapshotGlobalBindingCells(sess));
+                let liveGens: Map String Bool = mapNew();
+                mapInsert(liveGens, curGenKey, true);
+                forEach(liveClosures, (entry: (String, Int, List (String, Type))) -> {
+                    let (_, cg, _) = entry;
+                    mapInsert(liveGens, intToStr(cg), true)
+                });
+                let snapMap = @sess.rsGlobalGenSnapshots;
+                let prunedSnaps: Map String (Map String (Cell Type)) = mapNew();
+                forEach(mapKeys(liveGens), genK ->
+                    forEach(mapGet(snapMap, genK), perGenCells -> {
+                        mapInsert(prunedSnaps, genK, perGenCells);
+                        let perGenTys: Map String Type = mapNew();
+                        forEach(mapEntries(perGenCells), e -> {
+                            let (pnm, tc) = e;
+                            let effGty = substWeakType(@tc, gtySub);
+                            if (isTypeConcrete(effGty)) mapInsert(perGenTys, pnm, effGty)
+                        });
+                        mapInsert(gtyByGen, genK, perGenTys)
                     })
-                };
-                match initInterpGlobals(st) {
-                    Err(ie) -> { commitInitializedDefAbs(); absApplyErrLog(absErrLog); Err(formatInterpErr(ie)) },
-                    Ok(_) -> {
-                        recordGlobalTypes(sess, coreProg);
-                        commitInitializedDefAbs();
-                        match runNewReplCtors(sess, st, coreProg) {
-                            Err(ie) -> { absApplyErrLog(absErrLog); Err(formatInterpErr(ie)) },
-                            Ok(_) -> match mapGet(coreProg.coreFns, fnName) {
-                                Some(_) -> {
-                                    // Commit weak type-variable refinements before executing so any
-                                    // mutation that occurs before a runtime panic retains its type.
-                                    let backMap = refineWeakTvsFromInfer(sess, inf);
-                                    match evalFnCall(st, fnName, Nil, Nil) {
-                                        Ok(v) -> {
-                                            absApplyFinalUpdates(absStoreUpdates);
-                                            sess.rsLastEvalAbsVal <- absResVal;
-                                            match bindNamesOpt {
-                                                Some(Cons(bnm, Nil)) ->
+                );
+                sess.rsGlobalGenSnapshots <- prunedSnaps
+            } else {
+                sess.rsGlobalGenSnapshots <- mapNew()
+            };
+            gMonoReplGlobalTypes <- gtyByGen;
+            gMonoReplLiveClosures <- liveClosures;
+            gMonoReplLiveClosureTypes <- @sess.rsClosureTypes;
+            gMonoReplEntry <- fnName;
+            let lowerRes = lowerToCoreOptMode(inf, false, false, "erase");
+            gMonoReplEntry <- "";
+            gMonoReplLiveClosures <- Nil;
+            gMonoReplLiveClosureTypes <- Nil;
+            gMonoReplGlobalTypes <- mapNew();
+            let coreProg = lowerRes?;
+            invalidateStaleTypedGlobals(sess, coreProg);
+            let st = newInterpStateWithEnv(coreProg, ["geisha-repl"], @sess.rsGlobals, @sess.rsSavedFns);
+            let commitInitializedDefAbs = () -> {
+                let gmap = @sess.rsGlobals;
+                forEach(absNewDefVals, (entry: (String, AbsAmbigVal)) -> {
+                    let (dnm, dav) = entry;
+                    if (mapContains(gmap, dnm)) mapInsert(@sess.rsAbsEnv, dnm, dav)
+                })
+            };
+            match initInterpGlobals(st) {
+                Err(ie) -> { commitInitializedDefAbs(); absApplyErrLog(absErrLog); Err(formatInterpErr(ie)) },
+                Ok(_) -> {
+                    recordGlobalTypes(sess, coreProg);
+                    commitInitializedDefAbs();
+                    match runNewReplCtors(sess, st, coreProg) {
+                        Err(ie) -> { absApplyErrLog(absErrLog); Err(formatInterpErr(ie)) },
+                        Ok(_) -> match mapGet(coreProg.coreFns, fnName) {
+                            Some(_) -> {
+                                // Commit weak type-variable refinements before executing so any
+                                // mutation that occurs before a runtime panic retains its type.
+                                let backMap = refineWeakTvsFromInfer(sess, inf);
+                                match evalFnCall(st, fnName, Nil, Nil) {
+                                    Ok(v) -> {
+                                        absApplyFinalUpdates(absStoreUpdates);
+                                        sess.rsLastEvalAbsVal <- absResVal;
+                                        match bindNamesOpt {
+                                            Some(Cons(bnm, Nil)) ->
+                                                if (bnm != "_") {
+                                                    retireAbsVarTypeCell(sess, bnm);
+                                                    mapInsert(@sess.rsAbsEnv, bnm, absResVal)
+                                                },
+                                            Some(bnames) -> {
+                                                let bi = cell 0;
+                                                forEach(bnames, bnm -> {
                                                     if (bnm != "_") {
                                                         retireAbsVarTypeCell(sess, bnm);
-                                                        mapInsert(@sess.rsAbsEnv, bnm, absResVal)
-                                                    },
-                                                Some(bnames) -> {
-                                                    let bi = cell 0;
-                                                    forEach(bnames, bnm -> {
-                                                        if (bnm != "_") {
-                                                            retireAbsVarTypeCell(sess, bnm);
-                                                            mapInsert(@sess.rsAbsEnv, bnm, absTupleAt(absResVal, @bi))
-                                                        };
-                                                        bi <- @bi + 1
-                                                    })
-                                                },
-                                                None -> (),
-                                            };
-                                            copyMapInto(@sess.rsSavedFns, coreProg.coreFns);
-                                            Ok((Some((v, inferredCs, inferredRetTy, coreProg, backMap)), inferredRetTy))
-                                        },
-                                        Err(ie) -> { absApplyErrLog(absErrLog); Err(formatInterpErr(ie)) },
-                                    }
-                                },
-                                None -> Err("internal REPL error: " + fnName + " was not lowered"),
+                                                        mapInsert(@sess.rsAbsEnv, bnm, absTupleAt(absResVal, @bi))
+                                                    };
+                                                    bi <- @bi + 1
+                                                })
+                                            },
+                                            None -> (),
+                                        };
+                                        copyMapInto(@sess.rsSavedFns, coreProg.coreFns);
+                                        Ok((v, inferredCs, inferredRetTy, coreProg, backMap))
+                                    },
+                                    Err(ie) -> { absApplyErrLog(absErrLog); Err(formatInterpErr(ie)) },
+                                }
                             },
-                        }
-                    },
-                }
-            },
-        }
+                            None -> Err("internal REPL error: " + fnName + " was not lowered"),
+                        },
+                    }
+                },
+            }
+        },
     }
 }
 
 def checkReplTypeExpr(sess: ReplSession, exprSrc: String): Result infer.InferOutput String = {
-    let preamble = buildReplPreamble(sess, None, None);
-    let fullSrc = preamble + "def __repl_type() = {\n" + exprSrc + "\n}\n" + mainStubForSession(sess);
-    let inf0 = checkReplSource(sess, fullSrc)?;
-    let inf2 = match buildWeakConstraintWitnessSnippets(sess, inf0) {
-        None -> inf0,
-        Some((cwDecls, cwCalls)) -> {
-            let cwMain = if (@sess.rsHasMain) "" else "def main(): Void = { let _ = __repl_type(); () }\n";
-            let fullSrc2 = preamble + cwDecls + "def __repl_type() = {\nlet __repl_res = {\n" + exprSrc + "\n};\n" + cwCalls + "__repl_res\n}\n" + cwMain;
-            checkReplSource(sess, fullSrc2)?
-        },
-    };
-    let typeCsBase = match findDefSchemeInDefs(inf2.defs, "__repl_type") {
-        Some(ScmPolyConstrained(_, cs, _)) -> cs,
-        _ -> Nil,
-    };
-    let typeCs0 = listAppend(typeCsBase, collectDirectConceptConstraintsFromDef(sess, inf2, "__repl_type"));
+    let (_, _, _, _, inf2, typeCs0) = checkReplExprWithWitnesses(sess, "__repl_type", "", exprSrc)?;
     let savedArrElemTys = cloneMap(@gAbsArrElemTys);
     let rejectTypeAmbig = hasEagerConstrainedUseInReplDef(sess, inf2, "__repl_type", typeCs0);
     gAbsArrElemTys <- savedArrElemTys;
@@ -3844,6 +3584,53 @@ def cmdReplInfo(sess: ReplSession, sym: String): Void = {
     }
 }
 
+def checkPinnedDeclWithWitnesses(
+    sess: ReplSession,
+    priorDecls: List (Option String, String),
+    vars: List (String, List ConstraintSpec, Type, Val),
+    pinnedSrc: String,
+    rawSrc: String,
+    stub: String,
+    useMainCwIfAbsent: Bool,
+    getExtraCs: infer.InferOutput -> List ConstraintSpec
+): Result (String, infer.InferOutput, List (Int, Type)) String = {
+    let buildSrc = (vs: List (String, List ConstraintSpec, Type, Val), bodySrc: String) ->
+        buildReplPreambleWithDecls(sess, priorDecls, vs, None, Some(bodySrc));
+    let base0 = buildSrc(vars, pinnedSrc);
+    let firstRes = match checkReplSource(sess, base0 + stub) {
+        Ok(i0) -> Ok((pinnedSrc, base0, i0)),
+        Err(e0) -> if (pinnedSrc != rawSrc) {
+            let fbBase = buildSrc(vars, rawSrc);
+            match checkReplSource(sess, fbBase + stub) {
+                Ok(i1) -> Ok((rawSrc, fbBase, i1)),
+                Err(e1) -> Err(e1),
+            }
+        } else Err(e0),
+    };
+    let (activeSrc, activeBase, inf0) = firstRes?;
+    let extraCs = getExtraCs(inf0);
+    let uniqRefs0 = verifyActiveWeakConstraintsWithExtra(sess, inf0, extraCs, false)?;
+    match uniqRefs0 {
+        Cons(_, _) -> {
+            let refinedVars = substVarsWithWeakRefs(vars, uniqRefs0);
+            let infU = checkReplSource(sess, buildSrc(refinedVars, activeSrc) + stub)?;
+            Ok((activeSrc, infU, uniqRefs0))
+        },
+        Nil -> match buildWeakConstraintWitnessSnippets(sess, inf0) {
+            None -> Ok((activeSrc, inf0, Nil)),
+            Some((cwDecls, cwCalls)) -> {
+                let cwFn =
+                    if (useMainCwIfAbsent && match findDefSchemeInDefs(inf0.defs, "main") { Some(_) -> false, None -> true }) "main"
+                    else "__repl_decl_cw";
+                let cwSrc = activeBase + cwDecls + "def " + cwFn + "(): Void = {\n" + cwCalls + "()\n}\n" + stub;
+                let inf2 = checkReplSource(sess, cwSrc)?;
+                let _ = verifyActiveWeakConstraintsWithExtra(sess, inf2, extraCs, false)?;
+                Ok((activeSrc, inf2, Nil))
+            },
+        },
+    }
+}
+
 def cmdReplLoadFile(sess: ReplSession, path: String): Void =
     match readFile(path) {
         Err(e) -> eprintLn("error: " + e),
@@ -3851,51 +3638,9 @@ def cmdReplLoadFile(sess: ReplSession, path: String): Void =
             let newFileDefs = extractAllDefNamesFromSource(content);
             let pinnedContent = pinImportedAliasesInLoadedSource(sess, content, newFileDefs);
             let priorDecls = removeDeclByName(@sess.rsDecls, "__file:" + path);
-            let newDecls0 = upsertDecl(@sess.rsDecls, Some("__file:" + path), pinnedContent);
-            let testBase0 = buildReplPreambleWithDecls(sess, priorDecls, @sess.rsVars, None, Some(pinnedContent));
-            let (newDecls, activeContent, testBase, firstLoadRes) = match checkReplSource(sess, testBase0) {
-                Ok(inf0) -> (newDecls0, pinnedContent, testBase0, Ok(inf0)),
-                Err(e0) -> if (pinnedContent != content) {
-                    let fbDecls = upsertDecl(@sess.rsDecls, Some("__file:" + path), content);
-                    let fbBase = buildReplPreambleWithDecls(sess, priorDecls, @sess.rsVars, None, Some(content));
-                    (fbDecls, content, fbBase, checkReplSource(sess, fbBase))
-                } else (newDecls0, pinnedContent, testBase0, Err(e0)),
-            };
-            let checkedRes = match firstLoadRes {
-                Err(e) -> Err(e),
-                Ok(inf0) -> match verifyActiveWeakConstraintsWithExtra(sess, inf0, Nil, false) {
-                    Err(e) -> Err(e),
-                    Ok(uniqRefs0) -> match uniqRefs0 {
-                        Cons(_, _) -> {
-                            let refinedVars = substVarsWithWeakRefs(@sess.rsVars, uniqRefs0);
-                            let testBaseU = buildReplPreambleWithDecls(sess, priorDecls, refinedVars, None, Some(activeContent));
-                            match checkReplSource(sess, testBaseU) {
-                                Ok(infU) -> Ok((infU, uniqRefs0)),
-                                Err(e) -> Err(e),
-                            }
-                        },
-                        Nil -> match buildWeakConstraintWitnessSnippets(sess, inf0) {
-                            None -> Ok((inf0, Nil)),
-                            Some((cwDecls, cwCalls)) -> {
-                                let hasMainInLoad = match findDefSchemeInDefs(inf0.defs, "main") { Some(_) -> true, None -> false };
-                                let cwForce =
-                                    if (hasMainInLoad) "def __repl_decl_cw(): Void = {\n" + cwCalls + "()\n}\n"
-                                    else "def main(): Void = {\n" + cwCalls + "()\n}\n";
-                                match checkReplSource(sess, testBase + cwDecls + cwForce) {
-                                    Err(e) -> Err(e),
-                                    Ok(inf2) -> match verifyActiveWeakConstraintsSatisfiable(sess, inf2) {
-                                        Ok(_) -> Ok((inf2, Nil)),
-                                        Err(e) -> Err(e),
-                                    },
-                                }
-                            },
-                        },
-                    },
-                },
-            };
-            match checkedRes {
+            match checkPinnedDeclWithWitnesses(sess, priorDecls, @sess.rsVars, pinnedContent, content, "", true, _ -> Nil) {
                 Err(e) -> reportReplErr(e),
-                Ok((inf, loadUniqRefs)) -> {
+                Ok((activeContent, inf, loadUniqRefs)) -> {
                     let adtConflict =
                         if (sessionHasLiveBindings(sess)) findAdtRedefConflict(@sess.rsAdtSigs, inf.adtReg)
                         else None;
@@ -3907,17 +3652,14 @@ def cmdReplLoadFile(sess: ReplSession, path: String): Void =
                             dropGlobalsByNames(sess, oldFileDefs);
                             dropGlobalsByNames(sess, newFileDefs);
                             mapInsert(@sess.rsFileDefs, path, newFileDefs);
-                            sess.rsDecls <- newDecls;
+                            sess.rsDecls <- upsertDecl(@sess.rsDecls, Some("__file:" + path), activeContent);
                             applyWeakRefsToSession(sess, loadUniqRefs);
                             sess.rsAdtReg <- inf.adtReg;
                             let _ = refineWeakTvsFromInfer(sess, inf);
                             gMonoReplDeclGen <- @gMonoReplDeclGen + 1;
                             sess.rsLastFile <- Some(path);
                             updateAdtSigsFromReg(@sess.rsAdtSigs, inf.adtReg);
-                            match findDefSchemeInDefs(inf.defs, "main") {
-                                Some(_) -> sess.rsHasMain <- true,
-                                None -> (),
-                            };
+                            forEach(findDefSchemeInDefs(inf.defs, "main"), _ -> sess.rsHasMain <- true);
                             printLn("Loaded " + path)
                         },
                     }
@@ -3971,6 +3713,11 @@ def bindReplLiveVar(sess: ReplSession, varName: String, cs: List ConstraintSpec,
     }
 }
 
+def stripCmdPrefix(s: String, shortPfx: String, longPfx: String): Option String =
+    if (strStartsWith(s, longPfx)) Some(strTrim(strSlice(s, strLen(longPfx), strLen(s))))
+    else if (strStartsWith(s, shortPfx)) Some(strTrim(strSlice(s, strLen(shortPfx), strLen(s))))
+    else None
+
 def handleReplInput(sess: ReplSession, rawInput: String): Bool = {
     let trimmed = strTrim(rawInput);
     if (strLen(trimmed) == 0 || strStartsWith(trimmed, "//")) {
@@ -3994,28 +3741,12 @@ def handleReplInput(sess: ReplSession, rawInput: String): Bool = {
                 }),
             };
             true
-        } else if (strStartsWith(trimmed, ":t ") || strStartsWith(trimmed, ":type ")) {
-            let expr = if (strStartsWith(trimmed, ":type ")) strTrim(strSlice(trimmed, 6, strLen(trimmed)))
-                       else strTrim(strSlice(trimmed, 3, strLen(trimmed)));
-            cmdReplType(sess, expr);
-            true
-        } else if (strStartsWith(trimmed, ":i ") || strStartsWith(trimmed, ":info ")) {
-            let sym = if (strStartsWith(trimmed, ":info ")) strTrim(strSlice(trimmed, 6, strLen(trimmed)))
-                      else strTrim(strSlice(trimmed, 3, strLen(trimmed)));
-            cmdReplInfo(sess, sym);
-            true
         } else if (trimmed == ":doc" || strStartsWith(trimmed, ":doc ")) {
             let arg = if (strLen(trimmed) > 4) strTrim(strSlice(trimmed, 5, strLen(trimmed))) else "";
-            let docArgs = if (strLen(arg) == 0) Nil else [arg];
-            match cmdDoc(docArgs) {
+            match cmdDoc(if (strLen(arg) == 0) Nil else [arg]) {
                 Ok(_) -> (),
                 Err(e) -> reportReplErr(e),
             };
-            true
-        } else if (strStartsWith(trimmed, ":l ") || strStartsWith(trimmed, ":load ")) {
-            let p = if (strStartsWith(trimmed, ":load ")) strTrim(strSlice(trimmed, 6, strLen(trimmed)))
-                    else strTrim(strSlice(trimmed, 3, strLen(trimmed)));
-            cmdReplLoadFile(sess, p);
             true
         } else if (trimmed == ":r" || trimmed == ":reload") {
             match @sess.rsLastFile {
@@ -4023,9 +3754,15 @@ def handleReplInput(sess: ReplSession, rawInput: String): Bool = {
                 None -> eprintLn("error: no file loaded yet (use :load <file.gsa>)"),
             };
             true
-        } else {
-            eprintLn("unknown REPL command '" + trimmed + "' (type :help for commands)");
-            true
+        } else match stripCmdPrefix(trimmed, ":t ", ":type ") {
+            Some(expr) -> { cmdReplType(sess, expr); true },
+            None -> match stripCmdPrefix(trimmed, ":i ", ":info ") {
+                Some(sym) -> { cmdReplInfo(sess, sym); true },
+                None -> match stripCmdPrefix(trimmed, ":l ", ":load ") {
+                    Some(p) -> { cmdReplLoadFile(sess, p); true },
+                    None -> { eprintLn("unknown REPL command '" + trimmed + "' (type :help for commands)"); true },
+                },
+            },
         }
     } else if (startsWithKeyword(trimmed, "use")) {
         let testSrc = buildReplPreamble(sess, Some(trimmed), None) + mainStubForSession(sess);
@@ -4052,10 +3789,7 @@ def handleReplInput(sess: ReplSession, rawInput: String): Bool = {
             };
             let keyOpt = match defNmOpt {
                 Some(dn) -> Some(dn),
-                None -> match typeNmOpt {
-                    Some(tn) -> Some("__type:" + tn),
-                    None -> None,
-                },
+                None -> match typeNmOpt { Some(tn) -> Some("__type:" + tn), None -> None },
             };
             let nextVars = match defNmOpt {
                 Some(dn) -> removeVarByName(@sess.rsVars, dn),
@@ -4067,79 +3801,28 @@ def handleReplInput(sess: ReplSession, rawInput: String): Bool = {
                 Some(k) -> removeDeclByName(@sess.rsDecls, k),
                 None -> @sess.rsDecls,
             };
-            let nextDecls0 = upsertDecl(@sess.rsDecls, keyOpt, storedDecl0);
-            let testSrc0 = buildReplPreambleWithDecls(sess, priorDecls, nextVars, None, Some(storedDecl0)) + stub;
-            let (nextDecls, activeDeclSrc, firstCheckRes) = match checkReplSource(sess, testSrc0) {
-                Ok(inf0) -> (nextDecls0, storedDecl0, Ok(inf0)),
-                Err(e0) -> if (storedDecl0 != trimmed) {
-                    let fbDecls = upsertDecl(@sess.rsDecls, keyOpt, trimmed);
-                    let fbSrc = buildReplPreambleWithDecls(sess, priorDecls, nextVars, None, Some(trimmed)) + stub;
-                    (fbDecls, trimmed, checkReplSource(sess, fbSrc))
-                } else (nextDecls0, storedDecl0, Err(e0)),
-            };
-            let checkedRes = match firstCheckRes {
-                Err(e) -> Err(e),
-                Ok(inf0) -> {
-                    let defCs0 = match defNmOpt {
-                        Some(dn) -> match findDefSchemeInDefs(inf0.defs, dn) {
-                            Some(ScmPolyConstrained(_, cs, _)) -> cs,
-                            _ -> Nil,
-                        },
-                        None -> Nil,
-                    };
-                    match verifyActiveWeakConstraintsWithExtra(sess, inf0, defCs0, false) {
-                        Err(e) -> Err(e),
-                        Ok(uniqRefs0) ->
-                            match uniqRefs0 {
-                                Cons(_, _) -> {
-                                    let refinedVars = substVarsWithWeakRefs(nextVars, uniqRefs0);
-                                    let testSrcU =
-                                        buildReplPreambleWithDecls(sess, priorDecls, refinedVars, None, Some(activeDeclSrc))
-                                        + stub;
-                                    match checkReplSource(sess, testSrcU) {
-                                        Ok(infU) -> Ok((infU, uniqRefs0)),
-                                        Err(e) -> Err(e),
-                                    }
-                                },
-                                Nil -> match buildWeakConstraintWitnessSnippets(sess, inf0) {
-                                    None -> Ok((inf0, Nil)),
-                                    Some((cwDecls, cwCalls)) -> {
-                                        let testSrc2 =
-                                            buildReplPreambleWithDecls(sess, priorDecls, nextVars, None, Some(activeDeclSrc))
-                                            + cwDecls
-                                            + "def __repl_decl_cw(): Void = {\n" + cwCalls + "()\n}\n"
-                                            + stub;
-                                        match checkReplSource(sess, testSrc2) {
-                                            Err(e) -> Err(e),
-                                            Ok(inf2) -> match verifyActiveWeakConstraintsWithExtra(sess, inf2, defCs0, false) {
-                                                Ok(_) -> Ok((inf2, Nil)),
-                                                Err(e) -> Err(e),
-                                            },
-                                        }
-                                    },
-                                },
-                            },
-                    }
+            let getDefCs = (inf0: infer.InferOutput) -> match defNmOpt {
+                Some(dn) -> match findDefSchemeInDefs(inf0.defs, dn) {
+                    Some(ScmPolyConstrained(_, cs, _)) -> cs,
+                    _ -> Nil,
                 },
+                None -> Nil,
             };
-            match checkedRes {
+            match checkPinnedDeclWithWitnesses(sess, priorDecls, nextVars, storedDecl0, trimmed, stub, false, getDefCs) {
                 Err(e) -> reportReplErr(e),
-                Ok((inf, declUniqRefs)) -> {
-                    sess.rsDecls <- nextDecls;
+                Ok((activeDeclSrc, inf, declUniqRefs)) -> {
+                    sess.rsDecls <- upsertDecl(@sess.rsDecls, keyOpt, activeDeclSrc);
                     sess.rsVars <- nextVars;
                     sess.rsAdtReg <- inf.adtReg;
                     let _ = refineWeakTvsFromInfer(sess, inf);
                     applyWeakRefsToSession(sess, declUniqRefs);
                     updateAdtSigsFromReg(@sess.rsAdtSigs, inf.adtReg);
-                    match defNmOpt {
-                        Some(dn) -> {
-                            gMonoReplDeclGen <- @gMonoReplDeclGen + 1;
-                            sess.rsGlobals <- mapWithoutKey(@sess.rsGlobals, dn);
-                            sess.rsAbsEnv <- mapWithoutKey(@sess.rsAbsEnv, dn);
-                            if (dn == "main") sess.rsHasMain <- true
-                        },
-                        None -> (),
-                    }
+                    forEach(defNmOpt, dn -> {
+                        gMonoReplDeclGen <- @gMonoReplDeclGen + 1;
+                        mapDelete(@sess.rsGlobals, dn);
+                        mapDelete(@sess.rsAbsEnv, dn);
+                        if (dn == "main") sess.rsHasMain <- true
+                    })
                 },
             };
             true
@@ -4147,33 +3830,9 @@ def handleReplInput(sess: ReplSession, rawInput: String): Bool = {
     } else {
         match parseSimpleReplLet(trimmed) {
             Some((varName, tyAnnOpt, rhs)) -> {
-                match evalReplExpr(sess, rhs, tyAnnOpt, 0, Some([varName]), true) {
+                match evalReplExpr(sess, rhs, tyAnnOpt, 0, Some([varName])) {
                     Err(e) -> reportReplErr(e),
-                    Ok((None, polyTy)) -> {
-                        let rawDefSrc = "def " + varName + " = " + rhs;
-                        let defSrc = pinImportedAliasesInDef(sess, rawDefSrc, varName);
-                        let nextDecls0 = upsertDecl(@sess.rsDecls, Some(varName), defSrc);
-                        let nextVars = removeVarByName(@sess.rsVars, varName);
-                        let testSrc0 = buildReplPreambleWithDecls(sess, nextDecls0, nextVars, None, None) + mainStubForSession(sess);
-                        let (nextDecls, chkRes) = match checkReplSource(sess, testSrc0) {
-                            Ok(inf0) -> (nextDecls0, Ok(inf0)),
-                            Err(e0) -> if (defSrc != rawDefSrc) {
-                                let fbDecls = upsertDecl(@sess.rsDecls, Some(varName), rawDefSrc);
-                                let fbSrc = buildReplPreambleWithDecls(sess, fbDecls, nextVars, None, None) + mainStubForSession(sess);
-                                (fbDecls, checkReplSource(sess, fbSrc))
-                            } else (nextDecls0, Err(e0)),
-                        };
-                        match chkRes {
-                            Err(e) -> reportReplErr(e),
-                            Ok(_) -> {
-                                sess.rsDecls <- nextDecls;
-                                sess.rsVars <- nextVars;
-                                sess.rsGlobals <- mapWithoutKey(@sess.rsGlobals, varName);
-                                printLn("let " + varName + " : " + prettyType(polyTy))
-                            },
-                        }
-                    },
-                    Ok((Some((v, cs, retTy, prog, backMap)), _)) -> {
+                    Ok((v, cs, retTy, prog, backMap)) -> {
                         let allocated: Map String Type = mapNew();
                         let cs0 = filterConstraintsForType(cs, retTy);
                         let finalTy = finalizeBindingTypeWithAlloc(sess, prog.coreAdtReg, v, cs0, retTy, backMap, allocated);
@@ -4194,9 +3853,9 @@ def handleReplInput(sess: ReplSession, rawInput: String): Bool = {
                         Some(dup) -> eprintLn("error: Duplicate variable '" + dup + "' in pattern"),
                         None -> {
                             let nExpected = listLen(varNames);
-                            match evalReplExpr(sess, rhs, None, nExpected, Some(varNames), false) {
+                            match evalReplExpr(sess, rhs, None, nExpected, Some(varNames)) {
                                 Err(e) -> reportReplErr(e),
-                                Ok((Some((VTuple(vs), cs, TyTuple(ts), prog, backMap)), _)) -> {
+                                Ok((VTuple(vs), cs, TyTuple(ts), prog, backMap)) -> {
                                     let allocated: Map String Type = mapNew();
                                     let finalCsAll = substWeakConstraints(cs, backMap);
                                     let cn = cell varNames;
@@ -4232,9 +3891,9 @@ def handleReplInput(sess: ReplSession, rawInput: String): Bool = {
                     true
                 },
                 None -> {
-                    match evalReplExpr(sess, trimmed, None, 0, None, false) {
+                    match evalReplExpr(sess, trimmed, None, 0, None) {
                         Err(e) -> reportReplErr(e),
-                        Ok((Some((v, cs, retTy, prog, backMap)), _)) -> {
+                        Ok((v, cs, retTy, prog, backMap)) -> {
                             let (exprWeakCs, _) = splitWeakConstraints(substWeakConstraints(cs, backMap));
                             if (match exprWeakCs { Cons(_, _) -> true, Nil -> false }) {
                                 sess.rsWeakCs <- listAppend(@sess.rsWeakCs, exprWeakCs)
@@ -4242,43 +3901,30 @@ def handleReplInput(sess: ReplSession, rawInput: String): Bool = {
                             match retTy {
                                 TyVoid -> (),
                                 _ -> {
-                                    let concTy = if (isTypeConcrete(retTy)) Some(retTy) else None;
-                                    match concTy {
-                                        Some(ct) -> {
-                                            let nextDecls = removeDeclByName(@sess.rsDecls, "it");
-                                            let nextVars = upsertVar(@sess.rsVars, "it", Nil, ct, v);
-                                            let testSrc = buildReplPreambleWithDecls(sess, nextDecls, nextVars, None, None) + mainStubForSession(sess);
-                                            match checkReplSource(sess, testSrc) {
-                                                Ok(_) -> {
-                                                    bindReplLiveVar(sess, "it", Nil, ct, v);
-                                                    retireAbsVarTypeCell(sess, "it");
-                                                    mapInsert(@sess.rsAbsEnv, "it", @sess.rsLastEvalAbsVal)
-                                                },
-                                                Err(_) -> eprintLn("note: 'it' not updated because existing definitions depend on its previous type"),
+                                    let nextDecls = removeDeclByName(@sess.rsDecls, "it");
+                                    let isConc = isTypeConcrete(retTy);
+                                    let nextVars = if (isConc) upsertVar(@sess.rsVars, "it", Nil, retTy, v) else removeVarByName(@sess.rsVars, "it");
+                                    let testSrc = buildReplPreambleWithDecls(sess, nextDecls, nextVars, None, None) + mainStubForSession(sess);
+                                    match checkReplSource(sess, testSrc) {
+                                        Ok(_) -> {
+                                            if (isConc) {
+                                                bindReplLiveVar(sess, "it", Nil, retTy, v);
+                                                retireAbsVarTypeCell(sess, "it");
+                                                mapInsert(@sess.rsAbsEnv, "it", @sess.rsLastEvalAbsVal)
+                                            } else {
+                                                sess.rsDecls <- nextDecls;
+                                                sess.rsVars <- nextVars;
+                                                mapDelete(@sess.rsGlobals, "it");
+                                                retireAbsVarTypeCell(sess, "it");
+                                                mapInsert(@sess.rsAbsEnv, "it", AbsOther)
                                             }
                                         },
-                                        None -> {
-                                            let nextDecls = removeDeclByName(@sess.rsDecls, "it");
-                                            let nextVars = removeVarByName(@sess.rsVars, "it");
-                                            let testSrc = buildReplPreambleWithDecls(sess, nextDecls, nextVars, None, None) + mainStubForSession(sess);
-                                            match checkReplSource(sess, testSrc) {
-                                                Ok(_) -> {
-                                                    sess.rsDecls <- nextDecls;
-                                                    sess.rsVars <- nextVars;
-                                                    sess.rsGlobals <- mapWithoutKey(@sess.rsGlobals, "it");
-                                                    retireAbsVarTypeCell(sess, "it");
-                                                    mapInsert(@sess.rsAbsEnv, "it", AbsOther)
-                                                },
-                                                Err(_) -> eprintLn("note: 'it' not updated because existing definitions depend on its previous type"),
-                                            }
-                                        },
+                                        Err(_) -> eprintLn("note: 'it' not updated because existing definitions depend on its previous type"),
                                     };
-                                    let _ = backMap;
                                     printLn("=> " + formatVal(prog.coreAdtReg, v) + " : " + prettyType(retTy))
                                 },
                             }
                         },
-                        Ok((None, polyTy)) -> printLn("=> <poly> : " + prettyType(polyTy)),
                     };
                     true
                 },

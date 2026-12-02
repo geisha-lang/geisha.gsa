@@ -1,17 +1,17 @@
 // Doctest Runner (`geisha test --doc [file|module...] [--filter <pat>] [--timeout <ms>]`)
 
-use std.control.{Foldable, forEach}
+use std.control.{forEach, any, tryForEach}
 use std.option.{Option, Some, None}
 use std.result.{Result, Ok, Err}
-use std.list.{listRev, listAppend}
-use std.buf.{bufNew, bufPushStr, bufPushByte, bufToString}
+use std.list.{listRev, listMap, listNth}
+use std.buf.{bufNew, bufPushByte, bufToString}
 use std.str.{
     intToStr, parseInt, strStartsWith, strEndsWith, strTrim, strContains,
     strJoin, strSplitChar, strIndexOfByte
 }
-use std.path.{pathJoin, pathDirname, pathStem}
+use std.path.{pathJoin, pathDirname}
 use sys.env.hostOs
-use sys.fs.{fileExists, isDir, readFile, readDir, mkdirAll, removeFile}
+use sys.fs.{fileExists, isDir, readFile, mkdirAll, removeFile}
 use sys.io.eprintLn
 use sys.proc.{ExitStatus, Exited, Signaled, command, cmdCwd, runTimeout}
 use ast.{ModuleItem, ModDef, sortUniqueStrings}
@@ -20,14 +20,10 @@ use parser.parseFileModuleInFile
 use stdlib_bundle.builtinModuleSource
 use loader.{PkgSpec, MkPkgSpec}
 use pkg.{
-    TargetCfg, MkTargetCfg, CompileCallbacks,
-    findProjectRoot, resolveProjectGraph, toLoaderPkgSpecs,
-    sanitizeIdentAlias, mergeTargetConfigs
+    CompileCallbacks, emptyTargetCfgWithDts, buildSelfHarnessEnv, currentPid,
+    findProjectRoot, resolveProjectGraph
 }
 use doc.{lstatKind, collectGsaFilesRec, resolveModPathInRoots}
-
-extern "gs_sys_getpid" def c_raw_doctest_getpid(): Int32
-def c_doctest_getpid(): Int = i32ToInt(c_raw_doctest_getpid())
 
 data DocCodeLine {
     MkDocCodeLine {
@@ -61,21 +57,6 @@ data DocScanEvent {
 
 def doctestExeExt(): String =
     if (hostOs() == "windows") ".exe" else ""
-
-def emptyDocTargetCfg(): TargetCfg = MkTargetCfg {
-    tcCSources: Nil,
-    tcCFlags: Nil,
-    tcLinkFlags: Nil,
-    tcExtraUnits: Nil,
-    tcExports: Nil,
-    tcWebAssets: Nil,
-    tcOwnsMain: false,
-    tcBootSymbol: None,
-    tcOptLevel: None,
-    tcStrip: None,
-    tcSlimRuntime: false,
-    tcEmitDts: false,
-}
 
 def splitFenceTokens(info: String): List String = {
     let n = strLen(info);
@@ -356,40 +337,11 @@ def extractDocTests(filePath: String, src: String): List DocTestCase = {
     listRev(@outRev)
 }
 
-def joinDocCodeLines(lines: List DocCodeLine): String = {
-    let b = bufNew();
-    let cur = cell lines;
-    let first = cell true;
-    while (match @cur { Nil -> false, _ -> true }) {
-        match @cur {
-            Cons(l, r) -> {
-                if (!@first) bufPushByte(b, 10);
-                first <- false;
-                bufPushStr(b, l.dclText);
-                cur <- r
-            },
-            Nil -> (),
-        }
-    };
-    bufPushByte(b, 10);
-    bufToString(b)
-}
+def joinDocCodeLines(lines: List DocCodeLine): String =
+    strJoin(listMap(lines, (l: DocCodeLine) -> l.dclText), "\n") + "\n"
 
-def hasMainDef(items: List ModuleItem): Bool = {
-    let found = cell false;
-    let cur = cell items;
-    while (!@found && match @cur { Nil -> false, _ -> true }) {
-        match @cur {
-            Cons(ModDef(_, d), r) -> {
-                if (d.ident == "main") found <- true;
-                cur <- r
-            },
-            Cons(_, r) -> cur <- r,
-            Nil -> (),
-        }
-    };
-    @found
-}
+def hasMainDef(items: List ModuleItem): Bool =
+    any(items, it -> match it { ModDef(_, d) -> d.ident == "main", _ -> false })
 
 def prepareDocTestSource(rawCode: String): String = {
     diagReset();
@@ -425,22 +377,8 @@ def extractErrorLineNum(errMsg: String): Option Int = {
     }
 }
 
-def lookupDocCodeLine(lines: List DocCodeLine, oneBasedIdx: Int): Option DocCodeLine = {
-    let cur = cell lines;
-    let idx = cell 1;
-    let found: Cell (Option DocCodeLine) = cell None;
-    while (match @found { None -> true, Some(_) -> false } && match @cur { Nil -> false, _ -> true }) {
-        match @cur {
-            Cons(l, r) -> {
-                if (@idx == oneBasedIdx) found <- Some(l);
-                idx <- @idx + 1;
-                cur <- r
-            },
-            Nil -> (),
-        }
-    };
-    @found
-}
+def lookupDocCodeLine(lines: List DocCodeLine, oneBasedIdx: Int): Option DocCodeLine =
+    listNth(lines, oneBasedIdx - 1)
 
 def formatDocTestFailDiag(dt: DocTestCase, errLineOpt: Option Int, msg: String): String = {
     let (sByte, eByte) = match errLineOpt {
@@ -507,85 +445,39 @@ def resolveProjectModuleTarget(target: String, pkgName: String, projSrcRoots: Li
     }
 }
 
+def appendReadFiles(paths: List String, outRev: Cell (List (String, String))): Result Void String =
+    tryForEach(paths, fp -> {
+        let src = readFile(fp)?;
+        outRev <- Cons((fp, src), @outRev);
+        Ok(())
+    })
+
 def collectTargetSources(targets: List String, pkgName: String, projSrcRoots: List String): Result (List (String, String)) String = {
     let outRev: Cell (List (String, String)) = cell Nil;
-    let errOpt: Cell (Option String) = cell None;
-
     match targets {
         Nil -> {
             let filesRev: Cell (List String) = cell Nil;
             forEach(projSrcRoots, sr -> {
-                if (lstatKind(sr) == 2) {
-                    collectGsaFiles(sr, filesRev)
-                }
+                if (lstatKind(sr) == 2) collectGsaFiles(sr, filesRev)
             });
-            let sortedFiles = sortUniqueStrings(@filesRev);
-            let cf = cell sortedFiles;
-            while (match @errOpt { None -> true, Some(_) -> false } && match @cf { Nil -> false, _ -> true }) {
-                match @cf {
-                    Cons(fp, rf) -> {
-                        match readFile(fp) {
-                            Ok(src) -> outRev <- Cons((fp, src), @outRev),
-                            Err(e) -> errOpt <- Some(e),
-                        };
-                        cf <- rf
-                    },
-                    Nil -> (),
-                }
-            }
+            appendReadFiles(sortUniqueStrings(@filesRev), outRev)?
         },
-        ts -> {
-            let ct = cell ts;
-            while (match @errOpt { None -> true, Some(_) -> false } && match @ct { Nil -> false, _ -> true }) {
-                match @ct {
-                    Cons(t, rt) -> {
-                        match builtinModuleSource(t) {
-                            Some(src) -> outRev <- Cons((t + " (builtin)", src), @outRev),
-                            None ->
-                                if (isDir(t)) {
-                                    let dirFilesRev: Cell (List String) = cell Nil;
-                                    collectGsaFiles(t, dirFilesRev);
-                                    let sortedDirFiles = sortUniqueStrings(@dirFilesRev);
-                                    let cf = cell sortedDirFiles;
-                                    while (match @errOpt { None -> true, Some(_) -> false } && match @cf { Nil -> false, _ -> true }) {
-                                        match @cf {
-                                            Cons(fp, rf) -> {
-                                                match readFile(fp) {
-                                                    Ok(src) -> outRev <- Cons((fp, src), @outRev),
-                                                    Err(e) -> errOpt <- Some(e),
-                                                };
-                                                cf <- rf
-                                            },
-                                            Nil -> (),
-                                        }
-                                    }
-                                } else if (fileExists(t)) {
-                                    match readFile(t) {
-                                        Ok(src) -> outRev <- Cons((t, src), @outRev),
-                                        Err(e) -> errOpt <- Some(e),
-                                    }
-                                } else {
-                                    match resolveProjectModuleTarget(t, pkgName, projSrcRoots) {
-                                        Some(fpath) -> match readFile(fpath) {
-                                            Ok(src) -> outRev <- Cons((fpath, src), @outRev),
-                                            Err(e) -> errOpt <- Some(e),
-                                        },
-                                        None -> errOpt <- Some("doctest target not found: '" + t + "'"),
-                                    }
-                                },
-                        };
-                        ct <- rt
-                    },
-                    Nil -> (),
-                }
-            }
-        },
+        ts -> tryForEach(ts, t -> match builtinModuleSource(t) {
+            Some(src) -> { outRev <- Cons((t + " (builtin)", src), @outRev); Ok(()) },
+            None ->
+                if (isDir(t)) {
+                    let dirFilesRev: Cell (List String) = cell Nil;
+                    collectGsaFiles(t, dirFilesRev);
+                    appendReadFiles(sortUniqueStrings(@dirFilesRev), outRev)
+                } else if (fileExists(t)) {
+                    appendReadFiles([t], outRev)
+                } else match resolveProjectModuleTarget(t, pkgName, projSrcRoots) {
+                    Some(fpath) -> appendReadFiles([fpath], outRev),
+                    None -> Err("doctest target not found: '" + t + "'"),
+                },
+        })?,
     };
-
-    match @errOpt {
-        Some(e) -> Err(e),
-        None -> Ok(listRev(@outRev)),
-    }
+    Ok(listRev(@outRev))
 }
 
 pub def cmdDocTest(
@@ -639,48 +531,17 @@ pub def cmdDocTest(
             let (workDir, buildDir, rootSpec, extSpecs, testTc, projPkgName, projSrcRoots) = match projOpt {
                 Some(projDir) -> {
                     let (rootMf, rootSpec0, resolvedPkgs) = resolveProjectGraph(projDir, false, None, true)?;
-                    let extSpecs0 = toLoaderPkgSpecs(resolvedPkgs);
-                    let selfPkgId = "__self_" + sanitizeIdentAlias(rootMf.mfName);
-                    let selfPkgSpec = MkPkgSpec {
-                        pkgId: selfPkgId,
-                        pkgName: rootMf.mfName,
-                        srcRoots: rootSpec0.srcRoots,
-                        deps: rootSpec0.deps,
-                    };
-                    let docRootDeps =
-                        if (rootMf.mfName != "") listAppend(rootSpec0.deps, [(rootMf.mfName, selfPkgId)])
-                        else rootSpec0.deps;
-                    let docRootSpec = MkPkgSpec {
-                        pkgId: "",
-                        pkgName: "",
-                        srcRoots: rootSpec0.srcRoots,
-                        deps: docRootDeps,
-                    };
-                    let mergedNative = mergeTargetConfigs(projDir, rootMf, resolvedPkgs, false, Nil, false, None);
-                    let tc = MkTargetCfg {
-                        tcCSources: if (mergedNative.tcOwnsMain) Nil else mergedNative.tcCSources,
-                        tcCFlags: mergedNative.tcCFlags,
-                        tcLinkFlags: if (mergedNative.tcOwnsMain) Nil else mergedNative.tcLinkFlags,
-                        tcExtraUnits: if (mergedNative.tcOwnsMain) Nil else mergedNative.tcExtraUnits,
-                        tcExports: Nil,
-                        tcWebAssets: Nil,
-                        tcOwnsMain: false,
-                        tcBootSymbol: None,
-                        tcOptLevel: None,
-                        tcStrip: None,
-                        tcSlimRuntime: false,
-                        tcEmitDts: false,
-                    };
-                    (projDir, pathJoin(projDir, "build/doctests"), docRootSpec, Cons(selfPkgSpec, extSpecs0), tc, rootMf.mfName, rootSpec0.srcRoots)
+                    let (docRootSpec, allExtSpecs, tc) = buildSelfHarnessEnv(projDir, rootMf, rootSpec0, resolvedPkgs, None);
+                    (projDir, pathJoin(projDir, "build/doctests"), docRootSpec, allExtSpecs, tc, rootMf.mfName, rootSpec0.srcRoots)
                 },
                 None -> match targets {
                     Nil -> {
                         let _ = Err("no geisha.toml found (pass a .gsa file or module name to 'geisha test --doc <target>')")?;
-                        (".", "build/doctests", MkPkgSpec { pkgId: "", pkgName: "", srcRoots: Nil, deps: Nil }, Nil, emptyDocTargetCfg(), "", Nil)
+                        (".", "build/doctests", MkPkgSpec { pkgId: "", pkgName: "", srcRoots: Nil, deps: Nil }, Nil, emptyTargetCfgWithDts(false), "", Nil)
                     },
                     _ -> {
                         let docRootSpec = MkPkgSpec { pkgId: "", pkgName: "", srcRoots: ["."], deps: Nil };
-                        (".", "build/doctests", docRootSpec, Nil, emptyDocTargetCfg(), "", Nil)
+                        (".", "build/doctests", docRootSpec, Nil, emptyTargetCfgWithDts(false), "", Nil)
                     },
                 },
             };
@@ -689,8 +550,7 @@ pub def cmdDocTest(
             let allCasesRev: Cell (List DocTestCase) = cell Nil;
             forEach(sources, entry -> {
                 let (fpath, src) = entry;
-                let cases = extractDocTests(fpath, src);
-                forEach(cases, (dt: DocTestCase) -> {
+                forEach(extractDocTests(fpath, src), (dt: DocTestCase) -> {
                     let keep = match @filterOpt {
                         None -> true,
                         Some(pat) -> strContains(dt.dtFile, pat) || strContains(joinDocCodeLines(dt.dtLines), pat),
@@ -701,12 +561,22 @@ pub def cmdDocTest(
             let allCases = listRev(@allCasesRev);
             mkdirAll(buildDir)?;
 
-            let pidStr = intToStr(c_doctest_getpid());
+            let pidStr = intToStr(currentPid());
             let passed = cell 0;
             let failed = cell 0;
             let ignored = cell 0;
             let idx = cell 0;
             let runTimeoutLimit = @timeoutMs;
+
+            let passDocTest = (label: String, suffix: String) -> {
+                printLn("  [PASS] " + label + suffix);
+                passed <- @passed + 1
+            };
+            let failDocTest = (dt: DocTestCase, label: String, suffix: String, errLineOpt: Option Int, msg: String) -> {
+                printLn("  [FAIL] " + label + suffix);
+                eprintLn(formatDocTestFailDiag(dt, errLineOpt, msg));
+                failed <- @failed + 1
+            };
 
             forEach(allCases, (dt: DocTestCase) -> {
                 let label = dt.dtFile + ":" + intToStr(dt.dtOpenLine);
@@ -720,11 +590,10 @@ pub def cmdDocTest(
 
                     let effRootSpec =
                         if (fileExists(dt.dtFile)) {
-                            let fdir = pathDirname(dt.dtFile);
                             MkPkgSpec {
                                 pkgId: rootSpec.pkgId,
                                 pkgName: rootSpec.pkgName,
-                                srcRoots: Cons(fdir, rootSpec.srcRoots),
+                                srcRoots: Cons(pathDirname(dt.dtFile), rootSpec.srcRoots),
                                 deps: rootSpec.deps,
                             }
                         } else rootSpec;
@@ -733,92 +602,40 @@ pub def cmdDocTest(
                         // `compile_fail` checks strictly the compiler front-end (lex/parse/load/type/exhaustiveness/Send/Core)
                         // so external toolchain/CC/linker failures can never be misclassified as passing `compile_fail`.
                         match cbs.cbCheckSource("<doctest>", fullCode, effRootSpec, extSpecs) {
-                            Err(_) -> {
-                                printLn("  [PASS] " + label + " (compile_fail)");
-                                passed <- @passed + 1
-                            },
-                            Ok(()) -> {
-                                let dmsg = formatDocTestFailDiag(dt, None, "doctest marked `compile_fail` unexpectedly passed type/semantic check");
-                                printLn("  [FAIL] " + label + " (compile_fail)");
-                                eprintLn(dmsg);
-                                failed <- @failed + 1
-                            },
+                            Err(_) -> passDocTest(label, " (compile_fail)"),
+                            Ok(()) -> failDocTest(dt, label, " (compile_fail)", None, "doctest marked `compile_fail` unexpectedly passed type/semantic check"),
                         }
                     } else {
-                        let compRes = cbs.cbCompileNativeExeSource("<doctest>", fullCode, effRootSpec, extSpecs, testTc, Some(outBin), rtOverrideOpt);
-                        match compRes {
-                            Err(ce) -> {
-                                let lnOpt = extractErrorLineNum(ce);
-                                let dmsg = formatDocTestFailDiag(dt, lnOpt, "doctest failed to compile: " + firstLineOf(ce));
-                                printLn("  [FAIL] " + label);
-                                eprintLn(dmsg);
-                                failed <- @failed + 1
-                            },
+                        match cbs.cbCompileNativeExeSource("<doctest>", fullCode, effRootSpec, extSpecs, testTc, Some(outBin), rtOverrideOpt) {
+                            Err(ce) -> failDocTest(dt, label, "", extractErrorLineNum(ce), "doctest failed to compile: " + firstLineOf(ce)),
                             Ok(()) ->
                                 if (dt.dtNoRun) {
                                     let _ = removeFile(outBin);
-                                    printLn("  [PASS] " + label + " (no_run)");
-                                    passed <- @passed + 1
+                                    passDocTest(label, " (no_run)")
                                 } else {
                                     let runRes = runTimeout(cmdCwd(command(outBin, Nil), workDir), runTimeoutLimit);
                                     let _ = removeFile(outBin);
                                     match runRes {
-                                        Err(re) -> {
-                                            let dmsg = formatDocTestFailDiag(dt, None, "doctest failed to launch: " + re);
-                                            printLn("  [FAIL] " + label);
-                                            eprintLn(dmsg);
-                                            failed <- @failed + 1
-                                        },
-                                        Ok(None) -> {
-                                            let dmsg = formatDocTestFailDiag(dt, None, "doctest timed out after " + intToStr(runTimeoutLimit) + "ms");
-                                            printLn("  [FAIL] " + label);
-                                            eprintLn(dmsg);
-                                            failed <- @failed + 1
-                                        },
+                                        Err(re) -> failDocTest(dt, label, "", None, "doctest failed to launch: " + re),
+                                        Ok(None) -> failDocTest(dt, label, "", None, "doctest timed out after " + intToStr(runTimeoutLimit) + "ms"),
                                         Ok(Some(out)) -> {
-                                            let exitCode = match out.status {
-                                                Exited(c) -> c,
-                                                Signaled(s) -> 128 + s,
-                                            };
+                                            let exitCode = match out.status { Exited(c) -> c, Signaled(s) -> 128 + s };
                                             if (dt.dtShouldPanic) {
-                                                if (exitCode != 0) {
-                                                    printLn("  [PASS] " + label + " (should_panic)");
-                                                    passed <- @passed + 1
-                                                } else {
-                                                    let dmsg = formatDocTestFailDiag(dt, None, "doctest marked `should_panic` exited with status 0");
-                                                    printLn("  [FAIL] " + label + " (should_panic)");
-                                                    eprintLn(dmsg);
-                                                    failed <- @failed + 1
-                                                }
+                                                if (exitCode != 0) passDocTest(label, " (should_panic)")
+                                                else failDocTest(dt, label, " (should_panic)", None, "doctest marked `should_panic` exited with status 0")
                                             } else if (exitCode != 0) {
                                                 let detail =
                                                     if (strLen(strTrim(out.stderr)) > 0) " (stderr: " + firstLineOf(strTrim(out.stderr)) + ")"
                                                     else if (strLen(strTrim(out.stdout)) > 0) " (stdout: " + firstLineOf(strTrim(out.stdout)) + ")"
                                                     else "";
-                                                let dmsg = formatDocTestFailDiag(dt, None, "doctest exited with non-zero status " + intToStr(exitCode) + detail);
-                                                printLn("  [FAIL] " + label);
-                                                eprintLn(dmsg);
-                                                failed <- @failed + 1
-                                            } else {
-                                                match dt.dtExpectedStdout {
-                                                    None -> {
-                                                        printLn("  [PASS] " + label);
-                                                        passed <- @passed + 1
-                                                    },
-                                                    Some(exp) -> {
-                                                        let actual = strTrim(normalizeCrLf(out.stdout));
-                                                        let want = strTrim(normalizeCrLf(exp));
-                                                        if (actual == want) {
-                                                            printLn("  [PASS] " + label);
-                                                            passed <- @passed + 1
-                                                        } else {
-                                                            let dmsg = formatDocTestFailDiag(dt, None, "doctest stdout mismatch: expected `" + exp + "`, got `" + actual + "`");
-                                                            printLn("  [FAIL] " + label);
-                                                            eprintLn(dmsg);
-                                                            failed <- @failed + 1
-                                                        }
-                                                    },
-                                                }
+                                                failDocTest(dt, label, "", None, "doctest exited with non-zero status " + intToStr(exitCode) + detail)
+                                            } else match dt.dtExpectedStdout {
+                                                None -> passDocTest(label, ""),
+                                                Some(exp) -> {
+                                                    let actual = strTrim(normalizeCrLf(out.stdout));
+                                                    if (actual == strTrim(normalizeCrLf(exp))) passDocTest(label, "")
+                                                    else failDocTest(dt, label, "", None, "doctest stdout mismatch: expected `" + exp + "`, got `" + actual + "`")
+                                                },
                                             }
                                         },
                                     }
