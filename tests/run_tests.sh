@@ -13747,5 +13747,68 @@ if command -v z3 >/dev/null 2>&1; then
     PASS=$((PASS + 1))
 fi
 
+# 64. std.control.Foldable (List, Option, Vec, MutArray, ImmArray + short-circuiting)
+cat > "$TMP_DIR/t_foldable.gsa" << 'EOF'
+use std.control.{Foldable, foldl, tryFoldl, forEach, any, all, findMap, contains, tryForEach, tryMap}
+use std.vec.{vecNew, vecPush}
+use std.str.intToStr
+use std.option.{Option, Some, None}
+use std.result.{Result, Ok, Err}
+
+def main(): Void = {
+    let xs = [1, 2, 3, 4];
+    let sumL = foldl(xs, 0, (a, x) -> a + x);
+    let visited = cell 0;
+    forEach(xs, _ -> visited <- @visited + 1);
+    forEach(Some(10), x -> visited <- @visited + x);
+    let noneInt: Option Int = None;
+    forEach(noneInt, x -> visited <- @visited + x);
+
+    let sc = cell 0;
+    let fm = findMap(xs, x -> { sc <- @sc + 1; if (x == 2) Some(x * 100) else None });
+    let fmVal = match fm { Some(v) -> v, None -> -1 };
+
+    let scTry = cell 0;
+    let tf = tryForEach(xs, x -> { scTry <- @scTry + 1; if (x == 3) Err("stop") else Ok(()) });
+    let tfTag = match tf { Ok(_) -> "ok", Err(e) -> e };
+
+    let tm: Result (List Int) String = tryMap([10, 20, 30], x -> Ok(x + 1));
+    let tmSum = match tm { Ok(ys) -> foldl(ys, 0, (a, x) -> a + x), Err(_) -> -1 };
+
+    let v = vecNew();
+    vecPush(v, 5);
+    vecPush(v, 15);
+    vecPush(v, 25);
+    let sumV = foldl(v, 0, (a, x) -> a + x);
+    let has15 = contains(v, 15) && !contains(v, 99) && contains(xs, 4) && contains(Some(7), 7);
+
+    let ma = arrayNew(3, 2);
+    arraySet(ma, 1, 8);
+    let ia = arrayFreeze(ma);
+    let sumA = foldl(ma, 0, (a, x) -> a + x) + foldl(ia, 0, (a, x) -> a + x);
+    let allPos = all(xs, x -> x > 0) && all(v, x -> x > 0) && all(ia, x -> x > 0) && all(noneInt, x -> x > 999);
+
+    printLn(
+        intToStr(sumL)
+        + "|" + intToStr(@visited)
+        + "|" + intToStr(fmVal) + ":" + intToStr(@sc)
+        + "|" + tfTag + ":" + intToStr(@scTry)
+        + "|" + intToStr(tmSum)
+        + "|" + intToStr(sumV)
+        + "|" + intToStr(sumA)
+        + "|" + (if (has15 && allPos) "ok" else "bad")
+    )
+}
+EOF
+EXP_FOLDABLE="10|14|200:2|stop:3|63|45|24|ok"
+"$GEISHA_BIN" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/t_foldable$EXE_EXT" "$TMP_DIR/t_foldable.gsa"
+assert_eq "foldable_native" "$EXP_FOLDABLE" "$("$TMP_DIR/t_foldable$EXE_EXT")"
+if command -v node >/dev/null 2>&1; then
+    "$GEISHA_BIN" --target js -o "$TMP_DIR/t_foldable.mjs" "$TMP_DIR/t_foldable.gsa"
+    assert_eq "foldable_js" "$EXP_FOLDABLE" "$(node "$TMP_DIR/t_foldable.mjs")"
+    "$GEISHA_BIN" --target wasm-gc -o "$TMP_DIR/t_foldable_wgc.wasm" "$TMP_DIR/t_foldable.gsa"
+    assert_eq "foldable_wasmgc" "$EXP_FOLDABLE" "$(node "$TMP_DIR/t_foldable_wgc.mjs")"
+fi
+
 echo "All $PASS end-to-end test suites passed!"
 
