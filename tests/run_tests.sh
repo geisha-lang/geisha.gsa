@@ -12629,14 +12629,26 @@ concept ShipMethod a {
 concept Demand a : Send a {
     def ask(x: a): a = demand(x)
 }
+concept ShipList a : Send (List a) {
+    def shipL(xs: List a): List a = demand(xs)
+}
+concept ShipListM a {
+    def (Send (List a)) => shipLM(xs: List a): List a = await(spawn(() -> xs))
+}
 instance Ship Int
 instance ShipMethod Int
 instance Demand Int
-def main(): Void = printLn(intToStr(ship(4)) + "|" + intToStr(shipM(7)) + "|" + intToStr(ask(9)))
+instance ShipList Int
+instance ShipListM Int
+def headOr0(xs: List Int): Int = match xs { Cons(h, _) -> h, Nil -> 0 }
+def main(): Void = printLn(
+    intToStr(ship(4)) + "|" + intToStr(shipM(7)) + "|" + intToStr(ask(9))
+    + "|" + intToStr(headOr0(shipL([2]))) + "|" + intToStr(headOr0(shipLM([3])))
+)
 EOF
 "$GEISHA_BIN" check "$TMP_DIR/d1_concept_default_send_ok.gsa" >/dev/null
 "$GEISHA_BIN" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/d1_concept_default_send_ok$EXE_EXT" "$TMP_DIR/d1_concept_default_send_ok.gsa"
-assert_eq "d1_concept_default_send_ok" "4|7|9" "$("$TMP_DIR/d1_concept_default_send_ok$EXE_EXT")"
+assert_eq "d1_concept_default_send_ok" "4|7|9|2|3" "$("$TMP_DIR/d1_concept_default_send_ok$EXE_EXT")"
 
 cat > "$TMP_DIR/d1_concept_default_send_err.gsa" << 'EOF'
 use std.task.{spawn, await}
@@ -12651,6 +12663,41 @@ D1_SRC=$?
 set -e
 if [ "$D1_SRC" -eq 0 ] || ! printf '%s' "$D1_SERR" | grep -q "Unsatisfied constraint 'Send'" || printf '%s' "$D1_SERR" | grep -q '\$sk_'; then
     echo "FAIL [d1_concept_default_send_err]: expected Unsatisfied constraint 'Send' without \$sk_ leak, got rc=$D1_SRC: $D1_SERR" >&2
+    exit 1
+fi
+
+cat > "$TMP_DIR/d1_concept_default_send_list_err.gsa" << 'EOF'
+def (Send t) => demand(x: t): t = x
+concept BadShipList a {
+    def shipL(xs: List a): List a = demand(xs)
+}
+def main(): Void = ()
+EOF
+set +e
+D1_SLERR="$("$GEISHA_BIN" check "$TMP_DIR/d1_concept_default_send_list_err.gsa" 2>&1)"
+D1_SLRC=$?
+set -e
+if [ "$D1_SLRC" -eq 0 ] || ! printf '%s' "$D1_SLERR" | grep -q "Unsatisfied constraint 'Send'" || printf '%s' "$D1_SLERR" | grep -q '\$sk_'; then
+    echo "FAIL [d1_concept_default_send_list_err]: expected Unsatisfied constraint 'Send' for missing Send (List a), got rc=$D1_SLRC: $D1_SLERR" >&2
+    exit 1
+fi
+
+# Round 4 P2 #2: Missing instance diagnostic in concept default prints `(a)` without `$sk_` leak
+cat > "$TMP_DIR/d1_concept_default_missing_inst_pretty.gsa" << 'EOF'
+concept Display a {
+    show: a -> String
+}
+concept BadDisp a {
+    def render(x: a): String = show(x)
+}
+def main(): Void = ()
+EOF
+set +e
+D1_DERR="$("$GEISHA_BIN" check "$TMP_DIR/d1_concept_default_missing_inst_pretty.gsa" 2>&1)"
+D1_DRC=$?
+set -e
+if [ "$D1_DRC" -eq 0 ] || ! printf '%s' "$D1_DERR" | grep -q "No instance of 'Display' for (a)" || printf '%s' "$D1_DERR" | grep -q '\$sk_'; then
+    echo "FAIL [d1_concept_default_missing_inst_pretty]: expected clean 'No instance of Display for (a)' without \$sk_ leak, got rc=$D1_DRC: $D1_DERR" >&2
     exit 1
 fi
 PASS=$((PASS + 1))
@@ -13130,6 +13177,60 @@ EOF
 assert_eq "d2_user_entry_knownlabel" "user-label" "$("$D2_UKL_DIR/entry$EXE_EXT")"
 (cd "$D2_UKL_DIR" && "$ABS_GEISHA_KL" build --runtime "$ABS_RT_KL" -o "$D2_UKL_DIR/main$EXE_EXT")
 assert_eq "d2_user_module_knownlabel" "user-label" "$("$D2_UKL_DIR/main$EXE_EXT")"
+
+# Round 4 P1: Coexistence of user `concept KnownLabel` in entry with library using built-in `KnownLabel` + `Field`,
+# AND user `instance KnownLabel Int` cannot spoof built-in `fieldName(Field Int Int)`
+D2_COEX_DIR="$TMP_DIR/d2_knownlabel_coexist"
+mkdir -p "$D2_COEX_DIR/src"
+cat > "$D2_COEX_DIR/geisha.toml" << 'EOF'
+name = "d2_knownlabel_coexist"
+version = "0.1.0"
+entry = "src/main.gsa"
+EOF
+cat > "$D2_COEX_DIR/src/labels.gsa" << 'EOF'
+pub concept KeyName a {
+    keyName: a -> String
+}
+pub instance KeyName String { def keyName(_) = "" }
+pub instance (KnownLabel l, KeyName a) => KeyName (Field l a) {
+    def keyName(f) = fieldName(f)
+}
+pub data User : KeyName { email: String }
+pub def readEmail(): String = keyName(User { email: "a@b.c" })
+EOF
+cat > "$D2_COEX_DIR/src/main.gsa" << 'EOF'
+use labels.{readEmail}
+concept KnownLabel a {
+    display: a -> String
+}
+instance KnownLabel Int {
+    def display(_) = "user"
+}
+def main(): Void = printLn(readEmail() + "|" + display(1))
+EOF
+(cd "$D2_COEX_DIR" && "$ABS_GEISHA_KL" build --runtime "$ABS_RT_KL" -o "$D2_COEX_DIR/main$EXE_EXT")
+assert_eq "d2_knownlabel_coexist_ok" "email|user" "$("$D2_COEX_DIR/main$EXE_EXT")"
+
+cat > "$TMP_DIR/d2_knownlabel_spoof_reject.gsa" << 'EOF'
+concept KnownLabel a {
+    display: a -> String
+}
+instance KnownLabel Int {
+    def display(_) = "spoof"
+}
+def main(): Void = {
+    let f: Field Int Int = Field(1);
+    printLn(fieldName(f))
+}
+EOF
+set +e
+D2_SPOOF_ERR="$("$GEISHA_BIN" check "$TMP_DIR/d2_knownlabel_spoof_reject.gsa" 2>&1)"
+D2_SPOOF_RC=$?
+set -e
+if [ "$D2_SPOOF_RC" -eq 0 ] || ! printf '%s' "$D2_SPOOF_ERR" | grep -q "not a compile-time generic label" || printf '%s' "$D2_SPOOF_ERR" | grep -q '\$builtin\.'; then
+    echo "FAIL [d2_knownlabel_spoof_reject]: expected check to reject fieldName(Field Int Int) cleanly, got rc=$D2_SPOOF_RC: $D2_SPOOF_ERR" >&2
+    exit 1
+fi
 PASS=$((PASS + 1))
 
 # D2 (5): Sum constructor labels stay unqualified for new `Ctor` while legacy `Named` preserves `v.vname` (P1 #4 & Round 2 P1 #1)
