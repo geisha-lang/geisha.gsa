@@ -27,10 +27,20 @@ void gc_enter_blocking_capture(void);
 void gc_leave_blocking(void);
 
 /* Allocation APIs */
+/* Exact pointer-bitmap descriptor for >40-word objects.
+ * Contract: `desc` must have static/process lifetime, be writable (for lazy atomic
+ * registration of `desc_id`), and be zero-initialized (`desc_id == 0`). */
+typedef struct gc_type_desc_t {
+    uint32_t desc_id;
+    uint32_t bitmap_words;
+    uint64_t bitmap[];
+} gc_type_desc_t;
+
 void *gc_alloc(size_t size_bytes);
 void *gc_alloc_atomic(size_t size_bytes);
 void *gc_alloc_atomic_uninit(size_t size_bytes);
 void *gc_alloc_masked(size_t size_bytes, uint64_t ptr_mask);
+void *gc_alloc_typed(size_t size_bytes, gc_type_desc_t *desc);
 
 /* Compiler-owned MutArray storage. Offsets are static byte offsets of GC
  * pointer slots within each element. A single pointer at offset zero may
@@ -41,11 +51,13 @@ void gs_scoped_ptr_free(void *array);
 
 /* Sticky generational write barrier (called on pointer mutations to Cell / MutArray) */
 void gc_write_barrier(void *container_ptr);
+void gc_write_barrier_slot(void *container_ptr, void *slot_ptr, size_t elem_bytes);
 
 /* Diagnostics & explicit collection */
 void gc_collect_major(void);
 void gc_trim(void);
 void gc_set_thresholds(size_t minor_bytes, size_t major_bytes);
+void gc_set_percent(size_t gc_percent);
 void gc_set_mem_limit(size_t soft_limit_bytes);
 size_t gc_collection_count(void);
 size_t gc_minor_collection_count(void);

@@ -24,6 +24,9 @@
 #define GC_NUM_CLASSES      31u
 #define GC_MAX_SMALL_BYTES  4096u
 #define GC_BITMAP_WORDS     16u /* 16 * 64 = 1024 max slots per 16 KB page (min slot 16 B) */
+#define GC_CARD_SHIFT       9u  /* 512 bytes (64 words) per write-barrier card */
+#define GC_CARD_SIZE        ((size_t)1u << GC_CARD_SHIFT)
+#define GC_CARD_WORDS       (GC_CARD_SIZE / sizeof(void *))
 
 typedef struct gc_free_slot_t {
     struct gc_free_slot_t *next;
@@ -67,7 +70,11 @@ typedef struct gc_large_t {
     size_t map_size;
     size_t payload_words;
     uintptr_t payload_ptr;
-    bool marked;
+    uint8_t *cards;
+    size_t card_count;
+    uint8_t card_queued;
+    uint8_t card_all_dirty;
+    uint8_t marked;
 } gc_large_t;
 
 #endif
