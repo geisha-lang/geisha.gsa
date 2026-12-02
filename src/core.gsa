@@ -20,7 +20,7 @@ use ast.{
     UnOp, UnNot, UnNeg, UnBitNot,
     VarDecl, MkVarDecl,
     Pattern, PatVar, PatWild, PatLit, PatTuple, PatCtor, PatStruct,
-    Span
+    Span, eachList, mapList, anyList, allList
 }
 use infer.{AdtInfo, VariantInfo, isConcreteTypeSend}
 pub use core.ir.{
@@ -130,176 +130,63 @@ pub def intrinsicSendClosureArg(callee: String): Option Int =
     else if (callee == "__concActorCall" || callee == "__concActorSend" || callee == "parTabulate") Some(1)
     else None
 
+def findNonSendGlobalVisit(
+    tm: TaggedTerm,
+    fns: Map String FunDef,
+    globalTys: Map String Type,
+    adtReg: Map String AdtInfo,
+    visitedFns: Map String Bool,
+    found: Cell (Option (String, Type))
+): Bool = match tm.tnode {
+    TmGlobalVar(gn) -> match mapGet(globalTys, gn) {
+        Some(gty) -> if (!isConcreteTypeSend(adtReg, gty)) { found <- Some((gn, gty)); true } else false,
+        None -> false,
+    },
+    TmApplyDir(vd, args) ->
+        anyList(args, a -> findNonSendGlobalVisit(a, fns, globalTys, adtReg, visitedFns, found))
+        || if (!mapContains(visitedFns, vd.vname)) {
+            mapInsert(visitedFns, vd.vname, true);
+            match mapGet(fns, vd.vname) {
+                Some(fd) -> findNonSendGlobalVisit(fd.fnBody, fns, globalTys, adtReg, visitedFns, found),
+                None -> false,
+            }
+        } else false,
+    TmMakeCls(_, cls, body) -> {
+        let inCls =
+            if (!mapContains(visitedFns, cls.clsEntry)) {
+                mapInsert(visitedFns, cls.clsEntry, true);
+                match mapGet(fns, cls.clsEntry) {
+                    Some(fd) -> findNonSendGlobalVisit(fd.fnBody, fns, globalTys, adtReg, visitedFns, found),
+                    None -> false,
+                }
+            } else false;
+        inCls || findNonSendGlobalVisit(body, fns, globalTys, adtReg, visitedFns, found)
+    },
+    _ -> anyTermChild(tm, c -> findNonSendGlobalVisit(c, fns, globalTys, adtReg, visitedFns, found)),
+}
+
 def findNonSendGlobalInTerm(
     tm: TaggedTerm,
     fns: Map String FunDef,
     globalTys: Map String Type,
     adtReg: Map String AdtInfo,
     visitedFns: Map String Bool
-): Option (String, Type) = match tm.tnode {
-    TmGlobalVar(gn) -> match mapGet(globalTys, gn) {
-        Some(gty) -> if (!isConcreteTypeSend(adtReg, gty)) Some((gn, gty)) else None,
-        None -> None,
-    },
-    TmApplyDir(vd, args) -> {
-        let inArgs = findNonSendGlobalInList(args, fns, globalTys, adtReg, visitedFns);
-        match inArgs {
-            Some(hit) -> Some(hit),
-            None ->
-                if (!mapContains(visitedFns, vd.vname)) {
-                    mapInsert(visitedFns, vd.vname, true);
-                    match mapGet(fns, vd.vname) {
-                        Some(fd) -> findNonSendGlobalInTerm(fd.fnBody, fns, globalTys, adtReg, visitedFns),
-                        None -> None,
-                    }
-                } else None,
-        }
-    },
-    TmMakeCls(_, cls, body) -> {
-        let inCls =
-            if (!mapContains(visitedFns, cls.clsEntry)) {
-                mapInsert(visitedFns, cls.clsEntry, true);
-                match mapGet(fns, cls.clsEntry) {
-                    Some(fd) -> findNonSendGlobalInTerm(fd.fnBody, fns, globalTys, adtReg, visitedFns),
-                    None -> None,
-                }
-            } else None;
-        match inCls {
-            Some(hit) -> Some(hit),
-            None -> findNonSendGlobalInTerm(body, fns, globalTys, adtReg, visitedFns),
-        }
-    },
-    TmApplyCls(c, args) -> match findNonSendGlobalInTerm(c, fns, globalTys, adtReg, visitedFns) {
-        Some(hit) -> Some(hit),
-        None -> findNonSendGlobalInList(args, fns, globalTys, adtReg, visitedFns),
-    },
-    TmTuple(es) -> findNonSendGlobalInList(es, fns, globalTys, adtReg, visitedFns),
-    TmBlock(es) -> findNonSendGlobalInList(es, fns, globalTys, adtReg, visitedFns),
-    TmMakeData(_, _, es, _, _) -> findNonSendGlobalInList(es, fns, globalTys, adtReg, visitedFns),
-    TmBin(_, l, r) -> match findNonSendGlobalInTerm(l, fns, globalTys, adtReg, visitedFns) {
-        Some(hit) -> Some(hit),
-        None -> findNonSendGlobalInTerm(r, fns, globalTys, adtReg, visitedFns),
-    },
-    TmUn(_, e) -> findNonSendGlobalInTerm(e, fns, globalTys, adtReg, visitedFns),
-    TmGetTag(e) -> findNonSendGlobalInTerm(e, fns, globalTys, adtReg, visitedFns),
-    TmLet(_, v, b) -> match findNonSendGlobalInTerm(v, fns, globalTys, adtReg, visitedFns) {
-        Some(hit) -> Some(hit),
-        None -> findNonSendGlobalInTerm(b, fns, globalTys, adtReg, visitedFns),
-    },
-    TmIf(c, t, e) -> match findNonSendGlobalInTerm(c, fns, globalTys, adtReg, visitedFns) {
-        Some(hit) -> Some(hit),
-        None -> match findNonSendGlobalInTerm(t, fns, globalTys, adtReg, visitedFns) {
-            Some(hit) -> Some(hit),
-            None -> findNonSendGlobalInTerm(e, fns, globalTys, adtReg, visitedFns),
-        },
-    },
-    TmWhile(c, b) -> match findNonSendGlobalInTerm(c, fns, globalTys, adtReg, visitedFns) {
-        Some(hit) -> Some(hit),
-        None -> findNonSendGlobalInTerm(b, fns, globalTys, adtReg, visitedFns),
-    },
-    TmMatch(s, arms) -> match findNonSendGlobalInTerm(s, fns, globalTys, adtReg, visitedFns) {
-        Some(hit) -> Some(hit),
-        None -> findNonSendGlobalInArms(arms, fns, globalTys, adtReg, visitedFns),
-    },
-    _ -> None,
+): Option (String, Type) = {
+    let found: Cell (Option (String, Type)) = cell None;
+    let _ = findNonSendGlobalVisit(tm, fns, globalTys, adtReg, visitedFns, found);
+    @found
 }
 
-def findNonSendGlobalInList(
-    es: List TaggedTerm,
-    fns: Map String FunDef,
-    globalTys: Map String Type,
-    adtReg: Map String AdtInfo,
-    visitedFns: Map String Bool
-): Option (String, Type) = match es {
-    Nil -> None,
-    Cons(h, t) -> match findNonSendGlobalInTerm(h, fns, globalTys, adtReg, visitedFns) {
-        Some(hit) -> Some(hit),
-        None -> findNonSendGlobalInList(t, fns, globalTys, adtReg, visitedFns),
-    },
-}
-
-def findNonSendGlobalInArms(
-    arms: List CoreArm,
-    fns: Map String FunDef,
-    globalTys: Map String Type,
-    adtReg: Map String AdtInfo,
-    visitedFns: Map String Bool
-): Option (String, Type) = match arms {
-    Nil -> None,
-    Cons(a, r) -> {
-        let gHit = match a.caGuard {
-            Some(g) -> findNonSendGlobalInTerm(g, fns, globalTys, adtReg, visitedFns),
-            None -> None,
-        };
-        match gHit {
-            Some(hit) -> Some(hit),
-            None -> match findNonSendGlobalInTerm(a.caBody, fns, globalTys, adtReg, visitedFns) {
-                Some(hit) -> Some(hit),
-                None -> findNonSendGlobalInArms(r, fns, globalTys, adtReg, visitedFns),
-            },
-        }
-    },
-}
-
-def collectLocalClosuresInTerm(tm: TaggedTerm, closures: Map String ClosureSpec, aliases: Map String String): Void = match tm.tnode {
-    TmMakeCls(vd, cls, body) -> {
-        mapInsert(closures, vd.vname, cls);
-        collectLocalClosuresInTerm(body, closures, aliases)
-    },
-    TmLet(vd, val, body) -> {
-        match val.tnode {
+def collectLocalClosuresInTerm(tm: TaggedTerm, closures: Map String ClosureSpec, aliases: Map String String): Void = {
+    match tm.tnode {
+        TmMakeCls(vd, cls, _) -> mapInsert(closures, vd.vname, cls),
+        TmLet(vd, val, _) -> match val.tnode {
             TmVar(rhs) -> mapInsert(aliases, vd.vname, rhs),
             _ -> (),
-        };
-        collectLocalClosuresInTerm(val, closures, aliases);
-        collectLocalClosuresInTerm(body, closures, aliases)
-    },
-    TmTuple(es) -> collectLocalClosuresInList(es, closures, aliases),
-    TmBlock(es) -> collectLocalClosuresInList(es, closures, aliases),
-    TmApplyDir(_, args) -> collectLocalClosuresInList(args, closures, aliases),
-    TmMakeData(_, _, args, _, _) -> collectLocalClosuresInList(args, closures, aliases),
-    TmApplyCls(c, args) -> {
-        collectLocalClosuresInTerm(c, closures, aliases);
-        collectLocalClosuresInList(args, closures, aliases)
-    },
-    TmBin(_, l, r) -> {
-        collectLocalClosuresInTerm(l, closures, aliases);
-        collectLocalClosuresInTerm(r, closures, aliases)
-    },
-    TmUn(_, e) -> collectLocalClosuresInTerm(e, closures, aliases),
-    TmGetTag(e) -> collectLocalClosuresInTerm(e, closures, aliases),
-    TmIf(c, t, e) -> {
-        collectLocalClosuresInTerm(c, closures, aliases);
-        collectLocalClosuresInTerm(t, closures, aliases);
-        collectLocalClosuresInTerm(e, closures, aliases)
-    },
-    TmWhile(c, b) -> {
-        collectLocalClosuresInTerm(c, closures, aliases);
-        collectLocalClosuresInTerm(b, closures, aliases)
-    },
-    TmMatch(s, arms) -> {
-        collectLocalClosuresInTerm(s, closures, aliases);
-        let cur = cellNew(arms);
-        while (match cellGet(cur) { Nil -> false, _ -> true }) {
-            match cellGet(cur) {
-                Cons(a, r) -> {
-                    match a.caGuard { Some(g) -> collectLocalClosuresInTerm(g, closures, aliases), None -> () };
-                    collectLocalClosuresInTerm(a.caBody, closures, aliases);
-                    cellSet(cur, r)
-                },
-                Nil -> (),
-            }
-        }
-    },
-    _ -> (),
-}
-
-def collectLocalClosuresInList(es: List TaggedTerm, closures: Map String ClosureSpec, aliases: Map String String): Void = match es {
-    Nil -> (),
-    Cons(h, t) -> {
-        collectLocalClosuresInTerm(h, closures, aliases);
-        collectLocalClosuresInList(t, closures, aliases)
-    },
+        },
+        _ -> (),
+    };
+    eachTermChild(tm, c -> collectLocalClosuresInTerm(c, closures, aliases))
 }
 
 def resolveAliasName(id: String, aliases: Map String String, hops: Int): String =
@@ -337,15 +224,15 @@ def verifySinkClosureSpec(
     match mapGet(fns, cls.clsEntry) {
         None -> Ok(()),
         Some(clsFn) -> {
-            let curFv = cellNew(clsFn.fnFvs);
-            while (match cellGet(curFv) { Nil -> false, _ -> true }) {
-                match cellGet(curFv) {
+            let curFv = cell clsFn.fnFvs;
+            while (match @curFv { Nil -> false, _ -> true }) {
+                match @curFv {
                     Cons(fvd, r) -> {
                         let fvTy = schemeBody(fvd.vscm);
                         if (!isConcreteTypeSend(adtReg, fvTy)) {
                             returnCoreErr("Concurrent closure captures non-Send variable '" + fvd.vname + "' of type '" + typeToString(fvTy) + "'")?
-                        } else ();
-                        cellSet(curFv, r)
+                        };
+                        curFv <- r
                     },
                     Nil -> (),
                 }
@@ -361,86 +248,32 @@ def verifySinkClosureSpec(
 
 def returnCoreErr(msg: String): Result Void String = Err(msg)
 
-def verifyConcCallsInTerm(
+def verifyConcCallsWalk(
     tm: TaggedTerm,
     closures: Map String ClosureSpec,
     aliases: Map String String,
     fns: Map String FunDef,
     globalTys: Map String Type,
-    adtReg: Map String AdtInfo
-): Result Void String = match tm.tnode {
-    TmApplyDir(vd, args) -> {
-        verifyConcCallsInList(args, closures, aliases, fns, globalTys, adtReg)?;
-        match intrinsicSendClosureArg(vd.vname) {
+    adtReg: Map String AdtInfo,
+    errOut: Cell (Option String)
+): Bool =
+    if (anyTermChild(tm, c -> verifyConcCallsWalk(c, closures, aliases, fns, globalTys, adtReg, errOut))) true
+    else match tm.tnode {
+        TmApplyDir(vd, args) -> match intrinsicSendClosureArg(vd.vname) {
             Some(argIdx) -> match listNthTerm(args, argIdx) {
                 Some(argTm) -> match resolveClosureSpecArg(argTm, closures, aliases) {
-                    Some(cls) -> verifySinkClosureSpec(cls, fns, globalTys, adtReg),
-                    None -> Ok(()),
+                    Some(cls) -> match verifySinkClosureSpec(cls, fns, globalTys, adtReg) {
+                        Ok(_) -> false,
+                        Err(msg) -> { errOut <- Some(msg); true },
+                    },
+                    None -> false,
                 },
-                None -> Ok(()),
+                None -> false,
             },
-            None -> Ok(()),
-        }
-    },
-    TmMakeCls(_, _, body) -> verifyConcCallsInTerm(body, closures, aliases, fns, globalTys, adtReg),
-    TmApplyCls(c, args) -> {
-        verifyConcCallsInTerm(c, closures, aliases, fns, globalTys, adtReg)?;
-        verifyConcCallsInList(args, closures, aliases, fns, globalTys, adtReg)
-    },
-    TmTuple(es) -> verifyConcCallsInList(es, closures, aliases, fns, globalTys, adtReg),
-    TmBlock(es) -> verifyConcCallsInList(es, closures, aliases, fns, globalTys, adtReg),
-    TmMakeData(_, _, es, _, _) -> verifyConcCallsInList(es, closures, aliases, fns, globalTys, adtReg),
-    TmBin(_, l, r) -> {
-        verifyConcCallsInTerm(l, closures, aliases, fns, globalTys, adtReg)?;
-        verifyConcCallsInTerm(r, closures, aliases, fns, globalTys, adtReg)
-    },
-    TmUn(_, e) -> verifyConcCallsInTerm(e, closures, aliases, fns, globalTys, adtReg),
-    TmGetTag(e) -> verifyConcCallsInTerm(e, closures, aliases, fns, globalTys, adtReg),
-    TmLet(_, v, b) -> {
-        verifyConcCallsInTerm(v, closures, aliases, fns, globalTys, adtReg)?;
-        verifyConcCallsInTerm(b, closures, aliases, fns, globalTys, adtReg)
-    },
-    TmIf(c, t, e) -> {
-        verifyConcCallsInTerm(c, closures, aliases, fns, globalTys, adtReg)?;
-        verifyConcCallsInTerm(t, closures, aliases, fns, globalTys, adtReg)?;
-        verifyConcCallsInTerm(e, closures, aliases, fns, globalTys, adtReg)
-    },
-    TmWhile(c, b) -> {
-        verifyConcCallsInTerm(c, closures, aliases, fns, globalTys, adtReg)?;
-        verifyConcCallsInTerm(b, closures, aliases, fns, globalTys, adtReg)
-    },
-    TmMatch(s, arms) -> {
-        verifyConcCallsInTerm(s, closures, aliases, fns, globalTys, adtReg)?;
-        let cur = cellNew(arms);
-        while (match cellGet(cur) { Nil -> false, _ -> true }) {
-            match cellGet(cur) {
-                Cons(a, r) -> {
-                    match a.caGuard { Some(g) -> verifyConcCallsInTerm(g, closures, aliases, fns, globalTys, adtReg)?, None -> () };
-                    verifyConcCallsInTerm(a.caBody, closures, aliases, fns, globalTys, adtReg)?;
-                    cellSet(cur, r)
-                },
-                Nil -> (),
-            }
-        };
-        Ok(())
-    },
-    _ -> Ok(()),
-}
-
-def verifyConcCallsInList(
-    es: List TaggedTerm,
-    closures: Map String ClosureSpec,
-    aliases: Map String String,
-    fns: Map String FunDef,
-    globalTys: Map String Type,
-    adtReg: Map String AdtInfo
-): Result Void String = match es {
-    Nil -> Ok(()),
-    Cons(h, t) -> {
-        verifyConcCallsInTerm(h, closures, aliases, fns, globalTys, adtReg)?;
-        verifyConcCallsInList(t, closures, aliases, fns, globalTys, adtReg)
-    },
-}
+            None -> false,
+        },
+        _ -> false,
+    }
 
 pub def verifyConcurrentClosures(
     fns: Map String FunDef,
@@ -449,32 +282,21 @@ pub def verifyConcurrentClosures(
     adtReg: Map String AdtInfo
 ): Result Void String = {
     let globalTys: Map String Type = mapNew();
-    let cg = cellNew(globals);
-    while (match cellGet(cg) { Nil -> false, _ -> true }) {
-        match cellGet(cg) {
-            Cons(g, r) -> { mapInsert(globalTys, g.gvName, g.gvTy); cellSet(cg, r) },
-            Nil -> (),
-        }
-    };
-    let cf = cellNew(fnNames);
-    while (match cellGet(cf) { Nil -> false, _ -> true }) {
-        match cellGet(cf) {
-            Cons(fnm, r) -> {
-                match mapGet(fns, fnm) {
-                    Some(fd) -> {
-                        let closures: Map String ClosureSpec = mapNew();
-                        let aliases: Map String String = mapNew();
-                        collectLocalClosuresInTerm(fd.fnBody, closures, aliases);
-                        verifyConcCallsInTerm(fd.fnBody, closures, aliases, fns, globalTys, adtReg)?
-                    },
-                    None -> (),
-                };
-                cellSet(cf, r)
-            },
-            Nil -> (),
-        }
-    };
-    Ok(())
+    eachList(globals, (g: GlobalValDef) -> mapInsert(globalTys, g.gvName, g.gvTy));
+    let errOut: Cell (Option String) = cell None;
+    let _ = anyList(fnNames, fnm -> match mapGet(fns, fnm) {
+        Some(fd) -> {
+            let closures: Map String ClosureSpec = mapNew();
+            let aliases: Map String String = mapNew();
+            collectLocalClosuresInTerm(fd.fnBody, closures, aliases);
+            verifyConcCallsWalk(fd.fnBody, closures, aliases, fns, globalTys, adtReg, errOut)
+        },
+        None -> false,
+    });
+    match @errOut {
+        Some(msg) -> Err(msg),
+        None -> Ok(()),
+    }
 }
 
 
@@ -533,13 +355,8 @@ pub def mayHaveArrayPointers(ty: Type): Bool =
 def arrayPointerCandidate(ty: Type): Bool = match ty {
     TyCon("Arena") -> false,
     TyCon("ScopedPtr") -> false,
-    TyTuple(fields) -> arrayPointerField(fields),
+    TyTuple(fields) -> anyList(fields, f -> arrayPointerCandidate(f)),
     _ -> !scopeScalar(ty),
-}
-
-def arrayPointerField(fields: List Type): Bool = match fields {
-    Nil -> false,
-    Cons(field, rest) -> arrayPointerCandidate(field) || arrayPointerField(rest),
 }
 
 pub def isStackAlloc(esc: EscapeInfo, fnName: String, bindingName: String): Bool =
@@ -581,28 +398,18 @@ def typeBlocksInline(ty: Type): Bool = match ty {
     },
 }
 
-def typeListBlocksInline(ts: List Type): Bool = match ts {
-    Nil -> false,
-    Cons(h, t) -> typeBlocksInline(h) || typeListBlocksInline(t),
-}
+def typeListBlocksInline(ts: List Type): Bool = anyList(ts, t -> typeBlocksInline(t))
 
-def varDeclListBlocksInline(vds: List VarDecl): Bool = match vds {
-    Nil -> false,
-    Cons(vd, r) -> typeBlocksInline(schemeBody(vd.vscm)) || varDeclListBlocksInline(r),
-}
+def varDeclListBlocksInline(vds: List VarDecl): Bool =
+    anyList(vds, (vd: VarDecl) -> typeBlocksInline(schemeBody(vd.vscm)))
 
 pub def leafPatOk(pat: Pattern): Bool = match pat {
     PatWild -> true,
     PatLit(_) -> true,
     PatVar(_, _) -> true,
-    PatTuple(ps) -> leafPatListOk(ps),
-    PatCtor(_, ps) -> leafPatListOk(ps),
+    PatTuple(ps) -> allList(ps, p -> leafPatOk(p)),
+    PatCtor(_, ps) -> allList(ps, p -> leafPatOk(p)),
     PatStruct(_, _) -> false,
-}
-
-def leafPatListOk(ps: List Pattern): Bool = match ps {
-    Nil -> true,
-    Cons(p, r) -> leafPatOk(p) && leafPatListOk(r),
 }
 
 def leafTermCost(tm: TaggedTerm, fns: Map String FunDef, externs: Map String ExternDef): Int = {
@@ -725,17 +532,17 @@ pub def isEligibleTinyLeafFn(fd: FunDef, fns: Map String FunDef, externs: Map St
 
 def inlineModPrefix(fnName: String): String = {
     let n = strLen(fnName);
-    let lastDot = cellNew(-1);
-    let i = cellNew(0);
-    while (cellGet(i) < n) {
-        let b = strByteAt(fnName, cellGet(i));
-        if (b == 36) cellSet(i, n)
+    let lastDot = cell (-1);
+    let i = cell 0;
+    while (@i < n) {
+        let b = strByteAt(fnName, @i);
+        if (b == 36) i <- n
         else {
-            if (b == 46) cellSet(lastDot, cellGet(i)) else ();
-            cellSet(i, cellGet(i) + 1)
+            if (b == 46) lastDot <- @i;
+            i <- @i + 1
         }
     };
-    let d = cellGet(lastDot);
+    let d = @lastDot;
     if (d > 0) strSlice(fnName, 0, d) else ""
 }
 
@@ -752,13 +559,13 @@ pub def lookupInlineEnv(env: List (String, String), name: String): String = matc
 def cleanCoreBinderHint(hint: String): String = {
     let n = strLen(hint);
     if (n > 0 && strByteAt(hint, 0) == 36) {
-        let lastDollar = cellNew(-1);
-        let i = cellNew(0);
-        while (cellGet(i) < n) {
-            if (strByteAt(hint, cellGet(i)) == 36) cellSet(lastDollar, cellGet(i)) else ();
-            cellSet(i, cellGet(i) + 1)
+        let lastDollar = cell (-1);
+        let i = cell 0;
+        while (@i < n) {
+            if (strByteAt(hint, @i) == 36) lastDollar <- @i;
+            i <- @i + 1
         };
-        let d = cellGet(lastDollar);
+        let d = @lastDollar;
         if (d >= 0 && d + 1 < n) strSlice(hint, d + 1, n) else hint
     } else hint
 }
@@ -782,20 +589,8 @@ pub data CoreCloneOps {
     },
 }
 
-def mapInlineEnvStrList(env: List (String, String), xs: List String): List String = {
-    let rev: Cell (List String) = cellNew(Nil);
-    let cur = cellNew(xs);
-    while (match cellGet(cur) { Nil -> false, _ -> true }) {
-        match cellGet(cur) {
-            Cons(x, r) -> {
-                cellSet(rev, Cons(lookupInlineEnv(env, x), cellGet(rev)));
-                cellSet(cur, r)
-            },
-            Nil -> (),
-        }
-    };
-    listRev(cellGet(rev))
-}
+def mapInlineEnvStrList(env: List (String, String), xs: List String): List String =
+    mapList(xs, x -> lookupInlineEnv(env, x))
 
 pub def alphaRenamePattern(
     pat: Pattern,
@@ -817,21 +612,15 @@ pub def alphaRenamePattern(
         (PatCtor(cn, ps2), env2)
     },
     PatStruct(cn, named) -> {
-        let rev: Cell (List (String, Pattern, Span, Bool)) = cellNew(Nil);
-        let curEnv = cellNew(env);
-        let cur = cellNew(named);
-        while (match cellGet(cur) { Nil -> false, _ -> true }) {
-            match cellGet(cur) {
-                Cons((fnm, p, sp, pun), r) -> {
-                    let (np, ns) = alphaRenamePattern(p, freshBinder, cellGet(curEnv));
-                    cellSet(rev, Cons((fnm, np, sp, pun), cellGet(rev)));
-                    cellSet(curEnv, ns);
-                    cellSet(cur, r)
-                },
-                Nil -> (),
-            }
-        };
-        (PatStruct(cn, listRev(cellGet(rev))), cellGet(curEnv))
+        let rev: Cell (List (String, Pattern, Span, Bool)) = cell Nil;
+        let curEnv = cell env;
+        eachList(named, entry -> {
+            let (fnm, p, sp, pun) = entry;
+            let (np, ns) = alphaRenamePattern(p, freshBinder, @curEnv);
+            rev <- Cons((fnm, np, sp, pun), @rev);
+            curEnv <- ns
+        });
+        (PatStruct(cn, listRev(@rev)), @curEnv)
     },
 }
 
@@ -840,21 +629,14 @@ def alphaRenamePatternList(
     freshBinder: (String) -> String,
     env: List (String, String)
 ): (List Pattern, List (String, String)) = {
-    let rev: Cell (List Pattern) = cellNew(Nil);
-    let curEnv = cellNew(env);
-    let cur = cellNew(ps);
-    while (match cellGet(cur) { Nil -> false, _ -> true }) {
-        match cellGet(cur) {
-            Cons(p, r) -> {
-                let (p2, env1) = alphaRenamePattern(p, freshBinder, cellGet(curEnv));
-                cellSet(rev, Cons(p2, cellGet(rev)));
-                cellSet(curEnv, env1);
-                cellSet(cur, r)
-            },
-            Nil -> (),
-        }
-    };
-    (listRev(cellGet(rev)), cellGet(curEnv))
+    let rev: Cell (List Pattern) = cell Nil;
+    let curEnv = cell env;
+    eachList(ps, p -> {
+        let (p2, env1) = alphaRenamePattern(p, freshBinder, @curEnv);
+        rev <- Cons(p2, @rev);
+        curEnv <- env1
+    });
+    (listRev(@rev), @curEnv)
 }
 
 pub def coreCloneTerm(ops: CoreCloneOps, tm: TaggedTerm, env: List (String, String)): TaggedTerm = {
@@ -1057,185 +839,39 @@ pub def rewriteTermInlineLeaves(
     tm: TaggedTerm,
     leaves: Map String FunDef,
     nextId: Cell Int
-): TaggedTerm = {
-    let sp = tm.tspan;
-    let sc = tm.tscm;
-    match tm.tnode {
-        TmLit(_) -> tm,
-        TmVar(_) -> tm,
-        TmGlobalVar(_) -> tm,
-        TmTuple(es) -> MkTerm {
-            tspan: sp,
-            tscm: sc,
-            tnode: TmTuple(rewriteTermListInlineLeaves(callerName, es, leaves, nextId)),
-        },
-        TmBlock(es) -> MkTerm {
-            tspan: sp,
-            tscm: sc,
-            tnode: TmBlock(rewriteTermListInlineLeaves(callerName, es, leaves, nextId)),
-        },
-        TmMakeCls(vd, cls, body) -> MkTerm {
-            tspan: sp,
-            tscm: sc,
-            tnode: TmMakeCls(vd, cls, rewriteTermInlineLeaves(callerName, body, leaves, nextId)),
-        },
-        TmApplyCls(c, args) -> MkTerm {
-            tspan: sp,
-            tscm: sc,
-            tnode: TmApplyCls(
-                rewriteTermInlineLeaves(callerName, c, leaves, nextId),
-                rewriteTermListInlineLeaves(callerName, args, leaves, nextId)
-            ),
-        },
-        TmApplyDir(vd, args) -> {
-            let args2 = rewriteTermListInlineLeaves(callerName, args, leaves, nextId);
-            match mapGet(leaves, vd.vname) {
-                Some(callee) ->
-                    if (
-                        callerName != callee.fnName
-                        && canInlineIntoCaller(callerName, callee.fnName)
-                        && typesEqual(schemeBody(sc), schemeBody(callee.fnBody.tscm))
-                        && inlineParamsMatchArgs(callee.fnParams, args2)
-                    ) {
-                        let (pNames, pEnv) = allocParamInlineBinders(callee.fnParams, nextId);
-                        let cloned = alphaCloneTerm(callee.fnBody, nextId, pEnv, sp);
-                        wrapInlinedParamLets(pNames, args2, cloned, sp, sc)
-                    } else MkTerm { tspan: sp, tscm: sc, tnode: TmApplyDir(vd, args2) },
-                None -> MkTerm { tspan: sp, tscm: sc, tnode: TmApplyDir(vd, args2) },
-            }
-        },
-        TmBin(op, l, r) -> MkTerm {
-            tspan: sp,
-            tscm: sc,
-            tnode: TmBin(
-                op,
-                rewriteTermInlineLeaves(callerName, l, leaves, nextId),
-                rewriteTermInlineLeaves(callerName, r, leaves, nextId)
-            ),
-        },
-        TmUn(op, e1) -> MkTerm {
-            tspan: sp,
-            tscm: sc,
-            tnode: TmUn(op, rewriteTermInlineLeaves(callerName, e1, leaves, nextId)),
-        },
-        TmLet(vd, e1, e2) -> MkTerm {
-            tspan: sp,
-            tscm: sc,
-            tnode: TmLet(
-                vd,
-                rewriteTermInlineLeaves(callerName, e1, leaves, nextId),
-                rewriteTermInlineLeaves(callerName, e2, leaves, nextId)
-            ),
-        },
-        TmIf(c, t, e) -> MkTerm {
-            tspan: sp,
-            tscm: sc,
-            tnode: TmIf(
-                rewriteTermInlineLeaves(callerName, c, leaves, nextId),
-                rewriteTermInlineLeaves(callerName, t, leaves, nextId),
-                rewriteTermInlineLeaves(callerName, e, leaves, nextId)
-            ),
-        },
-        TmWhile(c, b) -> MkTerm {
-            tspan: sp,
-            tscm: sc,
-            tnode: TmWhile(
-                rewriteTermInlineLeaves(callerName, c, leaves, nextId),
-                rewriteTermInlineLeaves(callerName, b, leaves, nextId)
-            ),
-        },
-        TmMatch(s, arms) -> MkTerm {
-            tspan: sp,
-            tscm: sc,
-            tnode: TmMatch(
-                rewriteTermInlineLeaves(callerName, s, leaves, nextId),
-                rewriteArmListInlineLeaves(callerName, arms, leaves, nextId)
-            ),
-        },
-        TmMakeData(cn, tag, args, fTys, tArgs) -> MkTerm {
-            tspan: sp,
-            tscm: sc,
-            tnode: TmMakeData(cn, tag, rewriteTermListInlineLeaves(callerName, args, leaves, nextId), fTys, tArgs),
-        },
-        TmGetTag(e1) -> MkTerm {
-            tspan: sp,
-            tscm: sc,
-            tnode: TmGetTag(rewriteTermInlineLeaves(callerName, e1, leaves, nextId)),
-        },
-    }
-}
-
-def rewriteTermListInlineLeaves(
-    callerName: String,
-    es: List TaggedTerm,
-    leaves: Map String FunDef,
-    nextId: Cell Int
-): List TaggedTerm = match es {
-    Nil -> Nil,
-    Cons(h, t) -> Cons(
-        rewriteTermInlineLeaves(callerName, h, leaves, nextId),
-        rewriteTermListInlineLeaves(callerName, t, leaves, nextId)
-    ),
-}
-
-def rewriteArmListInlineLeaves(
-    callerName: String,
-    arms: List CoreArm,
-    leaves: Map String FunDef,
-    nextId: Cell Int
-): List CoreArm = match arms {
-    Nil -> Nil,
-    Cons(a, r) -> {
-        let g2 = match a.caGuard {
-            Some(g) -> Some(rewriteTermInlineLeaves(callerName, g, leaves, nextId)),
-            None -> None,
-        };
-        let b2 = rewriteTermInlineLeaves(callerName, a.caBody, leaves, nextId);
-        Cons(
-            MkCoreArm { caPat: a.caPat, caGuard: g2, caBody: b2 },
-            rewriteArmListInlineLeaves(callerName, r, leaves, nextId)
-        )
-    },
-}
-
-def termListHasCheckedOp(ts: List TaggedTerm, fns: Map String FunDef, externs: Map String ExternDef): Bool = match ts {
-    Nil -> false,
-    Cons(t, r) -> if (termHasCheckedOp(t, fns, externs)) true else termListHasCheckedOp(r, fns, externs),
-}
-
-def armListHasCheckedOp(arms: List CoreArm, fns: Map String FunDef, externs: Map String ExternDef): Bool = match arms {
-    Nil -> false,
-    Cons(a, r) -> {
-        let gHas = match a.caGuard { Some(g) -> termHasCheckedOp(g, fns, externs), None -> false };
-        if (gHas || termHasCheckedOp(a.caBody, fns, externs)) true else armListHasCheckedOp(r, fns, externs)
-    },
-}
-
-pub def termHasCheckedOp(tm: TaggedTerm, fns: Map String FunDef, externs: Map String ExternDef): Bool = match tm.tnode {
-    TmBin(op, a, b) -> {
-        let isDiv = match op { OpDiv -> true, OpRem -> true, _ -> false };
-        isDiv || termHasCheckedOp(a, fns, externs) || termHasCheckedOp(b, fns, externs)
-    },
+): TaggedTerm = match tm.tnode {
     TmApplyDir(vd, args) -> {
-        let nm = vd.vname;
-        let isArr =
+        let args2 = mapList(args, a -> rewriteTermInlineLeaves(callerName, a, leaves, nextId));
+        match mapGet(leaves, vd.vname) {
+            Some(callee) ->
+                if (
+                    callerName != callee.fnName
+                    && canInlineIntoCaller(callerName, callee.fnName)
+                    && typesEqual(schemeBody(tm.tscm), schemeBody(callee.fnBody.tscm))
+                    && inlineParamsMatchArgs(callee.fnParams, args2)
+                ) {
+                    let (pNames, pEnv) = allocParamInlineBinders(callee.fnParams, nextId);
+                    let cloned = alphaCloneTerm(callee.fnBody, nextId, pEnv, tm.tspan);
+                    wrapInlinedParamLets(pNames, args2, cloned, tm.tspan, tm.tscm)
+                } else MkTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmApplyDir(vd, args2) },
+            None -> MkTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmApplyDir(vd, args2) },
+        }
+    },
+    _ -> mapTermChildren(tm, c -> rewriteTermInlineLeaves(callerName, c, leaves, nextId)),
+}
+
+pub def termHasCheckedOp(tm: TaggedTerm, fns: Map String FunDef, externs: Map String ExternDef): Bool = {
+    let selfChecked = match tm.tnode {
+        TmBin(op, _, _) -> match op { OpDiv -> true, OpRem -> true, _ -> false },
+        TmApplyDir(vd, _) -> {
+            let nm = vd.vname;
             !isShadowedBuiltin(nm, fns, externs)
             && (nm == "arrayGet" || nm == "immArrayGet" || nm == "arraySet"
-                || nm == "arrayNew" || nm == "arrayNewZeroed");
-        isArr || termListHasCheckedOp(args, fns, externs)
-    },
-    TmApplyCls(f, args) -> termHasCheckedOp(f, fns, externs) || termListHasCheckedOp(args, fns, externs),
-    TmTuple(es) -> termListHasCheckedOp(es, fns, externs),
-    TmBlock(es) -> termListHasCheckedOp(es, fns, externs),
-    TmMakeCls(_, _, body) -> termHasCheckedOp(body, fns, externs),
-    TmMakeData(_, _, fs, _, _) -> termListHasCheckedOp(fs, fns, externs),
-    TmUn(_, a) -> termHasCheckedOp(a, fns, externs),
-    TmLet(_, v, b) -> termHasCheckedOp(v, fns, externs) || termHasCheckedOp(b, fns, externs),
-    TmIf(c, t, e) -> termHasCheckedOp(c, fns, externs) || termHasCheckedOp(t, fns, externs) || termHasCheckedOp(e, fns, externs),
-    TmWhile(c, b) -> termHasCheckedOp(c, fns, externs) || termHasCheckedOp(b, fns, externs),
-    TmMatch(s, arms) -> termHasCheckedOp(s, fns, externs) || armListHasCheckedOp(arms, fns, externs),
-    TmGetTag(e) -> termHasCheckedOp(e, fns, externs),
-    _ -> false,
+                || nm == "arrayNew" || nm == "arrayNewZeroed")
+        },
+        _ -> false,
+    };
+    selfChecked || anyTermChild(tm, c -> termHasCheckedOp(c, fns, externs))
 }
 
 def isPureScalarAssumeTermCoreList(ts: List TaggedTerm, fns: Map String FunDef, externs: Map String ExternDef): Bool = match ts {
@@ -1311,22 +947,6 @@ def pruneLeadingUnitStmts(es: List TaggedTerm): List TaggedTerm = match es {
         else Cons(hd, pruneLeadingUnitStmts(rest)),
 }
 
-def eraseContractsTermList(ts: List TaggedTerm, keepReq: Bool, fns: Map String FunDef, externs: Map String ExternDef): List TaggedTerm = match ts {
-    Nil -> Nil,
-    Cons(t, r) -> Cons(eraseContractsTerm(t, keepReq, fns, externs), eraseContractsTermList(r, keepReq, fns, externs)),
-}
-
-def eraseContractsArms(arms: List CoreArm, keepReq: Bool, fns: Map String FunDef, externs: Map String ExternDef): List CoreArm = match arms {
-    Nil -> Nil,
-    Cons(a, r) -> {
-        let g2 = match a.caGuard { Some(g) -> Some(eraseContractsTerm(g, keepReq, fns, externs)), None -> None };
-        Cons(
-            MkCoreArm { caPat: a.caPat, caGuard: g2, caBody: eraseContractsTerm(a.caBody, keepReq, fns, externs) },
-            eraseContractsArms(r, keepReq, fns, externs)
-        )
-    },
-}
-
 pub def eraseContractsTerm(tm: TaggedTerm, keepReq: Bool, fns: Map String FunDef, externs: Map String ExternDef): TaggedTerm = {
     let mk = (n: Term) -> MkTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: n };
     match tm.tnode {
@@ -1339,10 +959,10 @@ pub def eraseContractsTerm(tm: TaggedTerm, keepReq: Bool, fns: Map String FunDef
                     Cons(a0, _) -> isPureScalarAssumeTermCore(a0, fns, externs),
                     Nil -> false,
                 };
-                if (keepThis) mk(TmApplyDir(vd, eraseContractsTermList(args, keepReq, fns, externs)))
+                if (keepThis) mk(TmApplyDir(vd, mapList(args, a -> eraseContractsTerm(a, keepReq, fns, externs))))
                 else MkTerm { tspan: tm.tspan, tscm: ScmMono(TyVoid), tnode: TmLit(LitUnit) }
             } else {
-                mk(TmApplyDir(vd, eraseContractsTermList(args, keepReq, fns, externs)))
+                mk(TmApplyDir(vd, mapList(args, a -> eraseContractsTerm(a, keepReq, fns, externs))))
             }
         },
         TmLet(vd, v, b) -> {
@@ -1361,23 +981,13 @@ pub def eraseContractsTerm(tm: TaggedTerm, keepReq: Bool, fns: Map String FunDef
             }
         },
         TmBlock(es) -> {
-            let mapped = pruneLeadingUnitStmts(eraseContractsTermList(es, keepReq, fns, externs));
+            let mapped = pruneLeadingUnitStmts(mapList(es, e -> eraseContractsTerm(e, keepReq, fns, externs)));
             match mapped {
                 Cons(single, Nil) -> single,
                 _ -> mk(TmBlock(mapped)),
             }
         },
-        TmApplyCls(f, args) -> mk(TmApplyCls(eraseContractsTerm(f, keepReq, fns, externs), eraseContractsTermList(args, keepReq, fns, externs))),
-        TmTuple(es) -> mk(TmTuple(eraseContractsTermList(es, keepReq, fns, externs))),
-        TmMakeCls(vd, cs, body) -> mk(TmMakeCls(vd, cs, eraseContractsTerm(body, keepReq, fns, externs))),
-        TmMakeData(adt, tag, fs, t1, t2) -> mk(TmMakeData(adt, tag, eraseContractsTermList(fs, keepReq, fns, externs), t1, t2)),
-        TmBin(op, a, b) -> mk(TmBin(op, eraseContractsTerm(a, keepReq, fns, externs), eraseContractsTerm(b, keepReq, fns, externs))),
-        TmUn(op, a) -> mk(TmUn(op, eraseContractsTerm(a, keepReq, fns, externs))),
-        TmIf(c, t, e) -> mk(TmIf(eraseContractsTerm(c, keepReq, fns, externs), eraseContractsTerm(t, keepReq, fns, externs), eraseContractsTerm(e, keepReq, fns, externs))),
-        TmWhile(c, b) -> mk(TmWhile(eraseContractsTerm(c, keepReq, fns, externs), eraseContractsTerm(b, keepReq, fns, externs))),
-        TmMatch(s, arms) -> mk(TmMatch(eraseContractsTerm(s, keepReq, fns, externs), eraseContractsArms(arms, keepReq, fns, externs))),
-        TmGetTag(e) -> mk(TmGetTag(eraseContractsTerm(e, keepReq, fns, externs))),
-        _ -> tm,
+        _ -> mapTermChildren(tm, c -> eraseContractsTerm(c, keepReq, fns, externs)),
     }
 }
 

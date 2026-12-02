@@ -14,7 +14,8 @@ use ast.{
     OpEq, OpNe, OpLt, OpLe, OpGt, OpGe,
     UnOp, UnNot, UnNeg, UnBitNot,
     VarDecl, MkVarDecl, Pattern, PatVar, PatWild, PatLit, PatTuple, PatCtor, PatStruct,
-    Span, emptySpan
+    Span, emptySpan,
+    eachList, mapList, filterList, foldList, anyList, allList, eachOpt, mapOpt
 }
 use infer.{AdtInfo, VariantInfo}
 use diag.formatSpanDiagHint
@@ -26,7 +27,8 @@ use core.{
     TmMakeCls, TmLet, TmIf, TmWhile, TmBin, TmUn, TmMatch, TmMakeData, TmGetTag,
     isShadowedBuiltin, mkUnitTerm, mkContractCheckTerm, mkDecreasesCheckTerm,
     kUnique, collectPatVarsList, kTypeHasMutContainer, kTypeIsCloneablePreState, assocLookupStr, mkDeepClonePreStateTerm, kAdtHeadAndArgs,
-    CoreCloneOps, MkCoreCloneOps, coreCloneTerm, alphaRenamePattern
+    CoreCloneOps, MkCoreCloneOps, coreCloneTerm, alphaRenamePattern,
+    eachTermChild, anyTermChild, mapTermChildren, mapTermChildrenScoped, anyTermChildScoped
 }
 
 data CheckLowerCtx {
@@ -43,81 +45,36 @@ data CheckLowerCtx {
     },
 }
 
-def termListMentionsAnyBound(ts: List TaggedTerm, targets: List String, shadowed: List String): Bool = match ts {
-    Nil -> false,
-    Cons(h, r) -> if (termMentionsAnyBound(h, targets, shadowed)) true else termListMentionsAnyBound(r, targets, shadowed),
-}
-
 def termMentionsAnyBound(tm: TaggedTerm, targets: List String, shadowed: List String): Bool = match tm.tnode {
     TmVar(v) -> !listContainsStr(shadowed, v) && listContainsStr(targets, v),
-    TmTuple(es) -> termListMentionsAnyBound(es, targets, shadowed),
-    TmBlock(es) -> termListMentionsAnyBound(es, targets, shadowed),
-    TmMakeData(_, _, fs, _, _) -> termListMentionsAnyBound(fs, targets, shadowed),
+    TmWhile(_, _) -> false,
     TmApplyDir(vd, args) ->
         if ((vd.vname == "$gs$forall" || vd.vname == "$gs$exists") && listLen(args) == 2) {
             match args {
                 Cons(qv, Cons(qb, _)) -> match qv.tnode {
                     TmVar(qn) -> termMentionsAnyBound(qb, targets, Cons(qn, shadowed)),
-                    _ -> termListMentionsAnyBound(args, targets, shadowed),
+                    _ -> anyList(args, a -> termMentionsAnyBound(a, targets, shadowed)),
                 },
                 _ -> false,
             }
-        } else termListMentionsAnyBound(args, targets, shadowed),
-    TmApplyCls(c, args) -> termMentionsAnyBound(c, targets, shadowed) || termListMentionsAnyBound(args, targets, shadowed),
-    TmMakeCls(vd, _, b) -> termMentionsAnyBound(b, targets, Cons(vd.vname, shadowed)),
-    TmBin(_, l, r) -> termMentionsAnyBound(l, targets, shadowed) || termMentionsAnyBound(r, targets, shadowed),
-    TmUn(_, e) -> termMentionsAnyBound(e, targets, shadowed),
-    TmGetTag(e) -> termMentionsAnyBound(e, targets, shadowed),
-    TmLet(vd, v, b) ->
-        termMentionsAnyBound(v, targets, shadowed)
-        || termMentionsAnyBound(b, targets, Cons(vd.vname, shadowed)),
-    TmIf(c, t, e) ->
-        termMentionsAnyBound(c, targets, shadowed)
-        || termMentionsAnyBound(t, targets, shadowed)
-        || termMentionsAnyBound(e, targets, shadowed),
-    TmMatch(s, arms) ->
-        if (termMentionsAnyBound(s, targets, shadowed)) true
-        else {
-            let hit = cellNew(false);
-            let cur = cellNew(arms);
-            while (!cellGet(hit) && match cellGet(cur) { Nil -> false, _ -> true }) {
-                match cellGet(cur) {
-                    Cons(a, r) -> {
-                        let sh2 = collectPatVarsList(a.caPat, shadowed);
-                        let gHit = match a.caGuard { Some(g) -> termMentionsAnyBound(g, targets, sh2), None -> false };
-                        if (gHit || termMentionsAnyBound(a.caBody, targets, sh2)) cellSet(hit, true) else ();
-                        cellSet(cur, r)
-                    },
-                    Nil -> (),
-                }
-            };
-            cellGet(hit)
-        },
-    _ -> false,
+        } else anyList(args, a -> termMentionsAnyBound(a, targets, shadowed)),
+    _ -> anyTermChildScoped(tm, shadowed, (c, sh) -> termMentionsAnyBound(c, targets, sh)),
 }
 
-def assocHasGlobPair(xs: List (String, Type), gn: String): Bool = match xs {
-    Nil -> false,
-    Cons((k, _), r) -> if (k == gn) true else assocHasGlobPair(r, gn),
-}
+def assocHasGlobPair(xs: List (String, Type), gn: String): Bool =
+    anyList(xs, entry -> { let (k, _) = entry; k == gn })
 
 def mergeGlobPairs(base: List (String, Type), extra: List (String, Type)): (List (String, Type), Bool) = {
-    let acc = cellNew(base);
-    let added = cellNew(false);
-    let cur = cellNew(extra);
-    while (match cellGet(cur) { Nil -> false, _ -> true }) {
-        match cellGet(cur) {
-            Cons((gn, gty), r) -> {
-                if (!assocHasGlobPair(cellGet(acc), gn)) {
-                    cellSet(acc, listAppend(cellGet(acc), [(gn, gty)]));
-                    cellSet(added, true)
-                } else ();
-                cellSet(cur, r)
-            },
-            Nil -> (),
+    let acc = cell base;
+    let added = cell false;
+    eachList(extra, entry -> {
+        let (gn, gty) = entry;
+        if (!assocHasGlobPair(@acc, gn)) {
+            acc <- listAppend(@acc, [(gn, gty)]);
+            added <- true
         }
-    };
-    (cellGet(acc), cellGet(added))
+    });
+    (@acc, @added)
 }
 
 def scanDirectMutGlobsAndCallees(
@@ -126,90 +83,18 @@ def scanDirectMutGlobsAndCallees(
     globTys: Map String Type,
     globsOut: Cell (List (String, Type)),
     calleesOut: Cell (List String)
-): Void = match tm.tnode {
-    TmGlobalVar(gn) -> match mapGet(globTys, gn) {
-        Some(gty) ->
-            if (kTypeHasMutContainer(ctx, gty, Nil) && !assocHasGlobPair(cellGet(globsOut), gn)) {
-                cellSet(globsOut, listAppend(cellGet(globsOut), [(gn, gty)]))
-            } else (),
-        None -> (),
-    },
-    TmApplyDir(vd, args) -> {
-        cellSet(calleesOut, addUniqueStr(cellGet(calleesOut), vd.vname));
-        let ca = cellNew(args);
-        while (match cellGet(ca) { Nil -> false, _ -> true }) {
-            match cellGet(ca) {
-                Cons(a, r) -> { scanDirectMutGlobsAndCallees(ctx, a, globTys, globsOut, calleesOut); cellSet(ca, r) },
-                Nil -> (),
+): Void = {
+    match tm.tnode {
+        TmGlobalVar(gn) -> eachOpt(mapGet(globTys, gn), gty ->
+            if (kTypeHasMutContainer(ctx, gty, Nil) && !assocHasGlobPair(@globsOut, gn)) {
+                globsOut <- listAppend(@globsOut, [(gn, gty)])
             }
-        }
-    },
-    TmApplyCls(c, args) -> {
-        scanDirectMutGlobsAndCallees(ctx, c, globTys, globsOut, calleesOut);
-        let ca = cellNew(args);
-        while (match cellGet(ca) { Nil -> false, _ -> true }) {
-            match cellGet(ca) {
-                Cons(a, r) -> { scanDirectMutGlobsAndCallees(ctx, a, globTys, globsOut, calleesOut); cellSet(ca, r) },
-                Nil -> (),
-            }
-        }
-    },
-    TmMakeCls(_, cs, b) -> {
-        cellSet(calleesOut, addUniqueStr(cellGet(calleesOut), cs.clsEntry));
-        scanDirectMutGlobsAndCallees(ctx, b, globTys, globsOut, calleesOut)
-    },
-    TmTuple(es) -> {
-        let cur = cellNew(es);
-        while (match cellGet(cur) { Nil -> false, _ -> true }) {
-            match cellGet(cur) { Cons(e, r) -> { scanDirectMutGlobsAndCallees(ctx, e, globTys, globsOut, calleesOut); cellSet(cur, r) }, Nil -> () }
-        }
-    },
-    TmBlock(es) -> {
-        let cur = cellNew(es);
-        while (match cellGet(cur) { Nil -> false, _ -> true }) {
-            match cellGet(cur) { Cons(e, r) -> { scanDirectMutGlobsAndCallees(ctx, e, globTys, globsOut, calleesOut); cellSet(cur, r) }, Nil -> () }
-        }
-    },
-    TmMakeData(_, _, fs, _, _) -> {
-        let cur = cellNew(fs);
-        while (match cellGet(cur) { Nil -> false, _ -> true }) {
-            match cellGet(cur) { Cons(e, r) -> { scanDirectMutGlobsAndCallees(ctx, e, globTys, globsOut, calleesOut); cellSet(cur, r) }, Nil -> () }
-        }
-    },
-    TmBin(_, l, r) -> {
-        scanDirectMutGlobsAndCallees(ctx, l, globTys, globsOut, calleesOut);
-        scanDirectMutGlobsAndCallees(ctx, r, globTys, globsOut, calleesOut)
-    },
-    TmUn(_, e) -> scanDirectMutGlobsAndCallees(ctx, e, globTys, globsOut, calleesOut),
-    TmGetTag(e) -> scanDirectMutGlobsAndCallees(ctx, e, globTys, globsOut, calleesOut),
-    TmLet(_, v, b) -> {
-        scanDirectMutGlobsAndCallees(ctx, v, globTys, globsOut, calleesOut);
-        scanDirectMutGlobsAndCallees(ctx, b, globTys, globsOut, calleesOut)
-    },
-    TmIf(c, t, e) -> {
-        scanDirectMutGlobsAndCallees(ctx, c, globTys, globsOut, calleesOut);
-        scanDirectMutGlobsAndCallees(ctx, t, globTys, globsOut, calleesOut);
-        scanDirectMutGlobsAndCallees(ctx, e, globTys, globsOut, calleesOut)
-    },
-    TmWhile(c, b) -> {
-        scanDirectMutGlobsAndCallees(ctx, c, globTys, globsOut, calleesOut);
-        scanDirectMutGlobsAndCallees(ctx, b, globTys, globsOut, calleesOut)
-    },
-    TmMatch(s, arms) -> {
-        scanDirectMutGlobsAndCallees(ctx, s, globTys, globsOut, calleesOut);
-        let cur = cellNew(arms);
-        while (match cellGet(cur) { Nil -> false, _ -> true }) {
-            match cellGet(cur) {
-                Cons(a, r) -> {
-                    match a.caGuard { Some(g) -> scanDirectMutGlobsAndCallees(ctx, g, globTys, globsOut, calleesOut), None -> () };
-                    scanDirectMutGlobsAndCallees(ctx, a.caBody, globTys, globsOut, calleesOut);
-                    cellSet(cur, r)
-                },
-                Nil -> (),
-            }
-        }
-    },
-    _ -> (),
+        ),
+        TmApplyDir(vd, _) -> calleesOut <- addUniqueStr(@calleesOut, vd.vname),
+        TmMakeCls(_, cs, _) -> calleesOut <- addUniqueStr(@calleesOut, cs.clsEntry),
+        _ -> (),
+    };
+    eachTermChild(tm, c -> scanDirectMutGlobsAndCallees(ctx, c, globTys, globsOut, calleesOut))
 }
 
 def computeTransitiveFnMutGlobs(
@@ -220,88 +105,45 @@ def computeTransitiveFnMutGlobs(
 ): Map String (List (String, Type)) = {
     let mutMap: Map String (List (String, Type)) = mapNew();
     let calleesMap: Map String (List String) = mapNew();
-    let cf = cellNew(fnNames);
-    while (match cellGet(cf) { Nil -> false, _ -> true }) {
-        match cellGet(cf) {
-            Cons(nm, r) -> {
-                match mapGet(fns, nm) {
-                    Some(fd) -> {
-                        let gs: Cell (List (String, Type)) = cellNew(Nil);
-                        let cs: Cell (List String) = cellNew(Nil);
-                        scanDirectMutGlobsAndCallees(ctx, fd.fnBody, globTys, gs, cs);
-                        mapInsert(mutMap, nm, cellGet(gs));
-                        mapInsert(calleesMap, nm, cellGet(cs))
-                    },
-                    None -> (),
-                };
-                cellSet(cf, r)
-            },
-            Nil -> (),
-        }
-    };
-    let changed = cellNew(true);
-    while (cellGet(changed)) {
-        cellSet(changed, false);
-        let cf2 = cellNew(fnNames);
-        while (match cellGet(cf2) { Nil -> false, _ -> true }) {
-            match cellGet(cf2) {
-                Cons(nm, r) -> {
-                    let curGs = cellNew(match mapGet(mutMap, nm) { Some(xs) -> xs, None -> Nil });
-                    let cs = cellNew(match mapGet(calleesMap, nm) { Some(xs) -> xs, None -> Nil });
-                    let localChg = cellNew(false);
-                    while (match cellGet(cs) { Nil -> false, _ -> true }) {
-                        match cellGet(cs) {
-                            Cons(cnm, rc) -> {
-                                let cGs = match mapGet(mutMap, cnm) { Some(xs) -> xs, None -> Nil };
-                                let (merged, didAdd) = mergeGlobPairs(cellGet(curGs), cGs);
-                                if (didAdd) {
-                                    cellSet(curGs, merged);
-                                    cellSet(localChg, true)
-                                } else ();
-                                cellSet(cs, rc)
-                            },
-                            Nil -> (),
-                        }
-                    };
-                    if (cellGet(localChg)) {
-                        mapInsert(mutMap, nm, cellGet(curGs));
-                        cellSet(changed, true)
-                    } else ();
-                    cellSet(cf2, r)
-                },
-                Nil -> (),
+    eachList(fnNames, nm ->
+        eachOpt(mapGet(fns, nm), (fd: FunDef) -> {
+            let gs: Cell (List (String, Type)) = cell Nil;
+            let cs: Cell (List String) = cell Nil;
+            scanDirectMutGlobsAndCallees(ctx, fd.fnBody, globTys, gs, cs);
+            mapInsert(mutMap, nm, @gs);
+            mapInsert(calleesMap, nm, @cs)
+        })
+    );
+    let changed = cell true;
+    while (@changed) {
+        changed <- false;
+        eachList(fnNames, nm -> {
+            let curGs = cell (match mapGet(mutMap, nm) { Some(xs) -> xs, None -> Nil });
+            let cs = match mapGet(calleesMap, nm) { Some(xs) -> xs, None -> Nil };
+            let localChg = cell false;
+            eachList(cs, cnm -> {
+                let cGs = match mapGet(mutMap, cnm) { Some(xs) -> xs, None -> Nil };
+                let (merged, didAdd) = mergeGlobPairs(@curGs, cGs);
+                if (didAdd) {
+                    curGs <- merged;
+                    localChg <- true
+                }
+            });
+            if (@localChg) {
+                mapInsert(mutMap, nm, @curGs);
+                changed <- true
             }
-        }
+        })
     };
     mutMap
 }
 
 def appendExtraParamTypesToScm(scm: Scheme, extraGs: List (String, Type)): Scheme = {
-    let extraTysRev: Cell (List Type) = cellNew(Nil);
-    let cg = cellNew(extraGs);
-    while (match cellGet(cg) { Nil -> false, _ -> true }) {
-        match cellGet(cg) {
-            Cons((_, gty), r) -> { cellSet(extraTysRev, Cons(gty, cellGet(extraTysRev))); cellSet(cg, r) },
-            Nil -> (),
-        }
-    };
-    let extraTys = listRev(cellGet(extraTysRev));
+    let extraTys = mapList(extraGs, entry -> { let (_, gty) = entry; gty });
     match schemeBody(scm) {
         TyArr(m, ptys, rty) -> ScmMono(TyArr(m, listAppend(ptys, extraTys), rty)),
         other -> ScmMono(other),
     }
-}
-
-def rewriteBodyWithOldGlobalParamsList(cctx: CheckLowerCtx, ts: List TaggedTerm, gs: List (String, Type)): List TaggedTerm = {
-    let rev: Cell (List TaggedTerm) = cellNew(Nil);
-    let cur = cellNew(ts);
-    while (match cellGet(cur) { Nil -> false, _ -> true }) {
-        match cellGet(cur) {
-            Cons(h, r) -> { cellSet(rev, Cons(rewriteBodyWithOldGlobalParams(cctx, h, gs), cellGet(rev))); cellSet(cur, r) },
-            Nil -> (),
-        }
-    };
-    listRev(cellGet(rev))
 }
 
 def rewriteBodyWithOldGlobalParams(cctx: CheckLowerCtx, tm: TaggedTerm, gs: List (String, Type)): TaggedTerm = {
@@ -312,56 +154,22 @@ def rewriteBodyWithOldGlobalParams(cctx: CheckLowerCtx, tm: TaggedTerm, gs: List
             if (assocHasGlobPair(gs, gn)) MkTerm { tspan: sp, tscm: scm, tnode: TmVar("__oldg$" + gn) }
             else tm,
         TmApplyDir(vd, args) -> {
-            let rwArgs = rewriteBodyWithOldGlobalParamsList(cctx, args, gs);
+            let rwArgs = mapList(args, a -> rewriteBodyWithOldGlobalParams(cctx, a, gs));
             let subGs = match mapGet(cctx.clFnMutGlobs, vd.vname) { Some(xs) -> xs, None -> Nil };
             match subGs {
                 Nil -> MkTerm { tspan: sp, tscm: scm, tnode: TmApplyDir(vd, rwArgs) },
                 _ -> {
                     let specNm = ensureOldGlobalSpecializedFn(cctx, vd.vname, subGs);
-                    let extraArgsRev: Cell (List TaggedTerm) = cellNew(Nil);
-                    let cg = cellNew(subGs);
-                    while (match cellGet(cg) { Nil -> false, _ -> true }) {
-                        match cellGet(cg) {
-                            Cons((sgn, sgty), rg) -> {
-                                cellSet(extraArgsRev, Cons(MkTerm { tspan: sp, tscm: ScmMono(sgty), tnode: TmVar("__oldg$" + sgn) }, cellGet(extraArgsRev)));
-                                cellSet(cg, rg)
-                            },
-                            Nil -> (),
-                        }
-                    };
+                    let extraArgs = mapList(subGs, entry -> {
+                        let (sgn, sgty) = entry;
+                        MkTerm { tspan: sp, tscm: ScmMono(sgty), tnode: TmVar("__oldg$" + sgn) }
+                    });
                     let newVd = MkVarDecl { vname: specNm, vscm: appendExtraParamTypesToScm(vd.vscm, subGs) };
-                    MkTerm { tspan: sp, tscm: scm, tnode: TmApplyDir(newVd, listAppend(rwArgs, listRev(cellGet(extraArgsRev)))) }
+                    MkTerm { tspan: sp, tscm: scm, tnode: TmApplyDir(newVd, listAppend(rwArgs, extraArgs)) }
                 },
             }
         },
-        TmApplyCls(c, args) -> MkTerm { tspan: sp, tscm: scm, tnode: TmApplyCls(rewriteBodyWithOldGlobalParams(cctx, c, gs), rewriteBodyWithOldGlobalParamsList(cctx, args, gs)) },
-        TmMakeCls(vd, cs, b) -> MkTerm { tspan: sp, tscm: scm, tnode: TmMakeCls(vd, cs, rewriteBodyWithOldGlobalParams(cctx, b, gs)) },
-        TmTuple(es) -> MkTerm { tspan: sp, tscm: scm, tnode: TmTuple(rewriteBodyWithOldGlobalParamsList(cctx, es, gs)) },
-        TmBlock(es) -> MkTerm { tspan: sp, tscm: scm, tnode: TmBlock(rewriteBodyWithOldGlobalParamsList(cctx, es, gs)) },
-        TmMakeData(adt, tg, fs, ftys, targs) -> MkTerm { tspan: sp, tscm: scm, tnode: TmMakeData(adt, tg, rewriteBodyWithOldGlobalParamsList(cctx, fs, gs), ftys, targs) },
-        TmBin(op, l, r) -> MkTerm { tspan: sp, tscm: scm, tnode: TmBin(op, rewriteBodyWithOldGlobalParams(cctx, l, gs), rewriteBodyWithOldGlobalParams(cctx, r, gs)) },
-        TmUn(op, e) -> MkTerm { tspan: sp, tscm: scm, tnode: TmUn(op, rewriteBodyWithOldGlobalParams(cctx, e, gs)) },
-        TmGetTag(e) -> MkTerm { tspan: sp, tscm: scm, tnode: TmGetTag(rewriteBodyWithOldGlobalParams(cctx, e, gs)) },
-        TmLet(vd, v, b) -> MkTerm { tspan: sp, tscm: scm, tnode: TmLet(vd, rewriteBodyWithOldGlobalParams(cctx, v, gs), rewriteBodyWithOldGlobalParams(cctx, b, gs)) },
-        TmIf(c, t, e) -> MkTerm { tspan: sp, tscm: scm, tnode: TmIf(rewriteBodyWithOldGlobalParams(cctx, c, gs), rewriteBodyWithOldGlobalParams(cctx, t, gs), rewriteBodyWithOldGlobalParams(cctx, e, gs)) },
-        TmWhile(c, b) -> MkTerm { tspan: sp, tscm: scm, tnode: TmWhile(rewriteBodyWithOldGlobalParams(cctx, c, gs), rewriteBodyWithOldGlobalParams(cctx, b, gs)) },
-        TmMatch(s, arms) -> {
-            let rev: Cell (List CoreArm) = cellNew(Nil);
-            let cur = cellNew(arms);
-            while (match cellGet(cur) { Nil -> false, _ -> true }) {
-                match cellGet(cur) {
-                    Cons(a, r) -> {
-                        let ng = match a.caGuard { Some(g) -> Some(rewriteBodyWithOldGlobalParams(cctx, g, gs)), None -> None };
-                        let nb = rewriteBodyWithOldGlobalParams(cctx, a.caBody, gs);
-                        cellSet(rev, Cons(MkCoreArm { caPat: a.caPat, caGuard: ng, caBody: nb }, cellGet(rev)));
-                        cellSet(cur, r)
-                    },
-                    Nil -> (),
-                }
-            };
-            MkTerm { tspan: sp, tscm: scm, tnode: TmMatch(rewriteBodyWithOldGlobalParams(cctx, s, gs), listRev(cellGet(rev))) }
-        },
-        _ -> tm,
+        _ -> mapTermChildren(tm, c -> rewriteBodyWithOldGlobalParams(cctx, c, gs)),
     }
 }
 
@@ -371,45 +179,35 @@ def ensureOldGlobalSpecializedFn(cctx: CheckLowerCtx, calleeNm: String, gs: List
         None -> {
             let specNm = calleeNm + "$old";
             mapInsert(cctx.clOldSpecMap, calleeNm, specNm);
-            match mapGet(cctx.clRawFns, calleeNm) {
-                Some(fd) -> {
-                    let extraParamsRev: Cell (List VarDecl) = cellNew(Nil);
-                    let cg = cellNew(gs);
-                    while (match cellGet(cg) { Nil -> false, _ -> true }) {
-                        match cellGet(cg) {
-                            Cons((gn, gty), rg) -> {
-                                cellSet(extraParamsRev, Cons(MkVarDecl { vname: "__oldg$" + gn, vscm: ScmMono(gty) }, cellGet(extraParamsRev)));
-                                cellSet(cg, rg)
-                            },
-                            Nil -> (),
-                        }
-                    };
-                    let newBody = rewriteBodyWithOldGlobalParams(cctx, fd.fnBody, gs);
-                    let specFd = MkFunDef {
-                        fnName: specNm,
-                        fnSpan: fd.fnSpan,
-                        fnScm: appendExtraParamTypesToScm(fd.fnScm, gs),
-                        fnParams: listAppend(fd.fnParams, listRev(cellGet(extraParamsRev))),
-                        fnFvs: fd.fnFvs,
-                        fnBody: newBody,
-                    };
-                    mapInsert(cctx.clExtraFns, specNm, specFd);
-                    cellSet(cctx.clExtraNamesRev, Cons(specNm, cellGet(cctx.clExtraNamesRev)))
-                },
-                None -> (),
-            };
+            eachOpt(mapGet(cctx.clRawFns, calleeNm), (fd: FunDef) -> {
+                let extraParams = mapList(gs, entry -> {
+                    let (gn, gty) = entry;
+                    MkVarDecl { vname: "__oldg$" + gn, vscm: ScmMono(gty) }
+                });
+                let newBody = rewriteBodyWithOldGlobalParams(cctx, fd.fnBody, gs);
+                let specFd = MkFunDef {
+                    fnName: specNm,
+                    fnSpan: fd.fnSpan,
+                    fnScm: appendExtraParamTypesToScm(fd.fnScm, gs),
+                    fnParams: listAppend(fd.fnParams, extraParams),
+                    fnFvs: fd.fnFvs,
+                    fnBody: newBody,
+                };
+                mapInsert(cctx.clExtraFns, specNm, specFd);
+                cctx.clExtraNamesRev <- Cons(specNm, @cctx.clExtraNamesRev)
+            });
             specNm
         },
     }
 
 def recordUncloneableOldErr(ctx: KCtx, sp: Span, label: String, ty: Type): Void =
-    match cellGet(ctx.kErr) {
-        None -> cellSet(ctx.kErr, Some(formatSpanDiagHint(
+    match @ctx.kErr {
+        None -> ctx.kErr <- Some(formatSpanDiagHint(
             "contract",
             sp,
             "cannot snapshot mutable container `" + label + "` of type `" + typeToString(ty) + "` for `old(...)` in `--contracts=check` mode",
             "recursive ADTs or opaque handles containing `Cell`/`MutArray` cannot be deep-cloned at entry; project the scalar/array value directly inside `old(...)` or compile with `--contracts=erase`"
-        ))),
+        )),
         Some(_) -> (),
     }
 
@@ -427,37 +225,16 @@ def ensurePreStateSnapVar(
     if (!kTypeIsCloneablePreState(ctx, vty, 0)) {
         recordUncloneableOldErr(ctx, sp, displayNm, vty);
         None
-    } else match assocLookupStr(cellGet(varSnapMap), mapKey) {
+    } else match assocLookupStr(@varSnapMap, mapKey) {
         Some(existing) -> Some(existing),
         None -> {
             let snapName = "__gs_old_" + intToStr(kUnique(ctx));
             let cloneTerm = mkDeepClonePreStateTerm(ctx, sp, vscm, rawRefTerm, 0);
-            cellSet(snapsRev, Cons((snapName, vscm, cloneTerm), cellGet(snapsRev)));
-            cellSet(varSnapMap, Cons((mapKey, snapName), cellGet(varSnapMap)));
+            snapsRev <- Cons((snapName, vscm, cloneTerm), @snapsRev);
+            varSnapMap <- Cons((mapKey, snapName), @varSnapMap);
             Some(snapName)
         },
     }
-}
-
-def rewriteInsideOldTermList(
-    cctx: CheckLowerCtx,
-    ts: List TaggedTerm,
-    innerBound: List String,
-    varSnapMap: Cell (List (String, String)),
-    snapsRev: Cell (List (String, Scheme, TaggedTerm))
-): List TaggedTerm = {
-    let rev: Cell (List TaggedTerm) = cellNew(Nil);
-    let cur = cellNew(ts);
-    while (match cellGet(cur) { Nil -> false, _ -> true }) {
-        match cellGet(cur) {
-            Cons(h, r) -> {
-                cellSet(rev, Cons(rewriteInsideOldTermForCheck(cctx, h, innerBound, varSnapMap, snapsRev), cellGet(rev)));
-                cellSet(cur, r)
-            },
-            Nil -> (),
-        }
-    };
-    listRev(cellGet(rev))
 }
 
 def rewriteInsideOldTermForCheck(
@@ -489,6 +266,7 @@ def rewriteInsideOldTermForCheck(
                 }
             } else tm
         },
+        TmWhile(_, _) -> tm,
         TmApplyDir(vd, args) ->
             if (vd.vname == "$gs$old") {
                 match args {
@@ -507,122 +285,34 @@ def rewriteInsideOldTermForCheck(
                     _ -> tm,
                 }
             } else {
-                let rwArgs = rewriteInsideOldTermList(cctx, args, innerBound, varSnapMap, snapsRev);
+                let rwArgs = mapList(args, a -> rewriteInsideOldTermForCheck(cctx, a, innerBound, varSnapMap, snapsRev));
                 let gs = match mapGet(cctx.clFnMutGlobs, vd.vname) { Some(xs) -> xs, None -> Nil };
                 match gs {
                     Nil -> MkTerm { tspan: sp, tscm: scm, tnode: TmApplyDir(vd, rwArgs) },
                     _ -> {
-                        let extraSnapArgsRev: Cell (List TaggedTerm) = cellNew(Nil);
-                        let allSnapped = cellNew(true);
-                        let cg = cellNew(gs);
-                        while (match cellGet(cg) { Nil -> false, _ -> true }) {
-                            match cellGet(cg) {
-                                Cons((gn, gty), rg) -> {
-                                    let gScm = ScmMono(gty);
-                                    let gRef = MkTerm { tspan: sp, tscm: gScm, tnode: TmGlobalVar(gn) };
-                                    match ensurePreStateSnapVar(ctx, sp, "glob:" + gn, gn, gScm, gRef, varSnapMap, snapsRev) {
-                                        Some(snm) -> cellSet(extraSnapArgsRev, Cons(MkTerm { tspan: sp, tscm: gScm, tnode: TmVar(snm) }, cellGet(extraSnapArgsRev))),
-                                        None -> cellSet(allSnapped, false),
-                                    };
-                                    cellSet(cg, rg)
-                                },
-                                Nil -> (),
+                        let extraSnapArgsRev: Cell (List TaggedTerm) = cell Nil;
+                        let allSnapped = cell true;
+                        eachList(gs, entry -> {
+                            let (gn, gty) = entry;
+                            let gScm = ScmMono(gty);
+                            let gRef = MkTerm { tspan: sp, tscm: gScm, tnode: TmGlobalVar(gn) };
+                            match ensurePreStateSnapVar(ctx, sp, "glob:" + gn, gn, gScm, gRef, varSnapMap, snapsRev) {
+                                Some(snm) -> extraSnapArgsRev <- Cons(MkTerm { tspan: sp, tscm: gScm, tnode: TmVar(snm) }, @extraSnapArgsRev),
+                                None -> allSnapped <- false,
                             }
-                        };
-                        if (!cellGet(allSnapped)) {
+                        });
+                        if (!@allSnapped) {
                             MkTerm { tspan: sp, tscm: scm, tnode: TmApplyDir(vd, rwArgs) }
                         } else {
                             let specNm = ensureOldGlobalSpecializedFn(cctx, vd.vname, gs);
                             let newVd = MkVarDecl { vname: specNm, vscm: appendExtraParamTypesToScm(vd.vscm, gs) };
-                            MkTerm { tspan: sp, tscm: scm, tnode: TmApplyDir(newVd, listAppend(rwArgs, listRev(cellGet(extraSnapArgsRev)))) }
+                            MkTerm { tspan: sp, tscm: scm, tnode: TmApplyDir(newVd, listAppend(rwArgs, listRev(@extraSnapArgsRev))) }
                         }
                     },
                 }
             },
-        TmApplyCls(c, args) -> MkTerm {
-            tspan: sp, tscm: scm,
-            tnode: TmApplyCls(
-                rewriteInsideOldTermForCheck(cctx, c, innerBound, varSnapMap, snapsRev),
-                rewriteInsideOldTermList(cctx, args, innerBound, varSnapMap, snapsRev)
-            ),
-        },
-        TmMakeCls(vd, cs, b) -> MkTerm {
-            tspan: sp, tscm: scm,
-            tnode: TmMakeCls(vd, cs, rewriteInsideOldTermForCheck(cctx, b, Cons(vd.vname, innerBound), varSnapMap, snapsRev)),
-        },
-        TmTuple(es) -> MkTerm { tspan: sp, tscm: scm, tnode: TmTuple(rewriteInsideOldTermList(cctx, es, innerBound, varSnapMap, snapsRev)) },
-        TmBlock(es) -> MkTerm { tspan: sp, tscm: scm, tnode: TmBlock(rewriteInsideOldTermList(cctx, es, innerBound, varSnapMap, snapsRev)) },
-        TmMakeData(adt, tg, fs, ftys, targs) -> MkTerm {
-            tspan: sp, tscm: scm,
-            tnode: TmMakeData(adt, tg, rewriteInsideOldTermList(cctx, fs, innerBound, varSnapMap, snapsRev), ftys, targs),
-        },
-        TmBin(op, l, r) -> MkTerm {
-            tspan: sp, tscm: scm,
-            tnode: TmBin(
-                op,
-                rewriteInsideOldTermForCheck(cctx, l, innerBound, varSnapMap, snapsRev),
-                rewriteInsideOldTermForCheck(cctx, r, innerBound, varSnapMap, snapsRev)
-            ),
-        },
-        TmUn(op, e) -> MkTerm { tspan: sp, tscm: scm, tnode: TmUn(op, rewriteInsideOldTermForCheck(cctx, e, innerBound, varSnapMap, snapsRev)) },
-        TmGetTag(e) -> MkTerm { tspan: sp, tscm: scm, tnode: TmGetTag(rewriteInsideOldTermForCheck(cctx, e, innerBound, varSnapMap, snapsRev)) },
-        TmLet(vd, v, b) -> MkTerm {
-            tspan: sp, tscm: scm,
-            tnode: TmLet(
-                vd,
-                rewriteInsideOldTermForCheck(cctx, v, innerBound, varSnapMap, snapsRev),
-                rewriteInsideOldTermForCheck(cctx, b, Cons(vd.vname, innerBound), varSnapMap, snapsRev)
-            ),
-        },
-        TmIf(c, t, e) -> MkTerm {
-            tspan: sp, tscm: scm,
-            tnode: TmIf(
-                rewriteInsideOldTermForCheck(cctx, c, innerBound, varSnapMap, snapsRev),
-                rewriteInsideOldTermForCheck(cctx, t, innerBound, varSnapMap, snapsRev),
-                rewriteInsideOldTermForCheck(cctx, e, innerBound, varSnapMap, snapsRev)
-            ),
-        },
-        TmMatch(s, arms) -> {
-            let rs = rewriteInsideOldTermForCheck(cctx, s, innerBound, varSnapMap, snapsRev);
-            let rev: Cell (List CoreArm) = cellNew(Nil);
-            let cur = cellNew(arms);
-            while (match cellGet(cur) { Nil -> false, _ -> true }) {
-                match cellGet(cur) {
-                    Cons(a, r) -> {
-                        let ab = collectPatVarsList(a.caPat, innerBound);
-                        let ng = match a.caGuard { Some(g) -> Some(rewriteInsideOldTermForCheck(cctx, g, ab, varSnapMap, snapsRev)), None -> None };
-                        let nb = rewriteInsideOldTermForCheck(cctx, a.caBody, ab, varSnapMap, snapsRev);
-                        cellSet(rev, Cons(MkCoreArm { caPat: a.caPat, caGuard: ng, caBody: nb }, cellGet(rev)));
-                        cellSet(cur, r)
-                    },
-                    Nil -> (),
-                }
-            };
-            MkTerm { tspan: sp, tscm: scm, tnode: TmMatch(rs, listRev(cellGet(rev))) }
-        },
-        _ -> tm,
+        _ -> mapTermChildrenScoped(tm, innerBound, (c, sh) -> rewriteInsideOldTermForCheck(cctx, c, sh, varSnapMap, snapsRev)),
     }
-}
-
-def rewriteOldInEnsuresList(
-    cctx: CheckLowerCtx,
-    ts: List TaggedTerm,
-    innerBound: List String,
-    varSnapMap: Cell (List (String, String)),
-    snapsRev: Cell (List (String, Scheme, TaggedTerm))
-): List TaggedTerm = {
-    let rev: Cell (List TaggedTerm) = cellNew(Nil);
-    let cur = cellNew(ts);
-    while (match cellGet(cur) { Nil -> false, _ -> true }) {
-        match cellGet(cur) {
-            Cons(h, r) -> {
-                cellSet(rev, Cons(rewriteOldInEnsuresTerm(cctx, h, innerBound, varSnapMap, snapsRev), cellGet(rev)));
-                cellSet(cur, r)
-            },
-            Nil -> (),
-        }
-    };
-    listRev(cellGet(rev))
 }
 
 def rewriteOldInEnsuresTerm(
@@ -631,93 +321,29 @@ def rewriteOldInEnsuresTerm(
     innerBound: List String,
     varSnapMap: Cell (List (String, String)),
     snapsRev: Cell (List (String, Scheme, TaggedTerm))
-): TaggedTerm = {
-    let sp = tm.tspan;
-    let scm = tm.tscm;
-    match tm.tnode {
-        TmApplyDir(vd, args) ->
-            if (vd.vname == "$gs$old") {
-                match args {
-                    Cons(a0, _) -> rewriteInsideOldTermForCheck(cctx, a0, innerBound, varSnapMap, snapsRev),
-                    Nil -> tm,
-                }
-            } else if ((vd.vname == "$gs$forall" || vd.vname == "$gs$exists") && listLen(args) == 2) {
-                match args {
-                    Cons(qv, Cons(qb, _)) -> match qv.tnode {
-                        TmVar(qn) -> MkTerm {
-                            tspan: sp, tscm: scm,
-                            tnode: TmApplyDir(vd, [qv, rewriteOldInEnsuresTerm(cctx, qb, Cons(qn, innerBound), varSnapMap, snapsRev)]),
-                        },
-                        _ -> tm,
+): TaggedTerm = match tm.tnode {
+    TmWhile(_, _) -> tm,
+    TmApplyDir(vd, args) ->
+        if (vd.vname == "$gs$old") {
+            match args {
+                Cons(a0, _) -> rewriteInsideOldTermForCheck(cctx, a0, innerBound, varSnapMap, snapsRev),
+                Nil -> tm,
+            }
+        } else if ((vd.vname == "$gs$forall" || vd.vname == "$gs$exists") && listLen(args) == 2) {
+            match args {
+                Cons(qv, Cons(qb, _)) -> match qv.tnode {
+                    TmVar(qn) -> MkTerm {
+                        tspan: tm.tspan, tscm: tm.tscm,
+                        tnode: TmApplyDir(vd, [qv, rewriteOldInEnsuresTerm(cctx, qb, Cons(qn, innerBound), varSnapMap, snapsRev)]),
                     },
                     _ -> tm,
-                }
-            } else {
-                MkTerm { tspan: sp, tscm: scm, tnode: TmApplyDir(vd, rewriteOldInEnsuresList(cctx, args, innerBound, varSnapMap, snapsRev)) }
-            },
-        TmApplyCls(c, args) -> MkTerm {
-            tspan: sp, tscm: scm,
-            tnode: TmApplyCls(
-                rewriteOldInEnsuresTerm(cctx, c, innerBound, varSnapMap, snapsRev),
-                rewriteOldInEnsuresList(cctx, args, innerBound, varSnapMap, snapsRev)
-            ),
+                },
+                _ -> tm,
+            }
+        } else {
+            MkTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmApplyDir(vd, mapList(args, a -> rewriteOldInEnsuresTerm(cctx, a, innerBound, varSnapMap, snapsRev))) }
         },
-        TmMakeCls(vd, cs, b) -> MkTerm {
-            tspan: sp, tscm: scm,
-            tnode: TmMakeCls(vd, cs, rewriteOldInEnsuresTerm(cctx, b, Cons(vd.vname, innerBound), varSnapMap, snapsRev)),
-        },
-        TmTuple(es) -> MkTerm { tspan: sp, tscm: scm, tnode: TmTuple(rewriteOldInEnsuresList(cctx, es, innerBound, varSnapMap, snapsRev)) },
-        TmBlock(es) -> MkTerm { tspan: sp, tscm: scm, tnode: TmBlock(rewriteOldInEnsuresList(cctx, es, innerBound, varSnapMap, snapsRev)) },
-        TmMakeData(adt, tg, fs, ftys, targs) -> MkTerm {
-            tspan: sp, tscm: scm,
-            tnode: TmMakeData(adt, tg, rewriteOldInEnsuresList(cctx, fs, innerBound, varSnapMap, snapsRev), ftys, targs),
-        },
-        TmBin(op, l, r) -> MkTerm {
-            tspan: sp, tscm: scm,
-            tnode: TmBin(
-                op,
-                rewriteOldInEnsuresTerm(cctx, l, innerBound, varSnapMap, snapsRev),
-                rewriteOldInEnsuresTerm(cctx, r, innerBound, varSnapMap, snapsRev)
-            ),
-        },
-        TmUn(op, e) -> MkTerm { tspan: sp, tscm: scm, tnode: TmUn(op, rewriteOldInEnsuresTerm(cctx, e, innerBound, varSnapMap, snapsRev)) },
-        TmGetTag(e) -> MkTerm { tspan: sp, tscm: scm, tnode: TmGetTag(rewriteOldInEnsuresTerm(cctx, e, innerBound, varSnapMap, snapsRev)) },
-        TmLet(vd, v, b) -> MkTerm {
-            tspan: sp, tscm: scm,
-            tnode: TmLet(
-                vd,
-                rewriteOldInEnsuresTerm(cctx, v, innerBound, varSnapMap, snapsRev),
-                rewriteOldInEnsuresTerm(cctx, b, Cons(vd.vname, innerBound), varSnapMap, snapsRev)
-            ),
-        },
-        TmIf(c, t, e) -> MkTerm {
-            tspan: sp, tscm: scm,
-            tnode: TmIf(
-                rewriteOldInEnsuresTerm(cctx, c, innerBound, varSnapMap, snapsRev),
-                rewriteOldInEnsuresTerm(cctx, t, innerBound, varSnapMap, snapsRev),
-                rewriteOldInEnsuresTerm(cctx, e, innerBound, varSnapMap, snapsRev)
-            ),
-        },
-        TmMatch(s, arms) -> {
-            let rs = rewriteOldInEnsuresTerm(cctx, s, innerBound, varSnapMap, snapsRev);
-            let rev: Cell (List CoreArm) = cellNew(Nil);
-            let cur = cellNew(arms);
-            while (match cellGet(cur) { Nil -> false, _ -> true }) {
-                match cellGet(cur) {
-                    Cons(a, r) -> {
-                        let ab = collectPatVarsList(a.caPat, innerBound);
-                        let ng = match a.caGuard { Some(g) -> Some(rewriteOldInEnsuresTerm(cctx, g, ab, varSnapMap, snapsRev)), None -> None };
-                        let nb = rewriteOldInEnsuresTerm(cctx, a.caBody, ab, varSnapMap, snapsRev);
-                        cellSet(rev, Cons(MkCoreArm { caPat: a.caPat, caGuard: ng, caBody: nb }, cellGet(rev)));
-                        cellSet(cur, r)
-                    },
-                    Nil -> (),
-                }
-            };
-            MkTerm { tspan: sp, tscm: scm, tnode: TmMatch(rs, listRev(cellGet(rev))) }
-        },
-        _ -> tm,
-    }
+    _ -> mapTermChildrenScoped(tm, innerBound, (c, sh) -> rewriteOldInEnsuresTerm(cctx, c, sh, varSnapMap, snapsRev)),
 }
 
 // ============================================================================
@@ -742,82 +368,49 @@ def assocLookupTermPair(xs: List (String, TaggedTerm), key: String): Option Tagg
     Cons((k, v), r) -> if (k == key) Some(v) else assocLookupTermPair(r, key),
 }
 
-def termHasOldCallList(ts: List TaggedTerm): Bool = match ts {
-    Nil -> false,
-    Cons(h, r) -> if (termHasOldCall(h)) true else termHasOldCallList(r),
-}
-
 def termHasOldCall(tm: TaggedTerm): Bool = match tm.tnode {
-    TmApplyDir(vd, args) -> if (vd.vname == "$gs$old") true else termHasOldCallList(args),
-    TmTuple(es) -> termHasOldCallList(es),
-    TmBlock(es) -> termHasOldCallList(es),
-    TmMakeData(_, _, fs, _, _) -> termHasOldCallList(fs),
-    TmBin(_, l, r) -> termHasOldCall(l) || termHasOldCall(r),
-    TmUn(_, e) -> termHasOldCall(e),
-    TmGetTag(e) -> termHasOldCall(e),
-    TmLet(_, v, b) -> termHasOldCall(v) || termHasOldCall(b),
-    TmIf(c, t, e) -> termHasOldCall(c) || termHasOldCall(t) || termHasOldCall(e),
-    TmWhile(c, b) -> termHasOldCall(c) || termHasOldCall(b),
-    TmMakeCls(_, _, b) -> termHasOldCall(b),
-    TmApplyCls(c, args) -> termHasOldCall(c) || termHasOldCallList(args),
-    TmMatch(s, arms) ->
-        if (termHasOldCall(s)) true
-        else {
-            let hit = cellNew(false);
-            let cur = cellNew(arms);
-            while (!cellGet(hit) && match cellGet(cur) { Nil -> false, _ -> true }) {
-                match cellGet(cur) {
-                    Cons(a, r) -> {
-                        let gh = match a.caGuard { Some(g) -> termHasOldCall(g), None -> false };
-                        if (gh || termHasOldCall(a.caBody)) cellSet(hit, true) else ();
-                        cellSet(cur, r)
-                    },
-                    Nil -> (),
-                }
-            };
-            cellGet(hit)
-        },
-    _ -> false,
+    TmApplyDir(vd, args) -> vd.vname == "$gs$old" || anyList(args, a -> termHasOldCall(a)),
+    _ -> anyTermChild(tm, c -> termHasOldCall(c)),
 }
 
 def extractEnsuresCondsFromResAfter(ensAfter: TaggedTerm): Option (List TaggedTerm) = match ensAfter.tnode {
     TmVar(v) -> if (v == "__gs_res") Some(Nil) else None,
     TmBlock(stmts) -> {
-        let condsRev: Cell (List TaggedTerm) = cellNew(Nil);
-        let ok = cellNew(true);
-        let sawTail = cellNew(false);
-        let cur = cellNew(stmts);
-        while (cellGet(ok) && match cellGet(cur) { Nil -> false, _ -> true }) {
-            match cellGet(cur) {
+        let condsRev: Cell (List TaggedTerm) = cell Nil;
+        let ok = cell true;
+        let sawTail = cell false;
+        let cur = cell stmts;
+        while (@ok && match @cur { Nil -> false, _ -> true }) {
+            match @cur {
                 Cons(st, Nil) -> {
                     match st.tnode {
-                        TmVar(v) if (v == "__gs_res") -> cellSet(sawTail, true),
-                        _ -> cellSet(ok, false),
+                        TmVar(v) if (v == "__gs_res") -> sawTail <- true,
+                        _ -> ok <- false,
                     };
-                    cellSet(cur, Nil)
+                    cur <- Nil
                 },
                 Cons(st, r) -> {
                     match st.tnode {
                         TmApplyDir(vd, Cons(ec, _)) if (vd.vname == "__gs_ensures") ->
-                            if (termHasOldCall(ec)) cellSet(ok, false)
-                            else cellSet(condsRev, Cons(ec, cellGet(condsRev))),
+                            if (termHasOldCall(ec)) ok <- false
+                            else condsRev <- Cons(ec, @condsRev),
                         TmLet(bvd, v, innerSt) -> match (v.tnode, innerSt.tnode) {
                             (TmVar(vnm), TmApplyDir(vd, Cons(ec, _))) if (vnm == "__gs_res" && vd.vname == "__gs_ensures") ->
-                                if (termHasOldCall(ec)) cellSet(ok, false)
+                                if (termHasOldCall(ec)) ok <- false
                                 else {
                                     let letCond = MkTerm { tspan: st.tspan, tscm: ec.tscm, tnode: TmLet(bvd, v, ec) };
-                                    cellSet(condsRev, Cons(letCond, cellGet(condsRev)))
+                                    condsRev <- Cons(letCond, @condsRev)
                                 },
-                            _ -> cellSet(ok, false),
+                            _ -> ok <- false,
                         },
-                        _ -> cellSet(ok, false),
+                        _ -> ok <- false,
                     };
-                    cellSet(cur, r)
+                    cur <- r
                 },
                 Nil -> (),
             }
         };
-        if (cellGet(ok) && cellGet(sawTail)) Some(listRev(cellGet(condsRev))) else None
+        if (@ok && @sawTail) Some(listRev(@condsRev)) else None
     },
     _ -> None,
 }
@@ -834,40 +427,33 @@ def stripFnContractParts(body: TaggedTerm): (List TaggedTerm, List TaggedTerm, T
     };
     match body.tnode {
         TmBlock(stmts) -> {
-            let reqsRev: Cell (List TaggedTerm) = cellNew(Nil);
-            let decsRev: Cell (List TaggedTerm) = cellNew(Nil);
-            let restRev: Cell (List TaggedTerm) = cellNew(Nil);
-            let inHdr = cellNew(true);
-            let cur = cellNew(stmts);
-            while (match cellGet(cur) { Nil -> false, _ -> true }) {
-                match cellGet(cur) {
-                    Cons(st, r) -> {
-                        let isHdr = if (cellGet(inHdr)) {
-                            match st.tnode {
-                                TmApplyDir(vd, args) if (vd.vname == "__gs_requires") -> {
-                                    match args { Cons(rc, _) -> cellSet(reqsRev, Cons(rc, cellGet(reqsRev))), Nil -> () };
-                                    true
-                                },
-                                TmApplyDir(vd, args) if (vd.vname == "__gs_decreases") -> {
-                                    match args { Cons(dc, _) -> cellSet(decsRev, Cons(dc, cellGet(decsRev))), Nil -> () };
-                                    true
-                                },
-                                _ -> { cellSet(inHdr, false); false },
-                            }
-                        } else false;
-                        if (!isHdr) cellSet(restRev, Cons(st, cellGet(restRev))) else ();
-                        cellSet(cur, r)
-                    },
-                    Nil -> (),
-                }
-            };
-            let rest = listRev(cellGet(restRev));
+            let reqsRev: Cell (List TaggedTerm) = cell Nil;
+            let decsRev: Cell (List TaggedTerm) = cell Nil;
+            let restRev: Cell (List TaggedTerm) = cell Nil;
+            let inHdr = cell true;
+            eachList(stmts, (st: TaggedTerm) -> {
+                let isHdr = if (@inHdr) {
+                    match st.tnode {
+                        TmApplyDir(vd, args) if (vd.vname == "__gs_requires") -> {
+                            match args { Cons(rc, _) -> reqsRev <- Cons(rc, @reqsRev), Nil -> () };
+                            true
+                        },
+                        TmApplyDir(vd, args) if (vd.vname == "__gs_decreases") -> {
+                            match args { Cons(dc, _) -> decsRev <- Cons(dc, @decsRev), Nil -> () };
+                            true
+                        },
+                        _ -> { inHdr <- false; false },
+                    }
+                } else false;
+                if (!isHdr) restRev <- Cons(st, @restRev)
+            });
+            let rest = listRev(@restRev);
             let cand = match rest {
                 Cons(single, Nil) -> single,
                 _ -> MkTerm { tspan: body.tspan, tscm: body.tscm, tnode: TmBlock(rest) },
             };
             let (valT, ensOk, ecs) = extractRes(cand);
-            (listRev(cellGet(reqsRev)), listRev(cellGet(decsRev)), valT, ensOk, ecs)
+            (listRev(@reqsRev), listRev(@decsRev), valT, ensOk, ecs)
         },
         _ -> {
             let (valT, ensOk, ecs) = extractRes(body);
@@ -885,22 +471,13 @@ def lookupCheckLowerFn(rawFns: Map String FunDef, extraFns: Map String FunDef, n
 def hasCheckLowerFn(rawFns: Map String FunDef, extraFns: Map String FunDef, nm: String): Bool =
     mapContains(rawFns, nm) || mapContains(extraFns, nm)
 
-def isTriviallyTotalTermList(ts: List TaggedTerm, rawFns: Map String FunDef, extraFns: Map String FunDef, depth: Int): Bool = match ts {
-    Nil -> true,
-    Cons(h, r) -> if (isTriviallyTotalTerm(h, rawFns, extraFns, depth)) isTriviallyTotalTermList(r, rawFns, extraFns, depth) else false,
-}
-
 def isTriviallyTotalTerm(tm: TaggedTerm, rawFns: Map String FunDef, extraFns: Map String FunDef, depth: Int): Bool =
     if (depth > 4) false
     else match tm.tnode {
-        TmLit(_) -> true,
-        TmVar(_) -> true,
-        TmGlobalVar(_) -> true,
-        TmTuple(es) -> isTriviallyTotalTermList(es, rawFns, extraFns, depth),
-        TmBlock(es) -> isTriviallyTotalTermList(es, rawFns, extraFns, depth),
-        TmMakeData(_, _, fs, _, _) -> isTriviallyTotalTermList(fs, rawFns, extraFns, depth),
-        TmUn(_, e) -> isTriviallyTotalTerm(e, rawFns, extraFns, depth),
-        TmGetTag(e) -> isTriviallyTotalTerm(e, rawFns, extraFns, depth),
+        TmWhile(_, _) -> false,
+        TmMakeCls(_, _, _) -> false,
+        TmApplyCls(_, _) -> false,
+        TmMatch(_, _) -> false,
         TmBin(op, l, r) -> match op {
             OpDiv -> match r.tnode {
                 TmLit(LitInt(dv)) -> dv != intToI64(0) && isTriviallyTotalTerm(l, rawFns, extraFns, depth),
@@ -912,13 +489,8 @@ def isTriviallyTotalTerm(tm: TaggedTerm, rawFns: Map String FunDef, extraFns: Ma
             },
             _ -> isTriviallyTotalTerm(l, rawFns, extraFns, depth) && isTriviallyTotalTerm(r, rawFns, extraFns, depth),
         },
-        TmLet(_, v, b) -> isTriviallyTotalTerm(v, rawFns, extraFns, depth) && isTriviallyTotalTerm(b, rawFns, extraFns, depth),
-        TmIf(c, t, e) ->
-            isTriviallyTotalTerm(c, rawFns, extraFns, depth)
-            && isTriviallyTotalTerm(t, rawFns, extraFns, depth)
-            && isTriviallyTotalTerm(e, rawFns, extraFns, depth),
         TmApplyDir(vd, args) ->
-            if (!isTriviallyTotalTermList(args, rawFns, extraFns, depth)) false
+            if (!allList(args, a -> isTriviallyTotalTerm(a, rawFns, extraFns, depth))) false
             else if (isTotalIntrinsicForBound(vd.vname) && !hasCheckLowerFn(rawFns, extraFns, vd.vname)) true
             else match lookupCheckLowerFn(rawFns, extraFns, vd.vname) {
                 Some(fd) -> match fd.fnFvs {
@@ -929,7 +501,7 @@ def isTriviallyTotalTerm(tm: TaggedTerm, rawFns: Map String FunDef, extraFns: Ma
                 },
                 None -> false,
             },
-        _ -> false,
+        _ -> !anyTermChild(tm, c -> !isTriviallyTotalTerm(c, rawFns, extraFns, depth)),
     }
 
 def alphaRenamePat(
@@ -945,39 +517,32 @@ def substCaptureFreeFvs(
     curAlpha: List (String, String),
     paramSub: List (String, TaggedTerm)
 ): (List String, List (VarDecl, TaggedTerm), List (String, String)) = {
-    let revFvs: Cell (List String) = cellNew(Nil);
-    let revBinds: Cell (List (VarDecl, TaggedTerm)) = cellNew(Nil);
-    let extraAlpha: Cell (List (String, String)) = cellNew(Nil);
-    let cur = cellNew(fvs);
-    while (match cellGet(cur) { Nil -> false, _ -> true }) {
-        match cellGet(cur) {
-            Cons(fvName, r) -> {
-                let nextName = match assocLookupStr(curAlpha, fvName) {
-                    Some(renamed) -> renamed,
-                    None -> match assocLookupStr(cellGet(extraAlpha), fvName) {
-                        Some(boundFv) -> boundFv,
-                        None -> match assocLookupTermPair(paramSub, fvName) {
-                            Some(rep) -> match rep.tnode {
-                                TmVar(vname) -> vname,
-                                _ -> {
-                                    let freshFv = fresh(fvName);
-                                    let fvVd = MkVarDecl { vname: freshFv, vscm: rep.tscm };
-                                    cellSet(revBinds, Cons((fvVd, rep), cellGet(revBinds)));
-                                    cellSet(extraAlpha, Cons((fvName, freshFv), cellGet(extraAlpha)));
-                                    freshFv
-                                },
-                            },
-                            None -> fvName,
+    let revFvs: Cell (List String) = cell Nil;
+    let revBinds: Cell (List (VarDecl, TaggedTerm)) = cell Nil;
+    let extraAlpha: Cell (List (String, String)) = cell Nil;
+    eachList(fvs, fvName -> {
+        let nextName = match assocLookupStr(curAlpha, fvName) {
+            Some(renamed) -> renamed,
+            None -> match assocLookupStr(@extraAlpha, fvName) {
+                Some(boundFv) -> boundFv,
+                None -> match assocLookupTermPair(paramSub, fvName) {
+                    Some(rep) -> match rep.tnode {
+                        TmVar(vname) -> vname,
+                        _ -> {
+                            let freshFv = fresh(fvName);
+                            let fvVd = MkVarDecl { vname: freshFv, vscm: rep.tscm };
+                            revBinds <- Cons((fvVd, rep), @revBinds);
+                            extraAlpha <- Cons((fvName, freshFv), @extraAlpha);
+                            freshFv
                         },
                     },
-                };
-                cellSet(revFvs, Cons(nextName, cellGet(revFvs)));
-                cellSet(cur, r)
+                    None -> fvName,
+                },
             },
-            Nil -> (),
-        }
-    };
-    (listRev(cellGet(revFvs)), cellGet(revBinds), cellGet(extraAlpha))
+        };
+        revFvs <- Cons(nextName, @revFvs)
+    });
+    (listRev(@revFvs), @revBinds, @extraAlpha)
 }
 
 /// Capture-avoiding substitution: alpha-renames every internal `let`, `match`, and closure binder
@@ -1031,18 +596,10 @@ def substCaptureFreeTerm(
                 let nextEnvBody = listAppend(extraAlpha, envBody);
                 let cls2 = MkClosureSpec { clsEntry: cls.clsEntry, clsFvs: newFvs };
                 let body2 = recurse(body, nextEnvBody);
-                let accNode: Cell Term = cellNew(TmMakeCls(vd2, cls2, body2));
-                let curBinds = cellNew(revBinds);
-                while (match cellGet(curBinds) { Nil -> false, _ -> true }) {
-                    match cellGet(curBinds) {
-                        Cons((bVd, bVal), r) -> {
-                            cellSet(accNode, TmLet(bVd, bVal, MkTerm { tspan: body2.tspan, tscm: body2.tscm, tnode: cellGet(accNode) }));
-                            cellSet(curBinds, r)
-                        },
-                        Nil -> (),
-                    }
-                };
-                cellGet(accNode)
+                foldList(revBinds, TmMakeCls(vd2, cls2, body2), (acc, entry) -> {
+                    let (bVd, bVal) = entry;
+                    TmLet(bVd, bVal, MkTerm { tspan: body2.tspan, tscm: body2.tscm, tnode: acc })
+                })
             }),
         },
         tm,
@@ -1054,80 +611,26 @@ def termHasLoopOrCls(tm: TaggedTerm): Bool = match tm.tnode {
     TmWhile(_, _) -> true,
     TmMakeCls(_, _, _) -> true,
     TmApplyCls(_, _) -> true,
-    TmTuple(es) -> {
-        let hit = cellNew(false);
-        let cur = cellNew(es);
-        while (!cellGet(hit) && match cellGet(cur) { Nil -> false, _ -> true }) {
-            match cellGet(cur) { Cons(h, r) -> { if (termHasLoopOrCls(h)) cellSet(hit, true) else (); cellSet(cur, r) }, Nil -> () }
-        };
-        cellGet(hit)
-    },
-    TmBlock(es) -> {
-        let hit = cellNew(false);
-        let cur = cellNew(es);
-        while (!cellGet(hit) && match cellGet(cur) { Nil -> false, _ -> true }) {
-            match cellGet(cur) { Cons(h, r) -> { if (termHasLoopOrCls(h)) cellSet(hit, true) else (); cellSet(cur, r) }, Nil -> () }
-        };
-        cellGet(hit)
-    },
-    TmMakeData(_, _, fs, _, _) -> {
-        let hit = cellNew(false);
-        let cur = cellNew(fs);
-        while (!cellGet(hit) && match cellGet(cur) { Nil -> false, _ -> true }) {
-            match cellGet(cur) { Cons(h, r) -> { if (termHasLoopOrCls(h)) cellSet(hit, true) else (); cellSet(cur, r) }, Nil -> () }
-        };
-        cellGet(hit)
-    },
-    TmApplyDir(_, args) -> {
-        let hit = cellNew(false);
-        let cur = cellNew(args);
-        while (!cellGet(hit) && match cellGet(cur) { Nil -> false, _ -> true }) {
-            match cellGet(cur) { Cons(h, r) -> { if (termHasLoopOrCls(h)) cellSet(hit, true) else (); cellSet(cur, r) }, Nil -> () }
-        };
-        cellGet(hit)
-    },
-    TmBin(_, l, r) -> termHasLoopOrCls(l) || termHasLoopOrCls(r),
-    TmUn(_, e) -> termHasLoopOrCls(e),
-    TmLet(_, v, b) -> termHasLoopOrCls(v) || termHasLoopOrCls(b),
-    TmIf(c, t, e) -> termHasLoopOrCls(c) || termHasLoopOrCls(t) || termHasLoopOrCls(e),
-    TmGetTag(e) -> termHasLoopOrCls(e),
-    TmMatch(s, arms) ->
-        if (termHasLoopOrCls(s)) true
-        else {
-            let hit = cellNew(false);
-            let cur = cellNew(arms);
-            while (!cellGet(hit) && match cellGet(cur) { Nil -> false, _ -> true }) {
-                match cellGet(cur) {
-                    Cons(a, r) -> {
-                        let gh = match a.caGuard { Some(g) -> termHasLoopOrCls(g), None -> false };
-                        if (gh || termHasLoopOrCls(a.caBody)) cellSet(hit, true) else ();
-                        cellSet(cur, r)
-                    },
-                    Nil -> (),
-                }
-            };
-            cellGet(hit)
-        },
-    _ -> false,
+    _ -> anyTermChild(tm, c -> termHasLoopOrCls(c)),
 }
 
 def buildParamTermSubst(ps: List VarDecl, args: List TaggedTerm): Option (List (String, TaggedTerm)) = {
     if (listLen(ps) != listLen(args)) None
     else {
-        let rev: Cell (List (String, TaggedTerm)) = cellNew(Nil);
-        let cp = cellNew(ps);
-        let ca = cellNew(args);
-        while (match (cellGet(cp), cellGet(ca)) { (Cons(_, _), Cons(_, _)) -> true, _ -> false }) {
-            match (cellGet(cp), cellGet(ca)) {
+        let rev: Cell (List (String, TaggedTerm)) = cell Nil;
+        let cp = cell ps;
+        let ca = cell args;
+        while (match (@cp, @ca) { (Cons(_, _), Cons(_, _)) -> true, _ -> false }) {
+            match (@cp, @ca) {
                 (Cons(p, rp), Cons(a, ra)) -> {
-                    cellSet(rev, Cons((p.vname, a), cellGet(rev)));
-                    cellSet(cp, rp);
-                    cellSet(ca, ra)
+                    rev <- Cons((p.vname, a), @rev);
+                    cp <- rp;
+                    ca <- ra
                 },
                 _ -> (),
             }
         };
-        Some(listRev(cellGet(rev)))
+        Some(listRev(@rev))
     }
 }
 
@@ -1619,21 +1122,6 @@ def termsEquiv(a: TaggedTerm, b: TaggedTerm): Bool = match (a.tnode, b.tnode) {
     _ -> false,
 }
 
-def inlinePureLetsList(ts: List TaggedTerm, env: List (String, TaggedTerm)): List TaggedTerm = {
-    let rev: Cell (List TaggedTerm) = cellNew(Nil);
-    let cur = cellNew(ts);
-    while (match cellGet(cur) { Nil -> false, _ -> true }) {
-        match cellGet(cur) {
-            Cons(h, r) -> {
-                cellSet(rev, Cons(inlinePureLetsTerm(h, env), cellGet(rev)));
-                cellSet(cur, r)
-            },
-            Nil -> (),
-        }
-    };
-    listRev(cellGet(rev))
-}
-
 def inlinePureLetsTerm(tm: TaggedTerm, env: List (String, TaggedTerm)): TaggedTerm = match tm.tnode {
     TmVar(v) -> match assocLookupTermPair(env, v) {
         Some(rep) -> rep,
@@ -1643,21 +1131,12 @@ def inlinePureLetsTerm(tm: TaggedTerm, env: List (String, TaggedTerm)): TaggedTe
         let nv = inlinePureLetsTerm(v, env);
         inlinePureLetsTerm(b, Cons((vd.vname, nv), env))
     },
-    TmBin(op, l, r) -> MkTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmBin(op, inlinePureLetsTerm(l, env), inlinePureLetsTerm(r, env)) },
-    TmUn(op, e) -> MkTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmUn(op, inlinePureLetsTerm(e, env)) },
-    TmIf(c, t, e) -> MkTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmIf(inlinePureLetsTerm(c, env), inlinePureLetsTerm(t, env), inlinePureLetsTerm(e, env)) },
-    TmTuple(es) -> MkTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmTuple(inlinePureLetsList(es, env)) },
     TmBlock(Cons(single, Nil)) -> inlinePureLetsTerm(single, env),
-    TmBlock(es) -> MkTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmBlock(inlinePureLetsList(es, env)) },
-    TmMakeData(a, tg, fs, ftys, targs) -> MkTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmMakeData(a, tg, inlinePureLetsList(fs, env), ftys, targs) },
-    TmGetTag(e) -> MkTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmGetTag(inlinePureLetsTerm(e, env)) },
-    TmApplyDir(vd, args) -> MkTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmApplyDir(vd, inlinePureLetsList(args, env)) },
-    _ -> tm,
-}
-
-def hasReflexiveEqTypeList(ts: List Type): Bool = match ts {
-    Nil -> true,
-    Cons(h, r) -> if (hasReflexiveEqType(h)) hasReflexiveEqTypeList(r) else false,
+    TmMakeCls(_, _, _) -> tm,
+    TmApplyCls(_, _) -> tm,
+    TmWhile(_, _) -> tm,
+    TmMatch(_, _) -> tm,
+    _ -> mapTermChildren(tm, c -> inlinePureLetsTerm(c, env)),
 }
 
 /// Only types whose runtime `==` is universally reflexive (`forall v: T. (v == v) == true`).
@@ -1667,7 +1146,7 @@ def hasReflexiveEqType(ty: Type): Bool = match ty {
     TyVoid -> true,
     TyCon(nm) ->
         nm == "Int" || nm == "Int32" || nm == "Int64" || nm == "Bool" || nm == "Char" || nm == "String",
-    TyTuple(es) -> hasReflexiveEqTypeList(es),
+    TyTuple(es) -> allList(es, t -> hasReflexiveEqType(t)),
     _ -> false,
 }
 
@@ -2419,7 +1898,7 @@ def collectIntQuantStepsTerm(
                 match lookupCheckLowerFn(rawFns, extraFns, vd.vname) {
                     Some(fd) -> match (fd.fnFvs, buildParamTermSubst(fd.fnParams, args)) {
                         (Nil, Some(sub)) ->
-                            if (!termHasLoopOrCls(fd.fnBody) && isTriviallyTotalTerm(fd.fnBody, rawFns, extraFns, 0) && isTriviallyTotalTermList(args, rawFns, extraFns, 0)) {
+                            if (!termHasLoopOrCls(fd.fnBody) && isTriviallyTotalTerm(fd.fnBody, rawFns, extraFns, 0) && allList(args, a -> isTriviallyTotalTerm(a, rawFns, extraFns, 0))) {
                                 let inl = substCaptureFreeTerm(ctx, fd.fnBody, sub, Nil);
                                 collectIntQuantStepsTerm(ctx, inl, qvar, innerQVars, rawFns, extraFns, seenAnyDep, seenFilterDep, seenLo, seenHi, seenUnliftedPartial, seenUnprovedPriorCall, sawUnprovedPred, prefixNe, inContractPred, extraPredGuard, stepsRev, unfoldDepth + 1)
                             } else if (cellGet(seenLo) && cellGet(seenHi)) {
@@ -2433,7 +1912,7 @@ def collectIntQuantStepsTerm(
                                 // is proved tautologically true & total for ALL `qvar: Int` (never omitting unproved checks!).
                                 let (reqs, decs, coreB, ensOk, ensConds) = stripFnContractParts(fd.fnBody);
                                 let subCoreB = substCaptureFreeTerm(ctx, coreB, sub, Nil);
-                                if (ensOk && !termHasLoopOrCls(coreB) && isTriviallyTotalTerm(subCoreB, rawFns, extraFns, 0) && isTriviallyTotalTermList(args, rawFns, extraFns, 0)) {
+                                if (ensOk && !termHasLoopOrCls(coreB) && isTriviallyTotalTerm(subCoreB, rawFns, extraFns, 0) && allList(args, a -> isTriviallyTotalTerm(a, rawFns, extraFns, 0))) {
                                     let sp = cond.tspan;
                                     let falseLit = MkTerm { tspan: sp, tscm: boolScm, tnode: TmLit(LitBool(false)) };
                                     let zeroIntLit = MkTerm { tspan: sp, tscm: intScm, tnode: TmLit(LitInt(intToI64(0))) };
@@ -3264,8 +2743,8 @@ def isCoreNullNicheAdtType(adtReg: Map String AdtInfo, ty: Type): Bool = {
 }
 
 def freshNullCheckName(cctx: CheckLowerCtx, prefix: String): String = {
-    let id = cellGet(cctx.clKCtx.kCount);
-    cellSet(cctx.clKCtx.kCount, id + 1);
+    let id = @cctx.clKCtx.kCount;
+    cctx.clKCtx.kCount <- id + 1;
     "__gs_" + prefix + "_" + intToStr(id)
 }
 
@@ -3289,23 +2768,16 @@ def wrapLetBindingsInOrder(sp: Span, scm: Scheme, bindings: List (VarDecl, Tagge
 }
 
 def bindArgsInOrder(cctx: CheckLowerCtx, sp: Span, lArgs: List TaggedTerm): (List (VarDecl, TaggedTerm), List TaggedTerm) = {
-    let bindsRev = cellNew(Nil);
-    let varsRev = cellNew(Nil);
-    let cur = cellNew(lArgs);
-    while (match cellGet(cur) { Nil -> false, _ -> true }) {
-        match cellGet(cur) {
-            Cons(a, r) -> {
-                let aname = freshNullCheckName(cctx, "narg");
-                let avd = MkVarDecl { vname: aname, vscm: a.tscm };
-                let avar = MkTerm { tspan: sp, tscm: a.tscm, tnode: TmVar(aname) };
-                cellSet(bindsRev, Cons((avd, a), cellGet(bindsRev)));
-                cellSet(varsRev, Cons(avar, cellGet(varsRev)));
-                cellSet(cur, r)
-            },
-            Nil -> (),
-        }
-    };
-    (listRev(cellGet(bindsRev)), listRev(cellGet(varsRev)))
+    let bindsRev = cell Nil;
+    let varsRev = cell Nil;
+    eachList(lArgs, (a: TaggedTerm) -> {
+        let aname = freshNullCheckName(cctx, "narg");
+        let avd = MkVarDecl { vname: aname, vscm: a.tscm };
+        let avar = MkTerm { tspan: sp, tscm: a.tscm, tnode: TmVar(aname) };
+        bindsRev <- Cons((avd, a), @bindsRev);
+        varsRev <- Cons(avar, @varsRev)
+    });
+    (listRev(@bindsRev), listRev(@varsRev))
 }
 
 def lowerContractsInTerm(cctx: CheckLowerCtx, t: TaggedTerm): TaggedTerm = {
@@ -3356,7 +2828,7 @@ def lowerContractsInTerm(cctx: CheckLowerCtx, t: TaggedTerm): TaggedTerm = {
                 } else if (nm == "$gs$assume" || (nm == "assume" && !isShadowedBuiltin(nm, fns, externs))) {
                     mkUnitTerm(sp)
                 } else if (isCheck && (nm == "ptrOffset" || nm == "ptrOffset64") && !isShadowedBuiltin(nm, fns, externs)) {
-                    let lArgs = lowerContractsInList(cctx, args);
+                    let lArgs = mapList(args, a -> lowerContractsInTerm(cctx, a));
                     match lArgs {
                         Cons(pTerm, Cons(offTerm, Nil)) -> {
                             let pName = freshNullCheckName(cctx, "nptr");
@@ -3390,7 +2862,7 @@ def lowerContractsInTerm(cctx: CheckLowerCtx, t: TaggedTerm): TaggedTerm = {
                         _ -> MkTerm { tspan: sp, tscm: scm, tnode: TmApplyDir(vd, lArgs) },
                     }
                 } else if (isCheck && (nm == "ptrCopyBytes" || nm == "ptrCopyBytes64") && !isShadowedBuiltin(nm, fns, externs)) {
-                    let lArgs = lowerContractsInList(cctx, args);
+                    let lArgs = mapList(args, a -> lowerContractsInTerm(cctx, a));
                     let (binds, argVars) = bindArgsInOrder(cctx, sp, lArgs);
                     match argVars {
                         Cons(dstVar, Cons(_, Cons(srcVar, _))) -> {
@@ -3403,7 +2875,7 @@ def lowerContractsInTerm(cctx: CheckLowerCtx, t: TaggedTerm): TaggedTerm = {
                         _ -> MkTerm { tspan: sp, tscm: scm, tnode: TmApplyDir(vd, lArgs) },
                     }
                 } else if (isCheck && isNonNullPtrDerefBuiltin(nm) && !isShadowedBuiltin(nm, fns, externs)) {
-                    let lArgs = lowerContractsInList(cctx, args);
+                    let lArgs = mapList(args, a -> lowerContractsInTerm(cctx, a));
                     let (binds, argVars) = bindArgsInOrder(cctx, sp, lArgs);
                     match argVars {
                         Cons(pVar, _) -> {
@@ -3415,77 +2887,59 @@ def lowerContractsInTerm(cctx: CheckLowerCtx, t: TaggedTerm): TaggedTerm = {
                         Nil -> MkTerm { tspan: sp, tscm: scm, tnode: TmApplyDir(vd, lArgs) },
                     }
                 } else {
-                    MkTerm { tspan: sp, tscm: scm, tnode: TmApplyDir(vd, lowerContractsInList(cctx, args)) }
+                    MkTerm { tspan: sp, tscm: scm, tnode: TmApplyDir(vd, mapList(args, a -> lowerContractsInTerm(cctx, a))) }
                 }
             },
-            TmTuple(es) -> MkTerm { tspan: sp, tscm: scm, tnode: TmTuple(lowerContractsInList(cctx, es)) },
-            TmBlock(es) -> MkTerm { tspan: sp, tscm: scm, tnode: TmBlock(lowerContractsInList(cctx, es)) },
-            TmMakeCls(vd, cs, b) -> MkTerm { tspan: sp, tscm: scm, tnode: TmMakeCls(vd, cs, lowerContractsInTerm(cctx, b)) },
-            TmApplyCls(c, args) -> MkTerm { tspan: sp, tscm: scm, tnode: TmApplyCls(lowerContractsInTerm(cctx, c), lowerContractsInList(cctx, args)) },
-            TmBin(op, l, r) -> MkTerm { tspan: sp, tscm: scm, tnode: TmBin(op, lowerContractsInTerm(cctx, l), lowerContractsInTerm(cctx, r)) },
-            TmUn(op, e) -> MkTerm { tspan: sp, tscm: scm, tnode: TmUn(op, lowerContractsInTerm(cctx, e)) },
             TmLet(vd, v, b) ->
                 if (isCheck && vd.vname == "__gs_res") {
                     let lv = lowerContractsInTerm(cctx, v);
-                    let oldSnapsRev: Cell (List (String, Scheme, TaggedTerm)) = cellNew(Nil);
-                    let oldVarSnapMap: Cell (List (String, String)) = cellNew(Nil);
+                    let oldSnapsRev: Cell (List (String, Scheme, TaggedTerm)) = cell Nil;
+                    let oldVarSnapMap: Cell (List (String, String)) = cell Nil;
                     let rwAfter = rewriteOldInEnsuresTerm(cctx, b, ["__gs_res"], oldVarSnapMap, oldSnapsRev);
                     let lAfter = lowerContractsInTerm(cctx, rwAfter);
                     let baseLet = MkTerm { tspan: sp, tscm: scm, tnode: TmLet(vd, lv, lAfter) };
-                    let acc = cellNew(baseLet);
-                    let csRev = cellNew(cellGet(oldSnapsRev));
-                    while (match cellGet(csRev) { Nil -> false, _ -> true }) {
-                        match cellGet(csRev) {
-                            Cons((snm, sscm, sterm), rs) -> {
-                                cellSet(acc, MkTerm {
-                                    tspan: sp, tscm: scm,
-                                    tnode: TmLet(MkVarDecl { vname: snm, vscm: sscm }, sterm, cellGet(acc)),
-                                });
-                                cellSet(csRev, rs)
-                            },
-                            Nil -> (),
-                        }
-                    };
-                    cellGet(acc)
+                    foldList(@oldSnapsRev, baseLet, (acc, entry) -> {
+                        let (snm, sscm, sterm) = entry;
+                        MkTerm { tspan: sp, tscm: scm, tnode: TmLet(MkVarDecl { vname: snm, vscm: sscm }, sterm, acc) }
+                    })
                 } else {
                     MkTerm { tspan: sp, tscm: scm, tnode: TmLet(vd, lowerContractsInTerm(cctx, v), lowerContractsInTerm(cctx, b)) }
                 },
-            TmIf(c, th, el) -> MkTerm { tspan: sp, tscm: scm, tnode: TmIf(lowerContractsInTerm(cctx, c), lowerContractsInTerm(cctx, th), lowerContractsInTerm(cctx, el)) },
             TmWhile(c, b) -> {
                 let lc = lowerContractsInTerm(cctx, c);
                 if (isCheck) {
-                    let invChecksRev: Cell (List TaggedTerm) = cellNew(Nil);
-                    let restStmts: Cell (List TaggedTerm) = cellNew(Nil);
+                    let invChecksRev: Cell (List TaggedTerm) = cell Nil;
+                    let restStmts: Cell (List TaggedTerm) = cell Nil;
                     match b.tnode {
                         TmBlock(stmts) -> {
-                            let cur = cellNew(stmts);
-                            let taking = cellNew(true);
-                            while (cellGet(taking)) {
-                                match cellGet(cur) {
+                            let cur = cell stmts;
+                            let taking = cell true;
+                            while (@taking) {
+                                match @cur {
                                     Cons(st, r) -> match st.tnode {
                                         TmApplyDir(vd, args) if (vd.vname == "__gs_invariant") -> {
                                             match args {
-                                                Cons(ic, _) -> cellSet(invChecksRev, Cons(mkContractCheckTerm(st.tspan, "invariant", lowerContractsInTerm(cctx, ic)), cellGet(invChecksRev))),
+                                                Cons(ic, _) -> invChecksRev <- Cons(mkContractCheckTerm(st.tspan, "invariant", lowerContractsInTerm(cctx, ic)), @invChecksRev),
                                                 Nil -> (),
                                             };
-                                            cellSet(cur, r)
+                                            cur <- r
                                         },
                                         _ -> {
-                                            cellSet(restStmts, Cons(st, r));
-                                            cellSet(taking, false)
+                                            restStmts <- Cons(st, r);
+                                            taking <- false
                                         },
                                     },
-                                    Nil -> cellSet(taking, false),
+                                    Nil -> taking <- false,
                                 }
                             }
                         },
-                        _ -> cellSet(restStmts, [b]),
+                        _ -> restStmts <- [b],
                     };
-                    match cellGet(invChecksRev) {
+                    match @invChecksRev {
                         Nil -> MkTerm { tspan: sp, tscm: scm, tnode: TmWhile(lc, lowerContractsInTerm(cctx, b)) },
                         invsR -> {
                             let invs = listRev(invsR);
-                            let loweredRest = lowerContractsInList(cctx, cellGet(restStmts));
+                            let loweredRest = mapList(@restStmts, s -> lowerContractsInTerm(cctx, s));
                             let loopBody = MkTerm { tspan: b.tspan, tscm: b.tscm, tnode: TmBlock(listAppend(loweredRest, invs)) };
                             let wTerm = MkTerm { tspan: sp, tscm: scm, tnode: TmWhile(lc, loopBody) };
                             MkTerm { tspan: sp, tscm: scm, tnode: TmBlock(listAppend(invs, [wTerm])) }
@@ -3495,24 +2949,8 @@ def lowerContractsInTerm(cctx: CheckLowerCtx, t: TaggedTerm): TaggedTerm = {
                     MkTerm { tspan: sp, tscm: scm, tnode: TmWhile(lc, lowerContractsInTerm(cctx, b)) }
                 }
             },
-            TmMatch(s, arms) -> {
-                let rev = cellNew(Nil);
-                let cur = cellNew(arms);
-                while (match cellGet(cur) { Nil -> false, _ -> true }) {
-                    match cellGet(cur) {
-                        Cons(a, r) -> {
-                            let ng = match a.caGuard { Some(g) -> Some(lowerContractsInTerm(cctx, g)), None -> None };
-                            let nb = lowerContractsInTerm(cctx, a.caBody);
-                            cellSet(rev, Cons(MkCoreArm { caPat: a.caPat, caGuard: ng, caBody: nb }, cellGet(rev)));
-                            cellSet(cur, r)
-                        },
-                        Nil -> (),
-                    }
-                };
-                MkTerm { tspan: sp, tscm: scm, tnode: TmMatch(lowerContractsInTerm(cctx, s), listRev(cellGet(rev))) }
-            },
             TmMakeData(adt, tag, fs, ftys, targs) -> {
-                let lfs = lowerContractsInList(cctx, fs);
+                let lfs = mapList(fs, f -> lowerContractsInTerm(cctx, f));
                 if (isCheck && isCoreNullNicheAdtType(cctx.clKCtx.kAdtReg, schemeBody(scm))) {
                     match lfs {
                         Cons(pTerm, Nil) -> {
@@ -3528,26 +2966,10 @@ def lowerContractsInTerm(cctx: CheckLowerCtx, t: TaggedTerm): TaggedTerm = {
                     }
                 } else MkTerm { tspan: sp, tscm: scm, tnode: TmMakeData(adt, tag, lfs, ftys, targs) }
             },
-            TmGetTag(e) -> MkTerm { tspan: sp, tscm: scm, tnode: TmGetTag(lowerContractsInTerm(cctx, e)) },
-            _ -> t,
+            _ -> mapTermChildren(t, c -> lowerContractsInTerm(cctx, c)),
         }
         },
     }
-}
-
-def lowerContractsInList(cctx: CheckLowerCtx, ts: List TaggedTerm): List TaggedTerm = {
-    let rev = cellNew(Nil);
-    let cur = cellNew(ts);
-    while (match cellGet(cur) { Nil -> false, _ -> true }) {
-        match cellGet(cur) {
-            Cons(h, r) -> {
-                cellSet(rev, Cons(lowerContractsInTerm(cctx, h), cellGet(rev)));
-                cellSet(cur, r)
-            },
-            Nil -> (),
-        }
-    };
-    listRev(cellGet(rev))
 }
 
 data TailRecRetKind {
@@ -3568,46 +2990,33 @@ def isContractCheckStmt(resName: String, st: TaggedTerm): Bool = match st.tnode 
         TmVar(vnm) if (vnm == resName) -> isContractCheckStmt(resName, inner),
         _ -> false,
     },
-    TmBlock(stmts) -> {
-        let ok = cellNew(true);
-        let cur = cellNew(stmts);
-        while (cellGet(ok) && match cellGet(cur) { Nil -> false, _ -> true }) {
-            match cellGet(cur) {
-                Cons(s, r) -> {
-                    if (!isContractCheckStmt(resName, s)) cellSet(ok, false) else ();
-                    cellSet(cur, r)
-                },
-                Nil -> (),
-            }
-        };
-        cellGet(ok)
-    },
+    TmBlock(stmts) -> allList(stmts, s -> isContractCheckStmt(resName, s)),
     _ -> false,
 }
 
 def isContractEnsuresPostBody(resName: String, postBody: TaggedTerm): Bool = match postBody.tnode {
     TmVar(v) -> v == resName,
     TmBlock(stmts) -> {
-        let ok = cellNew(true);
-        let sawTail = cellNew(false);
-        let cur = cellNew(stmts);
-        while (cellGet(ok) && match cellGet(cur) { Nil -> false, _ -> true }) {
-            match cellGet(cur) {
+        let ok = cell true;
+        let sawTail = cell false;
+        let cur = cell stmts;
+        while (@ok && match @cur { Nil -> false, _ -> true }) {
+            match @cur {
                 Cons(st, Nil) -> {
                     match st.tnode {
-                        TmVar(v) if (v == resName) -> cellSet(sawTail, true),
-                        _ -> cellSet(ok, false),
+                        TmVar(v) if (v == resName) -> sawTail <- true,
+                        _ -> ok <- false,
                     };
-                    cellSet(cur, Nil)
+                    cur <- Nil
                 },
                 Cons(st, r) -> {
-                    if (!isContractCheckStmt(resName, st)) cellSet(ok, false) else ();
-                    cellSet(cur, r)
+                    if (!isContractCheckStmt(resName, st)) ok <- false;
+                    cur <- r
                 },
                 Nil -> (),
             }
         };
-        cellGet(ok) && cellGet(sawTail)
+        @ok && @sawTail
     },
     _ -> false,
 }
@@ -3620,40 +3029,27 @@ def decomposeFnContractsForTailRec(body: TaggedTerm): (List TaggedTerm, List Tag
     };
     match body.tnode {
         TmBlock(stmts) -> {
-            let reqsRev: Cell (List TaggedTerm) = cellNew(Nil);
-            let decsRev: Cell (List TaggedTerm) = cellNew(Nil);
-            let restRev: Cell (List TaggedTerm) = cellNew(Nil);
-            let inHdr = cellNew(true);
-            let cur = cellNew(stmts);
-            while (match cellGet(cur) { Nil -> false, _ -> true }) {
-                match cellGet(cur) {
-                    Cons(st, r) -> {
-                        let isHdr = if (cellGet(inHdr)) {
-                            match st.tnode {
-                                TmApplyDir(vd, _) if (vd.vname == "__gs_requires") -> {
-                                    cellSet(reqsRev, Cons(st, cellGet(reqsRev)));
-                                    true
-                                },
-                                TmApplyDir(vd, _) if (vd.vname == "__gs_decreases") -> {
-                                    cellSet(decsRev, Cons(st, cellGet(decsRev)));
-                                    true
-                                },
-                                _ -> { cellSet(inHdr, false); false },
-                            }
-                        } else false;
-                        if (!isHdr) cellSet(restRev, Cons(st, cellGet(restRev))) else ();
-                        cellSet(cur, r)
-                    },
-                    Nil -> (),
-                }
-            };
-            let rest = listRev(cellGet(restRev));
+            let reqsRev: Cell (List TaggedTerm) = cell Nil;
+            let decsRev: Cell (List TaggedTerm) = cell Nil;
+            let restRev: Cell (List TaggedTerm) = cell Nil;
+            let inHdr = cell true;
+            eachList(stmts, (st: TaggedTerm) -> {
+                let isHdr = if (@inHdr) {
+                    match st.tnode {
+                        TmApplyDir(vd, _) if (vd.vname == "__gs_requires") -> { reqsRev <- Cons(st, @reqsRev); true },
+                        TmApplyDir(vd, _) if (vd.vname == "__gs_decreases") -> { decsRev <- Cons(st, @decsRev); true },
+                        _ -> { inHdr <- false; false },
+                    }
+                } else false;
+                if (!isHdr) restRev <- Cons(st, @restRev)
+            });
+            let rest = listRev(@restRev);
             let cand = match rest {
                 Cons(single, Nil) -> single,
                 _ -> MkTerm { tspan: body.tspan, tscm: body.tscm, tnode: TmBlock(rest) },
             };
             let (valT, ensOpt) = splitEns(cand);
-            (listRev(cellGet(reqsRev)), listRev(cellGet(decsRev)), valT, ensOpt)
+            (listRev(@reqsRev), listRev(@decsRev), valT, ensOpt)
         },
         _ -> {
             let (valT, ensOpt) = splitEns(body);
@@ -3666,20 +3062,7 @@ def hasSelfTailCall(fnName: String, expectedArity: Int, t: TaggedTerm): Bool = m
     TmApplyDir(vd, args) -> vd.vname == fnName && listLen(args) == expectedArity,
     TmLet(_, _, b) -> hasSelfTailCall(fnName, expectedArity, b),
     TmIf(_, th, el) -> hasSelfTailCall(fnName, expectedArity, th) || hasSelfTailCall(fnName, expectedArity, el),
-    TmMatch(_, arms) -> {
-        let hit = cellNew(false);
-        let cur = cellNew(arms);
-        while (!cellGet(hit) && match cellGet(cur) { Nil -> false, _ -> true }) {
-            match cellGet(cur) {
-                Cons(a, r) -> {
-                    if (hasSelfTailCall(fnName, expectedArity, a.caBody)) cellSet(hit, true) else ();
-                    cellSet(cur, r)
-                },
-                Nil -> (),
-            }
-        };
-        cellGet(hit)
-    },
+    TmMatch(_, arms) -> anyList(arms, (a: CoreArm) -> hasSelfTailCall(fnName, expectedArity, a.caBody)),
     TmBlock(stmts) -> hasSelfTailCallLast(fnName, expectedArity, stmts),
     _ -> false,
 }
@@ -3688,6 +3071,14 @@ def hasSelfTailCallLast(fnName: String, expectedArity: Int, stmts: List TaggedTe
     Nil -> false,
     Cons(last, Nil) -> hasSelfTailCall(fnName, expectedArity, last),
     Cons(_, r) -> hasSelfTailCallLast(fnName, expectedArity, r),
+}
+
+def findNullaryVariantTag(variants: List VariantInfo): Option Int = match variants {
+    Nil -> None,
+    Cons(vi, r) -> match vi.fieldTypes {
+        Nil -> Some(vi.tag),
+        _ -> findNullaryVariantTag(r),
+    },
 }
 
 def mkDummyDirectTerm(sp: Span, ty: Type, adtReg: Map String AdtInfo): Option TaggedTerm = match ty {
@@ -3701,71 +3092,37 @@ def mkDummyDirectTerm(sp: Span, ty: Type, adtReg: Map String AdtInfo): Option Ta
         else if (nm == "String") Some(MkTerm { tspan: sp, tscm: ScmMono(ty), tnode: TmLit(LitStr("")) })
         else if (nm == "Char") Some(MkTerm { tspan: sp, tscm: ScmMono(ty), tnode: TmLit(LitChar(0)) })
         else match mapGet(adtReg, nm) {
-            Some(ainfo) -> {
-                let tagOpt: Cell (Option Int) = cellNew(None);
-                let cv = cellNew(ainfo.variants);
-                while (match cellGet(tagOpt) { None -> true, Some(_) -> false } && match cellGet(cv) { Nil -> false, _ -> true }) {
-                    match cellGet(cv) {
-                        Cons(vi, r) -> {
-                            match vi.fieldTypes {
-                                Nil -> cellSet(tagOpt, Some(vi.tag)),
-                                _ -> (),
-                            };
-                            cellSet(cv, r)
-                        },
-                        Nil -> (),
-                    }
-                };
-                match cellGet(tagOpt) {
-                    Some(tg) -> Some(MkTerm { tspan: sp, tscm: ScmMono(ty), tnode: TmMakeData(nm, tg, Nil, Nil, Nil) }),
-                    None -> None,
-                }
-            },
+            Some(ainfo) -> mapOpt(findNullaryVariantTag(ainfo.variants), tg ->
+                MkTerm { tspan: sp, tscm: ScmMono(ty), tnode: TmMakeData(nm, tg, Nil, Nil, Nil) }
+            ),
             None -> None,
         },
     TyComp(_, _) -> match kAdtHeadAndArgs(ty) {
         (Some(adtNm), targs) -> match mapGet(adtReg, adtNm) {
-            Some(ainfo) -> {
-                let tagOpt: Cell (Option Int) = cellNew(None);
-                let cv = cellNew(ainfo.variants);
-                while (match cellGet(tagOpt) { None -> true, Some(_) -> false } && match cellGet(cv) { Nil -> false, _ -> true }) {
-                    match cellGet(cv) {
-                        Cons(vi, r) -> {
-                            match vi.fieldTypes {
-                                Nil -> cellSet(tagOpt, Some(vi.tag)),
-                                _ -> (),
-                            };
-                            cellSet(cv, r)
-                        },
-                        Nil -> (),
-                    }
-                };
-                match cellGet(tagOpt) {
-                    Some(tg) -> Some(MkTerm { tspan: sp, tscm: ScmMono(ty), tnode: TmMakeData(adtNm, tg, Nil, Nil, targs) }),
-                    None -> None,
-                }
-            },
+            Some(ainfo) -> mapOpt(findNullaryVariantTag(ainfo.variants), tg ->
+                MkTerm { tspan: sp, tscm: ScmMono(ty), tnode: TmMakeData(adtNm, tg, Nil, Nil, targs) }
+            ),
             None -> None,
         },
         _ -> None,
     },
     TyTuple(elemTys) -> {
-        let elemsRev: Cell (List TaggedTerm) = cellNew(Nil);
-        let ok = cellNew(true);
-        let cur = cellNew(elemTys);
-        while (cellGet(ok) && match cellGet(cur) { Nil -> false, _ -> true }) {
-            match cellGet(cur) {
+        let elemsRev: Cell (List TaggedTerm) = cell Nil;
+        let ok = cell true;
+        let cur = cell elemTys;
+        while (@ok && match @cur { Nil -> false, _ -> true }) {
+            match @cur {
                 Cons(et, r) -> {
                     match mkDummyDirectTerm(sp, et, adtReg) {
-                        Some(dt) -> cellSet(elemsRev, Cons(dt, cellGet(elemsRev))),
-                        None -> cellSet(ok, false),
+                        Some(dt) -> elemsRev <- Cons(dt, @elemsRev),
+                        None -> ok <- false,
                     };
-                    cellSet(cur, r)
+                    cur <- r
                 },
                 Nil -> (),
             }
         };
-        if (cellGet(ok)) Some(MkTerm { tspan: sp, tscm: ScmMono(ty), tnode: TmTuple(listRev(cellGet(elemsRev))) })
+        if (@ok) Some(MkTerm { tspan: sp, tscm: ScmMono(ty), tnode: TmTuple(listRev(@elemsRev)) })
         else None
     },
     _ -> None,
@@ -3774,21 +3131,13 @@ def mkDummyDirectTerm(sp: Span, ty: Type, adtReg: Map String AdtInfo): Option Ta
 def lookupOptionTags(adtReg: Map String AdtInfo): Option (Int, Int) = match mapGet(adtReg, "Option") {
     None -> None,
     Some(ainfo) -> {
-        let someTag: Cell (Option Int) = cellNew(None);
-        let noneTag: Cell (Option Int) = cellNew(None);
-        let cur = cellNew(ainfo.variants);
-        while (match cellGet(cur) { Nil -> false, _ -> true }) {
-            match cellGet(cur) {
-                Cons(vi, r) -> {
-                    if (vi.vname == "Some") cellSet(someTag, Some(vi.tag))
-                    else if (vi.vname == "None") cellSet(noneTag, Some(vi.tag))
-                    else ();
-                    cellSet(cur, r)
-                },
-                Nil -> (),
-            }
-        };
-        match (cellGet(someTag), cellGet(noneTag)) {
+        let someTag: Cell (Option Int) = cell None;
+        let noneTag: Cell (Option Int) = cell None;
+        eachList(ainfo.variants, (vi: VariantInfo) ->
+            if (vi.vname == "Some") someTag <- Some(vi.tag)
+            else if (vi.vname == "None") noneTag <- Some(vi.tag)
+        );
+        match (@someTag, @noneTag) {
             (Some(st), Some(nt)) -> Some((st, nt)),
             _ -> None,
         }
@@ -3868,78 +3217,63 @@ def rewriteTailSelfCalls(
             ),
         },
         TmMatch(s, arms) -> {
-            let rev = cellNew(Nil);
-            let cur = cellNew(arms);
-            while (match cellGet(cur) { Nil -> false, _ -> true }) {
-                match cellGet(cur) {
-                    Cons(a, r) -> {
-                        let nb = rewriteTailSelfCalls(ctx, fnName, paramCells, doneVar, resCellOpt, retKind, a.caBody);
-                        cellSet(rev, Cons(MkCoreArm { caPat: a.caPat, caGuard: a.caGuard, caBody: nb }, cellGet(rev)));
-                        cellSet(cur, r)
-                    },
-                    Nil -> (),
-                }
-            };
-            MkTerm { tspan: sp, tscm: voidScm, tnode: TmMatch(s, listRev(cellGet(rev))) }
+            let newArms = mapList(arms, (a: CoreArm) -> MkCoreArm {
+                caPat: a.caPat,
+                caGuard: a.caGuard,
+                caBody: rewriteTailSelfCalls(ctx, fnName, paramCells, doneVar, resCellOpt, retKind, a.caBody),
+            });
+            MkTerm { tspan: sp, tscm: voidScm, tnode: TmMatch(s, newArms) }
         },
         TmBlock(stmts) -> match stmts {
             Nil -> setDoneTrue,
             _ -> {
-                let rev = cellNew(Nil);
-                let cur = cellNew(stmts);
-                while (match cellGet(cur) { Nil -> false, _ -> true }) {
-                    match cellGet(cur) {
+                let rev = cell Nil;
+                let cur = cell stmts;
+                while (match @cur { Nil -> false, _ -> true }) {
+                    match @cur {
                         Cons(last, Nil) -> {
-                            cellSet(rev, Cons(rewriteTailSelfCalls(ctx, fnName, paramCells, doneVar, resCellOpt, retKind, last), cellGet(rev)));
-                            cellSet(cur, Nil)
+                            rev <- Cons(rewriteTailSelfCalls(ctx, fnName, paramCells, doneVar, resCellOpt, retKind, last), @rev);
+                            cur <- Nil
                         },
                         Cons(st, r) -> {
-                            cellSet(rev, Cons(st, cellGet(rev)));
-                            cellSet(cur, r)
+                            rev <- Cons(st, @rev);
+                            cur <- r
                         },
                         Nil -> (),
                     }
                 };
-                MkTerm { tspan: sp, tscm: voidScm, tnode: TmBlock(listRev(cellGet(rev))) }
+                MkTerm { tspan: sp, tscm: voidScm, tnode: TmBlock(listRev(@rev)) }
             },
         },
         TmApplyDir(vd, args) if (vd.vname == fnName && listLen(args) == listLen(paramCells)) -> {
-            let tmpsRev: Cell (List (VarDecl, TaggedTerm)) = cellNew(Nil);
-            let setsRev: Cell (List TaggedTerm) = cellNew(Nil);
-            let ca = cellNew(args);
-            let cp = cellNew(paramCells);
-            while (match (cellGet(ca), cellGet(cp)) { (Cons(_, _), Cons(_, _)) -> true, _ -> false }) {
-                match (cellGet(ca), cellGet(cp)) {
+            let tmpsRev: Cell (List (VarDecl, TaggedTerm)) = cell Nil;
+            let setsRev: Cell (List TaggedTerm) = cell Nil;
+            let ca = cell args;
+            let cp = cell paramCells;
+            while (match (@ca, @cp) { (Cons(_, _), Cons(_, _)) -> true, _ -> false }) {
+                match (@ca, @cp) {
                     (Cons(argT, ra), Cons((cellVd, pTy), rp)) -> {
                         let tmpNm = "__tr_arg_" + intToStr(kUnique(ctx));
                         let tmpVd = MkVarDecl { vname: tmpNm, vscm: ScmMono(pTy) };
                         let tmpVar = MkTerm { tspan: sp, tscm: ScmMono(pTy), tnode: TmVar(tmpNm) };
                         let cellVar = MkTerm { tspan: sp, tscm: cellVd.vscm, tnode: TmVar(cellVd.vname) };
-                        cellSet(tmpsRev, Cons((tmpVd, argT), cellGet(tmpsRev)));
-                        cellSet(setsRev, Cons(mkTrCellSet(sp, pTy, cellVar, tmpVar), cellGet(setsRev)));
-                        cellSet(ca, ra);
-                        cellSet(cp, rp)
+                        tmpsRev <- Cons((tmpVd, argT), @tmpsRev);
+                        setsRev <- Cons(mkTrCellSet(sp, pTy, cellVar, tmpVar), @setsRev);
+                        ca <- ra;
+                        cp <- rp
                     },
                     _ -> (),
                 }
             };
-            let bodyBlock = match listRev(cellGet(setsRev)) {
+            let bodyBlock = match listRev(@setsRev) {
                 Nil -> mkUnitTerm(sp),
                 Cons(single, Nil) -> single,
                 sets -> MkTerm { tspan: sp, tscm: voidScm, tnode: TmBlock(sets) },
             };
-            let acc = cellNew(bodyBlock);
-            let ct = cellNew(cellGet(tmpsRev));
-            while (match cellGet(ct) { Nil -> false, _ -> true }) {
-                match cellGet(ct) {
-                    Cons((tvd, targ), rt) -> {
-                        cellSet(acc, MkTerm { tspan: sp, tscm: voidScm, tnode: TmLet(tvd, targ, cellGet(acc)) });
-                        cellSet(ct, rt)
-                    },
-                    Nil -> (),
-                }
-            };
-            cellGet(acc)
+            foldList(@tmpsRev, bodyBlock, (acc, entry) -> {
+                let (tvd, targ) = entry;
+                MkTerm { tspan: sp, tscm: voidScm, tnode: TmLet(tvd, targ, acc) }
+            })
         },
         _ -> match (retKind, resCellOpt) {
             (TrRetVoid, _) ->
@@ -3981,18 +3315,8 @@ pub def tryLowerTailRecFn(
             let ensNeedsPerFrame = if (!keepContractsInLoop) false else match ensResOpt {
                 None -> false,
                 Some((resVd, ensAfter)) -> {
-                    let pNamesRev: Cell (List String) = cellNew(Nil);
-                    let cp0 = cellNew(fd.fnParams);
-                    while (match cellGet(cp0) { Nil -> false, _ -> true }) {
-                        match cellGet(cp0) {
-                            Cons(pvd, rp) -> {
-                                cellSet(pNamesRev, Cons(pvd.vname, cellGet(pNamesRev)));
-                                cellSet(cp0, rp)
-                            },
-                            Nil -> (),
-                        }
-                    };
-                    termMentionsAnyBound(ensAfter, cellGet(pNamesRev), [resVd.vname])
+                    let pNames = mapList(fd.fnParams, (pvd: VarDecl) -> pvd.vname);
+                    termMentionsAnyBound(ensAfter, pNames, [resVd.vname])
                         || termHasOldCall(ensAfter)
                 },
             };
@@ -4036,26 +3360,19 @@ pub def tryLowerTailRecFn(
                         },
                     };
 
-                    let paramCellsRev: Cell (List (VarDecl, Type)) = cellNew(Nil);
-                    let paramInitsRev: Cell (List (VarDecl, TaggedTerm)) = cellNew(Nil);
-                    let cp = cellNew(fd.fnParams);
-                    while (match cellGet(cp) { Nil -> false, _ -> true }) {
-                        match cellGet(cp) {
-                            Cons(pvd, rp) -> {
-                                let pTy = schemeBody(pvd.vscm);
-                                let cNm = "__tr_p_" + pvd.vname + "_" + intToStr(kUnique(ctx));
-                                let cTy = TyComp(TyCon("Cell"), pTy);
-                                let cVd = MkVarDecl { vname: cNm, vscm: ScmMono(cTy) };
-                                let pInit = mkTrCellNew(sp, pTy, MkTerm { tspan: sp, tscm: pvd.vscm, tnode: TmVar(pvd.vname) });
-                                cellSet(paramCellsRev, Cons((cVd, pTy), cellGet(paramCellsRev)));
-                                cellSet(paramInitsRev, Cons((cVd, pInit), cellGet(paramInitsRev)));
-                                cellSet(cp, rp)
-                            },
-                            Nil -> (),
-                        }
-                    };
-                    let paramCells = listRev(cellGet(paramCellsRev));
-                    let paramInits = listRev(cellGet(paramInitsRev));
+                    let paramCellsRev: Cell (List (VarDecl, Type)) = cell Nil;
+                    let paramInitsRev: Cell (List (VarDecl, TaggedTerm)) = cell Nil;
+                    eachList(fd.fnParams, (pvd: VarDecl) -> {
+                        let pTy = schemeBody(pvd.vscm);
+                        let cNm = "__tr_p_" + pvd.vname + "_" + intToStr(kUnique(ctx));
+                        let cTy = TyComp(TyCon("Cell"), pTy);
+                        let cVd = MkVarDecl { vname: cNm, vscm: ScmMono(cTy) };
+                        let pInit = mkTrCellNew(sp, pTy, MkTerm { tspan: sp, tscm: pvd.vscm, tnode: TmVar(pvd.vname) });
+                        paramCellsRev <- Cons((cVd, pTy), @paramCellsRev);
+                        paramInitsRev <- Cons((cVd, pInit), @paramInitsRev)
+                    });
+                    let paramCells = listRev(@paramCellsRev);
+                    let paramInits = listRev(@paramInitsRev);
 
                     let rwBody = rewriteTailSelfCalls(ctx, fd.fnName, paramCells, doneVar, resVarOpt, retKind, coreValBody);
                     let loopInner = if (keepContractsInLoop) {
@@ -4066,17 +3383,17 @@ pub def tryLowerTailRecFn(
                         }
                     } else rwBody;
 
-                    let loopBodyAcc = cellNew(loopInner);
-                    let revP = cellNew(listRev(fd.fnParams));
-                    let revC = cellNew(listRev(paramCells));
-                    while (match (cellGet(revP), cellGet(revC)) { (Cons(_, _), Cons(_, _)) -> true, _ -> false }) {
-                        match (cellGet(revP), cellGet(revC)) {
+                    let loopBodyAcc = cell loopInner;
+                    let revP = cell (listRev(fd.fnParams));
+                    let revC = cell (listRev(paramCells));
+                    while (match (@revP, @revC) { (Cons(_, _), Cons(_, _)) -> true, _ -> false }) {
+                        match (@revP, @revC) {
                             (Cons(pvd, rp), Cons((cVd, pTy), rc)) -> {
                                 let cVar = MkTerm { tspan: sp, tscm: cVd.vscm, tnode: TmVar(cVd.vname) };
                                 let cGet = mkTrCellGet(sp, pTy, cVar);
-                                cellSet(loopBodyAcc, MkTerm { tspan: sp, tscm: voidScm, tnode: TmLet(pvd, cGet, cellGet(loopBodyAcc)) });
-                                cellSet(revP, rp);
-                                cellSet(revC, rc)
+                                loopBodyAcc <- MkTerm { tspan: sp, tscm: voidScm, tnode: TmLet(pvd, cGet, @loopBodyAcc) };
+                                revP <- rp;
+                                revC <- rc
                             },
                             _ -> (),
                         }
@@ -4088,7 +3405,7 @@ pub def tryLowerTailRecFn(
                     };
                     let whileTerm = MkTerm {
                         tspan: sp, tscm: voidScm,
-                        tnode: TmWhile(loopCond, cellGet(loopBodyAcc)),
+                        tnode: TmWhile(loopCond, @loopBodyAcc),
                     };
 
                     let extractRes = match (retKind, resVarOpt) {
@@ -4116,25 +3433,17 @@ pub def tryLowerTailRecFn(
                         tnode: TmBlock([whileTerm, extractRes]),
                     };
 
-                    let wrapAcc = cellNew(seqTerm);
-                    let revInits = cellNew(listRev(paramInits));
-                    while (match cellGet(revInits) { Nil -> false, _ -> true }) {
-                        match cellGet(revInits) {
-                            Cons((cVd, cInit), ri) -> {
-                                cellSet(wrapAcc, MkTerm { tspan: sp, tscm: retScm, tnode: TmLet(cVd, cInit, cellGet(wrapAcc)) });
-                                cellSet(revInits, ri)
-                            },
-                            Nil -> (),
-                        }
-                    };
-                    match (resCellVdOpt, resCellInitOpt) {
-                        (Some(rVd), Some(rInit)) ->
-                            cellSet(wrapAcc, MkTerm { tspan: sp, tscm: retScm, tnode: TmLet(rVd, rInit, cellGet(wrapAcc)) }),
-                        _ -> (),
+                    let wrap0 = foldList(listRev(paramInits), seqTerm, (acc, entry) -> {
+                        let (cVd, cInit) = entry;
+                        MkTerm { tspan: sp, tscm: retScm, tnode: TmLet(cVd, cInit, acc) }
+                    });
+                    let wrap1 = match (resCellVdOpt, resCellInitOpt) {
+                        (Some(rVd), Some(rInit)) -> MkTerm { tspan: sp, tscm: retScm, tnode: TmLet(rVd, rInit, wrap0) },
+                        _ -> wrap0,
                     };
                     let loopTerm = MkTerm {
                         tspan: sp, tscm: retScm,
-                        tnode: TmLet(doneVd, doneInit, cellGet(wrapAcc)),
+                        tnode: TmLet(doneVd, doneInit, wrap1),
                     };
 
                     let finalBody = match ensResOpt {
@@ -4165,24 +3474,13 @@ pub def lowerTailRecInProgramFns(
     fns: Map String FunDef,
     fnNames: List String,
     keepContractsInLoop: Bool
-): Void = {
-    let cf = cellNew(fnNames);
-    while (match cellGet(cf) { Nil -> false, _ -> true }) {
-        match cellGet(cf) {
-            Cons(nm, r) -> {
-                match mapGet(fns, nm) {
-                    Some(fd) -> match tryLowerTailRecFn(ctx, fd, false, keepContractsInLoop) {
-                        Some(trFd) -> mapInsert(fns, nm, trFd),
-                        None -> (),
-                    },
-                    None -> (),
-                };
-                cellSet(cf, r)
-            },
-            Nil -> (),
-        }
-    }
-}
+): Void = eachList(fnNames, nm ->
+    eachOpt(mapGet(fns, nm), (fd: FunDef) ->
+        eachOpt(tryLowerTailRecFn(ctx, fd, false, keepContractsInLoop), trFd ->
+            mapInsert(fns, nm, trFd)
+        )
+    )
+)
 
 pub def lowerContractsInProgramFns(
     ctx: KCtx,
@@ -4196,108 +3494,71 @@ pub def lowerContractsInProgramFns(
         ContractKeep -> (fns, fnNames, globals),
         _ -> {
             let globTys: Map String Type = mapNew();
-            let cg0 = cellNew(globals);
-            while (match cellGet(cg0) { Nil -> false, _ -> true }) {
-                match cellGet(cg0) {
-                    Cons(g, r) -> { mapInsert(globTys, g.gvName, g.gvTy); cellSet(cg0, r) },
-                    Nil -> (),
-                }
-            };
+            eachList(globals, (g: GlobalValDef) -> mapInsert(globTys, g.gvName, g.gvTy));
             let fnMutGlobs = match mode {
                 ContractCheck -> computeTransitiveFnMutGlobs(ctx, fns, fnNames, globTys),
                 _ -> mapNew(),
             };
-        let cctx = MkCheckLowerCtx {
-            clKCtx: ctx,
-            clMode: mode,
-            clRawFns: fns,
-            clExterns: externs,
-            clGlobTys: globTys,
-            clFnMutGlobs: fnMutGlobs,
-            clOldSpecMap: mapNew(),
-            clExtraFns: mapNew(),
-            clExtraNamesRev: cellNew(Nil),
-        };
-        let outFns: Map String FunDef = mapNew();
-        let cf = cellNew(fnNames);
-        while (match cellGet(cf) { Nil -> false, _ -> true }) {
-            match cellGet(cf) {
-                Cons(nm, r) -> {
-                    match mapGet(fns, nm) {
-                        Some(fd) -> {
-                            cellSet(ctx.kCount, 100000 + cellGet(ctx.kCount));
-                            let fdToLower = match tryLowerTailRecFn(ctx, fd, true, match mode { ContractCheck -> true, _ -> false }) {
-                                Some(trFd) -> trFd,
-                                None -> fd,
-                            };
-                            mapInsert(outFns, nm, MkFunDef {
-                                fnName: fdToLower.fnName,
-                                fnSpan: fdToLower.fnSpan,
-                                fnScm: fdToLower.fnScm,
-                                fnParams: fdToLower.fnParams,
-                                fnFvs: fdToLower.fnFvs,
-                                fnBody: lowerContractsInTerm(cctx, fdToLower.fnBody),
-                            })
-                        },
-                        None -> (),
-                    };
-                    cellSet(cf, r)
-                },
-                Nil -> (),
-            }
-        };
-        let outGlobalsRev: Cell (List GlobalValDef) = cellNew(Nil);
-        let cg = cellNew(globals);
-        while (match cellGet(cg) { Nil -> false, _ -> true }) {
-            match cellGet(cg) {
-                Cons(g, r) -> {
-                    cellSet(outGlobalsRev, Cons(MkGlobalValDef {
-                        gvName: g.gvName,
-                        gvSpan: g.gvSpan,
-                        gvTy: g.gvTy,
-                        gvInit: lowerContractsInTerm(cctx, g.gvInit),
-                    }, cellGet(outGlobalsRev)));
-                    cellSet(cg, r)
-                },
-                Nil -> (),
-            }
-        };
-        // Also lower contracts inside any `$old` global-specialized helper clones (`current$old`, etc.)!
-        let processedExtra: Map String Bool = mapNew();
-        let finalExtraNamesRev: Cell (List String) = cellNew(Nil);
-        let draining = cellNew(true);
-        while (cellGet(draining)) {
-            let snapExtra = listRev(cellGet(cctx.clExtraNamesRev));
-            let anyNew = cellNew(false);
-            let cex = cellNew(snapExtra);
-            while (match cellGet(cex) { Nil -> false, _ -> true }) {
-                match cellGet(cex) {
-                    Cons(enm, rex) -> {
-                        if (!mapContains(processedExtra, enm)) {
-                            mapInsert(processedExtra, enm, true);
-                            cellSet(anyNew, true);
-                            match mapGet(cctx.clExtraFns, enm) {
-                                Some(efd) -> {
-                                    mapInsert(outFns, enm, MkFunDef {
-                                        fnName: efd.fnName,
-                                        fnSpan: efd.fnSpan,
-                                        fnScm: efd.fnScm,
-                                        fnParams: efd.fnParams,
-                                        fnFvs: efd.fnFvs,
-                                        fnBody: lowerContractsInTerm(cctx, efd.fnBody),
-                                    });
-                                    cellSet(finalExtraNamesRev, Cons(enm, cellGet(finalExtraNamesRev)))
-                                },
-                                None -> (),
-                            }
-                        } else ();
-                        cellSet(cex, rex)
-                    },
-                    Nil -> (),
-                }
+            let cctx = MkCheckLowerCtx {
+                clKCtx: ctx,
+                clMode: mode,
+                clRawFns: fns,
+                clExterns: externs,
+                clGlobTys: globTys,
+                clFnMutGlobs: fnMutGlobs,
+                clOldSpecMap: mapNew(),
+                clExtraFns: mapNew(),
+                clExtraNamesRev: cell Nil,
             };
-            if (!cellGet(anyNew)) cellSet(draining, false) else ()
-        };
-        (outFns, listAppend(fnNames, listRev(cellGet(finalExtraNamesRev))), listRev(cellGet(outGlobalsRev)))
-    },
+            let outFns: Map String FunDef = mapNew();
+            eachList(fnNames, nm ->
+                eachOpt(mapGet(fns, nm), (fd: FunDef) -> {
+                    ctx.kCount <- 100000 + @ctx.kCount;
+                    let fdToLower = match tryLowerTailRecFn(ctx, fd, true, match mode { ContractCheck -> true, _ -> false }) {
+                        Some(trFd) -> trFd,
+                        None -> fd,
+                    };
+                    mapInsert(outFns, nm, MkFunDef {
+                        fnName: fdToLower.fnName,
+                        fnSpan: fdToLower.fnSpan,
+                        fnScm: fdToLower.fnScm,
+                        fnParams: fdToLower.fnParams,
+                        fnFvs: fdToLower.fnFvs,
+                        fnBody: lowerContractsInTerm(cctx, fdToLower.fnBody),
+                    })
+                })
+            );
+            let outGlobals = mapList(globals, (g: GlobalValDef) -> MkGlobalValDef {
+                gvName: g.gvName,
+                gvSpan: g.gvSpan,
+                gvTy: g.gvTy,
+                gvInit: lowerContractsInTerm(cctx, g.gvInit),
+            });
+            // Also lower contracts inside any `$old` global-specialized helper clones (`current$old`, etc.)!
+            let processedExtra: Map String Bool = mapNew();
+            let finalExtraNamesRev: Cell (List String) = cell Nil;
+            let draining = cell true;
+            while (@draining) {
+                let anyNew = cell false;
+                eachList(listRev(@cctx.clExtraNamesRev), enm ->
+                    if (!mapContains(processedExtra, enm)) {
+                        mapInsert(processedExtra, enm, true);
+                        anyNew <- true;
+                        eachOpt(mapGet(cctx.clExtraFns, enm), (efd: FunDef) -> {
+                            mapInsert(outFns, enm, MkFunDef {
+                                fnName: efd.fnName,
+                                fnSpan: efd.fnSpan,
+                                fnScm: efd.fnScm,
+                                fnParams: efd.fnParams,
+                                fnFvs: efd.fnFvs,
+                                fnBody: lowerContractsInTerm(cctx, efd.fnBody),
+                            });
+                            finalExtraNamesRev <- Cons(enm, @finalExtraNamesRev)
+                        })
+                    }
+                );
+                if (!@anyNew) draining <- false
+            };
+            (outFns, listAppend(fnNames, listRev(@finalExtraNamesRev)), outGlobals)
+        },
     }
