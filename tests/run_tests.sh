@@ -2118,7 +2118,7 @@ fi
 echo "PASS [agent_tooling_and_diagnostics]: geisha guide, doc, check (--json), and 1D file:line:col + near + hint diagnostics verified"
 PASS=$((PASS + 1))
 
-# ---- 32. Script Mode: shebang, top-level statements, cached `geisha run`, `geisha eval` ----
+# 32. Script Mode: shebang, top-level statements, cached `geisha run`, `geisha eval`
 SCRIPT_HOME="$TMP_DIR/script_home"
 mkdir -p "$SCRIPT_HOME"
 
@@ -5139,7 +5139,7 @@ EOF
     fi
 fi
 
-# --- Test 41: Portable paths, symlink/junction-safe `removeDirAll`, POSIX `a\b` atomic write, Win64 C ABI & `gc_enter_blocking_capture` root survival ---
+# 41. Portable paths, symlink/junction-safe `removeDirAll`, POSIX `a\b` atomic write, Win64 C ABI & `gc_enter_blocking_capture` root survival
 mkdir -p "$TMP_DIR/t39_outside" "$TMP_DIR/t39_fs/sub/deep/leaf" "$TMP_DIR/t39_fs/empty_dir"
 printf 'keep-outside-safe' > "$TMP_DIR/t39_outside/secret.txt"
 if [ "$IS_WIN" = "1" ]; then
@@ -5372,7 +5372,9 @@ PCT_OUT="$(
 )"
 assert_eq "pkg_add_file_uri_percent25_no_double_decode" "111" "$PCT_OUT"
 
-# Legacy raw-space geisha.lock + legacy unencoded bare repo compatibility:
+# 411. Legacy raw-space & literal-percent geisha.lock bare repo compatibility
+ABS_GEISHA_39="$(cd "$(dirname "$GEISHA_BIN")" && pwd)/$(basename "$GEISHA_BIN")"
+ABS_RT_39="$(cd "$(dirname "$GEISHA_RUNTIME")" && pwd)/$(basename "$GEISHA_RUNTIME")"
 # verify both tag-retag (A -> B without update stays pinned to A) and offline recovery!
 SP_WORK="$TMP_DIR/t39_legacy_space"
 mkdir -p "$SP_WORK/repo name/src" "$SP_WORK/app/src"
@@ -5556,7 +5558,9 @@ LP_OFFLINE_OUT="$(
 )"
 assert_eq "pkg_legacy_literal_pct20_bare_repo_offline_recovery" "300" "$LP_OFFLINE_OUT"
 
-# Dual-repo shared-history collision in ONE legacy v1 geisha.lock (`repo name` cloned from
+# 412. Dual-repo shared-history collision & short-path dbDir disambiguation in legacy v1 geisha.lock
+ABS_GEISHA_39="$(cd "$(dirname "$GEISHA_BIN")" && pwd)/$(basename "$GEISHA_BIN")"
+ABS_RT_39="$(cd "$(dirname "$GEISHA_RUNTIME")" && pwd)/$(basename "$GEISHA_RUNTIME")"
 # `repo%20name` + 1 commit, same tag v0.1.0): verify 1st & 2nd fetches keep each package pinned!
 DUAL_WORK="$TMP_DIR/t39_dual_legacy_collision"
 mkdir -p "$DUAL_WORK/repo%20name/src" "$DUAL_WORK/app/src"
@@ -5792,7 +5796,9 @@ rm -rf "$OCC_WORK/a%20b" "$OCC_WORK/ghome/cache" "$OCC_WORK/app_pct/build"
 OCC_PCT_OUT="$(cd "$OCC_WORK/app_pct" && GEISHA_HOME="$OCC_WORK/ghome" "$ABS_GEISHA_39" fetch >/dev/null && GEISHA_HOME="$OCC_WORK/ghome" "$ABS_GEISHA_39" build --runtime "$ABS_RT_39" >/dev/null && "./build/app_pct$EXE_EXT")"
 assert_eq "pkg_short_path_bare_repo_no_overwrite_offline_recovery" "606|505" "$OCC_SP_OUT|$OCC_PCT_OUT"
 
-# Legacy unencoded `geisha.toml` (`file:///.../dep%20one`) + v1 `geisha.lock` when sibling
+# 413. Legacy unencoded geisha.toml migration, git add/fetch edge cases & Win64 C ABI
+ABS_GEISHA_39="$(cd "$(dirname "$GEISHA_BIN")" && pwd)/$(basename "$GEISHA_BIN")"
+ABS_RT_39="$(cd "$(dirname "$GEISHA_RUNTIME")" && pwd)/$(basename "$GEISHA_RUNTIME")"
 # `dep one` also exists on disk: 1st fetch migrates to `dep%2520one` & preserves `dep%20one` SHA,
 # and 2nd consecutive fetch stays pinned to `dep%20one`!
 LTM_WORK="$TMP_DIR/t39_legacy_toml_pct"
@@ -6291,7 +6297,7 @@ EOF
 "$GEISHA_BIN" --src-root src --pkg "parsec=$PARSEC_PKG_SRC" --pkg "json=$JSON_PKG_SRC" --pkg "toml=$TOML_PKG_SRC" --dep "json:parsec=parsec" --dep "toml:parsec=parsec" -o "$TMP_DIR/t39_win64_abi" "$TMP_DIR/t39_win64_abi.gsa"
 assert_eq "win64_c_abi_and_blocking_capture" "1|1|1|1|1|1" "$("$TMP_DIR/t39_win64_abi")"
 
-# Verify `gc_enter_blocking_capture()` preserves callee-saved register GC roots under `-O2` across a blocking FFI call + major GC
+# 414. Blocking capture callee-saved register GC roots under -O2 across a blocking FFI call + major GC
 cat > "$TMP_DIR/t39_blocking_roots.c" << 'EOF'
 #include <stdint.h>
 #include <stdio.h>
@@ -6360,7 +6366,7 @@ EOF
 "$CC" $HOST_CC_TARGET -O2 -Iruntime/include $HOST_CC_PTHREAD "$TMP_DIR/t39_blocking_roots.c" "$GEISHA_RUNTIME" $HOST_CC_LIBS -o "$TMP_DIR/t39_blocking_roots$EXE_EXT"
 assert_eq "blocking_capture_callee_saved_roots_O2" "1" "$("$TMP_DIR/t39_blocking_roots$EXE_EXT")"
 
-# ---- Test: explicit WASM_LD (including path with spaces) passes unquoted to -fuse-ld= ----
+# 415. Explicit WASM_LD (including path with spaces) passes unquoted to -fuse-ld=
 REAL_WASM_LD=""
 for cand in \
     /opt/homebrew/opt/lld/bin/wasm-ld \
@@ -9326,7 +9332,7 @@ esac
 "$GEISHA_BIN" --src-root src --pkg "parsec=$PARSEC_PKG_SRC" -o "$TMP_DIR/param_escape$EXE_EXT" tests/param_escape.gsa
 assert_eq "array_get_parameter_effects" "PARAM_ESCAPE_OK" "$("$TMP_DIR/param_escape$EXE_EXT")"
 
-# Scoped array/string lowering and escape boundaries.
+# 511. Scoped array/string lowering, deep records, bootstrap IR target-independence & scanned regions
 "$GEISHA_BIN" -e -o "$TMP_DIR/scope_alloc.ll" tests/scope_alloc.gsa
 FIXED_SCOPE_IR="$(sed -n '/^define .*@fixedScratch(/,/^}/p' "$TMP_DIR/scope_alloc.ll")"
 assert_eq "scoped_fixed_slot" 1 "$(printf '%s\n' "$FIXED_SCOPE_IR" | grep -c 'alloca \[13 x i64\]')"
@@ -9537,7 +9543,7 @@ if command -v node >/dev/null 2>&1; then
     fi
 fi
 
-# Generic maps: collision chains, tombstones, alias APIs, and exact hash parity.
+# 512. Generic maps (collision chains, tombstones, hash parity) & ForeignPtr -> ScopedPtr auto-borrow
 "$GEISHA_BIN" --contracts=check --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/generic_map$EXE_EXT" tests/generic_map.gsa
 MAP_EXPECTED='1|886618023'
 assert_eq "map_native" "$MAP_EXPECTED" "$(GEISHA_GC_HEAP_WORDS=4096 "$TMP_DIR/generic_map$EXE_EXT")"
@@ -9783,7 +9789,7 @@ fi
 echo "PASS [ab_firstclass_arrayset_escape]: rejected first-class arrayNew/arraySet storing ScopedPtr"
 PASS=$((PASS + 1))
 
-# --- B3: StrSpan & O(1) bounds-checked SIMD string scanning ---
+# 513. B3: StrSpan & O(1) bounds-checked SIMD string scanning + qualified type annotations
 cat > "$TMP_DIR/b3_simd_span.gsa" << 'EOF'
 use std.simd.{
     U8x16, U8x32,
@@ -10024,7 +10030,7 @@ EOF
 "$GEISHA_BIN" --src-root "$TMP_DIR/pub_use_qual_type" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/pub_use_qual_type_bin$EXE_EXT" "$TMP_DIR/pub_use_qual_type/main.gsa"
 assert_eq "pub_use_qual_type" "ok" "$("$TMP_DIR/pub_use_qual_type_bin$EXE_EXT")"
 
-# ---- Core drift fixes, NoScoped, instance unknown method, i64ToFloat/floatToI64, panic ----
+# 514. Core drift fixes, NoScoped, instance unknown method, prelude Option/Result, TCO & sys.fs/sys.time
 cat > "$TMP_DIR/t_pr1_primitives.gsa" << 'EOF'
 use std.str.{intToStr, i64ToStr}
 use std.codec
@@ -10701,7 +10707,7 @@ EOF
     fi
 fi
 
-# Cell expression sugar (`cell e`, `@c`, `c <- e`) + unified prefix `=>` constraints (`def (C) => ...`, `concept (C) => ...`)
+# 522. Cell expression sugar (`cell e`, `@c`, `c <- e`) + unified prefix `=>` constraints (`def (C) => ...`, `concept (C) => ...`)
 cat > "$TMP_DIR/t_cell_sugar_and_prefix_cs.gsa" << 'EOF'
 use std.str.intToStr
 use std.map.{Map, mapNew, mapInsert, mapGet}
@@ -11090,7 +11096,7 @@ for sym in "pub def methodEncoding(" "pub def checkEncoding("; do
 done
 PASS=$((PASS + 1))
 
-# ---- Wave 1B PR B: concept default methods, instance overlap check, Option `?` ----
+# 523. Wave 1B PR B: concept default methods, instance overlap check & Option ? operator
 cat > "$TMP_DIR/t_concept_defaults.gsa" << 'EOF'
 use std.str.{intToStr}
 
@@ -11266,7 +11272,7 @@ if command -v node >/dev/null 2>&1; then
     assert_eq "option_try_js" "None:A|Some(13):AC|Some(34),None|Some(10),None|Some(112),None" "$(node "$TMP_DIR/t_option_try.mjs")"
 fi
 
-# ---- 55. Optional `else` on `if`, Typed Numeric Literals (`i64`/`f32` + expected-type), and Opaque Types ----
+# 55. Optional `else` on `if`, Typed Numeric Literals (`i64`/`f32` + expected-type), and Opaque Types
 echo "[Test 55] Optional else on if, typed numeric literals (i64/f32 + expected-type), and pub opaque data..."
 
 # (a) Optional `else` on `if` (single, block, dangling-else, else-if, fmt, non-Void reject)
@@ -11494,7 +11500,7 @@ if printf '%s' "$DOC_OPAQUE" | grep -q 'TokVal\|value: Int'; then
 fi
 PASS=$((PASS + 1))
 
-# --- Wave 2C: Compiler Semantic Fixes (Astra #4, #6, #7, #8) ---
+# 551. Wave 2C: Compiler Semantic Fixes (Astra #4, #6, #7, #8) & Wave 2B Backend Capability Contracts
 
 # (1) Astra #4: Cell expression sugar (`cell e`, `@c`, `c <- e`) cannot be hijacked by local or top-level shadowing
 cat > "$TMP_DIR/t_cell_sugar_shadow.gsa" << 'EOF'
@@ -11988,7 +11994,7 @@ console.log([
     assert_eq "wave2b_js_conc_contract" "1530|spawn_err|chan_err|11|sleep_dir_err|sleep_pub_err|cb_dir_first|cb_pub_first" "$W2B_CONC_JS"
 fi
 
-# ---- 56. Wave 2A: Stdlib Polymorphism (`std.show`, `Eq`/`Ord` containers, `std.len`, `std.control.(|>)`) ----
+# 56. Wave 2A: Stdlib Polymorphism (`std.show`, `Eq`/`Ord` containers, `std.len`, `std.control.(|>)`)
 echo "[Test 56] Stdlib polymorphism: std.show, Option/Result/List/Vec Eq/Ord, std.len, std.control.(|>)..."
 
 cat > "$TMP_DIR/t_wave2a_show.gsa" << 'EOF'

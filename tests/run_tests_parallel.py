@@ -202,21 +202,34 @@ def main():
         # Run CPU-sensitive SMT/Z3 verifier section exclusively after parallel pool
         # so Z3 solver timeouts don't contend with concurrent clang/geisha builds.
         skip_verify = os.environ.get("GEISHA_SKIP_VERIFY") == "1"
+        filter_pat = (os.environ.get("GEISHA_TEST_FILTER") or "").strip().lower()
         parallel_sections = []
         serial_sections = []
         for idx, (title, body) in enumerate(sections):
+            if filter_pat and filter_pat not in title.lower():
+                continue
             if any("test_verify.py" in line for line in body):
                 if not skip_verify:
                     serial_sections.append((idx, title, body))
             else:
                 parallel_sections.append((idx, title, body))
 
-        # Longest Processing Time first to minimize tail latency
-        parallel_sections.sort(key=lambda item: len(item[2]), reverse=True)
+        # Longest Processing Time first to minimize tail latency.
+        # Weight external Python test suites heavily so short wrapper sections
+        # (like the 5-line `test_lsp.py` invocation) start immediately instead of at the tail.
+        def _est_weight(item):
+            body = item[2]
+            w = len(body)
+            if any("test_lsp.py" in l or "test_diff_fuzz.py" in l or "test_watch.py" in l for l in body):
+                w += 5000
+            return w
+
+        parallel_sections.sort(key=_est_weight, reverse=True)
 
         print_lock = threading.Lock()
         total_pass = 0
         failures = []
+        timings = []
 
         with concurrent.futures.ThreadPoolExecutor(max_workers=jobs) as pool:
             futs = [
@@ -226,6 +239,7 @@ def main():
             for fut in concurrent.futures.as_completed(futs):
                 idx, title, rc, dt, pass_count, stdout, stderr = fut.result()
                 total_pass += pass_count
+                timings.append((dt, title))
                 with print_lock:
                     if stdout:
                         print(stdout)
@@ -242,6 +256,7 @@ def main():
                 idx, title, body, work_dir, base_env
             )
             total_pass += pass_count
+            timings.append((dt, title))
             if stdout:
                 print(stdout)
             if rc != 0:
@@ -253,6 +268,10 @@ def main():
             sys.stderr.flush()
 
         elapsed = time.monotonic() - t_start
+        if os.environ.get("GEISHA_TEST_TIMING") == "1" and timings:
+            print("\nSlowest sections:")
+            for dt, title in sorted(timings, reverse=True)[:10]:
+                print(f"  {dt:6.2f}s  {title}")
         if failures:
             sys.stderr.write(f"\n{len(failures)} test section(s) failed in {elapsed:.1f}s.\n")
             sys.exit(1)
