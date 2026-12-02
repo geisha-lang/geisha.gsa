@@ -33,6 +33,7 @@
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/time.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -948,6 +949,48 @@ int32_t gs_net_tcp_close(int32_t fd)
 {
     if (fd < 0) return 0;
     return (int32_t)close(fd);
+}
+
+static int32_t gs_net_tcp_set_timeout_opt(int32_t fd, int optname, int32_t ms)
+{
+    if (fd < 0) return -1;
+    struct timeval tv;
+    if (ms <= 0) {
+        tv.tv_sec = 0;
+        tv.tv_usec = 0;
+    } else {
+        tv.tv_sec = (time_t)(ms / 1000);
+        tv.tv_usec = (suseconds_t)((ms % 1000) * 1000);
+    }
+    return (setsockopt(fd, SOL_SOCKET, optname, &tv, sizeof(tv)) == 0) ? 0 : -1;
+}
+
+int32_t gs_net_tcp_set_read_timeout(int32_t fd, int32_t ms)
+{
+    return gs_net_tcp_set_timeout_opt(fd, SO_RCVTIMEO, ms);
+}
+
+int32_t gs_net_tcp_set_write_timeout(int32_t fd, int32_t ms)
+{
+    return gs_net_tcp_set_timeout_opt(fd, SO_SNDTIMEO, ms);
+}
+
+int32_t gs_net_tcp_set_nodelay(int32_t fd, int32_t enabled)
+{
+    if (fd < 0) return -1;
+    int flag = enabled ? 1 : 0;
+    return (setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &flag, sizeof(flag)) == 0) ? 0 : -1;
+}
+
+int32_t gs_net_tcp_shutdown(int32_t fd, int32_t how)
+{
+    if (fd < 0) return -1;
+    int sd_how;
+    if (how == 0) sd_how = SHUT_RD;
+    else if (how == 1) sd_how = SHUT_WR;
+    else if (how == 2) sd_how = SHUT_RDWR;
+    else return -1;
+    return (shutdown(fd, sd_how) == 0) ? 0 : -1;
 }
 
 /* ---- Dynamic Library Loading (`sys.ffi`) ---- */

@@ -1531,6 +1531,50 @@ int32_t gs_net_tcp_write(int32_t fd, const void *buf, int32_t len)
     return out;
 }
 
+static int32_t gs_net_tcp_set_timeout_opt(int32_t fd, int optname, int32_t ms)
+{
+    SOCKET s = gs_sock_acquire(fd);
+    if (s == INVALID_SOCKET) return -1;
+    DWORD timeout_ms = (ms <= 0) ? 0u : (DWORD)ms;
+    int rc = setsockopt(s, SOL_SOCKET, optname, (const char *)&timeout_ms, (int)sizeof(timeout_ms));
+    (void)gs_sock_release(fd);
+    return (rc == 0) ? 0 : -1;
+}
+
+int32_t gs_net_tcp_set_read_timeout(int32_t fd, int32_t ms)
+{
+    return gs_net_tcp_set_timeout_opt(fd, SO_RCVTIMEO, ms);
+}
+
+int32_t gs_net_tcp_set_write_timeout(int32_t fd, int32_t ms)
+{
+    return gs_net_tcp_set_timeout_opt(fd, SO_SNDTIMEO, ms);
+}
+
+int32_t gs_net_tcp_set_nodelay(int32_t fd, int32_t enabled)
+{
+    SOCKET s = gs_sock_acquire(fd);
+    if (s == INVALID_SOCKET) return -1;
+    int flag = enabled ? 1 : 0;
+    int rc = setsockopt(s, IPPROTO_TCP, TCP_NODELAY, (const char *)&flag, (int)sizeof(flag));
+    (void)gs_sock_release(fd);
+    return (rc == 0) ? 0 : -1;
+}
+
+int32_t gs_net_tcp_shutdown(int32_t fd, int32_t how)
+{
+    int sd_how;
+    if (how == 0) sd_how = SD_RECEIVE;
+    else if (how == 1) sd_how = SD_SEND;
+    else if (how == 2) sd_how = SD_BOTH;
+    else return -1;
+    SOCKET s = gs_sock_acquire(fd);
+    if (s == INVALID_SOCKET) return -1;
+    int rc = shutdown(s, sd_how);
+    (void)gs_sock_release(fd);
+    return (rc == 0) ? 0 : -1;
+}
+
 int32_t gs_net_tcp_close(int32_t fd)
 {
     if (fd < 0) return 0;

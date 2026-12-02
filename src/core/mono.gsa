@@ -7,11 +7,11 @@ use std.vec.{Vec, vecNew, vecPush, vecLen, vecGetOr}
 use std.map.{Map, mapNew, mapGet, mapInsert, mapContains, mapKeys}
 use std.str.{intToStr, strStartsWith}
 use ast.{
-    Type, TyVoid, TyVar, TyCon, TyArr, TyTuple, TyComp, isModeVarName,
+    Type, TyVoid, TyVar, TyCon, TyArr, TyTuple, TyComp, isModeVarName, isLabelTypeName, extractLabelTypeName,
     Scheme, ScmMono, ScmPoly, ScmPolyConstrained, ScmSlot,
     ConstraintSpec, MkConstraint, schemeBody, schemeTypeParams, schemeConstraints,
     listContainsStr, addUniqueStr, sortUniqueStrings, typesEqual,
-    Lit, LitInt, LitBool,
+    Lit, LitInt, LitStr, LitBool,
     BinOp, OpAdd, OpSub, OpMul, OpDiv, OpRem, OpAnd, OpOr,
     OpBitAnd, OpBitOr, OpBitXor, OpShl, OpShr, OpUshr,
     OpEq, OpNe, OpLt, OpLe, OpGt, OpGe,
@@ -254,6 +254,139 @@ def pushDiscovered(discovered: Cell (List Instantiation), optInst: Option Instan
     None -> (),
 }
 
+def extractLabeledConType(ty: Type, expectedCon: String): Option (String, Type, Type) = match ty {
+    TyComp(TyComp(TyCon(conName), TyCon(lblCon)), valTy) if (conName == expectedCon) ->
+        match extractLabelTypeName(lblCon) {
+            Some(lblStr) -> Some((lblStr, TyCon(lblCon), valTy)),
+            None -> None,
+        },
+    _ -> None,
+}
+
+def hexNibbleByteMono(v: Int): Int =
+    if (v < 10) 48 + v else 87 + v
+
+def encodeCanonicalHexStr(s: String): String = {
+    let n = strLen(s);
+    if (n <= 0) "0_"
+    else {
+        let hexArr = arrayNew(n * 2, 48);
+        let i = cellNew(0);
+        while (cellGet(i) < n) {
+            let idx = cellGet(i);
+            let b = strByteAt(s, idx);
+            arraySet(hexArr, idx * 2, hexNibbleByteMono(bitAnd(bitShr(b, 4), 15)));
+            arraySet(hexArr, idx * 2 + 1, hexNibbleByteMono(bitAnd(b, 15)));
+            cellSet(i, idx + 1)
+        };
+        intToStr(n) + "_" + strFromBytes(hexArr, n * 2) + "_"
+    }
+}
+
+def canonicalWrapTypeKeyList(ts: List Type): String = match ts {
+    Nil -> "",
+    Cons(h, t) -> canonicalWrapTypeKey(h) + canonicalWrapTypeKeyList(t),
+}
+
+def canonicalWrapTypeKey(ty: Type): String = match ty {
+    TyVoid -> "V_",
+    TyCon(n) -> "C" + encodeCanonicalHexStr(n),
+    TyVar(v) -> "X" + encodeCanonicalHexStr(v),
+    TyComp(b, a) -> "A_" + canonicalWrapTypeKey(b) + canonicalWrapTypeKey(a),
+    TyTuple(es) -> "T" + intToStr(listLen(es)) + "_" + canonicalWrapTypeKeyList(es),
+    TyArr(m, ps, r) -> "F" + intToStr(listLen(ps)) + "_" + canonicalWrapTypeKey(m) + canonicalWrapTypeKeyList(ps) + canonicalWrapTypeKey(r),
+}
+
+def tryLowerKnownLabelCall(
+    ctx: KCtx,
+    fnName: String,
+    args: List TaggedTerm,
+    tmSpan: Span,
+    tmScm: Scheme
+): Option TaggedTerm =
+    if (fnName == "fieldName" || fnName == "ctorName") {
+        let expectedCon = if (fnName == "fieldName") "Field" else "Ctor";
+        match args {
+            Cons(arg0, Nil) -> match extractLabeledConType(schemeBody(arg0.tscm), expectedCon) {
+                Some((lblStr, _, _)) -> {
+                    let cid = cellGet(ctx.kCount) + 1;
+                    cellSet(ctx.kCount, cid);
+                    Some(MkTerm {
+                        tspan: tmSpan,
+                        tscm: tmScm,
+                        tnode: TmLet(
+                            MkVarDecl { vname: "$lbl_ign$" + intToStr(cid), vscm: arg0.tscm },
+                            arg0,
+                            MkTerm { tspan: tmSpan, tscm: ScmMono(TyCon("String")), tnode: TmLit(LitStr(lblStr)) }
+                        ),
+                    })
+                },
+                None -> None,
+            },
+            _ -> None,
+        }
+    } else if (fnName == "withField" || fnName == "withCtor") {
+        let expectedCon = if (fnName == "withField") "Field" else "Ctor";
+        match args {
+            Cons(cb, Nil) -> match schemeBody(cb.tscm) {
+                TyArr(_, Cons(TyCon("String"), Cons(wrapTy, Nil)), _) -> match wrapTy {
+                    TyArr(_, Cons(valTy, Nil), wrapRetTy) -> match extractLabeledConType(wrapRetTy, expectedCon) {
+                        Some((lblStr, lblTy, _)) -> {
+                            let expectedWrapTy = TyArr(TyCon("$Shared"), [valTy], wrapRetTy);
+                            let baseWrapFnName = "$gs$wrap_" + expectedCon + "_" + canonicalWrapTypeKey(lblTy) + "_" + canonicalWrapTypeKey(valTy);
+                            let wrapFnName = match mapGet(ctx.kGlobalFns, baseWrapFnName) {
+                                Some(existing) ->
+                                    if (typesEqual(schemeBody(existing.fnScm), expectedWrapTy)) baseWrapFnName
+                                    else {
+                                        let dis = cellGet(ctx.kCount) + 1;
+                                        cellSet(ctx.kCount, dis);
+                                        baseWrapFnName + "$" + intToStr(dis)
+                                    },
+                                None -> baseWrapFnName,
+                            };
+                            if (!mapContains(ctx.kGlobalFns, wrapFnName)) {
+                                let paramVd = MkVarDecl { vname: "$wx", vscm: ScmMono(valTy) };
+                                let paramVar = MkTerm { tspan: tmSpan, tscm: ScmMono(valTy), tnode: TmVar("$wx") };
+                                let bodyTm = MkTerm {
+                                    tspan: tmSpan,
+                                    tscm: ScmMono(wrapRetTy),
+                                    tnode: TmMakeData(expectedCon, 0, [paramVar], [valTy], [lblTy, valTy]),
+                                };
+                                let wrapFd = MkFunDef {
+                                    fnName: wrapFnName,
+                                    fnSpan: tmSpan,
+                                    fnScm: ScmMono(expectedWrapTy),
+                                    fnParams: [paramVd],
+                                    fnFvs: Nil,
+                                    fnBody: bodyTm,
+                                };
+                                mapInsert(ctx.kTopDirect, wrapFnName, wrapFnName);
+                                mapInsert(ctx.kGlobalFns, wrapFnName, wrapFd);
+                                vecPush(ctx.kAllFnNames, wrapFnName)
+                            } else ();
+                            let cid = cellGet(ctx.kCount) + 1;
+                            cellSet(ctx.kCount, cid);
+                            let clsVarName = "$wcls$" + intToStr(cid);
+                            let clsVd = MkVarDecl { vname: clsVarName, vscm: ScmMono(wrapTy) };
+                            let strTerm = MkTerm { tspan: tmSpan, tscm: ScmMono(TyCon("String")), tnode: TmLit(LitStr(lblStr)) };
+                            let clsVarTerm = MkTerm { tspan: tmSpan, tscm: ScmMono(wrapTy), tnode: TmVar(clsVarName) };
+                            let callCb = MkTerm { tspan: tmSpan, tscm: tmScm, tnode: TmApplyCls(cb, [strTerm, clsVarTerm]) };
+                            Some(MkTerm {
+                                tspan: tmSpan,
+                                tscm: tmScm,
+                                tnode: TmMakeCls(clsVd, MkClosureSpec { clsEntry: wrapFnName, clsFvs: Nil }, callCb),
+                            })
+                        },
+                        None -> None,
+                    },
+                    _ -> None,
+                },
+                _ -> None,
+            },
+            _ -> None,
+        }
+    } else None
+
 def rewriteCallsInTerm(ctx: KCtx, tm: TaggedTerm, discovered: Cell (List Instantiation)): TaggedTerm = {
     let nodeTy = schemeBody(tm.tscm);
     match tm.tnode {
@@ -310,119 +443,124 @@ def rewriteCallsInTerm(ctx: KCtx, tm: TaggedTerm, discovered: Cell (List Instant
         TmApplyDir(calleeDecl, rawArgs) -> {
             let args = rewriteTermList(ctx, rawArgs, discovered);
             let fnName = calleeDecl.vname;
-            let argTysRev = cellNew(Nil);
-            let cur = cellNew(args);
-            while (match cellGet(cur) { Nil -> false, _ -> true }) {
-                match cellGet(cur) {
-                    Cons(a, r) -> {
-                        cellSet(argTysRev, Cons(schemeBody(a.tscm), cellGet(argTysRev)));
-                        cellSet(cur, r)
-                    },
-                    Nil -> (),
-                }
-            };
-            let argTys = listRev(cellGet(argTysRev));
-            let retTy = nodeTy;
-
-            let conceptAttempt: Option TaggedTerm =
-                if (!mapContains(ctx.kGlobalFns, fnName)) {
-                    match resolveConceptCall(ctx, fnName, argTys, retTy) {
-                        Some((mangled, specScm, optInst)) -> {
-                            mapInsert(ctx.kTopDirect, mangled, mangled);
-                            pushDiscovered(discovered, optInst);
-                            Some(MkTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmApplyDir(MkVarDecl { vname: mangled, vscm: specScm }, args) })
-                        },
-                        None -> match args {
-                            Cons(a0, Nil) ->
-                                if (isBuiltinOpPrimitive(schemeBody(a0.tscm))) {
-                                    if (fnName == "neg") {
-                                        Some(MkTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmUn(UnNeg, a0) })
-                                    } else if (fnName == "bitNot" || fnName == "$op$tilde") {
-                                        Some(MkTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmUn(UnBitNot, a0) })
-                                    } else None
-                                } else None,
-                            Cons(a0, Cons(b0, Nil)) ->
-                                if (isBuiltinOpPrimitive(schemeBody(a0.tscm))) {
-                                    if (fnName == "eq") {
-                                        Some(MkTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmBin(OpEq, a0, b0) })
-                                    } else if (fnName == "compare") {
-                                        let elemTy = schemeBody(a0.tscm);
-                                        let isFloatTy = match elemTy {
-                                            TyCon("Float") -> true,
-                                            TyCon("Float32") -> true,
-                                            _ -> false,
-                                        };
-                                        let id = cellGet(ctx.kCount) + 1;
-                                        cellSet(ctx.kCount, id);
-                                        let aName = "$cmp$" + intToStr(id) + "$a";
-                                        let bName = "$cmp$" + intToStr(id) + "$b";
-                                        let aVd = MkVarDecl { vname: aName, vscm: a0.tscm };
-                                        let bVd = MkVarDecl { vname: bName, vscm: b0.tscm };
-                                        let aVar = MkTerm { tspan: tm.tspan, tscm: a0.tscm, tnode: TmVar(aName) };
-                                        let bVar = MkTerm { tspan: tm.tspan, tscm: b0.tscm, tnode: TmVar(bName) };
-                                        let boolScm = ScmMono(TyCon("Bool"));
-                                        let intScm = ScmMono(TyCon("Int"));
-                                        let ltCond = MkTerm { tspan: tm.tspan, tscm: boolScm, tnode: TmBin(OpLt, aVar, bVar) };
-                                        let eqCond = MkTerm { tspan: tm.tspan, tscm: boolScm, tnode: TmBin(OpEq, aVar, bVar) };
-                                        let negOne = MkTerm { tspan: tm.tspan, tscm: intScm, tnode: TmLit(LitInt(0 - 1)) };
-                                        let zero = MkTerm { tspan: tm.tspan, tscm: intScm, tnode: TmLit(LitInt(0)) };
-                                        let posOne = MkTerm { tspan: tm.tspan, tscm: intScm, tnode: TmLit(LitInt(1)) };
-                                        let cmpBody = if (isFloatTy) {
-                                            // Total ordering for Float/Float32: -inf < finite < +inf < NaN, with NaN == NaN -> 0
-                                            let gtCond = MkTerm { tspan: tm.tspan, tscm: boolScm, tnode: TmBin(OpGt, aVar, bVar) };
-                                            let aNotNan = MkTerm { tspan: tm.tspan, tscm: boolScm, tnode: TmBin(OpEq, aVar, aVar) };
-                                            let bNotNan = MkTerm { tspan: tm.tspan, tscm: boolScm, tnode: TmBin(OpEq, bVar, bVar) };
-                                            let nanTie = MkTerm { tspan: tm.tspan, tscm: intScm, tnode: TmIf(bNotNan, posOne, zero) };
-                                            let nanOrd = MkTerm { tspan: tm.tspan, tscm: intScm, tnode: TmIf(aNotNan, negOne, nanTie) };
-                                            let eqOrNan = MkTerm { tspan: tm.tspan, tscm: intScm, tnode: TmIf(eqCond, zero, nanOrd) };
-                                            let gtOrEq = MkTerm { tspan: tm.tspan, tscm: intScm, tnode: TmIf(gtCond, posOne, eqOrNan) };
-                                            MkTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmIf(ltCond, negOne, gtOrEq) }
-                                        } else {
-                                            let innerIf = MkTerm { tspan: tm.tspan, tscm: intScm, tnode: TmIf(eqCond, zero, posOne) };
-                                            MkTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmIf(ltCond, negOne, innerIf) }
-                                        };
-                                        let letB = MkTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmLet(bVd, b0, cmpBody) };
-                                        Some(MkTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmLet(aVd, a0, letB) })
-                                    } else if (fnName == "add" || fnName == "$op$plus") {
-                                        Some(MkTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmBin(OpAdd, a0, b0) })
-                                    } else if (fnName == "sub" || fnName == "$op$minus") {
-                                        Some(MkTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmBin(OpSub, a0, b0) })
-                                    } else if (fnName == "mul" || fnName == "$op$star") {
-                                        Some(MkTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmBin(OpMul, a0, b0) })
-                                    } else if (fnName == "div" || fnName == "$op$slash") {
-                                        Some(MkTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmBin(OpDiv, a0, b0) })
-                                    } else if (fnName == "rem" || fnName == "$op$rem") {
-                                        Some(MkTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmBin(OpRem, a0, b0) })
-                                    } else if (fnName == "bitAnd" || fnName == "$op$amp") {
-                                        Some(MkTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmBin(OpBitAnd, a0, b0) })
-                                    } else if (fnName == "bitOr" || fnName == "$op$bar") {
-                                        Some(MkTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmBin(OpBitOr, a0, b0) })
-                                    } else if (fnName == "bitXor" || fnName == "$op$caret") {
-                                        Some(MkTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmBin(OpBitXor, a0, b0) })
-                                    } else if (fnName == "shl" || fnName == "$op$lt_lt") {
-                                        Some(MkTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmBin(OpShl, a0, b0) })
-                                    } else if (fnName == "shr" || fnName == "$op$gt_gt") {
-                                        Some(MkTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmBin(OpShr, a0, b0) })
-                                    } else if (fnName == "ushr" || fnName == "$op$gt_gt_gt") {
-                                        Some(MkTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmBin(OpUshr, a0, b0) })
-                                    } else None
-                                } else None,
-                            _ -> None,
-                        },
-                    }
-                } else None;
-
-            match conceptAttempt {
-                Some(rewritten) -> rewritten,
+            match tryLowerKnownLabelCall(ctx, fnName, args, tm.tspan, tm.tscm) {
+                Some(lowered) -> lowered,
                 None -> {
-                    let concreteFnTy = TyArr(TyVoid, argTys, retTy);
-                    match resolvePolyFnCall(ctx, fnName, concreteFnTy) {
-                        Some((mangled, specScm, inst)) -> {
-                            mapInsert(ctx.kTopDirect, mangled, mangled);
-                            cellSet(discovered, Cons(inst, cellGet(discovered)));
-                            MkTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmApplyDir(MkVarDecl { vname: mangled, vscm: specScm }, args) }
+                    let argTysRev = cellNew(Nil);
+                    let cur = cellNew(args);
+                    while (match cellGet(cur) { Nil -> false, _ -> true }) {
+                        match cellGet(cur) {
+                            Cons(a, r) -> {
+                                cellSet(argTysRev, Cons(schemeBody(a.tscm), cellGet(argTysRev)));
+                                cellSet(cur, r)
+                            },
+                            Nil -> (),
+                        }
+                    };
+                    let argTys = listRev(cellGet(argTysRev));
+                    let retTy = nodeTy;
+
+                    let conceptAttempt: Option TaggedTerm =
+                        if (!mapContains(ctx.kGlobalFns, fnName)) {
+                            match resolveConceptCall(ctx, fnName, argTys, retTy) {
+                                Some((mangled, specScm, optInst)) -> {
+                                    mapInsert(ctx.kTopDirect, mangled, mangled);
+                                    pushDiscovered(discovered, optInst);
+                                    Some(MkTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmApplyDir(MkVarDecl { vname: mangled, vscm: specScm }, args) })
+                                },
+                                None -> match args {
+                                    Cons(a0, Nil) ->
+                                        if (isBuiltinOpPrimitive(schemeBody(a0.tscm))) {
+                                            if (fnName == "neg") {
+                                                Some(MkTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmUn(UnNeg, a0) })
+                                            } else if (fnName == "bitNot" || fnName == "$op$tilde") {
+                                                Some(MkTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmUn(UnBitNot, a0) })
+                                            } else None
+                                        } else None,
+                                    Cons(a0, Cons(b0, Nil)) ->
+                                        if (isBuiltinOpPrimitive(schemeBody(a0.tscm))) {
+                                            if (fnName == "eq") {
+                                                Some(MkTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmBin(OpEq, a0, b0) })
+                                            } else if (fnName == "compare") {
+                                                let elemTy = schemeBody(a0.tscm);
+                                                let isFloatTy = match elemTy {
+                                                    TyCon("Float") -> true,
+                                                    TyCon("Float32") -> true,
+                                                    _ -> false,
+                                                };
+                                                let id = cellGet(ctx.kCount) + 1;
+                                                cellSet(ctx.kCount, id);
+                                                let aName = "$cmp$" + intToStr(id) + "$a";
+                                                let bName = "$cmp$" + intToStr(id) + "$b";
+                                                let aVd = MkVarDecl { vname: aName, vscm: a0.tscm };
+                                                let bVd = MkVarDecl { vname: bName, vscm: b0.tscm };
+                                                let aVar = MkTerm { tspan: tm.tspan, tscm: a0.tscm, tnode: TmVar(aName) };
+                                                let bVar = MkTerm { tspan: tm.tspan, tscm: b0.tscm, tnode: TmVar(bName) };
+                                                let boolScm = ScmMono(TyCon("Bool"));
+                                                let intScm = ScmMono(TyCon("Int"));
+                                                let ltCond = MkTerm { tspan: tm.tspan, tscm: boolScm, tnode: TmBin(OpLt, aVar, bVar) };
+                                                let eqCond = MkTerm { tspan: tm.tspan, tscm: boolScm, tnode: TmBin(OpEq, aVar, bVar) };
+                                                let negOne = MkTerm { tspan: tm.tspan, tscm: intScm, tnode: TmLit(LitInt(0 - 1)) };
+                                                let zero = MkTerm { tspan: tm.tspan, tscm: intScm, tnode: TmLit(LitInt(0)) };
+                                                let posOne = MkTerm { tspan: tm.tspan, tscm: intScm, tnode: TmLit(LitInt(1)) };
+                                                let cmpBody = if (isFloatTy) {
+                                                    // Total ordering for Float/Float32: -inf < finite < +inf < NaN, with NaN == NaN -> 0
+                                                    let gtCond = MkTerm { tspan: tm.tspan, tscm: boolScm, tnode: TmBin(OpGt, aVar, bVar) };
+                                                    let aNotNan = MkTerm { tspan: tm.tspan, tscm: boolScm, tnode: TmBin(OpEq, aVar, aVar) };
+                                                    let bNotNan = MkTerm { tspan: tm.tspan, tscm: boolScm, tnode: TmBin(OpEq, bVar, bVar) };
+                                                    let nanTie = MkTerm { tspan: tm.tspan, tscm: intScm, tnode: TmIf(bNotNan, posOne, zero) };
+                                                    let nanOrd = MkTerm { tspan: tm.tspan, tscm: intScm, tnode: TmIf(aNotNan, negOne, nanTie) };
+                                                    let eqOrNan = MkTerm { tspan: tm.tspan, tscm: intScm, tnode: TmIf(eqCond, zero, nanOrd) };
+                                                    let gtOrEq = MkTerm { tspan: tm.tspan, tscm: intScm, tnode: TmIf(gtCond, posOne, eqOrNan) };
+                                                    MkTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmIf(ltCond, negOne, gtOrEq) }
+                                                } else {
+                                                    let innerIf = MkTerm { tspan: tm.tspan, tscm: intScm, tnode: TmIf(eqCond, zero, posOne) };
+                                                    MkTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmIf(ltCond, negOne, innerIf) }
+                                                };
+                                                let letB = MkTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmLet(bVd, b0, cmpBody) };
+                                                Some(MkTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmLet(aVd, a0, letB) })
+                                            } else if (fnName == "add" || fnName == "$op$plus") {
+                                                Some(MkTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmBin(OpAdd, a0, b0) })
+                                            } else if (fnName == "sub" || fnName == "$op$minus") {
+                                                Some(MkTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmBin(OpSub, a0, b0) })
+                                            } else if (fnName == "mul" || fnName == "$op$star") {
+                                                Some(MkTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmBin(OpMul, a0, b0) })
+                                            } else if (fnName == "div" || fnName == "$op$slash") {
+                                                Some(MkTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmBin(OpDiv, a0, b0) })
+                                            } else if (fnName == "rem" || fnName == "$op$rem") {
+                                                Some(MkTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmBin(OpRem, a0, b0) })
+                                            } else if (fnName == "bitAnd" || fnName == "$op$amp") {
+                                                Some(MkTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmBin(OpBitAnd, a0, b0) })
+                                            } else if (fnName == "bitOr" || fnName == "$op$bar") {
+                                                Some(MkTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmBin(OpBitOr, a0, b0) })
+                                            } else if (fnName == "bitXor" || fnName == "$op$caret") {
+                                                Some(MkTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmBin(OpBitXor, a0, b0) })
+                                            } else if (fnName == "shl" || fnName == "$op$lt_lt") {
+                                                Some(MkTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmBin(OpShl, a0, b0) })
+                                            } else if (fnName == "shr" || fnName == "$op$gt_gt") {
+                                                Some(MkTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmBin(OpShr, a0, b0) })
+                                            } else if (fnName == "ushr" || fnName == "$op$gt_gt_gt") {
+                                                Some(MkTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmBin(OpUshr, a0, b0) })
+                                            } else None
+                                        } else None,
+                                    _ -> None,
+                                },
+                            }
+                        } else None;
+
+                    match conceptAttempt {
+                        Some(rewritten) -> rewritten,
+                        None -> {
+                            let concreteFnTy = TyArr(TyVoid, argTys, retTy);
+                            match resolvePolyFnCall(ctx, fnName, concreteFnTy) {
+                                Some((mangled, specScm, inst)) -> {
+                                    mapInsert(ctx.kTopDirect, mangled, mangled);
+                                    cellSet(discovered, Cons(inst, cellGet(discovered)));
+                                    MkTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmApplyDir(MkVarDecl { vname: mangled, vscm: specScm }, args) }
+                                },
+                                None -> MkTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmApplyDir(calleeDecl, args) },
+                            }
                         },
-                        None -> MkTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmApplyDir(calleeDecl, args) },
                     }
                 },
             }
@@ -909,6 +1047,11 @@ def canSatisfyConcreteConstraintCore(ctx: KCtx, c: ConstraintSpec, depth: Int): 
             Cons(TyCon("$Local"), _) -> true,
             Cons(TyCon("$Scoped"), _) -> true,
             Cons(_, Cons(ta, Nil)) -> isConcreteTypeSend(ctx.kAdtReg, ta),
+            _ -> false,
+        }
+    } else if (c.conceptName == "$builtin.KnownLabel") {
+        match c.typeArgs {
+            Cons(TyCon(nm), Nil) -> isLabelTypeName(nm),
             _ -> false,
         }
     } else if (

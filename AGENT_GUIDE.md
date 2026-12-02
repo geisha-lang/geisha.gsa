@@ -85,7 +85,8 @@ def sumTo(n: Int): Int = {
 ```
 - `Cell` expression sugar: `cell e` (`cellNew(e)`; write `cell (e)` with a space so `cell(e)` stays a regular function call), `@c` (`cellGet(c)`), and `c <- e` (`cellSet(c, e)`) desugar to unshadowable internal builtins (unaffected by local or top-level bindings named `cellNew`/`cellGet`/`cellSet`) and preserve exact `Cell a` types, `Send` checks, escape-analysis stack allocation, and `old(@c)` contracts.
 - Destructuring `let`: `let (a, b) = pair;` and `let Point { x, y } = p;`.
-- Lambdas: `(x, y) -> x + y`, `(x: Int) -> x + 1`, or unparenthesized single-arg `x -> x + 1`.
+- Irrefutable parameter patterns in `def`, `instance`/`concept` methods, `extern` exports, and lambdas: `def getUser(Path(uid): Path Int, Json(body): Json CreateUserReq): ...`, `def norm(Point { x, y }: Point): Float = ...`, `def swap((a, b): (Int, String)): (String, Int) = (b, a)` (supports `_` wildcards and nested single-constructor patterns; refutable patterns such as multi-constructor ADTs or non-unit literals are rejected at compile time).
+- Lambdas: `(x, y) -> x + y`, `(x: Int) -> x + 1`, `((a, b)) -> a + b`, or unparenthesized single-arg `x -> x + 1`.
 - `?` operator: unwraps `Ok(v)` (or early-returns `Err(e)`) inside a function returning `Result _ E`, and unwraps `Some(v)` (or early-returns `None`) inside a function returning `Option _` (preserving strict left-to-right argument and source-written record-field evaluation order, including inside `match` guards; rejected inside `assert(...)`, `assume(...)`, and contract clauses).
 - Pattern guards: `Some(x) if (x > 0) -> x`.
 
@@ -109,6 +110,16 @@ pub data User : Eq, Ord {
 }
 // Or bodyless instance for a Generic-derived concept:
 pub instance Eq User
+
+// Decode-capable Generic deriving (`Result a e` / `Option a` / `a` return types)
+// uses compile-time phantom labels (`KnownLabel l`) with `Field l a` & `Ctor l a`:
+//   withField : forall l a r. (KnownLabel l) => ((String, a -> Field l a) -> r) -> r
+//   fieldName : forall l a.   (KnownLabel l) => Field l a -> String
+//   withCtor  : forall l a r. (KnownLabel l) => ((String, a -> Ctor l a) -> r) -> r
+//   ctorName  : forall l a.   (KnownLabel l) => Ctor l a -> String
+// Concepts defining `Field`/`Ctor` instances receive typed-label Reps (records -> `Prod`/`Field`,
+// single-field unnamed newtypes -> bare inner type, multi-variant sums -> `Sum`/`Ctor`) folded to
+// string literals at monomorphization with zero runtime overhead; existing `Named` concepts (`Eq`, `Ord`) stay unchanged.
 
 // Type alias
 pub type StrPair = (String, String)
@@ -191,7 +202,7 @@ Run `geisha doc <module>` to get exact public signatures before using any module
 - `std.actor` — typed message-passing actors
 - `std.rand` — pseudo-random number generation
 - `std.math` — floating-point math (`sin`, `cos`, `exp`, `log`, `sqrt`, ...)
-- `std.generic` — `Generic` representation (`Rep`, `toRep`, `fromRep`) for zero-keyword deriving
+- `std.generic` — structural Generic deriving (`Unit`, `Named a`, `Prod a b`, `Sum a b` for `Eq`/`Ord`; plus compile-time `KnownLabel l`, `Field l a`, `Ctor l a`, `withField`/`fieldName`/`withCtor`/`ctorName` for decode/encode deriving on `a`, `Result a e`, and `Option a`)
 - `std.codec` — format-agnostic `Value`, `DecodeErr`, `Encode`, and first-class `Decoder` combinators (JSON and TOML are external packages `github.com/geisha-lang/json.gsa` and `github.com/geisha-lang/toml.gsa` built on `parsec`)
 - `std.sha256` — SHA-256 hashing
 - `std.bench` — microbenchmarking (polymorphic `blackBox`, `blackBoxBarrier`, `BenchConfig`, `BenchStats`, `measure`, `bench`, `benchWith`, `benchGroup`, `formatStatsText`, `formatStatsJson`, `formatStatsJsonInFile`)
@@ -202,7 +213,7 @@ Run `geisha doc <module>` to get exact public signatures before using any module
 - `sys.env` — CLI args and env vars (`argCount`, `argAt`, `getEnv`)
 - `sys.proc` — structured subprocesses, pipes, timeouts, signals, and decoded-exit-code shell execution (`Command`, `command`, `spawn`, `run`, `runTimeout`, `childSignal`, `Pipe`, `exit`, `shell`)
 - `sys.time` — monotonic/wall clock and sleep (`nowMs`, `monotonicMs`, `monotonicNanos`, `sleepMs`)
-- `sys.net` — TCP/UDP networking sockets
+- `sys.net` — blocking-safe TCP sockets (`TcpListener`, `TcpStream`, `TcpShutdown` (`ShutdownRead`, `ShutdownWrite`, `ShutdownBoth`), `tcpListen`, `tcpLocalPort`, `tcpAccept`, `tcpConnect`, `tcpRead`, `tcpReadPtr`, `tcpPeekPtr`, `tcpReadExactPtr`, `tcpWrite`, `tcpWritePtr`, `tcpSetReadTimeout`, `tcpSetWriteTimeout`, `tcpSetNoDelay`, `tcpShutdown`, `tcpClose`, `tcpCloseListener`)
 - `sys.ffi` — dynamic library loading, raw/foreign/scoped pointer interop & arenas (`dlOpen`, `dlOpenSelf`, `dlSym`, `dlSymDefault`, `dlClose`, `ptrFromInt`, `ptrToStrOpt`, `gcTryDeref`, `offset`, `offset64`, `toInt`, `ptrSize`, `allocBytes`, `allocBytes64`, `toString`, `sliceToString`, `foreignAlloc`, `foreignNew`, `foreignBorrowed`, `fnPtrRaw`, `withForeign`, `withStr`, `withStack`, `withRegion`, `allocInArena`)
 - `sys.gc` — typed GC-rooted handles (`GCHandle a`) and heap telemetry/tuning (`pin`, `deref`, `tryDeref`, `unpin`, `isValid`, `raw`, `trim`, `setThresholds`, `heapLiveBytes`, `externalLiveBytes`)
 - `sys.objc` — compile-time Objective-C method type encoding intrinsics (`methodEncoding`, `checkEncoding`)

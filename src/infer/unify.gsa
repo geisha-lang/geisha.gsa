@@ -11,7 +11,7 @@ use std.str.{intToStr, strJoin, strStartsWith, strEndsWith}
 use ast.{
     Span, emptySpan,
     Type, TyVoid, TyVar, TyCon, TyArr, TyTuple, TyComp,
-    isModeVarName, composeTypes, ftvOrdered, listContainsStr, addUniqueStr, typeToString, prettyType, typesEqual, typeListsEqual,
+    isModeVarName, isLabelTypeName, extractLabelTypeName, composeTypes, ftvOrdered, listContainsStr, addUniqueStr, typeToString, prettySymbolName, prettyType, typesEqual, typeListsEqual,
     ConstraintSpec, MkConstraint, FunDep, MkFunDep,
     Scheme, ScmMono, ScmPoly, ScmPolyConstrained, ScmSlot,
     schemeBody, schemeTypeParams, schemeConstraints,
@@ -156,25 +156,59 @@ pub def envExtend(env: TypeEnv, name: String, scm: Scheme): TypeEnv =
 pub def envExtendMany(env: TypeEnv, bindings: List (String, Scheme)): TypeEnv =
     MkTypeEnv { locals: listAppend(bindings, env.locals), base: env.base }
 
-pub def mangleType(ty: Type): String = match ty {
-    TyCon(n) ->
-        if (n == "$Local") "Local"
-        else if (n == "$Shared") "Shared"
-        else if (n == "$Scoped") "Scoped"
-        else replaceDots(n),
-    TyVar(v) -> "T" + stripLeadingDot(v),
-    TyVoid -> "Void",
-    TyComp(b, a) -> mangleType(b) + "Of" + mangleType(a),
-    TyTuple(es) -> "Tup" + joinMangledTypes(es, "And"),
-    TyArr(_, ps, r) -> match ps {
-        Nil -> "FnUnitTo" + mangleType(r),
-        _ -> "Fn" + joinMangledTypes(ps, "And") + "To" + mangleType(r),
-    },
+def hexNibbleByte(v: Int): Int =
+    if (v < 10) 48 + v else 87 + v
+
+def isPlainMangleIdent(s: String): Bool = {
+    let n = strLen(s);
+    if (n <= 0) false
+    else {
+        let ok = cellNew(true);
+        let i = cellNew(0);
+        while (cellGet(ok) && cellGet(i) < n) {
+            let b = strByteAt(s, cellGet(i));
+            let good =
+                (b >= 48 && b <= 57) ||
+                (b >= 65 && b <= 90) ||
+                (b >= 97 && b <= 122) ||
+                b == 95;
+            if (!good) cellSet(ok, false) else ();
+            cellSet(i, cellGet(i) + 1)
+        };
+        cellGet(ok)
+    }
 }
 
-def stripLeadingDot(s: String): String =
-    if (strLen(s) > 0 && strByteAt(s, 0) == 46) strSlice(s, 1, strLen(s))
-    else s
+def encodeMangleHex(tag: String, s: String): String = {
+    let n = strLen(s);
+    if (n <= 0) "$" + tag + "0_$"
+    else {
+        let hexArr = arrayNew(n * 2, 48);
+        let i = cellNew(0);
+        while (cellGet(i) < n) {
+            let idx = cellGet(i);
+            let b = strByteAt(s, idx);
+            arraySet(hexArr, idx * 2, hexNibbleByte(bitAnd(bitShr(b, 4), 15)));
+            arraySet(hexArr, idx * 2 + 1, hexNibbleByte(bitAnd(b, 15)));
+            cellSet(i, idx + 1)
+        };
+        "$" + tag + intToStr(n) + "_" + strFromBytes(hexArr, n * 2) + "$"
+    }
+}
+
+pub def mangleType(ty: Type): String = match ty {
+    TyCon(n) -> match extractLabelTypeName(n) {
+        Some(lbl) -> encodeMangleHex("L", lbl),
+        None ->
+            if (isPlainMangleIdent(n)) n
+            else encodeMangleHex("Q", n),
+    },
+    TyVar(v) -> encodeMangleHex("X", v),
+    TyVoid -> "$V$",
+    TyComp(b, a) -> "$A$" + mangleType(b) + "$B$" + mangleType(a) + "$E",
+    TyTuple(es) -> "$T" + intToStr(listLen(es)) + "$" + joinMangledTypes(es, "$S$") + "$E",
+    TyArr(_, ps, r) -> "$F" + intToStr(listLen(ps)) + "$" + joinMangledTypes(ps, "$S$") + "$R$" + mangleType(r) + "$E",
+}
 
 pub def replaceDots(s: String): String = {
     let n = strLen(s);
@@ -341,7 +375,7 @@ pub def zonkForm(subst: Map String Type, f: Form): Form = {
             let zReqs = fmap((p) -> match p { (sp, e) -> (sp, zonkForm(subst, e)) }, fc.fcRequires);
             let zDecs = fmap((p) -> match p { (sp, e) -> (sp, zonkForm(subst, e)) }, fc.fcDecreases);
             let zEns = fmap((ec: EnsuresClause) -> MkEnsuresClause {
-                ecBind: ec.ecBind, ecSpan: ec.ecSpan, ecExpr: zonkForm(subst, ec.ecExpr),
+                ecBind: ec.ecBind, ecBindSpan: ec.ecBindSpan, ecSpan: ec.ecSpan, ecExpr: zonkForm(subst, ec.ecExpr),
             }, fc.fcEnsures);
             ExContract(MkFnContract { fcRequires: zReqs, fcEnsures: zEns, fcDecreases: zDecs }, zonkForm(subst, b))
         },
@@ -433,8 +467,8 @@ pub def unifyTypes(subst: Map String Type, a0: Type, b0: Type, sp: Span): Result
     let b = zonkType(subst, b0);
     match (a, b) {
         (TyVoid, TyVoid) -> Ok(()),
-        (TyCon(voidA), TyVoid) -> if (voidA == "Void") Ok(()) else Err(typeMismatchErr(sp, voidA, "Void")),
-        (TyVoid, TyCon(voidB)) -> if (voidB == "Void") Ok(()) else Err(typeMismatchErr(sp, "Void", voidB)),
+        (TyCon(voidA), TyVoid) -> if (voidA == "Void") Ok(()) else Err(typeMismatchErr(sp, prettyType(a), "Void")),
+        (TyVoid, TyCon(voidB)) -> if (voidB == "Void") Ok(()) else Err(typeMismatchErr(sp, "Void", prettyType(b))),
         (TyCon(na), TyCon(nb)) ->
             if (na == nb) Ok(())
             else if ((na == "$Local" && nb == "$Shared") || (na == "$Shared" && nb == "$Local")) {
@@ -443,7 +477,7 @@ pub def unifyTypes(subst: Map String Type, a0: Type, b0: Type, sp: Span): Result
                 Err(typeErr(sp, "cannot pass scoped closure (captures ScopedPtr/Arena) where a thread-safe `Send` function is required"))
             } else if ((na == "$Scoped" && nb == "$Local") || (na == "$Local" && nb == "$Scoped")) {
                 Err(typeErr(sp, "cannot pass scoped closure (captures ScopedPtr/Arena) where an escaping closure is required"))
-            } else Err(typeMismatchErr(sp, na, nb)),
+            } else Err(typeMismatchErr(sp, prettyType(a), prettyType(b))),
         (TyVar(va), TyVar(vb)) ->
             if (va == vb) Ok(())
             else if (strLen(va) > 0 && strByteAt(va, 0) != 46 && strLen(vb) > 0 && strByteAt(vb, 0) == 46) {
@@ -929,10 +963,10 @@ pub def checkConstraintsKinds(ctx: InferCtx, cs: List ConstraintSpec, tvKinds: M
         match cellGet(cur) {
             Cons(c, r) -> {
                 match mapGet(ctx.conceptReg, c.conceptName) {
-                    None -> returnPatErr(sp, "Unknown concept '" + c.conceptName + "' in constraint")?,
+                    None -> returnPatErr(sp, "Unknown concept '" + prettySymbolName(c.conceptName) + "' in constraint")?,
                     Some(cinfo) -> {
                         if (listLen(c.typeArgs) != listLen(cinfo.paramKinds)) {
-                            returnPatErr(sp, "Concept '" + c.conceptName + "' arity mismatch in constraint")?
+                            returnPatErr(sp, "Concept '" + prettySymbolName(c.conceptName) + "' arity mismatch in constraint")?
                         } else ();
                         let ca = cellNew(c.typeArgs);
                         let ck = cellNew(cinfo.paramKinds);
@@ -1091,6 +1125,8 @@ pub def initInferCtx(): InferCtx = {
     };
     mapInsert(ctx.tyConKinds, "Prod", KArr(KStar, KArr(KStar, KStar)));
     mapInsert(ctx.tyConKinds, "Sum", KArr(KStar, KArr(KStar, KStar)));
+    mapInsert(ctx.tyConKinds, "Field", KArr(KStar, KArr(KStar, KStar)));
+    mapInsert(ctx.tyConKinds, "Ctor", KArr(KStar, KArr(KStar, KStar)));
     mapInsert(ctx.tyConKinds, "Simd", KArr(KStar, KArr(KStar, KStar)));
     let tvA = TyVar("a");
     let tvM = TyVar(".$m_op");
@@ -1137,6 +1173,15 @@ pub def initInferCtx(): InferCtx = {
     mapInsert(ctx.conceptReg, "NoScoped", MkConceptInfo {
         conceptName: "NoScoped",
         typeParams: ["a"],
+        paramKinds: [KStar],
+        superclasses: Nil,
+        fundeps: Nil,
+        methods: Nil,
+        defaultImpls: mapNew(),
+    });
+    mapInsert(ctx.conceptReg, "$builtin.KnownLabel", MkConceptInfo {
+        conceptName: "$builtin.KnownLabel",
+        typeParams: ["l"],
         paramKinds: [KStar],
         superclasses: Nil,
         fundeps: Nil,
@@ -1222,6 +1267,36 @@ pub def initInferCtx(): InferCtx = {
     vecPush(ctx.adtNames, "Sum");
     mapInsert(ctx.ctorToAdt, "InL", "Sum");
     mapInsert(ctx.ctorToAdt, "InR", "Sum");
+
+    // Built-in typed-label Generic representation ADTs (`Field l a`, `Ctor l a`)
+    let tvL = TyVar("l");
+    let fieldTy = TyComp(TyComp(TyCon("Field"), tvL), tvA);
+    let mkFieldScm = ScmPoly([".$m_field", "l", "a"], TyArr(TyVar(".$m_field"), [tvA], fieldTy));
+    mapInsert(ctx.adtReg, "Field", MkAdtInfo {
+        adtName: "Field",
+        typeParams: ["l", "a"],
+        variants: [
+            MkVariantInfo { vname: "Field", tag: 0, fieldNames: None, fieldTypes: [tvA], ctorScm: mkFieldScm },
+        ],
+        isCStruct: false,
+        isOpaque: false,
+    });
+    vecPush(ctx.adtNames, "Field");
+    mapInsert(ctx.ctorToAdt, "Field", "Field");
+
+    let ctorTy = TyComp(TyComp(TyCon("Ctor"), tvL), tvA);
+    let mkCtorScm = ScmPoly([".$m_ctor", "l", "a"], TyArr(TyVar(".$m_ctor"), [tvA], ctorTy));
+    mapInsert(ctx.adtReg, "Ctor", MkAdtInfo {
+        adtName: "Ctor",
+        typeParams: ["l", "a"],
+        variants: [
+            MkVariantInfo { vname: "Ctor", tag: 0, fieldNames: None, fieldTypes: [tvA], ctorScm: mkCtorScm },
+        ],
+        isCStruct: false,
+        isOpaque: false,
+    });
+    vecPush(ctx.adtNames, "Ctor");
+    mapInsert(ctx.ctorToAdt, "Ctor", "Ctor");
     ctx
 }
 
@@ -1269,6 +1344,14 @@ def fillPreludeModesList(ts: List Type, counter: Cell Int): List Type = match ts
     Cons(h, t) -> Cons(fillPreludeModes(h, counter, None), fillPreludeModesList(t, counter)),
 }
 
+def rewritePreludeBuiltinConstraints(cs: List ConstraintSpec): List ConstraintSpec = match cs {
+    Nil -> Nil,
+    Cons(c, r) -> {
+        let cn = if (c.conceptName == "KnownLabel") "$builtin.KnownLabel" else c.conceptName;
+        Cons(MkConstraint { conceptName: cn, typeArgs: c.typeArgs }, rewritePreludeBuiltinConstraints(r))
+    },
+}
+
 def finalizePreludeScheme(nm: String, rawScm: Scheme): Scheme = {
     let sharedIdx: Option Int =
         if (nm == "__concTaskSpawn" || nm == "__concActorSpawn") Some(0)
@@ -1278,7 +1361,7 @@ def finalizePreludeScheme(nm: String, rawScm: Scheme): Scheme = {
     let updated = match rawScm {
         ScmMono(t) -> ScmMono(fillPreludeModes(t, cnt, sharedIdx)),
         ScmPoly(vs, t) -> ScmPoly(vs, fillPreludeModes(t, cnt, sharedIdx)),
-        ScmPolyConstrained(vs, cs, t) -> ScmPolyConstrained(vs, cs, fillPreludeModes(t, cnt, sharedIdx)),
+        ScmPolyConstrained(vs, cs, t) -> ScmPolyConstrained(vs, rewritePreludeBuiltinConstraints(cs), fillPreludeModes(t, cnt, sharedIdx)),
         ScmSlot -> ScmSlot,
     };
     quantifyModeVarsInScheme(updated)
@@ -1411,6 +1494,10 @@ pub def preludePrimSpecs(): List (String, String) = [
         ("cFnPtrRaw", "forall a. CFnPtr a -> Ptr"),
         ("objcMethodEncoding", "forall a. a -> String"),
         ("objcCheckEncoding", "forall a. (a, String) -> String"),
+        ("withField", "forall l a r. (KnownLabel l) => ((String, a -> Field l a) -> r) -> r"),
+        ("fieldName", "forall l a. (KnownLabel l) => Field l a -> String"),
+        ("withCtor", "forall l a r. (KnownLabel l) => ((String, a -> Ctor l a) -> r) -> r"),
+        ("ctorName", "forall l a. (KnownLabel l) => Ctor l a -> String"),
         ("withForeignPtr", "forall r. (ForeignPtr, ScopedPtr -> r) -> r"),
         ("withStrPtr", "forall r. (String, ScopedPtr -> r) -> r"),
         ("withAlloca", "forall r. (Int, ScopedPtr -> r) -> r"),

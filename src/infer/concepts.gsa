@@ -12,7 +12,7 @@ use ast.{
     Span, emptySpan,
     Visibility, VisPublic,
     Type, TyVoid, TyVar, TyCon, TyArr, TyTuple, TyComp,
-    isModeVarName, composeTypes, ftvOrdered, listContainsStr, addUniqueStr, typeToString, prettySymbolName, prettyType, typesEqual, typeListsEqual,
+    isModeVarName, isLabelTypeName, isSkolemTypeName, composeTypes, ftvOrdered, listContainsStr, addUniqueStr, typeToString, prettySymbolName, prettyType, typesEqual, typeListsEqual,
     ConstraintSpec, MkConstraint, FunDep, MkFunDep,
     Scheme, ScmMono, ScmPoly, ScmPolyConstrained, ScmSlot,
     schemeBody, schemeTypeParams, schemeConstraints,
@@ -41,7 +41,7 @@ use infer.unify.{
     InferCtx, MkInferCtx, modulePrefixOf,
     TypeEnv, MkTypeEnv,
     mangleType, replaceDots, joinMangledTypes,
-    freshVar, freshModeVar, typeErr, returnPatErr,
+    freshVar, freshModeVar, typeErr, typeErrHint, returnPatErr,
     applyExplicitSubst, applyExplicitSubstList,
     zonkType, zonkTypeList, zonkScheme,
     unifyTypeLists, unifyTypes,
@@ -335,8 +335,8 @@ def nthTypeOpt(ts: List Type, idx: Int): Option Type = match ts {
 
 pub def joinTypeListStr(ts: List Type): String = match ts {
     Nil -> "",
-    Cons(h, Nil) -> typeToString(h),
-    Cons(h, t) -> typeToString(h) + ", " + joinTypeListStr(t),
+    Cons(h, Nil) -> prettyType(h),
+    Cons(h, t) -> prettyType(h) + ", " + joinTypeListStr(t),
 }
 
 def selectTypesByNames(tparams: List String, names: List String, args: List Type): List Type = {
@@ -558,6 +558,30 @@ def dischargeConstraint(
                 },
                 Nil -> Ok(()),
             }
+        } else if (wc.wcConcept == "$builtin.KnownLabel") {
+            match zArgs0 {
+                Cons(targetTy, _) -> {
+                    let zt = zonkType(ctx.subst, targetTy);
+                    match zt {
+                        TyCon(nm) if (isLabelTypeName(nm)) -> Ok(()),
+                        TyCon(nm) if (isSkolemTypeName(nm)) -> {
+                            let givenClosure = expandGivenClosure(ctx, given);
+                            if (constraintListContains(givenClosure, "$builtin.KnownLabel", [zt])) Ok(())
+                            else Err(typeErr(wc.wcSpan, "Type '" + prettyType(zt) + "' is not a compile-time generic label ('KnownLabel')"))
+                        },
+                        TyVar(_) -> {
+                            let givenClosure = expandGivenClosure(ctx, given);
+                            if (constraintListContains(givenClosure, "$builtin.KnownLabel", [zt])) Ok(())
+                            else {
+                                pushResidualWanted(residual, "$builtin.KnownLabel", [zt], wc.wcSpan);
+                                Ok(())
+                            }
+                        },
+                        _ -> Err(typeErr(wc.wcSpan, "Type '" + prettyType(zt) + "' is not a compile-time generic label ('KnownLabel')")),
+                    }
+                },
+                Nil -> Ok(()),
+            }
         } else {
             let givenClosure = expandGivenClosure(ctx, given);
             let zArgs = applyFunDeps(ctx, wc.wcConcept, zArgs0, givenClosure, wc.wcSpan)?;
@@ -589,7 +613,7 @@ def dischargeConstraint(
                             pushResidualWanted(residual, wc.wcConcept, zArgs, wc.wcSpan);
                             Ok(())
                         } else {
-                            Err(typeErr(wc.wcSpan, "No instance of '" + wc.wcConcept + "' for (" + joinTypeListStr(zArgs) + ")"))
+                            Err(typeErr(wc.wcSpan, "No instance of '" + prettySymbolName(wc.wcConcept) + "' for (" + joinTypeListStr(zArgs) + ")"))
                         },
                 }
             }
@@ -649,7 +673,9 @@ pub def evalSendStatus(ctx: InferCtx, rawTy: Type, assumeSharedVarOpt: Option St
             }
         },
         TyTuple(es) -> evalSendStatusList(ctx, es, assumeSharedVarOpt, visiting),
-        TyCon(name) -> match classifySendCon(name) {
+        TyCon(name) ->
+            if (isSkolemTypeName(name)) SendUnknown
+            else match classifySendCon(name) {
             SendConNo -> SendNo,
             SendConYes -> SendYes,
             SendConAdt ->
@@ -759,17 +785,19 @@ def dischargeSendConstraint(
     if (depth > 32) Ok(())
     else {
         let ty = zonkType(ctx.subst, rawTy);
-        match ty {
+        if (hasGivenConstraint(ctx, given, "Send", [ty])) Ok(())
+        else match ty {
             TyVoid -> Ok(()),
             TyArr(m, _, _) -> unifyTypes(ctx.subst, m, TyCon("$Shared"), sp),
             TyVar(v) -> {
-                if (!hasGivenConstraint(ctx, given, "Send", [TyVar(v)])) {
-                    pushResidualWanted(residual, "Send", [TyVar(v)], sp)
-                } else ();
+                pushResidualWanted(residual, "Send", [TyVar(v)], sp);
                 Ok(())
             },
             TyTuple(es) -> dischargeSendList(ctx, es, sp, given, residual, visiting, depth + 1),
-            TyCon(name) -> match classifySendCon(name) {
+            TyCon(name) ->
+                if (isSkolemTypeName(name)) {
+                    Err(typeErr(sp, "Unsatisfied constraint 'Send' for (" + prettyType(TyCon(name)) + ")"))
+                } else match classifySendCon(name) {
                 SendConNo -> Err(typeErr(sp, "No instance of 'Send' for non-thread-safe type '" + name + "'")),
                 SendConYes -> Ok(()),
                 SendConAdt ->
@@ -984,7 +1012,7 @@ def tryUniqueInstanceImprove(
         while (match cellGet(cur) { Nil -> false, _ -> true }) {
             match cellGet(cur) {
                 Cons(rw, rest) -> {
-                    if (rw.wcConcept != "Send" && rw.wcConcept != "SendIf" && rw.wcConcept != "NoScoped") {
+                    if (rw.wcConcept != "Send" && rw.wcConcept != "SendIf" && rw.wcConcept != "NoScoped" && rw.wcConcept != "$builtin.KnownLabel") {
                         let zArgs = zonkTypeList(ctx.subst, rw.wcArgs);
                         let fvs = collectFtvsInTypeList(zArgs);
                         if (hasNonVarInList(zArgs) && hasAmbigUnifVar(fvs, liveFtvs)) {
@@ -1243,7 +1271,7 @@ pub def generalizeType(
                         } else if (rw.wcConcept == "NoScoped") {
                             ()
                         } else {
-                            returnPatErr(rw.wcSpan, "Ambiguous constraint '" + rw.wcConcept + "' for (" + joinTypeListStr(zArgs) + ")")?
+                            returnPatErr(rw.wcSpan, "Ambiguous constraint '" + prettySymbolName(rw.wcConcept) + "' for (" + joinTypeListStr(zArgs) + ")")?
                         },
                 };
                 cellSet(curRes, r)
@@ -1556,27 +1584,158 @@ def variantFieldLabel(v: VariantInfo, idx: Int): String = match v.fieldNames {
     None -> intToStr(idx),
 }
 
-def buildFieldProdExpr(v: VariantInfo, idx: Int, total: Int, sp: Span): Form =
+def isSingleUnnamedField(v: VariantInfo): Bool =
+    listLen(v.fieldTypes) == 1 && match v.fieldNames { None -> true, Some(_) -> false }
+
+data PendingInstance {
+    PendingInstance {
+        piDef: Def,
+        piConceptName: String,
+        piConceptInfo: ConceptInfo,
+        piArgs: List Type,
+        piTvs: List String,
+        piConstraints: List ConstraintSpec,
+        piImpls: List MethodImpl,
+    }
+}
+
+def unqualifiedSymbolName(name: String): String = {
+    let n = strLen(name);
+    let lastDot = cellNew(-1);
+    let i = cellNew(0);
+    while (cellGet(i) < n) {
+        if (strByteAt(name, cellGet(i)) == 46) cellSet(lastDot, cellGet(i)) else ();
+        cellSet(i, cellGet(i) + 1)
+    };
+    let d = cellGet(lastDot);
+    if (d >= 0 && d + 1 < n) strSlice(name, d + 1, n)
+    else name
+}
+
+def headTyConName(ty: Type): Option String = match ty {
+    TyCon(n) -> Some(n),
+    TyComp(b, _) -> headTyConName(b),
+    _ -> None,
+}
+
+def targetTypesUseTypedLabel(targetTypes: List Type): Bool = match targetTypes {
+    Cons(t0, Nil) -> match headTyConName(t0) {
+        Some("Field") -> true,
+        Some("Ctor") -> true,
+        _ -> false,
+    },
+    _ -> false,
+}
+
+def conceptUsesTypedLabels(ctx: InferCtx, pending: List PendingInstance, cname: String): Bool = {
+    let cur = cellNew(cellGet(ctx.instanceReg));
+    let found = cellNew(false);
+    while (!cellGet(found) && match cellGet(cur) { Nil -> false, _ -> true }) {
+        match cellGet(cur) {
+            Cons(inst, r) -> {
+                if (inst.conceptName == cname && targetTypesUseTypedLabel(inst.targetTypes)) {
+                    cellSet(found, true)
+                } else ();
+                cellSet(cur, r)
+            },
+            Nil -> (),
+        }
+    };
+    let cp = cellNew(pending);
+    while (!cellGet(found) && match cellGet(cp) { Nil -> false, _ -> true }) {
+        match cellGet(cp) {
+            Cons(pi, r) -> {
+                if (pi.piConceptName == cname && targetTypesUseTypedLabel(pi.piArgs)) {
+                    cellSet(found, true)
+                } else ();
+                cellSet(cp, r)
+            },
+            Nil -> (),
+        }
+    };
+    cellGet(found)
+}
+
+def buildFieldProdTypeLoop(v: VariantInfo, fTys: List Type, idx: Int, usesTypedLabels: Bool): Type = match fTys {
+    Nil -> TyCon("Unit"),
+    Cons(ft, rest) -> {
+        let lbl = variantFieldLabel(v, idx);
+        let headTy =
+            if (usesTypedLabels) TyComp(TyComp(TyCon("Field"), TyCon("$label:" + lbl)), ft)
+            else TyComp(TyCon("Named"), ft);
+        match rest {
+            Nil -> headTy,
+            _ -> TyComp(TyComp(TyCon("Prod"), headTy), buildFieldProdTypeLoop(v, rest, idx + 1, usesTypedLabels)),
+        }
+    },
+}
+
+def buildVariantFieldsType(v: VariantInfo, adtSub: Map String Type, usesTypedLabels: Bool): Type = {
+    let fTys = applyExplicitSubstList(v.fieldTypes, adtSub);
+    match fTys {
+        Nil -> TyCon("Unit"),
+        Cons(ft, Nil) if (usesTypedLabels && isSingleUnnamedField(v)) -> ft,
+        _ -> buildFieldProdTypeLoop(v, fTys, 0, usesTypedLabels),
+    }
+}
+
+def buildSumRepTypeLoop(vs: List VariantInfo, adtSub: Map String Type, usesTypedLabels: Bool): Type = match vs {
+    Nil -> TyCon("Unit"),
+    Cons(v, rest) -> {
+        let fieldsTy = buildVariantFieldsType(v, adtSub, usesTypedLabels);
+        let ctorLabel = unqualifiedSymbolName(v.vname);
+        let varTy =
+            if (usesTypedLabels) TyComp(TyComp(TyCon("Ctor"), TyCon("$label:" + ctorLabel)), fieldsTy)
+            else TyComp(TyCon("Named"), fieldsTy);
+        match rest {
+            Nil -> varTy,
+            _ -> TyComp(TyComp(TyCon("Sum"), varTy), buildSumRepTypeLoop(rest, adtSub, usesTypedLabels)),
+        }
+    },
+}
+
+def buildAdtRepType(ainfo: AdtInfo, adtTypeArgs: List Type, usesTypedLabels: Bool): Type = {
+    let adtSub = buildPairMap(ainfo.typeParams, adtTypeArgs);
+    match ainfo.variants {
+        Nil -> TyCon("Unit"),
+        Cons(v, Nil) -> buildVariantFieldsType(v, adtSub, usesTypedLabels),
+        vs -> buildSumRepTypeLoop(vs, adtSub, usesTypedLabels),
+    }
+}
+
+def buildFieldProdExpr(v: VariantInfo, idx: Int, total: Int, usesTypedLabels: Bool, sp: Span): Form =
     if (total <= 0) mkSynthForm(sp, ExVar("Unit"))
+    else if (usesTypedLabels && idx == 0 && isSingleUnnamedField(v)) mkSynthForm(sp, ExVar("$df0"))
     else {
         let lbl = variantFieldLabel(v, idx);
-        let named = mkSynthForm(sp, ExApply(
-            mkSynthForm(sp, ExVar("Named")),
-            [mkSynthForm(sp, ExLit(LitStr(lbl))), mkSynthForm(sp, ExVar("$df" + intToStr(idx)))]
-        ));
-        if (idx + 1 >= total) named
+        let fieldExpr =
+            if (usesTypedLabels) {
+                mkSynthForm(sp, ExApply(
+                    mkSynthForm(sp, ExVar("Field")),
+                    [mkSynthForm(sp, ExVar("$df" + intToStr(idx)))]
+                ))
+            } else {
+                mkSynthForm(sp, ExApply(
+                    mkSynthForm(sp, ExVar("Named")),
+                    [mkSynthForm(sp, ExLit(LitStr(lbl))), mkSynthForm(sp, ExVar("$df" + intToStr(idx)))]
+                ))
+            };
+        if (idx + 1 >= total) fieldExpr
         else mkSynthForm(sp, ExApply(
             mkSynthForm(sp, ExVar("Prod")),
-            [named, buildFieldProdExpr(v, idx + 1, total, sp)]
+            [fieldExpr, buildFieldProdExpr(v, idx + 1, total, usesTypedLabels, sp)]
         ))
     }
 
-def buildFieldProdPat(idx: Int, total: Int): Pattern =
+def buildFieldProdPat(v: VariantInfo, idx: Int, total: Int, usesTypedLabels: Bool): Pattern =
     if (total <= 0) PatCtor("Unit", Nil)
+    else if (usesTypedLabels && idx == 0 && isSingleUnnamedField(v)) PatVar("$df0", emptySpan())
     else {
-        let namedPat = PatCtor("Named", [PatWild, PatVar("$df" + intToStr(idx), emptySpan())]);
-        if (idx + 1 >= total) namedPat
-        else PatCtor("Prod", [namedPat, buildFieldProdPat(idx + 1, total)])
+        let fieldPat =
+            if (usesTypedLabels) PatCtor("Field", [PatVar("$df" + intToStr(idx), emptySpan())])
+            else PatCtor("Named", [PatWild, PatVar("$df" + intToStr(idx), emptySpan())]);
+        if (idx + 1 >= total) fieldPat
+        else PatCtor("Prod", [fieldPat, buildFieldProdPat(v, idx + 1, total, usesTypedLabels)])
     }
 
 def buildVariantCtorPat(v: VariantInfo): Pattern = {
@@ -1626,7 +1785,7 @@ def wrapInSumPat(pat: Pattern, idx: Int, isLast: Bool): Pattern = {
     cellGet(cur)
 }
 
-def buildAdtToRepForm(ainfo: AdtInfo, scrut: Form, sp: Span): Form = {
+def buildAdtToRepForm(ainfo: AdtInfo, scrut: Form, repTy: Type, usesTypedLabels: Bool, bindName: String, sp: Span): Form = {
     let numVars = listLen(ainfo.variants);
     let armsRev = cellNew(Nil);
     let cv = cellNew(ainfo.variants);
@@ -1635,15 +1794,20 @@ def buildAdtToRepForm(ainfo: AdtInfo, scrut: Form, sp: Span): Form = {
         match cellGet(cv) {
             Cons(v, rv) -> {
                 let idx = cellGet(vIdx);
-                let fieldsExpr = buildFieldProdExpr(v, 0, listLen(v.fieldTypes), sp);
+                let fieldsExpr = buildFieldProdExpr(v, 0, listLen(v.fieldTypes), usesTypedLabels, sp);
                 let bodyExpr =
                     if (numVars == 1) fieldsExpr
                     else {
-                        let namedVar = mkSynthForm(sp, ExApply(
-                            mkSynthForm(sp, ExVar("Named")),
-                            [mkSynthForm(sp, ExLit(LitStr(v.vname))), fieldsExpr]
-                        ));
-                        wrapInSumExpr(namedVar, idx, idx + 1 >= numVars, sp)
+                        let wrappedVar =
+                            if (usesTypedLabels) {
+                                mkSynthForm(sp, ExApply(mkSynthForm(sp, ExVar("Ctor")), [fieldsExpr]))
+                            } else {
+                                mkSynthForm(sp, ExApply(
+                                    mkSynthForm(sp, ExVar("Named")),
+                                    [mkSynthForm(sp, ExLit(LitStr(v.vname))), fieldsExpr]
+                                ))
+                            };
+                        wrapInSumExpr(wrappedVar, idx, idx + 1 >= numVars, sp)
                     };
                 cellSet(armsRev, Cons(MkMatchArm { pat: buildVariantCtorPat(v), guard: None, body: bodyExpr }, cellGet(armsRev)));
                 cellSet(vIdx, idx + 1);
@@ -1652,10 +1816,17 @@ def buildAdtToRepForm(ainfo: AdtInfo, scrut: Form, sp: Span): Form = {
             Nil -> (),
         }
     };
-    mkSynthForm(sp, ExMatch(scrut, listRev(cellGet(armsRev))))
+    let matchForm = mkSynthForm(sp, ExMatch(scrut, listRev(cellGet(armsRev))));
+    if (usesTypedLabels) {
+        mkSynthForm(sp, ExLet(
+            MkVarDecl { vname: bindName, vscm: ScmMono(repTy) },
+            matchForm,
+            mkSynthForm(sp, ExVar(bindName))
+        ))
+    } else matchForm
 }
 
-def buildAdtFromRepForm(ainfo: AdtInfo, scrut: Form, sp: Span): Form = {
+def buildAdtFromRepForm(ainfo: AdtInfo, scrut: Form, repTy: Type, usesTypedLabels: Bool, sp: Span): Form = {
     let numVars = listLen(ainfo.variants);
     let armsRev = cellNew(Nil);
     let cv = cellNew(ainfo.variants);
@@ -1664,12 +1835,14 @@ def buildAdtFromRepForm(ainfo: AdtInfo, scrut: Form, sp: Span): Form = {
         match cellGet(cv) {
             Cons(v, rv) -> {
                 let idx = cellGet(vIdx);
-                let fieldsPat = buildFieldProdPat(0, listLen(v.fieldTypes));
+                let fieldsPat = buildFieldProdPat(v, 0, listLen(v.fieldTypes), usesTypedLabels);
                 let armPat =
                     if (numVars == 1) fieldsPat
                     else {
-                        let namedPat = PatCtor("Named", [PatWild, fieldsPat]);
-                        wrapInSumPat(namedPat, idx, idx + 1 >= numVars)
+                        let wrappedPat =
+                            if (usesTypedLabels) PatCtor("Ctor", [fieldsPat])
+                            else PatCtor("Named", [PatWild, fieldsPat]);
+                        wrapInSumPat(wrappedPat, idx, idx + 1 >= numVars)
                     };
                 let bodyExpr = buildVariantCtorExpr(v, sp);
                 cellSet(armsRev, Cons(MkMatchArm { pat: armPat, guard: None, body: bodyExpr }, cellGet(armsRev)));
@@ -1679,7 +1852,12 @@ def buildAdtFromRepForm(ainfo: AdtInfo, scrut: Form, sp: Span): Form = {
             Nil -> (),
         }
     };
-    mkSynthForm(sp, ExMatch(scrut, listRev(cellGet(armsRev))))
+    let repBind = "$drep_out";
+    mkSynthForm(sp, ExLet(
+        MkVarDecl { vname: repBind, vscm: ScmMono(repTy) },
+        scrut,
+        mkSynthForm(sp, ExMatch(mkSynthForm(sp, ExVar(repBind)), listRev(cellGet(armsRev))))
+    ))
 }
 
 def isSelfTypeParam(ty: Type, selfTv: String): Bool = match ty {
@@ -1687,8 +1865,41 @@ def isSelfTypeParam(ty: Type, selfTv: String): Bool = match ty {
     _ -> false,
 }
 
+def matchResultOfSelf(adtReg: Map String AdtInfo, ty: Type, selfTv: String): Option (String, String) = match ty {
+    TyComp(TyComp(TyCon(adtName), okTy), errTy) if (
+        adtName == "std.result.Result" && isSelfTypeParam(okTy, selfTv) && !listContainsStr(ftvOrdered(errTy), selfTv)
+    ) ->
+        match mapGet(adtReg, adtName) {
+            Some(ri) -> match ri.variants {
+                Cons(v0, Cons(v1, Nil)) ->
+                    if (v0.vname == "Ok" || strEndsWith(v0.vname, ".Ok")) Some((v0.vname, v1.vname))
+                    else if (v1.vname == "Ok" || strEndsWith(v1.vname, ".Ok")) Some((v1.vname, v0.vname))
+                    else None,
+                _ -> None,
+            },
+            None -> None,
+        },
+    _ -> None,
+}
+
+def matchOptionOfSelf(adtReg: Map String AdtInfo, ty: Type, selfTv: String): Option (String, String) = match ty {
+    TyComp(TyCon(adtName), someTy) if (adtName == "std.option.Option" && isSelfTypeParam(someTy, selfTv)) ->
+        match mapGet(adtReg, adtName) {
+            Some(oi) -> match oi.variants {
+                Cons(v0, Cons(v1, Nil)) ->
+                    if (listLen(v0.fieldTypes) == 1 && listLen(v1.fieldTypes) == 0) Some((v0.vname, v1.vname))
+                    else if (listLen(v1.fieldTypes) == 1 && listLen(v0.fieldTypes) == 0) Some((v1.vname, v0.vname))
+                    else None,
+                _ -> None,
+            },
+            None -> None,
+        },
+    _ -> None,
+}
+
 def synthesizeDerivedMethodImpls(
     ctx: InferCtx,
+    pending: List PendingInstance,
     cname: String,
     cinfo: ConceptInfo,
     expArgsFinal: List Type,
@@ -1696,45 +1907,90 @@ def synthesizeDerivedMethodImpls(
 ): Result (List MethodImpl) String = match (cinfo.typeParams, expArgsFinal) {
     (Cons(selfTv, Nil), Cons(targetTy, Nil)) -> match decomposeAdtType(ctx.adtReg, targetTy) {
         None -> Err(typeErr(sp, "Cannot derive concept '" + cname + "' for non-ADT type '" + typeToString(targetTy) + "'")),
-        Some((adtName, _)) -> match mapGet(ctx.adtReg, adtName) {
+        Some((adtName, adtTypeArgs)) -> match mapGet(ctx.adtReg, adtName) {
             None -> Err(typeErr(sp, "Unknown ADT '" + adtName + "' when deriving '" + cname + "'")),
             Some(ainfo) -> {
+                let usesTypedLabels = conceptUsesTypedLabels(ctx, pending, cname);
+                let repTy = buildAdtRepType(ainfo, adtTypeArgs, usesTypedLabels);
                 let implsRev = cellNew(Nil);
                 let cm = cellNew(cinfo.methods);
                 while (match cellGet(cm) { Nil -> false, _ -> true }) {
                     match cellGet(cm) {
                         Cons((mname, mscm), rm) -> {
-                            match schemeBody(mscm) {
-                                TyArr(_, paramTys, retTy) -> {
-                                    let pDeclsRev = cellNew(Nil);
-                                    let callArgsRev = cellNew(Nil);
-                                    let cp = cellNew(paramTys);
-                                    let idx = cellNew(0);
-                                    while (match cellGet(cp) { Nil -> false, _ -> true }) {
-                                        match cellGet(cp) {
-                                            Cons(pt, rp) -> {
-                                                let pName = "$dp" + intToStr(cellGet(idx));
-                                                cellSet(pDeclsRev, Cons(MkVarDecl { vname: pName, vscm: ScmSlot }, cellGet(pDeclsRev)));
-                                                let pVar = mkSynthForm(sp, ExVar(pName));
-                                                let argExpr =
-                                                    if (isSelfTypeParam(pt, selfTv)) buildAdtToRepForm(ainfo, pVar, sp)
-                                                    else pVar;
-                                                cellSet(callArgsRev, Cons(argExpr, cellGet(callArgsRev)));
-                                                cellSet(idx, cellGet(idx) + 1);
-                                                cellSet(cp, rp)
-                                            },
-                                            Nil -> (),
-                                        }
-                                    };
-                                    let callForm = mkSynthForm(sp, ExApply(mkSynthForm(sp, ExVar(mname)), listRev(cellGet(callArgsRev))));
-                                    let bodyForm =
-                                        if (isSelfTypeParam(retTy, selfTv)) buildAdtFromRepForm(ainfo, callForm, sp)
-                                        else callForm;
-                                    let lamForm = mkSynthForm(sp, ExAbs(listRev(cellGet(pDeclsRev)), None, bodyForm));
-                                    cellSet(implsRev, Cons(MkMethodImpl { implName: mname, implBody: lamForm }, cellGet(implsRev)))
-                                },
-                                _ -> (),
-                            };
+                            if (!mapContains(cinfo.defaultImpls, mname)) {
+                                match schemeBody(mscm) {
+                                    TyArr(_, paramTys, retTy) -> {
+                                        let pDeclsRev = cellNew(Nil);
+                                        let callArgsRev = cellNew(Nil);
+                                        let hasSelfParam = cellNew(false);
+                                        let cp = cellNew(paramTys);
+                                        let idx = cellNew(0);
+                                        while (match cellGet(cp) { Nil -> false, _ -> true }) {
+                                            match cellGet(cp) {
+                                                Cons(pt, rp) -> {
+                                                    let pIdx = cellGet(idx);
+                                                    let pName = "$dp" + intToStr(pIdx);
+                                                    cellSet(pDeclsRev, Cons(MkVarDecl { vname: pName, vscm: ScmSlot }, cellGet(pDeclsRev)));
+                                                    let pVar = mkSynthForm(sp, ExVar(pName));
+                                                    let argExpr =
+                                                        if (isSelfTypeParam(pt, selfTv)) {
+                                                            cellSet(hasSelfParam, true);
+                                                            buildAdtToRepForm(ainfo, pVar, repTy, usesTypedLabels, "$drep_" + intToStr(pIdx), sp)
+                                                        } else pVar;
+                                                    cellSet(callArgsRev, Cons(argExpr, cellGet(callArgsRev)));
+                                                    cellSet(idx, pIdx + 1);
+                                                    cellSet(cp, rp)
+                                                },
+                                                Nil -> (),
+                                            }
+                                        };
+                                        let callForm = mkSynthForm(sp, ExApply(mkSynthForm(sp, ExVar(mname)), listRev(cellGet(callArgsRev))));
+                                        let bodyFormRes: Result Form String =
+                                            if (isSelfTypeParam(retTy, selfTv)) {
+                                                Ok(buildAdtFromRepForm(ainfo, callForm, repTy, usesTypedLabels, sp))
+                                            } else match matchResultOfSelf(ctx.adtReg, retTy, selfTv) {
+                                                Some((okCtor, errCtor)) -> {
+                                                    let okBody = mkSynthForm(sp, ExApply(
+                                                        mkSynthForm(sp, ExVar(okCtor)),
+                                                        [buildAdtFromRepForm(ainfo, mkSynthForm(sp, ExVar("$dr")), repTy, usesTypedLabels, sp)]
+                                                    ));
+                                                    let errBody = mkSynthForm(sp, ExApply(
+                                                        mkSynthForm(sp, ExVar(errCtor)),
+                                                        [mkSynthForm(sp, ExVar("$de"))]
+                                                    ));
+                                                    Ok(mkSynthForm(sp, ExMatch(callForm, [
+                                                        MkMatchArm { pat: PatCtor(okCtor, [PatVar("$dr", emptySpan())]), guard: None, body: okBody },
+                                                        MkMatchArm { pat: PatCtor(errCtor, [PatVar("$de", emptySpan())]), guard: None, body: errBody },
+                                                    ])))
+                                                },
+                                                None -> match matchOptionOfSelf(ctx.adtReg, retTy, selfTv) {
+                                                    Some((someCtor, noneCtor)) -> {
+                                                        let someBody = mkSynthForm(sp, ExApply(
+                                                            mkSynthForm(sp, ExVar(someCtor)),
+                                                            [buildAdtFromRepForm(ainfo, mkSynthForm(sp, ExVar("$dr")), repTy, usesTypedLabels, sp)]
+                                                        ));
+                                                        let noneBody = mkSynthForm(sp, ExVar(noneCtor));
+                                                        Ok(mkSynthForm(sp, ExMatch(callForm, [
+                                                            MkMatchArm { pat: PatCtor(someCtor, [PatVar("$dr", emptySpan())]), guard: None, body: someBody },
+                                                            MkMatchArm { pat: PatCtor(noneCtor, Nil), guard: None, body: noneBody },
+                                                        ])))
+                                                    },
+                                                    None ->
+                                                        if (cellGet(hasSelfParam)) Ok(callForm)
+                                                        else Err(typeErrHint(
+                                                            sp,
+                                                            "Cannot derive method '" + mname + "' of concept '" + cname + "' with unsupported signature '" + prettyType(TyArr(TyVoid, paramTys, retTy)) + "'",
+                                                            "Generic deriving supports methods taking `" + selfTv + "` directly, or decode methods returning `" + selfTv + "`, `std.result.Result " + selfTv + " e`, or `std.option.Option " + selfTv + "`"
+                                                        )),
+                                                },
+                                            };
+                                        let bodyForm = bodyFormRes?;
+                                        let lamForm = mkSynthForm(sp, ExAbs(listRev(cellGet(pDeclsRev)), None, bodyForm));
+                                        cellSet(implsRev, Cons(MkMethodImpl { implName: mname, implBody: lamForm }, cellGet(implsRev)))
+                                    },
+                                    _ -> (),
+                                }
+                            } else ();
                             cellSet(cm, rm)
                         },
                         Nil -> (),
@@ -1780,7 +2036,7 @@ def substSpanFormsAnnots(fs: List (Span, Form), sub: Map String Type): List (Spa
 def substEnsuresAnnots(es: List EnsuresClause, sub: Map String Type): List EnsuresClause = match es {
     Nil -> Nil,
     Cons(e, t) -> Cons(
-        MkEnsuresClause { ecBind: e.ecBind, ecSpan: e.ecSpan, ecExpr: substFormTypeAnnotations(e.ecExpr, sub) },
+        MkEnsuresClause { ecBind: e.ecBind, ecBindSpan: e.ecBindSpan, ecSpan: e.ecSpan, ecExpr: substFormTypeAnnotations(e.ecExpr, sub) },
         substEnsuresAnnots(t, sub)
     ),
 }
@@ -1796,7 +2052,7 @@ def substArmsAnnots(arms: List MatchArm, sub: Map String Type): List MatchArm = 
     },
 }
 
-def substFormTypeAnnotations(f: Form, sub: Map String Type): Form = {
+pub def substFormTypeAnnotations(f: Form, sub: Map String Type): Form = {
     let nAnnot = match f.annot {
         Some(sc) -> Some(substSchemeAnnots(sc, sub)),
         None -> None,
@@ -2028,197 +2284,233 @@ def checkInstanceOverlap(
 }
 
 pub def inferPass4Instances(ctx: InferCtx, rawDefs: List Def): Result (List Def) String = {
-    // Pass 4: Process Instance declarations & synthesize concrete/generic method `Def`s
-    let synthDefsRev = cellNew(Nil);
-    let userInstListRev = cellNew(Nil);
-    let cur4 = cellNew(rawDefs);
-    while (match cellGet(cur4) { Nil -> false, _ -> true }) {
-        match cellGet(cur4) {
+    // Pass 4a: Validate, expand, kind-check and collect all instance headers first so
+    // Generic deriving sees every `Field`/`Ctor` instance regardless of declaration order.
+    let pendingRev: Cell (List PendingInstance) = cellNew(Nil);
+    let cur4a = cellNew(rawDefs);
+    while (match cellGet(cur4a) { Nil -> false, _ -> true }) {
+        match cellGet(cur4a) {
             Cons(d, r) -> {
                 match d.item {
-                    ItInstance(cname, rawArgs, constraints, impls) -> match mapGet(ctx.conceptReg, cname) {
-                        None -> returnPatErr(d.dpos, "Unknown concept '" + cname + "' in instance")?,
-                        Some(cinfo) -> {
-                            if (listLen(rawArgs) != listLen(cinfo.typeParams)) {
-                                returnPatErr(d.dpos, "Concept '" + cname + "' arity mismatch")?
-                            } else ();
-                            let expArgs = expandTypeListInner(ctx, rawArgs, Nil, d.dpos)?;
-                            let expConstraints = cellNew(Nil);
-                            let cc0 = cellNew(constraints);
-                            while (match cellGet(cc0) { Nil -> false, _ -> true }) {
-                                match cellGet(cc0) {
-                                    Cons(c, rc) -> {
-                                        let ecArgs = expandTypeListInner(ctx, c.typeArgs, Nil, d.dpos)?;
-                                        cellSet(expConstraints, listAppend(cellGet(expConstraints), [MkConstraint { conceptName: c.conceptName, typeArgs: ecArgs }]));
-                                        cellSet(cc0, rc)
-                                    },
-                                    Nil -> (),
-                                }
-                            };
-                            let instCs = cellGet(expConstraints);
+                    ItInstance(cname, rawArgs, constraints, impls) -> {
+                        if (cname == "$builtin.KnownLabel") {
+                            returnPatErr(d.dpos, "Cannot define manual instance of built-in concept 'KnownLabel'; it is discharged automatically by the compiler for 'Field' and 'Ctor' labels")?
+                        } else ();
+                        match mapGet(ctx.conceptReg, cname) {
+                            None -> returnPatErr(d.dpos, "Unknown concept '" + cname + "' in instance")?,
+                            Some(cinfo) -> {
+                                if (listLen(rawArgs) != listLen(cinfo.typeParams)) {
+                                    returnPatErr(d.dpos, "Concept '" + cname + "' arity mismatch")?
+                                } else ();
+                                let expArgs = expandTypeListInner(ctx, rawArgs, Nil, d.dpos)?;
+                                let expConstraints = cellNew(Nil);
+                                let cc0 = cellNew(constraints);
+                                while (match cellGet(cc0) { Nil -> false, _ -> true }) {
+                                    match cellGet(cc0) {
+                                        Cons(c, rc) -> {
+                                            let ecArgs = expandTypeListInner(ctx, c.typeArgs, Nil, d.dpos)?;
+                                            cellSet(expConstraints, listAppend(cellGet(expConstraints), [MkConstraint { conceptName: c.conceptName, typeArgs: ecArgs }]));
+                                            cellSet(cc0, rc)
+                                        },
+                                        Nil -> (),
+                                    }
+                                };
+                                let instCs = cellGet(expConstraints);
 
-                            // Kind-check instance target arguments & constraints
-                            let instTvKinds: Map String Kind = mapNew();
-                            checkConstraintsKinds(ctx, instCs, instTvKinds, d.dpos)?;
-                            let pinnedArgs = cellNew(Nil);
-                            let caKind = cellNew(expArgs);
-                            let cpkKind = cellNew(cinfo.paramKinds);
-                            while (match cellGet(caKind) { Nil -> false, _ -> true }) {
-                                match (cellGet(caKind), cellGet(cpkKind)) {
-                                    (Cons(ta, ra), Cons(pk, rk)) -> {
-                                        let ak = inferTypeKind(ctx, ta, instTvKinds, d.dpos)?;
-                                        unifyKinds(ctx.kindSubst, ak, pk, d.dpos)?;
-                                        let zpk = zonkKind(ctx.kindSubst, pk);
-                                        let fixedTa = match zpk {
-                                            KArr(_, _) -> pinHeadAdtModeToLocal(ctx.modeAdtSet, ta),
-                                            _ -> ta,
-                                        };
-                                        cellSet(pinnedArgs, listAppend(cellGet(pinnedArgs), [fixedTa]));
-                                        cellSet(caKind, ra);
-                                        cellSet(cpkKind, rk)
-                                    },
-                                    _ -> cellSet(caKind, Nil),
-                                }
-                            };
-                            let expArgsFinal = cellGet(pinnedArgs);
+                                // Kind-check instance target arguments & constraints
+                                let instTvKinds: Map String Kind = mapNew();
+                                checkConstraintsKinds(ctx, instCs, instTvKinds, d.dpos)?;
+                                let pinnedArgs = cellNew(Nil);
+                                let caKind = cellNew(expArgs);
+                                let cpkKind = cellNew(cinfo.paramKinds);
+                                while (match cellGet(caKind) { Nil -> false, _ -> true }) {
+                                    match (cellGet(caKind), cellGet(cpkKind)) {
+                                        (Cons(ta, ra), Cons(pk, rk)) -> {
+                                            let ak = inferTypeKind(ctx, ta, instTvKinds, d.dpos)?;
+                                            unifyKinds(ctx.kindSubst, ak, pk, d.dpos)?;
+                                            let zpk = zonkKind(ctx.kindSubst, pk);
+                                            let fixedTa = match zpk {
+                                                KArr(_, _) -> pinHeadAdtModeToLocal(ctx.modeAdtSet, ta),
+                                                _ -> ta,
+                                            };
+                                            cellSet(pinnedArgs, listAppend(cellGet(pinnedArgs), [fixedTa]));
+                                            cellSet(caKind, ra);
+                                            cellSet(cpkKind, rk)
+                                        },
+                                        _ -> cellSet(caKind, Nil),
+                                    }
+                                };
+                                let expArgsFinal = cellGet(pinnedArgs);
 
-                            let instTvs = cellNew(Nil);
-                            let ca = cellNew(expArgsFinal);
-                            while (match cellGet(ca) { Nil -> false, _ -> true }) {
-                                match cellGet(ca) {
-                                    Cons(ta, ra) -> {
-                                        let cf = cellNew(ftvOrdered(ta));
-                                        while (match cellGet(cf) { Nil -> false, _ -> true }) {
-                                            match cellGet(cf) {
-                                                Cons(fv, rf) -> { cellSet(instTvs, addUniqueStr(cellGet(instTvs), fv)); cellSet(cf, rf) },
-                                                Nil -> (),
-                                            }
-                                        };
-                                        cellSet(ca, ra)
-                                    },
-                                    Nil -> (),
-                                }
-                            };
-                            let cc = cellNew(instCs);
-                            while (match cellGet(cc) { Nil -> false, _ -> true }) {
-                                match cellGet(cc) {
-                                    Cons(c, rc) -> {
-                                        let cf = cellNew(collectFtvsInTypeList(c.typeArgs));
-                                        while (match cellGet(cf) { Nil -> false, _ -> true }) {
-                                            match cellGet(cf) {
-                                                Cons(fv, rf) -> { cellSet(instTvs, addUniqueStr(cellGet(instTvs), fv)); cellSet(cf, rf) },
-                                                Nil -> (),
-                                            }
-                                        };
-                                        cellSet(cc, rc)
-                                    },
-                                    Nil -> (),
-                                }
-                            };
+                                let instTvs = cellNew(Nil);
+                                let ca = cellNew(expArgsFinal);
+                                while (match cellGet(ca) { Nil -> false, _ -> true }) {
+                                    match cellGet(ca) {
+                                        Cons(ta, ra) -> {
+                                            let cf = cellNew(ftvOrdered(ta));
+                                            while (match cellGet(cf) { Nil -> false, _ -> true }) {
+                                                match cellGet(cf) {
+                                                    Cons(fv, rf) -> { cellSet(instTvs, addUniqueStr(cellGet(instTvs), fv)); cellSet(cf, rf) },
+                                                    Nil -> (),
+                                                }
+                                            };
+                                            cellSet(ca, ra)
+                                        },
+                                        Nil -> (),
+                                    }
+                                };
+                                let cc = cellNew(instCs);
+                                while (match cellGet(cc) { Nil -> false, _ -> true }) {
+                                    match cellGet(cc) {
+                                        Cons(c, rc) -> {
+                                            let cf = cellNew(collectFtvsInTypeList(c.typeArgs));
+                                            while (match cellGet(cf) { Nil -> false, _ -> true }) {
+                                                match cellGet(cf) {
+                                                    Cons(fv, rf) -> { cellSet(instTvs, addUniqueStr(cellGet(instTvs), fv)); cellSet(cf, rf) },
+                                                    Nil -> (),
+                                                }
+                                            };
+                                            cellSet(cc, rc)
+                                        },
+                                        Nil -> (),
+                                    }
+                                };
 
-                            let mangledArgs = joinMangledTypes(expArgsFinal, "_");
-                            let paramSub = buildPairMap(cinfo.typeParams, expArgsFinal);
-                            let implMap: Map String String = mapNew();
-
-                            let effectiveImpls = match impls {
-                                Nil ->
-                                    if (allConceptMethodsHaveDefaults(cinfo)) Nil
-                                    else synthesizeDerivedMethodImpls(ctx, cname, cinfo, expArgsFinal, d.dpos)?,
-                                _ -> impls,
-                            };
-                            let cu = cellNew(effectiveImpls);
-                            while (match cellGet(cu) { Nil -> false, _ -> true }) {
-                                match cellGet(cu) {
-                                    Cons(mi, ru) -> {
-                                        if (!conceptHasMatchingMethod(cinfo.methods, mi.implName)) {
-                                            if (cname == "Eq" && mi.implName == "$op$bang_eq") {
-                                                warnDeprecatedOnce(
-                                                    ctx,
-                                                    mi.implBody.pos,
-                                                    "eq_ne_method",
-                                                    "method '(!=)' in 'instance Eq' is redundant and ignored",
-                                                    "remove 'def (!=)'; '!=' is derived automatically from '=='"
-                                                )
-                                            } else {
-                                                returnPatErr(mi.implBody.pos, "Instance of '" + cname + "' defines unknown method '" + mi.implName + "'")?
-                                            }
-                                        } else ();
-                                        cellSet(cu, ru)
-                                    },
-                                    Nil -> (),
-                                }
-                            };
-                            let cm = cellNew(cinfo.methods);
-                            while (match cellGet(cm) { Nil -> false, _ -> true }) {
-                                match cellGet(cm) {
-                                    Cons((expectedName, expectedScm), rm) -> {
-                                        let resolvedBodyOpt: Option (Form, String) = match findMatchingMethodImpl(effectiveImpls, expectedName) {
-                                            Some(mi) -> Some((mi.implBody, modulePrefixOf(d.ident))),
-                                            None -> match mapGet(cinfo.defaultImpls, expectedName) {
-                                                Some(defBody) -> Some((substFormTypeAnnotations(defBody, paramSub), modulePrefixOf(cname))),
-                                                None -> None,
-                                            },
-                                        };
-                                        match resolvedBodyOpt {
-                                            None -> returnPatErr(d.dpos, "Instance of '" + cname + "' missing method '" + expectedName + "'")?,
-                                            Some((implBodyForm, ownerMod)) -> {
-                                                let mangledFn = "__inst_" + replaceDots(cname) + "_" + mangledArgs + "_" + expectedName;
-                                                mapInsert(implMap, expectedName, mangledFn);
-                                                mapInsert(ctx.defModOwner, mangledFn, ownerMod);
-                                                let instBodyTy = applyExplicitSubst(schemeBody(expectedScm), paramSub);
-                                                let mTvs = cellNew(cellGet(instTvs));
-                                                let cf = cellNew(ftvOrdered(instBodyTy));
-                                                while (match cellGet(cf) { Nil -> false, _ -> true }) {
-                                                    match cellGet(cf) {
-                                                        Cons(fv, rf) -> { cellSet(mTvs, addUniqueStr(cellGet(mTvs), fv)); cellSet(cf, rf) },
-                                                        Nil -> (),
-                                                    }
-                                                };
-                                                let tvList = cellGet(mTvs);
-                                                let mScm = match tvList {
-                                                    Nil -> ScmMono(instBodyTy),
-                                                    _ -> match instCs {
-                                                        Nil -> ScmPoly(tvList, instBodyTy),
-                                                        _ -> ScmPolyConstrained(tvList, instCs, instBodyTy),
-                                                    },
-                                                };
-                                                let bform = MkForm {
-                                                    pos: implBodyForm.pos,
-                                                    ty: implBodyForm.ty,
-                                                    annot: Some(mScm),
-                                                    node: implBodyForm.node,
-                                                };
-                                                cellSet(synthDefsRev, Cons(MkDef {
-                                                    ident: mangledFn,
-                                                    dpos: d.dpos,
-                                                    vis: VisPublic,
-                                                    attrs: Nil,
-                                                    item: ItForm(bform),
-                                                }, cellGet(synthDefsRev)))
-                                            },
-                                        };
-                                        cellSet(cm, rm)
-                                    },
-                                    Nil -> (),
-                                }
-                            };
-
-                            // Coherence / overlap check against all previously registered instances (builtin + user)
-                            checkInstanceOverlap(cellGet(ctx.instanceReg), cname, cinfo, expArgsFinal, d.dpos)?;
-
-                            let instInfo = MkInstanceInfo {
-                                conceptName: cname,
-                                typeParams: cellGet(instTvs),
-                                constraints: instCs,
-                                targetTypes: expArgsFinal,
-                                methodImpls: implMap,
-                            };
-                            cellSet(ctx.instanceReg, Cons(instInfo, cellGet(ctx.instanceReg)));
-                            cellSet(userInstListRev, Cons((instInfo, d.dpos), cellGet(userInstListRev)))
-                        },
+                                cellSet(pendingRev, Cons(PendingInstance {
+                                    piDef: d,
+                                    piConceptName: cname,
+                                    piConceptInfo: cinfo,
+                                    piArgs: expArgsFinal,
+                                    piTvs: cellGet(instTvs),
+                                    piConstraints: instCs,
+                                    piImpls: impls,
+                                }, cellGet(pendingRev)))
+                            },
+                        }
                     },
                     _ -> (),
                 };
+                cellSet(cur4a, r)
+            },
+            Nil -> (),
+        }
+    };
+
+    // Pass 4b: Synthesize concrete/generic method `Def`s & register instances with full visibility
+    let pendingList = listRev(cellGet(pendingRev));
+    let synthDefsRev = cellNew(Nil);
+    let userInstListRev = cellNew(Nil);
+    let cur4 = cellNew(pendingList);
+    while (match cellGet(cur4) { Nil -> false, _ -> true }) {
+        match cellGet(cur4) {
+            Cons(pi, r) -> {
+                let d = pi.piDef;
+                let cname = pi.piConceptName;
+                let cinfo = pi.piConceptInfo;
+                let expArgsFinal = pi.piArgs;
+                let instTvs = pi.piTvs;
+                let instCs = pi.piConstraints;
+                let impls = pi.piImpls;
+
+                let mangledArgs = joinMangledTypes(expArgsFinal, "_");
+                let paramSub = buildPairMap(cinfo.typeParams, expArgsFinal);
+                let implMap: Map String String = mapNew();
+
+                let effectiveImpls = match impls {
+                    Nil ->
+                        if (allConceptMethodsHaveDefaults(cinfo)) Nil
+                        else synthesizeDerivedMethodImpls(ctx, pendingList, cname, cinfo, expArgsFinal, d.dpos)?,
+                    _ -> impls,
+                };
+                let cu = cellNew(effectiveImpls);
+                while (match cellGet(cu) { Nil -> false, _ -> true }) {
+                    match cellGet(cu) {
+                        Cons(mi, ru) -> {
+                            if (!conceptHasMatchingMethod(cinfo.methods, mi.implName)) {
+                                if (cname == "Eq" && mi.implName == "$op$bang_eq") {
+                                    warnDeprecatedOnce(
+                                        ctx,
+                                        mi.implBody.pos,
+                                        "eq_ne_method",
+                                        "method '(!=)' in 'instance Eq' is redundant and ignored",
+                                        "remove 'def (!=)'; '!=' is derived automatically from '=='"
+                                    )
+                                } else {
+                                    returnPatErr(mi.implBody.pos, "Instance of '" + cname + "' defines unknown method '" + mi.implName + "'")?
+                                }
+                            } else ();
+                            cellSet(cu, ru)
+                        },
+                        Nil -> (),
+                    }
+                };
+                let cm = cellNew(cinfo.methods);
+                while (match cellGet(cm) { Nil -> false, _ -> true }) {
+                    match cellGet(cm) {
+                        Cons((expectedName, expectedScm), rm) -> {
+                            let resolvedBodyOpt: Option (Form, String) = match findMatchingMethodImpl(effectiveImpls, expectedName) {
+                                Some(mi) -> Some((mi.implBody, modulePrefixOf(d.ident))),
+                                None -> match mapGet(cinfo.defaultImpls, expectedName) {
+                                    Some(defBody) -> Some((substFormTypeAnnotations(defBody, paramSub), modulePrefixOf(cname))),
+                                    None -> None,
+                                },
+                            };
+                            match resolvedBodyOpt {
+                                None -> returnPatErr(d.dpos, "Instance of '" + cname + "' missing method '" + expectedName + "'")?,
+                                Some((implBodyForm, ownerMod)) -> {
+                                    let mangledFn = "__inst_" + replaceDots(cname) + "_" + mangledArgs + "_" + expectedName;
+                                    mapInsert(implMap, expectedName, mangledFn);
+                                    mapInsert(ctx.defModOwner, mangledFn, ownerMod);
+                                    let instBodyTy = applyExplicitSubst(schemeBody(expectedScm), paramSub);
+                                    let mTvs = cellNew(instTvs);
+                                    let cf = cellNew(ftvOrdered(instBodyTy));
+                                    while (match cellGet(cf) { Nil -> false, _ -> true }) {
+                                        match cellGet(cf) {
+                                            Cons(fv, rf) -> { cellSet(mTvs, addUniqueStr(cellGet(mTvs), fv)); cellSet(cf, rf) },
+                                            Nil -> (),
+                                        }
+                                    };
+                                    let tvList = cellGet(mTvs);
+                                    let mScm = match tvList {
+                                        Nil -> ScmMono(instBodyTy),
+                                        _ -> match instCs {
+                                            Nil -> ScmPoly(tvList, instBodyTy),
+                                            _ -> ScmPolyConstrained(tvList, instCs, instBodyTy),
+                                        },
+                                    };
+                                    let bform = MkForm {
+                                        pos: implBodyForm.pos,
+                                        ty: implBodyForm.ty,
+                                        annot: Some(mScm),
+                                        node: implBodyForm.node,
+                                    };
+                                    cellSet(synthDefsRev, Cons(MkDef {
+                                        ident: mangledFn,
+                                        dpos: d.dpos,
+                                        vis: VisPublic,
+                                        attrs: Nil,
+                                        item: ItForm(bform),
+                                    }, cellGet(synthDefsRev)))
+                                },
+                            };
+                            cellSet(cm, rm)
+                        },
+                        Nil -> (),
+                    }
+                };
+
+                // Coherence / overlap check against all previously registered instances (builtin + user)
+                checkInstanceOverlap(cellGet(ctx.instanceReg), cname, cinfo, expArgsFinal, d.dpos)?;
+
+                let instInfo = MkInstanceInfo {
+                    conceptName: cname,
+                    typeParams: instTvs,
+                    constraints: instCs,
+                    targetTypes: expArgsFinal,
+                    methodImpls: implMap,
+                };
+                cellSet(ctx.instanceReg, Cons(instInfo, cellGet(ctx.instanceReg)));
+                cellSet(userInstListRev, Cons((instInfo, d.dpos), cellGet(userInstListRev)));
                 cellSet(cur4, r)
             },
             Nil -> (),
@@ -2239,7 +2531,7 @@ pub def inferPass4Instances(ctx: InferCtx, rawDefs: List Def): Result (List Def)
                             dischargeSubConstraints(ctx, supers, paramSub, sp, instInfo.constraints, supRes, 0)?;
                             match cellGet(supRes) {
                                 Cons(unmet, _) -> {
-                                    returnPatErr(sp, "Instance '" + instInfo.conceptName + "' is missing superclass instance '" + unmet.wcConcept + "' for (" + joinTypeListStr(unmet.wcArgs) + ")")?;
+                                    returnPatErr(sp, "Instance '" + prettySymbolName(instInfo.conceptName) + "' is missing superclass instance '" + prettySymbolName(unmet.wcConcept) + "' for (" + joinTypeListStr(unmet.wcArgs) + ")")?;
                                     ()
                                 },
                                 Nil -> (),

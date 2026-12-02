@@ -4031,6 +4031,7 @@ def main() -> int:
         print("PASS [e19_verifier_precision_multimod_and_stdlib]")
 
     test_b1_tailrec_contract_loop(geisha, runtime)
+    test_d1_param_pat_verify(geisha, z3_bin)
 
     return 0
 
@@ -4237,6 +4238,66 @@ def test_b1_tailrec_contract_loop(geisha: str, runtime: str) -> None:
                     f"B1 {var_name} assert {tag} expected assert failure, got rc={r_ua_run.returncode}:\nstdout={r_ua_run.stdout}\nstderr={r_ua_run.stderr}"
                 )
         print("PASS [b1_tailrec_contract_loop]: 200k contracted tailrec + 120k std.list (512KiB stack) under --dev and --contracts=check, plus ensures failure")
+
+
+def test_d1_param_pat_verify(geisha: str, z3_bin: str) -> None:
+    """D1: verified def with single-constructor irrefutable parameter pattern destructuring + requires/ensures (incl. result-binder shadowing)."""
+    with tempfile.TemporaryDirectory(prefix="geisha_d1_verify_") as td:
+        d1_ver_src = Path(td) / "d1_param_pat_verify.gsa"
+        d1_ver_src.write_text(
+            "data Point { x: Int, y: Int }\n"
+            "data Path a (a)\n"
+            "data Box (Int)\n"
+            "pub verified def sumPos(Path(a): Path Int, Point { x, y }: Point): Int\n"
+            "    requires a >= 0 && a <= 1000 && x >= 0 && x <= 1000 && y >= 0 && y <= 1000\n"
+            "    ensures r -> r == a + x + y && r >= 0\n"
+            "= a + x + y\n"
+            "pub verified def shadowedOk(Box(x): Box): Int\n"
+            "    requires x == 7\n"
+            "    ensures x -> x == 0\n"
+            "= 0\n"
+            "def main(): Void = ()\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        r_d1_ver = run([geisha, "verify", "--solver", z3_bin, str(d1_ver_src)])
+        assert r_d1_ver.returncode == 0 and "VERIFIED:" in r_d1_ver.stdout and "obligations proved" in r_d1_ver.stdout, (
+            f"D1 param pattern verify failed (rc={r_d1_ver.returncode}):\nstdout={r_d1_ver.stdout}\nstderr={r_d1_ver.stderr}"
+        )
+
+        # P1 #1 regression: `ensures x -> x == 7` must refer to return value `0`, NOT parameter pattern `Box(x)`,
+        # matching the plain-parameter control group `valuePlain(x: Int)`.
+        d1_shadow_bad = Path(td) / "d1_ensures_shadow_bad.gsa"
+        d1_shadow_bad.write_text(
+            "data Box (Int)\n"
+            "verified def value(Box(x): Box): Int\n"
+            "    requires x == 7\n"
+            "    ensures x -> x == 7\n"
+            "= 0\n"
+            "def main(): Void = ()\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        r_shadow_bad = run([geisha, "verify", "--solver", z3_bin, str(d1_shadow_bad)])
+        assert r_shadow_bad.returncode != 0, (
+            f"expected Z3 to reject shadowed ensures on Box(x), got rc=0:\nstdout={r_shadow_bad.stdout}\nstderr={r_shadow_bad.stderr}"
+        )
+
+        d1_plain_bad = Path(td) / "d1_ensures_plain_bad.gsa"
+        d1_plain_bad.write_text(
+            "verified def valuePlain(x: Int): Int\n"
+            "    requires x == 7\n"
+            "    ensures x -> x == 7\n"
+            "= 0\n"
+            "def main(): Void = ()\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        r_plain_bad = run([geisha, "verify", "--solver", z3_bin, str(d1_plain_bad)])
+        assert r_plain_bad.returncode != 0, (
+            f"expected Z3 to reject plain-param control ensures, got rc=0:\nstdout={r_plain_bad.stdout}\nstderr={r_plain_bad.stderr}"
+        )
+        print("PASS [d1_param_pat_verify]: Z3 proved valid destructured contracts and rejected ensures-shadowing on both Box(x) and plain x")
 
 
 if __name__ == "__main__":

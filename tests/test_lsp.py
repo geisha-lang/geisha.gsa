@@ -1938,6 +1938,194 @@ def main() -> int:
         res_w = subprocess.run([abs_geisha_bin, "run", str(run_w_dir / "main.gsa")], cwd=str(run_w_dir), env=run_env, capture_output=True, text=True, timeout=60)
         assert res_w.returncode == 0 and res_w.stdout.strip() == "10", f"w failed: rc={res_w.returncode} stdout={res_w.stdout!r} stderr={res_w.stderr!r}"
 
+        # (x) Irrefutable parameter pattern destructuring: hover, definition, inlayHint (no `$pat$`), and rename
+        x_dir = root / "param_pat_lsp"
+        x_dir.mkdir(parents=True)
+        x_path = x_dir / "main.gsa"
+        x_src = (
+            "use std.str.intToStr\n"
+            "data Path a (a)\n"
+            "data Point { x: Int, y: Int }\n"
+            "def combine(Path(uid): Path Int, Point { x, y }: Point, scale: Int): Int =\n"
+            "    (uid + x + y) * scale\n"
+            "def main(): Void = printLn(intToStr(combine(Path(10), Point { x: 2, y: 3 }, 4)))\n"
+        )
+        x_path.write_text(x_src, encoding="utf-8")
+        x_uri = path_to_uri(x_path)
+        client.notifications.clear()
+        client.notify("textDocument/didOpen", {"textDocument": {"uri": x_uri, "languageId": "geisha", "version": 1, "text": x_src}})
+        assert client.wait_diag_for(x_uri) == []
+        # Hover on `uid` in body resolves its binding
+        hov_uid = client.request("textDocument/hover", {
+            "textDocument": {"uri": x_uri},
+            "position": {"line": 4, "character": 6},
+        })
+        assert hov_uid.get("result") is not None, f"expected hover on pattern-bound param `uid`: {hov_uid}"
+        # Go-to-definition from `scale` in body jumps to `scale` in param list (after pattern params!)
+        def_scale = client.request("textDocument/definition", {
+            "textDocument": {"uri": x_uri},
+            "position": {"line": 4, "character": 21},
+        })
+        def_res = def_scale.get("result")
+        def_loc = def_res[0] if isinstance(def_res, list) else def_res
+        assert def_loc and def_loc["range"]["start"]["line"] == 3, f"expected definition on param after pattern params: {def_scale}"
+        # Inlay hints on call `combine(Path(10), Point { x: 2, y: 3 }, 4)` must NOT leak `$pat$`
+        ih_x = client.request("textDocument/inlayHint", {
+            "textDocument": {"uri": x_uri},
+            "range": {"start": {"line": 0, "character": 0}, "end": {"line": 6, "character": 0}},
+        })
+        ih_labels = [h.get("label", "") for h in (ih_x.get("result") or [])]
+        assert not any("$pat$" in str(lbl) for lbl in ih_labels), f"inlay hints leaked synthetic $pat$ name: {ih_labels}"
+        assert any(str(lbl) == "scale:" for lbl in ih_labels), f"expected inlay hint for plain param `scale:` after pattern params: {ih_labels}"
+        # Rename `uid` inside `Path(uid)` updates both pattern and body
+        ren_uid = client.request("textDocument/rename", {
+            "textDocument": {"uri": x_uri},
+            "position": {"line": 4, "character": 6},
+            "newName": "userId",
+        })
+        assert "result" in ren_uid, f"expected rename on pattern param `uid` to succeed: {ren_uid}"
+        new_x = apply_edits(x_src, ren_uid["result"]["changes"][x_uri])
+        assert "Path(userId): Path Int" in new_x and "(userId + x + y) * scale" in new_x, f"unexpected pattern param rename result: {new_x!r}"
+
+        # (y) Constructor references & rename inside direct and nested parameter patterns (P2 #6)
+        y_dir = root / "param_pat_ctor_lsp"
+        y_dir.mkdir(parents=True)
+        y_path = y_dir / "main.gsa"
+        y_src = (
+            "use std.str.intToStr\n"
+            "data Box { Wrap(Int) }\n"
+            "data Outer { Out(Box) }\n"
+            "def score(Wrap(v): Box): Int = v\n"
+            "def deepScore(Out(Wrap(v)): Outer): Int = v * 2\n"
+            "def main(): Void = printLn(intToStr(score(Wrap(10)) + deepScore(Out(Wrap(5)))))\n"
+        )
+        y_path.write_text(y_src, encoding="utf-8")
+        y_uri = path_to_uri(y_path)
+        client.notifications.clear()
+        client.notify("textDocument/didOpen", {"textDocument": {"uri": y_uri, "languageId": "geisha", "version": 1, "text": y_src}})
+        assert client.wait_diag_for(y_uri) == []
+        wrap_col = "data Box { Wrap(Int) }".index("Wrap")
+        refs_wrap = client.request("textDocument/references", {
+            "textDocument": {"uri": y_uri},
+            "position": {"line": 1, "character": wrap_col},
+            "context": {"includeDeclaration": True},
+        })
+        ref_lines = sorted(r["range"]["start"]["line"] for r in (refs_wrap.get("result") or []))
+        assert 3 in ref_lines and 4 in ref_lines, f"expected Wrap references in direct (line 3) and nested (line 4) param patterns, got lines {ref_lines}: {refs_wrap}"
+        ren_wrap = client.request("textDocument/rename", {
+            "textDocument": {"uri": y_uri},
+            "position": {"line": 1, "character": wrap_col},
+            "newName": "Pack",
+        })
+        assert "result" in ren_wrap, f"expected Wrap constructor rename to succeed: {ren_wrap}"
+        new_y = apply_edits(y_src, ren_wrap["result"]["changes"][y_uri])
+        assert "data Box { Pack(Int) }" in new_y, f"missing renamed decl: {new_y!r}"
+        assert "def score(Pack(v): Box): Int = v" in new_y, f"missing renamed direct param pattern ctor: {new_y!r}"
+        assert "def deepScore(Out(Pack(v)): Outer): Int = v * 2" in new_y, f"missing renamed nested param pattern ctor: {new_y!r}"
+        assert "score(Pack(10)) + deepScore(Out(Pack(5)))" in new_y, f"missing renamed call-site ctors: {new_y!r}"
+        run_y_dir = root / "run_param_pat_ctor_rename"
+        run_y_dir.mkdir(parents=True)
+        (run_y_dir / "main.gsa").write_text(new_y, encoding="utf-8")
+        res_y = subprocess.run([abs_geisha_bin, "run", str(run_y_dir / "main.gsa")], cwd=str(run_y_dir), env=run_env, capture_output=True, text=True, timeout=60)
+        assert res_y.returncode == 0 and res_y.stdout.strip() == "20", f"renamed param-pat ctor failed to run: rc={res_y.returncode} stdout={res_y.stdout!r} stderr={res_y.stderr!r}"
+
+        # (z) Shadowed `ensures x -> x >= 0` binder with destructured `Box(x): Box`: definition + rename + `geisha check` (Round 2 P2 #5)
+        z_dir = root / "ensures_shadow_lsp"
+        z_dir.mkdir(parents=True)
+        z_path = z_dir / "main.gsa"
+        z_src = (
+            "data Box (Int)\n"
+            "def value(Box(x): Box): Int\n"
+            "    ensures x -> x >= 0\n"
+            "= 0\n"
+            "def main(): Void = { let _ = value(Box(7)); () }\n"
+        )
+        z_path.write_text(z_src, encoding="utf-8")
+        z_uri = path_to_uri(z_path)
+        client.notifications.clear()
+        client.notify("textDocument/didOpen", {"textDocument": {"uri": z_uri, "languageId": "geisha", "version": 1, "text": z_src}})
+        assert client.wait_diag_for(z_uri) == []
+        ens_line = "    ensures x -> x >= 0"
+        lhs_x_col = ens_line.index("x ->")
+        rhs_x_col = ens_line.index("x >= 0")
+        def_ens = client.request("textDocument/definition", {
+            "textDocument": {"uri": z_uri},
+            "position": {"line": 2, "character": rhs_x_col},
+        })
+        def_ens_res = def_ens.get("result")
+        def_ens_loc = def_ens_res[0] if isinstance(def_ens_res, list) else def_ens_res
+        assert def_ens_loc and def_ens_loc["range"]["start"]["line"] == 2 and def_ens_loc["range"]["start"]["character"] == lhs_x_col, (
+            f"expected definition on ensures RHS `x` to jump to LHS binder at col {lhs_x_col}, got: {def_ens}"
+        )
+        ren_ens = client.request("textDocument/rename", {
+            "textDocument": {"uri": z_uri},
+            "position": {"line": 2, "character": rhs_x_col},
+            "newName": "out",
+        })
+        assert "result" in ren_ens, f"expected rename on ensures RHS `x` to succeed: {ren_ens}"
+        new_z = apply_edits(z_src, ren_ens["result"]["changes"][z_uri])
+        assert "def value(Box(x): Box): Int" in new_z, f"parameter `Box(x)` should stay untouched: {new_z!r}"
+        assert "    ensures out -> out >= 0" in new_z, f"both sides of `ensures x -> x >= 0` must rename to `out`: {new_z!r}"
+        chk_z_dir = root / "check_ensures_shadow_rename"
+        chk_z_dir.mkdir(parents=True)
+        (chk_z_dir / "main.gsa").write_text(new_z, encoding="utf-8")
+        res_z = subprocess.run([abs_geisha_bin, "check", str(chk_z_dir / "main.gsa")], cwd=str(chk_z_dir), env=run_env, capture_output=True, text=True, timeout=60)
+        assert res_z.returncode == 0, f"renamed shadowed ensures file failed `geisha check`: rc={res_z.returncode} stdout={res_z.stdout!r} stderr={res_z.stderr!r}"
+
+        # Second chained definition + rename after updating document (`ensures out -> out >= 0` -> `finalOut`, Round 3 P2 #3)
+        client.notifications.clear()
+        client.notify("textDocument/didChange", {
+            "textDocument": {"uri": z_uri, "version": 2},
+            "contentChanges": [{"text": new_z}],
+        })
+        assert client.wait_diag_for(z_uri) == []
+        ens_line2 = "    ensures out -> out >= 0"
+        lhs_out_col = ens_line2.index("out ->")
+        rhs_out_col = ens_line2.index("out >= 0")
+        def_ens2 = client.request("textDocument/definition", {
+            "textDocument": {"uri": z_uri},
+            "position": {"line": 2, "character": rhs_out_col},
+        })
+        def_ens2_res = def_ens2.get("result")
+        def_ens2_loc = def_ens2_res[0] if isinstance(def_ens2_res, list) else def_ens2_res
+        assert def_ens2_loc and def_ens2_loc["range"]["start"]["line"] == 2 and def_ens2_loc["range"]["start"]["character"] == lhs_out_col, (
+            f"expected 2nd definition on non-shadowed ensures RHS `out` to jump to LHS binder at col {lhs_out_col}, got: {def_ens2}"
+        )
+        ren_ens2 = client.request("textDocument/rename", {
+            "textDocument": {"uri": z_uri},
+            "position": {"line": 2, "character": rhs_out_col},
+            "newName": "finalOut",
+        })
+        assert "result" in ren_ens2, f"expected 2nd chained rename on `out` to succeed: {ren_ens2}"
+        new_z2 = apply_edits(new_z, ren_ens2["result"]["changes"][z_uri])
+        assert "def value(Box(x): Box): Int" in new_z2, f"parameter `Box(x)` should stay untouched on 2nd rename: {new_z2!r}"
+        assert "    ensures finalOut -> finalOut >= 0" in new_z2, f"2nd rename must update both sides of `ensures out -> out >= 0`: {new_z2!r}"
+        (chk_z_dir / "main.gsa").write_text(new_z2, encoding="utf-8")
+        res_z2 = subprocess.run([abs_geisha_bin, "check", str(chk_z_dir / "main.gsa")], cwd=str(chk_z_dir), env=run_env, capture_output=True, text=True, timeout=60)
+        assert res_z2.returncode == 0, f"2nd renamed ensures file failed `geisha check`: rc={res_z2.returncode} stdout={res_z2.stdout!r} stderr={res_z2.stderr!r}"
+
+        # (aa) LSP hover on `(KnownLabel l) => ...` must render `(KnownLabel l)` without leaking `$builtin.` (Round 5 P2 #2)
+        aa_dir = root / "knownlabel_hover_lsp"
+        aa_dir.mkdir(parents=True)
+        aa_path = aa_dir / "main.gsa"
+        aa_src = (
+            "pub def (KnownLabel l) => labelOf(f: Field l Int): String = fieldName(f)\n"
+            "def main(): Void = ()\n"
+        )
+        aa_path.write_text(aa_src, encoding="utf-8")
+        aa_uri = path_to_uri(aa_path)
+        client.notifications.clear()
+        client.notify("textDocument/didOpen", {"textDocument": {"uri": aa_uri, "languageId": "geisha", "version": 1, "text": aa_src}})
+        assert client.wait_diag_for(aa_uri) == []
+        hov_kl = client.request("textDocument/hover", {
+            "textDocument": {"uri": aa_uri},
+            "position": {"line": 0, "character": aa_src.index("labelOf")},
+        })
+        hov_kl_text = str(((hov_kl.get("result") or {}).get("contents") or ""))
+        assert "(KnownLabel l)" in hov_kl_text and "$builtin." not in hov_kl_text, (
+            f"expected hover with `(KnownLabel l)` and no `$builtin.` leak, got: {hov_kl}"
+        )
+
         # 12. shutdown -> requests return -32600; exit -> rc == 0
         shut = client.request("shutdown")
         assert shut["result"] is None

@@ -898,6 +898,11 @@ def foldBlockItems(s: GsCursor, blockSp: Span, items: List BlockStmtItem): GsRes
     _ -> failSpanMsg(s, blockSp, "Last item in a block must be an expression"),
 }
 
+data ParsedFnParam {
+    FnParamVar(VarDecl),
+    FnParamPat(Span, Pattern, Scheme),
+}
+
 def parseVarDecl(s: GsCursor): GsResult VarDecl = {
     let name = parseIdent(s)?;
     if (tryEatSym(s, ":")) {
@@ -910,9 +915,181 @@ def parseVarDecl(s: GsCursor): GsResult VarDecl = {
 def parseParamSeq(s: GsCursor): GsResult (List VarDecl) =
     sepEndBy(parseVarDecl, skipTok(TkComma))(s)
 
-def parseLambdaHeader(s: GsCursor): GsResult (Span, List VarDecl, Option Type) = {
+def isSimpleParamStart(s: GsCursor): Bool = match peekTok(s) {
+    Some(e) -> match e.kind {
+        TkIdent(name) ->
+            if (name == "_" || (strLen(name) > 0 && !isUpperByte(strByteAt(name, 0)))) true
+            else match peekNthTok(s, 1) {
+                Some(t1) -> match t1.kind {
+                    TkLParen -> false,
+                    TkLBrace -> false,
+                    _ -> true,
+                },
+                None -> true,
+            },
+        _ -> false,
+    },
+    None -> false,
+}
+
+def parseFnParam(s: GsCursor): GsResult ParsedFnParam =
+    if (isSimpleParamStart(s)) {
+        let vd = parseVarDecl(s)?;
+        Ok(FnParamVar(vd))
+    } else {
+        let pStart = curAstSpan(s);
+        let pat = parsePatternCur(s)?;
+        let patSp = toAstSpan(spanFrom(s, pStart.start));
+        let vscm =
+            if (tryEatSym(s, ":")) {
+                commit(s);
+                ScmMono(parseTypeExprCur(s)?)
+            } else ScmSlot;
+        match pat {
+            PatVar(nm, _) -> Ok(FnParamVar(MkVarDecl { vname: nm, vscm: vscm })),
+            PatWild -> Ok(FnParamVar(MkVarDecl { vname: "_", vscm: vscm })),
+            _ -> Ok(FnParamPat(patSp, pat, vscm)),
+        }
+    }
+
+def parseFnParamSeq(s: GsCursor): GsResult (List ParsedFnParam) =
+    sepEndBy(parseFnParam, skipTok(TkComma))(s)
+
+def materializeFnParams(
+    freshId: Cell Int,
+    rawPs: List ParsedFnParam,
+    keepSchemes: Bool
+): (List VarDecl, List (String, Span, Pattern)) = {
+    let vdsRev = cellNew(Nil);
+    let patsRev = cellNew(Nil);
+    let cur = cellNew(rawPs);
+    while (match cellGet(cur) { Nil -> false, _ -> true }) {
+        match cellGet(cur) {
+            Cons(fp, r) -> {
+                match fp {
+                    FnParamVar(vd) -> {
+                        let outVd = if (keepSchemes) vd else MkVarDecl { vname: vd.vname, vscm: ScmSlot };
+                        cellSet(vdsRev, Cons(outVd, cellGet(vdsRev)))
+                    },
+                    FnParamPat(patSp, pat, vscm) -> {
+                        let id = cellGet(freshId) + 1;
+                        cellSet(freshId, id);
+                        let synthName = "$pat$" + intToStr(id);
+                        let outScm = if (keepSchemes) vscm else ScmSlot;
+                        cellSet(vdsRev, Cons(MkVarDecl { vname: synthName, vscm: outScm }, cellGet(vdsRev)));
+                        cellSet(patsRev, Cons((synthName, patSp, pat), cellGet(patsRev)))
+                    },
+                };
+                cellSet(cur, r)
+            },
+            Nil -> (),
+        }
+    };
+    (listRev(cellGet(vdsRev)), listRev(cellGet(patsRev)))
+}
+
+def wrapFormWithParamPats(patBinds: List (String, Span, Pattern), body: Form): Form = {
+    let acc = cellNew(body);
+    let cur = cellNew(listRev(patBinds));
+    while (match cellGet(cur) { Nil -> false, _ -> true }) {
+        match cellGet(cur) {
+            Cons((synthName, patSp, pat), r) -> {
+                let inner = cellGet(acc);
+                let scrut = mkForm(patSp, ExVar(synthName));
+                let arm = MkMatchArm { pat: pat, guard: None, body: inner };
+                cellSet(acc, mkForm(unionSpan(patSp, inner.pos), ExMatch(scrut, [arm])));
+                cellSet(cur, r)
+            },
+            Nil -> (),
+        }
+    };
+    cellGet(acc)
+}
+
+def wrapSpanFormsWithParamPats(patBinds: List (String, Span, Pattern), fs: List (Span, Form)): List (Span, Form) = match fs {
+    Nil -> Nil,
+    Cons((sp, f), r) -> Cons((sp, wrapFormWithParamPats(patBinds, f)), wrapSpanFormsWithParamPats(patBinds, r)),
+}
+
+def patBindsName(p: Pattern, name: String): Bool = match p {
+    PatWild -> false,
+    PatLit(_) -> false,
+    PatVar(v, _) -> v == name,
+    PatTuple(ps) -> patListBindsName(ps, name),
+    PatCtor(_, ps) -> patListBindsName(ps, name),
+    PatStruct(_, fs) -> structPatFieldsBindName(fs, name),
+}
+
+def patListBindsName(ps: List Pattern, name: String): Bool = match ps {
+    Nil -> false,
+    Cons(p, r) -> if (patBindsName(p, name)) true else patListBindsName(r, name),
+}
+
+def structPatFieldsBindName(fs: List (String, Pattern, Span, Bool), name: String): Bool = match fs {
+    Nil -> false,
+    Cons((_, p, _, _), r) -> if (patBindsName(p, name)) true else structPatFieldsBindName(r, name),
+}
+
+def paramPatBindsName(patBinds: List (String, Span, Pattern), name: String): Bool = match patBinds {
+    Nil -> false,
+    Cons((_, _, p), r) -> if (patBindsName(p, name)) true else paramPatBindsName(r, name),
+}
+
+def wrapEnsuresWithParamPats(freshId: Cell Int, patBinds: List (String, Span, Pattern), es: List EnsuresClause): List EnsuresClause = match es {
+    Nil -> Nil,
+    Cons(ec, r) -> {
+        let nextEc = match ec.ecBind {
+            Some(resName) if (paramPatBindsName(patBinds, resName)) -> {
+                let id = cellGet(freshId);
+                cellSet(freshId, id + 1);
+                let freshRes = "$ens_res$" + intToStr(id);
+                let bindSp = if (ec.ecBindSpan.end > ec.ecBindSpan.start) ec.ecBindSpan else ec.ecSpan;
+                let rhsSp = MkSpan { fileId: bindSp.fileId, start: bindSp.end, end: bindSp.end };
+                let rebindExpr = mkForm(
+                    unionSpan(bindSp, ec.ecExpr.pos),
+                    ExLet(
+                        MkVarDecl { vname: resName, vscm: ScmSlot },
+                        mkForm(rhsSp, ExVar(freshRes)),
+                        ec.ecExpr
+                    )
+                );
+                MkEnsuresClause {
+                    ecBind: Some(freshRes),
+                    ecBindSpan: ec.ecBindSpan,
+                    ecSpan: ec.ecSpan,
+                    ecExpr: wrapFormWithParamPats(patBinds, rebindExpr),
+                }
+            },
+            _ -> MkEnsuresClause {
+                ecBind: ec.ecBind,
+                ecBindSpan: ec.ecBindSpan,
+                ecSpan: ec.ecSpan,
+                ecExpr: wrapFormWithParamPats(patBinds, ec.ecExpr),
+            },
+        };
+        Cons(nextEc, wrapEnsuresWithParamPats(freshId, patBinds, r))
+    },
+}
+
+def wrapBodyAndContractWithParamPats(freshId: Cell Int, patBinds: List (String, Span, Pattern), fc: FnContract, rawBody: Form): Form =
+    match patBinds {
+        Nil -> wrapFnContractBody(fc, rawBody),
+        _ ->
+            if (!hasFnContract(fc)) wrapFormWithParamPats(patBinds, rawBody)
+            else {
+                let wrappedBody = wrapFormWithParamPats(patBinds, rawBody);
+                let wrappedFc = MkFnContract {
+                    fcRequires: wrapSpanFormsWithParamPats(patBinds, fc.fcRequires),
+                    fcEnsures: wrapEnsuresWithParamPats(freshId, patBinds, fc.fcEnsures),
+                    fcDecreases: wrapSpanFormsWithParamPats(patBinds, fc.fcDecreases),
+                };
+                mkForm(wrappedBody.pos, ExContract(wrappedFc, wrappedBody))
+            },
+    }
+
+def parseLambdaHeader(s: GsCursor): GsResult (Span, List ParsedFnParam, Option Type) = {
     let openSp = toAstSpan(eatTok(s, TkLParen)?);
-    let ps = parseParamSeq(s)?;
+    let ps = parseFnParamSeq(s)?;
     let _ = eatTok(s, TkRParen)?;
     let retOpt =
         if (tryEatSym(s, ":")) Some(parseTypeExprCur(s)?)
@@ -1222,10 +1399,12 @@ def parseAtomExpr(s: GsCursor, freshId: Cell Int): GsResult Form = match peekTok
             TkLParen -> {
                 let lamHdrOpt = opt(backtrack(parseLambdaHeader))(s)?;
                 match lamHdrOpt {
-                    Some((openSp, ps, retOpt)) -> {
+                    Some((openSp, rawPs, retOpt)) -> {
                         commit(s);
-                        let body: Form = parseExprCur(s, freshId)?;
-                        Ok(mkForm(unionSpan(openSp, body.pos), ExAbs(ps, retOpt, body)))
+                        let (ps, patBinds) = materializeFnParams(freshId, rawPs, true);
+                        let rawBody: Form = parseExprCur(s, freshId)?;
+                        let body = wrapFormWithParamPats(patBinds, rawBody);
+                        Ok(mkForm(unionSpan(openSp, rawBody.pos), ExAbs(ps, retOpt, body)))
                     },
                     None -> {
                         let openSp = toAstSpan(bumpTok(s)?.span);
@@ -1547,10 +1726,10 @@ def parseExternParamNamed(s: GsCursor): GsResult Type = {
 def parseExternParam(s: GsCursor): GsResult Type =
     (backtrack(parseExternParamNamed) <|> parseTypeExprCur)(s)
 
-def parseEnsuresBindArrow(s: GsCursor): GsResult String = {
-    let rname = parseIdent(s)?;
+def parseEnsuresBindArrow(s: GsCursor): GsResult (Span, String) = {
+    let (bsp, rname) = parseIdentSpan(s)?;
     let _ = eatSym(s, "->")?;
-    Ok(rname)
+    Ok((bsp, rname))
 }
 
 def parseFnContractLoop(
@@ -1568,9 +1747,9 @@ def parseFnContractLoop(
     } else if (atTok(s, TkIdent("ensures"))) {
         let kwSp = toAstSpan(bumpTok(s)?.span);
         commit(s);
-        let bindOpt =
+        let (bindOpt, bindSp) =
             if (tryEatSym(s, "|")) {
-                let rname = parseIdent(s)?;
+                let (bsp, rname) = parseIdentSpan(s)?;
                 let _ = eatSym(s, "|")?;
                 diagEmitWarn(formatSpanWarnHint(
                     "deprecated",
@@ -1578,10 +1757,13 @@ def parseFnContractLoop(
                     "Rust-style 'ensures |" + rname + "| ...' binder syntax is deprecated",
                     "use 'ensures " + rname + " -> ...' instead"
                 ));
-                Some(rname)
-            } else opt(backtrack(parseEnsuresBindArrow))(s)?;
+                (Some(rname), bsp)
+            } else match opt(backtrack(parseEnsuresBindArrow))(s)? {
+                Some((bsp, rname)) -> (Some(rname), bsp),
+                None -> (None, emptySpan()),
+            };
         let ensE = parseExprCur(s, freshId)?;
-        let clause = MkEnsuresClause { ecBind: bindOpt, ecSpan: unionSpan(kwSp, ensE.pos), ecExpr: ensE };
+        let clause = MkEnsuresClause { ecBind: bindOpt, ecBindSpan: bindSp, ecSpan: unionSpan(kwSp, ensE.pos), ecExpr: ensE };
         parseFnContractLoop(s, freshId, reqRev, Cons(clause, ensRev), decRev)
     } else if (atTok(s, TkIdent("decreases"))) {
         let kwSp = toAstSpan(bumpTok(s)?.span);
@@ -1632,12 +1814,13 @@ def parseFormDefBody(s: GsCursor, freshId: Cell Int, vis: Visibility, startSp: S
     let prefixCs = optOr(backtrack(parseConstraintPrefix), Nil)(s)?;
     let name = parseCallableIdent(s)?;
     if (atTok(s, TkLParen)) {
-        let ps = between(tok(TkLParen), tok(TkRParen), parseParamSeq)(s)?;
+        let rawPs = between(tok(TkLParen), tok(TkRParen), parseFnParamSeq)(s)?;
+        let (ps, patBinds) = materializeFnParams(freshId, rawPs, true);
         let retScmOpt = if (tryEatSym(s, ":")) Some(parseTypeSchemeCur(s)?) else None;
         let fc = parseFnContractLoop(s, freshId, Nil, Nil, Nil)?;
         let _ = eatSym(s, "=")?;
         let rawBody = parseExprCur(s, freshId)?;
-        let body = wrapFnContractBody(fc, rawBody);
+        let body = wrapBodyAndContractWithParamPats(freshId, patBinds, fc, rawBody);
         let (retTy, fnScmAnn) = match prefixCs {
             Nil -> match retScmOpt {
                 Some(ScmMono(t)) -> (Some(t), None),
@@ -1673,7 +1856,7 @@ def parseFormDefBody(s: GsCursor, freshId: Cell Int, vis: Visibility, startSp: S
                 },
             },
         };
-        let form = MkForm { pos: rawBody.pos, ty: ScmSlot, annot: fnScmAnn, node: ExAbs(ps, retTy, body) };
+        let form = MkForm { pos: unionSpan(body.pos, rawBody.pos), ty: ScmSlot, annot: fnScmAnn, node: ExAbs(ps, retTy, body) };
         Ok(MkDef { ident: name, dpos: unionSpan(startSp, rawBody.pos), vis: vis, attrs: Nil, item: ItForm(form) })
     } else {
         let valAnn0 = if (tryEatSym(s, ":")) Some(parseTypeSchemeCur(s)?) else None;
@@ -1797,14 +1980,14 @@ def parseDataDefBody(
     Ok((MkDef { ident: dname, dpos: fullSp, vis: vis, attrs: attrs, item: ItAlg(tparams, variants) }, extraItems))
 }
 
-def parseExternExportHeader(s: GsCursor, freshId: Cell Int): GsResult (String, List VarDecl, Option Scheme, FnContract) = {
+def parseExternExportHeader(s: GsCursor, freshId: Cell Int): GsResult (String, List ParsedFnParam, Option Scheme, FnContract) = {
     let _ = eatTok(s, TkDef)?;
     let name = parseCallableIdent(s)?;
-    let ps = between(tok(TkLParen), tok(TkRParen), parseParamSeq)(s)?;
+    let rawPs = between(tok(TkLParen), tok(TkRParen), parseFnParamSeq)(s)?;
     let retScmOpt = if (tryEatSym(s, ":")) Some(parseTypeSchemeCur(s)?) else None;
     let fc = parseFnContractLoop(s, freshId, Nil, Nil, Nil)?;
     let _ = eatSym(s, "=")?;
-    Ok((name, ps, retScmOpt, fc))
+    Ok((name, rawPs, retScmOpt, fc))
 }
 
 def parseExternModsLoop(s: GsCursor, isNoAlloc: Bool, isFnPtr: Bool): GsResult (Bool, Bool) =
@@ -1819,21 +2002,41 @@ def parseForwardDecl(s: GsCursor): GsResult (String, Scheme) = {
     Ok((fname, scm))
 }
 
-def parseConceptParamNamed(s: GsCursor): GsResult (Option String, Type) = {
-    let nm = parseIdent(s)?;
-    let _ = eatSym(s, ":")?;
-    commit(s);
-    let ty = parseTypeExprCur(s)?;
-    Ok((Some(nm), ty))
-}
+def parseConceptParamNamed(s: GsCursor): GsResult (Option ParsedFnParam, Type) =
+    if (isSimpleParamStart(s)) {
+        let nm = parseIdent(s)?;
+        let _ = eatSym(s, ":")?;
+        commit(s);
+        let ty = parseTypeExprCur(s)?;
+        Ok((Some(FnParamVar(MkVarDecl { vname: nm, vscm: ScmMono(ty) })), ty))
+    } else {
+        let pStart = curAstSpan(s);
+        let pat = parsePatternCur(s)?;
+        let patSp = toAstSpan(spanFrom(s, pStart.start));
+        let _ = eatSym(s, ":")?;
+        commit(s);
+        let ty = parseTypeExprCur(s)?;
+        let fp = match pat {
+            PatVar(nm, _) -> FnParamVar(MkVarDecl { vname: nm, vscm: ScmMono(ty) }),
+            PatWild -> FnParamVar(MkVarDecl { vname: "_", vscm: ScmMono(ty) }),
+            _ -> FnParamPat(patSp, pat, ScmMono(ty)),
+        };
+        Ok((Some(fp), ty))
+    }
 
-def parseConceptParamUnnamed(s: GsCursor): GsResult (Option String, Type) = {
+def parseConceptParamUnnamed(s: GsCursor): GsResult (Option ParsedFnParam, Type) = {
     let ty = parseTypeExprCur(s)?;
     Ok((None, ty))
 }
 
-def parseConceptParam(s: GsCursor): GsResult (Option String, Type) =
+def parseConceptParam(s: GsCursor): GsResult (Option ParsedFnParam, Type) =
     (backtrack(parseConceptParamNamed) <|> parseConceptParamUnnamed)(s)
+
+def findFirstFnParamPatSpan(ps: List ParsedFnParam): Option Span = match ps {
+    Nil -> None,
+    Cons(FnParamPat(sp, _, _), _) -> Some(sp),
+    Cons(_, r) -> findFirstFnParamPatSpan(r),
+}
 
 def parseConceptMethodsLoop(s: GsCursor, freshId: Cell Int, accRev: List MethodDecl): GsResult (List MethodDecl) = {
     skipSemis(s)?;
@@ -1846,15 +2049,15 @@ def parseConceptMethodsLoop(s: GsCursor, freshId: Cell Int, accRev: List MethodD
         let rawParams = between(tok(TkLParen), tok(TkRParen), sepEndBy(parseConceptParam, skipTok(TkComma)))(s)?;
         let retTy = if (tryEatSym(s, ":")) parseTypeExprCur(s)? else TyVoid;
         let ptysRev = cellNew(Nil);
-        let pDeclsRev = cellNew(Nil);
+        let rawFnParamsRev = cellNew(Nil);
         let allNamed = cellNew(true);
         let curP = cellNew(rawParams);
         while (match cellGet(curP) { Nil -> false, _ -> true }) {
             match cellGet(curP) {
-                Cons((nmOpt, ty), rp) -> {
+                Cons((fpOpt, ty), rp) -> {
                     cellSet(ptysRev, Cons(ty, cellGet(ptysRev)));
-                    match nmOpt {
-                        Some(nm) -> cellSet(pDeclsRev, Cons(MkVarDecl { vname: nm, vscm: ScmSlot }, cellGet(pDeclsRev))),
+                    match fpOpt {
+                        Some(fp) -> cellSet(rawFnParamsRev, Cons(fp, cellGet(rawFnParamsRev))),
                         None -> cellSet(allNamed, false),
                     };
                     cellSet(curP, rp)
@@ -1874,15 +2077,27 @@ def parseConceptMethodsLoop(s: GsCursor, freshId: Cell Int, accRev: List MethodD
                     let _ = failSpanMsg(s, mSp, "default concept method parameters must be named with explicit types")?;
                     None
                 } else {
+                    let (pDecls, patBinds) = materializeFnParams(freshId, listRev(cellGet(rawFnParamsRev)), false);
                     let rawMBody = parseExprCur(s, freshId)?;
-                    let mbody = wrapFnContractBody(mfc, rawMBody);
-                    Some(mkForm(unionSpan(mSp, rawMBody.pos), ExAbs(listRev(cellGet(pDeclsRev)), None, mbody)))
+                    let mbody = wrapBodyAndContractWithParamPats(freshId, patBinds, mfc, rawMBody);
+                    Some(mkForm(unionSpan(mSp, rawMBody.pos), ExAbs(pDecls, None, mbody)))
                 }
             } else {
                 if (hasFnContract(mfc)) {
                     let _ = failSpanMsg(s, mSp, "expected '=' after contract on default concept method")?;
                     None
-                } else None
+                } else match findFirstFnParamPatSpan(listRev(cellGet(rawFnParamsRev))) {
+                    Some(patSp) -> {
+                        let _ = failSpanMsgHint(
+                            s,
+                            patSp,
+                            "pattern parameter is not allowed in a concept method declaration without a default body",
+                            "use a plain parameter name (e.g. `x: T`), or provide a default implementation with `= ...`"
+                        )?;
+                        None
+                    },
+                    None -> None,
+                }
             };
         let _ = tryEatTok(s, TkComma);
         skipSemis(s)?;
@@ -1905,12 +2120,13 @@ def parseInstanceImplsLoop(s: GsCursor, freshId: Cell Int, accRev: List MethodIm
         let mSp = toAstSpan(bumpTok(s)?.span);
         commit(s);
         let mname = parseCallableIdent(s)?;
-        let mps = between(tok(TkLParen), tok(TkRParen), parseParamSeq)(s)?;
+        let rawMps = between(tok(TkLParen), tok(TkRParen), parseFnParamSeq)(s)?;
+        let (mps, patBinds) = materializeFnParams(freshId, rawMps, true);
         let mret = if (tryEatSym(s, ":")) Some(parseTypeExprCur(s)?) else None;
         let mfc = parseFnContractLoop(s, freshId, Nil, Nil, Nil)?;
         let _ = eatSym(s, "=")?;
         let rawMBody = parseExprCur(s, freshId)?;
-        let mbody = wrapFnContractBody(mfc, rawMBody);
+        let mbody = wrapBodyAndContractWithParamPats(freshId, patBinds, mfc, rawMBody);
         let lam = mkForm(unionSpan(mSp, rawMBody.pos), ExAbs(mps, mret, mbody));
         let _ = tryEatTok(s, TkComma);
         skipSemis(s)?;
@@ -2050,15 +2266,16 @@ def parseDefinitionCur(s: GsCursor, freshId: Cell Int, knownVis: Option Visibili
                         if (!isNoAlloc && !isFnPtr) opt(backtrack((sc) -> parseExternExportHeader(sc, freshId)))(s)?
                         else None;
                     match exportHdrOpt {
-                        Some((name, ps, retScmOpt, fc)) -> {
+                        Some((name, rawPs, retScmOpt, fc)) -> {
+                            let (ps, patBinds) = materializeFnParams(freshId, rawPs, true);
                             let rawBody = parseExprCur(s, freshId)?;
-                            let body = wrapFnContractBody(fc, rawBody);
+                            let body = wrapBodyAndContractWithParamPats(freshId, patBinds, fc, rawBody);
                             let (retTy, fnScmAnn) = match retScmOpt {
                                 Some(ScmMono(t)) -> (Some(t), None),
                                 Some(poly) -> (None, Some(poly)),
                                 None -> (None, None),
                             };
-                            let form = MkForm { pos: rawBody.pos, ty: ScmSlot, annot: fnScmAnn, node: ExAbs(ps, retTy, body) };
+                            let form = MkForm { pos: unionSpan(body.pos, rawBody.pos), ty: ScmSlot, annot: fnScmAnn, node: ExAbs(ps, retTy, body) };
                             let d = MkDef { ident: name, dpos: unionSpan(startSp, rawBody.pos), vis: vis, attrs: [AttrExport(linkOpt)], item: ItForm(form) };
                             Ok((d, Nil))
                         },
@@ -2939,7 +3156,7 @@ def desugarEnsuresListInContract(ctx: TryCtx, xs: List EnsuresClause): List Ensu
             Some(bn) -> withTryVarShadow(ctx, bn),
             None -> ctx,
         };
-        Cons(MkEnsuresClause { ecBind: ec.ecBind, ecSpan: ec.ecSpan, ecExpr: desugarNonResultExpr(eCtx, ec.ecExpr) }, desugarEnsuresListInContract(ctx, r))
+        Cons(MkEnsuresClause { ecBind: ec.ecBind, ecBindSpan: ec.ecBindSpan, ecSpan: ec.ecSpan, ecExpr: desugarNonResultExpr(eCtx, ec.ecExpr) }, desugarEnsuresListInContract(ctx, r))
     },
 }
 
