@@ -15,14 +15,14 @@ use std.str.{
     strIndexOfByte, parseInt
 }
 use std.char.{isAlphaNumByte, isIdentContByte, isSpaceByte}
-use std.buf.{bufNew, bufPushByte, bufPushStr, bufToString}
+use std.buf.{StringBuf, MkStringBuf, bufNew, bufPushByte, bufPushStr, bufPushPtr, bufToString}
 use std.path.{isAbsPath, pathJoin, pathDirname, pathBasename, pathStem}
 use std.map.{Map, mapNew, mapGet, mapInsert, mapContains}
 use std.sha256.{sha256New, sha256Update, sha256FinishHex, sha256Hex}
 use std.codec.{Value, VBool, VInt, VStr, VArr, VObj}
 use toml.{parse as tomlParse, stringify as tomlStringify}
 use sys.env.{getEnv, hostOs}
-use sys.fs.{fileExists, isDir, mkdirAll, readDir, readFile, writeFile, removeFile, renameFile, removeDirAll, fileSize, withMmap, mmapLen, mmapByteAt}
+use sys.fs.{fileExists, isDir, mkdirAll, readDir, readFile, writeFile, removeFile, renameFile, removeDirAll}
 use sys.proc.{ExitStatus, Exited, Signaled, command, cmdCwd, cmdEnv, run as procRun, spawn as procSpawn, childWait}
 use ast.{
     sortUniqueStrings, listContainsStr, addUniqueStr
@@ -2938,51 +2938,64 @@ def pushUtf8CodePoint(b: std.buf.StringBuf, cp: Int): Void =
         bufPushByte(b, 128 + (cp % 64))
     }
 
-def readRspFileDecoded(path: String): Option String =
-    match fileSize(path) {
-        Some(sz) if (sz == intToI64(0)) -> Some(""),
-        _ -> match withMmap(path, m -> {
-        let n = i64ToInt(mmapLen(m));
-        let byteAt = (i: Int) -> mmapByteAt(m, i) & 255;
-        let out = bufNew();
-        if (n >= 3 && byteAt(0) == 239 && byteAt(1) == 187 && byteAt(2) == 191) {
-            let i = cell 3;
-            while (@i < n) { bufPushByte(out, byteAt(@i)); i <- @i + 1 }
-        } else if (n >= 2 && ((byteAt(0) == 255 && byteAt(1) == 254)
-            || (byteAt(0) == 254 && byteAt(1) == 255))) {
-            let isLe = byteAt(0) == 255;
-            let i = cell 2;
-            while (@i + 1 < n) {
-                let idx = @i;
-                let b0 = byteAt(idx);
-                let b1 = byteAt(idx + 1);
-                let u = if (isLe) b0 + b1 * 256 else b0 * 256 + b1;
-                if (u >= 55296 && u <= 56319 && idx + 3 < n) {
-                    let c0 = byteAt(idx + 2);
-                    let c1 = byteAt(idx + 3);
-                    let u2 = if (isLe) c0 + c1 * 256 else c0 * 256 + c1;
-                    if (u2 >= 56320 && u2 <= 57343) {
-                        pushUtf8CodePoint(out, 65536 + (u - 55296) * 1024 + (u2 - 56320));
-                        i <- idx + 4
-                    } else {
-                        pushUtf8CodePoint(out, u);
-                        i <- idx + 2
+extern "gs_sys_fopen" def c_pkg_fopen(path: String, mode: String): Option Ptr
+extern "fread" def c_pkg_fread(buf: Ptr, size: Int64, nitems: Int64, fp: Ptr): Int64
+extern "fclose" def c_raw_pkg_fclose(fp: Ptr): Int32
+
+def readRspFileDecoded(path: String): Option String = match c_pkg_fopen(path, "rb") {
+    None -> None,
+    Some(fp) -> {
+        let raw = bufNew();
+        let chunk = ptrAllocBytes(4096);
+        let reading = cell true;
+        while (@reading) {
+            let got = i64ToInt(c_pkg_fread(chunk, intToI64(1), intToI64(4096), fp));
+            if (got <= 0) reading <- false
+            else bufPushPtr(raw, chunk, got)
+        };
+        let _ = c_raw_pkg_fclose(fp);
+        match raw {
+            MkStringBuf(dataCell, lenCell, _) -> {
+                let rawPtr = @dataCell;
+                let n = @lenCell;
+                let byteAt = (i: Int) -> ptrByteAt(rawPtr, i) & 255;
+                let out = bufNew();
+                if (n >= 3 && byteAt(0) == 239 && byteAt(1) == 187 && byteAt(2) == 191) {
+                    let i = cell 3;
+                    while (@i < n) { bufPushByte(out, byteAt(@i)); i <- @i + 1 }
+                } else if (n >= 2 && ((byteAt(0) == 255 && byteAt(1) == 254)
+                    || (byteAt(0) == 254 && byteAt(1) == 255))) {
+                    let isLe = byteAt(0) == 255;
+                    let i = cell 2;
+                    while (@i + 1 < n) {
+                        let idx = @i;
+                        let b0 = byteAt(idx);
+                        let b1 = byteAt(idx + 1);
+                        let u = if (isLe) b0 + b1 * 256 else b0 * 256 + b1;
+                        if (u >= 55296 && u <= 56319 && idx + 3 < n) {
+                            let c0 = byteAt(idx + 2);
+                            let c1 = byteAt(idx + 3);
+                            let u2 = if (isLe) c0 + c1 * 256 else c0 * 256 + c1;
+                            if (u2 >= 56320 && u2 <= 57343) {
+                                pushUtf8CodePoint(out, 65536 + (u - 55296) * 1024 + (u2 - 56320));
+                                i <- idx + 4
+                            } else {
+                                pushUtf8CodePoint(out, u);
+                                i <- idx + 2
+                            }
+                        } else {
+                            pushUtf8CodePoint(out, u);
+                            i <- idx + 2
+                        }
                     }
                 } else {
-                    pushUtf8CodePoint(out, u);
-                    i <- idx + 2
-                }
-            }
-        } else {
-            let i = cell 0;
-            while (@i < n) { bufPushByte(out, byteAt(@i)); i <- @i + 1 }
-        };
-        bufToString(out)
-    }) {
-        Ok(s) -> Some(s),
-        Err(_) -> None,
+                    bufPushPtr(out, rawPtr, n)
+                };
+                Some(bufToString(out))
+            },
+        }
     },
-    }
+}
 
 def isAbsFlagPath(p: String): Bool =
     strStartsWith(p, "/") || (strLen(p) >= 2 && strByteAt(p, 1) == 58)
