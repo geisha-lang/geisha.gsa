@@ -53,8 +53,8 @@ else
 endif
 
 CFLAGS ?= $(HOST_TARGET) -O2 -Wall -Wextra -Iruntime/include
-STAGE0_OPT ?= -O1
-STAGE1_OPT ?= -O1
+STAGE0_OPT ?= -O2
+STAGE1_OPT ?= -O2
 
 WASM_CC ?= $(shell \
 	if [ -x /opt/homebrew/opt/llvm/bin/clang ]; then echo /opt/homebrew/opt/llvm/bin/clang; \
