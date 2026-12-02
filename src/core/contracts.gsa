@@ -1,7 +1,8 @@
 // Post-Monomorphization Contract Lowering & Quantifier Lowering (`core_contracts`)
 
-use std.option.{Option, Some, None}
-use std.list.{listRev, listAppend, listLen}
+use std.control.{Foldable, forEach, foldl, any, all}
+use std.option.{Option, Some, None, mapOption}
+use std.list.{listRev, listAppend, listLen, listMap}
 use std.map.{Map, mapNew, mapGet, mapInsert, mapContains}
 use std.str.{intToStr, strStartsWith}
 use builtins.{isTotalIntrinsicForBound}
@@ -14,8 +15,7 @@ use ast.{
     OpEq, OpNe, OpLt, OpLe, OpGt, OpGe,
     UnOp, UnNot, UnNeg, UnBitNot,
     VarDecl, MkVarDecl, Pattern, PatVar, PatWild, PatLit, PatTuple, PatCtor, PatStruct,
-    Span, emptySpan,
-    eachList, mapList, filterList, foldList, anyList, allList, eachOpt, mapOpt
+    Span, emptySpan
 }
 use infer.{AdtInfo, VariantInfo}
 use diag.formatSpanDiagHint
@@ -78,21 +78,21 @@ def termMentionsAnyBound(tm: TaggedTerm, targets: List String, shadowed: List St
             match args {
                 Cons(qv, Cons(qb, _)) -> match qv.tnode {
                     TmVar(qn) -> termMentionsAnyBound(qb, targets, Cons(qn, shadowed)),
-                    _ -> anyList(args, a -> termMentionsAnyBound(a, targets, shadowed)),
+                    _ -> any(args, a -> termMentionsAnyBound(a, targets, shadowed)),
                 },
                 _ -> false,
             }
-        } else anyList(args, a -> termMentionsAnyBound(a, targets, shadowed)),
+        } else any(args, a -> termMentionsAnyBound(a, targets, shadowed)),
     _ -> anyTermChildScoped(tm, shadowed, (c, sh) -> termMentionsAnyBound(c, targets, sh)),
 }
 
 def assocHasGlobPair(xs: List (String, Type), gn: String): Bool =
-    anyList(xs, entry -> { let (k, _) = entry; k == gn })
+    any(xs, entry -> { let (k, _) = entry; k == gn })
 
 def mergeGlobPairs(base: List (String, Type), extra: List (String, Type)): (List (String, Type), Bool) = {
     let acc = cell base;
     let added = cell false;
-    eachList(extra, entry -> {
+    forEach(extra, entry -> {
         let (gn, gty) = entry;
         if (!assocHasGlobPair(@acc, gn)) {
             acc <- listAppend(@acc, [(gn, gty)]);
@@ -110,7 +110,7 @@ def scanDirectMutGlobsAndCallees(
     calleesOut: Cell (List String)
 ): Void = {
     match tm.tnode {
-        TmGlobalVar(gn) -> eachOpt(mapGet(globTys, gn), gty ->
+        TmGlobalVar(gn) -> forEach(mapGet(globTys, gn), gty ->
             if (kTypeHasMutContainer(ctx, gty, Nil) && !assocHasGlobPair(@globsOut, gn)) {
                 globsOut <- listAppend(@globsOut, [(gn, gty)])
             }
@@ -130,8 +130,8 @@ def computeTransitiveFnMutGlobs(
 ): Map String (List (String, Type)) = {
     let mutMap: Map String (List (String, Type)) = mapNew();
     let calleesMap: Map String (List String) = mapNew();
-    eachList(fnNames, nm ->
-        eachOpt(mapGet(fns, nm), (fd: FunDef) -> {
+    forEach(fnNames, nm ->
+        forEach(mapGet(fns, nm), (fd: FunDef) -> {
             let gs: Cell (List (String, Type)) = cell Nil;
             let cs: Cell (List String) = cell Nil;
             scanDirectMutGlobsAndCallees(ctx, fd.fnBody, globTys, gs, cs);
@@ -142,11 +142,11 @@ def computeTransitiveFnMutGlobs(
     let changed = cell true;
     while (@changed) {
         changed <- false;
-        eachList(fnNames, nm -> {
+        forEach(fnNames, nm -> {
             let curGs = cell (match mapGet(mutMap, nm) { Some(xs) -> xs, None -> Nil });
             let cs = match mapGet(calleesMap, nm) { Some(xs) -> xs, None -> Nil };
             let localChg = cell false;
-            eachList(cs, cnm -> {
+            forEach(cs, cnm -> {
                 let cGs = match mapGet(mutMap, cnm) { Some(xs) -> xs, None -> Nil };
                 let (merged, didAdd) = mergeGlobPairs(@curGs, cGs);
                 if (didAdd) {
@@ -164,7 +164,7 @@ def computeTransitiveFnMutGlobs(
 }
 
 def appendExtraParamTypesToScm(scm: Scheme, extraGs: List (String, Type)): Scheme = {
-    let extraTys = mapList(extraGs, entry -> { let (_, gty) = entry; gty });
+    let extraTys = listMap(extraGs, entry -> { let (_, gty) = entry; gty });
     match schemeBody(scm) {
         TyArr(m, ptys, rty) -> ScmMono(TyArr(m, listAppend(ptys, extraTys), rty)),
         other -> ScmMono(other),
@@ -179,13 +179,13 @@ def rewriteBodyWithOldGlobalParams(cctx: CheckLowerCtx, tm: TaggedTerm, gs: List
             if (assocHasGlobPair(gs, gn)) MkTerm { tspan: sp, tscm: scm, tnode: TmVar("__oldg$" + gn) }
             else tm,
         TmApplyDir(vd, args) -> {
-            let rwArgs = mapList(args, a -> rewriteBodyWithOldGlobalParams(cctx, a, gs));
+            let rwArgs = listMap(args, a -> rewriteBodyWithOldGlobalParams(cctx, a, gs));
             let subGs = match mapGet(cctx.clFnMutGlobs, vd.vname) { Some(xs) -> xs, None -> Nil };
             match subGs {
                 Nil -> MkTerm { tspan: sp, tscm: scm, tnode: TmApplyDir(vd, rwArgs) },
                 _ -> {
                     let specNm = ensureOldGlobalSpecializedFn(cctx, vd.vname, subGs);
-                    let extraArgs = mapList(subGs, entry -> {
+                    let extraArgs = listMap(subGs, entry -> {
                         let (sgn, sgty) = entry;
                         MkTerm { tspan: sp, tscm: ScmMono(sgty), tnode: TmVar("__oldg$" + sgn) }
                     });
@@ -204,8 +204,8 @@ def ensureOldGlobalSpecializedFn(cctx: CheckLowerCtx, calleeNm: String, gs: List
         None -> {
             let specNm = calleeNm + "$old";
             mapInsert(cctx.clOldSpecMap, calleeNm, specNm);
-            eachOpt(mapGet(cctx.clRawFns, calleeNm), (fd: FunDef) -> {
-                let extraParams = mapList(gs, entry -> {
+            forEach(mapGet(cctx.clRawFns, calleeNm), (fd: FunDef) -> {
+                let extraParams = listMap(gs, entry -> {
                     let (gn, gty) = entry;
                     MkVarDecl { vname: "__oldg$" + gn, vscm: ScmMono(gty) }
                 });
@@ -310,14 +310,14 @@ def rewriteInsideOldTermForCheck(
                     _ -> tm,
                 }
             } else {
-                let rwArgs = mapList(args, a -> rewriteInsideOldTermForCheck(cctx, a, innerBound, varSnapMap, snapsRev));
+                let rwArgs = listMap(args, a -> rewriteInsideOldTermForCheck(cctx, a, innerBound, varSnapMap, snapsRev));
                 let gs = match mapGet(cctx.clFnMutGlobs, vd.vname) { Some(xs) -> xs, None -> Nil };
                 match gs {
                     Nil -> MkTerm { tspan: sp, tscm: scm, tnode: TmApplyDir(vd, rwArgs) },
                     _ -> {
                         let extraSnapArgsRev: Cell (List TaggedTerm) = cell Nil;
                         let allSnapped = cell true;
-                        eachList(gs, entry -> {
+                        forEach(gs, entry -> {
                             let (gn, gty) = entry;
                             let gScm = ScmMono(gty);
                             let gRef = MkTerm { tspan: sp, tscm: gScm, tnode: TmGlobalVar(gn) };
@@ -366,7 +366,7 @@ def rewriteOldInEnsuresTerm(
                 _ -> tm,
             }
         } else {
-            MkTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmApplyDir(vd, mapList(args, a -> rewriteOldInEnsuresTerm(cctx, a, innerBound, varSnapMap, snapsRev))) }
+            MkTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmApplyDir(vd, listMap(args, a -> rewriteOldInEnsuresTerm(cctx, a, innerBound, varSnapMap, snapsRev))) }
         },
     _ -> mapTermChildrenScoped(tm, innerBound, (c, sh) -> rewriteOldInEnsuresTerm(cctx, c, sh, varSnapMap, snapsRev)),
 }
@@ -394,7 +394,7 @@ def assocLookupTermPair(xs: List (String, TaggedTerm), key: String): Option Tagg
 }
 
 def termHasOldCall(tm: TaggedTerm): Bool = match tm.tnode {
-    TmApplyDir(vd, args) -> vd.vname == "$gs$old" || anyList(args, a -> termHasOldCall(a)),
+    TmApplyDir(vd, args) -> vd.vname == "$gs$old" || any(args, a -> termHasOldCall(a)),
     _ -> anyTermChild(tm, c -> termHasOldCall(c)),
 }
 
@@ -439,7 +439,7 @@ def stripFnContractParts(body: TaggedTerm): (List TaggedTerm, List TaggedTerm, T
             let decsRev: Cell (List TaggedTerm) = cell Nil;
             let restRev: Cell (List TaggedTerm) = cell Nil;
             let inHdr = cell true;
-            eachList(stmts, (st: TaggedTerm) -> {
+            forEach(stmts, (st: TaggedTerm) -> {
                 let isHdr = if (@inHdr) {
                     match st.tnode {
                         TmApplyDir(vd, args) if (vd.vname == "__gs_requires") -> {
@@ -498,7 +498,7 @@ def isTriviallyTotalTerm(tm: TaggedTerm, rawFns: Map String FunDef, extraFns: Ma
             _ -> isTriviallyTotalTerm(l, rawFns, extraFns, depth) && isTriviallyTotalTerm(r, rawFns, extraFns, depth),
         },
         TmApplyDir(vd, args) ->
-            if (!allList(args, a -> isTriviallyTotalTerm(a, rawFns, extraFns, depth))) false
+            if (!all(args, a -> isTriviallyTotalTerm(a, rawFns, extraFns, depth))) false
             else if (isTotalIntrinsicForBound(vd.vname) && !hasCheckLowerFn(rawFns, extraFns, vd.vname)) true
             else match lookupCheckLowerFn(rawFns, extraFns, vd.vname) {
                 Some(fd) -> match fd.fnFvs {
@@ -528,7 +528,7 @@ def substCaptureFreeFvs(
     let revFvs: Cell (List String) = cell Nil;
     let revBinds: Cell (List (VarDecl, TaggedTerm)) = cell Nil;
     let extraAlpha: Cell (List (String, String)) = cell Nil;
-    eachList(fvs, fvName -> {
+    forEach(fvs, fvName -> {
         let nextName = match assocLookupStr(curAlpha, fvName) {
             Some(renamed) -> renamed,
             None -> match assocLookupStr(@extraAlpha, fvName) {
@@ -604,7 +604,7 @@ def substCaptureFreeTerm(
                 let nextEnvBody = listAppend(extraAlpha, envBody);
                 let cls2 = MkClosureSpec { clsEntry: cls.clsEntry, clsFvs: newFvs };
                 let body2 = recurse(body, nextEnvBody);
-                foldList(revBinds, TmMakeCls(vd2, cls2, body2), (acc, entry) -> {
+                foldl(revBinds, TmMakeCls(vd2, cls2, body2), (acc, entry) -> {
                     let (bVd, bVal) = entry;
                     TmLet(bVd, bVal, MkTerm { tspan: body2.tspan, tscm: body2.tscm, tnode: acc })
                 })
@@ -707,7 +707,7 @@ def extractSafeEvalGuard(ctx: KCtx, tm: TaggedTerm, rawFns: Map String FunDef, e
                 None -> None,
                 Some(gs) -> {
                     let safeArmsRev: Cell (List CoreArm) = cell Nil;
-                    let ok = allList(arms, (a: CoreArm) -> {
+                    let ok = all(arms, (a: CoreArm) -> {
                         let (npat, armAlpha) = alphaRenamePat(ctx, a.caPat, Nil);
                         let bodyFresh = substCaptureFreeTerm(ctx, a.caBody, Nil, armAlpha);
                         match a.caGuard {
@@ -805,7 +805,7 @@ def extractSafeEvalGuard(ctx: KCtx, tm: TaggedTerm, rawFns: Map String FunDef, e
                                             _ -> None,
                                         };
                                         let foldGuards = (accCell: Cell (Option TaggedTerm), xs: List TaggedTerm, mkCond: TaggedTerm -> TaggedTerm) -> {
-                                            let _ = allList(xs, item -> match @accCell {
+                                            let _ = all(xs, item -> match @accCell {
                                                 Some(_) -> {
                                                     let nxt = guardCond(@accCell, mkCond(item));
                                                     accCell <- nxt;
@@ -829,7 +829,7 @@ def extractSafeEvalGuard(ctx: KCtx, tm: TaggedTerm, rawFns: Map String FunDef, e
                                                         let ensSub = Cons(("__gs_res", resVarT), sub);
                                                         let ensAcc: Cell (Option TaggedTerm) = cell Some(trueLit);
                                                         foldGuards(ensAcc, ensConds, ecRaw -> substCaptureFreeTerm(ctx, ecRaw, ensSub, Nil));
-                                                        mapOpt(@ensAcc, ensG -> {
+                                                        mapOption(@ensAcc, ensG -> {
                                                             let letEns = MkTerm { tspan: sp, tscm: ScmMono(TyCon("Bool")), tnode: TmLet(MkVarDecl { vname: resFresh, vscm: subBody.tscm }, subBody, ensG) };
                                                             match gBody.tnode {
                                                                 TmLit(LitBool(true)) -> letEns,
@@ -838,7 +838,7 @@ def extractSafeEvalGuard(ctx: KCtx, tm: TaggedTerm, rawFns: Map String FunDef, e
                                                         })
                                                     },
                                                 };
-                                                mapOpt(ensPartOpt, postHdrG -> match (gHdrAll.tnode, postHdrG.tnode) {
+                                                mapOption(ensPartOpt, postHdrG -> match (gHdrAll.tnode, postHdrG.tnode) {
                                                     (_, TmLit(LitBool(true))) -> gHdrAll,
                                                     (TmLit(LitBool(true)), _) -> postHdrG,
                                                     _ -> mkIfTerm(sp, TyCon("Bool"), gHdrAll, postHdrG, falseLit),
@@ -1068,7 +1068,7 @@ def hasReflexiveEqType(ty: Type): Bool = match ty {
     TyVoid -> true,
     TyCon(nm) ->
         nm == "Int" || nm == "Int32" || nm == "Int64" || nm == "Bool" || nm == "Char" || nm == "String",
-    TyTuple(es) -> allList(es, t -> hasReflexiveEqType(t)),
+    TyTuple(es) -> all(es, t -> hasReflexiveEqType(t)),
     _ -> false,
 }
 
@@ -1695,7 +1695,7 @@ def collectIntQuantStepsTerm(
                         let extraSteps = tryExtractExtraBitOrEqSteps(cond.tspan, op, l, r, qvar, innerQVars, rawFns, extraFns);
                         match extraSteps {
                             Cons(_, _) -> {
-                                eachList(extraSteps, (entry: (Bool, TaggedTerm, Bool)) -> {
+                                forEach(extraSteps, (entry: (Bool, TaggedTerm, Bool)) -> {
                                     let (isLoE, bndE, flagE) = entry;
                                     if (isLoE) recordLoStep(bndE, flagE)
                                     else recordHiStep(bndE, flagE)
@@ -1724,7 +1724,7 @@ def collectIntQuantStepsTerm(
                 match lookupCheckLowerFn(rawFns, extraFns, vd.vname) {
                     Some(fd) -> match (fd.fnFvs, buildParamTermSubst(fd.fnParams, args)) {
                         (Nil, Some(sub)) ->
-                            if (!termHasLoopOrCls(fd.fnBody) && isTriviallyTotalTerm(fd.fnBody, rawFns, extraFns, 0) && allList(args, a -> isTriviallyTotalTerm(a, rawFns, extraFns, 0))) {
+                            if (!termHasLoopOrCls(fd.fnBody) && isTriviallyTotalTerm(fd.fnBody, rawFns, extraFns, 0) && all(args, a -> isTriviallyTotalTerm(a, rawFns, extraFns, 0))) {
                                 let inl = substCaptureFreeTerm(ctx, fd.fnBody, sub, Nil);
                                 collectIntQuantStepsTerm(ctx, inl, qvar, innerQVars, rawFns, extraFns, seenAnyDep, seenFilterDep, seenLo, seenHi, seenUnliftedPartial, seenUnprovedPriorCall, sawUnprovedPred, prefixNe, inContractPred, extraPredGuard, stepsRev, unfoldDepth + 1)
                             } else if (@seenLo && @seenHi) {
@@ -1738,7 +1738,7 @@ def collectIntQuantStepsTerm(
                                 // is proved tautologically true & total for ALL `qvar: Int` (never omitting unproved checks!).
                                 let (reqs, decs, coreB, ensOk, ensConds) = stripFnContractParts(fd.fnBody);
                                 let subCoreB = substCaptureFreeTerm(ctx, coreB, sub, Nil);
-                                if (ensOk && !termHasLoopOrCls(coreB) && isTriviallyTotalTerm(subCoreB, rawFns, extraFns, 0) && allList(args, a -> isTriviallyTotalTerm(a, rawFns, extraFns, 0))) {
+                                if (ensOk && !termHasLoopOrCls(coreB) && isTriviallyTotalTerm(subCoreB, rawFns, extraFns, 0) && all(args, a -> isTriviallyTotalTerm(a, rawFns, extraFns, 0))) {
                                     let sp = cond.tspan;
                                     let falseLit = mkBoolLit(sp, false);
                                     let zeroIntLit = mkIntLitI(sp, 0);
@@ -1761,9 +1761,9 @@ def collectIntQuantStepsTerm(
                                         };
                                     let ensSub = Cons(("__gs_res", subCoreB), sub);
                                     let allSafe =
-                                        allList(reqs, rcRaw -> addMustBeFreeCond(substCaptureFreeTerm(ctx, rcRaw, sub, Nil))) &&
-                                        allList(decs, dcRaw -> addMustBeFreeCond(mkBoolBin(sp, OpGe, substCaptureFreeTerm(ctx, dcRaw, sub, Nil), zeroIntLit))) &&
-                                        allList(ensConds, ecRaw -> {
+                                        all(reqs, rcRaw -> addMustBeFreeCond(substCaptureFreeTerm(ctx, rcRaw, sub, Nil))) &&
+                                        all(decs, dcRaw -> addMustBeFreeCond(mkBoolBin(sp, OpGe, substCaptureFreeTerm(ctx, dcRaw, sub, Nil), zeroIntLit))) &&
+                                        all(ensConds, ecRaw -> {
                                             let ecSub = substCaptureFreeTerm(ctx, ecRaw, ensSub, Nil);
                                             isTriviallyTotalTerm(ecSub, rawFns, extraFns, 0) && isTautologyBoolTerm(inlinePureLetsTerm(ecSub, Nil))
                                         });
@@ -1979,7 +1979,7 @@ def lowerQuantifierTermForCheck(
                                 None -> pickCell <- Some((k, bf, bFlag, false, None, noPart, fromPred)),
                                 Some(eg) -> pickCell <- Some((k, bf, bFlag, true, Some(eg), noPart, fromPred)),
                             }
-                        } else eachOpt(extractSafeEvalGuard(ctx, bf, cctx.clRawFns, cctx.clExtraFns, 0), sg -> {
+                        } else forEach(extractSafeEvalGuard(ctx, bf, cctx.clRawFns, cctx.clExtraFns, 0), sg -> {
                             let fg = match extraGOpt { None -> sg, Some(eg) -> combineSafeGuards(sp, eg, sg) };
                             pickCell <- Some((k, bf, bFlag, true, Some(fg), noPart, fromPred))
                         }),
@@ -1992,7 +1992,7 @@ def lowerQuantifierTermForCheck(
                 }
             };
             let sIdx = cell 0;
-            eachList(steps, stp -> {
+            forEach(steps, stp -> {
                 let k = @sIdx;
                 match stp {
                     QbtLo(lf, ls, depB, noPart, fromPred, extraGOpt) -> pickBound(loPick, sawAnyLo, k, lf, ls, depB, noPart, fromPred, extraGOpt),
@@ -2084,7 +2084,7 @@ def lowerQuantifierTermForCheck(
                     let maxBIdx = if (loIdx > hiIdx) loIdx else hiIdx;
                     let selectedRev: Cell (List QuantBoundStepTerm) = cell Nil;
                     let pIdx = cell 0;
-                    let _ = allList(steps, stItem -> {
+                    let _ = all(steps, stItem -> {
                         let k = @pIdx;
                         if (k > maxBIdx) false
                         else {
@@ -2117,7 +2117,7 @@ def lowerQuantifierTermForCheck(
                                 mkLetTerm(sp, bndName, intTy, valTerm,
                                     mkLetTerm(sp, flagName, boolTy, flagLit, innerBody))),
                     };
-                    foldList(@selectedRev, loopInner, (acc, wStep) -> match wStep {
+                    foldl(@selectedRev, loopInner, (acc, wStep) -> match wStep {
                         QbtLo(lf, lStrict, lGuarded, lNoPart, _, _) -> {
                             let lt = lowerContractsInTerm(cctx, lf);
                             let lStrLit = mkBoolLit(sp, lStrict);
@@ -2154,7 +2154,7 @@ def lowerQuantifierTermForCheck(
                 Some(adtNm) -> match mapGet(ctx.kAdtReg, adtNm) {
                     Some(ainfo) -> match ainfo.variants {
                         Nil -> None,
-                        vs -> if (allList(vs, (vi: VariantInfo) -> match vi.fieldTypes { Nil -> true, _ -> false })) Some((adtNm, vs)) else None,
+                        vs -> if (all(vs, (vi: VariantInfo) -> match vi.fieldTypes { Nil -> true, _ -> false })) Some((adtNm, vs)) else None,
                     },
                     None -> None,
                 },
@@ -2162,7 +2162,7 @@ def lowerQuantifierTermForCheck(
             };
             match enumVariantsOpt {
                 Some((adtNm, vs)) -> {
-                    let accOpt = foldList(vs, None, (prevOpt: Option TaggedTerm, vi: VariantInfo) -> {
+                    let accOpt = foldl(vs, None, (prevOpt: Option TaggedTerm, vi: VariantInfo) -> {
                         let tb = lowerContractsInTerm(cctx, qbodyRaw);
                         let ctorVal = mkTerm(sp, bty, TmMakeData(adtNm, vi.tag, Nil, Nil, targs));
                         let armTerm = mkLetTerm(sp, vd.vname, bty, ctorVal, tb);
@@ -2264,7 +2264,7 @@ def wrapLetBindingsInOrder(sp: Span, scm: Scheme, bindings: List (VarDecl, Tagge
 def bindArgsInOrder(cctx: CheckLowerCtx, sp: Span, lArgs: List TaggedTerm): (List (VarDecl, TaggedTerm), List TaggedTerm) = {
     let bindsRev = cell Nil;
     let varsRev = cell Nil;
-    eachList(lArgs, (a: TaggedTerm) -> {
+    forEach(lArgs, (a: TaggedTerm) -> {
         let aname = freshNullCheckName(cctx, "narg");
         let avd = MkVarDecl { vname: aname, vscm: a.tscm };
         let avar = MkTerm { tspan: sp, tscm: a.tscm, tnode: TmVar(aname) };
@@ -2322,7 +2322,7 @@ def lowerContractsInTerm(cctx: CheckLowerCtx, t: TaggedTerm): TaggedTerm = {
                 } else if (nm == "$gs$assume" || (nm == "assume" && !isShadowedBuiltin(nm, fns, externs))) {
                     mkUnitTerm(sp)
                 } else if (isCheck && (nm == "ptrOffset" || nm == "ptrOffset64") && !isShadowedBuiltin(nm, fns, externs)) {
-                    let lArgs = mapList(args, a -> lowerContractsInTerm(cctx, a));
+                    let lArgs = listMap(args, a -> lowerContractsInTerm(cctx, a));
                     match lArgs {
                         Cons(pTerm, Cons(offTerm, Nil)) -> {
                             let pName = freshNullCheckName(cctx, "nptr");
@@ -2356,7 +2356,7 @@ def lowerContractsInTerm(cctx: CheckLowerCtx, t: TaggedTerm): TaggedTerm = {
                         _ -> MkTerm { tspan: sp, tscm: scm, tnode: TmApplyDir(vd, lArgs) },
                     }
                 } else if (isCheck && (nm == "ptrCopyBytes" || nm == "ptrCopyBytes64") && !isShadowedBuiltin(nm, fns, externs)) {
-                    let lArgs = mapList(args, a -> lowerContractsInTerm(cctx, a));
+                    let lArgs = listMap(args, a -> lowerContractsInTerm(cctx, a));
                     let (binds, argVars) = bindArgsInOrder(cctx, sp, lArgs);
                     match argVars {
                         Cons(dstVar, Cons(_, Cons(srcVar, _))) -> {
@@ -2369,7 +2369,7 @@ def lowerContractsInTerm(cctx: CheckLowerCtx, t: TaggedTerm): TaggedTerm = {
                         _ -> MkTerm { tspan: sp, tscm: scm, tnode: TmApplyDir(vd, lArgs) },
                     }
                 } else if (isCheck && isNonNullPtrDerefBuiltin(nm) && !isShadowedBuiltin(nm, fns, externs)) {
-                    let lArgs = mapList(args, a -> lowerContractsInTerm(cctx, a));
+                    let lArgs = listMap(args, a -> lowerContractsInTerm(cctx, a));
                     let (binds, argVars) = bindArgsInOrder(cctx, sp, lArgs);
                     match argVars {
                         Cons(pVar, _) -> {
@@ -2381,7 +2381,7 @@ def lowerContractsInTerm(cctx: CheckLowerCtx, t: TaggedTerm): TaggedTerm = {
                         Nil -> MkTerm { tspan: sp, tscm: scm, tnode: TmApplyDir(vd, lArgs) },
                     }
                 } else {
-                    MkTerm { tspan: sp, tscm: scm, tnode: TmApplyDir(vd, mapList(args, a -> lowerContractsInTerm(cctx, a))) }
+                    MkTerm { tspan: sp, tscm: scm, tnode: TmApplyDir(vd, listMap(args, a -> lowerContractsInTerm(cctx, a))) }
                 }
             },
             TmLet(vd, v, b) ->
@@ -2392,7 +2392,7 @@ def lowerContractsInTerm(cctx: CheckLowerCtx, t: TaggedTerm): TaggedTerm = {
                     let rwAfter = rewriteOldInEnsuresTerm(cctx, b, ["__gs_res"], oldVarSnapMap, oldSnapsRev);
                     let lAfter = lowerContractsInTerm(cctx, rwAfter);
                     let baseLet = MkTerm { tspan: sp, tscm: scm, tnode: TmLet(vd, lv, lAfter) };
-                    foldList(@oldSnapsRev, baseLet, (acc, entry) -> {
+                    foldl(@oldSnapsRev, baseLet, (acc, entry) -> {
                         let (snm, sscm, sterm) = entry;
                         MkTerm { tspan: sp, tscm: scm, tnode: TmLet(MkVarDecl { vname: snm, vscm: sscm }, sterm, acc) }
                     })
@@ -2433,7 +2433,7 @@ def lowerContractsInTerm(cctx: CheckLowerCtx, t: TaggedTerm): TaggedTerm = {
                         Nil -> MkTerm { tspan: sp, tscm: scm, tnode: TmWhile(lc, lowerContractsInTerm(cctx, b)) },
                         invsR -> {
                             let invs = listRev(invsR);
-                            let loweredRest = mapList(@restStmts, s -> lowerContractsInTerm(cctx, s));
+                            let loweredRest = listMap(@restStmts, s -> lowerContractsInTerm(cctx, s));
                             let loopBody = MkTerm { tspan: b.tspan, tscm: b.tscm, tnode: TmBlock(listAppend(loweredRest, invs)) };
                             let wTerm = MkTerm { tspan: sp, tscm: scm, tnode: TmWhile(lc, loopBody) };
                             MkTerm { tspan: sp, tscm: scm, tnode: TmBlock(listAppend(invs, [wTerm])) }
@@ -2444,7 +2444,7 @@ def lowerContractsInTerm(cctx: CheckLowerCtx, t: TaggedTerm): TaggedTerm = {
                 }
             },
             TmMakeData(adt, tag, fs, ftys, targs) -> {
-                let lfs = mapList(fs, f -> lowerContractsInTerm(cctx, f));
+                let lfs = listMap(fs, f -> lowerContractsInTerm(cctx, f));
                 if (isCheck && isCoreNullNicheAdtType(cctx.clKCtx.kAdtReg, schemeBody(scm))) {
                     match lfs {
                         Cons(pTerm, Nil) -> {
@@ -2484,7 +2484,7 @@ def isContractCheckStmt(resName: String, st: TaggedTerm): Bool = match st.tnode 
         TmVar(vnm) if (vnm == resName) -> isContractCheckStmt(resName, inner),
         _ -> false,
     },
-    TmBlock(stmts) -> allList(stmts, s -> isContractCheckStmt(resName, s)),
+    TmBlock(stmts) -> all(stmts, s -> isContractCheckStmt(resName, s)),
     _ -> false,
 }
 
@@ -2512,7 +2512,7 @@ def decomposeFnContractsForTailRec(body: TaggedTerm): (List TaggedTerm, List Tag
             let decsRev: Cell (List TaggedTerm) = cell Nil;
             let restRev: Cell (List TaggedTerm) = cell Nil;
             let inHdr = cell true;
-            eachList(stmts, (st: TaggedTerm) -> {
+            forEach(stmts, (st: TaggedTerm) -> {
                 let isHdr = if (@inHdr) {
                     match st.tnode {
                         TmApplyDir(vd, _) if (vd.vname == "__gs_requires") -> { reqsRev <- Cons(st, @reqsRev); true },
@@ -2541,7 +2541,7 @@ def hasSelfTailCall(fnName: String, expectedArity: Int, t: TaggedTerm): Bool = m
     TmApplyDir(vd, args) -> vd.vname == fnName && listLen(args) == expectedArity,
     TmLet(_, _, b) -> hasSelfTailCall(fnName, expectedArity, b),
     TmIf(_, th, el) -> hasSelfTailCall(fnName, expectedArity, th) || hasSelfTailCall(fnName, expectedArity, el),
-    TmMatch(_, arms) -> anyList(arms, (a: CoreArm) -> hasSelfTailCall(fnName, expectedArity, a.caBody)),
+    TmMatch(_, arms) -> any(arms, (a: CoreArm) -> hasSelfTailCall(fnName, expectedArity, a.caBody)),
     TmBlock(stmts) -> hasSelfTailCallLast(fnName, expectedArity, stmts),
     _ -> false,
 }
@@ -2571,14 +2571,14 @@ def mkDummyDirectTerm(sp: Span, ty: Type, adtReg: Map String AdtInfo): Option Ta
         else if (nm == "String") Some(MkTerm { tspan: sp, tscm: ScmMono(ty), tnode: TmLit(LitStr("")) })
         else if (nm == "Char") Some(MkTerm { tspan: sp, tscm: ScmMono(ty), tnode: TmLit(LitChar(0)) })
         else match mapGet(adtReg, nm) {
-            Some(ainfo) -> mapOpt(findNullaryVariantTag(ainfo.variants), tg ->
+            Some(ainfo) -> mapOption(findNullaryVariantTag(ainfo.variants), tg ->
                 MkTerm { tspan: sp, tscm: ScmMono(ty), tnode: TmMakeData(nm, tg, Nil, Nil, Nil) }
             ),
             None -> None,
         },
     TyComp(_, _) -> match kAdtHeadAndArgs(ty) {
         (Some(adtNm), targs) -> match mapGet(adtReg, adtNm) {
-            Some(ainfo) -> mapOpt(findNullaryVariantTag(ainfo.variants), tg ->
+            Some(ainfo) -> mapOption(findNullaryVariantTag(ainfo.variants), tg ->
                 MkTerm { tspan: sp, tscm: ScmMono(ty), tnode: TmMakeData(adtNm, tg, Nil, Nil, targs) }
             ),
             None -> None,
@@ -2587,7 +2587,7 @@ def mkDummyDirectTerm(sp: Span, ty: Type, adtReg: Map String AdtInfo): Option Ta
     },
     TyTuple(elemTys) -> {
         let elemsRev: Cell (List TaggedTerm) = cell Nil;
-        let ok = allList(elemTys, et -> match mkDummyDirectTerm(sp, et, adtReg) {
+        let ok = all(elemTys, et -> match mkDummyDirectTerm(sp, et, adtReg) {
             Some(dt) -> { elemsRev <- Cons(dt, @elemsRev); true },
             None -> false,
         });
@@ -2601,7 +2601,7 @@ def lookupOptionTags(adtReg: Map String AdtInfo): Option (Int, Int) = match mapG
     Some(ainfo) -> {
         let someTag: Cell (Option Int) = cell None;
         let noneTag: Cell (Option Int) = cell None;
-        eachList(ainfo.variants, (vi: VariantInfo) ->
+        forEach(ainfo.variants, (vi: VariantInfo) ->
             if (vi.vname == "Some") someTag <- Some(vi.tag)
             else if (vi.vname == "None") noneTag <- Some(vi.tag)
         );
@@ -2663,7 +2663,7 @@ def rewriteTailSelfCalls(
             ),
         },
         TmMatch(s, arms) -> {
-            let newArms = mapList(arms, (a: CoreArm) -> MkCoreArm {
+            let newArms = listMap(arms, (a: CoreArm) -> MkCoreArm {
                 caPat: a.caPat,
                 caGuard: a.caGuard,
                 caBody: rewriteTailSelfCalls(ctx, fnName, paramCells, doneVar, resCellOpt, retKind, a.caBody),
@@ -2699,7 +2699,7 @@ def rewriteTailSelfCalls(
                 Cons(single, Nil) -> single,
                 sets -> MkTerm { tspan: sp, tscm: voidScm, tnode: TmBlock(sets) },
             };
-            foldList(@tmpsRev, bodyBlock, (acc, entry) -> {
+            foldl(@tmpsRev, bodyBlock, (acc, entry) -> {
                 let (tvd, targ) = entry;
                 MkTerm { tspan: sp, tscm: voidScm, tnode: TmLet(tvd, targ, acc) }
             })
@@ -2744,7 +2744,7 @@ pub def tryLowerTailRecFn(
             let ensNeedsPerFrame = if (!keepContractsInLoop) false else match ensResOpt {
                 None -> false,
                 Some((resVd, ensAfter)) -> {
-                    let pNames = mapList(fd.fnParams, (pvd: VarDecl) -> pvd.vname);
+                    let pNames = listMap(fd.fnParams, (pvd: VarDecl) -> pvd.vname);
                     termMentionsAnyBound(ensAfter, pNames, [resVd.vname])
                         || termHasOldCall(ensAfter)
                 },
@@ -2791,7 +2791,7 @@ pub def tryLowerTailRecFn(
 
                     let paramCellsRev: Cell (List (VarDecl, Type)) = cell Nil;
                     let paramInitsRev: Cell (List (VarDecl, TaggedTerm)) = cell Nil;
-                    eachList(fd.fnParams, (pvd: VarDecl) -> {
+                    forEach(fd.fnParams, (pvd: VarDecl) -> {
                         let pTy = schemeBody(pvd.vscm);
                         let cNm = "__tr_p_" + pvd.vname + "_" + intToStr(kUnique(ctx));
                         let cTy = TyComp(TyCon("Cell"), pTy);
@@ -2862,7 +2862,7 @@ pub def tryLowerTailRecFn(
                         tnode: TmBlock([whileTerm, extractRes]),
                     };
 
-                    let wrap0 = foldList(listRev(paramInits), seqTerm, (acc, entry) -> {
+                    let wrap0 = foldl(listRev(paramInits), seqTerm, (acc, entry) -> {
                         let (cVd, cInit) = entry;
                         MkTerm { tspan: sp, tscm: retScm, tnode: TmLet(cVd, cInit, acc) }
                     });
@@ -2903,9 +2903,9 @@ pub def lowerTailRecInProgramFns(
     fns: Map String FunDef,
     fnNames: List String,
     keepContractsInLoop: Bool
-): Void = eachList(fnNames, nm ->
-    eachOpt(mapGet(fns, nm), (fd: FunDef) ->
-        eachOpt(tryLowerTailRecFn(ctx, fd, false, keepContractsInLoop), trFd ->
+): Void = forEach(fnNames, nm ->
+    forEach(mapGet(fns, nm), (fd: FunDef) ->
+        forEach(tryLowerTailRecFn(ctx, fd, false, keepContractsInLoop), trFd ->
             mapInsert(fns, nm, trFd)
         )
     )
@@ -2923,7 +2923,7 @@ pub def lowerContractsInProgramFns(
         ContractKeep -> (fns, fnNames, globals),
         _ -> {
             let globTys: Map String Type = mapNew();
-            eachList(globals, (g: GlobalValDef) -> mapInsert(globTys, g.gvName, g.gvTy));
+            forEach(globals, (g: GlobalValDef) -> mapInsert(globTys, g.gvName, g.gvTy));
             let fnMutGlobs = match mode {
                 ContractCheck -> computeTransitiveFnMutGlobs(ctx, fns, fnNames, globTys),
                 _ -> mapNew(),
@@ -2940,8 +2940,8 @@ pub def lowerContractsInProgramFns(
                 clExtraNamesRev: cell Nil,
             };
             let outFns: Map String FunDef = mapNew();
-            eachList(fnNames, nm ->
-                eachOpt(mapGet(fns, nm), (fd: FunDef) -> {
+            forEach(fnNames, nm ->
+                forEach(mapGet(fns, nm), (fd: FunDef) -> {
                     ctx.kCount <- 100000 + @ctx.kCount;
                     let fdToLower = match tryLowerTailRecFn(ctx, fd, true, match mode { ContractCheck -> true, _ -> false }) {
                         Some(trFd) -> trFd,
@@ -2957,7 +2957,7 @@ pub def lowerContractsInProgramFns(
                     })
                 })
             );
-            let outGlobals = mapList(globals, (g: GlobalValDef) -> MkGlobalValDef {
+            let outGlobals = listMap(globals, (g: GlobalValDef) -> MkGlobalValDef {
                 gvName: g.gvName,
                 gvSpan: g.gvSpan,
                 gvTy: g.gvTy,
@@ -2969,11 +2969,11 @@ pub def lowerContractsInProgramFns(
             let draining = cell true;
             while (@draining) {
                 let anyNew = cell false;
-                eachList(listRev(@cctx.clExtraNamesRev), enm ->
+                forEach(listRev(@cctx.clExtraNamesRev), enm ->
                     if (!mapContains(processedExtra, enm)) {
                         mapInsert(processedExtra, enm, true);
                         anyNew <- true;
-                        eachOpt(mapGet(cctx.clExtraFns, enm), (efd: FunDef) -> {
+                        forEach(mapGet(cctx.clExtraFns, enm), (efd: FunDef) -> {
                             mapInsert(outFns, enm, MkFunDef {
                                 fnName: efd.fnName,
                                 fnSpan: efd.fnSpan,
