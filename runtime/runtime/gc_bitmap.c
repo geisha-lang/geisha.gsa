@@ -17,12 +17,29 @@
 #include <string.h>
 #if defined(_WIN32)
 #include <malloc.h>
+#include <windows.h>
 #else
 #include <sys/mman.h>
+#include <time.h>
 #ifndef MAP_ANON
 #define MAP_ANON MAP_ANONYMOUS
 #endif
 #endif
+
+static uint64_t gc_monotonic_ns(void)
+{
+#if defined(_WIN32)
+    static LARGE_INTEGER freq = {0};
+    if (freq.QuadPart == 0) QueryPerformanceFrequency(&freq);
+    LARGE_INTEGER now;
+    QueryPerformanceCounter(&now);
+    return (uint64_t)((now.QuadPart * 1000000000ULL) / (uint64_t)freq.QuadPart);
+#else
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+#endif
+}
 
 static inline void *gc_vm_alloc_pages(size_t size)
 {
@@ -119,7 +136,6 @@ GC_NO_SANITIZE_STACK static uintptr_t current_stack_sp(void)
     return addr;
 }
 
-#define MAX_GLOBAL_ROOTS 4096
 #define THR_RUNNING      0
 #define THR_BLOCKED      1
 #define THR_PARKED       2
@@ -135,9 +151,12 @@ GC_NO_SANITIZE_STACK static uintptr_t current_stack_sp(void)
 #define PAGE_LIST_FULL    2
 #define PAGE_LIST_FREE    3
 
-#define MIN_GC_THRESHOLD_BYTES   (2u * 1024u * 1024u)  /* 2 MB */
-#define MIN_MAJOR_THRESHOLD_BYTES (8u * 1024u * 1024u) /* 8 MB */
-#define MAX_CONSECUTIVE_MINORS   5u
+/* Hardware-aligned minimum collection floor (256 KB = 1 nursery) to prevent livelock */
+#define GC_PACER_MIN_FLOOR_BYTES  GC_NURSERY_SIZE
+#define GC_DEFAULT_PERCENT        100u
+/* Max address span covered by O(1) L1-resident bitsets (64 GB chunks = 2 KB; 4 GB nurseries = 2 KB) */
+#define GC_CHUNK_BITSET_MAX_BITS   16384u
+#define GC_NURSERY_BITSET_MAX_BITS 16384u
 
 /* Global safepoint flag polled by generated LLVM IR (`0` = normal, `1` = STW requested) */
 int32_t __gs_gc_stw_requested = 0;
@@ -262,7 +281,7 @@ static gc_thread_t *_threads_head = NULL;
 static gs_tls_key_t _host_thr_key;
 static gs_once_t _host_key_once = GS_ONCE_INIT;
 
-/* Non-moving 256 KB aligned bump-pointer nurseries + O(1) hash table */
+/* Non-moving 256 KB aligned bump-pointer nurseries + O(1) bitset filter + hash table */
 static gc_nursery_t *_nurseries_head = NULL;
 static gc_nursery_t **_nursery_table = NULL;
 static size_t _nursery_table_cap = 0;
@@ -270,8 +289,11 @@ static size_t _nursery_table_mask = 0;
 static size_t _nursery_count = 0;
 static uintptr_t _min_nursery_addr = UINTPTR_MAX;
 static uintptr_t _max_nursery_addr = 0;
+static uint64_t *_nursery_bitset = NULL;
+static uintptr_t _nursery_bitset_base = 0;
+static size_t _nursery_bitset_bits = 0;
 
-/* Aligned 4 MB chunks + O(1) open-addressing hash table */
+/* Aligned 4 MB chunks + O(1) direct bitset lookup + open-addressing hash table fallback */
 static gc_chunk_t *_chunks_head = NULL;
 static gc_chunk_t **_chunk_table = NULL;
 static size_t _chunk_table_cap = 0;
@@ -279,6 +301,9 @@ static size_t _chunk_table_mask = 0;
 static size_t _chunk_count = 0;
 static uintptr_t _min_chunk_addr = UINTPTR_MAX;
 static uintptr_t _max_chunk_addr = 0;
+static uint64_t *_chunk_bitset = NULL;
+static uintptr_t _chunk_bitset_base = 0;
+static size_t _chunk_bitset_bits = 0;
 
 /* Page lists */
 static gc_page_t *_free_pages = NULL;
@@ -408,8 +433,6 @@ static gc_cleanup_entry_t *_cleanup_pending_head = NULL;
 static gc_cleanup_entry_t *_cleanup_pending_tail = NULL;
 static int64_t _cleanup_next_token = 1;
 static size_t _external_bytes_live = 0;
-static size_t _external_bytes_since_gc = 0;
-static size_t _external_gc_threshold = 64u * 1024u * 1024u; /* 64 MB initial external pressure threshold */
 
 static void gc_drain_cleanups_unlocked(void)
 {
@@ -434,20 +457,27 @@ static void gc_drain_cleanups_unlocked(void)
 static uintptr_t _min_large_addr = UINTPTR_MAX;
 static uintptr_t _max_large_addr = 0;
 
-/* Collection accounting & generational state */
+/* Collection accounting & two-knob feedback Pacer (`gc_percent` + `mem_limit`) */
 static bool _generational_enabled = false;
 static uint32_t _gc_epoch = 1;
 static size_t _minor_collections = 0;
 static size_t _major_collections = 0;
 static size_t _consecutive_minors = 0;
 static size_t _bytes_alloc_since_gc = 0;
-static size_t _gc_threshold_bytes = MIN_GC_THRESHOLD_BYTES;
-static size_t _major_threshold_bytes = MIN_MAJOR_THRESHOLD_BYTES;
+static size_t _gc_percent = GC_DEFAULT_PERCENT;
+static size_t _gc_threshold_bytes = 2u * 1024u * 1024u;
+static size_t _major_threshold_bytes = 8u * 1024u * 1024u;
 static size_t _last_live_bytes = 0;
 static size_t _last_major_live_bytes = 0;
-static size_t _init_threshold_bytes = MIN_GC_THRESHOLD_BYTES;
+static size_t _last_major_retired_nursery_bytes = 0;
+static size_t _old_bytes_grown_since_major = 0;
+static size_t _init_threshold_bytes = 2u * 1024u * 1024u;
+static double _ema_minor_survival = 0.25;
 static bool _gc_heap_inited = false;
 static bool _thresholds_custom = false;
+static bool _gc_stats_enabled = false;
+static uint64_t _total_stw_ns = 0;
+static uint64_t _max_stw_ns = 0;
 
 /* Adversarial GC stress, reclaimed-memory poisoning (0xDE), and write-barrier shadow verifier */
 #ifndef GEISHA_GC_STRESS_DEFAULT
@@ -475,8 +505,9 @@ static gs_mutex_t _ginit_mu = GS_MUTEX_INIT;
 static gs_cond_t _ginit_cv = GS_COND_INIT;
 static gs_thread_id_t _ginit_owner;
 
-static void **_global_roots[MAX_GLOBAL_ROOTS];
+static void ***_global_roots = NULL;
 static size_t _global_roots_count = 0;
+static size_t _global_roots_cap = 0;
 
 /* StableHandle table (1-based slot index in low 32 bits, 1..0x7FFFFFFF generation in high 32 bits; 0 = invalid/null handle, always traced as GC roots) */
 static void **_handle_slots = NULL;
@@ -504,6 +535,18 @@ static size_t _mark_stack_cap = 0;
 /* ---- Forward declarations ---- */
 static void gc_collect_locked(gc_thread_t *collector, bool force_major);
 static bool mark_candidate_ptr(uintptr_t payload_ptr);
+
+static void gc_print_stats_atexit(void)
+{
+    fprintf(stderr,
+            "[geisha-gc] minor=%zu major=%zu stw_ms=%.2f max_stw_ms=%.2f live_mb=%.2f ext_mb=%.2f\n",
+            _minor_collections,
+            _major_collections,
+            (double)_total_stw_ns / 1000000.0,
+            (double)_max_stw_ns / 1000000.0,
+            (double)_last_live_bytes / (1024.0 * 1024.0),
+            (double)_external_bytes_live / (1024.0 * 1024.0));
+}
 
 static void init_size_tables_once(void)
 {
@@ -545,6 +588,25 @@ static void init_size_tables_once(void)
     const char *env_poison = getenv("GEISHA_GC_POISON");
     if (env_poison != NULL && env_poison[0] != '\0') {
         _gc_poison_reclaimed = (strtoll(env_poison, NULL, 10) != 0);
+    }
+    const char *env_pct = getenv("GEISHA_GC_PERCENT");
+    if (env_pct != NULL && env_pct[0] != '\0') {
+        long long parsed = strtoll(env_pct, NULL, 10);
+        if (parsed >= 0 && parsed <= 10000) {
+            _gc_percent = (size_t)parsed;
+        }
+    }
+    const char *env_limit = getenv("GEISHA_GC_MEM_LIMIT");
+    if (env_limit != NULL && env_limit[0] != '\0') {
+        long long parsed = strtoll(env_limit, NULL, 10);
+        if (parsed > 0) {
+            _soft_mem_limit_bytes = (size_t)parsed;
+        }
+    }
+    const char *env_stats = getenv("GEISHA_GC_STATS");
+    if (env_stats != NULL && env_stats[0] != '\0' && strtoll(env_stats, NULL, 10) != 0) {
+        _gc_stats_enabled = true;
+        atexit(gc_print_stats_atexit);
     }
 }
 
@@ -639,6 +701,45 @@ static void chunk_table_grow_locked(void)
     _chunk_table_mask = new_mask;
 }
 
+static void chunk_bitset_rebuild_locked(void)
+{
+    if (_chunk_count == 0 || _min_chunk_addr >= _max_chunk_addr) {
+        free(_chunk_bitset);
+        _chunk_bitset = NULL;
+        _chunk_bitset_base = 0;
+        _chunk_bitset_bits = 0;
+        return;
+    }
+    uintptr_t base = _min_chunk_addr & ~(uintptr_t)(GC_CHUNK_SIZE - 1);
+    size_t span_chunks = (size_t)((_max_chunk_addr - base) >> GC_CHUNK_SHIFT);
+    if (span_chunks == 0 || span_chunks > GC_CHUNK_BITSET_MAX_BITS) {
+        free(_chunk_bitset);
+        _chunk_bitset = NULL;
+        _chunk_bitset_base = 0;
+        _chunk_bitset_bits = 0;
+        return;
+    }
+    size_t words = (span_chunks + 63u) >> 6;
+    uint64_t *nb = (uint64_t *)calloc(words, sizeof(uint64_t));
+    if (nb == NULL) {
+        free(_chunk_bitset);
+        _chunk_bitset = NULL;
+        _chunk_bitset_base = 0;
+        _chunk_bitset_bits = 0;
+        return;
+    }
+    for (gc_chunk_t *ch = _chunks_head; ch != NULL; ch = ch->next) {
+        size_t idx = (size_t)((ch->base - base) >> GC_CHUNK_SHIFT);
+        if (idx < span_chunks) {
+            nb[idx >> 6] |= (1ULL << (idx & 63u));
+        }
+    }
+    free(_chunk_bitset);
+    _chunk_bitset = nb;
+    _chunk_bitset_base = base;
+    _chunk_bitset_bits = span_chunks;
+}
+
 static void chunk_table_insert_locked(gc_chunk_t *c)
 {
     if (_chunk_count * 2 >= _chunk_table_cap) {
@@ -648,12 +749,27 @@ static void chunk_table_insert_locked(gc_chunk_t *c)
     while (_chunk_table[h] != NULL) h = (h + 1) & _chunk_table_mask;
     _chunk_table[h] = c;
     _chunk_count++;
-    if (c->base < _min_chunk_addr) _min_chunk_addr = c->base;
-    if (c->base + GC_CHUNK_SIZE > _max_chunk_addr) _max_chunk_addr = c->base + GC_CHUNK_SIZE;
+    bool bounds_changed = false;
+    if (c->base < _min_chunk_addr) { _min_chunk_addr = c->base; bounds_changed = true; }
+    if (c->base + GC_CHUNK_SIZE > _max_chunk_addr) { _max_chunk_addr = c->base + GC_CHUNK_SIZE; bounds_changed = true; }
+    if (_chunk_bitset != NULL && !bounds_changed && c->base >= _chunk_bitset_base) {
+        size_t idx = (size_t)((c->base - _chunk_bitset_base) >> GC_CHUNK_SHIFT);
+        if (idx < _chunk_bitset_bits) {
+            _chunk_bitset[idx >> 6] |= (1ULL << (idx & 63u));
+            return;
+        }
+    }
+    chunk_bitset_rebuild_locked();
 }
 
 static void chunk_table_remove_locked(gc_chunk_t *c)
 {
+    if (_chunk_bitset != NULL && c->base >= _chunk_bitset_base) {
+        size_t idx = (size_t)((c->base - _chunk_bitset_base) >> GC_CHUNK_SHIFT);
+        if (idx < _chunk_bitset_bits) {
+            _chunk_bitset[idx >> 6] &= ~(1ULL << (idx & 63u));
+        }
+    }
     if (_chunk_table == NULL || _chunk_count == 0) return;
     size_t mask = _chunk_table_mask;
     size_t h = chunk_hash(c->base, mask);
@@ -736,6 +852,45 @@ static void nursery_table_grow_locked(void)
     _nursery_table_mask = new_mask;
 }
 
+static void nursery_bitset_rebuild_locked(void)
+{
+    if (_nursery_count == 0 || _min_nursery_addr >= _max_nursery_addr) {
+        free(_nursery_bitset);
+        _nursery_bitset = NULL;
+        _nursery_bitset_base = 0;
+        _nursery_bitset_bits = 0;
+        return;
+    }
+    uintptr_t base = _min_nursery_addr & ~(uintptr_t)(GC_NURSERY_SIZE - 1);
+    size_t span_nurs = (size_t)((_max_nursery_addr - base) >> GC_NURSERY_SHIFT);
+    if (span_nurs == 0 || span_nurs > GC_NURSERY_BITSET_MAX_BITS) {
+        free(_nursery_bitset);
+        _nursery_bitset = NULL;
+        _nursery_bitset_base = 0;
+        _nursery_bitset_bits = 0;
+        return;
+    }
+    size_t words = (span_nurs + 63u) >> 6;
+    uint64_t *nb = (uint64_t *)calloc(words, sizeof(uint64_t));
+    if (nb == NULL) {
+        free(_nursery_bitset);
+        _nursery_bitset = NULL;
+        _nursery_bitset_base = 0;
+        _nursery_bitset_bits = 0;
+        return;
+    }
+    for (gc_nursery_t *n = _nurseries_head; n != NULL; n = n->next) {
+        size_t idx = (size_t)((n->base - base) >> GC_NURSERY_SHIFT);
+        if (idx < span_nurs) {
+            nb[idx >> 6] |= (1ULL << (idx & 63u));
+        }
+    }
+    free(_nursery_bitset);
+    _nursery_bitset = nb;
+    _nursery_bitset_base = base;
+    _nursery_bitset_bits = span_nurs;
+}
+
 static void nursery_table_insert_locked(gc_nursery_t *n)
 {
     if (_nursery_count * 2 >= _nursery_table_cap) {
@@ -745,12 +900,27 @@ static void nursery_table_insert_locked(gc_nursery_t *n)
     while (_nursery_table[h] != NULL) h = (h + 1) & _nursery_table_mask;
     _nursery_table[h] = n;
     _nursery_count++;
-    if (n->base < _min_nursery_addr) _min_nursery_addr = n->base;
-    if (n->end > _max_nursery_addr) _max_nursery_addr = n->end;
+    bool bounds_changed = false;
+    if (n->base < _min_nursery_addr) { _min_nursery_addr = n->base; bounds_changed = true; }
+    if (n->end > _max_nursery_addr) { _max_nursery_addr = n->end; bounds_changed = true; }
+    if (_nursery_bitset != NULL && !bounds_changed && n->base >= _nursery_bitset_base) {
+        size_t idx = (size_t)((n->base - _nursery_bitset_base) >> GC_NURSERY_SHIFT);
+        if (idx < _nursery_bitset_bits) {
+            _nursery_bitset[idx >> 6] |= (1ULL << (idx & 63u));
+            return;
+        }
+    }
+    nursery_bitset_rebuild_locked();
 }
 
 static void nursery_table_remove_locked(gc_nursery_t *n)
 {
+    if (_nursery_bitset != NULL && n->base >= _nursery_bitset_base) {
+        size_t idx = (size_t)((n->base - _nursery_bitset_base) >> GC_NURSERY_SHIFT);
+        if (idx < _nursery_bitset_bits) {
+            _nursery_bitset[idx >> 6] &= ~(1ULL << (idx & 63u));
+        }
+    }
     if (_nursery_table == NULL || _nursery_count == 0) return;
     size_t mask = _nursery_table_mask;
     size_t h = nursery_hash(n->base, mask);
@@ -781,6 +951,13 @@ static inline gc_nursery_t *find_nursery(uintptr_t addr)
         return NULL;
     }
     uintptr_t nbase = addr & ~(uintptr_t)(GC_NURSERY_SIZE - 1);
+    if (__builtin_expect(_nursery_bitset != NULL, 1)) {
+        size_t idx = (size_t)((nbase - _nursery_bitset_base) >> GC_NURSERY_SHIFT);
+        if (idx >= _nursery_bitset_bits ||
+            (_nursery_bitset[idx >> 6] & (1ULL << (idx & 63u))) == 0) {
+            return NULL;
+        }
+    }
     size_t mask = _nursery_table_mask;
     size_t h = nursery_hash(nbase, mask);
     for (;;) {
@@ -820,10 +997,22 @@ static gc_nursery_t *alloc_nursery_locked(void)
 
 static inline gc_chunk_t *find_chunk(uintptr_t addr)
 {
-    if (addr < _min_chunk_addr || addr >= _max_chunk_addr || _chunk_table == NULL) {
+    if (addr < _min_chunk_addr || addr >= _max_chunk_addr) {
         return NULL;
     }
     uintptr_t cbase = addr & ~(uintptr_t)(GC_CHUNK_SIZE - 1);
+    if (__builtin_expect(_chunk_bitset != NULL, 1)) {
+        size_t idx = (size_t)((cbase - _chunk_bitset_base) >> GC_CHUNK_SHIFT);
+        if (idx < _chunk_bitset_bits) {
+            return ((_chunk_bitset[idx >> 6] & (1ULL << (idx & 63u))) != 0)
+                 ? (gc_chunk_t *)cbase
+                 : NULL;
+        }
+        return NULL;
+    }
+    if (_chunk_table == NULL) {
+        return NULL;
+    }
     size_t mask = _chunk_table_mask;
     size_t h = chunk_hash(cbase, mask);
     for (;;) {
@@ -1062,10 +1251,16 @@ void gc_register_root(void **slot)
             return;
         }
     }
-    if (_global_roots_count >= MAX_GLOBAL_ROOTS) {
-        gs_mutex_unlock(&_gc_mu);
-        fprintf(stderr, "GC fatal: MAX_GLOBAL_ROOTS (%u) exceeded\n", (unsigned)MAX_GLOBAL_ROOTS);
-        abort();
+    if (_global_roots_count >= _global_roots_cap) {
+        size_t new_cap = (_global_roots_cap == 0) ? 256u : (_global_roots_cap * 2u);
+        void ***nb = (void ***)realloc(_global_roots, new_cap * sizeof(void **));
+        if (nb == NULL) {
+            gs_mutex_unlock(&_gc_mu);
+            fprintf(stderr, "GC fatal: global roots allocation failed\n");
+            abort();
+        }
+        _global_roots = nb;
+        _global_roots_cap = new_cap;
     }
     _global_roots[_global_roots_count++] = slot;
     gs_mutex_unlock(&_gc_mu);
@@ -1132,14 +1327,12 @@ static void compute_default_thresholds(size_t init_size_words, size_t *minor_out
     }
 
     size_t init_bytes = init_size_words * WORD_SIZE;
-    /* Respect small GEISHA_GC_HEAP_WORDS for GC stress testing, otherwise floor at 2 MB */
-    if (env_words == NULL && init_bytes < MIN_GC_THRESHOLD_BYTES) {
-        init_bytes = MIN_GC_THRESHOLD_BYTES;
+    /* Respect small GEISHA_GC_HEAP_WORDS for GC stress testing; otherwise start at 2 MB */
+    if (env_words == NULL && init_bytes < 2u * 1024u * 1024u) {
+        init_bytes = 2u * 1024u * 1024u;
     }
     *minor_out = init_bytes;
-    *major_out = (init_bytes * 4 > MIN_MAJOR_THRESHOLD_BYTES)
-               ? (init_bytes * 4)
-               : ((env_words != NULL) ? (init_bytes * 4) : MIN_MAJOR_THRESHOLD_BYTES);
+    *major_out = init_bytes * 4u;
 }
 
 void gc_init_with_stack(size_t init_size_words, void *stack_anchor)
@@ -1457,8 +1650,23 @@ void gc_leave_blocking(void)
     }
 }
 
-/* ---- Sticky Generational Write Barrier (race-free under TSan & safe on stack pointers) ---- */
-void gc_write_barrier(void *container_ptr)
+static inline void remset_append_self(gc_thread_t *self, uintptr_t addr)
+{
+    if (__builtin_expect(self->remset_len >= self->remset_cap, 0)) {
+        size_t ncap = (self->remset_cap == 0) ? 256 : (self->remset_cap * 2);
+        uintptr_t *nb = (uintptr_t *)realloc(self->remset, ncap * sizeof(uintptr_t));
+        if (nb == NULL) {
+            fprintf(stderr, "GC remset allocation failed\n");
+            abort();
+        }
+        self->remset = nb;
+        self->remset_cap = ncap;
+    }
+    self->remset[self->remset_len++] = addr;
+}
+
+/* ---- Sticky Generational Write Barrier (512 B Card Table for large arrays, object remset for small) ---- */
+static void gc_write_barrier_impl(void *container_ptr, void *slot_ptr, size_t elem_bytes, bool has_slot)
 {
     if (__builtin_expect(container_ptr == NULL, 0)) {
         return;
@@ -1487,7 +1695,37 @@ void gc_write_barrier(void *container_ptr)
 
     if (!__atomic_load_n(&_generational_enabled, __ATOMIC_RELAXED)) return;
 
-    /* Slow path (entered at most once per old-gen object per Minor GC): verify heap membership under `_gc_mu` */
+    /* Lock-free O(1) 512 B Card Table fast path for old large pointer arrays */
+    if (Is_large_card_hdr(prev)) {
+        gc_large_t *lo = (gc_large_t *)(addr - GC_LARGE_HDR_OFFSET);
+        if (has_slot && lo->cards != NULL) {
+            uintptr_t saddr = (uintptr_t)slot_ptr;
+            uintptr_t pend = lo->payload_ptr + lo->payload_words * WORD_SIZE;
+            size_t span = (elem_bytes > 0) ? elem_bytes : WORD_SIZE;
+            if (saddr >= lo->payload_ptr && saddr < pend) {
+                uintptr_t send = saddr + span - 1u;
+                if (send >= pend) send = pend - 1u;
+                size_t c_lo = (size_t)((saddr - lo->payload_ptr) >> GC_CARD_SHIFT);
+                size_t c_hi = (size_t)((send - lo->payload_ptr) >> GC_CARD_SHIFT);
+                if (c_hi >= lo->card_count) c_hi = lo->card_count - 1u;
+                for (size_t cidx = c_lo; cidx <= c_hi; cidx++) {
+                    if (__atomic_load_n(&lo->cards[cidx], __ATOMIC_RELAXED) == 0) {
+                        __atomic_store_n(&lo->cards[cidx], 1, __ATOMIC_RELAXED);
+                    }
+                }
+            } else {
+                __atomic_store_n(&lo->card_all_dirty, 1, __ATOMIC_RELAXED);
+            }
+        } else {
+            __atomic_store_n(&lo->card_all_dirty, 1, __ATOMIC_RELAXED);
+        }
+        if (__atomic_exchange_n(&lo->card_queued, 1, __ATOMIC_RELAXED) == 0) {
+            remset_append_self(self, addr);
+        }
+        return;
+    }
+
+    /* Slow path (entered at most once per old-gen small object per Minor GC): verify heap membership under `_gc_mu` */
     bool valid_old_heap = false;
     gs_mutex_lock(&_gc_mu);
     gc_nursery_t *nurs = find_nursery(addr);
@@ -1523,18 +1761,17 @@ void gc_write_barrier(void *container_ptr)
         return;
     }
 
-    /* Append to thread-local remembered set */
-    if (__builtin_expect(self->remset_len >= self->remset_cap, 0)) {
-        size_t ncap = (self->remset_cap == 0) ? 256 : (self->remset_cap * 2);
-        uintptr_t *nb = (uintptr_t *)realloc(self->remset, ncap * sizeof(uintptr_t));
-        if (nb == NULL) {
-            fprintf(stderr, "GC remset allocation failed\n");
-            abort();
-        }
-        self->remset = nb;
-        self->remset_cap = ncap;
-    }
-    self->remset[self->remset_len++] = addr;
+    remset_append_self(self, addr);
+}
+
+void gc_write_barrier(void *container_ptr)
+{
+    gc_write_barrier_impl(container_ptr, NULL, 0, false);
+}
+
+void gc_write_barrier_slot(void *container_ptr, void *slot_ptr, size_t elem_bytes)
+{
+    gc_write_barrier_impl(container_ptr, slot_ptr, elem_bytes, true);
 }
 
 /* ---- Lazy Sweep of a single 16 KB page (runs outside STW on refill!) ---- */
@@ -1756,11 +1993,25 @@ static void *alloc_large_object(size_t size_bytes, size_t payload_words, bool no
     gc_large_t *lo = (gc_large_t *)raw;
     uintptr_t payload_ptr = (uintptr_t)raw + hdr_offset;
     header_t *hp = (header_t *)(payload_ptr - Header_size);
-    *hp = make_gc_header(payload_words, noscan, has_mask, ptr_mask);
+    header_t lhdr = make_gc_header(payload_words, noscan, has_mask, ptr_mask);
 
     lo->map_size = map_size;
     lo->payload_words = payload_words;
     lo->payload_ptr = payload_ptr;
+    lo->cards = NULL;
+    lo->card_count = 0;
+    lo->card_queued = 0;
+    lo->card_all_dirty = 0;
+    if (!noscan) {
+        size_t ccnt = (payload_words * WORD_SIZE + GC_CARD_SIZE - 1u) >> GC_CARD_SHIFT;
+        uint8_t *cbuf = (uint8_t *)calloc(ccnt, 1u);
+        if (cbuf != NULL) {
+            lo->cards = cbuf;
+            lo->card_count = ccnt;
+            lhdr |= HEADER_LARGE_CARD_BIT;
+        }
+    }
+    *hp = lhdr;
     lo->marked = false;
     lo->prev = NULL;
     lo->next = _large_head;
@@ -2190,7 +2441,38 @@ static void scan_object_children_only(uintptr_t payload_ptr)
 
     size_t sp = 0;
     const uintptr_t *fields = (const uintptr_t *)payload_ptr;
-    if (Has_ptr_mask_hdr(hdr_val)) {
+    if (Is_large_card_hdr(hdr_val)) {
+        gc_large_t *lo = (gc_large_t *)(payload_ptr - GC_LARGE_HDR_OFFSET);
+        size_t payload_words = lo->payload_words;
+        if (lo->card_all_dirty || lo->cards == NULL) {
+            lo->card_all_dirty = 0;
+            lo->card_queued = 0;
+            if (lo->cards != NULL) memset(lo->cards, 0, lo->card_count);
+            for (size_t i = 0; i < payload_words; i++) {
+                uintptr_t val = fields[i];
+                if (val != 0) {
+                    try_mark_ptr_push(val, &sp);
+                }
+            }
+        } else {
+            lo->card_queued = 0;
+            size_t ccnt = lo->card_count;
+            uint8_t *cards = lo->cards;
+            for (size_t c = 0; c < ccnt; c++) {
+                if (cards[c] == 0) continue;
+                cards[c] = 0;
+                size_t wstart = c * GC_CARD_WORDS;
+                size_t wend = wstart + GC_CARD_WORDS;
+                if (wend > payload_words) wend = payload_words;
+                for (size_t i = wstart; i < wend; i++) {
+                    uintptr_t val = fields[i];
+                    if (val != 0) {
+                        try_mark_ptr_push(val, &sp);
+                    }
+                }
+            }
+        }
+    } else if (Has_ptr_mask_hdr(hdr_val)) {
         uint64_t mask = Get_ptr_mask_hdr(hdr_val);
         while (mask != 0) {
             unsigned i = (unsigned)__builtin_ctzll(mask);
@@ -2569,20 +2851,29 @@ static void verify_old_object_locked(uintptr_t hdr_addr, size_t large_words, con
         for (size_t i = 0; i < payload_words; i++) {
             uintptr_t val = fields[i];
             if (is_young_heap_obj_locked(val, &target_region)) {
-                bool rem_bit = Is_remembered_hdr(hdr);
-                bool in_rem = is_in_remsets_locked(payload_ptr);
-                if (!rem_bit || !in_rem) {
+                bool covered = false;
+                if (Is_large_card_hdr(hdr)) {
+                    gc_large_t *lo = (gc_large_t *)(payload_ptr - GC_LARGE_HDR_OFFSET);
+                    size_t cidx = (i * WORD_SIZE) >> GC_CARD_SHIFT;
+                    bool card_dirty = (lo->card_all_dirty != 0)
+                                   || (lo->cards != NULL && cidx < lo->card_count && lo->cards[cidx] != 0);
+                    covered = (lo->card_queued != 0 && card_dirty && is_in_remsets_locked(payload_ptr));
+                } else {
+                    covered = (Is_remembered_hdr(hdr) && is_in_remsets_locked(payload_ptr));
+                }
+                if (!covered) {
                     fprintf(stderr,
                             "GC WRITE-BARRIER VIOLATION (shadow verifier, conservative scan, minor #%zu, major #%zu):\n"
-                            "  old object : %p (region=%s, hdr=0x%016llx, has_mask=0, words=%zu)\n"
+                            "  old object : %p (region=%s, hdr=0x%016llx, has_mask=0, large_card=%d, words=%zu)\n"
                             "  field slot : word %zu (byte offset +%zu)\n"
                             "  young ptr  : %p (region=%s)\n"
                             "  wb state   : remembered_bit=%d, in_remset=%d\n",
                             _minor_collections, _major_collections,
-                            (void *)payload_ptr, obj_region, (unsigned long long)hdr, payload_words,
+                            (void *)payload_ptr, obj_region, (unsigned long long)hdr,
+                            Is_large_card_hdr(hdr) ? 1 : 0, payload_words,
                             i, i * WORD_SIZE,
                             (void *)val, target_region,
-                            rem_bit ? 1 : 0, in_rem ? 1 : 0);
+                            Is_remembered_hdr(hdr) ? 1 : 0, is_in_remsets_locked(payload_ptr) ? 1 : 0);
                     abort();
                 }
             }
@@ -2726,13 +3017,18 @@ static void verify_write_barriers_locked(void)
             }
         }
 
-        /* 5. Verify remset entries carry HEADER_REMEMBERED_BIT */
+        /* 5. Verify remset entries carry HEADER_REMEMBERED_BIT or card_queued */
         for (size_t i = 0; i < t->remset_len; i++) {
             uintptr_t obj_ptr = t->remset[i];
             header_t hdr = __atomic_load_n((const header_t *)(obj_ptr - Header_size), __ATOMIC_RELAXED);
-            if (!Is_remembered_hdr(hdr)) {
+            bool ok = Is_remembered_hdr(hdr);
+            if (!ok && Is_large_card_hdr(hdr)) {
+                gc_large_t *lo = (gc_large_t *)(obj_ptr - GC_LARGE_HDR_OFFSET);
+                ok = (lo->card_queued != 0);
+            }
+            if (!ok) {
                 fprintf(stderr,
-                        "GC WRITE-BARRIER VERIFIER ERROR (minor #%zu, major #%zu): remset entry %p missing HEADER_REMEMBERED_BIT (hdr=0x%016llx)\n",
+                        "GC WRITE-BARRIER VERIFIER ERROR (minor #%zu, major #%zu): remset entry %p missing remembered/card_queued flag (hdr=0x%016llx)\n",
                         _minor_collections, _major_collections, (void *)obj_ptr, (unsigned long long)hdr);
                 abort();
             }
@@ -2741,9 +3037,14 @@ static void verify_write_barriers_locked(void)
     for (size_t i = 0; i < _orphan_remset_len; i++) {
         uintptr_t obj_ptr = _orphan_remset[i];
         header_t hdr = __atomic_load_n((const header_t *)(obj_ptr - Header_size), __ATOMIC_RELAXED);
-        if (!Is_remembered_hdr(hdr)) {
+        bool ok = Is_remembered_hdr(hdr);
+        if (!ok && Is_large_card_hdr(hdr)) {
+            gc_large_t *lo = (gc_large_t *)(obj_ptr - GC_LARGE_HDR_OFFSET);
+            ok = (lo->card_queued != 0);
+        }
+        if (!ok) {
             fprintf(stderr,
-                    "GC WRITE-BARRIER VERIFIER ERROR (minor #%zu, major #%zu): orphan remset entry %p missing HEADER_REMEMBERED_BIT (hdr=0x%016llx)\n",
+                    "GC WRITE-BARRIER VERIFIER ERROR (minor #%zu, major #%zu): orphan remset entry %p missing remembered/card_queued flag (hdr=0x%016llx)\n",
                     _minor_collections, _major_collections, (void *)obj_ptr, (unsigned long long)hdr);
             abort();
         }
@@ -2754,6 +3055,10 @@ static void verify_write_barriers_locked(void)
 
 static void gc_collect_locked(gc_thread_t *collector, bool force_major)
 {
+    uint64_t stw_start_ns = _gc_stats_enabled ? gc_monotonic_ns() : 0u;
+    size_t alloc_before_gc = _bytes_alloc_since_gc;
+    size_t prev_live_before_gc = _last_live_bytes;
+
     _stw_in_progress = true;
     _large_ranges_ready = false;
     __atomic_store_n(&__gs_gc_stw_requested, 1, __ATOMIC_SEQ_CST);
@@ -2773,16 +3078,21 @@ static void gc_collect_locked(gc_thread_t *collector, bool force_major)
                                          t->scanned_region_slabs * sizeof(gs_scanned_region_slab));
     }
 
-    /* Decide Minor vs Major GC */
+    /* Decide Minor vs Major GC using principled old-gen growth & effective live budget
+     * (no fixed MAX_CONSECUTIVE_MINORS thrashing!) */
     bool gen_enabled = __atomic_load_n(&_generational_enabled, __ATOMIC_RELAXED);
-    size_t minor_limit = (_gc_stress_interval > 0)
-                       ? ((_gc_stress_major_every > 0) ? (_gc_stress_major_every - 1u) : 0u)
-                       : MAX_CONSECUTIVE_MINORS;
+    bool stress_major = (_gc_stress_interval > 0)
+                     && (_gc_stress_major_every > 0)
+                     && (_consecutive_minors >= _gc_stress_major_every - 1u);
+    size_t eff_live_now = gc_budget_add(gc_budget_add(_last_live_bytes, scoped_live_bytes),
+                                        _external_bytes_live);
+    size_t projected_old = gc_budget_add(_last_major_live_bytes, _old_bytes_grown_since_major);
     bool is_major = force_major
                  || !gen_enabled
                  || (_major_collections == 0 && _minor_collections == 0)
-                 || (_consecutive_minors >= minor_limit)
-                 || (gc_budget_add(_last_live_bytes, scoped_live_bytes) >= _major_threshold_bytes)
+                 || stress_major
+                 || (eff_live_now >= _major_threshold_bytes)
+                 || (projected_old >= _major_threshold_bytes)
                  || (gc_budget_add(_large_total_bytes, scoped_live_bytes) >= _major_threshold_bytes);
 
     /* Retire all thread-local slab caches (pages remain linked in `_active_pages[c]`) */
@@ -2814,6 +3124,11 @@ static void gc_collect_locked(gc_thread_t *collector, bool force_major)
         }
         for (gc_large_t *lo = _large_head; lo != NULL; lo = lo->next) {
             lo->marked = false;
+            lo->card_queued = 0;
+            lo->card_all_dirty = 0;
+            if (lo->cards != NULL) {
+                memset(lo->cards, 0, lo->card_count);
+            }
         }
         /* Clear all remembered bits & thread/orphan remsets */
         for (gc_thread_t *t = _threads_head; t != NULL; t = t->next) {
@@ -2928,10 +3243,7 @@ static void gc_collect_locked(gc_thread_t *collector, bool force_major)
             }
             e = next;
         }
-        _external_bytes_since_gc = 0;
-        size_t next_ext = _external_bytes_live / 2u;
-        if (next_ext < 64u * 1024u * 1024u) next_ext = 64u * 1024u * 1024u;
-        _external_gc_threshold = next_ext;
+        /* External ForeignPtr bytes are unified into the Pacer effective_live budget below */
     }
 
     /* 6. Reclassify slab pages (ZERO per-object sweep during STW!) & release empty pages to OS */
@@ -3001,6 +3313,7 @@ static void gc_collect_locked(gc_thread_t *collector, bool force_major)
     }
 
     /* 6b. Sweep & O(1)-reset bump-pointer nurseries; munmap dead retired nurseries */
+    size_t retired_nursery_bytes = 0;
     {
         gc_nursery_t *n = _nurseries_head;
         while (n != NULL) {
@@ -3057,6 +3370,9 @@ static void gc_collect_locked(gc_thread_t *collector, bool force_major)
                         }
                     }
                     n->owned = false;
+                }
+                if (!n->owned) {
+                    retired_nursery_bytes += GC_NURSERY_SIZE;
                 }
                 if (is_major && !n->owned) {
                     /* Release dead 16 KB pages inside retired nurseries back to OS (coalesced) */
@@ -3115,6 +3431,9 @@ static void gc_collect_locked(gc_thread_t *collector, bool force_major)
             else _large_head = lo->next;
             if (lo->next != NULL) lo->next->prev = lo->prev;
             large_table_remove_locked(lo);
+            free(lo->cards);
+            lo->cards = NULL;
+            lo->card_count = 0;
             size_t msz = lo->map_size;
             if (_large_total_bytes >= msz) _large_total_bytes -= msz;
             else _large_total_bytes = 0;
@@ -3136,54 +3455,102 @@ static void gc_collect_locked(gc_thread_t *collector, bool force_major)
     _bytes_alloc_since_gc = 0;
     _last_live_bytes = total_live_bytes;
 
-    /* Charge registered arrays to the collection budget while leaving
-     * the heap-only live count and sweep/trim paths unchanged. */
-    size_t budget_live_bytes = gc_budget_add(total_live_bytes, scoped_live_bytes);
-    size_t soft_headroom = 0;
-    if (_soft_mem_limit_bytes > 0) {
-        size_t budget = (_soft_mem_limit_bytes > budget_live_bytes)
-                      ? (_soft_mem_limit_bytes - budget_live_bytes)
-                      : 0u;
-        soft_headroom = budget / 2u;
-        size_t min_headroom = _soft_mem_limit_bytes / 8u;
-        if (min_headroom > 2u * 1024u * 1024u) min_headroom = 2u * 1024u * 1024u;
-        if (min_headroom < 256u * 1024u) min_headroom = 256u * 1024u;
-        if (soft_headroom < min_headroom) soft_headroom = min_headroom;
-    }
+    /* Unified effective live set: heap + scoped ptr arrays/regions + external ForeignPtr bytes */
+    size_t effective_live = gc_budget_add(gc_budget_add(total_live_bytes, scoped_live_bytes),
+                                          _external_bytes_live);
 
+    /* Update exact old-gen net growth & EMA minor survival rate */
     if (is_major) {
         gs_scanned_region_trim(GS_REGION_POOL_LIMIT);
         _major_collections++;
         _consecutive_minors = 0;
-        _last_major_live_bytes = total_live_bytes;
-        size_t next_major = gc_budget_add(budget_live_bytes, budget_live_bytes);
+        _last_major_live_bytes = effective_live;
+        _last_major_retired_nursery_bytes = retired_nursery_bytes;
+        _old_bytes_grown_since_major = 0;
+
+        /* Target next Major heap = effective_live * (100 + gc_percent) / 100
+         * When unconstrained (mem_limit == 0), floor at 4 MB (like Go's minHeapSize) so tiny-live
+         * throughput workloads don't thrash GC; when mem_limit > 0, drop smoothly to 256 KB. */
+        size_t min_major_floor = (_soft_mem_limit_bytes == 0 && !_thresholds_custom)
+                               ? (4u * 1024u * 1024u)
+                               : (GC_PACER_MIN_FLOOR_BYTES * 2u);
+        size_t growth_budget = (effective_live / 100u) * _gc_percent
+                             + ((effective_live % 100u) * _gc_percent) / 100u;
+        if (growth_budget < min_major_floor) {
+            growth_budget = min_major_floor;
+        }
+        size_t next_major = gc_budget_add(effective_live, growth_budget);
+        if (_thresholds_custom && next_major < _init_threshold_bytes * 4u) {
+            next_major = _init_threshold_bytes * 4u;
+        }
         if (_soft_mem_limit_bytes > 0) {
-            size_t limited = gc_budget_add(budget_live_bytes, soft_headroom);
-            if (limited < next_major) next_major = limited;
-        } else if (next_major < MIN_MAJOR_THRESHOLD_BYTES && _init_threshold_bytes >= MIN_GC_THRESHOLD_BYTES) {
-            next_major = MIN_MAJOR_THRESHOLD_BYTES;
-        } else if (next_major < _init_threshold_bytes * 4) {
-            next_major = _init_threshold_bytes * 4;
+            size_t headroom = (_soft_mem_limit_bytes > effective_live)
+                            ? (_soft_mem_limit_bytes - effective_live)
+                            : 0u;
+            size_t soft_target = gc_budget_add(effective_live,
+                                               (headroom / 2u > GC_PACER_MIN_FLOOR_BYTES)
+                                                   ? (headroom / 2u)
+                                                   : GC_PACER_MIN_FLOOR_BYTES);
+            if (soft_target < next_major) next_major = soft_target;
         }
         _major_threshold_bytes = next_major;
     } else {
         _minor_collections++;
         _consecutive_minors++;
+        size_t delta_live = (total_live_bytes > prev_live_before_gc)
+                          ? (total_live_bytes - prev_live_before_gc)
+                          : 0u;
+        _old_bytes_grown_since_major = gc_budget_add(_old_bytes_grown_since_major, delta_live);
+        size_t new_retired = (retired_nursery_bytes > _last_major_retired_nursery_bytes)
+                           ? (retired_nursery_bytes - _last_major_retired_nursery_bytes)
+                           : 0u;
+        if (new_retired > _old_bytes_grown_since_major) {
+            _old_bytes_grown_since_major = new_retired;
+        }
+        if (alloc_before_gc > 0) {
+            double surv = (double)delta_live / (double)alloc_before_gc;
+            if (surv > 1.0) surv = 1.0;
+            _ema_minor_survival = 0.7 * _ema_minor_survival + 0.3 * surv;
+        }
     }
 
-    /* Adaptive next-GC threshold: at least `_init_threshold_bytes` (unless constrained by soft limit), scaling with live set */
-    size_t next_thresh = is_major ? (budget_live_bytes / 2) : (budget_live_bytes / 4);
-    if (next_thresh < _init_threshold_bytes) {
+    /* Adaptive Minor Pacer driven by (gc_percent, mem_limit, survival rate):
+     * - Low survival (<20%): widen Minor budget up to 1/2 remaining Major headroom for throughput
+     * - High survival or tight mem_limit: tighten smoothly to keep RSS low */
+    size_t major_headroom = (_major_threshold_bytes > effective_live)
+                          ? (_major_threshold_bytes - effective_live)
+                          : GC_PACER_MIN_FLOOR_BYTES;
+    size_t next_thresh;
+    if (_ema_minor_survival < 0.20) {
+        next_thresh = major_headroom / 2u;
+    } else if (_ema_minor_survival < 0.50) {
+        next_thresh = major_headroom / 3u;
+    } else {
+        next_thresh = major_headroom / 4u;
+    }
+    size_t min_minor_floor = (_soft_mem_limit_bytes == 0 && !_thresholds_custom)
+                           ? (2u * 1024u * 1024u)
+                           : GC_PACER_MIN_FLOOR_BYTES;
+    if (_thresholds_custom && next_thresh < _init_threshold_bytes) {
         next_thresh = _init_threshold_bytes;
     }
-    /* Cap nursery budget at 16 MB for responsive Minor GC pauses */
-    if (gen_enabled && !is_major && next_thresh > 16u * 1024u * 1024u) {
-        next_thresh = 16u * 1024u * 1024u;
+    if (next_thresh < min_minor_floor) {
+        next_thresh = min_minor_floor;
     }
-    if (soft_headroom > 0 && next_thresh > soft_headroom) {
-        next_thresh = soft_headroom;
+    if (_soft_mem_limit_bytes > 0) {
+        size_t soft_headroom = (_soft_mem_limit_bytes > effective_live)
+                             ? ((_soft_mem_limit_bytes - effective_live) / 2u)
+                             : GC_PACER_MIN_FLOOR_BYTES;
+        if (soft_headroom < GC_PACER_MIN_FLOOR_BYTES) soft_headroom = GC_PACER_MIN_FLOOR_BYTES;
+        if (next_thresh > soft_headroom) next_thresh = soft_headroom;
     }
     _gc_threshold_bytes = next_thresh;
+
+    if (_gc_stats_enabled && stw_start_ns != 0u) {
+        uint64_t dt = gc_monotonic_ns() - stw_start_ns;
+        _total_stw_ns += dt;
+        if (dt > _max_stw_ns) _max_stw_ns = dt;
+    }
 
     if (collector != NULL) {
         __atomic_store_n(&collector->state, THR_RUNNING, __ATOMIC_SEQ_CST);
@@ -3481,6 +3848,14 @@ void gc_set_thresholds(size_t minor_bytes, size_t major_bytes)
     gs_mutex_unlock(&_gc_mu);
 }
 
+void gc_set_percent(size_t gc_percent)
+{
+    if (gc_percent > 10000u) gc_percent = 10000u;
+    gs_mutex_lock(&_gc_mu);
+    _gc_percent = gc_percent;
+    gs_mutex_unlock(&_gc_mu);
+}
+
 void gc_set_mem_limit(size_t soft_limit_bytes)
 {
     gs_mutex_lock(&_gc_mu);
@@ -3540,9 +3915,9 @@ int64_t gc_cleanup_register(void *owner, gc_cleanup_fn fn, void *arg, size_t ext
         _cleanup_active_head->prev = e;
     }
     _cleanup_active_head = e;
-    _external_bytes_live += external_bytes;
-    _external_bytes_since_gc += external_bytes;
-    if (_external_bytes_since_gc >= _external_gc_threshold && !_stw_in_progress) {
+    _external_bytes_live = gc_budget_add(_external_bytes_live, external_bytes);
+    _bytes_alloc_since_gc = gc_budget_add(_bytes_alloc_since_gc, external_bytes);
+    if (_bytes_alloc_since_gc >= _gc_threshold_bytes && !_stw_in_progress) {
         trigger_gc = true;
     }
     gs_mutex_unlock(&_gc_mu);
