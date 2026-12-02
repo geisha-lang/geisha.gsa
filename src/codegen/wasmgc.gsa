@@ -15,13 +15,13 @@
 use std.control.{Foldable, forEach}
 use std.option.{Option, Some, None}
 use std.result.{Result, Ok, Err}
-use std.list.{listRev, listLen}
-use std.vec.{Vec, vecNew, vecPush, vecLen, vecGetOr}
+use std.list.{listRev, listLen, listMap}
+use std.vec.{Vec, vecNew, vecPush, vecLen}
 use std.map.{Map, mapNew, mapGet, mapInsert, mapContains}
 use std.buf.{StringBuf, MkStringBuf, bufNew, bufLen, bufPushByte, bufPushBuf}
 use std.str.{strStartsWith}
 use ast.{
-    Type, TyVoid, TyVar, TyCon, TyArr, TyTuple, TyComp,
+    Type, TyVoid, TyCon, TyArr, TyTuple,
     schemeBody,
     Lit, LitInt, LitInt32, LitInt64, LitPendingInt, LitFloat, LitFloat32, LitChar, LitStr, LitBool, LitUnit,
     BinOp, OpAdd, OpSub, OpMul, OpDiv, OpRem, OpAnd, OpOr,
@@ -33,13 +33,16 @@ use ast.{
     emptySpan,
     Plate, eachChild
 }
-use infer.{AdtInfo, findVariantByName, buildPairMap}
+use infer.{findVariantByName, buildPairMap}
 use core.{
     TaggedTerm,
     TmLit, TmVar, TmGlobalVar, TmTuple, TmBlock, TmMakeCls, TmApplyCls, TmApplyDir,
     TmBin, TmUn, TmLet, TmIf, TmWhile, TmMatch, TmMakeData, TmGetTag,
-    FunDef, GlobalValDef, CoreProgram,
-    extractTypeArgs
+    FunDef, GlobalValDef, CoreProgram
+}
+use codegen.shared.{
+    isVoidTy, substTypeList, extractAdtNameAndArgs, findNullNicheByName,
+    collectExportPairs, eachListIndexed
 }
 
 pub use codegen.wasmgc.types.{
@@ -51,23 +54,23 @@ pub use codegen.wasmgc.glue.{ emitProgramWasmGcGlue, emitProgramWasmGcDts }
 use codegen.wasmgc.types.{
     emitUleb, emitSleb, emitSleb64, emitF32Le, emitF64Le, emitWasmName, emitSection,
     WgcValType, WTI32, WTI64, WTF64, WTAny, WTRefNull,
-    WTDPlaceholder,
     emitValType, emitTypeDef, emitDefaultVal,
     WALEnumI31, WALSingleStruct, WALMultiAdt,
-    MkWgcImport, MkWgcDefinedFn, MkWgcGlobal, MkWgcExport,
+    MkWgcGlobal, MkWgcExport,
     WgcModule, newWgcModule, setWgcErr, internFuncType, internTupleType, internClsTypes, internClsEnvType,
-    isVoidTy, tyConName, substTypeList, resolveAdtLayout, mapGeishaTypesToWgc,
+    resolveAdtLayout, mapGeishaTypesToWgc,
     geishaTypeToWgc, geishaRetToWgc, emitBlockType,
     registerRefFunc, allocDefinedFn, setDefinedFnBody, internStringLit, addHostImport,
-    WgcFnCtx, MkWgcFnCtx, fcAllocLocal, lookupLocalWgc, WgcEmitHooks
+    WgcFnCtx, MkWgcFnCtx, fcAllocLocal, lookupLocalWgc, findVariantTypeIdx,
+    WgcEmitHooks, emitHookVal, emitHookDiscard, emitHookArgs,
+    emitGet, emitSet, emitCall, emitI32Const,
+    emitStructNew, emitStructGet, emitStructSet, emitRefCast, emitArrayNewDefault
 }
 use codegen.wasmgc.runtime.{
     wrapSimpleBody, getOrCreateHelper, getOrCreateTopFnThunk
 }
 use codegen.wasmgc.ops.{tryEmitBuiltinWgc, emitExternCallWgc}
-use codegen.wasmgc.glue.{
-    collectWgcExportPairs, typeUsesString, isReservedWgcExportName
-}
+use codegen.wasmgc.glue.{typeUsesString, isReservedWgcExportName}
 
 def regHostImport(wm: WgcModule, needsStr: Bool, name: String, params: List WgcValType, rets: List WgcValType): Void = {
     if (needsStr) wm.wmNeedsStrInterop <- true;
@@ -119,37 +122,16 @@ def discoverImports(wm: WgcModule): Void = {
     })
 }
 
-def emitTermAsVal(fctx: WgcFnCtx, tm: TaggedTerm, locals: List (String, Int, WgcValType)): Void = {
-    let ty = schemeBody(tm.tscm);
-    emitWgcExpr(fctx, tm, locals, false);
-    if (isVoidTy(ty)) {
-        bufPushByte(fctx.fcCode, 0x41);
-        bufPushByte(fctx.fcCode, 0x00)
-    }
-}
-
-def emitTermDiscard(fctx: WgcFnCtx, tm: TaggedTerm, locals: List (String, Int, WgcValType)): Void = {
-    let ty = schemeBody(tm.tscm);
-    emitWgcExpr(fctx, tm, locals, false);
-    if (!isVoidTy(ty)) {
-        bufPushByte(fctx.fcCode, 0x1A) // drop
-    }
-}
-
-def emitArgsAsVals(fctx: WgcFnCtx, args: List TaggedTerm, locals: List (String, Int, WgcValType)): Void = {
-    forEach(args, a -> {
-        emitTermAsVal(fctx, a, locals)
-    })
-}
+def wgcHooks(): WgcEmitHooks = WgcEmitHooks { wehEmitExpr: emitWgcExpr }
 
 def emitWgcLit(fctx: WgcFnCtx, lit: Lit, ty: Type): Void = {
     let c = fctx.fcCode;
     match lit {
         LitInt(n) -> match ty {
-            TyCon("Int32") -> { bufPushByte(c, 0x41); emitSleb(c, i64ToInt(n)) },
+            TyCon("Int32") -> emitI32Const(c, i64ToInt(n)),
             _ -> { bufPushByte(c, 0x42); emitSleb64(c, n) },
         },
-        LitInt32(n) -> { bufPushByte(c, 0x41); emitSleb(c, n) },
+        LitInt32(n) -> emitI32Const(c, n),
         LitInt64(n) -> { bufPushByte(c, 0x42); emitSleb64(c, n) },
         LitPendingInt(_, n, _) -> { bufPushByte(c, 0x42); emitSleb64(c, n) },
         LitFloat(f) -> match ty {
@@ -157,17 +139,15 @@ def emitWgcLit(fctx: WgcFnCtx, lit: Lit, ty: Type): Void = {
             _ -> { bufPushByte(c, 0x44); emitF64Le(c, f) },
         },
         LitFloat32(f) -> { bufPushByte(c, 0x43); emitF32Le(c, f) },
-        LitChar(ch) -> { bufPushByte(c, 0x41); emitSleb(c, ch) },
+        LitChar(ch) -> emitI32Const(c, ch),
         LitBool(b) -> { bufPushByte(c, 0x41); bufPushByte(c, if (b) 1 else 0) },
         LitUnit -> (),
         LitStr(s) -> {
             let (off, len) = internStringLit(fctx.fcMod, s);
             if (len == 0) {
-                bufPushByte(c, 0x41); bufPushByte(c, 0x00);
-                bufPushByte(c, 0xFB); bufPushByte(c, 0x07); emitUleb(c, 0) // array.new_default 0
+                emitI32Const(c, 0); emitArrayNewDefault(c, 0)
             } else {
-                bufPushByte(c, 0x41); emitSleb(c, off);
-                bufPushByte(c, 0x41); emitSleb(c, len);
+                emitI32Const(c, off); emitI32Const(c, len);
                 bufPushByte(c, 0xFB); bufPushByte(c, 0x09); emitUleb(c, 0); emitUleb(c, 0) // array.new_data 0 0
             }
         },
@@ -180,138 +160,77 @@ def emitWgcLit(fctx: WgcFnCtx, lit: Lit, ty: Type): Void = {
 
 def emitWgcBinOp(fctx: WgcFnCtx, op: BinOp, l: TaggedTerm, r: TaggedTerm, locals: List (String, Int, WgcValType)): Void = {
     let c = fctx.fcCode;
+    let hooks = wgcHooks();
     let opTy = schemeBody(l.tscm);
     match op {
         OpAnd -> {
-            emitTermAsVal(fctx, l, locals);
-            bufPushByte(c, 0x04); bufPushByte(c, 0x7F); // if (result i32)
-            emitTermAsVal(fctx, r, locals);
-            bufPushByte(c, 0x05); // else
-            bufPushByte(c, 0x41); bufPushByte(c, 0x00);
-            bufPushByte(c, 0x0B)
+            emitHookVal(hooks, fctx, l, locals);
+            bufPushByte(c, 0x04); bufPushByte(c, 0x7F);
+            emitHookVal(hooks, fctx, r, locals);
+            bufPushByte(c, 0x05); bufPushByte(c, 0x41); bufPushByte(c, 0x00); bufPushByte(c, 0x0B)
         },
         OpOr -> {
-            emitTermAsVal(fctx, l, locals);
-            bufPushByte(c, 0x04); bufPushByte(c, 0x7F); // if (result i32)
-            bufPushByte(c, 0x41); bufPushByte(c, 0x01);
-            bufPushByte(c, 0x05); // else
-            emitTermAsVal(fctx, r, locals);
+            emitHookVal(hooks, fctx, l, locals);
+            bufPushByte(c, 0x04); bufPushByte(c, 0x7F);
+            bufPushByte(c, 0x41); bufPushByte(c, 0x01); bufPushByte(c, 0x05);
+            emitHookVal(hooks, fctx, r, locals);
             bufPushByte(c, 0x0B)
         },
         _ -> {
-            emitTermAsVal(fctx, l, locals);
-            emitTermAsVal(fctx, r, locals);
+            emitHookVal(hooks, fctx, l, locals);
+            emitHookVal(hooks, fctx, r, locals);
             let tyName = match opTy { TyCon(n) -> n, _ -> "Int" };
             if (tyName == "String") {
+                let emitStrCmp = (cmpOp: Int) -> {
+                    emitCall(c, getOrCreateHelper(fctx.fcMod, "strCmp"));
+                    emitI32Const(c, 0);
+                    bufPushByte(c, cmpOp)
+                };
                 match op {
-                    OpAdd -> {
-                        let h = getOrCreateHelper(fctx.fcMod, "strConcat");
-                        bufPushByte(c, 0x10); emitUleb(c, h)
-                    },
-                    OpEq -> {
-                        let h = getOrCreateHelper(fctx.fcMod, "strEq");
-                        bufPushByte(c, 0x10); emitUleb(c, h)
-                    },
-                    OpNe -> {
-                        let h = getOrCreateHelper(fctx.fcMod, "strEq");
-                        bufPushByte(c, 0x10); emitUleb(c, h);
-                        bufPushByte(c, 0x45) // i32.eqz
-                    },
-                    OpLt -> {
-                        let h = getOrCreateHelper(fctx.fcMod, "strCmp");
-                        bufPushByte(c, 0x10); emitUleb(c, h);
-                        bufPushByte(c, 0x41); bufPushByte(c, 0x00); bufPushByte(c, 0x48)
-                    },
-                    OpLe -> {
-                        let h = getOrCreateHelper(fctx.fcMod, "strCmp");
-                        bufPushByte(c, 0x10); emitUleb(c, h);
-                        bufPushByte(c, 0x41); bufPushByte(c, 0x00); bufPushByte(c, 0x4C)
-                    },
-                    OpGt -> {
-                        let h = getOrCreateHelper(fctx.fcMod, "strCmp");
-                        bufPushByte(c, 0x10); emitUleb(c, h);
-                        bufPushByte(c, 0x41); bufPushByte(c, 0x00); bufPushByte(c, 0x4A)
-                    },
-                    OpGe -> {
-                        let h = getOrCreateHelper(fctx.fcMod, "strCmp");
-                        bufPushByte(c, 0x10); emitUleb(c, h);
-                        bufPushByte(c, 0x41); bufPushByte(c, 0x00); bufPushByte(c, 0x4E)
-                    },
-                    _ -> {
-                        let h = getOrCreateHelper(fctx.fcMod, "strEq");
-                        bufPushByte(c, 0x10); emitUleb(c, h)
-                    },
+                    OpAdd -> emitCall(c, getOrCreateHelper(fctx.fcMod, "strConcat")),
+                    OpEq -> emitCall(c, getOrCreateHelper(fctx.fcMod, "strEq")),
+                    OpNe -> { emitCall(c, getOrCreateHelper(fctx.fcMod, "strEq")); bufPushByte(c, 0x45) },
+                    OpLt -> emitStrCmp(0x48),
+                    OpLe -> emitStrCmp(0x4C),
+                    OpGt -> emitStrCmp(0x4A),
+                    OpGe -> emitStrCmp(0x4E),
+                    _ -> emitCall(c, getOrCreateHelper(fctx.fcMod, "strEq")),
                 }
-            } else if (tyName == "Float") {
-                match op {
-                    OpAdd -> bufPushByte(c, 0xA0),
-                    OpSub -> bufPushByte(c, 0xA1),
-                    OpMul -> bufPushByte(c, 0xA2),
-                    OpDiv -> bufPushByte(c, 0xA3),
-                    OpEq -> bufPushByte(c, 0x61),
-                    OpNe -> bufPushByte(c, 0x62),
-                    OpLt -> bufPushByte(c, 0x63),
-                    OpGt -> bufPushByte(c, 0x64),
-                    OpLe -> bufPushByte(c, 0x65),
-                    OpGe -> bufPushByte(c, 0x66),
-                    _ -> bufPushByte(c, 0xA0),
-                }
-            } else if (tyName == "Float32") {
-                match op {
-                    OpAdd -> bufPushByte(c, 0x92),
-                    OpSub -> bufPushByte(c, 0x93),
-                    OpMul -> bufPushByte(c, 0x94),
-                    OpDiv -> bufPushByte(c, 0x95),
-                    OpEq -> bufPushByte(c, 0x5B),
-                    OpNe -> bufPushByte(c, 0x5C),
-                    OpLt -> bufPushByte(c, 0x5D),
-                    OpGt -> bufPushByte(c, 0x5E),
-                    OpLe -> bufPushByte(c, 0x5F),
-                    OpGe -> bufPushByte(c, 0x60),
-                    _ -> bufPushByte(c, 0x92),
-                }
+            } else if (tyName == "Float" || tyName == "Float32") {
+                let aOff = if (tyName == "Float") 0x0E else 0;
+                let cOff = if (tyName == "Float") 0x06 else 0;
+                bufPushByte(c, match op {
+                    OpAdd -> 0x92 + aOff, OpSub -> 0x93 + aOff, OpMul -> 0x94 + aOff, OpDiv -> 0x95 + aOff,
+                    OpEq -> 0x5B + cOff, OpNe -> 0x5C + cOff, OpLt -> 0x5D + cOff,
+                    OpGt -> 0x5E + cOff, OpLe -> 0x5F + cOff, OpGe -> 0x60 + cOff,
+                    _ -> 0x92 + aOff,
+                })
             } else if (tyName == "Int" || tyName == "Int64") {
                 match op {
-                    OpAdd -> bufPushByte(c, 0x7C),
-                    OpSub -> bufPushByte(c, 0x7D),
-                    OpMul -> bufPushByte(c, 0x7E),
-                    OpDiv -> { let h = getOrCreateHelper(fctx.fcMod, "idiv64"); bufPushByte(c, 0x10); emitUleb(c, h) },
-                    OpRem -> { let h = getOrCreateHelper(fctx.fcMod, "irem64"); bufPushByte(c, 0x10); emitUleb(c, h) },
-                    OpBitAnd -> bufPushByte(c, 0x83),
-                    OpBitOr -> bufPushByte(c, 0x84),
-                    OpBitXor -> bufPushByte(c, 0x85),
-                    OpShl -> bufPushByte(c, 0x86),
-                    OpShr -> bufPushByte(c, 0x87),
-                    OpUshr -> bufPushByte(c, 0x88),
-                    OpEq -> bufPushByte(c, 0x51),
-                    OpNe -> bufPushByte(c, 0x52),
-                    OpLt -> bufPushByte(c, 0x53),
-                    OpGt -> bufPushByte(c, 0x55),
-                    OpLe -> bufPushByte(c, 0x57),
-                    OpGe -> bufPushByte(c, 0x59),
-                    _ -> bufPushByte(c, 0x7C),
+                    OpDiv -> emitCall(c, getOrCreateHelper(fctx.fcMod, "idiv64")),
+                    OpRem -> emitCall(c, getOrCreateHelper(fctx.fcMod, "irem64")),
+                    _ -> bufPushByte(c, match op {
+                        OpAdd -> 0x7C, OpSub -> 0x7D, OpMul -> 0x7E,
+                        OpBitAnd -> 0x83, OpBitOr -> 0x84, OpBitXor -> 0x85,
+                        OpShl -> 0x86, OpShr -> 0x87, OpUshr -> 0x88,
+                        OpEq -> 0x51, OpNe -> 0x52, OpLt -> 0x53, OpGt -> 0x55, OpLe -> 0x57, OpGe -> 0x59,
+                        _ -> 0x7C,
+                    }),
                 }
             } else {
                 // Int32, Bool, Char (all i32)
                 match op {
-                    OpAdd -> bufPushByte(c, 0x6A),
-                    OpSub -> bufPushByte(c, 0x6B),
-                    OpMul -> bufPushByte(c, 0x6C),
-                    OpDiv -> { let h = getOrCreateHelper(fctx.fcMod, "idiv32"); bufPushByte(c, 0x10); emitUleb(c, h) },
-                    OpRem -> { let h = getOrCreateHelper(fctx.fcMod, "irem32"); bufPushByte(c, 0x10); emitUleb(c, h) },
-                    OpBitAnd -> bufPushByte(c, 0x71),
-                    OpBitOr -> bufPushByte(c, 0x72),
-                    OpBitXor -> bufPushByte(c, 0x73),
+                    OpDiv -> emitCall(c, getOrCreateHelper(fctx.fcMod, "idiv32")),
+                    OpRem -> emitCall(c, getOrCreateHelper(fctx.fcMod, "irem32")),
                     OpShl -> { bufPushByte(c, 0xA7); bufPushByte(c, 0x74) },
                     OpShr -> { bufPushByte(c, 0xA7); bufPushByte(c, 0x75) },
                     OpUshr -> { bufPushByte(c, 0xA7); bufPushByte(c, 0x76) },
-                    OpEq -> bufPushByte(c, 0x46),
-                    OpNe -> bufPushByte(c, 0x47),
-                    OpLt -> bufPushByte(c, 0x48),
-                    OpGt -> bufPushByte(c, 0x4A),
-                    OpLe -> bufPushByte(c, 0x4C),
-                    OpGe -> bufPushByte(c, 0x4E),
-                    _ -> bufPushByte(c, 0x6A),
+                    _ -> bufPushByte(c, match op {
+                        OpAdd -> 0x6A, OpSub -> 0x6B, OpMul -> 0x6C,
+                        OpBitAnd -> 0x71, OpBitOr -> 0x72, OpBitXor -> 0x73,
+                        OpEq -> 0x46, OpNe -> 0x47, OpLt -> 0x48, OpGt -> 0x4A, OpLe -> 0x4C, OpGe -> 0x4E,
+                        _ -> 0x6A,
+                    }),
                 }
             }
         },
@@ -320,53 +239,24 @@ def emitWgcBinOp(fctx: WgcFnCtx, op: BinOp, l: TaggedTerm, r: TaggedTerm, locals
 
 def emitWgcUnOp(fctx: WgcFnCtx, op: UnOp, e: TaggedTerm, locals: List (String, Int, WgcValType)): Void = {
     let c = fctx.fcCode;
+    let hooks = wgcHooks();
     let opTy = schemeBody(e.tscm);
+    let is64 = match opTy { TyCon(n) -> n == "Int" || n == "Int64", _ -> false };
     match op {
-        UnNot -> {
-            emitTermAsVal(fctx, e, locals);
-            bufPushByte(c, 0x45) // i32.eqz
-        },
+        UnNot -> { emitHookVal(hooks, fctx, e, locals); bufPushByte(c, 0x45) },
         UnNeg -> match opTy {
-            TyCon("Int") -> {
-                bufPushByte(c, 0x42); bufPushByte(c, 0x00);
-                emitTermAsVal(fctx, e, locals);
-                bufPushByte(c, 0x7D) // i64.sub
-            },
-            TyCon("Int64") -> {
-                bufPushByte(c, 0x42); bufPushByte(c, 0x00);
-                emitTermAsVal(fctx, e, locals);
-                bufPushByte(c, 0x7D) // i64.sub
-            },
-            TyCon("Float") -> {
-                emitTermAsVal(fctx, e, locals);
-                bufPushByte(c, 0x9A) // f64.neg
-            },
-            TyCon("Float32") -> {
-                emitTermAsVal(fctx, e, locals);
-                bufPushByte(c, 0x8C) // f32.neg
-            },
+            TyCon("Float") -> { emitHookVal(hooks, fctx, e, locals); bufPushByte(c, 0x9A) },
+            TyCon("Float32") -> { emitHookVal(hooks, fctx, e, locals); bufPushByte(c, 0x8C) },
             _ -> {
-                bufPushByte(c, 0x41); bufPushByte(c, 0x00);
-                emitTermAsVal(fctx, e, locals);
-                bufPushByte(c, 0x6B) // i32.sub
+                bufPushByte(c, if (is64) 0x42 else 0x41); bufPushByte(c, 0x00);
+                emitHookVal(hooks, fctx, e, locals);
+                bufPushByte(c, if (is64) 0x7D else 0x6B)
             },
         },
-        UnBitNot -> match opTy {
-            TyCon("Int") -> {
-                emitTermAsVal(fctx, e, locals);
-                bufPushByte(c, 0x42); emitSleb64(c, intToI64(-1));
-                bufPushByte(c, 0x85) // i64.xor
-            },
-            TyCon("Int64") -> {
-                emitTermAsVal(fctx, e, locals);
-                bufPushByte(c, 0x42); emitSleb64(c, intToI64(-1));
-                bufPushByte(c, 0x85) // i64.xor
-            },
-            _ -> {
-                emitTermAsVal(fctx, e, locals);
-                bufPushByte(c, 0x41); emitSleb(c, -1);
-                bufPushByte(c, 0x73) // i32.xor
-            },
+        UnBitNot -> {
+            emitHookVal(hooks, fctx, e, locals);
+            if (is64) { bufPushByte(c, 0x42); emitSleb64(c, intToI64(-1)); bufPushByte(c, 0x85) }
+            else { emitI32Const(c, -1); bufPushByte(c, 0x73) }
         },
     }
 }
@@ -374,29 +264,6 @@ def emitWgcUnOp(fctx: WgcFnCtx, op: UnOp, e: TaggedTerm, locals: List (String, I
 // ============================================================================
 // ADT Lookup Helpers & Pattern Matching Compilation
 // ============================================================================
-
-def findAdtByCtorNameWgc(ctorName: String): String =
-    if (ctorName == "Cons" || ctorName == "Nil") "List"
-    else if (ctorName == "Some" || ctorName == "None") "std.option.Option"
-    else if (ctorName == "Ok" || ctorName == "Err") "std.result.Result"
-    else ""
-
-def extractAdtNameAndArgsWgc(adtReg: Map String AdtInfo, ty: Type, ctorHint: String): (String, List Type) = match ty {
-    TyCon(n) ->
-        if (mapContains(adtReg, n)) (n, Nil)
-        else (findAdtByCtorNameWgc(ctorHint), Nil),
-    TyComp(_, _) -> {
-        let base = tyConName(ty);
-        if (mapContains(adtReg, base)) (base, extractTypeArgs(ty))
-        else (findAdtByCtorNameWgc(ctorHint), extractTypeArgs(ty))
-    },
-    _ -> (findAdtByCtorNameWgc(ctorHint), Nil),
-}
-
-def findVariantTypeIdx(vars: List (Int, Int, List WgcValType), tag: Int): (Int, List WgcValType) = match vars {
-    Nil -> (0, Nil),
-    Cons((t, idx, fwts), r) -> if (t == tag) (idx, fwts) else findVariantTypeIdx(r, tag),
-}
 
 def emitStructSubPats(
     fctx: WgcFnCtx,
@@ -414,11 +281,10 @@ def emitStructSubPats(
             PatWild -> (),
             _ -> {
                 let c = fctx.fcCode;
-                let fwt = geishaTypeToWgc(fctx.fcMod, ft);
-                let fl = fcAllocLocal(fctx, fwt);
-                bufPushByte(c, 0x20); emitUleb(c, structLocal);
-                bufPushByte(c, 0xFB); bufPushByte(c, 0x02); emitUleb(c, structTyIdx); emitUleb(c, fieldIdx);
-                bufPushByte(c, 0x21); emitUleb(c, fl);
+                let fl = fcAllocLocal(fctx, geishaTypeToWgc(fctx.fcMod, ft));
+                emitGet(c, structLocal);
+                emitStructGet(c, structTyIdx, fieldIdx);
+                emitSet(c, fl);
                 emitPatternCheckAndBind(fctx, fl, ft, sp, localsCell)
             },
         };
@@ -435,6 +301,7 @@ def emitPatternCheckAndBind(
 ): Void = {
     let c = fctx.fcCode;
     let wm = fctx.fcMod;
+    let brIfNe = (neOp: Int) -> { bufPushByte(c, neOp); bufPushByte(c, 0x0D); emitUleb(c, 0) };
     match pat {
         PatWild -> (),
         PatVar(vname, _) -> {
@@ -442,44 +309,27 @@ def emitPatternCheckAndBind(
             localsCell <- Cons((vname, scrutLocal, wt), @localsCell)
         },
         PatLit(lit) -> {
-            bufPushByte(c, 0x20); emitUleb(c, scrutLocal);
+            emitGet(c, scrutLocal);
             emitWgcLit(fctx, lit, scrutTy);
             match lit {
-                LitStr(_) -> {
-                    let h = getOrCreateHelper(wm, "strEq");
-                    bufPushByte(c, 0x10); emitUleb(c, h);
-                    bufPushByte(c, 0x45); // i32.eqz
-                    bufPushByte(c, 0x0D); emitUleb(c, 0) // br_if $next_arm
-                },
-                LitInt(_) -> match scrutTy {
-                    TyCon("Int32") -> { bufPushByte(c, 0x47); bufPushByte(c, 0x0D); emitUleb(c, 0) }, // i32.ne
-                    _ -> { bufPushByte(c, 0x52); bufPushByte(c, 0x0D); emitUleb(c, 0) }, // i64.ne
-                },
-                LitInt32(_) -> { bufPushByte(c, 0x47); bufPushByte(c, 0x0D); emitUleb(c, 0) }, // i32.ne
-                LitInt64(_) -> { bufPushByte(c, 0x52); bufPushByte(c, 0x0D); emitUleb(c, 0) }, // i64.ne
-                LitPendingInt(_, _, _) -> { bufPushByte(c, 0x52); bufPushByte(c, 0x0D); emitUleb(c, 0) }, // i64.ne
-                LitFloat(_) -> match scrutTy {
-                    TyCon("Float32") -> { bufPushByte(c, 0x5C); bufPushByte(c, 0x0D); emitUleb(c, 0) }, // f32.ne
-                    _ -> { bufPushByte(c, 0x62); bufPushByte(c, 0x0D); emitUleb(c, 0) }, // f64.ne
-                },
-                LitFloat32(_) -> { bufPushByte(c, 0x5C); bufPushByte(c, 0x0D); emitUleb(c, 0) }, // f32.ne
-                LitUnit -> {
-                    bufPushByte(c, 0x1A) // drop scrut
-                },
-                _ -> {
-                    bufPushByte(c, 0x47); // i32.ne
-                    bufPushByte(c, 0x0D); emitUleb(c, 0)
-                },
+                LitStr(_) -> { emitCall(c, getOrCreateHelper(wm, "strEq")); brIfNe(0x45) },
+                LitInt(_) -> brIfNe(match scrutTy { TyCon("Int32") -> 0x47, _ -> 0x52 }),
+                LitInt32(_) -> brIfNe(0x47),
+                LitInt64(_) -> brIfNe(0x52),
+                LitPendingInt(_, _, _) -> brIfNe(0x52),
+                LitFloat(_) -> brIfNe(match scrutTy { TyCon("Float32") -> 0x5C, _ -> 0x62 }),
+                LitFloat32(_) -> brIfNe(0x5C),
+                LitUnit -> bufPushByte(c, 0x1A), // drop scrut
+                _ -> brIfNe(0x47),
             }
         },
         PatTuple(subPats) -> {
             let elemTys = match scrutTy { TyTuple(es) -> es, _ -> Nil };
-            let tupWts = mapGeishaTypesToWgc(wm, elemTys);
-            let tupIdx = internTupleType(wm, tupWts);
+            let tupIdx = internTupleType(wm, mapGeishaTypesToWgc(wm, elemTys));
             emitStructSubPats(fctx, scrutLocal, tupIdx, 0, subPats, elemTys, localsCell)
         },
         PatCtor(ctorName, subPats) -> {
-            let (adtName, typeArgs) = extractAdtNameAndArgsWgc(wm.wmProg.coreAdtReg, scrutTy, ctorName);
+            let (adtName, typeArgs) = extractAdtNameAndArgs(wm.wmProg.coreAdtReg, scrutTy, ctorName);
             match mapGet(wm.wmProg.coreAdtReg, adtName) {
                 None -> (),
                 Some(ainfo) -> match findVariantByName(ainfo.variants, ctorName) {
@@ -490,32 +340,26 @@ def emitPatternCheckAndBind(
                         let concreteFts = substTypeList(vinfo.fieldTypes, sub);
                         match lay {
                             WALEnumI31 -> {
-                                // Pure enum: i31.get_s != tag -> br_if 0
-                                bufPushByte(c, 0x20); emitUleb(c, scrutLocal);
+                                emitGet(c, scrutLocal);
                                 bufPushByte(c, 0xFB); bufPushByte(c, 0x1D); // i31.get_s
-                                bufPushByte(c, 0x41); emitSleb(c, vinfo.tag);
-                                bufPushByte(c, 0x47); // i32.ne
-                                bufPushByte(c, 0x0D); emitUleb(c, 0)
+                                emitI32Const(c, vinfo.tag);
+                                brIfNe(0x47)
                             },
                             WALSingleStruct(styIdx, _) -> {
-                                // Single-variant record: always matches, fields at 0..k-1
                                 emitStructSubPats(fctx, scrutLocal, styIdx, 0, subPats, concreteFts, localsCell)
                             },
                             WALMultiAdt(_, varList) -> {
                                 let (varTyIdx, _) = findVariantTypeIdx(varList, vinfo.tag);
-                                // Check subtype via `ref.test (ref varTyIdx)`!
-                                bufPushByte(c, 0x20); emitUleb(c, scrutLocal);
-                                bufPushByte(c, 0xFB); bufPushByte(c, 0x14); emitSleb(c, varTyIdx); // ref.test (ref varTyIdx)
-                                bufPushByte(c, 0x45); // i32.eqz
-                                bufPushByte(c, 0x0D); emitUleb(c, 0); // br_if $next_arm
-                                // If there are sub-patterns, downcast once with `ref.cast (ref varTyIdx)`
+                                emitGet(c, scrutLocal);
+                                bufPushByte(c, 0xFB); bufPushByte(c, 0x14); emitSleb(c, varTyIdx); // ref.test
+                                brIfNe(0x45);
                                 match subPats {
                                     Nil -> (),
                                     _ -> {
                                         let castLoc = fcAllocLocal(fctx, WTRefNull(varTyIdx));
-                                        bufPushByte(c, 0x20); emitUleb(c, scrutLocal);
-                                        bufPushByte(c, 0xFB); bufPushByte(c, 0x16); emitSleb(c, varTyIdx); // ref.cast (ref varTyIdx)
-                                        bufPushByte(c, 0x21); emitUleb(c, castLoc);
+                                        emitGet(c, scrutLocal);
+                                        emitRefCast(c, varTyIdx);
+                                        emitSet(c, castLoc);
                                         emitStructSubPats(fctx, castLoc, varTyIdx, 1, subPats, concreteFts, localsCell)
                                     },
                                 }
@@ -540,52 +384,23 @@ def emitFnRefAsClosure(fctx: WgcFnCtx, fnName: String, resTy: Type): Void = {
         Some(fd) -> {
             let (clsBaseIdx, thunkIdx) = getOrCreateTopFnThunk(wm, fnName, fd);
             bufPushByte(c, 0xD2); emitUleb(c, thunkIdx); // ref.func thunkIdx
-            bufPushByte(c, 0xFB); bufPushByte(c, 0x00); emitUleb(c, clsBaseIdx) // struct.new clsBaseIdx
+            emitStructNew(c, clsBaseIdx)
         },
         None ->
             if (!isVoidTy(resTy)) emitDefaultVal(c, geishaTypeToWgc(wm, resTy)),
     }
 }
 
-def wgcLookupTypeParam(tps: List String, targs: List Type, target: String): Option Type =
-    match (tps, targs) {
-        (Cons(tp, rtp), Cons(ta, rta)) ->
-            if (tp == target) Some(ta) else wgcLookupTypeParam(rtp, rta, target),
-        _ -> None,
-    }
-
-def wgcIsPtrSingleField(ts: List Type, tps: List String, targs: List Type): Bool = match ts {
-    Cons(TyCon("Ptr"), Nil) -> true,
-    Cons(TyVar(v), Nil) -> match wgcLookupTypeParam(tps, targs, v) {
-        Some(TyCon("Ptr")) -> true,
-        _ -> false,
-    },
-    _ -> false,
-}
-
-def wgcFindNullNicheEmptyTag(adtReg: Map String AdtInfo, adtName: String, targs: List Type): Option Int =
-    match mapGet(adtReg, adtName) {
-        Some(ai) if (!ai.isCStruct) -> match ai.variants {
-            Cons(v0, Cons(v1, Nil)) ->
-                if (match v0.fieldTypes { Nil -> true, _ -> false } && wgcIsPtrSingleField(v1.fieldTypes, ai.typeParams, targs))
-                    Some(v0.tag)
-                else if (match v1.fieldTypes { Nil -> true, _ -> false } && wgcIsPtrSingleField(v0.fieldTypes, ai.typeParams, targs))
-                    Some(v1.tag)
-                else None,
-            _ -> None,
-        },
-        _ -> None,
-    }
-
 def emitWgcExpr(fctx: WgcFnCtx, tm: TaggedTerm, locals: List (String, Int, WgcValType), inTailPos: Bool): Void = {
     let c = fctx.fcCode;
     let wm = fctx.fcMod;
+    let hooks = wgcHooks();
     let resTy = schemeBody(tm.tscm);
     match tm.tnode {
         TmLit(lit) -> emitWgcLit(fctx, lit, resTy),
         TmVar(vname) -> match lookupLocalWgc(locals, vname) {
             Some((lidx, _)) ->
-                if (!isVoidTy(resTy)) { bufPushByte(c, 0x20); emitUleb(c, lidx) },
+                if (!isVoidTy(resTy)) emitGet(c, lidx),
             None -> match mapGet(wm.wmGlobalMap, vname) {
                 Some(gidx) ->
                     if (!isVoidTy(resTy)) { bufPushByte(c, 0x23); emitUleb(c, gidx) },
@@ -600,190 +415,133 @@ def emitWgcExpr(fctx: WgcFnCtx, tm: TaggedTerm, locals: List (String, Int, WgcVa
         TmTuple(es) -> {
             let elemTys = match resTy { TyTuple(ts) -> ts, _ -> Nil };
             let tupIdx = internTupleType(wm, mapGeishaTypesToWgc(wm, elemTys));
-            emitArgsAsVals(fctx, es, locals);
-            bufPushByte(c, 0xFB); bufPushByte(c, 0x00); emitUleb(c, tupIdx)
+            emitHookArgs(hooks, fctx, es, locals);
+            emitStructNew(c, tupIdx)
         },
         TmBlock(es) -> emitWgcBlock(fctx, es, locals, inTailPos),
         TmUn(op, e) -> emitWgcUnOp(fctx, op, e, locals),
         TmBin(op, l, r) -> emitWgcBinOp(fctx, op, l, r, locals),
         TmGetTag(node) -> {
             let nty = schemeBody(node.tscm);
-            let (adtName, targs) = extractAdtNameAndArgsWgc(wm.wmProg.coreAdtReg, nty, "");
-            let lay = resolveAdtLayout(wm, adtName, targs);
-            match lay {
-                WALEnumI31 -> {
-                    emitTermAsVal(fctx, node, locals);
-                    bufPushByte(c, 0xFB); bufPushByte(c, 0x1D) // i31.get_s
-                },
-                WALSingleStruct(_, _) -> {
-                    emitTermDiscard(fctx, node, locals);
-                    bufPushByte(c, 0x41); bufPushByte(c, 0x00)
-                },
-                WALMultiAdt(baseIdx, _) -> {
-                    emitTermAsVal(fctx, node, locals);
-                    bufPushByte(c, 0xFB); bufPushByte(c, 0x02); emitUleb(c, baseIdx); emitUleb(c, 0)
-                },
+            let (adtName, targs) = extractAdtNameAndArgs(wm.wmProg.coreAdtReg, nty, "");
+            match resolveAdtLayout(wm, adtName, targs) {
+                WALEnumI31 -> { emitHookVal(hooks, fctx, node, locals); bufPushByte(c, 0xFB); bufPushByte(c, 0x1D) },
+                WALSingleStruct(_, _) -> { emitHookDiscard(hooks, fctx, node, locals); emitI32Const(c, 0) },
+                WALMultiAdt(baseIdx, _) -> { emitHookVal(hooks, fctx, node, locals); emitStructGet(c, baseIdx, 0) },
             }
         },
-        TmMakeData(adtName, tag, fields, _, targs) -> {
-            let lay = resolveAdtLayout(wm, adtName, targs);
-            match lay {
-                WALEnumI31 -> {
-                    bufPushByte(c, 0x41); emitSleb(c, tag);
-                    bufPushByte(c, 0xFB); bufPushByte(c, 0x1C) // ref.i31
-                },
-                WALSingleStruct(styIdx, _) -> {
-                    emitArgsAsVals(fctx, fields, locals);
-                    bufPushByte(c, 0xFB); bufPushByte(c, 0x00); emitUleb(c, styIdx)
-                },
-                WALMultiAdt(baseTyIdx, varList) -> {
-                    let (varTyIdx, _) = findVariantTypeIdx(varList, tag);
-                    match fields {
-                        Cons(f0, Nil) -> match wgcFindNullNicheEmptyTag(wm.wmProg.coreAdtReg, adtName, targs) {
-                            Some(emptyTag) -> {
-                                let (emptyVarTyIdx, _) = findVariantTypeIdx(varList, emptyTag);
-                                let pWt = geishaTypeToWgc(wm, schemeBody(f0.tscm));
-                                let pLoc = fcAllocLocal(fctx, pWt);
-                                emitTermAsVal(fctx, f0, locals);
-                                bufPushByte(c, 0x21); emitUleb(c, pLoc);
-                                bufPushByte(c, 0x20); emitUleb(c, pLoc);
-                                bufPushByte(c, 0xD1); // ref.is_null
-                                bufPushByte(c, 0x04);
-                                emitBlockType(wm, c, Some(WTRefNull(baseTyIdx)));
-                                bufPushByte(c, 0x41); emitSleb(c, emptyTag);
-                                bufPushByte(c, 0xFB); bufPushByte(c, 0x00); emitUleb(c, emptyVarTyIdx);
-                                bufPushByte(c, 0x05);
-                                bufPushByte(c, 0x41); emitSleb(c, tag);
-                                bufPushByte(c, 0x20); emitUleb(c, pLoc);
-                                bufPushByte(c, 0xFB); bufPushByte(c, 0x00); emitUleb(c, varTyIdx);
-                                bufPushByte(c, 0x0B)
-                            },
-                            None -> {
-                                bufPushByte(c, 0x41); emitSleb(c, tag);
-                                emitArgsAsVals(fctx, fields, locals);
-                                bufPushByte(c, 0xFB); bufPushByte(c, 0x00); emitUleb(c, varTyIdx)
-                            },
-                        },
-                        _ -> {
-                            bufPushByte(c, 0x41); emitSleb(c, tag);
-                            emitArgsAsVals(fctx, fields, locals);
-                            bufPushByte(c, 0xFB); bufPushByte(c, 0x00); emitUleb(c, varTyIdx)
-                        },
-                    }
-                },
-            }
+        TmMakeData(adtName, tag, fields, _, targs) -> match resolveAdtLayout(wm, adtName, targs) {
+            WALEnumI31 -> { emitI32Const(c, tag); bufPushByte(c, 0xFB); bufPushByte(c, 0x1C) },
+            WALSingleStruct(styIdx, _) -> { emitHookArgs(hooks, fctx, fields, locals); emitStructNew(c, styIdx) },
+            WALMultiAdt(baseTyIdx, varList) -> {
+                let (varTyIdx, _) = findVariantTypeIdx(varList, tag);
+                let nicheEmptyOpt = match fields {
+                    Cons(f0, Nil) -> match findNullNicheByName(wm.wmProg.coreAdtReg, adtName, targs) {
+                        Some(ni) -> Some((f0, ni.nnEmptyTag)),
+                        None -> None,
+                    },
+                    _ -> None,
+                };
+                match nicheEmptyOpt {
+                    Some((f0, emptyTag)) -> {
+                        let (emptyVarTyIdx, _) = findVariantTypeIdx(varList, emptyTag);
+                        let pLoc = fcAllocLocal(fctx, geishaTypeToWgc(wm, schemeBody(f0.tscm)));
+                        emitHookVal(hooks, fctx, f0, locals); emitSet(c, pLoc);
+                        emitGet(c, pLoc); bufPushByte(c, 0xD1); // ref.is_null
+                        bufPushByte(c, 0x04); emitBlockType(wm, c, Some(WTRefNull(baseTyIdx)));
+                        emitI32Const(c, emptyTag); emitStructNew(c, emptyVarTyIdx);
+                        bufPushByte(c, 0x05);
+                        emitI32Const(c, tag); emitGet(c, pLoc); emitStructNew(c, varTyIdx);
+                        bufPushByte(c, 0x0B)
+                    },
+                    None -> {
+                        emitI32Const(c, tag);
+                        emitHookArgs(hooks, fctx, fields, locals);
+                        emitStructNew(c, varTyIdx)
+                    },
+                }
+            },
         },
         TmLet(vd, valTm, bodyTm) -> {
-            let vty = schemeBody(valTm.tscm);
-            let vwt = geishaTypeToWgc(wm, vty);
+            let vwt = geishaTypeToWgc(wm, schemeBody(valTm.tscm));
             let lidx = fcAllocLocal(fctx, vwt);
-            emitTermAsVal(fctx, valTm, locals);
-            bufPushByte(c, 0x21); emitUleb(c, lidx);
-            let nextLocals = Cons((vd.vname, lidx, vwt), locals);
-            emitWgcExpr(fctx, bodyTm, nextLocals, inTailPos)
+            emitHookVal(hooks, fctx, valTm, locals); emitSet(c, lidx);
+            emitWgcExpr(fctx, bodyTm, Cons((vd.vname, lidx, vwt), locals), inTailPos)
         },
         TmMakeCls(vd, cls, bodyTm) -> {
-            let clsTy = schemeBody(vd.vscm);
-            let (paramTys, retTy) = match clsTy {
+            let (paramTys, retTy) = match schemeBody(vd.vscm) {
                 TyArr(_, ps, rt) -> (ps, rt),
                 other -> (Nil, other),
             };
-            let pWts = mapGeishaTypesToWgc(wm, paramTys);
-            let rWts = geishaRetToWgc(wm, retTy);
-            let (clsBaseIdx, clsFnIdx) = internClsTypes(wm, pWts, rWts);
+            let (clsBaseIdx, clsFnIdx) = internClsTypes(wm, mapGeishaTypesToWgc(wm, paramTys), geishaRetToWgc(wm, retTy));
             match cls.clsFvs {
                 Nil -> {
                     let clsLoc = fcAllocLocal(fctx, WTRefNull(clsBaseIdx));
                     match mapGet(wm.wmProg.coreFns, cls.clsEntry) {
                         Some(fd) -> {
-                            let hasFvsDef = match fd.fnFvs { Nil -> false, _ -> true };
-                            let fidx =
-                                if (hasFvsDef) {
+                            let fidx = match fd.fnFvs {
+                                Nil -> { let (_, tid) = getOrCreateTopFnThunk(wm, cls.clsEntry, fd); tid },
+                                _ -> {
                                     let fi = match mapGet(wm.wmFnIdxMap, cls.clsEntry) { Some(i) -> i, None -> 0 };
                                     registerRefFunc(wm, fi);
                                     fi
-                                } else {
-                                    let (_, tid) = getOrCreateTopFnThunk(wm, cls.clsEntry, fd);
-                                    tid
-                                };
+                                },
+                            };
                             bufPushByte(c, 0xD2); emitUleb(c, fidx);
-                            bufPushByte(c, 0xFB); bufPushByte(c, 0x00); emitUleb(c, clsBaseIdx);
-                            bufPushByte(c, 0x21); emitUleb(c, clsLoc)
+                            emitStructNew(c, clsBaseIdx);
+                            emitSet(c, clsLoc)
                         },
-                        None -> {
-                            emitDefaultVal(c, WTRefNull(clsBaseIdx));
-                            bufPushByte(c, 0x21); emitUleb(c, clsLoc)
-                        },
+                        None -> { emitDefaultVal(c, WTRefNull(clsBaseIdx)); emitSet(c, clsLoc) },
                     };
                     emitWgcExpr(fctx, bodyTm, Cons((vd.vname, clsLoc, WTRefNull(clsBaseIdx)), locals), inTailPos)
                 },
                 fvs -> {
                     let entryFidx = match mapGet(wm.wmFnIdxMap, cls.clsEntry) { Some(i) -> i, None -> 0 };
                     registerRefFunc(wm, entryFidx);
-                    // Determine free variable Wasm types from the lifted FunDef's `fnFvs`
                     let fvWts = match mapGet(wm.wmProg.coreFns, cls.clsEntry) {
-                        Some(fd) -> mapVarDeclWgcTypes(wm, fd.fnFvs),
+                        Some(fd) -> listMap(fd.fnFvs, v -> geishaTypeToWgc(wm, schemeBody(v.vscm))),
                         None -> Nil,
                     };
                     let clsEnvIdx = internClsEnvType(wm, clsBaseIdx, clsFnIdx, fvWts);
                     let envLoc = fcAllocLocal(fctx, WTRefNull(clsEnvIdx));
                     bufPushByte(c, 0xD2); emitUleb(c, entryFidx); // field 0: (ref clsFnIdx)
                     let selfSlotsRev: Cell (List Int) = cell Nil;
-                    let idx = cell 0;
-                    let cf = cell fvs;
                     let cfw = cell fvWts;
-                    while (match @cf { Nil -> false, _ -> true }) {
-                        match @cf {
-                            Cons(fvName, rf) -> {
-                                let fwt = match @cfw { Cons(w, rw) -> { cfw <- rw; w }, Nil -> WTI32 };
-                                if (fvName == vd.vname) {
-                                    emitDefaultVal(c, fwt);
-                                    selfSlotsRev <- Cons(@idx + 1, @selfSlotsRev)
-                                } else {
-                                    match lookupLocalWgc(locals, fvName) {
-                                        Some((li, _)) -> { bufPushByte(c, 0x20); emitUleb(c, li) },
-                                        None -> match mapGet(wm.wmGlobalMap, fvName) {
-                                            Some(gi) -> { bufPushByte(c, 0x23); emitUleb(c, gi) },
-                                            None ->
-                                                if (mapContains(wm.wmProg.coreFns, fvName)) emitFnRefAsClosure(fctx, fvName, TyVoid)
-                                                else emitDefaultVal(c, fwt),
-                                        },
-                                    }
-                                };
-                                idx <- @idx + 1;
-                                cf <- rf
+                    eachListIndexed(fvs, (idx, fvName) -> {
+                        let fwt = match @cfw { Cons(w, rw) -> { cfw <- rw; w }, Nil -> WTI32 };
+                        if (fvName == vd.vname) {
+                            emitDefaultVal(c, fwt);
+                            selfSlotsRev <- Cons(idx + 1, @selfSlotsRev)
+                        } else match lookupLocalWgc(locals, fvName) {
+                            Some((li, _)) -> emitGet(c, li),
+                            None -> match mapGet(wm.wmGlobalMap, fvName) {
+                                Some(gi) -> { bufPushByte(c, 0x23); emitUleb(c, gi) },
+                                None ->
+                                    if (mapContains(wm.wmProg.coreFns, fvName)) emitFnRefAsClosure(fctx, fvName, TyVoid)
+                                    else emitDefaultVal(c, fwt),
                             },
-                            Nil -> (),
                         }
-                    };
-                    bufPushByte(c, 0xFB); bufPushByte(c, 0x00); emitUleb(c, clsEnvIdx); // struct.new clsEnvIdx
-                    bufPushByte(c, 0x21); emitUleb(c, envLoc);
-                    // Patch self-recursive closure slots via struct.set
+                    });
+                    emitStructNew(c, clsEnvIdx); emitSet(c, envLoc);
                     forEach(listRev(@selfSlotsRev), slotFieldIdx -> {
-                        bufPushByte(c, 0x20); emitUleb(c, envLoc);
-                        bufPushByte(c, 0x20); emitUleb(c, envLoc);
-                        bufPushByte(c, 0xFB); bufPushByte(c, 0x05); emitUleb(c, clsEnvIdx); emitUleb(c, slotFieldIdx)
+                        emitGet(c, envLoc); emitGet(c, envLoc);
+                        emitStructSet(c, clsEnvIdx, slotFieldIdx)
                     });
                     emitWgcExpr(fctx, bodyTm, Cons((vd.vname, envLoc, WTRefNull(clsBaseIdx)), locals), inTailPos)
                 },
             }
         },
         TmApplyCls(clsTm, args) -> {
-            let clsTy = schemeBody(clsTm.tscm);
-            let (paramTys, retTy) = match clsTy {
+            let (paramTys, retTy) = match schemeBody(clsTm.tscm) {
                 TyArr(_, ps, rt) -> (ps, rt),
                 other -> (Nil, other),
             };
-            let pWts = mapGeishaTypesToWgc(wm, paramTys);
-            let rWts = geishaRetToWgc(wm, retTy);
-            let (clsBaseIdx, clsFnIdx) = internClsTypes(wm, pWts, rWts);
+            let (clsBaseIdx, clsFnIdx) = internClsTypes(wm, mapGeishaTypesToWgc(wm, paramTys), geishaRetToWgc(wm, retTy));
             let clsLoc = fcAllocLocal(fctx, WTRefNull(clsBaseIdx));
-            emitTermAsVal(fctx, clsTm, locals);
-            bufPushByte(c, 0x21); emitUleb(c, clsLoc);
-            bufPushByte(c, 0x20); emitUleb(c, clsLoc); // arg 0 = $env
-            emitArgsAsVals(fctx, args, locals);
-            bufPushByte(c, 0x20); emitUleb(c, clsLoc);
-            bufPushByte(c, 0xFB); bufPushByte(c, 0x02); emitUleb(c, clsBaseIdx); emitUleb(c, 0); // (ref clsFnIdx)
+            emitHookVal(hooks, fctx, clsTm, locals); emitSet(c, clsLoc);
+            emitGet(c, clsLoc); // arg 0 = $env
+            emitHookArgs(hooks, fctx, args, locals);
+            emitGet(c, clsLoc); emitStructGet(c, clsBaseIdx, 0);
             let canTail = inTailPos && (isVoidTy(retTy) == fctx.fcRetVoid);
             bufPushByte(c, if (canTail) 0x15 else 0x14); // return_call_ref or call_ref
             emitUleb(c, clsFnIdx)
@@ -792,32 +550,29 @@ def emitWgcExpr(fctx: WgcFnCtx, tm: TaggedTerm, locals: List (String, Int, WgcVa
             let isShadowed = !strStartsWith(vd.vname, "__gs_")
                 && !strStartsWith(vd.vname, "$gs$")
                 && (mapContains(wm.wmProg.coreExterns, vd.vname) || mapContains(wm.wmProg.coreFns, vd.vname));
-            if (!isShadowed && tryEmitBuiltinWgc(WgcEmitHooks { wehEmitExpr: emitWgcExpr }, fctx, vd.vname, args, resTy, tm.tspan, locals)) {
+            if (!isShadowed && tryEmitBuiltinWgc(hooks, fctx, vd.vname, args, resTy, tm.tspan, locals)) {
                 ()
-            } else {
-                match mapGet(wm.wmProg.coreExterns, vd.vname) {
-                    Some(ext) -> emitExternCallWgc(WgcEmitHooks { wehEmitExpr: emitWgcExpr }, fctx, ext, args, resTy, tm.tspan, locals),
-                    None -> match mapGet(wm.wmFnIdxMap, vd.vname) {
-                        Some(fidx) -> {
-                            emitArgsAsVals(fctx, args, locals);
-                            let calleeVoid = match mapGet(wm.wmFnRetVoid, vd.vname) { Some(b) -> b, None -> false };
-                            let canTail = inTailPos && (calleeVoid == fctx.fcRetVoid) && (isVoidTy(resTy) == calleeVoid);
-                            bufPushByte(c, if (canTail) 0x12 else 0x10); // return_call or call
-                            emitUleb(c, fidx)
-                        },
-                        None -> {
-                            setWgcErr(wm, tm.tspan, "WasmGC target does not support builtin/intrinsic '" + vd.vname + "'");
-                            bufPushByte(c, 0x00)
-                        },
+            } else match mapGet(wm.wmProg.coreExterns, vd.vname) {
+                Some(ext) -> emitExternCallWgc(hooks, fctx, ext, args, resTy, tm.tspan, locals),
+                None -> match mapGet(wm.wmFnIdxMap, vd.vname) {
+                    Some(fidx) -> {
+                        emitHookArgs(hooks, fctx, args, locals);
+                        let calleeVoid = match mapGet(wm.wmFnRetVoid, vd.vname) { Some(b) -> b, None -> false };
+                        let canTail = inTailPos && (calleeVoid == fctx.fcRetVoid) && (isVoidTy(resTy) == calleeVoid);
+                        bufPushByte(c, if (canTail) 0x12 else 0x10);
+                        emitUleb(c, fidx)
                     },
-                }
+                    None -> {
+                        setWgcErr(wm, tm.tspan, "WasmGC target does not support builtin/intrinsic '" + vd.vname + "'");
+                        bufPushByte(c, 0x00)
+                    },
+                },
             }
         },
         TmIf(cond, thenTm, elseTm) -> {
             let optRes = if (isVoidTy(resTy)) None else Some(geishaTypeToWgc(wm, resTy));
-            emitTermAsVal(fctx, cond, locals);
-            bufPushByte(c, 0x04);
-            emitBlockType(wm, c, optRes);
+            emitHookVal(hooks, fctx, cond, locals);
+            bufPushByte(c, 0x04); emitBlockType(wm, c, optRes);
             emitWgcExpr(fctx, thenTm, locals, inTailPos);
             bufPushByte(c, 0x05);
             emitWgcExpr(fctx, elseTm, locals, inTailPos);
@@ -826,46 +581,33 @@ def emitWgcExpr(fctx: WgcFnCtx, tm: TaggedTerm, locals: List (String, Int, WgcVa
         TmWhile(cond, bodyTm) -> {
             bufPushByte(c, 0x02); bufPushByte(c, 0x40); // block $break
             bufPushByte(c, 0x03); bufPushByte(c, 0x40); // loop $cont
-            emitTermAsVal(fctx, cond, locals);
-            bufPushByte(c, 0x45); // i32.eqz
-            bufPushByte(c, 0x0D); emitUleb(c, 1); // br_if $break
-            emitTermDiscard(fctx, bodyTm, locals);
+            emitHookVal(hooks, fctx, cond, locals);
+            bufPushByte(c, 0x45); bufPushByte(c, 0x0D); emitUleb(c, 1); // br_if $break
+            emitHookDiscard(hooks, fctx, bodyTm, locals);
             bufPushByte(c, 0x0C); emitUleb(c, 0); // br $cont
-            bufPushByte(c, 0x0B);
-            bufPushByte(c, 0x0B)
+            bufPushByte(c, 0x0B); bufPushByte(c, 0x0B)
         },
         TmMatch(scrut, arms) -> {
             let scrutTy = schemeBody(scrut.tscm);
-            let scrutWt = geishaTypeToWgc(wm, scrutTy);
-            let scrutLoc = fcAllocLocal(fctx, scrutWt);
-            emitTermAsVal(fctx, scrut, locals);
-            bufPushByte(c, 0x21); emitUleb(c, scrutLoc);
+            let scrutLoc = fcAllocLocal(fctx, geishaTypeToWgc(wm, scrutTy));
+            emitHookVal(hooks, fctx, scrut, locals); emitSet(c, scrutLoc);
             let optRes = if (isVoidTy(resTy)) None else Some(geishaTypeToWgc(wm, resTy));
-            bufPushByte(c, 0x02); // block $done
-            emitBlockType(wm, c, optRes);
-            let ca = cell arms;
-            while (match @ca { Nil -> false, _ -> true }) {
-                match @ca {
-                    Cons(arm, rest) -> {
-                        bufPushByte(c, 0x02); bufPushByte(c, 0x40); // block $next_arm
-                        let armLocals = cell locals;
-                        emitPatternCheckAndBind(fctx, scrutLoc, scrutTy, arm.caPat, armLocals);
-                        match arm.caGuard {
-                            Some(gTm) -> {
-                                emitTermAsVal(fctx, gTm, @armLocals);
-                                bufPushByte(c, 0x45); // i32.eqz
-                                bufPushByte(c, 0x0D); emitUleb(c, 0) // br_if $next_arm
-                            },
-                            None -> (),
-                        };
-                        emitWgcExpr(fctx, arm.caBody, @armLocals, inTailPos);
-                        bufPushByte(c, 0x0C); emitUleb(c, 1); // br $done
-                        bufPushByte(c, 0x0B); // end $next_arm
-                        ca <- rest
+            bufPushByte(c, 0x02); emitBlockType(wm, c, optRes); // block $done
+            forEach(arms, arm -> {
+                bufPushByte(c, 0x02); bufPushByte(c, 0x40); // block $next_arm
+                let armLocals = cell locals;
+                emitPatternCheckAndBind(fctx, scrutLoc, scrutTy, arm.caPat, armLocals);
+                match arm.caGuard {
+                    Some(gTm) -> {
+                        emitHookVal(hooks, fctx, gTm, @armLocals);
+                        bufPushByte(c, 0x45); bufPushByte(c, 0x0D); emitUleb(c, 0)
                     },
-                    Nil -> (),
-                }
-            };
+                    None -> (),
+                };
+                emitWgcExpr(fctx, arm.caBody, @armLocals, inTailPos);
+                bufPushByte(c, 0x0C); emitUleb(c, 1); // br $done
+                bufPushByte(c, 0x0B) // end $next_arm
+            });
             bufPushByte(c, 0x00); // unreachable (non-exhaustive match trap)
             bufPushByte(c, 0x0B)  // end $done
         },
@@ -876,14 +618,9 @@ def emitWgcBlock(fctx: WgcFnCtx, es: List TaggedTerm, locals: List (String, Int,
     Nil -> (),
     Cons(last, Nil) -> emitWgcExpr(fctx, last, locals, inTailPos),
     Cons(h, t) -> {
-        emitTermDiscard(fctx, h, locals);
+        emitHookDiscard(wgcHooks(), fctx, h, locals);
         emitWgcBlock(fctx, t, locals, inTailPos)
     },
-}
-
-def mapVarDeclWgcTypes(wm: WgcModule, vds: List VarDecl): List WgcValType = match vds {
-    Nil -> Nil,
-    Cons(vd, r) -> Cons(geishaTypeToWgc(wm, schemeBody(vd.vscm)), mapVarDeclWgcTypes(wm, r)),
 }
 
 // ============================================================================
@@ -892,15 +629,8 @@ def mapVarDeclWgcTypes(wm: WgcModule, vds: List VarDecl): List WgcValType = matc
 
 def emitFnBodyWithLocals(extraLocals: Vec WgcValType, code: StringBuf): StringBuf = {
     let out = bufNew();
-    let n = vecLen(extraLocals);
-    emitUleb(out, n);
-    let i = cell 0;
-    while (@i < n) {
-        let wt = vecGetOr(extraLocals, @i, WTI32);
-        emitUleb(out, 1);
-        emitValType(out, wt);
-        i <- @i + 1
-    };
+    emitUleb(out, vecLen(extraLocals));
+    forEach(extraLocals, wt -> { emitUleb(out, 1); emitValType(out, wt) });
     bufPushBuf(out, code);
     bufPushByte(out, 0x0B); // end
     out
@@ -945,49 +675,29 @@ def compileUserFunctionBody(wm: WgcModule, fd: FunDef): Void = {
         fcCurFnName: fd.fnName,
     };
     let localsCell: Cell (List (String, Int, WgcValType)) = cell Nil;
-    let pIdx = cell (if (hasFvs) 1 else 0);
-    let cp = cell fd.fnParams;
+    let baseIdx = if (hasFvs) 1 else 0;
     let cpt = cell pWts;
-    while (match @cp { Nil -> false, _ -> true }) {
-        match @cp {
-            Cons(pvd, rp) -> {
-                let pwt = match @cpt {
-                    Cons(w, rw) -> { cpt <- rw; w },
-                    Nil -> geishaTypeToWgc(wm, schemeBody(pvd.vscm)),
-                };
-                localsCell <- Cons((pvd.vname, @pIdx, pwt), @localsCell);
-                pIdx <- @pIdx + 1;
-                cp <- rp
-            },
-            Nil -> (),
-        }
-    };
+    eachListIndexed(fd.fnParams, (i, pvd) -> {
+        let pwt = match @cpt {
+            Cons(w, rw) -> { cpt <- rw; w },
+            Nil -> geishaTypeToWgc(wm, schemeBody(pvd.vscm)),
+        };
+        localsCell <- Cons((pvd.vname, baseIdx + i, pwt), @localsCell)
+    });
     if (hasFvs) {
         let (clsBaseIdx, clsFnIdx) = internClsTypes(wm, pWts, rWts);
-        let fvWts = mapVarDeclWgcTypes(wm, fd.fnFvs);
+        let fvWts = listMap(fd.fnFvs, v -> geishaTypeToWgc(wm, schemeBody(v.vscm)));
         let clsEnvIdx = internClsEnvType(wm, clsBaseIdx, clsFnIdx, fvWts);
         let castEnvLoc = fcAllocLocal(fctx, WTRefNull(clsEnvIdx));
-        bufPushByte(fctx.fcCode, 0x20); emitUleb(fctx.fcCode, 0); // local.get $env
-        bufPushByte(fctx.fcCode, 0xFB); bufPushByte(fctx.fcCode, 0x16); emitSleb(fctx.fcCode, clsEnvIdx); // ref.cast (ref clsEnvIdx)
-        bufPushByte(fctx.fcCode, 0x21); emitUleb(fctx.fcCode, castEnvLoc);
-        let fi = cell 0;
-        let cf = cell fd.fnFvs;
+        let c = fctx.fcCode;
+        emitGet(c, 0); emitRefCast(c, clsEnvIdx); emitSet(c, castEnvLoc);
         let cfw = cell fvWts;
-        while (match @cf { Nil -> false, _ -> true }) {
-            match @cf {
-                Cons(fv, rf) -> {
-                    let fwt = match @cfw { Cons(w, rw) -> { cfw <- rw; w }, Nil -> WTI32 };
-                    let fl = fcAllocLocal(fctx, fwt);
-                    bufPushByte(fctx.fcCode, 0x20); emitUleb(fctx.fcCode, castEnvLoc);
-                    bufPushByte(fctx.fcCode, 0xFB); bufPushByte(fctx.fcCode, 0x02); emitUleb(fctx.fcCode, clsEnvIdx); emitUleb(fctx.fcCode, @fi + 1);
-                    bufPushByte(fctx.fcCode, 0x21); emitUleb(fctx.fcCode, fl);
-                    localsCell <- Cons((fv.vname, fl, fwt), @localsCell);
-                    fi <- @fi + 1;
-                    cf <- rf
-                },
-                Nil -> (),
-            }
-        }
+        eachListIndexed(fd.fnFvs, (fi: Int, fv: VarDecl) -> {
+            let fwt = match @cfw { Cons(w, rw) -> { cfw <- rw; w }, Nil -> WTI32 };
+            let fl = fcAllocLocal(fctx, fwt);
+            emitGet(c, castEnvLoc); emitStructGet(c, clsEnvIdx, fi + 1); emitSet(c, fl);
+            localsCell <- Cons((fv.vname, fl, fwt), @localsCell)
+        })
     };
     emitWgcExpr(fctx, fd.fnBody, @localsCell, true);
     setDefinedFnBody(wm, fidx, emitFnBodyWithLocals(fctx.fcExtraLocals, fctx.fcCode))
@@ -999,8 +709,7 @@ def emitGlobalInitFunction(wm: WgcModule): Option Int = {
     if (hasGlobals || hasCtors) {
         let initedGidx = vecLen(wm.wmGlobals);
         vecPush(wm.wmGlobals, MkWgcGlobal { glValTy: WTI32, glMut: true });
-        let fty = internFuncType(wm, Nil, Nil);
-        let initIdx = allocDefinedFn(wm, fty);
+        let initIdx = allocDefinedFn(wm, internFuncType(wm, Nil, Nil));
         let fctx = MkWgcFnCtx {
             fcMod: wm,
             fcCode: bufNew(),
@@ -1009,42 +718,23 @@ def emitGlobalInitFunction(wm: WgcModule): Option Int = {
             fcRetVoid: true,
             fcCurFnName: "__geisha_init",
         };
+        let c = fctx.fcCode;
+        let hooks = wgcHooks();
         // Idempotent guard: if (init_done != 0) return; init_done = 1;
-        bufPushByte(fctx.fcCode, 0x23); emitUleb(fctx.fcCode, initedGidx);
-        bufPushByte(fctx.fcCode, 0x04); bufPushByte(fctx.fcCode, 0x40);
-        bufPushByte(fctx.fcCode, 0x0F); // return
-        bufPushByte(fctx.fcCode, 0x0B);
-        bufPushByte(fctx.fcCode, 0x41); bufPushByte(fctx.fcCode, 0x01);
-        bufPushByte(fctx.fcCode, 0x24); emitUleb(fctx.fcCode, initedGidx);
-        let cg = cell wm.wmProg.coreGlobals;
-        while (match @cg { Nil -> false, _ -> true }) {
-            match @cg {
-                Cons(gv, r) -> {
-                    match mapGet(wm.wmGlobalMap, gv.gvName) {
-                        Some(gidx) -> {
-                            emitTermAsVal(fctx, gv.gvInit, Nil);
-                            bufPushByte(fctx.fcCode, 0x24); emitUleb(fctx.fcCode, gidx) // global.set
-                        },
-                        None -> (),
-                    };
-                    cg <- r
-                },
-                Nil -> (),
-            }
-        };
-        forEach(wm.wmProg.coreCtors, ((fnName, _)) -> {
-            match mapGet(wm.wmFnIdxMap, fnName) {
-                Some(fi) -> { bufPushByte(fctx.fcCode, 0x10); emitUleb(fctx.fcCode, fi) },
-                None -> (),
-            }
+        bufPushByte(c, 0x23); emitUleb(c, initedGidx);
+        bufPushByte(c, 0x04); bufPushByte(c, 0x40); bufPushByte(c, 0x0F); bufPushByte(c, 0x0B);
+        emitI32Const(c, 1); bufPushByte(c, 0x24); emitUleb(c, initedGidx);
+        forEach(wm.wmProg.coreGlobals, gv -> match mapGet(wm.wmGlobalMap, gv.gvName) {
+            Some(gidx) -> { emitHookVal(hooks, fctx, gv.gvInit, Nil); bufPushByte(c, 0x24); emitUleb(c, gidx) },
+            None -> (),
         });
-        setDefinedFnBody(wm, initIdx, emitFnBodyWithLocals(fctx.fcExtraLocals, fctx.fcCode));
+        forEach(wm.wmProg.coreCtors, ((fnName, _)) -> match mapGet(wm.wmFnIdxMap, fnName) {
+            Some(fi) -> emitCall(c, fi),
+            None -> (),
+        });
+        setDefinedFnBody(wm, initIdx, emitFnBodyWithLocals(fctx.fcExtraLocals, c));
         vecPush(wm.wmExports, MkWgcExport { expName: "__geisha_init", expFuncIdx: initIdx });
-        // Only emit Wasm Start section when module has zero host imports, so JS host glue
-        // binds `_gs_exp = instance.exports` before `__geisha_init()` runs host-calling ctors!
-        if (vecLen(wm.wmImports) == 0) {
-            wm.wmStartFunc <- Some(initIdx)
-        };
+        if (vecLen(wm.wmImports) == 0) wm.wmStartFunc <- Some(initIdx);
         Some(initIdx)
     } else None
 }
@@ -1053,79 +743,59 @@ def wrapExportWithInit(wm: WgcModule, fnName: String, fi: Int, initIdxOpt: Optio
     match initIdxOpt {
         None -> fi,
         Some(initIdx) ->
-            if (vecLen(wm.wmImports) == 0) {
-                // Start section already runs `__geisha_init` on instantiation
-                fi
-            } else {
-                match mapGet(wm.wmProg.coreFns, fnName) {
-                    None -> fi,
-                    Some(fd) -> {
-                        let (paramTys, retTy) = match schemeBody(fd.fnScm) {
-                            TyArr(_, ps, rt) -> (ps, rt),
-                            other -> (Nil, other),
-                        };
-                        let pWts = mapGeishaTypesToWgc(wm, paramTys);
-                        let rWts = geishaRetToWgc(wm, retTy);
-                        let fty = internFuncType(wm, pWts, rWts);
-                        let wid = allocDefinedFn(wm, fty);
-                        let c = bufNew();
-                        bufPushByte(c, 0x10); emitUleb(c, initIdx); // call $__geisha_init
-                        let nParams = listLen(pWts);
-                        let i = cell 0;
-                        while (@i < nParams) {
-                            bufPushByte(c, 0x20); emitUleb(c, @i);
-                            i <- @i + 1
-                        };
-                        bufPushByte(c, 0x12); emitUleb(c, fi); // return_call $fi
-                        setDefinedFnBody(wm, wid, wrapSimpleBody(Nil, c));
-                        wid
-                    },
-                }
+            if (vecLen(wm.wmImports) == 0) fi
+            else match mapGet(wm.wmProg.coreFns, fnName) {
+                None -> fi,
+                Some(fd) -> {
+                    let (paramTys, retTy) = match schemeBody(fd.fnScm) {
+                        TyArr(_, ps, rt) -> (ps, rt),
+                        other -> (Nil, other),
+                    };
+                    let pWts = mapGeishaTypesToWgc(wm, paramTys);
+                    let wid = allocDefinedFn(wm, internFuncType(wm, pWts, geishaRetToWgc(wm, retTy)));
+                    let c = bufNew();
+                    emitCall(c, initIdx);
+                    let nParams = listLen(pWts);
+                    let i = cell 0;
+                    while (@i < nParams) { emitGet(c, @i); i <- @i + 1 };
+                    bufPushByte(c, 0x12); emitUleb(c, fi); // return_call $fi
+                    setDefinedFnBody(wm, wid, wrapSimpleBody(Nil, c));
+                    wid
+                },
             },
     }
 
+def exportSimpleFn(wm: WgcModule, name: String, params: List WgcValType, rets: List WgcValType, emitBody: StringBuf -> Void): Void = {
+    let fnIdx = allocDefinedFn(wm, internFuncType(wm, params, rets));
+    let c = bufNew();
+    emitBody(c);
+    setDefinedFnBody(wm, fnIdx, wrapSimpleBody(Nil, c));
+    vecPush(wm.wmExports, MkWgcExport { expName: name, expFuncIdx: fnIdx })
+}
+
 def emitStrInteropExports(wm: WgcModule): Void = {
-    // __geisha_str_len(s: anyref) -> i32
-    let tyLen = internFuncType(wm, [WTAny], [WTI32]);
-    let fnLen = allocDefinedFn(wm, tyLen);
-    let cLen = bufNew();
-    bufPushByte(cLen, 0x20); emitUleb(cLen, 0);
-    bufPushByte(cLen, 0xFB); bufPushByte(cLen, 0x16); emitSleb(cLen, 0);
-    bufPushByte(cLen, 0xFB); bufPushByte(cLen, 0x0F);
-    setDefinedFnBody(wm, fnLen, wrapSimpleBody(Nil, cLen));
-    vecPush(wm.wmExports, MkWgcExport { expName: "__geisha_str_len", expFuncIdx: fnLen });
+    exportSimpleFn(wm, "__geisha_str_len", [WTAny], [WTI32], c -> {
+        emitGet(c, 0); emitRefCast(c, 0); bufPushByte(c, 0xFB); bufPushByte(c, 0x0F)
+    });
+    exportSimpleFn(wm, "__geisha_str_get", [WTAny, WTI32], [WTI32], c -> {
+        emitGet(c, 0); emitRefCast(c, 0); emitGet(c, 1); bufPushByte(c, 0xFB); bufPushByte(c, 0x0D); emitUleb(c, 0)
+    });
+    exportSimpleFn(wm, "__geisha_str_new", [WTI32], [WTRefNull(0)], c -> {
+        emitGet(c, 0); emitArrayNewDefault(c, 0)
+    });
+    exportSimpleFn(wm, "__geisha_str_set", [WTAny, WTI32, WTI32], Nil, c -> {
+        emitGet(c, 0); emitRefCast(c, 0); emitGet(c, 1); emitGet(c, 2); bufPushByte(c, 0xFB); bufPushByte(c, 0x0E); emitUleb(c, 0)
+    })
+}
 
-    // __geisha_str_get(s: anyref, i: i32) -> i32
-    let tyGet = internFuncType(wm, [WTAny, WTI32], [WTI32]);
-    let fnGet = allocDefinedFn(wm, tyGet);
-    let cGet = bufNew();
-    bufPushByte(cGet, 0x20); emitUleb(cGet, 0);
-    bufPushByte(cGet, 0xFB); bufPushByte(cGet, 0x16); emitSleb(cGet, 0);
-    bufPushByte(cGet, 0x20); emitUleb(cGet, 1);
-    bufPushByte(cGet, 0xFB); bufPushByte(cGet, 0x0D); emitUleb(cGet, 0);
-    setDefinedFnBody(wm, fnGet, wrapSimpleBody(Nil, cGet));
-    vecPush(wm.wmExports, MkWgcExport { expName: "__geisha_str_get", expFuncIdx: fnGet });
-
-    // __geisha_str_new(len: i32) -> (ref null 0)
-    let tyNew = internFuncType(wm, [WTI32], [WTRefNull(0)]);
-    let fnNew = allocDefinedFn(wm, tyNew);
-    let cNew = bufNew();
-    bufPushByte(cNew, 0x20); emitUleb(cNew, 0);
-    bufPushByte(cNew, 0xFB); bufPushByte(cNew, 0x07); emitUleb(cNew, 0);
-    setDefinedFnBody(wm, fnNew, wrapSimpleBody(Nil, cNew));
-    vecPush(wm.wmExports, MkWgcExport { expName: "__geisha_str_new", expFuncIdx: fnNew });
-
-    // __geisha_str_set(s: anyref, i: i32, b: i32) -> ()
-    let tySet = internFuncType(wm, [WTAny, WTI32, WTI32], Nil);
-    let fnSet = allocDefinedFn(wm, tySet);
-    let cSet = bufNew();
-    bufPushByte(cSet, 0x20); emitUleb(cSet, 0);
-    bufPushByte(cSet, 0xFB); bufPushByte(cSet, 0x16); emitSleb(cSet, 0);
-    bufPushByte(cSet, 0x20); emitUleb(cSet, 1);
-    bufPushByte(cSet, 0x20); emitUleb(cSet, 2);
-    bufPushByte(cSet, 0xFB); bufPushByte(cSet, 0x0E); emitUleb(cSet, 0);
-    setDefinedFnBody(wm, fnSet, wrapSimpleBody(Nil, cSet));
-    vecPush(wm.wmExports, MkWgcExport { expName: "__geisha_str_set", expFuncIdx: fnSet })
+def emitVecSection(out: StringBuf, secId: Int, xs: Vec a, emitItem: (StringBuf, a) -> Void): Void = {
+    let n = vecLen(xs);
+    if (n > 0) {
+        let sec = bufNew();
+        emitUleb(sec, n);
+        forEach(xs, x -> emitItem(sec, x));
+        emitSection(out, secId, sec)
+    }
 }
 
 def assembleWasmGcBinary(wm: WgcModule): StringBuf = {
@@ -1138,82 +808,34 @@ def assembleWasmGcBinary(wm: WgcModule): StringBuf = {
     let nTypes = vecLen(wm.wmTypes);
     if (nTypes > 0) {
         let secType = bufNew();
-        emitUleb(secType, 1); // 1 rec group
-        bufPushByte(secType, 0x4E); // rec
-        emitUleb(secType, nTypes);
-        let ti = cell 0;
-        while (@ti < nTypes) {
-            emitTypeDef(secType, vecGetOr(wm.wmTypes, @ti, WTDPlaceholder));
-            ti <- @ti + 1
-        };
+        emitUleb(secType, 1); bufPushByte(secType, 0x4E); emitUleb(secType, nTypes);
+        forEach(wm.wmTypes, td -> emitTypeDef(secType, td));
         emitSection(out, 1, secType)
     };
 
     // Section 2: Import section (only if used)
-    let nImps = vecLen(wm.wmImports);
-    if (nImps > 0) {
-        let secImp = bufNew();
-        emitUleb(secImp, nImps);
-        let ii = cell 0;
-        while (@ii < nImps) {
-            let imp = vecGetOr(wm.wmImports, @ii, MkWgcImport { impMod: "", impName: "", impTypeIdx: 0 });
-            emitWasmName(secImp, imp.impMod);
-            emitWasmName(secImp, imp.impName);
-            bufPushByte(secImp, 0x00); // func import
-            emitUleb(secImp, imp.impTypeIdx);
-            ii <- @ii + 1
-        };
-        emitSection(out, 2, secImp)
-    };
+    emitVecSection(out, 2, wm.wmImports, (sec, imp) -> {
+        emitWasmName(sec, imp.impMod); emitWasmName(sec, imp.impName);
+        bufPushByte(sec, 0x00); emitUleb(sec, imp.impTypeIdx)
+    });
 
     // Section 3: Function section
-    let nDefs = vecLen(wm.wmDefinedFns);
-    if (nDefs > 0) {
-        let secFn = bufNew();
-        emitUleb(secFn, nDefs);
-        let fi = cell 0;
-        while (@fi < nDefs) {
-            let df = vecGetOr(wm.wmDefinedFns, @fi, MkWgcDefinedFn { dfTypeIdx: 0, dfBody: cell (bufNew()) });
-            emitUleb(secFn, df.dfTypeIdx);
-            fi <- @fi + 1
-        };
-        emitSection(out, 3, secFn)
-    };
+    emitVecSection(out, 3, wm.wmDefinedFns, (sec, df) -> emitUleb(sec, df.dfTypeIdx));
 
     // Section 5: Memory section — OMITTED (ZERO linear memory!)
 
     // Section 6: Global section
-    let nGlobs = vecLen(wm.wmGlobals);
-    if (nGlobs > 0) {
-        let secGl = bufNew();
-        emitUleb(secGl, nGlobs);
-        let gi = cell 0;
-        while (@gi < nGlobs) {
-            let gl = vecGetOr(wm.wmGlobals, @gi, MkWgcGlobal { glValTy: WTI32, glMut: true });
-            emitValType(secGl, gl.glValTy);
-            bufPushByte(secGl, if (gl.glMut) 1 else 0);
-            emitDefaultVal(secGl, gl.glValTy);
-            bufPushByte(secGl, 0x0B);
-            gi <- @gi + 1
-        };
-        emitSection(out, 6, secGl)
-    };
+    emitVecSection(out, 6, wm.wmGlobals, (sec, gl) -> {
+        emitValType(sec, gl.glValTy);
+        bufPushByte(sec, if (gl.glMut) 1 else 0);
+        emitDefaultVal(sec, gl.glValTy);
+        bufPushByte(sec, 0x0B)
+    });
 
     // Section 7: Export section
-    let nExps = vecLen(wm.wmExports);
-    if (nExps > 0) {
-        let secExp = bufNew();
-        emitUleb(secExp, nExps);
-        let ei = cell 0;
-        while (@ei < nExps) {
-            let ex = vecGetOr(wm.wmExports, @ei, MkWgcExport { expName: "", expFuncIdx: 0 });
-            emitWasmName(secExp, ex.expName);
-            bufPushByte(secExp, 0x00); // func export
-            emitUleb(secExp, ex.expFuncIdx);
-            ei <- @ei + 1
-        };
-        emitSection(out, 7, secExp)
-    };
+    emitVecSection(out, 7, wm.wmExports, (sec, ex) -> {
+        emitWasmName(sec, ex.expName); bufPushByte(sec, 0x00); emitUleb(sec, ex.expFuncIdx)
+    });
 
     // Section 8: Start section (runs __geisha_init automatically on instantiation)
     match @wm.wmStartFunc {
@@ -1229,15 +851,8 @@ def assembleWasmGcBinary(wm: WgcModule): StringBuf = {
     let nRefs = vecLen(wm.wmRefFuncList);
     if (nRefs > 0) {
         let secElem = bufNew();
-        emitUleb(secElem, 1); // 1 declarative segment
-        bufPushByte(secElem, 0x03); // declarative
-        bufPushByte(secElem, 0x00); // elemkind = funcref
-        emitUleb(secElem, nRefs);
-        let ri = cell 0;
-        while (@ri < nRefs) {
-            emitUleb(secElem, vecGetOr(wm.wmRefFuncList, @ri, 0));
-            ri <- @ri + 1
-        };
+        emitUleb(secElem, 1); bufPushByte(secElem, 0x03); bufPushByte(secElem, 0x00); emitUleb(secElem, nRefs);
+        forEach(wm.wmRefFuncList, fi -> emitUleb(secElem, fi));
         emitSection(out, 9, secElem)
     };
 
@@ -1250,27 +865,16 @@ def assembleWasmGcBinary(wm: WgcModule): StringBuf = {
     };
 
     // Section 10: Code section
-    if (nDefs > 0) {
-        let secCode = bufNew();
-        emitUleb(secCode, nDefs);
-        let ci = cell 0;
-        while (@ci < nDefs) {
-            let df = vecGetOr(wm.wmDefinedFns, @ci, MkWgcDefinedFn { dfTypeIdx: 0, dfBody: cell (bufNew()) });
-            let b = @df.dfBody;
-            emitUleb(secCode, bufLen(b));
-            bufPushBuf(secCode, b);
-            ci <- @ci + 1
-        };
-        emitSection(out, 10, secCode)
-    };
+    emitVecSection(out, 10, wm.wmDefinedFns, (sec, df) -> {
+        let b = @df.dfBody;
+        emitUleb(sec, bufLen(b)); bufPushBuf(sec, b)
+    });
 
     // Section 11: Passive Data section (packed string literal pool, zero linear memory!)
     if (hasData) {
         let secData = bufNew();
-        emitUleb(secData, 1); // 1 passive segment
-        bufPushByte(secData, 0x01); // passive mode
-        emitUleb(secData, bufLen(wm.wmDataPool));
-        bufPushBuf(secData, wm.wmDataPool);
+        emitUleb(secData, 1); bufPushByte(secData, 0x01);
+        emitUleb(secData, bufLen(wm.wmDataPool)); bufPushBuf(secData, wm.wmDataPool);
         emitSection(out, 11, secData)
     };
 
@@ -1301,20 +905,13 @@ pub def emitProgramWasmGc(prog: CoreProgram, exports: List String, noMain: Bool)
     discoverImports(wm);
 
     // Phase 2: Register all global variables
-    let cg = cell prog.coreGlobals;
-    while (match @cg { Nil -> false, _ -> true }) {
-        match @cg {
-            Cons(gv, r) -> {
-                let gwt = geishaTypeToWgc(wm, gv.gvTy);
-                let gidx = vecLen(wm.wmGlobals);
-                vecPush(wm.wmGlobals, MkWgcGlobal { glValTy: gwt, glMut: true });
-                mapInsert(wm.wmGlobalMap, gv.gvName, gidx);
-                mapInsert(wm.wmGlobalWts, gv.gvName, gwt);
-                cg <- r
-            },
-            Nil -> (),
-        }
-    };
+    forEach(prog.coreGlobals, gv -> {
+        let gwt = geishaTypeToWgc(wm, gv.gvTy);
+        let gidx = vecLen(wm.wmGlobals);
+        vecPush(wm.wmGlobals, MkWgcGlobal { glValTy: gwt, glMut: true });
+        mapInsert(wm.wmGlobalMap, gv.gvName, gidx);
+        mapInsert(wm.wmGlobalWts, gv.gvName, gwt)
+    });
 
     // Phase 3: Pre-register all user function signatures & indices
     forEach(prog.coreFnNames, fnm -> {
@@ -1336,7 +933,7 @@ pub def emitProgramWasmGc(prog: CoreProgram, exports: List String, noMain: Bool)
     let initIdxOpt = emitGlobalInitFunction(wm);
 
     // Phase 6: Exports (wrapped with lazy `__geisha_init` call when host imports defer Start)
-    let expPairs = collectWgcExportPairs(prog, exports);
+    let expPairs = collectExportPairs(prog, exports);
     let expSeen: Map String Bool = mapNew();
     forEach(expPairs, ((fnName, expName)) -> {
         if (isReservedWgcExportName(expName)) {

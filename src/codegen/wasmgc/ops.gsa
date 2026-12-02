@@ -1,21 +1,23 @@
 // WasmGC Builtin Intrinsics & Extern Call Lowering (`codegen.wasmgc.ops`)
 
 use std.control.{Foldable, forEach}
-use std.option.{Option, Some, None}
+use std.option.{Some, None}
 use std.list.{listLen}
-use std.map.{Map, mapGet}
 use std.buf.{bufPushByte}
 use std.str.{strStartsWith}
 use ast.{Type, TyVoid, TyCon, TyComp, schemeBody, Span}
-use infer.{AdtInfo, applyExplicitSubst, buildPairMap}
-use core.{TaggedTerm, ExternDef, extractTypeArgs}
+use core.{TaggedTerm, ExternDef}
+use codegen.shared.{isVoidTy, nthArgTerm, findNullNiche}
 use codegen.wasmgc.types.{
     emitUleb, emitSleb, emitSleb64,
     WgcValType, WTI32, WTI64, WTRefNull, emitDefaultVal, WALMultiAdt,
     setWgcErr, internCellType, internArrayType, internClsTypes,
-    isVoidTy, tyConName, resolveAdtLayout, geishaTypeToWgc, geishaRetToWgc, emitBlockType,
-    internStringLit, WgcFnCtx, fcAllocLocal, nthArgTerm, emitHostImportCall,
-    WgcEmitHooks, emitHookVal, emitHookDiscard, emitHookArgs
+    resolveAdtLayout, geishaTypeToWgc, geishaRetToWgc, emitBlockType,
+    internStringLit, WgcFnCtx, fcAllocLocal, findVariantTypeIdx, emitHostImportCall,
+    WgcEmitHooks, emitHookVal, emitHookDiscard, emitHookArgs,
+    emitGet, emitSet, emitTee, emitCall, emitI32Const,
+    emitStructNew, emitStructGet, emitStructSet, emitRefCast,
+    emitArrayNewDefault, emitArrayGet, emitArraySet
 }
 use codegen.wasmgc.runtime.{getOrCreateHelper}
 use codegen.wasmgc.simd.{tryEmitSimdWgc}
@@ -32,7 +34,7 @@ pub def tryEmitBuiltinWgc(
     let c = fctx.fcCode;
     let wm = fctx.fcMod;
     let ev = (i: Int) -> emitHookVal(hooks, fctx, nthArgTerm(args, i), locals);
-    let callHelper = (hname: String) -> { bufPushByte(c, 0x10); emitUleb(c, getOrCreateHelper(wm, hname)) };
+    let callHelper = (hname: String) -> emitCall(c, getOrCreateHelper(wm, hname));
     let evPtrOff = () -> { ev(0); ev(1); callHelper("i64ToI32Checked") };
     let emitMathF64Import = (nm: String) ->
         if (nm == "mathExp" || nm == "mathExpF32") "geisha.math_exp"
@@ -40,123 +42,93 @@ pub def tryEmitBuiltinWgc(
         else if (nm == "mathSin" || nm == "mathSinF32") "geisha.math_sin"
         else if (nm == "mathCos" || nm == "mathCosF32") "geisha.math_cos"
         else "geisha.math_tanh";
-    let callPtrCls = (clsBaseIdx: Int, clsFnIdx: Int, fLoc: Int, pushPtr: () -> Void) -> {
-        bufPushByte(c, 0x20); emitUleb(c, fLoc);
-        pushPtr();
-        bufPushByte(c, 0x20); emitUleb(c, fLoc);
-        bufPushByte(c, 0xFB); bufPushByte(c, 0x02); emitUleb(c, clsBaseIdx); emitUleb(c, 0);
-        bufPushByte(c, 0x14); emitUleb(c, clsFnIdx)
+    let emitWithPtrScope = (hasPtr: Bool, fArgIdx: Int, emitPtrInit: () -> Void) -> {
+        let (clsBaseIdx, clsFnIdx) = internClsTypes(wm, [WTRefNull(1)], geishaRetToWgc(wm, retTy));
+        let fLoc = fcAllocLocal(fctx, WTRefNull(clsBaseIdx));
+        if (hasPtr) {
+            let pLoc = fcAllocLocal(fctx, WTRefNull(1));
+            emitPtrInit(); emitSet(c, pLoc);
+            ev(fArgIdx); emitSet(c, fLoc);
+            emitGet(c, fLoc); emitGet(c, pLoc)
+        } else {
+            ev(fArgIdx); emitSet(c, fLoc);
+            emitGet(c, fLoc); bufPushByte(c, 0xD0); emitSleb(c, 1)
+        };
+        emitGet(c, fLoc); emitStructGet(c, clsBaseIdx, 0);
+        bufPushByte(c, 0x14); emitUleb(c, clsFnIdx);
+        true
     };
     if (name == "cellNew" || name == "$gs$cellNew") {
         let a0 = nthArgTerm(args, 0);
-        let elemWt = geishaTypeToWgc(wm, schemeBody(a0.tscm));
-        let cellTy = internCellType(wm, elemWt);
+        let cellTy = internCellType(wm, geishaTypeToWgc(wm, schemeBody(a0.tscm)));
         emitHookVal(hooks, fctx, a0, locals);
-        bufPushByte(c, 0xFB); bufPushByte(c, 0x00); emitUleb(c, cellTy);
+        emitStructNew(c, cellTy);
         true
     } else if (name == "cellGet" || name == "$gs$cellGet") {
-        let a0 = nthArgTerm(args, 0);
-        let elemWt = geishaTypeToWgc(wm, retTy);
-        let cellTy = internCellType(wm, elemWt);
-        emitHookVal(hooks, fctx, a0, locals);
-        bufPushByte(c, 0xFB); bufPushByte(c, 0x02); emitUleb(c, cellTy); emitUleb(c, 0);
+        let cellTy = internCellType(wm, geishaTypeToWgc(wm, retTy));
+        ev(0);
+        emitStructGet(c, cellTy, 0);
         if (isVoidTy(retTy)) bufPushByte(c, 0x1A);
         true
     } else if (name == "cellSet" || name == "$gs$cellSet") {
-        let a0 = nthArgTerm(args, 0);
         let a1 = nthArgTerm(args, 1);
-        let elemWt = geishaTypeToWgc(wm, schemeBody(a1.tscm));
-        let cellTy = internCellType(wm, elemWt);
-        emitHookVal(hooks, fctx, a0, locals);
+        let cellTy = internCellType(wm, geishaTypeToWgc(wm, schemeBody(a1.tscm)));
+        ev(0);
         emitHookVal(hooks, fctx, a1, locals);
-        bufPushByte(c, 0xFB); bufPushByte(c, 0x05); emitUleb(c, cellTy); emitUleb(c, 0);
+        emitStructSet(c, cellTy, 0);
         true
     } else if (name == "arrayNew") {
         // Geisha: arrayNew(len, initVal); Wasm array.new: [initVal, len] -> [ref]
-        let aLen = nthArgTerm(args, 0);
         let aVal = nthArgTerm(args, 1);
-        let elemWt = geishaTypeToWgc(wm, schemeBody(aVal.tscm));
-        let arrTy = internArrayType(wm, elemWt);
+        let arrTy = internArrayType(wm, geishaTypeToWgc(wm, schemeBody(aVal.tscm)));
         let lenLoc = fcAllocLocal(fctx, WTI32);
-        emitHookVal(hooks, fctx, aLen, locals);
-        bufPushByte(c, 0xA7); // i32.wrap_i64
-        bufPushByte(c, 0x21); emitUleb(c, lenLoc);
+        ev(0); bufPushByte(c, 0xA7); emitSet(c, lenLoc);
         emitHookVal(hooks, fctx, aVal, locals);
-        bufPushByte(c, 0x20); emitUleb(c, lenLoc);
+        emitGet(c, lenLoc);
         bufPushByte(c, 0xFB); bufPushByte(c, 0x06); emitUleb(c, arrTy);
         true
     } else if (name == "arrayNewZeroed") {
         let elemTy = match retTy { TyComp(_, et) -> et, _ -> TyVoid };
         let arrTy = internArrayType(wm, geishaTypeToWgc(wm, elemTy));
-        emitHookVal(hooks, fctx, nthArgTerm(args, 0), locals);
-        bufPushByte(c, 0xA7); // i32.wrap_i64
-        bufPushByte(c, 0xFB); bufPushByte(c, 0x07); emitUleb(c, arrTy);
+        ev(0); bufPushByte(c, 0xA7); emitArrayNewDefault(c, arrTy);
         true
-    } else if (name == "arrayLen" || name == "immArrayLen") {
-        emitHookVal(hooks, fctx, nthArgTerm(args, 0), locals);
-        bufPushByte(c, 0xFB); bufPushByte(c, 0x0F);
-        bufPushByte(c, 0xAD); // i64.extend_i32_u
+    } else if (name == "arrayLen" || name == "immArrayLen" || name == "strLen") {
+        ev(0); bufPushByte(c, 0xFB); bufPushByte(c, 0x0F); bufPushByte(c, 0xAD);
         true
     } else if (name == "arrayFreeze") {
-        let a0 = nthArgTerm(args, 0);
         let elemTy = match retTy { TyComp(_, et) -> et, _ -> TyVoid };
-        let elemWt = geishaTypeToWgc(wm, elemTy);
-        let arrTy = internArrayType(wm, elemWt);
+        let arrTy = internArrayType(wm, geishaTypeToWgc(wm, elemTy));
         let srcLoc = fcAllocLocal(fctx, WTRefNull(arrTy));
         let lenLoc = fcAllocLocal(fctx, WTI32);
         let dstLoc = fcAllocLocal(fctx, WTRefNull(arrTy));
-        emitHookVal(hooks, fctx, a0, locals);
-        bufPushByte(c, 0x22); emitUleb(c, srcLoc);
-        bufPushByte(c, 0xFB); bufPushByte(c, 0x0F);
-        bufPushByte(c, 0x22); emitUleb(c, lenLoc);
-        bufPushByte(c, 0xFB); bufPushByte(c, 0x07); emitUleb(c, arrTy);
-        bufPushByte(c, 0x22); emitUleb(c, dstLoc);
-        bufPushByte(c, 0x41); bufPushByte(c, 0x00);
-        bufPushByte(c, 0x20); emitUleb(c, srcLoc);
-        bufPushByte(c, 0x41); bufPushByte(c, 0x00);
-        bufPushByte(c, 0x20); emitUleb(c, lenLoc);
+        ev(0); emitTee(c, srcLoc);
+        bufPushByte(c, 0xFB); bufPushByte(c, 0x0F); emitTee(c, lenLoc);
+        emitArrayNewDefault(c, arrTy); emitTee(c, dstLoc);
+        emitI32Const(c, 0); emitGet(c, srcLoc); emitI32Const(c, 0); emitGet(c, lenLoc);
         bufPushByte(c, 0xFB); bufPushByte(c, 0x11); emitUleb(c, arrTy); emitUleb(c, arrTy);
-        bufPushByte(c, 0x20); emitUleb(c, dstLoc);
+        emitGet(c, dstLoc);
         true
     } else if (name == "arrayGet" || name == "immArrayGet") {
-        let a0 = nthArgTerm(args, 0);
-        let a1 = nthArgTerm(args, 1);
-        let elemWt = geishaTypeToWgc(wm, retTy);
-        let arrTy = internArrayType(wm, elemWt);
-        emitHookVal(hooks, fctx, a0, locals);
-        emitHookVal(hooks, fctx, a1, locals);
-        bufPushByte(c, 0xA7); // i32.wrap_i64
-        bufPushByte(c, 0xFB); bufPushByte(c, 0x0B); emitUleb(c, arrTy);
+        let arrTy = internArrayType(wm, geishaTypeToWgc(wm, retTy));
+        ev(0); ev(1); bufPushByte(c, 0xA7); emitArrayGet(c, arrTy);
         if (isVoidTy(retTy)) bufPushByte(c, 0x1A);
         true
     } else if (name == "arraySet") {
-        let a0 = nthArgTerm(args, 0);
-        let a1 = nthArgTerm(args, 1);
         let a2 = nthArgTerm(args, 2);
-        let elemWt = geishaTypeToWgc(wm, schemeBody(a2.tscm));
-        let arrTy = internArrayType(wm, elemWt);
-        emitHookVal(hooks, fctx, a0, locals);
-        emitHookVal(hooks, fctx, a1, locals);
-        bufPushByte(c, 0xA7); // i32.wrap_i64
-        emitHookVal(hooks, fctx, a2, locals);
-        bufPushByte(c, 0xFB); bufPushByte(c, 0x0E); emitUleb(c, arrTy);
+        let arrTy = internArrayType(wm, geishaTypeToWgc(wm, schemeBody(a2.tscm)));
+        ev(0); ev(1); bufPushByte(c, 0xA7); emitHookVal(hooks, fctx, a2, locals);
+        emitArraySet(c, arrTy);
         true
     } else if (name == "arrayClearSlot") {
         let a0 = nthArgTerm(args, 0);
-        let a1 = nthArgTerm(args, 1);
         let elemTy = match schemeBody(a0.tscm) { TyComp(_, et) -> et, _ -> TyVoid };
         let elemWt = geishaTypeToWgc(wm, elemTy);
         let arrTy = internArrayType(wm, elemWt);
-        emitHookVal(hooks, fctx, a0, locals);
-        emitHookVal(hooks, fctx, a1, locals);
-        bufPushByte(c, 0xA7); // i32.wrap_i64
-        emitDefaultVal(c, elemWt);
-        bufPushByte(c, 0xFB); bufPushByte(c, 0x0E); emitUleb(c, arrTy);
+        emitHookVal(hooks, fctx, a0, locals); ev(1); bufPushByte(c, 0xA7);
+        emitDefaultVal(c, elemWt); emitArraySet(c, arrTy);
         true
     } else if (name == "parTabulate") {
         // parTabulate(n: Int, f: Int -> a): ImmArray a
-        let aN = nthArgTerm(args, 0);
-        let aF = nthArgTerm(args, 1);
         let elemTy = match retTy { TyComp(_, et) -> et, _ -> TyVoid };
         let elemWt = geishaTypeToWgc(wm, elemTy);
         let elemVoid = isVoidTy(elemTy);
@@ -166,43 +138,27 @@ pub def tryEmitBuiltinWgc(
         let fLoc = fcAllocLocal(fctx, WTRefNull(clsBaseIdx));
         let arrLoc = fcAllocLocal(fctx, WTRefNull(arrTy));
         let iLoc = fcAllocLocal(fctx, WTI32);
-        emitHookVal(hooks, fctx, aN, locals);
-        bufPushByte(c, 0xA7); // i32.wrap_i64
-        bufPushByte(c, 0x21); emitUleb(c, nLoc);
-        emitHookVal(hooks, fctx, aF, locals);
-        bufPushByte(c, 0x21); emitUleb(c, fLoc);
-        bufPushByte(c, 0x20); emitUleb(c, nLoc);
-        bufPushByte(c, 0xFB); bufPushByte(c, 0x07); emitUleb(c, arrTy);
-        bufPushByte(c, 0x21); emitUleb(c, arrLoc);
-        bufPushByte(c, 0x41); bufPushByte(c, 0x00);
-        bufPushByte(c, 0x21); emitUleb(c, iLoc);
+        ev(0); bufPushByte(c, 0xA7); emitSet(c, nLoc);
+        ev(1); emitSet(c, fLoc);
+        emitGet(c, nLoc); emitArrayNewDefault(c, arrTy); emitSet(c, arrLoc);
+        emitI32Const(c, 0); emitSet(c, iLoc);
         bufPushByte(c, 0x02); bufPushByte(c, 0x40);
         bufPushByte(c, 0x03); bufPushByte(c, 0x40);
-        bufPushByte(c, 0x20); emitUleb(c, iLoc); bufPushByte(c, 0x20); emitUleb(c, nLoc); bufPushByte(c, 0x4E);
+        emitGet(c, iLoc); emitGet(c, nLoc); bufPushByte(c, 0x4E);
         bufPushByte(c, 0x0D); emitUleb(c, 1);
-        bufPushByte(c, 0x20); emitUleb(c, arrLoc);
-        bufPushByte(c, 0x20); emitUleb(c, iLoc);
-        bufPushByte(c, 0x20); emitUleb(c, fLoc);
-        bufPushByte(c, 0x20); emitUleb(c, iLoc); bufPushByte(c, 0xAC); // i64.extend_i32_s
-        bufPushByte(c, 0x20); emitUleb(c, fLoc);
-        bufPushByte(c, 0xFB); bufPushByte(c, 0x02); emitUleb(c, clsBaseIdx); emitUleb(c, 0);
+        emitGet(c, arrLoc); emitGet(c, iLoc); emitGet(c, fLoc);
+        emitGet(c, iLoc); bufPushByte(c, 0xAC); // i64.extend_i32_s
+        emitGet(c, fLoc); emitStructGet(c, clsBaseIdx, 0);
         bufPushByte(c, 0x14); emitUleb(c, clsFnIdx);
-        if (elemVoid) { bufPushByte(c, 0x41); bufPushByte(c, 0x00) };
-        bufPushByte(c, 0xFB); bufPushByte(c, 0x0E); emitUleb(c, arrTy);
-        bufPushByte(c, 0x20); emitUleb(c, iLoc); bufPushByte(c, 0x41); bufPushByte(c, 0x01); bufPushByte(c, 0x6A); bufPushByte(c, 0x21); emitUleb(c, iLoc);
+        if (elemVoid) emitI32Const(c, 0);
+        emitArraySet(c, arrTy);
+        emitGet(c, iLoc); emitI32Const(c, 1); bufPushByte(c, 0x6A); emitSet(c, iLoc);
         bufPushByte(c, 0x0C); emitUleb(c, 0);
         bufPushByte(c, 0x0B); bufPushByte(c, 0x0B);
-        bufPushByte(c, 0x20); emitUleb(c, arrLoc);
-        true
-    } else if (name == "strLen") {
-        emitHookVal(hooks, fctx, nthArgTerm(args, 0), locals);
-        bufPushByte(c, 0xFB); bufPushByte(c, 0x0F);
-        bufPushByte(c, 0xAD); // i64.extend_i32_u
+        emitGet(c, arrLoc);
         true
     } else if (name == "strByteAt") {
-        emitHookVal(hooks, fctx, nthArgTerm(args, 0), locals);
-        emitHookVal(hooks, fctx, nthArgTerm(args, 1), locals);
-        bufPushByte(c, 0xA7); // i32.wrap_i64
+        ev(0); ev(1); bufPushByte(c, 0xA7);
         bufPushByte(c, 0xFB); bufPushByte(c, 0x0D); emitUleb(c, 0); // array.get_u 0
         bufPushByte(c, 0xAD); // i64.extend_i32_u
         true
@@ -315,69 +271,35 @@ pub def tryEmitBuiltinWgc(
     } else if (name == "ptrToString") {
         emitHookArgs(hooks, fctx, args, locals); callHelper("ptrToString"); true
     } else if (name == "withStrPtr") {
-        let (clsBaseIdx, clsFnIdx) = internClsTypes(wm, [WTRefNull(1)], geishaRetToWgc(wm, retTy));
-        let fLoc = fcAllocLocal(fctx, WTRefNull(clsBaseIdx));
-        let pLoc = fcAllocLocal(fctx, WTRefNull(1));
-        ev(0); bufPushByte(c, 0x41); bufPushByte(c, 0x00);
-        bufPushByte(c, 0xFB); bufPushByte(c, 0x00); emitUleb(c, 1);
-        bufPushByte(c, 0x21); emitUleb(c, pLoc);
-        ev(1); bufPushByte(c, 0x21); emitUleb(c, fLoc);
-        callPtrCls(clsBaseIdx, clsFnIdx, fLoc, () -> { bufPushByte(c, 0x20); emitUleb(c, pLoc) });
-        true
+        emitWithPtrScope(true, 1, () -> { ev(0); emitI32Const(c, 0); emitStructNew(c, 1) })
     } else if (strStartsWith(name, "__simd")) {
         tryEmitSimdWgc(hooks, fctx, name, args, retTy, sp, locals)
     } else if (name == "withForeignPtr") {
-        let (clsBaseIdx, clsFnIdx) = internClsTypes(wm, [WTRefNull(1)], geishaRetToWgc(wm, retTy));
-        let fLoc = fcAllocLocal(fctx, WTRefNull(clsBaseIdx));
-        let fpLoc = fcAllocLocal(fctx, WTRefNull(1));
-        ev(0); bufPushByte(c, 0x21); emitUleb(c, fpLoc);
-        ev(1); bufPushByte(c, 0x21); emitUleb(c, fLoc);
-        callPtrCls(clsBaseIdx, clsFnIdx, fLoc, () -> { bufPushByte(c, 0x20); emitUleb(c, fpLoc) });
-        true
+        emitWithPtrScope(true, 1, () -> ev(0))
     } else if (name == "withArena") {
-        let (clsBaseIdx, clsFnIdx) = internClsTypes(wm, [WTRefNull(1)], geishaRetToWgc(wm, retTy));
-        let fLoc = fcAllocLocal(fctx, WTRefNull(clsBaseIdx));
-        ev(0); bufPushByte(c, 0x21); emitUleb(c, fLoc);
-        callPtrCls(clsBaseIdx, clsFnIdx, fLoc, () -> { bufPushByte(c, 0xD0); emitSleb(c, 1) });
-        true
+        emitWithPtrScope(false, 0, () -> ())
     } else if (name == "withAlloca") {
-        let (clsBaseIdx, clsFnIdx) = internClsTypes(wm, [WTRefNull(1)], geishaRetToWgc(wm, retTy));
-        let pLoc = fcAllocLocal(fctx, WTRefNull(1));
-        let fLoc = fcAllocLocal(fctx, WTRefNull(clsBaseIdx));
-        ev(0); callHelper("ptrAlloc64"); bufPushByte(c, 0x21); emitUleb(c, pLoc);
-        ev(1); bufPushByte(c, 0x21); emitUleb(c, fLoc);
-        callPtrCls(clsBaseIdx, clsFnIdx, fLoc, () -> { bufPushByte(c, 0x20); emitUleb(c, pLoc) });
-        true
+        emitWithPtrScope(true, 1, () -> { ev(0); callHelper("ptrAlloc64") })
     } else if (name == "arenaAlloc") {
         emitHookDiscard(hooks, fctx, nthArgTerm(args, 0), locals);
         let aLen = nthArgTerm(args, 1);
         emitHookVal(hooks, fctx, aLen, locals);
-        let h = match schemeBody(aLen.tscm) {
-            TyCon("Int64") -> getOrCreateHelper(wm, "ptrAlloc64"),
-            _ -> getOrCreateHelper(wm, "ptrAlloc"),
-        };
-        bufPushByte(c, 0x10); emitUleb(c, h);
+        callHelper(match schemeBody(aLen.tscm) { TyCon("Int64") -> "ptrAlloc64", _ -> "ptrAlloc" });
         true
     } else if (name == "foreignPtrNew") {
         let rawLoc = fcAllocLocal(fctx, WTRefNull(1));
         let finLoc = fcAllocLocal(fctx, WTRefNull(1));
-        emitHookVal(hooks, fctx, nthArgTerm(args, 0), locals);
-        bufPushByte(c, 0x21); emitUleb(c, rawLoc);
-        emitHookVal(hooks, fctx, nthArgTerm(args, 1), locals);
-        bufPushByte(c, 0x21); emitUleb(c, finLoc);
+        ev(0); emitSet(c, rawLoc);
+        ev(1); emitSet(c, finLoc);
         if (listLen(args) > 2) emitHookDiscard(hooks, fctx, nthArgTerm(args, 2), locals);
-        bufPushByte(c, 0x20); emitUleb(c, finLoc);
-        bufPushByte(c, 0xD1); // ref.is_null
-        bufPushByte(c, 0x45); // i32.eqz (non-null finalizer)
+        emitGet(c, finLoc); bufPushByte(c, 0xD1); bufPushByte(c, 0x45); // non-null finalizer
         bufPushByte(c, 0x04); bufPushByte(c, 0x40); // if (void)
         let (off, len) = internStringLit(wm, "Geisha WasmGC target does not support non-null C finalizers in foreignPtrNew");
-        bufPushByte(c, 0x41); emitSleb(c, off);
-        bufPushByte(c, 0x41); emitSleb(c, len);
+        emitI32Const(c, off); emitI32Const(c, len);
         bufPushByte(c, 0xFB); bufPushByte(c, 0x09); emitUleb(c, 0); emitUleb(c, 0);
         emitHostImportCall(fctx, "geisha.panic");
-        bufPushByte(c, 0x00); // unreachable
-        bufPushByte(c, 0x0B); // end
-        bufPushByte(c, 0x20); emitUleb(c, rawLoc);
+        bufPushByte(c, 0x00); bufPushByte(c, 0x0B);
+        emitGet(c, rawLoc);
         true
     } else if (name == "foreignPtrBorrowed" || name == "cFnPtr" || name == "cFnPtrTyped" || name == "cFnPtrRaw" || name == "__blackBox") {
         let emitExpr = hooks.wehEmitExpr;
@@ -404,68 +326,42 @@ pub def tryEmitBuiltinWgc(
         bufPushByte(c, 0x42); bufPushByte(c, 0x01);
         true
     } else if (name == "__concAtomicNew") {
-        emitHookVal(hooks, fctx, nthArgTerm(args, 0), locals);
-        bufPushByte(c, 0xFB); bufPushByte(c, 0x00); emitUleb(c, 2); // struct.new TY_CELL_I64
-        true
+        ev(0); emitStructNew(c, 2); true
     } else if (name == "__concAtomicLoad") {
-        emitHookVal(hooks, fctx, nthArgTerm(args, 0), locals);
-        bufPushByte(c, 0xFB); bufPushByte(c, 0x02); emitUleb(c, 2); emitUleb(c, 0);
-        true
+        ev(0); emitStructGet(c, 2, 0); true
     } else if (name == "__concAtomicStore") {
-        emitHookVal(hooks, fctx, nthArgTerm(args, 0), locals);
-        emitHookVal(hooks, fctx, nthArgTerm(args, 1), locals);
-        bufPushByte(c, 0xFB); bufPushByte(c, 0x05); emitUleb(c, 2); emitUleb(c, 0);
-        true
+        ev(0); ev(1); emitStructSet(c, 2, 0); true
     } else if (name == "__concAtomicAdd") {
         let aLoc = fcAllocLocal(fctx, WTRefNull(2));
         let pLoc = fcAllocLocal(fctx, WTI64);
-        emitHookVal(hooks, fctx, nthArgTerm(args, 0), locals); bufPushByte(c, 0x22); emitUleb(c, aLoc);
-        bufPushByte(c, 0xFB); bufPushByte(c, 0x02); emitUleb(c, 2); emitUleb(c, 0); bufPushByte(c, 0x21); emitUleb(c, pLoc);
-        bufPushByte(c, 0x20); emitUleb(c, aLoc);
-        bufPushByte(c, 0x20); emitUleb(c, pLoc);
-        emitHookVal(hooks, fctx, nthArgTerm(args, 1), locals);
-        bufPushByte(c, 0x7C); // i64.add
-        bufPushByte(c, 0xFB); bufPushByte(c, 0x05); emitUleb(c, 2); emitUleb(c, 0);
-        bufPushByte(c, 0x20); emitUleb(c, pLoc);
+        ev(0); emitTee(c, aLoc);
+        emitStructGet(c, 2, 0); emitSet(c, pLoc);
+        emitGet(c, aLoc); emitGet(c, pLoc); ev(1); bufPushByte(c, 0x7C); // i64.add
+        emitStructSet(c, 2, 0);
+        emitGet(c, pLoc);
         true
     } else if (name == "__concAtomicCas") {
         let aLoc = fcAllocLocal(fctx, WTRefNull(2));
         let expLoc = fcAllocLocal(fctx, WTI64);
         let desLoc = fcAllocLocal(fctx, WTI64);
-        emitHookVal(hooks, fctx, nthArgTerm(args, 0), locals); bufPushByte(c, 0x21); emitUleb(c, aLoc);
-        emitHookVal(hooks, fctx, nthArgTerm(args, 1), locals); bufPushByte(c, 0x21); emitUleb(c, expLoc);
-        emitHookVal(hooks, fctx, nthArgTerm(args, 2), locals); bufPushByte(c, 0x21); emitUleb(c, desLoc);
-        bufPushByte(c, 0x20); emitUleb(c, aLoc);
-        bufPushByte(c, 0xFB); bufPushByte(c, 0x02); emitUleb(c, 2); emitUleb(c, 0);
-        bufPushByte(c, 0x20); emitUleb(c, expLoc);
-        bufPushByte(c, 0x51); // i64.eq
+        ev(0); emitSet(c, aLoc);
+        ev(1); emitSet(c, expLoc);
+        ev(2); emitSet(c, desLoc);
+        emitGet(c, aLoc); emitStructGet(c, 2, 0); emitGet(c, expLoc); bufPushByte(c, 0x51); // i64.eq
         bufPushByte(c, 0x04); bufPushByte(c, 0x7F); // if (result i32)
-        bufPushByte(c, 0x20); emitUleb(c, aLoc);
-        bufPushByte(c, 0x20); emitUleb(c, desLoc);
-        bufPushByte(c, 0xFB); bufPushByte(c, 0x05); emitUleb(c, 2); emitUleb(c, 0);
-        bufPushByte(c, 0x41); bufPushByte(c, 0x01);
-        bufPushByte(c, 0x05); // else
-        bufPushByte(c, 0x41); bufPushByte(c, 0x00);
-        bufPushByte(c, 0x0B);
+        emitGet(c, aLoc); emitGet(c, desLoc); emitStructSet(c, 2, 0);
+        emitI32Const(c, 1);
+        bufPushByte(c, 0x05); emitI32Const(c, 0); bufPushByte(c, 0x0B);
         true
     } else if (name == "sysArgc") {
-        bufPushByte(c, 0x42); bufPushByte(c, 0x00);
-        true
+        bufPushByte(c, 0x42); bufPushByte(c, 0x00); true
     } else if (name == "sysArgv") {
         emitHookDiscard(hooks, fctx, nthArgTerm(args, 0), locals);
-        bufPushByte(c, 0x41); bufPushByte(c, 0x00);
-        bufPushByte(c, 0xFB); bufPushByte(c, 0x07); emitUleb(c, 0);
-        true
-    } else if (name == "$gs$contract_fail") {
-        emitHookVal(hooks, fctx, nthArgTerm(args, 0), locals);
-        emitHostImportCall(fctx, "geisha.contract_fail");
-        bufPushByte(c, 0x00);
-        true
-    } else if (name == "panic") {
-        emitHookVal(hooks, fctx, nthArgTerm(args, 0), locals);
-        emitHostImportCall(fctx, "geisha.panic");
-        bufPushByte(c, 0x00);
-        true
+        emitI32Const(c, 0); emitArrayNewDefault(c, 0); true
+    } else if (name == "$gs$contract_fail" || name == "panic") {
+        ev(0);
+        emitHostImportCall(fctx, if (name == "panic") "geisha.panic" else "geisha.contract_fail");
+        bufPushByte(c, 0x00); true
     } else if (name == "assert" || name == "assume" || name == "$gs$assert" || name == "$gs$assume" || name == "__gs_requires" || name == "__gs_ensures" || name == "__gs_invariant" || name == "__gs_decreases") {
         true
     } else if (name == "$gs$old" || name == "$gs$forall" || name == "$gs$exists") {
@@ -477,60 +373,22 @@ pub def tryEmitBuiltinWgc(
     }
 }
 
-def wgcFindVarTyIdx(vs: List (Int, Int, List WgcValType), targetTag: Int): Int = match vs {
-    Nil -> 0,
-    Cons((tg, idx, _), rest) -> if (tg == targetTag) idx else wgcFindVarTyIdx(rest, targetTag),
-}
-
-def wgcIsPtrSingleField(ts: List Type, tps: List String, targs: List Type): Bool = match ts {
-    Cons(ft, Nil) -> {
-        let sub = buildPairMap(tps, targs);
-        match applyExplicitSubst(ft, sub) {
-            TyCon("Ptr") -> true,
-            _ -> false,
-        }
-    },
-    _ -> false,
-}
-
-def wgcFindNullNicheTags(adtReg: Map String AdtInfo, ty: Type): Option (String, List Type, Int, Int) = {
-    let adtName = tyConName(ty);
-    let targs = extractTypeArgs(ty);
-    match mapGet(adtReg, adtName) {
-        Some(ai) if (!ai.isCStruct) -> match ai.variants {
-            Cons(v0, Cons(v1, Nil)) ->
-                if (match v0.fieldTypes { Nil -> true, _ -> false } && wgcIsPtrSingleField(v1.fieldTypes, ai.typeParams, targs))
-                    Some((adtName, targs, v0.tag, v1.tag))
-                else if (match v1.fieldTypes { Nil -> true, _ -> false } && wgcIsPtrSingleField(v0.fieldTypes, ai.typeParams, targs))
-                    Some((adtName, targs, v1.tag, v0.tag))
-                else None,
-            _ -> None,
-        },
-        _ -> None,
-    }
-}
-
 def emitUnwrapNullNichePtrWgc(hooks: WgcEmitHooks, fctx: WgcFnCtx, argTerm: TaggedTerm, locals: List (String, Int, WgcValType)): Void = {
     let wm = fctx.fcMod;
     let c = fctx.fcCode;
-    match wgcFindNullNicheTags(wm.wmProg.coreAdtReg, schemeBody(argTerm.tscm)) {
-        Some((adtName, targs, emptyTag, someTag)) -> match resolveAdtLayout(wm, adtName, targs) {
+    match findNullNiche(wm.wmProg.coreAdtReg, schemeBody(argTerm.tscm)) {
+        Some(ni) -> match resolveAdtLayout(wm, ni.nnAdtName, ni.nnTypeArgs) {
             WALMultiAdt(baseTyIdx, varList) -> {
-                let someVarTyIdx = wgcFindVarTyIdx(varList, someTag);
+                let (someVarTyIdx, _) = findVariantTypeIdx(varList, ni.nnSomeTag);
                 let optLoc = fcAllocLocal(fctx, WTRefNull(baseTyIdx));
                 emitHookVal(hooks, fctx, argTerm, locals);
-                bufPushByte(c, 0x21); emitUleb(c, optLoc);
-                bufPushByte(c, 0x20); emitUleb(c, optLoc);
-                bufPushByte(c, 0xFB); bufPushByte(c, 0x02); emitUleb(c, baseTyIdx); emitUleb(c, 0);
-                bufPushByte(c, 0x41); emitSleb(c, emptyTag);
-                bufPushByte(c, 0x46);
-                bufPushByte(c, 0x04);
-                emitBlockType(wm, c, Some(WTRefNull(1)));
+                emitSet(c, optLoc);
+                emitGet(c, optLoc); emitStructGet(c, baseTyIdx, 0);
+                emitI32Const(c, ni.nnEmptyTag); bufPushByte(c, 0x46);
+                bufPushByte(c, 0x04); emitBlockType(wm, c, Some(WTRefNull(1)));
                 bufPushByte(c, 0xD0); emitSleb(c, 1);
                 bufPushByte(c, 0x05);
-                bufPushByte(c, 0x20); emitUleb(c, optLoc);
-                bufPushByte(c, 0xFB); bufPushByte(c, 0x16); emitSleb(c, someVarTyIdx);
-                bufPushByte(c, 0xFB); bufPushByte(c, 0x02); emitUleb(c, someVarTyIdx); emitUleb(c, 1);
+                emitGet(c, optLoc); emitRefCast(c, someVarTyIdx); emitStructGet(c, someVarTyIdx, 1);
                 bufPushByte(c, 0x0B)
             },
             _ -> emitHookVal(hooks, fctx, argTerm, locals),
@@ -556,8 +414,7 @@ pub def emitExternCallWgc(hooks: WgcEmitHooks, fctx: WgcFnCtx, ext: ExternDef, a
         emitHookVal(hooks, fctx, nthArgTerm(args, 0), locals);
         emitUnwrapNullNichePtrWgc(hooks, fctx, nthArgTerm(args, 1), locals);
         emitHookVal(hooks, fctx, nthArgTerm(args, 2), locals);
-        let h = getOrCreateHelper(fctx.fcMod, "fmtF64Wrapper");
-        bufPushByte(c, 0x10); emitUleb(c, h)
+        emitCall(c, getOrCreateHelper(fctx.fcMod, "fmtF64Wrapper"))
     } else if (link == "gs_sys_time_now_ms") {
         emitHostImportCall(fctx, "geisha.time_now_ms")
     } else if (link == "gs_sys_time_mono_ms") {

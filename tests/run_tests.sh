@@ -2429,6 +2429,11 @@ if [ "$OUT_EVAL_LIST" != "Some([1, 2, 3])" ]; then
     echo "FAIL [m2_eval_list_print]: expected 'Some([1, 2, 3])', got '$OUT_EVAL_LIST'" >&2
     exit 1
 fi
+OUT_EVAL_I32="$(HOME="$SCRIPT_HOME" "$GEISHA_BIN" eval 'let a = intToI32(42); let b = i32ToInt(a); let c = i64ToI32(i32ToI64(a)); let d = floatToI32(i32ToFloat(c) + 0.5); (b, i32ToInt(d))')"
+if [ "$OUT_EVAL_I32" != "(42, 42)" ]; then
+    echo "FAIL [m2_eval_i32_whitelist]: expected '(42, 42)', got '$OUT_EVAL_I32'" >&2
+    exit 1
+fi
 OUT_REPL="$(printf '1 + 2\nit * 10\nlet c = cellNew(0)\ncellSet(c, 99)\ncellGet(c)\ndata Box { val: Int }\nBox { val: 7 }\ndef sq(n: Int): Int = n * n\nsq(6)\ndef sq(n: Int): Int = n * n * n\nsq(3)\n{\n  let a = 10;\n  a + 5\n}\n:t [1, 2, 3]\n:i Box\n:env\nunknown_sym_should_fail\ncellGet(c)\n:reset\n:q\n' | HOME="$SCRIPT_HOME" "$GEISHA_BIN" repl 2>/dev/null)"
 for expect in "=> 3 : Int" "=> 30 : Int" "let c : Cell Int = Cell(0)" "=> 99 : Int" "=> Box { val: 7 } : Box" "=> 36 : Int" "=> 27 : Int" "=> 15 : Int" "[1, 2, 3] : List Int" "data Box" "Session reset."; do
     if ! printf '%s' "$OUT_REPL" | grep -Fq "$expect"; then

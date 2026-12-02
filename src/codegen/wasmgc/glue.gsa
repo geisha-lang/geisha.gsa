@@ -1,50 +1,22 @@
 // WasmGC ES Module Host Glue & TypeScript Declarations (`codegen.wasmgc.glue`)
 
-use std.control.{Foldable, forEach}
-use std.option.{Option, Some, None}
-use std.list.{listRev}
-use std.map.{Map, mapNew, mapGet, mapInsert, mapContains}
+use std.control.{Foldable, forEach, any}
+use std.option.{Some, None}
+use std.list.{listRev, listMap}
+use std.map.{mapGet, mapContains}
 use std.buf.{bufNew, bufPushStr, bufPushByte, bufToString}
-use std.str.{intToStr, strJoin, strStartsWith}
+use std.str.{intToStr, strJoin}
 use ast.{Type, TyVoid, TyCon, TyArr, TyTuple, TyComp, schemeBody}
 use diag.{hexDigitUpperByte}
-use core.{CoreProgram}
-use codegen.wasmgc.types.{isVoidTy}
-
-pub def collectWgcExportPairs(prog: CoreProgram, cliExports: List String): List (String, String) = {
-    let seen: Map String Bool = mapNew();
-    let accRev: Cell (List (String, String)) = cell Nil;
-    forEach(prog.coreCExports, ((fnName, expName)) -> {
-        if (mapContains(prog.coreFns, fnName) && !mapContains(seen, expName)) {
-            mapInsert(seen, expName, true);
-            accRev <- Cons((fnName, expName), @accRev)
-        }
-    });
-    forEach(cliExports, nm -> {
-        let (fnName, expName) =
-            if (strStartsWith(nm, "$root.")) (nm, strSlice(nm, 6, strLen(nm)))
-            else if (mapContains(prog.coreFns, nm)) (nm, nm)
-            else if (mapContains(prog.coreFns, "$root." + nm)) ("$root." + nm, nm)
-            else (nm, nm);
-        if (mapContains(prog.coreFns, fnName) && !mapContains(seen, expName)) {
-            mapInsert(seen, expName, true);
-            accRev <- Cons((fnName, expName), @accRev)
-        }
-    });
-    listRev(@accRev)
-}
+use core.{FunDef, CoreProgram}
+use codegen.shared.{isVoidTy, collectExportPairs, jsStringLit, eachListIndexed}
 
 pub def typeUsesString(ty: Type): Bool = match ty {
     TyCon("String") -> true,
-    TyArr(_, ps, r) -> typeUsesStringList(ps) || typeUsesString(r),
-    TyTuple(es) -> typeUsesStringList(es),
+    TyArr(_, ps, r) -> any(ps, typeUsesString) || typeUsesString(r),
+    TyTuple(es) -> any(es, typeUsesString),
     TyComp(b, a) -> typeUsesString(b) || typeUsesString(a),
     _ -> false,
-}
-
-pub def typeUsesStringList(ts: List Type): Bool = match ts {
-    Nil -> false,
-    Cons(h, t) -> typeUsesString(h) || typeUsesStringList(t),
 }
 
 pub def isReservedWgcExportName(nm: String): Bool =
@@ -55,9 +27,6 @@ pub def isReservedWgcExportName(nm: String): Bool =
     || nm == "__geisha_str_set"
     || nm == "instantiate"
     || nm == "wasmExports"
-
-pub def hexDigitUpper(nib: Int): Int =
-    hexDigitUpperByte(nib & 15)
 
 pub def isUrlPathSegmentUnreserved(b: Int): Bool =
     (b >= 65 && b <= 90)
@@ -76,8 +45,8 @@ pub def urlEncodePathSegment(s: String): String = {
             bufPushByte(b, ch)
         } else {
             bufPushByte(b, 37); // '%'
-            bufPushByte(b, hexDigitUpper((ch >>> 4) & 15));
-            bufPushByte(b, hexDigitUpper(ch & 15))
+            bufPushByte(b, hexDigitUpperByte((ch >>> 4) & 15));
+            bufPushByte(b, hexDigitUpperByte(ch & 15))
         };
         i <- @i + 1
     };
@@ -105,33 +74,21 @@ pub def isValidJsIdentName(s: String): Bool = {
     }
 }
 
-pub def jsEscapeStringLit(s: String): String = {
-    let b = bufNew();
-    bufPushByte(b, 34); // '"'
-    let n = strLen(s);
-    let i = cell 0;
-    while (@i < n) {
-        let ch = strByteAt(s, @i) & 255;
-        if (ch == 34) bufPushStr(b, "\\\"")
-        else if (ch == 92) bufPushStr(b, "\\\\")
-        else if (ch == 10) bufPushStr(b, "\\n")
-        else if (ch == 13) bufPushStr(b, "\\r")
-        else if (ch == 9) bufPushStr(b, "\\t")
-        else if (ch < 32 || ch == 127) {
-            bufPushStr(b, "\\x");
-            bufPushByte(b, hexDigitUpper((ch >>> 4) & 15));
-            bufPushByte(b, hexDigitUpper(ch & 15))
-        } else {
-            bufPushByte(b, ch)
-        };
-        i <- @i + 1
-    };
-    bufPushByte(b, 34);
-    bufToString(b)
-}
-
 pub def formatEsmExportName(s: String): String =
-    if (isValidJsIdentName(s)) s else jsEscapeStringLit(s)
+    if (isValidJsIdentName(s)) s else jsStringLit(s)
+
+def resolveExportSig(fd: FunDef): (List Type, Type) = {
+    let (ps, retTy) = match schemeBody(fd.fnScm) {
+        TyArr(_, ps, rt) -> (ps, rt),
+        other -> (Nil, other),
+    };
+    let cpt = cell ps;
+    let resolved = listMap(fd.fnParams, pvd -> match @cpt {
+        Cons(t, rt) -> { cpt <- rt; t },
+        Nil -> schemeBody(pvd.vscm),
+    });
+    (resolved, retTy)
+}
 
 pub def wgcArgFromJs(ty: Type, expr: String): String = match ty {
     TyCon("String") -> "_gs_toWasmStr(" + expr + ")",
@@ -242,55 +199,31 @@ pub def emitProgramWasmGcGlue(prog: CoreProgram, wasmBasename: String, exports: 
     bufPushStr(out, "const _gs_hasMetaUrl = typeof import.meta !== \"undefined\" && typeof import.meta.url === \"string\" && import.meta.url.length > 0;\n");
     bufPushStr(out, "const _gs_inst = _gs_hasMetaUrl ? await instantiate() : null;\n");
 
-    let expPairs = collectWgcExportPairs(prog, exports);
-    let ce = cell expPairs;
+    let expPairs = collectExportPairs(prog, exports);
     let expIdx = cell 0;
     let hasMainExp = cell false;
-    while (match @ce { Nil -> false, _ -> true }) {
-        match @ce {
-            Cons((fnName, expName), r) -> {
-                if (expName == "main") hasMainExp <- true;
-                match mapGet(prog.coreFns, fnName) {
-                    Some(fd) -> {
-                        let (paramTys, retTy) = match schemeBody(fd.fnScm) {
-                            TyArr(_, ps, rt) -> (ps, rt),
-                            other -> (Nil, other),
-                        };
-                        let pNamesRev = cell Nil;
-                        let pCallsRev = cell Nil;
-                        let idx = cell 0;
-                        let cp = cell fd.fnParams;
-                        let cpt = cell paramTys;
-                        while (match @cp { Nil -> false, _ -> true }) {
-                            match @cp {
-                                Cons(pvd, rp) -> {
-                                    let pty = match @cpt { Cons(t, rt) -> { cpt <- rt; t }, Nil -> schemeBody(pvd.vscm) };
-                                    let pn = "a" + intToStr(@idx);
-                                    pNamesRev <- Cons(pn, @pNamesRev);
-                                    pCallsRev <- Cons(wgcArgFromJs(pty, pn), @pCallsRev);
-                                    idx <- @idx + 1;
-                                    cp <- rp
-                                },
-                                Nil -> (),
-                            }
-                        };
-                        let localFn = "_gs_export_" + intToStr(@expIdx);
-                        expIdx <- @expIdx + 1;
-                        let callExpr = "wasmExports[" + jsEscapeStringLit(expName) + "](" + strJoin(listRev(@pCallsRev), ", ") + ")";
-                        if (isVoidTy(retTy)) {
-                            bufPushStr(out, "function " + localFn + "(" + strJoin(listRev(@pNamesRev), ", ") + ") { " + callExpr + "; }\n")
-                        } else {
-                            bufPushStr(out, "function " + localFn + "(" + strJoin(listRev(@pNamesRev), ", ") + ") { return " + wgcRetToJs(retTy, callExpr) + "; }\n")
-                        };
-                        bufPushStr(out, "export { " + localFn + " as " + formatEsmExportName(expName) + " };\n")
-                    },
-                    None -> (),
-                };
-                ce <- r
+    forEach(expPairs, ((fnName, expName)) -> {
+        if (expName == "main") hasMainExp <- true;
+        match mapGet(prog.coreFns, fnName) {
+            Some(fd) -> {
+                let (paramTys, retTy) = resolveExportSig(fd);
+                let pNamesRev = cell Nil;
+                let pCallsRev = cell Nil;
+                eachListIndexed(paramTys, (idx, pty) -> {
+                    let pn = "a" + intToStr(idx);
+                    pNamesRev <- Cons(pn, @pNamesRev);
+                    pCallsRev <- Cons(wgcArgFromJs(pty, pn), @pCallsRev)
+                });
+                let localFn = "_gs_export_" + intToStr(@expIdx);
+                expIdx <- @expIdx + 1;
+                let callExpr = "wasmExports[" + jsStringLit(expName) + "](" + strJoin(listRev(@pCallsRev), ", ") + ")";
+                let body = if (isVoidTy(retTy)) callExpr + ";" else "return " + wgcRetToJs(retTy, callExpr) + ";";
+                bufPushStr(out, "function " + localFn + "(" + strJoin(listRev(@pNamesRev), ", ") + ") { " + body + " }\n");
+                bufPushStr(out, "export { " + localFn + " as " + formatEsmExportName(expName) + " };\n")
             },
-            Nil -> (),
+            None -> (),
         }
-    };
+    });
 
     if (mapContains(prog.coreFns, "main")) {
         if (!@hasMainExp) {
@@ -322,32 +255,18 @@ pub def emitProgramWasmGcDts(prog: CoreProgram, exports: List String, noMain: Bo
     bufPushStr(out, "export declare let wasmExports: WebAssembly.Exports | null;\n");
     bufPushStr(out, "export declare function instantiate(modOrBytes?: BufferSource | WebAssembly.Module, extraImports?: WebAssembly.Imports): Promise<WebAssembly.Instance>;\n");
     bufPushStr(out, "export declare function instantiateSync(wasmModule: WebAssembly.Module, extraImports?: WebAssembly.Imports): WebAssembly.Instance;\n\n");
-    let expPairs = collectWgcExportPairs(prog, exports);
+    let expPairs = collectExportPairs(prog, exports);
     let hasMainExp = cell false;
     let expIdx = cell 0;
     forEach(expPairs, ((fnName, expName)) -> {
         if (expName == "main") hasMainExp <- true;
         match mapGet(prog.coreFns, fnName) {
             Some(fd) -> {
-                let (paramTys, retTy) = match schemeBody(fd.fnScm) {
-                    TyArr(_, ps, rt) -> (ps, rt),
-                    other -> (Nil, other),
-                };
+                let (paramTys, retTy) = resolveExportSig(fd);
                 let pRev = cell Nil;
-                let idx = cell 0;
-                let cp = cell fd.fnParams;
-                let cpt = cell paramTys;
-                while (match @cp { Nil -> false, _ -> true }) {
-                    match @cp {
-                        Cons(pvd, rp) -> {
-                            let pty = match @cpt { Cons(t, rt) -> { cpt <- rt; t }, Nil -> schemeBody(pvd.vscm) };
-                            pRev <- Cons("arg" + intToStr(@idx) + ": " + wgcTypeToTs(pty), @pRev);
-                            idx <- @idx + 1;
-                            cp <- rp
-                        },
-                        Nil -> (),
-                    }
-                };
+                eachListIndexed(paramTys, (idx, pty) -> {
+                    pRev <- Cons("arg" + intToStr(idx) + ": " + wgcTypeToTs(pty), @pRev)
+                });
                 let localFn = "_gs_export_" + intToStr(@expIdx);
                 expIdx <- @expIdx + 1;
                 bufPushStr(out, "declare function " + localFn + "(" + strJoin(listRev(@pRev), ", ") + "): " + wgcTypeToTs(retTy) + ";\n");

@@ -4,27 +4,18 @@ use std.control.{Foldable, forEach}
 use std.option.{Option, Some, None}
 use std.list.{listRev, listLen}
 use std.map.{mapGet, mapContains, mapInsert}
-use std.buf.{bufNew, bufPushStr, bufToString}
-use std.str.{intToStr, i64ToStr, strJoin, strStartsWith, strIndexOfByte}
+use std.str.{intToStr, strJoin, strStartsWith}
 use ast.{
-    Type, TyVoid, TyVar, TyCon, TyArr, TyTuple, TyComp,
-    Scheme, schemeBody, typesEqual, typeToString,
-    Lit, LitInt, LitStr, LitBool,
-    BinOp, OpAdd, UnNeg
+    Type, TyVoid, TyComp, schemeBody,
+    LitInt, LitStr, OpAdd, UnNeg
 }
-use infer.{AdtInfo}
 use core.{
-    TaggedTerm, Term, TmLit, TmVar, TmApplyDir, TmLet, TmBin, TmUn,
-    ScopedAllocPlan, ScopeStack, ScopeScratch, ScopeFree,
-    scopedAllocPlan, scopeSlotLimit, isStackAlloc
+    TaggedTerm, TmLit, TmVar, TmApplyDir, TmLet, TmBin, TmUn, isStackAlloc
 }
 use codegen.ir.{
     SimdInfo, parseSimdType,
-    VarSlot, MkVarSlot,
-    BindingStorage, GcStorage, StackStorage, ScratchStorage, HeapStorage, OwnedStorage,
-    LoweredBytes,
-    FnEmitCtx, ModEmitCtx,
-    gPortableSimd,
+    VarSlot, BindingStorage, GcStorage, OwnedStorage, LoweredBytes,
+    FnEmitCtx, ModEmitCtx, gPortableSimd,
     typeSizeAndAlignFor, isVoidGeishaType, isGcPointerType, isNoscanElemType,
     getValLlvmType, getFnRetLlvmType, llvmZeroValue,
     llvmSym, emitLlvmMemcpy, emitLlvmMemmove, emitLlvmMemsetZero, isAllZeroBitsTerm,
@@ -73,16 +64,49 @@ def formatShuffleMaskConst(indices: List Int): String = {
     "<" + intToStr(n) + " x i32> <" + strJoin(listRev(@partsRev), ", ") + ">"
 }
 
-def makeRangeIndices(start: Int, count: Int): List Int = {
+def tabulateIdx(count: Int, f: Int -> Int): List Int = {
     let rev = cell Nil;
     let i = cell 0;
     while (@i < count) {
         let k = @i;
-        rev <- Cons(start + k, @rev);
+        rev <- Cons(f(k), @rev);
         i <- k + 1
     };
     listRev(@rev)
 }
+
+def makeRangeIndices(start: Int, count: Int): List Int =
+    tabulateIdx(count, k -> start + k)
+
+def emitLlvmIntrinCall(
+    mctx: ModEmitCtx, fctx: FnEmitCtx, retLlvm: String, sym: String, declParams: String, callArgs: String
+): String = {
+    ensureLlvmIntrinsicDecl(
+        mctx, sym,
+        "declare " + retLlvm + " @" + sym + "(" + declParams + ") nounwind willreturn memory(none)"
+    );
+    emitAssign(fctx, "call " + retLlvm + " @" + sym + "(" + callArgs + ")")
+}
+
+def emitBoundsTrapIf(
+    fctx: FnEmitCtx, condReg: String, trapLabel: String, okLabel: String, arg1: String, arg2: String
+): Void = {
+    let trapBlk = appendBlock(fctx, trapLabel);
+    let okBlk = appendBlock(fctx, okLabel);
+    emitCondBr(fctx, condReg, trapBlk, okBlk);
+    setInsertBlock(fctx, trapBlk);
+    emitLine(fctx, "call void @gs_bounds_fail64(i64 " + arg1 + ", i64 " + arg2 + ")");
+    emitTermLine(fctx, "unreachable");
+    setInsertBlock(fctx, okBlk)
+}
+
+def emitNonNegLenCheck(
+    fctx: FnEmitCtx, len64: String, badLabel: String, okLabel: String, allowVerifiedElide: Bool
+): Void =
+    if (!allowVerifiedElide || !fctx.fcVerifiedSafe) {
+        let isNeg = emitAssign(fctx, "icmp slt i64 " + len64 + ", 0");
+        emitBoundsTrapIf(fctx, isNeg, badLabel, okLabel, len64, "0")
+    }
 
 def coerceScalarToSimdElem(fctx: FnEmitCtx, si: SimdInfo, srcVal: String, srcTy: Type): String = {
     let srcLlvm = getValLlvmType(srcTy);
@@ -140,30 +164,15 @@ def coerceSimdElemToScalar(fctx: FnEmitCtx, si: SimdInfo, elemVal: String, dstTy
 
 def emitSimdSwizzle16(mctx: ModEmitCtx, fctx: FnEmitCtx, tbl16: String, idx16: String): String =
     if (mctx.mcIsWasm) {
-        ensureLlvmIntrinsicDecl(
-            mctx,
-            "llvm.wasm.swizzle",
-            "declare <16 x i8> @llvm.wasm.swizzle(<16 x i8>, <16 x i8>) nounwind willreturn memory(none)"
-        );
-        emitAssign(fctx, "call <16 x i8> @llvm.wasm.swizzle(<16 x i8> " + tbl16 + ", <16 x i8> " + idx16 + ")")
+        emitLlvmIntrinCall(mctx, fctx, "<16 x i8>", "llvm.wasm.swizzle", "<16 x i8>, <16 x i8>", "<16 x i8> " + tbl16 + ", <16 x i8> " + idx16)
     } else if (!@gPortableSimd && mctx.mcTargetArch == "arm64") {
-        ensureLlvmIntrinsicDecl(
-            mctx,
-            "llvm.aarch64.neon.tbl1.v16i8",
-            "declare <16 x i8> @llvm.aarch64.neon.tbl1.v16i8(<16 x i8>, <16 x i8>) nounwind willreturn memory(none)"
-        );
-        emitAssign(fctx, "call <16 x i8> @llvm.aarch64.neon.tbl1.v16i8(<16 x i8> " + tbl16 + ", <16 x i8> " + idx16 + ")")
+        emitLlvmIntrinCall(mctx, fctx, "<16 x i8>", "llvm.aarch64.neon.tbl1.v16i8", "<16 x i8>, <16 x i8>", "<16 x i8> " + tbl16 + ", <16 x i8> " + idx16)
     } else if (!@gPortableSimd && mctx.mcTargetArch == "x86_64") {
-        ensureLlvmIntrinsicDecl(
-            mctx,
-            "llvm.x86.ssse3.pshuf.b.128",
-            "declare <16 x i8> @llvm.x86.ssse3.pshuf.b.128(<16 x i8>, <16 x i8>) nounwind willreturn memory(none)"
-        );
         let c16 = "<i8 16, i8 16, i8 16, i8 16, i8 16, i8 16, i8 16, i8 16, i8 16, i8 16, i8 16, i8 16, i8 16, i8 16, i8 16, i8 16>";
         let ge16 = emitAssign(fctx, "icmp uge <16 x i8> " + idx16 + ", " + c16);
         let msk = emitAssign(fctx, "sext <16 x i1> " + ge16 + " to <16 x i8>");
         let safeIdx = emitAssign(fctx, "or <16 x i8> " + idx16 + ", " + msk);
-        emitAssign(fctx, "call <16 x i8> @llvm.x86.ssse3.pshuf.b.128(<16 x i8> " + tbl16 + ", <16 x i8> " + safeIdx + ")")
+        emitLlvmIntrinCall(mctx, fctx, "<16 x i8>", "llvm.x86.ssse3.pshuf.b.128", "<16 x i8>, <16 x i8>", "<16 x i8> " + tbl16 + ", <16 x i8> " + safeIdx)
     } else {
         let acc = cell "zeroinitializer";
         let i = cell 0;
@@ -190,12 +199,7 @@ def emitSimdElemCast(mctx: ModEmitCtx, fctx: FnEmitCtx, srcSi: SimdInfo, dstSi: 
     } else if (srcSi.siFloat && !dstSi.siFloat) {
         let fnBase = if (dstSi.siUnsigned) "llvm.fptoui.sat." else "llvm.fptosi.sat.";
         let sym = fnBase + dstSi.siLlvmSuf + "." + srcSi.siLlvmSuf;
-        ensureLlvmIntrinsicDecl(
-            mctx,
-            sym,
-            "declare " + dstSi.siVecLlvm + " @" + sym + "(" + srcSi.siVecLlvm + ") nounwind willreturn memory(none)"
-        );
-        emitAssign(fctx, "call " + dstSi.siVecLlvm + " @" + sym + "(" + srcSi.siVecLlvm + " " + srcVec + ")")
+        emitLlvmIntrinCall(mctx, fctx, dstSi.siVecLlvm, sym, srcSi.siVecLlvm, srcSi.siVecLlvm + " " + srcVec)
     } else if (!srcSi.siFloat && dstSi.siFloat) {
         let op = if (srcSi.siUnsigned) "uitofp" else "sitofp";
         emitAssign(fctx, op + " " + srcSi.siVecLlvm + " " + srcVec + " to " + dstSi.siVecLlvm)
@@ -270,24 +274,17 @@ pub def tryEmitSimdIntrinsic(
                     if (si.siFloat) Some(emitAssign(fctx, "bitcast " + si.siIntVecLlvm + " " + inv + " to " + si.siVecLlvm))
                     else Some(inv)
                 } else if (op == 2) {
-                    if (si.siFloat) {
-                        let sym = "llvm.fabs." + si.siLlvmSuf;
-                        ensureLlvmIntrinsicDecl(mctx, sym, "declare " + si.siVecLlvm + " @" + sym + "(" + si.siVecLlvm + ") nounwind willreturn memory(none)");
-                        Some(emitAssign(fctx, "call " + si.siVecLlvm + " @" + sym + "(" + si.siVecLlvm + " " + v + ")"))
-                    } else {
-                        let sym = "llvm.abs." + si.siLlvmSuf;
-                        ensureLlvmIntrinsicDecl(mctx, sym, "declare " + si.siVecLlvm + " @" + sym + "(" + si.siVecLlvm + ", i1 immarg) nounwind willreturn memory(none)");
-                        Some(emitAssign(fctx, "call " + si.siVecLlvm + " @" + sym + "(" + si.siVecLlvm + " " + v + ", i1 false)"))
-                    }
+                    if (si.siFloat)
+                        Some(emitLlvmIntrinCall(mctx, fctx, si.siVecLlvm, "llvm.fabs." + si.siLlvmSuf, si.siVecLlvm, si.siVecLlvm + " " + v))
+                    else
+                        Some(emitLlvmIntrinCall(mctx, fctx, si.siVecLlvm, "llvm.abs." + si.siLlvmSuf, si.siVecLlvm + ", i1 immarg", si.siVecLlvm + " " + v + ", i1 false"))
                 } else {
                     let fnBase =
                         if (op == 3) "llvm.sqrt."
                         else if (op == 4) "llvm.floor."
                         else if (op == 5) "llvm.ceil."
                         else "llvm.roundeven.";
-                    let sym = fnBase + si.siLlvmSuf;
-                    ensureLlvmIntrinsicDecl(mctx, sym, "declare " + si.siVecLlvm + " @" + sym + "(" + si.siVecLlvm + ") nounwind willreturn memory(none)");
-                    Some(emitAssign(fctx, "call " + si.siVecLlvm + " @" + sym + "(" + si.siVecLlvm + " " + v + ")"))
+                    Some(emitLlvmIntrinCall(mctx, fctx, si.siVecLlvm, fnBase + si.siLlvmSuf, si.siVecLlvm, si.siVecLlvm + " " + v))
                 }
             },
         }
@@ -367,8 +364,7 @@ pub def tryEmitSimdIntrinsic(
                             if (si.siUnsigned) "llvm.usub.sat." else "llvm.ssub.sat."
                         };
                     let sym = fnBase + si.siLlvmSuf;
-                    ensureLlvmIntrinsicDecl(mctx, sym, "declare " + si.siVecLlvm + " @" + sym + "(" + si.siVecLlvm + ", " + si.siVecLlvm + ") nounwind willreturn memory(none)");
-                    Some(emitAssign(fctx, "call " + si.siVecLlvm + " @" + sym + "(" + si.siVecLlvm + " " + va + ", " + si.siVecLlvm + " " + vb + ")"))
+                    Some(emitLlvmIntrinCall(mctx, fctx, si.siVecLlvm, sym, si.siVecLlvm + ", " + si.siVecLlvm, si.siVecLlvm + " " + va + ", " + si.siVecLlvm + " " + vb))
                 }
             },
         }
@@ -397,8 +393,8 @@ pub def tryEmitSimdIntrinsic(
                 let vb = (hooks.behEmitTerm)(mctx, fctx, nthArgTerm(args, 1), locals, false);
                 let vc = (hooks.behEmitTerm)(mctx, fctx, nthArgTerm(args, 2), locals, false);
                 let sym = "llvm.fma." + si.siLlvmSuf;
-                ensureLlvmIntrinsicDecl(mctx, sym, "declare " + si.siVecLlvm + " @" + sym + "(" + si.siVecLlvm + ", " + si.siVecLlvm + ", " + si.siVecLlvm + ") nounwind willreturn memory(none)");
-                Some(emitAssign(fctx, "call " + si.siVecLlvm + " @" + sym + "(" + si.siVecLlvm + " " + va + ", " + si.siVecLlvm + " " + vb + ", " + si.siVecLlvm + " " + vc + ")"))
+                let vt = si.siVecLlvm;
+                Some(emitLlvmIntrinCall(mctx, fctx, vt, sym, vt + ", " + vt + ", " + vt, vt + " " + va + ", " + vt + " " + vb + ", " + vt + " " + vc))
             },
         }
     } else if (name == "__simdCmp") {
@@ -454,18 +450,11 @@ pub def tryEmitSimdIntrinsic(
                         let n = @curN;
                         let half = n / 2;
                         let curTy = "<" + intToStr(n) + " x " + si.siElemLlvm + ">";
-                        let evensRev = cell Nil;
-                        let oddsRev = cell Nil;
-                        let i = cell 0;
-                        while (@i < half) {
-                            let k = @i;
-                            evensRev <- Cons(k * 2, @evensRev);
-                            oddsRev <- Cons(k * 2 + 1, @oddsRev);
-                            i <- k + 1
-                        };
+                        let evens = tabulateIdx(half, k -> k * 2);
+                        let odds = tabulateIdx(half, k -> k * 2 + 1);
                         let halfTy = "<" + intToStr(half) + " x " + si.siElemLlvm + ">";
-                        let vEven = emitAssign(fctx, "shufflevector " + curTy + " " + @curVec + ", " + curTy + " undef, " + formatShuffleMaskConst(listRev(@evensRev)));
-                        let vOdd = emitAssign(fctx, "shufflevector " + curTy + " " + @curVec + ", " + curTy + " undef, " + formatShuffleMaskConst(listRev(@oddsRev)));
+                        let vEven = emitAssign(fctx, "shufflevector " + curTy + " " + @curVec + ", " + curTy + " undef, " + formatShuffleMaskConst(evens));
+                        let vOdd = emitAssign(fctx, "shufflevector " + curTy + " " + @curVec + ", " + curTy + " undef, " + formatShuffleMaskConst(odds));
                         curVec <- emitAssign(fctx, "fadd " + halfTy + " " + vEven + ", " + vOdd);
                         curN <- half
                     };
@@ -477,9 +466,7 @@ pub def tryEmitSimdIntrinsic(
                 } else if (op == 3 || op == 4) {
                     let iv = if (si.siFloat) emitAssign(fctx, "bitcast " + si.siVecLlvm + " " + v + " to " + si.siIntVecLlvm) else v;
                     let fnBase = if (op == 3) "llvm.vector.reduce.or." else "llvm.vector.reduce.and.";
-                    let sym = fnBase + si.siIntLlvmSuf;
-                    ensureLlvmIntrinsicDecl(mctx, sym, "declare " + si.siIntElemLlvm + " @" + sym + "(" + si.siIntVecLlvm + ") nounwind willreturn memory(none)");
-                    let rawR = emitAssign(fctx, "call " + si.siIntElemLlvm + " @" + sym + "(" + si.siIntVecLlvm + " " + iv + ")");
+                    let rawR = emitLlvmIntrinCall(mctx, fctx, si.siIntElemLlvm, fnBase + si.siIntLlvmSuf, si.siIntVecLlvm, si.siIntVecLlvm + " " + iv);
                     let dstLlvm = getValLlvmType(retTy);
                     if (si.siIntElemLlvm == dstLlvm) Some(rawR)
                     else if (si.siElemBytes < (if (dstLlvm == "i64") 8 else 4)) {
@@ -494,9 +481,7 @@ pub def tryEmitSimdIntrinsic(
                         } else {
                             if (si.siFloat) "llvm.vector.reduce.fmax." else if (si.siUnsigned) "llvm.vector.reduce.umax." else "llvm.vector.reduce.smax."
                         };
-                    let sym = fnBase + si.siLlvmSuf;
-                    ensureLlvmIntrinsicDecl(mctx, sym, "declare " + si.siElemLlvm + " @" + sym + "(" + si.siVecLlvm + ") nounwind willreturn memory(none)");
-                    let rawR = emitAssign(fctx, "call " + si.siElemLlvm + " @" + sym + "(" + si.siVecLlvm + " " + v + ")");
+                    let rawR = emitLlvmIntrinCall(mctx, fctx, si.siElemLlvm, fnBase + si.siLlvmSuf, si.siVecLlvm, si.siVecLlvm + " " + v);
                     Some(coerceSimdElemToScalar(fctx, si, rawR, retTy))
                 }
             },
@@ -513,54 +498,13 @@ pub def tryEmitSimdIntrinsic(
                     Some(emitSimdSwizzle16(mctx, fctx, va, vb))
                 } else {
                     let indices =
-                        if (op == 0) {
-                            let rev = cell Nil;
-                            let i = cell 0;
-                            while (@i < n) {
-                                let k = @i;
-                                rev <- Cons(n - 1 - k, @rev);
-                                i <- k + 1
-                            };
-                            listRev(@rev)
-                        } else if (op == 1) {
-                            let half = n / 2;
-                            let rev = cell Nil;
-                            let i = cell 0;
-                            while (@i < half) {
-                                let k = @i;
-                                rev <- Cons(n + k, Cons(k, @rev));
-                                i <- k + 1
-                            };
-                            listRev(@rev)
-                        } else if (op == 2) {
-                            let half = n / 2;
-                            let rev = cell Nil;
-                            let i = cell 0;
-                            while (@i < half) {
-                                let k = @i;
-                                rev <- Cons(n + half + k, Cons(half + k, @rev));
-                                i <- k + 1
-                            };
-                            listRev(@rev)
-                        } else if (op == 3) {
-                            let rev = cell Nil;
-                            let i = cell 0;
-                            while (@i < n) {
-                                let k = @i;
-                                rev <- Cons(k * 2, @rev);
-                                i <- k + 1
-                            };
-                            listRev(@rev)
-                        } else if (op == 4) {
-                            let rev = cell Nil;
-                            let i = cell 0;
-                            while (@i < n) {
-                                let k = @i;
-                                rev <- Cons(k * 2 + 1, @rev);
-                                i <- k + 1
-                            };
-                            listRev(@rev)
-                        } else {
+                        if (op == 0) tabulateIdx(n, k -> n - 1 - k)
+                        else if (op == 1 || op == 2) {
+                            let base = if (op == 1) 0 else n / 2;
+                            tabulateIdx(n, k -> (if ((k & 1) == 0) 0 else n) + base + (k / 2))
+                        } else if (op == 3) tabulateIdx(n, k -> k * 2)
+                        else if (op == 4) tabulateIdx(n, k -> k * 2 + 1)
+                        else {
                             let imm = extractConstIntTerm(nthArgTerm(args, 3));
                             let shift = ((imm % n) + n) % n;
                             makeRangeIndices(shift, n)
@@ -669,19 +613,8 @@ pub def tryEmitByteAllocation(
         let (rawSz, _) = typeSizeAndAlignFor(elemTy, mctx.mcPtrSize);
         let elemSz = if (rawSz < 1) 1 else rawSz;
 
+        emitNonNegLenCheck(fctx, len64, "arr.bad_len", "arr.alloc", true);
         if (isNoscanElemType(elemTy) && isAllZeroBitsTerm(a1)) {
-            if (!fctx.fcVerifiedSafe) {
-                let badBlk = appendBlock(fctx, "arr.bad_len");
-                let allocBlk = appendBlock(fctx, "arr.alloc");
-                let isNeg = emitAssign(fctx, "icmp slt i64 " + len64 + ", 0");
-                emitCondBr(fctx, isNeg, badBlk, allocBlk);
-
-                setInsertBlock(fctx, badBlk);
-                emitLine(fctx, "call void @gs_bounds_fail64(i64 " + len64 + ", i64 0)");
-                emitTermLine(fctx, "unreachable");
-
-                setInsertBlock(fctx, allocBlk)
-            };
             let dataBytes = emitAssign(fctx, "mul i64 " + len64 + ", " + intToStr(elemSz));
             let totalBytes = emitAssign(fctx, "add i64 8, " + dataBytes);
             if (mctx.mcIsWasm || isScopedStorage(storage)) {
@@ -713,18 +646,6 @@ pub def tryEmitByteAllocation(
                 Some(unmanagedBytes(emitAssign(fctx, "phi ptr [ " + lgPtr + ", %" + blockLabel(fctx, lgBlk) + " ], [ " + smPtr + ", %" + blockLabel(fctx, smBlk) + " ]")))
             }
         } else {
-            if (!fctx.fcVerifiedSafe) {
-                let badBlk = appendBlock(fctx, "arr.bad_len");
-                let allocBlk = appendBlock(fctx, "arr.alloc");
-                let isNeg = emitAssign(fctx, "icmp slt i64 " + len64 + ", 0");
-                emitCondBr(fctx, isNeg, badBlk, allocBlk);
-
-                setInsertBlock(fctx, badBlk);
-                emitLine(fctx, "call void @gs_bounds_fail64(i64 " + len64 + ", i64 0)");
-                emitTermLine(fctx, "unreachable");
-
-                setInsertBlock(fctx, allocBlk)
-            };
             let condBlk = appendBlock(fctx, "arr.init.cond");
             let bodyBlk = appendBlock(fctx, "arr.init.body");
             let doneBlk = appendBlock(fctx, "arr.init.done");
@@ -762,18 +683,7 @@ pub def tryEmitByteAllocation(
         let (rawSz, _) = typeSizeAndAlignFor(elemTy, mctx.mcPtrSize);
         let elemSz = if (rawSz < 1) 1 else rawSz;
 
-        if (!fctx.fcVerifiedSafe) {
-            let badBlk = appendBlock(fctx, "arr.bad_len");
-            let allocBlk = appendBlock(fctx, "arr.alloc");
-            let isNeg = emitAssign(fctx, "icmp slt i64 " + len64 + ", 0");
-            emitCondBr(fctx, isNeg, badBlk, allocBlk);
-
-            setInsertBlock(fctx, badBlk);
-            emitLine(fctx, "call void @gs_bounds_fail64(i64 " + len64 + ", i64 0)");
-            emitTermLine(fctx, "unreachable");
-
-            setInsertBlock(fctx, allocBlk)
-        };
+        emitNonNegLenCheck(fctx, len64, "arr.bad_len", "arr.alloc", true);
         let dataBytes = emitAssign(fctx, "mul i64 " + len64 + ", " + intToStr(elemSz));
         let totalBytes = emitAssign(fctx, "add i64 8, " + dataBytes);
         let allocFn = if (isNoscanElemType(elemTy)) "@gc_alloc_atomic" else "@gc_alloc";
@@ -796,16 +706,7 @@ pub def tryEmitByteAllocation(
         let bad3 = emitAssign(fctx, "icmp sgt i64 " + end64 + ", " + len64);
         let bad12 = emitAssign(fctx, "or i1 " + bad1 + ", " + bad2);
         let bad = emitAssign(fctx, "or i1 " + bad12 + ", " + bad3);
-
-        let oobBlk = appendBlock(fctx, "sl.oob");
-        let okBlk = appendBlock(fctx, "sl.ok");
-        emitCondBr(fctx, bad, oobBlk, okBlk);
-
-        setInsertBlock(fctx, oobBlk);
-        emitLine(fctx, "call void @gs_bounds_fail64(i64 " + end64 + ", i64 " + len64 + ")");
-        emitTermLine(fctx, "unreachable");
-
-        setInsertBlock(fctx, okBlk);
+        emitBoundsTrapIf(fctx, bad, "sl.oob", "sl.ok", end64, len64);
         let subLen = emitAssign(fctx, "sub i64 " + end64 + ", " + start64);
         let allocSz = emitAssign(fctx, "add i64 " + subLen + ", 1");
         let dst = emitAtomicBytes(fctx, storage, allocSz, "@gc_alloc_atomic_uninit");
@@ -859,16 +760,7 @@ def emitArraySlotPtr(fctx: FnEmitCtx, arrPtr: String, idx64: String, elemLlvm: S
     if (!allowVerifiedElide || !fctx.fcVerifiedSafe) {
         let len64 = emitLoad(fctx, "i64", arrPtr);
         let oob = emitAssign(fctx, "icmp uge i64 " + idx64 + ", " + len64);
-
-        let oobBlk = appendBlock(fctx, "arr.oob_trap");
-        let okBlk = appendBlock(fctx, okLabel);
-        emitCondBr(fctx, oob, oobBlk, okBlk);
-
-        setInsertBlock(fctx, oobBlk);
-        emitLine(fctx, "call void @gs_bounds_fail64(i64 " + idx64 + ", i64 " + len64 + ")");
-        emitTermLine(fctx, "unreachable");
-
-        setInsertBlock(fctx, okBlk)
+        emitBoundsTrapIf(fctx, oob, "arr.oob_trap", okLabel, idx64, len64)
     };
     let elemsBase = emitGep(fctx, "i8", arrPtr, "8");
     emitGep(fctx, elemLlvm, elemsBase, idx64)
@@ -930,23 +822,36 @@ pub def tryEmitIntrinsic(
         emitLine(fctx, "store " + ty + " " + v + ", ptr " + bp + ", align 1");
         Some("0")
     };
+    let emitPtrCastStore = (castOp: String, srcTy: String, dstTy: String) -> {
+        let p = ea(0);
+        let idx64 = ea(1);
+        let raw = ea(2);
+        let v = emitAssign(fctx, castOp + " " + srcTy + " " + raw + " to " + dstTy);
+        emitLine(fctx, "store " + dstTy + " " + v + ", ptr " + emitGep(fctx, "i8", p, idx64) + ", align 1");
+        Some("0")
+    };
+    let emitMath = (isF32: Bool, op: String, arity: Int) -> {
+        let ty = if (isF32) "float" else "double";
+        let sym = if (op == "tanh") (if (isF32) "@tanhf" else "@tanh")
+            else "@llvm." + op + "." + (if (isF32) "f32" else "f64");
+        let a = ea(0);
+        let callArgs =
+            if (arity == 1) ty + " " + a
+            else if (arity == 2) ty + " " + a + ", " + ty + " " + ea(1)
+            else { let b = ea(1); ty + " " + a + ", " + ty + " " + b + ", " + ty + " " + ea(2) };
+        Some(emitAssign(fctx, "call " + ty + " " + sym + "(" + callArgs + ")"))
+    };
     if (name == "$gs$contract_fail") {
-        let a0 = nthArgTerm(args, 0);
-        let msgVal = (hooks.behEmitTerm)(mctx, fctx, a0, locals, false);
-        emitLine(fctx, "call void @gs_contract_fail(ptr " + msgVal + ")");
+        emitLine(fctx, "call void @gs_contract_fail(ptr " + ea(0) + ")");
         Some("0")
     } else if (name == "panic") {
-        let a0 = nthArgTerm(args, 0);
-        let msgVal = (hooks.behEmitTerm)(mctx, fctx, a0, locals, false);
-        emitLine(fctx, "call void @gs_panic(ptr " + msgVal + ")");
+        emitLine(fctx, "call void @gs_panic(ptr " + ea(0) + ")");
         emitTermLine(fctx, "unreachable");
         let afterBlk = appendBlock(fctx, "panic.after");
         setInsertBlock(fctx, afterBlk);
         Some(if (isVoidGeishaType(retTy)) "0" else llvmZeroValue(getValLlvmType(retTy)))
     } else if (name == "__gs_main_report_err") {
-        let a0 = nthArgTerm(args, 0);
-        let msgVal = (hooks.behEmitTerm)(mctx, fctx, a0, locals, false);
-        emitLine(fctx, "call void @gs_main_report_err(ptr " + msgVal + ")");
+        emitLine(fctx, "call void @gs_main_report_err(ptr " + ea(0) + ")");
         Some("0")
     } else if (name == "__gs_requires" || name == "assert" || name == "$gs$assert") {
         if (fctx.fcVerifiedSafe) {
@@ -1082,25 +987,15 @@ pub def tryEmitIntrinsic(
         emitLlvmMemcpy(fctx, dstPtr, srcPtr, totalBytes);
         Some(dstPtr)
     } else if (name == "parTabulate") {
-        let len64 = (hooks.behEmitTerm)(mctx, fctx, nthArgTerm(args, 0), locals, false);
-        let clsPtr = (hooks.behEmitTerm)(mctx, fctx, nthArgTerm(args, 1), locals, false);
+        let len64 = ea(0);
+        let clsPtr = ea(1);
         let elemTy = match retTy {
             TyComp(_, et) -> et,
             _ -> TyVoid,
         };
         let (rawSz, _) = typeSizeAndAlignFor(elemTy, mctx.mcPtrSize);
         let elemSz = if (rawSz < 1) 1 else rawSz;
-
-        let badBlk = appendBlock(fctx, "ptab.bad_len");
-        let allocBlk = appendBlock(fctx, "ptab.alloc");
-        let isNeg = emitAssign(fctx, "icmp slt i64 " + len64 + ", 0");
-        emitCondBr(fctx, isNeg, badBlk, allocBlk);
-
-        setInsertBlock(fctx, badBlk);
-        emitLine(fctx, "call void @gs_bounds_fail64(i64 " + len64 + ", i64 0)");
-        emitTermLine(fctx, "unreachable");
-
-        setInsertBlock(fctx, allocBlk);
+        emitNonNegLenCheck(fctx, len64, "ptab.bad_len", "ptab.alloc", false);
         let dataBytes = emitAssign(fctx, "mul i64 " + len64 + ", " + intToStr(elemSz));
         let totalBytes = emitAssign(fctx, "add i64 8, " + dataBytes);
         let allocFn = if (isNoscanElemType(elemTy)) "@gc_alloc_atomic_uninit" else "@gc_alloc";
@@ -1173,36 +1068,17 @@ pub def tryEmitIntrinsic(
     } else if (name == "bits32ToF32") {
         let b32 = emitAssign(fctx, "trunc i64 " + ea(0) + " to i32");
         Some(emitAssign(fctx, "bitcast i32 " + b32 + " to float"))
-    } else if (name == "mathExp") { emitUn("call double @llvm.exp.f64(double ", ")")
-    } else if (name == "mathLog") { emitUn("call double @llvm.log.f64(double ", ")")
-    } else if (name == "mathSqrt") { emitUn("call double @llvm.sqrt.f64(double ", ")")
-    } else if (name == "mathSin") { emitUn("call double @llvm.sin.f64(double ", ")")
-    } else if (name == "mathCos") { emitUn("call double @llvm.cos.f64(double ", ")")
-    } else if (name == "mathTanh") { emitUn("call double @tanh(double ", ")")
-    } else if (name == "mathPow") {
-        let a = ea(0); let b = ea(1);
-        Some(emitAssign(fctx, "call double @llvm.pow.f64(double " + a + ", double " + b + ")"))
-    } else if (name == "mathAbs") { emitUn("call double @llvm.fabs.f64(double ", ")")
-    } else if (name == "mathFloor") { emitUn("call double @llvm.floor.f64(double ", ")")
-    } else if (name == "mathCeil") { emitUn("call double @llvm.ceil.f64(double ", ")")
-    } else if (name == "mathFma") {
-        let a = ea(0); let b = ea(1); let c = ea(2);
-        Some(emitAssign(fctx, "call double @llvm.fma.f64(double " + a + ", double " + b + ", double " + c + ")"))
-    } else if (name == "mathExpF32") { emitUn("call float @llvm.exp.f32(float ", ")")
-    } else if (name == "mathLogF32") { emitUn("call float @llvm.log.f32(float ", ")")
-    } else if (name == "mathSqrtF32") { emitUn("call float @llvm.sqrt.f32(float ", ")")
-    } else if (name == "mathSinF32") { emitUn("call float @llvm.sin.f32(float ", ")")
-    } else if (name == "mathCosF32") { emitUn("call float @llvm.cos.f32(float ", ")")
-    } else if (name == "mathTanhF32") { emitUn("call float @tanhf(float ", ")")
-    } else if (name == "mathPowF32") {
-        let a = ea(0); let b = ea(1);
-        Some(emitAssign(fctx, "call float @llvm.pow.f32(float " + a + ", float " + b + ")"))
-    } else if (name == "mathAbsF32") { emitUn("call float @llvm.fabs.f32(float ", ")")
-    } else if (name == "mathFloorF32") { emitUn("call float @llvm.floor.f32(float ", ")")
-    } else if (name == "mathCeilF32") { emitUn("call float @llvm.ceil.f32(float ", ")")
-    } else if (name == "mathFmaF32") {
-        let a = ea(0); let b = ea(1); let c = ea(2);
-        Some(emitAssign(fctx, "call float @llvm.fma.f32(float " + a + ", float " + b + ", float " + c + ")"))
+    } else if (name == "mathExp" || name == "mathExpF32") { emitMath(name == "mathExpF32", "exp", 1)
+    } else if (name == "mathLog" || name == "mathLogF32") { emitMath(name == "mathLogF32", "log", 1)
+    } else if (name == "mathSqrt" || name == "mathSqrtF32") { emitMath(name == "mathSqrtF32", "sqrt", 1)
+    } else if (name == "mathSin" || name == "mathSinF32") { emitMath(name == "mathSinF32", "sin", 1)
+    } else if (name == "mathCos" || name == "mathCosF32") { emitMath(name == "mathCosF32", "cos", 1)
+    } else if (name == "mathTanh" || name == "mathTanhF32") { emitMath(name == "mathTanhF32", "tanh", 1)
+    } else if (name == "mathPow" || name == "mathPowF32") { emitMath(name == "mathPowF32", "pow", 2)
+    } else if (name == "mathAbs" || name == "mathAbsF32") { emitMath(name == "mathAbsF32", "fabs", 1)
+    } else if (name == "mathFloor" || name == "mathFloorF32") { emitMath(name == "mathFloorF32", "floor", 1)
+    } else if (name == "mathCeil" || name == "mathCeilF32") { emitMath(name == "mathCeilF32", "ceil", 1)
+    } else if (name == "mathFma" || name == "mathFmaF32") { emitMath(name == "mathFmaF32", "fma", 3)
     } else if (name == "$gs$ptr_is_null") { emitUn("icmp eq ptr ", ", null")
     } else if (name == "ptrOffset" || name == "ptrOffset64" || name == "scopedPtrOffset" || name == "scopedPtrOffset64") {
         let p = ea(0); let off64 = ea(1);
@@ -1234,27 +1110,12 @@ pub def tryEmitIntrinsic(
         Some(emitPtrLoad("float"))
     } else if (name == "ptrReadF64Le" || name == "ptrReadF64Le64" || name == "scopedPtrReadF64Le" || name == "scopedPtrReadF64Le64") {
         Some(emitPtrLoad("double"))
-    } else if (name == "ptrWriteU16Le") {
-        let p = ea(0); let idx64 = ea(1); let val64 = ea(2);
-        let v16 = emitAssign(fctx, "trunc i64 " + val64 + " to i16");
-        emitLine(fctx, "store i16 " + v16 + ", ptr " + emitGep(fctx, "i8", p, idx64) + ", align 1");
-        Some("0")
-    } else if (name == "ptrWriteU32Le" || name == "scopedPtrWriteI32Le") {
-        let p = ea(0); let idx64 = ea(1); let val64 = ea(2);
-        let val32 = emitAssign(fctx, "trunc i64 " + val64 + " to i32");
-        emitLine(fctx, "store i32 " + val32 + ", ptr " + emitGep(fctx, "i8", p, idx64) + ", align 1");
-        Some("0")
-    } else if (name == "ptrWriteI64Le" || name == "ptrWriteI64Le64" || name == "scopedPtrWriteI64Le") {
-        emitPtrStore("i64")
-    } else if (name == "ptrWriteF32Le") {
-        let p = ea(0); let idx64 = ea(1); let valF = ea(2);
-        let f32 = emitAssign(fctx, "fptrunc double " + valF + " to float");
-        emitLine(fctx, "store float " + f32 + ", ptr " + emitGep(fctx, "i8", p, idx64) + ", align 1");
-        Some("0")
-    } else if (name == "ptrWriteF32Le64" || name == "scopedPtrWriteF32Le" || name == "scopedPtrWriteF32Le64") {
-        emitPtrStore("float")
-    } else if (name == "ptrWriteF64Le" || name == "ptrWriteF64Le64" || name == "scopedPtrWriteF64Le" || name == "scopedPtrWriteF64Le64") {
-        emitPtrStore("double")
+    } else if (name == "ptrWriteU16Le") { emitPtrCastStore("trunc", "i64", "i16")
+    } else if (name == "ptrWriteU32Le" || name == "scopedPtrWriteI32Le") { emitPtrCastStore("trunc", "i64", "i32")
+    } else if (name == "ptrWriteI64Le" || name == "ptrWriteI64Le64" || name == "scopedPtrWriteI64Le") { emitPtrStore("i64")
+    } else if (name == "ptrWriteF32Le") { emitPtrCastStore("fptrunc", "double", "float")
+    } else if (name == "ptrWriteF32Le64" || name == "scopedPtrWriteF32Le" || name == "scopedPtrWriteF32Le64") { emitPtrStore("float")
+    } else if (name == "ptrWriteF64Le" || name == "ptrWriteF64Le64" || name == "scopedPtrWriteF64Le" || name == "scopedPtrWriteF64Le64") { emitPtrStore("double")
     } else if (name == "ptrAllocBytes64") { emitUn("call ptr @gc_alloc_atomic_uninit(i64 ", ")")
     } else if (name == "ptrCopyBytes" || name == "ptrCopyBytes64" || name == "scopedPtrCopyBytes") {
         let dst = ea(0); let dstOff64 = ea(1); let src = ea(2); let srcOff64 = ea(3); let len64 = ea(4);
@@ -1358,42 +1219,22 @@ pub def tryEmitIntrinsic(
     } else if (name == "strLen") {
         emitUn("call i64 " + strlenSym(mctx) + "(ptr ", ")")
     } else if (name == "strByteAt") {
-        let s = (hooks.behEmitTerm)(mctx, fctx, nthArgTerm(args, 0), locals, false);
-        let idx64 = (hooks.behEmitTerm)(mctx, fctx, nthArgTerm(args, 1), locals, false);
-        let oob = emitAssign(fctx, "icmp slt i64 " + idx64 + ", 0");
-
-        let oobBlk = appendBlock(fctx, "str.oob_trap");
-        let okBlk = appendBlock(fctx, "str.ok");
-        emitCondBr(fctx, oob, oobBlk, okBlk);
-
-        setInsertBlock(fctx, oobBlk);
-        emitLine(fctx, "call void @gs_bounds_fail64(i64 " + idx64 + ", i64 0)");
-        emitTermLine(fctx, "unreachable");
-
-        setInsertBlock(fctx, okBlk);
-        let bp = emitGep(fctx, "i8", s, idx64);
-        let b8 = emitLoad(fctx, "i8", bp);
+        let s = ea(0);
+        let idx64 = ea(1);
+        emitNonNegLenCheck(fctx, idx64, "str.oob_trap", "str.ok", false);
+        let b8 = emitLoad(fctx, "i8", emitGep(fctx, "i8", s, idx64));
         Some(emitAssign(fctx, "zext i8 " + b8 + " to i64"))
     } else if (name == "strFromBytes") {
-        let arrPtr = (hooks.behEmitTerm)(mctx, fctx, nthArgTerm(args, 0), locals, false);
-        let count64 = (hooks.behEmitTerm)(mctx, fctx, nthArgTerm(args, 1), locals, false);
+        let arrPtr = ea(0);
+        let count64 = ea(1);
         let cap64 = emitLoad(fctx, "i64", arrPtr);
         let neg = emitAssign(fctx, "icmp slt i64 " + count64 + ", 0");
         let gt = emitAssign(fctx, "icmp sgt i64 " + count64 + ", " + cap64);
         let bad = emitAssign(fctx, "or i1 " + neg + ", " + gt);
-
-        let oobBlk = appendBlock(fctx, "sfb.oob");
-        let allocBlk = appendBlock(fctx, "sfb.alloc");
+        emitBoundsTrapIf(fctx, bad, "sfb.oob", "sfb.alloc", count64, cap64);
         let condBlk = appendBlock(fctx, "sfb.cond");
         let bodyBlk = appendBlock(fctx, "sfb.body");
         let doneBlk = appendBlock(fctx, "sfb.done");
-        emitCondBr(fctx, bad, oobBlk, allocBlk);
-
-        setInsertBlock(fctx, oobBlk);
-        emitLine(fctx, "call void @gs_bounds_fail64(i64 " + count64 + ", i64 " + cap64 + ")");
-        emitTermLine(fctx, "unreachable");
-
-        setInsertBlock(fctx, allocBlk);
         let allocSz = emitAssign(fctx, "add i64 " + count64 + ", 1");
         let dst = emitAssign(fctx, "call ptr @gc_alloc_atomic_uninit(i64 " + allocSz + ")");
         let elemsBase = emitGep(fctx, "i8", arrPtr, "8");
@@ -1424,26 +1265,32 @@ pub def tryEmitIntrinsic(
         let c32 = emitLoad(fctx, "i32", "@__gs_argc");
         Some(emitAssign(fctx, "sext i32 " + c32 + " to i64"))
     } else if (name == "sysArgv") {
-        let idx64 = (hooks.behEmitTerm)(mctx, fctx, nthArgTerm(args, 0), locals, false);
+        let idx64 = ea(0);
         let argc32 = emitLoad(fctx, "i32", "@__gs_argc");
         let argc64 = emitAssign(fctx, "sext i32 " + argc32 + " to i64");
         let oob = emitAssign(fctx, "icmp uge i64 " + idx64 + ", " + argc64);
-
-        let oobBlk = appendBlock(fctx, "cli.oob_trap");
-        let okBlk = appendBlock(fctx, "cli.ok");
-        emitCondBr(fctx, oob, oobBlk, okBlk);
-
-        setInsertBlock(fctx, oobBlk);
-        emitLine(fctx, "call void @gs_bounds_fail64(i64 " + idx64 + ", i64 " + argc64 + ")");
-        emitTermLine(fctx, "unreachable");
-
-        setInsertBlock(fctx, okBlk);
+        emitBoundsTrapIf(fctx, oob, "cli.oob_trap", "cli.ok", idx64, argc64);
         let argv = emitLoad(fctx, "ptr", "@__gs_argv");
         let elemP = emitGep(fctx, "ptr", argv, idx64);
         Some(emitLoad(fctx, "ptr", elemP))
     } else {
         tryEmitConcIntrinsic(hooks, mctx, fctx, name, args, retTy, locals)
     }
+}
+
+def tyCompArg(ty: Type): Type = match ty {
+    TyComp(_, elem) -> elem,
+    _ -> TyVoid,
+}
+
+def emitI32CallToBool(fctx: FnEmitCtx, callExpr: String): Option String = {
+    let r = emitAssign(fctx, callExpr);
+    Some(emitAssign(fctx, "icmp ne i32 " + r + ", 0"))
+}
+
+def emitVoidCall(fctx: FnEmitCtx, callExpr: String): Option String = {
+    emitLine(fctx, callExpr);
+    Some("0")
 }
 
 pub def tryEmitConcIntrinsic(
@@ -1455,148 +1302,63 @@ pub def tryEmitConcIntrinsic(
     retTy: Type,
     locals: List (String, VarSlot)
 ): Option String = {
-    if (name == "__concAtomicNew") {
-        let init = (hooks.behEmitTerm)(mctx, fctx, nthArgTerm(args, 0), locals, false);
-        Some(emitAssign(fctx, "call ptr @gs_atomic64_new(i64 " + init + ")"))
-    } else if (name == "__concAtomicLoad") {
-        let a = (hooks.behEmitTerm)(mctx, fctx, nthArgTerm(args, 0), locals, false);
-        Some(emitAssign(fctx, "call i64 @gs_atomic64_load(ptr " + a + ")"))
-    } else if (name == "__concAtomicStore") {
-        let a = (hooks.behEmitTerm)(mctx, fctx, nthArgTerm(args, 0), locals, false);
-        let v = (hooks.behEmitTerm)(mctx, fctx, nthArgTerm(args, 1), locals, false);
-        emitLine(fctx, "call void @gs_atomic64_store(ptr " + a + ", i64 " + v + ")");
-        Some("0")
-    } else if (name == "__concAtomicAdd") {
-        let a = (hooks.behEmitTerm)(mctx, fctx, nthArgTerm(args, 0), locals, false);
-        let d = (hooks.behEmitTerm)(mctx, fctx, nthArgTerm(args, 1), locals, false);
-        Some(emitAssign(fctx, "call i64 @gs_atomic64_add(ptr " + a + ", i64 " + d + ")"))
+    let ea = (idx: Int) -> (hooks.behEmitTerm)(mctx, fctx, nthArgTerm(args, idx), locals, false);
+    let boxArg = (idx: Int) -> {
+        let a = nthArgTerm(args, idx);
+        let valTy = schemeBody(a.tscm);
+        let val = (hooks.behEmitTerm)(mctx, fctx, a, locals, false);
+        if (isVoidGeishaType(valTy)) emitAssign(fctx, "call ptr @gc_alloc_atomic_uninit(i64 8)")
+        else boxGeishaValue(mctx, fctx, val, valTy)
+    };
+    if (name == "__concAtomicNew") { Some(emitAssign(fctx, "call ptr @gs_atomic64_new(i64 " + ea(0) + ")"))
+    } else if (name == "__concAtomicLoad") { Some(emitAssign(fctx, "call i64 @gs_atomic64_load(ptr " + ea(0) + ")"))
+    } else if (name == "__concAtomicStore") { let a = ea(0); emitVoidCall(fctx, "call void @gs_atomic64_store(ptr " + a + ", i64 " + ea(1) + ")")
+    } else if (name == "__concAtomicAdd") { let a = ea(0); Some(emitAssign(fctx, "call i64 @gs_atomic64_add(ptr " + a + ", i64 " + ea(1) + ")"))
     } else if (name == "__concAtomicCas") {
-        let a = (hooks.behEmitTerm)(mctx, fctx, nthArgTerm(args, 0), locals, false);
-        let exp = (hooks.behEmitTerm)(mctx, fctx, nthArgTerm(args, 1), locals, false);
-        let des = (hooks.behEmitTerm)(mctx, fctx, nthArgTerm(args, 2), locals, false);
-        let r = emitAssign(fctx, "call i32 @gs_atomic64_cas(ptr " + a + ", i64 " + exp + ", i64 " + des + ")");
-        Some(emitAssign(fctx, "icmp ne i32 " + r + ", 0"))
-    } else if (name == "__concMVarNew") {
-        let a0 = nthArgTerm(args, 0);
-        let valTy = schemeBody(a0.tscm);
-        let val = (hooks.behEmitTerm)(mctx, fctx, a0, locals, false);
-        let boxed = if (isVoidGeishaType(valTy)) emitAssign(fctx, "call ptr @gc_alloc_atomic_uninit(i64 8)") else boxGeishaValue(mctx, fctx, val, valTy);
-        Some(emitAssign(fctx, "call ptr @gs_mvar_new(ptr " + boxed + ", i32 1)"))
-    } else if (name == "__concMVarEmpty") {
-        Some(emitAssign(fctx, "call ptr @gs_mvar_new(ptr null, i32 0)"))
-    } else if (name == "__concMVarTake") {
-        let m = (hooks.behEmitTerm)(mctx, fctx, nthArgTerm(args, 0), locals, false);
-        let bp = emitAssign(fctx, "call ptr @gs_mvar_take(ptr " + m + ")");
-        Some(unboxGeishaValue(fctx, bp, retTy))
-    } else if (name == "__concMVarPut") {
-        let m = (hooks.behEmitTerm)(mctx, fctx, nthArgTerm(args, 0), locals, false);
-        let a1 = nthArgTerm(args, 1);
-        let valTy = schemeBody(a1.tscm);
-        let val = (hooks.behEmitTerm)(mctx, fctx, a1, locals, false);
-        let boxed = if (isVoidGeishaType(valTy)) emitAssign(fctx, "call ptr @gc_alloc_atomic_uninit(i64 8)") else boxGeishaValue(mctx, fctx, val, valTy);
-        emitLine(fctx, "call void @gs_mvar_put(ptr " + m + ", ptr " + boxed + ")");
-        Some("0")
-    } else if (name == "__concMVarRead") {
-        let m = (hooks.behEmitTerm)(mctx, fctx, nthArgTerm(args, 0), locals, false);
-        let bp = emitAssign(fctx, "call ptr @gs_mvar_read(ptr " + m + ")");
-        Some(unboxGeishaValue(fctx, bp, retTy))
-    } else if (name == "__concMVarTryTake") {
-        let m = (hooks.behEmitTerm)(mctx, fctx, nthArgTerm(args, 0), locals, false);
-        let bp = emitAssign(fctx, "call ptr @gs_mvar_try_take(ptr " + m + ")");
-        Some(emitNullableBoxToPair(fctx, bp, retTy))
-    } else if (name == "__concChanNew") {
-        let cap = (hooks.behEmitTerm)(mctx, fctx, nthArgTerm(args, 0), locals, false);
-        Some(emitAssign(fctx, "call ptr @gs_chan_new64(i64 " + cap + ")"))
-    } else if (name == "__concChanSend") {
-        let ch = (hooks.behEmitTerm)(mctx, fctx, nthArgTerm(args, 0), locals, false);
-        let a1 = nthArgTerm(args, 1);
-        let valTy = schemeBody(a1.tscm);
-        let val = (hooks.behEmitTerm)(mctx, fctx, a1, locals, false);
-        let boxed = if (isVoidGeishaType(valTy)) emitAssign(fctx, "call ptr @gc_alloc_atomic_uninit(i64 8)") else boxGeishaValue(mctx, fctx, val, valTy);
-        let r = emitAssign(fctx, "call i32 @gs_chan_send(ptr " + ch + ", ptr " + boxed + ")");
-        Some(emitAssign(fctx, "icmp ne i32 " + r + ", 0"))
-    } else if (name == "__concChanRecv") {
-        let ch = (hooks.behEmitTerm)(mctx, fctx, nthArgTerm(args, 0), locals, false);
-        let bp = emitAssign(fctx, "call ptr @gs_chan_recv(ptr " + ch + ")");
-        Some(emitNullableBoxToPair(fctx, bp, retTy))
-    } else if (name == "__concChanTryRecv") {
-        let ch = (hooks.behEmitTerm)(mctx, fctx, nthArgTerm(args, 0), locals, false);
-        let bp = emitAssign(fctx, "call ptr @gs_chan_try_recv(ptr " + ch + ")");
-        Some(emitNullableBoxToPair(fctx, bp, retTy))
-    } else if (name == "__concChanClose") {
-        let ch = (hooks.behEmitTerm)(mctx, fctx, nthArgTerm(args, 0), locals, false);
-        emitLine(fctx, "call void @gs_chan_close(ptr " + ch + ")");
-        Some("0")
-    } else if (name == "__concChanIsClosed") {
-        let ch = (hooks.behEmitTerm)(mctx, fctx, nthArgTerm(args, 0), locals, false);
-        let r = emitAssign(fctx, "call i32 @gs_chan_is_closed(ptr " + ch + ")");
-        Some(emitAssign(fctx, "icmp ne i32 " + r + ", 0"))
+        let a = ea(0); let exp = ea(1);
+        emitI32CallToBool(fctx, "call i32 @gs_atomic64_cas(ptr " + a + ", i64 " + exp + ", i64 " + ea(2) + ")")
+    } else if (name == "__concMVarNew") { Some(emitAssign(fctx, "call ptr @gs_mvar_new(ptr " + boxArg(0) + ", i32 1)"))
+    } else if (name == "__concMVarEmpty") { Some(emitAssign(fctx, "call ptr @gs_mvar_new(ptr null, i32 0)"))
+    } else if (name == "__concMVarTake") { Some(unboxGeishaValue(fctx, emitAssign(fctx, "call ptr @gs_mvar_take(ptr " + ea(0) + ")"), retTy))
+    } else if (name == "__concMVarPut") { let m = ea(0); emitVoidCall(fctx, "call void @gs_mvar_put(ptr " + m + ", ptr " + boxArg(1) + ")")
+    } else if (name == "__concMVarRead") { Some(unboxGeishaValue(fctx, emitAssign(fctx, "call ptr @gs_mvar_read(ptr " + ea(0) + ")"), retTy))
+    } else if (name == "__concMVarTryTake") { Some(emitNullableBoxToPair(fctx, emitAssign(fctx, "call ptr @gs_mvar_try_take(ptr " + ea(0) + ")"), retTy))
+    } else if (name == "__concChanNew") { Some(emitAssign(fctx, "call ptr @gs_chan_new64(i64 " + ea(0) + ")"))
+    } else if (name == "__concChanSend") { let ch = ea(0); emitI32CallToBool(fctx, "call i32 @gs_chan_send(ptr " + ch + ", ptr " + boxArg(1) + ")")
+    } else if (name == "__concChanRecv") { Some(emitNullableBoxToPair(fctx, emitAssign(fctx, "call ptr @gs_chan_recv(ptr " + ea(0) + ")"), retTy))
+    } else if (name == "__concChanTryRecv") { Some(emitNullableBoxToPair(fctx, emitAssign(fctx, "call ptr @gs_chan_try_recv(ptr " + ea(0) + ")"), retTy))
+    } else if (name == "__concChanClose") { emitVoidCall(fctx, "call void @gs_chan_close(ptr " + ea(0) + ")")
+    } else if (name == "__concChanIsClosed") { emitI32CallToBool(fctx, "call i32 @gs_chan_is_closed(ptr " + ea(0) + ")")
     } else if (name == "__concTaskSpawn") {
-        let innerTy = match retTy {
-            TyComp(_, elem) -> elem,
-            _ -> TyVoid,
-        };
-        let clsPtr = (hooks.behEmitTerm)(mctx, fctx, nthArgTerm(args, 0), locals, false);
-        let runner = getOrEmitThunkRunner(mctx, innerTy);
+        let clsPtr = ea(0);
+        let runner = getOrEmitThunkRunner(mctx, tyCompArg(retTy));
         Some(emitAssign(fctx, "call ptr @gs_task_spawn(ptr " + runner + ", ptr " + clsPtr + ")"))
-    } else if (name == "__concTaskAwait") {
-        let t = (hooks.behEmitTerm)(mctx, fctx, nthArgTerm(args, 0), locals, false);
-        let bp = emitAssign(fctx, "call ptr @gs_task_await(ptr " + t + ")");
-        Some(unboxGeishaValue(fctx, bp, retTy))
-    } else if (name == "__concTaskIsReady") {
-        let t = (hooks.behEmitTerm)(mctx, fctx, nthArgTerm(args, 0), locals, false);
-        let r = emitAssign(fctx, "call i32 @gs_task_is_ready(ptr " + t + ")");
-        Some(emitAssign(fctx, "icmp ne i32 " + r + ", 0"))
+    } else if (name == "__concTaskAwait") { Some(unboxGeishaValue(fctx, emitAssign(fctx, "call ptr @gs_task_await(ptr " + ea(0) + ")"), retTy))
+    } else if (name == "__concTaskIsReady") { emitI32CallToBool(fctx, "call i32 @gs_task_is_ready(ptr " + ea(0) + ")")
     } else if (name == "__concTaskWaitAny") {
-        let arr = (hooks.behEmitTerm)(mctx, fctx, nthArgTerm(args, 0), locals, false);
-        let cnt = (hooks.behEmitTerm)(mctx, fctx, nthArgTerm(args, 1), locals, false);
-        let tmo = (hooks.behEmitTerm)(mctx, fctx, nthArgTerm(args, 2), locals, false);
-        emitLine(fctx, "call void @gs_task_wait_any64(ptr " + arr + ", i64 " + cnt + ", i64 " + tmo + ")");
-        Some("0")
+        let arr = ea(0); let cnt = ea(1);
+        emitVoidCall(fctx, "call void @gs_task_wait_any64(ptr " + arr + ", i64 " + cnt + ", i64 " + ea(2) + ")")
     } else if (name == "__concNumCpu") {
         let c32 = emitAssign(fctx, "call i32 @gs_conc_num_cpu()");
         Some(emitAssign(fctx, "sext i32 " + c32 + " to i64"))
-    } else if (name == "__concSleepMs") {
-        let ms = (hooks.behEmitTerm)(mctx, fctx, nthArgTerm(args, 0), locals, false);
-        emitLine(fctx, "call void @gs_conc_sleep_ms64(i64 " + ms + ")");
-        Some("0")
+    } else if (name == "__concSleepMs") { emitVoidCall(fctx, "call void @gs_conc_sleep_ms64(i64 " + ea(0) + ")")
     } else if (name == "__concActorSpawn") {
-        let stateTy = match retTy {
-            TyComp(_, st) -> st,
-            _ -> TyVoid,
-        };
-        let initCls = (hooks.behEmitTerm)(mctx, fctx, nthArgTerm(args, 0), locals, false);
-        let runner = getOrEmitThunkRunner(mctx, stateTy);
+        let initCls = ea(0);
+        let runner = getOrEmitThunkRunner(mctx, tyCompArg(retTy));
         Some(emitAssign(fctx, "call ptr @gs_actor_spawn(ptr " + runner + ", ptr " + initCls + ")"))
     } else if (name == "__concActorCall") {
         let a0 = nthArgTerm(args, 0);
-        let stateTy = match schemeBody(a0.tscm) {
-            TyComp(_, st) -> st,
-            _ -> TyVoid,
-        };
-        let respTy = match retTy {
-            TyComp(_, r) -> r,
-            _ -> TyVoid,
-        };
         let actorH = (hooks.behEmitTerm)(mctx, fctx, a0, locals, false);
-        let handlerCls = (hooks.behEmitTerm)(mctx, fctx, nthArgTerm(args, 1), locals, false);
-        let runner = getOrEmitActorRunner(mctx, stateTy, respTy);
+        let handlerCls = ea(1);
+        let runner = getOrEmitActorRunner(mctx, tyCompArg(schemeBody(a0.tscm)), tyCompArg(retTy));
         Some(emitAssign(fctx, "call ptr @gs_actor_call(ptr " + actorH + ", ptr " + runner + ", ptr " + handlerCls + ")"))
     } else if (name == "__concActorSend") {
         let a0 = nthArgTerm(args, 0);
-        let stateTy = match schemeBody(a0.tscm) {
-            TyComp(_, st) -> st,
-            _ -> TyVoid,
-        };
         let actorH = (hooks.behEmitTerm)(mctx, fctx, a0, locals, false);
-        let handlerCls = (hooks.behEmitTerm)(mctx, fctx, nthArgTerm(args, 1), locals, false);
-        let runner = getOrEmitActorRunner(mctx, stateTy, TyVoid);
-        emitLine(fctx, "call void @gs_actor_send(ptr " + actorH + ", ptr " + runner + ", ptr " + handlerCls + ")");
-        Some("0")
-    } else if (name == "__concActorStop") {
-        let actorH = (hooks.behEmitTerm)(mctx, fctx, nthArgTerm(args, 0), locals, false);
-        emitLine(fctx, "call void @gs_actor_stop(ptr " + actorH + ")");
-        Some("0")
+        let handlerCls = ea(1);
+        let runner = getOrEmitActorRunner(mctx, tyCompArg(schemeBody(a0.tscm)), TyVoid);
+        emitVoidCall(fctx, "call void @gs_actor_send(ptr " + actorH + ", ptr " + runner + ", ptr " + handlerCls + ")")
+    } else if (name == "__concActorStop") { emitVoidCall(fctx, "call void @gs_actor_stop(ptr " + ea(0) + ")")
     } else {
         None
     }

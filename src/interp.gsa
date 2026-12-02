@@ -4,22 +4,21 @@
 // zero LLVM/clang startup overhead, dispatching `std.*` / `sys.*` runtime externs
 // to the host compiler's linked `libgeisha_runtime`.
 
-use std.control.{Foldable, Lookup, lookup, forEach}
+use std.control.{Foldable, Lookup, lookup, tryFoldl, forEach, any, findMap, tryForEach, tryMap}
 use std.option.{Option, Some, None}
 use std.result.{Result, Ok, Err}
-use std.list.{listRev, listLen}
-use std.map.{Map, mapNew, mapGet, mapInsert, mapContains, mapKeys}
+use std.list.{listRev, listLen, listMap}
+use std.map.{Map, mapNew, mapGet, mapInsert, mapContains, mapEntries, mapValues}
 use std.vec.{Vec, vecNew, vecPush, vecLen, vecGetOr}
-use std.buf.{StringBuf, bufNew, bufPushStr, bufPushByte, bufToString}
-use std.str.{intToStr, i64ToStr, floatToStr, strStartsWith, strIndexOfByte}
+use std.buf.{bufNew, bufPushStr, bufPushByte, bufToString}
+use std.str.{intToStr, i64ToStr, floatToStr, strStartsWith, strJoin}
 use sys.env.getEnv
 use sys.fs.{readFile, writeFile, removeFile, removeDirAll, fileExists, mkdirAll, isDir}
-use sys.io.{eprintLn}
 use sys.proc.{shell as procShell}
 use std.task.sleepMs
 use ast.{
     Type, TyVoid, TyVar, TyCon, TyTuple, TyComp, TyArr,
-    Scheme, schemeBody,
+    schemeBody,
     Lit, LitInt, LitInt32, LitInt64, LitPendingInt, LitFloat, LitFloat32, LitChar, LitStr, LitBool, LitUnit,
     BinOp, OpAdd, OpSub, OpMul, OpDiv, OpRem, OpAnd, OpOr,
     OpBitAnd, OpBitOr, OpBitXor, OpShl, OpShr, OpUshr,
@@ -29,15 +28,16 @@ use ast.{
     Pattern, PatVar, PatWild, PatLit, PatTuple, PatCtor, PatStruct,
     Plate, anyChild
 }
-use infer.{VariantInfo, AdtInfo}
+use infer.{AdtInfo, buildPairMap}
 use core.{
-    ClosureSpec, TaggedTerm, CoreArm, Term,
+    TaggedTerm, CoreArm,
     TmLit, TmVar, TmGlobalVar, TmTuple, TmBlock, TmMakeCls, TmApplyCls, TmApplyDir,
     TmBin, TmUn, TmLet, TmIf, TmWhile, TmMatch, TmMakeData, TmGetTag,
-    FunDef, GlobalValDef, ExternDef, CoreProgram, isTypeConcrete
+    FunDef, ExternDef, CoreProgram, isTypeConcrete
 }
 use core.ir.{unifyTypesInto}
 use core.mono.{gMonoReplDeclGen, gMonoReplSpecDispatch, gMonoReplClosureOwnSpec, gMonoReplOrigClosure, mangleArrSig, mangleFvTypes}
+use codegen.shared.{assocLookup, findVariantByTag, substTypeList, eachZippedIndexed}
 
 extern "gs_sys_fd_write" def interp_c_raw_fd_write(fd: Int32, buf: String, count: Int64): Int64
 extern "gs_pipe_read" def interp_c_raw_fd_read(fd: Int32, buf: Ptr, cap: Int32): Int32
@@ -106,34 +106,15 @@ pub data InterpErr {
     InterpUnsupportedExtern(String),
 }
 
-def valListContainsMutableDepth(vs: List Val, depth: Int): Bool = match vs {
-    Nil -> false,
-    Cons(h, t) -> valContainsMutableDepth(h, depth) || valListContainsMutableDepth(t, depth),
-}
-
-def valEnvContainsMutableDepth(env: List (String, Val), depth: Int): Bool = match env {
-    Nil -> false,
-    Cons((_, v), t) -> valContainsMutableDepth(v, depth) || valEnvContainsMutableDepth(t, depth),
-}
-
 def valContainsMutableDepth(v: Val, depth: Int): Bool =
     if (depth > 32) true
     else match v {
         VCell(_) -> true,
         VMutArray(_, _) -> true,
-        VImmArray(arr) -> {
-            let n = immArrayLen(arr);
-            let i = cell 0;
-            let hit = cell false;
-            while (@i < n && !@hit) {
-                if (valContainsMutableDepth(immArrayGet(arr, @i), depth + 1)) hit <- true;
-                i <- @i + 1
-            };
-            @hit
-        },
-        VTuple(vs) -> valListContainsMutableDepth(vs, depth + 1),
-        VData(_, _, vs) -> valListContainsMutableDepth(vs, depth + 1),
-        VClosure(_, _, envCell, _, _, _) -> valEnvContainsMutableDepth(@envCell, depth + 1),
+        VImmArray(arr) -> any(arr, e -> valContainsMutableDepth(e, depth + 1)),
+        VTuple(vs) -> any(vs, e -> valContainsMutableDepth(e, depth + 1)),
+        VData(_, _, vs) -> any(vs, e -> valContainsMutableDepth(e, depth + 1)),
+        VClosure(_, _, envCell, _, _, _) -> any(@envCell, ((_, e)) -> valContainsMutableDepth(e, depth + 1)),
         _ -> false,
     }
 
@@ -174,119 +155,49 @@ def valRuntimeTypeOptDepth(adtReg: Map String AdtInfo, v: Val, depth: Int): Opti
         VData(adt, tag, fields) -> match mapGet(adtReg, adt) {
             Some(ainfo) -> match ainfo.typeParams {
                 Nil -> Some(TyCon(adt)),
-                tps -> match findVariantByTagInterp(ainfo.variants, tag) {
+                tps -> match findVariantByTag(ainfo.variants, tag) {
                     Some(vi) -> {
                         let sub: Map String Type = mapNew();
-                        let cft = cell vi.fieldTypes;
-                        let cfv = cell fields;
-                        while (match (@cft, @cfv) { (Cons(_, _), Cons(_, _)) -> true, _ -> false }) {
-                            match (@cft, @cfv) {
-                                (Cons(ft, rft), Cons(fv, rfv)) -> {
-                                    match valRuntimeTypeOptDepth(adtReg, fv, depth + 1) {
-                                        Some(fRunTy) -> unifyTypesInto(ft, fRunTy, sub),
-                                        None -> (),
-                                    };
-                                    cft <- rft;
-                                    cfv <- rfv
-                                },
-                                _ -> (),
-                            }
-                        };
-                        let targsRev: Cell (List Type) = cell Nil;
-                        let ok = cell true;
-                        let ctp = cell tps;
-                        while (match @ctp { Nil -> false, _ -> @ok }) {
-                            match @ctp {
-                                Cons(tp, rtp) -> {
-                                    match mapGet(sub, tp) {
-                                        Some(at) -> targsRev <- Cons(at, @targsRev),
-                                        None -> ok <- false,
-                                    };
-                                    ctp <- rtp
-                                },
-                                Nil -> (),
-                            }
-                        };
-                        if (@ok) Some(buildTyCompChain(TyCon(adt), listRev(@targsRev)))
-                        else None
+                        eachZippedIndexed(vi.fieldTypes, fields, (_, ft, fv) ->
+                            match valRuntimeTypeOptDepth(adtReg, fv, depth + 1) {
+                                Some(fRunTy) -> unifyTypesInto(ft, fRunTy, sub),
+                                None -> (),
+                            });
+                        match tryMap(tps, tp -> match mapGet(sub, tp) { Some(at) -> Ok(at), None -> Err(()) }) {
+                            Ok(targs) -> Some(buildTyCompChain(TyCon(adt), targs)),
+                            Err(_) -> None,
+                        }
                     },
                     None -> None,
                 },
             },
             None -> Some(TyCon(adt)),
         },
-        VTuple(vs) -> {
-            let tsRev: Cell (List Type) = cell Nil;
-            let ok = cell true;
-            let cur = cell vs;
-            while (match @cur { Nil -> false, _ -> @ok }) {
-                match @cur {
-                    Cons(e, r) -> {
-                        match valRuntimeTypeOptDepth(adtReg, e, depth + 1) {
-                            Some(et) -> tsRev <- Cons(et, @tsRev),
-                            None -> ok <- false,
-                        };
-                        cur <- r
-                    },
-                    Nil -> (),
-                }
-            };
-            if (@ok) Some(TyTuple(listRev(@tsRev))) else None
+        VTuple(vs) -> match tryMap(vs, e -> match valRuntimeTypeOptDepth(adtReg, e, depth + 1) { Some(et) -> Ok(et), None -> Err(()) }) {
+            Ok(ts) -> Some(TyTuple(ts)),
+            Err(_) -> None,
         },
         _ -> None,
     }
 
 def typeContainsExactVoid(t: Type): Bool = match t {
     TyVoid -> true,
-    TyTuple(ts) -> {
-        let found = cell false;
-        let c = cell ts;
-        while (!@found && match @c { Nil -> false, _ -> true }) {
-            match @c {
-                Cons(e, r) -> { if (typeContainsExactVoid(e)) found <- true; c <- r },
-                Nil -> (),
-            }
-        };
-        @found
-    },
+    TyTuple(ts) -> any(ts, typeContainsExactVoid),
     TyComp(a, b) -> typeContainsExactVoid(a) || typeContainsExactVoid(b),
-    TyArr(_, ps, r) -> {
-        let found = cell (typeContainsExactVoid(r));
-        let cp = cell ps;
-        while (!@found && match @cp { Nil -> false, _ -> true }) {
-            match @cp {
-                Cons(p, rp) -> { if (typeContainsExactVoid(p)) found <- true; cp <- rp },
-                Nil -> (),
-            }
-        };
-        @found
-    },
+    TyArr(_, ps, r) -> typeContainsExactVoid(r) || any(ps, typeContainsExactVoid),
     _ -> false,
 }
 
 def paramTypesContainExactVoid(t: Type): Bool = match t {
-    TyArr(_, ps, _) -> {
-        let found = cell false;
-        let cp = cell ps;
-        while (!@found && match @cp { Nil -> false, _ -> true }) {
-            match @cp {
-                Cons(p, rp) -> { if (typeContainsExactVoid(p)) found <- true; cp <- rp },
-                Nil -> (),
-            }
-        };
-        @found
-    },
+    TyArr(_, ps, _) -> any(ps, typeContainsExactVoid),
     _ -> false,
 }
 
 def extractCapturedFvTypes(adtReg: Map String AdtInfo, env: List (String, Val)): List (String, Type) = {
     let outRev: Cell (List (String, Type)) = cell Nil;
-    forEach(env, entry -> {
-        let (nm, ev) = entry;
-        match valRuntimeTypeOptDepth(adtReg, ev, 0) {
-            Some(t) -> outRev <- Cons((nm, t), @outRev),
-            None -> (),
-        }
+    forEach(env, ((nm, ev)) -> match valRuntimeTypeOptDepth(adtReg, ev, 0) {
+        Some(t) -> outRev <- Cons((nm, t), @outRev),
+        None -> (),
     });
     listRev(@outRev)
 }
@@ -316,47 +227,18 @@ pub def collectValClosureNames(
                 if (!mapContains(seen, seenKey)) {
                     mapInsert(seen, seenKey, true);
                     outRev <- Cons((entry, clsGen, fvTys), @outRev);
-                    forEach(envList, entry -> { let (_, ev) = entry; vecPush(work, ev) });
+                    forEach(envList, ((_, ev)) -> vecPush(work, ev));
                     match snapOpt {
-                        Some((sg, _, _)) -> {
-                            let sks = mapKeys(sg);
-                            let sn = vecLen(sks);
-                            let si = cell 0;
-                            while (@si < sn) {
-                                match mapGet(sg, vecGetOr(sks, @si, "")) {
-                                    Some(gv) -> vecPush(work, gv),
-                                    None -> (),
-                                };
-                                si <- @si + 1
-                            }
-                        },
+                        Some((sg, _, _)) -> forEach(mapValues(sg), gv -> vecPush(work, gv)),
                         None -> (),
                     }
                 }
             },
-            VTuple(vs) -> {
-                forEach(vs, e -> vecPush(work, e))
-            },
-            VData(_, _, vs) -> {
-                forEach(vs, e -> vecPush(work, e))
-            },
+            VTuple(vs) -> forEach(vs, e -> vecPush(work, e)),
+            VData(_, _, vs) -> forEach(vs, e -> vecPush(work, e)),
             VCell(c) -> vecPush(work, @c),
-            VMutArray(arr, _) -> {
-                let n = arrayLen(arr);
-                let i = cell 0;
-                while (@i < n) {
-                    vecPush(work, arrayGet(arr, @i));
-                    i <- @i + 1
-                }
-            },
-            VImmArray(arr) -> {
-                let n = immArrayLen(arr);
-                let i = cell 0;
-                while (@i < n) {
-                    vecPush(work, immArrayGet(arr, @i));
-                    i <- @i + 1
-                }
-            },
+            VMutArray(arr, _) -> forEach(arr, e -> vecPush(work, e)),
+            VImmArray(arr) -> forEach(arr, e -> vecPush(work, e)),
             _ -> (),
         }
     }
@@ -391,53 +273,36 @@ pub data InterpState {
     isScriptLast: Cell (Option (Val, Type)),
 }
 
-pub def newInterpStateWithEnv(
+def makeInterpState(
     prog: CoreProgram,
-    scriptArgs: List String,
     globalsMap: Map String Val,
-    extraFns: Map String FunDef
+    extraFns: Map String FunDef,
+    replMode: Bool,
+    curGen: Int,
+    scriptArgs: List String
 ): InterpState = InterpState {
     isProg: prog,
     isGlobals: globalsMap,
     isExtraFns: extraFns,
     isFrozenFns: None,
     isFrozenExterns: None,
-    isReplMode: true,
-    isCurGen: @gMonoReplDeclGen,
+    isReplMode: replMode,
+    isCurGen: curGen,
     isArgs: scriptArgs,
     isDepth: cell 0,
     isMaxDepth: 2048,
     isScriptLast: cell None,
 }
 
-pub def newInterpState(prog: CoreProgram, scriptArgs: List String): InterpState = InterpState {
-    isProg: prog,
-    isGlobals: mapNew(),
-    isExtraFns: mapNew(),
-    isFrozenFns: None,
-    isFrozenExterns: None,
-    isReplMode: false,
-    isCurGen: 0,
-    isArgs: scriptArgs,
-    isDepth: cell 0,
-    isMaxDepth: 2048,
-    isScriptLast: cell None,
-}
+pub def newInterpStateWithEnv(
+    prog: CoreProgram,
+    scriptArgs: List String,
+    globalsMap: Map String Val,
+    extraFns: Map String FunDef
+): InterpState = makeInterpState(prog, globalsMap, extraFns, true, @gMonoReplDeclGen, scriptArgs)
 
-def lookupLocal(locals: List (String, Val), name: String): Option Val = match locals {
-    Nil -> None,
-    Cons((k, v), rest) -> if (k == name) Some(v) else lookupLocal(rest, name),
-}
-
-def findVariantByTagInterp(vs: List VariantInfo, tag: Int): Option VariantInfo = match vs {
-    Nil -> None,
-    Cons(v, r) -> if (v.tag == tag) Some(v) else findVariantByTagInterp(r, tag),
-}
-
-def findVariantByNameInterp(vs: List VariantInfo, name: String): Option VariantInfo = match vs {
-    Nil -> None,
-    Cons(v, r) -> if (v.vname == name) Some(v) else findVariantByNameInterp(r, name),
-}
+pub def newInterpState(prog: CoreProgram, scriptArgs: List String): InterpState =
+    makeInterpState(prog, mapNew(), mapNew(), false, 0, scriptArgs)
 
 def findFieldIdx(names: List String, target: String, idx: Int): Option Int = match names {
     Nil -> None,
@@ -512,7 +377,7 @@ def matchPat(
     },
     PatCtor(ctorName, ps) -> match v {
         VData(adtName, tag, fvs) -> match mapGet(st.isProg.coreAdtReg, adtName) {
-            Some(ainfo) -> match findVariantByTagInterp(ainfo.variants, tag) {
+            Some(ainfo) -> match findVariantByTag(ainfo.variants, tag) {
                 Some(vi) if (vi.vname == ctorName) -> matchPatList(st, ps, fvs, acc),
                 _ -> None,
             },
@@ -522,7 +387,7 @@ def matchPat(
     },
     PatStruct(ctorName, pfs) -> match v {
         VData(adtName, tag, fvs) -> match mapGet(st.isProg.coreAdtReg, adtName) {
-            Some(ainfo) -> match findVariantByTagInterp(ainfo.variants, tag) {
+            Some(ainfo) -> match findVariantByTag(ainfo.variants, tag) {
                 Some(vi) if (vi.vname == ctorName) -> match vi.fieldNames {
                     Some(fnames) -> matchStructFields(st, fnames, fvs, pfs, acc),
                     None -> None,
@@ -700,44 +565,10 @@ def wrapOptionPtrVal(pOpt: Option Ptr): Val = match pOpt {
     Some(p) -> VData("std.option.Option", 1, [VPtr(Some(p))]),
 }
 
-def typeHeadConName(ty: Type): Option String = match ty {
-    TyCon(nm) -> Some(nm),
-    TyComp(b, _) -> typeHeadConName(b),
-    _ -> None,
-}
-
 def collectTypeAppArgs(ty: Type, acc: List Type): (Option String, List Type) = match ty {
     TyCon(nm) -> (Some(nm), acc),
     TyComp(b, a) -> collectTypeAppArgs(b, Cons(a, acc)),
     _ -> (None, acc),
-}
-
-def substTyParams(pairs: List (String, Type), ty: Type): Type = match ty {
-    TyVar(nm) -> lookupTySubst(pairs, nm, ty),
-    TyTuple(es) -> TyTuple(substTyParamsList(pairs, es)),
-    TyComp(b, a) -> TyComp(substTyParams(pairs, b), substTyParams(pairs, a)),
-    TyArr(m, ps, r) -> TyArr(substTyParams(pairs, m), substTyParamsList(pairs, ps), substTyParams(pairs, r)),
-    _ -> ty,
-}
-
-def lookupTySubst(pairs: List (String, Type), nm: String, fallback: Type): Type = match pairs {
-    Nil -> fallback,
-    Cons((k, v), r) -> if (k == nm) v else lookupTySubst(r, nm, fallback),
-}
-
-def substTyParamsList(pairs: List (String, Type), ts: List Type): List Type = match ts {
-    Nil -> Nil,
-    Cons(t, r) -> Cons(substTyParams(pairs, t), substTyParamsList(pairs, r)),
-}
-
-def zipTySubst(params: List String, args: List Type): List (String, Type) = match (params, args) {
-    (Cons(p, rp), Cons(a, ra)) -> Cons((p, a), zipTySubst(rp, ra)),
-    _ -> Nil,
-}
-
-def zeroValForTypeList(adtReg: Map String AdtInfo, ts: List Type, depth: Int): List Val = match ts {
-    Nil -> Nil,
-    Cons(t, r) -> Cons(zeroValForTypeDepth(adtReg, t, depth), zeroValForTypeList(adtReg, r, depth)),
 }
 
 def zeroValForTypeDepth(adtReg: Map String AdtInfo, ty: Type, depth: Int): Val =
@@ -752,16 +583,15 @@ def zeroValForTypeDepth(adtReg: Map String AdtInfo, ty: Type, depth: Int): Val =
         TyCon("Char") -> VChar(0),
         TyCon("String") -> VStr(""),
         TyVoid -> VUnit,
-        TyTuple(es) -> VTuple(zeroValForTypeList(adtReg, es, depth + 1)),
+        TyTuple(es) -> VTuple(listMap(es, t -> zeroValForTypeDepth(adtReg, t, depth + 1))),
         _ -> {
             let (headOpt, targs) = collectTypeAppArgs(ty, Nil);
             match headOpt {
                 Some(adtName) -> match mapGet(adtReg, adtName) {
-                    Some(ainfo) -> match findVariantByTagInterp(ainfo.variants, 0) {
+                    Some(ainfo) -> match findVariantByTag(ainfo.variants, 0) {
                         Some(vi) -> {
-                            let sub = zipTySubst(ainfo.typeParams, targs);
-                            let instFields = substTyParamsList(sub, vi.fieldTypes);
-                            VData(adtName, 0, zeroValForTypeList(adtReg, instFields, depth + 1))
+                            let instFields = substTypeList(vi.fieldTypes, buildPairMap(ainfo.typeParams, targs));
+                            VData(adtName, 0, listMap(instFields, t -> zeroValForTypeDepth(adtReg, t, depth + 1)))
                         },
                         None -> VInt(0),
                     },
@@ -775,11 +605,6 @@ def zeroValForTypeDepth(adtReg: Map String AdtInfo, ty: Type, depth: Int): Val =
 def zeroValForType(adtReg: Map String AdtInfo, ty: Type): Val =
     zeroValForTypeDepth(adtReg, ty, 0)
 
-def zeroValLikeList(adtReg: Map String AdtInfo, vs: List Val): List Val = match vs {
-    Nil -> Nil,
-    Cons(v, r) -> Cons(zeroValLike(adtReg, v), zeroValLikeList(adtReg, r)),
-}
-
 def zeroValLike(adtReg: Map String AdtInfo, v: Val): Val = match v {
     VInt(_) -> VInt(0),
     VInt64(_) -> VInt64(intToI64(0)),
@@ -789,13 +614,13 @@ def zeroValLike(adtReg: Map String AdtInfo, v: Val): Val = match v {
     VChar(_) -> VChar(0),
     VStr(_) -> VStr(""),
     VUnit -> VUnit,
-    VTuple(vs) -> VTuple(zeroValLikeList(adtReg, vs)),
+    VTuple(vs) -> VTuple(listMap(vs, x -> zeroValLike(adtReg, x))),
     VData(adt, _, fvs) -> match mapGet(adtReg, adt) {
-        Some(ainfo) -> match findVariantByTagInterp(ainfo.variants, 0) {
+        Some(ainfo) -> match findVariantByTag(ainfo.variants, 0) {
             Some(vi) ->
                 if (listLen(vi.fieldTypes) == 0) VData(adt, 0, Nil)
-                else if (listLen(vi.fieldTypes) == listLen(fvs)) VData(adt, 0, zeroValLikeList(adtReg, fvs))
-                else VData(adt, 0, zeroValForTypeList(adtReg, vi.fieldTypes, 1)),
+                else if (listLen(vi.fieldTypes) == listLen(fvs)) VData(adt, 0, listMap(fvs, x -> zeroValLike(adtReg, x)))
+                else VData(adt, 0, listMap(vi.fieldTypes, t -> zeroValForTypeDepth(adtReg, t, 1))),
             None -> VData(adt, 0, Nil),
         },
         None -> VData(adt, 0, Nil),
@@ -804,62 +629,44 @@ def zeroValLike(adtReg: Map String AdtInfo, v: Val): Val = match v {
     _ -> VUnit,
 }
 
-def evalBuiltinCall(st: InterpState, name: String, args: List Val, retTy: Type): Option (Result Val InterpErr) =
+def evalBuiltinBody(st: InterpState, name: String, args: List Val, retTy: Type): Result (Option Val) InterpErr =
     if (name == "sysArgc") {
-        Some(Ok(VInt(listLen(st.isArgs))))
+        Ok(Some(VInt(listLen(st.isArgs))))
     } else if (name == "sysArgv") {
-        Some(match expectInt(args, 0) {
-            Ok(idx) ->
-                if (idx < 0 || idx >= listLen(st.isArgs)) Err(InterpRuntimeErr("sysArgv index out of bounds: " + intToStr(idx)))
-                else match lookup(st.isArgs, idx) {
-                    Some(s) -> Ok(VStr(s)),
-                    None -> Err(InterpRuntimeErr("sysArgv index out of bounds: " + intToStr(idx))),
-                },
-            Err(e) -> Err(e),
-        })
-    } else if (name == "printLn") {
-        Some(match expectStr(args, 0) {
-            Ok(s) -> { printLn(s); Ok(VUnit) },
-            Err(e) -> Err(e),
-        })
-    } else if (name == "putNumber") {
-        Some(match expectInt(args, 0) {
-            Ok(n) -> { putNumber(n); Ok(VUnit) },
-            Err(e) -> Err(e),
-        })
-    } else if (name == "putFloat") {
-        Some(match expectFloat(args, 0) {
-            Ok(f) -> { putFloat(f); Ok(VUnit) },
-            Err(e) -> Err(e),
-        })
-    } else if (name == "putF32") {
-        Some(match expectFloat32(args, 0) {
-            Ok(f) -> { putF32(f); Ok(VUnit) },
-            Err(e) -> Err(e),
-        })
+        let idx = expectInt(args, 0)?;
+        if (idx < 0 || idx >= listLen(st.isArgs)) Err(InterpRuntimeErr("sysArgv index out of bounds: " + intToStr(idx)))
+        else match lookup(st.isArgs, idx) {
+            Some(s) -> Ok(Some(VStr(s))),
+            None -> Err(InterpRuntimeErr("sysArgv index out of bounds: " + intToStr(idx))),
+        }
+    } else if (name == "printLn") { printLn(expectStr(args, 0)?); Ok(Some(VUnit))
+    } else if (name == "putNumber") { putNumber(expectInt(args, 0)?); Ok(Some(VUnit))
+    } else if (name == "putFloat") { putFloat(expectFloat(args, 0)?); Ok(Some(VUnit))
+    } else if (name == "putF32") { putF32(expectFloat32(args, 0)?); Ok(Some(VUnit))
     } else if (name == "putChar") {
-        Some(match lookup(args, 0) {
-            Some(VChar(c)) -> { putChar(intToChar(c)); Ok(VUnit) },
+        match lookup(args, 0) {
+            Some(VChar(c)) -> { putChar(intToChar(c)); Ok(Some(VUnit)) },
             _ -> Err(InterpRuntimeErr("expected Char argument")),
-        })
+        }
     } else if (name == "cellNew" || name == "$gs$cellNew") {
-        Some(match lookup(args, 0) {
-            Some(v) -> Ok(VCell(cell v)),
+        match lookup(args, 0) {
+            Some(v) -> Ok(Some(VCell(cell v))),
             None -> Err(InterpRuntimeErr("cellNew expects 1 argument")),
-        })
+        }
     } else if (name == "cellGet" || name == "$gs$cellGet") {
-        Some(match lookup(args, 0) {
-            Some(VCell(c)) -> Ok(@c),
+        match lookup(args, 0) {
+            Some(VCell(c)) -> Ok(Some(@c)),
             _ -> Err(InterpRuntimeErr("cellGet expects Cell argument")),
-        })
+        }
     } else if (name == "cellSet" || name == "$gs$cellSet") {
-        Some(match (lookup(args, 0), lookup(args, 1)) {
-            (Some(VCell(c)), Some(v)) -> { c <- v; Ok(VUnit) },
+        match (lookup(args, 0), lookup(args, 1)) {
+            (Some(VCell(c)), Some(v)) -> { c <- v; Ok(Some(VUnit)) },
             _ -> Err(InterpRuntimeErr("cellSet expects (Cell, Val)")),
-        })
+        }
     } else if (name == "arrayNew") {
-        Some(match (expectInt(args, 0), lookup(args, 1)) {
-            (Ok(n), Some(initV)) ->
+        let n = expectInt(args, 0)?;
+        match lookup(args, 1) {
+            Some(initV) ->
                 if (n < 0) Err(InterpRuntimeErr("arrayNew negative length"))
                 else {
                     let elemZero = match retTy {
@@ -867,104 +674,89 @@ def evalBuiltinCall(st: InterpState, name: String, args: List Val, retTy: Type):
                         TyComp(_, elemTy) -> zeroValForType(st.isProg.coreAdtReg, elemTy),
                         _ -> zeroValLike(st.isProg.coreAdtReg, initV),
                     };
-                    Ok(VMutArray(arrayNew(n, initV), elemZero))
+                    Ok(Some(VMutArray(arrayNew(n, initV), elemZero)))
                 },
-            (Err(e), _) -> Err(e),
-            _ -> Err(InterpRuntimeErr("arrayNew expects 2 arguments")),
-        })
+            None -> Err(InterpRuntimeErr("arrayNew expects 2 arguments")),
+        }
     } else if (name == "arrayNewZeroed") {
-        Some(match expectInt(args, 0) {
-            Ok(n) ->
-                if (n < 0) Err(InterpRuntimeErr("arrayNewZeroed negative length"))
-                else {
-                    let elemZero = match retTy {
-                        TyComp(_, elemTy) -> zeroValForType(st.isProg.coreAdtReg, elemTy),
-                        _ -> VInt(0),
-                    };
-                    Ok(VMutArray(arrayNew(n, elemZero), elemZero))
-                },
-            Err(e) -> Err(e),
-        })
+        let n = expectInt(args, 0)?;
+        if (n < 0) Err(InterpRuntimeErr("arrayNewZeroed negative length"))
+        else {
+            let elemZero = match retTy {
+                TyComp(_, elemTy) -> zeroValForType(st.isProg.coreAdtReg, elemTy),
+                _ -> VInt(0),
+            };
+            Ok(Some(VMutArray(arrayNew(n, elemZero), elemZero)))
+        }
     } else if (name == "arrayLen") {
-        Some(match lookup(args, 0) {
-            Some(VMutArray(a, _)) -> Ok(VInt(arrayLen(a))),
+        match lookup(args, 0) {
+            Some(VMutArray(a, _)) -> Ok(Some(VInt(arrayLen(a)))),
             _ -> Err(InterpRuntimeErr("arrayLen expects MutArray")),
-        })
+        }
     } else if (name == "arrayGet") {
-        Some(match (lookup(args, 0), expectInt(args, 1)) {
-            (Some(VMutArray(a, _)), Ok(i)) ->
+        let i = expectInt(args, 1)?;
+        match lookup(args, 0) {
+            Some(VMutArray(a, _)) ->
                 if (i < 0 || i >= arrayLen(a)) Err(InterpRuntimeErr("array index out of bounds: " + intToStr(i)))
-                else Ok(arrayGet(a, i)),
-            (_, Err(e)) -> Err(e),
+                else Ok(Some(arrayGet(a, i))),
             _ -> Err(InterpRuntimeErr("arrayGet expects (MutArray, Int)")),
-        })
+        }
     } else if (name == "arraySet") {
-        Some(match (lookup(args, 0), expectInt(args, 1), lookup(args, 2)) {
-            (Some(VMutArray(a, _)), Ok(i), Some(v)) ->
+        let i = expectInt(args, 1)?;
+        match (lookup(args, 0), lookup(args, 2)) {
+            (Some(VMutArray(a, _)), Some(v)) ->
                 if (i < 0 || i >= arrayLen(a)) Err(InterpRuntimeErr("array index out of bounds: " + intToStr(i)))
-                else { arraySet(a, i, v); Ok(VUnit) },
-            (_, Err(e), _) -> Err(e),
+                else { arraySet(a, i, v); Ok(Some(VUnit)) },
             _ -> Err(InterpRuntimeErr("arraySet expects (MutArray, Int, Val)")),
-        })
+        }
     } else if (name == "arrayClearSlot") {
-        Some(match (lookup(args, 0), expectInt(args, 1)) {
-            (Some(VMutArray(a, z)), Ok(i)) ->
+        let i = expectInt(args, 1)?;
+        match lookup(args, 0) {
+            Some(VMutArray(a, z)) ->
                 if (i < 0 || i >= arrayLen(a)) Err(InterpRuntimeErr("array index out of bounds"))
-                else { arraySet(a, i, z); Ok(VUnit) },
-            (_, Err(e)) -> Err(e),
+                else { arraySet(a, i, z); Ok(Some(VUnit)) },
             _ -> Err(InterpRuntimeErr("arrayClearSlot expects (MutArray, Int)")),
-        })
+        }
     } else if (name == "arrayFreeze") {
-        Some(match lookup(args, 0) {
-            Some(VMutArray(a, _)) -> Ok(VImmArray(arrayFreeze(a))),
+        match lookup(args, 0) {
+            Some(VMutArray(a, _)) -> Ok(Some(VImmArray(arrayFreeze(a)))),
             _ -> Err(InterpRuntimeErr("arrayFreeze expects MutArray")),
-        })
+        }
     } else if (name == "immArrayLen") {
-        Some(match lookup(args, 0) {
-            Some(VImmArray(a)) -> Ok(VInt(immArrayLen(a))),
+        match lookup(args, 0) {
+            Some(VImmArray(a)) -> Ok(Some(VInt(immArrayLen(a)))),
             _ -> Err(InterpRuntimeErr("immArrayLen expects ImmArray")),
-        })
+        }
     } else if (name == "immArrayGet") {
-        Some(match (lookup(args, 0), expectInt(args, 1)) {
-            (Some(VImmArray(a)), Ok(i)) ->
+        let i = expectInt(args, 1)?;
+        match lookup(args, 0) {
+            Some(VImmArray(a)) ->
                 if (i < 0 || i >= immArrayLen(a)) Err(InterpRuntimeErr("immArray index out of bounds: " + intToStr(i)))
-                else Ok(immArrayGet(a, i)),
-            (_, Err(e)) -> Err(e),
+                else Ok(Some(immArrayGet(a, i))),
             _ -> Err(InterpRuntimeErr("immArrayGet expects (ImmArray, Int)")),
-        })
+        }
     } else if (name == "strLen") {
-        Some(match expectStr(args, 0) {
-            Ok(s) -> Ok(VInt(strLen(s))),
-            Err(e) -> Err(e),
-        })
+        Ok(Some(VInt(strLen(expectStr(args, 0)?))))
     } else if (name == "strByteAt") {
-        Some(match (expectStr(args, 0), expectInt(args, 1)) {
-            (Ok(s), Ok(i)) ->
-                if (i < 0 || i >= strLen(s)) Err(InterpRuntimeErr("string index out of bounds: " + intToStr(i)))
-                else Ok(VInt(strByteAt(s, i))),
-            (Err(e), _) -> Err(e),
-            (_, Err(e)) -> Err(e),
-        })
+        let s = expectStr(args, 0)?;
+        let i = expectInt(args, 1)?;
+        if (i < 0 || i >= strLen(s)) Err(InterpRuntimeErr("string index out of bounds: " + intToStr(i)))
+        else Ok(Some(VInt(strByteAt(s, i))))
     } else if (name == "strSlice") {
-        Some(match (expectStr(args, 0), expectInt(args, 1), expectInt(args, 2)) {
-            (Ok(s), Ok(a), Ok(b)) ->
-                if (a < 0 || b < a || b > strLen(s)) Err(InterpRuntimeErr("strSlice out of bounds"))
-                else Ok(VStr(strSlice(s, a, b))),
-            (Err(e), _, _) -> Err(e),
-            (_, Err(e), _) -> Err(e),
-            (_, _, Err(e)) -> Err(e),
-        })
+        let s = expectStr(args, 0)?;
+        let a = expectInt(args, 1)?;
+        let b = expectInt(args, 2)?;
+        if (a < 0 || b < a || b > strLen(s)) Err(InterpRuntimeErr("strSlice out of bounds"))
+        else Ok(Some(VStr(strSlice(s, a, b))))
     } else if (name == "strConcat") {
-        Some(match (expectStr(args, 0), expectStr(args, 1)) {
-            (Ok(a), Ok(b)) -> Ok(VStr(a + b)),
-            (Err(e), _) -> Err(e),
-            (_, Err(e)) -> Err(e),
-        })
+        let a = expectStr(args, 0)?;
+        let b = expectStr(args, 1)?;
+        Ok(Some(VStr(a + b)))
     } else if (name == "strFromBytes") {
-        Some(match (lookup(args, 0), expectInt(args, 1)) {
-            (Some(VMutArray(a, _)), Ok(reqLen)) -> {
-                let cap = arrayLen(a);
-                if (reqLen < 0 || reqLen > cap) {
+        let reqLen = expectInt(args, 1)?;
+        match lookup(args, 0) {
+            Some(VMutArray(a, _)) ->
+                if (reqLen < 0 || reqLen > arrayLen(a)) {
                     Err(InterpRuntimeErr("strFromBytes length out of bounds: " + intToStr(reqLen)))
                 } else {
                     let out = bufNew();
@@ -976,182 +768,102 @@ def evalBuiltinCall(st: InterpState, name: String, args: List Val, retTy: Type):
                         };
                         i <- @i + 1
                     };
-                    Ok(VStr(bufToString(out)))
-                }
-            },
-            (_, Err(e)) -> Err(e),
+                    Ok(Some(VStr(bufToString(out))))
+                },
             _ -> Err(InterpRuntimeErr("strFromBytes expects (MutArray Int, Int)")),
-        })
+        }
     } else if (name == "charToInt") {
-        Some(match lookup(args, 0) {
-            Some(VChar(c)) -> Ok(VInt(c)),
+        match lookup(args, 0) {
+            Some(VChar(c)) -> Ok(Some(VInt(c))),
             _ -> Err(InterpRuntimeErr("charToInt expects Char")),
-        })
-    } else if (name == "intToChar") {
-        Some(match expectInt(args, 0) {
-            Ok(n) -> Ok(VChar(bitAnd(n, 255))),
-            Err(e) -> Err(e),
-        })
-    } else if (name == "intToI32") {
-        Some(match expectInt(args, 0) { Ok(n) -> Ok(VInt(i32ToInt(intToI32(n)))), Err(e) -> Err(e) })
-    } else if (name == "i32ToInt") {
-        Some(match expectInt(args, 0) { Ok(n) -> Ok(VInt(i32ToInt(intToI32(n)))), Err(e) -> Err(e) })
-    } else if (name == "intToI64") {
-        Some(match expectInt(args, 0) { Ok(n) -> Ok(VInt64(intToI64(n))), Err(e) -> Err(e) })
-    } else if (name == "i32ToI64") {
-        Some(match expectInt(args, 0) { Ok(n) -> Ok(VInt64(i32ToI64(intToI32(n)))), Err(e) -> Err(e) })
-    } else if (name == "i64ToInt") {
-        Some(match expectInt64(args, 0) { Ok(n) -> Ok(VInt(i64ToInt(n))), Err(e) -> Err(e) })
-    } else if (name == "i64ToI32") {
-        Some(match expectInt64(args, 0) { Ok(n) -> Ok(VInt(i32ToInt(i64ToI32(n)))), Err(e) -> Err(e) })
-    } else if (name == "i32ToFloat") {
-        Some(match expectInt(args, 0) { Ok(n) -> Ok(VFloat(i32ToFloat(intToI32(n)))), Err(e) -> Err(e) })
-    } else if (name == "floatToI32") {
-        Some(match expectFloat(args, 0) { Ok(f) -> Ok(VInt(i32ToInt(floatToI32(f)))), Err(e) -> Err(e) })
-    } else if (name == "intToFloat") {
-        Some(match expectInt(args, 0) { Ok(n) -> Ok(VFloat(intToFloat(n))), Err(e) -> Err(e) })
-    } else if (name == "floatToInt") {
-        Some(match expectFloat(args, 0) { Ok(f) -> Ok(VInt(floatToInt(f))), Err(e) -> Err(e) })
-    } else if (name == "i64ToFloat") {
-        Some(match expectInt64(args, 0) { Ok(n) -> Ok(VFloat(i64ToFloat(n))), Err(e) -> Err(e) })
-    } else if (name == "floatToI64") {
-        Some(match expectFloat(args, 0) { Ok(f) -> Ok(VInt64(floatToI64(f))), Err(e) -> Err(e) })
-    } else if (name == "floatToF32") {
-        Some(match expectFloat(args, 0) { Ok(f) -> Ok(VFloat32(floatToF32(f))), Err(e) -> Err(e) })
-    } else if (name == "f32ToFloat") {
-        Some(match expectFloat32(args, 0) { Ok(f) -> Ok(VFloat(f32ToFloat(f))), Err(e) -> Err(e) })
-    } else if (name == "intToF32") {
-        Some(match expectInt(args, 0) { Ok(n) -> Ok(VFloat32(intToF32(n))), Err(e) -> Err(e) })
-    } else if (name == "f32ToInt") {
-        Some(match expectFloat32(args, 0) { Ok(f) -> Ok(VInt(f32ToInt(f))), Err(e) -> Err(e) })
-    } else if (name == "floatToBits64") {
-        Some(match expectFloat(args, 0) { Ok(f) -> Ok(VInt64(floatToBits64(f))), Err(e) -> Err(e) })
-    } else if (name == "bits64ToFloat") {
-        Some(match expectInt64(args, 0) { Ok(n) -> Ok(VFloat(bits64ToFloat(n))), Err(e) -> Err(e) })
-    } else if (name == "f32ToBits32") {
-        Some(match expectFloat32(args, 0) { Ok(f) -> Ok(VInt(f32ToBits32(f))), Err(e) -> Err(e) })
-    } else if (name == "bits32ToF32") {
-        Some(match expectInt(args, 0) { Ok(n) -> Ok(VFloat32(bits32ToF32(n))), Err(e) -> Err(e) })
-    } else if (name == "bitAnd") {
-        Some(match (expectInt(args, 0), expectInt(args, 1)) { (Ok(a), Ok(b)) -> Ok(VInt(bitAnd(a, b))), (Err(e), _) -> Err(e), (_, Err(e)) -> Err(e) })
-    } else if (name == "bitOr") {
-        Some(match (expectInt(args, 0), expectInt(args, 1)) { (Ok(a), Ok(b)) -> Ok(VInt(bitOr(a, b))), (Err(e), _) -> Err(e), (_, Err(e)) -> Err(e) })
-    } else if (name == "bitXor") {
-        Some(match (expectInt(args, 0), expectInt(args, 1)) { (Ok(a), Ok(b)) -> Ok(VInt(bitXor(a, b))), (Err(e), _) -> Err(e), (_, Err(e)) -> Err(e) })
-    } else if (name == "bitNot") {
-        Some(match expectInt(args, 0) { Ok(a) -> Ok(VInt(bitNot(a))), Err(e) -> Err(e) })
-    } else if (name == "bitShl") {
-        Some(match (expectInt(args, 0), expectInt(args, 1)) { (Ok(a), Ok(b)) -> Ok(VInt(bitShl(a, b))), (Err(e), _) -> Err(e), (_, Err(e)) -> Err(e) })
-    } else if (name == "bitShr") {
-        Some(match (expectInt(args, 0), expectInt(args, 1)) { (Ok(a), Ok(b)) -> Ok(VInt(bitShr(a, b))), (Err(e), _) -> Err(e), (_, Err(e)) -> Err(e) })
-    } else if (name == "bitUshr") {
-        Some(match (expectInt(args, 0), expectInt(args, 1)) { (Ok(a), Ok(b)) -> Ok(VInt(bitUshr(a, b))), (Err(e), _) -> Err(e), (_, Err(e)) -> Err(e) })
-    } else if (name == "bitPopCount") {
-        Some(match expectInt(args, 0) { Ok(a) -> Ok(VInt(bitPopCount(a))), Err(e) -> Err(e) })
-    } else if (name == "bitCtz") {
-        Some(match expectInt(args, 0) { Ok(a) -> Ok(VInt(bitCtz(a))), Err(e) -> Err(e) })
-    } else if (name == "bitClz") {
-        Some(match expectInt(args, 0) { Ok(a) -> Ok(VInt(bitClz(a))), Err(e) -> Err(e) })
-    } else if (name == "bitAnd64") {
-        Some(match (expectInt64(args, 0), expectInt64(args, 1)) { (Ok(a), Ok(b)) -> Ok(VInt64(bitAnd64(a, b))), (Err(e), _) -> Err(e), (_, Err(e)) -> Err(e) })
-    } else if (name == "bitOr64") {
-        Some(match (expectInt64(args, 0), expectInt64(args, 1)) { (Ok(a), Ok(b)) -> Ok(VInt64(bitOr64(a, b))), (Err(e), _) -> Err(e), (_, Err(e)) -> Err(e) })
-    } else if (name == "bitXor64") {
-        Some(match (expectInt64(args, 0), expectInt64(args, 1)) { (Ok(a), Ok(b)) -> Ok(VInt64(bitXor64(a, b))), (Err(e), _) -> Err(e), (_, Err(e)) -> Err(e) })
-    } else if (name == "bitNot64") {
-        Some(match expectInt64(args, 0) { Ok(a) -> Ok(VInt64(bitNot64(a))), Err(e) -> Err(e) })
-    } else if (name == "bitShl64") {
-        Some(match (expectInt64(args, 0), expectInt(args, 1)) { (Ok(a), Ok(b)) -> Ok(VInt64(bitShl64(a, b))), (Err(e), _) -> Err(e), (_, Err(e)) -> Err(e) })
-    } else if (name == "bitShr64") {
-        Some(match (expectInt64(args, 0), expectInt(args, 1)) { (Ok(a), Ok(b)) -> Ok(VInt64(bitShr64(a, b))), (Err(e), _) -> Err(e), (_, Err(e)) -> Err(e) })
-    } else if (name == "bitUshr64") {
-        Some(match (expectInt64(args, 0), expectInt(args, 1)) { (Ok(a), Ok(b)) -> Ok(VInt64(bitUshr64(a, b))), (Err(e), _) -> Err(e), (_, Err(e)) -> Err(e) })
-    } else if (name == "bitPopCount64") {
-        Some(match expectInt64(args, 0) { Ok(a) -> Ok(VInt(bitPopCount64(a))), Err(e) -> Err(e) })
-    } else if (name == "bitCtz64") {
-        Some(match expectInt64(args, 0) { Ok(a) -> Ok(VInt(bitCtz64(a))), Err(e) -> Err(e) })
-    } else if (name == "bitClz64") {
-        Some(match expectInt64(args, 0) { Ok(a) -> Ok(VInt(bitClz64(a))), Err(e) -> Err(e) })
-    } else if (name == "mathExp") {
-        Some(match expectFloat(args, 0) { Ok(x) -> Ok(VFloat(mathExp(x))), Err(e) -> Err(e) })
-    } else if (name == "mathLog") {
-        Some(match expectFloat(args, 0) { Ok(x) -> Ok(VFloat(mathLog(x))), Err(e) -> Err(e) })
-    } else if (name == "mathSqrt") {
-        Some(match expectFloat(args, 0) { Ok(x) -> Ok(VFloat(mathSqrt(x))), Err(e) -> Err(e) })
-    } else if (name == "mathSin") {
-        Some(match expectFloat(args, 0) { Ok(x) -> Ok(VFloat(mathSin(x))), Err(e) -> Err(e) })
-    } else if (name == "mathCos") {
-        Some(match expectFloat(args, 0) { Ok(x) -> Ok(VFloat(mathCos(x))), Err(e) -> Err(e) })
-    } else if (name == "mathTanh") {
-        Some(match expectFloat(args, 0) { Ok(x) -> Ok(VFloat(mathTanh(x))), Err(e) -> Err(e) })
-    } else if (name == "mathPow") {
-        Some(match (expectFloat(args, 0), expectFloat(args, 1)) { (Ok(a), Ok(b)) -> Ok(VFloat(mathPow(a, b))), (Err(e), _) -> Err(e), (_, Err(e)) -> Err(e) })
-    } else if (name == "mathAbs") {
-        Some(match expectFloat(args, 0) { Ok(x) -> Ok(VFloat(mathAbs(x))), Err(e) -> Err(e) })
-    } else if (name == "mathFloor") {
-        Some(match expectFloat(args, 0) { Ok(x) -> Ok(VFloat(mathFloor(x))), Err(e) -> Err(e) })
-    } else if (name == "mathCeil") {
-        Some(match expectFloat(args, 0) { Ok(x) -> Ok(VFloat(mathCeil(x))), Err(e) -> Err(e) })
-    } else if (name == "mathFma") {
-        Some(match (expectFloat(args, 0), expectFloat(args, 1), expectFloat(args, 2)) {
-            (Ok(a), Ok(b), Ok(c)) -> Ok(VFloat(mathFma(a, b, c))),
-            (Err(e), _, _) -> Err(e), (_, Err(e), _) -> Err(e), (_, _, Err(e)) -> Err(e),
-        })
+        }
+    } else if (name == "intToChar") { Ok(Some(VChar(bitAnd(expectInt(args, 0)?, 255))))
+    } else if (name == "intToI32" || name == "i32ToInt") { Ok(Some(VInt(i32ToInt(intToI32(expectInt(args, 0)?)))))
+    } else if (name == "intToI64") { Ok(Some(VInt64(intToI64(expectInt(args, 0)?))))
+    } else if (name == "i32ToI64") { Ok(Some(VInt64(i32ToI64(intToI32(expectInt(args, 0)?)))))
+    } else if (name == "i64ToInt") { Ok(Some(VInt(i64ToInt(expectInt64(args, 0)?))))
+    } else if (name == "i64ToI32") { Ok(Some(VInt(i32ToInt(i64ToI32(expectInt64(args, 0)?)))))
+    } else if (name == "i32ToFloat") { Ok(Some(VFloat(i32ToFloat(intToI32(expectInt(args, 0)?)))))
+    } else if (name == "floatToI32") { Ok(Some(VInt(i32ToInt(floatToI32(expectFloat(args, 0)?)))))
+    } else if (name == "intToFloat") { Ok(Some(VFloat(intToFloat(expectInt(args, 0)?))))
+    } else if (name == "floatToInt") { Ok(Some(VInt(floatToInt(expectFloat(args, 0)?))))
+    } else if (name == "i64ToFloat") { Ok(Some(VFloat(i64ToFloat(expectInt64(args, 0)?))))
+    } else if (name == "floatToI64") { Ok(Some(VInt64(floatToI64(expectFloat(args, 0)?))))
+    } else if (name == "floatToF32") { Ok(Some(VFloat32(floatToF32(expectFloat(args, 0)?))))
+    } else if (name == "f32ToFloat") { Ok(Some(VFloat(f32ToFloat(expectFloat32(args, 0)?))))
+    } else if (name == "intToF32") { Ok(Some(VFloat32(intToF32(expectInt(args, 0)?))))
+    } else if (name == "f32ToInt") { Ok(Some(VInt(f32ToInt(expectFloat32(args, 0)?))))
+    } else if (name == "floatToBits64") { Ok(Some(VInt64(floatToBits64(expectFloat(args, 0)?))))
+    } else if (name == "bits64ToFloat") { Ok(Some(VFloat(bits64ToFloat(expectInt64(args, 0)?))))
+    } else if (name == "f32ToBits32") { Ok(Some(VInt(f32ToBits32(expectFloat32(args, 0)?))))
+    } else if (name == "bits32ToF32") { Ok(Some(VFloat32(bits32ToF32(expectInt(args, 0)?))))
+    } else if (name == "bitAnd") { Ok(Some(VInt(bitAnd(expectInt(args, 0)?, expectInt(args, 1)?))))
+    } else if (name == "bitOr") { Ok(Some(VInt(bitOr(expectInt(args, 0)?, expectInt(args, 1)?))))
+    } else if (name == "bitXor") { Ok(Some(VInt(bitXor(expectInt(args, 0)?, expectInt(args, 1)?))))
+    } else if (name == "bitNot") { Ok(Some(VInt(bitNot(expectInt(args, 0)?))))
+    } else if (name == "bitShl") { Ok(Some(VInt(bitShl(expectInt(args, 0)?, expectInt(args, 1)?))))
+    } else if (name == "bitShr") { Ok(Some(VInt(bitShr(expectInt(args, 0)?, expectInt(args, 1)?))))
+    } else if (name == "bitUshr") { Ok(Some(VInt(bitUshr(expectInt(args, 0)?, expectInt(args, 1)?))))
+    } else if (name == "bitPopCount") { Ok(Some(VInt(bitPopCount(expectInt(args, 0)?))))
+    } else if (name == "bitCtz") { Ok(Some(VInt(bitCtz(expectInt(args, 0)?))))
+    } else if (name == "bitClz") { Ok(Some(VInt(bitClz(expectInt(args, 0)?))))
+    } else if (name == "bitAnd64") { Ok(Some(VInt64(bitAnd64(expectInt64(args, 0)?, expectInt64(args, 1)?))))
+    } else if (name == "bitOr64") { Ok(Some(VInt64(bitOr64(expectInt64(args, 0)?, expectInt64(args, 1)?))))
+    } else if (name == "bitXor64") { Ok(Some(VInt64(bitXor64(expectInt64(args, 0)?, expectInt64(args, 1)?))))
+    } else if (name == "bitNot64") { Ok(Some(VInt64(bitNot64(expectInt64(args, 0)?))))
+    } else if (name == "bitShl64") { Ok(Some(VInt64(bitShl64(expectInt64(args, 0)?, expectInt(args, 1)?))))
+    } else if (name == "bitShr64") { Ok(Some(VInt64(bitShr64(expectInt64(args, 0)?, expectInt(args, 1)?))))
+    } else if (name == "bitUshr64") { Ok(Some(VInt64(bitUshr64(expectInt64(args, 0)?, expectInt(args, 1)?))))
+    } else if (name == "bitPopCount64") { Ok(Some(VInt(bitPopCount64(expectInt64(args, 0)?))))
+    } else if (name == "bitCtz64") { Ok(Some(VInt(bitCtz64(expectInt64(args, 0)?))))
+    } else if (name == "bitClz64") { Ok(Some(VInt(bitClz64(expectInt64(args, 0)?))))
+    } else if (name == "mathExp") { Ok(Some(VFloat(mathExp(expectFloat(args, 0)?))))
+    } else if (name == "mathLog") { Ok(Some(VFloat(mathLog(expectFloat(args, 0)?))))
+    } else if (name == "mathSqrt") { Ok(Some(VFloat(mathSqrt(expectFloat(args, 0)?))))
+    } else if (name == "mathSin") { Ok(Some(VFloat(mathSin(expectFloat(args, 0)?))))
+    } else if (name == "mathCos") { Ok(Some(VFloat(mathCos(expectFloat(args, 0)?))))
+    } else if (name == "mathTanh") { Ok(Some(VFloat(mathTanh(expectFloat(args, 0)?))))
+    } else if (name == "mathPow") { Ok(Some(VFloat(mathPow(expectFloat(args, 0)?, expectFloat(args, 1)?))))
+    } else if (name == "mathAbs") { Ok(Some(VFloat(mathAbs(expectFloat(args, 0)?))))
+    } else if (name == "mathFloor") { Ok(Some(VFloat(mathFloor(expectFloat(args, 0)?))))
+    } else if (name == "mathCeil") { Ok(Some(VFloat(mathCeil(expectFloat(args, 0)?))))
+    } else if (name == "mathFma") { Ok(Some(VFloat(mathFma(expectFloat(args, 0)?, expectFloat(args, 1)?, expectFloat(args, 2)?))))
     } else if (name == "ptrAllocBytes") {
-        Some(match expectInt(args, 0) {
-            Ok(n) -> if (n < 0) Err(InterpRuntimeErr("ptrAllocBytes negative size")) else Ok(VPtr(Some(ptrAllocBytes(n)))),
-            Err(e) -> Err(e),
-        })
-    } else if (name == "ptrByteAt") {
-        Some(match (expectPtr(args, 0), expectInt(args, 1)) {
-            (Ok(p), Ok(i)) -> Ok(VInt(ptrByteAt(p, i))),
-            (Err(e), _) -> Err(e), (_, Err(e)) -> Err(e),
-        })
-    } else if (name == "ptrReadU32Le") {
-        Some(match (expectPtr(args, 0), expectInt(args, 1)) {
-            (Ok(p), Ok(i)) -> Ok(VInt(ptrReadU32Le(p, i))),
-            (Err(e), _) -> Err(e), (_, Err(e)) -> Err(e),
-        })
-    } else if (name == "ptrSetByte") {
-        Some(match (expectPtr(args, 0), expectInt(args, 1), expectInt(args, 2)) {
-            (Ok(p), Ok(i), Ok(b)) -> { ptrSetByte(p, i, b); Ok(VUnit) },
-            (Err(e), _, _) -> Err(e), (_, Err(e), _) -> Err(e), (_, _, Err(e)) -> Err(e),
-        })
-    } else if (name == "ptrOffset") {
-        Some(match (expectPtr(args, 0), expectInt(args, 1)) {
-            (Ok(p), Ok(n)) -> Ok(VPtr(Some(ptrOffset(p, n)))),
-            (Err(e), _) -> Err(e), (_, Err(e)) -> Err(e),
-        })
+        let n = expectInt(args, 0)?;
+        if (n < 0) Err(InterpRuntimeErr("ptrAllocBytes negative size")) else Ok(Some(VPtr(Some(ptrAllocBytes(n)))))
+    } else if (name == "ptrByteAt") { Ok(Some(VInt(ptrByteAt(expectPtr(args, 0)?, expectInt(args, 1)?))))
+    } else if (name == "ptrReadU32Le") { Ok(Some(VInt(ptrReadU32Le(expectPtr(args, 0)?, expectInt(args, 1)?))))
+    } else if (name == "ptrSetByte") { ptrSetByte(expectPtr(args, 0)?, expectInt(args, 1)?, expectInt(args, 2)?); Ok(Some(VUnit))
+    } else if (name == "ptrOffset") { Ok(Some(VPtr(Some(ptrOffset(expectPtr(args, 0)?, expectInt(args, 1)?)))))
     } else if (name == "ptrCopyFromStr") {
-        Some(match (expectPtr(args, 0), expectInt(args, 1), expectStr(args, 2), expectInt(args, 3)) {
-            (Ok(p), Ok(off), Ok(s), Ok(n)) -> { ptrCopyFromStr(p, off, s, n); Ok(VUnit) },
-            _ -> Err(InterpRuntimeErr("ptrCopyFromStr invalid arguments")),
-        })
+        ptrCopyFromStr(expectPtr(args, 0)?, expectInt(args, 1)?, expectStr(args, 2)?, expectInt(args, 3)?);
+        Ok(Some(VUnit))
     } else if (name == "ptrCopyBytes") {
-        Some(match (expectPtr(args, 0), expectInt(args, 1), expectPtr(args, 2), expectInt(args, 3), expectInt(args, 4)) {
-            (Ok(dst), Ok(doff), Ok(src), Ok(soff), Ok(len)) -> { ptrCopyBytes(dst, doff, src, soff, len); Ok(VUnit) },
-            _ -> Err(InterpRuntimeErr("ptrCopyBytes invalid arguments")),
-        })
-    } else if (name == "ptrSliceToString") {
-        Some(match (expectPtr(args, 0), expectInt(args, 1)) {
-            (Ok(p), Ok(n)) -> Ok(VStr(ptrSliceToString(p, n))),
-            (Err(e), _) -> Err(e), (_, Err(e)) -> Err(e),
-        })
-    } else if (name == "ptrToString") {
-        Some(match expectPtr(args, 0) {
-            Ok(p) -> Ok(VStr(ptrToString(p))),
-            Err(e) -> Err(e),
-        })
-    } else if (name == "panic" || name == "$gs$contract_fail") {
-        Some(match expectStr(args, 0) {
-            Ok(msg) -> Err(InterpRuntimeErr(msg)),
-            Err(e) -> Err(e),
-        })
+        ptrCopyBytes(expectPtr(args, 0)?, expectInt(args, 1)?, expectPtr(args, 2)?, expectInt(args, 3)?, expectInt(args, 4)?);
+        Ok(Some(VUnit))
+    } else if (name == "ptrSliceToString") { Ok(Some(VStr(ptrSliceToString(expectPtr(args, 0)?, expectInt(args, 1)?))))
+    } else if (name == "ptrToString") { Ok(Some(VStr(ptrToString(expectPtr(args, 0)?))))
+    } else if (name == "panic" || name == "$gs$contract_fail") { Err(InterpRuntimeErr(expectStr(args, 0)?))
     } else if (name == "assert" || name == "__gs_requires" || name == "__gs_ensures" || name == "__gs_invariant" || name == "__gs_decreases" || name == "assume") {
-        Some(Ok(VUnit))
+        Ok(Some(VUnit))
     } else if (name == "__blackBox") {
-        Some(match lookup(args, 0) { Some(v) -> Ok(v), None -> Ok(VUnit) })
-    } else None
+        Ok(Some(match lookup(args, 0) { Some(v) -> v, None -> VUnit }))
+    } else Ok(None)
+
+def evalBuiltinCall(st: InterpState, name: String, args: List Val, retTy: Type): Option (Result Val InterpErr) =
+    match evalBuiltinBody(st, name, args, retTy) {
+        Ok(Some(v)) -> Some(Ok(v)),
+        Ok(None) -> None,
+        Err(e) -> Some(Err(e)),
+    }
+
+def allocCStringPtr(s: String): Ptr = {
+    let n = strLen(s);
+    let p = ptrAllocBytes(n + 1);
+    ptrCopyFromStr(p, 0, s, n);
+    ptrSetByte(p, n, 0);
+    p
+}
 
 def evalExternCall(st: InterpState, ext: ExternDef, args: List Val): Result Val InterpErr = {
     let sym = ext.extLink;
@@ -1188,23 +900,13 @@ def evalExternCall(st: InterpState, ext: ExternDef, args: List Val): Result Val 
     } else if (sym == "gs_sys_getenv") {
         let k = expectStr(args, 0)?;
         match getEnv(k) {
-            Some(v) -> {
-                let p = ptrAllocBytes(strLen(v) + 1);
-                ptrCopyFromStr(p, 0, v, strLen(v));
-                ptrSetByte(p, strLen(v), 0);
-                Ok(wrapOptionPtrVal(Some(p)))
-            },
+            Some(v) -> Ok(wrapOptionPtrVal(Some(allocCStringPtr(v)))),
             None -> Ok(wrapOptionPtrVal(None)),
         }
     } else if (sym == "gs_sys_read_file") {
         let p = expectStr(args, 0)?;
         match readFile(p) {
-            Ok(s) -> {
-                let buf = ptrAllocBytes(strLen(s) + 1);
-                ptrCopyFromStr(buf, 0, s, strLen(s));
-                ptrSetByte(buf, strLen(s), 0);
-                Ok(wrapOptionPtrVal(Some(buf)))
-            },
+            Ok(s) -> Ok(wrapOptionPtrVal(Some(allocCStringPtr(s)))),
             Err(_) -> Ok(wrapOptionPtrVal(None)),
         }
     } else if (sym == "gs_sys_write_file") {
@@ -1338,29 +1040,7 @@ def evalTermList(
     st: InterpState,
     locals: List (String, Val),
     ts: List TaggedTerm
-): Result (List Val) InterpErr = {
-    let outRev: Cell (List Val) = cell Nil;
-    let cur = cell ts;
-    let errOpt: Cell (Option InterpErr) = cell None;
-    while (match @cur { Nil -> false, _ -> match @errOpt { None -> true, Some(_) -> false } }) {
-        match @cur {
-            Cons(t, r) -> {
-                match evalTerm(st, locals, t) {
-                    Ok(v) -> {
-                        outRev <- Cons(v, @outRev);
-                        cur <- r
-                    },
-                    Err(e) -> errOpt <- Some(e),
-                }
-            },
-            Nil -> (),
-        }
-    };
-    match @errOpt {
-        Some(e) -> Err(e),
-        None -> Ok(listRev(@outRev)),
-    }
-}
+): Result (List Val) InterpErr = tryMap(ts, t -> evalTerm(st, locals, t))
 
 def bindParams(params: List VarDecl, argVals: List Val, acc: List (String, Val)): List (String, Val) =
     match (params, argVals) {
@@ -1368,26 +1048,19 @@ def bindParams(params: List VarDecl, argVals: List Val, acc: List (String, Val))
         _ -> acc,
     }
 
+def copyMapInto(src: Map String a, dst: Map String a): Void =
+    forEach(mapEntries(src), ((k, v)) -> mapInsert(dst, k, v))
+
 def cloneValMap(m: Map String Val): Map String Val = {
     let out: Map String Val = mapNew();
-    let ks = mapKeys(m);
-    let n = vecLen(ks);
-    let i = cell 0;
-    while (@i < n) {
-        let k = vecGetOr(ks, @i, "");
-        match mapGet(m, k) {
-            Some(v) -> mapInsert(out, k, v),
-            None -> (),
-        };
-        i <- @i + 1
-    };
+    copyMapInto(m, out);
     out
 }
 
 def captureFvs(fvs: List String, locals: List (String, Val), st: InterpState): List (String, Val) = match fvs {
     Nil -> Nil,
     Cons(nm, rest) -> {
-        let v = match lookupLocal(locals, nm) {
+        let v = match assocLookup(locals, nm) {
             Some(lv) -> lv,
             None -> match mapGet(st.isGlobals, nm) {
                 Some(gv) -> gv,
@@ -1400,44 +1073,9 @@ def captureFvs(fvs: List String, locals: List (String, Val), st: InterpState): L
 
 def snapshotFnMap(st: InterpState): Map String FunDef = {
     let out: Map String FunDef = mapNew();
-    let ek = mapKeys(st.isExtraFns);
-    let en = vecLen(ek);
-    let ei = cell 0;
-    while (@ei < en) {
-        let k = vecGetOr(ek, @ei, "");
-        match mapGet(st.isExtraFns, k) {
-            Some(fd) -> mapInsert(out, k, fd),
-            None -> (),
-        };
-        ei <- @ei + 1
-    };
-    let ck = mapKeys(st.isProg.coreFns);
-    let cn = vecLen(ck);
-    let ci = cell 0;
-    while (@ci < cn) {
-        let k = vecGetOr(ck, @ci, "");
-        match mapGet(st.isProg.coreFns, k) {
-            Some(fd) -> mapInsert(out, k, fd),
-            None -> (),
-        };
-        ci <- @ci + 1
-    };
-    match st.isFrozenFns {
-        Some(ff) -> {
-            let fk = mapKeys(ff);
-            let fn2 = vecLen(fk);
-            let fi = cell 0;
-            while (@fi < fn2) {
-                let k = vecGetOr(fk, @fi, "");
-                match mapGet(ff, k) {
-                    Some(fd) -> mapInsert(out, k, fd),
-                    None -> (),
-                };
-                fi <- @fi + 1
-            }
-        },
-        None -> (),
-    };
+    copyMapInto(st.isExtraFns, out);
+    copyMapInto(st.isProg.coreFns, out);
+    match st.isFrozenFns { Some(ff) -> copyMapInto(ff, out), None -> () };
     out
 }
 
@@ -1458,33 +1096,8 @@ def lookupInterpFn(st: InterpState, fnName: String): Option FunDef =
 
 def snapshotExternMap(st: InterpState): Map String ExternDef = {
     let out: Map String ExternDef = mapNew();
-    let ck = mapKeys(st.isProg.coreExterns);
-    let cn = vecLen(ck);
-    let ci = cell 0;
-    while (@ci < cn) {
-        let k = vecGetOr(ck, @ci, "");
-        match mapGet(st.isProg.coreExterns, k) {
-            Some(ex) -> mapInsert(out, k, ex),
-            None -> (),
-        };
-        ci <- @ci + 1
-    };
-    match st.isFrozenExterns {
-        Some(fe) -> {
-            let fk = mapKeys(fe);
-            let fn2 = vecLen(fk);
-            let fi = cell 0;
-            while (@fi < fn2) {
-                let k = vecGetOr(fk, @fi, "");
-                match mapGet(fe, k) {
-                    Some(ex) -> mapInsert(out, k, ex),
-                    None -> (),
-                };
-                fi <- @fi + 1
-            }
-        },
-        None -> (),
-    };
+    copyMapInto(st.isProg.coreExterns, out);
+    match st.isFrozenExterns { Some(fe) -> copyMapInto(fe, out), None -> () };
     out
 }
 
@@ -1510,33 +1123,22 @@ def evalFunDefCall(
         Err(InterpRuntimeErr("stack overflow in interpreter (depth > " + intToStr(st.isMaxDepth) + ")"))
     } else {
         st.isDepth <- d + 1;
-        let callSt = match snapOpt {
-            Some((sg, sf, se)) -> InterpState {
-                isProg: st.isProg,
-                isGlobals: sg,
-                isExtraFns: st.isExtraFns,
-                isFrozenFns: Some(sf),
-                isFrozenExterns: Some(se),
-                isReplMode: st.isReplMode,
-                isCurGen: callGen,
-                isArgs: st.isArgs,
-                isDepth: st.isDepth,
-                isMaxDepth: st.isMaxDepth,
-                isScriptLast: st.isScriptLast,
-            },
-            None -> InterpState {
-                isProg: st.isProg,
-                isGlobals: st.isGlobals,
-                isExtraFns: st.isExtraFns,
-                isFrozenFns: st.isFrozenFns,
-                isFrozenExterns: st.isFrozenExterns,
-                isReplMode: st.isReplMode,
-                isCurGen: callGen,
-                isArgs: st.isArgs,
-                isDepth: st.isDepth,
-                isMaxDepth: st.isMaxDepth,
-                isScriptLast: st.isScriptLast,
-            },
+        let (globs, ffns, fexts) = match snapOpt {
+            Some((sg, sf, se)) -> (sg, Some(sf), Some(se)),
+            None -> (st.isGlobals, st.isFrozenFns, st.isFrozenExterns),
+        };
+        let callSt = InterpState {
+            isProg: st.isProg,
+            isGlobals: globs,
+            isExtraFns: st.isExtraFns,
+            isFrozenFns: ffns,
+            isFrozenExterns: fexts,
+            isReplMode: st.isReplMode,
+            isCurGen: callGen,
+            isArgs: st.isArgs,
+            isDepth: st.isDepth,
+            isMaxDepth: st.isMaxDepth,
+            isScriptLast: st.isScriptLast,
         };
         let frame = bindParams(fd.fnParams, argVals, captured);
         let res = evalTerm(callSt, frame, fd.fnBody);
@@ -1596,7 +1198,7 @@ pub def evalTerm(st: InterpState, locals: List (String, Val), tm: TaggedTerm): R
             LitBool(b) -> Ok(VBool(b)),
             LitUnit -> Ok(VUnit),
         },
-        TmVar(nm) -> match lookupLocal(locals, nm) {
+        TmVar(nm) -> match assocLookup(locals, nm) {
             Some(v) -> Ok(v),
             None -> match mapGet(st.isGlobals, nm) {
                 Some(gv) -> Ok(gv),
@@ -1614,26 +1216,7 @@ pub def evalTerm(st: InterpState, locals: List (String, Val), tm: TaggedTerm): R
             let vs = evalTermList(st, locals, es)?;
             Ok(VTuple(vs))
         },
-        TmBlock(es) -> {
-            let last = cell VUnit;
-            let cur = cell es;
-            let errOpt: Cell (Option InterpErr) = cell None;
-            while (match @cur { Nil -> false, _ -> match @errOpt { None -> true, Some(_) -> false } }) {
-                match @cur {
-                    Cons(e, r) -> {
-                        match evalTerm(st, locals, e) {
-                            Ok(v) -> { last <- v; cur <- r },
-                            Err(err) -> errOpt <- Some(err),
-                        }
-                    },
-                    Nil -> (),
-                }
-            };
-            match @errOpt {
-                Some(e) -> Err(e),
-                None -> Ok(@last),
-            }
-        },
+        TmBlock(es) -> tryFoldl(es, VUnit, (_, e) -> evalTerm(st, locals, e)),
         TmMakeCls(vd, spec, body) -> {
             let capCell: Cell (List (String, Val)) = cell Nil;
             let snap = if (st.isReplMode) Some((cloneValMap(st.isGlobals), snapshotFnMap(st), snapshotExternMap(st))) else None;
@@ -1641,43 +1224,33 @@ pub def evalTerm(st: InterpState, locals: List (String, Val), tm: TaggedTerm): R
             let clsFdOpt = lookupInterpFn(st, spec.clsEntry);
             let staticFvTys =
                 if (st.isReplMode) {
-                    let fvdList = match clsFdOpt {
-                        Some(cfd) -> cfd.fnFvs,
-                        None -> Nil,
-                    };
+                    let fvdList = match clsFdOpt { Some(cfd) -> cfd.fnFvs, None -> Nil };
                     let outRev: Cell (List (String, Type)) = cell Nil;
-                    let cf = cell fvdList;
-                    while (match @cf { Nil -> false, _ -> true }) {
-                        match @cf {
-                            Cons(fvd, rf) -> {
-                                let stTy = schemeBody(fvd.vscm);
-                                let vOpt = lookupLocal(preCap, fvd.vname);
-                                let chosen =
-                                    if (isTypeConcrete(stTy)) {
-                                        match stTy {
-                                            TyVoid -> match vOpt {
-                                                Some(VUnit) -> Some(TyVoid),
-                                                Some(vv) -> valRuntimeTypeOptDepth(st.isProg.coreAdtReg, vv, 0),
-                                                None -> Some(TyVoid),
-                                            },
-                                            _ -> Some(stTy),
-                                        }
-                                    } else match vOpt {
+                    forEach(fvdList, fvd -> {
+                        let stTy = schemeBody(fvd.vscm);
+                        let vOpt = assocLookup(preCap, fvd.vname);
+                        let chosen =
+                            if (isTypeConcrete(stTy)) {
+                                match stTy {
+                                    TyVoid -> match vOpt {
+                                        Some(VUnit) -> Some(TyVoid),
                                         Some(vv) -> valRuntimeTypeOptDepth(st.isProg.coreAdtReg, vv, 0),
-                                        None -> None,
-                                    };
-                                match chosen {
-                                    Some(t) -> outRev <- Cons((fvd.vname, t), @outRev),
-                                    None -> (),
-                                };
-                                cf <- rf
-                            },
-                            Nil -> (),
+                                        None -> Some(TyVoid),
+                                    },
+                                    _ -> Some(stTy),
+                                }
+                            } else match vOpt {
+                                Some(vv) -> valRuntimeTypeOptDepth(st.isProg.coreAdtReg, vv, 0),
+                                None -> None,
+                            };
+                        match chosen {
+                            Some(t) -> outRev <- Cons((fvd.vname, t), @outRev),
+                            None -> (),
                         }
-                    };
+                    });
                     listRev(@outRev)
                 } else Nil;
-            let clsVal = VClosure(spec.clsEntry, lookupInterpFn(st, spec.clsEntry), capCell, snap, st.isCurGen, staticFvTys);
+            let clsVal = VClosure(spec.clsEntry, clsFdOpt, capCell, snap, st.isCurGen, staticFvTys);
             let localsWithSelf = Cons((vd.vname, clsVal), locals);
             capCell <- captureFvs(spec.clsFvs, localsWithSelf, st);
             evalTerm(st, localsWithSelf, body)
@@ -1689,57 +1262,38 @@ pub def evalTerm(st: InterpState, locals: List (String, Val), tm: TaggedTerm): R
                 VClosure(entry, fdOpt, capCell, snapOpt, clsGen, staticFvTys) -> {
                     let specFdOpt =
                         if (st.isReplMode) {
-                            let normEntry = match mapGet(@gMonoReplOrigClosure, entry) {
-                                Some(oc) -> oc,
-                                None -> entry,
-                            };
+                            let normEntry = match mapGet(@gMonoReplOrigClosure, entry) { Some(oc) -> oc, None -> entry };
                             let callSig = mangleArrSig(schemeBody(callee.tscm));
                             let fvTys = match staticFvTys {
                                 Cons(_, _) -> staticFvTys,
                                 Nil -> extractCapturedFvTypes(st.isProg.coreAdtReg, @capCell),
                             };
                             let fvSig = mangleFvTypes(fvTys);
-                            let dispKey = normEntry + "@g" + intToStr(clsGen) + "@" + callSig + "@" + fvSig;
                             let dispMap = @gMonoReplSpecDispatch;
-                            let exactOpt = match mapGet(dispMap, dispKey) {
+                            let genPfx = normEntry + "@g" + intToStr(clsGen) + "@";
+                            let lookupDisp = (sig: String) -> match mapGet(dispMap, genPfx + sig + "@" + fvSig) {
                                 Some(sn) -> Some(sn),
-                                None -> mapGet(dispMap, normEntry + "@g" + intToStr(clsGen) + "@" + callSig + "@"),
+                                None -> mapGet(dispMap, genPfx + sig + "@"),
                             };
-                            let hasErasedParamVoid = paramTypesContainExactVoid(schemeBody(callee.tscm));
-                            let specNameOpt = match exactOpt {
+                            let specNameOpt = match lookupDisp(callSig) {
                                 Some(sn) -> Some(sn),
                                 None ->
-                                    if (hasErasedParamVoid) {
-                                        let ownOpt = mapGet(@gMonoReplClosureOwnSpec, normEntry + "@g" + intToStr(clsGen) + "@" + fvSig);
-                                        match ownOpt {
+                                    if (paramTypesContainExactVoid(schemeBody(callee.tscm))) {
+                                        match mapGet(@gMonoReplClosureOwnSpec, genPfx + fvSig) {
                                             Some(sn) -> Some(sn),
                                             None -> match schemeBody(callee.tscm) {
                                                 TyArr(m, staticPs, retTy) -> {
                                                     let refPsRev: Cell (List Type) = cell Nil;
                                                     let changed = cell false;
-                                                    let cp = cell staticPs;
-                                                    let ca = cell avs;
-                                                    while (match (@cp, @ca) { (Cons(_, _), Cons(_, _)) -> true, _ -> false }) {
-                                                        match (@cp, @ca) {
-                                                            (Cons(sp, rp), Cons(av, ra)) -> {
-                                                                let effP = match valRuntimeTypeOptDepth(st.isProg.coreAdtReg, av, 0) {
-                                                                    Some(rt) -> { changed <- true; rt },
-                                                                    None -> sp,
-                                                                };
-                                                                refPsRev <- Cons(effP, @refPsRev);
-                                                                cp <- rp;
-                                                                ca <- ra
-                                                            },
-                                                            _ -> (),
-                                                        }
-                                                    };
-                                                    if (@changed) {
-                                                        let rtCallSig = mangleArrSig(TyArr(m, listRev(@refPsRev), retTy));
-                                                        match mapGet(dispMap, normEntry + "@g" + intToStr(clsGen) + "@" + rtCallSig + "@" + fvSig) {
-                                                            Some(sn) -> Some(sn),
-                                                            None -> mapGet(dispMap, normEntry + "@g" + intToStr(clsGen) + "@" + rtCallSig + "@"),
-                                                        }
-                                                    } else None
+                                                    eachZippedIndexed(staticPs, avs, (_, sp, av) -> {
+                                                        let effP = match valRuntimeTypeOptDepth(st.isProg.coreAdtReg, av, 0) {
+                                                            Some(rt) -> { changed <- true; rt },
+                                                            None -> sp,
+                                                        };
+                                                        refPsRev <- Cons(effP, @refPsRev)
+                                                    });
+                                                    if (@changed) lookupDisp(mangleArrSig(TyArr(m, listRev(@refPsRev), retTy)))
+                                                    else None
                                                 },
                                                 _ -> None,
                                             },
@@ -1833,32 +1387,14 @@ pub def evalTerm(st: InterpState, locals: List (String, Val), tm: TaggedTerm): R
         },
     }
 
-pub def initInterpGlobals(st: InterpState): Result Void InterpErr = {
-    let cur = cell st.isProg.coreGlobals;
-    let errOpt: Cell (Option InterpErr) = cell None;
-    while (match @cur { Nil -> false, _ -> match @errOpt { None -> true, Some(_) -> false } }) {
-        match @cur {
-            Cons(g, r) -> {
-                if (mapContains(st.isGlobals, g.gvName)) {
-                    cur <- r
-                } else {
-                    match evalTerm(st, Nil, g.gvInit) {
-                        Ok(v) -> {
-                            mapInsert(st.isGlobals, g.gvName, v);
-                            cur <- r
-                        },
-                        Err(e) -> errOpt <- Some(e),
-                    }
-                }
-            },
-            Nil -> (),
-        }
-    };
-    match @errOpt {
-        Some(e) -> Err(e),
-        None -> Ok(()),
-    }
-}
+pub def initInterpGlobals(st: InterpState): Result Void InterpErr =
+    tryForEach(st.isProg.coreGlobals, g ->
+        if (mapContains(st.isGlobals, g.gvName)) Ok(())
+        else {
+            let v = evalTerm(st, Nil, g.gvInit)?;
+            mapInsert(st.isGlobals, g.gvName, v);
+            Ok(())
+        })
 
 pub def sortCtorsByPrio(xs: List (String, Int)): List (String, Int) = match xs {
     Nil -> Nil,
@@ -1874,25 +1410,11 @@ def insertCtorSorted(x: (String, Int), xs: List (String, Int)): List (String, In
     },
 }
 
-pub def runInterpCtors(st: InterpState): Result Void InterpErr = {
-    let cur = cell (sortCtorsByPrio(st.isProg.coreCtors));
-    let errOpt: Cell (Option InterpErr) = cell None;
-    while (match @cur { Nil -> false, _ -> match @errOpt { None -> true, Some(_) -> false } }) {
-        match @cur {
-            Cons((ctorName, _), r) -> {
-                match evalFnCall(st, ctorName, Nil, Nil) {
-                    Ok(_) -> cur <- r,
-                    Err(e) -> errOpt <- Some(e),
-                }
-            },
-            Nil -> (),
-        }
-    };
-    match @errOpt {
-        Some(e) -> Err(e),
-        None -> Ok(()),
-    }
-}
+pub def runInterpCtors(st: InterpState): Result Void InterpErr =
+    tryForEach(sortCtorsByPrio(st.isProg.coreCtors), ((ctorName, _)) -> {
+        let _ = evalFnCall(st, ctorName, Nil, Nil)?;
+        Ok(())
+    })
 
 def interpExternSymSupported(sym: String): Bool =
     sym == "gs_sys_fd_write" || sym == "gs_pipe_read" || sym == "gs_sys_stdin_read"
@@ -1920,6 +1442,8 @@ def interpBuiltinNameSupported(name: String): Bool =
     || name == "arrayFreeze" || name == "immArrayLen" || name == "immArrayGet"
     || name == "strLen" || name == "strByteAt" || name == "strSlice" || name == "strConcat"
     || name == "strFromBytes" || name == "charToInt" || name == "intToChar"
+    || name == "intToI32" || name == "i32ToInt" || name == "i32ToI64"
+    || name == "i64ToI32" || name == "i32ToFloat" || name == "floatToI32"
     || name == "intToI64" || name == "i64ToInt" || name == "intToFloat" || name == "floatToInt"
     || name == "i64ToFloat" || name == "floatToI64" || name == "floatToF32" || name == "f32ToFloat"
     || name == "intToF32" || name == "f32ToInt" || name == "floatToBits64" || name == "bits64ToFloat"
@@ -2007,16 +1531,7 @@ pub def interpCheckProgramSupported(prog: CoreProgram): Option String = {
             queue <- Cons(ctorName, @queue)
         }
     });
-    let cg = cell prog.coreGlobals;
-    while (match @unsup { None -> true, Some(_) -> false } && match @cg { Nil -> false, _ -> true }) {
-        match @cg {
-            Cons(g, r) -> {
-                unsup <- checkTermSupportedReachable(prog, g.gvInit, visited, queue);
-                cg <- r
-            },
-            Nil -> (),
-        }
-    };
+    unsup <- findMap(prog.coreGlobals, g -> checkTermSupportedReachable(prog, g.gvInit, visited, queue));
     while (match @unsup { None -> true, Some(_) -> false } && match @queue { Nil -> false, _ -> true }) {
         match @queue {
             Cons(fnName, rest) -> {
@@ -2116,6 +1631,21 @@ def collectListVal(v: Val, limit: Int): Option (List Val, Bool) = {
     else None
 }
 
+def formatSeqDepth(adtReg: Map String AdtInfo, n: Int, getAt: Int -> Val, depth: Int): String = {
+    let cap = if (n > 32) 32 else n;
+    let b = bufNew();
+    bufPushStr(b, "#[");
+    let i = cell 0;
+    while (@i < cap) {
+        if (@i > 0) bufPushStr(b, ", ");
+        bufPushStr(b, formatValDepth(adtReg, getAt(@i), depth + 1));
+        i <- @i + 1
+    };
+    if (n > cap) bufPushStr(b, ", ...");
+    bufPushByte(b, 93);
+    bufToString(b)
+}
+
 def formatValDepth(adtReg: Map String AdtInfo, v: Val, depth: Int): String =
     if (depth > 8) "..."
     else match v {
@@ -2128,71 +1658,23 @@ def formatValDepth(adtReg: Map String AdtInfo, v: Val, depth: Int): String =
         VBool(false) -> "false",
         VChar(c) -> escapeCharForRepl(c),
         VStr(s) -> escapeStrForRepl(s),
-        VTuple(vs) -> {
-            let b = bufNew();
-            bufPushByte(b, 40);
-            let first = cell true;
-            forEach(vs, x -> {
-                if (!@first) bufPushStr(b, ", ") else first <- false;
-                bufPushStr(b, formatValDepth(adtReg, x, depth + 1))
-            });
-            bufPushByte(b, 41);
-            bufToString(b)
-        },
+        VTuple(vs) -> "(" + strJoin(listMap(vs, x -> formatValDepth(adtReg, x, depth + 1)), ", ") + ")",
         VCell(c) -> "Cell(" + formatValDepth(adtReg, @c, depth + 1) + ")",
-        VMutArray(a, _) -> {
-            let n = arrayLen(a);
-            let cap = if (n > 32) 32 else n;
-            let b = bufNew();
-            bufPushStr(b, "#[");
-            let i = cell 0;
-            while (@i < cap) {
-                if (@i > 0) bufPushStr(b, ", ");
-                bufPushStr(b, formatValDepth(adtReg, arrayGet(a, @i), depth + 1));
-                i <- @i + 1
-            };
-            if (n > cap) bufPushStr(b, ", ...");
-            bufPushByte(b, 93);
-            bufToString(b)
-        },
-        VImmArray(a) -> {
-            let n = immArrayLen(a);
-            let cap = if (n > 32) 32 else n;
-            let b = bufNew();
-            bufPushStr(b, "#[");
-            let i = cell 0;
-            while (@i < cap) {
-                if (@i > 0) bufPushStr(b, ", ");
-                bufPushStr(b, formatValDepth(adtReg, immArrayGet(a, @i), depth + 1));
-                i <- @i + 1
-            };
-            if (n > cap) bufPushStr(b, ", ...");
-            bufPushByte(b, 93);
-            bufToString(b)
-        },
+        VMutArray(a, _) -> formatSeqDepth(adtReg, arrayLen(a), i -> arrayGet(a, i), depth),
+        VImmArray(a) -> formatSeqDepth(adtReg, immArrayLen(a), i -> immArrayGet(a, i), depth),
         VClosure(nm, _, _, _, _, _) -> "<fn " + nm + ">",
         VPtr(None) -> "null",
         VPtr(Some(_)) -> "<ptr>",
         VData(adtName, tag, fields) ->
             if (adtName == "List") {
                 match collectListVal(v, 32) {
-                    Some((items, trunc)) -> {
-                        let b = bufNew();
-                        bufPushByte(b, 91);
-                        let first = cell true;
-                        forEach(items, x -> {
-                            if (!@first) bufPushStr(b, ", ") else first <- false;
-                            bufPushStr(b, formatValDepth(adtReg, x, depth + 1))
-                        });
-                        if (trunc) bufPushStr(b, ", ...");
-                        bufPushByte(b, 93);
-                        bufToString(b)
-                    },
+                    Some((items, trunc)) ->
+                        "[" + strJoin(listMap(items, x -> formatValDepth(adtReg, x, depth + 1)), ", ") + (if (trunc) ", ..." else "") + "]",
                     None -> "<List>",
                 }
             } else {
                 let (ctorName, fieldNamesOpt) = match mapGet(adtReg, adtName) {
-                    Some(ainfo) -> match findVariantByTagInterp(ainfo.variants, tag) {
+                    Some(ainfo) -> match findVariantByTag(ainfo.variants, tag) {
                         Some(vi) -> (shortCtorDisplay(vi.vname), vi.fieldNames),
                         None -> (adtName + "#" + intToStr(tag), None),
                     },
@@ -2204,34 +1686,14 @@ def formatValDepth(adtReg: Map String AdtInfo, v: Val, depth: Int): String =
                         Some(fnames) -> {
                             let b = bufNew();
                             bufPushStr(b, ctorName + " { ");
-                            let first = cell true;
-                            let cn = cell fnames;
-                            let cv = cell fields;
-                            while (match (@cn, @cv) { (Cons(_, _), Cons(_, _)) -> true, _ -> false }) {
-                                match (@cn, @cv) {
-                                    (Cons(fnm, rn), Cons(fv, rv)) -> {
-                                        if (!@first) bufPushStr(b, ", ") else first <- false;
-                                        bufPushStr(b, fnm + ": " + formatValDepth(adtReg, fv, depth + 1));
-                                        cn <- rn;
-                                        cv <- rv
-                                    },
-                                    _ -> (),
-                                }
-                            };
+                            eachZippedIndexed(fnames, fields, (i, fnm, fv) -> {
+                                if (i > 0) bufPushStr(b, ", ");
+                                bufPushStr(b, fnm + ": " + formatValDepth(adtReg, fv, depth + 1))
+                            });
                             bufPushStr(b, " }");
                             bufToString(b)
                         },
-                        None -> {
-                            let b = bufNew();
-                            bufPushStr(b, ctorName + "(");
-                            let first = cell true;
-                            forEach(fields, fv -> {
-                                if (!@first) bufPushStr(b, ", ") else first <- false;
-                                bufPushStr(b, formatValDepth(adtReg, fv, depth + 1))
-                            });
-                            bufPushByte(b, 41);
-                            bufToString(b)
-                        },
+                        None -> ctorName + "(" + strJoin(listMap(fields, fv -> formatValDepth(adtReg, fv, depth + 1)), ", ") + ")",
                     },
                 }
             },

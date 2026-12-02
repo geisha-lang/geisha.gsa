@@ -1,0 +1,261 @@
+// Shared Cross-Backend Helpers (`codegen.shared`)
+//
+// Plain data types and functions shared by the LLVM IR, JS, WasmGC, and interpreter backends.
+
+use std.control.{Foldable, Lookup, forEach, lookup}
+use std.option.{Option, Some, None}
+use std.list.{listRev, listMap}
+use std.map.{Map, mapNew, mapGet, mapInsert, mapContains}
+use std.buf.{bufNew, bufPushStr, bufPushByte, bufToString}
+use std.str.{strStartsWith}
+use diag.{hexDigitUpperByte}
+use ast.{Type, TyVoid, TyVar, TyCon, TyComp, ScmMono, LitUnit, emptySpan}
+use infer.{VariantInfo, AdtInfo, applyExplicitSubst}
+use core.{TaggedTerm, MkTerm, TmLit, CoreProgram, extractTypeArgs}
+
+// ============================================================================
+// String, List, & Association Helpers
+// ============================================================================
+
+pub def strLastIndexOfByte(s: String, target: Int): Int = {
+    let i = cell (strLen(s) - 1);
+    let found = cell (-1);
+    while (@i >= 0 && @found < 0) {
+        let k = @i;
+        if (strByteAt(s, k) == target) found <- k;
+        i <- k - 1
+    };
+    @found
+}
+
+pub def stripModPrefix(s: String): String = {
+    let d = strLastIndexOfByte(s, 46);
+    if (d >= 0) strSlice(s, d + 1, strLen(s)) else s
+}
+
+pub def assocLookup(xs: List (String, a), key: String): Option a = match xs {
+    Nil -> None,
+    Cons((k, v), rest) -> if (k == key) Some(v) else assocLookup(rest, key),
+}
+
+pub def eachListIndexed(xs: List a, f: (Int, a) -> Void): Void = {
+    let idx = cell 0;
+    forEach(xs, x -> {
+        let i = @idx;
+        f(i, x);
+        idx <- i + 1
+    })
+}
+
+pub def eachZippedIndexed(xs: List a, ys: List b, f: (Int, a, b) -> Void): Void = {
+    let rec = (i: Int, as_: List a, bs: List b) -> match (as_, bs) {
+        (Cons(x, rx), Cons(y, ry)) -> { f(i, x, y); rec(i + 1, rx, ry) },
+        _ -> (),
+    };
+    rec(0, xs, ys)
+}
+
+// ============================================================================
+// Core IR & Type Query Helpers
+// ============================================================================
+
+pub def isVoidTy(ty: Type): Bool = match ty {
+    TyVoid -> true,
+    TyCon(n) -> n == "Void",
+    _ -> false,
+}
+
+pub def tyConName(ty: Type): String = match ty {
+    TyCon(n) -> n,
+    TyComp(b, _) -> tyConName(b),
+    _ -> "",
+}
+
+pub def substTypeList(ts: List Type, sub: Map String Type): List Type =
+    listMap(ts, (t: Type) -> applyExplicitSubst(t, sub))
+
+pub def nthArgTerm(args: List TaggedTerm, idx: Int): TaggedTerm = match lookup(args, idx) {
+    Some(h) -> h,
+    None -> MkTerm { tspan: emptySpan(), tscm: ScmMono(TyVoid), tnode: TmLit(LitUnit) },
+}
+
+pub def findVariantByTag(vs: List VariantInfo, tag: Int): Option VariantInfo = match vs {
+    Nil -> None,
+    Cons(v, r) -> if (v.tag == tag) Some(v) else findVariantByTag(r, tag),
+}
+
+pub def findAdtByCtorName(ctorName: String): String =
+    if (ctorName == "Cons" || ctorName == "Nil") "List"
+    else if (ctorName == "Some" || ctorName == "None") "std.option.Option"
+    else if (ctorName == "Ok" || ctorName == "Err") "std.result.Result"
+    else ""
+
+pub def extractAdtNameAndArgs(adtReg: Map String AdtInfo, ty: Type, ctorHint: String): (String, List Type) = match ty {
+    TyCon(n) ->
+        if (mapContains(adtReg, n)) (n, Nil)
+        else (findAdtByCtorName(ctorHint), Nil),
+    TyComp(_, _) -> {
+        let base = tyConName(ty);
+        if (mapContains(adtReg, base)) (base, extractTypeArgs(ty))
+        else (findAdtByCtorName(ctorHint), extractTypeArgs(ty))
+    },
+    _ -> (findAdtByCtorName(ctorHint), Nil),
+}
+
+// ============================================================================
+// Unified SIMD Vector Shape Descriptor
+// ============================================================================
+
+// `ssElemKind`: 0=I8, 1=U8, 2=I16, 3=U16, 4=I32/Int32, 5=U32, 6=I64/Int/Int64, 7=U64, 8=F32/Float32, 9=F64/Float
+pub data SimdShape {
+    ssLanes: Int,
+    ssElemBytes: Int,
+    ssTotalBytes: Int,
+    ssElemKind: Int,
+    ssUnsigned: Bool,
+    ssFloat: Bool,
+    ssSpecTag: String,
+}
+
+pub def parseSimdShape(ty: Type): Option SimdShape = match ty {
+    TyComp(TyComp(TyCon(rawSimd), TyCon(rawLane)), TyCon(rawElem)) ->
+        if (stripModPrefix(rawSimd) != "Simd") None
+        else {
+            let ln = stripModPrefix(rawLane);
+            let en = stripModPrefix(rawElem);
+            let lanes =
+                if (ln == "L2") 2
+                else if (ln == "L4") 4
+                else if (ln == "L8") 8
+                else if (ln == "L16") 16
+                else if (ln == "L32") 32
+                else 0;
+            let (ek, eb, isUns, isFlt, spTag) =
+                if (en == "I8") (0, 1, false, false, "i8")
+                else if (en == "U8") (1, 1, true, false, "u8")
+                else if (en == "I16") (2, 2, false, false, "i16")
+                else if (en == "U16") (3, 2, true, false, "u16")
+                else if (en == "I32" || en == "Int32") (4, 4, false, false, "i32")
+                else if (en == "U32") (5, 4, true, false, "u32")
+                else if (en == "Int" || en == "Int64" || en == "I64") (6, 8, false, false, "i64")
+                else if (en == "U64") (7, 8, true, false, "u64")
+                else if (en == "Float32" || en == "F32") (8, 4, false, true, "f32")
+                else if (en == "Float" || en == "F64") (9, 8, false, true, "f64")
+                else (-1, 0, false, false, "");
+            let total = lanes * eb;
+            if (lanes > 0 && ek >= 0 && (total == 16 || total == 32)) {
+                Some(SimdShape {
+                    ssLanes: lanes,
+                    ssElemBytes: eb,
+                    ssTotalBytes: total,
+                    ssElemKind: ek,
+                    ssUnsigned: isUns,
+                    ssFloat: isFlt,
+                    ssSpecTag: spTag,
+                })
+            } else None
+        },
+    _ -> None,
+}
+
+// ============================================================================
+// Unified Nullable-Pointer Niche Detection (`Option Ptr` / 2-variant Ptr Sum)
+// ============================================================================
+
+pub data NullNicheInfo {
+    nnAdtName: String,
+    nnTypeArgs: List Type,
+    nnEmptyTag: Int,
+    nnSomeTag: Int,
+    nnSomeVariant: VariantInfo,
+}
+
+def lookupTypeParam(tps: List String, targs: List Type, target: String): Option Type =
+    match (tps, targs) {
+        (Cons(tp, rtp), Cons(ta, rta)) ->
+            if (tp == target) Some(ta) else lookupTypeParam(rtp, rta, target),
+        _ -> None,
+    }
+
+def isPtrSingleField(ts: List Type, tps: List String, targs: List Type): Bool = match ts {
+    Cons(TyCon("Ptr"), Nil) -> true,
+    Cons(TyVar(v), Nil) -> match lookupTypeParam(tps, targs, v) {
+        Some(TyCon("Ptr")) -> true,
+        _ -> false,
+    },
+    _ -> false,
+}
+
+pub def findNullNicheInAdt(adtName: String, ainfo: AdtInfo, targs: List Type): Option NullNicheInfo =
+    if (ainfo.isCStruct) None
+    else match ainfo.variants {
+        Cons(v0, Cons(v1, Nil)) ->
+            if (match v0.fieldTypes { Nil -> true, _ -> false } && isPtrSingleField(v1.fieldTypes, ainfo.typeParams, targs))
+                Some(NullNicheInfo { nnAdtName: adtName, nnTypeArgs: targs, nnEmptyTag: v0.tag, nnSomeTag: v1.tag, nnSomeVariant: v1 })
+            else if (match v1.fieldTypes { Nil -> true, _ -> false } && isPtrSingleField(v0.fieldTypes, ainfo.typeParams, targs))
+                Some(NullNicheInfo { nnAdtName: adtName, nnTypeArgs: targs, nnEmptyTag: v1.tag, nnSomeTag: v0.tag, nnSomeVariant: v0 })
+            else None,
+        _ -> None,
+    }
+
+pub def findNullNicheByName(adtReg: Map String AdtInfo, adtName: String, targs: List Type): Option NullNicheInfo =
+    match mapGet(adtReg, adtName) {
+        Some(ai) -> findNullNicheInAdt(adtName, ai, targs),
+        None -> None,
+    }
+
+pub def findNullNiche(adtReg: Map String AdtInfo, ty: Type): Option NullNicheInfo = {
+    let adtName = tyConName(ty);
+    if (strLen(adtName) == 0) None
+    else findNullNicheByName(adtReg, adtName, extractTypeArgs(ty))
+}
+
+// ============================================================================
+// JS / WasmGC Export Discovery & JS String Literal Escaping
+// ============================================================================
+
+pub def collectExportPairs(prog: CoreProgram, cliExports: List String): List (String, String) = {
+    let seen: Map String Bool = mapNew();
+    let accRev: Cell (List (String, String)) = cell Nil;
+    let pushPair = (fnName: String, expName: String) -> {
+        if (mapContains(prog.coreFns, fnName) && !mapContains(seen, expName)) {
+            mapInsert(seen, expName, true);
+            accRev <- Cons((fnName, expName), @accRev)
+        }
+    };
+    forEach(prog.coreCExports, ((fnName, expName)) -> pushPair(fnName, expName));
+    forEach(cliExports, nm -> {
+        let (fnName, expName) =
+            if (strStartsWith(nm, "$root.")) (nm, strSlice(nm, 6, strLen(nm)))
+            else if (mapContains(prog.coreFns, nm)) (nm, nm)
+            else if (mapContains(prog.coreFns, "$root." + nm)) ("$root." + nm, nm)
+            else (nm, nm);
+        pushPair(fnName, expName)
+    });
+    listRev(@accRev)
+}
+
+pub def jsStringLit(s: String): String = {
+    let b = bufNew();
+    bufPushByte(b, 34);
+    let n = strLen(s);
+    let i = cell 0;
+    while (@i < n) {
+        let ch = strByteAt(s, @i) & 255;
+        if (ch == 34) bufPushStr(b, "\\\"")
+        else if (ch == 92) bufPushStr(b, "\\\\")
+        else if (ch == 10) bufPushStr(b, "\\n")
+        else if (ch == 13) bufPushStr(b, "\\r")
+        else if (ch == 9) bufPushStr(b, "\\t")
+        else if (ch < 32 || ch == 127) {
+            bufPushStr(b, "\\x");
+            bufPushByte(b, hexDigitUpperByte((ch >>> 4) & 15));
+            bufPushByte(b, hexDigitUpperByte(ch & 15))
+        } else {
+            bufPushByte(b, ch)
+        };
+        i <- @i + 1
+    };
+    bufPushByte(b, 34);
+    bufToString(b)
+}
