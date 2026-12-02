@@ -6,23 +6,23 @@
 // - Minimal Version Selection (MVS) reading `git show <ref>:geisha.toml` from bare treeless clones
 // - Content-addressed global store (`~/.geisha/cache/p/<name>-<ver>-<sha256_12>/`) & `geisha.lock`
 
-use std.control.{Foldable, forEach, foldl, any, tryForEach, tryMap}
+use std.control.{forEach, foldl, any, findMap, tryForEach, tryMap}
 use std.option.{Option, Some, None, mapOption}
 use std.result.{Result, Ok, Err}
 use std.list.{listRev, listAppend, listLen, listMap, listFilter}
 use std.str.{
-    intToStr, strStartsWith, strEndsWith, strTrim, strSplitChar, strJoin,
+    intToStr, strStartsWith, strEndsWith, strContains, strTrim, strSplitChar,
     strIndexOfByte, parseInt
 }
+use std.char.{isAlphaNumByte, isIdentContByte, isSpaceByte}
 use std.buf.{bufNew, bufPushByte, bufPushStr, bufToString}
 use std.path.{isAbsPath, pathJoin, pathDirname, pathBasename, pathStem}
 use std.map.{Map, mapNew, mapGet, mapInsert, mapContains}
 use std.sha256.{sha256New, sha256Update, sha256FinishHex, sha256Hex}
-use std.codec.{Value, VNull, VBool, VInt, VStr, VArr, VObj}
+use std.codec.{Value, VBool, VInt, VStr, VArr, VObj}
 use toml.{parse as tomlParse, stringify as tomlStringify}
-use sys.env.{getEnv}
+use sys.env.{getEnv, hostOs}
 use sys.fs.{fileExists, isDir, mkdirAll, readDir, readFile, writeFile, removeFile, renameFile, removeDirAll}
-use sys.io.eprintLn
 use sys.proc.{ExitStatus, Exited, Signaled, command, cmdCwd, cmdEnv, run as procRun, spawn as procSpawn, childWait}
 use ast.{
     sortUniqueStrings, listContainsStr, addUniqueStr
@@ -30,14 +30,12 @@ use ast.{
 use loader.{PkgSpec, MkPkgSpec}
 
 extern "gs_sys_getpid" def c_raw_pkg_getpid(): Int32
-extern "gs_sys_fopen" def c_pkg_fopen(path: String, mode: String): Option Ptr
-extern "fgetc" def c_raw_pkg_fgetc(fp: Ptr): Int32
-extern "fclose" def c_raw_pkg_fclose(fp: Ptr): Int32
-def c_getpid(): Int = i32ToInt(c_raw_pkg_getpid())
-def c_pkg_fgetc(fp: Ptr): Int = i32ToInt(c_raw_pkg_fgetc(fp))
-def c_pkg_fclose(fp: Ptr): Int = i32ToInt(c_raw_pkg_fclose(fp))
 extern "gs_sys_realpath" def c_realpath(path: String): Option Ptr
 extern "free" def c_free(ptr: Ptr): Void
+
+pub def currentPid(): Int = i32ToInt(c_raw_pkg_getpid())
+
+def fail(msg: String): Result a String = Err(msg)
 
 // ============================================================================
 // Data Structures
@@ -328,7 +326,7 @@ def runCmdStatus(program: String, args: List String, cwdOpt: Option String): Int
 def gitCapture(args: List String, noPrompt: Bool): Result String String =
     runCmdCapture(
         "git",
-        if (pkgHostOs() == "windows") Cons("-c", Cons("core.longpaths=true", args)) else args,
+        if (hostOs() == "windows") Cons("-c", Cons("core.longpaths=true", args)) else args,
         if (noPrompt) [("GIT_TERMINAL_PROMPT", "0")] else Nil,
         None
     )
@@ -451,10 +449,8 @@ def majorCompatLine(ver: String): String = match parseSemVerTuple(ver) {
 // TOML Manifest (`geisha.toml`) & Lockfile (`geisha.lock`) Parsing / Encoding
 // ============================================================================
 
-pub def lookupVal(fs: List (String, Value), k: String): Option Value = match fs {
-    Nil -> None,
-    Cons((fk, fv), r) -> if (fk == k) Some(fv) else lookupVal(r, k),
-}
+pub def lookupVal(fs: List (String, Value), k: String): Option Value =
+    findMap(fs, pair -> { let (fk, fv) = pair; if (fk == k) Some(fv) else None })
 
 pub def asStrOpt(vOpt: Option Value): Option String = match vOpt {
     Some(VStr(s)) -> Some(s),
@@ -482,31 +478,18 @@ def optFieldAlt(fs: List (String, Value), kSnake: String, kKebab: String): Optio
         None -> lookupVal(fs, kKebab),
     }
 
-extern "gs_sys_host_os" def c_pkg_host_os(): Option Ptr
-
-def pkgHostOs(): String = match c_pkg_host_os() {
-    None -> "posix",
-    Some(p) -> ptrToString(p),
-}
-
 def pkgExeExt(): String =
-    if (pkgHostOs() == "windows") ".exe" else ""
+    if (hostOs() == "windows") ".exe" else ""
 
-def splitWsTokens(s: String): List String = {
+pub def splitWsTokens(s: String): List String = {
     let n = strLen(s);
     let acc = cell Nil;
     let i = cell 0;
     while (@i < n) {
-        while (@i < n && (strByteAt(s, @i) == 32 || strByteAt(s, @i) == 9 || strByteAt(s, @i) == 10 || strByteAt(s, @i) == 13)) {
-            i <- @i + 1
-        };
+        while (@i < n && isSpaceByte(strByteAt(s, @i))) { i <- @i + 1 };
         let start = @i;
-        while (@i < n && strByteAt(s, @i) != 32 && strByteAt(s, @i) != 9 && strByteAt(s, @i) != 10 && strByteAt(s, @i) != 13) {
-            i <- @i + 1
-        };
-        if (@i > start) {
-            acc <- Cons(strSlice(s, start, @i), @acc)
-        }
+        while (@i < n && !isSpaceByte(strByteAt(s, @i))) { i <- @i + 1 };
+        if (@i > start) { acc <- Cons(strSlice(s, start, @i), @acc) }
     };
     listRev(@acc)
 }
@@ -522,7 +505,7 @@ def isOkResult(r: Result String String): Bool = match r {
 }
 
 def toolExistsOnHost(toolName: String): Bool =
-    if (pkgHostOs() == "windows") {
+    if (hostOs() == "windows") {
         isOkResult(runCmdCapture("where", [toolName], Nil, None))
     } else {
         isOkResult(runCmdCapture("/bin/sh", ["-c", "command -v " + shellQuote(toolName)], Nil, None))
@@ -531,7 +514,7 @@ def toolExistsOnHost(toolName: String): Bool =
 def evalWhenPredicates(rfs: List (String, Value)): Bool = {
     let osOk = match asStrOpt(lookupVal(rfs, "os")) {
         None -> true,
-        Some(wantOs) -> pkgHostOs() == wantOs,
+        Some(wantOs) -> hostOs() == wantOs,
     };
     let toolOk =
         if (!osOk) false
@@ -583,9 +566,6 @@ def parseAppleBundleCfgValue(vOpt: Option Value): Result AppleBundleCfg String =
     Some(_) -> Err("expected '[target.<name>]' to be a TOML table"),
 }
 
-def returnTargetCfgErr(msg: String): Result (Option String) String = Err(msg)
-def returnTargetCfgBoolErr(msg: String): Result (Option Bool) String = Err(msg)
-
 def parseTargetCfgValue(vOpt: Option Value): Result TargetCfg String = match vOpt {
     None -> Ok(emptyTargetCfg()),
     Some(VObj(fs)) -> {
@@ -595,7 +575,7 @@ def parseTargetCfgValue(vOpt: Option Value): Result TargetCfg String = match vOp
         let fwFlgs = frameworksToFlags("-framework", asStrList(lookupVal(fs, "frameworks"))?);
         let wfwFlgs = frameworksToFlags("-weak_framework", asStrList(optFieldAlt(fs, "weak_frameworks", "weak-frameworks"))?);
         let lFlgs = cell listAppend(baseLFlgs, listAppend(fwFlgs, wfwFlgs));
-        let extraUnits: Cell (List NativeUnit) = cell Nil;
+        let extraUnitsRev: Cell (List NativeUnit) = cell Nil;
         let exps = asStrList(lookupVal(fs, "exports"))?;
         let webAs = asStrList(optFieldAlt(fs, "web_assets", "web-assets"))?;
         let ownsM = asBoolOr(optFieldAlt(fs, "owns_main", "owns-main"), false);
@@ -603,12 +583,12 @@ def parseTargetCfgValue(vOpt: Option Value): Result TargetCfg String = match vOp
         let optLvl = match asStrOpt(lookupVal(fs, "opt")) {
             Some(lvl) ->
                 if (lvl == "0" || lvl == "1" || lvl == "2" || lvl == "3" || lvl == "s" || lvl == "z") Some(lvl)
-                else returnTargetCfgErr("invalid '[target.*]' opt '" + lvl + "' (expected \"0\", \"1\", \"2\", \"3\", \"s\", or \"z\")")?,
+                else fail("invalid '[target.*]' opt '" + lvl + "' (expected \"0\", \"1\", \"2\", \"3\", \"s\", or \"z\")")?,
             None -> None,
         };
         let stripFlag: Option Bool = match lookupVal(fs, "strip") {
             Some(VBool(b)) -> Some(b),
-            Some(_) -> returnTargetCfgBoolErr("expected '[target.*]' field 'strip' to be a boolean")?,
+            Some(_) -> fail("expected '[target.*]' field 'strip' to be a boolean")?,
             None -> None,
         };
         let slimRt = asBoolOr(optFieldAlt(fs, "slim_runtime", "slim-runtime"), false);
@@ -639,11 +619,11 @@ def parseTargetCfgValue(vOpt: Option Value): Result TargetCfg String = match vOp
                     match asStrOpt(lookupVal(rfs, "compiler")) {
                         Some(comp) -> match rSrcs {
                             Nil -> cFlgs <- listAppend(@cFlgs, rCFlgs),
-                            _ -> extraUnits <- listAppend(@extraUnits, [MkNativeUnit {
+                            _ -> extraUnitsRev <- Cons(MkNativeUnit {
                                 nuCompiler: comp,
                                 nuSources: rSrcs,
                                 nuFlags: listAppend(rDefs, rCFlgs),
-                            }]),
+                            }, @extraUnitsRev),
                         },
                         None -> {
                             cSrcs <- listAppend(@cSrcs, rSrcs);
@@ -661,7 +641,7 @@ def parseTargetCfgValue(vOpt: Option Value): Result TargetCfg String = match vOp
             tcCSources: @cSrcs,
             tcCFlags: @cFlgs,
             tcLinkFlags: @lFlgs,
-            tcExtraUnits: @extraUnits,
+            tcExtraUnits: listRev(@extraUnitsRev),
             tcExports: exps,
             tcWebAssets: webAs,
             tcOwnsMain: ownsM,
@@ -780,7 +760,7 @@ pub def parseManifestToml(raw: String, fallbackName: String): Result Manifest St
                     (nc, wc, wgc, jc, mc, ic, mb, ib)
                 },
                 None -> (emptyTargetCfg(), emptyTargetCfg(), emptyTargetCfg(), emptyTargetCfg(), emptyTargetCfg(), emptyTargetCfg(), emptyAppleBundleCfg(), emptyAppleBundleCfg()),
-                Some(_) -> returnManifestErr("expected '[target]' to be a TOML table")?,
+                Some(_) -> fail("expected '[target]' to be a TOML table")?,
             };
             Ok(MkManifest {
                 mfName: name,
@@ -804,8 +784,6 @@ pub def parseManifestToml(raw: String, fallbackName: String): Result Manifest St
         _ -> Err("expected TOML root object"),
     }
 }
-
-def returnManifestErr(msg: String): Result (TargetCfg, TargetCfg, TargetCfg, TargetCfg, TargetCfg, TargetCfg, AppleBundleCfg, AppleBundleCfg) String = Err(msg)
 
 def parseOptStrArr(vOpt: Option Value): List String = match vOpt {
     Some(VArr(items)) -> foldl(items, Nil, (acc, v) -> match v {
@@ -867,22 +845,19 @@ pub def parseLockfileToml(raw: String): Result (List LockEntry) String = {
 
 pub def formatLockfileToml(entries: List LockEntry): String = {
     let items = listMap(entries, (e: LockEntry) -> {
-        let fs = cell [("name", VStr(e.leName)), ("url", VStr(e.leUrl))];
+        let fsRev = cell [("url", VStr(e.leUrl)), ("name", VStr(e.leName))];
         if (strLen(e.leRawUrl) > 0) {
-            fs <- listAppend(@fs, [("raw_url", VStr(e.leRawUrl))]);
+            fsRev <- Cons(("raw_url", VStr(e.leRawUrl)), @fsRev);
             match e.leRawFrom {
                 Nil -> (),
-                scopes -> fs <- listAppend(@fs, [("raw_from", strListToVArr(sortUniqueStrings(scopes)))]),
+                scopes -> fsRev <- Cons(("raw_from", strListToVArr(sortUniqueStrings(scopes))), @fsRev),
             }
         };
         if (strLen(e.leSubdir) > 0) {
-            fs <- listAppend(@fs, [("subdir", VStr(e.leSubdir))])
+            fsRev <- Cons(("subdir", VStr(e.leSubdir)), @fsRev)
         };
-        VObj(listAppend(@fs, [
-            ("version", VStr(e.leVersion)),
-            ("rev", VStr(e.leRev)),
-            ("sha256", VStr(e.leSha256))
-        ]))
+        fsRev <- Cons(("sha256", VStr(e.leSha256)), Cons(("rev", VStr(e.leRev)), Cons(("version", VStr(e.leVersion)), @fsRev)));
+        VObj(listRev(@fsRev))
     });
     let header = "# Auto-generated by geisha — DO NOT EDIT MANUALLY.\n";
     let body = tomlStringify(VObj([("version", VInt(intToI64(2))), ("pkg", VArr(items))]));
@@ -902,9 +877,7 @@ def sanitizeSlug(s: String): String = {
     let i = cell 0;
     while (@i < n) {
         let c = strByteAt(s, @i);
-        let isAlnum = (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122);
-        if (isAlnum || c == 45 || c == 95) bufPushByte(b, c)
-        else bufPushByte(b, 95);
+        bufPushByte(b, if (isAlphaNumByte(c) || c == 45 || c == 95) c else 95);
         i <- @i + 1
     };
     bufToString(b)
@@ -924,19 +897,20 @@ pub def sanitizeIdentAlias(raw: String): String = {
     bufToString(b)
 }
 
-def winSlashNorm(s: String): String =
-    if (pkgHostOs() != "windows") s
-    else {
-        let n = strLen(s);
-        let b = bufNew();
-        let i = cell 0;
-        while (@i < n) {
-            let c = strByteAt(s, @i);
-            bufPushByte(b, if (c == 92) 47 else c);
-            i <- @i + 1
-        };
-        bufToString(b)
-    }
+def slashNormAll(s: String): String = {
+    let n = strLen(s);
+    let b = bufNew();
+    let i = cell 0;
+    while (@i < n) {
+        let c = strByteAt(s, @i);
+        bufPushByte(b, if (c == 92) 47 else c);
+        i <- @i + 1
+    };
+    bufToString(b)
+}
+
+pub def winSlashNorm(s: String): String =
+    if (hostOs() != "windows") s else slashNormAll(s)
 
 def hexNibbleVal(c: Int): Int =
     if (c >= 48 && c <= 57) c - 48
@@ -990,50 +964,43 @@ def pctEncodeFileUriPath(s: String): String = {
     bufToString(b)
 }
 
-def slashNormAll(s: String): String = {
-    let n = strLen(s);
-    let b = bufNew();
-    let i = cell 0;
-    while (@i < n) {
-        let c = strByteAt(s, @i);
-        bufPushByte(b, if (c == 92) 47 else c);
-        i <- @i + 1
-    };
-    bufToString(b)
+def localPathToFileSpec(localP: String): (String, String) = {
+    let ap = winSlashNorm(absPath(localP));
+    let urlPfx = if (strLen(ap) >= 2 && strByteAt(ap, 1) == 58) "file:///" else "file://";
+    (urlPfx + pctEncodeFileUriPath(ap), ap)
+}
+
+def normalizeFileUriBody(isRooted: Bool, body: String): (String, String) =
+    if (isRooted) {
+        let localP =
+            if (hostOs() == "windows" && strLen(body) >= 3 && strByteAt(body, 0) == 47 && strByteAt(body, 2) == 58)
+                strSlice(body, 1, strLen(body))
+            else body;
+        localPathToFileSpec(localP)
+    } else if (hostOs() == "windows" && strLen(body) >= 2 && strByteAt(body, 1) == 58) {
+        localPathToFileSpec(body)
+    } else {
+        // UNC / remote-authority file URI: `file://server/share/repo` -> preserve authority
+        let uncNorm = slashNormAll(body);
+        ("file://" + pctEncodeFileUriPath(uncNorm), "//" + uncNorm)
+    }
+
+def parseFileUriParts(s: String): (Bool, String) = {
+    let afterScheme = strSlice(s, 7, strLen(s));
+    let isLocalhost = strStartsWith(afterScheme, "localhost/");
+    let isRooted = strStartsWith(afterScheme, "/") || isLocalhost;
+    let rawBody = if (isLocalhost) strSlice(afterScheme, 9, strLen(afterScheme)) else afterScheme;
+    (isRooted, rawBody)
 }
 
 // Returns `(canonicalUrlKey, gitCloneUrl)`
 pub def normalizeGitSpec(rawSpec: String): Result (String, String) String = {
     let s = strTrim(rawSpec);
     if (strStartsWith(s, "file://")) {
-        let afterScheme = strSlice(s, 7, strLen(s));
-        let isLocalhost = strStartsWith(afterScheme, "localhost/");
-        let isRooted = strStartsWith(afterScheme, "/") || isLocalhost;
-        if (isRooted) {
-            let rootedRaw = if (isLocalhost) strSlice(afterScheme, 9, strLen(afterScheme)) else afterScheme;
-            let decoded = pctDecodeUri(rootedRaw);
-            let localP =
-                if (pkgHostOs() == "windows" && strLen(decoded) >= 3 && strByteAt(decoded, 0) == 47 && strByteAt(decoded, 2) == 58) {
-                    strSlice(decoded, 1, strLen(decoded))
-                } else decoded;
-            let ap = winSlashNorm(absPath(localP));
-            let urlPfx = if (strLen(ap) >= 2 && strByteAt(ap, 1) == 58) "file:///" else "file://";
-            Ok((urlPfx + pctEncodeFileUriPath(ap), ap))
-        } else {
-            let decoded = pctDecodeUri(afterScheme);
-            if (pkgHostOs() == "windows" && strLen(decoded) >= 2 && strByteAt(decoded, 1) == 58) {
-                let ap = winSlashNorm(absPath(decoded));
-                Ok(("file:///" + pctEncodeFileUriPath(ap), ap))
-            } else {
-                // UNC / remote-authority file URI: `file://server/share/repo` -> preserve authority
-                let uncNorm = slashNormAll(decoded);
-                Ok(("file://" + pctEncodeFileUriPath(uncNorm), "//" + uncNorm))
-            }
-        }
+        let (isRooted, rawBody) = parseFileUriParts(s);
+        Ok(normalizeFileUriBody(isRooted, pctDecodeUri(rawBody)))
     } else if (isAbsPath(s) || strStartsWith(s, "./") || strStartsWith(s, "../")) {
-        let ap = winSlashNorm(absPath(s));
-        let urlPfx = if (strLen(ap) >= 2 && strByteAt(ap, 1) == 58) "file:///" else "file://";
-        Ok((urlPfx + pctEncodeFileUriPath(ap), ap))
+        Ok(localPathToFileSpec(s))
     } else if (strStartsWith(s, "git@")) {
         // e.g. `git@github.com:geisha-lang/crema.git`
         let afterAt = strSlice(s, 4, strLen(s));
@@ -1159,56 +1126,48 @@ def bareDirOriginMatches(dir: String, cloneUrl: String): Bool =
         Err(_) -> false,
     }
 
-def disambigBareRepoDir(canonUrl: String, cloneUrl: String): String = {
-    let rawSlug = sanitizeSlug(canonUrl);
-    let slug = if (strLen(rawSlug) > 32) strSlice(rawSlug, strLen(rawSlug) - 32, strLen(rawSlug)) else rawSlug;
-    let dh12 = strSlice(sha256Hex(canonUrl + "\n" + winSlashNorm(cloneUrl)), 0, 12);
-    pathJoin(pathJoin(geishaHomeDir(), "git/db"), slug + "-d" + dh12 + ".git")
-}
-
-def findExistingBareRepoFor(canonUrl: String, cloneUrl: String): Option String = {
+def bareRepoSlugAndDir(canonUrl: String): (String, String, String, String, String) = {
     let rawSlug = sanitizeSlug(canonUrl);
     let slug = if (strLen(rawSlug) > 32) strSlice(rawSlug, strLen(rawSlug) - 32, strLen(rawSlug)) else rawSlug;
     let h12 = strSlice(sha256Hex(canonUrl), 0, 12);
     let dbRoot = pathJoin(geishaHomeDir(), "git/db");
-    let dbDir = pathJoin(dbRoot, slug + "-" + h12 + ".git");
+    (rawSlug, slug, dbRoot, pathJoin(dbRoot, slug + "-" + h12 + ".git"), pathJoin(dbRoot, rawSlug + "-" + h12 + ".git"))
+}
+
+def disambigBareRepoDir(canonUrl: String, cloneUrl: String): String = {
+    let (_, slug, dbRoot, _, _) = bareRepoSlugAndDir(canonUrl);
+    let dh12 = strSlice(sha256Hex(canonUrl + "\n" + winSlashNorm(cloneUrl)), 0, 12);
+    pathJoin(dbRoot, slug + "-d" + dh12 + ".git")
+}
+
+def findExistingBareRepoFor(canonUrl: String, cloneUrl: String): Option String = {
+    let (rawSlug, slug, dbRoot, dbDir, legacyDbDir) = bareRepoSlugAndDir(canonUrl);
     let disambigDir = disambigBareRepoDir(canonUrl, cloneUrl);
-    let legacyDbDir = pathJoin(dbRoot, rawSlug + "-" + h12 + ".git");
     let isFileUrl = strStartsWith(canonUrl, "file://");
-    let dbOk = isDir(dbDir) && (!isFileUrl || bareDirOriginMatches(dbDir, cloneUrl));
-    if (dbOk) Some(dbDir)
-    else if (isFileUrl && isDir(disambigDir) && bareDirOriginMatches(disambigDir, cloneUrl)) Some(disambigDir)
-    else {
-        let legacyDbOk =
-            rawSlug != slug && isDir(legacyDbDir)
-            && (!isFileUrl || bareDirOriginMatches(legacyDbDir, cloneUrl));
-        if (legacyDbOk) Some(legacyDbDir)
-        else match legacyUnencodedFileUrl(canonUrl, cloneUrl) {
-            Some(rawUrl) -> {
-                let uSlug = sanitizeSlug(rawUrl);
-                let uH12 = strSlice(sha256Hex(rawUrl), 0, 12);
-                let uDir = pathJoin(dbRoot, uSlug + "-" + uH12 + ".git");
-                if (isDir(uDir) && bareDirOriginMatches(uDir, cloneUrl)) Some(uDir) else None
-            },
-            None -> None,
-        }
+    let dirOk = (d: String) -> isDir(d) && (!isFileUrl || bareDirOriginMatches(d, cloneUrl));
+    if (dirOk(dbDir)) Some(dbDir)
+    else if (isFileUrl && dirOk(disambigDir)) Some(disambigDir)
+    else if (rawSlug != slug && dirOk(legacyDbDir)) Some(legacyDbDir)
+    else match legacyUnencodedFileUrl(canonUrl, cloneUrl) {
+        Some(rawUrl) -> {
+            let uSlug = sanitizeSlug(rawUrl);
+            let uH12 = strSlice(sha256Hex(rawUrl), 0, 12);
+            let uDir = pathJoin(dbRoot, uSlug + "-" + uH12 + ".git");
+            if (isDir(uDir) && bareDirOriginMatches(uDir, cloneUrl)) Some(uDir) else None
+        },
+        None -> None,
     }
 }
 
-def ensureBareRepo(canonUrl: String, cloneUrl: String): Result String String = {
+def ensureBareRepo(canonUrl: String, cloneUrl: String): Result String String =
     match findExistingBareRepoFor(canonUrl, cloneUrl) {
         Some(existingDir) -> {
             let _ = gitCapture(["-C", existingDir, "remote", "set-url", "origin", cloneUrl], false);
             Ok(existingDir)
         },
         None -> {
-            let rawSlug = sanitizeSlug(canonUrl);
-            let slug = if (strLen(rawSlug) > 32) strSlice(rawSlug, strLen(rawSlug) - 32, strLen(rawSlug)) else rawSlug;
-            let h12 = strSlice(sha256Hex(canonUrl), 0, 12);
-            let dbDir = pathJoin(pathJoin(geishaHomeDir(), "git/db"), slug + "-" + h12 + ".git");
-            let targetDir =
-                if (!isDir(dbDir)) dbDir
-                else disambigBareRepoDir(canonUrl, cloneUrl);
+            let (_, _, _, dbDir, _) = bareRepoSlugAndDir(canonUrl);
+            let targetDir = if (!isDir(dbDir)) dbDir else disambigBareRepoDir(canonUrl, cloneUrl);
             if (!isDir(targetDir)) {
                 mkdirAll(targetDir)?;
                 let _ = gitCapture(["init", "--bare", "--quiet", targetDir], false)?;
@@ -1222,7 +1181,6 @@ def ensureBareRepo(canonUrl: String, cloneUrl: String): Result String String = {
             }
         },
     }
-}
 
 def bareHasCommit(dbDir: String, rev: String): Bool =
     if (strLen(rev) < 7) false
@@ -1320,26 +1278,21 @@ def findLockEntry(
     subdir: String,
     minVerOpt: Option String,
     exactRevOpt: Option String
-): Option LockEntry = match locks {
-    Nil -> None,
-    Cons(le, rest) -> {
-        let expectedUrl =
-            if (le.lePctEncoded || !strStartsWith(canonUrl, "file://")) canonUrl
-            else legacyRawFileUrlFor(canonUrl, cloneUrl);
-        if (le.leUrl == expectedUrl && le.leSubdir == subdir) {
-            let okMatch = match exactRevOpt {
-                Some(rv) -> le.leRev == rv || strStartsWith(le.leRev, rv),
-                None -> match minVerOpt {
-                    Some(mv) ->
-                        majorCompatLine(le.leVersion) == majorCompatLine(mv)
-                        && cmpSemVer(le.leVersion, mv) >= 0,
-                    None -> true,
-                },
-            };
-            if (okMatch) Some(le) else findLockEntry(rest, canonUrl, cloneUrl, subdir, minVerOpt, exactRevOpt)
-        } else findLockEntry(rest, canonUrl, cloneUrl, subdir, minVerOpt, exactRevOpt)
-    },
-}
+): Option LockEntry = findMap(locks, (le: LockEntry) -> {
+    let expectedUrl =
+        if (le.lePctEncoded || !strStartsWith(canonUrl, "file://")) canonUrl
+        else legacyRawFileUrlFor(canonUrl, cloneUrl);
+    if (le.leUrl == expectedUrl && le.leSubdir == subdir) {
+        let okMatch = match exactRevOpt {
+            Some(rv) -> le.leRev == rv || strStartsWith(le.leRev, rv),
+            None -> match minVerOpt {
+                Some(mv) -> majorCompatLine(le.leVersion) == majorCompatLine(mv) && cmpSemVer(le.leVersion, mv) >= 0,
+                None -> true,
+            },
+        };
+        if (okMatch) Some(le) else None
+    } else None
+})
 
 def cacheDirNameFor(name: String, ver: String, rev: String, sha256Str: String): String = {
     let verTag = if (ver != "" && ver != "0.0.0") ver else strSlice(rev, 0, 8);
@@ -1392,7 +1345,7 @@ def materializeCachedTree(
             cmdSeqCounter <- seq;
             let tmpDir = pathJoin(geishaHomeDir(), "tmp");
             let _ = mkdirAll(tmpDir);
-            let stageName = "stage_" + intToStr(c_getpid()) + "_" + intToStr(seq);
+            let stageName = "stage_" + intToStr(currentPid()) + "_" + intToStr(seq);
             let stageTarName = stageName + ".tar";
             let stageDir = pathJoin(tmpDir, stageName);
             let stageTar = pathJoin(tmpDir, stageTarName);
@@ -1421,7 +1374,7 @@ def materializeCachedTree(
                         Ok(s) -> s,
                         Err(he) -> {
                             let _ = removeDirAll(stageDir);
-                            returnMatErr(he)?
+                            fail(he)?
                         },
                     };
                     match expectedShaOpt {
@@ -1459,8 +1412,6 @@ def materializeCachedTree(
     }
 }
 
-def returnMatErr(msg: String): Result String String = Err(msg)
-
 // ============================================================================
 // Dependency Graph Resolution (MVS + Local Overrides + Lockfile Sync)
 // ============================================================================
@@ -1482,12 +1433,10 @@ data MvsNode {
     },
 }
 
-def findOverride(overrides: List DepDecl, alias: String, canonUrl: String): Option DepDecl = match overrides {
-    Nil -> None,
-    Cons(ov, r) ->
-        if (ov.depAlias == alias || (canonUrl != "" && ov.depAlias == canonUrl)) Some(ov)
-        else findOverride(r, alias, canonUrl),
-}
+def findOverride(overrides: List DepDecl, alias: String, canonUrl: String): Option DepDecl =
+    findMap(overrides, (ov: DepDecl) ->
+        if (ov.depAlias == alias || (canonUrl != "" && ov.depAlias == canonUrl)) Some(ov) else None
+    )
 
 def detectPkgSrcDirs(pkgRoot: String, mf: Manifest, fallbackAlias: String): List String = {
     let explicitSrc = pathJoin(pkgRoot, mf.mfSrcDir);
@@ -1596,42 +1545,17 @@ def normalizeLegacyRawFileSpec(rawSpec: String): Option (String, String) = {
     let s = strTrim(rawSpec);
     if (!strStartsWith(s, "file://")) None
     else {
-        let afterScheme = strSlice(s, 7, strLen(s));
-        let isLocalhost = strStartsWith(afterScheme, "localhost/");
-        let isRooted = strStartsWith(afterScheme, "/") || isLocalhost;
-        let rawBody = if (isLocalhost) strSlice(afterScheme, 9, strLen(afterScheme)) else afterScheme;
+        let (isRooted, rawBody) = parseFileUriParts(s);
         if (pctDecodeUri(rawBody) == rawBody) None
-        else if (isRooted) {
-            let localP =
-                if (pkgHostOs() == "windows" && strLen(rawBody) >= 3 && strByteAt(rawBody, 0) == 47 && strByteAt(rawBody, 2) == 58) {
-                    strSlice(rawBody, 1, strLen(rawBody))
-                } else rawBody;
-            let ap = winSlashNorm(absPath(localP));
-            let urlPfx = if (strLen(ap) >= 2 && strByteAt(ap, 1) == 58) "file:///" else "file://";
-            Some((urlPfx + pctEncodeFileUriPath(ap), ap))
-        } else if (pkgHostOs() == "windows" && strLen(rawBody) >= 2 && strByteAt(rawBody, 1) == 58) {
-            let ap = winSlashNorm(absPath(rawBody));
-            Some(("file:///" + pctEncodeFileUriPath(ap), ap))
-        } else {
-            let uncNorm = slashNormAll(rawBody);
-            Some(("file://" + pctEncodeFileUriPath(uncNorm), "//" + uncNorm))
-        }
+        else Some(normalizeFileUriBody(isRooted, rawBody))
     }
 }
 
-def hasLegacyV1LockForUrl(locks: List LockEntry, url: String, subdir: String): Bool = match locks {
-    Nil -> false,
-    Cons(le, rest) ->
-        if (!le.lePctEncoded && le.leUrl == url && le.leSubdir == subdir) true
-        else hasLegacyV1LockForUrl(rest, url, subdir),
-}
+def hasLegacyV1LockForUrl(locks: List LockEntry, url: String, subdir: String): Bool =
+    any(locks, (le: LockEntry) -> !le.lePctEncoded && le.leUrl == url && le.leSubdir == subdir)
 
-def hasV2LockForRawUrl(locks: List LockEntry, rawUrl: String, subdir: String, scopeKey: String): Bool = match locks {
-    Nil -> false,
-    Cons(le, rest) ->
-        if (le.lePctEncoded && le.leRawUrl == rawUrl && le.leSubdir == subdir && listContainsStr(le.leRawFrom, scopeKey)) true
-        else hasV2LockForRawUrl(rest, rawUrl, subdir, scopeKey),
-}
+def hasV2LockForRawUrl(locks: List LockEntry, rawUrl: String, subdir: String, scopeKey: String): Bool =
+    any(locks, (le: LockEntry) -> le.lePctEncoded && le.leRawUrl == rawUrl && le.leSubdir == subdir && listContainsStr(le.leRawFrom, scopeKey))
 
 def resolveDepCoordinate(
     ownerDir: String,
@@ -1823,7 +1747,7 @@ def resolveProjectGraphWithExcl(
     let (rootMf, overrides, existingLocks) = loadProjectManifestAndOverrides(projectDir)?;
 
     let nodesMap: Map String MvsNode = mapNew();
-    let nodeOrder: Cell (List String) = cell Nil;
+    let nodeOrderRev: Cell (List String) = cell Nil;
     let queue: Cell (List (String, String, DepDecl)) = cell listMap(rootMf.mfDeps, d -> (projectDir, "", d));
     // Direct `(ownerNodeKey, alias -> targetNodeKey)` bindings
     let edgeBindings: Map String (List (String, String)) = mapNew();
@@ -1871,7 +1795,7 @@ def resolveProjectGraphWithExcl(
                                         Err(me) -> errOpt <- Some(me),
                                         Ok(lmf) -> {
                                             if (!mapContains(nodesMap, nodeKey)) {
-                                                nodeOrder <- listAppend(@nodeOrder, [nodeKey])
+                                                nodeOrderRev <- Cons(nodeKey, @nodeOrderRev)
                                             };
                                             mapInsert(nodesMap, nodeKey, MkMvsNode {
                                                 mnKey: nodeKey,
@@ -1909,7 +1833,7 @@ def resolveProjectGraphWithExcl(
                                         Err(re) -> errOpt <- Some(re),
                                         Ok((rVer, rRev, expShaOpt, dmf)) -> {
                                             if (!mapContains(nodesMap, nodeKey)) {
-                                                nodeOrder <- listAppend(@nodeOrder, [nodeKey])
+                                                nodeOrderRev <- Cons(nodeKey, @nodeOrderRev)
                                             };
                                             let prevScopes = match mapGet(nodesMap, nodeKey) {
                                                 Some(ex) -> ex.mnRawFrom,
@@ -1972,11 +1896,13 @@ def resolveProjectGraphWithExcl(
 
     checkOptErr(@errOpt)?;
 
+    let nodeOrder = listRev(@nodeOrderRev);
+
     // Assign clean deterministic `pkgId`s (use `mnName` when unique, else `mnName + "_" + idx`)
     let usedIds: Map String Bool = mapNew();
     let nodeToPkgId: Map String String = mapNew();
     let idSeq = cell 1;
-    forEach(@nodeOrder, nk -> forEach(mapGet(nodesMap, nk), (mn: MvsNode) -> {
+    forEach(nodeOrder, nk -> forEach(mapGet(nodesMap, nk), (mn: MvsNode) -> {
         let baseId = sanitizeIdentAlias(mn.mnName);
         let pid =
             if (!mapContains(usedIds, baseId) && baseId != "" && baseId != "std" && baseId != "sys") baseId
@@ -1989,28 +1915,26 @@ def resolveProjectGraphWithExcl(
         mapInsert(nodeToPkgId, nk, pid)
     }));
 
-    let translateEdges = (rawEdges: List (String, String)) -> {
-        let rev = cell Nil;
-        forEach(rawEdges, entry -> {
+    let translateEdges = (rawEdges: List (String, String)) ->
+        listRev(foldl(rawEdges, Nil, (acc, entry) -> {
             let (alias, targetNk) = entry;
-            forEach(mapGet(nodeToPkgId, targetNk), tPid -> rev <- Cons((alias, tPid), @rev))
-        });
-        listRev(@rev)
-    };
+            match mapGet(nodeToPkgId, targetNk) {
+                Some(tPid) -> Cons((alias, tPid), acc),
+                None -> acc,
+            }
+        }));
 
     // Materialize every remote node into `~/.geisha/cache/p/...` and assemble `List ResolvedPkg` + `List LockEntry`
     let resolvedRev: Cell (List ResolvedPkg) = cell Nil;
     let newLocksRev: Cell (List LockEntry) = cell Nil;
-    let hasLocalOverride = cell false;
 
-    tryForEach(@nodeOrder, nk -> match mapGet(nodesMap, nk) {
+    tryForEach(nodeOrder, nk -> match mapGet(nodesMap, nk) {
         None -> Ok(()),
         Some(mn) -> {
             let pid = match mapGet(nodeToPkgId, nk) { Some(p) -> p, None -> mn.mnName };
             let pkgDeps = match mapGet(edgeBindings, nk) { Some(es) -> translateEdges(es), None -> Nil };
             match mn.mnLocalDir {
                 Some(ldir) -> {
-                    hasLocalOverride <- true;
                     resolvedRev <- Cons(MkResolvedPkg {
                         rpId: pid,
                         rpName: mn.mnName,
@@ -2174,7 +2098,7 @@ def mergeTargetConfigsFor(
         // Preserve link flag order (e.g. `-framework Cocoa -framework QuartzCore` repeats `-framework`!)
         lFlgs <- listAppend(@lFlgs, resolvePkgTargetFlags(baseDir, tc.tcLinkFlags));
         extraUnits <- listAppend(@extraUnits, listMap(tc.tcExtraUnits, (u: NativeUnit) -> MkNativeUnit {
-            nuCompiler: if ((std.str.strContains(u.nuCompiler, "/") || std.str.strContains(u.nuCompiler, "\\")) && !isAbsPath(u.nuCompiler))
+            nuCompiler: if ((strContains(u.nuCompiler, "/") || strContains(u.nuCompiler, "\\")) && !isAbsPath(u.nuCompiler))
                 pathJoin(baseDir, u.nuCompiler)
             else u.nuCompiler,
             nuSources: resolveRelList(baseDir, u.nuSources),
@@ -2326,11 +2250,22 @@ pub def cmdInit(args: List String): Result Void String = {
     }
 }
 
+def requireProjectRoot(hintMsg: String): Result String String = match findProjectRoot(".") {
+    Some(d) -> Ok(d),
+    None -> Err(hintMsg),
+}
+
+def patchOrFallbackToml(rawToml: String, depKey: String, newLineOpt: Option String, fallbackVal: Value): String =
+    match patchDepsTableText(rawToml, depKey, newLineOpt) {
+        Some(patched) -> match tomlParse(patched) {
+            Ok(_) -> patched,
+            Err(_) -> tomlStringify(fallbackVal),
+        },
+        None -> tomlStringify(fallbackVal),
+    }
+
 pub def cmdAdd(args: List String): Result Void String = {
-    let projDir = match findProjectRoot(".") {
-        Some(d) -> d,
-        None -> returnMatErr("no geisha.toml found in current or parent directories (run 'geisha init' first)")?,
-    };
+    let projDir = requireProjectRoot("no geisha.toml found in current or parent directories (run 'geisha init' first)")?;
 
     let specOpt: Cell (Option String) = cell None;
     let verOpt: Cell (Option String) = cell None;
@@ -2341,69 +2276,34 @@ pub def cmdAdd(args: List String): Result Void String = {
     let errOpt: Cell (Option String) = cell None;
 
     let cur = cell args;
+    let takeArg = (dst: Cell (Option String), rest: List String, msg: String, f: String -> String) -> match rest {
+        Cons(v, r2) -> { dst <- Some(f(v)); cur <- r2 },
+        Nil -> errOpt <- Some(msg),
+    };
     while (match @cur { Nil -> false, _ -> match @errOpt { None -> true, Some(_) -> false } }) {
         match @cur {
-            Cons(a, r) -> {
-                if (a == "--version" || a == "-v") {
-                    match r {
-                        Cons(v, r2) -> { verOpt <- Some(stripLeadingV(v)); cur <- r2 },
-                        Nil -> errOpt <- Some("missing value after '" + a + "'"),
-                    }
-                } else if (a == "--rev" || a == "--tag") {
-                    match r {
-                        Cons(rv, r2) -> { revOpt <- Some(rv); cur <- r2 },
-                        Nil -> errOpt <- Some("missing value after '" + a + "'"),
-                    }
-                } else if (a == "--path") {
-                    match r {
-                        Cons(p, r2) -> { pathOpt <- Some(p); cur <- r2 },
-                        Nil -> errOpt <- Some("missing directory after '--path'"),
-                    }
-                } else if (a == "--subdir") {
-                    match r {
-                        Cons(sd, r2) -> { subdirOpt <- Some(sd); cur <- r2 },
-                        Nil -> errOpt <- Some("missing value after '--subdir'"),
-                    }
-                } else if (a == "--as") {
-                    match r {
-                        Cons(al, r2) -> { aliasOpt <- Some(al); cur <- r2 },
-                        Nil -> errOpt <- Some("missing alias after '--as'"),
-                    }
-                } else if (strStartsWith(a, "-")) {
-                    errOpt <- Some("unknown option for 'geisha add': " + a)
-                } else {
-                    specOpt <- Some(a);
-                    cur <- r
-                }
-            },
+            Cons(a, r) ->
+                if (a == "--version" || a == "-v") takeArg(verOpt, r, "missing value after '" + a + "'", stripLeadingV)
+                else if (a == "--rev" || a == "--tag") takeArg(revOpt, r, "missing value after '" + a + "'", x -> x)
+                else if (a == "--path") takeArg(pathOpt, r, "missing directory after '--path'", x -> x)
+                else if (a == "--subdir") takeArg(subdirOpt, r, "missing value after '--subdir'", x -> x)
+                else if (a == "--as") takeArg(aliasOpt, r, "missing alias after '--as'", x -> x)
+                else if (strStartsWith(a, "-")) errOpt <- Some("unknown option for 'geisha add': " + a)
+                else { specOpt <- Some(a); cur <- r },
             Nil -> (),
         }
     };
 
     checkOptErr(@errOpt)?;
 
-    let (depKey, depValObj) = buildAddedDepPair(
-        @pathOpt,
-        @aliasOpt,
-        @specOpt,
-        @subdirOpt,
-        @verOpt,
-        @revOpt
-    )?;
+    let (depKey, depValObj) = buildAddedDepPair(@pathOpt, @aliasOpt, @specOpt, @subdirOpt, @verOpt, @revOpt)?;
 
     let mfPath = pathJoin(projDir, "geisha.toml");
     let rawToml = readFile(mfPath)?;
     let rootVal = tomlParse(rawToml)?;
     let updatedRoot = upsertDepInManifestVal(rootVal, depKey, depValObj)?;
     let depLine = formatSingleDepTomlLine(depKey, depValObj);
-    let outText = match patchDepsTableText(rawToml, depKey, Some(depLine)) {
-        Some(patched) -> match tomlParse(patched) {
-            Ok(_) -> patched,
-            Err(_) -> tomlStringify(updatedRoot),
-        },
-        None -> tomlStringify(updatedRoot),
-    };
-    writeFile(mfPath, outText)?;
+    writeFile(mfPath, patchOrFallbackToml(rawToml, depKey, Some(depLine), updatedRoot))?;
 
     let (_, _, resolved) = resolveProjectGraphWithExcl(projDir, false, None, true, Some(depKey))?;
     printLn("Added '" + depKey + "' to geisha.toml (" + intToStr(listLen(resolved)) + " package(s) resolved)");
@@ -2431,7 +2331,7 @@ def buildAddedDepPair(
     None -> {
         let rawSpec = match specOpt {
             Some(s) -> s,
-            None -> returnMatErr("Usage: geisha add <pkg-or-git-url> [--version <ver>] [--rev <rev>] [--path <dir>] [--as <alias>]")?,
+            None -> fail("Usage: geisha add <pkg-or-git-url> [--version <ver>] [--rev <rev>] [--path <dir>] [--as <alias>]")?,
         };
         let (baseSpec, hashSub) = splitHashSubdir(rawSpec);
         let finalSub = match subdirOpt { Some(_) -> subdirOpt, None -> hashSub };
@@ -2456,23 +2356,14 @@ def buildAddedDepPair(
             },
         };
 
-        let fields = cell [("git", VStr(canonUrl))];
+        let fieldsRev = cell [("git", VStr(canonUrl))];
         if (strStartsWith(canonUrl, "file://") && pctDecodeUri(canonUrl) != canonUrl) {
-            fields <- listAppend(@fields, [("url_encoding", VStr("pct"))])
+            fieldsRev <- Cons(("url_encoding", VStr("pct")), @fieldsRev)
         };
-        match finalSub {
-            Some(sd) -> fields <- listAppend(@fields, [("subdir", VStr(sd))]),
-            None -> (),
-        };
-        match chosenVerOpt {
-            Some(v) -> fields <- listAppend(@fields, [("version", VStr(v))]),
-            None -> (),
-        };
-        match chosenRevOpt {
-            Some(rv) -> fields <- listAppend(@fields, [("rev", VStr(rv))]),
-            None -> (),
-        };
-        Ok((alias, VObj(@fields)))
+        forEach(finalSub, sd -> fieldsRev <- Cons(("subdir", VStr(sd)), @fieldsRev));
+        forEach(chosenVerOpt, v -> fieldsRev <- Cons(("version", VStr(v)), @fieldsRev));
+        forEach(chosenRevOpt, rv -> fieldsRev <- Cons(("rev", VStr(rv)), @fieldsRev));
+        Ok((alias, VObj(listRev(@fieldsRev))))
     },
 }
 
@@ -2663,13 +2554,10 @@ def patchDepsTableText(rawToml: String, depKey: String, newLineOpt: Option Strin
 }
 
 pub def cmdRemove(args: List String): Result Void String = {
-    let projDir = match findProjectRoot(".") {
-        Some(d) -> d,
-        None -> returnMatErr("no geisha.toml found in current or parent directories")?,
-    };
+    let projDir = requireProjectRoot("no geisha.toml found in current or parent directories")?;
     let targetAlias = match args {
         Cons(a, _) -> a,
-        Nil -> returnMatErr("Usage: geisha remove <dep-alias>")?,
+        Nil -> fail("Usage: geisha remove <dep-alias>")?,
     };
     let mfPath = pathJoin(projDir, "geisha.toml");
     let rawToml = readFile(mfPath)?;
@@ -2680,14 +2568,7 @@ pub def cmdRemove(args: List String): Result Void String = {
                 ("deps", VObj(dfs)) -> ("deps", VObj(listFilter(dfs, e -> { let (k, _) = e; k != targetAlias }))),
                 _ -> pair,
             });
-            let outText = match patchDepsTableText(rawToml, targetAlias, None) {
-                Some(patched) -> match tomlParse(patched) {
-                    Ok(_) -> patched,
-                    Err(_) -> tomlStringify(VObj(outFs)),
-                },
-                None -> tomlStringify(VObj(outFs)),
-            };
-            writeFile(mfPath, outText)?;
+            writeFile(mfPath, patchOrFallbackToml(rawToml, targetAlias, None, VObj(outFs)))?;
             let _ = resolveProjectGraph(projDir, false, None, true)?;
             printLn("Removed '" + targetAlias + "' from geisha.toml");
             Ok(())
@@ -2697,10 +2578,7 @@ pub def cmdRemove(args: List String): Result Void String = {
 }
 
 pub def cmdFetch(refreshRemote: Bool, args: List String): Result Void String = {
-    let projDir = match findProjectRoot(".") {
-        Some(d) -> d,
-        None -> returnMatErr("no geisha.toml found in current or parent directories")?,
-    };
+    let projDir = requireProjectRoot("no geisha.toml found in current or parent directories")?;
     let targetAlias = match args {
         Cons(a, _) if (!strStartsWith(a, "-")) -> Some(a),
         _ -> None,
@@ -2715,16 +2593,12 @@ pub def cmdFetch(refreshRemote: Bool, args: List String): Result Void String = {
     Ok(())
 }
 
-def copyWebAssetsRec(assets: List String, outParent: String): Result Void String = match assets {
-    Nil -> Ok(()),
-    Cons(assetSrc, rest) -> {
+def copyWebAssets(assets: List String, outParent: String): Result Void String =
+    tryForEach(assets, assetSrc -> {
         let dstAsset = pathJoin(outParent, pathBasename(assetSrc));
-        if (absPath(assetSrc) != absPath(dstAsset)) {
-            copyFileBytes(assetSrc, dstAsset)?
-        };
-        copyWebAssetsRec(rest, outParent)
-    },
-}
+        if (absPath(assetSrc) != absPath(dstAsset)) copyFileBytes(assetSrc, dstAsset)
+        else Ok(())
+    })
 
 pub def cmdBuildProject(
     projectDir: String,
@@ -2765,61 +2639,53 @@ pub def cmdBuildProject(
     let needBuildDir = match outPathOpt { None -> !emitIr, Some(_) -> false };
     let _ = if (needBuildDir) mkdirAll(buildDir)?;
 
+    let withOutPath = (defaultName: String, build: String -> Result Void String) -> {
+        let outPath = match outPathOpt { Some(p) -> p, None -> pathJoin(buildDir, defaultName) };
+        ensureParentDirExists(outPath)?;
+        build(outPath)?;
+        Ok(outPath)
+    };
+
     if (emitIr && (isJs || isWasmGc)) {
         Err("cannot combine '--emit-llvm' with '--target " + target + "'")
     } else if (emitIr) {
         cbs.cbEmitIr(entryFile, rootSpec, extSpecs, mergedTc, isWasm, outPathOpt, dumpCoreOpt)?;
         Ok(match outPathOpt { Some(p) -> p, None -> "<stdout>" })
     } else if (isWasmGc) {
-        let defaultOut = pathJoin(buildDir, rootMf.mfName + ".wasm");
-        let outWasm = match outPathOpt { Some(p) -> p, None -> defaultOut };
-        ensureParentDirExists(outWasm)?;
-        cbs.cbCompileWasmGc(entryFile, rootSpec, extSpecs, mergedTc, Some(outWasm), dumpCoreOpt)?;
-        let _ = copyWebAssetsRec(mergedTc.tcWebAssets, pathDirname(outWasm))?;
-        Ok(outWasm)
+        withOutPath(rootMf.mfName + ".wasm", p -> {
+            cbs.cbCompileWasmGc(entryFile, rootSpec, extSpecs, mergedTc, Some(p), dumpCoreOpt)?;
+            copyWebAssets(mergedTc.tcWebAssets, pathDirname(p))
+        })
     } else if (isJs) {
-        let defaultOut = pathJoin(buildDir, rootMf.mfName + ".mjs");
-        let outJs = match outPathOpt { Some(p) -> p, None -> defaultOut };
-        ensureParentDirExists(outJs)?;
-        cbs.cbCompileJs(entryFile, rootSpec, extSpecs, mergedTc, Some(outJs), dumpCoreOpt)?;
-        let _ = copyWebAssetsRec(mergedTc.tcWebAssets, pathDirname(outJs))?;
-        Ok(outJs)
+        withOutPath(rootMf.mfName + ".mjs", p -> {
+            cbs.cbCompileJs(entryFile, rootSpec, extSpecs, mergedTc, Some(p), dumpCoreOpt)?;
+            copyWebAssets(mergedTc.tcWebAssets, pathDirname(p))
+        })
     } else if (isWasm) {
-        let defaultOut = pathJoin(buildDir, rootMf.mfName + (if (compileOnly) ".o" else ".wasm"));
-        let outWasm = match outPathOpt { Some(p) -> p, None -> defaultOut };
-        ensureParentDirExists(outWasm)?;
-        cbs.cbCompileWasm(entryFile, rootSpec, extSpecs, mergedTc, compileOnly, Some(outWasm), dumpCoreOpt, rtOverrideOpt, cacheDirOpt)?;
-        let _ = if (!compileOnly) copyWebAssetsRec(mergedTc.tcWebAssets, pathDirname(outWasm))?;
-        Ok(outWasm)
+        withOutPath(rootMf.mfName + (if (compileOnly) ".o" else ".wasm"), p -> {
+            cbs.cbCompileWasm(entryFile, rootSpec, extSpecs, mergedTc, compileOnly, Some(p), dumpCoreOpt, rtOverrideOpt, cacheDirOpt)?;
+            if (!compileOnly) copyWebAssets(mergedTc.tcWebAssets, pathDirname(p)) else Ok(())
+        })
     } else if (isAppleBundle) {
         let rawAb = if (target == "macos-app") rootMf.mfMacosBundle else rootMf.mfIosBundle;
         let ab = resolveAppleBundlePaths(projectDir, rawAb);
-        let defaultOut = match outPathOpt {
-            Some(p) -> Some(p),
-            None -> Some(buildDir),
-        };
+        let defaultOut = match outPathOpt { Some(p) -> Some(p), None -> Some(buildDir) };
         cbs.cbCompileAppleBundle(
             target, entryFile, rootSpec, extSpecs, mergedTc, ab,
             rootMf.mfName, rootMf.mfVersion, defaultOut, dumpCoreOpt, rtOverrideOpt, cacheDirOpt
         )
     } else if (isIosLib) {
-        let defaultArc = pathJoin(buildDir, "lib" + rootMf.mfName + (if (target == "ios") "_ios.a" else "_iossim.a"));
-        let outArc = match outPathOpt { Some(p) -> p, None -> defaultArc };
-        ensureParentDirExists(outArc)?;
-        cbs.cbCompileTargetArchive(target, entryFile, rootSpec, extSpecs, mergedTc, outArc, dumpCoreOpt, rtOverrideOpt)?;
-        Ok(outArc)
+        withOutPath("lib" + rootMf.mfName + (if (target == "ios") "_ios.a" else "_iossim.a"), p ->
+            cbs.cbCompileTargetArchive(target, entryFile, rootSpec, extSpecs, mergedTc, p, dumpCoreOpt, rtOverrideOpt)
+        )
     } else if (compileOnly) {
-        let defaultObj = pathJoin(buildDir, rootMf.mfName + ".o");
-        let outObj = match outPathOpt { Some(p) -> p, None -> defaultObj };
-        ensureParentDirExists(outObj)?;
-        cbs.cbCompileNativeObj(entryFile, rootSpec, extSpecs, mergedTc, Some(outObj), dumpCoreOpt)?;
-        Ok(outObj)
+        withOutPath(rootMf.mfName + ".o", p ->
+            cbs.cbCompileNativeObj(entryFile, rootSpec, extSpecs, mergedTc, Some(p), dumpCoreOpt)
+        )
     } else {
-        let defaultBin = pathJoin(buildDir, rootMf.mfName + pkgExeExt());
-        let outBin = match outPathOpt { Some(p) -> p, None -> defaultBin };
-        ensureParentDirExists(outBin)?;
-        cbs.cbCompileNativeExe(entryFile, rootSpec, extSpecs, mergedTc, Some(outBin), dumpCoreOpt, rtOverrideOpt, cacheDirOpt)?;
-        Ok(outBin)
+        withOutPath(rootMf.mfName + pkgExeExt(), p ->
+            cbs.cbCompileNativeExe(entryFile, rootSpec, extSpecs, mergedTc, Some(p), dumpCoreOpt, rtOverrideOpt, cacheDirOpt)
+        )
     }
 }
 
@@ -2834,7 +2700,7 @@ pub def cmdRun(
         Some(gsaFile) -> {
             let tmpDir = pathJoin(geishaHomeDir(), "tmp");
             mkdirAll(tmpDir)?;
-            let outBin = pathJoin(tmpDir, "run_" + intToStr(c_getpid()) + "_" + pathStem(gsaFile) + pkgExeExt());
+            let outBin = pathJoin(tmpDir, "run_" + intToStr(currentPid()) + "_" + pathStem(gsaFile) + pkgExeExt());
             let rootSpec = MkPkgSpec {
                 pkgId: "",
                 pkgName: "",
@@ -2845,19 +2711,13 @@ pub def cmdRun(
             outBin
         },
         None -> {
-            let projDir = match findProjectRoot(".") {
-                Some(d) -> d,
-                None -> returnMatErr("no geisha.toml found in current or parent directories")?,
-            };
+            let projDir = requireProjectRoot("no geisha.toml found in current or parent directories")?;
             cmdBuildProject(projDir, "native", false, false, None, None, rtOverrideOpt, Nil, false, None, optLevelOpt, false, false, false, None, cbs)?
         },
     };
 
     let rc = runCmdStatus(binPath, appArgs, None);
-    match singleFileOpt {
-        Some(_) -> { let _ = removeFile(binPath); () },
-        None -> (),
-    };
+    forEach(singleFileOpt, _ -> { let _ = removeFile(binPath); () });
     Ok(rc)
 }
 
@@ -2888,7 +2748,7 @@ def discoverTestFiles(projectDir: String, mf: Manifest): Result (List String) St
         },
     }
 
-def buildSelfPkgGraph(
+pub def buildSelfPkgGraph(
     rootMf: Manifest,
     rootSpec0: PkgSpec,
     extSpecs0: List PkgSpec,
@@ -2951,10 +2811,7 @@ pub def buildSelfHarnessEnv(
 }
 
 pub def cmdTest(rtOverrideOpt: Option String, cbs: CompileCallbacks): Result Void String = {
-    let projDir = match findProjectRoot(".") {
-        Some(d) -> d,
-        None -> returnMatErr("no geisha.toml found in current or parent directories")?,
-    };
+    let projDir = requireProjectRoot("no geisha.toml found in current or parent directories")?;
     let (rootMf, rootSpec0, resolvedPkgs) = resolveProjectGraph(projDir, false, None, true)?;
     let testFiles = discoverTestFiles(projDir, rootMf)?;
 
@@ -2966,40 +2823,17 @@ pub def cmdTest(rtOverrideOpt: Option String, cbs: CompileCallbacks): Result Voi
 
     let buildDir = pathJoin(projDir, "build/tests");
     mkdirAll(buildDir)?;
+    let cacheDirOpt = Some(pathJoin(projDir, "build/cache"));
 
-    let count = runTestFilesRec(testFiles, projDir, buildDir, testRootSpec, allExtSpecs, testTc, rtOverrideOpt, cbs, 0)?;
-    printLn("All " + intToStr(count) + " test target(s) passed.");
+    tryForEach(testFiles, tf -> {
+        let outBin = pathJoin(buildDir, "test_" + pathStem(tf) + pkgExeExt());
+        cbs.cbCompileNativeExe(tf, testRootSpec, allExtSpecs, testTc, Some(outBin), None, rtOverrideOpt, cacheDirOpt)?;
+        if (runCmdStatus(outBin, Nil, Some(projDir)) != 0) Err("test suite failed: " + tf)
+        else Ok(())
+    })?;
+    printLn("All " + intToStr(listLen(testFiles)) + " test target(s) passed.");
     Ok(())
 }
-
-def runTestFilesRec(
-    files: List String,
-    projDir: String,
-    buildDir: String,
-    testRootSpec: PkgSpec,
-    allExtSpecs: List PkgSpec,
-    testTc: TargetCfg,
-    rtOverrideOpt: Option String,
-    cbs: CompileCallbacks,
-    acc: Int
-): Result Int String = match files {
-    Nil -> Ok(acc),
-    Cons(tf, rest) -> {
-        let stem = pathStem(tf);
-        let outBin = pathJoin(buildDir, "test_" + stem + pkgExeExt());
-        let cacheDirOpt = Some(pathJoin(projDir, "build/cache"));
-        cbs.cbCompileNativeExe(tf, testRootSpec, allExtSpecs, testTc, Some(outBin), None, rtOverrideOpt, cacheDirOpt)?;
-        let rc = runCmdStatus(outBin, Nil, Some(projDir));
-        if (rc != 0) Err("test suite failed: " + tf)
-        else runTestFilesRec(rest, projDir, buildDir, testRootSpec, allExtSpecs, testTc, rtOverrideOpt, cbs, acc + 1)
-    },
-}
-
-def isCIdentByte(b: Int): Bool =
-    (b >= 97 && b <= 122) || (b >= 65 && b <= 90) || (b >= 48 && b <= 57) || b == 95
-
-def isCWsByte(b: Int): Bool =
-    b == 32 || b == 9 || b == 10 || b == 13
 
 def skipCWsAndComments(src: String, start: Int): Int = {
     let n = strLen(src);
@@ -3008,7 +2842,7 @@ def skipCWsAndComments(src: String, start: Int): Int = {
     while (@cont && @i < n) {
         let idx = @i;
         let b = strByteAt(src, idx);
-        if (isCWsByte(b)) {
+        if (isSpaceByte(b)) {
             i <- idx + 1
         } else if (b == 47 && idx + 1 < n && strByteAt(src, idx + 1) == 47) {
             let j = cell (idx + 2);
@@ -3034,12 +2868,7 @@ def parseRspTokens(s: String): List String = {
     let i = cell 0;
     let outRev: Cell (List String) = cell Nil;
     while (@i < n) {
-        while (@i < n && {
-            let b = strByteAt(s, @i);
-            b == 32 || b == 9 || b == 10 || b == 13
-        }) {
-            i <- @i + 1
-        };
+        while (@i < n && isSpaceByte(strByteAt(s, @i))) { i <- @i + 1 };
         if (@i < n) {
             let tok = bufNew();
             let inS = cell false;
@@ -3070,7 +2899,7 @@ def parseRspTokens(s: String): List String = {
                         bufPushByte(tok, b);
                         i <- idx + 1
                     }
-                } else if (b == 32 || b == 9 || b == 10 || b == 13) {
+                } else if (isSpaceByte(b)) {
                     done <- true
                 } else if (b == 39) {
                     inS <- true;
@@ -3109,61 +2938,44 @@ def pushUtf8CodePoint(b: std.buf.StringBuf, cp: Int): Void =
         bufPushByte(b, 128 + (cp % 64))
     }
 
-def readRspFileDecoded(path: String): Option String =
-    match c_pkg_fopen(path, "rb") {
-        None -> None,
-        Some(fp) -> {
-            let bytes: std.vec.Vec Int = std.vec.vecNew();
-            let reading = cell true;
-            while (@reading) {
-                let c = c_pkg_fgetc(fp);
-                if (c < 0) reading <- false
-                else std.vec.vecPush(bytes, c)
-            };
-            let _ = c_pkg_fclose(fp);
-            let n = std.vec.vecLen(bytes);
+def readRspFileDecoded(path: String): Option String = match readFile(path) {
+    Err(_) -> None,
+    Ok(raw) -> {
+        let n = strLen(raw);
+        if (n >= 3 && strByteAt(raw, 0) == 239 && strByteAt(raw, 1) == 187 && strByteAt(raw, 2) == 191) {
+            Some(strSlice(raw, 3, n))
+        } else if (n >= 2 && ((strByteAt(raw, 0) == 255 && strByteAt(raw, 1) == 254)
+            || (strByteAt(raw, 0) == 254 && strByteAt(raw, 1) == 255))) {
+            let isLe = strByteAt(raw, 0) == 255;
             let out = bufNew();
-            if (n >= 3 && std.vec.vecGetOr(bytes, 0, 0) == 239 && std.vec.vecGetOr(bytes, 1, 0) == 187 && std.vec.vecGetOr(bytes, 2, 0) == 191) {
-                let i = cell 3;
-                while (@i < n) {
-                    bufPushByte(out, std.vec.vecGetOr(bytes, @i, 0));
-                    i <- @i + 1
-                }
-            } else if (n >= 2 && ((std.vec.vecGetOr(bytes, 0, 0) == 255 && std.vec.vecGetOr(bytes, 1, 0) == 254)
-                || (std.vec.vecGetOr(bytes, 0, 0) == 254 && std.vec.vecGetOr(bytes, 1, 0) == 255))) {
-                let isLe = std.vec.vecGetOr(bytes, 0, 0) == 255;
-                let i = cell 2;
-                while (@i + 1 < n) {
-                    let idx = @i;
-                    let b0 = std.vec.vecGetOr(bytes, idx, 0);
-                    let b1 = std.vec.vecGetOr(bytes, idx + 1, 0);
-                    let u = if (isLe) b0 + b1 * 256 else b0 * 256 + b1;
-                    if (u >= 55296 && u <= 56319 && idx + 3 < n) {
-                        let c0 = std.vec.vecGetOr(bytes, idx + 2, 0);
-                        let c1 = std.vec.vecGetOr(bytes, idx + 3, 0);
-                        let u2 = if (isLe) c0 + c1 * 256 else c0 * 256 + c1;
-                        if (u2 >= 56320 && u2 <= 57343) {
-                            pushUtf8CodePoint(out, 65536 + (u - 55296) * 1024 + (u2 - 56320));
-                            i <- idx + 4
-                        } else {
-                            pushUtf8CodePoint(out, u);
-                            i <- idx + 2
-                        }
+            let i = cell 2;
+            while (@i + 1 < n) {
+                let idx = @i;
+                let b0 = strByteAt(raw, idx);
+                let b1 = strByteAt(raw, idx + 1);
+                let u = if (isLe) b0 + b1 * 256 else b0 * 256 + b1;
+                if (u >= 55296 && u <= 56319 && idx + 3 < n) {
+                    let c0 = strByteAt(raw, idx + 2);
+                    let c1 = strByteAt(raw, idx + 3);
+                    let u2 = if (isLe) c0 + c1 * 256 else c0 * 256 + c1;
+                    if (u2 >= 56320 && u2 <= 57343) {
+                        pushUtf8CodePoint(out, 65536 + (u - 55296) * 1024 + (u2 - 56320));
+                        i <- idx + 4
                     } else {
                         pushUtf8CodePoint(out, u);
                         i <- idx + 2
                     }
-                }
-            } else {
-                let i = cell 0;
-                while (@i < n) {
-                    bufPushByte(out, std.vec.vecGetOr(bytes, @i, 0));
-                    i <- @i + 1
+                } else {
+                    pushUtf8CodePoint(out, u);
+                    i <- idx + 2
                 }
             };
             Some(bufToString(out))
-        },
-    }
+        } else {
+            Some(raw)
+        }
+    },
+}
 
 def isAbsFlagPath(p: String): Bool =
     strStartsWith(p, "/") || (strLen(p) >= 2 && strByteAt(p, 1) == 58)
@@ -3203,22 +3015,9 @@ def resolveRelativePathFlags(projDir: String, flags: List String): List String =
                 Nil -> [f],
             }
         } else {
-            let joined = match resolveJoinedPathFlag(projDir, f, "-isystem") {
-                Some(v) -> Some(v),
-                None -> match resolveJoinedPathFlag(projDir, f, "-iquote") {
-                    Some(v) -> Some(v),
-                    None -> match resolveJoinedPathFlag(projDir, f, "-idirafter") {
-                        Some(v) -> Some(v),
-                        None -> match resolveJoinedPathFlag(projDir, f, "-I") {
-                            Some(v) -> Some(v),
-                            None -> match resolveJoinedPathFlag(projDir, f, "-L") {
-                                Some(v) -> Some(v),
-                                None -> resolveJoinedPathFlag(projDir, f, "-F"),
-                            },
-                        },
-                    },
-                },
-            };
+            let joined = findMap(["-isystem", "-iquote", "-idirafter", "-I", "-L", "-F"], pref ->
+                resolveJoinedPathFlag(projDir, f, pref)
+            );
             match joined {
                 Some(f2) -> Cons(f2, resolveRelativePathFlags(projDir, r)),
                 None -> {
@@ -3273,19 +3072,20 @@ def stripDepAndOutputCFlags(projDir: String, flags: List String): Option (List S
         None -> None,
     }
 
-def stripDepAndOutputCFlagsFlat(flags: List String): List String = match flags {
+pub def stripDepAndOutputCFlagsFlat(flags: List String): List String = match flags {
     Nil -> Nil,
     Cons(f, r) ->
         if (f == "-M" || f == "-MM" || f == "-MD" || f == "-MMD" || f == "-MP" || f == "-MG" || f == "-MV"
             || f == "-save-temps" || f == "--save-temps" || strStartsWith(f, "-save-temps=")) {
             stripDepAndOutputCFlagsFlat(r)
-        } else if (f == "-MF" || f == "-MT" || f == "-MQ" || f == "-MJ" || f == "-o" || f == "--serialize-diagnostics") {
+        } else if (f == "-MF" || f == "-MT" || f == "-MQ" || f == "-MJ" || f == "-o" || f == "--output" || f == "--serialize-diagnostics") {
             match r {
                 Cons(_, r2) -> stripDepAndOutputCFlagsFlat(r2),
                 Nil -> Nil,
             }
         } else if (strStartsWith(f, "-MF") || strStartsWith(f, "-MT") || strStartsWith(f, "-MQ")
             || strStartsWith(f, "-MJ") || (strStartsWith(f, "-o") && strLen(f) > 2)
+            || strStartsWith(f, "--output=")
             || strStartsWith(f, "--serialize-diagnostics=")) {
             stripDepAndOutputCFlagsFlat(r)
         } else {
@@ -3293,26 +3093,25 @@ def stripDepAndOutputCFlagsFlat(flags: List String): List String = match flags {
         },
 }
 
-def readPreprocessedOrRawC(projDir: String, cflags: List String, fullPath: String): Option String =
+def runCcProbe(projDir: String, cflags: List String, mkArgs: List String -> List String): Option String =
     match stripDepAndOutputCFlags(projDir, cflags) {
-        None -> match readFile(fullPath) { Ok(s) -> Some(s), Err(_) -> None },
+        None -> None,
         Some(cleanFlags) -> {
             let ccBin = match getEnv("CC") {
                 Some(c) if (strLen(c) > 0) -> c,
                 _ -> "clang",
             };
-            let ppArgs = listAppend(["-E", "-P"], listAppend(cleanFlags, [fullPath]));
-            let cmd = cmdCwd(command(ccBin, ppArgs), projDir);
-            match procRun(cmd) {
-                Ok(out) -> match out.status {
-                    Exited(0) ->
-                        if (strLen(strTrim(out.stdout)) > 0) Some(out.stdout)
-                        else match readFile(fullPath) { Ok(s) -> Some(s), Err(_) -> None },
-                    _ -> match readFile(fullPath) { Ok(s) -> Some(s), Err(_) -> None },
-                },
-                Err(_) -> match readFile(fullPath) { Ok(s) -> Some(s), Err(_) -> None },
+            match procRun(cmdCwd(command(ccBin, mkArgs(cleanFlags)), projDir)) {
+                Ok(out) -> match out.status { Exited(0) -> Some(out.stdout), _ -> None },
+                Err(_) -> None,
             }
         },
+    }
+
+def readPreprocessedOrRawC(projDir: String, cflags: List String, fullPath: String): Option String =
+    match runCcProbe(projDir, cflags, cleanFlags -> listAppend(["-E", "-P"], listAppend(cleanFlags, [fullPath]))) {
+        Some(stdout) if (strLen(strTrim(stdout)) > 0) -> Some(stdout),
+        _ -> match readFile(fullPath) { Ok(s) -> Some(s), Err(_) -> None },
     }
 
 def gMainProbeSeq: Cell Int = cell 0
@@ -3336,57 +3135,44 @@ def llvmIrDefinesGlobalMain(ir: String): Bool =
         let isDef = strStartsWith(ln, "define ")
             && !strStartsWith(ln, "define internal ")
             && !strStartsWith(ln, "define private ")
-            && (std.str.strContains(ln, "@main(") || std.str.strContains(ln, "@\"main\"("));
+            && (strContains(ln, "@main(") || strContains(ln, "@\"main\"("));
         let isAlias = (strStartsWith(ln, "@main ") || strStartsWith(ln, "@main=")
             || strStartsWith(ln, "@\"main\" ") || strStartsWith(ln, "@\"main\"="))
-            && std.str.strContains(ln, "alias ")
-            && !std.str.strContains(ln, "internal ")
-            && !std.str.strContains(ln, "private ");
+            && strContains(ln, "alias ")
+            && !strContains(ln, "internal ")
+            && !strContains(ln, "private ");
         isDef || isAlias
     })
 
-def cSourceDefinesMainViaObj(projDir: String, cflags: List String, fullPath: String): Option Bool =
-    match stripDepAndOutputCFlags(projDir, cflags) {
-        None -> None,
-        Some(cleanFlags) -> {
-            let ccBin = match getEnv("CC") {
-                Some(c) if (strLen(c) > 0) -> c,
-                _ -> "clang",
-            };
-            let tmpBase = match getEnv("TMPDIR") {
-                Some(t) if (strLen(t) > 0) -> t,
-                _ -> "/tmp",
-            };
-            let seq = @gMainProbeSeq + 1;
-            gMainProbeSeq <- seq;
-            let tmpObj = pathJoin(
-                tmpBase,
-                "geisha_main_probe_" + intToStr(c_getpid()) + "_" + intToStr(seq) + "_" + strSlice(sha256Hex(projDir + "\n" + fullPath), 0, 12) + ".o"
-            );
-            let expectedSym = if (pkgHostOs() == "macos") "_main" else "main";
-            let objArgs = listAppend(["-c"], listAppend(cleanFlags, ["-o", tmpObj, fullPath]));
-            let cmd = cmdCwd(command(ccBin, objArgs), projDir);
-            match procRun(cmd) {
-                Ok(out) -> match out.status {
-                    Exited(0) -> {
-                        let nmRes = procRun(command("nm", ["-g", "--defined-only", tmpObj]));
-                        let _ = removeFile(tmpObj);
-                        match nmRes {
-                            Ok(nmOut) -> match nmOut.status {
-                                Exited(0) -> Some(nmOutputDefinesGlobalMain(nmOut.stdout, expectedSym)),
-                                _ -> None,
-                            },
-                            Err(_) -> None,
-                        }
-                    },
-                    _ -> { let _ = removeFile(tmpObj); None },
+def cSourceDefinesMainViaObj(projDir: String, cflags: List String, fullPath: String): Option Bool = {
+    let tmpBase = match getEnv("TMPDIR") {
+        Some(t) if (strLen(t) > 0) -> t,
+        _ -> "/tmp",
+    };
+    let seq = @gMainProbeSeq + 1;
+    gMainProbeSeq <- seq;
+    let tmpObj = pathJoin(
+        tmpBase,
+        "geisha_main_probe_" + intToStr(currentPid()) + "_" + intToStr(seq) + "_" + strSlice(sha256Hex(projDir + "\n" + fullPath), 0, 12) + ".o"
+    );
+    let res = match runCcProbe(projDir, cflags, cleanFlags -> listAppend(["-c"], listAppend(cleanFlags, ["-o", tmpObj, fullPath]))) {
+        Some(_) -> {
+            let expectedSym = if (hostOs() == "macos") "_main" else "main";
+            match procRun(command("nm", ["-g", "--defined-only", tmpObj])) {
+                Ok(nmOut) -> match nmOut.status {
+                    Exited(0) -> Some(nmOutputDefinesGlobalMain(nmOut.stdout, expectedSym)),
+                    _ -> None,
                 },
-                Err(_) -> { let _ = removeFile(tmpObj); None },
+                Err(_) -> None,
             }
         },
-    }
+        None -> None,
+    };
+    let _ = removeFile(tmpObj);
+    res
+}
 
-def cSourceDefinesMainViaIr(projDir: String, cflags: List String, fullPath: String): Option Bool = {
+def cSourceDefinesMainViaIr(projDir: String, cflags: List String, fullPath: String): Option Bool =
     match cSourceDefinesMainViaObj(projDir, cflags, fullPath) {
         Some(v) -> Some(v),
         None ->
@@ -3395,26 +3181,11 @@ def cSourceDefinesMainViaIr(projDir: String, cflags: List String, fullPath: Stri
                     Ok(s) -> Some(llvmIrDefinesGlobalMain(s)),
                     Err(_) -> None,
                 }
-            } else match stripDepAndOutputCFlags(projDir, cflags) {
-                None -> None,
-                Some(cleanFlags) -> {
-                    let ccBin = match getEnv("CC") {
-                        Some(c) if (strLen(c) > 0) -> c,
-                        _ -> "clang",
-                    };
-                    let irArgs = listAppend(["-S", "-emit-llvm"], listAppend(cleanFlags, ["-o", "-", fullPath]));
-                    let cmd = cmdCwd(command(ccBin, irArgs), projDir);
-                    match procRun(cmd) {
-                        Ok(out) -> match out.status {
-                            Exited(0) if (strLen(out.stdout) > 0) -> Some(llvmIrDefinesGlobalMain(out.stdout)),
-                            _ -> None,
-                        },
-                        Err(_) -> None,
-                    }
-                },
+            } else match runCcProbe(projDir, cflags, cleanFlags -> listAppend(["-S", "-emit-llvm"], listAppend(cleanFlags, ["-o", "-", fullPath]))) {
+                Some(stdout) if (strLen(stdout) > 0) -> Some(llvmIrDefinesGlobalMain(stdout)),
+                _ -> None,
             },
     }
-}
 
 def cSourceDefinesMain(projDir: String, cflags: List String, relPath: String): Bool = {
     let fullPath = if (strStartsWith(relPath, "/")) relPath else pathJoin(projDir, relPath);
@@ -3444,8 +3215,8 @@ def cSourceDefinesMain(projDir: String, cflags: List String, relPath: String): B
                 } else if (b == 47 && idx + 1 < n && (strByteAt(src, idx + 1) == 47 || strByteAt(src, idx + 1) == 42)) {
                     i <- skipCWsAndComments(src, idx)
                 } else if (b == 109 && idx + 4 <= n && strSlice(src, idx, idx + 4) == "main") {
-                    let prevOk = if (idx == 0) true else !isCIdentByte(strByteAt(src, idx - 1));
-                    let nextOk = if (idx + 4 >= n) true else !isCIdentByte(strByteAt(src, idx + 4));
+                    let prevOk = if (idx == 0) true else !isIdentContByte(strByteAt(src, idx - 1));
+                    let nextOk = if (idx + 4 >= n) true else !isIdentContByte(strByteAt(src, idx + 4));
                     if (prevOk && nextOk) {
                         let pOpen = skipCWsAndComments(src, idx + 4);
                         if (pOpen < n && strByteAt(src, pOpen) == 40) {
@@ -3481,7 +3252,7 @@ def cSourceDefinesMain(projDir: String, cflags: List String, relPath: String): B
                                             m <- @m + 1
                                         };
                                         k <- @m
-                                    } else if (isCIdentByte(kb) || kb == 58 || kb == 42 || kb == 38) {
+                                    } else if (isIdentContByte(kb) || kb == 58 || kb == 42 || kb == 38) {
                                         k <- ki + 1
                                     } else {
                                         scanTail <- false
@@ -3501,12 +3272,8 @@ def cSourceDefinesMain(projDir: String, cflags: List String, relPath: String): B
     }
 }
 
-def filterNonMainCSources(projDir: String, cflags: List String, srcs: List String): List String = match srcs {
-    Nil -> Nil,
-    Cons(p, r) ->
-        if (cSourceDefinesMain(projDir, cflags, p)) filterNonMainCSources(projDir, cflags, r)
-        else Cons(p, filterNonMainCSources(projDir, cflags, r)),
-}
+def filterNonMainCSources(projDir: String, cflags: List String, srcs: List String): List String =
+    listFilter(srcs, p -> !cSourceDefinesMain(projDir, cflags, p))
 
 pub def resolveScriptProjectContext(
     searchDir: String,
@@ -3560,18 +3327,10 @@ pub def resolveScriptProjectContext(
                     }
                 } else rootMf;
             let mergedNative = mergeTargetConfigs(projDir, effRootMf, resolvedPkgs, false, Nil, false, None);
-            let effCFlags = match expandRspFlagsDepth(projDir, mergedNative.tcCFlags, 0, Nil) {
-                Some(fs) -> resolveRelativePathFlags(projDir, fs),
-                None -> resolveRelativePathFlags(projDir, mergedNative.tcCFlags),
-            };
-            let effLinkFlags = match expandRspFlagsDepth(projDir, mergedNative.tcLinkFlags, 0, Nil) {
-                Some(fs) -> resolveRelativePathFlags(projDir, fs),
-                None -> resolveRelativePathFlags(projDir, mergedNative.tcLinkFlags),
-            };
             let scriptTc = MkTargetCfg {
                 tcCSources: mergedNative.tcCSources,
-                tcCFlags: effCFlags,
-                tcLinkFlags: effLinkFlags,
+                tcCFlags: resolvePkgTargetFlags(projDir, mergedNative.tcCFlags),
+                tcLinkFlags: resolvePkgTargetFlags(projDir, mergedNative.tcLinkFlags),
                 tcExtraUnits: mergedNative.tcExtraUnits,
                 tcExports: Nil,
                 tcWebAssets: Nil,

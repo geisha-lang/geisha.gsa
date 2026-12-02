@@ -5,11 +5,11 @@
 // go-to-definition, document symbols, and completion (local/imported symbols + `std.*`/`sys.*`).
 
 
-use std.control.{Foldable, forEach, any, findMap}
+use std.control.{forEach, any, findMap}
 use std.option.{Option, Some, None}
 use std.result.{Result, Ok, Err}
 use std.list.{listRev, listAppend, listMap}
-use std.vec.{Vec, vecLen, vecGetOr}
+use std.vec.{Vec}
 use std.map.{Map, mapNew, mapGet, mapInsert, mapContains, mapRemove}
 use std.str.{
     intToStr,
@@ -21,7 +21,7 @@ use std.str.{
     strJoin,
     strTrim
 }
-use std.char.{isIdentContByte}
+use std.char.{isIdentContByte, isSpaceByte}
 use std.path.{pathDirname, pathStem}
 use std.codec.{Value, VNull, VBool, VInt, VStr, VArr, VObj}
 use json.{parse as jsonParse}
@@ -34,22 +34,12 @@ use ast.{
     Form,
     ExLit,
     ExVar,
-    ExTuple,
     ExStructInit,
-    ExList,
-    ExBlock,
     ExApply,
     ExAbs,
-    ExBin,
-    ExUn,
     ExLet,
-    ExIf,
-    ExWhile,
     ExMatch,
-    ExField,
-    ExTry,
     ExContract,
-    ExLoopContract,
     VarStruct,
     VariantDef,
     MethodDecl,
@@ -72,9 +62,12 @@ use ast.{
     ModuleItem,
     ModDef,
     ModUse,
-    ModSub
+    ModSub,
+    patBindsName,
+    anyChild,
+    eachChild
 }
-use diag.{SourceFile, MkSourceFile}
+use diag.{SourceFile}
 use parser.parseFileModuleInFile
 use loader.{loaderCanonicalPath, loaderRemoveOverlay}
 use infer.{InferOutput, preludePrimSpecs}
@@ -91,7 +84,6 @@ use lsp.protocol.{
     offsetToLspPos,
     readLspMessage,
     sendRpcError,
-    sendRpcNotification,
     sendRpcResponse,
     stdinReaderNew,
     toLowerAscii,
@@ -104,7 +96,11 @@ use lsp.state.{
     analyzeAndPublish,
     clearStaleForeignDiag,
     collectWorkspaceGsaFiles,
+    extractDoc,
+    extractDocPos,
+    extractDocRange,
     getSourceFileFromVec,
+    publishDiagnostics,
     refreshOtherOpenDocs,
     resolveClientUriForPath,
     resolveDocPkgSpecs,
@@ -113,7 +109,6 @@ use lsp.state.{
 use lsp.nav.{
     LocalBind,
     collectPatVarNames,
-    contractFormsAll,
     contractNonEnsForms,
     docForDef,
     findIdentInSpan,
@@ -126,8 +121,8 @@ use lsp.nav.{
     lookupDefExact,
     lookupDefLoose,
     lookupLocalBind,
-    loopContractFormsAll,
     moduleItemsExportName,
+    resolveImportedAliasModKey,
     shortSymName
 }
 use lsp.index.{handlePrepareRename, handleReferences, handleRename}
@@ -151,6 +146,24 @@ def formatHoverBlock(codeLine: String, docMd: String): String =
     if (strLen(docMd) > 0) "```geisha\n" + codeLine + "\n```\n\n" + docMd
     else "```geisha\n" + codeLine + "\n```"
 
+def appendDefContractsToSig(doc: DocState, d: Def, baseSig: String): String =
+    match d.item {
+        ItForm(f) -> match f.node {
+            ExAbs(_, _, body) -> {
+                let srcForDef = match getSourceFileFromVec(doc.dsFiles, d.dpos.fileId) {
+                    Some(sf) -> sf.sfContent,
+                    None -> doc.dsText,
+                };
+                match formatContractLinesFromSrc(srcForDef, body) {
+                    Nil -> baseSig,
+                    clines -> baseSig + "\n" + strJoin(clines, "\n"),
+                }
+            },
+            _ -> baseSig,
+        },
+        _ -> baseSig,
+    }
+
 def hoverForWordInScope(doc: DocState, inf: InferOutput, locals: List LocalBind, word: String, ws: Int, we: Int): Option Value = {
     let wrng = Some(makeLspRange(doc.dsText, ws, we));
     match lookupLocalBind(locals, word) {
@@ -164,140 +177,88 @@ def hoverForWordInScope(doc: DocState, inf: InferOutput, locals: List LocalBind,
                     ItForm(f) -> shortSymName(d.ident) + ": " + formatScheme(f.ty),
                     _ -> formatDefSig(d),
                 };
-                let sig = match d.item {
-                    ItForm(f) -> match f.node {
-                        ExAbs(_, _, body) -> {
-                            let srcForDef =
-                                if (d.dpos.fileId > 0 && d.dpos.fileId <= vecLen(doc.dsFiles)) {
-                                    vecGetOr(doc.dsFiles, d.dpos.fileId - 1, MkSourceFile { sfPath: "", sfContent: "" }).sfContent
-                                } else doc.dsText;
-                            let clines = formatContractLinesFromSrc(srcForDef, body);
-                            match clines {
-                                Nil -> baseSig,
-                                _ -> baseSig + "\n" + strJoin(clines, "\n"),
-                            }
-                        },
-                        _ -> baseSig,
-                    },
-                    _ -> baseSig,
-                };
-                let docStr = docForDef(doc.dsFiles, d);
-                Some(makeHoverResult(formatHoverBlock(sig, docStr), wrng))
+                let sig = appendDefContractsToSig(doc, d, baseSig);
+                Some(makeHoverResult(formatHoverBlock(sig, docForDef(doc.dsFiles, d)), wrng))
             },
             None -> None,
         },
     }
 }
 
-def appendDefContractsToSig(doc: DocState, d: Def, baseSig: String): String =
-    match d.item {
-        ItForm(f) -> match f.node {
-            ExAbs(_, _, body) -> {
-                let srcForDef =
-                    if (d.dpos.fileId > 0 && d.dpos.fileId <= vecLen(doc.dsFiles)) {
-                        vecGetOr(doc.dsFiles, d.dpos.fileId - 1, MkSourceFile { sfPath: "", sfContent: "" }).sfContent
-                    } else doc.dsText;
-                let clines = formatContractLinesFromSrc(srcForDef, body);
-                match clines {
-                    Nil -> baseSig,
-                    _ -> baseSig + "\n" + strJoin(clines, "\n"),
-                }
-            },
-            _ -> baseSig,
-        },
-        _ -> baseSig,
-    }
-
-def handleHover(ss: ServerState, params: Value): Value = {
-    let uriOpt = match objGet(params, "textDocument") {
-        Some(td) -> objGetStr(td, "uri"),
-        None -> None,
-    };
-    let posOpt = objGet(params, "position");
-    match (uriOpt, posOpt) {
-        (Some(uri), Some(pos)) -> match (mapGet(ss.ssDocs, uri), objGetInt(pos, "line"), objGetInt(pos, "character")) {
-            (Some(doc), Some(line), Some(ch)) -> {
-                let off = lspPosToOffset(doc.dsText, line, ch);
-                let wordOpt = identAtOffset(doc.dsText, off);
-                let fromInfer: Option Value = match doc.dsInfer {
-                    None -> None,
-                    Some(inf) -> {
-                        match findInnermostFormInDefs(doc.dsText, inf.defs, doc.dsFileId, off) {
-                            Some(ff) -> {
-                                let f: Form = ff.ffForm;
-                                let tyStr = formatScheme(f.ty);
-                                let rng = Some(makeLspRange(doc.dsText, f.pos.start, f.pos.end));
-                                match f.node {
-                                    ExVar(qname) -> {
-                                        let label = shortSymName(qname);
-                                        let baseSig = label + ": " + tyStr;
-                                        let (sig, docStr) = match lookupDefExact(inf.defs, qname) {
-                                            Some(d) -> (appendDefContractsToSig(doc, d, baseSig), docForDef(doc.dsFiles, d)),
-                                            None -> (baseSig, ""),
-                                        };
-                                        Some(makeHoverResult(formatHoverBlock(sig, docStr), rng))
-                                    },
-                                    ExStructInit(qname, _) -> {
-                                        let docStr = match lookupDefExact(inf.defs, qname) {
-                                            Some(d) -> docForDef(doc.dsFiles, d),
-                                            None -> "",
-                                        };
-                                        let label = shortSymName(qname);
-                                        Some(makeHoverResult(formatHoverBlock(label + ": " + tyStr, docStr), rng))
-                                    },
-                                    ExLit(_) ->
-                                        Some(makeHoverResult(formatHoverBlock(tyStr, ""), rng)),
-                                    _ -> {
-                                        // On compound nodes (let/match/abs/block/apply), prefer local binder or constructor under cursor
-                                        let byWord = match wordOpt {
-                                            Some((word, ws, we)) -> hoverForWordInScope(doc, inf, ff.ffLocals, word, ws, we),
-                                            None -> None,
-                                        };
-                                        match byWord {
-                                            Some(v) -> Some(v),
-                                            None -> Some(makeHoverResult(formatHoverBlock(tyStr, ""), rng)),
-                                        }
-                                    },
-                                }
+def handleHover(ss: ServerState, params: Value): Value =
+    match extractDocPos(ss, params) {
+        None -> VNull,
+        Some((doc, off)) -> {
+            let wordOpt = identAtOffset(doc.dsText, off);
+            let fromInfer: Option Value = match doc.dsInfer {
+                None -> None,
+                Some(inf) -> match findInnermostFormInDefs(doc.dsText, inf.defs, doc.dsFileId, off) {
+                    Some(ff) -> {
+                        let f: Form = ff.ffForm;
+                        let tyStr = formatScheme(f.ty);
+                        let rng = Some(makeLspRange(doc.dsText, f.pos.start, f.pos.end));
+                        match f.node {
+                            ExVar(qname) -> {
+                                let baseSig = shortSymName(qname) + ": " + tyStr;
+                                let (sig, docStr) = match lookupDefExact(inf.defs, qname) {
+                                    Some(d) -> (appendDefContractsToSig(doc, d, baseSig), docForDef(doc.dsFiles, d)),
+                                    None -> (baseSig, ""),
+                                };
+                                Some(makeHoverResult(formatHoverBlock(sig, docStr), rng))
                             },
-                            None -> match lookupDefAtOffset(inf.defs, doc.dsFileId, off) {
-                                Some(d) -> {
-                                    let baseSig = match d.item {
-                                        ItForm(f) -> d.ident + ": " + formatScheme(f.ty),
-                                        _ -> formatDefSig(d),
-                                    };
-                                    let sig = appendDefContractsToSig(doc, d, baseSig);
-                                    let docStr = docForDef(doc.dsFiles, d);
-                                    Some(makeHoverResult(formatHoverBlock(sig, docStr), Some(makeLspRange(doc.dsText, d.dpos.start, d.dpos.end))))
-                                },
-                                None -> match wordOpt {
-                                    Some((word, ws, we)) -> hoverForWordInScope(doc, inf, Nil, word, ws, we),
+                            ExStructInit(qname, _) -> {
+                                let docStr = match lookupDefExact(inf.defs, qname) {
+                                    Some(d) -> docForDef(doc.dsFiles, d),
+                                    None -> "",
+                                };
+                                Some(makeHoverResult(formatHoverBlock(shortSymName(qname) + ": " + tyStr, docStr), rng))
+                            },
+                            ExLit(_) ->
+                                Some(makeHoverResult(formatHoverBlock(tyStr, ""), rng)),
+                            _ -> {
+                                // On compound nodes (let/match/abs/block/apply), prefer local binder or constructor under cursor
+                                let byWord = match wordOpt {
+                                    Some((word, ws, we)) -> hoverForWordInScope(doc, inf, ff.ffLocals, word, ws, we),
                                     None -> None,
-                                },
+                                };
+                                match byWord {
+                                    Some(v) -> Some(v),
+                                    None -> Some(makeHoverResult(formatHoverBlock(tyStr, ""), rng)),
+                                }
                             },
                         }
                     },
-                };
-                match fromInfer {
-                    Some(v) -> v,
-                    None -> match (doc.dsParsed, wordOpt) {
-                        (Some(fm), Some((word, ws, we))) -> match findParsedDefByName(fm.items, word) {
-                            Some(d) -> {
-                                let sig = formatDefSig(d);
-                                let docStr = formatDocCommentMarkdown(doc.dsText, d.dpos.start);
-                                makeHoverResult(formatHoverBlock(sig, docStr), Some(makeLspRange(doc.dsText, ws, we)))
-                            },
-                            None -> VNull,
+                    None -> match lookupDefAtOffset(inf.defs, doc.dsFileId, off) {
+                        Some(d) -> {
+                            let baseSig = match d.item {
+                                ItForm(f) -> d.ident + ": " + formatScheme(f.ty),
+                                _ -> formatDefSig(d),
+                            };
+                            let sig = appendDefContractsToSig(doc, d, baseSig);
+                            Some(makeHoverResult(formatHoverBlock(sig, docForDef(doc.dsFiles, d)), Some(makeLspRange(doc.dsText, d.dpos.start, d.dpos.end))))
                         },
-                        _ -> VNull,
+                        None -> match wordOpt {
+                            Some((word, ws, we)) -> hoverForWordInScope(doc, inf, Nil, word, ws, we),
+                            None -> None,
+                        },
                     },
-                }
-            },
-            _ -> VNull,
+                },
+            };
+            match fromInfer {
+                Some(v) -> v,
+                None -> match (doc.dsParsed, wordOpt) {
+                    (Some(fm), Some((word, ws, we))) -> match findParsedDefByName(fm.items, word) {
+                        Some(d) -> makeHoverResult(
+                            formatHoverBlock(formatDefSig(d), formatDocCommentMarkdown(doc.dsText, d.dpos.start)),
+                            Some(makeLspRange(doc.dsText, ws, we))
+                        ),
+                        None -> VNull,
+                    },
+                    _ -> VNull,
+                },
+            }
         },
-        _ -> VNull,
     }
-}
 
 // ============================================================================
 // Go to Definition (`textDocument/definition`)
@@ -322,74 +283,53 @@ def makeLocationFromSpan(ss: ServerState, files: Vec SourceFile, currentUri: Str
         }
     }
 
-def handleDefinition(ss: ServerState, params: Value): Value = {
-    let uriOpt = match objGet(params, "textDocument") {
-        Some(td) -> objGetStr(td, "uri"),
-        None -> None,
-    };
-    let posOpt = objGet(params, "position");
-    match (uriOpt, posOpt) {
-        (Some(uri), Some(pos)) -> match (mapGet(ss.ssDocs, uri), objGetInt(pos, "line"), objGetInt(pos, "character")) {
-            (Some(doc), Some(line), Some(ch)) -> {
-                let off = lspPosToOffset(doc.dsText, line, ch);
-                let wordOpt = identAtOffset(doc.dsText, off);
-                let fromInfer: Option Value = match doc.dsInfer {
-                    None -> None,
-                    Some(inf) -> {
-                        let byForm: Option Value = match findInnermostFormInDefs(doc.dsText, inf.defs, doc.dsFileId, off) {
-                            Some(ff) -> match ff.ffForm.node {
-                                ExVar(qname) -> match lookupLocalBind(ff.ffLocals, qname) {
-                                    Some(lb) -> makeLocationFromSpan(ss, doc.dsFiles, doc.dsUri, doc.dsText, doc.dsFileId, lb.lbSpan),
-                                    None -> match lookupDefExact(inf.defs, qname) {
-                                        Some(d) -> makeLocationFromSpan(ss, doc.dsFiles, doc.dsUri, doc.dsText, doc.dsFileId, d.dpos),
-                                        None -> None,
-                                    },
-                                },
-                                ExStructInit(qname, _) -> match lookupDefExact(inf.defs, qname) {
-                                    Some(d) -> makeLocationFromSpan(ss, doc.dsFiles, doc.dsUri, doc.dsText, doc.dsFileId, d.dpos),
-                                    None -> None,
-                                },
-                                _ -> match wordOpt {
-                                    Some((word, _, _)) -> match lookupLocalBind(ff.ffLocals, word) {
-                                        Some(lb) -> makeLocationFromSpan(ss, doc.dsFiles, doc.dsUri, doc.dsText, doc.dsFileId, lb.lbSpan),
-                                        None -> None,
-                                    },
-                                    None -> None,
-                                },
+def handleDefinition(ss: ServerState, params: Value): Value =
+    match extractDocPos(ss, params) {
+        None -> VNull,
+        Some((doc, off)) -> {
+            let wordOpt = identAtOffset(doc.dsText, off);
+            let locFor = (sp: Span) -> makeLocationFromSpan(ss, doc.dsFiles, doc.dsUri, doc.dsText, doc.dsFileId, sp);
+            let fromInfer: Option Value = match doc.dsInfer {
+                None -> None,
+                Some(inf) -> {
+                    let byForm: Option Value = match findInnermostFormInDefs(doc.dsText, inf.defs, doc.dsFileId, off) {
+                        Some(ff) -> match ff.ffForm.node {
+                            ExVar(qname) -> match lookupLocalBind(ff.ffLocals, qname) {
+                                Some(lb) -> locFor(lb.lbSpan),
+                                None -> match lookupDefExact(inf.defs, qname) { Some(d) -> locFor(d.dpos), None -> None },
                             },
-                            None -> None,
-                        };
-                        match byForm {
-                            Some(v) -> Some(v),
-                            None -> match wordOpt {
-                                Some((word, _, _)) -> match lookupDefLoose(inf.defs, word) {
-                                    Some(d) -> makeLocationFromSpan(ss, doc.dsFiles, doc.dsUri, doc.dsText, doc.dsFileId, d.dpos),
-                                    None -> None,
-                                },
+                            ExStructInit(qname, _) -> match lookupDefExact(inf.defs, qname) { Some(d) -> locFor(d.dpos), None -> None },
+                            _ -> match wordOpt {
+                                Some((word, _, _)) -> match lookupLocalBind(ff.ffLocals, word) { Some(lb) -> locFor(lb.lbSpan), None -> None },
                                 None -> None,
                             },
-                        }
-                    },
-                };
-                match fromInfer {
-                    Some(v) -> v,
-                    None -> match (doc.dsParsed, wordOpt) {
-                        (Some(fm), Some((word, _, _))) -> match findParsedDefByName(fm.items, word) {
-                            Some(d) -> VObj([
-                                ("uri", VStr(doc.dsUri)),
-                                ("range", makeLspRange(doc.dsText, d.dpos.start, d.dpos.end)),
-                            ]),
-                            None -> VNull,
                         },
-                        _ -> VNull,
+                        None -> None,
+                    };
+                    match byForm {
+                        Some(v) -> Some(v),
+                        None -> match wordOpt {
+                            Some((word, _, _)) -> match lookupDefLoose(inf.defs, word) { Some(d) -> locFor(d.dpos), None -> None },
+                            None -> None,
+                        },
+                    }
+                },
+            };
+            match fromInfer {
+                Some(v) -> v,
+                None -> match (doc.dsParsed, wordOpt) {
+                    (Some(fm), Some((word, _, _))) -> match findParsedDefByName(fm.items, word) {
+                        Some(d) -> VObj([
+                            ("uri", VStr(doc.dsUri)),
+                            ("range", makeLspRange(doc.dsText, d.dpos.start, d.dpos.end)),
+                        ]),
+                        None -> VNull,
                     },
-                }
-            },
-            _ -> VNull,
+                    _ -> VNull,
+                },
+            }
         },
-        _ -> VNull,
     }
-}
 
 // ============================================================================
 // Document Symbols (`textDocument/documentSymbol`)
@@ -476,22 +416,14 @@ def buildModuleSymbols(src: String, items: List ModuleItem): List Value = match 
     Cons(_, r) -> buildModuleSymbols(src, r),
 }
 
-def handleDocumentSymbol(ss: ServerState, params: Value): Value = {
-    let uriOpt = match objGet(params, "textDocument") {
-        Some(td) -> objGetStr(td, "uri"),
-        None -> None,
-    };
-    match uriOpt {
-        Some(uri) -> match mapGet(ss.ssDocs, uri) {
-            Some(doc) -> match doc.dsParsed {
-                Some(fm) -> VArr(buildModuleSymbols(doc.dsText, fm.items)),
-                None -> VArr(Nil),
-            },
+def handleDocumentSymbol(ss: ServerState, params: Value): Value =
+    match extractDoc(ss, params) {
+        Some(doc) -> match doc.dsParsed {
+            Some(fm) -> VArr(buildModuleSymbols(doc.dsText, fm.items)),
             None -> VArr(Nil),
         },
         None -> VArr(Nil),
     }
-}
 
 // ============================================================================
 // Completion (`textDocument/completion`)
@@ -569,16 +501,6 @@ def collectBuiltinModuleExports(modKey: String, seen: Map String Bool, outRev: C
             Err(_) -> false,
         },
     }
-
-def resolveImportedAliasModKey(items: List ModuleItem, aliasName: String): Option String =
-    findMap(items, item -> match item {
-        ModUse(_, UseAlias(segs, al, _)) if (al == aliasName) -> Some(strJoin(segs, ".")),
-        ModUse(_, UseSingle(segs, _)) -> {
-            let full = strJoin(segs, ".");
-            if (shortSymName(full) == aliasName) Some(full) else None
-        },
-        _ -> None,
-    })
 
 def extractDotQualifier(src: String, off: Int): (String, String) = {
     let n = strLen(src);
@@ -663,91 +585,71 @@ def addGeishaKeywordsAndBuiltins(seen: Map String Bool, outRev: Cell (List Value
     })
 }
 
-def handleCompletion(ss: ServerState, params: Value): Value = {
-    let uriOpt = match objGet(params, "textDocument") {
-        Some(td) -> objGetStr(td, "uri"),
-        None -> None,
-    };
-    let posOpt = objGet(params, "position");
-    match (uriOpt, posOpt) {
-        (Some(uri), Some(pos)) -> match (mapGet(ss.ssDocs, uri), objGetInt(pos, "line"), objGetInt(pos, "character")) {
-            (Some(doc), Some(line), Some(ch)) -> {
-                let off = lspPosToOffset(doc.dsText, line, ch);
-                let (qual, partial) = extractDotQualifier(doc.dsText, off);
-                let seen: Map String Bool = mapNew();
-                let itemsRev: Cell (List Value) = cell Nil;
+def handleCompletion(ss: ServerState, params: Value): Value =
+    match extractDocPos(ss, params) {
+        None -> VArr(Nil),
+        Some((doc, off)) -> {
+            let (qual, partial) = extractDotQualifier(doc.dsText, off);
+            let seen: Map String Bool = mapNew();
+            let itemsRev: Cell (List Value) = cell Nil;
 
-                if (strLen(qual) > 0) {
-                    if (qual == "std" || qual == "sys") {
-                        addBuiltinSubmodules(qual, seen, itemsRev, partial)
-                    } else {
-                        let resolvedKey = match doc.dsParsed {
-                            Some(fm) -> match resolveImportedAliasModKey(fm.items, qual) {
-                                Some(rk) -> rk,
-                                None -> qual,
-                            },
-                            None -> qual,
-                        };
-                        let okBuiltin = collectBuiltinModuleExports(resolvedKey, seen, itemsRev, partial);
-                        if (!okBuiltin) {
-                            match doc.dsInfer {
-                                Some(inf) -> {
-                                    let pfx = resolvedKey + ".";
-                                    forEach(inf.defs, (d: Def) -> {
-                                        if (strStartsWith(d.ident, pfx) && isPublicVis(d.vis)) {
-                                            let shortName = strSlice(d.ident, strLen(pfx), strLen(d.ident));
-                                            let sig = match d.item {
-                                                ItForm(f) -> formatScheme(f.ty),
-                                                _ -> formatDefSig(d),
-                                            };
-                                            let docMd = docForDef(doc.dsFiles, d);
-                                            addUniqueComp(seen, itemsRev, shortName, completionKindForDef(d), sig, docMd, partial)
-                                        }
-                                    })
-                                },
-                                None -> (),
-                            }
-                        }
-                    }
+            if (strLen(qual) > 0) {
+                if (qual == "std" || qual == "sys") {
+                    addBuiltinSubmodules(qual, seen, itemsRev, partial)
                 } else {
-                    let linePfx = linePrefixBefore(doc.dsText, off);
-                    if (strStartsWith(linePfx, "use ") || strStartsWith(linePfx, "pub use ")) {
-                        forEach(builtinModuleKeys(), k -> addUniqueComp(seen, itemsRev, k, 9, "builtin module", "", partial))
-                    };
-                    match doc.dsParsed {
-                        Some(fm) -> {
-                            collectDefsFromModuleItems(doc.dsText, fm.items, false, seen, itemsRev, partial);
-                            collectUseImportsCompletion(fm.items, seen, itemsRev, partial)
+                    let resolvedKey = match doc.dsParsed {
+                        Some(fm) -> match resolveImportedAliasModKey(fm.items, qual) {
+                            Some(rk) -> rk,
+                            None -> qual,
                         },
-                        None -> (),
+                        None -> qual,
                     };
-                    match doc.dsInfer {
-                        Some(inf) -> {
+                    let okBuiltin = collectBuiltinModuleExports(resolvedKey, seen, itemsRev, partial);
+                    if (!okBuiltin) {
+                        forEach(doc.dsInfer, (inf: InferOutput) -> {
+                            let pfx = resolvedKey + ".";
                             forEach(inf.defs, (d: Def) -> {
-                                if (d.dpos.fileId == doc.dsFileId && !isSyntheticDerivedDef(d)) {
+                                if (strStartsWith(d.ident, pfx) && isPublicVis(d.vis)) {
+                                    let shortName = strSlice(d.ident, strLen(pfx), strLen(d.ident));
                                     let sig = match d.item {
                                         ItForm(f) -> formatScheme(f.ty),
                                         _ -> formatDefSig(d),
                                     };
-                                    addUniqueComp(seen, itemsRev, d.ident, completionKindForDef(d), sig, docForDef(doc.dsFiles, d), partial)
+                                    addUniqueComp(seen, itemsRev, shortName, completionKindForDef(d), sig, docForDef(doc.dsFiles, d), partial)
                                 }
                             })
-                        },
-                        None -> (),
-                    };
-                    addGeishaKeywordsAndBuiltins(seen, itemsRev, partial)
+                        })
+                    }
+                }
+            } else {
+                let linePfx = linePrefixBefore(doc.dsText, off);
+                if (strStartsWith(linePfx, "use ") || strStartsWith(linePfx, "pub use ")) {
+                    forEach(builtinModuleKeys(), k -> addUniqueComp(seen, itemsRev, k, 9, "builtin module", "", partial))
                 };
+                forEach(doc.dsParsed, fm -> {
+                    collectDefsFromModuleItems(doc.dsText, fm.items, false, seen, itemsRev, partial);
+                    collectUseImportsCompletion(fm.items, seen, itemsRev, partial)
+                });
+                forEach(doc.dsInfer, (inf: InferOutput) ->
+                    forEach(inf.defs, (d: Def) -> {
+                        if (d.dpos.fileId == doc.dsFileId && !isSyntheticDerivedDef(d)) {
+                            let sig = match d.item {
+                                ItForm(f) -> formatScheme(f.ty),
+                                _ -> formatDefSig(d),
+                            };
+                            addUniqueComp(seen, itemsRev, d.ident, completionKindForDef(d), sig, docForDef(doc.dsFiles, d), partial)
+                        }
+                    })
+                );
+                addGeishaKeywordsAndBuiltins(seen, itemsRev, partial)
+            };
 
-                VObj([
-                    ("isIncomplete", VBool(false)),
-                    ("items", VArr(listRev(@itemsRev))),
-                ])
-            },
-            _ -> VArr(Nil),
+            VObj([
+                ("isIncomplete", VBool(false)),
+                ("items", VArr(listRev(@itemsRev))),
+            ])
         },
-        _ -> VArr(Nil),
     }
-}
 
 def makeInlayHint(src: String, byteOff: Int, label: String, kind: Int, padRight: Bool): Value = {
     let (l, c) = offsetToLspPos(src, byteOff);
@@ -771,17 +673,6 @@ def collectInlayHintsInForm(
 ): Void = {
     if (f.pos.fileId != fileId || f.pos.end < reqStart || f.pos.start > reqEnd) ()
     else match f.node {
-        ExLit(_) -> (),
-        ExVar(_) -> (),
-        ExTuple(es) -> collectInlayHintsInList(src, inf, es, fileId, reqStart, reqEnd, outRev),
-        ExList(es) -> collectInlayHintsInList(src, inf, es, fileId, reqStart, reqEnd, outRev),
-        ExBlock(es) -> collectInlayHintsInList(src, inf, es, fileId, reqStart, reqEnd, outRev),
-        ExStructInit(_, fields) -> {
-            forEach(fields, entry -> {
-                let (_, fv) = entry;
-collectInlayHintsInForm(src, inf, fv, fileId, reqStart, reqEnd, outRev)
-            })
-        },
         ExApply(callee, args) -> {
             collectInlayHintsInForm(src, inf, callee, fileId, reqStart, reqEnd, outRev);
             // Parameter name hints for direct calls to user-defined functions
@@ -821,15 +712,9 @@ collectInlayHintsInForm(src, inf, fv, fileId, reqStart, reqEnd, outRev)
                 },
                 _ -> (),
             };
-            collectInlayHintsInList(src, inf, args, fileId, reqStart, reqEnd, outRev)
+            forEach(args, a -> collectInlayHintsInForm(src, inf, a, fileId, reqStart, reqEnd, outRev))
         },
-        ExAbs(_, _, body) -> collectInlayHintsInForm(src, inf, body, fileId, reqStart, reqEnd, outRev),
-        ExBin(_, lhs, rhs) -> {
-            collectInlayHintsInForm(src, inf, lhs, fileId, reqStart, reqEnd, outRev);
-            collectInlayHintsInForm(src, inf, rhs, fileId, reqStart, reqEnd, outRev)
-        },
-        ExUn(_, sub) -> collectInlayHintsInForm(src, inf, sub, fileId, reqStart, reqEnd, outRev),
-        ExLet(vd, rhs, body) -> {
+        ExLet(vd, rhs, _) -> {
             if (vd.vname != "_" && !strStartsWith(vd.vname, "__")) {
                 let bindEnd = if (rhs.pos.start > f.pos.start) rhs.pos.start else f.pos.end;
                 let (bs, be) = findIdentInSpan(src, vd.vname, f.pos.start, bindEnd);
@@ -841,82 +726,35 @@ collectInlayHintsInForm(src, inf, fv, fileId, reqStart, reqEnd, outRev)
                     }
                 }
             };
-            collectInlayHintsInForm(src, inf, rhs, fileId, reqStart, reqEnd, outRev);
-            collectInlayHintsInForm(src, inf, body, fileId, reqStart, reqEnd, outRev)
+            eachChild(f, c -> collectInlayHintsInForm(src, inf, c, fileId, reqStart, reqEnd, outRev))
         },
-        ExIf(c, t, e) -> {
-            collectInlayHintsInForm(src, inf, c, fileId, reqStart, reqEnd, outRev);
-            collectInlayHintsInForm(src, inf, t, fileId, reqStart, reqEnd, outRev);
-            collectInlayHintsInForm(src, inf, e, fileId, reqStart, reqEnd, outRev)
-        },
-        ExWhile(c, b) -> {
-            collectInlayHintsInForm(src, inf, c, fileId, reqStart, reqEnd, outRev);
-            collectInlayHintsInForm(src, inf, b, fileId, reqStart, reqEnd, outRev)
-        },
-        ExMatch(scrut, arms) -> {
-            collectInlayHintsInForm(src, inf, scrut, fileId, reqStart, reqEnd, outRev);
-            forEach(arms, (arm: MatchArm) -> {
-                forEach(arm.guard, g -> collectInlayHintsInForm(src, inf, g, fileId, reqStart, reqEnd, outRev));
-                collectInlayHintsInForm(src, inf, arm.body, fileId, reqStart, reqEnd, outRev)
-            })
-        },
-        ExField(base, _) -> collectInlayHintsInForm(src, inf, base, fileId, reqStart, reqEnd, outRev),
-        ExTry(inner) -> collectInlayHintsInForm(src, inf, inner, fileId, reqStart, reqEnd, outRev),
-        ExContract(fc, b) -> collectInlayHintsInList(src, inf, contractFormsAll(fc, b), fileId, reqStart, reqEnd, outRev),
-        ExLoopContract(invs, decs, b) -> collectInlayHintsInList(src, inf, loopContractFormsAll(invs, decs, b), fileId, reqStart, reqEnd, outRev),
+        _ -> eachChild(f, c -> collectInlayHintsInForm(src, inf, c, fileId, reqStart, reqEnd, outRev)),
     }
 }
 
-def collectInlayHintsInList(
-    src: String, inf: InferOutput, fs: List Form, fileId: Int,
-    reqStart: Int, reqEnd: Int, outRev: Cell (List Value)
-): Void = {
-    forEach(fs, h -> collectInlayHintsInForm(src, inf, h, fileId, reqStart, reqEnd, outRev))
-}
-
-def handleInlayHint(ss: ServerState, params: Value): Value = {
-    let uriOpt = match objGet(params, "textDocument") {
-        Some(td) -> objGetStr(td, "uri"),
-        None -> None,
-    };
-    let rangeOpt = objGet(params, "range");
-    match uriOpt {
-        Some(uri) -> match mapGet(ss.ssDocs, uri) {
-            Some(doc) -> match doc.dsInfer {
-                None -> VArr(Nil),
-                Some(inf) -> {
-                    let (reqStart, reqEnd) = match rangeOpt {
-                        Some(rng) -> match (objGet(rng, "start"), objGet(rng, "end")) {
-                            (Some(sp), Some(ep)) -> match (objGetInt(sp, "line"), objGetInt(sp, "character"), objGetInt(ep, "line"), objGetInt(ep, "character")) {
-                                (Some(sl), Some(sc), Some(el), Some(ec)) ->
-                                    (lspPosToOffset(doc.dsText, sl, sc), lspPosToOffset(doc.dsText, el, ec)),
-                                _ -> (0, strLen(doc.dsText)),
-                            },
-                            _ -> (0, strLen(doc.dsText)),
-                        },
-                        None -> (0, strLen(doc.dsText)),
-                    };
-                    let hintsRev: Cell (List Value) = cell Nil;
-                    forEach(inf.defs, (d: Def) -> {
-                        if (d.dpos.fileId == doc.dsFileId) {
-                            match d.item {
-                                ItForm(f) -> collectInlayHintsInForm(doc.dsText, inf, f, doc.dsFileId, reqStart, reqEnd, hintsRev),
-                                ItInstance(_, _, _, impls) ->
-                                    forEach(impls, (mi: MethodImpl) ->
-                                        collectInlayHintsInForm(doc.dsText, inf, mi.implBody, doc.dsFileId, reqStart, reqEnd, hintsRev)
-                                    ),
-                                _ -> (),
-                            }
-                        }
-                    });
-                    VArr(listRev(@hintsRev))
-                },
-            },
+def handleInlayHint(ss: ServerState, params: Value): Value =
+    match extractDocRange(ss, params) {
+        Some((doc, reqStart, reqEnd)) -> match doc.dsInfer {
             None -> VArr(Nil),
+            Some(inf) -> {
+                let hintsRev: Cell (List Value) = cell Nil;
+                forEach(inf.defs, (d: Def) -> {
+                    if (d.dpos.fileId == doc.dsFileId) {
+                        match d.item {
+                            ItForm(f) -> collectInlayHintsInForm(doc.dsText, inf, f, doc.dsFileId, reqStart, reqEnd, hintsRev),
+                            ItInstance(_, _, _, impls) ->
+                                forEach(impls, (mi: MethodImpl) ->
+                                    collectInlayHintsInForm(doc.dsText, inf, mi.implBody, doc.dsFileId, reqStart, reqEnd, hintsRev)
+                                ),
+                            _ -> (),
+                        }
+                    }
+                });
+                VArr(listRev(@hintsRev))
+            },
         },
         None -> VArr(Nil),
     }
-}
 
 // ============================================================================
 // Code Actions / Quick Fixes (`textDocument/codeAction`)
@@ -952,44 +790,24 @@ def makeQuickFixAction(title: String, uri: String, text: String, editStart: Int,
 }
 
 def formUsesLocalName(f: Form, targetName: String): Bool = match f.node {
-    ExLit(_) -> false,
     ExVar(n) -> n == targetName,
-    ExTuple(es) -> formListUsesLocalName(es, targetName),
-    ExList(es) -> formListUsesLocalName(es, targetName),
-    ExBlock(es) -> formListUsesLocalName(es, targetName),
-    ExStructInit(_, fs) -> any(fs, (entry: (String, Form)) -> { let (_, fv) = entry; formUsesLocalName(fv, targetName) }),
-    ExApply(c, args) -> formUsesLocalName(c, targetName) || formListUsesLocalName(args, targetName),
     ExAbs(ps, _, body) ->
         !any(ps, (vd: VarDecl) -> vd.vname == targetName) && formUsesLocalName(body, targetName),
-    ExBin(_, l, r) -> formUsesLocalName(l, targetName) || formUsesLocalName(r, targetName),
-    ExUn(_, s) -> formUsesLocalName(s, targetName),
     ExLet(vd, rhs, body) ->
         formUsesLocalName(rhs, targetName) || (vd.vname != targetName && formUsesLocalName(body, targetName)),
-    ExIf(c, t, e) -> formUsesLocalName(c, targetName) || formUsesLocalName(t, targetName) || formUsesLocalName(e, targetName),
-    ExWhile(c, b) -> formUsesLocalName(c, targetName) || formUsesLocalName(b, targetName),
     ExMatch(scrut, arms) ->
-        formUsesLocalName(scrut, targetName) || any(arms, (arm: MatchArm) -> {
-            let patNames: Cell (List String) = cell Nil;
-            collectPatVarNames(arm.pat, patNames);
-            if (any(@patNames, vn -> vn == targetName)) false
-            else {
-                let gUsed = match arm.guard { Some(g) -> formUsesLocalName(g, targetName), None -> false };
-                gUsed || formUsesLocalName(arm.body, targetName)
-            }
-        }),
-    ExField(base, _) -> formUsesLocalName(base, targetName),
-    ExTry(inner) -> formUsesLocalName(inner, targetName),
+        formUsesLocalName(scrut, targetName) || any(arms, (arm: MatchArm) ->
+            !patBindsName(arm.pat, targetName)
+            && (any(arm.guard, g -> formUsesLocalName(g, targetName)) || formUsesLocalName(arm.body, targetName))
+        ),
     ExContract(fc, b) ->
-        formListUsesLocalName(contractNonEnsForms(fc, b), targetName)
+        any(contractNonEnsForms(fc, b), h -> formUsesLocalName(h, targetName))
         || any(fc.fcEnsures, (ec: EnsuresClause) -> {
             let shadowed = match ec.ecBind { Some(bn) -> bn == targetName, None -> false };
             !shadowed && formUsesLocalName(ec.ecExpr, targetName)
         }),
-    ExLoopContract(invs, decs, b) -> formListUsesLocalName(loopContractFormsAll(invs, decs, b), targetName),
+    _ -> anyChild(f, c -> formUsesLocalName(c, targetName)),
 }
-
-def formListUsesLocalName(fs: List Form, targetName: String): Bool =
-    any(fs, h -> formUsesLocalName(h, targetName))
 
 def spansOverlap(s1: Int, e1: Int, s2: Int, e2: Int): Bool =
     s1 <= e2 && s2 <= e1
@@ -1022,8 +840,7 @@ def collectUnusedVarFixesInForm(
                 let (bs, be) = findIdentInSpan(src, vd.vname, f.pos.start, bindEnd);
                 addUnusedVarQuickFix(uri, src, vd.vname, bs, be, reqStart, reqEnd, seen, outRev)
             };
-            collectUnusedVarFixesInForm(uri, src, rhs, fileId, reqStart, reqEnd, seen, outRev);
-            collectUnusedVarFixesInForm(uri, src, body, fileId, reqStart, reqEnd, seen, outRev)
+            eachChild(f, c -> collectUnusedVarFixesInForm(uri, src, c, fileId, reqStart, reqEnd, seen, outRev))
         },
         ExAbs(ps, _, body) -> {
             let headEnd = if (body.pos.start > f.pos.start) body.pos.start else f.pos.end;
@@ -1044,7 +861,7 @@ def collectUnusedVarFixesInForm(
                 let patNames: Cell (List String) = cell Nil;
                 collectPatVarNames(arm.pat, patNames);
                 forEach(listRev(@patNames), vn -> {
-                    let gUsed = match arm.guard { Some(g) -> formUsesLocalName(g, vn), None -> false };
+                    let gUsed = any(arm.guard, g -> formUsesLocalName(g, vn));
                     if (!strStartsWith(vn, "_") && !gUsed && !formUsesLocalName(arm.body, vn)) {
                         let (bs, be) = findIdentInSpan(src, vn, patLo, patHi);
                         if (be > bs && strSlice(src, bs, be) == vn) {
@@ -1057,47 +874,8 @@ def collectUnusedVarFixesInForm(
                 if (arm.body.pos.end > @prevArmEnd) prevArmEnd <- arm.body.pos.end
             })
         },
-        ExTuple(es) -> collectUnusedVarFixesInList(uri, src, es, fileId, reqStart, reqEnd, seen, outRev),
-        ExList(es) -> collectUnusedVarFixesInList(uri, src, es, fileId, reqStart, reqEnd, seen, outRev),
-        ExBlock(es) -> collectUnusedVarFixesInList(uri, src, es, fileId, reqStart, reqEnd, seen, outRev),
-        ExStructInit(_, fs) -> {
-            forEach(fs, entry -> {
-                let (_, fv) = entry;
-collectUnusedVarFixesInForm(uri, src, fv, fileId, reqStart, reqEnd, seen, outRev)
-            })
-        },
-        ExApply(c, args) -> {
-            collectUnusedVarFixesInForm(uri, src, c, fileId, reqStart, reqEnd, seen, outRev);
-            collectUnusedVarFixesInList(uri, src, args, fileId, reqStart, reqEnd, seen, outRev)
-        },
-        ExBin(_, l, r) -> {
-            collectUnusedVarFixesInForm(uri, src, l, fileId, reqStart, reqEnd, seen, outRev);
-            collectUnusedVarFixesInForm(uri, src, r, fileId, reqStart, reqEnd, seen, outRev)
-        },
-        ExUn(_, s) -> collectUnusedVarFixesInForm(uri, src, s, fileId, reqStart, reqEnd, seen, outRev),
-        ExIf(c, t, e) -> {
-            collectUnusedVarFixesInForm(uri, src, c, fileId, reqStart, reqEnd, seen, outRev);
-            collectUnusedVarFixesInForm(uri, src, t, fileId, reqStart, reqEnd, seen, outRev);
-            collectUnusedVarFixesInForm(uri, src, e, fileId, reqStart, reqEnd, seen, outRev)
-        },
-        ExWhile(c, b) -> {
-            collectUnusedVarFixesInForm(uri, src, c, fileId, reqStart, reqEnd, seen, outRev);
-            collectUnusedVarFixesInForm(uri, src, b, fileId, reqStart, reqEnd, seen, outRev)
-        },
-        ExField(base, _) -> collectUnusedVarFixesInForm(uri, src, base, fileId, reqStart, reqEnd, seen, outRev),
-        ExTry(inner) -> collectUnusedVarFixesInForm(uri, src, inner, fileId, reqStart, reqEnd, seen, outRev),
-        ExContract(fc, b) -> collectUnusedVarFixesInList(uri, src, contractFormsAll(fc, b), fileId, reqStart, reqEnd, seen, outRev),
-        ExLoopContract(invs, decs, b) -> collectUnusedVarFixesInList(uri, src, loopContractFormsAll(invs, decs, b), fileId, reqStart, reqEnd, seen, outRev),
-        ExLit(_) -> (),
-        ExVar(_) -> (),
+        _ -> eachChild(f, c -> collectUnusedVarFixesInForm(uri, src, c, fileId, reqStart, reqEnd, seen, outRev)),
     }
-}
-
-def collectUnusedVarFixesInList(
-    uri: String, src: String, fs: List Form, fileId: Int,
-    reqStart: Int, reqEnd: Int, seen: Map String Bool, outRev: Cell (List Value)
-): Void = {
-    forEach(fs, h -> collectUnusedVarFixesInForm(uri, src, h, fileId, reqStart, reqEnd, seen, outRev))
 }
 
 def findMatchCloseBrace(src: String, startOff: Int): Option Int = {
@@ -1225,28 +1003,28 @@ def addImportSuggestionsForSym(
     outRev: Cell (List Value)
 ): Void = {
     let insertOff = computeUseInsertOffset(doc.dsText);
-    // 1. Search std.*/sys.* builtin modules
-    forEach(builtinModuleKeys(), modKey -> {
-        match builtinModuleSource(modKey) {
-            Some(msrc) if (strContains(msrc, symName)) ->
-                match parseFileModuleInFile(msrc, Nil, 0) {
-                    Ok(fm) if (moduleItemsExportName(fm.items, symName)) -> {
-                        let key = "import:" + modKey + "." + symName;
-                        if (!mapContains(seen, key)) {
-                            mapInsert(seen, key, true);
-                            outRev <- Cons(makeQuickFixAction(
-                                "Import '" + symName + "' from '" + modKey + "'",
-                                doc.dsUri, doc.dsText, insertOff, insertOff,
-                                "use " + modKey + "." + symName + "\n",
-                                Some(diagVal)
-                            ), @outRev)
-                        }
-                    },
-                    _ -> (),
+    let trySuggestImport = (modKey: String, src: String) ->
+        if (strContains(src, symName)) {
+            match parseFileModuleInFile(src, Nil, 0) {
+                Ok(fm) if (moduleItemsExportName(fm.items, symName)) -> {
+                    let key = "import:" + modKey + "." + symName;
+                    if (!mapContains(seen, key)) {
+                        mapInsert(seen, key, true);
+                        outRev <- Cons(makeQuickFixAction(
+                            "Import '" + symName + "' from '" + modKey + "'",
+                            doc.dsUri, doc.dsText, insertOff, insertOff,
+                            "use " + modKey + "." + symName + "\n",
+                            Some(diagVal)
+                        ), @outRev)
+                    }
                 },
-            _ -> (),
-        }
-    });
+                _ -> (),
+            }
+        };
+    // 1. Search std.*/sys.* builtin modules
+    forEach(builtinModuleKeys(), modKey ->
+        forEach(builtinModuleSource(modKey), msrc -> trySuggestImport(modKey, msrc))
+    );
     // 2. Search sibling / project `.gsa` files (and open docs)
     let docCanon = loaderCanonicalPath(doc.dsPath);
     let (rootSpec, _) = resolveDocPkgSpecs(doc.dsPath);
@@ -1268,157 +1046,94 @@ def addImportSuggestionsForSym(
                 },
                 None -> match readFile(fp) { Ok(t) -> Some(t), Err(_) -> None },
             };
-            match txtOpt {
-                Some(txt) if (strContains(txt, symName)) ->
-                    match parseFileModuleInFile(txt, Nil, 0) {
-                        Ok(fm) if (moduleItemsExportName(fm.items, symName)) -> {
-                            let modKey = computeModuleKeyForFile(fp, rootSpec.srcRoots);
-                            let key = "import:" + modKey + "." + symName;
-                            if (!mapContains(seen, key)) {
-                                mapInsert(seen, key, true);
-                                outRev <- Cons(makeQuickFixAction(
-                                    "Import '" + symName + "' from '" + modKey + "'",
-                                    doc.dsUri, doc.dsText, insertOff, insertOff,
-                                    "use " + modKey + "." + symName + "\n",
-                                    Some(diagVal)
-                                ), @outRev)
-                            }
-                        },
-                        _ -> (),
-                    },
-                _ -> (),
-            }
+            forEach(txtOpt, txt -> trySuggestImport(computeModuleKeyForFile(fp, rootSpec.srcRoots), txt))
         }
     })
 }
 
-def handleCodeAction(ss: ServerState, params: Value): Value = {
-    let uriOpt = match objGet(params, "textDocument") {
-        Some(td) -> objGetStr(td, "uri"),
-        None -> None,
-    };
-    let rangeOpt = objGet(params, "range");
-    match uriOpt {
-        Some(uri) -> match mapGet(ss.ssDocs, uri) {
-            Some(doc) -> {
-                let (reqStart, reqEnd) = match rangeOpt {
-                    Some(rng) -> match (objGet(rng, "start"), objGet(rng, "end")) {
-                        (Some(sp), Some(ep)) -> match (objGetInt(sp, "line"), objGetInt(sp, "character"), objGetInt(ep, "line"), objGetInt(ep, "character")) {
-                            (Some(sl), Some(sc), Some(el), Some(ec)) ->
-                                (lspPosToOffset(doc.dsText, sl, sc), lspPosToOffset(doc.dsText, el, ec)),
-                            _ -> (0, strLen(doc.dsText)),
-                        },
-                        _ -> (0, strLen(doc.dsText)),
-                    },
-                    None -> (0, strLen(doc.dsText)),
-                };
-                let seen: Map String Bool = mapNew();
-                let actionsRev: Cell (List Value) = cell Nil;
-
-                // 1. Diagnostic-driven Quick Fixes (missing match arms & auto-import for undefined symbol)
-                let ctxDiags: List Value = match objGet(params, "context") {
-                    Some(ctx) -> match objGet(ctx, "diagnostics") {
-                        Some(VArr(ds)) -> ds,
-                        _ -> Nil,
-                    },
-                    None -> Nil,
-                };
-                forEach(ctxDiags, diagVal -> {
-                    match objGetStr(diagVal, "message") {
-                        Some(msg) -> {
-                            // 1a. Non-exhaustive pattern match -> insert missing match arm skeleton
-                            match extractAfterPrefix(msg, "Non-exhaustive pattern match; missing case: ") {
-                                Some(rest) -> {
-                                    let missingPat = strTrim(match strIndexOfByte(rest, 10, 0) {
-                                        Some(nl) -> strSlice(rest, 0, nl),
-                                        None -> rest,
-                                    });
-                                    let diagStartOff = match objGet(diagVal, "range") {
-                                        Some(dr) -> match objGet(dr, "start") {
-                                            Some(sp) -> match (objGetInt(sp, "line"), objGetInt(sp, "character")) {
-                                                (Some(l), Some(c)) -> lspPosToOffset(doc.dsText, l, c),
-                                                _ -> reqStart,
-                                            },
-                                            None -> reqStart,
-                                        },
-                                        None -> reqStart,
-                                    };
-                                    match findMatchCloseBrace(doc.dsText, diagStartOff) {
-                                        Some(closePos) -> {
-                                            let baseIndent = lineIndentAt(doc.dsText, diagStartOff);
-                                            let armIndent = baseIndent + "    ";
-                                            // Check if previous non-whitespace char before `}` needs a comma
-                                            let prevIdx = cell (closePos - 1);
-                                            while (@prevIdx >= 0 && (
-                                                strByteAt(doc.dsText, @prevIdx) == 32
-                                                || strByteAt(doc.dsText, @prevIdx) == 9
-                                                || strByteAt(doc.dsText, @prevIdx) == 10
-                                                || strByteAt(doc.dsText, @prevIdx) == 13
-                                            )) {
-                                                prevIdx <- @prevIdx - 1
-                                            };
-                                            let prevCh = if (@prevIdx >= 0) strByteAt(doc.dsText, @prevIdx) else 0;
-                                            let needComma = prevCh != 44 && prevCh != 123;
-                                            let insertPos = if (needComma && @prevIdx >= 0) @prevIdx + 1 else closePos;
-                                            let snippet =
-                                                if (needComma) ",\n" + armIndent + missingPat + " -> (),"
-                                                else armIndent + missingPat + " -> (),\n" + baseIndent;
-                                            let key = "match:" + intToStr(closePos) + ":" + missingPat;
-                                            if (!mapContains(seen, key)) {
-                                                mapInsert(seen, key, true);
-                                                actionsRev <- Cons(makeQuickFixAction(
-                                                    "Add missing match arm '" + missingPat + "'",
-                                                    doc.dsUri, doc.dsText, insertPos, insertPos, snippet, Some(diagVal)
-                                                ), @actionsRev)
-                                            }
-                                        },
-                                        None -> (),
-                                    }
-                                },
-                                None -> (),
-                            };
-                            // 1b. Undefined name `<sym>` -> auto-import suggestion
-                            match extractAfterPrefix(msg, "undefined name `") {
-                                Some(rest) -> match strIndexOfByte(rest, 96, 0) {
-                                    Some(bt) if (bt > 0) -> {
-                                        let symName = strSlice(rest, 0, bt);
-                                        addImportSuggestionsForSym(ss, doc, symName, diagVal, seen, actionsRev)
-                                    },
-                                    _ -> (),
-                                },
-                                None -> (),
-                            }
-                        },
-                        None -> (),
-                    }
-                });
-
-                // 2. AST-driven Quick Fixes: unused local variables -> prefix with `_`
-                match doc.dsInfer {
-                    Some(inf) -> {
-                        forEach(inf.defs, (d: Def) -> {
-                            if (d.dpos.fileId == doc.dsFileId) {
-                                match d.item {
-                                    ItForm(f) -> collectUnusedVarFixesInForm(doc.dsUri, doc.dsText, f, doc.dsFileId, reqStart, reqEnd, seen, actionsRev),
-                                    ItInstance(_, _, _, impls) ->
-                                        forEach(impls, (mi: MethodImpl) ->
-                                            collectUnusedVarFixesInForm(doc.dsUri, doc.dsText, mi.implBody, doc.dsFileId, reqStart, reqEnd, seen, actionsRev)
-                                        ),
-                                    _ -> (),
-                                }
-                            }
-                        })
-                    },
-                    None -> (),
-                };
-
-                VArr(listRev(@actionsRev))
-            },
-            None -> VArr(Nil),
-        },
+def handleCodeAction(ss: ServerState, params: Value): Value =
+    match extractDocRange(ss, params) {
         None -> VArr(Nil),
+        Some((doc, reqStart, reqEnd)) -> {
+            let seen: Map String Bool = mapNew();
+            let actionsRev: Cell (List Value) = cell Nil;
+
+            // 1. Diagnostic-driven Quick Fixes (missing match arms & auto-import for undefined symbol)
+            let ctxDiags: List Value = match objGet(params, "context") {
+                Some(ctx) -> match objGet(ctx, "diagnostics") {
+                    Some(VArr(ds)) -> ds,
+                    _ -> Nil,
+                },
+                None -> Nil,
+            };
+            forEach(ctxDiags, diagVal -> forEach(objGetStr(diagVal, "message"), msg -> {
+                // 1a. Non-exhaustive pattern match -> insert missing match arm skeleton
+                forEach(extractAfterPrefix(msg, "Non-exhaustive pattern match; missing case: "), rest -> {
+                    let missingPat = strTrim(match strIndexOfByte(rest, 10, 0) {
+                        Some(nl) -> strSlice(rest, 0, nl),
+                        None -> rest,
+                    });
+                    let diagStartOff = match objGet(diagVal, "range") {
+                        Some(dr) -> match objGet(dr, "start") {
+                            Some(sp) -> match (objGetInt(sp, "line"), objGetInt(sp, "character")) {
+                                (Some(l), Some(c)) -> lspPosToOffset(doc.dsText, l, c),
+                                _ -> reqStart,
+                            },
+                            None -> reqStart,
+                        },
+                        None -> reqStart,
+                    };
+                    forEach(findMatchCloseBrace(doc.dsText, diagStartOff), closePos -> {
+                        let baseIndent = lineIndentAt(doc.dsText, diagStartOff);
+                        let armIndent = baseIndent + "    ";
+                        let prevIdx = cell (closePos - 1);
+                        while (@prevIdx >= 0 && isSpaceByte(strByteAt(doc.dsText, @prevIdx))) {
+                            prevIdx <- @prevIdx - 1
+                        };
+                        let prevCh = if (@prevIdx >= 0) strByteAt(doc.dsText, @prevIdx) else 0;
+                        let needComma = prevCh != 44 && prevCh != 123;
+                        let insertPos = if (needComma && @prevIdx >= 0) @prevIdx + 1 else closePos;
+                        let snippet =
+                            if (needComma) ",\n" + armIndent + missingPat + " -> (),"
+                            else armIndent + missingPat + " -> (),\n" + baseIndent;
+                        let key = "match:" + intToStr(closePos) + ":" + missingPat;
+                        if (!mapContains(seen, key)) {
+                            mapInsert(seen, key, true);
+                            actionsRev <- Cons(makeQuickFixAction(
+                                "Add missing match arm '" + missingPat + "'",
+                                doc.dsUri, doc.dsText, insertPos, insertPos, snippet, Some(diagVal)
+                            ), @actionsRev)
+                        }
+                    })
+                });
+                // 1b. Undefined name `<sym>` -> auto-import suggestion
+                forEach(extractAfterPrefix(msg, "undefined name `"), rest ->
+                    match strIndexOfByte(rest, 96, 0) {
+                        Some(bt) if (bt > 0) -> addImportSuggestionsForSym(ss, doc, strSlice(rest, 0, bt), diagVal, seen, actionsRev),
+                        _ -> (),
+                    }
+                )
+            }));
+
+            // 2. AST-driven Quick Fixes: unused local variables -> prefix with `_`
+            forEach(doc.dsInfer, (inf: InferOutput) ->
+                forEach(inf.defs, (d: Def) -> {
+                    if (d.dpos.fileId == doc.dsFileId) {
+                        match d.item {
+                            ItForm(f) -> collectUnusedVarFixesInForm(doc.dsUri, doc.dsText, f, doc.dsFileId, reqStart, reqEnd, seen, actionsRev),
+                            ItInstance(_, _, _, impls) ->
+                                forEach(impls, (mi: MethodImpl) ->
+                                    collectUnusedVarFixesInForm(doc.dsUri, doc.dsText, mi.implBody, doc.dsFileId, reqStart, reqEnd, seen, actionsRev)
+                                ),
+                            _ -> (),
+                        }
+                    }
+                })
+            );
+
+            VArr(listRev(@actionsRev))
+        },
     }
-}
 
 // ============================================================================
 // JSON-RPC Dispatcher & Main Loop
@@ -1527,10 +1242,7 @@ def handleDidClose(ss: ServerState, params: Value): Void =
                 loaderRemoveOverlay(path);
                 untrackOpenUri(ss, uri);
                 let _ = mapRemove(ss.ssDocs, uri);
-                sendRpcNotification("textDocument/publishDiagnostics", VObj([
-                    ("uri", VStr(uri)),
-                    ("diagnostics", VArr(Nil)),
-                ]));
+                publishDiagnostics(uri, Nil);
                 refreshOtherOpenDocs(ss, uri)
             },
             None -> (),
@@ -1571,71 +1283,56 @@ pub def cmdLsp(args: List String): Result Int String = {
                         Some(p) -> p,
                         None -> VObj(Nil),
                     };
-                    match methodOpt {
-                        None -> (),
-                        Some(method) ->
-                            if (method == "exit") {
-                                exitCode <- if (@ss.ssShuttingDown) 0 else 1;
-                                running <- false
-                            } else if (@ss.ssShuttingDown) {
-                                match idOpt {
-                                    Some(idVal) -> sendRpcError(idVal, -32600, "Server is shutting down"),
-                                    None -> (),
-                                }
-                            } else if (method == "initialize") {
-                                let res = handleInitialize(ss, params);
-                                match idOpt { Some(idVal) -> sendRpcResponse(idVal, res), None -> () }
-                            } else if (method == "initialized") {
-                                ()
-                            } else if (method == "shutdown") {
-                                ss.ssShuttingDown <- true;
-                                match idOpt { Some(idVal) -> sendRpcResponse(idVal, VNull), None -> () }
-                            } else if (method == "textDocument/didOpen") {
-                                handleDidOpen(ss, params)
-                            } else if (method == "textDocument/didChange") {
-                                handleDidChange(ss, params)
-                            } else if (method == "textDocument/didSave") {
-                                handleDidSave(ss, params)
-                            } else if (method == "textDocument/didClose") {
-                                handleDidClose(ss, params)
-                            } else if (method == "textDocument/hover") {
-                                let res = handleHover(ss, params);
-                                match idOpt { Some(idVal) -> sendRpcResponse(idVal, res), None -> () }
-                            } else if (method == "textDocument/definition") {
-                                let res = handleDefinition(ss, params);
-                                match idOpt { Some(idVal) -> sendRpcResponse(idVal, res), None -> () }
-                            } else if (method == "textDocument/references") {
-                                let res = handleReferences(ss, params);
-                                match idOpt { Some(idVal) -> sendRpcResponse(idVal, res), None -> () }
-                            } else if (method == "textDocument/prepareRename") {
-                                let res = handlePrepareRename(ss, params);
-                                match idOpt { Some(idVal) -> sendRpcResponse(idVal, res), None -> () }
-                            } else if (method == "textDocument/rename") {
-                                match handleRename(ss, params) {
-                                    Ok(res) -> match idOpt { Some(idVal) -> sendRpcResponse(idVal, res), None -> () },
-                                    Err((code, emsg)) -> match idOpt { Some(idVal) -> sendRpcError(idVal, code, emsg), None -> () },
-                                }
-                            } else if (method == "textDocument/inlayHint") {
-                                let res = handleInlayHint(ss, params);
-                                match idOpt { Some(idVal) -> sendRpcResponse(idVal, res), None -> () }
-                            } else if (method == "textDocument/codeAction") {
-                                let res = handleCodeAction(ss, params);
-                                match idOpt { Some(idVal) -> sendRpcResponse(idVal, res), None -> () }
-                            } else if (method == "textDocument/documentSymbol") {
-                                let res = handleDocumentSymbol(ss, params);
-                                match idOpt { Some(idVal) -> sendRpcResponse(idVal, res), None -> () }
-                            } else if (method == "textDocument/completion") {
-                                let res = handleCompletion(ss, params);
-                                match idOpt { Some(idVal) -> sendRpcResponse(idVal, res), None -> () }
-                            } else if (strStartsWith(method, "$/")) {
-                                ()
-                            } else {
-                                match idOpt {
-                                    Some(idVal) -> sendRpcError(idVal, -32601, "Method not found: " + method),
-                                    None -> (),
-                                }
-                            },
-                    }
+                    let replyOpt = (res: Value) -> forEach(idOpt, idVal -> sendRpcResponse(idVal, res));
+                    let errorOpt = (code: Int, emsg: String) -> forEach(idOpt, idVal -> sendRpcError(idVal, code, emsg));
+                    forEach(methodOpt, method ->
+                        if (method == "exit") {
+                            exitCode <- if (@ss.ssShuttingDown) 0 else 1;
+                            running <- false
+                        } else if (@ss.ssShuttingDown) {
+                            errorOpt(-32600, "Server is shutting down")
+                        } else if (method == "initialize") {
+                            replyOpt(handleInitialize(ss, params))
+                        } else if (method == "initialized") {
+                            ()
+                        } else if (method == "shutdown") {
+                            ss.ssShuttingDown <- true;
+                            replyOpt(VNull)
+                        } else if (method == "textDocument/didOpen") {
+                            handleDidOpen(ss, params)
+                        } else if (method == "textDocument/didChange") {
+                            handleDidChange(ss, params)
+                        } else if (method == "textDocument/didSave") {
+                            handleDidSave(ss, params)
+                        } else if (method == "textDocument/didClose") {
+                            handleDidClose(ss, params)
+                        } else if (method == "textDocument/hover") {
+                            replyOpt(handleHover(ss, params))
+                        } else if (method == "textDocument/definition") {
+                            replyOpt(handleDefinition(ss, params))
+                        } else if (method == "textDocument/references") {
+                            replyOpt(handleReferences(ss, params))
+                        } else if (method == "textDocument/prepareRename") {
+                            replyOpt(handlePrepareRename(ss, params))
+                        } else if (method == "textDocument/rename") {
+                            match handleRename(ss, params) {
+                                Ok(res) -> replyOpt(res),
+                                Err((code, emsg)) -> errorOpt(code, emsg),
+                            }
+                        } else if (method == "textDocument/inlayHint") {
+                            replyOpt(handleInlayHint(ss, params))
+                        } else if (method == "textDocument/codeAction") {
+                            replyOpt(handleCodeAction(ss, params))
+                        } else if (method == "textDocument/documentSymbol") {
+                            replyOpt(handleDocumentSymbol(ss, params))
+                        } else if (method == "textDocument/completion") {
+                            replyOpt(handleCompletion(ss, params))
+                        } else if (strStartsWith(method, "$/")) {
+                            ()
+                        } else {
+                            errorOpt(-32601, "Method not found: " + method)
+                        }
+                    )
                 },
             },
         }

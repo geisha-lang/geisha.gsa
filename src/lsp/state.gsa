@@ -1,15 +1,15 @@
 // Geisha LSP: Document & server state, package resolution, frontend analysis & diagnostics
 
-use std.control.{Foldable, forEach}
+use std.control.{forEach, any}
 use std.option.{Option, Some, None}
 use std.result.{Result, Ok, Err}
-use std.list.{listRev, listAppend}
+use std.list.{listAppend, listFilter}
 use std.vec.{Vec, vecLen, vecGetOr}
 use std.map.{Map, mapGet, mapInsert}
-use std.str.{strStartsWith, strEndsWith}
-use std.path.{pathDirname, pathJoin}
+use std.str.{strStartsWith}
+use std.path.{pathDirname}
 use std.codec.{Value, VInt, VStr, VArr, VObj}
-use sys.fs.{fileExists, isDir, readDir}
+use sys.fs.{fileExists}
 use ast.{FileModule}
 use diag.{
     SourceFile,
@@ -31,8 +31,9 @@ use loader.{
 }
 use infer.{InferOutput, inferProgram}
 use core.pipeline.lowerToCoreForCheck
-use pkg.{findProjectRoot, resolveProjectGraph, toLoaderPkgSpecs, sanitizeIdentAlias}
-use lsp.protocol.{makeLspRange, pathToUri, sendRpcNotification, uriToPath}
+use pkg.{findProjectRoot, resolveProjectGraph, toLoaderPkgSpecs, buildSelfPkgGraph}
+use doc.collectGsaFilesRec
+use lsp.protocol.{lspPosToOffset, makeLspRange, objGet, objGetInt, objGetStr, pathToUri, sendRpcNotification, uriToPath}
 
 // ============================================================================
 // Document State & Frontend Analysis
@@ -69,67 +70,96 @@ pub def resolveClientUriForPath(ss: ServerState, path: String): String =
         None -> pathToUri(path),
     }
 
-def trackOpenUri(ss: ServerState, uri: String): Void = {
-    let cur = @ss.ssOpenUris;
-    let found = cell false;
-    let it = cell cur;
-    while (match @it { Nil -> false, _ -> !@found }) {
-        match @it {
-            Cons(u, r) -> { if (u == uri) found <- true; it <- r },
-            Nil -> (),
-        }
-    };
-    if (!@found) ss.ssOpenUris <- Cons(uri, cur)
-}
+pub def extractDoc(ss: ServerState, params: Value): Option DocState =
+    match objGet(params, "textDocument") {
+        Some(td) -> match objGetStr(td, "uri") {
+            Some(uri) -> mapGet(ss.ssDocs, uri),
+            None -> None,
+        },
+        None -> None,
+    }
 
-pub def untrackOpenUri(ss: ServerState, uri: String): Void = {
-    let accRev = cell Nil;
-    forEach(@ss.ssOpenUris, u -> if (u != uri) accRev <- Cons(u, @accRev));
-    ss.ssOpenUris <- listRev(@accRev)
-}
+pub def extractDocPos(ss: ServerState, params: Value): Option (DocState, Int) =
+    match (extractDoc(ss, params), objGet(params, "position")) {
+        (Some(doc), Some(pos)) -> match (objGetInt(pos, "line"), objGetInt(pos, "character")) {
+            (Some(line), Some(ch)) -> Some((doc, lspPosToOffset(doc.dsText, line, ch))),
+            _ -> None,
+        },
+        _ -> None,
+    }
+
+pub def extractDocRange(ss: ServerState, params: Value): Option (DocState, Int, Int) =
+    match extractDoc(ss, params) {
+        None -> None,
+        Some(doc) -> {
+            let (s, e) = match objGet(params, "range") {
+                Some(rng) -> match (objGet(rng, "start"), objGet(rng, "end")) {
+                    (Some(sp), Some(ep)) -> match (objGetInt(sp, "line"), objGetInt(sp, "character"), objGetInt(ep, "line"), objGetInt(ep, "character")) {
+                        (Some(sl), Some(sc), Some(el), Some(ec)) ->
+                            (lspPosToOffset(doc.dsText, sl, sc), lspPosToOffset(doc.dsText, el, ec)),
+                        _ -> (0, strLen(doc.dsText)),
+                    },
+                    _ -> (0, strLen(doc.dsText)),
+                },
+                None -> (0, strLen(doc.dsText)),
+            };
+            Some((doc, s, e))
+        },
+    }
+
+pub def publishDiagnostics(uri: String, diags: List Value): Void =
+    sendRpcNotification("textDocument/publishDiagnostics", VObj([
+        ("uri", VStr(uri)),
+        ("diagnostics", VArr(diags)),
+    ]))
+
+def trackOpenUri(ss: ServerState, uri: String): Void =
+    if (!any(@ss.ssOpenUris, u -> u == uri)) ss.ssOpenUris <- Cons(uri, @ss.ssOpenUris)
+
+pub def untrackOpenUri(ss: ServerState, uri: String): Void =
+    ss.ssOpenUris <- listFilter(@ss.ssOpenUris, u -> u != uri)
 
 pub def resolveDocPkgSpecs(filePath: String): (PkgSpec, List PkgSpec) = {
     let dir = pathDirname(filePath);
     let searchDir = if (strLen(dir) == 0) "." else dir;
+    let fallback = (MkPkgSpec { pkgId: "", pkgName: "", srcRoots: [searchDir], deps: Nil }, Nil);
     match findProjectRoot(searchDir) {
         Some(projDir) -> match resolveProjectGraph(projDir, false, None, false) {
             Ok((rootMf, rootSpec, resolvedPkgs)) -> {
-                let extSpecs0 = toLoaderPkgSpecs(resolvedPkgs);
-                let roots = listAppend(rootSpec.srcRoots, [searchDir]);
-                if (rootMf.mfName != "") {
-                    let selfPkgId = "__self_" + sanitizeIdentAlias(rootMf.mfName);
-                    let selfPkgSpec = MkPkgSpec {
-                        pkgId: selfPkgId,
-                        pkgName: rootMf.mfName,
-                        srcRoots: rootSpec.srcRoots,
-                        deps: rootSpec.deps,
-                    };
-                    let mergedRoot = MkPkgSpec {
-                        pkgId: rootSpec.pkgId,
-                        pkgName: rootSpec.pkgName,
-                        srcRoots: roots,
-                        deps: listAppend(rootSpec.deps, [(rootMf.mfName, selfPkgId)]),
-                    };
-                    (mergedRoot, Cons(selfPkgSpec, extSpecs0))
-                } else {
-                    let mergedRoot = MkPkgSpec {
-                        pkgId: rootSpec.pkgId,
-                        pkgName: rootSpec.pkgName,
-                        srcRoots: roots,
-                        deps: rootSpec.deps,
-                    };
-                    (mergedRoot, extSpecs0)
-                }
+                let (baseRoot, allExt) = buildSelfPkgGraph(rootMf, rootSpec, toLoaderPkgSpecs(resolvedPkgs), None, false);
+                let mergedRoot = MkPkgSpec {
+                    pkgId: rootSpec.pkgId,
+                    pkgName: rootSpec.pkgName,
+                    srcRoots: listAppend(baseRoot.srcRoots, [searchDir]),
+                    deps: baseRoot.deps,
+                };
+                (mergedRoot, allExt)
             },
-            Err(_) -> (MkPkgSpec { pkgId: "", pkgName: "", srcRoots: [searchDir], deps: Nil }, Nil),
+            Err(_) -> fallback,
         },
-        None -> (MkPkgSpec { pkgId: "", pkgName: "", srcRoots: [searchDir], deps: Nil }, Nil),
+        None -> fallback,
     }
 }
 
 pub def getSourceFileFromVec(files: Vec SourceFile, fileId: Int): Option SourceFile =
     if (fileId <= 0 || fileId > vecLen(files)) None
     else Some(vecGetOr(files, fileId - 1, MkSourceFile { sfPath: "", sfContent: "" }))
+
+def makeDiagObj(range: Value, codeOpt: Option String, msg: String): Value = match codeOpt {
+    Some(code) -> VObj([
+        ("range", range),
+        ("severity", VInt(intToI64(1))),
+        ("code", VStr(code)),
+        ("source", VStr("geisha")),
+        ("message", VStr(msg)),
+    ]),
+    None -> VObj([
+        ("range", range),
+        ("severity", VInt(intToI64(1))),
+        ("source", VStr("geisha")),
+        ("message", VStr(msg)),
+    ]),
+}
 
 pub def buildDiagWithTarget(ss: ServerState, docUri: String, docPath: String, docText: String, errMsg: String, files: Vec SourceFile): (String, Value) =
     match diagLastError() {
@@ -138,49 +168,20 @@ pub def buildDiagWithTarget(ss: ServerState, docUri: String, docPath: String, do
                 Some(h) -> rec.drMsg + "\nhint: " + h,
                 None -> rec.drMsg,
             };
+            let codeOpt = Some(rec.drKind);
             let docCanon = loaderCanonicalPath(docPath);
             match getSourceFileFromVec(files, rec.drFileId) {
                 Some(sf) if (sf.sfPath == docPath || loaderCanonicalPath(sf.sfPath) == docCanon) ->
-                    (docUri, VObj([
-                        ("range", makeLspRange(docText, rec.drStart, rec.drEnd)),
-                        ("severity", VInt(intToI64(1))),
-                        ("code", VStr(rec.drKind)),
-                        ("source", VStr("geisha")),
-                        ("message", VStr(fullMsg)),
-                    ])),
+                    (docUri, makeDiagObj(makeLspRange(docText, rec.drStart, rec.drEnd), codeOpt, fullMsg)),
                 Some(sf) if (strLen(sf.sfPath) > 0 && (strStartsWith(sf.sfPath, "/") || strStartsWith(sf.sfPath, "//") || fileExists(sf.sfPath))) ->
-                    (resolveClientUriForPath(ss, sf.sfPath), VObj([
-                        ("range", makeLspRange(sf.sfContent, rec.drStart, rec.drEnd)),
-                        ("severity", VInt(intToI64(1))),
-                        ("code", VStr(rec.drKind)),
-                        ("source", VStr("geisha")),
-                        ("message", VStr(fullMsg)),
-                    ])),
+                    (resolveClientUriForPath(ss, sf.sfPath), makeDiagObj(makeLspRange(sf.sfContent, rec.drStart, rec.drEnd), codeOpt, fullMsg)),
                 Some(sf) if (strLen(sf.sfPath) > 0) ->
-                    (docUri, VObj([
-                        ("range", makeLspRange(docText, 0, 1)),
-                        ("severity", VInt(intToI64(1))),
-                        ("code", VStr(rec.drKind)),
-                        ("source", VStr("geisha")),
-                        ("message", VStr(sf.sfPath + ": " + fullMsg)),
-                    ])),
+                    (docUri, makeDiagObj(makeLspRange(docText, 0, 1), codeOpt, sf.sfPath + ": " + fullMsg)),
                 _ ->
-                    (docUri, VObj([
-                        ("range", makeLspRange(docText, 0, 1)),
-                        ("severity", VInt(intToI64(1))),
-                        ("code", VStr(rec.drKind)),
-                        ("source", VStr("geisha")),
-                        ("message", VStr(fullMsg)),
-                    ])),
+                    (docUri, makeDiagObj(makeLspRange(docText, 0, 1), codeOpt, fullMsg)),
             }
         },
-        None ->
-            (docUri, VObj([
-                ("range", makeLspRange(docText, 0, 1)),
-                ("severity", VInt(intToI64(1))),
-                ("source", VStr("geisha")),
-                ("message", VStr(errMsg)),
-            ])),
+        None -> (docUri, makeDiagObj(makeLspRange(docText, 0, 1), None, errMsg)),
     }
 
 pub def runFrontendCheck(path: String, text: String, rootSpec: PkgSpec, extSpecs: List PkgSpec): Result InferOutput String = {
@@ -198,12 +199,7 @@ pub def clearStaleForeignDiag(prevDocOpt: Option DocState, currentUri: String, n
                     Some(nt) -> nt == oldTarget,
                     None -> false,
                 };
-                if (!stillSame) {
-                    sendRpcNotification("textDocument/publishDiagnostics", VObj([
-                        ("uri", VStr(oldTarget)),
-                        ("diagnostics", VArr(Nil)),
-                    ]))
-                }
+                if (!stillSame) publishDiagnostics(oldTarget, Nil)
             },
             _ -> (),
         },
@@ -248,10 +244,7 @@ pub def analyzeSingleDoc(ss: ServerState, uri: String, text: String, version: In
                 dsDiagTargetUri: None,
             };
             mapInsert(ss.ssDocs, uri, st);
-            sendRpcNotification("textDocument/publishDiagnostics", VObj([
-                ("uri", VStr(uri)),
-                ("diagnostics", VArr(Nil)),
-            ]))
+            publishDiagnostics(uri, Nil)
         },
         Err(errMsg) -> {
             let (targetUri, diagObj) = buildDiagWithTarget(ss, uri, path, text, errMsg, filesSnap);
@@ -282,16 +275,8 @@ pub def analyzeSingleDoc(ss: ServerState, uri: String, text: String, version: In
                 dsDiagTargetUri: foreignOpt,
             };
             mapInsert(ss.ssDocs, uri, st);
-            if (targetUri != uri) {
-                sendRpcNotification("textDocument/publishDiagnostics", VObj([
-                    ("uri", VStr(uri)),
-                    ("diagnostics", VArr(Nil)),
-                ]))
-            };
-            sendRpcNotification("textDocument/publishDiagnostics", VObj([
-                ("uri", VStr(targetUri)),
-                ("diagnostics", VArr([diagObj])),
-            ]))
+            if (targetUri != uri) publishDiagnostics(uri, Nil);
+            publishDiagnostics(targetUri, [diagObj])
         },
     }
 }
@@ -316,23 +301,7 @@ pub def analyzeAndPublish(ss: ServerState, uri: String, text: String, version: I
     refreshOtherOpenDocs(ss, uri)
 }
 
-pub def isIgnoredWorkspaceDir(name: String): Bool =
-    name == ".git" || name == "build" || name == "dist" || name == "target"
-    || name == "node_modules" || strStartsWith(name, ".")
-
-pub def collectWorkspaceGsaFiles(dir: String, outRev: Cell (List String)): Void =
-    match readDir(dir) {
-        Err(_) -> (),
-        Ok(entries) -> {
-            forEach(entries, nm -> {
-                if (!isIgnoredWorkspaceDir(nm)) {
-                    let full = pathJoin(dir, nm);
-                    if (isDir(full)) {
-                        collectWorkspaceGsaFiles(full, outRev)
-                    } else if (strEndsWith(nm, ".gsa")) {
-                        outRev <- Cons(full, @outRev)
-                    }
-                }
-            })
-        },
-    }
+pub def collectWorkspaceGsaFiles(dir: String, outRev: Cell (List String)): Void = {
+    let _ = collectGsaFilesRec(dir, true, false, true, outRev);
+    ()
+}

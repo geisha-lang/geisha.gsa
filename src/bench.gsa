@@ -1,57 +1,28 @@
 // Microbenchmark Runner (`geisha bench [file.gsa|filter] [--iters N] [--warmup N] [--rounds N] [--filter <pat>] [--json]`)
 
-use std.control.{Foldable, forEach}
+use std.control.{forEach, any, all, tryForEach}
 use std.option.{Option, Some, None}
 use std.result.{Result, Ok, Err}
-use std.list.{listRev, listAppend, listFilter}
-use std.buf.{StringBuf, bufNew, bufPushStr, bufPushByte, bufToString}
-use std.str.{strStartsWith, strEndsWith, strTrim, strSplitChar, strJoin, intToStr, parseInt}
+use std.list.{listRev, listMap, listFilter}
+use std.buf.{bufNew, bufPushStr, bufPushByte, bufToString}
+use std.str.{strStartsWith, strEndsWith, strContains, strTrim, strSplitChar, strJoin, intToStr, parseInt}
 use std.path.{pathJoin, pathDirname, pathStem}
 use std.codec.{Value, VObj, VStr, VInt, VFloat}
 use json.{parse, stringify}
 use sys.env.hostOs
 use sys.fs.{fileExists, isDir, readFile, removeFile, mkdirAll, readDir}
 use sys.io.eprintLn
+use sys.proc.{ExitStatus, Exited, Signaled, command, cmdCwd, cmdEnv, run as procRun, spawn as procSpawn, childWait}
 use ast.{
-    Span, emptySpan, ModuleItem, ModDef, Item, ItForm, ExAbs, sortUniqueStrings, addUniqueStr
+    Span, ModDef, ItForm, ExAbs, sortUniqueStrings, addUniqueStr
 }
 use diag.{diagReset, diagRegisterFile, formatSpanDiag}
 use parser.parseFileModuleInFile
 use loader.{PkgSpec, MkPkgSpec}
 use pkg.{
     Manifest, TargetCfg, CompileCallbacks, emptyTargetCfgWithDts, buildSelfHarnessEnv,
-    geishaHomeDir, findProjectRoot, resolveProjectGraph, resolveRelList
+    geishaHomeDir, findProjectRoot, resolveProjectGraph, resolveRelList, currentPid, lookupVal
 }
-
-extern "gs_sys_getpid" def c_raw_bench_getpid(): Int32
-extern "gs_proc_spawn" def c_raw_bench_proc_spawn(
-    program: String,
-    argBlob: String,
-    argc: Int32,
-    cwd: String,
-    envMode: Int32,
-    envBlob: String,
-    envc: Int32,
-    stdioPacked: Int32,
-    ownGroup: Int32,
-    outInts: Ptr
-): Int32
-extern "gs_proc_wait" def c_raw_bench_proc_wait(pid: Int32, nohang: Int32): Int64
-extern "gs_pipe_read" def c_raw_bench_pipe_read(fd: Int32, buf: Ptr, cap: Int32): Int32
-extern "gs_pipe_close" def c_raw_bench_pipe_close(fd: Int32): Int32
-extern "gs_pipe_poll2" def c_raw_bench_pipe_poll2(fd0: Int32, fd1: Int32, timeoutMs: Int32): Int32
-def c_bench_getpid(): Int = i32ToInt(c_raw_bench_getpid())
-def c_bench_proc_spawn(
-    program: String, argBlob: String, argc: Int, cwd: String, envMode: Int,
-    envBlob: String, envc: Int, stdioPacked: Int, ownGroup: Int, outInts: Ptr
-): Int = i32ToInt(c_raw_bench_proc_spawn(
-    program, argBlob, intToI32(argc), cwd, intToI32(envMode),
-    envBlob, intToI32(envc), intToI32(stdioPacked), intToI32(ownGroup), outInts
-))
-def c_bench_proc_wait(pid: Int, nohang: Int): Int64 = c_raw_bench_proc_wait(intToI32(pid), intToI32(nohang))
-def c_bench_pipe_read(fd: Int, buf: Ptr, cap: Int): Int = i32ToInt(c_raw_bench_pipe_read(intToI32(fd), buf, intToI32(cap)))
-def c_bench_pipe_close(fd: Int): Int = i32ToInt(c_raw_bench_pipe_close(intToI32(fd)))
-def c_bench_pipe_poll2(fd0: Int, fd1: Int, timeoutMs: Int): Int = i32ToInt(c_raw_bench_pipe_poll2(intToI32(fd0), intToI32(fd1), intToI32(timeoutMs)))
 
 data BenchCliOpts {
     MkBenchCliOpts {
@@ -87,51 +58,26 @@ def parseBenchSubArgs(args: List String, jsonFromTop: Bool): Result BenchCliOpts
     let errOpt: Cell (Option String) = cell None;
 
     let cur = cell args;
+    let takeIntArg = (flag: String, minVal: Int, dst: Cell (Option Int), rest: List String) -> match rest {
+        Cons(val, r2) -> {
+            match parsePositiveIntArg(flag, val, minVal) {
+                Ok(n) -> dst <- Some(n),
+                Err(e) -> errOpt <- Some(e),
+            };
+            cur <- r2
+        },
+        Nil -> errOpt <- Some("missing integer after '" + flag + "'"),
+    };
     while (match @errOpt { None -> true, Some(_) -> false } && match @cur { Nil -> false, _ -> true }) {
         match @cur {
-            Cons(a, rest) -> {
-                if (a == "--json") {
-                    jsonFlag <- true;
-                    cur <- rest
-                } else if (a == "--iters") {
+            Cons(a, rest) ->
+                if (a == "--json") { jsonFlag <- true; cur <- rest }
+                else if (a == "--iters") takeIntArg("--iters", 1, itersOpt, rest)
+                else if (a == "--warmup") takeIntArg("--warmup", 0, warmupOpt, rest)
+                else if (a == "--rounds") takeIntArg("--rounds", 1, roundsOpt, rest)
+                else if (a == "--filter") {
                     match rest {
-                        Cons(val, r2) -> {
-                            match parsePositiveIntArg("--iters", val, 1) {
-                                Ok(n) -> itersOpt <- Some(n),
-                                Err(e) -> errOpt <- Some(e),
-                            };
-                            cur <- r2
-                        },
-                        Nil -> errOpt <- Some("missing integer after '--iters'"),
-                    }
-                } else if (a == "--warmup") {
-                    match rest {
-                        Cons(val, r2) -> {
-                            match parsePositiveIntArg("--warmup", val, 0) {
-                                Ok(n) -> warmupOpt <- Some(n),
-                                Err(e) -> errOpt <- Some(e),
-                            };
-                            cur <- r2
-                        },
-                        Nil -> errOpt <- Some("missing integer after '--warmup'"),
-                    }
-                } else if (a == "--rounds") {
-                    match rest {
-                        Cons(val, r2) -> {
-                            match parsePositiveIntArg("--rounds", val, 1) {
-                                Ok(n) -> roundsOpt <- Some(n),
-                                Err(e) -> errOpt <- Some(e),
-                            };
-                            cur <- r2
-                        },
-                        Nil -> errOpt <- Some("missing integer after '--rounds'"),
-                    }
-                } else if (a == "--filter") {
-                    match rest {
-                        Cons(val, r2) -> {
-                            filterOpt <- Some(val);
-                            cur <- r2
-                        },
+                        Cons(val, r2) -> { filterOpt <- Some(val); cur <- r2 },
                         Nil -> errOpt <- Some("missing pattern after '--filter'"),
                     }
                 } else if (strLen(a) > 0 && strByteAt(a, 0) == 45) {
@@ -147,8 +93,7 @@ def parseBenchSubArgs(args: List String, jsonFromTop: Bool): Result BenchCliOpts
                     } else {
                         errOpt <- Some("unexpected argument for 'geisha bench': '" + a + "'")
                     }
-                }
-            },
+                },
             Nil -> (),
         }
     };
@@ -163,31 +108,6 @@ def parseBenchSubArgs(args: List String, jsonFromTop: Bool): Result BenchCliOpts
             bRounds: @roundsOpt,
             bJson: @jsonFlag,
         }),
-    }
-}
-
-def strContainsSub(hay: String, needle: String): Bool = {
-    let hl = strLen(hay);
-    let nl = strLen(needle);
-    if (nl == 0) true
-    else if (nl > hl) false
-    else {
-        let i = cell 0;
-        let found = cell false;
-        let limit = hl - nl;
-        while (@i <= limit && !@found) {
-            let start = @i;
-            let j = cell 0;
-            let ok = cell true;
-            while (@j < nl && @ok) {
-                if (strByteAt(hay, start + @j) != strByteAt(needle, @j)) {
-                    ok <- false
-                };
-                j <- @j + 1
-            };
-            if (@ok) found <- true else i <- start + 1
-        };
-        @found
     }
 }
 
@@ -299,21 +219,13 @@ def filterBenchFnNames(fns: List String, filePath: String, filterOpt: Option Str
         None -> fns,
         Some(pat) if (strLen(pat) == 0) -> fns,
         Some(pat) ->
-            if (strContainsSub(filePath, pat)) fns
-            else {
-                listFilter(fns, nm -> strContainsSub(nm, pat))
-            },
+            if (strContains(filePath, pat)) fns
+            else listFilter(fns, nm -> strContains(nm, pat)),
     }
 
 def listSortedGsaFilesInDir(dir: String): Result (List String) String = {
     let entries = readDir(dir)?;
-    let gsaFiles: Cell (List String) = cell Nil;
-    forEach(sortUniqueStrings(entries), nm -> {
-        if (strEndsWith(nm, ".gsa")) {
-            gsaFiles <- listAppend(@gsaFiles, [pathJoin(dir, nm)])
-        }
-    });
-    Ok(@gsaFiles)
+    Ok(listMap(listFilter(sortUniqueStrings(entries), nm -> strEndsWith(nm, ".gsa")), nm -> pathJoin(dir, nm)))
 }
 
 def discoverProjectBenchFiles(projectDir: String, mf: Manifest): Result (List String) String =
@@ -333,33 +245,19 @@ def discoverProjectBenchFiles(projectDir: String, mf: Manifest): Result (List St
                     Err("no 'benches/' directory or 'benches = [...]' entry in geisha.toml")
                 } else {
                     let srcFiles = listSortedGsaFilesInDir(srcDir)?;
-                    let matched: Cell (List String) = cell Nil;
-                    let errOpt: Cell (Option String) = cell None;
-                    let cur = cell srcFiles;
-                    while (match @errOpt { None -> true, Some(_) -> false } && match @cur { Nil -> false, _ -> true }) {
-                        match @cur {
-                            Cons(sf, r) -> {
-                                match readFile(sf) {
-                                    Ok(raw) -> match inspectBenchFile(sf, raw) {
-                                        Ok(info) -> match info.ibBenchFns {
-                                            Cons(_, _) -> matched <- listAppend(@matched, [sf]),
-                                            Nil -> (),
-                                        },
-                                        Err(e) -> errOpt <- Some(e),
-                                    },
-                                    Err(e) -> errOpt <- Some(e),
-                                };
-                                cur <- r
-                            },
+                    let matchedRev: Cell (List String) = cell Nil;
+                    tryForEach(srcFiles, sf -> {
+                        let raw = readFile(sf)?;
+                        let info = inspectBenchFile(sf, raw)?;
+                        match info.ibBenchFns {
+                            Cons(_, _) -> matchedRev <- Cons(sf, @matchedRev),
                             Nil -> (),
-                        }
-                    };
-                    match @errOpt {
-                        Some(e) -> Err(e),
-                        None -> match @matched {
-                            Nil -> Err("no 'benches/' directory, 'benches = [...]' entry in geisha.toml, or 'bench_*' functions in '" + srcDir + "'"),
-                            xs -> Ok(xs),
-                        },
+                        };
+                        Ok(())
+                    })?;
+                    match listRev(@matchedRev) {
+                        Nil -> Err("no 'benches/' directory, 'benches = [...]' entry in geisha.toml, or 'bench_*' functions in '" + srcDir + "'"),
+                        xs -> Ok(xs),
                     }
                 }
             }
@@ -371,125 +269,41 @@ def buildBenchEnvVars(
     bOpts: BenchCliOpts,
     passFilterToChild: Bool
 ): List (String, String) = {
-    let vars: Cell (List (String, String)) = cell ([
-        ("GEISHA_BENCH_FILE", filePath),
+    let varsRev: Cell (List (String, String)) = cell [
         ("GEISHA_BENCH_JSON", if (bOpts.bJson) "1" else "0"),
-    ]);
+        ("GEISHA_BENCH_FILE", filePath),
+    ];
     if (passFilterToChild) {
         match bOpts.bFilter {
-            Some(pat) if (strLen(pat) > 0) ->
-                vars <- listAppend(@vars, [("GEISHA_BENCH_FILTER", pat)]),
+            Some(pat) if (strLen(pat) > 0) -> varsRev <- Cons(("GEISHA_BENCH_FILTER", pat), @varsRev),
             _ -> (),
         }
     } else {
-        vars <- listAppend(@vars, [("GEISHA_BENCH_FILTER", "")])
+        varsRev <- Cons(("GEISHA_BENCH_FILTER", ""), @varsRev)
     };
-    match bOpts.bIters {
-        Some(n) -> vars <- listAppend(@vars, [("GEISHA_BENCH_ITERS", intToStr(n))]),
-        None -> (),
-    };
-    match bOpts.bWarmup {
-        Some(n) -> vars <- listAppend(@vars, [("GEISHA_BENCH_WARMUP", intToStr(n))]),
-        None -> (),
-    };
-    match bOpts.bRounds {
-        Some(n) -> vars <- listAppend(@vars, [("GEISHA_BENCH_ROUNDS", intToStr(n))]),
-        None -> (),
-    };
-    @vars
+    forEach(bOpts.bIters, n -> varsRev <- Cons(("GEISHA_BENCH_ITERS", intToStr(n)), @varsRev));
+    forEach(bOpts.bWarmup, n -> varsRev <- Cons(("GEISHA_BENCH_WARMUP", intToStr(n)), @varsRev));
+    forEach(bOpts.bRounds, n -> varsRev <- Cons(("GEISHA_BENCH_ROUNDS", intToStr(n)), @varsRev));
+    listRev(@varsRev)
 }
 
-def packBenchArgBlob(prog: String): (String, Int) = {
-    let b = bufNew();
-    bufPushStr(b, prog);
-    bufPushByte(b, 0);
-    (bufToString(b), 1)
-}
-
-def packBenchEnvBlob(vars: List (String, String)): (String, Int) = {
-    let b = bufNew();
-    let count = cell 0;
-    forEach(vars, entry -> {
-        let (k, v) = entry;
-        bufPushStr(b, k);
-        bufPushByte(b, 61);
-        bufPushStr(b, v);
-        bufPushByte(b, 0);
-        count <- @count + 1
-    });
-    (bufToString(b), @count)
-}
-
-def readI32Le(p: Ptr, off: Int): Int =
-    ptrByteAt(p, off)
-    | (ptrByteAt(p, off + 1) << 8)
-    | (ptrByteAt(p, off + 2) << 16)
-    | (ptrByteAt(p, off + 3) << 24)
-
-def pushPtrBytes(b: StringBuf, p: Ptr, n: Int): Void = {
-    let i = cell 0;
-    while (@i < n) {
-        bufPushByte(b, ptrByteAt(p, @i));
-        i <- @i + 1
-    }
-}
-
-// Spawn benchmark binary directly via posix_spawnp (no `/bin/sh`, no `.tmp` files).
+// Spawn benchmark binary directly via `sys.proc` (no `/bin/sh`, no `.tmp` files).
 // Text mode inherits stdout/stderr for real-time streaming; JSON mode pipes stdout/stderr for aggregation.
 def execBenchBinDirect(
     outBin: String,
     workDirOpt: Option String,
     envVars: List (String, String),
     capturePipes: Bool
-): Result (Int, Int, String, String) String = {
-    let (argBlob, argc) = packBenchArgBlob(outBin);
-    let (envBlob, envc) = packBenchEnvBlob(envVars);
-    let cwdStr = match workDirOpt { Some(wd) -> wd, None -> "" };
-    // stdioPacked: stdin=Inherit(0), stdout/stderr=Piped(2) when capturePipes else Inherit(0)
-    let stdioPacked = if (capturePipes) (0 | (2 << 2) | (2 << 4)) else 0;
-    let outInts = ptrAllocBytes(16);
-    let rc = c_bench_proc_spawn(outBin, argBlob, argc, cwdStr, 1, envBlob, envc, stdioPacked, 0, outInts);
-    if (rc != 0) {
-        Err("failed to spawn benchmark binary '" + outBin + "'")
+): Result (ExitStatus, String, String) String = {
+    let c0 = cmdEnv(command(outBin, Nil), envVars);
+    let cmd = match workDirOpt { Some(wd) -> cmdCwd(c0, wd), None -> c0 };
+    if (capturePipes) {
+        let out = procRun(cmd)?;
+        Ok((out.status, out.stdout, out.stderr))
     } else {
-        let pid = readI32Le(outInts, 0);
-        let outFd = cell (readI32Le(outInts, 8));
-        let errFd = cell (readI32Le(outInts, 12));
-        let outBuf = bufNew();
-        let errBuf = bufNew();
-        if (capturePipes) {
-            let scratch = ptrAllocBytes(16384);
-            let ioDone = cell false;
-            while (!@ioDone && (@outFd >= 0 || @errFd >= 0)) {
-                let mask = c_bench_pipe_poll2(@outFd, @errFd, -1);
-                if (mask <= 0) {
-                    ioDone <- true
-                } else {
-                    if ((mask & 1) != 0 && @outFd >= 0) {
-                        let n = c_bench_pipe_read(@outFd, scratch, 16384);
-                        if (n <= 0) { let _ = c_bench_pipe_close(@outFd); outFd <- -1 }
-                        else pushPtrBytes(outBuf, scratch, n)
-                    };
-                    if ((mask & 2) != 0 && @errFd >= 0) {
-                        let n = c_bench_pipe_read(@errFd, scratch, 16384);
-                        if (n <= 0) { let _ = c_bench_pipe_close(@errFd); errFd <- -1 }
-                        else pushPtrBytes(errBuf, scratch, n)
-                    }
-                }
-            };
-            if (@outFd >= 0) { let _ = c_bench_pipe_close(@outFd); () };
-            if (@errFd >= 0) { let _ = c_bench_pipe_close(@errFd); () }
-        };
-
-        let rawWait = c_bench_proc_wait(pid, 0);
-        if (rawWait <= intToI64(0)) {
-            Err("waitpid failed for benchmark binary '" + outBin + "'")
-        } else {
-            let tag = i64ToInt(rawWait >>> 32);
-            let lowMask = (intToI64(65535) << 16) | intToI64(65535);
-            let code = i64ToInt(rawWait & lowMask);
-            Ok((tag, code, bufToString(outBuf), bufToString(errBuf)))
-        }
+        let child = procSpawn(cmd)?;
+        let st = childWait(child)?;
+        Ok((st, "", ""))
     }
 }
 
@@ -499,75 +313,29 @@ def isJsonNumber(v: Value): Bool = match v {
     _ -> false,
 }
 
-def isBenchStatsJsonObj(fields: List (String, Value)): Bool = {
-    let hasName = cell false;
-    let hasIters = cell false;
-    let hasRounds = cell false;
-    let hasTotalNs = cell false;
-    let hasMeanNs = cell false;
-    let hasMedianNs = cell false;
-    let hasMinNs = cell false;
-    let hasMaxNs = cell false;
-    let hasOpsPerSec = cell false;
-    forEach(fields, entry -> {
-        let (k, v) = entry;
-        if (k == "name") {
-            match v { VStr(_) -> hasName <- true, _ -> () }
-        } else if (k == "iters") {
-            match v { VInt(_) -> hasIters <- true, _ -> () }
-        } else if (k == "rounds") {
-            match v { VInt(_) -> hasRounds <- true, _ -> () }
-        } else if (k == "total_ns") {
-            match v { VInt(_) -> hasTotalNs <- true, _ -> () }
-        } else if (k == "mean_ns") {
-            if (isJsonNumber(v)) hasMeanNs <- true
-        } else if (k == "median_ns") {
-            if (isJsonNumber(v)) hasMedianNs <- true
-        } else if (k == "min_ns") {
-            if (isJsonNumber(v)) hasMinNs <- true
-        } else if (k == "max_ns") {
-            if (isJsonNumber(v)) hasMaxNs <- true
-        } else if (k == "ops_per_sec") {
-            if (isJsonNumber(v)) hasOpsPerSec <- true
-        }
-    });
-    @hasName
-    && @hasIters
-    && @hasRounds
-    && @hasTotalNs
-    && @hasMeanNs
-    && @hasMedianNs
-    && @hasMinNs
-    && @hasMaxNs
-    && @hasOpsPerSec
-}
+def isBenchStatsJsonObj(fields: List (String, Value)): Bool =
+    match lookupVal(fields, "name") { Some(VStr(_)) -> true, _ -> false }
+    && all(["iters", "rounds", "total_ns"], k -> match lookupVal(fields, k) { Some(VInt(_)) -> true, _ -> false })
+    && all(["mean_ns", "median_ns", "min_ns", "max_ns", "ops_per_sec"], k -> match lookupVal(fields, k) { Some(v) -> isJsonNumber(v), _ -> false })
 
 def collectJsonLines(stdout: String, accRev: Cell (List String)): Int = {
-    let lines = strSplitChar(stdout, '\n');
-    let cur = cell lines;
     let count = cell 0;
-    while (match @cur { Nil -> false, _ -> true }) {
-        match @cur {
-            Cons(line, rest) -> {
-                let t = strTrim(line);
-                let isBenchRec =
-                    if (strStartsWith(t, "{") && strEndsWith(t, "}")) {
-                        match parse(t) {
-                            Ok(VObj(fields)) -> isBenchStatsJsonObj(fields),
-                            _ -> false,
-                        }
-                    } else false;
-                if (isBenchRec) {
-                    accRev <- Cons(t, @accRev);
-                    count <- @count + 1
-                } else if (strLen(t) > 0) {
-                    eprintLn(line)
-                };
-                cur <- rest
-            },
-            Nil -> (),
+    forEach(strSplitChar(stdout, '\n'), line -> {
+        let t = strTrim(line);
+        let isBenchRec =
+            if (strStartsWith(t, "{") && strEndsWith(t, "}")) {
+                match parse(t) {
+                    Ok(VObj(fields)) -> isBenchStatsJsonObj(fields),
+                    _ -> false,
+                }
+            } else false;
+        if (isBenchRec) {
+            accRev <- Cons(t, @accRev);
+            count <- @count + 1
+        } else if (strLen(t) > 0) {
+            eprintLn(line)
         }
-    };
+    });
     @count
 }
 
@@ -604,107 +372,52 @@ def runSingleBenchFile(
     let hasBenchFns = match info.ibBenchFns { Cons(_, _) -> true, Nil -> false };
     let rootSpec = withBenchFileDirInRootSpec(rootSpec0, bf);
 
-    if (!info.ibHasMain && !hasBenchFns) {
-        if (explicitSingle) {
-            Err("no 'bench_*' functions or 'main' found in '" + bf + "'")
-        } else {
-            Ok(())
-        }
-    } else if (!info.ibHasMain && hasBenchFns) {
-        let selectedFns = filterBenchFnNames(info.ibBenchFns, bf, bOpts.bFilter);
-        match selectedFns {
-            Nil -> Ok(()),
-            _ -> {
-                let stem = pathStem(bf);
-                let pidStr = intToStr(c_bench_getpid());
-                let exeExt = if (hostOs() == "windows") ".exe" else "";
-                let outBin = pathJoin(buildDir, "bench_" + stem + "_" + pidStr + exeExt);
-                let harnessSrc = synthesizeBenchHarnessSource(src, selectedFns);
-                cbs.cbCompileNativeExeSource(
-                    bf, harnessSrc, rootSpec, extSpecs, benchTc, Some(outBin), rtOverrideOpt
-                )?;
-
-                let envVars = buildBenchEnvVars(bf, bOpts, false);
-                let runRes = execBenchBinDirect(outBin, workDirOpt, envVars, bOpts.bJson);
-                if (removeBinAfter) { let _ = removeFile(outBin); () };
-                let (tag, code, stdoutStr, stderrStr) = runRes?;
-                if (tag == 2) {
-                    Err("benchmark killed by signal " + intToStr(code) + " (" + bf + ")")
-                } else if (code != 0) {
-                    let detail = strTrim(stderrStr);
-                    Err("benchmark failed (" + bf + ", exit " + intToStr(code) + ")" + (if (strLen(detail) > 0) ": " + detail else ""))
-                } else {
-                    filesRunCell <- @filesRunCell + 1;
-                    if (bOpts.bJson) {
-                        let _ = collectJsonLines(stdoutStr, jsonLinesRev);
-                        Ok(())
-                    } else {
-                        Ok(())
-                    }
-                }
-            },
-        }
-    } else {
-        // File defines explicit `main()`
-        let stem = pathStem(bf);
-        let pidStr = intToStr(c_bench_getpid());
-        let exeExt = if (hostOs() == "windows") ".exe" else "";
-        let outBin = pathJoin(buildDir, "bench_" + stem + "_" + pidStr + exeExt);
-        cbs.cbCompileNativeExe(bf, rootSpec, extSpecs, benchTc, Some(outBin), None, rtOverrideOpt, Some(pathJoin(buildDir, "cache")))?;
-        let passFilter = match bOpts.bFilter {
-            None -> false,
-            Some(pat) ->
-                if (explicitSingle) true
-                else !strContainsSub(bf, pat),
-        };
+    let runCompiledBin = (outBin: String, passFilter: Bool, countOnlyIfJsonLines: Bool) -> {
         let envVars = buildBenchEnvVars(bf, bOpts, passFilter);
         let runRes = execBenchBinDirect(outBin, workDirOpt, envVars, bOpts.bJson);
         if (removeBinAfter) { let _ = removeFile(outBin); () };
-        let (tag, code, stdoutStr, stderrStr) = runRes?;
-        if (tag == 2) {
-            Err("benchmark killed by signal " + intToStr(code) + " (" + bf + ")")
-        } else if (code != 0) {
-            let detail = strTrim(stderrStr);
-            Err("benchmark failed (" + bf + ", exit " + intToStr(code) + ")" + (if (strLen(detail) > 0) ": " + detail else ""))
-        } else {
-            if (bOpts.bJson) {
-                let nAdded = collectJsonLines(stdoutStr, jsonLinesRev);
-                if (nAdded > 0) filesRunCell <- @filesRunCell + 1;
+        let (status, stdoutStr, stderrStr) = runRes?;
+        match status {
+            Signaled(sig) -> Err("benchmark killed by signal " + intToStr(sig) + " (" + bf + ")"),
+            Exited(code) if (code != 0) -> {
+                let detail = strTrim(stderrStr);
+                Err("benchmark failed (" + bf + ", exit " + intToStr(code) + ")" + (if (strLen(detail) > 0) ": " + detail else ""))
+            },
+            Exited(_) -> {
+                if (bOpts.bJson) {
+                    let nAdded = collectJsonLines(stdoutStr, jsonLinesRev);
+                    if (!countOnlyIfJsonLines || nAdded > 0) filesRunCell <- @filesRunCell + 1
+                } else {
+                    filesRunCell <- @filesRunCell + 1
+                };
                 Ok(())
-            } else {
-                filesRunCell <- @filesRunCell + 1;
-                Ok(())
-            }
+            },
         }
-    }
-}
+    };
 
-def runBenchFilesList(
-    files: List String,
-    explicitSingle: Bool,
-    workDirOpt: Option String,
-    buildDir: String,
-    removeBinAfter: Bool,
-    rootSpec: PkgSpec,
-    extSpecs: List PkgSpec,
-    benchTc: TargetCfg,
-    bOpts: BenchCliOpts,
-    rtOverrideOpt: Option String,
-    cbs: CompileCallbacks,
-    jsonLinesRev: Cell (List String),
-    filesRunCell: Cell Int
-): Result Void String = match files {
-    Nil -> Ok(()),
-    Cons(bf, rest) -> {
-        runSingleBenchFile(
-            bf, explicitSingle, workDirOpt, buildDir, removeBinAfter,
-            rootSpec, extSpecs, benchTc, bOpts, rtOverrideOpt, cbs, jsonLinesRev, filesRunCell
-        )?;
-        runBenchFilesList(
-            rest, explicitSingle, workDirOpt, buildDir, removeBinAfter,
-            rootSpec, extSpecs, benchTc, bOpts, rtOverrideOpt, cbs, jsonLinesRev, filesRunCell
-        )
-    },
+    let exeExt = if (hostOs() == "windows") ".exe" else "";
+    let outBin = pathJoin(buildDir, "bench_" + pathStem(bf) + "_" + intToStr(currentPid()) + exeExt);
+
+    if (!info.ibHasMain && !hasBenchFns) {
+        if (explicitSingle) Err("no 'bench_*' functions or 'main' found in '" + bf + "'")
+        else Ok(())
+    } else if (!info.ibHasMain && hasBenchFns) {
+        match filterBenchFnNames(info.ibBenchFns, bf, bOpts.bFilter) {
+            Nil -> Ok(()),
+            selectedFns -> {
+                let harnessSrc = synthesizeBenchHarnessSource(src, selectedFns);
+                cbs.cbCompileNativeExeSource(bf, harnessSrc, rootSpec, extSpecs, benchTc, Some(outBin), rtOverrideOpt)?;
+                runCompiledBin(outBin, false, false)
+            },
+        }
+    } else {
+        cbs.cbCompileNativeExe(bf, rootSpec, extSpecs, benchTc, Some(outBin), None, rtOverrideOpt, Some(pathJoin(buildDir, "cache")))?;
+        let passFilter = match bOpts.bFilter {
+            None -> false,
+            Some(pat) -> explicitSingle || !strContains(bf, pat),
+        };
+        runCompiledBin(outBin, passFilter, true)
+    }
 }
 
 def printZeroBenchNotice(filterOpt: Option String): Void = match filterOpt {
@@ -772,10 +485,10 @@ def cmdBenchInner(
                     let buildDir = pathJoin(projDir, "build/benches");
                     mkdirAll(buildDir)?;
 
-                    runBenchFilesList(
-                        benchFiles, false, Some(projDir), buildDir, true,
+                    tryForEach(benchFiles, bf -> runSingleBenchFile(
+                        bf, false, Some(projDir), buildDir, true,
                         benchRootSpec, allExtSpecs, benchTc, bOpts, rtOverrideOpt, cbs, jsonLinesRev, filesRunCell
-                    )?;
+                    ))?;
                     if (bOpts.bJson) {
                         printLn("{\"ok\":true,\"benchmarks\":[" + strJoin(listRev(@jsonLinesRev), ",") + "]}")
                     } else {
@@ -796,17 +509,7 @@ pub def cmdBench(
     rtOverrideOpt: Option String,
     cbs: CompileCallbacks
 ): Result Int String = {
-    let wantJson = jsonFromTop || {
-        let cur = cell subArgs;
-        let found = cell false;
-        while (!@found && match @cur { Nil -> false, _ -> true }) {
-            match @cur {
-                Cons(a, r) -> { if (a == "--json") found <- true; cur <- r },
-                Nil -> (),
-            }
-        };
-        @found
-    };
+    let wantJson = jsonFromTop || any(subArgs, a -> a == "--json");
     let res = match parseBenchSubArgs(subArgs, jsonFromTop) {
         Err(e) -> Err(e),
         Ok(bOpts) -> cmdBenchInner(bOpts, rtOverrideOpt, cbs),

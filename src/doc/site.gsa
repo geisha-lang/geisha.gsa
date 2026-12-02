@@ -1,28 +1,28 @@
 // Static HTML + CSS + JS Documentation Site Generator & JSON Exporter (`doc_site`)
 
-use std.control.{Foldable, forEach}
+use std.control.{forEach, findMap}
 use std.option.{Option, Some, None}
 use std.result.{Result, Ok, Err}
-use std.list.{listRev, listLen, listMap}
+use std.list.{listRev, listAppend, listLen, listMap, listFilter}
 use std.buf.{StringBuf, bufNew, bufPushStr, bufPushByte, bufToString}
+use std.char.{isAlphaNumByte, isIdentStartByte, isIdentContByte, isUpperByte, isDigitByte, isSpaceByte}
 use std.str.{intToStr, strStartsWith, strEndsWith, strTrim, strJoin, strSplitChar, strContains}
 use std.path.{pathJoin, pathDirname}
 use std.map.{Map, mapNew, mapGet, mapInsert}
 use std.codec.{Value, VStr, VInt, VArr, VObj}
 use json.{stringify, stringifyPretty}
 use sys.env.hostOs
-use sys.fs.{mkdirAll, writeFile, readFile, readDir, fileExists, removeFile, renameFile, chmod}
+use sys.fs.{mkdirAll, readFile, readDir, removeFile, renameFile}
+use pkg.currentPid
 
 extern "gs_sys_lstat_kind" def c_raw_site_lstat_kind(path: String): Int32
 
 pub def lstatKind(p: String): Int = i32ToInt(c_raw_site_lstat_kind(p))
-extern "gs_sys_getpid" def c_raw_site_getpid(): Int32
 extern "gs_sys_fopen" def c_site_fopen(path: String, mode: String): Option Ptr
 extern "fclose" def c_raw_site_fclose(fp: Ptr): Int32
 extern "gs_sys_write_excl" def c_raw_site_write_excl(path: String, buf: String, len: Int64, mode: Int32): Int32
 extern "gs_sys_copy_file_acl" def c_raw_site_copy_file_acl(src: String, dst: String): Int32
 extern "gs_sys_apply_umask_mode" def c_raw_site_apply_umask_mode(path: String, baseMode: Int32): Int32
-def c_site_getpid(): Int = i32ToInt(c_raw_site_getpid())
 def c_site_fclose(fp: Ptr): Int = i32ToInt(c_raw_site_fclose(fp))
 def c_site_write_excl(path: String, buf: String, len: Int64, mode: Int): Int = i32ToInt(c_raw_site_write_excl(path, buf, len, intToI32(mode)))
 def c_site_copy_file_acl(src: String, dst: String): Int = i32ToInt(c_raw_site_copy_file_acl(src, dst))
@@ -72,29 +72,20 @@ pub data DocSiteData {
 // Slug & Escaping Helpers
 // ============================================================================
 
-def isAsciiAlphaNum(b: Int): Bool =
-    (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
-
-def isIdentChar(b: Int): Bool =
-    isAsciiAlphaNum(b) || b == 95
-
-def isUpperAlpha(b: Int): Bool =
-    b >= 65 && b <= 90
-
-pub def moduleSlug(modKey: String): String = {
+def sanitizeSlugChars(s: String): String = {
     let b = bufNew();
-    let n = strLen(modKey);
+    let n = strLen(s);
     let i = cell 0;
     while (@i < n) {
-        let c = strByteAt(modKey, @i);
-        if (isAsciiAlphaNum(c) || c == 46 || c == 45 || c == 95) {
-            bufPushByte(b, c)
-        } else {
-            bufPushByte(b, 95)
-        };
+        let c = strByteAt(s, @i);
+        bufPushByte(b, if (isAlphaNumByte(c) || c == 46 || c == 45 || c == 95) c else 95);
         i <- @i + 1
     };
-    let s = bufToString(b);
+    bufToString(b)
+}
+
+pub def moduleSlug(modKey: String): String = {
+    let s = sanitizeSlugChars(modKey);
     if (strLen(s) == 0) "module" else s
 }
 
@@ -113,41 +104,20 @@ def htmlEscapeBuf(b: StringBuf, s: String): Void = {
     }
 }
 
-def anchorId(name: String): String = {
-    let b = bufNew();
-    bufPushStr(b, "item-");
-    let n = strLen(name);
-    let i = cell 0;
-    while (@i < n) {
-        let c = strByteAt(name, @i);
-        if (isAsciiAlphaNum(c) || c == 95 || c == 45 || c == 46) bufPushByte(b, c)
-        else bufPushByte(b, 95);
-        i <- @i + 1
-    };
-    bufToString(b)
-}
+def anchorId(name: String): String = "item-" + sanitizeSlugChars(name)
 
 def itemAnchorId(subPath: String, name: String): String =
     if (strLen(subPath) == 0) anchorId(name)
     else anchorId(subPath + "." + name)
 
-def firstDocSummary(docs: List String): String = {
-    let cur = cell docs;
-    let found = cell "";
-    while (strLen(@found) == 0 && match @cur { Nil -> false, _ -> true }) {
-        match @cur {
-            Cons(line, rest) -> {
-                let t = strTrim(line);
-                if (strLen(t) > 0 && !strStartsWith(t, "```")) {
-                    found <- t
-                };
-                cur <- rest
-            },
-            Nil -> (),
-        }
-    };
-    @found
-}
+def firstDocSummary(docs: List String): String =
+    match findMap(docs, line -> {
+        let t = strTrim(line);
+        if (strLen(t) > 0 && !strStartsWith(t, "```")) Some(t) else None
+    }) {
+        Some(s) -> s,
+        None -> "",
+    }
 
 // ============================================================================
 // JSON Serialization (`--json` and `search-index.json`)
@@ -438,9 +408,9 @@ def highlightGeishaBuf(b: StringBuf, code: String, symLinks: Option (Map String 
             bufPushStr(b, "</span>");
             i <- @j;
             prevKw <- ""
-        } else if (isIdentChar(c) && !(c >= 48 && c <= 57)) {
+        } else if (isIdentStartByte(c)) {
             let j = cell (idx + 1);
-            while (@j < n && isIdentChar(strByteAt(code, @j))) {
+            while (@j < n && isIdentContByte(strByteAt(code, @j))) {
                 j <- @j + 1
             };
             let word = strSlice(code, idx, @j);
@@ -454,7 +424,7 @@ def highlightGeishaBuf(b: StringBuf, code: String, symLinks: Option (Map String 
                 htmlEscapeBuf(b, word);
                 bufPushStr(b, "</span>");
                 prevKw <- ""
-            } else if (isUpperAlpha(c)) {
+            } else if (isUpperByte(c)) {
                 let linked = match symLinks {
                     Some(mp) -> match mapGet(mp, word) {
                         Some(target) -> {
@@ -481,9 +451,9 @@ def highlightGeishaBuf(b: StringBuf, code: String, symLinks: Option (Map String 
                 prevKw <- ""
             };
             i <- @j
-        } else if (c >= 48 && c <= 57) {
+        } else if (isDigitByte(c)) {
             let j = cell (idx + 1);
-            while (@j < n && (isIdentChar(strByteAt(code, @j)) || strByteAt(code, @j) == 46)) {
+            while (@j < n && (isIdentContByte(strByteAt(code, @j)) || strByteAt(code, @j) == 46)) {
                 j <- @j + 1
             };
             bufPushStr(b, "<span class=\"num\">");
@@ -493,7 +463,7 @@ def highlightGeishaBuf(b: StringBuf, code: String, symLinks: Option (Map String 
             prevKw <- ""
         } else {
             htmlEscapeBuf(b, strSlice(code, idx, idx + 1));
-            if (c != 32 && c != 9 && c != 10 && c != 13) prevKw <- "";
+            if (!isSpaceByte(c)) prevKw <- "";
             i <- idx + 1
         }
     }
@@ -556,17 +526,14 @@ def renderDocMarkdownBuf(b: StringBuf, lines: List String): Void = {
     let inPara = cell false;
     let inList = cell false;
 
-    let closePara = () -> {
-        if (@inPara) {
-            bufPushStr(b, "</p>\n");
-            inPara <- false
-        }
-    };
-    let closeList = () -> {
-        if (@inList) {
-            bufPushStr(b, "</ul>\n");
-            inList <- false
-        }
+    let closePara = () -> if (@inPara) { bufPushStr(b, "</p>\n"); inPara <- false };
+    let closeList = () -> if (@inList) { bufPushStr(b, "</ul>\n"); inList <- false };
+    let emitHeading = (tag: String, text: String) -> {
+        closePara();
+        closeList();
+        bufPushStr(b, "<" + tag + ">");
+        renderInlineMdBuf(b, text);
+        bufPushStr(b, "</" + tag + ">\n")
     };
 
     forEach(lines, line -> {
@@ -600,23 +567,11 @@ def renderDocMarkdownBuf(b: StringBuf, lines: List String): Void = {
             closePara();
             closeList()
         } else if (strStartsWith(t, "### ")) {
-            closePara();
-            closeList();
-            bufPushStr(b, "<h4>");
-            renderInlineMdBuf(b, strSlice(t, 4, strLen(t)));
-            bufPushStr(b, "</h4>\n")
+            emitHeading("h4", strSlice(t, 4, strLen(t)))
         } else if (strStartsWith(t, "## ")) {
-            closePara();
-            closeList();
-            bufPushStr(b, "<h3>");
-            renderInlineMdBuf(b, strSlice(t, 3, strLen(t)));
-            bufPushStr(b, "</h3>\n")
+            emitHeading("h3", strSlice(t, 3, strLen(t)))
         } else if (strStartsWith(t, "# ")) {
-            closePara();
-            closeList();
-            bufPushStr(b, "<h3>");
-            renderInlineMdBuf(b, strSlice(t, 2, strLen(t)));
-            bufPushStr(b, "</h3>\n")
+            emitHeading("h3", strSlice(t, 2, strLen(t)))
         } else if (strStartsWith(t, "- ") || strStartsWith(t, "* ")) {
             closePara();
             if (!@inList) {
@@ -650,10 +605,8 @@ def renderDocMarkdownBuf(b: StringBuf, lines: List String): Void = {
 // HTML Layout, Sidebar, Module Pages, Source Viewer, CSS & JS
 // ============================================================================
 
-def renderSidebarGroup(b: StringBuf, title: String, group: String, mods: List DocModule, activeKey: String, rootPrefix: String): Void = {
-    let matchedRev: Cell (List DocModule) = cell Nil;
-    forEach(mods, (m: DocModule) -> if (m.dmGroup == group) matchedRev <- Cons(m, @matchedRev));
-    match listRev(@matchedRev) {
+def renderSidebarGroup(b: StringBuf, title: String, group: String, mods: List DocModule, activeKey: String, rootPrefix: String): Void =
+    match listFilter(mods, (m: DocModule) -> m.dmGroup == group) {
         Nil -> (),
         ms -> {
             bufPushStr(b, "<div class=\"nav-group\">\n<div class=\"nav-group-title\">");
@@ -677,7 +630,6 @@ def renderSidebarGroup(b: StringBuf, title: String, group: String, mods: List Do
             bufPushStr(b, "</ul>\n</div>\n")
         },
     }
-}
 
 def renderPageHead(b: StringBuf, pageTitle: String, site: DocSiteData, activeKey: String, rootPrefix: String): Void = {
     bufPushStr(b, "<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<title>");
@@ -712,13 +664,25 @@ def renderPageFoot(b: StringBuf, rootPrefix: String): Void = {
     bufPushStr(b, "app.js\"></script>\n</body>\n</html>\n")
 }
 
-def appendSubLayer(
-    xs: List (String, List (String, String, String), List DocItem),
-    layer: (String, List (String, String, String), List DocItem)
-): List (String, List (String, String, String), List DocItem) = match xs {
-    Nil -> [layer],
-    Cons(h, t) -> Cons(h, appendSubLayer(t, layer)),
-}
+def renderAllItemSections(
+    b: StringBuf,
+    items: List DocItem,
+    slug: String,
+    subPath: String,
+    site: DocSiteData,
+    curMod: DocModule,
+    symIndex: GlobalSymIndex,
+    subLayers: List (String, List (String, String, String), List DocItem),
+    symLinks: Map String String
+): Void =
+    forEach([
+        ("Data Types", "data"), ("Type Aliases", "type"), ("Concepts", "concept"),
+        ("Instances", "instance"), ("Functions", "def"), ("Values", "const"),
+        ("Externs", "extern"), ("Submodules", "mod")
+    ], pair -> {
+        let (title, kind) = pair;
+        renderItemsSection(b, title, kind, items, slug, subPath, site, curMod, symIndex, subLayers, symLinks)
+    })
 
 def renderItemsSection(
     b: StringBuf,
@@ -732,10 +696,8 @@ def renderItemsSection(
     symIndex: GlobalSymIndex,
     subLayers: List (String, List (String, String, String), List DocItem),
     symLinks: Map String String
-): Void = {
-    let matchedRev: Cell (List DocItem) = cell Nil;
-    forEach(items, (it: DocItem) -> if (it.diKind == kindFilter) matchedRev <- Cons(it, @matchedRev));
-    match listRev(@matchedRev) {
+): Void =
+    match listFilter(items, (it: DocItem) -> it.diKind == kindFilter) {
         Nil -> (),
         ms -> {
             bufPushStr(b, "<section class=\"item-section\">\n<h2 class=\"section-title\">");
@@ -774,17 +736,10 @@ def renderItemsSection(
                     Nil -> (),
                     ch -> {
                         let childSubPath = if (strLen(subPath) == 0) it.diName else subPath + "." + it.diName;
-                        let childLayers = appendSubLayer(subLayers, (childSubPath, it.diImports, ch));
+                        let childLayers = listAppend(subLayers, [(childSubPath, it.diImports, ch)]);
                         let childLinks = buildScopedSymLinksLayered(symIndex, site.dsModules, curMod, childLayers);
                         bufPushStr(b, "<div class=\"submod-children\">\n");
-                        renderItemsSection(b, "Data Types", "data", ch, slug, childSubPath, site, curMod, symIndex, childLayers, childLinks);
-                        renderItemsSection(b, "Type Aliases", "type", ch, slug, childSubPath, site, curMod, symIndex, childLayers, childLinks);
-                        renderItemsSection(b, "Concepts", "concept", ch, slug, childSubPath, site, curMod, symIndex, childLayers, childLinks);
-                        renderItemsSection(b, "Instances", "instance", ch, slug, childSubPath, site, curMod, symIndex, childLayers, childLinks);
-                        renderItemsSection(b, "Functions", "def", ch, slug, childSubPath, site, curMod, symIndex, childLayers, childLinks);
-                        renderItemsSection(b, "Values", "const", ch, slug, childSubPath, site, curMod, symIndex, childLayers, childLinks);
-                        renderItemsSection(b, "Externs", "extern", ch, slug, childSubPath, site, curMod, symIndex, childLayers, childLinks);
-                        renderItemsSection(b, "Submodules", "mod", ch, slug, childSubPath, site, curMod, symIndex, childLayers, childLinks);
+                        renderAllItemSections(b, ch, slug, childSubPath, site, curMod, symIndex, childLayers, childLinks);
                         bufPushStr(b, "</div>\n")
                     },
                 };
@@ -793,7 +748,6 @@ def renderItemsSection(
             bufPushStr(b, "</section>\n")
         },
     }
-}
 
 def renderModulePage(site: DocSiteData, m: DocModule, symIndex: GlobalSymIndex, symLinks: Map String String): String = {
     let b = bufNew();
@@ -822,16 +776,7 @@ def renderModulePage(site: DocSiteData, m: DocModule, symIndex: GlobalSymIndex, 
     };
     match m.dmItems {
         Nil -> bufPushStr(b, "<p class=\"empty-note\">No public items in this module.</p>\n"),
-        its -> {
-            renderItemsSection(b, "Data Types", "data", its, slug, "", site, m, symIndex, Nil, symLinks);
-            renderItemsSection(b, "Type Aliases", "type", its, slug, "", site, m, symIndex, Nil, symLinks);
-            renderItemsSection(b, "Concepts", "concept", its, slug, "", site, m, symIndex, Nil, symLinks);
-            renderItemsSection(b, "Instances", "instance", its, slug, "", site, m, symIndex, Nil, symLinks);
-            renderItemsSection(b, "Functions", "def", its, slug, "", site, m, symIndex, Nil, symLinks);
-            renderItemsSection(b, "Values", "const", its, slug, "", site, m, symIndex, Nil, symLinks);
-            renderItemsSection(b, "Externs", "extern", its, slug, "", site, m, symIndex, Nil, symLinks);
-            renderItemsSection(b, "Submodules", "mod", its, slug, "", site, m, symIndex, Nil, symLinks)
-        },
+        its -> renderAllItemSections(b, its, slug, "", site, m, symIndex, Nil, symLinks),
     };
     renderPageFoot(b, "../");
     bufToString(b)
@@ -882,10 +827,8 @@ def renderSourcePage(site: DocSiteData, m: DocModule): String = {
     bufToString(b)
 }
 
-def renderIndexGroupCards(b: StringBuf, title: String, group: String, mods: List DocModule): Void = {
-    let matchedRev: Cell (List DocModule) = cell Nil;
-    forEach(mods, (m: DocModule) -> if (m.dmGroup == group) matchedRev <- Cons(m, @matchedRev));
-    match listRev(@matchedRev) {
+def renderIndexGroupCards(b: StringBuf, title: String, group: String, mods: List DocModule): Void =
+    match listFilter(mods, (m: DocModule) -> m.dmGroup == group) {
         Nil -> (),
         ms -> {
             bufPushStr(b, "<section class=\"index-section\">\n<h2>");
@@ -911,7 +854,6 @@ def renderIndexGroupCards(b: StringBuf, title: String, group: String, mods: List
             bufPushStr(b, "</div>\n</section>\n")
         },
     }
-}
 
 def renderIndexPage(site: DocSiteData): String = {
     let b = bufNew();
@@ -1075,7 +1017,7 @@ def isSafeFlatHtmlName(name: String): Bool = {
         let ok = cell true;
         while (@i < n && @ok) {
             let c = strByteAt(name, @i);
-            if (isAsciiAlphaNum(c) || c == 46 || c == 45 || c == 95) {
+            if (isAlphaNumByte(c) || c == 46 || c == 45 || c == 95) {
                 i <- @i + 1
             } else {
                 ok <- false
@@ -1100,7 +1042,7 @@ def asciiToLower(s: String): String = {
     let i = cell 0;
     while (@i < n) {
         let c = strByteAt(s, @i);
-        if (c >= 65 && c <= 90) bufPushByte(b, c + 32)
+        if (isUpperByte(c)) bufPushByte(b, c + 32)
         else bufPushByte(b, c);
         i <- @i + 1
     };
@@ -1161,7 +1103,7 @@ def ensureRealDir(dir: String): Result Void String = {
 // and any `lstat < 0` error fails immediately instead of looping.
 def allocUniqueSiblingPath(targetPath: String, tag: String): Result String String = {
     let dir = pathDirname(targetPath);
-    let pidStr = intToStr(c_site_getpid());
+    let pidStr = intToStr(currentPid());
     let cand = cell "";
     let errOpt: Cell (Option String) = cell None;
     let found = cell false;
@@ -1203,7 +1145,7 @@ def checkExistingFileWritable(path: String): Result Void String = match c_site_f
 // an existing file (or set standard `0644` for brand-new files).
 def writeVerifiedTempFile(targetPath: String, content: String, copyFromExisting: Bool): Result String String = {
     let dir = pathDirname(targetPath);
-    let pidStr = intToStr(c_site_getpid());
+    let pidStr = intToStr(currentPid());
     let wantLen = strLen(content);
     let wantLen64 = intToI64(wantLen);
 
@@ -1272,42 +1214,23 @@ data TxOp {
 
 def rollbackTxOps(ops: List TxOp): Option String = {
     let errOpt: Cell (Option String) = cell None;
-    forEach(ops, op -> {
-        match op {
-            TxCreated(livePath) ->
-                if (lstatKind(livePath) != 0 && !removeFile(livePath)) {
-                    match @errOpt {
-                        None -> errOpt <- Some("rollback failed to remove created file: " + livePath),
-                        Some(_) -> (),
-                    }
-                },
-            TxReplaced(livePath, bkpPath) -> {
-                let _ = removeFile(livePath);
-                match renameFile(bkpPath, livePath) {
-                    Ok(()) -> (),
-                    Err(e) -> match @errOpt {
-                        None -> errOpt <- Some("rollback failed to restore " + livePath + ": " + e),
-                        Some(_) -> (),
-                    },
-                }
-            },
-            TxDeleted(livePath, bkpPath) ->
-                match renameFile(bkpPath, livePath) {
-                    Ok(()) -> (),
-                    Err(e) -> match @errOpt {
-                        None -> errOpt <- Some("rollback failed to restore deleted file " + livePath + ": " + e),
-                        Some(_) -> (),
-                    },
-                },
-            TxRenamed(oldPath, newPath) ->
-                match renameFile(newPath, oldPath) {
-                    Ok(()) -> (),
-                    Err(e) -> match @errOpt {
-                        None -> errOpt <- Some("rollback failed to undo rename " + newPath + ": " + e),
-                        Some(_) -> (),
-                    },
-                },
-        }
+    let recordErr = (msg: String) -> match @errOpt { None -> errOpt <- Some(msg), Some(_) -> () };
+    let tryRestore = (src: String, dst: String, ctx: String) -> match renameFile(src, dst) {
+        Ok(()) -> (),
+        Err(e) -> recordErr(ctx + ": " + e),
+    };
+    forEach(ops, op -> match op {
+        TxCreated(livePath) ->
+            if (lstatKind(livePath) != 0 && !removeFile(livePath))
+                recordErr("rollback failed to remove created file: " + livePath),
+        TxReplaced(livePath, bkpPath) -> {
+            let _ = removeFile(livePath);
+            tryRestore(bkpPath, livePath, "rollback failed to restore " + livePath)
+        },
+        TxDeleted(livePath, bkpPath) ->
+            tryRestore(bkpPath, livePath, "rollback failed to restore deleted file " + livePath),
+        TxRenamed(oldPath, newPath) ->
+            tryRestore(newPath, oldPath, "rollback failed to undo rename " + newPath),
     });
     @errOpt
 }
