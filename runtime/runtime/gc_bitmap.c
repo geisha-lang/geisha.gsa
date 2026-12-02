@@ -548,6 +548,33 @@ typedef struct {
 static gc_mark_item_t *_mark_stack = NULL;
 static size_t _mark_stack_cap = 0;
 
+/* ---- Parallel Work-Stealing Major Mark Pool (engaged on large Major GCs >= 4 MB) ---- */
+#define PMARK_PACKET_CAP   256u
+#define PMARK_MIN_LIVE_BYTES (4u * 1024u * 1024u)
+#define PMARK_MAX_WORKERS  4u
+
+typedef struct pmark_packet_t {
+    struct pmark_packet_t *next;
+    size_t count;
+    gc_mark_item_t items[PMARK_PACKET_CAP];
+} pmark_packet_t;
+
+static gs_mutex_t _pmark_mu = GS_MUTEX_INIT;
+static gs_cond_t _pmark_cv = GS_COND_INIT;
+static gs_cond_t _pmark_start_cv = GS_COND_INIT;
+static gs_cond_t _pmark_done_cv = GS_COND_INIT;
+static pmark_packet_t *_pmark_head = NULL;
+static pmark_packet_t *_pmark_free = NULL;
+static bool _pmark_parallel_active = false;
+static bool _pmark_pool_inited = false;
+static size_t _pmark_configured_threads = 0; /* 0 = auto (min(num_cpu, PMARK_MAX_WORKERS)) */
+static size_t _pmark_worker_count = 0;       /* background helper threads (total - 1) */
+static size_t _pmark_total_workers = 1;
+static size_t _pmark_idle_workers = 0;
+static size_t _pmark_workers_done = 0;
+static uint64_t _pmark_epoch = 0;
+static bool _pmark_finished = false;
+
 /* ---- Forward declarations ---- */
 static void gc_collect_locked(gc_thread_t *collector, bool force_major);
 static bool mark_candidate_ptr(uintptr_t payload_ptr);
@@ -624,6 +651,13 @@ static void init_size_tables_once(void)
     if (env_stats != NULL && env_stats[0] != '\0' && strtoll(env_stats, NULL, 10) != 0) {
         _gc_stats_enabled = true;
         atexit(gc_print_stats_atexit);
+    }
+    const char *env_mthr = getenv("GEISHA_GC_MARK_THREADS");
+    if (env_mthr != NULL && env_mthr[0] != '\0') {
+        long long parsed = strtoll(env_mthr, NULL, 10);
+        if (parsed >= 1 && parsed <= 16) {
+            _pmark_configured_threads = (size_t)parsed;
+        }
     }
 }
 
@@ -2474,8 +2508,305 @@ static inline bool try_mark_ptr_push(uintptr_t payload_ptr, size_t *sp)
     return false;
 }
 
+static inline pmark_packet_t *pmark_alloc_packet_locked(void)
+{
+    if (_pmark_free != NULL) {
+        pmark_packet_t *p = _pmark_free;
+        _pmark_free = p->next;
+        p->next = NULL;
+        p->count = 0;
+        return p;
+    }
+    pmark_packet_t *p = (pmark_packet_t *)malloc(sizeof(pmark_packet_t));
+    if (p == NULL) {
+        fprintf(stderr, "GC parallel mark packet allocation failed\n");
+        abort();
+    }
+    p->next = NULL;
+    p->count = 0;
+    return p;
+}
+
+static void pmark_enqueue_items_locked(const gc_mark_item_t *items, size_t count)
+{
+    size_t off = 0;
+    while (off < count) {
+        size_t chunk = count - off;
+        if (chunk > PMARK_PACKET_CAP) chunk = PMARK_PACKET_CAP;
+        pmark_packet_t *pkt = pmark_alloc_packet_locked();
+        memcpy(pkt->items, items + off, chunk * sizeof(gc_mark_item_t));
+        pkt->count = chunk;
+        pkt->next = _pmark_head;
+        _pmark_head = pkt;
+        off += chunk;
+    }
+}
+
+static inline void pmark_local_push(gc_mark_item_t **stack, size_t *sp, size_t *cap,
+                                    uintptr_t hdr_addr, size_t large_words)
+{
+    if (__builtin_expect(*sp >= *cap, 0)) {
+        size_t ncap = (*cap == 0) ? 2048u : (*cap * 2u);
+        gc_mark_item_t *grown = (gc_mark_item_t *)realloc(*stack, ncap * sizeof(gc_mark_item_t));
+        if (grown == NULL) {
+            fprintf(stderr, "GC parallel local mark stack allocation failed\n");
+            abort();
+        }
+        *stack = grown;
+        *cap = ncap;
+    }
+    (*stack)[*sp].hdr_addr = hdr_addr;
+    (*stack)[*sp].payload_words = large_words;
+    (*sp)++;
+}
+
+static inline bool try_mark_ptr_parallel(uintptr_t payload_ptr,
+                                         gc_mark_item_t **stack, size_t *sp, size_t *cap)
+{
+    if (payload_ptr == 0 || (payload_ptr & (WORD_SIZE - 1)) != 0) {
+        return false;
+    }
+
+    gc_nursery_t *nurs = find_nursery(payload_ptr);
+    if (nurs != NULL) {
+        uintptr_t hdr_addr = payload_ptr - Header_size;
+        if (hdr_addr < nurs->base || hdr_addr >= nurs->base + GC_NURSERY_SIZE) return false;
+        size_t slot = (hdr_addr - nurs->base) >> 3;
+        size_t widx = slot >> 6;
+        uint64_t bit = 1ULL << (slot & 63u);
+        if ((nurs->alloc_bits[widx] & bit) == 0) return false;
+        if ((__atomic_load_n(&nurs->mark_bits[widx], __ATOMIC_RELAXED) & bit) != 0) return false;
+        if ((__atomic_fetch_or(&nurs->mark_bits[widx], bit, __ATOMIC_RELAXED) & bit) != 0) return false;
+
+        __atomic_fetch_add(&nurs->live_count, 1u, __ATOMIC_RELAXED);
+        header_t *hp = (header_t *)hdr_addr;
+        header_t hdr = __atomic_load_n(hp, __ATOMIC_RELAXED) | HEADER_OLD_BIT;
+        __atomic_store_n(hp, hdr, __ATOMIC_RELAXED);
+        if (!Is_noscan_hdr(hdr)) {
+            __builtin_prefetch((const void *)payload_ptr, 0, 1);
+            pmark_local_push(stack, sp, cap, hdr_addr, 0);
+        }
+        return true;
+    }
+
+    gc_chunk_t *chunk = find_chunk(payload_ptr);
+    if (__builtin_expect(chunk != NULL, 1)) {
+        size_t pidx = (payload_ptr - chunk->base) >> GC_PAGE_SHIFT;
+        if (pidx < chunk->first_data_page) return false;
+        gc_page_t *page = &chunk->pages[pidx];
+        if (page->state != GC_PAGE_INUSE) return false;
+        uintptr_t hdr_addr = payload_ptr - Header_size;
+        if (hdr_addr < page->base) return false;
+        size_t off = hdr_addr - page->base;
+        size_t slot_sz = page->slot_size;
+        size_t slot_idx = fast_slot_index(off, page->size_class);
+        if (slot_idx * slot_sz != off) return false;
+
+        size_t widx = slot_idx >> 6;
+        uint64_t bit = 1ULL << (slot_idx & 63u);
+        if ((page->alloc_bits[widx] & bit) == 0) return false;
+        if ((__atomic_load_n(&page->mark_bits[widx], __ATOMIC_RELAXED) & bit) != 0) return false;
+        if ((__atomic_fetch_or(&page->mark_bits[widx], bit, __ATOMIC_RELAXED) & bit) != 0) return false;
+
+        __atomic_fetch_add(&page->live_count, 1u, __ATOMIC_RELAXED);
+        header_t *hp = (header_t *)hdr_addr;
+        header_t hdr = __atomic_load_n(hp, __ATOMIC_RELAXED) | HEADER_OLD_BIT;
+        __atomic_store_n(hp, hdr, __ATOMIC_RELAXED);
+        if (!Is_noscan_hdr(hdr)) {
+            __builtin_prefetch((const void *)payload_ptr, 0, 1);
+            pmark_local_push(stack, sp, cap, hdr_addr, 0);
+        }
+        return true;
+    }
+
+    gc_large_t *lo = find_large_obj(payload_ptr);
+    if (lo != NULL && __atomic_load_n(&lo->marked, __ATOMIC_RELAXED) == 0) {
+        if (__atomic_exchange_n(&lo->marked, 1u, __ATOMIC_RELAXED) == 0) {
+            uintptr_t hdr_addr = payload_ptr - Header_size;
+            header_t *hp = (header_t *)hdr_addr;
+            header_t hdr = __atomic_load_n(hp, __ATOMIC_RELAXED) | HEADER_OLD_BIT;
+            __atomic_store_n(hp, hdr, __ATOMIC_RELAXED);
+            if (!Is_noscan_hdr(hdr)) {
+                pmark_local_push(stack, sp, cap, hdr_addr, lo->payload_words);
+            }
+            return true;
+        }
+    }
+    return false;
+}
+
+static void pmark_drain_worker(gc_mark_item_t **stack, size_t *cap)
+{
+    size_t sp = 0;
+    for (;;) {
+        while (sp > 0) {
+            /* Share half a packet when peers are idle */
+            if (__builtin_expect(sp >= PMARK_PACKET_CAP * 2u &&
+                                 __atomic_load_n(&_pmark_idle_workers, __ATOMIC_RELAXED) > 0, 0)) {
+                gs_mutex_lock(&_pmark_mu);
+                if (_pmark_idle_workers > 0 && sp >= PMARK_PACKET_CAP * 2u) {
+                    sp -= PMARK_PACKET_CAP;
+                    pmark_enqueue_items_locked(*stack + sp, PMARK_PACKET_CAP);
+                    gs_cond_signal(&_pmark_cv);
+                }
+                gs_mutex_unlock(&_pmark_mu);
+            }
+
+            sp--;
+            uintptr_t hdr_addr = (*stack)[sp].hdr_addr;
+            size_t large_words = (*stack)[sp].payload_words;
+            header_t hdr_val = __atomic_load_n((const header_t *)hdr_addr, __ATOMIC_RELAXED);
+            if (Is_noscan_hdr(hdr_val)) continue;
+
+            const uintptr_t *fields = (const uintptr_t *)(hdr_addr + Header_size);
+            if (Has_ptr_mask_hdr(hdr_val)) {
+                uint64_t mask = Get_ptr_mask_hdr(hdr_val);
+                while (mask != 0) {
+                    unsigned i = (unsigned)__builtin_ctzll(mask);
+                    mask &= mask - 1;
+                    uintptr_t val = fields[i];
+                    if (val != 0) {
+                        try_mark_ptr_parallel(val, stack, &sp, cap);
+                    }
+                }
+            } else {
+                size_t payload_words = (large_words != 0) ? large_words : Get_payload_words_hdr(hdr_val);
+                for (size_t i = 0; i < payload_words; i++) {
+                    uintptr_t val = fields[i];
+                    if (val != 0) {
+                        try_mark_ptr_parallel(val, stack, &sp, cap);
+                    }
+                }
+            }
+        }
+
+        /* Local stack empty: steal a packet or participate in termination detection */
+        gs_mutex_lock(&_pmark_mu);
+        while (_pmark_head == NULL && !_pmark_finished) {
+            __atomic_fetch_add(&_pmark_idle_workers, 1u, __ATOMIC_RELAXED);
+            if (_pmark_idle_workers == _pmark_total_workers) {
+                _pmark_finished = true;
+                gs_cond_broadcast(&_pmark_cv);
+                __atomic_fetch_sub(&_pmark_idle_workers, 1u, __ATOMIC_RELAXED);
+                break;
+            }
+            gs_cond_wait(&_pmark_cv, &_pmark_mu);
+            __atomic_fetch_sub(&_pmark_idle_workers, 1u, __ATOMIC_RELAXED);
+        }
+        if (_pmark_finished && _pmark_head == NULL) {
+            gs_mutex_unlock(&_pmark_mu);
+            return;
+        }
+        pmark_packet_t *pkt = _pmark_head;
+        _pmark_head = pkt->next;
+        if (*cap < pkt->count) {
+            size_t ncap = (pkt->count > 2048u) ? pkt->count : 2048u;
+            gc_mark_item_t *grown = (gc_mark_item_t *)realloc(*stack, ncap * sizeof(gc_mark_item_t));
+            if (grown == NULL) abort();
+            *stack = grown;
+            *cap = ncap;
+        }
+        memcpy(*stack, pkt->items, pkt->count * sizeof(gc_mark_item_t));
+        sp = pkt->count;
+        pkt->next = _pmark_free;
+        _pmark_free = pkt;
+        gs_mutex_unlock(&_pmark_mu);
+    }
+}
+
+static void *pmark_worker_thread_main(void *arg)
+{
+    (void)arg;
+    uint64_t seen_epoch = 0;
+    size_t cap = 2048u;
+    gc_mark_item_t *stack = (gc_mark_item_t *)malloc(cap * sizeof(gc_mark_item_t));
+    if (stack == NULL) abort();
+
+    for (;;) {
+        gs_mutex_lock(&_pmark_mu);
+        while (_pmark_epoch == seen_epoch) {
+            gs_cond_wait(&_pmark_start_cv, &_pmark_mu);
+        }
+        seen_epoch = _pmark_epoch;
+        gs_mutex_unlock(&_pmark_mu);
+
+        pmark_drain_worker(&stack, &cap);
+
+        gs_mutex_lock(&_pmark_mu);
+        _pmark_workers_done++;
+        if (_pmark_workers_done == _pmark_worker_count) {
+            gs_cond_signal(&_pmark_done_cv);
+        }
+        gs_mutex_unlock(&_pmark_mu);
+    }
+    return NULL;
+}
+
+static void pmark_ensure_pool_locked(void)
+{
+    if (_pmark_pool_inited) return;
+    _pmark_pool_inited = true;
+
+    size_t want = _pmark_configured_threads;
+    if (want == 0) {
+        int32_t ncpu = gs_conc_num_cpu();
+        want = (ncpu > 1) ? (size_t)ncpu : 1u;
+        if (want > PMARK_MAX_WORKERS) want = PMARK_MAX_WORKERS;
+    }
+    if (want <= 1u) {
+        _pmark_worker_count = 0;
+        _pmark_total_workers = 1u;
+        return;
+    }
+
+    size_t spawned = 0;
+    for (size_t i = 0; i < want - 1u; i++) {
+        gs_thread_t thr;
+        if (gs_thread_create(&thr, pmark_worker_thread_main, NULL, true) == 0) {
+            spawned++;
+        }
+    }
+    _pmark_worker_count = spawned;
+    _pmark_total_workers = spawned + 1u;
+}
+
+static void pmark_run_parallel_drain_locked(void)
+{
+    static gc_mark_item_t *collector_stack = NULL;
+    static size_t collector_cap = 0;
+
+    gs_mutex_lock(&_pmark_mu);
+    if (_pmark_head == NULL) {
+        gs_mutex_unlock(&_pmark_mu);
+        return;
+    }
+    _pmark_finished = false;
+    _pmark_idle_workers = 0;
+    _pmark_workers_done = 0;
+    _pmark_epoch++;
+    gs_cond_broadcast(&_pmark_start_cv);
+    gs_mutex_unlock(&_pmark_mu);
+
+    pmark_drain_worker(&collector_stack, &collector_cap);
+
+    gs_mutex_lock(&_pmark_mu);
+    while (_pmark_workers_done < _pmark_worker_count) {
+        gs_cond_wait(&_pmark_done_cv, &_pmark_mu);
+    }
+    gs_mutex_unlock(&_pmark_mu);
+}
+
 static void drain_mark_stack(size_t *sp)
 {
+    if (__builtin_expect(_pmark_parallel_active, 0)) {
+        if (*sp > 0) {
+            gs_mutex_lock(&_pmark_mu);
+            pmark_enqueue_items_locked(_mark_stack, *sp);
+            gs_mutex_unlock(&_pmark_mu);
+            *sp = 0;
+        }
+        return;
+    }
     while (*sp > 0) {
         (*sp)--;
         uintptr_t hdr_addr = _mark_stack[*sp].hdr_addr;
@@ -3215,6 +3546,13 @@ static void gc_collect_locked(gc_thread_t *collector, bool force_major)
     }
 
     if (is_major) {
+        /* Engage parallel work-stealing mark pool for large Major GCs (>= 4 MB live) */
+        if (_last_live_bytes >= PMARK_MIN_LIVE_BYTES) {
+            pmark_ensure_pool_locked();
+            _pmark_parallel_active = (_pmark_worker_count > 0);
+        } else {
+            _pmark_parallel_active = false;
+        }
         /* Clear all mark_bits and reset live_count across all in-use pages & large objects */
         for (gc_chunk_t *ch = _chunks_head; ch != NULL; ch = ch->next) {
             for (size_t i = ch->first_data_page; i < GC_PAGES_PER_CHUNK; i++) {
@@ -3317,6 +3655,13 @@ static void gc_collect_locked(gc_thread_t *collector, bool force_major)
             scan_object_children_only(obj_ptr);
         }
         _orphan_remset_len = 0;
+    }
+
+    /* 3b. If parallel Major Mark is active, drain all queued heap roots in parallel BEFORE
+     * gs_conc_mark_roots() inspects gc_is_obj_marked() on non-pinned handles. */
+    if (_pmark_parallel_active) {
+        pmark_run_parallel_drain_locked();
+        _pmark_parallel_active = false;
     }
 
     /* 4. Trace values held inside active/reachable Tasks, Channels, MVars, and Actors */

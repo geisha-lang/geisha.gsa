@@ -74,7 +74,7 @@ typedef struct gc_large_t {
     size_t card_count;
     uint8_t card_queued;
     uint8_t card_all_dirty;
-    bool marked;
+    uint8_t marked;
 } gc_large_t;
 
 #endif
