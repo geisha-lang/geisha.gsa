@@ -67,17 +67,6 @@ const char *gs_sys_host_os(void)
 #endif
 }
 
-const char *gs_sys_host_arch(void)
-{
-#if defined(__aarch64__) || defined(_M_ARM64)
-    return "arm64";
-#elif defined(__x86_64__) || defined(_M_X64)
-    return "x86_64";
-#else
-    return "unknown";
-#endif
-}
-
 static char gs_exe_path_buf[4096];
 static pthread_once_t gs_exe_path_once = PTHREAD_ONCE_INIT;
 
@@ -222,14 +211,6 @@ int32_t gs_sys_is_dir(const char *path)
     return S_ISDIR(st.st_mode) ? 1 : 0;
 }
 
-int32_t gs_sys_is_symlink(const char *path)
-{
-    if (path == NULL) return 0;
-    struct stat st;
-    if (lstat(path, &st) != 0) return 0;
-    return S_ISLNK(st.st_mode) ? 1 : 0;
-}
-
 int32_t gs_sys_mkdir(const char *path)
 {
     if (path == NULL || path[0] == '\0') return -1;
@@ -360,13 +341,7 @@ int32_t gs_sys_write_atomic(const char *path, const void *buf, int64_t len, int3
     char *tmp_path = (char *)malloc(plen + 40);
     if (tmp_path == NULL) return -1;
 
-#ifdef _WIN32
-    const char *slash_f = strrchr(path, '/');
-    const char *slash_b = strrchr(path, '\\');
-    const char *slash = (slash_b != NULL && (slash_f == NULL || slash_b > slash_f)) ? slash_b : slash_f;
-#else
     const char *slash = strrchr(path, '/');
-#endif
     int fd = -1;
     uint64_t rng = (uint64_t)gs_sys_rand_seed();
     for (int attempt = 0; attempt < 32; attempt++) {
@@ -394,52 +369,23 @@ int32_t gs_sys_write_atomic(const char *path, const void *buf, int64_t len, int3
         return -1;
     }
 
-    if (has_explicit_mode) {
-        if (fchmod(fd, target_mode) != 0) {
-            close(fd);
-            unlink(tmp_path);
-            free(tmp_path);
-            return -1;
-        }
-    }
+    if (has_explicit_mode && fchmod(fd, target_mode) != 0) goto fail;
+    if (len > 0 && gs_sys_fd_write(fd, buf, len) != len) goto fail;
+    if (fsync(fd) != 0 && errno != EINVAL && errno != ENOTSUP && errno != EROFS) goto fail;
 
-    const unsigned char *p = (const unsigned char *)buf;
-    int64_t rem = len;
-    while (rem > 0) {
-        size_t chunk = (rem > (int64_t)0x40000000LL) ? (size_t)0x40000000ULL : (size_t)rem;
-        ssize_t n = write(fd, p, chunk);
-        if (n > 0) {
-            p += n;
-            rem -= (int64_t)n;
-        } else if (n < 0 && errno == EINTR) {
-            continue;
-        } else {
-            close(fd);
-            unlink(tmp_path);
-            free(tmp_path);
-            return -1;
-        }
-    }
-
-    if (fsync(fd) != 0 && errno != EINVAL && errno != ENOTSUP && errno != EROFS) {
-        close(fd);
-        unlink(tmp_path);
-        free(tmp_path);
-        return -1;
-    }
-    if (close(fd) != 0) {
-        unlink(tmp_path);
-        free(tmp_path);
-        return -1;
-    }
-    if (rename(tmp_path, path) != 0) {
-        unlink(tmp_path);
-        free(tmp_path);
-        return -1;
-    }
+    int close_rc = close(fd);
+    fd = -1;
+    if (close_rc != 0) goto fail;
+    if (rename(tmp_path, path) != 0) goto fail;
 
     free(tmp_path);
     return 0;
+
+fail:
+    if (fd >= 0) close(fd);
+    unlink(tmp_path);
+    free(tmp_path);
+    return -1;
 }
 
 int32_t gs_sys_rename(const char *src, const char *dst)
@@ -477,17 +423,10 @@ int32_t gs_sys_copy_file(const char *src, const char *dst, int32_t make_exec)
     ssize_t n;
     int ok = 1;
     while ((n = read(sfd, buf, sizeof(buf))) > 0) {
-        ssize_t off = 0;
-        while (off < n) {
-            ssize_t w = write(dfd, buf + off, (size_t)(n - off));
-            if (w <= 0) {
-                if (w < 0 && errno == EINTR) continue;
-                ok = 0;
-                break;
-            }
-            off += w;
+        if (gs_sys_fd_write(dfd, buf, (int64_t)n) != (int64_t)n) {
+            ok = 0;
+            break;
         }
-        if (!ok) break;
     }
     if (n < 0) ok = 0;
     if (ok) (void)fchmod(dfd, mode);
@@ -575,14 +514,6 @@ int32_t gs_sys_chmod(const char *path, int32_t mode)
 #include <sys/xattr.h>
 #endif
 
-int32_t gs_sys_file_mode(const char *path)
-{
-    if (path == NULL || path[0] == '\0') return -1;
-    struct stat st;
-    if (lstat(path, &st) != 0) return -1;
-    return (int32_t)(st.st_mode & 07777);
-}
-
 /* Atomically create a brand-new file with O_CREAT|O_EXCL|O_NOFOLLOW at restrictive `mode` (default 0600),
  * write all `len` bytes, and close. Returns: 0 = ok, 1 = EEXIST (caller may pick next name), -1 = error. */
 int32_t gs_sys_write_excl(const char *path, const void *buf, int64_t len, int32_t mode)
@@ -594,28 +525,10 @@ int32_t gs_sys_write_excl(const char *path, const void *buf, int64_t len, int32_
         if (errno == EEXIST) return 1;
         return -1;
     }
-    if (fchmod(fd, m) != 0) {
+    if (fchmod(fd, m) != 0 || (len > 0 && gs_sys_fd_write(fd, buf, len) != len)) {
         close(fd);
         unlink(path);
         return -1;
-    }
-    const uint8_t *p = (const uint8_t *)buf;
-    int64_t rem = len;
-    while (rem > 0) {
-        ssize_t n = write(fd, p, (size_t)rem);
-        if (n < 0) {
-            if (errno == EINTR) continue;
-            close(fd);
-            unlink(path);
-            return -1;
-        }
-        if (n == 0) {
-            close(fd);
-            unlink(path);
-            return -1;
-        }
-        p += n;
-        rem -= (int64_t)n;
     }
     if (close(fd) != 0) {
         unlink(path);
@@ -765,28 +678,6 @@ int64_t gs_sys_time_mono_ns(void)
     return (int64_t)ts.tv_sec * 1000000000LL + (int64_t)ts.tv_nsec;
 }
 
-/* ---- Benchmark black-box barriers (`std.bench`) ---- */
-
-void gs_bench_black_box_mem(void *slot)
-{
-#if defined(__GNUC__) || defined(__clang__)
-    __asm__ volatile("" : "+r"(slot) : : "memory");
-#else
-    void *volatile sink = slot;
-    (void)sink;
-#endif
-}
-
-void gs_bench_black_box_void(void)
-{
-#if defined(__GNUC__) || defined(__clang__)
-    __asm__ volatile("" : : : "memory");
-#else
-    volatile int32_t sink = 0;
-    (void)sink;
-#endif
-}
-
 /* ---- OS entropy seed (`std.rand`) ---- */
 
 int64_t gs_sys_rand_seed(void)
@@ -908,26 +799,25 @@ int32_t gs_net_tcp_connect(const char *host, int32_t port)
     return (int32_t)fd;
 }
 
-int32_t gs_net_tcp_read(int32_t fd, void *buf, int32_t cap)
+static int32_t gs_net_tcp_recv_flags(int32_t fd, void *buf, int32_t cap, int flags)
 {
     if (buf == NULL || cap <= 0) return 0;
     for (;;) {
-        ssize_t n = recv(fd, buf, (size_t)cap, 0);
+        ssize_t n = recv(fd, buf, (size_t)cap, flags);
         if (n >= 0) return (int32_t)n;
         if (errno == EINTR) continue;
         return -1;
     }
 }
 
+int32_t gs_net_tcp_read(int32_t fd, void *buf, int32_t cap)
+{
+    return gs_net_tcp_recv_flags(fd, buf, cap, 0);
+}
+
 int32_t gs_net_tcp_peek(int32_t fd, void *buf, int32_t cap)
 {
-    if (buf == NULL || cap <= 0) return 0;
-    for (;;) {
-        ssize_t n = recv(fd, buf, (size_t)cap, MSG_PEEK);
-        if (n >= 0) return (int32_t)n;
-        if (errno == EINTR) continue;
-        return -1;
-    }
+    return gs_net_tcp_recv_flags(fd, buf, cap, MSG_PEEK);
 }
 
 int32_t gs_net_tcp_write(int32_t fd, const void *buf, int32_t len)
@@ -1436,119 +1326,6 @@ int32_t gs_pipe_read(int32_t fd, void *buf, int32_t cap)
     }
 }
 
-static pthread_mutex_t g_stdin_mu = PTHREAD_MUTEX_INITIALIZER;
-static unsigned char g_stdin_buf[4096];
-static int32_t g_stdin_pos = 0;
-static int32_t g_stdin_len = 0;
-
-int32_t gs_sys_stdin_read(void *buf, int32_t cap)
-{
-    if (buf == NULL || cap <= 0) return 0;
-    pthread_mutex_lock(&g_stdin_mu);
-    if (g_stdin_pos < g_stdin_len) {
-        int32_t avail = g_stdin_len - g_stdin_pos;
-        int32_t take = avail < cap ? avail : cap;
-        memcpy(buf, g_stdin_buf + g_stdin_pos, (size_t)take);
-        g_stdin_pos += take;
-        if (g_stdin_pos >= g_stdin_len) {
-            g_stdin_pos = 0;
-            g_stdin_len = 0;
-        }
-        pthread_mutex_unlock(&g_stdin_mu);
-        return take;
-    }
-    int32_t n = gs_pipe_read(0, buf, cap);
-    pthread_mutex_unlock(&g_stdin_mu);
-    return n;
-}
-
-/* Atomically reads one complete line from fd 0 while holding g_stdin_mu until '\n' or EOF.
- * Returns NULL on immediate EOF or read error.
- * Otherwise returns a malloc'd buffer with a 4-byte little-endian length header followed by
- * the line bytes (trailing '\n' and immediately preceding raw '\r' stripped).
- * Caller must free with gs_sys_stdin_free().
- */
-void *gs_sys_stdin_readline_alloc(void)
-{
-    pthread_mutex_lock(&g_stdin_mu);
-    size_t cap = 4096;
-    size_t len = 0;
-    unsigned char *out = (unsigned char *)malloc(4 + cap + 1);
-    if (out == NULL) {
-        pthread_mutex_unlock(&g_stdin_mu);
-        return NULL;
-    }
-    int got_any = 0;
-    int saw_lf = 0;
-    int saw_err = 0;
-    for (;;) {
-        if (g_stdin_pos >= g_stdin_len) {
-            int32_t n = gs_pipe_read(0, g_stdin_buf, (int32_t)sizeof(g_stdin_buf));
-            if (n < 0) {
-                saw_err = 1;
-                break;
-            }
-            if (n == 0) {
-                break;
-            }
-            g_stdin_pos = 0;
-            g_stdin_len = n;
-        }
-        int32_t avail = g_stdin_len - g_stdin_pos;
-        int32_t i = 0;
-        while (i < avail && g_stdin_buf[g_stdin_pos + i] != (unsigned char)'\n') {
-            i++;
-        }
-        int found_lf = (i < avail);
-        if (i > 0 || found_lf) got_any = 1;
-        if (i > 0) {
-            if (len + (size_t)i > cap) {
-                size_t new_cap = cap;
-                while (len + (size_t)i > new_cap) new_cap *= 2;
-                unsigned char *nb = (unsigned char *)realloc(out, 4 + new_cap + 1);
-                if (nb == NULL) {
-                    free(out);
-                    pthread_mutex_unlock(&g_stdin_mu);
-                    return NULL;
-                }
-                out = nb;
-                cap = new_cap;
-            }
-            memcpy(out + 4 + len, g_stdin_buf + g_stdin_pos, (size_t)i);
-            len += (size_t)i;
-        }
-        g_stdin_pos += i + (found_lf ? 1 : 0);
-        if (g_stdin_pos >= g_stdin_len) {
-            g_stdin_pos = 0;
-            g_stdin_len = 0;
-        }
-        if (found_lf) {
-            saw_lf = 1;
-            break;
-        }
-    }
-    pthread_mutex_unlock(&g_stdin_mu);
-    if (saw_err || !got_any) {
-        free(out);
-        return NULL;
-    }
-    if (saw_lf && len > 0 && out[4 + len - 1] == (unsigned char)'\r') {
-        len--;
-    }
-    out[4 + len] = '\0';
-    uint32_t ulen = (uint32_t)len;
-    out[0] = (unsigned char)(ulen & 0xffu);
-    out[1] = (unsigned char)((ulen >> 8) & 0xffu);
-    out[2] = (unsigned char)((ulen >> 16) & 0xffu);
-    out[3] = (unsigned char)((ulen >> 24) & 0xffu);
-    return out;
-}
-
-void gs_sys_stdin_free(void *p)
-{
-    if (p != NULL) free(p);
-}
-
 int32_t gs_sys_touch_file(const char *path)
 {
     if (path == NULL || path[0] == '\0') return -1;
@@ -1560,20 +1337,7 @@ int32_t gs_pipe_write(int32_t fd, const void *buf, int32_t len)
     if (fd < 0) return -1;
     if (buf == NULL || len <= 0) return 0;
     gs_ensure_sigpipe_ignored();
-    const unsigned char *p = (const unsigned char *)buf;
-    int32_t rem = len;
-    while (rem > 0) {
-        ssize_t n = write(fd, p, (size_t)rem);
-        if (n > 0) {
-            p += n;
-            rem -= (int32_t)n;
-        } else if (n < 0 && errno == EINTR) {
-            continue;
-        } else {
-            return -1;
-        }
-    }
-    return len;
+    return (gs_sys_fd_write(fd, buf, (int64_t)len) == (int64_t)len) ? len : -1;
 }
 
 int32_t gs_pipe_close(int32_t fd)
@@ -1695,3 +1459,151 @@ int32_t gs_watch_should_stop(void)
 }
 
 #endif /* !defined(_WIN32) */
+
+/* ---- Platform-independent helpers shared by POSIX and Win32 ---- */
+
+#include "include/gs_os_thread.h"
+
+const char *gs_sys_host_arch(void)
+{
+#if defined(__aarch64__) || defined(_M_ARM64)
+    return "arm64";
+#elif defined(__x86_64__) || defined(_M_X64)
+    return "x86_64";
+#else
+    return "unknown";
+#endif
+}
+
+void gs_bench_black_box_mem(void *slot)
+{
+#if defined(__GNUC__) || defined(__clang__)
+    __asm__ volatile("" : "+r"(slot) : : "memory");
+#else
+    void *volatile sink = slot;
+    (void)sink;
+#endif
+}
+
+void gs_bench_black_box_void(void)
+{
+#if defined(__GNUC__) || defined(__clang__)
+    __asm__ volatile("" : : : "memory");
+#else
+    volatile int32_t sink = 0;
+    (void)sink;
+#endif
+}
+
+static gs_mutex_t g_stdin_mu = GS_MUTEX_INIT;
+static unsigned char g_stdin_buf[4096];
+static int32_t g_stdin_pos = 0;
+static int32_t g_stdin_len = 0;
+
+int32_t gs_sys_stdin_read(void *buf, int32_t cap)
+{
+    if (buf == NULL || cap <= 0) return 0;
+    gs_mutex_lock(&g_stdin_mu);
+    if (g_stdin_pos < g_stdin_len) {
+        int32_t avail = g_stdin_len - g_stdin_pos;
+        int32_t take = avail < cap ? avail : cap;
+        memcpy(buf, g_stdin_buf + g_stdin_pos, (size_t)take);
+        g_stdin_pos += take;
+        if (g_stdin_pos >= g_stdin_len) {
+            g_stdin_pos = 0;
+            g_stdin_len = 0;
+        }
+        gs_mutex_unlock(&g_stdin_mu);
+        return take;
+    }
+    int32_t n = gs_pipe_read(0, buf, cap);
+    gs_mutex_unlock(&g_stdin_mu);
+    return n;
+}
+
+/* Atomically reads one complete line from fd 0 while holding g_stdin_mu until '\n' or EOF.
+ * Returns NULL on immediate EOF or read error.
+ * Otherwise returns a malloc'd buffer with a 4-byte little-endian length header followed by
+ * the line bytes (trailing '\n' and immediately preceding raw '\r' stripped).
+ * Caller must free with gs_sys_stdin_free().
+ */
+void *gs_sys_stdin_readline_alloc(void)
+{
+    gs_mutex_lock(&g_stdin_mu);
+    size_t cap = 4096;
+    size_t len = 0;
+    unsigned char *out = (unsigned char *)malloc(4 + cap + 1);
+    if (out == NULL) {
+        gs_mutex_unlock(&g_stdin_mu);
+        return NULL;
+    }
+    int got_any = 0;
+    int saw_lf = 0;
+    int saw_err = 0;
+    for (;;) {
+        if (g_stdin_pos >= g_stdin_len) {
+            int32_t n = gs_pipe_read(0, g_stdin_buf, (int32_t)sizeof(g_stdin_buf));
+            if (n < 0) {
+                saw_err = 1;
+                break;
+            }
+            if (n == 0) {
+                break;
+            }
+            g_stdin_pos = 0;
+            g_stdin_len = n;
+        }
+        int32_t avail = g_stdin_len - g_stdin_pos;
+        int32_t i = 0;
+        while (i < avail && g_stdin_buf[g_stdin_pos + i] != (unsigned char)'\n') {
+            i++;
+        }
+        int found_lf = (i < avail);
+        if (i > 0 || found_lf) got_any = 1;
+        if (i > 0) {
+            if (len + (size_t)i > cap) {
+                size_t new_cap = cap;
+                while (len + (size_t)i > new_cap) new_cap *= 2;
+                unsigned char *nb = (unsigned char *)realloc(out, 4 + new_cap + 1);
+                if (nb == NULL) {
+                    free(out);
+                    gs_mutex_unlock(&g_stdin_mu);
+                    return NULL;
+                }
+                out = nb;
+                cap = new_cap;
+            }
+            memcpy(out + 4 + len, g_stdin_buf + g_stdin_pos, (size_t)i);
+            len += (size_t)i;
+        }
+        g_stdin_pos += i + (found_lf ? 1 : 0);
+        if (g_stdin_pos >= g_stdin_len) {
+            g_stdin_pos = 0;
+            g_stdin_len = 0;
+        }
+        if (found_lf) {
+            saw_lf = 1;
+            break;
+        }
+    }
+    gs_mutex_unlock(&g_stdin_mu);
+    if (saw_err || !got_any) {
+        free(out);
+        return NULL;
+    }
+    if (saw_lf && len > 0 && out[4 + len - 1] == (unsigned char)'\r') {
+        len--;
+    }
+    out[4 + len] = '\0';
+    uint32_t ulen = (uint32_t)len;
+    out[0] = (unsigned char)(ulen & 0xffu);
+    out[1] = (unsigned char)((ulen >> 8) & 0xffu);
+    out[2] = (unsigned char)((ulen >> 16) & 0xffu);
+    out[3] = (unsigned char)((ulen >> 24) & 0xffu);
+    return out;
+}
+
+void gs_sys_stdin_free(void *p)
+{
+    if (p != NULL) free(p);
+}

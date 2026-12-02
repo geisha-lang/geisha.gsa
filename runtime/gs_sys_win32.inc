@@ -105,6 +105,94 @@ static inline uint32_t gs_handle_next_gen(uint32_t g)
     return (g >= GS_HANDLE_GEN_MASK) ? 1u : (g + 1u);
 }
 
+/* Shared generational refcounted handle table (socket, proc, pipe) */
+typedef struct {
+    uint32_t gen;
+    uint32_t refs;
+    int in_use;
+    int closing;
+} gs_hslot_hdr_t;
+
+typedef struct {
+    SRWLOCK mu;
+    void *slots;
+    uint32_t cap;
+    size_t elem_size;
+    uint32_t min_idx;
+} gs_htab_t;
+
+static inline gs_hslot_hdr_t *gs_htab_at(gs_htab_t *t, uint32_t idx)
+{
+    return (gs_hslot_hdr_t *)((unsigned char *)t->slots + (size_t)idx * t->elem_size);
+}
+
+static int32_t gs_htab_alloc_locked(gs_htab_t *t, void **out_slot)
+{
+    for (uint32_t i = t->min_idx; i < t->cap; i++) {
+        gs_hslot_hdr_t *h = gs_htab_at(t, i);
+        if (!h->in_use) {
+            if (h->gen == 0u) h->gen = 1u;
+            h->refs = 1u;
+            h->in_use = 1;
+            h->closing = 0;
+            *out_slot = h;
+            return gs_handle_make(i, h->gen);
+        }
+    }
+    if (t->cap >= (1u << GS_HANDLE_IDX_BITS)) return -1;
+    uint32_t new_cap = (t->cap == 0u) ? 64u : (t->cap * 2u);
+    if (new_cap > (1u << GS_HANDLE_IDX_BITS)) new_cap = (1u << GS_HANDLE_IDX_BITS);
+    void *ns = realloc(t->slots, (size_t)new_cap * t->elem_size);
+    if (ns == NULL) return -1;
+    memset((unsigned char *)ns + (size_t)t->cap * t->elem_size, 0, (size_t)(new_cap - t->cap) * t->elem_size);
+    t->slots = ns;
+    for (uint32_t i = t->cap; i < new_cap; i++) {
+        gs_htab_at(t, i)->gen = 1u;
+    }
+    uint32_t idx = (t->cap < t->min_idx) ? t->min_idx : t->cap;
+    t->cap = new_cap;
+    gs_hslot_hdr_t *h = gs_htab_at(t, idx);
+    h->refs = 1u;
+    h->in_use = 1;
+    h->closing = 0;
+    *out_slot = h;
+    return gs_handle_make(idx, h->gen);
+}
+
+static void *gs_htab_lookup_locked(gs_htab_t *t, int32_t tok, int require_open)
+{
+    if (tok < 0) return NULL;
+    uint32_t idx = gs_handle_idx(tok);
+    uint32_t gen = gs_handle_gen(tok);
+    if (idx < t->min_idx || gen == 0u || idx >= t->cap) return NULL;
+    gs_hslot_hdr_t *h = gs_htab_at(t, idx);
+    if (!h->in_use || (require_open && h->closing) || h->gen != gen) return NULL;
+    return h;
+}
+
+static inline void gs_htab_retire_locked(gs_hslot_hdr_t *h)
+{
+    h->refs = 0u;
+    h->in_use = 0;
+    h->closing = 0;
+    h->gen = gs_handle_next_gen(h->gen);
+}
+
+static int gs_htab_drop_ref_locked(gs_htab_t *t, int32_t tok, void **out_slot)
+{
+    uint32_t idx = gs_handle_idx(tok);
+    if (idx < t->min_idx || idx >= t->cap) return 0;
+    gs_hslot_hdr_t *h = gs_htab_at(t, idx);
+    if (!h->in_use || h->refs == 0u) return 0;
+    h->refs--;
+    if (h->refs == 0u && h->closing) {
+        gs_htab_retire_locked(h);
+        if (out_slot != NULL) *out_slot = h;
+        return 1;
+    }
+    return 0;
+}
+
 /* ---- UTF-8 argv & getenv (`sys.env`) ---- */
 
 /* Parse Windows UTF-16 command line using standard CommandLineToArgvW rules (no shell32 dependency) */
@@ -289,17 +377,6 @@ const char *gs_sys_getenv(const char *name)
 const char *gs_sys_host_os(void)
 {
     return "windows";
-}
-
-const char *gs_sys_host_arch(void)
-{
-#if defined(__aarch64__) || defined(_M_ARM64)
-    return "arm64";
-#elif defined(__x86_64__) || defined(_M_X64)
-    return "x86_64";
-#else
-    return "unknown";
-#endif
 }
 
 static INIT_ONCE _exe_path_once = INIT_ONCE_STATIC_INIT;
@@ -559,12 +636,6 @@ int32_t gs_sys_is_dir(const char *path)
     free(wp);
     if (attrs == INVALID_FILE_ATTRIBUTES) return 0;
     return (attrs & FILE_ATTRIBUTE_DIRECTORY) ? 1 : 0;
-}
-
-int32_t gs_sys_is_symlink(const char *path)
-{
-    int32_t k = gs_sys_lstat_kind(path);
-    return (k == 3 || k == 4) ? 1 : 0;
 }
 
 int32_t gs_sys_mkdir(const char *path)
@@ -887,12 +958,6 @@ int32_t gs_sys_chmod(const char *path, int32_t mode)
     return (rc == 0) ? 0 : -1;
 }
 
-int32_t gs_sys_file_mode(const char *path)
-{
-    (void)path;
-    return -1;
-}
-
 int32_t gs_sys_write_excl(const char *path, const void *buf, int64_t len, int32_t mode)
 {
     (void)mode;
@@ -1134,19 +1199,6 @@ int64_t gs_sys_time_mono_ms(void)
     return gs_sys_time_mono_ns() / 1000000LL;
 }
 
-/* ---- Benchmark optimization barriers (`std.bench`) ---- */
-
-void gs_bench_black_box_mem(void *slot)
-{
-    if (slot == NULL) return;
-    __asm__ volatile("" : "+m"(*(volatile uint64_t *)slot) :: "memory");
-}
-
-void gs_bench_black_box_void(void)
-{
-    __asm__ volatile("" ::: "memory");
-}
-
 /* ---- OS entropy seed (`std.rand`) ---- */
 
 int64_t gs_sys_rand_seed(void)
@@ -1161,19 +1213,14 @@ int64_t gs_sys_rand_seed(void)
 /* ---- Winsock2 TCP socket helpers (`sys.net`) with generational refcounted table ---- */
 
 typedef struct {
+    gs_hslot_hdr_t hdr;
     SOCKET sock;
     WSAEVENT close_ev;
     WSAEVENT accept_ev;
-    uint32_t gen;
-    uint32_t refs;
-    int in_use;
-    int closing;
 } gs_win_sock_slot_t;
 
 static INIT_ONCE _wsa_once = INIT_ONCE_STATIC_INIT;
-static SRWLOCK _sock_mu = SRWLOCK_INIT;
-static gs_win_sock_slot_t *_sock_slots = NULL;
-static uint32_t _sock_cap = 0;
+static gs_htab_t _sock_tab = { SRWLOCK_INIT, NULL, 0u, sizeof(gs_win_sock_slot_t), 0u };
 
 static BOOL CALLBACK gs_wsa_init_cb(PINIT_ONCE once, PVOID param, PVOID *ctx)
 {
@@ -1192,53 +1239,16 @@ static void gs_ensure_wsa(void)
 
 static int32_t gs_sock_alloc_fd_ex(SOCKET s, WSAEVENT close_ev, WSAEVENT accept_ev)
 {
-    AcquireSRWLockExclusive(&_sock_mu);
-    for (uint32_t i = 0; i < _sock_cap; i++) {
-        if (!_sock_slots[i].in_use) {
-            if (_sock_slots[i].gen == 0) _sock_slots[i].gen = 1u;
-            _sock_slots[i].sock = s;
-            _sock_slots[i].close_ev = close_ev;
-            _sock_slots[i].accept_ev = accept_ev;
-            _sock_slots[i].refs = 1u;
-            _sock_slots[i].in_use = 1;
-            _sock_slots[i].closing = 0;
-            int32_t tok = gs_handle_make(i, _sock_slots[i].gen);
-            ReleaseSRWLockExclusive(&_sock_mu);
-            return tok;
-        }
+    void *raw = NULL;
+    AcquireSRWLockExclusive(&_sock_tab.mu);
+    int32_t tok = gs_htab_alloc_locked(&_sock_tab, &raw);
+    if (tok >= 0) {
+        gs_win_sock_slot_t *slot = (gs_win_sock_slot_t *)raw;
+        slot->sock = s;
+        slot->close_ev = close_ev;
+        slot->accept_ev = accept_ev;
     }
-    if (_sock_cap >= (1u << GS_HANDLE_IDX_BITS)) {
-        ReleaseSRWLockExclusive(&_sock_mu);
-        return -1;
-    }
-    uint32_t new_cap = (_sock_cap == 0) ? 64u : (_sock_cap * 2u);
-    if (new_cap > (1u << GS_HANDLE_IDX_BITS)) new_cap = (1u << GS_HANDLE_IDX_BITS);
-    gs_win_sock_slot_t *ns = (gs_win_sock_slot_t *)realloc(
-        _sock_slots, (size_t)new_cap * sizeof(gs_win_sock_slot_t));
-    if (ns == NULL) {
-        ReleaseSRWLockExclusive(&_sock_mu);
-        return -1;
-    }
-    for (uint32_t i = _sock_cap; i < new_cap; i++) {
-        ns[i].sock = INVALID_SOCKET;
-        ns[i].close_ev = WSA_INVALID_EVENT;
-        ns[i].accept_ev = WSA_INVALID_EVENT;
-        ns[i].gen = 1u;
-        ns[i].refs = 0u;
-        ns[i].in_use = 0;
-        ns[i].closing = 0;
-    }
-    uint32_t idx = _sock_cap;
-    ns[idx].sock = s;
-    ns[idx].close_ev = close_ev;
-    ns[idx].accept_ev = accept_ev;
-    ns[idx].refs = 1u;
-    ns[idx].in_use = 1;
-    ns[idx].closing = 0;
-    _sock_slots = ns;
-    _sock_cap = new_cap;
-    int32_t tok = gs_handle_make(idx, ns[idx].gen);
-    ReleaseSRWLockExclusive(&_sock_mu);
+    ReleaseSRWLockExclusive(&_sock_tab.mu);
     return tok;
 }
 
@@ -1251,19 +1261,16 @@ static SOCKET gs_sock_acquire_ex(int32_t tok, WSAEVENT *out_close_ev, WSAEVENT *
 {
     if (out_close_ev != NULL) *out_close_ev = WSA_INVALID_EVENT;
     if (out_accept_ev != NULL) *out_accept_ev = WSA_INVALID_EVENT;
-    if (tok < 0) return INVALID_SOCKET;
-    uint32_t idx = gs_handle_idx(tok);
-    uint32_t gen = gs_handle_gen(tok);
-    if (gen == 0) return INVALID_SOCKET;
-    AcquireSRWLockExclusive(&_sock_mu);
+    AcquireSRWLockExclusive(&_sock_tab.mu);
     SOCKET s = INVALID_SOCKET;
-    if (idx < _sock_cap && _sock_slots[idx].in_use && !_sock_slots[idx].closing && _sock_slots[idx].gen == gen) {
-        _sock_slots[idx].refs++;
-        s = _sock_slots[idx].sock;
-        if (out_close_ev != NULL) *out_close_ev = _sock_slots[idx].close_ev;
-        if (out_accept_ev != NULL) *out_accept_ev = _sock_slots[idx].accept_ev;
+    gs_win_sock_slot_t *slot = (gs_win_sock_slot_t *)gs_htab_lookup_locked(&_sock_tab, tok, 1);
+    if (slot != NULL) {
+        slot->hdr.refs++;
+        s = slot->sock;
+        if (out_close_ev != NULL) *out_close_ev = slot->close_ev;
+        if (out_accept_ev != NULL) *out_accept_ev = slot->accept_ev;
     }
-    ReleaseSRWLockExclusive(&_sock_mu);
+    ReleaseSRWLockExclusive(&_sock_tab.mu);
     return s;
 }
 
@@ -1274,26 +1281,21 @@ static SOCKET gs_sock_acquire(int32_t tok)
 
 static int32_t gs_sock_release(int32_t tok)
 {
-    uint32_t idx = gs_handle_idx(tok);
     SOCKET to_close = INVALID_SOCKET;
     WSAEVENT ev_close = WSA_INVALID_EVENT;
     WSAEVENT ev_accept = WSA_INVALID_EVENT;
-    AcquireSRWLockExclusive(&_sock_mu);
-    if (idx < _sock_cap && _sock_slots[idx].in_use && _sock_slots[idx].refs > 0) {
-        _sock_slots[idx].refs--;
-        if (_sock_slots[idx].refs == 0 && _sock_slots[idx].closing) {
-            to_close = _sock_slots[idx].sock;
-            ev_close = _sock_slots[idx].close_ev;
-            ev_accept = _sock_slots[idx].accept_ev;
-            _sock_slots[idx].sock = INVALID_SOCKET;
-            _sock_slots[idx].close_ev = WSA_INVALID_EVENT;
-            _sock_slots[idx].accept_ev = WSA_INVALID_EVENT;
-            _sock_slots[idx].in_use = 0;
-            _sock_slots[idx].closing = 0;
-            _sock_slots[idx].gen = gs_handle_next_gen(_sock_slots[idx].gen);
-        }
+    void *raw = NULL;
+    AcquireSRWLockExclusive(&_sock_tab.mu);
+    if (gs_htab_drop_ref_locked(&_sock_tab, tok, &raw)) {
+        gs_win_sock_slot_t *slot = (gs_win_sock_slot_t *)raw;
+        to_close = slot->sock;
+        ev_close = slot->close_ev;
+        ev_accept = slot->accept_ev;
+        slot->sock = INVALID_SOCKET;
+        slot->close_ev = WSA_INVALID_EVENT;
+        slot->accept_ev = WSA_INVALID_EVENT;
     }
-    ReleaseSRWLockExclusive(&_sock_mu);
+    ReleaseSRWLockExclusive(&_sock_tab.mu);
     if (to_close != INVALID_SOCKET) {
         (void)WSAEventSelect(to_close, NULL, 0);
     }
@@ -1483,14 +1485,14 @@ int32_t gs_net_tcp_connect(const char *host, int32_t port)
     return fd;
 }
 
-int32_t gs_net_tcp_read(int32_t fd, void *buf, int32_t cap)
+static int32_t gs_net_tcp_recv_flags(int32_t fd, void *buf, int32_t cap, int flags)
 {
     if (buf == NULL || cap <= 0) return 0;
     SOCKET s = gs_sock_acquire(fd);
     if (s == INVALID_SOCKET) return -1;
     int32_t out = -1;
     for (;;) {
-        int n = recv(s, (char *)buf, cap, 0);
+        int n = recv(s, (char *)buf, cap, flags);
         if (n >= 0) { out = (int32_t)n; break; }
         if (WSAGetLastError() == WSAEINTR) continue;
         break;
@@ -1499,20 +1501,14 @@ int32_t gs_net_tcp_read(int32_t fd, void *buf, int32_t cap)
     return out;
 }
 
+int32_t gs_net_tcp_read(int32_t fd, void *buf, int32_t cap)
+{
+    return gs_net_tcp_recv_flags(fd, buf, cap, 0);
+}
+
 int32_t gs_net_tcp_peek(int32_t fd, void *buf, int32_t cap)
 {
-    if (buf == NULL || cap <= 0) return 0;
-    SOCKET s = gs_sock_acquire(fd);
-    if (s == INVALID_SOCKET) return -1;
-    int32_t out = -1;
-    for (;;) {
-        int n = recv(s, (char *)buf, cap, MSG_PEEK);
-        if (n >= 0) { out = (int32_t)n; break; }
-        if (WSAGetLastError() == WSAEINTR) continue;
-        break;
-    }
-    gs_sock_release(fd);
-    return out;
+    return gs_net_tcp_recv_flags(fd, buf, cap, MSG_PEEK);
 }
 
 int32_t gs_net_tcp_write(int32_t fd, const void *buf, int32_t len)
@@ -1578,21 +1574,19 @@ int32_t gs_net_tcp_shutdown(int32_t fd, int32_t how)
 int32_t gs_net_tcp_close(int32_t fd)
 {
     if (fd < 0) return 0;
-    uint32_t idx = gs_handle_idx(fd);
-    uint32_t gen = gs_handle_gen(fd);
-    if (gen == 0) return 0;
     SOCKET to_cancel = INVALID_SOCKET;
     WSAEVENT to_wake = WSA_INVALID_EVENT;
     int owned = 0;
-    AcquireSRWLockExclusive(&_sock_mu);
-    if (idx < _sock_cap && _sock_slots[idx].in_use && !_sock_slots[idx].closing && _sock_slots[idx].gen == gen) {
-        _sock_slots[idx].closing = 1;
+    AcquireSRWLockExclusive(&_sock_tab.mu);
+    gs_win_sock_slot_t *slot = (gs_win_sock_slot_t *)gs_htab_lookup_locked(&_sock_tab, fd, 1);
+    if (slot != NULL) {
+        slot->hdr.closing = 1;
         /* Retain the owner ref across shutdown/WSASetEvent so no concurrent release can closesocket early */
-        to_cancel = _sock_slots[idx].sock;
-        to_wake = _sock_slots[idx].close_ev;
+        to_cancel = slot->sock;
+        to_wake = slot->close_ev;
         owned = 1;
     }
-    ReleaseSRWLockExclusive(&_sock_mu);
+    ReleaseSRWLockExclusive(&_sock_tab.mu);
     if (!owned) return 0;
     if (to_cancel != INVALID_SOCKET) {
         (void)shutdown(to_cancel, SD_BOTH);
@@ -1650,124 +1644,68 @@ int32_t gs_dlclose(void *handle)
 /* ---- Subprocess & Pipe Primitives (`sys.proc`) with generational refcounted tables ---- */
 
 typedef struct {
+    gs_hslot_hdr_t hdr;
     HANDLE hProc;
     HANDLE hJob;
-    uint32_t gen;
-    uint32_t refs;
     int32_t term_sig;
     DWORD term_exit_code;
-    int in_use;
-    int closing;
 } gs_win_proc_slot_t;
 
 typedef struct {
+    gs_hslot_hdr_t hdr;
     HANDLE hPipe;
-    uint32_t gen;
-    uint32_t refs;
-    int in_use;
-    int closing;
 } gs_win_pipe_slot_t;
 
-static SRWLOCK _proc_mu = SRWLOCK_INIT;
-static gs_win_proc_slot_t *_proc_slots = NULL;
-static uint32_t _proc_cap = 0;
-
-static SRWLOCK _pipe_mu = SRWLOCK_INIT;
-static gs_win_pipe_slot_t *_pipe_slots = NULL;
-static uint32_t _pipe_cap = 0;
+static gs_htab_t _proc_tab = { SRWLOCK_INIT, NULL, 0u, sizeof(gs_win_proc_slot_t), 1u };
+static gs_htab_t _pipe_tab = { SRWLOCK_INIT, NULL, 0u, sizeof(gs_win_pipe_slot_t), 3u };
 
 /* Serialize CreatePipe + CreateProcessW so inheritable child handles never overlap across spawns */
 static SRWLOCK _spawn_inherit_mu = SRWLOCK_INIT;
 
 static int32_t gs_proc_alloc_slot(HANDLE hProc, HANDLE hJob)
 {
-    AcquireSRWLockExclusive(&_proc_mu);
-    for (uint32_t i = 1; i < _proc_cap; i++) {
-        if (!_proc_slots[i].in_use) {
-            if (_proc_slots[i].gen == 0) _proc_slots[i].gen = 1u;
-            _proc_slots[i].hProc = hProc;
-            _proc_slots[i].hJob = hJob;
-            _proc_slots[i].refs = 1u;
-            _proc_slots[i].term_sig = 0;
-            _proc_slots[i].term_exit_code = 0;
-            _proc_slots[i].in_use = 1;
-            _proc_slots[i].closing = 0;
-            int32_t tok = gs_handle_make(i, _proc_slots[i].gen);
-            ReleaseSRWLockExclusive(&_proc_mu);
-            return tok;
-        }
+    void *raw = NULL;
+    AcquireSRWLockExclusive(&_proc_tab.mu);
+    int32_t tok = gs_htab_alloc_locked(&_proc_tab, &raw);
+    if (tok >= 0) {
+        gs_win_proc_slot_t *slot = (gs_win_proc_slot_t *)raw;
+        slot->hProc = hProc;
+        slot->hJob = hJob;
+        slot->term_sig = 0;
+        slot->term_exit_code = 0;
     }
-    if (_proc_cap >= (1u << GS_HANDLE_IDX_BITS)) {
-        ReleaseSRWLockExclusive(&_proc_mu);
-        return -1;
-    }
-    uint32_t new_cap = (_proc_cap == 0) ? 64u : (_proc_cap * 2u);
-    if (new_cap > (1u << GS_HANDLE_IDX_BITS)) new_cap = (1u << GS_HANDLE_IDX_BITS);
-    gs_win_proc_slot_t *ns = (gs_win_proc_slot_t *)realloc(
-        _proc_slots, (size_t)new_cap * sizeof(gs_win_proc_slot_t));
-    if (ns == NULL) {
-        ReleaseSRWLockExclusive(&_proc_mu);
-        return -1;
-    }
-    for (uint32_t i = _proc_cap; i < new_cap; i++) {
-        ns[i].hProc = NULL;
-        ns[i].hJob = NULL;
-        ns[i].gen = 1u;
-        ns[i].refs = 0u;
-        ns[i].term_sig = 0;
-        ns[i].term_exit_code = 0;
-        ns[i].in_use = 0;
-        ns[i].closing = 0;
-    }
-    uint32_t idx = (_proc_cap == 0) ? 1u : _proc_cap;
-    ns[idx].hProc = hProc;
-    ns[idx].hJob = hJob;
-    ns[idx].refs = 1u;
-    ns[idx].term_sig = 0;
-    ns[idx].term_exit_code = 0;
-    ns[idx].in_use = 1;
-    ns[idx].closing = 0;
-    _proc_slots = ns;
-    _proc_cap = new_cap;
-    int32_t tok = gs_handle_make(idx, ns[idx].gen);
-    ReleaseSRWLockExclusive(&_proc_mu);
+    ReleaseSRWLockExclusive(&_proc_tab.mu);
     return tok;
 }
 
 static void gs_proc_discard_slot(int32_t tok)
 {
     if (tok <= 0) return;
-    uint32_t idx = gs_handle_idx(tok);
-    uint32_t gen = gs_handle_gen(tok);
-    AcquireSRWLockExclusive(&_proc_mu);
-    if (idx < _proc_cap && _proc_slots[idx].in_use && _proc_slots[idx].gen == gen) {
-        _proc_slots[idx].hProc = NULL;
-        _proc_slots[idx].hJob = NULL;
-        _proc_slots[idx].refs = 0u;
-        _proc_slots[idx].term_sig = 0;
-        _proc_slots[idx].term_exit_code = 0;
-        _proc_slots[idx].in_use = 0;
-        _proc_slots[idx].closing = 0;
-        _proc_slots[idx].gen = gs_handle_next_gen(_proc_slots[idx].gen);
+    AcquireSRWLockExclusive(&_proc_tab.mu);
+    gs_win_proc_slot_t *slot = (gs_win_proc_slot_t *)gs_htab_lookup_locked(&_proc_tab, tok, 0);
+    if (slot != NULL) {
+        slot->hProc = NULL;
+        slot->hJob = NULL;
+        slot->term_sig = 0;
+        slot->term_exit_code = 0;
+        gs_htab_retire_locked(&slot->hdr);
     }
-    ReleaseSRWLockExclusive(&_proc_mu);
+    ReleaseSRWLockExclusive(&_proc_tab.mu);
 }
 
 static int gs_proc_acquire(int32_t tok, HANDLE *out_proc, HANDLE *out_job)
 {
     if (tok <= 0) return 0;
-    uint32_t idx = gs_handle_idx(tok);
-    uint32_t gen = gs_handle_gen(tok);
-    if (gen == 0) return 0;
-    AcquireSRWLockExclusive(&_proc_mu);
+    AcquireSRWLockExclusive(&_proc_tab.mu);
     int ok = 0;
-    if (idx < _proc_cap && _proc_slots[idx].in_use && !_proc_slots[idx].closing && _proc_slots[idx].gen == gen) {
-        _proc_slots[idx].refs++;
-        if (out_proc != NULL) *out_proc = _proc_slots[idx].hProc;
-        if (out_job != NULL) *out_job = _proc_slots[idx].hJob;
+    gs_win_proc_slot_t *slot = (gs_win_proc_slot_t *)gs_htab_lookup_locked(&_proc_tab, tok, 1);
+    if (slot != NULL) {
+        slot->hdr.refs++;
+        if (out_proc != NULL) *out_proc = slot->hProc;
+        if (out_job != NULL) *out_job = slot->hJob;
         ok = 1;
     }
-    ReleaseSRWLockExclusive(&_proc_mu);
+    ReleaseSRWLockExclusive(&_proc_tab.mu);
     return ok;
 }
 
@@ -1776,28 +1714,29 @@ static void gs_proc_release(int32_t tok, int mark_reaped, int32_t *out_term_sig,
     uint32_t idx = gs_handle_idx(tok);
     HANDLE hProcClose = NULL;
     HANDLE hJobClose = NULL;
-    AcquireSRWLockExclusive(&_proc_mu);
-    if (idx < _proc_cap && _proc_slots[idx].in_use) {
-        if (out_term_sig != NULL) *out_term_sig = _proc_slots[idx].term_sig;
-        if (out_term_exit_code != NULL) *out_term_exit_code = _proc_slots[idx].term_exit_code;
-        if (mark_reaped && !_proc_slots[idx].closing) {
-            _proc_slots[idx].closing = 1;
-            if (_proc_slots[idx].refs > 0) _proc_slots[idx].refs--; /* drop owner ref */
-        }
-        if (_proc_slots[idx].refs > 0) _proc_slots[idx].refs--; /* drop caller ref */
-        if (_proc_slots[idx].refs == 0 && _proc_slots[idx].closing) {
-            hProcClose = _proc_slots[idx].hProc;
-            hJobClose = _proc_slots[idx].hJob;
-            _proc_slots[idx].hProc = NULL;
-            _proc_slots[idx].hJob = NULL;
-            _proc_slots[idx].term_sig = 0;
-            _proc_slots[idx].term_exit_code = 0;
-            _proc_slots[idx].in_use = 0;
-            _proc_slots[idx].closing = 0;
-            _proc_slots[idx].gen = gs_handle_next_gen(_proc_slots[idx].gen);
+    AcquireSRWLockExclusive(&_proc_tab.mu);
+    if (idx >= _proc_tab.min_idx && idx < _proc_tab.cap) {
+        gs_win_proc_slot_t *slot = (gs_win_proc_slot_t *)gs_htab_at(&_proc_tab, idx);
+        if (slot->hdr.in_use) {
+            if (out_term_sig != NULL) *out_term_sig = slot->term_sig;
+            if (out_term_exit_code != NULL) *out_term_exit_code = slot->term_exit_code;
+            if (mark_reaped && !slot->hdr.closing) {
+                slot->hdr.closing = 1;
+                if (slot->hdr.refs > 0u) slot->hdr.refs--; /* drop owner ref */
+            }
+            if (slot->hdr.refs > 0u) slot->hdr.refs--; /* drop caller ref */
+            if (slot->hdr.refs == 0u && slot->hdr.closing) {
+                hProcClose = slot->hProc;
+                hJobClose = slot->hJob;
+                slot->hProc = NULL;
+                slot->hJob = NULL;
+                slot->term_sig = 0;
+                slot->term_exit_code = 0;
+                gs_htab_retire_locked(&slot->hdr);
+            }
         }
     }
-    ReleaseSRWLockExclusive(&_proc_mu);
+    ReleaseSRWLockExclusive(&_proc_tab.mu);
     if (hProcClose != NULL) CloseHandle(hProcClose);
     if (hJobClose != NULL) CloseHandle(hJobClose);
 }
@@ -1805,47 +1744,13 @@ static void gs_proc_release(int32_t tok, int mark_reaped, int32_t *out_term_sig,
 /* Pipe slot indices start at 3 so 0/1/2 map directly to stdin/stdout/stderr (used by `geisha lsp`) */
 static int32_t gs_pipe_alloc_slot(HANDLE h)
 {
-    AcquireSRWLockExclusive(&_pipe_mu);
-    for (uint32_t i = 3; i < _pipe_cap; i++) {
-        if (!_pipe_slots[i].in_use) {
-            if (_pipe_slots[i].gen == 0) _pipe_slots[i].gen = 1u;
-            _pipe_slots[i].hPipe = h;
-            _pipe_slots[i].refs = 1u;
-            _pipe_slots[i].in_use = 1;
-            _pipe_slots[i].closing = 0;
-            int32_t tok = gs_handle_make(i, _pipe_slots[i].gen);
-            ReleaseSRWLockExclusive(&_pipe_mu);
-            return tok;
-        }
+    void *raw = NULL;
+    AcquireSRWLockExclusive(&_pipe_tab.mu);
+    int32_t tok = gs_htab_alloc_locked(&_pipe_tab, &raw);
+    if (tok >= 0) {
+        ((gs_win_pipe_slot_t *)raw)->hPipe = h;
     }
-    if (_pipe_cap >= (1u << GS_HANDLE_IDX_BITS)) {
-        ReleaseSRWLockExclusive(&_pipe_mu);
-        return -1;
-    }
-    uint32_t new_cap = (_pipe_cap == 0) ? 64u : (_pipe_cap * 2u);
-    if (new_cap > (1u << GS_HANDLE_IDX_BITS)) new_cap = (1u << GS_HANDLE_IDX_BITS);
-    gs_win_pipe_slot_t *ns = (gs_win_pipe_slot_t *)realloc(
-        _pipe_slots, (size_t)new_cap * sizeof(gs_win_pipe_slot_t));
-    if (ns == NULL) {
-        ReleaseSRWLockExclusive(&_pipe_mu);
-        return -1;
-    }
-    for (uint32_t i = _pipe_cap; i < new_cap; i++) {
-        ns[i].hPipe = INVALID_HANDLE_VALUE;
-        ns[i].gen = 1u;
-        ns[i].refs = 0u;
-        ns[i].in_use = 0;
-        ns[i].closing = 0;
-    }
-    uint32_t idx = (_pipe_cap < 3u) ? 3u : _pipe_cap;
-    ns[idx].hPipe = h;
-    ns[idx].refs = 1u;
-    ns[idx].in_use = 1;
-    ns[idx].closing = 0;
-    _pipe_slots = ns;
-    _pipe_cap = new_cap;
-    int32_t tok = gs_handle_make(idx, ns[idx].gen);
-    ReleaseSRWLockExclusive(&_pipe_mu);
+    ReleaseSRWLockExclusive(&_pipe_tab.mu);
     return tok;
 }
 
@@ -1877,36 +1782,29 @@ static HANDLE gs_pipe_acquire(int32_t tok, int *is_stdio)
         return GetStdHandle(STD_ERROR_HANDLE);
     }
     if (tok < 3) return INVALID_HANDLE_VALUE;
-    uint32_t idx = gs_handle_idx(tok);
-    uint32_t gen = gs_handle_gen(tok);
-    if (idx < 3u || gen == 0) return INVALID_HANDLE_VALUE;
-    AcquireSRWLockExclusive(&_pipe_mu);
+    AcquireSRWLockExclusive(&_pipe_tab.mu);
     HANDLE h = INVALID_HANDLE_VALUE;
-    if (idx < _pipe_cap && _pipe_slots[idx].in_use && !_pipe_slots[idx].closing && _pipe_slots[idx].gen == gen) {
-        _pipe_slots[idx].refs++;
-        h = _pipe_slots[idx].hPipe;
+    gs_win_pipe_slot_t *slot = (gs_win_pipe_slot_t *)gs_htab_lookup_locked(&_pipe_tab, tok, 1);
+    if (slot != NULL) {
+        slot->hdr.refs++;
+        h = slot->hPipe;
     }
-    ReleaseSRWLockExclusive(&_pipe_mu);
+    ReleaseSRWLockExclusive(&_pipe_tab.mu);
     return h;
 }
 
 static void gs_pipe_release(int32_t tok, int is_stdio)
 {
     if (is_stdio) return;
-    uint32_t idx = gs_handle_idx(tok);
     HANDLE to_close = INVALID_HANDLE_VALUE;
-    AcquireSRWLockExclusive(&_pipe_mu);
-    if (idx < _pipe_cap && _pipe_slots[idx].in_use && _pipe_slots[idx].refs > 0) {
-        _pipe_slots[idx].refs--;
-        if (_pipe_slots[idx].refs == 0 && _pipe_slots[idx].closing) {
-            to_close = _pipe_slots[idx].hPipe;
-            _pipe_slots[idx].hPipe = INVALID_HANDLE_VALUE;
-            _pipe_slots[idx].in_use = 0;
-            _pipe_slots[idx].closing = 0;
-            _pipe_slots[idx].gen = gs_handle_next_gen(_pipe_slots[idx].gen);
-        }
+    void *raw = NULL;
+    AcquireSRWLockExclusive(&_pipe_tab.mu);
+    if (gs_htab_drop_ref_locked(&_pipe_tab, tok, &raw)) {
+        gs_win_pipe_slot_t *slot = (gs_win_pipe_slot_t *)raw;
+        to_close = slot->hPipe;
+        slot->hPipe = INVALID_HANDLE_VALUE;
     }
-    ReleaseSRWLockExclusive(&_pipe_mu);
+    ReleaseSRWLockExclusive(&_pipe_tab.mu);
     if (to_close != INVALID_HANDLE_VALUE && to_close != NULL) {
         CloseHandle(to_close);
     }
@@ -2367,26 +2265,24 @@ int64_t gs_proc_wait_timeout(int32_t pid, int32_t timeout_ms)
 int32_t gs_proc_signal(int32_t pid, int32_t sig_kind, int32_t own_group)
 {
     if (pid <= 0) return 0;
-    uint32_t idx = gs_handle_idx(pid);
-    uint32_t gen = gs_handle_gen(pid);
-    if (gen == 0) return 0;
 
     int32_t sig_num = (sig_kind == 1) ? 9 : ((sig_kind == 2) ? 2 : 15);
     /* Distinct sentinel exit code so natural exits (e.g. Exited(7)) are never misclassified as Signaled */
     UINT exit_code = 0x80000000u | (UINT)sig_num;
 
     int32_t rc = 0;
-    AcquireSRWLockExclusive(&_proc_mu);
-    if (idx < _proc_cap && _proc_slots[idx].in_use && !_proc_slots[idx].closing && _proc_slots[idx].gen == gen) {
-        HANDLE hProc = _proc_slots[idx].hProc;
-        HANDLE hJob = _proc_slots[idx].hJob;
+    AcquireSRWLockExclusive(&_proc_tab.mu);
+    gs_win_proc_slot_t *slot = (gs_win_proc_slot_t *)gs_htab_lookup_locked(&_proc_tab, pid, 1);
+    if (slot != NULL) {
+        HANDLE hProc = slot->hProc;
+        HANDLE hJob = slot->hJob;
         if (hProc != NULL) {
             if (own_group != 0 && hJob != NULL) {
                 /* Group mode: always terminate the Job Object; failure must return -1 even if leader exited */
                 if (TerminateJobObject(hJob, exit_code)) {
-                    if (_proc_slots[idx].term_sig == 0) {
-                        _proc_slots[idx].term_sig = sig_num;
-                        _proc_slots[idx].term_exit_code = (DWORD)exit_code;
+                    if (slot->term_sig == 0) {
+                        slot->term_sig = sig_num;
+                        slot->term_exit_code = (DWORD)exit_code;
                     }
                     rc = 0;
                 } else {
@@ -2396,9 +2292,9 @@ int32_t gs_proc_signal(int32_t pid, int32_t sig_kind, int32_t own_group)
                 /* Non-group mode: process already exited naturally; preserve its Exited(code) status */
                 rc = 0;
             } else if (TerminateProcess(hProc, exit_code)) {
-                if (_proc_slots[idx].term_sig == 0) {
-                    _proc_slots[idx].term_sig = sig_num;
-                    _proc_slots[idx].term_exit_code = (DWORD)exit_code;
+                if (slot->term_sig == 0) {
+                    slot->term_sig = sig_num;
+                    slot->term_exit_code = (DWORD)exit_code;
                 }
                 rc = 0;
             } else {
@@ -2407,7 +2303,7 @@ int32_t gs_proc_signal(int32_t pid, int32_t sig_kind, int32_t own_group)
             }
         }
     }
-    ReleaseSRWLockExclusive(&_proc_mu);
+    ReleaseSRWLockExclusive(&_proc_tab.mu);
     return rc;
 }
 
@@ -2427,113 +2323,6 @@ int32_t gs_pipe_read(int32_t fd, void *buf, int32_t cap)
     }
     gs_pipe_release(fd, is_stdio);
     return rc;
-}
-
-static SRWLOCK g_stdin_mu = SRWLOCK_INIT;
-static unsigned char g_stdin_buf[4096];
-static int32_t g_stdin_pos = 0;
-static int32_t g_stdin_len = 0;
-
-int32_t gs_sys_stdin_read(void *buf, int32_t cap)
-{
-    if (buf == NULL || cap <= 0) return 0;
-    AcquireSRWLockExclusive(&g_stdin_mu);
-    if (g_stdin_pos < g_stdin_len) {
-        int32_t avail = g_stdin_len - g_stdin_pos;
-        int32_t take = avail < cap ? avail : cap;
-        memcpy(buf, g_stdin_buf + g_stdin_pos, (size_t)take);
-        g_stdin_pos += take;
-        if (g_stdin_pos >= g_stdin_len) {
-            g_stdin_pos = 0;
-            g_stdin_len = 0;
-        }
-        ReleaseSRWLockExclusive(&g_stdin_mu);
-        return take;
-    }
-    int32_t n = gs_pipe_read(0, buf, cap);
-    ReleaseSRWLockExclusive(&g_stdin_mu);
-    return n;
-}
-
-void *gs_sys_stdin_readline_alloc(void)
-{
-    AcquireSRWLockExclusive(&g_stdin_mu);
-    size_t cap = 4096;
-    size_t len = 0;
-    unsigned char *out = (unsigned char *)malloc(4 + cap + 1);
-    if (out == NULL) {
-        ReleaseSRWLockExclusive(&g_stdin_mu);
-        return NULL;
-    }
-    int got_any = 0;
-    int saw_lf = 0;
-    int saw_err = 0;
-    for (;;) {
-        if (g_stdin_pos >= g_stdin_len) {
-            int32_t n = gs_pipe_read(0, g_stdin_buf, (int32_t)sizeof(g_stdin_buf));
-            if (n < 0) {
-                saw_err = 1;
-                break;
-            }
-            if (n == 0) {
-                break;
-            }
-            g_stdin_pos = 0;
-            g_stdin_len = n;
-        }
-        int32_t avail = g_stdin_len - g_stdin_pos;
-        int32_t i = 0;
-        while (i < avail && g_stdin_buf[g_stdin_pos + i] != (unsigned char)'\n') {
-            i++;
-        }
-        int found_lf = (i < avail);
-        if (i > 0 || found_lf) got_any = 1;
-        if (i > 0) {
-            if (len + (size_t)i > cap) {
-                size_t new_cap = cap;
-                while (len + (size_t)i > new_cap) new_cap *= 2;
-                unsigned char *nb = (unsigned char *)realloc(out, 4 + new_cap + 1);
-                if (nb == NULL) {
-                    free(out);
-                    ReleaseSRWLockExclusive(&g_stdin_mu);
-                    return NULL;
-                }
-                out = nb;
-                cap = new_cap;
-            }
-            memcpy(out + 4 + len, g_stdin_buf + g_stdin_pos, (size_t)i);
-            len += (size_t)i;
-        }
-        g_stdin_pos += i + (found_lf ? 1 : 0);
-        if (g_stdin_pos >= g_stdin_len) {
-            g_stdin_pos = 0;
-            g_stdin_len = 0;
-        }
-        if (found_lf) {
-            saw_lf = 1;
-            break;
-        }
-    }
-    ReleaseSRWLockExclusive(&g_stdin_mu);
-    if (saw_err || !got_any) {
-        free(out);
-        return NULL;
-    }
-    if (saw_lf && len > 0 && out[4 + len - 1] == (unsigned char)'\r') {
-        len--;
-    }
-    out[4 + len] = '\0';
-    uint32_t ulen = (uint32_t)len;
-    out[0] = (unsigned char)(ulen & 0xffu);
-    out[1] = (unsigned char)((ulen >> 8) & 0xffu);
-    out[2] = (unsigned char)((ulen >> 16) & 0xffu);
-    out[3] = (unsigned char)((ulen >> 24) & 0xffu);
-    return out;
-}
-
-void gs_sys_stdin_free(void *p)
-{
-    if (p != NULL) free(p);
 }
 
 int32_t gs_sys_touch_file(const char *path)
@@ -2577,23 +2366,17 @@ int32_t gs_pipe_write(int32_t fd, const void *buf, int32_t len)
 int32_t gs_pipe_close(int32_t fd)
 {
     if (fd < 3) return 0;
-    uint32_t idx = gs_handle_idx(fd);
-    uint32_t gen = gs_handle_gen(fd);
-    if (idx < 3u || gen == 0) return 0;
     HANDLE to_close = INVALID_HANDLE_VALUE;
-    AcquireSRWLockExclusive(&_pipe_mu);
-    if (idx < _pipe_cap && _pipe_slots[idx].in_use && !_pipe_slots[idx].closing && _pipe_slots[idx].gen == gen) {
-        _pipe_slots[idx].closing = 1;
-        if (_pipe_slots[idx].refs > 0) _pipe_slots[idx].refs--;
-        if (_pipe_slots[idx].refs == 0) {
-            to_close = _pipe_slots[idx].hPipe;
-            _pipe_slots[idx].hPipe = INVALID_HANDLE_VALUE;
-            _pipe_slots[idx].in_use = 0;
-            _pipe_slots[idx].closing = 0;
-            _pipe_slots[idx].gen = gs_handle_next_gen(_pipe_slots[idx].gen);
+    AcquireSRWLockExclusive(&_pipe_tab.mu);
+    gs_win_pipe_slot_t *slot = (gs_win_pipe_slot_t *)gs_htab_lookup_locked(&_pipe_tab, fd, 1);
+    if (slot != NULL) {
+        slot->hdr.closing = 1;
+        if (gs_htab_drop_ref_locked(&_pipe_tab, fd, NULL)) {
+            to_close = slot->hPipe;
+            slot->hPipe = INVALID_HANDLE_VALUE;
         }
     }
-    ReleaseSRWLockExclusive(&_pipe_mu);
+    ReleaseSRWLockExclusive(&_pipe_tab.mu);
     if (to_close != INVALID_HANDLE_VALUE && to_close != NULL) {
         return CloseHandle(to_close) ? 0 : -1;
     }

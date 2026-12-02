@@ -171,79 +171,58 @@ static inline wasm_seg_t *find_seg_for_hdr(uint32_t hdr_addr)
     return NULL;
 }
 
+static uint32_t take_free_node(
+    uint32_t bin, wasm_free_t **prev, wasm_free_t *cur, uint32_t need_bytes, uint32_t *out_bytes)
+{
+    uint32_t rem = cur->size - need_bytes;
+    *prev = cur->next;
+    if (gs_free_bins[bin] == NULL) gs_free_mask &= ~(1u << bin);
+    uint32_t addr = (uint32_t)(uintptr_t)cur;
+    if (rem >= 8u) {
+        free_list_insert(addr + need_bytes, rem);
+        *out_bytes = need_bytes;
+    } else {
+        *out_bytes = cur->size;
+    }
+    return addr;
+}
+
+static uint32_t scan_free_bin(uint32_t bin, uint32_t need_bytes, uint32_t *out_bytes, int max_steps)
+{
+    if ((gs_free_mask & (1u << bin)) == 0u) return 0u;
+    wasm_free_t **prev = &gs_free_bins[bin];
+    wasm_free_t *cur = gs_free_bins[bin];
+    int steps = 0;
+    while (cur != NULL && (max_steps < 0 || steps < max_steps)) {
+        if (cur->size >= need_bytes) {
+            return take_free_node(bin, prev, cur, need_bytes, out_bytes);
+        }
+        prev = &cur->next;
+        cur = cur->next;
+        steps++;
+    }
+    return 0u;
+}
+
 static uint32_t pickup_free(uint32_t need_bytes, uint32_t *out_bytes)
 {
     uint32_t b0 = free_bin_index(need_bytes);
 
     /* 1. Try exact bin (bounded scan) */
-    if (gs_free_mask & (1u << b0)) {
-        wasm_free_t **prev = &gs_free_bins[b0];
-        wasm_free_t *cur = gs_free_bins[b0];
-        int steps = 0;
-        while (cur != NULL && steps < 16) {
-            if (cur->size >= need_bytes) {
-                uint32_t rem = cur->size - need_bytes;
-                *prev = cur->next;
-                if (gs_free_bins[b0] == NULL) gs_free_mask &= ~(1u << b0);
-                uint32_t addr = (uint32_t)(uintptr_t)cur;
-                if (rem >= 8u) {
-                    free_list_insert(addr + need_bytes, rem);
-                    *out_bytes = need_bytes;
-                } else {
-                    *out_bytes = cur->size;
-                }
-                return addr;
-            }
-            prev = &cur->next;
-            cur = cur->next;
-            steps++;
-        }
-    }
+    uint32_t addr = scan_free_bin(b0, need_bytes, out_bytes, 16);
+    if (addr != 0u) return addr;
 
     /* 2. O(1) pop from smallest strictly larger non-empty bin */
     if (b0 + 1u < NUM_FREE_BINS) {
         uint32_t hi = gs_free_mask & (~0u << (b0 + 1u));
         if (hi != 0u) {
             uint32_t b = (uint32_t)__builtin_ctz(hi);
-            wasm_free_t *cur = gs_free_bins[b];
-            gs_free_bins[b] = cur->next;
-            if (gs_free_bins[b] == NULL) gs_free_mask &= ~(1u << b);
-            uint32_t addr = (uint32_t)(uintptr_t)cur;
-            uint32_t rem = cur->size - need_bytes;
-            if (rem >= 8u) {
-                free_list_insert(addr + need_bytes, rem);
-                *out_bytes = need_bytes;
-            } else {
-                *out_bytes = cur->size;
-            }
-            return addr;
+            return take_free_node(b, &gs_free_bins[b], gs_free_bins[b], need_bytes, out_bytes);
         }
     }
 
     /* 3. Full scan of exact bin */
-    if (gs_free_mask & (1u << b0)) {
-        wasm_free_t **prev = &gs_free_bins[b0];
-        wasm_free_t *cur = gs_free_bins[b0];
-        while (cur != NULL) {
-            if (cur->size >= need_bytes) {
-                uint32_t rem = cur->size - need_bytes;
-                *prev = cur->next;
-                if (gs_free_bins[b0] == NULL) gs_free_mask &= ~(1u << b0);
-                uint32_t addr = (uint32_t)(uintptr_t)cur;
-                if (rem >= 8u) {
-                    free_list_insert(addr + need_bytes, rem);
-                    *out_bytes = need_bytes;
-                } else {
-                    *out_bytes = cur->size;
-                }
-                return addr;
-            }
-            prev = &cur->next;
-            cur = cur->next;
-        }
-    }
-
-    return 0u;
+    return scan_free_bin(b0, need_bytes, out_bytes, -1);
 }
 
 static void *wasm_alloc_impl(int64_t bytes, int noscan, int zero_init)
@@ -397,6 +376,26 @@ static void mark_from_hdr(uint32_t root_hdr, int *overflowed)
     }
 }
 
+typedef struct {
+    uint32_t addr;
+    uint32_t bytes;
+    wasm_seg_t *seg;
+} wasm_bump_cand_t;
+
+static inline void record_free_run(
+    wasm_bump_cand_t *best, wasm_seg_t *seg, uint32_t start, uint32_t bytes)
+{
+    if (bytes < 8u) return;
+    if (bytes > best->bytes) {
+        if (best->bytes >= 8u) free_list_insert(best->addr, best->bytes);
+        best->addr = start;
+        best->bytes = bytes;
+        best->seg = seg;
+    } else {
+        free_list_insert(start, bytes);
+    }
+}
+
 /* Exported on demand by `geisha` via `-Wl,--export=gs_wasm_gc_collect` (omitted under `--slim-runtime`) */
 int32_t gs_wasm_gc_collect(void)
 {
@@ -464,9 +463,7 @@ int32_t gs_wasm_gc_collect(void)
     gs_bump_end = 0;
     uint32_t prev_live = gs_live_bytes;
     uint32_t new_live = 0;
-    uint32_t best_bump_bytes = 0;
-    uint32_t best_bump_addr = 0;
-    wasm_seg_t *best_bump_seg = NULL;
+    wasm_bump_cand_t best = { 0u, 0u, NULL };
 
     for (wasm_seg_t *s = gs_segs; s != NULL; s = s->next) {
         uint32_t cur = s->payload_base;
@@ -493,16 +490,7 @@ int32_t gs_wasm_gc_collect(void)
                 uint32_t sz = (uint32_t)(hdr_val & HDR_SIZE_MASK);
                 if (hdr_val & HDR_MARK_BIT) {
                     *hp = hdr_val & ~HDR_MARK_BIT;
-                    if (free_bytes >= 8u) {
-                        if (free_bytes > best_bump_bytes) {
-                            if (best_bump_bytes >= 8u) free_list_insert(best_bump_addr, best_bump_bytes);
-                            best_bump_addr = free_start;
-                            best_bump_bytes = free_bytes;
-                            best_bump_seg = s;
-                        } else {
-                            free_list_insert(free_start, free_bytes);
-                        }
-                    }
+                    record_free_run(&best, s, free_start, free_bytes);
                     free_bytes = 0;
                     new_live += sz;
                 } else {
@@ -520,22 +508,13 @@ int32_t gs_wasm_gc_collect(void)
             }
         }
 
-        if (free_bytes >= 8u) {
-            if (free_bytes > best_bump_bytes) {
-                if (best_bump_bytes >= 8u) free_list_insert(best_bump_addr, best_bump_bytes);
-                best_bump_addr = free_start;
-                best_bump_bytes = free_bytes;
-                best_bump_seg = s;
-            } else {
-                free_list_insert(free_start, free_bytes);
-            }
-        }
+        record_free_run(&best, s, free_start, free_bytes);
     }
 
-    if (best_bump_bytes >= 8u) {
-        gs_bump_seg = best_bump_seg;
-        gs_bump_cur = best_bump_addr;
-        gs_bump_end = best_bump_addr + best_bump_bytes;
+    if (best.bytes >= 8u) {
+        gs_bump_seg = best.seg;
+        gs_bump_cur = best.addr;
+        gs_bump_end = best.addr + best.bytes;
     }
 
     gs_live_bytes = new_live;
@@ -594,6 +573,36 @@ static const double gs_exact_pow10[23] = {
     1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15,
     1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22
 };
+
+static double wasm_pow10(int exp)
+{
+    double factor = 1.0;
+    double base = (exp < 0) ? 0.1 : 10.0;
+    unsigned int e = (exp < 0) ? (unsigned int)(-exp) : (unsigned int)exp;
+    while (e > 0u) {
+        if (e & 1u) factor *= base;
+        base *= base;
+        e >>= 1u;
+    }
+    return factor;
+}
+
+static double wasm_scale_pow10(double val, int shift)
+{
+    if (shift > 300) {
+        return val * wasm_pow10(300) * wasm_pow10(shift - 300);
+    }
+    if (shift < -300) {
+        return val * wasm_pow10(-300) * wasm_pow10(shift + 300);
+    }
+    if (shift >= 0 && shift <= 22) {
+        return val * gs_exact_pow10[shift];
+    }
+    if (shift < 0 && shift >= -22) {
+        return val / gs_exact_pow10[-shift];
+    }
+    return val * wasm_pow10(shift);
+}
 
 double strtod(const char *s, char **endptr)
 {
@@ -674,18 +683,8 @@ double strtod(const char *s, char **endptr)
     } else if (total_exp < 0 && total_exp >= -22) {
         val /= gs_exact_pow10[-total_exp];
     } else {
-        int e = total_exp;
-        int eneg = 0;
-        if (e < 0) { eneg = 1; e = -e; }
-        double factor = 1.0;
-        double base = eneg ? 0.1 : 10.0;
-        unsigned int ue = (unsigned int)(e > 400 ? 400 : e);
-        while (ue > 0u) {
-            if (ue & 1u) factor *= base;
-            base *= base;
-            ue >>= 1u;
-        }
-        val *= factor;
+        int clamped = (total_exp > 400) ? 400 : (total_exp < -400 ? -400 : total_exp);
+        val *= wasm_pow10(clamped);
     }
     return neg ? -val : val;
 }
@@ -706,7 +705,6 @@ const char *gs_sys_host_os(void)
 /* ---- Runtime traps ---- */
 
 void gs_match_fail(void) { __builtin_trap(); }
-void gs_bounds_fail(int32_t idx, int32_t len) { (void)idx; (void)len; __builtin_trap(); }
 void gs_bounds_fail64(int64_t idx, int64_t len) { (void)idx; (void)len; __builtin_trap(); }
 void gs_div_zero_fail(void) { __builtin_trap(); }
 void gs_contract_fail(const char *msg) { (void)msg; __builtin_trap(); }
@@ -774,19 +772,6 @@ void *memset(void *dst, int c, size_t n)
         d[i] = b;
     }
     return dst;
-}
-
-static double wasm_pow10(int exp)
-{
-    double factor = 1.0;
-    double base = (exp < 0) ? 0.1 : 10.0;
-    unsigned int e = (exp < 0) ? (unsigned int)(-exp) : (unsigned int)exp;
-    while (e > 0u) {
-        if (e & 1u) factor *= base;
-        base *= base;
-        e >>= 1u;
-    }
-    return factor;
 }
 
 static int wasm_render_sig(int neg, uint64_t sig, int prec, int exp10, char *out)
@@ -863,45 +848,16 @@ static int wasm_render_sig(int neg, uint64_t sig, int prec, int exp10, char *out
 static uint64_t wasm_extract_sig(double abs_f, int exp10, int prec)
 {
     if (prec <= 15) {
-        int shift = (prec - 1) - exp10;
-        double scaled = abs_f;
-        if (shift > 300) {
-            scaled *= wasm_pow10(300);
-            scaled *= wasm_pow10(shift - 300);
-        } else if (shift < -300) {
-            scaled *= wasm_pow10(-300);
-            scaled *= wasm_pow10(shift + 300);
-        } else if (shift >= 0 && shift <= 22) {
-            scaled *= gs_exact_pow10[shift];
-        } else if (shift < 0 && shift >= -22) {
-            scaled /= gs_exact_pow10[-shift];
-        } else {
-            scaled *= wasm_pow10(shift);
-        }
+        double scaled = wasm_scale_pow10(abs_f, (prec - 1) - exp10);
         return (uint64_t)(scaled + 0.5);
-    } else {
-        /* Split 17 digits into top 9 (< 1e9 < 2^30) + bottom 8 so double never loses low digits */
-        int shift9 = 8 - exp10;
-        double scaled9 = abs_f;
-        if (shift9 > 300) {
-            scaled9 *= wasm_pow10(300);
-            scaled9 *= wasm_pow10(shift9 - 300);
-        } else if (shift9 < -300) {
-            scaled9 *= wasm_pow10(-300);
-            scaled9 *= wasm_pow10(shift9 + 300);
-        } else if (shift9 >= 0 && shift9 <= 22) {
-            scaled9 *= gs_exact_pow10[shift9];
-        } else if (shift9 < 0 && shift9 >= -22) {
-            scaled9 /= gs_exact_pow10[-shift9];
-        } else {
-            scaled9 *= wasm_pow10(shift9);
-        }
-        uint64_t hi = (uint64_t)scaled9;
-        double rem = (scaled9 - (double)hi) * 1e8;
-        if (rem < 0.0) rem = 0.0;
-        uint64_t lo = (uint64_t)(rem + 0.5);
-        return hi * 100000000ULL + lo;
     }
+    /* Split 17 digits into top 9 (< 1e9 < 2^30) + bottom 8 so double never loses low digits */
+    double scaled9 = wasm_scale_pow10(abs_f, 8 - exp10);
+    uint64_t hi = (uint64_t)scaled9;
+    double rem = (scaled9 - (double)hi) * 1e8;
+    if (rem < 0.0) rem = 0.0;
+    uint64_t lo = (uint64_t)(rem + 0.5);
+    return hi * 100000000ULL + lo;
 }
 
 int32_t gs_fmt_f64(double f, char *buf, int32_t cap)
@@ -1190,14 +1146,6 @@ void *gc_arena_alloc(void *arena_void, int64_t size_bytes)
 void gc_arena_destroy(void *arena_void)
 {
     (void)arena_void;
-}
-
-typedef void (*gs_tabulate_chunk_fn)(void *arr_ptr, int32_t lo, int32_t hi, void *cls_ptr);
-
-void gs_conc_par_tabulate(void *arr_ptr, int32_t n, gs_tabulate_chunk_fn chunk_fn, void *cls_ptr)
-{
-    if (n <= 0 || chunk_fn == NULL) return;
-    chunk_fn(arr_ptr, 0, n, cls_ptr);
 }
 
 typedef void (*gs_tabulate_chunk_fn64)(void *arr_ptr, int64_t lo, int64_t hi, void *cls_ptr);
