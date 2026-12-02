@@ -27,6 +27,9 @@ use ast.{sortUniqueStrings, listContainsStr, addUniqueStr}
 use loader.{PkgSpec, MkPkgSpec}
 
 extern "gs_sys_getpid" def c_getpid(): Int
+extern "gs_sys_fopen" def c_pkg_fopen(path: String, mode: String): Option Ptr
+extern "fgetc" def c_pkg_fgetc(fp: Ptr): Int
+extern "fclose" def c_pkg_fclose(fp: Ptr): Int
 extern "gs_sys_realpath" def c_realpath(path: String): Option Ptr
 extern "free" def c_free(ptr: Ptr): Void
 
@@ -253,9 +256,18 @@ pub def absPath(p: String): String = match c_realpath(p) {
     None -> {
         let fullP =
             if (isAbsPath(p)) p
-            else match getEnv("PWD") {
-                Some(pwd) -> pathJoin(pwd, p),
-                None -> p,
+            else match c_realpath(".") {
+                Some(cwdRp) -> {
+                    let b0 = bufNew();
+                    bufPushStr(b0, ptrToString(cwdRp));
+                    let cwdStr = bufToString(b0);
+                    c_free(cwdRp);
+                    pathJoin(cwdStr, p)
+                },
+                None -> match getEnv("PWD") {
+                    Some(pwd) -> pathJoin(pwd, p),
+                    None -> p,
+                },
             };
         let parent = pathDirname(fullP);
         let base = pathBasename(fullP);
@@ -2415,17 +2427,21 @@ def mergeTargetConfigsFor(
 
     let applyDep = (baseDir: String, tc: TargetCfg) -> {
         cellSet(cSrcs, appendUniqueList(cellGet(cSrcs), resolveRelList(baseDir, tc.tcCSources)));
-        cellSet(cFlgs, appendUniqueList(cellGet(cFlgs), tc.tcCFlags));
+        cellSet(cFlgs, listAppend(cellGet(cFlgs), resolvePkgTargetFlags(baseDir, tc.tcCFlags)));
         // Preserve link flag order (e.g. `-framework Cocoa -framework QuartzCore` repeats `-framework`!)
-        cellSet(lFlgs, listAppend(cellGet(lFlgs), tc.tcLinkFlags));
+        cellSet(lFlgs, listAppend(cellGet(lFlgs), resolvePkgTargetFlags(baseDir, tc.tcLinkFlags)));
         let cu = cellNew(tc.tcExtraUnits);
         while (match cellGet(cu) { Nil -> false, _ -> true }) {
             match cellGet(cu) {
                 Cons(u, ru) -> {
+                    let resolvedComp =
+                        if ((std.str.strContains(u.nuCompiler, "/") || std.str.strContains(u.nuCompiler, "\\")) && !isAbsPath(u.nuCompiler))
+                            pathJoin(baseDir, u.nuCompiler)
+                        else u.nuCompiler;
                     let resolvedU = MkNativeUnit {
-                        nuCompiler: u.nuCompiler,
+                        nuCompiler: resolvedComp,
                         nuSources: resolveRelList(baseDir, u.nuSources),
-                        nuFlags: u.nuFlags,
+                        nuFlags: resolvePkgTargetFlags(baseDir, u.nuFlags),
                     };
                     cellSet(extraUnits, listAppend(cellGet(extraUnits), [resolvedU]));
                     cellSet(cu, ru)
@@ -3359,3 +3375,660 @@ def runTestFilesRec(
 
 def returnVoidErr(msg: String): Result Void String = Err(msg)
 def returnIntErr(msg: String): Result Int String = Err(msg)
+
+def isCIdentByte(b: Int): Bool =
+    (b >= 97 && b <= 122) || (b >= 65 && b <= 90) || (b >= 48 && b <= 57) || b == 95
+
+def isCWsByte(b: Int): Bool =
+    b == 32 || b == 9 || b == 10 || b == 13
+
+def skipCWsAndComments(src: String, start: Int): Int = {
+    let n = strLen(src);
+    let i = cellNew(start);
+    let cont = cellNew(true);
+    while (cellGet(cont) && cellGet(i) < n) {
+        let idx = cellGet(i);
+        let b = strByteAt(src, idx);
+        if (isCWsByte(b)) {
+            cellSet(i, idx + 1)
+        } else if (b == 47 && idx + 1 < n && strByteAt(src, idx + 1) == 47) {
+            let j = cellNew(idx + 2);
+            while (cellGet(j) < n && strByteAt(src, cellGet(j)) != 10) {
+                cellSet(j, cellGet(j) + 1)
+            };
+            cellSet(i, cellGet(j))
+        } else if (b == 47 && idx + 1 < n && strByteAt(src, idx + 1) == 42) {
+            let j = cellNew(idx + 2);
+            while (cellGet(j) + 1 < n && !(strByteAt(src, cellGet(j)) == 42 && strByteAt(src, cellGet(j) + 1) == 47)) {
+                cellSet(j, cellGet(j) + 1)
+            };
+            cellSet(i, if (cellGet(j) + 1 < n) cellGet(j) + 2 else n)
+        } else {
+            cellSet(cont, false)
+        }
+    };
+    cellGet(i)
+}
+
+def parseRspTokens(s: String): List String = {
+    let n = strLen(s);
+    let i = cellNew(0);
+    let outRev: Cell (List String) = cellNew(Nil);
+    while (cellGet(i) < n) {
+        while (cellGet(i) < n && {
+            let b = strByteAt(s, cellGet(i));
+            b == 32 || b == 9 || b == 10 || b == 13
+        }) {
+            cellSet(i, cellGet(i) + 1)
+        };
+        if (cellGet(i) < n) {
+            let tok = bufNew();
+            let inS = cellNew(false);
+            let inD = cellNew(false);
+            let done = cellNew(false);
+            while (!cellGet(done) && cellGet(i) < n) {
+                let idx = cellGet(i);
+                let b = strByteAt(s, idx);
+                if (cellGet(inS)) {
+                    if (b == 92 && idx + 1 < n) {
+                        bufPushByte(tok, strByteAt(s, idx + 1));
+                        cellSet(i, idx + 2)
+                    } else if (b == 39) {
+                        cellSet(inS, false);
+                        cellSet(i, idx + 1)
+                    } else {
+                        bufPushByte(tok, b);
+                        cellSet(i, idx + 1)
+                    }
+                } else if (cellGet(inD)) {
+                    if (b == 92 && idx + 1 < n) {
+                        bufPushByte(tok, strByteAt(s, idx + 1));
+                        cellSet(i, idx + 2)
+                    } else if (b == 34) {
+                        cellSet(inD, false);
+                        cellSet(i, idx + 1)
+                    } else {
+                        bufPushByte(tok, b);
+                        cellSet(i, idx + 1)
+                    }
+                } else if (b == 32 || b == 9 || b == 10 || b == 13) {
+                    cellSet(done, true)
+                } else if (b == 39) {
+                    cellSet(inS, true);
+                    cellSet(i, idx + 1)
+                } else if (b == 34) {
+                    cellSet(inD, true);
+                    cellSet(i, idx + 1)
+                } else if (b == 92 && idx + 1 < n) {
+                    bufPushByte(tok, strByteAt(s, idx + 1));
+                    cellSet(i, idx + 2)
+                } else {
+                    bufPushByte(tok, b);
+                    cellSet(i, idx + 1)
+                }
+            };
+            cellSet(outRev, Cons(bufToString(tok), cellGet(outRev)))
+        } else ()
+    };
+    listRev(cellGet(outRev))
+}
+
+def pushUtf8CodePoint(b: std.buf.StringBuf, cp: Int): Void =
+    if (cp < 128) {
+        bufPushByte(b, cp)
+    } else if (cp < 2048) {
+        bufPushByte(b, 192 + (cp / 64));
+        bufPushByte(b, 128 + (cp % 64))
+    } else if (cp < 65536) {
+        bufPushByte(b, 224 + (cp / 4096));
+        bufPushByte(b, 128 + ((cp / 64) % 64));
+        bufPushByte(b, 128 + (cp % 64))
+    } else {
+        bufPushByte(b, 240 + (cp / 262144));
+        bufPushByte(b, 128 + ((cp / 4096) % 64));
+        bufPushByte(b, 128 + ((cp / 64) % 64));
+        bufPushByte(b, 128 + (cp % 64))
+    }
+
+def readRspFileDecoded(path: String): Option String =
+    match c_pkg_fopen(path, "rb") {
+        None -> None,
+        Some(fp) -> {
+            let bytes: std.vec.Vec Int = std.vec.vecNew();
+            let reading = cellNew(true);
+            while (cellGet(reading)) {
+                let c = c_pkg_fgetc(fp);
+                if (c < 0) cellSet(reading, false)
+                else std.vec.vecPush(bytes, c)
+            };
+            let _ = c_pkg_fclose(fp);
+            let n = std.vec.vecLen(bytes);
+            let out = bufNew();
+            if (n >= 3 && std.vec.vecGetOr(bytes, 0, 0) == 239 && std.vec.vecGetOr(bytes, 1, 0) == 187 && std.vec.vecGetOr(bytes, 2, 0) == 191) {
+                let i = cellNew(3);
+                while (cellGet(i) < n) {
+                    bufPushByte(out, std.vec.vecGetOr(bytes, cellGet(i), 0));
+                    cellSet(i, cellGet(i) + 1)
+                }
+            } else if (n >= 2 && ((std.vec.vecGetOr(bytes, 0, 0) == 255 && std.vec.vecGetOr(bytes, 1, 0) == 254)
+                || (std.vec.vecGetOr(bytes, 0, 0) == 254 && std.vec.vecGetOr(bytes, 1, 0) == 255))) {
+                let isLe = std.vec.vecGetOr(bytes, 0, 0) == 255;
+                let i = cellNew(2);
+                while (cellGet(i) + 1 < n) {
+                    let idx = cellGet(i);
+                    let b0 = std.vec.vecGetOr(bytes, idx, 0);
+                    let b1 = std.vec.vecGetOr(bytes, idx + 1, 0);
+                    let u = if (isLe) b0 + b1 * 256 else b0 * 256 + b1;
+                    if (u >= 55296 && u <= 56319 && idx + 3 < n) {
+                        let c0 = std.vec.vecGetOr(bytes, idx + 2, 0);
+                        let c1 = std.vec.vecGetOr(bytes, idx + 3, 0);
+                        let u2 = if (isLe) c0 + c1 * 256 else c0 * 256 + c1;
+                        if (u2 >= 56320 && u2 <= 57343) {
+                            pushUtf8CodePoint(out, 65536 + (u - 55296) * 1024 + (u2 - 56320));
+                            cellSet(i, idx + 4)
+                        } else {
+                            pushUtf8CodePoint(out, u);
+                            cellSet(i, idx + 2)
+                        }
+                    } else {
+                        pushUtf8CodePoint(out, u);
+                        cellSet(i, idx + 2)
+                    }
+                }
+            } else {
+                let i = cellNew(0);
+                while (cellGet(i) < n) {
+                    bufPushByte(out, std.vec.vecGetOr(bytes, cellGet(i), 0));
+                    cellSet(i, cellGet(i) + 1)
+                }
+            };
+            Some(bufToString(out))
+        },
+    }
+
+def isAbsFlagPath(p: String): Bool =
+    strStartsWith(p, "/") || (strLen(p) >= 2 && strByteAt(p, 1) == 58)
+
+def resolveJoinedPathFlag(baseDir: String, f: String, pref: String): Option String =
+    if (strStartsWith(f, pref) && strLen(f) > strLen(pref)) {
+        let arg = strSlice(f, strLen(pref), strLen(f));
+        if (!isAbsFlagPath(arg) && !strStartsWith(arg, "=")) Some(pref + pathJoin(baseDir, arg))
+        else Some(f)
+    } else None
+
+def resolveRelativePathFlags(projDir: String, flags: List String): List String = match flags {
+    Nil -> Nil,
+    Cons(f, r) ->
+        if (f == "-I" || f == "-L" || f == "-F" || f == "-isystem" || f == "-iquote" || f == "-idirafter") {
+            match r {
+                Cons(arg, r2) -> {
+                    let arg2 = if (strLen(arg) > 0 && !isAbsFlagPath(arg) && !strStartsWith(arg, "-")) pathJoin(projDir, arg) else arg;
+                    Cons(f, Cons(arg2, resolveRelativePathFlags(projDir, r2)))
+                },
+                Nil -> [f],
+            }
+        } else if (f == "-include" || f == "-imacros") {
+            match r {
+                Cons(arg, r2) -> {
+                    let cand = pathJoin(projDir, arg);
+                    let arg2 = if (strLen(arg) > 0 && !isAbsFlagPath(arg) && !strStartsWith(arg, "-") && fileExists(cand)) cand else arg;
+                    Cons(f, Cons(arg2, resolveRelativePathFlags(projDir, r2)))
+                },
+                Nil -> [f],
+            }
+        } else if (f == "-MF" || f == "-MT" || f == "-MQ" || f == "-MJ" || f == "-o" || f == "-D" || f == "-U"
+            || f == "-l" || f == "-u" || f == "-e" || f == "-m" || f == "-std"
+            || f == "-framework" || f == "-weak_framework" || f == "-x" || f == "-target" || f == "-arch" || f == "-isysroot") {
+            match r {
+                Cons(arg, r2) -> Cons(f, Cons(arg, resolveRelativePathFlags(projDir, r2))),
+                Nil -> [f],
+            }
+        } else {
+            let joined = match resolveJoinedPathFlag(projDir, f, "-isystem") {
+                Some(v) -> Some(v),
+                None -> match resolveJoinedPathFlag(projDir, f, "-iquote") {
+                    Some(v) -> Some(v),
+                    None -> match resolveJoinedPathFlag(projDir, f, "-idirafter") {
+                        Some(v) -> Some(v),
+                        None -> match resolveJoinedPathFlag(projDir, f, "-I") {
+                            Some(v) -> Some(v),
+                            None -> match resolveJoinedPathFlag(projDir, f, "-L") {
+                                Some(v) -> Some(v),
+                                None -> resolveJoinedPathFlag(projDir, f, "-F"),
+                            },
+                        },
+                    },
+                },
+            };
+            match joined {
+                Some(f2) -> Cons(f2, resolveRelativePathFlags(projDir, r)),
+                None -> {
+                    let cand = pathJoin(projDir, f);
+                    if (strLen(f) > 0 && !strStartsWith(f, "-") && !strStartsWith(f, "@") && !isAbsFlagPath(f) && fileExists(cand) && !isDir(cand)) {
+                        Cons(cand, resolveRelativePathFlags(projDir, r))
+                    } else {
+                        Cons(f, resolveRelativePathFlags(projDir, r))
+                    }
+                },
+            }
+        },
+}
+
+def resolvePkgTargetFlags(baseDir: String, flags: List String): List String =
+    match expandRspFlagsDepth(baseDir, flags, 0, Nil) {
+        Some(expanded) -> resolveRelativePathFlags(baseDir, expanded),
+        None -> resolveRelativePathFlags(baseDir, flags),
+    }
+
+def expandRspFlagsDepth(projDir: String, flags: List String, depth: Int, visited: List String): Option (List String) =
+    if (depth > 64) None
+    else match flags {
+        Nil -> Some(Nil),
+        Cons(f, r) ->
+            match expandRspFlagsDepth(projDir, r, depth, visited) {
+                None -> None,
+                Some(restExp) ->
+                    if (strStartsWith(f, "@") && strLen(f) > 1) {
+                        let rel = strSlice(f, 1, strLen(f));
+                        let p = if (strStartsWith(rel, "/")) rel else pathJoin(projDir, rel);
+                        if (listContainsStr(visited, p)) None
+                        else match readRspFileDecoded(p) {
+                            Some(body) -> {
+                                let toks = parseRspTokens(body);
+                                match expandRspFlagsDepth(projDir, toks, depth + 1, Cons(p, visited)) {
+                                    Some(innerExp) -> Some(listAppend(innerExp, restExp)),
+                                    None -> None,
+                                }
+                            },
+                            None -> None,
+                        }
+                    } else {
+                        Some(Cons(f, restExp))
+                    },
+            },
+    }
+
+def stripDepAndOutputCFlags(projDir: String, flags: List String): Option (List String) =
+    match expandRspFlagsDepth(projDir, flags, 0, Nil) {
+        Some(expanded) -> Some(resolveRelativePathFlags(projDir, stripDepAndOutputCFlagsFlat(expanded))),
+        None -> None,
+    }
+
+def stripDepAndOutputCFlagsFlat(flags: List String): List String = match flags {
+    Nil -> Nil,
+    Cons(f, r) ->
+        if (f == "-M" || f == "-MM" || f == "-MD" || f == "-MMD" || f == "-MP" || f == "-MG" || f == "-MV"
+            || f == "-save-temps" || f == "--save-temps" || strStartsWith(f, "-save-temps=")) {
+            stripDepAndOutputCFlagsFlat(r)
+        } else if (f == "-MF" || f == "-MT" || f == "-MQ" || f == "-MJ" || f == "-o" || f == "--serialize-diagnostics") {
+            match r {
+                Cons(_, r2) -> stripDepAndOutputCFlagsFlat(r2),
+                Nil -> Nil,
+            }
+        } else if (strStartsWith(f, "-MF") || strStartsWith(f, "-MT") || strStartsWith(f, "-MQ")
+            || strStartsWith(f, "-MJ") || (strStartsWith(f, "-o") && strLen(f) > 2)
+            || strStartsWith(f, "--serialize-diagnostics=")) {
+            stripDepAndOutputCFlagsFlat(r)
+        } else {
+            Cons(f, stripDepAndOutputCFlagsFlat(r))
+        },
+}
+
+def readPreprocessedOrRawC(projDir: String, cflags: List String, fullPath: String): Option String =
+    match stripDepAndOutputCFlags(projDir, cflags) {
+        None -> match readFile(fullPath) { Ok(s) -> Some(s), Err(_) -> None },
+        Some(cleanFlags) -> {
+            let ccBin = match getEnv("CC") {
+                Some(c) if (strLen(c) > 0) -> c,
+                _ -> "clang",
+            };
+            let ppArgs = listAppend(["-E", "-P"], listAppend(cleanFlags, [fullPath]));
+            let cmd = cmdCwd(command(ccBin, ppArgs), projDir);
+            match procRun(cmd) {
+                Ok(out) -> match out.status {
+                    Exited(0) ->
+                        if (strLen(strTrim(out.stdout)) > 0) Some(out.stdout)
+                        else match readFile(fullPath) { Ok(s) -> Some(s), Err(_) -> None },
+                    _ -> match readFile(fullPath) { Ok(s) -> Some(s), Err(_) -> None },
+                },
+                Err(_) -> match readFile(fullPath) { Ok(s) -> Some(s), Err(_) -> None },
+            }
+        },
+    }
+
+def gMainProbeSeq: Cell Int = cellNew(0)
+
+def isDefinedGlobalNmKind(kind: String): Bool =
+    strLen(kind) > 0 && kind != "U" && kind != "u" && kind != "w" && kind != "v"
+
+def nmOutputDefinesGlobalMain(out: String, expectedSym: String): Bool = {
+    let lines = strSplitChar(out, '\n');
+    let cur = cellNew(lines);
+    let found = cellNew(false);
+    while (!cellGet(found) && match cellGet(cur) { Nil -> false, _ -> true }) {
+        match cellGet(cur) {
+            Cons(rawLn, r) -> {
+                let ln = strTrim(rawLn);
+                if (strLen(ln) > 0) {
+                    let toks = strSplitChar(ln, ' ');
+                    let nonEmptyRev: Cell (List String) = cellNew(Nil);
+                    let ct = cellNew(toks);
+                    while (match cellGet(ct) { Nil -> false, _ -> true }) {
+                        match cellGet(ct) {
+                            Cons(t, rt) -> {
+                                if (strLen(t) > 0) cellSet(nonEmptyRev, Cons(t, cellGet(nonEmptyRev))) else ();
+                                cellSet(ct, rt)
+                            },
+                            Nil -> (),
+                        }
+                    };
+                    match cellGet(nonEmptyRev) {
+                        Cons(sym, Cons(kind, _)) ->
+                            if (sym == expectedSym && isDefinedGlobalNmKind(kind)) {
+                                cellSet(found, true)
+                            } else (),
+                        _ -> (),
+                    }
+                } else ();
+                cellSet(cur, r)
+            },
+            Nil -> (),
+        }
+    };
+    cellGet(found)
+}
+
+def llvmIrDefinesGlobalMain(ir: String): Bool = {
+    let lines = strSplitChar(ir, '\n');
+    let cur = cellNew(lines);
+    let found = cellNew(false);
+    while (!cellGet(found) && match cellGet(cur) { Nil -> false, _ -> true }) {
+        match cellGet(cur) {
+            Cons(rawLn, r) -> {
+                let ln = strTrim(rawLn);
+                let isDef = strStartsWith(ln, "define ")
+                    && !strStartsWith(ln, "define internal ")
+                    && !strStartsWith(ln, "define private ")
+                    && (std.str.strContains(ln, "@main(") || std.str.strContains(ln, "@\"main\"("));
+                let isAlias = (strStartsWith(ln, "@main ") || strStartsWith(ln, "@main=")
+                    || strStartsWith(ln, "@\"main\" ") || strStartsWith(ln, "@\"main\"="))
+                    && std.str.strContains(ln, "alias ")
+                    && !std.str.strContains(ln, "internal ")
+                    && !std.str.strContains(ln, "private ");
+                if (isDef || isAlias) cellSet(found, true) else ();
+                cellSet(cur, r)
+            },
+            Nil -> (),
+        }
+    };
+    cellGet(found)
+}
+
+def cSourceDefinesMainViaObj(projDir: String, cflags: List String, fullPath: String): Option Bool =
+    match stripDepAndOutputCFlags(projDir, cflags) {
+        None -> None,
+        Some(cleanFlags) -> {
+            let ccBin = match getEnv("CC") {
+                Some(c) if (strLen(c) > 0) -> c,
+                _ -> "clang",
+            };
+            let tmpBase = match getEnv("TMPDIR") {
+                Some(t) if (strLen(t) > 0) -> t,
+                _ -> "/tmp",
+            };
+            let seq = cellGet(gMainProbeSeq) + 1;
+            cellSet(gMainProbeSeq, seq);
+            let tmpObj = pathJoin(
+                tmpBase,
+                "geisha_main_probe_" + intToStr(c_getpid()) + "_" + intToStr(seq) + "_" + strSlice(sha256Hex(projDir + "\n" + fullPath), 0, 12) + ".o"
+            );
+            let expectedSym = if (pkgHostOs() == "macos") "_main" else "main";
+            let objArgs = listAppend(["-c"], listAppend(cleanFlags, ["-o", tmpObj, fullPath]));
+            let cmd = cmdCwd(command(ccBin, objArgs), projDir);
+            match procRun(cmd) {
+                Ok(out) -> match out.status {
+                    Exited(0) -> {
+                        let nmRes = procRun(command("nm", ["-g", "--defined-only", tmpObj]));
+                        let _ = removeFile(tmpObj);
+                        match nmRes {
+                            Ok(nmOut) -> match nmOut.status {
+                                Exited(0) -> Some(nmOutputDefinesGlobalMain(nmOut.stdout, expectedSym)),
+                                _ -> None,
+                            },
+                            Err(_) -> None,
+                        }
+                    },
+                    _ -> { let _ = removeFile(tmpObj); None },
+                },
+                Err(_) -> { let _ = removeFile(tmpObj); None },
+            }
+        },
+    }
+
+def cSourceDefinesMainViaIr(projDir: String, cflags: List String, fullPath: String): Option Bool = {
+    match cSourceDefinesMainViaObj(projDir, cflags, fullPath) {
+        Some(v) -> Some(v),
+        None ->
+            if (strEndsWith(fullPath, ".ll")) {
+                match readFile(fullPath) {
+                    Ok(s) -> Some(llvmIrDefinesGlobalMain(s)),
+                    Err(_) -> None,
+                }
+            } else match stripDepAndOutputCFlags(projDir, cflags) {
+                None -> None,
+                Some(cleanFlags) -> {
+                    let ccBin = match getEnv("CC") {
+                        Some(c) if (strLen(c) > 0) -> c,
+                        _ -> "clang",
+                    };
+                    let irArgs = listAppend(["-S", "-emit-llvm"], listAppend(cleanFlags, ["-o", "-", fullPath]));
+                    let cmd = cmdCwd(command(ccBin, irArgs), projDir);
+                    match procRun(cmd) {
+                        Ok(out) -> match out.status {
+                            Exited(0) if (strLen(out.stdout) > 0) -> Some(llvmIrDefinesGlobalMain(out.stdout)),
+                            _ -> None,
+                        },
+                        Err(_) -> None,
+                    }
+                },
+            },
+    }
+}
+
+def cSourceDefinesMain(projDir: String, cflags: List String, relPath: String): Bool = {
+    let fullPath = if (strStartsWith(relPath, "/")) relPath else pathJoin(projDir, relPath);
+    match cSourceDefinesMainViaIr(projDir, cflags, fullPath) {
+        Some(v) -> v,
+        None -> match readPreprocessedOrRawC(projDir, cflags, fullPath) {
+        None -> false,
+        Some(src) -> {
+            let n = strLen(src);
+            let i = cellNew(0);
+            let found = cellNew(false);
+            let inStr = cellNew(false);
+            let inChar = cellNew(false);
+            while (!cellGet(found) && cellGet(i) < n) {
+                let idx = cellGet(i);
+                let b = strByteAt(src, idx);
+                if (cellGet(inStr)) {
+                    if (b == 92 && idx + 1 < n) cellSet(i, idx + 2)
+                    else { if (b == 34) cellSet(inStr, false) else (); cellSet(i, idx + 1) }
+                } else if (cellGet(inChar)) {
+                    if (b == 92 && idx + 1 < n) cellSet(i, idx + 2)
+                    else { if (b == 39) cellSet(inChar, false) else (); cellSet(i, idx + 1) }
+                } else if (b == 34) {
+                    cellSet(inStr, true); cellSet(i, idx + 1)
+                } else if (b == 39) {
+                    cellSet(inChar, true); cellSet(i, idx + 1)
+                } else if (b == 47 && idx + 1 < n && (strByteAt(src, idx + 1) == 47 || strByteAt(src, idx + 1) == 42)) {
+                    cellSet(i, skipCWsAndComments(src, idx))
+                } else if (b == 109 && idx + 4 <= n && strSlice(src, idx, idx + 4) == "main") {
+                    let prevOk = if (idx == 0) true else !isCIdentByte(strByteAt(src, idx - 1));
+                    let nextOk = if (idx + 4 >= n) true else !isCIdentByte(strByteAt(src, idx + 4));
+                    if (prevOk && nextOk) {
+                        let pOpen = skipCWsAndComments(src, idx + 4);
+                        if (pOpen < n && strByteAt(src, pOpen) == 40) {
+                            let j = cellNew(pOpen + 1);
+                            let pDepth = cellNew(1);
+                            while (cellGet(j) < n && cellGet(pDepth) > 0) {
+                                let cb = strByteAt(src, cellGet(j));
+                                if (cb == 40) cellSet(pDepth, cellGet(pDepth) + 1)
+                                else if (cb == 41) cellSet(pDepth, cellGet(pDepth) - 1)
+                                else ();
+                                cellSet(j, cellGet(j) + 1)
+                            };
+                            let k = cellNew(skipCWsAndComments(src, cellGet(j)));
+                            let scanTail = cellNew(true);
+                            while (cellGet(scanTail) && !cellGet(found) && cellGet(k) < n) {
+                                let ki = skipCWsAndComments(src, cellGet(k));
+                                cellSet(k, ki);
+                                if (ki >= n) {
+                                    cellSet(scanTail, false)
+                                } else {
+                                    let kb = strByteAt(src, ki);
+                                    if (kb == 123) {
+                                        cellSet(found, true)
+                                    } else if (kb == 45 && ki + 1 < n && strByteAt(src, ki + 1) == 62) {
+                                        cellSet(k, ki + 2)
+                                    } else if (kb == 40 || kb == 91 || kb == 60) {
+                                        let closeB = if (kb == 40) 41 else if (kb == 91) 93 else 62;
+                                        let m = cellNew(ki + 1);
+                                        let d = cellNew(1);
+                                        while (cellGet(m) < n && cellGet(d) > 0) {
+                                            let mb = strByteAt(src, cellGet(m));
+                                            if (mb == kb) cellSet(d, cellGet(d) + 1)
+                                            else if (mb == closeB) cellSet(d, cellGet(d) - 1)
+                                            else ();
+                                            cellSet(m, cellGet(m) + 1)
+                                        };
+                                        cellSet(k, cellGet(m))
+                                    } else if (isCIdentByte(kb) || kb == 58 || kb == 42 || kb == 38) {
+                                        cellSet(k, ki + 1)
+                                    } else {
+                                        cellSet(scanTail, false)
+                                    }
+                                }
+                            }
+                        } else ()
+                    } else ();
+                    cellSet(i, idx + 4)
+                } else {
+                    cellSet(i, idx + 1)
+                }
+            };
+            cellGet(found)
+        },
+    }
+    }
+}
+
+def filterNonMainCSources(projDir: String, cflags: List String, srcs: List String): List String = match srcs {
+    Nil -> Nil,
+    Cons(p, r) ->
+        if (cSourceDefinesMain(projDir, cflags, p)) filterNonMainCSources(projDir, cflags, r)
+        else Cons(p, filterNonMainCSources(projDir, cflags, r)),
+}
+
+pub def resolveScriptProjectContext(
+    searchDir: String,
+    extraSrcDirOpt: Option String,
+    extraPpFlags: List String
+): Result (Option (PkgSpec, List PkgSpec, TargetCfg, String)) String =
+    match findProjectRoot(searchDir) {
+        None -> Ok(None),
+        Some(projDir) -> {
+            let (rootMf, rootSpec0, resolvedPkgs) = resolveProjectGraph(projDir, false, None, false)?;
+            let extSpecs0 = toLoaderPkgSpecs(resolvedPkgs);
+            let selfPkgId = "__self_" + sanitizeIdentAlias(rootMf.mfName);
+            let selfPkgSpec = MkPkgSpec {
+                pkgId: selfPkgId,
+                pkgName: rootMf.mfName,
+                srcRoots: rootSpec0.srcRoots,
+                deps: rootSpec0.deps,
+            };
+            let scriptDeps =
+                if (rootMf.mfName != "") listAppend(rootSpec0.deps, [(rootMf.mfName, selfPkgId)])
+                else rootSpec0.deps;
+            let scriptSrcRoots = match extraSrcDirOpt {
+                Some(d) if (strLen(d) > 0) -> Cons(d, rootSpec0.srcRoots),
+                _ -> rootSpec0.srcRoots,
+            };
+            let scriptRootSpec = MkPkgSpec {
+                pkgId: "",
+                pkgName: "",
+                srcRoots: scriptSrcRoots,
+                deps: scriptDeps,
+            };
+            let allExtSpecs =
+                if (rootMf.mfName != "") Cons(selfPkgSpec, extSpecs0)
+                else extSpecs0;
+            // When the root manifest sets `owns_main = true`, exclude only the root package's
+            // conflicting native entry C sources/extra units while preserving all dependencies'
+            // native C sources, flags, and link inputs.
+            let effRootMf =
+                if (rootMf.mfNative.tcOwnsMain) {
+                    let probeMerged = mergeTargetConfigs(projDir, rootMf, resolvedPkgs, false, Nil, false, None);
+                    let probeFlags = listAppend(extraPpFlags, listAppend(probeMerged.tcCFlags, probeMerged.tcLinkFlags));
+                    let strippedNative = MkTargetCfg {
+                        tcCSources: filterNonMainCSources(projDir, probeFlags, rootMf.mfNative.tcCSources),
+                        tcCFlags: rootMf.mfNative.tcCFlags,
+                        tcLinkFlags: rootMf.mfNative.tcLinkFlags,
+                        tcExtraUnits: Nil,
+                        tcExports: Nil,
+                        tcWebAssets: Nil,
+                        tcOwnsMain: false,
+                        tcBootSymbol: None,
+                        tcOptLevel: None,
+                        tcStrip: None,
+                        tcSlimRuntime: false,
+                        tcEmitDts: false,
+                    };
+                    MkManifest {
+                        mfName: rootMf.mfName,
+                        mfVersion: rootMf.mfVersion,
+                        mfEntry: rootMf.mfEntry,
+                        mfSrcDir: rootMf.mfSrcDir,
+                        mfTests: rootMf.mfTests,
+                        mfBenches: rootMf.mfBenches,
+                        mfDeps: rootMf.mfDeps,
+                        mfOverrides: rootMf.mfOverrides,
+                        mfNative: strippedNative,
+                        mfWasm: rootMf.mfWasm,
+                        mfWasmGc: rootMf.mfWasmGc,
+                        mfJs: rootMf.mfJs,
+                        mfMacos: rootMf.mfMacos,
+                        mfIos: rootMf.mfIos,
+                        mfMacosBundle: rootMf.mfMacosBundle,
+                        mfIosBundle: rootMf.mfIosBundle,
+                    }
+                } else rootMf;
+            let mergedNative = mergeTargetConfigs(projDir, effRootMf, resolvedPkgs, false, Nil, false, None);
+            let effCFlags = match expandRspFlagsDepth(projDir, mergedNative.tcCFlags, 0, Nil) {
+                Some(fs) -> resolveRelativePathFlags(projDir, fs),
+                None -> resolveRelativePathFlags(projDir, mergedNative.tcCFlags),
+            };
+            let effLinkFlags = match expandRspFlagsDepth(projDir, mergedNative.tcLinkFlags, 0, Nil) {
+                Some(fs) -> resolveRelativePathFlags(projDir, fs),
+                None -> resolveRelativePathFlags(projDir, mergedNative.tcLinkFlags),
+            };
+            let scriptTc = MkTargetCfg {
+                tcCSources: mergedNative.tcCSources,
+                tcCFlags: effCFlags,
+                tcLinkFlags: effLinkFlags,
+                tcExtraUnits: mergedNative.tcExtraUnits,
+                tcExports: Nil,
+                tcWebAssets: Nil,
+                tcOwnsMain: false,
+                tcBootSymbol: None,
+                tcOptLevel: None,
+                tcStrip: None,
+                tcSlimRuntime: false,
+                tcEmitDts: false,
+            };
+            let tomlBytes = match readFile(pathJoin(projDir, "geisha.toml")) { Ok(s) -> s, Err(_) -> "" };
+            let lockBytes = match readFile(pathJoin(projDir, "geisha.lock")) { Ok(s) -> s, Err(_) -> "" };
+            let localBytes = match readFile(pathJoin(projDir, "geisha.local.toml")) { Ok(s) -> s, Err(_) -> "" };
+            let fp = projDir + "\n" + sha256Hex(tomlBytes + "\n---\n" + lockBytes + "\n---\n" + localBytes);
+            Ok(Some((scriptRootSpec, allExtSpecs, scriptTc, fp)))
+        },
+    }

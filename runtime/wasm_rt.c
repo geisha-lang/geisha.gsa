@@ -1227,3 +1227,26 @@ void *gs_ptr_from_int(int64_t addr)
         return (void *)0;
     return (void *)(uintptr_t)(uint32_t)u;
 }
+
+int32_t gs_sys_stdin_read(void *buf, int32_t cap)
+{
+    (void)buf;
+    (void)cap;
+    return 0;
+}
+
+void *gs_sys_stdin_readline_alloc(void)
+{
+    return (void *)0;
+}
+
+void gs_sys_stdin_free(void *p)
+{
+    (void)p;
+}
+
+int32_t gs_sys_touch_file(const char *path)
+{
+    (void)path;
+    return -1;
+}

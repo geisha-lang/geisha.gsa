@@ -146,3 +146,8 @@ void *gs_ptr_from_int(int64_t addr)
 #endif
     return (void *)(uintptr_t)addr;
 }
+
+void gs_main_report_err(const char *msg)
+{
+    fprintf(stderr, "error: %s\n", msg ? msg : "main returned Err");
+}

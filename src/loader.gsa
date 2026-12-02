@@ -23,7 +23,7 @@ use ast.{
     Span, Visibility, VisPublic, isPublicVis,
     Type, TyVoid, TyVar, TyCon, TyArr, TyTuple, TyComp,
     ConstraintSpec, MkConstraint,
-    Scheme, ScmMono, ScmPoly, ScmPolyConstrained, ScmSlot,
+    Scheme, ScmMono, ScmPoly, ScmPolyConstrained, ScmSlot, schemeBody,
     VarDecl, MkVarDecl,
     Pattern, PatVar, PatWild, PatLit, PatTuple, PatCtor, PatStruct,
     MatchArm, MkMatchArm,
@@ -1188,6 +1188,231 @@ def topoVisitList(
         topoVisitList(r, depsMap, stateMap, outOrder)
     },
 }
+
+def typeIsOptionHead(ty: Type, optNames: List String): Bool = match ty {
+    TyCon(nm) -> nm == "Option" || nm == "std.option.Option" || listContainsStr(optNames, nm),
+    TyComp(b, _) -> typeIsOptionHead(b, optNames),
+    _ -> false,
+}
+
+def collectParamNames(ps: List VarDecl): List String = match ps {
+    Nil -> Nil,
+    Cons(vd, r) -> Cons(vd.vname, collectParamNames(r)),
+}
+
+def defReturnsOption(d: Def, optNames: List String, optFns: Map String Bool): Bool = match d.item {
+    ItForm(f) -> match f.node {
+        ExAbs(_, Some(rt), _) -> typeIsOptionHead(rt, optNames),
+        ExAbs(ps, None, body) -> match f.annot {
+            Some(scm) -> match schemeBody(scm) {
+                TyArr(_, _, rt) -> typeIsOptionHead(rt, optNames),
+                other -> typeIsOptionHead(other, optNames),
+            },
+            None -> formSuggestsOptionVal(body, optFns, Nil, collectParamNames(ps)),
+        },
+        _ -> match f.annot {
+            Some(scm) -> match schemeBody(scm) {
+                TyArr(_, _, rt) -> typeIsOptionHead(rt, optNames),
+                other -> typeIsOptionHead(other, optNames),
+            },
+            None -> formSuggestsOptionVal(f, optFns, Nil, Nil),
+        },
+    },
+    ItExtern(_, scm, _, _) -> match schemeBody(scm) {
+        TyArr(_, _, rt) -> typeIsOptionHead(rt, optNames),
+        _ -> false,
+    },
+    _ -> false,
+}
+
+def collectOptionReturningNames(
+    cache: Map String LoadedMod,
+    valMap: Map String String,
+    curDefs: List (Visibility, Def),
+    optNames: List String
+): Map String Bool = {
+    let optFns: Map String Bool = mapNew();
+    let allModDefs: Map String Bool = mapNew();
+    let keys = mapKeys(cache);
+    let kn = vecLen(keys);
+    let ki = cellNew(0);
+    while (cellGet(ki) < kn) {
+        let mk = vecGetOr(keys, cellGet(ki), "");
+        match mapGet(cache, mk) {
+            Some(lm) -> {
+                let pfx = if (strLen(lm.key) == 0) "" else lm.key + ".";
+                let cm = cellNew(lm.defs);
+                while (match cellGet(cm) { Nil -> false, _ -> true }) {
+                    match cellGet(cm) {
+                        Cons((_, md), rm) -> {
+                            if (defReturnsOption(md, optNames, optFns)) {
+                                mapInsert(allModDefs, pfx + md.ident, true)
+                            } else ();
+                            cellSet(cm, rm)
+                        },
+                        Nil -> (),
+                    }
+                }
+            },
+            None -> (),
+        };
+        cellSet(ki, cellGet(ki) + 1)
+    };
+    let vkeys = mapKeys(valMap);
+    let vn = vecLen(vkeys);
+    let vi = cellNew(0);
+    while (cellGet(vi) < vn) {
+        let localNm = vecGetOr(vkeys, cellGet(vi), "");
+        match mapGet(valMap, localNm) {
+            Some(canon) ->
+                if (mapContains(allModDefs, canon)) mapInsert(optFns, localNm, true) else (),
+            None -> (),
+        };
+        cellSet(vi, cellGet(vi) + 1)
+    };
+    let ak = mapKeys(allModDefs);
+    let an = vecLen(ak);
+    let ai = cellNew(0);
+    while (cellGet(ai) < an) {
+        mapInsert(optFns, vecGetOr(ak, cellGet(ai), ""), true);
+        cellSet(ai, cellGet(ai) + 1)
+    };
+    // Fixed-point pass over current module defs (handles annotated & unannotated defs, plus def chains)
+    let changed = cellNew(true);
+    let iters = cellNew(0);
+    while (cellGet(changed) && cellGet(iters) < 8) {
+        cellSet(changed, false);
+        cellSet(iters, cellGet(iters) + 1);
+        let cd = cellNew(curDefs);
+        while (match cellGet(cd) { Nil -> false, _ -> true }) {
+            match cellGet(cd) {
+                Cons((_, d), r) -> {
+                    if (!mapContains(optFns, d.ident) && defReturnsOption(d, optNames, optFns)) {
+                        mapInsert(optFns, d.ident, true);
+                        cellSet(changed, true)
+                    } else ();
+                    cellSet(cd, r)
+                },
+                Nil -> (),
+            }
+        }
+    };
+    optFns
+}
+
+def formSuggestsOptionVal(f: Form, optFns: Map String Bool, optLocals: List String, shadowed: List String): Bool = match f.node {
+    ExVar(nm) ->
+        if (listContainsStr(shadowed, nm)) false
+        else listContainsStr(optLocals, nm) || nm == "None" || nm == "std.option.None" || mapContains(optFns, nm),
+    ExApply(callee, _) -> match callee.node {
+        ExVar(nm) ->
+            if (listContainsStr(shadowed, nm)) false
+            else nm == "Some" || nm == "std.option.Some" || listContainsStr(optLocals, nm) || mapContains(optFns, nm),
+        _ -> false,
+    },
+    ExBlock(es) -> match listRev(es) {
+        Cons(last, _) -> formSuggestsOptionVal(last, optFns, optLocals, shadowed),
+        Nil -> false,
+    },
+    ExLet(vd, v, b) -> {
+        let isOpt = formSuggestsOptionVal(v, optFns, optLocals, shadowed);
+        let nl = if (isOpt) Cons(vd.vname, optLocals) else optLocals;
+        let ns = if (isOpt) shadowed else Cons(vd.vname, shadowed);
+        formSuggestsOptionVal(b, optFns, nl, ns)
+    },
+    ExIf(_, t, e) -> formSuggestsOptionVal(t, optFns, optLocals, shadowed) || formSuggestsOptionVal(e, optFns, optLocals, shadowed),
+    ExMatch(_, arms) -> match arms {
+        Nil -> false,
+        Cons(a, _) -> formSuggestsOptionVal(a.body, optFns, optLocals, shadowed),
+    },
+    _ -> false,
+}
+
+def formUsesOptionTry(f: Form, optFns: Map String Bool, optLocals: List String, shadowed: List String, optNames: List String): Bool = match f.node {
+    ExTry(inner) -> formSuggestsOptionVal(inner, optFns, optLocals, shadowed) || formUsesOptionTry(inner, optFns, optLocals, shadowed, optNames),
+    ExAbs(_, _, _) -> false,
+    ExLet(vd, v, b) -> {
+        let isOptAnnot = match vd.vscm {
+            ScmMono(t) -> typeIsOptionHead(t, optNames),
+            _ -> match v.annot { Some(sc) -> typeIsOptionHead(schemeBody(sc), optNames), None -> false },
+        };
+        let isOptVar = isOptAnnot || formSuggestsOptionVal(v, optFns, optLocals, shadowed);
+        let nextLocals = if (isOptVar) Cons(vd.vname, optLocals) else optLocals;
+        let nextShadowed = if (isOptVar) shadowed else Cons(vd.vname, shadowed);
+        formUsesOptionTry(v, optFns, optLocals, shadowed, optNames) || formUsesOptionTry(b, optFns, nextLocals, nextShadowed, optNames)
+    },
+    ExBlock(es) -> formListUsesOptionTry(es, optFns, optLocals, shadowed, optNames),
+    ExTuple(es) -> formListUsesOptionTry(es, optFns, optLocals, shadowed, optNames),
+    ExList(es) -> formListUsesOptionTry(es, optFns, optLocals, shadowed, optNames),
+    ExApply(c, args) -> formUsesOptionTry(c, optFns, optLocals, shadowed, optNames) || formListUsesOptionTry(args, optFns, optLocals, shadowed, optNames),
+    ExBin(_, l, r) -> formUsesOptionTry(l, optFns, optLocals, shadowed, optNames) || formUsesOptionTry(r, optFns, optLocals, shadowed, optNames),
+    ExUn(_, e) -> formUsesOptionTry(e, optFns, optLocals, shadowed, optNames),
+    ExField(e, _) -> formUsesOptionTry(e, optFns, optLocals, shadowed, optNames),
+    ExIf(c, t, e) -> formUsesOptionTry(c, optFns, optLocals, shadowed, optNames) || formUsesOptionTry(t, optFns, optLocals, shadowed, optNames) || formUsesOptionTry(e, optFns, optLocals, shadowed, optNames),
+    ExWhile(c, b) -> formUsesOptionTry(c, optFns, optLocals, shadowed, optNames) || formUsesOptionTry(b, optFns, optLocals, shadowed, optNames),
+    ExMatch(s, arms) -> formUsesOptionTry(s, optFns, optLocals, shadowed, optNames) || armsUseOptionTry(arms, optFns, optLocals, shadowed, optNames),
+    _ -> false,
+}
+
+def formListUsesOptionTry(es: List Form, optFns: Map String Bool, optLocals: List String, shadowed: List String, optNames: List String): Bool = match es {
+    Nil -> false,
+    Cons(h, t) -> if (formUsesOptionTry(h, optFns, optLocals, shadowed, optNames)) true else formListUsesOptionTry(t, optFns, optLocals, shadowed, optNames),
+}
+
+def armsUseOptionTry(arms: List MatchArm, optFns: Map String Bool, optLocals: List String, shadowed: List String, optNames: List String): Bool = match arms {
+    Nil -> false,
+    Cons(a, r) -> if (formUsesOptionTry(a.body, optFns, optLocals, shadowed, optNames)) true else armsUseOptionTry(r, optFns, optLocals, shadowed, optNames),
+}
+
+def switchScriptRetResToOpt(f: Form): Form = match f.node {
+    ExVar("$gs$script_ret_res") -> MkForm { pos: f.pos, ty: f.ty, annot: f.annot, node: ExVar("$gs$script_ret_opt") },
+    ExAbs(ps, rt, b) -> MkForm { pos: f.pos, ty: f.ty, annot: f.annot, node: ExAbs(ps, rt, switchScriptRetResToOpt(b)) },
+    ExLet(vd, v, b) -> MkForm { pos: f.pos, ty: f.ty, annot: f.annot, node: ExLet(vd, v, switchScriptRetResToOpt(b)) },
+    ExBlock(es) -> MkForm { pos: f.pos, ty: f.ty, annot: f.annot, node: ExBlock(switchScriptRetResList(es)) },
+    ExApply(c, args) -> MkForm { pos: f.pos, ty: f.ty, annot: f.annot, node: ExApply(switchScriptRetResToOpt(c), args) },
+    ExMatch(s, arms) -> MkForm { pos: f.pos, ty: f.ty, annot: f.annot, node: ExMatch(s, switchScriptRetResArms(arms)) },
+    ExIf(c, t, e) -> MkForm { pos: f.pos, ty: f.ty, annot: f.annot, node: ExIf(c, switchScriptRetResToOpt(t), switchScriptRetResToOpt(e)) },
+    _ -> f,
+}
+
+def switchScriptRetResList(es: List Form): List Form = match es {
+    Nil -> Nil,
+    Cons(h, t) -> Cons(switchScriptRetResToOpt(h), switchScriptRetResList(t)),
+}
+
+def switchScriptRetResArms(arms: List MatchArm): List MatchArm = match arms {
+    Nil -> Nil,
+    Cons(a, r) -> Cons(MkMatchArm { pat: a.pat, guard: a.guard, body: switchScriptRetResToOpt(a.body) }, switchScriptRetResArms(r)),
+}
+
+def maybeAdjustScriptTryMode(
+    d: Def,
+    _cache: Map String LoadedMod,
+    _valMap: Map String String,
+    _curDefs: List (Visibility, Def),
+    _optNames: List String
+): Def = d
+
+def unusedOldAdjustScriptTryMode(
+    d: Def,
+    cache: Map String LoadedMod,
+    valMap: Map String String,
+    curDefs: List (Visibility, Def),
+    optNames: List String
+): Def =
+    if (d.ident != "main") d
+    else match d.item {
+        ItForm(f) -> match f.node {
+            ExAbs(Nil, None, body) -> {
+                let optFns = collectOptionReturningNames(cache, valMap, curDefs, optNames);
+                if (formUsesOptionTry(body, optFns, Nil, Nil, optNames)) {
+                    MkDef { ident: d.ident, dpos: d.dpos, vis: d.vis, attrs: d.attrs, item: ItForm(switchScriptRetResToOpt(f)) }
+                } else d
+            },
+            _ -> d,
+        },
+        _ -> d,
+    }
 
 def resolveModuleImports(
     imports: List (Visibility, UseItem),
@@ -2465,7 +2690,8 @@ def compileLoadedCache(
                                 while (match cellGet(curDefs) { Nil -> false, _ -> true }) {
                                     match cellGet(curDefs) {
                                         Cons((_, rawDef), rDef) -> {
-                                            let desugared = desugarTryInDef(rawDef, okCtor, errCtor, someCtor, noneCtor, optTypeList, resTypeList, assertShadowed, assumeShadowed, errsCell);
+                                            let adjDef = maybeAdjustScriptTryMode(rawDef, cache, valMap, m.defs, optTypeList);
+                                            let desugared = desugarTryInDef(adjDef, okCtor, errCtor, someCtor, noneCtor, optTypeList, resTypeList, assertShadowed, assumeShadowed, errsCell);
                                             let rw = rewriteDefInMod(rctx, desugared);
                                             match rw.item {
                                                 ItAlias(_, ScmMono(bodyTy)) -> mapInsert(aliasBodies, rw.ident, bodyTy),

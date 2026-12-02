@@ -9,12 +9,12 @@ use std.result.{Result, Ok, Err}
 use std.list.{listRev, listAppend, listLen}
 use std.vec.{Vec, vecLen, vecGetOr}
 use std.buf.{bufNew, bufPushStr, bufPushByte, bufToString}
-use std.str.{strStartsWith, strEndsWith, strIndexOfByte, strSplitChar, strJoin, intToStr, i64ToStr, parseInt}
-use std.sha256.sha256Hex
+use std.str.{strStartsWith, strEndsWith, strContains, strIndexOfByte, strSplitChar, strJoin, intToStr, i64ToStr, parseInt}
+use std.sha256.{sha256Hex, sha256New, sha256UpdateByte, sha256FinishHex}
 use std.path.{pathStem, pathJoin, pathDirname, pathBasename}
 use sys.env.{argCount, argAt, getEnv}
 use sys.fs.{readFile, writeFile, removeFile, removeDirAll, fileExists, mkdirAll, isDir, readDir, withMmap, Mmap, mmapLen, mmapByteAt}
-use sys.io.eprintLn
+use sys.io.{eprintLn, readStdinAll}
 use sys.proc.{
     Child, Signal, SigTerm, SigKill, ExitStatus, Exited, Signaled,
     exit, shell, command, cmdEnv, cmdOwnGroup, run as procRun,
@@ -46,7 +46,8 @@ use guide_bundle.embeddedAgentGuide
 use pkg.{
     NativeUnit, MkNativeUnit, TargetCfg, MkTargetCfg, AppleBundleCfg, MkAppleBundleCfg,
     CompileCallbacks, MkCompileCallbacks,
-    shellQuote, geishaHomeDir, findProjectRoot, resolveProjectGraph, toLoaderPkgSpecs, resolveDefaultEntryFile,
+    shellQuote, geishaHomeDir, absPath, findProjectRoot, resolveProjectGraph, toLoaderPkgSpecs, resolveDefaultEntryFile,
+    resolveScriptProjectContext,
     cmdInit, cmdAdd, cmdRemove, cmdFetch, cmdBuildProject, cmdRun, cmdTest
 }
 
@@ -54,7 +55,13 @@ extern "gs_sys_host_os" def c_host_os(): Option Ptr
 extern "gs_sys_host_arch" def c_host_arch(): Option Ptr
 extern "gs_sys_exe_path" def c_exe_path(): Option Ptr
 extern "gs_sys_file_size" def c_file_size(path: String): Int64
+extern "gs_sys_is_executable" def c_is_executable(path: String): Int
+extern "gs_sys_file_identity" def c_file_identity(path: String): Option Ptr
+extern "free" def c_free_geisha(p: Ptr): Void
 extern "gs_sys_file_mtime_ms" def c_file_mtime_ms(path: String): Int64
+extern "gs_sys_time_now_ms" def c_now_ms(): Int64
+extern "gs_sys_lstat_kind" def c_lstat_kind(path: String): Int
+extern "gs_sys_touch_file" def c_touch_file(path: String): Int
 extern "gs_proc_spawn" def c_proc_spawn(
     program: String,
     argBlob: String,
@@ -116,6 +123,7 @@ data CliOpts {
     optDocTest: Bool,
     optSingleCgu: Bool,
     optNoCache: Bool,
+    optNoProject: Bool,
     optContracts: String,
     optVerifiedOpt: Bool,
     optVerifyFns: List String,
@@ -195,6 +203,7 @@ def isSubcommandWord(w: String): Bool =
     || w == "fmt"
     || w == "guide"
     || w == "lsp"
+    || w == "cache"
 
 def isSupportedTarget(t: String): Bool =
     t == "native" || t == "wasm32" || t == "wasm-gc" || t == "js" || t == "ios" || t == "ios-sim"
@@ -231,6 +240,7 @@ data CliFlagAcc {
     cfaDebugInfo: Cell Bool,
     cfaSingleCgu: Cell Bool,
     cfaNoCache: Cell Bool,
+    cfaNoProject: Cell Bool,
     cfaWatchFlag: Cell Bool,
     cfaOptLevel: Cell (Option String),
     cfaDumpCore: Cell (Option String),
@@ -267,6 +277,7 @@ def newCliFlagAcc(initContractMode: String): CliFlagAcc = CliFlagAcc {
     cfaDebugInfo: cellNew(false),
     cfaSingleCgu: cellNew(false),
     cfaNoCache: cellNew(false),
+    cfaNoProject: cellNew(false),
     cfaWatchFlag: cellNew(false),
     cfaOptLevel: cellNew(None),
     cfaDumpCore: cellNew(None),
@@ -394,6 +405,8 @@ def tryParseCommonCliFlag(acc: CliFlagAcc, a: String, idx: Int, argc: Int): Opti
         cellSet(acc.cfaSingleCgu, true); Some(idx + 1)
     } else if (a == "--no-cache") {
         cellSet(acc.cfaNoCache, true); Some(idx + 1)
+    } else if (a == "--no-project") {
+        cellSet(acc.cfaNoProject, true); Some(idx + 1)
     } else if (a == "--contracts") {
         if (idx + 1 >= argc) { cellSet(acc.cfaErrOpt, Some("Missing mode after '--contracts' (expected erase|check)")); Some(idx + 1) }
         else {
@@ -412,9 +425,11 @@ def tryParseCommonCliFlag(acc: CliFlagAcc, a: String, idx: Int, argc: Int): Opti
         else { cellSet(acc.cfaSolverBin, argAt(idx + 1)); Some(idx + 2) }
     } else if (a == "--timeout") {
         if (idx + 1 >= argc) { cellSet(acc.cfaErrOpt, Some("Missing milliseconds after '--timeout'")); Some(idx + 1) }
-        else match parsePosIntStr(argAt(idx + 1)) {
-            Some(ms) -> { cellSet(acc.cfaTimeoutMs, ms); Some(idx + 2) },
-            None -> { cellSet(acc.cfaErrOpt, Some("Invalid integer after '--timeout'")); Some(idx + 1) },
+        else match parseInt(argAt(idx + 1)) {
+            Ok(ms) ->
+                if (ms <= 0) { cellSet(acc.cfaErrOpt, Some("'--timeout' must be a positive integer (milliseconds)")); Some(idx + 1) }
+                else { cellSet(acc.cfaTimeoutMs, ms); Some(idx + 2) },
+            Err(_) -> { cellSet(acc.cfaErrOpt, Some("Invalid integer after '--timeout': " + argAt(idx + 1))); Some(idx + 1) },
         }
     } else None
 
@@ -447,6 +462,7 @@ def finishCliOpts(acc: CliFlagAcc, subOpt: Option String, subArgs: List String):
             optDocTest: cellGet(acc.cfaDocTestFlag),
             optSingleCgu: cellGet(acc.cfaSingleCgu),
             optNoCache: cellGet(acc.cfaNoCache),
+            optNoProject: cellGet(acc.cfaNoProject),
             optContracts: cellGet(acc.cfaContractMode),
             optVerifiedOpt: cellGet(acc.cfaVerifiedOpt),
             optVerifyFns: listRev(cellGet(acc.cfaVerifyFnsRev)),
@@ -490,34 +506,28 @@ def parseCliArgs(): Result CliOpts String = {
                 };
                 cellSet(i, idx + 1)
             } else if (sub == "eval") {
-                if (match cellGet(restArgsRev) { Nil -> true, _ -> false } && (a == "-h" || a == "--help")) {
-                    cellSet(acc.cfaShowHelp, true); cellSet(i, idx + 1)
-                } else if (match cellGet(restArgsRev) { Nil -> true, _ -> false } && a == "--runtime") {
-                    if (idx + 1 >= argc) cellSet(acc.cfaErrOpt, Some("Missing path after '--runtime'"))
-                    else { cellSet(acc.cfaRtPath, Some(argAt(idx + 1))); cellSet(i, idx + 2) }
-                } else if (match cellGet(restArgsRev) { Nil -> true, _ -> false } && a == "--contracts") {
-                    if (idx + 1 >= argc) cellSet(acc.cfaErrOpt, Some("Missing mode after '--contracts' (expected erase|check)"))
-                    else {
-                        let cm = argAt(idx + 1);
-                        if (cm == "erase" || cm == "check") { cellSet(acc.cfaContractMode, cm); cellSet(i, idx + 2) }
-                        else cellSet(acc.cfaErrOpt, Some("Invalid '--contracts' mode '" + cm + "' (expected erase|check)"))
-                    }
-                } else if (match cellGet(restArgsRev) { Nil -> true, _ -> false } && strStartsWith(a, "--contracts=")) {
-                    let cm = strSlice(a, 12, strLen(a));
-                    if (cm == "erase" || cm == "check") { cellSet(acc.cfaContractMode, cm); cellSet(i, idx + 1) }
-                    else cellSet(acc.cfaErrOpt, Some("Invalid '--contracts' mode '" + cm + "' (expected erase|check)"))
-                } else if (match cellGet(restArgsRev) { Nil -> true, _ -> false } && a == "--verified-opt") {
-                    cellSet(acc.cfaVerifiedOpt, true); cellSet(i, idx + 1)
-                } else if (match cellGet(restArgsRev) { Nil -> true, _ -> false } && a == "--solver") {
-                    if (idx + 1 >= argc) cellSet(acc.cfaErrOpt, Some("Missing solver path after '--solver'"))
-                    else { cellSet(acc.cfaSolverBin, argAt(idx + 1)); cellSet(i, idx + 2) }
-                } else if (match cellGet(restArgsRev) { Nil -> true, _ -> false } && a == "--timeout") {
-                    if (idx + 1 >= argc) cellSet(acc.cfaErrOpt, Some("Missing timeout milliseconds after '--timeout'"))
-                    else match parseInt(argAt(idx + 1)) {
-                        Ok(ms) ->
-                            if (ms <= 0) cellSet(acc.cfaErrOpt, Some("'--timeout' must be a positive integer (milliseconds)"))
-                            else { cellSet(acc.cfaTimeoutMs, ms); cellSet(i, idx + 2) },
-                        Err(_) -> cellSet(acc.cfaErrOpt, Some("Invalid integer after '--timeout': " + argAt(idx + 1))),
+                if (match cellGet(restArgsRev) { Nil -> true, _ -> false } && a != "-") {
+                    if (a == "-h" || a == "--help") {
+                        cellSet(acc.cfaShowHelp, true); cellSet(i, idx + 1)
+                    } else if (a == "--") {
+                        cellSet(afterDashDash, true); cellSet(i, idx + 1)
+                    } else if (
+                        a == "-g" || a == "--debug" || a == "--dev" || a == "--release"
+                        || a == "--opt" || strStartsWith(a, "--opt=")
+                        || (strStartsWith(a, "-O") && strLen(a) == 3)
+                        || a == "--no-cache" || a == "--no-project"
+                        || a == "--runtime" || a == "--contracts" || strStartsWith(a, "--contracts=")
+                        || a == "--verified-opt" || a == "--solver" || a == "--timeout"
+                        || a == "--src-root" || a == "--pkg" || a == "--dep" || a == "-L" || a == "--lib-path"
+                    ) {
+                        match tryParseCommonCliFlag(acc, a, idx, argc) {
+                            Some(nextIdx) -> cellSet(i, nextIdx),
+                            None -> { cellSet(acc.cfaErrOpt, Some("Unknown option for 'eval': '" + a + "'")); cellSet(i, idx + 1) },
+                        }
+                    } else if (strStartsWith(a, "-")) {
+                        cellSet(acc.cfaErrOpt, Some("Unknown option for 'eval': '" + a + "' (use '--' before code starting with '-')")); cellSet(i, idx + 1)
+                    } else {
+                        cellSet(restArgsRev, Cons(a, cellGet(restArgsRev))); cellSet(i, idx + 1)
                     }
                 } else {
                     cellSet(restArgsRev, Cons(a, cellGet(restArgsRev))); cellSet(i, idx + 1)
@@ -533,7 +543,7 @@ def parseCliArgs(): Result CliOpts String = {
                 } else {
                     cellSet(restArgsRev, Cons(a, cellGet(restArgsRev))); cellSet(i, idx + 1)
                 }
-            } else if (sub == "init" || sub == "add" || sub == "remove" || sub == "fetch" || sub == "update" || sub == "doc" || sub == "fmt" || sub == "guide" || sub == "lsp") {
+            } else if (sub == "init" || sub == "add" || sub == "remove" || sub == "fetch" || sub == "update" || sub == "doc" || sub == "fmt" || sub == "guide" || sub == "lsp" || sub == "cache") {
                 if (a == "-h" || a == "--help") cellSet(acc.cfaShowHelp, true)
                 else cellSet(restArgsRev, Cons(a, cellGet(restArgsRev)));
                 cellSet(i, idx + 1)
@@ -573,7 +583,7 @@ def parseCliArgs(): Result CliOpts String = {
             } else match tryParseCommonCliFlag(acc, a, idx, argc) {
                 Some(nextIdx) -> cellSet(i, nextIdx),
                 None ->
-                    if ((sub == "run" || sub == "check" || sub == "verify") && match cellGet(acc.cfaInPath) { None -> true, Some(_) -> false } && !strStartsWith(a, "-")) {
+                    if ((sub == "run" || sub == "check" || sub == "verify") && match cellGet(acc.cfaInPath) { None -> true, Some(_) -> false } && (!strStartsWith(a, "-") || (sub == "run" && a == "-"))) {
                         cellSet(acc.cfaInPath, Some(a)); cellSet(i, idx + 1)
                     } else if ((sub == "build" || sub == "test" || sub == "check" || sub == "verify") && strLen(a) > 0 && strByteAt(a, 0) == 45) {
                         cellSet(acc.cfaErrOpt, Some("Unknown option: '" + a + "'"))
@@ -701,10 +711,11 @@ def hostExeExt(): String =
 def trimLeadingSpace(s: String): String =
     if (strLen(s) > 0 && strByteAt(s, 0) == 32) strSlice(s, 1, strLen(s)) else s
 
-def runHostProc(program: String, args: List String, envVars: List (String, String)): Int = {
+def runHostProcCwd(program: String, args: List String, envVars: List (String, String), cwdOpt: Option String): Int = {
     let c0 = command(program, args);
     let c1 = match envVars { Nil -> c0, _ -> cmdEnv(c0, envVars) };
-    match procSpawn(c1) {
+    let c2 = match cwdOpt { Some(d) if (strLen(d) > 0) -> sys.proc.cmdCwd(c1, d), _ -> c1 };
+    match procSpawn(c2) {
         Err(_) -> 1,
         Ok(child) -> match childWait(child) {
             Ok(Exited(code)) -> code,
@@ -713,6 +724,9 @@ def runHostProc(program: String, args: List String, envVars: List (String, Strin
         },
     }
 }
+
+def runHostProc(program: String, args: List String, envVars: List (String, String)): Int =
+    runHostProcCwd(program, args, envVars, None)
 
 def concatArgLists(parts: List (List String)): List String = match parts {
     Nil -> Nil,
@@ -1297,6 +1311,92 @@ def runVerifySubcmd(opts: CliOpts): Result Int String = {
     }
 }
 
+def gLastNativeDepPaths: Cell (List String) = cellNew(Nil)
+def gNativeCompileCwd: Cell (Option String) = cellNew(None)
+
+def resolveUnderNativeCwd(p: String): String =
+    if (strLen(p) == 0 || strStartsWith(p, "/") || (strLen(p) >= 2 && strByteAt(p, 1) == 58)) p
+    else match cellGet(gNativeCompileCwd) {
+        Some(d) if (strLen(d) > 0) -> pathJoin(d, p),
+        _ -> p,
+    }
+
+def resolvePreservingSymlinkName(p: String): String =
+    if (strLen(p) == 0 || strStartsWith(p, "/") || (strLen(p) >= 2 && strByteAt(p, 1) == 58)) p
+    else {
+        let joined = resolveUnderNativeCwd(p);
+        if (strStartsWith(joined, "/") || (strLen(joined) >= 2 && strByteAt(joined, 1) == 58)) joined
+        else pathJoin(absPath(pathDirname(joined)), pathBasename(joined))
+    }
+
+def resolveWinExecExt(p: String): String =
+    if (currentHostOs() != "windows") p
+    else if (!strContains(pathBasename(p), ".") && c_is_executable(p + ".exe") != 0) p + ".exe"
+    else p
+
+def resolveCompilerBin(raw: String): String =
+    if (strContains(raw, "/") || strContains(raw, "\\")) resolveWinExecExt(resolvePreservingSymlinkName(raw))
+    else resolveExecOnPath(raw)
+
+def resolveNativeCcBin(): String = resolveCompilerBin(resolveNativeCc())
+
+def collectScriptNativeDepsForSources(
+    ccProg: String,
+    targetArgs: List String,
+    extraFlags: List String,
+    cflags: List String,
+    srcs: List String,
+    outBin: String,
+    envVars: List (String, String)
+): List String = {
+    let acc: Cell (List String) = cellNew(Nil);
+    let idx = cellNew(0);
+    let cur = cellNew(srcs);
+    while (match cellGet(cur) { Nil -> false, _ -> true }) {
+        match cellGet(cur) {
+            Cons(sp, r) -> {
+                cellSet(acc, addUniqueStr(cellGet(acc), sp));
+                let tmpD = absPath(outBin + ".natdep." + intToStr(cellGet(idx)) + ".d");
+                cellSet(idx, cellGet(idx) + 1);
+                let depArgs = concatArgLists([targetArgs, extraFlags, stripUserDepFlags(cflags), ["-M", "-MF", tmpD, sp]]);
+                let depCmd0 = command(ccProg, depArgs);
+                let depCmd1 = match envVars { Nil -> depCmd0, _ -> cmdEnv(depCmd0, envVars) };
+                let depCmd = match cellGet(gNativeCompileCwd) {
+                    Some(d) if (strLen(d) > 0) -> sys.proc.cmdCwd(depCmd1, d),
+                    _ -> depCmd1,
+                };
+                let rc = match procRun(depCmd) {
+                    Ok(res) -> match res.status { Exited(c) -> c, Signaled(_) -> 1 },
+                    Err(_) -> 1,
+                };
+                if (rc == 0 && fileExists(tmpD)) {
+                    match readFile(tmpD) {
+                        Ok(content) -> {
+                            let ps = parseMakeDepfile(content);
+                            let cp = cellNew(ps);
+                            while (match cellGet(cp) { Nil -> false, _ -> true }) {
+                                match cellGet(cp) {
+                                    Cons(dp, rp) -> {
+                                        let dpAbs = resolveUnderNativeCwd(dp);
+                                        if (fileExists(dpAbs)) cellSet(acc, addUniqueStr(cellGet(acc), dpAbs)) else ();
+                                        cellSet(cp, rp)
+                                    },
+                                    Nil -> (),
+                                }
+                            }
+                        },
+                        Err(_) -> (),
+                    }
+                } else ();
+                let _ = removeFile(tmpD);
+                cellSet(cur, r)
+            },
+            Nil -> (),
+        }
+    };
+    cellGet(acc)
+}
+
 def emitNativeExecutableFromIrDebug(
     llText: String,
     outBin: String,
@@ -1305,8 +1405,9 @@ def emitNativeExecutableFromIrDebug(
     debugInfo: Bool,
     optFlag: String
 ): Result Void String = {
+    cellSet(gLastNativeDepPaths, Nil);
     let rtArchive = resolveRuntimeArchive(rtOverrideOpt)?;
-    let ccProg = resolveNativeCc();
+    let ccProg = resolveNativeCcBin();
     let envVars = nativeEnvVars();
     let targetArgs = nativeTargetArgs();
     let effOptArg = trimLeadingSpace(match tc.tcOptLevel { Some(lvl) -> "-O" + lvl, None -> optFlag });
@@ -1329,13 +1430,43 @@ def emitNativeExecutableFromIrDebug(
                 while (match cellGet(extraErr) { None -> true, Some(_) -> false } && match cellGet(cs) { Nil -> false, _ -> true }) {
                     match cellGet(cs) {
                         Cons(srcPath, rs) -> {
-                            let objPath = outBin + ".unit" + intToStr(cellGet(uIdx)) + ".tmp.o";
+                            let objPath = absPath(outBin + ".unit" + intToStr(cellGet(uIdx)) + ".tmp.o");
+                            let depPath = absPath(outBin + ".unit" + intToStr(cellGet(uIdx)) + ".tmp.d");
                             cellSet(uIdx, cellGet(uIdx) + 1);
-                            let uArgs = concatArgLists([u.nuFlags, ["-c", srcPath, "-o", objPath]]);
-                            let rcu = runHostProc(u.nuCompiler, uArgs, envVars);
+                            let uCompBin = resolveCompilerBin(if (strLen(u.nuCompiler) > 0) u.nuCompiler else resolveNativeCc());
+                            let compBase = pathBasename(uCompBin);
+                            let supportsMd =
+                                strStartsWith(compBase, "clang") || strStartsWith(compBase, "gcc")
+                                || strStartsWith(compBase, "g++") || compBase == "cc" || compBase == "c++";
+                            let uArgs =
+                                if (supportsMd) concatArgLists([u.nuFlags, ["-MD", "-MF", depPath, "-c", srcPath, "-o", objPath]])
+                                else concatArgLists([u.nuFlags, ["-c", srcPath, "-o", objPath]]);
+                            let rcu = runHostProcCwd(uCompBin, uArgs, envVars, cellGet(gNativeCompileCwd));
                             if (rcu != 0) {
-                                cellSet(extraErr, Some("Native compiler '" + u.nuCompiler + "' failed on '" + srcPath + "'"))
+                                let _ = removeFile(depPath);
+                                cellSet(extraErr, Some("Native compiler '" + uCompBin + "' failed on '" + srcPath + "'"))
                             } else {
+                                cellSet(gLastNativeDepPaths, addUniqueStr(cellGet(gLastNativeDepPaths), srcPath));
+                                if (supportsMd && fileExists(depPath)) {
+                                    match readFile(depPath) {
+                                        Ok(dc) -> {
+                                            let dps = parseMakeDepfile(dc);
+                                            let cdp = cellNew(dps);
+                                            while (match cellGet(cdp) { Nil -> false, _ -> true }) {
+                                                match cellGet(cdp) {
+                                                    Cons(dp, rdp) -> {
+                                                        let dpAbs = resolveUnderNativeCwd(dp);
+                                                        if (fileExists(dpAbs)) cellSet(gLastNativeDepPaths, addUniqueStr(cellGet(gLastNativeDepPaths), dpAbs)) else ();
+                                                        cellSet(cdp, rdp)
+                                                    },
+                                                    Nil -> (),
+                                                }
+                                            }
+                                        },
+                                        Err(_) -> (),
+                                    }
+                                } else ();
+                                let _ = removeFile(depPath);
                                 cellSet(extraObjs, listAppend(cellGet(extraObjs), [objPath]))
                             };
                             cellSet(cs, rs)
@@ -1357,6 +1488,66 @@ def emitNativeExecutableFromIrDebug(
             }
         }
     };
+    let recordLinkFlagFiles = () -> {
+        let libDirsRev: Cell (List String) = cellNew(Nil);
+        let libNamesRev: Cell (List String) = cellNew(Nil);
+        let clf = cellNew(tc.tcLinkFlags);
+        while (match cellGet(clf) { Nil -> false, _ -> true }) {
+            match cellGet(clf) {
+                Cons(fl, rlf) -> {
+                    if (fl == "-L") {
+                        match rlf {
+                            Cons(d, r2) -> { cellSet(libDirsRev, Cons(d, cellGet(libDirsRev))); cellSet(clf, r2) },
+                            Nil -> cellSet(clf, Nil),
+                        }
+                    } else if (strStartsWith(fl, "-L") && strLen(fl) > 2) {
+                        cellSet(libDirsRev, Cons(strSlice(fl, 2, strLen(fl)), cellGet(libDirsRev)));
+                        cellSet(clf, rlf)
+                    } else if (fl == "-l") {
+                        match rlf {
+                            Cons(nm, r2) -> { cellSet(libNamesRev, Cons(nm, cellGet(libNamesRev))); cellSet(clf, r2) },
+                            Nil -> cellSet(clf, Nil),
+                        }
+                    } else if (strStartsWith(fl, "-l") && strLen(fl) > 2) {
+                        cellSet(libNamesRev, Cons(strSlice(fl, 2, strLen(fl)), cellGet(libNamesRev)));
+                        cellSet(clf, rlf)
+                    } else {
+                        if (strLen(fl) > 0 && !strStartsWith(fl, "-") && fileExists(fl)) {
+                            cellSet(gLastNativeDepPaths, addUniqueStr(cellGet(gLastNativeDepPaths), fl))
+                        } else ();
+                        cellSet(clf, rlf)
+                    }
+                },
+                Nil -> (),
+            }
+        };
+        let libDirs = listAppend(listRev(cellGet(libDirsRev)), splitEnvPathDirs("LIBRARY_PATH"));
+        let cln = cellNew(listRev(cellGet(libNamesRev)));
+        while (match cellGet(cln) { Nil -> false, _ -> true }) {
+            match cellGet(cln) {
+                Cons(lnm, rln) -> {
+                    let cd = cellNew(libDirs);
+                    while (match cellGet(cd) { Nil -> false, _ -> true }) {
+                        match cellGet(cd) {
+                            Cons(ld, rld) -> {
+                                let ldEff = resolveUnderNativeCwd(ld);
+                                let pA = pathJoin(ldEff, "lib" + lnm + ".a");
+                                let pDy = pathJoin(ldEff, "lib" + lnm + ".dylib");
+                                let pSo = pathJoin(ldEff, "lib" + lnm + ".so");
+                                if (fileExists(pA)) cellSet(gLastNativeDepPaths, addUniqueStr(cellGet(gLastNativeDepPaths), pA)) else ();
+                                if (fileExists(pDy)) cellSet(gLastNativeDepPaths, addUniqueStr(cellGet(gLastNativeDepPaths), pDy)) else ();
+                                if (fileExists(pSo)) cellSet(gLastNativeDepPaths, addUniqueStr(cellGet(gLastNativeDepPaths), pSo)) else ();
+                                cellSet(cd, rld)
+                            },
+                            Nil -> (),
+                        }
+                    };
+                    cellSet(cln, rln)
+                },
+                Nil -> (),
+            }
+        }
+    };
     let needsObjStage = (debugInfo && isMac) || match (tc.tcCSources, cellGet(extraObjs)) {
         (Nil, Nil) -> false,
         _ -> true,
@@ -1373,23 +1564,26 @@ def emitNativeExecutableFromIrDebug(
                     targetArgs,
                     [effOptArg, "-Wno-override-module"],
                     pthreadArgs,
-                    ["-x", "ir", tmpLl, "-x", "none", rtArchive],
+                    ["-x", "ir", absPath(tmpLl), "-x", "none", absPath(rtArchive)],
                     tc.tcLinkFlags,
                     sysLibArgs,
-                    ["-o", outBin]
+                    ["-o", absPath(outBin)]
                 ]);
-                let rc = runHostProc(ccProg, args, envVars);
+                let rc = runHostProcCwd(ccProg, args, envVars, cellGet(gNativeCompileCwd));
                 let _ = removeFile(tmpLl);
-                if (rc == 0) Ok(())
+                if (rc == 0) {
+                    recordLinkFlagFiles();
+                    Ok(())
+                }
                 else Err("C/LLVM backend failed while linking executable '" + outBin + "'")
             } else {
                 // Compile IR to `.o` first (required for ObjC/C host files and macOS `dsymutil` DWARF extraction)
                 let tmpObj = outBin + ".gsa.tmp.o";
                 let irArgs = concatArgLists([
                     targetArgs,
-                    [effOptArg, "-Wno-override-module", "-x", "ir", "-c", tmpLl, "-o", tmpObj]
+                    [effOptArg, "-Wno-override-module", "-x", "ir", "-c", absPath(tmpLl), "-o", absPath(tmpObj)]
                 ]);
-                let rc1 = runHostProc(ccProg, irArgs, envVars);
+                let rc1 = runHostProcCwd(resolveNativeCcBin(), irArgs, envVars, cellGet(gNativeCompileCwd));
                 let _ = removeFile(tmpLl);
                 if (rc1 != 0) {
                     let _ = removeFile(tmpObj);
@@ -1404,12 +1598,33 @@ def emitNativeExecutableFromIrDebug(
                         tc.tcCFlags,
                         tc.tcCSources,
                         cellGet(extraObjs),
-                        [tmpObj, rtArchive],
+                        [absPath(tmpObj), absPath(rtArchive)],
                         tc.tcLinkFlags,
                         sysLibArgs,
-                        ["-o", outBin]
+                        ["-o", absPath(outBin)]
                     ]);
-                    let rc2 = runHostProc(ccProg, linkArgs, envVars);
+                    let rc2 = runHostProcCwd(ccProg, linkArgs, envVars, cellGet(gNativeCompileCwd));
+                    if (rc2 == 0) {
+                        recordLinkFlagFiles();
+                        match tc.tcCSources {
+                            Nil -> (),
+                            _ -> {
+                                let cDeps = collectScriptNativeDepsForSources(
+                                    ccProg, targetArgs, concatArgLists([[effOptArg], dbgArgs, pthreadArgs]), tc.tcCFlags, tc.tcCSources, outBin, envVars
+                                );
+                                let ccd = cellNew(cDeps);
+                                while (match cellGet(ccd) { Nil -> false, _ -> true }) {
+                                    match cellGet(ccd) {
+                                        Cons(dp, rdp) -> {
+                                            cellSet(gLastNativeDepPaths, addUniqueStr(cellGet(gLastNativeDepPaths), dp));
+                                            cellSet(ccd, rdp)
+                                        },
+                                        Nil -> (),
+                                    }
+                                }
+                            },
+                        }
+                    } else ();
                     let rcDsym =
                         if (rc2 == 0 && debugInfo && isMac) {
                             runHostProc("dsymutil", [outBin], Nil)
@@ -2554,7 +2769,7 @@ def makeCompileIrJob(
             pjEnv: [("DEVELOPER_DIR", "/Applications/Xcode.app/Contents/Developer"), ("IPHONEOS_DEPLOYMENT_TARGET", minOs)],
         }
     } else {
-        let ccBin = resolveNativeCc();
+        let ccBin = resolveNativeCcBin();
         let isMac = currentHostOs() == "macos";
         let hostArch = currentHostArch();
         let hasSpace = match strIndexOfByte(ccBin, 32, 0) { Some(_) -> true, None -> false };
@@ -2686,7 +2901,10 @@ def compileCgusToCachedObjs(
     mkdirAll(cguDir)?;
     let ccFp =
         if (target == "wasm32") resolveWasmCc()
-        else resolveNativeCc() + "|" + currentHostOs() + "|" + currentHostArch();
+        else {
+            let ccBin = resolveNativeCcBin();
+            ccBin + "|" + fileIdentityOrEmpty(ccBin) + "|" + currentHostOs() + "|" + currentHostArch()
+        };
     let voptTag = if (cellGet(gVerifiedOpt)) "1" else "0";
     let keyPrefix = "cgu-v6|" + target + "|O" + optLevel + "|dbg" + (if (optDebug) "1" else "0") + "|contracts:" + cellGet(gContractMode) + "|vopt:" + voptTag + "|" + minOs + "|" + (if (isExt) "ext" else "app") + "|" + ccFp + "\n";
     let pidStr = intToStr(c_getpid());
@@ -2755,7 +2973,7 @@ def compileNativeUnitCached(
     } else {
         let srcBytes = match readFile(srcPath) { Ok(s) -> s, Err(_) -> "" };
         let keyStr =
-            "nat-v4|" + compiler + "|" + envPfx + "|dbg" + (if (optDebug) "1" else "0") + "|" + strJoin(effFlags, "\n")
+            "nat-v4|" + compiler + "|" + fileIdentityOrEmpty(compiler) + "|" + envPfx + "|dbg" + (if (optDebug) "1" else "0") + "|" + strJoin(effFlags, "\n")
             + "|" + srcPath + "\n" + srcBytes;
         let h = strSlice(sha256Hex(keyStr), 0, 24);
         let objPath = pathJoin(natDir, "nat_" + h + ".o");
@@ -2861,7 +3079,8 @@ def compileTargetNativeSourcesCached(
                 while (match cellGet(cs) { Nil -> false, _ -> true }) {
                     match cellGet(cs) {
                         Cons(srcPath, rs) -> {
-                            let (op, hit, cacheable, deps) = compileNativeUnitCached(cacheDir, noCache, u.nuCompiler, envPfx, u.nuFlags, optDebug, srcPath, cellGet(idx))?;
+                            let uCompBin = resolveCompilerBin(if (strLen(u.nuCompiler) > 0) u.nuCompiler else resolveNativeCc());
+                            let (op, hit, cacheable, deps) = compileNativeUnitCached(cacheDir, noCache, uCompBin, envPfx, u.nuFlags, optDebug, srcPath, cellGet(idx))?;
                             cellSet(idx, cellGet(idx) + 1);
                             cellSet(objsRev, Cons(op, cellGet(objsRev)));
                             if (hit) cellSet(hits, cellGet(hits) + 1) else cellSet(misses, cellGet(misses) + 1);
@@ -2905,7 +3124,7 @@ def emitNativeExecutableFromCgus(
     noCache: Bool
 ): Result (Bool, List String) String = {
     let rtArchive = resolveRuntimeArchive(rtOverrideOpt)?;
-    let ccBin = resolveNativeCc();
+    let ccBin = resolveNativeCcBin();
     let envPfx = nativeEnvPrefix();
     let targetArchFlag = nativeTargetFlag();
     let sysLibs = nativeSysLibs();
@@ -3205,7 +3424,12 @@ def serializeProjGraphForKey(rootSpec: PkgSpec, extSpecs: List PkgSpec, tc: Targ
     while (match cellGet(cu) { Nil -> false, _ -> true }) {
         match cellGet(cu) {
             Cons(u, ru) -> {
+                let uBin = resolveCompilerBin(if (strLen(u.nuCompiler) > 0) u.nuCompiler else resolveNativeCc());
                 bufPushStr(b, u.nuCompiler);
+                bufPushByte(b, 64);
+                bufPushStr(b, uBin);
+                bufPushByte(b, 64);
+                bufPushStr(b, fileIdentityOrEmpty(uBin));
                 bufPushByte(b, 58);
                 bufPushStr(b, strJoin(u.nuFlags, ","));
                 bufPushByte(b, 58);
@@ -3229,7 +3453,7 @@ def makeCompileCallbacks(debugInfo: Bool, optLevel: String, singleCgu: Bool, noC
         let projKey = strSlice(
             sha256Hex(
                 "proj-native-v5|" + scriptCompilerFingerprint(rtArchive)
-                + "|" + resolveNativeCc()
+                + "|" + resolveNativeCcBin() + "|" + fileIdentityOrEmpty(resolveNativeCcBin())
                 + "|O" + effOpt
                 + "|dbg" + (if (debugInfo) "1" else "0")
                 + "|contracts:" + cellGet(gContractMode) + "|vopt:" + (if (cellGet(gVerifiedOpt)) "1" else "0")
@@ -3368,6 +3592,79 @@ def makeCompileCallbacks(debugInfo: Bool, optLevel: String, singleCgu: Bool, noC
     },
 }
 
+def resolveExecOnPath(prog: String): String =
+    if (strContains(prog, "/") || strContains(prog, "\\")) prog
+    else match getEnv("PATH") {
+        None -> prog,
+        Some(pathEnv) -> {
+            let isWin = currentHostOs() == "windows";
+            let sep = if (isWin) ';' else ':';
+            let dirs = strSplitChar(pathEnv, sep);
+            let found: Cell (Option String) = cellNew(None);
+            let cur = cellNew(dirs);
+            while (match cellGet(found) { None -> true, Some(_) -> false } && match cellGet(cur) { Nil -> false, _ -> true }) {
+                match cellGet(cur) {
+                    Cons(d, r) -> {
+                        let dRaw = if (strLen(d) == 0) (if (isWin) "" else ".") else d;
+                        if (strLen(dRaw) > 0) {
+                            let dEff = resolvePreservingSymlinkName(dRaw);
+                            let cand = pathJoin(dEff, prog);
+                            if (isWin) {
+                                if (strContains(prog, ".")) {
+                                    if (c_is_executable(cand) != 0) cellSet(found, Some(cand)) else ()
+                                } else {
+                                    if (c_is_executable(cand + ".exe") != 0) cellSet(found, Some(cand + ".exe")) else ()
+                                }
+                            } else {
+                                if (c_is_executable(cand) != 0) cellSet(found, Some(cand)) else ()
+                            }
+                        } else ();
+                        cellSet(cur, r)
+                    },
+                    Nil -> (),
+                }
+            };
+            match cellGet(found) { Some(p) -> p, None -> prog }
+        },
+    }
+
+def envOrEmpty(name: String): String = match getEnv(name) {
+    Some(v) -> v,
+    None -> "",
+}
+
+def splitEnvPathDirs(name: String): List String = {
+    let raw = envOrEmpty(name);
+    if (strLen(raw) == 0) Nil
+    else {
+        let sep = if (currentHostOs() == "windows") ';' else ':';
+        let parts = strSplitChar(raw, sep);
+        let outRev = cellNew(Nil);
+        let cur = cellNew(parts);
+        while (match cellGet(cur) { Nil -> false, _ -> true }) {
+            match cellGet(cur) {
+                Cons(d, r) -> {
+                    if (strLen(d) > 0) cellSet(outRev, Cons(d, cellGet(outRev))) else ();
+                    cellSet(cur, r)
+                },
+                Nil -> (),
+            }
+        };
+        listRev(cellGet(outRev))
+    }
+}
+
+def fileIdentityOrEmpty(path: String): String = match c_file_identity(path) {
+    None -> "",
+    Some(p) -> {
+        let b = bufNew();
+        bufPushStr(b, ptrToString(p));
+        let s = bufToString(b);
+        c_free_geisha(p);
+        s
+    },
+}
+
 def scriptCompilerFingerprint(rtArchive: String): String = {
     let exePath = match c_exe_path() {
         None -> argAt(0),
@@ -3375,9 +3672,24 @@ def scriptCompilerFingerprint(rtArchive: String): String = {
     };
     let exeSz = i64ToStr(c_file_size(exePath));
     let exeMt = i64ToStr(c_file_mtime_ms(exePath));
+    let exeId = fileIdentityOrEmpty(exePath);
     let rtSz = i64ToStr(c_file_size(rtArchive));
     let rtMt = i64ToStr(c_file_mtime_ms(rtArchive));
-    "geisha-script-v2|" + exePath + "|" + exeSz + "|" + exeMt + "|" + rtArchive + "|" + rtSz + "|" + rtMt
+    let rtId = fileIdentityOrEmpty(rtArchive);
+    let ccProg = resolveNativeCcBin();
+    let ccSzNum = c_file_size(ccProg);
+    let ccSz = i64ToStr(ccSzNum);
+    let ccMt = i64ToStr(c_file_mtime_ms(ccProg));
+    let ccId = fileIdentityOrEmpty(ccProg);
+    let ccHash = if (fileExists(ccProg) && !isDir(ccProg) && ccSzNum >= intToI64(0) && ccSzNum <= intToI64(1048576)) sha256FileOrMissing(ccProg) else absPath(ccProg);
+    "geisha-script-v5|" + exePath + "|" + exeSz + "|" + exeMt + "|" + exeId + "|" + rtArchive + "|" + rtSz + "|" + rtMt + "|" + rtId + "|" + ccProg + "|" + ccSz + "|" + ccMt + "|" + ccId + "|" + ccHash
+    + "|cpath=" + envOrEmpty("CPATH")
+    + "|cinc=" + envOrEmpty("C_INCLUDE_PATH")
+    + "|cxxinc=" + envOrEmpty("CPLUS_INCLUDE_PATH")
+    + "|objcinc=" + envOrEmpty("OBJC_INCLUDE_PATH")
+    + "|libpath=" + envOrEmpty("LIBRARY_PATH")
+    + "|sdk=" + envOrEmpty("SDKROOT")
+    + "|macos=" + envOrEmpty("MACOSX_DEPLOYMENT_TARGET")
 }
 
 def formatProjectOutStamp(projKey: String, outBin: String): String =
@@ -3536,6 +3848,124 @@ def writeScriptDeps(depsPath: String, skipPath: String): Result Void String = {
     writeFile(depsPath, bufToString(out))
 }
 
+extern "gs_sys_fopen" def c_script_fopen(path: String, mode: String): Option Ptr
+extern "fread" def c_script_fread(buf: Ptr, size: Int64, nitems: Int64, fp: Ptr): Int64
+extern "fclose" def c_script_fclose(fp: Ptr): Int
+
+def sha256FileBinary(path: String): Option String =
+    match c_script_fopen(path, "rb") {
+        None -> None,
+        Some(fp) -> {
+            let ctx = sha256New();
+            let chunkCap = 16384;
+            let buf = ptrAllocBytes(chunkCap);
+            let reading = cellNew(true);
+            while (cellGet(reading)) {
+                let got = i64ToInt(c_script_fread(buf, intToI64(1), intToI64(chunkCap), fp));
+                if (got <= 0) {
+                    cellSet(reading, false)
+                } else {
+                    let i = cellNew(0);
+                    while (cellGet(i) < got) {
+                        sha256UpdateByte(ctx, ptrByteAt(buf, cellGet(i)));
+                        cellSet(i, cellGet(i) + 1)
+                    }
+                }
+            };
+            let _ = c_script_fclose(fp);
+            Some(sha256FinishHex(ctx))
+        },
+    }
+
+def writeVersionedScriptDeps(tmpDeps: String, skipPath: String): Result String String = {
+    let seen: Cell (List String) = cellNew(Nil);
+    let out = bufNew();
+    let files = diagRegisteredFiles();
+    let n = vecLen(files);
+    let i = cellNew(0);
+    while (cellGet(i) < n) {
+        let sf = vecGetOr(files, cellGet(i), MkSourceFile { sfPath: "", sfContent: "" });
+        if (sf.sfPath != skipPath && sf.sfPath != "<eval>" && strLen(sf.sfPath) > 0 && fileExists(sf.sfPath) && !ast.listContainsStr(cellGet(seen), sf.sfPath)) {
+            cellSet(seen, Cons(sf.sfPath, cellGet(seen)));
+            bufPushStr(out, sha256Hex(sf.sfContent));
+            bufPushByte(out, 9);
+            bufPushStr(out, sf.sfPath);
+            bufPushByte(out, 10)
+        } else ();
+        cellSet(i, cellGet(i) + 1)
+    };
+    let cn = cellNew(cellGet(gLastNativeDepPaths));
+    while (match cellGet(cn) { Nil -> false, _ -> true }) {
+        match cellGet(cn) {
+            Cons(dp, r) -> {
+                if (strLen(dp) > 0 && fileExists(dp) && !ast.listContainsStr(cellGet(seen), dp)) {
+                    match sha256FileBinary(dp) {
+                        Some(h) -> {
+                            cellSet(seen, Cons(dp, cellGet(seen)));
+                            bufPushStr(out, h);
+                            bufPushByte(out, 9);
+                            bufPushStr(out, dp);
+                            bufPushByte(out, 10)
+                        },
+                        None -> (),
+                    }
+                } else ();
+                cellSet(cn, r)
+            },
+            Nil -> (),
+        }
+    };
+    let body = bufToString(out);
+    let seq = cellGet(gWatchBinSeq);
+    cellSet(gWatchBinSeq, seq + 1);
+    let ver = strSlice(sha256Hex(body), 0, 12) + "_" + intToStr(c_getpid()) + "_" + intToStr(seq);
+    writeFile(tmpDeps, "V\t" + ver + "\n" + body)?;
+    Ok(ver)
+}
+
+def resolveCachedScriptBin(cacheDir: String, stem: String, depsPath: String): Option String =
+    match readFile(depsPath) {
+        Err(_) -> None,
+        Ok(content) -> match strSplitChar(content, '\n') {
+            Cons(hdr, restLines) if (strStartsWith(hdr, "V\t") && strLen(hdr) > 2) -> {
+                let ver = strSlice(hdr, 2, strLen(hdr));
+                let verBin = pathJoin(cacheDir, stem + ".v" + ver + hostExeExt());
+                if (!fileExists(verBin)) None
+                else {
+                    let cur = cellNew(restLines);
+                    let ok = cellNew(true);
+                    while (cellGet(ok) && match cellGet(cur) { Nil -> false, _ -> true }) {
+                        match cellGet(cur) {
+                            Cons(line, r) -> {
+                                if (strLen(line) > 0) {
+                                    match strIndexOfByte(line, 9, 0) {
+                                        Some(tabIdx) if (tabIdx > 0 && tabIdx + 1 < strLen(line)) -> {
+                                            let expSha = strSlice(line, 0, tabIdx);
+                                            let depPath = strSlice(line, tabIdx + 1, strLen(line));
+                                            match sha256FileBinary(depPath) {
+                                                Some(gotSha) ->
+                                                    if (gotSha != expSha) cellSet(ok, false) else (),
+                                                None -> cellSet(ok, false),
+                                            }
+                                        },
+                                        _ -> cellSet(ok, false),
+                                    }
+                                } else ();
+                                cellSet(cur, r)
+                            },
+                            Nil -> (),
+                        }
+                    };
+                    if (cellGet(ok)) {
+                        let _ = c_touch_file(verBin);
+                        Some(verBin)
+                    } else None
+                }
+            },
+            _ -> None,
+        },
+    }
+
 def execCachedScriptBin(binPath: String, appArgs: List String): Int =
     runHostProc(binPath, appArgs, Nil)
 
@@ -3554,128 +3984,1644 @@ def emptyPlainTargetCfg(): TargetCfg = MkTargetCfg {
     tcEmitDts: true,
 }
 
+def mergeMtimePairs(a: List (Int64, String), b: List (Int64, String)): List (Int64, String) = {
+    let outRev = cellNew(Nil);
+    let ca = cellNew(a);
+    let cb = cellNew(b);
+    while (match (cellGet(ca), cellGet(cb)) { (Cons(_, _), Cons(_, _)) -> true, _ -> false }) {
+        match (cellGet(ca), cellGet(cb)) {
+            (Cons((ta, pa), ra), Cons((tb, pb), rb)) ->
+                if (ta <= tb) {
+                    cellSet(outRev, Cons((ta, pa), cellGet(outRev)));
+                    cellSet(ca, ra)
+                } else {
+                    cellSet(outRev, Cons((tb, pb), cellGet(outRev)));
+                    cellSet(cb, rb)
+                },
+            _ -> (),
+        }
+    };
+    let rem = match cellGet(ca) { Nil -> cellGet(cb), xs -> xs };
+    listAppend(listRev(cellGet(outRev)), rem)
+}
+
+def splitMtimePairs(xs: List (Int64, String)): (List (Int64, String), List (Int64, String)) = {
+    let left = cellNew(Nil);
+    let right = cellNew(Nil);
+    let cur = cellNew(xs);
+    let toggle = cellNew(true);
+    while (match cellGet(cur) { Nil -> false, _ -> true }) {
+        match cellGet(cur) {
+            Cons(h, t) -> {
+                if (cellGet(toggle)) cellSet(left, Cons(h, cellGet(left)))
+                else cellSet(right, Cons(h, cellGet(right)));
+                cellSet(toggle, !cellGet(toggle));
+                cellSet(cur, t)
+            },
+            Nil -> (),
+        }
+    };
+    (cellGet(left), cellGet(right))
+}
+
+def sortMtimePairs(xs: List (Int64, String)): List (Int64, String) = match xs {
+    Nil -> Nil,
+    Cons(_, Nil) -> xs,
+    _ -> {
+        let (l, r) = splitMtimePairs(xs);
+        mergeMtimePairs(sortMtimePairs(l), sortMtimePairs(r))
+    },
+}
+
+def scriptCacheMaxEntries(): Int =
+    match getEnv("GEISHA_SCRIPT_CACHE_MAX") {
+        Some(raw) -> match parseInt(raw) {
+            Ok(n) if (n >= 0) -> n,
+            _ -> 256,
+        },
+        None -> 256,
+    }
+
+def isCachedScriptBinaryName(nm: String): Bool =
+    (strStartsWith(nm, "s_") || strStartsWith(nm, "e_"))
+    && !strEndsWith(nm, ".deps")
+    && !strEndsWith(nm, ".dSYM")
+    && !strContains(nm, ".tmp.")
+
+def maybeRemoveDepsForEvictedBin(cacheDir: String, binFull: String): Void = {
+    let bn = pathBasename(binFull);
+    match strIndexOfByte(bn, 46, 0) {
+        Some(dotIdx) if (dotIdx + 2 < strLen(bn) && strByteAt(bn, dotIdx + 1) == 118) -> {
+            let stem = strSlice(bn, 0, dotIdx);
+            let ext = hostExeExt();
+            let verEnd = if (strLen(ext) > 0 && strEndsWith(bn, ext)) strLen(bn) - strLen(ext) else strLen(bn);
+            let ver = strSlice(bn, dotIdx + 2, verEnd);
+            let depsPath = pathJoin(cacheDir, stem + ext + ".deps");
+            match readFile(depsPath) {
+                Ok(content) ->
+                    if (strStartsWith(content, "V\t" + ver + "\n")) {
+                        let _ = removeFile(depsPath);
+                        ()
+                    } else (),
+                Err(_) -> (),
+            }
+        },
+        _ -> {
+            let _ = removeFile(binFull + ".deps");
+            ()
+        },
+    }
+}
+
+def evictScriptCacheIfNeeded(cacheDir: String, keepPath: String): Void = {
+    let maxEntries = scriptCacheMaxEntries();
+    if (maxEntries <= 0) ()
+    else match readDir(cacheDir) {
+        Err(_) -> (),
+        Ok(entries) -> {
+            let bins = cellNew(Nil);
+            let count = cellNew(0);
+            let cur = cellNew(entries);
+            while (match cellGet(cur) { Nil -> false, _ -> true }) {
+                match cellGet(cur) {
+                    Cons(nm, r) -> {
+                        if (strContains(nm, ".tmp.")) {
+                            let full = pathJoin(cacheDir, nm);
+                            let mt = c_file_mtime_ms(full);
+                            let nowMs = c_now_ms();
+                            if (mt > intToI64(0) && nowMs - mt > intToI64(86400000)) {
+                                if (c_lstat_kind(full) == 2) { let _ = removeDirAll(full); () }
+                                else { let _ = removeFile(full); () }
+                            } else ()
+                        } else if (isCachedScriptBinaryName(nm)) {
+                            let full = pathJoin(cacheDir, nm);
+                            let mt = c_file_mtime_ms(full);
+                            cellSet(bins, Cons((mt, full), cellGet(bins)));
+                            cellSet(count, cellGet(count) + 1)
+                        } else ();
+                        cellSet(cur, r)
+                    },
+                    Nil -> (),
+                }
+            };
+            let total = cellGet(count);
+            if (total > maxEntries) {
+                let rawKeep = (maxEntries * 3) / 4;
+                let targetKeep = if (rawKeep < 1) 1 else rawKeep;
+                let toDelete = total - targetKeep;
+                let sorted = sortMtimePairs(cellGet(bins));
+                let rem = cellNew(toDelete);
+                let cs = cellNew(sorted);
+                while (cellGet(rem) > 0 && match cellGet(cs) { Nil -> false, _ -> true }) {
+                    match cellGet(cs) {
+                        Cons((_, full), rest) -> {
+                            if (full != keepPath) {
+                                let _ = removeFile(full);
+                                maybeRemoveDepsForEvictedBin(cacheDir, full);
+                                if (currentHostOs() == "macos" && c_lstat_kind(full + ".dSYM") == 2) {
+                                    let _ = removeDirAll(full + ".dSYM");
+                                    ()
+                                } else ();
+                                cellSet(rem, cellGet(rem) - 1)
+                            } else ();
+                            cellSet(cs, rest)
+                        },
+                        Nil -> (),
+                    }
+                }
+            } else ()
+        },
+    }
+}
+
+def dirStatsRec(dir: String, filesOut: Cell Int, bytesOut: Cell Int64): Void =
+    match readDir(dir) {
+        Err(_) -> (),
+        Ok(entries) -> {
+            let cur = cellNew(entries);
+            while (match cellGet(cur) { Nil -> false, _ -> true }) {
+                match cellGet(cur) {
+                    Cons(nm, r) -> {
+                        let full = pathJoin(dir, nm);
+                        let kind = c_lstat_kind(full);
+                        if (kind == 2) {
+                            dirStatsRec(full, filesOut, bytesOut)
+                        } else if (kind == 1) {
+                            let sz = c_file_size(full);
+                            cellSet(filesOut, cellGet(filesOut) + 1);
+                            if (sz > intToI64(0)) cellSet(bytesOut, cellGet(bytesOut) + sz) else ()
+                        } else ();
+                        cellSet(cur, r)
+                    },
+                    Nil -> (),
+                }
+            }
+        },
+    }
+
+def formatByteSize(bytes: Int64): String =
+    if (bytes >= intToI64(1048576)) {
+        let mb10 = (bytes * intToI64(10)) / intToI64(1048576);
+        i64ToStr(mb10 / intToI64(10)) + "." + i64ToStr(mb10 % intToI64(10)) + " MB"
+    } else if (bytes >= intToI64(1024)) {
+        i64ToStr(bytes / intToI64(1024)) + " KB"
+    } else {
+        i64ToStr(bytes) + " B"
+    }
+
+def cmdCache(args: List String): Result Int String = {
+    let baseDir = defaultGlobalCacheDir();
+    let mode = match args {
+        Nil -> "status",
+        Cons("status", _) -> "status",
+        Cons("clean", _) -> "clean",
+        Cons(other, _) -> "bad:" + other,
+    };
+    if (mode == "status") {
+        let buckets = ["scripts", "cgu", "native", "proj", "p"];
+        let totalFiles = cellNew(0);
+        let totalBytes = cellNew(intToI64(0));
+        printLn("Geisha cache (" + baseDir + "):");
+        let cb = cellNew(buckets);
+        while (match cellGet(cb) { Nil -> false, _ -> true }) {
+            match cellGet(cb) {
+                Cons(b, r) -> {
+                    let dir = pathJoin(baseDir, b);
+                    let fc = cellNew(0);
+                    let bc = cellNew(intToI64(0));
+                    if (c_lstat_kind(dir) == 2) dirStatsRec(dir, fc, bc) else ();
+                    cellSet(totalFiles, cellGet(totalFiles) + cellGet(fc));
+                    cellSet(totalBytes, cellGet(totalBytes) + cellGet(bc));
+                    printLn("  " + b + ": " + intToStr(cellGet(fc)) + " files, " + formatByteSize(cellGet(bc)));
+                    cellSet(cb, r)
+                },
+                Nil -> (),
+            }
+        };
+        printLn("  total: " + intToStr(cellGet(totalFiles)) + " files, " + formatByteSize(cellGet(totalBytes)));
+        Ok(0)
+    } else if (mode == "clean") {
+        let cleanFlags = match args { Cons(_, rest) -> rest, Nil -> Nil };
+        let selScripts = cellNew(false);
+        let selCgu = cellNew(false);
+        let selNative = cellNew(false);
+        let selProj = cellNew(false);
+        let selPkgs = cellNew(false);
+        let anyExplicit = cellNew(false);
+        let badOpt: Cell (Option String) = cellNew(None);
+        let cf = cellNew(cleanFlags);
+        while (match cellGet(cf) { Nil -> false, _ -> match cellGet(badOpt) { None -> true, Some(_) -> false } }) {
+            match cellGet(cf) {
+                Cons(fl, r) -> {
+                    if (fl == "--scripts") { cellSet(selScripts, true); cellSet(anyExplicit, true) }
+                    else if (fl == "--cgu") { cellSet(selCgu, true); cellSet(anyExplicit, true) }
+                    else if (fl == "--native") { cellSet(selNative, true); cellSet(anyExplicit, true) }
+                    else if (fl == "--proj") { cellSet(selProj, true); cellSet(anyExplicit, true) }
+                    else if (fl == "--packages") { cellSet(selPkgs, true); cellSet(anyExplicit, true) }
+                    else if (fl == "--all") {
+                        cellSet(selScripts, true); cellSet(selCgu, true); cellSet(selNative, true);
+                        cellSet(selProj, true); cellSet(selPkgs, true); cellSet(anyExplicit, true)
+                    } else {
+                        cellSet(badOpt, Some("unknown cache clean option: '" + fl + "' (expected --scripts|--cgu|--native|--proj|--packages|--all)"))
+                    };
+                    cellSet(cf, r)
+                },
+                Nil -> (),
+            }
+        };
+        match cellGet(badOpt) {
+            Some(e) -> Err(e),
+            None -> {
+                if (!cellGet(anyExplicit)) {
+                    cellSet(selScripts, true);
+                    cellSet(selCgu, true);
+                    cellSet(selNative, true);
+                    cellSet(selProj, true)
+                } else ();
+                let targets = cellNew(Nil);
+                if (cellGet(selScripts)) cellSet(targets, listAppend(cellGet(targets), ["scripts"])) else ();
+                if (cellGet(selCgu)) cellSet(targets, listAppend(cellGet(targets), ["cgu"])) else ();
+                if (cellGet(selNative)) cellSet(targets, listAppend(cellGet(targets), ["native"])) else ();
+                if (cellGet(selProj)) cellSet(targets, listAppend(cellGet(targets), ["proj"])) else ();
+                if (cellGet(selPkgs)) cellSet(targets, listAppend(cellGet(targets), ["p"])) else ();
+                let freedFiles = cellNew(0);
+                let freedBytes = cellNew(intToI64(0));
+                let cleanErr: Cell (Option String) = cellNew(None);
+                let ct = cellNew(cellGet(targets));
+                while (match cellGet(ct) { Nil -> false, _ -> match cellGet(cleanErr) { None -> true, Some(_) -> false } }) {
+                    match cellGet(ct) {
+                        Cons(b, r) -> {
+                            let dir = pathJoin(baseDir, b);
+                            if (c_lstat_kind(dir) == 2) {
+                                let fc = cellNew(0);
+                                let bc = cellNew(intToI64(0));
+                                dirStatsRec(dir, fc, bc);
+                                if (removeDirAll(dir)) {
+                                    cellSet(freedFiles, cellGet(freedFiles) + cellGet(fc));
+                                    cellSet(freedBytes, cellGet(freedBytes) + cellGet(bc))
+                                } else {
+                                    cellSet(cleanErr, Some("failed to clean cache directory '" + dir + "'"))
+                                }
+                            } else ();
+                            cellSet(ct, r)
+                        },
+                        Nil -> (),
+                    }
+                };
+                match cellGet(cleanErr) {
+                    Some(e) -> Err(e),
+                    None -> {
+                        printLn("Cleaned " + intToStr(cellGet(freedFiles)) + " file(s) (" + formatByteSize(cellGet(freedBytes)) + ").");
+                        Ok(0)
+                    },
+                }
+            },
+        }
+    } else {
+        Err("unknown cache action '" + strSlice(mode, 4, strLen(mode)) + "' (usage: geisha cache [status | clean [--scripts|--cgu|--native|--proj|--packages|--all]])")
+    }
+}
+
+def scriptCliFlagsFingerprint(opts: CliOpts): String = {
+    let b = bufNew();
+    match opts.optSrcRoot {
+        Some(sr) -> bufPushStr(b, "S:" + sr + "\n"),
+        None -> (),
+    };
+    let cp = cellNew(opts.optPkgFlags);
+    while (match cellGet(cp) { Nil -> false, _ -> true }) {
+        match cellGet(cp) {
+            Cons((id, dir), r) -> {
+                bufPushStr(b, "P:" + id + "=" + dir + "\n");
+                cellSet(cp, r)
+            },
+            Nil -> (),
+        }
+    };
+    let cd = cellNew(opts.optDepFlags);
+    while (match cellGet(cd) { Nil -> false, _ -> true }) {
+        match cellGet(cd) {
+            Cons((fromId, al, toId), r) -> {
+                bufPushStr(b, "D:" + fromId + ":" + al + "=" + toId + "\n");
+                cellSet(cd, r)
+            },
+            Nil -> (),
+        }
+    };
+    let cl = cellNew(opts.optLibPaths);
+    while (match cellGet(cl) { Nil -> false, _ -> true }) {
+        match cellGet(cl) {
+            Cons(lp, r) -> {
+                bufPushStr(b, "L:" + lp + "\n");
+                cellSet(cl, r)
+            },
+            Nil -> (),
+        }
+    };
+    bufToString(b)
+}
+
+def extractIncludeDirsFromFlags(flags: List String): List String = {
+    let outRev = cellNew(Nil);
+    let cur = cellNew(flags);
+    while (match cellGet(cur) { Nil -> false, _ -> true }) {
+        match cellGet(cur) {
+            Cons(fl, r) -> {
+                if (fl == "-I" || fl == "-isystem" || fl == "-iquote" || fl == "-idirafter") {
+                    match r {
+                        Cons(d, r2) -> { cellSet(outRev, Cons(d, cellGet(outRev))); cellSet(cur, r2) },
+                        Nil -> cellSet(cur, Nil),
+                    }
+                } else if (strStartsWith(fl, "-I") && strLen(fl) > 2) {
+                    cellSet(outRev, Cons(strSlice(fl, 2, strLen(fl)), cellGet(outRev)));
+                    cellSet(cur, r)
+                } else if (strStartsWith(fl, "-isystem") && strLen(fl) > 8) {
+                    cellSet(outRev, Cons(strSlice(fl, 8, strLen(fl)), cellGet(outRev)));
+                    cellSet(cur, r)
+                } else if (strStartsWith(fl, "-iquote") && strLen(fl) > 7) {
+                    cellSet(outRev, Cons(strSlice(fl, 7, strLen(fl)), cellGet(outRev)));
+                    cellSet(cur, r)
+                } else if (strStartsWith(fl, "-idirafter") && strLen(fl) > 10) {
+                    cellSet(outRev, Cons(strSlice(fl, 10, strLen(fl)), cellGet(outRev)));
+                    cellSet(cur, r)
+                } else {
+                    cellSet(cur, r)
+                }
+            },
+            Nil -> (),
+        }
+    };
+    listRev(cellGet(outRev))
+}
+
+def resolveHeaderInIncDirs(hdr: String, incDirs: List String): Option String = {
+    let found: Cell (Option String) = cellNew(None);
+    let cur = cellNew(incDirs);
+    while (match cellGet(cur) { Nil -> false, _ -> match cellGet(found) { None -> true, Some(_) -> false } }) {
+        match cellGet(cur) {
+            Cons(d, r) -> {
+                let cand = pathJoin(d, hdr);
+                if (fileExists(cand)) cellSet(found, Some(cand)) else ();
+                cellSet(cur, r)
+            },
+            Nil -> (),
+        }
+    };
+    cellGet(found)
+}
+
+def resolveLocalHeader(srcFile: String, hdr: String, incDirs: List String): Option String = {
+    let rel1 = pathJoin(pathDirname(srcFile), hdr);
+    if (fileExists(rel1)) Some(rel1)
+    else resolveHeaderInIncDirs(hdr, incDirs)
+}
+
+def hashCFileAndHeaders(
+    path: String,
+    incDirs: List String,
+    visited: Cell (List String),
+    outBuf: std.buf.StringBuf
+): Void =
+    if (ast.listContainsStr(cellGet(visited), path)) ()
+    else {
+        cellSet(visited, Cons(path, cellGet(visited)));
+        match readFile(path) {
+            Err(_) -> bufPushStr(outBuf, "C:" + path + "=missing\n"),
+            Ok(bytes) -> {
+                bufPushStr(outBuf, "C:" + path + "=" + sha256Hex(bytes) + "\n");
+                let lines = strSplitChar(bytes, '\n');
+                let cl = cellNew(lines);
+                while (match cellGet(cl) { Nil -> false, _ -> true }) {
+                    match cellGet(cl) {
+                        Cons(ln, rl) -> {
+                            let tr = std.str.strTrim(ln);
+                            if (strStartsWith(tr, "#")) {
+                                let afterHash = std.str.strTrim(strSlice(tr, 1, strLen(tr)));
+                                if (strStartsWith(afterHash, "include")) {
+                                    let rest = std.str.strTrim(strSlice(afterHash, 7, strLen(afterHash)));
+                                    if (strStartsWith(rest, "\"")) {
+                                        match strIndexOfByte(rest, 34, 1) {
+                                            Some(endQ) if (endQ > 1) -> {
+                                                let hdr = strSlice(rest, 1, endQ);
+                                                match resolveLocalHeader(path, hdr, incDirs) {
+                                                    Some(hp) -> hashCFileAndHeaders(hp, incDirs, visited, outBuf),
+                                                    None -> (),
+                                                }
+                                            },
+                                            _ -> (),
+                                        }
+                                    } else if (strStartsWith(rest, "<")) {
+                                        match strIndexOfByte(rest, 62, 1) {
+                                            Some(endA) if (endA > 1) -> {
+                                                let hdr = strSlice(rest, 1, endA);
+                                                match resolveHeaderInIncDirs(hdr, incDirs) {
+                                                    Some(hp) -> hashCFileAndHeaders(hp, incDirs, visited, outBuf),
+                                                    None -> (),
+                                                }
+                                            },
+                                            _ -> (),
+                                        }
+                                    } else ()
+                                } else ()
+                            } else ();
+                            cellSet(cl, rl)
+                        },
+                        Nil -> (),
+                    }
+                }
+            },
+        }
+    }
+
+def isUnderSkipRoot(path: String, skipRoot: String): Bool = {
+    if (strLen(skipRoot) == 0) false
+    else {
+        let ap = absPath(path);
+        ap == skipRoot
+        || strStartsWith(ap, skipRoot + "/")
+        || strStartsWith(ap, skipRoot + "\\")
+    }
+}
+
+def fingerprintHeaderDirRec(d: String, skipRoot: String, out: std.buf.StringBuf, depth: Int): Void =
+    if (depth > 16 || isUnderSkipRoot(d, skipRoot)) ()
+    else match readDir(d) {
+        Ok(entries) -> {
+            let ce = cellNew(sortUniqueStrings(entries));
+            while (match cellGet(ce) { Nil -> false, _ -> true }) {
+                match cellGet(ce) {
+                    Cons(nm, re) -> {
+                        if (nm != "." && nm != ".." && !strStartsWith(nm, ".")) {
+                            let full = pathJoin(d, nm);
+                            if (isUnderSkipRoot(full, skipRoot)) ()
+                            else if (isDir(full)) {
+                                fingerprintHeaderDirRec(full, skipRoot, out, depth + 1)
+                            } else if (fileExists(full)) {
+                                bufPushStr(out, "HD:" + full + "\n")
+                            } else ()
+                        } else ();
+                        cellSet(ce, re)
+                    },
+                    Nil -> (),
+                }
+            }
+        },
+        Err(_) -> (),
+    }
+
+def fingerprintHeaderDirs(incDirs: List String, out: std.buf.StringBuf): Void = {
+    let skipRoot = absPath(geishaHomeDir());
+    let seen: Cell (List String) = cellNew(Nil);
+    let cur = cellNew(incDirs);
+    while (match cellGet(cur) { Nil -> false, _ -> true }) {
+        match cellGet(cur) {
+            Cons(d, r) -> {
+                let ad = absPath(d);
+                if (!ast.listContainsStr(cellGet(seen), ad)) {
+                    cellSet(seen, Cons(ad, cellGet(seen)));
+                    fingerprintHeaderDirRec(d, skipRoot, out, 0)
+                } else ();
+                cellSet(cur, r)
+            },
+            Nil -> (),
+        }
+    }
+}
+
+def collectSourceDirs(paths: List String): List String = {
+    let outRev = cellNew(Nil);
+    let cur = cellNew(paths);
+    while (match cellGet(cur) { Nil -> false, _ -> true }) {
+        match cellGet(cur) {
+            Cons(p, r) -> {
+                let dir = pathDirname(p);
+                let d = if (strLen(dir) == 0) "." else dir;
+                cellSet(outRev, Cons(d, cellGet(outRev)));
+                cellSet(cur, r)
+            },
+            Nil -> (),
+        }
+    };
+    listRev(cellGet(outRev))
+}
+
+def sha256FileOrMissing(path: String): String = match sha256FileBinary(path) {
+    Some(h) -> h,
+    None -> "missing",
+}
+
+def listContainsAbsPath(paths: List String, targetAbs: String): Bool = match paths {
+    Nil -> false,
+    Cons(p, r) -> if (absPath(p) == targetAbs) true else listContainsAbsPath(r, targetAbs),
+}
+
+def splitWhitespaceTokens(s: String): List String = {
+    let n = strLen(s);
+    let i = cellNew(0);
+    let outRev = cellNew(Nil);
+    while (cellGet(i) < n) {
+        while (cellGet(i) < n && (strByteAt(s, cellGet(i)) == 32 || strByteAt(s, cellGet(i)) == 9 || strByteAt(s, cellGet(i)) == 10 || strByteAt(s, cellGet(i)) == 13)) {
+            cellSet(i, cellGet(i) + 1)
+        };
+        let start = cellGet(i);
+        while (cellGet(i) < n && strByteAt(s, cellGet(i)) != 32 && strByteAt(s, cellGet(i)) != 9 && strByteAt(s, cellGet(i)) != 10 && strByteAt(s, cellGet(i)) != 13) {
+            cellSet(i, cellGet(i) + 1)
+        };
+        let endIdx = cellGet(i);
+        if (endIdx > start) cellSet(outRev, Cons(strSlice(s, start, endIdx), cellGet(outRev))) else ()
+    };
+    listRev(cellGet(outRev))
+}
+
+def expandResponseFlags(flags: List String, outBuf: std.buf.StringBuf, depth: Int): (List String, Bool) =
+    if (depth > 8) (Nil, false)
+    else {
+        let outRev = cellNew(Nil);
+        let ok = cellNew(true);
+        let cur = cellNew(flags);
+        while (cellGet(ok) && match cellGet(cur) { Nil -> false, _ -> true }) {
+            match cellGet(cur) {
+                Cons(fl, r) -> {
+                    if (strStartsWith(fl, "@") && strLen(fl) > 1) {
+                        let rspPath = strSlice(fl, 1, strLen(fl));
+                        match readFile(rspPath) {
+                            Err(_) -> cellSet(ok, false),
+                            Ok(raw) -> {
+                                if (strContains(raw, "\"") || strContains(raw, "'") || strContains(raw, "\\")) {
+                                    cellSet(ok, false)
+                                } else {
+                                    bufPushStr(outBuf, "RSP:" + absPath(rspPath) + "=" + sha256FileOrMissing(rspPath) + "\n");
+                                    let (subToks, subOk) = expandResponseFlags(splitWhitespaceTokens(raw), outBuf, depth + 1);
+                                    if (!subOk) cellSet(ok, false)
+                                    else {
+                                        let cs = cellNew(subToks);
+                                        while (match cellGet(cs) { Nil -> false, _ -> true }) {
+                                            match cellGet(cs) {
+                                                Cons(t, rt) -> { cellSet(outRev, Cons(t, cellGet(outRev))); cellSet(cs, rt) },
+                                                Nil -> (),
+                                            }
+                                        }
+                                    }
+                                }
+                            },
+                        }
+                    } else {
+                        cellSet(outRev, Cons(fl, cellGet(outRev)))
+                    };
+                    cellSet(cur, r)
+                },
+                Nil -> (),
+            }
+        };
+        if (cellGet(ok)) (listRev(cellGet(outRev)), true) else (Nil, false)
+    }
+
+def stripUserDepFlags(flags: List String): List String = {
+    let outRev = cellNew(Nil);
+    let cur = cellNew(flags);
+    while (match cellGet(cur) { Nil -> false, _ -> true }) {
+        match cellGet(cur) {
+            Cons(fl, r) -> {
+                if (fl == "-MF" || fl == "-MT" || fl == "-MQ" || fl == "-MJ" || fl == "-o" || fl == "--output") {
+                    match r {
+                        Cons(_, r2) -> cellSet(cur, r2),
+                        Nil -> cellSet(cur, Nil),
+                    }
+                } else if (
+                    fl == "-M" || fl == "-MM" || fl == "-MD" || fl == "-MMD" || fl == "-MP" || fl == "-MG"
+                    || strStartsWith(fl, "-MF") || strStartsWith(fl, "-MT") || strStartsWith(fl, "-MQ")
+                    || strStartsWith(fl, "-o") || strStartsWith(fl, "--output=")
+                ) {
+                    cellSet(cur, r)
+                } else {
+                    cellSet(outRev, Cons(fl, cellGet(outRev)));
+                    cellSet(cur, r)
+                }
+            },
+            Nil -> (),
+        }
+    };
+    listRev(cellGet(outRev))
+}
+
+def cppRawStringQuoteIdx(ppOut: String, p: Int, n: Int): Int =
+    if (p > 0 && isCIdentByte(strByteAt(ppOut, p - 1))) -1
+    else {
+        let b0 = strByteAt(ppOut, p);
+        if (b0 == 82 && p + 1 < n && strByteAt(ppOut, p + 1) == 34) p + 1
+        else if (
+            (b0 == 76 || b0 == 117 || b0 == 85)
+            && p + 2 < n && strByteAt(ppOut, p + 1) == 82 && strByteAt(ppOut, p + 2) == 34
+        ) p + 2
+        else if (
+            b0 == 117 && p + 3 < n && strByteAt(ppOut, p + 1) == 56
+            && strByteAt(ppOut, p + 2) == 82 && strByteAt(ppOut, p + 3) == 34
+        ) p + 3
+        else -1
+    }
+
+def flagsSelectAssembler(flags: List String): Bool = {
+    let cur = cellNew(flags);
+    let hit = cellNew(false);
+    while (match cellGet(cur) { Nil -> false, _ -> !cellGet(hit) }) {
+        match cellGet(cur) {
+            Cons(fl, r) -> {
+                if (fl == "-x") {
+                    match r {
+                        Cons(lang, r2) -> {
+                            if (strStartsWith(lang, "assembler")) cellSet(hit, true) else ();
+                            cellSet(cur, r2)
+                        },
+                        Nil -> cellSet(cur, Nil),
+                    }
+                } else if (strStartsWith(fl, "-xassembler")) {
+                    cellSet(hit, true);
+                    cellSet(cur, r)
+                } else cellSet(cur, r)
+            },
+            Nil -> (),
+        }
+    };
+    cellGet(hit)
+}
+
+def isSystemHeaderPath(ap: String): Bool =
+    strStartsWith(ap, "/Library/Developer/")
+    || strStartsWith(ap, "/Applications/Xcode")
+    || strStartsWith(ap, "/usr/include/")
+    || strStartsWith(ap, "/usr/lib/")
+
+def isCIdentByte(b: Int): Bool =
+    (b >= 97 && b <= 122) || (b >= 65 && b <= 90) || (b >= 48 && b <= 57) || b == 95
+
+def findByteInRange(s: String, target: Int, start: Int, endIdx: Int): Option Int = {
+    let i = cellNew(start);
+    let found: Cell (Option Int) = cellNew(None);
+    while (cellGet(i) < endIdx && match cellGet(found) { None -> true, Some(_) -> false }) {
+        if (strByteAt(s, cellGet(i)) == target) cellSet(found, Some(cellGet(i))) else ();
+        cellSet(i, cellGet(i) + 1)
+    };
+    cellGet(found)
+}
+
+/// Single-pass O(N) byte scanner over `clang -E` output (comments stripped, macros expanded).
+/// Tracks `# <line> "<file>"` linemarkers to skip system SDK headers, skips C++ raw strings
+/// `R"delim(...)delim"`, and detects inline assembly keywords (`asm`, `__asm`, `__asm__`) in O(N).
+def preprocessedHasUserInlineAsm(ppOut: String): Bool = {
+    let n = strLen(ppOut);
+    let i = cellNew(0);
+    let atLineStart = cellNew(true);
+    let inSys = cellNew(false);
+    let inStr = cellNew(false);
+    let inChar = cellNew(false);
+    let hit = cellNew(false);
+    while (cellGet(i) < n && !cellGet(hit)) {
+        let p = cellGet(i);
+        let b = strByteAt(ppOut, p);
+        if (cellGet(atLineStart) && b == 35) {
+            // Line marker `# <num> "<path>" ...` (skip `#pragma` etc. without scanning past line end)
+            let lineEnd = cellNew(p);
+            while (cellGet(lineEnd) < n && strByteAt(ppOut, cellGet(lineEnd)) != 10) {
+                cellSet(lineEnd, cellGet(lineEnd) + 1)
+            };
+            let le = cellGet(lineEnd);
+            let isLineMarker =
+                p + 2 < le
+                && strByteAt(ppOut, p + 1) == 32
+                && strByteAt(ppOut, p + 2) >= 48
+                && strByteAt(ppOut, p + 2) <= 57;
+            if (isLineMarker) {
+                match findByteInRange(ppOut, 34, p, le) {
+                    Some(q1) -> match findByteInRange(ppOut, 34, q1 + 1, le) {
+                        Some(q2) -> {
+                            let filePath = strSlice(ppOut, q1 + 1, q2);
+                            cellSet(inSys, isSystemHeaderPath(filePath))
+                        },
+                        None -> (),
+                    },
+                    None -> (),
+                }
+            } else ();
+            cellSet(i, if (le < n) le + 1 else n);
+            cellSet(atLineStart, true)
+        } else if (b == 10) {
+            cellSet(atLineStart, true);
+            cellSet(inStr, false);
+            cellSet(inChar, false);
+            cellSet(i, p + 1)
+        } else if (cellGet(inSys)) {
+            cellSet(atLineStart, false);
+            cellSet(i, p + 1)
+        } else if (cellGet(inStr)) {
+            cellSet(atLineStart, false);
+            if (b == 92 && p + 1 < n) cellSet(i, p + 2)
+            else {
+                if (b == 34) cellSet(inStr, false) else ();
+                cellSet(i, p + 1)
+            }
+        } else if (cellGet(inChar)) {
+            cellSet(atLineStart, false);
+            if (b == 92 && p + 1 < n) cellSet(i, p + 2)
+            else {
+                if (b == 39) cellSet(inChar, false) else ();
+                cellSet(i, p + 1)
+            }
+        } else if (cppRawStringQuoteIdx(ppOut, p, n) >= 0) {
+            // C++ raw string literal: R"delim(...)delim", LR"...", uR"...", UR"...", u8R"..."
+            let rawQ = cppRawStringQuoteIdx(ppOut, p, n);
+            cellSet(atLineStart, false);
+            let dStart = rawQ + 1;
+            let dEnd = cellNew(dStart);
+            while (cellGet(dEnd) < n && strByteAt(ppOut, cellGet(dEnd)) != 40 && strByteAt(ppOut, cellGet(dEnd)) != 10) {
+                cellSet(dEnd, cellGet(dEnd) + 1)
+            };
+            let de = cellGet(dEnd);
+            if (de < n && strByteAt(ppOut, de) == 40) {
+                let dlen = de - dStart;
+                let scan = cellNew(de + 1);
+                let closed = cellNew(false);
+                while (cellGet(scan) < n && !cellGet(closed)) {
+                    let sp = cellGet(scan);
+                    if (strByteAt(ppOut, sp) == 41 && sp + 1 + dlen < n && strByteAt(ppOut, sp + 1 + dlen) == 34) {
+                        let k = cellNew(0);
+                        let eq = cellNew(true);
+                        while (cellGet(k) < dlen && cellGet(eq)) {
+                            if (strByteAt(ppOut, sp + 1 + cellGet(k)) != strByteAt(ppOut, dStart + cellGet(k))) {
+                                cellSet(eq, false)
+                            } else ();
+                            cellSet(k, cellGet(k) + 1)
+                        };
+                        if (cellGet(eq)) {
+                            cellSet(scan, sp + 2 + dlen);
+                            cellSet(closed, true)
+                        } else {
+                            cellSet(scan, sp + 1)
+                        }
+                    } else {
+                        cellSet(scan, sp + 1)
+                    }
+                };
+                cellSet(i, cellGet(scan))
+            } else {
+                cellSet(inStr, true);
+                cellSet(i, rawQ + 1)
+            }
+        } else if (b == 34) {
+            cellSet(atLineStart, false);
+            cellSet(inStr, true);
+            cellSet(i, p + 1)
+        } else if (b == 39) {
+            cellSet(atLineStart, false);
+            cellSet(inChar, true);
+            cellSet(i, p + 1)
+        } else if (
+            (b >= 48 && b <= 57)
+            || (b == 46 && p + 1 < n && strByteAt(ppOut, p + 1) >= 48 && strByteAt(ppOut, p + 1) <= 57)
+        ) {
+            // C/C++ preprocessing number (pp-number), including C++14 digit separators like `1'024`, `0x1'f`
+            cellSet(atLineStart, false);
+            let e = cellNew(p + 1);
+            let keep = cellNew(true);
+            while (cellGet(e) < n && cellGet(keep)) {
+                let curIdx = cellGet(e);
+                let c = strByteAt(ppOut, curIdx);
+                let prev = strByteAt(ppOut, curIdx - 1);
+                if (
+                    isCIdentByte(c) || c == 46 || c == 39
+                    || ((c == 43 || c == 45) && (prev == 101 || prev == 69 || prev == 112 || prev == 80))
+                ) {
+                    cellSet(e, curIdx + 1)
+                } else {
+                    cellSet(keep, false)
+                }
+            };
+            cellSet(i, cellGet(e))
+        } else if (isCIdentByte(b)) {
+            cellSet(atLineStart, false);
+            let start = p;
+            let e = cellNew(p + 1);
+            while (cellGet(e) < n && isCIdentByte(strByteAt(ppOut, cellGet(e)))) {
+                cellSet(e, cellGet(e) + 1)
+            };
+            let endIdx = cellGet(e);
+            let wlen = endIdx - start;
+            if (wlen == 3) {
+                if (strByteAt(ppOut, start) == 97 && strByteAt(ppOut, start + 1) == 115 && strByteAt(ppOut, start + 2) == 109) {
+                    cellSet(hit, true)
+                } else ()
+            } else if (wlen == 5) {
+                if (
+                    strByteAt(ppOut, start) == 95 && strByteAt(ppOut, start + 1) == 95
+                    && strByteAt(ppOut, start + 2) == 97 && strByteAt(ppOut, start + 3) == 115 && strByteAt(ppOut, start + 4) == 109
+                ) {
+                    cellSet(hit, true)
+                } else ()
+            } else if (wlen == 7) {
+                if (
+                    strByteAt(ppOut, start) == 95 && strByteAt(ppOut, start + 1) == 95
+                    && strByteAt(ppOut, start + 2) == 97 && strByteAt(ppOut, start + 3) == 115 && strByteAt(ppOut, start + 4) == 109
+                    && strByteAt(ppOut, start + 5) == 95 && strByteAt(ppOut, start + 6) == 95
+                ) {
+                    cellSet(hit, true)
+                } else ()
+            } else ();
+            cellSet(i, endIdx)
+        } else {
+            if (b != 32 && b != 9 && b != 13) cellSet(atLineStart, false) else ();
+            cellSet(i, p + 1)
+        }
+    };
+    cellGet(hit)
+}
+
+def fingerprintCSourceViaPreprocessor(
+    ccBin: String,
+    flags: List String,
+    srcPath: String,
+    outBuf: std.buf.StringBuf
+): Void = {
+    if (
+        !compilerSupportsDepfile(ccBin)
+        || strEndsWith(srcPath, ".s") || strEndsWith(srcPath, ".S") || strEndsWith(srcPath, ".asm")
+        || flagsSelectAssembler(flags)
+    ) {
+        bufPushStr(outBuf, "C_UNVERIFIED:" + srcPath + "|" + i64ToStr(c_now_ms()) + "\n")
+    } else {
+        // Run the real C preprocessor (`-E`) so macros, `#include`s, and comments are resolved
+        // identically to compilation, then hash the preprocessed output and scan in O(N) for
+        // user inline assembly (`asm`/`__asm`/`__asm__`).
+        let cleanFlags = stripUserDepFlags(flags);
+        let args = concatArgLists([cleanFlags, ["-E", "-o", "-", srcPath]]);
+        let ppCmd0 = command(ccBin, args);
+        let ppCmd = match cellGet(gNativeCompileCwd) {
+            Some(d) if (strLen(d) > 0) -> sys.proc.cmdCwd(ppCmd0, d),
+            _ -> ppCmd0,
+        };
+        match procRun(ppCmd) {
+            Ok(res) -> match res.status {
+                Exited(0) -> {
+                    if (strLen(res.stdout) == 0) {
+                        // Empty stdout from `clang -E -o -` (e.g. `.i`/`.ii`, `.ll`, `.bc`) cannot prove
+                        // complete preprocessed dependencies or comment-free inline-asm absence: skip cache reuse.
+                        bufPushStr(outBuf, "C_E_EMPTY:" + srcPath + "|" + i64ToStr(c_now_ms()) + "\n")
+                    } else if (preprocessedHasUserInlineAsm(res.stdout)) {
+                        bufPushStr(outBuf, "C_ASM_UNVERIFIED:" + absPath(srcPath) + "|" + i64ToStr(c_now_ms()) + "\n")
+                    } else {
+                        bufPushStr(outBuf, "CE:" + absPath(srcPath) + "=" + sha256Hex(res.stdout) + "\n")
+                    }
+                },
+                _ -> bufPushStr(outBuf, "C_E_ERR:" + srcPath + "|" + i64ToStr(c_now_ms()) + "\n"),
+            },
+            Err(_) -> bufPushStr(outBuf, "C_E_ERR:" + srcPath + "|" + i64ToStr(c_now_ms()) + "\n"),
+        }
+    }
+}
+
+def extractCompileRelevantLinkFlags(flags: List String): List String = {
+    let outRev = cellNew(Nil);
+    let cur = cellNew(flags);
+    while (match cellGet(cur) { Nil -> false, _ -> true }) {
+        match cellGet(cur) {
+            Cons(fl, r) -> {
+                if (
+                    fl == "-isysroot" || fl == "-arch" || fl == "-target"
+                    || fl == "-I" || fl == "-isystem" || fl == "-iquote" || fl == "-idirafter"
+                    || fl == "-D" || fl == "-U"
+                ) {
+                    match r {
+                        Cons(v, r2) -> {
+                            cellSet(outRev, Cons(v, Cons(fl, cellGet(outRev))));
+                            cellSet(cur, r2)
+                        },
+                        Nil -> cellSet(cur, Nil),
+                    }
+                } else if (
+                    strStartsWith(fl, "-I")
+                    || strStartsWith(fl, "-isystem")
+                    || strStartsWith(fl, "-iquote")
+                    || strStartsWith(fl, "-idirafter")
+                    || strStartsWith(fl, "-O")
+                    || strStartsWith(fl, "-fsanitize")
+                    || strStartsWith(fl, "-fno-sanitize")
+                    || strStartsWith(fl, "-f")
+                    || strStartsWith(fl, "-m")
+                    || strStartsWith(fl, "-D")
+                    || strStartsWith(fl, "-U")
+                    || strStartsWith(fl, "-std=")
+                    || (strStartsWith(fl, "-W") && !strStartsWith(fl, "-Wl,") && !strStartsWith(fl, "-Wp,") && !strStartsWith(fl, "-Wa,"))
+                    || strStartsWith(fl, "--sysroot=")
+                    || fl == "-pthread"
+                    || fl == "-g"
+                ) {
+                    cellSet(outRev, Cons(fl, cellGet(outRev)));
+                    cellSet(cur, r)
+                } else {
+                    cellSet(cur, r)
+                }
+            },
+            Nil -> (),
+        }
+    };
+    listRev(cellGet(outRev))
+}
+
+def scriptTargetCfgFingerprint(tc: TargetCfg, ppExtraFlags: List String): String = {
+    let b = bufNew();
+    let mainCcBin = resolveNativeCcBin();
+    let tcOptArgs = match tc.tcOptLevel { Some(lvl) -> ["-O" + lvl], None -> Nil };
+    let (expCFlags, cRspOk) = expandResponseFlags(tc.tcCFlags, b, 0);
+    if (!cRspOk) {
+        bufPushStr(b, "CF_UNVERIFIED:" + i64ToStr(c_now_ms()) + "\n")
+    } else ();
+    let (expLinkFlags, rspOk) = expandResponseFlags(tc.tcLinkFlags, b, 0);
+    if (!rspOk) {
+        bufPushStr(b, "LF_UNVERIFIED:" + i64ToStr(c_now_ms()) + "\n")
+    } else ();
+    let linkCompileFlags = extractCompileRelevantLinkFlags(expLinkFlags);
+    let mainCFlags = concatArgLists([ppExtraFlags, tcOptArgs, expCFlags, linkCompileFlags]);
+    let cs = cellNew(tc.tcCSources);
+    while (match cellGet(cs) { Nil -> false, _ -> true }) {
+        match cellGet(cs) {
+            Cons(p, r) -> {
+                fingerprintCSourceViaPreprocessor(mainCcBin, mainCFlags, p, b);
+                cellSet(cs, r)
+            },
+            Nil -> (),
+        }
+    };
+    let cu = cellNew(tc.tcExtraUnits);
+    while (match cellGet(cu) { Nil -> false, _ -> true }) {
+        match cellGet(cu) {
+            Cons(u, r) -> {
+                let uCompRaw = if (strLen(u.nuCompiler) > 0) u.nuCompiler else resolveNativeCc();
+                let uCompBin = resolveCompilerBin(uCompRaw);
+                let uCompSzNum = c_file_size(uCompBin);
+                let uCompSz = i64ToStr(uCompSzNum);
+                let uCompMt = i64ToStr(c_file_mtime_ms(uCompBin));
+                let uCompId = fileIdentityOrEmpty(uCompBin);
+                let uCompHash = if (fileExists(uCompBin) && !isDir(uCompBin) && uCompSzNum >= intToI64(0) && uCompSzNum <= intToI64(1048576)) sha256FileOrMissing(uCompBin) else absPath(uCompBin);
+                bufPushStr(b, "U:" + u.nuCompiler + "|" + uCompBin + "|" + uCompSz + "|" + uCompMt + "|" + uCompId + "|" + uCompHash + "|" + strJoin(u.nuFlags, " ") + "\n");
+                let (expUFlags, uRspOk) = expandResponseFlags(u.nuFlags, b, 0);
+                if (!uRspOk) {
+                    bufPushStr(b, "UF_UNVERIFIED:" + i64ToStr(c_now_ms()) + "\n")
+                } else ();
+                let us = cellNew(u.nuSources);
+                while (match cellGet(us) { Nil -> false, _ -> true }) {
+                    match cellGet(us) {
+                        Cons(p, r2) -> {
+                            fingerprintCSourceViaPreprocessor(uCompBin, expUFlags, p, b);
+                            cellSet(us, r2)
+                        },
+                        Nil -> (),
+                    }
+                };
+                cellSet(cu, r)
+            },
+            Nil -> (),
+        }
+    };
+    bufPushStr(b, "CF:" + strJoin(tc.tcCFlags, " ") + "\n");
+    bufPushStr(b, "LF:" + strJoin(tc.tcLinkFlags, " ") + "\n");
+    // Fingerprint resolved `-L` / `LIBRARY_PATH` / `-l` libraries, `@response` files, and direct archive paths
+    // across BOTH `c_flags` and `link_flags` (since both are passed to the final compile-and-link driver).
+    // Skip cross-run caching for unknown linker forwarding flags (e.g. `-Wl,-force_load,...`, `-Xlinker`).
+    let libDirsRev: Cell (List String) = cellNew(Nil);
+    let libNamesRev: Cell (List String) = cellNew(Nil);
+    let clf = cellNew(listAppend(expCFlags, expLinkFlags));
+    while (match cellGet(clf) { Nil -> false, _ -> true }) {
+        match cellGet(clf) {
+            Cons(fl, rlf) -> {
+                if (fl == "-L") {
+                    match rlf {
+                        Cons(d, r2) -> { cellSet(libDirsRev, Cons(d, cellGet(libDirsRev))); cellSet(clf, r2) },
+                        Nil -> cellSet(clf, Nil),
+                    }
+                } else if (strStartsWith(fl, "-L") && strLen(fl) > 2) {
+                    cellSet(libDirsRev, Cons(strSlice(fl, 2, strLen(fl)), cellGet(libDirsRev)));
+                    cellSet(clf, rlf)
+                } else if (fl == "-l") {
+                    match rlf {
+                        Cons(nm, r2) -> { cellSet(libNamesRev, Cons(nm, cellGet(libNamesRev))); cellSet(clf, r2) },
+                        Nil -> cellSet(clf, Nil),
+                    }
+                } else if (strStartsWith(fl, "-l") && strLen(fl) > 2) {
+                    cellSet(libNamesRev, Cons(strSlice(fl, 2, strLen(fl)), cellGet(libNamesRev)));
+                    cellSet(clf, rlf)
+                } else if (
+                    fl == "-I" || fl == "-isystem" || fl == "-iquote" || fl == "-idirafter"
+                    || fl == "-D" || fl == "-U" || fl == "-MF" || fl == "-MT" || fl == "-MQ" || fl == "-MJ"
+                ) {
+                    match rlf {
+                        Cons(_, r2) -> cellSet(clf, r2),
+                        Nil -> cellSet(clf, Nil),
+                    }
+                } else if (
+                    fl == "-pthread" || fl == "-g" || fl == "-rdynamic" || fl == "-shared" || fl == "-static"
+                    || fl == "-M" || fl == "-MM" || fl == "-MD" || fl == "-MMD" || fl == "-MP" || fl == "-MG"
+                    || strStartsWith(fl, "-I") || strStartsWith(fl, "-isystem") || strStartsWith(fl, "-iquote") || strStartsWith(fl, "-idirafter")
+                    || strStartsWith(fl, "-D") || strStartsWith(fl, "-U") || strStartsWith(fl, "-std=")
+                    || (strStartsWith(fl, "-W") && !strStartsWith(fl, "-Wl,") && !strStartsWith(fl, "-Wp,") && !strStartsWith(fl, "-Wa,"))
+                    || strStartsWith(fl, "-MF") || strStartsWith(fl, "-MT") || strStartsWith(fl, "-MQ")
+                    || strStartsWith(fl, "-O") || strStartsWith(fl, "-fsanitize") || strStartsWith(fl, "-fno-sanitize")
+                    || (strStartsWith(fl, "-Wl,-rpath,") && !strContains(strSlice(fl, 11, strLen(fl)), ","))
+                ) {
+                    cellSet(clf, rlf)
+                } else if (strLen(fl) > 0 && !strStartsWith(fl, "-") && fileExists(fl) && !isDir(fl)) {
+                    bufPushStr(b, "LF_FILE:" + absPath(fl) + "=" + sha256FileOrMissing(fl) + "\n");
+                    cellSet(clf, rlf)
+                } else {
+                    bufPushStr(b, "LF_UNVERIFIED:" + fl + "|" + i64ToStr(c_now_ms()) + "\n");
+                    cellSet(clf, rlf)
+                }
+            },
+            Nil -> (),
+        }
+    };
+    let libDirs = listAppend(listRev(cellGet(libDirsRev)), splitEnvPathDirs("LIBRARY_PATH"));
+    let cln = cellNew(listRev(cellGet(libNamesRev)));
+    while (match cellGet(cln) { Nil -> false, _ -> true }) {
+        match cellGet(cln) {
+            Cons(lnm, rln) -> {
+                let matchedAny = cellNew(false);
+                let cd = cellNew(libDirs);
+                while (match cellGet(cd) { Nil -> false, _ -> true }) {
+                    match cellGet(cd) {
+                        Cons(ld, rld) -> {
+                            let ldEff = resolveUnderNativeCwd(ld);
+                            let pA = pathJoin(ldEff, "lib" + lnm + ".a");
+                            let pDy = pathJoin(ldEff, "lib" + lnm + ".dylib");
+                            let pSo = pathJoin(ldEff, "lib" + lnm + ".so");
+                            let pTbd = pathJoin(ldEff, "lib" + lnm + ".tbd");
+                            let pRaw = pathJoin(ldEff, lnm);
+                            if (fileExists(pA) && !isDir(pA)) {
+                                bufPushStr(b, "LR:" + absPath(pA) + "=" + sha256FileOrMissing(pA) + "\n");
+                                cellSet(matchedAny, true)
+                            } else ();
+                            if (fileExists(pDy) && !isDir(pDy)) {
+                                bufPushStr(b, "LR:" + absPath(pDy) + "=" + sha256FileOrMissing(pDy) + "\n");
+                                cellSet(matchedAny, true)
+                            } else ();
+                            if (fileExists(pSo) && !isDir(pSo)) {
+                                bufPushStr(b, "LR:" + absPath(pSo) + "=" + sha256FileOrMissing(pSo) + "\n");
+                                cellSet(matchedAny, true)
+                            } else ();
+                            if (fileExists(pTbd) && !isDir(pTbd)) {
+                                // `.tbd` stubs reference external dylibs; skip cross-run caching.
+                                bufPushStr(b, "LR_TBD_UNVERIFIED:" + absPath(pTbd) + "|" + i64ToStr(c_now_ms()) + "\n");
+                                cellSet(matchedAny, true)
+                            } else ();
+                            if (fileExists(pRaw) && !isDir(pRaw)) {
+                                bufPushStr(b, "LR:" + absPath(pRaw) + "=" + sha256FileOrMissing(pRaw) + "\n");
+                                cellSet(matchedAny, true)
+                            } else ();
+                            cellSet(cd, rld)
+                        },
+                        Nil -> (),
+                    }
+                };
+                let isKnownSysLib =
+                    lnm == "m" || lnm == "c" || lnm == "dl" || lnm == "pthread"
+                    || lnm == "rt" || lnm == "z" || lnm == "System" || lnm == "objc"
+                    || lnm == "c++" || lnm == "stdc++";
+                if (!cellGet(matchedAny) && !isKnownSysLib) {
+                    bufPushStr(b, "LR_UNVERIFIED:" + lnm + "|" + i64ToStr(c_now_ms()) + "\n")
+                } else ();
+                cellSet(cln, rln)
+            },
+            Nil -> (),
+        }
+    };
+    bufToString(b)
+}
+
+def buildScriptCliOverlay(
+    opts: CliOpts
+): (List String, List (String, String), List PkgSpec) = {
+    let depsFor = (ownerId: String) -> {
+        let acc = cellNew(Nil);
+        let cd = cellNew(opts.optDepFlags);
+        while (match cellGet(cd) { Nil -> false, _ -> true }) {
+            match cellGet(cd) {
+                Cons((fromId, al, toId), r) -> {
+                    if (fromId == ownerId) cellSet(acc, listAppend(cellGet(acc), [(al, toId)])) else ();
+                    cellSet(cd, r)
+                },
+                Nil -> (),
+            }
+        };
+        cellGet(acc)
+    };
+    let cliSrcRoots = match opts.optSrcRoot {
+        Some(sr) if (strLen(sr) > 0) -> [sr],
+        _ -> Nil,
+    };
+    let rootDeps = cellNew(depsFor(""));
+    let extSpecsRev = cellNew(Nil);
+    let cp = cellNew(opts.optPkgFlags);
+    while (match cellGet(cp) { Nil -> false, _ -> true }) {
+        match cellGet(cp) {
+            Cons((pid, pdir), r) -> {
+                let ps = MkPkgSpec {
+                    pkgId: pid,
+                    pkgName: pid,
+                    srcRoots: [pdir],
+                    deps: depsFor(pid),
+                };
+                cellSet(extSpecsRev, Cons(ps, cellGet(extSpecsRev)));
+                let hasAlias = cellNew(false);
+                let cr = cellNew(cellGet(rootDeps));
+                while (match cellGet(cr) { Nil -> false, _ -> !cellGet(hasAlias) }) {
+                    match cellGet(cr) {
+                        Cons((al, _), rr) -> { if (al == pid) cellSet(hasAlias, true) else (); cellSet(cr, rr) },
+                        Nil -> (),
+                    }
+                };
+                if (!cellGet(hasAlias)) cellSet(rootDeps, listAppend(cellGet(rootDeps), [(pid, pid)])) else ();
+                cellSet(cp, r)
+            },
+            Nil -> (),
+        }
+    };
+    (cliSrcRoots, cellGet(rootDeps), listRev(cellGet(extSpecsRev)))
+}
+
+def fingerprintGsaTreeRec(dir: String, out: std.buf.StringBuf, depth: Int): Void =
+    if (depth > 64) ()
+    else match readDir(dir) {
+        Err(_) -> (),
+        Ok(entries) -> {
+            let cur = cellNew(entries);
+            while (match cellGet(cur) { Nil -> false, _ -> true }) {
+                match cellGet(cur) {
+                    Cons(nm, r) -> {
+                        if (nm != "." && nm != ".." && !strStartsWith(nm, ".")) {
+                            let full = pathJoin(dir, nm);
+                            if (isDir(full)) {
+                                fingerprintGsaTreeRec(full, out, depth + 1)
+                            } else if (strEndsWith(nm, ".gsa") && fileExists(full)) {
+                                bufPushStr(out, "M:" + full + "\n")
+                            } else ()
+                        } else ();
+                        cellSet(cur, r)
+                    },
+                    Nil -> (),
+                }
+            }
+        },
+    }
+
+def fingerprintExtPkgSrcRoots(exts: List PkgSpec, out: std.buf.StringBuf): Void = {
+    let cur = cellNew(exts);
+    while (match cellGet(cur) { Nil -> false, _ -> true }) {
+        match cellGet(cur) {
+            Cons(pk, r) -> {
+                let cs = cellNew(pk.srcRoots);
+                while (match cellGet(cs) { Nil -> false, _ -> true }) {
+                    match cellGet(cs) {
+                        Cons(sr, r2) -> {
+                            fingerprintGsaTreeRec(sr, out, 0);
+                            cellSet(cs, r2)
+                        },
+                        Nil -> (),
+                    }
+                };
+                cellSet(cur, r)
+            },
+            Nil -> (),
+        }
+    }
+}
+
+def fingerprintSrcRootGsaTrees(roots: List String, exts: List PkgSpec): String = {
+    let b = bufNew();
+    let cur = cellNew(roots);
+    while (match cellGet(cur) { Nil -> false, _ -> true }) {
+        match cellGet(cur) {
+            Cons(rt, r) -> {
+                fingerprintGsaTreeRec(rt, b, 0);
+                cellSet(cur, r)
+            },
+            Nil -> (),
+        }
+    };
+    fingerprintExtPkgSrcRoots(exts, b);
+    bufToString(b)
+}
+
+def resolveScriptEnv(
+    searchDir: String,
+    extraSrcDirOpt: Option String,
+    opts: CliOpts
+): Result (PkgSpec, List PkgSpec, TargetCfg, String) String = {
+    let baseDir = if (strLen(searchDir) == 0) "." else searchDir;
+    let ppOptArgs = match opts.optLevel { Some(lvl) -> ["-O" + lvl], None -> Nil };
+    let ppExtraFlags = concatArgLists([nativeTargetArgs(), ppOptArgs, nativePthreadArgs()]);
+    let projOpt =
+        if (opts.optNoProject) None
+        else resolveScriptProjectContext(baseDir, extraSrcDirOpt, ppExtraFlags)?;
+    let (baseRoot, baseExt, baseTc, projFp) = match projOpt {
+        Some((rs, es, tc, fp)) -> {
+            let pDir = match strIndexOfByte(fp, 10, 0) {
+                Some(nl) -> strSlice(fp, 0, nl),
+                None -> fp,
+            };
+            cellSet(gNativeCompileCwd, if (strLen(pDir) > 0) Some(pDir) else None);
+            (rs, es, tc, fp)
+        },
+        None -> {
+            cellSet(gNativeCompileCwd, None);
+            let sr = match extraSrcDirOpt {
+                Some(d) if (strLen(d) > 0) -> [d],
+                _ -> [baseDir],
+            };
+            (MkPkgSpec { pkgId: "", pkgName: "", srcRoots: sr, deps: Nil }, Nil, emptyPlainTargetCfg(), "")
+        },
+    };
+    let (cliSrcRoots, cliRootDeps, cliExt) = buildScriptCliOverlay(opts);
+    let mergedRoot = MkPkgSpec {
+        pkgId: baseRoot.pkgId,
+        pkgName: baseRoot.pkgName,
+        srcRoots: listAppend(cliSrcRoots, baseRoot.srcRoots),
+        deps: listAppend(baseRoot.deps, cliRootDeps),
+    };
+    let allExts = listAppend(baseExt, cliExt);
+    let fp = projFp + "\n---\n" + scriptCliFlagsFingerprint(opts) + "\n---\n" + fingerprintSrcRootGsaTrees(listAppend(mergedRoot.srcRoots, opts.optLibPaths), allExts) + "\n---\n" + scriptTargetCfgFingerprint(baseTc, ppExtraFlags);
+    Ok((mergedRoot, allExts, baseTc, fp))
+}
+
 def runUncachedScriptFile(
     gsaFile: String,
     appArgs: List String,
-    rtOverrideOpt: Option String,
-    debugInfo: Bool,
+    opts: CliOpts,
     optFlag: String
 ): Result Int String = {
     diagReset();
-    let rootSpec = MkPkgSpec {
-        pkgId: "",
-        pkgName: "",
-        srcRoots: [pathDirname(gsaFile)],
-        deps: Nil,
-    };
+    let dir = pathDirname(gsaFile);
+    let (rootSpec, extSpecs, scriptTc, _) = resolveScriptEnv(dir, Some(dir), opts)?;
     let llText = compileWithPkgSpecsToIrDebug(
-        gsaFile, true, rootSpec, Nil, Nil, None, false, Nil, false, None, debugInfo
+        gsaFile, true, rootSpec, extSpecs, opts.optLibPaths, None, false, Nil, false, None, opts.optDebug
     )?;
     let cacheDir = pathJoin(pathJoin(geishaHomeDir(), "cache"), "scripts");
     mkdirAll(cacheDir)?;
     let tmpBin = pathJoin(cacheDir, "run_" + intToStr(c_getpid()) + hostExeExt());
-    emitNativeExecutableFromIrDebug(llText, tmpBin, emptyPlainTargetCfg(), rtOverrideOpt, debugInfo, optFlag)?;
+    emitNativeExecutableFromIrDebug(llText, tmpBin, scriptTc, opts.optRuntime, opts.optDebug, optFlag)?;
     let rc = execCachedScriptBin(tmpBin, appArgs);
     let _ = removeFile(tmpBin);
-    if (debugInfo && currentHostOs() == "macos") {
+    if (opts.optDebug && currentHostOs() == "macos") {
         let _ = removeDirAll(tmpBin + ".dSYM");
         ()
     } else ();
     Ok(rc)
 }
 
-def runCachedScriptFile(
+extern "gs_sys_copy_file" def c_copy_file(src: String, dst: String, makeExec: Int): Int
+extern "gs_sys_macho_uuid_match" def c_macho_uuid_match(binPath: String, dwarfPath: String): Int
+
+def gWatchBinSeq: Cell Int = cellNew(0)
+
+def nextWatchLiveBinPath(): Result String String = {
+    let liveDir = pathJoin(pathJoin(geishaHomeDir(), "cache"), "watch-live");
+    mkdirAll(liveDir)?;
+    let seq = cellGet(gWatchBinSeq);
+    cellSet(gWatchBinSeq, seq + 1);
+    Ok(pathJoin(liveDir, "w_" + intToStr(c_getpid()) + "_" + intToStr(seq) + hostExeExt()))
+}
+
+def copyFilePure(src: String, dst: String, makeExec: Bool): Bool =
+    c_copy_file(src, dst, if (makeExec) 1 else 0) == 0
+
+def copyDirRecursivePure(srcDir: String, dstDir: String): Bool =
+    match mkdirAll(dstDir) {
+        Err(_) -> false,
+        Ok(_) -> match readDir(srcDir) {
+            Err(_) -> false,
+            Ok(entries) -> {
+                let ok = cellNew(true);
+                let cur = cellNew(entries);
+                while (match cellGet(cur) { Nil -> false, _ -> cellGet(ok) }) {
+                    match cellGet(cur) {
+                        Cons(ent, r) -> {
+                            let sp = pathJoin(srcDir, ent);
+                            let dp = pathJoin(dstDir, ent);
+                            if (isDir(sp)) {
+                                if (!copyDirRecursivePure(sp, dp)) cellSet(ok, false) else ()
+                            } else {
+                                if (!copyFilePure(sp, dp, false)) cellSet(ok, false) else ()
+                            };
+                            cellSet(cur, r)
+                        },
+                        Nil -> (),
+                    }
+                };
+                cellGet(ok)
+            },
+        },
+    }
+
+def dsymMatchesBinUuid(binPath: String, dsymDir: String): Bool = {
+    let dwarfDir = pathJoin(pathJoin(pathJoin(dsymDir, "Contents"), "Resources"), "DWARF");
+    if (!isDir(dwarfDir)) false
+    else match readDir(dwarfDir) {
+        Err(_) -> false,
+        Ok(entries) -> {
+            let found = cellNew(false);
+            let cur = cellNew(entries);
+            while (match cellGet(cur) { Nil -> false, _ -> !cellGet(found) }) {
+                match cellGet(cur) {
+                    Cons(ent, r) -> {
+                        let p = pathJoin(dwarfDir, ent);
+                        if (!isDir(p) && fileExists(p) && c_macho_uuid_match(binPath, p) == 1) cellSet(found, true) else ();
+                        cellSet(cur, r)
+                    },
+                    Nil -> (),
+                }
+            };
+            cellGet(found)
+        },
+    }
+}
+
+def copyExecutableWithDsym(src: String, dst: String, copyDsym: Bool): Bool =
+    if (!copyFilePure(src, dst, true)) false
+    else if (copyDsym && currentHostOs() == "macos") {
+        if (dsymMatchesBinUuid(src, src + ".dSYM") && copyDirRecursivePure(src + ".dSYM", dst + ".dSYM") && dsymMatchesBinUuid(dst, dst + ".dSYM")) {
+            true
+        } else {
+            let _ = removeFile(dst);
+            let _ = removeDirAll(dst + ".dSYM");
+            false
+        }
+    } else if (copyDsym && isDir(src + ".dSYM")) {
+        if (copyDirRecursivePure(src + ".dSYM", dst + ".dSYM")) {
+            true
+        } else {
+            let _ = removeFile(dst);
+            let _ = removeDirAll(dst + ".dSYM");
+            false
+        }
+    } else true
+
+def cleanupWatchLiveBin(binOpt: Cell (Option (String, Bool))): Void = {
+    match cellGet(binOpt) {
+        Some((bp, isOwned)) -> {
+            if (isOwned) {
+                let _ = removeFile(bp);
+                let _ = removeDirAll(bp + ".dSYM");
+                ()
+            } else ();
+            cellSet(binOpt, None)
+        },
+        None -> (),
+    }
+}
+
+def buildCachedScriptBin(
     gsaFile: String,
-    appArgs: List String,
-    rtOverrideOpt: Option String,
-    optLevel: String,
-    optDebug: Bool,
-    noCache: Bool
-): Result Int String = {
-    let rtArchive = resolveRuntimeArchive(rtOverrideOpt)?;
+    opts: CliOpts,
+    optLevel: String
+): Result (String, Bool) String = {
+    let rtArchive = resolveRuntimeArchive(opts.optRuntime)?;
     let entrySrc = readFile(gsaFile)?;
+    let dir = pathDirname(gsaFile);
+    let (rootSpec, extSpecs, scriptTc, envFp) = resolveScriptEnv(dir, Some(dir), opts)?;
     let cacheDir = pathJoin(pathJoin(geishaHomeDir(), "cache"), "scripts");
     mkdirAll(cacheDir)?;
+    let canCache = !opts.optNoCache && envFpIsCacheable(envFp);
     let key = strSlice(
-        sha256Hex("script\n" + scriptCompilerFingerprint(rtArchive) + "\nO" + optLevel + "|dbg" + (if (optDebug) "1" else "0") + "|contracts=" + cellGet(gContractMode) + "|vopt=" + (if (cellGet(gVerifiedOpt)) "1" else "0") + "\n" + gsaFile + "\n" + entrySrc),
+        sha256Hex("script-v3\n" + scriptCompilerFingerprint(rtArchive) + "\nO" + optLevel + "|dbg" + (if (opts.optDebug) "1" else "0") + "|contracts=" + cellGet(gContractMode) + "|vopt=" + (if (cellGet(gVerifiedOpt)) "1" else "0") + "\n" + envFp + "\n" + gsaFile + "\n" + entrySrc),
         0,
         24
     );
-    let binPath = pathJoin(cacheDir, "s_" + key + hostExeExt());
-    let depsPath = binPath + ".deps";
-    if (!noCache && fileExists(binPath) && verifyScriptDeps(depsPath)) {
-        match getEnv("GEISHA_CACHE_STATS") {
-            Some("1") -> eprintLn("[geisha-cache] script_hit=1 opt=" + optFlagForLevel(optLevel)),
-            _ -> (),
-        };
-        Ok(execCachedScriptBin(binPath, appArgs))
-    } else {
-        match getEnv("GEISHA_CACHE_STATS") {
-            Some("1") -> eprintLn("[geisha-cache] script_hit=0 opt=" + optFlagForLevel(optLevel)),
-            _ -> (),
-        };
+    let stem = "s_" + key;
+    let depsPath = pathJoin(cacheDir, stem + hostExeExt() + ".deps");
+    let watchBin = nextWatchLiveBinPath()?;
+    let compileFresh = () -> {
         diagReset();
-        let rootSpec = MkPkgSpec {
-            pkgId: "",
-            pkgName: "",
-            srcRoots: [pathDirname(gsaFile)],
-            deps: Nil,
-        };
         let llText = compileWithPkgSpecsToIrDebug(
-            gsaFile, true, rootSpec, Nil, Nil, None, false, Nil, false, None, optDebug
+            gsaFile, true, rootSpec, extSpecs, opts.optLibPaths, None, false, Nil, false, None, opts.optDebug
         )?;
-        let tmpBin = pathJoin(cacheDir, "s_" + key + ".tmp." + intToStr(c_getpid()) + hostExeExt());
-        emitNativeExecutableFromIrDebug(llText, tmpBin, emptyPlainTargetCfg(), rtOverrideOpt, optDebug, " -O" + optLevel)?;
-        writeScriptDeps(depsPath, gsaFile)?;
-        if (c_rename(tmpBin, binPath) != 0) {
-            let _ = removeFile(tmpBin);
-            Err("failed to cache compiled script binary at '" + binPath + "'")
+        if (canCache) {
+            let pidStr = intToStr(c_getpid());
+            let tmpBin = pathJoin(cacheDir, stem + ".tmp." + pidStr + hostExeExt());
+            let tmpDeps = depsPath + ".tmp." + pidStr;
+            emitNativeExecutableFromIrDebug(llText, tmpBin, scriptTc, opts.optRuntime, opts.optDebug, " -O" + optLevel)?;
+            if (!copyExecutableWithDsym(tmpBin, watchBin, opts.optDebug)) {
+                let _ = removeFile(tmpBin);
+                if (opts.optDebug) { let _ = removeDirAll(tmpBin + ".dSYM"); () } else ();
+                Err("failed to stage private watch binary at '" + watchBin + "'")
+            } else {
+                let ver = writeVersionedScriptDeps(tmpDeps, gsaFile)?;
+                let verBinPath = pathJoin(cacheDir, stem + ".v" + ver + hostExeExt());
+                let _ = publishCachedScriptArtifacts(tmpBin, verBinPath, tmpDeps, depsPath, opts.optDebug, cacheDir);
+                Ok((watchBin, true))
+            }
         } else {
-            Ok(execCachedScriptBin(binPath, appArgs))
+            emitNativeExecutableFromIrDebug(llText, watchBin, scriptTc, opts.optRuntime, opts.optDebug, " -O" + optLevel)?;
+            Ok((watchBin, true))
+        }
+    };
+    let hitOpt = if (canCache) resolveCachedScriptBin(cacheDir, stem, depsPath) else None;
+    match hitOpt {
+        Some(verBinPath) -> {
+            match getEnv("GEISHA_CACHE_STATS") {
+                Some("1") -> eprintLn("[geisha-cache] script_hit=1 opt=" + optFlagForLevel(optLevel)),
+                _ -> (),
+            };
+            if (copyExecutableWithDsym(verBinPath, watchBin, opts.optDebug)) Ok((watchBin, true))
+            else compileFresh()
+        },
+        None -> {
+            match getEnv("GEISHA_CACHE_STATS") {
+                Some("1") -> eprintLn("[geisha-cache] script_hit=0 opt=" + optFlagForLevel(optLevel)),
+                _ -> (),
+            };
+            compileFresh()
+        },
+    }
+}
+
+def tryExecCachedScriptBin(binPath: String, appArgs: List String): Option Int =
+    match procSpawn(command(binPath, appArgs)) {
+        Err(_) -> None,
+        Ok(ch) -> match childWait(ch) {
+            Ok(Exited(rc)) -> Some(rc),
+            Ok(Signaled(sig)) -> Some(128 + sig),
+            Err(_) -> Some(1),
+        },
+    }
+
+def publishCachedScriptArtifacts(
+    tmpBin: String,
+    verBinPath: String,
+    tmpDeps: String,
+    depsPath: String,
+    optDebug: Bool,
+    cacheDir: String
+): Bool = {
+    // Publish immutable versioned binary and its `.dSYM` bundle BEFORE atomically swapping `.deps`
+    // pointing to them, so concurrent readers never observe a binary without its matching `.dSYM`.
+    if (c_rename(tmpBin, verBinPath) != 0) {
+        let _ = removeFile(tmpBin);
+        let _ = removeFile(tmpDeps);
+        if (optDebug && currentHostOs() == "macos") { let _ = removeDirAll(tmpBin + ".dSYM"); () } else ();
+        false
+    } else {
+        let dsymOk =
+            if (optDebug && currentHostOs() == "macos" && c_lstat_kind(tmpBin + ".dSYM") == 2) {
+                let _ = removeDirAll(verBinPath + ".dSYM");
+                c_rename(tmpBin + ".dSYM", verBinPath + ".dSYM") == 0
+            } else true;
+        if (!dsymOk || c_rename(tmpDeps, depsPath) != 0) {
+            let _ = removeFile(tmpDeps);
+            let _ = removeFile(verBinPath);
+            if (optDebug && currentHostOs() == "macos") {
+                let _ = removeDirAll(tmpBin + ".dSYM");
+                let _ = removeDirAll(verBinPath + ".dSYM");
+                ()
+            } else ();
+            false
+        } else {
+            evictScriptCacheIfNeeded(cacheDir, verBinPath);
+            true
         }
     }
 }
 
-def runEvalSubcmd(rawArgs: List String, rtOverrideOpt: Option String): Result Int String =
-    match rawArgs {
-        Nil -> Err("missing code argument (usage: geisha eval '<code>' [args...])"),
-        Cons(code, rest0) -> {
+def envFpIsCacheable(envFp: String): Bool =
+    !strContains(envFp, "_UNVERIFIED:")
+    && !strContains(envFp, "C_E_EMPTY:")
+    && !strContains(envFp, "C_E_ERR:")
+
+def runCachedScriptFile(
+    gsaFile: String,
+    appArgs: List String,
+    opts: CliOpts,
+    optLevel: String
+): Result Int String = {
+    let rtArchive = resolveRuntimeArchive(opts.optRuntime)?;
+    let entrySrc = readFile(gsaFile)?;
+    let dir = pathDirname(gsaFile);
+    let (rootSpec, extSpecs, scriptTc, envFp) = resolveScriptEnv(dir, Some(dir), opts)?;
+    let cacheDir = pathJoin(pathJoin(geishaHomeDir(), "cache"), "scripts");
+    mkdirAll(cacheDir)?;
+    let canCache = !opts.optNoCache && envFpIsCacheable(envFp);
+    let key = strSlice(
+        sha256Hex("script-v3\n" + scriptCompilerFingerprint(rtArchive) + "\nO" + optLevel + "|dbg" + (if (opts.optDebug) "1" else "0") + "|contracts=" + cellGet(gContractMode) + "|vopt=" + (if (cellGet(gVerifiedOpt)) "1" else "0") + "\n" + envFp + "\n" + gsaFile + "\n" + entrySrc),
+        0,
+        24
+    );
+    let stem = "s_" + key;
+    let depsPath = pathJoin(cacheDir, stem + hostExeExt() + ".deps");
+    let compileAndRun = () -> {
+        diagReset();
+        let llText = compileWithPkgSpecsToIrDebug(
+            gsaFile, true, rootSpec, extSpecs, opts.optLibPaths, None, false, Nil, false, None, opts.optDebug
+        )?;
+        let pidStr = intToStr(c_getpid());
+        let tmpBin = pathJoin(cacheDir, stem + ".tmp." + pidStr + hostExeExt());
+        emitNativeExecutableFromIrDebug(llText, tmpBin, scriptTc, opts.optRuntime, opts.optDebug, " -O" + optLevel)?;
+        if (canCache) {
+            let tmpDeps = depsPath + ".tmp." + pidStr;
+            let ver = writeVersionedScriptDeps(tmpDeps, gsaFile)?;
+            let verBinPath = pathJoin(cacheDir, stem + ".v" + ver + hostExeExt());
+            // Execute our private PID-scoped binary before publishing into the shared cache so
+            // concurrent eviction at low cache limits can never unlink or kill this invocation.
+            let rc = execCachedScriptBin(tmpBin, appArgs);
+            let _ = publishCachedScriptArtifacts(tmpBin, verBinPath, tmpDeps, depsPath, opts.optDebug, cacheDir);
+            Ok(rc)
+        } else {
+            let rc = execCachedScriptBin(tmpBin, appArgs);
+            let _ = removeFile(tmpBin);
+            if (opts.optDebug) { let _ = removeDirAll(tmpBin + ".dSYM"); () } else ();
+            Ok(rc)
+        }
+    };
+    let hitOpt = if (canCache) resolveCachedScriptBin(cacheDir, stem, depsPath) else None;
+    match hitOpt {
+        Some(verBinPath) -> {
+            match getEnv("GEISHA_CACHE_STATS") {
+                Some("1") -> eprintLn("[geisha-cache] script_hit=1 opt=" + optFlagForLevel(optLevel)),
+                _ -> (),
+            };
+            match tryExecCachedScriptBin(verBinPath, appArgs) {
+                Some(rcHit) -> Ok(rcHit),
+                None -> compileAndRun(),
+            }
+        },
+        None -> {
+            match getEnv("GEISHA_CACHE_STATS") {
+                Some("1") -> eprintLn("[geisha-cache] script_hit=0 opt=" + optFlagForLevel(optLevel)),
+                _ -> (),
+            };
+            compileAndRun()
+        },
+    }
+}
+
+def runInlineSource(
+    virtName: String,
+    code: String,
+    appArgs: List String,
+    opts: CliOpts,
+    optLevel: String
+): Result Int String = {
+    let rtArchive = resolveRuntimeArchive(opts.optRuntime)?;
+    let (rootSpec, extSpecs, scriptTc, envFp) = resolveScriptEnv(".", Some("."), opts)?;
+    let cacheDir = pathJoin(pathJoin(geishaHomeDir(), "cache"), "scripts");
+    mkdirAll(cacheDir)?;
+    let key = strSlice(
+        sha256Hex("eval-v3\n" + scriptCompilerFingerprint(rtArchive) + "\nO" + optLevel + "|dbg" + (if (opts.optDebug) "1" else "0") + "|contracts:" + cellGet(gContractMode) + "|vopt:" + (if (cellGet(gVerifiedOpt)) "1" else "0") + "\n" + envFp + "\n" + virtName + "\n" + code),
+        0,
+        24
+    );
+    let canCache = !opts.optNoCache && envFpIsCacheable(envFp);
+    let stem = "e_" + key;
+    let depsPath = pathJoin(cacheDir, stem + hostExeExt() + ".deps");
+    let compileAndRun = () -> {
+        diagReset();
+        let rawDefs = loadSingleSourceProgramWithPkgsNamed(virtName, code, rootSpec, extSpecs, opts.optLibPaths)?;
+        let llText = compileLoadedDefsToIrForArchDebug(rawDefs, None, false, currentHostArch(), Nil, false, None, opts.optDebug)?;
+        let pidStr = intToStr(c_getpid());
+        let tmpBin = pathJoin(cacheDir, stem + ".tmp." + pidStr + hostExeExt());
+        emitNativeExecutableFromIrDebug(llText, tmpBin, scriptTc, opts.optRuntime, opts.optDebug, " -O" + optLevel)?;
+        if (canCache) {
+            let tmpDeps = depsPath + ".tmp." + pidStr;
+            let ver = writeVersionedScriptDeps(tmpDeps, virtName)?;
+            let verBinPath = pathJoin(cacheDir, stem + ".v" + ver + hostExeExt());
+            let rc = execCachedScriptBin(tmpBin, appArgs);
+            let _ = publishCachedScriptArtifacts(tmpBin, verBinPath, tmpDeps, depsPath, opts.optDebug, cacheDir);
+            Ok(rc)
+        } else {
+            let rc = execCachedScriptBin(tmpBin, appArgs);
+            let _ = removeFile(tmpBin);
+            if (opts.optDebug) { let _ = removeDirAll(tmpBin + ".dSYM"); () } else ();
+            Ok(rc)
+        }
+    };
+    let hitOpt = if (canCache) resolveCachedScriptBin(cacheDir, stem, depsPath) else None;
+    match hitOpt {
+        Some(verBinPath) -> match tryExecCachedScriptBin(verBinPath, appArgs) {
+            Some(rcHit) -> Ok(rcHit),
+            None -> compileAndRun(),
+        },
+        None -> compileAndRun(),
+    }
+}
+
+def runEvalSubcmd(opts: CliOpts, optLevel: String): Result Int String =
+    match opts.optSubArgs {
+        Nil -> Err("missing code argument (usage: geisha eval [options] '<code>'|'-' [args...])"),
+        Cons(codeArg, rest0) -> {
             let appArgs = match rest0 {
                 Cons("--", tail) -> tail,
                 other -> other,
             };
-            let rtArchive = resolveRuntimeArchive(rtOverrideOpt)?;
-            let cacheDir = pathJoin(pathJoin(geishaHomeDir(), "cache"), "scripts");
-            mkdirAll(cacheDir)?;
-            let key = strSlice(
-                sha256Hex("eval\n" + scriptCompilerFingerprint(rtArchive) + "|contracts:" + cellGet(gContractMode) + "|vopt:" + (if (cellGet(gVerifiedOpt)) "1" else "0") + "\n" + code),
-                0,
-                24
-            );
-            let binPath = pathJoin(cacheDir, "e_" + key + hostExeExt());
-            let depsPath = binPath + ".deps";
-            if (fileExists(binPath) && verifyScriptDeps(depsPath)) {
-                Ok(execCachedScriptBin(binPath, appArgs))
-            } else {
-                diagReset();
-                let rootSpec = MkPkgSpec {
-                    pkgId: "",
-                    pkgName: "",
-                    srcRoots: ["."],
-                    deps: Nil,
-                };
-                let rawDefs = loadSingleSourceProgramWithPkgsNamed("<eval>", code, rootSpec, Nil, Nil)?;
-                let llText = compileLoadedDefsToIr(rawDefs, None, false, Nil, false, None)?;
-                let tmpBin = pathJoin(cacheDir, "e_" + key + ".tmp." + intToStr(c_getpid()) + hostExeExt());
-                emitNativeExecutableFromIr(llText, tmpBin, emptyPlainTargetCfg(), rtOverrideOpt)?;
-                writeScriptDeps(depsPath, "<eval>")?;
-                if (c_rename(tmpBin, binPath) != 0) {
-                    let _ = removeFile(tmpBin);
-                    Err("failed to cache compiled eval binary at '" + binPath + "'")
-                } else {
-                    Ok(execCachedScriptBin(binPath, appArgs))
-                }
-            }
+            let (virtName, code) =
+                if (codeArg == "-") {
+                    let s = readStdinAll()?;
+                    ("<stdin>", s)
+                } else ("<eval>", codeArg);
+            runInlineSource(virtName, code, appArgs, opts, optLevel)
         },
     }
 
@@ -3692,12 +5638,13 @@ def printUsage(): Void = {
     printLn("  geisha build [options]         Compile current geisha.toml project");
     printLn("  geisha check [file.gsa]        Fast frontend type/exhaustiveness/Send check (--json)");
     printLn("  geisha verify [file.gsa]       SMT static contract & safety verifier (--fn <name> --all --json --solver z3 --timeout 5000 --no-implicit)");
-    printLn("  geisha run [--watch] [file.gsa] [args..] Build & run project or cached standalone script");
-    printLn("  geisha eval '<code>' [args..]  Evaluate inline Geisha script (cached)");
+    printLn("  geisha run [--watch] [file.gsa|-] [args..] Build & run project or cached standalone script (or '-' for stdin)");
+    printLn("  geisha eval [opts] '<code>'|'-' [args..] Evaluate inline or stdin Geisha script (cached)");
     printLn("  geisha test [--watch] [--doc]  Build & run project test suite (tests/*.gsa) or doctests (`--doc`), with --contracts=check by default");
     printLn("  geisha bench [file|filter]     Run microbenchmarks (--iters N --warmup N --rounds N --filter <pat> --json)");
     printLn("  geisha doc [module|file]       Inspect API signatures or generate static HTML/JSON docs (--html, --out <dir>, --json, --all)");
     printLn("  geisha fmt [options] [paths..] Format .gsa files in-place (--check, --write, --stdout)");
+    printLn("  geisha cache [status|clean]    Inspect or clean ~/.geisha/cache (--scripts|--cgu|--native|--proj|--packages|--all)");
     printLn("  geisha guide                   Print compact Geisha language & pitfall guide for Agents");
     printLn("  geisha lsp                     Start JSON-RPC Language Server over stdio");
     printLn("");
@@ -3728,6 +5675,7 @@ def printUsage(): Void = {
     printLn("  --runtime <path>               Path to libgeisha_runtime.a or wasm_rt.o");
     printLn("  --single-cgu                   Emit a single monolithic LLVM IR unit instead of per-module CGUs");
     printLn("  --no-cache                     Bypass incremental CGU/native/project object caches");
+    printLn("  --no-project                   Ignore enclosing geisha.toml when running standalone scripts or eval");
     printLn("  -h, --help                     Show this help message")
 }
 
@@ -3747,7 +5695,7 @@ def collectWatchFilesDir(dir: String, outRev: Cell (List String)): Void =
                             let full = pathJoin(dir, nm);
                             if (isDir(full)) {
                                 collectWatchFilesDir(full, outRev)
-                            } else if (strEndsWith(nm, ".gsa") || nm == "geisha.toml" || nm == "geisha.lock") {
+                            } else if (strEndsWith(nm, ".gsa") || nm == "geisha.toml" || nm == "geisha.lock" || nm == "geisha.local.toml") {
                                 cellSet(outRev, Cons(full, cellGet(outRev)))
                             } else ()
                         } else ();
@@ -3841,49 +5789,6 @@ def stopWatchChild(activeChild: Cell (Option Child)): Void =
         },
     }
 
-def buildCachedScriptBin(
-    gsaFile: String,
-    rtOverrideOpt: Option String,
-    optLevel: String,
-    optDebug: Bool,
-    noCache: Bool
-): Result String String = {
-    let rtArchive = resolveRuntimeArchive(rtOverrideOpt)?;
-    let entrySrc = readFile(gsaFile)?;
-    let cacheDir = pathJoin(pathJoin(geishaHomeDir(), "cache"), "scripts");
-    mkdirAll(cacheDir)?;
-    let key = strSlice(
-        sha256Hex("script\n" + scriptCompilerFingerprint(rtArchive) + "\nO" + optLevel + "|dbg" + (if (optDebug) "1" else "0") + "|contracts=" + cellGet(gContractMode) + "|vopt=" + (if (cellGet(gVerifiedOpt)) "1" else "0") + "\n" + gsaFile + "\n" + entrySrc),
-        0,
-        24
-    );
-    let binPath = pathJoin(cacheDir, "s_" + key + hostExeExt());
-    let depsPath = binPath + ".deps";
-    if (!noCache && fileExists(binPath) && verifyScriptDeps(depsPath)) {
-        Ok(binPath)
-    } else {
-        diagReset();
-        let rootSpec = MkPkgSpec {
-            pkgId: "",
-            pkgName: "",
-            srcRoots: [pathDirname(gsaFile)],
-            deps: Nil,
-        };
-        let llText = compileWithPkgSpecsToIrDebug(
-            gsaFile, true, rootSpec, Nil, Nil, None, false, Nil, false, None, optDebug
-        )?;
-        let tmpBin = pathJoin(cacheDir, "s_" + key + ".tmp." + intToStr(c_getpid()) + hostExeExt());
-        emitNativeExecutableFromIrDebug(llText, tmpBin, emptyPlainTargetCfg(), rtOverrideOpt, optDebug, " -O" + optLevel)?;
-        writeScriptDeps(depsPath, gsaFile)?;
-        if (c_rename(tmpBin, binPath) != 0) {
-            let _ = removeFile(tmpBin);
-            Err("failed to cache compiled script binary at '" + binPath + "'")
-        } else {
-            Ok(binPath)
-        }
-    }
-}
-
 def settleWatchSnapshot(watchDirs: List String, extraFiles: List String, initialSnap: String): String = {
     let cur = cellNew(initialSnap);
     let stable = cellNew(false);
@@ -3903,18 +5808,21 @@ def settleWatchSnapshot(watchDirs: List String, extraFiles: List String, initial
 
 def runWatchProcessLoop(
     label: String,
-    watchDirs: List String,
+    getWatchDirs: () -> List String,
     extraFiles: List String,
     appArgs: List String,
-    buildBin: () -> Result String String
+    buildBin: () -> Result (String, Bool) String
 ): Result Int String = {
     c_watch_install_signal_handlers();
     let pollMs = watchPollIntervalMs();
-    let lastSnap = cellNew(computeWatchSnapshot(watchDirs, extraFiles));
+    let watchDirs = cellNew(getWatchDirs());
+    let lastSnap = cellNew(computeWatchSnapshot(cellGet(watchDirs), extraFiles));
     let firstRun = cellNew(true);
     let activeChild: Cell (Option Child) = cellNew(None);
+    let activeBin: Cell (Option (String, Bool)) = cellNew(None);
     while (c_watch_should_stop() == 0) {
         stopWatchChild(activeChild);
+        cleanupWatchLiveBin(activeBin);
         clearWatchScreen();
         if (cellGet(firstRun)) {
             eprintLn("[watch] Starting " + label + "...");
@@ -3922,18 +5830,26 @@ def runWatchProcessLoop(
         } else {
             eprintLn("[watch] Change detected — restarting " + label + "...")
         };
+        let refreshedDirs = getWatchDirs();
+        if (strJoin(refreshedDirs, "\n") != strJoin(cellGet(watchDirs), "\n")) {
+            cellSet(watchDirs, refreshedDirs);
+            cellSet(lastSnap, computeWatchSnapshot(refreshedDirs, extraFiles))
+        } else ();
         match buildBin() {
-            Ok(binPath) ->
+            Ok((binPath, isOwned)) -> {
+                cellSet(activeBin, Some((binPath, isOwned)));
                 if (c_watch_should_stop() == 0) {
                     let cmd = cmdOwnGroup(command(binPath, appArgs), true);
                     match procSpawn(cmd) {
                         Ok(ch) -> cellSet(activeChild, Some(ch)),
                         Err(e) -> {
+                            cleanupWatchLiveBin(activeBin);
                             eprintLn("error: " + e);
                             eprintLn("[watch] Watching for changes...")
                         },
                     }
-                } else (),
+                } else cleanupWatchLiveBin(activeBin)
+            },
             Err(msg) -> {
                 if (isFormattedDiag(msg)) eprintLn(msg)
                 else eprintLn("error: " + msg);
@@ -3955,44 +5871,93 @@ def runWatchProcessLoop(
                         match childWait(ch) {
                             Ok(Exited(rc)) -> {
                                 cellSet(activeChild, None);
+                                cleanupWatchLiveBin(activeBin);
                                 if (rc != 0) eprintLn("[watch] Exited with status " + intToStr(rc) + ". Watching for changes...")
                                 else eprintLn("[watch] Done. Watching for changes...")
                             },
                             Ok(Signaled(sig)) -> {
                                 cellSet(activeChild, None);
+                                cleanupWatchLiveBin(activeBin);
                                 eprintLn("[watch] Exited with signal " + intToStr(sig) + ". Watching for changes...")
                             },
-                            Err(_) -> cellSet(activeChild, None),
+                            Err(_) -> {
+                                cellSet(activeChild, None);
+                                cleanupWatchLiveBin(activeBin)
+                            },
                         }
                     } else if (pollSt < 0) {
-                        cellSet(activeChild, None)
+                        cellSet(activeChild, None);
+                        cleanupWatchLiveBin(activeBin)
                     } else ()
                 },
                 None -> (),
             };
             if (c_watch_should_stop() == 0) {
                 sleepMs(pollMs);
-                let nextSnap = computeWatchSnapshot(watchDirs, extraFiles);
+                let curDirs = cellGet(watchDirs);
+                let nextSnap = computeWatchSnapshot(curDirs, extraFiles);
                 if (nextSnap != cellGet(lastSnap)) {
-                    cellSet(lastSnap, settleWatchSnapshot(watchDirs, extraFiles, nextSnap));
+                    cellSet(lastSnap, settleWatchSnapshot(curDirs, extraFiles, nextSnap));
                     cellSet(changed, true)
                 } else ()
             } else ()
         }
     };
     stopWatchChild(activeChild);
+    cleanupWatchLiveBin(activeBin);
     Ok(0)
+}
+
+def collectProjectWatchRoots(baseDir: String, primaryRoot: String): List String = {
+    let outRev: Cell (List String) = cellNew(Nil);
+    let addRoot = (d: String) ->
+        if (strLen(d) > 0 && !ast.listContainsStr(cellGet(outRev), d)) {
+            cellSet(outRev, Cons(d, cellGet(outRev)))
+        } else ();
+    addRoot(primaryRoot);
+    match resolveScriptProjectContext(baseDir, None, Nil) {
+        Ok(Some((_, extSpecs, _, projDir))) -> {
+            addRoot(projDir);
+            let cp = cellNew(extSpecs);
+            while (match cellGet(cp) { Nil -> false, _ -> true }) {
+                match cellGet(cp) {
+                    Cons(ps, rp) -> {
+                        let cr = cellNew(ps.srcRoots);
+                        while (match cellGet(cr) { Nil -> false, _ -> true }) {
+                            match cellGet(cr) {
+                                Cons(sr, rr) -> {
+                                    let parent = pathDirname(sr);
+                                    if (strLen(parent) > 0 && fileExists(pathJoin(parent, "geisha.toml"))) {
+                                        addRoot(parent)
+                                    } else {
+                                        addRoot(sr)
+                                    };
+                                    cellSet(cr, rr)
+                                },
+                                Nil -> (),
+                            }
+                        };
+                        cellSet(cp, rp)
+                    },
+                    Nil -> (),
+                }
+            }
+        },
+        _ -> (),
+    };
+    listRev(cellGet(outRev))
 }
 
 def runWatchLoop(
     label: String,
-    watchDirs: List String,
+    getWatchDirs: () -> List String,
     extraFiles: List String,
     runOnce: () -> Result Int String
 ): Result Int String = {
     c_watch_install_signal_handlers();
     let pollMs = watchPollIntervalMs();
-    let lastSnap = cellNew(computeWatchSnapshot(watchDirs, extraFiles));
+    let watchDirs = cellNew(getWatchDirs());
+    let lastSnap = cellNew(computeWatchSnapshot(cellGet(watchDirs), extraFiles));
     let firstRun = cellNew(true);
     while (c_watch_should_stop() == 0) {
         clearWatchScreen();
@@ -4002,6 +5967,11 @@ def runWatchLoop(
         } else {
             eprintLn("[watch] Change detected — re-running " + label + "...")
         };
+        let refreshedDirs = getWatchDirs();
+        if (strJoin(refreshedDirs, "\n") != strJoin(cellGet(watchDirs), "\n")) {
+            cellSet(watchDirs, refreshedDirs);
+            cellSet(lastSnap, computeWatchSnapshot(refreshedDirs, extraFiles))
+        } else ();
         match runOnce() {
             Ok(rc) ->
                 if (rc != 0) eprintLn("[watch] Exited with status " + intToStr(rc) + ". Watching for changes...")
@@ -4015,9 +5985,10 @@ def runWatchLoop(
         let changed = cellNew(false);
         while (!cellGet(changed) && c_watch_should_stop() == 0) {
             sleepMs(pollMs);
-            let nextSnap = computeWatchSnapshot(watchDirs, extraFiles);
+            let curDirs = cellGet(watchDirs);
+            let nextSnap = computeWatchSnapshot(curDirs, extraFiles);
             if (nextSnap != cellGet(lastSnap)) {
-                cellSet(lastSnap, settleWatchSnapshot(watchDirs, extraFiles, nextSnap));
+                cellSet(lastSnap, settleWatchSnapshot(curDirs, extraFiles, nextSnap));
                 cellSet(changed, true)
             } else ()
         }
@@ -4031,10 +6002,15 @@ def runDriver(): Result Int String = {
         printUsage();
         Ok(0)
     } else {
-        let isTestSub = match opts.optSubcmd { Some("test") -> true, _ -> false };
+        let isDevDefaultSub = match opts.optSubcmd {
+            Some("test") -> true,
+            Some("eval") -> true,
+            Some("run") -> match opts.optInput { Some(_) -> true, None -> false },
+            _ -> false,
+        };
         let effOptLevel = match opts.optLevel {
             Some(lvl) -> lvl,
-            None -> if (opts.optDebug || isTestSub) "0" else "2",
+            None -> if (opts.optDebug || isDevDefaultSub) "0" else "2",
         };
         initDriverState(opts, effOptLevel);
         let optFlag = " -O" + effOptLevel;
@@ -4074,9 +6050,13 @@ def runDriver(): Result Int String = {
             Some("verify") -> runVerifySubcmd(opts),
             Some("run") -> {
                 let runOnce = () -> match opts.optInput {
+                    Some("-") -> {
+                        let code = readStdinAll()?;
+                        runInlineSource("<stdin>", code, opts.optSubArgs, opts, effOptLevel)
+                    },
                     Some(gsaFile) ->
-                        if (opts.optDebug || opts.optContracts != "erase") runUncachedScriptFile(gsaFile, opts.optSubArgs, opts.optRuntime, opts.optDebug, optFlag)
-                        else runCachedScriptFile(gsaFile, opts.optSubArgs, opts.optRuntime, effOptLevel, opts.optDebug, opts.optNoCache),
+                        if (opts.optDebug || opts.optContracts != "erase") runUncachedScriptFile(gsaFile, opts.optSubArgs, opts, optFlag)
+                        else runCachedScriptFile(gsaFile, opts.optSubArgs, opts, effOptLevel),
                     None ->
                         if (opts.optTarget == "macos-app" || opts.optTarget == "ios-sim-app") {
                             let projDir = match findProjectRoot(".") {
@@ -4112,18 +6092,25 @@ def runDriver(): Result Int String = {
                 };
                 if (opts.optWatch) {
                     match opts.optInput {
+                        Some("-") -> Err("cannot combine '--watch' with stdin '-'"),
                         Some(gsaFile) -> {
                             let dir = pathDirname(gsaFile);
-                            let watchRoot = match findProjectRoot(dir) {
-                                Some(pr) -> pr,
-                                None -> if (strLen(dir) == 0) "." else dir,
-                            };
+                            let searchDir = if (strLen(dir) == 0) "." else dir;
+                            let getDirs = () ->
+                                if (opts.optNoProject) [searchDir]
+                                else {
+                                    let watchRoot = match findProjectRoot(searchDir) {
+                                        Some(pr) -> pr,
+                                        None -> searchDir,
+                                    };
+                                    collectProjectWatchRoots(searchDir, watchRoot)
+                                };
                             runWatchProcessLoop(
                                 "geisha run " + gsaFile,
-                                [watchRoot],
+                                getDirs,
                                 [gsaFile],
                                 opts.optSubArgs,
-                                () -> buildCachedScriptBin(gsaFile, opts.optRuntime, effOptLevel, opts.optDebug, opts.optNoCache)
+                                () -> buildCachedScriptBin(gsaFile, opts, effOptLevel)
                             )
                         },
                         None -> {
@@ -4131,15 +6118,19 @@ def runDriver(): Result Int String = {
                                 Some(d) -> d,
                                 None -> returnDriverErr("no geisha.toml found in current or parent directories")?,
                             };
+                            let getDirs = () -> collectProjectWatchRoots(projDir, projDir);
                             if (opts.optTarget == "macos-app" || opts.optTarget == "ios-sim-app") {
-                                runWatchLoop("geisha run", [projDir], [pathJoin(projDir, "geisha.toml")], runOnce)
+                                runWatchLoop("geisha run", getDirs, [pathJoin(projDir, "geisha.toml")], runOnce)
                             } else {
                                 runWatchProcessLoop(
                                     "geisha run",
-                                    [projDir],
+                                    getDirs,
                                     [pathJoin(projDir, "geisha.toml")],
                                     opts.optSubArgs,
-                                    () -> cmdBuildProject(projDir, "native", false, false, None, None, opts.optRuntime, Nil, false, None, opts.optLevel, false, false, false, None, cbs)
+                                    () -> match cmdBuildProject(projDir, "native", false, false, None, None, opts.optRuntime, Nil, false, None, opts.optLevel, false, false, false, None, cbs) {
+                                        Ok(p) -> Ok((p, false)),
+                                        Err(e) -> Err(e),
+                                    }
                                 )
                             }
                         },
@@ -4148,14 +6139,16 @@ def runDriver(): Result Int String = {
                     runOnce()
                 }
             },
-            Some("eval") -> runEvalSubcmd(opts.optSubArgs, opts.optRuntime),
+            Some("eval") -> runEvalSubcmd(opts, effOptLevel),
+            Some("cache") -> cmdCache(opts.optSubArgs),
             Some("test") ->
                 if (opts.optWatch) {
                     let projDir = match findProjectRoot(".") {
                         Some(d) -> d,
                         None -> returnDriverErr("no geisha.toml found in current or parent directories")?,
                     };
-                    runWatchLoop("geisha test", [projDir], [pathJoin(projDir, "geisha.toml")], () -> {
+                    let getDirs = () -> collectProjectWatchRoots(projDir, projDir);
+                    runWatchLoop("geisha test", getDirs, [pathJoin(projDir, "geisha.toml")], () -> {
                         if (opts.optDocTest) { cmdDocTest(opts.optSubArgs, opts.optRuntime, cbs)?; Ok(0) }
                         else { cmdTest(opts.optRuntime, cbs)?; Ok(0) }
                     })

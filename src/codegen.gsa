@@ -13,14 +13,14 @@ use ast.{
     Scheme, ScmMono, schemeBody, sortUniqueStrings, typesEqual,
     Lit, LitInt, LitInt64, LitPendingInt, LitFloat, LitFloat32, LitChar, LitStr, LitBool, LitUnit,
     BinOp, OpAdd, OpAnd, OpOr, UnOp, UnNot, UnNeg, UnBitNot,
-    VarDecl,
+    VarDecl, MkVarDecl,
     Pattern, PatVar, PatWild, PatLit, PatTuple, PatCtor, PatStruct
 }
 use infer.{
     VariantInfo, AdtInfo, findVariantByName, applyExplicitSubst, buildPairMap, unwrapTransparentNewtype
 }
 use core.{
-    ClosureSpec, TaggedTerm, CoreArm, Term,
+    ClosureSpec, TaggedTerm, MkTerm, CoreArm, MkCoreArm, Term,
     TmLit, TmVar, TmGlobalVar, TmTuple, TmBlock, TmMakeCls, TmApplyCls, TmApplyDir,
     TmBin, TmUn, TmLet, TmIf, TmWhile, TmMatch, TmMakeData, TmGetTag,
     FunDef, GlobalValDef, ExternDef, EscapeInfo, CoreProgram,
@@ -1767,6 +1767,90 @@ def emitMainBody(mctx: ModEmitCtx, fctx: FnEmitCtx, mainFd: FunDef): Void = {
     ()
 }
 
+def emitMainExitCodeBody(mctx: ModEmitCtx, fctx: FnEmitCtx, mainFd: FunDef): Option String = {
+    installContainerPlan(mctx, fctx, mainFd.fnName);
+    installRegionPlans(mctx, fctx, mainFd.fnName);
+    cellSet(fctx.fcScopePlans, mapGet(mctx.mcEscape.escFnScopedAllocs, mainFd.fnName));
+    let retTy = schemeBody(mainFd.fnBody.tscm);
+    match retTy {
+        TyCon("Int") -> Some(genExpr(mctx, fctx, mainFd.fnBody, Nil, false)),
+        TyComp(TyComp(TyCon("std.result.Result"), _), errTy) -> {
+            let sp = mainFd.fnSpan;
+            let intScm = ScmMono(TyCon("Int"));
+            let okArm = MkCoreArm {
+                caPat: PatCtor("std.result.Ok", [PatWild]),
+                caGuard: None,
+                caBody: MkTerm { tspan: sp, tscm: intScm, tnode: TmLit(LitInt(0)) },
+            };
+            let errArgTerm = match errTy {
+                TyCon("String") -> MkTerm { tspan: sp, tscm: ScmMono(TyCon("String")), tnode: TmVar(".main_err") },
+                _ -> MkTerm { tspan: sp, tscm: ScmMono(TyCon("String")), tnode: TmLit(LitStr("main returned Err")) },
+            };
+            let reportCall = MkTerm {
+                tspan: sp,
+                tscm: ScmMono(TyVoid),
+                tnode: TmApplyDir(
+                    MkVarDecl { vname: "__gs_main_report_err", vscm: ScmMono(TyArr(TyCon("$Shared"), [TyCon("String")], TyVoid)) },
+                    [errArgTerm]
+                ),
+            };
+            let errBody = MkTerm {
+                tspan: sp,
+                tscm: intScm,
+                tnode: TmBlock([reportCall, MkTerm { tspan: sp, tscm: intScm, tnode: TmLit(LitInt(1)) }]),
+            };
+            let errArm = MkCoreArm {
+                caPat: PatCtor("std.result.Err", [PatVar(".main_err", sp)]),
+                caGuard: None,
+                caBody: errBody,
+            };
+            let wrapped = MkTerm {
+                tspan: sp,
+                tscm: intScm,
+                tnode: TmMatch(mainFd.fnBody, [okArm, errArm]),
+            };
+            Some(genExpr(mctx, fctx, wrapped, Nil, false))
+        },
+        TyComp(TyCon("std.option.Option"), _) -> {
+            let sp = mainFd.fnSpan;
+            let intScm = ScmMono(TyCon("Int"));
+            let someArm = MkCoreArm {
+                caPat: PatCtor("std.option.Some", [PatWild]),
+                caGuard: None,
+                caBody: MkTerm { tspan: sp, tscm: intScm, tnode: TmLit(LitInt(0)) },
+            };
+            let reportCall = MkTerm {
+                tspan: sp,
+                tscm: ScmMono(TyVoid),
+                tnode: TmApplyDir(
+                    MkVarDecl { vname: "__gs_main_report_err", vscm: ScmMono(TyArr(TyCon("$Shared"), [TyCon("String")], TyVoid)) },
+                    [MkTerm { tspan: sp, tscm: ScmMono(TyCon("String")), tnode: TmLit(LitStr("main returned None")) }]
+                ),
+            };
+            let noneBody = MkTerm {
+                tspan: sp,
+                tscm: intScm,
+                tnode: TmBlock([reportCall, MkTerm { tspan: sp, tscm: intScm, tnode: TmLit(LitInt(1)) }]),
+            };
+            let noneArm = MkCoreArm {
+                caPat: PatCtor("std.option.None", Nil),
+                caGuard: None,
+                caBody: noneBody,
+            };
+            let wrapped = MkTerm {
+                tspan: sp,
+                tscm: intScm,
+                tnode: TmMatch(mainFd.fnBody, [someArm, noneArm]),
+            };
+            Some(genExpr(mctx, fctx, wrapped, Nil, false))
+        },
+        _ -> {
+            let _ = genExpr(mctx, fctx, mainFd.fnBody, Nil, false);
+            None
+        },
+    }
+}
+
 def emitWasmInitFunction(out: StringBuf, mctx: ModEmitCtx, mainOpt: Option FunDef, globals: List GlobalValDef): Void = {
     let fctx = newFnEmitCtx("__geisha_init");
     emitEntryGlobals(mctx, fctx, globals);
@@ -1782,9 +1866,19 @@ def emitMainFunctions(out: StringBuf, mctx: ModEmitCtx, mainFd: FunDef, globals:
     let fctx = newFnEmitCtxDebug(mctx, "main", "main", "__geisha_main", mainFd.fnSpan);
     if (useGlobalsOnce) emitLine(fctx, "call void @__gs_init_globals_once()")
     else emitEntryGlobals(mctx, fctx, globals);
-    emitMainBody(mctx, fctx, mainFd);
-    if (!curBlockHasTerm(fctx)) emitTermLine(fctx, "ret void") else ();
-    flushFunctionToBuf(out, "define internal void @__geisha_main() nounwind", fctx);
+    let rcOpt = emitMainExitCodeBody(mctx, fctx, mainFd);
+    let returnsRc = match rcOpt {
+        Some(rcVal) -> {
+            if (!curBlockHasTerm(fctx)) emitTermLine(fctx, "ret i32 " + rcVal) else ();
+            flushFunctionToBuf(out, "define internal i32 @__geisha_main() nounwind", fctx);
+            true
+        },
+        None -> {
+            if (!curBlockHasTerm(fctx)) emitTermLine(fctx, "ret void") else ();
+            flushFunctionToBuf(out, "define internal void @__geisha_main() nounwind", fctx);
+            false
+        },
+    };
 
     // Emit C entry trampoline `@main(i32 %argc, ptr %argv)` with stack anchor strictly above `@__geisha_main`
     if (mctx.mcDebug) {
@@ -1800,8 +1894,13 @@ def emitMainFunctions(out: StringBuf, mctx: ModEmitCtx, mainFd: FunDef, globals:
         bufPushStr(out, "  store i64 0, ptr %anchor, align 8\n");
         bufPushStr(out, "  call void @gc_init_with_stack(i64 131072, ptr %anchor)\n");
         bufPushStr(out, "  call void @gc_enable_generational()\n");
-        bufPushStr(out, "  call void @__geisha_main()" + dbgSuffix + "\n");
-        bufPushStr(out, "  ret i32 0" + dbgSuffix + "\n}\n\n")
+        if (returnsRc) {
+            bufPushStr(out, "  %rc = call i32 @__geisha_main()" + dbgSuffix + "\n");
+            bufPushStr(out, "  ret i32 %rc" + dbgSuffix + "\n}\n\n")
+        } else {
+            bufPushStr(out, "  call void @__geisha_main()" + dbgSuffix + "\n");
+            bufPushStr(out, "  ret i32 0" + dbgSuffix + "\n}\n\n")
+        }
     } else {
         bufPushStr(out, "define i32 @main(i32 %argc, ptr %argv) nounwind {\nentry:\n");
         bufPushStr(out, "  store i32 %argc, ptr @__gs_argc\n");
@@ -1811,8 +1910,13 @@ def emitMainFunctions(out: StringBuf, mctx: ModEmitCtx, mainFd: FunDef, globals:
         bufPushStr(out, "  store i64 0, ptr %anchor, align 8\n");
         bufPushStr(out, "  call void @gc_init_with_stack(i64 131072, ptr %anchor)\n");
         bufPushStr(out, "  call void @gc_enable_generational()\n");
-        bufPushStr(out, "  call void @__geisha_main()\n");
-        bufPushStr(out, "  ret i32 0\n}\n\n")
+        if (returnsRc) {
+            bufPushStr(out, "  %rc = call i32 @__geisha_main()\n");
+            bufPushStr(out, "  ret i32 %rc\n}\n\n")
+        } else {
+            bufPushStr(out, "  call void @__geisha_main()\n");
+            bufPushStr(out, "  ret i32 0\n}\n\n")
+        }
     }
 }
 
