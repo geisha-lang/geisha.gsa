@@ -54,7 +54,40 @@ Geisha (`.gsa`) is a statically typed, Hindley-Milner functional-imperative lang
 
 ---
 
-## 3. Core Syntax & Semantics
+## 3. Geisha Taste (Idiomatic Design & Abstraction)
+
+> *Light as ML on the surface; exact to the metal underneath. Abstractions exist to eliminate uncertainty, not to stack layers.*
+
+1. **Choose the right abstraction tool — ADT vs Higher-Order Function vs Concept**:
+   - **Closed variation → ADT + exhaustive `match`**: Model finite states, errors, AST/IR nodes, and protocol variants as Sum Types so Maranget exhaustiveness catches missing cases at compile time. Never use stringly-typed tags, integer error codes, or "god structs" full of `Option` fields.
+   - **Local / composable variation → plain functions & combinators**: Pass functions or build first-class combinators (e.g. `Decoder a`, `mapChildren` / `foldChildren`, parsers). Do **not** invent a `concept` for one-off or locally varying behavior.
+   - **Open, law-bearing protocols → `concept`**: Define a `concept` only when the capability is open across types, needs global coherence, and obeys clear algebraic laws (`Eq`, `Ord`, `Hash`, `Show`, `Encode`, `Functor`).
+   - *Rule of thumb*: if a plain function works, don't promote it to a `concept`; if the set of cases is closed, don't replace an ADT with a `concept`.
+2. **Zero-leak boundaries (`pub opaque data` & zero-cost newtypes)**:
+   - Use `pub opaque data` whenever a type carries an invariant (validated paths, sorted views, `ForeignPtr` resources), keeping constructors and fields module-private and exposing only invariant-preserving operations.
+   - Wrap domain primitives in single-constructor `data` newtypes (`data UserId(Int)`, `data File(ForeignPtr)`). Small single-constructor structs unbox transparently and cross `extern` ABI at zero cost — don't pass bare `Int`, `String`, or `Ptr` and rely on parameter names.
+   - Keep runtime/FFI mechanics inside types: `Option Ptr` instead of `NULL` conventions, `ForeignPtr` → `ScopedPtr` auto-borrow with `NoScoped` returns, and `Send` / `Actor s` for concurrency.
+3. **Combinator-driven structure, flat control flow**:
+   - Factor out structure-generic traversal/rewrite primitives (`mapList`, `filterList`, `foldList`, `mapTermChildren`, data-driven tables) so each pass only states the 2–3 cases it cares about — avoid copy-pasted recursive `match`es and mutable "god contexts".
+   - Keep control flow linear top-to-bottom with `?`, irrefutable parameter destructuring (`def norm(Point { x, y }: Point)`), and expression-oriented `match`.
+4. **Pure interface, pragmatic local mutation**:
+   - Default to pure value semantics across module/function boundaries so callers never guess about hidden mutation.
+   - Inside hot local implementations, freely use `cell`/`@`/`<-`, `MutArray`, `StringBuf`, and `while` (stack-promoted by escape analysis when non-escaping), then freeze (`arrayFreeze`, `bufToString`) at the boundary.
+   - Avoid gratuitous Monad transformer stacks (`StateT`/`ExceptT`/`ReaderT`) for ordinary code: local `Cell` + `?` is clearer and has predictable performance.
+5. **Invariants in types first, contracts second, comments last**:
+   - Encode invariants in types (`data`, `pub opaque data`, `Send`, `ScopedPtr`), then in executable/verifiable contracts (`verified def` with `requires`/`ensures`/`invariant`/`decreases`), and reserve comments for *why*. If a contract is awkward to state, the abstraction boundary is usually wrong.
+6. **Surface restraint**:
+   - No `Mk*` constructor prefixes (use same-name shorthand `data Point { x: Float, y: Float }`), no ceremony or `@attribute` clutter, use Generic deriving (`data User : Eq, Ord`), and simplify by removing structural duplication rather than cramming lines.
+
+| ❌ Foreign Habit | ✅ Geisha Taste |
+| --- | --- |
+| **C / Go style**: mutable god structs full of `Cell` fields, string/int enums, `let rev = cell Nil; eachList(...); listRev(@rev)`, bare `Ptr`/`Int` handles | Small orthogonal ADTs + pure combinators (`mapList`/`foldList`) + `pub opaque data` / newtypes |
+| **Haskell style**: `Mk*` prefixes, `concept` for one-off strategies, deep Monad transformer stacks, non-tail recursion on large inputs | Same-name `data`, plain higher-order functions, local `cell`/`while` + `?` |
+| **OOP ceremony**: `XxxManager` / `XxxService` / `XxxEngine` wrapper shells for hypothetical extension | Plain data types + flat module functions, guarded by `pub opaque data` where invariants matter |
+
+---
+
+## 4. Core Syntax & Semantics
 
 ### Primitives & Built-ins
 - Types: `Int` (64-bit signed int `-9223372036854775808..9223372036854775807`; literals support decimal `1_000_000`, hex `0xFF_00`, octal `0o600`, and binary `0b1010_0101`), `Int32` (fixed 32-bit signed int for C ABI / compact numeric work; explicit suffix `42i32`, `0xFFi32`, `-2147483648i32`, or un-suffixed integer literals when the expected type is `Int32`), `Int64` (64-bit signed int; explicit suffix `10_000_000_000i64`, `0xFFFF_FFFF_FFFFi64`, `-9223372036854775808i64`, or un-suffixed literals when the expected type is `Int64`, e.g. `let x: Int64 = 10_000_000_000`), `Float` (f64, supports `_` separators like `1_000.5`), `Float32` (f32; explicit suffix `1.5f32`, `-2.5f32`, or un-suffixed float literals when the expected type is `Float32`, e.g. `let f: Float32 = 1.5`), `Bool`, `Char`, `String`, `Void` (`()`), `Ptr`, `ForeignPtr`, `ScopedPtr`, `GCHandle a` (typed GC-pinned handle with runtime `slot|generation` UAF/double-free checks), `CFnPtr a` (typed C function pointer preserving signature), `Simd n e` (128-bit & 256-bit hardware SIMD vectors via `std.simd`), `Cell a`, `MutArray a`, `ImmArray a`, `List a` (`Nil`, `Cons(h, t)`), `Option a` (`Some(v)`, `None` — available in prelude without `use std.option`), `Result a e` (`Ok(v)`, `Err(e)` — available in prelude without `use std.result`).
@@ -177,7 +210,7 @@ pub def (Eq k, Hash k) => lookupOr(m: Map k v, key: k, fallback: v): v = ...
 
 ---
 
-## 4. Standard Library Quick Index
+## 5. Standard Library Quick Index
 
 Run `geisha doc <module>` to get exact public signatures before using any module.
 
@@ -220,7 +253,7 @@ Run `geisha doc <module>` to get exact public signatures before using any module
 
 ---
 
-## 5. Package Manifest (`geisha.toml`)
+## 6. Package Manifest (`geisha.toml`)
 
 ```toml
 name = "my_app"
