@@ -707,10 +707,12 @@ const char *gs_sys_host_os(void)
 
 void gs_match_fail(void) { __builtin_trap(); }
 void gs_bounds_fail(int32_t idx, int32_t len) { (void)idx; (void)len; __builtin_trap(); }
+void gs_bounds_fail64(int64_t idx, int64_t len) { (void)idx; (void)len; __builtin_trap(); }
 void gs_div_zero_fail(void) { __builtin_trap(); }
 void gs_contract_fail(const char *msg) { (void)msg; __builtin_trap(); }
 void gs_panic(const char *msg) { (void)msg; __builtin_trap(); }
 void gs_conc_sleep_ms(int32_t ms) { (void)ms; }
+void gs_conc_sleep_ms64(int64_t ms) { (void)ms; }
 
 /* ---- Optional host logging bridge (dropped by --gc-sections if unused) ---- */
 
@@ -736,24 +738,26 @@ void putChar(const char c, void *fv)
     gs_wasm_host_log(buf, 1);
 }
 
-void putNumber(const int32_t n, void *fv)
+void putNumber(const int64_t n, void *fv)
 {
     (void)fv;
-    char buf[16];
+    char buf[32];
     int32_t pos = 0;
-    int64_t v = (int64_t)n;
-    if (v < 0) {
+    uint64_t uv;
+    if (n < 0) {
         buf[pos++] = '-';
-        v = -v;
+        uv = (uint64_t)(-(n + 1)) + 1ULL;
+    } else {
+        uv = (uint64_t)n;
     }
-    char tmp[16];
+    char tmp[24];
     int32_t tlen = 0;
-    if (v == 0) {
+    if (uv == 0) {
         tmp[tlen++] = '0';
     } else {
-        while (v > 0) {
-            tmp[tlen++] = (char)('0' + (v % 10));
-            v /= 10;
+        while (uv > 0) {
+            tmp[tlen++] = (char)('0' + (uv % 10));
+            uv /= 10;
         }
     }
     for (int32_t i = tlen - 1; i >= 0; i--) {
@@ -1191,6 +1195,14 @@ void gc_arena_destroy(void *arena_void)
 typedef void (*gs_tabulate_chunk_fn)(void *arr_ptr, int32_t lo, int32_t hi, void *cls_ptr);
 
 void gs_conc_par_tabulate(void *arr_ptr, int32_t n, gs_tabulate_chunk_fn chunk_fn, void *cls_ptr)
+{
+    if (n <= 0 || chunk_fn == NULL) return;
+    chunk_fn(arr_ptr, 0, n, cls_ptr);
+}
+
+typedef void (*gs_tabulate_chunk_fn64)(void *arr_ptr, int64_t lo, int64_t hi, void *cls_ptr);
+
+void gs_conc_par_tabulate64(void *arr_ptr, int64_t n, gs_tabulate_chunk_fn64 chunk_fn, void *cls_ptr)
 {
     if (n <= 0 || chunk_fn == NULL) return;
     chunk_fn(arr_ptr, 0, n, cls_ptr);

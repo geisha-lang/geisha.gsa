@@ -116,6 +116,36 @@ int32_t gs_atomic_cas(void *a, int32_t expected, int32_t desired)
     return ok ? 1 : 0;
 }
 
+void *gs_atomic64_new(int64_t init)
+{
+    int64_t *slot = (int64_t *)gc_alloc_atomic(sizeof(int64_t));
+    __atomic_store_n(slot, init, __ATOMIC_SEQ_CST);
+    return (void *)slot;
+}
+
+int64_t gs_atomic64_load(void *a)
+{
+    return __atomic_load_n((int64_t *)a, __ATOMIC_SEQ_CST);
+}
+
+void gs_atomic64_store(void *a, int64_t val)
+{
+    __atomic_store_n((int64_t *)a, val, __ATOMIC_SEQ_CST);
+}
+
+int64_t gs_atomic64_add(void *a, int64_t delta)
+{
+    return __atomic_fetch_add((int64_t *)a, delta, __ATOMIC_SEQ_CST);
+}
+
+int32_t gs_atomic64_cas(void *a, int64_t expected, int64_t desired)
+{
+    int64_t exp = expected;
+    bool ok = __atomic_compare_exchange_n(
+        (int64_t *)a, &exp, desired, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+    return ok ? 1 : 0;
+}
+
 /* ============================================================================
  * MVar (`std.sync`)
  * ============================================================================ */
@@ -932,6 +962,104 @@ void gs_conc_par_tabulate(void *arr_ptr, int32_t n, gs_tabulate_chunk_fn chunk_f
     }
 
     int32_t tail_lo = spawned * chunk;
+    if (tail_lo < n) {
+        chunk_fn(arr_ptr, tail_lo, n, cls_ptr);
+    }
+
+    jmp_buf jb;
+    GS_SAVE_REGS(jb);
+    gc_enter_blocking(&jb);
+    for (int32_t i = 0; i < launched; i++) {
+        gs_thread_join(tids[i]);
+    }
+    gc_leave_blocking();
+
+    (void)keep_arr;
+    (void)keep_cls;
+}
+
+void *gs_chan_new64(int64_t capacity)
+{
+    int32_t cap32 = capacity > INT32_MAX ? INT32_MAX : (capacity < 0 ? 0 : (int32_t)capacity);
+    return gs_chan_new(cap32);
+}
+
+void gs_task_wait_any64(void *mut_arr_ptr, int64_t count, int64_t timeout_ms)
+{
+    int32_t c32 = count > INT32_MAX ? INT32_MAX : (count < 0 ? 0 : (int32_t)count);
+    int32_t t32 = timeout_ms > INT32_MAX ? INT32_MAX : (timeout_ms < -1 ? -1 : (int32_t)timeout_ms);
+    gs_task_wait_any(mut_arr_ptr, c32, t32);
+}
+
+void gs_conc_sleep_ms64(int64_t ms)
+{
+    if (ms <= 0) return;
+    while (ms > INT32_MAX) {
+        gs_conc_sleep_ms(INT32_MAX);
+        ms -= INT32_MAX;
+    }
+    gs_conc_sleep_ms((int32_t)ms);
+}
+
+typedef struct {
+    void *arr_ptr;
+    int64_t lo;
+    int64_t hi;
+    gs_tabulate_chunk_fn64 chunk_fn;
+    void *cls_ptr;
+} gs_tabulate_arg64_t;
+
+static void *tabulate_worker_entry64(void *arg_void)
+{
+    gs_tabulate_arg64_t *arg = (gs_tabulate_arg64_t *)arg_void;
+    gc_thread_attach(__builtin_frame_address(0));
+    arg->chunk_fn(arg->arr_ptr, arg->lo, arg->hi, arg->cls_ptr);
+    gc_thread_detach();
+    return NULL;
+}
+
+void gs_conc_par_tabulate64(void *arr_ptr, int64_t n, gs_tabulate_chunk_fn64 chunk_fn, void *cls_ptr)
+{
+    if (n <= 0 || chunk_fn == NULL) return;
+    if (n < 64) {
+        chunk_fn(arr_ptr, 0, n, cls_ptr);
+        return;
+    }
+    int32_t workers = gs_conc_num_cpu();
+    if (workers <= 1) {
+        chunk_fn(arr_ptr, 0, n, cls_ptr);
+        return;
+    }
+    if (workers > 32) workers = 32;
+    if ((int64_t)workers > n) workers = (int32_t)n;
+
+    volatile void *keep_arr = arr_ptr;
+    volatile void *keep_cls = cls_ptr;
+
+    int32_t spawned = workers - 1;
+    gs_thread_t tids[32];
+    gs_tabulate_arg64_t args[32];
+    int64_t chunk = (n + workers - 1) / workers;
+    int32_t launched = 0;
+
+    for (int32_t w = 0; w < spawned; w++) {
+        int64_t lo = (int64_t)w * chunk;
+        int64_t hi = lo + chunk;
+        if (lo >= n) break;
+        if (hi > n) hi = n;
+        args[launched].arr_ptr = arr_ptr;
+        args[launched].lo = lo;
+        args[launched].hi = hi;
+        args[launched].chunk_fn = chunk_fn;
+        args[launched].cls_ptr = cls_ptr;
+        if (gs_thread_create(&tids[launched], tabulate_worker_entry64, &args[launched], false) == 0) {
+            launched++;
+        } else {
+            chunk_fn(arr_ptr, lo, hi, cls_ptr);
+        }
+    }
+
+    int64_t tail_lo = (int64_t)spawned * chunk;
     if (tail_lo < n) {
         chunk_fn(arr_ptr, tail_lo, n, cls_ptr);
     }

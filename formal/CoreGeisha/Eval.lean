@@ -309,7 +309,7 @@ def stepOnce (Δ : AdtEnv) (Φ : FunEnv) : Expr → Store → Option (Expr × St
     | none =>
       match asMakeData? e1 with
       | some (_, tag, vs) =>
-        if isValListB vs then some (.lit (.int (Int32.ofNat tag)), σ)
+        if isValListB vs then some (.lit (.int (Int64.ofNat tag)), σ)
         else
           match stepOnce Δ Φ e1 σ with
           | some (e1', σ') => some (.getTag e1', σ')

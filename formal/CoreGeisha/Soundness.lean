@@ -1609,7 +1609,7 @@ theorem canonical_bool {Δ : AdtEnv} {Φ : FunEnv} {Ψ : StoreTy} {Θ : TaskTy} 
 
 theorem canonical_int {Δ : AdtEnv} {Φ : FunEnv} {Ψ : StoreTy} {Θ : TaskTy} {v : Expr}
     (ht : HasType Δ Φ Ψ Θ emptyCtx v .int) (hv : IsValue v) :
-    ∃ n : Int32, v = .lit (.int n) := by
+    ∃ n : Int64, v = .lit (.int n) := by
   cases hv with
   | lit l => cases ht with | lit hl => cases hl; exact ⟨_, rfl⟩
   | loc _ => cases ht
@@ -1830,10 +1830,10 @@ theorem unOp_eval_progress {Δ : AdtEnv} {Φ : FunEnv} {Ψ : StoreTy} {Θ : Task
     exact ⟨_, σ, .none, .unVal (l' := .float32Bits (-(Float32.ofBits bits)).toBits) rfl⟩
   | intToI64 =>
     rcases canonical_int ht1 hv1 with ⟨n, rfl⟩
-    exact ⟨_, σ, .none, .unVal (l' := .int64 (Int64.ofInt n.toInt)) rfl⟩
+    exact ⟨_, σ, .none, .unVal (l' := .int64 n) rfl⟩
   | i64ToInt =>
     rcases canonical_int64 ht1 hv1 with ⟨n, rfl⟩
-    exact ⟨_, σ, .none, .unVal (l' := .int (Int32.ofInt n.toInt)) rfl⟩
+    exact ⟨_, σ, .none, .unVal (l' := .int n) rfl⟩
 
 theorem binOp_eval_progress {Δ : AdtEnv} {Φ : FunEnv} {Ψ : StoreTy} {Θ : TaskTy}
     {pool : ConcPool} {σ : Store} {op : BinOp} {v1 v2 : Expr} {τ1 τ2 τr : Ty}

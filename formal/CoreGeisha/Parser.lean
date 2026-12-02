@@ -291,7 +291,7 @@ private def parseBinOp : String → Except String BinOp
   | s => .error s!"unknown binary op '{s}'"
 
 private def parseLit : SExpr → Except String Lit
-  | .list [.atom "lit-int", n] => do pure (.int (← expectInt32 n))
+  | .list [.atom "lit-int", n] => do pure (.int (← expectInt64 n))
   | .list [.atom "lit-int64", n] => do pure (.int64 (← expectInt64 n))
   | .list [.atom "lit-float-bits", n] => do pure (.floatBits (← expectUInt64 n))
   | .list [.atom "lit-f32-bits", n] => do pure (.float32Bits (← expectUInt32 n))
@@ -319,7 +319,7 @@ private def parseParam : SExpr → Except String (Ident × Ty)
   | other => .error s!"invalid param: {repr other}"
 
 private partial def parseExpr : SExpr → Except String Expr
-  | .list [.atom "lit-int", n] => do pure (.lit (.int (← expectInt32 n)))
+  | .list [.atom "lit-int", n] => do pure (.lit (.int (← expectInt64 n)))
   | .list [.atom "lit-int64", n] => do pure (.lit (.int64 (← expectInt64 n)))
   | .list [.atom "lit-float-bits", n] => do pure (.lit (.floatBits (← expectUInt64 n)))
   | .list [.atom "lit-f32-bits", n] => do pure (.lit (.float32Bits (← expectUInt32 n)))

@@ -99,7 +99,7 @@ inductive ConcPrim where
 
 /-- Core literals (`Lit` in `src/ast.gsa`; IEEE-754 floats stored as exact bit patterns). -/
 inductive Lit where
-  | int : Int32 → Lit
+  | int : Int64 → Lit
   | int64 : Int64 → Lit
   | floatBits : UInt64 → Lit
   | float32Bits : UInt32 → Lit

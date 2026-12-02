@@ -601,8 +601,8 @@ def _run_m2(geisha: str, geisha_abs: str, runtime: str, runtime_abs: str, repo_r
         # Positive S1-S4 semantic alignment tests
         s_pos_file = tmp / "s1_s4_positive.gsa"
         s_pos_file.write_text(
-            "def shift32Masked(x: Int): Int\n"
-            "    requires x == 32\n"
+            "def shiftIntMasked(x: Int): Int\n"
+            "    requires x == 64\n"
             "    ensures r -> r == 1\n"
             "= 1 << x\n"
             "\n"
@@ -977,8 +977,8 @@ def _run_d3_d4(geisha: str, geisha_abs: str, runtime: str, runtime_abs: str, rep
         r_d3_bin = run([geisha, "--verified-opt", "--solver", z3_bin, "--runtime", runtime, "-O2", "-o", str(d3_pos_bin), str(d3_pos)])
         assert r_d3_bin.returncode == 0, f"D3 positive -O2 build failed:\n{r_d3_bin.stdout}\n{r_d3_bin.stderr}"
         r_d3_run = run([str(d3_pos_bin)])
-        assert r_d3_run.returncode == 0 and r_d3_run.stdout.strip() == "27:-2147483641", (
-            f"D3 positive -O2 run mismatch (expected 27:-2147483641):\nrc={r_d3_run.returncode}\nout={r_d3_run.stdout!r}\nerr={r_d3_run.stderr!r}"
+        assert r_d3_run.returncode == 0 and r_d3_run.stdout.strip() == "27:2147483655", (
+            f"D3 positive -O2 run mismatch (expected 27:2147483655):\nrc={r_d3_run.returncode}\nout={r_d3_run.stdout!r}\nerr={r_d3_run.stderr!r}"
         )
 
         # D3 Adversarial Negative 1 (Iron Law 1: unverified caller MUST exclude callee with `requires`)
@@ -1036,11 +1036,11 @@ def _run_d3_d4(geisha: str, geisha_abs: str, runtime: str, runtime_abs: str, rep
 
         # D3 Cache Isolation: `geisha run` vs `geisha run --verified-opt`
         r_run_plain = run([geisha, "run", "--runtime", runtime, str(d3_pos)])
-        assert r_run_plain.returncode == 0 and r_run_plain.stdout.strip() == "27:-2147483641", (
+        assert r_run_plain.returncode == 0 and r_run_plain.stdout.strip() == "27:2147483655", (
             f"D3 plain geisha run failed:\n{r_run_plain.stdout}\n{r_run_plain.stderr}"
         )
         r_run_vopt = run([geisha, "run", "--verified-opt", "--solver", z3_bin, "--runtime", runtime, str(d3_pos)])
-        assert r_run_vopt.returncode == 0 and r_run_vopt.stdout.strip() == "27:-2147483641", (
+        assert r_run_vopt.returncode == 0 and r_run_vopt.stdout.strip() == "27:2147483655", (
             f"D3 --verified-opt geisha run failed:\n{r_run_vopt.stdout}\n{r_run_vopt.stderr}"
         )
 
@@ -1753,7 +1753,7 @@ def _run_d3_d4(geisha: str, geisha_abs: str, runtime: str, runtime_abs: str, rep
             z6_wgc_runner.write_text(
                 f"import {{ probe, demand }} from {(tmp / 'z6_wgc_check.mjs').as_uri()!r};\n"
                 "const p = probe();\n"
-                "if (p !== 1) { console.error('BAD_PROBE', p); process.exit(2); }\n"
+                "if (p !== 1n) { console.error('BAD_PROBE', p); process.exit(2); }\n"
                 "let trapped = false;\n"
                 "try { demand(); } catch (e) { trapped = true; }\n"
                 "if (!trapped) { console.error('NO_TRAP'); process.exit(3); }\n"
@@ -2399,8 +2399,8 @@ def _run_e1_e8(geisha: str, geisha_abs: str, runtime: str, runtime_abs: str, rep
             "    let pc = popCount(x);\n"
             "    let tz = trailingZeros(x);\n"
             "    let lz = leadingZeros(x);\n"
-            "    assert(0 <= pc && pc <= 32 && 0 <= tz && tz <= 32 && 0 <= lz && lz <= 32);\n"
-            "    assert(popCount(0) == 0 && trailingZeros(0) == 32 && leadingZeros(0) == 32);\n"
+            "    assert(0 <= pc && pc <= 64 && 0 <= tz && tz <= 64 && 0 <= lz && lz <= 64);\n"
+            "    assert(popCount(0) == 0 && trailingZeros(0) == 64 && leadingZeros(0) == 64);\n"
             "    assert((setFlag(x, 4) & 4) == 4 && (clearFlag(x, 4) & 4) == 0)\n"
             "}\n"
             "def main(): Void = ()\n",
@@ -2587,9 +2587,9 @@ def _run_e9_e18(geisha: str, geisha_abs: str, runtime: str, runtime_abs: str, re
             "verified def exactBits(x: Int): Int\n"
             "    ensures r -> r == 1\n"
             "= {\n"
-            "    assert(bitPopCount(1) == 1 && bitPopCount(7) == 3 && bitPopCount(-1) == 32);\n"
-            "    assert(bitCtz(8) == 3 && bitCtz(1) == 0 && bitCtz(0) == 32);\n"
-            "    assert(bitClz(1) == 31 && bitClz(4) == 29 && bitClz(-1) == 0);\n"
+            "    assert(bitPopCount(1) == 1 && bitPopCount(7) == 3 && bitPopCount(-1) == 64);\n"
+            "    assert(bitCtz(8) == 3 && bitCtz(1) == 0 && bitCtz(0) == 64);\n"
+            "    assert(bitClz(1) == 63 && bitClz(4) == 61 && bitClz(-1) == 0);\n"
             "    assert(bitPopCount64(intToI64(5)) == 2 && bitCtz64(intToI64(8)) == 3 && bitClz64(intToI64(1)) == 63);\n"
             "    if (x != 0) {\n"
             "        assert(bitPopCount(x & (x - 1)) == bitPopCount(x) - 1)\n"
@@ -2848,14 +2848,14 @@ def _run_e9_e18(geisha: str, geisha_abs: str, runtime: str, runtime_abs: str, re
         e12_r4 = tmp / "e12_round4.gsa"
         e12_r4.write_text(
             "def successor(n: Int): Int\n"
-            "    requires n < 2147483647\n"
+            "    requires n < 9223372036854775807\n"
             "= n + 1\n"
             "verified def checkNext(n: Int): Void\n"
             "    ensures forall (i: Int) -> (i > n && i <= successor(n)) ==> i > n\n"
             "= ()\n"
             "\n"
             "def prev(n: Int): Int\n"
-            "    requires n > -2147483648\n"
+            "    requires n > -9223372036854775808\n"
             "= n - 1\n"
             "verified def checkPrev(n: Int): Void\n"
             "    ensures forall (i: Int) -> (i < n && i >= prev(n)) ==> i < n\n"
@@ -2870,9 +2870,9 @@ def _run_e9_e18(geisha: str, geisha_abs: str, runtime: str, runtime_abs: str, re
             "\n"
             "def main(): Void = {\n"
             "    checkNext(4);\n"
-            "    checkNext(2147483647);\n"
+            "    checkNext(9223372036854775807);\n"
             "    checkPrev(4);\n"
-            "    checkPrev(-2147483648);\n"
+            "    checkPrev(-9223372036854775808);\n"
             "    four();\n"
             "    printLn(\"ok\")\n"
             "}\n",
@@ -3042,7 +3042,7 @@ def _run_e9_e18(geisha: str, geisha_abs: str, runtime: str, runtime_abs: str, re
             "    requires n >= 0\n"
             "= n >= 0\n"
             "def successor(n: Int): Int\n"
-            "    requires n < 2147483647\n"
+            "    requires n < 9223372036854775807\n"
             "= n + 1\n"
             "verified def checkNextGuarded(n: Int): Void\n"
             "    requires n >= 0\n"
@@ -3061,7 +3061,7 @@ def _run_e9_e18(geisha: str, geisha_abs: str, runtime: str, runtime_abs: str, re
             "\n"
             "def main(): Void = {\n"
             "    checkNextGuarded(4);\n"
-            "    checkNextGuarded(2147483647);\n"
+            "    checkNextGuarded(9223372036854775807);\n"
             "    visitFront();\n"
             "    printLn(\"ok\")\n"
             "}\n",
@@ -3211,8 +3211,8 @@ def _run_e9_e18(geisha: str, geisha_abs: str, runtime: str, runtime_abs: str, re
             "    ensures forall (i: Int) -> (0 <= i && (i | 7) == 7 && observedIndep(n) && i / 2 == -1 && i < 8) ==> i < 8\n"
             "= ()\n"
             "verified def lastPair(): Void\n"
-            "    ensures exists (i: Int) -> (i >>> 1) == 2147483647 && i == -1\n"
-            "    ensures exists (i: Int) -> (i >>> 1) >= 2147483647 && i == -2\n"
+            "    ensures exists (i: Int) -> (i >>> 1) == 9223372036854775807 && i == -1\n"
+            "    ensures exists (i: Int) -> (i >>> 1) >= 9223372036854775807 && i == -2\n"
             "    ensures !(exists (i: Int) -> (i >>> 1) == -1)\n"
             "= ()\n"
             "def main(): Void = { visitIndep(1); lastPair(); printLn(\"ok\") }\n",
@@ -3832,7 +3832,7 @@ def _run_e19_main(geisha: str, geisha_abs: str, runtime: str, runtime_abs: str, 
             (src_dir / "nested" / "helper.gsa").write_text(
                 "pub def square(x: Int): Int\n"
                 "    ensures r -> r >= 0\n"
-                "= if (x > -46340 && x < 46340) x * x else 0\n",
+                "= if (x > -256 && x < 256) x * x else 0\n",
                 encoding="utf-8",
                 newline="\n",
             )

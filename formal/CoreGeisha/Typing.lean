@@ -165,7 +165,7 @@ def IsSend (Δ : AdtEnv) (τ : Ty) : Prop :=
 
 /-- Literal typing judgment. -/
 inductive LitHasType : Lit → Ty → Prop where
-  | int (n : Int32) : LitHasType (.int n) .int
+  | int (n : Int64) : LitHasType (.int n) .int
   | int64 (n : Int64) : LitHasType (.int64 n) .int64
   | floatBits (bits : UInt64) : LitHasType (.floatBits bits) .float
   | float32Bits (bits : UInt32) : LitHasType (.float32Bits bits) .float32
