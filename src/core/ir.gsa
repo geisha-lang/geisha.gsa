@@ -14,8 +14,9 @@ use ast.{
     BinOp, OpGe,
     UnOp,
     VarDecl, MkVarDecl,
-    Pattern, PatVar, PatTuple, PatCtor, PatStruct,
-    Span
+    Pattern, PatVar, PatTuple, PatCtor, PatStruct, patBoundNames,
+    Span,
+    eachList, mapList, anyList, eachOpt, mapOpt
 }
 use infer.{
     VariantInfo, AdtInfo, ConceptInfo, InstanceInfo,
@@ -446,52 +447,119 @@ pub def mkDecreasesCheckTerm(sp: Span, expr: TaggedTerm): TaggedTerm = {
 
 
 
-def coCollectDirectCallees(tm: TaggedTerm, out: Cell (List String)): Void = match tm.tnode {
-    TmApplyDir(vd, args) -> {
-        cellSet(out, addUniqueStr(cellGet(out), vd.vname));
-        coCollectDirectCalleesList(args, out)
-    },
-    TmMakeCls(_, cls, body) -> {
-        cellSet(out, addUniqueStr(cellGet(out), cls.clsEntry));
-        coCollectDirectCallees(body, out)
-    },
-    TmApplyCls(c, args) -> {
-        coCollectDirectCallees(c, out);
-        coCollectDirectCalleesList(args, out)
-    },
-    TmTuple(es) -> coCollectDirectCalleesList(es, out),
-    TmBlock(es) -> coCollectDirectCalleesList(es, out),
-    TmBin(_, l, r) -> { coCollectDirectCallees(l, out); coCollectDirectCallees(r, out) },
-    TmUn(_, e1) -> coCollectDirectCallees(e1, out),
-    TmLet(_, e1, e2) -> { coCollectDirectCallees(e1, out); coCollectDirectCallees(e2, out) },
-    TmIf(c, t, e) -> { coCollectDirectCallees(c, out); coCollectDirectCallees(t, out); coCollectDirectCallees(e, out) },
-    TmWhile(c, b) -> { coCollectDirectCallees(c, out); coCollectDirectCallees(b, out) },
+// ============================================================================
+// Generic Core IR (`TaggedTerm`) Traversal & Rewrite Combinators
+// ============================================================================
+
+pub def eachTermChild(tm: TaggedTerm, f: TaggedTerm -> Void): Void = match tm.tnode {
+    TmTuple(es) -> eachList(es, f),
+    TmBlock(es) -> eachList(es, f),
+    TmMakeCls(_, _, body) -> f(body),
+    TmApplyCls(c, args) -> { f(c); eachList(args, f) },
+    TmApplyDir(_, args) -> eachList(args, f),
+    TmBin(_, l, r) -> { f(l); f(r) },
+    TmUn(_, e) -> f(e),
+    TmGetTag(e) -> f(e),
+    TmLet(_, v, b) -> { f(v); f(b) },
+    TmIf(c, t, e) -> { f(c); f(t); f(e) },
+    TmWhile(c, b) -> { f(c); f(b) },
     TmMatch(s, arms) -> {
-        coCollectDirectCallees(s, out);
-        let cur = cellNew(arms);
-        while (match cellGet(cur) { Nil -> false, _ -> true }) {
-            match cellGet(cur) {
-                Cons(a, r) -> {
-                    match a.caGuard { Some(g) -> coCollectDirectCallees(g, out), None -> () };
-                    coCollectDirectCallees(a.caBody, out);
-                    cellSet(cur, r)
-                },
-                Nil -> (),
-            }
-        }
+        f(s);
+        eachList(arms, (a: CoreArm) -> { eachOpt(a.caGuard, f); f(a.caBody) })
     },
-    TmMakeData(_, _, es, _, _) -> coCollectDirectCalleesList(es, out),
-    TmGetTag(e1) -> coCollectDirectCallees(e1, out),
+    TmMakeData(_, _, fs, _, _) -> eachList(fs, f),
     _ -> (),
 }
 
-def coCollectDirectCalleesList(es: List TaggedTerm, out: Cell (List String)): Void = match es {
-    Nil -> (),
-    Cons(h, t) -> { coCollectDirectCallees(h, out); coCollectDirectCalleesList(t, out) },
+pub def anyTermChild(tm: TaggedTerm, f: TaggedTerm -> Bool): Bool = match tm.tnode {
+    TmTuple(es) -> anyList(es, f),
+    TmBlock(es) -> anyList(es, f),
+    TmMakeCls(_, _, body) -> f(body),
+    TmApplyCls(c, args) -> f(c) || anyList(args, f),
+    TmApplyDir(_, args) -> anyList(args, f),
+    TmBin(_, l, r) -> f(l) || f(r),
+    TmUn(_, e) -> f(e),
+    TmGetTag(e) -> f(e),
+    TmLet(_, v, b) -> f(v) || f(b),
+    TmIf(c, t, e) -> f(c) || f(t) || f(e),
+    TmWhile(c, b) -> f(c) || f(b),
+    TmMatch(s, arms) ->
+        f(s) || anyList(arms, (a: CoreArm) ->
+            (match a.caGuard { Some(g) -> f(g), None -> false }) || f(a.caBody)
+        ),
+    TmMakeData(_, _, fs, _, _) -> anyList(fs, f),
+    _ -> false,
+}
+
+pub def mapTermChildren(tm: TaggedTerm, f: TaggedTerm -> TaggedTerm): TaggedTerm = {
+    let nnode = match tm.tnode {
+        TmTuple(es) -> TmTuple(mapList(es, f)),
+        TmBlock(es) -> TmBlock(mapList(es, f)),
+        TmMakeCls(vd, cls, body) -> TmMakeCls(vd, cls, f(body)),
+        TmApplyCls(c, args) -> TmApplyCls(f(c), mapList(args, f)),
+        TmApplyDir(vd, args) -> TmApplyDir(vd, mapList(args, f)),
+        TmBin(op, l, r) -> TmBin(op, f(l), f(r)),
+        TmUn(op, e) -> TmUn(op, f(e)),
+        TmGetTag(e) -> TmGetTag(f(e)),
+        TmLet(vd, v, b) -> TmLet(vd, f(v), f(b)),
+        TmIf(c, t, e) -> TmIf(f(c), f(t), f(e)),
+        TmWhile(c, b) -> TmWhile(f(c), f(b)),
+        TmMatch(s, arms) -> TmMatch(f(s), mapList(arms, (a: CoreArm) ->
+            MkCoreArm { caPat: a.caPat, caGuard: mapOpt(a.caGuard, f), caBody: f(a.caBody) }
+        )),
+        TmMakeData(tn, tg, fs, ftys, targs) -> TmMakeData(tn, tg, mapList(fs, f), ftys, targs),
+        _ -> tm.tnode,
+    };
+    MkTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: nnode }
+}
+
+pub def mapTermChildrenScoped(
+    tm: TaggedTerm,
+    shadowed: List String,
+    f: (TaggedTerm, List String) -> TaggedTerm
+): TaggedTerm = {
+    let nnode = match tm.tnode {
+        TmMakeCls(vd, cls, body) -> TmMakeCls(vd, cls, f(body, Cons(vd.vname, shadowed))),
+        TmLet(vd, v, b) -> TmLet(vd, f(v, shadowed), f(b, Cons(vd.vname, shadowed))),
+        TmMatch(s, arms) -> TmMatch(f(s, shadowed), mapList(arms, (a: CoreArm) -> {
+            let sh2 = patBoundNames(a.caPat, shadowed);
+            MkCoreArm {
+                caPat: a.caPat,
+                caGuard: mapOpt(a.caGuard, g -> f(g, sh2)),
+                caBody: f(a.caBody, sh2),
+            }
+        })),
+        _ -> (mapTermChildren(tm, c -> f(c, shadowed))).tnode,
+    };
+    MkTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: nnode }
+}
+
+pub def anyTermChildScoped(
+    tm: TaggedTerm,
+    shadowed: List String,
+    f: (TaggedTerm, List String) -> Bool
+): Bool = match tm.tnode {
+    TmMakeCls(vd, _, body) -> f(body, Cons(vd.vname, shadowed)),
+    TmLet(vd, v, b) -> f(v, shadowed) || f(b, Cons(vd.vname, shadowed)),
+    TmMatch(s, arms) ->
+        f(s, shadowed) || anyList(arms, (a: CoreArm) -> {
+            let sh2 = patBoundNames(a.caPat, shadowed);
+            (match a.caGuard { Some(g) -> f(g, sh2), None -> false }) || f(a.caBody, sh2)
+        }),
+    _ -> anyTermChild(tm, c -> f(c, shadowed)),
+}
+
+def coCollectDirectCallees(tm: TaggedTerm, out: Cell (List String)): Void = {
+    match tm.tnode {
+        TmApplyDir(vd, _) -> out <- addUniqueStr(@out, vd.vname),
+        TmMakeCls(_, cls, _) -> out <- addUniqueStr(@out, cls.clsEntry),
+        _ -> (),
+    };
+    eachTermChild(tm, c -> coCollectDirectCallees(c, out))
 }
 
 pub def coComputeDirectCallees(tm: TaggedTerm): List String = {
-    let out: Cell (List String) = cellNew(Nil);
+    let out: Cell (List String) = cell Nil;
     coCollectDirectCallees(tm, out);
-    cellGet(out)
+    @out
 }
