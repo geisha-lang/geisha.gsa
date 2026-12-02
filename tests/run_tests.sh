@@ -12397,5 +12397,531 @@ if grep -q 'PrivateInner\|secretNum\|readonly \$:' "$TMP_DIR/w1b_opaque_dts.d.ts
 fi
 PASS=$((PASS + 1))
 
+# ============================================================================
+# Web Framework Prereqs: D1 (Irrefutable Param Patterns), D2 (Generic Decode A1), D3 (sys.net)
+# ============================================================================
+
+# D1 (1): Single-constructor irrefutable parameter pattern destructuring (native + js + wasm-gc + fmt + doc)
+cat > "$TMP_DIR/d1_param_patterns.gsa" << 'EOF'
+use std.str.intToStr
+
+pub data Path a (a)
+pub data Json a (a)
+pub data CreateUserReq { name: String, age: Int }
+pub data Point { x: Int, y: Int }
+pub data Inner (Int, Int)
+pub data Outer (Inner, Point)
+
+pub concept Score a {
+    def score(x: a): Int,
+    def scorePair(p: (a, Int)): Int = match p { (v, k) -> score(v) + k }
+}
+
+pub instance Score Point {
+    def score(Point { x, y }) = x * 10 + y
+}
+
+pub def getUser(Path(uid): Path Int, Json(CreateUserReq { name, age }): Json CreateUserReq): String =
+    name + "#" + intToStr(uid) + ":" + intToStr(age)
+
+pub def normSq(Point { x, y }: Point): Int
+    requires x >= 0 && y >= 0
+    ensures res -> res >= 0
+= x * x + y * y
+
+pub def swap((a, b): (Int, String)): (String, Int) = (b, a)
+
+pub def deep(Outer(Inner(x, _), Point { x: px, y }): Outer, _: Int): Int = x + px + y
+
+pub def main(): Void = {
+    let s1 = getUser(Path(7), Json(CreateUserReq { name: "ada", age: 36 }));
+    let n = normSq(Point { x: 3, y: 4 });
+    let (swS, swN) = swap((9, "hi"));
+    let d = deep(Outer(Inner(10, 999), Point { x: 20, y: 30 }), 123);
+    let sc = score(Point { x: 4, y: 5 });
+    let lam1 = (Path(a): Path Int, Point { x, y }: Point) -> a + x + y;
+    let lam2 = ((u, v)) -> u * v;
+    let r = lam1(Path(1), Point { x: 2, y: 3 }) + lam2((4, 5));
+    printLn(s1 + "|" + intToStr(n) + "|" + swS + ":" + intToStr(swN) + "|" + intToStr(d) + "|" + intToStr(sc) + "|" + intToStr(r))
+}
+EOF
+D1_EXPECTED="ada#7:36|25|hi:9|60|45|26"
+"$GEISHA_BIN" check "$TMP_DIR/d1_param_patterns.gsa" >/dev/null
+"$GEISHA_BIN" --contracts=check --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/d1_param_patterns$EXE_EXT" "$TMP_DIR/d1_param_patterns.gsa"
+assert_eq "d1_param_patterns_native" "$D1_EXPECTED" "$("$TMP_DIR/d1_param_patterns$EXE_EXT")"
+if command -v node >/dev/null 2>&1; then
+    "$GEISHA_BIN" --contracts=check --target js -o "$TMP_DIR/d1_param_patterns_js.mjs" "$TMP_DIR/d1_param_patterns.gsa"
+    assert_eq "d1_param_patterns_js" "$D1_EXPECTED" "$(node "$TMP_DIR/d1_param_patterns_js.mjs")"
+    "$GEISHA_BIN" --contracts=check --target wasm-gc -o "$TMP_DIR/d1_param_patterns_gc.wasm" "$TMP_DIR/d1_param_patterns.gsa"
+    assert_eq "d1_param_patterns_wasmgc" "$D1_EXPECTED" "$(node "$TMP_DIR/d1_param_patterns_gc.mjs")"
+fi
+# geisha fmt formatting & idempotency
+D1_FMT1="$("$GEISHA_BIN" fmt --stdout "$TMP_DIR/d1_param_patterns.gsa")"
+printf '%s' "$D1_FMT1" > "$TMP_DIR/d1_param_patterns_fmt1.gsa"
+D1_FMT2="$("$GEISHA_BIN" fmt --stdout "$TMP_DIR/d1_param_patterns_fmt1.gsa")"
+if [ "$D1_FMT1" != "$D1_FMT2" ]; then
+    echo "FAIL [d1_fmt_idempotent]: fmt output not idempotent" >&2
+    exit 1
+fi
+if ! printf '%s' "$D1_FMT1" | grep -q 'def getUser(Path(uid): Path Int, Json(CreateUserReq { name, age }): Json CreateUserReq): String =' \
+    || ! printf '%s' "$D1_FMT1" | grep -q 'def swap((a, b): (Int, String)): (String, Int) ='; then
+    echo "FAIL [d1_fmt_spacing]: unexpected formatted parameter patterns:" >&2
+    printf '%s\n' "$D1_FMT1" >&2
+    exit 1
+fi
+PASS=$((PASS + 1))
+
+# geisha doc renders pattern parameters cleanly without synthetic `$pat$`
+D1_DOC="$("$GEISHA_BIN" doc "$TMP_DIR/d1_param_patterns.gsa")"
+if ! printf '%s' "$D1_DOC" | grep -q 'pub def getUser(Path(uid): Path Int, Json(CreateUserReq { name, age }): Json CreateUserReq): String' \
+    || ! printf '%s' "$D1_DOC" | grep -q 'pub def normSq(Point { x, y }: Point): Int' \
+    || ! printf '%s' "$D1_DOC" | grep -q 'pub def swap((a, b): (Int, String)): (String, Int)' \
+    || printf '%s' "$D1_DOC" | grep -q '\$pat\$'; then
+    echo "FAIL [d1_doc_params]: unexpected geisha doc output:" >&2
+    printf '%s\n' "$D1_DOC" >&2
+    exit 1
+fi
+PASS=$((PASS + 1))
+
+# D1 (2): Refutable parameter patterns rejected with diag.formatSpanDiag
+cat > "$TMP_DIR/d1_refutable_adt.gsa" << 'EOF'
+def badOpt(Some(x): Option Int): Int = x
+def main(): Void = ()
+EOF
+set +e
+D1_ERR1="$("$GEISHA_BIN" check "$TMP_DIR/d1_refutable_adt.gsa" 2>&1)"
+D1_RC1=$?
+set -e
+if [ "$D1_RC1" -eq 0 ] || ! printf '%s' "$D1_ERR1" | grep -q "Refutable pattern in function parameter" || ! printf '%s' "$D1_ERR1" | grep -q "line 1:"; then
+    echo "FAIL [d1_refutable_adt]: expected span diag for refutable ADT param, got rc=$D1_RC1: $D1_ERR1" >&2
+    exit 1
+fi
+
+cat > "$TMP_DIR/d1_refutable_lit.gsa" << 'EOF'
+def badLit(0: Int): Int = 1
+def main(): Void = ()
+EOF
+set +e
+D1_ERR2="$("$GEISHA_BIN" check "$TMP_DIR/d1_refutable_lit.gsa" 2>&1)"
+D1_RC2=$?
+set -e
+if [ "$D1_RC2" -eq 0 ] || ! printf '%s' "$D1_ERR2" | grep -q "Refutable pattern in function parameter" || ! printf '%s' "$D1_ERR2" | grep -q "line 1:"; then
+    echo "FAIL [d1_refutable_lit]: expected span diag for refutable literal param, got rc=$D1_RC2: $D1_ERR2" >&2
+    exit 1
+fi
+
+cat > "$TMP_DIR/d1_refutable_nested.gsa" << 'EOF'
+data Path a (a)
+def badNested(Path(Some(x)): Path (Option Int)): Int = x
+def main(): Void = ()
+EOF
+set +e
+D1_ERR3="$("$GEISHA_BIN" check "$TMP_DIR/d1_refutable_nested.gsa" 2>&1)"
+D1_RC3=$?
+set -e
+if [ "$D1_RC3" -eq 0 ] || ! printf '%s' "$D1_ERR3" | grep -q "Refutable pattern in function parameter" || ! printf '%s' "$D1_ERR3" | grep -q "line 2:"; then
+    echo "FAIL [d1_refutable_nested]: expected span diag for nested refutable param, got rc=$D1_RC3: $D1_ERR3" >&2
+    exit 1
+fi
+PASS=$((PASS + 1))
+
+# D2 (1): Generic decode deriving (Option A1: KnownLabel + Field + Ctor + Result/Option) across native + js + wasm-gc
+cat > "$TMP_DIR/d2_generic_decode.gsa" << 'EOF'
+use std.codec.{Value, VNull, VInt, VFloat, VStr, VObj, DecodeErr, makeErr, formatErr}
+use std.list.{listAppend}
+use std.str.{intToStr}
+
+def lookupObjField(fs: List (String, Value), key: String): Option Value = match fs {
+    Nil -> None,
+    Cons((k, v), rest) -> if (k == key) Some(v) else lookupObjField(rest, key),
+}
+
+concept FromJson a {
+    fromJson: Value -> Result a DecodeErr
+}
+
+concept ToJson a {
+    toJson: a -> Value
+}
+
+instance FromJson Unit {
+    def fromJson(v) = match v {
+        VNull -> Ok(Unit),
+        _ -> Err(makeErr("$", "expected null")),
+    }
+}
+instance FromJson Int {
+    def fromJson(v) = match v {
+        VInt(n) -> Ok(i64ToInt(n)),
+        _ -> Err(makeErr("$", "expected int")),
+    }
+}
+instance FromJson Float {
+    def fromJson(v) = match v {
+        VFloat(f) -> Ok(f),
+        VInt(n) -> Ok(intToFloat(i64ToInt(n))),
+        _ -> Err(makeErr("$", "expected float")),
+    }
+}
+instance FromJson String {
+    def fromJson(v) = match v {
+        VStr(s) -> Ok(s),
+        _ -> Err(makeErr("$", "expected string")),
+    }
+}
+instance (KnownLabel l, FromJson a) => FromJson (Field l a) {
+    def fromJson(v) = withField((key, wrap) -> match v {
+        VObj(fs) -> match lookupObjField(fs, key) {
+            Some(fv) -> match fromJson(fv) {
+                Ok(x) -> Ok(wrap(x)),
+                Err(e) -> Err(makeErr("$." + key, e.message)),
+            },
+            None -> Err(makeErr("$." + key, "missing field")),
+        },
+        _ -> Err(makeErr("$", "expected object for field " + key)),
+    })
+}
+instance (KnownLabel l, FromJson a) => FromJson (Ctor l a) {
+    def fromJson(v) = withCtor((tag, wrap) -> match v {
+        VObj(fs) -> match lookupObjField(fs, tag) {
+            Some(inner) -> match fromJson(inner) {
+                Ok(x) -> Ok(wrap(x)),
+                Err(e) -> Err(makeErr("$." + tag, e.message)),
+            },
+            None -> Err(makeErr("$", "missing variant " + tag)),
+        },
+        _ -> Err(makeErr("$", "expected tagged object")),
+    })
+}
+instance (FromJson a, FromJson b) => FromJson (Prod a b) {
+    def fromJson(v) = {
+        let a = fromJson(v)?;
+        let b = fromJson(v)?;
+        Ok(Prod(a, b))
+    }
+}
+instance (FromJson a, FromJson b) => FromJson (Sum a b) {
+    def fromJson(v) = match fromJson(v) {
+        Ok(a) -> Ok(InL(a)),
+        Err(_) -> match fromJson(v) {
+            Ok(b) -> Ok(InR(b)),
+            Err(e) -> Err(e),
+        },
+    }
+}
+
+instance ToJson Unit { def toJson(_) = VNull }
+instance ToJson Int { def toJson(n) = VInt(intToI64(n)) }
+instance ToJson Float { def toJson(f) = VFloat(f) }
+instance ToJson String { def toJson(s) = VStr(s) }
+instance (KnownLabel l, ToJson a) => ToJson (Field l a) {
+    def toJson(f) = match f {
+        Field(v) -> VObj([(fieldName(f), toJson(v))]),
+    }
+}
+instance (KnownLabel l, ToJson a) => ToJson (Ctor l a) {
+    def toJson(c) = match c {
+        Ctor(v) -> VObj([(ctorName(c), toJson(v))]),
+    }
+}
+instance (ToJson a, ToJson b) => ToJson (Prod a b) {
+    def toJson(Prod(a, b)) = match (toJson(a), toJson(b)) {
+        (VObj(fa), VObj(fb)) -> VObj(listAppend(fa, fb)),
+        _ -> VNull,
+    }
+}
+instance (ToJson a, ToJson b) => ToJson (Sum a b) {
+    def toJson(s) = match s {
+        InL(a) -> toJson(a),
+        InR(b) -> toJson(b),
+    }
+}
+
+// Option-returning decode concept
+concept FromOpt a {
+    fromOpt: Value -> Option a
+}
+instance FromOpt Int {
+    def fromOpt(v) = match v { VInt(n) -> Some(i64ToInt(n)), _ -> None }
+}
+instance FromOpt String {
+    def fromOpt(v) = match v { VStr(s) -> Some(s), _ -> None }
+}
+instance (KnownLabel l, FromOpt a) => FromOpt (Field l a) {
+    def fromOpt(v) = withField((key, wrap) -> match v {
+        VObj(fs) -> match lookupObjField(fs, key) {
+            Some(fv) -> match fromOpt(fv) { Some(x) -> Some(wrap(x)), None -> None },
+            None -> None,
+        },
+        _ -> None,
+    })
+}
+instance (FromOpt a, FromOpt b) => FromOpt (Prod a b) {
+    def fromOpt(v) = {
+        let a = fromOpt(v)?;
+        let b = fromOpt(v)?;
+        Some(Prod(a, b))
+    }
+}
+
+// Bidirectional single concept (encode + decode sharing Field/Ctor Rep)
+concept Codec a {
+    enc: a -> Value,
+    dec: Value -> Result a DecodeErr,
+}
+instance Codec Int {
+    def enc(n) = VInt(intToI64(n))
+    def dec(v) = match v { VInt(n) -> Ok(i64ToInt(n)), _ -> Err(makeErr("$", "int")) }
+}
+instance Codec String {
+    def enc(s) = VStr(s)
+    def dec(v) = match v { VStr(s) -> Ok(s), _ -> Err(makeErr("$", "str")) }
+}
+instance (KnownLabel l, Codec a) => Codec (Field l a) {
+    def enc(f) = match f { Field(v) -> VObj([(fieldName(f), enc(v))]) }
+    def dec(v) = withField((key, wrap) -> match v {
+        VObj(fs) -> match lookupObjField(fs, key) {
+            Some(fv) -> match dec(fv) { Ok(x) -> Ok(wrap(x)), Err(e) -> Err(e) },
+            None -> Err(makeErr("$." + key, "missing")),
+        },
+        _ -> Err(makeErr("$", "obj")),
+    })
+}
+instance (Codec a, Codec b) => Codec (Prod a b) {
+    def enc(Prod(a, b)) = match (enc(a), enc(b)) {
+        (VObj(fa), VObj(fb)) -> VObj(listAppend(fa, fb)),
+        _ -> VNull,
+    }
+    def dec(v) = {
+        let a = dec(v)?;
+        let b = dec(v)?;
+        Ok(Prod(a, b))
+    }
+}
+
+data UserId : FromJson, ToJson, Eq (Int)
+data User : FromJson, ToJson, FromOpt, Codec, Eq { name: String, age: Int }
+data Pair : FromJson, ToJson, Eq (Int, String)
+data MangleEdge : FromJson, ToJson, Eq { a_b: Int, a: Int, b: Int }
+data Shape : FromJson, ToJson, Eq {
+    Circle(Float),
+    Rect { w: Float, h: Float },
+    Empty,
+}
+data Envelope a { tag: String, payload: a }
+instance (FromJson a) => FromJson (Envelope a)
+instance (ToJson a) => ToJson (Envelope a)
+
+def main(): Void = {
+    let uidJson = toJson(UserId(42));
+    let uidRaw = match uidJson { VInt(n) -> if (i64ToInt(n) == 42) "1" else "0", _ -> "0" };
+    let uidOk = match fromJson(uidJson) {
+        Ok(UserId(n)) -> if (n == 42 && uidRaw == "1") "1" else "0",
+        Err(_) -> "0",
+    };
+    let u0 = User { name: "Ada", age: 36 };
+    let userOk = match fromJson(toJson(u0)) {
+        Ok(u1) -> if (u1 == u0) u1.name + ":" + intToStr(u1.age) else "bad",
+        Err(e) -> formatErr(e),
+    };
+    let missingRes: Result User DecodeErr = fromJson(VObj([("name", VStr("Ada"))]));
+    let missingErr = match missingRes {
+        Ok(_) -> "unexpected-ok",
+        Err(e) -> e.path,
+    };
+    let pairOk = match fromJson(toJson(Pair(7, "ok"))) {
+        Ok(Pair(n, s)) -> intToStr(n) + s,
+        Err(_) -> "bad",
+    };
+    let sCircle = match fromJson(toJson(Circle(5.0))) {
+        Ok(Circle(r)) -> if (r == 5.0) "C5" else "C?",
+        _ -> "bad",
+    };
+    let sRect = match fromJson(toJson(Rect { w: 3.0, h: 4.0 })) {
+        Ok(Rect { w, h }) -> if (w == 3.0 && h == 4.0) "R34" else "R?",
+        _ -> "bad",
+    };
+    let sEmpty = match fromJson(toJson(Empty)) {
+        Ok(Empty) -> "E",
+        _ -> "bad",
+    };
+    let envRes: Result (Envelope UserId) DecodeErr = fromJson(toJson(Envelope { tag: "t", payload: UserId(9) }));
+    let envOk = match envRes {
+        Ok(Envelope { tag, payload: UserId(v) }) -> tag + intToStr(v),
+        Err(_) -> "bad",
+    };
+    let optHitRes: Option User = fromOpt(toJson(u0));
+    let optHit = match optHitRes {
+        Some(u) -> u.name,
+        None -> "none",
+    };
+    let optMissRes: Option User = fromOpt(VObj([("name", VStr("Ada"))]));
+    let optMiss = match optMissRes {
+        Some(_) -> "bad",
+        None -> "none",
+    };
+    let codecRes: Result User DecodeErr = dec(enc(u0));
+    let codecOk = match codecRes {
+        Ok(u2) -> if (u2 == u0) "1" else "0",
+        Err(_) -> "0",
+    };
+    let m0 = MangleEdge { a_b: 1, a: 2, b: 3 };
+    let mangleOk = match fromJson(toJson(m0)) {
+        Ok(m1) -> if (m1 == m0) "1" else "0",
+        Err(_) -> "0",
+    };
+    printLn(uidOk + "|" + userOk + "|" + missingErr + "|" + pairOk + "|" + sCircle + sRect + sEmpty + "|" + envOk + "|" + optHit + "/" + optMiss + "|" + codecOk + mangleOk)
+}
+EOF
+D2_EXPECTED="1|Ada:36|$.age|7ok|C5R34E|t9|Ada/none|11"
+"$GEISHA_BIN" check "$TMP_DIR/d2_generic_decode.gsa" >/dev/null
+"$GEISHA_BIN" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/d2_generic_decode$EXE_EXT" "$TMP_DIR/d2_generic_decode.gsa"
+assert_eq "d2_generic_decode_native" "$D2_EXPECTED" "$("$TMP_DIR/d2_generic_decode$EXE_EXT")"
+if command -v node >/dev/null 2>&1; then
+    "$GEISHA_BIN" --target js -o "$TMP_DIR/d2_generic_decode_js.mjs" "$TMP_DIR/d2_generic_decode.gsa"
+    assert_eq "d2_generic_decode_js" "$D2_EXPECTED" "$(node "$TMP_DIR/d2_generic_decode_js.mjs")"
+    "$GEISHA_BIN" --target wasm-gc -o "$TMP_DIR/d2_generic_decode_gc.wasm" "$TMP_DIR/d2_generic_decode.gsa"
+    assert_eq "d2_generic_decode_wasmgc" "$D2_EXPECTED" "$(node "$TMP_DIR/d2_generic_decode_gc.mjs")"
+fi
+PASS=$((PASS + 1))
+
+# D2 (2): Missing instance diagnostic pretty-prints label as `"email"` without leaking `$label:`
+cat > "$TMP_DIR/d2_pretty_label_err.gsa" << 'EOF'
+concept Decode a {
+    dec: String -> Option a
+}
+instance (KnownLabel l, Decode a) => Decode (Field l a) {
+    def dec(s) = withField((k, wrap) -> match dec(s) { Some(x) -> Some(wrap(x)), None -> None })
+}
+instance (Decode a, Decode b) => Decode (Prod a b) {
+    def dec(s) = {
+        let a = dec(s)?;
+        let b = dec(s)?;
+        Some(Prod(a, b))
+    }
+}
+instance Decode Int { def dec(_) = Some(1) }
+data BadUser : Decode { id: Int, email: String }
+def main(): Void = ()
+EOF
+set +e
+D2_ERR="$("$GEISHA_BIN" check "$TMP_DIR/d2_pretty_label_err.gsa" 2>&1)"
+D2_RC=$?
+set -e
+if [ "$D2_RC" -eq 0 ] || printf '%s' "$D2_ERR" | grep -q '\$label:'; then
+    echo "FAIL [d2_pretty_label_err]: expected error without raw \$label: prefix, got rc=$D2_RC: $D2_ERR" >&2
+    exit 1
+fi
+PASS=$((PASS + 1))
+
+# D3: sys.net socket primitives loopback integration test (timeouts, TCP_NODELAY, tcpShutdown half-close)
+cat > "$TMP_DIR/d3_sys_net_loopback.gsa" << 'EOF'
+use sys.net.{
+    TcpShutdown, ShutdownRead, ShutdownWrite, ShutdownBoth,
+    tcpListen, tcpLocalPort, tcpAccept, tcpConnect,
+    tcpRead, tcpWrite, tcpSetReadTimeout, tcpSetWriteTimeout,
+    tcpSetNoDelay, tcpShutdown, tcpClose, tcpCloseListener
+}
+use std.task.{spawn, await}
+use std.str.intToStr
+
+def main(): Void = match tcpListen("127.0.0.1", 0) {
+    Err(e) -> printLn("listen-err:" + e),
+    Ok(listener) -> {
+        let port = tcpLocalPort(listener);
+        let serverTask = spawn(() -> match tcpAccept(listener) {
+            Err(e) -> "accept-err:" + e,
+            Ok(srv) -> {
+                let nd1 = match tcpSetNoDelay(srv, true) { Ok(()) -> "1", Err(_) -> "0" };
+                let wt1 = match tcpSetWriteTimeout(srv, 500) { Ok(()) -> "1", Err(_) -> "0" };
+                let wt0 = match tcpSetWriteTimeout(srv, 0) { Ok(()) -> "1", Err(_) -> "0" };
+                // First read waits for client's message after client's read-timeout check
+                let first = match tcpRead(srv, 64) { Ok(s) -> s, Err(e) -> "r1err:" + e };
+                // Client calls ShutdownWrite after sending "ping", so second read must see EOF ("")
+                let eofStr = match tcpRead(srv, 64) {
+                    Ok(s) -> if (strLen(s) == 0) "EOF" else "NOEOF:" + s,
+                    Err(e) -> "r2err:" + e,
+                };
+                // Server can still reply on its write half, then half-close write so client sees EOF
+                let wOk = match tcpWrite(srv, "pong") { Ok(()) -> "1", Err(_) -> "0" };
+                let shSrvWr = match tcpShutdown(srv, ShutdownWrite) { Ok(()) -> "1", Err(_) -> "0" };
+                tcpClose(srv);
+                // Second connection: server calls ShutdownRead while client waits on read, then signals "ok"
+                let c2Res = match tcpAccept(listener) {
+                    Err(e) -> "a2err:" + e,
+                    Ok(srv2) -> {
+                        let r2 = match tcpShutdown(srv2, ShutdownRead) { Ok(()) -> "1", Err(_) -> "0" };
+                        let _ = tcpWrite(srv2, "ok");
+                        tcpClose(srv2);
+                        r2
+                    },
+                };
+                // Third connection: client calls ShutdownBoth while server waits on read (observing EOF)
+                let c3Res = match tcpAccept(listener) {
+                    Err(e) -> "a3err:" + e,
+                    Ok(srv3) -> {
+                        let e3 = match tcpRead(srv3, 16) { Ok(s) -> if (strLen(s) == 0) "1" else "0", Err(_) -> "0" };
+                        tcpClose(srv3);
+                        e3
+                    },
+                };
+                nd1 + wt1 + wt0 + ":" + first + ":" + eofStr + ":" + wOk + shSrvWr + c2Res + c3Res
+            },
+        });
+        match tcpConnect("127.0.0.1", port) {
+            Err(e) -> {
+                tcpCloseListener(listener);
+                let _ = await(serverTask);
+                printLn("connect-err:" + e)
+            },
+            Ok(cli) -> {
+                let ndOff = match tcpSetNoDelay(cli, false) { Ok(()) -> "1", Err(_) -> "0" };
+                let ndOn = match tcpSetNoDelay(cli, true) { Ok(()) -> "1", Err(_) -> "0" };
+                // Read timeout must fail with Err when peer has not written anything
+                let rtSet = match tcpSetReadTimeout(cli, 80) { Ok(()) -> "1", Err(_) -> "0" };
+                let timedOut = match tcpRead(cli, 64) {
+                    Err(_) -> "TIMEOUT",
+                    Ok(s) -> "UNEXPECTED:" + s,
+                };
+                // Clear timeout (ms <= 0), write payload, half-close write direction
+                let rtClr = match tcpSetReadTimeout(cli, 0) { Ok(()) -> "1", Err(_) -> "0" };
+                let sent = match tcpWrite(cli, "ping") { Ok(()) -> "1", Err(_) -> "0" };
+                let shWr = match tcpShutdown(cli, ShutdownWrite) { Ok(()) -> "1", Err(_) -> "0" };
+                // Read server reply + EOF after our ShutdownWrite
+                let reply = match tcpRead(cli, 64) { Ok(s) -> s, Err(e) -> "reply-err:" + e };
+                let replyEof = match tcpRead(cli, 64) {
+                    Ok(s) -> if (strLen(s) == 0) "EOF" else "NOEOF:" + s,
+                    Err(e) -> "reof-err:" + e,
+                };
+                tcpClose(cli);
+                let msg2 = match tcpConnect("127.0.0.1", port) {
+                    Err(_) -> "err",
+                    Ok(cli2) -> {
+                        let s = match tcpRead(cli2, 16) { Ok(v) -> v, Err(_) -> "" };
+                        tcpClose(cli2);
+                        s
+                    },
+                };
+                let shBoth = match tcpConnect("127.0.0.1", port) {
+                    Err(_) -> "0",
+                    Ok(cli3) -> {
+                        let b = match tcpShutdown(cli3, ShutdownBoth) { Ok(()) -> "1", Err(_) -> "0" };
+                        tcpClose(cli3);
+                        b
+                    },
+                };
+                let srvRes = await(serverTask);
+                tcpCloseListener(listener);
+                printLn(ndOff + ndOn + rtSet + ":" + timedOut + ":" + rtClr + sent + shWr + ":" + reply + ":" + replyEof + ":" + msg2 + shBoth + "|" + srvRes)
+            },
+        }
+    },
+}
+EOF
+"$GEISHA_BIN" check "$TMP_DIR/d3_sys_net_loopback.gsa" >/dev/null
+"$GEISHA_BIN" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/d3_sys_net_loopback$EXE_EXT" "$TMP_DIR/d3_sys_net_loopback.gsa"
+assert_eq "d3_sys_net_loopback" "111:TIMEOUT:111:pong:EOF:ok1|111:ping:EOF:1111" "$("$TMP_DIR/d3_sys_net_loopback$EXE_EXT")"
+PASS=$((PASS + 1))
+
 echo "All $PASS end-to-end test suites passed!"
 

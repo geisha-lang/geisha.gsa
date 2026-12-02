@@ -230,17 +230,29 @@ def lookupAdtForCtor(inf: InferOutput, ctorQName: String): Option String = {
     cellGet(found)
 }
 
+def isSynthPatParamName(nm: String): Bool = strStartsWith(nm, "$pat$")
+
+def peelParamPatBodyStart(body: Form): Int = match body.node {
+    ExContract(_, inner) -> peelParamPatBodyStart(inner),
+    ExMatch(scrut, Cons(arm, Nil)) -> match scrut.node {
+        ExVar(sn) if (isSynthPatParamName(sn)) -> peelParamPatBodyStart(arm.body),
+        _ -> body.pos.start,
+    },
+    _ -> body.pos.start,
+}
+
 def findLocalDeclInForm(src: String, f: Form, fileId: Int, off: Int, word: String): Option LocalBind =
     if (f.pos.fileId != fileId || off < f.pos.start || off > f.pos.end) None
     else match f.node {
         ExAbs(ps, _, body) -> {
-            let headEnd = if (body.pos.start > f.pos.start) body.pos.start else f.pos.end;
+            let rawStart = peelParamPatBodyStart(body);
+            let headEnd = if (rawStart > f.pos.start) rawStart else f.pos.end;
             let found: Cell (Option LocalBind) = cellNew(None);
             let cp = cellNew(ps);
             while (match cellGet(found) { None -> true, Some(_) -> false } && match cellGet(cp) { Nil -> false, _ -> true }) {
                 match cellGet(cp) {
                     Cons(vd, r) -> {
-                        if (vd.vname == word) {
+                        if (!isSynthPatParamName(vd.vname) && vd.vname == word) {
                             let bsp = locateBinderSpan(src, fileId, vd.vname, f.pos.start, headEnd);
                             if (off >= bsp.start && off <= bsp.end) {
                                 cellSet(found, Some(MkLocalBind { lbName: vd.vname, lbSpan: bsp, lbScheme: vd.vscm }))
@@ -401,12 +413,13 @@ def findLocalDeclAtOffset(src: String, defs: List Def, fileId: Int, off: Int, wo
                         ItForm(f) -> {
                             match f.node {
                                 ExAbs(ps, _, body) -> {
-                                    let headEnd = if (body.pos.start > d.dpos.start) body.pos.start else d.dpos.end;
+                                    let rawStart = peelParamPatBodyStart(body);
+                                    let headEnd = if (rawStart > d.dpos.start) rawStart else d.dpos.end;
                                     let cp = cellNew(ps);
                                     while (match cellGet(found) { None -> true, Some(_) -> false } && match cellGet(cp) { Nil -> false, _ -> true }) {
                                         match cellGet(cp) {
                                             Cons(vd, rp) -> {
-                                                if (vd.vname == word) {
+                                                if (!isSynthPatParamName(vd.vname) && vd.vname == word) {
                                                     let bsp = locateBinderSpan(src, fileId, vd.vname, d.dpos.start, headEnd);
                                                     if (off >= bsp.start && off <= bsp.end) {
                                                         cellSet(found, Some(MkLocalBind { lbName: vd.vname, lbSpan: bsp, lbScheme: vd.vscm }))
@@ -1059,17 +1072,20 @@ def collectLocalOccsInForm(
         ExAbs(ps, _, body) -> {
             let nextLocals = cellNew(locals);
             let targetInParams = cellNew(false);
-            if (f.pos.fileId == fileId && f.pos.start < body.pos.start) {
+            let rawStart = peelParamPatBodyStart(body);
+            if (f.pos.fileId == fileId && f.pos.start < rawStart) {
                 let cp = cellNew(ps);
                 while (match cellGet(cp) { Nil -> false, _ -> true }) {
                     match cellGet(cp) {
                         Cons(vd, r) -> {
-                            let bsp = locateBinderSpan(src, fileId, vd.vname, f.pos.start, body.pos.start);
-                            if (spanEq(bsp, targetDefSpan)) {
-                                cellSet(targetInParams, true);
-                                if (includeDecl) pushOcc(seen, outRev, uri, src, bsp.start, bsp.end) else ()
+                            if (!isSynthPatParamName(vd.vname)) {
+                                let bsp = locateBinderSpan(src, fileId, vd.vname, f.pos.start, rawStart);
+                                if (spanEq(bsp, targetDefSpan)) {
+                                    cellSet(targetInParams, true);
+                                    if (includeDecl) pushOcc(seen, outRev, uri, src, bsp.start, bsp.end) else ()
+                                } else ();
+                                cellSet(nextLocals, Cons(MkLocalBind { lbName: vd.vname, lbSpan: bsp, lbScheme: vd.vscm }, cellGet(nextLocals)))
                             } else ();
-                            cellSet(nextLocals, Cons(MkLocalBind { lbName: vd.vname, lbSpan: bsp, lbScheme: vd.vscm }, cellGet(nextLocals)));
                             cellSet(cp, r)
                         },
                         Nil -> (),
@@ -1082,9 +1098,11 @@ def collectLocalOccsInForm(
                             while (match cellGet(cp2) { Nil -> false, _ -> true }) {
                                 match cellGet(cp2) {
                                     Cons(vd, r) -> {
-                                        let bsp = locateBinderSpan(src, fileId, vd.vname, f.pos.start, body.pos.start);
-                                        if (!spanEq(bsp, targetDefSpan) && vd.vname == nn) {
-                                            cellSet(conflict, Some("Duplicate parameter name '" + nn + "' in scope"))
+                                        if (!isSynthPatParamName(vd.vname)) {
+                                            let bsp = locateBinderSpan(src, fileId, vd.vname, f.pos.start, rawStart);
+                                            if (!spanEq(bsp, targetDefSpan) && vd.vname == nn) {
+                                                cellSet(conflict, Some("Duplicate parameter name '" + nn + "' in scope"))
+                                            } else ()
                                         } else ();
                                         cellSet(cp2, r)
                                     },
@@ -2339,7 +2357,10 @@ def collectTypeOccsInDef(
     match d.item {
         ItForm(f) -> {
             let bodyStart = match f.node {
-                ExAbs(_, _, body) -> if (body.pos.start > d.dpos.start) body.pos.start else d.dpos.end,
+                ExAbs(_, _, body) -> {
+                    let rawStart = peelParamPatBodyStart(body);
+                    if (rawStart > d.dpos.start) rawStart else d.dpos.end
+                },
                 _ -> if (f.pos.start > d.dpos.start) f.pos.start else d.dpos.end,
             };
             let occs = findTypeTokIndicesInSigHeader(rscope.rsToks, target.stName, d.dpos.start, bodyStart);
@@ -2431,19 +2452,22 @@ pub def collectSymbolOccurrences(
                                     ItForm(f) -> {
                                         let defLocals: List LocalBind = match f.node {
                                             ExAbs(ps, _, body) -> {
-                                                let headEnd = if (body.pos.start > d.dpos.start) body.pos.start else d.dpos.end;
+                                                let rawStart = peelParamPatBodyStart(body);
+                                                let headEnd = if (rawStart > d.dpos.start) rawStart else d.dpos.end;
                                                 let acc = cellNew(Nil);
                                                 let targetInParams = cellNew(false);
                                                 let cp = cellNew(ps);
                                                 while (match cellGet(cp) { Nil -> false, _ -> true }) {
                                                     match cellGet(cp) {
                                                         Cons(vd, rp) -> {
-                                                            let bsp = locateBinderSpan(currentDoc.dsText, currentDoc.dsFileId, vd.vname, d.dpos.start, headEnd);
-                                                            if (spanEq(bsp, target.stDefSpan)) {
-                                                                cellSet(targetInParams, true);
-                                                                if (includeDecl) pushOcc(seen, outRev, currentDoc.dsUri, currentDoc.dsText, bsp.start, bsp.end) else ()
+                                                            if (!isSynthPatParamName(vd.vname)) {
+                                                                let bsp = locateBinderSpan(currentDoc.dsText, currentDoc.dsFileId, vd.vname, d.dpos.start, headEnd);
+                                                                if (spanEq(bsp, target.stDefSpan)) {
+                                                                    cellSet(targetInParams, true);
+                                                                    if (includeDecl) pushOcc(seen, outRev, currentDoc.dsUri, currentDoc.dsText, bsp.start, bsp.end) else ()
+                                                                } else ();
+                                                                cellSet(acc, Cons(MkLocalBind { lbName: vd.vname, lbSpan: bsp, lbScheme: vd.vscm }, cellGet(acc)))
                                                             } else ();
-                                                            cellSet(acc, Cons(MkLocalBind { lbName: vd.vname, lbSpan: bsp, lbScheme: vd.vscm }, cellGet(acc)));
                                                             cellSet(cp, rp)
                                                         },
                                                         Nil -> (),
@@ -2456,9 +2480,11 @@ pub def collectSymbolOccurrences(
                                                             while (match cellGet(cp2) { Nil -> false, _ -> true }) {
                                                                 match cellGet(cp2) {
                                                                     Cons(vd, rp) -> {
-                                                                        let bsp = locateBinderSpan(currentDoc.dsText, currentDoc.dsFileId, vd.vname, d.dpos.start, headEnd);
-                                                                        if (!spanEq(bsp, target.stDefSpan) && vd.vname == nn) {
-                                                                            cellSet(conflict, Some("Duplicate parameter name '" + nn + "' in scope"))
+                                                                        if (!isSynthPatParamName(vd.vname)) {
+                                                                            let bsp = locateBinderSpan(currentDoc.dsText, currentDoc.dsFileId, vd.vname, d.dpos.start, headEnd);
+                                                                            if (!spanEq(bsp, target.stDefSpan) && vd.vname == nn) {
+                                                                                cellSet(conflict, Some("Duplicate parameter name '" + nn + "' in scope"))
+                                                                            } else ()
                                                                         } else ();
                                                                         cellSet(cp2, rp)
                                                                     },

@@ -1938,6 +1938,55 @@ def main() -> int:
         res_w = subprocess.run([abs_geisha_bin, "run", str(run_w_dir / "main.gsa")], cwd=str(run_w_dir), env=run_env, capture_output=True, text=True, timeout=60)
         assert res_w.returncode == 0 and res_w.stdout.strip() == "10", f"w failed: rc={res_w.returncode} stdout={res_w.stdout!r} stderr={res_w.stderr!r}"
 
+        # (x) Irrefutable parameter pattern destructuring: hover, definition, inlayHint (no `$pat$`), and rename
+        x_dir = root / "param_pat_lsp"
+        x_dir.mkdir(parents=True)
+        x_path = x_dir / "main.gsa"
+        x_src = (
+            "use std.str.intToStr\n"
+            "data Path a (a)\n"
+            "data Point { x: Int, y: Int }\n"
+            "def combine(Path(uid): Path Int, Point { x, y }: Point, scale: Int): Int =\n"
+            "    (uid + x + y) * scale\n"
+            "def main(): Void = printLn(intToStr(combine(Path(10), Point { x: 2, y: 3 }, 4)))\n"
+        )
+        x_path.write_text(x_src, encoding="utf-8")
+        x_uri = path_to_uri(x_path)
+        client.notifications.clear()
+        client.notify("textDocument/didOpen", {"textDocument": {"uri": x_uri, "languageId": "geisha", "version": 1, "text": x_src}})
+        assert client.wait_diag_for(x_uri) == []
+        # Hover on `uid` in body resolves its binding
+        hov_uid = client.request("textDocument/hover", {
+            "textDocument": {"uri": x_uri},
+            "position": {"line": 4, "character": 6},
+        })
+        assert hov_uid.get("result") is not None, f"expected hover on pattern-bound param `uid`: {hov_uid}"
+        # Go-to-definition from `scale` in body jumps to `scale` in param list (after pattern params!)
+        def_scale = client.request("textDocument/definition", {
+            "textDocument": {"uri": x_uri},
+            "position": {"line": 4, "character": 21},
+        })
+        def_res = def_scale.get("result")
+        def_loc = def_res[0] if isinstance(def_res, list) else def_res
+        assert def_loc and def_loc["range"]["start"]["line"] == 3, f"expected definition on param after pattern params: {def_scale}"
+        # Inlay hints on call `combine(Path(10), Point { x: 2, y: 3 }, 4)` must NOT leak `$pat$`
+        ih_x = client.request("textDocument/inlayHint", {
+            "textDocument": {"uri": x_uri},
+            "range": {"start": {"line": 0, "character": 0}, "end": {"line": 6, "character": 0}},
+        })
+        ih_labels = [h.get("label", "") for h in (ih_x.get("result") or [])]
+        assert not any("$pat$" in str(lbl) for lbl in ih_labels), f"inlay hints leaked synthetic $pat$ name: {ih_labels}"
+        assert any(str(lbl) == "scale:" for lbl in ih_labels), f"expected inlay hint for plain param `scale:` after pattern params: {ih_labels}"
+        # Rename `uid` inside `Path(uid)` updates both pattern and body
+        ren_uid = client.request("textDocument/rename", {
+            "textDocument": {"uri": x_uri},
+            "position": {"line": 4, "character": 6},
+            "newName": "userId",
+        })
+        assert "result" in ren_uid, f"expected rename on pattern param `uid` to succeed: {ren_uid}"
+        new_x = apply_edits(x_src, ren_uid["result"]["changes"][x_uri])
+        assert "Path(userId): Path Int" in new_x and "(userId + x + y) * scale" in new_x, f"unexpected pattern param rename result: {new_x!r}"
+
         # 12. shutdown -> requests return -32600; exit -> rc == 0
         shut = client.request("shutdown")
         assert shut["result"] is None

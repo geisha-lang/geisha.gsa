@@ -11,7 +11,7 @@ use std.str.{intToStr, strJoin, strStartsWith, strEndsWith}
 use ast.{
     Span, emptySpan,
     Type, TyVoid, TyVar, TyCon, TyArr, TyTuple, TyComp,
-    isModeVarName, composeTypes, ftvOrdered, listContainsStr, addUniqueStr, typeToString, prettyType, typesEqual, typeListsEqual,
+    isModeVarName, isLabelTypeName, extractLabelTypeName, composeTypes, ftvOrdered, listContainsStr, addUniqueStr, typeToString, prettyType, typesEqual, typeListsEqual,
     ConstraintSpec, MkConstraint, FunDep, MkFunDep,
     Scheme, ScmMono, ScmPoly, ScmPolyConstrained, ScmSlot,
     schemeBody, schemeTypeParams, schemeConstraints,
@@ -156,12 +156,35 @@ pub def envExtend(env: TypeEnv, name: String, scm: Scheme): TypeEnv =
 pub def envExtendMany(env: TypeEnv, bindings: List (String, Scheme)): TypeEnv =
     MkTypeEnv { locals: listAppend(bindings, env.locals), base: env.base }
 
+def hexNibbleByte(v: Int): Int =
+    if (v < 10) 48 + v else 87 + v
+
+def mangleLabelName(s: String): String = {
+    let n = strLen(s);
+    if (n <= 0) "$L0__"
+    else {
+        let hexArr = arrayNew(n * 2, 48);
+        let i = cellNew(0);
+        while (cellGet(i) < n) {
+            let idx = cellGet(i);
+            let b = strByteAt(s, idx);
+            arraySet(hexArr, idx * 2, hexNibbleByte(bitAnd(bitShr(b, 4), 15)));
+            arraySet(hexArr, idx * 2 + 1, hexNibbleByte(bitAnd(b, 15)));
+            cellSet(i, idx + 1)
+        };
+        "$L" + intToStr(n) + "_" + strFromBytes(hexArr, n * 2) + "_"
+    }
+}
+
 pub def mangleType(ty: Type): String = match ty {
     TyCon(n) ->
         if (n == "$Local") "Local"
         else if (n == "$Shared") "Shared"
         else if (n == "$Scoped") "Scoped"
-        else replaceDots(n),
+        else match extractLabelTypeName(n) {
+            Some(lbl) -> mangleLabelName(lbl),
+            None -> replaceDots(n),
+        },
     TyVar(v) -> "T" + stripLeadingDot(v),
     TyVoid -> "Void",
     TyComp(b, a) -> mangleType(b) + "Of" + mangleType(a),
@@ -1091,6 +1114,8 @@ pub def initInferCtx(): InferCtx = {
     };
     mapInsert(ctx.tyConKinds, "Prod", KArr(KStar, KArr(KStar, KStar)));
     mapInsert(ctx.tyConKinds, "Sum", KArr(KStar, KArr(KStar, KStar)));
+    mapInsert(ctx.tyConKinds, "Field", KArr(KStar, KArr(KStar, KStar)));
+    mapInsert(ctx.tyConKinds, "Ctor", KArr(KStar, KArr(KStar, KStar)));
     mapInsert(ctx.tyConKinds, "Simd", KArr(KStar, KArr(KStar, KStar)));
     let tvA = TyVar("a");
     let tvM = TyVar(".$m_op");
@@ -1137,6 +1162,15 @@ pub def initInferCtx(): InferCtx = {
     mapInsert(ctx.conceptReg, "NoScoped", MkConceptInfo {
         conceptName: "NoScoped",
         typeParams: ["a"],
+        paramKinds: [KStar],
+        superclasses: Nil,
+        fundeps: Nil,
+        methods: Nil,
+        defaultImpls: mapNew(),
+    });
+    mapInsert(ctx.conceptReg, "KnownLabel", MkConceptInfo {
+        conceptName: "KnownLabel",
+        typeParams: ["l"],
         paramKinds: [KStar],
         superclasses: Nil,
         fundeps: Nil,
@@ -1222,6 +1256,36 @@ pub def initInferCtx(): InferCtx = {
     vecPush(ctx.adtNames, "Sum");
     mapInsert(ctx.ctorToAdt, "InL", "Sum");
     mapInsert(ctx.ctorToAdt, "InR", "Sum");
+
+    // Built-in typed-label Generic representation ADTs (`Field l a`, `Ctor l a`)
+    let tvL = TyVar("l");
+    let fieldTy = TyComp(TyComp(TyCon("Field"), tvL), tvA);
+    let mkFieldScm = ScmPoly([".$m_field", "l", "a"], TyArr(TyVar(".$m_field"), [tvA], fieldTy));
+    mapInsert(ctx.adtReg, "Field", MkAdtInfo {
+        adtName: "Field",
+        typeParams: ["l", "a"],
+        variants: [
+            MkVariantInfo { vname: "Field", tag: 0, fieldNames: None, fieldTypes: [tvA], ctorScm: mkFieldScm },
+        ],
+        isCStruct: false,
+        isOpaque: false,
+    });
+    vecPush(ctx.adtNames, "Field");
+    mapInsert(ctx.ctorToAdt, "Field", "Field");
+
+    let ctorTy = TyComp(TyComp(TyCon("Ctor"), tvL), tvA);
+    let mkCtorScm = ScmPoly([".$m_ctor", "l", "a"], TyArr(TyVar(".$m_ctor"), [tvA], ctorTy));
+    mapInsert(ctx.adtReg, "Ctor", MkAdtInfo {
+        adtName: "Ctor",
+        typeParams: ["l", "a"],
+        variants: [
+            MkVariantInfo { vname: "Ctor", tag: 0, fieldNames: None, fieldTypes: [tvA], ctorScm: mkCtorScm },
+        ],
+        isCStruct: false,
+        isOpaque: false,
+    });
+    vecPush(ctx.adtNames, "Ctor");
+    mapInsert(ctx.ctorToAdt, "Ctor", "Ctor");
     ctx
 }
 
@@ -1411,6 +1475,10 @@ pub def preludePrimSpecs(): List (String, String) = [
         ("cFnPtrRaw", "forall a. CFnPtr a -> Ptr"),
         ("objcMethodEncoding", "forall a. a -> String"),
         ("objcCheckEncoding", "forall a. (a, String) -> String"),
+        ("withField", "forall l a r. (KnownLabel l) => ((String, a -> Field l a) -> r) -> r"),
+        ("fieldName", "forall l a. (KnownLabel l) => Field l a -> String"),
+        ("withCtor", "forall l a r. (KnownLabel l) => ((String, a -> Ctor l a) -> r) -> r"),
+        ("ctorName", "forall l a. (KnownLabel l) => Ctor l a -> String"),
         ("withForeignPtr", "forall r. (ForeignPtr, ScopedPtr -> r) -> r"),
         ("withStrPtr", "forall r. (String, ScopedPtr -> r) -> r"),
         ("withAlloca", "forall r. (Int, ScopedPtr -> r) -> r"),

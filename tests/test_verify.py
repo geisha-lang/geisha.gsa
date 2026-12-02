@@ -4031,6 +4031,7 @@ def main() -> int:
         print("PASS [e19_verifier_precision_multimod_and_stdlib]")
 
     test_b1_tailrec_contract_loop(geisha, runtime)
+    test_d1_param_pat_verify(geisha, z3_bin)
 
     return 0
 
@@ -4237,6 +4238,28 @@ def test_b1_tailrec_contract_loop(geisha: str, runtime: str) -> None:
                     f"B1 {var_name} assert {tag} expected assert failure, got rc={r_ua_run.returncode}:\nstdout={r_ua_run.stdout}\nstderr={r_ua_run.stderr}"
                 )
         print("PASS [b1_tailrec_contract_loop]: 200k contracted tailrec + 120k std.list (512KiB stack) under --dev and --contracts=check, plus ensures failure")
+
+
+def test_d1_param_pat_verify(geisha: str, z3_bin: str) -> None:
+    """D1: verified def with single-constructor irrefutable parameter pattern destructuring + requires/ensures."""
+    with tempfile.TemporaryDirectory(prefix="geisha_d1_verify_") as td:
+        d1_ver_src = Path(td) / "d1_param_pat_verify.gsa"
+        d1_ver_src.write_text(
+            "data Point { x: Int, y: Int }\n"
+            "data Path a (a)\n"
+            "pub verified def sumPos(Path(a): Path Int, Point { x, y }: Point): Int\n"
+            "    requires a >= 0 && a <= 1000 && x >= 0 && x <= 1000 && y >= 0 && y <= 1000\n"
+            "    ensures r -> r == a + x + y && r >= 0\n"
+            "= a + x + y\n"
+            "def main(): Void = ()\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        r_d1_ver = run([geisha, "verify", "--solver", z3_bin, str(d1_ver_src)])
+        assert r_d1_ver.returncode == 0 and "VERIFIED:" in r_d1_ver.stdout and "obligations proved" in r_d1_ver.stdout, (
+            f"D1 param pattern verify failed (rc={r_d1_ver.returncode}):\nstdout={r_d1_ver.stdout}\nstderr={r_d1_ver.stderr}"
+        )
+        print("PASS [d1_param_pat_verify]: Z3 proved verified def with destructured record & newtype parameter patterns")
 
 
 if __name__ == "__main__":
