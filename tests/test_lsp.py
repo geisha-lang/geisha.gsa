@@ -2029,6 +2029,49 @@ def main() -> int:
         res_y = subprocess.run([abs_geisha_bin, "run", str(run_y_dir / "main.gsa")], cwd=str(run_y_dir), env=run_env, capture_output=True, text=True, timeout=60)
         assert res_y.returncode == 0 and res_y.stdout.strip() == "20", f"renamed param-pat ctor failed to run: rc={res_y.returncode} stdout={res_y.stdout!r} stderr={res_y.stderr!r}"
 
+        # (z) Shadowed `ensures x -> x >= 0` binder with destructured `Box(x): Box`: definition + rename + `geisha check` (Round 2 P2 #5)
+        z_dir = root / "ensures_shadow_lsp"
+        z_dir.mkdir(parents=True)
+        z_path = z_dir / "main.gsa"
+        z_src = (
+            "data Box (Int)\n"
+            "def value(Box(x): Box): Int\n"
+            "    ensures x -> x >= 0\n"
+            "= 0\n"
+            "def main(): Void = { let _ = value(Box(7)); () }\n"
+        )
+        z_path.write_text(z_src, encoding="utf-8")
+        z_uri = path_to_uri(z_path)
+        client.notifications.clear()
+        client.notify("textDocument/didOpen", {"textDocument": {"uri": z_uri, "languageId": "geisha", "version": 1, "text": z_src}})
+        assert client.wait_diag_for(z_uri) == []
+        ens_line = "    ensures x -> x >= 0"
+        lhs_x_col = ens_line.index("x ->")
+        rhs_x_col = ens_line.index("x >= 0")
+        def_ens = client.request("textDocument/definition", {
+            "textDocument": {"uri": z_uri},
+            "position": {"line": 2, "character": rhs_x_col},
+        })
+        def_ens_res = def_ens.get("result")
+        def_ens_loc = def_ens_res[0] if isinstance(def_ens_res, list) else def_ens_res
+        assert def_ens_loc and def_ens_loc["range"]["start"]["line"] == 2 and def_ens_loc["range"]["start"]["character"] == lhs_x_col, (
+            f"expected definition on ensures RHS `x` to jump to LHS binder at col {lhs_x_col}, got: {def_ens}"
+        )
+        ren_ens = client.request("textDocument/rename", {
+            "textDocument": {"uri": z_uri},
+            "position": {"line": 2, "character": rhs_x_col},
+            "newName": "out",
+        })
+        assert "result" in ren_ens, f"expected rename on ensures RHS `x` to succeed: {ren_ens}"
+        new_z = apply_edits(z_src, ren_ens["result"]["changes"][z_uri])
+        assert "def value(Box(x): Box): Int" in new_z, f"parameter `Box(x)` should stay untouched: {new_z!r}"
+        assert "    ensures out -> out >= 0" in new_z, f"both sides of `ensures x -> x >= 0` must rename to `out`: {new_z!r}"
+        chk_z_dir = root / "check_ensures_shadow_rename"
+        chk_z_dir.mkdir(parents=True)
+        (chk_z_dir / "main.gsa").write_text(new_z, encoding="utf-8")
+        res_z = subprocess.run([abs_geisha_bin, "check", str(chk_z_dir / "main.gsa")], cwd=str(chk_z_dir), env=run_env, capture_output=True, text=True, timeout=60)
+        assert res_z.returncode == 0, f"renamed shadowed ensures file failed `geisha check`: rc={res_z.returncode} stdout={res_z.stdout!r} stderr={res_z.stderr!r}"
+
         # 12. shutdown -> requests return -32600; exit -> rc == 0
         shut = client.request("shutdown")
         assert shut["result"] is None

@@ -12583,6 +12583,30 @@ if [ "$D1_CRC2" -eq 0 ] || ! printf '%s' "$D1_CERR2" | grep -q "pattern paramete
     echo "FAIL [d1_concept_bodyless_pat]: expected error on bodyless concept method pattern, got rc=$D1_CRC2: $D1_CERR2" >&2
     exit 1
 fi
+
+# Round 2 P2 #4: Skolemized concept default declaration validation rejects concrete-unifying patterns & returns
+cat > "$TMP_DIR/d1_concept_default_skolem_pat.gsa" << 'EOF'
+data Box (Int)
+concept View a {
+    def look(Box(n): a): Int = n
+}
+def main(): Void = ()
+EOF
+if "$GEISHA_BIN" check "$TMP_DIR/d1_concept_default_skolem_pat.gsa" >/dev/null 2>&1; then
+    echo "FAIL [d1_concept_default_skolem_pat]: expected type mismatch rejecting Box(n): a in concept default" >&2
+    exit 1
+fi
+
+cat > "$TMP_DIR/d1_concept_default_skolem_ret.gsa" << 'EOF'
+concept BadRet a {
+    def mk(): a = 1
+}
+def main(): Void = ()
+EOF
+if "$GEISHA_BIN" check "$TMP_DIR/d1_concept_default_skolem_ret.gsa" >/dev/null 2>&1; then
+    echo "FAIL [d1_concept_default_skolem_ret]: expected type mismatch rejecting Int return for quantified a" >&2
+    exit 1
+fi
 PASS=$((PASS + 1))
 
 # D1 (2): Refutable parameter patterns rejected with diag.formatSpanDiag
@@ -13009,9 +13033,57 @@ if [ "$D2_KL_RC" -eq 0 ] || ! printf '%s' "$D2_KL_ERR" | grep -q "Cannot define 
     echo "FAIL [d2_manual_knownlabel]: expected rejection for manual KnownLabel instance, got rc=$D2_KL_RC: $D2_KL_ERR" >&2
     exit 1
 fi
+
+# Round 2 P1 #2: Mixed concept (abstract enc + handwritten default dec) derives enc & inherits default dec
+cat > "$TMP_DIR/d2_mixed_default_derive.gsa" << 'EOF'
+data Maybe a { Just(a), NoValue }
+concept Codec a {
+    enc: a -> String,
+    def dec(n: Int): Maybe a = NoValue
+}
+instance Codec Int { def enc(_) = "int" }
+instance (Codec a) => Codec (Named a) {
+    def enc(x) = match x { Named(_, v) -> enc(v) }
+}
+data Item : Codec { id: Int }
+def main(): Void = {
+    let e = enc(Item { id: 1 });
+    let d: Maybe Item = dec(0);
+    let ds = match d { NoValue -> "none", Just(_) -> "just" };
+    printLn(e + "|" + ds)
+}
+EOF
+"$GEISHA_BIN" check "$TMP_DIR/d2_mixed_default_derive.gsa" >/dev/null
+"$GEISHA_BIN" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/d2_mixed_default_derive$EXE_EXT" "$TMP_DIR/d2_mixed_default_derive.gsa"
+assert_eq "d2_mixed_default_derive" "int|none" "$("$TMP_DIR/d2_mixed_default_derive$EXE_EXT")"
+
+# Round 2 P2 #3: User-defined cross-module `userlib.KnownLabel` is NOT misidentified as built-in `KnownLabel`
+ABS_GEISHA_KL="$(cd "$(dirname "$GEISHA_BIN")" && pwd)/$(basename "$GEISHA_BIN")"
+ABS_RT_KL="$(cd "$(dirname "$GEISHA_RUNTIME")" && pwd)/$(basename "$GEISHA_RUNTIME")"
+D2_UKL_DIR="$TMP_DIR/d2_user_knownlabel"
+mkdir -p "$D2_UKL_DIR/src"
+cat > "$D2_UKL_DIR/geisha.toml" << 'EOF'
+name = "d2_user_knownlabel"
+version = "0.1.0"
+entry = "src/main.gsa"
+EOF
+cat > "$D2_UKL_DIR/src/userlib.gsa" << 'EOF'
+pub concept KnownLabel a {
+    display: a -> String
+}
+pub instance KnownLabel Int {
+    def display(_) = "user-label"
+}
+EOF
+cat > "$D2_UKL_DIR/src/main.gsa" << 'EOF'
+use userlib.{KnownLabel, display}
+def main(): Void = printLn(display(42))
+EOF
+(cd "$D2_UKL_DIR" && "$ABS_GEISHA_KL" build --runtime "$ABS_RT_KL" -o "$D2_UKL_DIR/main$EXE_EXT")
+assert_eq "d2_user_module_knownlabel" "user-label" "$("$D2_UKL_DIR/main$EXE_EXT")"
 PASS=$((PASS + 1))
 
-# D2 (5): Sum constructor labels stay unqualified across entry & imported modules (P1 #4)
+# D2 (5): Sum constructor labels stay unqualified for new `Ctor` while legacy `Named` preserves `v.vname` (P1 #4 & Round 2 P1 #1)
 ABS_GEISHA_D2="$(cd "$(dirname "$GEISHA_BIN")" && pwd)/$(basename "$GEISHA_BIN")"
 ABS_RT_D2="$(cd "$(dirname "$GEISHA_RUNTIME")" && pwd)/$(basename "$GEISHA_RUNTIME")"
 D2_MOD_DIR="$TMP_DIR/d2_mod_sum"
@@ -13023,6 +13095,21 @@ entry = "src/main.gsa"
 EOF
 cat > "$D2_MOD_DIR/src/models.gsa" << 'EOF'
 use std.str.intToStr
+
+pub concept OldTag a {
+    oldTag: a -> String
+}
+pub instance OldTag Unit { def oldTag(_) = "unit" }
+pub instance OldTag Int { def oldTag(n) = intToStr(n) }
+pub instance (OldTag a) => OldTag (Named a) {
+    def oldTag(x) = match x { Named(k, v) -> k + "(" + oldTag(v) + ")" }
+}
+pub instance (OldTag a, OldTag b) => OldTag (Prod a b) {
+    def oldTag(p) = match p { Prod(a, b) -> oldTag(a) + "," + oldTag(b) }
+}
+pub instance (OldTag a, OldTag b) => OldTag (Sum a b) {
+    def oldTag(s) = match s { InL(a) -> oldTag(a), InR(b) -> oldTag(b) }
+}
 
 pub concept Tag a {
     tagOf: a -> String
@@ -13070,13 +13157,14 @@ pub instance (Dec a, Dec b) => Dec (Sum a b) {
     }
 }
 
-pub data Shape : Tag, Dec {
+pub data Shape : OldTag, Tag, Dec {
     Circle(Int),
     Rect { w: Int, h: Int },
     Empty
 }
 
 pub def runAll(): String = {
+    let o1 = oldTag(Circle(5));
     let e1 = tagOf(Circle(5));
     let e2 = tagOf(Rect { w: 2, h: 3 });
     let e3 = tagOf(Empty);
@@ -13086,16 +13174,17 @@ pub def runAll(): String = {
     let d1 = match r1 { Some(Circle(n)) -> "Circle=" + intToStr(n), _ -> "bad1" };
     let d2 = match r2 { Some(Rect { w, h }) -> "Rect=" + intToStr(w) + "x" + intToStr(h), _ -> "bad2" };
     let d3 = match r3 { Some(Empty) -> "Empty=ok", _ -> "bad3" };
-    e1 + "|" + e2 + "|" + e3 + "|" + d1 + "|" + d2 + "|" + d3
+    o1 + "|" + e1 + "|" + e2 + "|" + e3 + "|" + d1 + "|" + d2 + "|" + d3
 }
 
 def main(): Void = printLn(runAll())
 EOF
 cat > "$D2_MOD_DIR/src/main.gsa" << 'EOF'
-use models.{Shape, Circle, Rect, Empty, tagOf, dec}
+use models.{Shape, Circle, Rect, Empty, oldTag, tagOf, dec}
 use std.str.intToStr
 
 def main(): Void = {
+    let o1 = oldTag(Circle(5));
     let e1 = tagOf(Circle(5));
     let e2 = tagOf(Rect { w: 2, h: 3 });
     let e3 = tagOf(Empty);
@@ -13105,14 +13194,15 @@ def main(): Void = {
     let d1 = match r1 { Some(Circle(n)) -> "Circle=" + intToStr(n), _ -> "bad1" };
     let d2 = match r2 { Some(Rect { w, h }) -> "Rect=" + intToStr(w) + "x" + intToStr(h), _ -> "bad2" };
     let d3 = match r3 { Some(Empty) -> "Empty=ok", _ -> "bad3" };
-    printLn(e1 + "|" + e2 + "|" + e3 + "|" + d1 + "|" + d2 + "|" + d3)
+    printLn(o1 + "|" + e1 + "|" + e2 + "|" + e3 + "|" + d1 + "|" + d2 + "|" + d3)
 }
 EOF
-D2_SUM_EXP="Circle(5)|Rect(w:2,h:3)|Empty(unit)|Circle=9|Rect=9x9|Empty=ok"
+D2_SUM_EXP_STANDALONE="Circle(0(5))|Circle(5)|Rect(w:2,h:3)|Empty(unit)|Circle=9|Rect=9x9|Empty=ok"
+D2_SUM_EXP_IMPORTED="models.Circle(0(5))|Circle(5)|Rect(w:2,h:3)|Empty(unit)|Circle=9|Rect=9x9|Empty=ok"
 "$GEISHA_BIN" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/d2_mod_sum_standalone$EXE_EXT" "$D2_MOD_DIR/src/models.gsa"
 (cd "$D2_MOD_DIR" && "$ABS_GEISHA_D2" build --runtime "$ABS_RT_D2" -o "$D2_MOD_DIR/imported$EXE_EXT")
-assert_eq "d2_sum_labels_standalone" "$D2_SUM_EXP" "$("$TMP_DIR/d2_mod_sum_standalone$EXE_EXT")"
-assert_eq "d2_sum_labels_imported" "$D2_SUM_EXP" "$("$D2_MOD_DIR/imported$EXE_EXT")"
+assert_eq "d2_sum_labels_standalone" "$D2_SUM_EXP_STANDALONE" "$("$TMP_DIR/d2_mod_sum_standalone$EXE_EXT")"
+assert_eq "d2_sum_labels_imported" "$D2_SUM_EXP_IMPORTED" "$("$D2_MOD_DIR/imported$EXE_EXT")"
 PASS=$((PASS + 1))
 
 # D2 (6): `withField`/`withCtor` wrapper symbol generation has no collision between `BoxOfInt` and `Box Int` (P1 #5)

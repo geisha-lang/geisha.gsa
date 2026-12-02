@@ -12,7 +12,7 @@ use ast.{
     Span, emptySpan,
     Visibility, VisPublic,
     Type, TyVoid, TyVar, TyCon, TyArr, TyTuple, TyComp,
-    isModeVarName, isLabelTypeName, composeTypes, ftvOrdered, listContainsStr, addUniqueStr, typeToString, prettySymbolName, prettyType, typesEqual, typeListsEqual,
+    isModeVarName, isLabelTypeName, isSkolemTypeName, composeTypes, ftvOrdered, listContainsStr, addUniqueStr, typeToString, prettySymbolName, prettyType, typesEqual, typeListsEqual,
     ConstraintSpec, MkConstraint, FunDep, MkFunDep,
     Scheme, ScmMono, ScmPoly, ScmPolyConstrained, ScmSlot,
     schemeBody, schemeTypeParams, schemeConstraints,
@@ -564,6 +564,11 @@ def dischargeConstraint(
                     let zt = zonkType(ctx.subst, targetTy);
                     match zt {
                         TyCon(nm) if (isLabelTypeName(nm)) -> Ok(()),
+                        TyCon(nm) if (isSkolemTypeName(nm)) -> {
+                            let givenClosure = expandGivenClosure(ctx, given);
+                            if (constraintListContains(givenClosure, "KnownLabel", [zt])) Ok(())
+                            else Err(typeErr(wc.wcSpan, "Type '" + prettyType(zt) + "' is not a compile-time generic label ('KnownLabel')"))
+                        },
                         TyVar(_) -> {
                             let givenClosure = expandGivenClosure(ctx, given);
                             if (constraintListContains(givenClosure, "KnownLabel", [zt])) Ok(())
@@ -668,7 +673,9 @@ pub def evalSendStatus(ctx: InferCtx, rawTy: Type, assumeSharedVarOpt: Option St
             }
         },
         TyTuple(es) -> evalSendStatusList(ctx, es, assumeSharedVarOpt, visiting),
-        TyCon(name) -> match classifySendCon(name) {
+        TyCon(name) ->
+            if (isSkolemTypeName(name)) SendUnknown
+            else match classifySendCon(name) {
             SendConNo -> SendNo,
             SendConYes -> SendYes,
             SendConAdt ->
@@ -788,7 +795,10 @@ def dischargeSendConstraint(
                 Ok(())
             },
             TyTuple(es) -> dischargeSendList(ctx, es, sp, given, residual, visiting, depth + 1),
-            TyCon(name) -> match classifySendCon(name) {
+            TyCon(name) ->
+                if (isSkolemTypeName(name)) {
+                    Err(typeErr(sp, "Unsatisfied constraint 'Send' for (" + prettyType(TyCon(name)) + ")"))
+                } else match classifySendCon(name) {
                 SendConNo -> Err(typeErr(sp, "No instance of 'Send' for non-thread-safe type '" + name + "'")),
                 SendConYes -> Ok(()),
                 SendConAdt ->
@@ -1795,7 +1805,7 @@ def buildAdtToRepForm(ainfo: AdtInfo, scrut: Form, repTy: Type, usesTypedLabels:
                             } else {
                                 mkSynthForm(sp, ExApply(
                                     mkSynthForm(sp, ExVar("Named")),
-                                    [mkSynthForm(sp, ExLit(LitStr(unqualifiedSymbolName(v.vname)))), fieldsExpr]
+                                    [mkSynthForm(sp, ExLit(LitStr(v.vname))), fieldsExpr]
                                 ))
                             };
                         wrapInSumExpr(wrappedVar, idx, idx + 1 >= numVars, sp)
@@ -1908,78 +1918,80 @@ def synthesizeDerivedMethodImpls(
                 while (match cellGet(cm) { Nil -> false, _ -> true }) {
                     match cellGet(cm) {
                         Cons((mname, mscm), rm) -> {
-                            match schemeBody(mscm) {
-                                TyArr(_, paramTys, retTy) -> {
-                                    let pDeclsRev = cellNew(Nil);
-                                    let callArgsRev = cellNew(Nil);
-                                    let hasSelfParam = cellNew(false);
-                                    let cp = cellNew(paramTys);
-                                    let idx = cellNew(0);
-                                    while (match cellGet(cp) { Nil -> false, _ -> true }) {
-                                        match cellGet(cp) {
-                                            Cons(pt, rp) -> {
-                                                let pIdx = cellGet(idx);
-                                                let pName = "$dp" + intToStr(pIdx);
-                                                cellSet(pDeclsRev, Cons(MkVarDecl { vname: pName, vscm: ScmSlot }, cellGet(pDeclsRev)));
-                                                let pVar = mkSynthForm(sp, ExVar(pName));
-                                                let argExpr =
-                                                    if (isSelfTypeParam(pt, selfTv)) {
-                                                        cellSet(hasSelfParam, true);
-                                                        buildAdtToRepForm(ainfo, pVar, repTy, usesTypedLabels, "$drep_" + intToStr(pIdx), sp)
-                                                    } else pVar;
-                                                cellSet(callArgsRev, Cons(argExpr, cellGet(callArgsRev)));
-                                                cellSet(idx, pIdx + 1);
-                                                cellSet(cp, rp)
-                                            },
-                                            Nil -> (),
-                                        }
-                                    };
-                                    let callForm = mkSynthForm(sp, ExApply(mkSynthForm(sp, ExVar(mname)), listRev(cellGet(callArgsRev))));
-                                    let bodyFormRes: Result Form String =
-                                        if (isSelfTypeParam(retTy, selfTv)) {
-                                            Ok(buildAdtFromRepForm(ainfo, callForm, repTy, usesTypedLabels, sp))
-                                        } else match matchResultOfSelf(ctx.adtReg, retTy, selfTv) {
-                                            Some((okCtor, errCtor)) -> {
-                                                let okBody = mkSynthForm(sp, ExApply(
-                                                    mkSynthForm(sp, ExVar(okCtor)),
-                                                    [buildAdtFromRepForm(ainfo, mkSynthForm(sp, ExVar("$dr")), repTy, usesTypedLabels, sp)]
-                                                ));
-                                                let errBody = mkSynthForm(sp, ExApply(
-                                                    mkSynthForm(sp, ExVar(errCtor)),
-                                                    [mkSynthForm(sp, ExVar("$de"))]
-                                                ));
-                                                Ok(mkSynthForm(sp, ExMatch(callForm, [
-                                                    MkMatchArm { pat: PatCtor(okCtor, [PatVar("$dr", emptySpan())]), guard: None, body: okBody },
-                                                    MkMatchArm { pat: PatCtor(errCtor, [PatVar("$de", emptySpan())]), guard: None, body: errBody },
-                                                ])))
-                                            },
-                                            None -> match matchOptionOfSelf(ctx.adtReg, retTy, selfTv) {
-                                                Some((someCtor, noneCtor)) -> {
-                                                    let someBody = mkSynthForm(sp, ExApply(
-                                                        mkSynthForm(sp, ExVar(someCtor)),
+                            if (!mapContains(cinfo.defaultImpls, mname)) {
+                                match schemeBody(mscm) {
+                                    TyArr(_, paramTys, retTy) -> {
+                                        let pDeclsRev = cellNew(Nil);
+                                        let callArgsRev = cellNew(Nil);
+                                        let hasSelfParam = cellNew(false);
+                                        let cp = cellNew(paramTys);
+                                        let idx = cellNew(0);
+                                        while (match cellGet(cp) { Nil -> false, _ -> true }) {
+                                            match cellGet(cp) {
+                                                Cons(pt, rp) -> {
+                                                    let pIdx = cellGet(idx);
+                                                    let pName = "$dp" + intToStr(pIdx);
+                                                    cellSet(pDeclsRev, Cons(MkVarDecl { vname: pName, vscm: ScmSlot }, cellGet(pDeclsRev)));
+                                                    let pVar = mkSynthForm(sp, ExVar(pName));
+                                                    let argExpr =
+                                                        if (isSelfTypeParam(pt, selfTv)) {
+                                                            cellSet(hasSelfParam, true);
+                                                            buildAdtToRepForm(ainfo, pVar, repTy, usesTypedLabels, "$drep_" + intToStr(pIdx), sp)
+                                                        } else pVar;
+                                                    cellSet(callArgsRev, Cons(argExpr, cellGet(callArgsRev)));
+                                                    cellSet(idx, pIdx + 1);
+                                                    cellSet(cp, rp)
+                                                },
+                                                Nil -> (),
+                                            }
+                                        };
+                                        let callForm = mkSynthForm(sp, ExApply(mkSynthForm(sp, ExVar(mname)), listRev(cellGet(callArgsRev))));
+                                        let bodyFormRes: Result Form String =
+                                            if (isSelfTypeParam(retTy, selfTv)) {
+                                                Ok(buildAdtFromRepForm(ainfo, callForm, repTy, usesTypedLabels, sp))
+                                            } else match matchResultOfSelf(ctx.adtReg, retTy, selfTv) {
+                                                Some((okCtor, errCtor)) -> {
+                                                    let okBody = mkSynthForm(sp, ExApply(
+                                                        mkSynthForm(sp, ExVar(okCtor)),
                                                         [buildAdtFromRepForm(ainfo, mkSynthForm(sp, ExVar("$dr")), repTy, usesTypedLabels, sp)]
                                                     ));
-                                                    let noneBody = mkSynthForm(sp, ExVar(noneCtor));
+                                                    let errBody = mkSynthForm(sp, ExApply(
+                                                        mkSynthForm(sp, ExVar(errCtor)),
+                                                        [mkSynthForm(sp, ExVar("$de"))]
+                                                    ));
                                                     Ok(mkSynthForm(sp, ExMatch(callForm, [
-                                                        MkMatchArm { pat: PatCtor(someCtor, [PatVar("$dr", emptySpan())]), guard: None, body: someBody },
-                                                        MkMatchArm { pat: PatCtor(noneCtor, Nil), guard: None, body: noneBody },
+                                                        MkMatchArm { pat: PatCtor(okCtor, [PatVar("$dr", emptySpan())]), guard: None, body: okBody },
+                                                        MkMatchArm { pat: PatCtor(errCtor, [PatVar("$de", emptySpan())]), guard: None, body: errBody },
                                                     ])))
                                                 },
-                                                None ->
-                                                    if (cellGet(hasSelfParam)) Ok(callForm)
-                                                    else Err(typeErrHint(
-                                                        sp,
-                                                        "Cannot derive method '" + mname + "' of concept '" + cname + "' with unsupported signature '" + prettyType(TyArr(TyVoid, paramTys, retTy)) + "'",
-                                                        "Generic deriving supports methods taking `" + selfTv + "` directly, or decode methods returning `" + selfTv + "`, `std.result.Result " + selfTv + " e`, or `std.option.Option " + selfTv + "`"
-                                                    )),
-                                            },
-                                        };
-                                    let bodyForm = bodyFormRes?;
-                                    let lamForm = mkSynthForm(sp, ExAbs(listRev(cellGet(pDeclsRev)), None, bodyForm));
-                                    cellSet(implsRev, Cons(MkMethodImpl { implName: mname, implBody: lamForm }, cellGet(implsRev)))
-                                },
-                                _ -> (),
-                            };
+                                                None -> match matchOptionOfSelf(ctx.adtReg, retTy, selfTv) {
+                                                    Some((someCtor, noneCtor)) -> {
+                                                        let someBody = mkSynthForm(sp, ExApply(
+                                                            mkSynthForm(sp, ExVar(someCtor)),
+                                                            [buildAdtFromRepForm(ainfo, mkSynthForm(sp, ExVar("$dr")), repTy, usesTypedLabels, sp)]
+                                                        ));
+                                                        let noneBody = mkSynthForm(sp, ExVar(noneCtor));
+                                                        Ok(mkSynthForm(sp, ExMatch(callForm, [
+                                                            MkMatchArm { pat: PatCtor(someCtor, [PatVar("$dr", emptySpan())]), guard: None, body: someBody },
+                                                            MkMatchArm { pat: PatCtor(noneCtor, Nil), guard: None, body: noneBody },
+                                                        ])))
+                                                    },
+                                                    None ->
+                                                        if (cellGet(hasSelfParam)) Ok(callForm)
+                                                        else Err(typeErrHint(
+                                                            sp,
+                                                            "Cannot derive method '" + mname + "' of concept '" + cname + "' with unsupported signature '" + prettyType(TyArr(TyVoid, paramTys, retTy)) + "'",
+                                                            "Generic deriving supports methods taking `" + selfTv + "` directly, or decode methods returning `" + selfTv + "`, `std.result.Result " + selfTv + " e`, or `std.option.Option " + selfTv + "`"
+                                                        )),
+                                                },
+                                            };
+                                        let bodyForm = bodyFormRes?;
+                                        let lamForm = mkSynthForm(sp, ExAbs(listRev(cellGet(pDeclsRev)), None, bodyForm));
+                                        cellSet(implsRev, Cons(MkMethodImpl { implName: mname, implBody: lamForm }, cellGet(implsRev)))
+                                    },
+                                    _ -> (),
+                                }
+                            } else ();
                             cellSet(cm, rm)
                         },
                         Nil -> (),
@@ -2025,7 +2037,7 @@ def substSpanFormsAnnots(fs: List (Span, Form), sub: Map String Type): List (Spa
 def substEnsuresAnnots(es: List EnsuresClause, sub: Map String Type): List EnsuresClause = match es {
     Nil -> Nil,
     Cons(e, t) -> Cons(
-        MkEnsuresClause { ecBind: e.ecBind, ecSpan: e.ecSpan, ecExpr: substFormTypeAnnotations(e.ecExpr, sub) },
+        MkEnsuresClause { ecBind: e.ecBind, ecBindSpan: e.ecBindSpan, ecSpan: e.ecSpan, ecExpr: substFormTypeAnnotations(e.ecExpr, sub) },
         substEnsuresAnnots(t, sub)
     ),
 }
@@ -2273,6 +2285,23 @@ def checkInstanceOverlap(
 }
 
 pub def inferPass4Instances(ctx: InferCtx, rawDefs: List Def): Result (List Def) String = {
+    // Detect whether user code declared a root-level concept literally named `KnownLabel`
+    // (as opposed to the compiler built-in `KnownLabel` or a module-qualified `userlib.KnownLabel`).
+    let hasUserBareKnownLabel = cellNew(false);
+    let chkKl = cellNew(rawDefs);
+    while (match cellGet(chkKl) { Nil -> false, _ -> !cellGet(hasUserBareKnownLabel) }) {
+        match cellGet(chkKl) {
+            Cons(d, r) -> {
+                match d.item {
+                    ItConcept(_, _, _, _) if (d.ident == "KnownLabel") -> cellSet(hasUserBareKnownLabel, true),
+                    _ -> (),
+                };
+                cellSet(chkKl, r)
+            },
+            Nil -> (),
+        }
+    };
+
     // Pass 4a: Validate, expand, kind-check and collect all instance headers first so
     // Generic deriving sees every `Field`/`Ctor` instance regardless of declaration order.
     let pendingRev: Cell (List PendingInstance) = cellNew(Nil);
@@ -2282,7 +2311,7 @@ pub def inferPass4Instances(ctx: InferCtx, rawDefs: List Def): Result (List Def)
             Cons(d, r) -> {
                 match d.item {
                     ItInstance(cname, rawArgs, constraints, impls) -> {
-                        if (cname == "KnownLabel" || strEndsWith(cname, ".KnownLabel")) {
+                        if (cname == "KnownLabel" && !cellGet(hasUserBareKnownLabel)) {
                             returnPatErr(d.dpos, "Cannot define manual instance of built-in concept 'KnownLabel'; it is discharged automatically by the compiler for 'Field' and 'Ctor' labels")?
                         } else ();
                         match mapGet(ctx.conceptReg, cname) {
