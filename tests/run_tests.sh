@@ -14430,6 +14430,32 @@ def main(): Void = {
 EOF
     "$GEISHA_BIN" --target wasm-gc -o "$TMP_DIR/t65_wasmgc_ffi_io.wasm" "$TMP_DIR/t65_wasmgc_ffi_io.gsa"
     assert_eq "stage1b_wasmgc_ffi_io" "[42]" "$(node "$TMP_DIR/t65_wasmgc_ffi_io.mjs")"
+
+    # WasmGC reachability respects lexical bindings (param `poison` does not pull in unreachable `def poison`)
+    cat > "$TMP_DIR/t65_wasmgc_lex_reach.gsa" << 'EOF'
+use std.str.intToStr
+use sys.ffi.toInt
+def poison(p: Ptr): Int = toInt(p)
+pub def keep(poison: Int): Int = poison
+def main(): Void = printLn(intToStr(keep(42)))
+EOF
+    "$GEISHA_BIN" --target wasm-gc --export keep -o "$TMP_DIR/t65_wasmgc_lex_reach.wasm" "$TMP_DIR/t65_wasmgc_lex_reach.gsa"
+    assert_eq "stage1b_wasmgc_lex_reach" "42" "$(node "$TMP_DIR/t65_wasmgc_lex_reach.mjs")"
+
+    # WasmGC rejects unsupported `sys.ffi.fnPtrTyped` / `cFnPtrTyped` at compile time
+    cat > "$TMP_DIR/t65_wasmgc_reject_cfnptr.gsa" << 'EOF'
+use sys.ffi.fnPtrTyped
+def addOne(x: Int): Int = x + 1
+def main(): Void = { let _ = fnPtrTyped(addOne); () }
+EOF
+    set +e
+    CFN_WGC_ERR="$("$GEISHA_BIN" --target wasm-gc -o "$TMP_DIR/t65_wasmgc_reject_cfnptr.wasm" "$TMP_DIR/t65_wasmgc_reject_cfnptr.gsa" 2>&1)"
+    CFN_WGC_RC=$?
+    set -e
+    if [ "$CFN_WGC_RC" -eq 0 ] || ! printf '%s' "$CFN_WGC_ERR" | grep -q "not supported on target 'wasm-gc'"; then
+        echo "FAIL [stage1b_wasmgc_reject_cfnptr]: expected compile-time rejection of fnPtrTyped on wasm-gc, got rc=$CFN_WGC_RC: $CFN_WGC_ERR" >&2
+        exit 1
+    fi
 fi
 PASS=$((PASS + 1))
 

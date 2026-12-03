@@ -15,7 +15,7 @@
 use std.control.{Foldable, forEach}
 use std.option.{Option, Some, None}
 use std.result.{Result, Ok, Err}
-use std.list.{listRev, listLen, listMap, listFilter}
+use std.list.{listRev, listAppend, listLen, listMap, listFilter}
 use std.vec.{Vec, vecNew, vecPush, vecLen}
 use std.map.{Map, mapNew, mapGet, mapInsert, mapContains}
 use std.buf.{StringBuf, bufNew, bufLen, bufPushByte, bufPushBuf, bufWithPtr}
@@ -29,14 +29,14 @@ use ast.{
     OpEq, OpNe, OpLt, OpLe, OpGt, OpGe,
     UnOp, UnNot, UnNeg, UnBitNot,
     VarDecl,
-    Pattern, PatVar, PatWild, PatLit, PatTuple, PatCtor, PatStruct,
-    emptySpan,
+    Pattern, PatVar, PatWild, PatLit, PatTuple, PatCtor, PatStruct, patBoundNames,
+    listContainsStr, emptySpan,
     Plate, eachChild
 }
 use diag.diagGetFile
 use infer.{findVariantByName, buildPairMap}
 use core.{
-    TaggedTerm,
+    TaggedTerm, CoreArm,
     TmLit, TmVar, TmGlobalVar, TmTuple, TmBlock, TmMakeCls, TmApplyCls, TmApplyDir,
     TmBin, TmUn, TmLet, TmIf, TmWhile, TmMatch, TmMakeData, TmGetTag,
     FunDef, GlobalValDef, CoreProgram
@@ -127,18 +127,42 @@ def collectWgcReachable(prog: CoreProgram, exports: List String): (List GlobalVa
             globWork <- Cons(gnm, @globWork)
         };
 
-    let scanTerm = (tm: TaggedTerm) -> {
-        let rec = (t: TaggedTerm) -> {
-            match t.tnode {
-                TmApplyDir(vd, _) -> markFn(vd.vname),
-                TmMakeCls(_, cls, _) -> markFn(cls.clsEntry),
-                TmVar(nm) -> markFn(nm),
-                TmGlobalVar(gnm) -> markGlob(gnm),
-                _ -> (),
-            };
-            eachChild(t, rec)
+    let scanTermWithBound = (tm: TaggedTerm, initBound: List String) -> {
+        let rec = (t: TaggedTerm, bound: List String) -> match t.tnode {
+            TmVar(nm) ->
+                if (!listContainsStr(bound, nm)) {
+                    if (mapContains(globMap, nm)) markGlob(nm)
+                    else markFn(nm)
+                },
+            TmGlobalVar(gnm) ->
+                if (mapContains(globMap, gnm)) markGlob(gnm)
+                else markFn(gnm),
+            TmApplyDir(vd, args) -> {
+                markFn(vd.vname);
+                forEach(args, a -> rec(a, bound))
+            },
+            TmLet(vd, val, body) -> {
+                rec(val, bound);
+                rec(body, Cons(vd.vname, bound))
+            },
+            TmMakeCls(vd, cls, body) -> {
+                markFn(cls.clsEntry);
+                rec(body, Cons(vd.vname, bound))
+            },
+            TmMatch(scrut, arms) -> {
+                rec(scrut, bound);
+                forEach(arms, (arm: CoreArm) -> {
+                    let ab = patBoundNames(arm.caPat, bound);
+                    match arm.caGuard {
+                        Some(g) -> rec(g, ab),
+                        None -> (),
+                    };
+                    rec(arm.caBody, ab)
+                })
+            },
+            _ -> eachChild(t, c -> rec(c, bound)),
         };
-        rec(tm)
+        rec(tm, initBound)
     };
 
     markFn("main");
@@ -158,7 +182,13 @@ def collectWgcReachable(prog: CoreProgram, exports: List String): (List GlobalVa
             Cons(fnm, rest) -> {
                 fnWork <- rest;
                 match mapGet(prog.coreFns, fnm) {
-                    Some(fd) -> scanTerm(fd.fnBody),
+                    Some(fd) -> {
+                        let initBound = listAppend(
+                            listMap(fd.fnParams, (p: VarDecl) -> p.vname),
+                            listMap(fd.fnFvs, (fv: VarDecl) -> fv.vname)
+                        );
+                        scanTermWithBound(fd.fnBody, initBound)
+                    },
                     None -> (),
                 }
             },
@@ -166,7 +196,7 @@ def collectWgcReachable(prog: CoreProgram, exports: List String): (List GlobalVa
                 Cons(gnm, rest) -> {
                     globWork <- rest;
                     match mapGet(globMap, gnm) {
-                        Some(gv) -> scanTerm(gv.gvInit),
+                        Some(gv) -> scanTermWithBound(gv.gvInit, Nil),
                         None -> (),
                     }
                 },
