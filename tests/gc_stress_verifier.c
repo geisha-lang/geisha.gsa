@@ -1873,6 +1873,8 @@ static void *tsan_conc_mark_worker(void *arg)
     gc_thread_attach((void *)&stack_anchor);
     tsan_conc_mark_arg_t *w = (tsan_conc_mark_arg_t *)arg;
 
+    uintptr_t *w_ring = (uintptr_t *)gc_alloc_masked(12u * sizeof(uintptr_t), 0xFFFULL);
+    int64_t h_wring = gc_handle_new(w_ring);
     for (size_t r = 0; r < 24; ++r) {
         /* Allocate young nursery & slab garbage to trigger concurrent mark start,
          * periodic mutator assist, and budget-limit assist-until-done pacing. */
@@ -1882,30 +1884,31 @@ static void *tsan_conc_mark_worker(void *arg)
             dead[1] = g ^ (w->tid << 16) ^ r;
         }
         /* Allocate a medium slab garbage object to hit acquire_page_for_class_locked assist,
-         * plus a temporary 16 KiB large object so automatic Major GCs (and concurrent mark
-         * cycles) trigger repeatedly while mutators are active. */
+         * plus a live sliding window of 128 KiB large objects so automatic Major GCs (and
+         * concurrent mark cycles) trigger repeatedly while all 3 mutators are active. */
         uintptr_t *slab_dead = (uintptr_t *)gc_alloc_masked(1024, 0x1ULL);
         slab_dead[0] = 0;
         slab_dead[1] = 0x51AB0000ULL + r;
-        for (size_t lg = 0; lg < 8; ++lg) {
-            uintptr_t *large_dead = (uintptr_t *)gc_alloc_atomic(16u * 1024u);
-            large_dead[0] = 0x1A860000ULL + (w->tid << 12) + r * 8u + lg;
-        }
+        uintptr_t *large_win = (uintptr_t *)gc_alloc_atomic(128u * 1024u);
+        large_win[0] = 0x1A860000ULL + (w->tid << 12) + r;
+        __atomic_store_n(&w_ring[r % 12u], (uintptr_t)large_win, __ATOMIC_RELAXED);
+        gc_write_barrier(w_ring);
 
         /* Prepend a live masked nursery node onto this thread's old slab holder slot
-         * using relaxed atomic store + write barrier (exact Sidra codegen contract). */
-        uintptr_t *node = (uintptr_t *)gc_alloc_masked(32, 0x3ULL);
-        uintptr_t prev = __atomic_load_n(&w->slab_holder[w->tid], __ATOMIC_RELAXED);
-        /* Every 4th round also attach a conservative (unmasked) heap object as child[1] */
+         * using relaxed atomic store + write barrier (exact Sidra codegen contract).
+         * Allocate all children BEFORE allocating `node` so no safepoint occurs while
+         * `node` is under construction. */
         uintptr_t cons_child = 0;
         if ((r & 3u) == 0u) {
-            uintptr_t *cobj = (uintptr_t *)gc_alloc(32);
             uintptr_t *leaf = (uintptr_t *)gc_alloc_masked(24, 0ULL);
             leaf[0] = 0xC0050000ULL + (w->tid << 12) + r;
+            uintptr_t *cobj = (uintptr_t *)gc_alloc(32);
             cobj[0] = (uintptr_t)leaf;
             cobj[1] = 0xC05E0000ULL + (w->tid << 12) + r;
             cons_child = (uintptr_t)cobj;
         }
+        uintptr_t prev = __atomic_load_n(&w->slab_holder[w->tid], __ATOMIC_RELAXED);
+        uintptr_t *node = (uintptr_t *)gc_alloc_masked(32, 0x3ULL);
         node[0] = prev;
         node[1] = cons_child;
         node[2] = 0x66000000ULL + (w->tid << 12) + r;
@@ -1922,8 +1925,47 @@ static void *tsan_conc_mark_worker(void *arg)
         gc_write_barrier_slot(w->large_typed_arr, &w->large_typed_arr[slot], sizeof(uintptr_t));
     }
 
+    gc_handle_free(h_wring);
     gc_thread_detach();
     return NULL;
+}
+
+/* Stage pre-existing young (HEADER_OLD_BIT==0) nursery, conservative, slab, and masked large
+ * objects in a noinline frame so none remain pinned/promoted via main's stack roots during
+ * Initial Mark — ensuring concurrent workers encounter them via slab_holder[4..7] and defer
+ * all four categories to STW Final Remark. */
+__attribute__((noinline)) static void conc_stage_deferred_objects(uintptr_t *slab_holder)
+{
+    uintptr_t young_chain = 0;
+    for (size_t i = 0; i < 128u; ++i) {
+        uintptr_t *yn = (uintptr_t *)gc_alloc_masked(32, 0x1ULL);
+        yn[0] = young_chain;
+        yn[1] = 0x55000000ULL + i;
+        young_chain = (uintptr_t)yn;
+    }
+    __atomic_store_n(&slab_holder[4], young_chain, __ATOMIC_RELAXED);
+
+    uintptr_t *cons_leaf = (uintptr_t *)gc_alloc_masked(24, 0ULL);
+    cons_leaf[0] = 0x5C00CAFEULL;
+    uintptr_t *cons_root = (uintptr_t *)gc_alloc(32);
+    cons_root[0] = (uintptr_t)cons_leaf;
+    cons_root[1] = 0x5C00BEEFULL;
+    __atomic_store_n(&slab_holder[5], (uintptr_t)cons_root, __ATOMIC_RELAXED);
+
+    uintptr_t *yslab_leaf = (uintptr_t *)gc_alloc_masked(24, 0ULL);
+    yslab_leaf[0] = 0x51AB1EAFULL;
+    uintptr_t *yslab = (uintptr_t *)gc_alloc_masked(1024, 0x1ULL);
+    yslab[0] = (uintptr_t)yslab_leaf;
+    yslab[1] = 0x51ABFACEULL;
+    __atomic_store_n(&slab_holder[6], (uintptr_t)yslab, __ATOMIC_RELAXED);
+
+    uintptr_t *ylarge_leaf = (uintptr_t *)gc_alloc_masked(24, 0ULL);
+    ylarge_leaf[0] = 0x1A861EAFULL;
+    uintptr_t *ylarge = (uintptr_t *)gc_alloc_masked(16u * 1024u, 0x1ULL);
+    ylarge[0] = (uintptr_t)ylarge_leaf;
+    ylarge[1] = 0x1A86FACEULL;
+    __atomic_store_n(&slab_holder[7], (uintptr_t)ylarge, __ATOMIC_RELAXED);
+    gc_write_barrier(slab_holder);
 }
 
 static void run_tsan_concurrent_tricolor_mark(void)
@@ -1931,11 +1973,12 @@ static void run_tsan_concurrent_tricolor_mark(void)
     volatile int stack_anchor = 0;
     gc_init_with_stack(65536, (void *)&stack_anchor);
     gc_enable_generational();
+    gc_enable_conc_mark();
     gc_set_thresholds(64u * 1024u * 1024u, 128u * 1024u * 1024u);
 
     /* 1. Build a rich Old-generation graph across nurseries, slabs, and large typed arrays */
-    uintptr_t *slab_holder = (uintptr_t *)gc_alloc_masked(1024, 0x3FULL);
-    for (size_t i = 0; i < 6; ++i) slab_holder[i] = 0;
+    uintptr_t *slab_holder = (uintptr_t *)gc_alloc_masked(1024, 0xFFULL);
+    for (size_t i = 0; i < 8; ++i) slab_holder[i] = 0;
     int64_t h_slab = gc_handle_new(slab_holder);
 
     const size_t N_LARGE = 512u;
@@ -1951,6 +1994,14 @@ static void run_tsan_concurrent_tricolor_mark(void)
     }
     int64_t h_large = gc_handle_new(large_arr);
 
+    /* Root-direct Old conservative object so Initial Mark enqueues it directly for workers */
+    uintptr_t *old_cons_leaf = (uintptr_t *)gc_alloc_masked(24, 0ULL);
+    old_cons_leaf[0] = 0x01DC005EULL;
+    uintptr_t *old_cons_root = (uintptr_t *)gc_alloc(32);
+    old_cons_root[0] = (uintptr_t)old_cons_leaf;
+    old_cons_root[1] = 0x01DC05E1ULL;
+    int64_t h_old_cons = gc_handle_new(old_cons_root);
+
     /* Old nursery chain (~24,000 nodes -> >1.5 MiB scannable old graph) */
     uintptr_t old_chain = 0;
     for (size_t i = 0; i < 24000u; ++i) {
@@ -1962,32 +2013,44 @@ static void run_tsan_concurrent_tricolor_mark(void)
     slab_holder[0] = old_chain;
     gc_write_barrier(slab_holder);
 
-    /* Promote base graph to Old */
+    /* Promote base graph (including old_cons_root) to Old */
     gc_collect_major();
 
-    /* Attach pre-existing young (HEADER_OLD_BIT==0) + conservative subgraphs into slab_holder[4..5]
-     * so Initial Mark encounters them and defers them to _cmark_deferred for Final Remark! */
-    uintptr_t young_chain = 0;
-    for (size_t i = 0; i < 128u; ++i) {
-        uintptr_t *yn = (uintptr_t *)gc_alloc_masked(32, 0x1ULL);
-        yn[0] = young_chain;
-        yn[1] = 0x55000000ULL + i;
-        young_chain = (uintptr_t)yn;
-    }
-    __atomic_store_n(&slab_holder[4], young_chain, __ATOMIC_RELAXED);
-    uintptr_t *cons_root = (uintptr_t *)gc_alloc(32);
-    uintptr_t *cons_leaf = (uintptr_t *)gc_alloc_masked(24, 0ULL);
-    cons_leaf[0] = 0x5C00CAFEULL;
-    cons_root[0] = (uintptr_t)cons_leaf;
-    cons_root[1] = 0x5C00BEEFULL;
-    __atomic_store_n(&slab_holder[5], (uintptr_t)cons_root, __ATOMIC_RELAXED);
-    gc_write_barrier(slab_holder);
+    /* Attach pre-existing young (HEADER_OLD_BIT==0) nursery, conservative, slab, and masked large
+     * objects in a noinline frame + stack scrub so none are promoted via stack roots at Initial
+     * Mark — concurrent workers discover them via slab_holder[4..7] and hit ALL 4 deferred paths! */
+    conc_stage_deferred_objects(slab_holder);
+    evac_scrub_stack();
 
-    /* 2. Lower thresholds and soft memory limit so automatic concurrent Major Mark cycles
-     * trigger repeatedly while all 3 workers + main mutate and allocate concurrently. */
-    gc_set_thresholds(512u * 1024u, 1024u * 1024u);
+    /* Trigger first concurrent Major cycle immediately while slab_holder[4..7] are still young,
+     * and let it complete through Final Remark. */
+    gc_set_thresholds(64u * 1024u, 64u * 1024u);
     gc_set_mem_limit(4u * 1024u * 1024u);
+    for (size_t round = 0; round < 64 && gc_conc_mark_cycle_count() < 1u; ++round) {
+        uintptr_t *tmp_l = (uintptr_t *)gc_alloc_atomic(96u * 1024u);
+        tmp_l[0] = 0xF1857000ULL + round;
+        for (size_t g = 0; g < 200; ++g) {
+            uintptr_t *dead = (uintptr_t *)gc_alloc_masked(160, 0ULL);
+            dead[0] = g ^ round;
+        }
+    }
+    assert(gc_conc_mark_cycle_count() >= 1u);
 
+    /* Deterministically start an active concurrent cycle and interrupt it mid-flight via
+     * explicit gc_collect_major() (force_major), verifying clean abort & state reset! */
+    gc_set_thresholds(512u * 1024u, 1024u * 1024u);
+    for (size_t attempt = 0; attempt < 64 && gc_conc_mark_aborted_count() == 0u; ++attempt) {
+        for (size_t step = 0; step < 64 && !gc_conc_mark_is_active(); ++step) {
+            uintptr_t *tmp_l = (uintptr_t *)gc_alloc_atomic(64u * 1024u);
+            tmp_l[0] = 0xAB087000ULL + (attempt << 8) + step;
+        }
+        if (gc_conc_mark_is_active()) {
+            gc_collect_major();
+        }
+    }
+    assert(gc_conc_mark_aborted_count() >= 1u);
+
+    /* 2. Spawn 3 mutator threads racing with repeated concurrent mark cycles & assist pacing */
     pthread_t thrs[3];
     tsan_conc_mark_arg_t args[3];
     for (size_t t = 0; t < 3; ++t) {
@@ -1998,14 +2061,10 @@ static void run_tsan_concurrent_tricolor_mark(void)
         assert(pthread_create(&thrs[t], NULL, tsan_conc_mark_worker, &args[t]) == 0);
     }
 
-    /* Main thread allocates concurrently, then exercises force_major interruption mid-flight */
     for (size_t round = 0; round < 12; ++round) {
         for (size_t g = 0; g < 1200; ++g) {
             uintptr_t *dead = (uintptr_t *)gc_alloc_masked(160, 0ULL);
             dead[0] = g ^ round;
-        }
-        if (round == 5) {
-            gc_collect_major();
         }
     }
 
@@ -2017,19 +2076,30 @@ static void run_tsan_concurrent_tricolor_mark(void)
     }
     gc_leave_blocking();
 
-    /* Drive additional allocations so at least 4 full concurrent mark cycles complete */
-    for (size_t round = 0; round < 128 && gc_conc_mark_cycle_count() < 4u; ++round) {
-        for (size_t g = 0; g < 800; ++g) {
+    /* Drive additional allocations with a GC-rooted sliding window of 256 KiB large objects
+     * (24 * 256 KiB = 6 MiB > 4 MiB soft limit) so `_large_total_bytes` genuinely crosses
+     * `_major_threshold_bytes` and at least 4 full concurrent mark cycles complete Final Remark. */
+    uintptr_t *large_ring = (uintptr_t *)gc_alloc_masked(24u * sizeof(uintptr_t), 0xFFFFFFULL);
+    int64_t h_ring = gc_handle_new(large_ring);
+    for (size_t round = 0; round < 256 && gc_conc_mark_cycle_count() < 4u; ++round) {
+        for (size_t g = 0; g < 600; ++g) {
             uintptr_t *dead = (uintptr_t *)gc_alloc_masked(160, 0ULL);
             dead[0] = g ^ (round << 8);
         }
-        for (size_t lg = 0; lg < 16; ++lg) {
-            uintptr_t *large_dead = (uintptr_t *)gc_alloc_atomic(32u * 1024u);
-            large_dead[0] = 0x2A860000ULL + (round << 8) + lg;
+        uintptr_t *large_win = (uintptr_t *)gc_alloc_atomic(256u * 1024u);
+        large_win[0] = 0x2A860000ULL + round;
+        __atomic_store_n(&large_ring[round % 24u], (uintptr_t)large_win, __ATOMIC_RELAXED);
+        gc_write_barrier(large_ring);
+        if ((round % 24u) == 23u) {
+            for (size_t i = 0; i < 24u; ++i) {
+                __atomic_store_n(&large_ring[i], 0, __ATOMIC_RELAXED);
+            }
         }
     }
+    gc_handle_free(h_ring);
 
     assert(gc_conc_mark_cycle_count() >= 4u);
+    assert(gc_conc_mark_aborted_count() >= 1u);
 
     /* 3. Verify 100% integrity of every retained object & edge */
     uintptr_t cur = slab_holder[0];
@@ -2055,6 +2125,18 @@ static void run_tsan_concurrent_tricolor_mark(void)
     uintptr_t *cr = (uintptr_t *)slab_holder[5];
     assert(cr != NULL && cr[1] == 0x5C00BEEFULL);
     assert(((uintptr_t *)cr[0])[0] == 0x5C00CAFEULL);
+
+    uintptr_t *ys = (uintptr_t *)slab_holder[6];
+    assert(ys != NULL && ys[1] == 0x51ABFACEULL);
+    assert(((uintptr_t *)ys[0])[0] == 0x51AB1EAFULL);
+
+    uintptr_t *yl = (uintptr_t *)slab_holder[7];
+    assert(yl != NULL && yl[1] == 0x1A86FACEULL);
+    assert(((uintptr_t *)yl[0])[0] == 0x1A861EAFULL);
+
+    uintptr_t *oc = (uintptr_t *)gc_handle_get(h_old_cons);
+    assert(oc != NULL && oc[1] == 0x01DC05E1ULL);
+    assert(((uintptr_t *)oc[0])[0] == 0x01DC005EULL);
 
     for (size_t t = 1; t <= 3; ++t) {
         cur = slab_holder[t];
@@ -2088,6 +2170,7 @@ static void run_tsan_concurrent_tricolor_mark(void)
         assert(leaf != NULL && leaf[0] == 0x20000000ULL + i);
     }
 
+    gc_handle_free(h_old_cons);
     gc_handle_free(h_large);
     gc_handle_free(h_slab);
     puts("GC_TSAN_CONC_MARK_OK");
