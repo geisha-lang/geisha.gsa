@@ -26,7 +26,7 @@ use infer.{
 use core.{
     TaggedTerm, TmLit, TmApplyDir, TmMakeData,
     FunDef, ExternDef, EscapeInfo, CoreProgram,
-    extractTypeArgs, isRecursiveAdt,
+    extractTypeArgs, isRecursiveAdt, isInlineCycleAdt,
     ScopeStack, ScopeScratch, ScopeFree, ScopedAllocPlan, scopeSlotLimit, scalarStorageBytes,
     ContainerGroup, ContainerCell, ContainerPlan, ScopeRegion, RegionVariantLayout, regionScopeNamed,
     isPureScalarAssumeTermCore
@@ -374,7 +374,7 @@ def unboxedAdtSpecRec(ty: Type, visiting: List String): Option UnboxedAdtSpec =
                         _ -> ("", Nil),
                     };
                     let res =
-                        if (strLen(adtName) == 0 || isRecursiveAdt(esc, adtName)) None
+                        if (strLen(adtName) == 0 || isInlineCycleAdt(esc, adtName)) None
                         else match mapGet(adtReg, adtName) {
                             None -> None,
                             Some(ainfo) -> match ainfo.variants {
@@ -387,7 +387,13 @@ def unboxedAdtSpecRec(ty: Type, visiting: List String): Option UnboxedAdtSpec =
                                         else {
                                             let nextVis = Cons(key, visiting);
                                             let (sz64, _) = structSizeAndAlignRec(concreteFields, 8, nextVis);
-                                            if (ainfo.isCStruct || (sz64 > 0 && sz64 <= 64))
+                                            // Nominally-recursive pointer-broken structs (e.g. Rose(a, List (Rose a)),
+                                            // Wrap(Tree), Lazy(Void -> Expr), Link(Int, Cell (Option Link))) use a
+                                            // 16B (2-word register-sized) cap so `Option T` (24B <= 48B) and
+                                            // `Result T E` (32B <= 32B) never overflow into heap re-boxing and
+                                            // larger shared AST/IR wrappers (24B..48B) stay compact 8B pointers.
+                                            let maxStructBytes = if (isRecursiveAdt(esc, adtName)) 16 else 64;
+                                            if (ainfo.isCStruct || (sz64 > 0 && sz64 <= maxStructBytes))
                                                 Some(MkUnboxedAdtSpec {
                                                     uaHasTag: false,
                                                     uaNullNiche: false,
@@ -411,7 +417,9 @@ def unboxedAdtSpecRec(ty: Type, visiting: List String): Option UnboxedAdtSpec =
                                         None -> None,
                                         Some((spec, pv)) -> {
                                             let (sz64, _) = structSizeAndAlignRec(spec.uaFlatFields, 8, nextVis);
-                                            let maxBytes = if (pv == 1) 48 else 32;
+                                            let maxBytes =
+                                                if (isRecursiveAdt(esc, adtName)) 16
+                                                else if (pv == 1) 48 else 32;
                                             if (sz64 > 0 && sz64 <= maxBytes) Some(spec) else None
                                         },
                                     }
@@ -1050,18 +1058,22 @@ def regionVariantLayouts(
 def regionHasSelfField(fields: List Type, family: Type): Bool =
     any(fields, (field: Type) -> typesEqual(field, family))
 
-def codegenRegionLayouts(prog: CoreProgram, family: Type, info: AdtInfo): Option (List RegionVariantLayout) = {
-    let args = extractTypeArgs(family);
-    if (listLen(args) != listLen(info.typeParams) || typeHasTyVar(family)) None else {
-        let (_, bytes) = getAdtStorageTypeAndSize(prog.coreAdtReg, info.adtName, args, 8);
-        if (bytes < 1 || bytes > 320) None else {
-            let recursive = cell false;
-            let layouts = regionVariantLayouts(info.variants, buildPairMap(info.typeParams, args),
-                family, regionWordCount(bytes), recursive);
-            if (@recursive) layouts else None
-        }
+def codegenRegionLayouts(prog: CoreProgram, family: Type, info: AdtInfo): Option (List RegionVariantLayout) =
+    match unboxedAdtSpec(family) {
+        Some(_) -> None,
+        None -> {
+            let args = extractTypeArgs(family);
+            if (listLen(args) != listLen(info.typeParams) || typeHasTyVar(family)) None else {
+                let (_, bytes) = getAdtStorageTypeAndSize(prog.coreAdtReg, info.adtName, args, 8);
+                if (bytes < 1 || bytes > 320) None else {
+                    let recursive = cell false;
+                    let layouts = regionVariantLayouts(info.variants, buildPairMap(info.typeParams, args),
+                        family, regionWordCount(bytes), recursive);
+                    if (@recursive) layouts else None
+                }
+            }
+        },
     }
-}
 
 pub def optimizeNativeScopeRegions(prog: CoreProgram): CoreProgram = {
     initCodegenLayoutContext(prog);

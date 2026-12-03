@@ -1452,4 +1452,66 @@ if "$CHECKER_BIN" "$TMP_DIR/opt_gc_niche_bad.sdrcore" > "$TMP_DIR/opt_gc_niche_b
     exit 1
 fi
 echo "PASS [opt_gc_niche_and_enum_lean]: Lean sidra-check verified 8B GC-pointer null-niche, 16B nested Option, unboxed 4B Color6 enum, boxed Holder (mask 82), and Frame with Option ScopedPtr (mask 8) (plus fail-closed negative check)"
+
+# Live Lean 4 cross-check for pointer-broken recursive small struct unboxing (<= 16B) & inline-cycle rejection
+cat > "$TMP_DIR/opt_ptr_broken_rec_unbox.sdr" << 'EOF'
+use std.option.{Option, Some, None}
+
+data Rose { Rose(Int, List Rose) }
+data Tree { TLeaf(Int), TBranch(Wrap, Wrap) }
+data Wrap { Wrap(Tree) }
+data WrapOpt { WrapOpt(Option WrapOpt) }
+data BigRec { BigRec(Int, Int, List BigRec) }
+
+def sumRose(r: Rose): Int = match r {
+    Rose(v, Nil) -> v,
+    Rose(v, Cons(h, _)) -> v + sumRose(h),
+}
+def sumTree(t: Tree): Int = match t {
+    TLeaf(n) -> n,
+    TBranch(Wrap(l), Wrap(r)) -> sumTree(l) + sumTree(r),
+}
+def depthWrapOpt(w: WrapOpt): Int = match w {
+    WrapOpt(None) -> 1,
+    WrapOpt(Some(inner)) -> 1 + depthWrapOpt(inner),
+}
+def sumBigRec(b: BigRec): Int = match b {
+    BigRec(x, y, Nil) -> x + y,
+    BigRec(x, y, Cons(nxt, _)) -> x + y + sumBigRec(nxt),
+}
+def main(): Void = {
+    let r = Rose(3, Cons(Rose(4, Nil), Nil));
+    let t = TBranch(Wrap(TLeaf(5)), Wrap(TLeaf(6)));
+    let w = WrapOpt(Some(WrapOpt(None)));
+    let b = BigRec(1, 2, Cons(BigRec(3, 4, Nil), Nil));
+    let s = sumRose(r) + sumTree(t) + depthWrapOpt(w) + sumBigRec(b);
+    if (s != 30) panic("ptr-broken recursive unbox mismatch")
+}
+EOF
+"$SIDRA_BIN" --dump-core "$TMP_DIR/opt_ptr_broken_rec_unbox.sdrcore" -o "$TMP_DIR/opt_ptr_broken_rec_unbox" "$TMP_DIR/opt_ptr_broken_rec_unbox.sdr"
+"$TMP_DIR/opt_ptr_broken_rec_unbox"
+"$CHECKER_BIN" "$TMP_DIR/opt_ptr_broken_rec_unbox.sdrcore"
+python3 - "$TMP_DIR/opt_ptr_broken_rec_unbox.sdrcore" "$TMP_DIR/opt_ptr_broken_rec_bad.sdrcore" <<'PYTHON'
+from pathlib import Path
+import re
+import sys
+
+core = Path(sys.argv[1]).read_text()
+assert re.search(r'\(adt-masks "List_Rose"\s+\(vmask 0 static\)\s+\(vmask 1 \(mask 12\)\)\)', core), f"expected List_Rose mask 12:\n{core}"
+assert re.search(r'\(adt-masks "Rose"\s+\(vmask 0 unboxed\)\)', core), f"expected Rose unboxed:\n{core}"
+assert re.search(r'\(adt-masks "Wrap"\s+\(vmask 0 unboxed\)\)', core), f"expected Wrap unboxed:\n{core}"
+assert re.search(r'\(adt-masks "Tree"\s+\(vmask 0 \(mask 0\)\)\s+\(vmask 1 \(mask 6\)\)\)', core), f"expected Tree mask 0/6:\n{core}"
+assert re.search(r'\(adt-masks "WrapOpt"\s+\(vmask 0 \(mask 2\)\)\)', core), f"expected WrapOpt boxed mask 2:\n{core}"
+assert re.search(r'\(adt-masks "BigRec"\s+\(vmask 0 \(mask 8\)\)\)', core), f"expected BigRec boxed mask 8:\n{core}"
+# Negative check: forging WrapOpt as unboxed must be rejected by Lean abiHasInlineUnboxCycle
+forged = re.sub(r'\(adt-masks "WrapOpt"\s+\(vmask 0 \(mask 2\)\)\)', '(adt-masks "WrapOpt" (vmask 0 unboxed))', core, count=1)
+assert forged != core
+Path(sys.argv[2]).write_text(forged)
+PYTHON
+if "$CHECKER_BIN" "$TMP_DIR/opt_ptr_broken_rec_bad.sdrcore" > "$TMP_DIR/opt_ptr_broken_rec_bad.log" 2>&1; then
+    echo "FAIL [opt_ptr_broken_rec_neg]: Lean sidra-check accepted cyclic unboxed WrapOpt" >&2
+    exit 1
+fi
+grep -q 'cyclic inline value layout' "$TMP_DIR/opt_ptr_broken_rec_bad.log"
+echo "PASS [opt_ptr_broken_rec_unbox_lean]: Lean sidra-check verified unboxed Rose/Wrap, boxed Tree (mask 6), boxed WrapOpt (mask 2), boxed BigRec (mask 8), and rejected forged cyclic unboxed WrapOpt"
 echo "PASS [vcg_live_cross_verification]: sidra verify --dump-core <-> Lean sidra-check --verify-vcg cross-checked (positive + fail-closed + violated ensures/divZero/entryInv + T1 local cell + T2 Int64 shift/casts + T3 mutual-rec decreases + Z6b shadowed assume + in-place compiler kernels + mixed verified def)"

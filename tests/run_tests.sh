@@ -16853,5 +16853,218 @@ fi
 echo "PASS [stage5_doc_and_dep_hints]: sidra doc sys.ffi named params/docs & withForeign deprecation hints verified"
 PASS=$((PASS + 1))
 
+# 72. Pointer-Broken Recursive Small Struct & Null-Niche Unboxing (<= 16B cap, inline-cycle safety)
+cat > "$TMP_DIR/t71_ptr_broken_rec_unbox.sdr" << 'EOF'
+use std.option.{Option, Some, None}
+use std.result.{Result, Ok, Err}
+use std.vec.{Vec, vecNew, vecPush, vecLen, vecGetOr}
+use std.str.intToStr
+
+// Positive: pointer-broken recursive ADTs <= 16B (unbox transparently)
+data Rose a { Rose(a, List (Rose a)) }
+data Link { Link(Int, Cell (Option Link)) }
+data Tree { TLeaf(Int), TBranch(Wrap, Wrap) }
+data Wrap { Wrap(Tree) }
+data Lazy { Lazy(() -> Lazy) }
+data MaybeNode { MNNone, MNSome(Cell MaybeNode) }
+data NonReg a { NR(a, List (NonReg (a, a))) }
+
+// Negative: inline value cycles MUST stay boxed (while generic wrappers Box/Option stay unboxed!)
+data Direct { Direct(Direct) }
+data MutA { MutA(MutB) }
+data MutB { MutB(MutA) }
+data Box a { Box(a) }
+data Bad { Bad(Box Bad) }
+data WrapOpt { WrapOpt(Option WrapOpt) }
+data Apply f a { Apply(f a) }
+data Fix f { In(f (Fix f)) }
+data Mu { Mu(Apply Box Mu) }
+
+// Cap boundary: pointer-broken recursive ADTs > 16B stay boxed so Result/Option/Vec stay compact
+data BigRec { BigRec(Int, Int, List BigRec) }
+data BigRecSum { BRSLeaf(Int), BRSNode(Vec BigRecSum) }
+
+def makeRose(x: Int, cs: List (Rose Int)): Rose Int = Rose(x, cs)
+def roseOptId(o: Option (Rose Int)): Option (Rose Int) = o
+def roseResId(r: Result (Rose Int) String): Result (Rose Int) String = r
+def makeLink(id: Int, c: Cell (Option Link)): Link = Link(id, c)
+def makeWrap(t: Tree): Wrap = Wrap(t)
+def treeId(t: Tree): Tree = t
+def makeLazy(f: () -> Lazy): Lazy = Lazy(f)
+def maybeNodeId(m: MaybeNode): MaybeNode = m
+def nonRegId(n: NonReg Int): NonReg Int = n
+def boxIntId(b: Box Int): Box Int = b
+def directId(d: Direct): Direct = d
+def mutAId(a: MutA): MutA = a
+def badId(b: Bad): Bad = b
+def wrapOptId(w: WrapOpt): WrapOpt = w
+def optWrapOptId(o: Option WrapOpt): Option WrapOpt = o
+def fixId(f: Fix Box): Fix Box = f
+def muId(m: Mu): Mu = m
+def bigRecId(b: BigRec): BigRec = b
+def bigRecSumId(b: BigRecSum): BigRecSum = b
+
+def sumRose(r: Rose Int): Int = match r {
+    Rose(v, cs) -> v + sumRoseList(cs),
+}
+def sumRoseList(xs: List (Rose Int)): Int = match xs {
+    Nil -> 0,
+    Cons(h, t) -> sumRose(h) + sumRoseList(t),
+}
+def sumTree(t: Tree): Int = match t {
+    TLeaf(n) -> n,
+    TBranch(Wrap(l), Wrap(r)) -> sumTree(l) + sumTree(r),
+}
+def buildRose(d: Int, v: Int): Rose Int =
+    if (d <= 0) makeRose(v, Nil)
+    else makeRose(v, Cons(buildRose(d - 1, v + 1), Cons(buildRose(d - 1, v + 2), Nil)))
+
+def stepLazy(n: Int): Lazy = makeLazy(() -> stepLazy(n + 1))
+
+def main(): Void = {
+    let r = buildRose(4, 1);
+    let rSum = sumRose(r);
+    let rOpt = match roseOptId(Some(r)) { Some(Rose(v, _)) -> v, None -> -1 };
+    let rRes = match roseResId(Ok(r)) { Ok(Rose(v, _)) -> v, Err(_) -> -1 };
+
+    let c1: Cell (Option Link) = cell None;
+    let c2: Cell (Option Link) = cell None;
+    let l1 = makeLink(10, c1);
+    let l2 = makeLink(20, c2);
+    c1 <- Some(l2);
+    c2 <- Some(l1);
+    let linkSum = match l1 {
+        Link(a, nxt) -> match @nxt {
+            Some(Link(b, nxt2)) -> match @nxt2 {
+                Some(Link(c, _)) -> a + b + c,
+                None -> -1,
+            },
+            None -> -2,
+        },
+    };
+
+    let t = treeId(TBranch(makeWrap(TLeaf(7)), makeWrap(TBranch(makeWrap(TLeaf(8)), makeWrap(TLeaf(9))))));
+    let tSum = sumTree(t);
+
+    let lz = stepLazy(0);
+    let lzOk = match lz { Lazy(f) -> match f() { Lazy(_) -> 1 } };
+
+    let mnCell: Cell MaybeNode = cell MNNone;
+    let mn = maybeNodeId(MNSome(mnCell));
+    mnCell <- mn;
+    let mnOk = match mn {
+        MNNone -> 0,
+        MNSome(c) -> match @c { MNSome(_) -> 1, MNNone -> 0 },
+    };
+
+    let nr = nonRegId(NR(42, Cons(NR((1, 2), Nil), Nil)));
+    let nrVal = match nr { NR(v, Cons(NR((a, b), _), _)) -> v + a + b, NR(v, _) -> v };
+
+    let bx = match boxIntId(Box(5)) { Box(v) -> v };
+    let wo = match optWrapOptId(Some(wrapOptId(WrapOpt(None)))) {
+        Some(WrapOpt(None)) -> 1,
+        _ -> 0,
+    };
+    let br = match bigRecId(BigRec(3, 4, Cons(BigRec(5, 6, Nil), Nil))) {
+        BigRec(a, b, Cons(BigRec(c, d, _), _)) -> a + b + c + d,
+        _ -> 0,
+    };
+    let vs: Vec BigRecSum = vecNew();
+    vecPush(vs, BRSLeaf(11));
+    let brs = match bigRecSumId(BRSNode(vs)) {
+        BRSNode(v) -> match vecGetOr(v, 0, BRSLeaf(0)) { BRSLeaf(x) -> x, _ -> 0 },
+        _ -> 0,
+    };
+    // Keep unused cycle helper functions referenced so LLVM IR retains their signatures
+    let _f1 = directId;
+    let _f2 = mutAId;
+    let _f3 = badId;
+    let _f4 = fixId;
+    let _f5 = muId;
+    printLn(
+        intToStr(rSum) + "|" + intToStr(rOpt) + "|" + intToStr(rRes) + "|"
+        + intToStr(linkSum) + "|" + intToStr(tSum) + "|" + intToStr(lzOk) + "|"
+        + intToStr(mnOk) + "|" + intToStr(nrVal) + "|" + intToStr(bx) + "|"
+        + intToStr(wo) + "|" + intToStr(br) + "|" + intToStr(brs)
+    )
+}
+EOF
+EXPECTED_T71="178|1|1|40|24|1|1|45|5|1|18|11"
+"$SIDRA_BIN" -e -o "$TMP_DIR/t71_ptr_broken_rec_unbox.ll" "$TMP_DIR/t71_ptr_broken_rec_unbox.sdr"
+# Positive IR layout checks: unboxed 16B / 8B structs and 8B null-niche
+if ! grep -qE '^define .*\{ i64, ptr \} @makeRose\(i64 %arg0, ptr %arg1, ptr %fvs\)' "$TMP_DIR/t71_ptr_broken_rec_unbox.ll"; then
+    echo "FAIL [t71_ir_rose]: expected Rose Int to unbox to { i64, ptr }" >&2
+    grep -E '^define .*@makeRose\(' "$TMP_DIR/t71_ptr_broken_rec_unbox.ll" >&2 || true
+    exit 1
+fi
+if ! grep -qE '^define .*\{ i32, \{ i64, ptr \} \} @roseOptId\(' "$TMP_DIR/t71_ptr_broken_rec_unbox.ll"; then
+    echo "FAIL [t71_ir_rose_opt]: expected Option (Rose Int) to stay unboxed { i32, { i64, ptr } }" >&2
+    grep -E '^define .*@roseOptId\(' "$TMP_DIR/t71_ptr_broken_rec_unbox.ll" >&2 || true
+    exit 1
+fi
+if ! grep -qE '^define .*\{ i32, \{ i64, ptr \}, ptr \} @roseResId\(' "$TMP_DIR/t71_ptr_broken_rec_unbox.ll"; then
+    echo "FAIL [t71_ir_rose_res]: expected Result (Rose Int) String to stay unboxed { i32, { i64, ptr }, ptr }" >&2
+    grep -E '^define .*@roseResId\(' "$TMP_DIR/t71_ptr_broken_rec_unbox.ll" >&2 || true
+    exit 1
+fi
+if ! grep -qE '^define .*\{ i64, ptr \} @makeLink\(i64 %arg0, ptr %arg1, ptr %fvs\)' "$TMP_DIR/t71_ptr_broken_rec_unbox.ll"; then
+    echo "FAIL [t71_ir_link]: expected Link to unbox to { i64, ptr }" >&2
+    grep -E '^define .*@makeLink\(' "$TMP_DIR/t71_ptr_broken_rec_unbox.ll" >&2 || true
+    exit 1
+fi
+if ! grep -qE '^define .*\{ ptr \} @makeWrap\(ptr %arg0, ptr %fvs\)' "$TMP_DIR/t71_ptr_broken_rec_unbox.ll"; then
+    echo "FAIL [t71_ir_wrap]: expected Wrap to unbox to { ptr } while Tree stays boxed ptr" >&2
+    grep -E '^define .*@makeWrap\(' "$TMP_DIR/t71_ptr_broken_rec_unbox.ll" >&2 || true
+    exit 1
+fi
+if ! grep -qE '^define .*\{ ptr \} @makeLazy\(ptr %arg0, ptr %fvs\)' "$TMP_DIR/t71_ptr_broken_rec_unbox.ll"; then
+    echo "FAIL [t71_ir_lazy]: expected Lazy to unbox to { ptr }" >&2
+    grep -E '^define .*@makeLazy\(' "$TMP_DIR/t71_ptr_broken_rec_unbox.ll" >&2 || true
+    exit 1
+fi
+if ! grep -qE '^define .*ptr @maybeNodeId\(ptr %arg0, ptr %fvs\)' "$TMP_DIR/t71_ptr_broken_rec_unbox.ll"; then
+    echo "FAIL [t71_ir_maybe_node]: expected MaybeNode to unbox via null-niche to ptr" >&2
+    grep -E '^define .*@maybeNodeId\(' "$TMP_DIR/t71_ptr_broken_rec_unbox.ll" >&2 || true
+    exit 1
+fi
+if ! grep -qE '^define .*\{ i64, ptr \} @nonRegId\(\{ i64, ptr \} %arg0, ptr %fvs\)' "$TMP_DIR/t71_ptr_broken_rec_unbox.ll"; then
+    echo "FAIL [t71_ir_nonreg]: expected pointer-broken NonReg Int to unbox to { i64, ptr }" >&2
+    grep -E '^define .*@nonRegId\(' "$TMP_DIR/t71_ptr_broken_rec_unbox.ll" >&2 || true
+    exit 1
+fi
+if ! grep -qE '^define .*\{ i64 \} @boxIntId\(\{ i64 \} %arg0, ptr %fvs\)' "$TMP_DIR/t71_ptr_broken_rec_unbox.ll"; then
+    echo "FAIL [t71_ir_box]: expected generic Box Int to stay unboxed { i64 } even though Bad uses Box Bad" >&2
+    grep -E '^define .*@boxIntId\(' "$TMP_DIR/t71_ptr_broken_rec_unbox.ll" >&2 || true
+    exit 1
+fi
+# Zero heap allocation inside unboxed constructors
+for fn in makeRose makeLink makeWrap makeLazy; do
+    if awk "/^define .*@${fn}\\(/,/^}/" "$TMP_DIR/t71_ptr_broken_rec_unbox.ll" | grep -qE 'tlab_alloc|gc_alloc'; then
+        echo "FAIL [t71_no_alloc_${fn}]: expected ${fn} to avoid heap allocation" >&2
+        awk "/^define .*@${fn}\\(/,/^}/" "$TMP_DIR/t71_ptr_broken_rec_unbox.ll" >&2 || true
+        exit 1
+    fi
+done
+# Negative / over-cap IR checks: inline cycles and >16B recursive structs must remain boxed ptr
+for fn in treeId directId mutAId badId wrapOptId optWrapOptId fixId muId bigRecId bigRecSumId; do
+    if ! grep -qE "^define .*ptr @${fn}\\(ptr %arg0, ptr %fvs\\)" "$TMP_DIR/t71_ptr_broken_rec_unbox.ll"; then
+        echo "FAIL [t71_ir_boxed_${fn}]: expected ${fn} to lower to boxed ptr" >&2
+        grep -E "^define .*@${fn}\\(" "$TMP_DIR/t71_ptr_broken_rec_unbox.ll" >&2 || true
+        exit 1
+    fi
+done
+"$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/t71_ptr_broken_rec_unbox$EXE_EXT" "$TMP_DIR/t71_ptr_broken_rec_unbox.sdr"
+assert_eq "t71_ptr_broken_rec_native" "$EXPECTED_T71" "$("$TMP_DIR/t71_ptr_broken_rec_unbox$EXE_EXT")"
+assert_eq "t71_ptr_broken_rec_gc_stress" "$EXPECTED_T71" "$(SIDRA_GC_STRESS=1 SIDRA_GC_POISON=1 SIDRA_GC_VERIFY_WB=1 "$TMP_DIR/t71_ptr_broken_rec_unbox$EXE_EXT")"
+"$SIDRA_BIN" -g --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/t71_ptr_broken_rec_dbg$EXE_EXT" "$TMP_DIR/t71_ptr_broken_rec_unbox.sdr"
+assert_eq "t71_ptr_broken_rec_debug" "$EXPECTED_T71" "$("$TMP_DIR/t71_ptr_broken_rec_dbg$EXE_EXT")"
+if command -v node >/dev/null 2>&1; then
+    "$SIDRA_BIN" --target js -o "$TMP_DIR/t71_ptr_broken_rec.mjs" "$TMP_DIR/t71_ptr_broken_rec_unbox.sdr"
+    assert_eq "t71_ptr_broken_rec_js" "$EXPECTED_T71" "$(node "$TMP_DIR/t71_ptr_broken_rec.mjs")"
+    "$SIDRA_BIN" --target wasm-gc -o "$TMP_DIR/t71_ptr_broken_rec_wgc.wasm" "$TMP_DIR/t71_ptr_broken_rec_unbox.sdr"
+    assert_eq "t71_ptr_broken_rec_wasmgc" "$EXPECTED_T71" "$(node "$TMP_DIR/t71_ptr_broken_rec_wgc.mjs")"
+fi
+PASS=$((PASS + 1))
+
 echo "All $PASS end-to-end test suites passed!"
 
