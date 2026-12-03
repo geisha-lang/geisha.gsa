@@ -1972,8 +1972,7 @@ static void run_tsan_concurrent_tricolor_mark(void)
 {
     volatile int stack_anchor = 0;
     gc_init_with_stack(65536, (void *)&stack_anchor);
-    gc_enable_generational();
-    gc_enable_conc_mark();
+    gc_enable_generational_atomic();
     gc_set_thresholds(64u * 1024u * 1024u, 128u * 1024u * 1024u);
 
     /* 1. Build a rich Old-generation graph across nurseries, slabs, and large typed arrays */
@@ -2061,10 +2060,17 @@ static void run_tsan_concurrent_tricolor_mark(void)
         assert(pthread_create(&thrs[t], NULL, tsan_conc_mark_worker, &args[t]) == 0);
     }
 
-    for (size_t round = 0; round < 12; ++round) {
+    size_t aborted_before_workers = gc_conc_mark_aborted_count();
+    for (size_t round = 0; round < 16; ++round) {
         for (size_t g = 0; g < 1200; ++g) {
             uintptr_t *dead = (uintptr_t *)gc_alloc_masked(160, 0ULL);
             dead[0] = g ^ round;
+            /* Also exercise force_major interrupting an active concurrent cycle while all
+             * 3 mutator threads are concurrently allocating & assisting! */
+            if (gc_conc_mark_aborted_count() == aborted_before_workers &&
+                (g & 63u) == 0u && gc_conc_mark_is_active()) {
+                gc_collect_major();
+            }
         }
     }
 
@@ -2100,6 +2106,11 @@ static void run_tsan_concurrent_tricolor_mark(void)
 
     assert(gc_conc_mark_cycle_count() >= 4u);
     assert(gc_conc_mark_aborted_count() >= 1u);
+    const char *poison_env = getenv("SIDRA_GC_POISON");
+    if (poison_env == NULL || strcmp(poison_env, "1") != 0) {
+        /* With zero cleanups registered, verify async nursery unmap still drains out-of-STW! */
+        assert(gc_evac_async_unmaps() >= 1u);
+    }
 
     /* 3. Verify 100% integrity of every retained object & edge */
     uintptr_t cur = slab_holder[0];
@@ -2176,6 +2187,149 @@ static void run_tsan_concurrent_tricolor_mark(void)
     puts("GC_TSAN_CONC_MARK_OK");
 }
 
+static int64_t g_atexit_old_handle = 0;
+
+static void post_shutdown_atexit_mutator(void)
+{
+    /* Runs AFTER gc_atexit_shutdown() (LIFO atexit order) aborted an active concurrent cycle!
+     * Write a newly allocated child into an Old object whose mark_bits may be incomplete,
+     * trigger GC via allocation, and verify the child survives intact (proving write barrier
+     * used alloc_bits and the next GC was forced to a clean synchronous Major GC). */
+    uintptr_t *old_box = (uintptr_t *)gc_handle_get(g_atexit_old_handle);
+    assert(old_box != NULL && old_box[1] == 0xA7E01D00ULL);
+    uintptr_t *fresh_child = (uintptr_t *)gc_alloc_masked(32, 0ULL);
+    fresh_child[0] = 0xA7E0C41DULL;
+    fresh_child[1] = 0xCAFEBABEULL;
+    __atomic_store_n(&old_box[0], (uintptr_t)fresh_child, __ATOMIC_RELAXED);
+    gc_write_barrier(old_box);
+
+    /* Allocate enough to force GC after shutdown */
+    for (size_t i = 0; i < 4096; ++i) {
+        uintptr_t *dead = (uintptr_t *)gc_alloc_masked(256, 0ULL);
+        dead[0] = i;
+    }
+
+    uintptr_t *check_box = (uintptr_t *)gc_handle_get(g_atexit_old_handle);
+    assert(check_box != NULL && check_box[1] == 0xA7E01D00ULL);
+    uintptr_t *check_child = (uintptr_t *)check_box[0];
+    assert(check_child != NULL && check_child[0] == 0xA7E0C41DULL && check_child[1] == 0xCAFEBABEULL);
+    gc_handle_free(g_atexit_old_handle);
+}
+
+static void test_conc_mark_legacy_veto_and_atexit_safety(void)
+{
+    /* Subtest A: Legacy main (`gc_enable_generational`) + new library (`gc_host_enter_atomic`)
+     * must keep concurrent mark permanently disabled. */
+    pid_t p1 = fork();
+    assert(p1 >= 0);
+    if (p1 == 0) {
+        setenv("SIDRA_GC_INC_MARK_MIN_BYTES", "1", 1);
+        setenv("SIDRA_GC_MARK_THREADS", "4", 1);
+        volatile int anchor = 0;
+        gc_init_with_stack(65536, (void *)&anchor);
+        gc_enable_generational();
+        int64_t tok = gc_host_enter_atomic((void *)&anchor);
+        uintptr_t *root = (uintptr_t *)gc_alloc_masked(1024, 0x1ULL);
+        int64_t hr = gc_handle_new(root);
+        uintptr_t ch = 0;
+        for (size_t i = 0; i < 8000; ++i) {
+            uintptr_t *n = (uintptr_t *)gc_alloc_masked(64, 0x1ULL);
+            n[0] = ch; n[1] = i; ch = (uintptr_t)n;
+        }
+        root[0] = ch;
+        gc_collect_major();
+        gc_set_thresholds(64u * 1024u, 64u * 1024u);
+        for (size_t r = 0; r < 16; ++r) {
+            (void)gc_alloc_atomic(96u * 1024u);
+            for (size_t g = 0; g < 200; ++g) (void)gc_alloc_masked(160, 0ULL);
+        }
+        assert(gc_conc_mark_cycle_count() == 0u);
+        assert(!gc_conc_mark_is_active());
+        gc_handle_free(hr);
+        gc_host_leave(tok);
+        _exit(0);
+    }
+    int st1 = 0;
+    assert(waitpid(p1, &st1, 0) == p1 && WIFEXITED(st1) && WEXITSTATUS(st1) == 0);
+
+    /* Subtest B: New main (`gc_enable_generational_atomic`) starts an active concurrent cycle,
+     * then legacy library enters (`gc_host_enter`): must drain immediately & veto future cycles. */
+    pid_t p2 = fork();
+    assert(p2 >= 0);
+    if (p2 == 0) {
+        setenv("SIDRA_GC_INC_MARK_MIN_BYTES", "1", 1);
+        setenv("SIDRA_GC_MARK_THREADS", "4", 1);
+        volatile int anchor = 0;
+        gc_init_with_stack(65536, (void *)&anchor);
+        gc_enable_generational_atomic();
+        uintptr_t *root = (uintptr_t *)gc_alloc_masked(1024, 0x1ULL);
+        int64_t hr = gc_handle_new(root);
+        uintptr_t ch = 0;
+        for (size_t i = 0; i < 20000; ++i) {
+            uintptr_t *n = (uintptr_t *)gc_alloc_masked(64, 0x1ULL);
+            n[0] = ch; n[1] = i; ch = (uintptr_t)n;
+        }
+        root[0] = ch;
+        gc_collect_major();
+        gc_set_thresholds(64u * 1024u, 64u * 1024u);
+        for (size_t s = 0; s < 64 && !gc_conc_mark_is_active(); ++s) {
+            (void)gc_alloc_atomic(96u * 1024u);
+        }
+        assert(gc_conc_mark_is_active());
+        int64_t tok = gc_host_enter((void *)&anchor);
+        assert(!gc_conc_mark_is_active());
+        size_t cycles_before = gc_conc_mark_cycle_count();
+        for (size_t r = 0; r < 16; ++r) {
+            (void)gc_alloc_atomic(96u * 1024u);
+            for (size_t g = 0; g < 200; ++g) (void)gc_alloc_masked(160, 0ULL);
+        }
+        assert(gc_conc_mark_cycle_count() == cycles_before);
+        assert(!gc_conc_mark_is_active());
+        gc_handle_free(hr);
+        gc_host_leave(tok);
+        _exit(0);
+    }
+    int st2 = 0;
+    assert(waitpid(p2, &st2, 0) == p2 && WIFEXITED(st2) && WEXITSTATUS(st2) == 0);
+
+    /* Subtest C: Process exits during active concurrent mark; earlier-registered atexit handler
+     * mutates an Old object + triggers GC AFTER gc_atexit_shutdown() ran. */
+    pid_t p3 = fork();
+    assert(p3 >= 0);
+    if (p3 == 0) {
+        setenv("SIDRA_GC_INC_MARK_MIN_BYTES", "1", 1);
+        setenv("SIDRA_GC_POISON", "1", 1);
+        setenv("SIDRA_GC_MARK_THREADS", "4", 1);
+        /* Register BEFORE gc_init_with_stack so LIFO runs gc_atexit_shutdown() first! */
+        assert(atexit(post_shutdown_atexit_mutator) == 0);
+        volatile int anchor = 0;
+        gc_init_with_stack(65536, (void *)&anchor);
+        gc_enable_generational_atomic();
+        uintptr_t *old_box = (uintptr_t *)gc_alloc_masked(32, 0x1ULL);
+        old_box[0] = 0;
+        old_box[1] = 0xA7E01D00ULL;
+        g_atexit_old_handle = gc_handle_new(old_box);
+        uintptr_t *root = (uintptr_t *)gc_alloc_masked(1024, 0x1ULL);
+        int64_t hr = gc_handle_new(root);
+        uintptr_t ch = 0;
+        for (size_t i = 0; i < 20000; ++i) {
+            uintptr_t *n = (uintptr_t *)gc_alloc_masked(64, 0x1ULL);
+            n[0] = ch; n[1] = i; ch = (uintptr_t)n;
+        }
+        root[0] = ch;
+        gc_collect_major();
+        gc_set_thresholds(64u * 1024u, 64u * 1024u);
+        for (size_t s = 0; s < 64 && !gc_conc_mark_is_active(); ++s) {
+            (void)gc_alloc_atomic(96u * 1024u);
+        }
+        assert(gc_conc_mark_is_active());
+        gc_handle_free(hr);
+        exit(0); /* Triggers LIFO atexit: gc_atexit_shutdown() -> post_shutdown_atexit_mutator() */
+    }
+    int st3 = 0;
+    assert(waitpid(p3, &st3, 0) == p3 && WIFEXITED(st3) && WEXITSTATUS(st3) == 0);
+}
+
 int main(int argc, char **argv)
 {
     if (argc > 1 && strcmp(argv[1], "--tsan-inc") == 0) {
@@ -2210,6 +2364,7 @@ int main(int argc, char **argv)
     test_exact_heap_live_bytes_after_major_and_trim();
     test_trim_cleanup_starts_incremental_slice();
     test_immix_evacuation_compaction_and_pinning();
+    test_conc_mark_legacy_veto_and_atexit_safety();
     puts("GC_STRESS_VERIFIER_OK");
     return 0;
 }

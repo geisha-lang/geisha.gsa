@@ -2714,6 +2714,10 @@ int main(void) {
 }
 EOF
 "$SIDRA_BIN" -e --no-main -o "$TMP_DIR/t34_lazy_glob.ll" "$TMP_DIR/t34_lazy_glob.sdr"
+if ! awk '/^define .*@sdr_lazy_ping\(/,/^}/' "$TMP_DIR/t34_lazy_glob.ll" | grep -q 'call i64 @gc_host_enter_atomic('; then
+    echo "FAIL [cabi_no_main_host_enter_atomic]: expected sdr_lazy_ping to use gc_host_enter_atomic" >&2
+    exit 1
+fi
 "$CC" $HOST_CC_TARGET -O2 -Wno-override-module -Iruntime/include $HOST_CC_PTHREAD \
     -x ir "$TMP_DIR/t34_lazy_glob.ll" -x c "$TMP_DIR/t34_lazy_glob_host.c" -x none "$SIDRA_RUNTIME" $HOST_CC_LIBS \
     -o "$TMP_DIR/t34_lazy_glob$EXE_EXT"

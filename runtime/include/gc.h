@@ -15,6 +15,7 @@ extern int32_t __sdr_gc_stw_requested;
 void gc_init(size_t init_size_words);
 void gc_init_with_stack(size_t init_size_words, void *stack_anchor);
 void gc_enable_generational(void);
+void gc_enable_generational_atomic(void);
 void gc_register_root(void **slot);
 void gc_run_globals_init_once(int32_t *state, void (*init_fn)(void));
 
@@ -92,6 +93,7 @@ size_t gc_evac_async_unmaps(void);
 /* Embedded C/Swift host lifecycle & StableHandle table (GC-rooted opaque handles) */
 void sidra_rt_init(void);
 int64_t gc_host_enter(void *stack_anchor);
+int64_t gc_host_enter_atomic(void *stack_anchor);
 void gc_host_leave(int64_t token);
 int64_t gc_handle_new(void *obj);
 void *gc_handle_get(int64_t handle);
