@@ -978,6 +978,8 @@ static void run_tsan_parallel_minor_and_idle(void)
     gc_collect_major();
 
     size_t minor_before = gc_minor_collection_count();
+    size_t pmark_before = gc_parallel_minor_mark_count();
+    size_t psweep_before = gc_parallel_minor_sweep_count();
     volatile int stop_idle = 0;
     pthread_t idle_thrs[2];
     tsan_idle_worker_arg_t idle_args[2];
@@ -1009,6 +1011,8 @@ static void run_tsan_parallel_minor_and_idle(void)
     gc_leave_blocking();
 
     assert(gc_minor_collection_count() > minor_before);
+    assert(gc_parallel_minor_mark_count() > pmark_before);
+    assert(gc_parallel_minor_sweep_count() > psweep_before);
     /* Verify exact deterministic tag for each (worker, slot, depth) — rejects stale earlier chains */
     for (size_t t = 0; t < N_WORKERS; ++t) {
         for (size_t s = 0; s < RING_LEN; ++s) {

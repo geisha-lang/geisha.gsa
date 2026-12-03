@@ -698,6 +698,8 @@ static size_t _pmark_worker_count = 0;       /* background helper threads (total
 static size_t _pmark_total_workers = 1;
 static size_t _pmark_idle_workers = 0;
 static size_t _pmark_workers_done = 0;
+static size_t _parallel_minor_mark_count = 0;
+static size_t _parallel_minor_sweep_count = 0;
 static uint64_t _pmark_epoch = 0;
 static bool _pmark_finished = false;
 static pwork_mode_t _pwork_mode = PWORK_MARK;
@@ -1689,6 +1691,22 @@ size_t gc_inc_mark_slice_count(void)
 {
     gs_mutex_lock(&_gc_mu);
     size_t c = _inc_slice_count;
+    gs_mutex_unlock(&_gc_mu);
+    return c;
+}
+
+size_t gc_parallel_minor_mark_count(void)
+{
+    gs_mutex_lock(&_gc_mu);
+    size_t c = _parallel_minor_mark_count;
+    gs_mutex_unlock(&_gc_mu);
+    return c;
+}
+
+size_t gc_parallel_minor_sweep_count(void)
+{
+    gs_mutex_lock(&_gc_mu);
+    size_t c = _parallel_minor_sweep_count;
     gs_mutex_unlock(&_gc_mu);
     return c;
 }
@@ -3725,6 +3743,7 @@ static bool pmark_run_slice_locked(bool use_workers, uint64_t deadline_ns, size_
     _pmark_slice_obj_done = 0;
     __atomic_store_n(&_pmark_slice_stop, 0, __ATOMIC_RELAXED);
     if (spawn) {
+        _parallel_minor_mark_count++;
         _pmark_epoch++;
         gs_cond_broadcast(&_pmark_start_cv);
     }
@@ -3768,6 +3787,7 @@ static void pmark_run_parallel_minor_drain_locked(void)
     _pmark_workers_done = 0;
     _pmark_total_workers = spawn ? (_pmark_worker_count + 1u) : 1u;
     if (spawn) {
+        _parallel_minor_mark_count++;
         _pmark_epoch++;
         gs_cond_broadcast(&_pmark_start_cv);
     }
@@ -3786,6 +3806,9 @@ static void pmark_run_parallel_minor_drain_locked(void)
 
 static void pmark_run_parallel_nursery_work_locked(pwork_mode_t mode)
 {
+    if (mode == PWORK_NURSERY_MINOR_SWEEP) {
+        _parallel_minor_sweep_count++;
+    }
     gs_mutex_lock(&_pmark_mu);
     _pwork_mode = mode;
     _pnurs_cursor = 0;
@@ -4989,7 +5012,14 @@ static inline void gc_resume_mutators_locked(gc_thread_t *collector, uint64_t st
 
 static void gc_collect_locked(gc_thread_t *collector, bool force_major)
 {
-    uint64_t stw_start_ns = _gc_stats_enabled ? gc_monotonic_ns() : 0u;
+    /* Capture STW start before parking whenever stats are enabled or a time-budgeted
+     * incremental Major slice can start, while keeping non-inc small-heap Minors clock-free. */
+    bool may_time_inc = (_inc_slice_us > 0u)
+                     && !force_major
+                     && (_inc_mark_active
+                         || ((_major_collections > 0 || _minor_collections > 0)
+                             && _last_scannable_live_bytes >= _inc_mark_min_bytes));
+    uint64_t stw_start_ns = (_gc_stats_enabled || may_time_inc) ? gc_monotonic_ns() : 0u;
     size_t prev_live_before_gc = _last_live_bytes;
 
     _stw_in_progress = true;
@@ -5147,11 +5177,8 @@ static void gc_collect_locked(gc_thread_t *collector, bool force_major)
                         && (_major_collections > 0 || _minor_collections > 0)
                         && (_last_scannable_live_bytes >= _inc_mark_min_bytes);
 
-    uint64_t inc_init_start_ns = 0u;
     if (is_major) {
         if (use_incremental) {
-            /* Always start Initial Mark time budget before clear/roots regardless of GEISHA_GC_STATS */
-            inc_init_start_ns = (_inc_slice_us > 0u) ? gc_monotonic_ns() : 0u;
             /* Unown all thread nurseries so post-Initial-Mark allocations use fresh nurseries */
             for (gc_thread_t *t = _threads_head; t != NULL; t = t->next) {
                 if (t->nursery != NULL) {
@@ -5260,7 +5287,7 @@ static void gc_collect_locked(gc_thread_t *collector, bool force_major)
         gs_mutex_unlock(&_pmark_mu);
 
         if (!done) {
-            uint64_t deadline = (_inc_slice_us > 0u) ? (inc_init_start_ns + _inc_slice_us * 1000ULL) : 0u;
+            uint64_t deadline = (_inc_slice_us > 0u) ? (stw_start_ns + _inc_slice_us * 1000ULL) : 0u;
             if (_inc_slice_objects > 0u || deadline == 0u || gc_monotonic_ns() < deadline) {
                 done = pmark_run_slice_locked(_inc_use_workers, deadline, _inc_slice_objects);
             }
