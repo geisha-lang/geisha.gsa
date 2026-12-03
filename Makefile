@@ -82,19 +82,19 @@ runtime-ios: $(RUNTIME_IOS_LIB)
 
 $(RUNTIME_IOS_LIB): runtime/base.c runtime/sdr_sys.c runtime/runtime/gc_bitmap.c runtime/runtime/sdr_conc.c runtime/include/*.h | $(BUILD_DIR)
 	DEVELOPER_DIR=$(XCODE_DEV) IPHONEOS_DEPLOYMENT_TARGET=16.0 xcrun --sdk iphoneos clang -target arm64-apple-ios16.0 $(IOS_CFLAGS) -c runtime/base.c -o $(BUILD_DIR)/ios_base.o
-	DEVELOPER_DIR=$(XCODE_DEV) IPHONEOS_DEPLOYMENT_TARGET=16.0 xcrun --sdk iphoneos clang -target arm64-apple-ios16.0 $(IOS_CFLAGS) -c runtime/sdr_sys.c -o $(BUILD_DIR)/ios_gs_sys.o
+	DEVELOPER_DIR=$(XCODE_DEV) IPHONEOS_DEPLOYMENT_TARGET=16.0 xcrun --sdk iphoneos clang -target arm64-apple-ios16.0 $(IOS_CFLAGS) -c runtime/sdr_sys.c -o $(BUILD_DIR)/ios_sdr_sys.o
 	DEVELOPER_DIR=$(XCODE_DEV) IPHONEOS_DEPLOYMENT_TARGET=16.0 xcrun --sdk iphoneos clang -target arm64-apple-ios16.0 $(IOS_CFLAGS) -c runtime/runtime/gc_bitmap.c -o $(BUILD_DIR)/ios_gc_bitmap.o
-	DEVELOPER_DIR=$(XCODE_DEV) IPHONEOS_DEPLOYMENT_TARGET=16.0 xcrun --sdk iphoneos clang -target arm64-apple-ios16.0 $(IOS_CFLAGS) -c runtime/runtime/sdr_conc.c -o $(BUILD_DIR)/ios_gs_conc.o
-	ar rcs $(RUNTIME_IOS_LIB) $(BUILD_DIR)/ios_base.o $(BUILD_DIR)/ios_gs_sys.o $(BUILD_DIR)/ios_gc_bitmap.o $(BUILD_DIR)/ios_gs_conc.o
+	DEVELOPER_DIR=$(XCODE_DEV) IPHONEOS_DEPLOYMENT_TARGET=16.0 xcrun --sdk iphoneos clang -target arm64-apple-ios16.0 $(IOS_CFLAGS) -c runtime/runtime/sdr_conc.c -o $(BUILD_DIR)/ios_sdr_conc.o
+	ar rcs $(RUNTIME_IOS_LIB) $(BUILD_DIR)/ios_base.o $(BUILD_DIR)/ios_sdr_sys.o $(BUILD_DIR)/ios_gc_bitmap.o $(BUILD_DIR)/ios_sdr_conc.o
 
 runtime-ios-sim: $(RUNTIME_IOS_SIM_LIB)
 
 $(RUNTIME_IOS_SIM_LIB): runtime/base.c runtime/sdr_sys.c runtime/runtime/gc_bitmap.c runtime/runtime/sdr_conc.c runtime/include/*.h | $(BUILD_DIR)
 	DEVELOPER_DIR=$(XCODE_DEV) IPHONEOS_DEPLOYMENT_TARGET=16.0 xcrun --sdk iphonesimulator clang -target arm64-apple-ios16.0-simulator $(IOS_CFLAGS) -c runtime/base.c -o $(BUILD_DIR)/iossim_base.o
-	DEVELOPER_DIR=$(XCODE_DEV) IPHONEOS_DEPLOYMENT_TARGET=16.0 xcrun --sdk iphonesimulator clang -target arm64-apple-ios16.0-simulator $(IOS_CFLAGS) -c runtime/sdr_sys.c -o $(BUILD_DIR)/iossim_gs_sys.o
+	DEVELOPER_DIR=$(XCODE_DEV) IPHONEOS_DEPLOYMENT_TARGET=16.0 xcrun --sdk iphonesimulator clang -target arm64-apple-ios16.0-simulator $(IOS_CFLAGS) -c runtime/sdr_sys.c -o $(BUILD_DIR)/iossim_sdr_sys.o
 	DEVELOPER_DIR=$(XCODE_DEV) IPHONEOS_DEPLOYMENT_TARGET=16.0 xcrun --sdk iphonesimulator clang -target arm64-apple-ios16.0-simulator $(IOS_CFLAGS) -c runtime/runtime/gc_bitmap.c -o $(BUILD_DIR)/iossim_gc_bitmap.o
-	DEVELOPER_DIR=$(XCODE_DEV) IPHONEOS_DEPLOYMENT_TARGET=16.0 xcrun --sdk iphonesimulator clang -target arm64-apple-ios16.0-simulator $(IOS_CFLAGS) -c runtime/runtime/sdr_conc.c -o $(BUILD_DIR)/iossim_gs_conc.o
-	ar rcs $(RUNTIME_IOS_SIM_LIB) $(BUILD_DIR)/iossim_base.o $(BUILD_DIR)/iossim_gs_sys.o $(BUILD_DIR)/iossim_gc_bitmap.o $(BUILD_DIR)/iossim_gs_conc.o
+	DEVELOPER_DIR=$(XCODE_DEV) IPHONEOS_DEPLOYMENT_TARGET=16.0 xcrun --sdk iphonesimulator clang -target arm64-apple-ios16.0-simulator $(IOS_CFLAGS) -c runtime/runtime/sdr_conc.c -o $(BUILD_DIR)/iossim_sdr_conc.o
+	ar rcs $(RUNTIME_IOS_SIM_LIB) $(BUILD_DIR)/iossim_base.o $(BUILD_DIR)/iossim_sdr_sys.o $(BUILD_DIR)/iossim_gc_bitmap.o $(BUILD_DIR)/iossim_sdr_conc.o
 
 stdlib-bundle:
 	$(PYTHON) scripts/gen_stdlib.py
