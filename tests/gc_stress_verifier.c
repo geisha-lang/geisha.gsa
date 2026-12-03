@@ -1868,12 +1868,11 @@ typedef struct {
     volatile int *overlap_done;
 } tsan_conc_mark_arg_t;
 
-static void *tsan_conc_mark_worker(void *arg)
+/* Run worker body in a noinline callee frame strictly below `stack_anchor` so local GC roots
+ * (`leaf`, `cobj`, `cons_child`) can never be spilled at a higher stack address than `root_start`
+ * under x86_64 TSan `-O1` stack-frame layout. */
+__attribute__((noinline)) static void tsan_conc_mark_worker_body(tsan_conc_mark_arg_t *w)
 {
-    volatile int stack_anchor = 0;
-    gc_thread_attach((void *)&stack_anchor);
-    tsan_conc_mark_arg_t *w = (tsan_conc_mark_arg_t *)arg;
-
     uintptr_t *w_ring = (uintptr_t *)gc_alloc_masked(12u * sizeof(uintptr_t), 0xFFFULL);
     int64_t h_wring = gc_handle_new(w_ring);
     for (size_t r = 0; r < 24; ++r) {
@@ -1941,6 +1940,13 @@ static void *tsan_conc_mark_worker(void *arg)
     }
 
     gc_handle_free(h_wring);
+}
+
+static void *tsan_conc_mark_worker(void *arg)
+{
+    volatile int stack_anchor = 0;
+    gc_thread_attach((void *)&stack_anchor);
+    tsan_conc_mark_worker_body((tsan_conc_mark_arg_t *)arg);
     gc_thread_detach();
     return NULL;
 }
@@ -1983,10 +1989,8 @@ __attribute__((noinline)) static void conc_stage_deferred_objects(uintptr_t *sla
     gc_write_barrier(slab_holder);
 }
 
-static void run_tsan_concurrent_tricolor_mark(void)
+__attribute__((noinline)) static void run_tsan_concurrent_tricolor_mark_body(void)
 {
-    volatile int stack_anchor = 0;
-    gc_init_with_stack(65536, (void *)&stack_anchor);
     gc_enable_generational_atomic();
     gc_set_thresholds(64u * 1024u * 1024u, 128u * 1024u * 1024u);
 
@@ -2239,6 +2243,13 @@ static void run_tsan_concurrent_tricolor_mark(void)
     gc_handle_free(h_large);
     gc_handle_free(h_slab);
     puts("GC_TSAN_CONC_MARK_OK");
+}
+
+static void run_tsan_concurrent_tricolor_mark(void)
+{
+    volatile int stack_anchor = 0;
+    gc_init_with_stack(65536, (void *)&stack_anchor);
+    run_tsan_concurrent_tricolor_mark_body();
 }
 
 static int64_t g_atexit_root_handle = 0;
