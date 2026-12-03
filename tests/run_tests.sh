@@ -16933,16 +16933,29 @@ if command -v node >/dev/null 2>&1; then
     assert_eq "stage6_bytes_wasmgc" "$T72_EXP" "$(node "$TMP_DIR/t72_stage6_bytes_pos_wgc.mjs")"
 fi
 
-# Compatibility: `std.buf.StringBuf` is a type alias for `std.bytes.Bytes` and emits deprecation hints
+# Compatibility: `std.buf.StringBuf` is a type alias for `std.bytes.Bytes`, preserves live `bufWithPtr` in-place mutation,
+# and `bufPushPtr` / `bytesPushPtr` copy directly without intermediate allocations.
 cat > "$TMP_DIR/t72_buf_compat.sdr" << 'EOF'
 use std.bytes.{Bytes, bytesPushStr, bytesToString}
-use std.buf.{StringBuf, bufNew, bufPushByte}
+use std.buf.{StringBuf, bufNew, bufWithCap, bufPushByte, bufWithPtr, bufPushPtr, bufClear, bufByteAt}
+use sys.ffi.{allocBytes, setByte}
+use std.str.intToStr
+
 def main(): Void = {
     let b: StringBuf = bufNew();
     let asBytes: Bytes = b;
-    bytesPushStr(asBytes, "hi");
+    bytesPushStr(asBytes, "Ai");
     bufPushByte(b, 33);
-    printLn(bytesToString(asBytes))
+    bufWithPtr(b, (p, _) -> setByte(p, 0, 66));
+    let p = allocBytes(16);
+    setByte(p, 0, 79);
+    setByte(p, 1, 75);
+    let r = bufWithCap(16);
+    bufPushPtr(r, p, 2);
+    let first = bufByteAt(r, 0);
+    bufClear(r);
+    bufPushPtr(r, p, 2);
+    printLn(bytesToString(asBytes) + "|" + bytesToString(r) + "|" + intToStr(first))
 }
 EOF
 T72_DEP="$("$SIDRA_BIN" check "$TMP_DIR/t72_buf_compat.sdr" 2>&1)"
@@ -16951,7 +16964,44 @@ if ! printf '%s' "$T72_DEP" | grep -q "warning\[deprecated\]: 'std.buf.StringBuf
     exit 1
 fi
 "$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/t72_buf_compat$EXE_EXT" "$TMP_DIR/t72_buf_compat.sdr"
-assert_eq "stage6_buf_compat_native" "hi!" "$("$TMP_DIR/t72_buf_compat$EXE_EXT")"
+assert_eq "stage6_buf_compat_native" "Bi!|OK|79" "$("$TMP_DIR/t72_buf_compat$EXE_EXT")"
+if command -v node >/dev/null 2>&1; then
+    "$SIDRA_BIN" --target js -o "$TMP_DIR/t72_buf_compat.mjs" "$TMP_DIR/t72_buf_compat.sdr"
+    assert_eq "stage6_buf_compat_js" "Bi!|OK|79" "$(node "$TMP_DIR/t72_buf_compat.mjs")"
+    "$SIDRA_BIN" --target wasm-gc -o "$TMP_DIR/t72_buf_compat_wgc.wasm" "$TMP_DIR/t72_buf_compat.sdr"
+    assert_eq "stage6_buf_compat_wasmgc" "Bi!|OK|79" "$(node "$TMP_DIR/t72_buf_compat_wgc.mjs")"
+fi
+
+# Native GC regression: reusing a pre-allocated Bytes/StringBuf with bytesPushPtr/bufPushPtr must incur 0 extra GC collections
+cat > "$TMP_DIR/t72_push_ptr_nogc.sdr" << 'EOF'
+use std.bytes.{bytesWithCap, bytesPushPtr, bytesClear, bytesGet}
+use std.buf.{bufWithCap, bufPushPtr, bufClear, bufByteAt}
+use sys.ffi.{allocBytes, setByte}
+use std.str.intToStr
+extern "gc_collection_count" def collections(): Int
+
+def main(): Void = {
+    let b1 = bytesWithCap(16384);
+    let b2 = bufWithCap(16384);
+    let p = allocBytes(16384);
+    let before = collections();
+    let total = cell 0;
+    let i = cell 0;
+    while (@i < 4096) {
+        bytesClear(b1);
+        bufClear(b2);
+        setByte(p, 0, @i);
+        bytesPushPtr(b1, p, 16384);
+        bufPushPtr(b2, p, 16384);
+        total <- @total + bytesGet(b1, 0) + bufByteAt(b2, 0);
+        i <- @i + 1
+    };
+    let after = collections();
+    printLn(intToStr(@total) + " " + intToStr(after - before))
+}
+EOF
+"$SIDRA_BIN" --release --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/t72_push_ptr_nogc$EXE_EXT" "$TMP_DIR/t72_push_ptr_nogc.sdr"
+assert_eq "stage6_push_ptr_nogc" "1044480 0" "$("$TMP_DIR/t72_push_ptr_nogc$EXE_EXT")"
 
 # Negative: removed `strFromBytes` rejected with migration hint pointing to `std.bytes`
 cat > "$TMP_DIR/t72_neg_strFromBytes.sdr" << 'EOF'
