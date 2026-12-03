@@ -14393,5 +14393,90 @@ EOF
 assert_eq "stage1b_user_generic_names_no_collision" "ok|free|1" "$("$TMP_DIR/t65_user_generic_names$EXE_EXT")"
 PASS=$((PASS + 1))
 
+# (e) User-defined `fieldName` is not hijacked by label-primitive folding (Native / -g / JS / WasmGC)
+cat > "$TMP_DIR/t65_user_fieldname.gsa" << 'EOF'
+use std.generic.Field
+def fieldName(f: Field l Int): String = "mine"
+concept Label a { def label(x: a): String }
+instance Label (Field l Int) { def label(f) = fieldName(f) }
+data Item : Label { count: Int }
+def main(): Void = printLn(label(Item { count: 2 }))
+EOF
+"$GEISHA_BIN" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/t65_user_fieldname$EXE_EXT" "$TMP_DIR/t65_user_fieldname.gsa"
+assert_eq "stage1b_user_fieldname_native" "mine" "$("$TMP_DIR/t65_user_fieldname$EXE_EXT")"
+"$GEISHA_BIN" -g --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/t65_user_fieldname_dbg$EXE_EXT" "$TMP_DIR/t65_user_fieldname.gsa"
+assert_eq "stage1b_user_fieldname_dbg" "mine" "$("$TMP_DIR/t65_user_fieldname_dbg$EXE_EXT")"
+if command -v node >/dev/null 2>&1; then
+    "$GEISHA_BIN" --target js -o "$TMP_DIR/t65_user_fieldname.mjs" "$TMP_DIR/t65_user_fieldname.gsa"
+    assert_eq "stage1b_user_fieldname_js" "mine" "$(node "$TMP_DIR/t65_user_fieldname.mjs")"
+    "$GEISHA_BIN" --target wasm-gc -o "$TMP_DIR/t65_user_fieldname_wgc.wasm" "$TMP_DIR/t65_user_fieldname.gsa"
+    assert_eq "stage1b_user_fieldname_wasmgc" "mine" "$(node "$TMP_DIR/t65_user_fieldname_wgc.mjs")"
+fi
+PASS=$((PASS + 1))
+
+# (f) WasmGC reachability pruning: importing sys.ffi.{withStack,withStr,withRegion} and sys.io.writeChar succeeds
+if command -v node >/dev/null 2>&1; then
+    cat > "$TMP_DIR/t65_wasmgc_ffi_io.gsa" << 'EOF'
+use std.str.intToStr
+use sys.ffi.{withStack, withStr, withRegion}
+use sys.io.writeChar
+def main(): Void = {
+    let a = withStack(8, _ -> 10);
+    let b = withStr("hi", _ -> 20);
+    let c = withRegion(_ -> 12);
+    writeChar('[');
+    printLn(intToStr(a + b + c) + "]")
+}
+EOF
+    "$GEISHA_BIN" --target wasm-gc -o "$TMP_DIR/t65_wasmgc_ffi_io.wasm" "$TMP_DIR/t65_wasmgc_ffi_io.gsa"
+    assert_eq "stage1b_wasmgc_ffi_io" "[42]" "$(node "$TMP_DIR/t65_wasmgc_ffi_io.mjs")"
+fi
+PASS=$((PASS + 1))
+
+# (g) Stdlib-only visibility uses loader provenance (disk file under `<builtin>/` cannot bypass)
+if [ -z "$EXE_EXT" ]; then
+    mkdir -p "$TMP_DIR/<builtin>"
+    cat > "$TMP_DIR/<builtin>/spoof.gsa" << 'EOF'
+def main(): Void = { let _ = __blackBox(42); () }
+EOF
+    GEISHA_ABS_BIN="$(cd "$(dirname "$GEISHA_BIN")" && pwd)/$(basename "$GEISHA_BIN")"
+    set +e
+    SPOOF_ERR="$(cd "$TMP_DIR" && "$GEISHA_ABS_BIN" check "<builtin>/spoof.gsa" 2>&1)"
+    SPOOF_RC=$?
+    set -e
+    if [ "$SPOOF_RC" -eq 0 ] || ! printf '%s' "$SPOOF_ERR" | grep -q "is restricted to the standard library"; then
+        echo "FAIL [stage1b_builtin_path_spoof]: expected stdlib-only rejection for disk <builtin>/spoof.gsa, got rc=$SPOOF_RC: $SPOOF_ERR" >&2
+        exit 1
+    fi
+fi
+PASS=$((PASS + 1))
+
+# (h) Interpreter `putFloat`/`putF32` preserves `%g` formatting parity with Native, and shadowed `cFnPtrTyped` typechecks
+cat > "$TMP_DIR/t65_interp_putfloat.gsa" << 'EOF'
+def main(): Void = {
+    putFloat(1.23456789);
+    putChar('|');
+    putF32(1.2f32);
+    printLn("")
+}
+EOF
+"$GEISHA_BIN" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/t65_interp_putfloat$EXE_EXT" "$TMP_DIR/t65_interp_putfloat.gsa"
+assert_eq "stage1b_putfloat_native" "1.23457|1.2" "$("$TMP_DIR/t65_interp_putfloat$EXE_EXT")"
+assert_eq "stage1b_putfloat_interp" "1.23457|1.2" "$("$GEISHA_BIN" eval --no-project 'putFloat(1.23456789); putChar('\''|'\''); putF32(1.2f32)')"
+
+cat > "$TMP_DIR/t65_shadow_cfnptr.gsa" << 'EOF'
+def main(): Void = {
+    let cFnPtrTyped = (x: Int) -> x + 1;
+    let _ = cFnPtrTyped(41);
+    ()
+}
+EOF
+SH_CFN="$("$GEISHA_BIN" check "$TMP_DIR/t65_shadow_cfnptr.gsa" 2>&1)"
+if printf '%s' "$SH_CFN" | grep -q "warning\[deprecated\]"; then
+    echo "FAIL [stage1b_shadow_cfnptr]: shadowed cFnPtrTyped should not warn: $SH_CFN" >&2
+    exit 1
+fi
+PASS=$((PASS + 1))
+
 echo "All $PASS end-to-end test suites passed!"
 

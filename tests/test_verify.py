@@ -4032,6 +4032,7 @@ def main() -> int:
 
     test_b1_tailrec_contract_loop(geisha, runtime)
     test_d1_param_pat_verify(geisha, z3_bin)
+    test_stage1b_builtin_verify_collision(geisha, z3_bin)
 
     return 0
 
@@ -4298,6 +4299,30 @@ def test_d1_param_pat_verify(geisha: str, z3_bin: str) -> None:
             f"expected Z3 to reject plain-param control ensures, got rc=0:\nstdout={r_plain_bad.stdout}\nstderr={r_plain_bad.stderr}"
         )
         print("PASS [d1_param_pat_verify]: Z3 proved valid destructured contracts and rejected ensures-shadowing on both Box(x) and plain x")
+
+
+def test_stage1b_builtin_verify_collision(geisha: str, z3_bin: str) -> None:
+    """Stage 1B: `geisha verify std.actor` resolves deterministically to `<builtin>/std.actor` even when a local file `std.actor` exists."""
+    with tempfile.TemporaryDirectory(prefix="geisha_s1b_verify_col_") as td:
+        local_file = Path(td) / "std.actor"
+        local_file.write_text(
+            "pub verified def localMarker(x: Int): Int\n"
+            "    ensures r -> r == x\n"
+            "= x\n"
+            "def main(): Void = ()\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        geisha_abs = str(Path(geisha).resolve())
+        r_mod = subprocess.run([geisha_abs, "verify", "--json", "--solver", z3_bin, "std.actor"], cwd=td, capture_output=True, text=True)
+        assert r_mod.returncode == 0, f"verify std.actor failed: {r_mod.stdout}\n{r_mod.stderr}"
+        p_mod = json.loads(r_mod.stdout)
+        assert p_mod["file"] == "<builtin>/std.actor", f"expected <builtin>/std.actor, got {p_mod}"
+        r_rel = subprocess.run([geisha_abs, "verify", "--json", "--solver", z3_bin, "./std.actor"], cwd=td, capture_output=True, text=True)
+        assert r_rel.returncode == 0, f"verify ./std.actor failed: {r_rel.stdout}\n{r_rel.stderr}"
+        p_rel = json.loads(r_rel.stdout)
+        assert p_rel["file"] == "./std.actor" and p_rel["functions"] == 1 and p_rel["proved"] >= 1, f"unexpected ./std.actor result: {p_rel}"
+        print("PASS [stage1b_builtin_verify_collision]: `verify std.actor` resolves deterministically to <builtin>/std.actor while `./std.actor` verifies local file")
 
 
 if __name__ == "__main__":
