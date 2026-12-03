@@ -787,7 +787,7 @@ echo "PASS [differential_semantics]: native binary == Lean small-step --eval ($L
 cat > "$TMP_DIR/full_ext.sdr" << 'EOF'
 use std.option.{Option, Some, None}
 use std.result.{Result, Ok, Err}
-use sys.ffi.{withStack, scopedSetByte, scopedByteAt}
+use sys.ffi.{withStack, setByte, byteAt}
 
 def gCounter: Cell Int = cell 10
 
@@ -830,8 +830,8 @@ def main(): Void = {
     let arr = arrayNew(4, i64v);
     arraySet(arr, 1, floatToInt(fv) + f32ToInt(f32v));
     let stackByte = withStack(16, (p) -> {
-        scopedSetByte(p, 0, charToInt(ch));
-        scopedByteAt(p, 0)
+        setByte(p, 0, charToInt(ch));
+        byteAt(p, 0)
     });
     let pBox = cell 1;
     let s1 = bumpGlobalAndShadow(pBox, stackByte - 70);

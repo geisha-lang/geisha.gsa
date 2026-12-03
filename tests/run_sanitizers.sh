@@ -138,9 +138,9 @@ def main(): Void = {
         let v1 = mutateOldAndShadow(oldCell, k) + mutateOldAndShadow(stackTreeCell, k + 3);
         arraySet(largeArr, (k * 13) % 1500, Some("item-" + intToStr(k)));
         let base16: U8x16 = splat(k & 63);
-        let v32: U8x32 = concatHalves(base16, base16 + 1);
+        let v32: U8x32 = concatHalves(base16, base16 + splat(1));
         arraySet(simdAdtArr, k % 256, Some((k, v32, "simd-" + intToStr(k))));
-        cellSet(simdCell, (base16 + 2, "cell-" + intToStr(k)));
+        cellSet(simdCell, (base16 + splat(2), "cell-" + intToStr(k)));
         let shortS = "t" + intToStr(k);
         let tailV: U8x16 = simdLoadStrTail(shortS, 0, strLen(shortS));
         let v2 = ffiAndArenaRound(k) + firstTrue(tailV ==~ 't');
