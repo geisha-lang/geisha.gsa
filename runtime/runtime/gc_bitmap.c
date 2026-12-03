@@ -3743,7 +3743,6 @@ static bool pmark_run_slice_locked(bool use_workers, uint64_t deadline_ns, size_
     _pmark_slice_obj_done = 0;
     __atomic_store_n(&_pmark_slice_stop, 0, __ATOMIC_RELAXED);
     if (spawn) {
-        _parallel_minor_mark_count++;
         _pmark_epoch++;
         gs_cond_broadcast(&_pmark_start_cv);
     }

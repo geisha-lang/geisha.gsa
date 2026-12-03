@@ -978,8 +978,6 @@ static void run_tsan_parallel_minor_and_idle(void)
     gc_collect_major();
 
     size_t minor_before = gc_minor_collection_count();
-    size_t pmark_before = gc_parallel_minor_mark_count();
-    size_t psweep_before = gc_parallel_minor_sweep_count();
     volatile int stop_idle = 0;
     pthread_t idle_thrs[2];
     tsan_idle_worker_arg_t idle_args[2];
@@ -1011,8 +1009,6 @@ static void run_tsan_parallel_minor_and_idle(void)
     gc_leave_blocking();
 
     assert(gc_minor_collection_count() > minor_before);
-    assert(gc_parallel_minor_mark_count() > pmark_before);
-    assert(gc_parallel_minor_sweep_count() > psweep_before);
     /* Verify exact deterministic tag for each (worker, slot, depth) — rejects stale earlier chains */
     for (size_t t = 0; t < N_WORKERS; ++t) {
         for (size_t s = 0; s < RING_LEN; ++s) {
@@ -1043,6 +1039,85 @@ static void run_tsan_parallel_minor_and_idle(void)
     for (size_t t = 0; t < N_WORKERS; ++t) {
         gc_handle_free(ring_handles[t]);
     }
+
+    /* Phase 2: deterministic verification of parallel Minor Mark (>= 8 MiB young allocs),
+     * parallel Minor Nursery Sweep (>= 16 marked dirty nurseries), and Major-only counter
+     * isolation (parallel Major PWORK_MARK must NOT increment parallel Minor counters). */
+    const size_t DET_CHAINS = 32u;
+    const size_t DET_DEPTH = 1152u; /* 32 * 1152 * 256B = 9 MiB (~36 fresh dirty nurseries) */
+    uintptr_t **det_roots = (uintptr_t **)gc_alloc(DET_CHAINS * sizeof(uintptr_t *));
+    int64_t det_handle = gc_handle_new(det_roots);
+    gc_collect_major();
+    gc_set_thresholds(128u * 1024u * 1024u, 256u * 1024u * 1024u);
+
+    size_t minor_det = gc_minor_collection_count();
+    size_t major_det = gc_major_collection_count();
+    size_t pmark_det = gc_parallel_minor_mark_count();
+    size_t psweep_det = gc_parallel_minor_sweep_count();
+
+    for (size_t c = 0; c < DET_CHAINS; ++c) {
+        uintptr_t *prev = NULL;
+        for (size_t d = 0; d < DET_DEPTH; ++d) {
+            uintptr_t *node = (uintptr_t *)gc_alloc_masked(248, 0x2ULL);
+            uint64_t tag = 0xCC000000ULL | ((uint64_t)c << 16) | (uint64_t)d;
+            node[0] = 0;
+            node[1] = (uintptr_t)prev;
+            node[2] = tag;
+            prev = node;
+            if ((d & 7u) == 0u) {
+                /* Mix in short-lived young nursery garbage so parallel Minor sweep reclaims lines too */
+                uintptr_t *dead = (uintptr_t *)gc_alloc_masked(248, 0x2ULL);
+                dead[1] = 0;
+            }
+        }
+        det_roots[c] = prev;
+        gc_write_barrier_slot(det_roots, &det_roots[c], sizeof(uintptr_t *));
+    }
+    /* High threshold guarantees no collection fired while populating 36+ fresh dirty nurseries */
+    assert(gc_minor_collection_count() == minor_det);
+    assert(gc_major_collection_count() == major_det);
+
+    /* Lower Minor threshold below 9+ MiB already allocated and trigger one deterministic Minor */
+    gc_set_thresholds(4u * 1024u * 1024u, 256u * 1024u * 1024u);
+    for (size_t k = 0; k < 2048u && gc_minor_collection_count() == minor_det; ++k) {
+        uintptr_t *dead = (uintptr_t *)gc_alloc_masked(248, 0x2ULL);
+        dead[1] = 0;
+    }
+    assert(gc_minor_collection_count() == minor_det + 1u);
+    assert(gc_major_collection_count() == major_det);
+    assert(gc_parallel_minor_mark_count() == pmark_det + 1u);
+    assert(gc_parallel_minor_sweep_count() == psweep_det + 1u);
+
+    /* Verify all 9 MiB of live chains survived parallel Minor Mark + Sweep intact */
+    for (size_t c = 0; c < DET_CHAINS; ++c) {
+        uintptr_t *cur = det_roots[c];
+        size_t len = 0;
+        while (cur != NULL) {
+            assert(len < DET_DEPTH);
+            size_t expected_d = DET_DEPTH - 1u - len;
+            uint64_t expected_tag = 0xCC000000ULL | ((uint64_t)c << 16) | (uint64_t)expected_d;
+            assert(cur[2] == expected_tag);
+            cur = (uintptr_t *)cur[1];
+            len++;
+        }
+        assert(len == DET_DEPTH);
+    }
+
+    /* Major-only counter isolation: with >= 9 MiB live scannable bytes, gc_collect_major()
+     * engages parallel Major (PWORK_MARK) and must NOT increment parallel Minor counters. */
+    size_t major_iso = gc_major_collection_count();
+    size_t minor_iso = gc_minor_collection_count();
+    size_t pmark_iso = gc_parallel_minor_mark_count();
+    size_t psweep_iso = gc_parallel_minor_sweep_count();
+    gc_collect_major();
+    assert(gc_major_collection_count() == major_iso + 1u);
+    assert(gc_minor_collection_count() == minor_iso);
+    assert(gc_parallel_minor_mark_count() == pmark_iso);
+    assert(gc_parallel_minor_sweep_count() == psweep_iso);
+
+    gc_handle_free(det_handle);
+    gc_set_thresholds(6u * 1024u * 1024u, 64u * 1024u * 1024u);
+    gc_collect_major();
     puts("GC_TSAN_PARALLEL_MINOR_IDLE_OK");
 }
 
