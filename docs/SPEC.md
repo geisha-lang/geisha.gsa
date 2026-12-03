@@ -32,7 +32,7 @@ Geisha is built around five core invariants:
 
 1. **ML Expressiveness with Practical Mutability**: Full Hindley-Milner type inference, algebraic data types (ADTs), exhaustive pattern matching, and open Concepts/Instances, paired with explicit `Cell a` / `MutArray a` mutability and C-style `while` loops.
 2. **Compile-Time Data-Race Freedom**: A coinductive `Send` concept and 3-point closure capture-mode lattice (`shared <: local <: scoped`) prevent unsynchronized shared mutable state across threads, while allowing `Actor s` to encapsulate `!Send` local state safely.
-3. **Zero-Copy Scoped Regions**: `ForeignPtr`, `ScopedPtr`, and `Arena` provide deterministic, zero-copy FFI/memory access whose lifetimes are enforced statically via `$Scoped` capture modes and `NoScoped` escape checks.
+3. **Zero-Copy Scoped Regions**: `ForeignPtr` and `ScopedPtr` provide deterministic, zero-copy FFI/stack-scratch access whose lifetimes are enforced statically via `$Scoped` capture modes and `NoScoped` escape checks.
 4. **Low-Overhead Generational Runtime + Escape Analysis**: A 2-phase interprocedural escape analyzer promotes non-escaping `Cell`s to the stack; escaping heap objects use a generational bitmap GC (256 KB thread-local nursery + 31 size classes) with exact 40-bit pointer masks.
 5. **Zero-Server Decentralized Packages**: Dependencies are addressed directly by Git URL (or `$GEISHA_INDEX` short names), resolved deterministically with Minimal Version Selection (MVS), and pinned by SHA-256 in `geisha.lock`.
 
@@ -52,9 +52,9 @@ Geisha is built around five core invariants:
 ### 2.3 Keywords
 Reserved keywords:
 ```text
-def      extern   if       else     while    let      in
-type     data     match    concept  instance forall   pub
-use      as       true     false    Void
+def      extern   if       else     while    let      cell
+type     data     match    concept  instance pub      use
+as       true     false    Void
 ```
 
 ### 2.4 Literals & Escapes
@@ -111,7 +111,7 @@ A block `{ s1; s2; expr }` evaluates statements separated by `;` and yields the 
 - Lambda: `(x, y) -> x + y` or `x -> x + 1`.
 - Operator sections / values: `(+)`, `(<|)` treat an infix operator as a first-class 2-argument function.
 - Error / absence propagation (`?`): `expr?` unwraps `Ok(v)` or early-returns `Err(e)` from an enclosing function returning `Result _ E`, and unwraps `Some(v)` or early-returns `None` from an enclosing function returning `Option _` (preserving strict left-to-right argument and source-written record-field evaluation order, including inside `match` guards; rejected inside `assert(...)`, `assume(...)`, and contract clauses).
-- `Cell` expression sugar: `cell e` (`cellNew(e)`; write `cell (e)` with a space so `cell(e)` remains a regular call), `@c` (`cellGet(c)`), and `c <- e` (`cellSet(c, e)`) desugar to unshadowable internal builtins and preserve exact `Cell a` types, `Send` checks, escape-analysis stack promotion, and `old(@c)` contracts.
+- `Cell` syntax: `cell` is a prefix keyword (`cell e`, `cell(e)`, `cell (e)` all construct a `Cell` with unary argument precedence), `@c` reads, and `c <- e` writes; all three desugar to unshadowable internal builtins and preserve exact `Cell a` types, `Send` checks, escape-analysis stack promotion, and `old(@c)` contracts (legacy `cellNew`/`cellGet`/`cellSet` are deprecated).
 
 ### 3.4 Data Construction & Field Projection
 - Tuple: `(a, b, c)`
@@ -172,7 +172,7 @@ Geisha supports two execution forms:
 - **Scalars**: `Int`, `Int64`, `Float` (IEEE 754 `f64`), `Float32` (`f32`), `Bool`, `Char`, `String`, `Void` (`()`).
 - **Prelude ADTs & Containers**: `Option a` (`Some(v)`, `None`), `Result a e` (`Ok(v)`, `Err(e)`), `List a` (`Nil`, `Cons(a, List a)`), `Cell a`, `MutArray a`, `ImmArray a`.
 - **Hardware Vectors**: `Simd n e` (128-bit & 256-bit portable SIMD vectors via `std.simd`).
-- **FFI & Regions**: `Ptr` (strictly non-null; nullable C `void*` uses zero-cost `Option Ptr`), `ForeignPtr`, `ScopedPtr`, `Arena`, `GCHandle a`, `CFnPtr a`.
+- **FFI & Regions**: `Ptr` (strictly non-null; nullable C `void*` uses zero-cost `Option Ptr`), `ForeignPtr`, `ScopedPtr`, `GCHandle a`, `CFnPtr a`.
 - **Concurrency**: `AtomicInt`, `MVar a`, `Chan a`, `Task a`, `Actor s`.
 - **Generic Representation**: `Unit`, `Named a`, `Prod a b`, `Sum a b`.
 
@@ -180,7 +180,7 @@ Geisha supports two execution forms:
 Every function type carries an internal capture mode `m ∈ { $Shared, $Local, $Scoped }` (with subtyping `$Shared <: $Local <: $Scoped`):
 - `$Shared`: Captures no mutable local state (`Cell`/`MutArray`/`Ptr`/`ForeignPtr`) and no scoped resources; satisfies `Send`.
 - `$Local`: May capture `Cell`/`MutArray`/`ForeignPtr`; may escape its defining scope; `!Send`.
-- `$Scoped`: Captures `ScopedPtr` or `Arena`; cannot escape its enclosing region (`withForeignPtr`, `withAlloca`, `withArena`) and cannot be stored in `Cell`/`MutArray`.
+- `$Scoped`: Captures `ScopedPtr`; cannot escape its enclosing region (`sys.ffi.withForeign`, `sys.ffi.withStack`) and cannot be stored in `Cell`/`MutArray`.
 
 ### 5.3 Algebraic Data Types & Type Aliases
 ```geisha
@@ -293,13 +293,12 @@ Escaping heap objects are managed by `runtime/runtime/gc_bitmap.c`:
 - **Exact Pointer Masks**: Every heap object carries an 8-byte header with a 40-bit exact pointer bitmap (`src/codegen.gsa`), preventing scalar values from being misinterpreted as pointers.
 - **Runtime Controls**: `sys.gc.{trim, setThresholds, heapLiveBytes, externalLiveBytes}` (also available via bare prelude builtins `gcTrim()`, `gcSetThresholds(minor, major)`, `gcHeapLiveBytes()`, `gcExternalLiveBytes()`).
 
-### 9.3 Scoped Regions (`ForeignPtr`, `ScopedPtr`, `Arena`)
+### 9.3 Scoped Regions (`ForeignPtr`, `ScopedPtr`)
 - `Ptr` is strictly non-null (`ptrNull`/`ptrIsNull` do not exist); nullable C pointers use `Option Ptr` with a zero-cost null-pointer niche (`None` = C `NULL`, `Some(p)` = non-null `Ptr`), and integer-to-pointer conversion uses `sys.ffi.ptrFromInt(addr: Int64): Option Ptr`.
-- `ForeignPtr` wraps an unmanaged C allocation (`foreignPtrAlloc`, `foreignPtrNew`) tracked by GC finalizers and external-memory pressure, or an unowned foreign view without a finalizer (`foreignPtrBorrowed`).
-- `withForeignPtr(fp, p -> ...)` borrows a `ScopedPtr` while keeping `fp` alive across the callback.
-- `withAlloca(bytes, p -> ...)` allocates stack-scoped scratch memory.
-- `withArena(arena -> ...)` provides bump-allocated scratch memory via `arenaAlloc(arena, bytes)`.
-- The compiler's `NoScoped` constraint forbids `ScopedPtr`, `Arena`, or `$Scoped` closures from escaping their callback or being stored in `Cell`/`MutArray`.
+- `ForeignPtr` wraps an unmanaged C allocation (`sys.ffi.foreignAlloc`, `sys.ffi.foreignNew`) tracked by GC finalizers and external-memory pressure, or an unowned foreign view without a finalizer (`sys.ffi.foreignBorrowed`).
+- `sys.ffi.withForeign(fp, p -> ...)` borrows a `ScopedPtr` while keeping `fp` alive across the callback.
+- `sys.ffi.withStack(bytes, p -> ...)` allocates stack-scoped scratch memory.
+- The compiler's `NoScoped` constraint forbids `ScopedPtr` or `$Scoped` closures from escaping their callback or being stored in `Cell`/`MutArray`.
 
 ---
 
@@ -312,7 +311,7 @@ A type `T` is `Send` if:
 - `T` is a tuple or ADT whose constructor fields are all `Send` (checked coinductively for recursive ADTs like `List a`).
 - `T` is a function type with mode `$Shared`.
 
-`Ptr`, `Cell a`, `MutArray a`, `ForeignPtr`, `ScopedPtr`, `Arena`, `$Local` closures, and `$Scoped` closures are **never `Send`**.
+`Ptr`, `Cell a`, `MutArray a`, `ForeignPtr`, `ScopedPtr`, `$Local` closures, and `$Scoped` closures are **never `Send`**.
 
 ### 10.2 Concurrency Primitives
 - **`std.task`**: Structured async tasks (`Task a`) and data-parallel `parTabulate(n, i -> f(i)): ImmArray a` (requires `Send a` and `$Shared` body).

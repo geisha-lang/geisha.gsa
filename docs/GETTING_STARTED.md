@@ -74,7 +74,7 @@ geisha init --lib my_lib
 
 ### Functions, Control Flow & Mutable Cells
 
-Bindings with `let` are immutable. For local mutable state, use `Cell a` via `cell`, `@`, and `<-` (sugar for `cellNew`, `cellGet`, `cellSet`):
+Bindings with `let` are immutable. For local mutable state, use `Cell a` via `cell`, `@`, and `<-`:
 
 ```geisha
 use std.str.intToStr

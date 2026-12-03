@@ -28,7 +28,7 @@ Light as ML on the surface; exact to the metal underneath:
 
 - **Hindley-Milner + Open Concepts**: Full type inference, algebraic data types, Maranget exhaustive pattern matching, multi-parameter Concepts with functional dependencies, and zero-keyword `Generic` deriving (`data User : Eq, Show { ... }`).
 - **Compile-Time Data-Race Freedom**: Coinductive `Send` checking and a 3-point closure capture-mode lattice (`shared <: local <: scoped`), plus `Actor s` for encapsulating `!Send` mutable state behind a sequential mailbox.
-- **Zero-Copy Scoped Regions**: `ForeignPtr`, `ScopedPtr`, and `Arena` enforce deterministic FFI/scratch lifetimes statically—preventing use-after-return at compile time.
+- **Zero-Copy Scoped Regions**: `ForeignPtr` and `ScopedPtr` enforce deterministic FFI/stack-scratch lifetimes statically—preventing use-after-return at compile time.
 - **Escape Analysis + Generational Bitmap GC**: 2-phase interprocedural escape analysis promotes non-escaping `Cell`s to the stack; escaping objects use a 256 KB TLAB nursery + 31 size classes with exact 40-bit pointer masks.
 - **Zero-Server Package Manager**: Dependencies are addressed by Git URL (or `$GEISHA_INDEX`), resolved deterministically with **Minimal Version Selection (MVS)**, and pinned by SHA-256 in `geisha.lock`.
 - **Agent-Native Tooling**: Built-in `geisha guide`, `geisha doc`, `geisha check --json`, and compact 1D diagnostics (`file:line:col: error[kind]: ...`).

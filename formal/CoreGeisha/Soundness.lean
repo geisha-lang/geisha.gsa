@@ -173,7 +173,6 @@ theorem TySub.refl : (t : Ty) → TySub t t
   | .str => .str
   | .ptr => .ptr
   | .scopedPtr => .scopedPtr
-  | .arena => .arena
   | .foreignPtr => .foreignPtr
   | .atomicInt => .atomicInt
   | .tuple ts => .tuple (TyListSub.refl ts)
@@ -208,7 +207,6 @@ theorem TySub.trans {t1 t2 t3 : Ty} (h12 : TySub t1 t2) (h23 : TySub t2 t3) :
   | str => cases h12; cases h23; exact .str
   | ptr => cases h12; cases h23; exact .ptr
   | scopedPtr => cases h12; cases h23; exact .scopedPtr
-  | arena => cases h12; cases h23; exact .arena
   | foreignPtr => cases h12; cases h23; exact .foreignPtr
   | atomicInt => cases h12; cases h23; exact .atomicInt
   | tuple ts2 =>
@@ -378,7 +376,6 @@ theorem tySendIn_of_tySub {S : Ident → Prop} {τ0 τ : Ty}
   | str => exact .str
   | ptr => cases hsend
   | scopedPtr => cases hsend
-  | arena => cases hsend
   | foreignPtr => cases hsend
   | atomicInt => exact .atomicInt
   | tuple hts =>

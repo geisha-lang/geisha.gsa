@@ -184,19 +184,16 @@ def extractTypeDeclName(s: String): Option String = {
 }
 
 /// Shared lexical scanner for comments, string/char literals, and delimiter balance.
-/// Returns `(foundTopLevelIn, needsMoreInput)`.
-def scanReplLexical(s: String, stopOnTopIn: Bool): (Bool, Bool) = {
+/// Returns `true` when input still has unclosed delimiters, strings, or block comments.
+def scanReplNeedsMoreInput(s: String): Bool = {
     let n = strLen(s);
     let i = cell 0;
     let depth = cell 0;
-    let letDepth = cell 0;
     let blockCommentDepth = cell 0;
     let inLineComment = cell false;
     let inStr = cell false;
     let inChar = cell false;
-    let foundIn = cell false;
-    let wordBoundary = (pos: Int) -> pos < 0 || pos >= n || !isIdentContByte(strByteAt(s, pos));
-    while (@i < n && !(stopOnTopIn && @foundIn)) {
+    while (@i < n) {
         let idx = @i;
         let b = strByteAt(s, idx);
         if (@inLineComment) {
@@ -226,24 +223,14 @@ def scanReplLexical(s: String, stopOnTopIn: Bool): (Bool, Bool) = {
             depth <- @depth + 1; i <- idx + 1
         } else if (b == 41 || b == 93 || b == 125) {
             depth <- @depth - 1; i <- idx + 1
-        } else if (stopOnTopIn && @depth == 0 && b == 108 && idx + 3 <= n && strSlice(s, idx, idx + 3) == "let" && wordBoundary(idx - 1) && wordBoundary(idx + 3)) {
-            letDepth <- @letDepth + 1; i <- idx + 3
-        } else if (stopOnTopIn && @depth == 0 && b == 105 && idx + 1 < n && strByteAt(s, idx + 1) == 110 && wordBoundary(idx - 1) && wordBoundary(idx + 2)) {
-            if (@letDepth > 0) letDepth <- @letDepth - 1 else foundIn <- true;
-            i <- idx + 2
         } else {
             i <- idx + 1
         }
     };
-    (@foundIn, @depth > 0 || @inStr || @blockCommentDepth > 0)
+    @depth > 0 || @inStr || @blockCommentDepth > 0
 }
 
-def hasTopLevelInKeyword(s: String): Bool = {
-    let (found, _) = scanReplLexical(s, true);
-    found
-}
-
-/// Parse a simple top-level `let <ident> [: <ty>] = <rhs>` binding (excluding `let ... in ...`).
+/// Parse a simple top-level `let <ident> [: <ty>] = <rhs>` binding.
 def parseSimpleReplLet(s: String): Option (String, Option String, String) =
     if (!startsWithKeyword(s, "let")) None
     else {
@@ -254,13 +241,13 @@ def parseSimpleReplLet(s: String): Option (String, Option String, String) =
                 let rest = strTrim(strSlice(afterLet, strLen(name), strLen(afterLet)));
                 if (strStartsWith(rest, "=")) {
                     let rhs = strTrim(strSlice(rest, 1, strLen(rest)));
-                    if (strLen(rhs) > 0 && !strStartsWith(rhs, "=") && !hasTopLevelInKeyword(rhs)) Some((name, None, rhs)) else None
+                    if (strLen(rhs) > 0 && !strStartsWith(rhs, "=")) Some((name, None, rhs)) else None
                 } else if (strStartsWith(rest, ":")) {
                     match strIndexOfByte(rest, 61, 1) {
                         Some(eqIdx) -> {
                             let tyAnn = strTrim(strSlice(rest, 1, eqIdx));
                             let rhs = strTrim(strSlice(rest, eqIdx + 1, strLen(rest)));
-                            if (strLen(tyAnn) > 0 && strLen(rhs) > 0 && !hasTopLevelInKeyword(rhs)) Some((name, Some(tyAnn), rhs)) else None
+                            if (strLen(tyAnn) > 0 && strLen(rhs) > 0) Some((name, Some(tyAnn), rhs)) else None
                         },
                         None -> None,
                     }
@@ -269,7 +256,7 @@ def parseSimpleReplLet(s: String): Option (String, Option String, String) =
         }
     }
 
-/// Parse a top-level tuple destructuring `let (a, b, ...) = <rhs>` (excluding `let ... in ...`).
+/// Parse a top-level tuple destructuring `let (a, b, ...) = <rhs>`.
 def parseTupleReplLet(s: String): Option (List String, String) =
     if (!startsWithKeyword(s, "let")) None
     else {
@@ -283,7 +270,7 @@ def parseTupleReplLet(s: String): Option (List String, String) =
                 if (!strStartsWith(rest, "=")) None
                 else {
                     let rhs = strTrim(strSlice(rest, 1, strLen(rest)));
-                    if (strLen(rhs) == 0 || strStartsWith(rhs, "=") || hasTopLevelInKeyword(rhs)) None
+                    if (strLen(rhs) == 0 || strStartsWith(rhs, "=")) None
                     else {
                         let parts = strSplitChar(inner, ',');
                         let names = listMap(parts, p -> strTrim(p));
@@ -323,10 +310,7 @@ def formatReplTypeAnnot(ty: Type): String = match ty {
 }
 
 /// Return true if REPL input has unclosed delimiters, unclosed string literal, or unclosed `/* ... */` block comment.
-def needsMoreReplInput(s: String): Bool = {
-    let (_, more) = scanReplLexical(s, false);
-    more
-}
+def needsMoreReplInput(s: String): Bool = scanReplNeedsMoreInput(s)
 
 def removeDeclByName(decls: List (Option String, String), target: String): List (Option String, String) =
     listFilter(decls, entry -> {
@@ -1713,7 +1697,7 @@ data AbsAmbigVal {
 def isAbsTrackedBuiltin(nm: String): Bool =
     nm == "panic" || nm == "exit" || nm == "cellNew" || nm == "cellGet" || nm == "cellSet"
     || nm == "arrayNew" || nm == "arrayNewZeroed" || nm == "arrayFreeze" || nm == "arrayGet"
-    || nm == "immArrayGet" || nm == "arraySet" || nm == "arrayClearSlot"
+    || nm == "immArrayGet" || nm == "arraySet" || nm == "__arrayClearSlot"
 
 data AbsStoreUndo {
     UndoAbsCell(Int, Cell AbsAmbigVal, AbsAmbigVal),
@@ -2435,7 +2419,7 @@ def absApplyBuiltin(
             },
             _ -> (false, AbsOther, false),
         }
-    } else if (nm == "arrayClearSlot") {
+    } else if (nm == "__arrayClearSlot") {
         mayFail <- true;
         let idxOpt = match argForms { Cons(_, Cons(idxF, _)) -> extractLitIntKey(idxF), _ -> None };
         let rawElemTy = match argForms { Cons(arrF, _) -> extractMutArrayElemTy(substWeakType(schemeBody(arrF.ty), @gAbsTySub)), Nil -> TyVoid };
