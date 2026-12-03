@@ -321,7 +321,7 @@ static gc_nursery_t *_pending_unmap_nurseries = NULL; /* Dead nurseries awaiting
 static size_t _ema_nursery_obj_bytes = 64u;        /* Self-calibrating avg nursery object size for fast count */
 static size_t _major_marked_nursery_bytes = 0;     /* Exact total bytes of nursery objects marked in current Major */
 static size_t _major_marked_nursery_objs = 0;      /* Exact total count of nursery objects marked in current Major */
-static int64_t _lazy_nursery_live_adj = 0;         /* Exact byte delta from lazy sweep so Minor survival stays exact */
+static size_t _unswept_nursery_exact_bytes = 0;    /* Exact remaining live bytes across all still-unswept nurseries */
 static gc_nursery_t *_free_nurseries = NULL;
 static size_t _free_nursery_count = 0;
 static size_t _free_nursery_limit = 16u;
@@ -1321,11 +1321,14 @@ static gc_nursery_t *pop_unswept_nursery_list_locked(gc_nursery_t **head, size_t
         n->recycle_next = NULL;
         if (!n->needs_sweep || n->owned) continue;
 
-        size_t old_est = n->live_bytes;
         nursery_scan_lines_and_sweep(n, true);
         n->needs_sweep = false;
         n->dirty_since_scan = false;
-        _lazy_nursery_live_adj += (int64_t)n->live_bytes - (int64_t)old_est;
+        if (_unswept_nursery_exact_bytes >= n->live_bytes) {
+            _unswept_nursery_exact_bytes -= n->live_bytes;
+        } else {
+            _unswept_nursery_exact_bytes = 0;
+        }
         if (n->live_count > 0 && n->live_bytes > 0) {
             size_t avg = (size_t)n->live_bytes / (size_t)n->live_count;
             if (avg >= 16u && avg <= 512u) {
@@ -4640,7 +4643,7 @@ static void gc_collect_locked(gc_thread_t *collector, bool force_major)
         }
         _unswept_nurseries_low = NULL;
         _unswept_nurseries_high = NULL;
-        _lazy_nursery_live_adj = 0;
+        _unswept_nursery_exact_bytes = 0;
         _major_marked_nursery_bytes = 0;
         _major_marked_nursery_objs = 0;
         for (gc_nursery_t *n = _nurseries_head; n != NULL; n = n->next) {
@@ -4834,7 +4837,7 @@ phase_conc_and_sweep:;
     if (is_major) {
         _unswept_nurseries_low = NULL;
         _unswept_nurseries_high = NULL;
-        _lazy_nursery_live_adj = 0;
+        _unswept_nursery_exact_bytes = 0;
     }
     {
         /* Use eager Major nursery sweep under poison mode or explicit memory limits so
@@ -4915,14 +4918,12 @@ phase_conc_and_sweep:;
             }
         }
 
-        size_t est_lazy_nursery_bytes = 0;
         gc_nursery_t *n = _nurseries_head;
         while (n != NULL) {
             gc_nursery_t *next = n->next;
             if (!is_major && n->needs_sweep) {
-                /* Preserve membership in `_unswept_nurseries` without touching `recycle_next` */
-                total_live_bytes += n->live_bytes;
-                if (!n->is_noscan) scannable_live_bytes += n->live_bytes;
+                /* Preserve membership in `_unswept_nurseries_*` without touching `recycle_next`;
+                 * exact aggregate live bytes for all unswept nurseries are added once below. */
                 retired_nursery_bytes += GC_NURSERY_SIZE;
                 n = next;
                 continue;
@@ -4978,7 +4979,6 @@ phase_conc_and_sweep:;
                 if (n->owned) {
                     unown_nursery_from_threads_locked(n);
                 }
-                est_lazy_nursery_bytes += n->live_bytes;
                 retired_nursery_bytes += GC_NURSERY_SIZE;
                 gc_nursery_t **uhead = (n->live_bytes < GC_NURSERY_DATA_BYTES / 2u)
                                      ? &_unswept_nurseries_low
@@ -5037,11 +5037,14 @@ phase_conc_and_sweep:;
             n = next;
         }
         if (lazy_major_nursery) {
-            /* Publish exact marked nursery byte total for sys.gc.heapLiveBytes() & Pacer;
-             * record any per-nursery estimation bias so subsequent Minor delta_live stays exact. */
-            total_live_bytes += _major_marked_nursery_bytes;
-            scannable_live_bytes += _major_marked_nursery_bytes;
-            _lazy_nursery_live_adj = (int64_t)est_lazy_nursery_bytes - (int64_t)_major_marked_nursery_bytes;
+            /* Publish exact marked nursery byte total for sys.gc.heapLiveBytes() & Pacer,
+             * and carry it forward across subsequent Minors as unswept nurseries are drained. */
+            _unswept_nursery_exact_bytes = _major_marked_nursery_bytes;
+            total_live_bytes += _unswept_nursery_exact_bytes;
+            scannable_live_bytes += _unswept_nursery_exact_bytes;
+        } else if (!is_major && _unswept_nursery_exact_bytes > 0u) {
+            total_live_bytes += _unswept_nursery_exact_bytes;
+            scannable_live_bytes += _unswept_nursery_exact_bytes;
         }
         if (force_major) {
             /* Synchronously release any previously deferred dead nurseries before OOM retry */
@@ -5177,11 +5180,8 @@ phase_conc_and_sweep:;
     } else {
         _minor_collections++;
         _consecutive_minors++;
-        int64_t adj_prev = (int64_t)prev_live_before_gc + _lazy_nursery_live_adj;
-        _lazy_nursery_live_adj = 0;
-        size_t eff_prev_live = (adj_prev > 0) ? (size_t)adj_prev : 0u;
-        size_t delta_live = (total_live_bytes > eff_prev_live)
-                          ? (total_live_bytes - eff_prev_live)
+        size_t delta_live = (total_live_bytes > prev_live_before_gc)
+                          ? (total_live_bytes - prev_live_before_gc)
                           : 0u;
         _old_bytes_grown_since_major = gc_budget_add(_old_bytes_grown_since_major, delta_live);
         size_t new_retired = (retired_nursery_bytes > _last_major_retired_nursery_bytes)
@@ -5565,49 +5565,36 @@ void gc_trim(void)
     geisha_rt_init();
     gc_collect_major();
     gs_mutex_lock(&_gc_mu);
-    /* Eagerly sweep any lazy-deferred nurseries so madvise returns dead pages to OS immediately */
-    gc_nursery_t **unswept_lists[2] = {&_unswept_nurseries_low, &_unswept_nurseries_high};
-    for (size_t li = 0; li < 2; li++) {
-        while (*unswept_lists[li] != NULL) {
-            gc_nursery_t *n = *unswept_lists[li];
-            *unswept_lists[li] = n->recycle_next;
-            n->recycle_next = NULL;
-            if (n->needs_sweep && !n->owned) {
-                size_t old_est = n->live_bytes;
-                nursery_scan_lines_and_sweep(n, true);
-                n->needs_sweep = false;
-                n->dirty_since_scan = false;
-                _lazy_nursery_live_adj += (int64_t)n->live_bytes - (int64_t)old_est;
-                if (n->recyclable) {
-                    n->scan_line = GC_NURSERY_FIRST_LINE;
-                    gc_nursery_t **rhead = (n->live_bytes < GC_NURSERY_DATA_BYTES / 2u)
-                                         ? &_recyclable_low_util
-                                         : &_recyclable_high_util;
-                    n->recycle_next = *rhead;
-                    *rhead = n;
+    /* Eagerly sweep any lazy-deferred nurseries so madvise returns dead pages to OS immediately.
+     * Guard against an incremental cycle started by user cleanup callbacks during gc_collect_major();
+     * never overwrite `_last_live_bytes` here (completed collections already publish exact totals). */
+    if (!_inc_mark_active) {
+        gc_nursery_t **unswept_lists[2] = {&_unswept_nurseries_low, &_unswept_nurseries_high};
+        for (size_t li = 0; li < 2; li++) {
+            while (*unswept_lists[li] != NULL) {
+                gc_nursery_t *n = *unswept_lists[li];
+                *unswept_lists[li] = n->recycle_next;
+                n->recycle_next = NULL;
+                if (n->needs_sweep && !n->owned) {
+                    nursery_scan_lines_and_sweep(n, true);
+                    n->needs_sweep = false;
+                    n->dirty_since_scan = false;
+                    if (_unswept_nursery_exact_bytes >= n->live_bytes) {
+                        _unswept_nursery_exact_bytes -= n->live_bytes;
+                    } else {
+                        _unswept_nursery_exact_bytes = 0;
+                    }
+                    if (n->recyclable) {
+                        n->scan_line = GC_NURSERY_FIRST_LINE;
+                        gc_nursery_t **rhead = (n->live_bytes < GC_NURSERY_DATA_BYTES / 2u)
+                                             ? &_recyclable_low_util
+                                             : &_recyclable_high_util;
+                        n->recycle_next = *rhead;
+                        *rhead = n;
+                    }
                 }
             }
         }
-    }
-    /* Recompute exact public live byte total after draining all lazy unswept nurseries */
-    {
-        size_t exact_live = 0;
-        for (gc_chunk_t *ch = _chunks_head; ch != NULL; ch = ch->next) {
-            for (size_t i = ch->first_data_page; i < GC_PAGES_PER_CHUNK; i++) {
-                gc_page_t *p = &ch->pages[i];
-                if (p->state == GC_PAGE_INUSE) {
-                    exact_live += (size_t)p->live_count * p->slot_size;
-                }
-            }
-        }
-        for (gc_nursery_t *n = _nurseries_head; n != NULL; n = n->next) {
-            exact_live += n->live_bytes;
-        }
-        for (gc_large_t *lo = _large_head; lo != NULL; lo = lo->next) {
-            exact_live += lo->map_size;
-        }
-        _last_live_bytes = exact_live;
-        _lazy_nursery_live_adj = 0;
     }
     drain_large_cache_locked();
     drain_free_nurseries_locked(0);

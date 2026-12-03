@@ -613,6 +613,28 @@ static void test_incremental_mark_force_major_and_cleanup(void)
     }
 }
 
+static int _trim_cb_ran = 0;
+
+static void trim_start_inc_slice_cb(void *arg)
+{
+    (void)arg;
+    _trim_cb_ran = 1;
+    size_t slices_before = gc_inc_mark_slice_count();
+    void **churn = (void **)gc_alloc(64 * sizeof(void *));
+    int64_t pin = gc_handle_new(churn);
+    for (size_t i = 0; i < 400 && gc_inc_mark_slice_count() == slices_before; ++i) {
+        churn[i & 63u] = gc_alloc_atomic(16384);
+        gc_write_barrier(churn);
+    }
+    gc_handle_free(pin);
+}
+
+__attribute__((noinline)) static void register_trim_slice_foreign_ptr(void)
+{
+    void *fp = gc_foreign_ptr_new(&_trim_cb_ran, trim_start_inc_slice_cb, 4096);
+    assert(gc_foreign_ptr_get(fp) == &_trim_cb_ran);
+}
+
 static void test_exact_heap_live_bytes_after_major_and_trim(void)
 {
     pid_t pid = fork();
@@ -623,29 +645,46 @@ static void test_exact_heap_live_bytes_after_major_and_trim(void)
         setenv("GEISHA_GC_STRESS", "0", 1);
         gc_init_with_stack(8192, (void *)&stack_anchor);
         gc_enable_generational();
+        gc_set_thresholds(64u * 1024u, 256u * 1024u);
 
-        /* 400 x 512-byte nursery objects = 204,800 bytes (8x the initial 64B heuristic) */
-        const size_t N = 400;
-        void **arr = (void **)gc_alloc(N * sizeof(void *));
+        /* Mixed-size nurseries: 10,000 x 16B (160,000 B) + 400 x 512B (204,800 B) = 364,800 B */
+        const size_t N_SMALL = 10000;
+        const size_t N_BIG = 400;
+        void **arr = (void **)gc_alloc((N_SMALL + N_BIG) * sizeof(void *));
         int64_t arr_pin = gc_handle_new(arr);
-        for (size_t i = 0; i < N; ++i) {
-            void *obj = gc_alloc_masked(504, 0ULL);
+        for (size_t i = 0; i < N_SMALL; ++i) {
+            void *obj = gc_alloc_masked(8, 0ULL);
             arr[i] = obj;
             gc_write_barrier_slot(arr, &arr[i], sizeof(void *));
         }
+        for (size_t i = 0; i < N_BIG; ++i) {
+            void *obj = gc_alloc_masked(504, 0ULL);
+            arr[N_SMALL + i] = obj;
+            gc_write_barrier_slot(arr, &arr[N_SMALL + i], sizeof(void *));
+        }
 
-        gc_collect_major();
+        trigger_major_with_owner_idle((void *)&stack_anchor);
         size_t live_major = gc_heap_live_bytes();
-        if (live_major < N * 512u) {
-            fprintf(stderr, "FAIL [exact_live_major]: expected >= %zu, got %zu\n", N * 512u, live_major);
+        size_t expected_nursery = N_SMALL * 16u + N_BIG * 512u;
+        if (live_major < expected_nursery) {
+            fprintf(stderr, "FAIL [exact_live_major]: expected >= %zu, got %zu\n", expected_nursery, live_major);
             _exit(5);
+        }
+
+        /* Drive a slab-only Minor GC on a helper thread (zero nursery refills, zero owner stack roots) */
+        trigger_minor_with_owner_idle((void *)&stack_anchor);
+        size_t live_minor = gc_heap_live_bytes();
+        if (live_minor < live_major) {
+            fprintf(stderr, "FAIL [exact_live_slab_minor]: dropped from %zu to %zu across slab-only Minor\n",
+                    live_major, live_minor);
+            _exit(6);
         }
 
         gc_trim();
         size_t live_trim = gc_heap_live_bytes();
-        if (live_trim < N * 512u) {
-            fprintf(stderr, "FAIL [exact_live_trim]: expected >= %zu, got %zu\n", N * 512u, live_trim);
-            _exit(6);
+        if (live_trim != live_major) {
+            fprintf(stderr, "FAIL [exact_live_trim]: expected exact %zu, got %zu\n", live_major, live_trim);
+            _exit(7);
         }
         gc_handle_free(arr_pin);
         _exit(0);
@@ -655,6 +694,60 @@ static void test_exact_heap_live_bytes_after_major_and_trim(void)
     assert(waitpid(pid, &status, 0) == pid);
     if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
         fprintf(stderr, "FAIL [exact_heap_live_bytes_after_major_and_trim]: child exited with status=0x%x\n", status);
+        exit(1);
+    }
+}
+
+static void test_trim_cleanup_starts_incremental_slice(void)
+{
+    pid_t pid = fork();
+    assert(pid >= 0);
+    if (pid == 0) {
+        volatile int stack_anchor = 0;
+        setenv("GEISHA_GC_POISON", "0", 1);
+        setenv("GEISHA_GC_STRESS", "0", 1);
+        setenv("GEISHA_GC_INC_MARK_MIN_BYTES", "1", 1);
+        setenv("GEISHA_GC_INC_SLICE_OBJECTS", "16", 1);
+        setenv("GEISHA_GC_INC_SLICE_US", "0", 1);
+        gc_init_with_stack(8192, (void *)&stack_anchor);
+        gc_enable_generational();
+        gc_set_thresholds(64u * 1024u, 256u * 1024u);
+        gc_set_percent(50u);
+
+        uintptr_t *head = NULL;
+        for (size_t i = 0; i < 1000; ++i) {
+            uintptr_t *n = (uintptr_t *)gc_alloc_masked(32, 0x1ULL);
+            n[0] = (uintptr_t)head;
+            n[1] = 0xCAFE0000ULL + i;
+            head = n;
+        }
+        int64_t head_pin = gc_handle_new(head);
+        gc_collect_major();
+        size_t live_before = gc_heap_live_bytes();
+        assert(live_before >= 1000u * 40u);
+
+        _trim_cb_ran = 0;
+        register_trim_slice_foreign_ptr();
+        /* Clobber stack registers before trim so ephemeral ForeignPtr is unreachable */
+        volatile uintptr_t scrub[8] = {0};
+        (void)scrub;
+
+        gc_trim();
+        assert(_trim_cb_ran == 1);
+        assert(gc_inc_mark_slice_count() > 0);
+        size_t live_after = gc_heap_live_bytes();
+        if (live_after < live_before) {
+            fprintf(stderr, "FAIL [trim_inc_slice_live]: expected >= %zu, got %zu\n", live_before, live_after);
+            _exit(8);
+        }
+        gc_handle_free(head_pin);
+        _exit(0);
+    }
+
+    int status = 0;
+    assert(waitpid(pid, &status, 0) == pid);
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        fprintf(stderr, "FAIL [trim_cleanup_starts_incremental_slice]: child exited with status=0x%x\n", status);
         exit(1);
     }
 }
@@ -794,6 +887,7 @@ int main(int argc, char **argv)
     test_incremental_mark_mutations_and_poison();
     test_incremental_mark_force_major_and_cleanup();
     test_exact_heap_live_bytes_after_major_and_trim();
+    test_trim_cleanup_starts_incremental_slice();
     puts("GC_STRESS_VERIFIER_OK");
     return 0;
 }
