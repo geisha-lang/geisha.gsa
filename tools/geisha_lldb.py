@@ -139,8 +139,12 @@ def geisha_vec_summary(valobj, internal_dict):
     process = valobj.GetProcess()
     err = lldb.SBError()
 
-    arr_cell_child = valobj.GetChildMemberWithName("_0")
-    len_cell_child = valobj.GetChildMemberWithName("_1")
+    arr_cell_child = valobj.GetChildMemberWithName("arr")
+    if not arr_cell_child.IsValid():
+        arr_cell_child = valobj.GetChildMemberWithName("_0")
+    len_cell_child = valobj.GetChildMemberWithName("len")
+    if not len_cell_child.IsValid():
+        len_cell_child = valobj.GetChildMemberWithName("_1")
     if not arr_cell_child.IsValid() or not len_cell_child.IsValid():
         return "<invalid Vec>"
 
@@ -149,10 +153,10 @@ def geisha_vec_summary(valobj, internal_dict):
     if arr_cell_ptr == 0 or len_cell_ptr == 0:
         return "Vec(null)"
 
-    len_bytes = process.ReadMemory(len_cell_ptr, 4, err)
+    len_bytes = process.ReadMemory(len_cell_ptr, 8, err)
     if err.Fail():
         return "<unreadable Vec len>"
-    vlen = struct.unpack("<i", len_bytes)[0]
+    vlen = struct.unpack("<q", len_bytes)[0]
 
     arr_ptr = process.ReadPointerFromMemory(arr_cell_ptr, err)
     if err.Fail() or arr_ptr == 0:

@@ -993,11 +993,7 @@ def main() -> int:
             "    // comment before imported symbol\n"
             "    load as chosen,\n"
             "}\n"
-            "pub mod inner {\n"
-            "    use m1.load as innerLoad\n"
-            "    pub def h(): Int = innerLoad()\n"
-            "}\n"
-            "def g(): Int = chosen() + inner.h()\n"
+            "def g(): Int = chosen()\n"
         )
         m1_path.write_text(m1_src, encoding="utf-8")
         u1_path.write_text(u1_src, encoding="utf-8")
@@ -1034,32 +1030,25 @@ def main() -> int:
             "    // comment before imported symbol\n"
             "    loadV2 as chosen,\n"
             "}\n"
-            "pub mod inner {\n"
-            "    use m1.loadV2 as innerLoad\n"
-            "    pub def h(): Int = innerLoad()\n"
-            "}\n"
-            "def g(): Int = chosen() + inner.h()\n"
+            "def g(): Int = chosen()\n"
         ), f"unexpected u2: {new_u2!r}"
         client.notifications.clear()
         for u, t in ((m1_uri, new_m1), (u1_uri, new_u1), (u2_uri, new_u2)):
             client.notify("textDocument/didChange", {"textDocument": {"uri": u, "version": 2}, "contentChanges": [{"text": t}]})
             assert client.wait_diag_for(u) == []
 
-        # 11h-7: Inline `ModSub` lexical scope conflict check:
-        # (a) Unaliased `use m2.load` + `def fetchA` in same `pub mod inner` -> rejected (-32602)
-        # (b) `def fetchA` in independent sibling `pub mod other` -> allowed!
-        # (c) Aliased `use m2.load as loadA` + `def fetchA` in same `pub mod inner` -> allowed!
+        # 11h-7: Module lexical scope & glob (`use m.*`) conflict checks:
+        # (a) Unaliased `use m2.load` + `def fetchA` in same module -> rejected (-32602)
+        # (b) Explicit alias `use m2.load as loadA` + `def fetchA` in same module -> allowed!
         ms_dir = root / "modsub_conflict_proj"
         ms_dir.mkdir(parents=True)
         m2_path = ms_dir / "m2.gsa"
         ms_user_path = ms_dir / "ms_user.gsa"
         m2_src = "pub def load(): Int = 7\n"
         ms_conflict_src = (
-            "pub mod inner {\n"
-            "    use m2.load\n"
-            "    def fetchA(): Int = 93\n"
-            "    pub def run(): Int = load() + fetchA()\n"
-            "}\n"
+            "use m2.load\n"
+            "def fetchA(): Int = 93\n"
+            "pub def run(): Int = load() + fetchA()\n"
         )
         m2_path.write_text(m2_src, encoding="utf-8")
         ms_user_path.write_text(ms_conflict_src, encoding="utf-8")
@@ -1071,41 +1060,19 @@ def main() -> int:
         client.notify("textDocument/didOpen", {"textDocument": {"uri": ms_user_uri, "languageId": "geisha", "version": 1, "text": ms_conflict_src}})
         assert client.wait_diag_for(ms_user_uri) == []
 
-        # (a) Same ModSub conflict -> must reject with -32602
+        # (a) Same module conflict -> must reject with -32602
         ren_ms_bad = client.request("textDocument/rename", {
             "textDocument": {"uri": m2_uri},
             "position": {"line": 0, "character": 8},
             "newName": "fetchA",
         })
-        assert "error" in ren_ms_bad and ren_ms_bad["error"]["code"] == -32602, f"expected -32602 on ModSub unaliased conflict: {ren_ms_bad}"
+        assert "error" in ren_ms_bad and ren_ms_bad["error"]["code"] == -32602, f"expected -32602 on unaliased conflict: {ren_ms_bad}"
 
-        # (b) Independent sibling ModSub with `fetchA` -> allowed!
-        ms_sibling_src = (
-            "pub mod inner {\n"
-            "    use m2.load\n"
-            "    pub def run(): Int = load()\n"
-            "}\n"
-            "pub mod other {\n"
-            "    pub def fetchA(): Int = 93\n"
-            "}\n"
-        )
-        client.notifications.clear()
-        client.notify("textDocument/didChange", {"textDocument": {"uri": ms_user_uri, "version": 2}, "contentChanges": [{"text": ms_sibling_src}]})
-        assert client.wait_diag_for(ms_user_uri) == []
-        ren_ms_sib = client.request("textDocument/rename", {
-            "textDocument": {"uri": m2_uri},
-            "position": {"line": 0, "character": 8},
-            "newName": "fetchA",
-        })
-        assert "result" in ren_ms_sib and ms_user_uri in ren_ms_sib["result"]["changes"], f"expected sibling ModSub rename allowed: {ren_ms_sib}"
-
-        # (c) Explicit alias `use m2.load as loadA` + `def fetchA` in same ModSub -> allowed!
+        # (c) Explicit alias `use m2.load as loadA` + `def fetchA` in same module -> allowed!
         ms_alias_src = (
-            "pub mod inner {\n"
-            "    use m2.load as loadA\n"
-            "    def fetchA(): Int = 93\n"
-            "    pub def run(): Int = loadA() + fetchA()\n"
-            "}\n"
+            "use m2.load as loadA\n"
+            "def fetchA(): Int = 93\n"
+            "pub def run(): Int = loadA() + fetchA()\n"
         )
         client.notifications.clear()
         client.notify("textDocument/didChange", {"textDocument": {"uri": ms_user_uri, "version": 3}, "contentChanges": [{"text": ms_alias_src}]})
@@ -1115,20 +1082,18 @@ def main() -> int:
             "position": {"line": 0, "character": 8},
             "newName": "fetchA",
         })
-        assert "result" in ren_ms_al and ms_user_uri in ren_ms_al["result"]["changes"], f"expected aliased ModSub rename allowed: {ren_ms_al}"
+        assert "result" in ren_ms_al and ms_user_uri in ren_ms_al["result"]["changes"], f"expected aliased rename allowed: {ren_ms_al}"
         new_ms_al = apply_edits(ms_alias_src, ren_ms_al["result"]["changes"][ms_user_uri])
-        assert "use m2.fetchA as loadA" in new_ms_al and "loadA() + fetchA()" in new_ms_al, f"unexpected aliased ModSub rename: {new_ms_al!r}"
+        assert "use m2.fetchA as loadA" in new_ms_al and "loadA() + fetchA()" in new_ms_al, f"unexpected aliased rename: {new_ms_al!r}"
 
-        # (d) `open m2` (`UseGlob`) + `def fetchA` in same scope -> rejected (-32602)
+        # (d) `use m2.*` (`UseGlob`) + `def fetchA` in same scope -> rejected (-32602)
         extra_path = ms_dir / "extra.gsa"
         extra_src = "pub def fetchA(): Int = 93\n"
         extra_path.write_text(extra_src, encoding="utf-8")
         ms_open_target_src = (
-            "pub mod inner {\n"
-            "    open m2\n"
-            "    def fetchA(): Int = 93\n"
-            "    pub def run(): Int = load() + fetchA()\n"
-            "}\n"
+            "use m2.*\n"
+            "def fetchA(): Int = 93\n"
+            "pub def run(): Int = load() + fetchA()\n"
         )
         client.notifications.clear()
         client.notify("textDocument/didChange", {"textDocument": {"uri": ms_user_uri, "version": 4}, "contentChanges": [{"text": ms_open_target_src}]})
@@ -1138,15 +1103,13 @@ def main() -> int:
             "position": {"line": 0, "character": 8},
             "newName": "fetchA",
         })
-        assert "error" in ren_open_tgt and ren_open_tgt["error"]["code"] == -32602, f"expected -32602 on open m2 conflict: {ren_open_tgt}"
+        assert "error" in ren_open_tgt and ren_open_tgt["error"]["code"] == -32602, f"expected -32602 on use m2.* conflict: {ren_open_tgt}"
 
-        # (e) `use m2.load` + `open extra` (exporting `fetchA`) in same scope -> rejected (-32602)
+        # (e) `use m2.load` + `use extra.*` (exporting `fetchA`) in same scope -> rejected (-32602)
         ms_open_extra_src = (
-            "pub mod inner {\n"
-            "    use m2.load\n"
-            "    open extra\n"
-            "    pub def run(): Int = load() + fetchA()\n"
-            "}\n"
+            "use m2.load\n"
+            "use extra.*\n"
+            "pub def run(): Int = load() + fetchA()\n"
         )
         client.notifications.clear()
         client.notify("textDocument/didChange", {"textDocument": {"uri": ms_user_uri, "version": 5}, "contentChanges": [{"text": ms_open_extra_src}]})
@@ -1156,17 +1119,15 @@ def main() -> int:
             "position": {"line": 0, "character": 8},
             "newName": "fetchA",
         })
-        assert "error" in ren_open_ext and ren_open_ext["error"]["code"] == -32602, f"expected -32602 on open extra conflict: {ren_open_ext}"
+        assert "error" in ren_open_ext and ren_open_ext["error"]["code"] == -32602, f"expected -32602 on use extra.* conflict: {ren_open_ext}"
 
-        # (f) Re-exported conflict via `bridge.gsa` (`pub use extra.fetchA`): `use m2.load; open bridge` -> rejected (-32602)
+        # (f) Re-exported conflict via `bridge_ext.gsa` (`pub use extra.fetchA`): `use m2.load; use bridge_ext.*` -> rejected (-32602)
         bridge_ext_path = ms_dir / "bridge_ext.gsa"
         bridge_ext_path.write_text("pub use extra.fetchA\n", encoding="utf-8")
         ms_reexp_ext_src = (
-            "pub mod inner {\n"
-            "    use m2.load\n"
-            "    open bridge_ext\n"
-            "    pub def run(): Int = load() + fetchA()\n"
-            "}\n"
+            "use m2.load\n"
+            "use bridge_ext.*\n"
+            "pub def run(): Int = load() + fetchA()\n"
         )
         client.notifications.clear()
         client.notify("textDocument/didChange", {"textDocument": {"uri": ms_user_uri, "version": 6}, "contentChanges": [{"text": ms_reexp_ext_src}]})
@@ -1176,17 +1137,15 @@ def main() -> int:
             "position": {"line": 0, "character": 8},
             "newName": "fetchA",
         })
-        assert "error" in ren_reexp_ext and ren_reexp_ext["error"]["code"] == -32602, f"expected -32602 on re-exported open bridge_ext conflict: {ren_reexp_ext}"
+        assert "error" in ren_reexp_ext and ren_reexp_ext["error"]["code"] == -32602, f"expected -32602 on re-exported use bridge_ext.* conflict: {ren_reexp_ext}"
 
-        # (g) Re-exported target via `bridge_tgt.gsa` (`pub use m2.load`): `open bridge_tgt; def fetchA() = 93` -> rejected (-32602)
+        # (g) Re-exported target via `bridge_tgt.gsa` (`pub use m2.load`): `use bridge_tgt.*; def fetchA() = 93` -> rejected (-32602)
         bridge_tgt_path = ms_dir / "bridge_tgt.gsa"
         bridge_tgt_path.write_text("pub use m2.load\n", encoding="utf-8")
         ms_reexp_tgt_src = (
-            "pub mod inner {\n"
-            "    open bridge_tgt\n"
-            "    def fetchA(): Int = 93\n"
-            "    pub def run(): Int = load() + fetchA()\n"
-            "}\n"
+            "use bridge_tgt.*\n"
+            "def fetchA(): Int = 93\n"
+            "pub def run(): Int = load() + fetchA()\n"
         )
         client.notifications.clear()
         client.notify("textDocument/didChange", {"textDocument": {"uri": ms_user_uri, "version": 7}, "contentChanges": [{"text": ms_reexp_tgt_src}]})
@@ -1196,7 +1155,7 @@ def main() -> int:
             "position": {"line": 0, "character": 8},
             "newName": "fetchA",
         })
-        assert "error" in ren_reexp_tgt and ren_reexp_tgt["error"]["code"] == -32602, f"expected -32602 on re-exported open bridge_tgt conflict: {ren_reexp_tgt}"
+        assert "error" in ren_reexp_tgt and ren_reexp_tgt["error"]["code"] == -32602, f"expected -32602 on re-exported use bridge_tgt.* conflict: {ren_reexp_tgt}"
 
         # Helper to compile & run a renamed multi-file project with `geisha run`
         run_env = os.environ.copy()

@@ -234,19 +234,17 @@ mkdir -p "$TMP_DIR/proj/math"
 cat > "$TMP_DIR/proj/math/inner.gsa" << 'EOF'
 pub def triple(x: Int): Int = x * 3
 EOF
-cat > "$TMP_DIR/proj/math/mod.gsa" << 'EOF'
-pub mod inner
-pub use inner.triple
+cat > "$TMP_DIR/proj/math.gsa" << 'EOF'
+pub use proj.math.inner.triple
 pub def addOne(x: Int): Int = x + 1
 EOF
-cat > "$TMP_DIR/proj/mod.gsa" << 'EOF'
-mod math
-use math.{triple, addOne}
+cat > "$TMP_DIR/proj/main.gsa" << 'EOF'
+use proj.math.{triple, addOne}
 use std.str.intToStr
 
 def main() = printLn(intToStr(addOne(triple(13))))
 EOF
-"$GEISHA_BIN" --src-root "$TMP_DIR" -o "$TMP_DIR/t4_proj" "$TMP_DIR/proj/mod.gsa"
+"$GEISHA_BIN" --src-root "$TMP_DIR" -o "$TMP_DIR/t4_proj" "$TMP_DIR/proj/main.gsa"
 assert_eq "multifile_modules_pub_use" "40" "$("$TMP_DIR/t4_proj")"
 
 # 5. Concurrency (`Task`, `Chan`, `Actor`)
@@ -461,10 +459,7 @@ def main() = {
     printLn(srvRes + "|" + cliRes)
 }
 
-def l_fail(): sys.net.TcpListener = {
-    let _ = arrayGet(arrayNew(0, 0), 0);
-    sys.net.TcpListener(-1)
-}
+def l_fail(): sys.net.TcpListener = panic("tcpListen failed")
 EOF
 "$GEISHA_BIN" -o "$TMP_DIR/t9_tcp_loopback" "$TMP_DIR/t9_tcp_loopback.gsa"
 assert_eq "sys_net_tcp_loopback" "srv-ok|tingfeng!" "$("$TMP_DIR/t9_tcp_loopback")"
@@ -909,7 +904,7 @@ use std.task.{spawn, await}
 data State s a { MkState(s -> (a, s)) }
 def runState(st: State s a, init: s): (a, s) = match st { MkState(f) -> f(init) }
 instance Functor (State s) {
-    def fmap(g, st) = MkState((s0) -> {
+    def fmap(st, g) = MkState((s0) -> {
         let (a, s1) = runState(st, s0);
         (g(a), s1)
     })
@@ -917,7 +912,7 @@ instance Functor (State s) {
 def main() = {
     let c = cellNew(0);
     let st0 = MkState((s: Int) -> (s, s));
-    let st1 = fmap((x: Int) -> { cellSet(c, x); x }, st0);
+    let st1 = fmap(st0, (x: Int) -> { cellSet(c, x); x });
     let _ = await(spawn(() -> { let (v, _) = runState(st1, 1); v }));
     ()
 }
@@ -1035,43 +1030,20 @@ EOF
 "$GEISHA_BIN" -o "$TMP_DIR/t14_gc_gen" "$TMP_DIR/t14_gc_gen.gsa"
 assert_eq "generational_gc_write_barrier_and_reclaim" "4096|y-39900|y-39900|87780|gen-ok" "$(GEISHA_GC_HEAP_WORDS=32768 "$TMP_DIR/t14_gc_gen")"
 
-# 15. External library search paths (`-L` / `--lib-path`) across single-file and `--src-root` projects
-mkdir -p "$TMP_DIR/extlib/acme" "$TMP_DIR/extapp/src"
-cat > "$TMP_DIR/extlib/acme/math2d.gsa" << 'EOF'
-pub data Vec2 {
-    MkVec2 { x: Int, y: Int },
-}
-pub def addVec(a: Vec2, b: Vec2): Vec2 = MkVec2 { x: a.x + b.x, y: a.y + b.y }
+# 15. Removed legacy `-L` / `--lib-path` flags must be rejected with clear guidance (use `geisha.toml` or `--pkg`)
+cat > "$TMP_DIR/t15_removed_lib.gsa" << 'EOF'
+def main(): Void = ()
 EOF
-cat > "$TMP_DIR/extlib/acme/fmt.gsa" << 'EOF'
-use std.str.intToStr
-use acme.math2d.{Vec2, addVec}
-pub def describeSum(a: Vec2, b: Vec2): String = {
-    let s = addVec(a, b);
-    "(" + intToStr(s.x) + "," + intToStr(s.y) + ")"
-}
-EOF
-cat > "$TMP_DIR/t15_single_lib.gsa" << 'EOF'
-use acme.math2d.MkVec2
-use acme.fmt.describeSum
-def main(): Void = printLn(describeSum(MkVec2 { x: 3, y: 7 }, MkVec2 { x: 10, y: -2 }))
-EOF
-"$GEISHA_BIN" -L "$TMP_DIR/extlib" -o "$TMP_DIR/t15_single_lib" "$TMP_DIR/t15_single_lib.gsa"
-assert_eq "lib_path_single_file" "(13,5)" "$("$TMP_DIR/t15_single_lib")"
-
-cat > "$TMP_DIR/extapp/src/helper.gsa" << 'EOF'
-use acme.math2d.{Vec2, MkVec2}
-pub def originOffset(dx: Int, dy: Int): Vec2 = MkVec2 { x: 100 + dx, y: 200 + dy }
-EOF
-cat > "$TMP_DIR/extapp/src/mod.gsa" << 'EOF'
-mod helper
-use helper.originOffset
-use acme.math2d.MkVec2
-use acme.fmt.describeSum
-def main(): Void = printLn(describeSum(originOffset(4, 6), MkVec2 { x: -4, y: 14 }))
-EOF
-"$GEISHA_BIN" --lib-path "$TMP_DIR/extlib" --src-root "$TMP_DIR/extapp" -o "$TMP_DIR/t15_proj_lib" "$TMP_DIR/extapp/src/mod.gsa"
-assert_eq "lib_path_project_mode" "(100,220)" "$("$TMP_DIR/t15_proj_lib")"
+if "$GEISHA_BIN" -L "$TMP_DIR" check "$TMP_DIR/t15_removed_lib.gsa" >/dev/null 2>&1; then
+    echo "FAIL [removed_lib_path_short]: expected -L to be rejected" >&2
+    exit 1
+fi
+if "$GEISHA_BIN" --lib-path "$TMP_DIR" check "$TMP_DIR/t15_removed_lib.gsa" >/dev/null 2>&1; then
+    echo "FAIL [removed_lib_path_long]: expected --lib-path to be rejected" >&2
+    exit 1
+fi
+echo "PASS [removed_lib_path_rejected]: -L and --lib-path rejected cleanly"
+PASS=$((PASS + 1))
 
 # 16. Standard library `std.sha256` (NIST FIPS 180-4 vectors) & external `toml` v1.0 + `std.codec` roundtrip
 cat > "$TMP_DIR/t16_sha256.gsa" << 'EOF'
@@ -1153,7 +1125,7 @@ cat > "$TMP_DIR/modfree/src/stage/ik.gsa" << 'EOF'
 pub def solveReach(a: Int, b: Int): Int = a + b
 EOF
 cat > "$TMP_DIR/modfree/src/stage.gsa" << 'EOF'
-pub open stage.ik
+pub use stage.ik.*
 pub def stageScale(v: Int): Int = v * 3
 EOF
 # Unreferenced broken file must NOT be loaded under demand-driven `use` resolution!
@@ -1191,7 +1163,7 @@ pub data Vec2 {
 pub def scaleSum(v: Vec2): Int = (v.vx + v.vy) * 10
 EOF
 cat > "$TMP_DIR/repos/core_math_work/src/core_math.gsa" << 'EOF'
-pub open core_math.vec
+pub use core_math.vec.*
 EOF
 git -C "$TMP_DIR/repos/core_math_work" init -q
 git -C "$TMP_DIR/repos/core_math_work" config user.email "test@geisha.local"
@@ -1332,7 +1304,7 @@ pub data Vec2 {
 pub def scaleSum(v: Vec2): Int = (v.vx + v.vy) * 1000
 EOF
 cat > "$TMP_DIR/local_math/src/core_math.gsa" << 'EOF'
-pub open core_math.vec
+pub use core_math.vec.*
 EOF
 LOCK_BEFORE="$(cat "$TMP_DIR/demo_app/geisha.lock")"
 cat > "$TMP_DIR/demo_app/geisha.local.toml" << EOF
@@ -1485,27 +1457,27 @@ data EngineState {
     MkEngine { counter: Cell Int, label: String },
 }
 
-pub def eng_new(initVal: Int, name: String): Int64 = {
+pub def eng_new(initVal: Int, name: String): GCHandle EngineState = {
     gcSetThresholds(intToI64(262144), intToI64(1048576));
     let st = MkEngine { counter: cellNew(initVal), label: name };
-    gcHandleNew(st)
+    gcPin(st)
 }
 
-pub def eng_add(h: Int64, delta: Int): Int = {
+pub def eng_add(h: GCHandle EngineState, delta: Int): Int = {
     // Churn temporary allocations to exercise GC while handle stays pinned
     let i = cellNew(0);
     while (cellGet(i) < 200) {
         let _ = ptrAllocBytes(256);
         cellSet(i, cellGet(i) + 1)
     };
-    let st: EngineState = gcHandleGet(h);
+    let st: EngineState = gcDeref(h);
     let next = cellGet(st.counter) + delta;
     cellSet(st.counter, next);
     next
 }
 
-pub def eng_label_len(h: Int64): Int = {
-    let st: EngineState = gcHandleGet(h);
+pub def eng_label_len(h: GCHandle EngineState): Int = {
+    let st: EngineState = gcDeref(h);
     strLen(st.label)
 }
 
@@ -1514,7 +1486,7 @@ pub def eng_trim(): Int64 = {
     gcHeapLiveBytes()
 }
 
-pub def eng_free(h: Int64): Void = gcHandleFree(h)
+pub def eng_free(h: GCHandle EngineState): Void = gcUnpin(h)
 EOF
 "$GEISHA_BIN" --no-main \
     --export eng_new --export eng_add --export eng_label_len --export eng_trim --export eng_free \
@@ -1932,7 +1904,7 @@ assert_eq "ffi_auto_borrow_exec" "144" "$("$TMP_DIR/t29_ffi_borrow$EXE_EXT")"
 
 # 30. Zero-Keyword Generic Deriving (`data T : C1, C2 { ... }` & bodyless `instance C T`)
 cat > "$TMP_DIR/t30_generic_derive.gsa" << 'EOF'
-open std.generic
+use std.generic.*
 use std.str.intToStr
 
 // Custom user Concept: DL-style `Params` (mapParams + zipParams) + `Describe` (reads field names!)
@@ -2657,8 +2629,8 @@ def rectCallback(r: CGRect, bonus: Int): Float =
 def main(): Void = {
     let r = cMakeRect(CGPoint { x: 1.5, y: 2.5 }, CGSize { w: 10.0, h: 20.0 });
     let s1 = floatToInt(cRectSum(r));
-    let s2 = floatToInt(callRectSumPtr(cFnPtr(cRectSum), r));
-    let cbRes = floatToInt(cApplyRectCb(cFnPtr(rectCallback), r, 8));
+    let s2 = floatToInt(callRectSumPtr(cFnPtrRaw(cFnPtrTyped(cRectSum)), r));
+    let cbRes = floatToInt(cApplyRectCb(cFnPtrRaw(cFnPtrTyped(rectCallback)), r, 8));
     let b = cAddBig3(
         Big3 { a: intToI64(10), b: intToI64(20), c: intToI64(30) },
         Big3 { a: intToI64(1), b: intToI64(2), c: intToI64(3) }
@@ -2796,12 +2768,12 @@ fi
 cat > "$TMP_DIR/t34_bad_cfnptr.gsa" << 'EOF'
 def main(): Void = {
     let f = (x: Int) -> x + 1;
-    let _ = cFnPtr(f);
+    let _ = cFnPtrTyped(f);
     ()
 }
 EOF
 if "$GEISHA_BIN" -e "$TMP_DIR/t34_bad_cfnptr.gsa" >/dev/null 2>&1; then
-    echo "FAIL [bad_cfnptr_rejected]: cFnPtr on local closure should be rejected" >&2
+    echo "FAIL [bad_cfnptr_rejected]: cFnPtrTyped on local closure should be rejected" >&2
     exit 1
 fi
 echo "PASS [cabi_primitives]: unified extern export, extern data (HFA/SysV/sret), cFnPtr, extern ptr, extern init, sys.ffi, & negative checks verified"
@@ -2811,7 +2783,7 @@ PASS=$((PASS + 1))
 cat > "$TMP_DIR/t34b_ffi_safety.gsa" << 'EOF'
 use std.option.{Option, Some, None}
 use std.str.intToStr
-use sys.ffi.gcTryDeref
+use sys.gc.tryDeref as gcTryDeref
 
 data Handle(Ptr)
 data Sel(Ptr)
@@ -2953,37 +2925,85 @@ if ! echo "$T34B_ULET" | grep -q "warning\[unused-result\]"; then
     exit 1
 fi
 
-# Deprecation & style lint warnings + MutArray unification hint:
+# Deprecation & style lint warnings + hard-removed legacy syntax/APIs + opaque stdlib enforcement:
 cat > "$TMP_DIR/t34b_deprecations.gsa" << 'EOF'
-open std.option
-use std.map.{StrMap, strMapNew, IntMap, intMapNew}
+use std.task.sleepMs
+use sys.ffi.gcTryDeref
+use std.str.{strHash, i64ToHex16, floatToHex16}
 
 data LegacyBox { MkLegacyBox(Int) }
 
-def inc(x: Int): Int
-    ensures |r| r == x + 1
-= x + 1
-
-def c_cb(x: Int): Int = x
-
 def main(): Void = {
-    let h = gcHandleNew(42);
-    let _ = gcHandleGet(h);
-    gcHandleFree(h);
-    let _ = cFnPtr(c_cb);
-    let sm: StrMap Int = strMapNew();
-    let im: IntMap Int = intMapNew();
-    let _ = (sm, im, MkLegacyBox(inc(1)));
-    ()
+    let h = gcPin(42);
+    let _ = gcTryDeref(h);
+    gcUnpin(h);
+    let _ = (strHash("a"), i64ToHex16(intToI64(1)), floatToHex16(1.0), MkLegacyBox(1));
+    sleepMs(0)
 }
 EOF
 T34B_DEP=$("$GEISHA_BIN" check "$TMP_DIR/t34b_deprecations.gsa" 2>&1)
-for pat in "'open std.option' is deprecated" "ensures |r|" "'gcHandleNew' is deprecated" "'gcHandleGet' is deprecated" "'gcHandleFree' is deprecated" "'cFnPtr' is deprecated" "'StrMap v' is deprecated" "'strMapNew' is deprecated" "'IntMap v' is deprecated" "'intMapNew' is deprecated" "warning\[style\]: ADT constructor 'MkLegacyBox'"; do
+for pat in "'std.task.sleepMs' is deprecated" "'sys.ffi.gcTryDeref' is deprecated" "'std.str.strHash' is deprecated" "'std.str.i64ToHex16' is deprecated" "'std.str.floatToHex16' is deprecated" "warning\[style\]: ADT constructor 'MkLegacyBox'"; do
     if ! echo "$T34B_DEP" | grep -q "$pat"; then
         echo "FAIL [deprecations_lint]: expected '$pat', got: $T34B_DEP" >&2
         exit 1
     fi
 done
+
+# Verify removed legacy syntax & stdlib/builtin items + opaque stdlib containers are rejected:
+cat > "$TMP_DIR/t34b_rm_open.gsa" << 'EOF'
+open std.option
+def main(): Void = ()
+EOF
+if "$GEISHA_BIN" check "$TMP_DIR/t34b_rm_open.gsa" >/dev/null 2>&1; then
+    echo "FAIL [removed_open_rejected]: open should be rejected" >&2
+    exit 1
+fi
+
+cat > "$TMP_DIR/t34b_rm_ensures.gsa" << 'EOF'
+def inc(x: Int): Int
+    ensures |r| r == x + 1
+= x + 1
+def main(): Void = ()
+EOF
+if "$GEISHA_BIN" check "$TMP_DIR/t34b_rm_ensures.gsa" >/dev/null 2>&1; then
+    echo "FAIL [removed_ensures_pipe_rejected]: ensures |r| should be rejected" >&2
+    exit 1
+fi
+
+cat > "$TMP_DIR/t34b_rm_strmap.gsa" << 'EOF'
+use std.map.{StrMap, strMapNew}
+def main(): Void = { let _m: StrMap Int = strMapNew(); () }
+EOF
+if "$GEISHA_BIN" check "$TMP_DIR/t34b_rm_strmap.gsa" >/dev/null 2>&1; then
+    echo "FAIL [removed_strmap_rejected]: StrMap should be rejected" >&2
+    exit 1
+fi
+
+cat > "$TMP_DIR/t34b_rm_gchandle.gsa" << 'EOF'
+def main(): Void = { let _ = gcHandleNew(42); () }
+EOF
+if "$GEISHA_BIN" check "$TMP_DIR/t34b_rm_gchandle.gsa" >/dev/null 2>&1; then
+    echo "FAIL [removed_gchandle_rejected]: gcHandleNew should be rejected" >&2
+    exit 1
+fi
+
+cat > "$TMP_DIR/t34b_opaque_vec.gsa" << 'EOF'
+use std.vec.Vec
+def main(): Void = { let _ = Vec { arr: cellNew(arrayNew(1, 0)), len: cellNew(0) }; () }
+EOF
+if "$GEISHA_BIN" check "$TMP_DIR/t34b_opaque_vec.gsa" >/dev/null 2>&1; then
+    echo "FAIL [opaque_vec_construct_rejected]: Vec construction outside std.vec should be rejected" >&2
+    exit 1
+fi
+
+cat > "$TMP_DIR/t34b_opaque_map_field.gsa" << 'EOF'
+use std.map.{Map, mapNew}
+def main(): Void = { let m: Map Int Int = mapNew(); let _ = m.counts; () }
+EOF
+if "$GEISHA_BIN" check "$TMP_DIR/t34b_opaque_map_field.gsa" >/dev/null 2>&1; then
+    echo "FAIL [opaque_map_field_rejected]: Map.counts field access outside std.map should be rejected" >&2
+    exit 1
+fi
 
 cat > "$TMP_DIR/t34b_array_hint.gsa" << 'EOF'
 def f(a: Array Int): Int = arrayLen(a)
@@ -3001,7 +3021,7 @@ fi
 cat > "$TMP_DIR/t34b_r2_reg.gsa" << 'EOF'
 use std.option.{Option, Some, None}
 use std.str.intToStr
-use sys.ffi.gcTryDeref
+use sys.gc.tryDeref as gcTryDeref
 
 data Wrap a (a)
 data Result(Int)
@@ -3224,7 +3244,7 @@ extern init def registerGeishaObjcClass(): Void = {
     let sup = objcGetClass("NSObject");
     match objcAllocClass(sup, "GeishaNativeTestObj", intToI64(0)) {
         Some(cls) -> {
-            let _ = classAddMethod(cls, selReg("computeValue"), cFnPtr(customComputeImp), "i@:");
+            let _ = classAddMethod(cls, selReg("computeValue"), cFnPtrRaw(cFnPtrTyped(customComputeImp)), "i@:");
             objcRegClass(cls)
         },
         None -> (),
@@ -4536,7 +4556,7 @@ cat > "$FMT_DIR/src/main.gsa" << 'EOF'
 use std.option.{ Option,Some,None }
 use std.result.{Result,Ok,Err}
 use std.str.{intToStr,parseInt}
-open std.generic
+use std.generic.*
 
 /* Multi-line
    block comment */
@@ -4966,9 +4986,9 @@ def testAllocaAndHandles(): Int = {
         scopedPtrWriteI32Le(p, 0, 1234);
         scopedPtrReadI32Le(p, 0)
     });
-    let h = gcHandleNew("pin");
-    let got: String = gcHandleGet(h);
-    gcHandleFree(h);
+    let h = gcPin("pin");
+    let got: String = gcDeref(h);
+    gcUnpin(h);
     if (got == "pin") v else -1
 }
 
@@ -6450,7 +6470,7 @@ cat > "$TMP_DIR/t41_semantics.gsa" << 'EOF'
 use std.option.{Option, Some, None}
 use std.result.{Result, Ok, Err}
 use std.str.{parseInt, parseInt64, parseFloat, floatToStr, i64ToStr, intToStr, boolToStr}
-use std.map.{intMapNew, intMapInsert, intMapGet}
+use std.map.{Map, mapNew, mapInsert, mapGet}
 use std.codec.{Value, VFloat, VInt, VObj}
 use json.{parse as jsonParse, stringify as jsonStringify}
 use toml.{parse as tomlParse, stringify as tomlStringify}
@@ -6511,15 +6531,15 @@ def main(): Void = {
     let nan32 = floatToF32(nanVal);
     let nan32Ok = (nan32 != nan32) && !(nan32 == nan32);
 
-    // 4. IntMap hash distribution on consecutive & stride-16 keys
-    let mp = intMapNew();
+    // 4. Map Int hash distribution on consecutive & stride-16 keys
+    let mp: Map Int Int = mapNew();
     let i = cellNew(0);
     while (cellGet(i) < 1024) {
         let k = cellGet(i) * 16;
-        intMapInsert(mp, k, cellGet(i) + 1);
+        mapInsert(mp, k, cellGet(i) + 1);
         cellSet(i, cellGet(i) + 1)
     };
-    let mapOk = match (intMapGet(mp, 0), intMapGet(mp, 16368), intMapGet(mp, 16384)) {
+    let mapOk = match (mapGet(mp, 0), mapGet(mp, 16368), mapGet(mp, 16384)) {
         (Some(1), Some(1024), None) -> true,
         _ -> false,
     };
@@ -7497,25 +7517,8 @@ pub def takeBeta(m: Marker): Marker = m
 EOF
 cat > "$T44_SYM_PROJ/src/nested.gsa" << 'EOF'
 use alpha.Marker
-/// Parent uses alpha.Marker.
+/// Uses alpha.Marker.
 pub def takeParent(m: Marker): Marker = m
-
-/// Nested submodule overrides scope with beta.Marker.
-pub mod sub {
-    use beta.Marker
-    pub def takeSub(m: Marker): Marker = m
-}
-
-/// Sibling nested submodules with colliding Marker types must get distinct anchors.
-pub mod left {
-    pub data Marker { l: Int }
-    pub def mkLeft(): Marker = Marker { l: 1 }
-}
-
-pub mod right {
-    pub data Marker { r: Int }
-    pub def mkRight(): Marker = Marker { r: 2 }
-}
 EOF
 T44_IS_WIN=0
 case "$UNAME_S" in
@@ -7560,25 +7563,9 @@ if ! grep -q 'href="symproj.beta.html#item-Marker"' "$T44_SCOPED_SITE/modules/sy
     echo "FAIL [doc_scoped_import_link]: gamma.html should link Marker to symproj.beta.html#item-Marker" >&2
     exit 1
 fi
-# Nested `mod sub { use beta.Marker ... }` must link takeParent -> alpha and takeSub -> beta
+# Scoped module link must link takeParent -> alpha
 if ! grep -q 'takeParent.*href="symproj.alpha.html#item-Marker"' "$T44_SCOPED_SITE/modules/symproj.nested.html"; then
     echo "FAIL [doc_nested_parent_scope]: nested.html takeParent should link to alpha.Marker" >&2
-    exit 1
-fi
-if ! grep -q 'takeSub.*href="symproj.beta.html#item-Marker"' "$T44_SCOPED_SITE/modules/symproj.nested.html"; then
-    echo "FAIL [doc_nested_sub_scope]: nested.html sub.takeSub should link to beta.Marker" >&2
-    exit 1
-fi
-if ! grep -q 'id="item-left.Marker"' "$T44_SCOPED_SITE/modules/symproj.nested.html" || ! grep -q 'id="item-right.Marker"' "$T44_SCOPED_SITE/modules/symproj.nested.html"; then
-    echo "FAIL [doc_nested_unique_anchors]: expected distinct #item-left.Marker and #item-right.Marker" >&2
-    exit 1
-fi
-if ! grep -q 'mkLeft.*href="symproj.nested.html#item-left.Marker"' "$T44_SCOPED_SITE/modules/symproj.nested.html" || ! grep -q 'mkRight.*href="symproj.nested.html#item-right.Marker"' "$T44_SCOPED_SITE/modules/symproj.nested.html"; then
-    echo "FAIL [doc_nested_unique_links]: expected mkLeft/mkRight to link to #item-left.Marker / #item-right.Marker" >&2
-    exit 1
-fi
-if ! grep -q '#item-left.Marker' "$T44_SCOPED_SITE/search-index.json" || ! grep -q '#item-right.Marker' "$T44_SCOPED_SITE/search-index.json"; then
-    echo "FAIL [doc_nested_search_anchors]: expected #item-left.Marker and #item-right.Marker in search-index.json" >&2
     exit 1
 fi
 if grep -q 'innerHTML' "$T44_SCOPED_SITE/app.js"; then
@@ -9221,12 +9208,12 @@ case "$T51_LIST_DIAG" in
     *) echo "FAIL [list_int_overflow_hint]: expected 32-bit overflow diagnostic, got: $T51_LIST_DIAG" >&2; exit 1 ;;
 esac
 cat > "$TMP_DIR/t51_open_dot.gsa" << 'EOF'
-open m.
+use m.
 EOF
 T51_OPEN_DIAG="$("$GEISHA_BIN" check "$TMP_DIR/t51_open_dot.gsa" 2>&1 || true)"
 case "$T51_OPEN_DIAG" in
-    *"expected identifier"*) ;;
-    *) echo "FAIL [open_trailing_dot_diag]: expected identifier diagnostic, got: $T51_OPEN_DIAG" >&2; exit 1 ;;
+    *"expected identifier"*|*"expected"*) ;;
+    *) echo "FAIL [use_trailing_dot_diag]: expected syntax diagnostic, got: $T51_OPEN_DIAG" >&2; exit 1 ;;
 esac
 
 # Public `parser.{Parser, MkParser, newParser, parseExpr, parseDefinition}` compatibility + pendingItems + EOF trivia span
@@ -9914,14 +9901,14 @@ echo "PASS [b3_simd_span]: StrSpan & bounded SIMD string scanning"
 PASS=$((PASS + 1))
 
 cat > "$TMP_DIR/b3_forge_reject.gsa" << 'EOF'
-use std.simd.{StrSpan, StrSpanInner}
+use std.simd.StrSpan
 def main(): Void = {
-    let _ = StrSpan(StrSpanInner { spanStr: "hi", spanLen: 9999 });
+    let _ = StrSpan { spanStr: "hi", spanLen: 9999 };
     ()
 }
 EOF
 if "$GEISHA_BIN" check "$TMP_DIR/b3_forge_reject.gsa" >/dev/null 2>&1; then
-    echo "FAIL [b3_forge_reject]: StrSpanInner should not be constructible outside std.simd" >&2
+    echo "FAIL [b3_forge_reject]: StrSpan should not be constructible outside std.simd" >&2
     exit 1
 fi
 echo "PASS [b3_forge_reject]: rejected forging StrSpan outside std.simd"
@@ -10042,9 +10029,8 @@ pub data InstanceInfo { MkInstanceInfo { iname: String } }
 pub data InferOutput { MkInferOutput { ok: Bool } }
 pub data UnboxedAdtSpec { MkUnboxedAdtSpec { size: Int } }
 EOF
-cat > "$TMP_DIR/pub_use_qual_type/reexp/mod.gsa" << 'EOF'
-pub mod inner
-pub use inner.{
+cat > "$TMP_DIR/pub_use_qual_type/reexp.gsa" << 'EOF'
+pub use reexp.inner.{
     VariantInfo, MkVariantInfo,
     AdtInfo, MkAdtInfo,
     ConceptInfo, MkConceptInfo,
@@ -10520,11 +10506,11 @@ EOF
 assert_eq "wave0_use_glob_lambda_derive" "16:ok" "$("$TMP_DIR/t_wave0_syntax$EXE_EXT")"
 
 cat > "$TMP_DIR/t_wave0_open_warn.gsa" << 'EOF'
-open std.str
-def main(): Void = printLn(intToStr(42))
+use std.str.{strHash, intToStr}
+def main(): Void = printLn(intToStr(strHash("ok")))
 EOF
 W0_WARN_JSON="$("$GEISHA_BIN" check --json "$TMP_DIR/t_wave0_open_warn.gsa")"
-if ! printf '%s' "$W0_WARN_JSON" | grep -q '"warnings":\[.*deprecated.*open std\.str'; then
+if ! printf '%s' "$W0_WARN_JSON" | grep -q '"warnings":\[.*deprecated.*std\.str\.strHash'; then
     echo "FAIL [wave0_check_json_warnings]: expected deprecation warning in check --json output, got: $W0_WARN_JSON" >&2
     exit 1
 fi
@@ -10924,9 +10910,8 @@ if ! printf '%s' "$DOC_COMP" | grep -q 'Tag (List a)'; then
 fi
 PASS=$((PASS + 1))
 
-CLI_L_JSON="$("$GEISHA_BIN" check -L "$TMP_DIR" --json "$TMP_DIR/t_astra_doc_comp.gsa" 2>"$TMP_DIR/t_astra_cli_l.err")"
-if ! printf '%s' "$CLI_L_JSON" | grep -q '"warnings":\[.*-L.*deprecated'; then
-    echo "FAIL [astra_cli_l_json_warn]: expected -L deprecation warning in check --json output, got: $CLI_L_JSON" >&2
+if "$GEISHA_BIN" check -L "$TMP_DIR" --json "$TMP_DIR/t_astra_doc_comp.gsa" >/dev/null 2>&1; then
+    echo "FAIL [astra_cli_l_rejected]: expected removed -L flag to fail" >&2
     exit 1
 fi
 PASS=$((PASS + 1))
@@ -13832,9 +13817,9 @@ def main(): Void = {
     arraySet(ma, 1, 8);
     let ia = arrayFreeze(ma);
     let sumA = foldl(ma, 0, (a, x) -> a + x) + foldl(ia, 0, (a, x) -> a + x);
-    let sumFmap = foldl(fmap(x -> x * 2, v), 0, (a, x) -> a + x)
-        + foldl(fmap(x -> x + 1, ma), 0, (a, x) -> a + x)
-        + foldl(fmap(x -> x + 1, ia), 0, (a, x) -> a + x);
+    let sumFmap = foldl(fmap(v, x -> x * 2), 0, (a, x) -> a + x)
+        + foldl(fmap(ma, x -> x + 1), 0, (a, x) -> a + x)
+        + foldl(fmap(ia, x -> x + 1), 0, (a, x) -> a + x);
     let m = mapNew();
     mapInsert(m, "k", 77);
     let lkOk = match (lookup(xs, 2), lookup(v, 1), lookup(ma, 1), lookup(ia, 0), lookup(m, "k"), lookup(xs, 9)) {

@@ -183,7 +183,7 @@ def test_watch_run_long_running_and_sigterm(geisha_bin: str, env: dict[str, str]
         root = Path(td)
         script_path = root / "server.gsa"
         script_v1 = (
-            "use std.task.sleepMs\n"
+            "use sys.time.sleepMs\n"
             "use std.str.intToStr\n"
             "extern \"gs_sys_getpid\" def c_getpid(): Int\n"
             "def main(): Void = {\n"
@@ -192,7 +192,7 @@ def test_watch_run_long_running_and_sigterm(geisha_bin: str, env: dict[str, str]
             "}\n"
         )
         script_v2 = (
-            "use std.task.sleepMs\n"
+            "use sys.time.sleepMs\n"
             "use std.str.intToStr\n"
             "extern \"gs_sys_getpid\" def c_getpid(): Int\n"
             "def main(): Void = {\n"

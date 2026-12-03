@@ -231,25 +231,25 @@ def _run_m1(geisha: str, geisha_abs: str, runtime: str, runtime_abs: str, repo_r
         r_js = run([geisha, "--contracts=check", "--target", "js", "--no-dts", "-o", str(js_out), str(rt_fail)])
         assert r_js.returncode == 0 and "Contract error:" in js_out.read_text(encoding="utf-8"), f"--contracts=check --target js failed:\n{r_js.stderr}"
 
-        # geisha fmt preserves 4-space contract indent & `ensures |r|` idempotently
+        # geisha fmt preserves 4-space contract indent & `ensures r ->` idempotently
         fmt_src = tmp / "fmt_contracts.gsa"
         fmt_src.write_text(
             "pub def clampNonNeg(x: Int): Int\n"
             "    requires x > -100\n"
-            "    ensures |r| r >= 0\n"
+            "    ensures r -> r >= 0\n"
             "= if (x < 0) 0 else x\n",
             encoding="utf-8",
             newline="\n",
         )
         r_fmt = run([geisha, "fmt", "--stdout", str(fmt_src)])
         assert r_fmt.returncode == 0, f"fmt failed: {r_fmt.stderr}"
-        assert "    requires x > -100\n    ensures |r| r >= 0\n" in r_fmt.stdout, f"fmt mangled contracts:\n{r_fmt.stdout}"
+        assert "    requires x > -100\n    ensures r -> r >= 0\n" in r_fmt.stdout, f"fmt mangled contracts:\n{r_fmt.stdout}"
         r_fmt_chk = run([geisha, "fmt", "--check", str(fmt_src)])
         assert r_fmt_chk.returncode == 0, f"fmt not idempotent on contracts:\n{r_fmt.stdout}"
 
         # geisha doc displays contracts
         r_doc = run([geisha, "doc", str(fmt_src)])
-        assert r_doc.returncode == 0 and "requires x > -100" in r_doc.stdout and "ensures |r| r >= 0" in r_doc.stdout, f"geisha doc missing contracts:\n{r_doc.stdout}"
+        assert r_doc.returncode == 0 and "requires x > -100" in r_doc.stdout and "ensures r -> r >= 0" in r_doc.stdout, f"geisha doc missing contracts:\n{r_doc.stdout}"
         print("PASS [contracts_runtime_try_while_cache_dump_js_fmt_doc]")
 
 
@@ -264,7 +264,7 @@ def _run_m2(geisha: str, geisha_abs: str, runtime: str, runtime_abs: str, repo_r
             "= a / b\n"
             "\n"
             "def clampNonNeg(x: Int): Int\n"
-            "    ensures |r| r >= 0\n"
+            "    ensures r -> r >= 0\n"
             "= if (x < 0) 0 else x\n"
             "\n"
             "def callModular(x: Int): Int\n"
@@ -357,7 +357,7 @@ def _run_m2(geisha: str, geisha_abs: str, runtime: str, runtime_abs: str, repo_r
                 "p0_1_match_ensures_false",
                 "use std.option.{Option, Some, None}\n"
                 "def f(x: Int): Option Int\n"
-                "    ensures |res| match res { Some(_) -> false, None -> false }\n"
+                "    ensures res -> match res { Some(_) -> false, None -> false }\n"
                 "= Some(x)\n"
                 "def main() = ()\n",
             ),
@@ -1467,10 +1467,10 @@ def _run_d3_d4(geisha: str, geisha_abs: str, runtime: str, runtime_abs: str, rep
             (
                 "z1_handle_escape",
                 "observeHandle",
-                "def writeByHandle(h: Int64): Void = cellSet(gcHandleGet(h), 7)\n"
+                "def writeByHandle(h: GCHandle (Cell Int)): Void = cellSet(gcDeref(h), 7)\n"
                 "def observeHandle(): Int = {\n"
                 "    let c = cellNew(0);\n"
-                "    let h = gcHandleNew(c);\n"
+                "    let h = gcPin(c);\n"
                 "    cellSet(c, 1);\n"
                 "    writeByHandle(h);\n"
                 "    assert(cellGet(c) == 1);\n"
@@ -2434,8 +2434,8 @@ def _run_e9_e18(geisha: str, geisha_abs: str, runtime: str, runtime_abs: str, re
         # ------------------------------------------------------------------
         # 9.0 Lossless UF function identity (`m.f` vs `m_f` must NOT collide!)
         e9_uf_dir = tmp / "e9_uf_pkg"
-        (e9_uf_dir / "m").mkdir(parents=True)
-        (e9_uf_dir / "m" / "mod.gsa").write_text(
+        e9_uf_dir.mkdir(parents=True)
+        (e9_uf_dir / "m.gsa").write_text(
             "pub def f(x: Int): Int = x + 1\n",
             encoding="utf-8",
             newline="\n",
@@ -2462,8 +2462,7 @@ def _run_e9_e18(geisha: str, geisha_abs: str, runtime: str, runtime_abs: str, re
             newline="\n",
         )
         # Also test direct module `a.b` vs `a_b` with depth-2 pure recursion so 1-step unfolding stops at UF!
-        (e9_uf_dir / "a").mkdir(parents=True)
-        (e9_uf_dir / "a" / "mod.gsa").write_text(
+        (e9_uf_dir / "a.gsa").write_text(
             "pub def b(n: Int): Int\n"
             "    requires n >= 0\n"
             "    decreases n\n"
@@ -3656,7 +3655,7 @@ def _run_e19_main(geisha: str, geisha_abs: str, runtime: str, runtime_abs: str, 
             "use std.control.{Functor, fmap}\n"
             "use std.simd.{SimdLane, lanes}\n"
             "\n"
-            "verified def mapBump(fa: f Int): f Int = fmap((x: Int) -> x + 1, fa)\n"
+            "verified def mapBump(fa: f Int): f Int = fmap(fa, (x: Int) -> x + 1)\n"
             "simdLaneCnt: forall n e. (SimdLane n e) => Simd n e -> Int\n"
             "verified def simdLaneCnt(v) = lanes(v)\n",
             encoding="utf-8",

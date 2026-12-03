@@ -4,12 +4,12 @@
 use std.option.{Option, Some, None}
 use std.result.{Result, Ok, Err, mapResult}
 use std.list.{listRev, listFold, listAny, listAll, listNth, listMap, listAppend}
-use std.vec.{Vec, MkVec, vecGet}
+use std.vec.{Vec, vecLen, vecWithCap, vecPush, vecGet}
 use std.map.{Map, mapGet}
 use std.hash.Hash
 
 pub concept Functor f {
-    def fmap(g: a -> b, fa: f a): f b
+    def fmap(fa: f a, g: a -> b): f b
 }
 
 /// Polymorphic key or index lookup returning `Option v` (`Lookup`).
@@ -43,19 +43,6 @@ pub concept Monad m : Applicative m {
     def (>>=)(ma: m a, k: a -> m b): m b
 }
 
-pub concept MonadState s m : Monad m | m -> s {
-    def get(): m s,
-    def put(st: s): m Void
-}
-
-pub concept MonadReader r m : Monad m | m -> r {
-    def ask(): m r
-}
-
-pub concept MonadError e m : Monad m | m -> e {
-    def throwErr(err: e): m a
-}
-
 // ============================================================================
 // Standard Operators & Polymorphic Combinators
 // ============================================================================
@@ -63,35 +50,11 @@ pub concept MonadError e m : Monad m | m -> e {
 /// Forward pipe operator: applies `f` to `x` (`x |> f == f(x)`).
 pub verified def (|>)(x: a, f: a -> b): b = f(x)
 
-pub verified def (<$>)(g: a -> b, fa: f a): f b = fmap(g, fa)
+pub verified def (<$>)(g: a -> b, fa: f a): f b = fmap(fa, g)
 
 pub verified def (<*>)(ff: f (a -> b), fa: f a): f b = ap(ff, fa)
 
 pub verified def (>>)(ma: m a, mb: m b): m b = ma >>= (_) -> mb
-
-pub verified def voidM(fa: f a): f Void = fmap((_) -> (), fa)
-
-pub def modify(f: s -> s): m Void =
-    get() >>= (s) -> put(f(s))
-
-pub verified def mapM(f: a -> m b, xs: List a): m (List b) =
-    mapMRev(f, xs, pure(Nil)) >>= (rev) -> pure(listRev(rev))
-
-verified def mapMRev(f: a -> m b, xs: List a, acc: m (List b)): m (List b) = match xs {
-    Nil -> acc,
-    Cons(h, t) ->
-        f(h) >>= (b) ->
-        acc >>= (bs) ->
-        mapMRev(f, t, pure(Cons(b, bs))),
-}
-
-pub verified def sequenceM(ms: List (m a)): m (List a) = match ms {
-    Nil -> pure(Nil),
-    Cons(mh, mt) ->
-        mh >>= (x) ->
-        sequenceM(mt) >>= (xs) ->
-        pure(Cons(x, xs)),
-}
 
 /// Return `true` if any element of `fa` equals `target`.
 pub def (Foldable f, Eq a) => contains(fa: f a, target: a): Bool =
@@ -110,7 +73,7 @@ pub def (Foldable f) => tryMap(fa: f a, f: a -> Result b e): Result (List b) e =
 // ============================================================================
 
 pub instance Functor Option {
-    def fmap(g, opt) = match opt {
+    def fmap(opt, g) = match opt {
         None -> None,
         Some(x) -> Some(g(x)),
     }
@@ -132,14 +95,14 @@ pub instance Monad Option {
 }
 
 pub instance Functor List {
-    def fmap(g, xs) = listMap(xs, g)
+    def fmap(xs, g) = listMap(xs, g)
 }
 
 pub instance Applicative List {
     def pure(x) = [x]
     def ap(fs, xs) = match fs {
         Nil -> Nil,
-        Cons(f, fr) -> listAppend(fmap(f, xs), ap(fr, xs)),
+        Cons(f, fr) -> listAppend(fmap(xs, f), ap(fr, xs)),
     }
 }
 
@@ -152,23 +115,24 @@ pub instance Monad List {
 
 /// `Functor` instance for `Vec`.
 pub instance Functor Vec {
-    def fmap(g, MkVec(arrCell, lenCell)) = {
-        let src = @arrCell;
-        let n = @lenCell;
-        let cap = if (n < 8) 8 else n;
-        let dst = arrayNewZeroed(cap);
+    def fmap(src, g) = {
+        let n = vecLen(src);
+        let dst = vecWithCap(n);
         let i = cell 0;
         while (@i < n) {
-            arraySet(dst, @i, g(arrayGet(src, @i)));
+            match vecGet(src, @i) {
+                Some(x) -> vecPush(dst, g(x)),
+                None -> (),
+            };
             i <- @i + 1
         };
-        MkVec(cell dst, cell n)
+        dst
     }
 }
 
 /// `Functor` instance for `MutArray`.
 pub instance Functor MutArray {
-    def fmap(g, src) = {
+    def fmap(src, g) = {
         let n = arrayLen(src);
         let dst = arrayNewZeroed(n);
         let i = cell 0;
@@ -182,7 +146,7 @@ pub instance Functor MutArray {
 
 /// `Functor` instance for `ImmArray`.
 pub instance Functor ImmArray {
-    def fmap(g, src) = {
+    def fmap(src, g) = {
         let n = immArrayLen(src);
         let dst = arrayNewZeroed(n);
         let i = cell 0;
@@ -286,12 +250,61 @@ pub instance Foldable Option {
 
 /// `Foldable` instance for `Vec`.
 pub instance Foldable Vec {
-    def foldl(MkVec(arr, len), init, step) = { let a = @arr; foldIndexed(@len, i -> arrayGet(a, i), init, step) }
-    def tryFoldl(MkVec(arr, len), init, step) = { let a = @arr; tryFoldIndexed(@len, i -> arrayGet(a, i), init, step) }
-    def forEach(MkVec(arr, len), act) = { let a = @arr; forEachIndexed(@len, i -> arrayGet(a, i), act) }
-    def any(MkVec(arr, len), pred) = { let a = @arr; anyIndexed(@len, i -> arrayGet(a, i), pred) }
+    def foldl(v, init, step) = {
+        let n = vecLen(v);
+        let acc = cell init;
+        let i = cell 0;
+        while (@i < n) {
+            match vecGet(v, @i) { Some(x) -> acc <- step(@acc, x), None -> () };
+            i <- @i + 1
+        };
+        @acc
+    }
+    def tryFoldl(v, init, step) = {
+        let n = vecLen(v);
+        let acc = cell (Ok(init));
+        let i = cell 0;
+        while (@i < n && match @acc { Ok(_) -> true, Err(_) -> false }) {
+            match (@acc, vecGet(v, @i)) {
+                (Ok(cur), Some(x)) -> acc <- step(cur, x),
+                _ -> (),
+            };
+            i <- @i + 1
+        };
+        @acc
+    }
+    def forEach(v, act) = {
+        let n = vecLen(v);
+        let i = cell 0;
+        while (@i < n) {
+            match vecGet(v, @i) { Some(x) -> act(x), None -> () };
+            i <- @i + 1
+        }
+    }
+    def any(v, pred) = {
+        let n = vecLen(v);
+        let hit = cell false;
+        let i = cell 0;
+        while (!@hit && @i < n) {
+            match vecGet(v, @i) {
+                Some(x) if (pred(x)) -> hit <- true,
+                _ -> (),
+            };
+            i <- @i + 1
+        };
+        @hit
+    }
     def all(v, pred) = !any(v, x -> !pred(x))
-    def findMap(MkVec(arr, len), f) = { let a = @arr; findMapIndexed(@len, i -> arrayGet(a, i), f) }
+    def findMap(v, f) = {
+        let n = vecLen(v);
+        let found = cell None;
+        let i = cell 0;
+        while (@i < n && match @found { None -> true, Some(_) -> false }) {
+            match vecGet(v, @i) { Some(x) -> found <- f(x), None -> () };
+            i <- @i + 1
+        };
+        @found
+    }
 }
 
 /// `Foldable` instance for `MutArray`.

@@ -97,6 +97,37 @@ def check_cli_coverage(errors: list[str]) -> None:
             errors.append(f"CLI subcommand `geisha {sc}` is not documented in AGENT_GUIDE.md.")
 
 
+MAX_PRELUDE_PRIMS = 221
+
+
+def check_prelude_ceiling(errors: list[str]) -> None:
+    unify_src = (ROOT / "src" / "infer" / "unify.gsa").read_text(encoding="utf-8")
+    m = re.search(r"pub def preludePrimSpecs\(\):.*?\n\]", unify_src, flags=re.S)
+    if not m:
+        errors.append("Could not locate `preludePrimSpecs()` in src/infer/unify.gsa.")
+        return
+    entries = re.findall(r'^\s*\("[^"]+",\s*"[^"]+"\)', m.group(0), flags=re.M)
+    if len(entries) > MAX_PRELUDE_PRIMS:
+        errors.append(
+            f"preludePrimSpecs() has {len(entries)} entries, exceeding ceiling {MAX_PRELUDE_PRIMS}; "
+            "place new APIs in std.*/sys.* instead of growing the global prelude."
+        )
+
+
+def check_stdlib_opaque(errors: list[str]) -> None:
+    for path in sorted(gen_stdlib.STDLIB_DIR.glob("*/*.gsa")):
+        text = path.read_text(encoding="utf-8")
+        # Find non-opaque `pub data Name ... { ... }` or `pub data Name(...)`
+        for m in re.finditer(r"(?m)^pub data\s+([A-Z]\w*)[^{\n(]*(\{[^}]*\}|\([^)]*\))", text):
+            name, body = m.group(1), m.group(2)
+            if re.search(r"\b(Cell|Ptr|MutArray)\b", body):
+                rel = path.relative_to(ROOT).as_posix()
+                errors.append(
+                    f"{rel}: `pub data {name}` exposes internal mutable/raw field (`Cell`/`Ptr`/`MutArray`); "
+                    "declare it `pub opaque data`."
+                )
+
+
 def check_no_raw_byte_errors(errors: list[str]) -> None:
     for rel in ("src/lexer.gsa", "src/parser.gsa", "src/infer.gsa", "src/infer/unify.gsa", "src/infer/concepts.gsa", "src/infer/objc.gsa"):
         text = (ROOT / rel).read_text(encoding="utf-8")
@@ -153,6 +184,8 @@ def main() -> int:
     check_bundles(errors)
     check_stdlib_coverage(errors)
     check_cli_coverage(errors)
+    check_prelude_ceiling(errors)
+    check_stdlib_opaque(errors)
     check_no_raw_byte_errors(errors)
     if args.diff:
         check_diff_guard(args.diff, errors)
