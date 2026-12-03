@@ -9722,7 +9722,7 @@ grep -q 'private unnamed_addr constant \[2 x i32\] \[i32 16, i32 32\]' "$TMP_DIR
 DIRTY_AGGREGATE_IR="$(sed -n '/^define .*@dirtyAggregateSurvivesMinor(/,/^}/p' "$TMP_DIR/pointer_scope.ll")"
 assert_eq "scoped_aggregate_pointer_write_barrier" 1 "$(printf '%s\n' "$DIRTY_AGGREGATE_IR" | grep -c 'call void @gc_write_barrier')"
 POINTER_ESCAPE_IR="$(sed -n '/^define .*@escaping(/,/^}/p' "$TMP_DIR/pointer_scope.ll")"
-assert_eq "escaping_pointer_array_keeps_gc_storage" 1 "$(printf '%s\n' "$POINTER_ESCAPE_IR" | grep -c 'call ptr @gc_alloc(')"
+assert_eq "escaping_pointer_array_keeps_gc_storage" 1 "$(printf '%s\n' "$POINTER_ESCAPE_IR" | grep -cE 'call ptr @gc_alloc(_typed_array|_typed)?\(')"
 POINTER_TAIL_IR="$(sed -n '/^define .*@tail(/,/^}/p' "$TMP_DIR/pointer_scope.ll")"
 printf '%s\n' "$POINTER_TAIL_IR" | grep -q 'tail call i64 @tail('
 if printf '%s\n' "$POINTER_TAIL_IR" | grep -q '@gs_scoped_ptr_'; then
@@ -15245,8 +15245,8 @@ if grep -q "noscan-array" "$TMP_DIR/t67_user_arena_adt.gscore"; then
     echo "FAIL [stage4_user_arena_core]: user ADT Arena emitted noscan-array instead of pointer-array" >&2
     exit 1
 fi
-if ! awk '/define .*@makeArenas\(/,/^}/' "$TMP_DIR/t67_user_arena_adt.ll" | grep -q "@gc_alloc("; then
-    echo "FAIL [stage4_user_arena_llvm]: makeArenas should allocate via @gc_alloc, not atomic/noscan" >&2
+if ! awk '/define .*@makeArenas\(/,/^}/' "$TMP_DIR/t67_user_arena_adt.ll" | grep -qE "@gc_alloc(_typed_array|_typed)?\("; then
+    echo "FAIL [stage4_user_arena_llvm]: makeArenas should allocate via @gc_alloc/@gc_alloc_typed_array, not atomic/noscan" >&2
     exit 1
 fi
 "$GEISHA_BIN" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/t67_user_arena_adt$EXE_EXT" "$TMP_DIR/t67_user_arena_adt.gsa"
@@ -15964,6 +15964,202 @@ if ! grep -qE 'name: "gs_niche_adt<(std\.option\.)?Option \(Ptr\)\|0\|0\|1>"' "$
     echo "FAIL [t67_dbg_niche_ptr]: expected gs_niche_adt DWARF struct for Option Ptr" >&2
     grep 'gs_niche_adt' "$TMP_DIR/t67_dbg_niche.ll" >&2 || true
     exit 1
+fi
+PASS=$((PASS + 1))
+
+# 69. Exact Element-Stride Array GC Bitmaps (`GC_TDESC_ARRAY_FLAG`) & Compact `Int32` `std.map` Control Table
+cat > "$TMP_DIR/t69_exact_array_bitmaps.gsa" << 'EOF'
+use std.result.{Result, Ok, Err}
+use std.option.{Option, Some, None}
+use std.str.intToStr
+use std.map.{Map, mapNew, mapWithCapacity, mapInsert, mapGet, mapContains, mapRemove, mapLen, mapKeys, mapEntries, mapClear, Interner, internerNew, intern, internerResolve, internerCount}
+use std.vec.{vecLen}
+
+extern "gc_collect_major" def gcCollectMajor(): Void
+
+data TripleSlot {
+    tsId: Int,
+    tsTag: String,
+    tsMeta: Int,
+}
+
+// 66-word tuple (> 64 words -> 2-word element bitmap in gc_type_desc_t) with pointers at word 0 and word 65
+type Wide66Ptr = (
+    String, Int, Int, Int, Int, Int, Int, Int, Int, Int,
+    Int, Int, Int, Int, Int, Int, Int, Int, Int, Int,
+    Int, Int, Int, Int, Int, Int, Int, Int, Int, Int,
+    Int, Int, Int, Int, Int, Int, Int, Int, Int, Int,
+    Int, Int, Int, Int, Int, Int, Int, Int, Int, Int,
+    Int, Int, Int, Int, Int, Int, Int, Int, Int, Int,
+    Int, Int, Int, Int, Int, String
+)
+
+def makeWide66(a: String, b: String, n: Int): Wide66Ptr = (
+    a, n, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, n + 1, b
+)
+
+def wide66Check(w: Wide66Ptr): String = match w {
+    (a, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _,
+     _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _,
+     _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _,
+     _, _, _, _, _, b) -> a + ":" + b,
+}
+
+pub def escArrStr(n: Int): MutArray String = arrayNew(n, "init")
+pub def escArrTriple(n: Int): MutArray TripleSlot = arrayNewZeroed(n)
+pub def escArrRes(n: Int): MutArray (Result String Int) = arrayNew(n, Err(0))
+pub def escArrWide(n: Int): MutArray Wide66Ptr = arrayNew(n, makeWide66("a", "b", 0))
+pub def escFreezeTriple(a: MutArray TripleSlot): ImmArray TripleSlot = arrayFreeze(a)
+pub def escParTabStr(n: Int): ImmArray (Int, String) = parTabulate(n, i -> (i, "p" + intToStr(i)))
+
+def main(): Void = {
+    // Large card-table straddling MutArray TripleSlot (1024 * 24B = 24 KiB, stride=3)
+    let a3 = escArrTriple(1024);
+    let aStr = escArrStr(256);
+    let aRes = escArrRes(512);
+    let aWide = escArrWide(24);
+    gcCollectMajor();
+
+    // Mutate straddling slots with fresh young strings after promotion to Old
+    let i = cell 0;
+    while (@i < 1024) {
+        let k = @i;
+        arraySet(a3, k, TripleSlot { tsId: k * 7, tsTag: "t-" + intToStr(k), tsMeta: k ^ 255 });
+        i <- k + 1
+    };
+    let j = cell 0;
+    while (@j < 256) {
+        let k = @j;
+        arraySet(aStr, k, "s-" + intToStr(k));
+        j <- k + 1
+    };
+    let r = cell 0;
+    while (@r < 512) {
+        let k = @r;
+        arraySet(aRes, k, if ((k & 1) == 0) Ok("ok-" + intToStr(k)) else Err(k * 3));
+        r <- k + 1
+    };
+    let w = cell 0;
+    while (@w < 24) {
+        let k = @w;
+        arraySet(aWide, k, makeWide66("head-" + intToStr(k), "tail-" + intToStr(k), k));
+        w <- k + 1
+    };
+
+    let frozen = escFreezeTriple(a3);
+    let ptab = escParTabStr(64);
+    gcCollectMajor();
+
+    let s3 = immArrayGet(frozen, 42).tsTag + "|" + immArrayGet(frozen, 1023).tsTag;
+    let sStr = arrayGet(aStr, 0) + "|" + arrayGet(aStr, 255);
+    let sRes = match (arrayGet(aRes, 100), arrayGet(aRes, 101)) {
+        (Ok(s), Err(n)) -> s + ":" + intToStr(n),
+        _ -> "bad",
+    };
+    let sWide = wide66Check(arrayGet(aWide, 0)) + "|" + wide66Check(arrayGet(aWide, 23));
+    let (ptI, ptS) = immArrayGet(ptab, 63);
+
+    // Compact Int32 std.map control table stress: insert, overwrite, delete, tombstone reuse, rehash, compact, clear, Interner
+    let m: Map String Int = mapWithCapacity(16);
+    let mi = cell 0;
+    while (@mi < 2000) {
+        let k = @mi;
+        mapInsert(m, "k-" + intToStr(k), k * 3);
+        mi <- k + 1
+    };
+    let mr = cell 0;
+    while (@mr < 1500) {
+        let k = @mr;
+        if (!mapRemove(m, "k-" + intToStr(k))) panic("missing key on remove");
+        mr <- k + 1
+    };
+    // Re-insert to trigger tombstone compaction & growth
+    let mj = cell 0;
+    while (@mj < 600) {
+        let k = @mj;
+        mapInsert(m, "r-" + intToStr(k), k + 10000);
+        mj <- k + 1
+    };
+    let mOk = intToStr(mapLen(m)) + "/" + intToStr(vecLen(mapKeys(m))) + "/" + intToStr(vecLen(mapEntries(m)))
+        + "/" + (if (mapContains(m, "k-0")) "BAD" else "OK")
+        + "/" + match mapGet(m, "k-1999") { Some(v) -> intToStr(v), None -> "X" }
+        + "/" + match mapGet(m, "r-599") { Some(v) -> intToStr(v), None -> "X" };
+    mapClear(m);
+    let mClr = intToStr(mapLen(m));
+
+    let pool: Interner = internerNew();
+    let id0 = intern(pool, "alpha");
+    let id1 = intern(pool, "beta");
+    let id0b = intern(pool, "alpha");
+    let poolStr = intToStr(id0) + "," + intToStr(id1) + "," + intToStr(id0b) + "," + intToStr(internerCount(pool)) + "," + internerResolve(pool, id1);
+
+    printLn(s3 + "|" + sStr + "|" + sRes + "|" + sWide + "|" + intToStr(ptI) + ":" + ptS + "|" + mOk + "|" + mClr + "|" + poolStr)
+}
+EOF
+EXPECTED_T69="t-42|t-1023|s-0|s-255|ok-100:303|head-0:tail-0|head-23:tail-23|63:p63|1100/1100/1100/OK/5997/10599|0|0,1,0,2,beta"
+"$GEISHA_BIN" -e -o "$TMP_DIR/t69_exact_array_bitmaps.ll" "$TMP_DIR/t69_exact_array_bitmaps.gsa"
+if grep -q 'call ptr @gc_alloc(' "$TMP_DIR/t69_exact_array_bitmaps.ll"; then
+    echo "FAIL [t69_zero_conservative_gc_alloc]: expected 0 conservative @gc_alloc calls in IR" >&2
+    grep -n 'call ptr @gc_alloc(' "$TMP_DIR/t69_exact_array_bitmaps.ll" >&2
+    exit 1
+fi
+for fn in escArrStr escArrTriple escArrRes escArrWide escFreezeTriple escParTabStr; do
+    if ! awk "/^define .*@${fn}\\(/,/^}/" "$TMP_DIR/t69_exact_array_bitmaps.ll" | grep -q 'call ptr @gc_alloc_typed_array('; then
+        echo "FAIL [t69_typed_alloc_${fn}]: expected ${fn} to allocate via @gc_alloc_typed_array" >&2
+        exit 1
+    fi
+done
+# Verify array typedesc flag+stride encodings: stride 1 (-2147483647), stride 3 (-2147483645), stride 66 (-2147483582)
+for flag_stride in -2147483647 -2147483645 -2147483582; do
+    if ! grep -q "i32 0, i32 ${flag_stride}," "$TMP_DIR/t69_exact_array_bitmaps.ll"; then
+        echo "FAIL [t69_tdesc_flag_${flag_stride}]: missing array typedesc with flag+stride ${flag_stride}" >&2
+        exit 1
+    fi
+done
+"$GEISHA_BIN" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/t69_exact_array_bitmaps$EXE_EXT" "$TMP_DIR/t69_exact_array_bitmaps.gsa"
+assert_eq "t69_exact_array_native" "$EXPECTED_T69" "$("$TMP_DIR/t69_exact_array_bitmaps$EXE_EXT")"
+assert_eq "t69_exact_array_gc_stress" "$EXPECTED_T69" "$(GEISHA_GC_STRESS=1 GEISHA_GC_POISON=1 GEISHA_GC_VERIFY_WB=1 "$TMP_DIR/t69_exact_array_bitmaps$EXE_EXT")"
+if command -v node >/dev/null 2>&1; then
+    cat > "$TMP_DIR/t69_map_portable.gsa" << 'EOF'
+use std.option.{Some, None}
+use std.str.intToStr
+use std.map.{Map, mapNew, mapInsert, mapGet, mapRemove, mapLen, mapContains, mapKeys, internerNew, intern, internerResolve}
+use std.vec.{vecLen}
+
+def main(): Void = {
+    let m: Map String Int = mapNew();
+    let i = cell 0;
+    while (@i < 300) {
+        let k = @i;
+        mapInsert(m, "k" + intToStr(k), k * 2);
+        i <- k + 1
+    };
+    let j = cell 0;
+    while (@j < 200) {
+        let k = @j;
+        let _ = mapRemove(m, "k" + intToStr(k));
+        j <- k + 1
+    };
+    mapInsert(m, "k50", 999);
+    let p = internerNew();
+    let a = intern(p, "x");
+    let b = intern(p, "y");
+    let c = intern(p, "x");
+    let v50 = match mapGet(m, "k50") { Some(v) -> v, None -> -1 };
+    let v299 = match mapGet(m, "k299") { Some(v) -> v, None -> -1 };
+    printLn(intToStr(mapLen(m)) + "|" + intToStr(vecLen(mapKeys(m))) + "|" + (if (mapContains(m, "k0")) "B" else "G") + "|" + intToStr(v50) + "|" + intToStr(v299) + "|" + intToStr(a) + intToStr(b) + intToStr(c) + internerResolve(p, b))
+}
+EOF
+    "$GEISHA_BIN" --target js -o "$TMP_DIR/t69_map_portable.mjs" "$TMP_DIR/t69_map_portable.gsa"
+    assert_eq "t69_map_i32_js" "101|101|G|999|598|010y" "$(node "$TMP_DIR/t69_map_portable.mjs")"
+    "$GEISHA_BIN" --target wasm-gc -o "$TMP_DIR/t69_map_portable_wgc.wasm" "$TMP_DIR/t69_map_portable.gsa"
+    assert_eq "t69_map_i32_wasmgc" "101|101|G|999|598|010y" "$(node "$TMP_DIR/t69_map_portable_wgc.mjs")"
 fi
 PASS=$((PASS + 1))
 
