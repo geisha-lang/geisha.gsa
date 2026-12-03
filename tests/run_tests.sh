@@ -2985,18 +2985,24 @@ if "$GEISHA_BIN" check "$TMP_DIR/t34b_i64_not_i32.gsa" >/dev/null 2>&1; then
 fi
 
 # Astra PR #119 regressions:
-# (a) Entry `type Int = Bool` must not capture built-in `Int64` (direct or via generic alias) in another module
+# (a) Entry `type Int = Bool` must not capture built-in `Int64` (direct, generic alias, or instance method) in another module
 SHADOW_I64_DIR="$TMP_DIR/t34b_int_shadow_mod"
 mkdir -p "$SHADOW_I64_DIR"
 cat > "$SHADOW_I64_DIR/library.gsa" << 'EOF'
 pub type Identity a = a
+pub concept Check a {
+    def passes(x: a): Bool
+}
+pub instance Check Int64 {
+    def passes(x) = x == 10i64
+}
 pub def isTen(x: Int64): Bool = x == 10i64
 pub def keep(v: Identity Int64): Identity Int64 = v
 EOF
 cat > "$SHADOW_I64_DIR/main.gsa" << 'EOF'
-use library.{isTen, keep}
+use library.{isTen, keep, passes}
 type Int = Bool
-def main(): Void = printLn(if (isTen(keep(10i64))) "pass" else "fail")
+def main(): Void = printLn(if (isTen(keep(10i64)) && passes(10i64)) "pass" else "fail")
 EOF
 "$GEISHA_BIN" --src-root "$SHADOW_I64_DIR" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/t34b_int_shadow$EXE_EXT" "$SHADOW_I64_DIR/main.gsa"
 assert_eq "int64_not_captured_by_user_type_int" "pass" "$("$TMP_DIR/t34b_int_shadow$EXE_EXT")"
@@ -3007,6 +3013,23 @@ def main(): Void = { let _ = keep(true); () }
 EOF
 if "$GEISHA_BIN" check --src-root "$SHADOW_I64_DIR" "$SHADOW_I64_DIR/main_bad.gsa" >/dev/null 2>&1; then
     echo "FAIL [int64_generic_alias_reject_bool]: expected keep(true) to fail when entry defines type Int = Bool" >&2
+    exit 1
+fi
+cat > "$SHADOW_I64_DIR/library_bad_inst.gsa" << 'EOF'
+pub concept CheckBad a {
+    def passesBad(x: a): Bool
+}
+pub instance CheckBad Int64 {
+    def passesBad(x) = if (x) true else false
+}
+EOF
+cat > "$SHADOW_I64_DIR/main_bad_inst.gsa" << 'EOF'
+use library_bad_inst.passesBad
+type Int = Bool
+def main(): Void = { let _ = passesBad(10i64); () }
+EOF
+if "$GEISHA_BIN" check --src-root "$SHADOW_I64_DIR" "$SHADOW_I64_DIR/main_bad_inst.gsa" >/dev/null 2>&1; then
+    echo "FAIL [int64_instance_method_reject_bool]: expected instance CheckBad Int64 with if (x) to fail when entry defines type Int = Bool" >&2
     exit 1
 fi
 
@@ -3052,6 +3075,16 @@ if [ -z "$EXE_EXT" ]; then
     T34B_LINK_CHK=$(GEISHA_HOME="$TMP_DIR/t34b_ghome_link" "$GEISHA_BIN" check --pkg "dep=$T34B_HOME_REAL/cache/p/dep-0.1.0-abc/src" "$TMP_DIR/t34b_user_proj/main.gsa" 2>&1)
     if echo "$T34B_LINK_CHK" | grep -q "warning\[deprecated\]"; then
         echo "FAIL [geisha_home_symlink_cache_suppress]: symlink GEISHA_HOME should suppress cached dep warning, got: $T34B_LINK_CHK" >&2
+        exit 1
+    fi
+    T34B_BS_DIR="$T34B_HOME_REAL/cache/p\\local"
+    mkdir -p "$T34B_BS_DIR"
+    cat > "$T34B_BS_DIR/warn.gsa" << 'EOF'
+def main(): Void = { let _ = bitNot64(1); () }
+EOF
+    T34B_BS_CHK=$(GEISHA_HOME="$T34B_HOME_REAL" "$GEISHA_BIN" check "$T34B_BS_DIR/warn.gsa" 2>&1)
+    if ! echo "$T34B_BS_CHK" | grep -q "'bitNot64' is deprecated"; then
+        echo "FAIL [posix_backslash_dir_still_warns]: POSIX dir p\\local must still warn, got: $T34B_BS_CHK" >&2
         exit 1
     fi
 fi
