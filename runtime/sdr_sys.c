@@ -168,7 +168,7 @@ void *sdr_sys_fopen(const char *path, const char *mode)
 int32_t sdr_sys_remove(const char *path)
 {
     if (path == NULL || path[0] == '\0') return -1;
-    return (remove(path) == 0) ? 0 : -1;
+    return (unlink(path) == 0) ? 0 : -1;
 }
 
 int32_t sdr_sys_file_exists(const char *path)

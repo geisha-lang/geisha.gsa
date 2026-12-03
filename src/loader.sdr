@@ -18,7 +18,7 @@ use std.bytes.{bytesNew, bytesPushByte, bytesPushStr, bytesToString}
 use std.vec.{Vec, vecNew, vecPush, vecLen, vecGetOr}
 use sys.fs.{fileExists, readFile}
 use sys.ffi.{toString as ptrToString}
-use std.char.isUpperByte
+use std.str.isUpperByte
 use ast.{
     Span, Visibility, VisPublic, isPublicVis,
     Type, TyCon, headTypeConName,
@@ -43,7 +43,7 @@ use ast.{
 }
 use parser.{parseFileModuleInFile, defContainsTry, desugarTryInDef}
 use infer.preludePrimSpecs
-use diag.{diagRegisterFile, diagRegisterBuiltinStdlibFile, diagEmitWarn}
+use diag.{diagRegisterFile, diagRegisterBuiltinStdlibFile, diagEmitWarn, diagGetFile, formatSpanWarnHint}
 use stdlib_bundle.builtinModuleSource
 
 pub data PkgSpec {
@@ -464,7 +464,7 @@ def collectCandidateModPathsFromMod(m: LoadedMod): List (List String) = {
         let (_, u) = entry;
         match u {
             UseMulti(p, _) -> pushCand(p),
-            UseGlob(p) -> pushCand(p),
+            UseGlob(p, _) -> pushCand(p),
             UseSingle(p, _) -> {
                 if (listLen(p) >= 2) pushCand(listInit(p));
                 pushCand(p)
@@ -792,9 +792,26 @@ def topoVisit(
     }
 }
 
+def deprecatedStdlibModuleHint(modKey: String): Option (String, String) =
+    if (modKey == "std.task" || modKey == "std.sync" || modKey == "std.actor") {
+        Some(("module '" + modKey + "' is deprecated", "use 'std.conc' instead"))
+    } else if (modKey == "std.char") {
+        Some(("module 'std.char' is deprecated", "use 'std.str' instead"))
+    } else if (modKey == "std.len") {
+        Some(("module 'std.len' is deprecated", "use 'std.control' instead"))
+    } else None
+
+def isDepModSuppressed(curModOwner: String, spOpt: Option Span): Bool =
+    curModOwner != ""
+    || match spOpt {
+        Some(sp) -> match diagGetFile(sp.fileId) { Some(sf) -> sf.sfIsBuiltinStdlib, None -> false },
+        None -> false,
+    }
+
 def resolveModuleImports(
     imports: List (Visibility, UseItem),
     curPkg: PkgSpec,
+    curModOwner: String,
     curMod: String,
     cache: Map String LoadedMod,
     legacyLibRoots: Map String Bool,
@@ -803,20 +820,47 @@ def resolveModuleImports(
 ): Result (List (String, String, Bool), List (String, String)) String = {
     let mappingsRev: Cell (List (String, String, Bool)) = cell Nil;
     let modAliasesRev: Cell (List (String, String)) = cell Nil;
+    let warnedMods: Map String Bool = mapNew();
+    let maybeWarnDepMod = (modKey: String, spOpt: Option Span) -> {
+        let isBuiltinTarget = match mapGet(cache, modKey) {
+            Some(tm) -> tm.pkgOwner == "__stdlib",
+            None -> false,
+        };
+        if (isBuiltinTarget && !isDepModSuppressed(curModOwner, spOpt) && !mapContains(warnedMods, modKey)) {
+            match deprecatedStdlibModuleHint(modKey) {
+                Some((msg, hint)) -> {
+                    mapInsert(warnedMods, modKey, true);
+                    match spOpt {
+                        Some(sp) -> diagEmitWarn(formatSpanWarnHint("deprecated", sp, msg, hint)),
+                        None -> diagEmitWarn("warning[deprecated]: " + msg + "\n  hint: " + hint),
+                    }
+                },
+                None -> (),
+            }
+        }
+    };
 
-    let resolveSingleOrAlias = (path: List String, localName: String, forceViaAlias: Bool) -> {
+    let resolveSingleOrAlias = (path: List String, localName: String, forceViaAlias: Bool, sp: Span) -> {
         let modSegs = listInit(path);
         let itemName = listLastOr(path, "");
         let modStr = strJoin(modSegs, ".");
         match lookupScopedItem(curPkg, curMod, modSegs, itemName, cache, legacyLibRoots, avail) {
             Some(info) ->
                 if (info.isPublic || info.definedInMod == curMod) {
+                    match translateModSegsForPkg(curPkg, curMod, modSegs, cache, legacyLibRoots) {
+                        Some(canonMod) -> maybeWarnDepMod(canonMod, Some(sp)),
+                        None -> (),
+                    };
                     let viaAl = forceViaAlias || info.viaExplicitAlias;
                     mappingsRev <- Cons((localName, info.qualifiedName, viaAl), @mappingsRev);
                     Ok(())
                 } else Err("cannot import private item '" + itemName + "' from module '" + modStr + "'"),
             None -> match translateModSegsForPkg(curPkg, curMod, path, cache, legacyLibRoots) {
-                Some(canonMod) -> { modAliasesRev <- Cons((localName, canonMod), @modAliasesRev); Ok(()) },
+                Some(canonMod) -> {
+                    maybeWarnDepMod(canonMod, Some(sp));
+                    modAliasesRev <- Cons((localName, canonMod), @modAliasesRev);
+                    Ok(())
+                },
                 None -> Err("item '" + itemName + "' not found in module '" + modStr + "'"),
             },
         }
@@ -825,31 +869,36 @@ def resolveModuleImports(
     tryForEach(imports, entry -> {
         let (_, u) = entry;
         match u {
-            UseSingle(path, _) -> resolveSingleOrAlias(path, listLastOr(path, ""), false),
-            UseAlias(path, alias, _) -> resolveSingleOrAlias(path, alias, true),
+            UseSingle(path, sp) -> resolveSingleOrAlias(path, listLastOr(path, ""), false, sp),
+            UseAlias(path, alias, sp) -> resolveSingleOrAlias(path, alias, true, sp),
             UseMulti(basePath, specs) -> {
                 let baseStr = strJoin(basePath, ".");
                 match translateModSegsForPkg(curPkg, curMod, basePath, cache, legacyLibRoots) {
                     None -> Err("module '" + baseStr + "' not found or not declared in [deps]"),
-                    Some(canonBase) -> tryForEach(specs, (sp: UseSpec) -> {
-                        let fullKey = joinKeyPrefix(canonBase, sp.orig);
-                        match mapGet(avail, fullKey) {
-                            Some(info) ->
-                                if (info.isPublic || info.definedInMod == curMod) {
-                                    let viaAl = match sp.alias { Some(_) -> true, None -> info.viaExplicitAlias };
-                                    mappingsRev <- Cons((useSpecLocalName(sp), info.qualifiedName, viaAl), @mappingsRev);
-                                    Ok(())
-                                } else Err("cannot import private item '" + sp.orig + "' from module '" + baseStr + "'"),
-                            None -> Err("item '" + sp.orig + "' not found in module '" + baseStr + "'"),
-                        }
-                    }),
+                    Some(canonBase) -> {
+                        let firstSp = match specs { Cons(s0, _) -> Some(s0.origSpan), Nil -> None };
+                        maybeWarnDepMod(canonBase, firstSp);
+                        tryForEach(specs, (sp: UseSpec) -> {
+                            let fullKey = joinKeyPrefix(canonBase, sp.orig);
+                            match mapGet(avail, fullKey) {
+                                Some(info) ->
+                                    if (info.isPublic || info.definedInMod == curMod) {
+                                        let viaAl = match sp.alias { Some(_) -> true, None -> info.viaExplicitAlias };
+                                        mappingsRev <- Cons((useSpecLocalName(sp), info.qualifiedName, viaAl), @mappingsRev);
+                                        Ok(())
+                                    } else Err("cannot import private item '" + sp.orig + "' from module '" + baseStr + "'"),
+                                None -> Err("item '" + sp.orig + "' not found in module '" + baseStr + "'"),
+                            }
+                        })
+                    },
                 }
             },
-            UseGlob(basePath) -> {
+            UseGlob(basePath, starSp) -> {
                 let baseStr = strJoin(basePath, ".");
                 match translateModSegsForPkg(curPkg, curMod, basePath, cache, legacyLibRoots) {
                     None -> Err("module '" + baseStr + "' not found or not declared in [deps]"),
                     Some(canonBase) -> {
+                        maybeWarnDepMod(canonBase, Some(starSp));
                         let pref = if (canonBase == "") "" else canonBase + ".";
                         forEach(allExportKeys, k -> {
                             if (pref == "") {
@@ -1477,15 +1526,26 @@ if (ck != mk && mapContains(cache, ck)) deps <- addUniqueStr(@deps, ck)
         mapInsert(modOwnCtors, mk, listRev(@ownCRev))
     });
 
-    if (mapContains(cache, "std.sync")) {
+    let isBuiltinStdlibMod = (k: String) -> match mapGet(cache, k) {
+        Some(m) -> m.pkgOwner == "__stdlib",
+        None -> false,
+    };
+    if (isBuiltinStdlibMod("std.conc")) {
+        registerExport(avail, allExportKeys, "std.conc.AtomicInt", MkNameInfo { qualifiedName: "AtomicInt", isPublic: true, definedInMod: "std.conc", viaExplicitAlias: false });
+        registerExport(avail, allExportKeys, "std.conc.MVar", MkNameInfo { qualifiedName: "MVar", isPublic: true, definedInMod: "std.conc", viaExplicitAlias: false });
+        registerExport(avail, allExportKeys, "std.conc.Chan", MkNameInfo { qualifiedName: "Chan", isPublic: true, definedInMod: "std.conc", viaExplicitAlias: false });
+        registerExport(avail, allExportKeys, "std.conc.Task", MkNameInfo { qualifiedName: "Task", isPublic: true, definedInMod: "std.conc", viaExplicitAlias: false });
+        registerExport(avail, allExportKeys, "std.conc.Actor", MkNameInfo { qualifiedName: "Actor", isPublic: true, definedInMod: "std.conc", viaExplicitAlias: false })
+    };
+    if (isBuiltinStdlibMod("std.sync")) {
         registerExport(avail, allExportKeys, "std.sync.AtomicInt", MkNameInfo { qualifiedName: "AtomicInt", isPublic: true, definedInMod: "std.sync", viaExplicitAlias: false });
         registerExport(avail, allExportKeys, "std.sync.MVar", MkNameInfo { qualifiedName: "MVar", isPublic: true, definedInMod: "std.sync", viaExplicitAlias: false });
         registerExport(avail, allExportKeys, "std.sync.Chan", MkNameInfo { qualifiedName: "Chan", isPublic: true, definedInMod: "std.sync", viaExplicitAlias: false })
     };
-    if (mapContains(cache, "std.task")) {
+    if (isBuiltinStdlibMod("std.task")) {
         registerExport(avail, allExportKeys, "std.task.Task", MkNameInfo { qualifiedName: "Task", isPublic: true, definedInMod: "std.task", viaExplicitAlias: false })
     };
-    if (mapContains(cache, "std.actor")) {
+    if (isBuiltinStdlibMod("std.actor")) {
         registerExport(avail, allExportKeys, "std.actor.Actor", MkNameInfo { qualifiedName: "Actor", isPublic: true, definedInMod: "std.actor", viaExplicitAlias: false })
     };
 
@@ -1500,7 +1560,7 @@ if (ck != mk && mapContains(cache, ck)) deps <- addUniqueStr(@deps, ck)
                 Some(p) -> p,
                 None -> fallbackRoot,
             };
-            let (impPairs, modAliasPairs) = resolveModuleImports(m.imports, curPkg, pref, cache, legacyLibRoots, avail, allExportKeys)?;
+            let (impPairs, modAliasPairs) = resolveModuleImports(m.imports, curPkg, m.pkgOwner, pref, cache, legacyLibRoots, avail, allExportKeys)?;
             let imapLookup: Map String (String, Bool) = mapNew();
             forEach(impPairs, entry -> { let (ln, qn, viaAl) = entry; mapInsert(imapLookup, ln, (qn, viaAl)) });
 
@@ -1527,7 +1587,7 @@ if (ck != mk && mapContains(cache, ck)) deps <- addUniqueStr(@deps, ck)
                             None -> (),
                         }
                     }),
-                    UseGlob(_) -> forEach(impPairs, ip -> {
+                    UseGlob(_, _) -> forEach(impPairs, ip -> {
                         let (ln, tq, viaAl) = ip;
                         let ek = joinKeyPrefix(pref, ln);
                         if (!mapContains(avail, ek)) {

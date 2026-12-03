@@ -1,0 +1,244 @@
+/// Structured concurrency, synchronization primitives, and thread-pinned actors (`std.conc`).
+///
+/// Consolidates multicore futures & data-parallel combinators (`Task`), shared-memory
+/// synchronization (`AtomicInt`, `MVar`, `Chan`), and sequential mailbox actors (`Actor`).
+
+use std.option.{Option, Some, None}
+use std.list.{listLen, listRev, listAppend, listMap}
+
+// ============================================================================
+// Multicore Futures & Data-Parallel Combinators (`Task a`)
+// ============================================================================
+
+/// Spawn `f` on the worker pool and return a `Task a` future.
+pub def spawn(f: () -> a): Task a = __concTaskSpawn(f)
+
+/// Block until task `t` finishes and return its result.
+pub def await(t: Task a): a = __concTaskAwait(t)
+
+/// Non-blocking check returning `true` if task `t` has completed.
+pub def isReady(t: Task a): Bool = __concTaskIsReady(t)
+
+/// Return the number of logical CPU cores available to the runtime.
+pub def numCpu(): Int = __concNumCpu()
+
+/// Run `f` and `g` concurrently and return `(f(), g())`.
+pub def par(f: () -> a, g: () -> b): (a, b) = {
+    let rightTask = spawn(g);
+    let leftVal = f();
+    let rightVal = await(rightTask);
+    (leftVal, rightVal)
+}
+
+/// Await every task in `tasks` in order and collect their results.
+pub def waitAll(tasks: List (Task a)): List a = listMap(tasks, (t) -> await(t))
+
+/// Apply `f` to every element of `xs` in parallel and collect results in order.
+pub def parMap(xs: List a, f: a -> b): List b =
+    waitAll(listMap(xs, (x) -> spawn(() -> f(x))))
+
+verified def fillTaskArray(ts: List (Task a), arr: MutArray (Task a), idx: Int): Void = match ts {
+    Nil -> (),
+    Cons(t, rest) ->
+        if (idx >= 0 && idx < arrayLen(arr)) {
+            arraySet(arr, idx, t);
+            if (idx < 2147483647) fillTaskArray(rest, arr, idx + 1) else ()
+        } else (),
+}
+
+def partitionReady(
+    ts: List (Task a),
+    readyAcc: List (Task a),
+    pendingAcc: List (Task a)
+): (List (Task a), List (Task a)) = match ts {
+    Nil -> (listRev(readyAcc), listRev(pendingAcc)),
+    Cons(t, rest) ->
+        if (isReady(t)) partitionReady(rest, Cons(t, readyAcc), pendingAcc)
+        else partitionReady(rest, readyAcc, Cons(t, pendingAcc)),
+}
+
+/// Wait until at least `count` tasks complete or `timeoutMs` elapses, returning `(ready, pending)`.
+pub def waitAny(
+    tasks: List (Task a),
+    count: Int,
+    timeoutMs: Int
+): (List (Task a), List (Task a)) = match tasks {
+    Nil -> (Nil, Nil),
+    Cons(first, _) -> {
+        let n = listLen(tasks);
+        if (n <= 0) (Nil, Nil)
+        else {
+            let arr = arrayNew(n, first);
+            fillTaskArray(tasks, arr, 0);
+            __concTaskWaitAny(arr, count, timeoutMs);
+            partitionReady(tasks, Nil, Nil)
+        }
+    },
+}
+
+def runChunk(lo: Int, hi: Int, f: Int -> Void): Void = {
+    let i = cell lo;
+    while (@i < hi) {
+        let cur = @i;
+        f(cur);
+        i <- cur + 1
+    }
+}
+
+def spawnChunks(
+    start: Int,
+    end: Int,
+    step: Int,
+    f: Int -> Void,
+    acc: List (Task Void)
+): List (Task Void) =
+    if (start >= end) acc
+    else {
+        let next = if (start + step > end) end else start + step;
+        let t = spawn(() -> runChunk(start, next, f));
+        spawnChunks(next, end, step, f, Cons(t, acc))
+    }
+
+/// Execute `f(i)` in parallel across `[start, end)` chunked across available CPU cores.
+pub def parFor(start: Int, end: Int, f: Int -> Void): Void = {
+    let total = end - start;
+    if (total <= 0) ()
+    else {
+        let rawCpu = numCpu();
+        let workers = if (rawCpu <= 0) 1 else rawCpu;
+        let step = if (total <= workers) 1 else (total + workers - 1) / workers;
+        let tasks = spawnChunks(start, end, step, f, Nil);
+        let _ = waitAll(tasks);
+        ()
+    }
+}
+
+def mapChunk(lo: Int, hi: Int, f: Int -> a): List a = {
+    let acc = cell Nil;
+    let i = cell (hi - 1);
+    while (@i >= lo) {
+        let cur = @i;
+        acc <- Cons(f(cur), @acc);
+        i <- cur - 1
+    };
+    @acc
+}
+
+def spawnRangeChunks(
+    start: Int,
+    end: Int,
+    step: Int,
+    f: Int -> a,
+    acc: List (Task (List a))
+): List (Task (List a)) =
+    if (start >= end) listRev(acc)
+    else {
+        let next = if (start + step > end) end else start + step;
+        let t = spawn(() -> mapChunk(start, next, f));
+        spawnRangeChunks(next, end, step, f, Cons(t, acc))
+    }
+
+verified def concatChunkLists(chunks: List (List a)): List a = match chunks {
+    Nil -> Nil,
+    Cons(c, rest) -> listAppend(c, concatChunkLists(rest)),
+}
+
+/// Evaluate `f(i)` in parallel across `[start, end)` and return the ordered `List a`.
+pub def parRange(start: Int, end: Int, f: Int -> a): List a = {
+    let total = end - start;
+    if (total <= 0) Nil
+    else {
+        let rawCpu = numCpu();
+        let workers = if (rawCpu <= 0) 1 else rawCpu;
+        let step = if (total <= workers) 1 else (total + workers - 1) / workers;
+        let tasks = spawnRangeChunks(start, end, step, f, Nil);
+        concatChunkLists(waitAll(tasks))
+    }
+}
+
+// ============================================================================
+// Shared-Memory Synchronization (`AtomicInt`, `MVar a`, `Chan a`)
+// ============================================================================
+
+/// Allocate a sequentially-consistent atomic integer initialized to `init`.
+pub def atomicNew(init: Int): AtomicInt = __concAtomicNew(init)
+
+/// Atomically load the current value of `a`.
+pub def atomicLoad(a: AtomicInt): Int = __concAtomicLoad(a)
+
+/// Atomically store `val` into `a`.
+pub def atomicStore(a: AtomicInt, val: Int): Void = __concAtomicStore(a, val)
+
+/// Atomically add `delta` to `a` and return the previous value.
+pub def atomicAdd(a: AtomicInt, delta: Int): Int = __concAtomicAdd(a, delta)
+
+/// Atomically compare `a` with `expected` and swap to `desired`, returning `true` on success.
+pub def atomicCas(a: AtomicInt, expected: Int, desired: Int): Bool =
+    __concAtomicCas(a, expected, desired)
+
+/// Create a full `MVar a` containing `init`.
+pub def mvarNew(init: a): MVar a = __concMVarNew(init)
+
+/// Create an empty `MVar a`.
+pub def mvarEmpty(): MVar a = __concMVarEmpty()
+
+/// Block until `m` is full, remove and return its value.
+pub def mvarTake(m: MVar a): a = __concMVarTake(m)
+
+/// Block until `m` is empty, then store `val`.
+pub def mvarPut(m: MVar a, val: a): Void = __concMVarPut(m, val)
+
+/// Block until `m` is full and read its value without emptying it.
+pub def mvarRead(m: MVar a): a = __concMVarRead(m)
+
+/// Non-blocking take from `m`, returning `None` if empty.
+pub def mvarTryTake(m: MVar a): Option a = match __concMVarTryTake(m) {
+    (ok, val) -> if (ok) Some(val) else None,
+}
+
+/// Create a bounded MPMC channel with buffer capacity `capacity` (`0` = unbounded).
+pub def chanNew(capacity: Int): Chan a = __concChanNew(capacity)
+
+/// Create an unbounded MPMC channel.
+pub def chanUnbounded(): Chan a = __concChanNew(0)
+
+/// Send `val` on `ch`, returning `false` if `ch` is closed.
+pub def chanSend(ch: Chan a, val: a): Bool = __concChanSend(ch, val)
+
+/// Block until a value is available on `ch`, returning `None` once closed and drained.
+pub def chanRecv(ch: Chan a): Option a = match __concChanRecv(ch) {
+    (ok, val) -> if (ok) Some(val) else None,
+}
+
+/// Non-blocking receive from `ch`.
+pub def chanTryRecv(ch: Chan a): Option a = match __concChanTryRecv(ch) {
+    (ok, val) -> if (ok) Some(val) else None,
+}
+
+/// Close channel `ch`, waking any blocked receivers.
+pub def chanClose(ch: Chan a): Void = __concChanClose(ch)
+
+/// Return `true` if channel `ch` has been closed.
+pub def chanIsClosed(ch: Chan a): Bool = __concChanIsClosed(ch)
+
+// ============================================================================
+// Thread-Pinned Sequential Actors (`Actor s`)
+// ============================================================================
+
+/// Spawn a dedicated-thread sequential actor initialized by `init()`.
+pub def actorSpawn(init: () -> s): Actor s = __concActorSpawn(init)
+
+/// Enqueue a request `handler` on `actor` and return a `Task r` for its reply.
+pub def actorCall(actor: Actor s, handler: s -> r): Task r =
+    __concActorCall(actor, handler)
+
+/// Synchronously run `handler` on `actor` and await its reply.
+pub def actorAsk(actor: Actor s, handler: s -> r): r =
+    await(__concActorCall(actor, handler))
+
+/// Enqueue a fire-and-forget message `handler` on `actor`.
+pub def actorSend(actor: Actor s, handler: s -> Void): Void =
+    __concActorSend(actor, handler)
+
+/// Signal `actor` to stop after draining pending mailbox messages.
+pub def actorStop(actor: Actor s): Void = __concActorStop(actor)

@@ -97,7 +97,7 @@ def check_cli_coverage(errors: list[str]) -> None:
             errors.append(f"CLI subcommand `sidra {sc}` is not documented in AGENT_GUIDE.md.")
 
 
-MAX_PRELUDE_PRIMS = 219
+MAX_PRELUDE_PRIMS = 223
 MAX_ACTIVE_PRELUDE_PRIMS = 34
 
 
@@ -137,6 +137,83 @@ def check_stdlib_opaque(errors: list[str]) -> None:
                 errors.append(
                     f"{rel}: `pub data {name}` exposes internal mutable/raw field (`Cell`/`Ptr`/`MutArray`); "
                     "declare it `pub opaque data`."
+                )
+
+
+def _iter_sidra_ident_tokens(text: str):
+    """Lexical scanner mirroring src/lexer.sdr: yields (lineno, word) outside comments & string/char literals."""
+    i = 0
+    n = len(text)
+    lineno = 1
+    if text.startswith("#!"):
+        nl = text.find("\n")
+        i = n if nl < 0 else nl
+    while i < n:
+        ch = text[i]
+        if ch == "\n":
+            lineno += 1
+            i += 1
+        elif ch == "/" and i + 1 < n and text[i + 1] == "/":
+            i += 2
+            while i < n and text[i] != "\n":
+                i += 1
+        elif ch == "/" and i + 1 < n and text[i + 1] == "*":
+            i += 2
+            while i + 1 < n:
+                if text[i] == "\n":
+                    lineno += 1
+                if text[i] == "*" and text[i + 1] == "/":
+                    i += 2
+                    break
+                i += 1
+            else:
+                i = n
+        elif ch == '"':
+            i += 1
+            while i < n:
+                c = text[i]
+                if c == "\\" and i + 1 < n:
+                    if text[i + 1] == "\n":
+                        lineno += 1
+                    i += 2
+                elif c == '"':
+                    i += 1
+                    break
+                else:
+                    if c == "\n":
+                        lineno += 1
+                    i += 1
+        elif ch == "'":
+            # Mirror src/lexer.sdr fixed-length Char literal rules: `'\\x'` (4) or `'x'` incl. `'''` (3).
+            if i + 3 < n and text[i + 1] == "\\" and text[i + 3] == "'":
+                if text[i + 2] == "\n":
+                    lineno += 1
+                i += 4
+            elif i + 2 < n and text[i + 2] == "'":
+                if text[i + 1] == "\n":
+                    lineno += 1
+                i += 3
+            else:
+                i += 1
+        elif ("A" <= ch <= "Z") or ("a" <= ch <= "z") or ch == "_":
+            start = i
+            i += 1
+            while i < n and (("A" <= text[i] <= "Z") or ("a" <= text[i] <= "z") or ("0" <= text[i] <= "9") or text[i] == "_"):
+                i += 1
+            yield lineno, text[start:i]
+        else:
+            i += 1
+
+
+def check_no_extern_in_std(errors: list[str]) -> None:
+    for path in sorted((gen_stdlib.STDLIB_DIR / "std").glob("*.sdr")):
+        text = path.read_text(encoding="utf-8")
+        for lineno, word in _iter_sidra_ident_tokens(text):
+            if word == "extern":
+                rel = path.relative_to(ROOT).as_posix() if path.is_relative_to(ROOT) else path.as_posix()
+                errors.append(
+                    f"{rel}:{lineno}: `extern` declaration forbidden in portable `std.*`; "
+                    "route platform/runtime calls through `sys.*` or an internal `__*` compiler intrinsic."
                 )
 
 
@@ -198,6 +275,7 @@ def main() -> int:
     check_cli_coverage(errors)
     check_prelude_ceiling(errors)
     check_stdlib_opaque(errors)
+    check_no_extern_in_std(errors)
     check_no_raw_byte_errors(errors)
     if args.diff:
         check_diff_guard(args.diff, errors)
