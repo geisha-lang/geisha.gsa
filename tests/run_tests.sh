@@ -15261,6 +15261,59 @@ if command -v node >/dev/null 2>&1; then
 fi
 PASS=$((PASS + 1))
 
+# `forall` return type followed by dotted contract clauses (`requires flag.enabled` / `ensures` / HKT `forall a`)
+cat > "$TMP_DIR/t67_forall_dotted_contract.gsa" << 'EOF'
+use std.str.intToStr
+
+data Flag { enabled: Bool }
+
+pub def keepFlag(x: forall, flag: Flag): forall
+    requires flag.enabled
+= x
+
+pub def keepFlagHkt(x: forall a, flag: Flag): forall a
+    requires flag.enabled
+= x
+
+def main(): Void = {
+    let a = keepFlag(7, Flag { enabled: true });
+    let b = match keepFlagHkt(Some(5), Flag { enabled: true }) { Some(n) -> n, None -> 0 };
+    printLn(intToStr(a + b))
+}
+EOF
+"$GEISHA_BIN" check "$TMP_DIR/t67_forall_dotted_contract.gsa" >/dev/null
+T67_FDOC="$("$GEISHA_BIN" doc --all "$TMP_DIR/t67_forall_dotted_contract.gsa")"
+if ! printf '%s' "$T67_FDOC" | grep -q "def keepFlag(x: forall, flag: Flag): forall"; then
+    echo "FAIL [stage4_forall_dotted_contract_doc]: keepFlag return type corrupted in geisha doc: $T67_FDOC" >&2
+    exit 1
+fi
+"$GEISHA_BIN" --contracts=check --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/t67_forall_dotted_contract$EXE_EXT" "$TMP_DIR/t67_forall_dotted_contract.gsa"
+assert_eq "stage4_forall_dotted_contract_ok" "12" "$("$TMP_DIR/t67_forall_dotted_contract$EXE_EXT")"
+
+cat > "$TMP_DIR/t67_forall_dotted_contract_fail.gsa" << 'EOF'
+data Flag { enabled: Bool }
+
+def keepFlag(x: forall, flag: Flag): forall
+    requires flag.enabled
+= x
+
+def main(): Void = {
+    let _ = keepFlag(7, Flag { enabled: false });
+    ()
+}
+EOF
+"$GEISHA_BIN" --contracts=check --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/t67_forall_dotted_contract_fail$EXE_EXT" "$TMP_DIR/t67_forall_dotted_contract_fail.gsa"
+set +e
+T67_FFAIL_OUT="$("$TMP_DIR/t67_forall_dotted_contract_fail$EXE_EXT" 2>&1)"
+T67_FFAIL_RC=$?
+set -e
+if [ "$T67_FFAIL_RC" -eq 0 ] || ! printf '%s' "$T67_FFAIL_OUT" | grep -q "requires violated"; then
+    echo "FAIL [stage4_forall_dotted_contract_violated]: expected requires violated, got rc=$T67_FFAIL_RC: $T67_FFAIL_OUT" >&2
+    exit 1
+fi
+echo "PASS [stage4_forall_dotted_contract]: forall return type + dotted requires clause verified"
+PASS=$((PASS + 1))
+
 # `simdLoadStrTail` upper-bounds check must trap cleanly on out-of-bounds short and full tails across all backends
 for oob_case in "short|2|2" "full|0|16"; do
     oob_tag="${oob_case%%|*}"

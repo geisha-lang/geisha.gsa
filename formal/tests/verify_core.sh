@@ -1342,17 +1342,29 @@ EOF
 "$TMP_DIR/user_arena_adt"
 "$CHECKER_BIN" "$TMP_DIR/user_arena_adt.gscore"
 
-cat > "$TMP_DIR/retired_arena_atom.gscore" << 'EOF'
-(core-module 1
-  (decls)
+cat > "$TMP_DIR/retired_arena_baseline_int.gscore" << 'EOF'
+(program
+  (adts)
   (externs)
-  (globals)
-  (defs
-    (def "f" () ((x arena)) arena (var x))))
+  (funs
+    (fun "f" (("x" int)) int (var "x"))))
 EOF
-if "$CHECKER_BIN" "$TMP_DIR/retired_arena_atom.gscore" >/dev/null 2>&1; then
-    echo "FAIL [retired_arena_atom]: Lean geisha-check should reject retired 'arena' Core type atom" >&2
+"$CHECKER_BIN" "$TMP_DIR/retired_arena_baseline_int.gscore"
+
+cat > "$TMP_DIR/retired_arena_atom.gscore" << 'EOF'
+(program
+  (adts)
+  (externs)
+  (funs
+    (fun "f" (("x" arena)) arena (var "x"))))
+EOF
+set +e
+ARENA_ATOM_ERR="$("$CHECKER_BIN" "$TMP_DIR/retired_arena_atom.gscore" 2>&1)"
+ARENA_ATOM_RC=$?
+set -e
+if [ "$ARENA_ATOM_RC" -eq 0 ] || ! printf '%s' "$ARENA_ATOM_ERR" | grep -q "invalid type"; then
+    echo "FAIL [retired_arena_atom]: Lean geisha-check should reject retired 'arena' Core type atom with 'invalid type', got rc=$ARENA_ATOM_RC: $ARENA_ATOM_ERR" >&2
     exit 1
 fi
-echo "PASS [user_arena_and_retired_arena_atom]: Lean geisha-check accepts user ADT Arena and rejects retired primitive arena atom"
+echo "PASS [user_arena_and_retired_arena_atom]: Lean geisha-check accepts user ADT Arena + valid int baseline and rejects retired primitive arena atom"
 echo "PASS [vcg_live_cross_verification]: geisha verify --dump-core <-> Lean geisha-check --verify-vcg cross-checked (positive + fail-closed + violated ensures/divZero/entryInv + T1 local cell + T2 Int64 shift/casts + T3 mutual-rec decreases + Z6b shadowed assume + in-place compiler kernels + mixed verified def)"
