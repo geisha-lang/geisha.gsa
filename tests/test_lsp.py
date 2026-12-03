@@ -312,7 +312,7 @@ def main() -> int:
         assert def_ctor["result"]["range"]["start"]["line"] == 1, f"unexpected Boxed/Wrap def: {def_ctor}"
 
         # 6. completion: `std.`, `sys.`, `std.str.`, local defs, and preludePrimSpecs (`MutArray`, `immArrayGet`, no `__conc*`)
-        comp_src = main_src + "\ndef _c1() = std.\ndef _c2() = sys.\ndef _c3() = std.str.\ndef _c4() = add\ndef _c5() = arrayN\ndef _c6() = immArray\n"
+        comp_src = main_src + "\ndef _c1() = std.\ndef _c2() = sys.\ndef _c3() = std.str.\ndef _c4() = add\ndef _c5() = arrayN\ndef _c6() = immArray\ndef _c7() = ptrA\ndef _c8() = __conc\n"
         client.notify("textDocument/didChange", {
             "textDocument": {"uri": main_uri, "version": 2},
             "contentChanges": [{"text": comp_src}],
@@ -361,6 +361,20 @@ def main() -> int:
         })
         imm_labels = {it["label"] for it in comp_imm["result"]["items"]}
         assert "immArrayGet" in imm_labels and not any(l.startswith("__") for l in imm_labels)
+
+        comp_dep = client.request("textDocument/completion", {
+            "textDocument": {"uri": main_uri},
+            "position": {"line": 35, "character": 16},
+        })
+        dep_labels = {it["label"] for it in comp_dep["result"]["items"]}
+        assert "ptrAllocBytes" not in dep_labels, f"deprecated prelude alias leaked into LSP completion: {dep_labels}"
+
+        comp_intr = client.request("textDocument/completion", {
+            "textDocument": {"uri": main_uri},
+            "position": {"line": 36, "character": 18},
+        })
+        intr_labels = {it["label"] for it in comp_intr["result"]["items"]}
+        assert not any(l.startswith("__conc") for l in intr_labels), f"stdlib-only intrinsic leaked into LSP completion: {intr_labels}"
 
         # 7. UTF-8 (CJK + 4-byte emoji surrogate pair) & CRLF position accuracy
         crlf_path = root / "utf8_crlf.gsa"
@@ -2068,6 +2082,7 @@ def main() -> int:
         aa_dir.mkdir(parents=True)
         aa_path = aa_dir / "main.gsa"
         aa_src = (
+            "use std.generic.{Field, fieldName}\n"
             "pub def (KnownLabel l) => labelOf(f: Field l Int): String = fieldName(f)\n"
             "def main(): Void = ()\n"
         )
@@ -2078,7 +2093,7 @@ def main() -> int:
         assert client.wait_diag_for(aa_uri) == []
         hov_kl = client.request("textDocument/hover", {
             "textDocument": {"uri": aa_uri},
-            "position": {"line": 0, "character": aa_src.index("labelOf")},
+            "position": {"line": 1, "character": aa_src.splitlines()[1].index("labelOf")},
         })
         hov_kl_text = str(((hov_kl.get("result") or {}).get("contents") or ""))
         assert "(KnownLabel l)" in hov_kl_text and "$builtin." not in hov_kl_text, (

@@ -36,7 +36,7 @@ use ast.{
     Plate, eachChild, anyChild, tryEachChild, mapChildren
 }
 use diag.{formatSpanDiag, formatSpanDiagHint, formatSpanWarnHint, diagGetFile, diagEmitWarn}
-use builtins.{isImpureContractPrim, isMutableAllocCallee, isObjcMethodEncodingIntrinsic, isObjcCheckEncodingIntrinsic}
+use builtins.{isImpureContractPrim, isMutableAllocCallee, isObjcMethodEncodingIntrinsic, isObjcCheckEncodingIntrinsic, isCFnPtrTypedIntrinsic}
 pub use infer.unify.{
     VariantInfo, MkVariantInfo,
     AdtInfo, MkAdtInfo,
@@ -46,7 +46,7 @@ pub use infer.unify.{
     mangleType, applyExplicitSubst, buildPairMap, preludePrimSpecs,
     unwrapTransparentNewtype, findVariantByName
 }
-use infer.unify.{Kind, KStar, WantedConstraint, MkWanted, InferCtx, modulePrefixOf, TypeEnv, MkTypeEnv, envLookup, envExtend, envExtendMany, freshVar, freshModeVar, typeErr, typeErrHint, pitfallNameHint, applyExplicitSubstList, zonkType, zonkTypeList, zonkConstraintsExcept, zonkScheme, zonkForm, unifyTypes, warnDeprecatedOnce, expandTypeWithMode, expandType, expandScheme, collectModeFtvsInType, quantifyModeVarsInScheme, expandPolyScheme, freshKindVar, defaultKindToStar, buildArrowKind, deprecatedSymbolHint, inferTypeKind, checkTypeKindStar, checkSchemeKinds, initInferCtx, buildPreludeBaseMap, returnPatErr, unrollTyComp, peelTransparentNewtypeStep}
+use infer.unify.{Kind, KStar, WantedConstraint, MkWanted, InferCtx, modulePrefixOf, TypeEnv, MkTypeEnv, envLookup, envExtend, envExtendMany, freshVar, freshModeVar, typeErr, typeErrHint, pitfallNameHint, applyExplicitSubstList, zonkType, zonkTypeList, zonkConstraintsExcept, zonkScheme, zonkForm, unifyTypes, warnDeprecatedOnce, isStrictStdlibSpan, stdlibOnlyIntrinsicHint, expandTypeWithMode, expandType, expandScheme, collectModeFtvsInType, quantifyModeVarsInScheme, expandPolyScheme, freshKindVar, defaultKindToStar, buildArrowKind, deprecatedSymbolHint, inferTypeKind, checkTypeKindStar, checkSchemeKinds, initInferCtx, buildPreludeBaseMap, returnPatErr, unrollTyComp, peelTransparentNewtypeStep}
 pub use infer.concepts.{
     decomposeAdtType, matchInstancePattern, matchInstancePatList, isConcreteTypeSend
 }
@@ -808,12 +808,22 @@ def inferFormExpected(ctx: InferCtx, env: TypeEnv, f: Form, expectedOpt: Option 
             Ok(MkForm { pos: sp, ty: ScmMono(resTy), annot: f.annot, node: ExLit(resLit) })
         },
         ExVar(name) -> {
-            if (isObjcCompileTimeIntrinsic(name)) {
+            let isLocalShadow = match assocLookup(env.locals, name) {
+                Some(_) -> true,
+                None -> false,
+            };
+            let isTopShadow = !strContains(name, ".") && mapContains(ctx.defModOwner, name);
+            if (!isLocalShadow && !isTopShadow && (isObjcCompileTimeIntrinsic(name) || isCFnPtrTypedIntrinsic(name))) {
                 Err(typeErrHint(
                     sp,
                     "compile-time intrinsic '" + prettySymbolName(name) + "' cannot be used as a first-class value",
                     "call '" + prettySymbolName(name) + "(...)' directly"
                 ))
+            } else if (!isLocalShadow && !isTopShadow && !isStrictStdlibSpan(sp) && match stdlibOnlyIntrinsicHint(name) { Some(_) -> true, None -> false }) {
+                match stdlibOnlyIntrinsicHint(name) {
+                    Some(h) -> Err(typeErrHint(sp, "internal primitive '" + name + "' is restricted to the standard library", h)),
+                    None -> Err(typeErr(sp, "internal primitive '" + name + "' is restricted to the standard library")),
+                }
             } else {
                 let opaqueBlocked = match mapGet(ctx.ctorToAdt, name) {
                     Some(adtName) -> match mapGet(ctx.adtReg, adtName) {
@@ -826,11 +836,6 @@ def inferFormExpected(ctx: InferCtx, env: TypeEnv, f: Form, expectedOpt: Option 
                     Some(adtName) -> Err(typeErr(sp, "cannot access constructor of opaque type '" + prettySymbolName(adtName) + "' outside its defining module")),
                     None -> match envLookup(env, name) {
                         Some(scm) -> {
-                            let isLocalShadow = match assocLookup(env.locals, name) {
-                                Some(_) -> true,
-                                None -> false,
-                            };
-                            let isTopShadow = !strContains(name, ".") && mapContains(ctx.defModOwner, name);
                             if (!isLocalShadow && !isTopShadow) {
                                 match deprecatedSymbolHint(name) {
                                     Some((msg, hint)) -> warnDeprecatedOnce(ctx, sp, name, msg, hint),
@@ -1017,8 +1022,16 @@ def inferFormExpected(ctx: InferCtx, env: TypeEnv, f: Form, expectedOpt: Option 
                 }
             } else {
             let ic = match callee.node {
-                ExVar(fnNm) if (isObjcCompileTimeIntrinsic(fnNm)) -> match envLookup(env, fnNm) {
+                ExVar(fnNm) if (isObjcCompileTimeIntrinsic(fnNm) || isCFnPtrTypedIntrinsic(fnNm)) -> match envLookup(env, fnNm) {
                     Some(scm) -> {
+                        let isLocSh = match assocLookup(env.locals, fnNm) { Some(_) -> true, None -> false };
+                        let isTopSh = !strContains(fnNm, ".") && mapContains(ctx.defModOwner, fnNm);
+                        if (!isLocSh && !isTopSh) {
+                            match deprecatedSymbolHint(fnNm) {
+                                Some((msg, hint)) -> warnDeprecatedOnce(ctx, callee.pos, fnNm, msg, hint),
+                                None -> (),
+                            }
+                        };
                         let instTy = instantiateScheme(ctx, scm, callee.pos);
                         Ok(MkForm { pos: callee.pos, ty: ScmMono(instTy), annot: callee.annot, node: ExVar(fnNm) })
                     },
@@ -1136,16 +1149,17 @@ def inferFormExpected(ctx: InferCtx, env: TypeEnv, f: Form, expectedOpt: Option 
             };
             let resZ = zonkType(ctx.subst, retVar);
             let _ = match ic.node {
-                ExVar(fnNm) if (fnNm == "cFnPtrTyped") -> checkCFnPtrCall(ctx, env, sp, iargsList),
+                ExVar(fnNm) if (isCFnPtrTypedIntrinsic(fnNm)) -> checkCFnPtrCall(ctx, env, sp, iargsList),
                 ExVar(fnNm) if (isObjcMethodEncodingIntrinsic(fnNm)) -> checkObjcMethodEncodingCall(ctx, sp, iargsList),
                 ExVar(fnNm) if (isObjcCheckEncodingIntrinsic(fnNm)) -> checkObjcCheckEncodingCall(ctx, sp, iargsList),
                 _ -> Ok(()),
             }?;
             match ic.node {
                 ExVar(fnNm) -> {
-                    if (fnNm == "withForeignPtr" || fnNm == "withStrPtr" || fnNm == "withAlloca" || fnNm == "withArena") {
+                    if (fnNm == "withForeignPtr" || fnNm == "withStrPtr" || fnNm == "withAlloca" || fnNm == "withArena"
+                        || fnNm == "sys.ffi.withForeign" || fnNm == "sys.ffi.withStr" || fnNm == "sys.ffi.withStack" || fnNm == "sys.ffi.withRegion") {
                         ctx.wanted <- listAppend(@ctx.wanted, [MkWanted { wcConcept: "NoScoped", wcArgs: [resZ], wcSpan: sp }])
-                    } else if (fnNm == "cellNew" || fnNm == "$gs$cellNew" || fnNm == "gcPin") {
+                    } else if (fnNm == "cellNew" || fnNm == "$gs$cellNew" || fnNm == "gcPin" || fnNm == "sys.gc.pin") {
                         match argTysList {
                             Cons(et, _) -> ctx.wanted <- listAppend(@ctx.wanted, [MkWanted { wcConcept: "NoScoped", wcArgs: [et], wcSpan: sp }]),
                             _ -> (),
@@ -2385,8 +2399,8 @@ def validateCStructDef(d: Def, userTparams: List String, vinfos: List VariantInf
     }
 
 def inferPass2Adts(ctx: InferCtx, baseMap: Map String Scheme, rawDefs: List Def): Result Void String = {
-    // Seed default built-in ADT constructors (`List`, `Unit`, `Named`, `Prod`, `Sum`, `Field`, `Ctor`) in baseMap
-    forEach(["List", "Unit", "Named", "Prod", "Sum", "Field", "Ctor"], anm -> match mapGet(ctx.adtReg, anm) {
+    // Seed default built-in ADT constructors (`List`) in baseMap
+    forEach(["List"], anm -> match mapGet(ctx.adtReg, anm) {
         Some(defAdt) -> forEach(defAdt.variants, (vi: VariantInfo) -> mapInsert(baseMap, vi.vname, vi.ctorScm)),
         None -> (),
     });

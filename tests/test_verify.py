@@ -3976,11 +3976,12 @@ def _run_d2(geisha: str, runtime: str, repo_root: Path) -> None:
 
 
 def _verify_one_stdlib(geisha: str, z3_bin: str, sf: Path) -> None:
-    r_sf = run([geisha, "verify", "--json", "--solver", z3_bin, str(sf)])
-    assert r_sf.returncode == 0, f"stdlib verify failed for {sf.name}:\n{r_sf.stdout}\n{r_sf.stderr}"
+    mod_key = f"{sf.parent.name}.{sf.stem}"
+    r_sf = run([geisha, "verify", "--json", "--solver", z3_bin, mod_key])
+    assert r_sf.returncode == 0, f"stdlib verify failed for {mod_key}:\n{r_sf.stdout}\n{r_sf.stderr}"
     j_sf = json.loads(r_sf.stdout)
     assert j_sf["ok"] is True and j_sf["failed"] == 0 and j_sf["unknown"] == 0, (
-        f"stdlib module {sf.name} not clean under geisha verify: {j_sf}"
+        f"stdlib module {mod_key} not clean under geisha verify: {j_sf}"
     )
 
 
