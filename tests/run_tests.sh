@@ -3055,9 +3055,8 @@ fi
 # (4) Ordinary identifiers `open` and `mod` preserve indentation in `geisha fmt`
 cat > "$TMP_DIR/t34b_fmt_open_mod.gsa" << 'EOF'
 def open(mod: Int): Int = mod
-def caller(): Int = {
+def caller(): Int =
     open(1)
-}
 def main(): Void = ()
 EOF
 FMT_OPEN_MOD="$("$GEISHA_BIN" fmt --stdout "$TMP_DIR/t34b_fmt_open_mod.gsa")"
@@ -3081,6 +3080,47 @@ BENCH_JSON_STDIN="$(printf 'fixture\n' | "$GEISHA_BIN" bench "$TMP_DIR/t34b_benc
 if ! printf '%s\n' "$BENCH_JSON_STDIN" | grep -q '"name":"fixture"'; then
     echo "FAIL [bench_json_stdin]: expected inherited stdin 'fixture', got: $BENCH_JSON_STDIN" >&2
     exit 1
+fi
+
+# (5b) `spawn` & `runCapture` sign-extend absent int32 `-1` fds to `None` across Inherit/Null/single-pipe combinations
+cat > "$TMP_DIR/t34b_proc_absent_fds.gsa" << 'EOF'
+use sys.proc.{Inherit, Null, Piped, command, cmdStdio, spawn, childStdin, childStdout, childStderr, childWait, runCapture}
+use std.option.{Option, Some, None}
+use std.result.{Result, Ok, Err}
+
+def tagOpt(o: Option a): String = match o { Some(_) -> "S", None -> "N" }
+
+def main(): Void = {
+    let r1 = match spawn(command("true", [])) {
+        Ok(c) -> {
+            let s = tagOpt(childStdin(c)) + tagOpt(childStdout(c)) + tagOpt(childStderr(c));
+            let _ = childWait(c);
+            s
+        },
+        Err(e) -> "ERR1:" + e,
+    };
+    let r2 = match spawn(cmdStdio(command("true", []), Null, Piped, Null)) {
+        Ok(c) -> {
+            let s = tagOpt(childStdin(c)) + tagOpt(childStdout(c)) + tagOpt(childStderr(c));
+            let _ = childWait(c);
+            s
+        },
+        Err(e) -> "ERR2:" + e,
+    };
+    let r3 = match runCapture(cmdStdio(command("sh", ["-c", "printf fixture"]), Inherit, Piped, Null)) {
+        Ok(out) -> out.stdout + ":" + out.stderr,
+        Err(e) -> "ERR3:" + e,
+    };
+    let r4 = match runCapture(cmdStdio(command("sh", ["-c", "printf err >&2"]), Null, Null, Piped)) {
+        Ok(out) -> out.stdout + ":" + out.stderr,
+        Err(e) -> "ERR4:" + e,
+    };
+    printLn(r1 + "|" + r2 + "|" + r3 + "|" + r4)
+}
+EOF
+if [ "$IS_WIN" = "0" ]; then
+    "$GEISHA_BIN" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/t34b_proc_absent_fds$EXE_EXT" "$TMP_DIR/t34b_proc_absent_fds.gsa"
+    assert_eq "proc_absent_fds_sign_extend" "NNN|NSN|fixture:|:err" "$("$TMP_DIR/t34b_proc_absent_fds$EXE_EXT")"
 fi
 
 # (6) Vec Foldable re-entrant mutation contract (snapshots len, reads live Vec via vecGet)
