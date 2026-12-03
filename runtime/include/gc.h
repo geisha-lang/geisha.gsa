@@ -80,6 +80,10 @@ size_t gc_wb_verify_count(void);
 size_t gc_inc_mark_slice_count(void);
 size_t gc_parallel_minor_mark_count(void);
 size_t gc_parallel_minor_sweep_count(void);
+size_t gc_evac_nurseries_reclaimed(void);
+size_t gc_evac_objects_moved(void);
+size_t gc_evac_parallel_fixups(void);
+size_t gc_evac_async_unmaps(void);
 
 /* Embedded C/Swift host lifecycle & StableHandle table (GC-rooted opaque handles) */
 void sidra_rt_init(void);
