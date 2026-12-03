@@ -1,6 +1,6 @@
 # Scoped allocation benchmarks
 
-Use separate baseline and candidate worktrees on the same macOS arm64 machine. Build each with `make runtime wasm-runtime bootstrap`. Run the scripts from the candidate checkout so both worktrees use the same workload and GC instrumentation.
+Use separate baseline and candidate worktrees on the same macOS arm64 machine. Build each with `make runtime bootstrap`. Run the scripts from the candidate checkout so both worktrees use the same workload and GC instrumentation.
 
 ```sh
 bash scripts/bench_scope_alloc/measure.sh /path/to/baseline /path/to/results/baseline

@@ -16,7 +16,7 @@
 
 ---
 
-**Geisha** (`.gsa`) is a self-hosting, statically typed functional-systems language with Hindley-Milner inference, SMT contract verification (`geisha verify`), scoped zero-copy memory, compile-time race freedom, and a **Lean 4**–verified core—compiling via **LLVM 20** to `native`, `wasm32`, `ios`, `ios-sim`, `macos-app`, `ios-app`, and `ios-sim-app`, as well as native WebAssembly GC (`--target wasm-gc`) and zero-dependency ES Module JavaScript + TypeScript `.d.ts` (`--target js`), with a built-in Git/MVS package manager.
+**Geisha** (`.gsa`) is a self-hosting, statically typed functional-systems language with Hindley-Milner inference, SMT contract verification (`geisha verify`), scoped zero-copy memory, compile-time race freedom, and a **Lean 4**–verified core—compiling via **LLVM 20** to `native`, `ios`, `ios-sim`, `macos-app`, `ios-app`, and `ios-sim-app`, as well as native WebAssembly GC (`--target wasm-gc`) and zero-dependency ES Module JavaScript + TypeScript `.d.ts` (`--target js`), with a built-in Git/MVS package manager.
 
 <sub>Named after the Gesha coffee varietal—prized not for dark-roast weight, but for transparency and a clean finish, with nothing muddy between origin and cup.</sub>
 
@@ -73,7 +73,7 @@ geisha run hello.gsa
 | --- | --- |
 | [**Language Specification**](docs/SPEC.md) | Complete normative reference for syntax, types, Concepts, `$Scoped` regions, `Send` concurrency, FFI, and `geisha.toml` |
 | [**Getting Started**](docs/GETTING_STARTED.md) | Installation, script mode, projects, and a hands-on tour of Geisha |
-| [**Packages & Targets**](docs/PACKAGES_AND_TARGETS.md) | Decentralized Git/MVS packages, `geisha.local.toml`, `[[target.native.when]]`, `wasm32`, `wasm-gc`, `js`, `ios`/`ios-sim`, and Apple `.app`/`.appex` bundles |
+| [**Packages & Targets**](docs/PACKAGES_AND_TARGETS.md) | Decentralized Git/MVS packages, `geisha.local.toml`, `[[target.native.when]]`, `wasm-gc`, `js`, `ios`/`ios-sim`, and Apple `.app`/`.appex` bundles |
 | [**Debugging Guide**](docs/DEBUGGING.md) | DWARF debug builds (`-g`), LLDB formatters (`geisha_lldb.py`), GDB, and VS Code CodeLLDB setup |
 | [**Agent Quick Reference**](AGENT_GUIDE.md) | Compact syntax, pitfalls, and `std.*`/`sys.*` index (also built into `geisha guide`) |
 | [**Formal Semantics (`formal/`)**](formal/SPEC.md) | Machine-checked Lean 4 proofs of Core Geisha & `--dump-core` validation |
@@ -96,7 +96,7 @@ geisha run hello.gsa
 | `src/builtins.gsa` | Shared compiler builtin & intrinsic registry |
 | `src/core.gsa` (`src/core/`) | K-conversion, lambda lifting, closure conversion, worklist monomorphization, static Concept dispatch, HOF specialization, and 2-phase escape analysis |
 | `src/scope_region.gsa`, `src/unique_container.gsa` | Implicit scoped-region analysis and unique container ownership / packed-cell optimization passes |
-| `src/codegen.gsa` (`src/codegen/{ir,intrinsics}.gsa`) | LP64 / Wasm32 ABI layout calculator, 40-bit pointer masks, and LLVM 20 opaque-pointer IR (`.ll`) emitter |
+| `src/codegen.gsa` (`src/codegen/{ir,intrinsics}.gsa`) | LP64 ABI layout calculator, 40-bit pointer masks, and LLVM 20 opaque-pointer IR (`.ll`) emitter |
 | `src/codegen/wasmgc.gsa` (`src/codegen/wasmgc/`) | Core IR to native WebAssembly GC (`.wasm`) + companion `.mjs` / `.d.ts` emitter |
 | `src/codegen/js.gsa` | Core IR to zero-dependency ES Module JavaScript (`.mjs`) and TypeScript `.d.ts` emitter |
 | `src/pkg.gsa` | Zero-server Git/MVS package manager (`geisha.toml`, `geisha.local.toml`, `geisha.lock`), `~/.geisha/cache`, and multi-target builder |
@@ -114,10 +114,10 @@ geisha run hello.gsa
 Run the 3-stage bootstrap and verify the fixed point (`stage2.ll == stage3.ll`). When `STAGE0` is omitted, `Makefile` compiles `bootstrap/stage0.ll.xz` into `build/geisha0` automatically:
 
 ```sh
-make runtime wasm-runtime bootstrap
+make runtime bootstrap
 ```
 
-Install the toolchain (`geisha`, `libgeisha_runtime.a`, `wasm_rt.o`) to `~/.geisha`:
+Install the toolchain (`geisha`, `libgeisha_runtime.a`) to `~/.geisha`:
 
 ```sh
 make install

@@ -26,7 +26,7 @@
 
 ## 1. Overview & Design Philosophy
 
-**Geisha** (`.gsa`) is a statically typed, functional-imperative programming language compiled ahead-of-time via **LLVM 20 opaque-pointer IR** to native binaries/libraries (`native` on Linux, macOS, and Windows `x86_64-pc-windows-msvc`, `ios`, `ios-sim`, `macos-app`, `ios-app`, `ios-sim-app`), WebAssembly (`wasm32`), native WebAssembly GC (`wasm-gc`), and ES Module JavaScript (`js`).
+**Geisha** (`.gsa`) is a statically typed, functional-imperative programming language compiled ahead-of-time via **LLVM 20 opaque-pointer IR** to native binaries/libraries (`native` on Linux, macOS, and Windows `x86_64-pc-windows-msvc`, `ios`, `ios-sim`, `macos-app`, `ios-app`, `ios-sim-app`), native WebAssembly GC (`wasm-gc`), and ES Module JavaScript (`js`).
 
 Geisha is built around five core invariants:
 
@@ -160,7 +160,7 @@ Unary prefix operators: `!` (logical NOT), `-` (negation), `~` (bitwise NOT), `@
 ## 4. Script Mode & Program Entry
 
 Geisha supports two execution forms:
-1. **Standard Module / Application**: Contains top-level `def main(): Void` (or `def main(): Int` / `Result _ _` / `Option _`; on process-based targets — Native and JS/Node — `Int` sets the process exit code and `Err`/`None` prints an error to stderr and exits with status `1`, while host-instantiated Wasm32/WasmGC modules expose `main`/`__geisha_init` directly to the host).
+1. **Standard Module / Application**: Contains top-level `def main(): Void` (or `def main(): Int` / `Result _ _` / `Option _`; on process-based targets — Native and JS/Node — `Int` sets the process exit code and `Err`/`None` prints an error to stderr and exits with status `1`, while host-instantiated WasmGC modules expose `main`/`__geisha_init` directly to the host).
 2. **Script Mode**: Standalone `.gsa` files (including `#!/usr/bin/env -S geisha run`), `geisha run -`, or `geisha eval '<code>'|'-'` may contain top-level `let` bindings, statements, and top-level `?` error propagation without `def main()`.
    - `geisha run file.gsa [args...]` and `geisha eval` default to `-O0`, automatically attach any enclosing `geisha.toml` project and dependencies (unless `--no-project` is passed), and cache executables under `~/.geisha/cache/scripts/` with bounded LRU eviction (`GEISHA_SCRIPT_CACHE_MAX`, default 256).
 
@@ -352,7 +352,6 @@ extern init def registerRuntimeClasses(): Void = ()
 
 ### 11.2 Targets
 - `native` (default): Host executable (Linux, macOS, Windows `x86_64-pc-windows-msvc`), object file (`-c`), or static/shared library (`--no-main`, `--export <fn>`, `--boot-sym <sym>`).
-- `wasm32`: Freestanding WebAssembly module (`--target=wasm32 -mbulk-memory -mnontrapping-fptoint`) linked against `wasm_rt.o`, with configurable `exports`, `web_assets`, `--opt`, `--strip`, and `--slim-runtime`.
 - `wasm-gc`: Native WebAssembly GC (`.wasm`, zero linear-memory GC runtime) with companion `.mjs` host glue and `.d.ts` TypeScript declarations (`[target.wasm-gc]`).
 - `js`: Zero-dependency ES Module JavaScript (`.mjs`) and TypeScript `.d.ts` declarations (`[target.js]`).
 - `ios` / `ios-sim`: ARM64 iOS device (`arm64-apple-ios16.0`) and simulator (`arm64-apple-ios16.0-simulator`) static archives (`libgeisha_runtime_ios.a` / `libgeisha_runtime_ios_sim.a`) for embedding into Xcode/Swift hosts.
@@ -393,9 +392,9 @@ c_flags    = ["-O3"]
 link_flags = ["-lcudart"]
 defines    = ["USE_CUDA=1"]
 
-[target.wasm32]
+[target.wasm-gc]
 exports    = ["app_init", "app_step"]
-web_assets = ["host/web/runtime.js"]
+web_assets = ["host/web/index.html"]
 ```
 
 ### 12.2 Resolution, Caching & Overrides
@@ -403,7 +402,7 @@ web_assets = ["host/web/runtime.js"]
 - **Global Cache**: Treeless bare clones and content-addressed package snapshots live in `~/.geisha/cache/p/<name>-<ver>-<sha256_12>/`.
 - **Lockfile**: `geisha.lock` records exact `[[pkg]]` entries (`name`, `url`, `subdir`, `version`, `rev`, `sha256`).
 - **Index**: Optional `$GEISHA_INDEX` static Git index maps short package names to Git URLs.
-- **Local Overrides**: Untracked `geisha.local.toml` supports `[overrides]` (`"github.com/org/repo" = { path = "../repo" }`) as well as machine-local `[target.macos]`, `[target.ios]`, `[target.native]`, and `[target.wasm32]` overrides (e.g. local `codesign` certificates or SDK flags) without modifying `geisha.toml` or `geisha.lock`.
+- **Local Overrides**: Untracked `geisha.local.toml` supports `[overrides]` (`"github.com/org/repo" = { path = "../repo" }`) as well as machine-local `[target.macos]`, `[target.ios]`, `[target.native]`, and `[target.wasm-gc]` overrides (e.g. local `codesign` certificates or SDK flags) without modifying `geisha.toml` or `geisha.lock`.
 
 ---
 

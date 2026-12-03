@@ -1,6 +1,6 @@
 # Packages, Targets & FFI Interop
 
-This document covers Geisha's decentralized Git/MVS package manager (`geisha.toml`), local overrides (`geisha.local.toml`), conditional native builds (Linux, macOS, and Windows `x86_64-pc-windows-msvc`), and cross-compilation to `wasm32`, `wasm-gc`, `js` (ES Module + `.d.ts`), `ios`, `ios-sim`, and native Apple `.app`/`.appex` bundles (`macos-app`, `ios-app`, `ios-sim-app`).
+This document covers Geisha's decentralized Git/MVS package manager (`geisha.toml`), local overrides (`geisha.local.toml`), conditional native builds (Linux, macOS, and Windows `x86_64-pc-windows-msvc`), and cross-compilation to `wasm-gc`, `js` (ES Module + `.d.ts`), `ios`, `ios-sim`, and native Apple `.app`/`.appex` bundles (`macos-app`, `ios-app`, `ios-sim-app`).
 
 ---
 
@@ -97,28 +97,7 @@ Predicates:
 
 ---
 
-## 3. WebAssembly (`[target.wasm32]`) & Size Optimization
-
-```toml
-[target.wasm32]
-exports      = ["app_init", "app_step"]
-web_assets   = ["host/web/index.html", "host/web/runtime.js"]
-opt          = "z"        # "0" | "1" | "2" (default) | "3" | "s" | "z"
-strip        = true       # defaults to true under opt = "s"/"z"; set false to retain name section
-slim_runtime = false      # true omits default gs_wasm_* bridge exports so --gc-sections drops unused GC
-```
-
-Build with:
-```sh
-geisha build --target wasm32
-geisha build --target wasm32 --opt z --strip --slim-runtime
-```
-
-Requires LLVM `clang` with `wasm32` target support and `wasm-ld` (`lld`), plus `wasm_rt.o` (built via `make wasm-runtime`). When `opt` is `"s"` or `"z"`, `geisha` automatically runs `wasm-opt -Oz` if available on `PATH` (set `GEISHA_DISABLE_TOOL=wasm-opt` to skip).
-
----
-
-## 4. WebAssembly GC (`[target.wasm-gc]`)
+## 3. WebAssembly GC (`[target.wasm-gc]`)
 
 Compile directly to native WebAssembly GC (`.wasm`, zero linear-memory GC runtime) with companion `.mjs` host glue and `.d.ts` TypeScript declarations:
 
@@ -138,7 +117,7 @@ geisha build --target wasm-gc                  # emits build/<name>.wasm + .mjs 
 
 ---
 
-## 5. JavaScript / TypeScript (`[target.js]`) & Zero-Server Playground
+## 4. JavaScript / TypeScript (`[target.js]`) & Zero-Server Playground
 
 ```toml
 [target.js]
@@ -156,7 +135,7 @@ geisha build --target js                   # emits build/<name>.mjs + build/<nam
 
 ---
 
-## 6. iOS, macOS `.app` & `.appex` Bundles (`ios`, `ios-sim`, `macos-app`, `ios-app`, `ios-sim-app`)
+## 5. iOS, macOS `.app` & `.appex` Bundles (`ios`, `ios-sim`, `macos-app`, `ios-app`, `ios-sim-app`)
 
 Build static runtime archives once in `geisha.gsa`:
 ```sh

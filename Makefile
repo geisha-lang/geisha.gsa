@@ -13,7 +13,6 @@ VERSION             ?= dev
 RUNTIME_LIB         := $(BUILD_DIR)/libgeisha_runtime.a
 RUNTIME_IOS_LIB     := $(BUILD_DIR)/libgeisha_runtime_ios.a
 RUNTIME_IOS_SIM_LIB := $(BUILD_DIR)/libgeisha_runtime_ios_sim.a
-WASM_RT_OBJ         := $(BUILD_DIR)/wasm_rt.o
 BOOTSTRAP_SEED      := bootstrap/stage0.ll.xz
 ENTRY               := src/geisha.gsa
 PREFIX              ?= $(HOME)/.geisha
@@ -56,15 +55,6 @@ CFLAGS ?= $(HOST_TARGET) -O2 -Wall -Wextra -Iruntime/include
 STAGE0_OPT ?= -O2
 STAGE1_OPT ?= -O2
 
-WASM_CC ?= $(shell \
-	if [ -x /opt/homebrew/opt/llvm/bin/clang ]; then echo /opt/homebrew/opt/llvm/bin/clang; \
-	elif [ -x /opt/homebrew/opt/llvm@20/bin/clang ]; then echo /opt/homebrew/opt/llvm@20/bin/clang; \
-	elif [ -x /usr/local/opt/llvm/bin/clang ]; then echo /usr/local/opt/llvm/bin/clang; \
-	elif [ -x /usr/local/opt/llvm@20/bin/clang ]; then echo /usr/local/opt/llvm@20/bin/clang; \
-	elif command -v clang-20 >/dev/null 2>&1; then command -v clang-20; \
-	else echo clang; fi)
-WASM_FLAGS ?= --target=wasm32 -Oz -ffunction-sections -fdata-sections -mbulk-memory -mnontrapping-fptoint -msimd128
-
 ifeq ($(origin STAGE0),undefined)
   STAGE0     := $(BUILD_DIR)/geisha0$(EXE_EXT)
   STAGE0_DEP := $(BUILD_DIR)/geisha0$(EXE_EXT)
@@ -72,7 +62,7 @@ else
   STAGE0_DEP :=
 endif
 
-.PHONY: all runtime runtime-ios runtime-ios-sim wasm-runtime stdlib-bundle check-docs stage0 stage1 stage2 stage3 bootstrap update-bootstrap dist install test test-sanitizers verify-core clean
+.PHONY: all runtime runtime-ios runtime-ios-sim stdlib-bundle check-docs stage0 stage1 stage2 stage3 bootstrap update-bootstrap dist install test test-sanitizers verify-core clean
 
 all: stage2
 
@@ -80,11 +70,6 @@ $(BUILD_DIR):
 	@mkdir -p $(BUILD_DIR)
 
 runtime: $(RUNTIME_LIB)
-
-wasm-runtime: $(WASM_RT_OBJ)
-
-$(WASM_RT_OBJ): runtime/wasm_rt.c runtime/include/wasm_alloc_size.h | $(BUILD_DIR)
-	$(WASM_CC) $(WASM_FLAGS) -Wall -Wextra -nostdlib -ffreestanding -c runtime/wasm_rt.c -o $(WASM_RT_OBJ)
 
 $(RUNTIME_LIB): runtime/base.c runtime/gs_sys.c runtime/gs_sys_win32.inc runtime/runtime/gc_bitmap.c runtime/runtime/gs_conc.c runtime/include/*.h | $(BUILD_DIR)
 	$(HOST_ENV) $(CC) $(CFLAGS) -c runtime/base.c -o $(BUILD_DIR)/base.o
@@ -159,14 +144,13 @@ update-bootstrap: bootstrap
 	xz -9 -e -c $(BUILD_DIR)/stage3.ll > $(BOOTSTRAP_SEED)
 	@echo "Updated portable bootstrap seed $(BOOTSTRAP_SEED)"
 
-dist: $(BUILD_DIR)/geisha3$(EXE_EXT) $(RUNTIME_LIB) $(WASM_RT_OBJ)
+dist: $(BUILD_DIR)/geisha3$(EXE_EXT) $(RUNTIME_LIB)
 	VERSION="$(VERSION)" DIST_DIR="$(DIST_DIR)" BUILD_DIR="$(BUILD_DIR)" CC="$(CC)" sh scripts/package_release.sh
 
-install: $(BUILD_DIR)/geisha3$(EXE_EXT) $(RUNTIME_LIB) $(WASM_RT_OBJ)
+install: $(BUILD_DIR)/geisha3$(EXE_EXT) $(RUNTIME_LIB)
 	@mkdir -p "$(PREFIX)/bin" "$(PREFIX)/lib"
 	cp $(BUILD_DIR)/geisha3$(EXE_EXT) "$(PREFIX)/bin/geisha$(EXE_EXT)"
 	cp $(RUNTIME_LIB) "$(PREFIX)/lib/libgeisha_runtime.a"
-	cp $(WASM_RT_OBJ) "$(PREFIX)/lib/wasm_rt.o"
 	@if [ -f "tools/geisha_lldb.py" ]; then cp "tools/geisha_lldb.py" "$(PREFIX)/lib/geisha_lldb.py"; fi
 	@if [ -f "$(RUNTIME_IOS_LIB)" ]; then cp "$(RUNTIME_IOS_LIB)" "$(PREFIX)/lib/libgeisha_runtime_ios.a"; fi
 	@if [ -f "$(RUNTIME_IOS_SIM_LIB)" ]; then cp "$(RUNTIME_IOS_SIM_LIB)" "$(PREFIX)/lib/libgeisha_runtime_ios_sim.a"; fi

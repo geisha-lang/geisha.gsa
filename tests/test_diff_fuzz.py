@@ -8,12 +8,10 @@ type-directed randomly generated Geisha programs:
   - Native LLVM -O2 --verified-opt
   - JS backend (--target js) via Node.js (when node is available)
   - WasmGC backend (--target wasm-gc) via Node.js (when node is available)
-  - Wasm32 backend (--target wasm32) via Node.js (when --wasm-rt & node are available)
   - Lean 4 Core Checker & small-step --eval (when --checker is passed)
 
 Usage:
   python3 tests/test_diff_fuzz.py ./build/geisha2 [--runtime ./build/libgeisha_runtime.a]
-                                                  [--wasm-rt ./build/wasm_rt.o]
                                                   [--checker ./formal/.lake/build/bin/geisha-check]
                                                   [--count 16] [--seed 4200] [--workers 4]
 """
@@ -412,22 +410,6 @@ def eval_program(src: str, cfg: dict, is_core: bool, tag: str):
                 return f"[{tag}] wasm-gc compile failed:\n{err_wgc}\n--- SRC ---\n{src}"
             results["wasmgc"] = run_cmd(["node", "--input-type=module", "-e", f'await import("{wgc_mjs.resolve().as_uri()}");'])
 
-            if is_core and cfg["wasm_rt"]:
-                w32_wasm = tmp / "prog_w32.wasm"
-                rc_w32, _, err_w32 = run_cmd([
-                    cfg["geisha"], "--no-cache", "--target", "wasm32", "--export", "compute",
-                    "--runtime", cfg["wasm_rt"], "-o", str(w32_wasm), str(gsa),
-                ], env=iso_env)
-                if rc_w32 != 0:
-                    return f"[{tag}] wasm32 compile failed:\n{err_w32}\n--- SRC ---\n{src}"
-                w32_js = (
-                    f'const fs=require("fs");const b=fs.readFileSync({str(w32_wasm)!r});'
-                    'const imports={env:new Proxy({},{get:()=>()=>0})};'
-                    'WebAssembly.instantiate(b,imports).then(({instance})=>{'
-                    'console.log(String(instance.exports.compute()));});'
-                )
-                results["wasm32"] = run_cmd(["node", "-e", w32_js])
-
         ref = results["native_o0"]
         mismatches = {k: v for k, v in results.items() if v[0] != ref[0] or v[1] != ref[1]}
         if mismatches or ref[0] != 0:
@@ -520,22 +502,18 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("geisha_bin", help="Path to geisha compiler binary")
     ap.add_argument("--runtime", default="", help="Path to libgeisha_runtime.a")
-    ap.add_argument("--wasm-rt", default="", help="Path to wasm_rt.o")
     ap.add_argument("--checker", default="", help="Path to Lean geisha-check binary")
     ap.add_argument("--count", type=int, default=16, help="Number of randomized programs to test")
     ap.add_argument("--seed", type=int, default=4200, help="Base PRNG seed")
     ap.add_argument("--workers", type=int, default=4, help="Parallel worker processes")
     args = ap.parse_args()
 
-    if args.wasm_rt and not Path(args.wasm_rt).is_file():
-        ap.error(f"--wasm-rt path does not exist: {args.wasm_rt}")
     if args.checker and not Path(args.checker).is_file():
         ap.error(f"--checker path does not exist: {args.checker}")
 
     cfg = {
         "geisha": str(Path(args.geisha_bin).resolve()),
         "runtime": str(Path(args.runtime).resolve()) if args.runtime else "",
-        "wasm_rt": str(Path(args.wasm_rt).resolve()) if args.wasm_rt else "",
         "checker": str(Path(args.checker).resolve()) if args.checker else "",
         "has_node": shutil.which("node") is not None,
         "has_z3": shutil.which("z3") is not None,
@@ -572,8 +550,6 @@ def main():
     backends = ["native-O0", "native-O2+vopt" if cfg["has_z3"] else "native-O2"]
     if cfg["has_node"]:
         backends += ["js", "wasm-gc"]
-        if cfg["wasm_rt"]:
-            backends.append("wasm32")
     if cfg["checker"]:
         backends.append("lean-eval")
     print(f"PASS [diff_fuzz]: 3 regressions + {args.count} randomized programs matched across {', '.join(backends)} ({time.time() - t0:.1f}s)")
