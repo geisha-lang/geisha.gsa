@@ -16807,6 +16807,11 @@ pub concept Pair a {
 
 /// Concept doc only.
 pub concept Named a { def label(x: a): String }
+
+/// Destructuring default method parameter preservation.
+pub concept Pick a {
+    def pick((first, second): (a, a)): a = first
+}
 EOF
 T71_SL_DOC="$("$SIDRA_BIN" doc "$TMP_DIR/t71_doc_sameline.sdr")"
 T71_SL_CNT="$(printf '%s\n' "$T71_SL_DOC" | grep -c "First method only." || true)"
@@ -16817,6 +16822,20 @@ fi
 T71_NM_CNT="$(printf '%s\n' "$T71_SL_DOC" | grep -c "Concept doc only." || true)"
 if [ "$T71_NM_CNT" -ne 1 ]; then
     echo "FAIL [stage5_doc_sameline_named]: expected 'Concept doc only.' exactly once, got $T71_NM_CNT:\n$T71_SL_DOC" >&2
+    exit 1
+fi
+if ! printf '%s' "$T71_SL_DOC" | grep -q "def pick((first, second): (a, a)): a // (default)"; then
+    echo "FAIL [stage5_doc_pat_default_cli]: expected destructured param in CLI doc:\n$T71_SL_DOC" >&2
+    exit 1
+fi
+T71_SL_JSON="$("$SIDRA_BIN" doc --json "$TMP_DIR/t71_doc_sameline.sdr")"
+if ! printf '%s' "$T71_SL_JSON" | grep -q "def pick((first, second): (a, a)): a // (default)"; then
+    echo "FAIL [stage5_doc_pat_default_json]: expected destructured param in JSON doc:\n$T71_SL_JSON" >&2
+    exit 1
+fi
+"$SIDRA_BIN" doc --html --no-stdlib --out "$TMP_DIR/t71_doc_html" "$TMP_DIR/t71_doc_sameline.sdr" >/dev/null
+if ! grep -rq "def pick((first, second): (a, a)): a // (default)" "$TMP_DIR/t71_doc_html"; then
+    echo "FAIL [stage5_doc_pat_default_html]: expected destructured param in HTML doc" >&2
     exit 1
 fi
 cat > "$TMP_DIR/t71_scoped_dep_hint.sdr" << 'EOF'
