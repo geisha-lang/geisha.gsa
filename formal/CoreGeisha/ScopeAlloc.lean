@@ -77,7 +77,7 @@ def scopeAllocation (externs : List ExternDecl) : Expr → Option (ScopeAllocKin
 def scopeBorrow (kind : ScopeAllocKind) (fn : Ident) (index : Nat) : Bool :=
   match kind, scopeBuiltin fn with
   | .array, some name | .pointerArray, some name =>
-    index == 0 && ["arrayLen", "arrayGet", "arraySet", "arrayClearSlot"].contains name
+    index == 0 && ["arrayLen", "arrayGet", "arraySet", "__arrayClearSlot"].contains name
   | .bytes, some name => index == 0 && ["ptrByteAt", "ptrSetByte"].contains name
   | .string, some name =>
     (index == 0 && ["strLen", "strByteAt", "strSlice", "printLn"].contains name)

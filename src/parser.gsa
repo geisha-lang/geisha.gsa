@@ -39,8 +39,8 @@ use lexer.{
     TokKind, TkIdent, TkInt, TkInt32, TkInt64, TkFloat, TkFloat32, TkStr, TkChar, TkSym, TkQuestion,
     TkLParen, TkRParen, TkLBrace, TkRBrace, TkLBracket, TkRBracket,
     TkComma, TkSemi, TkDot,
-    TkDef, TkExtern, TkIf, TkElse, TkWhile, TkLet, TkIn, TkType, TkData,
-    TkMatch, TkConcept, TkInstance, TkForall, TkPub, TkUse, TkAs,
+    TkDef, TkExtern, TkIf, TkElse, TkWhile, TkLet, TkCell, TkType, TkData,
+    TkMatch, TkConcept, TkInstance, TkPub, TkUse, TkAs,
     TkTrue, TkFalse, TkVoid, TkEof,
     Token, MkToken, tokenizeInFile
 }
@@ -111,13 +111,12 @@ def describeGsTok(tk: TokKind): String = match tk {
     TkElse -> "'else'",
     TkWhile -> "'while'",
     TkLet -> "'let'",
-    TkIn -> "'in'",
+    TkCell -> "'cell'",
     TkType -> "'type'",
     TkData -> "'data'",
     TkMatch -> "'match'",
     TkConcept -> "'concept'",
     TkInstance -> "'instance'",
-    TkForall -> "'forall'",
     TkPub -> "'pub'",
     TkUse -> "'use'",
     TkAs -> "'as'",
@@ -689,8 +688,19 @@ def parseTypeExprCur(s: GsCursor): GsResult Type =
         }
     }
 
+def atForallSchemeStart(s: GsCursor): Bool =
+    atTok(s, TkIdent("forall")) && match peekNthTok(s, 1) {
+        Some(nt) -> match nt.kind {
+            TkLParen -> true,
+            TkIdent(v) -> strLen(v) > 0 && isLowerByte(strByteAt(v, 0)),
+            _ -> false,
+        },
+        None -> false,
+    }
+
 def parseTypeSchemeCur(s: GsCursor): GsResult Scheme =
-    if (tryEatTok(s, TkForall)) {
+    if (atForallSchemeStart(s)) {
+        let _ = bumpTok(s)?;
         commit(s);
         if (atTok(s, TkLParen)) {
             let cs = between(tok(TkLParen), tok(TkRParen), sepEndBy1(parseTypeConstraint, skipTok(TkComma)))(s)?;
@@ -1040,17 +1050,8 @@ def parseLetBlockStmt(s: GsCursor, freshId: Cell Int, doCommit: Bool): GsResult 
     let (isVar, vd, pat) = parseLetBindingHead(s)?;
     let _ = eatSym(s, "=")?;
     let val: Form = parseExprCur(s, freshId)?;
-    if (tryEatTok(s, TkIn)) {
-        let body: Form = parseExprCur(s, freshId)?;
-        let fullSp = unionSpan(letSp, body.pos);
-        let eForm =
-            if (isVar) mkForm(fullSp, ExLet(vd, val, body))
-            else mkForm(fullSp, ExMatch(val, [MkMatchArm { pat: pat, guard: None, body: body }]));
-        Ok(BsExpr(eForm))
-    } else {
-        let fullSp = unionSpan(letSp, val.pos);
-        Ok(if (isVar) BsLetVar(fullSp, vd, val) else BsLetPat(fullSp, pat, val))
-    }
+    let fullSp = unionSpan(letSp, val.pos);
+    Ok(if (isVar) BsLetVar(fullSp, vd, val) else BsLetPat(fullSp, pat, val))
 }
 
 def parseBlockItemsLoop(s: GsCursor, freshId: Cell Int, accRev: List BlockStmtItem): GsResult (List BlockStmtItem) = {
@@ -1176,51 +1177,16 @@ def buildQuantifierForm(kwSp: Span, qPrim: String, ps: List VarDecl, body: Form)
     @acc
 }
 
-def eatQuantArrowOrDot(s: GsCursor): GsResult Void =
-    if (tryEatSym(s, "->") || tryEatTok(s, TkDot)) Ok(())
-    else {
-        let _ = eatSym(s, "->")?;
-        Ok(())
-    }
-
-def parseForallExpr(s: GsCursor, freshId: Cell Int, kwSp: Span): GsResult Form = {
-    let _ = bumpTok(s)?;
-    commit(s);
-    let ps: List VarDecl =
-        if (atTok(s, TkLParen)) {
-            let _ = eatTok(s, TkLParen)?;
-            let params = parseParamSeq(s)?;
-            let _ = eatTok(s, TkRParen)?;
-            params
-        } else {
-            let vname = parseLowerIdent(s)?;
-            let vscm = if (tryEatSym(s, ":")) ScmMono(parseBTypeCur(s)?) else ScmSlot;
-            [MkVarDecl { vname: vname, vscm: vscm }]
-        };
-    match ps {
-        Nil -> failSpanMsgHint(
-            s,
-            kwSp,
-            "`forall` quantifier requires at least one bound variable",
-            "write `forall (i: Int) -> ...`"
-        )?,
-        _ -> (),
-    };
-    eatQuantArrowOrDot(s)?;
-    let body = parseExprCur(s, freshId)?;
-    Ok(buildQuantifierForm(kwSp, "$gs$forall", ps, body))
-}
-
-def parseExistsHead(s: GsCursor): GsResult (List VarDecl) =
-    if (hadNewline(s)) fail("exists header")(s)
+def parseQuantifierHead(s: GsCursor): GsResult (List VarDecl) =
+    if (hadNewline(s)) fail("quantifier header")(s)
     else if (atTok(s, TkLParen)) {
         let _ = eatTok(s, TkLParen)?;
         let ps = parseParamSeq(s)?;
         match ps {
-            Nil -> fail("non-empty exists binders")(s),
+            Nil -> fail("non-empty quantifier binders")(s),
             _ -> {
                 let _ = eatTok(s, TkRParen)?;
-                eatQuantArrowOrDot(s)?;
+                let _ = eatSym(s, "->")?;
                 Ok(ps)
             },
         }
@@ -1231,12 +1197,12 @@ def parseExistsHead(s: GsCursor): GsResult (List VarDecl) =
                 let vscm =
                     if (tryEatSym(s, ":")) ScmMono(parseBTypeCur(s)?)
                     else ScmSlot;
-                eatQuantArrowOrDot(s)?;
+                let _ = eatSym(s, "->")?;
                 Ok([MkVarDecl { vname: vname, vscm: vscm }])
             },
-            _ -> fail("exists binder")(s),
+            _ -> fail("quantifier binder")(s),
         },
-        None -> fail("exists binder")(s),
+        None -> fail("quantifier binder")(s),
     }
 
 def parseAtomExpr(s: GsCursor, freshId: Cell Int): GsResult Form = match peekTok(s) {
@@ -1275,14 +1241,18 @@ def parseAtomExpr(s: GsCursor, freshId: Cell Int): GsResult Form = match peekTok
             TkLet -> {
                 let _ = bumpTok(s)?;
                 commit(s);
-                let (isVar, vd, pat) = parseLetBindingHead(s)?;
-                let _ = eatSym(s, "=")?;
-                let val = parseExprCur(s, freshId)?;
-                let _ = expectTok(s, TkIn, "in expression context write `let x = v in body`, or wrap statements in `{ ... }`")?;
-                let body: Form = parseExprCur(s, freshId)?;
-                let sp = unionSpan(tSp, body.pos);
-                if (isVar) Ok(mkForm(sp, ExLet(vd, val, body)))
-                else Ok(mkForm(sp, ExMatch(val, [MkMatchArm { pat: pat, guard: None, body: body }])))
+                failSpanMsgHint(
+                    s,
+                    tSp,
+                    "`let` bindings are only allowed inside `{ ... }` blocks (`let ... in` has been removed)",
+                    "wrap bindings in a block: `{ let x = v; body }`"
+                )
+            },
+            TkCell -> {
+                let _ = bumpTok(s)?;
+                commit(s);
+                let arg: Form = parseUnaryExpr(s, freshId)?;
+                Ok(mkForm(unionSpan(tSp, arg.pos), ExApply(mkForm(tSp, ExVar("$gs$cellNew")), [arg])))
             },
             TkMatch -> {
                 let _ = bumpTok(s)?;
@@ -1353,16 +1323,16 @@ def parseAtomExpr(s: GsCursor, freshId: Cell Int): GsResult Form = match peekTok
                 let _ = bumpTok(s)?;
                 Ok(mkForm(tSp, ExLit(LitBool(false))))
             },
-            TkForall -> parseForallExpr(s, freshId, tSp),
             TkIdent(name) -> {
                 let _ = bumpTok(s)?;
-                if (name == "exists") {
-                    let exOpt = opt(backtrack(parseExistsHead))(s)?;
-                    match exOpt {
+                if (name == "forall" || name == "exists") {
+                    let qOpt = opt(backtrack(parseQuantifierHead))(s)?;
+                    match qOpt {
                         Some(ps) -> {
                             commit(s);
                             let body: Form = parseExprCur(s, freshId)?;
-                            Ok(buildQuantifierForm(tSp, "$gs$exists", ps, body))
+                            let qPrim = if (name == "forall") "$gs$forall" else "$gs$exists";
+                            Ok(buildQuantifierForm(tSp, qPrim, ps, body))
                         },
                         None ->
                             if (tryEatSym(s, "->")) {
@@ -1377,10 +1347,6 @@ def parseAtomExpr(s: GsCursor, freshId: Cell Int): GsResult Form = match peekTok
                     let (fields, rawClose) = sepEndByUntil((sc) -> parseStructInitField(sc, freshId), skipTok(TkComma), tok(TkRBrace))(s)?;
                     let closeSp = toAstSpan(rawClose);
                     Ok(mkForm(unionSpan(tSp, closeSp), ExStructInit(name, fields)))
-                } else if (name == "cell" && canStartCellExprArg(s, tSp.end)) {
-                    commit(s);
-                    let arg: Form = parseUnaryExpr(s, freshId)?;
-                    Ok(mkForm(unionSpan(tSp, arg.pos), ExApply(mkForm(tSp, ExVar("$gs$cellNew")), [arg])))
                 } else if (!isUpperByte(strByteAt(name, 0)) && tryEatSym(s, "->")) {
                     commit(s);
                     let body: Form = parseExprCur(s, freshId)?;
@@ -1394,34 +1360,6 @@ def parseAtomExpr(s: GsCursor, freshId: Cell Int): GsResult Form = match peekTok
         }
     },
 }
-
-def canStartCellExprArg(s: GsCursor, cellEndByte: Int): Bool =
-    if (hadNewline(s)) false
-    else match peekTok(s) {
-        None -> false,
-        Some(e) -> match e.kind {
-            TkInt(_) -> true,
-            TkInt32(_) -> true,
-            TkInt64(_) -> true,
-            TkFloat(_) -> true,
-            TkFloat32(_) -> true,
-            TkChar(_) -> true,
-            TkStr(_) -> true,
-            TkTrue -> true,
-            TkFalse -> true,
-            TkIdent(_) -> true,
-            TkLParen -> e.span.start > cellEndByte,
-            TkLBracket -> true,
-            TkIf -> true,
-            TkMatch -> true,
-            TkLet -> true,
-            TkSym(sym) -> {
-                let b0 = strByteAt(sym, 0);
-                (b0 == 33 && sym != "!=") || b0 == 126 || b0 == 64
-            },
-            _ -> false,
-        },
-    }
 
 def parsePostfixStep(s: GsCursor, freshId: Cell Int, prev: Form): GsResult (Option Form) =
     if (!hadNewline(s) && atTok(s, TkLParen)) {
@@ -1682,7 +1620,7 @@ def parseFormDefBody(s: GsCursor, freshId: Cell Int, vis: Visibility, startSp: S
         let rawPs = between(tok(TkLParen), tok(TkRParen), parseFnParamSeq)(s)?;
         let (ps, patBinds) = materializeFnParams(freshId, rawPs, true);
         let (retHasForall, retScmOpt) = if (tryEatSym(s, ":")) {
-            let hf = atTok(s, TkForall);
+            let hf = atForallSchemeStart(s);
             (hf, Some(parseTypeSchemeCur(s)?))
         } else (false, None);
         let fc = parseFnContractLoop(s, freshId, Nil, Nil, Nil)?;
@@ -1734,7 +1672,7 @@ def parseFormDefBody(s: GsCursor, freshId: Cell Int, vis: Visibility, startSp: S
         Ok(MkDef { ident: name, dpos: unionSpan(startSp, rawBody.pos), vis: vis, attrs: depAttrs, item: ItForm(form) })
     } else {
         let (valHasForall, valAnn0) = if (tryEatSym(s, ":")) {
-            let hf = atTok(s, TkForall);
+            let hf = atForallSchemeStart(s);
             (hf, Some(parseTypeSchemeCur(s)?))
         } else (false, None);
         let depAttrs: List DefAttr = match valAnn0 {
@@ -1828,30 +1766,38 @@ def parseDataDefBody(
     commit(s);
     let dname = parseUpperIdent(s)?;
     let tparams = parseInlineTypeParams(s)?;
-    let derived0 =
-        if (tryEatSym(s, ":")) sepBy1(parseUpperIdent, skipTok(TkComma))(s)?
-        else Nil;
     let (variants, closeSp, derived) =
         if (atTok(s, TkLParen)) {
             let _ = eatTok(s, TkLParen)?;
             let fs = sepEndBy(parseTupleFieldDecl, skipTok(TkComma))(s)?;
             let spClose = toAstSpan(eatTok(s, TkRParen)?);
-            let derived1 = match derived0 {
-                Nil -> if (tryEatSym(s, ":")) sepBy1(parseUpperIdent, skipTok(TkComma))(s)? else Nil,
-                _ -> derived0,
-            };
+            let derived1 = if (tryEatSym(s, ":")) sepBy1(parseUpperIdent, skipTok(TkComma))(s)? else Nil;
             ([MkVariantDef { vname: dname, vbody: VarTuple(fs) }], spClose, derived1)
         } else {
-            let _ = eatTok(s, TkLBrace)?;
-            let vs =
-                if (isRecordShorthandAfterLBrace(s)) {
-                    let fs = sepEndBy(parseNamedFieldDecl, skipTok(TkComma))(s)?;
-                    [MkVariantDef { vname: dname, vbody: VarStruct(fs) }]
-                } else {
-                    sepEndBy(parseDataVariant, skipTok(TkComma))(s)?
-                };
-            let spClose = toAstSpan(eatTok(s, TkRBrace)?);
-            (vs, spClose, derived0)
+            let derived0 =
+                if (tryEatSym(s, ":")) sepBy1(parseUpperIdent, skipTok(TkComma))(s)?
+                else Nil;
+            if (atTok(s, TkLParen)) {
+                let errSp = curAstSpan(s);
+                failSpanMsgHint(
+                    s,
+                    errSp,
+                    "deriving clause on tuple `data` must appear after `(...)`",
+                    "write `data " + dname + "(...) : Eq` instead of `data " + dname + " : Eq (...)`"
+                )?;
+                (Nil, errSp, Nil)
+            } else {
+                let _ = eatTok(s, TkLBrace)?;
+                let vs =
+                    if (isRecordShorthandAfterLBrace(s)) {
+                        let fs = sepEndBy(parseNamedFieldDecl, skipTok(TkComma))(s)?;
+                        [MkVariantDef { vname: dname, vbody: VarStruct(fs) }]
+                    } else {
+                        sepEndBy(parseDataVariant, skipTok(TkComma))(s)?
+                    };
+                let spClose = toAstSpan(eatTok(s, TkRBrace)?);
+                (vs, spClose, derived0)
+            }
         };
     let fullSp = unionSpan(startSp, closeSp);
     let extraItems = buildDerivedItems(derived, dname, tparams, fullSp, vis);

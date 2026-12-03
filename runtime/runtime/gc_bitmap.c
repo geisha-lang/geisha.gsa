@@ -6383,20 +6383,6 @@ void *gc_foreign_ptr_get(void *fp_void)
     return fp->raw_ptr;
 }
 
-/* Scoped Bump-Pointer Arena (NoScan raw bytes, 64-byte SIMD-aligned allocations) */
-#define ARENA_DEFAULT_BLOCK_SIZE (64u * 1024u)
-
-typedef struct gc_arena_block_t {
-    struct gc_arena_block_t *next;
-    size_t cap;
-    size_t used;
-    unsigned char data[];
-} gc_arena_block_t;
-
-typedef struct {
-    gc_arena_block_t *head;
-} gc_arena_t;
-
 /* Compiler-owned atomic storage. Only the compiler may free it. */
 void *gs_scoped_alloc(int64_t bytes)
 {
@@ -6627,50 +6613,4 @@ static void gs_region_trim(void)
     region_pool_count = 0;
     gs_mutex_unlock(&region_pool_mu);
     gs_region_free_slabs(slab);
-}
-
-void *gc_arena_new(void)
-{
-    gc_arena_t *a = (gc_arena_t *)malloc(sizeof(gc_arena_t));
-    if (a == NULL) abort();
-    a->head = NULL;
-    return (void *)a;
-}
-
-void *gc_arena_alloc(void *arena_void, int64_t size_bytes)
-{
-    if (arena_void == NULL || size_bytes <= 0) return NULL;
-    gc_arena_t *a = (gc_arena_t *)arena_void;
-    size_t n = ((size_t)size_bytes + 63u) & ~(size_t)63u;
-    gc_arena_block_t *b = a->head;
-    if (b == NULL || b->used + n > b->cap) {
-        size_t blk_cap = (n > ARENA_DEFAULT_BLOCK_SIZE) ? n : ARENA_DEFAULT_BLOCK_SIZE;
-        size_t hdr_sz = (sizeof(gc_arena_block_t) + 63u) & ~(size_t)63u;
-        unsigned char *raw = (unsigned char *)gs_aligned_alloc64(hdr_sz + blk_cap);
-        if (raw == NULL) {
-            abort();
-        }
-        b = (gc_arena_block_t *)raw;
-        b->next = a->head;
-        b->cap = blk_cap;
-        b->used = 0;
-        a->head = b;
-    }
-    size_t hdr_sz = (sizeof(gc_arena_block_t) + 63u) & ~(size_t)63u;
-    void *ptr = (unsigned char *)b + hdr_sz + b->used;
-    b->used += n;
-    return ptr;
-}
-
-void gc_arena_destroy(void *arena_void)
-{
-    if (arena_void == NULL) return;
-    gc_arena_t *a = (gc_arena_t *)arena_void;
-    gc_arena_block_t *b = a->head;
-    while (b != NULL) {
-        gc_arena_block_t *next = b->next;
-        gs_aligned_free(b);
-        b = next;
-    }
-    free(a);
 }

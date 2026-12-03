@@ -191,7 +191,7 @@ def containerPrimitive (callee : Ident) (i : Nat) (args : List Expr) (aux : Arra
   | some "arraySet", 0, [_, j, v] => (wordIndex j).map (.store · v)
   | some "ptrSetByte", 0, [_, j, v] => do
     return .store (← wordIndex j) (rawByte (← wordByte v))
-  | some "arrayClearSlot", 0, [_, j] => (wordIndex j).map .clear
+  | some "__arrayClearSlot", 0, [_, j] => (wordIndex j).map .clear
   | some "ptrSliceToString", 0, [_, size] => (wordIndex size).map .sliceString
   | some "ptrCopyBytes", 2, [_, _, _, off, size] => do
     return .readRange (← wordIndex off) (← wordIndex size)

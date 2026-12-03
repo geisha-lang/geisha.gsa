@@ -783,33 +783,34 @@ fi
 echo "PASS [differential_semantics]: native binary == Lean small-step --eval ($LEAN_DIFF_OUT)"
 
 # 9. Full-spectrum Core translation validation: Int64, Float, Float32, Char, MutArray,
-#    Arena/ForeignPtr/ScopedPtr FFI, pattern guards, global Cell, while+`?`, and shadowed param Cell
+#    ForeignPtr/ScopedPtr FFI, pattern guards, global Cell, while+`?`, and shadowed param Cell
 cat > "$TMP_DIR/full_ext.gsa" << 'EOF'
 use std.option.{Option, Some, None}
 use std.result.{Result, Ok, Err}
+use sys.ffi.{withStack, scopedSetByte, scopedByteAt}
 
-def gCounter: Cell Int = cellNew(10)
+def gCounter: Cell Int = cell 10
 
 def bumpGlobalAndShadow(x: Cell Int, n: Int): Int = {
-    cellSet(gCounter, cellGet(gCounter) + n);
-    let x = cellNew(n * 2);
-    let i = cellNew(0);
-    while (cellGet(i) < 3) {
-        let loopCell = cellNew(cellGet(i) + 1);
-        cellSet(x, cellGet(x) + cellGet(loopCell));
-        cellSet(i, cellGet(i) + 1)
+    gCounter <- @gCounter + n;
+    let x = cell (n * 2);
+    let i = cell 0;
+    while (@i < 3) {
+        let loopCell = cell (@i + 1);
+        x <- @x + @loopCell;
+        i <- @i + 1
     };
-    cellGet(x)
+    @x
 }
 
 def scanWhileTry(xs: List Int): Result Int String = {
-    let acc = cellNew(0);
-    let cur = cellNew(xs);
-    while (match cellGet(cur) { Nil -> false, _ -> true }) {
-        match cellGet(cur) {
+    let acc = cell 0;
+    let cur = cell xs;
+    while (match @cur { Nil -> false, _ -> true }) {
+        match @cur {
             Cons(v, rest) if (v >= 0) -> {
-                cellSet(acc, cellGet(acc) + v);
-                cellSet(cur, rest)
+                acc <- @acc + v;
+                cur <- rest
             },
             Cons(_, _) -> {
                 let _ = Err("neg")?;
@@ -818,28 +819,27 @@ def scanWhileTry(xs: List Int): Result Int String = {
             Nil -> (),
         }
     };
-    Ok(cellGet(acc))
+    Ok(@acc)
 }
 
 def main(): Void = {
-    let i64v = (intToI64(7) << 4) + intToI64(3);
+    let i64v = (7 << 4) + 3;
     let fv = 3.5 * 2.0 - 1.0;
     let f32v = floatToF32(fv) + floatToF32(1.5);
     let ch = 'G';
-    let arr = arrayNew(4, i64ToInt(i64v));
+    let arr = arrayNew(4, i64v);
     arraySet(arr, 1, floatToInt(fv) + f32ToInt(f32v));
-    let arenaByte = withArena((a) -> {
-        let p = arenaAlloc(a, intToI64(16));
-        scopedPtrSetByte(p, 0, charToInt(ch));
-        scopedPtrByteAt(p, 0)
+    let stackByte = withStack(16, (p) -> {
+        scopedSetByte(p, 0, charToInt(ch));
+        scopedByteAt(p, 0)
     });
-    let pBox = cellNew(1);
-    let s1 = bumpGlobalAndShadow(pBox, arenaByte - 70);
+    let pBox = cell 1;
+    let s1 = bumpGlobalAndShadow(pBox, stackByte - 70);
     let s2 = match scanWhileTry([1, 2, 3]) {
         Ok(v) -> v,
         Err(_) -> 0,
     };
-    let _ = arrayGet(arr, 1) + s1 + s2 + cellGet(gCounter);
+    let _ = arrayGet(arr, 1) + s1 + s2 + @gCounter;
     ()
 }
 EOF
@@ -849,7 +849,7 @@ EOF
 
 # 10. Full Language-Surface E2E Suite Translation Validation:
 #     Extract every positive standalone `.gsa` test program from `tests/run_tests.sh`
-#     (covering HKT, FunDeps, MTL, generic derive, Float32, Ptr/ScopedPtr/Arena/ForeignPtr,
+#     (covering HKT, FunDeps, MTL, generic derive, Float32, Ptr/ScopedPtr/ForeignPtr,
 #     ImmArray/parTabulate, @repr(C) structs, cFnPtr, radix/_ literals, sys.fs, sys.proc,
 #     std.toml.patch, codec.json, Task/MVar/Chan/Actor, etc.) and verify each with Lean 4!
 mkdir -p "$TMP_DIR/e2e_suite"
@@ -1257,13 +1257,13 @@ fi
 "$CHECKER_BIN" --verify-vcg "$TMP_DIR/vk_core.gscore"
 
 # Hash and Map numeric kernels are cross-checked independently of the string scan.
-"$GEISHA_BIN" verify stdlib/std/hash.gsa
-"$GEISHA_BIN" verify stdlib/std/map.gsa
-"$GEISHA_BIN" verify --fn nonNegativeHash --dump-core "$TMP_DIR/hash_kernel.gscore" stdlib/std/hash.gsa
+"$GEISHA_BIN" verify std.hash
+"$GEISHA_BIN" verify std.map
+"$GEISHA_BIN" verify --fn nonNegativeHash --dump-core "$TMP_DIR/hash_kernel.gscore" std.hash
 "$CHECKER_BIN" --verify-vcg "$TMP_DIR/hash_kernel.gscore"
 "$GEISHA_BIN" verify --fn hashTag --fn isOccupied --fn homeSlot --fn nextSlot --fn loadLimit --fn capacityFor \
     --fn packCounts --fn liveCount --fn usedCount --fn canCompact \
-    --dump-core "$TMP_DIR/map_kernels.gscore" stdlib/std/map.gsa
+    --dump-core "$TMP_DIR/map_kernels.gscore" std.map
 "$CHECKER_BIN" --verify-vcg "$TMP_DIR/map_kernels.gscore"
 echo "PASS [map_hash_numeric_kernel_contracts]"
 

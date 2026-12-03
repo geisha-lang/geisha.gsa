@@ -110,13 +110,12 @@ def ffiAndArenaRound(seed: Int): Int = {
         }
     });
     let s1 = c_sum_i32(fp, 16);
-    let s2 = withArena((a) -> {
-        let buf = arenaAlloc(a, intToI64(128));
-        let j = cellNew(0);
-        while (cellGet(j) < 16) {
-            let k = cellGet(j);
+    let s2 = withAlloca(128, (buf) -> {
+        let j = cell 0;
+        while (@j < 16) {
+            let k = @j;
             scopedPtrWriteI32Le(buf, k * 4, 2);
-            cellSet(j, k + 1)
+            j <- k + 1
         };
         c_sum_i32(buf, 16)
     });

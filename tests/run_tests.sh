@@ -1351,7 +1351,7 @@ else
     unset GEISHA_INDEX
 fi
 
-# 19. Zero-Copy Binary `Ptr` Read/Write + `floatToBits32` / `bits32ToFloat` + `ptrOffset`
+# 19. Zero-Copy Binary `Ptr` Read/Write + `f32ToBits32` / `bits32ToF32` + `ptrOffset`
 cat > "$TMP_DIR/t19_ptr_bin.gsa" << 'EOF'
 use std.str.{intToStr, i64ToStr}
 
@@ -1372,8 +1372,8 @@ def main(): Void = {
     let f64v = floatToInt(ptrReadF64Le(buf, 19) * 100.0);
     let offPtr = ptrOffset(buf, 3);
     let u32ViaOff = ptrReadU32Le(offPtr, 0);
-    let b32 = floatToBits32(1.5);
-    let rt32 = floatToInt(bits32ToFloat(b32) * 10.0);
+    let b32 = f32ToBits32(floatToF32(1.5));
+    let rt32 = floatToInt(f32ToFloat(bits32ToF32(b32)) * 10.0);
     printLn(
         intToStr(i8v) + "|" +
         intToStr(u16v) + "|" +
@@ -1712,15 +1712,14 @@ def main(): Void = {
         cellSet(i, cellGet(i) + 1)
     };
 
-    let arenaRes = withArena((a) -> {
-        let p1 = arenaAlloc(a, intToI64(1024));
-        let p2 = arenaAlloc(a, intToI64(1024));
+    let stackRes = withAlloca(2048, (p1) -> {
+        let p2 = scopedPtrOffset(p1, 1024);
         scopedPtrWriteF32Le64(p1, intToI64(0), floatToF32(12.0));
         scopedPtrWriteF32Le64(p2, intToI64(0), floatToF32(30.0));
         f32ToInt(scopedPtrReadF32Le64(p1, intToI64(0)) + scopedPtrReadF32Le64(p2, intToI64(0)))
     });
 
-    printLn(intToStr(fv) + "|" + intToStr(reclaimedOk) + "|" + intToStr(cellGet(sumAlloca)) + "|" + intToStr(arenaRes))
+    printLn(intToStr(fv) + "|" + intToStr(reclaimedOk) + "|" + intToStr(cellGet(sumAlloca)) + "|" + intToStr(stackRes))
 }
 EOF
 "$GEISHA_BIN" -e -o "$TMP_DIR/t26_scoped_mem.ll" "$TMP_DIR/t26_scoped_mem.gsa"
@@ -1758,10 +1757,7 @@ if "$GEISHA_BIN" -o "$TMP_DIR/t27_esc2" "$TMP_DIR/t27_esc2.gsa" 2>/dev/null; the
 fi
 cat > "$TMP_DIR/t27_esc3.gsa" << 'EOF'
 def main(): Void = {
-    let _ = withArena((a) -> {
-        let p = arenaAlloc(a, intToI64(64));
-        () -> scopedPtrByteAt(p, 0)
-    });
+    let _ = withAlloca(64, (p) -> () -> scopedPtrByteAt(p, 0));
     ()
 }
 EOF
@@ -1848,13 +1844,12 @@ def runAxpy(): Int = {
         scopedPtrWriteF32Le(pw, 8, floatToF32(4.0));
         scopedPtrWriteF32Le(pw, 12, floatToF32(5.0))
     });
-    withArena((a) -> {
-        let x = arenaAlloc(a, intToI64(16));
+    withAlloca(16, (x) -> {
         scopedPtrWriteF32Le(x, 0, floatToF32(10.0));
         scopedPtrWriteF32Le(x, 4, floatToF32(10.0));
         scopedPtrWriteF32Le(x, 8, floatToF32(10.0));
         scopedPtrWriteF32Le(x, 12, floatToF32(10.0));
-        // Mix ForeignPtr (`w`, `out`) and Arena ScopedPtr (`x`) directly in one flat extern call!
+        // Mix ForeignPtr (`w`, `out`) and stack ScopedPtr (`x`) directly in one flat extern call!
         c_axpy(w, x, out, 4)
     });
     withForeignPtr(out, (po) ->
@@ -1952,7 +1947,7 @@ instance (Eq a) => Eq (Box a)
 
 // Tuple shorthand with inline `: Eq` deriving (both before and after parens)
 data Pair2 a b (a, b) : Eq
-data Tag : Eq (Int)
+data Tag(Int) : Eq
 
 def main(): Void = {
     let m1 = MLP { l1: Linear { w: 2, b: 3 }, l2: Linear { w: 4, b: 5 } };
@@ -5000,9 +4995,10 @@ def singleDefLambda(x: Int): Int = ((v: Int) -> inc(v))(x)
 def crossLineRet(x: Int):
 Option (List Int) = Some([x])
 
-def bracelessLet(x: Int): Int =
-let y = x + 1 in
+def blockLet(x: Int): Int = {
+let y = x + 1;
 y * 2
+}
 
 def inlineLetIf(flag: Bool): Int = {
 let pick = if (flag) 1
@@ -5015,7 +5011,7 @@ let m = minI32If(true);
 let (u1, u2, u3, u4, u5) = unaryChains(5, true);
 let _ = constrainedRet(1);
 let _ = applyFn((n: Int) -> crossLineRet(n), 3);
-let s = singleDefLambda(10) + bracelessLet(4) + inlineLetIf(false);
+let s = singleDefLambda(10) + blockLet(4) + inlineLetIf(false);
 printLn(
 intToStr(m) + "|" + intToStr(u1) + "|" + intToStr(u2) + "|"
 + (if (u3 && u5) "1" else "0") + "|" + intToStr(u4) + "|" + intToStr(s)
@@ -5051,7 +5047,7 @@ required = [
     "    f: Int -> Option (List Int),\n",
     "def singleDefLambda(x: Int): Int = ((v: Int) -> inc(v))(x)",
     "def crossLineRet(x: Int):\n    Option (List Int) = Some([x])\n",
-    "def bracelessLet(x: Int): Int =\n    let y = x + 1 in\n    y * 2\n",
+    "def blockLet(x: Int): Int = {\n    let y = x + 1;\n    y * 2\n}\n",
     "    let pick = if (flag) 1\n        else 2;\n",
 ]
 for needle in required:
@@ -7068,8 +7064,7 @@ pub def testForeignAndArena(): Int = {
         scopedPtrWriteI32Le(p, 4, 222);
         scopedPtrReadI32Le(p, 0) + scopedPtrReadI32Le(p, 4)
     });
-    let v2 = withArena((a: Arena) -> {
-        let sp = arenaAlloc(a, intToI64(8));
+    let v2 = withAlloca(8, (sp: ScopedPtr) -> {
         scopedPtrWriteI32Le(sp, 0, 1000);
         scopedPtrWriteI32Le(sp, 4, 234);
         scopedPtrReadI32Le(sp, 0) + scopedPtrReadI32Le(sp, 4)
@@ -8704,10 +8699,8 @@ def simdCheckedSum(v: I32x4): Int
 
 def main(): Void = {
     let s = "0123456789ABCDEF";
-    let sumBytes = withStrPtr(s, (p) -> {
-        let v: U8x16 = simdLoadScoped(p, intToI64(0));
-        reduceAdd(v)
-    });
+    let v: U8x16 = std.simd.simdLoadStr(s, 0);
+    let sumBytes = reduceAdd(v);
     let iv: I32x4 = iota();
     let cs = simdCheckedSum(iv);
     let bz = trailingZeros64(intToI64(1) << 42) + leadingZeros(1 << 20) + leadingZeros64(intToI64(1) << 60);
@@ -10276,9 +10269,9 @@ use std.result.{Ok, Err}
 
 def keepNonScoped: forall a. (NoScoped a) => a -> a = (x) -> x
 
-verified def existsDotOk(n: Int): Bool
+verified def existsArrowOk(n: Int): Bool
     requires n >= 0
-    ensures exists (k: Int). k == n
+    ensures exists (k: Int) -> k == n
 = true
 
 def maybePanic(flag: Bool): Int =
@@ -10296,7 +10289,7 @@ def main(): Void = {
         Err(_) -> false,
     };
     let ok = keepNonScoped(maybePanic(false)) == 42
-        && existsDotOk(3)
+        && existsArrowOk(3)
         && backBig == big
         && backNeg == neg
         && decOk;
@@ -10932,7 +10925,7 @@ def sumTo(n: Int): Int = {
     @acc
 }
 
-def cellAsVarName(cell: Int): Int = cell - 3
+def softKwsAsVarName(in: Int, forall: Int): Int = in - forall
 
 def main(): Void = {
     let s = sumTo(10);
@@ -10947,7 +10940,7 @@ def main(): Void = {
     let v2 = lookupOr(m, "miss", 7);
     let eqOk = same(3, 3) && !same(3, 4);
     let mn = minOf(8, 2);
-    let cv = cellAsVarName(10);
+    let cv = softKwsAsVarName(10, 3);
     printLn(
         intToStr(s) + "|" + intToStr(@box.cnt) + "|" + intToStr(@@nested) + "|"
         + (if (inv && eqOk) "ok" else "bad") + "|" + intToStr(v1) + "," + intToStr(v2)
@@ -11026,23 +11019,20 @@ cat > "$TMP_DIR/t_astra_cell_fn_and_at.gsa" << 'EOF'
 use std.str.intToStr
 use sys.io.readLine
 
-def cell(n: Int): Int = {
-    printLn("called:" + intToStr(n));
-    n + 1
-}
-
 def (@)(a: Int, b: Int): Int = a * 10 + b
 
 def main(): Void = {
     let r = cell(3);
     let c = cell (4 + 1);
     let f = exists -> exists + 1;
+    let g = forall -> forall + 2;
+    let in = 7;
     let lineLen = match readLine() { Some(s) -> strLen(s), None -> -1 };
-    printLn(intToStr(r) + "|" + intToStr(@c) + "|" + intToStr(1 @ 2) + "|" + intToStr(f(9)) + "|" + intToStr(lineLen))
+    printLn(intToStr(@r) + "|" + intToStr(@c) + "|" + intToStr(1 @ 2) + "|" + intToStr(f(9)) + "|" + intToStr(g(in)) + "|" + intToStr(lineLen))
 }
 EOF
 "$GEISHA_BIN" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/t_astra_cell_fn_and_at$EXE_EXT" "$TMP_DIR/t_astra_cell_fn_and_at.gsa"
-assert_eq "astra_cell_call_crlf_exists_at" "$(printf 'called:3\n4|5|12|10|1')" "$(printf 'A\r\n' | "$TMP_DIR/t_astra_cell_fn_and_at$EXE_EXT")"
+assert_eq "astra_cell_call_crlf_exists_at" "3|5|12|10|9|1" "$(printf 'A\r\n' | "$TMP_DIR/t_astra_cell_fn_and_at$EXE_EXT")"
 
 FMT_AT="$("$GEISHA_BIN" fmt --stdout "$TMP_DIR/t_astra_cell_fn_and_at.gsa")"
 if ! printf '%s' "$FMT_AT" | grep -q '1 @ 2'; then
@@ -11159,7 +11149,7 @@ use std.option.{Option, Some, None}
 use std.str.{intToStr, i64ToStr}
 use sys.gc
 use sys.objc.{methodEncoding, checkEncoding}
-use sys.ffi.{ptrFromInt, toInt, ptrSize, allocBytes, sliceToString, foreignAlloc, foreignBorrowed, withForeign, withStr, withStack, withRegion, allocInArena, fnPtrRaw}
+use sys.ffi.{ptrFromInt, toInt, ptrSize, allocBytes, sliceToString, foreignAlloc, foreignBorrowed, withForeign, withStack, fnPtrRaw}
 
 extern data DemoPoint {
     x: Float,
@@ -11209,14 +11199,8 @@ def main(): Void = {
         scopedPtrSetByte(sp, 0, 42);
         scopedPtrByteAt(sp, 0)
     });
-    let sb = withStr("Z", sp -> scopedPtrByteAt(sp, 0));
     let st = withStack(8, sp -> {
         scopedPtrSetByte(sp, 0, 77);
-        scopedPtrByteAt(sp, 0)
-    });
-    let ar = withRegion(a -> {
-        let sp = allocInArena(a, intToI64(8));
-        scopedPtrSetByte(sp, 0, 88);
         scopedPtrByteAt(sp, 0)
     });
 
@@ -11225,12 +11209,12 @@ def main(): Void = {
         + "|" + d1 + "|" + td1 + "|" + td2
         + "|" + enc1 + "|" + (if (enc1 == enc2 && enc2 == enc3 && enc3 == enc4) "objc_ok" else "objc_bad")
         + "|" + (if (nullOk && borByte == 97) "ffi_ok" else "ffi_bad") + "|" + sbuf
-        + "|" + intToStr(fb) + "," + intToStr(sb) + "," + intToStr(st) + "," + intToStr(ar)
+        + "|" + intToStr(fb) + "," + intToStr(st)
     )
 }
 EOF
 "$GEISHA_BIN" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/t_sys_gc_objc_ffi$EXE_EXT" "$TMP_DIR/t_sys_gc_objc_ffi.gsa"
-assert_eq "sys_gc_objc_ffi_canonical_exports" "gc_ok|hello-gc|hello-gc|none|q@:{DemoPoint=dd}B|objc_ok|ffi_ok|abc|42,90,77,88" "$("$TMP_DIR/t_sys_gc_objc_ffi$EXE_EXT")"
+assert_eq "sys_gc_objc_ffi_canonical_exports" "gc_ok|hello-gc|hello-gc|none|q@:{DemoPoint=dd}B|objc_ok|ffi_ok|abc|42,77" "$("$TMP_DIR/t_sys_gc_objc_ffi$EXE_EXT")"
 
 cat > "$TMP_DIR/t_sys_objc_mismatch.gsa" << 'EOF'
 use sys.objc.{checkEncoding}
@@ -11248,9 +11232,9 @@ PASS=$((PASS + 1))
 
 cat > "$TMP_DIR/t_sys_gc_noscoped_reject.gsa" << 'EOF'
 use sys.gc
-use sys.ffi.{withStr}
+use sys.ffi.{withStack}
 def main(): Void = {
-    let _ = withStr("hi", sp -> sys.gc.pin(sp));
+    let _ = withStack(8, sp -> sys.gc.pin(sp));
     ()
 }
 EOF
@@ -13109,9 +13093,9 @@ instance (Codec a, Codec b) => Codec (Prod a b) {
     }
 }
 
-data UserId : FromJson, ToJson, Eq (Int)
+data UserId(Int) : FromJson, ToJson, Eq
 data User : FromJson, ToJson, FromOpt, Codec, Eq { name: String, age: Int }
-data Pair : FromJson, ToJson, Eq (Int, String)
+data Pair(Int, String) : FromJson, ToJson, Eq
 data MangleEdge : FromJson, ToJson, Eq { a_b: Int, a: Int, b: Int }
 data Shape : FromJson, ToJson, Eq {
     Circle(Float),
@@ -14268,18 +14252,18 @@ if command -v node >/dev/null 2>&1; then
 fi
 PASS=$((PASS + 1))
 
-# (f) WasmGC reachability pruning: importing sys.ffi.{withStack,withStr,withRegion} and sys.io.writeChar succeeds
+# (f) WasmGC reachability pruning: importing sys.ffi.{withStack,withForeign,foreignAlloc} and sys.io.writeChar succeeds
 if command -v node >/dev/null 2>&1; then
     cat > "$TMP_DIR/t65_wasmgc_ffi_io.gsa" << 'EOF'
 use std.str.intToStr
-use sys.ffi.{withStack, withStr, withRegion}
+use sys.ffi.{withStack, withForeign, foreignAlloc}
 use sys.io.writeChar
 def main(): Void = {
     let a = withStack(8, _ -> 10);
-    let b = withStr("hi", _ -> 20);
-    let c = withRegion(_ -> 12);
+    let fp = foreignAlloc(8);
+    let b = withForeign(fp, _ -> 32);
     writeChar('[');
-    printLn(intToStr(a + b + c) + "]")
+    printLn(intToStr(a + b) + "]")
 }
 EOF
     "$GEISHA_BIN" --target wasm-gc -o "$TMP_DIR/t65_wasmgc_ffi_io.wasm" "$TMP_DIR/t65_wasmgc_ffi_io.gsa"
@@ -15181,6 +15165,78 @@ if [ "$T66_IHA_RC" -eq 0 ] || ! printf '%s' "$T66_IHA_ERR" | grep -q "Purity err
     echo "FAIL [stage2_impure_hetero_add]: expected Purity error for impure hetero Add Int Bool Bool, got rc=$T66_IHA_RC: $T66_IHA_ERR" >&2
     exit 1
 fi
+PASS=$((PASS + 1))
+
+# 67. Stage 4: `TkCell` prefix keyword, `let...in`/`in` removal, contextual `forall`, single-position tuple deriving & removed builtins
+cat > "$TMP_DIR/t67_stage4_pos.gsa" << 'EOF'
+use std.str.intToStr
+use std.simd.{U8x16, simdLoadStrTail, reduceAdd}
+
+data Tok(Int) : Eq
+
+def main(): Void = {
+    let in = 12;
+    let forall = 30;
+    let c1 = cell(in);
+    let c2 = cell (forall);
+    let c3 = cell 100;
+    c1 <- @c1 + 1;
+    let eqOk = if (Tok(1) == Tok(1) && !(Tok(1) == Tok(2))) 1 else 0;
+    let tailV: U8x16 = simdLoadStrTail("ABC", 0, 3);
+    let tailSum = reduceAdd(tailV);
+    printLn(intToStr(@c1) + "|" + intToStr(@c2) + "|" + intToStr(@c3) + "|" + intToStr(eqOk) + "|" + intToStr(tailSum))
+}
+EOF
+"$GEISHA_BIN" check "$TMP_DIR/t67_stage4_pos.gsa" >/dev/null
+"$GEISHA_BIN" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/t67_stage4_pos$EXE_EXT" "$TMP_DIR/t67_stage4_pos.gsa"
+assert_eq "stage4_pos_native" "13|30|100|1|198" "$("$TMP_DIR/t67_stage4_pos$EXE_EXT")"
+if command -v node >/dev/null 2>&1; then
+    "$GEISHA_BIN" --target js -o "$TMP_DIR/t67_stage4_pos.mjs" "$TMP_DIR/t67_stage4_pos.gsa"
+    assert_eq "stage4_pos_js" "13|30|100|1|198" "$(node "$TMP_DIR/t67_stage4_pos.mjs")"
+    "$GEISHA_BIN" --target wasm-gc -o "$TMP_DIR/t67_stage4_pos_wgc.wasm" "$TMP_DIR/t67_stage4_pos.gsa"
+    assert_eq "stage4_pos_wasmgc" "13|30|100|1|198" "$(node "$TMP_DIR/t67_stage4_pos_wgc.mjs")"
+fi
+
+# Negative checks: `cell` as ident, `let ... in`, `data X : Eq (Int)`, quantifier dot, removed builtins, internal `__arrayClearSlot`
+for case_spec in \
+    "cell_as_fn|def cell(x: Int): Int = x" \
+    "cell_as_var|def main(): Void = { let cell = 1; () }" \
+    "let_in_expr|def f(x: Int): Int = let y = x + 1 in y" \
+    "let_in_block|def f(x: Int): Int = { let y = x + 1 in y }" \
+    "tuple_derive_before|data Bad : Eq (Int)" \
+    "forall_dot|def f(x: Int): Int requires forall (i: Int). i == i = x" \
+    "exists_dot|def f(x: Int): Int requires exists (i: Int). i == x = x" \
+    "removed_withArena|def main(): Void = { let _ = withArena(a -> 1); () }" \
+    "removed_withStrPtr|def main(): Void = { let _ = withStrPtr(\"a\", p -> 1); () }" \
+    "removed_floatToBits32|def main(): Void = { let _ = floatToBits32(1.0); () }" \
+    "removed_bits32ToFloat|def main(): Void = { let _ = bits32ToFloat(0); () }" \
+    "removed_arrayClearSlot|def main(): Void = { let a = arrayNew(1, 0); arrayClearSlot(a, 0) }" \
+    "internal_arrayClearSlot|def main(): Void = { let a = arrayNew(1, 0); __arrayClearSlot(a, 0) }"; do
+    c_name="${case_spec%%|*}"
+    c_src="${case_spec#*|}"
+    printf '%s\n' "$c_src" > "$TMP_DIR/t67_neg_${c_name}.gsa"
+    if "$GEISHA_BIN" check "$TMP_DIR/t67_neg_${c_name}.gsa" >/dev/null 2>&1; then
+        echo "FAIL [stage4_neg_${c_name}]: expected compile failure for: $c_src" >&2
+        exit 1
+    fi
+done
+echo "PASS [stage4_neg_checks]: all 13 Stage 4 syntax/builtin rejections verified"
+PASS=$((PASS + 1))
+
+# Deprecation warnings for cellNew / cellGet / cellSet
+cat > "$TMP_DIR/t67_cell_dep.gsa" << 'EOF'
+def main(): Void = {
+    let c = cellNew(1);
+    cellSet(c, cellGet(c) + 1)
+}
+EOF
+T67_DEP_OUT="$("$GEISHA_BIN" check "$TMP_DIR/t67_cell_dep.gsa" 2>&1)"
+for needle in "'cellNew' is deprecated" "'cellGet' is deprecated" "'cellSet' is deprecated"; do
+    if ! printf '%s' "$T67_DEP_OUT" | grep -q "$needle"; then
+        echo "FAIL [stage4_cell_dep]: missing $needle in: $T67_DEP_OUT" >&2
+        exit 1
+    fi
+done
 PASS=$((PASS + 1))
 
 echo "All $PASS end-to-end test suites passed!"

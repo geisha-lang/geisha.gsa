@@ -119,9 +119,6 @@ void gs_region_scanned_enter(gs_scanned_region_t *region);
 void *gs_region_scanned_alloc(gs_scanned_region_t *region, uint64_t header);
 void gs_region_scanned_release(gs_scanned_region_t *region);
 
-void *gc_arena_new(void);
-void *gc_arena_alloc(void *arena, int64_t size_bytes);
-void gc_arena_destroy(void *arena);
 
 #ifdef __DEBUG
 #ifndef __DEBUG_OUT
