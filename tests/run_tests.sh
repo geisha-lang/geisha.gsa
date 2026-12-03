@@ -2983,6 +2983,46 @@ if "$GEISHA_BIN" check "$TMP_DIR/t34b_i64_not_i32.gsa" >/dev/null 2>&1; then
     echo "FAIL [i64_not_i32]: 10i64 must not coerce to Int32" >&2
     exit 1
 fi
+
+# Astra PR #119 regressions:
+# (a) Entry `type Int = Bool` must not capture built-in `Int64` in another module
+SHADOW_I64_DIR="$TMP_DIR/t34b_int_shadow_mod"
+mkdir -p "$SHADOW_I64_DIR"
+cat > "$SHADOW_I64_DIR/library.gsa" << 'EOF'
+pub def isTen(x: Int64): Bool = x == 10i64
+EOF
+cat > "$SHADOW_I64_DIR/main.gsa" << 'EOF'
+use library.isTen
+type Int = Bool
+def main(): Void = printLn(if (isTen(10i64)) "pass" else "fail")
+EOF
+"$GEISHA_BIN" --src-root "$SHADOW_I64_DIR" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/t34b_int_shadow$EXE_EXT" "$SHADOW_I64_DIR/main.gsa"
+assert_eq "int64_not_captured_by_user_type_int" "pass" "$("$TMP_DIR/t34b_int_shadow$EXE_EXT")"
+
+# (b) Local/top-level shadowed `intToI64` must not trigger deprecation warning
+cat > "$TMP_DIR/t34b_shadow_inttoi64.gsa" << 'EOF'
+def main(): Void = {
+    let intToI64 = (n: Int) -> n + 9;
+    let _ = intToI64(5);
+    ()
+}
+EOF
+T34B_SHDW_CHK=$("$GEISHA_BIN" check "$TMP_DIR/t34b_shadow_inttoi64.gsa" 2>&1)
+if echo "$T34B_SHDW_CHK" | grep -q "warning\[deprecated\]"; then
+    echo "FAIL [shadow_inttoi64_no_warn]: shadowed local intToI64 must not emit deprecation warning, got: $T34B_SHDW_CHK" >&2
+    exit 1
+fi
+
+# (c) User directory named `cache/p/local` must NOT suppress deprecation warnings
+mkdir -p "$TMP_DIR/cache/p/local"
+cat > "$TMP_DIR/cache/p/local/warn.gsa" << 'EOF'
+def main(): Void = { let _ = bitNot64(1); () }
+EOF
+T34B_CACHEP_CHK=$("$GEISHA_BIN" check "$TMP_DIR/cache/p/local/warn.gsa" 2>&1)
+if ! echo "$T34B_CACHEP_CHK" | grep -q "'bitNot64' is deprecated"; then
+    echo "FAIL [local_cache_p_still_warns]: user file under cache/p/local must still warn, got: $T34B_CACHEP_CHK" >&2
+    exit 1
+fi
 PASS=$((PASS + 1))
 
 # Verify removed legacy syntax & stdlib/builtin items + opaque stdlib containers are rejected:
