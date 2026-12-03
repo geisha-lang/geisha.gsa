@@ -606,128 +606,72 @@ fi
 echo "PASS [missing_superclass_rejected]: rejected missing superclass instance"
 PASS=$((PASS + 1))
 
-# 12. `--target wasm32`: Full Geisha -> LLVM -> wasm32 -> Node.js WebAssembly E2E (ADT + JSON + Host Import/Export)
-if [ -f "./build/wasm_rt.o" ] && command -v node >/dev/null 2>&1; then
-cat > "$TMP_DIR/t12_wasm.gsa" << 'EOF'
-use std.result.{Ok, Err}
-use std.codec.{Encode, Decoder, object, (:=), (|>), succeed, req, withDefault, int, str}
-use json.{toJson, decodeString}
-
-extern "host_notify" def hostNotify(msg: String): Void
-
-data Hero {
-    Hero { name: String, hp: Int },
-}
-
-instance Encode Hero {
-    def encode(h) = object([
-        "name" := h.name,
-        "hp"   := h.hp,
-    ])
-}
-
-def decodeHero(): Decoder Hero =
-    succeed((name) -> (hp) -> Hero { name: name, hp: hp })
-        |> req("name", str)
-        |> withDefault("hp", int, 100)
-
-def counter: Cell Int = cellNew(0)
-
-def bump(delta: Int): Int = {
-    let next = cellGet(counter) + delta;
-    cellSet(counter, next);
-    next
-}
-
-def handle_json(raw: String): String =
-    match decodeString(decodeHero(), raw) {
-        Ok(h) -> {
-            let boosted = Hero { name: h.name, hp: h.hp + cellGet(counter) };
-            let out = toJson(boosted);
-            hostNotify(out);
-            out
-        },
-        Err(_) -> "{\"err\":\"bad\"}",
-    }
-
-def applyClosure(f: Float -> String, x: Float): String = f(x)
-
-def float_closure_probe(tag: String, w: Float, y0: Float): String = {
-    let fmt = (cx: Float) -> tag + ":" + std.str.intToStr(floatToInt(cx + w * 2.0 + y0));
-    applyClosure(fmt, 10.5)
-}
-
-def scoped_capture_probe(base: Int, scale: Int): Int = {
-    let fromArena = withArena((a) -> {
-        let p = arenaAlloc(a, intToI64(16));
-        scopedPtrWriteF32Le(p, 0, floatToF32(intToFloat(base * scale)));
-        f32ToInt(scopedPtrReadF32Le(p, 0))
-    });
-    let fromAlloca = withAlloca(16, (p) -> {
-        scopedPtrWriteF32Le(p, 0, floatToF32(intToFloat(base + scale)));
-        f32ToInt(scopedPtrReadF32Le(p, 0))
-    });
-    let fp = foreignPtrAlloc(intToI64(16));
-    let fromForeign = withForeignPtr(fp, (p) -> {
-        scopedPtrWriteF32Le(p, 0, floatToF32(intToFloat(scale * 3)));
-        f32ToInt(scopedPtrReadF32Le(p, 0))
-    });
-    let arr = parTabulate(4, (i) -> base + i * scale);
-    let fromTab = immArrayGet(arr, 0) + immArrayGet(arr, 1) + immArrayGet(arr, 2) + immArrayGet(arr, 3);
-    fromArena + fromAlloca + fromForeign + fromTab
-}
-
-def main(): Void = cellSet(counter, 10)
+# 12. Retired `wasm32` target & flag diagnostics (`--target wasm32`, `--strip`, `--slim-runtime`, `[target.wasm32]`)
+cat > "$TMP_DIR/t12_retire.gsa" << 'EOF'
+def main(): Void = ()
 EOF
-"$GEISHA_BIN" --target wasm32 --pkg "json=$JSON_PKG_SRC" --pkg "parsec=$PARSEC_PKG_SRC" --dep "json:parsec=parsec" --runtime ./build/wasm_rt.o -o "$TMP_DIR/t12_wasm.wasm" "$TMP_DIR/t12_wasm.gsa"
-WASM_OUT="$(node -e '
-const fs = require("fs");
-const bytes = fs.readFileSync(process.argv[1]);
-const enc = new TextEncoder();
-const dec = new TextDecoder();
-let mem, ex, notified = "";
-const readStr = (ptr) => {
-  const len = ex.gs_wasm_str_len(ptr);
-  return dec.decode(new Uint8Array(mem.buffer, ptr, len));
-};
-const writeStr = (s) => {
-  const raw = enc.encode(s);
-  const ptr = ex.gs_wasm_alloc(raw.length + 1);
-  const view = new Uint8Array(mem.buffer, ptr, raw.length + 1);
-  view.set(raw);
-  view[raw.length] = 0;
-  return ptr;
-};
-WebAssembly.instantiate(bytes, {
-  env: {
-    host_notify: (ptr) => { notified = readStr(ptr); },
-    gs_log: () => {},
-  }
-}).then(({ instance }) => {
-  ex = instance.exports;
-  mem = ex.memory;
-  ex.__geisha_init();
-  const c = ex.bump(5n);
-  const resPtr = ex.handle_json(writeStr("{\"name\":\"Tingfeng\"}"));
-  const res = readStr(resPtr);
-  const syncOk = (notified === res ? "sync" : "diff");
-  const clsRes = readStr(ex.float_closure_probe(writeStr("card"), 25.0, 4.5));
-  const capRes = ex.scoped_capture_probe(7n, 5n);
-  // Verify frame-boundary mark-sweep GC reclaims transient garbage while preserving global Cell root
-  let totalReclaimed = 0;
-  for (let i = 0; i < 200; i++) {
-    const p = ex.handle_json(writeStr("{\"name\":\"LoopFrame\"}"));
-    if (ex.gs_wasm_str_len(p) <= 0) throw new Error("empty json");
-    totalReclaimed += ex.gs_wasm_gc_collect();
-  }
-  const liveAfter = ex.gs_wasm_heap_live();
-  const c2 = ex.bump(1n);
-  const gcOk = (totalReclaimed > 20000 && liveAfter < 4096 && c2 === 16n) ? "gc-ok" : ("gc-bad:" + totalReclaimed + ":" + liveAfter + ":" + c2);
-  console.log(c + "|" + res + "|" + syncOk + "|" + clsRes + "|" + capRes + "|" + gcOk);
-});
-' "$TMP_DIR/t12_wasm.wasm")"
-assert_eq "wasm32_codec_json_and_host_ffi" '15|{"name":"Tingfeng","hp":115}|sync|card:65|120|gc-ok' "$WASM_OUT"
+T12_ERR="$("$GEISHA_BIN" --target wasm32 -o "$TMP_DIR/t12_retire.wasm" "$TMP_DIR/t12_retire.gsa" 2>&1 || true)"
+if "$GEISHA_BIN" --target wasm32 -o "$TMP_DIR/t12_retire.wasm" "$TMP_DIR/t12_retire.gsa" >/dev/null 2>&1; then
+    echo "FAIL [wasm32_retired_cli]: expected --target wasm32 to fail" >&2
+    exit 1
 fi
+if ! printf '%s\n' "$T12_ERR" | grep -q "retired" || ! printf '%s\n' "$T12_ERR" | grep -q "wasm-gc"; then
+    echo "FAIL [wasm32_retired_cli_msg]: unexpected error: $T12_ERR" >&2
+    exit 1
+fi
+for bad_flag in --strip --slim-runtime; do
+    F_ERR="$("$GEISHA_BIN" "$bad_flag" "$TMP_DIR/t12_retire.gsa" 2>&1 || true)"
+    if "$GEISHA_BIN" "$bad_flag" "$TMP_DIR/t12_retire.gsa" >/dev/null 2>&1; then
+        echo "FAIL [wasm32_retired_flag]: expected $bad_flag to fail" >&2
+        exit 1
+    fi
+    if ! printf '%s\n' "$F_ERR" | grep -q "removed with the wasm32 target"; then
+        echo "FAIL [wasm32_retired_flag_msg]: unexpected error for $bad_flag: $F_ERR" >&2
+        exit 1
+    fi
+done
+T12_PROJ="$TMP_DIR/t12_retire_proj"
+mkdir -p "$T12_PROJ/src"
+cat > "$T12_PROJ/src/main.gsa" << 'EOF'
+def main(): Void = ()
+EOF
+cat > "$T12_PROJ/geisha.toml" << 'EOF'
+name = "t12_retire_proj"
+version = "0.1.0"
+
+[target.wasm32]
+exports = ["main"]
+EOF
+ABS_GEISHA_12="$(cd "$(dirname "$GEISHA_BIN")" && pwd)/$(basename "$GEISHA_BIN")"
+T12_TOML_ERR="$(cd "$T12_PROJ" && "$ABS_GEISHA_12" check 2>&1 || true)"
+if (cd "$T12_PROJ" && "$ABS_GEISHA_12" check >/dev/null 2>&1); then
+    echo "FAIL [wasm32_retired_toml]: expected [target.wasm32] to be rejected" >&2
+    exit 1
+fi
+if ! printf '%s\n' "$T12_TOML_ERR" | grep -q "retired" || ! printf '%s\n' "$T12_TOML_ERR" | grep -q "wasm-gc"; then
+    echo "FAIL [wasm32_retired_toml_msg]: unexpected error: $T12_TOML_ERR" >&2
+    exit 1
+fi
+for bad_key in "strip = true" "slim_runtime = true"; do
+    cat > "$T12_PROJ/geisha.toml" << EOF
+name = "t12_retire_proj"
+version = "0.1.0"
+
+[target.wasm-gc]
+$bad_key
+EOF
+    TK_ERR="$(cd "$T12_PROJ" && "$ABS_GEISHA_12" check 2>&1 || true)"
+    if (cd "$T12_PROJ" && "$ABS_GEISHA_12" check >/dev/null 2>&1); then
+        echo "FAIL [wasm32_retired_toml_key]: expected '$bad_key' to be rejected" >&2
+        exit 1
+    fi
+    if ! printf '%s\n' "$TK_ERR" | grep -q "removed with the wasm32 target"; then
+        echo "FAIL [wasm32_retired_toml_key_msg]: unexpected error for '$bad_key': $TK_ERR" >&2
+        exit 1
+    fi
+done
+echo "PASS [wasm32_retired_diagnostics]: --target wasm32, --strip, --slim-runtime, [target.wasm32], strip & slim_runtime rejected cleanly"
+PASS=$((PASS + 1))
 
 # 13. Mode-Polymorphic `Send` Closures & Implicit Mode-Lifted ADTs (Positive + 8 Negative Soundness Checks)
 cat > "$TMP_DIR/t13_send_modes_ok.gsa" << 'EOF'
@@ -4157,27 +4101,27 @@ else
     PASS=$((PASS + 1))
 fi
 
-# 38b. Verify single-file vs project-mode (`geisha build -g --target wasm32`) DWARF section parity
-WASM_DBG_PROJ="$TMP_DIR/t38_wasm_dbg"
-mkdir -p "$WASM_DBG_PROJ/src"
-cat > "$WASM_DBG_PROJ/geisha.toml" << 'EOF'
-name = "t38_wasm_dbg"
+# 38b. Verify single-file vs project-mode (`geisha build -g -c`) DWARF section parity
+NAT_DBG_PROJ="$TMP_DIR/t38_nat_dbg"
+mkdir -p "$NAT_DBG_PROJ/src"
+cat > "$NAT_DBG_PROJ/geisha.toml" << 'EOF'
+name = "t38_nat_dbg"
 version = "0.1.0"
 EOF
-cat > "$WASM_DBG_PROJ/src/main.gsa" << 'EOF'
+cat > "$NAT_DBG_PROJ/src/main.gsa" << 'EOF'
 pub def addOne(x: Int): Int = x + 1
 def main(): Void = { let _ = addOne(41); () }
 EOF
 ABS_GEISHA_38="$(cd "$(dirname "$GEISHA_BIN")" && pwd)/$(basename "$GEISHA_BIN")"
-"$ABS_GEISHA_38" -g -c --target wasm32 -o "$TMP_DIR/t38_single.o" "$WASM_DBG_PROJ/src/main.gsa"
-(cd "$WASM_DBG_PROJ" && "$ABS_GEISHA_38" build -g -c --target wasm32 -o "$TMP_DIR/t38_proj.o")
-for wobj in "$TMP_DIR/t38_single.o" "$TMP_DIR/t38_proj.o"; do
-    if ! grep -aq "debug_info" "$wobj" || ! grep -aq "debug_line" "$wobj"; then
-        echo "FAIL [dwarf_wasm_parity]: missing .debug_info/.debug_line in $wobj" >&2
+"$ABS_GEISHA_38" -g -c -o "$TMP_DIR/t38_single.o" "$NAT_DBG_PROJ/src/main.gsa"
+(cd "$NAT_DBG_PROJ" && "$ABS_GEISHA_38" build -g -c -o "$TMP_DIR/t38_proj.o")
+for nobj in "$TMP_DIR/t38_single.o" "$TMP_DIR/t38_proj.o"; do
+    if ! grep -aq "debug_info" "$nobj" || ! grep -aq "debug_line" "$nobj"; then
+        echo "FAIL [dwarf_obj_parity]: missing .debug_info/.debug_line in $nobj" >&2
         exit 1
     fi
 done
-echo "PASS [dwarf_wasm_parity]: single-file and project-mode geisha build -g --target wasm32 both emit .debug_info/.debug_line"
+echo "PASS [dwarf_obj_parity]: single-file and project-mode geisha build -g -c both emit .debug_info/.debug_line"
 PASS=$((PASS + 1))
 
 # 37. Incremental Multi-CGU Build, Content-Addressed `.o` Cache Hit/Invalidation, `c_sources` Cache & `--opt`/`--dev`/`--release`/`--single-cgu`
@@ -4554,31 +4498,6 @@ fi
 T37_BB_OUT="$("$TMP_DIR/t37_blackbox")"
 assert_eq "bench_blackbox_values" "5050|42|7|true|ok|7|16|12" "$T37_BB_OUT"
 
-# 37b-wasm: Verify `std.bench.blackBox` compiles & links for `--target wasm32` with ZERO wasm-ld signature warnings
-cat > "$TMP_DIR/t37_blackbox_wasm.gsa" << 'EOF'
-use std.bench.{blackBox, blackBoxBarrier}
-
-pub def run_wasm_bb(n: Int): Int = {
-    let s = blackBox("hello");
-    let p = blackBox((n, strLen(s)));
-    blackBoxBarrier();
-    let (a, b) = p;
-    a + b
-}
-
-def main(): Void = { let _ = run_wasm_bb(10); () }
-EOF
-WASM_BB_ERR="$("$GEISHA_BIN" --target wasm32 --export run_wasm_bb -o "$TMP_DIR/t37_blackbox_wasm.wasm" "$TMP_DIR/t37_blackbox_wasm.gsa" 2>&1)"
-if printf '%s\n' "$WASM_BB_ERR" | grep -qi "signature_mismatch\|warning"; then
-    echo "FAIL [bench_wasm32_clean_link]: unexpected wasm-ld warning:" >&2
-    echo "$WASM_BB_ERR" >&2
-    exit 1
-fi
-if [ ! -s "$TMP_DIR/t37_blackbox_wasm.wasm" ]; then
-    echo "FAIL [bench_wasm32_clean_link]: wasm output missing or empty" >&2
-    exit 1
-fi
-
 # 37c: Standalone single-file mode with `bench_*` functions (no `main`)
 cat > "$TMP_DIR/t37_standalone_fns.gsa" << 'EOF'
 use std.bench.blackBox
@@ -4746,8 +4665,8 @@ if "$GEISHA_BIN" bench "$TMP_DIR/t37_mixed_script.gsa" --runtime "$GEISHA_RUNTIM
     exit 1
 fi
 
-# Reject unknown compiler flags on `geisha bench` (e.g. `--target wasm32`) + verify `--json` error contract
-T37_BAD_FLAG_JSON="$("$GEISHA_BIN" bench --target wasm32 --json --runtime "$GEISHA_RUNTIME" 2>/dev/null || true)"
+# Reject unknown compiler flags on `geisha bench` (e.g. `--target wasm-gc`) + verify `--json` error contract
+T37_BAD_FLAG_JSON="$("$GEISHA_BIN" bench --target wasm-gc --json --runtime "$GEISHA_RUNTIME" 2>/dev/null || true)"
 python3 - "$T37_BAD_FLAG_JSON" << 'PY'
 import json, sys
 data = json.loads(sys.argv[1])
@@ -4832,7 +4751,7 @@ if ! printf '%s\n' "$T37_MIXED_ERR" | grep -q "bad.gsa:1:" || ! printf '%s\n' "$
     exit 1
 fi
 
-echo "PASS [geisha_bench]: polymorphic __blackBox (native+wasm32), standalone/project modes, line-aligned diagnostics, & --json error contract verified"
+echo "PASS [geisha_bench]: polymorphic __blackBox, standalone/project modes, line-aligned diagnostics, & --json error contract verified"
 PASS=$((PASS + 1))
 
 # 38. `geisha fmt`: Canonical formatter, comment preservation, full syntax, idempotency, `--check` & project scan
@@ -5173,35 +5092,12 @@ PASS=$((PASS + 1))
 "$PYTHON" tests/test_watch.py "$GEISHA_BIN"
 PASS=$((PASS + 1))
 
-# 40. Wasm32 Size Optimization Mode & --target js (ES Module + .d.ts + [target.js])
+# 40. --target js (ES Module + .d.ts + [target.js]) & CLI Opt Contract
 if command -v node >/dev/null 2>&1; then
-    # 37a. Wasm32 size optimization (--opt z --strip --slim-runtime) & backward-compat default exports
-    if [ -f "./build/wasm_rt.o" ]; then
-        cat > "$TMP_DIR/t37_add.gsa" << 'EOF'
+    cat > "$TMP_DIR/t37_add.gsa" << 'EOF'
 pub extern "add" def add(a: Int, b: Int): Int = a + b
 def main(): Void = ()
 EOF
-        "$GEISHA_BIN" --target wasm32 --runtime ./build/wasm_rt.o -o "$TMP_DIR/t37_add_default.wasm" "$TMP_DIR/t37_add.gsa"
-        "$GEISHA_BIN" --target wasm32 --opt z --strip --slim-runtime --runtime ./build/wasm_rt.o -o "$TMP_DIR/t37_add_slim.wasm" "$TMP_DIR/t37_add.gsa"
-        SLIM_BYTES="$(wc -c < "$TMP_DIR/t37_add_slim.wasm" | tr -d ' ')"
-        if [ "$SLIM_BYTES" -ge 512 ]; then
-            echo "FAIL [wasm32_slim_size]: expected < 512 bytes, got $SLIM_BYTES" >&2
-            exit 1
-        fi
-        T37_WASM_OUT="$(node -e '
-            const fs = require("fs");
-            (async () => {
-                const d = await WebAssembly.instantiate(fs.readFileSync(process.argv[1]), { env: {} });
-                const s = await WebAssembly.instantiate(fs.readFileSync(process.argv[2]), { env: {} });
-                const hasDefaultGc = typeof d.instance.exports.gs_wasm_gc_collect === "function" && typeof d.instance.exports.gs_wasm_alloc === "function";
-                const noSlimGc = s.instance.exports.gs_wasm_gc_collect === undefined;
-                console.log([d.instance.exports.add(19n, 23n), s.instance.exports.add(19n, 23n), hasDefaultGc, noSlimGc].join("|"));
-            })();
-        ' "$TMP_DIR/t37_add_default.wasm" "$TMP_DIR/t37_add_slim.wasm")"
-        assert_eq "wasm32_size_mode_and_compat" "42|42|true|true" "$T37_WASM_OUT"
-        echo "PASS [wasm32_slim_bytes]: t37_add_slim.wasm = ${SLIM_BYTES} B (< 512 B)"
-        PASS=$((PASS + 1))
-    fi
 
     # 38b. --target js ES Module + .d.ts end-to-end semantics (Int32 wrap, Int64 BigInt, self-TCO, ADT/guards, closures, UTF-8, json, eval order, 1e20 float, duplicate `_` params, withAlloca, gcHandle, extern init, 100KB MRU strByteAt)
     cat > "$TMP_DIR/t37_js.gsa" << 'EOF'
@@ -5390,68 +5286,23 @@ EOF
     T37_JS_EXP_LAST="$(printf "%s\n" "$T37_JS_EXPORTS" | tail -n 1)"
     assert_eq "js_target_esm_exports" '5|6|48|30|88|{"msg":"é你好"}|string:é:1|42|é|1|2' "$T37_JS_EXP_LAST"
 
-    # 38c. Verify downstream dep `[target.wasm32]` slim_runtime does NOT pollute root app, and invalid opt is rejected
-    if [ -f "./build/wasm_rt.o" ]; then
-        POLLUTE_DEP="$TMP_DIR/t38_dep"
-        POLLUTE_ROOT="$TMP_DIR/t38_root"
-        mkdir -p "$POLLUTE_DEP/src" "$POLLUTE_ROOT/src"
-        cat > "$POLLUTE_DEP/geisha.toml" << 'EOF'
-name = "t38_dep"
-version = "0.1.0"
-
-[target.wasm32]
-slim_runtime = true
-strip = true
-opt = "z"
-EOF
-        cat > "$POLLUTE_DEP/src/t38_dep.gsa" << 'EOF'
-pub def depVal(): Int = 7
-EOF
-        cat > "$POLLUTE_ROOT/geisha.toml" << EOF
-name = "t38_root"
-version = "0.1.0"
-
-[deps]
-t38_dep = { path = "$POLLUTE_DEP" }
-
-[target.wasm32]
-opt = "z"
-strip = false
-EOF
-        cat > "$POLLUTE_ROOT/src/main.gsa" << 'EOF'
-use t38_dep.depVal
-pub extern "get_v" def getV(): Int = depVal()
-def main(): Void = ()
-EOF
-        ABS_GEISHA_38="$(cd "$(dirname "$GEISHA_BIN")" && pwd)/$(basename "$GEISHA_BIN")"
-        ABS_WRT_38="$(pwd)/build/wasm_rt.o"
-        (cd "$POLLUTE_ROOT" && "$ABS_GEISHA_38" build --target wasm32 --runtime "$ABS_WRT_38" >/dev/null)
-        T38_ISOL_OUT="$(node -e '
-            const fs = require("fs");
-            (async () => {
-                const { instance } = await WebAssembly.instantiate(fs.readFileSync(process.argv[1]), { env: {} });
-                console.log([instance.exports.get_v(), typeof instance.exports.gs_wasm_gc_collect === "function"].join("|"));
-            })();
-        ' "$POLLUTE_ROOT/build/t38_root.wasm")"
-        assert_eq "wasm32_dep_flag_isolation" "7|true" "$T38_ISOL_OUT"
-
-        # Invalid opt in geisha.toml must be rejected
-        BAD_OPT_PROJ="$TMP_DIR/t38_bad_opt"
-        mkdir -p "$BAD_OPT_PROJ/src"
-        cat > "$BAD_OPT_PROJ/geisha.toml" << 'EOF'
+    # 38c. Invalid opt in geisha.toml must be rejected
+    BAD_OPT_PROJ="$TMP_DIR/t38_bad_opt"
+    mkdir -p "$BAD_OPT_PROJ/src"
+    cat > "$BAD_OPT_PROJ/geisha.toml" << 'EOF'
 name = "t38_bad_opt"
 version = "0.1.0"
 
-[target.wasm32]
+[target.native]
 opt = "bogus"
 EOF
-        cat > "$BAD_OPT_PROJ/src/main.gsa" << 'EOF'
+    cat > "$BAD_OPT_PROJ/src/main.gsa" << 'EOF'
 def main(): Void = ()
 EOF
-        if (cd "$BAD_OPT_PROJ" && "$ABS_GEISHA_38" build --target wasm32 --runtime "$ABS_WRT_38" >/dev/null 2>&1); then
-            echo "FAIL [wasm32_invalid_opt]: expected invalid opt='bogus' to be rejected" >&2
-            exit 1
-        fi
+    ABS_GEISHA_38="$(cd "$(dirname "$GEISHA_BIN")" && pwd)/$(basename "$GEISHA_BIN")"
+    if (cd "$BAD_OPT_PROJ" && "$ABS_GEISHA_38" build >/dev/null 2>&1); then
+        echo "FAIL [toml_invalid_opt]: expected invalid opt='bogus' to be rejected" >&2
+        exit 1
     fi
 
     # 38d. geisha.toml `[target.js]` via `geisha build --target js`
@@ -5487,17 +5338,14 @@ EOF
         echo "FAIL [js_emit_llvm_mutex]: expected '--target js -e' to be rejected" >&2
         exit 1
     fi
-    if [ -f "./build/wasm_rt.o" ]; then
-        "$GEISHA_BIN" --target wasm32 -Oz --slim-runtime --runtime ./build/wasm_rt.o -o "$TMP_DIR/t39_oz.wasm" "$TMP_DIR/t37_add.gsa"
-        "$GEISHA_BIN" --target wasm32 --opt=z --slim-runtime --runtime ./build/wasm_rt.o -o "$TMP_DIR/t39_optz.wasm" "$TMP_DIR/t37_add.gsa"
-        "$GEISHA_BIN" --target wasm32 --dev --runtime ./build/wasm_rt.o -o "$TMP_DIR/t39_dev.wasm" "$TMP_DIR/t37_add.gsa"
-        "$GEISHA_BIN" --target wasm32 --release --runtime ./build/wasm_rt.o -o "$TMP_DIR/t39_rel.wasm" "$TMP_DIR/t37_add.gsa"
-        "$GEISHA_BIN" --dev -o "$TMP_DIR/t39_native_dev" "$TMP_DIR/t37_add.gsa"
-        "$GEISHA_BIN" -O3 -o "$TMP_DIR/t39_native_o3" "$TMP_DIR/t37_add.gsa"
-        "$GEISHA_BIN" --no-main --dev -o "$TMP_DIR/t39_dev_lib.a" "$TMP_DIR/t37_add.gsa"
-        echo "PASS [cli_opt_contract_and_js_emit_mutex]: -Oz/--opt=z/--dev/--release/-O3 (native+staticlib+wasm32) and --target js -e exclusion verified"
-        PASS=$((PASS + 1))
-    fi
+    "$GEISHA_BIN" -Oz --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/t39_native_oz$EXE_EXT" "$TMP_DIR/t37_add.gsa"
+    "$GEISHA_BIN" --opt=z --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/t39_native_optz$EXE_EXT" "$TMP_DIR/t37_add.gsa"
+    "$GEISHA_BIN" --dev --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/t39_native_dev$EXE_EXT" "$TMP_DIR/t37_add.gsa"
+    "$GEISHA_BIN" --release --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/t39_native_rel$EXE_EXT" "$TMP_DIR/t37_add.gsa"
+    "$GEISHA_BIN" -O3 --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/t39_native_o3$EXE_EXT" "$TMP_DIR/t37_add.gsa"
+    "$GEISHA_BIN" --no-main --dev --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/t39_dev_lib.a" "$TMP_DIR/t37_add.gsa"
+    echo "PASS [cli_opt_contract_and_js_emit_mutex]: -Oz/--opt=z/--dev/--release/-O3 (native+staticlib) and --target js -e exclusion verified"
+    PASS=$((PASS + 1))
 fi
 
 # 41. Portable paths, symlink/junction-safe `removeDirAll`, POSIX `a\b` atomic write, Win64 C ABI & `gc_enter_blocking_capture` root survival
@@ -6634,7 +6482,7 @@ def main(): Void = {
             Ok(inf) -> match lowerToCore(inf) {
                 Err(e) -> printLn("CORE_ERR:" + e),
                 Ok(cp) -> {
-                    let ir = emitProgramLlvmIrForTarget(cp, false, "x86_64", "windows", Nil, false, None);
+                    let ir = emitProgramLlvmIrForTarget(cp, "x86_64", "windows", Nil, false, None);
                     let okBox8 = containsSub(ir, "declare i64 @c_box8(i64)");
                     let okVec3 = containsSub(ir, "declare void @c_vec3(ptr sret({ i64, i64, i64 }) align 8, ptr)");
                     let okPair16 = containsSub(ir, "declare void @c_pair16(ptr sret({ double, double }) align 8, ptr)");
@@ -6726,40 +6574,6 @@ int main(void)
 EOF
 "$CC" $HOST_CC_TARGET -O2 -Iruntime/include $HOST_CC_PTHREAD "$TMP_DIR/t39_blocking_roots.c" "$GEISHA_RUNTIME" $HOST_CC_LIBS -o "$TMP_DIR/t39_blocking_roots$EXE_EXT"
 assert_eq "blocking_capture_callee_saved_roots_O2" "1" "$("$TMP_DIR/t39_blocking_roots$EXE_EXT")"
-
-# 415. Explicit WASM_LD (including path with spaces) passes unquoted to -fuse-ld=
-REAL_WASM_LD=""
-for cand in \
-    /opt/homebrew/opt/lld/bin/wasm-ld \
-    /opt/homebrew/opt/lld@20/bin/wasm-ld \
-    /usr/local/opt/lld/bin/wasm-ld \
-    /usr/local/opt/lld@20/bin/wasm-ld \
-    /usr/lib/llvm-20/bin/wasm-ld \
-    "$(command -v wasm-ld 2>/dev/null || true)"; do
-    if [ -n "$cand" ] && [ -x "$cand" ]; then
-        REAL_WASM_LD="$cand"
-        break
-    fi
-done
-if [ -n "$REAL_WASM_LD" ] && [ -f build/wasm_rt.o ]; then
-    if [ "$IS_WIN" = "1" ]; then
-        WASM_LD_TEST_BIN="$(cygpath -m "$REAL_WASM_LD")"
-    else
-        mkdir -p "$TMP_DIR/ld with space"
-        ln -sf "$REAL_WASM_LD" "$TMP_DIR/ld with space/wasm-ld"
-        WASM_LD_TEST_BIN="$TMP_DIR/ld with space/wasm-ld"
-    fi
-    cat > "$TMP_DIR/t40_wasm_ld.gsa" <<'EOF'
-pub def add(a: Int, b: Int): Int = a + b
-def main(): Void = ()
-EOF
-    WASM_LD="$WASM_LD_TEST_BIN" "$GEISHA_BIN" --target wasm32 --runtime build/wasm_rt.o -o "$TMP_DIR/t40_wasm_ld.wasm" "$TMP_DIR/t40_wasm_ld.gsa"
-    if [ -s "$TMP_DIR/t40_wasm_ld.wasm" ]; then
-        assert_eq "wasm_ld_env_with_spaces" "ok" "ok"
-    else
-        assert_eq "wasm_ld_env_with_spaces" "ok" "missing wasm output"
-    fi
-fi
 
 echo "[Test 41] Numeric parsing/round-trip, IntMap avalanche, NaN != NaN, JS sys/path externs & zeroed arrayNew..."
 cat > "$TMP_DIR/t41_semantics.gsa" << 'EOF'
@@ -6864,39 +6678,6 @@ assert_eq "semantics_native_O2" "true" "$("$TMP_DIR/t41_semantics")"
 if command -v node >/dev/null 2>&1; then
     "$GEISHA_BIN" --src-root src --pkg "parsec=$PARSEC_PKG_SRC" --pkg "json=$JSON_PKG_SRC" --pkg "toml=$TOML_PKG_SRC" --dep "json:parsec=parsec" --dep "toml:parsec=parsec" --target js -o "$TMP_DIR/t41_semantics.mjs" "$TMP_DIR/t41_semantics.gsa"
     assert_eq "semantics_js_esm" "true" "$(node "$TMP_DIR/t41_semantics.mjs")"
-fi
-if [ "${WASM_AVAILABLE:-0}" = "1" ] && command -v node >/dev/null 2>&1; then
-    cat > "$TMP_DIR/t41_wasm_sem.gsa" << 'EOF'
-use std.result.{Result, Ok, Err}
-use std.str.{parseInt64, parseFloat, floatToStr}
-use json.{parse as jsonParse, stringify as jsonStringify}
-use std.codec.{Value, VFloat}
-
-pub def checkWasmSemantics(): Int = {
-    let ov = match parseInt64("18446744073709551616") { Err(_) -> true, Ok(_) -> false };
-    let tiny = 0.0000001;
-    let huge = 1234567890123.5;
-    let ulp = 0.1 + 0.2;
-    let rt1 = match jsonParse(jsonStringify(VFloat(tiny))) { Ok(VFloat(x)) -> floatToBits64(x) == floatToBits64(tiny), _ -> false };
-    let rt2 = match jsonParse(jsonStringify(VFloat(huge))) { Ok(VFloat(x)) -> floatToBits64(x) == floatToBits64(huge), _ -> false };
-    let rt3 = match parseFloat(floatToStr(ulp)) { Ok(x) -> floatToBits64(x) == floatToBits64(ulp), _ -> false };
-    let nanVal = mathSqrt(-1.0);
-    let nanOk = (nanVal != nanVal) && !(nanVal == nanVal);
-    let zArr = arrayNew(2048, intToI64(0));
-    let arrOk = arrayGet(zArr, 2047) == intToI64(0);
-    if (ov && rt1 && rt2 && rt3 && nanOk && arrOk) 1 else 0
-}
-EOF
-    "$GEISHA_BIN" --src-root src --pkg "parsec=$PARSEC_PKG_SRC" --pkg "json=$JSON_PKG_SRC" --dep "json:parsec=parsec" --target wasm32 --runtime "${WASM_RT:-build/wasm_rt.o}" --export checkWasmSemantics -o "$TMP_DIR/t41_wasm_sem.wasm" "$TMP_DIR/t41_wasm_sem.gsa"
-    T41_WASM_OUT="$(node -e '
-        const fs = require("fs");
-        (async () => {
-            const m = await WebAssembly.instantiate(fs.readFileSync(process.argv[1]), { env: { gs_log: () => {} } });
-            if (typeof m.instance.exports.__geisha_init === "function") m.instance.exports.__geisha_init();
-            console.log(m.instance.exports.checkWasmSemantics());
-        })();
-    ' "$TMP_DIR/t41_wasm_sem.wasm")"
-    assert_eq "semantics_wasm32" "1" "$T41_WASM_OUT"
 fi
 
 echo "[Test 42] CLI run/eval exit code propagation, decoded sys.proc.shell, parTabulate & GC page coalescing..."
@@ -7236,16 +7017,6 @@ const r2 = mod.runBench(5n);
 console.log(r1 + '|' + r2 + '|' + (mod.wasmExports !== null));
 ")"
 assert_eq "wasmgc_module_instantiate" "1152|1152|true" "$WGC_MOD_RES"
-if [ -f "./build/wasm_rt.o" ]; then
-    "$GEISHA_BIN" --target wasm32 --opt z --strip --runtime ./build/wasm_rt.o --export runBench -o "$TMP_DIR/t44_w32.wasm" "$WGC_PROJ/src/main.gsa"
-    W32_SZ="$(wc -c < "$TMP_DIR/t44_w32.wasm" | tr -d ' ')"
-    if [ "$WGC_RAW_SZ" -ge "$W32_SZ" ]; then
-        echo "FAIL [wasmgc_size_smaller]: expected wasm-gc ($WGC_RAW_SZ bytes) < wasm32 ($W32_SZ bytes)" >&2
-        exit 1
-    fi
-    echo "PASS [wasmgc_size_comparison]: wasm-gc=${WGC_RAW_SZ}B vs wasm32(-Oz --strip)=${W32_SZ}B (zero linear memory)"
-    PASS=$((PASS + 1))
-fi
 
 # 44b. WasmGC regression tests: i64 foreignPtrAlloc/arenaAlloc, extern init printLn ordering, and unsupported extern compile error
 cat > "$TMP_DIR/t44_reg.gsa" << 'EOF'
@@ -8797,11 +8568,6 @@ assert_eq "std_simd_native" "$EXPECTED_SIMD" "$("$TMP_DIR/t48_std_simd$EXE_EXT")
 "$GEISHA_BIN" -g --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/t48_std_simd_dbg$EXE_EXT" "$TMP_DIR/t48_std_simd.gsa"
 assert_eq "std_simd_debug" "$EXPECTED_SIMD" "$("$TMP_DIR/t48_std_simd_dbg$EXE_EXT")"
 
-if [ -f "./build/wasm_rt.o" ]; then
-    "$GEISHA_BIN" --target wasm32 --runtime "./build/wasm_rt.o" -o "$TMP_DIR/t48_std_simd.wasm" "$TMP_DIR/t48_std_simd.gsa"
-    PASS=$((PASS + 1))
-fi
-
 if command -v node >/dev/null 2>&1; then
     "$GEISHA_BIN" --target js -o "$TMP_DIR/t48_std_simd.mjs" "$TMP_DIR/t48_std_simd.gsa"
     assert_eq "std_simd_js" "$EXPECTED_SIMD" "$(node "$TMP_DIR/t48_std_simd.mjs")"
@@ -9050,11 +8816,6 @@ assert_eq "unbox_option_result_native" "$EXPECTED_UNBOX49" "$("$TMP_DIR/t49_unbo
 "$GEISHA_BIN" -g --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/t49_unbox_dbg$EXE_EXT" "$TMP_DIR/t49_unboxed_option_result.gsa"
 assert_eq "unbox_option_result_debug" "$EXPECTED_UNBOX49" "$("$TMP_DIR/t49_unbox_dbg$EXE_EXT")"
 
-if [ -f "./build/wasm_rt.o" ]; then
-    "$GEISHA_BIN" --target wasm32 --runtime "./build/wasm_rt.o" -o "$TMP_DIR/t49_unbox.wasm" "$TMP_DIR/t49_unboxed_option_result.gsa"
-    PASS=$((PASS + 1))
-fi
-
 if command -v node >/dev/null 2>&1; then
     "$GEISHA_BIN" --target js -o "$TMP_DIR/t49_unbox.mjs" "$TMP_DIR/t49_unboxed_option_result.gsa"
     assert_eq "unbox_option_result_js" "$EXPECTED_UNBOX49" "$(node "$TMP_DIR/t49_unbox.mjs")"
@@ -9239,11 +9000,6 @@ assert_eq "hof_combinator_opt_native" "$EXPECTED_HOF50" "$("$TMP_DIR/t50_hof$EXE
 
 "$GEISHA_BIN" -g --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/t50_hof_dbg$EXE_EXT" "$TMP_DIR/t50_general_hof_combinator_opt.gsa"
 assert_eq "hof_combinator_opt_debug" "$EXPECTED_HOF50" "$("$TMP_DIR/t50_hof_dbg$EXE_EXT")"
-
-if [ -f "./build/wasm_rt.o" ]; then
-    "$GEISHA_BIN" --target wasm32 --runtime "./build/wasm_rt.o" -o "$TMP_DIR/t50_hof.wasm" "$TMP_DIR/t50_general_hof_combinator_opt.gsa"
-    PASS=$((PASS + 1))
-fi
 
 if command -v node >/dev/null 2>&1; then
     "$GEISHA_BIN" --target js -o "$TMP_DIR/t50_hof.mjs" "$TMP_DIR/t50_general_hof_combinator_opt.gsa"
@@ -9954,78 +9710,6 @@ assert_eq "deep_pointer_array_stride" 3 "$(printf '%s\n' "$WARM33_IR" | grep -c 
 "$GEISHA_BIN" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/warm33$EXE_EXT" tests/warm33.gsa
 assert_eq "deep_pointer_array_round_trip" "WARM33_OK" \
     "$(GEISHA_GC_HEAP_WORDS=4096 "$TMP_DIR/warm33$EXE_EXT")"
-if [ -f ./build/wasm_rt.o ] && command -v node >/dev/null 2>&1; then
-    cat > "$TMP_DIR/scope_wasm.gsa" << 'EOF'
-use std.vec.{Vec, vecNew, vecPush, vecGetOr}
-use std.str.intToStr
-
-def initialized: Cell Int = cellNew(0)
-
-def preserved: MutArray Int = {
-    let temporary = arrayNew(1000, 42);
-    temporary
-}
-
-pub def initProbe(): Int = cellGet(initialized)
-
-pub def probe(n: Int): Int = {
-    let storage = arrayNew(n, 0);
-    let phrase = strSlice("scope", 0, 3);
-    arraySet(storage, n - 1, n);
-    arrayGet(storage, n - 1) + strLen(phrase)
-}
-
-pub def pointerProbe(n: Int): Int = {
-    let values: Vec String = vecNew();
-    let i = cellNew(0);
-    while (cellGet(i) < n) {
-        vecPush(values, "wasm-" + intToStr(cellGet(i)));
-        cellSet(i, cellGet(i) + 1)
-    };
-    let storage: MutArray String = arrayNewZeroed(n);
-    arraySet(storage, n - 1, vecGetOr(values, n - 1, ""));
-    strLen(arrayGet(storage, n - 1))
-}
-
-def main(): Void = {
-    let temporary = arrayNew(12, 7);
-    cellSet(initialized, arrayGet(preserved, 999) + arrayGet(temporary, 11))
-}
-EOF
-    "$GEISHA_BIN" --target wasm32 -e -o "$TMP_DIR/scope_wasm.ll" "$TMP_DIR/scope_wasm.gsa"
-    WASM_INIT_IR="$(sed -n '/^define .*@__geisha_init(/,/^}/p' "$TMP_DIR/scope_wasm.ll")"
-    assert_eq "wasm32_main_planned_storage" 1 "$(printf '%s\n' "$WASM_INIT_IR" | grep -c 'alloca \[13 x i64\]')"
-    grep -q 'call ptr @gs_scoped_ptr_alloc' "$TMP_DIR/scope_wasm.ll"
-    if grep -q '@gs_scoped_ptr_free' "$TMP_DIR/scope_wasm.ll"; then
-        echo "FAIL [wasm32_pointer_array_fallback]: wasm32 IR contains native pointer-array release" >&2
-        exit 1
-    fi
-    "$GEISHA_BIN" --target wasm32 --runtime ./build/wasm_rt.o -o "$TMP_DIR/scope_wasm.wasm" "$TMP_DIR/scope_wasm.gsa"
-    OUT_WASM_SCOPE="$(node -e '
-        const fs = require("node:fs");
-        WebAssembly.instantiate(fs.readFileSync(process.argv[1]), { env: { gs_log() {} } })
-            .then(({ instance: { exports: x } }) => {
-                x.__geisha_init();
-                if (x.initProbe() !== 49n || x.probe(12n) !== 15n) process.exit(1);
-                const initial = x.memory.buffer.byteLength;
-                for (let n = 128; n <= 4096; n += 2) {
-                    if (x.probe(BigInt(n)) !== BigInt(n + 3)) process.exit(1);
-                }
-                const used = x.memory.buffer.byteLength;
-                if (used - initial > 4 * 65536) process.exit(1);
-                for (let i = 0; i < 200; i++) {
-                    if (x.probe(4096n) !== 4099n) process.exit(1);
-                }
-                const scopedReused = used === x.memory.buffer.byteLength;
-                for (let i = 0; i < 20; i++) {
-                    if (x.pointerProbe(17n) !== 7n) process.exit(1);
-                    x.gs_wasm_gc_collect();
-                }
-                console.log(scopedReused ? "reused" : "grew");
-            });
-        ' "$TMP_DIR/scope_wasm.wasm")"
-    assert_eq "wasm32_scoped_blocks_reused" "reused" "$OUT_WASM_SCOPE"
-fi
 PASS=$((PASS + 1))
 
 # Bootstrap IR target-independence: zero target-specific SIMD intrinsic declarations/calls in `./build/stage2.ll`
@@ -10076,13 +9760,8 @@ assert_eq "scanned_out_region_caller_handle" 1 \
 "$GEISHA_BIN" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/scanned_region$EXE_EXT" tests/scanned_region.gsa
 assert_eq "scanned_region_concurrent_collections" "SCANNED_REGION_OK" \
     "$(GEISHA_GC_HEAP_WORDS=4096 GEISHA_THREADS=4 "$TMP_DIR/scanned_region$EXE_EXT")"
-"$GEISHA_BIN" --target wasm32 -e -o "$TMP_DIR/wasm_region.ll" tests/scope_region.gsa
-if grep -q '@gs_region_' "$TMP_DIR/wasm_region.ll"; then
-    echo "FAIL [wasm32_region_fallback]: wasm32 IR contains native region symbols" >&2
-    exit 1
-fi
 
-# The FFI-free scanned region probe has the same result on all four backends.
+# The FFI-free scanned region probe has the same result on native, JS, and WasmGC.
 REGION_PORTABLE=tests/scanned_region_portable.gsa
 "$GEISHA_BIN" -e -o "$TMP_DIR/portable_region.ll" "$REGION_PORTABLE"
 if ! grep -q 'call ptr @gs_region_scanned_alloc' "$TMP_DIR/portable_region.ll"; then
@@ -10091,26 +9770,11 @@ if ! grep -q 'call ptr @gs_region_scanned_alloc' "$TMP_DIR/portable_region.ll"; 
 fi
 "$GEISHA_BIN" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/portable_region$EXE_EXT" "$REGION_PORTABLE"
 assert_eq "portable_region_native" 199 "$(GEISHA_GC_HEAP_WORDS=4096 "$TMP_DIR/portable_region$EXE_EXT")"
-"$GEISHA_BIN" --target wasm32 -e -o "$TMP_DIR/portable_region_w32.ll" "$REGION_PORTABLE"
-assert_eq "portable_region_w32_symbols" 0 "$(grep -c '@gs_region_' "$TMP_DIR/portable_region_w32.ll" || true)"
 if command -v node >/dev/null 2>&1; then
     "$GEISHA_BIN" --target js -o "$TMP_DIR/portable_region_js.mjs" "$REGION_PORTABLE"
     assert_eq "portable_region_js" 199 "$(node "$TMP_DIR/portable_region_js.mjs")"
     "$GEISHA_BIN" --target wasm-gc -o "$TMP_DIR/portable_region_gc.wasm" "$REGION_PORTABLE"
     assert_eq "portable_region_wasmgc" 199 "$(node "$TMP_DIR/portable_region_gc.mjs")"
-    if [ -f build/wasm_rt.o ]; then
-        "$GEISHA_BIN" --target wasm32 --runtime build/wasm_rt.o --export portableRegionScore \
-            -o "$TMP_DIR/portable_region_w32.wasm" "$REGION_PORTABLE"
-        REGION_W32="$(node -e '
-            const fs = require("node:fs");
-            WebAssembly.instantiate(fs.readFileSync(process.argv[1]), { env: { gs_log() {} } })
-                .then(({ instance }) => {
-                    instance.exports.__geisha_init();
-                    console.log(String(instance.exports.portableRegionScore(7n)));
-                });
-        ' "$TMP_DIR/portable_region_w32.wasm")"
-        assert_eq "portable_region_wasm32" 199 "$REGION_W32"
-    fi
 fi
 
 # 512. Generic maps (collision chains, tombstones, hash parity) & ForeignPtr -> ScopedPtr auto-borrow
@@ -10122,26 +9786,7 @@ if command -v node >/dev/null 2>&1; then
     assert_eq "map_js" "$MAP_EXPECTED" "$(node "$TMP_DIR/generic_map_js.mjs")"
     "$GEISHA_BIN" --contracts=check --target wasm-gc -o "$TMP_DIR/generic_map_gc.wasm" tests/generic_map.gsa
     assert_eq "map_wasmgc" "$MAP_EXPECTED" "$(node "$TMP_DIR/generic_map_gc.mjs")"
-    if [ -f build/wasm_rt.o ]; then
-        "$GEISHA_BIN" --target wasm32 --runtime build/wasm_rt.o --export mapSmoke --export hashSmoke \
-            -o "$TMP_DIR/generic_map_w32.wasm" tests/generic_map.gsa
-        MAP_W32="$(node -e '
-            const fs = require("node:fs");
-            const bytes = fs.readFileSync(process.argv[1]);
-            WebAssembly.instantiate(bytes, { env: { gs_log() {} } }).then(({ instance }) => {
-                const { __geisha_init, mapSmoke, hashSmoke } = instance.exports;
-                __geisha_init();
-                console.log(mapSmoke() + "|" + hashSmoke());
-            });
-        ' "$TMP_DIR/generic_map_w32.wasm")"
-        assert_eq "map_wasm32" "$MAP_EXPECTED" "$MAP_W32"
-    fi
 fi
-
-"$CC" $HOST_CC_TARGET -O2 -Iruntime/include tests/wasm_alloc_size.c -o "$TMP_DIR/wasm_alloc_size$EXE_EXT"
-"$TMP_DIR/wasm_alloc_size$EXE_EXT"
-echo "PASS [wasm_alloc_size_bounds]: object, segment, and bump sizes checked without allocation"
-PASS=$((PASS + 1))
 
 # General ForeignPtr -> ScopedPtr auto-borrow across regular Geisha functions, builtins, and transparent newtypes
 "$GEISHA_BIN" -e -o "$TMP_DIR/auto_borrow.ll" tests/auto_borrow_foreign_ptr.gsa
@@ -10159,18 +9804,6 @@ if command -v node >/dev/null 2>&1; then
     assert_eq "auto_borrow_js" 1 "$(node "$TMP_DIR/auto_borrow_js.mjs")"
     "$GEISHA_BIN" --target wasm-gc -o "$TMP_DIR/auto_borrow_gc.wasm" tests/auto_borrow_foreign_ptr.gsa
     assert_eq "auto_borrow_wasmgc" 1 "$(node "$TMP_DIR/auto_borrow_gc.mjs")"
-    if [ -f build/wasm_rt.o ]; then
-        "$GEISHA_BIN" --target wasm32 --runtime build/wasm_rt.o --export autoBorrowSmoke \
-            -o "$TMP_DIR/auto_borrow_w32.wasm" tests/auto_borrow_foreign_ptr.gsa
-        AB_W32="$(node -e '
-            const fs = require("node:fs");
-            WebAssembly.instantiate(fs.readFileSync(process.argv[1]), { env: { gs_log() {} } }).then(({ instance }) => {
-                instance.exports.__geisha_init();
-                console.log(String(instance.exports.autoBorrowSmoke()));
-            });
-        ' "$TMP_DIR/auto_borrow_w32.wasm")"
-        assert_eq "auto_borrow_wasm32" 1 "$AB_W32"
-    fi
 fi
 
 # Auto-borrow GC keep-alive stress test: temporary ForeignPtr with finalizer must stay alive across callee GC
@@ -10753,15 +10386,7 @@ EOF
 assert_eq "pr2_stack_alloc_tco_O2" "20000100000" "$( (ulimit -s 512 2>/dev/null || true; "$TMP_DIR/t_pr2_stack_tco$EXE_EXT") )"
 
 # 52. Multi-backend differential fuzzer & parity regressions (JS UnNeg, binop/unop diagnostic order, floatToStr parity)
-DIFF_FUZZ_WASM_ARG=""
-if [ -f "./build/wasm_rt.o" ]; then
-    DIFF_FUZZ_WASM_ARG="./build/wasm_rt.o"
-fi
-if [ -n "$DIFF_FUZZ_WASM_ARG" ]; then
-    "$PYTHON" tests/test_diff_fuzz.py "$GEISHA_BIN" --runtime "$GEISHA_RUNTIME" --wasm-rt "$DIFF_FUZZ_WASM_ARG" --count 16
-else
-    "$PYTHON" tests/test_diff_fuzz.py "$GEISHA_BIN" --runtime "$GEISHA_RUNTIME" --count 16
-fi
+"$PYTHON" tests/test_diff_fuzz.py "$GEISHA_BIN" --runtime "$GEISHA_RUNTIME" --count 16
 
 # Option Ptr zero-cost null-pointer niche, C ABI interop, ptrFromInt/ptrToInt, and compile/runtime null-GEP guards
 cat > "$TMP_DIR/opt_ptr_niche.gsa" << 'EOF'
@@ -10882,7 +10507,7 @@ fi
 echo "PASS [ptrfromintraw_restricted]: __ptrFromIntRaw rejected in user code"
 PASS=$((PASS + 1))
 
-# Phase 3: foreignPtrBorrowed creates an unowned ForeignPtr without a finalizer (native + wasm32)
+# Phase 3: foreignPtrBorrowed creates an unowned ForeignPtr without a finalizer
 cat > "$TMP_DIR/foreign_ptr_borrowed.gsa" << 'EOF'
 use std.str.intToStr
 def main(): Void = {
@@ -10895,33 +10520,6 @@ def main(): Void = {
 EOF
 "$GEISHA_BIN" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/foreign_ptr_borrowed$EXE_EXT" "$TMP_DIR/foreign_ptr_borrowed.gsa"
 assert_eq "foreign_ptr_borrowed" "99" "$("$TMP_DIR/foreign_ptr_borrowed$EXE_EXT")"
-
-if command -v node >/dev/null 2>&1 && [ -f "./build/wasm_rt.o" ]; then
-    cat > "$TMP_DIR/foreign_ptr_borrowed_wasm32.gsa" << 'EOF'
-use std.option.{Option, Some, None}
-use std.str.floatToStr
-extern "gs_fmt_f64" def raw_fmt_f64(f: Float, buf: Option Ptr, cap: Int32): Int32
-
-pub def checkBorrowedAndFmt(): Int = {
-    let raw = ptrAllocBytes(32);
-    ptrSetByte(raw, 0, 99);
-    let fp = foreignPtrBorrowed(raw);
-    let b = withForeignPtr(fp, sp -> scopedPtrByteAt(sp, 0));
-    let n0 = i32ToInt(raw_fmt_f64(12.25, None, 0i32));
-    let n1 = i32ToInt(raw_fmt_f64(12.25, Some(raw), 32i32));
-    let s = floatToStr(1.5);
-    if (b == 99 && n0 == 0 && n1 == 5 && ptrByteAt(raw, 0) == 49 && strLen(s) == 3) 1 else 0
-}
-EOF
-    "$GEISHA_BIN" --target wasm32 --opt 0 --runtime ./build/wasm_rt.o -o "$TMP_DIR/foreign_ptr_borrowed_wasm32.wasm" "$TMP_DIR/foreign_ptr_borrowed_wasm32.gsa"
-    W32_BORROW_OUT="$(node -e '
-        const fs = require("fs");
-        const mod = new WebAssembly.Module(fs.readFileSync(process.argv[1]));
-        const inst = new WebAssembly.Instance(mod, { env: {}, wasi_snapshot_preview1: { fd_write: () => 0, proc_exit: () => {} } });
-        console.log(String(inst.exports.checkBorrowedAndFmt()));
-    ' "$TMP_DIR/foreign_ptr_borrowed_wasm32.wasm")"
-    assert_eq "foreign_ptr_borrowed_and_dup_fmt_wasm32" "1" "$W32_BORROW_OUT"
-fi
 
 # Phase 3 Round 1 regressions: user-defined __ptrIsNull cannot hijack $gs$ptr_is_null, and ptrToInt traps on forged C null
 cat > "$TMP_DIR/user_ptrisnull_no_hijack.gsa" << 'EOF'
@@ -11230,7 +10828,7 @@ EOF
 "$GEISHA_BIN" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/shadow_ptrnull_ok$EXE_EXT" "$TMP_DIR/shadow_ptrnull_ok.gsa"
 assert_eq "shadow_ptrnull_ok" "7" "$("$TMP_DIR/shadow_ptrnull_ok$EXE_EXT")"
 
-# Astra PR #80 regression 6 & 7: JS ptrToInt single-eval + fail on non-null, and wasm32 ptrFromInt range check
+# Astra PR #80 regression 6: JS ptrToInt single-eval + fail on non-null
 if command -v node >/dev/null 2>&1; then
     cat > "$TMP_DIR/js_ptr_to_int.gsa" << 'EOF'
 def allocWithTick(c: Cell Int): Ptr = {
@@ -11254,26 +10852,6 @@ EOF
     fi
     echo "PASS [js_ptr_to_int]: JS ptrToInt evaluates once and rejects non-null buffer pointers"
     PASS=$((PASS + 1))
-
-    if [ -f "./build/wasm_rt.o" ]; then
-        cat > "$TMP_DIR/wasm32_ptr_from_int.gsa" << 'EOF'
-use std.option.{Option, Some, None}
-use sys.ffi.ptrFromInt
-pub def checkAddr(a: Int64): Int = match ptrFromInt(a) {
-    None -> 0,
-    Some(_) -> 1,
-}
-EOF
-        "$GEISHA_BIN" --target wasm32 --opt 0 --runtime ./build/wasm_rt.o -o "$TMP_DIR/wasm32_ptr_from_int.wasm" "$TMP_DIR/wasm32_ptr_from_int.gsa"
-        WASM32_OUT="$(node -e '
-            const fs = require("fs");
-            const mod = new WebAssembly.Module(fs.readFileSync(process.argv[1]));
-            const inst = new WebAssembly.Instance(mod, { env: {}, wasi_snapshot_preview1: { fd_write: () => 0, proc_exit: () => {} } });
-            const f = inst.exports.checkAddr;
-            console.log([f(0n), f(1n), f(4294967296n), f(-1n)].join(","));
-        ' "$TMP_DIR/wasm32_ptr_from_int.wasm")"
-        assert_eq "wasm32_ptr_from_int_range" "0,1,0,0" "$WASM32_OUT"
-    fi
 fi
 
 # 522. Cell expression sugar (`cell e`, `@c`, `c <- e`) + unified prefix `=>` constraints (`def (C) => ...`, `concept (C) => ...`)

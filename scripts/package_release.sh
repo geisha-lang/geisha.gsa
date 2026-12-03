@@ -68,9 +68,6 @@ package_one() {
     cp "$bin_path" "$stage_root/bin/geisha${pkg_ext}"
     chmod 0755 "$stage_root/bin/geisha${pkg_ext}" || true
     cp "$rt_path" "$stage_root/lib/libgeisha_runtime.a"
-    if [ -f "$BUILD_DIR/wasm_rt.o" ]; then
-        cp "$BUILD_DIR/wasm_rt.o" "$stage_root/lib/wasm_rt.o"
-    fi
     if [ -f "tools/geisha_lldb.py" ]; then
         cp "tools/geisha_lldb.py" "$stage_root/lib/geisha_lldb.py"
     fi

@@ -1766,30 +1766,6 @@ def _run_d3_d4(geisha: str, geisha_abs: str, runtime: str, runtime_abs: str, rep
                 f"Z6c WasmGC check runner failed:\nrc={r_z6wr.returncode}\nout={r_z6wr.stdout}\nerr={r_z6wr.stderr}"
             )
 
-        # Z7a Adversarial: `--target wasm32 --verified-opt` WITHOUT `--export` still exports
-        # default-exported root functions (`isDefaultWasmExport`), so `requires y > 0` MUST NOT
-        # allow eliminating `div.zero` or emitting `@llvm.assume`.
-        z7a_src = tmp / "z7a_wasm_default_export.gsa"
-        z7a_src.write_text(
-            "pub def bitAnd(x: Int, y: Int): Int\n"
-            "    requires y > 0\n"
-            "= x / y\n"
-            "pub def divPositive(x: Int, y: Int): Int\n"
-            "    requires y > 0\n"
-            "= x / y\n"
-            "def main(): Void = { let _ = bitAnd(10, 2); let _ = divPositive(10, 2); () }\n",
-            encoding="utf-8",
-            newline="\n",
-        )
-        z7a_ll = tmp / "z7a_wasm.ll"
-        r_z7a = run([geisha, "--target", "wasm32", "--verified-opt", "--solver", z3_bin, "-e", "-o", str(z7a_ll), str(z7a_src)])
-        assert r_z7a.returncode == 0, f"Z7a wasm32 --verified-opt IR failed:\n{r_z7a.stdout}\n{r_z7a.stderr}"
-        z7a_ir = z7a_ll.read_text(encoding="utf-8")
-        for z7_fn in ['"$root.bitAnd"', "divPositive"]:
-            z7_blk = fn_ir_block(z7a_ir, z7_fn)
-            assert "div.zero" in z7_blk, f"Z7a default wasm32 export {z7_fn} elided div.zero!\n{z7_blk}"
-            assert "call void @llvm.assume" not in z7_blk, f"Z7a default wasm32 export {z7_fn} emitted @llvm.assume!\n{z7_blk}"
-
         # Z7c: Native `-c --no-main --export bitAnd` AND `pub extern def bitAnd` on root-shadowed
         # `bitAnd(a, b) = a + b` MUST export C symbol `bitAnd` (not `$root.bitAnd`) and return 8.
         z7c_call_c = tmp / "z7c_call_export.c"

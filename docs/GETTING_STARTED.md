@@ -6,10 +6,10 @@ This guide walks you through installing the Geisha toolchain, running scripts, c
 
 ## 1. Installation
 
-Build and install the self-hosted compiler (`geisha`), native runtime (`libgeisha_runtime.a`), and WebAssembly runtime (`wasm_rt.o`) into `~/.geisha`:
+Build and install the self-hosted compiler (`geisha`) and native runtime (`libgeisha_runtime.a`) into `~/.geisha`:
 
 ```sh
-make runtime wasm-runtime bootstrap
+make runtime bootstrap
 make install
 ```
 

@@ -586,8 +586,8 @@ def genExprWithOwnedResult(
                 argValsRev <- Cons(genExpr(mctx, fctx, a, locals, false), @argValsRev);
                 argTysRev <- Cons(getValLlvmType(schemeBody(a.tscm)), @argTysRev)
             });
-            let fvsPtr = emitClosureFvsPtr(mctx, fctx, calleePtr);
-            let fnEntryPtr = emitClosureFnSlot(mctx, fctx, calleePtr);
+            let fvsPtr = emitClosureFvsPtr(fctx, calleePtr);
+            let fnEntryPtr = emitClosureFnSlot(fctx, calleePtr);
             let fnEntry = emitLoad(fctx, "ptr", fnEntryPtr);
 
             let allTys = listRev(Cons("ptr", @argTysRev));
@@ -710,7 +710,7 @@ def genExprWithOwnedResult(
                         });
                         let typedArgsStr = strJoin(listRev(@callArgPartsRev), ", ");
                         let sigParamsStr = strJoin(listRev(@fnSigPartsRev), ", ");
-                        let useBlocking = !mctx.mcIsWasm && !extDef.extNoAlloc;
+                        let useBlocking = !extDef.extNoAlloc;
                         if (useBlocking) {
                             emitLine(fctx, "call void @gc_enter_blocking_capture()")
                         };
@@ -732,11 +732,9 @@ def genExprWithOwnedResult(
                                 emitAssign(fctx, callHead)
                             };
                         if (useBlocking) emitLine(fctx, "call void @gc_leave_blocking()");
-                        if (!mctx.mcIsWasm) {
-                            forEach(listRev(@keepAliveFpsRev), fpReg -> {
-                                emitLine(fctx, "call void asm sideeffect \"\", \"r,~{memory}\"(ptr " + fpReg + ")")
-                            })
-                        };
+                        forEach(listRev(@keepAliveFpsRev), fpReg -> {
+                            emitLine(fctx, "call void asm sideeffect \"\", \"r,~{memory}\"(ptr " + fpReg + ")")
+                        });
                         let innerExtRetTy = unwrapTransparentNewtype(@gActiveAdtReg, extRetTy);
                         let innerResVal = match retMode {
                             CAbiRetVoid -> "0",
@@ -828,10 +826,7 @@ def genExprWithOwnedResult(
                     let fvLlvmTys = listRev(@fvLlvmRev);
                     let fvGeishaTys = listRev(@fvGeishaRev);
                     let envStructTy = formatLlvmStructType(fvLlvmTys);
-                    let clsStructTy =
-                        if (mctx.mcIsWasm) "{ ptr, i32, " + envStructTy + " }"
-                        else "{ ptr, " + envStructTy + " }";
-                    let clsEnvFieldIdx = if (mctx.mcIsWasm) 2 else 1;
+                    let clsStructTy = "{ ptr, " + envStructTy + " }";
                     let (envSz, _) = structSizeAndAlignFor(fvGeishaTys, mctx.mcPtrSize);
                     let clsByteSz = alignUp(8 + envSz, 8);
 
@@ -843,7 +838,7 @@ def genExprWithOwnedResult(
                     let fnFieldPtr = emitStructFieldPtr(fctx, clsStructTy, clsObjPtr, 0);
                     emitStore(fctx, "ptr", geishaFnSym(mctx, cls.clsEntry), fnFieldPtr);
 
-                    let clsFvPtr = emitStructFieldPtr(fctx, clsStructTy, clsObjPtr, clsEnvFieldIdx);
+                    let clsFvPtr = emitStructFieldPtr(fctx, clsStructTy, clsObjPtr, 1);
                     let idx = cell 0;
                     forEach(cls.clsFvs, fvName -> {
                         let i = @idx;
@@ -895,7 +890,7 @@ def genExprWithOwnedResult(
 
             setInsertBlock(fctx, condBlk);
             if (termNeedsSafepoint(cond) || termNeedsSafepoint(body)) {
-                emitGcSafepointPoll(mctx, fctx)
+                emitGcSafepointPoll(fctx)
             };
             let cval = genExpr(mctx, fctx, cond, locals, false);
             emitCondBr(fctx, cval, bodyBlk, endBlk);
@@ -1133,7 +1128,7 @@ def emitTopLevelFunction(out: StringBuf, mctx: ModEmitCtx, fd: FunDef): Void = {
     let isExp = !isCExported && shouldExportSymbol(mctx, fd.fnName);
     let linkageName =
         if (isCExported) "__gs_fn_" + fd.fnName
-        else if (!mctx.mcIsWasm && isExp) "__gs_exp_" + fd.fnName
+        else if (isExp) "__gs_exp_" + fd.fnName
         else fd.fnName;
     let fctx = newFnEmitCtxDebug(mctx, fd.fnName, fd.fnName, linkageName, fd.fnSpan);
     let funTy = schemeBody(fd.fnScm);
@@ -1180,7 +1175,7 @@ def emitTopLevelFunction(out: StringBuf, mctx: ModEmitCtx, fd: FunDef): Void = {
     };
 
     let allowTail = !mctx.mcDebug && !fnHasStackAlloc(mctx.mcEscape, fd.fnName);
-    if (termHasCall(fd.fnBody)) emitGcSafepointPoll(mctx, fctx);
+    if (termHasCall(fd.fnBody)) emitGcSafepointPoll(fctx);
     installContainerPlan(mctx, fctx, fd.fnName);
     installRegionPlans(mctx, fctx, fd.fnName);
     let bodyVal = genExpr(mctx, fctx, fd.fnBody, listRev(@localsRev), allowTail);
@@ -1190,12 +1185,12 @@ def emitTopLevelFunction(out: StringBuf, mctx: ModEmitCtx, fd: FunDef): Void = {
     };
 
     let privLinkage = if (mctx.mcMultiCgu) "hidden " else "internal ";
-    let x64SimdAttr = if (!mctx.mcIsWasm && !@gPortableSimd && mctx.mcTargetArch == "x86_64") " \"target-features\"=\"+sse4.2,+popcnt\"" else "";
+    let x64SimdAttr = if (!@gPortableSimd && mctx.mcTargetArch == "x86_64") " \"target-features\"=\"+sse4.2,+popcnt\"" else "";
     let paramSigStr = strJoin(listRev(@paramSigPartsRev), ", ");
     if (isCExported) {
         let implHeader = "define " + privLinkage + retLlvm + " " + llvmSym("__gs_fn_" + fd.fnName) + "(" + paramSigStr + ") nounwind" + x64SimdAttr;
         flushFunctionToBuf(out, implHeader, fctx)
-    } else if (!mctx.mcIsWasm && isExp) {
+    } else if (isExp) {
         let implSym = llvmSym("__gs_exp_" + fd.fnName);
         let implHeader = "define " + privLinkage + retLlvm + " " + implSym + "(" + paramSigStr + ") nounwind" + x64SimdAttr;
         flushFunctionToBuf(out, implHeader, fctx);
@@ -1218,12 +1213,7 @@ def emitTopLevelFunction(out: StringBuf, mctx: ModEmitCtx, fd: FunDef): Void = {
             bufPushStr(out, "  ret " + retLlvm + " %res\n}\n\n")
         }
     } else {
-        let linkage = if (isExp) "" else privLinkage;
-        let wasmExpNm = if (strStartsWith(fd.fnName, "$root.")) strSlice(fd.fnName, 6, strLen(fd.fnName)) else fd.fnName;
-        let exportAttr =
-            if (mctx.mcIsWasm && isExp) " \"wasm-export-name\"=\"" + wasmExpNm + "\""
-            else x64SimdAttr;
-        let header = "define " + linkage + retLlvm + " " + llvmSym(fd.fnName) + "(" + paramSigStr + ") nounwind" + exportAttr;
+        let header = "define " + privLinkage + retLlvm + " " + llvmSym(fd.fnName) + "(" + paramSigStr + ") nounwind" + x64SimdAttr;
         flushFunctionToBuf(out, header, fctx)
     }
 }
@@ -1334,17 +1324,6 @@ def emitMainExitCodeBody(mctx: ModEmitCtx, fctx: FnEmitCtx, mainFd: FunDef): Opt
     }
 }
 
-def emitWasmInitFunction(out: StringBuf, mctx: ModEmitCtx, mainOpt: Option FunDef, globals: List GlobalValDef): Void = {
-    let fctx = newFnEmitCtx("__geisha_init");
-    emitEntryGlobals(mctx, fctx, globals);
-    match mainOpt {
-        Some(mainFd) -> emitMainBody(mctx, fctx, mainFd),
-        None -> (),
-    };
-    if (!curBlockHasTerm(fctx)) emitTermLine(fctx, "ret void");
-    flushFunctionToBuf(out, "define void @__geisha_init() nounwind \"wasm-export-name\"=\"__geisha_init\"", fctx)
-}
-
 def emitMainFunctions(out: StringBuf, mctx: ModEmitCtx, mainFd: FunDef, globals: List GlobalValDef, useGlobalsOnce: Bool): Void = {
     let fctx = newFnEmitCtxDebug(mctx, "main", "main", "__geisha_main", mainFd.fnSpan);
     if (useGlobalsOnce) emitLine(fctx, "call void @__gs_init_globals_once()")
@@ -1428,19 +1407,15 @@ def emitGlobalCtors(
             let i = @idx;
             let ctorSym = "@__gs_ctor_" + intToStr(i);
             bufPushStr(out, "define internal void " + ctorSym + "() nounwind {\nentry:\n");
-            if (!mctx.mcIsWasm) {
-                bufPushStr(out, "  %anchor = alloca i64, align 8\n");
-                bufPushStr(out, "  store i64 0, ptr %anchor, align 8\n");
-                bufPushStr(out, "  %tok = call i64 @gc_host_enter(ptr %anchor)\n")
-            };
+            bufPushStr(out, "  %anchor = alloca i64, align 8\n");
+            bufPushStr(out, "  store i64 0, ptr %anchor, align 8\n");
+            bufPushStr(out, "  %tok = call i64 @gc_host_enter(ptr %anchor)\n");
             if (hasGlobalsOnce) {
                 bufPushStr(out, "  call void @__gs_init_globals_once()\n")
             };
             let targetSym = geishaCallImplSym(mctx, fnName);
             bufPushStr(out, "  call void " + targetSym + "(ptr null)\n");
-            if (!mctx.mcIsWasm) {
-                bufPushStr(out, "  call void @gc_host_leave(i64 %tok)\n")
-            };
+            bufPushStr(out, "  call void @gc_host_leave(i64 %tok)\n");
             bufPushStr(out, "  ret void\n}\n\n");
             entriesRev <- Cons("{ i32, ptr, ptr } { i32 " + intToStr(prio) + ", ptr " + ctorSym + ", ptr null }", @entriesRev);
             idx <- i + 1
@@ -1495,9 +1470,7 @@ data CodegenModuleEnv {
     cmeGlobalSlots: Map String VarSlot,
     cmeMultiLinks: Map String Bool,
     cmeExportMap: Map String Bool,
-    cmeHasExplicit: Bool,
     cmeCExportSyms: Map String Bool,
-    cmeIsWasm: Bool,
     cmeTargetArch: String,
     cmeTargetOs: String,
     cmePtrSize: Int,
@@ -1510,7 +1483,6 @@ data CodegenModuleEnv {
 
 def initCodegenModuleEnv(
     prog: CoreProgram,
-    isWasm: Bool,
     targetArch: String,
     targetOs: String,
     exports: List String,
@@ -1518,7 +1490,7 @@ def initCodegenModuleEnv(
     bootSymOpt: Option String,
     debugInfo: Bool
 ): CodegenModuleEnv = {
-    let ptrSize = if (isWasm) 4 else 8;
+    let ptrSize = 8;
     gActiveAdtReg <- prog.coreAdtReg;
     gActiveEscape <- Some(prog.coreEscape);
     gActivePtrSize <- ptrSize;
@@ -1543,15 +1515,13 @@ def initCodegenModuleEnv(
         cmeGlobalSlots: globalSlots,
         cmeMultiLinks: multiLinks,
         cmeExportMap: exportMap,
-        cmeHasExplicit: match exports { Nil -> false, _ -> true },
         cmeCExportSyms: cExportSymMap,
-        cmeIsWasm: isWasm,
         cmeTargetArch: targetArch,
         cmeTargetOs: targetOs,
         cmePtrSize: ptrSize,
         cmeNoMain: noMain,
         cmeBootSymOpt: bootSymOpt,
-        cmeUseGlobalsOnce: !isWasm && hasGlobals,
+        cmeUseGlobalsOnce: hasGlobals,
         cmeDebug: debugInfo,
         cmeDbgCwd: if (debugInfo) resolveDbgCwd() else ".",
     }
@@ -1572,12 +1542,10 @@ def newModEmitCtx(env: CodegenModuleEnv, multiCgu: Bool, isBoot: Bool, definedIn
         mcMultiExternLinks: env.cmeMultiLinks,
         mcAdtReg: env.cmeProg.coreAdtReg,
         mcEscape: env.cmeProg.coreEscape,
-        mcIsWasm: env.cmeIsWasm,
         mcTargetArch: env.cmeTargetArch,
         mcTargetOs: env.cmeTargetOs,
         mcPtrSize: env.cmePtrSize,
-        mcWasmExports: env.cmeExportMap,
-        mcHasExplicitExports: env.cmeHasExplicit,
+        mcExports: env.cmeExportMap,
         mcCExportSyms: env.cmeCExportSyms,
         mcUseGlobalsOnce: env.cmeUseGlobalsOnce,
         mcDebug: env.cmeDebug,
@@ -1621,23 +1589,15 @@ def initDbgModuleForFns(mctx: ModEmitCtx, prog: CoreProgram, checkMain: Bool, fn
         dbgInitModule(mctx, fid)
     }
 
-def emitModuleHeader(buf: StringBuf, modId: String, isWasm: Bool): Void = {
+def emitModuleHeader(buf: StringBuf, modId: String): Void = {
     bufPushStr(buf, "; ModuleID = '" + modId + "'\n");
-    bufPushStr(buf, "source_filename = \"" + modId + "\"\n");
-    if (isWasm) {
-        bufPushStr(buf, "target datalayout = \"e-m:e-p:32:32-p10:8:8-p20:8:8-i64:64-n32:64-S128-ni:1:10:20\"\n");
-        bufPushStr(buf, "target triple = \"wasm32-unknown-unknown\"\n\n")
-    } else {
-        bufPushByte(buf, 10)
-    }
+    bufPushStr(buf, "source_filename = \"" + modId + "\"\n\n")
 }
 
 def emitBootSection(fnsBuf: StringBuf, mctx: ModEmitCtx, env: CodegenModuleEnv): Void = {
     let prog = env.cmeProg;
     if (env.cmeUseGlobalsOnce) emitGlobalsInitOnceHelper(fnsBuf, mctx, prog.coreGlobals);
-    if (env.cmeIsWasm) {
-        emitWasmInitFunction(fnsBuf, mctx, mapGet(prog.coreFns, "main"), prog.coreGlobals)
-    } else if (env.cmeNoMain) {
+    if (env.cmeNoMain) {
         emitNativeCustomBootFunctions(fnsBuf, mctx, mapGet(prog.coreFns, "main"), prog.coreGlobals, env.cmeBootSymOpt, env.cmeUseGlobalsOnce)
     } else {
         match mapGet(prog.coreFns, "main") {
@@ -1682,7 +1642,6 @@ def finalizeModuleIr(out: StringBuf, mctx: ModEmitCtx, fnsBuf: StringBuf): Strin
 
 pub def emitProgramLlvmIrForTargetDebug(
     prog: CoreProgram,
-    isWasm: Bool,
     targetArch: String,
     targetOs: String,
     exports: List String,
@@ -1690,13 +1649,13 @@ pub def emitProgramLlvmIrForTargetDebug(
     bootSymOpt: Option String,
     debugInfo: Bool
 ): String = {
-    let env = initCodegenModuleEnv(prog, isWasm, targetArch, targetOs, exports, noMain, bootSymOpt, debugInfo);
+    let env = initCodegenModuleEnv(prog, targetArch, targetOs, exports, noMain, bootSymOpt, debugInfo);
     let globalsBuf = bufNew();
-    emitModuleHeader(globalsBuf, "geisha_module", isWasm);
+    emitModuleHeader(globalsBuf, "geisha_module");
     bufPushStr(globalsBuf, "@__gs_argc = internal global i32 0\n");
     bufPushStr(globalsBuf, "@__gs_argv = internal global ptr null\n");
     if (env.cmeUseGlobalsOnce) bufPushStr(globalsBuf, "@__gs_globals_init_state = internal global i32 0\n");
-    if (!isWasm) emitCguTlabHelpers(globalsBuf);
+    emitCguTlabHelpers(globalsBuf);
     forEach(prog.coreGlobals, (g: GlobalValDef) -> {
         match mapGet(env.cmeGlobalSlots, g.gvName) {
             Some(slot) -> bufPushStr(globalsBuf, slot.vsPtr + " = internal global " + slot.vsLlvmTy + " " + llvmZeroValue(slot.vsLlvmTy) + "\n"),
@@ -1723,40 +1682,37 @@ pub def emitProgramLlvmIrForTargetDebug(
     let out = bufNew();
     bufPushBuf(out, globalsBuf);
     let declaredSyms: Map String Bool = mapNew();
-    emitRuntimeDeclares(out, declaredSyms, prog.coreFns, isWasm);
+    emitRuntimeDeclares(out, declaredSyms, prog.coreFns);
     emitUserExternDeclares(out, declaredSyms, prog.coreFns, prog.coreExterns, prog.coreExternNames, env.cmeMultiLinks, targetArch, targetOs, env.cmePtrSize);
     finalizeModuleIr(out, mctx, fnsBuf)
 }
 
 pub def emitProgramLlvmIrForTarget(
     prog: CoreProgram,
-    isWasm: Bool,
     targetArch: String,
     targetOs: String,
     exports: List String,
     noMain: Bool,
     bootSymOpt: Option String
 ): String =
-    emitProgramLlvmIrForTargetDebug(prog, isWasm, targetArch, targetOs, exports, noMain, bootSymOpt, false)
+    emitProgramLlvmIrForTargetDebug(prog, targetArch, targetOs, exports, noMain, bootSymOpt, false)
 
 pub def emitProgramLlvmIrForArch(
     prog: CoreProgram,
-    isWasm: Bool,
     targetArch: String,
     exports: List String,
     noMain: Bool,
     bootSymOpt: Option String
 ): String =
-    emitProgramLlvmIrForTargetDebug(prog, isWasm, targetArch, if (isWasm) "wasm" else "posix", exports, noMain, bootSymOpt, false)
+    emitProgramLlvmIrForTargetDebug(prog, targetArch, "posix", exports, noMain, bootSymOpt, false)
 
 pub def emitProgramLlvmIrOpts(
     prog: CoreProgram,
-    isWasm: Bool,
     exports: List String,
     noMain: Bool,
     bootSymOpt: Option String
 ): String =
-    emitProgramLlvmIrForArch(prog, isWasm, if (isWasm) "wasm32" else "arm64", exports, noMain, bootSymOpt)
+    emitProgramLlvmIrForArch(prog, "arm64", exports, noMain, bootSymOpt)
 
 // ============================================================================
 // Multi-CGU (Codegen Unit) Partitioned LLVM IR Emission
@@ -1874,7 +1830,7 @@ def emitSingleCguUnit(cguName: String, isBoot: Bool, cguFnNames: List String, en
     forEach(cguFnNames, fnm -> {
         if (mapContains(env.cmeCExportSyms, fnm)) {
             mapInsert(definedInCgu, "__gs_fn_" + fnm, true)
-        } else if (!env.cmeIsWasm && shouldExportSymbol(mctx, fnm)) {
+        } else if (shouldExportSymbol(mctx, fnm)) {
             let stripped = if (strStartsWith(fnm, "$root.")) strSlice(fnm, 6, strLen(fnm)) else fnm;
             mapInsert(definedInCgu, "__gs_exp_" + fnm, true);
             mapInsert(definedInCgu, stripped, true)
@@ -1898,7 +1854,7 @@ def emitSingleCguUnit(cguName: String, isBoot: Bool, cguFnNames: List String, en
     };
 
     let globalsBuf = bufNew();
-    emitModuleHeader(globalsBuf, "geisha_cgu_" + cguName, env.cmeIsWasm);
+    emitModuleHeader(globalsBuf, "geisha_cgu_" + cguName);
     if (isBoot) {
         bufPushStr(globalsBuf, "@__gs_argc = hidden global i32 0\n");
         bufPushStr(globalsBuf, "@__gs_argv = hidden global ptr null\n");
@@ -1908,7 +1864,7 @@ def emitSingleCguUnit(cguName: String, isBoot: Bool, cguFnNames: List String, en
         bufPushStr(globalsBuf, "@__gs_argv = external hidden global ptr\n");
         if (env.cmeUseGlobalsOnce) bufPushStr(globalsBuf, "declare void @__gs_init_globals_once() nounwind\n")
     };
-    if (!env.cmeIsWasm) emitCguTlabHelpers(globalsBuf);
+    emitCguTlabHelpers(globalsBuf);
 
     if (isBoot) {
         forEach(prog.coreGlobals, (g: GlobalValDef) -> {
@@ -1931,7 +1887,7 @@ def emitSingleCguUnit(cguName: String, isBoot: Bool, cguFnNames: List String, en
     let out = bufNew();
     bufPushBuf(out, globalsBuf);
     let declaredSyms: Map String Bool = mapNew();
-    emitRuntimeDeclares(out, declaredSyms, prog.coreFns, env.cmeIsWasm);
+    emitRuntimeDeclares(out, declaredSyms, prog.coreFns);
     let usedExternNames = sortUniqueStrings(@mctx.mcUsedExternList);
     emitUserExternDeclares(out, declaredSyms, prog.coreFns, prog.coreExterns, usedExternNames, env.cmeMultiLinks, env.cmeTargetArch, env.cmeTargetOs, env.cmePtrSize);
 
@@ -1960,7 +1916,6 @@ def emitSingleCguUnit(cguName: String, isBoot: Bool, cguFnNames: List String, en
 
 pub def emitProgramLlvmIrCgusForTargetDebug(
     prog: CoreProgram,
-    isWasm: Bool,
     targetArch: String,
     targetOs: String,
     exports: List String,
@@ -1970,7 +1925,7 @@ pub def emitProgramLlvmIrCgusForTargetDebug(
 ): List CguIr = {
     let singleUnit = () -> [MkCguIr {
         cguName: "all",
-        cguIr: emitProgramLlvmIrForTargetDebug(prog, isWasm, targetArch, targetOs, exports, noMain, bootSymOpt, debugInfo),
+        cguIr: emitProgramLlvmIrForTargetDebug(prog, targetArch, targetOs, exports, noMain, bootSymOpt, debugInfo),
     }];
     if (listLen(prog.coreFnNames) <= 16) singleUnit()
     else {
@@ -1992,7 +1947,7 @@ pub def emitProgramLlvmIrCgusForTargetDebug(
         let sortedBuckets = sortUniqueStrings(@bucketNamesRev);
         if (listLen(sortedBuckets) <= 1) singleUnit()
         else {
-            let env = initCodegenModuleEnv(prog, isWasm, targetArch, targetOs, exports, noMain, bootSymOpt, debugInfo);
+            let env = initCodegenModuleEnv(prog, targetArch, targetOs, exports, noMain, bootSymOpt, debugInfo);
             let outCgusRev = cell Nil;
             forEach(sortedBuckets, bName -> {
                 let fnsInBucket = match mapGet(bucketFnsRev, bName) {

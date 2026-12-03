@@ -8,7 +8,7 @@ Because Geisha is a custom language not present in LLM pretraining corpora, **ke
 `main` is protected on GitHub and gated by 6 core CI checks: cross-platform bootstrap & test (`linux-x86_64`, `linux-arm64`, `darwin-arm64`, `windows-x86_64`), `Sanitizers (ASan+UBSan & TSan)`, and `Lean 4 Formal Proofs & Translation Validation` (plus `Ecosystem CI`).
 
 1. **Never edit or commit on `main` in the shared `~/code/geisha.gsa` checkout**:
-   - Keep `~/code/geisha.gsa` strictly on clean `main` (used only to `git pull --ff-only` and `make runtime wasm-runtime bootstrap && make install` into `~/.geisha`).
+   - Keep `~/code/geisha.gsa` strictly on clean `main` (used only to `git pull --ff-only` and `make runtime bootstrap && make install` into `~/.geisha`).
    - Always create an isolated `git worktree` in your session workspace on a feature/fix branch (`git -C ~/code/geisha.gsa worktree add -b <type>/<topic> <workspace>/geisha-wt origin/main`).
 2. **Open a Pull Request & wait for all required CI checks before merging**:
    - Push your branch (`git push -u origin <branch>`), open a PR with `gh pr create`, and enable auto-merge (`gh pr merge --squash --auto --delete-branch`) or merge only after all required checks succeed.
@@ -35,7 +35,7 @@ You **MUST** in the same commit / PR:
 4. **Verify before finishing**:
    ```sh
    make check-docs
-   make runtime wasm-runtime bootstrap
+   make runtime bootstrap
    make test
    ```
    Also run `geisha check` (the built-in typechecker & linter) on modified/new `.gsa` code and resolve any `warning[deprecated]`, `warning[style]` (e.g. `Mk*` constructor prefix), or `warning[unused-result]` diagnostics before finishing.
