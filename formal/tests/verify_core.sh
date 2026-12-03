@@ -1547,6 +1547,20 @@ data Wide65 {
         String
     ),
 }
+data WideMixedI32 {
+    WMEmpty,
+    WMFull(
+        String,
+        (Int, Int, Int, Int, Int, Int, Int, Int),
+        (Int, Int, Int, Int, Int, Int, Int, Int),
+        (Int, Int, Int, Int, Int, Int, Int, Int),
+        (Int, Int, Int, Int, Int, Int, Int, Int),
+        (Int, Int, Int, Int, Int, Int, Int),
+        Int32,
+        Int32,
+        String
+    ),
+}
 def sumList(xs: List String): Int = match xs {
     Nil -> 0,
     Cons(s, t) -> strLen(s) + sumList(t),
@@ -1563,8 +1577,13 @@ def sumWide65(w: Wide65): Int = match w {
     W65Empty -> 0,
     W65Full(a, _, _, _, _, _, _, _, _, b, c) -> strLen(a) + strLen(b) + strLen(c),
 }
+def sumWideMixed(w: WideMixedI32): Int = match w {
+    WMEmpty -> 0,
+    WMFull(a, _, _, _, _, _, _, _, b) -> strLen(a) + strLen(b),
+}
 def main(): Void = {
     let z8 = (0, 0, 0, 0, 0, 0, 0, 0);
+    let z7 = (0, 0, 0, 0, 0, 0, 0);
     let z6 = (0, 0, 0, 0, 0, 0);
     let xs = Cons("ab", Cons("cde", Nil));
     let t = Node(10, Node(2, Leaf, Leaf), Node(3, Leaf, Leaf));
@@ -1572,7 +1591,9 @@ def main(): Void = {
     c42 <- W42Full("head", z8, z8, z8, z8, z8, "tail!");
     let c65: Cell Wide65 = cell W65Empty;
     c65 <- W65Full("x", z8, z8, z8, z8, z8, z8, z8, z6, "yy", "zzz");
-    if (sumList(xs) + sumTree(t) + sumWide42(@c42) + sumWide65(@c65) != 35) panic("nullable boxed mismatch")
+    let cMix: Cell WideMixedI32 = cell WMEmpty;
+    cMix <- WMFull("a" + intToStr(123), z8, z8, z8, z8, z7, 0i32, 0i32, "b" + intToStr(4567));
+    if (sumList(xs) + sumTree(t) + sumWide42(@c42) + sumWide65(@c65) + sumWideMixed(@cMix) != 44) panic("nullable boxed mismatch")
 }
 EOF
 "$SIDRA_BIN" --dump-core "$TMP_DIR/opt_nullable_boxed.sdrcore" -o "$TMP_DIR/opt_nullable_boxed" "$TMP_DIR/opt_nullable_boxed.sdr"
@@ -1588,6 +1609,7 @@ assert re.search(r'\(adt-masks "List_String"\s+\(vmask 0 null\)\s+\(vmask 1 \(ta
 assert re.search(r'\(adt-masks "Tree"\s+\(vmask 0 null\)\s+\(vmask 1 \(tagless-mask 6\)\)\)', core), f"expected Tree null/tagless-mask 6:\n{core}"
 assert re.search(r'\(adt-masks "Wide42"\s+\(vmask 0 null\)\s+\(vmask 1 \(tagless-wide-mask 2199023255553\)\)\)', core), f"expected Wide42 tagless-wide-mask 2199023255553:\n{core}"
 assert re.search(r'\(adt-masks "Wide65"\s+\(vmask 0 null\)\s+\(vmask 1 \(tagless-wide-mask -9223372036854775807 1\)\)\)', core), f"expected Wide65 tagless-wide-mask -9223372036854775807 1:\n{core}"
+assert re.search(r'\(adt-masks "WideMixedI32"\s+\(vmask 0 null\)\s+\(vmask 1 \(tagless-wide-mask 2199023255553\)\)\)', core), f"expected WideMixedI32 tagless-wide-mask 2199023255553 (two Int32 pack into 1 word):\n{core}"
 
 # Negative 1: dropping word-0 String pointer bit (tagless-mask 3 -> 2) must be rejected
 bad1 = core.replace("(tagless-mask 3)", "(tagless-mask 2)", 1)

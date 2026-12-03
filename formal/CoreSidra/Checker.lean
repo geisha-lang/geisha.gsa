@@ -1331,10 +1331,16 @@ structure Program where
   scopedAllocs : Nat := 0
   arrayLayouts : List ScopeArrayLayoutSpec := []
   vcgFormat   : Nat := 1
+  abiAdts     : Option (List AdtDef) := none
+  abiExterns  : Option (List ExternDecl) := none
   deriving Repr
 
+/-- LP64 ABI ADT definitions (preserving 4-byte `int32` layout distinct from 8-byte `int`). -/
+def Program.layoutAdts (prog : Program) : List AdtDef :=
+  prog.abiAdts.getD prog.adts
+
 def Program.scopeArrayContext (prog : Program) : ScopeArrayContext :=
-  ⟨prog.adts, prog.gcMasks, prog.externs, prog.arrayLayouts⟩
+  ⟨prog.layoutAdts, prog.gcMasks, prog.abiExterns.getD prog.externs, prog.arrayLayouts⟩
 
 def checkRegionLayout (adts : List AdtDef) (masks : List AdtGcMaskSpec)
     (family : Ident) (claim : RegionLayout) : Bool :=
@@ -1417,7 +1423,7 @@ def checkProgram (prog : Program) : Except String Unit :=
         match checkProgramEscape prog.allFuns prog.stackAllocs with
         | .error err => .error err
         | .ok () =>
-          match checkEmittedGcMasks prog.adts prog.hasGcMasks prog.gcMasks with
+          match checkEmittedGcMasks prog.layoutAdts prog.hasGcMasks prog.gcMasks with
           | .error err => .error err
           | .ok () =>
             if checkProgramGcLayouts prog.adts then .ok ()
@@ -1477,7 +1483,7 @@ theorem checkProgram_components {prog : Program} (h : checkProgram prog = .ok ()
         | error _ => rw [hesc] at h; cases h
         | ok u3 =>
           rw [hesc] at h; dsimp only at h
-          cases hgcm : checkEmittedGcMasks prog.adts prog.hasGcMasks prog.gcMasks with
+          cases hgcm : checkEmittedGcMasks prog.layoutAdts prog.hasGcMasks prog.gcMasks with
           | error _ => rw [hgcm] at h; cases h
           | ok u4 =>
             rw [hgcm] at h; dsimp only at h

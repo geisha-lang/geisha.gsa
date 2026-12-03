@@ -129,9 +129,10 @@ private def parseMode : SExpr → Except String Mode
   | .atom "shared" => .ok .shared
   | other => .error s!"invalid closure mode (expected 'local' or 'shared'): {repr other}"
 
-private partial def parseTy : SExpr → Except String Ty
+private partial def parseTyWithInt32 (int32Ty : Ty) : SExpr → Except String Ty
   | .atom "void" => .ok .void
   | .atom "int" => .ok .int
+  | .atom "int32" => .ok int32Ty
   | .atom "int64" => .ok .int64
   | .atom "float" => .ok .float
   | .atom "float32" => .ok .float32
@@ -143,16 +144,16 @@ private partial def parseTy : SExpr → Except String Ty
   | .atom "foreign-ptr" => .ok .foreignPtr
   | .atom "atomic-int" => .ok .atomicInt
   | .list (.atom "tuple" :: ts) => do
-    let ts' ← ts.mapM parseTy
+    let ts' ← ts.mapM (parseTyWithInt32 int32Ty)
     pure (.tuple ts')
   | .list [.atom "fn", mode, .list ps, ret] => do
     let m ← parseMode mode
-    let ps' ← ps.mapM parseTy
-    let ret' ← parseTy ret
+    let ps' ← ps.mapM (parseTyWithInt32 int32Ty)
+    let ret' ← parseTyWithInt32 int32Ty ret
     pure (.fn m ps' ret')
   | .list [.atom "fn", .list ps, ret] => do
-    let ps' ← ps.mapM parseTy
-    let ret' ← parseTy ret
+    let ps' ← ps.mapM (parseTyWithInt32 int32Ty)
+    let ret' ← parseTyWithInt32 int32Ty ret
     pure (.fn .local ps' ret')
   | .list [.atom "adt", name] => do
     let n ← expectStr name
@@ -164,27 +165,34 @@ private partial def parseTy : SExpr → Except String Ty
     let s ← expectStr spec
     pure (.simd256 s)
   | .list [.atom "cell", t] => do
-    let t' ← parseTy t
+    let t' ← parseTyWithInt32 int32Ty t
     pure (.cell t')
   | .list [.atom "mut-array", t] => do
-    let t' ← parseTy t
+    let t' ← parseTyWithInt32 int32Ty t
     pure (.mutArray t')
   | .list [.atom "imm-array", t] => do
-    let t' ← parseTy t
+    let t' ← parseTyWithInt32 int32Ty t
     pure (.immArray t')
   | .list [.atom "task", t] => do
-    let t' ← parseTy t
+    let t' ← parseTyWithInt32 int32Ty t
     pure (.task t')
   | .list [.atom "mvar", t] => do
-    let t' ← parseTy t
+    let t' ← parseTyWithInt32 int32Ty t
     pure (.mvar t')
   | .list [.atom "chan", t] => do
-    let t' ← parseTy t
+    let t' ← parseTyWithInt32 int32Ty t
     pure (.chan t')
   | .list [.atom "actor", t] => do
-    let t' ← parseTy t
+    let t' ← parseTyWithInt32 int32Ty t
     pure (.actor t')
   | other => .error s!"invalid type: {repr other}"
+
+private def parseTy : SExpr → Except String Ty :=
+  parseTyWithInt32 .int
+
+/-- Parse types preserving 4-byte `int32` LP64 layout width/alignment (distinct from 8-byte `int`). -/
+private def parseAbiTy : SExpr → Except String Ty :=
+  parseTyWithInt32 .float32
 
 private def parseConcPrim : SExpr → Except String ConcPrim
   | .atom "mvar-new" => .ok .mvarNew
@@ -375,15 +383,19 @@ private partial def parseExpr : SExpr → Except String Expr
     pure (.concPrim (← parseConcPrim prim) (← args.mapM parseExpr))
   | other => .error s!"invalid expr: {repr other}"
 
-private def parseVariant : SExpr → Except String VariantDef
+private def parseVariantWith (pTy : SExpr → Except String Ty) : SExpr → Except String VariantDef
   | .list (.atom "variant" :: tag :: flds) => do
-    pure { tag := ← expectNat tag, fields := ← flds.mapM parseTy }
+    pure { tag := ← expectNat tag, fields := ← flds.mapM pTy }
   | other => .error s!"invalid variant: {repr other}"
 
-private def parseAdt : SExpr → Except String AdtDef
+private def parseAdtWith (pTy : SExpr → Except String Ty) : SExpr → Except String AdtDef
   | .list (.atom "adt" :: name :: vars) => do
-    pure { name := ← expectStr name, variants := ← vars.mapM parseVariant }
+    pure { name := ← expectStr name, variants := ← vars.mapM (parseVariantWith pTy) }
   | other => .error s!"invalid adt: {repr other}"
+
+private def parseParamWith (pTy : SExpr → Except String Ty) : SExpr → Except String (Ident × Ty)
+  | .list [x, t] => do pure (← expectStr x, ← pTy t)
+  | other => .error s!"invalid parameter: {repr other}"
 
 private def parseFun : SExpr → Except String FunDef
   | .list [.atom "fun", name, .list ps, ret, body] => do
@@ -395,12 +407,12 @@ private def parseFun : SExpr → Except String FunDef
     }
   | other => .error s!"invalid fun: {repr other}"
 
-private def parseExtern : SExpr → Except String ExternDecl
+private def parseExternWith (pTy : SExpr → Except String Ty) : SExpr → Except String ExternDecl
   | .list [.atom "extern", name, .list ps, ret] => do
     pure {
       name := ← expectStr name
-      params := ← ps.mapM parseParam
-      retTy := ← parseTy ret
+      params := ← ps.mapM (parseParamWith pTy)
+      retTy := ← pTy ret
     }
   | other => .error s!"invalid extern: {repr other}"
 
@@ -518,8 +530,10 @@ private def parseScopeArrayLayout : SExpr → Except String ScopeArrayLayoutSpec
 
 private def parseProgramSections (sects : List SExpr) : Except String Program := do
   let mut adts : Option (List AdtDef) := none
+  let mut abiAdts : Option (List AdtDef) := none
   let mut funs : Option (List FunDef) := none
   let mut externs : List ExternDecl := []
+  let mut abiExterns : List ExternDecl := []
   let mut stackAllocs : List FnStackSpec := []
   let mut gcMasks : List AdtGcMaskSpec := []
   let mut hasGcMasks : Bool := false
@@ -532,9 +546,11 @@ private def parseProgramSections (sects : List SExpr) : Except String Program :=
     | .list [.atom "vcg-format", n] =>
       vcgFormat := ← expectNat n
     | .list (.atom "adts" :: xs) =>
-      adts := some (← xs.mapM parseAdt)
+      adts := some (← xs.mapM (parseAdtWith parseTy))
+      abiAdts := some (← xs.mapM (parseAdtWith parseAbiTy))
     | .list (.atom "externs" :: xs) =>
-      externs := ← xs.mapM parseExtern
+      externs := ← xs.mapM (parseExternWith parseTy)
+      abiExterns := ← xs.mapM (parseExternWith parseAbiTy)
     | .list (.atom "funs" :: xs) =>
       funs := some (← xs.mapM parseFun)
     | .list (.atom "stack-allocs" :: xs) =>
@@ -550,13 +566,13 @@ private def parseProgramSections (sects : List SExpr) : Except String Program :=
       hasGcMasks := true
     | other =>
       throw s!"unknown program section: {repr other}"
-  match adts, funs with
-  | some a, some f =>
+  match adts, abiAdts, funs with
+  | some a, some abiA, some f =>
     checkContainerPlans a f containers
-    let ctx : ScopeArrayContext := ⟨a, gcMasks, externs, arrayLayouts⟩
+    let ctx : ScopeArrayContext := ⟨abiA, gcMasks, abiExterns, arrayLayouts⟩
     if !regions.isEmpty && !hasGcMasks then
       throw "regions require the GC ABI declarations"
-    checkRegionPlans a gcMasks f regions
+    checkRegionPlans abiA gcMasks f regions
     if !noDupIdents (arrayLayouts.map (·.allocator)) then
       throw "duplicate scoped array layout"
     if !arrayLayouts.isEmpty && !hasGcMasks then
@@ -574,8 +590,10 @@ private def parseProgramSections (sects : List SExpr) : Except String Program :=
       hasGcMasks := hasGcMasks
       vcgFormat := vcgFormat
       arrayLayouts := arrayLayouts
+      abiAdts := some abiA
+      abiExterns := some abiExterns
     }
-  | _, _ =>
+  | _, _, _ =>
     throw "program requires both (adts ...) and (funs ...) sections"
 
 private def parseScopedKind : SExpr → Except String ScopeAllocKind
