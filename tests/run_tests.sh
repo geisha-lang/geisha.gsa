@@ -2329,10 +2329,9 @@ if [ "$OUT_SEND_RL" != "from-bg" ]; then
     echo "FAIL [astra_send_readline]: expected 'from-bg', got '$OUT_SEND_RL'" >&2
     exit 1
 fi
-OUT_NUL_CR="$("$PYTHON" -c 'import sys; sys.stdout.buffer.write(b"a\r\x00b\n")' | HOME="$SCRIPT_HOME" "$GEISHA_BIN" eval --runtime "$GEISHA_RUNTIME" 'use sys.io.readLine; match readLine() { Some(s) -> printLn(s), None -> printLn("NONE") }')"
-EXP_NUL_CR="$(printf 'a\r')"
-if [ "$OUT_NUL_CR" != "$EXP_NUL_CR" ]; then
-    echo "FAIL [astra_nul_before_cr]: expected 'a\\r', got '$OUT_NUL_CR'" >&2
+OUT_NUL_CR="$("$PYTHON" -c 'import sys; sys.stdout.buffer.write(b"a\r\x00b\n")' | HOME="$SCRIPT_HOME" "$GEISHA_BIN" eval --runtime "$GEISHA_RUNTIME" 'use sys.io.readLine; use std.str.intToStr; match readLine() { Some(s) -> printLn(intToStr(strLen(s)) + ":" + intToStr(strByteAt(s, 0)) + "," + intToStr(strByteAt(s, 1)) + "," + intToStr(strByteAt(s, 2)) + "," + intToStr(strByteAt(s, 3))), None -> printLn("NONE") }')"
+if [ "$OUT_NUL_CR" != "4:97,13,0,98" ]; then
+    echo "FAIL [astra_nul_before_cr]: expected '4:97,13,0,98', got '$OUT_NUL_CR'" >&2
     exit 1
 fi
 if command -v node >/dev/null 2>&1; then
@@ -2485,12 +2484,12 @@ cat > "$TMP_DIR/t34_cabi_host.c" << 'EOF'
 typedef struct { double x; double y; } CGPoint;
 typedef struct { double w; double h; } CGSize;
 typedef struct { CGPoint origin; CGSize size; } CGRect;
-typedef struct { int32_t a; double b; } Mixed;
+typedef struct { int64_t a; double b; } Mixed;
 typedef struct { int64_t a; int64_t b; int64_t c; } Big3;
 
 /* Pure C ABI exports from Geisha (NO trailing `void *fv`!) */
-extern int32_t gs_pure_add(int32_t a, int32_t b);
-extern int32_t defaultNameMul(int32_t a, int32_t b);
+extern int64_t gs_pure_add(int64_t a, int64_t b);
+extern int64_t defaultNameMul(int64_t a, int64_t b);
 extern CGRect gs_scale_rect(CGRect r, double k);
 extern Big3 gs_bump_big3(Big3 v);
 extern Mixed gs_bump_mixed(Mixed m);
@@ -2514,20 +2513,20 @@ Big3 c_add_big3(Big3 x, Big3 y) {
     return out;
 }
 
-Mixed c_make_mixed(int32_t a, double b) {
+Mixed c_make_mixed(int64_t a, double b) {
     Mixed m;
     m.a = a;
     m.b = b;
     return m;
 }
 
-double c_apply_rect_cb(double (*cb)(CGRect, int32_t), CGRect r, int32_t bonus) {
+double c_apply_rect_cb(double (*cb)(CGRect, int64_t), CGRect r, int64_t bonus) {
     return cb(r, bonus);
 }
 
-int32_t c_check_exports(void) {
-    int32_t s = gs_pure_add(19, 23);
-    int32_t p = defaultNameMul(6, 7);
+int64_t c_check_exports(void) {
+    int64_t s = gs_pure_add(19, 23);
+    int64_t p = defaultNameMul(6, 7);
     CGRect r0 = { { 1.0, 2.0 }, { 3.0, 4.0 } };
     CGRect r1 = gs_scale_rect(r0, 2.0);
     Big3 b0 = { 10, 20, 30 };
@@ -11062,7 +11061,7 @@ PASS=$((PASS + 1))
 cat > "$TMP_DIR/mmap_empty.gsa" << 'EOF'
 use std.result.{Result, Ok, Err}
 use std.str.intToStr
-use sys.fs.{writeFile, mmapOpen, mmapLen, mmapClose}
+use sys.fs.{writeFile, mmapOpen, mmapOwnerLen, mmapClose}
 use sys.env.args
 use sys.io.print
 
@@ -11073,7 +11072,7 @@ def main(): Void = match args() {
             Ok(_) -> match mmapOpen(path) {
                 Err(e) -> print("open_err:" + e + "\n"),
                 Ok(m) -> {
-                    let n = mmapLen(m);
+                    let n = mmapOwnerLen(m);
                     mmapClose(m);
                     print(intToStr(i64ToInt(n)) + "\n")
                 },
@@ -16160,6 +16159,495 @@ EOF
     assert_eq "t69_map_i32_js" "101|101|G|999|598|010y" "$(node "$TMP_DIR/t69_map_portable.mjs")"
     "$GEISHA_BIN" --target wasm-gc -o "$TMP_DIR/t69_map_portable_wgc.wasm" "$TMP_DIR/t69_map_portable.gsa"
     assert_eq "t69_map_i32_wasmgc" "101|101|G|999|598|010y" "$(node "$TMP_DIR/t69_map_portable_wgc.mjs")"
+fi
+PASS=$((PASS + 1))
+
+# 70. Stage 3: Length-Prefixed Native String, Safe Bytes, $Scoped Mmap, & O(1) SIMD String Scanning
+# (a) Embedded NUL-byte parity across Native, Native -g, JS, and WasmGC + O(1) strLen & upper-bounds-checked strByteAt
+cat > "$TMP_DIR/t67_nul_string.gsa" << 'EOF'
+use std.str.intToStr
+use std.simd.{strFindByte, simdLoadStr}
+
+def main(): Void = {
+    let arr = arrayNew(5, 0);
+    arraySet(arr, 0, 65);
+    arraySet(arr, 1, 0);
+    arraySet(arr, 2, 66);
+    arraySet(arr, 3, 0);
+    arraySet(arr, 4, 67);
+    let s1 = strFromBytes(arr, 5);
+    let arr2 = arrayNew(5, 0);
+    arraySet(arr2, 0, 65);
+    arraySet(arr2, 1, 0);
+    arraySet(arr2, 2, 66);
+    arraySet(arr2, 3, 0);
+    arraySet(arr2, 4, 68);
+    let s2 = strFromBytes(arr2, 5);
+    let lit = "A\0B\0C";
+    let cat = s1 + s2;
+    let sl = strSlice(s1, 1, 4);
+    let cmpEq = if (s1 == lit) 1 else 0;
+    let cmpNe = if (s1 != s2) 1 else 0;
+    let cmpLt = if (s1 < s2) 1 else 0;
+    let foundC = strFindByte(s1, 0, 67);
+    let foundNul = strFindByte(s1, 0, 0);
+    printLn(
+        intToStr(strLen(s1)) + "|" + intToStr(strLen(lit)) + "|" + intToStr(strLen(cat)) + "|"
+        + intToStr(strLen(sl)) + "|" + intToStr(strByteAt(s1, 1)) + "|" + intToStr(strByteAt(s1, 4)) + "|"
+        + intToStr(strByteAt(sl, 1)) + "|" + intToStr(cmpEq) + "|" + intToStr(cmpNe) + "|" + intToStr(cmpLt) + "|"
+        + intToStr(foundC) + "|" + intToStr(foundNul)
+    )
+}
+EOF
+"$GEISHA_BIN" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/t67_nul_string$EXE_EXT" "$TMP_DIR/t67_nul_string.gsa"
+assert_eq "stage3_nul_string_native" "5|5|10|3|0|67|66|1|1|1|4|1" "$("$TMP_DIR/t67_nul_string$EXE_EXT")"
+"$GEISHA_BIN" -g --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/t67_nul_string_dbg$EXE_EXT" "$TMP_DIR/t67_nul_string.gsa"
+assert_eq "stage3_nul_string_dbg" "5|5|10|3|0|67|66|1|1|1|4|1" "$("$TMP_DIR/t67_nul_string_dbg$EXE_EXT")"
+if command -v node >/dev/null 2>&1; then
+    "$GEISHA_BIN" --target js -o "$TMP_DIR/t67_nul_string.mjs" "$TMP_DIR/t67_nul_string.gsa"
+    assert_eq "stage3_nul_string_js" "5|5|10|3|0|67|66|1|1|1|4|1" "$(node "$TMP_DIR/t67_nul_string.mjs")"
+    "$GEISHA_BIN" --target wasm-gc -o "$TMP_DIR/t67_nul_string_wgc.wasm" "$TMP_DIR/t67_nul_string.gsa"
+    assert_eq "stage3_nul_string_wasmgc" "5|5|10|3|0|67|66|1|1|1|4|1" "$(node "$TMP_DIR/t67_nul_string_wgc.mjs")"
+fi
+PASS=$((PASS + 1))
+
+# (b) strByteAt upper-bounds trap on Native (idx == strLen(s) must trap, never read trailing NUL or beyond)
+cat > "$TMP_DIR/t67_str_oob_upper.gsa" << 'EOF'
+def main(): Void = {
+    let s = "abc";
+    let _ = strByteAt(s, 3);
+    ()
+}
+EOF
+"$GEISHA_BIN" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/t67_str_oob_upper$EXE_EXT" "$TMP_DIR/t67_str_oob_upper.gsa"
+set +e
+"$TMP_DIR/t67_str_oob_upper$EXE_EXT" >/dev/null 2>&1
+OOB_RC=$?
+set -e
+if [ "$OOB_RC" -eq 0 ]; then
+    echo "FAIL [stage3_str_oob_upper]: expected strByteAt(\"abc\", 3) to trap on Native" >&2
+    exit 1
+fi
+PASS=$((PASS + 1))
+
+# (c) Safe std.bytes.Bytes, std.buf.{bufPushBytes,bufToBytes,bufWithScopedPtr}, sys.fs.{readFileBytes,writeFileBytes,withMmap,mmapReadBytes}
+cat > "$TMP_DIR/t67_bytes_mmap.gsa" << 'EOF'
+use std.str.intToStr
+use std.result.{Ok, Err}
+use std.bytes.{bytesNew, bytesLen, bytesGet, bytesSet, bytesSlice, bytesFromString, bytesToString, bytesWithPtr}
+use std.buf.{bufNew, bufPushBytes, bufToBytes, bufWithScopedPtr}
+use sys.fs.{writeFileBytes, readFileBytes, withMmap, mmapLen, mmapByteAt, mmapReadBytes, mmapSliceToString}
+use sys.ffi.scopedByteAt
+
+def main(): Void = {
+    let b = bytesNew(4);
+    bytesSet(b, 0, 71);
+    bytesSet(b, 1, 0);
+    bytesSet(b, 2, 83);
+    bytesSet(b, 3, 33);
+    let sb = bufNew();
+    bufPushBytes(sb, b);
+    let b2 = bufToBytes(sb);
+    let scopedSum = bufWithScopedPtr(sb, (p, n) -> scopedByteAt(p, 0) + scopedByteAt(p, 2) + n);
+    let bpSum = bytesWithPtr(b2, (p, n) -> scopedByteAt(p, 3) + n);
+    let path = "stage3_bytes_test.bin";
+    let _ = writeFileBytes(path, b2);
+    let readOk = match readFileBytes(path) {
+        Ok(rb) -> bytesLen(rb) * 1000 + bytesGet(rb, 1) * 100 + bytesGet(rb, 2),
+        Err(_) -> -1,
+    };
+    let mmOk = match withMmap(path, m -> {
+        let copy = mmapReadBytes(m, 0, mmapLen(m));
+        let slice = mmapSliceToString(m, 0, mmapLen(m));
+        let p0 = strByteAt(slice, 0);
+        p0 * 1000 + mmapByteAt(m, 2) * 10 + bytesLen(copy) + (if (strLen(slice) == 4 && strByteAt(slice, 1) == 0) 0 else 1)
+    }) {
+        Ok(v) -> v,
+        Err(_) -> -1,
+    };
+    let s = bytesToString(bytesSlice(b2, 0, 4));
+    let round = bytesFromString(s);
+    printLn(intToStr(scopedSum) + "|" + intToStr(bpSum) + "|" + intToStr(readOk) + "|" + intToStr(mmOk) + "|" + intToStr(strLen(s)) + "|" + intToStr(bytesGet(round, 3)))
+}
+EOF
+"$GEISHA_BIN" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/t67_bytes_mmap$EXE_EXT" "$TMP_DIR/t67_bytes_mmap.gsa"
+assert_eq "stage3_bytes_mmap" "158|37|4083|71834|4|33" "$(cd "$TMP_DIR" && "./t67_bytes_mmap$EXE_EXT")"
+PASS=$((PASS + 1))
+
+# (d) $Scoped Mmap & bytesWithPtr & bufWithScopedPtr statically reject escaping handles/pointers/closures
+cat > "$TMP_DIR/t67_mmap_escape_handle.gsa" << 'EOF'
+use sys.fs.withMmap
+def main(): Void = { let _ = withMmap("x", m -> m); () }
+EOF
+if "$GEISHA_BIN" check "$TMP_DIR/t67_mmap_escape_handle.gsa" >/dev/null 2>&1; then
+    echo "FAIL [stage3_mmap_escape_handle]: expected withMmap to reject escaping Mmap handle" >&2
+    exit 1
+fi
+cat > "$TMP_DIR/t67_mmap_no_raw_ptr.gsa" << 'EOF'
+use sys.fs.{withMmap, mmapPtr}
+def main(): Void = { let _ = withMmap("x", m -> { let _ = mmapPtr(m); () }); () }
+EOF
+if "$GEISHA_BIN" check "$TMP_DIR/t67_mmap_no_raw_ptr.gsa" >/dev/null 2>&1; then
+    echo "FAIL [stage3_mmap_no_raw_ptr]: expected sys.fs.mmapPtr to be removed (read-only Mmap)" >&2
+    exit 1
+fi
+cat > "$TMP_DIR/t67_mmap_escape_closure.gsa" << 'EOF'
+use sys.fs.{withMmap, mmapByteAt}
+def main(): Void = { let _ = withMmap("x", m -> () -> mmapByteAt(m, 0)); () }
+EOF
+if "$GEISHA_BIN" check "$TMP_DIR/t67_mmap_escape_closure.gsa" >/dev/null 2>&1; then
+    echo "FAIL [stage3_mmap_escape_closure]: expected withMmap to reject escaping closure capturing Mmap" >&2
+    exit 1
+fi
+cat > "$TMP_DIR/t67_bytes_escape_ptr.gsa" << 'EOF'
+use std.bytes.{bytesNew, bytesWithPtr}
+def main(): Void = { let _ = bytesWithPtr(bytesNew(4), (p, _) -> p); () }
+EOF
+if "$GEISHA_BIN" check "$TMP_DIR/t67_bytes_escape_ptr.gsa" >/dev/null 2>&1; then
+    echo "FAIL [stage3_bytes_escape_ptr]: expected bytesWithPtr to reject escaping ScopedPtr" >&2
+    exit 1
+fi
+PASS=$((PASS + 1))
+
+# (e) Regression: local function parameter `f` must not be hijacked by top-level `def f`, and WasmGC strByteAt rejects >= 2^32 index
+cat > "$TMP_DIR/t67_local_param_shadow.gsa" << 'EOF'
+use std.str.intToStr
+use std.bytes.{bytesNew, bytesWithPtr}
+def f(x: Int): Int = x + 100
+def applyF(g: (Int -> Int), x: Int): Int = {
+    let f = g;
+    f(x)
+}
+def main(): Void = {
+    let b = bytesNew(4);
+    let n = bytesWithPtr(b, (_, len) -> len);
+    printLn(intToStr(applyF(v -> v * 2, 5)) + "|" + intToStr(f(1)) + "|" + intToStr(n))
+}
+EOF
+"$GEISHA_BIN" "$TMP_DIR/t67_local_param_shadow.gsa" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/t67_local_param_shadow$EXE_EXT"
+assert_eq "stage3_local_param_shadow_native" "10|101|4" "$("$TMP_DIR/t67_local_param_shadow$EXE_EXT")"
+if command -v node >/dev/null 2>&1; then
+    "$GEISHA_BIN" --target js "$TMP_DIR/t67_local_param_shadow.gsa" -o "$TMP_DIR/t67_local_param_shadow.mjs"
+    assert_eq "stage3_local_param_shadow_js" "10|101|4" "$(node "$TMP_DIR/t67_local_param_shadow.mjs")"
+    "$GEISHA_BIN" --target wasm-gc "$TMP_DIR/t67_local_param_shadow.gsa" -o "$TMP_DIR/t67_local_param_shadow_wgc.wasm"
+    assert_eq "stage3_local_param_shadow_wasmgc" "10|101|4" "$(node "$TMP_DIR/t67_local_param_shadow_wgc.mjs")"
+    cat > "$TMP_DIR/t67_wgc_str_oob32.gsa" << 'EOF'
+use std.str.intToStr
+def main(): Void = printLn(intToStr(strByteAt("abc", 4294967296)))
+EOF
+    "$GEISHA_BIN" --target wasm-gc "$TMP_DIR/t67_wgc_str_oob32.gsa" -o "$TMP_DIR/t67_wgc_str_oob32_wgc.wasm"
+    if node "$TMP_DIR/t67_wgc_str_oob32_wgc.mjs" >/dev/null 2>&1; then
+        echo "FAIL [stage3_wgc_str_oob32]: expected WasmGC strByteAt(..., 2^32) to trap" >&2
+        exit 1
+    fi
+    PASS=$((PASS + 1))
+    cat > "$TMP_DIR/t67_wgc_slice_oob32.gsa" << 'EOF'
+def main(): Void = printLn(strSlice("abc", 4294967296, 4294967297))
+EOF
+    "$GEISHA_BIN" --target wasm-gc "$TMP_DIR/t67_wgc_slice_oob32.gsa" -o "$TMP_DIR/t67_wgc_slice_oob32_wgc.wasm"
+    if node "$TMP_DIR/t67_wgc_slice_oob32_wgc.mjs" >/dev/null 2>&1; then
+        echo "FAIL [stage3_wgc_slice_oob32]: expected WasmGC strSlice(..., 2^32, ...) to trap" >&2
+        exit 1
+    fi
+    PASS=$((PASS + 1))
+fi
+
+# (f) Astra PR #129 Round 1 regressions: non-rec `let foo = foo(3)`, poly local shadowing, `--export` transparent String newtype, `readFileBytes(".")`, `withMmap` close ownership, `StrSpan` type deprecation, NUL-safe panic/main Err, & Core interp `ptrSliceFromStr`
+cat > "$TMP_DIR/t67_let_self_and_poly_shadow.gsa" << 'EOF'
+use std.str.intToStr
+def foo(x: Int): Int = x + 10
+def main(): Void = {
+    let foo = foo(3);
+    let f = x -> x;
+    let inner = (f: Int -> Int) -> f(3);
+    printLn(intToStr(foo) + "|" + intToStr(inner(v -> v + 10)))
+}
+EOF
+"$GEISHA_BIN" "$TMP_DIR/t67_let_self_and_poly_shadow.gsa" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/t67_let_self_and_poly_shadow$EXE_EXT"
+assert_eq "stage3_let_self_poly_native" "13|13" "$("$TMP_DIR/t67_let_self_and_poly_shadow$EXE_EXT")"
+if command -v node >/dev/null 2>&1; then
+    "$GEISHA_BIN" --target js "$TMP_DIR/t67_let_self_and_poly_shadow.gsa" -o "$TMP_DIR/t67_let_self_and_poly_shadow.mjs"
+    assert_eq "stage3_let_self_poly_js" "13|13" "$(node "$TMP_DIR/t67_let_self_and_poly_shadow.mjs")"
+    "$GEISHA_BIN" --target wasm-gc "$TMP_DIR/t67_let_self_and_poly_shadow.gsa" -o "$TMP_DIR/t67_let_self_and_poly_shadow_wgc.wasm"
+    assert_eq "stage3_let_self_poly_wasmgc" "13|13" "$(node "$TMP_DIR/t67_let_self_and_poly_shadow_wgc.mjs")"
+fi
+
+cat > "$TMP_DIR/t67_wrapped_export.gsa" << 'EOF'
+pub data Wrapped(String)
+pub def echo(s: Wrapped): Wrapped = s
+EOF
+"$GEISHA_BIN" --no-main --export echo -o "$TMP_DIR/libt67_wrapped.a" "$TMP_DIR/t67_wrapped_export.gsa"
+PASS=$((PASS + 1))
+
+cat > "$TMP_DIR/t67_read_dir_err.gsa" << 'EOF'
+use sys.fs.readFileBytes
+use std.result.{Ok, Err}
+def main(): Void = match readFileBytes(".") {
+    Ok(_) -> printLn("BAD_OK"),
+    Err(_) -> printLn("ERR_OK"),
+}
+EOF
+"$GEISHA_BIN" "$TMP_DIR/t67_read_dir_err.gsa" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/t67_read_dir_err$EXE_EXT"
+assert_eq "stage3_read_dir_err" "ERR_OK" "$("$TMP_DIR/t67_read_dir_err$EXE_EXT")"
+
+cat > "$TMP_DIR/t67_mmap_no_manual_close.gsa" << 'EOF'
+use sys.fs.{withMmap, mmapClose}
+def main(): Void = { let _ = withMmap("x", m -> mmapClose(m)); () }
+EOF
+set +e
+T67_MM_CLOSE_ERR="$("$GEISHA_BIN" check "$TMP_DIR/t67_mmap_no_manual_close.gsa" 2>&1)"
+T67_MM_CLOSE_RC=$?
+set -e
+if [ "$T67_MM_CLOSE_RC" -eq 0 ] || ! printf '%s' "$T67_MM_CLOSE_ERR" | grep -q "MmapOwner"; then
+    echo "FAIL [stage3_mmap_no_manual_close]: expected MmapOwner type mismatch, got rc=$T67_MM_CLOSE_RC: $T67_MM_CLOSE_ERR" >&2
+    exit 1
+fi
+PASS=$((PASS + 1))
+
+cat > "$TMP_DIR/t67_strspan_type_dep.gsa" << 'EOF'
+use std.simd.StrSpan
+def idSpan(x: StrSpan): StrSpan = x
+def main(): Void = ()
+EOF
+T67_SP_OUT="$("$GEISHA_BIN" check "$TMP_DIR/t67_strspan_type_dep.gsa" 2>&1)"
+if ! printf '%s' "$T67_SP_OUT" | grep -q "warning\[deprecated\]: 'std.simd.StrSpan' is deprecated"; then
+    echo "FAIL [stage3_strspan_type_dep]: expected deprecation warning on StrSpan type position, got: $T67_SP_OUT" >&2
+    exit 1
+fi
+PASS=$((PASS + 1))
+
+cat > "$TMP_DIR/t67_nul_panic.gsa" << 'EOF'
+def main(): Void = panic("A\0B")
+EOF
+"$GEISHA_BIN" "$TMP_DIR/t67_nul_panic.gsa" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/t67_nul_panic$EXE_EXT"
+"$PYTHON" -c '
+import subprocess, sys
+p = subprocess.run([sys.argv[1]], capture_output=True)
+assert p.returncode != 0 and p.stderr in (b"Panic: A\x00B\n", b"Panic: A\x00B\r\n"), f"unexpected panic stderr: rc={p.returncode} err={p.stderr!r}"
+' "$TMP_DIR/t67_nul_panic$EXE_EXT"
+PASS=$((PASS + 1))
+
+cat > "$TMP_DIR/t67_nul_main_err.gsa" << 'EOF'
+use std.result.{Result, Err}
+def main(): Result Void String = Err("A\0B")
+EOF
+"$GEISHA_BIN" "$TMP_DIR/t67_nul_main_err.gsa" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/t67_nul_main_err$EXE_EXT"
+"$PYTHON" -c '
+import subprocess, sys
+p = subprocess.run([sys.argv[1]], capture_output=True)
+assert p.returncode != 0 and p.stderr in (b"error: A\x00B\n", b"error: A\x00B\r\n"), f"unexpected main Err stderr: rc={p.returncode} err={p.stderr!r}"
+' "$TMP_DIR/t67_nul_main_err$EXE_EXT"
+PASS=$((PASS + 1))
+
+T67_INTERP_OUT="$(CC=false "$GEISHA_BIN" eval --no-project --no-cache 'strLen(ptrSliceFromStr("A\0B", 1, 2))' 2>&1 | tail -n1)"
+assert_eq "stage3_interp_ptr_slice_from_str" "2" "$T67_INTERP_OUT"
+
+# (g) Astra PR #129 Round 2 regressions: capturing recursive inner lambda shadowed by outer same-named fn, WasmGC strSlice arg eval order before 64-bit trap, & mmapView invalidation after mmapClose
+cat > "$TMP_DIR/t67_cap_rec_shadow.gsa" << 'EOF'
+use std.str.intToStr
+def main(): Void = {
+    let f = (x: Int) -> x + 100;
+    let run = (k: Int) -> {
+        let f = (n: Int) -> if (n == 0) k else f(n - 1) + 1;
+        f(2)
+    };
+    printLn(intToStr(run(5)))
+}
+EOF
+"$GEISHA_BIN" "$TMP_DIR/t67_cap_rec_shadow.gsa" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/t67_cap_rec_shadow$EXE_EXT"
+assert_eq "stage3_cap_rec_shadow_native" "7" "$("$TMP_DIR/t67_cap_rec_shadow$EXE_EXT")"
+if command -v node >/dev/null 2>&1; then
+    "$GEISHA_BIN" --target js "$TMP_DIR/t67_cap_rec_shadow.gsa" -o "$TMP_DIR/t67_cap_rec_shadow.mjs"
+    assert_eq "stage3_cap_rec_shadow_js" "7" "$(node "$TMP_DIR/t67_cap_rec_shadow.mjs")"
+    "$GEISHA_BIN" --target wasm-gc "$TMP_DIR/t67_cap_rec_shadow.gsa" -o "$TMP_DIR/t67_cap_rec_shadow_wgc.wasm"
+    assert_eq "stage3_cap_rec_shadow_wasmgc" "7" "$(node "$TMP_DIR/t67_cap_rec_shadow_wgc.mjs")"
+    cat > "$TMP_DIR/t67_wgc_slice_eval_order.gsa" << 'EOF'
+def sideHi(): Int = { printLn("HI_EVAL"); 4294967297 }
+def main(): Void = printLn(strSlice("abc", 4294967296, sideHi()))
+EOF
+    "$GEISHA_BIN" --target wasm-gc "$TMP_DIR/t67_wgc_slice_eval_order.gsa" -o "$TMP_DIR/t67_wgc_slice_eval_order_wgc.wasm"
+    T67_WGC_ORD="$(node "$TMP_DIR/t67_wgc_slice_eval_order_wgc.mjs" 2>&1 || true)"
+    if ! printf '%s' "$T67_WGC_ORD" | grep -q "HI_EVAL"; then
+        echo "FAIL [stage3_wgc_slice_eval_order]: expected hi argument side effect before 64-bit trap, got: $T67_WGC_ORD" >&2
+        exit 1
+    fi
+    PASS=$((PASS + 1))
+fi
+
+cat > "$TMP_DIR/t67_mmap_owner_after_close.gsa" << 'EOF'
+use sys.fs.{writeFile, mmapOpen, mmapOwnerLen, mmapClose}
+use std.result.{Ok, Err}
+def main(): Void = {
+    let p = "__T67_MMAP_FILE__";
+    let _ = writeFile(p, "hello");
+    match mmapOpen(p) {
+        Err(_) -> printLn("open_err"),
+        Ok(h) -> {
+            mmapClose(h);
+            let _ = mmapOwnerLen(h);
+            printLn("BAD_READ")
+        },
+    }
+}
+EOF
+"$PYTHON" -c 'import pathlib, sys; p = pathlib.Path(sys.argv[1]); p.write_text(p.read_text().replace("__T67_MMAP_FILE__", sys.argv[2]))' "$TMP_DIR/t67_mmap_owner_after_close.gsa" "$TMP_DIR/t67_mmap_closed.bin"
+"$GEISHA_BIN" "$TMP_DIR/t67_mmap_owner_after_close.gsa" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/t67_mmap_owner_after_close$EXE_EXT"
+"$PYTHON" -c '
+import subprocess, sys
+p = subprocess.run([sys.argv[1]], capture_output=True)
+assert p.returncode != 0 and b"MmapOwner already closed" in p.stderr, f"expected MmapOwner already closed panic, got rc={p.returncode} err={p.stderr!r}"
+' "$TMP_DIR/t67_mmap_owner_after_close$EXE_EXT"
+PASS=$((PASS + 1))
+
+cat > "$TMP_DIR/t67_proc_reject_nul.gsa" << 'EOF'
+use std.str.intToStr
+use std.result.{Result, Ok, Err}
+use sys.proc.{command, cmdCwd, cmdEnv, spawn, shell}
+def isErr(r: Result a String): Int = match r { Err(_) -> 1, Ok(_) -> 0 }
+def main(): Void = {
+    let e1 = isErr(spawn(command("echo\0x", ["hi"])));
+    let e2 = isErr(spawn(command("echo", ["a\0b", "c"])));
+    let e3 = isErr(spawn(cmdCwd(command("echo", ["hi"]), "/tmp\0x")));
+    let e4 = isErr(spawn(cmdEnv(command("echo", ["hi"]), [("K", "v\0w")])));
+    let e5 = if (shell("echo a\0b") == -1) 1 else 0;
+    printLn(intToStr(e1) + intToStr(e2) + intToStr(e3) + intToStr(e4) + intToStr(e5))
+}
+EOF
+"$GEISHA_BIN" "$TMP_DIR/t67_proc_reject_nul.gsa" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/t67_proc_reject_nul$EXE_EXT"
+assert_eq "stage3_proc_reject_nul" "11111" "$("$TMP_DIR/t67_proc_reject_nul$EXE_EXT")"
+
+if [ -z "$EXE_EXT" ]; then
+    T67_FIFO="$TMP_DIR/t67_mmap.fifo"
+    rm -f "$T67_FIFO"
+    mkfifo "$T67_FIFO"
+    cat > "$TMP_DIR/t67_mmap_fifo.gsa" << 'EOF'
+use std.result.{Ok, Err}
+use sys.fs.{withMmap, mmapLen}
+def main(): Void = match withMmap("__T67_FIFO__", m -> mmapLen(m)) {
+    Err(_) -> printLn("fifo_err"),
+    Ok(_) -> printLn("fifo_ok"),
+}
+EOF
+    "$PYTHON" -c 'import pathlib, sys; p = pathlib.Path(sys.argv[1]); p.write_text(p.read_text().replace("__T67_FIFO__", sys.argv[2]))' "$TMP_DIR/t67_mmap_fifo.gsa" "$T67_FIFO"
+    "$GEISHA_BIN" "$TMP_DIR/t67_mmap_fifo.gsa" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/t67_mmap_fifo"
+    "$PYTHON" -c '
+import subprocess, sys
+p = subprocess.run([sys.argv[1]], capture_output=True, text=True, timeout=5)
+assert p.returncode == 0 and p.stdout.strip() == "fifo_err", f"unexpected fifo mmap result: rc={p.returncode} out={p.stdout!r} err={p.stderr!r}"
+' "$TMP_DIR/t67_mmap_fifo"
+    rm -f "$T67_FIFO"
+    PASS=$((PASS + 1))
+fi
+
+# (h) Astra PR #129 Round 6 regression: outbound Geisha String -> C const char* preserves NULL for zero-initialized Option String slots across extern arg, pub extern return, and --no-main --export return (normal & -g)
+cat > "$TMP_DIR/t69_null_str_cabi.gsa" << 'EOF'
+use std.option.{Option, Some, None}
+extern "t69_c_is_null" def cIsNull(s: String): Int
+def getNullStr(): String = {
+    let arr: MutArray String = arrayNewZeroed(1);
+    match Some(arrayGet(arr, 0)) {
+        Some(s) -> s,
+        None -> "unexpected_none",
+    }
+}
+pub extern "t69_gs_ext_null" def extNull(): String = getNullStr()
+pub extern "t69_gs_ext_ok" def extOk(): String = "ok"
+pub def exp_null(): String = getNullStr()
+pub def exp_ok(): String = "ok"
+pub def exp_pass_null(): Int = cIsNull(getNullStr())
+pub def exp_pass_ok(): Int = cIsNull("ok")
+EOF
+cat > "$TMP_DIR/t69_null_str_host.c" << 'EOF'
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+extern void __geisha_init(void);
+extern const char *t69_gs_ext_null(void);
+extern const char *t69_gs_ext_ok(void);
+extern const char *exp_null(void *fvs);
+extern const char *exp_ok(void *fvs);
+extern int64_t exp_pass_null(void *fvs);
+extern int64_t exp_pass_ok(void *fvs);
+
+int64_t t69_c_is_null(const char *s) {
+    return s == NULL ? 1 : 0;
+}
+
+int main(void) {
+    __geisha_init();
+    int p1 = (int)exp_pass_null(NULL);
+    int p2 = (t69_gs_ext_null() == NULL) ? 1 : 0;
+    int p3 = (exp_null(NULL) == NULL) ? 1 : 0;
+    int q1 = (int)exp_pass_ok(NULL);
+    const char *s2 = t69_gs_ext_ok();
+    const char *s3 = exp_ok(NULL);
+    int q2 = (s2 != NULL && strcmp(s2, "ok") == 0) ? 1 : 0;
+    int q3 = (s3 != NULL && strcmp(s3, "ok") == 0) ? 1 : 0;
+    printf("%d%d%d|%d%d%d\n", p1, p2, p3, q1, q2, q3);
+    return 0;
+}
+EOF
+"$GEISHA_BIN" --no-main --runtime "$GEISHA_RUNTIME" \
+    --export exp_null --export exp_ok --export exp_pass_null --export exp_pass_ok \
+    -o "$TMP_DIR/libt69_null_cabi.a" "$TMP_DIR/t69_null_str_cabi.gsa"
+"$CC" $HOST_CC_TARGET -O2 $HOST_CC_PTHREAD \
+    "$TMP_DIR/t69_null_str_host.c" "$TMP_DIR/libt69_null_cabi.a" $HOST_CC_LIBS -o "$TMP_DIR/t69_null_cabi$EXE_EXT"
+assert_eq "stage3_null_str_cabi_outbound" "111|011" "$("$TMP_DIR/t69_null_cabi$EXE_EXT")"
+"$GEISHA_BIN" -g --no-main --runtime "$GEISHA_RUNTIME" \
+    --export exp_null --export exp_ok --export exp_pass_null --export exp_pass_ok \
+    -o "$TMP_DIR/libt69_null_cabi_g.a" "$TMP_DIR/t69_null_str_cabi.gsa"
+"$CC" $HOST_CC_TARGET -O2 $HOST_CC_PTHREAD \
+    "$TMP_DIR/t69_null_str_host.c" "$TMP_DIR/libt69_null_cabi_g.a" $HOST_CC_LIBS -o "$TMP_DIR/t69_null_cabi_g$EXE_EXT"
+assert_eq "stage3_null_str_cabi_outbound_dbg" "111|011" "$("$TMP_DIR/t69_null_cabi_g$EXE_EXT")"
+
+# (i) Astra PR #129 Round 7 regression: @__geisha_main must be `noinline` so stack-promoted locals stay strictly below @main's GC %anchor across multi-CGU -O2 builds
+cat > "$TMP_DIR/t70_main_anchor_gc.gsa" << 'EOF'
+use std.option.{Option, Some, None}
+use std.str.intToStr
+use std.map.{Map, mapNew, mapInsert, mapGet, mapRemove, mapLen}
+extern "gc_collect_major" def gcCollectMajor(): Void
+data Rec { a: Int, b: String, c: Int }
+def main(): Void = {
+    let m: Map String Int = mapNew();
+    let arr: MutArray Rec = arrayNewZeroed(384);
+    let i = cell 0;
+    while (@i < 384) {
+        let k = @i;
+        let key = "key-" + intToStr(k);
+        mapInsert(m, key, k * 10 + 1);
+        arraySet(arr, k, Rec { a: k, b: "val-" + intToStr(k), c: k * 2 });
+        i <- k + 1
+    };
+    gcCollectMajor();
+    gcCollectMajor();
+    let bad = cell 0;
+    let recBad = cell 0;
+    let j = cell 0;
+    while (@j < 384) {
+        let k = @j;
+        let key = "key-" + intToStr(k);
+        match mapGet(m, key) {
+            Some(v) -> if (v != k * 10 + 1) bad <- @bad + 1 else (),
+            None -> bad <- @bad + 1,
+        };
+        let r = arrayGet(arr, k);
+        if (r.a != k || r.b != "val-" + intToStr(k) || r.c != k * 2) recBad <- @recBad + 1 else ();
+        if ((k & 1) == 0) {
+            let _ = mapRemove(m, key);
+            ()
+        } else ();
+        j <- k + 1
+    };
+    printLn(intToStr(@bad) + "|" + intToStr(@recBad) + "|" + intToStr(mapLen(m)))
+}
+EOF
+"$GEISHA_BIN" --no-cache -O2 --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/t70_main_anchor_gc$EXE_EXT" "$TMP_DIR/t70_main_anchor_gc.gsa"
+assert_eq "stage3_main_stack_anchor_noinline_gc" "0|0|192" "$("$TMP_DIR/t70_main_anchor_gc$EXE_EXT")"
+"$GEISHA_BIN" -e -o "$TMP_DIR/t70_main_anchor_gc.ll" "$TMP_DIR/t70_main_anchor_gc.gsa"
+if ! grep -q "define internal void @__geisha_main() noinline nounwind" "$TMP_DIR/t70_main_anchor_gc.ll"; then
+    echo "FAIL [stage3_main_noinline_ir]: expected @__geisha_main to carry noinline attribute" >&2
+    exit 1
 fi
 PASS=$((PASS + 1))
 

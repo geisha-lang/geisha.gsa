@@ -17,6 +17,20 @@ void printLn(const char *s, void *fv)
     fflush(stdout);
 }
 
+void gs_print_ln(const void *s, void *fv)
+{
+    (void)fv;
+    if (s != NULL) {
+        int64_t len = 0;
+        memcpy(&len, s, sizeof(len));
+        if (len > 0) {
+            (void)fwrite((const char *)s + 8, 1, (size_t)len, stdout);
+        }
+    }
+    putchar('\n');
+    fflush(stdout);
+}
+
 void putChar(const char c, void *fv)
 {
     (void)fv;
@@ -107,6 +121,25 @@ int32_t gs_str_cmp(const char *a, const char *b)
     return (r < 0) ? -1 : (r > 0 ? 1 : 0);
 }
 
+int32_t gs_str_cmp_len(const void *a, const void *b)
+{
+    if (a == b) return 0;
+    if (a == NULL) return -1;
+    if (b == NULL) return 1;
+    int64_t la = 0;
+    int64_t lb = 0;
+    memcpy(&la, a, sizeof(la));
+    memcpy(&lb, b, sizeof(lb));
+    if (la < 0) la = 0;
+    if (lb < 0) lb = 0;
+    int64_t min_len = (la < lb) ? la : lb;
+    if (min_len > 0) {
+        int r = memcmp((const char *)a + 8, (const char *)b + 8, (size_t)min_len);
+        if (r != 0) return (r < 0) ? -1 : 1;
+    }
+    return (la < lb) ? -1 : (la > lb ? 1 : 0);
+}
+
 void gs_match_fail(void)
 {
     fprintf(stderr, "Runtime error: non-exhaustive pattern match failed\n");
@@ -126,15 +159,43 @@ void gs_div_zero_fail(void)
     abort();
 }
 
+static void gs_write_len_str_stderr(const char *prefix, const void *msg, const char *fallback)
+{
+    fputs(prefix, stderr);
+    if (msg != NULL) {
+        int64_t len = 0;
+        memcpy(&len, msg, sizeof(len));
+        if (len > 0) {
+            (void)fwrite((const char *)msg + 8, 1, (size_t)len, stderr);
+        }
+    } else {
+        fputs(fallback, stderr);
+    }
+    fputc('\n', stderr);
+    fflush(stderr);
+}
+
 void gs_contract_fail(const char *msg)
 {
     fprintf(stderr, "Contract error: %s\n", msg ? msg : "assertion failed");
     abort();
 }
 
+void gs_contract_fail_len(const void *msg)
+{
+    gs_write_len_str_stderr("Contract error: ", msg, "assertion failed");
+    abort();
+}
+
 void gs_panic(const char *msg)
 {
     fprintf(stderr, "Panic: %s\n", msg ? msg : "explicit panic");
+    abort();
+}
+
+void gs_panic_len(const void *msg)
+{
+    gs_write_len_str_stderr("Panic: ", msg, "explicit panic");
     abort();
 }
 
@@ -152,4 +213,9 @@ void *gs_ptr_from_int(int64_t addr)
 void gs_main_report_err(const char *msg)
 {
     fprintf(stderr, "error: %s\n", msg ? msg : "main returned Err");
+}
+
+void gs_main_report_err_len(const void *msg)
+{
+    gs_write_len_str_stderr("error: ", msg, "main returned Err");
 }

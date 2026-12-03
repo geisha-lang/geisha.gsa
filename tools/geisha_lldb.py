@@ -16,11 +16,28 @@ def _read_c_string(process, addr, max_len=256):
     if addr == 0:
         return "null"
     err = lldb.SBError()
-    raw = process.ReadCStringFromMemory(addr, max_len, err)
+    hdr = process.ReadMemory(addr, 8, err)
     if err.Fail():
         return f"<unreadable String @ 0x{addr:x}>"
-    escaped = raw.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t")
-    if len(raw) >= max_len - 1:
+    slen = struct.unpack("<q", hdr)[0]
+    if slen < 0:
+        return f"<corrupt String(len={slen}) @ 0x{addr:x}>"
+    read_n = min(slen, max_len)
+    if read_n == 0:
+        return '""'
+    data = process.ReadMemory(addr + 8, read_n, err)
+    if err.Fail():
+        return f"<unreadable String(len={slen}) @ 0x{addr:x}>"
+    raw = data.decode("utf-8", errors="replace")
+    escaped = (
+        raw.replace("\\", "\\\\")
+        .replace('"', '\\"')
+        .replace("\0", "\\0")
+        .replace("\n", "\\n")
+        .replace("\r", "\\r")
+        .replace("\t", "\\t")
+    )
+    if slen > max_len:
         return f'"{escaped}..."'
     return f'"{escaped}"'
 

@@ -299,20 +299,42 @@ char *gs_sys_file_identity(const char *path)
     return out;
 }
 
-void *gs_sys_mmap_open(const char *path)
+int64_t gs_sys_fp_size(void *fp)
 {
+    if (fp == NULL) return -1;
+    int fd = fileno((FILE *)fp);
+    if (fd < 0) return -1;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0) return -1;
+    return (int64_t)st.st_size;
+}
+
+void *gs_sys_mmap_open_len(const char *path, int64_t *out_len)
+{
+    if (out_len != NULL) *out_len = -1;
     if (path == NULL) return NULL;
-    int fd = open(path, O_RDONLY);
+    int fd = open(path, O_RDONLY | O_NONBLOCK);
     if (fd < 0) return NULL;
     struct stat st;
-    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0) {
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0) {
         close(fd);
+        return NULL;
+    }
+    if (st.st_size == 0) {
+        close(fd);
+        if (out_len != NULL) *out_len = 0;
         return NULL;
     }
     void *mapped = mmap(NULL, (size_t)st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
     close(fd);
     if (mapped == MAP_FAILED) return NULL;
+    if (out_len != NULL) *out_len = (int64_t)st.st_size;
     return mapped;
+}
+
+void *gs_sys_mmap_open(const char *path)
+{
+    return gs_sys_mmap_open_len(path, NULL);
 }
 
 int32_t gs_sys_mmap_close(void *ptr, int64_t len)

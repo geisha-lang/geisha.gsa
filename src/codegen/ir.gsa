@@ -1527,7 +1527,10 @@ pub def emitCAbiTrampoline(
                 let reg = "%carg" + intToStr(i);
                 sigPartsRev <- Cons(cTy + " " + reg, @sigPartsRev);
                 if (isCStructType(innerPTy)) emitUnmarshalDirectToStruct(fctx, innerPTy, reg, cTy)
-                else reg
+                else match innerPTy {
+                    TyCon("String") -> emitCStrToGeishaString(mctx, fctx, reg, true),
+                    _ -> reg,
+                }
             },
             CAbiPair(t0, t1) -> {
                 let r0 = "%carg" + intToStr(i) + "_0";
@@ -1557,10 +1560,10 @@ pub def emitCAbiTrampoline(
 
     let gsRes =
         if (gsRetLlvm == "void") {
-            emitLine(fctx, "call void " + targetSym + "(" + gsCallArgs + ")");
+            emitLine(fctx, "call void " + targetSym + "(" + gsCallArgs + ") noinline");
             "0"
         } else {
-            emitAssign(fctx, "call " + gsRetLlvm + " " + targetSym + "(" + gsCallArgs + ")")
+            emitAssign(fctx, "call " + gsRetLlvm + " " + targetSym + "(" + gsCallArgs + ") noinline")
         };
 
     match retMode {
@@ -1572,7 +1575,10 @@ pub def emitCAbiTrampoline(
             let (innerRetTy, unwrappedRes) = emitUnwrapTransparentNewtype(mctx, fctx, retGeishaTy, gsRes);
             let finalRes =
                 if (isCStructType(innerRetTy)) emitMarshalStructToDirect(fctx, innerRetTy, unwrappedRes, cRetTy)
-                else unwrappedRes;
+                else match innerRetTy {
+                    TyCon("String") -> emitGeishaStringToCStr(fctx, unwrappedRes),
+                    _ -> unwrappedRes,
+                };
             emitLine(fctx, "call void @gc_host_leave(i64 " + tokReg + ")");
             emitTermLine(fctx, "ret " + cRetTy + " " + finalRes)
         },
@@ -1646,7 +1652,9 @@ def recordUsedGeishaFnSym(mctx: ModEmitCtx, fnName: String, symName: String): St
 
 pub def geishaFnSym(mctx: ModEmitCtx, fnName: String): String = {
     let rawSym =
-        if (mapContains(mctx.mcCExportSyms, fnName)) "__gs_fn_" + fnName
+        if (fnName == "printLn" && !mapContains(mctx.mcFns, "printLn")) "gs_print_ln"
+        else if (mapContains(mctx.mcCExportSyms, fnName)) "__gs_fn_" + fnName
+        else if (mapContains(mctx.mcFns, fnName) && shouldExportSymbol(mctx, fnName)) "__gs_exp_" + fnName
         else fnName;
     recordUsedGeishaFnSym(mctx, fnName, rawSym)
 }
@@ -1654,7 +1662,7 @@ pub def geishaFnSym(mctx: ModEmitCtx, fnName: String): String = {
 pub def geishaCallImplSym(mctx: ModEmitCtx, fnName: String): String = {
     let rawSym =
         if (mapContains(mctx.mcCExportSyms, fnName)) "__gs_fn_" + fnName
-        else if (shouldExportSymbol(mctx, fnName)) "__gs_exp_" + fnName
+        else if (mapContains(mctx.mcFns, fnName) && shouldExportSymbol(mctx, fnName)) "__gs_exp_" + fnName
         else fnName;
     recordUsedGeishaFnSym(mctx, fnName, rawSym)
 }
@@ -2284,16 +2292,65 @@ def emitGlobalStringConst(mctx: ModEmitCtx, s: String): String =
             let id = @mctx.mcStrCnt;
             mctx.mcStrCnt <- id + 1;
             let sym = "@.str." + intToStr(id);
-            let byteLen = strLen(s) + 1;
+            let slen = strLen(s);
+            let byteLen = slen + 1;
+            let arrTy = "[" + intToStr(byteLen) + " x i8]";
             bufPushStr(mctx.mcStrDecls, sym);
-            bufPushStr(mctx.mcStrDecls, " = private unnamed_addr constant [");
-            bufPushStr(mctx.mcStrDecls, intToStr(byteLen));
-            bufPushStr(mctx.mcStrDecls, " x i8] ");
+            bufPushStr(mctx.mcStrDecls, " = private unnamed_addr constant { i64, ");
+            bufPushStr(mctx.mcStrDecls, arrTy);
+            bufPushStr(mctx.mcStrDecls, " } { i64 ");
+            bufPushStr(mctx.mcStrDecls, intToStr(slen));
+            bufPushStr(mctx.mcStrDecls, ", ");
+            bufPushStr(mctx.mcStrDecls, arrTy);
+            bufPushStr(mctx.mcStrDecls, " ");
             bufPushStr(mctx.mcStrDecls, encodeLlvmCString(s));
-            bufPushStr(mctx.mcStrDecls, ", align 1\n");
+            bufPushStr(mctx.mcStrDecls, " }, align 8\n");
             mapInsert(mctx.mcStrPool, s, sym);
             sym
         },
+    }
+
+/// Convert an outbound Geisha length-prefixed `String` pointer to a C `const char *`,
+/// preserving `null` (e.g. from zero-initialized `Option String` array slots) instead of offsetting `null + 8`.
+pub def emitGeishaStringToCStr(fctx: FnEmitCtx, gsStrPtr: String): String = {
+    let isNull = emitAssign(fctx, "icmp eq ptr " + gsStrPtr + ", null");
+    let dataPtr = emitGep(fctx, "i8", gsStrPtr, "8");
+    emitAssign(fctx, "select i1 " + isNull + ", ptr null, ptr " + dataPtr)
+}
+
+pub def emitCStrToGeishaString(mctx: ModEmitCtx, fctx: FnEmitCtx, cstrPtr: String, allowNull: Bool): String =
+    if (allowNull) {
+        let nullBlk = appendBlock(fctx, "cstr.null");
+        let nonNullBlk = appendBlock(fctx, "cstr.nonnull");
+        let doneBlk = appendBlock(fctx, "cstr.done");
+        let isNull = emitAssign(fctx, "icmp eq ptr " + cstrPtr + ", null");
+        emitCondBr(fctx, isNull, nullBlk, nonNullBlk);
+
+        setInsertBlock(fctx, nullBlk);
+        let emptySym = emitGlobalStringConst(mctx, "");
+        emitBr(fctx, doneBlk);
+
+        setInsertBlock(fctx, nonNullBlk);
+        let len64 = emitAssign(fctx, "call i64 @strlen(ptr " + cstrPtr + ")");
+        let allocSz = emitAssign(fctx, "add i64 " + len64 + ", 9");
+        let dst = emitAssign(fctx, "call ptr @gc_alloc_atomic_uninit(i64 " + allocSz + ")");
+        emitStore(fctx, "i64", len64, dst);
+        let dstData = emitGep(fctx, "i8", dst, "8");
+        emitLlvmMemcpy(fctx, dstData, cstrPtr, len64);
+        emitStore(fctx, "i8", "0", emitGep(fctx, "i8", dstData, len64));
+        emitBr(fctx, doneBlk);
+
+        setInsertBlock(fctx, doneBlk);
+        emitAssign(fctx, "phi ptr [ " + emptySym + ", %" + blockLabel(fctx, nullBlk) + " ], [ " + dst + ", %" + blockLabel(fctx, nonNullBlk) + " ]")
+    } else {
+        let len64 = emitAssign(fctx, "call i64 @strlen(ptr " + cstrPtr + ")");
+        let allocSz = emitAssign(fctx, "add i64 " + len64 + ", 9");
+        let dst = emitAssign(fctx, "call ptr @gc_alloc_atomic_uninit(i64 " + allocSz + ")");
+        emitStore(fctx, "i64", len64, dst);
+        let dstData = emitGep(fctx, "i8", dst, "8");
+        emitLlvmMemcpy(fctx, dstData, cstrPtr, len64);
+        emitStore(fctx, "i8", "0", emitGep(fctx, "i8", dstData, len64));
+        dst
     }
 
 pub def emitNullaryAdtConst(mctx: ModEmitCtx, tag: Int): String = {
@@ -2802,15 +2859,19 @@ pub def loadOwnedBuffer(fctx: FnEmitCtx, cellPtr: String): LoweredBytes = {
 }
 
 pub def emitStrConcat(fctx: FnEmitCtx, storage: BindingStorage, lhs: String, rhs: String): LoweredBytes = {
-    let la = emitAssign(fctx, "call i64 @strlen(ptr " + lhs + ")");
-    let lb = emitAssign(fctx, "call i64 @strlen(ptr " + rhs + ")");
+    let la = emitLoad(fctx, "i64", lhs);
+    let lb = emitLoad(fctx, "i64", rhs);
     let lab = emitAssign(fctx, "add i64 " + la + ", " + lb);
-    let allocSz = emitAssign(fctx, "add i64 " + lab + ", 1");
+    let allocSz = emitAssign(fctx, "add i64 " + lab + ", 9");
     let dst = emitAtomicBytes(fctx, storage, allocSz, "@gc_alloc_atomic_uninit");
-    emitLlvmMemcpy(fctx, dst.lbPtr, lhs, la);
-    let dstB = emitGep(fctx, "i8", dst.lbPtr, la);
-    emitLlvmMemcpy(fctx, dstB, rhs, lb);
-    let termPtr = emitGep(fctx, "i8", dst.lbPtr, lab);
+    emitStore(fctx, "i64", lab, dst.lbPtr);
+    let dstData = emitGep(fctx, "i8", dst.lbPtr, "8");
+    let lhsData = emitGep(fctx, "i8", lhs, "8");
+    let rhsData = emitGep(fctx, "i8", rhs, "8");
+    emitLlvmMemcpy(fctx, dstData, lhsData, la);
+    let dstB = emitGep(fctx, "i8", dstData, la);
+    emitLlvmMemcpy(fctx, dstB, rhsData, lb);
+    let termPtr = emitGep(fctx, "i8", dstData, lab);
     emitStore(fctx, "i8", "0", termPtr);
     dst
 }
@@ -2869,7 +2930,7 @@ pub def emitBinOperator(
         match op {
             OpAdd -> emitStrConcat(fctx, GcStorage, lhs, rhs).lbPtr,
             _ -> {
-                let cmpVal = emitAssign(fctx, "call i32 @gs_str_cmp(ptr " + lhs + ", ptr " + rhs + ")");
+                let cmpVal = emitAssign(fctx, "call i32 @gs_str_cmp_len(ptr " + lhs + ", ptr " + rhs + ")");
                 let pred = match op {
                     OpEq -> "eq", OpNe -> "ne", OpLt -> "slt", OpLe -> "sle", OpGt -> "sgt", OpGe -> "sge",
                     _ -> "eq",
@@ -3051,12 +3112,16 @@ def commonRuntimeDeclares(): List (String, String) = [
     ("gc_alloc_atomic", "declare noalias nonnull ptr @gc_alloc_atomic(i64) nounwind"),
     ("gc_alloc_atomic_uninit", "declare noalias nonnull ptr @gc_alloc_atomic_uninit(i64) nounwind"),
     ("gs_str_cmp", "declare i32 @gs_str_cmp(ptr, ptr) nounwind willreturn memory(argmem: read)"),
+    ("gs_str_cmp_len", "declare i32 @gs_str_cmp_len(ptr, ptr) nounwind willreturn memory(argmem: read)"),
     ("gs_match_fail", "declare void @gs_match_fail() cold noreturn nounwind"),
     ("gs_bounds_fail64", "declare void @gs_bounds_fail64(i64, i64) cold noreturn nounwind"),
     ("gs_div_zero_fail", "declare void @gs_div_zero_fail() cold noreturn nounwind"),
     ("gs_contract_fail", "declare void @gs_contract_fail(ptr) cold noreturn nounwind"),
+    ("gs_contract_fail_len", "declare void @gs_contract_fail_len(ptr) cold noreturn nounwind"),
     ("gs_panic", "declare void @gs_panic(ptr) cold noreturn nounwind"),
+    ("gs_panic_len", "declare void @gs_panic_len(ptr) cold noreturn nounwind"),
     ("gs_main_report_err", "declare void @gs_main_report_err(ptr) nounwind"),
+    ("gs_main_report_err_len", "declare void @gs_main_report_err_len(ptr) nounwind"),
     ("gs_bench_black_box_mem", "declare void @gs_bench_black_box_mem(ptr) nounwind"),
     ("gs_bench_black_box_void", "declare void @gs_bench_black_box_void() nounwind"),
     ("llvm.memcpy.p0.p0.i64", "declare void @llvm.memcpy.p0.p0.i64(ptr noalias writeonly, ptr noalias readonly, i64, i1 immarg) nounwind"),
@@ -3081,6 +3146,7 @@ def commonRuntimeDeclares(): List (String, String) = [
     ("gs_scoped_free", "declare void @gs_scoped_free(ptr) nounwind"),
     ("gs_conc_par_tabulate64", "declare void @gs_conc_par_tabulate64(ptr, i64, ptr, ptr)"),
     ("printLn", "declare void @printLn(ptr, ptr) nounwind"),
+    ("gs_print_ln", "declare void @gs_print_ln(ptr, ptr) nounwind"),
     ("putNumber", "declare void @putNumber(i64, ptr) nounwind"),
     ("putFloat", "declare void @putFloat(double, ptr) nounwind"),
     ("putF32", "declare void @putF32(float, ptr) nounwind"),

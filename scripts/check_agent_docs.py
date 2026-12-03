@@ -97,8 +97,8 @@ def check_cli_coverage(errors: list[str]) -> None:
             errors.append(f"CLI subcommand `geisha {sc}` is not documented in AGENT_GUIDE.md.")
 
 
-MAX_PRELUDE_PRIMS = 220
-MAX_ACTIVE_PRELUDE_PRIMS = 36
+MAX_PRELUDE_PRIMS = 221
+MAX_ACTIVE_PRELUDE_PRIMS = 35
 
 
 def check_prelude_ceiling(errors: list[str]) -> None:

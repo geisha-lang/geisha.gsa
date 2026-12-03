@@ -5,6 +5,7 @@
 
 use std.option.{Option, Some, None}
 use std.result.{Result, Ok, Err}
+use std.bytes.{Bytes, bytesLen, bytesWithPtr}
 use std.buf.{StringBuf, bufNew, bufPushByte, bufPushStr, bufPushPtr, bufToString}
 use sys.time.monotonicMs
 
@@ -26,7 +27,9 @@ extern "gs_proc_wait" def c_proc_wait(pid: Int32, nohang: Int32): Int
 extern "gs_proc_wait_timeout" def c_proc_wait_timeout(pid: Int32, timeoutMs: Int32): Int
 extern "gs_proc_signal" def c_proc_signal(pid: Int32, sigKind: Int32, ownGroup: Int32): Int32
 extern "gs_pipe_read" def c_pipe_read(fd: Int32, buf: Ptr, cap: Int32): Int32
+extern "gs_pipe_read" def c_pipe_read_scoped(fd: Int32, buf: ScopedPtr, cap: Int32): Int32
 extern "gs_pipe_write" def c_pipe_write(fd: Int32, buf: String, len: Int32): Int32
+extern "gs_pipe_write" def c_pipe_write_scoped(fd: Int32, buf: ScopedPtr, len: Int32): Int32
 extern "gs_pipe_close" def c_pipe_close(fd: Int32): Int32
 extern "gs_pipe_poll2" def c_pipe_poll2(fd0: Int32, fd1: Int32, timeoutMs: Int32): Int32
 
@@ -103,9 +106,32 @@ pub data Output : Eq {
 /// Terminate the current process immediately with exit status `code`.
 pub def exit(code: Int): Void = c_exit(intToI32(code))
 
+def strHasNul(s: String): Bool = {
+    let n = strLen(s);
+    let i = cell 0;
+    let found = cell false;
+    while (@i < n && !(@found)) {
+        let idx = @i;
+        if (strByteAt(s, idx) == 0) found <- true
+        else i <- idx + 1
+    };
+    @found
+}
+
+def listHasNul(xs: List String): Bool = match xs {
+    Nil -> false,
+    Cons(x, rest) -> if (strHasNul(x)) true else listHasNul(rest),
+}
+
+def envHasNul(pairs: List (String, String)): Bool = match pairs {
+    Nil -> false,
+    Cons((k, v), rest) -> if (strHasNul(k) || strHasNul(v)) true else envHasNul(rest),
+}
+
 /// Execute a command line through the host shell (`/bin/sh -c` on POSIX, `cmd.exe` on Windows),
-/// returning the decoded exit status (`0..255`, `128 + signal`, or `-1` on launch error).
-pub def shell(cmd: String): Int = i32ToInt(c_shell(cmd))
+/// returning the decoded exit status (`0..255`, `128 + signal`, or `-1` on launch error or embedded NUL).
+pub def shell(cmd: String): Int =
+    if (strHasNul(cmd)) -1 else i32ToInt(c_shell(cmd))
 
 /// Construct a `Command` for `program` and `args` (inheriting cwd, env, and stdio by default).
 pub verified def command(program: String, args: List String): Command = Command {
@@ -230,6 +256,10 @@ verified def optPipeFromFd(fd: Int): Option Pipe =
 /// Spawn `cmd` without invoking a shell (`posix_spawnp`).
 pub def spawn(cmd: Command): Result Child String =
     if (strLen(cmd.program) == 0) Err("cannot spawn empty program name")
+    else if (strHasNul(cmd.program)) Err("process program name cannot contain embedded NUL byte")
+    else if (listHasNul(cmd.args)) Err("process argument cannot contain embedded NUL byte")
+    else if (match cmd.cwd { Some(d) -> strHasNul(d), None -> false }) Err("process working directory cannot contain embedded NUL byte")
+    else if (match cmd.env { InheritEnv -> false, OverrideEnv(vs) -> envHasNul(vs), ReplaceEnv(vs) -> envHasNul(vs) }) Err("process environment entry cannot contain embedded NUL byte")
     else {
         let (argBlob, argc) = packArgBlob(cmd.program, cmd.args);
         let (envModeInt, envBlob, envc) = match cmd.env {
@@ -297,7 +327,42 @@ pub def childSignal(c: Child, sig: Signal): Result Void String =
     if (c_proc_signal(intToI32(c.pid), intToI32(signalCode(sig)), if (c.ownGroup) 1i32 else 0i32) == 0i32) Ok(())
     else Err("failed to send signal to process")
 
-/// Read up to `cap` raw bytes from `p` into `buf` (`Ok(0)` on EOF).
+/// Read up to `maxLen` bytes from `p` into `buf` (`Ok(0)` on EOF), bounds-checked against `bytesLen(buf)`.
+pub def pipeReadBytes(p: Pipe, buf: Bytes, maxLen: Int): Result Int String = match p {
+    Pipe(fd) -> {
+        let cap = bytesLen(buf);
+        if (maxLen < 0 || maxLen > cap) Err("pipe read length exceeds buffer capacity")
+        else if (maxLen == 0) Ok(0)
+        else {
+            let chunk = if (maxLen > 2147483647) 2147483647 else maxLen;
+            let n = i32ToInt(bytesWithPtr(buf, (sp, _) -> c_pipe_read_scoped(intToI32(fd), sp, intToI32(chunk))));
+            if (n < 0) Err("pipe read failed")
+            else Ok(n)
+        }
+    },
+}
+
+/// Write `len` bytes from `buf[0..len)` to `p`, bounds-checked against `bytesLen(buf)`.
+pub def pipeWriteBytes(p: Pipe, buf: Bytes, len: Int): Result Void String = match p {
+    Pipe(fd) ->
+        if (len < 0 || len > bytesLen(buf)) Err("pipe write length exceeds buffer capacity")
+        else if (len == 0) Ok(())
+        else {
+            let sent = cell 0;
+            let failed = cell false;
+            while (@sent < len && !@failed) {
+                let off = @sent;
+                let rem = len - off;
+                let chunk = if (rem > 2147483647) 2147483647 else rem;
+                let n = i32ToInt(bytesWithPtr(buf, (sp, _) -> c_pipe_write_scoped(intToI32(fd), scopedPtrOffset(sp, off), intToI32(chunk))));
+                if (n <= 0) failed <- true
+                else sent <- off + n
+            };
+            if (@failed) Err("pipe write failed") else Ok(())
+        },
+}
+
+/// Deprecated: use `pipeReadBytes` instead.
 pub def pipeReadPtr(p: Pipe, buf: Ptr, cap: Int): Result Int String = match p {
     Pipe(fd) -> {
         let n = i32ToInt(c_pipe_read(intToI32(fd), buf, intToI32(cap)));

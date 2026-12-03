@@ -30,7 +30,7 @@ use codegen.ir.{
     containerSlot, isContainerCell, isOwnedCell,
     lowerBindingStorage, unmanagedBytes, emitAtomicBytes, emitRawBytes,
     isScopedStorage, emitScopeRelease, storeOwnerFlag, loadOwnedBuffer,
-    emitStrConcat, nthArgTerm, isPureScalarAssumeTerm, emitArrayAllocation, emitGcArrayAlloc, emitGcAllocForType
+    emitStrConcat, emitCStrToGeishaString, nthArgTerm, isPureScalarAssumeTerm, emitArrayAllocation, emitGcArrayAlloc, emitGcAllocForType
 }
 
 pub data BuiltinEmitHooks {
@@ -574,7 +574,8 @@ pub def tryEmitSimdIntrinsic(
         match parseSimdType(retTy) {
             None -> Some("zeroinitializer"),
             Some(si) -> {
-                let basePtr = (hooks.behEmitTerm)(mctx, fctx, nthArgTerm(args, 0), locals, false);
+                let rawBase = (hooks.behEmitTerm)(mctx, fctx, nthArgTerm(args, 0), locals, false);
+                let basePtr = if (name == "__simdLoadStr") emitGep(fctx, "i8", rawBase, "8") else rawBase;
                 let off64 = (hooks.behEmitTerm)(mctx, fctx, nthArgTerm(args, 1), locals, false);
                 let bp = emitGep(fctx, "i8", basePtr, off64);
                 Some(emitAssign(fctx, "load " + si.siVecLlvm + ", ptr " + bp + ", align 1"))
@@ -725,7 +726,7 @@ pub def tryEmitByteAllocation(
         let s = (hooks.behEmitTerm)(mctx, fctx, nthArgTerm(args, 0), locals, false);
         let start64 = (hooks.behEmitTerm)(mctx, fctx, nthArgTerm(args, 1), locals, false);
         let end64 = (hooks.behEmitTerm)(mctx, fctx, nthArgTerm(args, 2), locals, false);
-        let len64 = emitAssign(fctx, "call i64 @strlen(ptr " + s + ")");
+        let len64 = emitLoad(fctx, "i64", s);
         let bad1 = emitAssign(fctx, "icmp slt i64 " + start64 + ", 0");
         let bad2 = emitAssign(fctx, "icmp slt i64 " + end64 + ", " + start64);
         let bad3 = emitAssign(fctx, "icmp sgt i64 " + end64 + ", " + len64);
@@ -733,11 +734,14 @@ pub def tryEmitByteAllocation(
         let bad = emitAssign(fctx, "or i1 " + bad12 + ", " + bad3);
         emitBoundsTrapIf(fctx, bad, "sl.oob", "sl.ok", end64, len64);
         let subLen = emitAssign(fctx, "sub i64 " + end64 + ", " + start64);
-        let allocSz = emitAssign(fctx, "add i64 " + subLen + ", 1");
+        let allocSz = emitAssign(fctx, "add i64 " + subLen + ", 9");
         let dst = emitAtomicBytes(fctx, storage, allocSz, "@gc_alloc_atomic_uninit");
-        let srcPtr = emitGep(fctx, "i8", s, start64);
-        emitLlvmMemcpy(fctx, dst.lbPtr, srcPtr, subLen);
-        let termPtr = emitGep(fctx, "i8", dst.lbPtr, subLen);
+        emitStore(fctx, "i64", subLen, dst.lbPtr);
+        let dstData = emitGep(fctx, "i8", dst.lbPtr, "8");
+        let srcOff = emitAssign(fctx, "add i64 " + start64 + ", 8");
+        let srcPtr = emitGep(fctx, "i8", s, srcOff);
+        emitLlvmMemcpy(fctx, dstData, srcPtr, subLen);
+        let termPtr = emitGep(fctx, "i8", dstData, subLen);
         emitStore(fctx, "i8", "0", termPtr);
         Some(dst)
     } else if (name == "strConcat") {
@@ -803,10 +807,12 @@ def callPtrClosure(fctx: FnEmitCtx, clsPtr: String, ptrArg: String, retTy: Type)
 }
 
 def allocCopyNulStr(fctx: FnEmitCtx, srcPtr: String, len64: String): String = {
-    let alloc64 = emitAssign(fctx, "add i64 " + len64 + ", 1");
+    let alloc64 = emitAssign(fctx, "add i64 " + len64 + ", 9");
     let dst = emitAssign(fctx, "call ptr @gc_alloc_atomic_uninit(i64 " + alloc64 + ")");
-    emitLlvmMemcpy(fctx, dst, srcPtr, len64);
-    emitStore(fctx, "i8", "0", emitGep(fctx, "i8", dst, len64));
+    emitStore(fctx, "i64", len64, dst);
+    let dstData = emitGep(fctx, "i8", dst, "8");
+    emitLlvmMemcpy(fctx, dstData, srcPtr, len64);
+    emitStore(fctx, "i8", "0", emitGep(fctx, "i8", dstData, len64));
     dst
 }
 
@@ -867,16 +873,16 @@ pub def tryEmitIntrinsic(
         Some(emitAssign(fctx, "call " + ty + " " + sym + "(" + callArgs + ")"))
     };
     if (name == "$gs$contract_fail") {
-        emitLine(fctx, "call void @gs_contract_fail(ptr " + ea(0) + ")");
+        emitLine(fctx, "call void @gs_contract_fail_len(ptr " + ea(0) + ")");
         Some("0")
     } else if (name == "panic") {
-        emitLine(fctx, "call void @gs_panic(ptr " + ea(0) + ")");
+        emitLine(fctx, "call void @gs_panic_len(ptr " + ea(0) + ")");
         emitTermLine(fctx, "unreachable");
         let afterBlk = appendBlock(fctx, "panic.after");
         setInsertBlock(fctx, afterBlk);
         Some(if (isVoidGeishaType(retTy)) "0" else llvmZeroValue(getValLlvmType(retTy)))
     } else if (name == "__gs_main_report_err") {
-        emitLine(fctx, "call void @gs_main_report_err(ptr " + ea(0) + ")");
+        emitLine(fctx, "call void @gs_main_report_err_len(ptr " + ea(0) + ")");
         Some("0")
     } else if (name == "__gs_requires" || name == "assert" || name == "$gs$assert") {
         if (fctx.fcVerifiedSafe) {
@@ -1162,6 +1168,8 @@ pub def tryEmitIntrinsic(
         }
     } else if (name == "gcExternalLiveBytes") {
         Some(emitAssign(fctx, "call i64 @gc_external_live_bytes()"))
+    } else if (name == "__scopedPtrFromPtr") {
+        Some(ea(0))
     } else if (strStartsWith(name, "__simd")) {
         tryEmitSimdIntrinsic(hooks, mctx, fctx, name, args, retTy, locals)
     } else if (name == "withForeignPtr") {
@@ -1210,25 +1218,31 @@ pub def tryEmitIntrinsic(
         Some(emitAssign(fctx, "call i64 @gc_heap_live_bytes()"))
     } else if (name == "ptrCopyFromStr") {
         let dst = ea(0); let dstOff64 = ea(1); let src = ea(2); let len64 = ea(3);
-        emitLlvmMemcpy(fctx, emitGep(fctx, "i8", dst, dstOff64), src, len64);
+        let srcData = emitGep(fctx, "i8", src, "8");
+        emitLlvmMemcpy(fctx, emitGep(fctx, "i8", dst, dstOff64), srcData, len64);
         Some("0")
     } else if (name == "ptrSliceFromStr") {
         let s = ea(0); let start64 = ea(1); let len64 = ea(2);
-        Some(allocCopyNulStr(fctx, emitGep(fctx, "i8", s, start64), len64))
+        let srcOff = emitAssign(fctx, "add i64 " + start64 + ", 8");
+        Some(allocCopyNulStr(fctx, emitGep(fctx, "i8", s, srcOff), len64))
     } else if (name == "ptrSliceToString") {
         let p = ea(0); let len64 = ea(1);
         Some(allocCopyNulStr(fctx, p, len64))
     } else if (name == "ptrToString") {
         let p = ea(0);
-        let len64 = emitAssign(fctx, "call i64 @strlen(ptr " + p + ")");
-        Some(allocCopyNulStr(fctx, p, len64))
+        Some(emitCStrToGeishaString(mctx, fctx, p, false))
     } else if (name == "strLen") {
-        emitUn("call i64 @strlen(ptr ", ")")
+        Some(emitLoad(fctx, "i64", ea(0)))
     } else if (name == "strByteAt") {
         let s = ea(0);
         let idx64 = ea(1);
-        emitNonNegLenCheck(fctx, idx64, "str.oob_trap", "str.ok", false);
-        let b8 = emitLoad(fctx, "i8", emitGep(fctx, "i8", s, idx64));
+        if (!fctx.fcVerifiedSafe) {
+            let len64 = emitLoad(fctx, "i64", s);
+            let oob = emitAssign(fctx, "icmp uge i64 " + idx64 + ", " + len64);
+            emitBoundsTrapIf(fctx, oob, "str.oob_trap", "str.ok", idx64, len64)
+        };
+        let off = emitAssign(fctx, "add i64 " + idx64 + ", 8");
+        let b8 = emitLoad(fctx, "i8", emitGep(fctx, "i8", s, off));
         Some(emitAssign(fctx, "zext i8 " + b8 + " to i64"))
     } else if (name == "strFromBytes") {
         let arrPtr = ea(0);
@@ -1241,8 +1255,10 @@ pub def tryEmitIntrinsic(
         let condBlk = appendBlock(fctx, "sfb.cond");
         let bodyBlk = appendBlock(fctx, "sfb.body");
         let doneBlk = appendBlock(fctx, "sfb.done");
-        let allocSz = emitAssign(fctx, "add i64 " + count64 + ", 1");
+        let allocSz = emitAssign(fctx, "add i64 " + count64 + ", 9");
         let dst = emitAssign(fctx, "call ptr @gc_alloc_atomic_uninit(i64 " + allocSz + ")");
+        emitStore(fctx, "i64", count64, dst);
+        let dstData = emitGep(fctx, "i8", dst, "8");
         let elemsBase = emitGep(fctx, "i8", arrPtr, "8");
         let idxSlot = emitEntryAlloca(fctx, "i64");
         emitStore(fctx, "i64", "0", idxSlot);
@@ -1257,14 +1273,14 @@ pub def tryEmitIntrinsic(
         let srcP = emitGep(fctx, "i64", elemsBase, cur);
         let v64 = emitLoad(fctx, "i64", srcP);
         let v8 = emitAssign(fctx, "trunc i64 " + v64 + " to i8");
-        let dstP = emitGep(fctx, "i8", dst, cur);
+        let dstP = emitGep(fctx, "i8", dstData, cur);
         emitStore(fctx, "i8", v8, dstP);
         let next = emitAssign(fctx, "add i64 " + cur + ", 1");
         emitStore(fctx, "i64", next, idxSlot);
         emitBr(fctx, condBlk);
 
         setInsertBlock(fctx, doneBlk);
-        let termP = emitGep(fctx, "i8", dst, count64);
+        let termP = emitGep(fctx, "i8", dstData, count64);
         emitStore(fctx, "i8", "0", termP);
         Some(dst)
     } else if (name == "sysArgc") {
@@ -1278,7 +1294,8 @@ pub def tryEmitIntrinsic(
         emitBoundsTrapIf(fctx, oob, "cli.oob_trap", "cli.ok", idx64, argc64);
         let argv = emitLoad(fctx, "ptr", "@__gs_argv");
         let elemP = emitGep(fctx, "ptr", argv, idx64);
-        Some(emitLoad(fctx, "ptr", elemP))
+        let rawCStr = emitLoad(fctx, "ptr", elemP);
+        Some(emitCStrToGeishaString(mctx, fctx, rawCStr, true))
     } else {
         tryEmitConcIntrinsic(hooks, mctx, fctx, name, args, retTy, locals)
     }

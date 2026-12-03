@@ -1,5 +1,7 @@
 // Amortized O(1) compact byte/string builder (`std.buf`) backed by raw GC-atomic byte buffers + bulk memcpy
 
+use std.bytes.{Bytes, bytesNew, bytesLen, bytesWithPtr}
+
 pub opaque data StringBuf {
     raw: Cell Ptr,
     len: Cell Int,
@@ -33,9 +35,18 @@ pub verified def bufByteAt(b: StringBuf, idx: Int): Int = match b {
     },
 }
 
-/// Pass the current backing byte buffer pointer and byte length of `b` to `f`.
-/// Safety: the raw `Ptr` is only valid until the next mutating/growing operation on `b`
-/// (`bufPush*`, `bufClear`, etc.) and must not be retained past that point.
+/// Borrow the current backing byte buffer of `b` as a `$Scoped` `(ScopedPtr, Int)` for `f`.
+/// The `ScopedPtr` cannot escape `f` or be stored in a `Cell` / `MutArray` / `GCHandle`.
+pub def (NoScoped r) => bufWithScopedPtr(b: StringBuf, f: (ScopedPtr, Int) -> r): r = match b {
+    StringBuf { raw: dataCell, len: lenCell, cap: _ } -> {
+        let p = @dataCell;
+        let res = f(__scopedPtrFromPtr(p), @lenCell);
+        let _ = __blackBox(p);
+        res
+    },
+}
+
+/// Deprecated: use `bufWithScopedPtr` or `bufToBytes` instead.
 pub def bufWithPtr(b: StringBuf, f: (Ptr, Int) -> r): r = match b {
     StringBuf { raw: dataCell, len: lenCell, cap: _ } -> f(@dataCell, @lenCell),
 }
@@ -95,6 +106,29 @@ pub verified def bufPushStr(b: StringBuf, s: String): Void = {
     } else ()
 }
 
+/// Append `len` bytes from `src[off .. off + len)` to `b` with full bounds checking.
+pub def bufPushBytesSlice(b: StringBuf, src: Bytes, off: Int, len: Int): Void = {
+    let total = bytesLen(src);
+    if (off < 0 || len < 0 || off > total - len) {
+        panic("StringBuf bytes slice out of bounds")
+    } else if (len > 0) {
+        ensureExtra(b, len);
+        match b {
+            StringBuf { raw: dataCell, len: lenCell, cap: _ } -> {
+                let base = @lenCell;
+                let dst = __scopedPtrFromPtr(@dataCell);
+                bytesWithPtr(src, (sp, _) -> scopedPtrCopyBytes(dst, base, sp, off, len));
+                lenCell <- base + len
+            },
+        }
+    } else ()
+}
+
+/// Append all bytes of `src` to `b`.
+pub def bufPushBytes(b: StringBuf, src: Bytes): Void =
+    bufPushBytesSlice(b, src, 0, bytesLen(src))
+
+/// Deprecated: use `bufPushBytes` or `bufPushBytesSlice` instead.
 pub verified def bufPushPtr(b: StringBuf, src: Ptr, len: Int): Void =
     if (len > 0) {
         ensureExtra(b, len);
@@ -156,6 +190,19 @@ pub verified def bufPushInt(b: StringBuf, n: Int): Void = {
 
 /// Deprecated: use `bufPushInt` instead (`Int` is 64-bit).
 pub verified def bufPushI64(b: StringBuf, n: Int): Void = bufPushInt(b, n)
+
+/// Copy the current bytes of `b` into a safe `Bytes` buffer.
+pub def bufToBytes(b: StringBuf): Bytes = match b {
+    StringBuf { raw: dataCell, len: lenCell, cap: _ } -> {
+        let n = @lenCell;
+        let out = bytesNew(n);
+        if (n > 0) {
+            let src = __scopedPtrFromPtr(@dataCell);
+            bytesWithPtr(out, (dp, _) -> scopedPtrCopyBytes(dp, 0, src, 0, n))
+        };
+        out
+    },
+}
 
 pub verified def bufToString(b: StringBuf): String = match b {
     StringBuf { raw: dataCell, len: lenCell, cap: _ } -> ptrSliceToString(@dataCell, @lenCell),

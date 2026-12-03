@@ -18,6 +18,7 @@ MODULES = [
     ("std.simd", "std/simd.gsa"),
     ("std.path", "std/path.gsa"),
     ("std.char", "std/char.gsa"),
+    ("std.bytes", "std/bytes.gsa"),
     ("std.buf", "std/buf.gsa"),
     ("std.str", "std/str.gsa"),
     ("std.show", "std/show.gsa"),
