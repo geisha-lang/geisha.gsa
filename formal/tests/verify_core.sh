@@ -1515,10 +1515,38 @@ fi
 grep -q 'cyclic inline value layout' "$TMP_DIR/opt_ptr_broken_rec_bad.log"
 echo "PASS [opt_ptr_broken_rec_unbox_lean]: Lean sidra-check verified unboxed Rose/Wrap, nullable List_Rose (tagless-mask 6), boxed Tree (mask 6), boxed WrapOpt (mask 2), boxed BigRec (mask 8), and rejected forged cyclic unboxed WrapOpt"
 
-# Live Lean 4 cross-check for nullable boxed 2-variant ADTs (List/Tree/tagless scanned region + fail-closed negative)
+# Live Lean 4 cross-check for nullable boxed 2-variant ADTs (List/Tree/wide bitmaps + fail-closed negatives)
 cat > "$TMP_DIR/opt_nullable_boxed.sdr" << 'EOF'
 use std.str.intToStr
 data Tree { Leaf, Node(Int, Tree, Tree) }
+data Wide42 {
+    W42Empty,
+    W42Full(
+        String,
+        (Int, Int, Int, Int, Int, Int, Int, Int),
+        (Int, Int, Int, Int, Int, Int, Int, Int),
+        (Int, Int, Int, Int, Int, Int, Int, Int),
+        (Int, Int, Int, Int, Int, Int, Int, Int),
+        (Int, Int, Int, Int, Int, Int, Int, Int),
+        String
+    ),
+}
+data Wide65 {
+    W65Empty,
+    W65Full(
+        String,
+        (Int, Int, Int, Int, Int, Int, Int, Int),
+        (Int, Int, Int, Int, Int, Int, Int, Int),
+        (Int, Int, Int, Int, Int, Int, Int, Int),
+        (Int, Int, Int, Int, Int, Int, Int, Int),
+        (Int, Int, Int, Int, Int, Int, Int, Int),
+        (Int, Int, Int, Int, Int, Int, Int, Int),
+        (Int, Int, Int, Int, Int, Int, Int, Int),
+        (Int, Int, Int, Int, Int, Int),
+        String,
+        String
+    ),
+}
 def sumList(xs: List String): Int = match xs {
     Nil -> 0,
     Cons(s, t) -> strLen(s) + sumList(t),
@@ -1527,36 +1555,82 @@ def sumTree(t: Tree): Int = match t {
     Leaf -> 0,
     Node(v, l, r) -> v + sumTree(l) + sumTree(r),
 }
+def sumWide42(w: Wide42): Int = match w {
+    W42Empty -> 0,
+    W42Full(a, _, _, _, _, _, b) -> strLen(a) + strLen(b),
+}
+def sumWide65(w: Wide65): Int = match w {
+    W65Empty -> 0,
+    W65Full(a, _, _, _, _, _, _, _, _, b, c) -> strLen(a) + strLen(b) + strLen(c),
+}
 def main(): Void = {
+    let z8 = (0, 0, 0, 0, 0, 0, 0, 0);
+    let z6 = (0, 0, 0, 0, 0, 0);
     let xs = Cons("ab", Cons("cde", Nil));
     let t = Node(10, Node(2, Leaf, Leaf), Node(3, Leaf, Leaf));
-    if (sumList(xs) + sumTree(t) != 20) panic("nullable boxed mismatch")
+    let c42: Cell Wide42 = cell W42Empty;
+    c42 <- W42Full("head", z8, z8, z8, z8, z8, "tail!");
+    let c65: Cell Wide65 = cell W65Empty;
+    c65 <- W65Full("x", z8, z8, z8, z8, z8, z8, z8, z6, "yy", "zzz");
+    if (sumList(xs) + sumTree(t) + sumWide42(@c42) + sumWide65(@c65) != 35) panic("nullable boxed mismatch")
 }
 EOF
 "$SIDRA_BIN" --dump-core "$TMP_DIR/opt_nullable_boxed.sdrcore" -o "$TMP_DIR/opt_nullable_boxed" "$TMP_DIR/opt_nullable_boxed.sdr"
-"$TMP_DIR/opt_nullable_boxed"
+SIDRA_GC_STRESS=1 "$TMP_DIR/opt_nullable_boxed"
 "$CHECKER_BIN" "$TMP_DIR/opt_nullable_boxed.sdrcore"
-python3 - "$TMP_DIR/opt_nullable_boxed.sdrcore" "$TMP_DIR/opt_nullable_bad1.sdrcore" "$TMP_DIR/opt_nullable_bad2.sdrcore" <<'PYTHON'
+python3 - "$TMP_DIR/opt_nullable_boxed.sdrcore" "$TMP_DIR" <<'PYTHON'
 from pathlib import Path
 import re, sys
 
 core = Path(sys.argv[1]).read_text()
+out = Path(sys.argv[2])
 assert re.search(r'\(adt-masks "List_String"\s+\(vmask 0 null\)\s+\(vmask 1 \(tagless-mask 3\)\)\)', core), f"expected List_String null/tagless-mask 3:\n{core}"
 assert re.search(r'\(adt-masks "Tree"\s+\(vmask 0 null\)\s+\(vmask 1 \(tagless-mask 6\)\)\)', core), f"expected Tree null/tagless-mask 6:\n{core}"
+assert re.search(r'\(adt-masks "Wide42"\s+\(vmask 0 null\)\s+\(vmask 1 \(tagless-wide-mask 2199023255553\)\)\)', core), f"expected Wide42 tagless-wide-mask 2199023255553:\n{core}"
+assert re.search(r'\(adt-masks "Wide65"\s+\(vmask 0 null\)\s+\(vmask 1 \(tagless-wide-mask -9223372036854775807 1\)\)\)', core), f"expected Wide65 tagless-wide-mask -9223372036854775807 1:\n{core}"
+
 # Negative 1: dropping word-0 String pointer bit (tagless-mask 3 -> 2) must be rejected
 bad1 = core.replace("(tagless-mask 3)", "(tagless-mask 2)", 1)
 assert bad1 != core
-Path(sys.argv[2]).write_text(bad1)
-# Negative 2: forging old tagged `(vmask 0 static)` on nullable List_str must be rejected
+(out / "opt_nullable_bad1.sdrcore").write_text(bad1)
+
+# Negative 2: forging old tagged `(vmask 0 static)` on nullable List_String must be rejected
 bad2 = core.replace("(vmask 0 null)", "(vmask 0 static)", 1)
 assert bad2 != core
-Path(sys.argv[3]).write_text(bad2)
+(out / "opt_nullable_bad2.sdrcore").write_text(bad2)
+
+# Negative 3: forging `cstruct` on 2-variant ADT to bypass nullable-boxed check must be rejected
+bad3, n3 = re.subn(
+    r'\(adt-masks "List_String"\s+\(vmask 0 null\)\s+\(vmask 1 \(tagless-mask 3\)\)\)',
+    '(adt-masks cstruct "List_String" (vmask 0 static) (vmask 1 (mask 6)))',
+    core,
+    count=1,
+)
+assert n3 == 1
+(out / "opt_nullable_bad3.sdrcore").write_text(bad3)
+
+# Negative 4: dropping bit 41 from Wide42 wide bitmap must be rejected
+bad4 = core.replace("(tagless-wide-mask 2199023255553)", "(tagless-wide-mask 1)", 1)
+assert bad4 != core
+(out / "opt_nullable_bad4.sdrcore").write_text(bad4)
+
+# Negative 5: replacing Wide42 wide bitmap with tagless-conservative must be rejected
+bad5 = core.replace("(tagless-wide-mask 2199023255553)", "tagless-conservative", 1)
+assert bad5 != core
+(out / "opt_nullable_bad5.sdrcore").write_text(bad5)
+
+# Negative 6: dropping bit 64 (word 1 bit 0) from Wide65 must be rejected
+bad6 = core.replace("(tagless-wide-mask -9223372036854775807 1)", "(tagless-wide-mask -9223372036854775807 0)", 1)
+assert bad6 != core
+(out / "opt_nullable_bad6.sdrcore").write_text(bad6)
 PYTHON
-for bad in "$TMP_DIR/opt_nullable_bad1.sdrcore" "$TMP_DIR/opt_nullable_bad2.sdrcore"; do
-    if "$CHECKER_BIN" "$bad" > /dev/null 2>&1; then
-        echo "FAIL [opt_nullable_boxed_neg]: Lean sidra-check accepted forged mask in $bad" >&2
+for i in 1 2 3 4 5 6; do
+    bad="$TMP_DIR/opt_nullable_bad${i}.sdrcore"
+    if "$CHECKER_BIN" "$bad" > "$TMP_DIR/opt_nullable_bad${i}.log" 2>&1; then
+        echo "FAIL [opt_nullable_boxed_neg_${i}]: Lean sidra-check accepted forged mask in $bad" >&2
         exit 1
     fi
 done
-echo "PASS [opt_nullable_boxed_lean]: Lean sidra-check verified nullable boxed List_String (tagless-mask 3), Tree (tagless-mask 6), and rejected forged masks"
+grep -q 'invalid cstruct flag' "$TMP_DIR/opt_nullable_bad3.log"
+echo "PASS [opt_nullable_boxed_lean]: Lean sidra-check verified nullable boxed List_String, Tree, Wide42 (bit 0+41), Wide65 (bit 0+63+64), and rejected all 6 forged masks (incl. cstruct bypass & dropped wide bits)"
 echo "PASS [vcg_live_cross_verification]: sidra verify --dump-core <-> Lean sidra-check --verify-vcg cross-checked (positive + fail-closed + violated ensures/divZero/entryInv + T1 local cell + T2 Int64 shift/casts + T3 mutual-rec decreases + Z6b shadowed assume + in-place compiler kernels + mixed verified def)"

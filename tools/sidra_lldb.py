@@ -358,16 +358,36 @@ def sidra_nullable_adt_summary(valobj, internal_dict):
     adt_ptr = valobj.GetValueAsUnsigned(0)
     if inner.startswith("List (") and inner.endswith(")"):
         elem_ty = inner[6:-1].strip()
+        target = valobj.GetTarget()
+        node_sbtype = valobj.GetType().GetPointeeType()
+        has_dwarf_fields = (
+            node_sbtype.IsValid()
+            and node_sbtype.GetNumberOfFields() >= 2
+        )
         items = []
         cur = adt_ptr
         steps = 0
-        tail_off = max(ptr_size, _elem_stride(elem_ty, ptr_size))
         while cur != 0 and steps < 16:
-            head_str = _format_elem(process, elem_ty, cur, ptr_size)
-            items.append(head_str)
-            cur = process.ReadPointerFromMemory(cur + tail_off, err)
-            if err.Fail():
-                break
+            if has_dwarf_fields:
+                node_addr = lldb.SBAddress(cur, target)
+                node_val = target.CreateValueFromAddress("node", node_addr, node_sbtype)
+                head_child = node_val.GetChildMemberWithName("head")
+                if not head_child or not head_child.IsValid():
+                    head_child = node_val.GetChildAtIndex(0)
+                tail_child = node_val.GetChildMemberWithName("tail")
+                if not tail_child or not tail_child.IsValid():
+                    tail_child = node_val.GetChildAtIndex(1)
+                items.append(_format_sbvalue(head_child))
+                if not tail_child or not tail_child.IsValid():
+                    break
+                cur = tail_child.GetValueAsUnsigned(0)
+            else:
+                tail_off = max(ptr_size, _elem_stride(elem_ty, ptr_size))
+                head_str = _format_elem(process, elem_ty, cur, ptr_size)
+                items.append(head_str)
+                cur = process.ReadPointerFromMemory(cur + tail_off, err)
+                if err.Fail():
+                    break
             steps += 1
         suffix = ", ..." if steps == 16 and cur != 0 else ""
         return f"[{', '.join(items)}{suffix}]"
@@ -378,13 +398,24 @@ def sidra_nullable_adt_summary(valobj, internal_dict):
         return f"{inner}(tag={null_tag})"
 
     deref = valobj.Dereference()
-    pay_child = deref.GetChildMemberWithName("payload") if deref.IsValid() else None
-    if pay_child and pay_child.IsValid():
-        psize = pay_child.GetByteSize()
-        pval = pay_child.GetValueAsSigned(0)
-        if psize == 4 or (-2147483648 <= pval <= 2147483647):
-            return f"{inner}(tag={pay_tag}, payload={pval})"
-        return f"{inner}(tag={pay_tag}, payload=0x{pval & 0xFFFFFFFFFFFFFFFF:x})"
+    if deref and deref.IsValid():
+        n = deref.GetNumChildren()
+        if n > 0:
+            if inner.startswith("std.option.Option (") and inner.endswith(")") and null_tag == 0 and n == 1:
+                return f"Some({_format_sbvalue(deref.GetChildAtIndex(0))})"
+            fields = []
+            for i in range(min(n, 8)):
+                ch = deref.GetChildAtIndex(i)
+                cname = ch.GetName() or f"_{i}"
+                val_s = _format_sbvalue(ch)
+                if cname == f"_{i}":
+                    fields.append(val_s)
+                else:
+                    fields.append(f"{cname}={val_s}")
+            suffix = ", ..." if n > 8 else ""
+            if n == 1:
+                return f"{inner}(tag={pay_tag}, payload={fields[0]})"
+            return f"{inner}(tag={pay_tag}, payload=({', '.join(fields)}{suffix}))"
     return f"{inner}(tag={pay_tag})"
 
 

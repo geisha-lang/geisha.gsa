@@ -17495,6 +17495,64 @@ if ! grep -q 'sdr_nullable_adt<List (Int)|0|1>' "$TMP_DIR/t72_nullable_boxed_dbg
 fi
 "$SIDRA_BIN" -g --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/t72_nullable_boxed_dbg$EXE_EXT" "$TMP_DIR/t72_nullable_boxed.sdr"
 assert_eq "t72_nullable_boxed_debug" "$EXPECTED_T72" "$("$TMP_DIR/t72_nullable_boxed_dbg$EXE_EXT")"
+# Verify real DWARF payload fields for `List (Rose Int)` (16B unboxed head at offset 0, tail at offset 16B = 128 bits)
+# and order-independent DWARF resolution for alternating polymorphic recursive nullable boxed ADTs.
+for order in ab ba; do
+    if [ "$order" = "ab" ]; then
+        DECLS='let a: Alt Int Bool = AStop; let b: Alt Bool Int = AStop;'
+    else
+        DECLS='let b: Alt Bool Int = AStop; let a: Alt Int Bool = AStop;'
+    fi
+    cat > "$TMP_DIR/t73_dbg_rose_alt_${order}.sdr" << EOF
+data Rose a { Rose(a, List (Rose a)) }
+data Alt a b { AStop, ANext(a, Alt b a) }
+def sumRoseList(xs: List (Rose Int)): Int = match xs {
+    Nil -> 0,
+    Cons(Rose(v, _), t) -> v + sumRoseList(t),
+}
+def inspect(rs: List (Rose Int), a: Alt Int Bool, b: Alt Bool Int): Int = {
+    let _a = a;
+    let _b = b;
+    sumRoseList(rs)
+}
+def main(): Void = {
+    ${DECLS}
+    let rs = Cons(Rose(11, Nil), Cons(Rose(22, Nil), Nil));
+    if (inspect(rs, a, b) != 33) panic("rose alt mismatch")
+}
+EOF
+    "$SIDRA_BIN" -g -e -o "$TMP_DIR/t73_dbg_rose_alt_${order}.ll" "$TMP_DIR/t73_dbg_rose_alt_${order}.sdr"
+    python3 - "$TMP_DIR/t73_dbg_rose_alt_${order}.ll" "$order" <<'PY'
+import re, sys
+ir = open(sys.argv[1]).read()
+order = sys.argv[2]
+nodes = dict(re.findall(r'^!(\d+) = (.+)$', ir, re.M))
+
+# Check List (Rose Int) has head (128 bits @ offset 0) and tail (64 bits @ offset 128)
+lmatches = [(nid, body) for nid, body in nodes.items()
+            if 'name: "sdr_nullable_adt<List (Rose (Int))|0|1>"' in body and 'DICompositeType' in body]
+assert len(lmatches) == 1, f"[{order}] expected 1 List (Rose Int) composite, got {lmatches}"
+_, lbody = lmatches[0]
+assert 'size: 192' in lbody, f"[{order}] expected 24B (192-bit) List (Rose Int) node: {lbody}"
+el_id = re.search(r'elements: !(\d+)', lbody).group(1)
+mem_ids = re.findall(r'!(\d+)', nodes[el_id])
+assert len(mem_ids) == 2, f"[{order}] expected 2 members (head, tail), got {mem_ids}"
+assert 'name: "head"' in nodes[mem_ids[0]] and 'size: 128' in nodes[mem_ids[0]], f"[{order}] bad head: {nodes[mem_ids[0]]}"
+assert 'name: "tail"' in nodes[mem_ids[1]] and 'offset: 128' in nodes[mem_ids[1]], f"[{order}] bad tail: {nodes[mem_ids[1]]}"
+
+# Check both alternating polymorphic nullable ADTs have complete 2-field definitions
+for ty in ["Alt (Int) (Bool)", "Alt (Bool) (Int)"]:
+    amatches = [(nid, body) for nid, body in nodes.items()
+                if f'name: "sdr_nullable_adt<{ty}|0|1>"' in body and 'DICompositeType' in body]
+    assert len(amatches) == 1, f"[{order}] expected 1 composite for {ty}, got {amatches}"
+    _, abody = amatches[0]
+    ael = re.search(r'elements: !(\d+)', abody).group(1)
+    amems = re.findall(r'!(\d+)', nodes[ael])
+    assert len(amems) == 2, f"[{order}] expected 2 members for {ty}, got {nodes[ael]}"
+PY
+    "$SIDRA_BIN" -g --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/t73_dbg_rose_alt_${order}$EXE_EXT" "$TMP_DIR/t73_dbg_rose_alt_${order}.sdr"
+    "$TMP_DIR/t73_dbg_rose_alt_${order}$EXE_EXT"
+done
 PASS=$((PASS + 1))
 
 echo "All $PASS end-to-end test suites passed!"

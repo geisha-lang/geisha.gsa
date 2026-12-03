@@ -412,6 +412,17 @@ private def parseStackSpec : SExpr → Except String FnStackSpec
     }
   | other => .error s!"invalid fn-stack entry: {repr other}"
 
+private def expectBitmapWord : SExpr → Except String Nat
+  | .atom s =>
+    match s.toInt? with
+    | some n =>
+      if -(2 ^ 63 : Int) ≤ n && n < (2 ^ 64 : Int) then
+        .ok (Int64.ofInt n).toUInt64.toNat
+      else
+        .error s!"bitmap word out of 64-bit range: '{s}'"
+    | none => .error s!"expected 64-bit bitmap word, got '{s}'"
+  | other => .error s!"expected 64-bit bitmap word, got {repr other}"
+
 private def parseVariantGcMaskSpec : SExpr → Except String VariantGcMaskSpec
   | .atom "static" => .ok .staticNullary
   | .atom "null" => .ok .nullPointer
@@ -420,6 +431,12 @@ private def parseVariantGcMaskSpec : SExpr → Except String VariantGcMaskSpec
   | .atom "tagless-conservative" => .ok .taglessConservative
   | .list [.atom "mask", n] => do pure (.exactMask (← expectNat n))
   | .list [.atom "tagless-mask", n] => do pure (.exactTaglessMask (← expectNat n))
+  | .list (.atom "wide-mask" :: ws) => do
+    if ws.isEmpty then throw "wide-mask requires at least one 64-bit word"
+    pure (.exactWideMask (← ws.mapM expectBitmapWord))
+  | .list (.atom "tagless-wide-mask" :: ws) => do
+    if ws.isEmpty then throw "tagless-wide-mask requires at least one 64-bit word"
+    pure (.exactTaglessWideMask (← ws.mapM expectBitmapWord))
   | other => .error s!"invalid vmask spec: {repr other}"
 
 private def parseVmaskEntry : SExpr → Except String (Nat × VariantGcMaskSpec)
