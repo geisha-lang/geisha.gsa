@@ -1750,10 +1750,15 @@ theorem majorGc_survivor_isOld (s : GcState) (roots : List ObjId) {object : ObjI
 
 /-- Emitted GC allocation strategy for a concrete ADT constructor in `src/codegen.sdr`. -/
 inductive VariantGcMaskSpec where
-  | staticNullary : VariantGcMaskSpec
-  | unboxedValue  : VariantGcMaskSpec
-  | exactMask     : Nat → VariantGcMaskSpec
-  | conservative  : VariantGcMaskSpec
+  | staticNullary        : VariantGcMaskSpec
+  | nullPointer          : VariantGcMaskSpec
+  | unboxedValue         : VariantGcMaskSpec
+  | exactMask            : Nat → VariantGcMaskSpec
+  | exactTaglessMask     : Nat → VariantGcMaskSpec
+  | exactWideMask        : List Nat → VariantGcMaskSpec
+  | exactTaglessWideMask : List Nat → VariantGcMaskSpec
+  | conservative         : VariantGcMaskSpec
+  | taglessConservative  : VariantGcMaskSpec
   deriving Repr, BEq, DecidableEq
 
 /-- Per-ADT emitted GC mask table exported into `(gc-masks ...)` in `.sdrcore`. -/
@@ -1967,48 +1972,130 @@ theorem abiSetPtrWordBit_bounds {baseOff maskAcc m : Nat}
     · cases h
   · cases h
 
+/-- Set a single pointer-word bit in `[0..39]` (when `allowWord0 = true`, for tagless
+    nullable boxed payloads) or `[1..39]` (when `allowWord0 = false`, preserving tag word 0). -/
+def abiSetPtrWordBitAt (allowWord0 : Bool) (baseOff : Nat) (maskAcc : Nat) : Option Nat :=
+  if baseOff % 8 = 0 then
+    let w := baseOff / 8
+    if (allowWord0 = true ∨ 0 < w) ∧ w < maxMaskWords then
+      some (maskAcc ||| (1 <<< w))
+    else
+      none
+  else
+    none
+
+theorem abiSetPtrWordBitAt_lt {allowWord0 : Bool} {baseOff maskAcc m : Nat}
+    (hLt : maskAcc < 2 ^ maxMaskWords)
+    (h : abiSetPtrWordBitAt allowWord0 baseOff maskAcc = some m) :
+    m < 2 ^ maxMaskWords := by
+  unfold abiSetPtrWordBitAt at h
+  split at h
+  · dsimp only at h
+    split at h
+    · rename_i _ hbounds
+      injection h with h; subst h
+      apply Nat.or_lt_two_pow hLt
+      rw [Nat.shiftLeft_eq, Nat.one_mul]
+      exact Nat.pow_lt_pow_right (by omega) hbounds.2
+    · cases h
+  · cases h
+
 mutual
-/-- Exact counterpart of `accumPtrMaskType` in `src/codegen.sdr`. -/
-def abiAccumPtrMaskType (adts : List AdtDef) (unboxedSet : List Ident) :
+/-- Exact counterpart of `accumPtrMaskType` in `src/codegen/ir.sdr`. -/
+def abiAccumPtrMaskType (adts : List AdtDef) (unboxedSet : List Ident) (allowWord0 : Bool) :
     Nat → Ty → Nat → Nat → Option Nat
   | _, .void, _, maskAcc => some maskAcc
   | fuel, .tuple es, baseOff, maskAcc =>
-    abiAccumPtrMaskFields adts unboxedSet fuel es baseOff maskAcc
+    abiAccumPtrMaskFields adts unboxedSet allowWord0 fuel es baseOff maskAcc
   | 0, .adt n, baseOff, maskAcc =>
-    if unboxedSet.contains n then none else abiSetPtrWordBit baseOff maskAcc
+    if unboxedSet.contains n then none else abiSetPtrWordBitAt allowWord0 baseOff maskAcc
   | fuel + 1, .adt n, baseOff, maskAcc =>
     match abiUnboxedFieldsFromSet adts unboxedSet n with
-    | some fs => abiAccumPtrMaskFields adts unboxedSet fuel fs baseOff maskAcc
-    | none => abiSetPtrWordBit baseOff maskAcc
+    | some fs => abiAccumPtrMaskFields adts unboxedSet allowWord0 fuel fs baseOff maskAcc
+    | none => abiSetPtrWordBitAt allowWord0 baseOff maskAcc
   | fuel, ty, baseOff, maskAcc =>
     if abiIsNoscan adts unboxedSet fuel ty then some maskAcc
-    else abiSetPtrWordBit baseOff maskAcc
+    else abiSetPtrWordBitAt allowWord0 baseOff maskAcc
 termination_by fuel ty _ _ => (fuel, sizeOf ty, 1)
 
-def abiAccumPtrMaskFields (adts : List AdtDef) (unboxedSet : List Ident) :
+def abiAccumPtrMaskFields (adts : List AdtDef) (unboxedSet : List Ident) (allowWord0 : Bool) :
     Nat → List Ty → Nat → Nat → Option Nat
   | _, [], _, maskAcc => some maskAcc
   | fuel, el :: rest, off, maskAcc =>
     let (sz, al) := abiTypeSizeAlign adts unboxedSet fuel el
     let aligned := abiAlignUp off al
-    match abiAccumPtrMaskType adts unboxedSet fuel el aligned maskAcc with
-    | some m2 => abiAccumPtrMaskFields adts unboxedSet fuel rest (aligned + sz) m2
+    match abiAccumPtrMaskType adts unboxedSet allowWord0 fuel el aligned maskAcc with
+    | some m2 => abiAccumPtrMaskFields adts unboxedSet allowWord0 fuel rest (aligned + sz) m2
     | none => none
 termination_by fuel list _ _ => (fuel, sizeOf list, 0)
 end
 
-/-- Expected GC allocation & 40-bit pointer-mask spec for a boxed or nullary ADT variant on LP64. -/
+/-- Boxed 2-variant ADT with exactly one nullary variant (`null`)
+    and one payload variant stored taglessly starting at byte offset 0.
+    (`@repr(C)` is permitted only on 1-variant ADTs, enforced up-front in
+    `checkEmittedGcMasks`, so 2-variant ADTs are never C structs.) -/
+def abiIsNullableBoxedAdt (unboxedSet : List Ident) (adt : AdtDef) : Bool :=
+  !unboxedSet.contains adt.name &&
+    match adt.variants with
+    | [v0, v1] => (v0.fields.isEmpty && !v1.fields.isEmpty) || (!v0.fields.isEmpty && v1.fields.isEmpty)
+    | _ => false
+
+/-- Build multi-word 64-bit GC pointer bitmap words matching `accumWidePtrFields`. -/
+def abiBuildWideMaskWords (bwords : Nat) (offsets : List Nat) : List Nat :=
+  (List.range bwords).map fun bw =>
+    offsets.foldl (fun acc off =>
+      let wordIdx := off / 8
+      if wordIdx / 64 == bw then acc ||| (1 <<< (wordIdx % 64)) else acc) 0
+
+/-- Boxed heap allocation byte size matching `getNullableBoxedPayloadLayout` /
+    `getAdtStorageLayout` in `src/codegen/ir.sdr`. -/
+def abiBoxedByteSize (adts : List AdtDef) (unboxedSet : List Ident) (fuel : Nat)
+    (adt : AdtDef) (tagless : Bool) (v : VariantDef) : Nat :=
+  if tagless then
+    let (rawSz, _) := abiStructSizeAlign adts unboxedSet fuel v.fields
+    max 8 rawSz
+  else
+    let (maxBytes, maxAlign) := adt.variants.foldl (fun (mb, ma) vi =>
+      if vi.fields.isEmpty then (mb, ma)
+      else
+        let (sz, al) := abiStructSizeAlign adts unboxedSet fuel vi.fields
+        (max mb sz, max ma al)) (0, 1)
+    if maxBytes == 0 then 4
+    else if maxAlign ≥ 8 then 8 + ((maxBytes + 7) / 8) * 8
+    else 4 + ((maxBytes + 3) / 4) * 4
+
+/-- Expected wide-descriptor (`gc_alloc_typed`) or conservative fallback when
+    a boxed ADT payload exceeds the inline 40-word header mask. -/
+def abiExpectedWideVariantMask (adts : List AdtDef) (unboxedSet : List Ident)
+    (adt : AdtDef) (tagless : Bool) (v : VariantDef) : VariantGcMaskSpec :=
+  let fuel := abiLayoutFuel unboxedSet
+  let startOff := if tagless then 0 else 8
+  let byteSz := abiBoxedByteSize adts unboxedSet fuel adt tagless v
+  let totalWords := if byteSz == 0 then 1 else (byteSz + 7) / 8
+  let bwords := (totalWords + 63) / 64
+  let offsets := abiArrayFieldOffsets adts unboxedSet fuel v.fields startOff
+  if bwords > 0 && offsets.all (fun off => off % 8 == 0 && (tagless || 0 < off / 8) && (off / 8) / 64 < bwords) then
+    let words := abiBuildWideMaskWords bwords offsets
+    if words.all (· == 0) then
+      if tagless then .exactTaglessMask 0 else .exactMask 0
+    else
+      if tagless then .exactTaglessWideMask words else .exactWideMask words
+  else
+    if tagless then .taglessConservative else .conservative
+
+/-- Expected GC allocation & pointer-mask spec for a boxed or nullary ADT variant on LP64. -/
 def abiExpectedBoxedVariantMask (adts : List AdtDef) (unboxedSet : List Ident)
-    (v : VariantDef) : VariantGcMaskSpec :=
+    (adt : AdtDef) (tagless : Bool) (v : VariantDef) : VariantGcMaskSpec :=
   let fuel := abiLayoutFuel unboxedSet
   if v.fields.isEmpty then
-    .staticNullary
+    if tagless then .nullPointer else .staticNullary
   else if abiIsNoscanList adts unboxedSet fuel v.fields then
-    .exactMask 0
+    if tagless then .exactTaglessMask 0 else .exactMask 0
   else
-    match abiAccumPtrMaskFields adts unboxedSet fuel v.fields 8 0 with
-    | some m => .exactMask m
-    | none => .conservative
+    let startOff := if tagless then 0 else 8
+    match abiAccumPtrMaskFields adts unboxedSet tagless fuel v.fields startOff 0 with
+    | some m => if tagless then .exactTaglessMask m else .exactMask m
+    | none => abiExpectedWideVariantMask adts unboxedSet adt tagless v
 
 inductive RegionMode where
   | noscan
@@ -2029,9 +2116,9 @@ structure RegionLayout where
 /-- Self edges occupy pointer-sized storage, but only ordinary payload slots
     contribute roots. Inline fields are traversed by the shared LP64 oracle. -/
 def abiRegionSlots (adts : List AdtDef) (unboxed : List Ident) (family : Ident)
-    (fields : List Ty) : List Nat :=
+    (startOff : Nat) (fields : List Ty) : List Nat :=
   let payload := fields.map fun ty => if ty == .adt family then .int64 else ty
-  abiArrayFieldOffsets adts unboxed (abiLayoutFuel unboxed) payload 8
+  abiArrayFieldOffsets adts unboxed (abiLayoutFuel unboxed) payload startOff
 
 def regionOutboundMask : List Nat → Nat
   | [] => 0
@@ -2047,12 +2134,13 @@ theorem regionOutboundMask_exact (slots : List Nat) (word : Nat) :
     exact or_congr eq_comm Iff.rfl
 
 /-- Boxed variants share storage sized for the largest payload. Nullary
-    constructors use static values and consume no slab words. -/
+    constructors use static/null values and consume no slab words. -/
 def abiRegionNode (adts : List AdtDef) (unboxed : List Ident) (family : Ident)
-    (words : Nat) (variant : VariantDef) : Option RegionNodeLayout := do
+    (tagless : Bool) (words : Nat) (variant : VariantDef) : Option RegionNodeLayout := do
   if variant.fields.isEmpty then return ⟨variant.tag, 0, 0⟩
-  let offsets := abiRegionSlots adts unboxed family variant.fields
-  if offsets.all (fun off => off % 8 == 0 && 0 < off / 8 && off / 8 < words) then
+  let startOff := if tagless then 0 else 8
+  let offsets := abiRegionSlots adts unboxed family startOff variant.fields
+  if offsets.all (fun off => off % 8 == 0 && (tagless || 0 < off / 8) && off / 8 < words) then
     return ⟨variant.tag, words, regionOutboundMask (offsets.map (· / 8))⟩
   else none
 
@@ -2063,32 +2151,36 @@ def abiExpectedRegionLayout (adts : List AdtDef) (specs : List AdtGcMaskSpec)
   if spec.isCStruct || unboxed.contains family then none else
     let adt ← adts.find? (·.name == family)
     if !adt.variants.any (fun variant => variant.fields.contains (.adt family)) then none else
+      let tagless := abiIsNullableBoxedAdt unboxed adt
       let bytes := adt.variants.foldl
         (fun maxBytes variant => max maxBytes
           (abiStructSizeAlign adts unboxed (abiLayoutFuel unboxed) variant.fields).1) 0
-      let words := 1 + (bytes + 7) / 8
+      let words := if tagless then max 1 ((bytes + 7) / 8) else 1 + (bytes + 7) / 8
       if words > maxMaskWords then none else
-        let nodes ← adt.variants.mapM (abiRegionNode adts unboxed family words)
+        let nodes ← adt.variants.mapM (abiRegionNode adts unboxed family tagless words)
         return ⟨if nodes.any (fun node => node.outbound != 0) then .scanned else .noscan, nodes⟩
 
-theorem abiRegionNode_outbound_exact {adts unboxed family words variant node}
+theorem abiRegionNode_outbound_exact {adts unboxed family tagless words variant node}
     (nonempty : variant.fields.isEmpty = false)
-    (expected : abiRegionNode adts unboxed family words variant = some node) (word : Nat) :
+    (expected : abiRegionNode adts unboxed family tagless words variant = some node) (word : Nat) :
     node.outbound.testBit word = true ↔
-      word ∈ (abiRegionSlots adts unboxed family variant.fields).map (· / 8) := by
-  simp only [abiRegionNode, nonempty, Bool.false_eq_true, ↓reduceIte] at expected
-  split at expected
+      word ∈ (abiRegionSlots adts unboxed family (if tagless then 0 else 8) variant.fields).map (· / 8) := by
+  cases tagless <;> simp only [abiRegionNode, nonempty, Bool.false_eq_true, ↓reduceIte] at expected <;>
+    split at expected
+  · cases expected
+    exact regionOutboundMask_exact _ _
+  · contradiction
   · cases expected
     exact regionOutboundMask_exact _ _
   · contradiction
 
-theorem abiRegionNode_scans_outbound {adts unboxed family words variant node}
+theorem abiRegionNode_scans_outbound {adts unboxed family tagless words variant node}
     (nonempty : variant.fields.isEmpty = false)
-    (expected : abiRegionNode adts unboxed family words variant = some node)
+    (expected : abiRegionNode adts unboxed family tagless words variant = some node)
     (payload : List Word) (object : ObjId) :
     object ∈ scannedChildren ⟨some node.outbound, false, payload⟩ ↔
       ∃ word, payload[word]? = some (.ptr (some object)) ∧ word < maxMaskWords ∧
-        word ∈ (abiRegionSlots adts unboxed family variant.fields).map (· / 8) := by
+        word ∈ (abiRegionSlots adts unboxed family (if tagless then 0 else 8) variant.fields).map (· / 8) := by
   rw [mem_scannedChildren_iff]
   simp [maskCoversWord, abiRegionNode_outbound_exact nonempty expected]
 
@@ -2139,9 +2231,19 @@ theorem regionCollection_advances_cursor (state : GcState) (nodes : List (List W
 /-- Decidable header-bit safety check on any `VariantGcMaskSpec`. -/
 def variantGcMaskSpecValid : VariantGcMaskSpec → Bool
   | .staticNullary => true
+  | .nullPointer => true
   | .unboxedValue => true
   | .conservative => true
+  | .taglessConservative => true
   | .exactMask m => decide (m < 2 ^ maxMaskWords) && !m.testBit 0
+  | .exactTaglessMask m => decide (m < 2 ^ maxMaskWords)
+  | .exactWideMask words =>
+    !words.isEmpty && words.all (fun w => decide (w < 2 ^ 64)) &&
+      match words with
+      | w0 :: _ => !w0.testBit 0
+      | [] => false
+  | .exactTaglessWideMask words =>
+    !words.isEmpty && words.all (fun w => decide (w < 2 ^ 64))
 
 /-- Verify that every ADT variant's actual `codegen.sdr` GC pointer mask exported
     in `.sdrcore` matches the independent Lean LP64 byte-offset + unboxing oracle
@@ -2162,6 +2264,8 @@ def checkEmittedGcMasks (adts : List AdtDef) (hasGcMasks : Bool)
         | some spec =>
           if spec.variants.length != adt.variants.length then
             .error s!"gc-masks variant count mismatch on ADT '{adt.name}'"
+          else if spec.isCStruct && adt.variants.length != 1 then
+            .error s!"invalid cstruct flag on ADT '{adt.name}': @repr(C) requires exactly 1 variant, got {adt.variants.length}"
           else
             let rec checkVars : List VariantDef → Except String Unit
               | [] => .ok ()
@@ -2194,7 +2298,8 @@ def checkEmittedGcMasks (adts : List AdtDef) (hasGcMasks : Bool)
                   if unboxedSet.contains adt.name then
                     .error s!"inconsistent unboxed status on ADT '{adt.name}'"
                   else
-                    let expected := abiExpectedBoxedVariantMask adts unboxedSet v
+                    let tagless := abiIsNullableBoxedAdt unboxedSet adt
+                    let expected := abiExpectedBoxedVariantMask adts unboxedSet adt tagless v
                     if actual != expected then
                       .error s!"GC pointer-mask mismatch on ADT '{adt.name}' variant {v.tag}: codegen emitted {repr actual}, Lean LP64 ABI expects {repr expected}"
                     else if !(variantGcMaskSpecValid actual) then

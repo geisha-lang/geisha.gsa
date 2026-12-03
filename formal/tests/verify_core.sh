@@ -576,22 +576,22 @@ import sys
 root = Path(sys.argv[1])
 core = (root / "region.sdrcore").read_text()
 scanned = (root / "region-scanned.sdrcore").read_text()
-scope = '    (scope "guarded" "guardedValues" "Chain" noscan (node 0 0 0) (node 1 3 0))'
-tree_scope = '    (scope "choosePayload" "root" "Tree" scanned (node 0 0 0) (node 1 8 40))'
+scope = '    (scope "guarded" "guardedValues" "Chain" noscan (node 0 0 0) (node 1 2 0))'
+tree_scope = '    (scope "choosePayload" "root" "Tree" scanned (node 0 0 0) (node 1 7 20))'
 assert scope in core and tree_scope in scanned
 assert re.search(r'\(scope "guarded" "__sdr_region\$[0-9]+\$guardedValues" "Chain" noscan ', core)
 assert re.search(r'\(scope "make.inner.closure[^"]+" "[^"]*capturedValues" "Chain" noscan ', core)
 assert '(let "__glob$globalChain" (apply-dir "build"' in core
-assert re.search(r'\(scope "scanWidth" "entries" "Scanned" scanned .*\(node 1 3 2\)', core)
+assert re.search(r'\(scope "scanWidth" "entries" "Scanned" scanned .*\(node 1 2 1\)', core)
 assert re.search(r'\(callee "\$gs\$region\$[0-9]+\$buildList" "List_String" scanned ', scanned)
 
 forged = {
     "duplicate": core.replace(scope, scope + "\n" + scope, 1),
     "absent_anchor": core.replace(scope + "\n", "", 1),
     "wrong_mode": scanned.replace(tree_scope, tree_scope.replace(" scanned ", " noscan "), 1),
-    "missing_nested_pointer": scanned.replace(tree_scope, tree_scope.replace("8 40", "8 32"), 1),
-    "scanned_self_edge": scanned.replace(tree_scope, tree_scope.replace("8 40", "8 104"), 1),
-    "wrong_words": scanned.replace(tree_scope, tree_scope.replace("8 40", "7 40"), 1),
+    "missing_nested_pointer": scanned.replace(tree_scope, tree_scope.replace("7 20", "7 16"), 1),
+    "scanned_self_edge": scanned.replace(tree_scope, tree_scope.replace("7 20", "7 52"), 1),
+    "wrong_words": scanned.replace(tree_scope, tree_scope.replace("7 20", "6 20"), 1),
     "forged_binding": scanned.replace(tree_scope, tree_scope.replace('"root"', '"prefix"'), 1),
 }
 forged["missing_callee"], n = re.subn(
@@ -636,12 +636,12 @@ for case in duplicate absent_anchor wrong_mode missing_nested_pointer scanned_se
     echo "PASS [tampered_region_${case}_rejected]"
 done
 "$SIDRA_BIN" --dump-core "$TMP_DIR/region_deep.sdrcore" -o "$TMP_DIR/region_deep" "$TMP_DIR/region_deep.sdr"
-grep -q ' scanned (node 0 0 0) (node 1 37 34359738368)' "$TMP_DIR/region_deep.sdrcore"
+grep -q ' scanned (node 0 0 0) (node 1 36 17179869184)' "$TMP_DIR/region_deep.sdrcore"
 test "$("$TMP_DIR/region_deep")" = 'deep!'
 "$CHECKER_BIN" "$TMP_DIR/region_deep.sdrcore"
 echo "PASS [deeply_nested_region_layout]"
 
-"$SIDRA_BIN" verify --src-root . --fn regionWordCount --fn regionMaskFits --fn regionNodeHeader \
+"$SIDRA_BIN" verify --src-root . --fn regionWordCount --fn regionMaskFits --fn regionTaglessMaskFits --fn regionNodeHeader \
     --dump-core "$TMP_DIR/region_contracts.sdrcore" src/scope_region.sdr
 "$CHECKER_BIN" --verify-vcg "$TMP_DIR/region_contracts.sdrcore"
 
@@ -1438,10 +1438,10 @@ assert "pointer-array 8 (slots 0)" in core, "expected 8B null-niche stride for M
 assert "pointer-array 16 (slots 8)" in core, "expected 16B tagged stride for MutArray (Option (Option String))"
 assert "noscan-array 4 (slots)" in core, "expected 4B noscan-array for MutArray Color6"
 assert '(adt-masks "Color6"' in core and "(vmask 5 unboxed)" in core, "expected Color6 unboxed"
-m_holder = re.search(r'\(adt-masks "Holder"\s+\(vmask 0 static\)\s+\(vmask 1 \(mask 82\)\)\)', core)
-assert m_holder is not None, f"expected boxed Holder with exact mask 82 (words 1,4,6), got:\n{core}"
-m_frame = re.search(r'\(adt-masks "Frame"\s+\(vmask 0 \(mask 8\)\)\s+\(vmask 1 static\)\)', core)
-assert m_frame is not None, f"expected boxed Frame with exact mask 8 (word 3 after 16B Option ScopedPtr), got:\n{core}"
+m_holder = re.search(r'\(adt-masks "Holder"\s+\(vmask 0 null\)\s+\(vmask 1 \(tagless-mask 41\)\)\)', core)
+assert m_holder is not None, f"expected nullable boxed Holder with tagless-mask 41 (words 0,3,5), got:\n{core}"
+m_frame = re.search(r'\(adt-masks "Frame"\s+\(vmask 0 \(tagless-mask 4\)\)\s+\(vmask 1 null\)\)', core)
+assert m_frame is not None, f"expected nullable boxed Frame with tagless-mask 4 (word 2 after 16B Option ScopedPtr), got:\n{core}"
 # Negative check: forging 16B stride on null-niched Option String must be rejected by Lean sidra-check
 forged = core.replace("pointer-array 8 (slots 0)", "pointer-array 16 (slots 8)", 1)
 assert forged != core
@@ -1451,7 +1451,7 @@ if "$CHECKER_BIN" "$TMP_DIR/opt_gc_niche_bad.sdrcore" > "$TMP_DIR/opt_gc_niche_b
     echo "FAIL [opt_gc_niche_and_enum_neg]: Lean sidra-check accepted forged 16B layout for Option String" >&2
     exit 1
 fi
-echo "PASS [opt_gc_niche_and_enum_lean]: Lean sidra-check verified 8B GC-pointer null-niche, 16B nested Option, unboxed 4B Color6 enum, boxed Holder (mask 82), and Frame with Option ScopedPtr (mask 8) (plus fail-closed negative check)"
+echo "PASS [opt_gc_niche_and_enum_lean]: Lean sidra-check verified 8B GC-pointer null-niche, 16B nested Option, unboxed 4B Color6 enum, nullable boxed Holder (tagless-mask 41), and Frame (tagless-mask 4) (plus fail-closed negative check)"
 
 # Live Lean 4 cross-check for pointer-broken recursive small struct unboxing (<= 16B) & inline-cycle rejection
 cat > "$TMP_DIR/opt_ptr_broken_rec_unbox.sdr" << 'EOF'
@@ -1497,7 +1497,7 @@ import re
 import sys
 
 core = Path(sys.argv[1]).read_text()
-assert re.search(r'\(adt-masks "List_Rose"\s+\(vmask 0 static\)\s+\(vmask 1 \(mask 12\)\)\)', core), f"expected List_Rose mask 12:\n{core}"
+assert re.search(r'\(adt-masks "List_Rose"\s+\(vmask 0 null\)\s+\(vmask 1 \(tagless-mask 6\)\)\)', core), f"expected List_Rose null/tagless-mask 6:\n{core}"
 assert re.search(r'\(adt-masks "Rose"\s+\(vmask 0 unboxed\)\)', core), f"expected Rose unboxed:\n{core}"
 assert re.search(r'\(adt-masks "Wrap"\s+\(vmask 0 unboxed\)\)', core), f"expected Wrap unboxed:\n{core}"
 assert re.search(r'\(adt-masks "Tree"\s+\(vmask 0 \(mask 0\)\)\s+\(vmask 1 \(mask 6\)\)\)', core), f"expected Tree mask 0/6:\n{core}"
@@ -1513,5 +1513,146 @@ if "$CHECKER_BIN" "$TMP_DIR/opt_ptr_broken_rec_bad.sdrcore" > "$TMP_DIR/opt_ptr_
     exit 1
 fi
 grep -q 'cyclic inline value layout' "$TMP_DIR/opt_ptr_broken_rec_bad.log"
-echo "PASS [opt_ptr_broken_rec_unbox_lean]: Lean sidra-check verified unboxed Rose/Wrap, boxed Tree (mask 6), boxed WrapOpt (mask 2), boxed BigRec (mask 8), and rejected forged cyclic unboxed WrapOpt"
+echo "PASS [opt_ptr_broken_rec_unbox_lean]: Lean sidra-check verified unboxed Rose/Wrap, nullable List_Rose (tagless-mask 6), boxed Tree (mask 6), boxed WrapOpt (mask 2), boxed BigRec (mask 8), and rejected forged cyclic unboxed WrapOpt"
+
+# Live Lean 4 cross-check for nullable boxed 2-variant ADTs (List/Tree/wide bitmaps + fail-closed negatives)
+cat > "$TMP_DIR/opt_nullable_boxed.sdr" << 'EOF'
+use std.str.intToStr
+data Tree { Leaf, Node(Int, Tree, Tree) }
+data Wide42 {
+    W42Empty,
+    W42Full(
+        String,
+        (Int, Int, Int, Int, Int, Int, Int, Int),
+        (Int, Int, Int, Int, Int, Int, Int, Int),
+        (Int, Int, Int, Int, Int, Int, Int, Int),
+        (Int, Int, Int, Int, Int, Int, Int, Int),
+        (Int, Int, Int, Int, Int, Int, Int, Int),
+        String
+    ),
+}
+data Wide65 {
+    W65Empty,
+    W65Full(
+        String,
+        (Int, Int, Int, Int, Int, Int, Int, Int),
+        (Int, Int, Int, Int, Int, Int, Int, Int),
+        (Int, Int, Int, Int, Int, Int, Int, Int),
+        (Int, Int, Int, Int, Int, Int, Int, Int),
+        (Int, Int, Int, Int, Int, Int, Int, Int),
+        (Int, Int, Int, Int, Int, Int, Int, Int),
+        (Int, Int, Int, Int, Int, Int, Int, Int),
+        (Int, Int, Int, Int, Int, Int),
+        String,
+        String
+    ),
+}
+data WideMixedI32 {
+    WMEmpty,
+    WMFull(
+        String,
+        (Int, Int, Int, Int, Int, Int, Int, Int),
+        (Int, Int, Int, Int, Int, Int, Int, Int),
+        (Int, Int, Int, Int, Int, Int, Int, Int),
+        (Int, Int, Int, Int, Int, Int, Int, Int),
+        (Int, Int, Int, Int, Int, Int, Int),
+        Int32,
+        Int32,
+        String
+    ),
+}
+def sumList(xs: List String): Int = match xs {
+    Nil -> 0,
+    Cons(s, t) -> strLen(s) + sumList(t),
+}
+def sumTree(t: Tree): Int = match t {
+    Leaf -> 0,
+    Node(v, l, r) -> v + sumTree(l) + sumTree(r),
+}
+def sumWide42(w: Wide42): Int = match w {
+    W42Empty -> 0,
+    W42Full(a, _, _, _, _, _, b) -> strLen(a) + strLen(b),
+}
+def sumWide65(w: Wide65): Int = match w {
+    W65Empty -> 0,
+    W65Full(a, _, _, _, _, _, _, _, _, b, c) -> strLen(a) + strLen(b) + strLen(c),
+}
+def sumWideMixed(w: WideMixedI32): Int = match w {
+    WMEmpty -> 0,
+    WMFull(a, _, _, _, _, _, _, _, b) -> strLen(a) + strLen(b),
+}
+def main(): Void = {
+    let z8 = (0, 0, 0, 0, 0, 0, 0, 0);
+    let z7 = (0, 0, 0, 0, 0, 0, 0);
+    let z6 = (0, 0, 0, 0, 0, 0);
+    let xs = Cons("ab", Cons("cde", Nil));
+    let t = Node(10, Node(2, Leaf, Leaf), Node(3, Leaf, Leaf));
+    let c42: Cell Wide42 = cell W42Empty;
+    c42 <- W42Full("head", z8, z8, z8, z8, z8, "tail!");
+    let c65: Cell Wide65 = cell W65Empty;
+    c65 <- W65Full("x", z8, z8, z8, z8, z8, z8, z8, z6, "yy", "zzz");
+    let cMix: Cell WideMixedI32 = cell WMEmpty;
+    cMix <- WMFull("a" + intToStr(123), z8, z8, z8, z8, z7, 0i32, 0i32, "b" + intToStr(4567));
+    if (sumList(xs) + sumTree(t) + sumWide42(@c42) + sumWide65(@c65) + sumWideMixed(@cMix) != 44) panic("nullable boxed mismatch")
+}
+EOF
+"$SIDRA_BIN" --dump-core "$TMP_DIR/opt_nullable_boxed.sdrcore" -o "$TMP_DIR/opt_nullable_boxed" "$TMP_DIR/opt_nullable_boxed.sdr"
+SIDRA_GC_STRESS=1 "$TMP_DIR/opt_nullable_boxed"
+"$CHECKER_BIN" "$TMP_DIR/opt_nullable_boxed.sdrcore"
+python3 - "$TMP_DIR/opt_nullable_boxed.sdrcore" "$TMP_DIR" <<'PYTHON'
+from pathlib import Path
+import re, sys
+
+core = Path(sys.argv[1]).read_text()
+out = Path(sys.argv[2])
+assert re.search(r'\(adt-masks "List_String"\s+\(vmask 0 null\)\s+\(vmask 1 \(tagless-mask 3\)\)\)', core), f"expected List_String null/tagless-mask 3:\n{core}"
+assert re.search(r'\(adt-masks "Tree"\s+\(vmask 0 null\)\s+\(vmask 1 \(tagless-mask 6\)\)\)', core), f"expected Tree null/tagless-mask 6:\n{core}"
+assert re.search(r'\(adt-masks "Wide42"\s+\(vmask 0 null\)\s+\(vmask 1 \(tagless-wide-mask 2199023255553\)\)\)', core), f"expected Wide42 tagless-wide-mask 2199023255553:\n{core}"
+assert re.search(r'\(adt-masks "Wide65"\s+\(vmask 0 null\)\s+\(vmask 1 \(tagless-wide-mask -9223372036854775807 1\)\)\)', core), f"expected Wide65 tagless-wide-mask -9223372036854775807 1:\n{core}"
+assert re.search(r'\(adt-masks "WideMixedI32"\s+\(vmask 0 null\)\s+\(vmask 1 \(tagless-wide-mask 2199023255553\)\)\)', core), f"expected WideMixedI32 tagless-wide-mask 2199023255553 (two Int32 pack into 1 word):\n{core}"
+
+# Negative 1: dropping word-0 String pointer bit (tagless-mask 3 -> 2) must be rejected
+bad1 = core.replace("(tagless-mask 3)", "(tagless-mask 2)", 1)
+assert bad1 != core
+(out / "opt_nullable_bad1.sdrcore").write_text(bad1)
+
+# Negative 2: forging old tagged `(vmask 0 static)` on nullable List_String must be rejected
+bad2 = core.replace("(vmask 0 null)", "(vmask 0 static)", 1)
+assert bad2 != core
+(out / "opt_nullable_bad2.sdrcore").write_text(bad2)
+
+# Negative 3: forging `cstruct` on 2-variant ADT to bypass nullable-boxed check must be rejected
+bad3, n3 = re.subn(
+    r'\(adt-masks "List_String"\s+\(vmask 0 null\)\s+\(vmask 1 \(tagless-mask 3\)\)\)',
+    '(adt-masks cstruct "List_String" (vmask 0 static) (vmask 1 (mask 6)))',
+    core,
+    count=1,
+)
+assert n3 == 1
+(out / "opt_nullable_bad3.sdrcore").write_text(bad3)
+
+# Negative 4: dropping bit 41 from Wide42 wide bitmap must be rejected
+bad4 = core.replace("(tagless-wide-mask 2199023255553)", "(tagless-wide-mask 1)", 1)
+assert bad4 != core
+(out / "opt_nullable_bad4.sdrcore").write_text(bad4)
+
+# Negative 5: replacing Wide42 wide bitmap with tagless-conservative must be rejected
+bad5 = core.replace("(tagless-wide-mask 2199023255553)", "tagless-conservative", 1)
+assert bad5 != core
+(out / "opt_nullable_bad5.sdrcore").write_text(bad5)
+
+# Negative 6: dropping bit 64 (word 1 bit 0) from Wide65 must be rejected
+bad6 = core.replace("(tagless-wide-mask -9223372036854775807 1)", "(tagless-wide-mask -9223372036854775807 0)", 1)
+assert bad6 != core
+(out / "opt_nullable_bad6.sdrcore").write_text(bad6)
+PYTHON
+for i in 1 2 3 4 5 6; do
+    bad="$TMP_DIR/opt_nullable_bad${i}.sdrcore"
+    if "$CHECKER_BIN" "$bad" > "$TMP_DIR/opt_nullable_bad${i}.log" 2>&1; then
+        echo "FAIL [opt_nullable_boxed_neg_${i}]: Lean sidra-check accepted forged mask in $bad" >&2
+        exit 1
+    fi
+done
+grep -q 'invalid cstruct flag' "$TMP_DIR/opt_nullable_bad3.log"
+echo "PASS [opt_nullable_boxed_lean]: Lean sidra-check verified nullable boxed List_String, Tree, Wide42 (bit 0+41), Wide65 (bit 0+63+64), and rejected all 6 forged masks (incl. cstruct bypass & dropped wide bits)"
 echo "PASS [vcg_live_cross_verification]: sidra verify --dump-core <-> Lean sidra-check --verify-vcg cross-checked (positive + fail-closed + violated ensures/divZero/entryInv + T1 local cell + T2 Int64 shift/casts + T3 mutual-rec decreases + Z6b shadowed assume + in-place compiler kernels + mixed verified def)"

@@ -8,7 +8,7 @@ use std.map.{Map, mapNew, mapGet, mapInsert, mapContains, mapRemove, mapLen}
 use std.bytes.{Bytes, bytesNew, bytesLen, bytesPushStr, bytesPushByte, bytesPushBytes, bytesToString}
 use std.str.{intToStr, strJoin, strStartsWith}
 use sys.ffi.{toString as ptrToString}
-use scope_region.{optimizeScopeRegions, regionWordCount, regionMaskFits, regionNodeHeader}
+use scope_region.{optimizeScopeRegions, regionWordCount, regionMaskFits, regionTaglessMaskFits, regionNodeHeader}
 use diag.{diagGetFile, diagSpanLineCol, hexDigitUpperByte}
 use ast.{
     Span, emptySpan, typeToString,
@@ -447,6 +447,60 @@ def unboxedAdtFieldsRec(ty: Type, visiting: List String): Option (List Type) =
 
 pub def unboxedAdtFields(ty: Type): Option (List Type) = unboxedAdtFieldsRec(ty, Nil)
 
+// Tagless nullable boxed representation for 2-variant non-@repr(C) boxed ADTs
+// with exactly one nullary variant (represented as `null`, zero memory deref)
+// and one payload variant stored directly from byte offset 0 without a leading
+// `i32` tag word (e.g. `List a`: `Nil = null`, `Cons` = 24B instead of 32B).
+pub data NullableBoxedSpec {
+    NullableBoxedSpec {
+        nbNullTag: Int,
+        nbPayloadTag: Int,
+        nbPayloadFields: List Type,
+    },
+}
+
+pub def nullableBoxedAdtSpec(ty: Type): Option NullableBoxedSpec =
+    if (!isAdtSidraType(ty)) None
+    else match unboxedAdtSpec(ty) {
+        Some(_) -> None,
+        None -> {
+            let (adtName, typeArgs) = match ty {
+                TyCon(n) -> (n, Nil),
+                TyComp(_, _) -> (tyConName(ty), extractTypeArgs(ty)),
+                _ -> ("", Nil),
+            };
+            match mapGet(@gActiveAdtReg, adtName) {
+                None -> None,
+                Some(ainfo) ->
+                    if (ainfo.isCStruct) None
+                    else match ainfo.variants {
+                        Cons(v0, Cons(v1, Nil)) -> {
+                            let sub = buildPairMap(ainfo.typeParams, typeArgs);
+                            let v0Empty = match v0.fieldTypes { Nil -> true, _ -> false };
+                            let v1Empty = match v1.fieldTypes { Nil -> true, _ -> false };
+                            if (v0Empty && !v1Empty) {
+                                let fs = substTypeList(v1.fieldTypes, sub);
+                                if (any(fs, typeHasTyVar)) None
+                                else Some(NullableBoxedSpec { nbNullTag: v0.tag, nbPayloadTag: v1.tag, nbPayloadFields: fs })
+                            } else if (!v0Empty && v1Empty) {
+                                let fs = substTypeList(v0.fieldTypes, sub);
+                                if (any(fs, typeHasTyVar)) None
+                                else Some(NullableBoxedSpec { nbNullTag: v1.tag, nbPayloadTag: v0.tag, nbPayloadFields: fs })
+                            } else None
+                        },
+                        _ -> None,
+                    },
+            }
+        },
+    }
+
+pub def getNullableBoxedPayloadLayout(nb: NullableBoxedSpec, ptrSize: Int): (String, Int, Int) = {
+    let payTy = formatLlvmStructType(mapValLlvmTypes(nb.nbPayloadFields));
+    let (rawSz, al) = structSizeAndAlignFor(nb.nbPayloadFields, ptrSize);
+    let byteSz = if (rawSz < 8) 8 else rawSz;
+    (payTy, byteSz, al)
+}
+
 pub def isNoscanElemType(ty: Type): Bool = match ty {
     TyVoid -> true,
     TyCon(n) ->
@@ -485,6 +539,11 @@ pub def isGcPointerType(ty: Type): Bool = match ty {
     },
     _ -> false,
 }
+
+// Non-null GC pointer check for runtime handle APIs (`gc_handle_new`) that reserve NULL as invalid.
+// Nullable boxed ADTs (e.g. `List a` where `Nil = null`) are boxed in an 8B cell when pinned.
+pub def isNonNullGcPointerType(ty: Type): Bool =
+    isGcPointerType(ty) && match nullableBoxedAdtSpec(ty) { Some(_) -> false, None -> true }
 
 def unboxedAdtLlvmType(ty: Type): String = match unboxedAdtSpec(ty) {
     Some(spec) ->
@@ -560,7 +619,10 @@ def boxedAdtTag0Fields(ty: Type): Option (List Type) =
                 None -> None,
                 Some(ainfo) -> match findMap(ainfo.variants, (v: VariantInfo) -> if (v.tag == 0) Some(v.fieldTypes) else None) {
                     None -> None,
-                    Some(Nil) -> Some(Nil),
+                    Some(Nil) -> match nullableBoxedAdtSpec(ty) {
+                        Some(nb) if (nb.nbNullTag == 0) -> None,
+                        _ -> Some(Nil),
+                    },
                     Some(fts) -> match @gActiveEscape {
                         None -> None,
                         Some(esc) ->
@@ -624,16 +686,23 @@ def emitBoxedAdtZeroConst(mctx: ModEmitCtx, ty: Type, instFts: List Type): Strin
             mapInsert(mctx.mcConstPool, key, sym);
             let adtName = tyConName(ty);
             let typeArgs = extractTypeArgs(ty);
-            let (_, _, ma) = getAdtStorageLayout(mctx.mcAdtReg, adtName, typeArgs, mctx.mcPtrSize);
             let (_, v0Align) = structSizeAndAlignFor(instFts, mctx.mcPtrSize);
             let payLlvm = formatLlvmStructType(mapValLlvmTypes(instFts));
             let payVal = llvmZeroStructConst(mctx, instFts, 0, listLen(instFts));
-            let alignOut = if (ma >= 8) 8 else if (ma > 4) ma else 4;
-            let (fullTy, fullVal) =
-                if (ma >= 8 && v0Align < 8)
-                    ("{ i32, i32, " + payLlvm + " }", "{ i32 0, i32 0, " + payLlvm + " " + payVal + " }")
-                else
-                    ("{ i32, " + payLlvm + " }", "{ i32 0, " + payLlvm + " " + payVal + " }");
+            let (fullTy, fullVal, alignOut) = match nullableBoxedAdtSpec(ty) {
+                Some(_) -> {
+                    let alOut = if (v0Align >= 8) 8 else if (v0Align > 4) v0Align else 4;
+                    (payLlvm, payVal, alOut)
+                },
+                None -> {
+                    let (_, _, ma) = getAdtStorageLayout(mctx.mcAdtReg, adtName, typeArgs, mctx.mcPtrSize);
+                    let alOut = if (ma >= 8) 8 else if (ma > 4) ma else 4;
+                    if (ma >= 8 && v0Align < 8)
+                        ("{ i32, i32, " + payLlvm + " }", "{ i32 0, i32 0, " + payLlvm + " " + payVal + " }", alOut)
+                    else
+                        ("{ i32, " + payLlvm + " }", "{ i32 0, " + payLlvm + " " + payVal + " }", alOut)
+                },
+            };
             bytesPushStr(mctx.mcStrDecls, sym);
             bytesPushStr(mctx.mcStrDecls, " = private unnamed_addr constant ");
             bytesPushStr(mctx.mcStrDecls, fullTy);
@@ -974,15 +1043,61 @@ pub def initCodegenLayoutContext(prog: CoreProgram): Void = {
     gUnboxMemo <- mapNew()
 }
 
+def formatWideVariantGcMaskSExpr(
+    prefix: String,
+    zeroTag: String,
+    fallbackTag: String,
+    byteSz: Int,
+    fieldTys: List Type,
+    startOff: Int
+): String = {
+    let totalWords = if (byteSz <= 0) 1 else (byteSz + 7) / 8;
+    let bwords = (totalWords + 63) / 64;
+    if (bwords <= 0) fallbackTag
+    else {
+        let bmap: MutArray Int64 = arrayNewZeroed(bwords);
+        let ok = accumWidePtrFields(fieldTys, startOff, bmap, bwords);
+        if (!ok) fallbackTag
+        else if (!any(bmap, w -> w != 0)) zeroTag
+        else {
+            let buf = bytesNew();
+            bytesPushStr(buf, "(" + prefix);
+            let i = cell 0;
+            while (@i < bwords) {
+                let idx = @i;
+                bytesPushStr(buf, " " + intToStr(arrayGet(bmap, idx)));
+                i <- idx + 1
+            };
+            bytesPushStr(buf, ")");
+            bytesToString(buf)
+        }
+    }
+}
+
 pub def computeCodegenVariantGcMaskSExpr(baseName: String, targs: List Type, fieldTys: List Type): String = {
     let adtTy = applyTypeArgs(TyCon(baseName), targs);
     match unboxedAdtFields(adtTy) {
         Some(_) -> "unboxed",
-        None -> match fieldTys {
-            Nil -> "static",
-            _ -> match computeFieldsGcMask64(fieldTys, 8) {
-                Some(m) -> "(mask " + intToStr(m) + ")",
-                None -> "conservative",
+        None -> match nullableBoxedAdtSpec(adtTy) {
+            Some(nb) -> match fieldTys {
+                Nil -> "null",
+                _ -> match computeFieldsGcMask64(fieldTys, 0) {
+                    Some(m) -> "(tagless-mask " + intToStr(m) + ")",
+                    None -> {
+                        let (_, byteSz, _) = getNullableBoxedPayloadLayout(nb, 8);
+                        formatWideVariantGcMaskSExpr("tagless-wide-mask", "(tagless-mask 0)", "tagless-conservative", byteSz, fieldTys, 0)
+                    },
+                },
+            },
+            None -> match fieldTys {
+                Nil -> "static",
+                _ -> match computeFieldsGcMask64(fieldTys, 8) {
+                    Some(m) -> "(mask " + intToStr(m) + ")",
+                    None -> {
+                        let (_, byteSz) = getAdtStorageTypeAndSize(@gActiveAdtReg, baseName, targs, 8);
+                        formatWideVariantGcMaskSExpr("wide-mask", "(mask 0)", "conservative", byteSz, fieldTys, 8)
+                    },
+                },
             },
         },
     }
@@ -1037,19 +1152,20 @@ def regionMaskFields(fields: List Type, family: Type): List Type =
     listMap(fields, (field: Type) -> if (typesEqual(field, family)) TyCon("Int64") else field)
 
 def regionVariantLayouts(
-    variants: List VariantInfo, subst: Map String Type, family: Type, words: Int, recursive: Cell Bool
+    variants: List VariantInfo, subst: Map String Type, family: Type, words: Int, tagless: Bool, recursive: Cell Bool
 ): Option (List RegionVariantLayout) = match variants {
     Nil -> Some(Nil),
     Cons(variant, rest) -> {
         let fields = substTypeList(variant.fieldTypes, subst);
         if (regionHasSelfField(fields, family)) recursive <- true;
+        let startOff = if (tagless) 0 else 8;
         let (nodeWords, mask) = match fields {
             Nil -> (0, Some(0)),
-            _ -> (words, computeFieldsGcMask64(regionMaskFields(fields, family), 8)),
+            _ -> (words, computeFieldsGcMask64(regionMaskFields(fields, family), startOff)),
         };
         let outbound = mask?;
-        if (nodeWords == 0 || regionMaskFits(nodeWords, outbound)) {
-            let layouts = regionVariantLayouts(rest, subst, family, words, recursive)?;
+        if (nodeWords == 0 || (if (tagless) regionTaglessMaskFits(nodeWords, outbound) else regionMaskFits(nodeWords, outbound))) {
+            let layouts = regionVariantLayouts(rest, subst, family, words, tagless, recursive)?;
             Some(Cons(RegionVariantLayout { rvlTag: variant.tag, rvlWords: nodeWords, rvlOutbound: outbound }, layouts))
         } else None
     },
@@ -1064,11 +1180,20 @@ def codegenRegionLayouts(prog: CoreProgram, family: Type, info: AdtInfo): Option
         None -> {
             let args = extractTypeArgs(family);
             if (listLen(args) != listLen(info.typeParams) || typeHasTyVar(family)) None else {
-                let (_, bytes) = getAdtStorageTypeAndSize(prog.coreAdtReg, info.adtName, args, 8);
+                let (tagless, bytes) = match nullableBoxedAdtSpec(family) {
+                    Some(nb) -> {
+                        let (_, bsz, _) = getNullableBoxedPayloadLayout(nb, 8);
+                        (true, bsz)
+                    },
+                    None -> {
+                        let (_, bsz) = getAdtStorageTypeAndSize(prog.coreAdtReg, info.adtName, args, 8);
+                        (false, bsz)
+                    },
+                };
                 if (bytes < 1 || bytes > 320) None else {
                     let recursive = cell false;
                     let layouts = regionVariantLayouts(info.variants, buildPairMap(info.typeParams, args),
-                        family, regionWordCount(bytes), recursive);
+                        family, regionWordCount(bytes), tagless, recursive);
                     if (@recursive) layouts else None
                 }
             }
@@ -1937,6 +2062,35 @@ def dbgEmitUnboxedAdtWithId(
         dbgEmitStructTypeRec(mctx, structId, "sdr_val_adt<" + key + ">", buildUnboxedDbgFieldNames(spec.uaVariants), spec.uaFlatFields, nextActive)
     }
 
+def dbgNullableBoxedFieldNames(mctx: ModEmitCtx, ty: Type, nb: NullableBoxedSpec): List String = {
+    let adtBase = tyConName(ty);
+    if (adtBase == "List") {
+        match nb.nbPayloadFields {
+            Cons(_, Cons(_, Nil)) -> ["head", "tail"],
+            _ -> Nil,
+        }
+    } else match mapGet(mctx.mcAdtReg, adtBase) {
+        Some(ainfo) -> match findMap(ainfo.variants, (v: VariantInfo) -> if (v.tag == nb.nbPayloadTag) v.fieldNames else None) {
+            Some(ns) -> ns,
+            None -> Nil,
+        },
+        None -> Nil,
+    }
+}
+
+def dbgEmitNullableBoxedWithId(
+    mctx: ModEmitCtx,
+    ty: Type,
+    key: String,
+    structId: Int,
+    nb: NullableBoxedSpec,
+    nextActive: List String
+): Void = {
+    let nbName = "sdr_nullable_adt<" + key + "|" + intToStr(nb.nbNullTag) + "|" + intToStr(nb.nbPayloadTag) + ">";
+    let fnames = dbgNullableBoxedFieldNames(mctx, ty, nb);
+    dbgEmitStructTypeRec(mctx, structId, nbName, fnames, nb.nbPayloadFields, nextActive)
+}
+
 def dbgResolveDeferredWalk(
     mctx: ModEmitCtx,
     ty: Type,
@@ -1964,7 +2118,18 @@ def dbgResolveDeferredWalk(
                             dbgEmitUnboxedAdtWithId(mctx, ty, key, structId, spec, nextActive)
                         }
                     },
-                    None -> (),
+                    None -> match nullableBoxedAdtSpec(ty) {
+                        Some(nb) -> {
+                            let adtBase = tyConName(ty);
+                            let isRec = isRecursiveAdt(mctx.mcEscape, adtBase);
+                            if (!isRec || !contains(activeRecAdts, adtBase)) {
+                                let _ = mapRemove(mctx.mcDbgDeferredTypes, key);
+                                let nextActive = if (isRec) Cons(adtBase, activeRecAdts) else activeRecAdts;
+                                dbgEmitNullableBoxedWithId(mctx, ty, key, structId, nb, nextActive)
+                            }
+                        },
+                        None -> (),
+                    },
                 },
                 None -> match ty {
                     TyTuple(elems) ->
@@ -1981,7 +2146,16 @@ def dbgResolveDeferredWalk(
                                     forEach(spec.uaFlatFields, ft -> dbgResolveDeferredWalk(mctx, ft, nextActive, seen))
                                 }
                             },
-                            None -> (),
+                            None -> match nullableBoxedAdtSpec(ty) {
+                                Some(nb) -> {
+                                    let isRec = isRecursiveAdt(mctx.mcEscape, base);
+                                    if (!isRec || !contains(activeRecAdts, base)) {
+                                        let nextActive = if (isRec) Cons(base, activeRecAdts) else activeRecAdts;
+                                        forEach(nb.nbPayloadFields, ft -> dbgResolveDeferredWalk(mctx, ft, nextActive, seen))
+                                    }
+                                },
+                                None -> (),
+                            },
                         }
                     },
                     TyCon(n) -> match unboxedAdtSpec(ty) {
@@ -1992,7 +2166,16 @@ def dbgResolveDeferredWalk(
                                 forEach(spec.uaFlatFields, ft -> dbgResolveDeferredWalk(mctx, ft, nextActive, seen))
                             }
                         },
-                        None -> (),
+                        None -> match nullableBoxedAdtSpec(ty) {
+                            Some(nb) -> {
+                                let isRec = isRecursiveAdt(mctx.mcEscape, n);
+                                if (!isRec || !contains(activeRecAdts, n)) {
+                                    let nextActive = if (isRec) Cons(n, activeRecAdts) else activeRecAdts;
+                                    forEach(nb.nbPayloadFields, ft -> dbgResolveDeferredWalk(mctx, ft, nextActive, seen))
+                                }
+                            },
+                            None -> (),
+                        },
                     },
                     _ -> (),
                 },
@@ -2113,13 +2296,33 @@ def dbgTypeForAdtOrOpaqueRec(mctx: ModEmitCtx, ty: Type, key: String, ptrBits: I
                 let ptrId = dbgAllocId(mctx);
                 mapInsert(mctx.mcDbgTypeCache, key, ptrId);
                 let structId = dbgAllocId(mctx);
-                let adtBase = tyConName(ty);
-                let targs = extractTypeArgs(ty);
-                let (_, _, maxAlign) = getAdtStorageLayout(mctx.mcAdtReg, adtBase, targs, mctx.mcPtrSize);
-                let payTy = if (maxAlign >= 8) TyCon("Int64") else TyCon("Int32");
-                dbgEmitStructTypeRec(mctx, structId, "sdr_adt<" + key + ">", ["tag", "payload"], [TyCon("Int32"), payTy], activeRecAdts);
-                dbgEmitNode(mctx, ptrId, "!DIDerivedType(tag: DW_TAG_pointer_type, baseType: !" + intToStr(structId) + ", size: " + intToStr(ptrBits) + ")");
-                ptrId
+                match nullableBoxedAdtSpec(ty) {
+                    Some(nb) -> {
+                        let adtBase = tyConName(ty);
+                        let isRec = isRecursiveAdt(mctx.mcEscape, adtBase);
+                        dbgEmitNode(mctx, ptrId, "!DIDerivedType(tag: DW_TAG_pointer_type, baseType: !" + intToStr(structId) + ", size: " + intToStr(ptrBits) + ")");
+                        if (isRec && contains(activeRecAdts, adtBase)) {
+                            let nbName = "sdr_nullable_adt<" + key + "|" + intToStr(nb.nbNullTag) + "|" + intToStr(nb.nbPayloadTag) + ">";
+                            let (_, byteSz, _) = getNullableBoxedPayloadLayout(nb, mctx.mcPtrSize);
+                            mapInsert(mctx.mcDbgDeferredTypes, key, (structId, nbName, byteSz));
+                            vecPush(mctx.mcDbgDeferredOrder, key);
+                            ptrId
+                        } else {
+                            let nextActive = if (isRec) Cons(adtBase, activeRecAdts) else activeRecAdts;
+                            dbgEmitNullableBoxedWithId(mctx, ty, key, structId, nb, nextActive);
+                            ptrId
+                        }
+                    },
+                    None -> {
+                        let adtBase = tyConName(ty);
+                        let targs = extractTypeArgs(ty);
+                        let (_, _, maxAlign) = getAdtStorageLayout(mctx.mcAdtReg, adtBase, targs, mctx.mcPtrSize);
+                        let payTy = if (maxAlign >= 8) TyCon("Int64") else TyCon("Int32");
+                        dbgEmitStructTypeRec(mctx, structId, "sdr_adt<" + key + ">", ["tag", "payload"], [TyCon("Int32"), payTy], activeRecAdts);
+                        dbgEmitNode(mctx, ptrId, "!DIDerivedType(tag: DW_TAG_pointer_type, baseType: !" + intToStr(structId) + ", size: " + intToStr(ptrBits) + ")");
+                        ptrId
+                    },
+                }
             } else {
                 dbgOpaquePtr(mctx, key, ptrBits)
             },
