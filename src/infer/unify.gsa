@@ -8,7 +8,8 @@ use std.control.{Foldable, forEach, foldl, tryForEach, tryMap}
 use std.vec.{Vec, vecNew, vecPush}
 use std.map.{Map, mapNew, mapGet, mapInsert, mapContains}
 use std.str.{intToStr, strJoin, strStartsWith, strContains}
-use std.path.pathJoin
+use std.buf.{bufNew, bufPushStr, bufToString}
+use std.path.{pathJoin, pathDirname, pathBasename}
 use sys.env.getEnv
 use ast.{
     Span,
@@ -484,6 +485,9 @@ def pickExpandedMode(ctx: InferCtx, fixedModeOpt: Option Type): Type = match fix
 def stripStdMapPrefix(name: String): String =
     if (strStartsWith(name, "std.map.")) strSlice(name, 8, strLen(name)) else name
 
+extern "gs_sys_realpath" def c_unify_realpath(path: String): Option Ptr
+extern "free" def c_unify_free(p: Ptr): Void
+
 def normalizePathSlashes(p: String): String = {
     let n = strLen(p);
     let hasBs = cell false;
@@ -505,6 +509,36 @@ def normalizePathSlashes(p: String): String = {
     }
 }
 
+def realpathOptStr(p: String): Option String = match c_unify_realpath(p) {
+    Some(rp) -> {
+        let b = bufNew();
+        bufPushStr(b, ptrToString(rp));
+        let res = bufToString(b);
+        c_unify_free(rp);
+        Some(res)
+    },
+    None -> None,
+}
+
+def resolveUnifyRealPathRec(p: String): String = match realpathOptStr(p) {
+    Some(res) -> res,
+    None -> {
+        let parent = pathDirname(p);
+        let base = pathBasename(p);
+        if (parent == "." && p != ".") {
+            match realpathOptStr(".") {
+                Some(cwd) -> pathJoin(cwd, base),
+                None -> p,
+            }
+        } else if (parent != p && parent != "" && parent != "." && parent != "/") {
+            pathJoin(resolveUnifyRealPathRec(parent), base)
+        } else p
+    },
+}
+
+def canonicalUnifyPath(p: String): String =
+    normalizePathSlashes(resolveUnifyRealPathRec(p))
+
 def cachedPkgPrefix(): String = {
     let homeDir = match getEnv("GEISHA_HOME") {
         Some(h) if (strLen(h) > 0) -> h,
@@ -519,14 +553,14 @@ def cachedPkgPrefix(): String = {
             },
         },
     };
-    let norm = normalizePathSlashes(pathJoin(homeDir, "cache/p"));
+    let norm = canonicalUnifyPath(pathJoin(homeDir, "cache/p"));
     if (strLen(norm) > 0 && strByteAt(norm, strLen(norm) - 1) == 47) norm else norm + "/"
 }
 
 def isBuiltinSpan(sp: Span): Bool = match diagGetFile(sp.fileId) {
     Some(sf) ->
         strStartsWith(sf.sfPath, "<builtin>/")
-        || strStartsWith(normalizePathSlashes(sf.sfPath), cachedPkgPrefix()),
+        || strStartsWith(canonicalUnifyPath(sf.sfPath), cachedPkgPrefix()),
     None -> false,
 }
 
@@ -539,30 +573,35 @@ pub def warnDeprecatedOnce(ctx: InferCtx, sp: Span, key: String, msg: String, hi
         }
     }
 
-pub def expandTypeWithMode(ctx: InferCtx, ty: Type, visiting: List String, sp: Span, fixedModeOpt: Option Type): Result Type String = match ty {
+def unsealBuiltinInt(ty: Type): Type = match ty {
+    TyCon("$builtin.Int") -> TyCon("Int"),
+    _ -> mapChildren(ty, unsealBuiltinInt),
+}
+
+def expandTypeWithModeRec(ctx: InferCtx, ty: Type, visiting: List String, sp: Span, fixedModeOpt: Option Type): Result Type String = match ty {
     TyVoid -> Ok(TyVoid),
     TyVar(_) -> Ok(ty),
     TyCon(name) -> match mapGet(ctx.aliasReg, name) {
         None ->
-            if (name == "Int64") Ok(TyCon("Int"))
+            if (name == "Int64") Ok(TyCon("$builtin.Int"))
             else if (mapContains(ctx.modeAdtSet, name)) {
                 Ok(TyComp(TyCon(name), pickExpandedMode(ctx, fixedModeOpt)))
             } else Ok(ty),
         Some((params, target)) ->
             if (listLen(params) != 0) Err(typeErr(sp, "Type alias '" + name + "' expects arguments"))
             else if (listContainsStr(visiting, name)) Err(typeErr(sp, "Cyclic type alias involving '" + name + "'"))
-            else expandTypeWithMode(ctx, target, Cons(name, visiting), sp, fixedModeOpt),
+            else expandTypeWithModeRec(ctx, target, Cons(name, visiting), sp, fixedModeOpt),
     },
     TyArr(m, ps, r) -> {
         let em = match m {
             TyVoid -> pickExpandedMode(ctx, fixedModeOpt),
-            _ -> expandTypeWithMode(ctx, m, visiting, sp, fixedModeOpt)?,
+            _ -> expandTypeWithModeRec(ctx, m, visiting, sp, fixedModeOpt)?,
         };
-        let eps = expandTypeListWithMode(ctx, ps, visiting, sp, fixedModeOpt)?;
-        let er = expandTypeWithMode(ctx, r, visiting, sp, fixedModeOpt)?;
+        let eps = expandTypeListWithModeRec(ctx, ps, visiting, sp, fixedModeOpt)?;
+        let er = expandTypeWithModeRec(ctx, r, visiting, sp, fixedModeOpt)?;
         Ok(TyArr(em, eps, er))
     },
-    TyTuple(es) -> Ok(TyTuple(expandTypeListWithMode(ctx, es, visiting, sp, fixedModeOpt)?)),
+    TyTuple(es) -> Ok(TyTuple(expandTypeListWithModeRec(ctx, es, visiting, sp, fixedModeOpt)?)),
     TyComp(_, _) -> {
         let args = cell Nil;
         let curr = cell ty;
@@ -570,7 +609,7 @@ pub def expandTypeWithMode(ctx: InferCtx, ty: Type, visiting: List String, sp: S
         while (@unwrapping) {
             match @curr {
                 TyComp(base, arg) -> {
-                    let ea = expandTypeWithMode(ctx, arg, visiting, sp, fixedModeOpt)?;
+                    let ea = expandTypeWithModeRec(ctx, arg, visiting, sp, fixedModeOpt)?;
                     args <- Cons(ea, @args);
                     curr <- base
                 },
@@ -589,7 +628,7 @@ pub def expandTypeWithMode(ctx: InferCtx, ty: Type, visiting: List String, sp: S
                     } else {
                         let sub = buildPairMap(params, argList);
                         let applied = applyExplicitSubst(target, sub);
-                        expandTypeWithMode(ctx, applied, Cons(name, visiting), sp, fixedModeOpt)
+                        expandTypeWithModeRec(ctx, applied, Cons(name, visiting), sp, fixedModeOpt)
                     },
                 None ->
                     if (mapContains(ctx.modeAdtSet, name)) {
@@ -607,33 +646,46 @@ pub def expandTypeWithMode(ctx: InferCtx, ty: Type, visiting: List String, sp: S
                             Err(typeErr(sp, "Type 'Simd' expects 2 type arguments (lane marker and element type)"))
                         } else {
                             let comp = composeTypes(Cons(TyCon("Simd"), argList));
-                            validateSimdAppIfConcrete(comp, sp)?;
+                            validateSimdAppIfConcrete(unsealBuiltinInt(comp), sp)?;
                             Ok(comp)
                         }
                     } else {
-                        let eh = expandTypeWithMode(ctx, head, visiting, sp, fixedModeOpt)?;
+                        let eh = expandTypeWithModeRec(ctx, head, visiting, sp, fixedModeOpt)?;
                         Ok(composeTypes(Cons(eh, argList)))
                     },
             },
             _ -> {
-                let eh = expandTypeWithMode(ctx, head, visiting, sp, fixedModeOpt)?;
+                let eh = expandTypeWithModeRec(ctx, head, visiting, sp, fixedModeOpt)?;
                 Ok(composeTypes(Cons(eh, argList)))
             },
         }
     },
 }
 
-def expandTypeListWithMode(ctx: InferCtx, ts: List Type, visiting: List String, sp: Span, fixedModeOpt: Option Type): Result (List Type) String = match ts {
+def expandTypeListWithModeRec(ctx: InferCtx, ts: List Type, visiting: List String, sp: Span, fixedModeOpt: Option Type): Result (List Type) String = match ts {
     Nil -> Ok(Nil),
     Cons(h, t) -> {
-        let eh = expandTypeWithMode(ctx, h, visiting, sp, fixedModeOpt)?;
-        let et = expandTypeListWithMode(ctx, t, visiting, sp, fixedModeOpt)?;
+        let eh = expandTypeWithModeRec(ctx, h, visiting, sp, fixedModeOpt)?;
+        let et = expandTypeListWithModeRec(ctx, t, visiting, sp, fixedModeOpt)?;
         Ok(Cons(eh, et))
     },
 }
 
-pub def expandTypeListInner(ctx: InferCtx, ts: List Type, visiting: List String, sp: Span): Result (List Type) String =
-    expandTypeListWithMode(ctx, ts, visiting, sp, None)
+pub def expandTypeWithMode(ctx: InferCtx, ty: Type, visiting: List String, sp: Span, fixedModeOpt: Option Type): Result Type String = {
+    let res = expandTypeWithModeRec(ctx, ty, visiting, sp, fixedModeOpt)?;
+    match visiting {
+        Nil -> Ok(unsealBuiltinInt(res)),
+        _ -> Ok(res),
+    }
+}
+
+pub def expandTypeListInner(ctx: InferCtx, ts: List Type, visiting: List String, sp: Span): Result (List Type) String = {
+    let res = expandTypeListWithModeRec(ctx, ts, visiting, sp, None)?;
+    match visiting {
+        Nil -> Ok(listMap(res, unsealBuiltinInt)),
+        _ -> Ok(res),
+    }
+}
 
 pub def expandType(ctx: InferCtx, ty: Type, sp: Span): Result Type String =
     expandTypeWithMode(ctx, ty, Nil, sp, None)

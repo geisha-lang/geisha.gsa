@@ -2985,19 +2985,30 @@ if "$GEISHA_BIN" check "$TMP_DIR/t34b_i64_not_i32.gsa" >/dev/null 2>&1; then
 fi
 
 # Astra PR #119 regressions:
-# (a) Entry `type Int = Bool` must not capture built-in `Int64` in another module
+# (a) Entry `type Int = Bool` must not capture built-in `Int64` (direct or via generic alias) in another module
 SHADOW_I64_DIR="$TMP_DIR/t34b_int_shadow_mod"
 mkdir -p "$SHADOW_I64_DIR"
 cat > "$SHADOW_I64_DIR/library.gsa" << 'EOF'
+pub type Identity a = a
 pub def isTen(x: Int64): Bool = x == 10i64
+pub def keep(v: Identity Int64): Identity Int64 = v
 EOF
 cat > "$SHADOW_I64_DIR/main.gsa" << 'EOF'
-use library.isTen
+use library.{isTen, keep}
 type Int = Bool
-def main(): Void = printLn(if (isTen(10i64)) "pass" else "fail")
+def main(): Void = printLn(if (isTen(keep(10i64))) "pass" else "fail")
 EOF
 "$GEISHA_BIN" --src-root "$SHADOW_I64_DIR" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/t34b_int_shadow$EXE_EXT" "$SHADOW_I64_DIR/main.gsa"
 assert_eq "int64_not_captured_by_user_type_int" "pass" "$("$TMP_DIR/t34b_int_shadow$EXE_EXT")"
+cat > "$SHADOW_I64_DIR/main_bad.gsa" << 'EOF'
+use library.keep
+type Int = Bool
+def main(): Void = { let _ = keep(true); () }
+EOF
+if "$GEISHA_BIN" check --src-root "$SHADOW_I64_DIR" "$SHADOW_I64_DIR/main_bad.gsa" >/dev/null 2>&1; then
+    echo "FAIL [int64_generic_alias_reject_bool]: expected keep(true) to fail when entry defines type Int = Bool" >&2
+    exit 1
+fi
 
 # (b) Local/top-level shadowed `intToI64` must not trigger deprecation warning
 cat > "$TMP_DIR/t34b_shadow_inttoi64.gsa" << 'EOF'
@@ -3013,7 +3024,8 @@ if echo "$T34B_SHDW_CHK" | grep -q "warning\[deprecated\]"; then
     exit 1
 fi
 
-# (c) User directory named `cache/p/local` must NOT suppress deprecation warnings
+# (c) User directory named `cache/p/local` & `..` traversal out of GEISHA_HOME/cache/p still warn;
+#     symlink / relative GEISHA_HOME still suppress cached package warnings
 mkdir -p "$TMP_DIR/cache/p/local"
 cat > "$TMP_DIR/cache/p/local/warn.gsa" << 'EOF'
 def main(): Void = { let _ = bitNot64(1); () }
@@ -3021,6 +3033,37 @@ EOF
 T34B_CACHEP_CHK=$("$GEISHA_BIN" check "$TMP_DIR/cache/p/local/warn.gsa" 2>&1)
 if ! echo "$T34B_CACHEP_CHK" | grep -q "'bitNot64' is deprecated"; then
     echo "FAIL [local_cache_p_still_warns]: user file under cache/p/local must still warn, got: $T34B_CACHEP_CHK" >&2
+    exit 1
+fi
+T34B_HOME_REAL="$TMP_DIR/t34b_ghome_real"
+mkdir -p "$T34B_HOME_REAL/cache/p/dep-0.1.0-abc/src" "$TMP_DIR/t34b_user_proj"
+cat > "$T34B_HOME_REAL/cache/p/dep-0.1.0-abc/src/dep.gsa" << 'EOF'
+pub def oldDep(): Int = bitNot64(1)
+EOF
+cat > "$TMP_DIR/t34b_user_proj/main.gsa" << 'EOF'
+use dep.oldDep
+def main(): Void = { let _ = oldDep(); () }
+EOF
+cat > "$TMP_DIR/t34b_user_proj/local_warn.gsa" << 'EOF'
+def main(): Void = { let _ = bitNot64(1); () }
+EOF
+if [ -z "$EXE_EXT" ]; then
+    ln -s "$T34B_HOME_REAL" "$TMP_DIR/t34b_ghome_link"
+    T34B_LINK_CHK=$(GEISHA_HOME="$TMP_DIR/t34b_ghome_link" "$GEISHA_BIN" check --pkg "dep=$T34B_HOME_REAL/cache/p/dep-0.1.0-abc/src" "$TMP_DIR/t34b_user_proj/main.gsa" 2>&1)
+    if echo "$T34B_LINK_CHK" | grep -q "warning\[deprecated\]"; then
+        echo "FAIL [geisha_home_symlink_cache_suppress]: symlink GEISHA_HOME should suppress cached dep warning, got: $T34B_LINK_CHK" >&2
+        exit 1
+    fi
+fi
+T34B_ABS_BIN="$(cd "$(dirname "$GEISHA_BIN")" && pwd)/$(basename "$GEISHA_BIN")"
+T34B_REL_CHK=$(cd "$TMP_DIR" && GEISHA_HOME="t34b_ghome_real" "$T34B_ABS_BIN" check --pkg "dep=$T34B_HOME_REAL/cache/p/dep-0.1.0-abc/src" "$TMP_DIR/t34b_user_proj/main.gsa" 2>&1)
+if echo "$T34B_REL_CHK" | grep -q "warning\[deprecated\]"; then
+    echo "FAIL [geisha_home_relative_cache_suppress]: relative GEISHA_HOME should suppress cached dep warning, got: $T34B_REL_CHK" >&2
+    exit 1
+fi
+T34B_DOTDOT_CHK=$(GEISHA_HOME="$T34B_HOME_REAL" "$GEISHA_BIN" check "$T34B_HOME_REAL/cache/p/../../../t34b_user_proj/local_warn.gsa" 2>&1)
+if ! echo "$T34B_DOTDOT_CHK" | grep -q "'bitNot64' is deprecated"; then
+    echo "FAIL [cache_p_dotdot_escape_still_warns]: user file reached via cache/p/../../.. must still warn, got: $T34B_DOTDOT_CHK" >&2
     exit 1
 fi
 PASS=$((PASS + 1))
