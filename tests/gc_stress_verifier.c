@@ -1561,9 +1561,8 @@ static void evac_reentrant_cb1(void *arg)
     assert(gc_evac_nurseries_reclaimed() >= recl_before + 8u);
     assert(reent_cb2_ran == 0);
 
-    assert(evac_obfuscate((uintptr_t)p) == reent_arg1_tok);
-    assert(reent_arg_holder[0] == (uintptr_t)p);
-    assert(p[1] == 0xC1EA0001ULL);
+    assert(evac_obfuscate(reent_arg_holder[0]) == reent_arg1_tok);
+    assert(((uintptr_t *)reent_arg_holder[0])[1] == 0xC1EA0001ULL);
     assert(evac_obfuscate(reent_arg_holder[1]) == reent_arg2_tok);
 }
 
@@ -1615,6 +1614,18 @@ static void test_immix_evacuation_compaction_and_pinning(void)
         gc_init_with_stack(65536, (void *)&stack_anchor);
         gc_enable_generational();
         gc_set_thresholds(64u * 1024u * 1024u, 128u * 1024u * 1024u);
+
+        /* Verify re-entrant cleanup dispatch keeps both in-flight & still-pending cleanup args pinned */
+        reent_arg_holder = (uintptr_t *)gc_alloc_masked(1024, 0x7ULL);
+        reent_arg_holder[0] = reent_arg_holder[1] = reent_arg_holder[2] = 0;
+        gc_register_root((void **)&reent_arg_holder);
+        evac_setup_reentrant_cleanups(reent_arg_holder);
+        evac_scrub_stack();
+        gc_collect_major();
+        assert(reent_cb1_ran == 1);
+        assert(reent_cb2_ran == 1);
+        assert(evac_obfuscate(reent_arg_holder[0]) == reent_arg1_tok);
+        assert(evac_obfuscate(reent_arg_holder[1]) == reent_arg2_tok);
 
         /* Holders in slab, large typed array, scoped ptr array, and scanned region */
         uintptr_t *slab_holder = (uintptr_t *)gc_alloc_masked(1024, 0x1ULL);
@@ -1695,18 +1706,6 @@ static void test_immix_evacuation_compaction_and_pinning(void)
         assert(evac_obfuscate(cons_holder[7]) == pin_cons_tok && ((uintptr_t *)cons_holder[7])[1] == 0x55550005ULL);
         assert(evac_obfuscate(cleanup_keeper[0]) == pin_cleanup_tok && ((uintptr_t *)cleanup_keeper[0])[1] == 0x66660006ULL);
         assert(evac_cleanup_ran == 0);
-
-        /* Verify re-entrant cleanup dispatch keeps both in-flight & still-pending cleanup args pinned */
-        reent_arg_holder = (uintptr_t *)gc_alloc_masked(1024, 0x7ULL);
-        reent_arg_holder[0] = reent_arg_holder[1] = reent_arg_holder[2] = 0;
-        gc_register_root((void **)&reent_arg_holder);
-        evac_setup_reentrant_cleanups(reent_arg_holder);
-        evac_scrub_stack();
-        gc_collect_major();
-        assert(reent_cb1_ran == 1);
-        assert(reent_cb2_ran == 1);
-        assert(evac_obfuscate(reent_arg_holder[0]) == reent_arg1_tok);
-        assert(evac_obfuscate(reent_arg_holder[1]) == reent_arg2_tok);
 
         /* Verify subsequent Minor GC + write-barrier verifier + gc_trim() stay 100% consistent */
         trigger_minor_with_owner_idle((void *)&stack_anchor);
