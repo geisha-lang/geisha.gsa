@@ -17545,6 +17545,55 @@ if ! printf '%s' "$T74_GLOB_CHK" | grep -q "t74_glob_warn\.sdr:1:.*warning\[depr
     exit 1
 fi
 
+# Regression: local `myapp/src/std/conc.sdr` defining `pub data Task { MyTask(Int) }` must NOT be overwritten
+# by built-in concurrency type registration.
+mkdir -p "$TMP_DIR/t74_myapp3/src/std"
+cat > "$TMP_DIR/t74_myapp3/sidra.toml" << 'EOF'
+[package]
+name = "myapp3"
+version = "0.1.0"
+EOF
+cat > "$TMP_DIR/t74_myapp3/src/std/conc.sdr" << 'EOF'
+pub data Task { MyTask(Int) }
+pub def make(): Task = MyTask(17)
+EOF
+cat > "$TMP_DIR/t74_myapp3/src/main.sdr" << 'EOF'
+use myapp3.std.conc.{Task, MyTask, make}
+def unwrap(t: Task): Int = match t { MyTask(n) -> n }
+def main(): Void = { let _ = unwrap(make()); () }
+EOF
+T74_MYAPP3_CHK="$(cd "$TMP_DIR/t74_myapp3" && "$T74_SIDRA_ABS" check 2>&1)"
+if printf '%s' "$T74_MYAPP3_CHK" | grep -q "warning\|error"; then
+    echo "FAIL [stage7_local_std_conc_task]: local myapp3.std.conc.Task collided with builtin:\n$T74_MYAPP3_CHK" >&2
+    exit 1
+fi
+
+# Regression: check_no_extern_in_std lexical scanner must catch block-commented & same-line externs while ignoring comments/strings
+python3 - <<'PY'
+import sys, tempfile
+from pathlib import Path
+sys.path.insert(0, "scripts")
+import check_agent_docs, gen_stdlib
+orig = gen_stdlib.STDLIB_DIR
+with tempfile.TemporaryDirectory() as td:
+    sdir = Path(td) / "std"
+    sdir.mkdir()
+    (sdir / "cases.sdr").write_text(
+        '/* doc example:\nextern "ignored" def nope(): Void\n*/\n'
+        'pub def s(): String = "extern inside string"\n'
+        'pub /* public binding */ extern "abs" def magnitude(x: Int32): Int32\n'
+        'pub def ok(): Int = 1; extern "labs" def labs64(x: Int): Int\n',
+        encoding="utf-8",
+    )
+    gen_stdlib.STDLIB_DIR = Path(td)
+    errs = []
+    try:
+        check_agent_docs.check_no_extern_in_std(errs)
+    finally:
+        gen_stdlib.STDLIB_DIR = orig
+    assert len(errs) == 2 and ":5:" in errs[0] and ":6:" in errs[1], f"unexpected errors: {errs}"
+PY
+
 # Regression: removeFile must reject empty directories on all platforms (returning Err and preserving directory)
 mkdir -p "$TMP_DIR/t74_empty_dir_keep"
 cat > "$TMP_DIR/t74_rmfile_dir.sdr" << 'EOF'

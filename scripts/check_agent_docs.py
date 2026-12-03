@@ -140,13 +140,65 @@ def check_stdlib_opaque(errors: list[str]) -> None:
                 )
 
 
+def _iter_sidra_ident_tokens(text: str):
+    """Lexical scanner mirroring src/lexer.sdr: yields (lineno, word) outside comments & string/char literals."""
+    i = 0
+    n = len(text)
+    lineno = 1
+    if text.startswith("#!"):
+        nl = text.find("\n")
+        i = n if nl < 0 else nl
+    while i < n:
+        ch = text[i]
+        if ch == "\n":
+            lineno += 1
+            i += 1
+        elif ch == "/" and i + 1 < n and text[i + 1] == "/":
+            i += 2
+            while i < n and text[i] != "\n":
+                i += 1
+        elif ch == "/" and i + 1 < n and text[i + 1] == "*":
+            i += 2
+            while i + 1 < n:
+                if text[i] == "\n":
+                    lineno += 1
+                if text[i] == "*" and text[i + 1] == "/":
+                    i += 2
+                    break
+                i += 1
+            else:
+                i = n
+        elif ch == '"' or ch == "'":
+            quote = ch
+            i += 1
+            while i < n:
+                c = text[i]
+                if c == "\\" and i + 1 < n:
+                    if text[i + 1] == "\n":
+                        lineno += 1
+                    i += 2
+                elif c == quote:
+                    i += 1
+                    break
+                else:
+                    if c == "\n":
+                        lineno += 1
+                    i += 1
+        elif ch.isalpha() or ch == "_":
+            start = i
+            i += 1
+            while i < n and (text[i].isalnum() or text[i] == "_"):
+                i += 1
+            yield lineno, text[start:i]
+        else:
+            i += 1
+
+
 def check_no_extern_in_std(errors: list[str]) -> None:
-    extern_decl_re = re.compile(r"^\s*(?:(?:pub|@\w+(?:\([^)]*\))?)\s+)*extern\b")
     for path in sorted((gen_stdlib.STDLIB_DIR / "std").glob("*.sdr")):
         text = path.read_text(encoding="utf-8")
-        for lineno, line in enumerate(text.splitlines(), 1):
-            code = re.sub(r"//.*", "", line)
-            if extern_decl_re.match(code):
+        for lineno, word in _iter_sidra_ident_tokens(text):
+            if word == "extern":
                 rel = path.relative_to(ROOT).as_posix() if path.is_relative_to(ROOT) else path.as_posix()
                 errors.append(
                     f"{rel}:{lineno}: `extern` declaration forbidden in portable `std.*`; "
