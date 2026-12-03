@@ -2255,7 +2255,10 @@ __attribute__((noinline)) static void atexit_stage_deep_old_box(uintptr_t *root)
 
     uintptr_t ch = (uintptr_t)old_box;
     for (size_t i = 0; i < 40000u; ++i) {
-        uintptr_t *n = (uintptr_t *)gc_alloc_masked(64, 0x1ULL);
+        /* Make direct parent (i == 0) a conservative object so concurrent workers always defer
+         * scanning it until Final Remark, guaranteeing old_box stays WHITE regardless of worker
+         * scheduling before exit(0). */
+        uintptr_t *n = (uintptr_t *)((i == 0u) ? gc_alloc(64) : gc_alloc_masked(64, 0x1ULL));
         n[0] = ch;
         n[1] = 0x44000000ULL + i;
         ch = (uintptr_t)n;
