@@ -144,7 +144,7 @@ pub data User : Eq, Ord {
     age: Int,
 }
 // Or bodyless instance for a Generic-derived concept:
-pub instance Eq User
+instance Eq User
 
 // Structural Generic deriving (types & helpers live in `std.generic`, auto-loaded for `data T : C` / bodyless `instance C T`)
 // uses compile-time phantom labels (`KnownLabel l`) with `Unit`, `Prod a b`, `Sum a b`, `Field l a`, and `Ctor l a`:
@@ -167,21 +167,23 @@ pub type StrPair = (String, String)
 ### Concepts & Instances (Typeclasses)
 ```geisha
 pub concept Greet a {
-    greet: a -> String,
+    def greet(x: a): String,
     def greetLoud(x: a): String = greet(x) + "!"   // default method (inherited or overridden)
 }
 
-pub instance Greet String {
+instance Greet String {
     def greet(s: String): String = "hello, " + s
     // greetLoud is synthesized automatically unless overridden
 }
 
-// Constrained polymorphic function & superclass concept (unified prefix `=>`; annotate param & return types)
-pub concept (Eq a) => Ord a { compare: (a, a) -> Int }
+// Constrained polymorphic function & superclass concept (canonical prefix `=>`; annotate param & return types)
+pub concept (Eq a) => Ord a { def compare(a: a, b: a): Int }
 pub def (Eq a) => same(x: a, y: a): Bool = x == y
 pub def (Eq k, Hash k) => lookupOr(m: Map k v, key: k, fallback: v): v = ...
 // Multi-param concepts support functional dependencies (`| a b -> c`)
+// Canonical `Eq` method is `def (==)(a, b)` (legacy `def eq` and bare `eq(a, b)` are deprecated and warn)
 ```
+- **Single canonical syntax**: prefix `=>` everywhere (`def (C) => ...`, `concept (C) => ...`, `instance (C) => ...`), `def name(x: T): R` for concept methods, bare `instance` (no `pub` — instances are always globally coherent), and `def (==)` for `Eq`. Legacy `pub instance`, postfix `: C =>` / `: forall`, separate forward type declarations, `concept Sub : Super`, field-style concept methods (`foo: a -> b`), and `def eq` in `instance Eq` are deprecated and emit `warning[deprecated]`. Hidden arithmetic/bitwise method aliases (`add`, `sub`, `mul`, `bitAnd`, etc.) are removed; use operator method names (`def (+)`, `def (&)`, etc.) directly.
 - Arithmetic/comparison/bitwise operators are backed by open Concepts (`Add`, `Sub`, `Mul`, `Div`, `Eq`, `Ord`, etc.). Note: IEEE `==` on `Float`/`Float32` returns `false` for `NaN == NaN`, whereas `Ord` 3-way `compare` defines a consistent antisymmetric total order (`-inf < finite < +inf < NaN`, with `compare(NaN, NaN) == 0`) so container `Ord` instances (`Option`, `Result`, `List`, `Vec`) remain strictly transitive and antisymmetric.
 - **Default Methods**: Concepts may provide default method bodies (`def method(x: a): Ret = ...`); instances inherit defaults automatically for omitted methods or override them explicitly.
 - **Coherence & Orphan Rule**: Duplicate or overlapping instances for the same concept (including overlaps with built-in instances) are rejected at compile time. In library packages, an `instance Concept Type` must be defined in the package that defines either `Concept` or `Type`.
@@ -189,7 +191,7 @@ pub def (Eq k, Hash k) => lookupOr(m: Map k v, key: k, fallback: v): v = ...
 ### Modules & Imports
 - **Path-as-module**: `use pkg.sub.mod.{sym1, sym2 as s2}` loads `pkg/sub/mod.gsa` on demand (no `mod.gsa` required).
 - `use foo.bar` imports `bar` qualified; `use foo.bar.*` imports all public symbols.
-- Visibility: top-level items are private by default; prefix with `pub` to export (`pub def`, `pub data`, `pub opaque data`, `pub type`, `pub concept`, `pub instance`, `pub use`).
+- Visibility: top-level items are private by default; prefix with `pub` to export (`pub def`, `pub data`, `pub opaque data`, `pub type`, `pub concept`, `pub use`). `instance` declarations are always globally coherent without `pub`.
 - **Opaque types** (`pub opaque data Foo a { ... }`): `opaque` is a contextual modifier between `pub` and `data` (zero new reserved keywords). Exports the type name `Foo` publicly while keeping its constructors and struct fields private to the defining module (outside modules cannot construct, pattern-match constructors, or access `.field`, while inherited concept default methods defined in `Foo`'s module retain lexical access; `geisha doc` prints `pub opaque data Foo a` and `--target js` `.d.ts` emits a branded opaque type `{ readonly __opaque: "..." }` without leaking private constructors/fields).
 
 ### Concurrency & FFI

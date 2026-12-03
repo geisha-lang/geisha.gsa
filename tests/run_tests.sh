@@ -12373,7 +12373,7 @@ if command -v node >/dev/null 2>&1; then
 fi
 
 DOC_SHOW="$("$GEISHA_BIN" doc std.show)"
-if ! printf '%s' "$DOC_SHOW" | grep -q 'pub concept Show a' || ! printf '%s' "$DOC_SHOW" | grep -q 'pub instance (Show a) => Show Vec a'; then
+if ! printf '%s' "$DOC_SHOW" | grep -q 'pub concept Show a' || ! printf '%s' "$DOC_SHOW" | grep -q 'instance (Show a) => Show Vec a'; then
     echo "FAIL [wave2a_doc_show]: unexpected geisha doc std.show output: $DOC_SHOW" >&2
     exit 1
 fi
@@ -14474,6 +14474,120 @@ EOF
 SH_CFN="$("$GEISHA_BIN" check "$TMP_DIR/t65_shadow_cfnptr.gsa" 2>&1)"
 if printf '%s' "$SH_CFN" | grep -q "warning\[deprecated\]"; then
     echo "FAIL [stage1b_shadow_cfnptr]: shadowed cFnPtrTyped should not warn: $SH_CFN" >&2
+    exit 1
+fi
+PASS=$((PASS + 1))
+
+# 66. Stage 2: Canonical Constraint/Concept/Instance/Eq Syntax & Deprecations
+# (a) Canonical syntax compiles & runs with 0 deprecation warnings, and bare `instance` appears in `geisha doc`
+cat > "$TMP_DIR/t66_canonical.gsa" << 'EOF'
+use std.str.intToStr
+
+pub data Tag { Tag(Int) }
+
+pub concept Named a {
+    def label(x: a): String
+}
+
+pub concept (Named a) => FancyNamed a {
+    def fancy(x: a): String = "[" + label(x) + "]"
+}
+
+instance Eq Tag {
+    def (==)(a, b) = match (a, b) { (Tag(x), Tag(y)) -> x == y }
+}
+
+instance Named Tag {
+    def label(t) = match t { Tag(n) -> "T" + intToStr(n) }
+}
+
+instance FancyNamed Tag {}
+
+pub def (Eq a, FancyNamed a) => renderSame(x: a, y: a): String =
+    if (x == y) fancy(x) else "diff"
+
+def main(): Void = printLn(renderSame(Tag(7), Tag(7)) + "|" + renderSame(Tag(7), Tag(8)))
+EOF
+T66_CANON_WARN="$("$GEISHA_BIN" check "$TMP_DIR/t66_canonical.gsa" 2>&1)"
+if printf '%s' "$T66_CANON_WARN" | grep -q "warning\[deprecated\]"; then
+    echo "FAIL [stage2_canonical_0warn]: unexpected deprecation warning: $T66_CANON_WARN" >&2
+    exit 1
+fi
+"$GEISHA_BIN" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/t66_canonical$EXE_EXT" "$TMP_DIR/t66_canonical.gsa"
+assert_eq "stage2_canonical_run" "[T7]|diff" "$("$TMP_DIR/t66_canonical$EXE_EXT")"
+T66_DOC="$("$GEISHA_BIN" doc "$TMP_DIR/t66_canonical.gsa")"
+if ! printf '%s' "$T66_DOC" | grep -q "instance Eq Tag"; then
+    echo "FAIL [stage2_doc_bare_instance]: expected bare 'instance Eq Tag' in geisha doc output: $T66_DOC" >&2
+    exit 1
+fi
+PASS=$((PASS + 1))
+
+# (b) All 6 legacy syntaxes + bare `eq(...)` emit warning[deprecated] with canonical hints
+cat > "$TMP_DIR/t66_dep_syntax.gsa" << 'EOF'
+data Box { Box(Int) }
+
+concept Base a {
+    baseVal: a -> Int
+}
+
+concept Sub a : Base a {
+    def subVal(x: a): Int
+}
+
+pub instance Base Box {
+    def baseVal(b) = match b { Box(n) -> n }
+}
+
+instance Sub Box {
+    def subVal(b) = baseVal(b) + 1
+}
+
+instance Eq Box {
+    def eq(a, b) = match (a, b) { (Box(x), Box(y)) -> eq(x, y) }
+}
+
+def postfixFn(x): (Base a) => a -> Int = baseVal(x)
+
+fwdFn : Int -> Int
+def fwdFn(x) = x + 1
+
+def main(): Void = {
+    let b = Box(3);
+    let _ = (subVal(b), postfixFn(b), fwdFn(1), b == b);
+    ()
+}
+EOF
+T66_DEP_OUT="$("$GEISHA_BIN" check "$TMP_DIR/t66_dep_syntax.gsa" 2>&1)"
+for want_msg in \
+    "'pub instance' is deprecated" \
+    "suffix superclass clause on 'concept Sub' is deprecated" \
+    "field-style concept method 'baseVal: ...' is deprecated" \
+    "postfix ': C =>' constraint on 'def' is deprecated" \
+    "separate forward type declaration for 'fwdFn' is deprecated" \
+    "'def eq' in 'instance Eq' is deprecated" \
+    "'eq' is deprecated"
+do
+    if ! printf '%s' "$T66_DEP_OUT" | grep -q "$want_msg"; then
+        echo "FAIL [stage2_dep_syntax]: missing expected warning '$want_msg' in:\n$T66_DEP_OUT" >&2
+        exit 1
+    fi
+done
+PASS=$((PASS + 1))
+
+# (c) Hidden arithmetic/bitwise method aliases (`def add` in `instance Add`) are rejected
+cat > "$TMP_DIR/t66_no_hidden_add_alias.gsa" << 'EOF'
+data Num { Num(Int) }
+instance Add Num Num Num {
+    def add(a, b) = match (a, b) { (Num(x), Num(y)) -> Num(x + y) }
+}
+def main(): Void = ()
+EOF
+set +e
+T66_ADD_ERR="$("$GEISHA_BIN" check "$TMP_DIR/t66_no_hidden_add_alias.gsa" 2>&1)"
+T66_ADD_RC=$?
+set -e
+if [ "$T66_ADD_RC" -eq 0 ] || ! printf '%s' "$T66_ADD_ERR" | grep -q "defines unknown method 'add'"; then
+    echo "FAIL [stage2_no_hidden_add_alias]: expected rejection for hidden 'def add' alias, got rc=$T66_ADD_RC: $T66_ADD_ERR" >&2
     exit 1
 fi
 PASS=$((PASS + 1))
