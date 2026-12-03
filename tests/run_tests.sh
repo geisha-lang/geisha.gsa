@@ -15532,5 +15532,42 @@ if printf '%s' "$T66_PEQ_CHK" | grep -q "error\|warning"; then
 fi
 PASS=$((PASS + 1))
 
+# (ad) Round 9 P1: Impure `Eq Void` and hetero `Add Int Bool Bool` must be rejected in contracts (no over-broad prim fast-path)
+cat > "$TMP_DIR/t66_impure_eq_void.gsa" << 'EOF'
+def hits = cell 0
+instance Eq Void { def (==)(a, b) = { hits <- @hits + 1; true } }
+def seven(x: Void): Int
+    requires x == x
+= 7
+def main(): Void = { let _ = seven(()); () }
+EOF
+set +e
+T66_IEQV_ERR="$("$GEISHA_BIN" check "$TMP_DIR/t66_impure_eq_void.gsa" 2>&1)"
+T66_IEQV_RC=$?
+set -e
+if [ "$T66_IEQV_RC" -eq 0 ] || ! printf '%s' "$T66_IEQV_ERR" | grep -q "Purity error"; then
+    echo "FAIL [stage2_impure_eq_void]: expected Purity error for impure Eq Void, got rc=$T66_IEQV_RC: $T66_IEQV_ERR" >&2
+    exit 1
+fi
+PASS=$((PASS + 1))
+
+cat > "$TMP_DIR/t66_impure_hetero_add.gsa" << 'EOF'
+def hits = cell 0
+instance Add Int Bool Bool { def (+)(n, b) = { hits <- @hits + 1; true } }
+def seven(x: Int): Int
+    requires x + true
+= 7
+def main(): Void = { let _ = seven(1); () }
+EOF
+set +e
+T66_IHA_ERR="$("$GEISHA_BIN" check "$TMP_DIR/t66_impure_hetero_add.gsa" 2>&1)"
+T66_IHA_RC=$?
+set -e
+if [ "$T66_IHA_RC" -eq 0 ] || ! printf '%s' "$T66_IHA_ERR" | grep -q "Purity error"; then
+    echo "FAIL [stage2_impure_hetero_add]: expected Purity error for impure hetero Add Int Bool Bool, got rc=$T66_IHA_RC: $T66_IHA_ERR" >&2
+    exit 1
+fi
+PASS=$((PASS + 1))
+
 echo "All $PASS end-to-end test suites passed!"
 
