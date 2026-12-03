@@ -9781,7 +9781,7 @@ assert_eq "scope_region_forced_major" "SCOPE_REGION_OK" \
     "$(SIDRA_GC_HEAP_WORDS=4096 "$TMP_DIR/scope_region$EXE_EXT")"
 SCANNED_IR="$(sed -n '/^define .*\$gs\$region\$.*\$scanned"/,/^}/p' "$TMP_DIR/scope_region.ll")"
 assert_eq "scanned_out_region_caller_handle" 1 \
-    "$(printf '%s\n' "$SCANNED_IR" | grep -c 'call ptr @sdr_region_scanned_alloc(ptr %fvs, i64 515)')"
+    "$(printf '%s\n' "$SCANNED_IR" | grep -c 'call ptr @sdr_region_scanned_alloc(ptr %fvs, i64 258)')"
 "$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/scanned_region$EXE_EXT" tests/scanned_region.sdr
 assert_eq "scanned_region_concurrent_collections" "SCANNED_REGION_OK" \
     "$(SIDRA_GC_HEAP_WORDS=4096 SIDRA_THREADS=4 "$TMP_DIR/scanned_region$EXE_EXT")"
@@ -15865,17 +15865,17 @@ for fn in clearLayerGrow clearTreeA clearTreeB clearHkCarrier clearHkOption; do
         exit 1
     fi
 done
-if ! awk '/^define internal .*@.*vecPop.*LayerNull/,/^}/' "$TMP_DIR/t67_bzero.ll" | grep -q '@.adt.tag.0'; then
-    echo "FAIL [t67_boxed_zero_init_ir_layer_null]: expected vecPop(Vec (LayerNull Int)) to store @.adt.tag.0" >&2
+if ! awk '/^define internal .*@.*vecPop.*LayerNull/,/^}/' "$TMP_DIR/t67_bzero.ll" | grep -q 'store ptr null'; then
+    echo "FAIL [t67_boxed_zero_init_ir_layer_null]: expected vecPop(Vec (LayerNull Int)) to clear slot with null (nullable boxed EmptyNull)" >&2
     exit 1
 fi
 if ! awk '/^define internal .*@.*vecPop.*EnvGrow/,/^}/' "$TMP_DIR/t67_bzero.ll" | grep -q '@.adt.zero.'; then
     echo "FAIL [t67_boxed_zero_init_ir_env_grow]: expected vecPop(Vec EnvGrow) to keep valid outer @.adt.zero.* constant" >&2
     exit 1
 fi
-# Verify __arrayClearSlot inside monomorphized vecPop uses non-null defaults (@.adt.tag.0 / @.adt.zero.* / sentinel 1)
-if ! awk '/^define internal .*@.*vecPop_.*\$B\$Six\$E"/,/^}/' "$TMP_DIR/t67_bzero.ll" | grep -q '@.adt.tag.0'; then
-    echo "FAIL [t67_boxed_zero_init_ir_vecpop_optsix]: expected vecPop(Vec (Option Six)) to clear slot with @.adt.tag.0" >&2
+# Verify __arrayClearSlot inside monomorphized vecPop uses exact defaults (null for nullable boxed Option Six, @.adt.zero.* for RevSix)
+if ! awk '/^define internal .*@.*vecPop_.*\$B\$Six\$E"/,/^}/' "$TMP_DIR/t67_bzero.ll" | grep -q 'store ptr null'; then
+    echo "FAIL [t67_boxed_zero_init_ir_vecpop_optsix]: expected vecPop(Vec (Option Six)) to clear slot with null (nullable boxed None)" >&2
     exit 1
 fi
 if ! awk '/^define internal .*@.*vecPop.*RevSix/,/^}/' "$TMP_DIR/t67_bzero.ll" | grep -q '@.adt.zero.'; then
@@ -17374,6 +17374,127 @@ if command -v node >/dev/null 2>&1; then
     "$SIDRA_BIN" --target wasm-gc -o "$TMP_DIR/t71_ptr_broken_rec_wgc.wasm" "$TMP_DIR/t71_ptr_broken_rec_unbox.sdr"
     assert_eq "t71_ptr_broken_rec_wasmgc" "$EXPECTED_T71" "$(node "$TMP_DIR/t71_ptr_broken_rec_wgc.mjs")"
 fi
+PASS=$((PASS + 1))
+
+# 73. Nullable Boxed 2-Variant ADTs (`List a` 32B->24B tagless payload, `null` nullary, Option/gcPin/Region/DWARF)
+cat > "$TMP_DIR/t72_nullable_boxed.sdr" << 'EOF'
+use std.option.{Option, Some, None}
+use std.str.intToStr
+use sys.gc.{pin, deref, unpin, isValid}
+extern "gc_collect_major" def collectMajor(): Void
+
+data Tree { Leaf, Node(Int, Tree, Tree) }
+data RevList a { RCons(a, RevList a), RNil }
+data TinyFlag { TFEmpty, TFFlag(Bool) }
+
+def makeNil(): List Int = Nil
+def makeConsInt(h: Int, t: List Int): List Int = Cons(h, t)
+def makeConsStr(h: String, t: List String): List String = Cons(h, t)
+def isNilInt(xs: List Int): Bool = match xs { Nil -> true, Cons(_, _) -> false }
+def optListId(o: Option (List Int)): Option (List Int) = o
+def makeTree(d: Int, v: Int): Tree =
+    if (d <= 0) Leaf else Node(v, makeTree(d - 1, v + 1), makeTree(d - 1, v + 2))
+def sumTree(t: Tree): Int = match t {
+    Leaf -> 0,
+    Node(v, l, r) -> v + sumTree(l) + sumTree(r),
+}
+def sumRev(xs: RevList Int, acc: Int): Int = match xs {
+    RNil -> acc,
+    RCons(h, t) -> sumRev(t, acc + h),
+}
+def buildStrList(k: Int, acc: List String): List String =
+    if (k <= 0) acc else buildStrList(k - 1, Cons("s" + intToStr(k), acc))
+def countStrList(xs: List String, acc: Int): Int = match xs {
+    Nil -> acc,
+    Cons(s, t) -> countStrList(t, acc + strLen(s)),
+}
+def buildRegionStrList(n: Int): Int = {
+    let xs = buildStrList(n, Nil);
+    collectMajor();
+    countStrList(xs, 0)
+}
+
+def main(): Void = {
+    let xs = makeConsInt(10, makeConsInt(20, makeNil()));
+    let ss = makeConsStr("hi", makeConsStr("sidra", Nil));
+    let sLen = match ss { Cons(a, Cons(b, Nil)) -> strLen(a) + strLen(b), _ -> -1 };
+
+    // Option (List Int): None = 0x1, Some(Nil) = 0x0, Some(Cons) = heap ptr (all distinct!)
+    let o0 = match optListId(None) { None -> 1, Some(Nil) -> 2, Some(Cons(_, _)) -> 3 };
+    let o1 = match optListId(Some(Nil)) { None -> 1, Some(Nil) -> 2, Some(Cons(_, _)) -> 3 };
+    let o2 = match optListId(Some(xs)) { None -> 1, Some(Nil) -> 2, Some(Cons(h, _)) -> h };
+
+    // gcPin(Nil) and gcPin(Cons) must both produce valid handles and round-trip cleanly
+    let hNil = pin(makeNil());
+    let hCons = pin(xs);
+    let rn: RevList Int = RNil;
+    let hRevNil = pin(rn);
+    collectMajor();
+    let pinOk =
+        (if (isValid(hNil) && isNilInt(deref(hNil))) 1 else 0)
+        + (if (isValid(hCons)) match deref(hCons) { Cons(h, _) -> h, Nil -> -1 } else -10)
+        + (if (isValid(hRevNil)) match deref(hRevNil) { RNil -> 1, RCons(_, _) -> -1 } else -10);
+    unpin(hNil);
+    unpin(hCons);
+    unpin(hRevNil);
+
+    // arrayNewZeroed for MutArray (List Int) & MutArray (Option (List Int))
+    let zList: MutArray (List Int) = arrayNewZeroed(2);
+    let zOptList: MutArray (Option (List Int)) = arrayNewZeroed(2);
+    let zOk = (if (isNilInt(arrayGet(zList, 0))) 1 else 0)
+        + match arrayGet(zOptList, 0) { None -> 10, Some(_) -> 0 };
+
+    let tSum = sumTree(makeTree(4, 1));
+    let rSum = sumRev(RCons(3, RCons(4, RCons(5, RNil))), 0);
+    let tfOk = match TFFlag(true) { TFEmpty -> 0, TFFlag(b) -> if (b) 1 else 0 };
+    let regSum = buildRegionStrList(40);
+    printLn(
+        intToStr(sLen) + "|" + intToStr(o0) + intToStr(o1) + intToStr(o2) + "|"
+        + intToStr(pinOk) + "|" + intToStr(zOk) + "|" + intToStr(tSum) + "|"
+        + intToStr(rSum) + "|" + intToStr(tfOk) + "|" + intToStr(regSum)
+    )
+}
+EOF
+EXPECTED_T72="7|1210|12|11|66|12|1|111"
+"$SIDRA_BIN" -e -o "$TMP_DIR/t72_nullable_boxed.ll" "$TMP_DIR/t72_nullable_boxed.sdr"
+# Verify Nil lowers to `null`, Cons(Int, List Int) allocates 16B with mask 2 (word 1 = tail),
+# Cons(String, List String) allocates 16B with mask 3 (word 0 = String, word 1 = tail),
+# and isNilInt checks `icmp eq ptr ..., null` without any load.
+if ! awk '/^define .*@makeNil\(/,/^}/' "$TMP_DIR/t72_nullable_boxed.ll" | grep -q 'ret ptr null'; then
+    echo "FAIL [t72_ir_nil]: expected makeNil to return null" >&2
+    awk '/^define .*@makeNil\(/,/^}/' "$TMP_DIR/t72_nullable_boxed.ll" >&2 || true
+    exit 1
+fi
+if ! awk '/^define .*@makeConsInt\(/,/^}/' "$TMP_DIR/t72_nullable_boxed.ll" | grep -qE '@__sdr_tlab_alloc_masked\(i64 24, i64 [0-9]+, i64 16, i64 2\)'; then
+    echo "FAIL [t72_ir_cons_int]: expected Cons(Int, List Int) to allocate 24B (16B payload) with mask 2" >&2
+    awk '/^define .*@makeConsInt\(/,/^}/' "$TMP_DIR/t72_nullable_boxed.ll" >&2 || true
+    exit 1
+fi
+if ! awk '/^define .*@makeConsStr\(/,/^}/' "$TMP_DIR/t72_nullable_boxed.ll" | grep -qE '@__sdr_tlab_alloc_masked\(i64 24, i64 [0-9]+, i64 16, i64 3\)'; then
+    echo "FAIL [t72_ir_cons_str]: expected Cons(String, List String) to allocate 24B (16B payload) with mask 3 (word 0 + word 1)" >&2
+    awk '/^define .*@makeConsStr\(/,/^}/' "$TMP_DIR/t72_nullable_boxed.ll" >&2 || true
+    exit 1
+fi
+if ! awk '/^define .*@isNilInt\(/,/^}/' "$TMP_DIR/t72_nullable_boxed.ll" | grep -q 'icmp eq ptr .*, null'; then
+    echo "FAIL [t72_ir_isnil]: expected isNilInt to check icmp eq ptr ..., null" >&2
+    awk '/^define .*@isNilInt\(/,/^}/' "$TMP_DIR/t72_nullable_boxed.ll" >&2 || true
+    exit 1
+fi
+if ! grep -qE '^define .*ptr @optListId\(ptr %arg0, ptr %fvs\)' "$TMP_DIR/t72_nullable_boxed.ll"; then
+    echo "FAIL [t72_ir_opt_list]: expected Option (List Int) to stay 8B null-niched ptr" >&2
+    grep -E '^define .*@optListId\(' "$TMP_DIR/t72_nullable_boxed.ll" >&2 || true
+    exit 1
+fi
+"$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/t72_nullable_boxed$EXE_EXT" "$TMP_DIR/t72_nullable_boxed.sdr"
+assert_eq "t72_nullable_boxed_native" "$EXPECTED_T72" "$("$TMP_DIR/t72_nullable_boxed$EXE_EXT")"
+assert_eq "t72_nullable_boxed_gc_stress" "$EXPECTED_T72" "$(SIDRA_GC_STRESS=1 SIDRA_GC_POISON=1 SIDRA_GC_VERIFY_WB=1 "$TMP_DIR/t72_nullable_boxed$EXE_EXT")"
+"$SIDRA_BIN" -g -e -o "$TMP_DIR/t72_nullable_boxed_dbg.ll" "$TMP_DIR/t72_nullable_boxed.sdr"
+if ! grep -q 'sdr_nullable_adt<List (Int)|0|1>' "$TMP_DIR/t72_nullable_boxed_dbg.ll"; then
+    echo "FAIL [t72_dbg_nullable]: expected sdr_nullable_adt<List (Int)|0|1> in DWARF" >&2
+    exit 1
+fi
+"$SIDRA_BIN" -g --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/t72_nullable_boxed_dbg$EXE_EXT" "$TMP_DIR/t72_nullable_boxed.sdr"
+assert_eq "t72_nullable_boxed_debug" "$EXPECTED_T72" "$("$TMP_DIR/t72_nullable_boxed_dbg$EXE_EXT")"
 PASS=$((PASS + 1))
 
 echo "All $PASS end-to-end test suites passed!"

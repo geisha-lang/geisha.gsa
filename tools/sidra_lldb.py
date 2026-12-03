@@ -336,6 +336,58 @@ def sidra_niche_adt_summary(valobj, internal_dict):
     return f"{inner}(tag={some_tag}, payload={pay_str})"
 
 
+def sidra_nullable_adt_summary(valobj, internal_dict):
+    process = valobj.GetProcess()
+    ptr_size = process.GetAddressByteSize()
+    err = lldb.SBError()
+
+    tname = valobj.GetTypeName()
+    lt = tname.find("<")
+    gt = tname.rfind(">")
+    body = tname[lt + 1 : gt] if lt != -1 and gt > lt else ""
+    parts = body.rsplit("|", 2)
+    if len(parts) != 3:
+        return f"<{body}>"
+    inner, null_tag_s, pay_tag_s = parts
+    try:
+        null_tag = int(null_tag_s)
+        pay_tag = int(pay_tag_s)
+    except ValueError:
+        return f"<{body}>"
+
+    adt_ptr = valobj.GetValueAsUnsigned(0)
+    if inner.startswith("List (") and inner.endswith(")"):
+        elem_ty = inner[6:-1].strip()
+        items = []
+        cur = adt_ptr
+        steps = 0
+        tail_off = max(ptr_size, _elem_stride(elem_ty, ptr_size))
+        while cur != 0 and steps < 16:
+            head_str = _format_elem(process, elem_ty, cur, ptr_size)
+            items.append(head_str)
+            cur = process.ReadPointerFromMemory(cur + tail_off, err)
+            if err.Fail():
+                break
+            steps += 1
+        suffix = ", ..." if steps == 16 and cur != 0 else ""
+        return f"[{', '.join(items)}{suffix}]"
+
+    if adt_ptr == 0:
+        if inner.startswith("std.option.Option (") and inner.endswith(")") and null_tag == 0:
+            return "None"
+        return f"{inner}(tag={null_tag})"
+
+    deref = valobj.Dereference()
+    pay_child = deref.GetChildMemberWithName("payload") if deref.IsValid() else None
+    if pay_child and pay_child.IsValid():
+        psize = pay_child.GetByteSize()
+        pval = pay_child.GetValueAsSigned(0)
+        if psize == 4 or (-2147483648 <= pval <= 2147483647):
+            return f"{inner}(tag={pay_tag}, payload={pval})"
+        return f"{inner}(tag={pay_tag}, payload=0x{pval & 0xFFFFFFFFFFFFFFFF:x})"
+    return f"{inner}(tag={pay_tag})"
+
+
 def __lldb_init_module(debugger, internal_dict):
     debugger.HandleCommand(
         'type summary add -F sidra_lldb.sidra_string_summary -w sidra "String"'
@@ -348,6 +400,9 @@ def __lldb_init_module(debugger, internal_dict):
     )
     debugger.HandleCommand(
         'type summary add -F sidra_lldb.sidra_adt_summary -w sidra -x "^sdr_adt<.*> \\*$"'
+    )
+    debugger.HandleCommand(
+        'type summary add -F sidra_lldb.sidra_nullable_adt_summary -w sidra -x "^sdr_nullable_adt<.*> \\*$"'
     )
     debugger.HandleCommand(
         'type summary add -F sidra_lldb.sidra_val_adt_summary -w sidra -x "^sdr_val_adt<.*>$"'

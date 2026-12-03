@@ -414,9 +414,12 @@ private def parseStackSpec : SExpr → Except String FnStackSpec
 
 private def parseVariantGcMaskSpec : SExpr → Except String VariantGcMaskSpec
   | .atom "static" => .ok .staticNullary
+  | .atom "null" => .ok .nullPointer
   | .atom "unboxed" => .ok .unboxedValue
   | .atom "conservative" => .ok .conservative
+  | .atom "tagless-conservative" => .ok .taglessConservative
   | .list [.atom "mask", n] => do pure (.exactMask (← expectNat n))
+  | .list [.atom "tagless-mask", n] => do pure (.exactTaglessMask (← expectNat n))
   | other => .error s!"invalid vmask spec: {repr other}"
 
 private def parseVmaskEntry : SExpr → Except String (Nat × VariantGcMaskSpec)
