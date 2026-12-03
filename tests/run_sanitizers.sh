@@ -498,6 +498,24 @@ if [ "$OUT_S3" != "CONC_SAN_OK" ]; then
 fi
 echo "PASS [tsan_gc_stress_conc]: $OUT_S3 (GEISHA_GC_STRESS=16)"
 
+OUT_INC1="$(ASAN_OPTIONS="$ASAN_ENV" UBSAN_OPTIONS="$UBSAN_ENV" \
+    GEISHA_GC_HEAP_WORDS=8192 GEISHA_GC_INC_MARK_MIN_BYTES=1 GEISHA_GC_INC_SLICE_OBJECTS=64 GEISHA_GC_INC_SLICE_US=0 GEISHA_GC_POISON=1 GEISHA_GC_VERIFY_WB=1 \
+    "$TMP_DIR/san_heap_asan")"
+if [ "$OUT_INC1" != "ASAN_HEAP_OK" ]; then
+    echo "FAIL [asan_inc_mark_heap]: expected ASAN_HEAP_OK, got '$OUT_INC1'" >&2
+    exit 1
+fi
+echo "PASS [asan_inc_mark_heap]: $OUT_INC1 (incremental multi-slice + poison)"
+
+OUT_INC2="$(TSAN_OPTIONS="$TSAN_ENV" \
+    GEISHA_GC_HEAP_WORDS=8192 GEISHA_GC_INC_MARK_MIN_BYTES=1 GEISHA_GC_INC_SLICE_OBJECTS=64 GEISHA_GC_INC_SLICE_US=0 GEISHA_THREADS=4 \
+    "$TMP_DIR/san_conc_tsan")"
+if [ "$OUT_INC2" != "CONC_SAN_OK" ]; then
+    echo "FAIL [tsan_inc_mark_conc]: expected CONC_SAN_OK, got '$OUT_INC2'" >&2
+    exit 1
+fi
+echo "PASS [tsan_inc_mark_conc]: $OUT_INC2 (4-thread incremental multi-slice)"
+
 for program in scope_alloc owned_container container_cert_edges guarded_container scope_region scanned_region; do
     case "$program" in
         scope_alloc) expected=SCOPE_ALLOC_OK ;;
