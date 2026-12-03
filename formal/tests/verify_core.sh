@@ -1367,4 +1367,89 @@ if [ "$ARENA_ATOM_RC" -eq 0 ] || ! printf '%s' "$ARENA_ATOM_ERR" | grep -q "inva
     exit 1
 fi
 echo "PASS [user_arena_and_retired_arena_atom]: Lean geisha-check accepts user ADT Arena + valid int baseline and rejects retired primitive arena atom"
+
+# Generalized non-null GC pointer null-niche + pure nullary enum unboxing Lean LP64 ABI cross-check
+cat > "$TMP_DIR/opt_gc_niche_and_enum.gsa" << 'EOF'
+use std.option.{Option, Some, None}
+
+data Color6 {
+    C0,
+    C1,
+    C2,
+    C3,
+    C4,
+    C5,
+}
+
+data Holder {
+    HLeaf,
+    HBox(Option String, Color6, Int, Option (List Int), Option (Option String)),
+}
+
+data Frame {
+    Payload(Option ScopedPtr, String, Int, Int, Int, Int, Int, Int, Int, Int),
+    NoFrame,
+}
+
+def readHolder(h: Holder): Int = match h {
+    HLeaf -> 0,
+    HBox(os, c, n, ol, oo) -> {
+        let a = match os { Some(_) -> 1, None -> 0 };
+        let b = match c { C5 -> 10, _ -> 0 };
+        let d = match ol { Some(Cons(x, _)) -> x, _ -> 0 };
+        let e = match oo { Some(None) -> 100, _ -> 0 };
+        a + b + n + d + e
+    },
+}
+
+def echoFrame(x: Frame): String = match x {
+    Payload(_, s, _, _, _, _, _, _, _, _) -> s,
+    NoFrame -> "empty",
+}
+
+def makeFrame(p: ScopedPtr, s: String): Frame =
+    Payload(Some(p), s, 1, 2, 3, 4, 5, 6, 7, 8)
+
+def main(): Void = {
+    let aStr: MutArray (Option String) = arrayNew(4, None);
+    arraySet(aStr, 1, Some("hi"));
+    let aNested: MutArray (Option (Option String)) = arrayNew(4, None);
+    arraySet(aNested, 1, Some(None));
+    let aColor: MutArray Color6 = arrayNew(4, C2);
+    arraySet(aColor, 2, C5);
+    let aHolder: MutArray Holder = arrayNew(2, HLeaf);
+    arraySet(aHolder, 1, HBox(arrayGet(aStr, 1), arrayGet(aColor, 2), 99, Some(Cons(7, Nil)), arrayGet(aNested, 1)));
+    let total = readHolder(arrayGet(aHolder, 1));
+    let fRes = withAlloca(8, p -> echoFrame(makeFrame(p, "ok")));
+    if (total != 217 || fRes != "ok") panic("holder/frame mismatch")
+}
+EOF
+"$GEISHA_BIN" --dump-core "$TMP_DIR/opt_gc_niche_and_enum.gscore" -o "$TMP_DIR/opt_gc_niche_and_enum" "$TMP_DIR/opt_gc_niche_and_enum.gsa"
+"$TMP_DIR/opt_gc_niche_and_enum"
+"$CHECKER_BIN" "$TMP_DIR/opt_gc_niche_and_enum.gscore"
+python3 - "$TMP_DIR/opt_gc_niche_and_enum.gscore" "$TMP_DIR/opt_gc_niche_bad.gscore" <<'PYTHON'
+from pathlib import Path
+import re
+import sys
+
+core = Path(sys.argv[1]).read_text()
+assert "(array-layout " in core
+assert "pointer-array 8 (slots 0)" in core, "expected 8B null-niche stride for MutArray (Option String)"
+assert "pointer-array 16 (slots 8)" in core, "expected 16B tagged stride for MutArray (Option (Option String))"
+assert "noscan-array 4 (slots)" in core, "expected 4B noscan-array for MutArray Color6"
+assert '(adt-masks "Color6"' in core and "(vmask 5 unboxed)" in core, "expected Color6 unboxed"
+m_holder = re.search(r'\(adt-masks "Holder"\s+\(vmask 0 static\)\s+\(vmask 1 \(mask 82\)\)\)', core)
+assert m_holder is not None, f"expected boxed Holder with exact mask 82 (words 1,4,6), got:\n{core}"
+m_frame = re.search(r'\(adt-masks "Frame"\s+\(vmask 0 \(mask 8\)\)\s+\(vmask 1 static\)\)', core)
+assert m_frame is not None, f"expected boxed Frame with exact mask 8 (word 3 after 16B Option ScopedPtr), got:\n{core}"
+# Negative check: forging 16B stride on null-niched Option String must be rejected by Lean geisha-check
+forged = core.replace("pointer-array 8 (slots 0)", "pointer-array 16 (slots 8)", 1)
+assert forged != core
+Path(sys.argv[2]).write_text(forged)
+PYTHON
+if "$CHECKER_BIN" "$TMP_DIR/opt_gc_niche_bad.gscore" > "$TMP_DIR/opt_gc_niche_bad.log" 2>&1; then
+    echo "FAIL [opt_gc_niche_and_enum_neg]: Lean geisha-check accepted forged 16B layout for Option String" >&2
+    exit 1
+fi
+echo "PASS [opt_gc_niche_and_enum_lean]: Lean geisha-check verified 8B GC-pointer null-niche, 16B nested Option, unboxed 4B Color6 enum, boxed Holder (mask 82), and Frame with Option ScopedPtr (mask 8) (plus fail-closed negative check)"
 echo "PASS [vcg_live_cross_verification]: geisha verify --dump-core <-> Lean geisha-check --verify-vcg cross-checked (positive + fail-closed + violated ensures/divZero/entryInv + T1 local cell + T2 Int64 shift/casts + T3 mutual-rec decreases + Z6b shadowed assume + in-place compiler kernels + mixed verified def)"

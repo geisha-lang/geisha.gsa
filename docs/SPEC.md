@@ -343,7 +343,8 @@ extern init def registerRuntimeClasses(): Void = ()
 - `cFnPtrTyped(fn)` obtains a signature-preserving `CFnPtr` for an `extern` function or a top-level monomorphic Geisha function (`cFnPtrRaw` downgrades to `Ptr`).
 - `extern data` enforces C ABI value-struct layout & calling conventions (ARM64 HFA / SysV AMD64 / `sret` / `byval`) across FFI boundaries.
 - `extern init[(priority)] def ...` registers a `() -> Void` static constructor in `@llvm.global_ctors`.
-- `Ptr` is strictly non-null; `Option Ptr` uses a zero-cost null-pointer niche (`ptr` in LLVM IR / C ABI `void*`, where `None` is `NULL`) so `extern def` C FFI signatures pass and return `Option Ptr` directly.
+- `Ptr` is strictly non-null; `Option Ptr` uses a zero-cost `NULL` (`0x0`) pointer niche (`ptr` in LLVM IR / C ABI `void*`, where `None` is `NULL`) so `extern def` C FFI signatures pass and return `Option Ptr` directly.
+- Stable C ABI (`extern` / `pub extern` / `--export`) applies only to C FFI types: primitives, `Ptr`, `Option Ptr`, `ScopedPtr`, `ForeignPtr`, `String`, `GCHandle`, `CFnPtr`, `extern data` value structs, and single-constructor 1-field transparent newtypes over them. Non-`extern data` Geisha ADTs (including sentinel-niched `Option` over GC pointers and unboxed pure nullary enums) and `MutArray`/`ImmArray` use compiler-chosen internal layouts.
 - Single-constructor 1-field `data` newtypes (e.g. `data ViewHandle(Ptr)`, `data OSStatus(Int)`) pass transparently across `extern` / `extern ptr` / `extern data` boundaries with zero overhead.
 - `ForeignPtr` parameters in `extern` and regular calls can auto-borrow as `ScopedPtr` with compiler-inserted keep-alives (`NoScoped` prevents escape).
 - `sys.gc.{pin, deref, tryDeref, unpin, isValid, raw}` (and bare prelude aliases `gcPin`, `gcDeref`, `gcUnpin`, `gcHandleIsValid`, `gcHandleRaw`) pin GC-managed values across C callbacks via typed `GCHandle a` with generational UAF checks.

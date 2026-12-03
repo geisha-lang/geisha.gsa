@@ -1769,6 +1769,13 @@ private def abiAlignUp (offset align : Nat) : Nat :=
     let rem := offset % align
     if rem == 0 then offset else offset + (align - rem)
 
+private def abiIsNullNichePtr (unboxedSet : List Ident) : Ty → Bool
+  | .ptr | .str | .foreignPtr | .atomicInt
+  | .fn _ _ _
+  | .cell _ | .mutArray _ | .immArray _ | .mvar _ | .chan _ | .task _ | .actor _ => true
+  | .adt n => !(unboxedSet.contains n)
+  | _ => false
+
 private def abiUnboxedFieldsFromSet (adts : List AdtDef) (unboxedSet : List Ident)
     (adtName : Ident) : Option (List Ty) :=
   if unboxedSet.contains adtName then
@@ -1776,17 +1783,20 @@ private def abiUnboxedFieldsFromSet (adts : List AdtDef) (unboxedSet : List Iden
     | some { variants := [vinfo], .. } =>
       if vinfo.fields.isEmpty then none else some vinfo.fields
     | some { variants := [v0, v1], .. } =>
-      if (v0.fields.isEmpty && v1.fields == [.ptr]) ||
-         (v1.fields.isEmpty && v0.fields == [.ptr]) then
-        some [.ptr]
-      else
-        let payloads := v0.fields ++ v1.fields
+      match v0.fields, v1.fields with
+      | [], [t] =>
+        if abiIsNullNichePtr unboxedSet t then some [t] else some (.float32 :: [t])
+      | [t], [] =>
+        if abiIsNullNichePtr unboxedSet t then some [t] else some (.float32 :: [t])
+      | fs0, fs1 =>
         -- 4-byte `i32` ADT discriminant tag (matches `flatRev` in `src/codegen/ir.gsa`)
-        if payloads.isEmpty then none else some (.float32 :: payloads)
+        some (.float32 :: (fs0 ++ fs1))
     | some { variants := vs, .. } =>
-      if 2 ≤ vs.length && vs.length ≤ 4 then
+      if 2 ≤ vs.length && vs.length ≤ 256 then
         let payloads := vs.foldr (fun v acc => v.fields ++ acc) []
-        if payloads.isEmpty then none else some (.float32 :: payloads)
+        if payloads.isEmpty then some [.float32]
+        else if vs.length ≤ 4 then some (.float32 :: payloads)
+        else none
       else
         none
     | none => none
