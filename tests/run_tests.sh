@@ -5132,7 +5132,7 @@ EOF
     # 38b. --target js ES Module + .d.ts end-to-end semantics (Int32 wrap, Int64 BigInt, self-TCO, ADT/guards, closures, UTF-8, json, eval order, 1e20 float, duplicate `_` params, withAlloca, gcHandle, extern init, 100KB MRU strByteAt)
     cat > "$TMP_DIR/t37_js.sdr" << 'EOF'
 use std.str.{intToStr, i64ToStr}
-use std.buf.{bufNew, bufPushStr, bufToString}
+use std.bytes.{bytesNew, bytesPushByte, bytesPushStr, bytesToString}
 use json.{parse as jsonParse, stringify as jsonStringify}
 use std.result.{Result, Ok, Err}
 use std.option.{Option, Some, None}
@@ -5215,13 +5215,13 @@ def testAllocaAndHandles(): Int = {
 }
 
 def testLargeStrLinear(): Int = {
-    let b = bufNew();
+    let b = bytesNew();
     let i = cellNew(0);
     while (cellGet(i) < 10000) {
-        bufPushStr(b, "0123456789");
+        bytesPushStr(b, "0123456789");
         cellSet(i, cellGet(i) + 1)
     };
-    let big = bufToString(b);
+    let big = bytesToString(b);
     let n = strLen(big);
     let sum = cellNew(0);
     let k = cellNew(0);
@@ -5237,11 +5237,11 @@ def testUtf8RawByteSliceAndFromBytes(): String = {
     let b0 = strSlice(e, 0, 1);
     let b1 = strSlice(e, 1, 2);
     let rejoined = b0 + b1;
-    let rawArr = arrayNew(3, 0);
-    arraySet(rawArr, 0, 255);
-    arraySet(rawArr, 1, 0);
-    arraySet(rawArr, 2, 65);
-    let rawStr = strFromBytes(rawArr, 3);
+    let rawBuf = bytesNew();
+    bytesPushByte(rawBuf, 255);
+    bytesPushByte(rawBuf, 0);
+    bytesPushByte(rawBuf, 65);
+    let rawStr = bytesToString(rawBuf);
     intToStr(strLen(b0)) + ":"
     + (if (rejoined == e) "eq" else "neq") + ":"
     + intToStr(strLen(rawStr)) + ":"
@@ -14142,6 +14142,7 @@ PASS=$((PASS + 1))
 # (c) Canonical sys.ffi / sys.gc / sys.io.writeChar APIs run with 0 warnings and enforce NoScoped
 cat > "$TMP_DIR/t65_canonical_apis.sdr" << 'EOF'
 use std.str.intToStr
+use std.bytes.{bytesNew, bytesPushByte, bytesToString}
 use sys.ffi.{
     allocBytes, setByte, byteAt, readI8, writeU16Le, readU16Le, writeI32Le, readI32Le,
     writeI64Le, readI64Le, writeF32Le, readF32Le, copyBytes, copyFromStr, sliceToString,
@@ -14252,6 +14253,7 @@ PASS=$((PASS + 1))
 if command -v node >/dev/null 2>&1; then
     cat > "$TMP_DIR/t65_wasmgc_ffi_io.sdr" << 'EOF'
 use std.str.intToStr
+use std.bytes.{bytesNew, bytesPushByte, bytesToString}
 use sys.ffi.{withStack, withForeign, foreignAlloc}
 use sys.io.writeChar
 def main(): Void = {
@@ -16163,23 +16165,24 @@ PASS=$((PASS + 1))
 # (a) Embedded NUL-byte parity across Native, Native -g, JS, and WasmGC + O(1) strLen & upper-bounds-checked strByteAt
 cat > "$TMP_DIR/t67_nul_string.sdr" << 'EOF'
 use std.str.intToStr
+use std.bytes.{bytesNew, bytesPushByte, bytesToString}
 use std.simd.{strFindByte, simdLoadStr}
 
 def main(): Void = {
-    let arr = arrayNew(5, 0);
-    arraySet(arr, 0, 65);
-    arraySet(arr, 1, 0);
-    arraySet(arr, 2, 66);
-    arraySet(arr, 3, 0);
-    arraySet(arr, 4, 67);
-    let s1 = strFromBytes(arr, 5);
-    let arr2 = arrayNew(5, 0);
-    arraySet(arr2, 0, 65);
-    arraySet(arr2, 1, 0);
-    arraySet(arr2, 2, 66);
-    arraySet(arr2, 3, 0);
-    arraySet(arr2, 4, 68);
-    let s2 = strFromBytes(arr2, 5);
+    let b1 = bytesNew();
+    bytesPushByte(b1, 65);
+    bytesPushByte(b1, 0);
+    bytesPushByte(b1, 66);
+    bytesPushByte(b1, 0);
+    bytesPushByte(b1, 67);
+    let s1 = bytesToString(b1);
+    let b2 = bytesNew();
+    bytesPushByte(b2, 65);
+    bytesPushByte(b2, 0);
+    bytesPushByte(b2, 66);
+    bytesPushByte(b2, 0);
+    bytesPushByte(b2, 68);
+    let s2 = bytesToString(b2);
     let lit = "A\0B\0C";
     let cat = s1 + s2;
     let sl = strSlice(s1, 1, 4);
@@ -16231,13 +16234,13 @@ PASS=$((PASS + 1))
 cat > "$TMP_DIR/t67_bytes_mmap.sdr" << 'EOF'
 use std.str.intToStr
 use std.result.{Ok, Err}
-use std.bytes.{bytesNew, bytesLen, bytesGet, bytesSet, bytesSlice, bytesFromString, bytesToString, bytesWithPtr}
+use std.bytes.{bytesZeroed, bytesLen, bytesGet, bytesSet, bytesSlice, bytesFromString, bytesToString, bytesWithPtr}
 use std.buf.{bufNew, bufPushBytes, bufToBytes, bufWithScopedPtr}
 use sys.fs.{writeFileBytes, readFileBytes, withMmap, mmapLen, mmapByteAt, mmapReadBytes, mmapSliceToString}
 use sys.ffi.byteAt
 
 def main(): Void = {
-    let b = bytesNew(4);
+    let b = bytesZeroed(4);
     bytesSet(b, 0, 71);
     bytesSet(b, 1, 0);
     bytesSet(b, 2, 83);
@@ -16297,8 +16300,8 @@ if "$SIDRA_BIN" check "$TMP_DIR/t67_mmap_escape_closure.sdr" >/dev/null 2>&1; th
     exit 1
 fi
 cat > "$TMP_DIR/t67_bytes_escape_ptr.sdr" << 'EOF'
-use std.bytes.{bytesNew, bytesWithPtr}
-def main(): Void = { let _ = bytesWithPtr(bytesNew(4), (p, _) -> p); () }
+use std.bytes.{bytesZeroed, bytesWithPtr}
+def main(): Void = { let _ = bytesWithPtr(bytesZeroed(4), (p, _) -> p); () }
 EOF
 if "$SIDRA_BIN" check "$TMP_DIR/t67_bytes_escape_ptr.sdr" >/dev/null 2>&1; then
     echo "FAIL [stage3_bytes_escape_ptr]: expected bytesWithPtr to reject escaping ScopedPtr" >&2
@@ -16309,14 +16312,14 @@ PASS=$((PASS + 1))
 # (e) Regression: local function parameter `f` must not be hijacked by top-level `def f`, and WasmGC strByteAt rejects >= 2^32 index
 cat > "$TMP_DIR/t67_local_param_shadow.sdr" << 'EOF'
 use std.str.intToStr
-use std.bytes.{bytesNew, bytesWithPtr}
+use std.bytes.{bytesZeroed, bytesWithPtr}
 def f(x: Int): Int = x + 100
 def applyF(g: (Int -> Int), x: Int): Int = {
     let f = g;
     f(x)
 }
 def main(): Void = {
-    let b = bytesNew(4);
+    let b = bytesZeroed(4);
     let n = bytesWithPtr(b, (_, len) -> len);
     printLn(intToStr(applyF(v -> v * 2, 5)) + "|" + intToStr(f(1)) + "|" + intToStr(n))
 }
@@ -16651,6 +16654,7 @@ PASS=$((PASS + 1))
 # 71. Stage 5: `sys.ffi.RawPtr` unification (`Ptr`/`ScopedPtr`, `Float32` F32 ops) & 1-param `Add`/`Sub`/`Mul`/`Div` (no SIMD scalar broadcast)
 cat > "$TMP_DIR/t71_stage5_rawptr_pos.sdr" << 'EOF'
 use std.str.intToStr
+use std.bytes.{bytesNew, bytesPushByte, bytesToString}
 use sys.ffi.{
     RawPtr, allocBytes, withStack, withForeign, foreignAlloc,
     offset, byteAt, setByte, readI8, readU16Le, readI32Le, readU32Le,
@@ -16680,10 +16684,11 @@ def (RawPtr p) => exerciseRawPtr(buf: p): String = {
     copyBytes(buf, 48, buf, 40, 6);
     let bSum = byteAt(buf, 48) + byteAt(buf, 53);
     // Regression: NUL-containing binary string copy & >2^53 BigInt truncation in setByte/writeU16Le
-    let nulArr = arrayNew(3, 65);
-    arraySet(nulArr, 1, 0);
-    arraySet(nulArr, 2, 66);
-    let nulStr = strFromBytes(nulArr, 3);
+    let nulBuf = bytesNew();
+    bytesPushByte(nulBuf, 65);
+    bytesPushByte(nulBuf, 0);
+    bytesPushByte(nulBuf, 66);
+    let nulStr = bytesToString(nulBuf);
     copyFromStr(buf, 54, nulStr, 3);
     // Regression: non-positive lengths are no-ops across all backends without corrupting target bytes
     copyFromStr(buf, 54, "ZZZ", 0);
@@ -16728,13 +16733,15 @@ fi
 for ov_kind in ptr scoped; do
     if [ "$ov_kind" = "ptr" ]; then
         cat > "$TMP_DIR/t71_copy_overlen_${ov_kind}.sdr" << 'EOF'
+use std.bytes.{bytesNew, bytesPushByte, bytesToString}
 use sys.ffi.{allocBytes, copyFromStr}
-def main(): Void = { let a = arrayNew(3, 65); arraySet(a, 1, 0); arraySet(a, 2, 66); let p = allocBytes(16); copyFromStr(p, 0, strFromBytes(a, 3), 4) }
+def main(): Void = { let b = bytesNew(); bytesPushByte(b, 65); bytesPushByte(b, 0); bytesPushByte(b, 66); let p = allocBytes(16); copyFromStr(p, 0, bytesToString(b), 4) }
 EOF
     else
         cat > "$TMP_DIR/t71_copy_overlen_${ov_kind}.sdr" << 'EOF'
+use std.bytes.{bytesNew, bytesPushByte, bytesToString}
 use sys.ffi.{withStack, copyFromStr}
-def main(): Void = { let a = arrayNew(3, 65); arraySet(a, 1, 0); arraySet(a, 2, 66); withStack(16, sp -> copyFromStr(sp, 0, strFromBytes(a, 3), 4)) }
+def main(): Void = { let b = bytesNew(); bytesPushByte(b, 65); bytesPushByte(b, 0); bytesPushByte(b, 66); withStack(16, sp -> copyFromStr(sp, 0, bytesToString(b), 4)) }
 EOF
     fi
     "$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/t71_copy_overlen_${ov_kind}$EXE_EXT" "$TMP_DIR/t71_copy_overlen_${ov_kind}.sdr"
@@ -16834,8 +16841,8 @@ if ! printf '%s' "$T71_SL_JSON" | grep -q "def pick((first, second): (a, a)): a 
     exit 1
 fi
 "$SIDRA_BIN" doc --html --no-stdlib --out "$TMP_DIR/t71_doc_html" "$TMP_DIR/t71_doc_sameline.sdr" >/dev/null
-if ! grep -rq "def pick((first, second): (a, a)): a // (default)" "$TMP_DIR/t71_doc_html"; then
-    echo "FAIL [stage5_doc_pat_default_html]: expected destructured param in HTML doc" >&2
+if ! find "$TMP_DIR/t71_doc_html/modules" -name "*.html" -exec grep -q '<span class="fn">pick</span>((first, second): (a, a)): a' {} +; then
+    echo "FAIL [stage5_doc_pat_default_html]: expected destructured param in rendered HTML module page" >&2
     exit 1
 fi
 cat > "$TMP_DIR/t71_scoped_dep_hint.sdr" << 'EOF'
@@ -16851,6 +16858,114 @@ if ! printf '%s' "$T71_DEP" | grep -q "sys.ffi.withForeign"; then
     exit 1
 fi
 echo "PASS [stage5_doc_and_dep_hints]: sidra doc sys.ffi named params/docs & withForeign deprecation hints verified"
+PASS=$((PASS + 1))
+
+# 72. Stage 6: Unified growable `std.bytes.Bytes`, deprecated `std.buf` alias, & retired `strFromBytes`
+cat > "$TMP_DIR/t72_stage6_bytes_pos.sdr" << 'EOF'
+use std.str.intToStr
+use std.len.{len, isEmpty}
+use std.bytes.{
+    Bytes, bytesNew, bytesWithCap, bytesZeroed, bytesLen, bytesClear,
+    bytesGet, bytesSet, bytesPushByte, bytesPushChar, bytesPushStr,
+    bytesPushLine, bytesPushInt, bytesPushBytes, bytesPushSlice,
+    bytesCopy, bytesSlice, bytesFromString, bytesToString,
+    bytesSliceToString, bytesWithPtr
+}
+use sys.ffi.byteAt
+
+def main(): Void = {
+    let b = bytesNew();
+    let e0 = if (isEmpty(b)) 1 else 0;
+    bytesPushStr(b, "Si");
+    bytesPushByte(b, 0);
+    bytesPushChar(b, 'd');
+    bytesPushInt(b, -42);
+    // Self-aliasing push must safely double buffer without corruption
+    bytesPushBytes(b, b);
+    let doubledLen = len(b);
+    let midNul = bytesGet(b, 2);
+    let midNul2 = bytesGet(b, 9);
+    // Slice & Eq check
+    let left = bytesSlice(b, 0, 7);
+    let right = bytesSlice(b, 7, 14);
+    let eqSame = if (left == right) 1 else 0;
+    let z = bytesZeroed(4);
+    bytesCopy(z, 1, left, 0, 2);
+    bytesSet(z, 3, 99);
+    let eqDiff = if (left == z) 1 else 0;
+    let scVal = bytesWithPtr(z, (p, n) -> byteAt(p, 1) + byteAt(p, 3) + n);
+    // Round-trip NUL-containing Bytes <-> String & bytesPushLine / bytesClear
+    let s = bytesToString(left);
+    let rt = bytesFromString(s);
+    let rtEq = if (rt == left && bytesSliceToString(rt, 3, 4) == "d-42") 1 else 0;
+    let c = bytesWithCap(8);
+    bytesPushLine(c, "ok");
+    let lineLen = bytesLen(c);
+    bytesClear(c);
+    let afterClear = if (isEmpty(c) && bytesLen(c) == 0) 1 else 0;
+    // Grow beyond initial capacity
+    let big = bytesWithCap(32);
+    let k = cell 0;
+    while (@k < 100) {
+        bytesPushByte(big, @k & 255);
+        k <- @k + 1
+    };
+    printLn(
+        intToStr(e0) + "|" + intToStr(doubledLen) + "|" + intToStr(midNul) + "|" + intToStr(midNul2)
+        + "|" + intToStr(eqSame) + "|" + intToStr(eqDiff) + "|" + intToStr(scVal)
+        + "|" + intToStr(rtEq) + "|" + intToStr(lineLen) + "|" + intToStr(afterClear)
+        + "|" + intToStr(bytesLen(big)) + "|" + intToStr(bytesGet(big, 99))
+    )
+}
+EOF
+T72_CHK="$("$SIDRA_BIN" check "$TMP_DIR/t72_stage6_bytes_pos.sdr" 2>&1)"
+if printf '%s' "$T72_CHK" | grep -q "error\|warning"; then
+    echo "FAIL [stage6_bytes_check]: unexpected diagnostic: $T72_CHK" >&2
+    exit 1
+fi
+T72_EXP="1|14|0|0|1|0|186|1|3|1|100|99"
+"$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/t72_stage6_bytes_pos$EXE_EXT" "$TMP_DIR/t72_stage6_bytes_pos.sdr"
+assert_eq "stage6_bytes_native" "$T72_EXP" "$("$TMP_DIR/t72_stage6_bytes_pos$EXE_EXT")"
+if command -v node >/dev/null 2>&1; then
+    "$SIDRA_BIN" --target js -o "$TMP_DIR/t72_stage6_bytes_pos.mjs" "$TMP_DIR/t72_stage6_bytes_pos.sdr"
+    assert_eq "stage6_bytes_js" "$T72_EXP" "$(node "$TMP_DIR/t72_stage6_bytes_pos.mjs")"
+    "$SIDRA_BIN" --target wasm-gc -o "$TMP_DIR/t72_stage6_bytes_pos_wgc.wasm" "$TMP_DIR/t72_stage6_bytes_pos.sdr"
+    assert_eq "stage6_bytes_wasmgc" "$T72_EXP" "$(node "$TMP_DIR/t72_stage6_bytes_pos_wgc.mjs")"
+fi
+
+# Compatibility: `std.buf.StringBuf` is a type alias for `std.bytes.Bytes` and emits deprecation hints
+cat > "$TMP_DIR/t72_buf_compat.sdr" << 'EOF'
+use std.bytes.{Bytes, bytesPushStr, bytesToString}
+use std.buf.{StringBuf, bufNew, bufPushByte}
+def main(): Void = {
+    let b: StringBuf = bufNew();
+    let asBytes: Bytes = b;
+    bytesPushStr(asBytes, "hi");
+    bufPushByte(b, 33);
+    printLn(bytesToString(asBytes))
+}
+EOF
+T72_DEP="$("$SIDRA_BIN" check "$TMP_DIR/t72_buf_compat.sdr" 2>&1)"
+if ! printf '%s' "$T72_DEP" | grep -q "warning\[deprecated\]: 'std.buf.StringBuf'" || ! printf '%s' "$T72_DEP" | grep -q "std.bytes.bytesNew"; then
+    echo "FAIL [stage6_buf_dep_warn]: expected std.buf deprecation warnings pointing to std.bytes:\n$T72_DEP" >&2
+    exit 1
+fi
+"$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/t72_buf_compat$EXE_EXT" "$TMP_DIR/t72_buf_compat.sdr"
+assert_eq "stage6_buf_compat_native" "hi!" "$("$TMP_DIR/t72_buf_compat$EXE_EXT")"
+
+# Negative: removed `strFromBytes` rejected with migration hint pointing to `std.bytes`
+cat > "$TMP_DIR/t72_neg_strFromBytes.sdr" << 'EOF'
+def main(): Void = { let a = arrayNew(1, 65); let _ = strFromBytes(a, 1); () }
+EOF
+set +e
+T72_SFB="$("$SIDRA_BIN" check "$TMP_DIR/t72_neg_strFromBytes.sdr" 2>&1)"
+T72_SFB_RC=$?
+set -e
+if [ "$T72_SFB_RC" -eq 0 ] || ! printf '%s' "$T72_SFB" | grep -q "std.bytes"; then
+    echo "FAIL [stage6_neg_strFromBytes]: expected compile error with std.bytes hint, got rc=$T72_SFB_RC:\n$T72_SFB" >&2
+    exit 1
+fi
+echo "PASS [stage6_bytes_compat_and_neg]: unified std.bytes.Bytes, std.buf alias warnings, and retired strFromBytes verified"
 PASS=$((PASS + 1))
 
 echo "All $PASS end-to-end test suites passed!"
