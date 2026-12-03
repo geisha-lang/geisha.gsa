@@ -168,8 +168,7 @@ def _iter_sidra_ident_tokens(text: str):
                 i += 1
             else:
                 i = n
-        elif ch == '"' or ch == "'":
-            quote = ch
+        elif ch == '"':
             i += 1
             while i < n:
                 c = text[i]
@@ -177,17 +176,29 @@ def _iter_sidra_ident_tokens(text: str):
                     if text[i + 1] == "\n":
                         lineno += 1
                     i += 2
-                elif c == quote:
+                elif c == '"':
                     i += 1
                     break
                 else:
                     if c == "\n":
                         lineno += 1
                     i += 1
-        elif ch.isalpha() or ch == "_":
+        elif ch == "'":
+            # Mirror src/lexer.sdr fixed-length Char literal rules: `'\\x'` (4) or `'x'` incl. `'''` (3).
+            if i + 3 < n and text[i + 1] == "\\" and text[i + 3] == "'":
+                if text[i + 2] == "\n":
+                    lineno += 1
+                i += 4
+            elif i + 2 < n and text[i + 2] == "'":
+                if text[i + 1] == "\n":
+                    lineno += 1
+                i += 3
+            else:
+                i += 1
+        elif ("A" <= ch <= "Z") or ("a" <= ch <= "z") or ch == "_":
             start = i
             i += 1
-            while i < n and (text[i].isalnum() or text[i] == "_"):
+            while i < n and (("A" <= text[i] <= "Z") or ("a" <= text[i] <= "z") or ("0" <= text[i] <= "9") or text[i] == "_"):
                 i += 1
             yield lineno, text[start:i]
         else:

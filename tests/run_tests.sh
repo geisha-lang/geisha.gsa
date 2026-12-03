@@ -17581,6 +17581,8 @@ with tempfile.TemporaryDirectory() as td:
     (sdir / "cases.sdr").write_text(
         '/* doc example:\nextern "ignored" def nope(): Void\n*/\n'
         'pub def s(): String = "extern inside string"\n'
+        "pub def q(): Char = '''\n"
+        "pub def esc(): Char = '\\''\n"
         'pub /* public binding */ extern "abs" def magnitude(x: Int32): Int32\n'
         'pub def ok(): Int = 1; extern "labs" def labs64(x: Int): Int\n',
         encoding="utf-8",
@@ -17591,7 +17593,7 @@ with tempfile.TemporaryDirectory() as td:
         check_agent_docs.check_no_extern_in_std(errs)
     finally:
         gen_stdlib.STDLIB_DIR = orig
-    assert len(errs) == 2 and ":5:" in errs[0] and ":6:" in errs[1], f"unexpected errors: {errs}"
+    assert len(errs) == 2 and ":7:" in errs[0] and ":8:" in errs[1], f"unexpected errors: {errs}"
 PY
 
 # Regression: removeFile must reject empty directories on all platforms (returning Err and preserving directory)
