@@ -16565,10 +16565,10 @@ cat > "$TMP_DIR/t69_null_str_host.c" << 'EOF'
 extern void __geisha_init(void);
 extern const char *t69_gs_ext_null(void);
 extern const char *t69_gs_ext_ok(void);
-extern const char *exp_null(void);
-extern const char *exp_ok(void);
-extern int64_t exp_pass_null(void);
-extern int64_t exp_pass_ok(void);
+extern const char *exp_null(void *fvs);
+extern const char *exp_ok(void *fvs);
+extern int64_t exp_pass_null(void *fvs);
+extern int64_t exp_pass_ok(void *fvs);
 
 int64_t t69_c_is_null(const char *s) {
     return s == NULL ? 1 : 0;
@@ -16576,12 +16576,12 @@ int64_t t69_c_is_null(const char *s) {
 
 int main(void) {
     __geisha_init();
-    int p1 = (int)exp_pass_null();
+    int p1 = (int)exp_pass_null(NULL);
     int p2 = (t69_gs_ext_null() == NULL) ? 1 : 0;
-    int p3 = (exp_null() == NULL) ? 1 : 0;
-    int q1 = (int)exp_pass_ok();
+    int p3 = (exp_null(NULL) == NULL) ? 1 : 0;
+    int q1 = (int)exp_pass_ok(NULL);
     const char *s2 = t69_gs_ext_ok();
-    const char *s3 = exp_ok();
+    const char *s3 = exp_ok(NULL);
     int q2 = (s2 != NULL && strcmp(s2, "ok") == 0) ? 1 : 0;
     int q3 = (s3 != NULL && strcmp(s3, "ok") == 0) ? 1 : 0;
     printf("%d%d%d|%d%d%d\n", p1, p2, p3, q1, q2, q3);
@@ -16600,6 +16600,56 @@ assert_eq "stage3_null_str_cabi_outbound" "111|011" "$("$TMP_DIR/t69_null_cabi$E
 "$CC" $HOST_CC_TARGET -O2 $HOST_CC_PTHREAD \
     "$TMP_DIR/t69_null_str_host.c" "$TMP_DIR/libt69_null_cabi_g.a" $HOST_CC_LIBS -o "$TMP_DIR/t69_null_cabi_g$EXE_EXT"
 assert_eq "stage3_null_str_cabi_outbound_dbg" "111|011" "$("$TMP_DIR/t69_null_cabi_g$EXE_EXT")"
+
+# (i) Astra PR #129 Round 7 regression: @__geisha_main must be `noinline` so stack-promoted locals stay strictly below @main's GC %anchor across multi-CGU -O2 builds
+cat > "$TMP_DIR/t70_main_anchor_gc.gsa" << 'EOF'
+use std.option.{Option, Some, None}
+use std.str.intToStr
+use std.map.{Map, mapNew, mapInsert, mapGet, mapRemove, mapLen}
+extern "gc_collect_major" def gcCollectMajor(): Void
+data Rec { a: Int, b: String, c: Int }
+def main(): Void = {
+    let m: Map String Int = mapNew();
+    let arr: MutArray Rec = arrayNewZeroed(384);
+    let i = cell 0;
+    while (@i < 384) {
+        let k = @i;
+        let key = "key-" + intToStr(k);
+        mapInsert(m, key, k * 10 + 1);
+        arraySet(arr, k, Rec { a: k, b: "val-" + intToStr(k), c: k * 2 });
+        i <- k + 1
+    };
+    gcCollectMajor();
+    gcCollectMajor();
+    let bad = cell 0;
+    let recBad = cell 0;
+    let j = cell 0;
+    while (@j < 384) {
+        let k = @j;
+        let key = "key-" + intToStr(k);
+        match mapGet(m, key) {
+            Some(v) -> if (v != k * 10 + 1) bad <- @bad + 1 else (),
+            None -> bad <- @bad + 1,
+        };
+        let r = arrayGet(arr, k);
+        if (r.a != k || r.b != "val-" + intToStr(k) || r.c != k * 2) recBad <- @recBad + 1 else ();
+        if ((k & 1) == 0) {
+            let _ = mapRemove(m, key);
+            ()
+        } else ();
+        j <- k + 1
+    };
+    printLn(intToStr(@bad) + "|" + intToStr(@recBad) + "|" + intToStr(mapLen(m)))
+}
+EOF
+"$GEISHA_BIN" --no-cache -O2 --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/t70_main_anchor_gc$EXE_EXT" "$TMP_DIR/t70_main_anchor_gc.gsa"
+assert_eq "stage3_main_stack_anchor_noinline_gc" "0|0|192" "$("$TMP_DIR/t70_main_anchor_gc$EXE_EXT")"
+"$GEISHA_BIN" -e -o "$TMP_DIR/t70_main_anchor_gc.ll" "$TMP_DIR/t70_main_anchor_gc.gsa"
+if ! grep -q "define internal void @__geisha_main() noinline nounwind" "$TMP_DIR/t70_main_anchor_gc.ll"; then
+    echo "FAIL [stage3_main_noinline_ir]: expected @__geisha_main to carry noinline attribute" >&2
+    exit 1
+fi
+PASS=$((PASS + 1))
 
 echo "All $PASS end-to-end test suites passed!"
 
