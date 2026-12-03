@@ -776,8 +776,19 @@ char *gs_sys_file_identity(const char *path)
     return out;
 }
 
-void *gs_sys_mmap_open(const char *path)
+int64_t gs_sys_fp_size(void *fp)
 {
+    if (fp == NULL) return -1;
+    int fd = _fileno((FILE *)fp);
+    if (fd < 0) return -1;
+    struct _stat64 st;
+    if (_fstat64(fd, &st) != 0 || (st.st_mode & _S_IFREG) == 0 || st.st_size < 0) return -1;
+    return (int64_t)st.st_size;
+}
+
+void *gs_sys_mmap_open_len(const char *path, int64_t *out_len)
+{
+    if (out_len != NULL) *out_len = -1;
     if (path == NULL || path[0] == '\0') return NULL;
     wchar_t *wp = gs_utf8_to_wide(path);
     if (wp == NULL) return NULL;
@@ -787,18 +798,51 @@ void *gs_sys_mmap_open(const char *path)
     free(wp);
     if (hFile == INVALID_HANDLE_VALUE) return NULL;
 
-    LARGE_INTEGER sz;
-    if (!GetFileSizeEx(hFile, &sz) || sz.QuadPart <= 0) {
+    if (GetFileType(hFile) != FILE_TYPE_DISK) {
         CloseHandle(hFile);
         return NULL;
     }
-    HANDLE hMap = CreateFileMappingW(hFile, NULL, PAGE_READONLY, 0, 0, NULL);
+    BY_HANDLE_FILE_INFORMATION fi;
+    if (!GetFileInformationByHandle(hFile, &fi) || (fi.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
+        CloseHandle(hFile);
+        return NULL;
+    }
+    LARGE_INTEGER sz;
+    if (!GetFileSizeEx(hFile, &sz) || sz.QuadPart < 0) {
+        CloseHandle(hFile);
+        return NULL;
+    }
+    if (sz.QuadPart == 0) {
+        CloseHandle(hFile);
+        if (out_len != NULL) *out_len = 0;
+        return NULL;
+    }
+    if ((uint64_t)sz.QuadPart > (uint64_t)((SIZE_T)-1)) {
+        CloseHandle(hFile);
+        return NULL;
+    }
+    HANDLE hMap = CreateFileMappingW(
+        hFile, NULL, PAGE_READONLY,
+        (DWORD)sz.HighPart, (DWORD)sz.LowPart, NULL);
     CloseHandle(hFile);
     if (hMap == NULL) return NULL;
 
-    void *view = MapViewOfFile(hMap, FILE_MAP_READ, 0, 0, 0);
+    SIZE_T map_len = (SIZE_T)sz.QuadPart;
+    void *view = MapViewOfFile(hMap, FILE_MAP_READ, 0, 0, map_len);
     CloseHandle(hMap);
+    if (view == NULL) return NULL;
+    MEMORY_BASIC_INFORMATION mbi;
+    if (VirtualQuery(view, &mbi, sizeof(mbi)) == 0 || mbi.RegionSize < map_len) {
+        UnmapViewOfFile(view);
+        return NULL;
+    }
+    if (out_len != NULL) *out_len = (int64_t)sz.QuadPart;
     return view;
+}
+
+void *gs_sys_mmap_open(const char *path)
+{
+    return gs_sys_mmap_open_len(path, NULL);
 }
 
 int32_t gs_sys_mmap_close(void *ptr, int64_t len)

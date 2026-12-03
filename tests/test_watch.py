@@ -147,28 +147,58 @@ def test_watch_run_long_running_and_sigterm(geisha_bin: str, env: dict[str, str]
     import re
     import signal
 
+    win_kernel32 = None
+    if sys.platform == "win32":
+        import ctypes
+        from ctypes import wintypes
+
+        win_kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        win_kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        win_kernel32.OpenProcess.restype = ctypes.c_void_p
+        win_kernel32.TerminateProcess.argtypes = [ctypes.c_void_p, wintypes.UINT]
+        win_kernel32.TerminateProcess.restype = wintypes.BOOL
+        win_kernel32.WaitForSingleObject.argtypes = [ctypes.c_void_p, wintypes.DWORD]
+        win_kernel32.WaitForSingleObject.restype = wintypes.DWORD
+        win_kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+        win_kernel32.CloseHandle.restype = wintypes.BOOL
+
+    def win_open_proc(pid: int) -> int | None:
+        if win_kernel32 is None:
+            return None
+        PROCESS_TERMINATE = 0x0001
+        SYNCHRONIZE = 0x00100000
+        h = win_kernel32.OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, False, pid)
+        return h if h else None
+
+    def win_handle_alive(h: int) -> bool:
+        assert win_kernel32 is not None
+        WAIT_TIMEOUT = 0x00000102
+        return win_kernel32.WaitForSingleObject(h, 0) == WAIT_TIMEOUT
+
+    def win_terminate_and_close(h: int) -> None:
+        assert win_kernel32 is not None
+        try:
+            if win_handle_alive(h):
+                win_kernel32.TerminateProcess(h, 1)
+                win_kernel32.WaitForSingleObject(h, 3000)
+        finally:
+            win_kernel32.CloseHandle(h)
+
     def pid_alive(pid: int) -> bool:
         if sys.platform == "win32":
             import ctypes
-            from ctypes import wintypes
 
             SYNCHRONIZE = 0x00100000
             WAIT_TIMEOUT = 0x00000102
             ERROR_INVALID_PARAMETER = 87
-            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-            kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
-            kernel32.OpenProcess.restype = ctypes.c_void_p
-            kernel32.WaitForSingleObject.argtypes = [ctypes.c_void_p, wintypes.DWORD]
-            kernel32.WaitForSingleObject.restype = wintypes.DWORD
-            kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
-            kernel32.CloseHandle.restype = wintypes.BOOL
-            h = kernel32.OpenProcess(SYNCHRONIZE, False, pid)
+            assert win_kernel32 is not None
+            h = win_kernel32.OpenProcess(SYNCHRONIZE, False, pid)
             if not h:
                 return ctypes.get_last_error() != ERROR_INVALID_PARAMETER
             try:
-                return kernel32.WaitForSingleObject(h, 0) == WAIT_TIMEOUT
+                return win_kernel32.WaitForSingleObject(h, 0) == WAIT_TIMEOUT
             finally:
-                kernel32.CloseHandle(h)
+                win_kernel32.CloseHandle(h)
         try:
             os.kill(pid, 0)
             return True
@@ -213,12 +243,18 @@ def test_watch_run_long_running_and_sigterm(geisha_bin: str, env: dict[str, str]
         reader = StreamReader(proc.stdout)
         pid1 = None
         pid2 = None
+        h1 = None
+        h2 = None
         try:
             out1 = reader.read_until("SERVER_V1_PID=")
             m1 = re.search(r"SERVER_V1_PID=(\d+)", out1)
             assert m1 is not None, f"missing PID in V1 output:\n{out1}"
             pid1 = int(m1.group(1))
-            assert pid_alive(pid1), f"expected V1 child pid {pid1} to be running"
+            if sys.platform == "win32":
+                h1 = win_open_proc(pid1)
+                assert h1 is not None and win_handle_alive(h1), f"expected V1 child pid {pid1} to be running"
+            else:
+                assert pid_alive(pid1), f"expected V1 child pid {pid1} to be running"
 
             # Edit while V1 child is STILL RUNNING -> watcher must kill V1 and start V2!
             time.sleep(0.1)
@@ -228,12 +264,26 @@ def test_watch_run_long_running_and_sigterm(geisha_bin: str, env: dict[str, str]
             assert m2 is not None, f"missing PID in V2 output:\n{out2}"
             pid2 = int(m2.group(1))
             assert pid2 != pid1, f"expected new PID on restart, got same {pid2}"
+            if sys.platform == "win32":
+                h2 = win_open_proc(pid2)
             # V1 child must be dead & reaped
             deadline = time.monotonic() + 3.0
-            while pid_alive(pid1) and time.monotonic() < deadline:
-                time.sleep(0.05)
-            assert not pid_alive(pid1), f"V1 child pid {pid1} leaked after watch restart!"
-            assert pid_alive(pid2), f"expected V2 child pid {pid2} to be running"
+            if sys.platform == "win32":
+                assert h1 is not None
+                while win_handle_alive(h1) and time.monotonic() < deadline:
+                    time.sleep(0.05)
+                assert not win_handle_alive(h1), f"V1 child pid {pid1} leaked after watch restart!"
+                win_kernel32.CloseHandle(h1)
+                h1 = None
+            else:
+                while pid_alive(pid1) and time.monotonic() < deadline:
+                    time.sleep(0.05)
+                assert not pid_alive(pid1), f"V1 child pid {pid1} leaked after watch restart!"
+            pid1 = None
+            if sys.platform == "win32":
+                assert h2 is not None and win_handle_alive(h2), f"expected V2 child pid {pid2} to be running"
+            else:
+                assert pid_alive(pid2), f"expected V2 child pid {pid2} to be running"
 
             # Send SIGTERM to watcher (POSIX) -> watcher exits cleanly and does NOT leave pid2 as an orphan!
             if os.name != "nt":
@@ -244,6 +294,7 @@ def test_watch_run_long_running_and_sigterm(geisha_bin: str, env: dict[str, str]
                 while pid_alive(pid2) and time.monotonic() < deadline2:
                     time.sleep(0.05)
                 assert not pid_alive(pid2), f"V2 child pid {pid2} left orphaned after watcher SIGTERM!"
+                pid2 = None
             else:
                 proc.terminate()
                 proc.wait(timeout=5)
@@ -256,6 +307,10 @@ def test_watch_run_long_running_and_sigterm(geisha_bin: str, env: dict[str, str]
                             os.kill(p, signal.SIGKILL)
                         except ProcessLookupError:
                             pass
+            else:
+                for h in (h1, h2):
+                    if h is not None:
+                        win_terminate_and_close(h)
 
 
 def main() -> int:

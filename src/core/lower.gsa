@@ -3,7 +3,7 @@
 use std.control.{Foldable, Lookup, lookup, forEach, foldl, any, all}
 use std.option.{Option, Some, None, mapOption, unwrapOr}
 use std.result.{Ok, Err}
-use std.list.{listRev, listAppend, listLen, listMap}
+use std.list.{listRev, listAppend, listLen, listMap, listFilter}
 use std.vec.{vecPush}
 use std.map.{Map, mapNew, mapGet, mapInsert, mapContains}
 use std.str.{intToStr}
@@ -89,7 +89,7 @@ pub def assocLookupStr(xs: List (String, String), key: String): Option String = 
 
 def lookupDirectTarget(ctx: KCtx, name: String): Option String =
     match assocLookup(@ctx.kLocalDirect, name) {
-        Some(t) -> Some(t),
+        Some(t) -> if (strLen(t) > 0) Some(t) else None,
         None -> mapGet(ctx.kTopDirect, name),
     }
 
@@ -185,17 +185,31 @@ def normalizeAndCollectPattern(ctx: KCtx, pat: Pattern, scrutTy: Type): (Pattern
     },
 }
 
+def shadowPolyNames(poly: List (String, (String, List VarDecl, Scheme)), names: List String): List (String, (String, List VarDecl, Scheme)) =
+    match poly {
+        Nil -> Nil,
+        _ -> listFilter(poly, entry -> { let (k, _) = entry; !listContainsStr(names, k) }),
+    }
+
 pub def transLambda(ctx: KCtx, params: List VarDecl, bodyForm: Form, capFv: Bool): (List VarDecl, List VarDecl, TaggedTerm) = {
     let outerEnv = @ctx.kLocalEnv;
+    let outerDirect = @ctx.kLocalDirect;
+    let outerPoly = @ctx.kPolyLifted;
     let innerEnv = cell outerEnv;
+    let innerDirect = cell outerDirect;
     let paramNames = cell Nil;
     forEach(params, (vd: VarDecl) -> {
         innerEnv <- Cons((vd.vname, vd.vscm), @innerEnv);
+        innerDirect <- Cons((vd.vname, ""), @innerDirect);
         paramNames <- Cons(vd.vname, @paramNames)
     });
     ctx.kLocalEnv <- @innerEnv;
+    ctx.kLocalDirect <- @innerDirect;
+    ctx.kPolyLifted <- shadowPolyNames(outerPoly, @paramNames);
     let bodyTerm = transformForm(ctx, bodyForm);
     ctx.kLocalEnv <- outerEnv;
+    ctx.kLocalDirect <- outerDirect;
+    ctx.kPolyLifted <- outerPoly;
 
     let fvs = if (!capFv) Nil else {
         let seen: Map String Bool = mapNew();
@@ -281,7 +295,10 @@ def resolveDirectCallee(ctx: KCtx, calleeExpr: Expr): Option String = match call
         if (n == "$builtin.withForeignPtr") Some("$builtin.withForeignPtr")
         else match assocLookup(@ctx.kLocalEnv, n) {
             None -> Some(n),
-            Some(_) -> lookupDirectTarget(ctx, n),
+            Some(_) -> match assocLookup(@ctx.kLocalDirect, n) {
+                Some(t) if (strLen(t) > 0) -> Some(t),
+                _ -> None,
+            },
         },
     _ -> None,
 }
@@ -917,12 +934,14 @@ acc <- MkTerm { tspan: form.pos, tscm: tform, tnode: TmLet(bvd, bval, @acc) }
                     _ -> transformForm(ctx, exp),
                 }
             } else {
-                let savedEnv = @ctx.kLocalEnv;
-                ctx.kLocalEnv <- Cons((vname, scm), savedEnv);
-                let resNode = match val.node {
+                match val.node {
                     ExAbs(ps, _, bd) -> {
-                        let clsFnId = makeClsName(ctx, vname);
+                        let savedEnv = @ctx.kLocalEnv;
                         let savedDirect = @ctx.kLocalDirect;
+                        let savedPoly = @ctx.kPolyLifted;
+                        ctx.kLocalEnv <- Cons((vname, scm), savedEnv);
+                        ctx.kPolyLifted <- shadowPolyNames(savedPoly, [vname]);
+                        let clsFnId = makeClsName(ctx, vname);
                         ctx.kLocalDirect <- Cons((vname, clsFnId), savedDirect);
                         let (ps1, fv1, bd1) = transLambda(ctx, ps, bd, true);
                         ctx.kLocalDirect <- savedDirect;
@@ -930,31 +949,47 @@ acc <- MkTerm { tspan: form.pos, tscm: tform, tnode: TmLet(bvd, bval, @acc) }
                         let (clsName, clsFvs) = match fv1 {
                             Nil -> defineFn(ctx, clsFnId, val.pos, scm, ps1, Nil, bd1),
                             _ -> {
+                                ctx.kLocalDirect <- Cons((vname, ""), savedDirect);
                                 let (ps2, fv2, bd2) = transLambda(ctx, ps, bd, true);
+                                ctx.kLocalDirect <- savedDirect;
                                 defineFn(ctx, clsFnId, val.pos, scm, ps2, fv2, bd2)
                             },
                         };
 
                         let expTerm = match clsFvs {
                             Nil -> {
-                                let sd2 = @ctx.kLocalDirect;
-                                ctx.kLocalDirect <- Cons((vname, clsName), sd2);
+                                ctx.kLocalDirect <- Cons((vname, clsName), savedDirect);
                                 let et = transformForm(ctx, exp);
-                                ctx.kLocalDirect <- sd2;
+                                ctx.kLocalDirect <- savedDirect;
                                 et
                             },
-                            _ -> transformForm(ctx, exp),
+                            _ -> {
+                                ctx.kLocalDirect <- Cons((vname, ""), savedDirect);
+                                let et = transformForm(ctx, exp);
+                                ctx.kLocalDirect <- savedDirect;
+                                et
+                            },
                         };
-                        TmMakeCls(vd, MkClosureSpec { clsEntry: clsName, clsFvs: clsFvs }, expTerm)
+                        ctx.kLocalEnv <- savedEnv;
+                        ctx.kPolyLifted <- savedPoly;
+                        MkTerm { tspan: form.pos, tscm: tform, tnode: TmMakeCls(vd, MkClosureSpec { clsEntry: clsName, clsFvs: clsFvs }, expTerm) }
                     },
                     _ -> {
+                        // Non-recursive `let`: lower RHS in the OUTER lexical environment before binding `vname`.
                         let valTerm = transformForm(ctx, val);
+                        let savedEnv = @ctx.kLocalEnv;
+                        let savedDirect = @ctx.kLocalDirect;
+                        let savedPoly = @ctx.kPolyLifted;
+                        ctx.kLocalEnv <- Cons((vname, scm), savedEnv);
+                        ctx.kLocalDirect <- Cons((vname, ""), savedDirect);
+                        ctx.kPolyLifted <- shadowPolyNames(savedPoly, [vname]);
                         let expTerm = transformForm(ctx, exp);
-                        TmLet(vd, valTerm, expTerm)
+                        ctx.kLocalEnv <- savedEnv;
+                        ctx.kLocalDirect <- savedDirect;
+                        ctx.kPolyLifted <- savedPoly;
+                        MkTerm { tspan: form.pos, tscm: tform, tnode: TmLet(vd, valTerm, expTerm) }
                     },
-                };
-                ctx.kLocalEnv <- savedEnv;
-                MkTerm { tspan: form.pos, tscm: tform, tnode: resNode }
+                }
             }
         },
 
@@ -1170,10 +1205,17 @@ acc <- MkTerm { tspan: form.pos, tscm: tform, tnode: TmLet(bvd, bval, @acc) }
             let cArms = listMap(arms, (a: MatchArm) -> {
                 let (normPat, binds) = normalizeAndCollectPattern(ctx, a.pat, scrutTy);
                 let savedEnv = @ctx.kLocalEnv;
+                let savedDirect = @ctx.kLocalDirect;
+                let savedPoly = @ctx.kPolyLifted;
+                let bindNames = listMap(binds, b -> { let (bn, _) = b; bn });
                 ctx.kLocalEnv <- listAppend(binds, savedEnv);
+                ctx.kLocalDirect <- listAppend(listMap(bindNames, bn -> (bn, "")), savedDirect);
+                ctx.kPolyLifted <- shadowPolyNames(savedPoly, bindNames);
                 let gTerm = mapOption(a.guard, g -> transformForm(ctx, g));
                 let bTerm = transformForm(ctx, a.body);
                 ctx.kLocalEnv <- savedEnv;
+                ctx.kLocalDirect <- savedDirect;
+                ctx.kPolyLifted <- savedPoly;
                 MkCoreArm { caPat: normPat, caGuard: gTerm, caBody: bTerm }
             });
             MkTerm { tspan: form.pos, tscm: tform, tnode: TmMatch(scrutTerm, cArms) }
