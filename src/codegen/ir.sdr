@@ -4,7 +4,7 @@ use std.option.{Option, Some, None}
 use std.result.{Result, Ok, Err}
 use std.list.{listRev, listLen, listMap, listAppend}
 use std.vec.{Vec, vecNew, vecPush, vecLen, vecGetOr, vecToList}
-use std.map.{Map, mapNew, mapGet, mapInsert, mapContains}
+use std.map.{Map, mapNew, mapGet, mapInsert, mapContains, mapRemove}
 use std.buf.{StringBuf, bufNew, bufLen, bufPushStr, bufPushByte, bufPushBuf, bufToString}
 use std.str.{intToStr, strJoin, strStartsWith}
 use sys.ffi.{toString as ptrToString}
@@ -1168,6 +1168,8 @@ pub data ModEmitCtx {
         mcDbgLexFileIds: Map String Int,
         mcDbgLocCache: Map String Int,
         mcDbgTypeCache: Map String Int,
+        mcDbgDeferredTypes: Map String (Int, String, Int),
+        mcDbgDeferredOrder: Vec String,
         mcMultiCgu: Bool,
         mcIsBootCgu: Bool,
         mcDefinedInCgu: Map String Bool,
@@ -1875,9 +1877,8 @@ def dbgEmitStructTypeRec(
     )
 }
 
-def dbgEmitOpaqueStruct(mctx: ModEmitCtx, typeName: String, totalBytes: Int): Int = {
+def dbgEmitOpaqueStructWithId(mctx: ModEmitCtx, structId: Int, typeName: String, totalBytes: Int): Void = {
     let totalBits = if (totalBytes > 0) totalBytes * 8 else 8;
-    let structId = dbgAllocId(mctx);
     let elemsId = dbgAllocId(mctx);
     dbgEmitNode(mctx, elemsId, "!{}");
     dbgEmitNode(
@@ -1886,9 +1887,17 @@ def dbgEmitOpaqueStruct(mctx: ModEmitCtx, typeName: String, totalBytes: Int): In
         "distinct !DICompositeType(tag: DW_TAG_structure_type, name: \"" + escapeDbgStr(typeName)
         + "\", size: " + intToStr(totalBits)
         + ", elements: !" + intToStr(elemsId) + ")"
-    );
-    structId
+    )
 }
+
+pub def dbgFlushDeferredTypes(mctx: ModEmitCtx): Void =
+    forEach(mctx.mcDbgDeferredOrder, key -> match mapGet(mctx.mcDbgDeferredTypes, key) {
+        Some((structId, typeName, totalBytes)) -> {
+            let _ = mapRemove(mctx.mcDbgDeferredTypes, key);
+            dbgEmitOpaqueStructWithId(mctx, structId, typeName, totalBytes)
+        },
+        None -> (),
+    })
 
 def dbgCacheNode(mctx: ModEmitCtx, key: String, content: String): Int = {
     let id = dbgAllocId(mctx);
@@ -1903,10 +1912,67 @@ def dbgBasicType(mctx: ModEmitCtx, key: String, name: String, bits: Int, enc: St
 def dbgOpaquePtr(mctx: ModEmitCtx, key: String, ptrBits: Int): Int =
     dbgCacheNode(mctx, key, "!DIDerivedType(tag: DW_TAG_pointer_type, baseType: null, size: " + intToStr(ptrBits) + ")")
 
+def dbgEmitUnboxedAdtWithId(
+    mctx: ModEmitCtx,
+    ty: Type,
+    key: String,
+    structId: Int,
+    spec: UnboxedAdtSpec,
+    nextActive: List String
+): Void =
+    if (spec.uaNullNiche) {
+        let nicheName = "sdr_niche_adt<" + key + "|" + intToStr(spec.uaNullSentinel) + "|" + intToStr(spec.uaNullTag) + "|" + intToStr(spec.uaSomeTag) + ">";
+        dbgEmitStructTypeRec(mctx, structId, nicheName, ["value"], spec.uaFlatFields, nextActive)
+    } else if (!spec.uaHasTag) {
+        let adtBase = tyConName(ty);
+        let fnames = match mapGet(mctx.mcAdtReg, adtBase) {
+            Some(ainfo) -> match ainfo.variants {
+                Cons(v, _) -> match v.fieldNames { Some(ns) -> ns, None -> Nil },
+                Nil -> Nil,
+            },
+            None -> Nil,
+        };
+        dbgEmitStructTypeRec(mctx, structId, key, fnames, spec.uaFlatFields, nextActive)
+    } else {
+        dbgEmitStructTypeRec(mctx, structId, "sdr_val_adt<" + key + ">", buildUnboxedDbgFieldNames(spec.uaVariants), spec.uaFlatFields, nextActive)
+    }
+
+def dbgResolveCachedType(mctx: ModEmitCtx, ty: Type, key: String, activeRecAdts: List String): Void =
+    match mapGet(mctx.mcDbgDeferredTypes, key) {
+        Some((structId, _, _)) -> match unboxedAdtSpec(ty) {
+            Some(spec) -> {
+                let adtBase = tyConName(ty);
+                let isRec = isRecursiveAdt(mctx.mcEscape, adtBase);
+                if (!isRec || !contains(activeRecAdts, adtBase)) {
+                    let _ = mapRemove(mctx.mcDbgDeferredTypes, key);
+                    let nextActive = if (isRec) Cons(adtBase, activeRecAdts) else activeRecAdts;
+                    dbgEmitUnboxedAdtWithId(mctx, ty, key, structId, spec, nextActive)
+                }
+            },
+            None -> (),
+        },
+        None -> match activeRecAdts {
+            Nil -> match ty {
+                TyComp(_, elemTy) -> {
+                    let base = tyConName(ty);
+                    if (base == "Cell" || base == "MutArray" || base == "ImmArray") {
+                        let _ = dbgTypeForSidraTypeRec(mctx, elemTy, Nil);
+                        ()
+                    }
+                },
+                _ -> (),
+            },
+            _ -> (),
+        },
+    }
+
 def dbgTypeForSidraTypeRec(mctx: ModEmitCtx, ty: Type, activeRecAdts: List String): Int = {
     let key = typeToString(ty);
     match mapGet(mctx.mcDbgTypeCache, key) {
-        Some(id) -> id,
+        Some(id) -> {
+            dbgResolveCachedType(mctx, ty, key, activeRecAdts);
+            id
+        },
         None -> {
             let ptrBits = mctx.mcPtrSize * 8;
             match ty {
@@ -1982,41 +2048,25 @@ def dbgTypeForAdtOrOpaqueRec(mctx: ModEmitCtx, ty: Type, key: String, ptrBits: I
         Some(spec) -> {
             let adtBase = tyConName(ty);
             let isRec = isRecursiveAdt(mctx.mcEscape, adtBase);
+            let structId = dbgAllocId(mctx);
+            mapInsert(mctx.mcDbgTypeCache, key, structId);
             if (isRec && contains(activeRecAdts, adtBase)) {
-                // Non-regular polymorphic recursion (e.g. `Ribbon a` -> `Cell (Ribbon (List a))`):
-                // break infinite DWARF instantiation growth with a size-exact opaque struct without
-                // polluting `mcDbgTypeCache` for direct uses of that instantiation.
+                // Non-regular or alternating polymorphic recursion (e.g. `Ribbon a` -> `Cell (Ribbon (List a))`,
+                // `R a b` -> `Cell (R b a)`): reserve a single metadata ID per concrete instantiation.
+                // If this type is later referenced directly outside `activeRecAdts`, the same ID is
+                // populated with full fields; otherwise `dbgFlushDeferredTypes` emits one opaque struct.
                 let opaqueName =
                     if (spec.uaNullNiche) "sdr_niche_adt<" + key + "|" + intToStr(spec.uaNullSentinel) + "|" + intToStr(spec.uaNullTag) + "|" + intToStr(spec.uaSomeTag) + ">"
                     else if (!spec.uaHasTag) key
                     else "sdr_val_adt<" + key + ">";
                 let (szBytes, _) = typeSizeAndAlignFor(ty, mctx.mcPtrSize);
-                dbgEmitOpaqueStruct(mctx, opaqueName, szBytes)
+                mapInsert(mctx.mcDbgDeferredTypes, key, (structId, opaqueName, szBytes));
+                vecPush(mctx.mcDbgDeferredOrder, key);
+                structId
             } else {
                 let nextActive = if (isRec) Cons(adtBase, activeRecAdts) else activeRecAdts;
-                if (spec.uaNullNiche) {
-                    let structId = dbgAllocId(mctx);
-                    mapInsert(mctx.mcDbgTypeCache, key, structId);
-                    let nicheName = "sdr_niche_adt<" + key + "|" + intToStr(spec.uaNullSentinel) + "|" + intToStr(spec.uaNullTag) + "|" + intToStr(spec.uaSomeTag) + ">";
-                    dbgEmitStructTypeRec(mctx, structId, nicheName, ["value"], spec.uaFlatFields, nextActive);
-                    structId
-                } else {
-                    let structId = dbgAllocId(mctx);
-                    mapInsert(mctx.mcDbgTypeCache, key, structId);
-                    if (!spec.uaHasTag) {
-                        let fnames = match mapGet(mctx.mcAdtReg, adtBase) {
-                            Some(ainfo) -> match ainfo.variants {
-                                Cons(v, _) -> match v.fieldNames { Some(ns) -> ns, None -> Nil },
-                                Nil -> Nil,
-                            },
-                            None -> Nil,
-                        };
-                        dbgEmitStructTypeRec(mctx, structId, key, fnames, spec.uaFlatFields, nextActive)
-                    } else {
-                        dbgEmitStructTypeRec(mctx, structId, "sdr_val_adt<" + key + ">", buildUnboxedDbgFieldNames(spec.uaVariants), spec.uaFlatFields, nextActive)
-                    };
-                    structId
-                }
+                dbgEmitUnboxedAdtWithId(mctx, ty, key, structId, spec, nextActive);
+                structId
             }
         },
         None ->

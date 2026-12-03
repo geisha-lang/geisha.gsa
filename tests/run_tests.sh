@@ -17085,6 +17085,46 @@ assert_eq "t71_ptr_broken_rec_native" "$EXPECTED_T71" "$("$TMP_DIR/t71_ptr_broke
 assert_eq "t71_ptr_broken_rec_gc_stress" "$EXPECTED_T71" "$(SIDRA_GC_STRESS=1 SIDRA_GC_POISON=1 SIDRA_GC_VERIFY_WB=1 "$TMP_DIR/t71_ptr_broken_rec_unbox$EXE_EXT")"
 "$SIDRA_BIN" -g --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/t71_ptr_broken_rec_dbg$EXE_EXT" "$TMP_DIR/t71_ptr_broken_rec_unbox.sdr"
 assert_eq "t71_ptr_broken_rec_debug" "$EXPECTED_T71" "$("$TMP_DIR/t71_ptr_broken_rec_dbg$EXE_EXT")"
+# Verify alternating polymorphic recursive DWARF emits one complete definition per concrete
+# instantiation (with `value` member, no empty duplicate) regardless of local declaration order.
+for order in ab ba; do
+    if [ "$order" = "ab" ]; then
+        DECLS='let a: R Int Bool = Stop; let b: R Bool Int = Stop;'
+    else
+        DECLS='let b: R Bool Int = Stop; let a: R Int Bool = Stop;'
+    fi
+    cat > "$TMP_DIR/t72_dbg_order_${order}.sdr" << EOF
+data R a b { Stop, Next(Cell (R b a)) }
+def inspect(inside: R Bool Int, slot: Cell (R Bool Int)): Int =
+    match inside { Stop -> match @slot { Stop -> 1, Next(_) -> 2 }, Next(_) -> 3 }
+def main(): Void = {
+    ${DECLS}
+    let slot: Cell (R Bool Int) = cell b;
+    let _ = (a, inspect(b, slot));
+    ()
+}
+EOF
+    "$SIDRA_BIN" -g -e -o "$TMP_DIR/t72_dbg_order_${order}.ll" "$TMP_DIR/t72_dbg_order_${order}.sdr"
+    python3 - "$TMP_DIR/t72_dbg_order_${order}.ll" "$order" <<'PY'
+import re, sys
+ir = open(sys.argv[1]).read()
+order = sys.argv[2]
+nodes = dict(re.findall(r'^!(\d+) = (.+)$', ir, re.M))
+for ty in ["R (Int) (Bool)", "R (Bool) (Int)"]:
+    matches = [(nid, body) for nid, body in nodes.items()
+               if f'name: "sdr_niche_adt<{ty}|1|0|1>"' in body and 'DICompositeType' in body]
+    assert len(matches) == 1, f"[{order}] expected exactly 1 DICompositeType for {ty}, got {matches}"
+    nid, body = matches[0]
+    m_el = re.search(r'elements: !(\d+)', body)
+    assert m_el is not None, f"[{order}] missing elements for {ty}: {body}"
+    el_body = nodes[m_el.group(1)]
+    assert el_body != "!{}", f"[{order}] expected non-empty DWARF elements for {ty}, got empty"
+    m_mem = re.search(r'!(\d+)', el_body)
+    assert m_mem and 'name: "value"' in nodes[m_mem.group(1)], f"[{order}] expected value member for {ty}"
+PY
+    "$SIDRA_BIN" -g --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/t72_dbg_order_${order}$EXE_EXT" "$TMP_DIR/t72_dbg_order_${order}.sdr"
+    "$TMP_DIR/t72_dbg_order_${order}$EXE_EXT"
+done
 if command -v node >/dev/null 2>&1; then
     "$SIDRA_BIN" --target js -o "$TMP_DIR/t71_ptr_broken_rec.mjs" "$TMP_DIR/t71_ptr_broken_rec_unbox.sdr"
     assert_eq "t71_ptr_broken_rec_js" "$EXPECTED_T71" "$(node "$TMP_DIR/t71_ptr_broken_rec.mjs")"
