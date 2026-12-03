@@ -1523,6 +1523,21 @@ static void evac_reentrant_cb2(void *arg)
     reent_cb2_ran++;
 }
 
+__attribute__((noinline)) static void evac_reentrant_stage_sparse(uintptr_t *holder)
+{
+    /* Exceed the ~6 recyclable pinned nurseries so >= 12 brand-new unpinned sparse nurseries
+     * are guaranteed to be created and evacuated during the nested Major GC. */
+    for (size_t i = 0; i < 20; ++i) {
+        evac_fill_nursery_garbage();
+        uintptr_t *tmp = (uintptr_t *)gc_alloc_masked(32, 0x1ULL);
+        tmp[0] = holder[2];
+        tmp[1] = 0xD00D0000ULL + i;
+        holder[2] = (uintptr_t)tmp;
+        gc_write_barrier(holder);
+    }
+    evac_fill_nursery_garbage();
+}
+
 static void evac_reentrant_cb1(void *arg)
 {
     uintptr_t *p = (uintptr_t *)arg;
@@ -1530,24 +1545,26 @@ static void evac_reentrant_cb1(void *arg)
     assert(evac_obfuscate((uintptr_t)p) == reent_arg1_tok);
     assert(reent_arg_holder[0] == (uintptr_t)p);
     assert(p[1] == 0xC1EA0001ULL);
+    assert(reent_cb2_ran == 0);
     reent_cb1_ran++;
 
-    /* Re-enter Major GC while cb1 is in-flight AND cb2 is still pending!
-     * Both arg1 (in-flight) and arg2 (still pending) MUST remain pinned and un-moved. */
-    for (size_t i = 0; i < 8; ++i) {
-        evac_fill_nursery_garbage();
-        uintptr_t *tmp = (uintptr_t *)gc_alloc_masked(32, 0x1ULL);
-        tmp[0] = reent_arg_holder[2];
-        tmp[1] = 0xD00D0000ULL + i;
-        reent_arg_holder[2] = (uintptr_t)tmp;
-        gc_write_barrier(reent_arg_holder);
-    }
-    evac_fill_nursery_garbage();
+    /* Allocate sparse nurseries & re-enter Major GC while cb1 is in-flight AND cb2 is still pending!
+     * Same-thread re-entrancy guard MUST prevent cb2 from running recursively before cb1 returns,
+     * and both arg1 (in-flight) and arg2 (still pending) MUST remain pinned and un-moved even
+     * while the nested Major GC evacuates & poisons the newly-allocated sparse nurseries. */
+    evac_reentrant_stage_sparse(reent_arg_holder);
+    evac_scrub_stack();
+    assert(reent_cb2_ran == 0);
+
+    size_t recl_before = gc_evac_nurseries_reclaimed();
     gc_collect_major();
+    assert(gc_evac_nurseries_reclaimed() >= recl_before + 8u);
+    assert(reent_cb2_ran == 0);
 
     assert(evac_obfuscate((uintptr_t)p) == reent_arg1_tok);
     assert(reent_arg_holder[0] == (uintptr_t)p);
     assert(p[1] == 0xC1EA0001ULL);
+    assert(evac_obfuscate(reent_arg_holder[1]) == reent_arg2_tok);
 }
 
 __attribute__((noinline)) static void evac_setup_reentrant_cleanups(uintptr_t *holder)

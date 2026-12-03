@@ -490,6 +490,7 @@ static gc_cleanup_entry_t *_cleanup_active_head = NULL;
 static gc_cleanup_entry_t *_cleanup_pending_head = NULL;
 static gc_cleanup_entry_t *_cleanup_pending_tail = NULL;
 static gc_cleanup_entry_t *_cleanup_inflight_head = NULL;
+static _Thread_local bool _tls_draining_cleanups = false;
 static int64_t _cleanup_next_token = 1;
 static size_t _external_bytes_live = 0;
 
@@ -529,9 +530,17 @@ static void gc_drain_cleanups_unlocked(void)
         }
     }
 
-    /* Pop one pending cleanup at a time and track it in `_cleanup_inflight_head` until
-     * its callback returns, so re-entrant or concurrent Major GCs always observe and pin
-     * both remaining pending entries and every in-flight callback's `arg`. */
+    /* Prevent same-thread recursive cleanup dispatch (O(1) stack depth even when callbacks
+     * allocate or trigger GC), while still letting the outer loop drain pending entries
+     * iteratively and keeping both `_cleanup_pending_head` and `_cleanup_inflight_head`
+     * visible to any nested Major GC. */
+    if (_tls_draining_cleanups) {
+        return;
+    }
+    if (__atomic_load_n(&_cleanup_pending_head, __ATOMIC_ACQUIRE) == NULL) {
+        return;
+    }
+    _tls_draining_cleanups = true;
     while (__atomic_load_n(&_cleanup_pending_head, __ATOMIC_ACQUIRE) != NULL) {
         sdr_mutex_lock(&_gc_mu);
         gc_cleanup_entry_t *e = _cleanup_pending_head;
@@ -566,6 +575,7 @@ static void gc_drain_cleanups_unlocked(void)
 
         free(e);
     }
+    _tls_draining_cleanups = false;
 }
 static uintptr_t _min_large_addr = UINTPTR_MAX;
 static uintptr_t _max_large_addr = 0;
