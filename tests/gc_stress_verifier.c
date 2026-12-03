@@ -2,6 +2,7 @@
 
 #include <assert.h>
 #include <pthread.h>
+#include <setjmp.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -388,8 +389,492 @@ static void test_positive_stress_and_poison(void)
     }
 }
 
-int main(void)
+static int _inc_cleanup_ran = 0;
+
+static void inc_test_cleanup_cb(void *arg)
 {
+    int *flag = (int *)arg;
+    (*flag)++;
+}
+
+static void *alloc_inc_payload(uint64_t magic, unsigned char fill)
+{
+    unsigned char *p = (unsigned char *)gc_alloc_atomic(48);
+    memset(p, fill, 48);
+    memcpy(p, &magic, sizeof(magic));
+    return p;
+}
+
+static void verify_inc_payload(const void *ptr, uint64_t magic, unsigned char fill, const char *ctx)
+{
+    assert(ptr != NULL);
+    uint64_t got = 0;
+    memcpy(&got, ptr, sizeof(got));
+    if (got != magic) {
+        fprintf(stderr, "FAIL [inc_mark %s]: magic mismatch expected=0x%llx got=0x%llx\n",
+                ctx, (unsigned long long)magic, (unsigned long long)got);
+        _exit(3);
+    }
+    const unsigned char *b = (const unsigned char *)ptr;
+    for (size_t i = sizeof(magic); i < 48; ++i) {
+        if (b[i] != fill) {
+            fprintf(stderr, "FAIL [inc_mark %s]: payload corruption at +%zu expected=0x%02x got=0x%02x\n",
+                    ctx, i, fill, b[i]);
+            _exit(4);
+        }
+    }
+}
+
+static void test_incremental_mark_mutations_and_poison(void)
+{
+    pid_t pid = fork();
+    assert(pid >= 0);
+    if (pid == 0) {
+        volatile int stack_anchor = 0;
+        setenv("GEISHA_GC_INC_MARK_MIN_BYTES", "1", 1);
+        setenv("GEISHA_GC_INC_SLICE_OBJECTS", "32", 1);
+        setenv("GEISHA_GC_INC_SLICE_US", "0", 1);
+        setenv("GEISHA_GC_POISON", "1", 1);
+        setenv("GEISHA_GC_VERIFY_WB", "1", 1);
+        setenv("GEISHA_GC_STRESS", "0", 1);
+        gc_init_with_stack(8192, (void *)&stack_anchor);
+        gc_enable_generational();
+        gc_set_thresholds(64u * 1024u, 256u * 1024u);
+        gc_set_mem_limit(512u * 1024u);
+        gc_set_percent(50u);
+
+        /* Build a scannable graph across nursery, slab, and large card-table objects */
+        const size_t N_NODES = 1200;
+        uintptr_t **root_arr = (uintptr_t **)gc_alloc(N_NODES * sizeof(uintptr_t *));
+        for (size_t i = 0; i < N_NODES; ++i) {
+            void *p = alloc_inc_payload(0x10000ULL + i, (unsigned char)((i & 0x3F) + 1));
+            uintptr_t *node = (uintptr_t *)gc_alloc_masked(32, 0x3ULL);
+            node[0] = (uintptr_t)p;
+            node[1] = (i > 0) ? (uintptr_t)root_arr[i - 1] : 0;
+            node[2] = 0xCAFE0000ULL + i;
+            node[3] = i;
+            root_arr[i] = node;
+            gc_write_barrier_slot(root_arr, &root_arr[i], sizeof(uintptr_t));
+        }
+        uintptr_t *slab_box = (uintptr_t *)gc_alloc(1024);
+        for (size_t i = 0; i < 64; ++i) {
+            slab_box[i] = (uintptr_t)alloc_inc_payload(0x20000ULL + i, (unsigned char)((i & 0x3F) + 0x41));
+            gc_write_barrier(slab_box);
+        }
+        uintptr_t *large_arr = (uintptr_t *)gc_alloc(16384);
+        for (size_t i = 0; i < 128; ++i) {
+            large_arr[i * 15] = (uintptr_t)alloc_inc_payload(0x30000ULL + i, (unsigned char)((i & 0x3F) + 0x81));
+            gc_write_barrier_slot(large_arr, &large_arr[i * 15], sizeof(uintptr_t));
+        }
+
+        /* Establish non-zero scannable live bytes */
+        gc_collect_major();
+        size_t major_base = gc_major_collection_count();
+
+        /* Medium-lived survivor ring so old-gen growth triggers multiple incremental Major GCs */
+        void **churn_ring = (void **)gc_alloc(64 * sizeof(void *));
+
+        /* Repeatedly allocate garbage + mutate Black/Grey objects to point to brand-new White objects
+         * across many incremental mark slices and completed Major cycles */
+        for (size_t round = 0; round < 320; ++round) {
+            size_t idx = round % N_NODES;
+            void *fresh_n = alloc_inc_payload(0x50000ULL + round, (unsigned char)((round & 0x3F) + 1));
+            root_arr[idx][0] = (uintptr_t)fresh_n;
+            gc_write_barrier(root_arr[idx]);
+
+            size_t sidx = round & 63u;
+            void *fresh_s = alloc_inc_payload(0x60000ULL + round, (unsigned char)((round & 0x3F) + 0x41));
+            slab_box[sidx] = (uintptr_t)fresh_s;
+            gc_write_barrier(slab_box);
+
+            size_t lidx = (round & 127u) * 15u;
+            void *fresh_l = alloc_inc_payload(0x70000ULL + round, (unsigned char)((round & 0x3F) + 0x81));
+            large_arr[lidx] = (uintptr_t)fresh_l;
+            gc_write_barrier_slot(large_arr, &large_arr[lidx], sizeof(uintptr_t));
+
+            churn_ring[round & 63u] = gc_alloc_atomic(16384);
+            gc_write_barrier(churn_ring);
+
+            /* Allocate transient garbage (nursery + noscan + large) to drive slices & cycles */
+            for (size_t g = 0; g < 64; ++g) {
+                void *leaf = gc_alloc_atomic(40);
+                uintptr_t *tmp = (uintptr_t *)gc_alloc_masked(32, 0x1ULL);
+                tmp[0] = (uintptr_t)leaf;
+                tmp[1] = g;
+            }
+        }
+
+        assert(gc_inc_mark_slice_count() >= 10);
+        assert(gc_major_collection_count() > major_base);
+
+        /* Verify every single mutated & unmutated live object survived intact (no 0xDE poison!) */
+        for (size_t i = 0; i < N_NODES; ++i) {
+            assert(root_arr[i][2] == 0xCAFE0000ULL + i);
+            assert(root_arr[i][3] == i);
+            if (i < 320) {
+                verify_inc_payload((const void *)root_arr[i][0], 0x50000ULL + i,
+                                   (unsigned char)((i & 0x3F) + 1), "nursery_mutated");
+            } else {
+                verify_inc_payload((const void *)root_arr[i][0], 0x10000ULL + i,
+                                   (unsigned char)((i & 0x3F) + 1), "nursery_orig");
+            }
+        }
+        for (size_t s = 0; s < 64; ++s) {
+            size_t last_round = 320 - 64 + s;
+            verify_inc_payload((const void *)slab_box[s], 0x60000ULL + last_round,
+                               (unsigned char)((last_round & 0x3F) + 0x41), "slab_mutated");
+        }
+        for (size_t l = 0; l < 128; ++l) {
+            /* Rounds 0..319 hit (round & 127) == l at last_round = l + 256 (for l < 64) or l + 128 (for l >= 64) */
+            size_t last_round = (l < 64) ? (l + 256u) : (l + 128u);
+            verify_inc_payload((const void *)large_arr[l * 15u], 0x70000ULL + last_round,
+                               (unsigned char)((last_round & 0x3F) + 0x81), "large_card_mutated");
+        }
+        _exit(0);
+    }
+
+    int status = 0;
+    assert(waitpid(pid, &status, 0) == pid);
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        fprintf(stderr, "FAIL [incremental_mark_mutations_and_poison]: child exited with status=0x%x\n", status);
+        exit(1);
+    }
+}
+
+__attribute__((noinline)) static void register_ephemeral_foreign_ptr(void)
+{
+    void *fp = gc_foreign_ptr_new(&_inc_cleanup_ran, inc_test_cleanup_cb, 4096);
+    assert(gc_foreign_ptr_get(fp) == &_inc_cleanup_ran);
+}
+
+static void test_incremental_mark_force_major_and_cleanup(void)
+{
+    pid_t pid = fork();
+    assert(pid >= 0);
+    if (pid == 0) {
+        volatile int stack_anchor = 0;
+        setenv("GEISHA_GC_INC_MARK_MIN_BYTES", "1", 1);
+        setenv("GEISHA_GC_INC_SLICE_OBJECTS", "16", 1);
+        setenv("GEISHA_GC_INC_SLICE_US", "0", 1);
+        setenv("GEISHA_GC_POISON", "1", 1);
+        setenv("GEISHA_GC_STRESS", "0", 1);
+        gc_init_with_stack(8192, (void *)&stack_anchor);
+        gc_enable_generational();
+        gc_set_thresholds(64u * 1024u, 256u * 1024u);
+        gc_set_mem_limit(512u * 1024u);
+        gc_set_percent(50u);
+
+        /* Keep a scannable linked list alive via StableHandle across THR_IDLE Major GC */
+        uintptr_t *head = NULL;
+        for (size_t i = 0; i < 600; ++i) {
+            uintptr_t *n = (uintptr_t *)gc_alloc_masked(16, 0x1ULL);
+            n[0] = (uintptr_t)head;
+            n[1] = 0xBEEF0000ULL + i;
+            head = n;
+        }
+        int64_t head_handle = gc_handle_new(head);
+        gc_collect_major();
+
+        _inc_cleanup_ran = 0;
+        register_ephemeral_foreign_ptr();
+
+        /* Drive old-gen/large allocation until at least one incremental slice has started */
+        void **churn = (void **)gc_alloc(64 * sizeof(void *));
+        for (size_t i = 0; i < 500 && gc_inc_mark_slice_count() == 0; ++i) {
+            churn[i & 63u] = gc_alloc_atomic(16384);
+            gc_write_barrier(churn);
+        }
+        (void)churn;
+        assert(gc_inc_mark_slice_count() > 0);
+
+        /* Explicit gc_collect_major mid-cycle must cleanly abandon partial mark & collect ForeignPtr */
+        trigger_major_with_owner_idle((void *)&stack_anchor);
+        /* Trigger one allocation to drain pending cleanups on our thread */
+        (void)gc_alloc_atomic(16);
+        assert(_inc_cleanup_ran == 1);
+
+        /* Verify the live linked list is 100% intact */
+        head = (uintptr_t *)gc_handle_get(head_handle);
+        size_t cnt = 0;
+        for (uintptr_t *cur = head; cur != NULL; cur = (uintptr_t *)cur[0]) {
+            assert(cur[1] == 0xBEEF0000ULL + (599u - cnt));
+            cnt++;
+        }
+        assert(cnt == 600);
+        gc_handle_free(head_handle);
+        _exit(0);
+    }
+
+    int status = 0;
+    assert(waitpid(pid, &status, 0) == pid);
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        fprintf(stderr, "FAIL [incremental_mark_force_major_and_cleanup]: child exited with status=0x%x\n", status);
+        exit(1);
+    }
+}
+
+static int _trim_cb_ran = 0;
+
+static void trim_start_inc_slice_cb(void *arg)
+{
+    (void)arg;
+    _trim_cb_ran = 1;
+    size_t slices_before = gc_inc_mark_slice_count();
+    void **churn = (void **)gc_alloc(64 * sizeof(void *));
+    int64_t pin = gc_handle_new(churn);
+    for (size_t i = 0; i < 400 && gc_inc_mark_slice_count() == slices_before; ++i) {
+        churn[i & 63u] = gc_alloc_atomic(16384);
+        gc_write_barrier(churn);
+    }
+    gc_handle_free(pin);
+}
+
+__attribute__((noinline)) static void register_trim_slice_foreign_ptr(void)
+{
+    void *fp = gc_foreign_ptr_new(&_trim_cb_ran, trim_start_inc_slice_cb, 4096);
+    assert(gc_foreign_ptr_get(fp) == &_trim_cb_ran);
+}
+
+static void test_exact_heap_live_bytes_after_major_and_trim(void)
+{
+    pid_t pid = fork();
+    assert(pid >= 0);
+    if (pid == 0) {
+        volatile int stack_anchor = 0;
+        setenv("GEISHA_GC_POISON", "0", 1);
+        setenv("GEISHA_GC_STRESS", "0", 1);
+        gc_init_with_stack(8192, (void *)&stack_anchor);
+        gc_enable_generational();
+        gc_set_thresholds(64u * 1024u, 256u * 1024u);
+
+        /* Mixed-size nurseries: 10,000 x 16B (160,000 B) + 400 x 512B (204,800 B) = 364,800 B */
+        const size_t N_SMALL = 10000;
+        const size_t N_BIG = 400;
+        void **arr = (void **)gc_alloc((N_SMALL + N_BIG) * sizeof(void *));
+        int64_t arr_pin = gc_handle_new(arr);
+        for (size_t i = 0; i < N_SMALL; ++i) {
+            void *obj = gc_alloc_masked(8, 0ULL);
+            arr[i] = obj;
+            gc_write_barrier_slot(arr, &arr[i], sizeof(void *));
+        }
+        for (size_t i = 0; i < N_BIG; ++i) {
+            void *obj = gc_alloc_masked(504, 0ULL);
+            arr[N_SMALL + i] = obj;
+            gc_write_barrier_slot(arr, &arr[N_SMALL + i], sizeof(void *));
+        }
+
+        trigger_major_with_owner_idle((void *)&stack_anchor);
+        size_t live_major = gc_heap_live_bytes();
+        size_t expected_nursery = N_SMALL * 16u + N_BIG * 512u;
+        if (live_major < expected_nursery) {
+            fprintf(stderr, "FAIL [exact_live_major]: expected >= %zu, got %zu\n", expected_nursery, live_major);
+            _exit(5);
+        }
+
+        /* Drive a slab-only Minor GC on a helper thread (zero nursery refills, zero owner stack roots) */
+        trigger_minor_with_owner_idle((void *)&stack_anchor);
+        size_t live_minor = gc_heap_live_bytes();
+        if (live_minor < live_major) {
+            fprintf(stderr, "FAIL [exact_live_slab_minor]: dropped from %zu to %zu across slab-only Minor\n",
+                    live_major, live_minor);
+            _exit(6);
+        }
+
+        gc_trim();
+        size_t live_trim = gc_heap_live_bytes();
+        if (live_trim != live_major) {
+            fprintf(stderr, "FAIL [exact_live_trim]: expected exact %zu, got %zu\n", live_major, live_trim);
+            _exit(7);
+        }
+        gc_handle_free(arr_pin);
+        _exit(0);
+    }
+
+    int status = 0;
+    assert(waitpid(pid, &status, 0) == pid);
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        fprintf(stderr, "FAIL [exact_heap_live_bytes_after_major_and_trim]: child exited with status=0x%x\n", status);
+        exit(1);
+    }
+}
+
+static void test_trim_cleanup_starts_incremental_slice(void)
+{
+    pid_t pid = fork();
+    assert(pid >= 0);
+    if (pid == 0) {
+        volatile int stack_anchor = 0;
+        setenv("GEISHA_GC_POISON", "0", 1);
+        setenv("GEISHA_GC_STRESS", "0", 1);
+        setenv("GEISHA_GC_INC_MARK_MIN_BYTES", "1", 1);
+        setenv("GEISHA_GC_INC_SLICE_OBJECTS", "16", 1);
+        setenv("GEISHA_GC_INC_SLICE_US", "0", 1);
+        gc_init_with_stack(8192, (void *)&stack_anchor);
+        gc_enable_generational();
+        gc_set_thresholds(64u * 1024u, 256u * 1024u);
+        gc_set_percent(50u);
+
+        uintptr_t *head = NULL;
+        for (size_t i = 0; i < 1000; ++i) {
+            uintptr_t *n = (uintptr_t *)gc_alloc_masked(32, 0x1ULL);
+            n[0] = (uintptr_t)head;
+            n[1] = 0xCAFE0000ULL + i;
+            head = n;
+        }
+        int64_t head_pin = gc_handle_new(head);
+        gc_collect_major();
+        size_t live_before = gc_heap_live_bytes();
+        assert(live_before >= 1000u * 40u);
+
+        _trim_cb_ran = 0;
+        register_trim_slice_foreign_ptr();
+        /* Clobber stack registers before trim so ephemeral ForeignPtr is unreachable */
+        volatile uintptr_t scrub[8] = {0};
+        (void)scrub;
+
+        gc_trim();
+        assert(_trim_cb_ran == 1);
+        assert(gc_inc_mark_slice_count() > 0);
+        size_t live_after = gc_heap_live_bytes();
+        if (live_after < live_before) {
+            fprintf(stderr, "FAIL [trim_inc_slice_live]: expected >= %zu, got %zu\n", live_before, live_after);
+            _exit(8);
+        }
+        gc_handle_free(head_pin);
+        _exit(0);
+    }
+
+    int status = 0;
+    assert(waitpid(pid, &status, 0) == pid);
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        fprintf(stderr, "FAIL [trim_cleanup_starts_incremental_slice]: child exited with status=0x%x\n", status);
+        exit(1);
+    }
+}
+
+typedef struct {
+    uintptr_t **nodes;
+    size_t start;
+    size_t count;
+    size_t tid;
+} tsan_inc_worker_arg_t;
+
+static void *tsan_inc_mutator_worker(void *arg)
+{
+    volatile int stack_anchor = 0;
+    gc_thread_attach((void *)&stack_anchor);
+    tsan_inc_worker_arg_t *w = (tsan_inc_worker_arg_t *)arg;
+
+    void **churn = (void **)gc_alloc(64 * sizeof(void *));
+    for (size_t r = 0; r < 180; ++r) {
+        /* Concurrently mutate old live nursery nodes (firing HEADER_REMEMBERED_BIT write barrier)
+         * while allocating new nursery objects (triggering concurrent lazy Major nursery sweeps). */
+        for (size_t k = 0; k < 16; ++k) {
+            size_t idx = w->start + ((r * 131u + k * 17u) % w->count);
+            uintptr_t *node = w->nodes[idx];
+            void *fresh = gc_alloc_atomic(32);
+            uint64_t magic = 0xAA000000ULL | ((uint64_t)w->tid << 20) | (uint64_t)idx;
+            memcpy(fresh, &magic, sizeof(magic));
+            __atomic_store_n(&node[0], (uintptr_t)fresh, __ATOMIC_RELAXED);
+            gc_write_barrier(node);
+        }
+        for (size_t g = 0; g < 48; ++g) {
+            void *leaf = gc_alloc_atomic(24);
+            uintptr_t *tmp = (uintptr_t *)gc_alloc_masked(32, 0x1ULL);
+            tmp[0] = (uintptr_t)leaf;
+            tmp[1] = g;
+        }
+        churn[r & 63u] = gc_alloc_atomic(16384);
+        gc_write_barrier(churn);
+    }
+    (void)churn;
+    gc_thread_detach();
+    return NULL;
+}
+
+static void run_tsan_parallel_inc_and_lazy_sweep(void)
+{
+    volatile int stack_anchor = 0;
+    gc_init_with_stack(32768, (void *)&stack_anchor);
+    gc_enable_generational();
+    gc_set_thresholds(256u * 1024u, 2u * 1024u * 1024u);
+    gc_set_percent(20u);
+
+    /* Retain >9 MiB of scannable nursery graph (>8 MiB PMARK_MIN_SCANNABLE_BYTES)
+     * so parallel _pmark workers AND lazy Major nursery sweep BOTH engage under TSan! */
+    const size_t N_NODES = 240000; /* 240k x 40B = ~9.6 MiB scannable nursery live */
+    uintptr_t **nodes = (uintptr_t **)gc_alloc(N_NODES * sizeof(uintptr_t *));
+    for (size_t i = 0; i < N_NODES; ++i) {
+        uintptr_t *node = (uintptr_t *)gc_alloc_masked(32, 0x3ULL);
+        node[0] = 0;
+        node[1] = (i > 0) ? (uintptr_t)nodes[i - 1] : 0;
+        node[2] = 0x55AA0000ULL + i;
+        node[3] = i;
+        nodes[i] = node;
+        gc_write_barrier_slot(nodes, &nodes[i], sizeof(uintptr_t));
+    }
+
+    gc_collect_major();
+    size_t live0 = gc_heap_live_bytes();
+    assert(live0 >= 8u * 1024u * 1024u);
+    size_t major_base = gc_major_collection_count();
+
+    const size_t N_THREADS = 3;
+    pthread_t thrs[3];
+    tsan_inc_worker_arg_t args[3];
+    size_t chunk = N_NODES / N_THREADS;
+    for (size_t t = 0; t < N_THREADS; ++t) {
+        args[t].nodes = nodes;
+        args[t].start = t * chunk;
+        args[t].count = chunk;
+        args[t].tid = t + 1;
+        assert(pthread_create(&thrs[t], NULL, tsan_inc_mutator_worker, &args[t]) == 0);
+    }
+
+    /* Main thread also allocates & drives incremental slices */
+    for (size_t r = 0; r < 120; ++r) {
+        for (size_t g = 0; g < 64; ++g) {
+            void *leaf = gc_alloc_atomic(24);
+            uintptr_t *tmp = (uintptr_t *)gc_alloc_masked(32, 0x1ULL);
+            tmp[0] = (uintptr_t)leaf;
+            tmp[1] = g;
+        }
+    }
+
+    /* Wrap blocking pthread_join in GC blocking section so workers can run STW GC while main joins */
+    jmp_buf join_regs;
+    setjmp(join_regs);
+    gc_enter_blocking(&join_regs);
+    for (size_t t = 0; t < N_THREADS; ++t) {
+        assert(pthread_join(thrs[t], NULL) == 0);
+    }
+    gc_leave_blocking();
+
+    assert(gc_inc_mark_slice_count() >= 10);
+    assert(gc_major_collection_count() > major_base);
+    assert(gc_heap_live_bytes() >= 8u * 1024u * 1024u);
+
+    /* Verify all 240k nodes and every mutated leaf payload survived intact */
+    for (size_t i = 0; i < N_NODES; ++i) {
+        assert(nodes[i][2] == 0x55AA0000ULL + i);
+        assert(nodes[i][3] == i);
+        uintptr_t p = nodes[i][0];
+        if (p != 0) {
+            uint64_t got = 0;
+            memcpy(&got, (const void *)p, sizeof(got));
+            assert((got & 0xFF000000ULL) == 0xAA000000ULL);
+            assert((got & 0xFFFFFULL) == (uint64_t)i);
+        }
+    }
+    puts("GC_TSAN_INC_LAZY_OK");
+}
+
+int main(int argc, char **argv)
+{
+    if (argc > 1 && strcmp(argv[1], "--tsan-inc") == 0) {
+        run_tsan_parallel_inc_and_lazy_sweep();
+        return 0;
+    }
     run_expect_wb_violation("wb_masked_old_nursery", "mask=0x0000000002", violate_masked_old_nursery);
     run_expect_wb_violation("wb_slab_old_object", "region=slab", violate_slab_old_object);
     run_expect_wb_violation("wb_large_old_object", "region=large", violate_large_old_object);
@@ -399,6 +884,10 @@ int main(void)
     test_positive_stress_and_poison();
     test_orphan_remset_and_live_nursery_poison();
     test_interior_pointer_stack_roots();
+    test_incremental_mark_mutations_and_poison();
+    test_incremental_mark_force_major_and_cleanup();
+    test_exact_heap_live_bytes_after_major_and_trim();
+    test_trim_cleanup_starts_incremental_slice();
     puts("GC_STRESS_VERIFIER_OK");
     return 0;
 }
