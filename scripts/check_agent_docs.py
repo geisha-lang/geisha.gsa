@@ -141,11 +141,13 @@ def check_stdlib_opaque(errors: list[str]) -> None:
 
 
 def check_no_extern_in_std(errors: list[str]) -> None:
+    extern_decl_re = re.compile(r"^\s*(?:(?:pub|@\w+(?:\([^)]*\))?)\s+)*extern\b")
     for path in sorted((gen_stdlib.STDLIB_DIR / "std").glob("*.sdr")):
         text = path.read_text(encoding="utf-8")
         for lineno, line in enumerate(text.splitlines(), 1):
-            if re.match(r"^\s*extern\b", line):
-                rel = path.relative_to(ROOT).as_posix()
+            code = re.sub(r"//.*", "", line)
+            if extern_decl_re.match(code):
+                rel = path.relative_to(ROOT).as_posix() if path.is_relative_to(ROOT) else path.as_posix()
                 errors.append(
                     f"{rel}:{lineno}: `extern` declaration forbidden in portable `std.*`; "
                     "route platform/runtime calls through `sys.*` or an internal `__*` compiler intrinsic."

@@ -17384,6 +17384,7 @@ use std.bytes.{bytesFromString}
 use std.rand.{fromEntropy, nextInt}
 use std.path.{pathJoin, pathDirname, isWinHost}
 use std.codec.{Value, VObj, VStr, VInt, (:=), run, succeed, (|>), req, str, int}
+use sys.env.hostOs
 
 def main(): Void = {
     let charOk = if (isDigitByte(53) && isAlpha('Z') && isSpace('\n') && isIdentStartByte(95)) 1 else 0;
@@ -17393,13 +17394,14 @@ def main(): Void = {
     let randOk = if (rv >= 0 && rv < 100) 1 else 0;
     let pJoined = pathJoin("a/b", "c.sdr");
     let pDir = pathDirname(pJoined);
-    let _ = isWinHost();
+    let host = hostOs();
+    let winMatch = if (isWinHost() == (host == "windows")) 1 else 0;
     let b = bytesFromString("hello");
     let lenOk = if (len(b) == 5 && !isEmpty(b) && len("abc") == 3 && isEmpty("")) 1 else 0;
     let obj = VObj(["name" := "sidra", "ver" := 7]);
     let dec = succeed(n -> v -> n + ":" + intToStr(v)) |> req("name", str) |> req("ver", int);
     let decStr = match run(dec, obj) { Ok(s) -> s, Err(_) -> "err" };
-    printLn(intToStr(charOk) + "|" + fParsed + "|" + intToStr(randOk) + "|" + pDir + "|" + intToStr(lenOk) + "|" + decStr)
+    printLn(intToStr(charOk) + "|" + fParsed + "|" + intToStr(randOk) + "|" + pDir + "|" + intToStr(winMatch) + "|" + host + "|" + intToStr(lenOk) + "|" + decStr)
 }
 EOF
 T74_CHK="$("$SIDRA_BIN" check "$TMP_DIR/t74_stage7_portable.sdr" 2>&1)"
@@ -17407,22 +17409,36 @@ if printf '%s' "$T74_CHK" | grep -q "error\|warning"; then
     echo "FAIL [stage7_portable_check]: unexpected diagnostic: $T74_CHK" >&2
     exit 1
 fi
-T74_EXP="1|3.75|1|a/b|1|sidra:7"
 "$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/t74_stage7_portable$EXE_EXT" "$TMP_DIR/t74_stage7_portable.sdr"
-assert_eq "stage7_portable_native" "$T74_EXP" "$("$TMP_DIR/t74_stage7_portable$EXE_EXT")"
+T74_NAT_OUT="$("$TMP_DIR/t74_stage7_portable$EXE_EXT")"
+case "$T74_NAT_OUT" in
+    "1|3.75|1|a/b|1|"*"|1|sidra:7") ;;
+    *) echo "FAIL [stage7_portable_native]: unexpected output: $T74_NAT_OUT" >&2; exit 1 ;;
+esac
 if command -v node >/dev/null 2>&1; then
     "$SIDRA_BIN" --target js -o "$TMP_DIR/t74_stage7_portable.mjs" "$TMP_DIR/t74_stage7_portable.sdr"
-    assert_eq "stage7_portable_js" "$T74_EXP" "$(node "$TMP_DIR/t74_stage7_portable.mjs")"
+    assert_eq "stage7_portable_js" "$T74_NAT_OUT" "$(node "$TMP_DIR/t74_stage7_portable.mjs")"
     "$SIDRA_BIN" --target wasm-gc -o "$TMP_DIR/t74_stage7_portable_wgc.wasm" "$TMP_DIR/t74_stage7_portable.sdr"
-    assert_eq "stage7_portable_wasmgc" "$T74_EXP" "$(node "$TMP_DIR/t74_stage7_portable_wgc.mjs")"
+    assert_eq "stage7_portable_wasmgc" "$T74_NAT_OUT" "$(node "$TMP_DIR/t74_stage7_portable_wgc.mjs")"
+    # Verify JS and WasmGC both honor simulated win32 platform in std.path.pathDirname("a\\b")
+    cat > "$TMP_DIR/t74_win_path_sim.sdr" << 'EOF'
+use std.path.pathDirname
+use sys.env.hostOs
+def main(): Void = printLn(hostOs() + "|" + pathDirname("a\\b"))
+EOF
+    "$SIDRA_BIN" --target js -o "$TMP_DIR/t74_win_path_sim.mjs" "$TMP_DIR/t74_win_path_sim.sdr"
+    "$SIDRA_BIN" --target wasm-gc -o "$TMP_DIR/t74_win_path_sim_wgc.wasm" "$TMP_DIR/t74_win_path_sim.sdr"
+    assert_eq "stage7_win32_sim_js" "windows|a" "$(node -e 'import("node:url").then(u => { Object.defineProperty(process,"platform",{value:"win32"}); return import(u.pathToFileURL(process.argv[1]).href); });' "$TMP_DIR/t74_win_path_sim.mjs")"
+    assert_eq "stage7_win32_sim_wasmgc" "windows|a" "$(node -e 'import("node:url").then(u => { Object.defineProperty(process,"platform",{value:"win32"}); return import(u.pathToFileURL(process.argv[1]).href); });' "$TMP_DIR/t74_win_path_sim_wgc.mjs")"
 fi
-# Core IR interpreter (`sidra eval`) must natively execute zero-extern std.str / std.rand / std.path without native fallback
-assert_eq "stage7_zero_extern_interp" "3.75|1|a/b" \
-    "$("$SIDRA_BIN" eval 'use std.str.{floatToStr, parseFloat, intToStr}; use std.rand.{fromEntropy, nextInt}; use std.path.{pathDirname, pathJoin}; let f = match parseFloat("3.25") { Ok(v) -> floatToStr(v + 0.5), Err(_) -> "err" }; let (rv, _) = nextInt(fromEntropy(), 10); let rOk = if (rv >= 0 && rv < 10) "1" else "0"; printLn(f + "|" + rOk + "|" + pathDirname(pathJoin("a/b", "c.sdr")))')"
+# Core IR interpreter (`sidra eval`) must natively execute zero-extern std.str / std.rand / std.path / sys.env.hostOs without native fallback
+assert_eq "stage7_zero_extern_interp" "$T74_NAT_OUT" \
+    "$("$SIDRA_BIN" eval 'use std.str.{intToStr, floatToStr, parseFloat, isDigitByte, isAlpha, isSpace, isIdentStartByte}; use std.control.{len, isEmpty}; use std.bytes.{bytesFromString}; use std.rand.{fromEntropy, nextInt}; use std.path.{pathJoin, pathDirname, isWinHost}; use std.codec.{Value, VObj, (:=), run, succeed, (|>), req, str, int}; use sys.env.hostOs; let charOk = if (isDigitByte(53) && isAlpha('\''Z'\'') && isSpace('\''\n'\'') && isIdentStartByte(95)) 1 else 0; let fParsed = match parseFloat("3.25") { Ok(v) -> floatToStr(v + 0.5), Err(e) -> e }; let (rv, _) = nextInt(fromEntropy(), 100); let randOk = if (rv >= 0 && rv < 100) 1 else 0; let pDir = pathDirname(pathJoin("a/b", "c.sdr")); let host = hostOs(); let winMatch = if (isWinHost() == (host == "windows")) 1 else 0; let b = bytesFromString("hello"); let lenOk = if (len(b) == 5 && !isEmpty(b) && len("abc") == 3 && isEmpty("")) 1 else 0; let dec = succeed(n -> v -> n + ":" + intToStr(v)) |> req("name", str) |> req("ver", int); let decStr = match run(dec, VObj(["name" := "sidra", "ver" := 7])) { Ok(s) -> s, Err(_) -> "err" }; printLn(intToStr(charOk) + "|" + fParsed + "|" + intToStr(randOk) + "|" + pDir + "|" + intToStr(winMatch) + "|" + host + "|" + intToStr(lenOk) + "|" + decStr)')"
 
-# Unified `std.conc` positive test (zero warnings)
+# Unified `std.conc` positive test including all 5 built-in concurrency types (zero warnings)
 cat > "$TMP_DIR/t74_std_conc.sdr" << 'EOF'
 use std.conc.{
+    Task, AtomicInt, MVar, Chan, Actor,
     spawn, await, par,
     atomicNew, atomicAdd, atomicLoad,
     mvarNew, mvarTake,
@@ -17432,15 +17448,15 @@ use std.conc.{
 use std.str.intToStr
 
 def main(): Void = {
-    let t = spawn(() -> 20);
+    let t: Task Int = spawn(() -> 20);
     let (a, b) = par(() -> 2, () -> 3);
-    let atom = atomicNew(10);
+    let atom: AtomicInt = atomicNew(10);
     let _ = atomicAdd(atom, 5);
-    let mv = mvarNew(7);
-    let ch = chanNew(2);
+    let mv: MVar Int = mvarNew(7);
+    let ch: Chan Int = chanNew(2);
     let _ = chanSend(ch, 9);
     let cv = match chanRecv(ch) { Some(x) -> x, None -> 0 };
-    let act = actorSpawn(() -> cell 4);
+    let act: Actor (Cell Int) = actorSpawn(() -> cell 4);
     let av = actorAsk(act, s -> { s <- @s + 6; @s });
     actorStop(act);
     printLn(intToStr(await(t) + a + b + atomicLoad(atom) + mvarTake(mv) + cv + av))
@@ -17479,6 +17495,70 @@ for pat in "module 'std.task' is deprecated" "module 'std.sync' is deprecated" "
         exit 1
     fi
 done
+
+# Regression: local `myapp.std.task` must NOT trigger stdlib deprecation warning, while local `src/std/helper.sdr`
+# importing genuine `std.task` MUST warn, and `use std.task.*` MUST include file:line:col span.
+T74_SIDRA_ABS="$(cd "$(dirname "$SIDRA_BIN")" && pwd)/$(basename "$SIDRA_BIN")"
+mkdir -p "$TMP_DIR/t74_myapp1/src/std" "$TMP_DIR/t74_myapp2/src/std"
+cat > "$TMP_DIR/t74_myapp1/sidra.toml" << 'EOF'
+[package]
+name = "myapp"
+version = "0.1.0"
+EOF
+cat > "$TMP_DIR/t74_myapp1/src/std/task.sdr" << 'EOF'
+pub def localTaskName(): Int = 17
+EOF
+cat > "$TMP_DIR/t74_myapp1/src/main.sdr" << 'EOF'
+use myapp.std.task.localTaskName
+def main(): Void = { let _ = localTaskName(); () }
+EOF
+T74_MYAPP1_CHK="$(cd "$TMP_DIR/t74_myapp1" && "$T74_SIDRA_ABS" check 2>&1)"
+if printf '%s' "$T74_MYAPP1_CHK" | grep -q "warning\|error"; then
+    echo "FAIL [stage7_local_std_task_fp]: false positive diagnostic on myapp.std.task:\n$T74_MYAPP1_CHK" >&2
+    exit 1
+fi
+cat > "$TMP_DIR/t74_myapp2/sidra.toml" << 'EOF'
+[package]
+name = "myapp2"
+version = "0.1.0"
+EOF
+cat > "$TMP_DIR/t74_myapp2/src/std/helper.sdr" << 'EOF'
+use std.task.numCpu
+pub def helperCpu(): Int = numCpu()
+EOF
+cat > "$TMP_DIR/t74_myapp2/src/main.sdr" << 'EOF'
+use myapp2.std.helper.helperCpu
+def main(): Void = { let _ = helperCpu(); () }
+EOF
+T74_MYAPP2_CHK="$(cd "$TMP_DIR/t74_myapp2" && "$T74_SIDRA_ABS" check 2>&1)"
+if ! printf '%s' "$T74_MYAPP2_CHK" | grep -q "helper\.sdr:1:.*warning\[deprecated\]: module 'std.task' is deprecated"; then
+    echo "FAIL [stage7_local_std_helper_fn]: expected deprecation warning in src/std/helper.sdr:\n$T74_MYAPP2_CHK" >&2
+    exit 1
+fi
+cat > "$TMP_DIR/t74_glob_warn.sdr" << 'EOF'
+use std.task.*
+def main(): Void = { let _ = numCpu(); () }
+EOF
+T74_GLOB_CHK="$("$SIDRA_BIN" check "$TMP_DIR/t74_glob_warn.sdr" 2>&1)"
+if ! printf '%s' "$T74_GLOB_CHK" | grep -q "t74_glob_warn\.sdr:1:.*warning\[deprecated\]: module 'std.task' is deprecated"; then
+    echo "FAIL [stage7_glob_warn_span]: expected file:line:col span on use std.task.* warning:\n$T74_GLOB_CHK" >&2
+    exit 1
+fi
+
+# Regression: removeFile must reject empty directories on all platforms (returning Err and preserving directory)
+mkdir -p "$TMP_DIR/t74_empty_dir_keep"
+cat > "$TMP_DIR/t74_rmfile_dir.sdr" << 'EOF'
+use sys.fs.{removeFile, isDir}
+use sys.env.argAt
+def main(): Void = {
+    let d = argAt(1);
+    let r = match removeFile(d) { Ok(()) -> "ok", Err(_) -> "err" };
+    let still = if (isDir(d)) "1" else "0";
+    printLn(r + "|" + still)
+}
+EOF
+"$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/t74_rmfile_dir$EXE_EXT" "$TMP_DIR/t74_rmfile_dir.sdr"
+assert_eq "stage7_removeFile_rejects_dir" "err|1" "$("$TMP_DIR/t74_rmfile_dir$EXE_EXT" "$TMP_DIR/t74_empty_dir_keep")"
 
 # Negative checks: opaque `std.codec.Decoder`, removed `std.map` `Hash` re-export, removed `*Win` helpers, & user call to `__floatToStr`
 cat > "$TMP_DIR/t74_neg_opaque_dec.sdr" << 'EOF'
