@@ -1865,6 +1865,7 @@ typedef struct {
     uintptr_t *large_typed_arr;
     size_t large_elems;
     size_t tid;
+    volatile int *overlap_done;
 } tsan_conc_mark_arg_t;
 
 static void *tsan_conc_mark_worker(void *arg)
@@ -1923,6 +1924,20 @@ static void *tsan_conc_mark_worker(void *arg)
         size_t slot = 1u + idx * 3u + 1u;
         __atomic_store_n(&w->large_typed_arr[slot], (uintptr_t)elem, __ATOMIC_RELAXED);
         gc_write_barrier_slot(w->large_typed_arr, &w->large_typed_arr[slot], sizeof(uintptr_t));
+    }
+
+    /* Keep allocating dead garbage until main observes an overlapping force_major abort
+     * while an assister actively holds a work packet (capped to prevent unbounded spin). */
+    for (size_t extra = 0; extra < 48 && __atomic_load_n(w->overlap_done, __ATOMIC_ACQUIRE) == 0; ++extra) {
+        for (size_t g = 0; g < 1600 && __atomic_load_n(w->overlap_done, __ATOMIC_ACQUIRE) == 0; ++g) {
+            uintptr_t *dead = (uintptr_t *)gc_alloc_masked(160, 0x1ULL);
+            dead[0] = 0;
+            dead[1] = g ^ (extra << 12) ^ w->tid;
+        }
+        uintptr_t *large_win = (uintptr_t *)gc_alloc_atomic(128u * 1024u);
+        large_win[0] = 0x1A86E000ULL + (w->tid << 12) + extra;
+        __atomic_store_n(&w_ring[extra % 12u], (uintptr_t)large_win, __ATOMIC_RELAXED);
+        gc_write_barrier(w_ring);
     }
 
     gc_handle_free(h_wring);
@@ -2066,6 +2081,7 @@ static void run_tsan_concurrent_tricolor_mark(void)
     assert(gc_conc_mark_aborted_count() >= 1u);
 
     /* 2. Spawn 3 mutator threads racing with repeated concurrent mark cycles & assist pacing */
+    volatile int overlap_done = 0;
     pthread_t thrs[3];
     tsan_conc_mark_arg_t args[3];
     for (size_t t = 0; t < 3; ++t) {
@@ -2073,15 +2089,24 @@ static void run_tsan_concurrent_tricolor_mark(void)
         args[t].large_typed_arr = large_arr;
         args[t].large_elems = N_LARGE;
         args[t].tid = t + 1u;
+        args[t].overlap_done = &overlap_done;
         assert(pthread_create(&thrs[t], NULL, tsan_conc_mark_worker, &args[t]) == 0);
     }
 
-    /* Wait specifically until at least one worker mutator holds a concurrent assist packet,
-     * then invoke gc_collect_major() so force_major deterministically overlaps active assist! */
-    for (size_t poll = 0; poll < 200000 && gc_conc_mark_assist_stw_yields() == 0u; ++poll) {
+    /* Wait until at least one worker mutator actively holds a concurrent assist packet, then
+     * call gc_collect_major() and verify that THIS exact call both aborts an active concurrent
+     * cycle and triggers an assist STW yield! */
+    bool got_overlap_abort = false;
+    for (size_t poll = 0; poll < 400000 && !got_overlap_abort; ++poll) {
         if (gc_conc_mark_active_assisters() > 0u) {
+            size_t ab0 = gc_conc_mark_aborted_count();
+            size_t y0 = gc_conc_mark_assist_stw_yields();
             gc_collect_major();
-        } else if ((poll & 1023u) == 0u) {
+            if (gc_conc_mark_aborted_count() > ab0 &&
+                gc_conc_mark_assist_stw_yields() > y0) {
+                got_overlap_abort = true;
+            }
+        } else if ((poll & 511u) == 0u) {
             for (size_t g = 0; g < 128; ++g) {
                 uintptr_t *dead = (uintptr_t *)gc_alloc_masked(160, 0ULL);
                 dead[0] = g ^ poll;
@@ -2090,6 +2115,8 @@ static void run_tsan_concurrent_tricolor_mark(void)
             sched_yield();
         }
     }
+    __atomic_store_n(&overlap_done, 1, __ATOMIC_RELEASE);
+    assert(got_overlap_abort);
 
     jmp_buf join_regs;
     setjmp(join_regs);
@@ -2240,22 +2267,35 @@ __attribute__((noinline)) static void atexit_stage_deep_old_box(uintptr_t *root)
 static void post_shutdown_atexit_mutator(void)
 {
     /* Runs AFTER gc_atexit_shutdown() (LIFO atexit order) aborted an active concurrent cycle!
-     * Write a newly allocated child into a deep Old object whose mark_bits may still be 0,
-     * lower thresholds so allocation MUST trigger an automatic GC, assert it is forced to a
-     * synchronous Major GC (zero Minor GCs), and verify the child survives intact with POISON=1. */
-    gc_set_thresholds(64u * 1024u, 64u * 1024u);
+     * Keep thresholds high until AFTER the write barrier so old_box is still WHITE when the
+     * write barrier runs; assert no GC occurred before the barrier, old_box was unmarked before
+     * the barrier, and the barrier set HEADER_REMEMBERED_BIT via alloc_bits. Then lower minor
+     * threshold to 64 KiB (with major = 128 MiB) so ordinary allocation would pick Minor GC,
+     * and verify _gc_mark_bits_dirty forces an automatic synchronous Major GC (zero Minor GCs)
+     * preserving the entire 40,000-node chain and fresh_child under POISON=1. */
     size_t maj_before = gc_major_collection_count();
     size_t min_before = gc_minor_collection_count();
 
     uintptr_t *old_box = (uintptr_t *)(g_atexit_old_box_xor ^ EVAC_TOK_KEY);
     assert(old_box != NULL && old_box[1] == 0xA7E01D00ULL);
+    assert(!gc_is_obj_marked(old_box));
+
     uintptr_t *fresh_child = (uintptr_t *)gc_alloc_masked(32, 0ULL);
     fresh_child[0] = 0xA7E0C41DULL;
     fresh_child[1] = 0xCAFEBABEULL;
+
+    /* No GC may have rebuilt mark_bits before the write barrier under test! */
+    assert(gc_major_collection_count() == maj_before);
+    assert(gc_minor_collection_count() == min_before);
+    assert(!gc_is_obj_marked(old_box));
+
     __atomic_store_n(&old_box[0], (uintptr_t)fresh_child, __ATOMIC_RELAXED);
     gc_write_barrier(old_box);
+    assert(((((const uint64_t *)old_box)[-1]) & HEADER_REMEMBERED_BIT) != 0);
 
-    /* Allocate >1 MiB (>> 64 KiB threshold) so an automatic GC is guaranteed to trigger! */
+    /* Now lower minor threshold to 64 KiB with a huge 128 MiB major threshold:
+     * allocation MUST trigger an automatic GC, and _gc_mark_bits_dirty MUST force it to Major. */
+    gc_set_thresholds(64u * 1024u, 128u * 1024u * 1024u);
     for (size_t i = 0; i < 4096; ++i) {
         uintptr_t *dead = (uintptr_t *)gc_alloc_masked(256, 0ULL);
         dead[0] = i;
@@ -2263,6 +2303,8 @@ static void post_shutdown_atexit_mutator(void)
 
     assert(gc_major_collection_count() > maj_before);
     assert(gc_minor_collection_count() == min_before);
+    assert(gc_is_obj_marked(old_box));
+    assert(gc_is_obj_marked(fresh_child));
 
     /* Walk from root handle through all 40,000 nodes to old_box -> fresh_child */
     uintptr_t *root = (uintptr_t *)gc_handle_get(g_atexit_root_handle);
@@ -2395,13 +2437,13 @@ static void test_conc_mark_legacy_veto_and_atexit_safety(void)
     assert(waitpid(p2, &st2, 0) == p2 && WIFEXITED(st2) && WEXITSTATUS(st2) == 0);
 
     /* Subtest C: Process exits during active concurrent mark; earlier-registered atexit handler
-     * mutates a deep Old object + forces an automatic GC AFTER gc_atexit_shutdown() ran. */
+     * mutates a deep WHITE Old object + forces an automatic Major GC AFTER gc_atexit_shutdown() ran. */
     pid_t p3 = fork();
     assert(p3 >= 0);
     if (p3 == 0) {
         setenv("SIDRA_GC_INC_MARK_MIN_BYTES", "1", 1);
         setenv("SIDRA_GC_POISON", "1", 1);
-        setenv("SIDRA_GC_MARK_THREADS", "4", 1);
+        setenv("SIDRA_GC_MARK_THREADS", "2", 1);
         /* Register BEFORE gc_init_with_stack so LIFO runs gc_atexit_shutdown() first! */
         assert(atexit(post_shutdown_atexit_mutator) == 0);
         volatile int anchor = 0;
