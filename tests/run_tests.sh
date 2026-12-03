@@ -16868,6 +16868,10 @@ data Wrap { Wrap(Tree) }
 data Lazy { Lazy(() -> Lazy) }
 data MaybeNode { MNNone, MNSome(Cell MaybeNode) }
 data NonReg a { NR(a, List (NonReg (a, a))) }
+data Ribbon a { Ribbon(a, Cell (Ribbon (List a))) }
+data RibA a { RibA(a, Cell (RibB (List a))) }
+data RibB a { RibB(a, Cell (RibA a)) }
+data NonRegNiche a { NRNone, NRSome(Cell (NonRegNiche (List a))) }
 
 // Negative: inline value cycles MUST stay boxed (while generic wrappers Box/Option stay unboxed!)
 data Direct { Direct(Direct) }
@@ -16892,7 +16896,12 @@ def makeWrap(t: Tree): Wrap = Wrap(t)
 def treeId(t: Tree): Tree = t
 def makeLazy(f: () -> Lazy): Lazy = Lazy(f)
 def maybeNodeId(m: MaybeNode): MaybeNode = m
+def makeMaybeNone(): MaybeNode = MNNone
+def makeMaybeSome(c: Cell MaybeNode): MaybeNode = MNSome(c)
 def nonRegId(n: NonReg Int): NonReg Int = n
+def ribbonId(r: Ribbon Int): Ribbon Int = r
+def ribAId(r: RibA Int): RibA Int = r
+def nonRegNicheId(n: NonRegNiche Int): NonRegNiche Int = n
 def boxIntId(b: Box Int): Box Int = b
 def directId(d: Direct): Direct = d
 def mutAId(a: MutA): MutA = a
@@ -16949,8 +16958,8 @@ def main(): Void = {
     let lz = stepLazy(0);
     let lzOk = match lz { Lazy(f) -> match f() { Lazy(_) -> 1 } };
 
-    let mnCell: Cell MaybeNode = cell MNNone;
-    let mn = maybeNodeId(MNSome(mnCell));
+    let mnCell: Cell MaybeNode = cell makeMaybeNone();
+    let mn = maybeNodeId(makeMaybeSome(mnCell));
     mnCell <- mn;
     let mnOk = match mn {
         MNNone -> 0,
@@ -16959,6 +16968,9 @@ def main(): Void = {
 
     let nr = nonRegId(NR(42, Cons(NR((1, 2), Nil), Nil)));
     let nrVal = match nr { NR(v, Cons(NR((a, b), _), _)) -> v + a + b, NR(v, _) -> v };
+    let _fRib = ribbonId;
+    let _fRibA = ribAId;
+    let _fNrn = nonRegNicheId;
 
     let bx = match boxIntId(Box(5)) { Box(v) -> v };
     let wo = match optWrapOptId(Some(wrapOptId(WrapOpt(None)))) {
@@ -17027,6 +17039,21 @@ if ! grep -qE '^define .*ptr @maybeNodeId\(ptr %arg0, ptr %fvs\)' "$TMP_DIR/t71_
     grep -E '^define .*@maybeNodeId\(' "$TMP_DIR/t71_ptr_broken_rec_unbox.ll" >&2 || true
     exit 1
 fi
+if ! awk '/^define .*@makeMaybeNone\(/,/^}/' "$TMP_DIR/t71_ptr_broken_rec_unbox.ll" | grep -q 'inttoptr (i64 1 to ptr)'; then
+    echo "FAIL [t71_ir_maybe_none]: expected makeMaybeNone to return sentinel inttoptr (i64 1 to ptr), not @.adt.tag.0" >&2
+    awk '/^define .*@makeMaybeNone\(/,/^}/' "$TMP_DIR/t71_ptr_broken_rec_unbox.ll" >&2 || true
+    exit 1
+fi
+if awk '/^define .*@makeMaybeSome\(/,/^}/' "$TMP_DIR/t71_ptr_broken_rec_unbox.ll" | grep -qE 'tlab_alloc|gc_alloc|getelementptr'; then
+    echo "FAIL [t71_ir_maybe_some]: expected makeMaybeSome to pass through Cell ptr directly without boxing" >&2
+    awk '/^define .*@makeMaybeSome\(/,/^}/' "$TMP_DIR/t71_ptr_broken_rec_unbox.ll" >&2 || true
+    exit 1
+fi
+if ! grep -qE '^define .*\{ i64, ptr \} @ribbonId\(\{ i64, ptr \} %arg0, ptr %fvs\)' "$TMP_DIR/t71_ptr_broken_rec_unbox.ll"; then
+    echo "FAIL [t71_ir_ribbon]: expected non-regular Ribbon Int to unbox to { i64, ptr }" >&2
+    grep -E '^define .*@ribbonId\(' "$TMP_DIR/t71_ptr_broken_rec_unbox.ll" >&2 || true
+    exit 1
+fi
 if ! grep -qE '^define .*\{ i64, ptr \} @nonRegId\(\{ i64, ptr \} %arg0, ptr %fvs\)' "$TMP_DIR/t71_ptr_broken_rec_unbox.ll"; then
     echo "FAIL [t71_ir_nonreg]: expected pointer-broken NonReg Int to unbox to { i64, ptr }" >&2
     grep -E '^define .*@nonRegId\(' "$TMP_DIR/t71_ptr_broken_rec_unbox.ll" >&2 || true
@@ -17038,7 +17065,7 @@ if ! grep -qE '^define .*\{ i64 \} @boxIntId\(\{ i64 \} %arg0, ptr %fvs\)' "$TMP
     exit 1
 fi
 # Zero heap allocation inside unboxed constructors
-for fn in makeRose makeLink makeWrap makeLazy; do
+for fn in makeRose makeLink makeWrap makeLazy makeMaybeNone makeMaybeSome; do
     if awk "/^define .*@${fn}\\(/,/^}/" "$TMP_DIR/t71_ptr_broken_rec_unbox.ll" | grep -qE 'tlab_alloc|gc_alloc'; then
         echo "FAIL [t71_no_alloc_${fn}]: expected ${fn} to avoid heap allocation" >&2
         awk "/^define .*@${fn}\\(/,/^}/" "$TMP_DIR/t71_ptr_broken_rec_unbox.ll" >&2 || true
