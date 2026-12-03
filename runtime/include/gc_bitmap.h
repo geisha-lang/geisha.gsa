@@ -28,11 +28,6 @@
 #define GC_CARD_SIZE        ((size_t)1u << GC_CARD_SHIFT)
 #define GC_CARD_WORDS       (GC_CARD_SIZE / sizeof(void *))
 
-typedef struct gc_free_slot_t {
-    struct gc_free_slot_t *next;
-    uint16_t slot_idx;
-} gc_free_slot_t;
-
 typedef enum {
     GC_PAGE_FREE = 0,
     GC_PAGE_INUSE = 1,
@@ -41,17 +36,17 @@ typedef enum {
 typedef struct gc_page_t {
     struct gc_page_t *next;
     struct gc_page_t *prev;
-    gc_free_slot_t *free_list;
+    uint64_t free_cache; /* Bitmask of free slots in word `free_word_idx` (1 = free) */
     uintptr_t base;
     uint32_t sweep_gen;
     uint16_t slot_size;
     uint16_t num_slots;
-    uint16_t bump_idx;
+    uint16_t free_word_idx;
     uint16_t live_count;
     uint8_t state;
     uint8_t size_class;
     uint8_t list_kind; /* 0 = none/local, 1 = unswept, 2 = full, 3 = free */
-    uint8_t _pad;
+    uint8_t is_noscan; /* 1 = dedicated leaf/atomic slab page (zero-dereference marking) */
     uint64_t alloc_bits[GC_BITMAP_WORDS];
     uint64_t mark_bits[GC_BITMAP_WORDS];
 } gc_page_t;
