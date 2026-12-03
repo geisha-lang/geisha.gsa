@@ -2,6 +2,7 @@
 
 #include <assert.h>
 #include <pthread.h>
+#include <setjmp.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -612,8 +613,175 @@ static void test_incremental_mark_force_major_and_cleanup(void)
     }
 }
 
-int main(void)
+static void test_exact_heap_live_bytes_after_major_and_trim(void)
 {
+    pid_t pid = fork();
+    assert(pid >= 0);
+    if (pid == 0) {
+        volatile int stack_anchor = 0;
+        setenv("GEISHA_GC_POISON", "0", 1);
+        setenv("GEISHA_GC_STRESS", "0", 1);
+        gc_init_with_stack(8192, (void *)&stack_anchor);
+        gc_enable_generational();
+
+        /* 400 x 512-byte nursery objects = 204,800 bytes (8x the initial 64B heuristic) */
+        const size_t N = 400;
+        void **arr = (void **)gc_alloc(N * sizeof(void *));
+        int64_t arr_pin = gc_handle_new(arr);
+        for (size_t i = 0; i < N; ++i) {
+            void *obj = gc_alloc_masked(504, 0ULL);
+            arr[i] = obj;
+            gc_write_barrier_slot(arr, &arr[i], sizeof(void *));
+        }
+
+        gc_collect_major();
+        size_t live_major = gc_heap_live_bytes();
+        if (live_major < N * 512u) {
+            fprintf(stderr, "FAIL [exact_live_major]: expected >= %zu, got %zu\n", N * 512u, live_major);
+            _exit(5);
+        }
+
+        gc_trim();
+        size_t live_trim = gc_heap_live_bytes();
+        if (live_trim < N * 512u) {
+            fprintf(stderr, "FAIL [exact_live_trim]: expected >= %zu, got %zu\n", N * 512u, live_trim);
+            _exit(6);
+        }
+        gc_handle_free(arr_pin);
+        _exit(0);
+    }
+
+    int status = 0;
+    assert(waitpid(pid, &status, 0) == pid);
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        fprintf(stderr, "FAIL [exact_heap_live_bytes_after_major_and_trim]: child exited with status=0x%x\n", status);
+        exit(1);
+    }
+}
+
+typedef struct {
+    uintptr_t **nodes;
+    size_t start;
+    size_t count;
+    size_t tid;
+} tsan_inc_worker_arg_t;
+
+static void *tsan_inc_mutator_worker(void *arg)
+{
+    volatile int stack_anchor = 0;
+    gc_thread_attach((void *)&stack_anchor);
+    tsan_inc_worker_arg_t *w = (tsan_inc_worker_arg_t *)arg;
+
+    void **churn = (void **)gc_alloc(64 * sizeof(void *));
+    for (size_t r = 0; r < 180; ++r) {
+        /* Concurrently mutate old live nursery nodes (firing HEADER_REMEMBERED_BIT write barrier)
+         * while allocating new nursery objects (triggering concurrent lazy Major nursery sweeps). */
+        for (size_t k = 0; k < 16; ++k) {
+            size_t idx = w->start + ((r * 131u + k * 17u) % w->count);
+            uintptr_t *node = w->nodes[idx];
+            void *fresh = gc_alloc_atomic(32);
+            uint64_t magic = 0xAA000000ULL | ((uint64_t)w->tid << 20) | (uint64_t)idx;
+            memcpy(fresh, &magic, sizeof(magic));
+            __atomic_store_n(&node[0], (uintptr_t)fresh, __ATOMIC_RELAXED);
+            gc_write_barrier(node);
+        }
+        for (size_t g = 0; g < 48; ++g) {
+            void *leaf = gc_alloc_atomic(24);
+            uintptr_t *tmp = (uintptr_t *)gc_alloc_masked(32, 0x1ULL);
+            tmp[0] = (uintptr_t)leaf;
+            tmp[1] = g;
+        }
+        churn[r & 63u] = gc_alloc_atomic(16384);
+        gc_write_barrier(churn);
+    }
+    (void)churn;
+    gc_thread_detach();
+    return NULL;
+}
+
+static void run_tsan_parallel_inc_and_lazy_sweep(void)
+{
+    volatile int stack_anchor = 0;
+    gc_init_with_stack(32768, (void *)&stack_anchor);
+    gc_enable_generational();
+    gc_set_thresholds(256u * 1024u, 2u * 1024u * 1024u);
+    gc_set_percent(20u);
+
+    /* Retain >9 MiB of scannable nursery graph (>8 MiB PMARK_MIN_SCANNABLE_BYTES)
+     * so parallel _pmark workers AND lazy Major nursery sweep BOTH engage under TSan! */
+    const size_t N_NODES = 240000; /* 240k x 40B = ~9.6 MiB scannable nursery live */
+    uintptr_t **nodes = (uintptr_t **)gc_alloc(N_NODES * sizeof(uintptr_t *));
+    for (size_t i = 0; i < N_NODES; ++i) {
+        uintptr_t *node = (uintptr_t *)gc_alloc_masked(32, 0x3ULL);
+        node[0] = 0;
+        node[1] = (i > 0) ? (uintptr_t)nodes[i - 1] : 0;
+        node[2] = 0x55AA0000ULL + i;
+        node[3] = i;
+        nodes[i] = node;
+        gc_write_barrier_slot(nodes, &nodes[i], sizeof(uintptr_t));
+    }
+
+    gc_collect_major();
+    size_t live0 = gc_heap_live_bytes();
+    assert(live0 >= 8u * 1024u * 1024u);
+    size_t major_base = gc_major_collection_count();
+
+    const size_t N_THREADS = 3;
+    pthread_t thrs[3];
+    tsan_inc_worker_arg_t args[3];
+    size_t chunk = N_NODES / N_THREADS;
+    for (size_t t = 0; t < N_THREADS; ++t) {
+        args[t].nodes = nodes;
+        args[t].start = t * chunk;
+        args[t].count = chunk;
+        args[t].tid = t + 1;
+        assert(pthread_create(&thrs[t], NULL, tsan_inc_mutator_worker, &args[t]) == 0);
+    }
+
+    /* Main thread also allocates & drives incremental slices */
+    for (size_t r = 0; r < 120; ++r) {
+        for (size_t g = 0; g < 64; ++g) {
+            void *leaf = gc_alloc_atomic(24);
+            uintptr_t *tmp = (uintptr_t *)gc_alloc_masked(32, 0x1ULL);
+            tmp[0] = (uintptr_t)leaf;
+            tmp[1] = g;
+        }
+    }
+
+    /* Wrap blocking pthread_join in GC blocking section so workers can run STW GC while main joins */
+    jmp_buf join_regs;
+    setjmp(join_regs);
+    gc_enter_blocking(&join_regs);
+    for (size_t t = 0; t < N_THREADS; ++t) {
+        assert(pthread_join(thrs[t], NULL) == 0);
+    }
+    gc_leave_blocking();
+
+    assert(gc_inc_mark_slice_count() >= 10);
+    assert(gc_major_collection_count() > major_base);
+    assert(gc_heap_live_bytes() >= 8u * 1024u * 1024u);
+
+    /* Verify all 240k nodes and every mutated leaf payload survived intact */
+    for (size_t i = 0; i < N_NODES; ++i) {
+        assert(nodes[i][2] == 0x55AA0000ULL + i);
+        assert(nodes[i][3] == i);
+        uintptr_t p = nodes[i][0];
+        if (p != 0) {
+            uint64_t got = 0;
+            memcpy(&got, (const void *)p, sizeof(got));
+            assert((got & 0xFF000000ULL) == 0xAA000000ULL);
+            assert((got & 0xFFFFFULL) == (uint64_t)i);
+        }
+    }
+    puts("GC_TSAN_INC_LAZY_OK");
+}
+
+int main(int argc, char **argv)
+{
+    if (argc > 1 && strcmp(argv[1], "--tsan-inc") == 0) {
+        run_tsan_parallel_inc_and_lazy_sweep();
+        return 0;
+    }
     run_expect_wb_violation("wb_masked_old_nursery", "mask=0x0000000002", violate_masked_old_nursery);
     run_expect_wb_violation("wb_slab_old_object", "region=slab", violate_slab_old_object);
     run_expect_wb_violation("wb_large_old_object", "region=large", violate_large_old_object);
@@ -625,6 +793,7 @@ int main(void)
     test_interior_pointer_stack_roots();
     test_incremental_mark_mutations_and_poison();
     test_incremental_mark_force_major_and_cleanup();
+    test_exact_heap_live_bytes_after_major_and_trim();
     puts("GC_STRESS_VERIFIER_OK");
     return 0;
 }

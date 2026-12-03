@@ -319,6 +319,8 @@ static gc_nursery_t *_unswept_nurseries_low = NULL;  /* Major-marked <50% nurser
 static gc_nursery_t *_unswept_nurseries_high = NULL; /* Major-marked >=50% nurseries awaiting lazy sweep */
 static gc_nursery_t *_pending_unmap_nurseries = NULL; /* Dead nurseries awaiting munmap outside STW & _gc_mu */
 static size_t _ema_nursery_obj_bytes = 64u;        /* Self-calibrating avg nursery object size for fast count */
+static size_t _major_marked_nursery_bytes = 0;     /* Exact total bytes of nursery objects marked in current Major */
+static size_t _major_marked_nursery_objs = 0;      /* Exact total count of nursery objects marked in current Major */
 static int64_t _lazy_nursery_live_adj = 0;         /* Exact byte delta from lazy sweep so Minor survival stays exact */
 static gc_nursery_t *_free_nurseries = NULL;
 static size_t _free_nursery_count = 0;
@@ -476,6 +478,19 @@ static gc_cleanup_entry_t *_cleanup_pending_head = NULL;
 static gc_cleanup_entry_t *_cleanup_pending_tail = NULL;
 static int64_t _cleanup_next_token = 1;
 static size_t _external_bytes_live = 0;
+
+static void drain_pending_unmap_nurseries_sync_locked(void)
+{
+    gc_nursery_t *unmap_list = _pending_unmap_nurseries;
+    __atomic_store_n(&_pending_unmap_nurseries, NULL, __ATOMIC_RELEASE);
+    while (unmap_list != NULL) {
+        gc_nursery_t *next = unmap_list->recycle_next;
+        void *base_ptr = (void *)unmap_list->base;
+        void *raw_ptr = unmap_list->raw_base;
+        gc_vm_free_aligned(base_ptr, raw_ptr, GC_NURSERY_SIZE);
+        unmap_list = next;
+    }
+}
 
 static void gc_drain_cleanups_unlocked(void)
 {
@@ -2745,8 +2760,21 @@ static inline bool try_mark_ptr_push(uintptr_t payload_ptr, size_t *sp)
                 __builtin_prefetch((const void *)(hdr_addr + Header_size), 0, 1);
                 mark_stack_push(hdr_addr, 0, sp);
             }
-        } else if (__builtin_expect(!nurs->is_noscan, 1)) {
-            mark_header_and_push(hdr_addr, 0, true, sp);
+        } else {
+            header_t *hp = (header_t *)hdr_addr;
+            header_t hdr = __atomic_load_n(hp, __ATOMIC_RELAXED);
+            uintptr_t nlimit = nurs->base + GC_NURSERY_SIZE;
+            size_t obj_bytes = (Get_payload_words_hdr(hdr) + 1u) * WORD_SIZE;
+            if (hdr_addr + obj_bytes > nlimit) obj_bytes = nlimit - hdr_addr;
+            _major_marked_nursery_bytes += obj_bytes;
+            _major_marked_nursery_objs++;
+            if (__builtin_expect(!nurs->is_noscan && !Is_noscan_hdr(hdr), 1)) {
+                if ((hdr & HEADER_OLD_BIT) == 0) {
+                    __atomic_store_n(hp, hdr | HEADER_OLD_BIT, __ATOMIC_RELAXED);
+                }
+                __builtin_prefetch((const void *)(hdr_addr + Header_size), 0, 1);
+                mark_stack_push(hdr_addr, 0, sp);
+            }
         }
         return true;
     }
@@ -2859,7 +2887,8 @@ static inline void pmark_local_push(gc_mark_item_t **stack, size_t *sp, size_t *
 }
 
 static inline bool try_mark_ptr_parallel(uintptr_t payload_ptr,
-                                         gc_mark_item_t **stack, size_t *sp, size_t *cap)
+                                         gc_mark_item_t **stack, size_t *sp, size_t *cap,
+                                         size_t *nurs_bytes, size_t *nurs_objs)
 {
     if (payload_ptr == 0 || (payload_ptr & (WORD_SIZE - 1)) != 0) {
         return false;
@@ -2879,12 +2908,14 @@ static inline bool try_mark_ptr_parallel(uintptr_t payload_ptr,
         if (__builtin_expect(__atomic_load_n(&nurs->any_marked, __ATOMIC_RELAXED) == 0, 0)) {
             __atomic_store_n(&nurs->any_marked, 1, __ATOMIC_RELAXED);
         }
-        if (__builtin_expect(nurs->is_noscan, 0)) {
-            return true;
-        }
         header_t *hp = (header_t *)hdr_addr;
         header_t hdr = __atomic_load_n(hp, __ATOMIC_RELAXED);
-        if (Is_noscan_hdr(hdr)) return true;
+        uintptr_t nlimit = nurs->base + GC_NURSERY_SIZE;
+        size_t obj_bytes = (Get_payload_words_hdr(hdr) + 1u) * WORD_SIZE;
+        if (hdr_addr + obj_bytes > nlimit) obj_bytes = nlimit - hdr_addr;
+        *nurs_bytes += obj_bytes;
+        (*nurs_objs)++;
+        if (__builtin_expect(nurs->is_noscan, 0) || Is_noscan_hdr(hdr)) return true;
         if ((hdr & HEADER_OLD_BIT) == 0) {
             __atomic_store_n(hp, hdr | HEADER_OLD_BIT, __ATOMIC_RELAXED);
         }
@@ -2958,6 +2989,8 @@ static void pmark_drain_worker(gc_mark_item_t **stack, size_t *cap)
 {
     size_t sp = 0;
     size_t local_popped = 0;
+    size_t local_nurs_bytes = 0;
+    size_t local_nurs_objs = 0;
     uint64_t deadline = _pmark_slice_deadline_ns;
     size_t obj_limit = _pmark_slice_obj_limit;
     bool sliced = (deadline != 0u || obj_limit != 0u);
@@ -2987,7 +3020,7 @@ static void pmark_drain_worker(gc_mark_item_t **stack, size_t *cap)
                     }
                     gs_cond_broadcast(&_pmark_cv);
                     gs_mutex_unlock(&_pmark_mu);
-                    return;
+                    goto worker_exit;
                 }
             }
 
@@ -3027,7 +3060,7 @@ static void pmark_drain_worker(gc_mark_item_t **stack, size_t *cap)
                     mask &= mask - 1;
                     uintptr_t val = fields[i];
                     if (val != 0) {
-                        try_mark_ptr_parallel(val, stack, &sp, cap);
+                        try_mark_ptr_parallel(val, stack, &sp, cap, &local_nurs_bytes, &local_nurs_objs);
                     }
                 }
             } else if (Is_typedesc_hdr(hdr_val)) {
@@ -3046,7 +3079,7 @@ static void pmark_drain_worker(gc_mark_item_t **stack, size_t *cap)
                             if (idx >= payload_words) break;
                             uintptr_t val = fields[idx];
                             if (val != 0) {
-                                try_mark_ptr_parallel(val, stack, &sp, cap);
+                                try_mark_ptr_parallel(val, stack, &sp, cap, &local_nurs_bytes, &local_nurs_objs);
                             }
                         }
                     }
@@ -3056,7 +3089,7 @@ static void pmark_drain_worker(gc_mark_item_t **stack, size_t *cap)
                 for (size_t i = 0; i < payload_words; i++) {
                     uintptr_t val = fields[i];
                     if (val != 0) {
-                        try_mark_ptr_parallel(val, stack, &sp, cap);
+                        try_mark_ptr_parallel(val, stack, &sp, cap, &local_nurs_bytes, &local_nurs_objs);
                     }
                 }
             }
@@ -3070,7 +3103,7 @@ static void pmark_drain_worker(gc_mark_item_t **stack, size_t *cap)
                 gs_mutex_lock(&_pmark_mu);
                 gs_cond_broadcast(&_pmark_cv);
                 gs_mutex_unlock(&_pmark_mu);
-                return;
+                goto worker_exit;
             }
         }
 
@@ -3091,7 +3124,7 @@ static void pmark_drain_worker(gc_mark_item_t **stack, size_t *cap)
         if ((_pmark_finished && _pmark_head == NULL) ||
             __atomic_load_n(&_pmark_slice_stop, __ATOMIC_RELAXED) != 0) {
             gs_mutex_unlock(&_pmark_mu);
-            return;
+            goto worker_exit;
         }
         pmark_packet_t *pkt = _pmark_head;
         _pmark_head = pkt->next;
@@ -3106,6 +3139,12 @@ static void pmark_drain_worker(gc_mark_item_t **stack, size_t *cap)
         sp = pkt->count;
         pmark_release_packet_locked(pkt);
         gs_mutex_unlock(&_pmark_mu);
+    }
+
+worker_exit:
+    if (local_nurs_objs > 0u) {
+        __atomic_fetch_add(&_major_marked_nursery_bytes, local_nurs_bytes, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&_major_marked_nursery_objs, local_nurs_objs, __ATOMIC_RELAXED);
     }
 }
 
@@ -3515,8 +3554,21 @@ static bool try_mark_root_ptr_push(uintptr_t candidate, size_t *sp)
                 __builtin_prefetch((const void *)(hdr_addr + Header_size), 0, 1);
                 mark_stack_push(hdr_addr, 0, sp);
             }
-        } else if (__builtin_expect(!nurs->is_noscan, 1)) {
-            mark_header_and_push(hdr_addr, 0, true, sp);
+        } else {
+            header_t *hp = (header_t *)hdr_addr;
+            header_t hdr = __atomic_load_n(hp, __ATOMIC_RELAXED);
+            uintptr_t nlimit = nurs->base + GC_NURSERY_SIZE;
+            size_t obj_bytes = (Get_payload_words_hdr(hdr) + 1u) * WORD_SIZE;
+            if (hdr_addr + obj_bytes > nlimit) obj_bytes = nlimit - hdr_addr;
+            _major_marked_nursery_bytes += obj_bytes;
+            _major_marked_nursery_objs++;
+            if (__builtin_expect(!nurs->is_noscan && !Is_noscan_hdr(hdr), 1)) {
+                if ((hdr & HEADER_OLD_BIT) == 0) {
+                    __atomic_store_n(hp, hdr | HEADER_OLD_BIT, __ATOMIC_RELAXED);
+                }
+                __builtin_prefetch((const void *)(hdr_addr + Header_size), 0, 1);
+                mark_stack_push(hdr_addr, 0, sp);
+            }
         }
         return true;
     }
@@ -4063,7 +4115,9 @@ static void nursery_scan_lines_and_sweep(gc_nursery_t *n, bool do_madvise)
                 mm &= mm - 1;
                 size_t slot = (w << 6) + bit;
                 uintptr_t hdr_addr = n->base + (slot << 3);
-                header_t hdr = *(const header_t *)hdr_addr;
+                /* Relaxed atomic load: mutators may concurrently set HEADER_REMEMBERED_BIT
+                 * on live objects during lazy nursery refill outside STW. */
+                header_t hdr = __atomic_load_n((const header_t *)hdr_addr, __ATOMIC_RELAXED);
                 size_t obj_bytes = (Get_payload_words_hdr(hdr) + 1u) * WORD_SIZE;
                 if (hdr_addr + obj_bytes > nlimit) {
                     obj_bytes = nlimit - hdr_addr;
@@ -4087,7 +4141,7 @@ static void nursery_scan_lines_and_sweep(gc_nursery_t *n, bool do_madvise)
                     dm &= dm - 1;
                     size_t slot = (w << 6) + bit;
                     uintptr_t hdr_addr = n->base + (slot << 3);
-                    header_t hdr = *(const header_t *)hdr_addr;
+                    header_t hdr = __atomic_load_n((const header_t *)hdr_addr, __ATOMIC_RELAXED);
                     size_t obj_bytes = (Get_payload_words_hdr(hdr) + 1u) * WORD_SIZE;
                     if (hdr_addr + obj_bytes > nlimit) obj_bytes = nlimit - hdr_addr;
                     memset((void *)hdr_addr, GC_POISON_BYTE, obj_bytes);
@@ -4135,7 +4189,7 @@ static void nursery_sweep_minor_dirty(gc_nursery_t *n, bool do_madvise)
                     dm &= dm - 1;
                     size_t slot = (w << 6) + bit;
                     uintptr_t hdr_addr = n->base + (slot << 3);
-                    header_t hdr = *(const header_t *)hdr_addr;
+                    header_t hdr = __atomic_load_n((const header_t *)hdr_addr, __ATOMIC_RELAXED);
                     size_t obj_bytes = (Get_payload_words_hdr(hdr) + 1u) * WORD_SIZE;
                     if (hdr_addr + obj_bytes > nlimit) obj_bytes = nlimit - hdr_addr;
                     memset((void *)hdr_addr, GC_POISON_BYTE, obj_bytes);
@@ -4587,6 +4641,8 @@ static void gc_collect_locked(gc_thread_t *collector, bool force_major)
         _unswept_nurseries_low = NULL;
         _unswept_nurseries_high = NULL;
         _lazy_nursery_live_adj = 0;
+        _major_marked_nursery_bytes = 0;
+        _major_marked_nursery_objs = 0;
         for (gc_nursery_t *n = _nurseries_head; n != NULL; n = n->next) {
             if (n->needs_sweep) {
                 for (size_t w = GC_NURSERY_FIRST_BMAP_WORD; w < GC_NURSERY_BMAP_WORDS; w++) {
@@ -4781,7 +4837,11 @@ phase_conc_and_sweep:;
         _lazy_nursery_live_adj = 0;
     }
     {
-        bool lazy_major_nursery = is_major && !__builtin_expect(_gc_poison_reclaimed, 0);
+        /* Use eager Major nursery sweep under poison mode or explicit memory limits so
+         * sparse nurseries release dead 16 KB pages promptly even without nursery refills. */
+        bool lazy_major_nursery = is_major
+                               && !__builtin_expect(_gc_poison_reclaimed, 0)
+                               && (_soft_mem_limit_bytes == 0);
         bool do_madvise = (is_major || _soft_mem_limit_bytes > 0);
         size_t scan_count = 0;
 
@@ -4808,6 +4868,13 @@ phase_conc_and_sweep:;
         }
 
         if (lazy_major_nursery) {
+            /* Calibrate per-nursery estimate from exact total marked nursery bytes/objects */
+            if (_major_marked_nursery_objs > 0u) {
+                size_t avg = _major_marked_nursery_bytes / _major_marked_nursery_objs;
+                if (avg < 16u) avg = 16u;
+                if (avg > 512u) avg = 512u;
+                _ema_nursery_obj_bytes = avg;
+            }
             /* Fast bitmap-only live count (ZERO header derefs, ZERO madvise during STW!):
              * line scanning, dead-slot clearing & madvise happen lazily outside STW on reuse! */
             if (scan_count >= 32u) {
@@ -4848,6 +4915,7 @@ phase_conc_and_sweep:;
             }
         }
 
+        size_t est_lazy_nursery_bytes = 0;
         gc_nursery_t *n = _nurseries_head;
         while (n != NULL) {
             gc_nursery_t *next = n->next;
@@ -4893,7 +4961,7 @@ phase_conc_and_sweep:;
                         n->recycle_next = _free_nurseries;
                         _free_nurseries = n;
                         _free_nursery_count++;
-                    } else if (!__builtin_expect(_gc_poison_reclaimed, 0)) {
+                    } else if (!__builtin_expect(_gc_poison_reclaimed, 0) && !force_major) {
                         /* Defer munmap outside STW & _gc_mu to avoid kernel VM lock stalls */
                         n->next = NULL;
                         n->prev = NULL;
@@ -4910,8 +4978,7 @@ phase_conc_and_sweep:;
                 if (n->owned) {
                     unown_nursery_from_threads_locked(n);
                 }
-                total_live_bytes += n->live_bytes;
-                if (!n->is_noscan) scannable_live_bytes += n->live_bytes;
+                est_lazy_nursery_bytes += n->live_bytes;
                 retired_nursery_bytes += GC_NURSERY_SIZE;
                 gc_nursery_t **uhead = (n->live_bytes < GC_NURSERY_DATA_BYTES / 2u)
                                      ? &_unswept_nurseries_low
@@ -4968,6 +5035,17 @@ phase_conc_and_sweep:;
                 }
             }
             n = next;
+        }
+        if (lazy_major_nursery) {
+            /* Publish exact marked nursery byte total for sys.gc.heapLiveBytes() & Pacer;
+             * record any per-nursery estimation bias so subsequent Minor delta_live stays exact. */
+            total_live_bytes += _major_marked_nursery_bytes;
+            scannable_live_bytes += _major_marked_nursery_bytes;
+            _lazy_nursery_live_adj = (int64_t)est_lazy_nursery_bytes - (int64_t)_major_marked_nursery_bytes;
+        }
+        if (force_major) {
+            /* Synchronously release any previously deferred dead nurseries before OOM retry */
+            drain_pending_unmap_nurseries_sync_locked();
         }
     }
 
@@ -5510,6 +5588,26 @@ void gc_trim(void)
                 }
             }
         }
+    }
+    /* Recompute exact public live byte total after draining all lazy unswept nurseries */
+    {
+        size_t exact_live = 0;
+        for (gc_chunk_t *ch = _chunks_head; ch != NULL; ch = ch->next) {
+            for (size_t i = ch->first_data_page; i < GC_PAGES_PER_CHUNK; i++) {
+                gc_page_t *p = &ch->pages[i];
+                if (p->state == GC_PAGE_INUSE) {
+                    exact_live += (size_t)p->live_count * p->slot_size;
+                }
+            }
+        }
+        for (gc_nursery_t *n = _nurseries_head; n != NULL; n = n->next) {
+            exact_live += n->live_bytes;
+        }
+        for (gc_large_t *lo = _large_head; lo != NULL; lo = lo->next) {
+            exact_live += lo->map_size;
+        }
+        _last_live_bytes = exact_live;
+        _lazy_nursery_live_adj = 0;
     }
     drain_large_cache_locked();
     drain_free_nurseries_locked(0);
