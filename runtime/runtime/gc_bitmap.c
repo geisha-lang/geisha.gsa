@@ -489,6 +489,7 @@ typedef struct gc_cleanup_entry_t {
 static gc_cleanup_entry_t *_cleanup_active_head = NULL;
 static gc_cleanup_entry_t *_cleanup_pending_head = NULL;
 static gc_cleanup_entry_t *_cleanup_pending_tail = NULL;
+static gc_cleanup_entry_t *_cleanup_inflight_head = NULL;
 static int64_t _cleanup_next_token = 1;
 static size_t _external_bytes_live = 0;
 
@@ -512,29 +513,58 @@ static void gc_drain_cleanups_unlocked(void)
             __atomic_load_n(&_pending_unmap_nurseries, __ATOMIC_ACQUIRE) == NULL, 1)) {
         return;
     }
-    sdr_mutex_lock(&_gc_mu);
-    gc_cleanup_entry_t *list = _cleanup_pending_head;
-    __atomic_store_n(&_cleanup_pending_head, NULL, __ATOMIC_RELEASE);
-    _cleanup_pending_tail = NULL;
-    gc_nursery_t *unmap_list = _pending_unmap_nurseries;
-    __atomic_store_n(&_pending_unmap_nurseries, NULL, __ATOMIC_RELEASE);
-    sdr_mutex_unlock(&_gc_mu);
 
-    while (unmap_list != NULL) {
-        gc_nursery_t *next = unmap_list->recycle_next;
-        void *base_ptr = (void *)unmap_list->base;
-        void *raw_ptr = unmap_list->raw_base;
-        gc_vm_free_aligned(base_ptr, raw_ptr, GC_NURSERY_SIZE);
-        unmap_list = next;
+    if (__atomic_load_n(&_pending_unmap_nurseries, __ATOMIC_ACQUIRE) != NULL) {
+        sdr_mutex_lock(&_gc_mu);
+        gc_nursery_t *unmap_list = _pending_unmap_nurseries;
+        __atomic_store_n(&_pending_unmap_nurseries, NULL, __ATOMIC_RELEASE);
+        sdr_mutex_unlock(&_gc_mu);
+
+        while (unmap_list != NULL) {
+            gc_nursery_t *next = unmap_list->recycle_next;
+            void *base_ptr = (void *)unmap_list->base;
+            void *raw_ptr = unmap_list->raw_base;
+            gc_vm_free_aligned(base_ptr, raw_ptr, GC_NURSERY_SIZE);
+            unmap_list = next;
+        }
     }
 
-    while (list != NULL) {
-        gc_cleanup_entry_t *next = list->next;
-        if (list->fn != NULL) {
-            list->fn(list->arg);
+    /* Pop one pending cleanup at a time and track it in `_cleanup_inflight_head` until
+     * its callback returns, so re-entrant or concurrent Major GCs always observe and pin
+     * both remaining pending entries and every in-flight callback's `arg`. */
+    while (__atomic_load_n(&_cleanup_pending_head, __ATOMIC_ACQUIRE) != NULL) {
+        sdr_mutex_lock(&_gc_mu);
+        gc_cleanup_entry_t *e = _cleanup_pending_head;
+        if (e == NULL) {
+            sdr_mutex_unlock(&_gc_mu);
+            break;
         }
-        free(list);
-        list = next;
+        gc_cleanup_entry_t *next = e->next;
+        __atomic_store_n(&_cleanup_pending_head, next, __ATOMIC_RELEASE);
+        if (next == NULL) {
+            _cleanup_pending_tail = NULL;
+        }
+        e->prev = NULL;
+        e->next = _cleanup_inflight_head;
+        if (_cleanup_inflight_head != NULL) {
+            _cleanup_inflight_head->prev = e;
+        }
+        _cleanup_inflight_head = e;
+        sdr_mutex_unlock(&_gc_mu);
+
+        if (e->fn != NULL) {
+            e->fn(e->arg);
+        }
+
+        sdr_mutex_lock(&_gc_mu);
+        if (e->prev != NULL) e->prev->next = e->next;
+        else _cleanup_inflight_head = e->next;
+        if (e->next != NULL) e->next->prev = e->prev;
+        e->prev = NULL;
+        e->next = NULL;
+        sdr_mutex_unlock(&_gc_mu);
+
+        free(e);
     }
 }
 static uintptr_t _min_large_addr = UINTPTR_MAX;
@@ -582,6 +612,8 @@ static size_t _evac_cycles = 0;
 static size_t _evac_nurseries_reclaimed = 0;
 static size_t _evac_objects_moved = 0;
 static size_t _evac_bytes_moved = 0;
+static size_t _evac_parallel_fixups = 0;
+static size_t _evac_async_unmaps = 0;
 static bool _gc_evac_disabled = false;
 static bool _gc_evac_always = false;
 static int32_t _major_saw_conservative = 0;
@@ -1813,6 +1845,22 @@ size_t gc_evac_objects_moved(void)
 {
     sdr_mutex_lock(&_gc_mu);
     size_t c = _evac_objects_moved;
+    sdr_mutex_unlock(&_gc_mu);
+    return c;
+}
+
+size_t gc_evac_parallel_fixups(void)
+{
+    sdr_mutex_lock(&_gc_mu);
+    size_t c = _evac_parallel_fixups;
+    sdr_mutex_unlock(&_gc_mu);
+    return c;
+}
+
+size_t gc_evac_async_unmaps(void)
+{
+    sdr_mutex_lock(&_gc_mu);
+    size_t c = _evac_async_unmaps;
     sdr_mutex_unlock(&_gc_mu);
     return c;
 }
@@ -5126,6 +5174,7 @@ static void unlink_and_release_nursery_locked(gc_nursery_t *n, bool immediate_un
     } else if (!immediate_unmap) {
         n->recycle_next = _pending_unmap_nurseries;
         __atomic_store_n(&_pending_unmap_nurseries, n, __ATOMIC_RELEASE);
+        _evac_async_unmaps++;
     } else {
         gc_vm_free_aligned((void *)n->base, n->raw_base, GC_NURSERY_SIZE);
     }
@@ -5201,24 +5250,10 @@ static void evacuate_sparse_nurseries_locked(bool force_major)
         }
     }
 
-    /* Trim candidate list to the sparsest prefix fitting within copy_budget */
-    size_t sel_count = 0;
-    size_t sel_live = 0;
-    for (size_t i = 0; i < cand_count; i++) {
-        size_t lb = cands[i]->live_bytes;
-        if (sel_count >= 2u && sel_live + lb > copy_budget) break;
-        sel_live += lb;
-        sel_count++;
-    }
-    if (sel_count < 2u || sel_count <= (sel_live / usable_per_target) + 1u) {
-        free(cands);
-        return;
-    }
-    cand_count = sel_count;
-
     /* Copy Phase: relocate live marked objects from sparse candidates into fresh dense target nurseries.
      * Keep one pre-allocated reserve nursery so copying a single source nursery (<= GC_NURSERY_DATA_BYTES)
-     * can never fail mid-nursery on OOM. */
+     * can never fail mid-nursery on OOM. Measure exact source live bytes before committing each
+     * candidate so lazy-Major estimates never violate `max_live` or `copy_budget`. */
     gc_nursery_t *dst = alloc_nursery_for_evac_locked();
     if (dst == NULL) {
         free(cands);
@@ -5234,6 +5269,30 @@ static void evacuate_sparse_nurseries_locked(bool force_major)
 
     for (size_t i = 0; i < cand_count; i++) {
         gc_nursery_t *src = cands[i];
+        uintptr_t nlimit = src->base + GC_NURSERY_SIZE;
+        size_t src_exact_bytes = src->live_bytes;
+        if (src->needs_sweep) {
+            src_exact_bytes = 0;
+            for (size_t w = GC_NURSERY_FIRST_BMAP_WORD; w < GC_NURSERY_BMAP_WORDS; w++) {
+                uint64_t m = src->mark_bits[w];
+                while (m != 0) {
+                    unsigned bit = (unsigned)__builtin_ctzll(m);
+                    m &= m - 1;
+                    size_t old_slot = (w << 6) + bit;
+                    uintptr_t old_hdr_addr = src->base + (old_slot << 3);
+                    header_t hdr = *(const header_t *)old_hdr_addr;
+                    size_t pwords = Get_payload_words_hdr(hdr);
+                    size_t obj_bytes = (pwords + 1u) * WORD_SIZE;
+                    if (old_hdr_addr + obj_bytes > nlimit) obj_bytes = nlimit - old_hdr_addr;
+                    src_exact_bytes += obj_bytes;
+                }
+            }
+            if (src_exact_bytes == 0 || src_exact_bytes > max_live) continue;
+        }
+        if (copy_budget != SIZE_MAX && exact_bytes_moved + src_exact_bytes > copy_budget) {
+            break;
+        }
+
         /* Ensure we have enough guaranteed target space for the entirety of `src` before modifying it */
         if ((size_t)(dst->end - dst->cur) < GC_NURSERY_DATA_BYTES && reserve == NULL) {
             reserve = alloc_nursery_for_evac_locked();
@@ -5247,7 +5306,6 @@ static void evacuate_sparse_nurseries_locked(bool force_major)
         if (slo < evac_min) evac_min = slo;
         if (shi > evac_max) evac_max = shi;
 
-        uintptr_t nlimit = src->base + GC_NURSERY_SIZE;
         for (size_t w = GC_NURSERY_FIRST_BMAP_WORD; w < GC_NURSERY_BMAP_WORDS; w++) {
             uint64_t m = src->mark_bits[w];
             while (m != 0) {
@@ -5352,6 +5410,7 @@ static void evacuate_sparse_nurseries_locked(bool force_major)
             _pevac_base = evac_base;
             _pevac_span = evac_span;
             _pevac_bmap = evac_bmap;
+            _evac_parallel_fixups++;
             pmark_run_parallel_nursery_work_locked(PWORK_EVAC_FIXUP_NURSERIES);
         } else {
             for (size_t i = 0; i < fix_nurs; i++) {
@@ -6016,7 +6075,7 @@ phase_conc_and_sweep:;
                     _cleanup_pending_tail->next = e;
                     _cleanup_pending_tail = e;
                 } else {
-                    _cleanup_pending_head = e;
+                    __atomic_store_n(&_cleanup_pending_head, e, __ATOMIC_RELEASE);
                     _cleanup_pending_tail = e;
                 }
             } else if (is_major) {
@@ -6028,6 +6087,9 @@ phase_conc_and_sweep:;
         if (is_major) {
             for (gc_cleanup_entry_t *pe = _cleanup_pending_head; pe != NULL; pe = pe->next) {
                 pin_nursery_for_ptr((uintptr_t)pe->arg);
+            }
+            for (gc_cleanup_entry_t *ie = _cleanup_inflight_head; ie != NULL; ie = ie->next) {
+                pin_nursery_for_ptr((uintptr_t)ie->arg);
             }
         }
         /* External ForeignPtr bytes are unified into the Pacer effective_live budget below */

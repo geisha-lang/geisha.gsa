@@ -1363,6 +1363,13 @@ static void test_typedesc_array_exact_scan_and_cards(void)
 static void *evac_global_root_slot = NULL;
 static volatile int evac_cleanup_ran = 0;
 
+#define EVAC_TOK_KEY ((uintptr_t)0x5A5A5A5A5A5A5A5AULL)
+
+static inline uintptr_t evac_obfuscate(uintptr_t p)
+{
+    return p ^ EVAC_TOK_KEY;
+}
+
 static void evac_noop_cleanup(void *arg)
 {
     (void)arg;
@@ -1371,8 +1378,8 @@ static void evac_noop_cleanup(void *arg)
 
 __attribute__((noinline)) static void evac_scrub_stack(void)
 {
-    volatile uintptr_t pad[96];
-    for (size_t i = 0; i < 96; ++i) {
+    volatile uintptr_t pad[128];
+    for (size_t i = 0; i < 128; ++i) {
         pad[i] = 0;
     }
     (void)pad[0];
@@ -1387,12 +1394,58 @@ __attribute__((noinline)) static void evac_fill_nursery_garbage(void)
     }
 }
 
+__attribute__((noinline)) static uintptr_t evac_alloc_pinned_into_global(void)
+{
+    evac_fill_nursery_garbage();
+    uintptr_t *p = (uintptr_t *)gc_alloc_masked(32, 0x1ULL);
+    p[0] = 0;
+    p[1] = 0x33330003ULL;
+    evac_global_root_slot = (void *)p;
+    gc_register_root(&evac_global_root_slot);
+    return evac_obfuscate((uintptr_t)p);
+}
+
+__attribute__((noinline)) static uintptr_t evac_alloc_pinned_into_handle(int64_t *h_out)
+{
+    evac_fill_nursery_garbage();
+    uintptr_t *p = (uintptr_t *)gc_alloc_masked(32, 0x1ULL);
+    p[0] = 0;
+    p[1] = 0x44440004ULL;
+    *h_out = gc_handle_new(p);
+    return evac_obfuscate((uintptr_t)p);
+}
+
+__attribute__((noinline)) static uintptr_t evac_alloc_pinned_into_conservative(uintptr_t *cons_holder)
+{
+    evac_fill_nursery_garbage();
+    uintptr_t *p = (uintptr_t *)gc_alloc_masked(32, 0x1ULL);
+    p[0] = 0;
+    p[1] = 0x55550005ULL;
+    cons_holder[7] = (uintptr_t)p;
+    gc_write_barrier(cons_holder);
+    return evac_obfuscate((uintptr_t)p);
+}
+
+__attribute__((noinline)) static uintptr_t evac_alloc_pinned_into_cleanup(
+    uintptr_t *cleanup_keeper, int64_t *tok_out)
+{
+    evac_fill_nursery_garbage();
+    uintptr_t *p = (uintptr_t *)gc_alloc_masked(32, 0x1ULL);
+    p[0] = 0;
+    p[1] = 0x66660006ULL;
+    *tok_out = gc_cleanup_register(p, evac_noop_cleanup, NULL, 64);
+    cleanup_keeper[0] = (uintptr_t)p;
+    gc_write_barrier(cleanup_keeper);
+    return evac_obfuscate((uintptr_t)p);
+}
+
 __attribute__((noinline)) static void evac_build_sparse_chain_into_holders(
     uintptr_t *slab_holder,
     uintptr_t *large_arr_holder,
     uintptr_t *scoped_arr_holder,
     sdr_scanned_region_t *region,
-    uintptr_t *orig_head_out,
+    uintptr_t *pin_stack,
+    uintptr_t *orig_head_tok_out,
     uint64_t **rnode_out)
 {
     const size_t N_NURSERIES = 44;
@@ -1426,7 +1479,14 @@ __attribute__((noinline)) static void evac_build_sparse_chain_into_holders(
     rnode[0] = (uint64_t)head;
     rnode[1] = 0x12345678ULL;
 
-    *orig_head_out = head;
+    /* Also have pinned objects point into the evacuated chain so we verify fixup INSIDE pinned nurseries! */
+    pin_stack[0] = head;
+    gc_write_barrier(pin_stack);
+    ((uintptr_t *)evac_global_root_slot)[0] = head;
+    gc_write_barrier(evac_global_root_slot);
+
+    /* Return XOR-obfuscated token so caller's stack cannot conservatively pin `head` */
+    *orig_head_tok_out = evac_obfuscate(head);
     *rnode_out = rnode;
 }
 
@@ -1444,6 +1504,84 @@ static void evac_verify_chain(uintptr_t head, size_t expected_len)
         cur = node[0];
     }
     assert(cur == 0);
+}
+
+/* Re-entrant cleanup dispatch pinning test state */
+static uintptr_t *reent_arg_holder = NULL;
+static uintptr_t reent_arg1_tok = 0;
+static uintptr_t reent_arg2_tok = 0;
+static volatile int reent_cb1_ran = 0;
+static volatile int reent_cb2_ran = 0;
+
+static void evac_reentrant_cb2(void *arg)
+{
+    uintptr_t *p = (uintptr_t *)arg;
+    assert(p != NULL);
+    assert(evac_obfuscate((uintptr_t)p) == reent_arg2_tok);
+    assert(reent_arg_holder[1] == (uintptr_t)p);
+    assert(p[1] == 0xC1EA0002ULL);
+    reent_cb2_ran++;
+}
+
+static void evac_reentrant_cb1(void *arg)
+{
+    uintptr_t *p = (uintptr_t *)arg;
+    assert(p != NULL);
+    assert(evac_obfuscate((uintptr_t)p) == reent_arg1_tok);
+    assert(reent_arg_holder[0] == (uintptr_t)p);
+    assert(p[1] == 0xC1EA0001ULL);
+    reent_cb1_ran++;
+
+    /* Re-enter Major GC while cb1 is in-flight AND cb2 is still pending!
+     * Both arg1 (in-flight) and arg2 (still pending) MUST remain pinned and un-moved. */
+    for (size_t i = 0; i < 8; ++i) {
+        evac_fill_nursery_garbage();
+        uintptr_t *tmp = (uintptr_t *)gc_alloc_masked(32, 0x1ULL);
+        tmp[0] = reent_arg_holder[2];
+        tmp[1] = 0xD00D0000ULL + i;
+        reent_arg_holder[2] = (uintptr_t)tmp;
+        gc_write_barrier(reent_arg_holder);
+    }
+    evac_fill_nursery_garbage();
+    gc_collect_major();
+
+    assert(evac_obfuscate((uintptr_t)p) == reent_arg1_tok);
+    assert(reent_arg_holder[0] == (uintptr_t)p);
+    assert(p[1] == 0xC1EA0001ULL);
+}
+
+__attribute__((noinline)) static void evac_setup_reentrant_cleanups(uintptr_t *holder)
+{
+    /* Allocate arg1 and arg2 in separate sparse nurseries kept alive ONLY by exact slab holder */
+    evac_fill_nursery_garbage();
+    uintptr_t *arg1 = (uintptr_t *)gc_alloc_masked(32, 0x1ULL);
+    arg1[0] = 0;
+    arg1[1] = 0xC1EA0001ULL;
+    holder[0] = (uintptr_t)arg1;
+    gc_write_barrier(holder);
+    reent_arg1_tok = evac_obfuscate((uintptr_t)arg1);
+
+    evac_fill_nursery_garbage();
+    uintptr_t *arg2 = (uintptr_t *)gc_alloc_masked(32, 0x1ULL);
+    arg2[0] = 0;
+    arg2[1] = 0xC1EA0002ULL;
+    holder[1] = (uintptr_t)arg2;
+    gc_write_barrier(holder);
+    reent_arg2_tok = evac_obfuscate((uintptr_t)arg2);
+
+    /* Allocate two ephemeral owners and register cleanups (note LIFO active list ->
+     * register cb2 first so cb1 is pushed onto pending list ahead of cb2). */
+    evac_fill_nursery_garbage();
+    uintptr_t *owner2 = (uintptr_t *)gc_alloc_masked(32, 0ULL);
+    owner2[0] = 2;
+    (void)gc_cleanup_register(owner2, evac_reentrant_cb2, arg2, 64);
+
+    uintptr_t *owner1 = (uintptr_t *)gc_alloc_masked(32, 0ULL);
+    owner1[0] = 1;
+    (void)gc_cleanup_register(owner1, evac_reentrant_cb1, arg1, 64);
+
+    /* Retire arg2's & owners' nurseries so arg1/arg2 would be eligible for evacuation if not pinned */
+    evac_fill_nursery_garbage();
 }
 
 static void test_immix_evacuation_compaction_and_pinning(void)
@@ -1473,69 +1611,40 @@ static void test_immix_evacuation_compaction_and_pinning(void)
         sdr_scanned_region_t region = {0};
         sdr_region_scanned_enter(&region);
 
-        /* 6 distinct pinned nurseries (each isolated in its own fresh nursery) */
+        /* 6 distinct pinned nurseries; non-stack categories return XOR-obfuscated tokens
+         * from noinline helpers so the caller stack cannot accidentally pin them. */
         evac_fill_nursery_garbage();
         uintptr_t *pin_stack = (uintptr_t *)gc_alloc_masked(32, 0x1ULL);
         pin_stack[0] = 0;
         pin_stack[1] = 0x11110001ULL;
-        uintptr_t pin_stack_addr = (uintptr_t)pin_stack;
+        uintptr_t pin_stack_tok = evac_obfuscate((uintptr_t)pin_stack);
 
         evac_fill_nursery_garbage();
         uintptr_t *pin_interior_base = (uintptr_t *)gc_alloc_masked(32, 0x1ULL);
         pin_interior_base[0] = 0;
         pin_interior_base[2] = 0x22220002ULL;
         volatile uintptr_t pin_interior = (uintptr_t)pin_interior_base + 16u;
-        uintptr_t pin_interior_addr = (uintptr_t)pin_interior_base;
+        uintptr_t pin_interior_tok = evac_obfuscate((uintptr_t)pin_interior_base);
         pin_interior_base = NULL; /* Only interior pointer remains on stack! */
 
-        evac_fill_nursery_garbage();
-        uintptr_t *pin_global_tmp = (uintptr_t *)gc_alloc_masked(32, 0x1ULL);
-        pin_global_tmp[0] = 0;
-        pin_global_tmp[1] = 0x33330003ULL;
-        uintptr_t pin_global_addr = (uintptr_t)pin_global_tmp;
-        evac_global_root_slot = (void *)pin_global_tmp;
-        gc_register_root(&evac_global_root_slot);
-        pin_global_tmp = NULL;
+        uintptr_t pin_global_tok = evac_alloc_pinned_into_global();
 
-        evac_fill_nursery_garbage();
-        uintptr_t *pin_handle_tmp = (uintptr_t *)gc_alloc_masked(32, 0x1ULL);
-        pin_handle_tmp[0] = 0;
-        pin_handle_tmp[1] = 0x44440004ULL;
-        uintptr_t pin_handle_addr = (uintptr_t)pin_handle_tmp;
-        int64_t h_pin = gc_handle_new(pin_handle_tmp);
-        pin_handle_tmp = NULL;
+        int64_t h_pin = 0;
+        uintptr_t pin_handle_tok = evac_alloc_pinned_into_handle(&h_pin);
 
-        evac_fill_nursery_garbage();
-        uintptr_t *pin_cons_target = (uintptr_t *)gc_alloc_masked(32, 0x1ULL);
-        pin_cons_target[0] = 0;
-        pin_cons_target[1] = 0x55550005ULL;
-        uintptr_t pin_cons_addr = (uintptr_t)pin_cons_target;
         /* Conservative heap object (gc_alloc, no mask/typedesc) holding pin_cons_target */
         uintptr_t *cons_holder = (uintptr_t *)gc_alloc(1024);
-        cons_holder[7] = pin_cons_addr;
-        pin_cons_target = NULL;
+        uintptr_t pin_cons_tok = evac_alloc_pinned_into_conservative(cons_holder);
 
-        evac_fill_nursery_garbage();
-        uintptr_t *pin_cleanup_tmp = (uintptr_t *)gc_alloc_masked(32, 0x1ULL);
-        pin_cleanup_tmp[0] = 0;
-        pin_cleanup_tmp[1] = 0x66660006ULL;
-        uintptr_t pin_cleanup_addr = (uintptr_t)pin_cleanup_tmp;
-        int64_t cleanup_tok = gc_cleanup_register(pin_cleanup_tmp, evac_noop_cleanup, NULL, 64);
-        slab_holder[1] = 0; /* Keep cleanup owner alive via a 2-ptr slab cell */
         uintptr_t *cleanup_keeper = (uintptr_t *)gc_alloc_masked(1024, 0x1ULL);
-        cleanup_keeper[0] = pin_cleanup_addr;
-        pin_cleanup_tmp = NULL;
+        int64_t cleanup_tok = 0;
+        uintptr_t pin_cleanup_tok = evac_alloc_pinned_into_cleanup(cleanup_keeper, &cleanup_tok);
 
         /* Build 44 sparse unpinned nurseries + store chain head in all 4 fixup holder kinds */
-        uintptr_t orig_head = 0;
+        uintptr_t orig_head_tok = 0;
         uint64_t *rnode = NULL;
-        evac_build_sparse_chain_into_holders(slab_holder, large_arr, scoped_arr, &region, &orig_head, &rnode);
-
-        /* Also have pinned objects point into the evacuated chain so we verify fixup INSIDE pinned nurseries! */
-        pin_stack[0] = orig_head;
-        gc_write_barrier(pin_stack);
-        ((uintptr_t *)evac_global_root_slot)[0] = orig_head;
-        gc_write_barrier(evac_global_root_slot);
+        evac_build_sparse_chain_into_holders(
+            slab_holder, large_arr, scoped_arr, &region, pin_stack, &orig_head_tok, &rnode);
 
         /* Scrub stack & run Major GC with poison+unmap of every evacuated nursery */
         evac_scrub_stack();
@@ -1548,9 +1657,9 @@ static void test_immix_evacuation_compaction_and_pinning(void)
         assert(recl_after >= recl_before + 30u);
         assert(moved_after >= moved_before + 40u);
 
-        /* All 4 holders MUST now point to the exact same RELOCATED head address != orig_head! */
+        /* All 4 holders + pinned nursery children MUST point to the exact same RELOCATED head != orig! */
         uintptr_t new_head = slab_holder[0];
-        assert(new_head != 0 && new_head != orig_head);
+        assert(new_head != 0 && evac_obfuscate(new_head) != orig_head_tok);
         assert(large_arr[1] == new_head);
         assert(scoped_arr[1] == new_head);
         assert((uintptr_t)rnode[0] == new_head && rnode[1] == 0x12345678ULL);
@@ -1561,14 +1670,26 @@ static void test_immix_evacuation_compaction_and_pinning(void)
         evac_verify_chain(new_head, 44);
 
         /* Verify all 6 pinned nurseries did NOT move */
-        assert((uintptr_t)pin_stack == pin_stack_addr && pin_stack[1] == 0x11110001ULL);
+        assert(evac_obfuscate((uintptr_t)pin_stack) == pin_stack_tok && pin_stack[1] == 0x11110001ULL);
         uintptr_t *interior_recovered = (uintptr_t *)(pin_interior - 16u);
-        assert((uintptr_t)interior_recovered == pin_interior_addr && interior_recovered[2] == 0x22220002ULL);
-        assert((uintptr_t)evac_global_root_slot == pin_global_addr && ((uintptr_t *)evac_global_root_slot)[1] == 0x33330003ULL);
-        assert((uintptr_t)gc_handle_get(h_pin) == pin_handle_addr && ((uintptr_t *)gc_handle_get(h_pin))[1] == 0x44440004ULL);
-        assert(cons_holder[7] == pin_cons_addr && ((uintptr_t *)cons_holder[7])[1] == 0x55550005ULL);
-        assert(cleanup_keeper[0] == pin_cleanup_addr && ((uintptr_t *)cleanup_keeper[0])[1] == 0x66660006ULL);
+        assert(evac_obfuscate((uintptr_t)interior_recovered) == pin_interior_tok && interior_recovered[2] == 0x22220002ULL);
+        assert(evac_obfuscate((uintptr_t)evac_global_root_slot) == pin_global_tok && ((uintptr_t *)evac_global_root_slot)[1] == 0x33330003ULL);
+        assert(evac_obfuscate((uintptr_t)gc_handle_get(h_pin)) == pin_handle_tok && ((uintptr_t *)gc_handle_get(h_pin))[1] == 0x44440004ULL);
+        assert(evac_obfuscate(cons_holder[7]) == pin_cons_tok && ((uintptr_t *)cons_holder[7])[1] == 0x55550005ULL);
+        assert(evac_obfuscate(cleanup_keeper[0]) == pin_cleanup_tok && ((uintptr_t *)cleanup_keeper[0])[1] == 0x66660006ULL);
         assert(evac_cleanup_ran == 0);
+
+        /* Verify re-entrant cleanup dispatch keeps both in-flight & still-pending cleanup args pinned */
+        reent_arg_holder = (uintptr_t *)gc_alloc_masked(1024, 0x7ULL);
+        reent_arg_holder[0] = reent_arg_holder[1] = reent_arg_holder[2] = 0;
+        gc_register_root((void **)&reent_arg_holder);
+        evac_setup_reentrant_cleanups(reent_arg_holder);
+        evac_scrub_stack();
+        gc_collect_major();
+        assert(reent_cb1_ran == 1);
+        assert(reent_cb2_ran == 1);
+        assert(evac_obfuscate(reent_arg_holder[0]) == reent_arg1_tok);
+        assert(evac_obfuscate(reent_arg_holder[1]) == reent_arg2_tok);
 
         /* Verify subsequent Minor GC + write-barrier verifier + gc_trim() stay 100% consistent */
         trigger_minor_with_owner_idle((void *)&stack_anchor);
@@ -1602,7 +1723,7 @@ static void *tsan_evac_worker(void *arg)
     gc_thread_attach((void *)&stack_anchor);
     tsan_evac_arg_t *w = (tsan_evac_arg_t *)arg;
     for (size_t r = 0; r < 24; ++r) {
-        for (size_t g = 0; g < 600; ++g) {
+        for (size_t g = 0; g < 1100; ++g) {
             uintptr_t *dead = (uintptr_t *)gc_alloc_masked(224, 0ULL);
             dead[0] = g ^ w->tid;
         }
@@ -1611,12 +1732,22 @@ static void *tsan_evac_worker(void *arg)
         node[1] = 0x77000000ULL + (w->tid << 12) + r;
         __atomic_store_n(&w->shared_holder[w->tid], (uintptr_t)node, __ATOMIC_RELAXED);
         gc_write_barrier(w->shared_holder);
-        if ((r & 7u) == 7u) {
-            gc_collect_major();
-        }
     }
     gc_thread_detach();
     return NULL;
+}
+
+__attribute__((noinline)) static void tsan_evac_create_pinned_fixup_nurseries(
+    int64_t *handles_out, size_t count, uintptr_t *holder)
+{
+    for (size_t i = 0; i < count; ++i) {
+        evac_fill_nursery_garbage();
+        uintptr_t *p = (uintptr_t *)gc_alloc_masked(32, 0x1ULL);
+        p[0] = holder[0];
+        p[1] = 0xAA000000ULL + i;
+        handles_out[i] = gc_handle_new(p);
+    }
+    evac_fill_nursery_garbage();
 }
 
 static void run_tsan_parallel_evacuation(void)
@@ -1624,15 +1755,16 @@ static void run_tsan_parallel_evacuation(void)
     volatile int stack_anchor = 0;
     gc_init_with_stack(65536, (void *)&stack_anchor);
     gc_enable_generational();
-    gc_set_thresholds(2u * 1024u * 1024u, 8u * 1024u * 1024u);
+    /* High threshold while staging 36 sparse + 24 pinned distinct nurseries */
+    gc_set_thresholds(64u * 1024u * 1024u, 128u * 1024u * 1024u);
 
     /* 4-slot slab holder (words 0..3 are pointers, mask=0xF) shared across 3 workers + main */
     uintptr_t *holder = (uintptr_t *)gc_alloc_masked(1024, 0xFULL);
     holder[0] = holder[1] = holder[2] = holder[3] = 0;
     int64_t h_hold = gc_handle_new(holder);
 
-    /* Pre-populate 32 sparse nurseries linked at holder[0] so parallel nursery fixup engages */
-    for (size_t i = 0; i < 32; ++i) {
+    /* Pre-populate 36 sparse unpinned nurseries linked at holder[0] */
+    for (size_t i = 0; i < 36; ++i) {
         evac_fill_nursery_garbage();
         uintptr_t *node = (uintptr_t *)gc_alloc_masked(32, 0x1ULL);
         node[0] = holder[0];
@@ -1641,6 +1773,14 @@ static void run_tsan_parallel_evacuation(void)
         gc_write_barrier(holder);
     }
     evac_fill_nursery_garbage();
+
+    /* Pin 24 distinct scannable nurseries (>= 16 parallel fixup threshold!) pointing into holder[0] */
+    int64_t pinned_handles[24];
+    tsan_evac_create_pinned_fixup_nurseries(pinned_handles, 24, holder);
+
+    /* Lower Major threshold so automatic (non-force_major) Major GCs trigger during worker & main
+     * allocations, exercising BOTH PWORK_EVAC_FIXUP_NURSERIES and async out-of-STW unmap! */
+    gc_set_thresholds(1u * 1024u * 1024u, 2u * 1024u * 1024u);
 
     pthread_t thrs[3];
     tsan_evac_arg_t args[3];
@@ -1658,11 +1798,20 @@ static void run_tsan_parallel_evacuation(void)
     }
     gc_leave_blocking();
 
+    /* Allocate enough garbage to guarantee an automatic (non-force) Major GC + async unmap drain */
     evac_scrub_stack();
-    gc_collect_major();
-    assert(gc_evac_nurseries_reclaimed() >= 16u);
+    for (size_t k = 0; k < 24; ++k) {
+        evac_fill_nursery_garbage();
+    }
 
-    /* Verify all 4 chains intact after parallel evacuation + unmap */
+    assert(gc_evac_nurseries_reclaimed() >= 16u);
+    assert(gc_evac_parallel_fixups() >= 1u);
+    const char *poison_env = getenv("SIDRA_GC_POISON");
+    if (poison_env == NULL || strcmp(poison_env, "1") != 0) {
+        assert(gc_evac_async_unmaps() >= 1u);
+    }
+
+    /* Verify all 4 chains & all 24 pinned nurseries' updated links intact */
     uintptr_t cur = holder[0];
     size_t cnt = 0;
     while (cur != 0) {
@@ -1671,7 +1820,11 @@ static void run_tsan_parallel_evacuation(void)
         cur = n[0];
         cnt++;
     }
-    assert(cnt == 32u);
+    assert(cnt == 36u);
+    for (size_t i = 0; i < 24; ++i) {
+        uintptr_t *p = (uintptr_t *)gc_handle_get(pinned_handles[i]);
+        assert(p != NULL && p[1] == 0xAA000000ULL + i && p[0] == holder[0]);
+    }
     for (size_t t = 1; t <= 3; ++t) {
         cur = holder[t];
         cnt = 0;
@@ -1684,6 +1837,9 @@ static void run_tsan_parallel_evacuation(void)
         assert(cnt == 24u);
     }
 
+    for (size_t i = 0; i < 24; ++i) {
+        gc_handle_free(pinned_handles[i]);
+    }
     gc_handle_free(h_hold);
     puts("GC_TSAN_PARALLEL_EVAC_OK");
 }
