@@ -537,6 +537,24 @@ if [ "$OUT_INC3" != "GC_TSAN_INC_LAZY_OK" ]; then
 fi
 echo "PASS [tsan_parallel_inc_lazy_sweep]: $OUT_INC3 (parallel >8MB inc-mark + non-poison lazy nursery sweep)"
 
+OUT_PMINOR_ASAN="$(ASAN_OPTIONS="$ASAN_ENV" UBSAN_OPTIONS="$UBSAN_ENV" \
+    GEISHA_GC_POISON=0 GEISHA_GC_MARK_THREADS=4 \
+    "$TMP_DIR/gc_stress_verifier_asan" --tsan-minor)"
+if [ "$OUT_PMINOR_ASAN" != "GC_TSAN_PARALLEL_MINOR_IDLE_OK" ]; then
+    echo "FAIL [asan_parallel_minor_idle]: expected GC_TSAN_PARALLEL_MINOR_IDLE_OK, got '$OUT_PMINOR_ASAN'" >&2
+    exit 1
+fi
+echo "PASS [asan_parallel_minor_idle]: $OUT_PMINOR_ASAN (ASan+UBSan parallel Minor Mark/Sweep + spare slabs + THR_IDLE)"
+
+OUT_PMINOR="$(TSAN_OPTIONS="$TSAN_ENV" \
+    GEISHA_GC_POISON=0 GEISHA_GC_MARK_THREADS=4 \
+    "$TMP_DIR/gc_stress_verifier_tsan" --tsan-minor)"
+if [ "$OUT_PMINOR" != "GC_TSAN_PARALLEL_MINOR_IDLE_OK" ]; then
+    echo "FAIL [tsan_parallel_minor_idle]: expected GC_TSAN_PARALLEL_MINOR_IDLE_OK, got '$OUT_PMINOR'" >&2
+    exit 1
+fi
+echo "PASS [tsan_parallel_minor_idle]: $OUT_PMINOR (TSan parallel Minor Mark/Sweep + O(dirty) + lock-outside spare slabs + THR_IDLE)"
+
 for program in scope_alloc owned_container container_cert_edges guarded_container scope_region scanned_region; do
     case "$program" in
         scope_alloc) expected=SCOPE_ALLOC_OK ;;

@@ -662,10 +662,22 @@ static void test_exact_heap_live_bytes_after_major_and_trim(void)
             arr[N_SMALL + i] = obj;
             gc_write_barrier_slot(arr, &arr[N_SMALL + i], sizeof(void *));
         }
+        /* Also create a sparse/recyclable nursery (live objects interleaved with >512B dead gaps) */
+        const size_t N_SPARSE = 40;
+        void **sparse_arr = (void **)gc_alloc(N_SPARSE * sizeof(void *));
+        int64_t sparse_pin = gc_handle_new(sparse_arr);
+        for (size_t i = 0; i < N_SPARSE; ++i) {
+            void *keep = gc_alloc_masked(64, 0ULL);
+            sparse_arr[i] = keep;
+            gc_write_barrier_slot(sparse_arr, &sparse_arr[i], sizeof(void *));
+            for (size_t g = 0; g < 4; ++g) {
+                (void)gc_alloc_masked(504, 0ULL); /* dead gap > 2 KB ensures recyclable holes */
+            }
+        }
 
         trigger_major_with_owner_idle((void *)&stack_anchor);
         size_t live_major = gc_heap_live_bytes();
-        size_t expected_nursery = N_SMALL * 16u + N_BIG * 512u;
+        size_t expected_nursery = N_SMALL * 16u + N_BIG * 512u + N_SPARSE * 72u;
         if (live_major < expected_nursery) {
             fprintf(stderr, "FAIL [exact_live_major]: expected >= %zu, got %zu\n", expected_nursery, live_major);
             _exit(5);
@@ -686,6 +698,18 @@ static void test_exact_heap_live_bytes_after_major_and_trim(void)
             fprintf(stderr, "FAIL [exact_live_trim]: expected exact %zu, got %zu\n", live_major, live_trim);
             _exit(7);
         }
+
+        /* Regression test (PR #126 P1): after gc_trim() sweeps both packed & recyclable unswept
+         * nurseries into clean lists, a subsequent slab-only Minor MUST preserve 100% of clean
+         * nursery live bytes (no drop in gc_heap_live_bytes()). */
+        trigger_minor_with_owner_idle((void *)&stack_anchor);
+        size_t live_after_trim_minor = gc_heap_live_bytes();
+        if (live_after_trim_minor < live_trim) {
+            fprintf(stderr, "FAIL [exact_live_after_trim_minor]: dropped from %zu to %zu after gc_trim + slab Minor\n",
+                    live_trim, live_after_trim_minor);
+            _exit(8);
+        }
+        gc_handle_free(sparse_pin);
         gc_handle_free(arr_pin);
         _exit(0);
     }
@@ -869,10 +893,242 @@ static void run_tsan_parallel_inc_and_lazy_sweep(void)
     puts("GC_TSAN_INC_LAZY_OK");
 }
 
+typedef struct {
+    volatile int *stop_flag;
+    size_t tid;
+} tsan_idle_worker_arg_t;
+
+static void *tsan_idle_toggle_worker(void *arg)
+{
+    volatile int stack_anchor = 0;
+    gc_thread_attach((void *)&stack_anchor);
+    tsan_idle_worker_arg_t *w = (tsan_idle_worker_arg_t *)arg;
+    size_t iters = 0;
+    while (__atomic_load_n(w->stop_flag, __ATOMIC_ACQUIRE) == 0 && iters < 2000) {
+        /* Allocate briefly, then enter/leave THR_IDLE with zero live roots */
+        void *tmp = gc_alloc_atomic_uninit(24);
+        memset(tmp, (int)(w->tid & 0xFF), 24);
+        gc_enter_idle();
+        /* Brief spin/yield while idle during concurrent STW GCs */
+        for (volatile int k = 0; k < 200; ++k) {}
+        gc_leave_idle();
+        iters++;
+    }
+    gc_thread_detach();
+    return NULL;
+}
+
+#define TSAN_MINOR_ROUNDS   400u
+#define TSAN_MINOR_RING_LEN 128u
+#define TSAN_MINOR_DEPTH    32u
+
+typedef struct {
+    uintptr_t **ring;
+    size_t ring_len;
+    size_t tid;
+} tsan_minor_worker_arg_t;
+
+static void *tsan_parallel_minor_worker(void *arg)
+{
+    volatile int stack_anchor = 0;
+    gc_thread_attach((void *)&stack_anchor);
+    tsan_minor_worker_arg_t *w = (tsan_minor_worker_arg_t *)arg;
+
+    for (size_t r = 0; r < TSAN_MINOR_ROUNDS; ++r) {
+        /* 256B masked nodes x 32 depth = 8 KiB/chain -> 128-slot ring holds ~1 MiB/worker (~4 MiB
+         * across 4 workers, >= 16 marked dirty nurseries per Minor so BOTH PWORK_MARK_MINOR and
+         * PWORK_NURSERY_MINOR_SWEEP reliably engage alongside multicore noscan spare slabs). */
+        uintptr_t *prev = NULL;
+        for (size_t d = 0; d < TSAN_MINOR_DEPTH; ++d) {
+            void *leaf = gc_alloc_atomic_uninit(40);
+            uint64_t tag = 0xBB000000ULL | ((uint64_t)w->tid << 20) | ((uint64_t)r << 8) | (uint64_t)d;
+            memcpy(leaf, &tag, sizeof(tag));
+            uintptr_t *node = (uintptr_t *)gc_alloc_masked(248, 0x3ULL);
+            node[0] = (uintptr_t)leaf;
+            node[1] = (uintptr_t)prev;
+            node[2] = tag;
+            node[3] = d;
+            prev = node;
+        }
+        size_t slot = r % w->ring_len;
+        __atomic_store_n(&w->ring[slot], prev, __ATOMIC_RELEASE);
+        gc_write_barrier_slot(w->ring, &w->ring[slot], sizeof(uintptr_t *));
+    }
+    gc_thread_detach();
+    return NULL;
+}
+
+static void run_tsan_parallel_minor_and_idle(void)
+{
+    gc_init(32768);
+    gc_enable_generational();
+    /* 6 MiB minor threshold across 4 workers ensures >= 20 dirty nurseries (~17+ marked) per Minor,
+     * engaging both parallel Minor Mark and parallel Minor Nursery Sweep (>= 16 dirty nurseries). */
+    gc_set_thresholds(6u * 1024u * 1024u, 64u * 1024u * 1024u);
+
+    const size_t N_WORKERS = 4;
+    const size_t RING_LEN = TSAN_MINOR_RING_LEN;
+    uintptr_t **rings[4];
+    int64_t ring_handles[4];
+    for (size_t t = 0; t < N_WORKERS; ++t) {
+        rings[t] = (uintptr_t **)gc_alloc(RING_LEN * sizeof(uintptr_t *));
+        ring_handles[t] = gc_handle_new(rings[t]);
+    }
+    /* Promote rings to old gen so mutations hit write barriers & drive Minor remset + parallel minor mark */
+    gc_collect_major();
+
+    size_t minor_before = gc_minor_collection_count();
+    volatile int stop_idle = 0;
+    pthread_t idle_thrs[2];
+    tsan_idle_worker_arg_t idle_args[2];
+    for (size_t i = 0; i < 2; ++i) {
+        idle_args[i].stop_flag = &stop_idle;
+        idle_args[i].tid = i + 1;
+        assert(pthread_create(&idle_thrs[i], NULL, tsan_idle_toggle_worker, &idle_args[i]) == 0);
+    }
+
+    pthread_t thrs[4];
+    tsan_minor_worker_arg_t args[4];
+    for (size_t t = 0; t < N_WORKERS; ++t) {
+        args[t].ring = rings[t];
+        args[t].ring_len = RING_LEN;
+        args[t].tid = t + 1;
+        assert(pthread_create(&thrs[t], NULL, tsan_parallel_minor_worker, &args[t]) == 0);
+    }
+
+    jmp_buf join_regs;
+    setjmp(join_regs);
+    gc_enter_blocking(&join_regs);
+    for (size_t t = 0; t < N_WORKERS; ++t) {
+        assert(pthread_join(thrs[t], NULL) == 0);
+    }
+    __atomic_store_n(&stop_idle, 1, __ATOMIC_RELEASE);
+    for (size_t i = 0; i < 2; ++i) {
+        assert(pthread_join(idle_thrs[i], NULL) == 0);
+    }
+    gc_leave_blocking();
+
+    assert(gc_minor_collection_count() > minor_before);
+    /* Verify exact deterministic tag for each (worker, slot, depth) — rejects stale earlier chains */
+    for (size_t t = 0; t < N_WORKERS; ++t) {
+        for (size_t s = 0; s < RING_LEN; ++s) {
+            size_t last_r = ((TSAN_MINOR_ROUNDS - 1u - s) / RING_LEN) * RING_LEN + s;
+            uintptr_t *cur = rings[t][s];
+            assert(cur != NULL);
+            size_t len = 0;
+            while (cur != NULL) {
+                assert(len < TSAN_MINOR_DEPTH);
+                size_t expected_d = TSAN_MINOR_DEPTH - 1u - len;
+                uint64_t expected_tag = 0xBB000000ULL
+                                      | ((uint64_t)(t + 1) << 20)
+                                      | ((uint64_t)last_r << 8)
+                                      | (uint64_t)expected_d;
+                assert(cur[2] == expected_tag);
+                assert(cur[3] == expected_d);
+                uint64_t leaf_tag = 0;
+                memcpy(&leaf_tag, (const void *)cur[0], sizeof(leaf_tag));
+                assert(leaf_tag == expected_tag);
+                cur = (uintptr_t *)cur[1];
+                len++;
+            }
+            assert(len == TSAN_MINOR_DEPTH);
+        }
+    }
+    gc_collect_major();
+    assert(gc_heap_live_bytes() > 0);
+    for (size_t t = 0; t < N_WORKERS; ++t) {
+        gc_handle_free(ring_handles[t]);
+    }
+
+    /* Phase 2: deterministic verification of parallel Minor Mark (>= 8 MiB young allocs),
+     * parallel Minor Nursery Sweep (>= 16 marked dirty nurseries), and Major-only counter
+     * isolation (parallel Major PWORK_MARK must NOT increment parallel Minor counters). */
+    const size_t DET_CHAINS = 32u;
+    const size_t DET_DEPTH = 1152u; /* 32 * 1152 * 256B = 9 MiB (~36 fresh dirty nurseries) */
+    uintptr_t **det_roots = (uintptr_t **)gc_alloc(DET_CHAINS * sizeof(uintptr_t *));
+    int64_t det_handle = gc_handle_new(det_roots);
+    gc_collect_major();
+    gc_set_thresholds(128u * 1024u * 1024u, 256u * 1024u * 1024u);
+
+    size_t minor_det = gc_minor_collection_count();
+    size_t major_det = gc_major_collection_count();
+    size_t pmark_det = gc_parallel_minor_mark_count();
+    size_t psweep_det = gc_parallel_minor_sweep_count();
+
+    for (size_t c = 0; c < DET_CHAINS; ++c) {
+        uintptr_t *prev = NULL;
+        for (size_t d = 0; d < DET_DEPTH; ++d) {
+            uintptr_t *node = (uintptr_t *)gc_alloc_masked(248, 0x2ULL);
+            uint64_t tag = 0xCC000000ULL | ((uint64_t)c << 16) | (uint64_t)d;
+            node[0] = 0;
+            node[1] = (uintptr_t)prev;
+            node[2] = tag;
+            prev = node;
+            if ((d & 7u) == 0u) {
+                /* Mix in short-lived young nursery garbage so parallel Minor sweep reclaims lines too */
+                uintptr_t *dead = (uintptr_t *)gc_alloc_masked(248, 0x2ULL);
+                dead[1] = 0;
+            }
+        }
+        det_roots[c] = prev;
+        gc_write_barrier_slot(det_roots, &det_roots[c], sizeof(uintptr_t *));
+    }
+    /* High threshold guarantees no collection fired while populating 36+ fresh dirty nurseries */
+    assert(gc_minor_collection_count() == minor_det);
+    assert(gc_major_collection_count() == major_det);
+
+    /* Lower Minor threshold below 9+ MiB already allocated and trigger one deterministic Minor */
+    gc_set_thresholds(4u * 1024u * 1024u, 256u * 1024u * 1024u);
+    for (size_t k = 0; k < 2048u && gc_minor_collection_count() == minor_det; ++k) {
+        uintptr_t *dead = (uintptr_t *)gc_alloc_masked(248, 0x2ULL);
+        dead[1] = 0;
+    }
+    assert(gc_minor_collection_count() == minor_det + 1u);
+    assert(gc_major_collection_count() == major_det);
+    assert(gc_parallel_minor_mark_count() == pmark_det + 1u);
+    assert(gc_parallel_minor_sweep_count() == psweep_det + 1u);
+
+    /* Verify all 9 MiB of live chains survived parallel Minor Mark + Sweep intact */
+    for (size_t c = 0; c < DET_CHAINS; ++c) {
+        uintptr_t *cur = det_roots[c];
+        size_t len = 0;
+        while (cur != NULL) {
+            assert(len < DET_DEPTH);
+            size_t expected_d = DET_DEPTH - 1u - len;
+            uint64_t expected_tag = 0xCC000000ULL | ((uint64_t)c << 16) | (uint64_t)expected_d;
+            assert(cur[2] == expected_tag);
+            cur = (uintptr_t *)cur[1];
+            len++;
+        }
+        assert(len == DET_DEPTH);
+    }
+
+    /* Major-only counter isolation: with >= 9 MiB live scannable bytes, gc_collect_major()
+     * engages parallel Major (PWORK_MARK) and must NOT increment parallel Minor counters. */
+    size_t major_iso = gc_major_collection_count();
+    size_t minor_iso = gc_minor_collection_count();
+    size_t pmark_iso = gc_parallel_minor_mark_count();
+    size_t psweep_iso = gc_parallel_minor_sweep_count();
+    gc_collect_major();
+    assert(gc_major_collection_count() == major_iso + 1u);
+    assert(gc_minor_collection_count() == minor_iso);
+    assert(gc_parallel_minor_mark_count() == pmark_iso);
+    assert(gc_parallel_minor_sweep_count() == psweep_iso);
+
+    gc_handle_free(det_handle);
+    gc_set_thresholds(6u * 1024u * 1024u, 64u * 1024u * 1024u);
+    gc_collect_major();
+    puts("GC_TSAN_PARALLEL_MINOR_IDLE_OK");
+}
+
 int main(int argc, char **argv)
 {
     if (argc > 1 && strcmp(argv[1], "--tsan-inc") == 0) {
         run_tsan_parallel_inc_and_lazy_sweep();
+        return 0;
+    }
+    if (argc > 1 && strcmp(argv[1], "--tsan-minor") == 0) {
+        run_tsan_parallel_minor_and_idle();
         return 0;
     }
     run_expect_wb_violation("wb_masked_old_nursery", "mask=0x0000000002", violate_masked_old_nursery);

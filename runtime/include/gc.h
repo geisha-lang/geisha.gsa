@@ -25,6 +25,8 @@ void gc_safepoint_slow(void);
 void gc_enter_blocking(void *jmp_buf_on_stack);
 void gc_enter_blocking_capture(void);
 void gc_leave_blocking(void);
+void gc_enter_idle(void);
+void gc_leave_idle(void);
 
 /* Allocation APIs */
 /* Exact pointer-bitmap descriptor for >40-word objects.
@@ -65,6 +67,8 @@ size_t gc_major_collection_count(void);
 size_t gc_heap_live_bytes(void);
 size_t gc_wb_verify_count(void);
 size_t gc_inc_mark_slice_count(void);
+size_t gc_parallel_minor_mark_count(void);
+size_t gc_parallel_minor_sweep_count(void);
 
 /* Embedded C/Swift host lifecycle & StableHandle table (GC-rooted opaque handles) */
 void geisha_rt_init(void);
