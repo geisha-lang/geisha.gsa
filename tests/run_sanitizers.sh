@@ -572,6 +572,24 @@ if [ "$OUT_PEVAC_TSAN" != "GC_TSAN_PARALLEL_EVAC_OK" ]; then
 fi
 echo "PASS [tsan_parallel_evac]: $OUT_PEVAC_TSAN (TSan parallel Immix evacuation + async nursery unmap)"
 
+OUT_CMARK_ASAN="$(ASAN_OPTIONS="$ASAN_ENV" UBSAN_OPTIONS="$UBSAN_ENV" \
+    SIDRA_GC_INC_MARK_MIN_BYTES=1 SIDRA_GC_POISON=1 SIDRA_GC_VERIFY_WB=1 SIDRA_GC_MARK_THREADS=4 \
+    "$TMP_DIR/gc_stress_verifier_asan" --tsan-conc-mark)"
+if [ "$OUT_CMARK_ASAN" != "GC_TSAN_CONC_MARK_OK" ]; then
+    echo "FAIL [asan_conc_tricolor_mark]: expected GC_TSAN_CONC_MARK_OK, got '$OUT_CMARK_ASAN'" >&2
+    exit 1
+fi
+echo "PASS [asan_conc_tricolor_mark]: $OUT_CMARK_ASAN (ASan+UBSan concurrent tri-color mark + closure verifier + poison)"
+
+OUT_CMARK_TSAN="$(TSAN_OPTIONS="$TSAN_ENV" \
+    SIDRA_GC_INC_MARK_MIN_BYTES=1 SIDRA_GC_POISON=0 SIDRA_GC_MARK_THREADS=4 \
+    "$TMP_DIR/gc_stress_verifier_tsan" --tsan-conc-mark)"
+if [ "$OUT_CMARK_TSAN" != "GC_TSAN_CONC_MARK_OK" ]; then
+    echo "FAIL [tsan_conc_tricolor_mark]: expected GC_TSAN_CONC_MARK_OK, got '$OUT_CMARK_TSAN'" >&2
+    exit 1
+fi
+echo "PASS [tsan_conc_tricolor_mark]: $OUT_CMARK_TSAN (TSan concurrent tri-color mark + lock-free assist + deferred young/conservative)"
+
 for program in scope_alloc owned_container container_cert_edges guarded_container scope_region scanned_region; do
     case "$program" in
         scope_alloc) expected=SCOPE_ALLOC_OK ;;
