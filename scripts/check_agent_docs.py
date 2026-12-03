@@ -97,7 +97,7 @@ def check_cli_coverage(errors: list[str]) -> None:
             errors.append(f"CLI subcommand `sidra {sc}` is not documented in AGENT_GUIDE.md.")
 
 
-MAX_PRELUDE_PRIMS = 219
+MAX_PRELUDE_PRIMS = 223
 MAX_ACTIVE_PRELUDE_PRIMS = 34
 
 
@@ -137,6 +137,18 @@ def check_stdlib_opaque(errors: list[str]) -> None:
                 errors.append(
                     f"{rel}: `pub data {name}` exposes internal mutable/raw field (`Cell`/`Ptr`/`MutArray`); "
                     "declare it `pub opaque data`."
+                )
+
+
+def check_no_extern_in_std(errors: list[str]) -> None:
+    for path in sorted((gen_stdlib.STDLIB_DIR / "std").glob("*.sdr")):
+        text = path.read_text(encoding="utf-8")
+        for lineno, line in enumerate(text.splitlines(), 1):
+            if re.match(r"^\s*extern\b", line):
+                rel = path.relative_to(ROOT).as_posix()
+                errors.append(
+                    f"{rel}:{lineno}: `extern` declaration forbidden in portable `std.*`; "
+                    "route platform/runtime calls through `sys.*` or an internal `__*` compiler intrinsic."
                 )
 
 
@@ -198,6 +210,7 @@ def main() -> int:
     check_cli_coverage(errors)
     check_prelude_ceiling(errors)
     check_stdlib_opaque(errors)
+    check_no_extern_in_std(errors)
     check_no_raw_byte_errors(errors)
     if args.diff:
         check_diff_guard(args.diff, errors)

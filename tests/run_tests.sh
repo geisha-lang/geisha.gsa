@@ -5395,14 +5395,16 @@ fi
 
 cat > "$TMP_DIR/t39_win_prep.sdr" << 'EOF'
 use std.path.{
-    isAbsPath, pathDirname, pathBasename, pathJoin,
-    isAbsPathWin, pathJoinWin, pathDirnameWin, pathBasenameWin, pathStemWin, pathWithExtWin
+    isAbsPath, pathDirname, pathBasename, pathJoin, pathStem, pathWithExt,
+    isSepByte, hasDrivePrefix, trimTrailingSlashStyle
 }
 use std.result.{Ok, Err}
 use sys.fs.{mkdirAll, writeFile, writeFileAtomic, readFile, fileExists, isDir, removeDir, removeDirAll}
 use sys.env.{argAt, hostOs}
 
 def b2s(b: Bool): String = if (b) "1" else "0"
+def resOk(r: Result Void String): Bool = match r { Ok(()) -> true, Err(_) -> false }
+def resErr(r: Result Void String): Bool = match r { Ok(()) -> false, Err(_) -> true }
 
 def main(): Void = {
     let base = argAt(1);
@@ -5410,11 +5412,11 @@ def main(): Void = {
     let tree = pathJoin(base, "sub/deep/leaf");
     let _ = writeFile(pathJoin(tree, "hello.txt"), "ok");
     let emptyD = pathJoin(base, "empty_dir");
-    let rmEmptyOk = removeDir(emptyD) && !isDir(emptyD);
+    let rmEmptyOk = resOk(removeDir(emptyD)) && !isDir(emptyD) && resErr(removeDir(emptyD));
     // Must remove directory symlink/junction even when passed with trailing `/` WITHOUT touching target!
-    let rmTrailingSymOk = removeDirAll(pathJoin(base, "trailing_sym") + "/") && !fileExists(pathJoin(base, "trailing_sym"));
+    let rmTrailingSymOk = resOk(removeDirAll(pathJoin(base, "trailing_sym") + "/")) && !fileExists(pathJoin(base, "trailing_sym"));
     // Must remove directory tree + symlinks/junctions WITHOUT touching external target!
-    let rmTreeOk = removeDirAll(pathJoin(base, "sub")) && !isDir(pathJoin(base, "sub"));
+    let rmTreeOk = resOk(removeDirAll(pathJoin(base, "sub"))) && !isDir(pathJoin(base, "sub"));
     let outsideIntact = match readFile(outsideFile) {
         Ok(s) -> s == "keep-outside-safe",
         Err(_) -> false,
@@ -5439,25 +5441,23 @@ def main(): Void = {
             }
         };
     let posixBsPathOk =
-        if (isWin) true
-        else !isAbsPath("\\root\\x") && pathDirname("a\\b") == "." && pathBasename("a\\b") == "a\\b";
+        if (isWin) {
+            let p1 = "C:\\Users\\dev\\app.sdr";
+            isAbsPath(p1) && !isAbsPath("C:rel") && isAbsPath("\\root\\x")
+            && pathDirname(p1) == "C:\\Users\\dev" && pathBasename(p1) == "app.sdr"
+            && pathStem(p1) == "app" && pathWithExt(p1, "exe") == "C:\\Users\\dev\\app.exe"
+        } else {
+            !isAbsPath("\\root\\x") && pathDirname("a\\b") == "." && pathBasename("a\\b") == "a\\b"
+        };
 
-    // Explicit Windows-style path helpers
-    let p1 = "C:\\Users\\dev\\app.sdr";
-    let p2 = "C:\\";
-    let p3 = "C:/foo/bar/";
+    // Portable style primitives (`isSepByte`, `hasDrivePrefix`, `trimTrailingSlashStyle`)
+    let styleOk =
+        isSepByte(true, 92) && !isSepByte(false, 92)
+        && hasDrivePrefix(true, "C:\\Users") && !hasDrivePrefix(false, "C:\\Users")
+        && trimTrailingSlashStyle(true, "C:\\Users\\dev\\") == "C:\\Users\\dev"
+        && trimTrailingSlashStyle(true, "C:\\") == "C:\\";
     printLn(
-        b2s(isAbsPathWin(p1)) + "|"
-        + b2s(isAbsPathWin("C:rel")) + "|"
-        + b2s(isAbsPathWin("\\root\\x")) + "|"
-        + pathDirnameWin(p1) + "|"
-        + pathBasenameWin(p1) + "|"
-        + pathStemWin(p1) + "|"
-        + pathWithExtWin(p1, "exe") + "|"
-        + pathDirnameWin(p2) + "|"
-        + pathJoinWin(p2, "bin") + "|"
-        + pathDirnameWin(p3) + "|"
-        + pathBasenameWin(p3) + "|"
+        b2s(styleOk) + "|"
         + b2s(rmEmptyOk) + "|"
         + b2s(rmTrailingSymOk) + "|"
         + b2s(rmTreeOk) + "|"
@@ -5469,7 +5469,7 @@ def main(): Void = {
 EOF
 "$SIDRA_BIN" -o "$TMP_DIR/t39_win_prep$EXE_EXT" "$TMP_DIR/t39_win_prep.sdr"
 assert_eq "win_paths_symlink_remove_and_posix_backslash" \
-    "1|0|1|C:\\Users\\dev|app.sdr|app|C:\\Users\\dev\\app.exe|C:\\|C:\\bin|C:/foo|bar|1|1|1|1|1|1" \
+    "1|1|1|1|1|1|1" \
     "$("$TMP_DIR/t39_win_prep$EXE_EXT" "$TMP_DIR/t39_fs" "$TMP_DIR/t39_outside/secret.txt")"
 
 # Verify relative SIDRA_HOME works with `sidra fetch` (git archive --output absolute path)
@@ -7548,7 +7548,7 @@ def runChecks(): Result String String = {
     let fsOk = fileExists(fp) && match readFile(fp) {
         Ok(s) -> s == "内容-UTF8",
         Err(_) -> false,
-    } && removeFile(fp) && !fileExists(fp);
+    } && match removeFile(fp) { Ok(()) -> true, Err(_) -> false } && !fileExists(fp);
 
     // Worker thread stack reservation & on-demand growth test
     let t = spawnTask(() -> {
@@ -12308,9 +12308,9 @@ if command -v node >/dev/null 2>&1; then
     assert_eq "wave2a_len_pipe_js" "$EXPECTED_LEN" "$(node "$TMP_DIR/t_wave2a_len_pipe.mjs")"
 fi
 
-DOC_LEN="$("$SIDRA_BIN" doc std.len)"
+DOC_LEN="$("$SIDRA_BIN" doc std.control)"
 if ! printf '%s' "$DOC_LEN" | grep -q 'pub concept Len c' || ! printf '%s' "$DOC_LEN" | grep -q 'def isEmpty(.*(default)'; then
-    echo "FAIL [wave2a_doc_len]: unexpected sidra doc std.len output: $DOC_LEN" >&2
+    echo "FAIL [wave2a_doc_len]: unexpected sidra doc std.control output: $DOC_LEN" >&2
     exit 1
 fi
 PASS=$((PASS + 1))
@@ -16863,7 +16863,7 @@ PASS=$((PASS + 1))
 # 72. Stage 6: Unified growable `std.bytes.Bytes`, deprecated `std.buf` alias, & retired `strFromBytes`
 cat > "$TMP_DIR/t72_stage6_bytes_pos.sdr" << 'EOF'
 use std.str.intToStr
-use std.len.{len, isEmpty}
+use std.control.{len, isEmpty}
 use std.bytes.{
     Bytes, bytesNew, bytesWithCap, bytesZeroed, bytesLen, bytesClear,
     bytesGet, bytesSet, bytesPushByte, bytesPushChar, bytesPushStr,
@@ -17374,6 +17374,139 @@ if command -v node >/dev/null 2>&1; then
     "$SIDRA_BIN" --target wasm-gc -o "$TMP_DIR/t71_ptr_broken_rec_wgc.wasm" "$TMP_DIR/t71_ptr_broken_rec_unbox.sdr"
     assert_eq "t71_ptr_broken_rec_wasmgc" "$EXPECTED_T71" "$(node "$TMP_DIR/t71_ptr_broken_rec_wgc.mjs")"
 fi
+PASS=$((PASS + 1))
+
+# 74. Stage 7: Stdlib consolidation (`std.conc`, `std.str` char predicates, `std.control` `Len`, opaque `Decoder`, `sys.fs` `Result`) & zero `extern` in `std.*`
+cat > "$TMP_DIR/t74_stage7_portable.sdr" << 'EOF'
+use std.str.{intToStr, floatToStr, parseFloat, isDigitByte, isAlpha, isSpace, isIdentStartByte}
+use std.control.{len, isEmpty}
+use std.bytes.{bytesFromString}
+use std.rand.{fromEntropy, nextInt}
+use std.path.{pathJoin, pathDirname, isWinHost}
+use std.codec.{Value, VObj, VStr, VInt, (:=), run, succeed, (|>), req, str, int}
+
+def main(): Void = {
+    let charOk = if (isDigitByte(53) && isAlpha('Z') && isSpace('\n') && isIdentStartByte(95)) 1 else 0;
+    let fParsed = match parseFloat("3.25") { Ok(v) -> floatToStr(v + 0.5), Err(e) -> e };
+    let r = fromEntropy();
+    let (rv, _) = nextInt(r, 100);
+    let randOk = if (rv >= 0 && rv < 100) 1 else 0;
+    let pJoined = pathJoin("a/b", "c.sdr");
+    let pDir = pathDirname(pJoined);
+    let _ = isWinHost();
+    let b = bytesFromString("hello");
+    let lenOk = if (len(b) == 5 && !isEmpty(b) && len("abc") == 3 && isEmpty("")) 1 else 0;
+    let obj = VObj(["name" := "sidra", "ver" := 7]);
+    let dec = succeed(n -> v -> n + ":" + intToStr(v)) |> req("name", str) |> req("ver", int);
+    let decStr = match run(dec, obj) { Ok(s) -> s, Err(_) -> "err" };
+    printLn(intToStr(charOk) + "|" + fParsed + "|" + intToStr(randOk) + "|" + pDir + "|" + intToStr(lenOk) + "|" + decStr)
+}
+EOF
+T74_CHK="$("$SIDRA_BIN" check "$TMP_DIR/t74_stage7_portable.sdr" 2>&1)"
+if printf '%s' "$T74_CHK" | grep -q "error\|warning"; then
+    echo "FAIL [stage7_portable_check]: unexpected diagnostic: $T74_CHK" >&2
+    exit 1
+fi
+T74_EXP="1|3.75|1|a/b|1|sidra:7"
+"$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/t74_stage7_portable$EXE_EXT" "$TMP_DIR/t74_stage7_portable.sdr"
+assert_eq "stage7_portable_native" "$T74_EXP" "$("$TMP_DIR/t74_stage7_portable$EXE_EXT")"
+if command -v node >/dev/null 2>&1; then
+    "$SIDRA_BIN" --target js -o "$TMP_DIR/t74_stage7_portable.mjs" "$TMP_DIR/t74_stage7_portable.sdr"
+    assert_eq "stage7_portable_js" "$T74_EXP" "$(node "$TMP_DIR/t74_stage7_portable.mjs")"
+    "$SIDRA_BIN" --target wasm-gc -o "$TMP_DIR/t74_stage7_portable_wgc.wasm" "$TMP_DIR/t74_stage7_portable.sdr"
+    assert_eq "stage7_portable_wasmgc" "$T74_EXP" "$(node "$TMP_DIR/t74_stage7_portable_wgc.mjs")"
+fi
+# Core IR interpreter (`sidra eval`) must natively execute zero-extern std.str / std.rand / std.path without native fallback
+assert_eq "stage7_zero_extern_interp" "3.75|1|a/b" \
+    "$("$SIDRA_BIN" eval 'use std.str.{floatToStr, parseFloat, intToStr}; use std.rand.{fromEntropy, nextInt}; use std.path.{pathDirname, pathJoin}; let f = match parseFloat("3.25") { Ok(v) -> floatToStr(v + 0.5), Err(_) -> "err" }; let (rv, _) = nextInt(fromEntropy(), 10); let rOk = if (rv >= 0 && rv < 10) "1" else "0"; printLn(f + "|" + rOk + "|" + pathDirname(pathJoin("a/b", "c.sdr")))')"
+
+# Unified `std.conc` positive test (zero warnings)
+cat > "$TMP_DIR/t74_std_conc.sdr" << 'EOF'
+use std.conc.{
+    spawn, await, par,
+    atomicNew, atomicAdd, atomicLoad,
+    mvarNew, mvarTake,
+    chanNew, chanSend, chanRecv,
+    actorSpawn, actorAsk, actorStop
+}
+use std.str.intToStr
+
+def main(): Void = {
+    let t = spawn(() -> 20);
+    let (a, b) = par(() -> 2, () -> 3);
+    let atom = atomicNew(10);
+    let _ = atomicAdd(atom, 5);
+    let mv = mvarNew(7);
+    let ch = chanNew(2);
+    let _ = chanSend(ch, 9);
+    let cv = match chanRecv(ch) { Some(x) -> x, None -> 0 };
+    let act = actorSpawn(() -> cell 4);
+    let av = actorAsk(act, s -> { s <- @s + 6; @s });
+    actorStop(act);
+    printLn(intToStr(await(t) + a + b + atomicLoad(atom) + mvarTake(mv) + cv + av))
+}
+EOF
+T74_CONC_CHK="$("$SIDRA_BIN" check "$TMP_DIR/t74_std_conc.sdr" 2>&1)"
+if printf '%s' "$T74_CONC_CHK" | grep -q "error\|warning"; then
+    echo "FAIL [stage7_conc_check]: unexpected diagnostic: $T74_CONC_CHK" >&2
+    exit 1
+fi
+"$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/t74_std_conc$EXE_EXT" "$TMP_DIR/t74_std_conc.sdr"
+assert_eq "stage7_conc_native" "66" "$("$TMP_DIR/t74_std_conc$EXE_EXT")"
+
+# Deprecated shim module & std.codec wrapper warnings
+cat > "$TMP_DIR/t74_dep_shims.sdr" << 'EOF'
+use std.task.{spawn, await}
+use std.sync.{atomicNew, atomicLoad}
+use std.actor.{actorSpawn, actorStop}
+use std.char.isDigitByte
+use std.len.len
+use std.codec.{object, strVal}
+def main(): Void = {
+    let t = spawn(() -> if (isDigitByte(48)) len("x") else 0);
+    let a = atomicNew(await(t));
+    let act = actorSpawn(() -> 1);
+    actorStop(act);
+    let _ = object([("k", strVal("v"))]);
+    let _ = atomicLoad(a);
+    ()
+}
+EOF
+T74_DEP="$("$SIDRA_BIN" check "$TMP_DIR/t74_dep_shims.sdr" 2>&1)"
+for pat in "module 'std.task' is deprecated" "module 'std.sync' is deprecated" "module 'std.actor' is deprecated" "module 'std.char' is deprecated" "module 'std.len' is deprecated" "'std.codec.object' is deprecated" "'std.codec.strVal' is deprecated"; do
+    if ! printf '%s' "$T74_DEP" | grep -q "$pat"; then
+        echo "FAIL [stage7_dep_warn]: missing expected warning '$pat' in:\n$T74_DEP" >&2
+        exit 1
+    fi
+done
+
+# Negative checks: opaque `std.codec.Decoder`, removed `std.map` `Hash` re-export, removed `*Win` helpers, & user call to `__floatToStr`
+cat > "$TMP_DIR/t74_neg_opaque_dec.sdr" << 'EOF'
+use std.codec.{Decoder, int}
+def main(): Void = match int { Decoder(_) -> () }
+EOF
+cat > "$TMP_DIR/t74_neg_map_hash.sdr" << 'EOF'
+use std.map.hash
+def main(): Void = { let _ = hash("a"); () }
+EOF
+cat > "$TMP_DIR/t74_neg_path_win.sdr" << 'EOF'
+use std.path.pathJoinWin
+def main(): Void = { let _ = pathJoinWin("C:\\", "a"); () }
+EOF
+cat > "$TMP_DIR/t74_neg_intrinsic.sdr" << 'EOF'
+def main(): Void = { let _ = __floatToStr(1.0); () }
+EOF
+for neg in t74_neg_opaque_dec t74_neg_map_hash t74_neg_path_win t74_neg_intrinsic; do
+    set +e
+    NEG_OUT="$("$SIDRA_BIN" check "$TMP_DIR/$neg.sdr" 2>&1)"
+    NEG_RC=$?
+    set -e
+    if [ "$NEG_RC" -eq 0 ]; then
+        echo "FAIL [stage7_$neg]: expected compile error, got success" >&2
+        exit 1
+    fi
+done
+echo "PASS [stage7_stdlib_consolidation_and_zero_extern]: std.conc, std.str char predicates, std.control Len, zero-extern std.*, opaque Decoder, sys.fs Result, & deprecation warnings verified"
 PASS=$((PASS + 1))
 
 echo "All $PASS end-to-end test suites passed!"

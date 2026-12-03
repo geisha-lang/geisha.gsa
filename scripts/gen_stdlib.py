@@ -26,6 +26,7 @@ MODULES = [
     ("std.vec", "std/vec.sdr"),
     ("std.hash", "std/hash.sdr"),
     ("std.map", "std/map.sdr"),
+    ("std.conc", "std/conc.sdr"),
     ("std.sync", "std/sync.sdr"),
     ("std.task", "std/task.sdr"),
     ("std.actor", "std/actor.sdr"),
