@@ -2,16 +2,17 @@
 
 use std.control.{Foldable, forEach, all}
 use std.option.{Option, Some, None}
-use std.list.{listLen, listMap}
+use std.result.{Result, Ok, Err}
+use std.list.{listRev, listAppend, listLen, listMap, listFilter}
 use std.vec.{Vec, vecNew, vecPush, vecLen, vecGetOr, vecSet}
 use std.map.{Map, mapNew, mapGet, mapInsert, mapContains}
 use std.buf.{StringBuf, bufNew, bufLen, bufPushStr, bufPushByte, bufPushBuf}
-use std.str.{intToStr, strJoin}
-use ast.{Type, TyVoid, TyVar, TyCon, TyArr, TyTuple, TyComp, schemeBody, Span}
-use diag.{formatSpanDiag}
+use std.str.{intToStr, strJoin, strStartsWith}
+use ast.{Type, TyVoid, TyVar, TyCon, TyArr, TyTuple, TyComp, VarDecl, patBoundNames, listContainsStr, schemeBody, Span, Plate, eachChild}
+use diag.{formatSpanDiag, diagGetFile}
 use infer.{VariantInfo, buildPairMap}
-use core.{TaggedTerm, CoreProgram, extractTypeArgs}
-use codegen.shared.{isVoidTy, tyConName, substTypeList, parseSimdShape}
+use core.{TaggedTerm, CoreArm, TmVar, TmGlobalVar, TmApplyDir, TmLet, TmMakeCls, TmMatch, ExternDef, GlobalValDef, CoreProgram, extractTypeArgs}
+use codegen.shared.{isVoidTy, tyConName, substTypeList, parseSimdShape, collectExportPairs}
 
 pub def uleb32Next(cur: Int): Int
     ensures r -> r == (cur >>> 7)
@@ -388,6 +389,9 @@ pub data WgcModule {
         wmStrLitMap: Map String (Int, Int),
         wmStartFunc: Cell (Option Int),
         wmNeedsStrInterop: Cell Bool,
+        wmArrInterop: Vec (String, WgcValType),
+        wmArrInteropSet: Map String Bool,
+        wmUserExternSig: Map String String,
         wmErr: Cell (Option String),
     },
 }
@@ -436,6 +440,9 @@ pub def newWgcModule(prog: CoreProgram): WgcModule = {
         wmStrLitMap: mapNew(),
         wmStartFunc: cell None,
         wmNeedsStrInterop: cell false,
+        wmArrInterop: vecNew(),
+        wmArrInteropSet: mapNew(),
+        wmUserExternSig: mapNew(),
         wmErr: cell None,
     }
 }
@@ -787,3 +794,295 @@ pub def emitRefCast(c: StringBuf, tyIdx: Int): Void = { bufPushByte(c, 0xFB); bu
 pub def emitArrayNewDefault(c: StringBuf, tyIdx: Int): Void = { bufPushByte(c, 0xFB); bufPushByte(c, 0x07); emitUleb(c, tyIdx) }
 pub def emitArrayGet(c: StringBuf, tyIdx: Int): Void = { bufPushByte(c, 0xFB); bufPushByte(c, 0x0B); emitUleb(c, tyIdx) }
 pub def emitArraySet(c: StringBuf, tyIdx: Int): Void = { bufPushByte(c, 0xFB); bufPushByte(c, 0x0E); emitUleb(c, tyIdx) }
+
+// ============================================================================
+// Shared Reachability & User Host Extern ABI Helpers
+// ============================================================================
+
+def isIntOrI64Ty(ty: Type): Bool = match ty {
+    TyCon("Int") -> true,
+    TyCon("Int64") -> true,
+    _ -> false,
+}
+
+pub def wgcBuiltinRuntimeExtKind(ext: ExternDef): Option String = {
+    let link = ext.extLink;
+    if (ext.extIsFnPtr) None
+    else if (ext.extIsStdlib) {
+        if (link == "strtod") Some("strtod")
+        else if (link == "gs_fmt_f64") Some("gs_fmt_f64")
+        else if (link == "gs_sys_time_now_ms") Some("gs_sys_time_now_ms")
+        else if (link == "gs_sys_time_mono_ms") Some("gs_sys_time_mono_ms")
+        else if (link == "gs_sys_time_mono_ns") Some("gs_sys_time_mono_ns")
+        else if (link == "gs_sys_rand_seed") Some("gs_sys_rand_seed")
+        else if (link == "gs_sys_fd_write" || link == "write") Some("gs_sys_fd_write")
+        else if (link == "exit") Some("exit")
+        else None
+    } else if (link == "gs_sys_fd_write") {
+        match ext.extTy {
+            TyArr(_, Cons(TyCon("Int32"), Cons(TyCon("String"), Cons(nTy, Nil))), rTy) if (isIntOrI64Ty(nTy) && isIntOrI64Ty(rTy)) ->
+                Some("gs_sys_fd_write"),
+            _ -> None,
+        }
+    } else if (link == "gs_fmt_f64") {
+        match ext.extTy {
+            TyArr(_, Cons(TyCon("Float"), Cons(bufTy, Cons(TyCon("Int32"), Nil))), TyCon("Int32")) ->
+                match bufTy {
+                    TyCon("Ptr") -> Some("gs_fmt_f64"),
+                    TyComp(TyCon(optNm), TyCon("Ptr")) if (optNm == "Option" || optNm == "std.option.Option") -> Some("gs_fmt_f64"),
+                    _ -> None,
+                },
+            _ -> None,
+        }
+    } else if (link == "gs_sys_time_now_ms" || link == "gs_sys_time_mono_ms" || link == "gs_sys_time_mono_ns" || link == "gs_sys_rand_seed") {
+        match ext.extTy {
+            TyArr(_, Nil, rTy) if (isIntOrI64Ty(rTy)) -> Some(link),
+            _ -> None,
+        }
+    } else None
+}
+
+pub def isBuiltinHandledWgcExtern(ext: ExternDef): Bool = match wgcBuiltinRuntimeExtKind(ext) {
+    Some(_) -> true,
+    None -> false,
+}
+
+pub def isForbiddenWgcUserExternLink(link: String): Bool =
+    link == "gs_ptr_from_int" || strStartsWith(link, "gs_") || strStartsWith(link, "gc_")
+
+pub def wgcExternArrayElemTag(elemTy: Type): Option (String, WgcValType) = match elemTy {
+    TyCon("Int") -> Some(("i64", WTI64)),
+    TyCon("Int64") -> Some(("i64", WTI64)),
+    TyCon("Int32") -> Some(("i32", WTI32)),
+    TyCon("Float") -> Some(("f64", WTF64)),
+    TyCon("Float32") -> Some(("f32", WTF32)),
+    TyCon("Bool") -> Some(("bool", WTI32)),
+    TyCon("Char") -> Some(("char", WTI32)),
+    TyCon("String") -> Some(("str", WTRefNull(0))),
+    _ -> None,
+}
+
+pub def wgcExternParamAbi(ty: Type): Result (WgcValType, String, Option (String, WgcValType), Bool) String = match ty {
+    TyVoid -> Ok((WTI32, "void", None, false)),
+    TyCon("Void") -> Ok((WTI32, "void", None, false)),
+    TyCon("Int") -> Ok((WTI64, "i64", None, false)),
+    TyCon("Int64") -> Ok((WTI64, "i64", None, false)),
+    TyCon("Int32") -> Ok((WTI32, "i32", None, false)),
+    TyCon("Float") -> Ok((WTF64, "f64", None, false)),
+    TyCon("Float32") -> Ok((WTF32, "f32", None, false)),
+    TyCon("Bool") -> Ok((WTI32, "bool", None, false)),
+    TyCon("Char") -> Ok((WTI32, "char", None, false)),
+    TyCon("String") -> Ok((WTAny, "str", None, true)),
+    TyComp(TyCon(base), elemTy) if (base == "MutArray" || base == "ImmArray") ->
+        match wgcExternArrayElemTag(elemTy) {
+            Some((tag, ewt)) -> {
+                let mutPrefix = if (base == "MutArray") "mutarr_" else "immarr_";
+                Ok((WTAny, mutPrefix + tag, Some((tag, ewt)), tag == "str"))
+            },
+            None -> Err("unsupported array element type in WasmGC host extern parameter"),
+        },
+    _ -> Err("unsupported parameter type in WasmGC host extern (supported: Int, Int32, Float, Float32, Bool, Char, String, MutArray/ImmArray of scalar or String)"),
+}
+
+pub def wgcExternRetAbi(ty: Type): Result (List WgcValType, String, Bool) String =
+    if (isVoidTy(ty)) Ok((Nil, "void", false))
+    else match ty {
+        TyCon("Int") -> Ok(([WTI64], "i64", false)),
+        TyCon("Int64") -> Ok(([WTI64], "i64", false)),
+        TyCon("Int32") -> Ok(([WTI32], "i32", false)),
+        TyCon("Float") -> Ok(([WTF64], "f64", false)),
+        TyCon("Float32") -> Ok(([WTF32], "f32", false)),
+        TyCon("Bool") -> Ok(([WTI32], "bool", false)),
+        TyCon("Char") -> Ok(([WTI32], "char", false)),
+        TyCon("String") -> Ok(([WTAny], "str", true)),
+        _ -> Err("unsupported return type in WasmGC host extern (supported: Void, Int, Int32, Float, Float32, Bool, Char, String)"),
+    }
+
+pub def resolveUserExternSigWgc(ext: ExternDef): Result (List WgcValType, List WgcValType, String, List (String, WgcValType), Bool) String =
+    if (ext.extIsFnPtr) {
+        Err("WasmGC target does not support indirect C function pointer extern '" + ext.extName + "'")
+    } else if (ext.extIsStdlib || isForbiddenWgcUserExternLink(ext.extLink)) {
+        Err("WasmGC target does not support extern '" + ext.extLink + "' (declared as '" + ext.extName + "')")
+    } else match ext.extTy {
+        TyArr(_, ps, retTy) -> {
+            let pWtsRev: Cell (List WgcValType) = cell Nil;
+            let pKeysRev: Cell (List String) = cell Nil;
+            let arrTagsRev: Cell (List (String, WgcValType)) = cell Nil;
+            let needsStr = cell false;
+            let errOpt: Cell (Option String) = cell None;
+            forEach(ps, pty -> match @errOpt {
+                Some(_) -> (),
+                None -> match wgcExternParamAbi(pty) {
+                    Ok((wt, key, arrOpt, ns)) -> {
+                        pWtsRev <- Cons(wt, @pWtsRev);
+                        pKeysRev <- Cons(key, @pKeysRev);
+                        if (ns) needsStr <- true;
+                        match arrOpt {
+                            Some(pair) -> arrTagsRev <- Cons(pair, @arrTagsRev),
+                            None -> (),
+                        }
+                    },
+                    Err(msg) -> errOpt <- Some("WasmGC host extern '" + ext.extLink + "' (declared as '" + ext.extName + "'): " + msg),
+                },
+            });
+            match @errOpt {
+                Some(e) -> Err(e),
+                None -> match wgcExternRetAbi(retTy) {
+                    Ok((rWts, rKey, rNs)) -> {
+                        if (rNs) needsStr <- true;
+                        let sigKey = strJoin(listRev(@pKeysRev), ",") + "->" + rKey;
+                        Ok((listRev(@pWtsRev), rWts, sigKey, listRev(@arrTagsRev), @needsStr))
+                    },
+                    Err(msg) -> Err("WasmGC host extern '" + ext.extLink + "' (declared as '" + ext.extName + "'): " + msg),
+                },
+            }
+        },
+        _ -> Err("WasmGC host extern '" + ext.extLink + "' must have function type"),
+    }
+
+pub def registerArrInterop(wm: WgcModule, tag: String, elemWt: WgcValType): Void =
+    if (!mapContains(wm.wmArrInteropSet, tag)) {
+        mapInsert(wm.wmArrInteropSet, tag, true);
+        vecPush(wm.wmArrInterop, (tag, elemWt))
+    }
+
+pub def collectWgcReachable(prog: CoreProgram, exports: List String): (List GlobalValDef, List String) = {
+    let globMap: Map String GlobalValDef = mapNew();
+    forEach(prog.coreGlobals, (gv: GlobalValDef) -> mapInsert(globMap, gv.gvName, gv));
+
+    let fnSeen: Map String Bool = mapNew();
+    let globSeen: Map String Bool = mapNew();
+    let fnWork: Cell (List String) = cell Nil;
+    let globWork: Cell (List String) = cell Nil;
+
+    let markFn = (fnm: String) ->
+        if (mapContains(prog.coreFns, fnm) && !mapContains(fnSeen, fnm)) {
+            mapInsert(fnSeen, fnm, true);
+            fnWork <- Cons(fnm, @fnWork)
+        };
+    let markGlob = (gnm: String) ->
+        if (mapContains(globMap, gnm) && !mapContains(globSeen, gnm)) {
+            mapInsert(globSeen, gnm, true);
+            globWork <- Cons(gnm, @globWork)
+        };
+
+    let scanTermWithBound = (tm: TaggedTerm, initBound: List String) -> {
+        let rec = (t: TaggedTerm, bound: List String) -> match t.tnode {
+            TmVar(nm) ->
+                if (!listContainsStr(bound, nm)) {
+                    if (mapContains(globMap, nm)) markGlob(nm)
+                    else markFn(nm)
+                },
+            TmGlobalVar(gnm) ->
+                if (mapContains(globMap, gnm)) markGlob(gnm)
+                else markFn(gnm),
+            TmApplyDir(vd, args) -> {
+                markFn(vd.vname);
+                forEach(args, a -> rec(a, bound))
+            },
+            TmLet(vd, val, body) -> {
+                rec(val, bound);
+                rec(body, Cons(vd.vname, bound))
+            },
+            TmMakeCls(vd, cls, body) -> {
+                markFn(cls.clsEntry);
+                rec(body, Cons(vd.vname, bound))
+            },
+            TmMatch(scrut, arms) -> {
+                rec(scrut, bound);
+                forEach(arms, (arm: CoreArm) -> {
+                    let ab = patBoundNames(arm.caPat, bound);
+                    match arm.caGuard {
+                        Some(g) -> rec(g, ab),
+                        None -> (),
+                    };
+                    rec(arm.caBody, ab)
+                })
+            },
+            _ -> eachChild(t, c -> rec(c, bound)),
+        };
+        rec(tm, initBound)
+    };
+
+    markFn("main");
+    forEach(collectExportPairs(prog, exports), ((fnName, _)) -> markFn(fnName));
+    forEach(prog.coreCtors, ((fnName, _)) -> markFn(fnName));
+    forEach(prog.coreGlobals, (gv: GlobalValDef) -> {
+        let isStdlibGlob = match diagGetFile(gv.gvSpan.fileId) {
+            Some(sf) -> sf.sfIsBuiltinStdlib,
+            None -> false,
+        };
+        if (!isStdlibGlob) markGlob(gv.gvName)
+    });
+
+    let keepGoing = cell true;
+    while (@keepGoing) {
+        match @fnWork {
+            Cons(fnm, rest) -> {
+                fnWork <- rest;
+                match mapGet(prog.coreFns, fnm) {
+                    Some(fd) -> {
+                        let initBound = listAppend(
+                            listMap(fd.fnParams, (p: VarDecl) -> p.vname),
+                            listMap(fd.fnFvs, (fv: VarDecl) -> fv.vname)
+                        );
+                        scanTermWithBound(fd.fnBody, initBound)
+                    },
+                    None -> (),
+                }
+            },
+            Nil -> match @globWork {
+                Cons(gnm, rest) -> {
+                    globWork <- rest;
+                    match mapGet(globMap, gnm) {
+                        Some(gv) -> scanTermWithBound(gv.gvInit, Nil),
+                        None -> (),
+                    }
+                },
+                Nil -> keepGoing <- false,
+            },
+        }
+    };
+
+    let reachGlobs = listFilter(prog.coreGlobals, (gv: GlobalValDef) -> mapContains(globSeen, gv.gvName));
+    let reachFnNames = listFilter(prog.coreFnNames, fnm -> mapContains(fnSeen, fnm));
+    (reachGlobs, reachFnNames)
+}
+
+pub def collectWgcUserHostExterns(
+    prog: CoreProgram,
+    reachGlobs: List GlobalValDef,
+    reachFnNames: List String
+): List ExternDef = {
+    let seen: Map String Bool = mapNew();
+    let outRev: Cell (List ExternDef) = cell Nil;
+    let scanTerm = (tm: TaggedTerm) -> {
+        let rec = (t: TaggedTerm) -> {
+            eachChild(t, rec);
+            match t.tnode {
+                TmApplyDir(vd, _) ->
+                    if (!strStartsWith(vd.vname, "__gs_") && !strStartsWith(vd.vname, "$gs$")) {
+                        match mapGet(prog.coreExterns, vd.vname) {
+                            Some(ext) ->
+                                if (!ext.extIsStdlib && !ext.extIsFnPtr
+                                    && !isBuiltinHandledWgcExtern(ext)
+                                    && !isForbiddenWgcUserExternLink(ext.extLink)
+                                    && !mapContains(seen, ext.extLink)) {
+                                    mapInsert(seen, ext.extLink, true);
+                                    outRev <- Cons(ext, @outRev)
+                                },
+                            None -> (),
+                        }
+                    },
+                _ -> (),
+            }
+        };
+        rec(tm)
+    };
+    forEach(reachGlobs, (gv: GlobalValDef) -> scanTerm(gv.gvInit));
+    forEach(reachFnNames, fnm -> match mapGet(prog.coreFns, fnm) {
+        Some(fd) -> scanTerm(fd.fnBody),
+        None -> (),
+    });
+    listRev(@outRev)
+}

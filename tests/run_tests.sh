@@ -7310,20 +7310,260 @@ assert_eq "wasmgc_foreign_arena_and_builtins" "1567|51385" "$WGC_REG_L3"
 assert_eq "wasmgc_neg_i64_alloc_traps" "trap:true" "$WGC_REG_L4"
 
 cat > "$TMP_DIR/t44_bad_extern.gsa" << 'EOF'
-extern "abs" def hostAbs(x: Int): Int
-def main(): Void = { let _ = hostAbs(-42); () }
+use sys.io.readStdin
+def main(): Void = { let _ = readStdin(16); () }
 EOF
 WGC_BAD_EXT_ERR="$("$GEISHA_BIN" --target wasm-gc -o "$TMP_DIR/t44_bad_extern.wasm" "$TMP_DIR/t44_bad_extern.gsa" 2>&1 || true)"
 if "$GEISHA_BIN" --target wasm-gc -o "$TMP_DIR/t44_bad_extern.wasm" "$TMP_DIR/t44_bad_extern.gsa" >/dev/null 2>&1; then
-    echo "FAIL [wasmgc_reject_unsupported_extern]: expected unsupported extern 'abs' to fail compilation" >&2
+    echo "FAIL [wasmgc_reject_unsupported_stdlib_extern]: expected stdlib extern 'gs_pipe_read' to fail compilation" >&2
     exit 1
 fi
-if ! printf '%s\n' "$WGC_BAD_EXT_ERR" | grep -q "WasmGC target does not support extern 'abs'"; then
-    echo "FAIL [wasmgc_reject_unsupported_extern_diag]: unexpected error output: $WGC_BAD_EXT_ERR" >&2
+if ! printf '%s\n' "$WGC_BAD_EXT_ERR" | grep -q "WasmGC target does not support extern 'gs_sys_stdin_read'"; then
+    echo "FAIL [wasmgc_reject_unsupported_stdlib_extern_diag]: unexpected error output: $WGC_BAD_EXT_ERR" >&2
     exit 1
 fi
-echo "PASS [wasmgc_reject_unsupported_extern]: rejected unsupported extern 'abs' with codegen diagnostic"
+echo "PASS [wasmgc_reject_unsupported_stdlib_extern]: rejected unsupported stdlib extern 'gs_sys_stdin_read'"
 PASS=$((PASS + 1))
+
+cat > "$TMP_DIR/t44_bad_extern_type.gsa" << 'EOF'
+extern "host_ptr" def hostPtr(p: Ptr): Ptr
+use sys.ffi.allocBytes
+def main(): Void = { let _ = hostPtr(allocBytes(8)); () }
+EOF
+WGC_BAD_TY_ERR="$("$GEISHA_BIN" --target wasm-gc -o "$TMP_DIR/t44_bad_extern_type.wasm" "$TMP_DIR/t44_bad_extern_type.gsa" 2>&1 || true)"
+if "$GEISHA_BIN" --target wasm-gc -o "$TMP_DIR/t44_bad_extern_type.wasm" "$TMP_DIR/t44_bad_extern_type.gsa" >/dev/null 2>&1; then
+    echo "FAIL [wasmgc_reject_unsupported_extern_type]: expected Ptr host extern to fail compilation" >&2
+    exit 1
+fi
+if ! printf '%s\n' "$WGC_BAD_TY_ERR" | grep -q "unsupported parameter type in WasmGC host extern"; then
+    echo "FAIL [wasmgc_reject_unsupported_extern_type_diag]: unexpected error: $WGC_BAD_TY_ERR" >&2
+    exit 1
+fi
+echo "PASS [wasmgc_reject_unsupported_extern_type]: rejected unsupported Ptr parameter in WasmGC host extern"
+PASS=$((PASS + 1))
+
+cat > "$TMP_DIR/t44_bad_extern_conflict.gsa" << 'EOF'
+extern "dup_host" def dupA(x: Int): Int
+extern "dup_host" def dupB(x: Float): Float
+def main(): Void = { let _ = dupA(1); let _ = dupB(1.0); () }
+EOF
+WGC_CONF_ERR="$("$GEISHA_BIN" --target wasm-gc -o "$TMP_DIR/t44_bad_extern_conflict.wasm" "$TMP_DIR/t44_bad_extern_conflict.gsa" 2>&1 || true)"
+if "$GEISHA_BIN" --target wasm-gc -o "$TMP_DIR/t44_bad_extern_conflict.wasm" "$TMP_DIR/t44_bad_extern_conflict.gsa" >/dev/null 2>&1; then
+    echo "FAIL [wasmgc_reject_conflicting_extern_sig]: expected conflicting duplicate extern link to fail" >&2
+    exit 1
+fi
+if ! printf '%s\n' "$WGC_CONF_ERR" | grep -q "conflicting signatures"; then
+    echo "FAIL [wasmgc_reject_conflicting_extern_sig_diag]: unexpected error: $WGC_CONF_ERR" >&2
+    exit 1
+fi
+echo "PASS [wasmgc_reject_conflicting_extern_sig]: rejected conflicting duplicate WasmGC host extern link"
+PASS=$((PASS + 1))
+
+# 44b2. WasmGC user custom `extern` host imports (scalars, String, MutArray/ImmArray) + std.math.{acos,atan2}
+WGC_HOST_PROJ="$TMP_DIR/t44_host_proj"
+mkdir -p "$WGC_HOST_PROJ/src"
+cat > "$WGC_HOST_PROJ/geisha.toml" << 'EOF'
+name = "wgc_host"
+version = "0.1.0"
+entry = "src/main.gsa"
+
+[target.wasm-gc]
+exports = ["runHostBridge", "runMath"]
+owns_main = true
+EOF
+cat > "$WGC_HOST_PROJ/src/main.gsa" << 'EOF'
+use std.math.{acos, atan2, acosF32, atan2F32}
+
+extern "host_present" def hostPresent(
+    words: MutArray Int,
+    wordCount: Int32,
+    strs: MutArray String,
+    strCount: Int32,
+    flag: Bool,
+    ch: Char,
+    fx: Float,
+    fy: Float32
+): String
+extern "host_abs" def hostAbs(x: Int): Int
+extern "host_abs" def hostAbsAlias(x: Int): Int
+extern "host_sum_f64" def hostSumF64(xs: ImmArray Float): Float
+extern "host_is_even" def hostIsEven(n: Int32): Bool
+extern "host_tick" def hostTick(): Int
+
+pub def runHostBridge(prefix: String): String = {
+    let words = arrayNew(3, 0);
+    arraySet(words, 0, 10);
+    arraySet(words, 1, -20);
+    arraySet(words, 2, hostAbs(-30) + hostAbsAlias(-5));
+    let strs = arrayNew(2, "");
+    arraySet(strs, 0, prefix);
+    arraySet(strs, 1, "世界");
+    let fs = arrayNew(2, 0.0);
+    arraySet(fs, 0, 1.5);
+    arraySet(fs, 1, 2.25);
+    let total = hostSumF64(arrayFreeze(fs));
+    let even = hostIsEven(4i32);
+    let tick = hostTick();
+    hostPresent(words, 3i32, strs, 2i32, even, 'Z', total + intToFloat(tick), 2.5f32)
+}
+
+pub def runMath(): Int = {
+    let a = acos(0.0);
+    let b = atan2(1.0, 1.0);
+    let af = f32ToFloat(acosF32(0.0f32));
+    let bf = f32ToFloat(atan2F32(1.0f32, 1.0f32));
+    let s = (a + b + af + bf) * 100.0;
+    floatToInt(s)
+}
+
+def main(): Void = ()
+EOF
+(cd "$WGC_HOST_PROJ" && "$ABS_GEISHA_44" build --target wasm-gc)
+WGC_HOST_RES="$(node --input-type=module -e '
+import { pathToFileURL } from "node:url";
+const mod = await import(pathToFileURL(process.argv[1]).href);
+if (mod.wasmExports !== null) throw new Error("expected deferred instantiation when owns_main=true with user env imports");
+await mod.instantiate(undefined, {
+  env: {
+    host_abs: (x) => x < 0n ? -x : x,
+    host_sum_f64: (xs) => {
+      if (!(xs instanceof Float64Array)) throw new Error("expected Float64Array");
+      return xs[0] + xs[1];
+    },
+    host_is_even: (n) => (n % 2) === 0,
+    host_tick: () => 7n,
+    host_present: (words, wc, strs, sc, flag, ch, fx, fy) => {
+      if (!(words instanceof BigInt64Array)) throw new Error("expected BigInt64Array");
+      if (!Array.isArray(strs)) throw new Error("expected string array");
+      return `${words[0]},${words[1]},${words[2]}|${wc}|${strs.join("+")}|${sc}|${flag}|${String.fromCharCode(ch)}|${fx.toFixed(2)}|${fy.toFixed(1)}`;
+    },
+  },
+});
+const out = mod.runHostBridge("hi");
+const m = mod.runMath();
+// Verify missing import throws clear error
+await mod.instantiate(undefined, { env: {} });
+let missingErr = "";
+try { mod.runHostBridge("x"); } catch (e) { missingErr = String(e.message || e); }
+console.log(out + "::" + m + "::" + (missingErr.includes("missing host import '\''env.host_abs'\''") ? "ok" : missingErr));
+' "$WGC_HOST_PROJ/build/wgc_host.mjs")"
+assert_eq "wasmgc_user_host_extern_and_math" "10,-20,35|3|hi+世界|2|true|Z|10.75|2.5::471::ok" "$WGC_HOST_RES"
+
+cat > "$TMP_DIR/t44_math_all.gsa" << 'EOF'
+use std.math.{acos, atan2, acosF32, atan2F32}
+use std.str.intToStr
+def main(): Void = {
+    let v = floatToInt((acos(0.0) + atan2(1.0, 1.0) + f32ToFloat(acosF32(0.0f32)) + f32ToFloat(atan2F32(1.0f32, 1.0f32))) * 100.0);
+    printLn(intToStr(v))
+}
+EOF
+"$GEISHA_BIN" "$TMP_DIR/t44_math_all.gsa" -o "$TMP_DIR/t44_math_native"
+assert_eq "math_acos_atan2_native" "471" "$("$TMP_DIR/t44_math_native")"
+"$GEISHA_BIN" --target js "$TMP_DIR/t44_math_all.gsa" -o "$TMP_DIR/t44_math.mjs"
+assert_eq "math_acos_atan2_js" "471" "$(node "$TMP_DIR/t44_math.mjs")"
+assert_eq "math_acos_atan2_interp" "471" "$("$GEISHA_BIN" eval 'use std.math.{acos, atan2, acosF32, atan2F32}; floatToInt((acos(0.0) + atan2(1.0, 1.0) + f32ToFloat(acosF32(0.0f32)) + f32ToFloat(atan2F32(1.0f32, 1.0f32))) * 100.0)')"
+
+# 44b3. Astra PR #125 regressions: user extern "write"/"strtod"/"toString" (no runtime hijack & hasOwnProperty),
+# __math* internal-only guard, MutArray vs ImmArray conflict, failed init rollback, and leading U+FEFF preservation.
+cat > "$TMP_DIR/t44_internal_math_reject.gsa" << 'EOF'
+def main(): Void = { let _ = __mathAcos(0.0); () }
+EOF
+WGC_IMATH_ERR="$("$GEISHA_BIN" check "$TMP_DIR/t44_internal_math_reject.gsa" 2>&1 || true)"
+if "$GEISHA_BIN" check "$TMP_DIR/t44_internal_math_reject.gsa" >/dev/null 2>&1 || ! printf '%s\n' "$WGC_IMATH_ERR" | grep -q "internal math intrinsic"; then
+    echo "FAIL [internal_math_intrinsic_rejected]: expected __mathAcos rejected in user code, got: $WGC_IMATH_ERR" >&2
+    exit 1
+fi
+echo "PASS [internal_math_intrinsic_rejected]: rejected direct user call to __mathAcos"
+PASS=$((PASS + 1))
+
+cat > "$TMP_DIR/t44_mut_vs_imm_conflict.gsa" << 'EOF'
+extern "shared_arr" def takeMut(xs: MutArray Int): Void
+extern "shared_arr" def takeImm(xs: ImmArray Int): Void
+def main(): Void = {
+    let a = arrayNew(1, 1);
+    takeMut(a);
+    takeImm(arrayFreeze(a))
+}
+EOF
+WGC_MUTIMM_ERR="$("$GEISHA_BIN" --target wasm-gc -o "$TMP_DIR/t44_mut_vs_imm_conflict.wasm" "$TMP_DIR/t44_mut_vs_imm_conflict.gsa" 2>&1 || true)"
+if "$GEISHA_BIN" --target wasm-gc -o "$TMP_DIR/t44_mut_vs_imm_conflict.wasm" "$TMP_DIR/t44_mut_vs_imm_conflict.gsa" >/dev/null 2>&1 || ! printf '%s\n' "$WGC_MUTIMM_ERR" | grep -q "conflicting signatures"; then
+    echo "FAIL [wasmgc_mut_vs_imm_conflict]: expected MutArray vs ImmArray same-link conflict, got: $WGC_MUTIMM_ERR" >&2
+    exit 1
+fi
+echo "PASS [wasmgc_mut_vs_imm_conflict]: rejected MutArray vs ImmArray signature conflict on same extLink"
+PASS=$((PASS + 1))
+
+WGC_A1_PROJ="$TMP_DIR/t44_astra_r1"
+mkdir -p "$WGC_A1_PROJ/src"
+cat > "$WGC_A1_PROJ/geisha.toml" << 'EOF'
+name = "wgc_a1"
+version = "0.1.0"
+entry = "src/main.gsa"
+
+[target.wasm-gc]
+exports = ["runWriteAndStrtod", "callToString", "callProto", "getBootVal", "checkBom"]
+owns_main = true
+EOF
+cat > "$WGC_A1_PROJ/src/main.gsa" << 'EOF'
+extern "write" def customWrite(x: Int): Int
+extern "strtod" def customStrtod(s: String): Float
+extern "toString" def hostToString(): String
+extern "__proto__" def hostProto(s: String): String
+extern "boot_val" def bootVal(): String
+extern "echo_strs" def echoStrs(xs: MutArray String): String
+
+def gBoot: String = bootVal()
+
+pub def runWriteAndStrtod(): Int = customWrite(21) + floatToInt(customStrtod("23"))
+pub def callToString(): String = hostToString()
+pub def callProto(s: String): String = hostProto(s)
+pub def getBootVal(): String = gBoot
+pub def checkBom(s: String): String = {
+    let arr = arrayNew(1, s);
+    echoStrs(arr)
+}
+def main(): Void = ()
+EOF
+(cd "$WGC_A1_PROJ" && "$ABS_GEISHA_44" build --target wasm-gc)
+WGC_A1_RES="$(node --input-type=module -e '
+import { pathToFileURL } from "node:url";
+const mod = await import(pathToFileURL(process.argv[1]).href);
+let strtodCalls = 0;
+const envObj = {
+  write: (x) => x * 2n,
+  strtod: (_s) => { strtodCalls++; return 999.0; },
+  boot_val: () => "first-ok",
+  echo_strs: (xs) => xs[0],
+};
+Object.defineProperty(envObj, "__proto__", {
+  value: (s) => "proto:" + s,
+  enumerable: true,
+  configurable: true,
+});
+await mod.instantiate(undefined, { env: envObj });
+const sum = mod.runWriteAndStrtod();
+let protoErr = "";
+try { mod.callToString(); } catch (e) { protoErr = String(e.message || e); }
+const protoRes = mod.callProto("ok");
+const bomOut = mod.checkBom("\uFEFF世界");
+const bomHex = bomOut.codePointAt(0).toString(16);
+let initFailed = false;
+try {
+  await mod.instantiate(undefined, {
+    env: {
+      write: (x) => x,
+      strtod: () => 0.0,
+      boot_val: () => { throw new Error("boom-init"); },
+      echo_strs: (xs) => xs[0],
+    },
+  });
+} catch (e) {
+  initFailed = String(e.message || e).includes("boom-init");
+}
+const retained = mod.getBootVal();
+console.log(`${sum}|${strtodCalls}|${protoErr.includes("missing host import '\''env.toString'\''")}|${protoRes}|${bomHex}|${initFailed}|${retained}`);
+' "$WGC_A1_PROJ/build/wgc_a1.mjs")"
+assert_eq "wasmgc_astra_r1_regressions" "1041|1|true|proto:ok|feff|true|first-ok" "$WGC_A1_RES"
 
 # 44c. WasmGC edge regressions: ptrOffset64/scopedPtrOffset64 overflow trap, raw fd_write UTF-8 byte preservation, reserved export collision diag, and #/% output filenames
 cat > "$TMP_DIR/t44_edge.gsa" << 'EOF'
