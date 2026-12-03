@@ -1345,6 +1345,49 @@ static gc_nursery_t *pop_recyclable_list_locked(gc_nursery_t **head, size_t min_
     return NULL;
 }
 
+static inline void nursery_commit_clean_locked(gc_nursery_t *n)
+{
+    n->dirty_since_scan = false;
+    _clean_nursery_live_bytes += n->live_bytes;
+    if (!n->is_noscan) {
+        _clean_nursery_scannable_bytes += n->live_bytes;
+    }
+    if (n->recyclable) {
+        n->scan_line = GC_NURSERY_FIRST_LINE;
+        gc_nursery_t **rhead = (n->live_bytes < GC_NURSERY_DATA_BYTES / 2u)
+                             ? &_recyclable_low_util
+                             : &_recyclable_high_util;
+        n->recycle_next = *rhead;
+        *rhead = n;
+    } else {
+        n->scan_line = GC_NURSERY_LINES;
+        _clean_nursery_retired_bytes += GC_NURSERY_SIZE;
+    }
+}
+
+static void nursery_sweep_unswept_locked(gc_nursery_t *n)
+{
+    nursery_scan_lines_and_sweep(n, true);
+    n->needs_sweep = false;
+    n->dirty_since_scan = false;
+    if (_unswept_nursery_exact_bytes >= n->live_bytes) {
+        _unswept_nursery_exact_bytes -= n->live_bytes;
+    } else {
+        _unswept_nursery_exact_bytes = 0;
+    }
+    if (_unswept_nursery_retired_bytes >= GC_NURSERY_SIZE) {
+        _unswept_nursery_retired_bytes -= GC_NURSERY_SIZE;
+    } else {
+        _unswept_nursery_retired_bytes = 0;
+    }
+    if (n->live_count > 0 && n->live_bytes > 0) {
+        size_t avg = (size_t)n->live_bytes / (size_t)n->live_count;
+        if (avg >= 16u && avg <= 512u) {
+            _ema_nursery_obj_bytes = (_ema_nursery_obj_bytes * 7u + avg) / 8u;
+        }
+    }
+}
+
 static gc_nursery_t *pop_unswept_nursery_list_locked(gc_nursery_t **head, size_t min_bytes, size_t *budget)
 {
     while (*head != NULL && *budget > 0u) {
@@ -1354,25 +1397,7 @@ static gc_nursery_t *pop_unswept_nursery_list_locked(gc_nursery_t **head, size_t
         n->recycle_next = NULL;
         if (!n->needs_sweep || n->owned) continue;
 
-        nursery_scan_lines_and_sweep(n, true);
-        n->needs_sweep = false;
-        n->dirty_since_scan = false;
-        if (_unswept_nursery_exact_bytes >= n->live_bytes) {
-            _unswept_nursery_exact_bytes -= n->live_bytes;
-        } else {
-            _unswept_nursery_exact_bytes = 0;
-        }
-        if (_unswept_nursery_retired_bytes >= GC_NURSERY_SIZE) {
-            _unswept_nursery_retired_bytes -= GC_NURSERY_SIZE;
-        } else {
-            _unswept_nursery_retired_bytes = 0;
-        }
-        if (n->live_count > 0 && n->live_bytes > 0) {
-            size_t avg = (size_t)n->live_bytes / (size_t)n->live_count;
-            if (avg >= 16u && avg <= 512u) {
-                _ema_nursery_obj_bytes = (_ema_nursery_obj_bytes * 7u + avg) / 8u;
-            }
-        }
+        nursery_sweep_unswept_locked(n);
         if (n->recyclable) {
             n->scan_line = GC_NURSERY_FIRST_LINE;
             if (nursery_advance_hole_local(n, min_bytes)) {
@@ -1385,10 +1410,8 @@ static gc_nursery_t *pop_unswept_nursery_list_locked(gc_nursery_t **head, size_t
             }
             n->recyclable = false;
         }
-        /* Swept nursery is not recyclable: enters clean-retired set immediately */
-        _clean_nursery_live_bytes += n->live_bytes;
-        if (!n->is_noscan) _clean_nursery_scannable_bytes += n->live_bytes;
-        _clean_nursery_retired_bytes += GC_NURSERY_SIZE;
+        /* Swept nursery is not recyclable: enters clean-retired set via shared helper */
+        nursery_commit_clean_locked(n);
     }
     return NULL;
 }
@@ -5124,8 +5147,11 @@ static void gc_collect_locked(gc_thread_t *collector, bool force_major)
                         && (_major_collections > 0 || _minor_collections > 0)
                         && (_last_scannable_live_bytes >= _inc_mark_min_bytes);
 
+    uint64_t inc_init_start_ns = 0u;
     if (is_major) {
         if (use_incremental) {
+            /* Always start Initial Mark time budget before clear/roots regardless of GEISHA_GC_STATS */
+            inc_init_start_ns = (_inc_slice_us > 0u) ? gc_monotonic_ns() : 0u;
             /* Unown all thread nurseries so post-Initial-Mark allocations use fresh nurseries */
             for (gc_thread_t *t = _threads_head; t != NULL; t = t->next) {
                 if (t->nursery != NULL) {
@@ -5165,6 +5191,7 @@ static void gc_collect_locked(gc_thread_t *collector, bool force_major)
         _unswept_nurseries_low = NULL;
         _unswept_nurseries_high = NULL;
         _unswept_nursery_exact_bytes = 0;
+        _unswept_nursery_retired_bytes = 0;
         _major_marked_nursery_bytes = 0;
         _major_marked_nursery_objs = 0;
         for (gc_nursery_t *n = _nurseries_head; n != NULL; n = n->next) {
@@ -5233,8 +5260,7 @@ static void gc_collect_locked(gc_thread_t *collector, bool force_major)
         gs_mutex_unlock(&_pmark_mu);
 
         if (!done) {
-            uint64_t now_ns = (stw_start_ns != 0u) ? stw_start_ns : gc_monotonic_ns();
-            uint64_t deadline = (_inc_slice_us > 0u) ? (now_ns + _inc_slice_us * 1000ULL) : 0u;
+            uint64_t deadline = (_inc_slice_us > 0u) ? (inc_init_start_ns + _inc_slice_us * 1000ULL) : 0u;
             if (_inc_slice_objects > 0u || deadline == 0u || gc_monotonic_ns() < deadline) {
                 done = pmark_run_slice_locked(_inc_use_workers, deadline, _inc_slice_objects);
             }
@@ -6206,22 +6232,8 @@ void gc_trim(void)
                 *unswept_lists[li] = n->recycle_next;
                 n->recycle_next = NULL;
                 if (n->needs_sweep && !n->owned) {
-                    nursery_scan_lines_and_sweep(n, true);
-                    n->needs_sweep = false;
-                    n->dirty_since_scan = false;
-                    if (_unswept_nursery_exact_bytes >= n->live_bytes) {
-                        _unswept_nursery_exact_bytes -= n->live_bytes;
-                    } else {
-                        _unswept_nursery_exact_bytes = 0;
-                    }
-                    if (n->recyclable) {
-                        n->scan_line = GC_NURSERY_FIRST_LINE;
-                        gc_nursery_t **rhead = (n->live_bytes < GC_NURSERY_DATA_BYTES / 2u)
-                                             ? &_recyclable_low_util
-                                             : &_recyclable_high_util;
-                        n->recycle_next = *rhead;
-                        *rhead = n;
-                    }
+                    nursery_sweep_unswept_locked(n);
+                    nursery_commit_clean_locked(n);
                 }
             }
         }
