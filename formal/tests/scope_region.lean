@@ -8,10 +8,10 @@ private def factory := "$gs$region$0$build"
 private def adts : List AdtDef :=
   [⟨family, [⟨0, []⟩, ⟨1, [.int, .adt family]⟩]⟩]
 private def masks : List AdtGcMaskSpec :=
-  [{ adtName := family, isCStruct := false, variants := [(0, .staticNullary), (1, .exactMask 4)] }]
+  [{ adtName := family, isCStruct := false, variants := [(0, .nullPointer), (1, .exactTaglessMask 2)] }]
 
 private theorem chainMode : certifiedRegionMode adts masks family = some .noscan :=
-  checkRegionLayout_certifiesMode (layout := ⟨.noscan, [⟨0, 0, 0⟩, ⟨1, 3, 0⟩]⟩)
+  checkRegionLayout_certifiesMode (layout := ⟨.noscan, [⟨0, 0, 0⟩, ⟨1, 2, 0⟩]⟩)
     (by native_decide)
 
 private theorem intField : regionFieldLayout .noscan .int (.ordinary (.lit (.int 41))) :=
@@ -292,7 +292,7 @@ private def scannedFamily := "Scanned"
 private def scannedAdts : List AdtDef :=
   [⟨scannedFamily, [⟨0, []⟩, ⟨1, [.cell .int, .adt scannedFamily]⟩]⟩]
 private def scannedMasks : List AdtGcMaskSpec :=
-  [{ adtName := scannedFamily, variants := [(0, .staticNullary), (1, .exactMask 6)] }]
+  [{ adtName := scannedFamily, variants := [(0, .nullPointer), (1, .exactTaglessMask 3)] }]
 private def scannedScopes := [("nodes", scannedFamily)]
 private def scannedCaller : FunDef :=
   ⟨"extract", [("payload", .cell .int)], .cell .int,
@@ -324,7 +324,7 @@ private theorem scannedHeap :
     · rfl
     · simp
     · rfl
-    · exact checkRegionLayout_certifiesMode (layout := ⟨.scanned, [⟨0, 0, 0⟩, ⟨1, 3, 2⟩]⟩)
+    · exact checkRegionLayout_certifiesMode (layout := ⟨.scanned, [⟨0, 0, 0⟩, ⟨1, 2, 1⟩]⟩)
         (by native_decide)
     · exact .cons trivial (.cons trivial .nil)
     · rfl
