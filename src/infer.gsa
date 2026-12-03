@@ -6,7 +6,7 @@ use std.result.{Result, Ok, Err}
 use std.list.{listRev, listAppend, listLen, listMap, listFilter}
 use std.control.{Foldable, Lookup, lookup, forEach, tryForEach, tryMap, foldl, any, all, findMap}
 use std.vec.{Vec, vecNew, vecLen, vecPush, vecGetOr}
-use std.map.{Map, mapNew, mapGet, mapInsert, mapContains, mapRemove}
+use std.map.{Map, mapNew, mapGet, mapInsert, mapContains, mapRemove, mapKeys}
 use std.str.{intToStr, strJoin, strStartsWith, strContains}
 use ast.{
     Span,
@@ -30,12 +30,15 @@ use ast.{
     FieldDecl, VarUnit, VarTuple, VarStruct,
     VariantDef, MethodDecl,
     ItForm, ItExtern, ItAlias, ItAlg, ItConcept,
-    DefAttr, AttrExport, AttrCtor, AttrCStruct, hasAttrVerified, hasAttrOpaque,
+    DefAttr, AttrExport, AttrCtor, AttrCStruct, AttrDepWarn, hasAttrVerified, hasAttrOpaque,
     Def, MkDef,
     patBoundNames,
     Plate, eachChild, anyChild, tryEachChild, mapChildren
 }
-use diag.{formatSpanDiag, formatSpanDiagHint, formatSpanWarnHint, diagGetFile, diagEmitWarn}
+use diag.{
+    formatSpanDiag, formatSpanDiagHint, formatSpanWarnHint, diagGetFile, diagEmitWarn,
+    diagBeginSpeculativeWarnings, diagCommitSpeculativeWarnings, diagDiscardSpeculativeWarnings
+}
 use builtins.{isImpureContractPrim, isMutableAllocCallee, isObjcMethodEncodingIntrinsic, isObjcCheckEncodingIntrinsic, isCFnPtrTypedIntrinsic}
 pub use infer.unify.{
     VariantInfo, MkVariantInfo,
@@ -836,7 +839,11 @@ def inferFormExpected(ctx: InferCtx, env: TypeEnv, f: Form, expectedOpt: Option 
                     Some(adtName) -> Err(typeErr(sp, "cannot access constructor of opaque type '" + prettySymbolName(adtName) + "' outside its defining module")),
                     None -> match envLookup(env, name) {
                         Some(scm) -> {
-                            if (!isLocalShadow && !isTopShadow) {
+                            let isCustomConceptShadow = match mapGet(ctx.conceptMethods, name) {
+                                Some((cn, _)) -> name == "eq" && cn != "Eq",
+                                None -> false,
+                            };
+                            if (!isLocalShadow && !isTopShadow && !isCustomConceptShadow) {
                                 match deprecatedSymbolHint(name) {
                                     Some((msg, hint)) -> warnDeprecatedOnce(ctx, sp, name, msg, hint),
                                     None -> (),
@@ -1863,19 +1870,95 @@ def checkExhaustivenessInForm(ctx: InferCtx, f: Form): Result Void String = matc
     _ -> tryEachChild(f, c -> checkExhaustivenessInForm(ctx, c)),
 }
 
+def buildConceptValueMethodSet(ctx: InferCtx, userDefs: Map String Bool): Map String Bool = {
+    let valMethods: Map String Bool = mapNew();
+    forEach(mapKeys(ctx.conceptReg), cname ->
+        forEach(mapGet(ctx.conceptReg, cname), (cinfo: ConceptInfo) ->
+            forEach(cinfo.methods, entry -> {
+                let (mname, mscm) = entry;
+                if (!mapContains(userDefs, mname)) {
+                    match schemeBody(mscm) {
+                        TyArr(_, _, _) -> (),
+                        _ -> mapInsert(valMethods, mname, true),
+                    }
+                }
+            })
+        )
+    );
+    valMethods
+}
+
+def resolveConceptValueImplsForPurity(ctx: InferCtx, mname: String, rawValTy: Type): List String = {
+    let valTy = zonkType(ctx.subst, rawValTy);
+    match mapGet(ctx.conceptMethods, mname) {
+        Some((cname, _)) -> match mapGet(ctx.conceptReg, cname) {
+            Some(cinfo) -> match assocLookup(cinfo.methods, mname) {
+                Some(mscm) -> {
+                    let sub: Map String Type = mapNew();
+                    if (matchInstancePattern(schemeBody(mscm), valTy, sub)) {
+                        let hasConcrete = any(cinfo.typeParams, tp -> match mapGet(sub, tp) {
+                            Some(t) -> all(ftvOrdered(t), isModeVarName),
+                            None -> false,
+                        });
+                        if (hasConcrete) {
+                            let matchedRev = cell Nil;
+                            forEach(@ctx.instanceReg, (inst: InstanceInfo) -> {
+                                if (inst.conceptName == cname && listLen(inst.targetTypes) == listLen(cinfo.typeParams)) {
+                                    let instSub: Map String Type = mapNew();
+                                    let ok = cell true;
+                                    forEachZip(cinfo.typeParams, inst.targetTypes, (tp, instTargetTy) ->
+                                        if (@ok) {
+                                            match mapGet(sub, tp) {
+                                                Some(argTy) if (all(ftvOrdered(argTy), isModeVarName)) ->
+                                                    if (!matchInstancePattern(instTargetTy, argTy, instSub)) { ok <- false },
+                                                _ -> (),
+                                            }
+                                        }
+                                    );
+                                    if (@ok) {
+                                        forEach(mapGet(inst.methodImpls, mname), implNm ->
+                                            matchedRev <- addUniqueStr(@matchedRev, implNm)
+                                        )
+                                    }
+                                }
+                            });
+                            match @matchedRev {
+                                Nil -> [mname],
+                                ms -> listRev(ms),
+                            }
+                        } else [mname]
+                    } else [mname]
+                },
+                None -> [mname],
+            },
+            None -> [mname],
+        },
+        None -> [mname],
+    }
+}
+
 def collectDirectImpurityAndCalls(
+    ctx: InferCtx,
+    valMethods: Map String Bool,
+    topVals: Map String Bool,
     f: Form,
     bound: List String,
     isImpure: Cell Bool,
     callees: Cell (List String)
 ): Void = match f.node {
+    ExVar(nm) ->
+        if (!listContainsStr(bound, nm) && mapContains(valMethods, nm)) {
+            forEach(resolveConceptValueImplsForPurity(ctx, nm, schemeBody(f.ty)), target ->
+                callees <- addUniqueStr(@callees, target)
+            )
+        },
     ExWhile(_, _) -> isImpure <- true,
     ExApply(callee, args) -> {
         let handledQuant = match callee.node {
             ExVar(qnm) if (qnm == "$gs$forall" || qnm == "$gs$exists") -> match args {
                 Cons(lamF, Nil) -> match lamF.node {
                     ExAbs(ps, _, qb) -> {
-                        collectDirectImpurityAndCalls(qb, extendBoundWithVarDecls(ps, bound), isImpure, callees);
+                        collectDirectImpurityAndCalls(ctx, valMethods, topVals, qb, extendBoundWithVarDecls(ps, bound), isImpure, callees);
                         true
                     },
                     _ -> false,
@@ -1887,35 +1970,36 @@ def collectDirectImpurityAndCalls(
         if (!handledQuant) {
             match callee.node {
                 ExVar(nm) ->
-                    if (isImpureContractPrim(nm) || listContainsStr(bound, nm)) { isImpure <- true }
+                    if (isImpureContractPrim(nm) || listContainsStr(bound, nm) || mapContains(valMethods, nm) || mapContains(topVals, nm)) { isImpure <- true }
                     else if (nm != "old") { callees <- addUniqueStr(@callees, nm) },
                 _ -> {
                     isImpure <- true;
-                    collectDirectImpurityAndCalls(callee, bound, isImpure, callees)
+                    collectDirectImpurityAndCalls(ctx, valMethods, topVals, callee, bound, isImpure, callees)
                 },
             };
-            forEach(args, a -> collectDirectImpurityAndCalls(a, bound, isImpure, callees))
+            forEach(args, a -> collectDirectImpurityAndCalls(ctx, valMethods, topVals, a, bound, isImpure, callees))
         }
     },
-    ExAbs(ps, _, b) -> collectDirectImpurityAndCalls(b, extendBoundWithVarDecls(ps, bound), isImpure, callees),
+    // Creating a nested closure value does not execute its body; calling it is already checked at ExApply.
+    ExAbs(_, _, _) -> (),
     ExLet(vd, v, b) -> {
-        collectDirectImpurityAndCalls(v, bound, isImpure, callees);
-        collectDirectImpurityAndCalls(b, Cons(vd.vname, bound), isImpure, callees)
+        collectDirectImpurityAndCalls(ctx, valMethods, topVals, v, bound, isImpure, callees);
+        collectDirectImpurityAndCalls(ctx, valMethods, topVals, b, Cons(vd.vname, bound), isImpure, callees)
     },
     ExMatch(scrut, arms) -> {
-        collectDirectImpurityAndCalls(scrut, bound, isImpure, callees);
+        collectDirectImpurityAndCalls(ctx, valMethods, topVals, scrut, bound, isImpure, callees);
         forEach(arms, (a: MatchArm) -> {
             let ab = patBoundNames(a.pat, bound);
-            forEach(a.guard, g -> collectDirectImpurityAndCalls(g, ab, isImpure, callees));
-            collectDirectImpurityAndCalls(a.body, ab, isImpure, callees)
+            forEach(a.guard, g -> collectDirectImpurityAndCalls(ctx, valMethods, topVals, g, ab, isImpure, callees));
+            collectDirectImpurityAndCalls(ctx, valMethods, topVals, a.body, ab, isImpure, callees)
         })
     },
-    ExContract(_, b) -> collectDirectImpurityAndCalls(b, bound, isImpure, callees),
-    ExLoopContract(_, _, b) -> collectDirectImpurityAndCalls(b, bound, isImpure, callees),
-    _ -> eachChild(f, c -> collectDirectImpurityAndCalls(c, bound, isImpure, callees)),
+    ExContract(_, b) -> collectDirectImpurityAndCalls(ctx, valMethods, topVals, b, bound, isImpure, callees),
+    ExLoopContract(_, _, b) -> collectDirectImpurityAndCalls(ctx, valMethods, topVals, b, bound, isImpure, callees),
+    _ -> eachChild(f, c -> collectDirectImpurityAndCalls(ctx, valMethods, topVals, c, bound, isImpure, callees)),
 }
 
-def buildImpureFnSet(ctx: InferCtx, defs: List Def): Map String Bool = {
+def buildImpureFnSet(ctx: InferCtx, valMethods: Map String Bool, topVals: Map String Bool, defs: List Def): Map String Bool = {
     let impure: Map String Bool = mapNew();
     let fnNamesRev: Cell (List String) = cell Nil;
     let callGraph: Map String (List String) = mapNew();
@@ -1924,7 +2008,10 @@ def buildImpureFnSet(ctx: InferCtx, defs: List Def): Map String Bool = {
         ItForm(f) -> {
             let imp = cell false;
             let cs: Cell (List String) = cell Nil;
-            collectDirectImpurityAndCalls(f, Nil, imp, cs);
+            match f.node {
+                ExAbs(ps, _, bd) -> collectDirectImpurityAndCalls(ctx, valMethods, topVals, bd, extendBoundWithVarDecls(ps, Nil), imp, cs),
+                _ -> collectDirectImpurityAndCalls(ctx, valMethods, topVals, f, Nil, imp, cs),
+            };
             if (@imp) { mapInsert(impure, d.ident, true) };
             mapInsert(callGraph, d.ident, @cs);
             fnNamesRev <- Cons(d.ident, @fnNamesRev)
@@ -1966,8 +2053,11 @@ def buildImpureFnSet(ctx: InferCtx, defs: List Def): Map String Bool = {
 }
 
 data PurityEnv {
+    peCtx: InferCtx,
     peImpure: Map String Bool,
     peUserDefs: Map String Bool,
+    peValMethods: Map String Bool,
+    peTopVals: Map String Bool,
     peFnTypeParams: List String,
 }
 
@@ -2104,6 +2194,18 @@ def checkContractExprCtx(
                 "`old` cannot be used as a first-class value; call `old(expr)` inside an `ensures` postcondition",
                 "example: `ensures cellGet(c) == old(cellGet(c)) + 1`"
             ))
+        } else if (
+            purityModeInSpec(mode)
+            && !listContainsStr(bound, nm)
+            && !mapContains(env.peUserDefs, nm)
+            && mapContains(env.peValMethods, nm)
+            && any(resolveConceptValueImplsForPurity(env.peCtx, nm, schemeBody(f.ty)), target -> mapContains(env.peImpure, target))
+        ) {
+            Err(formatSpanDiagHint(
+                "Purity error", f.pos,
+                "impure concept value method `" + nm + "` is not allowed inside a contract specification",
+                "`" + nm + "` directly or transitively performs mutation, I/O, extern FFI, or looping"
+            ))
         } else Ok(()),
     ExWhile(c, b) ->
         if (purityModeInSpec(mode)) {
@@ -2181,6 +2283,10 @@ def checkContractExprCtx(
                         Err(formatSpanDiagHint("Purity error", f.pos, "side-effecting primitive `" + nm + "` is not allowed inside a contract specification", "only pure expressions and read-only lookups (`cellGet`, `arrayLen`, `arrayGet`, `immArrayLen`, `immArrayGet`) are permitted in contracts"))
                     } else if (listContainsStr(bound, nm)) {
                         Err(formatSpanDiagHint("Purity error", f.pos, "calling higher-order local function `" + nm + "` is not allowed inside a contract specification", "contract specifications cannot invoke arbitrary closures with unknown side effects"))
+                    } else if (!mapContains(env.peUserDefs, nm) && mapContains(env.peValMethods, nm)) {
+                        Err(formatSpanDiagHint("Purity error", f.pos, "calling function value returned by concept value method `" + nm + "` is not allowed inside a contract specification", "contract specifications cannot invoke first-class function values with unknown side effects"))
+                    } else if (mapContains(env.peTopVals, nm)) {
+                        Err(formatSpanDiagHint("Purity error", f.pos, "calling first-class function value `" + nm + "` is not allowed inside a contract specification", "contract specifications can only invoke statically known pure functions"))
                     } else if (mapContains(env.peImpure, nm)) {
                         Err(formatSpanDiagHint("Purity error", f.pos, "impure function `" + nm + "` is not allowed inside a contract specification", "`" + nm + "` directly or transitively performs mutation, I/O, extern FFI, or looping"))
                     } else Ok(()),
@@ -2236,18 +2342,29 @@ def checkContractExprCtx(
 }
 
 def checkAllContractPurity(ctx: InferCtx, defs: List Def): Result Void String = {
-    let impure = buildImpureFnSet(ctx, defs);
     let userDefs: Map String Bool = mapNew();
+    let topVals: Map String Bool = mapNew();
     forEach(defs, (d: Def) -> match d.item {
-        ItForm(_) -> mapInsert(userDefs, d.ident, true),
+        ItForm(f) -> {
+            mapInsert(userDefs, d.ident, true);
+            match f.node {
+                ExAbs(_, _, _) -> (),
+                _ -> mapInsert(topVals, d.ident, true),
+            }
+        },
         ItExtern(_, _, _, _) -> mapInsert(userDefs, d.ident, true),
         _ -> (),
     });
+    let valMethods = buildConceptValueMethodSet(ctx, userDefs);
+    let impure = buildImpureFnSet(ctx, valMethods, topVals, defs);
     tryForEach(defs, (d: Def) -> match d.item {
         ItForm(f) -> {
             let env = PurityEnv {
+                peCtx: ctx,
                 peImpure: impure,
                 peUserDefs: userDefs,
+                peValMethods: valMethods,
+                peTopVals: topVals,
                 peFnTypeParams: schemeTypeParams(f.ty),
             };
             checkContractExprCtx(env, Nil, PmBody, Nil, f)
@@ -2926,15 +3043,29 @@ def rewriteDefsScriptMainResToOpt(defs: List Def): List Def =
     )
 
 pub def inferProgram(rawDefs: List Def): Result InferOutput String =
-    match inferProgramOnce(rawDefs) {
-        Ok(out) -> Ok(out),
-        Err(firstErr) ->
-            if (defsHaveScriptRetResMain(rawDefs)) {
+    if (!defsHaveScriptRetResMain(rawDefs)) inferProgramOnce(rawDefs)
+    else {
+        diagBeginSpeculativeWarnings();
+        match inferProgramOnce(rawDefs) {
+            Ok(out) -> {
+                diagCommitSpeculativeWarnings();
+                Ok(out)
+            },
+            Err(firstErr) -> {
+                diagDiscardSpeculativeWarnings();
+                diagBeginSpeculativeWarnings();
                 match inferProgramOnce(rewriteDefsScriptMainResToOpt(rawDefs)) {
-                    Ok(out2) -> Ok(out2),
-                    Err(_) -> Err(firstErr),
+                    Ok(out2) -> {
+                        diagCommitSpeculativeWarnings();
+                        Ok(out2)
+                    },
+                    Err(_) -> {
+                        diagDiscardSpeculativeWarnings();
+                        Err(firstErr)
+                    },
                 }
-            } else Err(firstErr),
+            },
+        }
     }
 
 def checkResidualAnnotatedWanted(
@@ -2997,6 +3128,11 @@ def inferProgramOnce(rawDefs: List Def): Result InferOutput String = {
     let ctx = initInferCtx();
     let baseMap = buildPreludeBaseMap();
 
+    forEach(rawDefs, (d: Def) -> forEach(d.attrs, (a: DefAttr) -> match a {
+        AttrDepWarn(sp, key, msg, hint) -> warnDeprecatedOnce(ctx, sp, key, msg, hint),
+        _ -> (),
+    }));
+
     inferPass1Aliases(ctx, rawDefs)?;
     inferPass2Adts(ctx, baseMap, rawDefs)?;
 
@@ -3008,7 +3144,10 @@ def inferProgramOnce(rawDefs: List Def): Result InferOutput String = {
     ];
     forEach(builtinConcepts, cn -> match mapGet(ctx.conceptReg, cn) {
         Some(ci) -> match ci.methods {
-            Cons((mn, ms), _) -> mapInsert(baseMap, mn, ms),
+            Cons((mn, ms), _) -> {
+                mapInsert(baseMap, mn, ms);
+                if (cn == "Eq") mapInsert(baseMap, "eq", ms)
+            },
             Nil -> (),
         },
         None -> (),
@@ -3051,6 +3190,9 @@ def inferProgramOnce(rawDefs: List Def): Result InferOutput String = {
     let unannotatedNames = cell Nil;
     tryForEach(allDefs, (d: Def) -> match d.item {
         ItForm(_) -> {
+            if (!mapContains(ctx.defModOwner, d.ident)) {
+                mapInsert(ctx.defModOwner, d.ident, modulePrefixOf(d.ident))
+            };
             match mapGet(expandedAnnots, d.ident) {
                 Some(expAnn0) -> {
                     let expAnn = if (mapContains(ctx.taintedTopSet, d.ident)) pinOuterSchemeLocal(expAnn0) else expAnn0;
@@ -3066,7 +3208,12 @@ def inferProgramOnce(rawDefs: List Def): Result InferOutput String = {
             };
             Ok(())
         },
-        ItExtern(_, scm, _, isFnPtr) -> registerExternDef(ctx, baseMap, d, scm, isFnPtr),
+        ItExtern(_, scm, _, isFnPtr) -> {
+            if (!mapContains(ctx.defModOwner, d.ident)) {
+                mapInsert(ctx.defModOwner, d.ident, modulePrefixOf(d.ident))
+            };
+            registerExternDef(ctx, baseMap, d, scm, isFnPtr)
+        },
         _ -> Ok(()),
     })?;
 

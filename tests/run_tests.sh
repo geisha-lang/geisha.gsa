@@ -11712,7 +11712,7 @@ if command -v node >/dev/null 2>&1; then
 fi
 
 DOC_DEF="$("$GEISHA_BIN" doc "$TMP_DIR/t_concept_defaults.gsa")"
-if ! printf '%s' "$DOC_DEF" | grep -q 'greetLoud:.*(default)'; then
+if ! printf '%s' "$DOC_DEF" | grep -q 'def greetLoud(.*(default)'; then
     echo "FAIL [concept_defaults_doc]: expected greetLoud to be marked (default) in geisha doc, got: $DOC_DEF" >&2
     exit 1
 fi
@@ -12613,7 +12613,7 @@ if command -v node >/dev/null 2>&1; then
 fi
 
 DOC_SHOW="$("$GEISHA_BIN" doc std.show)"
-if ! printf '%s' "$DOC_SHOW" | grep -q 'pub concept Show a' || ! printf '%s' "$DOC_SHOW" | grep -q 'pub instance (Show a) => Show Vec a'; then
+if ! printf '%s' "$DOC_SHOW" | grep -q 'pub concept Show a' || ! printf '%s' "$DOC_SHOW" | grep -q 'instance (Show a) => Show (Vec a)'; then
     echo "FAIL [wave2a_doc_show]: unexpected geisha doc std.show output: $DOC_SHOW" >&2
     exit 1
 fi
@@ -12715,7 +12715,7 @@ if command -v node >/dev/null 2>&1; then
 fi
 
 DOC_LEN="$("$GEISHA_BIN" doc std.len)"
-if ! printf '%s' "$DOC_LEN" | grep -q 'pub concept Len c' || ! printf '%s' "$DOC_LEN" | grep -q 'isEmpty:.*(default)'; then
+if ! printf '%s' "$DOC_LEN" | grep -q 'pub concept Len c' || ! printf '%s' "$DOC_LEN" | grep -q 'def isEmpty(.*(default)'; then
     echo "FAIL [wave2a_doc_len]: unexpected geisha doc std.len output: $DOC_LEN" >&2
     exit 1
 fi
@@ -14740,6 +14740,734 @@ EOF
 SH_CFN="$("$GEISHA_BIN" check "$TMP_DIR/t65_shadow_cfnptr.gsa" 2>&1)"
 if printf '%s' "$SH_CFN" | grep -q "warning\[deprecated\]"; then
     echo "FAIL [stage1b_shadow_cfnptr]: shadowed cFnPtrTyped should not warn: $SH_CFN" >&2
+    exit 1
+fi
+PASS=$((PASS + 1))
+
+# 66. Stage 2: Canonical Constraint/Concept/Instance/Eq Syntax & Deprecations
+# (a) Canonical syntax compiles & runs with 0 deprecation warnings, and bare `instance` appears in `geisha doc`
+cat > "$TMP_DIR/t66_canonical.gsa" << 'EOF'
+use std.str.intToStr
+
+pub data Tag { Tag(Int) }
+
+pub concept Named a {
+    def label(x: a): String
+}
+
+pub concept (Named a) => FancyNamed a {
+    def fancy(x: a): String = "[" + label(x) + "]"
+}
+
+instance Eq Tag {
+    def (==)(a, b) = match (a, b) { (Tag(x), Tag(y)) -> x == y }
+}
+
+instance Named Tag {
+    def label(t) = match t { Tag(n) -> "T" + intToStr(n) }
+}
+
+instance FancyNamed Tag {}
+
+pub def (Eq a, FancyNamed a) => renderSame(x: a, y: a): String =
+    if (x == y) fancy(x) else "diff"
+
+def main(): Void = printLn(renderSame(Tag(7), Tag(7)) + "|" + renderSame(Tag(7), Tag(8)))
+EOF
+T66_CANON_WARN="$("$GEISHA_BIN" check "$TMP_DIR/t66_canonical.gsa" 2>&1)"
+if printf '%s' "$T66_CANON_WARN" | grep -q "warning\[deprecated\]"; then
+    echo "FAIL [stage2_canonical_0warn]: unexpected deprecation warning: $T66_CANON_WARN" >&2
+    exit 1
+fi
+"$GEISHA_BIN" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/t66_canonical$EXE_EXT" "$TMP_DIR/t66_canonical.gsa"
+assert_eq "stage2_canonical_run" "[T7]|diff" "$("$TMP_DIR/t66_canonical$EXE_EXT")"
+T66_DOC="$("$GEISHA_BIN" doc "$TMP_DIR/t66_canonical.gsa")"
+if ! printf '%s' "$T66_DOC" | grep -q "instance Eq Tag"; then
+    echo "FAIL [stage2_doc_bare_instance]: expected bare 'instance Eq Tag' in geisha doc output: $T66_DOC" >&2
+    exit 1
+fi
+PASS=$((PASS + 1))
+
+# (b) All 6 legacy syntaxes + bare `eq(...)` emit warning[deprecated] with canonical hints
+cat > "$TMP_DIR/t66_dep_syntax.gsa" << 'EOF'
+data Box { Box(Int) }
+
+concept Base a {
+    baseVal: a -> Int
+}
+
+concept Sub a : Base a {
+    def subVal(x: a): Int
+}
+
+pub instance Base Box {
+    def baseVal(b) = match b { Box(n) -> n }
+}
+
+instance Sub Box {
+    def subVal(b) = baseVal(b) + 1
+}
+
+instance Eq Box {
+    def eq(a, b) = match (a, b) { (Box(x), Box(y)) -> eq(x, y) }
+}
+
+def postfixFn(x): (Base a) => a -> Int = baseVal(x)
+
+fwdFn : Int -> Int
+def fwdFn(x) = x + 1
+
+def main(): Void = {
+    let b = Box(3);
+    let _ = (subVal(b), postfixFn(b), fwdFn(1), b == b);
+    ()
+}
+EOF
+T66_DEP_OUT="$("$GEISHA_BIN" check "$TMP_DIR/t66_dep_syntax.gsa" 2>&1)"
+for want_msg in \
+    "'pub instance' is deprecated" \
+    "suffix superclass clause on 'concept Sub' is deprecated" \
+    "field-style concept method 'baseVal: ...' is deprecated" \
+    "postfix ': C =>' constraint on 'def' is deprecated" \
+    "separate forward type declaration for 'fwdFn' is deprecated" \
+    "'def eq' in 'instance Eq' is deprecated" \
+    "'eq' is deprecated"
+do
+    if ! printf '%s' "$T66_DEP_OUT" | grep -q "$want_msg"; then
+        echo "FAIL [stage2_dep_syntax]: missing expected warning '$want_msg' in:\n$T66_DEP_OUT" >&2
+        exit 1
+    fi
+done
+PASS=$((PASS + 1))
+
+# (c) Hidden arithmetic/bitwise method aliases (`def add` in `instance Add`) are rejected
+cat > "$TMP_DIR/t66_no_hidden_add_alias.gsa" << 'EOF'
+data Num { Num(Int) }
+instance Add Num Num Num {
+    def add(a, b) = match (a, b) { (Num(x), Num(y)) -> Num(x + y) }
+}
+def main(): Void = ()
+EOF
+set +e
+T66_ADD_ERR="$("$GEISHA_BIN" check "$TMP_DIR/t66_no_hidden_add_alias.gsa" 2>&1)"
+T66_ADD_RC=$?
+set -e
+if [ "$T66_ADD_RC" -eq 0 ] || ! printf '%s' "$T66_ADD_ERR" | grep -q "defines unknown method 'add'"; then
+    echo "FAIL [stage2_no_hidden_add_alias]: expected rejection for hidden 'def add' alias, got rc=$T66_ADD_RC: $T66_ADD_ERR" >&2
+    exit 1
+fi
+PASS=$((PASS + 1))
+
+# (d) P1 #1: Unrelated concept declaring `(==)` must NOT hijack infix `==` / `!=` (with or without instance)
+cat > "$TMP_DIR/t66_eq_collide.gsa" << 'EOF'
+data N { N(Int) }
+instance Eq N { def (==)(a, b) = true }
+concept Other a { def (==)(a: a, b: a): Bool }
+instance Other N { def (==)(a, b) = false }
+def main(): Void = printLn((if (N(1) == N(2)) "Eq" else "Other") + "|" + (if (N(1) != N(2)) "Ne" else "Eq"))
+EOF
+"$GEISHA_BIN" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/t66_eq_collide$EXE_EXT" "$TMP_DIR/t66_eq_collide.gsa"
+assert_eq "stage2_eq_collide_native" "Eq|Eq" "$("$TMP_DIR/t66_eq_collide$EXE_EXT")"
+if command -v node >/dev/null 2>&1; then
+    "$GEISHA_BIN" --target js -o "$TMP_DIR/t66_eq_collide.mjs" "$TMP_DIR/t66_eq_collide.gsa"
+    assert_eq "stage2_eq_collide_js" "Eq|Eq" "$(node "$TMP_DIR/t66_eq_collide.mjs")"
+fi
+
+cat > "$TMP_DIR/t66_eq_collide_noinst.gsa" << 'EOF'
+data N { N(Int) }
+instance Eq N { def (==)(a, b) = true }
+concept Other a { def (==)(a: a, b: a): Bool }
+def main(): Void = printLn(if (N(1) == N(2)) "Eq" else "Other")
+EOF
+"$GEISHA_BIN" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/t66_eq_collide_noinst$EXE_EXT" "$TMP_DIR/t66_eq_collide_noinst.gsa"
+assert_eq "stage2_eq_collide_noinst_native" "Eq" "$("$TMP_DIR/t66_eq_collide_noinst$EXE_EXT")"
+
+# (e) P1 #2: Lexical `let eq = fn` and param `eq` must NOT be hijacked into `Eq` dispatch
+cat > "$TMP_DIR/t66_shadow_eq.gsa" << 'EOF'
+data N { N(Int) }
+instance Eq N { def (==)(a, b) = true }
+def viaLet(fn: (N, N) -> Bool, x: N, y: N): Bool = {
+    let eq = fn;
+    eq(x, y)
+}
+def viaParam(eq: (N, N) -> Bool, x: N, y: N): Bool = eq(x, y)
+def main(): Void = {
+    let a = if (viaLet((x, y) -> false, N(1), N(2))) "builtin" else "shadow";
+    let b = if (viaParam((x, y) -> false, N(1), N(2))) "builtin" else "shadow";
+    printLn(a + "|" + b)
+}
+EOF
+T66_SHADOW_CHK="$("$GEISHA_BIN" check "$TMP_DIR/t66_shadow_eq.gsa" 2>&1)"
+if printf '%s' "$T66_SHADOW_CHK" | grep -q "warning"; then
+    echo "FAIL [stage2_shadow_eq_zero_warn]: unexpected warning: $T66_SHADOW_CHK" >&2
+    exit 1
+fi
+"$GEISHA_BIN" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/t66_shadow_eq$EXE_EXT" "$TMP_DIR/t66_shadow_eq.gsa"
+assert_eq "stage2_shadow_eq_native" "shadow|shadow" "$("$TMP_DIR/t66_shadow_eq$EXE_EXT")"
+if command -v node >/dev/null 2>&1; then
+    "$GEISHA_BIN" --target js -o "$TMP_DIR/t66_shadow_eq.mjs" "$TMP_DIR/t66_shadow_eq.gsa"
+    assert_eq "stage2_shadow_eq_js" "shadow|shadow" "$(node "$TMP_DIR/t66_shadow_eq.mjs")"
+fi
+
+# (f) P2 #1: User top-level `def eq` and custom concept `def eq` emit zero deprecation warnings
+cat > "$TMP_DIR/t66_user_eq.gsa" << 'EOF'
+def eq(x: Int, y: Int): Bool = false
+data K { K(Int) }
+concept CustomEq a { def eq(a: a, b: a): Bool }
+instance CustomEq K { def eq(a, b) = false }
+def main(): Void = printLn(if (eq(1, 1)) "bad" else "ok")
+EOF
+T66_UEQ_CHK="$("$GEISHA_BIN" check "$TMP_DIR/t66_user_eq.gsa" 2>&1)"
+if printf '%s' "$T66_UEQ_CHK" | grep -q "warning"; then
+    echo "FAIL [stage2_user_eq_zero_warn]: unexpected warning: $T66_UEQ_CHK" >&2
+    exit 1
+fi
+PASS=$((PASS + 1))
+
+# (g) P2 #2: Script Option-retry must not duplicate deprecation warnings
+cat > "$TMP_DIR/t66_retry_script.gsa" << 'EOF'
+concept Foo a { bar: a -> Int }
+let a = Some(1)?
+printLn("ok")
+EOF
+T66_RETRY_JSON="$("$GEISHA_BIN" check --json "$TMP_DIR/t66_retry_script.gsa" 2>&1)"
+T66_RETRY_CNT="$(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); print(len(d.get("warnings",[])))' "$T66_RETRY_JSON")"
+assert_eq "stage2_script_retry_single_warn" "1" "$T66_RETRY_CNT"
+
+# (h) P2 #3 & #4: Eq/Neg alias scoping & duplicate Eq implementation rejection
+cat > "$TMP_DIR/t66_alias_scope.gsa" << 'EOF'
+data N { N(Int) }
+concept Other a { def (==)(a: a, b: a): Bool }
+instance Other N { def eq(a, b) = true }
+def main(): Void = ()
+EOF
+set +e
+T66_AS_ERR="$("$GEISHA_BIN" check "$TMP_DIR/t66_alias_scope.gsa" 2>&1)"
+T66_AS_RC=$?
+set -e
+if [ "$T66_AS_RC" -eq 0 ] || ! printf '%s' "$T66_AS_ERR" | grep -q "defines unknown method 'eq'"; then
+    echo "FAIL [stage2_alias_scope]: expected Other to reject 'def eq', got rc=$T66_AS_RC: $T66_AS_ERR" >&2
+    exit 1
+fi
+PASS=$((PASS + 1))
+
+cat > "$TMP_DIR/t66_dual_eq.gsa" << 'EOF'
+data N { N(Int) }
+instance Eq N {
+    def (==)(a, b) = true
+    def eq(a, b) = false
+}
+def main(): Void = ()
+EOF
+set +e
+T66_DUAL_ERR="$("$GEISHA_BIN" check "$TMP_DIR/t66_dual_eq.gsa" 2>&1)"
+T66_DUAL_RC=$?
+set -e
+if [ "$T66_DUAL_RC" -eq 0 ] || ! printf '%s' "$T66_DUAL_ERR" | grep -q "Duplicate implementation of method"; then
+    echo "FAIL [stage2_dual_eq]: expected duplicate Eq method error, got rc=$T66_DUAL_RC: $T66_DUAL_ERR" >&2
+    exit 1
+fi
+PASS=$((PASS + 1))
+
+# (i) P2 #5 & #6: `geisha doc` parenthesizes compound instance args and prints canonical concept methods
+cat > "$TMP_DIR/t66_doc_generic.gsa" << 'EOF'
+pub data Box a { Box(a) }
+pub concept Named a { def label(x: a): String }
+instance (Eq a) => Eq (Box a) {
+    def (==)(x, y) = match (x, y) { (Box(a), Box(b)) -> a == b }
+}
+def main(): Void = ()
+EOF
+T66_DOC_GEN="$("$GEISHA_BIN" doc "$TMP_DIR/t66_doc_generic.gsa")"
+if ! printf '%s' "$T66_DOC_GEN" | grep -q "instance (Eq a) => Eq (Box a)"; then
+    echo "FAIL [stage2_doc_generic_parens]: expected 'instance (Eq a) => Eq (Box a)' in: $T66_DOC_GEN" >&2
+    exit 1
+fi
+if ! printf '%s' "$T66_DOC_GEN" | grep -q "def label(_0: a): String"; then
+    echo "FAIL [stage2_doc_canonical_method]: expected 'def label(_0: a): String' in: $T66_DOC_GEN" >&2
+    exit 1
+fi
+PASS=$((PASS + 1))
+
+# (j) P2 #8: Unconstrained `: forall` hint does not suggest moving non-existent constraints
+cat > "$TMP_DIR/t66_forall_val.gsa" << 'EOF'
+def id: forall a. a -> a = x -> x
+def main(): Void = { let _ = id(1); () }
+EOF
+T66_FV_OUT="$("$GEISHA_BIN" check "$TMP_DIR/t66_forall_val.gsa" 2>&1)"
+if ! printf '%s' "$T66_FV_OUT" | grep -q "without 'forall'"; then
+    echo "FAIL [stage2_forall_val_hint]: expected 'without forall' hint, got: $T66_FV_OUT" >&2
+    exit 1
+fi
+PASS=$((PASS + 1))
+
+# (k) Round 2 P1 #1: Derived `: Eq` must NOT be hijacked by colliding `Other.(==)` or top-level `def (==)`
+cat > "$TMP_DIR/t66_derive_eq_collide.gsa" << 'EOF'
+data N(Int) : Eq
+concept Other a { def (==)(x: a, y: a): Bool }
+instance Other Int { def (==)(x, y) = false }
+def main(): Void = printLn(if (N(1) == N(1)) "yes" else "no")
+EOF
+"$GEISHA_BIN" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/t66_derive_eq_collide$EXE_EXT" "$TMP_DIR/t66_derive_eq_collide.gsa"
+assert_eq "stage2_derive_eq_collide_native" "yes" "$("$TMP_DIR/t66_derive_eq_collide$EXE_EXT")"
+if command -v node >/dev/null 2>&1; then
+    "$GEISHA_BIN" --target js -o "$TMP_DIR/t66_derive_eq_collide.mjs" "$TMP_DIR/t66_derive_eq_collide.gsa"
+    assert_eq "stage2_derive_eq_collide_js" "yes" "$(node "$TMP_DIR/t66_derive_eq_collide.mjs")"
+fi
+
+cat > "$TMP_DIR/t66_derive_eq_topop.gsa" << 'EOF'
+data N(Int) : Eq
+def (==)(x: Int, y: Int): Bool = false
+def main(): Void = printLn(if (N(1) == N(1)) "yes" else "no")
+EOF
+"$GEISHA_BIN" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/t66_derive_eq_topop$EXE_EXT" "$TMP_DIR/t66_derive_eq_topop.gsa"
+assert_eq "stage2_derive_eq_topop_native" "yes" "$("$TMP_DIR/t66_derive_eq_topop$EXE_EXT")"
+
+# (l) Round 2 P1 #2: User `extern def eq(...)` must NOT be lowered to built-in `eqInt`
+cat > "$TMP_DIR/t66_extern_eq.c" << 'EOF'
+#include <stdbool.h>
+#include <stdint.h>
+bool t66_review_false(int64_t x, int64_t y) { (void)x; (void)y; return false; }
+EOF
+cat > "$TMP_DIR/t66_extern_eq.gsa" << 'EOF'
+extern "t66_review_false" def eq(x: Int, y: Int): Bool
+def main(): Void = printLn(if (eq(1, 1)) "true" else "false")
+EOF
+"$GEISHA_BIN" -e -o "$TMP_DIR/t66_extern_eq.ll" "$TMP_DIR/t66_extern_eq.gsa"
+"$CC" $HOST_CC_TARGET -O2 -Wno-override-module $HOST_CC_PTHREAD \
+    -x ir "$TMP_DIR/t66_extern_eq.ll" -x c "$TMP_DIR/t66_extern_eq.c" -x none "$GEISHA_RUNTIME" $HOST_CC_LIBS \
+    -o "$TMP_DIR/t66_extern_eq$EXE_EXT"
+assert_eq "stage2_extern_eq_shadow_native" "false" "$("$TMP_DIR/t66_extern_eq$EXE_EXT")"
+
+# (m) Round 2 P2 #1: Cross-module `instance Eq` alongside `concept Other { def (==) }` must not prefix Eq method
+mkdir -p "$TMP_DIR/t66_xmod/src"
+cat > "$TMP_DIR/t66_xmod/geisha.toml" << 'EOF'
+[package]
+name = "t66_xmod"
+version = "0.1.0"
+EOF
+cat > "$TMP_DIR/t66_xmod/src/things.gsa" << 'EOF'
+pub data N(Int)
+instance Eq N { def (==)(a, b) = true }
+pub concept Other a { def (==)(a: a, b: a): Bool }
+instance Other N { def (==)(a, b) = false }
+EOF
+cat > "$TMP_DIR/t66_xmod/src/main.gsa" << 'EOF'
+use things.N
+def main(): Void = printLn(if (N(1) == N(2)) "Eq" else "Other")
+EOF
+ABS_GEISHA_66="$(cd "$(dirname "$GEISHA_BIN")" && pwd)/$(basename "$GEISHA_BIN")"
+ABS_RT_66="$(cd "$(dirname "$GEISHA_RUNTIME")" && pwd)/$(basename "$GEISHA_RUNTIME")"
+T66_XMOD_CHK="$(cd "$TMP_DIR/t66_xmod" && "$ABS_GEISHA_66" check 2>&1)"
+if printf '%s' "$T66_XMOD_CHK" | grep -q "warning\|error"; then
+    echo "FAIL [stage2_xmod_eq_zero_warn]: unexpected diag: $T66_XMOD_CHK" >&2
+    exit 1
+fi
+(cd "$TMP_DIR/t66_xmod" && "$ABS_GEISHA_66" build --runtime "$ABS_RT_66" -o "$TMP_DIR/t66_xmod/app$EXE_EXT")
+assert_eq "stage2_xmod_eq_collide" "Eq" "$("$TMP_DIR/t66_xmod/app$EXE_EXT")"
+
+# (n) Round 2 P2 #2: `geisha doc` concept signatures (default method + value method) round-trip cleanly with 0 warnings
+cat > "$TMP_DIR/t66_doc_rt_src.gsa" << 'EOF'
+pub concept Limit a {
+    def limit: a,
+    def label(x: a): String = "x"
+}
+def main(): Void = ()
+EOF
+T66_DOC_RT="$("$GEISHA_BIN" doc "$TMP_DIR/t66_doc_rt_src.gsa")"
+cat > "$TMP_DIR/t66_doc_rt_check.gsa" << EOF
+$T66_DOC_RT
+def main(): Void = ()
+EOF
+T66_DOC_RT_CHK="$("$GEISHA_BIN" check "$TMP_DIR/t66_doc_rt_check.gsa" 2>&1)"
+if printf '%s' "$T66_DOC_RT_CHK" | grep -q "warning\|error"; then
+    echo "FAIL [stage2_doc_concept_roundtrip]: expected clean roundtrip, got: $T66_DOC_RT_CHK (doc was: $T66_DOC_RT)" >&2
+    exit 1
+fi
+PASS=$((PASS + 1))
+
+# (o) Round 3 P1 #1 & P2 #2: Value concept methods (default, abstract, typed, polymorphic) across Native/-g/JS/WasmGC
+cat > "$TMP_DIR/t66_value_method.gsa" << 'EOF'
+use std.str.intToStr
+data Box a (a)
+concept Empty a { def empty: List a = Nil }
+instance Empty Int {}
+instance Empty (Box a) { def empty = Nil }
+concept Limit a { def limit: a }
+instance Limit Int { def limit = 42 }
+instance Limit String { def limit: String = "ok" }
+def main(): Void = {
+    let xs: List Int = empty;
+    let bs: List (Box Int) = empty;
+    let n: Int = limit;
+    let s: String = limit;
+    let a = match xs { Nil -> "nil", Cons(_, _) -> "cons" };
+    let b = match bs { Nil -> "nil", Cons(_, _) -> "cons" };
+    printLn(a + "|" + b + "|" + intToStr(n) + "|" + s)
+}
+EOF
+"$GEISHA_BIN" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/t66_value_method$EXE_EXT" "$TMP_DIR/t66_value_method.gsa"
+assert_eq "stage2_value_method_native" "nil|nil|42|ok" "$("$TMP_DIR/t66_value_method$EXE_EXT")"
+"$GEISHA_BIN" -g --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/t66_value_method_dbg$EXE_EXT" "$TMP_DIR/t66_value_method.gsa"
+assert_eq "stage2_value_method_dbg" "nil|nil|42|ok" "$("$TMP_DIR/t66_value_method_dbg$EXE_EXT")"
+if command -v node >/dev/null 2>&1; then
+    "$GEISHA_BIN" --target js -o "$TMP_DIR/t66_value_method.mjs" "$TMP_DIR/t66_value_method.gsa"
+    assert_eq "stage2_value_method_js" "nil|nil|42|ok" "$(node "$TMP_DIR/t66_value_method.mjs")"
+    "$GEISHA_BIN" --target wasm-gc -o "$TMP_DIR/t66_value_method_wgc.wasm" "$TMP_DIR/t66_value_method.gsa"
+    assert_eq "stage2_value_method_wasmgc" "nil|nil|42|ok" "$(node "$TMP_DIR/t66_value_method_wgc.mjs")"
+fi
+
+# (p) Round 3 P1 #2: Derived Rem, BitOr, Ushr must NOT be hijacked by colliding concept methods
+cat > "$TMP_DIR/t66_derive_ops_collide.gsa" << 'EOF'
+use std.str.intToStr
+data N(Int) : Rem, BitOr, Ushr
+concept BadRem a { def (%)(x: a, y: a): a }
+instance BadRem Int { def (%)(x, y) = 99 }
+concept BadOr a { def (|)(x: a, y: a): a }
+instance BadOr Int { def (|)(x, y) = 99 }
+concept BadUshr a { def (>>>)(x: a, y: Int): a }
+instance BadUshr Int { def (>>>)(x, y) = 99 }
+def unwrap(n: N): Int = match n { N(x) -> x }
+def main(): Void = {
+    let a = unwrap(N(7) % N(2));
+    let b = unwrap(N(2) | N(1));
+    let c = unwrap(N(8) >>> 1);
+    printLn(intToStr(a) + "|" + intToStr(b) + "|" + intToStr(c))
+}
+EOF
+"$GEISHA_BIN" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/t66_derive_ops_collide$EXE_EXT" "$TMP_DIR/t66_derive_ops_collide.gsa"
+assert_eq "stage2_derive_ops_collide_native" "1|3|4" "$("$TMP_DIR/t66_derive_ops_collide$EXE_EXT")"
+if command -v node >/dev/null 2>&1; then
+    "$GEISHA_BIN" --target js -o "$TMP_DIR/t66_derive_ops_collide.mjs" "$TMP_DIR/t66_derive_ops_collide.gsa"
+    assert_eq "stage2_derive_ops_collide_js" "1|3|4" "$(node "$TMP_DIR/t66_derive_ops_collide.mjs")"
+fi
+
+# (q) Round 3 P2 #1: Entry-module concept shadowing prelude prim name (`arrayLen`)
+cat > "$TMP_DIR/t66_root_shadow_concept.gsa" << 'EOF'
+use std.str.intToStr
+data Bag(Int)
+concept Measure a { def arrayLen(x: a): Int }
+instance Measure Bag { def arrayLen(b) = match b { Bag(n) -> n * 10 } }
+def main(): Void = printLn(intToStr(arrayLen(Bag(7))))
+EOF
+"$GEISHA_BIN" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/t66_root_shadow_concept$EXE_EXT" "$TMP_DIR/t66_root_shadow_concept.gsa"
+assert_eq "stage2_root_shadow_concept_native" "70" "$("$TMP_DIR/t66_root_shadow_concept$EXE_EXT")"
+
+# (r) Round 4 P1 #1: Top-level constant reading value concept method (no global init ordering hazard)
+cat > "$TMP_DIR/t66_val_top_init.gsa" << 'EOF'
+concept Selected a { def selected: a }
+instance Selected Int { def selected = 7 }
+def cached: Int = selected
+def main(): Void = printLn(if (cached == 7) "seven" else "wrong")
+EOF
+"$GEISHA_BIN" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/t66_val_top_init$EXE_EXT" "$TMP_DIR/t66_val_top_init.gsa"
+assert_eq "stage2_val_top_init_native" "seven" "$("$TMP_DIR/t66_val_top_init$EXE_EXT")"
+if command -v node >/dev/null 2>&1; then
+    "$GEISHA_BIN" --target js -o "$TMP_DIR/t66_val_top_init.mjs" "$TMP_DIR/t66_val_top_init.gsa"
+    assert_eq "stage2_val_top_init_js" "seven" "$(node "$TMP_DIR/t66_val_top_init.mjs")"
+    "$GEISHA_BIN" --target wasm-gc -o "$TMP_DIR/t66_val_top_init_wgc.wasm" "$TMP_DIR/t66_val_top_init.gsa"
+    assert_eq "stage2_val_top_init_wasmgc" "seven" "$(node "$TMP_DIR/t66_val_top_init_wgc.mjs")"
+fi
+
+# (s) Round 4 P1 #2: Function-valued concept methods (alias, closure factory, polymorphic, value-as-fn)
+cat > "$TMP_DIR/t66_fn_val_method.gsa" << 'EOF'
+use std.str.intToStr
+data Box a (a)
+def inc(x: Int): Int = x + 1
+def picker(flag: Bool): (Box a) -> Box a = b -> if (flag) b else b
+def apply1(f: Int -> Int, x: Int): Int = f(x)
+concept Choice a { def step: a -> a }
+instance Choice Int { def step = inc }
+instance Choice (Box a) { def step = picker(true) }
+concept Holder a { def fnVal: a }
+instance Holder (Int -> Int) { def fnVal = inc }
+def main(): Void = {
+    let a = step(10);
+    let b = apply1(step, 20);
+    let c = match step(Box(33)) { Box(v) -> v };
+    let d = fnVal(40);
+    printLn(intToStr(a) + "|" + intToStr(b) + "|" + intToStr(c) + "|" + intToStr(d))
+}
+EOF
+"$GEISHA_BIN" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/t66_fn_val_method$EXE_EXT" "$TMP_DIR/t66_fn_val_method.gsa"
+assert_eq "stage2_fn_val_method_native" "11|21|33|41" "$("$TMP_DIR/t66_fn_val_method$EXE_EXT")"
+if command -v node >/dev/null 2>&1; then
+    "$GEISHA_BIN" --target js -o "$TMP_DIR/t66_fn_val_method.mjs" "$TMP_DIR/t66_fn_val_method.gsa"
+    assert_eq "stage2_fn_val_method_js" "11|21|33|41" "$(node "$TMP_DIR/t66_fn_val_method.mjs")"
+    "$GEISHA_BIN" --target wasm-gc -o "$TMP_DIR/t66_fn_val_method_wgc.wasm" "$TMP_DIR/t66_fn_val_method.gsa"
+    assert_eq "stage2_fn_val_method_wasmgc" "11|21|33|41" "$(node "$TMP_DIR/t66_fn_val_method_wgc.mjs")"
+fi
+
+# (t) Round 4 P1 #3: Recursive polymorphic value concept method (`Box Int` & `Box (Box Int)`) on Native/-g/JS/WasmGC
+cat > "$TMP_DIR/t66_poly_rec_val.gsa" << 'EOF'
+use std.str.intToStr
+data Box a (a)
+concept Seed a { def seed: a }
+instance Seed Int { def seed = 7 }
+instance (Seed a) => Seed (Box a) { def seed = Box(seed) }
+def main(): Void = {
+    let n1: Box Int = seed;
+    let n2: Box (Box Int) = seed;
+    let v1 = match n1 { Box(v) -> v };
+    let v2 = match n2 { Box(Box(v)) -> v };
+    printLn(intToStr(v1) + "|" + intToStr(v2))
+}
+EOF
+"$GEISHA_BIN" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/t66_poly_rec_val$EXE_EXT" "$TMP_DIR/t66_poly_rec_val.gsa"
+assert_eq "stage2_poly_rec_val_native" "7|7" "$("$TMP_DIR/t66_poly_rec_val$EXE_EXT")"
+"$GEISHA_BIN" -g --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/t66_poly_rec_val_dbg$EXE_EXT" "$TMP_DIR/t66_poly_rec_val.gsa"
+assert_eq "stage2_poly_rec_val_dbg" "7|7" "$("$TMP_DIR/t66_poly_rec_val_dbg$EXE_EXT")"
+if command -v node >/dev/null 2>&1; then
+    "$GEISHA_BIN" --target js -o "$TMP_DIR/t66_poly_rec_val.mjs" "$TMP_DIR/t66_poly_rec_val.gsa"
+    assert_eq "stage2_poly_rec_val_js" "7|7" "$(node "$TMP_DIR/t66_poly_rec_val.mjs")"
+    "$GEISHA_BIN" --target wasm-gc -o "$TMP_DIR/t66_poly_rec_val_wgc.wasm" "$TMP_DIR/t66_poly_rec_val.gsa"
+    assert_eq "stage2_poly_rec_val_wasmgc" "7|7" "$(node "$TMP_DIR/t66_poly_rec_val_wgc.mjs")"
+fi
+
+# (u) Round 4 P2 #1: Explicit type annotation on instance value impl is checked
+cat > "$TMP_DIR/t66_inst_val_bad_ann.gsa" << 'EOF'
+concept C a { def k: a }
+instance C Int { def k: String = 7 }
+def main(): Void = ()
+EOF
+set +e
+"$GEISHA_BIN" check "$TMP_DIR/t66_inst_val_bad_ann.gsa" >/dev/null 2>&1
+T66_BANN_RC=$?
+set -e
+if [ "$T66_BANN_RC" -eq 0 ]; then
+    echo "FAIL [stage2_inst_val_bad_ann]: expected type error for 'def k: String = 7'" >&2
+    exit 1
+fi
+PASS=$((PASS + 1))
+
+# (v) Round 4 P2 #2: User `concept KnownLabel` shadowing prelude prim name (`arrayLen`)
+cat > "$TMP_DIR/t66_user_knownlabel_shadow.gsa" << 'EOF'
+use std.str.intToStr
+data Bag(Int)
+concept KnownLabel a { def arrayLen(x: a): Int }
+instance KnownLabel Bag { def arrayLen(x) = 13 }
+def main(): Void = printLn(intToStr(arrayLen(Bag(1))))
+EOF
+"$GEISHA_BIN" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/t66_user_knownlabel_shadow$EXE_EXT" "$TMP_DIR/t66_user_knownlabel_shadow.gsa"
+assert_eq "stage2_user_knownlabel_shadow_native" "13" "$("$TMP_DIR/t66_user_knownlabel_shadow$EXE_EXT")"
+
+# (w) Round 5 P1 #1: Impure concept value method rejected in contracts (both direct and via helper), pure allowed
+cat > "$TMP_DIR/t66_impure_val_direct.gsa" << 'EOF'
+def ticks: Cell Int = cell 0
+def tick(): Bool = { ticks <- @ticks + 1; true }
+concept Flag a { def flag: a }
+instance Flag Bool { def flag = tick() }
+def f(x: Int): Int
+    requires flag
+= x
+def main(): Void = { let _ = f(7); () }
+EOF
+set +e
+T66_IVD_ERR="$("$GEISHA_BIN" check "$TMP_DIR/t66_impure_val_direct.gsa" 2>&1)"
+T66_IVD_RC=$?
+set -e
+if [ "$T66_IVD_RC" -eq 0 ] || ! printf '%s' "$T66_IVD_ERR" | grep -q "Purity error"; then
+    echo "FAIL [stage2_impure_val_direct]: expected Purity error, got rc=$T66_IVD_RC: $T66_IVD_ERR" >&2
+    exit 1
+fi
+PASS=$((PASS + 1))
+
+cat > "$TMP_DIR/t66_impure_val_helper.gsa" << 'EOF'
+def ticks: Cell Int = cell 0
+def tick(): Bool = { ticks <- @ticks + 1; true }
+concept Flag a { def flag: a }
+instance Flag Bool { def flag = tick() }
+def helper(): Bool = flag
+def f(x: Int): Int
+    requires helper()
+= x
+def main(): Void = { let _ = f(7); () }
+EOF
+set +e
+T66_IVH_ERR="$("$GEISHA_BIN" check "$TMP_DIR/t66_impure_val_helper.gsa" 2>&1)"
+T66_IVH_RC=$?
+set -e
+if [ "$T66_IVH_RC" -eq 0 ] || ! printf '%s' "$T66_IVH_ERR" | grep -q "Purity error"; then
+    echo "FAIL [stage2_impure_val_helper]: expected Purity error via helper, got rc=$T66_IVH_RC: $T66_IVH_ERR" >&2
+    exit 1
+fi
+PASS=$((PASS + 1))
+
+# (x) Round 5 P1 #2: Function-returning generic value method evaluates ONCE at binding point (no deferred eta-wrap)
+cat > "$TMP_DIR/t66_fn_val_eval_once.gsa" << 'EOF'
+use std.str.intToStr
+def useInc: Cell Bool = cell true
+def picks: Cell Int = cell 0
+def inc(x: Int): Int = x + 1
+def dec(x: Int): Int = x - 1
+def pick(): Int -> Int = {
+    picks <- @picks + 1;
+    if (@useInc) inc else dec
+}
+concept Holder a { def next: a }
+instance Holder (Int -> Int) { def next = pick() }
+def main(): Void = {
+    let saved: Int -> Int = next;
+    let p1 = @picks;
+    useInc <- false;
+    let r1 = saved(10);
+    let r2 = saved(20);
+    let p2 = @picks;
+    printLn(intToStr(p1) + "|" + intToStr(r1) + "|" + intToStr(r2) + "|" + intToStr(p2))
+}
+EOF
+"$GEISHA_BIN" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/t66_fn_val_eval_once$EXE_EXT" "$TMP_DIR/t66_fn_val_eval_once.gsa"
+assert_eq "stage2_fn_val_eval_once_native" "1|11|21|1" "$("$TMP_DIR/t66_fn_val_eval_once$EXE_EXT")"
+if command -v node >/dev/null 2>&1; then
+    "$GEISHA_BIN" --target js -o "$TMP_DIR/t66_fn_val_eval_once.mjs" "$TMP_DIR/t66_fn_val_eval_once.gsa"
+    assert_eq "stage2_fn_val_eval_once_js" "1|11|21|1" "$(node "$TMP_DIR/t66_fn_val_eval_once.mjs")"
+    "$GEISHA_BIN" --target wasm-gc -o "$TMP_DIR/t66_fn_val_eval_once_wgc.wasm" "$TMP_DIR/t66_fn_val_eval_once.gsa"
+    assert_eq "stage2_fn_val_eval_once_wasmgc" "1|11|21|1" "$(node "$TMP_DIR/t66_fn_val_eval_once_wgc.mjs")"
+fi
+
+# (y) Round 6 P1: Calling function value returned by concept value method rejected in contracts (direct & via helper),
+#     while merely binding the closure (alias or lambda) without calling it is pure
+cat > "$TMP_DIR/t66_fnval_call_alias.gsa" << 'EOF'
+def hits = cell 0
+def tick(x: Int): Bool = { hits <- @hits + 1; true }
+concept Holder a { def fnVal: a }
+instance Holder (Int -> Bool) { def fnVal = tick }
+def seven(x: Int): Int
+    requires fnVal(x)
+= 7
+def main(): Void = { let _ = seven(0); () }
+EOF
+set +e
+T66_FVCA_ERR="$("$GEISHA_BIN" check "$TMP_DIR/t66_fnval_call_alias.gsa" 2>&1)"
+T66_FVCA_RC=$?
+set -e
+if [ "$T66_FVCA_RC" -eq 0 ] || ! printf '%s' "$T66_FVCA_ERR" | grep -q "Purity error"; then
+    echo "FAIL [stage2_fnval_call_alias]: expected Purity error, got rc=$T66_FVCA_RC: $T66_FVCA_ERR" >&2
+    exit 1
+fi
+PASS=$((PASS + 1))
+
+cat > "$TMP_DIR/t66_fnval_call_helper.gsa" << 'EOF'
+def hits = cell 0
+def tick(x: Int): Bool = { hits <- @hits + 1; true }
+concept Holder a { def fnVal: a }
+instance Holder (Int -> Bool) { def fnVal = tick }
+def helper(x: Int): Bool = fnVal(x)
+def seven(x: Int): Int
+    requires helper(x)
+= 7
+def main(): Void = { let _ = seven(0); () }
+EOF
+set +e
+T66_FVCH_ERR="$("$GEISHA_BIN" check "$TMP_DIR/t66_fnval_call_helper.gsa" 2>&1)"
+T66_FVCH_RC=$?
+set -e
+if [ "$T66_FVCH_RC" -eq 0 ] || ! printf '%s' "$T66_FVCH_ERR" | grep -q "Purity error"; then
+    echo "FAIL [stage2_fnval_call_helper]: expected Purity error via helper, got rc=$T66_FVCH_RC: $T66_FVCH_ERR" >&2
+    exit 1
+fi
+PASS=$((PASS + 1))
+
+cat > "$TMP_DIR/t66_fnval_save_lambda.gsa" << 'EOF'
+def hits = cell 0
+def tick(x: Int): Bool = { hits <- @hits + 1; true }
+concept Holder a { def fnVal: a }
+instance Holder (Int -> Bool) { def fnVal = (x: Int) -> tick(x) }
+def seven(x: Int): Int
+    requires { let _saved: Int -> Bool = fnVal; true }
+= 7
+def main(): Void = { let _ = seven(0); () }
+EOF
+T66_FVSL_CHK="$("$GEISHA_BIN" check "$TMP_DIR/t66_fnval_save_lambda.gsa" 2>&1)"
+if printf '%s' "$T66_FVSL_CHK" | grep -q "error\|warning"; then
+    echo "FAIL [stage2_fnval_save_lambda]: expected clean check for uninvoked lambda, got: $T66_FVSL_CHK" >&2
+    exit 1
+fi
+PASS=$((PASS + 1))
+
+# (z) Round 6 P2: Concrete pure value instance (`Flag Bool`) is NOT tainted by unused impure `Flag Int`
+cat > "$TMP_DIR/t66_val_purity_precision.gsa" << 'EOF'
+def hits = cell 0
+concept Flag a { def flag: a }
+instance Flag Bool { def flag = true }
+instance Flag Int { def flag = { hits <- @hits + 1; 3 } }
+def seven(x: Int): Int
+    requires flag
+= 7
+def main(): Void = { let _ = seven(0); () }
+EOF
+T66_VPP_CHK="$("$GEISHA_BIN" check "$TMP_DIR/t66_val_purity_precision.gsa" 2>&1)"
+if printf '%s' "$T66_VPP_CHK" | grep -q "error\|warning"; then
+    echo "FAIL [stage2_val_purity_precision]: expected concrete pure Flag Bool to pass, got: $T66_VPP_CHK" >&2
+    exit 1
+fi
+PASS=$((PASS + 1))
+
+# (aa) Round 7 P1: Calling top-level non-ExAbs closure value (`def selected = factory()`) rejected in contracts (direct & helper)
+cat > "$TMP_DIR/t66_topval_fn_call.gsa" << 'EOF'
+def hits = cell 0
+def tick(x: Int): Bool = { hits <- @hits + 1; true }
+def factory(): Int -> Bool = (v: Int) -> tick(v)
+def selected: Int -> Bool = factory()
+def seven(x: Int): Int
+    requires selected(x)
+= 7
+def main(): Void = { let _ = seven(0); () }
+EOF
+set +e
+T66_TVFC_ERR="$("$GEISHA_BIN" check "$TMP_DIR/t66_topval_fn_call.gsa" 2>&1)"
+T66_TVFC_RC=$?
+set -e
+if [ "$T66_TVFC_RC" -eq 0 ] || ! printf '%s' "$T66_TVFC_ERR" | grep -q "Purity error"; then
+    echo "FAIL [stage2_topval_fn_call]: expected Purity error, got rc=$T66_TVFC_RC: $T66_TVFC_ERR" >&2
+    exit 1
+fi
+PASS=$((PASS + 1))
+
+cat > "$TMP_DIR/t66_topval_fn_helper.gsa" << 'EOF'
+def hits = cell 0
+def tick(x: Int): Bool = { hits <- @hits + 1; true }
+def factory(): Int -> Bool = (v: Int) -> tick(v)
+def selected: Int -> Bool = factory()
+def helper(x: Int): Bool = selected(x)
+def seven(x: Int): Int
+    requires helper(x)
+= 7
+def main(): Void = { let _ = seven(0); () }
+EOF
+set +e
+T66_TVFH_ERR="$("$GEISHA_BIN" check "$TMP_DIR/t66_topval_fn_helper.gsa" 2>&1)"
+T66_TVFH_RC=$?
+set -e
+if [ "$T66_TVFH_RC" -eq 0 ] || ! printf '%s' "$T66_TVFH_ERR" | grep -q "Purity error"; then
+    echo "FAIL [stage2_topval_fn_helper]: expected Purity error via helper, got rc=$T66_TVFH_RC: $T66_TVFH_ERR" >&2
+    exit 1
+fi
+PASS=$((PASS + 1))
+
+# (ab) Round 7 P2: Multi-param FunDep concept (`Pick a b | a -> b`) resolves concrete pure `Pick Bool String` without taint from `Pick Int String`
+cat > "$TMP_DIR/t66_fundep_val_purity.gsa" << 'EOF'
+def hits = cell 0
+concept Pick a b | a -> b {
+    def pick: a,
+    def other(x: a): b
+}
+instance Pick Bool String {
+    def pick = true
+    def other(x) = "b"
+}
+instance Pick Int String {
+    def pick = { hits <- @hits + 1; 7 }
+    def other(x) = "i"
+}
+def seven(x: Int): Int
+    requires pick
+= 7
+def main(): Void = { let _ = seven(0); () }
+EOF
+T66_FDVP_CHK="$("$GEISHA_BIN" check "$TMP_DIR/t66_fundep_val_purity.gsa" 2>&1)"
+if printf '%s' "$T66_FDVP_CHK" | grep -q "error\|warning"; then
+    echo "FAIL [stage2_fundep_val_purity]: expected pure Pick Bool String to pass, got: $T66_FDVP_CHK" >&2
     exit 1
 fi
 PASS=$((PASS + 1))
