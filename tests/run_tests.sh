@@ -7463,6 +7463,101 @@ assert_eq "math_acos_atan2_native" "471" "$("$TMP_DIR/t44_math_native")"
 assert_eq "math_acos_atan2_js" "471" "$(node "$TMP_DIR/t44_math.mjs")"
 assert_eq "math_acos_atan2_interp" "471" "$("$GEISHA_BIN" eval 'use std.math.{acos, atan2, acosF32, atan2F32}; floatToInt((acos(0.0) + atan2(1.0, 1.0) + f32ToFloat(acosF32(0.0f32)) + f32ToFloat(atan2F32(1.0f32, 1.0f32))) * 100.0)')"
 
+# 44b3. Astra PR #125 regressions: user extern "write"/"strtod"/"toString" (no runtime hijack & hasOwnProperty),
+# __math* internal-only guard, MutArray vs ImmArray conflict, failed init rollback, and leading U+FEFF preservation.
+cat > "$TMP_DIR/t44_internal_math_reject.gsa" << 'EOF'
+def main(): Void = { let _ = __mathAcos(0.0); () }
+EOF
+WGC_IMATH_ERR="$("$GEISHA_BIN" check "$TMP_DIR/t44_internal_math_reject.gsa" 2>&1 || true)"
+if "$GEISHA_BIN" check "$TMP_DIR/t44_internal_math_reject.gsa" >/dev/null 2>&1 || ! printf '%s\n' "$WGC_IMATH_ERR" | grep -q "internal math intrinsic"; then
+    echo "FAIL [internal_math_intrinsic_rejected]: expected __mathAcos rejected in user code, got: $WGC_IMATH_ERR" >&2
+    exit 1
+fi
+echo "PASS [internal_math_intrinsic_rejected]: rejected direct user call to __mathAcos"
+PASS=$((PASS + 1))
+
+cat > "$TMP_DIR/t44_mut_vs_imm_conflict.gsa" << 'EOF'
+extern "shared_arr" def takeMut(xs: MutArray Int): Void
+extern "shared_arr" def takeImm(xs: ImmArray Int): Void
+def main(): Void = {
+    let a = arrayNew(1, 1);
+    takeMut(a);
+    takeImm(arrayFreeze(a))
+}
+EOF
+WGC_MUTIMM_ERR="$("$GEISHA_BIN" --target wasm-gc -o "$TMP_DIR/t44_mut_vs_imm_conflict.wasm" "$TMP_DIR/t44_mut_vs_imm_conflict.gsa" 2>&1 || true)"
+if "$GEISHA_BIN" --target wasm-gc -o "$TMP_DIR/t44_mut_vs_imm_conflict.wasm" "$TMP_DIR/t44_mut_vs_imm_conflict.gsa" >/dev/null 2>&1 || ! printf '%s\n' "$WGC_MUTIMM_ERR" | grep -q "conflicting signatures"; then
+    echo "FAIL [wasmgc_mut_vs_imm_conflict]: expected MutArray vs ImmArray same-link conflict, got: $WGC_MUTIMM_ERR" >&2
+    exit 1
+fi
+echo "PASS [wasmgc_mut_vs_imm_conflict]: rejected MutArray vs ImmArray signature conflict on same extLink"
+PASS=$((PASS + 1))
+
+WGC_A1_PROJ="$TMP_DIR/t44_astra_r1"
+mkdir -p "$WGC_A1_PROJ/src"
+cat > "$WGC_A1_PROJ/geisha.toml" << 'EOF'
+name = "wgc_a1"
+version = "0.1.0"
+entry = "src/main.gsa"
+
+[target.wasm-gc]
+exports = ["runWriteAndStrtod", "callToString", "getBootVal", "checkBom"]
+owns_main = true
+EOF
+cat > "$WGC_A1_PROJ/src/main.gsa" << 'EOF'
+extern "write" def customWrite(x: Int): Int
+extern "strtod" def customStrtod(s: String): Float
+extern "toString" def hostToString(): String
+extern "boot_val" def bootVal(): String
+extern "echo_strs" def echoStrs(xs: MutArray String): String
+
+def gBoot: String = bootVal()
+
+pub def runWriteAndStrtod(): Int = customWrite(21) + floatToInt(customStrtod("23"))
+pub def callToString(): String = hostToString()
+pub def getBootVal(): String = gBoot
+pub def checkBom(s: String): String = {
+    let arr = arrayNew(1, s);
+    echoStrs(arr)
+}
+def main(): Void = ()
+EOF
+(cd "$WGC_A1_PROJ" && "$ABS_GEISHA_44" build --target wasm-gc)
+WGC_A1_RES="$(node --input-type=module -e '
+import { pathToFileURL } from "node:url";
+const mod = await import(pathToFileURL(process.argv[1]).href);
+let strtodCalls = 0;
+await mod.instantiate(undefined, {
+  env: {
+    write: (x) => x * 2n,
+    strtod: (_s) => { strtodCalls++; return 999.0; },
+    boot_val: () => "first-ok",
+    echo_strs: (xs) => xs[0],
+  },
+});
+const sum = mod.runWriteAndStrtod();
+let protoErr = "";
+try { mod.callToString(); } catch (e) { protoErr = String(e.message || e); }
+const bomOut = mod.checkBom("\uFEFF世界");
+const bomHex = bomOut.codePointAt(0).toString(16);
+let initFailed = false;
+try {
+  await mod.instantiate(undefined, {
+    env: {
+      write: (x) => x,
+      strtod: () => 0.0,
+      boot_val: () => { throw new Error("boom-init"); },
+      echo_strs: (xs) => xs[0],
+    },
+  });
+} catch (e) {
+  initFailed = String(e.message || e).includes("boom-init");
+}
+const retained = mod.getBootVal();
+console.log(`${sum}|${strtodCalls}|${protoErr.includes("missing host import '\''env.toString'\''")}|${bomHex}|${initFailed}|${retained}`);
+' "$WGC_A1_PROJ/build/wgc_a1.mjs")"
+assert_eq "wasmgc_astra_r1_regressions" "1041|1|true|feff|true|first-ok" "$WGC_A1_RES"
+
 # 44c. WasmGC edge regressions: ptrOffset64/scopedPtrOffset64 overflow trap, raw fd_write UTF-8 byte preservation, reserved export collision diag, and #/% output filenames
 cat > "$TMP_DIR/t44_edge.gsa" << 'EOF'
 extern "gs_sys_fd_write" def raw_write(fd: Int32, buf: String, n: Int64): Int64

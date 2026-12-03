@@ -799,16 +799,53 @@ pub def emitArraySet(c: StringBuf, tyIdx: Int): Void = { bufPushByte(c, 0xFB); b
 // Shared Reachability & User Host Extern ABI Helpers
 // ============================================================================
 
-pub def isBuiltinHandledWgcExtern(link: String): Bool =
-    link == "strtod"
-    || link == "gs_fmt_f64"
-    || link == "gs_sys_time_now_ms"
-    || link == "gs_sys_time_mono_ms"
-    || link == "gs_sys_time_mono_ns"
-    || link == "gs_sys_rand_seed"
-    || link == "gs_sys_fd_write"
-    || link == "write"
-    || link == "exit"
+def isIntOrI64Ty(ty: Type): Bool = match ty {
+    TyCon("Int") -> true,
+    TyCon("Int64") -> true,
+    _ -> false,
+}
+
+pub def wgcBuiltinRuntimeExtKind(ext: ExternDef): Option String = {
+    let link = ext.extLink;
+    if (ext.extIsFnPtr) None
+    else if (ext.extIsStdlib) {
+        if (link == "strtod") Some("strtod")
+        else if (link == "gs_fmt_f64") Some("gs_fmt_f64")
+        else if (link == "gs_sys_time_now_ms") Some("gs_sys_time_now_ms")
+        else if (link == "gs_sys_time_mono_ms") Some("gs_sys_time_mono_ms")
+        else if (link == "gs_sys_time_mono_ns") Some("gs_sys_time_mono_ns")
+        else if (link == "gs_sys_rand_seed") Some("gs_sys_rand_seed")
+        else if (link == "gs_sys_fd_write" || link == "write") Some("gs_sys_fd_write")
+        else if (link == "exit") Some("exit")
+        else None
+    } else if (link == "gs_sys_fd_write") {
+        match ext.extTy {
+            TyArr(_, Cons(TyCon("Int32"), Cons(TyCon("String"), Cons(nTy, Nil))), rTy) if (isIntOrI64Ty(nTy) && isIntOrI64Ty(rTy)) ->
+                Some("gs_sys_fd_write"),
+            _ -> None,
+        }
+    } else if (link == "gs_fmt_f64") {
+        match ext.extTy {
+            TyArr(_, Cons(TyCon("Float"), Cons(bufTy, Cons(TyCon("Int32"), Nil))), TyCon("Int32")) ->
+                match bufTy {
+                    TyCon("Ptr") -> Some("gs_fmt_f64"),
+                    TyComp(TyCon(optNm), TyCon("Ptr")) if (optNm == "Option" || optNm == "std.option.Option") -> Some("gs_fmt_f64"),
+                    _ -> None,
+                },
+            _ -> None,
+        }
+    } else if (link == "gs_sys_time_now_ms" || link == "gs_sys_time_mono_ms" || link == "gs_sys_time_mono_ns" || link == "gs_sys_rand_seed") {
+        match ext.extTy {
+            TyArr(_, Nil, rTy) if (isIntOrI64Ty(rTy)) -> Some(link),
+            _ -> None,
+        }
+    } else None
+}
+
+pub def isBuiltinHandledWgcExtern(ext: ExternDef): Bool = match wgcBuiltinRuntimeExtKind(ext) {
+    Some(_) -> true,
+    None -> false,
+}
 
 pub def isForbiddenWgcUserExternLink(link: String): Bool =
     link == "gs_ptr_from_int" || strStartsWith(link, "gs_") || strStartsWith(link, "gc_")
@@ -838,7 +875,10 @@ pub def wgcExternParamAbi(ty: Type): Result (WgcValType, String, Option (String,
     TyCon("String") -> Ok((WTAny, "str", None, true)),
     TyComp(TyCon(base), elemTy) if (base == "MutArray" || base == "ImmArray") ->
         match wgcExternArrayElemTag(elemTy) {
-            Some((tag, ewt)) -> Ok((WTAny, "arr_" + tag, Some((tag, ewt)), tag == "str")),
+            Some((tag, ewt)) -> {
+                let mutPrefix = if (base == "MutArray") "mutarr_" else "immarr_";
+                Ok((WTAny, mutPrefix + tag, Some((tag, ewt)), tag == "str"))
+            },
             None -> Err("unsupported array element type in WasmGC host extern parameter"),
         },
     _ -> Err("unsupported parameter type in WasmGC host extern (supported: Int, Int32, Float, Float32, Bool, Char, String, MutArray/ImmArray of scalar or String)"),
@@ -1025,7 +1065,7 @@ pub def collectWgcUserHostExterns(
                         match mapGet(prog.coreExterns, vd.vname) {
                             Some(ext) ->
                                 if (!ext.extIsStdlib && !ext.extIsFnPtr
-                                    && !isBuiltinHandledWgcExtern(ext.extLink)
+                                    && !isBuiltinHandledWgcExtern(ext)
                                     && !isForbiddenWgcUserExternLink(ext.extLink)
                                     && !mapContains(seen, ext.extLink)) {
                                     mapInsert(seen, ext.extLink, true);
