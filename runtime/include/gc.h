@@ -29,9 +29,19 @@ void gc_enter_idle(void);
 void gc_leave_idle(void);
 
 /* Allocation APIs */
-/* Exact pointer-bitmap descriptor for >40-word objects.
+/* Exact pointer-bitmap descriptor for >40-word objects and pointer-bearing arrays.
  * Contract: `desc` must have static/process lifetime, be writable (for lazy atomic
- * registration of `desc_id`), and be zero-initialized (`desc_id == 0`). */
+ * registration of `desc_id`), and be zero-initialized (`desc_id == 0`).
+ *
+ * When `GC_TDESC_ARRAY_FLAG` (bit 31 of `bitmap_words`) is clear, `bitmap_words` is
+ * the number of 64-bit words in `bitmap[]` describing a fixed-layout object from word 0.
+ * When `GC_TDESC_ARRAY_FLAG` is set, bits [0..30] give the repeating element stride in
+ * machine words (`stride >= 1`); word 0 of the payload is the non-pointer `i64` array
+ * length, elements start at word 1, and `bitmap[]` holds `(stride + 63) / 64` 64-bit
+ * words describing the pointer offsets within each element. */
+#define GC_TDESC_ARRAY_FLAG       0x80000000u
+#define GC_TDESC_ARRAY_STRIDE(bw) ((bw) & 0x7FFFFFFFu)
+
 typedef struct gc_type_desc_t {
     uint32_t desc_id;
     uint32_t bitmap_words;
@@ -43,6 +53,7 @@ void *gc_alloc_atomic(size_t size_bytes);
 void *gc_alloc_atomic_uninit(size_t size_bytes);
 void *gc_alloc_masked(size_t size_bytes, uint64_t ptr_mask);
 void *gc_alloc_typed(size_t size_bytes, gc_type_desc_t *desc);
+void *gc_alloc_typed_array(size_t size_bytes, gc_type_desc_t *desc);
 
 /* Compiler-owned MutArray storage. Offsets are static byte offsets of GC
  * pointer slots within each element. A single pointer at offset zero may

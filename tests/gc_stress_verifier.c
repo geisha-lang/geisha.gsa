@@ -129,6 +129,30 @@ static void violate_large_old_object(void *stack)
     trigger_minor_with_owner_idle(stack);
 }
 
+static struct {
+    uint32_t desc_id;
+    uint32_t bitmap_words;
+    uint64_t bitmap[1];
+} g_arr_stride3_mid_desc = { 0u, GC_TDESC_ARRAY_FLAG | 3u, { 0x2ULL } };
+
+static void violate_typedesc_array_large(void *stack)
+{
+    /* Large card-table array (>8 KiB), stride=3 words, pointer only at element word 1. */
+    const size_t N_ELEMS = 512u;
+    uintptr_t *arr = (uintptr_t *)gc_alloc_typed_array(
+        (1u + N_ELEMS * 3u) * sizeof(uintptr_t), (gc_type_desc_t *)&g_arr_stride3_mid_desc);
+    arr[0] = (uintptr_t)N_ELEMS;
+    gc_collect_major(); /* Promote to Old */
+
+    void *young = gc_alloc_atomic(32);
+    /* Non-pointer slots (word 0 length & element word 0/2) must NOT trigger WB verifier */
+    arr[1 + 42u * 3u + 0u] = (uintptr_t)young;
+    arr[1 + 42u * 3u + 2u] = (uintptr_t)young;
+    /* Deliberately write young pointer to pointer slot (word 128, card 2 boundary) without WB! */
+    arr[1 + 42u * 3u + 1u] = (uintptr_t)young;
+    trigger_minor_with_owner_idle(stack);
+}
+
 static void violate_scoped_ptr_array(void *stack)
 {
     uint64_t *arr = (uint64_t *)gs_scoped_ptr_alloc(4, sizeof(void *), NULL, 1);
@@ -1121,6 +1145,221 @@ static void run_tsan_parallel_minor_and_idle(void)
     puts("GC_TSAN_PARALLEL_MINOR_IDLE_OK");
 }
 
+static struct {
+    uint32_t desc_id;
+    uint32_t bitmap_words;
+    uint64_t bitmap[1];
+} g_arr_stride1_desc = { 0u, GC_TDESC_ARRAY_FLAG | 1u, { 0x1ULL } };
+
+static struct {
+    uint32_t desc_id;
+    uint32_t bitmap_words;
+    uint64_t bitmap[1];
+} g_arr_stride3_ends_desc = { 0u, GC_TDESC_ARRAY_FLAG | 3u, { 0x5ULL } };
+
+static struct {
+    uint32_t desc_id;
+    uint32_t bitmap_words;
+    uint64_t bitmap[2];
+} g_arr_stride70_desc = { 0u, GC_TDESC_ARRAY_FLAG | 70u, { 0x1ULL, (1ULL << 4) } };
+
+static struct {
+    uint32_t desc_id;
+    uint32_t bitmap_words;
+    uint64_t bitmap[1];
+} g_arr_stride0_invalid_desc = { 0u, GC_TDESC_ARRAY_FLAG | 0u, { 0x1ULL } };
+
+static __attribute__((noinline)) uintptr_t alloc_dead_atomic_addr_for_false_retention(void)
+{
+    /* Allocate a 64 KiB large noscan object whose address will be stored ONLY in non-pointer
+     * integer slots of a typed array; exact scanning must NOT retain it! */
+    volatile uintptr_t addr = (uintptr_t)gc_alloc_atomic(65536);
+    return addr;
+}
+
+static void test_typedesc_array_exact_scan_and_cards(void)
+{
+    pid_t pid = fork();
+    assert(pid >= 0);
+    if (pid == 0) {
+        volatile int stack_anchor = 0;
+        setenv("GEISHA_GC_POISON", "1", 1);
+        setenv("GEISHA_GC_VERIFY_WB", "1", 1);
+        setenv("GEISHA_GC_STRESS", "0", 1);
+        gc_init_with_stack(8192, (void *)&stack_anchor);
+        gc_enable_generational();
+
+        /* 1. Guarded fallback: stride==0 array descriptor falls back cleanly to gc_alloc */
+        uintptr_t *fb = (uintptr_t *)gc_alloc_typed_array(32, (gc_type_desc_t *)&g_arr_stride0_invalid_desc);
+        assert(fb != NULL);
+        fb[0] = 1;
+
+        /* 2. Small nursery/slab + large card-table arrays across stride 1, stride 3, and stride 70 (>64) */
+        const size_t N1 = 16u;
+        const size_t N3 = 512u;  /* 1 + 512*3 = 1537 words (> 12 KiB, 25 cards; elem 42 straddles card 1/2!) */
+        const size_t N70 = 16u;  /* 1 + 16*70 = 1121 words (> 8 KiB, 18 cards; elems span multiple cards!) */
+
+        uintptr_t *a1 = (uintptr_t *)gc_alloc_typed_array((1u + N1) * sizeof(uintptr_t), (gc_type_desc_t *)&g_arr_stride1_desc);
+        uintptr_t *a3 = (uintptr_t *)gc_alloc_typed_array((1u + N3 * 3u) * sizeof(uintptr_t), (gc_type_desc_t *)&g_arr_stride3_ends_desc);
+        uintptr_t *a70 = (uintptr_t *)gc_alloc_typed_array((1u + N70 * 70u) * sizeof(uintptr_t), (gc_type_desc_t *)&g_arr_stride70_desc);
+        a1[0] = (uintptr_t)N1;
+        a3[0] = (uintptr_t)N3;
+        a70[0] = (uintptr_t)N70;
+
+        int64_t h1 = gc_handle_new(a1);
+        int64_t h3 = gc_handle_new(a3);
+        int64_t h70 = gc_handle_new(a70);
+        gc_collect_major(); /* Promote all 3 arrays to Old */
+
+        /* Phase A: Per-card dirty scan (`gc_write_barrier_slot`, `card_all_dirty == 0`) verified by
+         * an explicit Minor GC (with Major count held constant) under WB shadow verifier + poison. */
+        gc_set_thresholds(64u * 1024u, 256u * 1024u * 1024u);
+        size_t minor_a = gc_minor_collection_count();
+        size_t major_a = gc_major_collection_count();
+
+        for (size_t i = 0; i < N1; ++i) {
+            uint64_t *leaf = (uint64_t *)gc_alloc_atomic(16);
+            leaf[0] = 0x11000000ULL + i;
+            a1[1u + i] = (uintptr_t)leaf;
+            gc_write_barrier_slot(a1, &a1[1u + i], sizeof(uintptr_t));
+        }
+        /* Straddling indices for stride=3: elem 20 (words 61..63), elem 21 (64..66), elem 42 (127..129), elem 511 */
+        const size_t idx3[] = { 0u, 20u, 21u, 42u, 63u, 64u, 255u, 511u };
+        for (size_t k = 0; k < sizeof(idx3) / sizeof(idx3[0]); ++k) {
+            size_t e = idx3[k];
+            uint64_t *p0 = (uint64_t *)gc_alloc_atomic(16);
+            uint64_t *p2 = (uint64_t *)gc_alloc_atomic(16);
+            p0[0] = 0x33000000ULL + e;
+            p2[0] = 0x33800000ULL + e;
+            size_t base = 1u + e * 3u;
+            a3[base + 0u] = (uintptr_t)p0;
+            a3[base + 1u] = (uintptr_t)(0xDEAD0000ULL + e); /* non-pointer word */
+            a3[base + 2u] = (uintptr_t)p2;
+            gc_write_barrier_slot(a3, &a3[base], 3u * sizeof(uintptr_t));
+        }
+        /* Stride=70 (>64 words): pointers at offset 0 and offset 68 (bit 4 of bitmap[1]) */
+        for (size_t e = 0; e < N70; ++e) {
+            uint64_t *p0 = (uint64_t *)gc_alloc_atomic(16);
+            uint64_t *p68 = (uint64_t *)gc_alloc_atomic(16);
+            p0[0] = 0x70000000ULL + e;
+            p68[0] = 0x70800000ULL + e;
+            size_t base = 1u + e * 70u;
+            a70[base + 0u] = (uintptr_t)p0;
+            a70[base + 33u] = (uintptr_t)(0xBEEF0000ULL + e); /* non-pointer word */
+            a70[base + 68u] = (uintptr_t)p68;
+            gc_write_barrier_slot(a70, &a70[base], 70u * sizeof(uintptr_t));
+        }
+
+        /* Trigger Minor GC with owner thread idle (so no stack/register can accidentally retain
+         * young children — ONLY the exact per-card array scan keeps them alive!). */
+        trigger_minor_with_owner_idle((void *)&stack_anchor);
+        assert(gc_minor_collection_count() > minor_a);
+        assert(gc_major_collection_count() == major_a);
+        assert(gc_wb_verify_count() == gc_minor_collection_count());
+
+        /* Verify all young children survived per-card Minor GC + poison intact */
+        for (size_t i = 0; i < N1; ++i) {
+            uint64_t *leaf = (uint64_t *)a1[1u + i];
+            assert(leaf != NULL && leaf[0] == 0x11000000ULL + i);
+        }
+        for (size_t k = 0; k < sizeof(idx3) / sizeof(idx3[0]); ++k) {
+            size_t e = idx3[k];
+            size_t base = 1u + e * 3u;
+            uint64_t *p0 = (uint64_t *)a3[base + 0u];
+            uint64_t *p2 = (uint64_t *)a3[base + 2u];
+            assert(p0 != NULL && p0[0] == 0x33000000ULL + e);
+            assert(p2 != NULL && p2[0] == 0x33800000ULL + e);
+        }
+        for (size_t e = 0; e < N70; ++e) {
+            size_t base = 1u + e * 70u;
+            uint64_t *p0 = (uint64_t *)a70[base + 0u];
+            uint64_t *p68 = (uint64_t *)a70[base + 68u];
+            assert(p0 != NULL && p0[0] == 0x70000000ULL + e);
+            assert(p68 != NULL && p68[0] == 0x70800000ULL + e);
+        }
+
+        /* Phase B: `card_all_dirty` full-scan path (`gc_write_barrier` coarse barrier) verified by
+         * a second explicit Minor GC (again with Major count held constant). */
+        size_t minor_b = gc_minor_collection_count();
+        size_t major_b = gc_major_collection_count();
+        for (size_t k = 0; k < sizeof(idx3) / sizeof(idx3[0]); ++k) {
+            size_t e = idx3[k];
+            uint64_t *p0 = (uint64_t *)gc_alloc_atomic(16);
+            uint64_t *p2 = (uint64_t *)gc_alloc_atomic(16);
+            p0[0] = 0x44000000ULL + e;
+            p2[0] = 0x44800000ULL + e;
+            size_t base = 1u + e * 3u;
+            a3[base + 0u] = (uintptr_t)p0;
+            a3[base + 2u] = (uintptr_t)p2;
+        }
+        gc_write_barrier(a3);
+        for (size_t e = 0; e < N70; ++e) {
+            uint64_t *p0 = (uint64_t *)gc_alloc_atomic(16);
+            uint64_t *p68 = (uint64_t *)gc_alloc_atomic(16);
+            p0[0] = 0x80000000ULL + e;
+            p68[0] = 0x80800000ULL + e;
+            size_t base = 1u + e * 70u;
+            a70[base + 0u] = (uintptr_t)p0;
+            a70[base + 68u] = (uintptr_t)p68;
+        }
+        gc_write_barrier(a70);
+        trigger_minor_with_owner_idle((void *)&stack_anchor);
+        assert(gc_minor_collection_count() > minor_b);
+        assert(gc_major_collection_count() == major_b);
+        assert(gc_wb_verify_count() == gc_minor_collection_count());
+
+        /* Phase C: False-retention proof — store raw address of a 64 KiB dead object ONLY in
+         * non-pointer slots (element word 1 of a3 & element word 33 of a70), WITHOUT pinning it. */
+        gc_collect_major();
+        size_t live_before = gc_heap_live_bytes();
+        uintptr_t forged_dead = alloc_dead_atomic_addr_for_false_retention();
+        a3[1u + 42u * 3u + 1u] = forged_dead;
+        a70[1u + 5u * 70u + 33u] = forged_dead;
+        forged_dead = 0;
+        for (int r = 0; r < 64; ++r) {
+            volatile void *churn = gc_alloc_atomic(256);
+            (void)churn;
+        }
+        gc_collect_major();
+        size_t live_after = gc_heap_live_bytes();
+        /* Exact array bitmap must NOT have retained the 64 KiB dead object via non-pointer slots */
+        assert(live_after <= live_before + 4096u);
+
+        /* Verify Phase B live children survived Minor + Major GC + poison intact */
+        for (size_t i = 0; i < N1; ++i) {
+            uint64_t *leaf = (uint64_t *)a1[1u + i];
+            assert(leaf != NULL && leaf[0] == 0x11000000ULL + i);
+        }
+        for (size_t k = 0; k < sizeof(idx3) / sizeof(idx3[0]); ++k) {
+            size_t e = idx3[k];
+            size_t base = 1u + e * 3u;
+            uint64_t *p0 = (uint64_t *)a3[base + 0u];
+            uint64_t *p2 = (uint64_t *)a3[base + 2u];
+            assert(p0 != NULL && p0[0] == 0x44000000ULL + e);
+            assert(p2 != NULL && p2[0] == 0x44800000ULL + e);
+        }
+        for (size_t e = 0; e < N70; ++e) {
+            size_t base = 1u + e * 70u;
+            uint64_t *p0 = (uint64_t *)a70[base + 0u];
+            uint64_t *p68 = (uint64_t *)a70[base + 68u];
+            assert(p0 != NULL && p0[0] == 0x80000000ULL + e);
+            assert(p68 != NULL && p68[0] == 0x80800000ULL + e);
+        }
+
+        gc_handle_free(h1);
+        gc_handle_free(h3);
+        gc_handle_free(h70);
+        _exit(0);
+    }
+
+    int status = 0;
+    assert(waitpid(pid, &status, 0) == pid);
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        fprintf(stderr, "FAIL [test_typedesc_array_exact_scan_and_cards]: child exited with status=0x%x\n", status);
+        exit(1);
+    }
+}
+
 int main(int argc, char **argv)
 {
     if (argc > 1 && strcmp(argv[1], "--tsan-inc") == 0) {
@@ -1134,10 +1373,12 @@ int main(int argc, char **argv)
     run_expect_wb_violation("wb_masked_old_nursery", "mask=0x0000000002", violate_masked_old_nursery);
     run_expect_wb_violation("wb_slab_old_object", "region=slab", violate_slab_old_object);
     run_expect_wb_violation("wb_large_old_object", "region=large", violate_large_old_object);
+    run_expect_wb_violation("wb_typedesc_array_large", "typedesc=", violate_typedesc_array_large);
     run_expect_wb_violation("wb_scoped_ptr_array", "scoped_ptr_array", violate_scoped_ptr_array);
     run_expect_wb_violation("wb_scanned_region_prefix", "scanned_region", violate_scanned_region_prefix);
     run_expect_wb_violation("wb_stale_remembered_bit", "missing from remsets", violate_stale_remembered_bit);
     test_positive_stress_and_poison();
+    test_typedesc_array_exact_scan_and_cards();
     test_orphan_remset_and_live_nursery_poison();
     test_interior_pointer_stack_roots();
     test_incremental_mark_mutations_and_poison();

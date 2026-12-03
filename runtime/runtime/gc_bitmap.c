@@ -2941,7 +2941,7 @@ void *gc_alloc_masked(size_t size_bytes, uint64_t ptr_mask)
 
 void *gc_alloc_typed(size_t size_bytes, gc_type_desc_t *desc)
 {
-    if (__builtin_expect(desc == NULL || desc->bitmap_words == 0, 0)) {
+    if (__builtin_expect(desc == NULL || (desc->bitmap_words & 0x7FFFFFFFu) == 0u, 0)) {
         return gc_alloc(size_bytes);
     }
     uint32_t desc_id = gc_ensure_type_desc_id(desc);
@@ -2954,6 +2954,88 @@ void *gc_alloc_typed(size_t size_bytes, gc_type_desc_t *desc)
     __atomic_store_n(hp, h, __ATOMIC_RELAXED);
     return payload;
 }
+
+void *gc_alloc_typed_array(size_t size_bytes, gc_type_desc_t *desc)
+{
+    if (__builtin_expect(
+            desc == NULL ||
+            (desc->bitmap_words & GC_TDESC_ARRAY_FLAG) == 0u ||
+            GC_TDESC_ARRAY_STRIDE(desc->bitmap_words) == 0u,
+            0)) {
+        return gc_alloc(size_bytes);
+    }
+    return gc_alloc_typed(size_bytes, desc);
+}
+
+/* Shared exact typedesc scanner covering both fixed-layout (>40w) descriptors and
+ * repeating element-stride array descriptors (`GC_TDESC_ARRAY_FLAG`, elements start at word 1,
+ * skipping word 0 = `i64` length) over an arbitrary payload word window `[wstart_, wend_)`. */
+#define GC_FOR_EACH_TYPEDESC_RANGE(desc_, pwords_, wstart_, wend_, idx_, body_) \
+    do { \
+        const gc_type_desc_t *_td = (desc_); \
+        size_t _ws = (wstart_); \
+        size_t _we = (wend_); \
+        if (_we > (pwords_)) _we = (pwords_); \
+        if (_td != NULL && _ws < _we) { \
+            if ((_td->bitmap_words & GC_TDESC_ARRAY_FLAG) == 0u) { \
+                uint32_t _bw0 = (uint32_t)(_ws >> 6); \
+                for (uint32_t _bw = _bw0; _bw < _td->bitmap_words; _bw++) { \
+                    size_t _base = (size_t)_bw * 64u; \
+                    if (_base >= _we) break; \
+                    uint64_t _m = _td->bitmap[_bw]; \
+                    while (_m != 0) { \
+                        unsigned _b = (unsigned)__builtin_ctzll(_m); \
+                        _m &= _m - 1; \
+                        size_t idx_ = _base + _b; \
+                        if (idx_ < _ws) continue; \
+                        if (idx_ >= _we) break; \
+                        body_ \
+                    } \
+                } \
+            } else { \
+                size_t _stride = (size_t)GC_TDESC_ARRAY_STRIDE(_td->bitmap_words); \
+                if (_stride == 1u && _td->bitmap[0] == 1ULL) { \
+                    size_t _start = (_ws == 0u) ? 1u : _ws; \
+                    for (size_t idx_ = _start; idx_ < _we; idx_++) { \
+                        body_ \
+                    } \
+                } else if (_stride > 0u && _stride <= 64u) { \
+                    uint64_t _emask = _td->bitmap[0]; \
+                    size_t _fe = (_ws > 1u) ? ((_ws - 1u) / _stride) : 0u; \
+                    for (size_t _base = 1u + _fe * _stride; _base < _we; _base += _stride) { \
+                        uint64_t _m = _emask; \
+                        while (_m != 0) { \
+                            unsigned _b = (unsigned)__builtin_ctzll(_m); \
+                            _m &= _m - 1; \
+                            size_t idx_ = _base + _b; \
+                            if (idx_ < _ws) continue; \
+                            if (idx_ >= _we) break; \
+                            body_ \
+                        } \
+                    } \
+                } else if (_stride > 64u) { \
+                    uint32_t _ebw = (uint32_t)((_stride + 63u) / 64u); \
+                    size_t _fe = (_ws > 1u) ? ((_ws - 1u) / _stride) : 0u; \
+                    for (size_t _base = 1u + _fe * _stride; _base < _we; _base += _stride) { \
+                        uint32_t _bw0 = (_ws > _base) ? (uint32_t)((_ws - _base) >> 6) : 0u; \
+                        for (uint32_t _bw = _bw0; _bw < _ebw; _bw++) { \
+                            size_t _bbase = _base + (size_t)_bw * 64u; \
+                            if (_bbase >= _we) break; \
+                            uint64_t _m = _td->bitmap[_bw]; \
+                            while (_m != 0) { \
+                                unsigned _b = (unsigned)__builtin_ctzll(_m); \
+                                _m &= _m - 1; \
+                                size_t idx_ = _bbase + _b; \
+                                if (idx_ < _ws) continue; \
+                                if (idx_ >= _we) break; \
+                                body_ \
+                            } \
+                        } \
+                    } \
+                } \
+            } \
+        } \
+    } while (0)
 
 /* ---- Marking Engine (O(1) Lookup + Exact Pointer Mask + Prefetch) ---- */
 static inline void mark_stack_push(uintptr_t hdr_addr, size_t large_words, size_t *sp)
@@ -3339,21 +3421,12 @@ static void pmark_drain_worker(gc_mark_item_t **stack, size_t *cap)
                 const gc_type_desc_t *desc = (did > 0 && did <= _type_desc_count) ? _type_descs[did] : NULL;
                 if (desc != NULL) {
                     size_t payload_words = (large_words != 0) ? large_words : Get_payload_words_hdr(hdr_val);
-                    for (uint32_t bw = 0; bw < desc->bitmap_words; bw++) {
-                        size_t base_w = (size_t)bw * 64u;
-                        if (base_w >= payload_words) break;
-                        uint64_t mask = desc->bitmap[bw];
-                        while (mask != 0) {
-                            unsigned b = (unsigned)__builtin_ctzll(mask);
-                            mask &= mask - 1;
-                            size_t idx = base_w + b;
-                            if (idx >= payload_words) break;
-                            uintptr_t val = fields[idx];
-                            if (val != 0) {
-                                try_mark_ptr_parallel(val, stack, &sp, cap, &local_nurs_bytes, &local_nurs_objs);
-                            }
+                    GC_FOR_EACH_TYPEDESC_RANGE(desc, payload_words, 0u, payload_words, idx, {
+                        uintptr_t val = fields[idx];
+                        if (val != 0) {
+                            try_mark_ptr_parallel(val, stack, &sp, cap, &local_nurs_bytes, &local_nurs_objs);
                         }
-                    }
+                    });
                 }
             } else {
                 size_t payload_words = (large_words != 0) ? large_words : Get_payload_words_hdr(hdr_val);
@@ -3591,21 +3664,12 @@ static void pmark_drain_worker_minor(gc_mark_item_t **stack, size_t *cap)
                 const gc_type_desc_t *desc = (did > 0 && did <= _type_desc_count) ? _type_descs[did] : NULL;
                 if (desc != NULL) {
                     size_t payload_words = (large_words != 0) ? large_words : Get_payload_words_hdr(hdr_val);
-                    for (uint32_t bw = 0; bw < desc->bitmap_words; bw++) {
-                        size_t base_w = (size_t)bw * 64u;
-                        if (base_w >= payload_words) break;
-                        uint64_t mask = desc->bitmap[bw];
-                        while (mask != 0) {
-                            unsigned b = (unsigned)__builtin_ctzll(mask);
-                            mask &= mask - 1;
-                            size_t idx = base_w + b;
-                            if (idx >= payload_words) break;
-                            uintptr_t val = fields[idx];
-                            if (val != 0) {
-                                try_mark_ptr_parallel_minor(val, stack, &sp, cap, &nc);
-                            }
+                    GC_FOR_EACH_TYPEDESC_RANGE(desc, payload_words, 0u, payload_words, idx, {
+                        uintptr_t val = fields[idx];
+                        if (val != 0) {
+                            try_mark_ptr_parallel_minor(val, stack, &sp, cap, &nc);
                         }
-                    }
+                    });
                 }
             } else {
                 size_t payload_words = (large_words != 0) ? large_words : Get_payload_words_hdr(hdr_val);
@@ -3844,21 +3908,12 @@ static void pmark_run_parallel_nursery_count_locked(void)
 static inline void scan_typedesc_push(
     const gc_type_desc_t *desc, const uintptr_t *fields, size_t payload_words, size_t *sp)
 {
-    for (uint32_t bw = 0; bw < desc->bitmap_words; bw++) {
-        size_t base_w = (size_t)bw * 64u;
-        if (base_w >= payload_words) break;
-        uint64_t mask = desc->bitmap[bw];
-        while (mask != 0) {
-            unsigned b = (unsigned)__builtin_ctzll(mask);
-            mask &= mask - 1;
-            size_t idx = base_w + b;
-            if (idx >= payload_words) break;
-            uintptr_t val = fields[idx];
-            if (val != 0) {
-                try_mark_ptr_push(val, sp);
-            }
+    GC_FOR_EACH_TYPEDESC_RANGE(desc, payload_words, 0u, payload_words, idx, {
+        uintptr_t val = fields[idx];
+        if (val != 0) {
+            try_mark_ptr_push(val, sp);
         }
-    }
+    });
 }
 
 static inline void scan_fields_push(
@@ -3964,18 +4019,11 @@ static void scan_object_children_only(uintptr_t payload_ptr)
                 size_t wstart = c * GC_CARD_WORDS;
                 if (wstart >= payload_words) break;
                 if (tdesc != NULL) {
-                    /* 1 card (512 B = 64 words) maps 1:1 to 1 uint64_t bitmap word */
-                    if (c < tdesc->bitmap_words) {
-                        uint64_t mask = tdesc->bitmap[c];
-                        while (mask != 0) {
-                            unsigned b = (unsigned)__builtin_ctzll(mask);
-                            mask &= mask - 1;
-                            size_t idx = wstart + b;
-                            if (idx >= payload_words) break;
-                            uintptr_t val = fields[idx];
-                            if (val != 0) try_mark_ptr_push(val, &sp);
-                        }
-                    }
+                    size_t wend = wstart + GC_CARD_WORDS;
+                    GC_FOR_EACH_TYPEDESC_RANGE(tdesc, payload_words, wstart, wend, idx, {
+                        uintptr_t val = fields[idx];
+                        if (val != 0) try_mark_ptr_push(val, &sp);
+                    });
                 } else {
                     size_t wend = wstart + GC_CARD_WORDS;
                     if (wend > payload_words) wend = payload_words;
@@ -4384,39 +4432,30 @@ static void verify_old_object_locked(uintptr_t hdr_addr, size_t large_words, con
         const gc_type_desc_t *desc = (did > 0 && did <= _type_desc_count) ? _type_descs[did] : NULL;
         if (desc != NULL) {
             size_t payload_words = (large_words != 0) ? large_words : Get_payload_words_hdr(hdr);
-            for (uint32_t bw = 0; bw < desc->bitmap_words; bw++) {
-                size_t base_w = (size_t)bw * 64u;
-                if (base_w >= payload_words) break;
-                uint64_t mask = desc->bitmap[bw];
-                while (mask != 0) {
-                    unsigned b = (unsigned)__builtin_ctzll(mask);
-                    mask &= mask - 1;
-                    size_t i = base_w + b;
-                    if (i >= payload_words) break;
-                    uintptr_t val = fields[i];
-                    if (is_young_heap_obj_locked(val, &target_region)) {
-                        bool covered = Is_remembered_hdr(hdr) && is_in_remsets_locked(payload_ptr);
-                        if (!covered && Is_large_card_hdr(hdr)) {
-                            gc_large_t *lo = (gc_large_t *)(payload_ptr - GC_LARGE_HDR_OFFSET);
-                            size_t cidx = (i * WORD_SIZE) >> GC_CARD_SHIFT;
-                            bool card_dirty = (lo->card_all_dirty != 0)
-                                           || (lo->cards != NULL && cidx < lo->card_count && lo->cards[cidx] != 0);
-                            covered = (lo->card_queued != 0 && card_dirty && is_in_remsets_locked(payload_ptr));
-                        }
-                        if (!covered) {
-                            fprintf(stderr,
-                                    "GC WRITE-BARRIER VIOLATION (shadow verifier, typedesc=%u, minor #%zu, major #%zu):\n"
-                                    "  old object : %p (region=%s, hdr=0x%016llx)\n"
-                                    "  field slot : word %zu (byte offset +%zu)\n"
-                                    "  young ptr  : %p (region=%s)\n",
-                                    did, _minor_collections, _major_collections,
-                                    (void *)payload_ptr, obj_region, (unsigned long long)hdr,
-                                    i, i * WORD_SIZE, (void *)val, target_region);
-                            abort();
-                        }
+            GC_FOR_EACH_TYPEDESC_RANGE(desc, payload_words, 0u, payload_words, i, {
+                uintptr_t val = fields[i];
+                if (is_young_heap_obj_locked(val, &target_region)) {
+                    bool covered = Is_remembered_hdr(hdr) && is_in_remsets_locked(payload_ptr);
+                    if (!covered && Is_large_card_hdr(hdr)) {
+                        gc_large_t *lo = (gc_large_t *)(payload_ptr - GC_LARGE_HDR_OFFSET);
+                        size_t cidx = (i * WORD_SIZE) >> GC_CARD_SHIFT;
+                        bool card_dirty = (lo->card_all_dirty != 0)
+                                       || (lo->cards != NULL && cidx < lo->card_count && lo->cards[cidx] != 0);
+                        covered = (lo->card_queued != 0 && card_dirty && is_in_remsets_locked(payload_ptr));
+                    }
+                    if (!covered) {
+                        fprintf(stderr,
+                                "GC WRITE-BARRIER VIOLATION (shadow verifier, typedesc=%u, minor #%zu, major #%zu):\n"
+                                "  old object : %p (region=%s, hdr=0x%016llx)\n"
+                                "  field slot : word %zu (byte offset +%zu)\n"
+                                "  young ptr  : %p (region=%s)\n",
+                                did, _minor_collections, _major_collections,
+                                (void *)payload_ptr, obj_region, (unsigned long long)hdr,
+                                i, i * WORD_SIZE, (void *)val, target_region);
+                        abort();
                     }
                 }
-            }
+            });
         }
     } else {
         size_t payload_words = (large_words != 0) ? large_words : Get_payload_words_hdr(hdr);

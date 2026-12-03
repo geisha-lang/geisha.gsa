@@ -854,6 +854,61 @@ def emitWideTypeDescGlobal(mctx: ModEmitCtx, bmap: MutArray Int64, bwords: Int):
     }
 }
 
+def emitArrayTypeDescGlobal(mctx: ModEmitCtx, elemTy: Type): Option String = {
+    let (elemSz, _) = typeSizeAndAlignFor(elemTy, mctx.mcPtrSize);
+    if (elemSz <= 0 || (elemSz & 7) != 0) None
+    else {
+        let strideWords = elemSz / 8;
+        if (strideWords <= 0 || strideWords > 2147483647) None
+        else {
+            let bwords = (strideWords + 63) / 64;
+            let bmap: MutArray Int64 = arrayNewZeroed(bwords);
+            let ok = accumWidePtrType(elemTy, 0, bmap, bwords);
+            if (!ok || !any(bmap, w -> w != 0)) None
+            else {
+                let keyBuf = bufNew();
+                bufPushStr(keyBuf, "arr_tdesc:" + intToStr(strideWords));
+                let i = cell 0;
+                while (@i < bwords) {
+                    let idx = @i;
+                    bufPushStr(keyBuf, ":" + intToStr(arrayGet(bmap, idx)));
+                    i <- idx + 1
+                };
+                let key = bufToString(keyBuf);
+                match mapGet(mctx.mcConstPool, key) {
+                    Some(sym) -> Some(sym),
+                    None -> {
+                        let id = @mctx.mcStrCnt;
+                        mctx.mcStrCnt <- id + 1;
+                        let sym = "@.tdesc.arr." + intToStr(id);
+                        let bwStr = intToStr(bwords);
+                        // High bit (GC_TDESC_ARRAY_FLAG = 0x80000000) encoded as signed i32:
+                        // strideWords - 2147483648 == (int32_t)(0x80000000u | strideWords).
+                        let flagStride = intToStr(strideWords - 2147483648);
+                        bufPushStr(mctx.mcStrDecls, sym + " = private global { i32, i32, [" + bwStr + " x i64] } { i32 0, i32 " + flagStride + ", [" + bwStr + " x i64] [");
+                        let j = cell 0;
+                        while (@j < bwords) {
+                            let jj = @j;
+                            if (jj > 0) bufPushStr(mctx.mcStrDecls, ", ");
+                            bufPushStr(mctx.mcStrDecls, "i64 " + intToStr(arrayGet(bmap, jj)));
+                            j <- jj + 1
+                        };
+                        bufPushStr(mctx.mcStrDecls, "] }, align 8\n");
+                        mapInsert(mctx.mcConstPool, key, sym);
+                        Some(sym)
+                    },
+                }
+            }
+        }
+    }
+}
+
+pub def emitGcArrayAlloc(mctx: ModEmitCtx, fctx: FnEmitCtx, elemTy: Type, totalBytes: String): String =
+    match emitArrayTypeDescGlobal(mctx, elemTy) {
+        Some(sym) -> emitAssign(fctx, "call ptr @gc_alloc_typed_array(i64 " + totalBytes + ", ptr " + sym + ")"),
+        None -> emitAssign(fctx, "call ptr @gc_alloc(i64 " + totalBytes + ")"),
+    }
+
 def emitWideGcAllocOrFallback(mctx: ModEmitCtx, fctx: FnEmitCtx, byteSz: Int, bmap: MutArray Int64, bwords: Int, ok: Bool): String =
     if (!ok || bwords <= 0) emitAssign(fctx, "call ptr @gc_alloc(i64 " + intToStr(byteSz) + ")")
     else if (!any(bmap, w -> w != 0)) {
@@ -2944,8 +2999,10 @@ pub def emitArrayAllocation(
     mctx: ModEmitCtx, fctx: FnEmitCtx, storage: BindingStorage, elemTy: Type,
     length: String, totalBytes: String, gcAllocator: String
 ): LoweredBytes =
-    if (!isScopedStorage(storage) || isNoscanElemType(elemTy)) {
+    if (isNoscanElemType(elemTy)) {
         emitAtomicBytes(fctx, storage, totalBytes, gcAllocator)
+    } else if (!isScopedStorage(storage)) {
+        unmanagedBytes(emitGcArrayAlloc(mctx, fctx, elemTy, totalBytes))
     } else match nativeScopedArrayLayout(elemTy) {
         Some(layout) -> {
             let count = listLen(layout.salPointerOffsets);
@@ -2953,7 +3010,7 @@ pub def emitArrayAllocation(
             let ptr = emitRegisteredArray(fctx, layout.salStride, length, offsets, count);
             LoweredBytes { lbPtr: ptr, lbReleaseCond: Some("true") }
         },
-        None -> emitAtomicBytes(fctx, GcStorage, totalBytes, gcAllocator),
+        None -> unmanagedBytes(emitGcArrayAlloc(mctx, fctx, elemTy, totalBytes)),
     }
 
 
@@ -3038,6 +3095,7 @@ def nativeRuntimeDeclares(): List (String, String) = [
         ("gc_host_leave", "declare void @gc_host_leave(i64) nounwind"),
         ("gc_alloc_masked", "declare noalias nonnull ptr @gc_alloc_masked(i64, i64) nounwind"),
         ("gc_alloc_typed", "declare noalias nonnull ptr @gc_alloc_typed(i64, ptr) nounwind"),
+        ("gc_alloc_typed_array", "declare noalias nonnull ptr @gc_alloc_typed_array(i64, ptr) nounwind"),
         ("gc_write_barrier", "declare void @gc_write_barrier(ptr) cold nounwind"),
         ("gc_write_barrier_slot", "declare void @gc_write_barrier_slot(ptr, ptr, i64) cold nounwind"),
         ("gc_safepoint_slow", "declare void @gc_safepoint_slow() cold nounwind"),
