@@ -22,7 +22,7 @@ use codegen.ir.{
     ensureCCallbackTrampoline,
     appendBlock, setInsertBlock, blockLabel,
     emitLine, emitTermLine, emitAssign, emitEntryAlloca,
-    emitBr, emitCondBr, emitGep, emitLoad, emitStore, ensureLlvmIntrinsicDecl,
+    emitBr, emitCondBr, emitGep, emitLoad, emitStore, emitAtomicPtrSafeStore, ensureLlvmIntrinsicDecl,
     lookupVarSlot, emitInlineWriteBarrier, emitInlineSlotWriteBarrier,
     boxSidraValue, unboxSidraValue, emitNullableBoxToPair,
     emitClosureFnSlot, emitClosureFvsPtr,
@@ -960,9 +960,17 @@ pub def tryEmitIntrinsic(
         let cellPtr = (hooks.behEmitTerm)(mctx, fctx, a0, locals, false);
         let newVal = (hooks.behEmitTerm)(mctx, fctx, a1, locals, false);
         let valTy = schemeBody(a1.tscm);
+        let isStackCell = match a0.tnode {
+            TmVar(vn) -> isStackAlloc(mctx.mcEscape, fctx.fcName, vn) || isContainerCell(fctx, vn),
+            _ -> false,
+        };
         let owned = match a0.tnode { TmVar(name) -> isOwnedCell(fctx, name), _ -> false };
         let old = if (owned) Some(loadOwnedBuffer(fctx, cellPtr)) else None;
-        emitStore(fctx, getValLlvmType(valTy), newVal, cellPtr);
+        if (isStackCell) {
+            emitStore(fctx, getValLlvmType(valTy), newVal, cellPtr)
+        } else {
+            emitAtomicPtrSafeStore(fctx, valTy, getValLlvmType(valTy), newVal, cellPtr)
+        };
         match old {
             Some(alloc) -> {
                 let flag = match a1.tnode {
@@ -976,10 +984,6 @@ pub def tryEmitIntrinsic(
                 emitScopeRelease(mctx, fctx, alloc, valTy)
             },
             None -> (),
-        };
-        let isStackCell = match a0.tnode {
-            TmVar(vn) -> isStackAlloc(mctx.mcEscape, fctx.fcName, vn) || isContainerCell(fctx, vn),
-            _ -> false,
         };
         if (!isStackCell && !isNoscanElemType(valTy)) {
             emitInlineWriteBarrier(fctx, cellPtr)
@@ -995,7 +999,7 @@ pub def tryEmitIntrinsic(
         };
         let elemLlvm = getValLlvmType(elemTy);
         let slotPtr = emitArraySlotPtr(fctx, arrPtr, idx32, elemLlvm, "arr.clr_ok", false);
-        emitStore(fctx, elemLlvm, llvmZeroValForType(mctx, elemTy), slotPtr);
+        emitAtomicPtrSafeStore(fctx, elemTy, elemLlvm, llvmZeroValForType(mctx, elemTy), slotPtr);
         Some("0")
     } else if (name == "arrayLen" || name == "immArrayLen") {
         let arrPtr = (hooks.behEmitTerm)(mctx, fctx, nthArgTerm(args, 0), locals, false);
@@ -1051,7 +1055,7 @@ pub def tryEmitIntrinsic(
         let valTy = schemeBody(a2.tscm);
         let elemLlvm = getValLlvmType(valTy);
         let slotPtr = emitArraySlotPtr(fctx, arrPtr, idx64, elemLlvm, "arr.set_ok", true);
-        emitStore(fctx, elemLlvm, newVal, slotPtr);
+        emitAtomicPtrSafeStore(fctx, valTy, elemLlvm, newVal, slotPtr);
         if (!isNoscanElemType(valTy)) {
             let (rawSz, _) = typeSizeAndAlignFor(valTy, mctx.mcPtrSize);
             let elemBytes = if (rawSz < 8) 8 else rawSz;

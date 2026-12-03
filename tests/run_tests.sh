@@ -15865,7 +15865,7 @@ for fn in clearLayerGrow clearTreeA clearTreeB clearHkCarrier clearHkOption; do
         exit 1
     fi
 done
-if ! awk '/^define internal .*@.*vecPop.*LayerNull/,/^}/' "$TMP_DIR/t67_bzero.ll" | grep -q 'store ptr null'; then
+if ! awk '/^define internal .*@.*vecPop.*LayerNull/,/^}/' "$TMP_DIR/t67_bzero.ll" | grep -q 'store atomic ptr null'; then
     echo "FAIL [t67_boxed_zero_init_ir_layer_null]: expected vecPop(Vec (LayerNull Int)) to clear slot with null (nullable boxed EmptyNull)" >&2
     exit 1
 fi
@@ -15874,7 +15874,7 @@ if ! awk '/^define internal .*@.*vecPop.*EnvGrow/,/^}/' "$TMP_DIR/t67_bzero.ll" 
     exit 1
 fi
 # Verify __arrayClearSlot inside monomorphized vecPop uses exact defaults (null for nullable boxed Option Six, @.adt.zero.* for RevSix)
-if ! awk '/^define internal .*@.*vecPop_.*\$B\$Six\$E"/,/^}/' "$TMP_DIR/t67_bzero.ll" | grep -q 'store ptr null'; then
+if ! awk '/^define internal .*@.*vecPop_.*\$B\$Six\$E"/,/^}/' "$TMP_DIR/t67_bzero.ll" | grep -q 'store atomic ptr null'; then
     echo "FAIL [t67_boxed_zero_init_ir_vecpop_optsix]: expected vecPop(Vec (Option Six)) to clear slot with null (nullable boxed None)" >&2
     exit 1
 fi

@@ -78,6 +78,7 @@ size_t gc_major_collection_count(void);
 size_t gc_heap_live_bytes(void);
 size_t gc_wb_verify_count(void);
 size_t gc_inc_mark_slice_count(void);
+size_t gc_conc_mark_cycle_count(void);
 size_t gc_parallel_minor_mark_count(void);
 size_t gc_parallel_minor_sweep_count(void);
 size_t gc_evac_nurseries_reclaimed(void);

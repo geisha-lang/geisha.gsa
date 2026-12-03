@@ -1860,6 +1860,239 @@ static void run_tsan_parallel_evacuation(void)
     puts("GC_TSAN_PARALLEL_EVAC_OK");
 }
 
+typedef struct {
+    uintptr_t *slab_holder;
+    uintptr_t *large_typed_arr;
+    size_t large_elems;
+    size_t tid;
+} tsan_conc_mark_arg_t;
+
+static void *tsan_conc_mark_worker(void *arg)
+{
+    volatile int stack_anchor = 0;
+    gc_thread_attach((void *)&stack_anchor);
+    tsan_conc_mark_arg_t *w = (tsan_conc_mark_arg_t *)arg;
+
+    for (size_t r = 0; r < 24; ++r) {
+        /* Allocate young nursery & slab garbage to trigger concurrent mark start,
+         * periodic mutator assist, and budget-limit assist-until-done pacing. */
+        for (size_t g = 0; g < 1600; ++g) {
+            uintptr_t *dead = (uintptr_t *)gc_alloc_masked(160, 0x1ULL);
+            dead[0] = 0;
+            dead[1] = g ^ (w->tid << 16) ^ r;
+        }
+        /* Allocate a medium slab garbage object to hit acquire_page_for_class_locked assist,
+         * plus a temporary 16 KiB large object so automatic Major GCs (and concurrent mark
+         * cycles) trigger repeatedly while mutators are active. */
+        uintptr_t *slab_dead = (uintptr_t *)gc_alloc_masked(1024, 0x1ULL);
+        slab_dead[0] = 0;
+        slab_dead[1] = 0x51AB0000ULL + r;
+        for (size_t lg = 0; lg < 8; ++lg) {
+            uintptr_t *large_dead = (uintptr_t *)gc_alloc_atomic(16u * 1024u);
+            large_dead[0] = 0x1A860000ULL + (w->tid << 12) + r * 8u + lg;
+        }
+
+        /* Prepend a live masked nursery node onto this thread's old slab holder slot
+         * using relaxed atomic store + write barrier (exact Sidra codegen contract). */
+        uintptr_t *node = (uintptr_t *)gc_alloc_masked(32, 0x3ULL);
+        uintptr_t prev = __atomic_load_n(&w->slab_holder[w->tid], __ATOMIC_RELAXED);
+        /* Every 4th round also attach a conservative (unmasked) heap object as child[1] */
+        uintptr_t cons_child = 0;
+        if ((r & 3u) == 0u) {
+            uintptr_t *cobj = (uintptr_t *)gc_alloc(32);
+            uintptr_t *leaf = (uintptr_t *)gc_alloc_masked(24, 0ULL);
+            leaf[0] = 0xC0050000ULL + (w->tid << 12) + r;
+            cobj[0] = (uintptr_t)leaf;
+            cobj[1] = 0xC05E0000ULL + (w->tid << 12) + r;
+            cons_child = (uintptr_t)cobj;
+        }
+        node[0] = prev;
+        node[1] = cons_child;
+        node[2] = 0x66000000ULL + (w->tid << 12) + r;
+        __atomic_store_n(&w->slab_holder[w->tid], (uintptr_t)node, __ATOMIC_RELAXED);
+        gc_write_barrier(w->slab_holder);
+
+        /* Mutate this thread's disjoint stripe of the old large typed array (stride=3, ptr at +1) */
+        size_t idx = (w->tid - 1u) * 64u + (r % 64u);
+        assert(idx < w->large_elems);
+        uintptr_t *elem = (uintptr_t *)gc_alloc_masked(24, 0ULL);
+        elem[0] = 0xA8800000ULL + (w->tid << 12) + r;
+        size_t slot = 1u + idx * 3u + 1u;
+        __atomic_store_n(&w->large_typed_arr[slot], (uintptr_t)elem, __ATOMIC_RELAXED);
+        gc_write_barrier_slot(w->large_typed_arr, &w->large_typed_arr[slot], sizeof(uintptr_t));
+    }
+
+    gc_thread_detach();
+    return NULL;
+}
+
+static void run_tsan_concurrent_tricolor_mark(void)
+{
+    volatile int stack_anchor = 0;
+    gc_init_with_stack(65536, (void *)&stack_anchor);
+    gc_enable_generational();
+    gc_set_thresholds(64u * 1024u * 1024u, 128u * 1024u * 1024u);
+
+    /* 1. Build a rich Old-generation graph across nurseries, slabs, and large typed arrays */
+    uintptr_t *slab_holder = (uintptr_t *)gc_alloc_masked(1024, 0x3FULL);
+    for (size_t i = 0; i < 6; ++i) slab_holder[i] = 0;
+    int64_t h_slab = gc_handle_new(slab_holder);
+
+    const size_t N_LARGE = 512u;
+    uintptr_t *large_arr = (uintptr_t *)gc_alloc_typed_array(
+        (1u + N_LARGE * 3u) * sizeof(uintptr_t), (gc_type_desc_t *)&g_arr_stride3_mid_desc);
+    large_arr[0] = (uintptr_t)N_LARGE;
+    for (size_t i = 0; i < N_LARGE; ++i) {
+        large_arr[1u + i * 3u + 0u] = 0x10000000ULL + i;
+        uintptr_t *init_leaf = (uintptr_t *)gc_alloc_masked(24, 0ULL);
+        init_leaf[0] = 0x20000000ULL + i;
+        large_arr[1u + i * 3u + 1u] = (uintptr_t)init_leaf;
+        large_arr[1u + i * 3u + 2u] = 0x30000000ULL + i;
+    }
+    int64_t h_large = gc_handle_new(large_arr);
+
+    /* Old nursery chain (~24,000 nodes -> >1.5 MiB scannable old graph) */
+    uintptr_t old_chain = 0;
+    for (size_t i = 0; i < 24000u; ++i) {
+        uintptr_t *n = (uintptr_t *)gc_alloc_masked(64, 0x1ULL);
+        n[0] = old_chain;
+        n[1] = 0x44000000ULL + i;
+        old_chain = (uintptr_t)n;
+    }
+    slab_holder[0] = old_chain;
+    gc_write_barrier(slab_holder);
+
+    /* Promote base graph to Old */
+    gc_collect_major();
+
+    /* Attach pre-existing young (HEADER_OLD_BIT==0) + conservative subgraphs into slab_holder[4..5]
+     * so Initial Mark encounters them and defers them to _cmark_deferred for Final Remark! */
+    uintptr_t young_chain = 0;
+    for (size_t i = 0; i < 128u; ++i) {
+        uintptr_t *yn = (uintptr_t *)gc_alloc_masked(32, 0x1ULL);
+        yn[0] = young_chain;
+        yn[1] = 0x55000000ULL + i;
+        young_chain = (uintptr_t)yn;
+    }
+    __atomic_store_n(&slab_holder[4], young_chain, __ATOMIC_RELAXED);
+    uintptr_t *cons_root = (uintptr_t *)gc_alloc(32);
+    uintptr_t *cons_leaf = (uintptr_t *)gc_alloc_masked(24, 0ULL);
+    cons_leaf[0] = 0x5C00CAFEULL;
+    cons_root[0] = (uintptr_t)cons_leaf;
+    cons_root[1] = 0x5C00BEEFULL;
+    __atomic_store_n(&slab_holder[5], (uintptr_t)cons_root, __ATOMIC_RELAXED);
+    gc_write_barrier(slab_holder);
+
+    /* 2. Lower thresholds and soft memory limit so automatic concurrent Major Mark cycles
+     * trigger repeatedly while all 3 workers + main mutate and allocate concurrently. */
+    gc_set_thresholds(512u * 1024u, 1024u * 1024u);
+    gc_set_mem_limit(4u * 1024u * 1024u);
+
+    pthread_t thrs[3];
+    tsan_conc_mark_arg_t args[3];
+    for (size_t t = 0; t < 3; ++t) {
+        args[t].slab_holder = slab_holder;
+        args[t].large_typed_arr = large_arr;
+        args[t].large_elems = N_LARGE;
+        args[t].tid = t + 1u;
+        assert(pthread_create(&thrs[t], NULL, tsan_conc_mark_worker, &args[t]) == 0);
+    }
+
+    /* Main thread allocates concurrently, then exercises force_major interruption mid-flight */
+    for (size_t round = 0; round < 12; ++round) {
+        for (size_t g = 0; g < 1200; ++g) {
+            uintptr_t *dead = (uintptr_t *)gc_alloc_masked(160, 0ULL);
+            dead[0] = g ^ round;
+        }
+        if (round == 5) {
+            gc_collect_major();
+        }
+    }
+
+    jmp_buf join_regs;
+    setjmp(join_regs);
+    gc_enter_blocking(&join_regs);
+    for (size_t t = 0; t < 3; ++t) {
+        assert(pthread_join(thrs[t], NULL) == 0);
+    }
+    gc_leave_blocking();
+
+    /* Drive additional allocations so at least 4 full concurrent mark cycles complete */
+    for (size_t round = 0; round < 128 && gc_conc_mark_cycle_count() < 4u; ++round) {
+        for (size_t g = 0; g < 800; ++g) {
+            uintptr_t *dead = (uintptr_t *)gc_alloc_masked(160, 0ULL);
+            dead[0] = g ^ (round << 8);
+        }
+        for (size_t lg = 0; lg < 16; ++lg) {
+            uintptr_t *large_dead = (uintptr_t *)gc_alloc_atomic(32u * 1024u);
+            large_dead[0] = 0x2A860000ULL + (round << 8) + lg;
+        }
+    }
+
+    assert(gc_conc_mark_cycle_count() >= 4u);
+
+    /* 3. Verify 100% integrity of every retained object & edge */
+    uintptr_t cur = slab_holder[0];
+    size_t cnt = 0;
+    while (cur != 0) {
+        uintptr_t *n = (uintptr_t *)cur;
+        assert(n[1] == 0x44000000ULL + (23999u - cnt));
+        cur = n[0];
+        cnt++;
+    }
+    assert(cnt == 24000u);
+
+    cur = slab_holder[4];
+    cnt = 0;
+    while (cur != 0) {
+        uintptr_t *n = (uintptr_t *)cur;
+        assert(n[1] == 0x55000000ULL + (127u - cnt));
+        cur = n[0];
+        cnt++;
+    }
+    assert(cnt == 128u);
+
+    uintptr_t *cr = (uintptr_t *)slab_holder[5];
+    assert(cr != NULL && cr[1] == 0x5C00BEEFULL);
+    assert(((uintptr_t *)cr[0])[0] == 0x5C00CAFEULL);
+
+    for (size_t t = 1; t <= 3; ++t) {
+        cur = slab_holder[t];
+        cnt = 0;
+        while (cur != 0) {
+            uintptr_t *n = (uintptr_t *)cur;
+            size_t r = 23u - cnt;
+            assert(n[2] == 0x66000000ULL + (t << 12) + r);
+            if ((r & 3u) == 0u) {
+                uintptr_t *cobj = (uintptr_t *)n[1];
+                assert(cobj != NULL && cobj[1] == 0xC05E0000ULL + (t << 12) + r);
+                assert(((uintptr_t *)cobj[0])[0] == 0xC0050000ULL + (t << 12) + r);
+            } else {
+                assert(n[1] == 0);
+            }
+            cur = n[0];
+            cnt++;
+        }
+        assert(cnt == 24u);
+    }
+
+    for (size_t t = 1; t <= 3; ++t) {
+        for (size_t r = 0; r < 24; ++r) {
+            size_t idx = (t - 1u) * 64u + r;
+            uintptr_t *elem = (uintptr_t *)large_arr[1u + idx * 3u + 1u];
+            assert(elem != NULL && elem[0] == 0xA8800000ULL + (t << 12) + r);
+        }
+    }
+    for (size_t i = 192u; i < N_LARGE; ++i) {
+        uintptr_t *leaf = (uintptr_t *)large_arr[1u + i * 3u + 1u];
+        assert(leaf != NULL && leaf[0] == 0x20000000ULL + i);
+    }
+
+    gc_handle_free(h_large);
+    gc_handle_free(h_slab);
+    puts("GC_TSAN_CONC_MARK_OK");
+}
+
 int main(int argc, char **argv)
 {
     if (argc > 1 && strcmp(argv[1], "--tsan-inc") == 0) {
@@ -1872,6 +2105,10 @@ int main(int argc, char **argv)
     }
     if (argc > 1 && strcmp(argv[1], "--tsan-evac") == 0) {
         run_tsan_parallel_evacuation();
+        return 0;
+    }
+    if (argc > 1 && strcmp(argv[1], "--tsan-conc-mark") == 0) {
+        run_tsan_concurrent_tricolor_mark();
         return 0;
     }
     run_expect_wb_violation("wb_masked_old_nursery", "mask=0x0000000002", violate_masked_old_nursery);
