@@ -15170,9 +15170,23 @@ PASS=$((PASS + 1))
 # 67. Stage 4: `TkCell` prefix keyword, `let...in`/`in` removal, contextual `forall`, single-position tuple deriving & removed builtins
 cat > "$TMP_DIR/t67_stage4_pos.gsa" << 'EOF'
 use std.str.intToStr
-use std.simd.{U8x16, simdLoadStrTail, reduceAdd}
+use std.simd.{U8x16, strSpan, simdLoadStrTail, simdLoadSpanTail, reduceAdd}
 
 data Tok(Int) : Eq
+
+def keepHkt(x: forall a): forall a = x
+def keepHktList(x: forall (List a)): forall (List a) = x
+def keepFirstOrder(x: forall): forall
+    requires true
+= x
+
+def okForallArrow(x: Int): Int
+    requires forall (i: Int) -> i == i
+= x
+
+def okExistsArrow(x: Int): Int
+    requires exists (i: Int) -> i == x
+= x
 
 def main(): Void = {
     let in = 12;
@@ -15182,30 +15196,113 @@ def main(): Void = {
     let c3 = cell 100;
     c1 <- @c1 + 1;
     let eqOk = if (Tok(1) == Tok(1) && !(Tok(1) == Tok(2))) 1 else 0;
-    let tailV: U8x16 = simdLoadStrTail("ABC", 0, 3);
-    let tailSum = reduceAdd(tailV);
-    printLn(intToStr(@c1) + "|" + intToStr(@c2) + "|" + intToStr(@c3) + "|" + intToStr(eqOk) + "|" + intToStr(tailSum))
+    let s17 = "0123456789ABCDEFG";
+    let v0: U8x16 = simdLoadStrTail(s17, 17, 0);
+    let v2: U8x16 = simdLoadStrTail(s17, 15, 2);
+    let v16: U8x16 = simdLoadStrTail(s17, 1, 16);
+    let sp = strSpan(s17);
+    let sp2: U8x16 = simdLoadSpanTail(sp, 15);
+    let hktOk = match keepHkt(Some(1)) { Some(n) -> n, None -> 0 }
+        + match keepHktList(Some([2])) { Some(_) -> 1, None -> 0 }
+        + keepFirstOrder(3)
+        + okForallArrow(0) + okExistsArrow(0);
+    printLn(
+        intToStr(@c1) + "|" + intToStr(@c2) + "|" + intToStr(@c3) + "|" + intToStr(eqOk) + "|"
+        + intToStr(reduceAdd(v0)) + "|" + intToStr(reduceAdd(v2)) + "|" + intToStr(reduceAdd(v16)) + "|"
+        + intToStr(reduceAdd(sp2)) + "|" + intToStr(hktOk)
+    )
 }
 EOF
 "$GEISHA_BIN" check "$TMP_DIR/t67_stage4_pos.gsa" >/dev/null
 "$GEISHA_BIN" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/t67_stage4_pos$EXE_EXT" "$TMP_DIR/t67_stage4_pos.gsa"
-assert_eq "stage4_pos_native" "13|30|100|1|198" "$("$TMP_DIR/t67_stage4_pos$EXE_EXT")"
+assert_eq "stage4_pos_native" "13|30|100|1|0|141|185|141|5" "$("$TMP_DIR/t67_stage4_pos$EXE_EXT")"
 if command -v node >/dev/null 2>&1; then
     "$GEISHA_BIN" --target js -o "$TMP_DIR/t67_stage4_pos.mjs" "$TMP_DIR/t67_stage4_pos.gsa"
-    assert_eq "stage4_pos_js" "13|30|100|1|198" "$(node "$TMP_DIR/t67_stage4_pos.mjs")"
+    assert_eq "stage4_pos_js" "13|30|100|1|0|141|185|141|5" "$(node "$TMP_DIR/t67_stage4_pos.mjs")"
     "$GEISHA_BIN" --target wasm-gc -o "$TMP_DIR/t67_stage4_pos_wgc.wasm" "$TMP_DIR/t67_stage4_pos.gsa"
-    assert_eq "stage4_pos_wasmgc" "13|30|100|1|198" "$(node "$TMP_DIR/t67_stage4_pos_wgc.mjs")"
+    assert_eq "stage4_pos_wasmgc" "13|30|100|1|0|141|185|141|5" "$(node "$TMP_DIR/t67_stage4_pos_wgc.mjs")"
 fi
 
-# Negative checks: `cell` as ident, `let ... in`, `data X : Eq (Int)`, quantifier dot, removed builtins, internal `__arrayClearSlot`
+# User-defined ADT named `Arena` must use traced pointer-array layout (never stale built-in noscan/Record)
+cat > "$TMP_DIR/t67_user_arena_adt.gsa" << 'EOF'
+pub data Arena {
+    Label(String),
+    Empty,
+}
+
+pub def makeArenas(n: Int): MutArray Arena = arrayNew(n, Label("ok"))
+
+def main(): Void = {
+    let localArr = arrayNew(2, Label("local"));
+    let escArr = makeArenas(2);
+    let s1 = match arrayGet(localArr, 0) { Label(s) -> s, Empty -> "" };
+    let s2 = match arrayGet(escArr, 1) { Label(s) -> s, Empty -> "" };
+    printLn(s1 + "|" + s2)
+}
+EOF
+"$GEISHA_BIN" -e --dump-core "$TMP_DIR/t67_user_arena_adt.gscore" -o "$TMP_DIR/t67_user_arena_adt.ll" "$TMP_DIR/t67_user_arena_adt.gsa"
+if grep -q "noscan-array" "$TMP_DIR/t67_user_arena_adt.gscore"; then
+    echo "FAIL [stage4_user_arena_core]: user ADT Arena emitted noscan-array instead of pointer-array" >&2
+    exit 1
+fi
+if ! awk '/define .*@makeArenas\(/,/^}/' "$TMP_DIR/t67_user_arena_adt.ll" | grep -q "@gc_alloc("; then
+    echo "FAIL [stage4_user_arena_llvm]: makeArenas should allocate via @gc_alloc, not atomic/noscan" >&2
+    exit 1
+fi
+"$GEISHA_BIN" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/t67_user_arena_adt$EXE_EXT" "$TMP_DIR/t67_user_arena_adt.gsa"
+assert_eq "stage4_user_arena_native" "local|ok" "$("$TMP_DIR/t67_user_arena_adt$EXE_EXT")"
+if command -v node >/dev/null 2>&1; then
+    "$GEISHA_BIN" --target js -o "$TMP_DIR/t67_user_arena_adt.mjs" "$TMP_DIR/t67_user_arena_adt.gsa"
+    if [ ! -f "$TMP_DIR/t67_user_arena_adt.d.ts" ] || grep -q "Record<string, unknown>" "$TMP_DIR/t67_user_arena_adt.d.ts"; then
+        echo "FAIL [stage4_user_arena_dts]: user ADT Arena missing .d.ts or leaked stale Record<string, unknown>" >&2
+        exit 1
+    fi
+    assert_eq "stage4_user_arena_js" "local|ok" "$(node "$TMP_DIR/t67_user_arena_adt.mjs")"
+fi
+PASS=$((PASS + 1))
+
+# `simdLoadStrTail` upper-bounds check must trap cleanly on out-of-bounds short and full tails across all backends
+for oob_case in "short|2|2" "full|0|16"; do
+    oob_tag="${oob_case%%|*}"
+    oob_rest="${oob_case#*|}"
+    oob_off="${oob_rest%%|*}"
+    oob_rem="${oob_rest#*|}"
+    cat > "$TMP_DIR/t67_simd_oob_${oob_tag}.gsa" << EOF
+use std.simd.{U8x16, simdLoadStrTail, reduceAdd}
+use std.str.intToStr
+def main(): Void = {
+    let v: U8x16 = simdLoadStrTail("abc", ${oob_off}, ${oob_rem});
+    printLn(intToStr(reduceAdd(v)))
+}
+EOF
+    "$GEISHA_BIN" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/t67_simd_oob_${oob_tag}$EXE_EXT" "$TMP_DIR/t67_simd_oob_${oob_tag}.gsa"
+    if "$TMP_DIR/t67_simd_oob_${oob_tag}$EXE_EXT" >/dev/null 2>&1; then
+        echo "FAIL [stage4_simd_oob_${oob_tag}_native]: expected OOB trap" >&2
+        exit 1
+    fi
+    if command -v node >/dev/null 2>&1; then
+        "$GEISHA_BIN" --target js -o "$TMP_DIR/t67_simd_oob_${oob_tag}.mjs" "$TMP_DIR/t67_simd_oob_${oob_tag}.gsa"
+        if node "$TMP_DIR/t67_simd_oob_${oob_tag}.mjs" >/dev/null 2>&1; then
+            echo "FAIL [stage4_simd_oob_${oob_tag}_js]: expected OOB trap" >&2
+            exit 1
+        fi
+        "$GEISHA_BIN" --target wasm-gc -o "$TMP_DIR/t67_simd_oob_${oob_tag}_wgc.wasm" "$TMP_DIR/t67_simd_oob_${oob_tag}.gsa"
+        if node "$TMP_DIR/t67_simd_oob_${oob_tag}_wgc.mjs" >/dev/null 2>&1; then
+            echo "FAIL [stage4_simd_oob_${oob_tag}_wgc]: expected OOB trap" >&2
+            exit 1
+        fi
+    fi
+done
+echo "PASS [stage4_simd_tail_oob]: simdLoadStrTail upper-bounds traps verified across native/js/wasmgc"
+PASS=$((PASS + 1))
+
+# Negative checks: `cell` as ident, `let ... in`, `data X : Eq (Int)`, multi-line quantifier dot, removed builtins, internal `__arrayClearSlot`
 for case_spec in \
     "cell_as_fn|def cell(x: Int): Int = x" \
     "cell_as_var|def main(): Void = { let cell = 1; () }" \
     "let_in_expr|def f(x: Int): Int = let y = x + 1 in y" \
     "let_in_block|def f(x: Int): Int = { let y = x + 1 in y }" \
     "tuple_derive_before|data Bad : Eq (Int)" \
-    "forall_dot|def f(x: Int): Int requires forall (i: Int). i == i = x" \
-    "exists_dot|def f(x: Int): Int requires exists (i: Int). i == x = x" \
     "removed_withArena|def main(): Void = { let _ = withArena(a -> 1); () }" \
     "removed_withStrPtr|def main(): Void = { let _ = withStrPtr(\"a\", p -> 1); () }" \
     "removed_floatToBits32|def main(): Void = { let _ = floatToBits32(1.0); () }" \
@@ -15217,6 +15314,27 @@ for case_spec in \
     printf '%s\n' "$c_src" > "$TMP_DIR/t67_neg_${c_name}.gsa"
     if "$GEISHA_BIN" check "$TMP_DIR/t67_neg_${c_name}.gsa" >/dev/null 2>&1; then
         echo "FAIL [stage4_neg_${c_name}]: expected compile failure for: $c_src" >&2
+        exit 1
+    fi
+done
+# Paired multi-line quantifier dot rejections (matching okForallArrow / okExistsArrow above)
+cat > "$TMP_DIR/t67_neg_forall_dot.gsa" << 'EOF'
+def badForallDot(x: Int): Int
+    requires forall (i: Int). i == i
+= x
+EOF
+cat > "$TMP_DIR/t67_neg_exists_dot.gsa" << 'EOF'
+def badExistsDot(x: Int): Int
+    requires exists (i: Int). i == x
+= x
+EOF
+for qf in t67_neg_forall_dot.gsa t67_neg_exists_dot.gsa; do
+    set +e
+    T67_Q_ERR="$("$GEISHA_BIN" check "$TMP_DIR/$qf" 2>&1)"
+    T67_Q_RC=$?
+    set -e
+    if [ "$T67_Q_RC" -eq 0 ] || ! printf '%s' "$T67_Q_ERR" | grep -q ":2:.*error\[syntax\]"; then
+        echo "FAIL [stage4_neg_${qf}]: expected dot quantifier syntax to fail on line 2 with syntax error, got rc=$T67_Q_RC: $T67_Q_ERR" >&2
         exit 1
     fi
 done

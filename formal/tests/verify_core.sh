@@ -1320,4 +1320,39 @@ EOF
 "$TMP_DIR/opt_cfnptr_array"
 "$CHECKER_BIN" "$TMP_DIR/opt_cfnptr_array.gscore"
 echo "PASS [opt_ptr_array_niche_lean]: Lean geisha-check verified MutArray (Option Ptr) null-niche & MutArray (Option (CFnPtr ...)) 16B noscan layout"
+
+# User ADT named `Arena` passes Lean CoreGeisha checker with traced pointer-array layout,
+# while retired primitive Core type atom `arena` is rejected by Lean parser/checker.
+cat > "$TMP_DIR/user_arena_adt.gsa" << 'EOF'
+data Arena {
+    Label(String),
+    Empty,
+}
+
+def main(): Void = {
+    let arr: MutArray Arena = arrayNew(2, Label("ok"));
+    let _ = match arrayGet(arr, 0) {
+        Label(_) -> 1,
+        Empty -> 0,
+    };
+    ()
+}
+EOF
+"$GEISHA_BIN" --dump-core "$TMP_DIR/user_arena_adt.gscore" -o "$TMP_DIR/user_arena_adt" "$TMP_DIR/user_arena_adt.gsa"
+"$TMP_DIR/user_arena_adt"
+"$CHECKER_BIN" "$TMP_DIR/user_arena_adt.gscore"
+
+cat > "$TMP_DIR/retired_arena_atom.gscore" << 'EOF'
+(core-module 1
+  (decls)
+  (externs)
+  (globals)
+  (defs
+    (def "f" () ((x arena)) arena (var x))))
+EOF
+if "$CHECKER_BIN" "$TMP_DIR/retired_arena_atom.gscore" >/dev/null 2>&1; then
+    echo "FAIL [retired_arena_atom]: Lean geisha-check should reject retired 'arena' Core type atom" >&2
+    exit 1
+fi
+echo "PASS [user_arena_and_retired_arena_atom]: Lean geisha-check accepts user ADT Arena and rejects retired primitive arena atom"
 echo "PASS [vcg_live_cross_verification]: geisha verify --dump-core <-> Lean geisha-check --verify-vcg cross-checked (positive + fail-closed + violated ensures/divZero/entryInv + T1 local cell + T2 Int64 shift/casts + T3 mutual-rec decreases + Z6b shadowed assume + in-place compiler kernels + mixed verified def)"

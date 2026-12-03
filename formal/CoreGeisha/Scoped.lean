@@ -14,9 +14,11 @@ and `runtime/runtime/gs_conc.c`):
    - Proves `immArray_send_iff`: `ImmArray τ` is `Send` iff `τ` is `Send`.
 
 2. **Scoped Region Semantics & `¬DanglingScopedAccess`**:
-   - Models `withArena`, `withAlloca`, `withForeignPtr`, `arenaAlloc`, `scopedRead`,
-     `scopeFrame` (popping regions on scope exit), mutable `Cell` (`NoScoped`-guarded),
-     and `$Scoped` closures capturing `ScopedPtr` / `Arena`.
+   - Models `withAlloca`, `withForeignPtr`, `scopedRead`, `scopeFrame` (popping regions on
+     scope exit), mutable `Cell` (`NoScoped`-guarded), and `$Scoped` closures capturing
+     `ScopedPtr` (plus generalized region-allocation constructors `withArena`/`arenaAlloc`
+     retained in this standalone metatheory proof; the production compiler and Core IR
+     `CoreGeisha.Syntax` expose `withForeign`/`withStack` over `ScopedPtr` without `Arena`).
    - `dangling_scoped_nonvacuous`: concrete counterexample showing an unchecked escaping
      `ScopedPtr` steps to `IsDanglingScopedAccess`.
    - `noScoped_value_has_no_regions`: any well-typed value whose type satisfies `NoScoped`

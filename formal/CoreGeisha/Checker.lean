@@ -54,7 +54,6 @@ def tyEq : Ty → Ty → Bool
   | .str, .str => true
   | .ptr, .ptr => true
   | .scopedPtr, .scopedPtr => true
-  | .arena, .arena => true
   | .foreignPtr, .foreignPtr => true
   | .atomicInt, .atomicInt => true
   | .tuple ts1, .tuple ts2 => tyListEq ts1 ts2
@@ -109,7 +108,6 @@ def tySub : Ty → Ty → Bool
   | .str, .str => true
   | .ptr, .ptr => true
   | .scopedPtr, .scopedPtr => true
-  | .arena, .arena => true
   | .foreignPtr, .foreignPtr => true
   | .atomicInt, .atomicInt => true
   | .tuple ts1, .tuple ts2 => tyListSub ts1 ts2
@@ -148,7 +146,6 @@ theorem tySub_sound {t1 t2 : Ty} (h : tySub t1 t2 = true) : TySub t1 t2 := by
   · exact .str
   · exact .ptr
   · exact .scopedPtr
-  · exact .arena
   · exact .foreignPtr
   · exact .atomicInt
   · exact .tuple (tyListSub_sound h)
@@ -188,7 +185,6 @@ def tySendInList (sendAdts : List Ident) : Ty → Bool
   | .str => true
   | .ptr => false
   | .scopedPtr => false
-  | .arena => false
   | .foreignPtr => false
   | .atomicInt => true
   | .tuple ts => tyListSendInList sendAdts ts
@@ -244,7 +240,6 @@ theorem tySendInList_sound {sendAdts : List Ident} {τ : Ty}
   | str => exact .str
   | ptr => simp [tySendInList] at h
   | scopedPtr => simp [tySendInList] at h
-  | arena => simp [tySendInList] at h
   | foreignPtr => simp [tySendInList] at h
   | atomicInt => exact .atomicInt
   | tuple ts => exact .tuple (tyListSendInList_sound h)

@@ -111,7 +111,7 @@ A block `{ s1; s2; expr }` evaluates statements separated by `;` and yields the 
 - Lambda: `(x, y) -> x + y` or `x -> x + 1`.
 - Operator sections / values: `(+)`, `(<|)` treat an infix operator as a first-class 2-argument function.
 - Error / absence propagation (`?`): `expr?` unwraps `Ok(v)` or early-returns `Err(e)` from an enclosing function returning `Result _ E`, and unwraps `Some(v)` or early-returns `None` from an enclosing function returning `Option _` (preserving strict left-to-right argument and source-written record-field evaluation order, including inside `match` guards; rejected inside `assert(...)`, `assume(...)`, and contract clauses).
-- `Cell` expression sugar: `cell e` (`cellNew(e)`; write `cell (e)` with a space so `cell(e)` remains a regular call), `@c` (`cellGet(c)`), and `c <- e` (`cellSet(c, e)`) desugar to unshadowable internal builtins and preserve exact `Cell a` types, `Send` checks, escape-analysis stack promotion, and `old(@c)` contracts.
+- `Cell` syntax: `cell` is a prefix keyword (`cell e`, `cell(e)`, `cell (e)` all construct a `Cell` with unary argument precedence), `@c` reads, and `c <- e` writes; all three desugar to unshadowable internal builtins and preserve exact `Cell a` types, `Send` checks, escape-analysis stack promotion, and `old(@c)` contracts (legacy `cellNew`/`cellGet`/`cellSet` are deprecated).
 
 ### 3.4 Data Construction & Field Projection
 - Tuple: `(a, b, c)`

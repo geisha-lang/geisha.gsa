@@ -106,7 +106,6 @@ def flattenTyWords : Ty → List Bool
   | .char => [false]
   | .ptr => [false]
   | .scopedPtr => [false]
-  | .arena => [false]
   | .simd128 _ => [false, false]
   | .simd256 _ => [false, false, false, false]
   | .tuple ts => flattenTyListWords ts
@@ -1880,7 +1879,7 @@ mutual
 /-- Exact counterpart of `isNoscanElemType` in `src/codegen.gsa`. -/
 def abiIsNoscan (adts : List AdtDef) (unboxedSet : List Ident) : Nat → Ty → Bool
   | _, .void | _, .int | _, .int64 | _, .float | _, .float32
-  | _, .char | _, .bool | _, .scopedPtr | _, .arena
+  | _, .char | _, .bool | _, .scopedPtr
   | _, .simd128 _ | _, .simd256 _ => true
   | 0, _ => false
   | fuel, .tuple es => abiIsNoscanList adts unboxedSet fuel es

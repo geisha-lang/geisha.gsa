@@ -140,7 +140,6 @@ private partial def parseTy : SExpr → Except String Ty
   | .atom "str" => .ok .str
   | .atom "ptr" => .ok .ptr
   | .atom "scoped-ptr" => .ok .scopedPtr
-  | .atom "arena" => .ok .arena
   | .atom "foreign-ptr" => .ok .foreignPtr
   | .atom "atomic-int" => .ok .atomicInt
   | .list (.atom "tuple" :: ts) => do
