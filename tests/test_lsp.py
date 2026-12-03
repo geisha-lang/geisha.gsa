@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""End-to-end JSON-RPC 2.0 stdio test suite for `geisha lsp`."""
+"""End-to-end JSON-RPC 2.0 stdio test suite for `sidra lsp`."""
 
 from __future__ import annotations
 
@@ -13,8 +13,8 @@ from pathlib import Path
 
 
 class LspClient:
-    def __init__(self, geisha_bin: str, cwd: str, extra_args: list[str] | None = None) -> None:
-        cmd = [geisha_bin, "lsp"] + (extra_args or [])
+    def __init__(self, sidra_bin: str, cwd: str, extra_args: list[str] | None = None) -> None:
+        cmd = [sidra_bin, "lsp"] + (extra_args or [])
         self.proc = subprocess.Popen(
             cmd,
             stdin=subprocess.PIPE,
@@ -51,7 +51,7 @@ class LspClient:
             if not line:
                 self._stderr_thread.join(timeout=0.5)
                 stderr_out = b"".join(self._stderr_chunks).decode("utf-8", errors="replace")
-                raise RuntimeError(f"Unexpected EOF from geisha lsp (stderr={stderr_out!r})")
+                raise RuntimeError(f"Unexpected EOF from sidra lsp (stderr={stderr_out!r})")
             decoded = line.decode("ascii").strip()
             if decoded == "":
                 if content_len is not None:
@@ -118,18 +118,18 @@ def path_to_uri(p: Path) -> str:
 
 
 def main() -> int:
-    geisha_bin = sys.argv[1] if len(sys.argv) > 1 else os.environ.get("GEISHA_BIN", "build/geisha2")
-    geisha_bin = str(Path(geisha_bin).resolve())
+    sidra_bin = sys.argv[1] if len(sys.argv) > 1 else os.environ.get("SIDRA_BIN", "build/sidra2")
+    sidra_bin = str(Path(sidra_bin).resolve())
 
     # 0. CLI argument validation: reject unknown flags & positional args immediately (no hang), accept --stdio
-    bad_flag = subprocess.run([geisha_bin, "lsp", "--bogus"], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=5)
+    bad_flag = subprocess.run([sidra_bin, "lsp", "--bogus"], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=5)
     assert bad_flag.returncode != 0 and "--bogus" in bad_flag.stderr, f"expected error on --bogus: {bad_flag}"
-    bad_pos = subprocess.run([geisha_bin, "lsp", "extra.gsa"], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=5)
-    assert bad_pos.returncode != 0 and "extra.gsa" in bad_pos.stderr, f"expected error on positional arg: {bad_pos}"
+    bad_pos = subprocess.run([sidra_bin, "lsp", "extra.sdr"], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=5)
+    assert bad_pos.returncode != 0 and "extra.sdr" in bad_pos.stderr, f"expected error on positional arg: {bad_pos}"
 
-    with tempfile.TemporaryDirectory(prefix="geisha_lsp_test_") as td:
+    with tempfile.TemporaryDirectory(prefix="sidra_lsp_test_") as td:
         root = Path(td)
-        helper_path = root / "helper.gsa"
+        helper_path = root / "helper.sdr"
         helper_src = (
             "/// A boxed integer wrapper.\n"
             "pub data Boxed {\n"
@@ -142,7 +142,7 @@ def main() -> int:
         )
         helper_path.write_text(helper_src, encoding="utf-8")
 
-        main_path = root / "main.gsa"
+        main_path = root / "main.sdr"
         main_src = (
             "use std.str.{intToStr}\n"
             "use helper.{Boxed, Wrap, Empty, doubleVal}\n"
@@ -178,7 +178,7 @@ def main() -> int:
         main_uri = path_to_uri(main_path)
         helper_uri = path_to_uri(helper_path)
 
-        client = LspClient(geisha_bin, str(root), extra_args=["--stdio"])
+        client = LspClient(sidra_bin, str(root), extra_args=["--stdio"])
 
         # 1. initialize + initialized
         init_resp = client.request("initialize", {
@@ -196,14 +196,14 @@ def main() -> int:
         assert "quickfix" in caps["codeActionProvider"]["codeActionKinds"]
         assert caps["documentSymbolProvider"] is True
         assert caps["completionProvider"]["triggerCharacters"] == ["."]
-        assert init_resp["result"]["serverInfo"]["name"] == "geisha-lsp"
+        assert init_resp["result"]["serverInfo"]["name"] == "sidra-lsp"
         client.notify("initialized", {})
 
         # 2. didOpen valid file -> 0 diagnostics
         client.notify("textDocument/didOpen", {
             "textDocument": {
                 "uri": main_uri,
-                "languageId": "geisha",
+                "languageId": "sidra",
                 "version": 1,
                 "text": main_src,
             }
@@ -302,7 +302,7 @@ def main() -> int:
         assert def_destr["result"]["uri"] == main_uri
         assert def_destr["result"]["range"]["start"] == {"line": 24, "character": 9}, f"unexpected destructured let def: {def_destr}"
 
-        # Cross-module pattern constructor `Wrap` on line 19, col 5 -> helper.gsa line 1
+        # Cross-module pattern constructor `Wrap` on line 19, col 5 -> helper.sdr line 1
         def_ctor = client.request("textDocument/definition", {
             "textDocument": {"uri": main_uri},
             "position": {"line": 19, "character": 5},
@@ -377,7 +377,7 @@ def main() -> int:
         assert not any(l.startswith("__conc") for l in intr_labels), f"stdlib-only intrinsic leaked into LSP completion: {intr_labels}"
 
         # 7. UTF-8 (CJK + 4-byte emoji surrogate pair) & CRLF position accuracy
-        crlf_path = root / "utf8_crlf.gsa"
+        crlf_path = root / "utf8_crlf.sdr"
         # Line 0: `def greet(n: Int): Int = n + 1\r\n`
         # Line 1: `def main(): Void = { let _ = "你好🚀"; let v = greet(7); () }\r\n`
         # UTF-16 columns on line 1:
@@ -388,7 +388,7 @@ def main() -> int:
         crlf_path.write_bytes(crlf_src.encode("utf-8"))
         crlf_uri = path_to_uri(crlf_path)
         client.notify("textDocument/didOpen", {
-            "textDocument": {"uri": crlf_uri, "languageId": "geisha", "version": 1, "text": crlf_src},
+            "textDocument": {"uri": crlf_uri, "languageId": "sidra", "version": 1, "text": crlf_src},
         })
         diag_crlf = client.wait_diag_for(crlf_uri)
         assert diag_crlf == [], f"unexpected CRLF diagnostics: {diag_crlf}"
@@ -412,7 +412,7 @@ def main() -> int:
             "contentChanges": [{"text": bad_src}],
         })
         diags = client.wait_diag_for(main_uri)
-        assert len(diags) == 1 and diags[0]["severity"] == 1 and diags[0]["source"] == "geisha"
+        assert len(diags) == 1 and diags[0]["severity"] == 1 and diags[0]["source"] == "sidra"
         assert diags[0]["range"]["start"]["line"] == 1
         assert "Int" in diags[0]["message"] and "String" in diags[0]["message"]
 
@@ -425,7 +425,7 @@ def main() -> int:
         assert diag_clear == []
 
         # 10. unknown method -> -32601
-        unk = client.request("geisha/nonExistentMethod", {})
+        unk = client.request("sidra/nonExistentMethod", {})
         assert unk["error"]["code"] == -32601
 
         # 11. didClose removes cached doc state (subsequent hover returns null)
@@ -437,24 +437,24 @@ def main() -> int:
         })
         assert hover_after_close["result"] is None, f"expected null hover after didClose, got: {hover_after_close}"
 
-        # 11b. Project `tests/spec.gsa` importing own package (`use demo_lib.hello`) -> 0 diagnostics, cross-file def, no geisha.lock written
+        # 11b. Project `tests/spec.sdr` importing own package (`use demo_lib.hello`) -> 0 diagnostics, cross-file def, no sidra.lock written
         proj_dir = root / "demo_lib_proj"
         (proj_dir / "src").mkdir(parents=True)
         (proj_dir / "tests").mkdir(parents=True)
-        (proj_dir / "geisha.toml").write_text('name = "demo_lib"\nversion = "0.1.0"\n', encoding="utf-8")
-        lib_path = proj_dir / "src" / "demo_lib.gsa"
+        (proj_dir / "sidra.toml").write_text('name = "demo_lib"\nversion = "0.1.0"\n', encoding="utf-8")
+        lib_path = proj_dir / "src" / "demo_lib.sdr"
         lib_path.write_text("/// Return 42.\npub def hello(): Int = 42\n", encoding="utf-8")
-        spec_path = proj_dir / "tests" / "spec.gsa"
+        spec_path = proj_dir / "tests" / "spec.sdr"
         spec_src = "use demo_lib.hello\n\ndef main(): Void = {\n    let v = hello();\n    ()\n}\n"
         spec_path.write_text(spec_src, encoding="utf-8")
         spec_uri = path_to_uri(spec_path)
         lib_uri = path_to_uri(lib_path)
         client.notify("textDocument/didOpen", {
-            "textDocument": {"uri": spec_uri, "languageId": "geisha", "version": 1, "text": spec_src},
+            "textDocument": {"uri": spec_uri, "languageId": "sidra", "version": 1, "text": spec_src},
         })
         diag_spec = client.wait_diag_for(spec_uri)
         assert diag_spec == [], f"expected 0 diagnostics for self-pkg test import, got: {diag_spec}"
-        assert not (proj_dir / "geisha.lock").exists(), "LSP must not write geisha.lock during read-only analysis"
+        assert not (proj_dir / "sidra.lock").exists(), "LSP must not write sidra.lock during read-only analysis"
         def_self = client.request("textDocument/definition", {
             "textDocument": {"uri": spec_uri},
             "position": {"line": 3, "character": 13},
@@ -464,8 +464,8 @@ def main() -> int:
         # 11c. Multi-file unsaved in-memory overlay & dependency diagnostic URI attribution
         ov_dir = root / "overlay_proj"
         ov_dir.mkdir(parents=True)
-        a_path = ov_dir / "a.gsa"
-        b_path = ov_dir / "b.gsa"
+        a_path = ov_dir / "a.sdr"
+        b_path = ov_dir / "b.sdr"
         a_disk = "pub def value(): Int = 42\n"
         b_src = "use a.value\n\ndef main(): Void = {\n    let s: String = value();\n    ()\n}\n"
         a_path.write_text(a_disk, encoding="utf-8")
@@ -474,16 +474,16 @@ def main() -> int:
         b_uri = path_to_uri(b_path)
 
         client.notify("textDocument/didOpen", {
-            "textDocument": {"uri": a_uri, "languageId": "geisha", "version": 1, "text": a_disk},
+            "textDocument": {"uri": a_uri, "languageId": "sidra", "version": 1, "text": a_disk},
         })
         assert client.wait_diag_for(a_uri) == []
         client.notify("textDocument/didOpen", {
-            "textDocument": {"uri": b_uri, "languageId": "geisha", "version": 1, "text": b_src},
+            "textDocument": {"uri": b_uri, "languageId": "sidra", "version": 1, "text": b_src},
         })
         b_diags_init = client.wait_diag_for(b_uri)
-        assert len(b_diags_init) == 1 and "Int" in b_diags_init[0]["message"], f"expected Int/String mismatch in b.gsa, got: {b_diags_init}"
+        assert len(b_diags_init) == 1 and "Int" in b_diags_init[0]["message"], f"expected Int/String mismatch in b.sdr, got: {b_diags_init}"
 
-        # Unsaved edit to a.gsa changes return type to String -> b.gsa diagnostics automatically clear!
+        # Unsaved edit to a.sdr changes return type to String -> b.sdr diagnostics automatically clear!
         client.notifications.clear()
         a_unsaved_ok = "pub def value(): String = \"ok\"\n"
         client.notify("textDocument/didChange", {
@@ -491,9 +491,9 @@ def main() -> int:
             "contentChanges": [{"text": a_unsaved_ok}],
         })
         assert client.wait_diag_for(a_uri) == []
-        assert client.wait_diag_for(b_uri) == [], "expected b.gsa diagnostics to clear using unsaved a.gsa overlay"
+        assert client.wait_diag_for(b_uri) == [], "expected b.sdr diagnostics to clear using unsaved a.sdr overlay"
 
-        # Unsaved type error in a.gsa -> error attributed to a.gsa URI, b.gsa stays clean
+        # Unsaved type error in a.sdr -> error attributed to a.sdr URI, b.sdr stays clean
         client.notifications.clear()
         a_unsaved_err = "pub def value(): String = 999\n"
         client.notify("textDocument/didChange", {
@@ -501,35 +501,35 @@ def main() -> int:
             "contentChanges": [{"text": a_unsaved_err}],
         })
         a_err_diags = client.wait_diag_for(a_uri)
-        assert len(a_err_diags) == 1 and a_err_diags[0]["range"]["start"]["line"] == 0, f"expected error on a.gsa: {a_err_diags}"
+        assert len(a_err_diags) == 1 and a_err_diags[0]["range"]["start"]["line"] == 0, f"expected error on a.sdr: {a_err_diags}"
         b_clean = client.wait_diag_for(b_uri)
-        assert b_clean == [], f"expected dependency error attributed to a.gsa rather than b.gsa, got: {b_clean}"
+        assert b_clean == [], f"expected dependency error attributed to a.sdr rather than b.sdr, got: {b_clean}"
 
         # 11d. Directory symlink project: unsaved overlay still hits canonical path & preserves client symlink URI
         real_proj = root / "real_sym_proj"
         (real_proj / "src").mkdir(parents=True)
-        (real_proj / "geisha.toml").write_text('name = "sym_proj"\nversion = "0.1.0"\n', encoding="utf-8")
-        (real_proj / "src" / "dep.gsa").write_text("pub def msg(): Int = 1\n", encoding="utf-8")
+        (real_proj / "sidra.toml").write_text('name = "sym_proj"\nversion = "0.1.0"\n', encoding="utf-8")
+        (real_proj / "src" / "dep.sdr").write_text("pub def msg(): Int = 1\n", encoding="utf-8")
         app_src = "use dep.msg\n\ndef main(): Void = {\n    let s: String = msg();\n    ()\n}\n"
-        (real_proj / "src" / "app.gsa").write_text(app_src, encoding="utf-8")
+        (real_proj / "src" / "app.sdr").write_text(app_src, encoding="utf-8")
         link_proj = root / "link_sym_proj"
         os.symlink(real_proj, link_proj)
         # Deliberately construct non-resolved symlink URIs (just like VS Code opening a symlinked folder)
-        dep_link_uri = "file://" + str(link_proj / "src" / "dep.gsa")
-        app_link_uri = "file://" + str(link_proj / "src" / "app.gsa")
+        dep_link_uri = "file://" + str(link_proj / "src" / "dep.sdr")
+        app_link_uri = "file://" + str(link_proj / "src" / "app.sdr")
 
         client.notifications.clear()
         client.notify("textDocument/didOpen", {
-            "textDocument": {"uri": dep_link_uri, "languageId": "geisha", "version": 1, "text": "pub def msg(): Int = 1\n"},
+            "textDocument": {"uri": dep_link_uri, "languageId": "sidra", "version": 1, "text": "pub def msg(): Int = 1\n"},
         })
         assert client.wait_diag_for(dep_link_uri) == []
         client.notify("textDocument/didOpen", {
-            "textDocument": {"uri": app_link_uri, "languageId": "geisha", "version": 1, "text": app_src},
+            "textDocument": {"uri": app_link_uri, "languageId": "sidra", "version": 1, "text": app_src},
         })
         app_init = client.wait_diag_for(app_link_uri)
         assert len(app_init) == 1 and "Int" in app_init[0]["message"], f"expected Int/String error via symlink, got: {app_init}"
 
-        # Unsaved edit via symlink URI updates canonical overlay -> app.gsa via symlink clears!
+        # Unsaved edit via symlink URI updates canonical overlay -> app.sdr via symlink clears!
         # Also shift `msg` to line 2 in the unsaved buffer so definition verifies BOTH symlink URI & unsaved range!
         client.notifications.clear()
         client.notify("textDocument/didChange", {
@@ -537,7 +537,7 @@ def main() -> int:
             "contentChanges": [{"text": "// shifted in unsaved buffer\n\npub def msg(): String = \"ok\"\n"}],
         })
         assert client.wait_diag_for(dep_link_uri) == []
-        assert client.wait_diag_for(app_link_uri) == [], "expected symlinked app.gsa to clear via canonicalized overlay"
+        assert client.wait_diag_for(app_link_uri) == [], "expected symlinked app.sdr to clear via canonicalized overlay"
         def_sym = client.request("textDocument/definition", {
             "textDocument": {"uri": app_link_uri},
             "position": {"line": 3, "character": 22},
@@ -546,7 +546,7 @@ def main() -> int:
         assert def_sym["result"]["uri"] == dep_link_uri, f"expected symlink URI {dep_link_uri}, got {def_sym}"
         assert def_sym["result"]["range"]["start"]["line"] == 2, f"expected unsaved buffer line 2, got {def_sym}"
 
-        # Unsaved error in symlinked dep.gsa -> diagnostic preserves client's symlink URI
+        # Unsaved error in symlinked dep.sdr -> diagnostic preserves client's symlink URI
         client.notifications.clear()
         client.notify("textDocument/didChange", {
             "textDocument": {"uri": dep_link_uri, "version": 3},
@@ -559,7 +559,7 @@ def main() -> int:
         # 11e. Scope-aware references & rename (shadowing, sibling functions, struct fields, cross-file & unsaved overlay)
         ref_dir = root / "refactor_proj"
         ref_dir.mkdir(parents=True)
-        lib_ref_path = ref_dir / "geom.gsa"
+        lib_ref_path = ref_dir / "geom.sdr"
         lib_ref_src = (
             "pub data Vec2 { x: Int, y: Int }\n"
             "pub data Other { x: Int }\n"
@@ -569,7 +569,7 @@ def main() -> int:
             "}\n"
             "pub def scale(v: Vec2, factor: Int): Int = v.x * factor + v.y\n"
         )
-        app_ref_path = ref_dir / "app.gsa"
+        app_ref_path = ref_dir / "app.sdr"
         app_ref_src = (
             "use geom.{Vec2, Other, Color, Red, Blue, scale}\n"
             "\n"
@@ -603,11 +603,11 @@ def main() -> int:
 
         client.notifications.clear()
         client.notify("textDocument/didOpen", {
-            "textDocument": {"uri": lib_ref_uri, "languageId": "geisha", "version": 1, "text": lib_ref_src},
+            "textDocument": {"uri": lib_ref_uri, "languageId": "sidra", "version": 1, "text": lib_ref_src},
         })
         assert client.wait_diag_for(lib_ref_uri) == []
         client.notify("textDocument/didOpen", {
-            "textDocument": {"uri": app_ref_uri, "languageId": "geisha", "version": 1, "text": app_ref_src},
+            "textDocument": {"uri": app_ref_uri, "languageId": "sidra", "version": 1, "text": app_ref_src},
         })
         assert client.wait_diag_for(app_ref_uri) == []
 
@@ -637,15 +637,15 @@ def main() -> int:
         inner_lines = sorted(r["range"]["start"]["line"] for r in refs_inner["result"])
         assert inner_lines == [5, 6], f"expected inner x refs on [5, 6], got {refs_inner}"
 
-        # References on Vec2.x field (line 17, col 26: `p.x`): geom.gsa decl + v.x + app.gsa Vec2{x:3} + p.x (NOT Other.x!)
+        # References on Vec2.x field (line 17, col 26: `p.x`): geom.sdr decl + v.x + app.sdr Vec2{x:3} + p.x (NOT Other.x!)
         refs_field = client.request("textDocument/references", {
             "textDocument": {"uri": app_ref_uri},
             "position": {"line": 17, "character": 26},
             "context": {"includeDeclaration": True},
         })
         field_uris_lines = sorted((r["uri"], r["range"]["start"]["line"]) for r in refs_field["result"])
-        assert (lib_ref_uri, 0) in field_uris_lines and (lib_ref_uri, 6) in field_uris_lines, f"missing geom.gsa Vec2.x refs: {field_uris_lines}"
-        assert (app_ref_uri, 15) in field_uris_lines and (app_ref_uri, 17) in field_uris_lines, f"missing app.gsa Vec2.x refs: {field_uris_lines}"
+        assert (lib_ref_uri, 0) in field_uris_lines and (lib_ref_uri, 6) in field_uris_lines, f"missing geom.sdr Vec2.x refs: {field_uris_lines}"
+        assert (app_ref_uri, 15) in field_uris_lines and (app_ref_uri, 17) in field_uris_lines, f"missing app.sdr Vec2.x refs: {field_uris_lines}"
         assert (lib_ref_uri, 1) not in field_uris_lines and (app_ref_uri, 16) not in field_uris_lines, f"Other.x leaked into Vec2.x refs: {field_uris_lines}"
 
         # prepareRename: rejects keyword `let`, accepts `scale`
@@ -676,7 +676,7 @@ def main() -> int:
         })
         assert "error" in bad_ren_id and bad_ren_id["error"]["code"] == -32602, f"expected -32602 for invalid ident rename: {bad_ren_id}"
 
-        # Cross-file rename of `scale` -> `scaleVec` across geom.gsa and app.gsa
+        # Cross-file rename of `scale` -> `scaleVec` across geom.sdr and app.sdr
         ren_scale = client.request("textDocument/rename", {
             "textDocument": {"uri": app_ref_uri},
             "position": {"line": 18, "character": 16},
@@ -685,7 +685,7 @@ def main() -> int:
         changes_scale = ren_scale["result"]["changes"]
         assert lib_ref_uri in changes_scale and app_ref_uri in changes_scale, f"expected cross-file rename edits: {changes_scale}"
         assert len(changes_scale[lib_ref_uri]) == 1 and changes_scale[lib_ref_uri][0]["newText"] == "scaleVec"
-        assert len(changes_scale[app_ref_uri]) == 2, f"expected import + call edits in app.gsa, got: {changes_scale[app_ref_uri]}"
+        assert len(changes_scale[app_ref_uri]) == 2, f"expected import + call edits in app.sdr, got: {changes_scale[app_ref_uri]}"
 
         # Cross-file rename of enum variant `Blue` -> `Cyan`
         ren_var = client.request("textDocument/rename", {
@@ -696,7 +696,7 @@ def main() -> int:
         changes_var = ren_var["result"]["changes"]
         assert lib_ref_uri in changes_var and app_ref_uri in changes_var, f"expected cross-file variant rename: {changes_var}"
 
-        # Unsaved overlay cross-file rename: add another call to `scale` in unsaved app.gsa buffer
+        # Unsaved overlay cross-file rename: add another call to `scale` in unsaved app.sdr buffer
         app_ref_unsaved = app_ref_src + "\ndef extraCall(v: Vec2): Int = scale(v, 3)\n"
         client.notify("textDocument/didChange", {
             "textDocument": {"uri": app_ref_uri, "version": 2},
@@ -708,7 +708,7 @@ def main() -> int:
             "position": {"line": 6, "character": 9},
             "newName": "scaleVec",
         })
-        assert len(ren_overlay["result"]["changes"][app_ref_uri]) == 3, f"expected 3 edits in unsaved overlay app.gsa, got: {ren_overlay}"
+        assert len(ren_overlay["result"]["changes"][app_ref_uri]) == 3, f"expected 3 edits in unsaved overlay app.sdr, got: {ren_overlay}"
 
         # 11f. Inlay Hints: inferred `let` types (skipping explicit annotations) & function call parameter names
         hints_resp = client.request("textDocument/inlayHint", {
@@ -726,15 +726,15 @@ def main() -> int:
         # 11g. Code Actions (Quick Fixes): unused var prefix `_`, missing match arm skeleton, auto-import
         qa_dir = root / "quickfix_proj"
         qa_dir.mkdir(parents=True)
-        (qa_dir / "myutil.gsa").write_text("pub def magicNum(): Int = 77\n", encoding="utf-8")
+        (qa_dir / "myutil.sdr").write_text("pub def magicNum(): Int = 77\n", encoding="utf-8")
 
         # 11g-1: Unused variable -> prefix `_`
-        unused_path = qa_dir / "unused.gsa"
+        unused_path = qa_dir / "unused.sdr"
         unused_src = "def f(): Int = {\n    let temp = 42;\n    1\n}\n"
         unused_path.write_text(unused_src, encoding="utf-8")
         unused_uri = path_to_uri(unused_path)
         client.notify("textDocument/didOpen", {
-            "textDocument": {"uri": unused_uri, "languageId": "geisha", "version": 1, "text": unused_src},
+            "textDocument": {"uri": unused_uri, "languageId": "sidra", "version": 1, "text": unused_src},
         })
         assert client.wait_diag_for(unused_uri) == []
         ca_unused = client.request("textDocument/codeAction", {
@@ -746,7 +746,7 @@ def main() -> int:
         assert any("_temp" in a["edit"]["changes"][unused_uri][0]["newText"] for a in unused_actions), f"expected _temp quickfix: {unused_actions}"
 
         # 11g-2: Missing match branch skeleton
-        match_path = qa_dir / "missing_match.gsa"
+        match_path = qa_dir / "missing_match.sdr"
         match_src = (
             "data Toggle { On, Off }\n"
             "def f(t: Toggle): Void = match t {\n"
@@ -756,7 +756,7 @@ def main() -> int:
         match_path.write_text(match_src, encoding="utf-8")
         match_uri = path_to_uri(match_path)
         client.notify("textDocument/didOpen", {
-            "textDocument": {"uri": match_uri, "languageId": "geisha", "version": 1, "text": match_src},
+            "textDocument": {"uri": match_uri, "languageId": "sidra", "version": 1, "text": match_src},
         })
         match_diags = client.wait_diag_for(match_uri)
         assert len(match_diags) == 1 and "Off" in match_diags[0]["message"], f"expected missing Off diag: {match_diags}"
@@ -769,12 +769,12 @@ def main() -> int:
         assert any("Off -> ()" in a["edit"]["changes"][match_uri][0]["newText"] for a in match_actions), f"expected missing match arm quickfix: {match_actions}"
 
         # 11g-3: Missing symbol auto-import (both builtin std.str and sibling myutil)
-        imp_path = qa_dir / "missing_imp.gsa"
+        imp_path = qa_dir / "missing_imp.sdr"
         imp_src = "def f(): String = intToStr(1)\n"
         imp_path.write_text(imp_src, encoding="utf-8")
         imp_uri = path_to_uri(imp_path)
         client.notify("textDocument/didOpen", {
-            "textDocument": {"uri": imp_uri, "languageId": "geisha", "version": 1, "text": imp_src},
+            "textDocument": {"uri": imp_uri, "languageId": "sidra", "version": 1, "text": imp_src},
         })
         imp_diags = client.wait_diag_for(imp_uri)
         assert len(imp_diags) == 1 and "intToStr" in imp_diags[0]["message"], f"expected undefined intToStr diag: {imp_diags}"
@@ -820,7 +820,7 @@ def main() -> int:
             return out
 
         # 11h-1: Variable capture rejection on rename (forward capture, reverse capture, duplicate param)
-        cap_path = qa_dir / "capture.gsa"
+        cap_path = qa_dir / "capture.sdr"
         cap_src = (
             "def f(x: Int): Int = {\n"
             "    let y = 9;\n"
@@ -831,7 +831,7 @@ def main() -> int:
         cap_path.write_text(cap_src, encoding="utf-8")
         cap_uri = path_to_uri(cap_path)
         client.notify("textDocument/didOpen", {
-            "textDocument": {"uri": cap_uri, "languageId": "geisha", "version": 1, "text": cap_src},
+            "textDocument": {"uri": cap_uri, "languageId": "sidra", "version": 1, "text": cap_src},
         })
         assert client.wait_diag_for(cap_uri) == []
         # Rename param `x` -> `y` (would be captured by `let y = 9`)
@@ -859,9 +859,9 @@ def main() -> int:
         # 11h-2: Cross-file same-named imports with explicit `as` aliases (`use a.{load as loadA}` + `use b.{load as loadB}`)
         al_dir = root / "alias_proj"
         al_dir.mkdir(parents=True)
-        ma_path = al_dir / "a.gsa"
-        mb_path = al_dir / "b.gsa"
-        mmain_path = al_dir / "main.gsa"
+        ma_path = al_dir / "a.sdr"
+        mb_path = al_dir / "b.sdr"
+        mmain_path = al_dir / "main.sdr"
         ma_src = "pub def load(): Int = 1\n"
         mb_src = "pub def load(): Int = 2\n"
         mmain_src = (
@@ -878,37 +878,37 @@ def main() -> int:
         client.notifications.clear()
         for u, t in ((ma_uri, ma_src), (mb_uri, mb_src), (mmain_uri, mmain_src)):
             client.notify("textDocument/didOpen", {
-                "textDocument": {"uri": u, "languageId": "geisha", "version": 1, "text": t},
+                "textDocument": {"uri": u, "languageId": "sidra", "version": 1, "text": t},
             })
             assert client.wait_diag_for(u) == []
 
-        # References on `a.load` must NOT include `b.gsa` or line 1 (`use b.{load as loadB}`)
+        # References on `a.load` must NOT include `b.sdr` or line 1 (`use b.{load as loadB}`)
         refs_a = client.request("textDocument/references", {
             "textDocument": {"uri": ma_uri},
             "position": {"line": 0, "character": 8},
             "context": {"includeDeclaration": True},
         })
         refs_a_uris = {r["uri"] for r in refs_a["result"]}
-        assert mb_uri not in refs_a_uris, f"b.gsa leaked into a.load references: {refs_a}"
+        assert mb_uri not in refs_a_uris, f"b.sdr leaked into a.load references: {refs_a}"
         mmain_ref_lines = sorted(r["range"]["start"]["line"] for r in refs_a["result"] if r["uri"] == mmain_uri)
-        assert mmain_ref_lines == [0, 2], f"expected a.load refs in main.gsa on lines [0, 2], got {refs_a}"
+        assert mmain_ref_lines == [0, 2], f"expected a.load refs in main.sdr on lines [0, 2], got {refs_a}"
 
-        # Rename `a.load` -> `fetchA`: only rewrites `a.gsa` and `load` in `use a.{load as loadA}`, preserving `loadA` and leaving `b` untouched!
+        # Rename `a.load` -> `fetchA`: only rewrites `a.sdr` and `load` in `use a.{load as loadA}`, preserving `loadA` and leaving `b` untouched!
         ren_a = client.request("textDocument/rename", {
             "textDocument": {"uri": ma_uri},
             "position": {"line": 0, "character": 8},
             "newName": "fetchA",
         })
         ch_a = ren_a["result"]["changes"]
-        assert mb_uri not in ch_a, f"b.gsa must not be edited when renaming a.load: {ch_a}"
+        assert mb_uri not in ch_a, f"b.sdr must not be edited when renaming a.load: {ch_a}"
         new_ma = apply_edits(ma_src, ch_a[ma_uri])
         new_mmain = apply_edits(mmain_src, ch_a[mmain_uri])
-        assert new_ma == "pub def fetchA(): Int = 1\n", f"unexpected renamed a.gsa: {new_ma!r}"
+        assert new_ma == "pub def fetchA(): Int = 1\n", f"unexpected renamed a.sdr: {new_ma!r}"
         assert new_mmain == (
             "use a.{fetchA as loadA}\n"
             "use b.{load as loadB}\n"
             "def main(): Int = loadA() + loadB()\n"
-        ), f"unexpected renamed main.gsa: {new_mmain!r}"
+        ), f"unexpected renamed main.sdr: {new_mmain!r}"
         # Verify renamed files typecheck cleanly with 0 diagnostics!
         client.notifications.clear()
         client.notify("textDocument/didChange", {"textDocument": {"uri": ma_uri, "version": 2}, "contentChanges": [{"text": new_ma}]})
@@ -916,18 +916,18 @@ def main() -> int:
         client.notify("textDocument/didChange", {"textDocument": {"uri": mmain_uri, "version": 2}, "contentChanges": [{"text": new_mmain}]})
         assert client.wait_diag_for(mmain_uri) == []
 
-        # 11h-3: Nested module auto-import quick fix (`src/nested/helper.gsa` -> `use nested.helper.widgetMagic`) + verify 0 diagnostics after applying!
+        # 11h-3: Nested module auto-import quick fix (`src/nested/helper.sdr` -> `use nested.helper.widgetMagic`) + verify 0 diagnostics after applying!
         nest_dir = root / "nested_imp_proj"
         (nest_dir / "src" / "nested").mkdir(parents=True)
-        (nest_dir / "geisha.toml").write_text('name = "nested_imp"\nversion = "0.1.0"\n', encoding="utf-8")
-        (nest_dir / "src" / "nested" / "helper.gsa").write_text("pub def widgetMagic(): Int = 88\n", encoding="utf-8")
-        nmain_path = nest_dir / "src" / "main.gsa"
+        (nest_dir / "sidra.toml").write_text('name = "nested_imp"\nversion = "0.1.0"\n', encoding="utf-8")
+        (nest_dir / "src" / "nested" / "helper.sdr").write_text("pub def widgetMagic(): Int = 88\n", encoding="utf-8")
+        nmain_path = nest_dir / "src" / "main.sdr"
         nmain_src = "def main(): Int = widgetMagic()\n"
         nmain_path.write_text(nmain_src, encoding="utf-8")
         nmain_uri = path_to_uri(nmain_path)
         client.notifications.clear()
         client.notify("textDocument/didOpen", {
-            "textDocument": {"uri": nmain_uri, "languageId": "geisha", "version": 1, "text": nmain_src},
+            "textDocument": {"uri": nmain_uri, "languageId": "sidra", "version": 1, "text": nmain_src},
         })
         ndiags = client.wait_diag_for(nmain_uri)
         assert len(ndiags) == 1 and "widgetMagic" in ndiags[0]["message"]
@@ -949,7 +949,7 @@ def main() -> int:
         assert client.wait_diag_for(nmain_uri) == [], f"applied nested auto-import still has diagnostics! source:\n{fixed_nmain}"
 
         # 11h-4: Recursive type self-reference preserved when includeDeclaration=False, and type rename does NOT touch unrelated expression bodies
-        rec_path = qa_dir / "rec_type.gsa"
+        rec_path = qa_dir / "rec_type.sdr"
         rec_src = (
             "use std.option.{Option, Some, None}\n"
             "data Node { val: Int, next: Option Node }\n"
@@ -958,7 +958,7 @@ def main() -> int:
         rec_path.write_text(rec_src, encoding="utf-8")
         rec_uri = path_to_uri(rec_path)
         client.notify("textDocument/didOpen", {
-            "textDocument": {"uri": rec_uri, "languageId": "geisha", "version": 1, "text": rec_src},
+            "textDocument": {"uri": rec_uri, "languageId": "sidra", "version": 1, "text": rec_src},
         })
         assert client.wait_diag_for(rec_uri) == []
         refs_rec_excl = client.request("textDocument/references", {
@@ -971,12 +971,12 @@ def main() -> int:
         assert (1, 5) not in rec_excl_positions, f"declaration header (1,5) must be excluded when includeDeclaration=False: {rec_excl_positions}"
 
         # 11h-5: Top-level same-module rename collision rejected (-32602)
-        col_path = qa_dir / "collision.gsa"
+        col_path = qa_dir / "collision.sdr"
         col_src = "def first(): Int = 1\ndef second(): Int = 2\ndef main(): Int = first() + second()\n"
         col_path.write_text(col_src, encoding="utf-8")
         col_uri = path_to_uri(col_path)
         client.notify("textDocument/didOpen", {
-            "textDocument": {"uri": col_uri, "languageId": "geisha", "version": 1, "text": col_src},
+            "textDocument": {"uri": col_uri, "languageId": "sidra", "version": 1, "text": col_src},
         })
         assert client.wait_diag_for(col_uri) == []
         col_ren = client.request("textDocument/rename", {
@@ -990,9 +990,9 @@ def main() -> int:
         # and multi-line string containing `use m1.load as example` (must NOT be modified!)
         ml_dir = root / "multiline_alias_proj"
         ml_dir.mkdir(parents=True)
-        m1_path = ml_dir / "m1.gsa"
-        u1_path = ml_dir / "u1.gsa"
-        u2_path = ml_dir / "u2.gsa"
+        m1_path = ml_dir / "m1.sdr"
+        u1_path = ml_dir / "u1.sdr"
+        u2_path = ml_dir / "u2.sdr"
         m1_src = "pub def load(): Int = 7\n"
         u1_src = (
             "use m1.load as loadA\n"
@@ -1018,7 +1018,7 @@ def main() -> int:
         client.notifications.clear()
         for u, t in ((m1_uri, m1_src), (u1_uri, u1_src), (u2_uri, u2_src)):
             client.notify("textDocument/didOpen", {
-                "textDocument": {"uri": u, "languageId": "geisha", "version": 1, "text": t},
+                "textDocument": {"uri": u, "languageId": "sidra", "version": 1, "text": t},
             })
             assert client.wait_diag_for(u) == []
         ren_ml = client.request("textDocument/rename", {
@@ -1056,8 +1056,8 @@ def main() -> int:
         # (b) Explicit alias `use m2.load as loadA` + `def fetchA` in same module -> allowed!
         ms_dir = root / "modsub_conflict_proj"
         ms_dir.mkdir(parents=True)
-        m2_path = ms_dir / "m2.gsa"
-        ms_user_path = ms_dir / "ms_user.gsa"
+        m2_path = ms_dir / "m2.sdr"
+        ms_user_path = ms_dir / "ms_user.sdr"
         m2_src = "pub def load(): Int = 7\n"
         ms_conflict_src = (
             "use m2.load\n"
@@ -1069,9 +1069,9 @@ def main() -> int:
         m2_uri = path_to_uri(m2_path)
         ms_user_uri = path_to_uri(ms_user_path)
         client.notifications.clear()
-        client.notify("textDocument/didOpen", {"textDocument": {"uri": m2_uri, "languageId": "geisha", "version": 1, "text": m2_src}})
+        client.notify("textDocument/didOpen", {"textDocument": {"uri": m2_uri, "languageId": "sidra", "version": 1, "text": m2_src}})
         assert client.wait_diag_for(m2_uri) == []
-        client.notify("textDocument/didOpen", {"textDocument": {"uri": ms_user_uri, "languageId": "geisha", "version": 1, "text": ms_conflict_src}})
+        client.notify("textDocument/didOpen", {"textDocument": {"uri": ms_user_uri, "languageId": "sidra", "version": 1, "text": ms_conflict_src}})
         assert client.wait_diag_for(ms_user_uri) == []
 
         # (a) Same module conflict -> must reject with -32602
@@ -1101,7 +1101,7 @@ def main() -> int:
         assert "use m2.fetchA as loadA" in new_ms_al and "loadA() + fetchA()" in new_ms_al, f"unexpected aliased rename: {new_ms_al!r}"
 
         # (d) `use m2.*` (`UseGlob`) + `def fetchA` in same scope -> rejected (-32602)
-        extra_path = ms_dir / "extra.gsa"
+        extra_path = ms_dir / "extra.sdr"
         extra_src = "pub def fetchA(): Int = 93\n"
         extra_path.write_text(extra_src, encoding="utf-8")
         ms_open_target_src = (
@@ -1135,8 +1135,8 @@ def main() -> int:
         })
         assert "error" in ren_open_ext and ren_open_ext["error"]["code"] == -32602, f"expected -32602 on use extra.* conflict: {ren_open_ext}"
 
-        # (f) Re-exported conflict via `bridge_ext.gsa` (`pub use extra.fetchA`): `use m2.load; use bridge_ext.*` -> rejected (-32602)
-        bridge_ext_path = ms_dir / "bridge_ext.gsa"
+        # (f) Re-exported conflict via `bridge_ext.sdr` (`pub use extra.fetchA`): `use m2.load; use bridge_ext.*` -> rejected (-32602)
+        bridge_ext_path = ms_dir / "bridge_ext.sdr"
         bridge_ext_path.write_text("pub use extra.fetchA\n", encoding="utf-8")
         ms_reexp_ext_src = (
             "use m2.load\n"
@@ -1153,8 +1153,8 @@ def main() -> int:
         })
         assert "error" in ren_reexp_ext and ren_reexp_ext["error"]["code"] == -32602, f"expected -32602 on re-exported use bridge_ext.* conflict: {ren_reexp_ext}"
 
-        # (g) Re-exported target via `bridge_tgt.gsa` (`pub use m2.load`): `use bridge_tgt.*; def fetchA() = 93` -> rejected (-32602)
-        bridge_tgt_path = ms_dir / "bridge_tgt.gsa"
+        # (g) Re-exported target via `bridge_tgt.sdr` (`pub use m2.load`): `use bridge_tgt.*; def fetchA() = 93` -> rejected (-32602)
+        bridge_tgt_path = ms_dir / "bridge_tgt.sdr"
         bridge_tgt_path.write_text("pub use m2.load\n", encoding="utf-8")
         ms_reexp_tgt_src = (
             "use bridge_tgt.*\n"
@@ -1171,13 +1171,13 @@ def main() -> int:
         })
         assert "error" in ren_reexp_tgt and ren_reexp_tgt["error"]["code"] == -32602, f"expected -32602 on re-exported use bridge_tgt.* conflict: {ren_reexp_tgt}"
 
-        # Helper to compile & run a renamed multi-file project with `geisha run`
+        # Helper to compile & run a renamed multi-file project with `sidra run`
         run_env = os.environ.copy()
-        if "GEISHA_RUNTIME" in run_env and run_env["GEISHA_RUNTIME"]:
-            run_env["GEISHA_RUNTIME"] = os.path.abspath(run_env["GEISHA_RUNTIME"])
-        abs_geisha_bin = os.path.abspath(geisha_bin)
+        if "SIDRA_RUNTIME" in run_env and run_env["SIDRA_RUNTIME"]:
+            run_env["SIDRA_RUNTIME"] = os.path.abspath(run_env["SIDRA_RUNTIME"])
+        abs_sidra_bin = os.path.abspath(sidra_bin)
 
-        # (h) Unaliased re-export propagation: `bridge_tgt.gsa` (`pub use m2.load`) + `use bridge_tgt.load` -> rename to `freshName` updates m2, bridge_tgt, AND `use bridge_tgt.load`, compiles & runs -> `7`
+        # (h) Unaliased re-export propagation: `bridge_tgt.sdr` (`pub use m2.load`) + `use bridge_tgt.load` -> rename to `freshName` updates m2, bridge_tgt, AND `use bridge_tgt.load`, compiles & runs -> `7`
         bridge_tgt_uri = path_to_uri(bridge_tgt_path)
         ms_use_reexp_src = (
             "use std.str.intToStr\n"
@@ -1185,7 +1185,7 @@ def main() -> int:
             "def main(): Void = printLn(intToStr(load()))\n"
         )
         client.notifications.clear()
-        client.notify("textDocument/didOpen", {"textDocument": {"uri": bridge_tgt_uri, "languageId": "geisha", "version": 1, "text": "pub use m2.load\n"}})
+        client.notify("textDocument/didOpen", {"textDocument": {"uri": bridge_tgt_uri, "languageId": "sidra", "version": 1, "text": "pub use m2.load\n"}})
         assert client.wait_diag_for(bridge_tgt_uri) == []
         client.notify("textDocument/didChange", {"textDocument": {"uri": ms_user_uri, "version": 8}, "contentChanges": [{"text": ms_use_reexp_src}]})
         assert client.wait_diag_for(ms_user_uri) == []
@@ -1203,11 +1203,11 @@ def main() -> int:
         assert new_usr_prop == "use std.str.intToStr\nuse bridge_tgt.freshName\ndef main(): Void = printLn(intToStr(freshName()))\n", f"expected `use bridge_tgt.load` updated too, got: {new_usr_prop!r}"
         run_h_dir = root / "run_reexp_prop"
         run_h_dir.mkdir(parents=True)
-        (run_h_dir / "m2.gsa").write_text(new_m2_prop, encoding="utf-8")
-        (run_h_dir / "bridge_tgt.gsa").write_text(new_bt_prop, encoding="utf-8")
-        (run_h_dir / "user.gsa").write_text(new_usr_prop, encoding="utf-8")
+        (run_h_dir / "m2.sdr").write_text(new_m2_prop, encoding="utf-8")
+        (run_h_dir / "bridge_tgt.sdr").write_text(new_bt_prop, encoding="utf-8")
+        (run_h_dir / "user.sdr").write_text(new_usr_prop, encoding="utf-8")
         res_h = subprocess.run(
-            [abs_geisha_bin, "run", str(run_h_dir / "user.gsa")],
+            [abs_sidra_bin, "run", str(run_h_dir / "user.sdr")],
             cwd=str(run_h_dir),
             env=run_env,
             capture_output=True,
@@ -1216,8 +1216,8 @@ def main() -> int:
         )
         assert res_h.returncode == 0 and res_h.stdout.strip() == "7", f"renamed unaliased re-export failed to run: rc={res_h.returncode} stdout={res_h.stdout!r} stderr={res_h.stderr!r}"
 
-        # (i) Aliased re-export stops propagation: `bridge_api.gsa` (`pub use m2.load as api`) + `use bridge_api.api; def fetchA() = 93` -> rename `m2.load` -> `fetchA` SUCCEEDS without false conflict, compiles & runs -> `100`
-        bridge_api_path = ms_dir / "bridge_api.gsa"
+        # (i) Aliased re-export stops propagation: `bridge_api.sdr` (`pub use m2.load as api`) + `use bridge_api.api; def fetchA() = 93` -> rename `m2.load` -> `fetchA` SUCCEEDS without false conflict, compiles & runs -> `100`
+        bridge_api_path = ms_dir / "bridge_api.sdr"
         bridge_api_src = "pub use m2.load as api\n"
         bridge_api_path.write_text(bridge_api_src, encoding="utf-8")
         bridge_api_uri = path_to_uri(bridge_api_path)
@@ -1228,7 +1228,7 @@ def main() -> int:
             "def main(): Void = printLn(intToStr(api() + fetchA()))\n"
         )
         client.notifications.clear()
-        client.notify("textDocument/didOpen", {"textDocument": {"uri": bridge_api_uri, "languageId": "geisha", "version": 1, "text": bridge_api_src}})
+        client.notify("textDocument/didOpen", {"textDocument": {"uri": bridge_api_uri, "languageId": "sidra", "version": 1, "text": bridge_api_src}})
         assert client.wait_diag_for(bridge_api_uri) == []
         client.notifications.clear()
         client.notify("textDocument/didChange", {"textDocument": {"uri": ms_user_uri, "version": 9}, "contentChanges": [{"text": ms_use_api_src}]})
@@ -1255,11 +1255,11 @@ def main() -> int:
         assert client.wait_diag_for(ms_user_uri) == []
         run_i_dir = root / "run_reexp_api"
         run_i_dir.mkdir(parents=True)
-        (run_i_dir / "m2.gsa").write_text(new_m2_api, encoding="utf-8")
-        (run_i_dir / "bridge_api.gsa").write_text(new_bapi, encoding="utf-8")
-        (run_i_dir / "user.gsa").write_text(ms_use_api_src, encoding="utf-8")
+        (run_i_dir / "m2.sdr").write_text(new_m2_api, encoding="utf-8")
+        (run_i_dir / "bridge_api.sdr").write_text(new_bapi, encoding="utf-8")
+        (run_i_dir / "user.sdr").write_text(ms_use_api_src, encoding="utf-8")
         res_i = subprocess.run(
-            [abs_geisha_bin, "run", str(run_i_dir / "user.gsa")],
+            [abs_sidra_bin, "run", str(run_i_dir / "user.sdr")],
             cwd=str(run_i_dir),
             env=run_env,
             capture_output=True,
@@ -1268,12 +1268,12 @@ def main() -> int:
         )
         assert res_i.returncode == 0 and res_i.stdout.strip() == "100", f"renamed aliased re-export failed to run: rc={res_i.returncode} stdout={res_i.stdout!r} stderr={res_i.stderr!r}"
 
-        # (j) Same-spelling explicit alias stops propagation: `bridge_same.gsa` (`pub use m2.load as load`) + `use bridge_same.load`
+        # (j) Same-spelling explicit alias stops propagation: `bridge_same.sdr` (`pub use m2.load as load`) + `use bridge_same.load`
         same_dir = root / "same_alias_proj"
         same_dir.mkdir(parents=True)
-        sa_m2_path = same_dir / "m2.gsa"
-        sa_br_path = same_dir / "bridge_same.gsa"
-        sa_usr_path = same_dir / "user.gsa"
+        sa_m2_path = same_dir / "m2.sdr"
+        sa_br_path = same_dir / "bridge_same.sdr"
+        sa_usr_path = same_dir / "user.sdr"
         sa_m2_src = "pub def load(): Int = 7\n"
         sa_br_src = "pub use m2.load as load\n"
         sa_usr_src = (
@@ -1289,7 +1289,7 @@ def main() -> int:
         sa_usr_uri = path_to_uri(sa_usr_path)
         client.notifications.clear()
         for u, t in ((sa_m2_uri, sa_m2_src), (sa_br_uri, sa_br_src), (sa_usr_uri, sa_usr_src)):
-            client.notify("textDocument/didOpen", {"textDocument": {"uri": u, "languageId": "geisha", "version": 1, "text": t}})
+            client.notify("textDocument/didOpen", {"textDocument": {"uri": u, "languageId": "sidra", "version": 1, "text": t}})
             assert client.wait_diag_for(u) == []
         ren_same = client.request("textDocument/rename", {
             "textDocument": {"uri": sa_m2_uri},
@@ -1304,11 +1304,11 @@ def main() -> int:
         assert new_sa_m2 == "pub def freshName(): Int = 7\n" and new_sa_br == "pub use m2.freshName as load\n", f"unexpected same-alias edits: {new_sa_m2!r}, {new_sa_br!r}"
         run_j_dir = root / "run_same_alias"
         run_j_dir.mkdir(parents=True)
-        (run_j_dir / "m2.gsa").write_text(new_sa_m2, encoding="utf-8")
-        (run_j_dir / "bridge_same.gsa").write_text(new_sa_br, encoding="utf-8")
-        (run_j_dir / "user.gsa").write_text(sa_usr_src, encoding="utf-8")
+        (run_j_dir / "m2.sdr").write_text(new_sa_m2, encoding="utf-8")
+        (run_j_dir / "bridge_same.sdr").write_text(new_sa_br, encoding="utf-8")
+        (run_j_dir / "user.sdr").write_text(sa_usr_src, encoding="utf-8")
         res_j = subprocess.run(
-            [abs_geisha_bin, "run", str(run_j_dir / "user.gsa")],
+            [abs_sidra_bin, "run", str(run_j_dir / "user.sdr")],
             cwd=str(run_j_dir),
             env=run_env,
             capture_output=True,
@@ -1320,10 +1320,10 @@ def main() -> int:
         # (k) Two-hop explicit alias round-trip (`load -> api -> load`): `hop1` (`pub use m2.load as api`), `hop2` (`pub use hop1.api as load`), `user` (`use hop2.load`)
         hop_dir = root / "two_hop_alias_proj"
         hop_dir.mkdir(parents=True)
-        h_m2_path = hop_dir / "m2.gsa"
-        h_1_path = hop_dir / "hop1.gsa"
-        h_2_path = hop_dir / "hop2.gsa"
-        h_usr_path = hop_dir / "user.gsa"
+        h_m2_path = hop_dir / "m2.sdr"
+        h_1_path = hop_dir / "hop1.sdr"
+        h_2_path = hop_dir / "hop2.sdr"
+        h_usr_path = hop_dir / "user.sdr"
         h_m2_src = "pub def load(): Int = 7\n"
         h_1_src = "pub use m2.load as api\n"
         h_2_src = "pub use hop1.api as load\n"
@@ -1342,7 +1342,7 @@ def main() -> int:
         h_usr_uri = path_to_uri(h_usr_path)
         client.notifications.clear()
         for u, t in ((h_m2_uri, h_m2_src), (h_1_uri, h_1_src), (h_2_uri, h_2_src), (h_usr_uri, h_usr_src)):
-            client.notify("textDocument/didOpen", {"textDocument": {"uri": u, "languageId": "geisha", "version": 1, "text": t}})
+            client.notify("textDocument/didOpen", {"textDocument": {"uri": u, "languageId": "sidra", "version": 1, "text": t}})
             assert client.wait_diag_for(u) == []
         ren_hop = client.request("textDocument/rename", {
             "textDocument": {"uri": h_m2_uri},
@@ -1357,12 +1357,12 @@ def main() -> int:
         assert new_h_m2 == "pub def freshName(): Int = 7\n" and new_h_1 == "pub use m2.freshName as api\n", f"unexpected two-hop edits: {new_h_m2!r}, {new_h_1!r}"
         run_k_dir = root / "run_two_hop_alias"
         run_k_dir.mkdir(parents=True)
-        (run_k_dir / "m2.gsa").write_text(new_h_m2, encoding="utf-8")
-        (run_k_dir / "hop1.gsa").write_text(new_h_1, encoding="utf-8")
-        (run_k_dir / "hop2.gsa").write_text(h_2_src, encoding="utf-8")
-        (run_k_dir / "user.gsa").write_text(h_usr_src, encoding="utf-8")
+        (run_k_dir / "m2.sdr").write_text(new_h_m2, encoding="utf-8")
+        (run_k_dir / "hop1.sdr").write_text(new_h_1, encoding="utf-8")
+        (run_k_dir / "hop2.sdr").write_text(h_2_src, encoding="utf-8")
+        (run_k_dir / "user.sdr").write_text(h_usr_src, encoding="utf-8")
         res_k = subprocess.run(
-            [abs_geisha_bin, "run", str(run_k_dir / "user.gsa")],
+            [abs_sidra_bin, "run", str(run_k_dir / "user.sdr")],
             cwd=str(run_k_dir),
             env=run_env,
             capture_output=True,
@@ -1374,8 +1374,8 @@ def main() -> int:
         # (l) Qualified access with whitespace / comments between `.` and ident: `m2. load()`, `m2./*source*/load()`, `m2./*load*/load()`
         qws_dir = root / "qual_ws_proj"
         qws_dir.mkdir(parents=True)
-        q_m2_path = qws_dir / "m2.gsa"
-        q_usr_path = qws_dir / "user.gsa"
+        q_m2_path = qws_dir / "m2.sdr"
+        q_usr_path = qws_dir / "user.sdr"
         q_m2_src = "pub def load(): Int = 7\n"
         q_usr_src = (
             "use std.str.intToStr\n"
@@ -1388,7 +1388,7 @@ def main() -> int:
         q_usr_uri = path_to_uri(q_usr_path)
         client.notifications.clear()
         for u, t in ((q_m2_uri, q_m2_src), (q_usr_uri, q_usr_src)):
-            client.notify("textDocument/didOpen", {"textDocument": {"uri": u, "languageId": "geisha", "version": 1, "text": t}})
+            client.notify("textDocument/didOpen", {"textDocument": {"uri": u, "languageId": "sidra", "version": 1, "text": t}})
             assert client.wait_diag_for(u) == []
         ren_qws = client.request("textDocument/rename", {
             "textDocument": {"uri": q_m2_uri},
@@ -1402,10 +1402,10 @@ def main() -> int:
         assert "m2. freshName()" in new_q_usr and "m2./*source*/freshName()" in new_q_usr and "m2./*load*/freshName()" in new_q_usr, f"unexpected qualified rename: {new_q_usr!r}"
         run_l_dir = root / "run_qual_ws"
         run_l_dir.mkdir(parents=True)
-        (run_l_dir / "m2.gsa").write_text(new_q_m2, encoding="utf-8")
-        (run_l_dir / "user.gsa").write_text(new_q_usr, encoding="utf-8")
+        (run_l_dir / "m2.sdr").write_text(new_q_m2, encoding="utf-8")
+        (run_l_dir / "user.sdr").write_text(new_q_usr, encoding="utf-8")
         res_l = subprocess.run(
-            [abs_geisha_bin, "run", str(run_l_dir / "user.gsa")],
+            [abs_sidra_bin, "run", str(run_l_dir / "user.sdr")],
             cwd=str(run_l_dir),
             env=run_env,
             capture_output=True,
@@ -1417,8 +1417,8 @@ def main() -> int:
         # (m) Qualified type annotation `use a` + `def valOf(x: a.Marker): Int = x.val` -> rename `a.Marker` -> `NewMarker` rewrites `a.Marker` and runs -> `7`
         qt_dir = root / "qual_type_proj"
         qt_dir.mkdir(parents=True)
-        qt_a_path = qt_dir / "a.gsa"
-        qt_u_path = qt_dir / "user.gsa"
+        qt_a_path = qt_dir / "a.sdr"
+        qt_u_path = qt_dir / "user.sdr"
         qt_a_src = (
             "pub data Marker { ValMarker { val: Int } }\n"
             "pub def mk(): Marker = ValMarker { val: 7 }\n"
@@ -1435,7 +1435,7 @@ def main() -> int:
         qt_u_uri = path_to_uri(qt_u_path)
         client.notifications.clear()
         for u, t in ((qt_a_uri, qt_a_src), (qt_u_uri, qt_u_src)):
-            client.notify("textDocument/didOpen", {"textDocument": {"uri": u, "languageId": "geisha", "version": 1, "text": t}})
+            client.notify("textDocument/didOpen", {"textDocument": {"uri": u, "languageId": "sidra", "version": 1, "text": t}})
             assert client.wait_diag_for(u) == []
         ren_qt = client.request("textDocument/rename", {
             "textDocument": {"uri": qt_a_uri},
@@ -1449,10 +1449,10 @@ def main() -> int:
         assert "def valOf(x: a.NewMarker): Int = x.val" in new_qt_u, f"expected `a.Marker` rewritten to `a.NewMarker`, got: {new_qt_u!r}"
         run_m_dir = root / "run_qual_type"
         run_m_dir.mkdir(parents=True)
-        (run_m_dir / "a.gsa").write_text(new_qt_a, encoding="utf-8")
-        (run_m_dir / "user.gsa").write_text(new_qt_u, encoding="utf-8")
+        (run_m_dir / "a.sdr").write_text(new_qt_a, encoding="utf-8")
+        (run_m_dir / "user.sdr").write_text(new_qt_u, encoding="utf-8")
         res_m = subprocess.run(
-            [abs_geisha_bin, "run", str(run_m_dir / "user.gsa")],
+            [abs_sidra_bin, "run", str(run_m_dir / "user.sdr")],
             cwd=str(run_m_dir),
             env=run_env,
             capture_output=True,
@@ -1464,8 +1464,8 @@ def main() -> int:
         # (n) Qualified type paths with line comment + newline (`a.// source\nMarker`) and block comment containing target text (`a./* a.Marker */Marker`)
         qtc_dir = root / "qual_type_comment_proj"
         qtc_dir.mkdir(parents=True)
-        qtc_a_path = qtc_dir / "a.gsa"
-        qtc_u_path = qtc_dir / "user.gsa"
+        qtc_a_path = qtc_dir / "a.sdr"
+        qtc_u_path = qtc_dir / "user.sdr"
         qtc_a_src = (
             "pub data Marker { ValMarker { val: Int } }\n"
             "pub def mk(): Marker = ValMarker { val: 7 }\n"
@@ -1484,7 +1484,7 @@ def main() -> int:
         qtc_u_uri = path_to_uri(qtc_u_path)
         client.notifications.clear()
         for u, t in ((qtc_a_uri, qtc_a_src), (qtc_u_uri, qtc_u_src)):
-            client.notify("textDocument/didOpen", {"textDocument": {"uri": u, "languageId": "geisha", "version": 1, "text": t}})
+            client.notify("textDocument/didOpen", {"textDocument": {"uri": u, "languageId": "sidra", "version": 1, "text": t}})
             assert client.wait_diag_for(u) == []
         ren_qtc = client.request("textDocument/rename", {
             "textDocument": {"uri": qtc_a_uri},
@@ -1498,10 +1498,10 @@ def main() -> int:
         assert "a.// source\nNewMarker" in new_qtc_u and "a./* a.Marker */NewMarker" in new_qtc_u, f"unexpected commented qualified type rename: {new_qtc_u!r}"
         run_n_dir = root / "run_qual_type_comment"
         run_n_dir.mkdir(parents=True)
-        (run_n_dir / "a.gsa").write_text(new_qtc_a, encoding="utf-8")
-        (run_n_dir / "user.gsa").write_text(new_qtc_u, encoding="utf-8")
+        (run_n_dir / "a.sdr").write_text(new_qtc_a, encoding="utf-8")
+        (run_n_dir / "user.sdr").write_text(new_qtc_u, encoding="utf-8")
         res_n = subprocess.run(
-            [abs_geisha_bin, "run", str(run_n_dir / "user.gsa")],
+            [abs_sidra_bin, "run", str(run_n_dir / "user.sdr")],
             cwd=str(run_n_dir),
             env=run_env,
             capture_output=True,
@@ -1513,8 +1513,8 @@ def main() -> int:
         # (o) Module and function share the same name: `use load` + `load.load()` -> rename `load.load` -> `freshName` updates ONLY second `load` and runs -> `7`
         samemod_dir = root / "same_mod_fn_proj"
         samemod_dir.mkdir(parents=True)
-        sm_m_path = samemod_dir / "load.gsa"
-        sm_u_path = samemod_dir / "user.gsa"
+        sm_m_path = samemod_dir / "load.sdr"
+        sm_u_path = samemod_dir / "user.sdr"
         sm_m_src = "pub def load(): Int = 7\n"
         sm_u_src = (
             "use std.str.intToStr\n"
@@ -1527,7 +1527,7 @@ def main() -> int:
         sm_u_uri = path_to_uri(sm_u_path)
         client.notifications.clear()
         for u, t in ((sm_m_uri, sm_m_src), (sm_u_uri, sm_u_src)):
-            client.notify("textDocument/didOpen", {"textDocument": {"uri": u, "languageId": "geisha", "version": 1, "text": t}})
+            client.notify("textDocument/didOpen", {"textDocument": {"uri": u, "languageId": "sidra", "version": 1, "text": t}})
             assert client.wait_diag_for(u) == []
         ren_sm = client.request("textDocument/rename", {
             "textDocument": {"uri": sm_m_uri},
@@ -1541,10 +1541,10 @@ def main() -> int:
         assert new_sm_m == "pub def freshName(): Int = 7\n" and "load.freshName()" in new_sm_u and "use load\n" in new_sm_u, f"unexpected load.load() rename: {new_sm_m!r}, {new_sm_u!r}"
         run_o_dir = root / "run_same_mod_fn"
         run_o_dir.mkdir(parents=True)
-        (run_o_dir / "load.gsa").write_text(new_sm_m, encoding="utf-8")
-        (run_o_dir / "user.gsa").write_text(new_sm_u, encoding="utf-8")
+        (run_o_dir / "load.sdr").write_text(new_sm_m, encoding="utf-8")
+        (run_o_dir / "user.sdr").write_text(new_sm_u, encoding="utf-8")
         res_o = subprocess.run(
-            [abs_geisha_bin, "run", str(run_o_dir / "user.gsa")],
+            [abs_sidra_bin, "run", str(run_o_dir / "user.sdr")],
             cwd=str(run_o_dir),
             env=run_env,
             capture_output=True,
@@ -1556,7 +1556,7 @@ def main() -> int:
         # (p) Value parameter name shares spelling with type name: `pub def number(Marker: Int): Int = Marker + 1` (untouched) & `pub def idMarker(Marker: Marker): Marker = Marker` (only type positions renamed)
         pt_dir = root / "param_vs_type_proj"
         pt_dir.mkdir(parents=True)
-        pt_path = pt_dir / "main.gsa"
+        pt_path = pt_dir / "main.sdr"
         pt_src = (
             "use std.str.intToStr\n"
             "pub data Marker { ValMarker { val: Int } }\n"
@@ -1567,7 +1567,7 @@ def main() -> int:
         pt_path.write_text(pt_src, encoding="utf-8")
         pt_uri = path_to_uri(pt_path)
         client.notifications.clear()
-        client.notify("textDocument/didOpen", {"textDocument": {"uri": pt_uri, "languageId": "geisha", "version": 1, "text": pt_src}})
+        client.notify("textDocument/didOpen", {"textDocument": {"uri": pt_uri, "languageId": "sidra", "version": 1, "text": pt_src}})
         assert client.wait_diag_for(pt_uri) == []
         ren_pt = client.request("textDocument/rename", {
             "textDocument": {"uri": pt_uri},
@@ -1581,9 +1581,9 @@ def main() -> int:
         assert "pub def idMarker(Marker: NewMarker): NewMarker = Marker" in new_pt, f"only type annotations in idMarker() should be renamed: {new_pt!r}"
         run_p_dir = root / "run_param_vs_type"
         run_p_dir.mkdir(parents=True)
-        (run_p_dir / "main.gsa").write_text(new_pt, encoding="utf-8")
+        (run_p_dir / "main.sdr").write_text(new_pt, encoding="utf-8")
         res_p = subprocess.run(
-            [abs_geisha_bin, "run", str(run_p_dir / "main.gsa")],
+            [abs_sidra_bin, "run", str(run_p_dir / "main.sdr")],
             cwd=str(run_p_dir),
             env=run_env,
             capture_output=True,
@@ -1595,7 +1595,7 @@ def main() -> int:
         # (q) Field rename in struct match pattern with comment & same-named binder: `Point { /* x */ x: x } -> x` -> `Point { /* x */ coord: x } -> x`, compiles & runs -> `7`
         fp_dir = root / "field_pat_proj"
         fp_dir.mkdir(parents=True)
-        fp_path = fp_dir / "main.gsa"
+        fp_path = fp_dir / "main.sdr"
         fp_src = (
             "use std.str.intToStr\n"
             "data Point { Point { x: Int, y: Int } }\n"
@@ -1607,7 +1607,7 @@ def main() -> int:
         fp_path.write_text(fp_src, encoding="utf-8")
         fp_uri = path_to_uri(fp_path)
         client.notifications.clear()
-        client.notify("textDocument/didOpen", {"textDocument": {"uri": fp_uri, "languageId": "geisha", "version": 1, "text": fp_src}})
+        client.notify("textDocument/didOpen", {"textDocument": {"uri": fp_uri, "languageId": "sidra", "version": 1, "text": fp_src}})
         assert client.wait_diag_for(fp_uri) == []
         ren_fp = client.request("textDocument/rename", {
             "textDocument": {"uri": fp_uri},
@@ -1620,9 +1620,9 @@ def main() -> int:
         assert "Point { coord: 7, y: 2 }" in new_fp, f"struct init field must be renamed: {new_fp!r}"
         run_q_dir = root / "run_field_pat"
         run_q_dir.mkdir(parents=True)
-        (run_q_dir / "main.gsa").write_text(new_fp, encoding="utf-8")
+        (run_q_dir / "main.sdr").write_text(new_fp, encoding="utf-8")
         res_q = subprocess.run(
-            [abs_geisha_bin, "run", str(run_q_dir / "main.gsa")],
+            [abs_sidra_bin, "run", str(run_q_dir / "main.sdr")],
             cwd=str(run_q_dir),
             env=run_env,
             capture_output=True,
@@ -1634,7 +1634,7 @@ def main() -> int:
         # (r) Shorthand struct pattern field rename: `Point { x } -> x` expands to `Point { coord: x } -> x`, compiles & runs -> `7`
         sh_dir = root / "field_shorthand_proj"
         sh_dir.mkdir(parents=True)
-        sh_path = sh_dir / "main.gsa"
+        sh_path = sh_dir / "main.sdr"
         sh_src = (
             "use std.str.intToStr\n"
             "data Point { Point { x: Int, y: Int } }\n"
@@ -1646,7 +1646,7 @@ def main() -> int:
         sh_path.write_text(sh_src, encoding="utf-8")
         sh_uri = path_to_uri(sh_path)
         client.notifications.clear()
-        client.notify("textDocument/didOpen", {"textDocument": {"uri": sh_uri, "languageId": "geisha", "version": 1, "text": sh_src}})
+        client.notify("textDocument/didOpen", {"textDocument": {"uri": sh_uri, "languageId": "sidra", "version": 1, "text": sh_src}})
         assert client.wait_diag_for(sh_uri) == []
         ren_sh = client.request("textDocument/rename", {
             "textDocument": {"uri": sh_uri},
@@ -1658,9 +1658,9 @@ def main() -> int:
         assert "Point { coord: x } -> x," in new_sh, f"shorthand `Point {{ x }}` must expand to `Point {{ coord: x }}`, got: {new_sh!r}"
         run_r_dir = root / "run_field_shorthand"
         run_r_dir.mkdir(parents=True)
-        (run_r_dir / "main.gsa").write_text(new_sh, encoding="utf-8")
+        (run_r_dir / "main.sdr").write_text(new_sh, encoding="utf-8")
         res_r = subprocess.run(
-            [abs_geisha_bin, "run", str(run_r_dir / "main.gsa")],
+            [abs_sidra_bin, "run", str(run_r_dir / "main.sdr")],
             cwd=str(run_r_dir),
             env=run_env,
             capture_output=True,
@@ -1672,7 +1672,7 @@ def main() -> int:
         # (s) Nested struct pattern with same-named field on a different type: `Both { p: Point { x: left }, q: Other { x: right } }` -> renames ONLY `Point.x`, leaves `Other.x` untouched, runs -> `10`
         nf_dir = root / "nested_field_pat_proj"
         nf_dir.mkdir(parents=True)
-        nf_path = nf_dir / "main.gsa"
+        nf_path = nf_dir / "main.sdr"
         nf_src = (
             "use std.str.intToStr\n"
             "data Point { Point { x: Int } }\n"
@@ -1686,7 +1686,7 @@ def main() -> int:
         nf_path.write_text(nf_src, encoding="utf-8")
         nf_uri = path_to_uri(nf_path)
         client.notifications.clear()
-        client.notify("textDocument/didOpen", {"textDocument": {"uri": nf_uri, "languageId": "geisha", "version": 1, "text": nf_src}})
+        client.notify("textDocument/didOpen", {"textDocument": {"uri": nf_uri, "languageId": "sidra", "version": 1, "text": nf_src}})
         assert client.wait_diag_for(nf_uri) == []
         ren_nf = client.request("textDocument/rename", {
             "textDocument": {"uri": nf_uri},
@@ -1699,9 +1699,9 @@ def main() -> int:
         assert "Both { p: Point { coord: 7 }, q: Other { x: 3 } }" in new_nf, f"only Point init field should be renamed: {new_nf!r}"
         run_s_dir = root / "run_nested_field_pat"
         run_s_dir.mkdir(parents=True)
-        (run_s_dir / "main.gsa").write_text(new_nf, encoding="utf-8")
+        (run_s_dir / "main.sdr").write_text(new_nf, encoding="utf-8")
         res_s = subprocess.run(
-            [abs_geisha_bin, "run", str(run_s_dir / "main.gsa")],
+            [abs_sidra_bin, "run", str(run_s_dir / "main.sdr")],
             cwd=str(run_s_dir),
             env=run_env,
             capture_output=True,
@@ -1713,7 +1713,7 @@ def main() -> int:
         # (t) Parenthesized pattern `(Point { x }) -> x`, unit tuple `((), Point { x }) -> x`, and `let Point { x } = p; x` destructuring
         adv_dir = root / "adv_field_pat_proj"
         adv_dir.mkdir(parents=True)
-        adv_path = adv_dir / "main.gsa"
+        adv_path = adv_dir / "main.sdr"
         adv_src = (
             "use std.str.intToStr\n"
             "data Point { Point { x: Int } }\n"
@@ -1735,7 +1735,7 @@ def main() -> int:
         adv_path.write_text(adv_src, encoding="utf-8")
         adv_uri = path_to_uri(adv_path)
         client.notifications.clear()
-        client.notify("textDocument/didOpen", {"textDocument": {"uri": adv_uri, "languageId": "geisha", "version": 1, "text": adv_src}})
+        client.notify("textDocument/didOpen", {"textDocument": {"uri": adv_uri, "languageId": "sidra", "version": 1, "text": adv_src}})
         assert client.wait_diag_for(adv_uri) == []
         ren_adv = client.request("textDocument/rename", {
             "textDocument": {"uri": adv_uri},
@@ -1749,9 +1749,9 @@ def main() -> int:
         assert "let Point { coord: x } = p;" in new_adv, f"let destructuring mismatch: {new_adv!r}"
         run_t_dir = root / "run_adv_field_pat"
         run_t_dir.mkdir(parents=True)
-        (run_t_dir / "main.gsa").write_text(new_adv, encoding="utf-8")
+        (run_t_dir / "main.sdr").write_text(new_adv, encoding="utf-8")
         res_t = subprocess.run(
-            [abs_geisha_bin, "run", str(run_t_dir / "main.gsa")],
+            [abs_sidra_bin, "run", str(run_t_dir / "main.sdr")],
             cwd=str(run_t_dir),
             env=run_env,
             capture_output=True,
@@ -1777,13 +1777,13 @@ def main() -> int:
         assert "Both { p: Point { x: left }, q: Other { otherCoord: right } } -> left + right," in new_u1, f"unexpected u1 pattern: {new_u1!r}"
         run_u1_dir = root / "run_cursor_other_x"
         run_u1_dir.mkdir(parents=True)
-        (run_u1_dir / "main.gsa").write_text(new_u1, encoding="utf-8")
-        res_u1 = subprocess.run([abs_geisha_bin, "run", str(run_u1_dir / "main.gsa")], cwd=str(run_u1_dir), env=run_env, capture_output=True, text=True, timeout=60)
+        (run_u1_dir / "main.sdr").write_text(new_u1, encoding="utf-8")
+        res_u1 = subprocess.run([abs_sidra_bin, "run", str(run_u1_dir / "main.sdr")], cwd=str(run_u1_dir), env=run_env, capture_output=True, text=True, timeout=60)
         assert res_u1.returncode == 0 and res_u1.stdout.strip() == "10", f"u1 failed: rc={res_u1.returncode} stdout={res_u1.stdout!r} stderr={res_u1.stderr!r}"
 
         u23_dir = root / "cursor_pat_x_x_proj"
         u23_dir.mkdir(parents=True)
-        u23_path = u23_dir / "main.gsa"
+        u23_path = u23_dir / "main.sdr"
         u23_src = (
             "use std.str.intToStr\n"
             "data Point { Point { x: Int } }\n"
@@ -1795,7 +1795,7 @@ def main() -> int:
         u23_path.write_text(u23_src, encoding="utf-8")
         u23_uri = path_to_uri(u23_path)
         client.notifications.clear()
-        client.notify("textDocument/didOpen", {"textDocument": {"uri": u23_uri, "languageId": "geisha", "version": 1, "text": u23_src}})
+        client.notify("textDocument/didOpen", {"textDocument": {"uri": u23_uri, "languageId": "sidra", "version": 1, "text": u23_src}})
         assert client.wait_diag_for(u23_uri) == []
         pat_line = "    Point { x: x } -> x,"
         left_x_col = pat_line.index("x: x")
@@ -1811,8 +1811,8 @@ def main() -> int:
         assert "data Point { Point { coord: Int } }" in new_u2 and "Point { coord: x } -> x," in new_u2 and "Point { coord: 7 }" in new_u2, f"unexpected u2 edits: {new_u2!r}"
         run_u2_dir = root / "run_cursor_left_x"
         run_u2_dir.mkdir(parents=True)
-        (run_u2_dir / "main.gsa").write_text(new_u2, encoding="utf-8")
-        res_u2 = subprocess.run([abs_geisha_bin, "run", str(run_u2_dir / "main.gsa")], cwd=str(run_u2_dir), env=run_env, capture_output=True, text=True, timeout=60)
+        (run_u2_dir / "main.sdr").write_text(new_u2, encoding="utf-8")
+        res_u2 = subprocess.run([abs_sidra_bin, "run", str(run_u2_dir / "main.sdr")], cwd=str(run_u2_dir), env=run_env, capture_output=True, text=True, timeout=60)
         assert res_u2.returncode == 0 and res_u2.stdout.strip() == "7", f"u2 failed: rc={res_u2.returncode} stdout={res_u2.stdout!r} stderr={res_u2.stderr!r}"
         # (u3) cursor on local binder `x` (right of `:`)
         ren_u3 = client.request("textDocument/rename", {
@@ -1825,14 +1825,14 @@ def main() -> int:
         assert "data Point { Point { x: Int } }" in new_u3 and "Point { x: valX } -> valX," in new_u3 and "Point { x: 7 }" in new_u3, f"unexpected u3 edits: {new_u3!r}"
         run_u3_dir = root / "run_cursor_right_x"
         run_u3_dir.mkdir(parents=True)
-        (run_u3_dir / "main.gsa").write_text(new_u3, encoding="utf-8")
-        res_u3 = subprocess.run([abs_geisha_bin, "run", str(run_u3_dir / "main.gsa")], cwd=str(run_u3_dir), env=run_env, capture_output=True, text=True, timeout=60)
+        (run_u3_dir / "main.sdr").write_text(new_u3, encoding="utf-8")
+        res_u3 = subprocess.run([abs_sidra_bin, "run", str(run_u3_dir / "main.sdr")], cwd=str(run_u3_dir), env=run_env, capture_output=True, text=True, timeout=60)
         assert res_u3.returncode == 0 and res_u3.stdout.strip() == "7", f"u3 failed: rc={res_u3.returncode} stdout={res_u3.stdout!r} stderr={res_u3.stderr!r}"
 
         # (v) Local rename initiated from arm body on shorthand struct pattern (`Point { x } -> x` & `let Point { x } = p; x`): expands to `Point { x: fresh } -> fresh` preserving field `x`, compiles & runs -> `14`
         v_dir = root / "local_shorthand_rename_proj"
         v_dir.mkdir(parents=True)
-        v_path = v_dir / "main.gsa"
+        v_path = v_dir / "main.sdr"
         v_src = (
             "use std.str.intToStr\n"
             "data Point { Point { x: Int } }\n"
@@ -1848,7 +1848,7 @@ def main() -> int:
         v_path.write_text(v_src, encoding="utf-8")
         v_uri = path_to_uri(v_path)
         client.notifications.clear()
-        client.notify("textDocument/didOpen", {"textDocument": {"uri": v_uri, "languageId": "geisha", "version": 1, "text": v_src}})
+        client.notify("textDocument/didOpen", {"textDocument": {"uri": v_uri, "languageId": "sidra", "version": 1, "text": v_src}})
         assert client.wait_diag_for(v_uri) == []
         # Rename local `x` from `-> x` body in fMatch
         ren_v1 = client.request("textDocument/rename", {
@@ -1870,19 +1870,19 @@ def main() -> int:
         assert "let Point { x: freshLet } = p;\n    freshLet\n" in new_v2 and "data Point { Point { x: Int } }" in new_v2, f"unexpected v2 edits: {new_v2!r}"
         run_v1_dir = root / "run_local_shorthand_match"
         run_v1_dir.mkdir(parents=True)
-        (run_v1_dir / "main.gsa").write_text(new_v1, encoding="utf-8")
-        res_v1 = subprocess.run([abs_geisha_bin, "run", str(run_v1_dir / "main.gsa")], cwd=str(run_v1_dir), env=run_env, capture_output=True, text=True, timeout=60)
+        (run_v1_dir / "main.sdr").write_text(new_v1, encoding="utf-8")
+        res_v1 = subprocess.run([abs_sidra_bin, "run", str(run_v1_dir / "main.sdr")], cwd=str(run_v1_dir), env=run_env, capture_output=True, text=True, timeout=60)
         assert res_v1.returncode == 0 and res_v1.stdout.strip() == "14", f"v1 failed: rc={res_v1.returncode} stdout={res_v1.stdout!r} stderr={res_v1.stderr!r}"
         run_v2_dir = root / "run_local_shorthand_let"
         run_v2_dir.mkdir(parents=True)
-        (run_v2_dir / "main.gsa").write_text(new_v2, encoding="utf-8")
-        res_v2 = subprocess.run([abs_geisha_bin, "run", str(run_v2_dir / "main.gsa")], cwd=str(run_v2_dir), env=run_env, capture_output=True, text=True, timeout=60)
+        (run_v2_dir / "main.sdr").write_text(new_v2, encoding="utf-8")
+        res_v2 = subprocess.run([abs_sidra_bin, "run", str(run_v2_dir / "main.sdr")], cwd=str(run_v2_dir), env=run_env, capture_output=True, text=True, timeout=60)
         assert res_v2.returncode == 0 and res_v2.stdout.strip() == "14", f"v2 failed: rc={res_v2.returncode} stdout={res_v2.stdout!r} stderr={res_v2.stderr!r}"
 
         # (w) Tuple pattern with preceding struct field of same name: `(Point { x: left }, x) -> left + x` -> rename local `x` from body edits ONLY tuple `PatVar("x")`, NOT `Point`'s `x:`, compiles & runs -> `10`
         w_dir = root / "tuple_patvar_span_proj"
         w_dir.mkdir(parents=True)
-        w_path = w_dir / "main.gsa"
+        w_path = w_dir / "main.sdr"
         w_src = (
             "use std.str.intToStr\n"
             "data Point { Point { x: Int } }\n"
@@ -1894,7 +1894,7 @@ def main() -> int:
         w_path.write_text(w_src, encoding="utf-8")
         w_uri = path_to_uri(w_path)
         client.notifications.clear()
-        client.notify("textDocument/didOpen", {"textDocument": {"uri": w_uri, "languageId": "geisha", "version": 1, "text": w_src}})
+        client.notify("textDocument/didOpen", {"textDocument": {"uri": w_uri, "languageId": "sidra", "version": 1, "text": w_src}})
         assert client.wait_diag_for(w_uri) == []
         w_line = "    (Point { x: left }, x) -> left + x,"
         ren_w = client.request("textDocument/rename", {
@@ -1907,14 +1907,14 @@ def main() -> int:
         assert "(Point { x: left }, fresh) -> left + fresh," in new_w, f"Point.x label must NOT be renamed when renaming tuple PatVar `x`: {new_w!r}"
         run_w_dir = root / "run_tuple_patvar"
         run_w_dir.mkdir(parents=True)
-        (run_w_dir / "main.gsa").write_text(new_w, encoding="utf-8")
-        res_w = subprocess.run([abs_geisha_bin, "run", str(run_w_dir / "main.gsa")], cwd=str(run_w_dir), env=run_env, capture_output=True, text=True, timeout=60)
+        (run_w_dir / "main.sdr").write_text(new_w, encoding="utf-8")
+        res_w = subprocess.run([abs_sidra_bin, "run", str(run_w_dir / "main.sdr")], cwd=str(run_w_dir), env=run_env, capture_output=True, text=True, timeout=60)
         assert res_w.returncode == 0 and res_w.stdout.strip() == "10", f"w failed: rc={res_w.returncode} stdout={res_w.stdout!r} stderr={res_w.stderr!r}"
 
         # (x) Irrefutable parameter pattern destructuring: hover, definition, inlayHint (no `$pat$`), and rename
         x_dir = root / "param_pat_lsp"
         x_dir.mkdir(parents=True)
-        x_path = x_dir / "main.gsa"
+        x_path = x_dir / "main.sdr"
         x_src = (
             "use std.str.intToStr\n"
             "data Path a (a)\n"
@@ -1926,7 +1926,7 @@ def main() -> int:
         x_path.write_text(x_src, encoding="utf-8")
         x_uri = path_to_uri(x_path)
         client.notifications.clear()
-        client.notify("textDocument/didOpen", {"textDocument": {"uri": x_uri, "languageId": "geisha", "version": 1, "text": x_src}})
+        client.notify("textDocument/didOpen", {"textDocument": {"uri": x_uri, "languageId": "sidra", "version": 1, "text": x_src}})
         assert client.wait_diag_for(x_uri) == []
         # Hover on `uid` in body resolves its binding
         hov_uid = client.request("textDocument/hover", {
@@ -1963,7 +1963,7 @@ def main() -> int:
         # (y) Constructor references & rename inside direct and nested parameter patterns (P2 #6)
         y_dir = root / "param_pat_ctor_lsp"
         y_dir.mkdir(parents=True)
-        y_path = y_dir / "main.gsa"
+        y_path = y_dir / "main.sdr"
         y_src = (
             "use std.str.intToStr\n"
             "data Box { Wrap(Int) }\n"
@@ -1975,7 +1975,7 @@ def main() -> int:
         y_path.write_text(y_src, encoding="utf-8")
         y_uri = path_to_uri(y_path)
         client.notifications.clear()
-        client.notify("textDocument/didOpen", {"textDocument": {"uri": y_uri, "languageId": "geisha", "version": 1, "text": y_src}})
+        client.notify("textDocument/didOpen", {"textDocument": {"uri": y_uri, "languageId": "sidra", "version": 1, "text": y_src}})
         assert client.wait_diag_for(y_uri) == []
         wrap_col = "data Box { Wrap(Int) }".index("Wrap")
         refs_wrap = client.request("textDocument/references", {
@@ -1998,14 +1998,14 @@ def main() -> int:
         assert "score(Pack(10)) + deepScore(Out(Pack(5)))" in new_y, f"missing renamed call-site ctors: {new_y!r}"
         run_y_dir = root / "run_param_pat_ctor_rename"
         run_y_dir.mkdir(parents=True)
-        (run_y_dir / "main.gsa").write_text(new_y, encoding="utf-8")
-        res_y = subprocess.run([abs_geisha_bin, "run", str(run_y_dir / "main.gsa")], cwd=str(run_y_dir), env=run_env, capture_output=True, text=True, timeout=60)
+        (run_y_dir / "main.sdr").write_text(new_y, encoding="utf-8")
+        res_y = subprocess.run([abs_sidra_bin, "run", str(run_y_dir / "main.sdr")], cwd=str(run_y_dir), env=run_env, capture_output=True, text=True, timeout=60)
         assert res_y.returncode == 0 and res_y.stdout.strip() == "20", f"renamed param-pat ctor failed to run: rc={res_y.returncode} stdout={res_y.stdout!r} stderr={res_y.stderr!r}"
 
-        # (z) Shadowed `ensures x -> x >= 0` binder with destructured `Box(x): Box`: definition + rename + `geisha check` (Round 2 P2 #5)
+        # (z) Shadowed `ensures x -> x >= 0` binder with destructured `Box(x): Box`: definition + rename + `sidra check` (Round 2 P2 #5)
         z_dir = root / "ensures_shadow_lsp"
         z_dir.mkdir(parents=True)
-        z_path = z_dir / "main.gsa"
+        z_path = z_dir / "main.sdr"
         z_src = (
             "data Box (Int)\n"
             "def value(Box(x): Box): Int\n"
@@ -2016,7 +2016,7 @@ def main() -> int:
         z_path.write_text(z_src, encoding="utf-8")
         z_uri = path_to_uri(z_path)
         client.notifications.clear()
-        client.notify("textDocument/didOpen", {"textDocument": {"uri": z_uri, "languageId": "geisha", "version": 1, "text": z_src}})
+        client.notify("textDocument/didOpen", {"textDocument": {"uri": z_uri, "languageId": "sidra", "version": 1, "text": z_src}})
         assert client.wait_diag_for(z_uri) == []
         ens_line = "    ensures x -> x >= 0"
         lhs_x_col = ens_line.index("x ->")
@@ -2041,9 +2041,9 @@ def main() -> int:
         assert "    ensures out -> out >= 0" in new_z, f"both sides of `ensures x -> x >= 0` must rename to `out`: {new_z!r}"
         chk_z_dir = root / "check_ensures_shadow_rename"
         chk_z_dir.mkdir(parents=True)
-        (chk_z_dir / "main.gsa").write_text(new_z, encoding="utf-8")
-        res_z = subprocess.run([abs_geisha_bin, "check", str(chk_z_dir / "main.gsa")], cwd=str(chk_z_dir), env=run_env, capture_output=True, text=True, timeout=60)
-        assert res_z.returncode == 0, f"renamed shadowed ensures file failed `geisha check`: rc={res_z.returncode} stdout={res_z.stdout!r} stderr={res_z.stderr!r}"
+        (chk_z_dir / "main.sdr").write_text(new_z, encoding="utf-8")
+        res_z = subprocess.run([abs_sidra_bin, "check", str(chk_z_dir / "main.sdr")], cwd=str(chk_z_dir), env=run_env, capture_output=True, text=True, timeout=60)
+        assert res_z.returncode == 0, f"renamed shadowed ensures file failed `sidra check`: rc={res_z.returncode} stdout={res_z.stdout!r} stderr={res_z.stderr!r}"
 
         # Second chained definition + rename after updating document (`ensures out -> out >= 0` -> `finalOut`, Round 3 P2 #3)
         client.notifications.clear()
@@ -2073,14 +2073,14 @@ def main() -> int:
         new_z2 = apply_edits(new_z, ren_ens2["result"]["changes"][z_uri])
         assert "def value(Box(x): Box): Int" in new_z2, f"parameter `Box(x)` should stay untouched on 2nd rename: {new_z2!r}"
         assert "    ensures finalOut -> finalOut >= 0" in new_z2, f"2nd rename must update both sides of `ensures out -> out >= 0`: {new_z2!r}"
-        (chk_z_dir / "main.gsa").write_text(new_z2, encoding="utf-8")
-        res_z2 = subprocess.run([abs_geisha_bin, "check", str(chk_z_dir / "main.gsa")], cwd=str(chk_z_dir), env=run_env, capture_output=True, text=True, timeout=60)
-        assert res_z2.returncode == 0, f"2nd renamed ensures file failed `geisha check`: rc={res_z2.returncode} stdout={res_z2.stdout!r} stderr={res_z2.stderr!r}"
+        (chk_z_dir / "main.sdr").write_text(new_z2, encoding="utf-8")
+        res_z2 = subprocess.run([abs_sidra_bin, "check", str(chk_z_dir / "main.sdr")], cwd=str(chk_z_dir), env=run_env, capture_output=True, text=True, timeout=60)
+        assert res_z2.returncode == 0, f"2nd renamed ensures file failed `sidra check`: rc={res_z2.returncode} stdout={res_z2.stdout!r} stderr={res_z2.stderr!r}"
 
         # (aa) LSP hover on `(KnownLabel l) => ...` must render `(KnownLabel l)` without leaking `$builtin.` (Round 5 P2 #2)
         aa_dir = root / "knownlabel_hover_lsp"
         aa_dir.mkdir(parents=True)
-        aa_path = aa_dir / "main.gsa"
+        aa_path = aa_dir / "main.sdr"
         aa_src = (
             "use std.generic.{Field, fieldName}\n"
             "pub def (KnownLabel l) => labelOf(f: Field l Int): String = fieldName(f)\n"
@@ -2089,7 +2089,7 @@ def main() -> int:
         aa_path.write_text(aa_src, encoding="utf-8")
         aa_uri = path_to_uri(aa_path)
         client.notifications.clear()
-        client.notify("textDocument/didOpen", {"textDocument": {"uri": aa_uri, "languageId": "geisha", "version": 1, "text": aa_src}})
+        client.notify("textDocument/didOpen", {"textDocument": {"uri": aa_uri, "languageId": "sidra", "version": 1, "text": aa_src}})
         assert client.wait_diag_for(aa_uri) == []
         hov_kl = client.request("textDocument/hover", {
             "textDocument": {"uri": aa_uri},
@@ -2103,7 +2103,7 @@ def main() -> int:
         # (ab) Ordinary identifiers `open` and `mod` must be renameable (no longer reserved keywords)
         ab_dir = root / "open_mod_ident_lsp"
         ab_dir.mkdir(parents=True)
-        ab_path = ab_dir / "main.gsa"
+        ab_path = ab_dir / "main.sdr"
         ab_src = (
             "def open(mod: Int): Int = mod\n"
             "def main(): Void = { let _ = open(1); () }\n"
@@ -2111,7 +2111,7 @@ def main() -> int:
         ab_path.write_text(ab_src, encoding="utf-8")
         ab_uri = path_to_uri(ab_path)
         client.notifications.clear()
-        client.notify("textDocument/didOpen", {"textDocument": {"uri": ab_uri, "languageId": "geisha", "version": 1, "text": ab_src}})
+        client.notify("textDocument/didOpen", {"textDocument": {"uri": ab_uri, "languageId": "sidra", "version": 1, "text": ab_src}})
         assert client.wait_diag_for(ab_uri) == []
         prep_open = client.request("textDocument/prepareRename", {
             "textDocument": {"uri": ab_uri},
@@ -2127,7 +2127,7 @@ def main() -> int:
         # (ac) Deprecated syntax emits LSP Warning (severity == 2) diagnostics on successful check
         ac_dir = root / "dep_warn_lsp"
         ac_dir.mkdir(parents=True)
-        ac_path = ac_dir / "main.gsa"
+        ac_path = ac_dir / "main.sdr"
         ac_src = (
             "concept OldC a { val: a -> Int }\n"
             "def main(): Void = ()\n"
@@ -2135,7 +2135,7 @@ def main() -> int:
         ac_path.write_text(ac_src, encoding="utf-8")
         ac_uri = path_to_uri(ac_path)
         client.notifications.clear()
-        client.notify("textDocument/didOpen", {"textDocument": {"uri": ac_uri, "languageId": "geisha", "version": 1, "text": ac_src}})
+        client.notify("textDocument/didOpen", {"textDocument": {"uri": ac_uri, "languageId": "sidra", "version": 1, "text": ac_src}})
         ac_diags = client.wait_diag_for(ac_uri)
         assert len(ac_diags) == 1, f"expected 1 deprecation warning diagnostic, got: {ac_diags}"
         assert ac_diags[0].get("severity") == 2, f"expected severity 2 (Warning), got: {ac_diags[0]}"
@@ -2153,7 +2153,7 @@ def main() -> int:
         rc = client.proc.wait(timeout=10)
         assert rc == 0, f"expected exit code 0, got {rc}"
 
-    print("PASS [geisha_lsp]: JSON-RPC stdio round-trip (diagnostics, hover, definition, references, prepareRename/rename, inlayHint, codeAction, documentSymbol, completion, UTF-8/CRLF, didClose, shutdown) verified!")
+    print("PASS [sidra_lsp]: JSON-RPC stdio round-trip (diagnostics, hover, definition, references, prepareRename/rename, inlayHint, codeAction, documentSymbol, completion, UTF-8/CRLF, didClose, shutdown) verified!")
     return 0
 
 

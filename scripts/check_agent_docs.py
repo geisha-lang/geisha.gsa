@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Guardrail script enforcing that Geisha's agent docs, bundles, and diagnostics stay in sync."""
+"""Guardrail script enforcing that Sidra's agent docs, bundles, and diagnostics stay in sync."""
 
 from __future__ import annotations
 
@@ -14,24 +14,24 @@ sys.path.insert(0, str(ROOT / "scripts"))
 import gen_stdlib  # noqa: E402
 
 LANGUAGE_SURFACE_FILES = {
-    "src/ast.gsa",
-    "src/lexer.gsa",
-    "src/parser.gsa",
-    "src/infer.gsa",
-    "src/infer/unify.gsa",
-    "src/infer/concepts.gsa",
-    "src/infer/objc.gsa",
-    "src/core.gsa",
-    "src/core/ir.gsa",
-    "src/core/lower.gsa",
-    "src/core/mono.gsa",
-    "src/core/contracts.gsa",
-    "src/core/escape.gsa",
-    "src/core/hof.gsa",
-    "src/core/pipeline.gsa",
-    "src/loader.gsa",
-    "src/pkg.gsa",
-    "src/geisha.gsa",
+    "src/ast.sdr",
+    "src/lexer.sdr",
+    "src/parser.sdr",
+    "src/infer.sdr",
+    "src/infer/unify.sdr",
+    "src/infer/concepts.sdr",
+    "src/infer/objc.sdr",
+    "src/core.sdr",
+    "src/core/ir.sdr",
+    "src/core/lower.sdr",
+    "src/core/mono.sdr",
+    "src/core/contracts.sdr",
+    "src/core/escape.sdr",
+    "src/core/hof.sdr",
+    "src/core/pipeline.sdr",
+    "src/loader.sdr",
+    "src/pkg.sdr",
+    "src/sidra.sdr",
 }
 
 
@@ -40,7 +40,7 @@ def check_bundles(errors: list[str]) -> None:
     actual_stdlib = gen_stdlib.STDLIB_OUT.read_text(encoding="utf-8") if gen_stdlib.STDLIB_OUT.exists() else ""
     if actual_stdlib != expected_stdlib:
         errors.append(
-            "src/stdlib_bundle.gsa is out of sync with stdlib/ or scripts/gen_stdlib.py — run `make stdlib-bundle`."
+            "src/stdlib_bundle.sdr is out of sync with stdlib/ or scripts/gen_stdlib.py — run `make stdlib-bundle`."
         )
 
     if not gen_stdlib.GUIDE_MD.exists():
@@ -51,7 +51,7 @@ def check_bundles(errors: list[str]) -> None:
     actual_guide = gen_stdlib.GUIDE_OUT.read_text(encoding="utf-8") if gen_stdlib.GUIDE_OUT.exists() else ""
     if actual_guide != expected_guide:
         errors.append(
-            "src/guide_bundle.gsa is out of sync with AGENT_GUIDE.md — run `make stdlib-bundle`."
+            "src/guide_bundle.sdr is out of sync with AGENT_GUIDE.md — run `make stdlib-bundle`."
         )
 
 
@@ -60,7 +60,7 @@ def check_stdlib_coverage(errors: list[str]) -> None:
     registered = {rel for _, rel in gen_stdlib.MODULES}
     on_disk = {
         p.relative_to(gen_stdlib.STDLIB_DIR).as_posix()
-        for p in sorted(gen_stdlib.STDLIB_DIR.glob("*/*.gsa"))
+        for p in sorted(gen_stdlib.STDLIB_DIR.glob("*/*.sdr"))
     }
     missing_from_gen = sorted(on_disk - registered)
     if missing_from_gen:
@@ -78,12 +78,12 @@ def check_stdlib_coverage(errors: list[str]) -> None:
 
 
 def check_cli_coverage(errors: list[str]) -> None:
-    driver_src = (ROOT / "src" / "geisha.gsa").read_text(encoding="utf-8")
+    driver_src = (ROOT / "src" / "sidra.sdr").read_text(encoding="utf-8")
     guide_text = gen_stdlib.GUIDE_MD.read_text(encoding="utf-8")
 
     m = re.search(r"def isSubcommandWord\b.*?\n\n", driver_src, flags=re.S)
     if not m:
-        errors.append("Could not locate `isSubcommandWord` in src/geisha.gsa.")
+        errors.append("Could not locate `isSubcommandWord` in src/sidra.sdr.")
         return
     subcmds = re.findall(r'w == "([a-z0-9_-]+)"', m.group(0))
 
@@ -91,10 +91,10 @@ def check_cli_coverage(errors: list[str]) -> None:
     usage_text = usage_m.group(0) if usage_m else ""
 
     for sc in subcmds:
-        if f"geisha {sc}" not in usage_text:
-            errors.append(f"CLI subcommand `geisha {sc}` is not documented in printUsage() (src/geisha.gsa).")
-        if f"geisha {sc}" not in guide_text:
-            errors.append(f"CLI subcommand `geisha {sc}` is not documented in AGENT_GUIDE.md.")
+        if f"sidra {sc}" not in usage_text:
+            errors.append(f"CLI subcommand `sidra {sc}` is not documented in printUsage() (src/sidra.sdr).")
+        if f"sidra {sc}" not in guide_text:
+            errors.append(f"CLI subcommand `sidra {sc}` is not documented in AGENT_GUIDE.md.")
 
 
 MAX_PRELUDE_PRIMS = 221
@@ -102,10 +102,10 @@ MAX_ACTIVE_PRELUDE_PRIMS = 35
 
 
 def check_prelude_ceiling(errors: list[str]) -> None:
-    unify_src = (ROOT / "src" / "infer" / "unify.gsa").read_text(encoding="utf-8")
+    unify_src = (ROOT / "src" / "infer" / "unify.sdr").read_text(encoding="utf-8")
     m = re.search(r"pub def preludePrimSpecs\(\):.*?\n\]", unify_src, flags=re.S)
     if not m:
-        errors.append("Could not locate `preludePrimSpecs()` in src/infer/unify.gsa.")
+        errors.append("Could not locate `preludePrimSpecs()` in src/infer/unify.sdr.")
         return
     entries = re.findall(r'^\s*\("([^"]+)",\s*"[^"]+"\)', m.group(0), flags=re.M)
     if len(entries) > MAX_PRELUDE_PRIMS:
@@ -127,7 +127,7 @@ def check_prelude_ceiling(errors: list[str]) -> None:
 
 
 def check_stdlib_opaque(errors: list[str]) -> None:
-    for path in sorted(gen_stdlib.STDLIB_DIR.glob("*/*.gsa")):
+    for path in sorted(gen_stdlib.STDLIB_DIR.glob("*/*.sdr")):
         text = path.read_text(encoding="utf-8")
         # Find non-opaque `pub data Name ... { ... }` or `pub data Name(...)`
         for m in re.finditer(r"(?m)^pub data\s+([A-Z]\w*)[^{\n(]*(\{[^}]*\}|\([^)]*\))", text):
@@ -141,7 +141,7 @@ def check_stdlib_opaque(errors: list[str]) -> None:
 
 
 def check_no_raw_byte_errors(errors: list[str]) -> None:
-    for rel in ("src/lexer.gsa", "src/parser.gsa", "src/infer.gsa", "src/infer/unify.gsa", "src/infer/concepts.gsa", "src/infer/objc.gsa"):
+    for rel in ("src/lexer.sdr", "src/parser.sdr", "src/infer.sdr", "src/infer/unify.sdr", "src/infer/concepts.sdr", "src/infer/objc.sdr"):
         text = (ROOT / rel).read_text(encoding="utf-8")
         for lineno, line in enumerate(text.splitlines(), 1):
             if "at byte " in line and not line.lstrip().startswith("//"):

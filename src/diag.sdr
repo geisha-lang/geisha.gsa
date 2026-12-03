@@ -1,0 +1,414 @@
+// Source-mapped diagnostics (`diag`): compact 1D format built for both Agents and humans.
+//
+// Example:
+//   foo.sdr:2:18: error[type]: expected `Int`, found `String`
+//     near: "oops"
+//     line 2: let x: Int = "oops";
+//     hint: ...
+
+use std.option.{Option, Some, None}
+use std.vec.{Vec, vecNew, vecPush, vecLen, vecGetOr, vecSet}
+use std.buf.{bufNew, bufPushStr, bufPushByte, bufToString}
+use std.str.intToStr
+use sys.io.eprintLn
+use ast.Span
+
+pub def clampOffset(pos: Int, totalLen: Int): Int
+    requires totalLen >= 0
+    ensures r -> 0 <= r && r <= totalLen
+= if (pos < 0) 0 else if (pos > totalLen) totalLen else pos
+
+pub def clampSpanEnd(clampedStart: Int, endPos: Int, totalLen: Int): Int
+    requires 0 <= clampedStart && clampedStart <= totalLen
+    ensures r -> clampedStart <= r && r <= totalLen
+= if (endPos < clampedStart) clampedStart else if (endPos > totalLen) totalLen else endPos
+
+pub def hexDigitUpperByte(nib: Int): Int
+    requires 0 <= nib && nib < 16
+    ensures r -> (48 <= r && r <= 57) || (65 <= r && r <= 70)
+= if (nib < 10) 48 + nib else 55 + nib
+
+pub def hexNibbleVal(b: Int): Int
+    ensures r -> r == -1 || (0 <= r && r < 16)
+= if (b >= 48 && b <= 57) b - 48
+  else if (b >= 65 && b <= 70) b - 55
+  else if (b >= 97 && b <= 102) b - 87
+  else -1
+
+pub data SourceFile {
+    MkSourceFile { sfPath: String, sfContent: String, sfIsBuiltinStdlib: Bool },
+}
+
+pub data DiagRecord {
+    MkDiagRecord {
+        drKind: String,
+        drFileId: Int,
+        drStart: Int,
+        drEnd: Int,
+        drMsg: String,
+        drHint: Option String,
+    },
+}
+
+def gDiagFiles: Cell (Vec SourceFile) = cell vecNew()
+def gDiagLineTables: Cell (Vec (Option (Vec Int))) = cell vecNew()
+def gLastDiag: Cell (Option DiagRecord) = cell None
+def gDiagCaptureWarns: Cell Bool = cell false
+def gDiagWarns: Cell (Vec String) = cell vecNew()
+def gDiagWarnRecs: Cell (Vec DiagRecord) = cell vecNew()
+def gDiagLastWarnRec: Cell (Option DiagRecord) = cell None
+def gDiagSpecMarks: Cell (List Int) = cell Nil
+def gDiagSpecBuf: Cell (Vec (String, Option DiagRecord)) = cell vecNew()
+
+pub def diagReset(): Void = {
+    gDiagFiles <- vecNew();
+    gDiagLineTables <- vecNew();
+    gLastDiag <- None;
+    gDiagLastWarnRec <- None;
+    gDiagWarnRecs <- vecNew();
+    gDiagSpecMarks <- Nil;
+    gDiagSpecBuf <- vecNew()
+}
+
+pub def diagSetCaptureWarnings(enable: Bool): Void = {
+    gDiagCaptureWarns <- enable;
+    gDiagWarns <- vecNew();
+    gDiagWarnRecs <- vecNew()
+}
+
+pub def diagTakeCapturedWarnings(): Vec String = {
+    let ws = @gDiagWarns;
+    gDiagWarns <- vecNew();
+    ws
+}
+
+pub def diagTakeCapturedWarnRecs(): Vec DiagRecord = {
+    let rs = @gDiagWarnRecs;
+    gDiagWarnRecs <- vecNew();
+    rs
+}
+
+pub def diagBeginSpeculativeWarnings(): Void = {
+    let mark = vecLen(@gDiagSpecBuf);
+    gDiagSpecMarks <- Cons(mark, @gDiagSpecMarks)
+}
+
+pub def diagCommitSpeculativeWarnings(): Void =
+    match @gDiagSpecMarks {
+        Nil -> (),
+        Cons(_, rest) -> {
+            gDiagSpecMarks <- rest;
+            match rest {
+                Nil -> {
+                    let buf = @gDiagSpecBuf;
+                    gDiagSpecBuf <- vecNew();
+                    let n = vecLen(buf);
+                    let i = cell 0;
+                    while (@i < n) {
+                        let (msg, recOpt) = vecGetOr(buf, @i, ("", None));
+                        if (@gDiagCaptureWarns) {
+                            vecPush(@gDiagWarns, msg);
+                            match recOpt {
+                                Some(r) -> vecPush(@gDiagWarnRecs, r),
+                                None -> (),
+                            }
+                        } else {
+                            eprintLn(msg)
+                        };
+                        i <- @i + 1
+                    }
+                },
+                Cons(_, _) -> (),
+            }
+        },
+    }
+
+pub def diagDiscardSpeculativeWarnings(): Void =
+    match @gDiagSpecMarks {
+        Nil -> gDiagSpecBuf <- vecNew(),
+        Cons(mark, rest) -> {
+            gDiagSpecMarks <- rest;
+            let cur = @gDiagSpecBuf;
+            let kept = vecNew();
+            let n = vecLen(cur);
+            let limit = if (mark < n) mark else n;
+            let i = cell 0;
+            while (@i < limit) {
+                vecPush(kept, vecGetOr(cur, @i, ("", None)));
+                i <- @i + 1
+            };
+            gDiagSpecBuf <- kept
+        },
+    }
+
+pub def diagEmitWarn(msg: String): Void = {
+    let recOpt = @gDiagLastWarnRec;
+    gDiagLastWarnRec <- None;
+    match @gDiagSpecMarks {
+        Cons(_, _) -> vecPush(@gDiagSpecBuf, (msg, recOpt)),
+        Nil ->
+            if (@gDiagCaptureWarns) {
+                vecPush(@gDiagWarns, msg);
+                match recOpt {
+                    Some(r) -> vecPush(@gDiagWarnRecs, r),
+                    None -> (),
+                }
+            } else {
+                eprintLn(msg)
+            },
+    }
+}
+
+pub def diagLastError(): Option DiagRecord = @gLastDiag
+
+pub def diagRegisterFile(path: String, src: String): Int = {
+    let fs = @gDiagFiles;
+    vecPush(fs, MkSourceFile { sfPath: path, sfContent: src, sfIsBuiltinStdlib: false });
+    vecPush(@gDiagLineTables, None);
+    vecLen(fs)
+}
+
+pub def diagRegisterBuiltinStdlibFile(path: String, src: String): Int = {
+    let fs = @gDiagFiles;
+    vecPush(fs, MkSourceFile { sfPath: path, sfContent: src, sfIsBuiltinStdlib: true });
+    vecPush(@gDiagLineTables, None);
+    vecLen(fs)
+}
+
+pub def diagGetFile(fileId: Int): Option SourceFile = {
+    let fs = @gDiagFiles;
+    if (fileId <= 0 || fileId > vecLen(fs)) None
+    else Some(vecGetOr(fs, fileId - 1, MkSourceFile { sfPath: "", sfContent: "", sfIsBuiltinStdlib: false }))
+}
+
+pub def diagRegisteredFiles(): Vec SourceFile = @gDiagFiles
+
+def buildLineStarts(src: String): Vec Int = {
+    let starts: Vec Int = vecNew();
+    vecPush(starts, 0);
+    let n = strLen(src);
+    let i = cell 0;
+    while (@i < n) {
+        let idx = @i;
+        if (strByteAt(src, idx) == 10) vecPush(starts, idx + 1) else ();
+        i <- idx + 1
+    };
+    starts
+}
+
+def getOrBuildLineStarts(fileId: Int, src: String): Vec Int = {
+    let tbls = @gDiagLineTables;
+    let idx = fileId - 1;
+    match vecGetOr(tbls, idx, None) {
+        Some(v) -> v,
+        None -> {
+            let v = buildLineStarts(src);
+            vecSet(tbls, idx, Some(v));
+            v
+        },
+    }
+}
+
+def lineColForFilePos(fileId: Int, src: String, pos: Int): (Int, Int) = {
+    let starts = getOrBuildLineStarts(fileId, src);
+    let lo = cell 0;
+    let hi = cell (vecLen(starts) - 1);
+    while (@lo < @hi) {
+        let mid = (@lo + @hi + 1) / 2;
+        if (vecGetOr(starts, mid, 0) <= pos) lo <- mid
+        else hi <- mid - 1
+    };
+    let lineIdx = @lo;
+    let lineStart = vecGetOr(starts, lineIdx, 0);
+    (lineIdx + 1, (pos - lineStart) + 1)
+}
+
+/// Fast O(log L) 1-based `(line, col)` lookup for a `Span` using cached per-file line tables.
+/// Returns `(0, 0)` when `sp.fileId` is invalid or unregistered.
+pub def diagSpanLineCol(sp: Span): (Int, Int) =
+    match diagGetFile(sp.fileId) {
+        None -> (0, 0),
+        Some(sf) -> {
+            let src = sf.sfContent;
+            let pos = clampOffset(sp.start, strLen(src));
+            lineColForFilePos(sp.fileId, src, pos)
+        },
+    }
+
+def shortDiagKind(kind: String): String =
+    if (kind == "Type error") "type"
+    else if (kind == "Parse error") "syntax"
+    else if (kind == "Lex error") "lex"
+    else kind
+
+def trimWsSlice(src: String, start: Int, end: Int): String = {
+    let s = cell start;
+    let e = cell end;
+    while (@s < @e && (strByteAt(src, @s) == 32 || strByteAt(src, @s) == 9)) {
+        s <- @s + 1
+    };
+    while (@e > @s && (strByteAt(src, @e - 1) == 32 || strByteAt(src, @e - 1) == 9 || strByteAt(src, @e - 1) == 13)) {
+        e <- @e - 1
+    };
+    strSlice(src, @s, @e)
+}
+
+pub def diagSpanTerm(sp: Span): Option String =
+    match diagGetFile(sp.fileId) {
+        None -> None,
+        Some(sf) -> {
+            let src = sf.sfContent;
+            let n = strLen(src);
+            let s = clampOffset(sp.start, n);
+            let e = clampSpanEnd(s, sp.end, n);
+            if (e <= s) None
+            else {
+                let raw = trimWsSlice(src, s, e);
+                let rn = strLen(raw);
+                if (rn == 0) None
+                else {
+                    let b = bufNew();
+                    let i = cell 0;
+                    let prevSpace = cell false;
+                    let outLen = cell 0;
+                    while (@i < rn && @outLen < 50) {
+                        let ch = strByteAt(raw, @i);
+                        if (ch == 10 || ch == 13 || ch == 9 || ch == 32) {
+                            if (!@prevSpace) {
+                                bufPushByte(b, 32);
+                                outLen <- @outLen + 1;
+                                prevSpace <- true
+                            } else ()
+                        } else {
+                            bufPushByte(b, ch);
+                            outLen <- @outLen + 1;
+                            prevSpace <- false
+                        };
+                        i <- @i + 1
+                    };
+                    if (@i < rn) bufPushStr(b, "...") else ();
+                    Some(bufToString(b))
+                }
+            }
+        },
+    }
+
+def formatDiagCommon(
+    severity: String,
+    tag: String,
+    fileId: Int,
+    startByte: Int,
+    endByte: Int,
+    msg: String,
+    hintOpt: Option String,
+    showNear: Bool
+): String = {
+    let hintSuffix = match hintOpt {
+        Some(h) -> "\n  hint: " + h,
+        None -> "",
+    };
+    match diagGetFile(fileId) {
+        None -> severity + "[" + tag + "]: " + msg + hintSuffix,
+        Some(sf) -> {
+            let src = sf.sfContent;
+            let n = strLen(src);
+            let pos = clampOffset(startByte, n);
+            let (lineNum, colNum) = lineColForFilePos(fileId, src, pos);
+            let ls = pos - (colNum - 1);
+            let le = cell pos;
+            while (@le < n && strByteAt(src, @le) != 10) {
+                le <- @le + 1
+            };
+            let lineEndRaw = @le;
+            let lineEnd =
+                if (lineEndRaw > ls && strByteAt(src, lineEndRaw - 1) == 13) lineEndRaw - 1
+                else lineEndRaw;
+            let lineText = trimWsSlice(src, ls, lineEnd);
+            let rawEnd = if (endByte > pos) endByte else pos;
+            let clampedEnd = if (rawEnd < lineEnd) rawEnd else lineEnd;
+            let spanText =
+                if (showNear && clampedEnd > pos && clampedEnd - pos <= 80) trimWsSlice(src, pos, clampedEnd)
+                else "";
+            let lineStr = intToStr(lineNum);
+            let out = bufNew();
+            bufPushStr(out, sf.sfPath);
+            bufPushStr(out, ":");
+            bufPushStr(out, lineStr);
+            bufPushStr(out, ":");
+            bufPushStr(out, intToStr(colNum));
+            bufPushStr(out, ": ");
+            bufPushStr(out, severity);
+            bufPushStr(out, "[");
+            bufPushStr(out, tag);
+            bufPushStr(out, "]: ");
+            bufPushStr(out, msg);
+            if (strLen(spanText) > 0 && spanText != lineText) {
+                bufPushStr(out, "\n  near: ");
+                bufPushStr(out, spanText)
+            } else ();
+            if (strLen(lineText) > 0) {
+                bufPushStr(out, "\n  line ");
+                bufPushStr(out, lineStr);
+                bufPushStr(out, ": ");
+                bufPushStr(out, lineText)
+            } else ();
+            bufPushStr(out, hintSuffix);
+            bufToString(out)
+        },
+    }
+}
+
+def formatDiagInternal(kind: String, fileId: Int, startByte: Int, endByte: Int, msg: String, hintOpt: Option String, showNear: Bool): String = {
+    let tag = shortDiagKind(kind);
+    gLastDiag <- Some(MkDiagRecord {
+        drKind: tag,
+        drFileId: fileId,
+        drStart: startByte,
+        drEnd: endByte,
+        drMsg: msg,
+        drHint: hintOpt,
+    });
+    formatDiagCommon("error", tag, fileId, startByte, endByte, msg, hintOpt, showNear)
+}
+
+pub def formatDiagAtWithHint(kind: String, fileId: Int, startByte: Int, endByte: Int, msg: String, hintOpt: Option String): String =
+    formatDiagInternal(kind, fileId, startByte, endByte, msg, hintOpt, true)
+
+pub def formatDiagAt(kind: String, fileId: Int, startByte: Int, endByte: Int, msg: String): String =
+    formatDiagInternal(kind, fileId, startByte, endByte, msg, None, true)
+
+pub def formatSpanWarnHint(kind: String, sp: Span, msg: String, hint: String): String = {
+    let hintOpt = if (strLen(hint) > 0) Some(hint) else None;
+    gDiagLastWarnRec <- Some(MkDiagRecord {
+        drKind: kind,
+        drFileId: sp.fileId,
+        drStart: sp.start,
+        drEnd: sp.end,
+        drMsg: msg,
+        drHint: hintOpt,
+    });
+    formatDiagCommon("warning", kind, sp.fileId, sp.start, sp.end, msg, hintOpt, false)
+}
+
+pub def formatSpanDiag(kind: String, sp: Span, msg: String): String =
+    formatDiagInternal(kind, sp.fileId, sp.start, sp.end, msg, None, true)
+
+pub def formatSpanDiagNoNear(kind: String, sp: Span, msg: String): String =
+    formatDiagInternal(kind, sp.fileId, sp.start, sp.end, msg, None, false)
+
+pub def formatSpanDiagHint(kind: String, sp: Span, msg: String, hint: String): String =
+    formatDiagInternal(kind, sp.fileId, sp.start, sp.end, msg, Some(hint), true)
+
+pub def isFormattedDiag(s: String): Bool = {
+    let n = strLen(s);
+    let i = cell 0;
+    let found = cell false;
+    while (@i + 6 <= n && !@found && strByteAt(s, @i) != 10) {
+        let p = @i;
+        if (strByteAt(s, p) == 101 && strByteAt(s, p + 1) == 114 && strByteAt(s, p + 2) == 114 && strByteAt(s, p + 3) == 111 && strByteAt(s, p + 4) == 114 && (strByteAt(s, p + 5) == 91 || strByteAt(s, p + 5) == 58)) {
+            found <- true
+        } else ();
+        i <- p + 1
+    };
+    @found
+}

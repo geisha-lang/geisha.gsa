@@ -1,0 +1,2688 @@
+// SMT-based Static Contract & Safety Verifier (`verify`)
+//
+// Translates monomorphized Core IR (with preserved contract markers) into
+// SMT-LIB2 verification conditions using exact 32-bit/64-bit two's-complement
+// BitVectors (`(_ BitVec 32)` / `(_ BitVec 64)`) and truncating-toward-zero
+// signed division/remainder (`bvsdiv`/`bvsrem`), matching Sidra/LLVM semantics.
+
+use std.control.{Foldable, forEach, foldl, any, all}
+use std.option.{Option, Some, None}
+use std.result.{Result, Ok, Err}
+use std.list.{listRev, listAppend, listLen, listMap}
+use std.str.{intToStr, strStartsWith}
+use std.map.{Map, mapNew, mapGet, mapInsert, mapContains}
+use std.codec.{Value, VBool, VInt, VStr, VArr, VObj}
+use json.{stringify}
+use ast.{
+    Span,
+    Type,
+    TyCon,
+    TyComp,
+    ScmMono,
+    schemeBody,
+    LitInt,
+    LitInt32,
+    LitInt64,
+    LitChar,
+    LitBool,
+    LitStr,
+    LitUnit,
+    BinOp,
+    OpAdd,
+    OpSub,
+    OpMul,
+    OpDiv,
+    OpRem,
+    OpAnd,
+    OpOr,
+    OpBitAnd,
+    OpBitOr,
+    OpBitXor,
+    OpShl,
+    OpShr,
+    OpUshr,
+    OpEq,
+    OpNe,
+    OpLt,
+    OpLe,
+    OpGt,
+    OpGe,
+    UnNot,
+    UnNeg,
+    UnBitNot,
+    VarDecl,
+    assocLookup,
+    listContainsStr,
+    forEachZip,
+    Plate, eachChild, anyChild
+}
+use core.{
+    TaggedTerm,
+    MkTerm,
+    CoreArm,
+    TmLit,
+    TmVar,
+    TmGlobalVar,
+    TmTuple,
+    TmBlock,
+    TmMakeCls,
+    TmApplyCls,
+    TmApplyDir,
+    TmBin,
+    TmUn,
+    TmLet,
+    TmIf,
+    TmWhile,
+    TmMatch,
+    TmMakeData,
+    TmGetTag,
+    FunDef,
+    GlobalValDef,
+    CoreProgram
+}
+use diag.{diagGetFile, diagSpanLineCol, formatSpanDiag, formatSpanDiagHint}
+use smt.{
+    SmtSort,
+    SmtBv,
+    LocSort,
+    LocScalar,
+    LocNonScalar,
+    CellKnown,
+    CellUnknownNonScalar,
+    ArrMemKnown,
+    ArrMemNonScalar,
+    SmtSymKind,
+    SymModeled,
+    SymUnmodeled,
+    SmtDecl,
+    SmtDeclConst,
+    SmtDeclFun,
+    SmtTerm,
+    SmtRaw,
+    SmtApp,
+    SmtAsConst,
+    smtSortArr32,
+    ensureDeclOnce,
+    ensureStrLenDecl,
+    ensureStrByteAtDecl,
+    renderSmtTerm,
+    smtQuantTerm,
+    smtListContainsSym,
+    smtDeclListContainsSym
+}
+use verify.solver.{
+    EnsClause,
+    FnSpec,
+    MkFnSpec,
+    ObResult,
+    SymState,
+    MkSymState,
+    VerifyCtx,
+    MkVerifyCtx,
+    isInternalVarName,
+    eachWhileNoErr,
+    ctxWithOldState,
+    ctxPushUnfold,
+    ctxEnterQuantifier,
+    ctxForFn,
+    assocSet,
+    addUnique,
+    assocKeysUnique,
+    encodeLosslessSmtIdent,
+    freshSym,
+    freshLoc,
+    bvLitForBits,
+    bvLit64,
+    bvZero,
+    typeBitWidth,
+    typeToSmtSort,
+    isArrayType,
+    isMutArrayType,
+    isCellType,
+    elemTypeOf,
+    elemSortForContainer,
+    zeroValForElemTy,
+    isStringType,
+    stWithHeapFrom,
+    stWithHeapCellsArrs,
+    stWithData,
+    stWithVars,
+    stWithVar,
+    stWithDeclsPathUsers,
+    stWithDeclsAndPath,
+    stWithDecls,
+    stWithPath,
+    stWithCells,
+    stWithArrMems,
+    smtNot,
+    smtBoolIte,
+    havocLocs,
+    recordObResult,
+    recordUnknown,
+    recordFailed,
+    flushPendingObligations,
+    dischargeObligation,
+    dischargeOptGoal,
+    isPureSmtIteType,
+    smtExactPopCount32,
+    smtExactCtz32,
+    smtExactClz32
+}
+use verify.analysis.{
+    extractFnSpec,
+    collectDirectCallees,
+    canReachFn,
+    bindPatEffectVars,
+    isShadowedByDecl,
+    isKnownLocalOnlyIntrinsic,
+    computeAmbientHeapEffectFns,
+    scanEffectsInTerm,
+    isModeledValueType,
+    smtRepSortForType,
+    addTypeRangeInvariants,
+    guardImplies,
+    equateCompositeUnderGuard,
+    bindPatternInSym,
+    typeContainsMutableRec,
+    typeContainsMutOrImmRec,
+    collectMutAndImmLocsFromSym,
+    recordVisitedMutAndImmLocs,
+    collectMutSlotCounts,
+    slotsMayAlias,
+    isSideEffectFreeVerifyTerm,
+    isPureUnfoldableTerm,
+    termReadsHeapContainer,
+    smtQuantSortForType,
+    fnIsInCycle,
+    isTerminatingForReflect,
+    quantRangeGuard,
+    buildAdtVerifyMaps,
+    newVerifyPathMatcher,
+    isSpanInVerifyScopes,
+    isUserFnToVerify,
+    isMarkedOrNestedVerifiedFn,
+    scopeHasMarkedVerifiedFn,
+    shouldSelectFnForVerify
+}
+
+def andOptCond(a: Option String, b: Option String): Option String = match (a, b) {
+    (Some("true"), Some(c2)) -> Some(c2),
+    (Some(c1), Some("true")) -> Some(c1),
+    (Some(c1), Some(c2)) -> Some("(and " + c1 + " " + c2 + ")"),
+    _ -> None,
+}
+
+def prependGuardedPrefix(srcPath: List String, count: Int, guard: String, dstPath: List String): List String = {
+    let out = cell dstPath;
+    let k = cell 0;
+    let cp = cell srcPath;
+    while (@k < count) {
+        match @cp {
+            Cons(p, rp) -> {
+                out <- Cons(guardImplies(guard, p), @out);
+                cp <- rp;
+                k <- @k + 1
+            },
+            Nil -> k <- count,
+        }
+    };
+    @out
+}
+
+def newVerifyCtx(
+    prog: CoreProgram,
+    specs: Map String FnSpec,
+    adtMaps: (Map String Int, Map String String, Map String (List Type), Map String Int, Map String (List String)),
+    callGraph: Map String (List String),
+    ambientMutFns: Map String Bool,
+    aliasRiskCallees: Map String Bool,
+    provedFns: Option (Map String Bool),
+    termProvedFns: Map String Bool,
+    solverBin: String,
+    timeoutMs: Int,
+    checkImplicit: Bool,
+    initErr: Option String
+): VerifyCtx = {
+    let (ctorTags, ctorAdt, ctorFtys, adtCounts, adtTps) = adtMaps;
+    MkVerifyCtx {
+        vcSpecs: specs, vcExterns: prog.coreExterns,
+        vcCtorTags: ctorTags, vcCtorAdt: ctorAdt, vcCtorFieldTypes: ctorFtys,
+        vcAdtVariantCount: adtCounts, vcAdtTypeParams: adtTps, vcAdtReg: prog.coreAdtReg,
+        vcCallGraph: callGraph, vcAmbientMutFns: ambientMutFns,
+        vcAliasRiskCallees: aliasRiskCallees, vcProvedFns: provedFns,
+        vcTermProvedFns: termProvedFns,
+        vcUnfoldStack: Nil, vcOldState: None, vcInQuantifier: false,
+        vcCurFn: "", vcCurDecExpr: None, vcCurDecVal: None,
+        vcSolver: solverBin, vcTimeoutMs: if (timeoutMs < 100) 100 else timeoutMs,
+        vcCheckImplicit: checkImplicit,
+        vcNextSym: cell 0, vcPendingObsRev: cell Nil,
+        vcResultsRev: cell Nil, vcSolverErr: cell initErr,
+    }
+}
+
+def stripSpecEnsures(sp: FnSpec): FnSpec =
+    MkFnSpec {
+        fsName: sp.fsName, fsSpan: sp.fsSpan, fsParams: sp.fsParams, fsFvs: sp.fsFvs,
+        fsRetTy: sp.fsRetTy, fsRequires: sp.fsRequires, fsEnsures: Nil,
+        fsDecreases: sp.fsDecreases, fsBody: sp.fsBody,
+    }
+
+def allResultsProved(results: List ObResult): Bool =
+    all(results, (ob: ObResult) -> ob.obStatus == "proved")
+
+def filterSccTermProved(
+    fnNames: List String,
+    callGraph: Map String (List String),
+    candOk: Map String Bool
+): Map String Bool = {
+    let out: Map String Bool = mapNew();
+    forEach(fnNames, (gnm: String) -> {
+        if (mapContains(candOk, gnm)) {
+            let sccOk = all(fnNames, (hnm: String) ->
+                !(hnm != gnm && canReachFn(callGraph, gnm, hnm) && canReachFn(callGraph, hnm, gnm))
+                || mapContains(candOk, hnm)
+            );
+            if (sccOk) mapInsert(out, gnm, true)
+        }
+    });
+    out
+}
+
+def anySlotPairAliases(slotsA: List (String, Int), slotsB: List (String, Int)): Bool =
+    any(slotsA, ((ska, _)) -> any(slotsB, ((skb, _)) -> slotsMayAlias(ska, skb)))
+
+def hasIntraParamSlotAlias(slots: List (String, Int)): Bool = match slots {
+    Nil -> false,
+    Cons((sk1, c1), rest) ->
+        (c1 >= 2 && slotsMayAlias(sk1, sk1))
+        || any(rest, ((sk2, _)) -> slotsMayAlias(sk1, sk2))
+        || hasIntraParamSlotAlias(rest),
+}
+
+def evalConstructComposite(
+    ctx: VerifyCtx, st: SymState, prefix: String, tag: Int,
+    fields: List TaggedTerm, emitObs: Bool
+): (SymState, Option String) = {
+    let (st1, vs) = evalArgs(ctx, st, fields, emitObs);
+    let sym = freshSym(ctx, prefix);
+    let tagBv = bvLitForBits(tag, 32);
+    let st2 = stWithData(
+        st1,
+        Cons(SmtDeclConst(sym, SmtBv(32)), st1.stDecls),
+        Cons("(= " + sym + " " + tagBv + ")", st1.stPath),
+        assocSet(st1.stDataTags, sym, tagBv),
+        assocSet(st1.stDataCtorTags, sym, tag),
+        Cons((sym, vs), st1.stDataFields)
+    );
+    (st2, Some(sym))
+}
+
+def bvShiftAmt(rs: String, bits: Int): String =
+    if (bits == 64) "(bvand " + rs + " #x000000000000003f)"
+    else "((_ extract 31 0) (bvand " + rs + " #x000000000000001f))"
+
+def smtBinOpExpr(op: BinOp, ls: String, rs: String, bits: Int, isSignedInt: Bool, isChar: Bool, isScalarModeled: Bool): Option String =
+    if (isSignedInt) {
+        let simple = match op {
+            OpAdd -> Some("bvadd"), OpSub -> Some("bvsub"), OpMul -> Some("bvmul"),
+            OpDiv -> Some("bvsdiv"), OpRem -> Some("bvsrem"),
+            OpBitAnd -> Some("bvand"), OpBitOr -> Some("bvor"), OpBitXor -> Some("bvxor"),
+            OpEq -> Some("="), OpLt -> Some("bvslt"), OpLe -> Some("bvsle"),
+            OpGt -> Some("bvsgt"), OpGe -> Some("bvsge"),
+            _ -> None,
+        };
+        match simple {
+            Some(s) -> Some("(" + s + " " + ls + " " + rs + ")"),
+            None -> match op {
+                OpNe -> Some("(not (= " + ls + " " + rs + "))"),
+                OpShl -> Some("(bvshl " + ls + " " + bvShiftAmt(rs, bits) + ")"),
+                OpShr -> Some("(bvashr " + ls + " " + bvShiftAmt(rs, bits) + ")"),
+                OpUshr -> Some("(bvlshr " + ls + " " + bvShiftAmt(rs, bits) + ")"),
+                _ -> None,
+            },
+        }
+    } else if (isChar) {
+        let simple = match op {
+            OpEq -> Some("="), OpLt -> Some("bvult"), OpLe -> Some("bvule"),
+            OpGt -> Some("bvugt"), OpGe -> Some("bvuge"),
+            _ -> None,
+        };
+        match simple {
+            Some(s) -> Some("(" + s + " " + ls + " " + rs + ")"),
+            None -> match op { OpNe -> Some("(not (= " + ls + " " + rs + "))"), _ -> None },
+        }
+    } else if (isScalarModeled) {
+        match op {
+            OpEq -> Some("(= " + ls + " " + rs + ")"),
+            OpNe -> Some("(not (= " + ls + " " + rs + "))"),
+            _ -> None,
+        }
+    } else None
+
+def evalContractTerm(ctx: VerifyCtx, st: SymState, t: TaggedTerm): (SymState, Option String) =
+    evalTerm(ctx, st, t, true)
+def evalTerm(ctx: VerifyCtx, st: SymState, t: TaggedTerm, emitObs: Bool): (SymState, Option String) =
+    match t.tnode {
+        TmLit(LitInt(n)) -> (st, Some(bvLit64(n))),
+        TmLit(LitInt32(n)) -> (st, Some(bvLitForBits(n, 32))),
+        TmLit(LitInt64(n)) -> (st, Some(bvLit64(n))),
+        TmLit(LitChar(cp)) -> (st, Some(bvLitForBits(cp & 255, 32))),
+        TmLit(LitBool(b)) -> (st, Some(if (b) "true" else "false")),
+        TmLit(LitUnit) -> (st, Some("#x00000000")),
+        TmLit(LitStr(litS)) -> {
+            let h = freshSym(ctx, "strlit");
+            let lenN = strLen(litS);
+            let decls0 = if (lenN <= 64 && lenN > 0) ensureStrByteAtDecl(st.stDecls) else ensureStrLenDecl(st.stDecls);
+            let decls1 = Cons(SmtDeclConst(h, SmtBv(32)), decls0);
+            let pathAcc = cell (Cons("(= ((_ zero_extend 1) (__uf_strLen " + h + ")) " + bvLitForBits(lenN, 64) + ")", st.stPath));
+            if (lenN <= 64) {
+                let k = cell 0;
+                while (@k < lenN) {
+                    let idx = @k;
+                    let bVal = strByteAt(litS, idx) & 255;
+                    pathAcc <- Cons(
+                        "(= (__uf_strByteAt " + h + " " + bvLitForBits(idx, 64) + ") (_ bv" + intToStr(bVal) + " 8))",
+                        @pathAcc
+                    );
+                    k <- idx + 1
+                }
+            };
+            (stWithDeclsAndPath(st, decls1, @pathAcc), Some(h))
+        },
+        TmLit(_) -> (st, None),
+        TmVar(v) -> match assocLookup(st.stVars, v) {
+            Some(SymModeled(s)) -> (st, Some(s)),
+            _ -> (st, None),
+        },
+        TmGlobalVar(_) -> (st, None),
+        TmUn(op, e) -> {
+            let (st1, ev) = evalTerm(ctx, st, e, emitObs);
+            match (op, ev) {
+                (UnNot, Some(s)) -> (st1, Some(smtNot(s))),
+                (UnNeg, Some(s)) -> match typeToSmtSort(schemeBody(e.tscm)) {
+                    Some(SmtBv(_)) -> (st1, Some("(bvneg " + s + ")")),
+                    _ -> (st1, None),
+                },
+                (UnBitNot, Some(s)) -> match typeToSmtSort(schemeBody(e.tscm)) {
+                    Some(SmtBv(_)) -> (st1, Some("(bvnot " + s + ")")),
+                    _ -> (st1, None),
+                },
+                _ -> (st1, None),
+            }
+        },
+        TmBin(OpAnd, l, r) -> {
+            let falseTerm = MkTerm { tspan: t.tspan, tscm: ScmMono(TyCon("Bool")), tnode: TmLit(LitBool(false)) };
+            evalIf(ctx, st, TyCon("Bool"), l, r, falseTerm, emitObs)
+        },
+        TmBin(OpOr, l, r) -> {
+            let trueTerm = MkTerm { tspan: t.tspan, tscm: ScmMono(TyCon("Bool")), tnode: TmLit(LitBool(true)) };
+            evalIf(ctx, st, TyCon("Bool"), l, trueTerm, r, emitObs)
+        },
+        TmBin(op, l, r) -> {
+            let (st1, lv) = evalTerm(ctx, st, l, emitObs);
+            let (st2, rv) = evalTerm(ctx, st1, r, emitObs);
+            let lty = schemeBody(l.tscm);
+            let bits = typeBitWidth(lty);
+            let isScalarModeled = match typeToSmtSort(lty) { Some(_) -> true, None -> false };
+            let isChar = match lty { TyCon("Char") -> true, _ -> false };
+            let isSignedInt = match lty { TyCon("Int") -> true, TyCon("Int32") -> true, TyCon("Int64") -> true, _ -> false };
+            // A4: Always check div/rem-by-zero BEFORE matching `(lv, rv)` so an unmodeled dividend or divisor never skips the check!
+            let isDivOrRem = match op { OpDiv -> true, OpRem -> true, _ -> false };
+            if (isSignedInt && isDivOrRem && emitObs && ctx.vcCheckImplicit) {
+                let msg = match op {
+                    OpDiv -> "possible division by zero in `" + ctx.vcCurFn + "`",
+                    _ -> "possible remainder by zero in `" + ctx.vcCurFn + "`",
+                };
+                match rv {
+                    Some(rs) -> dischargeObligation(
+                        ctx, st2, "div_by_zero", t.tspan, msg,
+                        "(not (= " + rs + " " + bvZero(bits) + "))", None
+                    ),
+                    None -> recordUnknown(
+                        ctx, "div_by_zero", t.tspan, msg,
+                        "divisor expression is not modeled in SMT"
+                    ),
+                }
+            };
+            match (lv, rv) {
+                (Some(ls), Some(rs)) -> (st2, smtBinOpExpr(op, ls, rs, bits, isSignedInt, isChar, isScalarModeled)),
+                _ -> (st2, None),
+            }
+        },
+        TmTuple(es) -> evalConstructComposite(ctx, st, "tup", 0, es, emitObs),
+        TmMakeData(_, tag, fs, _, _) -> evalConstructComposite(ctx, st, "adt", tag, fs, emitObs),
+        TmGetTag(e) -> {
+            let (st1, ev) = evalTerm(ctx, st, e, emitObs);
+            match ev {
+                Some(sv) -> match assocLookup(st1.stDataTags, sv) {
+                    Some(tg) -> (st1, Some(tg)),
+                    None -> (st1, Some(sv)),
+                },
+                None -> (st1, None),
+            }
+        },
+        TmMakeCls(vd, cls, body) -> {
+            if (strStartsWith(vd.vname, ".try_while_") && emitObs && ctx.vcCurFn != cls.clsEntry) {
+                let hasExplicitInv = match mapGet(ctx.vcSpecs, cls.clsEntry) {
+                    Some(cspec) -> {
+                        let inner = match cspec.fsBody.tnode {
+                            TmMakeCls(_, _, b) -> b,
+                            _ -> cspec.fsBody,
+                        };
+                        match inner.tnode {
+                            TmBlock(Cons(firstStmt, _)) -> match firstStmt.tnode {
+                                TmApplyDir(avd, _) -> avd.vname == "assume" || avd.vname == "$gs$assume",
+                                _ -> false,
+                            },
+                            _ -> false,
+                        }
+                    },
+                    None -> false,
+                };
+                if (!hasExplicitInv) {
+                    recordUnknown(
+                        ctx, "invariant", t.tspan,
+                        "while loop containing `?` in `" + ctx.vcCurFn + "` has no `invariant`",
+                        "add an explicit `invariant` clause to verify loops containing `?`"
+                    )
+                }
+            };
+            evalTerm(ctx, st, body, emitObs)
+        },
+        TmApplyCls(callee, args) -> {
+            let (st1, _) = evalTerm(ctx, st, callee, emitObs);
+            let (st2, _) = evalArgs(ctx, st1, args, emitObs);
+            // Conservative havoc: unknown closure may mutate any captured Cell or MutArray
+            let allCellLocs = assocKeysUnique(st2.stCells);
+            let allArrLocs = assocKeysUnique(st2.stArrMems);
+            let st3 = havocLocs(ctx, st2, allCellLocs, allArrLocs, "cls");
+            (st3, None)
+        },
+        TmLet(vd, valT, bodyT) -> {
+            let vname = vd.vname;
+            let vty = schemeBody(vd.vscm);
+            match valT.tnode {
+                TmApplyDir(cvd, cargs) if ((cvd.vname == "cellNew" || cvd.vname == "$gs$cellNew") && !isShadowedByDecl(ctx.vcSpecs, ctx.vcExterns, cvd.vname)) -> match cargs {
+                    Cons(initT, _) -> {
+                        let (st1, loc) = allocSymCell(ctx, st, vname, vname, vty, initT, emitObs);
+                        let (stOut, rv) = evalTerm(ctx, stWithVar(st1, vname, SymModeled(loc)), bodyT, emitObs);
+                        (stWithVars(stOut, st1.stVars), rv)
+                    },
+                    Nil -> evalTerm(ctx, st, bodyT, emitObs),
+                },
+                TmApplyDir(avd, aargs) if ((avd.vname == "arrayNew" || avd.vname == "arrayNewZeroed") && !isShadowedByDecl(ctx.vcSpecs, ctx.vcExterns, avd.vname)) -> match aargs {
+                    Cons(lenT, restA) -> {
+                        let (st1, loc) = allocSymArray(ctx, st, valT.tspan, vname, vty, lenT, restA, emitObs);
+                        let (stOut, rv) = evalTerm(ctx, stWithVar(st1, vname, SymModeled(loc)), bodyT, emitObs);
+                        (stWithVars(stOut, st1.stVars), rv)
+                    },
+                    Nil -> evalTerm(ctx, st, bodyT, emitObs),
+                },
+                _ -> {
+                    let (st1, vv) = evalTerm(ctx, st, valT, emitObs);
+                    let st2 = match vv {
+                        Some(exprStr) ->
+                            if (ctx.vcInQuantifier || isCellType(vty) || isArrayType(vty)) {
+                                // Inside quantifiers (inline substitution) or mutable containers (exact locId alias)
+                                stWithVar(st1, vname, SymModeled(exprStr))
+                            } else match typeToSmtSort(vty) {
+                                Some(sort) -> {
+                                    let sym = freshSym(ctx, vname);
+                                    let decl = SmtDeclConst(sym, sort);
+                                    let eq = "(= " + sym + " " + exprStr + ")";
+                                    let uvars = if (isInternalVarName(vname)) st1.stUserVars else assocSet(st1.stUserVars, vname, sym);
+                                    stWithVar(
+                                        stWithDeclsPathUsers(st1, Cons(decl, st1.stDecls), Cons(eq, st1.stPath), uvars),
+                                        vname, SymModeled(sym)
+                                    )
+                                },
+                                None -> stWithVar(st1, vname, SymModeled(exprStr)),
+                            },
+                        None -> stWithVar(st1, vname, SymUnmodeled),
+                    };
+                    let (stOut, rv) = evalTerm(ctx, st2, bodyT, emitObs);
+                    (stWithVars(stOut, st1.stVars), rv)
+                },
+            }
+        },
+        TmBlock(stmts) -> evalBlock(ctx, st, stmts, emitObs),
+        TmIf(c, th, el) -> evalIf(ctx, st, schemeBody(t.tscm), c, th, el, emitObs),
+        TmMatch(scrut, arms) -> evalMatch(ctx, st, schemeBody(t.tscm), scrut, arms, emitObs),
+        TmWhile(cond, body) -> evalWhile(ctx, st, t.tspan, cond, body, emitObs),
+        TmApplyDir(vd, args) -> evalApplyDir(ctx, st, t.tspan, schemeBody(t.tscm), vd.vname, args, emitObs),
+    }
+def mergeBranchLocs(
+    baseLocs: List (String, a),
+    locSorts: List (String, LocSort),
+    thenLocs: List (String, a),
+    elseLocs: List (String, a),
+    cs: String,
+    asKnown: a -> Option String,
+    mkKnown: String -> a,
+    unknownVal: a
+): List (String, a) = {
+    let merged = cell baseLocs;
+    forEach(assocKeysUnique(baseLocs), loc -> {
+        let isNonScalar = match assocLookup(locSorts, loc) { Some(LocNonScalar) -> true, _ -> false };
+        match (assocLookup(thenLocs, loc), assocLookup(elseLocs, loc)) {
+            (Some(vt), Some(ve)) -> match (asKnown(vt), asKnown(ve)) {
+                (Some(st_), Some(se_)) if (st_ != se_) ->
+                    merged <- assocSet(@merged, loc, if (isNonScalar) unknownVal else mkKnown("(ite " + cs + " " + st_ + " " + se_ + ")")),
+                (Some(_), Some(_)) ->
+                    merged <- assocSet(@merged, loc, vt),
+                _ ->
+                    merged <- assocSet(@merged, loc, unknownVal),
+            },
+            _ -> (),
+        }
+    });
+    @merged
+}
+def (Eq a) => collectModifiedBranchLocs(
+    baseLocs: List (String, a),
+    thenLocs: List (String, a),
+    elseLocs: List (String, a)
+): List String = {
+    let modRev: Cell (List String) = cell Nil;
+    forEach(assocKeysUnique(baseLocs), loc -> {
+        let unchanged = match (assocLookup(baseLocs, loc), assocLookup(thenLocs, loc), assocLookup(elseLocs, loc)) {
+            (Some(v0), Some(vt), Some(ve)) -> vt == v0 && ve == v0,
+            _ -> false,
+        };
+        if (!unchanged) modRev <- Cons(loc, @modRev)
+    });
+    listRev(@modRev)
+}
+def evalIf(
+    ctx: VerifyCtx,
+    st: SymState,
+    resTy: Type,
+    c: TaggedTerm,
+    th: TaggedTerm,
+    el: TaggedTerm,
+    emitObs: Bool
+): (SymState, Option String) = {
+    let (st1, cv) = evalTerm(ctx, st, c, emitObs);
+    match cv {
+        Some(cs) -> {
+            let stThenIn = stWithPath(st1, cs);
+            let (stThenOut, tv) = evalTerm(ctx, stThenIn, th, emitObs);
+            let stElseIn = stWithHeapFrom(stThenOut, st1, st1.stVars, stThenOut.stDecls, Cons(smtNot(cs), st1.stPath));
+            let (stElseOut, ev) = evalTerm(ctx, stElseIn, el, emitObs);
+
+            // Merge BOTH modified Cells and modified MutArrays with `(ite cs thenVal elseVal)`
+            let mergedCells = mergeBranchLocs(
+                st1.stCells, st1.stLocSorts, stThenOut.stCells, stElseOut.stCells, cs,
+                v -> match v { CellKnown(s) -> Some(s), CellUnknownNonScalar -> None },
+                CellKnown, CellUnknownNonScalar
+            );
+            let mergedArrs = mergeBranchLocs(
+                st1.stArrMems, st1.stLocSorts, stThenOut.stArrMems, stElseOut.stArrMems, cs,
+                v -> match v { ArrMemKnown(s) -> Some(s), ArrMemNonScalar -> None },
+                ArrMemKnown, ArrMemNonScalar
+            );
+
+            // Propagate branch-local facts guarded by branch condition
+            let baseLen = listLen(st1.stPath);
+            let path1 = prependGuardedPrefix(stThenOut.stPath, listLen(stThenOut.stPath) - (baseLen + 1), cs, st1.stPath);
+            let mergedPath = prependGuardedPrefix(stElseOut.stPath, listLen(stElseOut.stPath) - (baseLen + 1), smtNot(cs), path1);
+
+            let stMergedBase = stWithHeapFrom(stElseOut, st1, st1.stVars, stElseOut.stDecls, mergedPath);
+            let stMerged = stWithHeapCellsArrs(stMergedBase, stElseOut.stDecls, mergedCells, mergedArrs, mergedPath, stElseOut.stUserVars);
+            let isBoolRes = match resTy { TyCon("Bool") -> true, _ -> false };
+            match (tv, ev) {
+                (Some(ts), Some(es)) ->
+                    if (ts == es) (stMerged, Some(ts))
+                    else if (isBoolRes) (stMerged, Some(smtBoolIte(cs, ts, es)))
+                    else if (isPureSmtIteType(ctx, resTy) || isStringType(resTy)) (stMerged, Some("(ite " + cs + " " + ts + " " + es + ")"))
+                    else if (!ctx.vcInQuantifier && isModeledValueType(ctx, resTy, Nil)) {
+                        let dstSym = freshSym(ctx, "ite_comp");
+                        let decls0 = Cons(SmtDeclConst(dstSym, SmtBv(32)), stMerged.stDecls);
+                        let (decls1, path1c) = addTypeRangeInvariants(ctx, dstSym, resTy, decls0, stMerged.stPath);
+                        let stC0 = stWithDeclsAndPath(stMerged, decls1, path1c);
+                        let stC1 = equateCompositeUnderGuard(ctx, stC0, cs, dstSym, ts, resTy);
+                        let stC2 = equateCompositeUnderGuard(ctx, stC1, smtNot(cs), dstSym, es, resTy);
+                        (stC2, Some(dstSym))
+                    } else (stMerged, None),
+                _ -> (stMerged, None),
+            }
+        },
+        None -> {
+            // Even when condition is unmodeled, verify BOTH branches so no obligations are missed;
+            // only havoc Cells/MutArrays actually mutated in at least one branch!
+            let (stT, _) = evalTerm(ctx, st1, th, emitObs);
+            let (stE, _) = evalTerm(ctx, stWithHeapFrom(stT, st1, st1.stVars, stT.stDecls, st1.stPath), el, emitObs);
+            let modCells = collectModifiedBranchLocs(st1.stCells, stT.stCells, stE.stCells);
+            let modArrs = collectModifiedBranchLocs(st1.stArrMems, stT.stArrMems, stE.stArrMems);
+            let stHavoc = havocLocs(ctx, stWithHeapFrom(stE, st1, st1.stVars, stE.stDecls, st1.stPath), modCells, modArrs, "if");
+            (stHavoc, None)
+        },
+    }
+}
+def evalMatch(
+    ctx: VerifyCtx,
+    st: SymState,
+    resTy: Type,
+    scrut: TaggedTerm,
+    arms: List CoreArm,
+    emitObs: Bool
+): (SymState, Option String) = {
+    let (st1, scrutVal) = evalTerm(ctx, st, scrut, emitObs);
+    let scrutTy = schemeBody(scrut.tscm);
+    let metaSt = cell st1;
+    let mergedPath = cell st1.stPath;
+    let curCells = cell st1.stCells;
+    let curArrMems = cell st1.stArrMems;
+    let prevNegs: Cell (List String) = cell Nil;
+    let hasUnknownPrev = cell false;
+    let armResultsRev: Cell (List (Option String, Option String, Option String)) = cell Nil;
+    let anyMut = cell false;
+
+    forEach(arms, (arm: CoreArm) -> {
+        let mSt = @metaSt;
+        let armBase0 = stWithHeapFrom(mSt, st1, st1.stVars, mSt.stDecls, listAppend(@prevNegs, st1.stPath));
+        let armBase = stWithHeapCellsArrs(armBase0, mSt.stDecls, @curCells, @curArrMems, armBase0.stPath, mSt.stUserVars);
+        let (stPat, patCondOpt) = bindPatternInSym(ctx, armBase, arm.caPat, scrutVal, scrutTy);
+        let stAfterPat = match patCondOpt {
+            Some("true") -> stPat,
+            Some(pc) -> stWithPath(stPat, pc),
+            None -> stPat,
+        };
+        let armVars = bindPatEffectVars(arm.caPat, st1.stVars);
+        let (stAfterGuard, guardCondOpt) = match arm.caGuard {
+            Some(g) -> {
+                let (sg, gv) = evalTerm(ctx, stAfterPat, g, emitObs);
+                // A3: If guard mutates any Cell/Array, propagate havoc to subsequent arms & match exit!
+                let gmc: Cell (List String) = cell Nil;
+                let gma: Cell (List String) = cell Nil;
+                let goc = cell false;
+                scanEffectsInTerm(ctx, g, armVars, gmc, gma, goc);
+                if (@goc || match (@gmc, @gma) { (Nil, Nil) -> false, _ -> true }) {
+                    anyMut <- true;
+                    let hCells = if (@goc) assocKeysUnique(@curCells) else @gmc;
+                    let hArrs = if (@goc) assocKeysUnique(@curArrMems) else @gma;
+                    let sgBase = stWithHeapFrom(sg, st1, st1.stVars, sg.stDecls, st1.stPath);
+                    let stGuardHavoc = havocLocs(
+                        ctx,
+                        stWithHeapCellsArrs(sgBase, sg.stDecls, @curCells, @curArrMems, st1.stPath, sg.stUserVars),
+                        hCells, hArrs, "mguard"
+                    );
+                    metaSt <- stGuardHavoc;
+                    curCells <- stGuardHavoc.stCells;
+                    curArrMems <- stGuardHavoc.stArrMems;
+                    hasUnknownPrev <- true
+                };
+                match gv {
+                    Some(gs) -> (stWithPath(sg, gs), Some(gs)),
+                    None -> (sg, None),
+                }
+            },
+            None -> (stAfterPat, Some("true")),
+        };
+        let fullArmCond = andOptCond(patCondOpt, guardCondOpt);
+        let reachCondOpt: Option String =
+            if (@hasUnknownPrev) None
+            else match fullArmCond {
+                Some(fc) -> Some(foldl(@prevNegs, fc, (rc: String, negC: String) ->
+                    if (rc == "true") negC else "(and " + negC + " " + rc + ")"
+                )),
+                None -> None,
+            };
+        let armPrePathLen = listLen(stAfterGuard.stPath);
+        let (stBodyOut, bodyVal) = evalTerm(ctx, stAfterGuard, arm.caBody, emitObs);
+        metaSt <- stBodyOut;
+        // Propagate branch-local facts (e.g. `let` equalities & callee `ensures`) guarded by arm reach condition
+        let extraCnt = listLen(stBodyOut.stPath) - armPrePathLen;
+        if (extraCnt > 0) {
+            match reachCondOpt {
+                Some(rcond) -> mergedPath <- prependGuardedPrefix(stBodyOut.stPath, extraCnt, rcond, @mergedPath),
+                None -> (),
+            }
+        };
+        // Check if arm modified cells or arrays
+        let mc: Cell (List String) = cell Nil;
+        let ma: Cell (List String) = cell Nil;
+        let oc = cell false;
+        match arm.caGuard { Some(g) -> scanEffectsInTerm(ctx, g, armVars, mc, ma, oc), None -> () };
+        scanEffectsInTerm(ctx, arm.caBody, armVars, mc, ma, oc);
+        if (@oc || match (@mc, @ma) { (Nil, Nil) -> false, _ -> true }) {
+            anyMut <- true
+        };
+        armResultsRev <- Cons((fullArmCond, reachCondOpt, bodyVal), @armResultsRev);
+        match fullArmCond {
+            Some("true") -> (),
+            Some(fc) -> prevNegs <- Cons("(not " + fc + ")", @prevNegs),
+            None -> hasUnknownPrev <- true,
+        }
+    });
+
+    let finalMeta = @metaSt;
+    let stBaseOut = stWithHeapFrom(finalMeta, st1, st1.stVars, finalMeta.stDecls, @mergedPath);
+    let stOut0 =
+        if (@anyMut) havocLocs(ctx, stBaseOut, assocKeysUnique(st1.stCells), assocKeysUnique(st1.stArrMems), "match")
+        else stBaseOut;
+
+    let canIte = isPureSmtIteType(ctx, resTy) || isStringType(resTy);
+    if (canIte) {
+        let resVal: Cell (Option String) = cell None;
+        let firstArm = cell true;
+        forEach(@armResultsRev, ((condOpt, _, valOpt)) -> {
+            if (@firstArm) {
+                resVal <- valOpt;
+                firstArm <- false
+            } else {
+                resVal <- match (condOpt, valOpt, @resVal) {
+                    (Some("true"), Some(v), _) -> Some(v),
+                    (Some(c), Some(v), Some(elseV)) ->
+                        if (v == elseV) Some(v)
+                        else Some("(ite " + c + " " + v + " " + elseV + ")"),
+                    _ -> None,
+                }
+            }
+        });
+        (stOut0, @resVal)
+    } else if (!ctx.vcInQuantifier && !@hasUnknownPrev && isModeledValueType(ctx, resTy, Nil)) {
+        let armResults = listRev(@armResultsRev);
+        let allModeled = match armResults {
+            Nil -> false,
+            _ -> all(armResults, ((_, rOpt, vOpt)) -> match (rOpt, vOpt) {
+                (Some(_), Some(_)) -> true,
+                _ -> false,
+            }),
+        };
+        if (allModeled) {
+            let dstSym = freshSym(ctx, "match_comp");
+            let decls0 = Cons(SmtDeclConst(dstSym, SmtBv(32)), stOut0.stDecls);
+            let (decls1, path1) = addTypeRangeInvariants(ctx, dstSym, resTy, decls0, stOut0.stPath);
+            let stMerged = foldl(armResults, stWithDeclsAndPath(stOut0, decls1, path1),
+                (accSt: SymState, (_, rOpt, vOpt)) -> match (rOpt, vOpt) {
+                    (Some(rcond), Some(bval)) -> equateCompositeUnderGuard(ctx, accSt, rcond, dstSym, bval, resTy),
+                    _ -> accSt,
+                }
+            );
+            (stMerged, Some(dstSym))
+        } else (stOut0, None)
+    } else (stOut0, None)
+}
+def evalBlock(ctx: VerifyCtx, st: SymState, stmts: List TaggedTerm, emitObs: Bool): (SymState, Option String) =
+    match stmts {
+        Nil -> (st, Some("#x00000000")),
+        Cons(last, Nil) -> evalTerm(ctx, st, last, emitObs),
+        Cons(h, r) -> {
+            let (st1, _) = evalTerm(ctx, st, h, emitObs);
+            evalBlock(ctx, st1, r, emitObs)
+        },
+    }
+def evalArgs(ctx: VerifyCtx, st: SymState, args: List TaggedTerm, emitObs: Bool): (SymState, List (Option String)) = {
+    let curSt = cell st;
+    let vals = listMap(args, (a: TaggedTerm) -> {
+        let (st1, av) = evalTerm(ctx, @curSt, a, emitObs);
+        curSt <- st1;
+        av
+    });
+    (@curSt, vals)
+}
+def evalOldIntrinsic(
+    ctx: VerifyCtx,
+    st: SymState,
+    args: List TaggedTerm,
+    emitObs: Bool
+): (SymState, Option String) = match (args, ctx.vcOldState) {
+    (Cons(arg0, _), Some(oldSt)) -> {
+        let stInOld = stWithHeapFrom(st, oldSt, st.stVars, st.stDecls, st.stPath);
+        let (stOldOut, valOpt) = evalTerm(ctxWithOldState(ctx, None), stInOld, arg0, emitObs);
+        let stRestored = stWithHeapFrom(stOldOut, st, st.stVars, stOldOut.stDecls, stOldOut.stPath);
+        (stRestored, valOpt)
+    },
+    _ -> (st, None),
+}
+def evalQuantIntrinsic(
+    ctx: VerifyCtx,
+    st: SymState,
+    isForall: Bool,
+    args: List TaggedTerm,
+    emitObs: Bool
+): (SymState, Option String) = match args {
+    Cons(qVarTerm, Cons(qBodyTerm, _)) -> match qVarTerm.tnode {
+        TmVar(qname) -> {
+            let qty = schemeBody(qVarTerm.tscm);
+            match smtQuantSortForType(ctx, qty) {
+                None -> (st, None),
+                Some(qSort) -> {
+                    // 1. When emitting obligations, verify implicit safety inside the quantified body
+                    let stAfterChk =
+                        if (emitObs) {
+                            let qChkSym = freshSym(ctx, "qchk_" + qname);
+                            let declChk = SmtDeclConst(qChkSym, qSort);
+                            let pathChk = match quantRangeGuard(ctx, qChkSym, qty) {
+                                Some(rg) -> Cons(rg, st.stPath),
+                                None -> st.stPath,
+                            };
+                            let uvarsChk = if (isInternalVarName(qname)) st.stUserVars else assocSet(st.stUserVars, qname, qChkSym);
+                            let stChkIn = stWithVar(
+                                stWithDeclsPathUsers(st, Cons(declChk, st.stDecls), pathChk, uvarsChk),
+                                qname, SymModeled(qChkSym)
+                            );
+                            let (stChkOut, _) = evalTerm(ctx, stChkIn, qBodyTerm, true);
+                            stWithHeapFrom(stChkOut, st, st.stVars, stChkOut.stDecls, st.stPath)
+                        } else st;
+                    // 2. Build the SMT-LIB2 quantified formula with scoped bound variable `qBoundSym`
+                    let qBoundSym = freshSym(ctx, "qv_" + qname);
+                    let qStIn = stWithDeclsAndPath(stWithVar(stAfterChk, qname, SymModeled(qBoundSym)), stAfterChk.stDecls, Nil);
+                    let (stQOut, bodyOpt) = evalTerm(ctxEnterQuantifier(ctx), qStIn, qBodyTerm, false);
+                    let leakedBound = smtListContainsSym(stQOut.stPath, qBoundSym) || smtDeclListContainsSym(stQOut.stDecls, qBoundSym);
+                    if (leakedBound) {
+                        (stAfterChk, None)
+                    } else {
+                        let stMerged = stWithHeapFrom(
+                            stQOut, stAfterChk, stAfterChk.stVars, stQOut.stDecls,
+                            listAppend(stQOut.stPath, stAfterChk.stPath)
+                        );
+                        match bodyOpt {
+                            Some(bodySmt) -> {
+                                let guardTermOpt = match quantRangeGuard(ctx, qBoundSym, qty) {
+                                    Some(rg) -> Some(SmtRaw(rg)),
+                                    None -> None,
+                                };
+                                let qTerm = smtQuantTerm(isForall, qBoundSym, qSort, guardTermOpt, SmtRaw(bodySmt));
+                                (stMerged, Some(renderSmtTerm(qTerm)))
+                            },
+                            None -> (stMerged, None),
+                        }
+                    }
+                },
+            }
+        },
+        _ -> (st, None),
+    },
+    _ -> (st, None),
+}
+def allocSymCell(
+    ctx: VerifyCtx,
+    st: SymState,
+    label: String,
+    initSymLabel: String,
+    cellTy: Type,
+    initT: TaggedTerm,
+    emitObs: Bool
+): (SymState, String) = {
+    let (st1, iv) = evalTerm(ctx, st, initT, emitObs);
+    let loc = freshLoc(ctx, label);
+    let eSort = elemSortForContainer(ctx, cellTy);
+    let (decls2, initSym) = match eSort {
+        LocNonScalar -> match iv {
+            Some(s) -> (st1.stDecls, CellKnown(s)),
+            None -> (st1.stDecls, CellUnknownNonScalar),
+        },
+        LocScalar(srt) -> match iv {
+            Some(s) -> (st1.stDecls, CellKnown(s)),
+            None -> {
+                let fs = freshSym(ctx, initSymLabel);
+                (Cons(SmtDeclConst(fs, srt), st1.stDecls), CellKnown(fs))
+            },
+        },
+    };
+    let st2 = MkSymState {
+        stDecls: decls2,
+        stVars: st1.stVars,
+        stCells: assocSet(st1.stCells, loc, initSym),
+        stLocSorts: assocSet(st1.stLocSorts, loc, eSort),
+        stArrLens: st1.stArrLens, stArrMems: st1.stArrMems,
+        stDataTags: st1.stDataTags, stDataCtorTags: st1.stDataCtorTags,
+        stDataFields: st1.stDataFields,
+        stPath: st1.stPath, stUserVars: st1.stUserVars,
+    };
+    (st2, loc)
+}
+
+def evalCellIntrinsic(
+    ctx: VerifyCtx,
+    st: SymState,
+    retTy: Type,
+    nm: String,
+    args: List TaggedTerm,
+    emitObs: Bool
+): (SymState, Option String) =
+    if (nm == "cellNew" || nm == "$gs$cellNew") {
+        match args {
+            Cons(initT, _) -> {
+                let (st2, loc) = allocSymCell(ctx, st, "cell", "cell_init", retTy, initT, emitObs);
+                (st2, Some(loc))
+            },
+            Nil -> (st, None),
+        }
+    } else if (nm == "cellGet" || nm == "$gs$cellGet") {
+        match args {
+            Cons(cArg, _) -> {
+                let (st1, cv) = evalTerm(ctx, st, cArg, emitObs);
+                match cv {
+                    Some(loc) -> match assocLookup(st1.stCells, loc) {
+                        Some(CellKnown(v)) -> (st1, Some(v)),
+                        _ -> (st1, None),
+                    },
+                    None -> (st1, None),
+                }
+            },
+            Nil -> (st, None),
+        }
+    } else {
+        // cellSet
+        match args {
+            Cons(cArg, Cons(vArg, _)) -> {
+                let (st1, cv) = evalTerm(ctx, st, cArg, emitObs);
+                let (st2, vv) = evalTerm(ctx, st1, vArg, emitObs);
+                match cv {
+                    Some(loc) -> match assocLookup(st2.stCells, loc) {
+                        Some(_) -> {
+                            let isNonScalar = match assocLookup(st2.stLocSorts, loc) { Some(LocNonScalar) -> true, _ -> false };
+                            let nextCellValOpt = match vv {
+                                Some(vs) -> Some(CellKnown(vs)),
+                                None -> if (isNonScalar) Some(CellUnknownNonScalar) else None,
+                            };
+                            match nextCellValOpt {
+                                Some(cval) -> (stWithCells(st2, assocSet(st2.stCells, loc, cval)), Some("#x00000000")),
+                                None -> (havocLocs(ctx, st2, [loc], Nil, "cset"), Some("#x00000000")),
+                            }
+                        },
+                        None -> (havocLocs(ctx, st2, assocKeysUnique(st2.stCells), Nil, "cset"), Some("#x00000000")),
+                    },
+                    None -> (havocLocs(ctx, st2, assocKeysUnique(st2.stCells), Nil, "cset"), Some("#x00000000")),
+                }
+            },
+            _ -> (st, Some("#x00000000")),
+        }
+    }
+def checkArrayBounds(
+    ctx: VerifyCtx,
+    st: SymState,
+    sp: Span,
+    arrLabel: String,
+    loc: String,
+    idxS: String,
+    emitObs: Bool
+): Void =
+    if (emitObs && ctx.vcCheckImplicit) {
+        match assocLookup(st.stArrLens, loc) {
+            Some(lenS) -> dischargeObligation(
+                ctx, st, "bounds", sp,
+                "array index out of bounds on `" + arrLabel + "` in `" + ctx.vcCurFn + "`",
+                "(and (bvsge " + idxS + " #x0000000000000000) (bvslt " + idxS + " " + lenS + "))",
+                None
+            ),
+            None -> recordUnknown(ctx, "bounds", sp, "array bounds on `" + arrLabel + "` could not be verified", "array length is unknown"),
+        }
+    }
+def checkArrayLenNonNeg(
+    ctx: VerifyCtx,
+    st: SymState,
+    sp: Span,
+    lenOpt: Option String,
+    emitObs: Bool
+): Void =
+    if (emitObs && ctx.vcCheckImplicit) {
+        match lenOpt {
+            Some(ls) -> dischargeObligation(
+                ctx, st, "bounds", sp,
+                "array length may be negative in `" + ctx.vcCurFn + "`",
+                "(bvsge " + ls + " #x0000000000000000)", None
+            ),
+            None -> recordUnknown(
+                ctx, "bounds", sp,
+                "array length non-negativity could not be verified in `" + ctx.vcCurFn + "`",
+                "array length expression is not modeled in SMT"
+            ),
+        }
+    }
+def allocSymArray(
+    ctx: VerifyCtx,
+    st: SymState,
+    sp: Span,
+    label: String,
+    arrTy: Type,
+    lenT: TaggedTerm,
+    restA: List TaggedTerm,
+    emitObs: Bool
+): (SymState, String) = {
+    let (st1, lenV) = evalTerm(ctx, st, lenT, emitObs);
+    let (st2, initV) = match restA {
+        Cons(initT, _) -> evalTerm(ctx, st1, initT, emitObs),
+        Nil -> (st1, zeroValForElemTy(ctx, arrTy)),
+    };
+    let loc = freshLoc(ctx, label);
+    let eSort = elemSortForContainer(ctx, arrTy);
+    checkArrayLenNonNeg(ctx, st2, sp, lenV, emitObs);
+    let (decls2, lenSym) = match lenV {
+        Some(ls) -> (st2.stDecls, ls),
+        None -> {
+            let fl = freshSym(ctx, label + "_len");
+            (Cons(SmtDeclConst(fl, SmtBv(64)), st2.stDecls), fl)
+        },
+    };
+    let (decls3, memExpr) = match eSort {
+        LocNonScalar -> (decls2, ArrMemNonScalar),
+        LocScalar(srt) -> match initV {
+            Some(iv) -> (decls2, ArrMemKnown(renderSmtTerm(SmtAsConst(SmtBv(64), srt, SmtRaw(iv))))),
+            None -> {
+                let ms = freshSym(ctx, label + "_mem");
+                (Cons(SmtDeclConst(ms, smtSortArr32(srt)), decls2), ArrMemKnown(ms))
+            },
+        },
+    };
+    let st3 = MkSymState {
+        stDecls: decls3,
+        stVars: st2.stVars,
+        stCells: st2.stCells,
+        stLocSorts: assocSet(st2.stLocSorts, loc, eSort),
+        stArrLens: assocSet(st2.stArrLens, loc, lenSym),
+        stArrMems: assocSet(st2.stArrMems, loc, memExpr),
+        stDataTags: st2.stDataTags, stDataCtorTags: st2.stDataCtorTags,
+        stDataFields: st2.stDataFields,
+        stPath: Cons("(bvsge " + lenSym + " #x0000000000000000)", st2.stPath),
+        stUserVars: st2.stUserVars,
+    };
+    (st3, loc)
+}
+
+def evalArrayIntrinsic(
+    ctx: VerifyCtx,
+    st: SymState,
+    sp: Span,
+    retTy: Type,
+    nm: String,
+    args: List TaggedTerm,
+    emitObs: Bool
+): (SymState, Option String) =
+    if (nm == "arrayNew" || nm == "arrayNewZeroed") {
+        match args {
+            Cons(lenT, restA) -> {
+                let (st3, loc) = allocSymArray(ctx, st, sp, "arr", retTy, lenT, restA, emitObs);
+                (st3, Some(loc))
+            },
+            Nil -> (st, None),
+        }
+    } else if (nm == "parTabulate") {
+        match args {
+            Cons(lenT, _) -> {
+                let (st1, lenV) = evalTerm(ctx, st, lenT, emitObs);
+                checkArrayLenNonNeg(ctx, st1, sp, lenV, emitObs);
+                (st1, None)
+            },
+            Nil -> (st, None),
+        }
+    } else if (nm == "arrayLen" || nm == "immArrayLen") {
+        match args {
+            Cons(aArg, _) -> {
+                let (st1, av) = evalTerm(ctx, st, aArg, emitObs);
+                match av {
+                    Some(loc) -> (st1, assocLookup(st1.stArrLens, loc)),
+                    None -> (st1, None),
+                }
+            },
+            Nil -> (st, None),
+        }
+    } else if (nm == "arrayGet" || nm == "immArrayGet") {
+        match args {
+            Cons(aArg, Cons(idxArg, _)) -> {
+                let (st1, av) = evalTerm(ctx, st, aArg, emitObs);
+                let (st2, iv) = evalTerm(ctx, st1, idxArg, emitObs);
+                let arrLabel = match aArg.tnode { TmVar(an) -> an, _ -> "array" };
+                match (av, iv) {
+                    (Some(loc), Some(idxS)) -> {
+                        checkArrayBounds(ctx, st2, sp, arrLabel, loc, idxS, emitObs);
+                        match assocLookup(st2.stArrMems, loc) {
+                            Some(ArrMemKnown(memS)) -> (st2, Some("(select " + memS + " " + idxS + ")")),
+                            _ -> (st2, None),
+                        }
+                    },
+                    _ -> {
+                        if (emitObs && ctx.vcCheckImplicit) {
+                            recordUnknown(ctx, "bounds", sp, "array index bounds on `" + arrLabel + "` could not be verified", "array or index expression is not modeled in SMT")
+                        };
+                        (st2, None)
+                    },
+                }
+            },
+            _ -> (st, None),
+        }
+    } else {
+        // arraySet
+        match args {
+            Cons(aArg, Cons(idxArg, Cons(valArg, _))) -> {
+                let (st1, av) = evalTerm(ctx, st, aArg, emitObs);
+                let (st2, iv) = evalTerm(ctx, st1, idxArg, emitObs);
+                let (st3, vv) = evalTerm(ctx, st2, valArg, emitObs);
+                let arrLabel = match aArg.tnode { TmVar(an) -> an, _ -> "array" };
+                match (av, iv) {
+                    (Some(loc), Some(idxS)) -> {
+                        checkArrayBounds(ctx, st3, sp, arrLabel, loc, idxS, emitObs);
+                        match (assocLookup(st3.stArrMems, loc), vv) {
+                            (Some(ArrMemNonScalar), _) -> (st3, Some("#x00000000")),
+                            (Some(ArrMemKnown(memS)), Some(valS)) -> (
+                                stWithArrMems(st3, assocSet(st3.stArrMems, loc, ArrMemKnown("(store " + memS + " " + idxS + " " + valS + ")"))),
+                                Some("#x00000000")
+                            ),
+                            (Some(_), None) -> (havocLocs(ctx, st3, Nil, [loc], "aset"), Some("#x00000000")),
+                            (None, _) -> (havocLocs(ctx, st3, Nil, assocKeysUnique(st3.stArrMems), "aset"), Some("#x00000000")),
+                        }
+                    },
+                    _ -> {
+                        if (emitObs && ctx.vcCheckImplicit) {
+                            recordUnknown(ctx, "bounds", sp, "array index bounds on `" + arrLabel + "` could not be verified", "array or index expression is not modeled in SMT")
+                        };
+                        (havocLocs(ctx, st3, Nil, assocKeysUnique(st3.stArrMems), "aset"), Some("#x00000000"))
+                    },
+                }
+            },
+            _ -> (st, Some("#x00000000")),
+        }
+    }
+def evalStringIntrinsic(
+    ctx: VerifyCtx,
+    st: SymState,
+    sp: Span,
+    nm: String,
+    args: List TaggedTerm,
+    emitObs: Bool
+): (SymState, Option String) =
+    if (nm == "strLen") {
+        match args {
+            Cons(sArg, _) -> {
+                let (st1, sv) = evalTerm(ctx, st, sArg, emitObs);
+                match sv {
+                    Some(h) -> (stWithDecls(st1, ensureStrLenDecl(st1.stDecls)), Some("((_ zero_extend 1) (__uf_strLen " + h + "))")),
+                    None -> (st1, None),
+                }
+            },
+            Nil -> (st, None),
+        }
+    } else if (nm == "strByteAt") {
+        match args {
+            Cons(sArg, Cons(idxArg, _)) -> {
+                let (st1, sv) = evalTerm(ctx, st, sArg, emitObs);
+                let (st2, iv) = evalTerm(ctx, st1, idxArg, emitObs);
+                let strLabel = match sArg.tnode { TmVar(sn) -> sn, _ -> "string" };
+                match (sv, iv) {
+                    (Some(h), Some(idxS)) -> {
+                        let st3 = stWithDecls(st2, ensureStrByteAtDecl(st2.stDecls));
+                        if (emitObs && ctx.vcCheckImplicit) {
+                            let lenS = "((_ zero_extend 1) (__uf_strLen " + h + "))";
+                            dischargeObligation(
+                                ctx, st3, "bounds", sp,
+                                "string byte index out of bounds on `" + strLabel + "` in `" + ctx.vcCurFn + "`",
+                                "(and (bvsge " + idxS + " #x0000000000000000) (bvslt " + idxS + " " + lenS + "))",
+                                None
+                            )
+                        };
+                        (st3, Some("((_ zero_extend 56) (__uf_strByteAt " + h + " " + idxS + "))"))
+                    },
+                    _ -> {
+                        if (emitObs && ctx.vcCheckImplicit) {
+                            recordUnknown(ctx, "bounds", sp, "string byte index bounds on `" + strLabel + "` could not be verified", "string or index expression is not modeled in SMT")
+                        };
+                        (st2, None)
+                    },
+                }
+            },
+            _ -> (st, None),
+        }
+    } else if (nm == "strSlice") {
+        match args {
+            Cons(sArg, Cons(loArg, Cons(hiArg, _))) -> {
+                let (st1, sv) = evalTerm(ctx, st, sArg, emitObs);
+                let (st2, lov) = evalTerm(ctx, st1, loArg, emitObs);
+                let (st3, hiv) = evalTerm(ctx, st2, hiArg, emitObs);
+                let strLabel = match sArg.tnode { TmVar(sn) -> sn, _ -> "string" };
+                match (sv, lov, hiv) {
+                    (Some(h), Some(loS), Some(hiS)) -> {
+                        let st4 = stWithDecls(st3, ensureStrLenDecl(st3.stDecls));
+                        let lenS = "((_ zero_extend 1) (__uf_strLen " + h + "))";
+                        if (emitObs && ctx.vcCheckImplicit) {
+                            dischargeObligation(
+                                ctx, st4, "bounds", sp,
+                                "string slice bounds out of range on `" + strLabel + "` in `" + ctx.vcCurFn + "`",
+                                "(and (bvsge " + loS + " #x0000000000000000) (bvsle " + loS + " " + hiS + ") (bvsle " + hiS + " " + lenS + "))",
+                                None
+                            )
+                        };
+                        if (!ctx.vcInQuantifier) {
+                            let resH = freshSym(ctx, "strslice");
+                            let lenEq = "(= ((_ zero_extend 1) (__uf_strLen " + resH + ")) (ite (and (bvsge " + loS + " #x0000000000000000) (bvsle " + loS + " " + hiS + ")) (bvsub " + hiS + " " + loS + ") #x0000000000000000))";
+                            let st5 = stWithPath(stWithDecls(st4, Cons(SmtDeclConst(resH, SmtBv(32)), st4.stDecls)), lenEq);
+                            (st5, Some(resH))
+                        } else (st4, None)
+                    },
+                    _ -> {
+                        if (emitObs && ctx.vcCheckImplicit) {
+                            recordUnknown(ctx, "bounds", sp, "string slice bounds on `" + strLabel + "` could not be verified", "string or slice bound expression is not modeled in SMT")
+                        };
+                        (st3, None)
+                    },
+                }
+            },
+            _ -> (st, None),
+        }
+    } else {
+        // strConcat
+        match args {
+            Cons(aArg, Cons(bArg, _)) -> {
+                let (st1, av) = evalTerm(ctx, st, aArg, emitObs);
+                let (st2, bv) = evalTerm(ctx, st1, bArg, emitObs);
+                match (av, bv) {
+                    (Some(ha), Some(hb)) ->
+                        if (!ctx.vcInQuantifier) {
+                            let resH = freshSym(ctx, "strcat");
+                            let decls1 = Cons(SmtDeclConst(resH, SmtBv(32)), ensureStrLenDecl(st2.stDecls));
+                            let la = "((_ zero_extend 1) (__uf_strLen " + ha + "))";
+                            let lb = "((_ zero_extend 1) (__uf_strLen " + hb + "))";
+                            let sum = "(bvadd " + la + " " + lb + ")";
+                            let lenFact = "(=> (bvsge " + sum + " #x0000000000000000) (= ((_ zero_extend 1) (__uf_strLen " + resH + ")) " + sum + "))";
+                            let st3 = stWithPath(stWithDecls(st2, decls1), lenFact);
+                            (st3, Some(resH))
+                        } else (st2, None),
+                    _ -> (st2, None),
+                }
+            },
+            _ -> (st, None),
+        }
+    }
+def evalContractIntrinsic(
+    ctx: VerifyCtx,
+    st: SymState,
+    sp: Span,
+    nm: String,
+    args: List TaggedTerm,
+    emitObs: Bool
+): (SymState, Option String) =
+    if (nm == "assert" || nm == "assume" || nm == "$gs$assert" || nm == "$gs$assume") {
+        let isAssert = nm == "assert" || nm == "$gs$assert";
+        match args {
+            Cons(cArg, _) ->
+                if (!isSideEffectFreeVerifyTerm(ctx.vcSpecs, ctx.vcExterns, cArg, Nil)) {
+                    if (emitObs) {
+                        let hint =
+                            if (isAssert) "move mutations (`cellSet`/`arraySet`/allocations) outside `assert(...)`; `--contracts=erase` elides `assert`"
+                            else "move mutations (`cellSet`/`arraySet`/allocations) outside `assume(...)`";
+                        recordUnknown(
+                            ctx, nm, sp,
+                            "side-effecting expression inside `" + nm + "(...)` cannot be statically verified in `" + ctx.vcCurFn + "`",
+                            hint
+                        )
+                    };
+                    (havocLocs(ctx, st, assocKeysUnique(st.stCells), assocKeysUnique(st.stArrMems), "impure_" + nm), Some("#x00000000"))
+                } else {
+                    let (st1, cv) = evalTerm(ctx, st, cArg, if (isAssert) emitObs else false);
+                    if (isAssert && emitObs) {
+                        dischargeOptGoal(
+                            ctx, st1, "assert", sp,
+                            "assertion may fail in `" + ctx.vcCurFn + "`",
+                            cv, None
+                        )
+                    };
+                    match cv {
+                        Some(cs) -> (stWithPath(st1, cs), Some("#x00000000")),
+                        None -> (st1, Some("#x00000000")),
+                    }
+                },
+            Nil -> (st, Some("#x00000000")),
+        }
+    } else {
+        // __sdr_requires / __sdr_ensures / __sdr_invariant / __sdr_decreases
+        (st, Some("#x00000000"))
+    }
+def evalCastIntrinsic(
+    ctx: VerifyCtx,
+    st: SymState,
+    nm: String,
+    args: List TaggedTerm,
+    emitObs: Bool
+): (SymState, Option String) = match args {
+    Cons(a0, _) -> {
+        let (st1, av) = evalTerm(ctx, st, a0, emitObs);
+        match av {
+            Some(s) -> {
+                let expr =
+                    if (nm == "charToInt") "((_ zero_extend 32) (bvand " + s + " #x000000ff))"
+                    else if (nm == "intToChar") "(bvand ((_ extract 31 0) " + s + ") #x000000ff)"
+                    else if (nm == "intToI64" || nm == "i64ToInt") s
+                    else if (nm == "i32ToInt" || nm == "i32ToI64") "((_ sign_extend 32) " + s + ")"
+                    else "((_ extract 31 0) " + s + ")";
+                (st1, Some(expr))
+            },
+            None -> (st1, None),
+        }
+    },
+    Nil -> (st, None),
+}
+def evalBitwiseIntrinsic(
+    ctx: VerifyCtx,
+    st: SymState,
+    nm: String,
+    args: List TaggedTerm,
+    emitObs: Bool
+): (SymState, Option String) = {
+    let binOpOpt = match nm {
+        "bitAnd" -> Some(("bvand", false)), "bitAnd64" -> Some(("bvand", false)),
+        "bitOr" -> Some(("bvor", false)), "bitOr64" -> Some(("bvor", false)),
+        "bitXor" -> Some(("bvxor", false)), "bitXor64" -> Some(("bvxor", false)),
+        "bitShl" -> Some(("bvshl", true)), "bitShl64" -> Some(("bvshl", true)),
+        "bitShr" -> Some(("bvashr", true)), "bitShr64" -> Some(("bvashr", true)),
+        "bitUshr" -> Some(("bvlshr", true)), "bitUshr64" -> Some(("bvlshr", true)),
+        _ -> None,
+    };
+    match binOpOpt {
+        Some((opSmt, isShift)) -> match args {
+            Cons(a0, Cons(a1, _)) -> {
+                let (st1, av0) = evalTerm(ctx, st, a0, emitObs);
+                let (st2, av1) = evalTerm(ctx, st1, a1, emitObs);
+                match (av0, av1) {
+                    (Some(s0), Some(s1)) -> {
+                        let rhs = if (isShift) "(bvand " + s1 + " #x000000000000003f)" else s1;
+                        (st2, Some("(" + opSmt + " " + s0 + " " + rhs + ")"))
+                    },
+                    _ -> (st2, None),
+                }
+            },
+            _ -> (st, None),
+        },
+        None -> match args {
+            Cons(a0, _) -> {
+                let (st1, av0) = evalTerm(ctx, st, a0, emitObs);
+                match av0 {
+                    Some(s0) ->
+                        if (nm == "bitNot" || nm == "bitNot64") (st1, Some("(bvnot " + s0 + ")"))
+                        else {
+                            let expr32 =
+                                if (nm == "bitPopCount" || nm == "bitPopCount64")
+                                    "(let ((__p64 " + s0 + ")) (bvadd " + smtExactPopCount32("((_ extract 31 0) __p64)") + " " + smtExactPopCount32("((_ extract 63 32) __p64)") + "))"
+                                else if (nm == "bitCtz" || nm == "bitCtz64")
+                                    "(let ((__tz64 " + s0 + ")) (let ((__tzlo ((_ extract 31 0) __tz64)) (__tzhi ((_ extract 63 32) __tz64))) (ite (= __tzlo #x00000000) (bvadd #x00000020 " + smtExactCtz32("__tzhi") + ") " + smtExactCtz32("__tzlo") + ")))"
+                                else
+                                    "(let ((__lz64 " + s0 + ")) (let ((__lzlo ((_ extract 31 0) __lz64)) (__lzhi ((_ extract 63 32) __lz64))) (ite (= __lzhi #x00000000) (bvadd #x00000020 " + smtExactClz32("__lzlo") + ") " + smtExactClz32("__lzhi") + ")))";
+                            (st1, Some("((_ zero_extend 32) " + expr32 + ")"))
+                        },
+                    None -> (st1, None),
+                }
+            },
+            Nil -> (st, None),
+        },
+    }
+}
+def evalApplyDir(
+    ctx: VerifyCtx,
+    st: SymState,
+    sp: Span,
+    retTy: Type,
+    nm: String,
+    args: List TaggedTerm,
+    emitObs: Bool
+): (SymState, Option String) =
+    if (mapContains(ctx.vcExterns, nm)) {
+        // Extern declaration: never match built-in intrinsic semantics; conservatively havoc all mutable heap
+        let (st1, _) = evalArgs(ctx, st, args, emitObs);
+        let stOut = havocLocs(ctx, st1, assocKeysUnique(st1.stCells), assocKeysUnique(st1.stArrMems), "ext");
+        (stOut, None)
+    } else if (!strStartsWith(nm, "__sdr_") && !strStartsWith(nm, "$gs$") && mapContains(ctx.vcSpecs, nm)) {
+        evalUserOrUnknownCallDir(ctx, st, sp, retTy, nm, args, emitObs)
+    } else match nm {
+        "$gs$old" -> evalOldIntrinsic(ctx, st, args, emitObs),
+        "$gs$forall" -> evalQuantIntrinsic(ctx, st, true, args, emitObs),
+        "$gs$exists" -> evalQuantIntrinsic(ctx, st, false, args, emitObs),
+        "cellNew" -> evalCellIntrinsic(ctx, st, retTy, nm, args, emitObs),
+        "cellGet" -> evalCellIntrinsic(ctx, st, retTy, nm, args, emitObs),
+        "cellSet" -> evalCellIntrinsic(ctx, st, retTy, nm, args, emitObs),
+        "$gs$cellNew" -> evalCellIntrinsic(ctx, st, retTy, nm, args, emitObs),
+        "$gs$cellGet" -> evalCellIntrinsic(ctx, st, retTy, nm, args, emitObs),
+        "$gs$cellSet" -> evalCellIntrinsic(ctx, st, retTy, nm, args, emitObs),
+        "arrayNew" -> evalArrayIntrinsic(ctx, st, sp, retTy, nm, args, emitObs),
+        "arrayNewZeroed" -> evalArrayIntrinsic(ctx, st, sp, retTy, nm, args, emitObs),
+        "parTabulate" -> evalArrayIntrinsic(ctx, st, sp, retTy, nm, args, emitObs),
+        "arrayLen" -> evalArrayIntrinsic(ctx, st, sp, retTy, nm, args, emitObs),
+        "immArrayLen" -> evalArrayIntrinsic(ctx, st, sp, retTy, nm, args, emitObs),
+        "arrayGet" -> evalArrayIntrinsic(ctx, st, sp, retTy, nm, args, emitObs),
+        "immArrayGet" -> evalArrayIntrinsic(ctx, st, sp, retTy, nm, args, emitObs),
+        "arraySet" -> evalArrayIntrinsic(ctx, st, sp, retTy, nm, args, emitObs),
+        "strLen" -> evalStringIntrinsic(ctx, st, sp, nm, args, emitObs),
+        "strByteAt" -> evalStringIntrinsic(ctx, st, sp, nm, args, emitObs),
+        "strSlice" -> evalStringIntrinsic(ctx, st, sp, nm, args, emitObs),
+        "strConcat" -> evalStringIntrinsic(ctx, st, sp, nm, args, emitObs),
+        "assert" -> evalContractIntrinsic(ctx, st, sp, nm, args, emitObs),
+        "assume" -> evalContractIntrinsic(ctx, st, sp, nm, args, emitObs),
+        "$gs$assert" -> evalContractIntrinsic(ctx, st, sp, nm, args, emitObs),
+        "$gs$assume" -> evalContractIntrinsic(ctx, st, sp, nm, args, emitObs),
+        "__sdr_requires" -> evalContractIntrinsic(ctx, st, sp, nm, args, emitObs),
+        "__sdr_ensures" -> evalContractIntrinsic(ctx, st, sp, nm, args, emitObs),
+        "__sdr_invariant" -> evalContractIntrinsic(ctx, st, sp, nm, args, emitObs),
+        "__sdr_decreases" -> evalContractIntrinsic(ctx, st, sp, nm, args, emitObs),
+        "charToInt" -> evalCastIntrinsic(ctx, st, nm, args, emitObs),
+        "intToChar" -> evalCastIntrinsic(ctx, st, nm, args, emitObs),
+        "intToI32" -> evalCastIntrinsic(ctx, st, nm, args, emitObs),
+        "i32ToInt" -> evalCastIntrinsic(ctx, st, nm, args, emitObs),
+        "i32ToI64" -> evalCastIntrinsic(ctx, st, nm, args, emitObs),
+        "i64ToI32" -> evalCastIntrinsic(ctx, st, nm, args, emitObs),
+        "intToI64" -> evalCastIntrinsic(ctx, st, nm, args, emitObs),
+        "i64ToInt" -> evalCastIntrinsic(ctx, st, nm, args, emitObs),
+        _ -> if (listContainsStr([
+            "bitAnd", "bitAnd64", "bitOr", "bitOr64", "bitXor", "bitXor64",
+            "bitNot", "bitNot64", "bitShl", "bitShr", "bitUshr",
+            "bitShl64", "bitShr64", "bitUshr64",
+            "bitPopCount", "bitCtz", "bitClz", "bitPopCount64", "bitCtz64", "bitClz64"
+        ], nm)) evalBitwiseIntrinsic(ctx, st, nm, args, emitObs)
+        else evalUserOrUnknownCallDir(ctx, st, sp, retTy, nm, args, emitObs),
+    }
+def assumeCalleeEnsures(
+    ctx: VerifyCtx,
+    calleeSt: SymState,
+    stAfterMut: SymState,
+    initSt: SymState,
+    calleeVars: List (String, SmtSymKind),
+    ensuresList: List EnsClause,
+    resBind: SmtSymKind
+): SymState = {
+    let callEnsCtx = ctxWithOldState(ctx, Some(calleeSt));
+    foldl(ensuresList, initSt, (sCur: SymState, ec: EnsClause) -> {
+        let ensVars = match ec.ecBind {
+            Some(bname) -> assocSet(calleeVars, bname, resBind),
+            None -> calleeVars,
+        };
+        let ensSt = stWithHeapFrom(sCur, stAfterMut, ensVars, sCur.stDecls, sCur.stPath);
+        let (stEnsOut, evOpt) = evalTerm(callEnsCtx, ensSt, ec.ecExpr, false);
+        let nextPath = match evOpt {
+            Some(es) -> Cons(es, stEnsOut.stPath),
+            None -> stEnsOut.stPath,
+        };
+        stWithHeapFrom(stEnsOut, stAfterMut, stAfterMut.stVars, stEnsOut.stDecls, nextPath)
+    })
+}
+def evalUserOrUnknownCallDir(
+    ctx: VerifyCtx,
+    st: SymState,
+    sp: Span,
+    retTy: Type,
+    nm: String,
+    args: List TaggedTerm,
+    emitObs: Bool
+): (SymState, Option String) = {
+        // Modular user function call:
+        // 1. Evaluate arguments
+        // 2. Build ISOLATED callee variable map (never inherit caller's local names!)
+        // 3. Check callee `requires`
+        // 4. Check self or mutual recursion `decreases` (via call graph SCC)
+        // 5. Conservatively havoc any passed Cell / MutArray arguments
+        // 6. Assume callee `ensures` on fresh return symbol
+        let (st1, argVals) = evalArgs(ctx, st, args, emitObs);
+        let passedCellLocs: Cell (List String) = cell Nil;
+        let passedMutArrLocs: Cell (List String) = cell Nil;
+        let unknownMutContainer = cell false;
+        match mapGet(ctx.vcSpecs, nm) {
+            Some(callee) -> {
+                let calleeVars: Cell (List (String, SmtSymKind)) = cell Nil;
+                let seenMutLocs: Cell (List String) = cell Nil;
+                let seenImmLocs: Cell (List String) = cell Nil;
+                let knownMutAlias = cell false;
+                let paramIdxCell = cell 0;
+                let paramSlotInfosRev: Cell (List (Int, Bool, List (String, Int))) = cell Nil;
+                let collectEmbedded = (sym: String, ty: Type, vis: List String, markUnkMut: Bool, paramHasUnknownSlot: Cell Bool) -> {
+                    let embCells: Cell (List String) = cell Nil;
+                    let embArrs: Cell (List String) = cell Nil;
+                    let embImmArrs: Cell (List String) = cell Nil;
+                    let subUnk = cell false;
+                    collectMutAndImmLocsFromSym(ctx, st1, sym, ty, embCells, embArrs, embImmArrs, subUnk, vis);
+                    if (@subUnk) {
+                        paramHasUnknownSlot <- true;
+                        if (markUnkMut) unknownMutContainer <- true
+                    };
+                    recordVisitedMutAndImmLocs(
+                        @embCells, @embArrs, @embImmArrs,
+                        seenMutLocs, seenImmLocs, passedCellLocs, passedMutArrLocs, knownMutAlias
+                    )
+                };
+                forEachZip(callee.fsParams, argVals, (pvd: VarDecl, avOpt: Option String) -> {
+                    let pty = schemeBody(pvd.vscm);
+                    let isMutParam = isCellType(pty) || isMutArrayType(pty);
+                    let isImmArrParam = isArrayType(pty) && !isMutArrayType(pty);
+                    let hasNestedMut = !isMutParam && !isImmArrParam && typeContainsMutableRec(ctx, pty, Nil);
+                    let hasNestedImmOrMut = !isMutParam && !isImmArrParam && typeContainsMutOrImmRec(ctx, pty, Nil);
+                    let paramHasUnknownSlot = cell false;
+                    let pSlots = collectMutSlotCounts(ctx, pty, Nil);
+                    match avOpt {
+                        Some(asmt) -> {
+                            calleeVars <- assocSet(@calleeVars, pvd.vname, SymModeled(asmt));
+                            if (isMutParam) {
+                                let knownLoc =
+                                    if (isCellType(pty)) match assocLookup(st1.stCells, asmt) { Some(_) -> true, None -> false }
+                                    else match assocLookup(st1.stArrMems, asmt) { Some(_) -> true, None -> false };
+                                if (!knownLoc) {
+                                    unknownMutContainer <- true;
+                                    paramHasUnknownSlot <- true
+                                } else {
+                                    if (listContainsStr(@seenMutLocs, asmt) || listContainsStr(@seenImmLocs, asmt)) knownMutAlias <- true
+                                    else seenMutLocs <- Cons(asmt, @seenMutLocs);
+                                    let eTy = elemTypeOf(pty);
+                                    if (isCellType(pty)) {
+                                        passedCellLocs <- addUnique(@passedCellLocs, asmt);
+                                        if (typeContainsMutOrImmRec(ctx, eTy, Nil)) {
+                                            match assocLookup(st1.stCells, asmt) {
+                                                Some(CellKnown(innerSym)) -> collectEmbedded(innerSym, eTy, [asmt], true, paramHasUnknownSlot),
+                                                _ -> { unknownMutContainer <- true; paramHasUnknownSlot <- true },
+                                            }
+                                        }
+                                    } else {
+                                        passedMutArrLocs <- addUnique(@passedMutArrLocs, asmt);
+                                        if (typeContainsMutOrImmRec(ctx, eTy, Nil)) {
+                                            unknownMutContainer <- true;
+                                            paramHasUnknownSlot <- true
+                                        }
+                                    }
+                                }
+                            } else if (hasNestedImmOrMut) {
+                                collectEmbedded(asmt, pty, Nil, hasNestedMut, paramHasUnknownSlot)
+                            } else if (isImmArrParam) {
+                                match assocLookup(st1.stArrLens, asmt) {
+                                    Some(_) -> {
+                                        if (listContainsStr(@seenMutLocs, asmt)) knownMutAlias <- true
+                                        else seenImmLocs <- addUnique(@seenImmLocs, asmt);
+                                        if (typeContainsMutOrImmRec(ctx, elemTypeOf(pty), Nil)) {
+                                            paramHasUnknownSlot <- true;
+                                            if (typeContainsMutableRec(ctx, elemTypeOf(pty), Nil)) unknownMutContainer <- true
+                                        }
+                                    },
+                                    None -> {
+                                        paramHasUnknownSlot <- true;
+                                        if (typeContainsMutableRec(ctx, elemTypeOf(pty), Nil)) unknownMutContainer <- true
+                                    },
+                                }
+                            }
+                        },
+                        None -> {
+                            calleeVars <- assocSet(@calleeVars, pvd.vname, SymUnmodeled);
+                            if (isMutParam || hasNestedMut) {
+                                unknownMutContainer <- true;
+                                paramHasUnknownSlot <- true
+                            } else if (isImmArrParam || hasNestedImmOrMut) {
+                                paramHasUnknownSlot <- true
+                            }
+                        },
+                    };
+                    match pSlots {
+                        Nil -> (),
+                        _ -> paramSlotInfosRev <- Cons((@paramIdxCell, @paramHasUnknownSlot, pSlots), @paramSlotInfosRev),
+                    };
+                    paramIdxCell <- @paramIdxCell + 1
+                });
+                let hasEns = match callee.fsEnsures { Nil -> false, _ -> true };
+                let paramSlotInfos = listRev(@paramSlotInfosRev);
+                let intraParamUnknownAlias = any(paramSlotInfos, ((_, isUnk1, slots1)) ->
+                    isUnk1 && hasIntraParamSlotAlias(slots1)
+                );
+                let crossParamUnknownAlias = any(paramSlotInfos, ((idx1, isUnk1, slots1)) ->
+                    isUnk1 && any(paramSlotInfos, ((idx2, _, slots2)) ->
+                        idx2 != idx1 && anySlotPairAliases(slots1, slots2)
+                    )
+                );
+                if (@knownMutAlias || crossParamUnknownAlias || intraParamUnknownAlias) {
+                    mapInsert(ctx.vcAliasRiskCallees, nm, true)
+                };
+                let hasMutAlias = @knownMutAlias
+                    || (hasEns && (crossParamUnknownAlias || intraParamUnknownAlias));
+                if (emitObs && hasMutAlias) {
+                    recordFailed(
+                        ctx, "aliasing", sp,
+                        "mutable arguments may alias at call to `" + nm + "` in `" + ctx.vcCurFn + "`",
+                        Some("pass distinct `Cell`/`MutArray` references; callee contracts assume non-aliasing mutable parameters")
+                    )
+                };
+                let calleeSt = stWithVars(st1, @calleeVars);
+                // Check callee preconditions
+                if (emitObs) {
+                    forEach(callee.fsRequires, ((_, reqTerm)) -> {
+                        let (stReq, rv) = evalTerm(ctx, calleeSt, reqTerm, false);
+                        dischargeOptGoal(
+                            ctx, stReq, "requires", sp,
+                            "precondition of `" + nm + "` may not hold at call site in `" + ctx.vcCurFn + "`",
+                            rv, None
+                        )
+                    })
+                };
+                // Check self-recursion OR mutual-recursion termination measure (`decreases`)
+                let isSameScc = nm == ctx.vcCurFn || canReachFn(ctx.vcCallGraph, nm, ctx.vcCurFn);
+                if (emitObs && isSameScc) {
+                    match (ctx.vcCurDecExpr, ctx.vcCurDecVal) {
+                        (Some(_), Some(curVal)) -> match callee.fsDecreases {
+                            Some((_, calleeDecExpr)) -> {
+                                let (stDec, nextValOpt) = evalTerm(ctx, calleeSt, calleeDecExpr, false);
+                                let decZero = bvZero(typeBitWidth(schemeBody(calleeDecExpr.tscm)));
+                                let decGoal = match nextValOpt {
+                                    Some(nextVal) -> Some("(and (bvsge " + curVal + " " + decZero + ") (bvslt " + nextVal + " " + curVal + "))"),
+                                    None -> None,
+                                };
+                                dischargeOptGoal(
+                                    ctx, stDec, "decreases", sp,
+                                    "recursive call to `" + nm + "` may not strictly decrease termination measure",
+                                    decGoal, None
+                                )
+                            },
+                            None -> recordFailed(
+                                ctx, "decreases", sp,
+                                "mutually recursive callee `" + nm + "` is missing a `decreases` clause",
+                                Some("add a `decreases` measure to `" + nm + "` so mutual recursion termination can be proved")
+                            ),
+                        },
+                        _ -> (),
+                    }
+                };
+
+                // Conservatively havoc any passed Cell or MutArray parameters (including wrapped in Tuple/ADT),
+                // and full-havoc whenever callee has transitive ambient heap effects (Z1: globals / gcHandleGet / FVs / closures)
+                let fullHavoc = @unknownMutContainer || mapContains(ctx.vcAmbientMutFns, nm);
+                let havocCellList = if (fullHavoc) assocKeysUnique(st1.stCells) else @passedCellLocs;
+                let havocArrList = if (fullHavoc) assocKeysUnique(st1.stArrMems) else @passedMutArrLocs;
+                let stAfterMut = havocLocs(ctx, st1, havocCellList, havocArrList, "call");
+
+                // Pure helper reflection eligibility: side-effect-free, assertion/loop-free, no mutable aliasing,
+                // proved partial-safety in `--verified-opt` (`vcProvedFns`), AND separate termination proof
+                // (`isTerminatingForReflect`) for any reachable recursive cycle!
+                let provedGateOk = match ctx.vcProvedFns {
+                    None -> true,
+                    Some(pmap) -> match mapGet(pmap, nm) { Some(true) -> true, _ -> false },
+                };
+                let noPassedMut = match (@passedCellLocs, @passedMutArrLocs) {
+                    (Nil, Nil) -> true,
+                    _ -> false,
+                };
+                let hasNoFvs = match callee.fsFvs { Nil -> true, _ -> false };
+                let allowPureReflect =
+                    provedGateOk
+                    && isTerminatingForReflect(ctx, nm)
+                    && !hasMutAlias
+                    && noPassedMut
+                    && hasNoFvs
+                    && !mapContains(ctx.vcAmbientMutFns, nm)
+                    && isPureUnfoldableTerm(ctx.vcSpecs, ctx.vcExterns, callee.fsBody, [nm]);
+
+                // Build optional pure mathematical UF call `(__uf_fn_<lossless> a1 ... ak)` when all params & return
+                // are pure immutable values and body does not read Cell/Array containers.
+                let pureUfExprOpt = (declsIn: List SmtDecl, rsort: SmtSort) -> {
+                    if (!allowPureReflect || termReadsHeapContainer(ctx.vcSpecs, ctx.vcExterns, callee.fsBody, [nm])) {
+                        (declsIn, None)
+                    } else {
+                        let collectPure = (ps: List VarDecl, avs: List (Option String), sRev: List SmtSort, aRev: List SmtTerm) ->
+                            match (ps, avs) {
+                                (Nil, Nil) -> Some((listRev(sRev), listRev(aRev))),
+                                (Cons(pvd2, rp2), Cons(Some(as2), ra2)) -> {
+                                    let pty2 = schemeBody(pvd2.vscm);
+                                    if (isPureSmtIteType(ctx, pty2) || isStringType(pty2)) {
+                                        let psrt = smtRepSortForType(ctx, pty2)?;
+                                        collectPure(rp2, ra2, Cons(psrt, sRev), Cons(SmtRaw(as2), aRev))
+                                    } else None
+                                },
+                                _ -> None,
+                            };
+                        if (!(isPureSmtIteType(ctx, retTy) || isStringType(retTy))) (declsIn, None)
+                        else match collectPure(callee.fsParams, argVals, Nil, Nil) {
+                            None -> (declsIn, None),
+                            Some((pSorts, aTerms)) -> {
+                                let ufSym = "__uf_fn_" + encodeLosslessSmtIdent(nm);
+                                let declsOut = ensureDeclOnce(declsIn, SmtDeclFun(ufSym, pSorts, rsort));
+                                (declsOut, Some(renderSmtTerm(SmtApp(ufSym, aTerms))))
+                            },
+                        }
+                    }
+                };
+
+                // Compute domain guard `reqConjOpt` from `callee.fsRequires` so 1-step unfolding of partial
+                // functions (e.g. `fib(n)` with `requires n >= 0`) only applies on valid domain inputs!
+                let evalCalleeDomainGuard = (stBase: SymState) -> {
+                    match callee.fsRequires {
+                        Nil -> (stBase, Some("true")),
+                        reqs -> {
+                            let evalReqs = (curSt: SymState, conj: Option String, rs: List (Span, TaggedTerm)) ->
+                                match (conj, rs) {
+                                    (Some(_), Cons((_, reqT), rrg)) -> {
+                                        let (stNext, rvOpt) = evalTerm(ctx, curSt, reqT, false);
+                                        evalReqs(stNext, andOptCond(conj, rvOpt), rrg)
+                                    },
+                                    _ -> (curSt, conj),
+                                };
+                            let initGSt = stWithHeapFrom(stBase, st1, @calleeVars, stBase.stDecls, stBase.stPath);
+                            let (stGEnd, conjOpt) = evalReqs(initGSt, Some("true"), reqs);
+                            let stGRestored = stWithHeapFrom(stGEnd, stBase, stBase.stVars, stGEnd.stDecls, stGEnd.stPath);
+                            (stGRestored, conjOpt)
+                        },
+                    }
+                };
+
+                let unfoldCalleeOnce = (s0: SymState, domG: String) -> {
+                    let unfPath0 = if (domG == "true") s0.stPath else Cons(domG, s0.stPath);
+                    let unfoldIn = stWithHeapFrom(s0, st1, @calleeVars, s0.stDecls, unfPath0);
+                    let (stUnfOut, unfOpt) = evalTerm(ctxPushUnfold(ctx, nm), unfoldIn, callee.fsBody, false);
+                    let baseLen = if (domG == "true") listLen(s0.stPath) else listLen(s0.stPath) + 1;
+                    let pathOut = prependGuardedPrefix(stUnfOut.stPath, listLen(stUnfOut.stPath) - baseLen, domG, s0.stPath);
+                    (stWithHeapFrom(stUnfOut, stAfterMut, stAfterMut.stVars, stUnfOut.stDecls, pathOut), unfOpt)
+                };
+
+                if (ctx.vcInQuantifier) {
+                    // Inside a quantifier body: cannot declare top-level Skolem constants depending on bound vars;
+                    // unfold inline (1-step, domain-guarded if `requires` present) or emit pure mathematical UF directly!
+                    match smtRepSortForType(ctx, retTy) {
+                        None -> (stAfterMut, None),
+                        Some(rsort) -> {
+                            if (allowPureReflect && !listContainsStr(ctx.vcUnfoldStack, nm) && (isPureSmtIteType(ctx, retTy) || isStringType(retTy))) {
+                                let (stDom, domOpt) = evalCalleeDomainGuard(stAfterMut);
+                                let domG = match domOpt { Some(dg) -> dg, None -> "true" };
+                                let (stUnfRestored, unfOpt) = unfoldCalleeOnce(stDom, domG);
+                                match (domOpt, unfOpt) {
+                                    (Some("true"), Some(bodyExpr)) -> (stUnfRestored, Some(bodyExpr)),
+                                    (Some(dg), Some(bodyExpr)) -> {
+                                        let (declsUf, ufOpt) = pureUfExprOpt(stUnfRestored.stDecls, rsort);
+                                        let stUf = stWithDecls(stUnfRestored, declsUf);
+                                        match ufOpt {
+                                            Some(ufE) -> (stUf, Some("(ite " + dg + " " + bodyExpr + " " + ufE + ")")),
+                                            None -> (stUf, None),
+                                        }
+                                    },
+                                    _ -> {
+                                        let (declsUf, ufOpt) = pureUfExprOpt(stUnfRestored.stDecls, rsort);
+                                        (stWithDeclsAndPath(stUnfRestored, declsUf, stDom.stPath), ufOpt)
+                                    },
+                                }
+                            } else {
+                                let (declsUf, ufOpt) = pureUfExprOpt(stAfterMut.stDecls, rsort);
+                                (stWithDecls(stAfterMut, declsUf), ufOpt)
+                            }
+                        },
+                    }
+                } else {
+                    match smtRepSortForType(ctx, retTy) {
+                        Some(rsort) -> {
+                            let rsym = freshSym(ctx, nm + "_ret");
+                            let rdecl = SmtDeclConst(rsym, rsort);
+                            let (decls0, initPath) = addTypeRangeInvariants(ctx, rsym, retTy, Cons(rdecl, stAfterMut.stDecls), stAfterMut.stPath);
+                            let (decls1, ufCallOpt) = pureUfExprOpt(decls0, rsort);
+                            let initPathWithUf = match ufCallOpt {
+                                Some(ufExpr) -> Cons("(= " + rsym + " " + ufExpr + ")", initPath),
+                                None -> initPath,
+                            };
+                            let curCallSt = cell (stWithDeclsAndPath(stAfterMut, decls1, initPathWithUf));
+
+                            // 1-step definitional unfolding of pure helper body (domain-guarded by `callee.fsRequires`!)
+                            if (allowPureReflect && !listContainsStr(ctx.vcUnfoldStack, nm)) {
+                                let (s0, domOpt) = evalCalleeDomainGuard(@curCallSt);
+                                match domOpt {
+                                    None -> curCallSt <- s0,
+                                    Some(domG) -> {
+                                        let (stUnfRestored, unfOpt) = unfoldCalleeOnce(s0, domG);
+                                        curCallSt <- match unfOpt {
+                                            Some(bodyExpr) ->
+                                                if (isPureSmtIteType(ctx, retTy) || isStringType(retTy)) {
+                                                    stWithPath(stUnfRestored, guardImplies(domG, "(= " + rsym + " " + bodyExpr + ")"))
+                                                } else if (isModeledValueType(ctx, retTy, Nil)) {
+                                                    equateCompositeUnderGuard(ctx, stUnfRestored, domG, rsym, bodyExpr, retTy)
+                                                } else {
+                                                    stUnfRestored
+                                                },
+                                            None -> stUnfRestored,
+                                        }
+                                    },
+                                }
+                            };
+
+                            // Assume callee `ensures` (with `vcOldState = Some(calleeSt)` for modular `old(...)`!)
+                            let ensList = if (hasMutAlias) Nil else callee.fsEnsures;
+                            (assumeCalleeEnsures(ctx, calleeSt, stAfterMut, @curCallSt, @calleeVars, ensList, SymModeled(rsym)), Some(rsym))
+                        },
+                        None -> {
+                            // Void or unmodeled return type: STILL assume callee `ensures`
+                            let ensList = if (hasMutAlias) Nil else callee.fsEnsures;
+                            (assumeCalleeEnsures(ctx, calleeSt, stAfterMut, stAfterMut, @calleeVars, ensList, SymUnmodeled), None)
+                        },
+                    }
+                }
+            },
+            None -> {
+                // Unknown/extern function: havoc any Cell/MutArray arguments (including wrapped in Tuple/ADT)
+                forEachZip(args, argVals, (a: TaggedTerm, avOpt: Option String) -> {
+                    let aty = schemeBody(a.tscm);
+                    match avOpt {
+                        Some(loc) ->
+                            if (isCellType(aty)) {
+                                match assocLookup(st1.stCells, loc) {
+                                    Some(innerSym) -> {
+                                        passedCellLocs <- addUnique(@passedCellLocs, loc);
+                                        if (typeContainsMutableRec(ctx, elemTypeOf(aty), Nil) || isArrayType(elemTypeOf(aty))) {
+                                            match innerSym {
+                                                CellUnknownNonScalar -> unknownMutContainer <- true,
+                                                CellKnown(iv) -> {
+                                                    let dummyImm: Cell (List String) = cell Nil;
+                                                    collectMutAndImmLocsFromSym(
+                                                        ctx, st1, iv, elemTypeOf(aty),
+                                                        passedCellLocs, passedMutArrLocs, dummyImm, unknownMutContainer, [loc]
+                                                    )
+                                                },
+                                            }
+                                        }
+                                    },
+                                    None -> unknownMutContainer <- true,
+                                }
+                            } else if (isMutArrayType(aty)) {
+                                match assocLookup(st1.stArrMems, loc) {
+                                    Some(_) -> {
+                                        passedMutArrLocs <- addUnique(@passedMutArrLocs, loc);
+                                        if (typeContainsMutableRec(ctx, elemTypeOf(aty), Nil) || isArrayType(elemTypeOf(aty))) {
+                                            unknownMutContainer <- true
+                                        }
+                                    },
+                                    None -> unknownMutContainer <- true,
+                                }
+                            } else if (typeContainsMutableRec(ctx, aty, Nil)) {
+                                let dummyImm: Cell (List String) = cell Nil;
+                                collectMutAndImmLocsFromSym(
+                                    ctx, st1, loc, aty,
+                                    passedCellLocs, passedMutArrLocs, dummyImm, unknownMutContainer, Nil
+                                )
+                            },
+                        None ->
+                            if (typeContainsMutableRec(ctx, aty, Nil)) unknownMutContainer <- true,
+                    }
+                });
+                if (!isKnownLocalOnlyIntrinsic(ctx.vcSpecs, ctx.vcExterns, nm)) {
+                    unknownMutContainer <- true
+                };
+                let havocCells = if (@unknownMutContainer) assocKeysUnique(st1.stCells) else @passedCellLocs;
+                let havocArrs = if (@unknownMutContainer) assocKeysUnique(st1.stArrMems) else @passedMutArrLocs;
+                let stOut = havocLocs(ctx, st1, havocCells, havocArrs, "ext");
+                (stOut, None)
+            },
+        }
+    }
+def checkLoopInvariants(
+    ctx: VerifyCtx,
+    st: SymState,
+    invs: List (Span, TaggedTerm),
+    kind: String,
+    msg: String,
+    emitObs: Bool
+): SymState =
+    if (!emitObs) st
+    else foldl(invs, st, (cur: SymState, (isp, ie)) -> {
+        let (stInv, iv) = evalContractTerm(ctx, cur, ie);
+        dischargeOptGoal(ctx, stInv, kind, isp, msg, iv, None);
+        match iv { Some(is) -> stWithPath(stInv, is), None -> stInv }
+    })
+def assumeLoopInvariants(ctx: VerifyCtx, st: SymState, invs: List (Span, TaggedTerm)): SymState =
+    foldl(invs, st, (cur: SymState, (_, ie)) -> {
+        let (stOut, iv) = evalTerm(ctx, cur, ie, false);
+        match iv { Some(is) -> stWithPath(stOut, is), None -> stOut }
+    })
+def evalWhile(
+    ctx: VerifyCtx,
+    st: SymState,
+    sp: Span,
+    cond: TaggedTerm,
+    body: TaggedTerm,
+    emitObs: Bool
+): (SymState, Option String) = {
+    let invsRev: Cell (List (Span, TaggedTerm)) = cell Nil;
+    let decOpt: Cell (Option (Span, TaggedTerm)) = cell None;
+    let restBody: Cell TaggedTerm = cell body;
+
+    match body.tnode {
+        TmBlock(stmts) -> {
+            let cur = cell stmts;
+            let taking = cell true;
+            while (@taking) {
+                match @cur {
+                    Cons(s, r) -> match s.tnode {
+                        TmApplyDir(vd, args) if (vd.vname == "__sdr_invariant") -> {
+                            match args { Cons(ie, _) -> invsRev <- Cons((s.tspan, ie), @invsRev), Nil -> () };
+                            cur <- r
+                        },
+                        TmApplyDir(vd, args) if (vd.vname == "__sdr_decreases") -> {
+                            match args { Cons(de, _) -> decOpt <- Some((s.tspan, de)), Nil -> () };
+                            cur <- r
+                        },
+                        _ -> {
+                            restBody <- MkTerm { tspan: body.tspan, tscm: body.tscm, tnode: TmBlock(Cons(s, r)) };
+                            taking <- false
+                        },
+                    },
+                    Nil -> {
+                        restBody <- MkTerm { tspan: body.tspan, tscm: body.tscm, tnode: TmBlock(Nil) };
+                        taking <- false
+                    },
+                }
+            }
+        },
+        _ -> (),
+    };
+
+    let invs = listRev(@invsRev);
+    let actualBody = @restBody;
+
+    let modCellsCell: Cell (List String) = cell Nil;
+    let modArrsCell: Cell (List String) = cell Nil;
+    let hasOpaque = cell false;
+    scanEffectsInTerm(ctx, cond, st.stVars, modCellsCell, modArrsCell, hasOpaque);
+    scanEffectsInTerm(ctx, actualBody, st.stVars, modCellsCell, modArrsCell, hasOpaque);
+    let modCells = if (@hasOpaque) assocKeysUnique(st.stCells) else @modCellsCell;
+    let modArrs = if (@hasOpaque) assocKeysUnique(st.stArrMems) else @modArrsCell;
+
+    let missingInvHint: Option String = match (invs, modCells, modArrs) {
+        (Nil, Cons(_, _), _) -> Some("loop modifies mutable state without an `invariant`"),
+        (Nil, _, Cons(_, _)) -> Some("loop modifies a `MutArray` without an `invariant`"),
+        _ -> None,
+    };
+
+    // 1. Base case: invariants hold on entry (also check invariant well-formedness, chaining proved invariants sequentially)
+    let stInitEnd = checkLoopInvariants(
+        ctx, st, invs, "invariant_init",
+        "loop invariant may not hold on entry in `" + ctx.vcCurFn + "`", emitObs
+    );
+
+    // 2. Inductive step: havoc modified cells AND modified arrays
+    let stStep0 = havocLocs(ctx, stWithDeclsPathUsers(st, stInitEnd.stDecls, st.stPath, stInitEnd.stUserVars), modCells, modArrs, "loop");
+    let stStep1 = assumeLoopInvariants(ctx, stStep0, invs);
+    let (stStep2, condVal) = evalTerm(ctx, stStep1, cond, emitObs);
+    let stStep3 = match condVal {
+        Some(cs) -> stWithPath(stStep2, cs),
+        None -> stStep2,
+    };
+
+    // Check decreases >= 0 before iteration
+    let decBeforeOpt: Cell (Option (Span, TaggedTerm, Option String)) = cell None;
+    match @decOpt {
+        Some((dsp, de)) -> {
+            let (stD0, dv) = evalContractTerm(ctx, stStep3, de);
+            let decZero = bvZero(typeBitWidth(schemeBody(de.tscm)));
+            let nonNegGoal = match dv { Some(ds) -> Some("(bvsge " + ds + " " + decZero + ")"), None -> None };
+            if (emitObs) {
+                dischargeOptGoal(
+                    ctx, stD0, "decreases", dsp,
+                    "loop `decreases` measure may be negative in `" + ctx.vcCurFn + "`",
+                    nonNegGoal, missingInvHint
+                )
+            };
+            decBeforeOpt <- Some((dsp, de, dv))
+        },
+        None -> (),
+    };
+
+    // Execute loop body symbolically
+    let (stAfterBody, _) = evalTerm(ctx, stStep3, actualBody, emitObs);
+
+    // Check decreases strictly decreased after iteration
+    match @decBeforeOpt {
+        Some((dsp, de, dvBefore)) -> {
+            let (stD1, dvAfter) = evalTerm(ctx, stAfterBody, de, false);
+            let stepGoal = match (dvBefore, dvAfter) {
+                (Some(db), Some(da)) -> Some("(bvslt " + da + " " + db + ")"),
+                _ -> None,
+            };
+            if (emitObs) {
+                dischargeOptGoal(
+                    ctx, stD1, "decreases", dsp,
+                    "loop `decreases` measure may not strictly decrease in `" + ctx.vcCurFn + "`",
+                    stepGoal, missingInvHint
+                )
+            }
+        },
+        None -> (),
+    };
+
+    // Check invariants preserved after iteration
+    let stPresEnd = checkLoopInvariants(
+        ctx, stAfterBody, invs, "invariant_preserve",
+        "loop invariant may not be preserved by loop body in `" + ctx.vcCurFn + "`", emitObs
+    );
+
+    // 3. Post-loop state: havoc modified cells AND arrays, assume invariants && !cond
+    let stPost0 = havocLocs(ctx, stWithDeclsPathUsers(st, stPresEnd.stDecls, st.stPath, stPresEnd.stUserVars), modCells, modArrs, "after");
+    let stPost1 = assumeLoopInvariants(ctx, stPost0, invs);
+    let (stPost2, postCondVal) = evalTerm(ctx, stPost1, cond, false);
+    let stPost3 = match postCondVal {
+        Some(cs) -> stWithPath(stPost2, "(not " + cs + ")"),
+        None -> stPost2,
+    };
+    (stPost3, Some("#x00000000"))
+}
+
+// ============================================================================
+// Per-Function Verification Driver
+// ============================================================================
+def verifySingleFn(ctx: VerifyCtx, spec: FnSpec): Void = {
+    let decls = cell Nil;
+    let vars = cell Nil;
+    let cells = cell Nil;
+    let locSorts = cell Nil;
+    let arrLens = cell Nil;
+    let arrMems = cell Nil;
+    let path = cell Nil;
+    let uvars = cell Nil;
+
+    forEach(listAppend(spec.fsParams, spec.fsFvs), (pvd: VarDecl) -> {
+        let pty = schemeBody(pvd.vscm);
+        if (isArrayType(pty)) {
+            let loc = freshLoc(ctx, pvd.vname);
+            let lenSym = freshSym(ctx, pvd.vname + "_len");
+            let eSort = elemSortForContainer(ctx, pty);
+            decls <- Cons(SmtDeclConst(lenSym, SmtBv(64)), @decls);
+            let memSym = match eSort {
+                LocNonScalar -> ArrMemNonScalar,
+                LocScalar(srt) -> {
+                    let ms = freshSym(ctx, pvd.vname + "_mem");
+                    decls <- Cons(SmtDeclConst(ms, smtSortArr32(srt)), @decls);
+                    ArrMemKnown(ms)
+                },
+            };
+            path <- Cons("(bvsge " + lenSym + " #x0000000000000000)", @path);
+            vars <- assocSet(@vars, pvd.vname, SymModeled(loc));
+            locSorts <- assocSet(@locSorts, loc, eSort);
+            arrLens <- assocSet(@arrLens, loc, lenSym);
+            arrMems <- assocSet(@arrMems, loc, memSym);
+            if (!isInternalVarName(pvd.vname)) {
+                uvars <- assocSet(@uvars, "len(" + pvd.vname + ")", lenSym)
+            }
+        } else if (isCellType(pty)) {
+            let loc = freshLoc(ctx, pvd.vname);
+            let eSort = elemSortForContainer(ctx, pty);
+            let cSym = match eSort {
+                LocNonScalar -> CellUnknownNonScalar,
+                LocScalar(srt) -> {
+                    let cs = freshSym(ctx, pvd.vname);
+                    decls <- Cons(SmtDeclConst(cs, srt), @decls);
+                    if (!isInternalVarName(pvd.vname)) {
+                        uvars <- assocSet(@uvars, pvd.vname, cs)
+                    };
+                    CellKnown(cs)
+                },
+            };
+            vars <- assocSet(@vars, pvd.vname, SymModeled(loc));
+            locSorts <- assocSet(@locSorts, loc, eSort);
+            cells <- assocSet(@cells, loc, cSym)
+        } else {
+            match smtRepSortForType(ctx, pty) {
+                Some(sort) -> {
+                    let pSym = freshSym(ctx, pvd.vname);
+                    let decls0 = Cons(SmtDeclConst(pSym, sort), @decls);
+                    let (decls1, path1) = addTypeRangeInvariants(ctx, pSym, pty, decls0, @path);
+                    decls <- decls1;
+                    path <- path1;
+                    vars <- assocSet(@vars, pvd.vname, SymModeled(pSym));
+                    if (!isInternalVarName(pvd.vname) && match typeToSmtSort(pty) { Some(_) -> true, None -> false }) {
+                        uvars <- assocSet(@uvars, pvd.vname, pSym)
+                    }
+                },
+                None -> vars <- assocSet(@vars, pvd.vname, SymUnmodeled),
+            }
+        }
+    });
+
+    let st0 = MkSymState {
+        stDecls: @decls,
+        stVars: @vars,
+        stCells: @cells,
+        stLocSorts: @locSorts,
+        stArrLens: @arrLens,
+        stArrMems: @arrMems,
+        stDataTags: Nil,
+        stDataCtorTags: Nil,
+        stDataFields: Nil,
+        stPath: @path,
+        stUserVars: @uvars,
+    };
+
+    let decExprOpt = match spec.fsDecreases { Some((_, de)) -> Some(de), None -> None };
+    let fnCtxBase = ctxForFn(ctx, spec.fsName, decExprOpt, None);
+
+    // Check well-formedness of each `requires` and then assume it
+    let curSt = cell st0;
+    forEach(spec.fsRequires, ((_, reqExpr)) -> {
+        let (st1, rv) = evalContractTerm(fnCtxBase, @curSt, reqExpr);
+        let st2 = match rv {
+            Some(rs) -> stWithPath(st1, rs),
+            None -> st1,
+        };
+        curSt <- st2
+    });
+
+    // Evaluate entry `decreases` measure (checking its well-formedness AND entry non-negativity, matching core.sdr)
+    let decValOpt: Option String = match spec.fsDecreases {
+        Some((dsp, decE)) -> {
+            let (stD, dv) = evalContractTerm(fnCtxBase, @curSt, decE);
+            curSt <- stD;
+            let decZero = bvZero(typeBitWidth(schemeBody(decE.tscm)));
+            let entryGoal = match dv {
+                Some(d) -> Some("(bvsge " + d + " " + decZero + ")"),
+                None -> None,
+            };
+            dischargeOptGoal(
+                fnCtxBase, stD, "decreases", dsp,
+                "entry termination measure may be negative in `" + spec.fsName + "`",
+                entryGoal, None
+            );
+            dv
+        },
+        None -> None,
+    };
+
+    // Pre-state snapshot for `old(...)` in `ensures`
+    let entrySnapshot = @curSt;
+    let fnCtx = ctxForFn(ctx, spec.fsName, decExprOpt, decValOpt);
+
+    // Symbolically verify function body
+    let (stAfter, retValOpt) = evalTerm(fnCtx, entrySnapshot, spec.fsBody, true);
+
+    // Discharge all function postconditions (`ensures`) with `vcOldState = Some(entrySnapshot)`
+    let ensCtx = ctxWithOldState(fnCtx, Some(entrySnapshot));
+    let curEnsSt = cell stAfter;
+    forEach(spec.fsEnsures, (ec: EnsClause) -> {
+        let sCur = @curEnsSt;
+        let ensVars = match (ec.ecBind, retValOpt) {
+            (Some(bname), Some(rv)) -> assocSet(sCur.stVars, bname, SymModeled(rv)),
+            (Some(bname), None) -> assocSet(sCur.stVars, bname, SymUnmodeled),
+            (None, _) -> sCur.stVars,
+        };
+        let (stEnsOut, evOpt) = evalContractTerm(ensCtx, stWithVars(sCur, ensVars), ec.ecExpr);
+        dischargeOptGoal(
+            ensCtx, stEnsOut, "ensures", ec.ecSpan,
+            "postcondition of `" + spec.fsName + "` may not hold",
+            evOpt, None
+        );
+        let stNext = match evOpt {
+            Some(es) -> stWithPath(stEnsOut, es),
+            None -> stEnsOut,
+        };
+        curEnsSt <- stWithVars(stNext, sCur.stVars)
+    })
+}
+
+// ============================================================================
+// JSON (`std.json`) & 1D Diagnostic Reporting
+// ============================================================================
+pub def collectUserVerifyFnNamesWithScopes(
+    prog: CoreProgram,
+    entryFile: String,
+    scopeDirs: List String,
+    fnFilters: List String,
+    verifyAll: Bool
+): List String = {
+    let pm = newVerifyPathMatcher();
+    let hasMarked = scopeHasMarkedVerifiedFn(pm, prog, entryFile, scopeDirs);
+    let outRev: Cell (List String) = cell Nil;
+    forEach(prog.coreFnNames, nm -> {
+        match mapGet(prog.coreFns, nm) {
+            Some(fd) -> {
+                let isVer = isMarkedOrNestedVerifiedFn(prog, nm);
+                if (isUserFnToVerify(pm, fd, entryFile, scopeDirs)
+                    && shouldSelectFnForVerify(prog, nm, isVer, fnFilters, verifyAll, hasMarked)) {
+                    outRev <- Cons(nm, @outRev)
+                }
+            },
+            None -> (),
+        }
+    });
+    listRev(@outRev)
+}
+pub def collectUserVerifyFnNames(
+    prog: CoreProgram,
+    entryFile: String,
+    scopeDir: String,
+    fnFilters: List String,
+    verifyAll: Bool
+): List String =
+    collectUserVerifyFnNamesWithScopes(
+        prog, entryFile,
+        if (strLen(scopeDir) > 0) [scopeDir] else Nil,
+        fnFilters, verifyAll
+    )
+pub def verifyCoreProgramWithScopes(
+    prog: CoreProgram,
+    entryFile: String,
+    scopeDirs: List String,
+    jsonOut: Bool,
+    solverBin: String,
+    timeoutMs: Int,
+    checkImplicit: Bool,
+    fnFilters: List String,
+    verifyAll: Bool
+): Result Int String = {
+    let pm = newVerifyPathMatcher();
+    let hasMarked = scopeHasMarkedVerifiedFn(pm, prog, entryFile, scopeDirs);
+    let specs: Map String FnSpec = mapNew();
+    let callGraph: Map String (List String) = mapNew();
+    let userFnsRev: Cell (List FnSpec) = cell Nil;
+
+    forEach(prog.coreFnNames, nm -> {
+        match mapGet(prog.coreFns, nm) {
+            Some(fd) -> {
+                let sp = extractFnSpec(fd);
+                mapInsert(specs, nm, sp);
+                mapInsert(callGraph, nm, collectDirectCallees(sp.fsBody, Nil));
+                let isVer = isMarkedOrNestedVerifiedFn(prog, nm);
+                if (isUserFnToVerify(pm, fd, entryFile, scopeDirs)
+                    && shouldSelectFnForVerify(prog, nm, isVer, fnFilters, verifyAll, hasMarked)) {
+                    userFnsRev <- Cons(sp, @userFnsRev)
+                }
+            },
+            None -> (),
+        }
+    });
+
+    let selectedUnseededRev: Cell (List (String, Span)) = cell Nil;
+    forEach(prog.coreUnseededPolyFns, ((pnm, psp, pVer)) -> {
+        if (isSpanInVerifyScopes(pm, psp, entryFile, scopeDirs)
+            && shouldSelectFnForVerify(prog, pnm, pVer, fnFilters, verifyAll, hasMarked)) {
+            selectedUnseededRev <- Cons((pnm, psp), @selectedUnseededRev)
+        }
+    });
+    let selectedUnseeded = listRev(@selectedUnseededRev);
+
+    let adtMaps = buildAdtVerifyMaps(prog.coreAdtNames, prog.coreAdtReg);
+    let ambientMutFns = computeAmbientHeapEffectFns(prog, specs, callGraph);
+
+    // Pre-verify termination (`decreases` + implicit safety, no `assume`) for recursive pure helpers
+    // so only genuinely terminating recursive functions qualify for UF / 1-step definitional reflection!
+    let assumeShadowedV = mapContains(prog.coreExterns, "assume") || mapContains(prog.coreFns, "assume");
+    let recCandOk: Map String Bool = mapNew();
+    let preErr: Cell (Option String) = cell None;
+    eachWhileNoErr(prog.coreFnNames, preErr, (gnm: String) -> {
+        match mapGet(specs, gnm) {
+            Some(gsp) -> {
+                let hasDec = match gsp.fsDecreases { Some(_) -> true, None -> false };
+                let hasNoFv = match gsp.fsFvs { Nil -> true, _ -> false };
+                let hasAssm = match mapGet(prog.coreFns, gnm) {
+                    Some(gfd) -> !assumeShadowedV && termContainsAssume(gfd.fnBody),
+                    None -> false,
+                };
+                if (hasDec && hasNoFv && !hasAssm
+                    && fnIsInCycle(callGraph, gnm)
+                    && !mapContains(ambientMutFns, gnm)
+                    && isPureUnfoldableTerm(specs, prog.coreExterns, gsp.fsBody, [gnm])) {
+                    let preCtx = newVerifyCtx(
+                        prog, specs, adtMaps, callGraph, ambientMutFns,
+                        mapNew(), None, mapNew(), solverBin, timeoutMs, true, None
+                    );
+                    verifySingleFn(preCtx, gsp);
+                    flushPendingObligations(preCtx);
+                    match @preCtx.vcSolverErr {
+                        Some(se) -> preErr <- Some(se),
+                        None -> if (allResultsProved(@preCtx.vcResultsRev)) mapInsert(recCandOk, gnm, true),
+                    }
+                }
+            },
+            None -> (),
+        }
+    });
+    let termProvedFns = filterSccTermProved(prog.coreFnNames, callGraph, recCandOk);
+    let ctx = newVerifyCtx(
+        prog, specs, adtMaps, callGraph, ambientMutFns,
+        mapNew(), None, termProvedFns, solverBin, timeoutMs, checkImplicit, @preErr
+    );
+
+    let userFns = listRev(@userFnsRev);
+    let totalFnCnt = listLen(userFns) + listLen(selectedUnseeded);
+    let hasFnFilter = match fnFilters { Nil -> false, _ -> true };
+    if (hasFnFilter && totalFnCnt == 0) {
+        Err("no user functions matched --fn filter in " + entryFile)
+    } else {
+    forEach(selectedUnseeded, ((pnm, psp)) ->
+        recordObResult(
+            ctx, pnm, "polymorphic", "unknown", psp,
+            "uninstantiated polymorphic function `" + pnm + "` could not be specialized for verification",
+            Some("add a concrete call site or an `Int` instance for its Concept constraints"), Nil
+        )
+    );
+    eachWhileNoErr(userFns, ctx.vcSolverErr, (sp: FnSpec) -> verifySingleFn(ctx, sp));
+    flushPendingObligations(ctx);
+
+    match @ctx.vcSolverErr {
+        Some(e) -> Err(e),
+        None -> {
+            let results = listRev(@ctx.vcResultsRev);
+            let provedCnt = cell 0;
+            let failedCnt = cell 0;
+            let unknownCnt = cell 0;
+            forEach(results, (ob: ObResult) -> {
+                if (ob.obStatus == "proved") provedCnt <- @provedCnt + 1
+                else if (ob.obStatus == "failed") failedCnt <- @failedCnt + 1
+                else unknownCnt <- @unknownCnt + 1
+            });
+            let okAll = @failedCnt == 0 && @unknownCnt == 0;
+            if (jsonOut) {
+                let obsVals = listMap(results, (ob: ObResult) -> {
+                    let (ln, col) = diagSpanLineCol(ob.obSpan);
+                    let fpath = match diagGetFile(ob.obSpan.fileId) { Some(sf) -> sf.sfPath, None -> entryFile };
+                    let fields: Cell (List (String, Value)) = cell ([
+                        ("fn", VStr(ob.obFn)),
+                        ("kind", VStr(ob.obKind)),
+                        ("status", VStr(ob.obStatus)),
+                        ("file", VStr(fpath)),
+                        ("line", VInt(ln)),
+                        ("col", VInt(col)),
+                        ("message", VStr(ob.obMsg)),
+                    ]);
+                    match ob.obHint {
+                        Some(h) -> fields <- listAppend(@fields, [("hint", VStr(h))]),
+                        None -> (),
+                    };
+                    match ob.obModel {
+                        Cons(_, _) -> {
+                            let mFields = listMap(ob.obModel, ((mk, mv)) -> (mk, VStr(mv)));
+                            fields <- listAppend(@fields, [("counterexample", VObj(mFields))])
+                        },
+                        Nil -> (),
+                    };
+                    VObj(@fields)
+                });
+                let rootObj = VObj([
+                    ("ok", VBool(okAll)),
+                    ("file", VStr(entryFile)),
+                    ("functions", VInt(totalFnCnt)),
+                    ("proved", VInt(@provedCnt)),
+                    ("failed", VInt(@failedCnt)),
+                    ("unknown", VInt(@unknownCnt)),
+                    ("obligations", VArr(obsVals)),
+                ]);
+                printLn(stringify(rootObj));
+                Ok(if (okAll) 0 else 1)
+            } else {
+                if (okAll) {
+                    printLn(
+                        "VERIFIED: " + entryFile
+                        + " (" + intToStr(totalFnCnt) + " functions, "
+                        + intToStr(@provedCnt) + " obligations proved)"
+                    );
+                    Ok(0)
+                } else {
+                    forEach(results, (ob: ObResult) -> {
+                        if (ob.obStatus != "proved") {
+                            let diagStr = match ob.obHint {
+                                Some(h) -> formatSpanDiagHint("verify", ob.obSpan, ob.obMsg, h),
+                                None -> formatSpanDiag("verify", ob.obSpan, ob.obMsg),
+                            };
+                            printLn(diagStr)
+                        }
+                    });
+                    printLn(
+                        "FAILED: " + entryFile
+                        + " (" + intToStr(@provedCnt) + " proved, "
+                        + intToStr(@failedCnt) + " failed, "
+                        + intToStr(@unknownCnt) + " unknown)"
+                    );
+                    Ok(1)
+                }
+            }
+        },
+    }
+    }
+}
+
+// ============================================================================
+// Verification-Driven Optimization (`--verified-opt`) Closed Call-Graph Analysis
+// ============================================================================
+def termContainsAssume(tm: TaggedTerm): Bool = match tm.tnode {
+    TmApplyDir(vd, args) ->
+        vd.vname == "assume" || vd.vname == "$gs$assume" || any(args, termContainsAssume),
+    _ -> anyChild(tm, termContainsAssume),
+}
+def collectCallsAndEscapes(
+    tm: TaggedTerm,
+    callerName: String,
+    callersOf: Map String (List String),
+    calledFromGlobal: Map String Bool,
+    escapedCls: Map String Bool
+): Void = {
+    match tm.tnode {
+        TmApplyDir(vd, _) -> {
+            let callee = vd.vname;
+            if (callerName == "") {
+                mapInsert(calledFromGlobal, callee, true)
+            } else {
+                let prev = match mapGet(callersOf, callee) { Some(xs) -> xs, None -> Nil };
+                mapInsert(callersOf, callee, Cons(callerName, prev))
+            }
+        },
+        TmMakeCls(_, cs, _) -> mapInsert(escapedCls, cs.clsEntry, true),
+        TmGlobalVar(nm) -> mapInsert(escapedCls, nm, true),
+        _ -> (),
+    };
+    eachChild(tm, c -> collectCallsAndEscapes(c, callerName, callersOf, calledFromGlobal, escapedCls))
+}
+def isUserFnForVerifiedOpt(fd: FunDef): Bool =
+    if (fd.fnSpan.fileId <= 0) false
+    else match diagGetFile(fd.fnSpan.fileId) {
+        Some(sf) ->
+            !strStartsWith(sf.sfPath, "<builtin")
+            && !strStartsWith(sf.sfPath, "std/")
+            && !strStartsWith(sf.sfPath, "sys/"),
+        None -> false,
+    }
+
+/// Compute the sound set of Verified-Safe functions for `--verified-opt`:
+///   1. Every implicit & explicit VC of `f` under `vcCheckImplicit = true` is `"proved"` (`0 failed, 0 unknown`);
+///   2. `f` contains NO `assume(...)` call (prevents `--contracts=erase` unsoundness / LLVM UB);
+///   3. Downward `CalleeSound` fixed-point: any unverified or `assume`-tainted callee has its
+///      `ensures` stripped and its callers re-verified until convergence;
+///   4. Upward closed call-graph fixed-point: if `f` has non-empty `requires`, then `isOpenWorld`
+///      is false, `f` has at least one direct caller, `f` is NOT `main`/exported/extern/ctor,
+///      NOT escaped as a closure/global, NOT called from a global initializer, and EVERY direct
+///      caller of `f` is also Verified-Safe.
+pub def computeVerifiedSafeFns(
+    prog: CoreProgram,
+    exportedFns: List String,
+    isOpenWorld: Bool,
+    solverBin: String,
+    timeoutMs: Int
+): Result (Map String Bool) String = {
+    let specs: Map String FnSpec = mapNew();
+    let callGraph: Map String (List String) = mapNew();
+    let callersOf: Map String (List String) = mapNew();
+    let calledFromGlobal: Map String Bool = mapNew();
+    let escapedCls: Map String Bool = mapNew();
+    let hasAssume: Map String Bool = mapNew();
+    let extCallable: Map String Bool = mapNew();
+
+    mapInsert(extCallable, "main", true);
+    forEach(exportedFns, en -> {
+        mapInsert(extCallable, en, true);
+        mapInsert(extCallable, "$root." + en, true)
+    });
+    forEach(prog.coreExternNames, en -> mapInsert(extCallable, en, true));
+    forEach(prog.coreCExports, ((fnNm, _)) -> mapInsert(extCallable, fnNm, true));
+    forEach(prog.coreCtors, ((fnNm, _)) -> mapInsert(extCallable, fnNm, true));
+
+    let userFnsRev: Cell (List FnSpec) = cell Nil;
+    let assumeShadowed = mapContains(prog.coreExterns, "assume") || mapContains(prog.coreFns, "assume");
+    forEach(prog.coreFnNames, nm -> {
+        match mapGet(prog.coreFns, nm) {
+            Some(fd) -> {
+                let spRaw = extractFnSpec(fd);
+                let fnHasAssume = !assumeShadowed && termContainsAssume(fd.fnBody);
+                if (fnHasAssume) mapInsert(hasAssume, nm, true);
+                let eligible = isUserFnForVerifiedOpt(fd) && !fnHasAssume;
+                let sp = if (eligible) spRaw else stripSpecEnsures(spRaw);
+                mapInsert(specs, nm, sp);
+                mapInsert(callGraph, nm, collectDirectCallees(sp.fsBody, Nil));
+                collectCallsAndEscapes(fd.fnBody, nm, callersOf, calledFromGlobal, escapedCls);
+                if (eligible) {
+                    userFnsRev <- Cons(sp, @userFnsRev)
+                }
+            },
+            None -> (),
+        }
+    });
+
+    forEach(prog.coreGlobals, (gd: GlobalValDef) ->
+        collectCallsAndEscapes(gd.gvInit, "", callersOf, calledFromGlobal, escapedCls)
+    );
+
+    let adtMaps = buildAdtVerifyMaps(prog.coreAdtNames, prog.coreAdtReg);
+    let ambientMutFns = computeAmbientHeapEffectFns(prog, specs, callGraph);
+    let aliasRiskCallees: Map String Bool = mapNew();
+    let provedMap: Map String Bool = mapNew();
+    let termProvedCell: Cell (Map String Bool) = cell (mapNew());
+    let solverErr: Cell (Option String) = cell None;
+
+    let isProved = (nm: String) -> match mapGet(provedMap, nm) { Some(true) -> true, _ -> false };
+
+    let refreshTermProved = () -> {
+        let candOk: Map String Bool = mapNew();
+        forEach(prog.coreFnNames, gnm -> {
+            match mapGet(specs, gnm) {
+                Some(gsp) -> {
+                    let hasDec = match gsp.fsDecreases { Some(_) -> true, None -> false };
+                    if (isProved(gnm) && hasDec && !mapContains(hasAssume, gnm) && fnIsInCycle(callGraph, gnm)) {
+                        mapInsert(candOk, gnm, true)
+                    }
+                },
+                None -> (),
+            }
+        });
+        termProvedCell <- filterSccTermProved(prog.coreFnNames, callGraph, candOk)
+    };
+
+    let runVerifyOne = (sp: FnSpec) -> {
+        let ctx = newVerifyCtx(
+            prog, specs, adtMaps, callGraph, ambientMutFns,
+            aliasRiskCallees, Some(provedMap), @termProvedCell, solverBin, timeoutMs, true, None
+        );
+        verifySingleFn(ctx, sp);
+        flushPendingObligations(ctx);
+        match @ctx.vcSolverErr {
+            Some(e) -> solverErr <- Some(e),
+            None -> {
+                mapInsert(provedMap, sp.fsName, allResultsProved(@ctx.vcResultsRev));
+                refreshTermProved()
+            },
+        }
+    };
+
+    let allEligible = listRev(@userFnsRev);
+    eachWhileNoErr(allEligible, solverErr, runVerifyOne);
+
+    // Second pass for unproved functions whose pure helper callees were proved later in declaration order
+    eachWhileNoErr(allEligible, solverErr, (sp: FnSpec) -> {
+        if (!isProved(sp.fsName)) {
+            match mapGet(specs, sp.fsName) {
+                Some(curSp) -> runVerifyOne(curSp),
+                None -> (),
+            }
+        }
+    });
+
+    // Downward `CalleeSound` fixed-point (V1): if any function failed verification,
+    // strip its `fsEnsures` from `specs` AND re-verify any proved callers (covering both
+    // `fsEnsures` assumptions and pure helper unfoldings).
+    let propagatedUnproved: Map String Bool = mapNew();
+    let calleeChanged = cell true;
+    while (@calleeChanged && match @solverErr { None -> true, Some(_) -> false }) {
+        calleeChanged <- false;
+        let toReverifyMap: Map String Bool = mapNew();
+        let toReverifyRev: Cell (List String) = cell Nil;
+        forEach(prog.coreFnNames, nm -> {
+            if (!isProved(nm) && !mapContains(propagatedUnproved, nm)) {
+                mapInsert(propagatedUnproved, nm, true);
+                match mapGet(specs, nm) {
+                    Some(sp) -> {
+                        let hasEns = match sp.fsEnsures { Nil -> false, _ -> true };
+                        if (hasEns) mapInsert(specs, nm, stripSpecEnsures(sp));
+                        let callers = match mapGet(callersOf, nm) { Some(xs) -> xs, None -> Nil };
+                        forEach(callers, (callerNm: String) -> {
+                            if (isProved(callerNm) && !mapContains(toReverifyMap, callerNm)) {
+                                mapInsert(toReverifyMap, callerNm, true);
+                                toReverifyRev <- Cons(callerNm, @toReverifyRev);
+                                calleeChanged <- true
+                            }
+                        })
+                    },
+                    None -> (),
+                }
+            }
+        });
+        eachWhileNoErr(listRev(@toReverifyRev), solverErr, (callerNm: String) -> {
+            match mapGet(specs, callerNm) {
+                Some(sp) -> runVerifyOne(sp),
+                None -> (),
+            }
+        })
+    };
+
+    match @solverErr {
+        Some(e) -> Err(e),
+        None -> {
+            // Upward closed call-graph fixed-point for functions with non-empty `requires`
+            // OR implicit non-aliasing preconditions on mutable parameters (Iron Law 1 + V2 + W2)
+            let aliasCtx = newVerifyCtx(
+                prog, specs, adtMaps, callGraph, ambientMutFns,
+                aliasRiskCallees, None, mapNew(), solverBin, 100, true, None
+            );
+            let fnHasImplicitAliasPrecond = (params: List VarDecl) -> {
+                let mutCnt = cell 0;
+                let immArrCnt = cell 0;
+                let nestedMutCnt = cell 0;
+                forEach(params, (pvd: VarDecl) -> {
+                    let pty = schemeBody(pvd.vscm);
+                    let isMut = isCellType(pty) || isMutArrayType(pty);
+                    let isImm = isArrayType(pty) && !isMutArrayType(pty);
+                    let hasNested = !isMut && typeContainsMutableRec(aliasCtx, pty, Nil);
+                    let hasNestedImm = !isMut && !isImm && !hasNested && typeContainsMutOrImmRec(aliasCtx, pty, Nil);
+                    let mutElemNested = match pty {
+                        TyComp(_, ety) -> typeContainsMutableRec(aliasCtx, ety, Nil),
+                        _ -> false,
+                    };
+                    if (isMut) {
+                        mutCnt <- @mutCnt + 1;
+                        if (mutElemNested) nestedMutCnt <- @nestedMutCnt + 1
+                    } else if (hasNested) nestedMutCnt <- @nestedMutCnt + 1
+                    else if (isImm || hasNestedImm) {
+                        immArrCnt <- @immArrCnt + 1;
+                        if (mutElemNested) nestedMutCnt <- @nestedMutCnt + 1
+                    }
+                });
+                @mutCnt >= 2
+                || (@mutCnt >= 1 && @immArrCnt >= 1)
+                || @nestedMutCnt >= 1
+            };
+            let unsafeSet: Map String Bool = mapNew();
+            let changed = cell true;
+            while (@changed) {
+                changed <- false;
+                forEach(prog.coreFnNames, nm -> {
+                    if (isProved(nm) && !mapContains(unsafeSet, nm)) {
+                        match mapGet(specs, nm) {
+                            Some(sp) -> {
+                                let hasReq = match sp.fsRequires { Nil -> false, _ -> true };
+                                let hasEntryPrecond = hasReq || fnHasImplicitAliasPrecond(sp.fsParams);
+                                if (hasEntryPrecond) {
+                                    let callers = match mapGet(callersOf, nm) { Some(xs) -> xs, None -> Nil };
+                                    let noCallers = match callers { Nil -> true, _ -> false };
+                                    let bad = isOpenWorld
+                                        || noCallers
+                                        || mapContains(extCallable, nm)
+                                        || mapContains(escapedCls, nm)
+                                        || mapContains(calledFromGlobal, nm)
+                                        || mapContains(aliasRiskCallees, nm)
+                                        || any(callers, (callerNm: String) ->
+                                            !isProved(callerNm) || mapContains(unsafeSet, callerNm)
+                                        );
+                                    if (bad) {
+                                        mapInsert(unsafeSet, nm, true);
+                                        changed <- true
+                                    }
+                                }
+                            },
+                            None -> (),
+                        }
+                    }
+                })
+            };
+
+            let safeOut: Map String Bool = mapNew();
+            forEach(prog.coreFnNames, nm -> {
+                if (isProved(nm) && !mapContains(unsafeSet, nm) && !mapContains(hasAssume, nm)) {
+                    mapInsert(safeOut, nm, true)
+                }
+            });
+            Ok(safeOut)
+        },
+    }
+}

@@ -1,0 +1,360 @@
+// Sidra LSP: Document & server state, package resolution, frontend analysis & diagnostics
+
+use std.control.{forEach, any}
+use std.option.{Option, Some, None}
+use std.result.{Result, Ok, Err}
+use std.list.{listAppend, listFilter, listRev}
+use std.vec.{Vec, vecLen, vecGetOr}
+use std.map.{Map, mapGet, mapInsert}
+use std.str.{strStartsWith, strEndsWith}
+use std.path.{pathDirname, pathJoin}
+use std.codec.{Value, VInt, VStr, VArr, VObj}
+use sys.fs.{fileExists, isDir, readDir}
+use ast.{FileModule}
+use diag.{
+    SourceFile,
+    MkSourceFile,
+    DiagRecord,
+    MkDiagRecord,
+    diagReset,
+    diagRegisterFile,
+    diagRegisteredFiles,
+    diagLastError,
+    diagSetCaptureWarnings,
+    diagTakeCapturedWarnRecs
+}
+use parser.parseFileModuleInFile
+use loader.{
+    PkgSpec,
+    MkPkgSpec,
+    NameInfo,
+    loadSingleSourceProgramWithPkgsNamed,
+    loaderCanonicalPath,
+    loaderSetOverlay,
+    loaderLastPublicExports
+}
+use infer.{InferOutput, inferProgram}
+use core.pipeline.lowerToCoreForCheck
+use pkg.{findProjectRoot, resolveProjectGraph, toLoaderPkgSpecs, buildSelfPkgGraph}
+use lsp.protocol.{lspPosToOffset, makeLspRange, objGet, objGetInt, objGetStr, pathToUri, sendRpcNotification, uriToPath}
+
+// ============================================================================
+// Document State & Frontend Analysis
+// ============================================================================
+
+pub data DocState {
+    MkDocState {
+        dsUri: String,
+        dsPath: String,
+        dsText: String,
+        dsVersion: Int,
+        dsParsed: Option FileModule,
+        dsInfer: Option InferOutput,
+        dsExports: Map String NameInfo,
+        dsFiles: Vec SourceFile,
+        dsFileId: Int,
+        dsDiagTargetUri: Option String,
+    },
+}
+
+pub data ServerState {
+    MkServerState {
+        ssDocs: Map String DocState,
+        ssCanonToUri: Map String String,
+        ssOpenUris: Cell (List String),
+        ssShuttingDown: Cell Bool,
+        ssRootDir: Cell (Option String),
+    },
+}
+
+pub def resolveClientUriForPath(ss: ServerState, path: String): String =
+    match mapGet(ss.ssCanonToUri, loaderCanonicalPath(path)) {
+        Some(clientUri) -> clientUri,
+        None -> pathToUri(path),
+    }
+
+pub def extractDoc(ss: ServerState, params: Value): Option DocState =
+    match objGet(params, "textDocument") {
+        Some(td) -> match objGetStr(td, "uri") {
+            Some(uri) -> mapGet(ss.ssDocs, uri),
+            None -> None,
+        },
+        None -> None,
+    }
+
+pub def extractDocPos(ss: ServerState, params: Value): Option (DocState, Int) =
+    match (extractDoc(ss, params), objGet(params, "position")) {
+        (Some(doc), Some(pos)) -> match (objGetInt(pos, "line"), objGetInt(pos, "character")) {
+            (Some(line), Some(ch)) -> Some((doc, lspPosToOffset(doc.dsText, line, ch))),
+            _ -> None,
+        },
+        _ -> None,
+    }
+
+pub def extractDocRange(ss: ServerState, params: Value): Option (DocState, Int, Int) =
+    match extractDoc(ss, params) {
+        None -> None,
+        Some(doc) -> {
+            let (s, e) = match objGet(params, "range") {
+                Some(rng) -> match (objGet(rng, "start"), objGet(rng, "end")) {
+                    (Some(sp), Some(ep)) -> match (objGetInt(sp, "line"), objGetInt(sp, "character"), objGetInt(ep, "line"), objGetInt(ep, "character")) {
+                        (Some(sl), Some(sc), Some(el), Some(ec)) ->
+                            (lspPosToOffset(doc.dsText, sl, sc), lspPosToOffset(doc.dsText, el, ec)),
+                        _ -> (0, strLen(doc.dsText)),
+                    },
+                    _ -> (0, strLen(doc.dsText)),
+                },
+                None -> (0, strLen(doc.dsText)),
+            };
+            Some((doc, s, e))
+        },
+    }
+
+pub def publishDiagnostics(uri: String, diags: List Value): Void =
+    sendRpcNotification("textDocument/publishDiagnostics", VObj([
+        ("uri", VStr(uri)),
+        ("diagnostics", VArr(diags)),
+    ]))
+
+def trackOpenUri(ss: ServerState, uri: String): Void =
+    if (!any(@ss.ssOpenUris, u -> u == uri)) ss.ssOpenUris <- Cons(uri, @ss.ssOpenUris)
+
+pub def untrackOpenUri(ss: ServerState, uri: String): Void =
+    ss.ssOpenUris <- listFilter(@ss.ssOpenUris, u -> u != uri)
+
+pub def resolveDocPkgSpecs(filePath: String): (PkgSpec, List PkgSpec) = {
+    let dir = pathDirname(filePath);
+    let searchDir = if (strLen(dir) == 0) "." else dir;
+    let fallback = (MkPkgSpec { pkgId: "", pkgName: "", srcRoots: [searchDir], deps: Nil }, Nil);
+    match findProjectRoot(searchDir) {
+        Some(projDir) -> match resolveProjectGraph(projDir, false, None, false) {
+            Ok((rootMf, rootSpec, resolvedPkgs)) -> {
+                let (baseRoot, allExt) = buildSelfPkgGraph(rootMf, rootSpec, toLoaderPkgSpecs(resolvedPkgs), None, false);
+                let mergedRoot = MkPkgSpec {
+                    pkgId: rootSpec.pkgId,
+                    pkgName: rootSpec.pkgName,
+                    srcRoots: listAppend(baseRoot.srcRoots, [searchDir]),
+                    deps: baseRoot.deps,
+                };
+                (mergedRoot, allExt)
+            },
+            Err(_) -> fallback,
+        },
+        None -> fallback,
+    }
+}
+
+pub def getSourceFileFromVec(files: Vec SourceFile, fileId: Int): Option SourceFile =
+    if (fileId <= 0 || fileId > vecLen(files)) None
+    else Some(vecGetOr(files, fileId - 1, MkSourceFile { sfPath: "", sfContent: "", sfIsBuiltinStdlib: false }))
+
+def makeDiagObjWithSeverity(range: Value, severity: Int, codeOpt: Option String, msg: String): Value = match codeOpt {
+    Some(code) -> VObj([
+        ("range", range),
+        ("severity", VInt(severity)),
+        ("code", VStr(code)),
+        ("source", VStr("sidra")),
+        ("message", VStr(msg)),
+    ]),
+    None -> VObj([
+        ("range", range),
+        ("severity", VInt(severity)),
+        ("source", VStr("sidra")),
+        ("message", VStr(msg)),
+    ]),
+}
+
+def makeDiagObj(range: Value, codeOpt: Option String, msg: String): Value =
+    makeDiagObjWithSeverity(range, 1, codeOpt, msg)
+
+def buildWarnDiagsForDoc(docPath: String, docText: String, files: Vec SourceFile, warnRecs: Vec DiagRecord): List Value = {
+    let docCanon = loaderCanonicalPath(docPath);
+    let rev = cell Nil;
+    let n = vecLen(warnRecs);
+    let i = cell 0;
+    while (@i < n) {
+        let rec = vecGetOr(warnRecs, @i, MkDiagRecord { drKind: "", drFileId: 0, drStart: 0, drEnd: 0, drMsg: "", drHint: None });
+        match getSourceFileFromVec(files, rec.drFileId) {
+            Some(sf) if (sf.sfPath == docPath || loaderCanonicalPath(sf.sfPath) == docCanon) -> {
+                let fullMsg = match rec.drHint {
+                    Some(h) -> rec.drMsg + "\nhint: " + h,
+                    None -> rec.drMsg,
+                };
+                let dObj = makeDiagObjWithSeverity(makeLspRange(docText, rec.drStart, rec.drEnd), 2, Some(rec.drKind), fullMsg);
+                rev <- Cons(dObj, @rev)
+            },
+            _ -> (),
+        };
+        i <- @i + 1
+    };
+    listRev(@rev)
+}
+
+pub def buildDiagWithTarget(ss: ServerState, docUri: String, docPath: String, docText: String, errMsg: String, files: Vec SourceFile): (String, Value) =
+    match diagLastError() {
+        Some(rec) -> {
+            let fullMsg = match rec.drHint {
+                Some(h) -> rec.drMsg + "\nhint: " + h,
+                None -> rec.drMsg,
+            };
+            let codeOpt = Some(rec.drKind);
+            let docCanon = loaderCanonicalPath(docPath);
+            match getSourceFileFromVec(files, rec.drFileId) {
+                Some(sf) if (sf.sfPath == docPath || loaderCanonicalPath(sf.sfPath) == docCanon) ->
+                    (docUri, makeDiagObj(makeLspRange(docText, rec.drStart, rec.drEnd), codeOpt, fullMsg)),
+                Some(sf) if (strLen(sf.sfPath) > 0 && (strStartsWith(sf.sfPath, "/") || strStartsWith(sf.sfPath, "//") || fileExists(sf.sfPath))) ->
+                    (resolveClientUriForPath(ss, sf.sfPath), makeDiagObj(makeLspRange(sf.sfContent, rec.drStart, rec.drEnd), codeOpt, fullMsg)),
+                Some(sf) if (strLen(sf.sfPath) > 0) ->
+                    (docUri, makeDiagObj(makeLspRange(docText, 0, 1), codeOpt, sf.sfPath + ": " + fullMsg)),
+                _ ->
+                    (docUri, makeDiagObj(makeLspRange(docText, 0, 1), codeOpt, fullMsg)),
+            }
+        },
+        None -> (docUri, makeDiagObj(makeLspRange(docText, 0, 1), None, errMsg)),
+    }
+
+pub def runFrontendCheck(path: String, text: String, rootSpec: PkgSpec, extSpecs: List PkgSpec): Result InferOutput String = {
+    let rawDefs = loadSingleSourceProgramWithPkgsNamed(path, text, rootSpec, extSpecs, Nil)?;
+    let inf = inferProgram(rawDefs)?;
+    lowerToCoreForCheck(inf)?;
+    Ok(inf)
+}
+
+pub def clearStaleForeignDiag(prevDocOpt: Option DocState, currentUri: String, newTargetUri: Option String): Void =
+    match prevDocOpt {
+        Some(prev) -> match prev.dsDiagTargetUri {
+            Some(oldTarget) if (oldTarget != currentUri) -> {
+                let stillSame = match newTargetUri {
+                    Some(nt) -> nt == oldTarget,
+                    None -> false,
+                };
+                if (!stillSame) publishDiagnostics(oldTarget, Nil)
+            },
+            _ -> (),
+        },
+        None -> (),
+    }
+
+pub def analyzeSingleDoc(ss: ServerState, uri: String, text: String, version: Int): Void = {
+    let path = uriToPath(uri);
+    let prevDocOpt = mapGet(ss.ssDocs, uri);
+
+    // Always try a standalone parse for DocumentSymbol / Completion resilience
+    diagReset();
+    let parseFid = diagRegisterFile(path, text);
+    let parsedOpt = match parseFileModuleInFile(text, Nil, parseFid) {
+        Ok(fm) -> Some(fm),
+        Err(_) -> match prevDocOpt {
+            Some(prev) -> prev.dsParsed,
+            None -> None,
+        },
+    };
+
+    // Full frontend analysis: load (with in-memory overlays) + infer + core lowering
+    diagReset();
+    diagSetCaptureWarnings(true);
+    let (rootSpec, extSpecs) = resolveDocPkgSpecs(path);
+    let checkRes = runFrontendCheck(path, text, rootSpec, extSpecs);
+    let warnRecsSnap = diagTakeCapturedWarnRecs();
+    diagSetCaptureWarnings(false);
+    let filesSnap = diagRegisteredFiles();
+    let exportsSnap = loaderLastPublicExports();
+
+    match checkRes {
+        Ok(inf) -> {
+            clearStaleForeignDiag(prevDocOpt, uri, None);
+            let st = MkDocState {
+                dsUri: uri,
+                dsPath: path,
+                dsText: text,
+                dsVersion: version,
+                dsParsed: parsedOpt,
+                dsInfer: Some(inf),
+                dsExports: exportsSnap,
+                dsFiles: filesSnap,
+                dsFileId: 1,
+                dsDiagTargetUri: None,
+            };
+            mapInsert(ss.ssDocs, uri, st);
+            let warnDiags = buildWarnDiagsForDoc(path, text, filesSnap, warnRecsSnap);
+            publishDiagnostics(uri, warnDiags)
+        },
+        Err(errMsg) -> {
+            let (targetUri, diagObj) = buildDiagWithTarget(ss, uri, path, text, errMsg, filesSnap);
+            let foreignOpt = if (targetUri != uri) Some(targetUri) else None;
+            clearStaleForeignDiag(prevDocOpt, uri, foreignOpt);
+            let keepInf = match prevDocOpt {
+                Some(prev) -> prev.dsInfer,
+                None -> None,
+            };
+            let keepExports = match prevDocOpt {
+                Some(prev) -> prev.dsExports,
+                None -> exportsSnap,
+            };
+            let keepFiles = match prevDocOpt {
+                Some(prev) -> if (vecLen(prev.dsFiles) > 0) prev.dsFiles else filesSnap,
+                None -> filesSnap,
+            };
+            let st = MkDocState {
+                dsUri: uri,
+                dsPath: path,
+                dsText: text,
+                dsVersion: version,
+                dsParsed: parsedOpt,
+                dsInfer: keepInf,
+                dsExports: keepExports,
+                dsFiles: keepFiles,
+                dsFileId: 1,
+                dsDiagTargetUri: foreignOpt,
+            };
+            mapInsert(ss.ssDocs, uri, st);
+            if (targetUri != uri) publishDiagnostics(uri, Nil);
+            publishDiagnostics(targetUri, [diagObj])
+        },
+    }
+}
+
+pub def refreshOtherOpenDocs(ss: ServerState, skipUri: String): Void = {
+    forEach(@ss.ssOpenUris, otherUri -> {
+        if (otherUri != skipUri) {
+            match mapGet(ss.ssDocs, otherUri) {
+                Some(doc) -> analyzeSingleDoc(ss, doc.dsUri, doc.dsText, doc.dsVersion),
+                None -> (),
+            }
+        }
+    })
+}
+
+pub def analyzeAndPublish(ss: ServerState, uri: String, text: String, version: Int): Void = {
+    let path = uriToPath(uri);
+    mapInsert(ss.ssCanonToUri, loaderCanonicalPath(path), uri);
+    loaderSetOverlay(path, text);
+    trackOpenUri(ss, uri);
+    analyzeSingleDoc(ss, uri, text, version);
+    refreshOtherOpenDocs(ss, uri)
+}
+
+def isIgnoredWorkspaceDir(name: String): Bool =
+    name == ".git" || name == "build" || name == "dist" || name == "target"
+    || name == "node_modules" || strStartsWith(name, ".")
+
+def collectWorkspaceSdrFilesRec(dir: String, visitedDirs: List String, outRev: Cell (List String)): Void = {
+    let canonDir = loaderCanonicalPath(dir);
+    if (ast.listContainsStr(visitedDirs, canonDir)) ()
+    else {
+        let nextVisited = Cons(canonDir, visitedDirs);
+        match readDir(dir) {
+            Err(_) -> (),
+            Ok(entries) -> forEach(entries, nm ->
+                if (!isIgnoredWorkspaceDir(nm)) {
+                    let full = pathJoin(dir, nm);
+                    if (isDir(full)) collectWorkspaceSdrFilesRec(full, nextVisited, outRev)
+                    else if (fileExists(full) && strEndsWith(nm, ".sdr")) outRev <- Cons(full, @outRev)
+                }
+            ),
+        }
+    }
+}
+
+pub def collectWorkspaceSdrFiles(dir: String, outRev: Cell (List String)): Void =
+    collectWorkspaceSdrFilesRec(dir, Nil, outRev)

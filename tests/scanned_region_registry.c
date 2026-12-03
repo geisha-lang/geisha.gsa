@@ -32,10 +32,10 @@ static uintptr_t new_object(unsigned index)
     return (uintptr_t)object;
 }
 
-static uint64_t *append(gs_scanned_region_t *frame, uintptr_t ordinary, uintptr_t skipped)
+static uint64_t *append(sdr_scanned_region_t *frame, uintptr_t ordinary, uintptr_t skipped)
 {
     /* Three payload words. Scan word 1 only. */
-    uint64_t *node = gs_region_scanned_alloc(frame, (UINT64_C(2) << 8) | 3);
+    uint64_t *node = sdr_region_scanned_alloc(frame, (UINT64_C(2) << 8) | 3);
     node[0] = 1;
     node[1] = ordinary;
     node[2] = skipped;
@@ -109,8 +109,8 @@ int main(int argc, char **argv)
     gc_init_with_stack(4096, &argv);
     gc_enable_generational();
 
-    gs_scanned_region_t outer;
-    gs_region_scanned_enter(&outer);
+    sdr_scanned_region_t outer;
+    sdr_region_scanned_enter(&outer);
     uint64_t *first = append(&outer, new_object(0), new_object(1));
     for (size_t i = 0; i < 700; ++i) append(&outer, 0, (uintptr_t)first);
     collect_with_owner_idle(&argv, true);
@@ -119,27 +119,27 @@ int main(int argc, char **argv)
     /* Fill the old head, then add a new slab while a second frame is live. */
     for (size_t i = 0; i < 600; ++i) append(&outer, 0, (uintptr_t)first);
     append(&outer, new_object(2), (uintptr_t)first);
-    gs_scanned_region_t inner;
-    gs_region_scanned_enter(&inner);
+    sdr_scanned_region_t inner;
+    sdr_region_scanned_enter(&inner);
     append(&inner, new_object(3), 0);
 
     /* The already scanned prefix must not be read in either minor. */
     ASAN_POISON_MEMORY_REGION(first - 1, 4 * sizeof(uint64_t));
     collect_with_owner_idle(&argv, false);
-    gs_region_scanned_release(&inner);
+    sdr_region_scanned_release(&inner);
     collect_with_owner_idle(&argv, false);
     ASAN_UNPOISON_MEMORY_REGION(first - 1, 4 * sizeof(uint64_t));
     assert(cleaned[0] == 0 && cleaned[2] == 0 && cleaned[3] == 0);
 
     collect_with_owner_idle(&argv, true);
     assert(cleaned[0] == 0 && cleaned[2] == 0 && cleaned[3] == 1);
-    gs_region_scanned_release(&outer);
+    sdr_region_scanned_release(&outer);
 
     /* Reused slabs must start at a fresh scan cursor. */
-    gs_region_scanned_enter(&outer);
+    sdr_region_scanned_enter(&outer);
     append(&outer, 0, 0);
     collect_with_owner_idle(&argv, true);
-    gs_region_scanned_release(&outer);
+    sdr_region_scanned_release(&outer);
     for (unsigned i = 0; i < 4; ++i) assert(cleaned[i] == 1);
     gc_trim();
     collect_concurrently();

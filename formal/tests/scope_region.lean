@@ -1,7 +1,7 @@
-import CoreGeisha.ScopeRegionSafety
-import CoreGeisha.Eval
+import CoreSidra.ScopeRegionSafety
+import CoreSidra.Eval
 
-open CoreGeisha
+open CoreSidra
 
 private def family := "Chain"
 private def factory := "$gs$region$0$build"

@@ -1,9 +1,9 @@
 #!/bin/sh
-# End-to-end Sanitizer Stress Suite (ASan + UBSan & TSan) for Geisha Runtime + Generated LLVM IR
+# End-to-end Sanitizer Stress Suite (ASan + UBSan & TSan) for Sidra Runtime + Generated LLVM IR
 #
-# Verifies both `runtime/` C sources AND compiler-emitted LLVM IR (`geisha -e`) under:
+# Verifies both `runtime/` C sources AND compiler-emitted LLVM IR (`sidra -e`) under:
 # 1. AddressSanitizer + UndefinedBehaviorSanitizer (`-fsanitize=address,undefined`)
-#    with aggressive generational GC (`GEISHA_GC_HEAP_WORDS=4096`), ForeignPtr cleanups,
+#    with aggressive generational GC (`SIDRA_GC_HEAP_WORDS=4096`), ForeignPtr cleanups,
 #    ScopedPtr/Arena zero-copy FFI borrows, >4KB large objects, and shadowed Cell write barriers.
 # 2. ThreadSanitizer (`-fsanitize=thread`)
 #    with concurrent `Task` work-helping, `MVar`, bounded/unbounded `Chan`, `!Send` `Actor`,
@@ -11,7 +11,7 @@
 set -eu
 
 CC="${CC:-clang}"
-GEISHA_BIN="${GEISHA_BIN:-./build/geisha2}"
+SIDRA_BIN="${SIDRA_BIN:-./build/sidra2}"
 
 UNAME_S="$(uname -s)"
 UNAME_M="$(uname -m)"
@@ -27,7 +27,7 @@ else
     HOST_CC_LIBS="-lm"
 fi
 
-TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/geisha_sanitizers.XXXXXX")"
+TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/sidra_sanitizers.XXXXXX")"
 trap 'rm -rf "$TMP_DIR"' EXIT
 
 COMMON_CFLAGS="$HOST_CC_TARGET -O1 -g -fno-omit-frame-pointer -Wall -Wextra"
@@ -36,18 +36,18 @@ ASAN_FLAGS="-fsanitize=address,undefined -fsanitize-address-use-after-return=nev
 TSAN_FLAGS="-fsanitize=thread -fno-sanitize-recover=all"
 
 echo "[1/5] Building runtime with ASan + UBSan..."
-for src in runtime/base.c runtime/gs_sys.c runtime/runtime/gc_bitmap.c runtime/runtime/gs_conc.c; do
+for src in runtime/base.c runtime/sdr_sys.c runtime/runtime/gc_bitmap.c runtime/runtime/sdr_conc.c; do
     obj="$TMP_DIR/asan_$(basename "$src" .c).o"
     "$CC" $RT_CFLAGS $ASAN_FLAGS -c "$src" -o "$obj"
 done
-ar rcs "$TMP_DIR/libgeisha_rt_asan.a" "$TMP_DIR"/asan_*.o
+ar rcs "$TMP_DIR/libsidra_rt_asan.a" "$TMP_DIR"/asan_*.o
 
 echo "[2/5] Building runtime with TSan..."
-for src in runtime/base.c runtime/gs_sys.c runtime/runtime/gc_bitmap.c runtime/runtime/gs_conc.c; do
+for src in runtime/base.c runtime/sdr_sys.c runtime/runtime/gc_bitmap.c runtime/runtime/sdr_conc.c; do
     obj="$TMP_DIR/tsan_$(basename "$src" .c).o"
     "$CC" $RT_CFLAGS $TSAN_FLAGS -c "$src" -o "$obj"
 done
-ar rcs "$TMP_DIR/libgeisha_rt_tsan.a" "$TMP_DIR"/tsan_*.o
+ar rcs "$TMP_DIR/libsidra_rt_tsan.a" "$TMP_DIR"/tsan_*.o
 
 cat > "$TMP_DIR/ffi_helper.c" << 'EOF'
 #include <stdint.h>
@@ -62,7 +62,7 @@ EOF
 "$CC" $RT_CFLAGS $ASAN_FLAGS -c "$TMP_DIR/ffi_helper.c" -o "$TMP_DIR/asan_ffi_helper.o"
 
 # Workload A: Heap + Generational Write Barrier + Large Object + ForeignPtr + Arena + ADT/Closure GC Stress
-cat > "$TMP_DIR/san_heap_stress.gsa" << 'EOF'
+cat > "$TMP_DIR/san_heap_stress.sdr" << 'EOF'
 use std.option.{Option, Some, None}
 use std.str.intToStr
 use std.simd.{U8x16, U8x32, splat, iota, extract, concatHalves, simdLoadStrTail, (==~), firstTrue}
@@ -166,7 +166,7 @@ def main(): Void = {
 EOF
 
 # Workload B: Multicore Concurrency + Generational Write Barrier + STW Safepoint Stress
-cat > "$TMP_DIR/san_conc_stress.gsa" << 'EOF'
+cat > "$TMP_DIR/san_conc_stress.sdr" << 'EOF'
 use std.option.{Option, Some, None}
 use std.task.{Task, spawn, await, par}
 use std.sync.{MVar, mvarEmpty, mvarPut, mvarTake, Chan, chanNew, chanSend, chanRecv, chanClose}
@@ -282,8 +282,8 @@ def main(): Void = {
 }
 EOF
 
-"$GEISHA_BIN" -e -o "$TMP_DIR/san_heap_stress.ll" "$TMP_DIR/san_heap_stress.gsa"
-"$GEISHA_BIN" -e -o "$TMP_DIR/san_conc_stress.ll" "$TMP_DIR/san_conc_stress.gsa"
+"$SIDRA_BIN" -e -o "$TMP_DIR/san_heap_stress.ll" "$TMP_DIR/san_heap_stress.sdr"
+"$SIDRA_BIN" -e -o "$TMP_DIR/san_conc_stress.ll" "$TMP_DIR/san_conc_stress.sdr"
 
 echo "[3/5] Compiling & running ASan + UBSan stress suite (heap + FFI + concurrency + WB verifier)..."
 sed 's/^\(define .*\) nounwind {/\1 nounwind sanitize_address {/' "$TMP_DIR/san_heap_stress.ll" \
@@ -295,25 +295,25 @@ sed 's/^\(define .*\) nounwind {/\1 nounwind sanitize_thread {/' "$TMP_DIR/san_c
 
 "$CC" $COMMON_CFLAGS $ASAN_FLAGS -Wno-override-module -pthread \
     -x ir "$TMP_DIR/san_heap_stress_asan.ll" \
-    -x none "$TMP_DIR/asan_ffi_helper.o" "$TMP_DIR/libgeisha_rt_asan.a" $HOST_CC_LIBS \
+    -x none "$TMP_DIR/asan_ffi_helper.o" "$TMP_DIR/libsidra_rt_asan.a" $HOST_CC_LIBS \
     -o "$TMP_DIR/san_heap_asan"
 
 "$CC" $COMMON_CFLAGS $ASAN_FLAGS -Wno-override-module -pthread \
     -x ir "$TMP_DIR/san_conc_stress_asan.ll" \
-    -x none "$TMP_DIR/libgeisha_rt_asan.a" $HOST_CC_LIBS \
+    -x none "$TMP_DIR/libsidra_rt_asan.a" $HOST_CC_LIBS \
     -o "$TMP_DIR/san_conc_asan"
 
 ASAN_ENV="detect_stack_use_after_return=0:detect_leaks=0:halt_on_error=1"
 UBSAN_ENV="print_stacktrace=1:halt_on_error=1"
 
-OUT_A1="$(ASAN_OPTIONS="$ASAN_ENV" UBSAN_OPTIONS="$UBSAN_ENV" GEISHA_GC_VERIFY_WB=1 GEISHA_GC_POISON=1 GEISHA_GC_HEAP_WORDS=4096 "$TMP_DIR/san_heap_asan")"
+OUT_A1="$(ASAN_OPTIONS="$ASAN_ENV" UBSAN_OPTIONS="$UBSAN_ENV" SIDRA_GC_VERIFY_WB=1 SIDRA_GC_POISON=1 SIDRA_GC_HEAP_WORDS=4096 "$TMP_DIR/san_heap_asan")"
 if [ "$OUT_A1" != "ASAN_HEAP_OK" ]; then
     echo "FAIL [asan_heap_stress]: expected ASAN_HEAP_OK, got '$OUT_A1'" >&2
     exit 1
 fi
 echo "PASS [asan_ubsan_heap_stress]: $OUT_A1"
 
-OUT_A2="$(ASAN_OPTIONS="$ASAN_ENV" UBSAN_OPTIONS="$UBSAN_ENV" GEISHA_GC_VERIFY_WB=1 GEISHA_GC_POISON=1 GEISHA_GC_HEAP_WORDS=4096 GEISHA_THREADS=4 "$TMP_DIR/san_conc_asan")"
+OUT_A2="$(ASAN_OPTIONS="$ASAN_ENV" UBSAN_OPTIONS="$UBSAN_ENV" SIDRA_GC_VERIFY_WB=1 SIDRA_GC_POISON=1 SIDRA_GC_HEAP_WORDS=4096 SIDRA_THREADS=4 "$TMP_DIR/san_conc_asan")"
 if [ "$OUT_A2" != "CONC_SAN_OK" ]; then
     echo "FAIL [asan_conc_stress]: expected CONC_SAN_OK, got '$OUT_A2'" >&2
     exit 1
@@ -323,11 +323,11 @@ echo "PASS [asan_ubsan_conc_stress]: $OUT_A2"
 echo "[4/5] Compiling & running TSan concurrency + generational GC stress suite..."
 "$CC" $COMMON_CFLAGS $TSAN_FLAGS -Wno-override-module -pthread \
     -x ir "$TMP_DIR/san_conc_stress_tsan.ll" \
-    -x none "$TMP_DIR/libgeisha_rt_tsan.a" $HOST_CC_LIBS \
+    -x none "$TMP_DIR/libsidra_rt_tsan.a" $HOST_CC_LIBS \
     -o "$TMP_DIR/san_conc_tsan"
 
 TSAN_ENV="halt_on_error=1:second_deadlock_stack=1"
-OUT_T1="$(TSAN_OPTIONS="$TSAN_ENV" GEISHA_GC_VERIFY_WB=1 GEISHA_GC_POISON=1 GEISHA_GC_HEAP_WORDS=4096 GEISHA_THREADS=4 "$TMP_DIR/san_conc_tsan")"
+OUT_T1="$(TSAN_OPTIONS="$TSAN_ENV" SIDRA_GC_VERIFY_WB=1 SIDRA_GC_POISON=1 SIDRA_GC_HEAP_WORDS=4096 SIDRA_THREADS=4 "$TMP_DIR/san_conc_tsan")"
 if [ "$OUT_T1" != "CONC_SAN_OK" ]; then
     echo "FAIL [tsan_conc_stress]: expected CONC_SAN_OK, got '$OUT_T1'" >&2
     exit 1
@@ -346,7 +346,7 @@ for program in scope_alloc pointer_array_scope warm33 owned_container container_
         scope_region) expected=SCOPE_REGION_OK ;;
         scanned_region) expected=SCANNED_REGION_OK ;;
     esac
-    "$GEISHA_BIN" -e -o "$TMP_DIR/$program.ll" "tests/$program.gsa"
+    "$SIDRA_BIN" -e -o "$TMP_DIR/$program.ll" "tests/$program.sdr"
     for sanitizer in asan tsan; do
         if [ "$sanitizer" = asan ]; then
             attribute=sanitize_address
@@ -359,10 +359,10 @@ for program in scope_alloc pointer_array_scope warm33 owned_container container_
             > "$TMP_DIR/${program}_$sanitizer.ll"
         "$CC" $COMMON_CFLAGS $flags -Wno-override-module -pthread \
             -x ir "$TMP_DIR/${program}_$sanitizer.ll" \
-            -x none "$TMP_DIR/libgeisha_rt_$sanitizer.a" $HOST_CC_LIBS \
+            -x none "$TMP_DIR/libsidra_rt_$sanitizer.a" $HOST_CC_LIBS \
             -o "$TMP_DIR/${program}_$sanitizer"
         OUT_SCOPE="$(ASAN_OPTIONS="$ASAN_ENV" UBSAN_OPTIONS="$UBSAN_ENV" TSAN_OPTIONS="$TSAN_ENV" \
-            GEISHA_GC_VERIFY_WB=1 GEISHA_GC_POISON=1 GEISHA_GC_HEAP_WORDS=4096 GEISHA_THREADS=4 "$TMP_DIR/${program}_$sanitizer")"
+            SIDRA_GC_VERIFY_WB=1 SIDRA_GC_POISON=1 SIDRA_GC_HEAP_WORDS=4096 SIDRA_THREADS=4 "$TMP_DIR/${program}_$sanitizer")"
         if [ "$OUT_SCOPE" != "$expected" ]; then
             echo "FAIL [${sanitizer}_$program]: expected $expected, got '$OUT_SCOPE'" >&2
             exit 1
@@ -379,16 +379,16 @@ for sanitizer in asan tsan; do
             scanned_region_registry) expected=SCANNED_REGION_REGISTRY_OK ;;
         esac
         "$CC" $RT_CFLAGS $flags -pthread "tests/$program.c" \
-            "$TMP_DIR/libgeisha_rt_$sanitizer.a" $HOST_CC_LIBS -o "$TMP_DIR/${program}_$sanitizer"
+            "$TMP_DIR/libsidra_rt_$sanitizer.a" $HOST_CC_LIBS -o "$TMP_DIR/${program}_$sanitizer"
         OUT_REGISTRY="$(ASAN_OPTIONS="$ASAN_ENV" UBSAN_OPTIONS="$UBSAN_ENV" TSAN_OPTIONS="$TSAN_ENV" \
-            GEISHA_GC_HEAP_WORDS=4096 GEISHA_THREADS=4 "$TMP_DIR/${program}_$sanitizer")"
+            SIDRA_GC_HEAP_WORDS=4096 SIDRA_THREADS=4 "$TMP_DIR/${program}_$sanitizer")"
         test "$OUT_REGISTRY" = "$expected"
         echo "PASS [${sanitizer}_$program]: $OUT_REGISTRY"
     done
 done
 
 # B3: StrSpan & O(1) bounds-checked SIMD string scanning under ASan + UBSan
-cat > "$TMP_DIR/san_b3_span.gsa" << 'EOF'
+cat > "$TMP_DIR/san_b3_span.sdr" << 'EOF'
 use std.simd.{
     U8x16, U8x32,
     strSpan, strSpanLen, strSpanStr, strSpanByteAt,
@@ -423,11 +423,11 @@ def main(): Void = {
     printLn("ASAN_B3_SPAN_OK")
 }
 EOF
-"$GEISHA_BIN" --contracts=check -e -o "$TMP_DIR/san_b3_span.ll" "$TMP_DIR/san_b3_span.gsa"
+"$SIDRA_BIN" --contracts=check -e -o "$TMP_DIR/san_b3_span.ll" "$TMP_DIR/san_b3_span.sdr"
 sed 's/^\(define .*\) nounwind {/\1 nounwind sanitize_address {/' "$TMP_DIR/san_b3_span.ll" > "$TMP_DIR/san_b3_span_asan.ll"
 "$CC" $COMMON_CFLAGS $ASAN_FLAGS -Wno-override-module -pthread \
     -x ir "$TMP_DIR/san_b3_span_asan.ll" \
-    -x none "$TMP_DIR/libgeisha_rt_asan.a" $HOST_CC_LIBS \
+    -x none "$TMP_DIR/libsidra_rt_asan.a" $HOST_CC_LIBS \
     -o "$TMP_DIR/san_b3_span_asan"
 OUT_B3="$(ASAN_OPTIONS="$ASAN_ENV" UBSAN_OPTIONS="$UBSAN_ENV" "$TMP_DIR/san_b3_span_asan")"
 if [ "$OUT_B3" != "ASAN_B3_SPAN_OK" ]; then
@@ -436,7 +436,7 @@ if [ "$OUT_B3" != "ASAN_B3_SPAN_OK" ]; then
 fi
 echo "PASS [asan_ubsan_b3_span]: $OUT_B3"
 
-cat > "$TMP_DIR/san_b3_oob.gsa" << 'EOF'
+cat > "$TMP_DIR/san_b3_oob.sdr" << 'EOF'
 use std.simd.{U8x16, strSpan, simdLoadSpan, extract}
 def main(): Void = {
     let sp = strSpan("0123456789abcdef");
@@ -444,11 +444,11 @@ def main(): Void = {
     printLn(if (extract(v, 0) == 0) "ok" else "no")
 }
 EOF
-"$GEISHA_BIN" -e -o "$TMP_DIR/san_b3_oob.ll" "$TMP_DIR/san_b3_oob.gsa"
+"$SIDRA_BIN" -e -o "$TMP_DIR/san_b3_oob.ll" "$TMP_DIR/san_b3_oob.sdr"
 sed 's/^\(define .*\) nounwind {/\1 nounwind sanitize_address {/' "$TMP_DIR/san_b3_oob.ll" > "$TMP_DIR/san_b3_oob_asan.ll"
 "$CC" $COMMON_CFLAGS $ASAN_FLAGS -Wno-override-module -pthread \
     -x ir "$TMP_DIR/san_b3_oob_asan.ll" \
-    -x none "$TMP_DIR/libgeisha_rt_asan.a" $HOST_CC_LIBS \
+    -x none "$TMP_DIR/libsidra_rt_asan.a" $HOST_CC_LIBS \
     -o "$TMP_DIR/san_b3_oob_asan"
 if ASAN_OPTIONS="$ASAN_ENV" UBSAN_OPTIONS="$UBSAN_ENV" "$TMP_DIR/san_b3_oob_asan" > "$TMP_DIR/san_b3_oob.out" 2>&1; then
     echo "FAIL [asan_b3_oob]: expected OOB trap for simdLoadSpan(sp, 1) on 16B string" >&2
@@ -466,9 +466,9 @@ if ! grep -q "Runtime error:.*out of bounds" "$TMP_DIR/san_b3_oob.out"; then
 fi
 echo "PASS [asan_ubsan_b3_oob]: simdLoadSpan OOB trapped cleanly without ASan/UBSan errors"
 
-echo "[5/5] Running adversarial GEISHA_GC_STRESS + write-barrier shadow verifier + 0xDE poison checks..."
+echo "[5/5] Running adversarial SIDRA_GC_STRESS + write-barrier shadow verifier + 0xDE poison checks..."
 "$CC" $RT_CFLAGS $ASAN_FLAGS -pthread "tests/gc_stress_verifier.c" \
-    "$TMP_DIR/libgeisha_rt_asan.a" $HOST_CC_LIBS -o "$TMP_DIR/gc_stress_verifier_asan"
+    "$TMP_DIR/libsidra_rt_asan.a" $HOST_CC_LIBS -o "$TMP_DIR/gc_stress_verifier_asan"
 OUT_V="$(ASAN_OPTIONS="$ASAN_ENV" UBSAN_OPTIONS="$UBSAN_ENV" "$TMP_DIR/gc_stress_verifier_asan")"
 if [ "$OUT_V" != "GC_STRESS_VERIFIER_OK" ]; then
     echo "FAIL [asan_gc_stress_verifier]: expected GC_STRESS_VERIFIER_OK, got '$OUT_V'" >&2
@@ -476,29 +476,29 @@ if [ "$OUT_V" != "GC_STRESS_VERIFIER_OK" ]; then
 fi
 echo "PASS [asan_gc_stress_verifier]: $OUT_V"
 
-OUT_S1="$(ASAN_OPTIONS="$ASAN_ENV" UBSAN_OPTIONS="$UBSAN_ENV" GEISHA_GC_STRESS=1 GEISHA_GC_STRESS_MAJOR=4 "$TMP_DIR/san_heap_asan")"
+OUT_S1="$(ASAN_OPTIONS="$ASAN_ENV" UBSAN_OPTIONS="$UBSAN_ENV" SIDRA_GC_STRESS=1 SIDRA_GC_STRESS_MAJOR=4 "$TMP_DIR/san_heap_asan")"
 if [ "$OUT_S1" != "ASAN_HEAP_OK" ]; then
     echo "FAIL [asan_gc_stress_heap]: expected ASAN_HEAP_OK, got '$OUT_S1'" >&2
     exit 1
 fi
-echo "PASS [asan_gc_stress_heap]: $OUT_S1 (GEISHA_GC_STRESS=1)"
+echo "PASS [asan_gc_stress_heap]: $OUT_S1 (SIDRA_GC_STRESS=1)"
 
-OUT_S2="$(ASAN_OPTIONS="$ASAN_ENV" UBSAN_OPTIONS="$UBSAN_ENV" GEISHA_GC_STRESS=8 GEISHA_GC_STRESS_MAJOR=4 GEISHA_THREADS=4 "$TMP_DIR/san_conc_asan")"
+OUT_S2="$(ASAN_OPTIONS="$ASAN_ENV" UBSAN_OPTIONS="$UBSAN_ENV" SIDRA_GC_STRESS=8 SIDRA_GC_STRESS_MAJOR=4 SIDRA_THREADS=4 "$TMP_DIR/san_conc_asan")"
 if [ "$OUT_S2" != "CONC_SAN_OK" ]; then
     echo "FAIL [asan_gc_stress_conc]: expected CONC_SAN_OK, got '$OUT_S2'" >&2
     exit 1
 fi
-echo "PASS [asan_gc_stress_conc]: $OUT_S2 (GEISHA_GC_STRESS=8)"
+echo "PASS [asan_gc_stress_conc]: $OUT_S2 (SIDRA_GC_STRESS=8)"
 
-OUT_S3="$(TSAN_OPTIONS="$TSAN_ENV" GEISHA_GC_STRESS=16 GEISHA_GC_STRESS_MAJOR=4 GEISHA_THREADS=4 "$TMP_DIR/san_conc_tsan")"
+OUT_S3="$(TSAN_OPTIONS="$TSAN_ENV" SIDRA_GC_STRESS=16 SIDRA_GC_STRESS_MAJOR=4 SIDRA_THREADS=4 "$TMP_DIR/san_conc_tsan")"
 if [ "$OUT_S3" != "CONC_SAN_OK" ]; then
     echo "FAIL [tsan_gc_stress_conc]: expected CONC_SAN_OK, got '$OUT_S3'" >&2
     exit 1
 fi
-echo "PASS [tsan_gc_stress_conc]: $OUT_S3 (GEISHA_GC_STRESS=16)"
+echo "PASS [tsan_gc_stress_conc]: $OUT_S3 (SIDRA_GC_STRESS=16)"
 
 OUT_INC1="$(ASAN_OPTIONS="$ASAN_ENV" UBSAN_OPTIONS="$UBSAN_ENV" \
-    GEISHA_GC_STATS=2 GEISHA_GC_STRESS=8 GEISHA_GC_STRESS_MAJOR=2 GEISHA_GC_INC_MARK_MIN_BYTES=1 GEISHA_GC_INC_SLICE_OBJECTS=8 GEISHA_GC_INC_SLICE_US=0 GEISHA_GC_POISON=1 GEISHA_GC_VERIFY_WB=1 \
+    SIDRA_GC_STATS=2 SIDRA_GC_STRESS=8 SIDRA_GC_STRESS_MAJOR=2 SIDRA_GC_INC_MARK_MIN_BYTES=1 SIDRA_GC_INC_SLICE_OBJECTS=8 SIDRA_GC_INC_SLICE_US=0 SIDRA_GC_POISON=1 SIDRA_GC_VERIFY_WB=1 \
     "$TMP_DIR/san_heap_asan" 2>"$TMP_DIR/inc1.err")"
 if [ "$OUT_INC1" != "ASAN_HEAP_OK" ]; then
     echo "FAIL [asan_inc_mark_heap]: expected ASAN_HEAP_OK, got '$OUT_INC1'" >&2
@@ -512,7 +512,7 @@ fi
 echo "PASS [asan_inc_mark_heap]: $OUT_INC1 (incremental multi-slice + poison)"
 
 OUT_INC2="$(TSAN_OPTIONS="$TSAN_ENV" \
-    GEISHA_GC_STATS=2 GEISHA_GC_STRESS=16 GEISHA_GC_STRESS_MAJOR=2 GEISHA_GC_INC_MARK_MIN_BYTES=1 GEISHA_GC_INC_SLICE_OBJECTS=8 GEISHA_GC_INC_SLICE_US=0 GEISHA_THREADS=4 \
+    SIDRA_GC_STATS=2 SIDRA_GC_STRESS=16 SIDRA_GC_STRESS_MAJOR=2 SIDRA_GC_INC_MARK_MIN_BYTES=1 SIDRA_GC_INC_SLICE_OBJECTS=8 SIDRA_GC_INC_SLICE_US=0 SIDRA_THREADS=4 \
     "$TMP_DIR/san_conc_tsan" 2>"$TMP_DIR/inc2.err")"
 if [ "$OUT_INC2" != "CONC_SAN_OK" ]; then
     echo "FAIL [tsan_inc_mark_conc]: expected CONC_SAN_OK, got '$OUT_INC2'" >&2
@@ -526,9 +526,9 @@ fi
 echo "PASS [tsan_inc_mark_conc]: $OUT_INC2 (4-thread incremental multi-slice)"
 
 "$CC" $RT_CFLAGS $TSAN_FLAGS -pthread "tests/gc_stress_verifier.c" \
-    "$TMP_DIR/libgeisha_rt_tsan.a" $HOST_CC_LIBS -o "$TMP_DIR/gc_stress_verifier_tsan"
+    "$TMP_DIR/libsidra_rt_tsan.a" $HOST_CC_LIBS -o "$TMP_DIR/gc_stress_verifier_tsan"
 OUT_INC3="$(TSAN_OPTIONS="$TSAN_ENV" \
-    GEISHA_GC_POISON=0 GEISHA_GC_INC_MARK_MIN_BYTES=1 GEISHA_GC_INC_SLICE_OBJECTS=4096 GEISHA_GC_INC_SLICE_US=0 GEISHA_GC_MARK_THREADS=4 \
+    SIDRA_GC_POISON=0 SIDRA_GC_INC_MARK_MIN_BYTES=1 SIDRA_GC_INC_SLICE_OBJECTS=4096 SIDRA_GC_INC_SLICE_US=0 SIDRA_GC_MARK_THREADS=4 \
     "$TMP_DIR/gc_stress_verifier_tsan" --tsan-inc)"
 if [ "$OUT_INC3" != "GC_TSAN_INC_LAZY_OK" ]; then
     echo "FAIL [tsan_parallel_inc_lazy_sweep]: expected GC_TSAN_INC_LAZY_OK, got '$OUT_INC3'" >&2
@@ -537,7 +537,7 @@ fi
 echo "PASS [tsan_parallel_inc_lazy_sweep]: $OUT_INC3 (parallel >8MB inc-mark + non-poison lazy nursery sweep)"
 
 OUT_PMINOR_ASAN="$(ASAN_OPTIONS="$ASAN_ENV" UBSAN_OPTIONS="$UBSAN_ENV" \
-    GEISHA_GC_POISON=0 GEISHA_GC_MARK_THREADS=4 \
+    SIDRA_GC_POISON=0 SIDRA_GC_MARK_THREADS=4 \
     "$TMP_DIR/gc_stress_verifier_asan" --tsan-minor)"
 if [ "$OUT_PMINOR_ASAN" != "GC_TSAN_PARALLEL_MINOR_IDLE_OK" ]; then
     echo "FAIL [asan_parallel_minor_idle]: expected GC_TSAN_PARALLEL_MINOR_IDLE_OK, got '$OUT_PMINOR_ASAN'" >&2
@@ -546,7 +546,7 @@ fi
 echo "PASS [asan_parallel_minor_idle]: $OUT_PMINOR_ASAN (ASan+UBSan parallel Minor Mark/Sweep + spare slabs + THR_IDLE)"
 
 OUT_PMINOR="$(TSAN_OPTIONS="$TSAN_ENV" \
-    GEISHA_GC_POISON=0 GEISHA_GC_MARK_THREADS=4 \
+    SIDRA_GC_POISON=0 SIDRA_GC_MARK_THREADS=4 \
     "$TMP_DIR/gc_stress_verifier_tsan" --tsan-minor)"
 if [ "$OUT_PMINOR" != "GC_TSAN_PARALLEL_MINOR_IDLE_OK" ]; then
     echo "FAIL [tsan_parallel_minor_idle]: expected GC_TSAN_PARALLEL_MINOR_IDLE_OK, got '$OUT_PMINOR'" >&2
@@ -564,12 +564,12 @@ for program in scope_alloc owned_container container_cert_edges guarded_containe
         scanned_region) expected=SCANNED_REGION_OK ;;
     esac
     OUT_SP="$(ASAN_OPTIONS="$ASAN_ENV" UBSAN_OPTIONS="$UBSAN_ENV" \
-        GEISHA_GC_STRESS=1 GEISHA_GC_STRESS_MAJOR=4 GEISHA_THREADS=4 "$TMP_DIR/${program}_asan")"
+        SIDRA_GC_STRESS=1 SIDRA_GC_STRESS_MAJOR=4 SIDRA_THREADS=4 "$TMP_DIR/${program}_asan")"
     if [ "$OUT_SP" != "$expected" ]; then
         echo "FAIL [asan_gc_stress_$program]: expected $expected, got '$OUT_SP'" >&2
         exit 1
     fi
-    echo "PASS [asan_gc_stress_$program]: $OUT_SP (GEISHA_GC_STRESS=1)"
+    echo "PASS [asan_gc_stress_$program]: $OUT_SP (SIDRA_GC_STRESS=1)"
 done
 
 echo "All ASan + UBSan + TSan runtime & LLVM IR stress checks passed with zero diagnostics!"

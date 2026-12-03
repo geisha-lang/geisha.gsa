@@ -1,6 +1,6 @@
-import CoreGeisha
+import CoreSidra
 
-open CoreGeisha
+open CoreSidra
 
 def main (args : List String) : IO UInt32 := do
   match args with
@@ -19,7 +19,7 @@ def main (args : List String) : IO UInt32 := do
       IO.eprintln s!"PARSE ERROR ({path}): {err}"
       return 1
     | .ok prog =>
-      match verifyGscoreProgram prog.funs prog.externs prog.vcgFormat with
+      match verifySdrcoreProgram prog.funs prog.externs prog.vcgFormat with
       | .error err =>
         IO.eprintln s!"VCG ERROR ({path}): {err}"
         return 1
@@ -61,7 +61,7 @@ def main (args : List String) : IO UInt32 := do
               else
                 IO.eprintln s!"VCG REFUTED/UNKNOWN (Z3: '{firstLine}', exit {exitCode}) in '{fnName}': {stderr.trimAscii.toString}"
                 return 1
-        IO.println s!"VERIFIED VCG GSCORE OK ({fnCount} functions, {obs.length} VCs proved: {closedProved} in Lean kernel, {smtProved} via Z3): {path}"
+        IO.println s!"VERIFIED VCG SDRCORE OK ({fnCount} functions, {obs.length} VCs proved: {closedProved} in Lean kernel, {smtProved} via Z3): {path}"
         return 0
   | [path] =>
     let src ← IO.FS.readFile path
@@ -108,5 +108,5 @@ def main (args : List String) : IO UInt32 := do
               IO.println (formatEvalValue val)
               return 0
   | _ =>
-    IO.eprintln "Usage: geisha-check [--eval <fn> | --verify-vcg [program.gscore]] <program.gscore>"
+    IO.eprintln "Usage: sidra-check [--eval <fn> | --verify-vcg [program.sdrcore]] <program.sdrcore>"
     return 2

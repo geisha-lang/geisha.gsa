@@ -1,0 +1,1653 @@
+// Sidra LSP: Symbol resolution, workspace indexing, references & rename
+
+use std.control.{forEach, foldl, any, findMap}
+use std.option.{Option, Some, None, mapOption}
+use std.result.{Result, Ok, Err}
+use std.list.{listRev, listMap}
+use std.vec.{Vec, vecNew, vecLen, vecGetOr}
+use std.map.{Map, mapNew, mapGet, mapInsert, mapContains}
+use std.str.{
+    intToStr,
+    strStartsWith,
+    strContains,
+    strIndexOfByte,
+    strJoin
+}
+use std.char.{isIdentStartByte, isIdentContByte}
+use std.path.{pathDirname}
+use std.codec.{Value, VNull, VStr, VArr, VObj}
+use sys.fs.{fileExists, isDir, readFile}
+use ast.{
+    Span,
+    MkSpan,
+    isPublicVis,
+    Type,
+    TyCon,
+    TyComp,
+    ScmSlot,
+    schemeBody,
+    Pattern,
+    PatTuple,
+    PatCtor,
+    PatStruct,
+    Form,
+    ExVar,
+    ExStructInit,
+    ExAbs,
+    ExLet,
+    ExMatch,
+    ExField,
+    ExContract,
+    VarStruct,
+    FieldDecl,
+    VariantDef,
+    MethodDecl,
+    MethodImpl,
+    UseSpec,
+    ItForm,
+    ItAlias,
+    ItAlg,
+    ItConcept,
+    ItInstance,
+    Def,
+    useSpecLocalName,
+    UseSingle,
+    UseMulti,
+    UseGlob,
+    UseAlias,
+    ModuleItem,
+    ModDef,
+    ModUse,
+    FileModule,
+    VarDecl,
+    MatchArm,
+    EnsuresClause,
+    patBoundNames,
+    eachChild
+}
+use diag.{SourceFile, diagReset, diagRegisterFile, diagRegisteredFiles}
+use lexer.{Token, MkToken, TkIdent, TkDot, TkLBrace, TkLParen, TkRParen, TkComma, TkDef, TkSym, TkEof, tokenizeInFile}
+use parser.parseFileModuleInFile
+use loader.{NameInfo, loaderCanonicalPath, loaderLastPublicExports}
+use infer.{InferOutput}
+use stdlib_bundle.{builtinModuleSource}
+use pkg.{findProjectRoot, asBoolOr}
+use lsp.protocol.{
+    isAsciiLetter,
+    makeLspRange,
+    objGet,
+    objGetStr
+}
+use lsp.state.{
+    DocState,
+    ServerState,
+    collectWorkspaceSdrFiles,
+    extractDocPos,
+    getSourceFileFromVec,
+    resolveClientUriForPath,
+    resolveDocPkgSpecs,
+    runFrontendCheck
+}
+use lsp.nav.{
+    LocalBind,
+    MkLocalBind,
+    collectPatVarBinds,
+    contractNonEnsForms,
+    defHasMethod,
+    defHasVariant,
+    findIdentInSpan,
+    findInnermostFormInDefs,
+    hasColonBeforeEq,
+    identAtOffset,
+    isSynthPatParamName,
+    locateBinderSpan,
+    lookupDefAtOffset,
+    lookupDefExact,
+    lookupDefLoose,
+    lookupLocalBind,
+    moduleItemsExportName,
+    peelParamPatBodyStart,
+    resolveImportedAliasModKey,
+    shortSymName,
+    spanContains
+}
+
+// ============================================================================
+// Symbol Resolution, References (`textDocument/references`) & Rename
+// ============================================================================
+
+pub def isSidraKeyword(s: String): Bool =
+    s == "def" || s == "pub" || s == "data" || s == "type"
+    || s == "concept" || s == "instance" || s == "use"
+    || s == "as" || s == "let" || s == "cell"
+    || s == "if" || s == "else" || s == "while" || s == "match"
+    || s == "extern" || s == "noalloc" || s == "init" || s == "ptr"
+    || s == "true" || s == "false" || s == "return"
+    || s == "_"
+
+pub def isValidSidraIdent(s: String): Bool = {
+    let n = strLen(s);
+    if (n == 0 || isSidraKeyword(s)) false
+    else if (!isIdentStartByte(strByteAt(s, 0))) false
+    else {
+        let i = cell 1;
+        let ok = cell true;
+        while (@i < n && @ok) {
+            if (!isIdentContByte(strByteAt(s, @i))) ok <- false;
+            i <- @i + 1
+        };
+        @ok
+    }
+}
+
+pub def headTypeConName(ty: Type): Option String = match ty {
+    TyCon(name) -> Some(name),
+    TyComp(base, _) -> headTypeConName(base),
+    _ -> None,
+}
+
+def isWinDrivePath(p: String): Bool =
+    strLen(p) >= 2 && isAsciiLetter(strByteAt(p, 0)) && strByteAt(p, 1) == 58
+
+def isUserSourceFile(files: Vec SourceFile, fileId: Int): Bool =
+    match getSourceFileFromVec(files, fileId) {
+        Some(sf) ->
+            strLen(sf.sfPath) > 0
+            && !strStartsWith(sf.sfPath, "<")
+            && (strStartsWith(sf.sfPath, "/") || strStartsWith(sf.sfPath, "//") || isWinDrivePath(sf.sfPath) || fileExists(sf.sfPath)),
+        None -> false,
+    }
+
+pub data SymKind {
+    SkLocal,
+    SkTopDef,
+    SkField,
+}
+
+pub data SymTarget {
+    MkSymTarget {
+        stKind: SymKind,
+        stName: String,
+        stQName: String,
+        stDeclCanon: String,
+        stDeclDefStart: Int,
+        stDeclDefEnd: Int,
+        stDefSpan: Span,
+        stRenameable: Bool,
+        stIsType: Bool,
+    },
+}
+
+pub data OccSpan {
+    MkOccSpan {
+        occUri: String,
+        occText: String,
+        occStart: Int,
+        occEnd: Int,
+        occReplace: Option String,
+    },
+}
+
+pub data WorkspaceDoc {
+    MkWorkspaceDoc {
+        wdUri: String,
+        wdPath: String,
+        wdCanon: String,
+        wdText: String,
+        wdParsed: Option FileModule,
+        wdInfer: Option InferOutput,
+        wdExports: Map String NameInfo,
+        wdFiles: Vec SourceFile,
+        wdFileId: Int,
+    },
+}
+
+def spanEq(a: Span, b: Span): Bool =
+    a.fileId == b.fileId && a.start == b.start && a.end == b.end
+
+def lookupAdtForCtor(inf: InferOutput, ctorQName: String): Option String =
+    findMap(inf.defs, (d: Def) ->
+        if (d.ident == ctorQName || defHasVariant(d, ctorQName)) {
+            match d.item {
+                ItAlg(_, _) -> Some(d.ident),
+                _ -> None,
+            }
+        } else None
+    )
+
+def findLocalDeclInForm(src: String, f: Form, fileId: Int, off: Int, word: String): Option LocalBind =
+    if (f.pos.fileId != fileId || off < f.pos.start || off > f.pos.end) None
+    else {
+        let found: Cell (Option LocalBind) = cell None;
+        match f.node {
+            ExAbs(ps, _, body) -> {
+                let rawStart = peelParamPatBodyStart(body);
+                let headEnd = if (rawStart > f.pos.start) rawStart else f.pos.end;
+                forEach(ps, (vd: VarDecl) -> match @found {
+                    None if (!isSynthPatParamName(vd.vname) && vd.vname == word) -> {
+                        let bsp = locateBinderSpan(src, fileId, vd.vname, f.pos.start, headEnd);
+                        if (off >= bsp.start && off <= bsp.end) {
+                            found <- Some(MkLocalBind { lbName: vd.vname, lbSpan: bsp, lbScheme: vd.vscm })
+                        }
+                    },
+                    _ -> (),
+                })
+            },
+            ExLet(vd, rhs, _) -> {
+                let bindEnd = if (rhs.pos.start > f.pos.start) rhs.pos.start else f.pos.end;
+                let bsp = locateBinderSpan(src, fileId, vd.vname, f.pos.start, bindEnd);
+                if (vd.vname == word && off >= bsp.start && off <= bsp.end) {
+                    found <- Some(MkLocalBind { lbName: vd.vname, lbSpan: bsp, lbScheme: vd.vscm })
+                }
+            },
+            ExMatch(scrut, arms) -> {
+                found <- findLocalDeclInForm(src, scrut, fileId, off, word);
+                forEach(arms, (arm: MatchArm) -> match @found {
+                    None -> {
+                        let patBinds: Cell (List (String, Span, Option String)) = cell Nil;
+                        collectPatVarBinds(arm.pat, patBinds);
+                        forEach(listRev(@patBinds), (entry: (String, Span, Option String)) -> match @found {
+                            None -> {
+                                let (vn, rawSp, _) = entry;
+                                if (vn == word) {
+                                    let bsp = if (rawSp.end > rawSp.start) rawSp else locateBinderSpan(src, fileId, vn, f.pos.start, f.pos.end);
+                                    if (off >= bsp.start && off <= bsp.end) {
+                                        found <- Some(MkLocalBind { lbName: vn, lbSpan: bsp, lbScheme: ScmSlot })
+                                    }
+                                }
+                            },
+                            Some(_) -> (),
+                        });
+                        match @found {
+                            None -> {
+                                forEach(arm.guard, g -> found <- findLocalDeclInForm(src, g, fileId, off, word));
+                                match @found {
+                                    None -> found <- findLocalDeclInForm(src, arm.body, fileId, off, word),
+                                    Some(_) -> (),
+                                }
+                            },
+                            Some(_) -> (),
+                        }
+                    },
+                    Some(_) -> (),
+                })
+            },
+            ExContract(fc, _) ->
+                forEach(fc.fcEnsures, (ec: EnsuresClause) -> match @found {
+                    None -> match ec.ecBind {
+                        Some(bn) if (!strStartsWith(bn, "$ens_res$") && bn == word && ec.ecBindSpan.end > ec.ecBindSpan.start && off >= ec.ecBindSpan.start && off <= ec.ecBindSpan.end) ->
+                            found <- Some(MkLocalBind { lbName: bn, lbSpan: ec.ecBindSpan, lbScheme: ScmSlot }),
+                        _ -> (),
+                    },
+                    Some(_) -> (),
+                }),
+            _ -> (),
+        };
+        match @found {
+            Some(lb) -> Some(lb),
+            None -> match f.node {
+                ExMatch(_, _) -> None,
+                _ -> {
+                    eachChild(f, c -> match @found {
+                        None -> found <- findLocalDeclInForm(src, c, fileId, off, word),
+                        Some(_) -> (),
+                    });
+                    @found
+                },
+            },
+        }
+    }
+
+def findLocalDeclAtOffset(src: String, defs: List Def, fileId: Int, off: Int, word: String): Option LocalBind =
+    findMap(defs, (d: Def) ->
+        if (!spanContains(d.dpos, fileId, off)) None
+        else match d.item {
+            ItForm(f) -> {
+                let paramHit = match f.node {
+                    ExAbs(ps, _, body) -> {
+                        let rawStart = peelParamPatBodyStart(body);
+                        let headEnd = if (rawStart > d.dpos.start) rawStart else d.dpos.end;
+                        findMap(ps, (vd: VarDecl) ->
+                            if (!isSynthPatParamName(vd.vname) && vd.vname == word) {
+                                let bsp = locateBinderSpan(src, fileId, vd.vname, d.dpos.start, headEnd);
+                                if (off >= bsp.start && off <= bsp.end) Some(MkLocalBind { lbName: vd.vname, lbSpan: bsp, lbScheme: vd.vscm })
+                                else None
+                            } else None
+                        )
+                    },
+                    _ -> None,
+                };
+                match paramHit {
+                    Some(lb) -> Some(lb),
+                    None -> findLocalDeclInForm(src, f, fileId, off, word),
+                }
+            },
+            ItInstance(_, _, _, impls) ->
+                findMap(impls, (mi: MethodImpl) -> findLocalDeclInForm(src, mi.implBody, fileId, off, word)),
+            _ -> None,
+        }
+    )
+
+def makeDefTarget(files: Vec SourceFile, d: Def, kind: SymKind, name: String, qname: String, isType: Bool): SymTarget = {
+    let (canon, defSp) = match getSourceFileFromVec(files, d.dpos.fileId) {
+        Some(sf) -> {
+            let (ns, ne) = findIdentInSpan(sf.sfContent, name, d.dpos.start, d.dpos.end);
+            (loaderCanonicalPath(sf.sfPath), MkSpan { fileId: d.dpos.fileId, start: ns, end: ne })
+        },
+        None -> ("", d.dpos),
+    };
+    MkSymTarget {
+        stKind: kind,
+        stName: name,
+        stQName: qname,
+        stDeclCanon: canon,
+        stDeclDefStart: d.dpos.start,
+        stDeclDefEnd: d.dpos.end,
+        stDefSpan: defSp,
+        stRenameable: isUserSourceFile(files, d.dpos.fileId),
+        stIsType: isType,
+    }
+}
+
+def makeTopDefTarget(files: Vec SourceFile, d: Def, qname: String, isType: Bool): SymTarget =
+    makeDefTarget(files, d, SkTopDef, shortSymName(qname), qname, isType)
+
+def makeFieldTarget(files: Vec SourceFile, adtDef: Def, fieldName: String): SymTarget =
+    makeDefTarget(files, adtDef, SkField, fieldName, adtDef.ident, false)
+
+def makeLocalTarget(docCanon: String, lb: LocalBind): SymTarget = MkSymTarget {
+    stKind: SkLocal,
+    stName: lb.lbName,
+    stQName: "",
+    stDeclCanon: docCanon,
+    stDeclDefStart: lb.lbSpan.start,
+    stDeclDefEnd: lb.lbSpan.end,
+    stDefSpan: lb.lbSpan,
+    stRenameable: true,
+    stIsType: false,
+}
+
+def defIsTypeDecl(d: Def, qname: String): Bool =
+    if (d.ident != qname) false
+    else match d.item {
+        ItAlg(_, _) -> true,
+        ItAlias(_, _) -> true,
+        ItConcept(_, _, _, _) -> true,
+        _ -> false,
+    }
+
+def defHasStructField(d: Def, fieldName: String): Bool = match d.item {
+    ItAlg(_, vs) -> any(vs, (v: VariantDef) -> match v.vbody {
+        VarStruct(fds) -> any(fds, (fd: FieldDecl) -> match fd.fname {
+            Some(fn) -> fn == fieldName,
+            None -> false,
+        }),
+        _ -> false,
+    }),
+    _ -> false,
+}
+
+def findVariantExactQName(d: Def, word: String): Option String = match d.item {
+    ItAlg(_, vs) -> findMap(vs, (v: VariantDef) ->
+        if (v.vname == word || shortSymName(v.vname) == word) Some(v.vname) else None
+    ),
+    _ -> None,
+}
+
+def findMethodExactQName(d: Def, word: String): Option String = match d.item {
+    ItConcept(_, _, _, ms) -> findMap(ms, (m: MethodDecl) ->
+        if (m.mname == word || shortSymName(m.mname) == word) Some(m.mname) else None
+    ),
+    _ -> None,
+}
+
+def findPatTargetInPat(pat: Pattern, inf: InferOutput, off: Int, word: String): Option (Bool, String) = match pat {
+    PatCtor(qname, ps) ->
+        if (shortSymName(qname) == word) Some((false, qname))
+        else findMap(ps, p -> findPatTargetInPat(p, inf, off, word)),
+    PatStruct(qname, fs) -> {
+        let hit = findMap(fs, (entry: (String, Pattern, Span, Bool)) -> {
+            let (fn, p, fSp, _) = entry;
+            if (fn == word && fSp.end > fSp.start && off >= fSp.start && off <= fSp.end) {
+                mapOption(lookupAdtForCtor(inf, qname), adtName -> (true, adtName))
+            } else findPatTargetInPat(p, inf, off, word)
+        });
+        match hit {
+            Some(x) -> Some(x),
+            None -> if (shortSymName(qname) == word) Some((false, qname)) else None,
+        }
+    },
+    PatTuple(ps) -> findMap(ps, p -> findPatTargetInPat(p, inf, off, word)),
+    _ -> None,
+}
+
+pub def resolveTargetAtOffset(doc: DocState, off: Int): Option (SymTarget, Int, Int) =
+    match identAtOffset(doc.dsText, off) {
+        None -> None,
+        Some((word, ws, we)) ->
+            if (isSidraKeyword(word)) None
+            else match doc.dsInfer {
+                None -> None,
+                Some(inf) -> {
+                    let docCanon = loaderCanonicalPath(doc.dsPath);
+                    // 1. Check if cursor is directly on a local declaration binder (param / let / match pat var)
+                    match findLocalDeclAtOffset(doc.dsText, inf.defs, doc.dsFileId, off, word) {
+                        Some(lb) -> Some((makeLocalTarget(docCanon, lb), ws, we)),
+                        None -> {
+                            // 2. Check innermost expression form
+                            let byForm: Option SymTarget = match findInnermostFormInDefs(doc.dsText, inf.defs, doc.dsFileId, off) {
+                                Some(ff) -> match ff.ffForm.node {
+                                    ExVar(qname) -> match lookupLocalBind(ff.ffLocals, qname) {
+                                        Some(lb) -> Some(makeLocalTarget(docCanon, lb)),
+                                        None -> mapOption(lookupDefExact(inf.defs, qname), d -> makeTopDefTarget(doc.dsFiles, d, qname, defIsTypeDecl(d, qname))),
+                                    },
+                                    ExField(base, fname) if (fname == word) ->
+                                        match headTypeConName(schemeBody(base.ty)) {
+                                            Some(adtName) -> mapOption(lookupDefExact(inf.defs, adtName), adtDef -> makeFieldTarget(doc.dsFiles, adtDef, fname)),
+                                            None -> None,
+                                        },
+                                    ExStructInit(ctorQn, fields) ->
+                                        if (shortSymName(ctorQn) == word) {
+                                            mapOption(lookupDefExact(inf.defs, ctorQn), (d: Def) -> makeTopDefTarget(doc.dsFiles, d, ctorQn, defIsTypeDecl(d, ctorQn)))
+                                        } else if (any(fields, (entry: (String, Form)) -> { let (fn, _) = entry; fn == word })) {
+                                            match lookupAdtForCtor(inf, ctorQn) {
+                                                Some(adtName) -> mapOption(lookupDefExact(inf.defs, adtName), adtDef -> makeFieldTarget(doc.dsFiles, adtDef, word)),
+                                                None -> None,
+                                            }
+                                        } else None,
+                                    ExMatch(_, arms) ->
+                                        findMap(arms, (arm: MatchArm) -> match findPatTargetInPat(arm.pat, inf, off, word) {
+                                            Some((true, adtName)) -> mapOption(lookupDefExact(inf.defs, adtName), adtDef -> makeFieldTarget(doc.dsFiles, adtDef, word)),
+                                            Some((false, ctorQn)) -> mapOption(lookupDefExact(inf.defs, ctorQn), d -> makeTopDefTarget(doc.dsFiles, d, ctorQn, false)),
+                                            None -> None,
+                                        }),
+                                    _ -> mapOption(lookupLocalBind(ff.ffLocals, word), lb -> makeLocalTarget(docCanon, lb)),
+                                },
+                                None -> None,
+                            };
+                            match byForm {
+                                Some(t) -> Some((t, ws, we)),
+                                None -> {
+                                    // 3. Check enclosing top-level Def (data type, variant, struct field, concept, method, fn name)
+                                    let byDef: Option SymTarget = match lookupDefAtOffset(inf.defs, doc.dsFileId, off) {
+                                        Some(d) ->
+                                            if (shortSymName(d.ident) == word) {
+                                                Some(makeTopDefTarget(doc.dsFiles, d, d.ident, defIsTypeDecl(d, d.ident)))
+                                            } else {
+                                                match findVariantExactQName(d, word) {
+                                                    Some(vqn) -> Some(makeTopDefTarget(doc.dsFiles, d, vqn, false)),
+                                                    None -> match findMethodExactQName(d, word) {
+                                                        Some(mqn) -> Some(makeTopDefTarget(doc.dsFiles, d, mqn, false)),
+                                                        None -> if (defHasStructField(d, word)) {
+                                                            Some(makeFieldTarget(doc.dsFiles, d, word))
+                                                        } else None,
+                                                    },
+                                                }
+                                            },
+                                        None -> None,
+                                    };
+                                    match byDef {
+                                        Some(t) -> Some((t, ws, we)),
+                                        None -> match lookupDefLoose(inf.defs, word) {
+                                            Some(d) -> {
+                                                let qn =
+                                                    if (shortSymName(d.ident) == word) d.ident
+                                                    else match findVariantExactQName(d, word) {
+                                                        Some(vqn) -> vqn,
+                                                        None -> match findMethodExactQName(d, word) {
+                                                            Some(mqn) -> mqn,
+                                                            None -> d.ident,
+                                                        },
+                                                    };
+                                                Some((makeTopDefTarget(doc.dsFiles, d, qn, defIsTypeDecl(d, qn)), ws, we))
+                                            },
+                                            None -> None,
+                                        },
+                                    }
+                                },
+                            }
+                        },
+                    }
+                },
+            },
+    }
+
+def collectWorkspaceDocsForTarget(ss: ServerState, currentDoc: DocState, targetName: String, declCanon: String): List WorkspaceDoc = {
+    let seenCanon: Map String Bool = mapNew();
+    let docsRev: Cell (List WorkspaceDoc) = cell Nil;
+
+    // 1. Add all open documents (with live in-memory overlays)
+    forEach(@ss.ssOpenUris, u -> {
+        match mapGet(ss.ssDocs, u) {
+            Some(d) -> {
+                let c = loaderCanonicalPath(d.dsPath);
+                if (!mapContains(seenCanon, c)) {
+                    mapInsert(seenCanon, c, true);
+                    docsRev <- Cons(MkWorkspaceDoc {
+                        wdUri: d.dsUri,
+                        wdPath: d.dsPath,
+                        wdCanon: c,
+                        wdText: d.dsText,
+                        wdParsed: d.dsParsed,
+                        wdInfer: d.dsInfer,
+                        wdExports: d.dsExports,
+                        wdFiles: d.dsFiles,
+                        wdFileId: d.dsFileId,
+                    }, @docsRev)
+                }
+            },
+            None -> (),
+        }
+    });
+
+    // 2. Discover candidate .sdr files on disk in project / workspace / current dir
+    let candPaths: Cell (List String) = cell Nil;
+    if (strLen(declCanon) > 0 && fileExists(declCanon)) {
+        candPaths <- Cons(declCanon, @candPaths)
+    };
+    let searchRoot = match findProjectRoot(pathDirname(currentDoc.dsPath)) {
+        Some(pr) -> pr,
+        None -> match @ss.ssRootDir {
+            Some(rd) -> rd,
+            None -> pathDirname(currentDoc.dsPath),
+        },
+    };
+    if (strLen(searchRoot) > 0 && isDir(searchRoot)) {
+        collectWorkspaceSdrFiles(searchRoot, candPaths)
+    };
+
+    forEach(@candPaths, fp -> {
+        let c = loaderCanonicalPath(fp);
+        if (!mapContains(seenCanon, c)) {
+            mapInsert(seenCanon, c, true);
+            match readFile(fp) {
+                Ok(txt) ->
+                    if (strContains(txt, targetName)) {
+                        diagReset();
+                        let pfid = diagRegisterFile(fp, txt);
+                        let parsedOpt = match parseFileModuleInFile(txt, Nil, pfid) {
+                            Ok(fm) -> Some(fm),
+                            Err(_) -> None,
+                        };
+                        diagReset();
+                        let (rSpec, eSpecs) = resolveDocPkgSpecs(fp);
+                        let infOpt = match runFrontendCheck(fp, txt, rSpec, eSpecs) {
+                            Ok(inf) -> Some(inf),
+                            Err(_) -> None,
+                        };
+                        let fSnap = diagRegisteredFiles();
+                        let eSnap = loaderLastPublicExports();
+                        docsRev <- Cons(MkWorkspaceDoc {
+                            wdUri: resolveClientUriForPath(ss, fp),
+                            wdPath: fp,
+                            wdCanon: c,
+                            wdText: txt,
+                            wdParsed: parsedOpt,
+                            wdInfer: infOpt,
+                            wdExports: eSnap,
+                            wdFiles: fSnap,
+                            wdFileId: 1,
+                        }, @docsRev)
+                    },
+                Err(_) -> (),
+            }
+        }
+    });
+    listRev(@docsRev)
+}
+
+// Find what qualified name `target` has inside `wd`'s `InferOutput` by matching canonical declaration file + def span.
+def findTargetQNameInDoc(wd: WorkspaceDoc, target: SymTarget): Option String = match wd.wdInfer {
+    None -> None,
+    Some(inf) -> findMap(inf.defs, (d: Def) -> {
+        let matchesDecl = match getSourceFileFromVec(wd.wdFiles, d.dpos.fileId) {
+            Some(sf) ->
+                loaderCanonicalPath(sf.sfPath) == target.stDeclCanon
+                && d.dpos.start == target.stDeclDefStart
+                && d.dpos.end == target.stDeclDefEnd,
+            None -> false,
+        };
+        if (!matchesDecl) None
+        else match target.stKind {
+            SkField -> Some(d.ident),
+            SkTopDef ->
+                if (shortSymName(d.ident) == target.stName) Some(d.ident)
+                else match findVariantExactQName(d, target.stName) {
+                    Some(vqn) -> Some(vqn),
+                    None -> findMethodExactQName(d, target.stName),
+                },
+            SkLocal -> None,
+        }
+    }),
+}
+
+def pushOccOpt(seen: Map String Bool, outRev: Cell (List OccSpan), uri: String, text: String, s: Int, e: Int, repOpt: Option String): Void = {
+    if (e > s) {
+        let key = uri + "#" + intToStr(s) + ":" + intToStr(e);
+        if (!mapContains(seen, key)) {
+            mapInsert(seen, key, true);
+            outRev <- Cons(MkOccSpan { occUri: uri, occText: text, occStart: s, occEnd: e, occReplace: repOpt }, @outRev)
+        }
+    }
+}
+
+def pushOcc(seen: Map String Bool, outRev: Cell (List OccSpan), uri: String, text: String, s: Int, e: Int): Void =
+    pushOccOpt(seen, outRev, uri, text, s, e, None)
+
+def pushOccReplace(seen: Map String Bool, outRev: Cell (List OccSpan), uri: String, text: String, s: Int, e: Int, rep: String): Void =
+    pushOccOpt(seen, outRev, uri, text, s, e, Some(rep))
+
+def localsContainSpan(locals: List LocalBind, sp: Span): Bool =
+    any(locals, (lb: LocalBind) -> spanEq(lb.lbSpan, sp))
+
+// True if `name` is bound in `locals` strictly inside `targetDefSpan` (appears before `targetDefSpan` in the innermost-first list).
+def localsBindInsideTarget(locals: List LocalBind, name: String, targetDefSpan: Span): Bool = match locals {
+    Nil -> false,
+    Cons(lb, r) ->
+        if (spanEq(lb.lbSpan, targetDefSpan)) false
+        else if (lb.lbName == name) true
+        else localsBindInsideTarget(r, name, targetDefSpan),
+}
+
+def bindParamsForLocalOccs(
+    ps: List VarDecl,
+    uri: String,
+    src: String,
+    fileId: Int,
+    lo: Int,
+    hi: Int,
+    initLocals: List LocalBind,
+    targetDefSpan: Span,
+    includeDecl: Bool,
+    newNameOpt: Option String,
+    conflict: Cell (Option String),
+    seen: Map String Bool,
+    outRev: Cell (List OccSpan)
+): List LocalBind = {
+    let nextLocals = cell initLocals;
+    let targetInParams = cell false;
+    forEach(ps, (vd: VarDecl) -> if (!isSynthPatParamName(vd.vname)) {
+        let bsp = locateBinderSpan(src, fileId, vd.vname, lo, hi);
+        if (spanEq(bsp, targetDefSpan)) {
+            targetInParams <- true;
+            if (includeDecl) pushOcc(seen, outRev, uri, src, bsp.start, bsp.end)
+        };
+        nextLocals <- Cons(MkLocalBind { lbName: vd.vname, lbSpan: bsp, lbScheme: vd.vscm }, @nextLocals)
+    });
+    if (@targetInParams) {
+        forEach(newNameOpt, nn -> forEach(ps, (vd: VarDecl) -> if (!isSynthPatParamName(vd.vname)) {
+            let bsp = locateBinderSpan(src, fileId, vd.vname, lo, hi);
+            if (!spanEq(bsp, targetDefSpan) && vd.vname == nn) {
+                conflict <- Some("Duplicate parameter name '" + nn + "' in scope")
+            }
+        }))
+    };
+    @nextLocals
+}
+
+def collectLocalOccsInForm(
+    uri: String,
+    src: String,
+    f: Form,
+    fileId: Int,
+    locals: List LocalBind,
+    targetDefSpan: Span,
+    includeDecl: Bool,
+    newNameOpt: Option String,
+    conflict: Cell (Option String),
+    seen: Map String Bool,
+    outRev: Cell (List OccSpan)
+): Void = {
+    match f.node {
+        ExVar(name) ->
+            if (f.pos.fileId == fileId) {
+                match lookupLocalBind(locals, name) {
+                    Some(lb) if (spanEq(lb.lbSpan, targetDefSpan)) -> {
+                        forEach(newNameOpt, nn -> if (nn != name) {
+                            match lookupLocalBind(locals, nn) {
+                                Some(confLb) if (!spanEq(confLb.lbSpan, targetDefSpan)) ->
+                                    conflict <- Some("Renaming '" + name + "' to '" + nn + "' would be captured by an existing binding '" + nn + "'"),
+                                _ -> (),
+                            }
+                        });
+                        let (s, e) = findIdentInSpan(src, name, f.pos.start, f.pos.end);
+                        pushOcc(seen, outRev, uri, src, s, e)
+                    },
+                    _ -> forEach(newNameOpt, nn ->
+                        if (shortSymName(name) == nn && localsContainSpan(locals, targetDefSpan) && !localsBindInsideTarget(locals, nn, targetDefSpan)) {
+                            conflict <- Some("Renaming to '" + nn + "' would capture an existing reference to '" + nn + "'")
+                        }
+                    ),
+                }
+            },
+        ExAbs(ps, _, body) -> {
+            let rawStart = peelParamPatBodyStart(body);
+            let nextLocals =
+                if (f.pos.fileId == fileId && f.pos.start < rawStart)
+                    bindParamsForLocalOccs(ps, uri, src, fileId, f.pos.start, rawStart, locals, targetDefSpan, includeDecl, newNameOpt, conflict, seen, outRev)
+                else locals;
+            collectLocalOccsInForm(uri, src, body, fileId, nextLocals, targetDefSpan, includeDecl, newNameOpt, conflict, seen, outRev)
+        },
+        ExLet(vd, rhs, body) -> {
+            collectLocalOccsInForm(uri, src, rhs, fileId, locals, targetDefSpan, includeDecl, newNameOpt, conflict, seen, outRev);
+            let bindEnd = if (rhs.pos.start > f.pos.start) rhs.pos.start else f.pos.end;
+            let bsp = locateBinderSpan(src, fileId, vd.vname, f.pos.start, bindEnd);
+            if (includeDecl && spanEq(bsp, targetDefSpan)) {
+                pushOcc(seen, outRev, uri, src, bsp.start, bsp.end)
+            };
+            let nextLocals = Cons(MkLocalBind { lbName: vd.vname, lbSpan: bsp, lbScheme: vd.vscm }, locals);
+            collectLocalOccsInForm(uri, src, body, fileId, nextLocals, targetDefSpan, includeDecl, newNameOpt, conflict, seen, outRev)
+        },
+        ExMatch(scrut, arms) -> {
+            collectLocalOccsInForm(uri, src, scrut, fileId, locals, targetDefSpan, includeDecl, newNameOpt, conflict, seen, outRev);
+            forEach(arms, (arm: MatchArm) -> {
+                let patBinds: Cell (List (String, Span, Option String)) = cell Nil;
+                collectPatVarBinds(arm.pat, patBinds);
+                let armLocals = cell locals;
+                let targetInArm = cell false;
+                let armNewBinds: Cell (List LocalBind) = cell Nil;
+                forEach(listRev(@patBinds), (entry: (String, Span, Option String)) -> {
+                    let (vn, rawSp, shortFieldOpt) = entry;
+                    let bsp = if (rawSp.end > rawSp.start) rawSp else locateBinderSpan(src, fileId, vn, f.pos.start, f.pos.end);
+                    if (spanEq(bsp, targetDefSpan)) {
+                        targetInArm <- true;
+                        if (includeDecl) {
+                            match (shortFieldOpt, newNameOpt) {
+                                (Some(fname), Some(nn)) -> pushOccReplace(seen, outRev, uri, src, bsp.start, bsp.end, fname + ": " + nn),
+                                _ -> pushOcc(seen, outRev, uri, src, bsp.start, bsp.end),
+                            }
+                        }
+                    };
+                    let lb = MkLocalBind { lbName: vn, lbSpan: bsp, lbScheme: ScmSlot };
+                    armNewBinds <- Cons(lb, @armNewBinds);
+                    armLocals <- Cons(lb, @armLocals)
+                });
+                if (@targetInArm) {
+                    forEach(newNameOpt, nn -> forEach(@armNewBinds, (lb: LocalBind) ->
+                        if (!spanEq(lb.lbSpan, targetDefSpan) && lb.lbName == nn) {
+                            conflict <- Some("Duplicate pattern binding '" + nn + "' in match arm")
+                        }
+                    ))
+                };
+                let al = @armLocals;
+                forEach(arm.guard, g -> collectLocalOccsInForm(uri, src, g, fileId, al, targetDefSpan, includeDecl, newNameOpt, conflict, seen, outRev));
+                collectLocalOccsInForm(uri, src, arm.body, fileId, al, targetDefSpan, includeDecl, newNameOpt, conflict, seen, outRev)
+            })
+        },
+        ExContract(fc, b) -> {
+            forEach(contractNonEnsForms(fc, b), h -> collectLocalOccsInForm(uri, src, h, fileId, locals, targetDefSpan, includeDecl, newNameOpt, conflict, seen, outRev));
+            forEach(fc.fcEnsures, (ec: EnsuresClause) -> {
+                let elocals = match ec.ecBind {
+                    Some(bn) -> {
+                        let bsp = if (ec.ecBindSpan.end > ec.ecBindSpan.start) ec.ecBindSpan else ec.ecSpan;
+                        if (includeDecl && !strStartsWith(bn, "$ens_res$") && spanEq(bsp, targetDefSpan)) {
+                            pushOcc(seen, outRev, uri, src, bsp.start, bsp.end)
+                        };
+                        Cons(MkLocalBind { lbName: bn, lbSpan: bsp, lbScheme: ScmSlot }, locals)
+                    },
+                    None -> locals,
+                };
+                collectLocalOccsInForm(uri, src, ec.ecExpr, fileId, elocals, targetDefSpan, includeDecl, newNameOpt, conflict, seen, outRev)
+            })
+        },
+        _ -> eachChild(f, c -> collectLocalOccsInForm(uri, src, c, fileId, locals, targetDefSpan, includeDecl, newNameOpt, conflict, seen, outRev)),
+    }
+}
+
+def patContainsCtor(pat: Pattern, targetQn: String): Bool = match pat {
+    PatCtor(qn, ps) -> qn == targetQn || any(ps, p -> patContainsCtor(p, targetQn)),
+    PatStruct(qn, fs) -> qn == targetQn || any(fs, entry -> { let (_, p, _, _) = entry; patContainsCtor(p, targetQn) }),
+    PatTuple(ps) -> any(ps, p -> patContainsCtor(p, targetQn)),
+    _ -> false,
+}
+
+pub data RenameScope {
+    MkRenameScope {
+        rsExports: Map String NameInfo,
+        rsItems: List ModuleItem,
+        rsAllowUnaliased: Bool,
+        rsToks: Vec Token,
+    },
+}
+
+def dummyEofTok(): Token = MkToken { kind: TkEof, span: MkSpan { fileId: 0, start: 0, end: 0 }, hadNewline: false }
+
+def resolveModAliasInItems(items: List ModuleItem, qual: String): String =
+    match resolveImportedAliasModKey(items, qual) {
+        Some(k) -> k,
+        None -> qual,
+    }
+
+def findTokIdxForSpanLastIdent(toks: Vec Token, lo: Int, hi: Int): Int = {
+    let n = vecLen(toks);
+    let d = dummyEofTok();
+    let i = cell 0;
+    let found = cell (-1);
+    while (@i < n) {
+        let tok = vecGetOr(toks, @i, d);
+        if (tok.span.start >= hi) {
+            i <- n
+        } else {
+            if (tok.span.start >= lo && tok.span.end <= hi) {
+                match tok.kind {
+                    TkIdent(_) -> found <- @i,
+                    _ -> (),
+                }
+            };
+            i <- @i + 1
+        }
+    };
+    @found
+}
+
+def findTokIdxForStructCtor(toks: Vec Token, lo: Int, hi: Int): Int = {
+    let n = vecLen(toks);
+    let d = dummyEofTok();
+    let i = cell 0;
+    let found = cell (-1);
+    while (@i < n) {
+        let tok = vecGetOr(toks, @i, d);
+        if (tok.span.start >= hi) {
+            i <- n
+        } else if (tok.span.start >= lo && tok.span.end <= hi) {
+            match tok.kind {
+                TkLBrace -> i <- n,
+                TkIdent(_) -> {
+                    found <- @i;
+                    i <- @i + 1
+                },
+                _ -> i <- @i + 1,
+            }
+        } else i <- @i + 1
+    };
+    @found
+}
+
+def findAllIdentTokIndicesInSpan(toks: Vec Token, ident: String, lo: Int, hi: Int): List Int = {
+    let n = vecLen(toks);
+    let d = dummyEofTok();
+    let i = cell 0;
+    let outRev: Cell (List Int) = cell Nil;
+    while (@i < n) {
+        let idx = @i;
+        let tok = vecGetOr(toks, idx, d);
+        if (tok.span.start >= hi) {
+            i <- n
+        } else {
+            if (tok.span.start >= lo && tok.span.end <= hi) {
+                match tok.kind {
+                    TkIdent(nm) if (nm == ident) -> {
+                        let followedByDot = if (idx + 1 < n) {
+                            match vecGetOr(toks, idx + 1, d).kind { TkDot -> true, _ -> false }
+                        } else false;
+                        if (!followedByDot) outRev <- Cons(idx, @outRev)
+                    },
+                    _ -> (),
+                }
+            };
+            i <- idx + 1
+        }
+    };
+    listRev(@outRev)
+}
+
+def findTypeTokIndicesInSigHeader(toks: Vec Token, ident: String, lo: Int, hi: Int): List Int = {
+    let n = vecLen(toks);
+    let d = dummyEofTok();
+    let i = cell 0;
+    let inType = cell false;
+    let inParamList = cell false;
+    let parenDepth = cell 0;
+    let outRev: Cell (List Int) = cell Nil;
+    while (@i < n) {
+        let idx = @i;
+        let tok = vecGetOr(toks, idx, d);
+        if (tok.span.start >= hi) {
+            i <- n
+        } else {
+            if (tok.span.start >= lo && tok.span.end <= hi) {
+                match tok.kind {
+                    TkDef -> {
+                        inType <- false;
+                        inParamList <- false;
+                        parenDepth <- 0
+                    },
+                    TkLParen -> {
+                        if (@parenDepth == 0 && !@inType) {
+                            inParamList <- true;
+                            parenDepth <- 1;
+                            inType <- false
+                        } else parenDepth <- @parenDepth + 1
+                    },
+                    TkRParen -> {
+                        if (@inParamList && @parenDepth == 1) {
+                            inParamList <- false;
+                            parenDepth <- 0;
+                            inType <- false
+                        } else if (@parenDepth > 0) {
+                            parenDepth <- @parenDepth - 1
+                        }
+                    },
+                    TkComma -> {
+                        if (@inParamList && @parenDepth == 1) {
+                            inType <- false
+                        }
+                    },
+                    TkSym(sym) -> {
+                        if (sym == ":") inType <- true
+                        else if (sym == "=" && @parenDepth == 0) inType <- false
+
+                    },
+                    TkIdent(nm) if (nm == ident && @inType) -> {
+                        let followedByDot = if (idx + 1 < n) {
+                            match vecGetOr(toks, idx + 1, d).kind { TkDot -> true, _ -> false }
+                        } else false;
+                        if (!followedByDot) outRev <- Cons(idx, @outRev)
+                    },
+                    _ -> (),
+                }
+            };
+            i <- idx + 1
+        }
+    };
+    listRev(@outRev)
+}
+
+def findTypeTokIndicesInTypeDecl(toks: Vec Token, ident: String, lo: Int, hi: Int): List Int = {
+    let n = vecLen(toks);
+    let d = dummyEofTok();
+    let i = cell 0;
+    let outRev: Cell (List Int) = cell Nil;
+    while (@i < n) {
+        let idx = @i;
+        let tok = vecGetOr(toks, idx, d);
+        if (tok.span.start >= hi) {
+            i <- n
+        } else {
+            if (tok.span.start >= lo && tok.span.end <= hi) {
+                match tok.kind {
+                    TkIdent(nm) if (nm == ident) -> {
+                        let followedByDotOrColon = if (idx + 1 < n) {
+                            match vecGetOr(toks, idx + 1, d).kind {
+                                TkDot -> true,
+                                TkSym(s) if (s == ":") -> true,
+                                _ -> false,
+                            }
+                        } else false;
+                        let precededByDef = if (idx > 0) {
+                            match vecGetOr(toks, idx - 1, d).kind { TkDef -> true, _ -> false }
+                        } else false;
+                        if (!followedByDotOrColon && !precededByDef) outRev <- Cons(idx, @outRev)
+                    },
+                    _ -> (),
+                }
+            };
+            i <- idx + 1
+        }
+    };
+    listRev(@outRev)
+}
+
+def collectPatFieldOccsFromAst(
+    pat: Pattern,
+    uri: String,
+    src: String,
+    fileId: Int,
+    inf: InferOutput,
+    targetField: String,
+    targetAdtQn: String,
+    newNameOpt: Option String,
+    seen: Map String Bool,
+    outRev: Cell (List OccSpan)
+): Void = match pat {
+    PatTuple(ps) -> forEach(ps, p -> collectPatFieldOccsFromAst(p, uri, src, fileId, inf, targetField, targetAdtQn, newNameOpt, seen, outRev)),
+    PatCtor(_, ps) -> forEach(ps, p -> collectPatFieldOccsFromAst(p, uri, src, fileId, inf, targetField, targetAdtQn, newNameOpt, seen, outRev)),
+    PatStruct(ctorQn, fs) -> {
+        let matchesAdt = match lookupAdtForCtor(inf, ctorQn) {
+            Some(an) -> an == targetAdtQn,
+            None -> false,
+        };
+        forEach(fs, (entry: (String, Pattern, Span, Bool)) -> {
+            let (fname, subPat, fSp, isShort) = entry;
+            if (matchesAdt && fname == targetField && fSp.fileId == fileId && fSp.end > fSp.start) {
+                if (isShort) {
+                    match newNameOpt {
+                        Some(nn) -> pushOccReplace(seen, outRev, uri, src, fSp.start, fSp.end, nn + ": " + fname),
+                        None -> pushOcc(seen, outRev, uri, src, fSp.start, fSp.end),
+                    }
+                } else {
+                    pushOcc(seen, outRev, uri, src, fSp.start, fSp.end)
+                }
+            };
+            if (!isShort) {
+                collectPatFieldOccsFromAst(subPat, uri, src, fileId, inf, targetField, targetAdtQn, newNameOpt, seen, outRev)
+            }
+        })
+    },
+    _ -> (),
+}
+
+def extractQualBeforeTokIdx(toks: Vec Token, idx: Int): Option String = {
+    let d = dummyEofTok();
+    let j = cell (idx - 1);
+    let segs: Cell (List String) = cell Nil;
+    let sawDot = cell false;
+    let done = cell false;
+    while (!@done && @j >= 1) {
+        let cur = @j;
+        let isDot = match vecGetOr(toks, cur, d).kind { TkDot -> true, _ -> false };
+        if (isDot) {
+            match vecGetOr(toks, cur - 1, d).kind {
+                TkIdent(seg) -> {
+                    sawDot <- true;
+                    segs <- Cons(seg, @segs);
+                    j <- cur - 2
+                },
+                _ -> done <- true,
+            }
+        } else done <- true
+    };
+    if (@sawDot) {
+        match @segs {
+            Nil -> None,
+            ss -> Some(strJoin(ss, ".")),
+        }
+    } else None
+}
+
+def allowTokIdxRename(rscope: RenameScope, idx: Int, origName: String, targetQn: String, forRename: Bool): Bool =
+    if (!forRename) true
+    else match extractQualBeforeTokIdx(rscope.rsToks, idx) {
+        Some(qual) -> {
+            let canonMod = resolveModAliasInItems(rscope.rsItems, qual);
+            modExportsTargetAsOrigName(rscope.rsExports, canonMod, origName, targetQn)
+        },
+        None -> rscope.rsAllowUnaliased,
+    }
+
+def findEnclosingScopeItems(items: List ModuleItem, posStart: Int, posEnd: Int): List ModuleItem =
+    items
+
+def scopeContainsDeclSpan(items: List ModuleItem, declStart: Int, declEnd: Int): Bool =
+    any(items, item -> match item {
+        ModDef(_, d) -> d.dpos.start == declStart && d.dpos.end == declEnd,
+        _ -> false,
+    })
+
+def collectTopDefOccsInForm(
+    uri: String,
+    src: String,
+    inf: InferOutput,
+    f: Form,
+    fileId: Int,
+    locals: List LocalBind,
+    rscope: RenameScope,
+    target: SymTarget,
+    targetQn: String,
+    newNameOpt: Option String,
+    conflict: Cell (Option String),
+    seen: Map String Bool,
+    outRev: Cell (List OccSpan)
+): Void = {
+    let forRename = match newNameOpt { Some(_) -> true, None -> false };
+    match f.node {
+        ExVar(qn) ->
+            if (f.pos.fileId == fileId) {
+                match target.stKind {
+                    SkTopDef if (qn == targetQn) -> {
+                        let shadowed = match lookupLocalBind(locals, qn) { Some(_) -> true, None -> false };
+                        if (!shadowed) {
+                            let tidx = findTokIdxForSpanLastIdent(rscope.rsToks, f.pos.start, f.pos.end);
+                            if (tidx >= 0) {
+                                let tok = vecGetOr(rscope.rsToks, tidx, dummyEofTok());
+                                let exactNameMatch = match tok.kind { TkIdent(nm) -> nm == target.stName, _ -> false };
+                                if (exactNameMatch) {
+                                    if (allowTokIdxRename(rscope, tidx, target.stName, targetQn, forRename)) {
+                                        forEach(newNameOpt, nn -> if (nn != target.stName) {
+                                            forEach(lookupLocalBind(locals, nn), _ ->
+                                                conflict <- Some("Renaming '" + target.stName + "' to '" + nn + "' would be shadowed by a local binding")
+                                            )
+                                        });
+                                        pushOcc(seen, outRev, uri, src, tok.span.start, tok.span.end)
+                                    }
+                                } else if (!forRename) {
+                                    // Explicit local alias usage (e.g. `loadA` from `use a.{load as loadA}`):
+                                    // include in Find All References, but do not overwrite alias during rename.
+                                    pushOcc(seen, outRev, uri, src, tok.span.start, tok.span.end)
+                                }
+                            }
+                        }
+                    },
+                    _ -> (),
+                }
+            },
+        ExField(base, fname) -> {
+            collectTopDefOccsInForm(uri, src, inf, base, fileId, locals, rscope, target, targetQn, newNameOpt, conflict, seen, outRev);
+            if (f.pos.fileId == fileId) {
+                match target.stKind {
+                    SkField if (fname == target.stName) ->
+                        match headTypeConName(schemeBody(base.ty)) {
+                            Some(an) if (an == targetQn) -> {
+                                let lo = if (base.pos.end >= f.pos.start) base.pos.end else f.pos.start;
+                                let (s, e) = findIdentInSpan(src, fname, lo, f.pos.end);
+                                pushOcc(seen, outRev, uri, src, s, e)
+                            },
+                            _ -> (),
+                        },
+                    _ -> (),
+                }
+            }
+        },
+        ExStructInit(ctorQn, fields) -> {
+            if (f.pos.fileId == fileId) {
+                match target.stKind {
+                    SkTopDef if (ctorQn == targetQn) -> {
+                        let tidx = findTokIdxForStructCtor(rscope.rsToks, f.pos.start, f.pos.end);
+                        if (tidx >= 0) {
+                            let tok = vecGetOr(rscope.rsToks, tidx, dummyEofTok());
+                            let exactNameMatch = match tok.kind { TkIdent(nm) -> nm == target.stName, _ -> false };
+                            if (exactNameMatch) {
+                                if (allowTokIdxRename(rscope, tidx, target.stName, targetQn, forRename)) {
+                                    pushOcc(seen, outRev, uri, src, tok.span.start, tok.span.end)
+                                }
+                            } else if (!forRename) {
+                                pushOcc(seen, outRev, uri, src, tok.span.start, tok.span.end)
+                            }
+                        }
+                    },
+                    SkField -> {
+                        let matchAdt = match lookupAdtForCtor(inf, ctorQn) {
+                            Some(an) -> an == targetQn,
+                            None -> false,
+                        };
+                        if (matchAdt) {
+                            let prevEnd = cell f.pos.start;
+                            forEach(fields, (entry: (String, Form)) -> {
+                                let (fn, fv) = entry;
+                                if (fn == target.stName) {
+                                    let hi = if (fv.pos.start > @prevEnd) fv.pos.start else f.pos.end;
+                                    let (s, e) = findIdentInSpan(src, fn, @prevEnd, hi);
+                                    pushOcc(seen, outRev, uri, src, s, e)
+                                };
+                                if (fv.pos.end > @prevEnd) prevEnd <- fv.pos.end
+                            })
+                        }
+                    },
+                    _ -> (),
+                }
+            };
+            forEach(fields, entry -> {
+                let (_, fv) = entry;
+                collectTopDefOccsInForm(uri, src, inf, fv, fileId, locals, rscope, target, targetQn, newNameOpt, conflict, seen, outRev)
+            })
+        },
+        ExAbs(ps, _, body) -> {
+            let nextLocals = cell locals;
+            forEach(ps, (vd: VarDecl) ->
+                nextLocals <- Cons(MkLocalBind { lbName: vd.vname, lbSpan: f.pos, lbScheme: vd.vscm }, @nextLocals)
+            );
+            collectTopDefOccsInForm(uri, src, inf, body, fileId, @nextLocals, rscope, target, targetQn, newNameOpt, conflict, seen, outRev)
+        },
+        ExLet(vd, rhs, body) -> {
+            collectTopDefOccsInForm(uri, src, inf, rhs, fileId, locals, rscope, target, targetQn, newNameOpt, conflict, seen, outRev);
+            let nextLocals = Cons(MkLocalBind { lbName: vd.vname, lbSpan: f.pos, lbScheme: vd.vscm }, locals);
+            collectTopDefOccsInForm(uri, src, inf, body, fileId, nextLocals, rscope, target, targetQn, newNameOpt, conflict, seen, outRev)
+        },
+        ExMatch(scrut, arms) -> {
+            let isParamPatMatch = match scrut.node {
+                ExVar(sn) -> isSynthPatParamName(sn),
+                _ -> false,
+            };
+            if (!isParamPatMatch) {
+                collectTopDefOccsInForm(uri, src, inf, scrut, fileId, locals, rscope, target, targetQn, newNameOpt, conflict, seen, outRev)
+            };
+            let prevArmEnd = cell (
+                if (isParamPatMatch) scrut.pos.start
+                else if (scrut.pos.end > f.pos.start) scrut.pos.end
+                else f.pos.start
+            );
+            forEach(arms, (arm: MatchArm) -> {
+                let patLo = @prevArmEnd;
+                let patHi =
+                    if (isParamPatMatch) scrut.pos.end
+                    else if (arm.body.pos.start > patLo) arm.body.pos.start
+                    else f.pos.end;
+                if (f.pos.fileId == fileId) {
+                    match target.stKind {
+                        SkTopDef if (patHi > patLo && patContainsCtor(arm.pat, targetQn)) ->
+                            forEach(findAllIdentTokIndicesInSpan(rscope.rsToks, target.stName, patLo, patHi), tidx ->
+                                if (allowTokIdxRename(rscope, tidx, target.stName, targetQn, forRename)) {
+                                    let tok = vecGetOr(rscope.rsToks, tidx, dummyEofTok());
+                                    pushOcc(seen, outRev, uri, src, tok.span.start, tok.span.end)
+                                }
+                            ),
+                        SkField ->
+                            collectPatFieldOccsFromAst(arm.pat, uri, src, fileId, inf, target.stName, targetQn, newNameOpt, seen, outRev),
+                        _ -> (),
+                    }
+                };
+                let armLocals = cell locals;
+                forEach(patBoundNames(arm.pat, Nil), vn ->
+                    armLocals <- Cons(MkLocalBind { lbName: vn, lbSpan: f.pos, lbScheme: ScmSlot }, @armLocals)
+                );
+                let al = @armLocals;
+                forEach(arm.guard, g -> collectTopDefOccsInForm(uri, src, inf, g, fileId, al, rscope, target, targetQn, newNameOpt, conflict, seen, outRev));
+                collectTopDefOccsInForm(uri, src, inf, arm.body, fileId, al, rscope, target, targetQn, newNameOpt, conflict, seen, outRev);
+                if (arm.body.pos.end > @prevArmEnd) prevArmEnd <- arm.body.pos.end
+            })
+        },
+        ExContract(fc, b) -> {
+            forEach(contractNonEnsForms(fc, b), h -> collectTopDefOccsInForm(uri, src, inf, h, fileId, locals, rscope, target, targetQn, newNameOpt, conflict, seen, outRev));
+            forEach(fc.fcEnsures, (ec: EnsuresClause) -> {
+                let elocals = match ec.ecBind {
+                    Some(bn) -> {
+                        let bsp = if (ec.ecBindSpan.end > ec.ecBindSpan.start) ec.ecBindSpan else ec.ecSpan;
+                        Cons(MkLocalBind { lbName: bn, lbSpan: bsp, lbScheme: ScmSlot }, locals)
+                    },
+                    None -> locals,
+                };
+                collectTopDefOccsInForm(uri, src, inf, ec.ecExpr, fileId, elocals, rscope, target, targetQn, newNameOpt, conflict, seen, outRev)
+            })
+        },
+        _ -> eachChild(f, c -> collectTopDefOccsInForm(uri, src, inf, c, fileId, locals, rscope, target, targetQn, newNameOpt, conflict, seen, outRev)),
+    }
+}
+
+def qnameModulePrefix(qn: String): String = {
+    let n = strLen(qn);
+    let lastDot = cell (-1);
+    let i = cell 0;
+    while (@i < n) {
+        if (strByteAt(qn, @i) == 46) lastDot <- @i;
+        i <- @i + 1
+    };
+    let ld = @lastDot;
+    if (ld > 0) strSlice(qn, 0, ld) else ""
+}
+
+def exportResolvesToTarget(exports: Map String NameInfo, exportKey: String, targetQn: String): Bool =
+    match mapGet(exports, exportKey) {
+        Some(info) -> !info.viaExplicitAlias && info.qualifiedName == targetQn,
+        None -> false,
+    }
+
+// True iff `modKey` exports `origName` resolving to `targetQn` (either directly or via
+// unaliased `pub use` / `pub open` re-export). Stops at any explicit `pub use ... as alias`
+// anywhere in the chain, even when `alias == origName`.
+def modExportsTargetAsOrigName(exports: Map String NameInfo, modKey: String, origName: String, targetQn: String): Bool = {
+    let targetMod = qnameModulePrefix(targetQn);
+    (strLen(targetMod) > 0 && modKey == targetMod)
+    || exportResolvesToTarget(exports, modKey + "." + origName, targetQn)
+}
+
+def collectUseImportOccsInItems(
+    wd: WorkspaceDoc,
+    items: List ModuleItem,
+    target: SymTarget,
+    targetQn: String,
+    seen: Map String Bool,
+    outRev: Cell (List OccSpan)
+): Void = {
+    let checkUsePath = (segs: List String, sp: Span) -> {
+        let full = strJoin(segs, ".");
+        if (shortSymName(full) == target.stName && modExportsTargetAsOrigName(wd.wdExports, qnameModulePrefix(full), target.stName, targetQn)) {
+            pushOcc(seen, outRev, wd.wdUri, wd.wdText, sp.start, sp.end)
+        }
+    };
+    forEach(items, item -> match item {
+        ModUse(_, u) -> match u {
+            UseSingle(segs, sp) -> checkUsePath(segs, sp),
+            UseAlias(segs, _, sp) -> checkUsePath(segs, sp),
+            UseMulti(modSegs, specs) ->
+                if (modExportsTargetAsOrigName(wd.wdExports, strJoin(modSegs, "."), target.stName, targetQn)) {
+                    forEach(specs, (sp: UseSpec) ->
+                        if (sp.orig == target.stName) pushOcc(seen, outRev, wd.wdUri, wd.wdText, sp.origSpan.start, sp.origSpan.end)
+                    )
+                },
+            UseGlob(_) -> (),
+        },
+        _ -> (),
+    })
+}
+
+def collectUseImportOccs(
+    wd: WorkspaceDoc,
+    target: SymTarget,
+    targetQn: String,
+    seen: Map String Bool,
+    outRev: Cell (List OccSpan)
+): Void = forEach(wd.wdParsed, fm -> collectUseImportOccsInItems(wd, fm.items, target, targetQn, seen, outRev))
+
+def inferModuleExportsName(inf: InferOutput, exports: Map String NameInfo, modKey: String, symName: String): Bool = {
+    let want = modKey + "." + symName;
+    if (mapContains(exports, want)) true
+    else if (any(inf.defs, (d: Def) -> isPublicVis(d.vis) && (d.ident == want || defHasVariant(d, want) || defHasMethod(d, want)))) true
+    else match builtinModuleSource(modKey) {
+        Some(msrc) if (strContains(msrc, symName)) -> match parseFileModuleInFile(msrc, Nil, 0) {
+            Ok(fm) -> moduleItemsExportName(fm.items, symName),
+            Err(_) -> false,
+        },
+        _ -> false,
+    }
+}
+
+def moduleHasBindingNamed(inf: InferOutput, exports: Map String NameInfo, items: List ModuleItem, name: String, skipDefStart: Int, skipDefEnd: Int): Bool =
+    any(items, item -> match item {
+        ModDef(_, d) -> d.ident == name || defHasVariant(d, name) || defHasMethod(d, name),
+        ModUse(_, u) -> match u {
+            UseSingle(segs, _) -> shortSymName(strJoin(segs, ".")) == name,
+            UseAlias(_, al, _) -> al == name,
+            UseMulti(_, specs) -> any(specs, (sp: UseSpec) -> useSpecLocalName(sp) == name),
+            UseGlob(segs) -> inferModuleExportsName(inf, exports, strJoin(segs, "."), name),
+        },
+        _ -> false,
+    })
+
+def docImportsTargetUnaliased(exports: Map String NameInfo, items: List ModuleItem, targetQn: String, origName: String): Bool =
+    any(items, item -> match item {
+        ModUse(_, u) -> match u {
+            UseSingle(segs, _) -> {
+                let full = strJoin(segs, ".");
+                shortSymName(full) == origName && modExportsTargetAsOrigName(exports, qnameModulePrefix(full), origName, targetQn)
+            },
+            UseGlob(segs) -> modExportsTargetAsOrigName(exports, strJoin(segs, "."), origName, targetQn),
+            UseMulti(modSegs, specs) ->
+                modExportsTargetAsOrigName(exports, strJoin(modSegs, "."), origName, targetQn)
+                && any(specs, (sp: UseSpec) -> sp.orig == origName && match sp.alias { None -> true, Some(_) -> false }),
+            _ -> false,
+        },
+        _ -> false,
+    })
+
+def checkScopeUnaliasedImportConflict(inf: InferOutput, exports: Map String NameInfo, items: List ModuleItem, targetQn: String, origName: String, newName: String): Bool =
+    docImportsTargetUnaliased(exports, items, targetQn, origName) && moduleHasBindingNamed(inf, exports, items, newName, -1, -1)
+
+def emitAllowedOccs(
+    occs: List Int, rscope: RenameScope, symName: String, targetQn: String, forRename: Bool,
+    uri: String, src: String, seen: Map String Bool, outRev: Cell (List OccSpan)
+): Void = forEach(occs, tidx ->
+    if (allowTokIdxRename(rscope, tidx, symName, targetQn, forRename)) {
+        let tok = vecGetOr(rscope.rsToks, tidx, dummyEofTok());
+        pushOcc(seen, outRev, uri, src, tok.span.start, tok.span.end)
+    }
+)
+
+def collectTypeAnnotOccsInForm(
+    uri: String, src: String, f: Form, fileId: Int, rscope: RenameScope,
+    typeName: String, targetQn: String, forRename: Bool,
+    seen: Map String Bool, outRev: Cell (List OccSpan)
+): Void =
+    if (f.pos.fileId == fileId) {
+        match f.node {
+            ExLet(vd, rhs, _) -> {
+                let bindEnd = if (rhs.pos.start > f.pos.start) rhs.pos.start else f.pos.end;
+                let (_, be) = findIdentInSpan(src, vd.vname, f.pos.start, bindEnd);
+                if (be > f.pos.start && hasColonBeforeEq(src, be, bindEnd)) {
+                    emitAllowedOccs(findAllIdentTokIndicesInSpan(rscope.rsToks, typeName, be, bindEnd), rscope, typeName, targetQn, forRename, uri, src, seen, outRev)
+                }
+            },
+            ExAbs(_, _, body) ->
+                if (body.pos.start > f.pos.start) {
+                    emitAllowedOccs(findTypeTokIndicesInSigHeader(rscope.rsToks, typeName, f.pos.start, body.pos.start), rscope, typeName, targetQn, forRename, uri, src, seen, outRev)
+                },
+            _ -> (),
+        };
+        eachChild(f, c -> collectTypeAnnotOccsInForm(uri, src, c, fileId, rscope, typeName, targetQn, forRename, seen, outRev))
+    }
+
+def collectTypeOccsInDef(
+    wd: WorkspaceDoc, d: Def, rscope: RenameScope, target: SymTarget, targetQn: String,
+    includeDecl: Bool, forRename: Bool,
+    seen: Map String Bool, outRev: Cell (List OccSpan)
+): Void = {
+    let isDeclSelf = wd.wdCanon == target.stDeclCanon && d.dpos.start == target.stDeclDefStart && d.dpos.end == target.stDeclDefEnd;
+    let (declS, declE) = if (isDeclSelf) findIdentInSpan(wd.wdText, target.stName, d.dpos.start, d.dpos.end) else (-1, -1);
+    match d.item {
+        ItForm(f) -> {
+            let bodyStart = match f.node {
+                ExAbs(_, _, body) -> {
+                    let rawStart = peelParamPatBodyStart(body);
+                    if (rawStart > d.dpos.start) rawStart else d.dpos.end
+                },
+                _ -> if (f.pos.start > d.dpos.start) f.pos.start else d.dpos.end,
+            };
+            emitAllowedOccs(findTypeTokIndicesInSigHeader(rscope.rsToks, target.stName, d.dpos.start, bodyStart), rscope, target.stName, targetQn, forRename, wd.wdUri, wd.wdText, seen, outRev);
+            collectTypeAnnotOccsInForm(wd.wdUri, wd.wdText, f, wd.wdFileId, rscope, target.stName, targetQn, forRename, seen, outRev)
+        },
+        ItInstance(_, _, _, impls) -> {
+            let headEnd = match strIndexOfByte(wd.wdText, 123, d.dpos.start) {
+                Some(ob) if (ob < d.dpos.end) -> ob,
+                _ -> d.dpos.end,
+            };
+            emitAllowedOccs(findAllIdentTokIndicesInSpan(rscope.rsToks, target.stName, d.dpos.start, headEnd), rscope, target.stName, targetQn, forRename, wd.wdUri, wd.wdText, seen, outRev);
+            forEach(impls, (mi: MethodImpl) ->
+                collectTypeAnnotOccsInForm(wd.wdUri, wd.wdText, mi.implBody, wd.wdFileId, rscope, target.stName, targetQn, forRename, seen, outRev)
+            )
+        },
+        _ -> {
+            let occs = findTypeTokIndicesInTypeDecl(rscope.rsToks, target.stName, d.dpos.start, d.dpos.end);
+            forEach(occs, tidx -> {
+                let tok = vecGetOr(rscope.rsToks, tidx, dummyEofTok());
+                let isHeaderToken = isDeclSelf && tok.span.start == declS && tok.span.end == declE;
+                if ((!isHeaderToken || includeDecl) && (isHeaderToken || allowTokIdxRename(rscope, tidx, target.stName, targetQn, forRename))) {
+                    pushOcc(seen, outRev, wd.wdUri, wd.wdText, tok.span.start, tok.span.end)
+                }
+            })
+        },
+    }
+}
+
+pub def collectSymbolOccurrences(
+    ss: ServerState,
+    currentDoc: DocState,
+    target: SymTarget,
+    includeDecl: Bool,
+    newNameOpt: Option String,
+    conflict: Cell (Option String)
+): List OccSpan = {
+    let seen: Map String Bool = mapNew();
+    let outRev: Cell (List OccSpan) = cell Nil;
+    match target.stKind {
+        SkLocal -> match currentDoc.dsInfer {
+            None -> Nil,
+            Some(inf) -> {
+                forEach(inf.defs, (d: Def) -> {
+                    if (d.dpos.fileId == currentDoc.dsFileId) {
+                        match d.item {
+                            ItForm(f) -> {
+                                let defLocals: List LocalBind = match f.node {
+                                    ExAbs(ps, _, body) -> {
+                                        let rawStart = peelParamPatBodyStart(body);
+                                        let headEnd = if (rawStart > d.dpos.start) rawStart else d.dpos.end;
+                                        bindParamsForLocalOccs(ps, currentDoc.dsUri, currentDoc.dsText, currentDoc.dsFileId, d.dpos.start, headEnd, Nil, target.stDefSpan, includeDecl, newNameOpt, conflict, seen, outRev)
+                                    },
+                                    _ -> Nil,
+                                };
+                                collectLocalOccsInForm(currentDoc.dsUri, currentDoc.dsText, f, currentDoc.dsFileId, defLocals, target.stDefSpan, includeDecl, newNameOpt, conflict, seen, outRev)
+                            },
+                            ItInstance(_, _, _, impls) ->
+                                forEach(impls, (mi: MethodImpl) ->
+                                    collectLocalOccsInForm(currentDoc.dsUri, currentDoc.dsText, mi.implBody, currentDoc.dsFileId, Nil, target.stDefSpan, includeDecl, newNameOpt, conflict, seen, outRev)
+                                ),
+                            _ -> (),
+                        }
+                    }
+                });
+                listRev(@outRev)
+            },
+        },
+        _ -> {
+            let wDocs = collectWorkspaceDocsForTarget(ss, currentDoc, target.stName, target.stDeclCanon);
+            forEach(wDocs, (wd: WorkspaceDoc) -> {
+                match (wd.wdInfer, findTargetQNameInDoc(wd, target)) {
+                    (Some(inf), Some(targetQn)) -> {
+                        // Check for top-level / field name collision when renaming
+                        match newNameOpt {
+                            Some(nn) if (nn != target.stName) -> match target.stKind {
+                                SkTopDef -> match wd.wdParsed {
+                                    Some(fm) ->
+                                        if (wd.wdCanon == target.stDeclCanon) {
+                                            if (moduleHasBindingNamed(inf, wd.wdExports, fm.items, nn, target.stDeclDefStart, target.stDeclDefEnd)) {
+                                                conflict <- Some("Symbol '" + nn + "' already exists in this module")
+                                            }
+                                        } else if (checkScopeUnaliasedImportConflict(inf, wd.wdExports, fm.items, targetQn, target.stName, nn)) {
+                                            conflict <- Some("Renaming to '" + nn + "' conflicts with an existing binding in '" + wd.wdPath + "'")
+                                        },
+                                    None -> (),
+                                },
+                                SkField if (wd.wdCanon == target.stDeclCanon) ->
+                                    match lookupDefExact(inf.defs, targetQn) {
+                                        Some(adtDef) if (defHasStructField(adtDef, nn)) ->
+                                            conflict <- Some("Field '" + nn + "' already exists on type '" + shortSymName(targetQn) + "'"),
+                                        _ -> (),
+                                    },
+                                _ -> (),
+                            },
+                            _ -> (),
+                        };
+
+                        // Declaration site in declaring file
+                        if (includeDecl && wd.wdCanon == target.stDeclCanon) {
+                            let (ds, de) = findIdentInSpan(wd.wdText, target.stName, target.stDeclDefStart, target.stDeclDefEnd);
+                            pushOcc(seen, outRev, wd.wdUri, wd.wdText, ds, de)
+                        };
+
+                        // Import sites (`use ...`) for SkTopDef
+                        match target.stKind {
+                            SkTopDef -> collectUseImportOccs(wd, target, targetQn, seen, outRev),
+                            _ -> (),
+                        };
+
+                        // Expression, pattern, and type-annotation sites in `wd.wdFileId`
+                        let forRenDoc = match newNameOpt { Some(_) -> true, None -> false };
+                        let wdToks = match tokenizeInFile(wd.wdText, wd.wdFileId) {
+                            Ok(tv) -> tv,
+                            Err(_) -> vecNew(),
+                        };
+                        forEach(inf.defs, (d: Def) -> {
+                            if (d.dpos.fileId == wd.wdFileId) {
+                                let scopeItems = match wd.wdParsed {
+                                    Some(fm) -> findEnclosingScopeItems(fm.items, d.dpos.start, d.dpos.end),
+                                    None -> Nil,
+                                };
+                                let allowUnaliased =
+                                    (wd.wdCanon == target.stDeclCanon && scopeContainsDeclSpan(scopeItems, target.stDeclDefStart, target.stDeclDefEnd))
+                                    || docImportsTargetUnaliased(wd.wdExports, scopeItems, targetQn, target.stName);
+                                let rscope = MkRenameScope {
+                                    rsExports: wd.wdExports,
+                                    rsItems: scopeItems,
+                                    rsAllowUnaliased: allowUnaliased,
+                                    rsToks: wdToks,
+                                };
+                                // If target is a type/concept, scan AST type-annotation & declaration regions (per-site alias check)
+                                if (target.stIsType) {
+                                    collectTypeOccsInDef(wd, d, rscope, target, targetQn, includeDecl, forRenDoc, seen, outRev)
+                                };
+                                match d.item {
+                                    ItForm(f) -> {
+                                        let defLocals: List LocalBind = match f.node {
+                                            ExAbs(ps, _, _) -> foldl(ps, Nil, (acc, vd: VarDecl) ->
+                                                Cons(MkLocalBind { lbName: vd.vname, lbSpan: d.dpos, lbScheme: vd.vscm }, acc)
+                                            ),
+                                            _ -> Nil,
+                                        };
+                                        collectTopDefOccsInForm(wd.wdUri, wd.wdText, inf, f, wd.wdFileId, defLocals, rscope, target, targetQn, newNameOpt, conflict, seen, outRev)
+                                    },
+                                    ItInstance(_, _, _, impls) ->
+                                        forEach(impls, (mi: MethodImpl) ->
+                                            collectTopDefOccsInForm(wd.wdUri, wd.wdText, inf, mi.implBody, wd.wdFileId, Nil, rscope, target, targetQn, newNameOpt, conflict, seen, outRev)
+                                        ),
+                                    _ -> (),
+                                }
+                            }
+                        })
+                    },
+                    _ -> (),
+                }
+            });
+            listRev(@outRev)
+        },
+    }
+}
+
+pub def handleReferences(ss: ServerState, params: Value): Value = {
+    let includeDecl = match objGet(params, "context") {
+        Some(ctx) -> asBoolOr(objGet(ctx, "includeDeclaration"), true),
+        None -> true,
+    };
+    match extractDocPos(ss, params) {
+        Some((doc, off)) -> match resolveTargetAtOffset(doc, off) {
+            None -> VArr(Nil),
+            Some((target, _, _)) -> {
+                let noConflict: Cell (Option String) = cell None;
+                let occs = collectSymbolOccurrences(ss, doc, target, includeDecl, None, noConflict);
+                VArr(listMap(occs, (occ: OccSpan) -> VObj([
+                    ("uri", VStr(occ.occUri)),
+                    ("range", makeLspRange(occ.occText, occ.occStart, occ.occEnd)),
+                ])))
+            },
+        },
+        None -> VArr(Nil),
+    }
+}
+
+pub def handlePrepareRename(ss: ServerState, params: Value): Value =
+    match extractDocPos(ss, params) {
+        Some((doc, off)) -> match resolveTargetAtOffset(doc, off) {
+            Some((target, ws, we)) if (target.stRenameable) -> VObj([
+                ("range", makeLspRange(doc.dsText, ws, we)),
+                ("placeholder", VStr(target.stName)),
+            ]),
+            _ -> VNull,
+        },
+        None -> VNull,
+    }
+
+pub def handleRename(ss: ServerState, params: Value): Result Value (Int, String) = {
+    let uriOpt = match objGet(params, "textDocument") {
+        Some(td) -> objGetStr(td, "uri"),
+        None -> None,
+    };
+    match (uriOpt, objGet(params, "position"), objGetStr(params, "newName")) {
+        (Some(_), Some(_), Some(newName)) ->
+            if (!isValidSidraIdent(newName)) {
+                Err((-32602, "Invalid identifier name for rename: '" + newName + "'"))
+            } else match extractDocPos(ss, params) {
+                Some((doc, off)) -> match resolveTargetAtOffset(doc, off) {
+                    Some((target, _, _)) if (target.stRenameable) -> {
+                        let conflict: Cell (Option String) = cell None;
+                        let occs = collectSymbolOccurrences(ss, doc, target, true, Some(newName), conflict);
+                        match @conflict {
+                            Some(cmsg) -> Err((-32602, cmsg)),
+                            None -> {
+                                // Group TextEdits by URI
+                                let byUri: Map String (List Value) = mapNew();
+                                let urisRev: Cell (List String) = cell Nil;
+                                forEach(occs, (occ: OccSpan) -> {
+                                    let editText = match occ.occReplace { Some(rep) -> rep, None -> newName };
+                                    let edit = VObj([
+                                        ("range", makeLspRange(occ.occText, occ.occStart, occ.occEnd)),
+                                        ("newText", VStr(editText)),
+                                    ]);
+                                    match mapGet(byUri, occ.occUri) {
+                                        Some(prev) -> mapInsert(byUri, occ.occUri, Cons(edit, prev)),
+                                        None -> {
+                                            mapInsert(byUri, occ.occUri, [edit]);
+                                            urisRev <- Cons(occ.occUri, @urisRev)
+                                        },
+                                    }
+                                });
+                                let changeFields = listMap(listRev(@urisRev), u ->
+                                    (u, VArr(match mapGet(byUri, u) { Some(es) -> listRev(es), None -> Nil }))
+                                );
+                                Ok(VObj([("changes", VObj(changeFields))]))
+                            },
+                        }
+                    },
+                    _ -> Err((-32602, "Cannot rename symbol at this position")),
+                },
+                None -> Ok(VNull),
+            },
+        _ -> Err((-32602, "Missing required parameters for textDocument/rename")),
+    }
+}

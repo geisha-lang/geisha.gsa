@@ -1,0 +1,506 @@
+// Core IR Data Types, Substitution Helpers, and Contract Term Builders (`core.ir`)
+
+use std.control.{Foldable, any, all}
+use std.option.{Option, Some, None, mapOption}
+use std.list.{listAppend, listLen, listMap}
+use std.vec.{Vec}
+use std.map.{Map, mapGet, mapInsert, mapContains}
+use std.str.{intToStr, strStartsWith, strJoin}
+use ast.{
+    Type, TyVoid, TyVar, TyCon, TyArr, TyTuple, TyComp,
+    Scheme, ScmMono, ScmPoly, ScmPolyConstrained, ScmSlot,
+    ConstraintSpec, schemeBody, listContainsStr, addUniqueStr, assocLookup, forEachZip,
+    Lit, LitInt, LitStr, LitUnit,
+    BinOp, OpGe,
+    UnOp,
+    VarDecl, MkVarDecl,
+    Pattern, patBoundNames,
+    Span, Plate, eachChild, anyChild, mapChildren, anyNode, transform
+}
+use infer.{
+    VariantInfo, AdtInfo, ConceptInfo, InstanceInfo,
+    mangleType, applyExplicitSubst
+}
+use diag.{diagGetFile, diagSpanLineCol}
+
+pub data ClosureSpec {
+    MkClosureSpec { clsEntry: String, clsFvs: List String },
+}
+
+pub data TaggedTerm {
+    MkTerm { tspan: Span, tscm: Scheme, tnode: Term },
+}
+
+pub data CoreArm {
+    MkCoreArm { caPat: Pattern, caGuard: Option TaggedTerm, caBody: TaggedTerm },
+}
+
+pub data Term {
+    TmLit(Lit),
+    TmVar(String),
+    TmGlobalVar(String),
+    TmTuple(List TaggedTerm),
+    TmBlock(List TaggedTerm),
+    TmMakeCls(VarDecl, ClosureSpec, TaggedTerm),
+    TmApplyCls(TaggedTerm, List TaggedTerm),
+    TmApplyDir(VarDecl, List TaggedTerm),
+    TmBin(BinOp, TaggedTerm, TaggedTerm),
+    TmUn(UnOp, TaggedTerm),
+    TmLet(VarDecl, TaggedTerm, TaggedTerm),
+    TmIf(TaggedTerm, TaggedTerm, TaggedTerm),
+    TmWhile(TaggedTerm, TaggedTerm),
+    TmMatch(TaggedTerm, List CoreArm),
+    TmMakeData(String, Int, List TaggedTerm, List Type, List Type),
+    TmGetTag(TaggedTerm),
+}
+
+pub data FunDef {
+    MkFunDef {
+        fnName: String,
+        fnSpan: Span,
+        fnScm: Scheme,
+        fnParams: List VarDecl,
+        fnFvs: List VarDecl,
+        fnBody: TaggedTerm,
+    },
+}
+
+pub data GlobalValDef {
+    MkGlobalValDef { gvName: String, gvSpan: Span, gvTy: Type, gvInit: TaggedTerm },
+}
+
+pub data ExternDef {
+    MkExternDef { extName: String, extLink: String, extTy: Type, extNoAlloc: Bool, extIsFnPtr: Bool, extIsStdlib: Bool },
+}
+
+pub data AllocStrategy { ScopeStack(Int), ScopeScratch, ScopeFree }
+
+pub data ScopedAllocKind { ScalarArray, PointerArray, RawBytes, CopiedString }
+
+pub data ScopedAllocPlan { sapKind: ScopedAllocKind, sapStrategy: AllocStrategy }
+
+pub data ContainerCell {
+    ccName: String,
+    ccPayloadTy: Type,
+    ccOwnedBuffer: Bool,
+}
+
+pub data ContainerGroup {
+    cgOwner: String,
+    cgCells: List ContainerCell,
+}
+
+pub data ContainerPlan {
+    cpGroups: List ContainerGroup,
+    cpBorrowParam: Option Int,
+    cpStackCells: Map String Bool,
+    cpBufferField: Option Int,
+    cpOwnedCells: Map String Bool,
+    cpOwnedValues: Map String Bool,
+    cpStackNames: List String,
+    cpOwnedNames: List String,
+    cpMoveNames: List String,
+}
+
+pub data RegionVariantLayout {
+    rvlTag: Int,
+    rvlWords: Int,
+    rvlOutbound: Int64,
+}
+
+pub data ScopeRegion {
+    srFamily: Type,
+    srBindings: List String,
+    srScanned: Bool,
+    srLayouts: List RegionVariantLayout,
+}
+
+pub def regionScopeNamed(scopes: List (String, ScopeRegion), name: String): Option ScopeRegion =
+    assocLookup(scopes, name)
+
+pub data EscapeInfo {
+    MkEscapeInfo {
+        escRecAdts: Map String Bool,
+        escFnStackVars: Map String (Map String Bool),
+        escFnHasStack: Map String Bool,
+        escFnScopedAllocs: Map String (Map String ScopedAllocPlan),
+        escContainerPlans: Map String ContainerPlan,
+        escRegionScopes: Map String (List (String, ScopeRegion)),
+        escRegionCallees: Map String ScopeRegion,
+    },
+}
+
+pub def copyEscapeFnMetadata(escape: EscapeInfo, srcFn: String, dstFn: String): Void = {
+    match mapGet(escape.escFnStackVars, srcFn) {
+        Some(vars) -> mapInsert(escape.escFnStackVars, dstFn, vars),
+        None -> (),
+    };
+    if (mapContains(escape.escFnHasStack, srcFn)) mapInsert(escape.escFnHasStack, dstFn, true) else ();
+    match mapGet(escape.escFnScopedAllocs, srcFn) {
+        Some(plans) -> mapInsert(escape.escFnScopedAllocs, dstFn, plans),
+        None -> (),
+    }
+}
+
+pub data CoreProgram {
+    MkCoreProgram {
+        coreFns: Map String FunDef,
+        coreFnNames: List String,
+        coreGlobals: List GlobalValDef,
+        coreExterns: Map String ExternDef,
+        coreExternNames: List String,
+        coreCExports: List (String, String),
+        coreCtors: List (String, Int),
+        coreAdtReg: Map String AdtInfo,
+        coreAdtNames: List String,
+        coreEscape: EscapeInfo,
+        coreVerifiedFns: Map String Bool,
+        coreOrigFnNames: Map String String,
+        coreUnseededPolyFns: List (String, Span, Bool),
+    },
+}
+
+pub data Instantiation {
+    MkInst { instFn: String, instArgs: List Type, instMangled: String },
+}
+
+pub def mkInst(fnName: String, targs: List Type): Instantiation = {
+    let mangled = match targs {
+        Nil -> fnName,
+        _ -> fnName + "_" + joinMangledArgs(targs),
+    };
+    MkInst { instFn: fnName, instArgs: targs, instMangled: mangled }
+}
+
+def joinMangledArgs(ts: List Type): String =
+    strJoin(listMap(ts, mangleType), "_")
+
+pub def withFunBody(fd: FunDef, body: TaggedTerm): FunDef =
+    MkFunDef {
+        fnName: fd.fnName,
+        fnSpan: fd.fnSpan,
+        fnScm: fd.fnScm,
+        fnParams: fd.fnParams,
+        fnFvs: fd.fnFvs,
+        fnBody: body,
+    }
+
+pub def typeHeadName(ty: Type): Option String = match ty {
+    TyCon(name) -> Some(name),
+    TyComp(b, _) -> typeHeadName(b),
+    _ -> None,
+}
+
+pub def adtHeadAndArgs(ty: Type): (Option String, List Type) = match ty {
+    TyCon(name) -> (Some(name), Nil),
+    TyComp(b, a) -> {
+        let (h, args) = adtHeadAndArgs(b);
+        (h, listAppend(args, [a]))
+    },
+    _ -> (None, Nil),
+}
+
+pub def isTypeConcrete(ty: Type): Bool =
+    !anyNode(ty, t -> match t { TyVar(_) -> true, _ -> false })
+
+pub def isTypeListConcrete(ts: List Type): Bool =
+    all(ts, isTypeConcrete)
+
+pub def isBuiltinOpPrimitive(ty: Type): Bool = match ty {
+    TyCon(n) -> n == "Int" || n == "Int32" || n == "Int64" || n == "Float" || n == "Float32" || n == "Bool" || n == "Char" || n == "String",
+    _ -> false,
+}
+
+pub def defaultPhantomType(ty: Type): Type =
+    transform(ty, t -> match t {
+        TyVar(_) -> TyVoid,
+        TyArr(_, ps, r) -> TyArr(TyVoid, ps, r),
+        _ -> t,
+    })
+
+def extractTypeArgsAcc(ty: Type, acc: List Type): List Type = match ty {
+    TyComp(b, a) -> extractTypeArgsAcc(b, Cons(a, acc)),
+    _ -> acc,
+}
+
+pub def extractTypeArgs(ty: Type): List Type =
+    extractTypeArgsAcc(ty, Nil)
+
+pub def unifyTypesInto(pat: Type, concrete: Type, sub: Map String Type): Void = match (pat, concrete) {
+    (TyVar(nm), _) ->
+        if (mapContains(sub, nm)) ()
+        else mapInsert(sub, nm, concrete),
+    (TyArr(_, ps1, r1), TyArr(_, ps2, r2)) ->
+        if (listLen(ps1) == listLen(ps2)) {
+            forEachZip(ps1, ps2, (x, y) -> unifyTypesInto(x, y, sub));
+            unifyTypesInto(r1, r2, sub)
+        } else (),
+    (TyTuple(es1), TyTuple(es2)) ->
+        if (listLen(es1) == listLen(es2)) forEachZip(es1, es2, (x, y) -> unifyTypesInto(x, y, sub)) else (),
+    (TyComp(b1, a1), TyComp(b2, a2)) -> {
+        unifyTypesInto(b1, b2, sub);
+        unifyTypesInto(a1, a2, sub)
+    },
+    _ -> (),
+}
+
+pub def applySchemeSubst(scm: Scheme, sub: Map String Type): Scheme = match scm {
+    ScmMono(t) -> ScmMono(applyExplicitSubst(t, sub)),
+    ScmPoly(vs, t) -> ScmPoly(vs, applyExplicitSubstExcept(t, vs, sub)),
+    ScmPolyConstrained(vs, cs, t) -> ScmPolyConstrained(vs, cs, applyExplicitSubstExcept(t, vs, sub)),
+    ScmSlot -> ScmSlot,
+}
+
+def applyExplicitSubstExcept(ty: Type, bound: List String, sub: Map String Type): Type =
+    transform(ty, t -> match t {
+        TyVar(v) ->
+            if (listContainsStr(bound, v)) t
+            else match mapGet(sub, v) {
+                Some(target) -> target,
+                None -> t,
+            },
+        _ -> t,
+    })
+
+// ============================================================================
+// Sanitize Phantom Type Variables in Concrete Terms
+// ============================================================================
+
+pub def sanitizePhantomTerm(tm: TaggedTerm): TaggedTerm = {
+    let sanVd = (vd: VarDecl) -> MkVarDecl { vname: vd.vname, vscm: ScmMono(defaultPhantomType(schemeBody(vd.vscm))) };
+    let mapped = mapChildren(tm, sanitizePhantomTerm);
+    let nnode = match mapped.tnode {
+        TmMakeCls(vd, cls, body) -> TmMakeCls(sanVd(vd), cls, body),
+        TmApplyDir(vd, args) -> TmApplyDir(sanVd(vd), args),
+        TmLet(vd, val, body) -> TmLet(sanVd(vd), val, body),
+        TmMakeData(tn, tg, fs, ftys, targs) -> TmMakeData(tn, tg, fs, listMap(ftys, defaultPhantomType), listMap(targs, defaultPhantomType)),
+        other -> other,
+    };
+    MkTerm { tspan: tm.tspan, tscm: ScmMono(defaultPhantomType(schemeBody(tm.tscm))), tnode: nnode }
+}
+
+// ============================================================================
+// K-Conversion Context & Helpers
+// ============================================================================
+
+pub data ContractMode {
+    ContractKeep,
+    ContractErase,
+    ContractCheck,
+}
+
+pub def parseContractMode(mode: String): ContractMode =
+    if (mode == "keep") ContractKeep
+    else if (mode == "check") ContractCheck
+    else ContractErase
+
+pub data KCtx {
+    MkKCtx {
+        kCount: Cell Int,
+        kCurrentFn: Cell String,
+        kLocalEnv: Cell (List (String, Scheme)),
+        kLocalDirect: Cell (List (String, String)),
+        kPolyLifted: Cell (List (String, (String, List VarDecl, Scheme))),
+        kGlobalFns: Map String FunDef,
+        kAllFnNames: Vec String,
+        kGlobalValsRev: Cell (List GlobalValDef),
+        kGlobalValSet: Map String Bool,
+        kExterns: Map String ExternDef,
+        kExternNamesRev: Cell (List String),
+        kTopDirect: Map String String,
+        kLiftedClosures: Map String (List String),
+        kAdtReg: Map String AdtInfo,
+        kAdtNames: Vec String,
+        kCtorMap: Map String (String, VariantInfo),
+        kConceptReg: Map String ConceptInfo,
+        kInstanceReg: List InstanceInfo,
+        kConceptMethods: Map String (String, Int),
+        kContractMode: ContractMode,
+        kVerifiedFns: Map String Bool,
+        kOrigFnNames: Map String String,
+        kInstantiatedPoly: Map String Bool,
+        kUnseededPolyRev: Cell (List (String, Span, Bool)),
+        kErr: Cell (Option String),
+    },
+}
+
+
+pub def isShadowedBuiltin(nm: String, fns: Map String FunDef, externs: Map String ExternDef): Bool =
+    !strStartsWith(nm, "__sdr_") && !strStartsWith(nm, "$gs$") && (mapContains(externs, nm) || mapContains(fns, nm))
+
+
+
+// ============================================================================
+// Contract Lowering (`erase` | `check` | `keep`)
+// ============================================================================
+
+pub def mkUnitTerm(sp: Span): TaggedTerm =
+    MkTerm { tspan: sp, tscm: ScmMono(TyVoid), tnode: TmLit(LitUnit) }
+
+def formatContractLoc(sp: Span): String =
+    match diagGetFile(sp.fileId) {
+        Some(sf) -> {
+            let (ln, col) = diagSpanLineCol(sp);
+            sf.sfPath + ":" + intToStr(ln) + ":" + intToStr(col)
+        },
+        None -> "<unknown>",
+    }
+
+def mkContractFailCall(sp: Span, kind: String): TaggedTerm = {
+    let msg = kind + " violated at " + formatContractLoc(sp);
+    let failDecl = MkVarDecl {
+        vname: "$gs$contract_fail",
+        vscm: ScmMono(TyArr(TyVoid, [TyCon("String")], TyVoid)),
+    };
+    let msgTerm = MkTerm { tspan: sp, tscm: ScmMono(TyCon("String")), tnode: TmLit(LitStr(msg)) };
+    MkTerm { tspan: sp, tscm: ScmMono(TyVoid), tnode: TmApplyDir(failDecl, [msgTerm]) }
+}
+
+pub def mkContractCheckTerm(sp: Span, kind: String, cond: TaggedTerm): TaggedTerm =
+    MkTerm {
+        tspan: sp,
+        tscm: ScmMono(TyVoid),
+        tnode: TmIf(cond, mkUnitTerm(sp), mkContractFailCall(sp, kind)),
+    }
+
+pub def mkDecreasesCheckTerm(sp: Span, expr: TaggedTerm): TaggedTerm = {
+    let zero = MkTerm { tspan: sp, tscm: ScmMono(TyCon("Int")), tnode: TmLit(LitInt(0)) };
+    let cond = MkTerm { tspan: sp, tscm: ScmMono(TyCon("Bool")), tnode: TmBin(OpGe, expr, zero) };
+    mkContractCheckTerm(sp, "decreases", cond)
+}
+
+
+
+// ============================================================================
+// Core IR (`TaggedTerm`) `Plate` Instance & Scoped Traversal Combinators
+// ============================================================================
+
+instance Plate TaggedTerm {
+    def anyChild(tm, f) = match tm.tnode {
+        TmTuple(es) -> any(es, f),
+        TmBlock(es) -> any(es, f),
+        TmMakeCls(_, _, body) -> f(body),
+        TmApplyCls(c, args) -> f(c) || any(args, f),
+        TmApplyDir(_, args) -> any(args, f),
+        TmBin(_, l, r) -> f(l) || f(r),
+        TmUn(_, e) -> f(e),
+        TmGetTag(e) -> f(e),
+        TmLet(_, v, b) -> f(v) || f(b),
+        TmIf(c, t, e) -> f(c) || f(t) || f(e),
+        TmWhile(c, b) -> f(c) || f(b),
+        TmMatch(s, arms) ->
+            f(s) || any(arms, (a: CoreArm) ->
+                (match a.caGuard { Some(g) -> f(g), None -> false }) || f(a.caBody)
+            ),
+        TmMakeData(_, _, fs, _, _) -> any(fs, f),
+        _ -> false,
+    }
+    def mapChildren(tm, f) = {
+        let nnode = match tm.tnode {
+            TmTuple(es) -> TmTuple(listMap(es, f)),
+            TmBlock(es) -> TmBlock(listMap(es, f)),
+            TmMakeCls(vd, cls, body) -> TmMakeCls(vd, cls, f(body)),
+            TmApplyCls(c, args) -> TmApplyCls(f(c), listMap(args, f)),
+            TmApplyDir(vd, args) -> TmApplyDir(vd, listMap(args, f)),
+            TmBin(op, l, r) -> TmBin(op, f(l), f(r)),
+            TmUn(op, e) -> TmUn(op, f(e)),
+            TmGetTag(e) -> TmGetTag(f(e)),
+            TmLet(vd, v, b) -> TmLet(vd, f(v), f(b)),
+            TmIf(c, t, e) -> TmIf(f(c), f(t), f(e)),
+            TmWhile(c, b) -> TmWhile(f(c), f(b)),
+            TmMatch(s, arms) -> TmMatch(f(s), listMap(arms, (a: CoreArm) ->
+                MkCoreArm { caPat: a.caPat, caGuard: mapOption(a.caGuard, f), caBody: f(a.caBody) }
+            )),
+            TmMakeData(tn, tg, fs, ftys, targs) -> TmMakeData(tn, tg, listMap(fs, f), ftys, targs),
+            _ -> tm.tnode,
+        };
+        MkTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: nnode }
+    }
+}
+
+pub def mapTermChildrenScoped(
+    tm: TaggedTerm,
+    shadowed: List String,
+    f: (TaggedTerm, List String) -> TaggedTerm
+): TaggedTerm = {
+    let nnode = match tm.tnode {
+        TmMakeCls(vd, cls, body) -> TmMakeCls(vd, cls, f(body, Cons(vd.vname, shadowed))),
+        TmLet(vd, v, b) -> TmLet(vd, f(v, shadowed), f(b, Cons(vd.vname, shadowed))),
+        TmApplyDir(vd, Cons(qv, Cons(qb, Nil))) if (vd.vname == "$gs$forall" || vd.vname == "$gs$exists") ->
+            match qv.tnode {
+                TmVar(qn) -> TmApplyDir(vd, [qv, f(qb, Cons(qn, shadowed))]),
+                _ -> (mapChildren(tm, c -> f(c, shadowed))).tnode,
+            },
+        TmMatch(s, arms) -> TmMatch(f(s, shadowed), listMap(arms, (a: CoreArm) -> {
+            let sh2 = patBoundNames(a.caPat, shadowed);
+            MkCoreArm {
+                caPat: a.caPat,
+                caGuard: mapOption(a.caGuard, g -> f(g, sh2)),
+                caBody: f(a.caBody, sh2),
+            }
+        })),
+        _ -> (mapChildren(tm, c -> f(c, shadowed))).tnode,
+    };
+    MkTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: nnode }
+}
+
+pub def anyTermChildScoped(
+    tm: TaggedTerm,
+    shadowed: List String,
+    f: (TaggedTerm, List String) -> Bool
+): Bool = match tm.tnode {
+    TmMakeCls(vd, _, body) -> f(body, Cons(vd.vname, shadowed)),
+    TmLet(vd, v, b) -> f(v, shadowed) || f(b, Cons(vd.vname, shadowed)),
+    TmApplyDir(vd, Cons(qv, Cons(qb, Nil))) if (vd.vname == "$gs$forall" || vd.vname == "$gs$exists") ->
+        match qv.tnode {
+            TmVar(qn) -> f(qb, Cons(qn, shadowed)),
+            _ -> anyChild(tm, c -> f(c, shadowed)),
+        },
+    TmMatch(s, arms) ->
+        f(s, shadowed) || any(arms, (a: CoreArm) -> {
+            let sh2 = patBoundNames(a.caPat, shadowed);
+            (match a.caGuard { Some(g) -> f(g, sh2), None -> false }) || f(a.caBody, sh2)
+        }),
+    _ -> anyChild(tm, c -> f(c, shadowed)),
+}
+
+def coCollectDirectCallees(tm: TaggedTerm, out: Cell (List String)): Void = {
+    match tm.tnode {
+        TmApplyDir(vd, _) -> out <- addUniqueStr(@out, vd.vname),
+        TmMakeCls(_, cls, _) -> out <- addUniqueStr(@out, cls.clsEntry),
+        _ -> (),
+    };
+    eachChild(tm, c -> coCollectDirectCallees(c, out))
+}
+
+pub def sumChildCosts(tm: TaggedTerm, baseCost: Int, costFn: TaggedTerm -> Int): Int = {
+    let total = cell baseCost;
+    let bad = cell false;
+    let _ = anyChild(tm, c -> {
+        let cc = costFn(c);
+        if (cc < 0) { bad <- true; true }
+        else { total <- @total + cc; false }
+    });
+    if (@bad) -1 else @total
+}
+
+def anyTailLast(es: List TaggedTerm, pred: TaggedTerm -> Bool): Bool = match es {
+    Nil -> false,
+    Cons(last, Nil) -> anyTailTerm(last, pred),
+    Cons(_, rest) -> anyTailLast(rest, pred),
+}
+
+pub def anyTailTerm(tm: TaggedTerm, pred: TaggedTerm -> Bool): Bool = match tm.tnode {
+    TmBlock(es) -> anyTailLast(es, pred),
+    TmLet(_, _, b) -> anyTailTerm(b, pred),
+    TmMakeCls(_, _, b) -> anyTailTerm(b, pred),
+    TmIf(_, t, e) -> anyTailTerm(t, pred) || anyTailTerm(e, pred),
+    TmMatch(_, arms) -> any(arms, (a: CoreArm) -> anyTailTerm(a.caBody, pred)),
+    _ -> pred(tm),
+}
+
+pub def coComputeDirectCallees(tm: TaggedTerm): List String = {
+    let out: Cell (List String) = cell Nil;
+    coCollectDirectCallees(tm, out);
+    @out
+}

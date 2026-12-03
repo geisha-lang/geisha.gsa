@@ -1,0 +1,934 @@
+// Module & API Signature Inspector + Static Site / JSON Generator (`sidra doc`)
+
+use std.control.{forEach, findMap, tryForEach}
+use std.option.{Option, Some, None}
+use std.result.{Result, Ok, Err}
+use std.list.{listRev, listLen, listMap}
+use std.map.{Map, mapNew, mapGet, mapInsert}
+use std.buf.{bufNew, bufPushStr, bufToString}
+use std.str.{strJoin, strSplitChar, strStartsWith, strEndsWith, strTrim, intToStr, i64ToStr}
+use std.path.{pathJoin, pathStem}
+use sys.fs.{fileExists, readFile, readDir}
+use ast.{
+    Span, MkSpan,
+    Visibility, isPublicVis,
+    Type, TyArr, TyComp, TyVoid,
+    ConstraintSpec, FunDep,
+    Scheme, ScmMono, ScmPoly, ScmPolyConstrained, ScmSlot, schemeTypeParams,
+    LitUnit, LitBool, LitInt, LitPendingInt, LitStr,
+    Pattern, PatVar, PatWild, PatLit, PatTuple, PatCtor, PatStruct,
+    VarDecl, Form, ExVar, ExAbs, ExMatch, ExContract, EnsuresClause,
+    FieldDecl, VarUnit, VarTuple, VarStruct,
+    VariantDef, MethodDecl, MethodImpl,
+    Item, ItForm, ItExtern, ItAlias, ItAlg, ItConcept, ItInstance,
+    DefAttr, AttrExport, AttrCtor, AttrCStruct, AttrVerified, AttrOpaque, AttrDepWarn, hasAttrOpaque,
+    Def, ModuleItem, ModDef, ModUse,
+    UseSingle, UseMulti, UseGlob, UseAlias, UseSpec, useSpecLocalName,
+    prettyType, prettySymbolName, sortUniqueStrings
+}
+use diag.{diagRegisterFile, diagSpanLineCol, clampOffset, clampSpanEnd}
+use parser.parseFileModuleInFile
+use stdlib_bundle.{builtinModuleKeys, builtinModuleSource}
+use pkg.{findProjectRoot, resolveProjectGraph, toLoaderPkgSpecs}
+use loader.PkgSpec
+use doc.site.{
+    DocItem, MkDocItem, DocModule, MkDocModule, DocSiteData, MkDocSiteData,
+    docSiteToJson, generateDocSite, lstatKind as siteLstatKind
+}
+
+pub def lstatKind(p: String): Int = siteLstatKind(p)
+
+def formatTypeList(ts: List Type, sep: String): String =
+    strJoin(listMap(ts, prettyType), sep)
+
+def formatTypeAtomArg(t: Type): String = match t {
+    TyComp(_, _) -> "(" + prettyType(t) + ")",
+    TyArr(_, _, _) -> "(" + prettyType(t) + ")",
+    _ -> prettyType(t),
+}
+
+def formatTypeArgList(ts: List Type, sep: String): String =
+    strJoin(listMap(ts, formatTypeAtomArg), sep)
+
+def formatConstraints(cs: List ConstraintSpec): String = match cs {
+    Nil -> "",
+    _ -> "(" + strJoin(listMap(cs, (c: ConstraintSpec) ->
+        prettySymbolName(c.conceptName) + match c.typeArgs {
+            Nil -> "",
+            as_ -> " " + formatTypeArgList(as_, " "),
+        }
+    ), ", ") + ") => ",
+}
+
+pub def formatScheme(scm: Scheme): String = match scm {
+    ScmMono(t) -> prettyType(t),
+    ScmPoly(_, t) -> prettyType(t),
+    ScmPolyConstrained(_, cs, t) -> formatConstraints(cs) + prettyType(t),
+    ScmSlot -> "_",
+}
+
+def formatFunDeps(fds: List FunDep): String = match fds {
+    Nil -> "",
+    _ -> " | " + strJoin(listMap(fds, (fd: FunDep) ->
+        strJoin(fd.fdLhs, " ") + " -> " + strJoin(fd.fdRhs, " ")
+    ), ", "),
+}
+
+def formatFieldDecls(fs: List FieldDecl): String =
+    strJoin(listMap(fs, (f: FieldDecl) -> match f.fname {
+        Some(n) -> n + ": " + prettyType(f.fty),
+        None -> prettyType(f.fty),
+    }), ", ")
+
+pub def formatVariant(v: VariantDef): String = match v.vbody {
+    VarUnit -> v.vname,
+    VarTuple(fs) -> v.vname + "(" + formatFieldDecls(fs) + ")",
+    VarStruct(fs) -> v.vname + " { " + formatFieldDecls(fs) + " }",
+}
+
+def formatDocPatList(ps: List Pattern): String =
+    strJoin(listMap(ps, formatDocPattern), ", ")
+
+def formatDocStructPatFields(fs: List (String, Pattern, Span, Bool)): String =
+    strJoin(listMap(fs, entry -> {
+        let (k, p, _, isPun) = entry;
+        if (isPun) k else k + ": " + formatDocPattern(p)
+    }), ", ")
+
+def formatDocPattern(p: Pattern): String = match p {
+    PatWild -> "_",
+    PatVar(nm, _) -> nm,
+    PatLit(LitUnit) -> "()",
+    PatLit(LitBool(b)) -> if (b) "true" else "false",
+    PatLit(LitInt(n)) -> intToStr(n),
+    PatLit(LitPendingInt(raw, _, _)) -> raw,
+    PatLit(LitStr(s)) -> "\"" + s + "\"",
+    PatLit(_) -> "_",
+    PatTuple(ps) -> "(" + formatDocPatList(ps) + ")",
+    PatCtor(cn, Nil) -> prettySymbolName(cn),
+    PatCtor(cn, ps) -> prettySymbolName(cn) + "(" + formatDocPatList(ps) + ")",
+    PatStruct(cn, fs) -> prettySymbolName(cn) + " { " + formatDocStructPatFields(fs) + " }",
+}
+
+def formatDocParamPattern(p: Pattern): String = match p {
+    PatCtor(cn, Nil) -> prettySymbolName(cn) + "()",
+    _ -> formatDocPattern(p),
+}
+
+def collectParamPatsRec(f: Form, out: Map String Pattern): Void = match f.node {
+    ExContract(_, inner) -> collectParamPatsRec(inner, out),
+    ExMatch(scrut, Cons(arm, Nil)) -> match scrut.node {
+        ExVar(sn) if (strStartsWith(sn, "$pat$")) -> {
+            mapInsert(out, sn, arm.pat);
+            collectParamPatsRec(arm.body, out)
+        },
+        _ -> (),
+    },
+    _ -> (),
+}
+
+def formatParamsFromAbs(ps: List VarDecl, body: Form): String = {
+    let patMap: Map String Pattern = mapNew();
+    collectParamPatsRec(body, patMap);
+    strJoin(listMap(ps, (vd: VarDecl) -> {
+        let pname = match mapGet(patMap, vd.vname) {
+            Some(pat) -> formatDocParamPattern(pat),
+            None -> vd.vname,
+        };
+        match vd.vscm {
+            ScmSlot -> pname,
+            sc -> pname + ": " + formatScheme(sc),
+        }
+    }), ", ")
+}
+
+pub def stripDocPrefix(line: String): String =
+    if (strStartsWith(line, "/// ")) strSlice(line, 4, strLen(line))
+    else if (strStartsWith(line, "///")) strSlice(line, 3, strLen(line))
+    else if (strStartsWith(line, "//! ")) strSlice(line, 4, strLen(line))
+    else if (strStartsWith(line, "//!")) strSlice(line, 3, strLen(line))
+    else line
+
+// Extract contiguous `///` doc comment lines immediately preceding `startByte`.
+pub def extractDocComment(src: String, startByte: Int): List String = {
+    let n = strLen(src);
+    let pos = if (startByte < 0) 0 else if (startByte > n) n else startByte;
+
+    // Walk back to the start of the line containing `pos`
+    let lineStart = cell pos;
+    while (@lineStart > 0 && strByteAt(src, @lineStart - 1) != 10) {
+        lineStart <- @lineStart - 1
+    };
+
+    let docLines = cell Nil;
+    let curEnd = cell (@lineStart);
+    let keep = cell true;
+    while (@keep && @curEnd > 0) {
+        // Step over preceding '\n'
+        let prevEndRaw = @curEnd - 1;
+        let prevEnd =
+            if (prevEndRaw > 0 && strByteAt(src, prevEndRaw - 1) == 13) prevEndRaw - 1
+            else prevEndRaw;
+        let prevStart = cell prevEnd;
+        while (@prevStart > 0 && strByteAt(src, @prevStart - 1) != 10) {
+            prevStart <- @prevStart - 1
+        };
+        let ps = @prevStart;
+        // Trim leading spaces/tabs
+        let firstNonWs = cell ps;
+        while (@firstNonWs < prevEnd && (strByteAt(src, @firstNonWs) == 32 || strByteAt(src, @firstNonWs) == 9)) {
+            firstNonWs <- @firstNonWs + 1
+        };
+        let trimmed = strSlice(src, @firstNonWs, prevEnd);
+        if (strStartsWith(trimmed, "///")) {
+            docLines <- Cons(trimmed, @docLines);
+            curEnd <- ps
+        } else {
+            keep <- false
+        }
+    };
+    @docLines
+}
+
+def stripDocLines(raw: List String): List String = {
+    listMap(raw, l -> stripDocPrefix(l))
+}
+
+// Extract module-level doc comment at the top of a file (`//!` lines or leading `///` lines
+// separated from the first declaration by a blank line or `use`/`open`).
+def extractModuleDocComment(src: String): List String = {
+    let n = strLen(src);
+    let pos = cell 0;
+    // Skip optional shebang line
+    if (strStartsWith(src, "#!")) {
+        while (@pos < n && strByteAt(src, @pos) != 10) {
+            pos <- @pos + 1
+        };
+        if (@pos < n) pos <- @pos + 1
+    };
+
+    let rev = cell Nil;
+    let sawDoc = cell false;
+    let isDetached = cell false;
+    let done = cell false;
+    while (@pos < n && !@done) {
+        let start = @pos;
+        let e = cell start;
+        while (@e < n && strByteAt(src, @e) != 10) {
+            e <- @e + 1
+        };
+        let endRaw = @e;
+        let endTrim = if (endRaw > start && strByteAt(src, endRaw - 1) == 13) endRaw - 1 else endRaw;
+        let line = strTrim(strSlice(src, start, endTrim));
+        if (strLen(line) == 0) {
+            if (@sawDoc) {
+                isDetached <- true;
+                done <- true
+            }
+        } else if (strStartsWith(line, "//!")) {
+            sawDoc <- true;
+            isDetached <- true;
+            rev <- Cons(stripDocPrefix(line), @rev)
+        } else if (strStartsWith(line, "///")) {
+            sawDoc <- true;
+            rev <- Cons(stripDocPrefix(line), @rev)
+        } else if (strStartsWith(line, "use ") || strStartsWith(line, "open ")) {
+            if (@sawDoc) isDetached <- true;
+            done <- true
+        } else {
+            done <- true
+        };
+        pos <- if (endRaw < n) endRaw + 1 else n
+    };
+    if (@isDetached) listRev(@rev) else Nil
+}
+
+def formatDefExternPrefix(attrs: List DefAttr): String = match attrs {
+    Nil -> "",
+    Cons(AttrCStruct, r) -> "extern " + formatDefExternPrefix(r),
+    Cons(AttrExport(Some(sym)), r) -> "extern \"" + sym + "\" " + formatDefExternPrefix(r),
+    Cons(AttrExport(None), r) -> "extern " + formatDefExternPrefix(r),
+    Cons(AttrCtor(_), r) -> "extern init " + formatDefExternPrefix(r),
+    Cons(AttrVerified, r) -> "verified " + formatDefExternPrefix(r),
+    Cons(AttrOpaque, r) -> "opaque " + formatDefExternPrefix(r),
+    Cons(AttrDepWarn(_, _, _, _), r) -> formatDefExternPrefix(r),
+}
+
+def isDocPublic(vis: Visibility, item: Item): Bool =
+    isPublicVis(vis) || match item { ItInstance(_, _, _, _) -> true, _ -> false }
+
+pub def formatContractLinesFromSrc(src: String, body: ast.Form): List String =
+    match body.node {
+        ExContract(fc, _) -> {
+            let n = strLen(src);
+            let sliceSpan = (sp: ast.Span) -> {
+                let s = clampOffset(sp.start, n);
+                let e = clampSpanEnd(s, sp.end, n);
+                strSlice(src, s, e)
+            };
+            let outRev: Cell (List String) = cell Nil;
+            forEach(fc.fcRequires, entry -> { let (sp, _) = entry; outRev <- Cons("    " + sliceSpan(sp), @outRev) });
+            forEach(fc.fcEnsures, (ec: EnsuresClause) -> outRev <- Cons("    " + sliceSpan(ec.ecSpan), @outRev));
+            forEach(fc.fcDecreases, entry -> { let (sp, _) = entry; outRev <- Cons("    " + sliceSpan(sp), @outRev) });
+            listRev(@outRev)
+        },
+        _ -> Nil,
+    }
+
+pub def formatDefSig(d: Def): String = {
+    let visPfx = (if (isPublicVis(d.vis)) "pub " else "") + formatDefExternPrefix(d.attrs);
+    match d.item {
+        ItAlg(tparams, variants) -> {
+            let tpStr = match tparams { Nil -> "", ts -> " " + strJoin(ts, " ") };
+            if (hasAttrOpaque(d.attrs)) {
+                visPfx + "data " + d.ident + tpStr
+            } else {
+                visPfx + "data " + d.ident + tpStr + " { " + strJoin(listMap(variants, formatVariant), ", ") + " }"
+            }
+        },
+        ItAlias(tparams, scm) -> {
+            let tpStr = match tparams { Nil -> "", ts -> " " + strJoin(ts, " ") };
+            visPfx + "type " + d.ident + tpStr + " = " + formatScheme(scm)
+        },
+        ItConcept(tparams, supers, fundeps, methods) -> {
+            let supStr = formatConstraints(supers);
+            let tpStr = match tparams { Nil -> "", ts -> " " + strJoin(ts, " ") };
+            let fdStr = formatFunDeps(fundeps);
+            let mLines = listMap(methods, (m: MethodDecl) -> {
+                let defTag = match m.mdefault { Some(_) -> " // (default)", None -> "" };
+                let (mCsStr, mBodyTy) = match m.mty {
+                    ScmMono(t) -> ("", t),
+                    ScmPoly(_, t) -> ("", t),
+                    ScmPolyConstrained(_, cs, t) -> (formatConstraints(cs), t),
+                    ScmSlot -> ("", TyVoid),
+                };
+                match mBodyTy {
+                    TyArr(_, ps, r) -> {
+                        let pPartsRev = cell Nil;
+                        let idx = cell 0;
+                        forEach(ps, (pt: Type) -> {
+                            let i = @idx;
+                            pPartsRev <- Cons("_" + intToStr(i) + ": " + prettyType(pt), @pPartsRev);
+                            idx <- i + 1
+                        });
+                        "    def " + mCsStr + prettySymbolName(m.mname) + "(" + strJoin(listRev(@pPartsRev), ", ") + "): " + prettyType(r) + defTag
+                    },
+                    _ -> "    def " + mCsStr + prettySymbolName(m.mname) + ": " + prettyType(mBodyTy) + defTag,
+                }
+            });
+            match mLines {
+                Nil -> visPfx + "concept " + supStr + d.ident + tpStr + fdStr + " {}",
+                ms -> visPfx + "concept " + supStr + d.ident + tpStr + fdStr + " {\n" + strJoin(ms, "\n") + "\n}",
+            }
+        },
+        ItInstance(cname, targs, cs, _) -> {
+            let csStr = formatConstraints(cs);
+            let taStr = match targs { Nil -> "", ts -> " " + formatTypeArgList(ts, " ") };
+            "instance " + csStr + cname + taStr
+        },
+        ItExtern(sym, scm, noAlloc, isFnPtr) -> {
+            let modStr =
+                (if (isFnPtr) "ptr " else "")
+                + (if (noAlloc) "noalloc " else "")
+                + (if (isFnPtr) "" else "\"" + sym + "\" ");
+            visPfx + "extern " + modStr + "def " + d.ident + ": " + formatScheme(scm)
+        },
+        ItForm(f) -> match f.node {
+            ExAbs(ps, retOpt, body) -> {
+                let pStr = formatParamsFromAbs(ps, body);
+                let csPfx = match (retOpt, f.annot) {
+                    (Some(_), Some(ScmPolyConstrained(_, cs, _))) -> formatConstraints(cs),
+                    _ -> "",
+                };
+                let rStr = match retOpt {
+                    Some(rt) -> ": " + prettyType(rt),
+                    None -> match f.annot {
+                        Some(sc) -> " : " + formatScheme(sc),
+                        None -> "",
+                    },
+                };
+                visPfx + "def " + csPfx + prettySymbolName(d.ident) + "(" + pStr + ")" + rStr
+            },
+            _ -> match f.annot {
+                Some(sc) -> visPfx + "def " + prettySymbolName(d.ident) + ": " + formatScheme(sc),
+                None -> visPfx + "def " + prettySymbolName(d.ident),
+            },
+        },
+    }
+}
+
+def defKindStr(d: Def): String = match d.item {
+    ItAlg(_, _) -> "data",
+    ItAlias(_, _) -> "type",
+    ItConcept(_, _, _, _) -> "concept",
+    ItInstance(_, _, _, _) -> "instance",
+    ItExtern(_, _, _, _) -> "extern",
+    ItForm(f) -> match f.node {
+        ExAbs(_, _, _) -> "def",
+        _ -> "const",
+    },
+}
+
+def defTypeParams(d: Def): List String = match d.item {
+    ItAlg(tps, _) -> tps,
+    ItAlias(tps, _) -> tps,
+    ItConcept(tps, _, _, _) -> tps,
+    ItExtern(_, scm, _, _) -> schemeTypeParams(scm),
+    ItForm(f) -> match f.annot {
+        Some(sc) -> schemeTypeParams(sc),
+        None -> Nil,
+    },
+    ItInstance(_, _, _, _) -> Nil,
+}
+
+def defDisplayName(d: Def): String = match d.item {
+    ItInstance(cname, targs, _, _) ->
+        cname + (match targs { Nil -> "", ts -> " " + formatTypeArgList(ts, " ") }),
+    _ -> prettySymbolName(d.ident),
+}
+
+def extractDocItemsRec(
+    src: String,
+    modKey: String,
+    fileLabel: String,
+    items: List ModuleItem,
+    showAll: Bool
+): List DocItem = {
+    let rev: Cell (List DocItem) = cell Nil;
+    let cur = cell items;
+    while (match @cur { Nil -> false, _ -> true }) {
+        match @cur {
+            Cons(ModDef(vis, d), r) -> {
+                if (showAll || isDocPublic(vis, d.item)) {
+                    let docs = stripDocLines(extractDocComment(src, d.dpos.start));
+                    let (startLine, _) = diagSpanLineCol(d.dpos);
+                    let endSp = MkSpan { fileId: d.dpos.fileId, start: d.dpos.end, end: d.dpos.end };
+                    let (endLine, _) = diagSpanLineCol(endSp);
+                    let item = MkDocItem {
+                        diName: defDisplayName(d),
+                        diKind: defKindStr(d),
+                        diVis: if (isDocPublic(vis, d.item)) "pub" else "private",
+                        diModule: modKey,
+                        diSig: formatDefSig(d),
+                        diTypeParams: defTypeParams(d),
+                        diDocs: docs,
+                        diFile: fileLabel,
+                        diLine: startLine,
+                        diEndLine: if (endLine >= startLine) endLine else startLine,
+                        diImports: Nil,
+                        diChildren: Nil,
+                    };
+                    rev <- Cons(item, @rev)
+                };
+                cur <- r
+            },
+            Cons(_, r) -> cur <- r,
+            Nil -> (),
+        }
+    };
+    listRev(@rev)
+}
+
+def splitLastSeg(segs: List String): Option (List String, String) = match segs {
+    Nil -> None,
+    Cons(x, Nil) -> Some((Nil, x)),
+    Cons(x, rest) -> match splitLastSeg(rest) {
+        None -> None,
+        Some((init, last)) -> Some((Cons(x, init), last)),
+    },
+}
+
+def extractModuleImports(items: List ModuleItem): List (String, String, String) = {
+    let rev: Cell (List (String, String, String)) = cell Nil;
+    let cur = cell items;
+    while (match @cur { Nil -> false, _ -> true }) {
+        match @cur {
+            Cons(ModUse(_, u), r) -> {
+                match u {
+                    UseSingle(segs, _) -> match splitLastSeg(segs) {
+                        Some((modSegs, sym)) ->
+                            if (match modSegs { Nil -> false, _ -> true }) {
+                                rev <- Cons((sym, strJoin(modSegs, "."), sym), @rev)
+                            },
+                        None -> (),
+                    },
+                    UseAlias(segs, alias, _) -> match splitLastSeg(segs) {
+                        Some((modSegs, sym)) ->
+                            if (match modSegs { Nil -> false, _ -> true }) {
+                                rev <- Cons((alias, strJoin(modSegs, "."), sym), @rev)
+                            },
+                        None -> (),
+                    },
+                    UseMulti(modSegs, specs) -> {
+                        let mKey = strJoin(modSegs, ".");
+                        forEach(specs, (sp: UseSpec) -> rev <- Cons((useSpecLocalName(sp), mKey, sp.orig), @rev))
+                    },
+                    UseGlob(modSegs) ->
+                        if (match modSegs { Nil -> false, _ -> true }) {
+                            rev <- Cons(("*", strJoin(modSegs, "."), "*"), @rev)
+                        },
+                };
+                cur <- r
+            },
+            Cons(_, r) -> cur <- r,
+            Nil -> (),
+        }
+    };
+    listRev(@rev)
+}
+
+def buildDocModule(
+    modKey: String,
+    group: String,
+    pkgName: String,
+    srcLabel: String,
+    src: String,
+    showAll: Bool
+): Result DocModule String = {
+    let fid = diagRegisterFile(srcLabel, src);
+    let fm = parseFileModuleInFile(src, Nil, fid)?;
+    let items = extractDocItemsRec(src, modKey, srcLabel, fm.items, showAll);
+    let modDocs = extractModuleDocComment(src);
+    let imports = extractModuleImports(fm.items);
+    Ok(MkDocModule {
+        dmKey: modKey,
+        dmGroup: group,
+        dmPackage: pkgName,
+        dmSourceLabel: srcLabel,
+        dmSourceText: src,
+        dmModuleDocs: modDocs,
+        dmImports: imports,
+        dmItems: items,
+    })
+}
+
+def renderModuleItems(src: String, items: List ModuleItem, showAll: Bool, outRev: Cell (List String), prefix: String): Void =
+    forEach(items, item -> match item {
+        ModDef(vis, d) -> if (showAll || isDocPublic(vis, d.item)) {
+            forEach(extractDocComment(src, d.dpos.start), dl -> outRev <- Cons(prefix + dl, @outRev));
+            outRev <- Cons(prefix + formatDefSig(d), @outRev);
+            match d.item {
+                ItForm(f) -> match f.node {
+                    ExAbs(_, _, body) ->
+                        forEach(formatContractLinesFromSrc(src, body), cl -> outRev <- Cons(prefix + cl, @outRev)),
+                    _ -> (),
+                },
+                ItInstance(_, _, _, methods) -> forEach(methods, (m: MethodImpl) -> match m.implBody.node {
+                    ExAbs(_, _, mbody) -> match formatContractLinesFromSrc(src, mbody) {
+                        Nil -> (),
+                        clines -> {
+                            outRev <- Cons(prefix + "    def " + m.implName, @outRev);
+                            forEach(clines, cl -> outRev <- Cons(prefix + "    " + cl, @outRev))
+                        },
+                    },
+                    _ -> (),
+                }),
+                _ -> (),
+            }
+        },
+        _ -> (),
+    })
+
+def shouldSkipWalkName(name: String, skipBuildDirs: Bool): Bool =
+    name == "."
+    || name == ".."
+    || strStartsWith(name, ".")
+    || (skipBuildDirs && (name == "build" || name == "dist" || name == "target" || name == "node_modules"))
+
+// Non-following recursive `.sdr` file collector (`lstat`): never follows symbolic links.
+pub def collectSdrFilesRec(dir: String, skipBuildDirs: Bool, stripDotPrefix: Bool, ignoreDirErrs: Bool, outRev: Cell (List String)): Result Void String =
+    match readDir(dir) {
+        Err(e) -> if (ignoreDirErrs) Ok(()) else Err(e),
+        Ok(entries) -> tryForEach(entries, name ->
+            if (shouldSkipWalkName(name, skipBuildDirs)) Ok(())
+            else {
+                let full = if (stripDotPrefix && dir == ".") name else pathJoin(dir, name);
+                let kind = lstatKind(full);
+                if (kind < 0) {
+                    if (ignoreDirErrs) Ok(()) else Err("failed to stat path '" + full + "'")
+                } else if (kind == 2) {
+                    match collectSdrFilesRec(full, skipBuildDirs, stripDotPrefix, ignoreDirErrs, outRev) {
+                        Ok(()) -> Ok(()),
+                        Err(e) -> if (ignoreDirErrs) Ok(()) else Err(e),
+                    }
+                } else {
+                    if (kind == 1 && strEndsWith(name, ".sdr")) outRev <- Cons(full, @outRev);
+                    Ok(())
+                }
+            }
+        ),
+    }
+
+pub def collectSdrModulesRec(dir: String, modPrefix: String, outRev: Cell (List String)): Void =
+    match readDir(dir) {
+        Err(_) -> (),
+        Ok(entries) -> {
+            forEach(entries, name -> {
+                if (!shouldSkipWalkName(name, false)) {
+                    let full = pathJoin(dir, name);
+                    let kind = lstatKind(full);
+                    if (kind == 2) {
+                        let nextPfx = if (modPrefix == "") name else modPrefix + "." + name;
+                        collectSdrModulesRec(full, nextPfx, outRev)
+                    } else if (kind == 1 && strEndsWith(name, ".sdr")) {
+                        let stem = pathStem(name);
+                        let modKey =
+                            if (modPrefix == "") stem
+                            else modPrefix + "." + stem;
+                        if (modKey != "") {
+                            outRev <- Cons(modKey, @outRev)
+                        }
+                    }
+                }
+            })
+        },
+    }
+
+pub def resolveModPathInRoots(roots: List String, segs: List String): Option String = {
+    let cur = cell roots;
+    let found: Cell (Option String) = cell None;
+    while (match @found { None -> true, Some(_) -> false } && match @cur { Nil -> false, _ -> true }) {
+        match @cur {
+            Cons(root, r) -> {
+                if (lstatKind(root) == 2) {
+                    let p = cell root;
+                    let safe = cell true;
+                    let cs = cell segs;
+                    while (@safe && match @cs { Nil -> false, _ -> true }) {
+                        match @cs {
+                            Cons(s, Nil) -> {
+                                let base = pathJoin(@p, s);
+                                let cand1 = base + ".sdr";
+                                if (lstatKind(cand1) == 1) found <- Some(cand1);
+                                cs <- Nil
+                            },
+                            Cons(s, rs) -> {
+                                let nextDir = pathJoin(@p, s);
+                                if (lstatKind(nextDir) == 2) {
+                                    p <- nextDir;
+                                    cs <- rs
+                                } else {
+                                    safe <- false
+                                }
+                            },
+                            Nil -> (),
+                        }
+                    }
+                };
+                cur <- r
+            },
+            Nil -> (),
+        }
+    };
+    @found
+}
+
+def lookupDepPkg(extSpecs: List PkgSpec, pkgId: String): Option PkgSpec =
+    findMap(extSpecs, (p: PkgSpec) -> if (p.pkgId == pkgId) Some(p) else None)
+
+def lookupAlias(deps: List (String, String), alias: String): Option String =
+    findMap(deps, pair -> { let (a, pid) = pair; if (a == alias) Some(pid) else None })
+
+def resolveTargetSource(target: String): Result (String, String) String =
+    match builtinModuleSource(target) {
+        Some(src) -> Ok((target + " (builtin)", src)),
+        None ->
+            if (fileExists(target)) {
+                let src = readFile(target)?;
+                Ok((target, src))
+            } else {
+                match findProjectRoot(".") {
+                    None -> Err("module or file not found: '" + target + "' (run 'sidra doc' to list available modules)"),
+                    Some(projDir) -> {
+                        let (rootMf, rootSpec, resolvedPkgs) = resolveProjectGraph(projDir, false, None, true)?;
+                        let extSpecs = toLoaderPkgSpecs(resolvedPkgs);
+                        let segs = strSplitChar(target, '.');
+                        match segs {
+                            Nil -> Err("empty module name"),
+                            Cons(first, rest) -> {
+                                let localSegs =
+                                    if (first == rootMf.mfName && match rest { Nil -> false, _ -> true }) rest
+                                    else segs;
+                                match resolveModPathInRoots(rootSpec.srcRoots, localSegs) {
+                                    Some(fpath) -> {
+                                        let src = readFile(fpath)?;
+                                        Ok((target + " (" + fpath + ")", src))
+                                    },
+                                    None ->
+                                        match lookupAlias(rootSpec.deps, first) {
+                                            Some(depId) -> match lookupDepPkg(extSpecs, depId) {
+                                                Some(dp) -> {
+                                                    let depSegs = match rest { Nil -> [dp.pkgName], _ -> rest };
+                                                    match resolveModPathInRoots(dp.srcRoots, depSegs) {
+                                                        Some(fpath) -> {
+                                                            let src = readFile(fpath)?;
+                                                            Ok((target + " (" + fpath + ")", src))
+                                                        },
+                                                        None -> match resolveModPathInRoots(dp.srcRoots, rest) {
+                                                            Some(fpath) -> {
+                                                                let src = readFile(fpath)?;
+                                                                Ok((target + " (" + fpath + ")", src))
+                                                            },
+                                                            None -> Err("module '" + target + "' not found in dependency '" + first + "'"),
+                                                        },
+                                                    }
+                                                },
+                                                None -> Err("dependency '" + first + "' could not be resolved"),
+                                            },
+                                            None -> Err("module or file not found: '" + target + "' (run 'sidra doc' to list available modules)"),
+                                        },
+                                }
+                            },
+                        }
+                    },
+                }
+            },
+    }
+
+def appendStdlibDocModules(showAll: Bool, outRev: Cell (List DocModule)): Result Void String =
+    tryForEach(builtinModuleKeys(), k -> match builtinModuleSource(k) {
+        None -> Ok(()),
+        Some(src) -> {
+            let grp = if (strStartsWith(k, "sys.")) "sys" else "std";
+            let dm = buildDocModule(k, grp, grp, k + " (builtin)", src, showAll)?;
+            outRev <- Cons(dm, @outRev);
+            Ok(())
+        },
+    })
+
+def collectSiteData(
+    targetOpt: Option String,
+    showAll: Bool,
+    forceStdlib: Bool,
+    noStdlib: Bool
+): Result DocSiteData String = {
+    let modsRev: Cell (List DocModule) = cell Nil;
+    match targetOpt {
+        Some(target) -> {
+            let (label, src) = resolveTargetSource(target)?;
+            let isBuiltin = match builtinModuleSource(target) { Some(_) -> true, None -> false };
+            let modKey =
+                if (isBuiltin) target
+                else if (strEndsWith(target, ".sdr")) pathStem(target)
+                else target;
+            let grp =
+                if (isBuiltin) (if (strStartsWith(target, "sys.")) "sys" else "std")
+                else if (strEndsWith(target, ".sdr")) "file"
+                else "package";
+            let (title, ver, pkgName) = match findProjectRoot(".") {
+                Some(projDir) if (!isBuiltin) -> match resolveProjectGraph(projDir, false, None, true) {
+                    Ok((mf, _, _)) -> (mf.mfName, mf.mfVersion, mf.mfName),
+                    Err(_) -> (modKey, "", ""),
+                },
+                _ -> (if (isBuiltin) "Sidra Standard Library" else modKey, "", if (isBuiltin) grp else ""),
+            };
+            let dm = buildDocModule(modKey, grp, pkgName, label, src, showAll)?;
+            modsRev <- Cons(dm, @modsRev);
+            if (forceStdlib && !noStdlib) {
+                appendStdlibDocModules(showAll, modsRev)?
+            };
+            Ok(MkDocSiteData {
+                dsTitle: title,
+                dsVersion: ver,
+                dsModules: listRev(@modsRev),
+            })
+        },
+        None -> match findProjectRoot(".") {
+            Some(projDir) -> {
+                let (rootMf, rootSpec, _) = resolveProjectGraph(projDir, false, None, true)?;
+                let localMods = cell Nil;
+                forEach(rootSpec.srcRoots, sr -> {
+                    if (lstatKind(sr) == 2) {
+                        collectSdrModulesRec(sr, "", localMods)
+                    }
+                });
+                tryForEach(sortUniqueStrings(@localMods), mKey ->
+                    match resolveModPathInRoots(rootSpec.srcRoots, strSplitChar(mKey, '.')) {
+                        None -> Ok(()),
+                        Some(fpath) -> {
+                            let src = readFile(fpath)?;
+                            let fullKey =
+                                if (rootMf.mfName != "" && mKey != rootMf.mfName) rootMf.mfName + "." + mKey
+                                else mKey;
+                            let dm = buildDocModule(fullKey, "package", rootMf.mfName, fpath, src, showAll)?;
+                            modsRev <- Cons(dm, @modsRev);
+                            Ok(())
+                        },
+                    }
+                )?;
+                if (!noStdlib) {
+                    appendStdlibDocModules(showAll, modsRev)?
+                };
+                Ok(MkDocSiteData {
+                    dsTitle: if (rootMf.mfName != "") rootMf.mfName else "Sidra Project",
+                    dsVersion: rootMf.mfVersion,
+                    dsModules: listRev(@modsRev),
+                })
+            },
+            None -> {
+                appendStdlibDocModules(showAll, modsRev)?;
+                Ok(MkDocSiteData {
+                    dsTitle: "Sidra Standard Library",
+                    dsVersion: "",
+                    dsModules: listRev(@modsRev),
+                })
+            },
+        },
+    }
+}
+
+def listAllDocModules(): Result Void String = {
+    let b = bufNew();
+    bufPushStr(b, "Built-in modules (run `sidra doc <module>` for signatures, or `sidra doc --html` for static site):\n");
+    forEach(builtinModuleKeys(), k -> {
+        bufPushStr(b, "  ");
+        bufPushStr(b, k);
+        bufPushStr(b, "\n")
+    });
+
+    match findProjectRoot(".") {
+        None -> (),
+        Some(projDir) -> match resolveProjectGraph(projDir, false, None, true) {
+            Err(_) -> (),
+            Ok((rootMf, rootSpec, _)) -> {
+                let localMods = cell Nil;
+                forEach(rootSpec.srcRoots, sr -> {
+                    if (lstatKind(sr) == 2) {
+                        collectSdrModulesRec(sr, "", localMods)
+                    }
+                });
+                let sortedLocal = sortUniqueStrings(@localMods);
+                match sortedLocal {
+                    Nil -> (),
+                    xs -> {
+                        bufPushStr(b, "\nProject modules (");
+                        bufPushStr(b, rootMf.mfName);
+                        bufPushStr(b, "):\n");
+                        forEach(xs, m -> {
+                            bufPushStr(b, "  ");
+                            bufPushStr(b, m);
+                            bufPushStr(b, "\n")
+                        })
+                    },
+                };
+
+                match rootSpec.deps {
+                    Nil -> (),
+                    ds -> {
+                        bufPushStr(b, "\nDependencies:\n");
+                        forEach(ds, entry -> {
+                            let (alias, pid) = entry;
+                            bufPushStr(b, "  ");
+                            bufPushStr(b, alias);
+                            bufPushStr(b, " (");
+                            bufPushStr(b, pid);
+                            bufPushStr(b, ")\n")
+                        })
+                    },
+                }
+            },
+        },
+    };
+    printLn(bufToString(b));
+    Ok(())
+}
+
+pub def cmdDoc(args: List String): Result Void String = {
+    let showAll = cell false;
+    let htmlMode = cell false;
+    let jsonMode = cell false;
+    let forceStdlib = cell false;
+    let noStdlib = cell false;
+    let outDirOpt: Cell (Option String) = cell None;
+    let targetOpt: Cell (Option String) = cell None;
+    let errOpt: Cell (Option String) = cell None;
+
+    let cur = cell args;
+    while (match @cur { Nil -> false, _ -> true } && match @errOpt { None -> true, Some(_) -> false }) {
+        match @cur {
+            Cons(a, r) -> {
+                if (a == "--all" || a == "-a") {
+                    showAll <- true;
+                    cur <- r
+                } else if (a == "--html" || a == "--site") {
+                    htmlMode <- true;
+                    cur <- r
+                } else if (a == "--json") {
+                    jsonMode <- true;
+                    cur <- r
+                } else if (a == "--stdlib") {
+                    forceStdlib <- true;
+                    cur <- r
+                } else if (a == "--no-stdlib") {
+                    noStdlib <- true;
+                    cur <- r
+                } else if (a == "--out" || a == "-o") {
+                    match r {
+                        Cons(dir, r2) -> {
+                            outDirOpt <- Some(dir);
+                            htmlMode <- true;
+                            cur <- r2
+                        },
+                        Nil -> errOpt <- Some("missing output directory after '" + a + "'"),
+                    }
+                } else if (strStartsWith(a, "--out=")) {
+                    outDirOpt <- Some(strSlice(a, 6, strLen(a)));
+                    htmlMode <- true;
+                    cur <- r
+                } else if (strStartsWith(a, "-")) {
+                    errOpt <- Some("unknown option for 'sidra doc': " + a)
+                } else {
+                    targetOpt <- Some(a);
+                    cur <- r
+                }
+            },
+            Nil -> (),
+        }
+    };
+
+    match @errOpt {
+        Some(e) -> Err(e),
+        None ->
+            if (@htmlMode) {
+                let site = collectSiteData(@targetOpt, @showAll, @forceStdlib, @noStdlib)?;
+                let outDir = match @outDirOpt {
+                    Some(d) -> d,
+                    None -> match findProjectRoot(".") {
+                        Some(projDir) -> pathJoin(projDir, "build/doc"),
+                        None -> "build/doc",
+                    },
+                };
+                generateDocSite(site, outDir, @jsonMode)?;
+                printLn("Generated documentation site (" + intToStr(listLen(site.dsModules)) + " module(s)) in " + pathJoin(outDir, "index.html"));
+                Ok(())
+            } else if (@jsonMode) {
+                let site = collectSiteData(@targetOpt, @showAll, @forceStdlib, @noStdlib)?;
+                printLn(docSiteToJson(site));
+                Ok(())
+            } else {
+                match @targetOpt {
+                    None -> listAllDocModules(),
+                    Some(target) -> {
+                        let (label, src) = resolveTargetSource(target)?;
+                        let fid = diagRegisterFile(label, src);
+                        let fm = parseFileModuleInFile(src, Nil, fid)?;
+                        let linesRev = cell Nil;
+                        renderModuleItems(src, fm.items, @showAll, linesRev, "");
+                        let out = bufNew();
+                        bufPushStr(out, "// module ");
+                        bufPushStr(out, label);
+                        bufPushStr(out, "\n");
+                        match listRev(@linesRev) {
+                            Nil -> bufPushStr(out, "// (no public items; pass --all to include private items)\n"),
+                            ls -> {
+                                bufPushStr(out, strJoin(ls, "\n"));
+                                bufPushStr(out, "\n")
+                            },
+                        };
+                        printLn(bufToString(out));
+                        Ok(())
+                    },
+                }
+            },
+    }
+}

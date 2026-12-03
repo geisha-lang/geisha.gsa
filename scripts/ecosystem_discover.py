@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Discover active Geisha ecosystem repositories under geisha-lang for CI matrix generation.
+"""Discover active Sidra ecosystem repositories under sidra-lang for CI matrix generation.
 
 Reads .github/ecosystem.json for exclusions and per-repo overrides, queries the GitHub API
 for all non-archived public repositories in the org, and automatically includes any new
-repository that contains a root `geisha.toml`.
+repository that contains a root `sidra.toml`.
 """
 
 from __future__ import annotations
@@ -24,7 +24,7 @@ CONFIG_PATH = ROOT / ".github" / "ecosystem.json"
 def gh_get_json(url: str, token: str | None) -> tuple[int, Any]:
     headers = {
         "Accept": "application/vnd.github+json",
-        "User-Agent": "geisha-ecosystem-ci",
+        "User-Agent": "sidra-ecosystem-ci",
         "X-GitHub-Api-Version": "2022-11-28",
     }
     if token:
@@ -55,9 +55,9 @@ def list_org_repos(org: str, token: str | None) -> list[dict[str, Any]]:
     return repos
 
 
-def has_geisha_toml(org: str, repo: str, token: str | None) -> bool:
+def has_sidra_toml(org: str, repo: str, token: str | None) -> bool:
     status, _ = gh_get_json(
-        f"https://api.github.com/repos/{org}/{repo}/contents/geisha.toml",
+        f"https://api.github.com/repos/{org}/{repo}/contents/sidra.toml",
         token,
     )
     return status == 200
@@ -97,7 +97,7 @@ def discover_targets(config: dict[str, Any], token: str | None, filter_repo: str
                     )
                 continue
 
-            if not override.get("include", False) and not has_geisha_toml(org, name, token):
+            if not override.get("include", False) and not has_sidra_toml(org, name, token):
                 continue
 
             targets.append(
@@ -112,7 +112,7 @@ def discover_targets(config: dict[str, Any], token: str | None, filter_repo: str
             )
             continue
 
-        if has_geisha_toml(org, name, token):
+        if has_sidra_toml(org, name, token):
             targets.append(
                 {
                     "repo": name,

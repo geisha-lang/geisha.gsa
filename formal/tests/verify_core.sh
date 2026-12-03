@@ -7,27 +7,27 @@
 # 5. Full E2E Language-Surface Suite + ~20,000-line Self-Hosted Compiler Translation Validation
 set -eu
 
-GEISHA_BIN="${GEISHA_BIN:-./build/geisha2}"
-GEISHA_RUNTIME="${GEISHA_RUNTIME:-./build/libgeisha_runtime.a}"
-CHECKER_BIN="${CHECKER_BIN:-./formal/.lake/build/bin/geisha-check}"
-export GEISHA_RUNTIME
+SIDRA_BIN="${SIDRA_BIN:-./build/sidra2}"
+SIDRA_RUNTIME="${SIDRA_RUNTIME:-./build/libsidra_runtime.a}"
+CHECKER_BIN="${CHECKER_BIN:-./formal/.lake/build/bin/sidra-check}"
+export SIDRA_RUNTIME
 
-TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/geisha_formal_verify.XXXXXX")"
+TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/sidra_formal_verify.XXXXXX")"
 trap 'rm -rf "$TMP_DIR"' EXIT
 
-# 0. Static anti-bypass guardrail: core/dump.gsa MUST NOT silently pre-filter escFnStackVars
-if grep -qE 'checkStackVarInCoreDump|onlyDirectCellOpsDump' src/core/dump.gsa; then
-    echo "FAIL [no_silent_escape_filter]: src/core/dump.gsa must emit raw escFnStackVars without pre-filtering!" >&2
+# 0. Static anti-bypass guardrail: core/dump.sdr MUST NOT silently pre-filter escFnStackVars
+if grep -qE 'checkStackVarInCoreDump|onlyDirectCellOpsDump' src/core/dump.sdr; then
+    echo "FAIL [no_silent_escape_filter]: src/core/dump.sdr must emit raw escFnStackVars without pre-filtering!" >&2
     exit 1
 fi
-if ! grep -q 'isKnownCoreIntrinsic' src/core/dump.gsa; then
-    echo "FAIL [fail_closed_intrinsic_allowlist]: src/core/dump.gsa must enforce isKnownCoreIntrinsic allowlist!" >&2
+if ! grep -q 'isKnownCoreIntrinsic' src/core/dump.sdr; then
+    echo "FAIL [fail_closed_intrinsic_allowlist]: src/core/dump.sdr must enforce isKnownCoreIntrinsic allowlist!" >&2
     exit 1
 fi
 echo "PASS [anti_bypass_guardrails]: raw unfiltered stack-allocs & fail-closed intrinsic allowlist enforced"
 
-# 1. Rich Core Geisha program (recursive ADT, generic Option, Concept, closure, stack-promoted while+Cell, exhaustive match)
-cat > "$TMP_DIR/demo.gsa" << 'EOF'
+# 1. Rich Core Sidra program (recursive ADT, generic Option, Concept, closure, stack-promoted while+Cell, exhaustive match)
+cat > "$TMP_DIR/demo.sdr" << 'EOF'
 use std.option.{Option, Some, None}
 
 data Expr {
@@ -80,21 +80,21 @@ def main(): Void = {
 }
 EOF
 
-"$GEISHA_BIN" --dump-core "$TMP_DIR/demo.gscore" -o "$TMP_DIR/demo" "$TMP_DIR/demo.gsa"
+"$SIDRA_BIN" --dump-core "$TMP_DIR/demo.sdrcore" -o "$TMP_DIR/demo" "$TMP_DIR/demo.sdr"
 "$TMP_DIR/demo"
-if ! grep -q '(fn-stack "sumTo" "acc" "i")' "$TMP_DIR/demo.gscore"; then
-    echo "FAIL: expected sumTo stack-promoted cells (acc, i) in demo.gscore!" >&2
+if ! grep -q '(fn-stack "sumTo" "acc" "i")' "$TMP_DIR/demo.sdrcore"; then
+    echo "FAIL: expected sumTo stack-promoted cells (acc, i) in demo.sdrcore!" >&2
     exit 1
 fi
-if ! grep -q '(gc-masks' "$TMP_DIR/demo.gscore"; then
-    echo "FAIL: expected live (gc-masks ...) section in demo.gscore!" >&2
+if ! grep -q '(gc-masks' "$TMP_DIR/demo.sdrcore"; then
+    echo "FAIL: expected live (gc-masks ...) section in demo.sdrcore!" >&2
     exit 1
 fi
-"$CHECKER_BIN" "$TMP_DIR/demo.gscore"
+"$CHECKER_BIN" "$TMP_DIR/demo.sdrcore"
 
 # 2. Negative type check: tampered literal type in Core IR must be rejected
-sed 's/(lit-int 10)/(lit-bool true)/' "$TMP_DIR/demo.gscore" > "$TMP_DIR/demo_bad_ty.gscore"
-if "$CHECKER_BIN" "$TMP_DIR/demo_bad_ty.gscore" 2>/dev/null; then
+sed 's/(lit-int 10)/(lit-bool true)/' "$TMP_DIR/demo.sdrcore" > "$TMP_DIR/demo_bad_ty.sdrcore"
+if "$CHECKER_BIN" "$TMP_DIR/demo_bad_ty.sdrcore" 2>/dev/null; then
     echo "FAIL: tampered Core IR literal type was accepted!" >&2
     exit 1
 fi
@@ -105,10 +105,10 @@ python3 -c '
 import sys
 s = open(sys.argv[1]).read()
 target = "(arm (pctor \"Expr\" 0 (pvar \"n\")) (make-data \"std.option.Option_Int\" 1 (var \"n\"))) "
-assert target in s, "expected Lit arm in demo.gscore"
+assert target in s, "expected Lit arm in demo.sdrcore"
 open(sys.argv[2], "w").write(s.replace(target, "", 1))
-' "$TMP_DIR/demo.gscore" "$TMP_DIR/demo_nonexh.gscore"
-if "$CHECKER_BIN" "$TMP_DIR/demo_nonexh.gscore" 2>/dev/null; then
+' "$TMP_DIR/demo.sdrcore" "$TMP_DIR/demo_nonexh.sdrcore"
+if "$CHECKER_BIN" "$TMP_DIR/demo_nonexh.sdrcore" 2>/dev/null; then
     echo "FAIL: non-exhaustive Core IR match was accepted!" >&2
     exit 1
 fi
@@ -119,24 +119,24 @@ python3 -c '
 import sys
 s = open(sys.argv[1]).read()
 target = "(adt-masks \"Expr\" (vmask 0 (mask 0)) (vmask 1 (mask 6)) (vmask 2 (mask 6)))"
-assert target in s, f"expected Expr gc-masks entry in demo.gscore"
+assert target in s, f"expected Expr gc-masks entry in demo.sdrcore"
 # Drop pointer bit 2 (word 2 of Add(Expr, Expr)) so GC would miss the second child pointer
 open(sys.argv[2], "w").write(s.replace(target, "(adt-masks \"Expr\" (vmask 0 (mask 0)) (vmask 1 (mask 2)) (vmask 2 (mask 6)))", 1))
 # Forge bit 0 (tag word) as a pointer on Lit(Int)
 open(sys.argv[3], "w").write(s.replace(target, "(adt-masks \"Expr\" (vmask 0 (mask 1)) (vmask 1 (mask 6)) (vmask 2 (mask 6)))", 1))
-' "$TMP_DIR/demo.gscore" "$TMP_DIR/demo_bad_gcmask1.gscore" "$TMP_DIR/demo_bad_gcmask2.gscore"
-if "$CHECKER_BIN" "$TMP_DIR/demo_bad_gcmask1.gscore" 2>/dev/null; then
+' "$TMP_DIR/demo.sdrcore" "$TMP_DIR/demo_bad_gcmask1.sdrcore" "$TMP_DIR/demo_bad_gcmask2.sdrcore"
+if "$CHECKER_BIN" "$TMP_DIR/demo_bad_gcmask1.sdrcore" 2>/dev/null; then
     echo "FAIL: tampered GC pointer mask dropping pointer field bit was accepted!" >&2
     exit 1
 fi
-if "$CHECKER_BIN" "$TMP_DIR/demo_bad_gcmask2.gscore" 2>/dev/null; then
+if "$CHECKER_BIN" "$TMP_DIR/demo_bad_gcmask2.sdrcore" 2>/dev/null; then
     echo "FAIL: tampered GC pointer mask setting tag-word bit 0 was accepted!" >&2
     exit 1
 fi
 echo "PASS [tampered_gc_masks_rejected]: Lean 4 LP64 GC layout oracle rejected wrong pointer masks"
 
-# 4. Full Concurrent Core Geisha program (`Task` + `par` + `MVar` + `Chan` + `!Send`-state `Actor` + recursive `Tree` ADT)
-cat > "$TMP_DIR/conc_demo.gsa" << 'EOF'
+# 4. Full Concurrent Core Sidra program (`Task` + `par` + `MVar` + `Chan` + `!Send`-state `Actor` + recursive `Tree` ADT)
+cat > "$TMP_DIR/conc_demo.sdr" << 'EOF'
 use std.option.{Option, Some, None}
 use std.task.{Task, spawn, await, par}
 use std.sync.{MVar, mvarEmpty, mvarTake, mvarPut, Chan, chanNew, chanSend, chanRecv, chanClose}
@@ -202,21 +202,21 @@ def main(): Void = {
 }
 EOF
 
-"$GEISHA_BIN" --dump-core "$TMP_DIR/conc_demo.gscore" -o "$TMP_DIR/conc_demo" "$TMP_DIR/conc_demo.gsa"
+"$SIDRA_BIN" --dump-core "$TMP_DIR/conc_demo.sdrcore" -o "$TMP_DIR/conc_demo" "$TMP_DIR/conc_demo.sdr"
 "$TMP_DIR/conc_demo"
-"$CHECKER_BIN" "$TMP_DIR/conc_demo.gscore"
+"$CHECKER_BIN" "$TMP_DIR/conc_demo.sdrcore"
 
 # 5. Negative Pillar 2a check: tampering a Cell-capturing `local` closure into `shared` MUST be rejected!
-sed 's/(lam local/(lam shared/g' "$TMP_DIR/conc_demo.gscore" > "$TMP_DIR/conc_bad_mode.gscore"
-if "$CHECKER_BIN" "$TMP_DIR/conc_bad_mode.gscore" 2>/dev/null; then
+sed 's/(lam local/(lam shared/g' "$TMP_DIR/conc_demo.sdrcore" > "$TMP_DIR/conc_bad_mode.sdrcore"
+if "$CHECKER_BIN" "$TMP_DIR/conc_bad_mode.sdrcore" 2>/dev/null; then
     echo "FAIL: Cell-capturing closure forged as 'shared' was accepted!" >&2
     exit 1
 fi
 echo "PASS [tampered_shared_capture_rejected]: Lean 4 checker rejected forged 'shared' closure capturing Cell"
 
 # 6. Negative Pillar 2b check: spawning a `local` closure MUST be rejected!
-sed 's/(lam shared () int/(lam local () int/' "$TMP_DIR/conc_demo.gscore" > "$TMP_DIR/conc_bad_spawn.gscore"
-if "$CHECKER_BIN" "$TMP_DIR/conc_bad_spawn.gscore" 2>/dev/null; then
+sed 's/(lam shared () int/(lam local () int/' "$TMP_DIR/conc_demo.sdrcore" > "$TMP_DIR/conc_bad_spawn.sdrcore"
+if "$CHECKER_BIN" "$TMP_DIR/conc_bad_spawn.sdrcore" 2>/dev/null; then
     echo "FAIL: spawning a 'local' closure was accepted!" >&2
     exit 1
 fi
@@ -228,23 +228,23 @@ import sys
 s = open(sys.argv[1]).read()
 assert "(stack-allocs\n" in s
 open(sys.argv[2], "w").write(s.replace("(stack-allocs\n", "(stack-allocs\n    (fn-stack \"main\" \"mainCell\")\n", 1))
-' "$TMP_DIR/conc_demo.gscore" "$TMP_DIR/conc_bad_escape.gscore"
-if "$CHECKER_BIN" "$TMP_DIR/conc_bad_escape.gscore" 2>/dev/null; then
+' "$TMP_DIR/conc_demo.sdrcore" "$TMP_DIR/conc_bad_escape.sdrcore"
+if "$CHECKER_BIN" "$TMP_DIR/conc_bad_escape.sdrcore" 2>/dev/null; then
     echo "FAIL: escaping closure-captured Cell forged in stack-allocs was accepted!" >&2
     exit 1
 fi
 echo "PASS [tampered_escaping_stack_alloc_rejected]: Lean 4 escape verifier rejected stack promotion of closure-captured Cell"
 
 # Scope plans are emitted on the actual Core binding, including loop locals.
-"$GEISHA_BIN" --dump-core "$TMP_DIR/scoped.gscore" -o "$TMP_DIR/scoped" tests/scope_alloc.gsa
-test "$(GEISHA_GC_HEAP_WORDS=4096 "$TMP_DIR/scoped")" = SCOPE_ALLOC_OK
-"$CHECKER_BIN" "$TMP_DIR/scoped.gscore"
+"$SIDRA_BIN" --dump-core "$TMP_DIR/scoped.sdrcore" -o "$TMP_DIR/scoped" tests/scope_alloc.sdr
+test "$(SIDRA_GC_HEAP_WORDS=4096 "$TMP_DIR/scoped")" = SCOPE_ALLOC_OK
+"$CHECKER_BIN" "$TMP_DIR/scoped.sdrcore"
 python3 - "$TMP_DIR" <<'PYTHON'
 from pathlib import Path
 import sys
 
 root = Path(sys.argv[1])
-core = (root / "scoped.gscore").read_text()
+core = (root / "scoped.sdrcore").read_text()
 for expected in ('(scope-let array (stack 104) "fixed"',
                  '(scope-let bytes (stack 16) "raw"', '(scope-let array (scratch 256) "temporary"',
                  '(scope-let string (scratch 256) "slice"',
@@ -260,7 +260,7 @@ for label, original, forged in (
     ("pointer_stack", '(scope-let aggregate-array free "pointers"', '(scope-let aggregate-array (stack 256) "pointers"'),
 ):
     assert original in core, original
-    (root / f"scoped_{label}.gscore").write_text(core.replace(original, forged))
+    (root / f"scoped_{label}.sdrcore").write_text(core.replace(original, forged))
 for name in ("collisionStack", "collisionHeap"):
     assert core.count(f'(let "{name}"') == 1, name
 # Two disjoint scopes may each be locally valid. The per-function plan table
@@ -272,10 +272,10 @@ duplicate = (
     '(scope-let array (stack 104) "again" '
     '(apply-dir "$gs$scope$arrayNew" (lit-int 12) (lit-int 0)) (lit-unit))))'
 )
-(root / "scoped_duplicate.gscore").write_text(core.replace("(funs", "(funs " + duplicate, 1))
+(root / "scoped_duplicate.sdrcore").write_text(core.replace("(funs", "(funs " + duplicate, 1))
 PYTHON
 for case in capacity capture cross_iteration heap_pointer pointer_stack; do
-    if "$CHECKER_BIN" "$TMP_DIR/scoped_$case.gscore" > "$TMP_DIR/scoped_$case.log" 2>&1; then
+    if "$CHECKER_BIN" "$TMP_DIR/scoped_$case.sdrcore" > "$TMP_DIR/scoped_$case.log" 2>&1; then
         echo "FAIL [scoped_$case]: tampered scope allocation accepted" >&2
         exit 1
     fi
@@ -286,19 +286,19 @@ for case in capacity capture cross_iteration heap_pointer pointer_stack; do
     echo "PASS [tampered_scoped_${case}_rejected]"
 done
 
-if "$CHECKER_BIN" "$TMP_DIR/scoped_duplicate.gscore" > "$TMP_DIR/scoped_duplicate.log" 2>&1; then
+if "$CHECKER_BIN" "$TMP_DIR/scoped_duplicate.sdrcore" > "$TMP_DIR/scoped_duplicate.log" 2>&1; then
     echo "FAIL [scoped_duplicate]: duplicate scope labels accepted" >&2
     exit 1
 fi
 grep -q 'duplicate scope allocation binding' "$TMP_DIR/scoped_duplicate.log"
 echo "PASS [duplicate_scoped_binding_rejected]"
 
-"$GEISHA_BIN" verify --src-root . --fn scopeSlotLimit --fn fitsScopeSlot \
-    --fn scalarWidth --fn fixedArraySlot src/core.gsa
-"$GEISHA_BIN" verify --src-root . --fn escapeRank --fn joinEscape \
-    --fn scopeBorrowPosition src/core/escape.gsa
+"$SIDRA_BIN" verify --src-root . --fn scopeSlotLimit --fn fitsScopeSlot \
+    --fn scalarWidth --fn fixedArraySlot src/core.sdr
+"$SIDRA_BIN" verify --src-root . --fn escapeRank --fn joinEscape \
+    --fn scopeBorrowPosition src/core/escape.sdr
 
-cat > "$TMP_DIR/scoped_guard.gsa" <<'EOF'
+cat > "$TMP_DIR/scoped_guard.sdr" <<'EOF'
 use std.option.{Option, Some, None}
 
 def guardedScope(value: Option Int, cutoff: Int): Int = {
@@ -318,46 +318,46 @@ def main(): Void = {
     printLn(if (ok) "GUARDED_SCOPE_OK" else "GUARDED_SCOPE_BAD")
 }
 EOF
-"$GEISHA_BIN" --dump-core "$TMP_DIR/scoped_guard.gscore" -o "$TMP_DIR/scoped_guard" "$TMP_DIR/scoped_guard.gsa"
+"$SIDRA_BIN" --dump-core "$TMP_DIR/scoped_guard.sdrcore" -o "$TMP_DIR/scoped_guard" "$TMP_DIR/scoped_guard.sdr"
 test "$("$TMP_DIR/scoped_guard")" = GUARDED_SCOPE_OK
-grep -Eq '\(scope-let array \(stack 104\) "(\$co\$[0-9]+\$)?guardedTail"' "$TMP_DIR/scoped_guard.gscore"
-grep -Eq '\(scope-let array \(stack 104\) "__gs_scope\$[0-9]+\$(\$co\$[0-9]+\$)?guardedTail"' "$TMP_DIR/scoped_guard.gscore"
-"$CHECKER_BIN" "$TMP_DIR/scoped_guard.gscore"
+grep -Eq '\(scope-let array \(stack 104\) "(\$co\$[0-9]+\$)?guardedTail"' "$TMP_DIR/scoped_guard.sdrcore"
+grep -Eq '\(scope-let array \(stack 104\) "__sdr_scope\$[0-9]+\$(\$co\$[0-9]+\$)?guardedTail"' "$TMP_DIR/scoped_guard.sdrcore"
+"$CHECKER_BIN" "$TMP_DIR/scoped_guard.sdrcore"
 echo "PASS [guarded_match_scoped_continuation]"
 
 # Container certificates cover the live native plan and its original aliases.
-"$GEISHA_BIN" --dump-core "$TMP_DIR/containers.gscore" -o "$TMP_DIR/containers" tests/owned_container.gsa
-test "$(GEISHA_GC_HEAP_WORDS=4096 "$TMP_DIR/containers")" = OWNED_CONTAINER_OK
-"$CHECKER_BIN" "$TMP_DIR/containers.gscore"
-"$GEISHA_BIN" --dump-core "$TMP_DIR/container_aliases.gscore" -o "$TMP_DIR/container_aliases" tests/public_container_alias.gsa
-test "$(GEISHA_GC_HEAP_WORDS=4096 "$TMP_DIR/container_aliases")" = PUBLIC_ALIAS_OK
-"$CHECKER_BIN" "$TMP_DIR/container_aliases.gscore"
-"$GEISHA_BIN" --dump-core "$TMP_DIR/container_edges.gscore" -o "$TMP_DIR/container_edges" tests/container_cert_edges.gsa
-test "$(GEISHA_GC_HEAP_WORDS=4096 "$TMP_DIR/container_edges")" = CONTAINER_CERT_EDGES_OK
-"$CHECKER_BIN" "$TMP_DIR/container_edges.gscore"
+"$SIDRA_BIN" --dump-core "$TMP_DIR/containers.sdrcore" -o "$TMP_DIR/containers" tests/owned_container.sdr
+test "$(SIDRA_GC_HEAP_WORDS=4096 "$TMP_DIR/containers")" = OWNED_CONTAINER_OK
+"$CHECKER_BIN" "$TMP_DIR/containers.sdrcore"
+"$SIDRA_BIN" --dump-core "$TMP_DIR/container_aliases.sdrcore" -o "$TMP_DIR/container_aliases" tests/public_container_alias.sdr
+test "$(SIDRA_GC_HEAP_WORDS=4096 "$TMP_DIR/container_aliases")" = PUBLIC_ALIAS_OK
+"$CHECKER_BIN" "$TMP_DIR/container_aliases.sdrcore"
+"$SIDRA_BIN" --dump-core "$TMP_DIR/container_edges.sdrcore" -o "$TMP_DIR/container_edges" tests/container_cert_edges.sdr
+test "$(SIDRA_GC_HEAP_WORDS=4096 "$TMP_DIR/container_edges")" = CONTAINER_CERT_EDGES_OK
+"$CHECKER_BIN" "$TMP_DIR/container_edges.sdrcore"
 # Rename just one projection to produce the positive control for the forged certificate.
 sed 's/Pocket(_, c) -> cellSet(c, 42)/Pocket(_, other) -> cellSet(other, 42)/' \
-    tests/container_cert_edges.gsa > "$TMP_DIR/unique_projections.gsa"
-"$GEISHA_BIN" --dump-core "$TMP_DIR/unique_projections.gscore" -o "$TMP_DIR/unique_projections" "$TMP_DIR/unique_projections.gsa"
-test "$(GEISHA_GC_HEAP_WORDS=4096 "$TMP_DIR/unique_projections")" = CONTAINER_CERT_EDGES_OK
-"$CHECKER_BIN" "$TMP_DIR/unique_projections.gscore"
-"$GEISHA_BIN" --dump-core "$TMP_DIR/guarded_container.gscore" -o "$TMP_DIR/guarded_container" tests/guarded_container.gsa
-test "$(GEISHA_GC_HEAP_WORDS=4096 "$TMP_DIR/guarded_container")" = GUARD_OK
-"$CHECKER_BIN" "$TMP_DIR/guarded_container.gscore"
+    tests/container_cert_edges.sdr > "$TMP_DIR/unique_projections.sdr"
+"$SIDRA_BIN" --dump-core "$TMP_DIR/unique_projections.sdrcore" -o "$TMP_DIR/unique_projections" "$TMP_DIR/unique_projections.sdr"
+test "$(SIDRA_GC_HEAP_WORDS=4096 "$TMP_DIR/unique_projections")" = CONTAINER_CERT_EDGES_OK
+"$CHECKER_BIN" "$TMP_DIR/unique_projections.sdrcore"
+"$SIDRA_BIN" --dump-core "$TMP_DIR/guarded_container.sdrcore" -o "$TMP_DIR/guarded_container" tests/guarded_container.sdr
+test "$(SIDRA_GC_HEAP_WORDS=4096 "$TMP_DIR/guarded_container")" = GUARD_OK
+"$CHECKER_BIN" "$TMP_DIR/guarded_container.sdrcore"
 python3 - "$TMP_DIR" <<'PYTHON'
 from pathlib import Path
 import re
 import sys
 
 root = Path(sys.argv[1])
-core = (root / "containers.gscore").read_text()
+core = (root / "containers.sdrcore").read_text()
 assert '(group "p" (owned "contents") (cell "size"))' in core
 assert '(container "$gs$owned$0$0$addPocket" (params 0 0)' in core
 assert '(container "$gs$borrow$0$std.map.mapInsert_Int_String" (params 0)' in core
 assert '(container "$gs$borrow$0$std.map.mapInsert_String_String" (params 0)' in core
 bad_mode, count = re.subn(r'(\(group "map" )\(cell ', r'\1(owned ', core, count=1)
 assert count == 1
-(root / "bad_container_scanned.gscore").write_text(bad_mode)
+(root / "bad_container_scanned.sdrcore").write_text(bad_mode)
 old_use = '(cell-set (var "contents") (var "grown"))'
 stale = '(block ' + old_use + ' (apply-dir "$gs$scope$arrayLen$1" (var "old")) (lit-unit))'
 lines = core.splitlines()
@@ -368,12 +368,12 @@ for i, line in enumerate(lines):
         break
 else:
     raise AssertionError("expected a real owned resize")
-(root / "bad_container_dangling.gscore").write_text("\n".join(lines) + "\n")
+(root / "bad_container_dangling.sdrcore").write_text("\n".join(lines) + "\n")
 removed, count = re.subn(r'^    \(container "\$gs\$owned\$0\$0\$addPocket".*\n', '', core, count=1, flags=re.M)
 assert count == 1
-(root / "bad_container_missing.gscore").write_text(removed)
+(root / "bad_container_missing.sdrcore").write_text(removed)
 
-edges = (root / "container_edges.gscore").read_text()
+edges = (root / "container_edges.sdrcore").read_text()
 for caller, project in [('nestedCaller', 'nestedProject'), ('nestedRebindCaller', 'nestedRebind')]:
     assert f'(container "{caller}" (params) (groups (group "p" (cell "contents") (cell "size")))' in edges
     assert f'(container "$gs$borrow$0${project}" (params 0)' in edges
@@ -387,7 +387,7 @@ lifted = re.search(r'\(container "(make\.inner\.closure[^"]*)" .*\(owned ', edge
 assert lifted and '$flat$' not in lifted[1]
 assert re.search(r'\(fun "' + re.escape(lifted[1]) + r'" .*\$seed" int\)', edges)
 
-unique = (root / "unique_projections.gscore").read_text()
+unique = (root / "unique_projections.sdrcore").read_text()
 borrower = '$gs$owned$0$0$branchTouch'
 assert f'(container "{borrower}" (params 0 0)' in unique
 lines = unique.splitlines()
@@ -399,33 +399,33 @@ for i, line in enumerate(lines):
     if f'(container "{borrower}"' in line:
         assert ' "other"' in line
         lines[i] = line.replace(' "other"', '')
-(root / "bad_container_branch_bind.gscore").write_text("\n".join(lines) + "\n")
+(root / "bad_container_branch_bind.sdrcore").write_text("\n".join(lines) + "\n")
 
-guarded = (root / "guarded_container.gscore").read_text()
-assert re.search(r'\(container "\$gs\$owned\$0\$0\$setLength" .*\(slots "lengthSlot" "__gs_container\$[0-9]+\$lengthSlot"\)', guarded)
+guarded = (root / "guarded_container.sdrcore").read_text()
+assert re.search(r'\(container "\$gs\$owned\$0\$0\$setLength" .*\(slots "lengthSlot" "__sdr_container\$[0-9]+\$lengthSlot"\)', guarded)
 assert re.search(r'\(container "\$gs\$owned\$0\$0\$replaceItems" .*'
-                 r'\(slots "storage" "__gs_container\$[0-9]+\$storage"\) '
-                 r'\(buffers "storage" "__gs_container\$[0-9]+\$storage"\) '
-                 r'\(moves "replacement" "__gs_container\$[0-9]+\$replacement"\)', guarded)
+                 r'\(slots "storage" "__sdr_container\$[0-9]+\$storage"\) '
+                 r'\(buffers "storage" "__sdr_container\$[0-9]+\$storage"\) '
+                 r'\(moves "replacement" "__sdr_container\$[0-9]+\$replacement"\)', guarded)
 PYTHON
 for case in scanned dangling missing branch_bind; do
-    if "$CHECKER_BIN" "$TMP_DIR/bad_container_$case.gscore" > "$TMP_DIR/bad_container_$case.log" 2>&1; then
+    if "$CHECKER_BIN" "$TMP_DIR/bad_container_$case.sdrcore" > "$TMP_DIR/bad_container_$case.log" 2>&1; then
         echo "FAIL [container_$case]: forged container certificate accepted" >&2
         exit 1
     fi
     grep -Eq 'invalid container ownership|missing container borrower certificate' "$TMP_DIR/bad_container_$case.log"
     echo "PASS [tampered_container_${case}_rejected]"
 done
-"$GEISHA_BIN" verify --src-root . --fn groupWidth --fn scalarBufferPosition \
-    --fn byteCopyPosition --fn advanceBufferEpoch --fn joinBufferEpoch src/unique_container.gsa
-"$GEISHA_BIN" verify --src-root . --fn containerCellFlagOffset --fn scopedPointerSlotFits \
-    --dump-core "$TMP_DIR/pointer_layout.gscore" src/codegen/ir.gsa
-"$CHECKER_BIN" --verify-vcg "$TMP_DIR/pointer_layout.gscore"
+"$SIDRA_BIN" verify --src-root . --fn groupWidth --fn scalarBufferPosition \
+    --fn byteCopyPosition --fn advanceBufferEpoch --fn joinBufferEpoch src/unique_container.sdr
+"$SIDRA_BIN" verify --src-root . --fn containerCellFlagOffset --fn scopedPointerSlotFits \
+    --dump-core "$TMP_DIR/pointer_layout.sdrcore" src/codegen/ir.sdr
+"$CHECKER_BIN" --verify-vcg "$TMP_DIR/pointer_layout.sdrcore"
 
 sed 's/^= 2 <= fields \&\& fields <= 8$/= 1 <= fields \&\& fields <= 8/' \
-    src/unique_container.gsa > "$TMP_DIR/container_wrong_width.gsa"
-grep -q '^= 1 <= fields && fields <= 8$' "$TMP_DIR/container_wrong_width.gsa"
-if "$GEISHA_BIN" verify --src-root . --fn groupWidth "$TMP_DIR/container_wrong_width.gsa" \
+    src/unique_container.sdr > "$TMP_DIR/container_wrong_width.sdr"
+grep -q '^= 1 <= fields && fields <= 8$' "$TMP_DIR/container_wrong_width.sdr"
+if "$SIDRA_BIN" verify --src-root . --fn groupWidth "$TMP_DIR/container_wrong_width.sdr" \
     > "$TMP_DIR/container_wrong_width.log" 2>&1; then
     echo "FAIL [container_width_lower_bound]: accepted a one-cell group" >&2
     exit 1
@@ -435,16 +435,16 @@ echo "PASS [container_width_lower_bound]"
 (cd formal && lake env lean tests/container_execution.lean)
 echo "PASS [container_execution_uses_core_operands]"
 
-"$GEISHA_BIN" --dump-core "$TMP_DIR/pointer_arrays.gscore" -o "$TMP_DIR/pointer_arrays" tests/pointer_array_scope.gsa
-test "$(GEISHA_GC_HEAP_WORDS=4096 GEISHA_THREADS=4 "$TMP_DIR/pointer_arrays")" = POINTER_ARRAY_SCOPE_OK
-"$CHECKER_BIN" "$TMP_DIR/pointer_arrays.gscore"
+"$SIDRA_BIN" --dump-core "$TMP_DIR/pointer_arrays.sdrcore" -o "$TMP_DIR/pointer_arrays" tests/pointer_array_scope.sdr
+test "$(SIDRA_GC_HEAP_WORDS=4096 SIDRA_THREADS=4 "$TMP_DIR/pointer_arrays")" = POINTER_ARRAY_SCOPE_OK
+"$CHECKER_BIN" "$TMP_DIR/pointer_arrays.sdrcore"
 python3 - "$TMP_DIR" <<'PYTHON'
 from pathlib import Path
 import re
 import sys
 
 root = Path(sys.argv[1])
-core = (root / "pointer_arrays.gscore").read_text()
+core = (root / "pointer_arrays.sdrcore").read_text()
 assert '(scope-let aggregate-array free "slots"' in core
 assert '(container "$gs$owned$0$0$std.vec.vecPush_String" (params 0 0)' in core
 assert '(container "$gs$owned$0$0$std.vec.vecPush_Token" (params 0 0)' in core
@@ -461,11 +461,11 @@ for label, replacement in (
     ("absent_d2", ""),
 ):
     assert replacement != original
-    (root / f"pointer_{label}.gscore").write_text(core.replace(original, replacement, 1))
+    (root / f"pointer_{label}.sdrcore").write_text(core.replace(original, replacement, 1))
 
 move = re.search(r'^    \(array-layout "\$gs\$scope\$arrayNewZeroed[^"]*" pointer-array 24 \(slots 8\)\)$', core, re.M)
 assert move, "expected native Vec Token replacement layout"
-(root / "pointer_absent_d3.gscore").write_text(core.replace(move.group(), "", 1))
+(root / "pointer_absent_d3.sdrcore").write_text(core.replace(move.group(), "", 1))
 lines = core.splitlines()
 publish = '(cell-set (var "contents") (var "grown"))'
 for i, line in enumerate(lines):
@@ -476,7 +476,7 @@ for i, line in enumerate(lines):
         break
 else:
     raise AssertionError("expected a pointer-array replacement")
-(root / "pointer_dangling.gscore").write_text("\n".join(lines) + "\n")
+(root / "pointer_dangling.sdrcore").write_text("\n".join(lines) + "\n")
 
 lines = core.splitlines()
 for i, line in enumerate(lines):
@@ -486,10 +486,10 @@ for i, line in enumerate(lines):
         break
 else:
     raise AssertionError("expected an escaping array allocation")
-(root / "pointer_escape.gscore").write_text("\n".join(lines) + "\n")
+(root / "pointer_escape.sdrcore").write_text("\n".join(lines) + "\n")
 PYTHON
 for case in dangling escape stride missing_slot offset category absent_d2 absent_d3; do
-    if "$CHECKER_BIN" "$TMP_DIR/pointer_$case.gscore" > "$TMP_DIR/pointer_$case.log" 2>&1; then
+    if "$CHECKER_BIN" "$TMP_DIR/pointer_$case.sdrcore" > "$TMP_DIR/pointer_$case.log" 2>&1; then
         echo "FAIL [pointer_$case]: forged pointer array certificate accepted" >&2
         exit 1
     fi
@@ -499,16 +499,16 @@ done
 
 
 # Native LLVM values and the Core ABI oracle agree past the old depth cutoff.
-"$GEISHA_BIN" --dump-core "$TMP_DIR/warm33.gscore" -o "$TMP_DIR/warm33" tests/warm33.gsa
-test "$(GEISHA_GC_HEAP_WORDS=4096 "$TMP_DIR/warm33")" = WARM33_OK
-"$CHECKER_BIN" "$TMP_DIR/warm33.gscore"
+"$SIDRA_BIN" --dump-core "$TMP_DIR/warm33.sdrcore" -o "$TMP_DIR/warm33" tests/warm33.sdr
+test "$(SIDRA_GC_HEAP_WORDS=4096 "$TMP_DIR/warm33")" = WARM33_OK
+"$CHECKER_BIN" "$TMP_DIR/warm33.sdrcore"
 python3 - "$TMP_DIR" <<'PYTHON'
 from pathlib import Path
 import re
 import sys
 
 root = Path(sys.argv[1])
-core = (root / "warm33.gscore").read_text()
+core = (root / "warm33.sdrcore").read_text()
 for name in ("N31", "N32", "N33", "N34"):
     assert f'(adt-masks "{name}" (vmask 0 unboxed))' in core, name
     decl = re.search(r'\(extern "([^"]+)" \(\("p0" int\)\) \(mut-array \(adt "' + name + r'"\)\)\)', core)
@@ -518,9 +518,9 @@ for name in ("N31", "N32", "N33", "N34"):
     assert layout in core, name
     if name == "N34":
         forged = f'(array-layout "{allocator}" gc-array 0 (slots))'
-        (root / "warm33_bad_layout.gscore").write_text(core.replace(layout, forged, 1))
+        (root / "warm33_bad_layout.sdrcore").write_text(core.replace(layout, forged, 1))
 PYTHON
-if "$CHECKER_BIN" "$TMP_DIR/warm33_bad_layout.gscore" > "$TMP_DIR/warm33_bad_layout.log" 2>&1; then
+if "$CHECKER_BIN" "$TMP_DIR/warm33_bad_layout.sdrcore" > "$TMP_DIR/warm33_bad_layout.log" 2>&1; then
     echo "FAIL [deep_pointer_array_layout]: forged GC fallback accepted" >&2
     exit 1
 fi
@@ -528,16 +528,16 @@ grep -q 'invalid scoped array layout' "$TMP_DIR/warm33_bad_layout.log"
 echo "PASS [deep_pointer_array_layout_matches_llvm]"
 
 # Exercise a large, long-lived registered array across repeated collections.
-"$GEISHA_BIN" --dump-core "$TMP_DIR/pointer_retained.gscore" -o "$TMP_DIR/pointer_retained" tests/retained_pointer_array.gsa
-"$CHECKER_BIN" "$TMP_DIR/pointer_retained.gscore"
-test "$(GEISHA_THREADS=1 "$TMP_DIR/pointer_retained" 4000000 2000000 | cut -d ' ' -f 1)" = 12888897
+"$SIDRA_BIN" --dump-core "$TMP_DIR/pointer_retained.sdrcore" -o "$TMP_DIR/pointer_retained" tests/retained_pointer_array.sdr
+"$CHECKER_BIN" "$TMP_DIR/pointer_retained.sdrcore"
+test "$(SIDRA_THREADS=1 "$TMP_DIR/pointer_retained" 4000000 2000000 | cut -d ' ' -f 1)" = 12888897
 echo "PASS [retained_sparse_pointer_array]"
 
 # Region descriptors are part of the actual Core dump, including cloned
 # continuations, lifted closure bodies and the separate global initializer.
-"$GEISHA_BIN" --dump-core "$TMP_DIR/region.gscore" -o "$TMP_DIR/region" tests/scope_region.gsa
-test "$(GEISHA_GC_HEAP_WORDS=4096 "$TMP_DIR/region")" = SCOPE_REGION_OK
-"$CHECKER_BIN" "$TMP_DIR/region.gscore"
+"$SIDRA_BIN" --dump-core "$TMP_DIR/region.sdrcore" -o "$TMP_DIR/region" tests/scope_region.sdr
+test "$(SIDRA_GC_HEAP_WORDS=4096 "$TMP_DIR/region")" = SCOPE_REGION_OK
+"$CHECKER_BIN" "$TMP_DIR/region.sdrcore"
 (cd formal && lake env lean tests/scope_region.lean)
 
 for fixture in dual combine independent; do
@@ -546,27 +546,27 @@ for fixture in dual combine independent; do
         combine) expected=252; scopes=1; entries=3 ;;
         independent) expected=INDEPENDENT_OK; scopes=2; entries=4 ;;
     esac
-    "$GEISHA_BIN" --dump-core "$TMP_DIR/region-$fixture.gscore" \
-        -o "$TMP_DIR/region-$fixture" "tests/scope_region_$fixture.gsa"
-    test "$(GEISHA_GC_HEAP_WORDS=4096 "$TMP_DIR/region-$fixture")" = "$expected"
-    "$CHECKER_BIN" "$TMP_DIR/region-$fixture.gscore"
-    test "$(grep -c '^    (scope ' "$TMP_DIR/region-$fixture.gscore")" = "$scopes"
-    test "$(grep -c '^    (callee ' "$TMP_DIR/region-$fixture.gscore")" = "$entries"
+    "$SIDRA_BIN" --dump-core "$TMP_DIR/region-$fixture.sdrcore" \
+        -o "$TMP_DIR/region-$fixture" "tests/scope_region_$fixture.sdr"
+    test "$(SIDRA_GC_HEAP_WORDS=4096 "$TMP_DIR/region-$fixture")" = "$expected"
+    "$CHECKER_BIN" "$TMP_DIR/region-$fixture.sdrcore"
+    test "$(grep -c '^    (scope ' "$TMP_DIR/region-$fixture.sdrcore")" = "$scopes"
+    test "$(grep -c '^    (callee ' "$TMP_DIR/region-$fixture.sdrcore")" = "$entries"
 done
 echo "PASS [nested_region_families]"
 
-"$GEISHA_BIN" --dump-core "$TMP_DIR/region-global.gscore" \
-    -o "$TMP_DIR/region-global" tests/scope_region_global.gsa
-test "$(GEISHA_GC_HEAP_WORDS=4096 "$TMP_DIR/region-global")" = 31
-"$CHECKER_BIN" "$TMP_DIR/region-global.gscore"
-grep -qE '^    \(callee "\$gs\$region\$[0-9]+\$local" "Chain" noscan ' "$TMP_DIR/region-global.gscore"
-grep -qE '^    \(fun "\$gs\$region\$[0-9]+\$local" .*\("__glob\$seed" \(adt "Chain"\)\)' "$TMP_DIR/region-global.gscore"
+"$SIDRA_BIN" --dump-core "$TMP_DIR/region-global.sdrcore" \
+    -o "$TMP_DIR/region-global" tests/scope_region_global.sdr
+test "$(SIDRA_GC_HEAP_WORDS=4096 "$TMP_DIR/region-global")" = 31
+"$CHECKER_BIN" "$TMP_DIR/region-global.sdrcore"
+grep -qE '^    \(callee "\$gs\$region\$[0-9]+\$local" "Chain" noscan ' "$TMP_DIR/region-global.sdrcore"
+grep -qE '^    \(fun "\$gs\$region\$[0-9]+\$local" .*\("__glob\$seed" \(adt "Chain"\)\)' "$TMP_DIR/region-global.sdrcore"
 echo "PASS [out_region_ordinary_global_parameter]"
 
-"$GEISHA_BIN" --dump-core "$TMP_DIR/region-scanned.gscore" \
-    -o "$TMP_DIR/region-scanned" tests/scanned_region.gsa
-test "$(GEISHA_GC_HEAP_WORDS=4096 GEISHA_THREADS=4 "$TMP_DIR/region-scanned")" = SCANNED_REGION_OK
-"$CHECKER_BIN" "$TMP_DIR/region-scanned.gscore"
+"$SIDRA_BIN" --dump-core "$TMP_DIR/region-scanned.sdrcore" \
+    -o "$TMP_DIR/region-scanned" tests/scanned_region.sdr
+test "$(SIDRA_GC_HEAP_WORDS=4096 SIDRA_THREADS=4 "$TMP_DIR/region-scanned")" = SCANNED_REGION_OK
+"$CHECKER_BIN" "$TMP_DIR/region-scanned.sdrcore"
 
 python3 - "$TMP_DIR" <<'PYTHON'
 from pathlib import Path
@@ -574,12 +574,12 @@ import re
 import sys
 
 root = Path(sys.argv[1])
-core = (root / "region.gscore").read_text()
-scanned = (root / "region-scanned.gscore").read_text()
+core = (root / "region.sdrcore").read_text()
+scanned = (root / "region-scanned.sdrcore").read_text()
 scope = '    (scope "guarded" "guardedValues" "Chain" noscan (node 0 0 0) (node 1 3 0))'
 tree_scope = '    (scope "choosePayload" "root" "Tree" scanned (node 0 0 0) (node 1 8 40))'
 assert scope in core and tree_scope in scanned
-assert re.search(r'\(scope "guarded" "__gs_region\$[0-9]+\$guardedValues" "Chain" noscan ', core)
+assert re.search(r'\(scope "guarded" "__sdr_region\$[0-9]+\$guardedValues" "Chain" noscan ', core)
 assert re.search(r'\(scope "make.inner.closure[^"]+" "[^"]*capturedValues" "Chain" noscan ', core)
 assert '(let "__glob$globalChain" (apply-dir "build"' in core
 assert re.search(r'\(scope "scanWidth" "entries" "Scanned" scanned .*\(node 1 3 2\)', core)
@@ -605,12 +605,12 @@ forged["escaping_call"], n = re.subn(
 assert n == 1
 for case, program in forged.items():
     assert program != core and program != scanned
-    (root / f"region_{case}.gscore").write_text(program)
+    (root / f"region_{case}.sdrcore").write_text(program)
 
 ty, value, pat = "String", 'text + "!"', "leaf"
 for _ in range(34):
     ty, value, pat = f"(Bool, {ty})", f"(false, {value})", f"(_, {pat})"
-(root / "region_deep.gsa").write_text(f'''
+(root / "region_deep.sdr").write_text(f'''
 extern "gc_collect_major" def collect(): Void
 data Chain {{ End, Link({ty}, Chain) }}
 def build(text: String, count: Int): Chain =
@@ -627,7 +627,7 @@ def main(): Void = printLn(local("deep"))
 ''')
 PYTHON
 for case in duplicate absent_anchor wrong_mode missing_nested_pointer scanned_self_edge wrong_words forged_binding missing_callee escaping_call; do
-    if "$CHECKER_BIN" "$TMP_DIR/region_$case.gscore" > "$TMP_DIR/region_$case.log" 2>&1; then
+    if "$CHECKER_BIN" "$TMP_DIR/region_$case.sdrcore" > "$TMP_DIR/region_$case.log" 2>&1; then
         echo "FAIL [region_$case]: forged region certificate accepted" >&2
         exit 1
     fi
@@ -635,22 +635,22 @@ for case in duplicate absent_anchor wrong_mode missing_nested_pointer scanned_se
         "$TMP_DIR/region_$case.log"
     echo "PASS [tampered_region_${case}_rejected]"
 done
-"$GEISHA_BIN" --dump-core "$TMP_DIR/region_deep.gscore" -o "$TMP_DIR/region_deep" "$TMP_DIR/region_deep.gsa"
-grep -q ' scanned (node 0 0 0) (node 1 37 34359738368)' "$TMP_DIR/region_deep.gscore"
+"$SIDRA_BIN" --dump-core "$TMP_DIR/region_deep.sdrcore" -o "$TMP_DIR/region_deep" "$TMP_DIR/region_deep.sdr"
+grep -q ' scanned (node 0 0 0) (node 1 37 34359738368)' "$TMP_DIR/region_deep.sdrcore"
 test "$("$TMP_DIR/region_deep")" = 'deep!'
-"$CHECKER_BIN" "$TMP_DIR/region_deep.gscore"
+"$CHECKER_BIN" "$TMP_DIR/region_deep.sdrcore"
 echo "PASS [deeply_nested_region_layout]"
 
-"$GEISHA_BIN" verify --src-root . --fn regionWordCount --fn regionMaskFits --fn regionNodeHeader \
-    --dump-core "$TMP_DIR/region_contracts.gscore" src/scope_region.gsa
-"$CHECKER_BIN" --verify-vcg "$TMP_DIR/region_contracts.gscore"
+"$SIDRA_BIN" verify --src-root . --fn regionWordCount --fn regionMaskFits --fn regionNodeHeader \
+    --dump-core "$TMP_DIR/region_contracts.sdrcore" src/scope_region.sdr
+"$CHECKER_BIN" --verify-vcg "$TMP_DIR/region_contracts.sdrcore"
 
-sed 's@^= (bytes + 7) / 8$@= bytes / 8@' src/scope_region.gsa > "$TMP_DIR/region_bad_align.gsa"
-sed 's@mask >>> words)@mask >>> (words + 1))@' src/scope_region.gsa > "$TMP_DIR/region_bad_bound.gsa"
+sed 's@^= (bytes + 7) / 8$@= bytes / 8@' src/scope_region.sdr > "$TMP_DIR/region_bad_align.sdr"
+sed 's@mask >>> words)@mask >>> (words + 1))@' src/scope_region.sdr > "$TMP_DIR/region_bad_bound.sdr"
 sed 's@^= (mask << 8) | words$@= (mask << 7) | words@' \
-    src/scope_region.gsa > "$TMP_DIR/region_bad_header.gsa"
-if cmp -s src/scope_region.gsa "$TMP_DIR/region_bad_header.gsa"; then
-    echo "FAIL [region_contract_header_sed]: mutation did not modify src/scope_region.gsa" >&2
+    src/scope_region.sdr > "$TMP_DIR/region_bad_header.sdr"
+if cmp -s src/scope_region.sdr "$TMP_DIR/region_bad_header.sdr"; then
+    echo "FAIL [region_contract_header_sed]: mutation did not modify src/scope_region.sdr" >&2
     exit 1
 fi
 for case in align bound header; do
@@ -659,13 +659,13 @@ for case in align bound header; do
         bound) fn=regionMaskFits ;;
         header) fn=regionNodeHeader ;;
     esac
-    if "$GEISHA_BIN" verify --src-root . --fn "$fn" --dump-core "$TMP_DIR/region_bad_$case.gscore" \
-        "$TMP_DIR/region_bad_$case.gsa" > "$TMP_DIR/region_bad_$case.log" 2>&1; then
-        echo "FAIL [region_contract_$case]: Geisha accepted a broken region kernel" >&2
+    if "$SIDRA_BIN" verify --src-root . --fn "$fn" --dump-core "$TMP_DIR/region_bad_$case.sdrcore" \
+        "$TMP_DIR/region_bad_$case.sdr" > "$TMP_DIR/region_bad_$case.log" 2>&1; then
+        echo "FAIL [region_contract_$case]: Sidra accepted a broken region kernel" >&2
         exit 1
     fi
     grep -q 'ensures' "$TMP_DIR/region_bad_$case.log"
-    if "$CHECKER_BIN" --verify-vcg "$TMP_DIR/region_bad_$case.gscore" > "$TMP_DIR/region_bad_$case.lean.log" 2>&1; then
+    if "$CHECKER_BIN" --verify-vcg "$TMP_DIR/region_bad_$case.sdrcore" > "$TMP_DIR/region_bad_$case.lean.log" 2>&1; then
         echo "FAIL [region_contract_$case]: Lean VCG accepted a broken region kernel" >&2
         exit 1
     fi
@@ -674,7 +674,7 @@ done
 echo "PASS [region_descriptor_and_layout_contracts]"
 
 # 8. Conformance: INT_MIN / -1 wraps cleanly (no LLVM UB) and div-by-zero traps cleanly
-cat > "$TMP_DIR/div_ov.gsa" << 'EOF'
+cat > "$TMP_DIR/div_ov.sdr" << 'EOF'
 use std.str.intToStr
 def safeDiv(a: Int, b: Int): Int = a / b
 def safeRem(a: Int, b: Int): Int = a % b
@@ -683,7 +683,7 @@ def main() = {
     printLn(intToStr(safeDiv(minVal, -1)) + "|" + intToStr(safeRem(minVal, -1)))
 }
 EOF
-"$GEISHA_BIN" -o "$TMP_DIR/div_ov" "$TMP_DIR/div_ov.gsa"
+"$SIDRA_BIN" -o "$TMP_DIR/div_ov" "$TMP_DIR/div_ov.sdr"
 OUT="$("$TMP_DIR/div_ov")"
 if [ "$OUT" != "-9223372036854775808|0" ]; then
     echo "FAIL [int_min_div_neg1]: expected '-9223372036854775808|0', got '$OUT'" >&2
@@ -691,21 +691,21 @@ if [ "$OUT" != "-9223372036854775808|0" ]; then
 fi
 echo "PASS [int_min_div_neg1]: $OUT"
 
-cat > "$TMP_DIR/div_zero.gsa" << 'EOF'
+cat > "$TMP_DIR/div_zero.sdr" << 'EOF'
 def boom(a: Int, b: Int): Int = a / b
 def main() = { let _ = boom(10, 0); () }
 EOF
-"$GEISHA_BIN" -o "$TMP_DIR/div_zero" "$TMP_DIR/div_zero.gsa"
+"$SIDRA_BIN" -o "$TMP_DIR/div_zero" "$TMP_DIR/div_zero.sdr"
 if "$TMP_DIR/div_zero" 2>"$TMP_DIR/div_zero.err"; then
     echo "FAIL [div_by_zero_trap]: expected trap, got exit 0" >&2
     exit 1
 fi
 echo "PASS [div_by_zero_trap]: $(cat "$TMP_DIR/div_zero.err")"
 
-# 8b. Operational Semantics Differential Testing (`geisha-check --eval` vs Native LLVM Binary):
+# 8b. Operational Semantics Differential Testing (`sidra-check --eval` vs Native LLVM Binary):
 #     Evaluates pure Core IR via Lean's proven `runSteps` small-step reducer and asserts
 #     bit-for-bit agreement with the compiled native binary!
-cat > "$TMP_DIR/diff_sem.gsa" << 'EOF'
+cat > "$TMP_DIR/diff_sem.sdr" << 'EOF'
 use std.option.{Option, Some, None}
 
 data Pack {
@@ -772,10 +772,10 @@ def computeConformance(): String = {
 
 def main(): Void = printLn(computeConformance())
 EOF
-"$GEISHA_BIN" --dump-core "$TMP_DIR/diff_sem.gscore" -o "$TMP_DIR/diff_sem" "$TMP_DIR/diff_sem.gsa"
-"$CHECKER_BIN" "$TMP_DIR/diff_sem.gscore"
+"$SIDRA_BIN" --dump-core "$TMP_DIR/diff_sem.sdrcore" -o "$TMP_DIR/diff_sem" "$TMP_DIR/diff_sem.sdr"
+"$CHECKER_BIN" "$TMP_DIR/diff_sem.sdrcore"
 NATIVE_DIFF_OUT="$("$TMP_DIR/diff_sem")"
-LEAN_DIFF_OUT="$("$CHECKER_BIN" --eval computeConformance "$TMP_DIR/diff_sem.gscore")"
+LEAN_DIFF_OUT="$("$CHECKER_BIN" --eval computeConformance "$TMP_DIR/diff_sem.sdrcore")"
 if [ "$NATIVE_DIFF_OUT" != "$LEAN_DIFF_OUT" ] || [ "$NATIVE_DIFF_OUT" != "CONFORMANCE_OK:29:48:340" ]; then
     echo "FAIL [differential_semantics]: native='$NATIVE_DIFF_OUT' vs lean='$LEAN_DIFF_OUT'" >&2
     exit 1
@@ -784,7 +784,7 @@ echo "PASS [differential_semantics]: native binary == Lean small-step --eval ($L
 
 # 9. Full-spectrum Core translation validation: Int64, Float, Float32, Char, MutArray,
 #    ForeignPtr/ScopedPtr FFI, pattern guards, global Cell, while+`?`, and shadowed param Cell
-cat > "$TMP_DIR/full_ext.gsa" << 'EOF'
+cat > "$TMP_DIR/full_ext.sdr" << 'EOF'
 use std.option.{Option, Some, None}
 use std.result.{Result, Ok, Err}
 use sys.ffi.{withStack, scopedSetByte, scopedByteAt}
@@ -843,12 +843,12 @@ def main(): Void = {
     ()
 }
 EOF
-"$GEISHA_BIN" --dump-core "$TMP_DIR/full_ext.gscore" -o "$TMP_DIR/full_ext" "$TMP_DIR/full_ext.gsa"
+"$SIDRA_BIN" --dump-core "$TMP_DIR/full_ext.sdrcore" -o "$TMP_DIR/full_ext" "$TMP_DIR/full_ext.sdr"
 "$TMP_DIR/full_ext"
-"$CHECKER_BIN" "$TMP_DIR/full_ext.gscore"
+"$CHECKER_BIN" "$TMP_DIR/full_ext.sdrcore"
 
 # 10. Full Language-Surface E2E Suite Translation Validation:
-#     Extract every positive standalone `.gsa` test program from `tests/run_tests.sh`
+#     Extract every positive standalone `.sdr` test program from `tests/run_tests.sh`
 #     (covering HKT, FunDeps, MTL, generic derive, Float32, Ptr/ScopedPtr/ForeignPtr,
 #     ImmArray/parTabulate, @repr(C) structs, cFnPtr, radix/_ literals, sys.fs, sys.proc,
 #     std.toml.patch, codec.json, Task/MVar/Chan/Actor, etc.) and verify each with Lean 4!
@@ -858,7 +858,7 @@ import os, re, sys
 
 src = open(sys.argv[1], encoding="utf-8").read()
 out_dir = sys.argv[2]
-pat = re.compile(r'cat > "\$TMP_DIR/([A-Za-z0-9_]+\.gsa)" << \'EOF\'\n(.*?)\nEOF\n((?:[^\n]*\n){1,4})', re.S)
+pat = re.compile(r'cat > "\$TMP_DIR/([A-Za-z0-9_]+\.sdr)" << \'EOF\'\n(.*?)\nEOF\n((?:[^\n]*\n){1,4})', re.S)
 
 extracted = []
 for m in pat.finditer(src):
@@ -867,10 +867,10 @@ for m in pat.finditer(src):
     is_pos = False
     is_nomain = False
     for ln in tail_lines:
-        if ln.startswith('if "$GEISHA_BIN"') or ln.startswith('assert_compile_fails'):
+        if ln.startswith('if "$SIDRA_BIN"') or ln.startswith('assert_compile_fails'):
             break
-        if ln.startswith('"$GEISHA_BIN"'):
-            if not ln.startswith('"$GEISHA_BIN" check ') and "--pkg" not in tail and "--src-root" not in tail and " -L " not in tail:
+        if ln.startswith('"$SIDRA_BIN"'):
+            if not ln.startswith('"$SIDRA_BIN" check ') and "--pkg" not in tail and "--src-root" not in tail and " -L " not in tail:
                 is_pos = True
                 if "--no-main" in tail:
                     is_nomain = True
@@ -882,7 +882,7 @@ for m in pat.finditer(src):
         extracted.append((name, is_nomain))
 
 if len(extracted) < 20:
-    print(f"FAIL: expected >= 20 positive E2E .gsa programs, found {len(extracted)}", file=sys.stderr)
+    print(f"FAIL: expected >= 20 positive E2E .sdr programs, found {len(extracted)}", file=sys.stderr)
     sys.exit(1)
 
 with open(os.path.join(out_dir, "manifest.txt"), "w", encoding="utf-8") as mf:
@@ -891,30 +891,30 @@ with open(os.path.join(out_dir, "manifest.txt"), "w", encoding="utf-8") as mf:
 PY
 
 E2E_COUNT=0
-while read -r gsa_name is_nomain; do
-    gsa_path="$TMP_DIR/e2e_suite/$gsa_name"
-    gscore_path="$TMP_DIR/e2e_suite/${gsa_name}.gscore"
-    ll_path="$TMP_DIR/e2e_suite/${gsa_name}.ll"
+while read -r sdr_name is_nomain; do
+    sdr_path="$TMP_DIR/e2e_suite/$sdr_name"
+    sdrcore_path="$TMP_DIR/e2e_suite/${sdr_name}.sdrcore"
+    ll_path="$TMP_DIR/e2e_suite/${sdr_name}.ll"
     if [ "$is_nomain" = "1" ]; then
-        "$GEISHA_BIN" --no-main --dump-core "$gscore_path" -e -o "$ll_path" "$gsa_path"
+        "$SIDRA_BIN" --no-main --dump-core "$sdrcore_path" -e -o "$ll_path" "$sdr_path"
     else
-        "$GEISHA_BIN" --dump-core "$gscore_path" -e -o "$ll_path" "$gsa_path"
+        "$SIDRA_BIN" --dump-core "$sdrcore_path" -e -o "$ll_path" "$sdr_path"
     fi
-    "$CHECKER_BIN" "$gscore_path" >/dev/null
+    "$CHECKER_BIN" "$sdrcore_path" >/dev/null
     E2E_COUNT=$((E2E_COUNT + 1))
 done < "$TMP_DIR/e2e_suite/manifest.txt"
-echo "PASS [e2e_suite_translation_validation]: all $E2E_COUNT positive E2E language-surface programs verified by Lean 4 geisha-check"
+echo "PASS [e2e_suite_translation_validation]: all $E2E_COUNT positive E2E language-surface programs verified by Lean 4 sidra-check"
 
 # 11. Full Self-Hosting Compiler Translation Validation:
-#     Dump and mechanically verify the entire ~20,000-line self-hosted Geisha compiler (`src/geisha.gsa`)!
-"$GEISHA_BIN" --src-root . --dump-core "$TMP_DIR/compiler.gscore" -e -o "$TMP_DIR/compiler.ll" src/geisha.gsa
-"$CHECKER_BIN" "$TMP_DIR/compiler.gscore"
-echo "PASS [self_hosted_compiler_verified]: entire src/geisha.gsa compiler verified by Lean 4 geisha-check"
+#     Dump and mechanically verify the entire ~20,000-line self-hosted Sidra compiler (`src/sidra.sdr`)!
+"$SIDRA_BIN" --src-root . --dump-core "$TMP_DIR/compiler.sdrcore" -e -o "$TMP_DIR/compiler.ll" src/sidra.sdr
+"$CHECKER_BIN" "$TMP_DIR/compiler.sdrcore"
+echo "PASS [self_hosted_compiler_verified]: entire src/sidra.sdr compiler verified by Lean 4 sidra-check"
 
 # 12. Lean 4 VCG Soundness Self-Check + Live Compiler-to-Lean Cross-Verification
 "$CHECKER_BIN" --verify-vcg
 
-cat > "$TMP_DIR/vcg_pos.gsa" << 'EOF'
+cat > "$TMP_DIR/vcg_pos.sdr" << 'EOF'
 def safeDiv(a: Int, b: Int): Int
     requires b != 0
     = a / b
@@ -928,21 +928,21 @@ def main(): Void = {
     ()
 }
 EOF
-"$GEISHA_BIN" verify --dump-core "$TMP_DIR/vcg_pos.gscore" "$TMP_DIR/vcg_pos.gsa" >/dev/null
-"$CHECKER_BIN" --verify-vcg "$TMP_DIR/vcg_pos.gscore"
+"$SIDRA_BIN" verify --dump-core "$TMP_DIR/vcg_pos.sdrcore" "$TMP_DIR/vcg_pos.sdr" >/dev/null
+"$CHECKER_BIN" --verify-vcg "$TMP_DIR/vcg_pos.sdrcore"
 
-cat > "$TMP_DIR/vcg_neg_float.gsa" << 'EOF'
+cat > "$TMP_DIR/vcg_neg_float.sdr" << 'EOF'
 def cmpFloat(x: Float, y: Float): Bool = x == y
 def main(): Void = ()
 EOF
-"$GEISHA_BIN" verify --dump-core "$TMP_DIR/vcg_neg_float.gscore" "$TMP_DIR/vcg_neg_float.gsa" >/dev/null 2>&1 || true
-test -s "$TMP_DIR/vcg_neg_float.gscore"
-if "$CHECKER_BIN" --verify-vcg "$TMP_DIR/vcg_neg_float.gscore" 2>/dev/null; then
+"$SIDRA_BIN" verify --dump-core "$TMP_DIR/vcg_neg_float.sdrcore" "$TMP_DIR/vcg_neg_float.sdr" >/dev/null 2>&1 || true
+test -s "$TMP_DIR/vcg_neg_float.sdrcore"
+if "$CHECKER_BIN" --verify-vcg "$TMP_DIR/vcg_neg_float.sdrcore" 2>/dev/null; then
     echo "FAIL [vcg_cross_neg_float]: Lean VCG accepted unmodeled Float equality!" >&2
     exit 1
 fi
 
-cat > "$TMP_DIR/vcg_neg_while.gsa" << 'EOF'
+cat > "$TMP_DIR/vcg_neg_while.sdr" << 'EOF'
 def unannotatedLoop(n: Int): Int = {
     let i = cellNew(0);
     while (cellGet(i) < n) {
@@ -952,45 +952,45 @@ def unannotatedLoop(n: Int): Int = {
 }
 def main(): Void = ()
 EOF
-"$GEISHA_BIN" verify --dump-core "$TMP_DIR/vcg_neg_while.gscore" "$TMP_DIR/vcg_neg_while.gsa" >/dev/null 2>&1 || true
-test -s "$TMP_DIR/vcg_neg_while.gscore"
-if "$CHECKER_BIN" --verify-vcg "$TMP_DIR/vcg_neg_while.gscore" 2>/dev/null; then
+"$SIDRA_BIN" verify --dump-core "$TMP_DIR/vcg_neg_while.sdrcore" "$TMP_DIR/vcg_neg_while.sdr" >/dev/null 2>&1 || true
+test -s "$TMP_DIR/vcg_neg_while.sdrcore"
+if "$CHECKER_BIN" --verify-vcg "$TMP_DIR/vcg_neg_while.sdrcore" 2>/dev/null; then
     echo "FAIL [vcg_cross_neg_while]: Lean VCG accepted unannotated while loop!" >&2
     exit 1
 fi
 
-# R2 + R5: Modeled but contract-violating programs (even uncalled by `main`) MUST be rejected by BOTH `geisha verify` AND `geisha-check --verify-vcg`!
-cat > "$TMP_DIR/vcg_bad_ens.gsa" << 'EOF'
+# R2 + R5: Modeled but contract-violating programs (even uncalled by `main`) MUST be rejected by BOTH `sidra verify` AND `sidra-check --verify-vcg`!
+cat > "$TMP_DIR/vcg_bad_ens.sdr" << 'EOF'
 def badEns(x: Int): Int
     ensures r -> r != 7
 = x
 def main(): Void = ()
 EOF
-if "$GEISHA_BIN" verify --dump-core "$TMP_DIR/vcg_bad_ens.gscore" "$TMP_DIR/vcg_bad_ens.gsa" >/dev/null 2>&1; then
-    echo "FAIL [vcg_cross_bad_ens_compiler]: geisha verify accepted violated ensures!" >&2
+if "$SIDRA_BIN" verify --dump-core "$TMP_DIR/vcg_bad_ens.sdrcore" "$TMP_DIR/vcg_bad_ens.sdr" >/dev/null 2>&1; then
+    echo "FAIL [vcg_cross_bad_ens_compiler]: sidra verify accepted violated ensures!" >&2
     exit 1
 fi
-test -s "$TMP_DIR/vcg_bad_ens.gscore"
-if "$CHECKER_BIN" --verify-vcg "$TMP_DIR/vcg_bad_ens.gscore" 2>/dev/null; then
-    echo "FAIL [vcg_cross_bad_ens_lean]: Lean geisha-check --verify-vcg accepted violated ensures!" >&2
+test -s "$TMP_DIR/vcg_bad_ens.sdrcore"
+if "$CHECKER_BIN" --verify-vcg "$TMP_DIR/vcg_bad_ens.sdrcore" 2>/dev/null; then
+    echo "FAIL [vcg_cross_bad_ens_lean]: Lean sidra-check --verify-vcg accepted violated ensures!" >&2
     exit 1
 fi
 
-cat > "$TMP_DIR/vcg_div_zero.gsa" << 'EOF'
+cat > "$TMP_DIR/vcg_div_zero.sdr" << 'EOF'
 def divZero(): Int = 1 / 0
 def main(): Void = ()
 EOF
-if "$GEISHA_BIN" verify --dump-core "$TMP_DIR/vcg_div_zero.gscore" "$TMP_DIR/vcg_div_zero.gsa" >/dev/null 2>&1; then
-    echo "FAIL [vcg_cross_div_zero_compiler]: geisha verify accepted 1 / 0!" >&2
+if "$SIDRA_BIN" verify --dump-core "$TMP_DIR/vcg_div_zero.sdrcore" "$TMP_DIR/vcg_div_zero.sdr" >/dev/null 2>&1; then
+    echo "FAIL [vcg_cross_div_zero_compiler]: sidra verify accepted 1 / 0!" >&2
     exit 1
 fi
-test -s "$TMP_DIR/vcg_div_zero.gscore"
-if "$CHECKER_BIN" --verify-vcg "$TMP_DIR/vcg_div_zero.gscore" 2>/dev/null; then
-    echo "FAIL [vcg_cross_div_zero_lean]: Lean geisha-check --verify-vcg accepted 1 / 0!" >&2
+test -s "$TMP_DIR/vcg_div_zero.sdrcore"
+if "$CHECKER_BIN" --verify-vcg "$TMP_DIR/vcg_div_zero.sdrcore" 2>/dev/null; then
+    echo "FAIL [vcg_cross_div_zero_lean]: Lean sidra-check --verify-vcg accepted 1 / 0!" >&2
     exit 1
 fi
 
-cat > "$TMP_DIR/vcg_zero_bad_inv.gsa" << 'EOF'
+cat > "$TMP_DIR/vcg_zero_bad_inv.sdr" << 'EOF'
 def zeroBadInv(): Void = {
     while (false)
         invariant false
@@ -998,18 +998,18 @@ def zeroBadInv(): Void = {
 }
 def main(): Void = ()
 EOF
-if "$GEISHA_BIN" verify --dump-core "$TMP_DIR/vcg_zero_bad_inv.gscore" "$TMP_DIR/vcg_zero_bad_inv.gsa" >/dev/null 2>&1; then
-    echo "FAIL [vcg_cross_zero_inv_compiler]: geisha verify accepted entry invariant false!" >&2
+if "$SIDRA_BIN" verify --dump-core "$TMP_DIR/vcg_zero_bad_inv.sdrcore" "$TMP_DIR/vcg_zero_bad_inv.sdr" >/dev/null 2>&1; then
+    echo "FAIL [vcg_cross_zero_inv_compiler]: sidra verify accepted entry invariant false!" >&2
     exit 1
 fi
-test -s "$TMP_DIR/vcg_zero_bad_inv.gscore"
-if "$CHECKER_BIN" --verify-vcg "$TMP_DIR/vcg_zero_bad_inv.gscore" 2>/dev/null; then
-    echo "FAIL [vcg_cross_zero_inv_lean]: Lean geisha-check --verify-vcg accepted entry invariant false!" >&2
+test -s "$TMP_DIR/vcg_zero_bad_inv.sdrcore"
+if "$CHECKER_BIN" --verify-vcg "$TMP_DIR/vcg_zero_bad_inv.sdrcore" 2>/dev/null; then
+    echo "FAIL [vcg_cross_zero_inv_lean]: Lean sidra-check --verify-vcg accepted entry invariant false!" >&2
     exit 1
 fi
 
 # T1: Local Cell<Int> across while loop (havocCells preserves cellTys -> typed sym, no .getD .int)
-cat > "$TMP_DIR/vcg_local_cell.gsa" << 'EOF'
+cat > "$TMP_DIR/vcg_local_cell.sdr" << 'EOF'
 def localCellWhile(): Int
     ensures r -> r == r
 = {
@@ -1021,11 +1021,11 @@ def localCellWhile(): Int
 }
 def main(): Void = ()
 EOF
-"$GEISHA_BIN" verify --dump-core "$TMP_DIR/vcg_local_cell.gscore" "$TMP_DIR/vcg_local_cell.gsa" >/dev/null
-"$CHECKER_BIN" --verify-vcg "$TMP_DIR/vcg_local_cell.gscore"
+"$SIDRA_BIN" verify --dump-core "$TMP_DIR/vcg_local_cell.sdrcore" "$TMP_DIR/vcg_local_cell.sdr" >/dev/null
+"$CHECKER_BIN" --verify-vcg "$TMP_DIR/vcg_local_cell.sdrcore"
 
 # T2: Int64 shift by 32-bit Int count (<< 64) and Int <-> Int64 casts
-cat > "$TMP_DIR/vcg_i64_casts.gsa" << 'EOF'
+cat > "$TMP_DIR/vcg_i64_casts.sdr" << 'EOF'
 def shift64(x: Int64): Int64
     ensures r -> r == x
 = x << 64
@@ -1036,11 +1036,11 @@ def roundtripI64(x: Int): Int64
 
 def main(): Void = ()
 EOF
-"$GEISHA_BIN" verify --dump-core "$TMP_DIR/vcg_i64_casts.gscore" "$TMP_DIR/vcg_i64_casts.gsa" >/dev/null
-"$CHECKER_BIN" --verify-vcg "$TMP_DIR/vcg_i64_casts.gscore"
+"$SIDRA_BIN" verify --dump-core "$TMP_DIR/vcg_i64_casts.sdrcore" "$TMP_DIR/vcg_i64_casts.sdr" >/dev/null
+"$CHECKER_BIN" --verify-vcg "$TMP_DIR/vcg_i64_casts.sdrcore"
 
 # T3: Mutual recursion SCC decreases (positive + non-decreasing negative + missing-decreases negative)
-cat > "$TMP_DIR/vcg_mutrec_pos.gsa" << 'EOF'
+cat > "$TMP_DIR/vcg_mutrec_pos.sdr" << 'EOF'
 def isEven(n: Int): Bool
     requires n >= 0
     decreases n
@@ -1053,10 +1053,10 @@ def isOdd(n: Int): Bool
 
 def main(): Void = ()
 EOF
-"$GEISHA_BIN" verify --dump-core "$TMP_DIR/vcg_mutrec_pos.gscore" "$TMP_DIR/vcg_mutrec_pos.gsa" >/dev/null
-"$CHECKER_BIN" --verify-vcg "$TMP_DIR/vcg_mutrec_pos.gscore"
+"$SIDRA_BIN" verify --dump-core "$TMP_DIR/vcg_mutrec_pos.sdrcore" "$TMP_DIR/vcg_mutrec_pos.sdr" >/dev/null
+"$CHECKER_BIN" --verify-vcg "$TMP_DIR/vcg_mutrec_pos.sdrcore"
 
-cat > "$TMP_DIR/vcg_mutrec_nondec.gsa" << 'EOF'
+cat > "$TMP_DIR/vcg_mutrec_nondec.sdr" << 'EOF'
 def badEven(n: Int): Bool
     requires n >= 0
     decreases n
@@ -1069,17 +1069,17 @@ def badOdd(n: Int): Bool
 
 def main(): Void = ()
 EOF
-if "$GEISHA_BIN" verify --dump-core "$TMP_DIR/vcg_mutrec_nondec.gscore" "$TMP_DIR/vcg_mutrec_nondec.gsa" >/dev/null 2>&1; then
-    echo "FAIL [vcg_cross_mutrec_nondec_compiler]: geisha verify accepted non-decreasing mutual recursion!" >&2
+if "$SIDRA_BIN" verify --dump-core "$TMP_DIR/vcg_mutrec_nondec.sdrcore" "$TMP_DIR/vcg_mutrec_nondec.sdr" >/dev/null 2>&1; then
+    echo "FAIL [vcg_cross_mutrec_nondec_compiler]: sidra verify accepted non-decreasing mutual recursion!" >&2
     exit 1
 fi
-test -s "$TMP_DIR/vcg_mutrec_nondec.gscore"
-if "$CHECKER_BIN" --verify-vcg "$TMP_DIR/vcg_mutrec_nondec.gscore" 2>/dev/null; then
-    echo "FAIL [vcg_cross_mutrec_nondec_lean]: Lean geisha-check --verify-vcg accepted non-decreasing mutual recursion!" >&2
+test -s "$TMP_DIR/vcg_mutrec_nondec.sdrcore"
+if "$CHECKER_BIN" --verify-vcg "$TMP_DIR/vcg_mutrec_nondec.sdrcore" 2>/dev/null; then
+    echo "FAIL [vcg_cross_mutrec_nondec_lean]: Lean sidra-check --verify-vcg accepted non-decreasing mutual recursion!" >&2
     exit 1
 fi
 
-cat > "$TMP_DIR/vcg_mutrec_missing.gsa" << 'EOF'
+cat > "$TMP_DIR/vcg_mutrec_missing.sdr" << 'EOF'
 def missEven(n: Int): Bool
     requires n >= 0
     decreases n
@@ -1091,37 +1091,37 @@ def missOdd(n: Int): Bool
 
 def main(): Void = ()
 EOF
-if "$GEISHA_BIN" verify --dump-core "$TMP_DIR/vcg_mutrec_missing.gscore" "$TMP_DIR/vcg_mutrec_missing.gsa" >/dev/null 2>&1; then
-    echo "FAIL [vcg_cross_mutrec_missing_compiler]: geisha verify accepted mutual recursion missing decreases!" >&2
+if "$SIDRA_BIN" verify --dump-core "$TMP_DIR/vcg_mutrec_missing.sdrcore" "$TMP_DIR/vcg_mutrec_missing.sdr" >/dev/null 2>&1; then
+    echo "FAIL [vcg_cross_mutrec_missing_compiler]: sidra verify accepted mutual recursion missing decreases!" >&2
     exit 1
 fi
-test -s "$TMP_DIR/vcg_mutrec_missing.gscore"
-if "$CHECKER_BIN" --verify-vcg "$TMP_DIR/vcg_mutrec_missing.gscore" 2>/dev/null; then
-    echo "FAIL [vcg_cross_mutrec_missing_lean]: Lean geisha-check --verify-vcg accepted mutual recursion missing decreases!" >&2
+test -s "$TMP_DIR/vcg_mutrec_missing.sdrcore"
+if "$CHECKER_BIN" --verify-vcg "$TMP_DIR/vcg_mutrec_missing.sdrcore" 2>/dev/null; then
+    echo "FAIL [vcg_cross_mutrec_missing_lean]: Lean sidra-check --verify-vcg accepted mutual recursion missing decreases!" >&2
     exit 1
 fi
 
-# Z6b: Shadowed user `assume` MUST NOT act as built-in path assumption in geisha verify OR Lean geisha-check --verify-vcg
-cat > "$TMP_DIR/vcg_shadow_assume.gsa" << 'EOF'
+# Z6b: Shadowed user `assume` MUST NOT act as built-in path assumption in sidra verify OR Lean sidra-check --verify-vcg
+cat > "$TMP_DIR/vcg_shadow_assume.sdr" << 'EOF'
 def assume(b: Bool): Void = ()
 def observe(x: Int): Int
     ensures r -> r == 1
 = { assume(x == 1); x }
 def main(): Void = { let _ = observe(7); () }
 EOF
-if "$GEISHA_BIN" verify --dump-core "$TMP_DIR/vcg_shadow_assume.gscore" "$TMP_DIR/vcg_shadow_assume.gsa" >/dev/null 2>&1; then
-    echo "FAIL [vcg_shadow_assume_compiler]: geisha verify accepted bogus ensures via shadowed def assume!" >&2
+if "$SIDRA_BIN" verify --dump-core "$TMP_DIR/vcg_shadow_assume.sdrcore" "$TMP_DIR/vcg_shadow_assume.sdr" >/dev/null 2>&1; then
+    echo "FAIL [vcg_shadow_assume_compiler]: sidra verify accepted bogus ensures via shadowed def assume!" >&2
     exit 1
 fi
-test -s "$TMP_DIR/vcg_shadow_assume.gscore"
-if "$CHECKER_BIN" --verify-vcg "$TMP_DIR/vcg_shadow_assume.gscore" 2>/dev/null; then
-    echo "FAIL [vcg_shadow_assume_lean]: Lean geisha-check --verify-vcg accepted bogus ensures via shadowed def assume!" >&2
+test -s "$TMP_DIR/vcg_shadow_assume.sdrcore"
+if "$CHECKER_BIN" --verify-vcg "$TMP_DIR/vcg_shadow_assume.sdrcore" 2>/dev/null; then
+    echo "FAIL [vcg_shadow_assume_lean]: Lean sidra-check --verify-vcg accepted bogus ensures via shadowed def assume!" >&2
     exit 1
 fi
 
-# Z6b/Z8 direct `.gscore` regressions (must fail in VCG, NEVER in Parser!):
+# Z6b/Z8 direct `.sdrcore` regressions (must fail in VCG, NEVER in Parser!):
 # 1. Versioned `(vcg-format 2)` with bare `(fun "assume" ...)` -> deflected to `$bare$assume`, refuted by Z3
-cat > "$TMP_DIR/vcg_bare_shadow_assume.gscore" << 'EOF'
+cat > "$TMP_DIR/vcg_bare_shadow_assume.sdrcore" << 'EOF'
 (program
   (vcg-format 2)
   (adts)
@@ -1129,18 +1129,18 @@ cat > "$TMP_DIR/vcg_bare_shadow_assume.gscore" << 'EOF'
   (funs
     (fun "assume" (("b" bool)) void (lit-unit))
     (fun "observe" (("x" int)) int
-      (let "__gs_res"
+      (let "__sdr_res"
         (block
           (apply-dir "assume" (bin eqInt (var "x") (lit-int 1)))
           (var "x"))
         (block
-          (let "r" (var "__gs_res")
-            (apply-dir "__gs_ensures" (bin eqInt (var "r") (lit-int 1))))
-          (var "__gs_res"))))
+          (let "r" (var "__sdr_res")
+            (apply-dir "__sdr_ensures" (bin eqInt (var "r") (lit-int 1))))
+          (var "__sdr_res"))))
     (fun "main" () void (lit-unit))))
 EOF
-if "$CHECKER_BIN" --verify-vcg "$TMP_DIR/vcg_bare_shadow_assume.gscore" 2>"$TMP_DIR/vcg_err.txt"; then
-    echo "FAIL [vcg_bare_shadow_assume_lean]: Lean geisha-check --verify-vcg accepted bare shadowed (fun \"assume\" ...)!" >&2
+if "$CHECKER_BIN" --verify-vcg "$TMP_DIR/vcg_bare_shadow_assume.sdrcore" 2>"$TMP_DIR/vcg_err.txt"; then
+    echo "FAIL [vcg_bare_shadow_assume_lean]: Lean sidra-check --verify-vcg accepted bare shadowed (fun \"assume\" ...)!" >&2
     exit 1
 fi
 if ! grep -q "^VCG " "$TMP_DIR/vcg_err.txt"; then
@@ -1150,25 +1150,25 @@ if ! grep -q "^VCG " "$TMP_DIR/vcg_err.txt"; then
 fi
 
 # 2. Versioned `(vcg-format 2)` with bare `(extern "assume" (("p0" bool)) void)` -> VCG ERROR (fail-closed)
-cat > "$TMP_DIR/vcg_bare_extern_assume_v2.gscore" << 'EOF'
+cat > "$TMP_DIR/vcg_bare_extern_assume_v2.sdrcore" << 'EOF'
 (program
   (vcg-format 2)
   (adts)
   (externs (extern "assume" (("p0" bool)) void))
   (funs
     (fun "observe" (("x" int)) int
-      (let "__gs_res"
+      (let "__sdr_res"
         (block
           (apply-dir "assume" (bin eqInt (var "x") (lit-int 1)))
           (var "x"))
         (block
-          (let "r" (var "__gs_res")
-            (apply-dir "__gs_ensures" (bin eqInt (var "r") (lit-int 1))))
-          (var "__gs_res"))))
+          (let "r" (var "__sdr_res")
+            (apply-dir "__sdr_ensures" (bin eqInt (var "r") (lit-int 1))))
+          (var "__sdr_res"))))
     (fun "main" () void (lit-unit))))
 EOF
-if "$CHECKER_BIN" --verify-vcg "$TMP_DIR/vcg_bare_extern_assume_v2.gscore" 2>"$TMP_DIR/vcg_err.txt"; then
-    echo "FAIL [vcg_bare_extern_assume_v2_lean]: Lean geisha-check --verify-vcg accepted bare (extern \"assume\" ...)!" >&2
+if "$CHECKER_BIN" --verify-vcg "$TMP_DIR/vcg_bare_extern_assume_v2.sdrcore" 2>"$TMP_DIR/vcg_err.txt"; then
+    echo "FAIL [vcg_bare_extern_assume_v2_lean]: Lean sidra-check --verify-vcg accepted bare (extern \"assume\" ...)!" >&2
     exit 1
 fi
 if ! grep -q "^VCG ERROR" "$TMP_DIR/vcg_err.txt"; then
@@ -1177,25 +1177,25 @@ if ! grep -q "^VCG ERROR" "$TMP_DIR/vcg_err.txt"; then
     exit 1
 fi
 
-# 3. Unversioned legacy `.gscore` with `(extern "__gs_builtin_assume" ...)` (base2-ordinary-extern) -> VCG ERROR
-cat > "$TMP_DIR/vcg_legacy_builtin_extern.gscore" << 'EOF'
+# 3. Unversioned legacy `.sdrcore` with `(extern "__sdr_builtin_assume" ...)` (base2-ordinary-extern) -> VCG ERROR
+cat > "$TMP_DIR/vcg_legacy_builtin_extern.sdrcore" << 'EOF'
 (program
   (adts)
-  (externs (extern "__gs_builtin_assume" (("p0" bool)) void))
+  (externs (extern "__sdr_builtin_assume" (("p0" bool)) void))
   (funs
     (fun "observe" (("x" int)) int
-      (let "__gs_res"
+      (let "__sdr_res"
         (block
-          (apply-dir "__gs_builtin_assume" (bin eqInt (var "x") (lit-int 1)))
+          (apply-dir "__sdr_builtin_assume" (bin eqInt (var "x") (lit-int 1)))
           (var "x"))
         (block
-          (let "r" (var "__gs_res")
-            (apply-dir "__gs_ensures" (bin eqInt (var "r") (lit-int 1))))
-          (var "__gs_res"))))
+          (let "r" (var "__sdr_res")
+            (apply-dir "__sdr_ensures" (bin eqInt (var "r") (lit-int 1))))
+          (var "__sdr_res"))))
     (fun "main" () void (lit-unit))))
 EOF
-if "$CHECKER_BIN" --verify-vcg "$TMP_DIR/vcg_legacy_builtin_extern.gscore" 2>"$TMP_DIR/vcg_err.txt"; then
-    echo "FAIL [vcg_legacy_builtin_extern_lean]: Lean geisha-check --verify-vcg accepted unversioned legacy __gs_builtin_assume!" >&2
+if "$CHECKER_BIN" --verify-vcg "$TMP_DIR/vcg_legacy_builtin_extern.sdrcore" 2>"$TMP_DIR/vcg_err.txt"; then
+    echo "FAIL [vcg_legacy_builtin_extern_lean]: Lean sidra-check --verify-vcg accepted unversioned legacy __sdr_builtin_assume!" >&2
     exit 1
 fi
 if ! grep -q "^VCG ERROR" "$TMP_DIR/vcg_err.txt"; then
@@ -1204,25 +1204,25 @@ if ! grep -q "^VCG ERROR" "$TMP_DIR/vcg_err.txt"; then
     exit 1
 fi
 
-# 4. Unversioned legacy `.gscore` with `(extern "assume" ...)` -> VCG ERROR
-cat > "$TMP_DIR/vcg_legacy_bare_extern.gscore" << 'EOF'
+# 4. Unversioned legacy `.sdrcore` with `(extern "assume" ...)` -> VCG ERROR
+cat > "$TMP_DIR/vcg_legacy_bare_extern.sdrcore" << 'EOF'
 (program
   (adts)
   (externs (extern "assume" (("p0" bool)) void))
   (funs
     (fun "observe" (("x" int)) int
-      (let "__gs_res"
+      (let "__sdr_res"
         (block
           (apply-dir "assume" (bin eqInt (var "x") (lit-int 1)))
           (var "x"))
         (block
-          (let "r" (var "__gs_res")
-            (apply-dir "__gs_ensures" (bin eqInt (var "r") (lit-int 1))))
-          (var "__gs_res"))))
+          (let "r" (var "__sdr_res")
+            (apply-dir "__sdr_ensures" (bin eqInt (var "r") (lit-int 1))))
+          (var "__sdr_res"))))
     (fun "main" () void (lit-unit))))
 EOF
-if "$CHECKER_BIN" --verify-vcg "$TMP_DIR/vcg_legacy_bare_extern.gscore" 2>"$TMP_DIR/vcg_err.txt"; then
-    echo "FAIL [vcg_legacy_bare_extern_lean]: Lean geisha-check --verify-vcg accepted unversioned legacy extern assume!" >&2
+if "$CHECKER_BIN" --verify-vcg "$TMP_DIR/vcg_legacy_bare_extern.sdrcore" 2>"$TMP_DIR/vcg_err.txt"; then
+    echo "FAIL [vcg_legacy_bare_extern_lean]: Lean sidra-check --verify-vcg accepted unversioned legacy extern assume!" >&2
     exit 1
 fi
 if ! grep -q "^VCG ERROR" "$TMP_DIR/vcg_err.txt"; then
@@ -1231,43 +1231,43 @@ if ! grep -q "^VCG ERROR" "$TMP_DIR/vcg_err.txt"; then
     exit 1
 fi
 
-# D1: Production compiler verified kernels in-place inside host modules (`diag.gsa`, `codegen.gsa`, `codegen/wasmgc.gsa`, `core.gsa`)
-#     AND mixed-module `verified def` root-sliced `.gscore`, 100% cross-verified by Z3 and Lean 4 VCG!
-"$GEISHA_BIN" verify --src-root . \
+# D1: Production compiler verified kernels in-place inside host modules (`diag.sdr`, `codegen.sdr`, `codegen/wasmgc.sdr`, `core.sdr`)
+#     AND mixed-module `verified def` root-sliced `.sdrcore`, 100% cross-verified by Z3 and Lean 4 VCG!
+"$SIDRA_BIN" verify --src-root . \
     --fn clampOffset --fn clampSpanEnd --fn hexDigitUpperByte --fn hexNibbleVal \
-    --dump-core "$TMP_DIR/vk_diag.gscore" src/diag.gsa
-"$CHECKER_BIN" --verify-vcg "$TMP_DIR/vk_diag.gscore"
+    --dump-core "$TMP_DIR/vk_diag.sdrcore" src/diag.sdr
+"$CHECKER_BIN" --verify-vcg "$TMP_DIR/vk_diag.sdrcore"
 
-"$GEISHA_BIN" verify --src-root . \
+"$SIDRA_BIN" verify --src-root . \
     --fn alignUp8 --fn alignUp16 --fn bitmapWordIdx --fn bitmapBitMask \
-    --dump-core "$TMP_DIR/vk_codegen.gscore" src/codegen/ir.gsa
-"$CHECKER_BIN" --verify-vcg "$TMP_DIR/vk_codegen.gscore"
+    --dump-core "$TMP_DIR/vk_codegen.sdrcore" src/codegen/ir.sdr
+"$CHECKER_BIN" --verify-vcg "$TMP_DIR/vk_codegen.sdrcore"
 
-"$GEISHA_BIN" verify --src-root . \
+"$SIDRA_BIN" verify --src-root . \
     --fn uleb32Next --fn uleb32Byte --fn uleb32Len \
     --fn sleb32Done --fn sleb32Next --fn sleb32Byte --fn sleb32Len \
     --fn sleb64Done --fn sleb64Next --fn sleb64Byte --fn sleb64Len \
-    --dump-core "$TMP_DIR/vk_wasmgc.gscore" src/codegen/wasmgc.gsa
-"$CHECKER_BIN" --verify-vcg "$TMP_DIR/vk_wasmgc.gscore"
+    --dump-core "$TMP_DIR/vk_wasmgc.sdrcore" src/codegen/wasmgc.sdr
+"$CHECKER_BIN" --verify-vcg "$TMP_DIR/vk_wasmgc.sdrcore"
 
-"$GEISHA_BIN" verify --src-root . \
+"$SIDRA_BIN" verify --src-root . \
     --fn coFreshNextId --fn coFreshBatchEnd --fn coFlatTotalArity \
     --fn coSpecSlotStepArity --fn coAnfInFloatPrefix --fn coPatSeqStatus --fn coInlineBudgetAllows \
-    --dump-core "$TMP_DIR/vk_core.gscore" src/core.gsa
-"$CHECKER_BIN" --verify-vcg "$TMP_DIR/vk_core.gscore"
+    --dump-core "$TMP_DIR/vk_core.sdrcore" src/core.sdr
+"$CHECKER_BIN" --verify-vcg "$TMP_DIR/vk_core.sdrcore"
 
 # Hash and Map numeric kernels are cross-checked independently of the string scan.
-"$GEISHA_BIN" verify std.hash
-"$GEISHA_BIN" verify std.map
-"$GEISHA_BIN" verify --fn nonNegativeHash --dump-core "$TMP_DIR/hash_kernel.gscore" std.hash
-"$CHECKER_BIN" --verify-vcg "$TMP_DIR/hash_kernel.gscore"
-"$GEISHA_BIN" verify --fn hashTag --fn isOccupied --fn homeSlot --fn nextSlot --fn loadLimit --fn capacityFor \
+"$SIDRA_BIN" verify std.hash
+"$SIDRA_BIN" verify std.map
+"$SIDRA_BIN" verify --fn nonNegativeHash --dump-core "$TMP_DIR/hash_kernel.sdrcore" std.hash
+"$CHECKER_BIN" --verify-vcg "$TMP_DIR/hash_kernel.sdrcore"
+"$SIDRA_BIN" verify --fn hashTag --fn isOccupied --fn homeSlot --fn nextSlot --fn loadLimit --fn capacityFor \
     --fn packCounts --fn liveCount --fn usedCount --fn canCompact \
-    --dump-core "$TMP_DIR/map_kernels.gscore" std.map
-"$CHECKER_BIN" --verify-vcg "$TMP_DIR/map_kernels.gscore"
+    --dump-core "$TMP_DIR/map_kernels.sdrcore" std.map
+"$CHECKER_BIN" --verify-vcg "$TMP_DIR/map_kernels.sdrcore"
 echo "PASS [map_hash_numeric_kernel_contracts]"
 
-cat > "$TMP_DIR/mixed_verified_def.gsa" << 'EOF'
+cat > "$TMP_DIR/mixed_verified_def.sdr" << 'EOF'
 use std.str.intToStr
 
 pub verified def clampUnit(x: Int): Int
@@ -1278,11 +1278,11 @@ pub def unverifiedLogger(x: Int): String = "val=" + intToStr(clampUnit(x))
 
 def main(): Void = printLn(unverifiedLogger(42))
 EOF
-"$GEISHA_BIN" verify --dump-core "$TMP_DIR/mixed_verified_def.gscore" "$TMP_DIR/mixed_verified_def.gsa"
-"$CHECKER_BIN" --verify-vcg "$TMP_DIR/mixed_verified_def.gscore"
+"$SIDRA_BIN" verify --dump-core "$TMP_DIR/mixed_verified_def.sdrcore" "$TMP_DIR/mixed_verified_def.sdr"
+"$CHECKER_BIN" --verify-vcg "$TMP_DIR/mixed_verified_def.sdrcore"
 
 # Null-pointer niche scoped MutArray (Option Ptr) layout certificate check
-cat > "$TMP_DIR/opt_ptr_array_niche.gsa" << 'EOF'
+cat > "$TMP_DIR/opt_ptr_array_niche.sdr" << 'EOF'
 use std.option.{Option, Some, None}
 
 def main(): Void = {
@@ -1296,12 +1296,12 @@ def main(): Void = {
     ()
 }
 EOF
-"$GEISHA_BIN" --dump-core "$TMP_DIR/opt_ptr_array_niche.gscore" -o "$TMP_DIR/opt_ptr_array_niche" "$TMP_DIR/opt_ptr_array_niche.gsa"
+"$SIDRA_BIN" --dump-core "$TMP_DIR/opt_ptr_array_niche.sdrcore" -o "$TMP_DIR/opt_ptr_array_niche" "$TMP_DIR/opt_ptr_array_niche.sdr"
 "$TMP_DIR/opt_ptr_array_niche"
-"$CHECKER_BIN" "$TMP_DIR/opt_ptr_array_niche.gscore"
+"$CHECKER_BIN" "$TMP_DIR/opt_ptr_array_niche.sdrcore"
 
 # Distinguish Option (CFnPtr ...) (16B tagged noscan) from Option Ptr (8B null-niche)
-cat > "$TMP_DIR/opt_cfnptr_array.gsa" << 'EOF'
+cat > "$TMP_DIR/opt_cfnptr_array.sdr" << 'EOF'
 use std.option.{Option, Some, None}
 
 def idInt(x: Int): Int = x
@@ -1316,14 +1316,14 @@ def main(): Void = {
     ()
 }
 EOF
-"$GEISHA_BIN" --dump-core "$TMP_DIR/opt_cfnptr_array.gscore" -o "$TMP_DIR/opt_cfnptr_array" "$TMP_DIR/opt_cfnptr_array.gsa"
+"$SIDRA_BIN" --dump-core "$TMP_DIR/opt_cfnptr_array.sdrcore" -o "$TMP_DIR/opt_cfnptr_array" "$TMP_DIR/opt_cfnptr_array.sdr"
 "$TMP_DIR/opt_cfnptr_array"
-"$CHECKER_BIN" "$TMP_DIR/opt_cfnptr_array.gscore"
-echo "PASS [opt_ptr_array_niche_lean]: Lean geisha-check verified MutArray (Option Ptr) null-niche & MutArray (Option (CFnPtr ...)) 16B noscan layout"
+"$CHECKER_BIN" "$TMP_DIR/opt_cfnptr_array.sdrcore"
+echo "PASS [opt_ptr_array_niche_lean]: Lean sidra-check verified MutArray (Option Ptr) null-niche & MutArray (Option (CFnPtr ...)) 16B noscan layout"
 
-# User ADT named `Arena` passes Lean CoreGeisha checker with traced pointer-array layout,
+# User ADT named `Arena` passes Lean CoreSidra checker with traced pointer-array layout,
 # while retired primitive Core type atom `arena` is rejected by Lean parser/checker.
-cat > "$TMP_DIR/user_arena_adt.gsa" << 'EOF'
+cat > "$TMP_DIR/user_arena_adt.sdr" << 'EOF'
 data Arena {
     Label(String),
     Empty,
@@ -1338,20 +1338,20 @@ def main(): Void = {
     ()
 }
 EOF
-"$GEISHA_BIN" --dump-core "$TMP_DIR/user_arena_adt.gscore" -o "$TMP_DIR/user_arena_adt" "$TMP_DIR/user_arena_adt.gsa"
+"$SIDRA_BIN" --dump-core "$TMP_DIR/user_arena_adt.sdrcore" -o "$TMP_DIR/user_arena_adt" "$TMP_DIR/user_arena_adt.sdr"
 "$TMP_DIR/user_arena_adt"
-"$CHECKER_BIN" "$TMP_DIR/user_arena_adt.gscore"
+"$CHECKER_BIN" "$TMP_DIR/user_arena_adt.sdrcore"
 
-cat > "$TMP_DIR/retired_arena_baseline_int.gscore" << 'EOF'
+cat > "$TMP_DIR/retired_arena_baseline_int.sdrcore" << 'EOF'
 (program
   (adts)
   (externs)
   (funs
     (fun "f" (("x" int)) int (var "x"))))
 EOF
-"$CHECKER_BIN" "$TMP_DIR/retired_arena_baseline_int.gscore"
+"$CHECKER_BIN" "$TMP_DIR/retired_arena_baseline_int.sdrcore"
 
-cat > "$TMP_DIR/retired_arena_atom.gscore" << 'EOF'
+cat > "$TMP_DIR/retired_arena_atom.sdrcore" << 'EOF'
 (program
   (adts)
   (externs)
@@ -1359,17 +1359,17 @@ cat > "$TMP_DIR/retired_arena_atom.gscore" << 'EOF'
     (fun "f" (("x" arena)) arena (var "x"))))
 EOF
 set +e
-ARENA_ATOM_ERR="$("$CHECKER_BIN" "$TMP_DIR/retired_arena_atom.gscore" 2>&1)"
+ARENA_ATOM_ERR="$("$CHECKER_BIN" "$TMP_DIR/retired_arena_atom.sdrcore" 2>&1)"
 ARENA_ATOM_RC=$?
 set -e
 if [ "$ARENA_ATOM_RC" -eq 0 ] || ! printf '%s' "$ARENA_ATOM_ERR" | grep -q "invalid type"; then
-    echo "FAIL [retired_arena_atom]: Lean geisha-check should reject retired 'arena' Core type atom with 'invalid type', got rc=$ARENA_ATOM_RC: $ARENA_ATOM_ERR" >&2
+    echo "FAIL [retired_arena_atom]: Lean sidra-check should reject retired 'arena' Core type atom with 'invalid type', got rc=$ARENA_ATOM_RC: $ARENA_ATOM_ERR" >&2
     exit 1
 fi
-echo "PASS [user_arena_and_retired_arena_atom]: Lean geisha-check accepts user ADT Arena + valid int baseline and rejects retired primitive arena atom"
+echo "PASS [user_arena_and_retired_arena_atom]: Lean sidra-check accepts user ADT Arena + valid int baseline and rejects retired primitive arena atom"
 
 # Generalized non-null GC pointer null-niche + pure nullary enum unboxing Lean LP64 ABI cross-check
-cat > "$TMP_DIR/opt_gc_niche_and_enum.gsa" << 'EOF'
+cat > "$TMP_DIR/opt_gc_niche_and_enum.sdr" << 'EOF'
 use std.option.{Option, Some, None}
 
 data Color6 {
@@ -1424,10 +1424,10 @@ def main(): Void = {
     if (total != 217 || fRes != "ok") panic("holder/frame mismatch")
 }
 EOF
-"$GEISHA_BIN" --dump-core "$TMP_DIR/opt_gc_niche_and_enum.gscore" -o "$TMP_DIR/opt_gc_niche_and_enum" "$TMP_DIR/opt_gc_niche_and_enum.gsa"
+"$SIDRA_BIN" --dump-core "$TMP_DIR/opt_gc_niche_and_enum.sdrcore" -o "$TMP_DIR/opt_gc_niche_and_enum" "$TMP_DIR/opt_gc_niche_and_enum.sdr"
 "$TMP_DIR/opt_gc_niche_and_enum"
-"$CHECKER_BIN" "$TMP_DIR/opt_gc_niche_and_enum.gscore"
-python3 - "$TMP_DIR/opt_gc_niche_and_enum.gscore" "$TMP_DIR/opt_gc_niche_bad.gscore" <<'PYTHON'
+"$CHECKER_BIN" "$TMP_DIR/opt_gc_niche_and_enum.sdrcore"
+python3 - "$TMP_DIR/opt_gc_niche_and_enum.sdrcore" "$TMP_DIR/opt_gc_niche_bad.sdrcore" <<'PYTHON'
 from pathlib import Path
 import re
 import sys
@@ -1442,14 +1442,14 @@ m_holder = re.search(r'\(adt-masks "Holder"\s+\(vmask 0 static\)\s+\(vmask 1 \(m
 assert m_holder is not None, f"expected boxed Holder with exact mask 82 (words 1,4,6), got:\n{core}"
 m_frame = re.search(r'\(adt-masks "Frame"\s+\(vmask 0 \(mask 8\)\)\s+\(vmask 1 static\)\)', core)
 assert m_frame is not None, f"expected boxed Frame with exact mask 8 (word 3 after 16B Option ScopedPtr), got:\n{core}"
-# Negative check: forging 16B stride on null-niched Option String must be rejected by Lean geisha-check
+# Negative check: forging 16B stride on null-niched Option String must be rejected by Lean sidra-check
 forged = core.replace("pointer-array 8 (slots 0)", "pointer-array 16 (slots 8)", 1)
 assert forged != core
 Path(sys.argv[2]).write_text(forged)
 PYTHON
-if "$CHECKER_BIN" "$TMP_DIR/opt_gc_niche_bad.gscore" > "$TMP_DIR/opt_gc_niche_bad.log" 2>&1; then
-    echo "FAIL [opt_gc_niche_and_enum_neg]: Lean geisha-check accepted forged 16B layout for Option String" >&2
+if "$CHECKER_BIN" "$TMP_DIR/opt_gc_niche_bad.sdrcore" > "$TMP_DIR/opt_gc_niche_bad.log" 2>&1; then
+    echo "FAIL [opt_gc_niche_and_enum_neg]: Lean sidra-check accepted forged 16B layout for Option String" >&2
     exit 1
 fi
-echo "PASS [opt_gc_niche_and_enum_lean]: Lean geisha-check verified 8B GC-pointer null-niche, 16B nested Option, unboxed 4B Color6 enum, boxed Holder (mask 82), and Frame with Option ScopedPtr (mask 8) (plus fail-closed negative check)"
-echo "PASS [vcg_live_cross_verification]: geisha verify --dump-core <-> Lean geisha-check --verify-vcg cross-checked (positive + fail-closed + violated ensures/divZero/entryInv + T1 local cell + T2 Int64 shift/casts + T3 mutual-rec decreases + Z6b shadowed assume + in-place compiler kernels + mixed verified def)"
+echo "PASS [opt_gc_niche_and_enum_lean]: Lean sidra-check verified 8B GC-pointer null-niche, 16B nested Option, unboxed 4B Color6 enum, boxed Holder (mask 82), and Frame with Option ScopedPtr (mask 8) (plus fail-closed negative check)"
+echo "PASS [vcg_live_cross_verification]: sidra verify --dump-core <-> Lean sidra-check --verify-vcg cross-checked (positive + fail-closed + violated ensures/divZero/entryInv + T1 local cell + T2 Int64 shift/casts + T3 mutual-rec decreases + Z6b shadowed assume + in-place compiler kernels + mixed verified def)"

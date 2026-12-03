@@ -1,0 +1,225 @@
+#ifndef SDR_OS_THREAD_H
+#define SDR_OS_THREAD_H
+
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <setjmp.h>
+
+#if defined(_WIN32)
+
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#include <process.h>
+
+typedef SRWLOCK sdr_mutex_t;
+#define SDR_MUTEX_INIT SRWLOCK_INIT
+
+typedef CONDITION_VARIABLE sdr_cond_t;
+#define SDR_COND_INIT CONDITION_VARIABLE_INIT
+
+typedef INIT_ONCE sdr_once_t;
+#define SDR_ONCE_INIT INIT_ONCE_STATIC_INIT
+
+typedef HANDLE sdr_thread_t;
+typedef DWORD sdr_thread_id_t;
+typedef DWORD sdr_tls_key_t;
+
+#define SDR_TLS_DTOR_CC WINAPI
+#define SDR_SAVE_REGS(jb) ((void)setjmp(jb))
+
+static inline void sdr_mutex_init(sdr_mutex_t *m) { InitializeSRWLock(m); }
+static inline void sdr_mutex_destroy(sdr_mutex_t *m) { (void)m; }
+static inline void sdr_mutex_lock(sdr_mutex_t *m) { AcquireSRWLockExclusive(m); }
+static inline void sdr_mutex_unlock(sdr_mutex_t *m) { ReleaseSRWLockExclusive(m); }
+
+static inline void sdr_cond_init(sdr_cond_t *c) { InitializeConditionVariable(c); }
+static inline void sdr_cond_destroy(sdr_cond_t *c) { (void)c; }
+static inline void sdr_cond_wait(sdr_cond_t *c, sdr_mutex_t *m)
+{
+    SleepConditionVariableSRW(c, m, INFINITE, 0);
+}
+static inline bool sdr_cond_timedwait_ms(sdr_cond_t *c, sdr_mutex_t *m, uint32_t timeout_ms)
+{
+    BOOL ok = SleepConditionVariableSRW(c, m, (DWORD)timeout_ms, 0);
+    return (!ok && GetLastError() == ERROR_TIMEOUT);
+}
+static inline void sdr_cond_signal(sdr_cond_t *c) { WakeConditionVariable(c); }
+static inline void sdr_cond_broadcast(sdr_cond_t *c) { WakeAllConditionVariable(c); }
+
+typedef struct {
+    void (*fn)(void);
+} sdr_win_once_ctx_t;
+
+static BOOL CALLBACK sdr_win_once_trampoline(PINIT_ONCE once, PVOID param, PVOID *ctx)
+{
+    (void)once;
+    (void)ctx;
+    sdr_win_once_ctx_t *c = (sdr_win_once_ctx_t *)param;
+    if (c != NULL && c->fn != NULL) c->fn();
+    return TRUE;
+}
+
+static inline void sdr_once_run(sdr_once_t *o, void (*fn)(void))
+{
+    sdr_win_once_ctx_t c = { fn };
+    InitOnceExecuteOnce(o, sdr_win_once_trampoline, &c, NULL);
+}
+
+static inline sdr_thread_id_t sdr_thread_self_id(void) { return GetCurrentThreadId(); }
+static inline bool sdr_thread_id_equal(sdr_thread_id_t a, sdr_thread_id_t b) { return a == b; }
+
+typedef struct {
+    void *(*fn)(void *);
+    void *arg;
+} sdr_win_thr_pack_t;
+
+static unsigned __stdcall sdr_win_thr_entry(void *p)
+{
+    sdr_win_thr_pack_t *pack = (sdr_win_thr_pack_t *)p;
+    void *(*fn)(void *) = pack->fn;
+    void *arg = pack->arg;
+    free(pack);
+    (void)fn(arg);
+    return 0;
+}
+
+#ifndef STACK_SIZE_PARAM_IS_A_RESERVATION
+#define STACK_SIZE_PARAM_IS_A_RESERVATION 0x00010000u
+#endif
+
+static inline int sdr_thread_create(sdr_thread_t *out, void *(*fn)(void *), void *arg, bool detached)
+{
+    sdr_win_thr_pack_t *pack = (sdr_win_thr_pack_t *)malloc(sizeof(sdr_win_thr_pack_t));
+    if (pack == NULL) return -1;
+    pack->fn = fn;
+    pack->arg = arg;
+    uintptr_t h = _beginthreadex(
+        NULL,
+        8u * 1024u * 1024u,
+        sdr_win_thr_entry,
+        pack,
+        STACK_SIZE_PARAM_IS_A_RESERVATION,
+        NULL
+    );
+    if (h == 0) {
+        free(pack);
+        return -1;
+    }
+    if (detached) {
+        CloseHandle((HANDLE)h);
+        if (out != NULL) *out = NULL;
+    } else if (out != NULL) {
+        *out = (HANDLE)h;
+    }
+    return 0;
+}
+
+static inline void sdr_thread_join(sdr_thread_t t)
+{
+    if (t != NULL) {
+        WaitForSingleObject(t, INFINITE);
+        CloseHandle(t);
+    }
+}
+
+static inline void sdr_thread_detach(sdr_thread_t t)
+{
+    if (t != NULL) {
+        CloseHandle(t);
+    }
+}
+
+static inline bool sdr_tls_key_create(sdr_tls_key_t *k, void (SDR_TLS_DTOR_CC *dtor)(void *))
+{
+    *k = FlsAlloc(dtor);
+    return *k != FLS_OUT_OF_INDEXES;
+}
+
+static inline bool sdr_tls_set(sdr_tls_key_t k, void *val)
+{
+    if (k == FLS_OUT_OF_INDEXES) return false;
+    return FlsSetValue(k, val) != 0;
+}
+
+#else
+
+#include <errno.h>
+#include <pthread.h>
+#include <time.h>
+
+typedef pthread_mutex_t sdr_mutex_t;
+#define SDR_MUTEX_INIT PTHREAD_MUTEX_INITIALIZER
+
+typedef pthread_cond_t sdr_cond_t;
+#define SDR_COND_INIT PTHREAD_COND_INITIALIZER
+
+typedef pthread_once_t sdr_once_t;
+#define SDR_ONCE_INIT PTHREAD_ONCE_INIT
+
+typedef pthread_t sdr_thread_t;
+typedef pthread_t sdr_thread_id_t;
+typedef pthread_key_t sdr_tls_key_t;
+
+#define SDR_TLS_DTOR_CC
+#define SDR_SAVE_REGS(jb) _setjmp(jb)
+
+static inline void sdr_mutex_init(sdr_mutex_t *m) { pthread_mutex_init(m, NULL); }
+static inline void sdr_mutex_destroy(sdr_mutex_t *m) { pthread_mutex_destroy(m); }
+static inline void sdr_mutex_lock(sdr_mutex_t *m) { pthread_mutex_lock(m); }
+static inline void sdr_mutex_unlock(sdr_mutex_t *m) { pthread_mutex_unlock(m); }
+
+static inline void sdr_cond_init(sdr_cond_t *c) { pthread_cond_init(c, NULL); }
+static inline void sdr_cond_destroy(sdr_cond_t *c) { pthread_cond_destroy(c); }
+static inline void sdr_cond_wait(sdr_cond_t *c, sdr_mutex_t *m) { pthread_cond_wait(c, m); }
+static inline bool sdr_cond_timedwait_ms(sdr_cond_t *c, sdr_mutex_t *m, uint32_t timeout_ms)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    int64_t total_ns = (int64_t)ts.tv_nsec + (int64_t)timeout_ms * 1000000LL;
+    ts.tv_sec += (time_t)(total_ns / 1000000000LL);
+    ts.tv_nsec = (long)(total_ns % 1000000000LL);
+    return pthread_cond_timedwait(c, m, &ts) == ETIMEDOUT;
+}
+static inline void sdr_cond_signal(sdr_cond_t *c) { pthread_cond_signal(c); }
+static inline void sdr_cond_broadcast(sdr_cond_t *c) { pthread_cond_broadcast(c); }
+
+static inline void sdr_once_run(sdr_once_t *o, void (*fn)(void)) { pthread_once(o, fn); }
+
+static inline sdr_thread_id_t sdr_thread_self_id(void) { return pthread_self(); }
+static inline bool sdr_thread_id_equal(sdr_thread_id_t a, sdr_thread_id_t b) { return pthread_equal(a, b) != 0; }
+
+static inline int sdr_thread_create(sdr_thread_t *out, void *(*fn)(void *), void *arg, bool detached)
+{
+    pthread_t tid;
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    if (detached) {
+        pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    }
+    int rc = pthread_create(&tid, &attr, fn, arg);
+    pthread_attr_destroy(&attr);
+    if (rc == 0 && out != NULL) {
+        *out = tid;
+    }
+    return rc;
+}
+
+static inline void sdr_thread_join(sdr_thread_t t) { pthread_join(t, NULL); }
+static inline void sdr_thread_detach(sdr_thread_t t) { pthread_detach(t); }
+
+static inline bool sdr_tls_key_create(sdr_tls_key_t *k, void (*dtor)(void *))
+{
+    return pthread_key_create(k, dtor) == 0;
+}
+
+static inline bool sdr_tls_set(sdr_tls_key_t k, void *val)
+{
+    return pthread_setspecific(k, val) == 0;
+}
+
+#endif
+
+#endif

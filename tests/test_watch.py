@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""End-to-end tests for `geisha test --watch` and `geisha run --watch`."""
+"""End-to-end tests for `sidra test --watch` and `sidra run --watch`."""
 
 from __future__ import annotations
 
@@ -64,16 +64,16 @@ def stop_proc(proc: subprocess.Popen[str]) -> None:
             proc.wait(timeout=5)
 
 
-def test_watch_test_project(geisha_bin: str, env: dict[str, str]) -> None:
-    with tempfile.TemporaryDirectory(prefix="geisha_watch_test_") as td:
+def test_watch_test_project(sidra_bin: str, env: dict[str, str]) -> None:
+    with tempfile.TemporaryDirectory(prefix="sidra_watch_test_") as td:
         root = Path(td)
         (root / "src").mkdir()
         (root / "tests").mkdir()
-        toml_path = root / "geisha.toml"
+        toml_path = root / "sidra.toml"
         toml_path.write_text('name = "watch_demo"\nversion = "0.1.0"\n', encoding="utf-8")
-        lib_path = root / "src" / "watch_demo.gsa"
+        lib_path = root / "src" / "watch_demo.sdr"
         lib_path.write_text("pub def answer(): Int = 42\n", encoding="utf-8")
-        spec_path = root / "tests" / "spec.gsa"
+        spec_path = root / "tests" / "spec.sdr"
         spec_path.write_text(
             "use watch_demo.answer\n"
             "use sys.proc.exit\n"
@@ -82,7 +82,7 @@ def test_watch_test_project(geisha_bin: str, env: dict[str, str]) -> None:
         )
 
         proc = subprocess.Popen(
-            [geisha_bin, "test", "--watch"],
+            [sidra_bin, "test", "--watch"],
             cwd=str(root),
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
@@ -106,23 +106,23 @@ def test_watch_test_project(geisha_bin: str, env: dict[str, str]) -> None:
             out3 = reader.read_until("Watching for changes...")
             assert "Change detected" in out3 and "All 1 test target(s) passed." in out3, f"expected passing re-run:\n{out3}"
 
-            # 3. Edit geisha.toml -> watcher detects manifest change and re-runs
+            # 3. Edit sidra.toml -> watcher detects manifest change and re-runs
             time.sleep(0.1)
             atomic_write(toml_path, 'name = "watch_demo"\nversion = "0.1.1"\n')
             out4 = reader.read_until("Watching for changes...")
-            assert "Change detected" in out4 and "All 1 test target(s) passed." in out4, f"expected geisha.toml re-run:\n{out4}"
+            assert "Change detected" in out4 and "All 1 test target(s) passed." in out4, f"expected sidra.toml re-run:\n{out4}"
         finally:
             stop_proc(proc)
 
 
-def test_watch_run_script(geisha_bin: str, env: dict[str, str]) -> None:
-    with tempfile.TemporaryDirectory(prefix="geisha_watch_run_") as td:
+def test_watch_run_script(sidra_bin: str, env: dict[str, str]) -> None:
+    with tempfile.TemporaryDirectory(prefix="sidra_watch_run_") as td:
         root = Path(td)
-        script_path = root / "hello.gsa"
+        script_path = root / "hello.sdr"
         script_path.write_text("def main(): Void = printLn(\"RUN_V1\")\n", encoding="utf-8")
 
         proc = subprocess.Popen(
-            [geisha_bin, "run", "--watch", str(script_path)],
+            [sidra_bin, "run", "--watch", str(script_path)],
             cwd=str(root),
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
@@ -142,8 +142,8 @@ def test_watch_run_script(geisha_bin: str, env: dict[str, str]) -> None:
             stop_proc(proc)
 
 
-def test_watch_run_long_running_and_sigterm(geisha_bin: str, env: dict[str, str]) -> None:
-    """Verify `geisha run --watch` restarts a still-running child on edit and cleans up its process group on SIGTERM."""
+def test_watch_run_long_running_and_sigterm(sidra_bin: str, env: dict[str, str]) -> None:
+    """Verify `sidra run --watch` restarts a still-running child on edit and cleans up its process group on SIGTERM."""
     import re
     import signal
 
@@ -209,13 +209,13 @@ def test_watch_run_long_running_and_sigterm(geisha_bin: str, env: dict[str, str]
         except OSError:
             return False
 
-    with tempfile.TemporaryDirectory(prefix="geisha_watch_daemon_") as td:
+    with tempfile.TemporaryDirectory(prefix="sidra_watch_daemon_") as td:
         root = Path(td)
-        script_path = root / "server.gsa"
+        script_path = root / "server.sdr"
         script_v1 = (
             "use sys.time.sleepMs\n"
             "use std.str.intToStr\n"
-            "extern \"gs_sys_getpid\" def c_getpid(): Int\n"
+            "extern \"sdr_sys_getpid\" def c_getpid(): Int\n"
             "def main(): Void = {\n"
             "    printLn(\"SERVER_V1_PID=\" + intToStr(c_getpid()));\n"
             "    while (true) { sleepMs(50) }\n"
@@ -224,7 +224,7 @@ def test_watch_run_long_running_and_sigterm(geisha_bin: str, env: dict[str, str]
         script_v2 = (
             "use sys.time.sleepMs\n"
             "use std.str.intToStr\n"
-            "extern \"gs_sys_getpid\" def c_getpid(): Int\n"
+            "extern \"sdr_sys_getpid\" def c_getpid(): Int\n"
             "def main(): Void = {\n"
             "    printLn(\"SERVER_V2_PID=\" + intToStr(c_getpid()));\n"
             "    while (true) { sleepMs(50) }\n"
@@ -233,7 +233,7 @@ def test_watch_run_long_running_and_sigterm(geisha_bin: str, env: dict[str, str]
         script_path.write_text(script_v1, encoding="utf-8")
 
         proc = subprocess.Popen(
-            [geisha_bin, "run", "--watch", str(script_path)],
+            [sidra_bin, "run", "--watch", str(script_path)],
             cwd=str(root),
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
@@ -314,18 +314,18 @@ def test_watch_run_long_running_and_sigterm(geisha_bin: str, env: dict[str, str]
 
 
 def main() -> int:
-    geisha_bin = sys.argv[1] if len(sys.argv) > 1 else os.environ.get("GEISHA_BIN", "build/geisha2")
-    geisha_bin = str(Path(geisha_bin).resolve())
+    sidra_bin = sys.argv[1] if len(sys.argv) > 1 else os.environ.get("SIDRA_BIN", "build/sidra2")
+    sidra_bin = str(Path(sidra_bin).resolve())
     env = os.environ.copy()
-    if env.get("GEISHA_RUNTIME"):
-        env["GEISHA_RUNTIME"] = str(Path(env["GEISHA_RUNTIME"]).resolve())
-    env["GEISHA_WATCH_POLL_MS"] = "50"
-    env["GEISHA_WATCH_NO_CLEAR"] = "1"
+    if env.get("SIDRA_RUNTIME"):
+        env["SIDRA_RUNTIME"] = str(Path(env["SIDRA_RUNTIME"]).resolve())
+    env["SIDRA_WATCH_POLL_MS"] = "50"
+    env["SIDRA_WATCH_NO_CLEAR"] = "1"
 
-    test_watch_test_project(geisha_bin, env)
-    test_watch_run_script(geisha_bin, env)
-    test_watch_run_long_running_and_sigterm(geisha_bin, env)
-    print("PASS [geisha_watch]: `geisha test --watch` (src + geisha.toml) and `geisha run --watch` (restart + SIGTERM cleanup) verified!")
+    test_watch_test_project(sidra_bin, env)
+    test_watch_run_script(sidra_bin, env)
+    test_watch_run_long_running_and_sigterm(sidra_bin, env)
+    print("PASS [sidra_watch]: `sidra test --watch` (src + sidra.toml) and `sidra run --watch` (restart + SIGTERM cleanup) verified!")
     return 0
 
 

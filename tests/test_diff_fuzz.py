@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """
-Multi-Backend Differential Fuzzer & Parity Regression Suite for Geisha.
+Multi-Backend Differential Fuzzer & Parity Regression Suite for Sidra.
 
 Compares independent execution backends on deterministic regressions and
-type-directed randomly generated Geisha programs:
+type-directed randomly generated Sidra programs:
   - Native LLVM -O0 --contracts=check
   - Native LLVM -O2 --verified-opt
   - JS backend (--target js) via Node.js (when node is available)
@@ -11,8 +11,8 @@ type-directed randomly generated Geisha programs:
   - Lean 4 Core Checker & small-step --eval (when --checker is passed)
 
 Usage:
-  python3 tests/test_diff_fuzz.py ./build/geisha2 [--runtime ./build/libgeisha_runtime.a]
-                                                  [--checker ./formal/.lake/build/bin/geisha-check]
+  python3 tests/test_diff_fuzz.py ./build/sidra2 [--runtime ./build/libsidra_runtime.a]
+                                                  [--checker ./formal/.lake/build/bin/sidra-check]
                                                   [--count 16] [--seed 4200] [--workers 4]
 """
 
@@ -352,24 +352,24 @@ def main(): Void = printLn(compute())
 
 
 def eval_program(src: str, cfg: dict, is_core: bool, tag: str):
-    tmp = Path(tempfile.mkdtemp(prefix=f"gsa_diff_{tag}_"))
+    tmp = Path(tempfile.mkdtemp(prefix=f"sdr_diff_{tag}_"))
     try:
-        gsa = tmp / "prog.gsa"
-        gsa.write_text(src, encoding="utf-8")
-        gscore = tmp / "prog.gscore"
+        sdr = tmp / "prog.sdr"
+        sdr.write_text(src, encoding="utf-8")
+        sdrcore = tmp / "prog.sdrcore"
         ghome = tmp / "ghome"
         ghome.mkdir()
-        iso_env = dict(os.environ, GEISHA_HOME=str(ghome))
+        iso_env = dict(os.environ, SIDRA_HOME=str(ghome))
         results = {}
 
         # 1. Native -O0 --contracts=check
         bin_o0 = tmp / f"prog_o0{EXE_EXT}"
-        cmd0 = [cfg["geisha"], "--no-cache", "-O0", "--contracts=check"]
+        cmd0 = [cfg["sidra"], "--no-cache", "-O0", "--contracts=check"]
         if cfg["runtime"]:
             cmd0 += ["--runtime", cfg["runtime"]]
         if is_core and cfg["checker"]:
-            cmd0 += ["--dump-core", str(gscore)]
-        cmd0 += ["-o", str(bin_o0), str(gsa)]
+            cmd0 += ["--dump-core", str(sdrcore)]
+        cmd0 += ["-o", str(bin_o0), str(sdr)]
         rc, _, err = run_cmd(cmd0, env=iso_env)
         if rc != 0:
             return f"[{tag}] native -O0 compile failed:\n{err}\n--- SRC ---\n{src}"
@@ -377,18 +377,18 @@ def eval_program(src: str, cfg: dict, is_core: bool, tag: str):
 
         # 2. Lean Core Checker + --eval (when enabled)
         if is_core and cfg["checker"]:
-            rc_chk, out_chk, err_chk = run_cmd([cfg["checker"], str(gscore)])
+            rc_chk, out_chk, err_chk = run_cmd([cfg["checker"], str(sdrcore)])
             if rc_chk != 0:
-                return f"[{tag}] lean geisha-check rejected valid Core IR:\n{err_chk or out_chk}\n--- SRC ---\n{src}"
-            results["lean_eval"] = run_cmd([cfg["checker"], "--eval", "compute", str(gscore)])
+                return f"[{tag}] lean sidra-check rejected valid Core IR:\n{err_chk or out_chk}\n--- SRC ---\n{src}"
+            results["lean_eval"] = run_cmd([cfg["checker"], "--eval", "compute", str(sdrcore)])
 
         # 3. Native -O2 (with --verified-opt when z3 is available, else --contracts=erase)
         bin_o2 = tmp / f"prog_o2{EXE_EXT}"
-        cmd2 = [cfg["geisha"], "--no-cache", "-O2"]
+        cmd2 = [cfg["sidra"], "--no-cache", "-O2"]
         cmd2.append("--verified-opt" if cfg["has_z3"] else "--contracts=erase")
         if cfg["runtime"]:
             cmd2 += ["--runtime", cfg["runtime"]]
-        cmd2 += ["-o", str(bin_o2), str(gsa)]
+        cmd2 += ["-o", str(bin_o2), str(sdr)]
         rc2, _, err2 = run_cmd(cmd2, env=iso_env)
         o2_key = "native_o2_vopt" if cfg["has_z3"] else "native_o2"
         if rc2 != 0:
@@ -398,14 +398,14 @@ def eval_program(src: str, cfg: dict, is_core: bool, tag: str):
         # 4. JS & WasmGC (when node is available)
         if cfg["has_node"]:
             js_out = tmp / "prog_js.mjs"
-            rc_js, _, err_js = run_cmd([cfg["geisha"], "--no-cache", "--target", "js", "--no-dts", "-o", str(js_out), str(gsa)], env=iso_env)
+            rc_js, _, err_js = run_cmd([cfg["sidra"], "--no-cache", "--target", "js", "--no-dts", "-o", str(js_out), str(sdr)], env=iso_env)
             if rc_js != 0:
                 return f"[{tag}] js compile failed:\n{err_js}\n--- SRC ---\n{src}"
             results["js"] = run_cmd(["node", "--input-type=module", "-e", f'await import("{js_out.resolve().as_uri()}");'])
 
             wgc_wasm = tmp / "prog_wgc.wasm"
             wgc_mjs = tmp / "prog_wgc.mjs"
-            rc_wgc, _, err_wgc = run_cmd([cfg["geisha"], "--no-cache", "--target", "wasm-gc", "--no-dts", "-o", str(wgc_wasm), str(gsa)], env=iso_env)
+            rc_wgc, _, err_wgc = run_cmd([cfg["sidra"], "--no-cache", "--target", "wasm-gc", "--no-dts", "-o", str(wgc_wasm), str(sdr)], env=iso_env)
             if rc_wgc != 0:
                 return f"[{tag}] wasm-gc compile failed:\n{err_wgc}\n--- SRC ---\n{src}"
             results["wasmgc"] = run_cmd(["node", "--input-type=module", "-e", f'await import("{wgc_mjs.resolve().as_uri()}");'])
@@ -445,7 +445,7 @@ def main(): Void = printLn(compute())
     # 2. floatToStr exact cross-backend parity (incl. exact decimal midpoints, subnormals, max finite, & null/cap<=0 ABI guards)
     f2s_src = '''use std.option.{Option, Some, None}
 use std.str.{floatToStr, intToStr}
-extern "gs_fmt_f64" def raw_fmt_f64(f: Float, buf: Option Ptr, cap: Int32): Int32
+extern "sdr_fmt_f64" def raw_fmt_f64(f: Float, buf: Option Ptr, cap: Int32): Int32
 pub def compute(): String = {
     let mid = 1.0 + 1.0 / 131072.0;
     let buf = ptrAllocBytes(8);
@@ -486,11 +486,11 @@ def main(): Void = printLn(compute())
         ("bad_cmp", "def main(): Void = { let _ = 1 == true; () }\n", "has type `Bool`, expected `Int`"),
         ("bad_bit", "def main(): Void = { let _ = 1 & true; () }\n", "has type `Bool`, expected `Int`"),
     ]
-    with tempfile.TemporaryDirectory(prefix="gsa_diff_diag_") as d:
+    with tempfile.TemporaryDirectory(prefix="sdr_diff_diag_") as d:
         for name, code, expect in diag_cases:
-            p = Path(d) / f"{name}.gsa"
+            p = Path(d) / f"{name}.sdr"
             p.write_text(code, encoding="utf-8")
-            rc, out, err_s = run_cmd([cfg["geisha"], "check", str(p)])
+            rc, out, err_s = run_cmd([cfg["sidra"], "check", str(p)])
             combined = out + "\n" + err_s
             if rc == 0 or expect not in combined:
                 return f"[reg_diag_{name}] expected {expect!r}, got rc={rc}:\n{combined}"
@@ -500,9 +500,9 @@ def main(): Void = printLn(compute())
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("geisha_bin", help="Path to geisha compiler binary")
-    ap.add_argument("--runtime", default="", help="Path to libgeisha_runtime.a")
-    ap.add_argument("--checker", default="", help="Path to Lean geisha-check binary")
+    ap.add_argument("sidra_bin", help="Path to sidra compiler binary")
+    ap.add_argument("--runtime", default="", help="Path to libsidra_runtime.a")
+    ap.add_argument("--checker", default="", help="Path to Lean sidra-check binary")
     ap.add_argument("--count", type=int, default=16, help="Number of randomized programs to test")
     ap.add_argument("--seed", type=int, default=4200, help="Base PRNG seed")
     ap.add_argument("--workers", type=int, default=4, help="Parallel worker processes")
@@ -512,7 +512,7 @@ def main():
         ap.error(f"--checker path does not exist: {args.checker}")
 
     cfg = {
-        "geisha": str(Path(args.geisha_bin).resolve()),
+        "sidra": str(Path(args.sidra_bin).resolve()),
         "runtime": str(Path(args.runtime).resolve()) if args.runtime else "",
         "checker": str(Path(args.checker).resolve()) if args.checker else "",
         "has_node": shutil.which("node") is not None,

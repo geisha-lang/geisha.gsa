@@ -2,7 +2,7 @@
 """Parallel section runner for tests/run_tests.sh.
 
 Splits tests/run_tests.sh at top-level `# <N>. ...` section headers, runs the
-shared setup once (including `geisha fetch` and locked package resolution), and
+shared setup once (including `sidra fetch` and locked package resolution), and
 executes each section in an isolated TMP_DIR using a worker pool (longest
 sections scheduled first).
 """
@@ -19,14 +19,14 @@ import time
 
 SECTION_RE = re.compile(r"^# (\d+)\.\s+(.*)$")
 FINAL_ECHO_RE = re.compile(r'^echo\s+"All \$PASS end-to-end test suites passed!"\s*$')
-PASS_MARKER_RE = re.compile(r"^__GEISHA_PASS_COUNT__=(\d+)\r?$")
+PASS_MARKER_RE = re.compile(r"^__SIDRA_PASS_COUNT__=(\d+)\r?$")
 
 PREAMBLE_ENV_BLOCK = r'''
 printf '__ENV__CC=%s\n' "$CC"
 printf '__ENV__UNAME_S=%s\n' "$UNAME_S"
 printf '__ENV__UNAME_M=%s\n' "$UNAME_M"
-printf '__ENV__GEISHA_BIN=%s\n' "$GEISHA_BIN"
-printf '__ENV__GEISHA_RUNTIME=%s\n' "$GEISHA_RUNTIME"
+printf '__ENV__SIDRA_BIN=%s\n' "$SIDRA_BIN"
+printf '__ENV__SIDRA_RUNTIME=%s\n' "$SIDRA_RUNTIME"
 printf '__ENV__HOST_CC_TARGET=%s\n' "$HOST_CC_TARGET"
 printf '__ENV__HOST_CC_LIBS=%s\n' "$HOST_CC_LIBS"
 printf '__ENV__HOST_CC_PTHREAD=%s\n' "$HOST_CC_PTHREAD"
@@ -34,7 +34,7 @@ printf '__ENV__EXE_EXT=%s\n' "$EXE_EXT"
 printf '__ENV__IS_WIN=%s\n' "$IS_WIN"
 printf '__ENV__FILE_URL_PREFIX=%s\n' "$FILE_URL_PREFIX"
 printf '__ENV__PYTHON=%s\n' "$PYTHON"
-printf '__ENV__GEISHA_TEST_PYTHON=%s\n' "$GEISHA_TEST_PYTHON"
+printf '__ENV__SIDRA_TEST_PYTHON=%s\n' "$SIDRA_TEST_PYTHON"
 printf '__ENV__PARSEC_PKG_SRC=%s\n' "$PARSEC_PKG_SRC"
 printf '__ENV__JSON_PKG_SRC=%s\n' "$JSON_PKG_SRC"
 printf '__ENV__TOML_PKG_SRC=%s\n' "$TOML_PKG_SRC"
@@ -42,7 +42,7 @@ printf '__ENV__TOML_PKG_SRC=%s\n' "$TOML_PKG_SRC"
 
 SECTION_HEADER = r'''#!/bin/sh
 set -eu
-TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/geisha_gsa_sec.XXXXXX")"
+TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/sidra_gsa_sec.XXXXXX")"
 if [ "${IS_WIN:-0}" = "1" ] && command -v cygpath >/dev/null 2>&1; then
     TMP_DIR="$(cygpath -m "$TMP_DIR")"
 fi
@@ -107,7 +107,7 @@ def run_preamble(setup_lines, work_dir):
         f.write("\n".join(setup_lines) + "\n" + PREAMBLE_ENV_BLOCK)
 
     preamble_env = os.environ.copy()
-    preamble_env["GEISHA_TEST_SERIAL"] = "1"
+    preamble_env["SIDRA_TEST_SERIAL"] = "1"
     res = subprocess.run(["sh", script_path], env=preamble_env, capture_output=True, text=True)
     if res.returncode != 0:
         sys.stderr.write(res.stdout)
@@ -127,10 +127,10 @@ def run_section(idx, title, body_lines, work_dir, base_env):
     with open(script_path, "w", encoding="utf-8", newline="\n") as f:
         f.write(SECTION_HEADER)
         f.write("\n".join(body_lines))
-        f.write('\necho "__GEISHA_PASS_COUNT__=$PASS"\n')
+        f.write('\necho "__SIDRA_PASS_COUNT__=$PASS"\n')
 
     t0 = time.monotonic()
-    sec_timeout = int(os.environ.get("GEISHA_SECTION_TIMEOUT") or 600)
+    sec_timeout = int(os.environ.get("SIDRA_SECTION_TIMEOUT") or 600)
     out_path = os.path.join(work_dir, f"sec_{idx:03d}.out")
     err_path = os.path.join(work_dir, f"sec_{idx:03d}.err")
     with open(out_path, "w", encoding="utf-8") as fout, open(err_path, "w", encoding="utf-8") as ferr:
@@ -189,10 +189,10 @@ def main():
     setup_lines, sections = parse_run_tests(run_tests_path)
 
     default_jobs = min(max(os.cpu_count() or 4, 2), 8)
-    jobs = int(os.environ.get("GEISHA_TEST_JOBS") or default_jobs)
+    jobs = int(os.environ.get("SIDRA_TEST_JOBS") or default_jobs)
     jobs = max(1, jobs)
 
-    work_dir = tempfile.mkdtemp(prefix="geisha_test_pool_")
+    work_dir = tempfile.mkdtemp(prefix="sidra_test_pool_")
     t_start = time.monotonic()
     try:
         base_env = run_preamble(setup_lines, work_dir)
@@ -200,9 +200,9 @@ def main():
         sys.stdout.flush()
 
         # Run CPU-sensitive SMT/Z3 verifier section exclusively after parallel pool
-        # so Z3 solver timeouts don't contend with concurrent clang/geisha builds.
-        skip_verify = os.environ.get("GEISHA_SKIP_VERIFY") == "1"
-        filter_pat = (os.environ.get("GEISHA_TEST_FILTER") or "").strip().lower()
+        # so Z3 solver timeouts don't contend with concurrent clang/sidra builds.
+        skip_verify = os.environ.get("SIDRA_SKIP_VERIFY") == "1"
+        filter_pat = (os.environ.get("SIDRA_TEST_FILTER") or "").strip().lower()
         parallel_sections = []
         serial_sections = []
         for idx, (title, body) in enumerate(sections):
@@ -268,7 +268,7 @@ def main():
             sys.stderr.flush()
 
         elapsed = time.monotonic() - t_start
-        if os.environ.get("GEISHA_TEST_TIMING") == "1" and timings:
+        if os.environ.get("SIDRA_TEST_TIMING") == "1" and timings:
             print("\nSlowest sections:")
             for dt, title in sorted(timings, reverse=True)[:10]:
                 print(f"  {dt:6.2f}s  {title}")
