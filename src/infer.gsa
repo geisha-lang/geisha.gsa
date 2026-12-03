@@ -1937,8 +1937,107 @@ def resolveConceptValueImplsForPurity(ctx: InferCtx, mname: String, rawValTy: Ty
     }
 }
 
+def isPurityBuiltinOpPrim(ty: Type): Bool = match ty {
+    TyCon("Int") -> true,
+    TyCon("Int32") -> true,
+    TyCon("Int64") -> true,
+    TyCon("Float") -> true,
+    TyCon("Float32") -> true,
+    TyCon("Bool") -> true,
+    TyCon("Char") -> true,
+    TyCon("String") -> true,
+    TyVoid -> true,
+    _ -> false,
+}
+
+def binOpConceptMethod(op: BinOp): Option (String, String) = match op {
+    OpEq -> Some(("Eq", "$op$eq_eq")),
+    OpNe -> Some(("Eq", "$op$eq_eq")),
+    OpLt -> Some(("Ord", "compare")),
+    OpLe -> Some(("Ord", "compare")),
+    OpGt -> Some(("Ord", "compare")),
+    OpGe -> Some(("Ord", "compare")),
+    OpAdd -> Some(("Add", "$op$plus")),
+    OpSub -> Some(("Sub", "$op$minus")),
+    OpMul -> Some(("Mul", "$op$star")),
+    OpDiv -> Some(("Div", "$op$slash")),
+    OpRem -> Some(("Rem", "$op$rem")),
+    OpBitAnd -> Some(("BitAnd", "$op$amp")),
+    OpBitOr -> Some(("BitOr", "$op$bar")),
+    OpBitXor -> Some(("BitXor", "$op$caret")),
+    OpShl -> Some(("Shl", "$op$lt_lt")),
+    OpShr -> Some(("Shr", "$op$gt_gt")),
+    OpUshr -> Some(("Ushr", "$op$gt_gt_gt")),
+    _ -> None,
+}
+
+def unOpConceptMethod(op: UnOp): Option (String, String) = match op {
+    UnNeg -> Some(("Neg", "neg")),
+    UnBitNot -> Some(("BitNot", "$op$tilde")),
+    _ -> None,
+}
+
+def resolveOperatorImplsForPurity(
+    ctx: InferCtx,
+    cname: String,
+    mname: String,
+    rawArgTys: List Type,
+    rawResTy: Type
+): List String = {
+    let argTys = listMap(rawArgTys, t -> zonkType(ctx.subst, t));
+    let resTy = zonkType(ctx.subst, rawResTy);
+    if (all(argTys, isPurityBuiltinOpPrim)) Nil
+    else {
+        let fallbackKey = "$concept$" + cname + "$" + mname;
+        match mapGet(ctx.conceptReg, cname) {
+            Some(cinfo) -> match assocLookup(cinfo.methods, mname) {
+                Some(mscm) -> {
+                    let sub: Map String Type = mapNew();
+                    let callTy = TyArr(TyVoid, argTys, resTy);
+                    if (matchInstancePattern(schemeBody(mscm), callTy, sub)) {
+                        let hasConcrete = any(cinfo.typeParams, tp -> match mapGet(sub, tp) {
+                            Some(t) -> all(ftvOrdered(t), isModeVarName),
+                            None -> false,
+                        });
+                        if (hasConcrete) {
+                            let matchedRev = cell Nil;
+                            forEach(@ctx.instanceReg, (inst: InstanceInfo) -> {
+                                if (inst.conceptName == cname && listLen(inst.targetTypes) == listLen(cinfo.typeParams)) {
+                                    let instSub: Map String Type = mapNew();
+                                    let ok = cell true;
+                                    forEachZip(cinfo.typeParams, inst.targetTypes, (tp, instTargetTy) ->
+                                        if (@ok) {
+                                            match mapGet(sub, tp) {
+                                                Some(argTy) if (all(ftvOrdered(argTy), isModeVarName)) ->
+                                                    if (!matchInstancePattern(instTargetTy, argTy, instSub)) { ok <- false },
+                                                _ -> (),
+                                            }
+                                        }
+                                    );
+                                    if (@ok) {
+                                        forEach(mapGet(inst.methodImpls, mname), implNm ->
+                                            matchedRev <- addUniqueStr(@matchedRev, implNm)
+                                        )
+                                    }
+                                }
+                            });
+                            match @matchedRev {
+                                Nil -> Nil,
+                                ms -> listRev(ms),
+                            }
+                        } else [fallbackKey]
+                    } else [fallbackKey]
+                },
+                None -> [fallbackKey],
+            },
+            None -> [fallbackKey],
+        }
+    }
+}
+
 def collectDirectImpurityAndCalls(
     ctx: InferCtx,
+    userDefs: Map String Bool,
     valMethods: Map String Bool,
     topVals: Map String Bool,
     f: Form,
@@ -1952,13 +2051,33 @@ def collectDirectImpurityAndCalls(
                 callees <- addUniqueStr(@callees, target)
             )
         },
+    ExBin(op, l, r) -> {
+        forEach(binOpConceptMethod(op), entry -> {
+            let (cname, mname) = entry;
+            let opResTy = if (cname == "Ord") TyCon("Int") else schemeBody(f.ty);
+            forEach(resolveOperatorImplsForPurity(ctx, cname, mname, [schemeBody(l.ty), schemeBody(r.ty)], opResTy), target ->
+                callees <- addUniqueStr(@callees, target)
+            )
+        });
+        collectDirectImpurityAndCalls(ctx, userDefs, valMethods, topVals, l, bound, isImpure, callees);
+        collectDirectImpurityAndCalls(ctx, userDefs, valMethods, topVals, r, bound, isImpure, callees)
+    },
+    ExUn(op, a) -> {
+        forEach(unOpConceptMethod(op), entry -> {
+            let (cname, mname) = entry;
+            forEach(resolveOperatorImplsForPurity(ctx, cname, mname, [schemeBody(a.ty)], schemeBody(f.ty)), target ->
+                callees <- addUniqueStr(@callees, target)
+            )
+        });
+        collectDirectImpurityAndCalls(ctx, userDefs, valMethods, topVals, a, bound, isImpure, callees)
+    },
     ExWhile(_, _) -> isImpure <- true,
     ExApply(callee, args) -> {
         let handledQuant = match callee.node {
             ExVar(qnm) if (qnm == "$gs$forall" || qnm == "$gs$exists") -> match args {
                 Cons(lamF, Nil) -> match lamF.node {
                     ExAbs(ps, _, qb) -> {
-                        collectDirectImpurityAndCalls(ctx, valMethods, topVals, qb, extendBoundWithVarDecls(ps, bound), isImpure, callees);
+                        collectDirectImpurityAndCalls(ctx, userDefs, valMethods, topVals, qb, extendBoundWithVarDecls(ps, bound), isImpure, callees);
                         true
                     },
                     _ -> false,
@@ -1971,35 +2090,39 @@ def collectDirectImpurityAndCalls(
             match callee.node {
                 ExVar(nm) ->
                     if (isImpureContractPrim(nm) || listContainsStr(bound, nm) || mapContains(valMethods, nm) || mapContains(topVals, nm)) { isImpure <- true }
-                    else if (nm != "old") { callees <- addUniqueStr(@callees, nm) },
+                    else if (nm == "eq" && !mapContains(userDefs, "eq") && !mapContains(ctx.conceptMethods, "eq")) {
+                        forEach(resolveOperatorImplsForPurity(ctx, "Eq", "$op$eq_eq", listMap(args, a -> schemeBody(a.ty)), schemeBody(f.ty)), target ->
+                            callees <- addUniqueStr(@callees, target)
+                        )
+                    } else if (nm != "old") { callees <- addUniqueStr(@callees, nm) },
                 _ -> {
                     isImpure <- true;
-                    collectDirectImpurityAndCalls(ctx, valMethods, topVals, callee, bound, isImpure, callees)
+                    collectDirectImpurityAndCalls(ctx, userDefs, valMethods, topVals, callee, bound, isImpure, callees)
                 },
             };
-            forEach(args, a -> collectDirectImpurityAndCalls(ctx, valMethods, topVals, a, bound, isImpure, callees))
+            forEach(args, a -> collectDirectImpurityAndCalls(ctx, userDefs, valMethods, topVals, a, bound, isImpure, callees))
         }
     },
     // Creating a nested closure value does not execute its body; calling it is already checked at ExApply.
     ExAbs(_, _, _) -> (),
     ExLet(vd, v, b) -> {
-        collectDirectImpurityAndCalls(ctx, valMethods, topVals, v, bound, isImpure, callees);
-        collectDirectImpurityAndCalls(ctx, valMethods, topVals, b, Cons(vd.vname, bound), isImpure, callees)
+        collectDirectImpurityAndCalls(ctx, userDefs, valMethods, topVals, v, bound, isImpure, callees);
+        collectDirectImpurityAndCalls(ctx, userDefs, valMethods, topVals, b, Cons(vd.vname, bound), isImpure, callees)
     },
     ExMatch(scrut, arms) -> {
-        collectDirectImpurityAndCalls(ctx, valMethods, topVals, scrut, bound, isImpure, callees);
+        collectDirectImpurityAndCalls(ctx, userDefs, valMethods, topVals, scrut, bound, isImpure, callees);
         forEach(arms, (a: MatchArm) -> {
             let ab = patBoundNames(a.pat, bound);
-            forEach(a.guard, g -> collectDirectImpurityAndCalls(ctx, valMethods, topVals, g, ab, isImpure, callees));
-            collectDirectImpurityAndCalls(ctx, valMethods, topVals, a.body, ab, isImpure, callees)
+            forEach(a.guard, g -> collectDirectImpurityAndCalls(ctx, userDefs, valMethods, topVals, g, ab, isImpure, callees));
+            collectDirectImpurityAndCalls(ctx, userDefs, valMethods, topVals, a.body, ab, isImpure, callees)
         })
     },
-    ExContract(_, b) -> collectDirectImpurityAndCalls(ctx, valMethods, topVals, b, bound, isImpure, callees),
-    ExLoopContract(_, _, b) -> collectDirectImpurityAndCalls(ctx, valMethods, topVals, b, bound, isImpure, callees),
-    _ -> eachChild(f, c -> collectDirectImpurityAndCalls(ctx, valMethods, topVals, c, bound, isImpure, callees)),
+    ExContract(_, b) -> collectDirectImpurityAndCalls(ctx, userDefs, valMethods, topVals, b, bound, isImpure, callees),
+    ExLoopContract(_, _, b) -> collectDirectImpurityAndCalls(ctx, userDefs, valMethods, topVals, b, bound, isImpure, callees),
+    _ -> eachChild(f, c -> collectDirectImpurityAndCalls(ctx, userDefs, valMethods, topVals, c, bound, isImpure, callees)),
 }
 
-def buildImpureFnSet(ctx: InferCtx, valMethods: Map String Bool, topVals: Map String Bool, defs: List Def): Map String Bool = {
+def buildImpureFnSet(ctx: InferCtx, userDefs: Map String Bool, valMethods: Map String Bool, topVals: Map String Bool, defs: List Def): Map String Bool = {
     let impure: Map String Bool = mapNew();
     let fnNamesRev: Cell (List String) = cell Nil;
     let callGraph: Map String (List String) = mapNew();
@@ -2009,8 +2132,8 @@ def buildImpureFnSet(ctx: InferCtx, valMethods: Map String Bool, topVals: Map St
             let imp = cell false;
             let cs: Cell (List String) = cell Nil;
             match f.node {
-                ExAbs(ps, _, bd) -> collectDirectImpurityAndCalls(ctx, valMethods, topVals, bd, extendBoundWithVarDecls(ps, Nil), imp, cs),
-                _ -> collectDirectImpurityAndCalls(ctx, valMethods, topVals, f, Nil, imp, cs),
+                ExAbs(ps, _, bd) -> collectDirectImpurityAndCalls(ctx, userDefs, valMethods, topVals, bd, extendBoundWithVarDecls(ps, Nil), imp, cs),
+                _ -> collectDirectImpurityAndCalls(ctx, userDefs, valMethods, topVals, f, Nil, imp, cs),
             };
             if (@imp) { mapInsert(impure, d.ident, true) };
             mapInsert(callGraph, d.ident, @cs);
@@ -2018,8 +2141,9 @@ def buildImpureFnSet(ctx: InferCtx, valMethods: Map String Bool, topVals: Map St
         },
         _ -> (),
     });
-    // Connect every Concept method name to all registered instance implementations so
-    // any impure instance method taints the Concept method during transitive closure.
+    // Connect every Concept method name (both surface name and concept-scoped key)
+    // to all registered instance implementations so any impure instance method
+    // taints the Concept method during transitive closure.
     forEach(@ctx.instanceReg, (inst: InstanceInfo) -> match mapGet(ctx.conceptReg, inst.conceptName) {
         Some(cinfo) -> forEach(cinfo.methods, entry -> {
             let (mname, _) = entry;
@@ -2027,7 +2151,11 @@ def buildImpureFnSet(ctx: InferCtx, valMethods: Map String Bool, topVals: Map St
                 Some(implFn) -> {
                     let prev = match mapGet(callGraph, mname) { Some(xs) -> xs, None -> Nil };
                     mapInsert(callGraph, mname, addUniqueStr(prev, implFn));
-                    fnNamesRev <- addUniqueStr(@fnNamesRev, mname)
+                    fnNamesRev <- addUniqueStr(@fnNamesRev, mname);
+                    let scopedKey = "$concept$" + inst.conceptName + "$" + mname;
+                    let prevScoped = match mapGet(callGraph, scopedKey) { Some(xs) -> xs, None -> Nil };
+                    mapInsert(callGraph, scopedKey, addUniqueStr(prevScoped, implFn));
+                    fnNamesRev <- addUniqueStr(@fnNamesRev, scopedKey)
                 },
                 None -> (),
             }
@@ -2207,6 +2335,44 @@ def checkContractExprCtx(
                 "`" + nm + "` directly or transitively performs mutation, I/O, extern FFI, or looping"
             ))
         } else Ok(()),
+    ExBin(op, l, r) -> {
+        if (purityModeInSpec(mode)) {
+            match binOpConceptMethod(op) {
+                Some((cname, mname)) -> {
+                    let opResTy = if (cname == "Ord") TyCon("Int") else schemeBody(f.ty);
+                    let targets = resolveOperatorImplsForPurity(env.peCtx, cname, mname, [schemeBody(l.ty), schemeBody(r.ty)], opResTy);
+                    if (any(targets, t -> mapContains(env.peImpure, t))) {
+                        Err(formatSpanDiagHint(
+                            "Purity error", f.pos,
+                            "impure `" + cname + "` operator implementation is not allowed inside a contract specification",
+                            "operator `" + prettySymbolName(mname) + "` directly or transitively performs mutation, I/O, extern FFI, or looping"
+                        ))
+                    } else Ok(())
+                },
+                None -> Ok(()),
+            }?;
+        };
+        checkContractExprCtx(env, entryVars, mode, bound, l)?;
+        checkContractExprCtx(env, entryVars, mode, bound, r)
+    },
+    ExUn(op, a) -> {
+        if (purityModeInSpec(mode)) {
+            match unOpConceptMethod(op) {
+                Some((cname, mname)) -> {
+                    let targets = resolveOperatorImplsForPurity(env.peCtx, cname, mname, [schemeBody(a.ty)], schemeBody(f.ty));
+                    if (any(targets, t -> mapContains(env.peImpure, t))) {
+                        Err(formatSpanDiagHint(
+                            "Purity error", f.pos,
+                            "impure `" + cname + "` operator implementation is not allowed inside a contract specification",
+                            "operator `" + prettySymbolName(mname) + "` directly or transitively performs mutation, I/O, extern FFI, or looping"
+                        ))
+                    } else Ok(())
+                },
+                None -> Ok(()),
+            }?;
+        };
+        checkContractExprCtx(env, entryVars, mode, bound, a)
+    },
     ExWhile(c, b) ->
         if (purityModeInSpec(mode)) {
             Err(formatSpanDiagHint("Purity error", f.pos, "`while` loop is not allowed inside a contract specification", "contracts (`requires`, `ensures`, `invariant`, `decreases`) must be pure and terminating"))
@@ -2287,6 +2453,16 @@ def checkContractExprCtx(
                         Err(formatSpanDiagHint("Purity error", f.pos, "calling function value returned by concept value method `" + nm + "` is not allowed inside a contract specification", "contract specifications cannot invoke first-class function values with unknown side effects"))
                     } else if (mapContains(env.peTopVals, nm)) {
                         Err(formatSpanDiagHint("Purity error", f.pos, "calling first-class function value `" + nm + "` is not allowed inside a contract specification", "contract specifications can only invoke statically known pure functions"))
+                    } else if (
+                        nm == "eq"
+                        && !mapContains(env.peUserDefs, "eq")
+                        && !mapContains(env.peCtx.conceptMethods, "eq")
+                        && any(
+                            resolveOperatorImplsForPurity(env.peCtx, "Eq", "$op$eq_eq", listMap(args, a -> schemeBody(a.ty)), schemeBody(f.ty)),
+                            t -> mapContains(env.peImpure, t)
+                        )
+                    ) {
+                        Err(formatSpanDiagHint("Purity error", f.pos, "impure function `eq` is not allowed inside a contract specification", "`Eq` implementation directly or transitively performs mutation, I/O, extern FFI, or looping"))
                     } else if (mapContains(env.peImpure, nm)) {
                         Err(formatSpanDiagHint("Purity error", f.pos, "impure function `" + nm + "` is not allowed inside a contract specification", "`" + nm + "` directly or transitively performs mutation, I/O, extern FFI, or looping"))
                     } else Ok(()),
@@ -2356,7 +2532,7 @@ def checkAllContractPurity(ctx: InferCtx, defs: List Def): Result Void String = 
         _ -> (),
     });
     let valMethods = buildConceptValueMethodSet(ctx, userDefs);
-    let impure = buildImpureFnSet(ctx, valMethods, topVals, defs);
+    let impure = buildImpureFnSet(ctx, userDefs, valMethods, topVals, defs);
     tryForEach(defs, (d: Def) -> match d.item {
         ItForm(f) -> {
             let env = PurityEnv {

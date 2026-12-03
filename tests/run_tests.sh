@@ -15472,5 +15472,65 @@ if printf '%s' "$T66_FDVP_CHK" | grep -q "error\|warning"; then
 fi
 PASS=$((PASS + 1))
 
+# (ac) Round 8 P1: Impure Eq (both legacy `eq(x,x)` and canonical `x == x` / `x != x`, direct and via helper)
+#      rejected in contracts, while pure Eq instances and primitive `==` remain pure
+cat > "$TMP_DIR/t66_impure_eq_legacy.gsa" << 'EOF'
+def hits = cell 0
+data Box(Int)
+instance Eq Box { def eq(a, b) = { hits <- @hits + 1; true } }
+def seven(x: Box): Int
+    requires eq(x, x)
+= 7
+def main(): Void = { let _ = seven(Box(1)); () }
+EOF
+set +e
+T66_IEQL_ERR="$("$GEISHA_BIN" check "$TMP_DIR/t66_impure_eq_legacy.gsa" 2>&1)"
+T66_IEQL_RC=$?
+set -e
+if [ "$T66_IEQL_RC" -eq 0 ] || ! printf '%s' "$T66_IEQL_ERR" | grep -q "Purity error"; then
+    echo "FAIL [stage2_impure_eq_legacy]: expected Purity error for impure legacy eq, got rc=$T66_IEQL_RC: $T66_IEQL_ERR" >&2
+    exit 1
+fi
+PASS=$((PASS + 1))
+
+cat > "$TMP_DIR/t66_impure_eq_infix.gsa" << 'EOF'
+def hits = cell 0
+data Box(Int)
+instance Eq Box { def (==)(a, b) = { hits <- @hits + 1; true } }
+def helper(x: Box): Bool = x == x
+def seven(x: Box): Int
+    requires helper(x)
+= 7
+def main(): Void = { let _ = seven(Box(1)); () }
+EOF
+set +e
+T66_IEQI_ERR="$("$GEISHA_BIN" check "$TMP_DIR/t66_impure_eq_infix.gsa" 2>&1)"
+T66_IEQI_RC=$?
+set -e
+if [ "$T66_IEQI_RC" -eq 0 ] || ! printf '%s' "$T66_IEQI_ERR" | grep -q "Purity error"; then
+    echo "FAIL [stage2_impure_eq_infix]: expected Purity error for impure infix == via helper, got rc=$T66_IEQI_RC: $T66_IEQI_ERR" >&2
+    exit 1
+fi
+PASS=$((PASS + 1))
+
+cat > "$TMP_DIR/t66_pure_eq_alongside_impure.gsa" << 'EOF'
+def hits = cell 0
+data ImpureBox(Int)
+data PureBox(Int)
+instance Eq ImpureBox { def (==)(a, b) = { hits <- @hits + 1; true } }
+instance Eq PureBox { def (==)(a, b) = true }
+def eq(a: ImpureBox, b: ImpureBox): Bool = true
+def seven(p: PureBox, q: ImpureBox): Int
+    requires p == p && 1 == 1 && eq(q, q)
+= 7
+def main(): Void = { let _ = seven(PureBox(1), ImpureBox(2)); () }
+EOF
+T66_PEQ_CHK="$("$GEISHA_BIN" check "$TMP_DIR/t66_pure_eq_alongside_impure.gsa" 2>&1)"
+if printf '%s' "$T66_PEQ_CHK" | grep -q "error\|warning"; then
+    echo "FAIL [stage2_pure_eq_alongside_impure]: expected pure Eq PureBox, primitive ==, and pure user eq to pass, got: $T66_PEQ_CHK" >&2
+    exit 1
+fi
+PASS=$((PASS + 1))
+
 echo "All $PASS end-to-end test suites passed!"
 
