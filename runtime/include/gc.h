@@ -25,6 +25,8 @@ void gc_safepoint_slow(void);
 void gc_enter_blocking(void *jmp_buf_on_stack);
 void gc_enter_blocking_capture(void);
 void gc_leave_blocking(void);
+void gc_enter_idle(void);
+void gc_leave_idle(void);
 
 /* Allocation APIs */
 /* Exact pointer-bitmap descriptor for >40-word objects.

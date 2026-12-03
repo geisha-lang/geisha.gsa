@@ -869,10 +869,150 @@ static void run_tsan_parallel_inc_and_lazy_sweep(void)
     puts("GC_TSAN_INC_LAZY_OK");
 }
 
+typedef struct {
+    volatile int *stop_flag;
+    size_t tid;
+} tsan_idle_worker_arg_t;
+
+static void *tsan_idle_toggle_worker(void *arg)
+{
+    volatile int stack_anchor = 0;
+    gc_thread_attach((void *)&stack_anchor);
+    tsan_idle_worker_arg_t *w = (tsan_idle_worker_arg_t *)arg;
+    size_t iters = 0;
+    while (__atomic_load_n(w->stop_flag, __ATOMIC_ACQUIRE) == 0 && iters < 2000) {
+        /* Allocate briefly, then enter/leave THR_IDLE with zero live roots */
+        void *tmp = gc_alloc_atomic_uninit(24);
+        memset(tmp, (int)(w->tid & 0xFF), 24);
+        gc_enter_idle();
+        /* Brief spin/yield while idle during concurrent STW GCs */
+        for (volatile int k = 0; k < 200; ++k) {}
+        gc_leave_idle();
+        iters++;
+    }
+    gc_thread_detach();
+    return NULL;
+}
+
+typedef struct {
+    uintptr_t **ring;
+    size_t ring_len;
+    size_t tid;
+} tsan_minor_worker_arg_t;
+
+static void *tsan_parallel_minor_worker(void *arg)
+{
+    volatile int stack_anchor = 0;
+    gc_thread_attach((void *)&stack_anchor);
+    tsan_minor_worker_arg_t *w = (tsan_minor_worker_arg_t *)arg;
+
+    for (size_t r = 0; r < 600; ++r) {
+        /* Build a small young tree + noscan leaves so both nurseries and noscan slabs churn heavily */
+        uintptr_t *prev = NULL;
+        for (size_t d = 0; d < 24; ++d) {
+            void *leaf = gc_alloc_atomic_uninit(32);
+            uint64_t tag = 0xBB000000ULL | ((uint64_t)w->tid << 20) | ((uint64_t)r << 8) | (uint64_t)d;
+            memcpy(leaf, &tag, sizeof(tag));
+            uintptr_t *node = (uintptr_t *)gc_alloc_masked(32, 0x3ULL);
+            node[0] = (uintptr_t)leaf;
+            node[1] = (uintptr_t)prev;
+            node[2] = tag;
+            node[3] = d;
+            prev = node;
+        }
+        size_t slot = r % w->ring_len;
+        __atomic_store_n(&w->ring[slot], prev, __ATOMIC_RELEASE);
+        gc_write_barrier_slot(w->ring, &w->ring[slot], sizeof(uintptr_t *));
+    }
+    gc_thread_detach();
+    return NULL;
+}
+
+static void run_tsan_parallel_minor_and_idle(void)
+{
+    gc_init(32768);
+    gc_enable_generational();
+    /* 2.5 MiB minor threshold so multicore parallel Minor Mark (>= 2 MiB) & O(dirty) sweep engage! */
+    gc_set_thresholds(2560u * 1024u, 24u * 1024u * 1024u);
+
+    const size_t N_WORKERS = 4;
+    const size_t RING_LEN = 32;
+    uintptr_t **rings[4];
+    int64_t ring_handles[4];
+    for (size_t t = 0; t < N_WORKERS; ++t) {
+        rings[t] = (uintptr_t **)gc_alloc(RING_LEN * sizeof(uintptr_t *));
+        ring_handles[t] = gc_handle_new(rings[t]);
+    }
+    /* Promote rings to old gen so mutations hit write barriers & drive Minor remset + parallel minor mark */
+    gc_collect_major();
+
+    size_t minor_before = gc_minor_collection_count();
+    volatile int stop_idle = 0;
+    pthread_t idle_thrs[2];
+    tsan_idle_worker_arg_t idle_args[2];
+    for (size_t i = 0; i < 2; ++i) {
+        idle_args[i].stop_flag = &stop_idle;
+        idle_args[i].tid = i + 1;
+        assert(pthread_create(&idle_thrs[i], NULL, tsan_idle_toggle_worker, &idle_args[i]) == 0);
+    }
+
+    pthread_t thrs[4];
+    tsan_minor_worker_arg_t args[4];
+    for (size_t t = 0; t < N_WORKERS; ++t) {
+        args[t].ring = rings[t];
+        args[t].ring_len = RING_LEN;
+        args[t].tid = t + 1;
+        assert(pthread_create(&thrs[t], NULL, tsan_parallel_minor_worker, &args[t]) == 0);
+    }
+
+    jmp_buf join_regs;
+    setjmp(join_regs);
+    gc_enter_blocking(&join_regs);
+    for (size_t t = 0; t < N_WORKERS; ++t) {
+        assert(pthread_join(thrs[t], NULL) == 0);
+    }
+    __atomic_store_n(&stop_idle, 1, __ATOMIC_RELEASE);
+    for (size_t i = 0; i < 2; ++i) {
+        assert(pthread_join(idle_thrs[i], NULL) == 0);
+    }
+    gc_leave_blocking();
+
+    assert(gc_minor_collection_count() > minor_before);
+    /* Verify every surviving ring chain & noscan leaf survived parallel Minor Mark intact */
+    for (size_t t = 0; t < N_WORKERS; ++t) {
+        for (size_t s = 0; s < RING_LEN; ++s) {
+            uintptr_t *cur = rings[t][s];
+            assert(cur != NULL);
+            size_t len = 0;
+            while (cur != NULL) {
+                uint64_t expected_tag = cur[2];
+                assert((expected_tag & 0xFF000000ULL) == 0xBB000000ULL);
+                assert(((expected_tag >> 20) & 0xFULL) == (uint64_t)(t + 1));
+                uint64_t leaf_tag = 0;
+                memcpy(&leaf_tag, (const void *)cur[0], sizeof(leaf_tag));
+                assert(leaf_tag == expected_tag);
+                cur = (uintptr_t *)cur[1];
+                len++;
+            }
+            assert(len == 24);
+        }
+    }
+    gc_collect_major();
+    assert(gc_heap_live_bytes() > 0);
+    for (size_t t = 0; t < N_WORKERS; ++t) {
+        gc_handle_free(ring_handles[t]);
+    }
+    puts("GC_TSAN_PARALLEL_MINOR_IDLE_OK");
+}
+
 int main(int argc, char **argv)
 {
     if (argc > 1 && strcmp(argv[1], "--tsan-inc") == 0) {
         run_tsan_parallel_inc_and_lazy_sweep();
+        return 0;
+    }
+    if (argc > 1 && strcmp(argv[1], "--tsan-minor") == 0) {
+        run_tsan_parallel_minor_and_idle();
         return 0;
     }
     run_expect_wb_violation("wb_masked_old_nursery", "mask=0x0000000002", violate_masked_old_nursery);

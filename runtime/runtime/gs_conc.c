@@ -83,6 +83,17 @@ static void cond_wait_gc_safe(gs_cond_t *cv, gs_mutex_t *mu)
     gs_mutex_lock(mu);
 }
 
+/* Idle pool worker wait: caller guarantees ZERO live GC roots on its stack/registers.
+ * Marks the thread THR_IDLE so STW skips scanning idle worker stacks and counts only active mutators. */
+static void cond_wait_idle_gc_safe(gs_cond_t *cv, gs_mutex_t *mu)
+{
+    gc_enter_idle();
+    gs_cond_wait(cv, mu);
+    gs_mutex_unlock(mu);
+    gc_leave_idle();
+    gs_mutex_lock(mu);
+}
+
 static bool cond_timedwait_ms_gc_safe(gs_cond_t *cv, gs_mutex_t *mu, uint32_t timeout_ms)
 {
     jmp_buf jb;
@@ -433,7 +444,7 @@ static void *pool_worker_main(void *arg)
             execute_task(t);
             gs_mutex_lock(&_pool_mu);
         } else {
-            cond_wait_gc_safe(&_pool_work_cv, &_pool_mu);
+            cond_wait_idle_gc_safe(&_pool_work_cv, &_pool_mu);
         }
     }
     gs_mutex_unlock(&_pool_mu);
