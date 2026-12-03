@@ -15410,5 +15410,562 @@ for needle in "'cellNew' is deprecated" "'cellGet' is deprecated" "'cellSet' is 
 done
 PASS=$((PASS + 1))
 
+# 68. Generalized Non-Null GC Pointer Null-Niche & Pure Nullary Enum Unboxing
+cat > "$TMP_DIR/t67_null_niche_and_unboxed_enums.gsa" << 'EOF'
+use std.option.{Option, Some, None}
+use std.str.intToStr
+use std.task.{spawn, await}
+use sys.gc.{pin, deref, unpin}
+
+extern "gc_collect_major" def gcCollectMajor(): Void
+
+data Color6 {
+    C0,
+    C1,
+    C2,
+    C3,
+    C4,
+    C5,
+}
+
+data MaybeRev a {
+    Just(a),
+    Empty,
+}
+
+data RecNode {
+    RLeaf(Int),
+    RBranch(Int, Option RecNode),
+}
+
+def gOptStr: Option String = Some("glob-" + intToStr(77))
+def gOptNone: Option String = None
+
+def optStrId(x: Option String): Option String = x
+def optListId(x: Option (List Int)): Option (List Int) = x
+def optFnId(x: Option (Int -> Int)): Option (Int -> Int) = x
+def optArrId(x: Option (MutArray Int)): Option (MutArray Int) = x
+def optNodeId(x: Option RecNode): Option RecNode = x
+def optOptStrId(x: Option (Option String)): Option (Option String) = x
+def colorId(c: Color6): Color6 = c
+def optColorId(x: Option Color6): Option Color6 = x
+def makeColorArr(n: Int): MutArray Color6 = arrayNew(n, C3)
+
+def colorToInt(c: Color6): Int = match c {
+    C0 -> 0,
+    C1 -> 1,
+    C2 -> 2,
+    C3 -> 3,
+    C4 -> 4,
+    C5 -> 5,
+}
+
+def main(): Void = {
+    // 1. Option (List Int): Some(Nil) must NEVER collide with None; nested pattern match works
+    let ol0: Option (List Int) = optListId(None);
+    let ol1: Option (List Int) = optListId(Some(Nil));
+    let ol2: Option (List Int) = optListId(Some(Cons(10, Cons(20, Nil))));
+    let classifyList = (o: Option (List Int)) -> match o {
+        None -> 0,
+        Some(Nil) -> 1,
+        Some(Cons(a, Cons(b, _))) -> a + b,
+        Some(Cons(a, Nil)) -> a,
+    };
+    let lRes = intToStr(classifyList(ol0)) + "," + intToStr(classifyList(ol1)) + "," + intToStr(classifyList(ol2));
+
+    // 2. Option (Option String): Some(None) must NEVER collide with None
+    let oo0: Option (Option String) = optOptStrId(None);
+    let oo1: Option (Option String) = optOptStrId(Some(None));
+    let oo2: Option (Option String) = optOptStrId(Some(Some("ok-" + intToStr(9))));
+    let classifyOO = (o: Option (Option String)) -> match o {
+        None -> "N",
+        Some(None) -> "SN",
+        Some(Some("ok-9")) -> "SS9",
+        Some(Some(s)) -> s,
+    };
+    let ooRes = classifyOO(oo0) + "," + classifyOO(oo1) + "," + classifyOO(oo2);
+
+    // 3. Reversed-tag custom 2-variant null-niche (Empty=tag 1 -> null, Just=tag 0 -> ptr)
+    let revArr: MutArray (MaybeRev String) = arrayNew(8, Empty);
+    arraySet(revArr, 3, Just("rev-" + intToStr(42)));
+    let r0 = match arrayGet(revArr, 0) { Empty -> "E", Just(s) -> s };
+    let r3 = match arrayGet(revArr, 3) { Empty -> "E", Just(s) -> s };
+
+    // 4. Option Fn, Option MutArray, Option RecNode
+    let fnOpt = optFnId(Some((k: Int) -> k * 3 + 1));
+    let fnRes = match fnOpt { Some(f) -> f(7), None -> -1 };
+    let arrOpt = optArrId(Some(arrayNew(4, 15)));
+    let arrRes = match arrOpt { Some(a) -> arrayGet(a, 2), None -> -1 };
+    let nodeOpt = optNodeId(Some(RBranch(5, Some(RLeaf(9)))));
+    let nodeRes = match nodeOpt {
+        Some(RBranch(x, Some(RLeaf(y)))) -> x + y,
+        _ -> -1,
+    };
+
+    // 5. Pure 6-variant nullary enum + Option Color6 + MutArray Color6
+    let cArr = makeColorArr(16);
+    arraySet(cArr, 5, colorId(C5));
+    let oc0 = match optColorId(None) { None -> -1, Some(c) -> colorToInt(c) };
+    let oc1 = match optColorId(Some(C4)) { None -> -1, Some(c) -> colorToInt(c) };
+    let cRes = intToStr(colorToInt(arrayGet(cArr, 0))) + "," + intToStr(colorToInt(arrayGet(cArr, 5))) + "," + intToStr(oc0) + "," + intToStr(oc1);
+
+    // 6. GC survival across old Cell/MutArray write barriers + global Option String + Task + pin
+    let oldCell: Cell (Option String) = cellNew(None);
+    let oldArr: MutArray (Option String) = arrayNew(32, None);
+    gcCollectMajor();
+    let i = cellNew(0);
+    while (cellGet(i) < 64) {
+        let k = cellGet(i);
+        let s = "live-" + intToStr(k);
+        cellSet(oldCell, optStrId(Some(s)));
+        arraySet(oldArr, k % 32, optStrId(Some(s)));
+        cellSet(i, k + 1)
+    };
+    gcCollectMajor();
+    let cellS = match cellGet(oldCell) { Some(s) -> s, None -> "bad" };
+    let arrS = match arrayGet(oldArr, 31) { Some(s) -> s, None -> "bad" };
+    let globS = match gOptStr { Some(s) -> s, None -> "bad" };
+    let globN = match gOptNone { Some(s) -> s, None -> "none" };
+
+    let h1 = pin(optStrId(Some("pin-" + intToStr(8))));
+    let h2 = pin(optStrId(None));
+    let h3 = pin(C2);
+    gcCollectMajor();
+    let p1 = match deref(h1) { Some(s) -> s, None -> "bad" };
+    let p2 = match deref(h2) { Some(s) -> s, None -> "none" };
+    let p3 = colorToInt(deref(h3));
+    unpin(h1);
+    unpin(h2);
+    unpin(h3);
+
+    let t = spawn(() -> (optStrId(Some("tsk")), C4));
+    let (tsOpt, tc) = await(t);
+    let ts = match tsOpt { Some(s) -> s, None -> "bad" };
+
+    printLn(
+        lRes + "|" + ooRes + "|" + r0 + "," + r3 + "|" +
+        intToStr(fnRes) + "," + intToStr(arrRes) + "," + intToStr(nodeRes) + "|" +
+        cRes + "|" + cellS + "," + arrS + "," + globS + "," + globN + "|" +
+        p1 + "," + p2 + "," + intToStr(p3) + "|" + ts + "," + intToStr(colorToInt(tc))
+    )
+}
+EOF
+
+EXPECTED_T67="0,1,30|N,SN,SS9|E,rev-42|22,15,14|3,5,-1,4|live-63,live-63,glob-77,none|pin-8,none,2|tsk,4"
+"$GEISHA_BIN" -e -o "$TMP_DIR/t67_niche.ll" "$TMP_DIR/t67_null_niche_and_unboxed_enums.gsa"
+for fn in optStrId optListId optFnId optArrId optNodeId; do
+    if ! grep -qE "^define .*@${fn}\(ptr %arg0, ptr %fvs\)" "$TMP_DIR/t67_niche.ll"; then
+        echo "FAIL [t67_niche_ir_${fn}]: expected ${fn} to lower Option<non-null ptr> to ptr" >&2
+        grep -E "^define .*@${fn}\(" "$TMP_DIR/t67_niche.ll" >&2 || true
+        exit 1
+    fi
+done
+if ! grep -qE "^define .*\{ i32, ptr \} @optOptStrId\(\{ i32, ptr \} %arg0, ptr %fvs\)" "$TMP_DIR/t67_niche.ll"; then
+    echo "FAIL [t67_niche_ir_nested]: expected Option (Option String) to stay tagged { i32, ptr }" >&2
+    grep -E "^define .*@optOptStrId\(" "$TMP_DIR/t67_niche.ll" >&2 || true
+    exit 1
+fi
+if ! grep -qE "^define .*\{ i32 \} @colorId\(\{ i32 \} %arg0, ptr %fvs\)" "$TMP_DIR/t67_niche.ll"; then
+    echo "FAIL [t67_enum_ir_color]: expected 6-variant pure nullary enum Color6 to unbox to { i32 }" >&2
+    grep -E "^define .*@colorId\(" "$TMP_DIR/t67_niche.ll" >&2 || true
+    exit 1
+fi
+if ! grep -qE "^define .*\{ i32, \{ i32 \} \} @optColorId\(\{ i32, \{ i32 \} \} %arg0, ptr %fvs\)" "$TMP_DIR/t67_niche.ll"; then
+    echo "FAIL [t67_enum_ir_opt_color]: expected Option Color6 to stay tagged { i32, { i32 } }" >&2
+    grep -E "^define .*@optColorId\(" "$TMP_DIR/t67_niche.ll" >&2 || true
+    exit 1
+fi
+if ! awk '/^define .*@makeColorArr\(/,/^}/' "$TMP_DIR/t67_niche.ll" | grep -q "gc_alloc_atomic"; then
+    echo "FAIL [t67_enum_ir_noscan_arr]: expected MutArray Color6 to allocate via gc_alloc_atomic" >&2
+    awk '/^define .*@makeColorArr\(/,/^}/' "$TMP_DIR/t67_niche.ll" >&2 || true
+    exit 1
+fi
+PASS=$((PASS + 1))
+
+"$GEISHA_BIN" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/t67_niche$EXE_EXT" "$TMP_DIR/t67_null_niche_and_unboxed_enums.gsa"
+assert_eq "t67_niche_native" "$EXPECTED_T67" "$("$TMP_DIR/t67_niche$EXE_EXT")"
+assert_eq "t67_niche_gc_stress" "$EXPECTED_T67" "$(GEISHA_GC_STRESS=1 GEISHA_GC_POISON=1 GEISHA_GC_VERIFY_WB=1 "$TMP_DIR/t67_niche$EXE_EXT")"
+
+"$GEISHA_BIN" -g --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/t67_niche_dbg$EXE_EXT" "$TMP_DIR/t67_null_niche_and_unboxed_enums.gsa"
+assert_eq "t67_niche_debug" "$EXPECTED_T67" "$("$TMP_DIR/t67_niche_dbg$EXE_EXT")"
+
+cat > "$TMP_DIR/t67_niche_portable.gsa" << 'EOF'
+use std.option.{Option, Some, None}
+use std.str.intToStr
+
+data Color6 { C0, C1, C2, C3, C4, C5 }
+data MaybeRev a { Just(a), Empty }
+data RecNode { RLeaf(Int), RBranch(Int, Option RecNode) }
+
+def colorToInt(c: Color6): Int = match c {
+    C0 -> 0, C1 -> 1, C2 -> 2, C3 -> 3, C4 -> 4, C5 -> 5,
+}
+
+def main(): Void = {
+    let ol1: Option (List Int) = Some(Nil);
+    let ol2: Option (List Int) = Some(Cons(10, Cons(20, Nil)));
+    let a = match ol1 { None -> 0, Some(Nil) -> 1, Some(Cons(x, _)) -> x };
+    let b = match ol2 { Some(Cons(x, Cons(y, _))) -> x + y, _ -> 0 };
+    let oo: Option (Option String) = Some(None);
+    let c = match oo { None -> "N", Some(None) -> "SN", Some(Some(s)) -> s };
+    let r: MaybeRev String = Just("rev");
+    let d = match r { Empty -> "E", Just(s) -> s };
+    let n: Option RecNode = Some(RBranch(5, Some(RLeaf(9))));
+    let e = match n { Some(RBranch(x, Some(RLeaf(y)))) -> x + y, _ -> 0 };
+    let arr: MutArray Color6 = arrayNew(4, C3);
+    arraySet(arr, 1, C5);
+    printLn(intToStr(a) + "," + intToStr(b) + "|" + c + "|" + d + "|" + intToStr(e) + "|" + intToStr(colorToInt(arrayGet(arr, 0))) + "," + intToStr(colorToInt(arrayGet(arr, 1))))
+}
+EOF
+EXPECTED_T67_PORT="1,30|SN|rev|14|3,5"
+if command -v node >/dev/null 2>&1; then
+    "$GEISHA_BIN" --target js -o "$TMP_DIR/t67_niche.mjs" "$TMP_DIR/t67_niche_portable.gsa"
+    assert_eq "t67_niche_js" "$EXPECTED_T67_PORT" "$(node "$TMP_DIR/t67_niche.mjs")"
+    "$GEISHA_BIN" --target wasm-gc -o "$TMP_DIR/t67_niche_wgc.wasm" "$TMP_DIR/t67_niche_portable.gsa"
+    assert_eq "t67_niche_wasmgc" "$EXPECTED_T67_PORT" "$(node "$TMP_DIR/t67_niche_wgc.mjs")"
+fi
+
+# 68b: Sentinel-1 null-niche soundness (arrayNewZeroed / std.vec __arrayClearSlot / C NULL / MaybeRev /
+#      Option ScopedPtr / data Fn cache collision / C extern & pub extern ABI parity)
+cat > "$TMP_DIR/t67_sentinel_and_edge.gsa" << 'EOF'
+use std.option.{Option, Some, None}
+use std.str.intToStr
+use std.vec.{Vec, vecNew, vecPush, vecPop}
+
+extern "gs_sys_getenv" def nullString(s: String): String
+
+data MaybeRev a { Just(a), Empty }
+data Fn { A, B }
+data WrapOpt { WOpt(Option String), WInt(Int) }
+
+def isSomeStr(x: Option String): String = match x { Some(_) -> "S", None -> "N" }
+def isSomeAt(x: Option AtomicInt): String = match x { Some(_) -> "S", None -> "N" }
+def isSomeFp(x: Option ForeignPtr): String = match x { Some(_) -> "S", None -> "N" }
+def isSomeFn(x: Option (Int -> Int)): String = match x { Some(_) -> "S", None -> "N" }
+def isSomeCell(x: Option (Cell Int)): String = match x { Some(_) -> "S", None -> "N" }
+def isSomeMut(x: Option (MutArray Int)): String = match x { Some(_) -> "S", None -> "N" }
+def isSomeImm(x: Option (ImmArray Int)): String = match x { Some(_) -> "S", None -> "N" }
+def isSomeMv(x: Option (MVar Int)): String = match x { Some(_) -> "S", None -> "N" }
+def isSomeCh(x: Option (Chan Int)): String = match x { Some(_) -> "S", None -> "N" }
+def isSomeTk(x: Option (Task Int)): String = match x { Some(_) -> "S", None -> "N" }
+def isSomeAc(x: Option (Actor Int)): String = match x { Some(_) -> "S", None -> "N" }
+def isSomeLst(x: Option (List Int)): String = match x { Some(_) -> "S", None -> "N" }
+
+def ofFnEnum(o: Option Fn): String = match o { Some(A) -> "A", Some(B) -> "B", None -> "none" }
+def ofClosure(o: Option (Int -> Int)): Int = match o { Some(f) -> f(1), None -> 0 }
+def ofRev(r: MaybeRev String): String = match r { Just(_) -> "J", Empty -> "E" }
+def ofWrap(w: WrapOpt): String = match w { WOpt(None) -> "WN", WOpt(Some(_)) -> "WS", WInt(_) -> "WI" }
+def ofScoped(o: Option ScopedPtr): String = match o { Some(_) -> "SP", None -> "SN" }
+
+def main(): Void = {
+    let a0: MutArray String = arrayNewZeroed(1);
+    let a1: MutArray AtomicInt = arrayNewZeroed(1);
+    let a2: MutArray ForeignPtr = arrayNewZeroed(1);
+    let a3: MutArray (Int -> Int) = arrayNewZeroed(1);
+    let a4: MutArray (Cell Int) = arrayNewZeroed(1);
+    let a5: MutArray (MutArray Int) = arrayNewZeroed(1);
+    let a6: MutArray (ImmArray Int) = arrayNewZeroed(1);
+    let a7: MutArray (MVar Int) = arrayNewZeroed(1);
+    let a8: MutArray (Chan Int) = arrayNewZeroed(1);
+    let a9: MutArray (Task Int) = arrayNewZeroed(1);
+    let a10: MutArray (Actor Int) = arrayNewZeroed(1);
+    let a11: MutArray (List Int) = arrayNewZeroed(1);
+
+    let o0: MutArray (Option String) = arrayNew(1, None); arraySet(o0, 0, Some(arrayGet(a0, 0)));
+    let o1: MutArray (Option AtomicInt) = arrayNew(1, None); arraySet(o1, 0, Some(arrayGet(a1, 0)));
+    let o2: MutArray (Option ForeignPtr) = arrayNew(1, None); arraySet(o2, 0, Some(arrayGet(a2, 0)));
+    let o3: MutArray (Option (Int -> Int)) = arrayNew(1, None); arraySet(o3, 0, Some(arrayGet(a3, 0)));
+    let o4: MutArray (Option (Cell Int)) = arrayNew(1, None); arraySet(o4, 0, Some(arrayGet(a4, 0)));
+    let o5: MutArray (Option (MutArray Int)) = arrayNew(1, None); arraySet(o5, 0, Some(arrayGet(a5, 0)));
+    let o6: MutArray (Option (ImmArray Int)) = arrayNew(1, None); arraySet(o6, 0, Some(arrayGet(a6, 0)));
+    let o7: MutArray (Option (MVar Int)) = arrayNew(1, None); arraySet(o7, 0, Some(arrayGet(a7, 0)));
+    let o8: MutArray (Option (Chan Int)) = arrayNew(1, None); arraySet(o8, 0, Some(arrayGet(a8, 0)));
+    let o9: MutArray (Option (Task Int)) = arrayNew(1, None); arraySet(o9, 0, Some(arrayGet(a9, 0)));
+    let o10: MutArray (Option (Actor Int)) = arrayNew(1, None); arraySet(o10, 0, Some(arrayGet(a10, 0)));
+    let o11: MutArray (Option (List Int)) = arrayNew(1, None); arraySet(o11, 0, Some(arrayGet(a11, 0)));
+
+    let all12 =
+        isSomeStr(arrayGet(o0, 0)) + isSomeAt(arrayGet(o1, 0)) + isSomeFp(arrayGet(o2, 0)) +
+        isSomeFn(arrayGet(o3, 0)) + isSomeCell(arrayGet(o4, 0)) + isSomeMut(arrayGet(o5, 0)) +
+        isSomeImm(arrayGet(o6, 0)) + isSomeMv(arrayGet(o7, 0)) + isSomeCh(arrayGet(o8, 0)) +
+        isSomeTk(arrayGet(o9, 0)) + isSomeAc(arrayGet(o10, 0)) + isSomeLst(arrayGet(o11, 0));
+
+    // std.vec.vecPop exercises internal __arrayClearSlot on String & Option String
+    let vs: Vec String = vecNew();
+    vecPush(vs, "ok");
+    let clrS = match vecPop(vs) { Some(s) if (s == "ok") -> "S", _ -> "X" };
+
+    // C extern returning NULL String wrapped in Some still stays Some
+    arraySet(o0, 0, Some(nullString("")));
+    let extS = isSomeStr(arrayGet(o0, 0));
+
+    // arrayNewZeroed & vecPop on Option String, (Int, Option String), WrapOpt, and MaybeRev String
+    let zOpt: MutArray (Option String) = arrayNewZeroed(2);
+    let zOptS = isSomeStr(arrayGet(zOpt, 0)) + isSomeStr(arrayGet(zOpt, 1));
+    let vo: Vec (Option String) = vecNew();
+    vecPush(vo, Some("x"));
+    let zOptClr = match vecPop(vo) { Some(Some(_)) -> "N", _ -> "X" };
+
+    let zPair: MutArray (Int, Option String) = arrayNewZeroed(1);
+    let (zp0, zp1) = arrayGet(zPair, 0);
+    let zPairS = intToStr(zp0) + isSomeStr(zp1);
+
+    let zWrap: MutArray WrapOpt = arrayNewZeroed(1);
+    let zWrapS = ofWrap(arrayGet(zWrap, 0));
+
+    let zRev: MutArray (MaybeRev String) = arrayNewZeroed(1);
+    let zRevS = ofRev(arrayGet(zRev, 0));
+
+    // data Fn enum must not collide with function type key in unbox memo
+    let fArr: MutArray (Option Fn) = arrayNew(1, Some(B));
+    let cArr: MutArray (Option (Int -> Int)) = arrayNew(1, Some((x: Int) -> x + 1));
+    let fnRes = ofFnEnum(arrayGet(fArr, 0)) + intToStr(ofClosure(arrayGet(cArr, 0)));
+
+    // Option ScopedPtr must remain tagged { i32, ptr }
+    let spRes = withAlloca(8, p -> ofScoped(Some(p)) + ofScoped(None));
+
+    printLn(all12 + "|" + clrS + extS + "|" + zOptS + zOptClr + "|" + zPairS + "|" + zWrapS + "|" + zRevS + "|" + fnRes + "|" + spRes)
+}
+EOF
+EXPECTED_T67_EDGE="SSSSSSSSSSSS|SS|NNN|0N|WN|J|B2|SPSN"
+"$GEISHA_BIN" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/t67_edge$EXE_EXT" "$TMP_DIR/t67_sentinel_and_edge.gsa"
+assert_eq "t67_sentinel_edge_native" "$EXPECTED_T67_EDGE" "$("$TMP_DIR/t67_edge$EXE_EXT")"
+assert_eq "t67_sentinel_edge_gc_stress" "$EXPECTED_T67_EDGE" "$(GEISHA_GC_STRESS=1 GEISHA_GC_POISON=1 GEISHA_GC_VERIFY_WB=1 "$TMP_DIR/t67_edge$EXE_EXT")"
+
+cat > "$TMP_DIR/t67_boxed_zero_init.gsa" << 'EOF'
+use std.option.{Option, Some, None}
+use std.vec.{Vec, vecNew, vecPush, vecPop}
+use sys.gc.{pin, isValid, unpin}
+
+data Six(Option String, Option String, Option String, Option String, Option String, Option String)
+data Eight(Option String, Option String, Option String, Option String, Option String, Option String, Option String, Option String)
+data RevSix { JustSix(Six), EmptySix }
+data Rev a { Yes(a), Empty }
+data Reset a { ResetStep(Reset (List Int)), ResetEnd(a) }
+data Ten a { Ten(a, a, a, a, a, a, a, a, a, a) }
+data Hold a { Hold(a) }
+data TreeOrderA a { TreeA(Hold (List a), Hold (TreeOrderA (List a))), LeafA(a) }
+data TreeOrderB a { TreeB(Hold (TreeOrderB (List a)), Hold (List a)), LeafB(a) }
+data Carrier a { Carrier(a) }
+data HkLayer f a { HkStep(f (HkLayer f (List a))), HkEnd(a) }
+data EnvReset { EnvResetPresent(Six, Reset Int), EnvResetEmpty }
+data EnvDag { EnvDagPresent(Six, Ten (Ten (Ten Int))), EnvDagEmpty }
+data EnvGrow { EnvGrowPresent(Six, LayerGrow Int), EnvGrowEmpty }
+data LayerGrow a { WrapGrow(LayerGrow (List a)), LeafGrow(a) }
+data LayerNull a { EmptyNull, NextNull(LayerNull (List a)) }
+data Wide65(Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int, Int)
+
+def checkOptSix(x: Option Six): String = {
+    let h = pin(x);
+    let ok = if (isValid(h)) { unpin(h); "V" } else "I";
+    let t = match x { None -> "N", Some(_) -> "S" };
+    ok + t
+}
+
+def checkOptEight(x: Option Eight): String = {
+    let h = pin(x);
+    let ok = if (isValid(h)) { unpin(h); "V" } else "I";
+    let t = match x { None -> "N", Some(_) -> "S" };
+    ok + t
+}
+
+def checkRevSix(x: RevSix): String = {
+    let h = pin(x);
+    let ok = if (isValid(h)) { unpin(h); "V" } else "I";
+    let t = match x {
+        EmptySix -> "E",
+        JustSix(Six(a, _, _, _, _, f)) -> match (a, f) { (None, None) -> "JNN", _ -> "JBAD" },
+    };
+    ok + t
+}
+
+def checkRevOptSix(v: Rev (Option Six)): String = match v {
+    Empty -> "E",
+    Yes(x) -> checkOptSix(x),
+}
+
+def checkWide65(x: Wide65): String = {
+    let h = pin(x);
+    if (isValid(h)) { unpin(h); "V" } else "I"
+}
+
+def clearLayerGrow(v: Vec (LayerGrow Int)): Option (LayerGrow Int) = vecPop(v)
+def clearLayerNull(v: Vec (LayerNull Int)): Option (LayerNull Int) = vecPop(v)
+def clearEnvGrow(v: Vec EnvGrow): Option EnvGrow = vecPop(v)
+def clearTreeA(v: Vec (TreeOrderA Int)): Option (TreeOrderA Int) = vecPop(v)
+def clearTreeB(v: Vec (TreeOrderB Int)): Option (TreeOrderB Int) = vecPop(v)
+def clearHkCarrier(v: Vec (HkLayer Carrier Int)): Option (HkLayer Carrier Int) = vecPop(v)
+def clearHkOption(v: Vec (HkLayer Option Int)): Option (HkLayer Option Int) = vecPop(v)
+
+def checkEnvReset(x: EnvReset): String = {
+    let h = pin(x);
+    if (isValid(h)) {
+        unpin(h);
+        match x { EnvResetPresent(_, _) -> "P", EnvResetEmpty -> "E" }
+    } else "I"
+}
+
+def checkEnvDag(x: EnvDag): String = {
+    let h = pin(x);
+    if (isValid(h)) {
+        unpin(h);
+        match x { EnvDagPresent(_, _) -> "P", EnvDagEmpty -> "E" }
+    } else "I"
+}
+
+def main(): Void = {
+    let z6: MutArray (Option Six) = arrayNewZeroed(1);
+    let v6: Vec (Option Six) = vecNew();
+    vecPush(v6, None);
+    let p6 = match vecPop(v6) { Some(x) -> checkOptSix(x), None -> "X" };
+    let r6 = checkOptSix(arrayGet(z6, 0)) + "/" + p6 + "/" + checkOptSix(None);
+
+    let z8: MutArray (Option Eight) = arrayNewZeroed(1);
+    let v8: Vec (Option Eight) = vecNew();
+    vecPush(v8, None);
+    let p8 = match vecPop(v8) { Some(x) -> checkOptEight(x), None -> "X" };
+    let r8 = checkOptEight(arrayGet(z8, 0)) + "/" + p8 + "/" + checkOptEight(None);
+
+    let zr: MutArray RevSix = arrayNewZeroed(1);
+    let vr: Vec RevSix = vecNew();
+    vecPush(vr, arrayGet(zr, 0));
+    let pr = match vecPop(vr) { Some(x) -> checkRevSix(x), None -> "X" };
+    let rr = checkRevSix(arrayGet(zr, 0)) + "/" + pr;
+
+    let zro: MutArray (Rev (Option Six)) = arrayNewZeroed(1);
+    let vro: Vec (Rev (Option Six)) = vecNew();
+    vecPush(vro, Yes(None));
+    let pro = match vecPop(vro) { Some(x) -> checkRevOptSix(x), None -> "X" };
+    let rro = checkRevOptSix(arrayGet(zro, 0)) + "/" + pro + "/" + checkRevOptSix(Yes(None));
+
+    let zer: MutArray EnvReset = arrayNewZeroed(1);
+    let ver: Vec EnvReset = vecNew();
+    vecPush(ver, arrayGet(zer, 0));
+    let per = match vecPop(ver) { Some(x) -> checkEnvReset(x), None -> "X" };
+    let rer = checkEnvReset(arrayGet(zer, 0)) + per + checkEnvReset(EnvResetEmpty);
+
+    let zed: MutArray EnvDag = arrayNewZeroed(1);
+    let ved: Vec EnvDag = vecNew();
+    vecPush(ved, arrayGet(zed, 0));
+    let ped = match vecPop(ved) { Some(x) -> checkEnvDag(x), None -> "X" };
+    let red = checkEnvDag(arrayGet(zed, 0)) + ped + checkEnvDag(EnvDagEmpty);
+
+    let z65: MutArray Wide65 = arrayNewZeroed(1);
+    let v65: Vec Wide65 = vecNew();
+    vecPush(v65, arrayGet(z65, 0));
+    let p65 = match vecPop(v65) { Some(x) -> checkWide65(x), None -> "X" };
+    let r65 = checkWide65(arrayGet(z65, 0)) + "/" + p65;
+
+    printLn(r6 + "|" + r8 + "|" + rr + "|" + rro + "|" + rer + "/" + red + "|" + r65)
+}
+EOF
+EXPECTED_T67_BZERO="VN/VN/VN|VN/VN/VN|VJNN/VJNN|VN/VN/VN|PPE/PPE|V/V"
+"$GEISHA_BIN" -e -o "$TMP_DIR/t67_bzero.ll" "$TMP_DIR/t67_boxed_zero_init.gsa"
+for fn in clearLayerGrow clearTreeA clearTreeB clearHkCarrier clearHkOption; do
+    if ! grep -qE "^define internal ptr @${fn}\(" "$TMP_DIR/t67_bzero.ll"; then
+        echo "FAIL [t67_boxed_zero_init_ir_${fn}]: expected ${fn} emitted without diverging" >&2
+        exit 1
+    fi
+done
+if ! awk '/^define internal .*@.*vecPop.*LayerNull/,/^}/' "$TMP_DIR/t67_bzero.ll" | grep -q '@.adt.tag.0'; then
+    echo "FAIL [t67_boxed_zero_init_ir_layer_null]: expected vecPop(Vec (LayerNull Int)) to store @.adt.tag.0" >&2
+    exit 1
+fi
+if ! awk '/^define internal .*@.*vecPop.*EnvGrow/,/^}/' "$TMP_DIR/t67_bzero.ll" | grep -q '@.adt.zero.'; then
+    echo "FAIL [t67_boxed_zero_init_ir_env_grow]: expected vecPop(Vec EnvGrow) to keep valid outer @.adt.zero.* constant" >&2
+    exit 1
+fi
+# Verify __arrayClearSlot inside monomorphized vecPop uses non-null defaults (@.adt.tag.0 / @.adt.zero.* / sentinel 1)
+if ! awk '/^define internal .*@.*vecPop_.*\$B\$Six\$E"/,/^}/' "$TMP_DIR/t67_bzero.ll" | grep -q '@.adt.tag.0'; then
+    echo "FAIL [t67_boxed_zero_init_ir_vecpop_optsix]: expected vecPop(Vec (Option Six)) to clear slot with @.adt.tag.0" >&2
+    exit 1
+fi
+if ! awk '/^define internal .*@.*vecPop.*RevSix/,/^}/' "$TMP_DIR/t67_bzero.ll" | grep -q '@.adt.zero.'; then
+    echo "FAIL [t67_boxed_zero_init_ir_vecpop_revsix]: expected vecPop(Vec RevSix) to clear slot with @.adt.zero.*" >&2
+    exit 1
+fi
+PASS=$((PASS + 1))
+"$GEISHA_BIN" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/t67_bzero$EXE_EXT" "$TMP_DIR/t67_boxed_zero_init.gsa"
+assert_eq "t67_boxed_zero_init_native" "$EXPECTED_T67_BZERO" "$("$TMP_DIR/t67_bzero$EXE_EXT")"
+assert_eq "t67_boxed_zero_init_gc_stress" "$EXPECTED_T67_BZERO" "$(GEISHA_GC_STRESS=1 GEISHA_GC_POISON=1 GEISHA_GC_VERIFY_WB=1 "$TMP_DIR/t67_bzero$EXE_EXT")"
+
+cat > "$TMP_DIR/t67_cabi.gsa" << 'EOF'
+use std.option.{Option, Some, None}
+
+pub extern data T67Pair { a: Int, b: Option Ptr }
+
+extern "t67_host_opt_ptr" def hostOptPtr(p: Option Ptr): Bool
+extern "t67_host_pair" def hostPair(x: T67Pair): Bool
+
+pub extern "t67_opt_ptr_id" def optPtrId(p: Option Ptr): Option Ptr = p
+pub extern "t67_pair_id" def pairId(x: T67Pair): T67Pair = x
+
+def main(): Void = {
+    let raw = ptrAllocBytes(8);
+    let r1 = if (hostOptPtr(Some(raw)) && hostOptPtr(None)) "P" else "x";
+    let r2 = if (hostPair(T67Pair { a: 42, b: Some(raw) }) && hostPair(T67Pair { a: 0, b: None })) "S" else "x";
+    printLn(r1 + r2)
+}
+EOF
+cat > "$TMP_DIR/t67_cabi.c" << 'EOF'
+#include <stdint.h>
+#include <stdbool.h>
+struct T67Pair { int64_t a; void *b; };
+extern void *t67_opt_ptr_id(void *p);
+extern struct T67Pair t67_pair_id(struct T67Pair x);
+
+bool t67_host_opt_ptr(void *p) {
+    return t67_opt_ptr_id(p) == p;
+}
+bool t67_host_pair(struct T67Pair x) {
+    struct T67Pair rt = t67_pair_id(x);
+    return rt.a == x.a && rt.b == x.b;
+}
+EOF
+"$GEISHA_BIN" -e -o "$TMP_DIR/t67_cabi.ll" "$TMP_DIR/t67_cabi.gsa"
+if ! grep -qE '^define ptr @t67_opt_ptr_id\(ptr %carg0\)' "$TMP_DIR/t67_cabi.ll"; then
+    echo "FAIL [t67_cabi_ir_opt_ptr]: expected ptr ABI for pub extern Option Ptr" >&2
+    grep -E '^define .*@t67_' "$TMP_DIR/t67_cabi.ll" >&2 || true
+    exit 1
+fi
+PASS=$((PASS + 1))
+if [ -z "$EXE_EXT" ]; then
+    "$CC" $HOST_CC_TARGET -O1 -Wno-override-module $HOST_CC_PTHREAD \
+        -x ir "$TMP_DIR/t67_cabi.ll" -x c "$TMP_DIR/t67_cabi.c" -x none "$GEISHA_RUNTIME" $HOST_CC_LIBS \
+        -o "$TMP_DIR/t67_cabi$EXE_EXT"
+    assert_eq "t67_cabi_roundtrip" "PS" "$("$TMP_DIR/t67_cabi$EXE_EXT")"
+fi
+
+cat > "$TMP_DIR/t67_dbg_niche.gsa" << 'EOF'
+use std.option.{Option, Some, None}
+use std.str.intToStr
+
+def inspectOpts(a: Option String, b: Option String, c: Option Ptr): Int = {
+    let n1 = match a { None -> 0, Some(_) -> 1 };
+    let n2 = match b { None -> 0, Some(_) -> 2 };
+    let n3 = match c { None -> 0, Some(_) -> 4 };
+    n1 + n2 + n3
+}
+
+def main(): Void = {
+    let x: Option String = None;
+    let y: Option String = Some("hello");
+    let z: Option Ptr = None;
+    printLn(intToStr(inspectOpts(x, y, z)))
+}
+EOF
+"$GEISHA_BIN" -g -e -o "$TMP_DIR/t67_dbg_niche.ll" "$TMP_DIR/t67_dbg_niche.gsa"
+if ! grep -qE 'name: "gs_niche_adt<(std\.option\.)?Option \(String\)\|1\|0\|1>"' "$TMP_DIR/t67_dbg_niche.ll"; then
+    echo "FAIL [t67_dbg_niche_str]: expected gs_niche_adt DWARF struct for Option String" >&2
+    grep 'gs_niche_adt' "$TMP_DIR/t67_dbg_niche.ll" >&2 || true
+    exit 1
+fi
+if ! grep -qE 'name: "gs_niche_adt<(std\.option\.)?Option \(Ptr\)\|0\|0\|1>"' "$TMP_DIR/t67_dbg_niche.ll"; then
+    echo "FAIL [t67_dbg_niche_ptr]: expected gs_niche_adt DWARF struct for Option Ptr" >&2
+    grep 'gs_niche_adt' "$TMP_DIR/t67_dbg_niche.ll" >&2 || true
+    exit 1
+fi
+PASS=$((PASS + 1))
+
 echo "All $PASS end-to-end test suites passed!"
 

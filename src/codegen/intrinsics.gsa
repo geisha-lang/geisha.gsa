@@ -17,7 +17,7 @@ use codegen.ir.{
     VarSlot, BindingStorage, GcStorage, OwnedStorage, LoweredBytes,
     FnEmitCtx, ModEmitCtx, gPortableSimd,
     typeSizeAndAlignFor, isVoidGeishaType, isGcPointerType, isNoscanElemType,
-    getValLlvmType, getFnRetLlvmType, llvmZeroValue,
+    getValLlvmType, getFnRetLlvmType, llvmZeroValue, llvmZeroValForType, typeHasNonZeroDefault,
     llvmSym, emitLlvmMemcpy, emitLlvmMemmove, emitLlvmMemsetZero, isAllZeroBitsTerm,
     ensureCCallbackTrampoline,
     appendBlock, setInsertBlock, blockLabel,
@@ -686,10 +686,37 @@ pub def tryEmitByteAllocation(
         let totalBytes = emitAssign(fctx, "add i64 8, " + dataBytes);
         let allocFn = if (isNoscanElemType(elemTy)) "@gc_alloc_atomic" else "@gc_alloc";
         let alloc = emitArrayAllocation(mctx, fctx, storage, elemTy, len64, totalBytes, allocFn);
-        if (isScopedStorage(storage) && isNoscanElemType(elemTy)) {
-            emitLlvmMemsetZero(fctx, emitGep(fctx, "i8", alloc.lbPtr, "8"), dataBytes)
+        if (typeHasNonZeroDefault(elemTy)) {
+            emitStore(fctx, "i64", len64, alloc.lbPtr);
+            let elemLlvm = getValLlvmType(elemTy);
+            let zeroVal = llvmZeroValForType(mctx, elemTy);
+            let elemsBase = emitGep(fctx, "i8", alloc.lbPtr, "8");
+            let idxSlot = emitEntryAlloca(fctx, "i64");
+            emitStore(fctx, "i64", "0", idxSlot);
+            let condBlk = appendBlock(fctx, "arrz.cond");
+            let bodyBlk = appendBlock(fctx, "arrz.body");
+            let doneBlk = appendBlock(fctx, "arrz.done");
+            emitBr(fctx, condBlk);
+
+            setInsertBlock(fctx, condBlk);
+            let curIdx = emitLoad(fctx, "i64", idxSlot);
+            let more = emitAssign(fctx, "icmp slt i64 " + curIdx + ", " + len64);
+            emitCondBr(fctx, more, bodyBlk, doneBlk);
+
+            setInsertBlock(fctx, bodyBlk);
+            let slotPtr = emitGep(fctx, elemLlvm, elemsBase, curIdx);
+            emitStore(fctx, elemLlvm, zeroVal, slotPtr);
+            let nextIdx = emitAssign(fctx, "add i64 " + curIdx + ", 1");
+            emitStore(fctx, "i64", nextIdx, idxSlot);
+            emitBr(fctx, condBlk);
+
+            setInsertBlock(fctx, doneBlk);
+        } else {
+            if (isScopedStorage(storage) && isNoscanElemType(elemTy)) {
+                emitLlvmMemsetZero(fctx, emitGep(fctx, "i8", alloc.lbPtr, "8"), dataBytes)
+            };
+            emitStore(fctx, "i64", len64, alloc.lbPtr)
         };
-        emitStore(fctx, "i64", len64, alloc.lbPtr);
         Some(alloc)
     } else if (name == "ptrAllocBytes") {
         let n64 = (hooks.behEmitTerm)(mctx, fctx, nthArgTerm(args, 0), locals, false);
@@ -962,7 +989,7 @@ pub def tryEmitIntrinsic(
         };
         let elemLlvm = getValLlvmType(elemTy);
         let slotPtr = emitArraySlotPtr(fctx, arrPtr, idx32, elemLlvm, "arr.clr_ok", false);
-        emitStore(fctx, elemLlvm, llvmZeroValue(elemLlvm), slotPtr);
+        emitStore(fctx, elemLlvm, llvmZeroValForType(mctx, elemTy), slotPtr);
         Some("0")
     } else if (name == "arrayLen" || name == "immArrayLen") {
         let arrPtr = (hooks.behEmitTerm)(mctx, fctx, nthArgTerm(args, 0), locals, false);

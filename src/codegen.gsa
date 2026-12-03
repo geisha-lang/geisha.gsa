@@ -39,7 +39,7 @@ pub use codegen.ir.{
     optimizeNativeScopeRegions, setVerifiedSafeFns, clearVerifiedSafeFns, setPortableSimd,
     ScopedArrayLayout, nativeScopedArrayLayout
 }
-use codegen.ir.{VarSlot, MkVarSlot, GcStorage, OwnedStorage, LoweredBytes, FnEmitCtx, ModEmitCtx, MkModEmitCtx, CAbiDirect, CAbiPair, CAbiIndirectPtr, CAbiRetVoid, CAbiRetDirect, CAbiRetSret, gActiveAdtReg, gActiveEscape, gActivePtrSize, gUnboxMemo, gPortableSimd, alignUp, getStructFieldLlvmType, mapValLlvmTypes, formatLlvmStructType, getFnRetLlvmType, llvmZeroValue, findUnboxedVariant, getAdtStorageTypeAndSize, substTypeList, emitGcAllocForFields, isCStructType, classifyCAbiParam, classifyCAbiRet, emitUnwrapTransparentNewtype, emitWrapTransparentNewtype, emitMarshalStructToDirect, emitUnmarshalDirectToStruct, emitMarshalStructToPair, emitCAbiTrampoline, shouldExportSymbol, geishaFnSym, geishaCallImplSym, resolveDbgCwd, dbgAllocId, dbgEmitNode, dbgInitModule, dbgCreateSubprogram, dbgGetOrCreateLoc, dbgEmitLocalVar, newFnEmitCtx, newFnEmitCtxDebug, appendBlock, setInsertBlock, getInsertBlock, blockLabel, curBlockHasTerm, emitLine, emitTermLine, emitAssign, emitEntryAlloca, emitBr, emitCondBr, emitStructFieldPtr, emitLoad, emitStore, packStructFieldVal, unpackStructFieldVal, flushFunctionToBuf, lookupGlobalSlot, lookupVarSlot, emitNullaryAdtConst, emitStaticClosureConst, genLit, emitGcSafepointPoll, emitClosureFnSlot, emitClosureFvsPtr, installRegionPlans, regionHandle, scopedRegion, enterRegion, regionCallEnvironment, emitRegionAlloc, installContainerPlan, isOwnedValue, finalOwnedSlot, emitScopeRelease, loadOwnedBuffer, emitBinOperator, formatTypedArgs, emitRuntimeDeclares, computeMultiExternLinks, emitUserExternDeclares}
+use codegen.ir.{VarSlot, MkVarSlot, GcStorage, OwnedStorage, LoweredBytes, FnEmitCtx, ModEmitCtx, MkModEmitCtx, CAbiDirect, CAbiPair, CAbiIndirectPtr, CAbiRetVoid, CAbiRetDirect, CAbiRetSret, gActiveAdtReg, gActiveEscape, gActivePtrSize, gUnboxMemo, gPortableSimd, alignUp, getStructFieldLlvmType, mapValLlvmTypes, formatLlvmStructType, getFnRetLlvmType, llvmZeroValue, llvmZeroValForType, nullNicheSentinelVal, findUnboxedVariant, getAdtStorageTypeAndSize, substTypeList, emitGcAllocForFields, isCStructType, classifyCAbiParam, classifyCAbiRet, emitUnwrapTransparentNewtype, emitWrapTransparentNewtype, emitMarshalStructToDirect, emitUnmarshalDirectToStruct, emitMarshalStructToPair, emitCAbiTrampoline, shouldExportSymbol, geishaFnSym, geishaCallImplSym, resolveDbgCwd, dbgAllocId, dbgEmitNode, dbgInitModule, dbgCreateSubprogram, dbgGetOrCreateLoc, dbgEmitLocalVar, newFnEmitCtx, newFnEmitCtxDebug, appendBlock, setInsertBlock, getInsertBlock, blockLabel, curBlockHasTerm, emitLine, emitTermLine, emitAssign, emitEntryAlloca, emitBr, emitCondBr, emitStructFieldPtr, emitLoad, emitStore, packStructFieldVal, unpackStructFieldVal, flushFunctionToBuf, lookupGlobalSlot, lookupVarSlot, emitNullaryAdtConst, emitStaticClosureConst, genLit, emitGcSafepointPoll, emitClosureFnSlot, emitClosureFvsPtr, installRegionPlans, regionHandle, scopedRegion, enterRegion, regionCallEnvironment, emitRegionAlloc, installContainerPlan, isOwnedValue, finalOwnedSlot, emitScopeRelease, loadOwnedBuffer, emitBinOperator, formatTypedArgs, emitRuntimeDeclares, computeMultiExternLinks, emitUserExternDeclares}
 use codegen.intrinsics.{BuiltinEmitHooks, tryEmitByteAllocation, lowerOwnedInitializer, lowerScopedInitializer, tryEmitIntrinsic}
 
 def codegenBuiltinHooks(): BuiltinEmitHooks = BuiltinEmitHooks {
@@ -130,15 +130,20 @@ def emitPatternCheck(
                         None -> (),
                         Some(vinfo) -> {
                             let isNull = vinfo.tag == spec.uaNullTag;
-                            let cmp = emitAssign(fctx, (if (isNull) "icmp eq ptr " else "icmp ne ptr ") + val + ", null");
+                            let sent = nullNicheSentinelVal(mctx.mcPtrSize, spec);
+                            let cmp = emitAssign(fctx, (if (isNull) "icmp eq ptr " else "icmp ne ptr ") + val + ", " + sent);
                             let tagOkBlk = appendBlock(fctx, "pat.niche.ok");
                             emitCondBr(fctx, cmp, tagOkBlk, failBlk);
                             setInsertBlock(fctx, tagOkBlk);
                             if (!isNull) {
+                                let innerTy = match spec.uaFlatFields {
+                                    Cons(ft, _) -> ft,
+                                    Nil -> TyCon("Ptr"),
+                                };
                                 match subPats {
                                     Cons(sp, _) -> match sp {
                                         PatWild -> (),
-                                        _ -> emitPatternCheck(mctx, fctx, val, TyCon("Ptr"), sp, localsCell, failBlk),
+                                        _ -> emitPatternCheck(mctx, fctx, val, innerTy, sp, localsCell, failBlk),
                                     },
                                     Nil -> (),
                                 }
@@ -304,9 +309,10 @@ def bindUnboxedCtorSubPats(
     },
 }
 
-def emitExtractUnboxedTag(fctx: FnEmitCtx, spec: UnboxedAdtSpec, structLlvm: String, val: String): String =
+def emitExtractUnboxedTag(mctx: ModEmitCtx, fctx: FnEmitCtx, spec: UnboxedAdtSpec, structLlvm: String, val: String): String =
     if (spec.uaNullNiche) {
-        let isNull = emitAssign(fctx, "icmp eq ptr " + val + ", null");
+        let sent = nullNicheSentinelVal(mctx.mcPtrSize, spec);
+        let isNull = emitAssign(fctx, "icmp eq ptr " + val + ", " + sent);
         emitAssign(fctx, "select i1 " + isNull + ", i32 " + intToStr(spec.uaNullTag) + ", i32 " + intToStr(spec.uaSomeTag))
     } else if (spec.uaHasTag) {
         emitAssign(fctx, "extractvalue " + structLlvm + " " + val + ", 0")
@@ -329,7 +335,7 @@ def emitAdtSwitchMatch(
             let unboxSpecOpt = unboxedAdtSpec(scrutTy);
             let scrutStructLlvm = getValLlvmType(scrutTy);
             let (adtStorageTy, tagVal) = match unboxSpecOpt {
-                Some(spec) -> ("", emitExtractUnboxedTag(fctx, spec, scrutStructLlvm, scrutVal)),
+                Some(spec) -> ("", emitExtractUnboxedTag(mctx, fctx, spec, scrutStructLlvm, scrutVal)),
                 None -> {
                     let (stTy, _) = getAdtStorageTypeAndSize(mctx.mcAdtReg, adtName, typeArgs, mctx.mcPtrSize);
                     let tagPtr = emitStructFieldPtr(fctx, stTy, scrutVal, 0);
@@ -910,10 +916,11 @@ def genExprWithOwnedResult(
                     let fieldVals = listMap(fields, (f: TaggedTerm) -> genExpr(mctx, fctx, f, locals, false));
                     let structLlvm = getValLlvmType(resTy);
                     if (spec.uaNullNiche) {
-                        if (tag == spec.uaNullTag) "null"
+                        let sent = nullNicheSentinelVal(mctx.mcPtrSize, spec);
+                        if (tag == spec.uaNullTag) sent
                         else match fieldVals {
                             Cons(fv, _) -> fv,
-                            Nil -> "null",
+                            Nil -> sent,
                         }
                     } else if (!spec.uaHasTag) {
                         emitInsertUnboxedFields(fctx, structLlvm, "undef", 0, fieldVals, spec.uaFlatFields)
@@ -965,7 +972,7 @@ def genExprWithOwnedResult(
         TmGetTag(node) -> {
             let nodeTy = schemeBody(node.tscm);
             match unboxedAdtSpec(nodeTy) {
-                Some(spec) -> emitExtractUnboxedTag(fctx, spec, getValLlvmType(nodeTy), genExpr(mctx, fctx, node, locals, false)),
+                Some(spec) -> emitExtractUnboxedTag(mctx, fctx, spec, getValLlvmType(nodeTy), genExpr(mctx, fctx, node, locals, false)),
                 None -> {
                     let adtPtr = genExpr(mctx, fctx, node, locals, false);
                     let tagPtr = emitStructFieldPtr(fctx, "{ i32 }", adtPtr, 0);
@@ -1655,16 +1662,16 @@ pub def emitProgramLlvmIrForTargetDebug(
     bufPushStr(globalsBuf, "@__gs_argc = internal global i32 0\n");
     bufPushStr(globalsBuf, "@__gs_argv = internal global ptr null\n");
     if (env.cmeUseGlobalsOnce) bufPushStr(globalsBuf, "@__gs_globals_init_state = internal global i32 0\n");
+    let mctx = newModEmitCtx(env, false, true, mapNew());
     emitCguTlabHelpers(globalsBuf);
     forEach(prog.coreGlobals, (g: GlobalValDef) -> {
         match mapGet(env.cmeGlobalSlots, g.gvName) {
-            Some(slot) -> bufPushStr(globalsBuf, slot.vsPtr + " = internal global " + slot.vsLlvmTy + " " + llvmZeroValue(slot.vsLlvmTy) + "\n"),
+            Some(slot) -> bufPushStr(globalsBuf, slot.vsPtr + " = internal global " + slot.vsLlvmTy + " " + llvmZeroValForType(mctx, g.gvTy) + "\n"),
             None -> (),
         }
     });
     bufPushByte(globalsBuf, 10);
 
-    let mctx = newModEmitCtx(env, false, true, mapNew());
     initDbgModuleForFns(mctx, prog, true, prog.coreFnNames);
 
     let fnsBuf = bufNew();
@@ -1870,7 +1877,7 @@ def emitSingleCguUnit(cguName: String, isBoot: Bool, cguFnNames: List String, en
         forEach(prog.coreGlobals, (g: GlobalValDef) -> {
             match mapGet(env.cmeGlobalSlots, g.gvName) {
                 Some(slot) ->
-                    bufPushStr(globalsBuf, slot.vsPtr + " = hidden global " + slot.vsLlvmTy + " " + llvmZeroValue(slot.vsLlvmTy) + "\n"),
+                    bufPushStr(globalsBuf, slot.vsPtr + " = hidden global " + slot.vsLlvmTy + " " + llvmZeroValForType(mctx, g.gvTy) + "\n"),
                 None -> (),
             }
         })

@@ -33,7 +33,7 @@ use core.{
 }
 use codegen.shared.{
     strLastIndexOfByte, floatToHex16, assocLookup, eachListIndexed, isVoidTy, tyConName,
-    parseSimdShape, findNullNicheInAdt
+    parseSimdShape
 }
 pub use codegen.shared.{substTypeList, nthArgTerm}
 
@@ -181,11 +181,13 @@ pub def parseSimdType(ty: Type): Option SimdInfo = match parseSimdShape(ty) {
 def isAdtGeishaType(ty: Type): Bool = match ty {
     TyCon(n) ->
         !(n == "Int" || n == "Int32" || n == "Int64" || n == "Float" || n == "Float32" || n == "Char"
-          || n == "String" || n == "Void" || n == "Bool" || n == "Ptr" || n == "AtomicInt"),
+          || n == "String" || n == "Void" || n == "Bool" || n == "Ptr" || n == "AtomicInt"
+          || n == "ScopedPtr" || n == "ForeignPtr"),
     TyComp(_, _) -> {
         let base = tyConName(ty);
         !(base == "Int" || base == "Int32" || base == "Int64" || base == "Float" || base == "Float32" || base == "Char"
-          || base == "String" || base == "Void" || base == "Bool" || base == "Ptr"
+          || base == "String" || base == "Void" || base == "Bool" || base == "Ptr" || base == "AtomicInt"
+          || base == "ScopedPtr" || base == "ForeignPtr"
           || base == "Cell" || base == "MutArray" || base == "ImmArray" || base == "MVar"
           || base == "Chan" || base == "Task" || base == "Actor" || base == "Simd"
           || base == "GCHandle" || base == "CFnPtr")
@@ -205,6 +207,7 @@ pub data UnboxedAdtSpec {
     MkUnboxedAdtSpec {
         uaHasTag: Bool,
         uaNullNiche: Bool,
+        uaNullSentinel: Int,
         uaNullTag: Int,
         uaSomeTag: Int,
         uaFlatFields: List Type,
@@ -226,42 +229,91 @@ def typeHasTyVar(ty: Type): Bool = match ty {
 }
 
 def unboxTypeKey(ty: Type): String = match ty {
-    TyVoid -> "V",
+    TyVoid -> "$V",
     TyVar(v) -> "?" + v,
     TyCon(n) -> n,
     TyComp(b, a) -> "(" + unboxTypeKey(b) + " " + unboxTypeKey(a) + ")",
     TyTuple(es) -> "{" + strJoin(listMap(es, unboxTypeKey), ",") + "}",
-    TyArr(_, _, _) -> "Fn",
+    TyArr(_, _, _) -> "$Fn",
 }
 
 pub def findUnboxedVariant(vs: List UnboxedVariantSlice, tag: Int): Option UnboxedVariantSlice =
     findMap(vs, v -> if (v.uvTag == tag) Some(v) else None)
 
-def buildNullNicheSpec(ainfo: AdtInfo, typeArgs: List Type): Option (UnboxedAdtSpec, Int) =
-    match findNullNicheInAdt(ainfo.adtName, ainfo, typeArgs) {
-        None -> None,
-        Some(ni) -> {
-            let ptrF = [TyCon("Ptr")];
-            Some((MkUnboxedAdtSpec {
-                uaHasTag: false,
-                uaNullNiche: true,
-                uaNullTag: ni.nnEmptyTag,
-                uaSomeTag: ni.nnSomeTag,
-                uaFlatFields: ptrF,
-                uaVariants: [
-                    MkUnboxedVariantSlice { uvTag: ni.nnEmptyTag, uvStartIdx: 0, uvFieldTys: Nil },
-                    MkUnboxedVariantSlice { uvTag: ni.nnSomeTag, uvStartIdx: 0, uvFieldTys: ptrF },
-                ],
-            }, 1))
+pub def nullNicheSentinelVal(ptrSize: Int, spec: UnboxedAdtSpec): String =
+    if (spec.uaNullSentinel == 0) "null"
+    else if (ptrSize == 4) "inttoptr (i32 1 to ptr)"
+    else "inttoptr (i64 1 to ptr)"
+
+def isNullNicheInnerType(ty: Type, visiting: List String): Bool = match ty {
+    TyArr(_, _, _) -> true,
+    TyCon(n) ->
+        if (n == "Ptr" || n == "String" || n == "AtomicInt" || n == "ForeignPtr") true
+        else if (isAdtGeishaType(ty) && mapContains(@gActiveAdtReg, n))
+            match unboxedAdtSpecRec(ty, visiting) { None -> true, Some(_) -> false }
+        else false,
+    TyComp(_, _) -> {
+        let base = tyConName(ty);
+        if (base == "Cell" || base == "MutArray" || base == "ImmArray" || base == "MVar"
+            || base == "Chan" || base == "Task" || base == "Actor") true
+        else if (isAdtGeishaType(ty) && mapContains(@gActiveAdtReg, base))
+            match unboxedAdtSpecRec(ty, visiting) { None -> true, Some(_) -> false }
+        else false
+    },
+    _ -> false,
+}
+
+def tryNullNicheSingleField(
+    emptyTag: Int,
+    someTag: Int,
+    rawFieldTypes: List Type,
+    sub: Map String Type,
+    visiting: List String
+): Option (UnboxedAdtSpec, Int) = match rawFieldTypes {
+    Cons(ft, Nil) -> match substTypeList([ft], sub) {
+        Cons(innerTy, Nil) ->
+            if (typeHasTyVar(innerTy) || !isNullNicheInnerType(innerTy, visiting)) None
+            else {
+                let sentinel = match innerTy { TyCon("Ptr") -> 0, _ -> 1 };
+                let ptrF = [innerTy];
+                Some((MkUnboxedAdtSpec {
+                    uaHasTag: false,
+                    uaNullNiche: true,
+                    uaNullSentinel: sentinel,
+                    uaNullTag: emptyTag,
+                    uaSomeTag: someTag,
+                    uaFlatFields: ptrF,
+                    uaVariants: [
+                        MkUnboxedVariantSlice { uvTag: emptyTag, uvStartIdx: 0, uvFieldTys: Nil },
+                        MkUnboxedVariantSlice { uvTag: someTag, uvStartIdx: 0, uvFieldTys: ptrF },
+                    ],
+                }, 1))
+            },
+        _ -> None,
+    },
+    _ -> None,
+}
+
+def buildNullNicheSpec(ainfo: AdtInfo, typeArgs: List Type, visiting: List String): Option (UnboxedAdtSpec, Int) =
+    if (ainfo.isCStruct) None
+    else match ainfo.variants {
+        Cons(v0, Cons(v1, Nil)) -> {
+            let sub = buildPairMap(ainfo.typeParams, typeArgs);
+            if (match v0.fieldTypes { Nil -> true, _ -> false })
+                tryNullNicheSingleField(v0.tag, v1.tag, v1.fieldTypes, sub, visiting)
+            else if (match v1.fieldTypes { Nil -> true, _ -> false })
+                tryNullNicheSingleField(v1.tag, v0.tag, v0.fieldTypes, sub, visiting)
+            else None
         },
+        _ -> None,
     }
 
-def buildMultiVariantUnboxSpec(ainfo: AdtInfo, typeArgs: List Type): Option (UnboxedAdtSpec, Int) =
-    match buildNullNicheSpec(ainfo, typeArgs) {
+def buildMultiVariantUnboxSpec(ainfo: AdtInfo, typeArgs: List Type, visiting: List String): Option (UnboxedAdtSpec, Int) =
+    match buildNullNicheSpec(ainfo, typeArgs, visiting) {
         Some(niche) -> Some(niche),
         None -> {
             let nVars = listLen(ainfo.variants);
-            if (ainfo.isCStruct || nVars < 2 || nVars > 4) None
+            if (ainfo.isCStruct || nVars < 2 || nVars > 256) None
             else {
                 let sub = buildPairMap(ainfo.typeParams, typeArgs);
                 let step = (acc: (Int, Int, List Type, List UnboxedVariantSlice), vi: VariantInfo) -> {
@@ -276,10 +328,11 @@ def buildMultiVariantUnboxSpec(ainfo: AdtInfo, typeArgs: List Type): Option (Unb
                     }
                 };
                 match tryFoldl(ainfo.variants, (1, 0, [TyCon("Int32")], Nil), step) {
-                    Ok((_, pv, flatRev, slicesRev)) if (pv > 0) ->
+                    Ok((_, pv, flatRev, slicesRev)) if (pv == 0 || nVars <= 4) ->
                         Some((MkUnboxedAdtSpec {
                             uaHasTag: true,
                             uaNullNiche: false,
+                            uaNullSentinel: 0,
                             uaNullTag: 0,
                             uaSomeTag: 0,
                             uaFlatFields: listRev(flatRev),
@@ -338,6 +391,7 @@ def unboxedAdtSpecRec(ty: Type, visiting: List String): Option UnboxedAdtSpec =
                                                 Some(MkUnboxedAdtSpec {
                                                     uaHasTag: false,
                                                     uaNullNiche: false,
+                                                    uaNullSentinel: 0,
                                                     uaNullTag: 0,
                                                     uaSomeTag: 0,
                                                     uaFlatFields: concreteFields,
@@ -351,14 +405,16 @@ def unboxedAdtSpecRec(ty: Type, visiting: List String): Option UnboxedAdtSpec =
                                         }
                                     },
                                 },
-                                _ -> match buildMultiVariantUnboxSpec(ainfo, typeArgs) {
-                                    None -> None,
-                                    Some((spec, pv)) -> {
-                                        let nextVis = Cons(key, visiting);
-                                        let (sz64, _) = structSizeAndAlignRec(spec.uaFlatFields, 8, nextVis);
-                                        let maxBytes = if (pv == 1) 48 else 32;
-                                        if (sz64 > 0 && sz64 <= maxBytes) Some(spec) else None
-                                    },
+                                _ -> {
+                                    let nextVis = Cons(key, visiting);
+                                    match buildMultiVariantUnboxSpec(ainfo, typeArgs, nextVis) {
+                                        None -> None,
+                                        Some((spec, pv)) -> {
+                                            let (sz64, _) = structSizeAndAlignRec(spec.uaFlatFields, 8, nextVis);
+                                            let maxBytes = if (pv == 1) 48 else 32;
+                                            if (sz64 > 0 && sz64 <= maxBytes) Some(spec) else None
+                                        },
+                                    }
                                 },
                             },
                         };
@@ -479,6 +535,134 @@ pub def llvmZeroValue(llvmTy: String): String =
     else if (llvmTy == "float") "0.000000e+00"
     else if (llvmTy == "ptr") "null"
     else "zeroinitializer"
+
+// Boxed ADTs with a nullary tag-0 variant (e.g. `Option Six`, `List a`) always have the
+// static constant `@.adt.tag.0` default. Non-recursive boxed ADTs with non-nullary tag 0
+// form a strictly finite acyclic DAG and receive memoized static `@.adt.zero.<id>` defaults.
+// Recursive boxed ADTs with non-nullary tag 0 are never unboxed and retain `null` defaults
+// (matching baseline and guaranteeing unconditional O(|types|) termination across all
+// polymorphic and higher-kinded recursion patterns).
+def boxedAdtTag0Fields(ty: Type): Option (List Type) =
+    if (!isAdtGeishaType(ty)) None
+    else match unboxedAdtSpec(ty) {
+        Some(_) -> None,
+        None -> {
+            let adtName = tyConName(ty);
+            match mapGet(@gActiveAdtReg, adtName) {
+                None -> None,
+                Some(ainfo) -> match findMap(ainfo.variants, (v: VariantInfo) -> if (v.tag == 0) Some(v.fieldTypes) else None) {
+                    None -> None,
+                    Some(Nil) -> Some(Nil),
+                    Some(fts) -> match @gActiveEscape {
+                        None -> None,
+                        Some(esc) ->
+                            if (isRecursiveAdt(esc, adtName)) None
+                            else {
+                                let instFts = substTypeList(fts, buildPairMap(ainfo.typeParams, extractTypeArgs(ty)));
+                                if (any(instFts, typeHasTyVar)) None
+                                else Some(instFts)
+                            },
+                    },
+                },
+            }
+        },
+    }
+
+pub def typeHasNonZeroDefault(ty: Type): Bool = match ty {
+    TyTuple(es) -> any(es, typeHasNonZeroDefault),
+    _ -> match unboxedAdtSpec(ty) {
+        None -> match boxedAdtTag0Fields(ty) { Some(_) -> true, None -> false },
+        Some(spec) ->
+            if (spec.uaNullNiche) (
+                if (spec.uaNullTag == 0) (spec.uaNullSentinel != 0)
+                else match spec.uaFlatFields {
+                    Cons(innerTy, _) -> typeHasNonZeroDefault(innerTy),
+                    Nil -> false,
+                }
+            ) else if (!spec.uaHasTag) any(spec.uaFlatFields, typeHasNonZeroDefault)
+            else match findUnboxedVariant(spec.uaVariants, 0) {
+                Some(v0) -> any(v0.uvFieldTys, typeHasNonZeroDefault),
+                None -> false,
+            },
+    },
+}
+
+def llvmZeroStructConst(mctx: ModEmitCtx, fields: List Type, activeStart: Int, activeEnd: Int): String = {
+    let partsRev = cell Nil;
+    let idx = cell 0;
+    forEach(fields, (ft: Type) -> {
+        let i = @idx;
+        let fLlvm = getStructFieldLlvmType(ft);
+        let fVal =
+            if (i >= activeStart && i < activeEnd && typeHasNonZeroDefault(ft))
+                llvmZeroValForType(mctx, ft)
+            else
+                llvmZeroValue(fLlvm);
+        partsRev <- Cons(fLlvm + " " + fVal, @partsRev);
+        idx <- i + 1
+    });
+    "{ " + strJoin(listRev(@partsRev), ", ") + " }"
+}
+
+def emitBoxedAdtZeroConst(mctx: ModEmitCtx, ty: Type, instFts: List Type): String = {
+    let key = "adt_zero:" + unboxTypeKey(ty);
+    match mapGet(mctx.mcConstPool, key) {
+        Some(sym) -> sym,
+        None -> {
+            let cid = @mctx.mcConstCnt;
+            mctx.mcConstCnt <- cid + 1;
+            let sym = "@.adt.zero." + intToStr(cid);
+            // Memoize symbol by concrete type key so shared non-recursive sub-ADTs reuse one global.
+            mapInsert(mctx.mcConstPool, key, sym);
+            let adtName = tyConName(ty);
+            let typeArgs = extractTypeArgs(ty);
+            let (_, _, ma) = getAdtStorageLayout(mctx.mcAdtReg, adtName, typeArgs, mctx.mcPtrSize);
+            let (_, v0Align) = structSizeAndAlignFor(instFts, mctx.mcPtrSize);
+            let payLlvm = formatLlvmStructType(mapValLlvmTypes(instFts));
+            let payVal = llvmZeroStructConst(mctx, instFts, 0, listLen(instFts));
+            let alignOut = if (ma >= 8) 8 else if (ma > 4) ma else 4;
+            let (fullTy, fullVal) =
+                if (ma >= 8 && v0Align < 8)
+                    ("{ i32, i32, " + payLlvm + " }", "{ i32 0, i32 0, " + payLlvm + " " + payVal + " }")
+                else
+                    ("{ i32, " + payLlvm + " }", "{ i32 0, " + payLlvm + " " + payVal + " }");
+            bufPushStr(mctx.mcStrDecls, sym);
+            bufPushStr(mctx.mcStrDecls, " = private unnamed_addr constant ");
+            bufPushStr(mctx.mcStrDecls, fullTy);
+            bufPushStr(mctx.mcStrDecls, " ");
+            bufPushStr(mctx.mcStrDecls, fullVal);
+            bufPushStr(mctx.mcStrDecls, ", align ");
+            bufPushStr(mctx.mcStrDecls, intToStr(alignOut));
+            bufPushByte(mctx.mcStrDecls, 10);
+            sym
+        },
+    }
+}
+
+pub def llvmZeroValForType(mctx: ModEmitCtx, ty: Type): String =
+    if (!typeHasNonZeroDefault(ty)) llvmZeroValue(getValLlvmType(ty))
+    else match ty {
+        TyTuple(es) -> llvmZeroStructConst(mctx, es, 0, listLen(es)),
+        _ -> match unboxedAdtSpec(ty) {
+            None -> match boxedAdtTag0Fields(ty) {
+                None -> llvmZeroValue(getValLlvmType(ty)),
+                Some(Nil) -> emitNullaryAdtConst(mctx, 0),
+                Some(instFts) -> emitBoxedAdtZeroConst(mctx, ty, instFts),
+            },
+            Some(spec) ->
+                if (spec.uaNullNiche) (
+                    if (spec.uaNullTag == 0) nullNicheSentinelVal(mctx.mcPtrSize, spec)
+                    else match spec.uaFlatFields {
+                        Cons(innerTy, _) -> llvmZeroValForType(mctx, innerTy),
+                        Nil -> llvmZeroValue("ptr"),
+                    }
+                ) else if (!spec.uaHasTag) llvmZeroStructConst(mctx, spec.uaFlatFields, 0, listLen(spec.uaFlatFields))
+                else match findUnboxedVariant(spec.uaVariants, 0) {
+                    Some(v0) -> llvmZeroStructConst(mctx, spec.uaFlatFields, v0.uvStartIdx, v0.uvStartIdx + listLen(v0.uvFieldTys)),
+                    None -> "zeroinitializer",
+                },
+        },
+    }
 
 pub def alignUp(offset: Int, align: Int): Int =
     if (align <= 1) offset
@@ -1157,8 +1341,9 @@ def classifyCStructAbi(arch: String, targetOs: String, ptrSize: Int, ty: Type): 
 
 pub def classifyCAbiParam(arch: String, targetOs: String, ptrSize: Int, rawTy: Type): CAbiParamMode = {
     let ty = unwrapTransparentNewtype(@gActiveAdtReg, rawTy);
-    if (!isCStructType(ty)) CAbiDirect(getValLlvmType(ty))
-    else match classifyCStructAbi(arch, targetOs, ptrSize, ty) {
+    if (!isCStructType(ty)) {
+        CAbiDirect(getValLlvmType(ty))
+    } else match classifyCStructAbi(arch, targetOs, ptrSize, ty) {
         CSADirect(t) -> CAbiDirect(t),
         CSAPair(t0, t1) -> CAbiPair(t0, t1),
         CSAIndirect(sLlvm, aln, useByval) -> CAbiIndirectPtr(sLlvm, aln, useByval),
@@ -1168,8 +1353,9 @@ pub def classifyCAbiParam(arch: String, targetOs: String, ptrSize: Int, rawTy: T
 pub def classifyCAbiRet(arch: String, targetOs: String, ptrSize: Int, rawTy: Type): CAbiRetMode = {
     let ty = unwrapTransparentNewtype(@gActiveAdtReg, rawTy);
     if (isVoidGeishaType(ty)) CAbiRetVoid
-    else if (!isCStructType(ty)) CAbiRetDirect(getValLlvmType(ty))
-    else match classifyCStructAbi(arch, targetOs, ptrSize, ty) {
+    else if (!isCStructType(ty)) {
+        CAbiRetDirect(getValLlvmType(ty))
+    } else match classifyCStructAbi(arch, targetOs, ptrSize, ty) {
         CSADirect(t) -> CAbiRetDirect(t),
         CSAPair(t0, t1) -> CAbiRetDirect("{ " + t0 + ", " + t1 + " }"),
         CSAIndirect(sLlvm, aln, _) -> CAbiRetSret(sLlvm, aln),
@@ -1380,7 +1566,7 @@ pub def isAllZeroBitsTerm(tm: TaggedTerm): Bool = match tm.tnode {
     TmLit(LitFloat32(f)) -> f32ToBits32(f) == 0,
     TmLit(LitUnit) -> true,
     TmMakeData(_, tag, Nil, _, _) -> match unboxedAdtSpec(schemeBody(tm.tscm)) {
-        Some(spec) -> if (spec.uaNullNiche) tag == spec.uaNullTag else tag == 0,
+        Some(spec) -> if (spec.uaNullNiche) (tag == spec.uaNullTag && spec.uaNullSentinel == 0) else tag == 0,
         None -> false,
     },
     TmApplyDir(vd, Cons(arg, Nil)) ->
@@ -1701,7 +1887,11 @@ def dbgTypeForAdtOrOpaque(mctx: ModEmitCtx, ty: Type, key: String, ptrBits: Int)
     match unboxedAdtSpec(ty) {
         Some(spec) ->
             if (spec.uaNullNiche) {
-                dbgOpaquePtr(mctx, key, ptrBits)
+                let structId = dbgAllocId(mctx);
+                mapInsert(mctx.mcDbgTypeCache, key, structId);
+                let nicheName = "gs_niche_adt<" + key + "|" + intToStr(spec.uaNullSentinel) + "|" + intToStr(spec.uaNullTag) + "|" + intToStr(spec.uaSomeTag) + ">";
+                dbgEmitStructType(mctx, structId, nicheName, ["value"], spec.uaFlatFields);
+                structId
             } else {
                 let structId = dbgAllocId(mctx);
                 mapInsert(mctx.mcDbgTypeCache, key, structId);

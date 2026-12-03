@@ -233,8 +233,8 @@ def geisha_adt_summary(valobj, internal_dict):
         suffix = ", ..." if steps == 16 and cur != 0 else ""
         return f"[{', '.join(items)}{suffix}]"
 
-    # Special pretty-printing for `std.option.Option (T)` / `Option (T)`: tag 0 = None, tag 1 = Some(x)
-    if (inner.startswith("Option (") or inner.startswith("std.option.Option (")) and inner.endswith(")"):
+    # Special pretty-printing for `std.option.Option (T)`: tag 0 = None, tag 1 = Some(x)
+    if inner.startswith("std.option.Option (") and inner.endswith(")"):
         if tag == 0:
             return "None"
         lp = inner.find("(")
@@ -268,7 +268,7 @@ def geisha_val_adt_summary(valobj, internal_dict):
         return f"<{inner}>"
     tag = tag_child.GetValueAsSigned(0)
 
-    if (inner.startswith("Option (") or inner.startswith("std.option.Option (")) and inner.endswith(")"):
+    if inner.startswith("std.option.Option (") and inner.endswith(")"):
         if tag == 0:
             return "None"
         v1 = valobj.GetChildMemberWithName("v1_0")
@@ -289,6 +289,36 @@ def geisha_val_adt_summary(valobj, internal_dict):
     return f"{inner}(tag={tag}, payload=({', '.join(active)}))"
 
 
+def geisha_niche_adt_summary(valobj, internal_dict):
+    tname = valobj.GetTypeName()
+    lt = tname.find("<")
+    gt = tname.rfind(">")
+    body = tname[lt + 1 : gt] if lt != -1 and gt > lt else ""
+    parts = body.rsplit("|", 3)
+    if len(parts) != 4:
+        return f"<{body}>"
+    inner, sent_s, null_tag_s, some_tag_s = parts
+    try:
+        sentinel = int(sent_s)
+        null_tag = int(null_tag_s)
+        some_tag = int(some_tag_s)
+    except ValueError:
+        return f"<{body}>"
+
+    val_child = valobj.GetChildMemberWithName("value")
+    if not val_child or not val_child.IsValid():
+        return f"<{inner}>"
+    raw = val_child.GetValueAsUnsigned(0)
+    is_option = inner.startswith("std.option.Option (") and inner.endswith(")") and null_tag == 0 and some_tag == 1
+    if raw == sentinel:
+        return "None" if is_option else f"{inner}(tag={null_tag})"
+
+    pay_str = _format_sbvalue(val_child)
+    if is_option:
+        return f"Some({pay_str})"
+    return f"{inner}(tag={some_tag}, payload={pay_str})"
+
+
 def __lldb_init_module(debugger, internal_dict):
     debugger.HandleCommand(
         'type summary add -F geisha_lldb.geisha_string_summary -w geisha "String"'
@@ -304,6 +334,9 @@ def __lldb_init_module(debugger, internal_dict):
     )
     debugger.HandleCommand(
         'type summary add -F geisha_lldb.geisha_val_adt_summary -w geisha -x "^gs_val_adt<.*>$"'
+    )
+    debugger.HandleCommand(
+        'type summary add -F geisha_lldb.geisha_niche_adt_summary -w geisha -x "^gs_niche_adt<.*>$"'
     )
     debugger.HandleCommand("type category enable geisha")
     print("Geisha LLDB formatters loaded (String, Vec, MutArray/ImmArray, List/Option/ADT).")
