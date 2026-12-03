@@ -1,20 +1,30 @@
-/// Safe, bounds-checked, GC-managed mutable byte buffer (`std.bytes`).
+/// Safe, bounds-checked, GC-managed growable mutable byte buffer (`std.bytes`).
 ///
-/// Replaces raw `Ptr` buffers across `std.buf`, `sys.net`, `sys.proc`, and `sys.fs`
-/// without exposing unmanaged pointers. Use `bytesWithPtr` only when bridging to a
-/// `$Scoped` FFI or SIMD consumer.
+/// Unifies fixed-size byte buffers and amortized-O(1) string/binary builders into a
+/// single opaque `Bytes` type backed by GC-atomic byte storage and bulk `memcpy`/`memmove`.
+/// Use `bytesWithPtr` only when bridging to a `$Scoped` FFI or SIMD consumer.
 
 pub opaque data Bytes {
-    raw: Ptr,
-    len: Int,
+    raw: Cell Ptr,
+    len: Cell Int,
+    cap: Cell Int,
 }
 
+/// Create an empty growable `Bytes` buffer with initial capacity `>= cap` (at least 32).
+pub verified def bytesWithCap(cap: Int): Bytes = {
+    let actual = if (cap < 32) 32 else cap;
+    Bytes { raw: cell ptrAllocBytes(actual), len: cell 0, cap: cell actual }
+}
+
+/// Create an empty growable `Bytes` buffer.
+pub verified def bytesNew(): Bytes = bytesWithCap(32)
+
 /// Allocate a zero-initialized `Bytes` buffer of `len` bytes (`len >= 0`).
-pub verified def bytesNew(len: Int): Bytes =
+pub verified def bytesZeroed(len: Int): Bytes =
     if (len < 0) {
         panic("Bytes negative length")
     } else if (len == 0) {
-        Bytes { raw: ptrAllocBytes(1), len: 0 }
+        Bytes { raw: cell ptrAllocBytes(1), len: cell 0, cap: cell 1 }
     } else {
         let p = ptrAllocBytes(len);
         let i = cell 0;
@@ -23,91 +33,277 @@ pub verified def bytesNew(len: Int): Bytes =
             ptrSetByte(p, k, 0);
             i <- k + 1
         };
-        Bytes { raw: p, len: len }
+        Bytes { raw: cell p, len: cell len, cap: cell len }
     }
 
 /// Return the byte length of `b` in O(1).
 pub verified def bytesLen(b: Bytes): Int = match b {
-    Bytes { raw: _, len: n } -> n,
+    Bytes { raw: _, len: lenCell, cap: _ } -> @lenCell,
+}
+
+/// Reset the length of `b` to `0` while retaining its allocated capacity.
+pub verified def bytesClear(b: Bytes): Void = match b {
+    Bytes { raw: _, len: lenCell, cap: _ } -> lenCell <- 0,
 }
 
 /// Bounds-checked unsigned byte read (`0..255`) at `idx`.
 pub verified def bytesGet(b: Bytes, idx: Int): Int = match b {
-    Bytes { raw: p, len: n } ->
+    Bytes { raw: dataCell, len: lenCell, cap: _ } -> {
+        let n = @lenCell;
         if (idx < 0 || idx >= n) panic("Bytes index out of bounds")
-        else ptrByteAt(p, idx) & 255,
+        else ptrByteAt(@dataCell, idx) & 255
+    },
 }
 
 /// Bounds-checked byte write (`val & 255`) at `idx`.
 pub verified def bytesSet(b: Bytes, idx: Int, val: Int): Void = match b {
-    Bytes { raw: p, len: n } ->
+    Bytes { raw: dataCell, len: lenCell, cap: _ } -> {
+        let n = @lenCell;
         if (idx < 0 || idx >= n) panic("Bytes index out of bounds")
-        else ptrSetByte(p, idx, val),
+        else ptrSetByte(@dataCell, idx, val)
+    },
 }
+
+verified def ensureExtra(b: Bytes, needed: Int): Void = match b {
+    Bytes { raw: dataCell, len: lenCell, cap: capCell } -> {
+        let curLen = @lenCell;
+        let curCap = @capCell;
+        let maxCap = (1 << 62) - 1;
+        let halfMax = maxCap / 2;
+        if (needed < 0 || needed > maxCap - curLen) {
+            panic("Bytes capacity overflow")
+        } else if (curLen + needed > curCap) {
+            let target = curLen + needed;
+            let initCap = if (curCap < 32) 32 else if (curCap >= halfMax) maxCap else curCap * 2;
+            let newCap = cell initCap;
+            while (@newCap < target) {
+                let c = @newCap;
+                newCap <- if (c >= halfMax) maxCap else c * 2
+            };
+            let nc = @newCap;
+            let grown = ptrAllocBytes(nc);
+            if (curLen > 0) {
+                ptrCopyBytes(grown, 0, @dataCell, 0, curLen)
+            } else ();
+            dataCell <- grown;
+            capCell <- nc
+        } else ()
+    },
+}
+
+/// Append a single byte (`byte & 255`) to `b`.
+pub verified def bytesPushByte(b: Bytes, byte: Int): Void = {
+    ensureExtra(b, 1);
+    match b {
+        Bytes { raw: dataCell, len: lenCell, cap: _ } -> {
+            let idx = @lenCell;
+            ptrSetByte(@dataCell, idx, byte);
+            lenCell <- idx + 1
+        },
+    }
+}
+
+/// Append a single `Char` byte to `b`.
+pub verified def bytesPushChar(b: Bytes, ch: Char): Void =
+    bytesPushByte(b, charToInt(ch))
+
+/// Append all bytes of `String` `s` to `b` (preserving embedded NUL bytes).
+pub verified def bytesPushStr(b: Bytes, s: String): Void = {
+    let n = strLen(s);
+    if (n > 0) {
+        ensureExtra(b, n);
+        match b {
+            Bytes { raw: dataCell, len: lenCell, cap: _ } -> {
+                let base = @lenCell;
+                ptrCopyFromStr(@dataCell, base, s, n);
+                lenCell <- base + n
+            },
+        }
+    } else ()
+}
+
+/// Append `s` followed by a newline (`'\n'`) to `b`.
+pub verified def bytesPushLine(b: Bytes, s: String): Void = {
+    bytesPushStr(b, s);
+    bytesPushByte(b, 10)
+}
+
+/// Append signed 64-bit integer `n` in decimal ASCII directly to `b`.
+pub verified def bytesPushInt(b: Bytes, n: Int): Void = {
+    let minInt = 1 << 63;
+    if (n == 0) {
+        bytesPushByte(b, 48)
+    } else if (n == minInt) {
+        bytesPushStr(b, "-9223372036854775808")
+    } else {
+        let v = cell (if (n < 0) { bytesPushByte(b, 45); -n } else n);
+        let digits = ptrAllocBytes(24);
+        let dlen = cell 0;
+        while (@v > 0 && @dlen < 24) {
+            let cur = @v;
+            let idx = @dlen;
+            ptrSetByte(digits, idx, 48 + (cur % 10));
+            dlen <- idx + 1;
+            v <- cur / 10
+        };
+        let count = @dlen;
+        ensureExtra(b, count);
+        match b {
+            Bytes { raw: dataCell, len: lenCell, cap: _ } -> {
+                let dst = @dataCell;
+                let pos = cell @lenCell;
+                let k = cell (count - 1);
+                while (@k >= 0) {
+                    let ki = @k;
+                    let pi = @pos;
+                    ptrSetByte(dst, pi, ptrByteAt(digits, ki));
+                    pos <- pi + 1;
+                    k <- ki - 1
+                };
+                lenCell <- @pos
+            },
+        }
+    }
+}
+
+/// Append `count` bytes from `src[off .. off + count)` to `dst` with full bounds checking.
+/// Safe even when `dst` and `src` alias the same `Bytes` buffer.
+pub verified def bytesPushSlice(dst: Bytes, src: Bytes, off: Int, count: Int): Void = match src {
+    Bytes { raw: srcDataCell, len: srcLenCell, cap: _ } -> {
+        let total = @srcLenCell;
+        if (off < 0 || count < 0 || off > total - count) {
+            panic("Bytes slice out of bounds")
+        } else if (count > 0) {
+            let srcRaw = @srcDataCell;
+            ensureExtra(dst, count);
+            match dst {
+                Bytes { raw: dstDataCell, len: dstLenCell, cap: _ } -> {
+                    let base = @dstLenCell;
+                    ptrCopyBytes(@dstDataCell, base, srcRaw, off, count);
+                    dstLenCell <- base + count
+                },
+            }
+        } else ()
+    },
+}
+
+/// Append all bytes of `src` to `dst` (safe when `dst` and `src` alias).
+pub verified def bytesPushBytes(dst: Bytes, src: Bytes): Void =
+    bytesPushSlice(dst, src, 0, bytesLen(src))
+
+/// Append `len` bytes copied directly from raw `Ptr` `src` into `b` without intermediate allocations.
+pub verified def bytesPushPtr(b: Bytes, src: Ptr, len: Int): Void =
+    if (len > 0) {
+        ensureExtra(b, len);
+        match b {
+            Bytes { raw: dataCell, len: lenCell, cap: _ } -> {
+                let base = @lenCell;
+                ptrCopyBytes(@dataCell, base, src, 0, len);
+                lenCell <- base + len
+            },
+        }
+    } else ()
 
 /// Copy `count` bytes from `src[srcOff .. srcOff + count)` into `dst[dstOff .. dstOff + count)`
 /// with full bounds checking on both buffers.
 pub verified def bytesCopy(dst: Bytes, dstOff: Int, src: Bytes, srcOff: Int, count: Int): Void = match (dst, src) {
-    (Bytes { raw: dp, len: dn }, Bytes { raw: sp, len: sn }) ->
+    (Bytes { raw: dpCell, len: dnCell, cap: _ }, Bytes { raw: spCell, len: snCell, cap: _ }) -> {
+        let dn = @dnCell;
+        let sn = @snCell;
         if (count < 0 || dstOff < 0 || srcOff < 0 || dstOff > dn - count || srcOff > sn - count) {
             panic("Bytes copy out of bounds")
         } else if (count > 0) {
-            ptrCopyBytes(dp, dstOff, sp, srcOff, count)
-        } else (),
+            ptrCopyBytes(@dpCell, dstOff, @spCell, srcOff, count)
+        } else ()
+    },
 }
 
 /// Return a newly allocated `Bytes` slice containing `b[start .. end)`.
 pub verified def bytesSlice(b: Bytes, start: Int, end: Int): Bytes = match b {
-    Bytes { raw: p, len: n } ->
+    Bytes { raw: dataCell, len: lenCell, cap: _ } -> {
+        let n = @lenCell;
         if (start < 0 || end < start || end > n) {
             panic("Bytes slice out of bounds")
         } else {
             let subLen = end - start;
             if (subLen == 0) {
-                Bytes { raw: ptrAllocBytes(1), len: 0 }
+                Bytes { raw: cell ptrAllocBytes(1), len: cell 0, cap: cell 1 }
             } else {
                 let dst = ptrAllocBytes(subLen);
-                ptrCopyBytes(dst, 0, p, start, subLen);
-                Bytes { raw: dst, len: subLen }
+                ptrCopyBytes(dst, 0, @dataCell, start, subLen);
+                Bytes { raw: cell dst, len: cell subLen, cap: cell subLen }
             }
-        },
+        }
+    },
 }
 
 /// Copy `s` into a freshly allocated `Bytes` buffer of length `strLen(s)`.
 pub verified def bytesFromString(s: String): Bytes = {
     let n = strLen(s);
     if (n == 0) {
-        Bytes { raw: ptrAllocBytes(1), len: 0 }
+        Bytes { raw: cell ptrAllocBytes(1), len: cell 0, cap: cell 1 }
     } else {
         let p = ptrAllocBytes(n);
         ptrCopyFromStr(p, 0, s, n);
-        Bytes { raw: p, len: n }
+        Bytes { raw: cell p, len: cell n, cap: cell n }
     }
 }
 
 /// Convert `b` into an immutable length-prefixed `String` (preserving embedded NUL bytes).
 pub verified def bytesToString(b: Bytes): String = match b {
-    Bytes { raw: p, len: n } -> ptrSliceToString(p, n),
+    Bytes { raw: dataCell, len: lenCell, cap: _ } -> ptrSliceToString(@dataCell, @lenCell),
 }
 
 /// Convert `b[start .. start + count)` into a `String` with full bounds checking.
 pub verified def bytesSliceToString(b: Bytes, start: Int, count: Int): String = match b {
-    Bytes { raw: p, len: n } ->
+    Bytes { raw: dataCell, len: lenCell, cap: _ } -> {
+        let n = @lenCell;
         if (start < 0 || count < 0 || start > n - count) {
             panic("Bytes slice out of bounds")
         } else if (count == 0) {
             ""
         } else {
-            ptrSliceToString(ptrOffset(p, start), count)
-        },
+            ptrSliceToString(ptrOffset(@dataCell, start), count)
+        }
+    },
 }
 
 /// Borrow the backing buffer of `b` as a `$Scoped` `ScopedPtr` for the duration of `f`.
 /// The `ScopedPtr` cannot escape `f` or be stored in a `Cell` / `MutArray` / `GCHandle`.
 pub def (NoScoped r) => bytesWithPtr(b: Bytes, f: (ScopedPtr, Int) -> r): r = match b {
-    Bytes { raw: p, len: n } -> {
-        let res = f(__scopedPtrFromPtr(p), n);
+    Bytes { raw: dataCell, len: lenCell, cap: _ } -> {
+        let p = @dataCell;
+        let res = f(__scopedPtrFromPtr(p), @lenCell);
         let _ = __blackBox(p);
         res
     },
+}
+
+/// Deprecated raw-pointer compatibility helper for `std.buf.bufWithPtr`; prefer `bytesWithPtr`.
+pub def bytesWithRawPtr(b: Bytes, f: (Ptr, Int) -> r): r = match b {
+    Bytes { raw: dataCell, len: lenCell, cap: _ } -> {
+        let p = @dataCell;
+        let res = f(p, @lenCell);
+        let _ = __blackBox(p);
+        res
+    },
+}
+
+/// Byte-wise equality on `Bytes`.
+instance Eq Bytes {
+    def (==)(a, b) = {
+        let na = bytesLen(a);
+        let nb = bytesLen(b);
+        if (na != nb) false
+        else {
+            let i = cell 0;
+            let same = cell true;
+            while (@same && @i < na) {
+                let k = @i;
+                if (bytesGet(a, k) != bytesGet(b, k)) same <- false else ();
+                i <- k + 1
+            };
+            @same
+        }
+    }
 }
