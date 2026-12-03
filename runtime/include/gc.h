@@ -83,6 +83,8 @@ void gc_enable_conc_mark(void);
 size_t gc_conc_mark_cycle_count(void);
 size_t gc_conc_mark_aborted_count(void);
 bool gc_conc_mark_is_active(void);
+size_t gc_conc_mark_active_assisters(void);
+size_t gc_conc_mark_assist_stw_yields(void);
 size_t gc_parallel_minor_mark_count(void);
 size_t gc_parallel_minor_sweep_count(void);
 size_t gc_evac_nurseries_reclaimed(void);

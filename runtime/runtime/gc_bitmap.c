@@ -821,6 +821,7 @@ _Static_assert(GC_PAGES_PER_CHUNK <= 256u, "cmark_chunk_entry_t.inuse_mask assum
 
 static bool _gc_conc_mark_enabled = false;
 static bool _gc_legacy_module_seen = false;
+static int32_t _gc_legacy_drained = 0;
 static bool _gc_conc_mark_disabled = false;
 static bool _gc_shutting_down = false;
 static int32_t _gc_mark_bits_dirty = 0;
@@ -829,6 +830,7 @@ static int32_t _conc_mark_done = 0;
 static size_t _conc_mark_cycles = 0;
 static size_t _conc_mark_aborted = 0;
 static size_t _cmark_active_assisters = 0;
+static size_t _cmark_assist_stw_yields = 0;
 static size_t _cmark_assist_bytes_step = 2u * 1024u * 1024u;
 static size_t _cmark_next_assist_bytes = 0;
 
@@ -1862,17 +1864,36 @@ static void retire_thread_local_pages_locked(gc_thread_t *t)
     }
 }
 
+static void gc_veto_conc_mark_for_legacy(void)
+{
+    if (__builtin_expect(__atomic_load_n(&_gc_legacy_drained, __ATOMIC_ACQUIRE) != 0, 1)) {
+        return;
+    }
+    sdr_mutex_lock(&_gc_mu);
+    __atomic_store_n(&_gc_legacy_module_seen, true, __ATOMIC_RELEASE);
+    bool running = _conc_mark_running;
+    if (!running) {
+        __atomic_store_n(&_gc_legacy_drained, 1, __ATOMIC_RELEASE);
+        sdr_mutex_unlock(&_gc_mu);
+        return;
+    }
+    sdr_mutex_unlock(&_gc_mu);
+    /* Participate in STW and synchronously drain any active concurrent mark cycle before
+     * returning to legacy code that may perform plain non-atomic heap pointer stores. */
+    gc_collect_major();
+    sdr_mutex_lock(&_gc_mu);
+    if (!_conc_mark_running) {
+        __atomic_store_n(&_gc_legacy_drained, 1, __ATOMIC_RELEASE);
+    }
+    sdr_mutex_unlock(&_gc_mu);
+}
+
 void gc_enable_generational(void)
 {
-    bool need_drain = false;
     sdr_mutex_lock(&_gc_mu);
     __atomic_store_n(&_generational_enabled, true, __ATOMIC_RELEASE);
-    __atomic_store_n(&_gc_legacy_module_seen, true, __ATOMIC_RELEASE);
-    need_drain = _conc_mark_running;
     sdr_mutex_unlock(&_gc_mu);
-    if (need_drain) {
-        gc_collect_major();
-    }
+    gc_veto_conc_mark_for_legacy();
 }
 
 void gc_enable_generational_atomic(void)
@@ -1963,6 +1984,19 @@ bool gc_conc_mark_is_active(void)
     bool active = _conc_mark_running;
     sdr_mutex_unlock(&_gc_mu);
     return active;
+}
+
+size_t gc_conc_mark_active_assisters(void)
+{
+    sdr_mutex_lock(&_pmark_mu);
+    size_t n = _cmark_active_assisters;
+    sdr_mutex_unlock(&_pmark_mu);
+    return n;
+}
+
+size_t gc_conc_mark_assist_stw_yields(void)
+{
+    return __atomic_load_n(&_cmark_assist_stw_yields, __ATOMIC_RELAXED);
 }
 
 size_t gc_parallel_minor_mark_count(void)
@@ -2756,7 +2790,9 @@ static gc_page_t *acquire_page_for_class_locked(
     /* 1. Pop an unswept partial page for this bucket (guaranteed live_count < num_slots).
      * Never pop unswept pages during an active incremental Major Mark cycle because
      * mark_bits are still incomplete until Final Remark finishes. */
-    if (!_inc_mark_active && _unswept_pages[b] != NULL) {
+    if (!_inc_mark_active &&
+        __atomic_load_n(&_gc_mark_bits_dirty, __ATOMIC_ACQUIRE) == 0 &&
+        _unswept_pages[b] != NULL) {
         gc_page_t *p = page_list_pop(&_unswept_pages[b]);
         size_t avail_slots = (p->num_slots > p->live_count) ? (size_t)(p->num_slots - p->live_count) : 0u;
         _bytes_alloc_since_gc = gc_budget_add(_bytes_alloc_since_gc, avail_slots * p->slot_size);
@@ -3190,8 +3226,9 @@ __attribute__((noinline)) static void *alloc_nursery_slow(
     }
     if (n == NULL) {
         /* Prefer reusing an existing low-util nursery with Immix holes before mmap,
-         * except while an incremental Major Mark is active (mark_bits incomplete). */
-        if (!_inc_mark_active) {
+         * except while mark_bits are incomplete (active incremental/concurrent mark or
+         * post-shutdown dirty mark_bits, where write barriers read alloc_bits on old nurseries). */
+        if (!_inc_mark_active && __atomic_load_n(&_gc_mark_bits_dirty, __ATOMIC_ACQUIRE) == 0) {
             n = acquire_recyclable_nursery_locked(total_bytes);
         }
         if (n == NULL) {
@@ -4670,6 +4707,7 @@ static void cmark_assist_unlocked(bool until_done, size_t work_limit)
             if (__builtin_expect((work_done & 63u) == 0u, 0)) {
                 if (__atomic_load_n(&_pmark_slice_stop, __ATOMIC_ACQUIRE) != 0 ||
                     __atomic_load_n(&__sdr_gc_stw_requested, __ATOMIC_ACQUIRE) != 0) {
+                    __atomic_fetch_add(&_cmark_assist_stw_yields, 1u, __ATOMIC_RELAXED);
                     break;
                 }
             }
@@ -7978,16 +8016,7 @@ static int64_t gc_host_enter_impl(void *stack_anchor)
 int64_t gc_host_enter(void *stack_anchor)
 {
     int64_t tok = gc_host_enter_impl(stack_anchor);
-    if (__builtin_expect(!__atomic_load_n(&_gc_legacy_module_seen, __ATOMIC_ACQUIRE), 0)) {
-        bool need_drain = false;
-        sdr_mutex_lock(&_gc_mu);
-        __atomic_store_n(&_gc_legacy_module_seen, true, __ATOMIC_RELEASE);
-        need_drain = _conc_mark_running;
-        sdr_mutex_unlock(&_gc_mu);
-        if (need_drain) {
-            gc_collect_major();
-        }
-    }
+    gc_veto_conc_mark_for_legacy();
     return tok;
 }
 
