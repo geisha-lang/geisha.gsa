@@ -554,6 +554,24 @@ if [ "$OUT_PMINOR" != "GC_TSAN_PARALLEL_MINOR_IDLE_OK" ]; then
 fi
 echo "PASS [tsan_parallel_minor_idle]: $OUT_PMINOR (TSan parallel Minor Mark/Sweep + O(dirty) + lock-outside spare slabs + THR_IDLE)"
 
+OUT_PEVAC_ASAN="$(ASAN_OPTIONS="$ASAN_ENV" UBSAN_OPTIONS="$UBSAN_ENV" \
+    SIDRA_GC_EVAC_ALWAYS=1 SIDRA_GC_POISON=1 SIDRA_GC_VERIFY_WB=1 SIDRA_GC_MARK_THREADS=4 \
+    "$TMP_DIR/gc_stress_verifier_asan" --tsan-evac)"
+if [ "$OUT_PEVAC_ASAN" != "GC_TSAN_PARALLEL_EVAC_OK" ]; then
+    echo "FAIL [asan_parallel_evac]: expected GC_TSAN_PARALLEL_EVAC_OK, got '$OUT_PEVAC_ASAN'" >&2
+    exit 1
+fi
+echo "PASS [asan_parallel_evac]: $OUT_PEVAC_ASAN (ASan+UBSan parallel Immix evacuation + poison + WB verifier)"
+
+OUT_PEVAC_TSAN="$(TSAN_OPTIONS="$TSAN_ENV" \
+    SIDRA_GC_EVAC_ALWAYS=1 SIDRA_GC_POISON=0 SIDRA_GC_MARK_THREADS=4 \
+    "$TMP_DIR/gc_stress_verifier_tsan" --tsan-evac)"
+if [ "$OUT_PEVAC_TSAN" != "GC_TSAN_PARALLEL_EVAC_OK" ]; then
+    echo "FAIL [tsan_parallel_evac]: expected GC_TSAN_PARALLEL_EVAC_OK, got '$OUT_PEVAC_TSAN'" >&2
+    exit 1
+fi
+echo "PASS [tsan_parallel_evac]: $OUT_PEVAC_TSAN (TSan parallel Immix evacuation + async nursery unmap)"
+
 for program in scope_alloc owned_container container_cert_edges guarded_container scope_region scanned_region; do
     case "$program" in
         scope_alloc) expected=SCOPE_ALLOC_OK ;;

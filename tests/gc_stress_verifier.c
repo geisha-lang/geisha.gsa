@@ -1360,6 +1360,334 @@ static void test_typedesc_array_exact_scan_and_cards(void)
     }
 }
 
+static void *evac_global_root_slot = NULL;
+static volatile int evac_cleanup_ran = 0;
+
+static void evac_noop_cleanup(void *arg)
+{
+    (void)arg;
+    evac_cleanup_ran++;
+}
+
+__attribute__((noinline)) static void evac_scrub_stack(void)
+{
+    volatile uintptr_t pad[96];
+    for (size_t i = 0; i < 96; ++i) {
+        pad[i] = 0;
+    }
+    (void)pad[0];
+}
+
+__attribute__((noinline)) static void evac_fill_nursery_garbage(void)
+{
+    /* Fill >245 KiB of dead nursery objects so the next allocation lands in a fresh 256 KiB nursery */
+    for (size_t g = 0; g < 1100; ++g) {
+        uintptr_t *dead = (uintptr_t *)gc_alloc_masked(224, 0ULL);
+        dead[0] = g;
+    }
+}
+
+__attribute__((noinline)) static void evac_build_sparse_chain_into_holders(
+    uintptr_t *slab_holder,
+    uintptr_t *large_arr_holder,
+    uintptr_t *scoped_arr_holder,
+    sdr_scanned_region_t *region,
+    uintptr_t *orig_head_out,
+    uint64_t **rnode_out)
+{
+    const size_t N_NURSERIES = 44;
+    uintptr_t head = 0;
+    for (size_t i = 0; i < N_NURSERIES; ++i) {
+        evac_fill_nursery_garbage();
+        uint64_t *leaf = (uint64_t *)gc_alloc_atomic(24);
+        leaf[0] = 0xE7AC0000ULL + i;
+        /* 32B masked nursery node: word 0 = next ptr, word 1 = leaf ptr, word 2 = magic, word 3 = index */
+        uintptr_t *node = (uintptr_t *)gc_alloc_masked(32, 0x3ULL);
+        node[0] = head;
+        node[1] = (uintptr_t)leaf;
+        node[2] = 0xCAFE0000ULL + i;
+        node[3] = i;
+        head = (uintptr_t)node;
+    }
+    /* Push one more nursery of garbage so the last node's nursery is retired (!owned) */
+    evac_fill_nursery_garbage();
+
+    slab_holder[0] = head;
+    gc_write_barrier(slab_holder);
+
+    large_arr_holder[1] = head;
+    gc_write_barrier(large_arr_holder);
+
+    scoped_arr_holder[1] = head;
+    gc_write_barrier(scoped_arr_holder);
+
+    /* Store head in a scanned region node with word-0 outbound pointer (mask=1, words=2) */
+    uint64_t *rnode = (uint64_t *)sdr_region_scanned_alloc(region, (1ULL << 8) | 2ULL);
+    rnode[0] = (uint64_t)head;
+    rnode[1] = 0x12345678ULL;
+
+    *orig_head_out = head;
+    *rnode_out = rnode;
+}
+
+static void evac_verify_chain(uintptr_t head, size_t expected_len)
+{
+    uintptr_t cur = head;
+    for (size_t step = 0; step < expected_len; ++step) {
+        size_t expected_idx = expected_len - 1u - step;
+        assert(cur != 0);
+        uintptr_t *node = (uintptr_t *)cur;
+        assert(node[2] == 0xCAFE0000ULL + expected_idx);
+        assert(node[3] == expected_idx);
+        uint64_t *leaf = (uint64_t *)node[1];
+        assert(leaf != NULL && leaf[0] == 0xE7AC0000ULL + expected_idx);
+        cur = node[0];
+    }
+    assert(cur == 0);
+}
+
+static void test_immix_evacuation_compaction_and_pinning(void)
+{
+    pid_t pid = fork();
+    assert(pid >= 0);
+    if (pid == 0) {
+        volatile int stack_anchor = 0;
+        setenv("SIDRA_GC_STRESS", "0", 1);
+        setenv("SIDRA_GC_POISON", "1", 1);
+        setenv("SIDRA_GC_VERIFY_WB", "1", 1);
+        setenv("SIDRA_GC_EVAC_ALWAYS", "1", 1);
+        setenv("SIDRA_GC_NO_EVAC", "0", 1);
+        gc_init_with_stack(65536, (void *)&stack_anchor);
+        gc_enable_generational();
+        gc_set_thresholds(64u * 1024u * 1024u, 128u * 1024u * 1024u);
+
+        /* Holders in slab, large typed array, scoped ptr array, and scanned region */
+        uintptr_t *slab_holder = (uintptr_t *)gc_alloc_masked(1024, 0x1ULL);
+        slab_holder[0] = 0;
+
+        static gc_type_desc_t arr_ptr_desc = { 0, GC_TDESC_ARRAY_FLAG | 1u, { 1ULL } };
+        uintptr_t *large_arr = (uintptr_t *)gc_alloc_typed_array(2048 * sizeof(uintptr_t), &arr_ptr_desc);
+        large_arr[0] = 2047;
+
+        uintptr_t *scoped_arr = (uintptr_t *)sdr_scoped_ptr_alloc(4, (int64_t)sizeof(uintptr_t), NULL, 1);
+        sdr_scanned_region_t region = {0};
+        sdr_region_scanned_enter(&region);
+
+        /* 6 distinct pinned nurseries (each isolated in its own fresh nursery) */
+        evac_fill_nursery_garbage();
+        uintptr_t *pin_stack = (uintptr_t *)gc_alloc_masked(32, 0x1ULL);
+        pin_stack[0] = 0;
+        pin_stack[1] = 0x11110001ULL;
+        uintptr_t pin_stack_addr = (uintptr_t)pin_stack;
+
+        evac_fill_nursery_garbage();
+        uintptr_t *pin_interior_base = (uintptr_t *)gc_alloc_masked(32, 0x1ULL);
+        pin_interior_base[0] = 0;
+        pin_interior_base[2] = 0x22220002ULL;
+        volatile uintptr_t pin_interior = (uintptr_t)pin_interior_base + 16u;
+        uintptr_t pin_interior_addr = (uintptr_t)pin_interior_base;
+        pin_interior_base = NULL; /* Only interior pointer remains on stack! */
+
+        evac_fill_nursery_garbage();
+        uintptr_t *pin_global_tmp = (uintptr_t *)gc_alloc_masked(32, 0x1ULL);
+        pin_global_tmp[0] = 0;
+        pin_global_tmp[1] = 0x33330003ULL;
+        uintptr_t pin_global_addr = (uintptr_t)pin_global_tmp;
+        evac_global_root_slot = (void *)pin_global_tmp;
+        gc_register_root(&evac_global_root_slot);
+        pin_global_tmp = NULL;
+
+        evac_fill_nursery_garbage();
+        uintptr_t *pin_handle_tmp = (uintptr_t *)gc_alloc_masked(32, 0x1ULL);
+        pin_handle_tmp[0] = 0;
+        pin_handle_tmp[1] = 0x44440004ULL;
+        uintptr_t pin_handle_addr = (uintptr_t)pin_handle_tmp;
+        int64_t h_pin = gc_handle_new(pin_handle_tmp);
+        pin_handle_tmp = NULL;
+
+        evac_fill_nursery_garbage();
+        uintptr_t *pin_cons_target = (uintptr_t *)gc_alloc_masked(32, 0x1ULL);
+        pin_cons_target[0] = 0;
+        pin_cons_target[1] = 0x55550005ULL;
+        uintptr_t pin_cons_addr = (uintptr_t)pin_cons_target;
+        /* Conservative heap object (gc_alloc, no mask/typedesc) holding pin_cons_target */
+        uintptr_t *cons_holder = (uintptr_t *)gc_alloc(1024);
+        cons_holder[7] = pin_cons_addr;
+        pin_cons_target = NULL;
+
+        evac_fill_nursery_garbage();
+        uintptr_t *pin_cleanup_tmp = (uintptr_t *)gc_alloc_masked(32, 0x1ULL);
+        pin_cleanup_tmp[0] = 0;
+        pin_cleanup_tmp[1] = 0x66660006ULL;
+        uintptr_t pin_cleanup_addr = (uintptr_t)pin_cleanup_tmp;
+        int64_t cleanup_tok = gc_cleanup_register(pin_cleanup_tmp, evac_noop_cleanup, NULL, 64);
+        slab_holder[1] = 0; /* Keep cleanup owner alive via a 2-ptr slab cell */
+        uintptr_t *cleanup_keeper = (uintptr_t *)gc_alloc_masked(1024, 0x1ULL);
+        cleanup_keeper[0] = pin_cleanup_addr;
+        pin_cleanup_tmp = NULL;
+
+        /* Build 44 sparse unpinned nurseries + store chain head in all 4 fixup holder kinds */
+        uintptr_t orig_head = 0;
+        uint64_t *rnode = NULL;
+        evac_build_sparse_chain_into_holders(slab_holder, large_arr, scoped_arr, &region, &orig_head, &rnode);
+
+        /* Also have pinned objects point into the evacuated chain so we verify fixup INSIDE pinned nurseries! */
+        pin_stack[0] = orig_head;
+        gc_write_barrier(pin_stack);
+        ((uintptr_t *)evac_global_root_slot)[0] = orig_head;
+        gc_write_barrier(evac_global_root_slot);
+
+        /* Scrub stack & run Major GC with poison+unmap of every evacuated nursery */
+        evac_scrub_stack();
+        size_t recl_before = gc_evac_nurseries_reclaimed();
+        size_t moved_before = gc_evac_objects_moved();
+        gc_collect_major();
+
+        size_t recl_after = gc_evac_nurseries_reclaimed();
+        size_t moved_after = gc_evac_objects_moved();
+        assert(recl_after >= recl_before + 30u);
+        assert(moved_after >= moved_before + 40u);
+
+        /* All 4 holders MUST now point to the exact same RELOCATED head address != orig_head! */
+        uintptr_t new_head = slab_holder[0];
+        assert(new_head != 0 && new_head != orig_head);
+        assert(large_arr[1] == new_head);
+        assert(scoped_arr[1] == new_head);
+        assert((uintptr_t)rnode[0] == new_head && rnode[1] == 0x12345678ULL);
+        assert(pin_stack[0] == new_head);
+        assert(((uintptr_t *)evac_global_root_slot)[0] == new_head);
+
+        /* Walk the full 44-node chain (every evacuated nursery was poisoned + munmap'd!) */
+        evac_verify_chain(new_head, 44);
+
+        /* Verify all 6 pinned nurseries did NOT move */
+        assert((uintptr_t)pin_stack == pin_stack_addr && pin_stack[1] == 0x11110001ULL);
+        uintptr_t *interior_recovered = (uintptr_t *)(pin_interior - 16u);
+        assert((uintptr_t)interior_recovered == pin_interior_addr && interior_recovered[2] == 0x22220002ULL);
+        assert((uintptr_t)evac_global_root_slot == pin_global_addr && ((uintptr_t *)evac_global_root_slot)[1] == 0x33330003ULL);
+        assert((uintptr_t)gc_handle_get(h_pin) == pin_handle_addr && ((uintptr_t *)gc_handle_get(h_pin))[1] == 0x44440004ULL);
+        assert(cons_holder[7] == pin_cons_addr && ((uintptr_t *)cons_holder[7])[1] == 0x55550005ULL);
+        assert(cleanup_keeper[0] == pin_cleanup_addr && ((uintptr_t *)cleanup_keeper[0])[1] == 0x66660006ULL);
+        assert(evac_cleanup_ran == 0);
+
+        /* Verify subsequent Minor GC + write-barrier verifier + gc_trim() stay 100% consistent */
+        trigger_minor_with_owner_idle((void *)&stack_anchor);
+        evac_verify_chain(slab_holder[0], 44);
+        gc_trim();
+        evac_verify_chain(slab_holder[0], 44);
+
+        gc_cleanup_cancel(cleanup_tok);
+        gc_handle_free(h_pin);
+        sdr_region_scanned_release(&region);
+        sdr_scoped_ptr_free(scoped_arr);
+        _exit(0);
+    }
+
+    int status = 0;
+    assert(waitpid(pid, &status, 0) == pid);
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        fprintf(stderr, "FAIL [test_immix_evacuation_compaction_and_pinning]: child exited with status=0x%x\n", status);
+        exit(1);
+    }
+}
+
+typedef struct {
+    uintptr_t *shared_holder;
+    size_t tid;
+} tsan_evac_arg_t;
+
+static void *tsan_evac_worker(void *arg)
+{
+    volatile int stack_anchor = 0;
+    gc_thread_attach((void *)&stack_anchor);
+    tsan_evac_arg_t *w = (tsan_evac_arg_t *)arg;
+    for (size_t r = 0; r < 24; ++r) {
+        for (size_t g = 0; g < 600; ++g) {
+            uintptr_t *dead = (uintptr_t *)gc_alloc_masked(224, 0ULL);
+            dead[0] = g ^ w->tid;
+        }
+        uintptr_t *node = (uintptr_t *)gc_alloc_masked(32, 0x1ULL);
+        node[0] = __atomic_load_n(&w->shared_holder[w->tid], __ATOMIC_RELAXED);
+        node[1] = 0x77000000ULL + (w->tid << 12) + r;
+        __atomic_store_n(&w->shared_holder[w->tid], (uintptr_t)node, __ATOMIC_RELAXED);
+        gc_write_barrier(w->shared_holder);
+        if ((r & 7u) == 7u) {
+            gc_collect_major();
+        }
+    }
+    gc_thread_detach();
+    return NULL;
+}
+
+static void run_tsan_parallel_evacuation(void)
+{
+    volatile int stack_anchor = 0;
+    gc_init_with_stack(65536, (void *)&stack_anchor);
+    gc_enable_generational();
+    gc_set_thresholds(2u * 1024u * 1024u, 8u * 1024u * 1024u);
+
+    /* 4-slot slab holder (words 0..3 are pointers, mask=0xF) shared across 3 workers + main */
+    uintptr_t *holder = (uintptr_t *)gc_alloc_masked(1024, 0xFULL);
+    holder[0] = holder[1] = holder[2] = holder[3] = 0;
+    int64_t h_hold = gc_handle_new(holder);
+
+    /* Pre-populate 32 sparse nurseries linked at holder[0] so parallel nursery fixup engages */
+    for (size_t i = 0; i < 32; ++i) {
+        evac_fill_nursery_garbage();
+        uintptr_t *node = (uintptr_t *)gc_alloc_masked(32, 0x1ULL);
+        node[0] = holder[0];
+        node[1] = 0x99000000ULL + i;
+        holder[0] = (uintptr_t)node;
+        gc_write_barrier(holder);
+    }
+    evac_fill_nursery_garbage();
+
+    pthread_t thrs[3];
+    tsan_evac_arg_t args[3];
+    for (size_t t = 0; t < 3; ++t) {
+        args[t].shared_holder = holder;
+        args[t].tid = t + 1u;
+        assert(pthread_create(&thrs[t], NULL, tsan_evac_worker, &args[t]) == 0);
+    }
+
+    jmp_buf join_regs;
+    setjmp(join_regs);
+    gc_enter_blocking(&join_regs);
+    for (size_t t = 0; t < 3; ++t) {
+        assert(pthread_join(thrs[t], NULL) == 0);
+    }
+    gc_leave_blocking();
+
+    evac_scrub_stack();
+    gc_collect_major();
+    assert(gc_evac_nurseries_reclaimed() >= 16u);
+
+    /* Verify all 4 chains intact after parallel evacuation + unmap */
+    uintptr_t cur = holder[0];
+    size_t cnt = 0;
+    while (cur != 0) {
+        uintptr_t *n = (uintptr_t *)cur;
+        assert((n[1] & 0xFF000000ULL) == 0x99000000ULL);
+        cur = n[0];
+        cnt++;
+    }
+    assert(cnt == 32u);
+    for (size_t t = 1; t <= 3; ++t) {
+        cur = holder[t];
+        cnt = 0;
+        while (cur != 0) {
+            uintptr_t *n = (uintptr_t *)cur;
+            assert((n[1] & 0xFF000000ULL) == 0x77000000ULL);
+            cur = n[0];
+            cnt++;
+        }
+        assert(cnt == 24u);
+    }
+
+    gc_handle_free(h_hold);
+    puts("GC_TSAN_PARALLEL_EVAC_OK");
+}
+
 int main(int argc, char **argv)
 {
     if (argc > 1 && strcmp(argv[1], "--tsan-inc") == 0) {
@@ -1368,6 +1696,10 @@ int main(int argc, char **argv)
     }
     if (argc > 1 && strcmp(argv[1], "--tsan-minor") == 0) {
         run_tsan_parallel_minor_and_idle();
+        return 0;
+    }
+    if (argc > 1 && strcmp(argv[1], "--tsan-evac") == 0) {
+        run_tsan_parallel_evacuation();
         return 0;
     }
     run_expect_wb_violation("wb_masked_old_nursery", "mask=0x0000000002", violate_masked_old_nursery);
@@ -1385,6 +1717,7 @@ int main(int argc, char **argv)
     test_incremental_mark_force_major_and_cleanup();
     test_exact_heap_live_bytes_after_major_and_trim();
     test_trim_cleanup_starts_incremental_slice();
+    test_immix_evacuation_compaction_and_pinning();
     puts("GC_STRESS_VERIFIER_OK");
     return 0;
 }
