@@ -1921,10 +1921,10 @@ instance Params Unit {
     def mapParams(_, u) = u
     def zipParams(_, u, _) = u
 }
-instance (Params a) => Params (Named a) {
-    def mapParams(f, x) = match x { Named(k, v) -> Named(k, mapParams(f, v)) }
+instance (KnownLabel l, Params a) => Params (Field l a) {
+    def mapParams(f, x) = match x { Field(v) -> Field(mapParams(f, v)) }
     def zipParams(f, x, y) = match (x, y) {
-        (Named(k, a), Named(_, b)) -> Named(k, zipParams(f, a, b)),
+        (Field(a), Field(b)) -> Field(zipParams(f, a, b)),
     }
 }
 instance (Params a, Params b) => Params (Prod a b) {
@@ -1939,8 +1939,8 @@ concept FieldList a {
 }
 instance FieldList Int { def fieldNamesOf(_) = "" }
 instance FieldList Unit { def fieldNamesOf(_) = "" }
-instance (FieldList a) => FieldList (Named a) {
-    def fieldNamesOf(x) = match x { Named(k, _) -> k }
+instance (KnownLabel l, FieldList a) => FieldList (Field l a) {
+    def fieldNamesOf(x) = fieldName(x)
 }
 instance (FieldList a, FieldList b) => FieldList (Prod a b) {
     def fieldNamesOf(x) = match x { Prod(a, b) -> fieldNamesOf(a) + "," + fieldNamesOf(b) }
@@ -7250,6 +7250,7 @@ fi
 # 44b. WasmGC regression tests: i64 foreignPtrAlloc/arenaAlloc, extern init printLn ordering, and unsupported extern compile error
 cat > "$TMP_DIR/t44_reg.gsa" << 'EOF'
 use std.str.intToStr
+use std.sync.{atomicNew, atomicCas, atomicLoad}
 
 extern init def bootPrint(): Void = printLn("boot text")
 
@@ -7280,10 +7281,10 @@ pub def testExtraBuiltins(): Int = {
     let u16v = ptrReadU16Le(p, 0);
     ptrWriteF64Le64(p, intToI64(8), 12.5);
     let f64v = floatToInt(ptrReadF64Le64(p, intToI64(8)));
-    let a = __concAtomicNew(10);
-    let ok1 = if (__concAtomicCas(a, 10, 42)) 1 else 0;
-    let ok2 = if (__concAtomicCas(a, 10, 99)) 1 else 0;
-    u16v + f64v + __concAtomicLoad(a) + ok1 * 10 + ok2
+    let a = atomicNew(10);
+    let ok1 = if (atomicCas(a, 10, 42)) 1 else 0;
+    let ok2 = if (atomicCas(a, 10, 99)) 1 else 0;
+    u16v + f64v + atomicLoad(a) + ok1 * 10 + ok2
 }
 
 def main(): Void = {
@@ -8675,7 +8676,8 @@ EOF
     assert_eq "std_simd_with_str_ptr_contracts_wasmgc" "162|6|88" "$(node "$TMP_DIR/t48_wgc_simd_str_contracts.mjs")"
 
     cat > "$TMP_DIR/t48_wgc_unsupported.gsa" << 'EOF'
-def main(): Void = __concSleepMs(1)
+use std.task.sleepMs
+def main(): Void = sleepMs(1)
 EOF
     WGC_UNSUP_ERR="$("$GEISHA_BIN" --target wasm-gc -o "$TMP_DIR/t48_wgc_unsupported.wasm" "$TMP_DIR/t48_wgc_unsupported.gsa" 2>&1 || true)"
     if "$GEISHA_BIN" --target wasm-gc -o "$TMP_DIR/t48_wgc_unsupported.wasm" "$TMP_DIR/t48_wgc_unsupported.gsa" >/dev/null 2>&1; then
@@ -11405,7 +11407,7 @@ fi
 PASS=$((PASS + 1))
 
 DOC_SYS_GC="$("$GEISHA_BIN" doc sys.gc)"
-for sym in "pub def pin(" "pub def deref(" "pub def tryDeref(" "pub def unpin(" "pub def isValid(" "pub def raw(" "pub def trim(" "pub def heapLiveBytes("; do
+for sym in "pub def (NoScoped a) => pin(" "pub def deref(" "pub def tryDeref(" "pub def unpin(" "pub def isValid(" "pub def raw(" "pub def trim(" "pub def heapLiveBytes("; do
     if ! printf '%s' "$DOC_SYS_GC" | grep -q "$sym"; then
         echo "FAIL [sys_gc_doc]: missing '$sym' in 'geisha doc sys.gc'" >&2
         exit 1
@@ -12287,7 +12289,7 @@ pub def testChan(): Int = {
     0
 }
 
-pub def testSleepDirect(f: () -> Int): Void = __concSleepMs(f())
+pub def testSleepDirect(f: () -> Int): Void = sleepMs(f())
 
 pub def testSleepPublic(f: () -> Int): Void = sleepMs(f())
 
@@ -13080,6 +13082,7 @@ PASS=$((PASS + 1))
 
 # D2 (1): Generic decode deriving (Option A1: KnownLabel + Field + Ctor + Result/Option) across native + js + wasm-gc
 cat > "$TMP_DIR/d2_generic_decode.gsa" << 'EOF'
+use std.generic.*
 use std.codec.{Value, VNull, VInt, VFloat, VStr, VObj, DecodeErr, makeErr, formatErr}
 use std.list.{listAppend}
 use std.str.{intToStr}
@@ -13340,6 +13343,7 @@ PASS=$((PASS + 1))
 
 # D2 (2): Missing instance diagnostic pretty-prints label as `"email"` without leaking `$label:` (P2 #13)
 cat > "$TMP_DIR/d2_pretty_label_err.gsa" << 'EOF'
+use std.generic.{Prod, Ctor, withCtor}
 concept Decode a {
     dec: String -> Option a
 }
@@ -13371,13 +13375,11 @@ PASS=$((PASS + 1))
 # D2 (3): Declaration order independence for Generic Rep selection (P1 #2)
 cat > "$TMP_DIR/d2_generic_decl_order.gsa" << 'EOF'
 use std.str.intToStr
+use std.generic.{Field, fieldName}
 concept Label a {
     lbl: a -> String
 }
 instance Label Int { def lbl(n) = intToStr(n) }
-instance (Label a) => Label (Named a) {
-    def lbl(x) = match x { Named(k, v) -> "named:" + k + "=" + lbl(v) }
-}
 // Derived BEFORE `instance Label (Field l a)` is declared
 data RecordBefore : Label { value: Int }
 instance (KnownLabel l, Label a) => Label (Field l a) {
@@ -13463,14 +13465,15 @@ fi
 
 # Round 2 P1 #2: Mixed concept (abstract enc + handwritten default dec) derives enc & inherits default dec
 cat > "$TMP_DIR/d2_mixed_default_derive.gsa" << 'EOF'
+use std.generic.{Field}
 data Maybe a { Just(a), NoValue }
 concept Codec a {
     enc: a -> String,
     def dec(n: Int): Maybe a = NoValue
 }
 instance Codec Int { def enc(_) = "int" }
-instance (Codec a) => Codec (Named a) {
-    def enc(x) = match x { Named(_, v) -> enc(v) }
+instance (KnownLabel l, Codec a) => Codec (Field l a) {
+    def enc(x) = match x { Field(v) -> enc(v) }
 }
 data Item : Codec { id: Int }
 def main(): Void = {
@@ -13522,6 +13525,7 @@ version = "0.1.0"
 entry = "src/main.gsa"
 EOF
 cat > "$D2_COEX_DIR/src/labels.gsa" << 'EOF'
+use std.generic.{Field, fieldName}
 pub concept KeyName a {
     keyName: a -> String
 }
@@ -13546,6 +13550,7 @@ EOF
 assert_eq "d2_knownlabel_coexist_ok" "email|user" "$("$D2_COEX_DIR/main$EXE_EXT")"
 
 cat > "$TMP_DIR/d2_knownlabel_spoof_reject.gsa" << 'EOF'
+use std.generic.{Field, fieldName}
 concept KnownLabel a {
     display: a -> String
 }
@@ -13576,6 +13581,7 @@ entry = "src/main.gsa"
 EOF
 cat > "$D2_NS_DIR/src/ns_fn.gsa" << 'EOF'
 use std.str.intToStr
+use std.generic.{Field, fieldName}
 pub def KnownLabel(): Int = 42
 pub concept KeyName a { keyName: a -> String }
 pub instance KeyName String { def keyName(_) = "" }
@@ -13594,6 +13600,7 @@ assert_eq "d2_knownlabel_fn_entry" "42|email" "$("$D2_NS_DIR/entry_fn$EXE_EXT")"
 assert_eq "d2_knownlabel_fn_imported" "42|email" "$("$D2_NS_DIR/import_fn$EXE_EXT")"
 
 cat > "$TMP_DIR/d2_knownlabel_ctor_ns.gsa" << 'EOF'
+use std.generic.{Field, fieldName}
 data Flag { KnownLabel }
 concept KeyName a { keyName: a -> String }
 instance KeyName String { def keyName(_) = "" }
@@ -13608,6 +13615,7 @@ assert_eq "d2_knownlabel_ctor_ns" "email" "$("$TMP_DIR/d2_knownlabel_ctor_ns$EXE
 
 cat > "$TMP_DIR/d2_knownlabel_type_ns.gsa" << 'EOF'
 use std.str.intToStr
+use std.generic.{Field, fieldName}
 data KnownLabel { K(Int) }
 concept KeyName a { keyName: a -> String }
 instance KeyName String { def keyName(_) = "" }
@@ -13648,21 +13656,7 @@ entry = "src/main.gsa"
 EOF
 cat > "$D2_MOD_DIR/src/models.gsa" << 'EOF'
 use std.str.intToStr
-
-pub concept OldTag a {
-    oldTag: a -> String
-}
-pub instance OldTag Unit { def oldTag(_) = "unit" }
-pub instance OldTag Int { def oldTag(n) = intToStr(n) }
-pub instance (OldTag a) => OldTag (Named a) {
-    def oldTag(x) = match x { Named(k, v) -> k + "(" + oldTag(v) + ")" }
-}
-pub instance (OldTag a, OldTag b) => OldTag (Prod a b) {
-    def oldTag(p) = match p { Prod(a, b) -> oldTag(a) + "," + oldTag(b) }
-}
-pub instance (OldTag a, OldTag b) => OldTag (Sum a b) {
-    def oldTag(s) = match s { InL(a) -> oldTag(a), InR(b) -> oldTag(b) }
-}
+use std.generic.{Unit, Prod, Sum, InL, InR, Field, Ctor, withField, fieldName, withCtor, ctorName}
 
 pub concept Tag a {
     tagOf: a -> String
@@ -13710,14 +13704,13 @@ pub instance (Dec a, Dec b) => Dec (Sum a b) {
     }
 }
 
-pub data Shape : OldTag, Tag, Dec {
+pub data Shape : Tag, Dec {
     Circle(Int),
     Rect { w: Int, h: Int },
     Empty
 }
 
 pub def runAll(): String = {
-    let o1 = oldTag(Circle(5));
     let e1 = tagOf(Circle(5));
     let e2 = tagOf(Rect { w: 2, h: 3 });
     let e3 = tagOf(Empty);
@@ -13727,17 +13720,16 @@ pub def runAll(): String = {
     let d1 = match r1 { Some(Circle(n)) -> "Circle=" + intToStr(n), _ -> "bad1" };
     let d2 = match r2 { Some(Rect { w, h }) -> "Rect=" + intToStr(w) + "x" + intToStr(h), _ -> "bad2" };
     let d3 = match r3 { Some(Empty) -> "Empty=ok", _ -> "bad3" };
-    o1 + "|" + e1 + "|" + e2 + "|" + e3 + "|" + d1 + "|" + d2 + "|" + d3
+    e1 + "|" + e2 + "|" + e3 + "|" + d1 + "|" + d2 + "|" + d3
 }
 
 def main(): Void = printLn(runAll())
 EOF
 cat > "$D2_MOD_DIR/src/main.gsa" << 'EOF'
-use models.{Shape, Circle, Rect, Empty, oldTag, tagOf, dec}
+use models.{Shape, Circle, Rect, Empty, tagOf, dec}
 use std.str.intToStr
 
 def main(): Void = {
-    let o1 = oldTag(Circle(5));
     let e1 = tagOf(Circle(5));
     let e2 = tagOf(Rect { w: 2, h: 3 });
     let e3 = tagOf(Empty);
@@ -13747,11 +13739,11 @@ def main(): Void = {
     let d1 = match r1 { Some(Circle(n)) -> "Circle=" + intToStr(n), _ -> "bad1" };
     let d2 = match r2 { Some(Rect { w, h }) -> "Rect=" + intToStr(w) + "x" + intToStr(h), _ -> "bad2" };
     let d3 = match r3 { Some(Empty) -> "Empty=ok", _ -> "bad3" };
-    printLn(o1 + "|" + e1 + "|" + e2 + "|" + e3 + "|" + d1 + "|" + d2 + "|" + d3)
+    printLn(e1 + "|" + e2 + "|" + e3 + "|" + d1 + "|" + d2 + "|" + d3)
 }
 EOF
-D2_SUM_EXP_STANDALONE="Circle(0(5))|Circle(5)|Rect(w:2,h:3)|Empty(unit)|Circle=9|Rect=9x9|Empty=ok"
-D2_SUM_EXP_IMPORTED="models.Circle(0(5))|Circle(5)|Rect(w:2,h:3)|Empty(unit)|Circle=9|Rect=9x9|Empty=ok"
+D2_SUM_EXP_STANDALONE="Circle(5)|Rect(w:2,h:3)|Empty(unit)|Circle=9|Rect=9x9|Empty=ok"
+D2_SUM_EXP_IMPORTED="Circle(5)|Rect(w:2,h:3)|Empty(unit)|Circle=9|Rect=9x9|Empty=ok"
 "$GEISHA_BIN" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/d2_mod_sum_standalone$EXE_EXT" "$D2_MOD_DIR/src/models.gsa"
 (cd "$D2_MOD_DIR" && "$ABS_GEISHA_D2" build --runtime "$ABS_RT_D2" -o "$D2_MOD_DIR/imported$EXE_EXT")
 assert_eq "d2_sum_labels_standalone" "$D2_SUM_EXP_STANDALONE" "$("$TMP_DIR/d2_mod_sum_standalone$EXE_EXT")"
@@ -13761,6 +13753,7 @@ PASS=$((PASS + 1))
 # D2 (6): `withField`/`withCtor` wrapper symbol generation has no collision between `BoxOfInt` and `Box Int` (P1 #5)
 cat > "$TMP_DIR/d2_wrap_no_collision.gsa" << 'EOF'
 use std.str.intToStr
+use std.generic.{Field, withField}
 data BoxOfInt { n: Int }
 data Box a { v: a }
 
@@ -14239,6 +14232,277 @@ int main(void) {
 EOF
 "$CC" $HOST_CC_TARGET -O2 -Iruntime/include $HOST_CC_PTHREAD "$TMP_DIR/t_typed_card_minor.c" "$GEISHA_RUNTIME" $HOST_CC_LIBS -o "$TMP_DIR/t_typed_card_minor$EXE_EXT"
 assert_eq "gc_typed_card_minor" "TYPED_CARD_MINOR_OK" "$(GEISHA_GC_VERIFY_WB=1 "$TMP_DIR/t_typed_card_minor$EXE_EXT")"
+
+# 65. Stage 1B: Prelude Slimming, Stdlib-Only Intrinsics, and std.generic Unification
+# (a) Stdlib-only internal intrinsics are rejected in user code, but local shadowing works
+for intr_case in \
+    "conc:__concAtomicNew(1)" \
+    "simd:__simdSplat(1)" \
+    "blackbox:__blackBox(1)" \
+    "ptrsize:__ptrSize()" \
+    "withfield:__withField((k, w) -> k)" \
+    "fieldname:__fieldName(1)" \
+    "withctor:__withCtor((k, w) -> k)" \
+    "ctorname:__ctorName(1)"
+do
+    intr_tag="${intr_case%%:*}"
+    intr_expr="${intr_case#*:}"
+    cat > "$TMP_DIR/t65_intr_${intr_tag}.gsa" << EOF
+def main(): Void = { let _ = ${intr_expr}; () }
+EOF
+    set +e
+    INTR_ERR="$("$GEISHA_BIN" check "$TMP_DIR/t65_intr_${intr_tag}.gsa" 2>&1)"
+    INTR_RC=$?
+    set -e
+    if [ "$INTR_RC" -eq 0 ] || ! printf '%s' "$INTR_ERR" | grep -q "restricted to the standard library"; then
+        echo "FAIL [stage1b_internal_${intr_tag}]: expected stdlib-only rejection, got rc=$INTR_RC: $INTR_ERR" >&2
+        exit 1
+    fi
+done
+cat > "$TMP_DIR/t65_intr_shadow_ok.gsa" << 'EOF'
+def __blackBox(x: Int): Int = x + 1
+def main(): Void = { let _ = __blackBox(41); () }
+EOF
+"$GEISHA_BIN" check "$TMP_DIR/t65_intr_shadow_ok.gsa" >/dev/null
+PASS=$((PASS + 1))
+
+# (b) Deprecated bare prelude aliases warn with canonical hints, and local shadowing suppresses warnings
+cat > "$TMP_DIR/t65_dep_warns.gsa" << 'EOF'
+def targetFn(a: Ptr, b: Ptr): Int = 1
+def main(): Void = {
+    let p = ptrAllocBytes(8);
+    let _ = ptrByteAt(p, 0);
+    let h = gcPin(1);
+    gcUnpin(h);
+    let _ = mathSin(0.0);
+    let _ = bitPopCount(7);
+    let _ = cFnPtrTyped(targetFn);
+    let _ = objcMethodEncoding(targetFn);
+    let _ = sysArgc();
+    putNumber(1);
+    putChar('a');
+    ()
+}
+EOF
+DEP_OUT="$("$GEISHA_BIN" check "$TMP_DIR/t65_dep_warns.gsa" 2>&1)"
+for want_hint in "sys.ffi.allocBytes" "sys.ffi.byteAt" "sys.gc.pin" "std.math.sin" "std.bits.popCount" "sys.ffi.fnPtrTyped" "sys.objc.methodEncoding" "sys.env.argCount" "sys.io.writeChar"; do
+    if ! printf '%s' "$DEP_OUT" | grep -q "$want_hint"; then
+        echo "FAIL [stage1b_dep_warn_${want_hint}]: missing expected deprecation hint: $DEP_OUT" >&2
+        exit 1
+    fi
+done
+cat > "$TMP_DIR/t65_dep_shadow.gsa" << 'EOF'
+def main(): Void = {
+    let mathSin = (x: Int) -> x + 1;
+    let _ = mathSin(41);
+    ()
+}
+EOF
+SHADOW_OUT="$("$GEISHA_BIN" check "$TMP_DIR/t65_dep_shadow.gsa" 2>&1)"
+if printf '%s' "$SHADOW_OUT" | grep -q "warning\[deprecated\]"; then
+    echo "FAIL [stage1b_dep_shadow]: locally shadowed mathSin should not emit deprecated warning: $SHADOW_OUT" >&2
+    exit 1
+fi
+PASS=$((PASS + 1))
+
+# (c) Canonical sys.ffi / sys.gc / sys.io.writeChar APIs run with 0 warnings and enforce NoScoped
+cat > "$TMP_DIR/t65_canonical_apis.gsa" << 'EOF'
+use std.str.intToStr
+use sys.ffi.{
+    allocBytes, setByte, byteAt, readI8, writeU16Le, readU16Le, writeI64Le, readI64Le,
+    writeF32LeF32, readF32LeF32, copyBytes, copyFromStr, sliceToString,
+    withStack, scopedWriteI32Le, scopedReadI32Le, fnPtrTyped, fnPtrRaw
+}
+use sys.gc.{pin, deref, unpin}
+use sys.io.writeChar
+
+def addOne(x: Int): Int = x + 1
+
+def main(): Void = {
+    let a = allocBytes(32);
+    setByte(a, 0, 251);
+    let i8v = readI8(a, 0);
+    writeU16Le(a, 2, 51321);
+    let u16v = readU16Le(a, 2);
+    writeI64Le(a, 8, 1234567890123);
+    let i64v = readI64Le(a, 8);
+    writeF32LeF32(a, 16, 3.5f32);
+    let f32i = f32ToInt(readF32LeF32(a, 16) * 2.0f32);
+    let b = allocBytes(8);
+    copyFromStr(b, 0, "ok", 2);
+    let c = allocBytes(8);
+    copyBytes(c, 0, b, 0, 2);
+    let s = sliceToString(c, 2);
+    let sv = withStack(8, sp -> {
+        scopedWriteI32Le(sp, 0, 99);
+        scopedReadI32Le(sp, 0)
+    });
+    let h = pin(42);
+    let hv = deref(h);
+    unpin(h);
+    let fp = fnPtrTyped(addOne);
+    let _ = fnPtrRaw(fp);
+    writeChar('>');
+    printLn(intToStr(i8v) + "|" + intToStr(u16v) + "|" + intToStr(i64v) + "|" + intToStr(f32i) + "|" + s + "|" + intToStr(sv) + "|" + intToStr(hv))
+}
+EOF
+CANON_WARN="$("$GEISHA_BIN" check "$TMP_DIR/t65_canonical_apis.gsa" 2>&1)"
+if printf '%s' "$CANON_WARN" | grep -q "warning\[deprecated\]"; then
+    echo "FAIL [stage1b_canonical_0warn]: unexpected deprecation warning: $CANON_WARN" >&2
+    exit 1
+fi
+"$GEISHA_BIN" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/t65_canonical_apis$EXE_EXT" "$TMP_DIR/t65_canonical_apis.gsa"
+assert_eq "stage1b_canonical_apis" ">-5|51321|1234567890123|7|ok|99|42" "$("$TMP_DIR/t65_canonical_apis$EXE_EXT")"
+
+cat > "$TMP_DIR/t65_noscoped_withstack.gsa" << 'EOF'
+use sys.ffi.withStack
+def main(): Void = { let _ = withStack(8, sp -> sp); () }
+EOF
+if "$GEISHA_BIN" check "$TMP_DIR/t65_noscoped_withstack.gsa" >/dev/null 2>&1; then
+    echo "FAIL [stage1b_noscoped_withstack]: expected sys.ffi.withStack to reject escaping ScopedPtr" >&2
+    exit 1
+fi
+cat > "$TMP_DIR/t65_noscoped_gcpin.gsa" << 'EOF'
+use sys.ffi.withStack
+use sys.gc.pin
+def main(): Void = { let _ = withStack(8, sp -> { let _ = pin(sp); 0 }); () }
+EOF
+if "$GEISHA_BIN" check "$TMP_DIR/t65_noscoped_gcpin.gsa" >/dev/null 2>&1; then
+    echo "FAIL [stage1b_noscoped_gcpin]: expected sys.gc.pin to reject ScopedPtr" >&2
+    exit 1
+fi
+PASS=$((PASS + 1))
+
+# (d) User types named Unit / Field / Named no longer collide with global prelude while `: Eq, Ord` deriving still works
+cat > "$TMP_DIR/t65_user_generic_names.gsa" << 'EOF'
+use std.str.intToStr
+data Unit { MyUnit }
+data Field { label: String }
+data Named { tag: String }
+data Point : Eq, Ord { x: Int, y: Int }
+data Color : Eq, Ord { Red, Green, Blue(Int) }
+def main(): Void = {
+    let _ = MyUnit;
+    let f = Field { label: "ok" };
+    let n = Named { tag: "free" };
+    let eqOk = if (Point { x: 1, y: 2 } == Point { x: 1, y: 2 } && Point { x: 1, y: 2 } < Point { x: 1, y: 3 } && Blue(3) > Green) 1 else 0;
+    printLn(f.label + "|" + n.tag + "|" + intToStr(eqOk))
+}
+EOF
+"$GEISHA_BIN" -g --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/t65_user_generic_names$EXE_EXT" "$TMP_DIR/t65_user_generic_names.gsa"
+assert_eq "stage1b_user_generic_names_no_collision" "ok|free|1" "$("$TMP_DIR/t65_user_generic_names$EXE_EXT")"
+PASS=$((PASS + 1))
+
+# (e) User-defined `fieldName` is not hijacked by label-primitive folding (Native / -g / JS / WasmGC)
+cat > "$TMP_DIR/t65_user_fieldname.gsa" << 'EOF'
+use std.generic.Field
+def fieldName(f: Field l Int): String = "mine"
+concept Label a { def label(x: a): String }
+instance Label (Field l Int) { def label(f) = fieldName(f) }
+data Item : Label { count: Int }
+def main(): Void = printLn(label(Item { count: 2 }))
+EOF
+"$GEISHA_BIN" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/t65_user_fieldname$EXE_EXT" "$TMP_DIR/t65_user_fieldname.gsa"
+assert_eq "stage1b_user_fieldname_native" "mine" "$("$TMP_DIR/t65_user_fieldname$EXE_EXT")"
+"$GEISHA_BIN" -g --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/t65_user_fieldname_dbg$EXE_EXT" "$TMP_DIR/t65_user_fieldname.gsa"
+assert_eq "stage1b_user_fieldname_dbg" "mine" "$("$TMP_DIR/t65_user_fieldname_dbg$EXE_EXT")"
+if command -v node >/dev/null 2>&1; then
+    "$GEISHA_BIN" --target js -o "$TMP_DIR/t65_user_fieldname.mjs" "$TMP_DIR/t65_user_fieldname.gsa"
+    assert_eq "stage1b_user_fieldname_js" "mine" "$(node "$TMP_DIR/t65_user_fieldname.mjs")"
+    "$GEISHA_BIN" --target wasm-gc -o "$TMP_DIR/t65_user_fieldname_wgc.wasm" "$TMP_DIR/t65_user_fieldname.gsa"
+    assert_eq "stage1b_user_fieldname_wasmgc" "mine" "$(node "$TMP_DIR/t65_user_fieldname_wgc.mjs")"
+fi
+PASS=$((PASS + 1))
+
+# (f) WasmGC reachability pruning: importing sys.ffi.{withStack,withStr,withRegion} and sys.io.writeChar succeeds
+if command -v node >/dev/null 2>&1; then
+    cat > "$TMP_DIR/t65_wasmgc_ffi_io.gsa" << 'EOF'
+use std.str.intToStr
+use sys.ffi.{withStack, withStr, withRegion}
+use sys.io.writeChar
+def main(): Void = {
+    let a = withStack(8, _ -> 10);
+    let b = withStr("hi", _ -> 20);
+    let c = withRegion(_ -> 12);
+    writeChar('[');
+    printLn(intToStr(a + b + c) + "]")
+}
+EOF
+    "$GEISHA_BIN" --target wasm-gc -o "$TMP_DIR/t65_wasmgc_ffi_io.wasm" "$TMP_DIR/t65_wasmgc_ffi_io.gsa"
+    assert_eq "stage1b_wasmgc_ffi_io" "[42]" "$(node "$TMP_DIR/t65_wasmgc_ffi_io.mjs")"
+
+    # WasmGC reachability respects lexical bindings (param `poison` does not pull in unreachable `def poison`)
+    cat > "$TMP_DIR/t65_wasmgc_lex_reach.gsa" << 'EOF'
+use std.str.intToStr
+use sys.ffi.toInt
+def poison(p: Ptr): Int = toInt(p)
+pub def keep(poison: Int): Int = poison
+def main(): Void = printLn(intToStr(keep(42)))
+EOF
+    "$GEISHA_BIN" --target wasm-gc --export keep -o "$TMP_DIR/t65_wasmgc_lex_reach.wasm" "$TMP_DIR/t65_wasmgc_lex_reach.gsa"
+    assert_eq "stage1b_wasmgc_lex_reach" "42" "$(node "$TMP_DIR/t65_wasmgc_lex_reach.mjs")"
+
+    # WasmGC rejects unsupported `sys.ffi.fnPtrTyped` / `cFnPtrTyped` at compile time
+    cat > "$TMP_DIR/t65_wasmgc_reject_cfnptr.gsa" << 'EOF'
+use sys.ffi.fnPtrTyped
+def addOne(x: Int): Int = x + 1
+def main(): Void = { let _ = fnPtrTyped(addOne); () }
+EOF
+    set +e
+    CFN_WGC_ERR="$("$GEISHA_BIN" --target wasm-gc -o "$TMP_DIR/t65_wasmgc_reject_cfnptr.wasm" "$TMP_DIR/t65_wasmgc_reject_cfnptr.gsa" 2>&1)"
+    CFN_WGC_RC=$?
+    set -e
+    if [ "$CFN_WGC_RC" -eq 0 ] || ! printf '%s' "$CFN_WGC_ERR" | grep -q "not supported on target 'wasm-gc'"; then
+        echo "FAIL [stage1b_wasmgc_reject_cfnptr]: expected compile-time rejection of fnPtrTyped on wasm-gc, got rc=$CFN_WGC_RC: $CFN_WGC_ERR" >&2
+        exit 1
+    fi
+fi
+PASS=$((PASS + 1))
+
+# (g) Stdlib-only visibility uses loader provenance (disk file under `<builtin>/` cannot bypass)
+if [ -z "$EXE_EXT" ]; then
+    mkdir -p "$TMP_DIR/<builtin>"
+    cat > "$TMP_DIR/<builtin>/spoof.gsa" << 'EOF'
+def main(): Void = { let _ = __blackBox(42); () }
+EOF
+    GEISHA_ABS_BIN="$(cd "$(dirname "$GEISHA_BIN")" && pwd)/$(basename "$GEISHA_BIN")"
+    set +e
+    SPOOF_ERR="$(cd "$TMP_DIR" && "$GEISHA_ABS_BIN" check "<builtin>/spoof.gsa" 2>&1)"
+    SPOOF_RC=$?
+    set -e
+    if [ "$SPOOF_RC" -eq 0 ] || ! printf '%s' "$SPOOF_ERR" | grep -q "is restricted to the standard library"; then
+        echo "FAIL [stage1b_builtin_path_spoof]: expected stdlib-only rejection for disk <builtin>/spoof.gsa, got rc=$SPOOF_RC: $SPOOF_ERR" >&2
+        exit 1
+    fi
+fi
+PASS=$((PASS + 1))
+
+# (h) Interpreter `putFloat`/`putF32` preserves `%g` formatting parity with Native, and shadowed `cFnPtrTyped` typechecks
+cat > "$TMP_DIR/t65_interp_putfloat.gsa" << 'EOF'
+def main(): Void = {
+    putFloat(1.23456789);
+    putChar('|');
+    putF32(1.2f32);
+    printLn("")
+}
+EOF
+"$GEISHA_BIN" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/t65_interp_putfloat$EXE_EXT" "$TMP_DIR/t65_interp_putfloat.gsa"
+assert_eq "stage1b_putfloat_native" "1.23457|1.2" "$("$TMP_DIR/t65_interp_putfloat$EXE_EXT")"
+assert_eq "stage1b_putfloat_interp" "1.23457|1.2" "$("$GEISHA_BIN" eval --no-project 'putFloat(1.23456789); putChar('\''|'\''); putF32(1.2f32)')"
+
+cat > "$TMP_DIR/t65_shadow_cfnptr.gsa" << 'EOF'
+def main(): Void = {
+    let cFnPtrTyped = (x: Int) -> x + 1;
+    let _ = cFnPtrTyped(41);
+    ()
+}
+EOF
+SH_CFN="$("$GEISHA_BIN" check "$TMP_DIR/t65_shadow_cfnptr.gsa" 2>&1)"
+if printf '%s' "$SH_CFN" | grep -q "warning\[deprecated\]"; then
+    echo "FAIL [stage1b_shadow_cfnptr]: shadowed cFnPtrTyped should not warn: $SH_CFN" >&2
+    exit 1
+fi
+PASS=$((PASS + 1))
 
 echo "All $PASS end-to-end test suites passed!"
 

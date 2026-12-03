@@ -3976,11 +3976,12 @@ def _run_d2(geisha: str, runtime: str, repo_root: Path) -> None:
 
 
 def _verify_one_stdlib(geisha: str, z3_bin: str, sf: Path) -> None:
-    r_sf = run([geisha, "verify", "--json", "--solver", z3_bin, str(sf)])
-    assert r_sf.returncode == 0, f"stdlib verify failed for {sf.name}:\n{r_sf.stdout}\n{r_sf.stderr}"
+    mod_key = f"{sf.parent.name}.{sf.stem}"
+    r_sf = run([geisha, "verify", "--json", "--solver", z3_bin, mod_key])
+    assert r_sf.returncode == 0, f"stdlib verify failed for {mod_key}:\n{r_sf.stdout}\n{r_sf.stderr}"
     j_sf = json.loads(r_sf.stdout)
     assert j_sf["ok"] is True and j_sf["failed"] == 0 and j_sf["unknown"] == 0, (
-        f"stdlib module {sf.name} not clean under geisha verify: {j_sf}"
+        f"stdlib module {mod_key} not clean under geisha verify: {j_sf}"
     )
 
 
@@ -4031,6 +4032,7 @@ def main() -> int:
 
     test_b1_tailrec_contract_loop(geisha, runtime)
     test_d1_param_pat_verify(geisha, z3_bin)
+    test_stage1b_builtin_verify_collision(geisha, z3_bin)
 
     return 0
 
@@ -4297,6 +4299,46 @@ def test_d1_param_pat_verify(geisha: str, z3_bin: str) -> None:
             f"expected Z3 to reject plain-param control ensures, got rc=0:\nstdout={r_plain_bad.stdout}\nstderr={r_plain_bad.stderr}"
         )
         print("PASS [d1_param_pat_verify]: Z3 proved valid destructured contracts and rejected ensures-shadowing on both Box(x) and plain x")
+
+
+def test_stage1b_builtin_verify_collision(geisha: str, z3_bin: str) -> None:
+    """Stage 1B: `geisha verify std.actor` resolves deterministically to `<builtin>/std.actor` even when a local file `std.actor` exists."""
+    with tempfile.TemporaryDirectory(prefix="geisha_s1b_verify_col_") as td:
+        local_file = Path(td) / "std.actor"
+        local_file.write_text(
+            "pub verified def localMarker(x: Int): Int\n"
+            "    ensures r -> r == x\n"
+            "= x\n"
+            "def main(): Void = ()\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        geisha_abs = str(Path(geisha).resolve())
+        r_mod = subprocess.run([geisha_abs, "verify", "--json", "--solver", z3_bin, "std.actor"], cwd=td, capture_output=True, text=True)
+        assert r_mod.returncode == 0, f"verify std.actor failed: {r_mod.stdout}\n{r_mod.stderr}"
+        p_mod = json.loads(r_mod.stdout)
+        assert p_mod["file"] == "<builtin>/std.actor", f"expected <builtin>/std.actor, got {p_mod}"
+        r_rel = subprocess.run([geisha_abs, "verify", "--json", "--solver", z3_bin, "./std.actor"], cwd=td, capture_output=True, text=True)
+        assert r_rel.returncode == 0, f"verify ./std.actor failed: {r_rel.stdout}\n{r_rel.stderr}"
+        p_rel = json.loads(r_rel.stdout)
+        assert p_rel["file"] == "./std.actor" and p_rel["functions"] == 1 and p_rel["proved"] >= 1, f"unexpected ./std.actor result: {p_rel}"
+        if os.name != "nt":
+            bdir = Path(td) / "<builtin>"
+            bdir.mkdir()
+            bfile = bdir / "local_ok.gsa"
+            bfile.write_text(
+                "pub verified def localMarker(x: Int): Int\n"
+                "    ensures r -> r == x\n"
+                "= x\n"
+                "def main(): Void = ()\n",
+                encoding="utf-8",
+                newline="\n",
+            )
+            r_bdir = subprocess.run([geisha_abs, "verify", "--json", "--solver", z3_bin, "<builtin>/local_ok.gsa"], cwd=td, capture_output=True, text=True)
+            assert r_bdir.returncode == 0, f"verify <builtin>/local_ok.gsa failed: {r_bdir.stdout}\n{r_bdir.stderr}"
+            p_bdir = json.loads(r_bdir.stdout)
+            assert p_bdir["functions"] == 1 and p_bdir["proved"] >= 1, f"expected disk <builtin>/local_ok.gsa to be verified, got {p_bdir}"
+        print("PASS [stage1b_builtin_verify_collision]: `verify std.actor` resolves deterministically to <builtin>/std.actor while `./std.actor` and disk `<builtin>/local_ok.gsa` verify local functions")
 
 
 if __name__ == "__main__":

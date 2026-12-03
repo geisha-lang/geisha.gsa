@@ -15,7 +15,7 @@
 use std.control.{Foldable, forEach}
 use std.option.{Option, Some, None}
 use std.result.{Result, Ok, Err}
-use std.list.{listRev, listLen, listMap}
+use std.list.{listRev, listAppend, listLen, listMap, listFilter}
 use std.vec.{Vec, vecNew, vecPush, vecLen}
 use std.map.{Map, mapNew, mapGet, mapInsert, mapContains}
 use std.buf.{StringBuf, bufNew, bufLen, bufPushByte, bufPushBuf, bufWithPtr}
@@ -29,13 +29,14 @@ use ast.{
     OpEq, OpNe, OpLt, OpLe, OpGt, OpGe,
     UnOp, UnNot, UnNeg, UnBitNot,
     VarDecl,
-    Pattern, PatVar, PatWild, PatLit, PatTuple, PatCtor, PatStruct,
-    emptySpan,
+    Pattern, PatVar, PatWild, PatLit, PatTuple, PatCtor, PatStruct, patBoundNames,
+    listContainsStr, emptySpan,
     Plate, eachChild
 }
+use diag.diagGetFile
 use infer.{findVariantByName, buildPairMap}
 use core.{
-    TaggedTerm,
+    TaggedTerm, CoreArm,
     TmLit, TmVar, TmGlobalVar, TmTuple, TmBlock, TmMakeCls, TmApplyCls, TmApplyDir,
     TmBin, TmUn, TmLet, TmIf, TmWhile, TmMatch, TmMakeData, TmGetTag,
     FunDef, GlobalValDef, CoreProgram
@@ -98,12 +99,115 @@ def scanTermImports(wm: WgcModule, tm: TaggedTerm): Void = {
     }
 }
 
-def discoverImports(wm: WgcModule): Void = {
-    forEach(wm.wmProg.coreGlobals, (gv: GlobalValDef) -> scanTermImports(wm, gv.gvInit));
-    forEach(wm.wmProg.coreFnNames, fnm -> match mapGet(wm.wmProg.coreFns, fnm) {
+def discoverImports(wm: WgcModule, reachGlobs: List GlobalValDef, reachFnNames: List String): Void = {
+    forEach(reachGlobs, (gv: GlobalValDef) -> scanTermImports(wm, gv.gvInit));
+    forEach(reachFnNames, fnm -> match mapGet(wm.wmProg.coreFns, fnm) {
         Some(fd) -> scanTermImports(wm, fd.fnBody),
         None -> (),
     })
+}
+
+def collectWgcReachable(prog: CoreProgram, exports: List String): (List GlobalValDef, List String) = {
+    let globMap: Map String GlobalValDef = mapNew();
+    forEach(prog.coreGlobals, (gv: GlobalValDef) -> mapInsert(globMap, gv.gvName, gv));
+
+    let fnSeen: Map String Bool = mapNew();
+    let globSeen: Map String Bool = mapNew();
+    let fnWork: Cell (List String) = cell Nil;
+    let globWork: Cell (List String) = cell Nil;
+
+    let markFn = (fnm: String) ->
+        if (mapContains(prog.coreFns, fnm) && !mapContains(fnSeen, fnm)) {
+            mapInsert(fnSeen, fnm, true);
+            fnWork <- Cons(fnm, @fnWork)
+        };
+    let markGlob = (gnm: String) ->
+        if (mapContains(globMap, gnm) && !mapContains(globSeen, gnm)) {
+            mapInsert(globSeen, gnm, true);
+            globWork <- Cons(gnm, @globWork)
+        };
+
+    let scanTermWithBound = (tm: TaggedTerm, initBound: List String) -> {
+        let rec = (t: TaggedTerm, bound: List String) -> match t.tnode {
+            TmVar(nm) ->
+                if (!listContainsStr(bound, nm)) {
+                    if (mapContains(globMap, nm)) markGlob(nm)
+                    else markFn(nm)
+                },
+            TmGlobalVar(gnm) ->
+                if (mapContains(globMap, gnm)) markGlob(gnm)
+                else markFn(gnm),
+            TmApplyDir(vd, args) -> {
+                markFn(vd.vname);
+                forEach(args, a -> rec(a, bound))
+            },
+            TmLet(vd, val, body) -> {
+                rec(val, bound);
+                rec(body, Cons(vd.vname, bound))
+            },
+            TmMakeCls(vd, cls, body) -> {
+                markFn(cls.clsEntry);
+                rec(body, Cons(vd.vname, bound))
+            },
+            TmMatch(scrut, arms) -> {
+                rec(scrut, bound);
+                forEach(arms, (arm: CoreArm) -> {
+                    let ab = patBoundNames(arm.caPat, bound);
+                    match arm.caGuard {
+                        Some(g) -> rec(g, ab),
+                        None -> (),
+                    };
+                    rec(arm.caBody, ab)
+                })
+            },
+            _ -> eachChild(t, c -> rec(c, bound)),
+        };
+        rec(tm, initBound)
+    };
+
+    markFn("main");
+    forEach(collectExportPairs(prog, exports), ((fnName, _)) -> markFn(fnName));
+    forEach(prog.coreCtors, ((fnName, _)) -> markFn(fnName));
+    forEach(prog.coreGlobals, (gv: GlobalValDef) -> {
+        let isStdlibGlob = match diagGetFile(gv.gvSpan.fileId) {
+            Some(sf) -> sf.sfIsBuiltinStdlib,
+            None -> false,
+        };
+        if (!isStdlibGlob) markGlob(gv.gvName)
+    });
+
+    let keepGoing = cell true;
+    while (@keepGoing) {
+        match @fnWork {
+            Cons(fnm, rest) -> {
+                fnWork <- rest;
+                match mapGet(prog.coreFns, fnm) {
+                    Some(fd) -> {
+                        let initBound = listAppend(
+                            listMap(fd.fnParams, (p: VarDecl) -> p.vname),
+                            listMap(fd.fnFvs, (fv: VarDecl) -> fv.vname)
+                        );
+                        scanTermWithBound(fd.fnBody, initBound)
+                    },
+                    None -> (),
+                }
+            },
+            Nil -> match @globWork {
+                Cons(gnm, rest) -> {
+                    globWork <- rest;
+                    match mapGet(globMap, gnm) {
+                        Some(gv) -> scanTermWithBound(gv.gvInit, Nil),
+                        None -> (),
+                    }
+                },
+                Nil -> keepGoing <- false,
+            },
+        }
+    };
+
+    let reachGlobs = listFilter(prog.coreGlobals, (gv: GlobalValDef) -> mapContains(globSeen, gv.gvName));
+    let reachFnNames = listFilter(prog.coreFnNames, fnm -> mapContains(fnSeen, fnm));
+    (reachGlobs, reachFnNames)
 }
 
 def wgcHooks(): WgcEmitHooks = WgcEmitHooks { wehEmitExpr: emitWgcExpr }
@@ -687,8 +791,8 @@ def compileUserFunctionBody(wm: WgcModule, fd: FunDef): Void = {
     setDefinedFnBody(wm, fidx, emitFnBodyWithLocals(fctx.fcExtraLocals, fctx.fcCode))
 }
 
-def emitGlobalInitFunction(wm: WgcModule): Option Int = {
-    let hasGlobals = match wm.wmProg.coreGlobals { Nil -> false, _ -> true };
+def emitGlobalInitFunction(wm: WgcModule, reachGlobs: List GlobalValDef): Option Int = {
+    let hasGlobals = match reachGlobs { Nil -> false, _ -> true };
     let hasCtors = match wm.wmProg.coreCtors { Nil -> false, _ -> true };
     if (hasGlobals || hasCtors) {
         let initedGidx = vecLen(wm.wmGlobals);
@@ -708,7 +812,7 @@ def emitGlobalInitFunction(wm: WgcModule): Option Int = {
         bufPushByte(c, 0x23); emitUleb(c, initedGidx);
         bufPushByte(c, 0x04); bufPushByte(c, 0x40); bufPushByte(c, 0x0F); bufPushByte(c, 0x0B);
         emitI32Const(c, 1); bufPushByte(c, 0x24); emitUleb(c, initedGidx);
-        forEach(wm.wmProg.coreGlobals, gv -> match mapGet(wm.wmGlobalMap, gv.gvName) {
+        forEach(reachGlobs, gv -> match mapGet(wm.wmGlobalMap, gv.gvName) {
             Some(gidx) -> { emitHookVal(hooks, fctx, gv.gvInit, Nil); bufPushByte(c, 0x24); emitUleb(c, gidx) },
             None -> (),
         });
@@ -882,12 +986,13 @@ pub def writeWasmGcBinary(path: String, buf: StringBuf): Result Void String =
 
 pub def emitProgramWasmGc(prog: CoreProgram, exports: List String, noMain: Bool): Result StringBuf String = {
     let wm = newWgcModule(prog);
+    let (reachGlobs, reachFnNames) = collectWgcReachable(prog, exports);
 
-    // Phase 1: Discover needed host imports
-    discoverImports(wm);
+    // Phase 1: Discover needed host imports (reachable code only)
+    discoverImports(wm, reachGlobs, reachFnNames);
 
-    // Phase 2: Register all global variables
-    forEach(prog.coreGlobals, gv -> {
+    // Phase 2: Register reachable global variables
+    forEach(reachGlobs, gv -> {
         let gwt = geishaTypeToWgc(wm, gv.gvTy);
         let gidx = vecLen(wm.wmGlobals);
         vecPush(wm.wmGlobals, MkWgcGlobal { glValTy: gwt, glMut: true });
@@ -895,16 +1000,16 @@ pub def emitProgramWasmGc(prog: CoreProgram, exports: List String, noMain: Bool)
         mapInsert(wm.wmGlobalWts, gv.gvName, gwt)
     });
 
-    // Phase 3: Pre-register all user function signatures & indices
-    forEach(prog.coreFnNames, fnm -> {
+    // Phase 3: Pre-register reachable user function signatures & indices
+    forEach(reachFnNames, fnm -> {
         match mapGet(prog.coreFns, fnm) {
             Some(fd) -> registerUserFunctionSig(wm, fd),
             None -> (),
         }
     });
 
-    // Phase 4: Compile all user function bodies
-    forEach(prog.coreFnNames, fnm -> {
+    // Phase 4: Compile reachable user function bodies
+    forEach(reachFnNames, fnm -> {
         match mapGet(prog.coreFns, fnm) {
             Some(fd) -> compileUserFunctionBody(wm, fd),
             None -> (),
@@ -912,7 +1017,7 @@ pub def emitProgramWasmGc(prog: CoreProgram, exports: List String, noMain: Bool)
     });
 
     // Phase 5: Global initializer & Start section
-    let initIdxOpt = emitGlobalInitFunction(wm);
+    let initIdxOpt = emitGlobalInitFunction(wm, reachGlobs);
 
     // Phase 6: Exports (wrapped with lazy `__geisha_init` call when host imports defer Start)
     let expPairs = collectExportPairs(prog, exports);

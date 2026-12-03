@@ -98,6 +98,7 @@ def check_cli_coverage(errors: list[str]) -> None:
 
 
 MAX_PRELUDE_PRIMS = 221
+MAX_ACTIVE_PRELUDE_PRIMS = 42
 
 
 def check_prelude_ceiling(errors: list[str]) -> None:
@@ -106,11 +107,22 @@ def check_prelude_ceiling(errors: list[str]) -> None:
     if not m:
         errors.append("Could not locate `preludePrimSpecs()` in src/infer/unify.gsa.")
         return
-    entries = re.findall(r'^\s*\("[^"]+",\s*"[^"]+"\)', m.group(0), flags=re.M)
+    entries = re.findall(r'^\s*\("([^"]+)",\s*"[^"]+"\)', m.group(0), flags=re.M)
     if len(entries) > MAX_PRELUDE_PRIMS:
         errors.append(
             f"preludePrimSpecs() has {len(entries)} entries, exceeding ceiling {MAX_PRELUDE_PRIMS}; "
             "place new APIs in std.*/sys.* instead of growing the global prelude."
+        )
+    dep_m = re.search(r"pub def deprecatedSymbolHint.*?^\s*else None", unify_src, flags=re.S | re.M)
+    dep_names = set(re.findall(r'rawName == "([^"]+)"', dep_m.group(0))) if dep_m else set()
+    active = [
+        nm for nm in entries
+        if not nm.startswith("__") and not nm.startswith("$gs$") and nm not in dep_names
+    ]
+    if len(active) > MAX_ACTIVE_PRELUDE_PRIMS:
+        errors.append(
+            f"preludePrimSpecs() has {len(active)} non-deprecated public entries, exceeding ceiling "
+            f"{MAX_ACTIVE_PRELUDE_PRIMS}; place new APIs in std.*/sys.* instead of growing the global prelude."
         )
 
 
