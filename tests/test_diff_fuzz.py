@@ -498,7 +498,7 @@ def main(): Void = printLn(compute())
 
     # 3. Binary & unary op type errors must report actual vs expected in the right order
     diag_cases = [
-        ("bad_shift", "def main(): Void = { let _ = intToI64(1) << intToI64(3); () }\n", "has type `Int64`, expected `Int`"),
+        ("bad_shift", "def main(): Void = { let _ = 1 << 3i32; () }\n", "has type `Int32`, expected `Int`"),
         ("bad_and", "def main(): Void = { let _ = 42 && true; () }\n", "has type `Int`, expected `Bool`"),
         ("bad_not", "def main(): Void = { let _ = !42; () }\n", "has type `Int`, expected `Bool`"),
         ("bad_cmp", "def main(): Void = { let _ = 1 == true; () }\n", "has type `Bool`, expected `Int`"),

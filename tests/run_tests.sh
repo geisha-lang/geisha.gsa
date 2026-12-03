@@ -2949,6 +2949,42 @@ for pat in "'std.task.sleepMs' is deprecated" "'sys.ffi.gcTryDeref' is deprecate
     fi
 done
 
+# Stage 1A: `type Int64 = Int` transparent alias, `i64` suffix strict Int, 64-bit Hash Int, and `*64` deprecation warnings:
+cat > "$TMP_DIR/t34b_int64_unify.gsa" << 'EOF'
+use std.show.show
+use std.hash.hash
+use std.str.{i64ToStr, parseInt64}
+use std.bits.popCount64
+
+def addUnified(a: Int64, b: Int): Int = a + b + 5i64
+
+def main(): Void = {
+    let x: Int64 = 10;
+    let y: Int = addUnified(x, 20i64);
+    let _ = (i64ToStr(intToI64(y)), parseInt64("42"), bitAnd64(i64ToInt(x), 7), popCount64(x));
+    let hLo = hash(1);
+    let hHi = hash(1 + (1 << 40));
+    printLn(show(y) + "|" + (if (hLo != hHi) "diff64" else "same"))
+}
+EOF
+T34B_I64_CHK=$("$GEISHA_BIN" check "$TMP_DIR/t34b_int64_unify.gsa" 2>&1)
+for pat in "'intToI64' is deprecated" "'i64ToInt' is deprecated" "'std.str.i64ToStr' is deprecated" "'std.str.parseInt64' is deprecated" "'bitAnd64' is deprecated" "'std.bits.popCount64' is deprecated"; do
+    if ! echo "$T34B_I64_CHK" | grep -q "$pat"; then
+        echo "FAIL [int64_deprecations]: expected '$pat', got: $T34B_I64_CHK" >&2
+        exit 1
+    fi
+done
+"$GEISHA_BIN" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/t34b_int64_unify$EXE_EXT" "$TMP_DIR/t34b_int64_unify.gsa"
+assert_eq "int64_unify_run" "35|diff64" "$("$TMP_DIR/t34b_int64_unify$EXE_EXT")"
+cat > "$TMP_DIR/t34b_i64_not_i32.gsa" << 'EOF'
+def main(): Void = { let _x: Int32 = 10i64; () }
+EOF
+if "$GEISHA_BIN" check "$TMP_DIR/t34b_i64_not_i32.gsa" >/dev/null 2>&1; then
+    echo "FAIL [i64_not_i32]: 10i64 must not coerce to Int32" >&2
+    exit 1
+fi
+PASS=$((PASS + 1))
+
 # Verify removed legacy syntax & stdlib/builtin items + opaque stdlib containers are rejected:
 cat > "$TMP_DIR/t34b_rm_open.gsa" << 'EOF'
 open std.option
@@ -9721,7 +9757,7 @@ fi
 
 # 512. Generic maps (collision chains, tombstones, hash parity) & ForeignPtr -> ScopedPtr auto-borrow
 "$GEISHA_BIN" --contracts=check --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/generic_map$EXE_EXT" tests/generic_map.gsa
-MAP_EXPECTED='1|886618023'
+MAP_EXPECTED='1|1069304712'
 assert_eq "map_native" "$MAP_EXPECTED" "$(GEISHA_GC_HEAP_WORDS=4096 "$TMP_DIR/generic_map$EXE_EXT")"
 if command -v node >/dev/null 2>&1; then
     "$GEISHA_BIN" --contracts=check --target js -o "$TMP_DIR/generic_map_js.mjs" tests/generic_map.gsa
