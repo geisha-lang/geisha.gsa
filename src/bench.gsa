@@ -13,8 +13,8 @@ use sys.env.hostOs
 use sys.fs.{fileExists, isDir, readFile, removeFile, mkdirAll, readDir}
 use sys.io.eprintLn
 use sys.proc.{
-    ExitStatus, Exited, Signaled, Inherit, Piped, Pipe, SigKill,
-    command, cmdCwd, cmdEnv, cmdStdio, spawn as procSpawn, childWait, childSignal, pipeReadPtr, pipeClose
+    ExitStatus, Exited, Signaled,
+    command, cmdCwd, cmdEnv, spawn as procSpawn, childWait, runCapture as procRunCapture
 }
 use ast.{
     Span, ModDef, ItForm, ExAbs, sortUniqueStrings, addUniqueStr
@@ -290,8 +290,6 @@ def buildBenchEnvVars(
     listRev(@varsRev)
 }
 
-extern "gs_pipe_poll2" def c_bench_pipe_poll2(fd0: Int32, fd1: Int32, timeoutMs: Int32): Int32
-
 // Spawn benchmark binary directly via `sys.proc` (no `/bin/sh`, no `.tmp` files).
 // Always inherits stdin; text mode also inherits stdout/stderr, while JSON mode pipes and
 // concurrently drains stdout/stderr for aggregation without deadlocking.
@@ -308,40 +306,8 @@ def execBenchBinDirect(
         let st = childWait(child)?;
         Ok((st, "", ""))
     } else {
-        let child = procSpawn(cmdStdio(c1, Inherit, Piped, Piped))?;
-        let pipeFd = (opt: Option Pipe) -> match opt { Some(Pipe(fd)) -> fd, None -> -1 };
-        let outPipe: Cell (Option Pipe) = cell child.stdout;
-        let errPipe: Cell (Option Pipe) = cell child.stderr;
-        let outBuf = bufNew();
-        let errBuf = bufNew();
-        let scratch = ptrAllocBytes(16384);
-        let ioErr: Cell (Option String) = cell None;
-        let drainOne = (pCell: Cell (Option Pipe), dst: StringBuf, label: String) ->
-            match @pCell {
-                None -> (),
-                Some(p) -> match pipeReadPtr(p, scratch, 16384) {
-                    Err(_) -> ioErr <- Some("failed reading benchmark " + label),
-                    Ok(0) -> { pipeClose(p); pCell <- None },
-                    Ok(n) -> bufPushPtr(dst, scratch, n),
-                },
-            };
-        while ((pipeFd(@outPipe) >= 0 || pipeFd(@errPipe) >= 0) && match @ioErr { None -> true, Some(_) -> false }) {
-            let mask = i32ToInt(c_bench_pipe_poll2(intToI32(pipeFd(@outPipe)), intToI32(pipeFd(@errPipe)), -1i32));
-            if (mask < 0) ioErr <- Some("poll failed while reading benchmark pipes")
-            else {
-                if ((mask & 1) != 0) drainOne(outPipe, outBuf, "stdout");
-                if ((mask & 2) != 0) drainOne(errPipe, errBuf, "stderr")
-            }
-        };
-        forEach(@outPipe, pipeClose);
-        forEach(@errPipe, pipeClose);
-        match @ioErr {
-            Some(e) -> { let _ = childSignal(child, SigKill); let _ = childWait(child); Err(e) },
-            None -> {
-                let st = childWait(child)?;
-                Ok((st, bufToString(outBuf), bufToString(errBuf)))
-            },
-        }
+        let out = procRunCapture(c1)?;
+        Ok((out.status, out.stdout, out.stderr))
     }
 }
 

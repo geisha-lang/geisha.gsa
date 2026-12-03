@@ -28,12 +28,12 @@ def _read_c_string(process, addr, max_len=256):
 def _format_elem(process, elem_type, addr, ptr_size):
     err = lldb.SBError()
     t = elem_type.strip()
-    if t == "Int":
-        data = process.ReadMemory(addr, 4, err)
-        return str(struct.unpack("<i", data)[0]) if err.Success() else "?"
-    if t == "Int64":
+    if t in ("Int", "Int64"):
         data = process.ReadMemory(addr, 8, err)
         return str(struct.unpack("<q", data)[0]) if err.Success() else "?"
+    if t == "Int32":
+        data = process.ReadMemory(addr, 4, err)
+        return str(struct.unpack("<i", data)[0]) if err.Success() else "?"
     if t == "Float":
         data = process.ReadMemory(addr, 8, err)
         return f"{struct.unpack('<d', data)[0]:g}" if err.Success() else "?"
@@ -55,9 +55,9 @@ def _format_elem(process, elem_type, addr, ptr_size):
 
 def _elem_stride(elem_type, ptr_size):
     t = elem_type.strip()
-    if t in ("Int", "Float32"):
+    if t in ("Int32", "Float32"):
         return 4
-    if t in ("Int64", "Float"):
+    if t in ("Int", "Int64", "Float"):
         return 8
     if t in ("Bool", "Char", "Void"):
         return 1
@@ -139,8 +139,12 @@ def geisha_vec_summary(valobj, internal_dict):
     process = valobj.GetProcess()
     err = lldb.SBError()
 
-    arr_cell_child = valobj.GetChildMemberWithName("_0")
-    len_cell_child = valobj.GetChildMemberWithName("_1")
+    arr_cell_child = valobj.GetChildMemberWithName("arr")
+    if not arr_cell_child.IsValid():
+        arr_cell_child = valobj.GetChildMemberWithName("_0")
+    len_cell_child = valobj.GetChildMemberWithName("len")
+    if not len_cell_child.IsValid():
+        len_cell_child = valobj.GetChildMemberWithName("_1")
     if not arr_cell_child.IsValid() or not len_cell_child.IsValid():
         return "<invalid Vec>"
 
@@ -149,10 +153,10 @@ def geisha_vec_summary(valobj, internal_dict):
     if arr_cell_ptr == 0 or len_cell_ptr == 0:
         return "Vec(null)"
 
-    len_bytes = process.ReadMemory(len_cell_ptr, 4, err)
+    len_bytes = process.ReadMemory(len_cell_ptr, 8, err)
     if err.Fail():
         return "<unreadable Vec len>"
-    vlen = struct.unpack("<i", len_bytes)[0]
+    vlen = struct.unpack("<q", len_bytes)[0]
 
     arr_ptr = process.ReadPointerFromMemory(arr_cell_ptr, err)
     if err.Fail() or arr_ptr == 0:
