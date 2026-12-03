@@ -17165,6 +17165,44 @@ PY
     "$SIDRA_BIN" -g --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/t72_dbg_wrap_${order}$EXE_EXT" "$TMP_DIR/t72_dbg_wrap_${order}.sdr"
     "$TMP_DIR/t72_dbg_wrap_${order}$EXE_EXT"
 done
+# Verify two-field aggregate (`Pair (R Int Bool) (R Bool Int)`) where left field visits R Bool Int
+# under active `R` before right field visits it outside `R` resolves full DWARF in both orders.
+for order in rp pr; do
+    if [ "$order" = "rp" ]; then
+        DECLS='let r: R Int Bool = Stop; let p: Pair (R Int Bool) (R Bool Int) = Pair { left: Stop, right: Stop };'
+    else
+        DECLS='let p: Pair (R Int Bool) (R Bool Int) = Pair { left: Stop, right: Stop }; let r: R Int Bool = Stop;'
+    fi
+    cat > "$TMP_DIR/t72_dbg_pair_${order}.sdr" << EOF
+data Pair a b { left: a, right: b }
+data R a b { Stop, Next(Cell (R b a, Pair (R a b) (R b a))) }
+def probe(pair: Pair (R Int Bool) (R Bool Int)): Int =
+    match pair.right { Stop -> 10, Next(_) -> 0 }
+def main(): Void = {
+    ${DECLS}
+    let _r = r;
+    if (probe(p) != 10) panic("unexpected")
+}
+EOF
+    "$SIDRA_BIN" -g -e -o "$TMP_DIR/t72_dbg_pair_${order}.ll" "$TMP_DIR/t72_dbg_pair_${order}.sdr"
+    python3 - "$TMP_DIR/t72_dbg_pair_${order}.ll" "$order" <<'PY'
+import re, sys
+ir = open(sys.argv[1]).read()
+order = sys.argv[2]
+nodes = dict(re.findall(r'^!(\d+) = (.+)$', ir, re.M))
+for ty in ["R (Int) (Bool)", "R (Bool) (Int)"]:
+    matches = [(nid, body) for nid, body in nodes.items()
+               if f'name: "sdr_niche_adt<{ty}|1|0|1>"' in body and 'DICompositeType' in body]
+    assert len(matches) == 1, f"[{order}] expected 1 DICompositeType for {ty}, got {matches}"
+    nid, body = matches[0]
+    m_el = re.search(r'elements: !(\d+)', body)
+    assert m_el is not None and nodes[m_el.group(1)] != "!{}", f"[{order}] empty elements for {ty}: {body}"
+    m_mem = re.search(r'!(\d+)', nodes[m_el.group(1)])
+    assert m_mem and 'name: "value"' in nodes[m_mem.group(1)], f"[{order}] missing value member for {ty}"
+PY
+    "$SIDRA_BIN" -g --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/t72_dbg_pair_${order}$EXE_EXT" "$TMP_DIR/t72_dbg_pair_${order}.sdr"
+    "$TMP_DIR/t72_dbg_pair_${order}$EXE_EXT"
+done
 if command -v node >/dev/null 2>&1; then
     "$SIDRA_BIN" --target js -o "$TMP_DIR/t71_ptr_broken_rec.mjs" "$TMP_DIR/t71_ptr_broken_rec_unbox.sdr"
     assert_eq "t71_ptr_broken_rec_js" "$EXPECTED_T71" "$(node "$TMP_DIR/t71_ptr_broken_rec.mjs")"
