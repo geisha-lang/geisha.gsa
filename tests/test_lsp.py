@@ -156,7 +156,7 @@ def main() -> int:
             "}\n"
             "\n"
             "pub concept Describable a {\n"
-            "    describe: a -> String\n"
+            "    def describe(x: a): String\n"
             "}\n"
             "\n"
             "/// Add two integers together.\n"
@@ -1420,8 +1420,8 @@ def main() -> int:
         qt_a_path = qt_dir / "a.gsa"
         qt_u_path = qt_dir / "user.gsa"
         qt_a_src = (
-            "pub data Marker { MkMarker { val: Int } }\n"
-            "pub def mk(): Marker = MkMarker { val: 7 }\n"
+            "pub data Marker { ValMarker { val: Int } }\n"
+            "pub def mk(): Marker = ValMarker { val: 7 }\n"
         )
         qt_u_src = (
             "use std.str.intToStr\n"
@@ -1467,8 +1467,8 @@ def main() -> int:
         qtc_a_path = qtc_dir / "a.gsa"
         qtc_u_path = qtc_dir / "user.gsa"
         qtc_a_src = (
-            "pub data Marker { MkMarker { val: Int } }\n"
-            "pub def mk(): Marker = MkMarker { val: 7 }\n"
+            "pub data Marker { ValMarker { val: Int } }\n"
+            "pub def mk(): Marker = ValMarker { val: 7 }\n"
         )
         qtc_u_src = (
             "use std.str.intToStr\n"
@@ -1559,10 +1559,10 @@ def main() -> int:
         pt_path = pt_dir / "main.gsa"
         pt_src = (
             "use std.str.intToStr\n"
-            "pub data Marker { MkMarker { val: Int } }\n"
+            "pub data Marker { ValMarker { val: Int } }\n"
             "pub def number(Marker: Int): Int = Marker + 1\n"
             "pub def idMarker(Marker: Marker): Marker = Marker\n"
-            "def main(): Void = printLn(intToStr(number(6) + idMarker(MkMarker { val: 10 }).val))\n"
+            "def main(): Void = printLn(intToStr(number(6) + idMarker(ValMarker { val: 10 }).val))\n"
         )
         pt_path.write_text(pt_src, encoding="utf-8")
         pt_uri = path_to_uri(pt_path)
@@ -1576,7 +1576,7 @@ def main() -> int:
         })
         assert "result" in ren_pt, f"expected param-vs-type rename to succeed: {ren_pt}"
         new_pt = apply_edits(pt_src, ren_pt["result"]["changes"][pt_uri])
-        assert "pub data NewMarker { MkMarker { val: Int } }" in new_pt, f"expected data renamed: {new_pt!r}"
+        assert "pub data NewMarker { ValMarker { val: Int } }" in new_pt, f"expected data renamed: {new_pt!r}"
         assert "pub def number(Marker: Int): Int = Marker + 1" in new_pt, f"value parameter `Marker` in number() must NOT be renamed: {new_pt!r}"
         assert "pub def idMarker(Marker: NewMarker): NewMarker = Marker" in new_pt, f"only type annotations in idMarker() should be renamed: {new_pt!r}"
         run_p_dir = root / "run_param_vs_type"
@@ -2123,6 +2123,23 @@ def main() -> int:
             "position": {"line": 0, "character": 9},
         })
         assert prep_mod.get("result") is not None, f"expected prepareRename on `mod` to succeed, got: {prep_mod}"
+
+        # (ac) Deprecated syntax emits LSP Warning (severity == 2) diagnostics on successful check
+        ac_dir = root / "dep_warn_lsp"
+        ac_dir.mkdir(parents=True)
+        ac_path = ac_dir / "main.gsa"
+        ac_src = (
+            "concept OldC a { val: a -> Int }\n"
+            "def main(): Void = ()\n"
+        )
+        ac_path.write_text(ac_src, encoding="utf-8")
+        ac_uri = path_to_uri(ac_path)
+        client.notifications.clear()
+        client.notify("textDocument/didOpen", {"textDocument": {"uri": ac_uri, "languageId": "geisha", "version": 1, "text": ac_src}})
+        ac_diags = client.wait_diag_for(ac_uri)
+        assert len(ac_diags) == 1, f"expected 1 deprecation warning diagnostic, got: {ac_diags}"
+        assert ac_diags[0].get("severity") == 2, f"expected severity 2 (Warning), got: {ac_diags[0]}"
+        assert "deprecated" in ac_diags[0].get("message", ""), f"expected deprecation message, got: {ac_diags[0]}"
 
         # 12. shutdown -> requests return -32600; exit -> rc == 0
         shut = client.request("shutdown")

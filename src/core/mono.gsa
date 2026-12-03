@@ -17,6 +17,7 @@ use ast.{
     OpEq, OpNe, OpLt, OpLe, OpGt, OpGe,
     UnNot, UnNeg, UnBitNot,
     VarDecl, MkVarDecl,
+    patBoundNames,
     Span,
     Plate, eachChild, anyChild, mapChildren
 }
@@ -26,10 +27,10 @@ use infer.{
 }
 use diag.{diagGetFile}
 use core.ir.{
-    MkClosureSpec, TaggedTerm, MkTerm,
+    MkClosureSpec, TaggedTerm, MkTerm, CoreArm, MkCoreArm,
     TmLit, TmVar, TmGlobalVar,
     TmMakeCls, TmApplyCls, TmApplyDir, TmBin, TmUn,
-    TmLet, TmIf, TmMakeData,
+    TmLet, TmIf, TmMatch, TmMakeData,
     FunDef, MkFunDef, withFunBody, GlobalValDef, MkGlobalValDef,
     Instantiation, mkInst,
     isTypeConcrete, isTypeListConcrete, isBuiltinOpPrimitive,
@@ -48,16 +49,17 @@ def collectSubstArgs(tparams: List String, sub: Map String Type): Option (List T
     if (ok) Some(listRev(@rev)) else None
 }
 
-def resolveConceptCall(
+def resolveConceptCallIn(
     ctx: KCtx,
+    conceptName: String,
     methodName: String,
     argTys: List Type,
     retTy: Type
 ): Option (String, Scheme, Option Instantiation) =
-    mapGet(ctx.kConceptMethods, methodName) >>= ((pair) -> {
-        let (conceptName, _) = pair;
-        mapGet(ctx.kConceptReg, conceptName) >>= (cinfo) ->
-        assocLookup(cinfo.methods, methodName) >>= (methodScm) -> {
+    mapGet(ctx.kConceptReg, conceptName) >>= (cinfo) ->
+    assocLookup(cinfo.methods, methodName) >>= (methodScm) ->
+    match schemeBody(methodScm) {
+        TyArr(_, _, _) -> {
             let callSub: Map String Type = mapNew();
             let concreteFnTy = TyArr(TyVoid, argTys, retTy);
             unifyTypesInto(schemeBody(methodScm), concreteFnTy, callSub);
@@ -83,8 +85,78 @@ def resolveConceptCall(
                     } else None
                 } else None
             )
+        },
+        _ -> None,
+    }
+
+def resolveConceptCall(
+    ctx: KCtx,
+    methodName: String,
+    argTys: List Type,
+    retTy: Type
+): Option (String, Scheme, Option Instantiation) =
+    match mapGet(ctx.kConceptMethods, methodName) {
+        Some((conceptName, _)) -> resolveConceptCallIn(ctx, conceptName, methodName, argTys, retTy),
+        None ->
+            if (methodName == "eq") resolveConceptCallIn(ctx, "Eq", "$op$eq_eq", argTys, retTy)
+            else None,
+    }
+
+def resolveConceptValue(
+    ctx: KCtx,
+    methodName: String,
+    valTy: Type,
+    sp: Span,
+    discovered: Cell (List Instantiation)
+): Option TaggedTerm =
+    mapGet(ctx.kConceptMethods, methodName) >>= (entry) -> {
+        let (conceptName, _) = entry;
+        mapGet(ctx.kConceptReg, conceptName) >>= (cinfo) ->
+        assocLookup(cinfo.methods, methodName) >>= (methodScm) ->
+        match schemeBody(methodScm) {
+            TyArr(_, _, _) -> None,
+            _ -> {
+                let callSub: Map String Type = mapNew();
+                unifyTypesInto(schemeBody(methodScm), valTy, callSub);
+                resolveFunDepsInSubst(ctx, schemeConstraints(methodScm), callSub);
+                collectSubstArgs(cinfo.typeParams, callSub) >>= (concreteTargetTys) ->
+                if (!isTypeListConcrete(concreteTargetTys)) None
+                else findMap(ctx.kInstanceReg, (instInfo: InstanceInfo) ->
+                    if (instInfo.conceptName == conceptName && listLen(instInfo.targetTypes) == listLen(concreteTargetTys)) {
+                        let instSub: Map String Type = mapNew();
+                        if (matchInstancePatList(instInfo.targetTypes, concreteTargetTys, instSub)) {
+                            mapGet(instInfo.methodImpls, methodName) >>= (baseImplName) ->
+                            mapGet(ctx.kGlobalFns, baseImplName) >>= (baseDef) -> {
+                                let thunkTy = TyArr(TyVoid, Nil, valTy);
+                                unifyTypesInto(schemeBody(baseDef.fnScm), thunkTy, instSub);
+                                resolveFunDepsInSubst(ctx, schemeConstraints(baseDef.fnScm), instSub);
+                                match schemeTypeParams(baseDef.fnScm) {
+                                    Nil -> {
+                                        mapInsert(ctx.kTopDirect, baseImplName, baseImplName);
+                                        Some(MkTerm {
+                                            tspan: sp,
+                                            tscm: ScmMono(valTy),
+                                            tnode: TmApplyDir(MkVarDecl { vname: baseImplName, vscm: ScmMono(thunkTy) }, Nil),
+                                        })
+                                    },
+                                    tparams -> mapOption(collectSubstArgs(tparams, instSub), (targs) -> {
+                                        let specInst = mkInst(baseImplName, targs);
+                                        mapInsert(ctx.kTopDirect, specInst.instMangled, specInst.instMangled);
+                                        discovered <- Cons(specInst, @discovered);
+                                        MkTerm {
+                                            tspan: sp,
+                                            tscm: ScmMono(valTy),
+                                            tnode: TmApplyDir(MkVarDecl { vname: specInst.instMangled, vscm: ScmMono(thunkTy) }, Nil),
+                                        }
+                                    }),
+                                }
+                            }
+                        } else None
+                    } else None
+                )
+            },
         }
-    })
+    }
 
 def selectCoreTypesByNames(params: List String, names: List String, args: List Type): List Type =
     listMap(names, nm -> {
@@ -149,8 +221,8 @@ def resolvePolyFnCall(
         },
     }
 
-def rewriteTermList(ctx: KCtx, es: List TaggedTerm, discovered: Cell (List Instantiation)): List TaggedTerm =
-    listMap(es, e -> rewriteCallsInTerm(ctx, e, discovered))
+def rewriteTermList(ctx: KCtx, es: List TaggedTerm, bound: List String, discovered: Cell (List Instantiation)): List TaggedTerm =
+    listMap(es, e -> rewriteCallsInTermBound(ctx, e, bound, discovered))
 
 def pushDiscovered(discovered: Cell (List Instantiation), optInst: Option Instantiation): Void =
     forEach(optInst, i -> discovered <- Cons(i, @discovered))
@@ -295,44 +367,79 @@ def tryLowerKnownLabelCall(
         }
     } else None
 
-def rewriteCallsInTerm(ctx: KCtx, tm: TaggedTerm, discovered: Cell (List Instantiation)): TaggedTerm = {
+def rewriteCallsInTerm(ctx: KCtx, tm: TaggedTerm, discovered: Cell (List Instantiation)): TaggedTerm =
+    rewriteCallsInTermBound(ctx, tm, Nil, discovered)
+
+def rewriteCallsInTermBound(ctx: KCtx, tm: TaggedTerm, bound: List String, discovered: Cell (List Instantiation)): TaggedTerm = {
     let nodeTy = schemeBody(tm.tscm);
     match tm.tnode {
         TmLit(_) -> tm,
         TmGlobalVar(_) -> tm,
-        TmVar(name) -> {
-            let resolvedConcept: Option TaggedTerm =
-                if (isTypeConcrete(nodeTy) && !mapContains(ctx.kGlobalFns, name)) {
-                    match nodeTy {
-                        TyArr(_, ps, r) -> match resolveConceptCall(ctx, name, ps, r) {
-                            Some((mangled, specScm, optInst)) -> {
-                                mapInsert(ctx.kTopDirect, mangled, mangled);
-                                pushDiscovered(discovered, optInst);
-                                Some(MkTerm { tspan: tm.tspan, tscm: specScm, tnode: TmVar(mangled) })
+        TmVar(name) ->
+            if (listContainsStr(bound, name)) tm
+            else {
+                let resolvedConcept: Option TaggedTerm =
+                    if (isTypeConcrete(nodeTy) && !mapContains(ctx.kGlobalFns, name) && !mapContains(ctx.kExterns, name) && !mapContains(ctx.kGlobalValSet, name)) {
+                        match nodeTy {
+                            TyArr(_, ps, r) -> match resolveConceptCall(ctx, name, ps, r) {
+                                Some((mangled, specScm, optInst)) -> {
+                                    mapInsert(ctx.kTopDirect, mangled, mangled);
+                                    pushDiscovered(discovered, optInst);
+                                    Some(MkTerm { tspan: tm.tspan, tscm: specScm, tnode: TmVar(mangled) })
+                                },
+                                None -> resolveConceptValue(ctx, name, nodeTy, tm.tspan, discovered),
                             },
-                            None -> None,
-                        },
-                        _ -> None,
-                    }
-                } else None;
-            match resolvedConcept {
-                Some(rt) -> rt,
-                None ->
-                    if (isTypeConcrete(nodeTy)) {
-                        match resolvePolyFnCall(ctx, name, nodeTy) {
-                            Some((mangled, specScm, inst)) -> {
-                                mapInsert(ctx.kTopDirect, mangled, mangled);
-                                discovered <- Cons(inst, @discovered);
-                                MkTerm { tspan: tm.tspan, tscm: specScm, tnode: TmVar(mangled) }
-                            },
-                            None -> tm,
+                            _ -> resolveConceptValue(ctx, name, nodeTy, tm.tspan, discovered),
                         }
-                    } else tm,
-            }
+                    } else None;
+                match resolvedConcept {
+                    Some(rt) -> rt,
+                    None ->
+                        if (isTypeConcrete(nodeTy)) {
+                            match resolvePolyFnCall(ctx, name, nodeTy) {
+                                Some((mangled, specScm, inst)) -> {
+                                    mapInsert(ctx.kTopDirect, mangled, mangled);
+                                    discovered <- Cons(inst, @discovered);
+                                    MkTerm { tspan: tm.tspan, tscm: specScm, tnode: TmVar(mangled) }
+                                },
+                                None -> tm,
+                            }
+                        } else tm,
+                }
+            },
+        TmLet(vd, val, body) -> MkTerm {
+            tspan: tm.tspan,
+            tscm: tm.tscm,
+            tnode: TmLet(
+                vd,
+                rewriteCallsInTermBound(ctx, val, bound, discovered),
+                rewriteCallsInTermBound(ctx, body, Cons(vd.vname, bound), discovered)
+            ),
+        },
+        TmMakeCls(vd, cls, body) -> MkTerm {
+            tspan: tm.tspan,
+            tscm: tm.tscm,
+            tnode: TmMakeCls(vd, cls, rewriteCallsInTermBound(ctx, body, Cons(vd.vname, bound), discovered)),
+        },
+        TmMatch(scrut, arms) -> {
+            let rScrut = rewriteCallsInTermBound(ctx, scrut, bound, discovered);
+            let rArms = listMap(arms, (arm: CoreArm) -> {
+                let ab = patBoundNames(arm.caPat, bound);
+                let rGuard = match arm.caGuard {
+                    Some(g) -> Some(rewriteCallsInTermBound(ctx, g, ab, discovered)),
+                    None -> None,
+                };
+                MkCoreArm {
+                    caPat: arm.caPat,
+                    caGuard: rGuard,
+                    caBody: rewriteCallsInTermBound(ctx, arm.caBody, ab, discovered),
+                }
+            });
+            MkTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmMatch(rScrut, rArms) }
         },
         TmApplyCls(c, args) -> {
-            let rc = rewriteCallsInTerm(ctx, c, discovered);
-            let rargs = rewriteTermList(ctx, args, discovered);
+            let rc = rewriteCallsInTermBound(ctx, c, bound, discovered);
+            let rargs = rewriteTermList(ctx, args, bound, discovered);
             if (strLen(@gMonoReplEntry) > 0) {
                 let calleeTy = schemeBody(rc.tscm);
                 if (isTypeConcrete(calleeTy)) {
@@ -346,7 +453,7 @@ def rewriteCallsInTerm(ctx: KCtx, tm: TaggedTerm, discovered: Cell (List Instant
             }
         },
         TmApplyDir(calleeDecl, rawArgs) -> {
-            let args = rewriteTermList(ctx, rawArgs, discovered);
+            let args = rewriteTermList(ctx, rawArgs, bound, discovered);
             let fnName = calleeDecl.vname;
             match tryLowerKnownLabelCall(ctx, fnName, args, tm.tspan, tm.tscm) {
                 Some(lowered) -> lowered,
@@ -355,14 +462,17 @@ def rewriteCallsInTerm(ctx: KCtx, tm: TaggedTerm, discovered: Cell (List Instant
                     let retTy = nodeTy;
 
                     let conceptAttempt: Option TaggedTerm =
-                        if (!mapContains(ctx.kGlobalFns, fnName)) {
+                        if (!listContainsStr(bound, fnName) && !mapContains(ctx.kGlobalFns, fnName) && !mapContains(ctx.kExterns, fnName)) {
                             match resolveConceptCall(ctx, fnName, argTys, retTy) {
                                 Some((mangled, specScm, optInst)) -> {
                                     mapInsert(ctx.kTopDirect, mangled, mangled);
                                     pushDiscovered(discovered, optInst);
                                     Some(MkTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmApplyDir(MkVarDecl { vname: mangled, vscm: specScm }, args) })
                                 },
-                                None -> match args {
+                                None -> match resolveConceptValue(ctx, fnName, TyArr(TyVoid, argTys, retTy), tm.tspan, discovered) {
+                                    Some(thunkCall) ->
+                                        Some(MkTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmApplyCls(thunkCall, args) }),
+                                    None -> match args {
                                     Cons(a0, Nil) ->
                                         if (isBuiltinOpPrimitive(schemeBody(a0.tscm))) {
                                             if (fnName == "neg") {
@@ -373,7 +483,7 @@ def rewriteCallsInTerm(ctx: KCtx, tm: TaggedTerm, discovered: Cell (List Instant
                                         } else None,
                                     Cons(a0, Cons(b0, Nil)) ->
                                         if (isBuiltinOpPrimitive(schemeBody(a0.tscm))) {
-                                            if (fnName == "eq") {
+                                            if (fnName == "eq" || fnName == "$op$eq_eq") {
                                                 Some(MkTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmBin(OpEq, a0, b0) })
                                             } else if (fnName == "compare") {
                                                 let elemTy = schemeBody(a0.tscm);
@@ -439,6 +549,7 @@ def rewriteCallsInTerm(ctx: KCtx, tm: TaggedTerm, discovered: Cell (List Instant
                                         } else None,
                                     _ -> None,
                                 },
+                                },
                             }
                         } else None;
 
@@ -460,8 +571,8 @@ def rewriteCallsInTerm(ctx: KCtx, tm: TaggedTerm, discovered: Cell (List Instant
             }
         },
         TmBin(bop, rawL, rawR) -> {
-            let l = rewriteCallsInTerm(ctx, rawL, discovered);
-            let r = rewriteCallsInTerm(ctx, rawR, discovered);
+            let l = rewriteCallsInTermBound(ctx, rawL, bound, discovered);
+            let r = rewriteCallsInTermBound(ctx, rawR, bound, discovered);
             let opTy = schemeBody(l.tscm);
             let rTy = schemeBody(r.tscm);
             let isPrimBin = match bop {
@@ -475,7 +586,7 @@ def rewriteCallsInTerm(ctx: KCtx, tm: TaggedTerm, discovered: Cell (List Instant
                 match bop {
                     OpAnd -> MkTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmBin(bop, l, r) },
                     OpOr -> MkTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmBin(bop, l, r) },
-                    OpEq -> match resolveConceptCall(ctx, "eq", argTys, nodeTy) {
+                    OpEq -> match resolveConceptCallIn(ctx, "Eq", "$op$eq_eq", argTys, nodeTy) {
                         Some((mangled, specScm, optInst)) -> {
                             mapInsert(ctx.kTopDirect, mangled, mangled);
                             pushDiscovered(discovered, optInst);
@@ -485,7 +596,7 @@ def rewriteCallsInTerm(ctx: KCtx, tm: TaggedTerm, discovered: Cell (List Instant
                     },
                     OpNe -> {
                         let boolTy = TyCon("Bool");
-                        match resolveConceptCall(ctx, "eq", argTys, boolTy) {
+                        match resolveConceptCallIn(ctx, "Eq", "$op$eq_eq", argTys, boolTy) {
                             Some((mangled, specScm, optInst)) -> {
                                 mapInsert(ctx.kTopDirect, mangled, mangled);
                                 pushDiscovered(discovered, optInst);
@@ -504,21 +615,21 @@ def rewriteCallsInTerm(ctx: KCtx, tm: TaggedTerm, discovered: Cell (List Instant
                     OpGt -> rewriteOrdBinOp(ctx, tm.tspan, bop, l, r, argTys, tm.tscm, discovered),
                     OpGe -> rewriteOrdBinOp(ctx, tm.tspan, bop, l, r, argTys, tm.tscm, discovered),
                     _ -> {
-                        let mname = match bop {
-                            OpAdd -> "$op$plus",
-                            OpSub -> "$op$minus",
-                            OpMul -> "$op$star",
-                            OpDiv -> "$op$slash",
-                            OpRem -> "$op$rem",
-                            OpBitAnd -> "$op$amp",
-                            OpBitOr -> "$op$bar",
-                            OpBitXor -> "$op$caret",
-                            OpShl -> "$op$lt_lt",
-                            OpShr -> "$op$gt_gt",
-                            OpUshr -> "$op$gt_gt_gt",
-                            _ -> "$op$plus",
+                        let (cname, mname) = match bop {
+                            OpAdd -> ("Add", "$op$plus"),
+                            OpSub -> ("Sub", "$op$minus"),
+                            OpMul -> ("Mul", "$op$star"),
+                            OpDiv -> ("Div", "$op$slash"),
+                            OpRem -> ("Rem", "$op$rem"),
+                            OpBitAnd -> ("BitAnd", "$op$amp"),
+                            OpBitOr -> ("BitOr", "$op$bar"),
+                            OpBitXor -> ("BitXor", "$op$caret"),
+                            OpShl -> ("Shl", "$op$lt_lt"),
+                            OpShr -> ("Shr", "$op$gt_gt"),
+                            OpUshr -> ("Ushr", "$op$gt_gt_gt"),
+                            _ -> ("Add", "$op$plus"),
                         };
-                        match resolveConceptCall(ctx, mname, argTys, nodeTy) {
+                        match resolveConceptCallIn(ctx, cname, mname, argTys, nodeTy) {
                             Some((mangled, specScm, optInst)) -> {
                                 mapInsert(ctx.kTopDirect, mangled, mangled);
                                 pushDiscovered(discovered, optInst);
@@ -531,18 +642,18 @@ def rewriteCallsInTerm(ctx: KCtx, tm: TaggedTerm, discovered: Cell (List Instant
             } else MkTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmBin(bop, l, r) }
         },
         TmUn(uop, rawE) -> {
-            let e = rewriteCallsInTerm(ctx, rawE, discovered);
+            let e = rewriteCallsInTermBound(ctx, rawE, bound, discovered);
             let opTy = schemeBody(e.tscm);
             match uop {
                 UnNot -> MkTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmUn(UnNot, e) },
                 _ ->
                     if (isTypeConcrete(opTy) && !isBuiltinOpPrimitive(opTy)) {
-                        let mname = match uop {
-                            UnNeg -> "neg",
-                            UnBitNot -> "$op$tilde",
-                            _ -> "neg",
+                        let (cname, mname) = match uop {
+                            UnNeg -> ("Neg", "neg"),
+                            UnBitNot -> ("BitNot", "$op$tilde"),
+                            _ -> ("Neg", "neg"),
                         };
-                        match resolveConceptCall(ctx, mname, [opTy], opTy) {
+                        match resolveConceptCallIn(ctx, cname, mname, [opTy], opTy) {
                             Some((mangled, specScm, optInst)) -> {
                                 mapInsert(ctx.kTopDirect, mangled, mangled);
                                 pushDiscovered(discovered, optInst);
@@ -553,7 +664,7 @@ def rewriteCallsInTerm(ctx: KCtx, tm: TaggedTerm, discovered: Cell (List Instant
                     } else MkTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmUn(uop, e) },
             }
         },
-        _ -> mapChildren(tm, c -> rewriteCallsInTerm(ctx, c, discovered)),
+        _ -> mapChildren(tm, c -> rewriteCallsInTermBound(ctx, c, bound, discovered)),
     }
 }
 
@@ -568,7 +679,7 @@ def rewriteOrdBinOp(
     discovered: Cell (List Instantiation)
 ): TaggedTerm = {
     let intTy = TyCon("Int");
-    match resolveConceptCall(ctx, "compare", argTys, intTy) {
+    match resolveConceptCallIn(ctx, "Ord", "compare", argTys, intTy) {
         Some((mangled, specScm, optInst)) -> {
             mapInsert(ctx.kTopDirect, mangled, mangled);
             pushDiscovered(discovered, optInst);
@@ -1479,7 +1590,11 @@ pub def runMonomorphizationWorklist(ctx: KCtx): (Map String FunDef, List String,
                 mapInsert(processed, fnId, true);
                 forEach(mapGet(ctx.kGlobalFns, fnId), (fd: FunDef) -> {
                     let disc: Cell (List Instantiation) = cell Nil;
-                    let rwBody = rewriteCallsInTerm(ctx, fd.fnBody, disc);
+                    let fnBound = listAppend(
+                        listMap(fd.fnParams, (p: VarDecl) -> p.vname),
+                        listMap(fd.fnFvs, (fv: VarDecl) -> fv.vname)
+                    );
+                    let rwBody = rewriteCallsInTermBound(ctx, fd.fnBody, fnBound, disc);
                     mapInsert(ctx.kGlobalFns, fnId, withFunBody(fd, rwBody));
                     enqueueDiscoveredSpecs(ctx, listRev(@disc), createdSpecs, queue)
                 })

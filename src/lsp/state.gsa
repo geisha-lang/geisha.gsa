@@ -3,7 +3,7 @@
 use std.control.{forEach, any}
 use std.option.{Option, Some, None}
 use std.result.{Result, Ok, Err}
-use std.list.{listAppend, listFilter}
+use std.list.{listAppend, listFilter, listRev}
 use std.vec.{Vec, vecLen, vecGetOr}
 use std.map.{Map, mapGet, mapInsert}
 use std.str.{strStartsWith, strEndsWith}
@@ -14,10 +14,14 @@ use ast.{FileModule}
 use diag.{
     SourceFile,
     MkSourceFile,
+    DiagRecord,
+    MkDiagRecord,
     diagReset,
     diagRegisterFile,
     diagRegisteredFiles,
-    diagLastError
+    diagLastError,
+    diagSetCaptureWarnings,
+    diagTakeCapturedWarnRecs
 }
 use parser.parseFileModuleInFile
 use loader.{
@@ -144,20 +148,46 @@ pub def getSourceFileFromVec(files: Vec SourceFile, fileId: Int): Option SourceF
     if (fileId <= 0 || fileId > vecLen(files)) None
     else Some(vecGetOr(files, fileId - 1, MkSourceFile { sfPath: "", sfContent: "", sfIsBuiltinStdlib: false }))
 
-def makeDiagObj(range: Value, codeOpt: Option String, msg: String): Value = match codeOpt {
+def makeDiagObjWithSeverity(range: Value, severity: Int, codeOpt: Option String, msg: String): Value = match codeOpt {
     Some(code) -> VObj([
         ("range", range),
-        ("severity", VInt(1)),
+        ("severity", VInt(severity)),
         ("code", VStr(code)),
         ("source", VStr("geisha")),
         ("message", VStr(msg)),
     ]),
     None -> VObj([
         ("range", range),
-        ("severity", VInt(1)),
+        ("severity", VInt(severity)),
         ("source", VStr("geisha")),
         ("message", VStr(msg)),
     ]),
+}
+
+def makeDiagObj(range: Value, codeOpt: Option String, msg: String): Value =
+    makeDiagObjWithSeverity(range, 1, codeOpt, msg)
+
+def buildWarnDiagsForDoc(docPath: String, docText: String, files: Vec SourceFile, warnRecs: Vec DiagRecord): List Value = {
+    let docCanon = loaderCanonicalPath(docPath);
+    let rev = cell Nil;
+    let n = vecLen(warnRecs);
+    let i = cell 0;
+    while (@i < n) {
+        let rec = vecGetOr(warnRecs, @i, MkDiagRecord { drKind: "", drFileId: 0, drStart: 0, drEnd: 0, drMsg: "", drHint: None });
+        match getSourceFileFromVec(files, rec.drFileId) {
+            Some(sf) if (sf.sfPath == docPath || loaderCanonicalPath(sf.sfPath) == docCanon) -> {
+                let fullMsg = match rec.drHint {
+                    Some(h) -> rec.drMsg + "\nhint: " + h,
+                    None -> rec.drMsg,
+                };
+                let dObj = makeDiagObjWithSeverity(makeLspRange(docText, rec.drStart, rec.drEnd), 2, Some(rec.drKind), fullMsg);
+                rev <- Cons(dObj, @rev)
+            },
+            _ -> (),
+        };
+        i <- @i + 1
+    };
+    listRev(@rev)
 }
 
 pub def buildDiagWithTarget(ss: ServerState, docUri: String, docPath: String, docText: String, errMsg: String, files: Vec SourceFile): (String, Value) =
@@ -222,8 +252,11 @@ pub def analyzeSingleDoc(ss: ServerState, uri: String, text: String, version: In
 
     // Full frontend analysis: load (with in-memory overlays) + infer + core lowering
     diagReset();
+    diagSetCaptureWarnings(true);
     let (rootSpec, extSpecs) = resolveDocPkgSpecs(path);
     let checkRes = runFrontendCheck(path, text, rootSpec, extSpecs);
+    let warnRecsSnap = diagTakeCapturedWarnRecs();
+    diagSetCaptureWarnings(false);
     let filesSnap = diagRegisteredFiles();
     let exportsSnap = loaderLastPublicExports();
 
@@ -243,7 +276,8 @@ pub def analyzeSingleDoc(ss: ServerState, uri: String, text: String, version: In
                 dsDiagTargetUri: None,
             };
             mapInsert(ss.ssDocs, uri, st);
-            publishDiagnostics(uri, Nil)
+            let warnDiags = buildWarnDiagsForDoc(path, text, filesSnap, warnRecsSnap);
+            publishDiagnostics(uri, warnDiags)
         },
         Err(errMsg) -> {
             let (targetUri, diagObj) = buildDiagWithTarget(ss, uri, path, text, errMsg, filesSnap);

@@ -28,10 +28,10 @@ use ast.{
     VariantDef, MkVariantDef, MethodDecl, MkMethodDecl, MethodImpl, MkMethodImpl,
     FunDep, MkFunDep,
     Item, ItForm, ItExtern, ItAlias, ItAlg, ItConcept, ItInstance,
-    DefAttr, AttrExport, AttrCtor, AttrCStruct, AttrVerified, AttrOpaque,
+    DefAttr, AttrExport, AttrCtor, AttrCStruct, AttrVerified, AttrOpaque, AttrDepWarn,
     Def, MkDef, UseSpec, MkUseSpec, UseItem, UseSingle, UseMulti, UseGlob, UseAlias,
     ModuleItem, ModDef, ModUse, FileModule, MkFileModule,
-    encodeOpName, isDefinableOp, builtinBinOpFromStr, infixPrecedence, isRightAssocOp,
+    encodeOpName, prettySymbolName, isDefinableOp, builtinBinOpFromStr, infixPrecedence, isRightAssocOp,
     patBindsName,
     Plate, anyChild, findMapChild, mapChildren, transform
 }
@@ -1681,7 +1681,10 @@ def parseFormDefBody(s: GsCursor, freshId: Cell Int, vis: Visibility, startSp: S
     if (atTok(s, TkLParen)) {
         let rawPs = between(tok(TkLParen), tok(TkRParen), parseFnParamSeq)(s)?;
         let (ps, patBinds) = materializeFnParams(freshId, rawPs, true);
-        let retScmOpt = if (tryEatSym(s, ":")) Some(parseTypeSchemeCur(s)?) else None;
+        let (retHasForall, retScmOpt) = if (tryEatSym(s, ":")) {
+            let hf = atTok(s, TkForall);
+            (hf, Some(parseTypeSchemeCur(s)?))
+        } else (false, None);
         let fc = parseFnContractLoop(s, freshId, Nil, Nil, Nil)?;
         let _ = eatSym(s, "=")?;
         let rawBody = parseExprCur(s, freshId)?;
@@ -1721,10 +1724,25 @@ def parseFormDefBody(s: GsCursor, freshId: Cell Int, vis: Visibility, startSp: S
                 },
             },
         };
+        let depAttrs: List DefAttr = match retScmOpt {
+            Some(ScmPoly(_, _)) -> [AttrDepWarn(startSp, "syntax:postfix-constraint", "postfix ': forall' signature on 'def' is deprecated", "write an explicit function signature without 'forall', e.g. 'def f(x: a): a = ...'")],
+            Some(ScmPolyConstrained(_, _, _)) if (retHasForall) -> [AttrDepWarn(startSp, "syntax:postfix-constraint", "postfix ': forall ... =>' signature on 'def' is deprecated", "write prefix constraints: 'def (C a) => f(x: a): R = ...'")],
+            Some(ScmPolyConstrained(_, _, _)) -> [AttrDepWarn(startSp, "syntax:postfix-constraint", "postfix ': C =>' constraint on 'def' is deprecated", "write prefix constraints: 'def (C a) => f(x: a): R = ...'")],
+            _ -> Nil,
+        };
         let form = MkForm { pos: unionSpan(body.pos, rawBody.pos), ty: ScmSlot, annot: fnScmAnn, node: ExAbs(ps, retTy, body) };
-        Ok(MkDef { ident: name, dpos: unionSpan(startSp, rawBody.pos), vis: vis, attrs: Nil, item: ItForm(form) })
+        Ok(MkDef { ident: name, dpos: unionSpan(startSp, rawBody.pos), vis: vis, attrs: depAttrs, item: ItForm(form) })
     } else {
-        let valAnn0 = if (tryEatSym(s, ":")) Some(parseTypeSchemeCur(s)?) else None;
+        let (valHasForall, valAnn0) = if (tryEatSym(s, ":")) {
+            let hf = atTok(s, TkForall);
+            (hf, Some(parseTypeSchemeCur(s)?))
+        } else (false, None);
+        let depAttrs: List DefAttr = match valAnn0 {
+            Some(ScmPoly(_, _)) -> [AttrDepWarn(startSp, "syntax:postfix-constraint", "postfix ': forall' signature on 'def' is deprecated", "write an explicit function/value signature without 'forall', e.g. 'def f(x: a): a = ...'")],
+            Some(ScmPolyConstrained(_, _, _)) if (valHasForall) -> [AttrDepWarn(startSp, "syntax:postfix-constraint", "postfix ': forall ... =>' signature on 'def' is deprecated", "write prefix constraints: 'def (C a) => name: T = ...'")],
+            Some(ScmPolyConstrained(_, _, _)) -> [AttrDepWarn(startSp, "syntax:postfix-constraint", "postfix ': C =>' constraint on 'def' is deprecated", "write prefix constraints: 'def (C a) => name: T = ...'")],
+            _ -> Nil,
+        };
         let valAnn = match prefixCs {
             Nil -> valAnn0,
             _ -> match valAnn0 {
@@ -1745,7 +1763,7 @@ def parseFormDefBody(s: GsCursor, freshId: Cell Int, vis: Visibility, startSp: S
         let _ = eatSym(s, "=")?;
         let val = parseExprCur(s, freshId)?;
         let annotatedVal = MkForm { pos: val.pos, ty: val.ty, annot: valAnn, node: val.node };
-        Ok(MkDef { ident: name, dpos: unionSpan(startSp, val.pos), vis: vis, attrs: Nil, item: ItForm(annotatedVal) })
+        Ok(MkDef { ident: name, dpos: unionSpan(startSp, val.pos), vis: vis, attrs: depAttrs, item: ItForm(annotatedVal) })
     }
 }
 
@@ -1895,7 +1913,7 @@ def parseConceptParam(s: GsCursor): GsResult (Option ParsedFnParam, Type) =
 def findFirstFnParamPatSpan(ps: List ParsedFnParam): Option Span =
     findMap(ps, p -> match p { FnParamPat(sp, _, _) -> Some(sp), _ -> None })
 
-def parseConceptMethodsLoop(s: GsCursor, freshId: Cell Int, accRev: List MethodDecl): GsResult (List MethodDecl) = {
+def parseConceptMethodsLoop(s: GsCursor, freshId: Cell Int, depWarnsRev: Cell (List DefAttr), accRev: List MethodDecl): GsResult (List MethodDecl) = {
     skipSemis(s)?;
     if (atTok(s, TkRBrace)) Ok(listRev(accRev))
     else if (atTok(s, TkDef)) {
@@ -1903,64 +1921,93 @@ def parseConceptMethodsLoop(s: GsCursor, freshId: Cell Int, accRev: List MethodD
         commit(s);
         let mcs = optOr(backtrack(parseConstraintPrefix), Nil)(s)?;
         let mname = parseCallableIdent(s)?;
-        let rawParams = between(tok(TkLParen), tok(TkRParen), sepEndBy(parseConceptParam, skipTok(TkComma)))(s)?;
-        let retTy = if (tryEatSym(s, ":")) parseTypeExprCur(s)? else TyVoid;
-        let ptysRev = cell Nil;
-        let rawFnParamsRev = cell Nil;
-        let allNamed = cell true;
-        forEach(rawParams, entry -> {
-            let (fpOpt, ty) = entry;
-            ptysRev <- Cons(ty, @ptysRev);
-            match fpOpt {
-                Some(fp) -> rawFnParamsRev <- Cons(fp, @rawFnParamsRev),
-                None -> allNamed <- false,
-            }
-        });
-        let fnTy = TyArr(TyVoid, listRev(@ptysRev), retTy);
-        let mscm = match mcs {
-            Nil -> ScmMono(fnTy),
-            _ -> ScmPolyConstrained(ftvOrdered(fnTy), mcs, fnTy),
-        };
-        let mfc = parseFnContractLoop(s, freshId, Nil, Nil, Nil)?;
-        let mdefault: Option Form =
-            if (tryEatSym(s, "=")) {
-                if (!@allNamed) {
-                    let _ = failSpanMsg(s, mSp, "default concept method parameters must be named with explicit types")?;
-                    None
-                } else {
-                    let (pDecls, patBinds) = materializeFnParams(freshId, listRev(@rawFnParamsRev), false);
-                    let rawMBody = parseExprCur(s, freshId)?;
-                    let mbody = wrapBodyAndContractWithParamPats(freshId, patBinds, mfc, rawMBody);
-                    Some(mkForm(unionSpan(mSp, rawMBody.pos), ExAbs(pDecls, None, mbody)))
+        if (atTok(s, TkLParen)) {
+            let rawParams = between(tok(TkLParen), tok(TkRParen), sepEndBy(parseConceptParam, skipTok(TkComma)))(s)?;
+            let retTy = if (tryEatSym(s, ":")) parseTypeExprCur(s)? else TyVoid;
+            let ptysRev = cell Nil;
+            let rawFnParamsRev = cell Nil;
+            let allNamed = cell true;
+            forEach(rawParams, entry -> {
+                let (fpOpt, ty) = entry;
+                ptysRev <- Cons(ty, @ptysRev);
+                match fpOpt {
+                    Some(fp) -> rawFnParamsRev <- Cons(fp, @rawFnParamsRev),
+                    None -> allNamed <- false,
                 }
-            } else {
-                if (hasFnContract(mfc)) {
-                    let _ = failSpanMsg(s, mSp, "expected '=' after contract on default concept method")?;
-                    None
-                } else match findFirstFnParamPatSpan(listRev(@rawFnParamsRev)) {
-                    Some(patSp) -> {
-                        let _ = failSpanMsgHint(
-                            s,
-                            patSp,
-                            "pattern parameter is not allowed in a concept method declaration without a default body",
-                            "use a plain parameter name (e.g. `x: T`), or provide a default implementation with `= ...`"
-                        )?;
-                        None
-                    },
-                    None -> None,
-                }
+            });
+            let fnTy = TyArr(TyVoid, listRev(@ptysRev), retTy);
+            let mscm = match mcs {
+                Nil -> ScmMono(fnTy),
+                _ -> ScmPolyConstrained(ftvOrdered(fnTy), mcs, fnTy),
             };
-        let _ = tryEatTok(s, TkComma);
-        skipSemis(s)?;
-        parseConceptMethodsLoop(s, freshId, Cons(MkMethodDecl { mname: mname, mty: mscm, mdefault: mdefault }, accRev))
+            let mfc = parseFnContractLoop(s, freshId, Nil, Nil, Nil)?;
+            let mdefault: Option Form =
+                if (tryEatSym(s, "=")) {
+                    if (!@allNamed) {
+                        let _ = failSpanMsg(s, mSp, "default concept method parameters must be named with explicit types")?;
+                        None
+                    } else {
+                        let (pDecls, patBinds) = materializeFnParams(freshId, listRev(@rawFnParamsRev), false);
+                        let rawMBody = parseExprCur(s, freshId)?;
+                        let mbody = wrapBodyAndContractWithParamPats(freshId, patBinds, mfc, rawMBody);
+                        Some(mkForm(unionSpan(mSp, rawMBody.pos), ExAbs(pDecls, None, mbody)))
+                    }
+                } else {
+                    if (hasFnContract(mfc)) {
+                        let _ = failSpanMsg(s, mSp, "expected '=' after contract on default concept method")?;
+                        None
+                    } else match findFirstFnParamPatSpan(listRev(@rawFnParamsRev)) {
+                        Some(patSp) -> {
+                            let _ = failSpanMsgHint(
+                                s,
+                                patSp,
+                                "pattern parameter is not allowed in a concept method declaration without a default body",
+                                "use a plain parameter name (e.g. `x: T`), or provide a default implementation with `= ...`"
+                            )?;
+                            None
+                        },
+                        None -> None,
+                    }
+                };
+            let _ = tryEatTok(s, TkComma);
+            skipSemis(s)?;
+            parseConceptMethodsLoop(s, freshId, depWarnsRev, Cons(MkMethodDecl { mname: mname, mty: mscm, mdefault: mdefault }, accRev))
+        } else {
+            let _ = eatSym(s, ":")?;
+            let valTy = parseTypeExprCur(s)?;
+            let mscm = match mcs {
+                Nil -> ScmMono(valTy),
+                _ -> ScmPolyConstrained(ftvOrdered(valTy), mcs, valTy),
+            };
+            let mdefault: Option Form =
+                if (tryEatSym(s, "=")) Some(parseExprCur(s, freshId)?)
+                else None;
+            let _ = tryEatTok(s, TkComma);
+            skipSemis(s)?;
+            parseConceptMethodsLoop(s, freshId, depWarnsRev, Cons(MkMethodDecl { mname: mname, mty: mscm, mdefault: mdefault }, accRev))
+        }
     } else {
+        let mSp = curAstSpan(s);
         let mname = parseCallableIdent(s)?;
         commit(s);
         let _ = eatSym(s, ":")?;
         let mscm = parseTypeSchemeCur(s)?;
+        let mHint = match schemeBody(mscm) {
+            TyArr(_, _, _) -> "write 'def " + prettySymbolName(mname) + "(...): ...' instead",
+            _ -> "write 'def " + prettySymbolName(mname) + ": ...' instead",
+        };
+        depWarnsRev <- Cons(
+            AttrDepWarn(
+                mSp,
+                "syntax:concept-field-method",
+                "field-style concept method '" + prettySymbolName(mname) + ": ...' is deprecated",
+                mHint
+            ),
+            @depWarnsRev
+        );
         let _ = tryEatTok(s, TkComma);
         skipSemis(s)?;
-        parseConceptMethodsLoop(s, freshId, Cons(MkMethodDecl { mname: mname, mty: mscm, mdefault: None }, accRev))
+        parseConceptMethodsLoop(s, freshId, depWarnsRev, Cons(MkMethodDecl { mname: mname, mty: mscm, mdefault: None }, accRev))
     }
 }
 
@@ -1971,17 +2018,27 @@ def parseInstanceImplsLoop(s: GsCursor, freshId: Cell Int, accRev: List MethodIm
         let mSp = toAstSpan(bumpTok(s)?.span);
         commit(s);
         let mname = parseCallableIdent(s)?;
-        let rawMps = between(tok(TkLParen), tok(TkRParen), parseFnParamSeq)(s)?;
-        let (mps, patBinds) = materializeFnParams(freshId, rawMps, true);
-        let mret = if (tryEatSym(s, ":")) Some(parseTypeExprCur(s)?) else None;
-        let mfc = parseFnContractLoop(s, freshId, Nil, Nil, Nil)?;
-        let _ = eatSym(s, "=")?;
-        let rawMBody = parseExprCur(s, freshId)?;
-        let mbody = wrapBodyAndContractWithParamPats(freshId, patBinds, mfc, rawMBody);
-        let lam = mkForm(unionSpan(mSp, rawMBody.pos), ExAbs(mps, mret, mbody));
-        let _ = tryEatTok(s, TkComma);
-        skipSemis(s)?;
-        parseInstanceImplsLoop(s, freshId, Cons(MkMethodImpl { implName: mname, implBody: lam }, accRev))
+        if (atTok(s, TkLParen)) {
+            let rawMps = between(tok(TkLParen), tok(TkRParen), parseFnParamSeq)(s)?;
+            let (mps, patBinds) = materializeFnParams(freshId, rawMps, true);
+            let mret = if (tryEatSym(s, ":")) Some(parseTypeExprCur(s)?) else None;
+            let mfc = parseFnContractLoop(s, freshId, Nil, Nil, Nil)?;
+            let _ = eatSym(s, "=")?;
+            let rawMBody = parseExprCur(s, freshId)?;
+            let mbody = wrapBodyAndContractWithParamPats(freshId, patBinds, mfc, rawMBody);
+            let lam = mkForm(unionSpan(mSp, rawMBody.pos), ExAbs(mps, mret, mbody));
+            let _ = tryEatTok(s, TkComma);
+            skipSemis(s)?;
+            parseInstanceImplsLoop(s, freshId, Cons(MkMethodImpl { implName: mname, implBody: lam }, accRev))
+        } else {
+            let mAnn = if (tryEatSym(s, ":")) Some(parseTypeSchemeCur(s)?) else None;
+            let _ = eatSym(s, "=")?;
+            let rawVal = parseExprCur(s, freshId)?;
+            let valForm = MkForm { pos: unionSpan(mSp, rawVal.pos), ty: rawVal.ty, annot: mAnn, node: rawVal.node };
+            let _ = tryEatTok(s, TkComma);
+            skipSemis(s)?;
+            parseInstanceImplsLoop(s, freshId, Cons(MkMethodImpl { implName: mname, implBody: valForm }, accRev))
+        }
     } else failMsg(s, "expected 'def' or '}' inside instance block")
 }
 
@@ -1998,6 +2055,7 @@ def isWordFollowedBy(s: GsCursor, word: String, nextTk: TokKind): Bool =
     }
 
 def parseDefinitionCur(s: GsCursor, freshId: Cell Int, knownVis: Option Visibility): GsResult (Def, List ModuleItem) = {
+    let fwdSp = curAstSpan(s);
     let fwdOpt: Option (String, Scheme) = match knownVis {
         Some(_) -> None,
         None ->
@@ -2016,7 +2074,13 @@ def parseDefinitionCur(s: GsCursor, freshId: Cell Int, knownVis: Option Visibili
                     let _ = bumpTok(s)?;
                     true
                 } else false;
-            let vAttrs = if (isVer) [AttrVerified] else Nil;
+            let fwdWarn = AttrDepWarn(
+                fwdSp,
+                "syntax:forward-decl",
+                "separate forward type declaration for '" + prettySymbolName(fwdName) + "' is deprecated",
+                "annotate parameter/return types and prefix constraints directly on 'def'"
+            );
+            let vAttrs = if (isVer) [AttrVerified, fwdWarn] else [fwdWarn];
             if (!atTok(s, TkDef)) failMsg(s, "Expected 'def' after forward type declaration")
             else {
                 let d = parseFormDefBody(s, freshId, vis, startSp)?;
@@ -2076,7 +2140,7 @@ def parseDefinitionCur(s: GsCursor, freshId: Cell Int, knownVis: Option Visibili
                         "remove `verified` from constant value bindings"
                     )
                 } else {
-                    Ok((MkDef { ident: d.ident, dpos: unionSpan(startSp, d.dpos), vis: d.vis, attrs: [AttrVerified], item: d.item }, Nil))
+                    Ok((MkDef { ident: d.ident, dpos: unionSpan(startSp, d.dpos), vis: d.vis, attrs: Cons(AttrVerified, d.attrs), item: d.item }, Nil))
                 }
             } else if (tryEatTok(s, TkExtern)) {
                 commit(s);
@@ -2168,13 +2232,27 @@ def parseDefinitionCur(s: GsCursor, freshId: Cell Int, knownVis: Option Visibili
                 let prefixSupers = optOr(backtrack(parseConstraintPrefix), Nil)(s)?;
                 let cname = parseUpperIdent(s)?;
                 let tparams = parseInlineTypeParams(s)?;
+                let supSp = curAstSpan(s);
                 let suffixSupers = parseConceptSupersClause(s)?;
                 let supers = listAppend(prefixSupers, suffixSupers);
                 let fundeps = parseFunDepsClause(s)?;
                 let _ = eatTok(s, TkLBrace)?;
-                let methods = parseConceptMethodsLoop(s, freshId, Nil)?;
+                let depWarnsRev: Cell (List DefAttr) = cell Nil;
+                match suffixSupers {
+                    Cons(_, _) -> depWarnsRev <- Cons(
+                        AttrDepWarn(
+                            supSp,
+                            "syntax:concept-colon-super",
+                            "suffix superclass clause on 'concept " + cname + "' is deprecated",
+                            "write prefix constraints: 'concept (Super a) => " + cname + " ...'"
+                        ),
+                        @depWarnsRev
+                    ),
+                    Nil -> (),
+                };
+                let methods = parseConceptMethodsLoop(s, freshId, depWarnsRev, Nil)?;
                 let closeSp = toAstSpan(eatTok(s, TkRBrace)?);
-                let d = MkDef { ident: cname, dpos: unionSpan(startSp, closeSp), vis: vis, attrs: Nil, item: ItConcept(tparams, supers, fundeps, methods) };
+                let d = MkDef { ident: cname, dpos: unionSpan(startSp, closeSp), vis: vis, attrs: listRev(@depWarnsRev), item: ItConcept(tparams, supers, fundeps, methods) };
                 Ok((d, Nil))
             } else if (tryEatTok(s, TkInstance)) {
                 commit(s);
@@ -2183,12 +2261,15 @@ def parseDefinitionCur(s: GsCursor, freshId: Cell Int, knownVis: Option Visibili
                 let t0 = parseTypeAtom(s)?;
                 let targs = parseInlineTypeAtoms(s, [t0])?;
                 let instIdent = "instance_" + cname;
+                let instAttrs: List DefAttr =
+                    if (isPublicVis(vis)) [AttrDepWarn(startSp, "syntax:pub-instance", "'pub instance' is deprecated", "instances are globally coherent; write 'instance ...' without 'pub'")]
+                    else Nil;
                 if (tryEatTok(s, TkLBrace)) {
                     let impls = parseInstanceImplsLoop(s, freshId, Nil)?;
                     let closeSp = toAstSpan(eatTok(s, TkRBrace)?);
-                    Ok((MkDef { ident: instIdent, dpos: unionSpan(startSp, closeSp), vis: vis, attrs: Nil, item: ItInstance(cname, targs, cs, impls) }, Nil))
+                    Ok((MkDef { ident: instIdent, dpos: unionSpan(startSp, closeSp), vis: vis, attrs: instAttrs, item: ItInstance(cname, targs, cs, impls) }, Nil))
                 } else {
-                    Ok((MkDef { ident: instIdent, dpos: startSp, vis: vis, attrs: Nil, item: ItInstance(cname, targs, cs, Nil) }, Nil))
+                    Ok((MkDef { ident: instIdent, dpos: startSp, vis: vis, attrs: instAttrs, item: ItInstance(cname, targs, cs, Nil) }, Nil))
                 }
             } else fail("top-level definition")(s)
         },
