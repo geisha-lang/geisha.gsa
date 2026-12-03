@@ -21,6 +21,7 @@
 #else
 #include <sys/mman.h>
 #include <time.h>
+#include <unistd.h>
 #ifndef MAP_ANON
 #define MAP_ANON MAP_ANONYMOUS
 #endif
@@ -664,16 +665,25 @@ static size_t gc_budget_add(size_t a, size_t b);
 
 static void gc_print_stats_atexit(void)
 {
-    fprintf(stderr,
-            "[geisha-gc] minor=%zu major=%zu stw_ms=%.2f max_stw_ms=%.2f live_mb=%.2f ext_mb=%.2f\n",
-            _minor_collections,
-            _major_collections,
-            (double)_total_stw_ns / 1000000.0,
-            (double)_max_stw_ns / 1000000.0,
-            (double)_last_live_bytes / (1024.0 * 1024.0),
-            (double)_external_bytes_live / (1024.0 * 1024.0));
-    if (_gc_stats_verbose) {
-        size_t n_rec = 0, low_u = 0, mid_u = 0, hi_u = 0, n_live = 0;
+    gs_mutex_lock(&_gc_mu);
+    size_t minor_c = _minor_collections;
+    size_t major_c = _major_collections;
+    uint64_t total_stw = _total_stw_ns;
+    uint64_t max_stw = _max_stw_ns;
+    size_t last_live = _last_live_bytes;
+    size_t ext_live = _external_bytes_live;
+    bool verbose = _gc_stats_verbose;
+
+    uint64_t stw_minor = _stw_minor_ns, stw_major = _stw_major_ns;
+    uint64_t stw_park = _stw_park_ns, stw_clear = _stw_clear_ns;
+    uint64_t stw_roots = _stw_roots_ns, stw_remset = _stw_remset_ns;
+    uint64_t stw_pmark = _stw_pmark_ns, stw_conc = _stw_conc_ns;
+    uint64_t stw_slab = _stw_slab_ns, stw_nurs = _stw_nursery_ns, stw_large = _stw_large_ns;
+    size_t n_count = _nursery_count, c_count = _chunk_count, l_count = _large_count;
+    size_t n_rec = 0, low_u = 0, mid_u = 0, hi_u = 0, n_live = 0;
+    size_t ns_pages = 0, ns_live = 0, ptr_pages = 0, ptr_live = 0;
+
+    if (verbose) {
         for (gc_nursery_t *n = _nurseries_head; n != NULL; n = n->next) {
             n_live += n->live_bytes;
             if (n->recyclable) n_rec++;
@@ -681,7 +691,6 @@ static void gc_print_stats_atexit(void)
             else if (n->live_bytes < (GC_NURSERY_DATA_BYTES * 3u) / 4u) mid_u++;
             else hi_u++;
         }
-        size_t ns_pages = 0, ns_live = 0, ptr_pages = 0, ptr_live = 0;
         for (gc_chunk_t *ch = _chunks_head; ch != NULL; ch = ch->next) {
             for (size_t i = ch->first_data_page; i < GC_PAGES_PER_CHUNK; i++) {
                 gc_page_t *p = &ch->pages[i];
@@ -691,19 +700,31 @@ static void gc_print_stats_atexit(void)
                 else { ptr_pages++; ptr_live += pb; }
             }
         }
+    }
+    gs_mutex_unlock(&_gc_mu);
+
+    fprintf(stderr,
+            "[geisha-gc] minor=%zu major=%zu stw_ms=%.2f max_stw_ms=%.2f live_mb=%.2f ext_mb=%.2f\n",
+            minor_c,
+            major_c,
+            (double)total_stw / 1000000.0,
+            (double)max_stw / 1000000.0,
+            (double)last_live / (1024.0 * 1024.0),
+            (double)ext_live / (1024.0 * 1024.0));
+    if (verbose) {
         fprintf(stderr,
                 "[geisha-gc-phases] minor_ms=%.2f major_ms=%.2f | park=%.2f clear=%.2f roots=%.2f remset=%.2f pmark=%.2f conc=%.2f slab=%.2f nurs=%.2f large=%.2f | nurseries=%zu (%.1fMB rec=%zu util=<25%%:%zu,25-75%%:%zu,>75%%:%zu) slabs(ns=%zu/%.1fMB ptr=%zu/%.1fMB chunks=%zu) large=%zu\n",
-                (double)_stw_minor_ns / 1e6, (double)_stw_major_ns / 1e6,
-                (double)_stw_park_ns / 1e6, (double)_stw_clear_ns / 1e6,
-                (double)_stw_roots_ns / 1e6, (double)_stw_remset_ns / 1e6,
-                (double)_stw_pmark_ns / 1e6, (double)_stw_conc_ns / 1e6,
-                (double)_stw_slab_ns / 1e6, (double)_stw_nursery_ns / 1e6,
-                (double)_stw_large_ns / 1e6,
-                _nursery_count, (double)n_live / (1024.0 * 1024.0), n_rec,
+                (double)stw_minor / 1e6, (double)stw_major / 1e6,
+                (double)stw_park / 1e6, (double)stw_clear / 1e6,
+                (double)stw_roots / 1e6, (double)stw_remset / 1e6,
+                (double)stw_pmark / 1e6, (double)stw_conc / 1e6,
+                (double)stw_slab / 1e6, (double)stw_nurs / 1e6,
+                (double)stw_large / 1e6,
+                n_count, (double)n_live / (1024.0 * 1024.0), n_rec,
                 low_u, mid_u, hi_u,
                 ns_pages, (double)ns_live / (1024.0 * 1024.0),
                 ptr_pages, (double)ptr_live / (1024.0 * 1024.0),
-                _chunk_count, _large_count);
+                c_count, l_count);
     }
 }
 
@@ -826,21 +847,51 @@ static inline gc_page_t *page_list_pop(gc_page_t **head)
     return p;
 }
 
+static size_t _gc_os_page_size = 0;
+
+static inline size_t gc_get_os_page_size(void)
+{
+    size_t ps = __atomic_load_n(&_gc_os_page_size, __ATOMIC_RELAXED);
+    if (__builtin_expect(ps != 0, 1)) return ps;
+#if defined(_WIN32)
+    SYSTEM_INFO si;
+    GetSystemInfo(&si);
+    ps = (size_t)si.dwPageSize;
+#else
+    long v = sysconf(_SC_PAGESIZE);
+    ps = (v > 0) ? (size_t)v : 4096u;
+#endif
+    if (ps < 4096u || (ps & (ps - 1u)) != 0u) ps = 4096u;
+    __atomic_store_n(&_gc_os_page_size, ps, __ATOMIC_RELAXED);
+    return ps;
+}
+
 static inline void release_page_memory(void *addr, size_t len)
 {
+    /* Round start UP and end DOWN to host OS base page size so 64 KiB-page Linux kernels
+     * never round a dead 16 KiB GC page's madvise length up into adjacent live objects. */
+    size_t ps = gc_get_os_page_size();
+    uintptr_t raw_start = (uintptr_t)addr;
+    uintptr_t raw_end = raw_start + len;
+    if (raw_end < raw_start) return;
+    uintptr_t aligned_start = (raw_start + (ps - 1u)) & ~(uintptr_t)(ps - 1u);
+    uintptr_t aligned_end = raw_end & ~(uintptr_t)(ps - 1u);
+    if (aligned_end <= aligned_start) return;
+    void *a = (void *)aligned_start;
+    size_t n = (size_t)(aligned_end - aligned_start);
 #if defined(_WIN32)
-    VirtualAlloc(addr, len, MEM_RESET, PAGE_READWRITE);
+    VirtualAlloc(a, n, MEM_RESET, PAGE_READWRITE);
 #elif defined(__APPLE__) && defined(MADV_FREE_REUSABLE)
     /* Under an explicit soft memory limit (e.g. iOS 30-50 MB extension cap), use MADV_DONTNEED
      * so phys_footprint drops promptly; otherwise MADV_FREE_REUSABLE avoids page-fault overhead. */
-    madvise(addr, len, (_soft_mem_limit_bytes > 0) ? MADV_DONTNEED : MADV_FREE_REUSABLE);
+    madvise(a, n, (_soft_mem_limit_bytes > 0) ? MADV_DONTNEED : MADV_FREE_REUSABLE);
 #elif defined(__APPLE__) && defined(MADV_FREE)
-    madvise(addr, len, (_soft_mem_limit_bytes > 0) ? MADV_DONTNEED : MADV_FREE);
+    madvise(a, n, (_soft_mem_limit_bytes > 0) ? MADV_DONTNEED : MADV_FREE);
 #elif defined(MADV_DONTNEED)
-    madvise(addr, len, MADV_DONTNEED);
+    madvise(a, n, MADV_DONTNEED);
 #else
-    (void)addr;
-    (void)len;
+    (void)a;
+    (void)n;
 #endif
 }
 
@@ -1620,6 +1671,10 @@ void gc_thread_detach(void)
         thr->stress_nursery = NULL;
     }
     retire_thread_local_pages_locked(thr);
+    if (thr->local_alloc_bytes > 0) {
+        _bytes_alloc_since_gc = gc_budget_add(_bytes_alloc_since_gc, thr->local_alloc_bytes);
+        thr->local_alloc_bytes = 0;
+    }
     if (thr->remset_len > 0) {
         size_t need = _orphan_remset_len + thr->remset_len;
         if (need > _orphan_remset_cap) {
@@ -3943,7 +3998,6 @@ static void drain_all_remsets_locked(bool scan_children)
 static void gc_collect_locked(gc_thread_t *collector, bool force_major)
 {
     uint64_t stw_start_ns = _gc_stats_enabled ? gc_monotonic_ns() : 0u;
-    size_t alloc_before_gc = _bytes_alloc_since_gc;
     size_t prev_live_before_gc = _last_live_bytes;
 
     _stw_in_progress = true;
@@ -3960,6 +4014,9 @@ static void gc_collect_locked(gc_thread_t *collector, bool force_major)
     uint64_t t_after_park = _gc_stats_verbose ? gc_monotonic_ns() : 0u;
     if (_gc_stats_verbose) _stw_park_ns += t_after_park - stw_start_ns;
 
+    /* Snapshot allocation budget AFTER parking so threads detaching during the park wait
+     * have already flushed their `local_alloc_bytes` into `_bytes_alloc_since_gc`. */
+    size_t alloc_before_gc = _bytes_alloc_since_gc;
     size_t scoped_live_bytes = 0;
     for (gc_thread_t *t = _threads_head; t != NULL; t = t->next) {
         if (t->local_alloc_bytes > 0) {

@@ -254,14 +254,28 @@ static void test_orphan_remset_and_live_nursery_poison(void)
 
 static uintptr_t alloc_and_hide_nursery_obj(void)
 {
-    void *victim = gc_alloc_atomic(32);
+    void *victim = gc_alloc_masked(32, 0ULL);
     memset(victim, 0xAA, 32);
     return (uintptr_t)victim ^ 0x5A5A5A5A5A5A5A5AULL;
 }
 
-__attribute__((noinline)) static unsigned char *alloc_interior_ptr(size_t size, size_t offset, unsigned char fill)
+static uintptr_t alloc_and_hide_noscan_slab_obj(void)
+{
+    void *victim = gc_alloc_atomic(32);
+    memset(victim, 0xBB, 32);
+    return (uintptr_t)victim ^ 0x5A5A5A5A5A5A5A5AULL;
+}
+
+__attribute__((noinline)) static unsigned char *alloc_interior_ptr_atomic(size_t size, size_t offset, unsigned char fill)
 {
     unsigned char *base = (unsigned char *)gc_alloc_atomic(size);
+    memset(base, fill, size);
+    return base + offset;
+}
+
+__attribute__((noinline)) static unsigned char *alloc_interior_ptr_nursery(size_t size, size_t offset, unsigned char fill)
+{
+    unsigned char *base = (unsigned char *)gc_alloc_masked(size, 0ULL);
     memset(base, fill, size);
     return base + offset;
 }
@@ -279,16 +293,19 @@ static void test_interior_pointer_stack_roots(void)
         gc_enable_generational();
 
         /* Only interior pointers remain live across Major GC (models LLVM post-indexed
-         * `ldr w1, [x20], #8` and byte-cursor GEPs hoisted across allocation safepoints). */
-        volatile unsigned char *nurs_p8 = alloc_interior_ptr(64, 8, 0x41);
-        volatile unsigned char *nurs_p11 = alloc_interior_ptr(64, 11, 0x42);
-        volatile unsigned char *slab_p27 = alloc_interior_ptr(1024, 27, 0x43);
-        volatile unsigned char *large_p1027 = alloc_interior_ptr(8192, 1027, 0x44);
+         * `ldr w1, [x20], #8` and byte-cursor GEPs hoisted across allocation safepoints).
+         * Cover pointer nurseries, small noscan slabs, larger slabs, and large objects. */
+        volatile unsigned char *nurs_p8 = alloc_interior_ptr_nursery(64, 8, 0x41);
+        volatile unsigned char *nurs_p11 = alloc_interior_ptr_nursery(64, 11, 0x42);
+        volatile unsigned char *ns_slab_p11 = alloc_interior_ptr_atomic(64, 11, 0x45);
+        volatile unsigned char *slab_p27 = alloc_interior_ptr_atomic(1024, 27, 0x43);
+        volatile unsigned char *large_p1027 = alloc_interior_ptr_atomic(8192, 1027, 0x44);
 
         gc_collect_major();
 
         assert(*nurs_p8 == 0x41);
         assert(*nurs_p11 == 0x42);
+        assert(*ns_slab_p11 == 0x45);
         assert(*slab_p27 == 0x43);
         assert(*large_p1027 == 0x44);
         _exit(0);
@@ -315,7 +332,7 @@ static void test_positive_stress_and_poison(void)
         gc_init_with_stack(4096, (void *)&stack_anchor);
         gc_enable_generational();
 
-        /* Keep one survivor in the nursery so the nursery stays mapped */
+        /* Keep one survivor in the nursery and one in the 32B noscan slab */
         void *anchor = gc_alloc_atomic(32);
         uintptr_t *old_box = (uintptr_t *)gc_alloc_masked(16, 0x2ULL);
         old_box[0] = 7;
@@ -333,17 +350,31 @@ static void test_positive_stress_and_poison(void)
         assert(gc_major_collection_count() >= 3);
         assert(gc_wb_verify_count() == gc_minor_collection_count());
 
-        /* Verify reclaimed nursery bytes are poisoned with 0xDE */
-        uintptr_t hidden = alloc_and_hide_nursery_obj();
+        /* Pin same-nursery and same-noscan-slab survivors so both regions stay mapped
+         * while verifying dead slots in both regions are poisoned with 0xDE. */
+        int64_t nurs_pin = gc_handle_new(gc_alloc_masked(32, 0ULL));
+        uintptr_t hidden_nurs = alloc_and_hide_nursery_obj();
+        int64_t slab_pin = gc_handle_new(gc_alloc_atomic(32));
+        uintptr_t hidden_slab = alloc_and_hide_noscan_slab_obj();
         trigger_major_with_owner_idle((void *)&stack_anchor);
-        const volatile unsigned char *poisoned =
-            (const volatile unsigned char *)(hidden ^ 0x5A5A5A5A5A5A5A5AULL);
+        const volatile unsigned char *poisoned_nurs =
+            (const volatile unsigned char *)(hidden_nurs ^ 0x5A5A5A5A5A5A5A5AULL);
         for (size_t i = 0; i < 32; ++i) {
-            if (poisoned[i] != 0xDE) {
-                fprintf(stderr, "FAIL [poison]: expected 0xDE at offset %zu, got 0x%02x\n", i, poisoned[i]);
+            if (poisoned_nurs[i] != 0xDE) {
+                fprintf(stderr, "FAIL [poison_nursery]: expected 0xDE at offset %zu, got 0x%02x\n", i, poisoned_nurs[i]);
                 _exit(2);
             }
         }
+        const volatile unsigned char *poisoned_slab =
+            (const volatile unsigned char *)(hidden_slab ^ 0x5A5A5A5A5A5A5A5AULL);
+        for (size_t i = 0; i < 32; ++i) {
+            if (poisoned_slab[i] != 0xDE) {
+                fprintf(stderr, "FAIL [poison_noscan_slab]: expected 0xDE at offset %zu, got 0x%02x\n", i, poisoned_slab[i]);
+                _exit(3);
+            }
+        }
+        gc_handle_free(nurs_pin);
+        gc_handle_free(slab_pin);
         (void)anchor;
         (void)old_box;
         _exit(0);
