@@ -7501,13 +7501,14 @@ version = "0.1.0"
 entry = "src/main.gsa"
 
 [target.wasm-gc]
-exports = ["runWriteAndStrtod", "callToString", "getBootVal", "checkBom"]
+exports = ["runWriteAndStrtod", "callToString", "callProto", "getBootVal", "checkBom"]
 owns_main = true
 EOF
 cat > "$WGC_A1_PROJ/src/main.gsa" << 'EOF'
 extern "write" def customWrite(x: Int): Int
 extern "strtod" def customStrtod(s: String): Float
 extern "toString" def hostToString(): String
+extern "__proto__" def hostProto(s: String): String
 extern "boot_val" def bootVal(): String
 extern "echo_strs" def echoStrs(xs: MutArray String): String
 
@@ -7515,6 +7516,7 @@ def gBoot: String = bootVal()
 
 pub def runWriteAndStrtod(): Int = customWrite(21) + floatToInt(customStrtod("23"))
 pub def callToString(): String = hostToString()
+pub def callProto(s: String): String = hostProto(s)
 pub def getBootVal(): String = gBoot
 pub def checkBom(s: String): String = {
     let arr = arrayNew(1, s);
@@ -7527,17 +7529,22 @@ WGC_A1_RES="$(node --input-type=module -e '
 import { pathToFileURL } from "node:url";
 const mod = await import(pathToFileURL(process.argv[1]).href);
 let strtodCalls = 0;
-await mod.instantiate(undefined, {
-  env: {
-    write: (x) => x * 2n,
-    strtod: (_s) => { strtodCalls++; return 999.0; },
-    boot_val: () => "first-ok",
-    echo_strs: (xs) => xs[0],
-  },
+const envObj = {
+  write: (x) => x * 2n,
+  strtod: (_s) => { strtodCalls++; return 999.0; },
+  boot_val: () => "first-ok",
+  echo_strs: (xs) => xs[0],
+};
+Object.defineProperty(envObj, "__proto__", {
+  value: (s) => "proto:" + s,
+  enumerable: true,
+  configurable: true,
 });
+await mod.instantiate(undefined, { env: envObj });
 const sum = mod.runWriteAndStrtod();
 let protoErr = "";
 try { mod.callToString(); } catch (e) { protoErr = String(e.message || e); }
+const protoRes = mod.callProto("ok");
 const bomOut = mod.checkBom("\uFEFF世界");
 const bomHex = bomOut.codePointAt(0).toString(16);
 let initFailed = false;
@@ -7554,9 +7561,9 @@ try {
   initFailed = String(e.message || e).includes("boom-init");
 }
 const retained = mod.getBootVal();
-console.log(`${sum}|${strtodCalls}|${protoErr.includes("missing host import '\''env.toString'\''")}|${bomHex}|${initFailed}|${retained}`);
+console.log(`${sum}|${strtodCalls}|${protoErr.includes("missing host import '\''env.toString'\''")}|${protoRes}|${bomHex}|${initFailed}|${retained}`);
 ' "$WGC_A1_PROJ/build/wgc_a1.mjs")"
-assert_eq "wasmgc_astra_r1_regressions" "1041|1|true|feff|true|first-ok" "$WGC_A1_RES"
+assert_eq "wasmgc_astra_r1_regressions" "1041|1|true|proto:ok|feff|true|first-ok" "$WGC_A1_RES"
 
 # 44c. WasmGC edge regressions: ptrOffset64/scopedPtrOffset64 overflow trap, raw fd_write UTF-8 byte preservation, reserved export collision diag, and #/% output filenames
 cat > "$TMP_DIR/t44_edge.gsa" << 'EOF'
