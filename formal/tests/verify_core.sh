@@ -647,8 +647,12 @@ echo "PASS [deeply_nested_region_layout]"
 
 sed 's@^= (bytes + 7) / 8$@= bytes / 8@' src/scope_region.gsa > "$TMP_DIR/region_bad_align.gsa"
 sed 's@mask >>> words)@mask >>> (words + 1))@' src/scope_region.gsa > "$TMP_DIR/region_bad_bound.gsa"
-sed 's@^= (mask << 8) | intToI64(words)$@= (mask << 7) | intToI64(words)@' \
+sed 's@^= (mask << 8) | words$@= (mask << 7) | words@' \
     src/scope_region.gsa > "$TMP_DIR/region_bad_header.gsa"
+if cmp -s src/scope_region.gsa "$TMP_DIR/region_bad_header.gsa"; then
+    echo "FAIL [region_contract_header_sed]: mutation did not modify src/scope_region.gsa" >&2
+    exit 1
+fi
 for case in align bound header; do
     case "$case" in
         align) fn=regionWordCount ;;

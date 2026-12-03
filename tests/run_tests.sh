@@ -2949,6 +2949,158 @@ for pat in "'std.task.sleepMs' is deprecated" "'sys.ffi.gcTryDeref' is deprecate
     fi
 done
 
+# Stage 1A: `type Int64 = Int` transparent alias, `i64` suffix strict Int, 64-bit Hash Int, and `*64` deprecation warnings:
+cat > "$TMP_DIR/t34b_int64_unify.gsa" << 'EOF'
+use std.show.show
+use std.hash.hash
+use std.str.{i64ToStr, parseInt64}
+use std.bits.popCount64
+
+def addUnified(a: Int64, b: Int): Int = a + b + 5i64
+
+def main(): Void = {
+    let x: Int64 = 10;
+    let y: Int = addUnified(x, 20i64);
+    let _ = (i64ToStr(intToI64(y)), parseInt64("42"), bitAnd64(i64ToInt(x), 7), popCount64(x));
+    let hLo = hash(1);
+    let hHi = hash(1 + (1 << 40));
+    printLn(show(y) + "|" + (if (hLo != hHi) "diff64" else "same"))
+}
+EOF
+T34B_I64_CHK=$("$GEISHA_BIN" check "$TMP_DIR/t34b_int64_unify.gsa" 2>&1)
+for pat in "'intToI64' is deprecated" "'i64ToInt' is deprecated" "'std.str.i64ToStr' is deprecated" "'std.str.parseInt64' is deprecated" "'bitAnd64' is deprecated" "'std.bits.popCount64' is deprecated"; do
+    if ! echo "$T34B_I64_CHK" | grep -q "$pat"; then
+        echo "FAIL [int64_deprecations]: expected '$pat', got: $T34B_I64_CHK" >&2
+        exit 1
+    fi
+done
+"$GEISHA_BIN" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/t34b_int64_unify$EXE_EXT" "$TMP_DIR/t34b_int64_unify.gsa"
+assert_eq "int64_unify_run" "35|diff64" "$("$TMP_DIR/t34b_int64_unify$EXE_EXT")"
+cat > "$TMP_DIR/t34b_i64_not_i32.gsa" << 'EOF'
+def main(): Void = { let _x: Int32 = 10i64; () }
+EOF
+if "$GEISHA_BIN" check "$TMP_DIR/t34b_i64_not_i32.gsa" >/dev/null 2>&1; then
+    echo "FAIL [i64_not_i32]: 10i64 must not coerce to Int32" >&2
+    exit 1
+fi
+
+# Astra PR #119 regressions:
+# (a) Entry `type Int = Bool` must not capture built-in `Int64` (direct, generic alias, or instance method) in another module
+SHADOW_I64_DIR="$TMP_DIR/t34b_int_shadow_mod"
+mkdir -p "$SHADOW_I64_DIR"
+cat > "$SHADOW_I64_DIR/library.gsa" << 'EOF'
+pub type Identity a = a
+pub concept Check a {
+    def passes(x: a): Bool
+}
+pub instance Check Int64 {
+    def passes(x) = x == 10i64
+}
+pub def isTen(x: Int64): Bool = x == 10i64
+pub def keep(v: Identity Int64): Identity Int64 = v
+EOF
+cat > "$SHADOW_I64_DIR/main.gsa" << 'EOF'
+use library.{isTen, keep, passes}
+type Int = Bool
+def main(): Void = printLn(if (isTen(keep(10i64)) && passes(10i64)) "pass" else "fail")
+EOF
+"$GEISHA_BIN" --src-root "$SHADOW_I64_DIR" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/t34b_int_shadow$EXE_EXT" "$SHADOW_I64_DIR/main.gsa"
+assert_eq "int64_not_captured_by_user_type_int" "pass" "$("$TMP_DIR/t34b_int_shadow$EXE_EXT")"
+cat > "$SHADOW_I64_DIR/main_bad.gsa" << 'EOF'
+use library.keep
+type Int = Bool
+def main(): Void = { let _ = keep(true); () }
+EOF
+if "$GEISHA_BIN" check --src-root "$SHADOW_I64_DIR" "$SHADOW_I64_DIR/main_bad.gsa" >/dev/null 2>&1; then
+    echo "FAIL [int64_generic_alias_reject_bool]: expected keep(true) to fail when entry defines type Int = Bool" >&2
+    exit 1
+fi
+cat > "$SHADOW_I64_DIR/library_bad_inst.gsa" << 'EOF'
+pub concept CheckBad a {
+    def passesBad(x: a): Bool
+}
+pub instance CheckBad Int64 {
+    def passesBad(x) = if (x) true else false
+}
+EOF
+cat > "$SHADOW_I64_DIR/main_bad_inst.gsa" << 'EOF'
+use library_bad_inst.passesBad
+type Int = Bool
+def main(): Void = { let _ = passesBad(10i64); () }
+EOF
+if "$GEISHA_BIN" check --src-root "$SHADOW_I64_DIR" "$SHADOW_I64_DIR/main_bad_inst.gsa" >/dev/null 2>&1; then
+    echo "FAIL [int64_instance_method_reject_bool]: expected instance CheckBad Int64 with if (x) to fail when entry defines type Int = Bool" >&2
+    exit 1
+fi
+
+# (b) Local/top-level shadowed `intToI64` must not trigger deprecation warning
+cat > "$TMP_DIR/t34b_shadow_inttoi64.gsa" << 'EOF'
+def main(): Void = {
+    let intToI64 = (n: Int) -> n + 9;
+    let _ = intToI64(5);
+    ()
+}
+EOF
+T34B_SHDW_CHK=$("$GEISHA_BIN" check "$TMP_DIR/t34b_shadow_inttoi64.gsa" 2>&1)
+if echo "$T34B_SHDW_CHK" | grep -q "warning\[deprecated\]"; then
+    echo "FAIL [shadow_inttoi64_no_warn]: shadowed local intToI64 must not emit deprecation warning, got: $T34B_SHDW_CHK" >&2
+    exit 1
+fi
+
+# (c) User directory named `cache/p/local` & `..` traversal out of GEISHA_HOME/cache/p still warn;
+#     symlink / relative GEISHA_HOME still suppress cached package warnings
+mkdir -p "$TMP_DIR/cache/p/local"
+cat > "$TMP_DIR/cache/p/local/warn.gsa" << 'EOF'
+def main(): Void = { let _ = bitNot64(1); () }
+EOF
+T34B_CACHEP_CHK=$("$GEISHA_BIN" check "$TMP_DIR/cache/p/local/warn.gsa" 2>&1)
+if ! echo "$T34B_CACHEP_CHK" | grep -q "'bitNot64' is deprecated"; then
+    echo "FAIL [local_cache_p_still_warns]: user file under cache/p/local must still warn, got: $T34B_CACHEP_CHK" >&2
+    exit 1
+fi
+T34B_HOME_REAL="$TMP_DIR/t34b_ghome_real"
+mkdir -p "$T34B_HOME_REAL/cache/p/dep-0.1.0-abc/src" "$TMP_DIR/t34b_user_proj"
+cat > "$T34B_HOME_REAL/cache/p/dep-0.1.0-abc/src/dep.gsa" << 'EOF'
+pub def oldDep(): Int = bitNot64(1)
+EOF
+cat > "$TMP_DIR/t34b_user_proj/main.gsa" << 'EOF'
+use dep.oldDep
+def main(): Void = { let _ = oldDep(); () }
+EOF
+cat > "$TMP_DIR/t34b_user_proj/local_warn.gsa" << 'EOF'
+def main(): Void = { let _ = bitNot64(1); () }
+EOF
+if [ -z "$EXE_EXT" ]; then
+    ln -s "$T34B_HOME_REAL" "$TMP_DIR/t34b_ghome_link"
+    T34B_LINK_CHK=$(GEISHA_HOME="$TMP_DIR/t34b_ghome_link" "$GEISHA_BIN" check --pkg "dep=$T34B_HOME_REAL/cache/p/dep-0.1.0-abc/src" "$TMP_DIR/t34b_user_proj/main.gsa" 2>&1)
+    if echo "$T34B_LINK_CHK" | grep -q "warning\[deprecated\]"; then
+        echo "FAIL [geisha_home_symlink_cache_suppress]: symlink GEISHA_HOME should suppress cached dep warning, got: $T34B_LINK_CHK" >&2
+        exit 1
+    fi
+    T34B_BS_DIR="$T34B_HOME_REAL/cache/p\\local"
+    mkdir -p "$T34B_BS_DIR"
+    cat > "$T34B_BS_DIR/warn.gsa" << 'EOF'
+def main(): Void = { let _ = bitNot64(1); () }
+EOF
+    T34B_BS_CHK=$(GEISHA_HOME="$T34B_HOME_REAL" "$GEISHA_BIN" check "$T34B_BS_DIR/warn.gsa" 2>&1)
+    if ! echo "$T34B_BS_CHK" | grep -q "'bitNot64' is deprecated"; then
+        echo "FAIL [posix_backslash_dir_still_warns]: POSIX dir p\\local must still warn, got: $T34B_BS_CHK" >&2
+        exit 1
+    fi
+fi
+T34B_ABS_BIN="$(cd "$(dirname "$GEISHA_BIN")" && pwd)/$(basename "$GEISHA_BIN")"
+T34B_REL_CHK=$(cd "$TMP_DIR" && GEISHA_HOME="t34b_ghome_real" "$T34B_ABS_BIN" check --pkg "dep=$T34B_HOME_REAL/cache/p/dep-0.1.0-abc/src" "$TMP_DIR/t34b_user_proj/main.gsa" 2>&1)
+if echo "$T34B_REL_CHK" | grep -q "warning\[deprecated\]"; then
+    echo "FAIL [geisha_home_relative_cache_suppress]: relative GEISHA_HOME should suppress cached dep warning, got: $T34B_REL_CHK" >&2
+    exit 1
+fi
+T34B_DOTDOT_CHK=$(GEISHA_HOME="$T34B_HOME_REAL" "$GEISHA_BIN" check "$T34B_HOME_REAL/cache/p/../../../t34b_user_proj/local_warn.gsa" 2>&1)
+if ! echo "$T34B_DOTDOT_CHK" | grep -q "'bitNot64' is deprecated"; then
+    echo "FAIL [cache_p_dotdot_escape_still_warns]: user file reached via cache/p/../../.. must still warn, got: $T34B_DOTDOT_CHK" >&2
+    exit 1
+fi
+PASS=$((PASS + 1))
+
 # Verify removed legacy syntax & stdlib/builtin items + opaque stdlib containers are rejected:
 cat > "$TMP_DIR/t34b_rm_open.gsa" << 'EOF'
 open std.option
@@ -9721,7 +9873,7 @@ fi
 
 # 512. Generic maps (collision chains, tombstones, hash parity) & ForeignPtr -> ScopedPtr auto-borrow
 "$GEISHA_BIN" --contracts=check --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/generic_map$EXE_EXT" tests/generic_map.gsa
-MAP_EXPECTED='1|886618023'
+MAP_EXPECTED='1|1069304712'
 assert_eq "map_native" "$MAP_EXPECTED" "$(GEISHA_GC_HEAP_WORDS=4096 "$TMP_DIR/generic_map$EXE_EXT")"
 if command -v node >/dev/null 2>&1; then
     "$GEISHA_BIN" --contracts=check --target js -o "$TMP_DIR/generic_map_js.mjs" tests/generic_map.gsa
