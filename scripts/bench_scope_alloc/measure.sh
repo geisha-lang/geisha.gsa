@@ -10,32 +10,32 @@ mkdir -p "$2"
 out="$(cd "$2" && pwd)"
 cd "$repo"
 export MACOSX_DEPLOYMENT_TARGET=14.0
-export GEISHA_RUNTIME="$repo/build/libgeisha_runtime.a"
+export SIDRA_RUNTIME="$repo/build/libsidra_runtime.a"
 {
     git rev-parse HEAD
     uname -a
     sysctl -n hw.model hw.memsize
     clang --version
     /opt/homebrew/opt/llvm@20/bin/clang --version
-    shasum -a 256 build/geisha2 build/libgeisha_runtime.a
+    shasum -a 256 build/sidra2 build/libsidra_runtime.a
     git status --short
 } > "$out/toolchain.txt"
 python3 "$benchmark/instrument.py" runtime/runtime/gc_bitmap.c "$out/gc_measure.c"
 clang -target arm64-apple-macosx14.0 -O2 -Wall -Wextra -Iruntime/include -c "$out/gc_measure.c" -o "$out/gc_bitmap.o"
-ar rcs "$out/libgeisha_runtime.a" build/base.o build/gs_sys.o "$out/gc_bitmap.o" build/gs_conc.o
-clang -target arm64-apple-macosx14.0 -O2 -Wno-override-module -pthread -x ir build/stage2.ll -x none "$out/libgeisha_runtime.a" -o "$out/geisha2-measure"
-build/geisha2 -e -o "$out/micro.ll" "$benchmark/workload.gsa"
-for runtime in "$GEISHA_RUNTIME" "$out/libgeisha_runtime.a"; do
+ar rcs "$out/libsidra_runtime.a" build/base.o build/sdr_sys.o "$out/gc_bitmap.o" build/sdr_conc.o
+clang -target arm64-apple-macosx14.0 -O2 -Wno-override-module -pthread -x ir build/stage2.ll -x none "$out/libsidra_runtime.a" -o "$out/sidra2-measure"
+build/sidra2 -e -o "$out/micro.ll" "$benchmark/workload.sdr"
+for runtime in "$SIDRA_RUNTIME" "$out/libsidra_runtime.a"; do
     kind=normal
     if [[ "$runtime" == "$out/"* ]]; then kind=measure; fi
     clang -target arm64-apple-macosx14.0 -O2 -Wno-override-module -pthread -x ir "$out/micro.ll" -x none "$runtime" -o "$out/micro-$kind"
 done
 for round in 1 2 3; do
-    /usr/bin/time -lp build/geisha2 build -e -o "$out/self-$round.ll" > "$out/self-$round.stdout" 2> "$out/self-$round.time"
+    /usr/bin/time -lp build/sidra2 build -e -o "$out/self-$round.ll" > "$out/self-$round.stdout" 2> "$out/self-$round.time"
     cmp "$out/self-$round.ll" build/stage3.ll
     rm "$out/self-$round.ll"
 done
-"$out/geisha2-measure" build -e -o "$out/self-measure.ll" > "$out/self-measure.stdout" 2> "$out/self-measure.gc"
+"$out/sidra2-measure" build -e -o "$out/self-measure.ll" > "$out/self-measure.stdout" 2> "$out/self-measure.gc"
 cmp "$out/self-measure.ll" build/stage3.ll
 rm "$out/self-measure.ll"
 for scenario in 1 2 3 4 5; do

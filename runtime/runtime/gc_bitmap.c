@@ -9,8 +9,8 @@
 #endif
 
 #include "../include/gc_bitmap.h"
-#include "../include/gs_conc.h"
-#include "../include/gs_os_thread.h"
+#include "../include/sdr_conc.h"
+#include "../include/sdr_os_thread.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -103,7 +103,7 @@ static inline void gc_vm_free_aligned(void *aligned, void *raw_base, size_t size
 #endif
 }
 
-static void *gs_aligned_alloc64(size_t n)
+static void *sdr_aligned_alloc64(size_t n)
 {
 #if defined(_WIN32)
     return _aligned_malloc(n, 64u);
@@ -114,7 +114,7 @@ static void *gs_aligned_alloc64(size_t n)
 #endif
 }
 
-static void gs_aligned_free(void *p)
+static void sdr_aligned_free(void *p)
 {
 #if defined(_WIN32)
     _aligned_free(p);
@@ -175,7 +175,7 @@ GC_NO_SANITIZE_STACK static uintptr_t current_stack_sp(void)
 #define GC_NURSERY_RADIX_L2_WORDS  512u
 
 /* Global safepoint flag polled by generated LLVM IR (`0` = normal, `1` = STW requested) */
-int32_t __gs_gc_stw_requested = 0;
+int32_t __sdr_gc_stw_requested = 0;
 
 /* 31 size classes from 16 B to 4096 B (slot size includes 8-byte object header) */
 static const uint16_t _class_slot_sizes[GC_NUM_CLASSES] = {
@@ -192,7 +192,7 @@ static const uint16_t _class_slot_sizes[GC_NUM_CLASSES] = {
 static uint8_t _words_to_class[513];
 /* Precomputed 32-bit reciprocal multipliers for O(1) division: slot_idx = (off * mul) >> 32 */
 static uint32_t _class_inv_mul[GC_NUM_CLASSES];
-static gs_once_t _tables_once = GS_ONCE_INIT;
+static sdr_once_t _tables_once = SDR_ONCE_INIT;
 
 typedef struct gc_nursery_t {
     uintptr_t cur;
@@ -241,23 +241,23 @@ _Static_assert(offsetof(gc_scoped_ptr_array, payload) -
                offsetof(gc_scoped_ptr_array, barrier_word) == Header_size,
                "scoped pointer arrays must expose the inline barrier word");
 
-enum { GS_REGION_WORDS = 2048, GS_REGION_POOL_LIMIT = 64,
-       GS_REGION_NODE_WORDS = 40, GS_REGION_MASK_SHIFT = 8 };
+enum { SDR_REGION_WORDS = 2048, SDR_REGION_POOL_LIMIT = 64,
+       SDR_REGION_NODE_WORDS = 40, SDR_REGION_MASK_SHIFT = 8 };
 
-struct gs_region_slab {
-    gs_region_slab *next;
+struct sdr_region_slab {
+    sdr_region_slab *next;
     size_t used;
-    uint64_t words[GS_REGION_WORDS];
+    uint64_t words[SDR_REGION_WORDS];
 };
 
-struct gs_scanned_region_slab {
-    gs_scanned_region_slab *next;
+struct sdr_scanned_region_slab {
+    sdr_scanned_region_slab *next;
     size_t used;
     size_t scanned_used;
-    uint64_t words[GS_REGION_WORDS];
+    uint64_t words[SDR_REGION_WORDS];
 };
 
-_Static_assert(sizeof(gs_scanned_region_t) == 5 * sizeof(uint64_t),
+_Static_assert(sizeof(sdr_scanned_region_t) == 5 * sizeof(uint64_t),
                "LLVM scanned-region frame layout");
 
 typedef struct gc_thread_t {
@@ -281,7 +281,7 @@ typedef struct gc_thread_t {
     /* Published by the same safepoint protocol as thread-local heap writes. */
     gc_scoped_ptr_array *scoped_ptr_arrays;
     size_t scoped_ptr_bytes;
-    gs_scanned_region_t *scanned_regions;
+    sdr_scanned_region_t *scanned_regions;
     size_t scanned_region_slabs;
 
     struct gc_thread_t *next;
@@ -303,19 +303,19 @@ _Static_assert(offsetof(gc_nursery_t, end) == 8, "inline TLAB assumes end at off
 _Static_assert(offsetof(gc_nursery_t, alloc_bits) == 24, "inline TLAB assumes alloc_bits at offset 24 of gc_nursery_t");
 _Static_assert(GC_NURSERY_SIZE == 262144u, "inline TLAB assumes 256 KB nursery (mask 262143)");
 _Static_assert(GC_NURSERY_MAX_BYTES == 512u, "emitInlineNurseryAlloc assumes 512-byte nursery cap");
-_Static_assert(GS_REGION_NODE_WORDS == 40 && GS_REGION_MASK_SHIFT == 8,
-               "regionNodeHeader in src/codegen/ir.gsa assumes 40-word cap and shift 8");
+_Static_assert(SDR_REGION_NODE_WORDS == 40 && SDR_REGION_MASK_SHIFT == 8,
+               "regionNodeHeader in src/codegen/ir.sdr assumes 40-word cap and shift 8");
 
-static gs_mutex_t _gc_mu = GS_MUTEX_INIT;
-static gs_cond_t _stw_park_cv = GS_COND_INIT;
-static gs_cond_t _stw_resume_cv = GS_COND_INIT;
+static sdr_mutex_t _gc_mu = SDR_MUTEX_INIT;
+static sdr_cond_t _stw_park_cv = SDR_COND_INIT;
+static sdr_cond_t _stw_resume_cv = SDR_COND_INIT;
 static bool _stw_in_progress = false;
 
-_Thread_local gc_thread_t *__gs_tls_thread = NULL;
-#define _tls_thread __gs_tls_thread
+_Thread_local gc_thread_t *__sdr_tls_thread = NULL;
+#define _tls_thread __sdr_tls_thread
 static gc_thread_t *_threads_head = NULL;
-static gs_tls_key_t _host_thr_key;
-static gs_once_t _host_key_once = GS_ONCE_INIT;
+static sdr_tls_key_t _host_thr_key;
+static sdr_once_t _host_key_once = SDR_ONCE_INIT;
 
 /* Non-moving 256 KB aligned bump-pointer nurseries + O(1) inline metadata & 2-level 256 TB radix */
 static gc_nursery_t *_nurseries_head = NULL;
@@ -510,13 +510,13 @@ static void gc_drain_cleanups_unlocked(void)
             __atomic_load_n(&_pending_unmap_nurseries, __ATOMIC_ACQUIRE) == NULL, 1)) {
         return;
     }
-    gs_mutex_lock(&_gc_mu);
+    sdr_mutex_lock(&_gc_mu);
     gc_cleanup_entry_t *list = _cleanup_pending_head;
     __atomic_store_n(&_cleanup_pending_head, NULL, __ATOMIC_RELEASE);
     _cleanup_pending_tail = NULL;
     gc_nursery_t *unmap_list = _pending_unmap_nurseries;
     __atomic_store_n(&_pending_unmap_nurseries, NULL, __ATOMIC_RELEASE);
-    gs_mutex_unlock(&_gc_mu);
+    sdr_mutex_unlock(&_gc_mu);
 
     while (unmap_list != NULL) {
         gc_nursery_t *next = unmap_list->recycle_next;
@@ -577,30 +577,30 @@ static uint64_t _stw_minor_ns = 0;
 static uint64_t _stw_major_ns = 0;
 
 /* Adversarial GC stress, reclaimed-memory poisoning (0xDE), and write-barrier shadow verifier */
-#ifndef GEISHA_GC_STRESS_DEFAULT
-#define GEISHA_GC_STRESS_DEFAULT 0u
+#ifndef SIDRA_GC_STRESS_DEFAULT
+#define SIDRA_GC_STRESS_DEFAULT 0u
 #endif
-#ifndef GEISHA_GC_STRESS_MAJOR_DEFAULT
-#define GEISHA_GC_STRESS_MAJOR_DEFAULT 5u
+#ifndef SIDRA_GC_STRESS_MAJOR_DEFAULT
+#define SIDRA_GC_STRESS_MAJOR_DEFAULT 5u
 #endif
-#ifndef GEISHA_GC_VERIFY_WB_DEFAULT
-#define GEISHA_GC_VERIFY_WB_DEFAULT 0
+#ifndef SIDRA_GC_VERIFY_WB_DEFAULT
+#define SIDRA_GC_VERIFY_WB_DEFAULT 0
 #endif
-#ifndef GEISHA_GC_POISON_DEFAULT
-#define GEISHA_GC_POISON_DEFAULT 0
+#ifndef SIDRA_GC_POISON_DEFAULT
+#define SIDRA_GC_POISON_DEFAULT 0
 #endif
 #define GC_POISON_BYTE 0xDE
 
-static size_t _gc_stress_interval = GEISHA_GC_STRESS_DEFAULT;
-static size_t _gc_stress_major_every = GEISHA_GC_STRESS_MAJOR_DEFAULT;
+static size_t _gc_stress_interval = SIDRA_GC_STRESS_DEFAULT;
+static size_t _gc_stress_major_every = SIDRA_GC_STRESS_MAJOR_DEFAULT;
 static size_t _gc_stress_alloc_count = 0;
-static bool _gc_verify_wb = (GEISHA_GC_VERIFY_WB_DEFAULT != 0);
-static bool _gc_poison_reclaimed = (GEISHA_GC_POISON_DEFAULT != 0);
+static bool _gc_verify_wb = (SIDRA_GC_VERIFY_WB_DEFAULT != 0);
+static bool _gc_poison_reclaimed = (SIDRA_GC_POISON_DEFAULT != 0);
 static size_t _wb_verify_count = 0;
 
-static gs_mutex_t _ginit_mu = GS_MUTEX_INIT;
-static gs_cond_t _ginit_cv = GS_COND_INIT;
-static gs_thread_id_t _ginit_owner;
+static sdr_mutex_t _ginit_mu = SDR_MUTEX_INIT;
+static sdr_cond_t _ginit_cv = SDR_COND_INIT;
+static sdr_thread_id_t _ginit_owner;
 
 static void ***_global_roots = NULL;
 static size_t _global_roots_count = 0;
@@ -616,7 +616,7 @@ static uint32_t gc_ensure_type_desc_id(gc_type_desc_t *desc)
     uint32_t id = __atomic_load_n(&desc->desc_id, __ATOMIC_ACQUIRE);
     if (__builtin_expect(id != 0, 1)) return id;
 
-    gs_mutex_lock(&_gc_mu);
+    sdr_mutex_lock(&_gc_mu);
     id = __atomic_load_n(&desc->desc_id, __ATOMIC_RELAXED);
     if (id == 0) {
         if (_type_desc_count + 1u >= _type_desc_cap) {
@@ -624,7 +624,7 @@ static uint32_t gc_ensure_type_desc_id(gc_type_desc_t *desc)
             const gc_type_desc_t **nt = (const gc_type_desc_t **)realloc(
                 _type_descs, (size_t)ncap * sizeof(const gc_type_desc_t *));
             if (nt == NULL) {
-                gs_mutex_unlock(&_gc_mu);
+                sdr_mutex_unlock(&_gc_mu);
                 fprintf(stderr, "GC type descriptor registry allocation failed\n");
                 abort();
             }
@@ -636,7 +636,7 @@ static uint32_t gc_ensure_type_desc_id(gc_type_desc_t *desc)
         _type_descs[id] = desc;
         __atomic_store_n(&desc->desc_id, id, __ATOMIC_RELEASE);
     }
-    gs_mutex_unlock(&_gc_mu);
+    sdr_mutex_unlock(&_gc_mu);
     return id;
 }
 
@@ -684,10 +684,10 @@ typedef struct pmark_packet_t {
     gc_mark_item_t items[PMARK_PACKET_CAP];
 } pmark_packet_t;
 
-static gs_mutex_t _pmark_mu = GS_MUTEX_INIT;
-static gs_cond_t _pmark_cv = GS_COND_INIT;
-static gs_cond_t _pmark_start_cv = GS_COND_INIT;
-static gs_cond_t _pmark_done_cv = GS_COND_INIT;
+static sdr_mutex_t _pmark_mu = SDR_MUTEX_INIT;
+static sdr_cond_t _pmark_cv = SDR_COND_INIT;
+static sdr_cond_t _pmark_start_cv = SDR_COND_INIT;
+static sdr_cond_t _pmark_done_cv = SDR_COND_INIT;
 static pmark_packet_t *_pmark_head = NULL;
 static pmark_packet_t *_pmark_free = NULL;
 static size_t _pmark_free_count = 0;
@@ -736,7 +736,7 @@ static void nursery_scan_lines_and_sweep(gc_nursery_t *n, bool do_madvise);
 
 static void gc_print_stats_atexit(void)
 {
-    gs_mutex_lock(&_gc_mu);
+    sdr_mutex_lock(&_gc_mu);
     size_t minor_c = _minor_collections;
     size_t major_c = _major_collections;
     uint64_t total_stw = _total_stw_ns;
@@ -773,10 +773,10 @@ static void gc_print_stats_atexit(void)
             }
         }
     }
-    gs_mutex_unlock(&_gc_mu);
+    sdr_mutex_unlock(&_gc_mu);
 
     fprintf(stderr,
-            "[geisha-gc] minor=%zu major=%zu stw_ms=%.2f max_stw_ms=%.2f live_mb=%.2f ext_mb=%.2f\n",
+            "[sidra-gc] minor=%zu major=%zu stw_ms=%.2f max_stw_ms=%.2f live_mb=%.2f ext_mb=%.2f\n",
             minor_c,
             major_c,
             (double)total_stw / 1000000.0,
@@ -785,7 +785,7 @@ static void gc_print_stats_atexit(void)
             (double)ext_live / (1024.0 * 1024.0));
     if (verbose) {
         fprintf(stderr,
-                "[geisha-gc-phases] minor_ms=%.2f major_ms=%.2f inc_slices=%zu | park=%.2f clear=%.2f roots=%.2f remset=%.2f pmark=%.2f conc=%.2f slab=%.2f nurs=%.2f large=%.2f | nurseries=%zu (%.1fMB rec=%zu util=<25%%:%zu,25-75%%:%zu,>75%%:%zu) slabs(ns=%zu/%.1fMB ptr=%zu/%.1fMB chunks=%zu) large=%zu\n",
+                "[sidra-gc-phases] minor_ms=%.2f major_ms=%.2f inc_slices=%zu | park=%.2f clear=%.2f roots=%.2f remset=%.2f pmark=%.2f conc=%.2f slab=%.2f nurs=%.2f large=%.2f | nurseries=%zu (%.1fMB rec=%zu util=<25%%:%zu,25-75%%:%zu,>75%%:%zu) slabs(ns=%zu/%.1fMB ptr=%zu/%.1fMB chunks=%zu) large=%zu\n",
                 (double)stw_minor / 1e6, (double)stw_major / 1e6, inc_slices,
                 (double)stw_park / 1e6, (double)stw_clear / 1e6,
                 (double)stw_roots / 1e6, (double)stw_remset / 1e6,
@@ -815,7 +815,7 @@ static void init_size_tables_once(void)
         _class_inv_mul[i] = (uint32_t)((((uint64_t)1 << 32) + d - 1) / d);
     }
 
-    const char *env_stress = getenv("GEISHA_GC_STRESS");
+    const char *env_stress = getenv("SIDRA_GC_STRESS");
     if (env_stress != NULL && env_stress[0] != '\0') {
         long long parsed = strtoll(env_stress, NULL, 10);
         if (parsed > 0) {
@@ -826,36 +826,36 @@ static void init_size_tables_once(void)
             _gc_stress_interval = 0;
         }
     }
-    const char *env_stress_major = getenv("GEISHA_GC_STRESS_MAJOR");
+    const char *env_stress_major = getenv("SIDRA_GC_STRESS_MAJOR");
     if (env_stress_major != NULL && env_stress_major[0] != '\0') {
         long long parsed = strtoll(env_stress_major, NULL, 10);
         if (parsed >= 1) {
             _gc_stress_major_every = (size_t)parsed;
         }
     }
-    const char *env_verify_wb = getenv("GEISHA_GC_VERIFY_WB");
+    const char *env_verify_wb = getenv("SIDRA_GC_VERIFY_WB");
     if (env_verify_wb != NULL && env_verify_wb[0] != '\0') {
         _gc_verify_wb = (strtoll(env_verify_wb, NULL, 10) != 0);
     }
-    const char *env_poison = getenv("GEISHA_GC_POISON");
+    const char *env_poison = getenv("SIDRA_GC_POISON");
     if (env_poison != NULL && env_poison[0] != '\0') {
         _gc_poison_reclaimed = (strtoll(env_poison, NULL, 10) != 0);
     }
-    const char *env_pct = getenv("GEISHA_GC_PERCENT");
+    const char *env_pct = getenv("SIDRA_GC_PERCENT");
     if (env_pct != NULL && env_pct[0] != '\0') {
         long long parsed = strtoll(env_pct, NULL, 10);
         if (parsed >= 0 && parsed <= 10000) {
             _gc_percent = (size_t)parsed;
         }
     }
-    const char *env_limit = getenv("GEISHA_GC_MEM_LIMIT");
+    const char *env_limit = getenv("SIDRA_GC_MEM_LIMIT");
     if (env_limit != NULL && env_limit[0] != '\0') {
         long long parsed = strtoll(env_limit, NULL, 10);
         if (parsed > 0) {
             _soft_mem_limit_bytes = (size_t)parsed;
         }
     }
-    const char *env_stats = getenv("GEISHA_GC_STATS");
+    const char *env_stats = getenv("SIDRA_GC_STATS");
     if (env_stats != NULL && env_stats[0] != '\0') {
         long long sv = strtoll(env_stats, NULL, 10);
         if (sv != 0) {
@@ -865,28 +865,28 @@ static void init_size_tables_once(void)
             atexit(gc_print_stats_atexit);
         }
     }
-    const char *env_mthr = getenv("GEISHA_GC_MARK_THREADS");
+    const char *env_mthr = getenv("SIDRA_GC_MARK_THREADS");
     if (env_mthr != NULL && env_mthr[0] != '\0') {
         long long parsed = strtoll(env_mthr, NULL, 10);
         if (parsed >= 1 && parsed <= 16) {
             _pmark_configured_threads = (size_t)parsed;
         }
     }
-    const char *env_inc_min = getenv("GEISHA_GC_INC_MARK_MIN_BYTES");
+    const char *env_inc_min = getenv("SIDRA_GC_INC_MARK_MIN_BYTES");
     if (env_inc_min != NULL && env_inc_min[0] != '\0') {
         long long parsed = strtoll(env_inc_min, NULL, 10);
         if (parsed >= 0) {
             _inc_mark_min_bytes = (size_t)parsed;
         }
     }
-    const char *env_inc_us = getenv("GEISHA_GC_INC_SLICE_US");
+    const char *env_inc_us = getenv("SIDRA_GC_INC_SLICE_US");
     if (env_inc_us != NULL && env_inc_us[0] != '\0') {
         long long parsed = strtoll(env_inc_us, NULL, 10);
         if (parsed >= 0) {
             _inc_slice_us = (uint64_t)parsed;
         }
     }
-    const char *env_inc_objs = getenv("GEISHA_GC_INC_SLICE_OBJECTS");
+    const char *env_inc_objs = getenv("SIDRA_GC_INC_SLICE_OBJECTS");
     if (env_inc_objs != NULL && env_inc_objs[0] != '\0') {
         long long parsed = strtoll(env_inc_objs, NULL, 10);
         if (parsed >= 0) {
@@ -897,7 +897,7 @@ static void init_size_tables_once(void)
 
 static inline void init_size_tables(void)
 {
-    gs_once_run(&_tables_once, init_size_tables_once);
+    sdr_once_run(&_tables_once, init_size_tables_once);
 }
 
 static inline size_t fast_slot_index(size_t off, uint8_t cls)
@@ -1642,82 +1642,82 @@ static void retire_thread_local_pages_locked(gc_thread_t *t)
 
 void gc_enable_generational(void)
 {
-    gs_mutex_lock(&_gc_mu);
+    sdr_mutex_lock(&_gc_mu);
     __atomic_store_n(&_generational_enabled, true, __ATOMIC_RELEASE);
-    gs_mutex_unlock(&_gc_mu);
+    sdr_mutex_unlock(&_gc_mu);
 }
 
 size_t gc_collection_count(void)
 {
-    gs_mutex_lock(&_gc_mu);
+    sdr_mutex_lock(&_gc_mu);
     size_t c = _minor_collections + _major_collections;
-    gs_mutex_unlock(&_gc_mu);
+    sdr_mutex_unlock(&_gc_mu);
     return c;
 }
 
 size_t gc_minor_collection_count(void)
 {
-    gs_mutex_lock(&_gc_mu);
+    sdr_mutex_lock(&_gc_mu);
     size_t c = _minor_collections;
-    gs_mutex_unlock(&_gc_mu);
+    sdr_mutex_unlock(&_gc_mu);
     return c;
 }
 
 size_t gc_major_collection_count(void)
 {
-    gs_mutex_lock(&_gc_mu);
+    sdr_mutex_lock(&_gc_mu);
     size_t c = _major_collections;
-    gs_mutex_unlock(&_gc_mu);
+    sdr_mutex_unlock(&_gc_mu);
     return c;
 }
 
 size_t gc_heap_live_bytes(void)
 {
-    gs_mutex_lock(&_gc_mu);
+    sdr_mutex_lock(&_gc_mu);
     size_t b = _last_live_bytes;
-    gs_mutex_unlock(&_gc_mu);
+    sdr_mutex_unlock(&_gc_mu);
     return b;
 }
 
 size_t gc_wb_verify_count(void)
 {
-    gs_mutex_lock(&_gc_mu);
+    sdr_mutex_lock(&_gc_mu);
     size_t c = _wb_verify_count;
-    gs_mutex_unlock(&_gc_mu);
+    sdr_mutex_unlock(&_gc_mu);
     return c;
 }
 
 size_t gc_inc_mark_slice_count(void)
 {
-    gs_mutex_lock(&_gc_mu);
+    sdr_mutex_lock(&_gc_mu);
     size_t c = _inc_slice_count;
-    gs_mutex_unlock(&_gc_mu);
+    sdr_mutex_unlock(&_gc_mu);
     return c;
 }
 
 size_t gc_parallel_minor_mark_count(void)
 {
-    gs_mutex_lock(&_gc_mu);
+    sdr_mutex_lock(&_gc_mu);
     size_t c = _parallel_minor_mark_count;
-    gs_mutex_unlock(&_gc_mu);
+    sdr_mutex_unlock(&_gc_mu);
     return c;
 }
 
 size_t gc_parallel_minor_sweep_count(void)
 {
-    gs_mutex_lock(&_gc_mu);
+    sdr_mutex_lock(&_gc_mu);
     size_t c = _parallel_minor_sweep_count;
-    gs_mutex_unlock(&_gc_mu);
+    sdr_mutex_unlock(&_gc_mu);
     return c;
 }
 
 void gc_register_root(void **slot)
 {
     if (slot == NULL) return;
-    gs_mutex_lock(&_gc_mu);
+    sdr_mutex_lock(&_gc_mu);
     for (size_t i = 0; i < _global_roots_count; i++) {
         if (_global_roots[i] == slot) {
-            gs_mutex_unlock(&_gc_mu);
+            sdr_mutex_unlock(&_gc_mu);
             return;
         }
     }
@@ -1725,7 +1725,7 @@ void gc_register_root(void **slot)
         size_t new_cap = (_global_roots_cap == 0) ? 256u : (_global_roots_cap * 2u);
         void ***nb = (void ***)realloc(_global_roots, new_cap * sizeof(void **));
         if (nb == NULL) {
-            gs_mutex_unlock(&_gc_mu);
+            sdr_mutex_unlock(&_gc_mu);
             fprintf(stderr, "GC fatal: global roots allocation failed\n");
             abort();
         }
@@ -1733,7 +1733,7 @@ void gc_register_root(void **slot)
         _global_roots_cap = new_cap;
     }
     _global_roots[_global_roots_count++] = slot;
-    gs_mutex_unlock(&_gc_mu);
+    sdr_mutex_unlock(&_gc_mu);
 }
 
 void gc_run_globals_init_once(int32_t *state, void (*init_fn)(void))
@@ -1743,49 +1743,49 @@ void gc_run_globals_init_once(int32_t *state, void (*init_fn)(void))
         return;
     }
 
-    gs_mutex_lock(&_ginit_mu);
+    sdr_mutex_lock(&_ginit_mu);
     int32_t cur = __atomic_load_n(state, __ATOMIC_RELAXED);
     if (cur == 2) {
-        gs_mutex_unlock(&_ginit_mu);
+        sdr_mutex_unlock(&_ginit_mu);
         return;
     }
-    gs_thread_id_t self = gs_thread_self_id();
+    sdr_thread_id_t self = sdr_thread_self_id();
     if (cur == 1) {
-        if (gs_thread_id_equal(_ginit_owner, self)) {
+        if (sdr_thread_id_equal(_ginit_owner, self)) {
             /* Re-entrant entry on the initializing thread */
-            gs_mutex_unlock(&_ginit_mu);
+            sdr_mutex_unlock(&_ginit_mu);
             return;
         }
-        gs_mutex_unlock(&_ginit_mu);
+        sdr_mutex_unlock(&_ginit_mu);
 
         /* Cooperate with STW GC while waiting for the initializing thread to finish */
         jmp_buf regs;
-        GS_SAVE_REGS(regs);
+        SDR_SAVE_REGS(regs);
         gc_enter_blocking(&regs);
-        gs_mutex_lock(&_ginit_mu);
+        sdr_mutex_lock(&_ginit_mu);
         while (__atomic_load_n(state, __ATOMIC_RELAXED) == 1) {
-            gs_cond_wait(&_ginit_cv, &_ginit_mu);
+            sdr_cond_wait(&_ginit_cv, &_ginit_mu);
         }
-        gs_mutex_unlock(&_ginit_mu);
+        sdr_mutex_unlock(&_ginit_mu);
         gc_leave_blocking();
         return;
     }
 
     __atomic_store_n(state, 1, __ATOMIC_RELAXED);
     _ginit_owner = self;
-    gs_mutex_unlock(&_ginit_mu);
+    sdr_mutex_unlock(&_ginit_mu);
 
     init_fn();
 
-    gs_mutex_lock(&_ginit_mu);
+    sdr_mutex_lock(&_ginit_mu);
     __atomic_store_n(state, 2, __ATOMIC_RELEASE);
-    gs_cond_broadcast(&_ginit_cv);
-    gs_mutex_unlock(&_ginit_mu);
+    sdr_cond_broadcast(&_ginit_cv);
+    sdr_mutex_unlock(&_ginit_mu);
 }
 
 static void compute_default_thresholds(size_t init_size_words, size_t *minor_out, size_t *major_out)
 {
-    const char *env_words = getenv("GEISHA_GC_HEAP_WORDS");
+    const char *env_words = getenv("SIDRA_GC_HEAP_WORDS");
     if (env_words != NULL) {
         long long parsed = strtoll(env_words, NULL, 10);
         if (parsed >= 32) {
@@ -1797,7 +1797,7 @@ static void compute_default_thresholds(size_t init_size_words, size_t *minor_out
     }
 
     size_t init_bytes = init_size_words * WORD_SIZE;
-    /* Respect small GEISHA_GC_HEAP_WORDS for GC stress testing; otherwise start at 2 MB */
+    /* Respect small SIDRA_GC_HEAP_WORDS for GC stress testing; otherwise start at 2 MB */
     if (env_words == NULL && init_bytes < 2u * 1024u * 1024u) {
         init_bytes = 2u * 1024u * 1024u;
     }
@@ -1812,9 +1812,9 @@ void gc_init_with_stack(size_t init_size_words, void *stack_anchor)
     size_t minor_b = 0, major_b = 0;
     compute_default_thresholds(init_size_words, &minor_b, &major_b);
 
-    gs_mutex_lock(&_gc_mu);
+    sdr_mutex_lock(&_gc_mu);
     while (_stw_in_progress) {
-        gs_cond_wait(&_stw_resume_cv, &_gc_mu);
+        sdr_cond_wait(&_stw_resume_cv, &_gc_mu);
     }
 
     if (!_gc_heap_inited) {
@@ -1825,7 +1825,7 @@ void gc_init_with_stack(size_t init_size_words, void *stack_anchor)
         }
         if (_chunks_head == NULL) {
             if (!alloc_chunk_locked()) {
-                gs_mutex_unlock(&_gc_mu);
+                sdr_mutex_unlock(&_gc_mu);
                 fprintf(stderr, "GC initial chunk allocation failed\n");
                 abort();
             }
@@ -1835,7 +1835,7 @@ void gc_init_with_stack(size_t init_size_words, void *stack_anchor)
         _consecutive_minors = 0;
         _bytes_alloc_since_gc = 0;
         _stw_in_progress = false;
-        __atomic_store_n(&__gs_gc_stw_requested, 0, __ATOMIC_RELEASE);
+        __atomic_store_n(&__sdr_gc_stw_requested, 0, __ATOMIC_RELEASE);
         _gc_heap_inited = true;
     } else if (!_thresholds_custom && _minor_collections == 0 && _major_collections == 0) {
         _init_threshold_bytes = minor_b;
@@ -1846,7 +1846,7 @@ void gc_init_with_stack(size_t init_size_words, void *stack_anchor)
     if (_tls_thread == NULL) {
         gc_thread_t *main_thr = (gc_thread_t *)calloc(1, sizeof(gc_thread_t));
         if (main_thr == NULL) {
-            gs_mutex_unlock(&_gc_mu);
+            sdr_mutex_unlock(&_gc_mu);
             abort();
         }
         main_thr->root_start = (uintptr_t)stack_anchor;
@@ -1857,7 +1857,7 @@ void gc_init_with_stack(size_t init_size_words, void *stack_anchor)
         _tls_thread->root_start = (uintptr_t)stack_anchor;
         __atomic_store_n(&_tls_thread->state, THR_RUNNING, __ATOMIC_SEQ_CST);
     }
-    gs_mutex_unlock(&_gc_mu);
+    sdr_mutex_unlock(&_gc_mu);
 }
 
 void gc_init(size_t init_size_words)
@@ -1879,13 +1879,13 @@ void gc_thread_attach(void *stack_anchor)
     thr->root_start = (uintptr_t)stack_anchor;
     __atomic_store_n(&thr->state, THR_RUNNING, __ATOMIC_RELEASE);
 
-    gs_mutex_lock(&_gc_mu);
+    sdr_mutex_lock(&_gc_mu);
     while (_stw_in_progress) {
-        gs_cond_wait(&_stw_resume_cv, &_gc_mu);
+        sdr_cond_wait(&_stw_resume_cv, &_gc_mu);
     }
     link_thread_locked(thr);
     _tls_thread = thr;
-    gs_mutex_unlock(&_gc_mu);
+    sdr_mutex_unlock(&_gc_mu);
 }
 
 void gc_thread_detach(void)
@@ -1894,7 +1894,7 @@ void gc_thread_detach(void)
     if (thr == NULL) {
         return;
     }
-    gs_mutex_lock(&_gc_mu);
+    sdr_mutex_lock(&_gc_mu);
     if (thr->nursery != NULL) {
         thr->nursery->owned = false;
         thr->nursery = NULL;
@@ -1923,9 +1923,9 @@ void gc_thread_detach(void)
     }
     unlink_thread_locked(thr);
     if (_stw_in_progress && all_threads_parked_locked()) {
-        gs_cond_signal(&_stw_park_cv);
+        sdr_cond_signal(&_stw_park_cv);
     }
-    gs_mutex_unlock(&_gc_mu);
+    sdr_mutex_unlock(&_gc_mu);
     _tls_thread = NULL;
     while (thr->scoped_ptr_arrays != NULL) {
         gc_scoped_ptr_array *array = thr->scoped_ptr_arrays;
@@ -1942,28 +1942,28 @@ __attribute__((noinline)) void gc_safepoint_slow(void)
     if (self == NULL) {
         return;
     }
-    if (__atomic_load_n(&__gs_gc_stw_requested, __ATOMIC_ACQUIRE) == 0) {
+    if (__atomic_load_n(&__sdr_gc_stw_requested, __ATOMIC_ACQUIRE) == 0) {
         return;
     }
 
     jmp_buf regs;
-    GS_SAVE_REGS(regs);
+    SDR_SAVE_REGS(regs);
     uintptr_t sp_here = current_stack_sp();
 
-    gs_mutex_lock(&_gc_mu);
+    sdr_mutex_lock(&_gc_mu);
     if (_stw_in_progress) {
         memcpy(&self->safepoint_regs, &regs, sizeof(jmp_buf));
         self->safepoint_sp = sp_here;
         __atomic_store_n(&self->state, THR_PARKED, __ATOMIC_SEQ_CST);
         if (all_threads_parked_locked()) {
-            gs_cond_signal(&_stw_park_cv);
+            sdr_cond_signal(&_stw_park_cv);
         }
         while (_stw_in_progress) {
-            gs_cond_wait(&_stw_resume_cv, &_gc_mu);
+            sdr_cond_wait(&_stw_resume_cv, &_gc_mu);
         }
         __atomic_store_n(&self->state, THR_RUNNING, __ATOMIC_SEQ_CST);
     }
-    gs_mutex_unlock(&_gc_mu);
+    sdr_mutex_unlock(&_gc_mu);
 }
 
 /* Lock-free fast path for entering C FFI / blocking syscalls */
@@ -1979,19 +1979,19 @@ void gc_enter_blocking(void *jmp_buf_on_stack)
     }
     self->safepoint_sp = sp_here;
     __atomic_store_n(&self->state, THR_BLOCKED, __ATOMIC_SEQ_CST);
-    if (__builtin_expect(__atomic_load_n(&__gs_gc_stw_requested, __ATOMIC_SEQ_CST) != 0, 0)) {
-        gs_mutex_lock(&_gc_mu);
+    if (__builtin_expect(__atomic_load_n(&__sdr_gc_stw_requested, __ATOMIC_SEQ_CST) != 0, 0)) {
+        sdr_mutex_lock(&_gc_mu);
         if (_stw_in_progress && all_threads_parked_locked()) {
-            gs_cond_signal(&_stw_park_cv);
+            sdr_cond_signal(&_stw_park_cv);
         }
-        gs_mutex_unlock(&_gc_mu);
+        sdr_mutex_unlock(&_gc_mu);
     }
 }
 
 /* Helper invoked by the naked `gc_enter_blocking_capture` stub with the caller's exact
  * `caller_sp` (SP_F, strictly above any subsequent FFI call frame) and a snapshot of the
  * caller's untouched callee-saved GPRs. */
-__attribute__((used)) void __gs_enter_blocking_regs(
+__attribute__((used)) void __sdr_enter_blocking_regs(
     uintptr_t caller_sp, const uintptr_t *regs, size_t nregs)
 {
     gc_thread_t *self = _tls_thread;
@@ -2006,19 +2006,19 @@ __attribute__((used)) void __gs_enter_blocking_regs(
     }
     self->safepoint_sp = caller_sp;
     __atomic_store_n(&self->state, THR_BLOCKED, __ATOMIC_SEQ_CST);
-    if (__builtin_expect(__atomic_load_n(&__gs_gc_stw_requested, __ATOMIC_SEQ_CST) != 0, 0)) {
-        gs_mutex_lock(&_gc_mu);
+    if (__builtin_expect(__atomic_load_n(&__sdr_gc_stw_requested, __ATOMIC_SEQ_CST) != 0, 0)) {
+        sdr_mutex_lock(&_gc_mu);
         if (_stw_in_progress && all_threads_parked_locked()) {
-            gs_cond_signal(&_stw_park_cv);
+            sdr_cond_signal(&_stw_park_cv);
         }
-        gs_mutex_unlock(&_gc_mu);
+        sdr_mutex_unlock(&_gc_mu);
     }
 }
 
 #if defined(__APPLE__)
-#define GS_ASM_SYM(name) "_" #name
+#define SDR_ASM_SYM(name) "_" #name
 #else
-#define GS_ASM_SYM(name) #name
+#define SDR_ASM_SYM(name) #name
 #endif
 
 /* Platform-agnostic zero-arg blocking-section entry: captures the caller's untouched
@@ -2039,7 +2039,7 @@ __attribute__((naked, noinline)) void gc_enter_blocking_capture(void)
         "str x30,      [sp, #96]\n\t"
         "mov x1, sp\n\t"
         "mov x2, #11\n\t"
-        "bl " GS_ASM_SYM(__gs_enter_blocking_regs) "\n\t"
+        "bl " SDR_ASM_SYM(__sdr_enter_blocking_regs) "\n\t"
         "ldr x30,      [sp, #96]\n\t"
         "add sp, sp, #112\n\t"
         "ret\n\t"
@@ -2067,7 +2067,7 @@ __asm__(
     "movq %r15, 88(%rsp)\n\t"
     "leaq 32(%rsp), %rdx\n\t"
     "movl $8, %r8d\n\t"
-    "call " GS_ASM_SYM(__gs_enter_blocking_regs) "\n\t"
+    "call " SDR_ASM_SYM(__sdr_enter_blocking_regs) "\n\t"
     "addq $104, %rsp\n\t"
     "ret\n\t"
     ".seh_endproc\n"
@@ -2086,7 +2086,7 @@ __attribute__((naked, noinline)) void gc_enter_blocking_capture(void)
         "movq %r15, 40(%rsp)\n\t"
         "movq %rsp, %rsi\n\t"
         "movl $6, %edx\n\t"
-        "call " GS_ASM_SYM(__gs_enter_blocking_regs) "\n\t"
+        "call " SDR_ASM_SYM(__sdr_enter_blocking_regs) "\n\t"
         "addq $56, %rsp\n\t"
         "ret\n\t"
     );
@@ -2095,7 +2095,7 @@ __attribute__((naked, noinline)) void gc_enter_blocking_capture(void)
 __attribute__((noinline)) void gc_enter_blocking_capture(void)
 {
     jmp_buf regs;
-    GS_SAVE_REGS(regs);
+    SDR_SAVE_REGS(regs);
     gc_enter_blocking(&regs);
 }
 #endif
@@ -2108,19 +2108,19 @@ void gc_leave_blocking(void)
         return;
     }
     __atomic_store_n(&self->state, THR_RUNNING, __ATOMIC_SEQ_CST);
-    if (__builtin_expect(__atomic_load_n(&__gs_gc_stw_requested, __ATOMIC_SEQ_CST) != 0, 0)) {
-        gs_mutex_lock(&_gc_mu);
+    if (__builtin_expect(__atomic_load_n(&__sdr_gc_stw_requested, __ATOMIC_SEQ_CST) != 0, 0)) {
+        sdr_mutex_lock(&_gc_mu);
         if (_stw_in_progress) {
             __atomic_store_n(&self->state, THR_PARKED, __ATOMIC_SEQ_CST);
             if (all_threads_parked_locked()) {
-                gs_cond_signal(&_stw_park_cv);
+                sdr_cond_signal(&_stw_park_cv);
             }
             while (_stw_in_progress) {
-                gs_cond_wait(&_stw_resume_cv, &_gc_mu);
+                sdr_cond_wait(&_stw_resume_cv, &_gc_mu);
             }
             __atomic_store_n(&self->state, THR_RUNNING, __ATOMIC_SEQ_CST);
         }
-        gs_mutex_unlock(&_gc_mu);
+        sdr_mutex_unlock(&_gc_mu);
     }
 }
 
@@ -2134,12 +2134,12 @@ void gc_enter_idle(void)
     }
     self->safepoint_sp = 0;
     __atomic_store_n(&self->state, THR_IDLE, __ATOMIC_SEQ_CST);
-    if (__builtin_expect(__atomic_load_n(&__gs_gc_stw_requested, __ATOMIC_SEQ_CST) != 0, 0)) {
-        gs_mutex_lock(&_gc_mu);
+    if (__builtin_expect(__atomic_load_n(&__sdr_gc_stw_requested, __ATOMIC_SEQ_CST) != 0, 0)) {
+        sdr_mutex_lock(&_gc_mu);
         if (_stw_in_progress && all_threads_parked_locked()) {
-            gs_cond_signal(&_stw_park_cv);
+            sdr_cond_signal(&_stw_park_cv);
         }
-        gs_mutex_unlock(&_gc_mu);
+        sdr_mutex_unlock(&_gc_mu);
     }
 }
 
@@ -2151,12 +2151,12 @@ void gc_leave_idle(void)
     }
     /* Synchronize with _gc_mu so mark_all_roots_locked never observes a waking idle
      * worker as THR_RUNNING before STW finishes. */
-    gs_mutex_lock(&_gc_mu);
+    sdr_mutex_lock(&_gc_mu);
     while (_stw_in_progress) {
-        gs_cond_wait(&_stw_resume_cv, &_gc_mu);
+        sdr_cond_wait(&_stw_resume_cv, &_gc_mu);
     }
     __atomic_store_n(&self->state, THR_RUNNING, __ATOMIC_SEQ_CST);
-    gs_mutex_unlock(&_gc_mu);
+    sdr_mutex_unlock(&_gc_mu);
 }
 
 static inline void remset_append_self(gc_thread_t *self, uintptr_t addr)
@@ -2237,7 +2237,7 @@ static void gc_write_barrier_impl(void *container_ptr, void *slot_ptr, size_t el
 
     /* Slow path (entered at most once per old-gen small object per Minor GC): verify heap membership under `_gc_mu` */
     bool valid_old_heap = false;
-    gs_mutex_lock(&_gc_mu);
+    sdr_mutex_lock(&_gc_mu);
     gc_nursery_t *nurs = find_nursery(addr);
     if (nurs != NULL) {
         uintptr_t hdr_addr = addr - Header_size;
@@ -2262,7 +2262,7 @@ static void gc_write_barrier_impl(void *container_ptr, void *slot_ptr, size_t el
             valid_old_heap = (lo != NULL && lo->marked);
         }
     }
-    gs_mutex_unlock(&_gc_mu);
+    sdr_mutex_unlock(&_gc_mu);
 
     if (!valid_old_heap) {
         return;
@@ -2370,11 +2370,11 @@ static inline void init_payload(
     }
 }
 
-/* Macros so setjmp/GS_SAVE_REGS stays strictly in the caller's stack frame */
+/* Macros so setjmp/SDR_SAVE_REGS stays strictly in the caller's stack frame */
 #define GC_SAVE_REGS_ONCE(self_ptr, regs_buf, regs_saved_lval, sp_val) do { \
     if ((self_ptr) != NULL) {                                               \
         if (!(regs_saved_lval)) {                                           \
-            GS_SAVE_REGS(regs_buf);                                         \
+            SDR_SAVE_REGS(regs_buf);                                         \
             (regs_saved_lval) = true;                                       \
         }                                                                   \
         memcpy(&(self_ptr)->safepoint_regs, &(regs_buf), sizeof(jmp_buf));  \
@@ -2387,9 +2387,9 @@ static inline void init_payload(
         if ((self_ptr) != NULL) {                                                      \
             GC_SAVE_REGS_ONCE((self_ptr), (regs_buf), (regs_saved_lval), (sp_val));    \
             __atomic_store_n(&(self_ptr)->state, THR_PARKED, __ATOMIC_SEQ_CST);        \
-            if (all_threads_parked_locked()) gs_cond_signal(&_stw_park_cv);            \
+            if (all_threads_parked_locked()) sdr_cond_signal(&_stw_park_cv);            \
         }                                                                              \
-        gs_cond_wait(&_stw_resume_cv, &_gc_mu);                                        \
+        sdr_cond_wait(&_stw_resume_cv, &_gc_mu);                                        \
         if ((self_ptr) != NULL) __atomic_store_n(&(self_ptr)->state, THR_RUNNING, __ATOMIC_SEQ_CST); \
     }                                                                                  \
 } while (0)
@@ -2515,7 +2515,7 @@ static void *alloc_large_object(size_t size_bytes, size_t payload_words, bool no
     size_t hdr_offset = (sizeof(gc_large_t) + Header_size + 15u) & ~(size_t)15u;
     size_t map_size = (hdr_offset + payload_words * WORD_SIZE + GC_PAGE_SIZE - 1) & ~(GC_PAGE_SIZE - 1);
 
-    gs_mutex_lock(&_gc_mu);
+    sdr_mutex_lock(&_gc_mu);
     GC_WAIT_STW_LOCKED(self, regs, regs_saved, sp_here);
 
     bool stress_collected = maybe_stress_collect_locked(self, &regs, &regs_saved, sp_here);
@@ -2546,7 +2546,7 @@ static void *alloc_large_object(size_t size_bytes, size_t payload_words, bool no
         drain_large_cache_locked();
         raw = gc_vm_alloc_pages(map_size);
         if (raw == NULL) {
-            gs_mutex_unlock(&_gc_mu);
+            sdr_mutex_unlock(&_gc_mu);
             fprintf(stderr, "GC out of memory allocating large object (%zu bytes)\n", size_bytes);
             abort();
         }
@@ -2583,7 +2583,7 @@ static void *alloc_large_object(size_t size_bytes, size_t payload_words, bool no
 
     _large_total_bytes += map_size;
     _bytes_alloc_since_gc += map_size;
-    gs_mutex_unlock(&_gc_mu);
+    sdr_mutex_unlock(&_gc_mu);
     gc_drain_cleanups_unlocked();
 
     if (from_cache) {
@@ -2605,7 +2605,7 @@ __attribute__((noinline)) static void *alloc_small_slow(
     if (__builtin_expect(
             self != NULL &&
             _gc_stress_interval == 0 &&
-            __atomic_load_n(&__gs_gc_stw_requested, __ATOMIC_RELAXED) == 0,
+            __atomic_load_n(&__sdr_gc_stw_requested, __ATOMIC_RELAXED) == 0,
             1)) {
         gc_page_t *old_p = self->local_pages[b];
         if (old_p != NULL && (old_p->free_cache != 0 || page_refill_free_cache(old_p))) {
@@ -2664,7 +2664,7 @@ __attribute__((noinline)) static void *alloc_small_slow(
     }
 
     for (;;) {
-        gs_mutex_lock(&_gc_mu);
+        sdr_mutex_lock(&_gc_mu);
         GC_WAIT_STW_LOCKED(self, regs, regs_saved, sp_here);
 
         if (self != NULL && self->local_alloc_bytes > 0) {
@@ -2691,7 +2691,7 @@ __attribute__((noinline)) static void *alloc_small_slow(
         }
 
         if (p == NULL) {
-            gs_mutex_unlock(&_gc_mu);
+            sdr_mutex_unlock(&_gc_mu);
             fprintf(stderr, "GC out of memory allocating %zu bytes\n", size_bytes);
             abort();
         }
@@ -2701,7 +2701,7 @@ __attribute__((noinline)) static void *alloc_small_slow(
             if (need_sweep) lazy_sweep_page(p);
             if (__builtin_expect(p->free_cache == 0, 0)) {
                 page_list_push(&_full_pages[b], p, PAGE_LIST_FULL);
-                gs_mutex_unlock(&_gc_mu);
+                sdr_mutex_unlock(&_gc_mu);
                 continue;
             }
             uint64_t fc = p->free_cache;
@@ -2712,7 +2712,7 @@ __attribute__((noinline)) static void *alloc_small_slow(
             size_t slot_idx = (w << 6) + bit;
             header_t *hdr = (header_t *)(p->base + slot_idx * p->slot_size);
             *hdr = make_gc_header(payload_words, noscan, has_mask, ptr_mask);
-            gs_mutex_unlock(&_gc_mu);
+            sdr_mutex_unlock(&_gc_mu);
             gc_drain_cleanups_unlocked();
             void *payload = (void *)(hdr + 1);
             init_payload(payload, payload_words, zero_init, has_mask, ptr_mask);
@@ -2720,7 +2720,7 @@ __attribute__((noinline)) static void *alloc_small_slow(
         }
 
         *slot_page = p;
-        gs_mutex_unlock(&_gc_mu);
+        sdr_mutex_unlock(&_gc_mu);
 
         /* Sweep outside `_gc_mu`! Safe because `p` is privately owned by `self` (THR_RUNNING)
          * and concurrent write barriers on `p` only read immutable `base`/`slot_size`/`mark_bits`. */
@@ -2762,7 +2762,7 @@ __attribute__((noinline)) static void *alloc_nursery_slow(
     if (__builtin_expect(
             self != NULL &&
             self->local_alloc_bytes < GC_NURSERY_DATA_BYTES &&
-            __atomic_load_n(&__gs_gc_stw_requested, __ATOMIC_RELAXED) == 0,
+            __atomic_load_n(&__sdr_gc_stw_requested, __ATOMIC_RELAXED) == 0,
             1)) {
         gc_nursery_t *owned_n = self->nursery;
         if (owned_n != NULL && owned_n->scan_line < GC_NURSERY_LINES &&
@@ -2784,7 +2784,7 @@ __attribute__((noinline)) static void *alloc_nursery_slow(
     bool regs_saved = false;
     uintptr_t sp_here = current_stack_sp();
 
-    gs_mutex_lock(&_gc_mu);
+    sdr_mutex_lock(&_gc_mu);
     GC_WAIT_STW_LOCKED(self, regs, regs_saved, sp_here);
 
     if (self != NULL && self->local_alloc_bytes > 0) {
@@ -2824,7 +2824,7 @@ __attribute__((noinline)) static void *alloc_nursery_slow(
             n = alloc_nursery_locked();
         }
         if (n == NULL) {
-            gs_mutex_unlock(&_gc_mu);
+            sdr_mutex_unlock(&_gc_mu);
             size_t cls = _words_to_class[payload_words + 1];
             return alloc_small_slow(size_bytes, payload_words, cls, noscan, zero_init, has_mask, ptr_mask);
         }
@@ -2841,7 +2841,7 @@ __attribute__((noinline)) static void *alloc_nursery_slow(
     n->alloc_bits[slot >> 6] |= (1ULL << (slot & 63u));
     header_t *hdr = (header_t *)cur;
     *hdr = make_gc_header(payload_words, noscan, has_mask, ptr_mask);
-    gs_mutex_unlock(&_gc_mu);
+    sdr_mutex_unlock(&_gc_mu);
     gc_drain_cleanups_unlocked();
 
     void *payload = (void *)(hdr + 1);
@@ -2868,7 +2868,7 @@ static inline __attribute__((always_inline)) void *gc_alloc_inline(
             !noscan &&
             total_words <= (GC_NURSERY_MAX_BYTES / WORD_SIZE) &&
             self != NULL &&
-            __atomic_load_n(&__gs_gc_stw_requested, __ATOMIC_RELAXED) == 0,
+            __atomic_load_n(&__sdr_gc_stw_requested, __ATOMIC_RELAXED) == 0,
             1)) {
         gc_nursery_t *n = self->nursery;
         if (__builtin_expect(n != NULL, 1)) {
@@ -2894,7 +2894,7 @@ static inline __attribute__((always_inline)) void *gc_alloc_inline(
     size_t b = slab_bucket(cls, noscan);
     if (__builtin_expect(
             self != NULL &&
-            __atomic_load_n(&__gs_gc_stw_requested, __ATOMIC_RELAXED) == 0,
+            __atomic_load_n(&__sdr_gc_stw_requested, __ATOMIC_RELAXED) == 0,
             1)) {
         gc_page_t *p = self->local_pages[b];
         if (__builtin_expect(p != NULL, 1)) {
@@ -3329,13 +3329,13 @@ static inline bool try_mark_ptr_parallel(uintptr_t payload_ptr,
 
 static void pmark_clear_queue_locked(void)
 {
-    gs_mutex_lock(&_pmark_mu);
+    sdr_mutex_lock(&_pmark_mu);
     while (_pmark_head != NULL) {
         pmark_packet_t *pkt = _pmark_head;
         _pmark_head = pkt->next;
         pmark_release_packet_locked(pkt);
     }
-    gs_mutex_unlock(&_pmark_mu);
+    sdr_mutex_unlock(&_pmark_mu);
 }
 
 static void pmark_drain_worker(gc_mark_item_t **stack, size_t *cap)
@@ -3366,13 +3366,13 @@ static void pmark_drain_worker(gc_mark_item_t **stack, size_t *cap)
                     stop = true;
                 }
                 if (stop) {
-                    gs_mutex_lock(&_pmark_mu);
+                    sdr_mutex_lock(&_pmark_mu);
                     if (sp > 0) {
                         pmark_enqueue_items_locked(*stack, sp);
                         sp = 0;
                     }
-                    gs_cond_broadcast(&_pmark_cv);
-                    gs_mutex_unlock(&_pmark_mu);
+                    sdr_cond_broadcast(&_pmark_cv);
+                    sdr_mutex_unlock(&_pmark_mu);
                     goto worker_exit;
                 }
             }
@@ -3380,7 +3380,7 @@ static void pmark_drain_worker(gc_mark_item_t **stack, size_t *cap)
             /* Share shallowest subtrees (bottom of DFS stack) whenever peers are idle */
             if (__builtin_expect(sp >= 16u &&
                                  __atomic_load_n(&_pmark_idle_workers, __ATOMIC_RELAXED) > 0, 0)) {
-                gs_mutex_lock(&_pmark_mu);
+                sdr_mutex_lock(&_pmark_mu);
                 if (_pmark_idle_workers > 0 && sp >= 16u) {
                     size_t share = sp >> 1;
                     if (share > PMARK_PACKET_CAP) share = PMARK_PACKET_CAP;
@@ -3393,9 +3393,9 @@ static void pmark_drain_worker(gc_mark_item_t **stack, size_t *cap)
                         sp -= share;
                         pmark_enqueue_items_locked(*stack + sp, share);
                     }
-                    gs_cond_signal(&_pmark_cv);
+                    sdr_cond_signal(&_pmark_cv);
                 }
-                gs_mutex_unlock(&_pmark_mu);
+                sdr_mutex_unlock(&_pmark_mu);
             }
 
             sp--;
@@ -3444,30 +3444,30 @@ static void pmark_drain_worker(gc_mark_item_t **stack, size_t *cap)
                 __atomic_store_n(&_pmark_slice_stop, 1, __ATOMIC_RELAXED);
             }
             if (__atomic_load_n(&_pmark_slice_stop, __ATOMIC_RELAXED) != 0) {
-                gs_mutex_lock(&_pmark_mu);
-                gs_cond_broadcast(&_pmark_cv);
-                gs_mutex_unlock(&_pmark_mu);
+                sdr_mutex_lock(&_pmark_mu);
+                sdr_cond_broadcast(&_pmark_cv);
+                sdr_mutex_unlock(&_pmark_mu);
                 goto worker_exit;
             }
         }
 
         /* Local stack empty: steal a packet or participate in termination detection */
-        gs_mutex_lock(&_pmark_mu);
+        sdr_mutex_lock(&_pmark_mu);
         while (_pmark_head == NULL && !_pmark_finished &&
                __atomic_load_n(&_pmark_slice_stop, __ATOMIC_RELAXED) == 0) {
             __atomic_fetch_add(&_pmark_idle_workers, 1u, __ATOMIC_RELAXED);
             if (_pmark_idle_workers == _pmark_total_workers) {
                 _pmark_finished = true;
-                gs_cond_broadcast(&_pmark_cv);
+                sdr_cond_broadcast(&_pmark_cv);
                 __atomic_fetch_sub(&_pmark_idle_workers, 1u, __ATOMIC_RELAXED);
                 break;
             }
-            gs_cond_wait(&_pmark_cv, &_pmark_mu);
+            sdr_cond_wait(&_pmark_cv, &_pmark_mu);
             __atomic_fetch_sub(&_pmark_idle_workers, 1u, __ATOMIC_RELAXED);
         }
         if ((_pmark_finished && _pmark_head == NULL) ||
             __atomic_load_n(&_pmark_slice_stop, __ATOMIC_RELAXED) != 0) {
-            gs_mutex_unlock(&_pmark_mu);
+            sdr_mutex_unlock(&_pmark_mu);
             goto worker_exit;
         }
         pmark_packet_t *pkt = _pmark_head;
@@ -3482,7 +3482,7 @@ static void pmark_drain_worker(gc_mark_item_t **stack, size_t *cap)
         memcpy(*stack, pkt->items, pkt->count * sizeof(gc_mark_item_t));
         sp = pkt->count;
         pmark_release_packet_locked(pkt);
-        gs_mutex_unlock(&_pmark_mu);
+        sdr_mutex_unlock(&_pmark_mu);
     }
 
 worker_exit:
@@ -3625,7 +3625,7 @@ static void pmark_drain_worker_minor(gc_mark_item_t **stack, size_t *cap)
         while (sp > 0) {
             if (__builtin_expect(sp >= 16u &&
                                  __atomic_load_n(&_pmark_idle_workers, __ATOMIC_RELAXED) > 0, 0)) {
-                gs_mutex_lock(&_pmark_mu);
+                sdr_mutex_lock(&_pmark_mu);
                 if (_pmark_idle_workers > 0 && sp >= 16u) {
                     size_t share = sp >> 1;
                     if (share > PMARK_PACKET_CAP) share = PMARK_PACKET_CAP;
@@ -3637,9 +3637,9 @@ static void pmark_drain_worker_minor(gc_mark_item_t **stack, size_t *cap)
                         sp -= share;
                         pmark_enqueue_items_locked(*stack + sp, share);
                     }
-                    gs_cond_signal(&_pmark_cv);
+                    sdr_cond_signal(&_pmark_cv);
                 }
-                gs_mutex_unlock(&_pmark_mu);
+                sdr_mutex_unlock(&_pmark_mu);
             }
 
             sp--;
@@ -3682,20 +3682,20 @@ static void pmark_drain_worker_minor(gc_mark_item_t **stack, size_t *cap)
             }
         }
 
-        gs_mutex_lock(&_pmark_mu);
+        sdr_mutex_lock(&_pmark_mu);
         while (_pmark_head == NULL && !_pmark_finished) {
             __atomic_fetch_add(&_pmark_idle_workers, 1u, __ATOMIC_RELAXED);
             if (_pmark_idle_workers == _pmark_total_workers) {
                 _pmark_finished = true;
-                gs_cond_broadcast(&_pmark_cv);
+                sdr_cond_broadcast(&_pmark_cv);
                 __atomic_fetch_sub(&_pmark_idle_workers, 1u, __ATOMIC_RELAXED);
                 break;
             }
-            gs_cond_wait(&_pmark_cv, &_pmark_mu);
+            sdr_cond_wait(&_pmark_cv, &_pmark_mu);
             __atomic_fetch_sub(&_pmark_idle_workers, 1u, __ATOMIC_RELAXED);
         }
         if (_pmark_finished && _pmark_head == NULL) {
-            gs_mutex_unlock(&_pmark_mu);
+            sdr_mutex_unlock(&_pmark_mu);
             pmark_minor_nurs_cache_flush(&nc);
             return;
         }
@@ -3711,7 +3711,7 @@ static void pmark_drain_worker_minor(gc_mark_item_t **stack, size_t *cap)
         memcpy(*stack, pkt->items, pkt->count * sizeof(gc_mark_item_t));
         sp = pkt->count;
         pmark_release_packet_locked(pkt);
-        gs_mutex_unlock(&_pmark_mu);
+        sdr_mutex_unlock(&_pmark_mu);
     }
 }
 
@@ -3728,13 +3728,13 @@ static void *pmark_worker_thread_main(void *arg)
     if (stack == NULL) abort();
 
     for (;;) {
-        gs_mutex_lock(&_pmark_mu);
+        sdr_mutex_lock(&_pmark_mu);
         while (_pmark_epoch == seen_epoch) {
-            gs_cond_wait(&_pmark_start_cv, &_pmark_mu);
+            sdr_cond_wait(&_pmark_start_cv, &_pmark_mu);
         }
         seen_epoch = _pmark_epoch;
         pwork_mode_t mode = _pwork_mode;
-        gs_mutex_unlock(&_pmark_mu);
+        sdr_mutex_unlock(&_pmark_mu);
 
         if (mode == PWORK_MARK) {
             pmark_drain_worker(&stack, &cap);
@@ -3748,12 +3748,12 @@ static void *pmark_worker_thread_main(void *arg)
             pnurs_sweep_worker();
         }
 
-        gs_mutex_lock(&_pmark_mu);
+        sdr_mutex_lock(&_pmark_mu);
         _pmark_workers_done++;
         if (_pmark_workers_done == _pmark_worker_count) {
-            gs_cond_signal(&_pmark_done_cv);
+            sdr_cond_signal(&_pmark_done_cv);
         }
-        gs_mutex_unlock(&_pmark_mu);
+        sdr_mutex_unlock(&_pmark_mu);
     }
     return NULL;
 }
@@ -3765,7 +3765,7 @@ static void pmark_ensure_pool_locked(void)
 
     size_t want = _pmark_configured_threads;
     if (want == 0) {
-        int32_t ncpu = gs_conc_num_cpu();
+        int32_t ncpu = sdr_conc_num_cpu();
         want = (ncpu > 1) ? (size_t)ncpu : 1u;
         if (want > PMARK_MAX_WORKERS) want = PMARK_MAX_WORKERS;
     }
@@ -3777,8 +3777,8 @@ static void pmark_ensure_pool_locked(void)
 
     size_t spawned = 0;
     for (size_t i = 0; i < want - 1u; i++) {
-        gs_thread_t thr;
-        if (gs_thread_create(&thr, pmark_worker_thread_main, NULL, true) == 0) {
+        sdr_thread_t thr;
+        if (sdr_thread_create(&thr, pmark_worker_thread_main, NULL, true) == 0) {
             spawned++;
         }
     }
@@ -3791,9 +3791,9 @@ static bool pmark_run_slice_locked(bool use_workers, uint64_t deadline_ns, size_
     static gc_mark_item_t *collector_stack = NULL;
     static size_t collector_cap = 0;
 
-    gs_mutex_lock(&_pmark_mu);
+    sdr_mutex_lock(&_pmark_mu);
     if (_pmark_head == NULL) {
-        gs_mutex_unlock(&_pmark_mu);
+        sdr_mutex_unlock(&_pmark_mu);
         return true;
     }
     bool spawn = (use_workers && _pmark_worker_count > 0);
@@ -3808,23 +3808,23 @@ static bool pmark_run_slice_locked(bool use_workers, uint64_t deadline_ns, size_
     __atomic_store_n(&_pmark_slice_stop, 0, __ATOMIC_RELAXED);
     if (spawn) {
         _pmark_epoch++;
-        gs_cond_broadcast(&_pmark_start_cv);
+        sdr_cond_broadcast(&_pmark_start_cv);
     }
-    gs_mutex_unlock(&_pmark_mu);
+    sdr_mutex_unlock(&_pmark_mu);
 
     pmark_drain_worker(&collector_stack, &collector_cap);
 
-    gs_mutex_lock(&_pmark_mu);
+    sdr_mutex_lock(&_pmark_mu);
     if (spawn) {
         while (_pmark_workers_done < _pmark_worker_count) {
-            gs_cond_wait(&_pmark_done_cv, &_pmark_mu);
+            sdr_cond_wait(&_pmark_done_cv, &_pmark_mu);
         }
     }
     _pmark_slice_deadline_ns = 0;
     _pmark_slice_obj_limit = 0;
     __atomic_store_n(&_pmark_slice_stop, 0, __ATOMIC_RELAXED);
     bool empty = (_pmark_head == NULL);
-    gs_mutex_unlock(&_pmark_mu);
+    sdr_mutex_unlock(&_pmark_mu);
     return empty;
 }
 
@@ -3838,9 +3838,9 @@ static void pmark_run_parallel_minor_drain_locked(void)
     static gc_mark_item_t *minor_collector_stack = NULL;
     static size_t minor_collector_cap = 0;
 
-    gs_mutex_lock(&_pmark_mu);
+    sdr_mutex_lock(&_pmark_mu);
     if (_pmark_head == NULL) {
-        gs_mutex_unlock(&_pmark_mu);
+        sdr_mutex_unlock(&_pmark_mu);
         return;
     }
     bool spawn = (_pmark_worker_count > 0);
@@ -3852,18 +3852,18 @@ static void pmark_run_parallel_minor_drain_locked(void)
     if (spawn) {
         _parallel_minor_mark_count++;
         _pmark_epoch++;
-        gs_cond_broadcast(&_pmark_start_cv);
+        sdr_cond_broadcast(&_pmark_start_cv);
     }
-    gs_mutex_unlock(&_pmark_mu);
+    sdr_mutex_unlock(&_pmark_mu);
 
     pmark_drain_worker_minor(&minor_collector_stack, &minor_collector_cap);
 
     if (spawn) {
-        gs_mutex_lock(&_pmark_mu);
+        sdr_mutex_lock(&_pmark_mu);
         while (_pmark_workers_done < _pmark_worker_count) {
-            gs_cond_wait(&_pmark_done_cv, &_pmark_mu);
+            sdr_cond_wait(&_pmark_done_cv, &_pmark_mu);
         }
-        gs_mutex_unlock(&_pmark_mu);
+        sdr_mutex_unlock(&_pmark_mu);
     }
 }
 
@@ -3872,13 +3872,13 @@ static void pmark_run_parallel_nursery_work_locked(pwork_mode_t mode)
     if (mode == PWORK_NURSERY_MINOR_SWEEP) {
         _parallel_minor_sweep_count++;
     }
-    gs_mutex_lock(&_pmark_mu);
+    sdr_mutex_lock(&_pmark_mu);
     _pwork_mode = mode;
     _pnurs_cursor = 0;
     _pmark_workers_done = 0;
     _pmark_epoch++;
-    gs_cond_broadcast(&_pmark_start_cv);
-    gs_mutex_unlock(&_pmark_mu);
+    sdr_cond_broadcast(&_pmark_start_cv);
+    sdr_mutex_unlock(&_pmark_mu);
 
     if (mode == PWORK_NURSERY_COUNT) {
         pnurs_count_worker();
@@ -3888,11 +3888,11 @@ static void pmark_run_parallel_nursery_work_locked(pwork_mode_t mode)
         pnurs_sweep_worker();
     }
 
-    gs_mutex_lock(&_pmark_mu);
+    sdr_mutex_lock(&_pmark_mu);
     while (_pmark_workers_done < _pmark_worker_count) {
-        gs_cond_wait(&_pmark_done_cv, &_pmark_mu);
+        sdr_cond_wait(&_pmark_done_cv, &_pmark_mu);
     }
-    gs_mutex_unlock(&_pmark_mu);
+    sdr_mutex_unlock(&_pmark_mu);
 }
 
 static void pmark_run_parallel_nursery_sweep_locked(void)
@@ -3949,9 +3949,9 @@ static void drain_mark_stack(size_t *sp)
 {
     if (__builtin_expect(_pmark_parallel_active, 0)) {
         if (*sp > 0) {
-            gs_mutex_lock(&_pmark_mu);
+            sdr_mutex_lock(&_pmark_mu);
             pmark_enqueue_items_locked(_mark_stack, *sp);
-            gs_mutex_unlock(&_pmark_mu);
+            sdr_mutex_unlock(&_pmark_mu);
             *sp = 0;
         }
         return;
@@ -4252,16 +4252,16 @@ static void mark_scoped_ptr_arrays(gc_scoped_ptr_array *array, bool is_major)
     }
 }
 
-static void mark_scanned_regions(gs_scanned_region_t *region, bool is_major)
+static void mark_scanned_regions(sdr_scanned_region_t *region, bool is_major)
 {
     for (; region != NULL; region = region->next) {
         size_t sp = 0;
-        for (gs_scanned_region_slab *slab = region->head; slab != NULL; slab = slab->next) {
+        for (sdr_scanned_region_slab *slab = region->head; slab != NULL; slab = slab->next) {
             size_t cursor = is_major ? 0 : slab->scanned_used;
             while (cursor < slab->used) {
                 uint64_t header = slab->words[cursor++];
                 size_t words = header & UINT64_C(255);
-                uint64_t mask = header >> GS_REGION_MASK_SHIFT;
+                uint64_t mask = header >> SDR_REGION_MASK_SHIFT;
                 while (mask != 0) {
                     unsigned word = (unsigned)__builtin_ctzll(mask);
                     uintptr_t pointer = (uintptr_t)slab->words[cursor + word];
@@ -4279,7 +4279,7 @@ static void mark_scanned_regions(gs_scanned_region_t *region, bool is_major)
     }
 }
 
-static void gs_scanned_region_trim(size_t keep);
+static void sdr_scanned_region_trim(size_t keep);
 
 static size_t gc_budget_add(size_t a, size_t b)
 {
@@ -4493,14 +4493,14 @@ static void verify_old_object_locked(uintptr_t hdr_addr, size_t large_words, con
 }
 
 static void verify_scanned_region_slab_range_locked(
-    const gs_scanned_region_t *region, const gs_scanned_region_slab *slab, size_t limit)
+    const sdr_scanned_region_t *region, const sdr_scanned_region_slab *slab, size_t limit)
 {
     size_t cursor = 0;
     const char *target_region = NULL;
     while (cursor < limit) {
         uint64_t header = slab->words[cursor++];
         size_t words = header & UINT64_C(255);
-        uint64_t full_mask = header >> GS_REGION_MASK_SHIFT;
+        uint64_t full_mask = header >> SDR_REGION_MASK_SHIFT;
         uint64_t mask = full_mask;
         while (mask != 0) {
             unsigned word = (unsigned)__builtin_ctzll(mask);
@@ -4634,9 +4634,9 @@ static void verify_write_barriers_locked(void)
             }
         }
 
-        for (gs_scanned_region_t *region = t->scanned_regions; region != NULL; region = region->next) {
+        for (sdr_scanned_region_t *region = t->scanned_regions; region != NULL; region = region->next) {
             bool past_boundary = false;
-            for (gs_scanned_region_slab *slab = region->head; slab != NULL; slab = slab->next) {
+            for (sdr_scanned_region_slab *slab = region->head; slab != NULL; slab = slab->next) {
                 size_t limit = past_boundary ? slab->used : slab->scanned_used;
                 if (limit > 0) {
                     verify_scanned_region_slab_range_locked(region, slab, limit);
@@ -5033,7 +5033,7 @@ static inline void gc_resume_mutators_locked(gc_thread_t *collector, uint64_t st
         if (is_major) _stw_major_ns += dt;
         else _stw_minor_ns += dt;
         if (__builtin_expect(_gc_stats_pauses && dt >= 8000000ULL, 0)) {
-            fprintf(stderr, "[geisha-gc-pause] kind=%s ms=%.2f live_mb=%.1f alloc_mb=%.1f inc_slices=%zu\n",
+            fprintf(stderr, "[sidra-gc-pause] kind=%s ms=%.2f live_mb=%.1f alloc_mb=%.1f inc_slices=%zu\n",
                     pause_kind, (double)dt / 1e6,
                     (double)_last_live_bytes / (1024.0 * 1024.0),
                     (double)_inc_alloc_bytes_in_cycle / (1024.0 * 1024.0),
@@ -5043,9 +5043,9 @@ static inline void gc_resume_mutators_locked(gc_thread_t *collector, uint64_t st
     if (collector != NULL) {
         __atomic_store_n(&collector->state, THR_RUNNING, __ATOMIC_SEQ_CST);
     }
-    __atomic_store_n(&__gs_gc_stw_requested, 0, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&__sdr_gc_stw_requested, 0, __ATOMIC_SEQ_CST);
     _stw_in_progress = false;
-    gs_cond_broadcast(&_stw_resume_cv);
+    sdr_cond_broadcast(&_stw_resume_cv);
 }
 
 static void gc_collect_locked(gc_thread_t *collector, bool force_major)
@@ -5062,14 +5062,14 @@ static void gc_collect_locked(gc_thread_t *collector, bool force_major)
 
     _stw_in_progress = true;
     _large_ranges_ready = false;
-    __atomic_store_n(&__gs_gc_stw_requested, 1, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&__sdr_gc_stw_requested, 1, __ATOMIC_SEQ_CST);
 
     if (collector != NULL) {
         __atomic_store_n(&collector->state, THR_PARKED, __ATOMIC_SEQ_CST);
     }
 
     while (!all_threads_parked_locked()) {
-        gs_cond_wait(&_stw_park_cv, &_gc_mu);
+        sdr_cond_wait(&_stw_park_cv, &_gc_mu);
     }
     uint64_t t_after_park = _gc_stats_verbose ? gc_monotonic_ns() : 0u;
     if (_gc_stats_verbose) _stw_park_ns += t_after_park - stw_start_ns;
@@ -5086,7 +5086,7 @@ static void gc_collect_locked(gc_thread_t *collector, bool force_major)
         }
         scoped_live_bytes = gc_budget_add(scoped_live_bytes, t->scoped_ptr_bytes);
         scoped_live_bytes = gc_budget_add(scoped_live_bytes,
-                                         t->scanned_region_slabs * sizeof(gs_scanned_region_slab));
+                                         t->scanned_region_slabs * sizeof(sdr_scanned_region_slab));
     }
 
     _alloc_bytes_since_major = gc_budget_add(_alloc_bytes_since_major, alloc_before_gc);
@@ -5160,7 +5160,7 @@ static void gc_collect_locked(gc_thread_t *collector, bool force_major)
             uint64_t t_after_remark_pmark = _gc_stats_verbose ? gc_monotonic_ns() : 0u;
             if (_gc_stats_verbose) _stw_pmark_ns += t_after_remark_pmark - t_after_remark_roots;
             if (__builtin_expect(_gc_stats_pauses, 0)) {
-                fprintf(stderr, "[geisha-gc-remark] roots=%.2fms pmark=%.2fms finish_now=%d\n",
+                fprintf(stderr, "[sidra-gc-remark] roots=%.2fms pmark=%.2fms finish_now=%d\n",
                         (double)(t_after_remark_roots - t_before_remark_roots) / 1e6,
                         (double)(t_after_remark_pmark - t_after_remark_roots) / 1e6,
                         finish_now ? 1 : 0);
@@ -5316,13 +5316,13 @@ static void gc_collect_locked(gc_thread_t *collector, bool force_major)
     /* 3b. Incremental Major Mark Initial Slice vs Synchronous Parallel Major/Minor Mark */
     if (use_incremental) {
         /* Enqueue pinned/root-reachable concurrent containers into `_pmark_head` */
-        gs_conc_mark_roots();
+        sdr_conc_mark_roots();
         _pmark_parallel_active = false;
 
         bool done = false;
-        gs_mutex_lock(&_pmark_mu);
+        sdr_mutex_lock(&_pmark_mu);
         done = (_pmark_head == NULL);
-        gs_mutex_unlock(&_pmark_mu);
+        sdr_mutex_unlock(&_pmark_mu);
 
         if (!done) {
             uint64_t deadline = (_inc_slice_us > 0u) ? (stw_start_ns + _inc_slice_us * 1000ULL) : 0u;
@@ -5360,11 +5360,11 @@ phase_conc_and_sweep:;
     uint64_t t_before_conc = _gc_stats_verbose ? gc_monotonic_ns() : 0u;
 
     /* 4. Trace values held inside active/reachable Tasks, Channels, MVars, and Actors */
-    gs_conc_mark_roots();
+    sdr_conc_mark_roots();
     _gc_minor_in_progress = false;
 
     /* 5. Reclaim unreachable synchronization handles */
-    gs_conc_sweep_unreachable();
+    sdr_conc_sweep_unreachable();
     uint64_t t_after_conc = _gc_stats_verbose ? gc_monotonic_ns() : 0u;
     if (_gc_stats_verbose) _stw_conc_ns += t_after_conc - t_before_conc;
 
@@ -5817,7 +5817,7 @@ phase_conc_and_sweep:;
     uint64_t t_after_large = _gc_stats_verbose ? gc_monotonic_ns() : 0u;
     if (_gc_stats_verbose) _stw_large_ns += t_after_large - t_after_nursery;
     if (__builtin_expect(_gc_stats_pauses && is_major && (t_after_large - t_before_conc) >= 8000000ULL, 0)) {
-        fprintf(stderr, "[geisha-gc-sweep] slab=%.2fms nurs=%.2fms large=%.2fms\n",
+        fprintf(stderr, "[sidra-gc-sweep] slab=%.2fms nurs=%.2fms large=%.2fms\n",
                 (double)(t_after_slab - t_after_conc) / 1e6,
                 (double)(t_after_nursery - t_after_slab) / 1e6,
                 (double)(t_after_large - t_after_nursery) / 1e6);
@@ -5864,9 +5864,9 @@ phase_conc_and_sweep:;
         /* Keep free nursery cache bounded under memory pressure */
         _free_nursery_limit = (_soft_mem_limit_bytes > 0) ? 0u : (thr_scale * 4u);
         drain_free_nurseries_locked(_soft_mem_limit_bytes > 0 ? 0u : thr_scale * 2u);
-        size_t region_keep = dynamic_cache_cap / sizeof(gs_scanned_region_slab);
-        if (region_keep > GS_REGION_POOL_LIMIT) region_keep = GS_REGION_POOL_LIMIT;
-        gs_scanned_region_trim(region_keep);
+        size_t region_keep = dynamic_cache_cap / sizeof(sdr_scanned_region_slab);
+        if (region_keep > SDR_REGION_POOL_LIMIT) region_keep = SDR_REGION_POOL_LIMIT;
+        sdr_scanned_region_trim(region_keep);
         _major_collections++;
         _consecutive_minors = 0;
         _last_major_live_bytes = effective_live;
@@ -5965,9 +5965,9 @@ void gc_collect_major(void)
     gc_thread_t *self = _tls_thread;
     jmp_buf regs;
     uintptr_t sp_here = current_stack_sp();
-    GS_SAVE_REGS(regs);
+    SDR_SAVE_REGS(regs);
 
-    gs_mutex_lock(&_gc_mu);
+    sdr_mutex_lock(&_gc_mu);
     if (self != NULL) {
         memcpy(&self->safepoint_regs, &regs, sizeof(jmp_buf));
         self->safepoint_sp = sp_here;
@@ -5976,22 +5976,22 @@ void gc_collect_major(void)
      * park. Join its safepoint instead of starting a second STW epoch. */
     if (_stw_in_progress && self != NULL) {
         __atomic_store_n(&self->state, THR_PARKED, __ATOMIC_SEQ_CST);
-        if (all_threads_parked_locked()) gs_cond_signal(&_stw_park_cv);
+        if (all_threads_parked_locked()) sdr_cond_signal(&_stw_park_cv);
     }
     while (_stw_in_progress) {
-        gs_cond_wait(&_stw_resume_cv, &_gc_mu);
+        sdr_cond_wait(&_stw_resume_cv, &_gc_mu);
     }
     gc_collect_locked(self, true);
-    gs_mutex_unlock(&_gc_mu);
+    sdr_mutex_unlock(&_gc_mu);
     gc_drain_cleanups_unlocked();
 }
 
-void geisha_rt_init(void)
+void sidra_rt_init(void)
 {
     init_size_tables();
     size_t minor_b = 0, major_b = 0;
     compute_default_thresholds(131072u, &minor_b, &major_b);
-    gs_mutex_lock(&_gc_mu);
+    sdr_mutex_lock(&_gc_mu);
     if (!_gc_heap_inited) {
         if (!_thresholds_custom) {
             _init_threshold_bytes = minor_b;
@@ -6000,7 +6000,7 @@ void geisha_rt_init(void)
         }
         if (_chunks_head == NULL) {
             if (!alloc_chunk_locked()) {
-                gs_mutex_unlock(&_gc_mu);
+                sdr_mutex_unlock(&_gc_mu);
                 fprintf(stderr, "GC initial chunk allocation failed\n");
                 abort();
             }
@@ -6008,10 +6008,10 @@ void geisha_rt_init(void)
         __atomic_store_n(&_generational_enabled, true, __ATOMIC_RELEASE);
         _gc_heap_inited = true;
     }
-    gs_mutex_unlock(&_gc_mu);
+    sdr_mutex_unlock(&_gc_mu);
 }
 
-static void GS_TLS_DTOR_CC host_thread_destructor(void *ptr)
+static void SDR_TLS_DTOR_CC host_thread_destructor(void *ptr)
 {
     gc_thread_t *thr = (gc_thread_t *)ptr;
     if (thr != NULL) {
@@ -6024,7 +6024,7 @@ static bool _host_thr_key_valid = false;
 
 static void init_host_thr_key(void)
 {
-    _host_thr_key_valid = gs_tls_key_create(&_host_thr_key, host_thread_destructor);
+    _host_thr_key_valid = sdr_tls_key_create(&_host_thr_key, host_thread_destructor);
 }
 
 int64_t gc_host_enter(void *stack_anchor)
@@ -6033,19 +6033,19 @@ int64_t gc_host_enter(void *stack_anchor)
     if (__builtin_expect(self != NULL, 1)) {
         int32_t prev = __atomic_load_n(&self->state, __ATOMIC_ACQUIRE);
         if (prev == THR_IDLE) {
-            if (__builtin_expect(__atomic_load_n(&__gs_gc_stw_requested, __ATOMIC_SEQ_CST) != 0, 0)) {
-                gs_mutex_lock(&_gc_mu);
+            if (__builtin_expect(__atomic_load_n(&__sdr_gc_stw_requested, __ATOMIC_SEQ_CST) != 0, 0)) {
+                sdr_mutex_lock(&_gc_mu);
                 while (_stw_in_progress) {
-                    gs_cond_wait(&_stw_resume_cv, &_gc_mu);
+                    sdr_cond_wait(&_stw_resume_cv, &_gc_mu);
                 }
                 self->root_start = (uintptr_t)stack_anchor;
                 __atomic_store_n(&self->state, THR_RUNNING, __ATOMIC_SEQ_CST);
-                gs_mutex_unlock(&_gc_mu);
+                sdr_mutex_unlock(&_gc_mu);
                 return 3;
             }
             self->root_start = (uintptr_t)stack_anchor;
             __atomic_store_n(&self->state, THR_RUNNING, __ATOMIC_SEQ_CST);
-            if (__builtin_expect(__atomic_load_n(&__gs_gc_stw_requested, __ATOMIC_SEQ_CST) != 0, 0)) {
+            if (__builtin_expect(__atomic_load_n(&__sdr_gc_stw_requested, __ATOMIC_SEQ_CST) != 0, 0)) {
                 gc_safepoint_slow();
             }
             return 3;
@@ -6056,10 +6056,10 @@ int64_t gc_host_enter(void *stack_anchor)
         }
         return 1;
     }
-    gs_once_run(&_host_key_once, init_host_thr_key);
-    geisha_rt_init();
+    sdr_once_run(&_host_key_once, init_host_thr_key);
+    sidra_rt_init();
     gc_thread_attach(stack_anchor);
-    if (!_host_thr_key_valid || !gs_tls_set(_host_thr_key, _tls_thread)) {
+    if (!_host_thr_key_valid || !sdr_tls_set(_host_thr_key, _tls_thread)) {
         /* Cannot register thread-exit destructor: return token 0 so gc_host_leave detaches immediately. */
         return 0;
     }
@@ -6074,12 +6074,12 @@ void gc_host_leave(int64_t token)
             self->root_start = 0;
             self->safepoint_sp = 0;
             __atomic_store_n(&self->state, THR_IDLE, __ATOMIC_SEQ_CST);
-            if (__builtin_expect(__atomic_load_n(&__gs_gc_stw_requested, __ATOMIC_ACQUIRE) != 0, 0)) {
-                gs_mutex_lock(&_gc_mu);
+            if (__builtin_expect(__atomic_load_n(&__sdr_gc_stw_requested, __ATOMIC_ACQUIRE) != 0, 0)) {
+                sdr_mutex_lock(&_gc_mu);
                 if (_stw_in_progress && all_threads_parked_locked()) {
-                    gs_cond_signal(&_stw_park_cv);
+                    sdr_cond_signal(&_stw_park_cv);
                 }
-                gs_mutex_unlock(&_gc_mu);
+                sdr_mutex_unlock(&_gc_mu);
             }
         }
     } else if (token == 0) {
@@ -6103,15 +6103,15 @@ static inline uint32_t _gc_handle_next_gen(uint32_t gen)
 int64_t gc_handle_new(void *obj)
 {
     if (obj == NULL) return 0;
-    gs_mutex_lock(&_gc_mu);
+    sdr_mutex_lock(&_gc_mu);
     size_t idx = 0;
     if (_handle_free_len > 0) {
         idx = _handle_free[--_handle_free_len];
     } else {
         size_t next = _handle_used + 1;
         if (next > 0xFFFFFFFFu) {
-            gs_mutex_unlock(&_gc_mu);
-            fprintf(stderr, "Geisha runtime error: GCHandle table exhausted\n");
+            sdr_mutex_unlock(&_gc_mu);
+            fprintf(stderr, "Sidra runtime error: GCHandle table exhausted\n");
             abort();
         }
         if (next >= _handle_cap) {
@@ -6120,13 +6120,13 @@ int64_t gc_handle_new(void *obj)
             while (ncap <= next) ncap *= 2u;
             void **ns = (void **)realloc(_handle_slots, ncap * sizeof(void *));
             if (ns == NULL) {
-                gs_mutex_unlock(&_gc_mu);
+                sdr_mutex_unlock(&_gc_mu);
                 abort();
             }
             _handle_slots = ns;
             uint32_t *ng = (uint32_t *)realloc(_handle_gens, ncap * sizeof(uint32_t));
             if (ng == NULL) {
-                gs_mutex_unlock(&_gc_mu);
+                sdr_mutex_unlock(&_gc_mu);
                 abort();
             }
             _handle_gens = ng;
@@ -6145,7 +6145,7 @@ int64_t gc_handle_new(void *obj)
         _handle_gens[idx] = gen;
     }
     _handle_slots[idx] = obj;
-    gs_mutex_unlock(&_gc_mu);
+    sdr_mutex_unlock(&_gc_mu);
     return (int64_t)(((uint64_t)gen << 32) | (uint64_t)(uint32_t)idx);
 }
 
@@ -6155,12 +6155,12 @@ void *gc_handle_try_get(int64_t handle)
     uint32_t idx = (uint32_t)((uint64_t)handle & 0xFFFFFFFFu);
     uint32_t gen = (uint32_t)((uint64_t)handle >> 32);
     if (idx == 0u || gen == 0u) return NULL;
-    gs_mutex_lock(&_gc_mu);
+    sdr_mutex_lock(&_gc_mu);
     void *res = NULL;
     if ((size_t)idx <= _handle_used && _handle_gens[idx] == gen) {
         res = _handle_slots[idx];
     }
-    gs_mutex_unlock(&_gc_mu);
+    sdr_mutex_unlock(&_gc_mu);
     return res;
 }
 
@@ -6172,12 +6172,12 @@ int32_t gc_handle_is_valid(int64_t handle)
 void *gc_handle_get(int64_t handle)
 {
     if (handle <= 0) {
-        fprintf(stderr, "Geisha runtime error: dereferenced invalid/null GCHandle (%lld)\n", (long long)handle);
+        fprintf(stderr, "Sidra runtime error: dereferenced invalid/null GCHandle (%lld)\n", (long long)handle);
         abort();
     }
     uint32_t idx = (uint32_t)((uint64_t)handle & 0xFFFFFFFFu);
     uint32_t gen = (uint32_t)((uint64_t)handle >> 32);
-    gs_mutex_lock(&_gc_mu);
+    sdr_mutex_lock(&_gc_mu);
     void *res = NULL;
     uint32_t cur_gen = 0u;
     if (idx > 0u && (size_t)idx <= _handle_used) {
@@ -6186,10 +6186,10 @@ void *gc_handle_get(int64_t handle)
             res = _handle_slots[idx];
         }
     }
-    gs_mutex_unlock(&_gc_mu);
+    sdr_mutex_unlock(&_gc_mu);
     if (res == NULL) {
         fprintf(stderr,
-                "Geisha runtime error: use-after-free or invalid GCHandle (slot=%u, gen=%u, live_gen=%u)\n",
+                "Sidra runtime error: use-after-free or invalid GCHandle (slot=%u, gen=%u, live_gen=%u)\n",
                 idx, gen, cur_gen);
         abort();
     }
@@ -6200,12 +6200,12 @@ void gc_handle_free(int64_t handle)
 {
     if (handle == 0) return;
     if (handle < 0) {
-        fprintf(stderr, "Geisha runtime error: freed invalid GCHandle (%lld)\n", (long long)handle);
+        fprintf(stderr, "Sidra runtime error: freed invalid GCHandle (%lld)\n", (long long)handle);
         abort();
     }
     uint32_t idx = (uint32_t)((uint64_t)handle & 0xFFFFFFFFu);
     uint32_t gen = (uint32_t)((uint64_t)handle >> 32);
-    gs_mutex_lock(&_gc_mu);
+    sdr_mutex_lock(&_gc_mu);
     uint32_t cur_gen = 0u;
     bool valid = false;
     if (idx > 0u && (size_t)idx <= _handle_used) {
@@ -6218,7 +6218,7 @@ void gc_handle_free(int64_t handle)
                 size_t ncap = (_handle_free_cap == 0) ? 64u : (_handle_free_cap * 2u);
                 size_t *nf = (size_t *)realloc(_handle_free, ncap * sizeof(size_t));
                 if (nf == NULL) {
-                    gs_mutex_unlock(&_gc_mu);
+                    sdr_mutex_unlock(&_gc_mu);
                     abort();
                 }
                 _handle_free = nf;
@@ -6227,10 +6227,10 @@ void gc_handle_free(int64_t handle)
             _handle_free[_handle_free_len++] = (size_t)idx;
         }
     }
-    gs_mutex_unlock(&_gc_mu);
+    sdr_mutex_unlock(&_gc_mu);
     if (!valid) {
         fprintf(stderr,
-                "Geisha runtime error: double-free or invalid GCHandle (slot=%u, gen=%u, live_gen=%u)\n",
+                "Sidra runtime error: double-free or invalid GCHandle (slot=%u, gen=%u, live_gen=%u)\n",
                 idx, gen, cur_gen);
         abort();
     }
@@ -6240,27 +6240,27 @@ void gc_set_thresholds(size_t minor_bytes, size_t major_bytes)
 {
     if (minor_bytes < 64u * 1024u) minor_bytes = 64u * 1024u;
     if (major_bytes < minor_bytes * 2u) major_bytes = minor_bytes * 2u;
-    gs_mutex_lock(&_gc_mu);
+    sdr_mutex_lock(&_gc_mu);
     _init_threshold_bytes = minor_bytes;
     if (!_inc_mark_active || minor_bytes < _gc_threshold_bytes) {
         _gc_threshold_bytes = minor_bytes;
     }
     _major_threshold_bytes = major_bytes;
     _thresholds_custom = true;
-    gs_mutex_unlock(&_gc_mu);
+    sdr_mutex_unlock(&_gc_mu);
 }
 
 void gc_set_percent(size_t gc_percent)
 {
     if (gc_percent > 10000u) gc_percent = 10000u;
-    gs_mutex_lock(&_gc_mu);
+    sdr_mutex_lock(&_gc_mu);
     _gc_percent = gc_percent;
-    gs_mutex_unlock(&_gc_mu);
+    sdr_mutex_unlock(&_gc_mu);
 }
 
 void gc_set_mem_limit(size_t soft_limit_bytes)
 {
-    gs_mutex_lock(&_gc_mu);
+    sdr_mutex_lock(&_gc_mu);
     _soft_mem_limit_bytes = soft_limit_bytes;
     if (soft_limit_bytes == 0) {
         _large_cache_limit_bytes = LARGE_CACHE_DEFAULT_TOTAL_BYTES;
@@ -6276,16 +6276,16 @@ void gc_set_mem_limit(size_t soft_limit_bytes)
             drain_large_cache_locked();
         }
     }
-    gs_mutex_unlock(&_gc_mu);
+    sdr_mutex_unlock(&_gc_mu);
 }
 
-static void gs_region_trim(void);
+static void sdr_region_trim(void);
 
 void gc_trim(void)
 {
-    geisha_rt_init();
+    sidra_rt_init();
     gc_collect_major();
-    gs_mutex_lock(&_gc_mu);
+    sdr_mutex_lock(&_gc_mu);
     /* Eagerly sweep any lazy-deferred nurseries so madvise returns dead pages to OS immediately.
      * Guard against an incremental cycle started by user cleanup callbacks during gc_collect_major();
      * never overwrite `_last_live_bytes` here (completed collections already publish exact totals). */
@@ -6309,10 +6309,10 @@ void gc_trim(void)
     for (gc_page_t *p = _free_pages; p != NULL; p = p->next) {
         release_page_memory((void *)p->base, GC_PAGE_SIZE);
     }
-    gs_mutex_unlock(&_gc_mu);
+    sdr_mutex_unlock(&_gc_mu);
     gc_drain_cleanups_unlocked();
-    gs_region_trim();
-    gs_scanned_region_trim(0);
+    sdr_region_trim();
+    sdr_scanned_region_trim(0);
 }
 
 /* ============================================================================
@@ -6326,7 +6326,7 @@ int64_t gc_cleanup_register(void *owner, gc_cleanup_fn fn, void *arg, size_t ext
     if (e == NULL) abort();
 
     bool trigger_gc = false;
-    gs_mutex_lock(&_gc_mu);
+    sdr_mutex_lock(&_gc_mu);
     int64_t tok = _cleanup_next_token++;
     e->token = tok;
     e->owner = owner;
@@ -6344,7 +6344,7 @@ int64_t gc_cleanup_register(void *owner, gc_cleanup_fn fn, void *arg, size_t ext
     if (_bytes_alloc_since_gc >= _gc_threshold_bytes && !_stw_in_progress) {
         trigger_gc = true;
     }
-    gs_mutex_unlock(&_gc_mu);
+    sdr_mutex_unlock(&_gc_mu);
 
     if (trigger_gc) {
         volatile void *keep_owner = owner;
@@ -6358,7 +6358,7 @@ bool gc_cleanup_cancel(int64_t token)
 {
     if (token <= 0) return false;
     gc_cleanup_entry_t *found = NULL;
-    gs_mutex_lock(&_gc_mu);
+    sdr_mutex_lock(&_gc_mu);
     for (gc_cleanup_entry_t *e = _cleanup_active_head; e != NULL; e = e->next) {
         if (e->token == token) {
             if (e->prev != NULL) e->prev->next = e->next;
@@ -6373,7 +6373,7 @@ bool gc_cleanup_cancel(int64_t token)
             break;
         }
     }
-    gs_mutex_unlock(&_gc_mu);
+    sdr_mutex_unlock(&_gc_mu);
     if (found != NULL) {
         free(found);
         return true;
@@ -6383,9 +6383,9 @@ bool gc_cleanup_cancel(int64_t token)
 
 size_t gc_external_live_bytes(void)
 {
-    gs_mutex_lock(&_gc_mu);
+    sdr_mutex_lock(&_gc_mu);
     size_t v = _external_bytes_live;
-    gs_mutex_unlock(&_gc_mu);
+    sdr_mutex_unlock(&_gc_mu);
     return v;
 }
 
@@ -6409,10 +6409,10 @@ void *gc_foreign_ptr_alloc(int64_t size_bytes)
 {
     if (size_bytes <= 0) size_bytes = 1;
     size_t n = ((size_t)size_bytes + 63u) & ~(size_t)63u;
-    void *raw = gs_aligned_alloc64(n);
+    void *raw = sdr_aligned_alloc64(n);
     if (raw == NULL) abort();
     memset(raw, 0, n);
-    return gc_foreign_ptr_new(raw, gs_aligned_free, n);
+    return gc_foreign_ptr_new(raw, sdr_aligned_free, n);
 }
 
 void *gc_foreign_ptr_get(void *fp_void)
@@ -6423,22 +6423,22 @@ void *gc_foreign_ptr_get(void *fp_void)
 }
 
 /* Compiler-owned atomic storage. Only the compiler may free it. */
-void *gs_scoped_alloc(int64_t bytes)
+void *sdr_scoped_alloc(int64_t bytes)
 {
     void *memory = malloc(bytes > 0 ? (size_t)bytes : 1u);
     if (memory == NULL) {
-        fprintf(stderr, "Geisha scoped allocation failed\n");
+        fprintf(stderr, "Sidra scoped allocation failed\n");
         abort();
     }
     return memory;
 }
 
-void gs_scoped_free(void *memory)
+void sdr_scoped_free(void *memory)
 {
     free(memory);
 }
 
-void *gs_scoped_ptr_alloc(int64_t length, int64_t stride,
+void *sdr_scoped_ptr_alloc(int64_t length, int64_t stride,
                           const uint32_t *offsets, int64_t slot_count)
 {
     gc_thread_t *self = _tls_thread;
@@ -6446,13 +6446,13 @@ void *gs_scoped_ptr_alloc(int64_t length, int64_t stride,
     if (self == NULL || length < 0 || stride < (int64_t)sizeof(uintptr_t) ||
         slot_count <= 0 || (offsets == NULL && slot_count != 1) ||
         (uint64_t)length > (SIZE_MAX - prefix - sizeof(uint64_t)) / (uint64_t)stride) {
-        fprintf(stderr, "Invalid Geisha scoped pointer array allocation\n");
+        fprintf(stderr, "Invalid Sidra scoped pointer array allocation\n");
         abort();
     }
     size_t bytes = (size_t)length * (size_t)stride + sizeof(uint64_t);
     gc_scoped_ptr_array *array = calloc(1, prefix + bytes);
     if (array == NULL) {
-        fprintf(stderr, "Geisha scoped pointer array allocation failed\n");
+        fprintf(stderr, "Sidra scoped pointer array allocation failed\n");
         abort();
     }
     array->offsets = offsets;
@@ -6470,12 +6470,12 @@ void *gs_scoped_ptr_alloc(int64_t length, int64_t stride,
     return array->payload;
 }
 
-void gs_scoped_ptr_free(void *memory)
+void sdr_scoped_ptr_free(void *memory)
 {
     if (memory == NULL) return;
     gc_thread_t *self = _tls_thread;
     if (self == NULL) {
-        fprintf(stderr, "Invalid Geisha scoped pointer array free outside GC thread\n");
+        fprintf(stderr, "Invalid Sidra scoped pointer array free outside GC thread\n");
         abort();
     }
     gc_scoped_ptr_array *array =
@@ -6487,19 +6487,19 @@ void gs_scoped_ptr_free(void *memory)
 }
 
 /* Keep the NoScan pool and its allocation path independent of GC roots. */
-static gs_mutex_t region_pool_mu = GS_MUTEX_INIT;
-static gs_region_slab *region_pool;
+static sdr_mutex_t region_pool_mu = SDR_MUTEX_INIT;
+static sdr_region_slab *region_pool;
 static size_t region_pool_count;
 
-static gs_region_slab *gs_region_grow(gs_region_t *region)
+static sdr_region_slab *sdr_region_grow(sdr_region_t *region)
 {
-    gs_mutex_lock(&region_pool_mu);
-    gs_region_slab *slab = region_pool;
+    sdr_mutex_lock(&region_pool_mu);
+    sdr_region_slab *slab = region_pool;
     if (slab) {
         region_pool = slab->next;
         --region_pool_count;
     }
-    gs_mutex_unlock(&region_pool_mu);
+    sdr_mutex_unlock(&region_pool_mu);
     if (!slab) {
         slab = malloc(sizeof(*slab));
         if (!slab) abort();
@@ -6511,36 +6511,36 @@ static gs_region_slab *gs_region_grow(gs_region_t *region)
     return slab;
 }
 
-void *gs_region_alloc(gs_region_t *region, int64_t bytes)
+void *sdr_region_alloc(sdr_region_t *region, int64_t bytes)
 {
-    if (bytes <= 0 || bytes > GS_REGION_WORDS * 8) abort();
+    if (bytes <= 0 || bytes > SDR_REGION_WORDS * 8) abort();
     size_t words = ((size_t)bytes + 7) / 8;
-    gs_region_slab *slab = region->head;
-    if (!slab || words > GS_REGION_WORDS - slab->used) slab = gs_region_grow(region);
+    sdr_region_slab *slab = region->head;
+    if (!slab || words > SDR_REGION_WORDS - slab->used) slab = sdr_region_grow(region);
     uint64_t *result = &slab->words[slab->used];
     slab->used += words;
     return result;
 }
 
-static void gs_region_free_slabs(gs_region_slab *slab)
+static void sdr_region_free_slabs(sdr_region_slab *slab)
 {
     while (slab) {
-        gs_region_slab *next = slab->next;
+        sdr_region_slab *next = slab->next;
         free(slab);
         slab = next;
     }
 }
 
-void gs_region_release(gs_region_t *region)
+void sdr_region_release(sdr_region_t *region)
 {
-    gs_region_slab *head = region->head;
+    sdr_region_slab *head = region->head;
     if (!head) return;
 
-    gs_region_slab *excess = head;
-    gs_mutex_lock(&region_pool_mu);
-    size_t available = GS_REGION_POOL_LIMIT - region_pool_count;
+    sdr_region_slab *excess = head;
+    sdr_mutex_lock(&region_pool_mu);
+    size_t available = SDR_REGION_POOL_LIMIT - region_pool_count;
     if (available > 0) {
-        gs_region_slab *last = head;
+        sdr_region_slab *last = head;
         size_t kept = 1;
         while (kept < available && last != region->tail) {
             last = last->next;
@@ -6551,34 +6551,34 @@ void gs_region_release(gs_region_t *region)
         region_pool = head;
         region_pool_count += kept;
     }
-    gs_mutex_unlock(&region_pool_mu);
+    sdr_mutex_unlock(&region_pool_mu);
 
     region->head = NULL;
     region->tail = NULL;
-    gs_region_free_slabs(excess);
+    sdr_region_free_slabs(excess);
 }
 
-static gs_mutex_t scanned_region_pool_mu = GS_MUTEX_INIT;
-static gs_scanned_region_slab *scanned_region_pool;
+static sdr_mutex_t scanned_region_pool_mu = SDR_MUTEX_INIT;
+static sdr_scanned_region_slab *scanned_region_pool;
 static size_t scanned_region_pool_count;
 
-void gs_region_scanned_enter(gs_scanned_region_t *region)
+void sdr_region_scanned_enter(sdr_scanned_region_t *region)
 {
     gc_thread_t *self = _tls_thread;
     if (!self) abort();
-    *region = (gs_scanned_region_t){ .next = self->scanned_regions };
+    *region = (sdr_scanned_region_t){ .next = self->scanned_regions };
     self->scanned_regions = region;
 }
 
-static gs_scanned_region_slab *gs_region_scanned_grow(gs_scanned_region_t *region)
+static sdr_scanned_region_slab *sdr_region_scanned_grow(sdr_scanned_region_t *region)
 {
-    gs_mutex_lock(&scanned_region_pool_mu);
-    gs_scanned_region_slab *slab = scanned_region_pool;
+    sdr_mutex_lock(&scanned_region_pool_mu);
+    sdr_scanned_region_slab *slab = scanned_region_pool;
     if (slab) {
         scanned_region_pool = slab->next;
         --scanned_region_pool_count;
     }
-    gs_mutex_unlock(&scanned_region_pool_mu);
+    sdr_mutex_unlock(&scanned_region_pool_mu);
     if (!slab) {
         slab = malloc(sizeof(*slab));
         if (!slab) abort();
@@ -6595,20 +6595,20 @@ static gs_scanned_region_slab *gs_region_scanned_grow(gs_scanned_region_t *regio
 
 /* The compiler evaluates all fields before this call and emits only stores
  * before the next safepoint. Allocation itself never parks the thread. */
-void *gs_region_scanned_alloc(gs_scanned_region_t *region, uint64_t header)
+void *sdr_region_scanned_alloc(sdr_scanned_region_t *region, uint64_t header)
 {
     size_t words = header & UINT64_C(255);
-    if (words == 0 || words > GS_REGION_NODE_WORDS ||
-        ((header >> GS_REGION_MASK_SHIFT) >> words) != 0) abort();
-    gs_scanned_region_slab *slab = region->head;
-    if (!slab || words + 1 > GS_REGION_WORDS - slab->used) slab = gs_region_scanned_grow(region);
+    if (words == 0 || words > SDR_REGION_NODE_WORDS ||
+        ((header >> SDR_REGION_MASK_SHIFT) >> words) != 0) abort();
+    sdr_scanned_region_slab *slab = region->head;
+    if (!slab || words + 1 > SDR_REGION_WORDS - slab->used) slab = sdr_region_scanned_grow(region);
     uint64_t *node = &slab->words[slab->used];
     *node = header;
     slab->used += words + 1;
     return node + 1;
 }
 
-void gs_region_scanned_release(gs_scanned_region_t *region)
+void sdr_region_scanned_release(sdr_scanned_region_t *region)
 {
     gc_thread_t *self = _tls_thread;
     if (self->scanned_regions != region) abort();
@@ -6618,38 +6618,38 @@ void gs_region_scanned_release(gs_scanned_region_t *region)
     self->scanned_region_slabs -= region->slab_count;
     /* Splice the entire chain in O(1). Major GC and gc_trim return surplus
      * slabs to malloc outside the lexical exit path. */
-    gs_mutex_lock(&scanned_region_pool_mu);
+    sdr_mutex_lock(&scanned_region_pool_mu);
     region->tail->next = scanned_region_pool;
     scanned_region_pool = region->head;
     scanned_region_pool_count += region->slab_count;
-    gs_mutex_unlock(&scanned_region_pool_mu);
+    sdr_mutex_unlock(&scanned_region_pool_mu);
 }
 
-static void gs_scanned_region_trim(size_t keep)
+static void sdr_scanned_region_trim(size_t keep)
 {
-    gs_mutex_lock(&scanned_region_pool_mu);
-    gs_scanned_region_slab *excess = NULL;
+    sdr_mutex_lock(&scanned_region_pool_mu);
+    sdr_scanned_region_slab *excess = NULL;
     if (scanned_region_pool_count > keep) {
-        gs_scanned_region_slab **last = &scanned_region_pool;
+        sdr_scanned_region_slab **last = &scanned_region_pool;
         for (size_t i = 0; i < keep; ++i) last = &(*last)->next;
         excess = *last;
         *last = NULL;
         scanned_region_pool_count = keep;
     }
-    gs_mutex_unlock(&scanned_region_pool_mu);
+    sdr_mutex_unlock(&scanned_region_pool_mu);
     while (excess) {
-        gs_scanned_region_slab *next = excess->next;
+        sdr_scanned_region_slab *next = excess->next;
         free(excess);
         excess = next;
     }
 }
 
-static void gs_region_trim(void)
+static void sdr_region_trim(void)
 {
-    gs_mutex_lock(&region_pool_mu);
-    gs_region_slab *slab = region_pool;
+    sdr_mutex_lock(&region_pool_mu);
+    sdr_region_slab *slab = region_pool;
     region_pool = NULL;
     region_pool_count = 0;
-    gs_mutex_unlock(&region_pool_mu);
-    gs_region_free_slabs(slab);
+    sdr_mutex_unlock(&region_pool_mu);
+    sdr_region_free_slabs(slab);
 }

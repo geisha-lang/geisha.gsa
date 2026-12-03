@@ -1,0 +1,215 @@
+// Pure-Sidra FIPS 180-4 SHA-256 cryptographic hash (`std.sha256`).
+// Portable across `native`, `js`, and `wasm-gc` targets with zero C FFI dependencies.
+
+use std.buf.{bufNew, bufPushByte, bufToString}
+
+pub opaque data Sha256 {
+    shState: MutArray Int32,
+    shBlock: MutArray Int,
+    shBlockLen: Cell Int,
+    shTotalBytes: Cell Int,
+    shWBuf: MutArray Int32,
+}
+
+verified def rotr32(x: Int32, n: Int): Int32 =
+    (x >>> n) | (x << (32 - n))
+
+def sha256KTable(): MutArray Int32 = {
+    let ks: List Int32 = [
+        1116352408i32, 1899447441i32, -1245643825i32, -373957723i32, 961987163i32, 1508970993i32, -1841331548i32, -1424204075i32,
+        -670586216i32, 310598401i32, 607225278i32, 1426881987i32, 1925078388i32, -2132889090i32, -1680079193i32, -1046744716i32,
+        -459576895i32, -272742522i32, 264347078i32, 604807628i32, 770255983i32, 1249150122i32, 1555081692i32, 1996064986i32,
+        -1740746414i32, -1473132947i32, -1341970488i32, -1084653625i32, -958395405i32, -710438585i32, 113926993i32, 338241895i32,
+        666307205i32, 773529912i32, 1294757372i32, 1396182291i32, 1695183700i32, 1986661051i32, -2117940946i32, -1838011259i32,
+        -1564481375i32, -1474664885i32, -1035236496i32, -949202525i32, -778901479i32, -694614492i32, -200395387i32, 275423344i32,
+        430227734i32, 506948616i32, 659060556i32, 883997877i32, 958139571i32, 1322822218i32, 1537002063i32, 1747873779i32,
+        1955562222i32, 2024104815i32, -2067236844i32, -1933114872i32, -1866530822i32, -1538233109i32, -1090935817i32, -965641998i32
+    ];
+    let arr = arrayNew(64, 0i32);
+    let cur = cell ks;
+    let idx = cell 0;
+    while (match @cur { Nil -> false, _ -> true }) {
+        match @cur {
+            Cons(v, r) -> {
+                let i = @idx;
+                arraySet(arr, i, v);
+                idx <- i + 1;
+                cur <- r
+            },
+            Nil -> (),
+        }
+    };
+    arr
+}
+
+def kTable: MutArray Int32 = sha256KTable()
+
+def compressBlock(st: MutArray Int32, blk: MutArray Int, w: MutArray Int32): Void = {
+    let i = cell 0;
+    while (@i < 16) {
+        let j = @i;
+        let b = j * 4;
+        let word = (intToI32(arrayGet(blk, b) & 255) << 24)
+                 | (intToI32(arrayGet(blk, b + 1) & 255) << 16)
+                 | (intToI32(arrayGet(blk, b + 2) & 255) << 8)
+                 | intToI32(arrayGet(blk, b + 3) & 255);
+        arraySet(w, j, word);
+        i <- j + 1
+    };
+    while (@i < 64) {
+        let j = @i;
+        let w15 = arrayGet(w, j - 15);
+        let w2 = arrayGet(w, j - 2);
+        let s0 = rotr32(w15, 7) ^ rotr32(w15, 18) ^ (w15 >>> 3);
+        let s1 = rotr32(w2, 17) ^ rotr32(w2, 19) ^ (w2 >>> 10);
+        arraySet(w, j, arrayGet(w, j - 16) + s0 + arrayGet(w, j - 7) + s1);
+        i <- j + 1
+    };
+
+    let a = cell arrayGet(st, 0);
+    let b = cell arrayGet(st, 1);
+    let c = cell arrayGet(st, 2);
+    let d = cell arrayGet(st, 3);
+    let e = cell arrayGet(st, 4);
+    let f = cell arrayGet(st, 5);
+    let g = cell arrayGet(st, 6);
+    let h = cell arrayGet(st, 7);
+
+    let r = cell 0;
+    while (@r < 64) {
+        let idx = @r;
+        let av = @a;
+        let bv = @b;
+        let cv = @c;
+        let dv = @d;
+        let ev = @e;
+        let fv = @f;
+        let gv = @g;
+        let hv = @h;
+
+        let bigS1 = rotr32(ev, 6) ^ rotr32(ev, 11) ^ rotr32(ev, 25);
+        let ch = (ev & fv) ^ ((~ev) & gv);
+        let temp1 = hv + bigS1 + ch + arrayGet(kTable, idx) + arrayGet(w, idx);
+        let bigS0 = rotr32(av, 2) ^ rotr32(av, 13) ^ rotr32(av, 22);
+        let maj = (av & bv) ^ (av & cv) ^ (bv & cv);
+        let temp2 = bigS0 + maj;
+
+        h <- gv;
+        g <- fv;
+        f <- ev;
+        e <- dv + temp1;
+        d <- cv;
+        c <- bv;
+        b <- av;
+        a <- temp1 + temp2;
+        r <- idx + 1
+    };
+
+    arraySet(st, 0, arrayGet(st, 0) + @a);
+    arraySet(st, 1, arrayGet(st, 1) + @b);
+    arraySet(st, 2, arrayGet(st, 2) + @c);
+    arraySet(st, 3, arrayGet(st, 3) + @d);
+    arraySet(st, 4, arrayGet(st, 4) + @e);
+    arraySet(st, 5, arrayGet(st, 5) + @f);
+    arraySet(st, 6, arrayGet(st, 6) + @g);
+    arraySet(st, 7, arrayGet(st, 7) + @h)
+}
+
+pub verified def sha256New(): Sha256 = {
+    let st = arrayNew(8, 0i32);
+    arraySet(st, 0, 1779033703i32);
+    arraySet(st, 1, -1150833019i32);
+    arraySet(st, 2, 1013904242i32);
+    arraySet(st, 3, -1521486534i32);
+    arraySet(st, 4, 1359893119i32);
+    arraySet(st, 5, -1694144372i32);
+    arraySet(st, 6, 528734635i32);
+    arraySet(st, 7, 1541459225i32);
+    Sha256 {
+        shState: st,
+        shBlock: arrayNew(64, 0),
+        shBlockLen: cell 0,
+        shTotalBytes: cell 0,
+        shWBuf: arrayNew(64, 0i32),
+    }
+}
+
+pub def sha256UpdateByte(ctx: Sha256, byteVal: Int): Void = {
+    let bl = @ctx.shBlockLen;
+    arraySet(ctx.shBlock, bl, byteVal & 255);
+    ctx.shTotalBytes <- @ctx.shTotalBytes + 1;
+    if (bl + 1 == 64) {
+        compressBlock(ctx.shState, ctx.shBlock, ctx.shWBuf);
+        ctx.shBlockLen <- 0
+    } else {
+        ctx.shBlockLen <- bl + 1
+    }
+}
+
+pub def sha256Update(ctx: Sha256, input: String): Void = {
+    let n = strLen(input);
+    let i = cell 0;
+    while (@i < n) {
+        let idx = @i;
+        sha256UpdateByte(ctx, strByteAt(input, idx));
+        i <- idx + 1
+    }
+}
+
+verified def hexLowerByte(nib: Int): Int
+    ensures r -> (0 <= nib && nib < 16) ==> (48 <= r && r <= 102)
+=
+    if (nib < 10) 48 + nib else 87 + nib
+
+pub def sha256FinishHex(ctx: Sha256): String = {
+    let bitLen = @ctx.shTotalBytes * 8;
+    let bl0 = @ctx.shBlockLen;
+    arraySet(ctx.shBlock, bl0, 128);
+    let bl = cell (bl0 + 1);
+
+    if (@bl > 56) {
+        while (@bl < 64) {
+            let p = @bl;
+            arraySet(ctx.shBlock, p, 0);
+            bl <- p + 1
+        };
+        compressBlock(ctx.shState, ctx.shBlock, ctx.shWBuf);
+        bl <- 0
+    } else ();
+
+    while (@bl < 56) {
+        let p = @bl;
+        arraySet(ctx.shBlock, p, 0);
+        bl <- p + 1
+    };
+
+    arraySet(ctx.shBlock, 56, (bitLen >>> 56) & 255);
+    arraySet(ctx.shBlock, 57, (bitLen >>> 48) & 255);
+    arraySet(ctx.shBlock, 58, (bitLen >>> 40) & 255);
+    arraySet(ctx.shBlock, 59, (bitLen >>> 32) & 255);
+    arraySet(ctx.shBlock, 60, (bitLen >>> 24) & 255);
+    arraySet(ctx.shBlock, 61, (bitLen >>> 16) & 255);
+    arraySet(ctx.shBlock, 62, (bitLen >>> 8) & 255);
+    arraySet(ctx.shBlock, 63, bitLen & 255);
+    compressBlock(ctx.shState, ctx.shBlock, ctx.shWBuf);
+
+    let out = bufNew();
+    let wi = cell 0;
+    while (@wi < 8) {
+        let w = arrayGet(ctx.shState, @wi);
+        let shift = cell 28;
+        while (@shift >= 0) {
+            let s = @shift;
+            bufPushByte(out, hexLowerByte(i32ToInt((w >>> s) & 15i32)));
+            shift <- s - 4
+        };
+        wi <- @wi + 1
+    };
+    bufToString(out)
+}
+
+pub def sha256Hex(input: String): String = {
+    let ctx = sha256New();
+    sha256Update(ctx, input);
+    sha256FinishHex(ctx)
+}

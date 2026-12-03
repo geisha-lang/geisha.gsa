@@ -1,4 +1,4 @@
-# Makefile for Geisha runtime library
+# Makefile for Sidra runtime library
 
 CC = cc
 CFLAGS = -c -O2 -Wall
@@ -16,11 +16,11 @@ OUT_DIR = ../..
 all: $(OUT_DIR)/runtime.o
 
 # Compile base.c
-base.o: base.c include/gsvalue.h include/gc.h
+base.o: base.c include/sdrvalue.h include/gc.h
 	$(CC) $(CFLAGS) -o $@ base.c
 
 # Compile gc_bitmap.c
-gc_bitmap.o: runtime/gc_bitmap.c include/gc_bitmap.h include/gc.h include/gsvalue.h
+gc_bitmap.o: runtime/gc_bitmap.c include/gc_bitmap.h include/gc.h include/sdrvalue.h
 	$(CC) $(CFLAGS) -o $@ runtime/gc_bitmap.c
 
 # Combine into single runtime object using partial linking

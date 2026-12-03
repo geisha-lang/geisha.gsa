@@ -1,55 +1,55 @@
 # Packages, Targets & FFI Interop
 
-This document covers Geisha's decentralized Git/MVS package manager (`geisha.toml`), local overrides (`geisha.local.toml`), conditional native builds (Linux, macOS, and Windows `x86_64-pc-windows-msvc`), and cross-compilation to `wasm-gc`, `js` (ES Module + `.d.ts`), `ios`, `ios-sim`, and native Apple `.app`/`.appex` bundles (`macos-app`, `ios-app`, `ios-sim-app`).
+This document covers Sidra's decentralized Git/MVS package manager (`sidra.toml`), local overrides (`sidra.local.toml`), conditional native builds (Linux, macOS, and Windows `x86_64-pc-windows-msvc`), and cross-compilation to `wasm-gc`, `js` (ES Module + `.d.ts`), `ios`, `ios-sim`, and native Apple `.app`/`.appex` bundles (`macos-app`, `ios-app`, `ios-sim-app`).
 
 ---
 
-## 1. Package Manifest (`geisha.toml`)
+## 1. Package Manifest (`sidra.toml`)
 
-A minimal `geisha.toml`:
+A minimal `sidra.toml`:
 
 ```toml
 name = "my_app"
 version = "0.1.0"
-# entry = "src/main.gsa"   # Optional; defaults to src/main.gsa or src/<name>.gsa
+# entry = "src/main.sdr"   # Optional; defaults to src/main.sdr or src/<name>.sdr
 # src_dir = "src"          # Optional; defaults to "src"
 ```
 
 ### Dependencies (`[deps]`)
 
-Packages are identified by Git URLs, `owner/repo` shorthands, short names (via `$GEISHA_INDEX`), or local filesystem paths:
+Packages are identified by Git URLs, `owner/repo` shorthands, short names (via `$SIDRA_INDEX`), or local filesystem paths:
 
 ```toml
 [deps]
-crema    = { git = "github.com/geisha-lang/crema", version = "0.1.0" }
+crema    = { git = "github.com/sidra-lang/crema", version = "0.1.0" }
 subpkg    = { git = "github.com/org/monorepo", subdir = "packages/sub", rev = "main" }
 local_lib = { path = "../local_lib" }
 ```
 
 CLI commands:
 ```sh
-geisha add github.com/geisha-lang/crema --version 0.1.0
-geisha add ../local_lib --as my_local
-geisha remove my_local
-geisha fetch     # Materialize dependencies into ~/.geisha/cache
-geisha update    # Re-resolve remote tags/revs and update geisha.lock
+sidra add github.com/sidra-lang/crema --version 0.1.0
+sidra add ../local_lib --as my_local
+sidra remove my_local
+sidra fetch     # Materialize dependencies into ~/.sidra/cache
+sidra update    # Re-resolve remote tags/revs and update sidra.lock
 ```
 
-### Minimal Version Selection (MVS) & `geisha.lock`
+### Minimal Version Selection (MVS) & `sidra.lock`
 
-- Geisha uses **MVS** over treeless bare clones (`git clone --filter=blob:none`).
-- Resolved packages are stored content-addressed in `~/.geisha/cache/p/<name>-<ver>-<sha256_12>/`.
-- `geisha.lock` pins every `[[pkg]]` with `name`, `url`, `subdir`, `version`, `rev`, and `sha256`. Commit `geisha.lock` for reproducible builds.
+- Sidra uses **MVS** over treeless bare clones (`git clone --filter=blob:none`).
+- Resolved packages are stored content-addressed in `~/.sidra/cache/p/<name>-<ver>-<sha256_12>/`.
+- `sidra.lock` pins every `[[pkg]]` with `name`, `url`, `subdir`, `version`, `rev`, and `sha256`. Commit `sidra.lock` for reproducible builds.
 
-### Local Overrides (`geisha.local.toml`)
+### Local Overrides (`sidra.local.toml`)
 
-During multi-repo development, create an untracked `geisha.local.toml` (automatically ignored by `geisha init`'s `.gitignore`):
+During multi-repo development, create an untracked `sidra.local.toml` (automatically ignored by `sidra init`'s `.gitignore`):
 
 ```toml
 [overrides]
-"github.com/geisha-lang/crema" = { path = "../crema" }
+"github.com/sidra-lang/crema" = { path = "../crema" }
 
-# Optional machine-local target & code-signing overrides (keeps geisha.toml CI-portable):
+# Optional machine-local target & code-signing overrides (keeps sidra.toml CI-portable):
 [target.macos]
 codesign = "Apple Development"
 ```
@@ -68,8 +68,8 @@ owns_main   = true
 boot_symbol = "my_app_boot"
 ```
 
-- **`owns_main = true`**: Omits Geisha's C `main()` wrapper so the native host (e.g., Cocoa/UIKit) owns the entry point and calls `boot_symbol` + exported Geisha functions.
-- **`exports`**: Preserves the listed Geisha symbols with C ABI visibility.
+- **`owns_main = true`**: Omits Sidra's C `main()` wrapper so the native host (e.g., Cocoa/UIKit) owns the entry point and calls `boot_symbol` + exported Sidra functions.
+- **`exports`**: Preserves the listed Sidra symbols with C ABI visibility.
 
 ### Conditional Native Rules (`[[target.native.when]]`)
 
@@ -92,7 +92,7 @@ defines    = ["USE_CUDA=1"]
 
 Predicates:
 - `os`: Matches host OS string.
-- `tool`: Checks `command -v <tool>` (can be disabled in CI/testing via `GEISHA_DISABLE_TOOL=<tool>`).
+- `tool`: Checks `command -v <tool>` (can be disabled in CI/testing via `SIDRA_DISABLE_TOOL=<tool>`).
 - `pkg_config`: Checks `pkg-config --exists <name>` and automatically appends `--cflags` / `--libs`.
 
 ---
@@ -111,8 +111,8 @@ owns_main  = false                 # true skips auto-invoking `main()` in compan
 
 Build directly or as a project:
 ```sh
-geisha --target wasm-gc -o app.wasm app.gsa    # emits app.wasm + app.mjs + app.d.ts
-geisha build --target wasm-gc                  # emits build/<name>.wasm + .mjs + .d.ts
+sidra --target wasm-gc -o app.wasm app.sdr    # emits app.wasm + app.mjs + app.d.ts
+sidra build --target wasm-gc                  # emits build/<name>.wasm + .mjs + .d.ts
 ```
 
 ---
@@ -129,15 +129,15 @@ owns_main  = false                 # true skips auto-invoking `main()` on module
 
 Build directly or as a project:
 ```sh
-geisha --target js -o app.mjs app.gsa      # emits app.mjs + app.d.ts
-geisha build --target js                   # emits build/<name>.mjs + build/<name>.d.ts
+sidra --target js -o app.mjs app.sdr      # emits app.mjs + app.d.ts
+sidra build --target js                   # emits build/<name>.mjs + build/<name>.d.ts
 ```
 
 ---
 
 ## 5. iOS, macOS `.app` & `.appex` Bundles (`ios`, `ios-sim`, `macos-app`, `ios-app`, `ios-sim-app`)
 
-Build static runtime archives once in `geisha.gsa`:
+Build static runtime archives once in `sidra.sdr`:
 ```sh
 make runtime-ios runtime-ios-sim
 make install
@@ -145,12 +145,12 @@ make install
 
 ### Static Libraries (for Xcode / Swift embedding)
 ```sh
-geisha build --target ios --no-main --export app_init --export app_step -o build/libapp_ios.a
-geisha build --target ios-sim --no-main --export app_init --export app_step -o build/libapp_iossim.a
+sidra build --target ios --no-main --export app_init --export app_step -o build/libapp_ios.a
+sidra build --target ios-sim --no-main --export app_init --export app_step -o build/libapp_iossim.a
 ```
 
-### Native Apple App & App Extension Bundles (Pure Geisha, No Xcode Project Needed)
-Configure `[target.macos]` and/or `[target.ios]` in `geisha.toml`:
+### Native Apple App & App Extension Bundles (Pure Sidra, No Xcode Project Needed)
+Configure `[target.macos]` and/or `[target.ios]` in `sidra.toml`:
 
 ```toml
 [target.macos]
@@ -179,17 +179,17 @@ codesign             = "-"
 
 Build and run directly from the CLI:
 ```sh
-geisha build --target macos-app
-geisha run --target macos-app
-geisha build --target ios-sim-app
-geisha run --target ios-sim-app
-geisha build --target ios-app
+sidra build --target macos-app
+sidra run --target macos-app
+sidra build --target ios-sim-app
+sidra run --target ios-sim-app
+sidra build --target ios-app
 ```
 
 ---
 
 ## 7. Module Layout & Package Scoping
 
-- **Path-as-module**: `use my_lib.math.vec2.{Vec2, dot}` loads `src/math/vec2.gsa` (or from `my_lib`'s `src_dir`).
-- **Hermeticity**: A package only sees dependencies declared in its own `geisha.toml` `[deps]`.
+- **Path-as-module**: `use my_lib.math.vec2.{Vec2, dot}` loads `src/math/vec2.sdr` (or from `my_lib`'s `src_dir`).
+- **Hermeticity**: A package only sees dependencies declared in its own `sidra.toml` `[deps]`.
 - **Orphan Rule**: Library packages may only define `instance Concept Type` if the package owns `Concept` or `Type`.

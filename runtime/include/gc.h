@@ -7,10 +7,10 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include "gsvalue.h"
+#include "sdrvalue.h"
 
 /* Relaxed/seq_cst atomic flag polled by LLVM-generated loop backedges & function prologues */
-extern int32_t __gs_gc_stw_requested;
+extern int32_t __sdr_gc_stw_requested;
 
 void gc_init(size_t init_size_words);
 void gc_init_with_stack(size_t init_size_words, void *stack_anchor);
@@ -58,9 +58,9 @@ void *gc_alloc_typed_array(size_t size_bytes, gc_type_desc_t *desc);
 /* Compiler-owned MutArray storage. Offsets are static byte offsets of GC
  * pointer slots within each element. A single pointer at offset zero may
  * use a NULL offsets table. The returned payload starts with the i64 length. */
-void *gs_scoped_ptr_alloc(int64_t length, int64_t stride,
+void *sdr_scoped_ptr_alloc(int64_t length, int64_t stride,
                           const uint32_t *offsets, int64_t slot_count);
-void gs_scoped_ptr_free(void *array);
+void sdr_scoped_ptr_free(void *array);
 
 /* Sticky generational write barrier (called on pointer mutations to Cell / MutArray) */
 void gc_write_barrier(void *container_ptr);
@@ -82,7 +82,7 @@ size_t gc_parallel_minor_mark_count(void);
 size_t gc_parallel_minor_sweep_count(void);
 
 /* Embedded C/Swift host lifecycle & StableHandle table (GC-rooted opaque handles) */
-void geisha_rt_init(void);
+void sidra_rt_init(void);
 int64_t gc_host_enter(void *stack_anchor);
 void gc_host_leave(int64_t token);
 int64_t gc_handle_new(void *obj);
@@ -91,7 +91,7 @@ void *gc_handle_try_get(int64_t handle);
 int32_t gc_handle_is_valid(int64_t handle);
 void gc_handle_free(int64_t handle);
 
-/* STW hooks used by `gs_conc.c` to trace in-flight concurrent containers & finalize dead handles */
+/* STW hooks used by `sdr_conc.c` to trace in-flight concurrent containers & finalize dead handles */
 bool gc_is_obj_marked(const void *payload_ptr);
 bool gc_mark_ptr(const void *payload_ptr);
 
@@ -108,27 +108,27 @@ void *gc_foreign_ptr_get(void *fp);
 
 /* Scoped bump-pointer Arena for NoScan raw byte buffers (destroyed deterministically on scope exit) */
 /* Internal NoScan regions. The handle is a zero-initialized two-pointer frame. */
-typedef struct gs_region_slab gs_region_slab;
+typedef struct sdr_region_slab sdr_region_slab;
 typedef struct {
-    gs_region_slab *head;
-    gs_region_slab *tail;
-} gs_region_t;
-void *gs_region_alloc(gs_region_t *region, int64_t bytes);
-void gs_region_release(gs_region_t *region);
+    sdr_region_slab *head;
+    sdr_region_slab *tail;
+} sdr_region_t;
+void *sdr_region_alloc(sdr_region_t *region, int64_t bytes);
+void sdr_region_release(sdr_region_t *region);
 
 /* Stack-owned frame, in lexical LIFO order on the allocating thread.
- * Keep the LP64 layout in sync with enterRegion in src/codegen.gsa. */
-typedef struct gs_scanned_region_slab gs_scanned_region_slab;
-typedef struct gs_scanned_region {
-    gs_scanned_region_slab *head;
-    gs_scanned_region_slab *tail;
-    struct gs_scanned_region *next;
-    gs_scanned_region_slab *minor_boundary;
+ * Keep the LP64 layout in sync with enterRegion in src/codegen.sdr. */
+typedef struct sdr_scanned_region_slab sdr_scanned_region_slab;
+typedef struct sdr_scanned_region {
+    sdr_scanned_region_slab *head;
+    sdr_scanned_region_slab *tail;
+    struct sdr_scanned_region *next;
+    sdr_scanned_region_slab *minor_boundary;
     size_t slab_count;
-} gs_scanned_region_t;
-void gs_region_scanned_enter(gs_scanned_region_t *region);
-void *gs_region_scanned_alloc(gs_scanned_region_t *region, uint64_t header);
-void gs_region_scanned_release(gs_scanned_region_t *region);
+} sdr_scanned_region_t;
+void sdr_region_scanned_enter(sdr_scanned_region_t *region);
+void *sdr_region_scanned_alloc(sdr_scanned_region_t *region, uint64_t header);
+void sdr_region_scanned_release(sdr_scanned_region_t *region);
 
 
 #ifdef __DEBUG

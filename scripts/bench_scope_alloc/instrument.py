@@ -24,7 +24,7 @@ static void measure_nurseries(void)
 }
 
 """)
-insert_before("void gc_init_with_stack(size_t", """// Benchmarks run with no concurrent Geisha workers.
+insert_before("void gc_init_with_stack(size_t", """// Benchmarks run with no concurrent Sidra workers.
 static void print_measurement(void)
 {
     measure_nurseries();

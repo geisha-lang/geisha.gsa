@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""End-to-end & adversarial test suite for Geisha contracts (M1) and SMT static verifier (M2)."""
+"""End-to-end & adversarial test suite for Sidra contracts (M1) and SMT static verifier (M2)."""
 
 from __future__ import annotations
 
@@ -38,12 +38,12 @@ def fn_ir_block(ir_text: str, fn_name: str) -> str:
 import concurrent.futures
 
 
-def _run_m1(geisha: str, geisha_abs: str, runtime: str, runtime_abs: str, repo_root: Path) -> None:
-    with tempfile.TemporaryDirectory(prefix="geisha_verify_sec_") as td:
+def _run_m1(sidra: str, sidra_abs: str, runtime: str, runtime_abs: str, repo_root: Path) -> None:
+    with tempfile.TemporaryDirectory(prefix="sidra_verify_sec_") as td:
         tmp = Path(td)
         # 1. M1: Direct & transitive purity checking
         # ------------------------------------------------------------------
-        impure_direct = tmp / "impure_direct.gsa"
+        impure_direct = tmp / "impure_direct.sdr"
         impure_direct.write_text(
             "def bad(x: Int): Int\n"
             "    requires { printLn(\"side effect\"); x > 0 }\n"
@@ -51,10 +51,10 @@ def _run_m1(geisha: str, geisha_abs: str, runtime: str, runtime_abs: str, repo_r
             "def main() = ()\n",
             encoding="utf-8",
         )
-        r = run([geisha, "check", str(impure_direct)])
+        r = run([sidra, "check", str(impure_direct)])
         assert r.returncode != 0 and "Purity error" in r.stderr, f"expected direct purity error:\n{r.stderr}"
 
-        impure_trans = tmp / "impure_trans.gsa"
+        impure_trans = tmp / "impure_trans.sdr"
         impure_trans.write_text(
             "def bump(c: Cell Int): Bool = { cellSet(c, cellGet(c) + 1); true }\n"
             "def bad(c: Cell Int): Int\n"
@@ -63,22 +63,22 @@ def _run_m1(geisha: str, geisha_abs: str, runtime: str, runtime_abs: str, repo_r
             "def main() = ()\n",
             encoding="utf-8",
         )
-        r = run([geisha, "check", str(impure_trans)])
+        r = run([sidra, "check", str(impure_trans)])
         assert r.returncode != 0 and "Purity error" in r.stderr, f"expected transitive purity error:\n{r.stderr}"
 
-        impure_extern = tmp / "impure_extern.gsa"
+        impure_extern = tmp / "impure_extern.sdr"
         impure_extern.write_text(
-            "extern \"gs_sys_getpid\" def c_pid(): Int\n"
+            "extern \"sdr_sys_getpid\" def c_pid(): Int\n"
             "def bad(x: Int): Int\n"
             "    requires c_pid() > 0\n"
             "= x\n"
             "def main() = ()\n",
             encoding="utf-8",
         )
-        r = run([geisha, "check", str(impure_extern)])
+        r = run([sidra, "check", str(impure_extern)])
         assert r.returncode != 0 and "Purity error" in r.stderr, f"expected extern purity error:\n{r.stderr}"
 
-        impure_concept = tmp / "impure_concept.gsa"
+        impure_concept = tmp / "impure_concept.sdr"
         impure_concept.write_text(
             "concept Sneaky a { sneak: a -> Bool }\n"
             "instance Sneaky (Cell Int) {\n"
@@ -90,14 +90,14 @@ def _run_m1(geisha: str, geisha_abs: str, runtime: str, runtime_abs: str, repo_r
             "def main() = ()\n",
             encoding="utf-8",
         )
-        r = run([geisha, "check", str(impure_concept)])
+        r = run([sidra, "check", str(impure_concept)])
         assert r.returncode != 0 and "Purity error" in r.stderr, f"expected concept instance purity error:\n{r.stderr}"
         print("PASS [contracts_purity_direct_transitive_extern_concept]")
 
         # ------------------------------------------------------------------
-        # 2. M1: Type checking & internal __gs_* symbols are NOT exposed to user code
+        # 2. M1: Type checking & internal __sdr_* symbols are NOT exposed to user code
         # ------------------------------------------------------------------
-        bad_ty = tmp / "bad_ty.gsa"
+        bad_ty = tmp / "bad_ty.sdr"
         bad_ty.write_text(
             "def bad(x: Int): Int\n"
             "    requires x + 1\n"
@@ -105,30 +105,30 @@ def _run_m1(geisha: str, geisha_abs: str, runtime: str, runtime_abs: str, repo_r
             "def main() = ()\n",
             encoding="utf-8",
         )
-        r = run([geisha, "check", str(bad_ty)])
+        r = run([sidra, "check", str(bad_ty)])
         assert r.returncode != 0, "expected type error on non-Bool requires"
 
-        bad_internal = tmp / "bad_internal.gsa"
+        bad_internal = tmp / "bad_internal.sdr"
         bad_internal.write_text(
-            "def main() = __gs_contract_fail(\"nope\")\n",
+            "def main() = __sdr_contract_fail(\"nope\")\n",
             encoding="utf-8",
         )
-        r = run([geisha, "check", str(bad_internal)])
-        assert r.returncode != 0, "user code must not be able to call internal __gs_contract_fail"
+        r = run([sidra, "check", str(bad_internal)])
+        assert r.returncode != 0, "user code must not be able to call internal __sdr_contract_fail"
 
-        bad_internal_dollar = tmp / "bad_internal_dollar.gsa"
+        bad_internal_dollar = tmp / "bad_internal_dollar.sdr"
         bad_internal_dollar.write_text(
             "def main() = $gs$contract_fail(\"nope\")\n",
             encoding="utf-8",
         )
-        r = run([geisha, "check", str(bad_internal_dollar)])
+        r = run([sidra, "check", str(bad_internal_dollar)])
         assert r.returncode != 0, "user code must not be able to call internal $gs$contract_fail"
         print("PASS [contracts_typecheck_and_no_internal_leak]")
 
         # ------------------------------------------------------------------
         # 3. M1: --contracts=erase vs --contracts=check, `?` early return, while clause order, strict decreases, instance & extern contracts
         # ------------------------------------------------------------------
-        rt_try = tmp / "rt_try_ensures.gsa"
+        rt_try = tmp / "rt_try_ensures.sdr"
         rt_try.write_text(
             "use std.result.{Result, Ok, Err}\n"
             "def failOnZero(x: Int): Result Int String = if (x == 0) Err(\"zero\") else Ok(x)\n"
@@ -142,13 +142,13 @@ def _run_m1(geisha: str, geisha_abs: str, runtime: str, runtime_abs: str, repo_r
             encoding="utf-8",
         )
         bin_try_chk = tmp / "rt_try_chk"
-        r = run([geisha, "--contracts=check", "--runtime", runtime, "-o", str(bin_try_chk), str(rt_try)])
+        r = run([sidra, "--contracts=check", "--runtime", runtime, "-o", str(bin_try_chk), str(rt_try)])
         assert r.returncode == 0, f"rt_try build failed: {r.stderr}"
         r = run([str(bin_try_chk)])
         assert r.returncode != 0 and "Contract error: ensures violated" in r.stderr, f"`?` early return must trigger ensures check:\n{r.stderr}"
 
         # While with `decreases` before `invariant` + runtime strict decrease failure
-        rt_while_dec = tmp / "rt_while_dec.gsa"
+        rt_while_dec = tmp / "rt_while_dec.sdr"
         rt_while_dec.write_text(
             "def stuck(n: Int): Void = {\n"
             "    let i = cellNew(0);\n"
@@ -163,13 +163,13 @@ def _run_m1(geisha: str, geisha_abs: str, runtime: str, runtime_abs: str, repo_r
             encoding="utf-8",
         )
         bin_wd = tmp / "rt_while_dec"
-        r = run([geisha, "--contracts=check", "--runtime", runtime, "-o", str(bin_wd), str(rt_while_dec)])
+        r = run([sidra, "--contracts=check", "--runtime", runtime, "-o", str(bin_wd), str(rt_while_dec)])
         assert r.returncode == 0, f"rt_while_dec build failed: {r.stderr}"
         r = run([str(bin_wd)])
         assert r.returncode != 0 and "Contract error: decreases violated" in r.stderr, f"non-decreasing loop must fail under --contracts=check:\n{r.stderr}"
 
         # Instance method & extern export contracts parse and check
-        inst_ext = tmp / "inst_ext.gsa"
+        inst_ext = tmp / "inst_ext.sdr"
         inst_ext.write_text(
             "concept Pos a { pos: a -> Int }\n"
             "instance Pos Int {\n"
@@ -186,11 +186,11 @@ def _run_m1(geisha: str, geisha_abs: str, runtime: str, runtime_abs: str, repo_r
             "def main() = ()\n",
             encoding="utf-8",
         )
-        r = run([geisha, "check", str(inst_ext)])
+        r = run([sidra, "check", str(inst_ext)])
         assert r.returncode == 0, f"instance/extern contracts check failed:\n{r.stderr}"
 
-        # geisha run script cache must NOT leak erase binary into --contracts=check
-        rt_fail = tmp / "rt_fail.gsa"
+        # sidra run script cache must NOT leak erase binary into --contracts=check
+        rt_fail = tmp / "rt_fail.sdr"
         rt_fail.write_text(
             "use std.str.intToStr\n"
             "def onlyPos(x: Int): Int\n"
@@ -199,16 +199,16 @@ def _run_m1(geisha: str, geisha_abs: str, runtime: str, runtime_abs: str, repo_r
             "def main() = printLn(intToStr(onlyPos(-5)))\n",
             encoding="utf-8",
         )
-        r_e = run([geisha, "run", "--runtime", runtime, str(rt_fail)])
-        assert r_e.returncode == 0 and r_e.stdout.strip() == "-4", f"geisha run erase failed: {r_e.stdout} {r_e.stderr}"
-        r_c = run([geisha, "run", "--contracts=check", "--runtime", runtime, str(rt_fail)])
-        assert r_c.returncode != 0 and "Contract error: requires violated" in r_c.stderr, f"geisha run --contracts=check leaked erase cache:\n{r_c.stdout}\n{r_c.stderr}"
+        r_e = run([sidra, "run", "--runtime", runtime, str(rt_fail)])
+        assert r_e.returncode == 0 and r_e.stdout.strip() == "-4", f"sidra run erase failed: {r_e.stdout} {r_e.stderr}"
+        r_c = run([sidra, "run", "--contracts=check", "--runtime", runtime, str(rt_fail)])
+        assert r_c.returncode != 0 and "Contract error: requires violated" in r_c.stderr, f"sidra run --contracts=check leaked erase cache:\n{r_c.stdout}\n{r_c.stderr}"
 
-        # Project-mode `geisha.toml` whole-project cache must NOT leak erase binary into --contracts=check
+        # Project-mode `sidra.toml` whole-project cache must NOT leak erase binary into --contracts=check
         proj_dir = tmp / "proj_cache_test"
         (proj_dir / "src").mkdir(parents=True)
-        (proj_dir / "geisha.toml").write_text('name = "proj_cache_test"\nversion = "0.1.0"\n', encoding="utf-8")
-        (proj_dir / "src" / "main.gsa").write_text(
+        (proj_dir / "sidra.toml").write_text('name = "proj_cache_test"\nversion = "0.1.0"\n', encoding="utf-8")
+        (proj_dir / "src" / "main.sdr").write_text(
             "use std.str.intToStr\n"
             "def onlyPos(x: Int): Int\n"
             "    requires x > 0\n"
@@ -216,23 +216,23 @@ def _run_m1(geisha: str, geisha_abs: str, runtime: str, runtime_abs: str, repo_r
             "def main() = printLn(intToStr(onlyPos(-5)))\n",
             encoding="utf-8",
         )
-        geisha_abs = str(Path(geisha).resolve())
+        sidra_abs = str(Path(sidra).resolve())
         runtime_abs = str(Path(runtime).resolve())
-        r_pe = subprocess.run([geisha_abs, "run", "--runtime", runtime_abs], cwd=proj_dir, capture_output=True, text=True)
-        assert r_pe.returncode == 0 and r_pe.stdout.strip() == "-4", f"project geisha run erase failed:\n{r_pe.stdout}\n{r_pe.stderr}"
-        r_pc = subprocess.run([geisha_abs, "run", "--contracts=check", "--runtime", runtime_abs], cwd=proj_dir, capture_output=True, text=True)
-        assert r_pc.returncode != 0 and "Contract error: requires violated" in r_pc.stderr, f"project geisha run --contracts=check leaked whole-project erase cache:\n{r_pc.stdout}\n{r_pc.stderr}"
+        r_pe = subprocess.run([sidra_abs, "run", "--runtime", runtime_abs], cwd=proj_dir, capture_output=True, text=True)
+        assert r_pe.returncode == 0 and r_pe.stdout.strip() == "-4", f"project sidra run erase failed:\n{r_pe.stdout}\n{r_pe.stderr}"
+        r_pc = subprocess.run([sidra_abs, "run", "--contracts=check", "--runtime", runtime_abs], cwd=proj_dir, capture_output=True, text=True)
+        assert r_pc.returncode != 0 and "Contract error: requires violated" in r_pc.stderr, f"project sidra run --contracts=check leaked whole-project erase cache:\n{r_pc.stdout}\n{r_pc.stderr}"
 
         # --contracts=check with --dump-core and --target js
-        core_out = tmp / "rt_fail.gscore"
-        r_dc = run([geisha, "--contracts=check", "--dump-core", str(core_out), "-e", "-o", str(tmp / "rt_fail.ll"), str(rt_fail)])
+        core_out = tmp / "rt_fail.sdrcore"
+        r_dc = run([sidra, "--contracts=check", "--dump-core", str(core_out), "-e", "-o", str(tmp / "rt_fail.ll"), str(rt_fail)])
         assert r_dc.returncode == 0 and core_out.exists(), f"--contracts=check --dump-core failed:\n{r_dc.stderr}"
         js_out = tmp / "rt_fail.mjs"
-        r_js = run([geisha, "--contracts=check", "--target", "js", "--no-dts", "-o", str(js_out), str(rt_fail)])
+        r_js = run([sidra, "--contracts=check", "--target", "js", "--no-dts", "-o", str(js_out), str(rt_fail)])
         assert r_js.returncode == 0 and "Contract error:" in js_out.read_text(encoding="utf-8"), f"--contracts=check --target js failed:\n{r_js.stderr}"
 
-        # geisha fmt preserves 4-space contract indent & `ensures r ->` idempotently
-        fmt_src = tmp / "fmt_contracts.gsa"
+        # sidra fmt preserves 4-space contract indent & `ensures r ->` idempotently
+        fmt_src = tmp / "fmt_contracts.sdr"
         fmt_src.write_text(
             "pub def clampNonNeg(x: Int): Int\n"
             "    requires x > -100\n"
@@ -241,23 +241,23 @@ def _run_m1(geisha: str, geisha_abs: str, runtime: str, runtime_abs: str, repo_r
             encoding="utf-8",
             newline="\n",
         )
-        r_fmt = run([geisha, "fmt", "--stdout", str(fmt_src)])
+        r_fmt = run([sidra, "fmt", "--stdout", str(fmt_src)])
         assert r_fmt.returncode == 0, f"fmt failed: {r_fmt.stderr}"
         assert "    requires x > -100\n    ensures r -> r >= 0\n" in r_fmt.stdout, f"fmt mangled contracts:\n{r_fmt.stdout}"
-        r_fmt_chk = run([geisha, "fmt", "--check", str(fmt_src)])
+        r_fmt_chk = run([sidra, "fmt", "--check", str(fmt_src)])
         assert r_fmt_chk.returncode == 0, f"fmt not idempotent on contracts:\n{r_fmt.stdout}"
 
-        # geisha doc displays contracts
-        r_doc = run([geisha, "doc", str(fmt_src)])
-        assert r_doc.returncode == 0 and "requires x > -100" in r_doc.stdout and "ensures r -> r >= 0" in r_doc.stdout, f"geisha doc missing contracts:\n{r_doc.stdout}"
+        # sidra doc displays contracts
+        r_doc = run([sidra, "doc", str(fmt_src)])
+        assert r_doc.returncode == 0 and "requires x > -100" in r_doc.stdout and "ensures r -> r >= 0" in r_doc.stdout, f"sidra doc missing contracts:\n{r_doc.stdout}"
         print("PASS [contracts_runtime_try_while_cache_dump_js_fmt_doc]")
 
 
-def _run_m2(geisha: str, geisha_abs: str, runtime: str, runtime_abs: str, repo_root: Path, z3_bin: str) -> None:
-    with tempfile.TemporaryDirectory(prefix="geisha_verify_sec_") as td:
+def _run_m2(sidra: str, sidra_abs: str, runtime: str, runtime_abs: str, repo_root: Path, z3_bin: str) -> None:
+    with tempfile.TemporaryDirectory(prefix="sidra_verify_sec_") as td:
         tmp = Path(td)
         # 4a. Proved suite (overflow-safe under BitVec32!)
-        ok_verify = tmp / "ok_verify.gsa"
+        ok_verify = tmp / "ok_verify.sdr"
         ok_verify.write_text(
             "def safeDiv(a: Int, b: Int): Int\n"
             "    requires b != 0\n"
@@ -297,16 +297,16 @@ def _run_m2(geisha: str, geisha_abs: str, runtime: str, runtime_abs: str, repo_r
             "def main() = ()\n",
             encoding="utf-8",
         )
-        r = run([geisha, "verify", "--solver", z3_bin, str(ok_verify)])
+        r = run([sidra, "verify", "--solver", z3_bin, str(ok_verify)])
         assert r.returncode == 0 and "VERIFIED:" in r.stdout, f"expected VERIFIED:\n{r.stdout}\n{r.stderr}"
-        r_json = run([geisha, "verify", "--json", "--solver", z3_bin, str(ok_verify)])
+        r_json = run([sidra, "verify", "--json", "--solver", z3_bin, str(ok_verify)])
         assert r_json.returncode == 0
         payload = json.loads(r_json.stdout)
         assert payload["ok"] is True and payload["failed"] == 0 and payload["unknown"] == 0 and payload["proved"] >= 10, f"unexpected json: {payload}"
         print(f"PASS [smt_verify_proved]: {payload['proved']} obligations proved across {payload['functions']} functions")
 
         # 4a-bis. ADT & match precision suite (5a: branch let facts, 5b: tag range + repeated match + Option Bool, 5c: custom data)
-        adt_verify = tmp / "adt_verify.gsa"
+        adt_verify = tmp / "adt_verify.sdr"
         adt_verify.write_text(
             "use std.option.{Option, Some, None}\n"
             "data Pair { MkPair(Int, Int) }\n"
@@ -347,7 +347,7 @@ def _run_m2(geisha: str, geisha_abs: str, runtime: str, runtime_abs: str, repo_r
             "def main() = ()\n",
             encoding="utf-8",
         )
-        r_adt = run([geisha, "verify", "--solver", z3_bin, str(adt_verify)])
+        r_adt = run([sidra, "verify", "--solver", z3_bin, str(adt_verify)])
         assert r_adt.returncode == 0 and "VERIFIED:" in r_adt.stdout, f"ADT/match precision suite failed:\n{r_adt.stdout}\n{r_adt.stderr}"
         print("PASS [smt_verify_adt_match_precision]")
 
@@ -590,16 +590,16 @@ def _run_m2(geisha: str, geisha_abs: str, runtime: str, runtime_abs: str, repo_r
         ]
 
         for name, code in adversarial_cases:
-            f = tmp / f"{name}.gsa"
+            f = tmp / f"{name}.sdr"
             f.write_text(code, encoding="utf-8")
-            rj = run([geisha, "verify", "--json", "--solver", z3_bin, str(f)])
+            rj = run([sidra, "verify", "--json", "--solver", z3_bin, str(f)])
             assert rj.returncode == 1, f"adversarial case [{name}] MUST fail (exit 1), got {rj.returncode}:\n{rj.stdout}\n{rj.stderr}"
             jp = json.loads(rj.stdout)
             assert jp["ok"] is False and (jp["failed"] + jp["unknown"]) > 0, f"adversarial case [{name}] vacuously passed: {jp}"
         print(f"PASS [smt_verify_adversarial]: all {len(adversarial_cases)} soundness counterexamples rejected")
 
         # Positive S1-S4 semantic alignment tests
-        s_pos_file = tmp / "s1_s4_positive.gsa"
+        s_pos_file = tmp / "s1_s4_positive.sdr"
         s_pos_file.write_text(
             "def shiftIntMasked(x: Int): Int\n"
             "    requires x == 64\n"
@@ -628,7 +628,7 @@ def _run_m2(geisha: str, geisha_abs: str, runtime: str, runtime_abs: str, repo_r
             "def main() = ()\n",
             encoding="utf-8",
         )
-        rp = run([geisha, "verify", "--json", "--solver", z3_bin, str(s_pos_file)])
+        rp = run([sidra, "verify", "--json", "--solver", z3_bin, str(s_pos_file)])
         assert rp.returncode == 0, f"positive S1-S4 tests failed:\n{rp.stdout}\n{rp.stderr}"
         jp_pos = json.loads(rp.stdout)
         assert jp_pos["ok"] is True and jp_pos["failed"] == 0 and jp_pos["unknown"] == 0, f"unexpected: {jp_pos}"
@@ -760,16 +760,16 @@ def _run_m2(geisha: str, geisha_abs: str, runtime: str, runtime_abs: str, repo_r
             ),
         ]
         for name, code in a_adv_cases:
-            f = tmp / f"{name}.gsa"
+            f = tmp / f"{name}.sdr"
             f.write_text(code, encoding="utf-8")
-            rj = run([geisha, "verify", "--json", "--solver", z3_bin, str(f)])
+            rj = run([sidra, "verify", "--json", "--solver", z3_bin, str(f)])
             assert rj.returncode == 1, f"Astra adversarial case [{name}] MUST fail (exit 1), got {rj.returncode}:\n{rj.stdout}\n{rj.stderr}"
             jp = json.loads(rj.stdout)
             assert jp["ok"] is False and (jp["failed"] + jp["unknown"]) > 0, f"Astra case [{name}] vacuously passed: {jp}"
         print(f"PASS [smt_verify_a1_a5_adversarial]: all {len(a_adv_cases)} Astra A1-A5 soundness cases rejected")
 
         # A1 runtime 3-path test for `while` with `?` under `--contracts=check`
-        a1_rt = tmp / "a1_try_while_rt.gsa"
+        a1_rt = tmp / "a1_try_while_rt.sdr"
         a1_rt.write_text(
             "use std.result.{Result, Ok, Err}\n"
             "def maybeStep(x: Int): Result Int String = if (x == 2) Err(\"stop\") else Ok(x - 1)\n"
@@ -798,7 +798,7 @@ def _run_m2(geisha: str, geisha_abs: str, runtime: str, runtime_abs: str, repo_r
             encoding="utf-8",
         )
         a1_bin = tmp / ("a1_try_while_rt.exe" if sys.platform == "win32" else "a1_try_while_rt")
-        rc_a1 = run([geisha, "--contracts=check", "--runtime", runtime, "-o", str(a1_bin), str(a1_rt)])
+        rc_a1 = run([sidra, "--contracts=check", "--runtime", runtime, "-o", str(a1_bin), str(a1_rt)])
         assert rc_a1.returncode == 0, f"A1 runtime compile failed:\n{rc_a1.stdout}\n{rc_a1.stderr}"
         rr_a1 = run([str(a1_bin)])
         assert rr_a1.returncode == 0, f"A1 runtime 3-path test failed:\n{rr_a1.stdout}\n{rr_a1.stderr}"
@@ -808,15 +808,15 @@ def _run_m2(geisha: str, geisha_abs: str, runtime: str, runtime_abs: str, repo_r
             ("dup_def_dec", "def f(n: Int): Int\n    decreases n\n    decreases n + 1\n= n\ndef main() = ()\n"),
             ("dup_while_dec", "def f(n: Int): Void = {\n    let i = cellNew(n);\n    while (cellGet(i) > 0)\n        decreases cellGet(i)\n        decreases cellGet(i) + 1\n    { cellSet(i, cellGet(i) - 1) }\n}\ndef main() = ()\n"),
         ]:
-            df = tmp / f"{kind}.gsa"
+            df = tmp / f"{kind}.sdr"
             df.write_text(code, encoding="utf-8")
-            rc_d = run([geisha, "check", str(df)])
+            rc_d = run([sidra, "check", str(df)])
             assert rc_d.returncode != 0 and "at most one `decreases` clause" in (rc_d.stdout + rc_d.stderr), (
                 f"A5 {kind} should fail with duplicate decreases diagnostic, got:\n{rc_d.stdout}\n{rc_d.stderr}"
             )
 
         # A6: user var named `loc_count` appears in counterexample, `doc` shows instance contracts, `fmt` indents while/instance contracts idempotently
-        a6_loc = tmp / "a6_loc_count.gsa"
+        a6_loc = tmp / "a6_loc_count.sdr"
         a6_loc.write_text(
             "def checkLoc(loc_count: Int): Int\n"
             "    ensures r -> r > 0\n"
@@ -824,11 +824,11 @@ def _run_m2(geisha: str, geisha_abs: str, runtime: str, runtime_abs: str, repo_r
             "def main() = ()\n",
             encoding="utf-8",
         )
-        r_loc = run([geisha, "verify", "--json", "--solver", z3_bin, str(a6_loc)])
+        r_loc = run([sidra, "verify", "--json", "--solver", z3_bin, str(a6_loc)])
         assert r_loc.returncode == 1
         assert "loc_count" in r_loc.stdout, f"A6: expected `loc_count` in counterexample model, got:\n{r_loc.stdout}"
 
-        a6_doc = tmp / "a6_inst_doc.gsa"
+        a6_doc = tmp / "a6_inst_doc.sdr"
         a6_doc.write_text(
             "pub concept SafeDiv a {\n"
             "    def sdiv(x: a, y: a): a\n"
@@ -841,10 +841,10 @@ def _run_m2(geisha: str, geisha_abs: str, runtime: str, runtime_abs: str, repo_r
             "def main() = ()\n",
             encoding="utf-8",
         )
-        r_doc = run([geisha, "doc", str(a6_doc)])
+        r_doc = run([sidra, "doc", str(a6_doc)])
         assert r_doc.returncode == 0 and "requires y != 0" in r_doc.stdout, f"A6 doc missing instance contract:\n{r_doc.stdout}\n{r_doc.stderr}"
 
-        a6_fmt = tmp / "a6_fmt.gsa"
+        a6_fmt = tmp / "a6_fmt.sdr"
         a6_fmt.write_text(
             "def f(n: Int): Void = {\n"
             "    let i = cellNew(0);\n"
@@ -857,31 +857,31 @@ def _run_m2(geisha: str, geisha_abs: str, runtime: str, runtime_abs: str, repo_r
             encoding="utf-8",
             newline="\n",
         )
-        r_fmt1 = run([geisha, "fmt", "--stdout", str(a6_fmt)])
+        r_fmt1 = run([sidra, "fmt", "--stdout", str(a6_fmt)])
         assert r_fmt1.returncode == 0 and "        invariant cellGet(i) >= 0" in r_fmt1.stdout, f"A6 fmt indent wrong:\n{r_fmt1.stdout}\n{r_fmt1.stderr}"
-        a6_fmt2 = tmp / "a6_fmt2.gsa"
+        a6_fmt2 = tmp / "a6_fmt2.sdr"
         a6_fmt2.write_text(r_fmt1.stdout, encoding="utf-8", newline="\n")
-        r_fmt2 = run([geisha, "fmt", "--stdout", str(a6_fmt2)])
+        r_fmt2 = run([sidra, "fmt", "--stdout", str(a6_fmt2)])
         assert r_fmt2.returncode == 0 and r_fmt2.stdout == r_fmt1.stdout, f"A6 fmt not idempotent:\n{r_fmt1.stdout}\n---\n{r_fmt2.stdout}"
         print("PASS [smt_verify_a1_a6_polish]: A1 runtime 3-path, A5 duplicate decreases, A6 loc_count/doc/fmt verified")
 
 
-def _run_d1(geisha: str, geisha_abs: str, runtime: str, runtime_abs: str, repo_root: Path, z3_bin: str) -> None:
-    with tempfile.TemporaryDirectory(prefix="geisha_verify_sec_") as td:
+def _run_d1(sidra: str, sidra_abs: str, runtime: str, runtime_abs: str, repo_root: Path, z3_bin: str) -> None:
+    with tempfile.TemporaryDirectory(prefix="sidra_verify_sec_") as td:
         tmp = Path(td)
         # D1: Production verified kernels in-place inside host compiler modules + `--fn` filter
         # ------------------------------------------------------------------
         host_kernel_specs = [
             (
-                repo_root / "src" / "diag.gsa",
+                repo_root / "src" / "diag.sdr",
                 ["clampOffset", "clampSpanEnd", "hexDigitUpperByte", "hexNibbleVal"],
             ),
             (
-                repo_root / "src" / "codegen.gsa",
+                repo_root / "src" / "codegen.sdr",
                 ["alignUp8", "alignUp16", "bitmapWordIdx", "bitmapBitMask"],
             ),
             (
-                repo_root / "src" / "codegen" / "wasmgc.gsa",
+                repo_root / "src" / "codegen" / "wasmgc.sdr",
                 [
                     "uleb32Next", "uleb32Byte", "uleb32Len",
                     "sleb32Done", "sleb32Next", "sleb32Byte", "sleb32Len",
@@ -889,7 +889,7 @@ def _run_d1(geisha: str, geisha_abs: str, runtime: str, runtime_abs: str, repo_r
                 ],
             ),
             (
-                repo_root / "src" / "core.gsa",
+                repo_root / "src" / "core.sdr",
                 [
                     "coFreshNextId", "coFreshBatchEnd", "coFlatTotalArity",
                     "coSpecSlotStepArity", "coAnfInFloatPrefix", "coPatSeqStatus", "coInlineBudgetAllows",
@@ -901,7 +901,7 @@ def _run_d1(geisha: str, geisha_abs: str, runtime: str, runtime_abs: str, repo_r
             fn_args: list[str] = []
             for fn_nm in fn_names:
                 fn_args.extend(["--fn", fn_nm])
-            r_vk = run([geisha, "verify", "--json", "--solver", z3_bin, "--src-root", str(repo_root), *fn_args, str(host_path)])
+            r_vk = run([sidra, "verify", "--json", "--solver", z3_bin, "--src-root", str(repo_root), *fn_args, str(host_path)])
             assert r_vk.returncode == 0, f"D1 {host_path.name} verify failed:\n{r_vk.stdout}\n{r_vk.stderr}"
             vk_json = json.loads(r_vk.stdout)
             assert vk_json["ok"] is True and vk_json["failed"] == 0 and vk_json["unknown"] == 0 and vk_json["proved"] >= len(fn_names), (
@@ -910,26 +910,26 @@ def _run_d1(geisha: str, geisha_abs: str, runtime: str, runtime_abs: str, repo_r
             total_vk_proved += vk_json["proved"]
         assert total_vk_proved >= 40, f"D1 expected >= 40 proved kernel obligations across host modules, got {total_vk_proved}"
         r_vk_sub = run([
-            geisha, "verify", "--json", "--solver", z3_bin, "--src-root", str(repo_root),
-            "--fn", "clampOffset", str(repo_root / "src" / "diag.gsa"),
+            sidra, "verify", "--json", "--solver", z3_bin, "--src-root", str(repo_root),
+            "--fn", "clampOffset", str(repo_root / "src" / "diag.sdr"),
         ])
         assert r_vk_sub.returncode == 0
         vk_sub_json = json.loads(r_vk_sub.stdout)
         assert vk_sub_json["ok"] is True and vk_sub_json["functions"] == 1 and vk_sub_json["proved"] >= 1
         r_vk_miss = run([
-            geisha, "verify", "--json", "--solver", z3_bin, "--src-root", str(repo_root),
-            "--fn", "definitely_not_a_real_fn_xyz", str(repo_root / "src" / "diag.gsa"),
+            sidra, "verify", "--json", "--solver", z3_bin, "--src-root", str(repo_root),
+            "--fn", "definitely_not_a_real_fn_xyz", str(repo_root / "src" / "diag.sdr"),
         ])
         assert r_vk_miss.returncode != 0, f"D1 --fn nonexistent should fail, got 0:\n{r_vk_miss.stdout}"
         print(f"PASS [d1_verified_kernels]: {total_vk_proved} obligations proved in-place across 4 compiler host modules, --fn filter verified")
 
 
-def _run_d3_d4(geisha: str, geisha_abs: str, runtime: str, runtime_abs: str, repo_root: Path, z3_bin: str) -> None:
-    with tempfile.TemporaryDirectory(prefix="geisha_verify_sec_") as td:
+def _run_d3_d4(sidra: str, sidra_abs: str, runtime: str, runtime_abs: str, repo_root: Path, z3_bin: str) -> None:
+    with tempfile.TemporaryDirectory(prefix="sidra_verify_sec_") as td:
         tmp = Path(td)
         # D3: Verification-Driven Optimization (`--verified-opt`) + 3 Soundness Iron Laws
         # ------------------------------------------------------------------
-        d3_pos = tmp / "d3_pos.gsa"
+        d3_pos = tmp / "d3_pos.sdr"
         d3_pos.write_text(
             "use std.str.{intToStr}\n"
             "def safeDiv(a: Int, b: Int): Int\n"
@@ -959,7 +959,7 @@ def _run_d3_d4(geisha: str, geisha_abs: str, runtime: str, runtime_abs: str, rep
             newline="\n",
         )
         d3_pos_ll = tmp / "d3_pos.ll"
-        r_d3_ir = run([geisha, "--verified-opt", "--solver", z3_bin, "-e", "-o", str(d3_pos_ll), str(d3_pos)])
+        r_d3_ir = run([sidra, "--verified-opt", "--solver", z3_bin, "-e", "-o", str(d3_pos_ll), str(d3_pos)])
         assert r_d3_ir.returncode == 0, f"D3 positive IR compile failed:\n{r_d3_ir.stdout}\n{r_d3_ir.stderr}"
         pos_ir = d3_pos_ll.read_text(encoding="utf-8")
         safe_div_ir = fn_ir_block(pos_ir, "safeDiv")
@@ -974,7 +974,7 @@ def _run_d3_d4(geisha: str, geisha_abs: str, runtime: str, runtime_abs: str, rep
         assert "arr.bad_len" not in safe_alloc_ir, f"D3 safeAlloc did not elide arr.bad_len:\n{safe_alloc_ir}"
 
         d3_pos_bin = tmp / ("d3_pos.exe" if sys.platform == "win32" else "d3_pos")
-        r_d3_bin = run([geisha, "--verified-opt", "--solver", z3_bin, "--runtime", runtime, "-O2", "-o", str(d3_pos_bin), str(d3_pos)])
+        r_d3_bin = run([sidra, "--verified-opt", "--solver", z3_bin, "--runtime", runtime, "-O2", "-o", str(d3_pos_bin), str(d3_pos)])
         assert r_d3_bin.returncode == 0, f"D3 positive -O2 build failed:\n{r_d3_bin.stdout}\n{r_d3_bin.stderr}"
         r_d3_run = run([str(d3_pos_bin)])
         assert r_d3_run.returncode == 0 and r_d3_run.stdout.strip() == "27:2147483655", (
@@ -982,7 +982,7 @@ def _run_d3_d4(geisha: str, geisha_abs: str, runtime: str, runtime_abs: str, rep
         )
 
         # D3 Adversarial Negative 1 (Iron Law 1: unverified caller MUST exclude callee with `requires`)
-        d3_neg1 = tmp / "d3_neg_unverified_caller.gsa"
+        d3_neg1 = tmp / "d3_neg_unverified_caller.sdr"
         d3_neg1.write_text(
             "def idxWithReq(arr: MutArray Int, i: Int): Int\n"
             "    requires i >= 0 && i < arrayLen(arr)\n"
@@ -996,19 +996,19 @@ def _run_d3_d4(geisha: str, geisha_abs: str, runtime: str, runtime_abs: str, rep
             newline="\n",
         )
         d3_neg1_ll = tmp / "d3_neg1.ll"
-        r_n1_ir = run([geisha, "--verified-opt", "--solver", z3_bin, "-e", "-o", str(d3_neg1_ll), str(d3_neg1)])
+        r_n1_ir = run([sidra, "--verified-opt", "--solver", z3_bin, "-e", "-o", str(d3_neg1_ll), str(d3_neg1)])
         assert r_n1_ir.returncode == 0, f"D3 neg1 IR compile failed:\n{r_n1_ir.stdout}\n{r_n1_ir.stderr}"
         n1_ir = fn_ir_block(d3_neg1_ll.read_text(encoding="utf-8"), "idxWithReq")
         assert "arr.oob_trap" in n1_ir, f"D3 Iron Law 1 violated: unverified caller elided arr.oob_trap!\n{n1_ir}"
         assert "llvm.assume" not in n1_ir, f"D3 Iron Law 1 violated: unverified caller emitted @llvm.assume!\n{n1_ir}"
         d3_neg1_bin = tmp / ("d3_neg1.exe" if sys.platform == "win32" else "d3_neg1")
-        r_n1_bin = run([geisha, "--verified-opt", "--solver", z3_bin, "--runtime", runtime, "-O2", "-o", str(d3_neg1_bin), str(d3_neg1)])
+        r_n1_bin = run([sidra, "--verified-opt", "--solver", z3_bin, "--runtime", runtime, "-O2", "-o", str(d3_neg1_bin), str(d3_neg1)])
         assert r_n1_bin.returncode == 0
         r_n1_run = run([str(d3_neg1_bin)])
         assert r_n1_run.returncode != 0, f"D3 Iron Law 1 violated: OOB access did NOT trap! rc={r_n1_run.returncode}"
 
         # D3 Adversarial Negative 2 (Iron Law 2: function containing `assume(...)` MUST be excluded)
-        d3_neg2 = tmp / "d3_neg_assume.gsa"
+        d3_neg2 = tmp / "d3_neg_assume.sdr"
         d3_neg2.write_text(
             "def idxWithAssume(arr: MutArray Int, i: Int): Int = {\n"
             "    assume(i >= 0 && i < arrayLen(arr));\n"
@@ -1023,25 +1023,25 @@ def _run_d3_d4(geisha: str, geisha_abs: str, runtime: str, runtime_abs: str, rep
             newline="\n",
         )
         d3_neg2_ll = tmp / "d3_neg2.ll"
-        r_n2_ir = run([geisha, "--verified-opt", "--solver", z3_bin, "-e", "-o", str(d3_neg2_ll), str(d3_neg2)])
+        r_n2_ir = run([sidra, "--verified-opt", "--solver", z3_bin, "-e", "-o", str(d3_neg2_ll), str(d3_neg2)])
         assert r_n2_ir.returncode == 0, f"D3 neg2 IR compile failed:\n{r_n2_ir.stdout}\n{r_n2_ir.stderr}"
         n2_ir = fn_ir_block(d3_neg2_ll.read_text(encoding="utf-8"), "idxWithAssume")
         assert "arr.oob_trap" in n2_ir, f"D3 Iron Law 2 violated: assume() elided arr.oob_trap!\n{n2_ir}"
         assert "llvm.assume" not in n2_ir, f"D3 Iron Law 2 violated: assume() emitted @llvm.assume!\n{n2_ir}"
         d3_neg2_bin = tmp / ("d3_neg2.exe" if sys.platform == "win32" else "d3_neg2")
-        r_n2_bin = run([geisha, "--verified-opt", "--solver", z3_bin, "--runtime", runtime, "-O2", "-o", str(d3_neg2_bin), str(d3_neg2)])
+        r_n2_bin = run([sidra, "--verified-opt", "--solver", z3_bin, "--runtime", runtime, "-O2", "-o", str(d3_neg2_bin), str(d3_neg2)])
         assert r_n2_bin.returncode == 0
         r_n2_run = run([str(d3_neg2_bin)])
         assert r_n2_run.returncode != 0, f"D3 Iron Law 2 violated: assume() OOB access did NOT trap! rc={r_n2_run.returncode}"
 
-        # D3 Cache Isolation: `geisha run` vs `geisha run --verified-opt`
-        r_run_plain = run([geisha, "run", "--runtime", runtime, str(d3_pos)])
+        # D3 Cache Isolation: `sidra run` vs `sidra run --verified-opt`
+        r_run_plain = run([sidra, "run", "--runtime", runtime, str(d3_pos)])
         assert r_run_plain.returncode == 0 and r_run_plain.stdout.strip() == "27:2147483655", (
-            f"D3 plain geisha run failed:\n{r_run_plain.stdout}\n{r_run_plain.stderr}"
+            f"D3 plain sidra run failed:\n{r_run_plain.stdout}\n{r_run_plain.stderr}"
         )
-        r_run_vopt = run([geisha, "run", "--verified-opt", "--solver", z3_bin, "--runtime", runtime, str(d3_pos)])
+        r_run_vopt = run([sidra, "run", "--verified-opt", "--solver", z3_bin, "--runtime", runtime, str(d3_pos)])
         assert r_run_vopt.returncode == 0 and r_run_vopt.stdout.strip() == "27:2147483655", (
-            f"D3 --verified-opt geisha run failed:\n{r_run_vopt.stdout}\n{r_run_vopt.stderr}"
+            f"D3 --verified-opt sidra run failed:\n{r_run_vopt.stdout}\n{r_run_vopt.stderr}"
         )
 
         # V1 Adversarial: unverified callee & assume-tainted callee with false `ensures` MUST NOT poison caller
@@ -1071,21 +1071,21 @@ def _run_d3_d4(geisha: str, geisha_abs: str, runtime: str, runtime_abs: str, rep
                 "def main(): Void = { let _ = victim(99); () }\n",
             ),
         ]:
-            v1_src = tmp / f"{v1_name}.gsa"
+            v1_src = tmp / f"{v1_name}.sdr"
             v1_src.write_text(v1_code, encoding="utf-8", newline="\n")
             v1_ll = tmp / f"{v1_name}.ll"
-            r_v1_ir = run([geisha, "--verified-opt", "--solver", z3_bin, "-e", "-o", str(v1_ll), str(v1_src)])
+            r_v1_ir = run([sidra, "--verified-opt", "--solver", z3_bin, "-e", "-o", str(v1_ll), str(v1_src)])
             assert r_v1_ir.returncode == 0, f"V1 {v1_name} IR compile failed:\n{r_v1_ir.stdout}\n{r_v1_ir.stderr}"
             vic_ir = fn_ir_block(v1_ll.read_text(encoding="utf-8"), "victim")
             assert "arr.oob_trap" in vic_ir, f"V1 {v1_name}: false callee ensures elided arr.oob_trap in victim!\n{vic_ir}"
             v1_bin = tmp / (f"{v1_name}.exe" if sys.platform == "win32" else v1_name)
-            r_v1_bin = run([geisha, "--verified-opt", "--solver", z3_bin, "--runtime", runtime, "-O2", "-o", str(v1_bin), str(v1_src)])
+            r_v1_bin = run([sidra, "--verified-opt", "--solver", z3_bin, "--runtime", runtime, "-O2", "-o", str(v1_bin), str(v1_src)])
             assert r_v1_bin.returncode == 0
             r_v1_run = run([str(v1_bin)])
             assert r_v1_run.returncode != 0, f"V1 {v1_name}: OOB access in victim did NOT trap! rc={r_v1_run.returncode}"
 
         # V2 Adversarial: zero-caller `requires` & `--no-main` MUST NOT elide bounds checks
-        v2_src = tmp / "v2_nomain_req.gsa"
+        v2_src = tmp / "v2_nomain_req.sdr"
         v2_src.write_text(
             "pub def fastGet(arr: MutArray Int, i: Int): Int\n"
             "    requires 0 <= i && i < arrayLen(arr)\n"
@@ -1094,7 +1094,7 @@ def _run_d3_d4(geisha: str, geisha_abs: str, runtime: str, runtime_abs: str, rep
             newline="\n",
         )
         v2_ll = tmp / "v2_nomain_req.ll"
-        r_v2_ir = run([geisha, "--verified-opt", "--no-main", "--solver", z3_bin, "-e", "-o", str(v2_ll), str(v2_src)])
+        r_v2_ir = run([sidra, "--verified-opt", "--no-main", "--solver", z3_bin, "-e", "-o", str(v2_ll), str(v2_src)])
         assert r_v2_ir.returncode == 0, f"V2 --no-main IR compile failed:\n{r_v2_ir.stdout}\n{r_v2_ir.stderr}"
         fg_ir = fn_ir_block(v2_ll.read_text(encoding="utf-8"), "fastGet")
         assert "arr.oob_trap" in fg_ir and "llvm.assume" not in fg_ir, (
@@ -1102,7 +1102,7 @@ def _run_d3_d4(geisha: str, geisha_abs: str, runtime: str, runtime_abs: str, rep
         )
 
         # V3 Regression: tail-recursive function with `ensures` MUST keep `tail call` TCO under `--verified-opt`
-        v3_src = tmp / "v3_tco.gsa"
+        v3_src = tmp / "v3_tco.sdr"
         v3_src.write_text(
             "def countDown(n: Int): Int\n"
             "    requires n >= 0\n"
@@ -1114,13 +1114,13 @@ def _run_d3_d4(geisha: str, geisha_abs: str, runtime: str, runtime_abs: str, rep
             newline="\n",
         )
         v3_ll = tmp / "v3_tco.ll"
-        r_v3_ir = run([geisha, "--verified-opt", "--solver", z3_bin, "-e", "-o", str(v3_ll), str(v3_src)])
+        r_v3_ir = run([sidra, "--verified-opt", "--solver", z3_bin, "-e", "-o", str(v3_ll), str(v3_src)])
         assert r_v3_ir.returncode == 0, f"V3 TCO IR compile failed:\n{r_v3_ir.stdout}\n{r_v3_ir.stderr}"
         cd_ir = fn_ir_block(v3_ll.read_text(encoding="utf-8"), "countDown")
         assert "tail call" in cd_ir, f"V3 violated: countDown lost tail call TCO under --verified-opt!\n{cd_ir}"
 
         # W1 Adversarial: non-let `arrayNew` / `arrayNewZeroed` MUST emit length>=0 VC and preserve `arr.bad_len`
-        w1_src = tmp / "w1_nonlet_arraynew.gsa"
+        w1_src = tmp / "w1_nonlet_arraynew.sdr"
         w1_src.write_text(
             "def direct(n: Int): MutArray Int = arrayNew(n, 0)\n"
             "def nested(n: Int): Int = arrayLen(arrayNew(n, 0))\n"
@@ -1134,12 +1134,12 @@ def _run_d3_d4(geisha: str, geisha_abs: str, runtime: str, runtime_abs: str, rep
             encoding="utf-8",
             newline="\n",
         )
-        r_w1_v = run([geisha, "verify", "--json", "--solver", z3_bin, str(w1_src)])
+        r_w1_v = run([sidra, "verify", "--json", "--solver", z3_bin, str(w1_src)])
         assert r_w1_v.returncode == 1, f"W1 verify MUST fail (exit 1), got {r_w1_v.returncode}:\n{r_w1_v.stdout}\n{r_w1_v.stderr}"
         w1_j = json.loads(r_w1_v.stdout)
         assert w1_j["failed"] >= 3, f"W1 expected >=3 failed bounds VCs (direct/nested/zeroed), got: {w1_j}"
         w1_ll = tmp / "w1_nonlet_arraynew.ll"
-        r_w1_ir = run([geisha, "--verified-opt", "--solver", z3_bin, "-e", "-o", str(w1_ll), str(w1_src)])
+        r_w1_ir = run([sidra, "--verified-opt", "--solver", z3_bin, "-e", "-o", str(w1_ll), str(w1_src)])
         assert r_w1_ir.returncode == 0, f"W1 IR compile failed:\n{r_w1_ir.stdout}\n{r_w1_ir.stderr}"
         w1_ir_txt = w1_ll.read_text(encoding="utf-8")
         for fn_nm in ("direct", "nested", "zeroed"):
@@ -1147,7 +1147,7 @@ def _run_d3_d4(geisha: str, geisha_abs: str, runtime: str, runtime_abs: str, rep
             assert "arr.bad_len" in blk, f"W1 violated: {fn_nm} elided arr.bad_len without requires n >= 0!\n{blk}"
 
         # W2 Adversarial: implicit non-aliasing precondition on mutable params MUST participate in upward call-graph fixed-point
-        w2_src = tmp / "w2_alias_precond.gsa"
+        w2_src = tmp / "w2_alias_precond.sdr"
         w2_src.write_text(
             "def readAfter(a: Cell Int, b: Cell Int): Int = {\n"
             "    cellSet(a, 1);\n"
@@ -1160,18 +1160,18 @@ def _run_d3_d4(geisha: str, geisha_abs: str, runtime: str, runtime_abs: str, rep
             newline="\n",
         )
         w2_ll = tmp / "w2_alias_precond.ll"
-        r_w2_ir = run([geisha, "--verified-opt", "--solver", z3_bin, "-e", "-o", str(w2_ll), str(w2_src)])
+        r_w2_ir = run([sidra, "--verified-opt", "--solver", z3_bin, "-e", "-o", str(w2_ll), str(w2_src)])
         assert r_w2_ir.returncode == 0, f"W2 IR compile failed:\n{r_w2_ir.stdout}\n{r_w2_ir.stderr}"
         ra_ir = fn_ir_block(w2_ll.read_text(encoding="utf-8"), "readAfter")
         assert "llvm.assume" not in ra_ir, f"W2 violated: aliased caller emitted false @llvm.assume in readAfter!\n{ra_ir}"
         w2_exp_ll = tmp / "w2_alias_export.ll"
-        r_w2_exp = run([geisha, "--verified-opt", "--export", "readAfter", "--solver", z3_bin, "-e", "-o", str(w2_exp_ll), str(w2_src)])
+        r_w2_exp = run([sidra, "--verified-opt", "--export", "readAfter", "--solver", z3_bin, "-e", "-o", str(w2_exp_ll), str(w2_src)])
         assert r_w2_exp.returncode == 0
         ra_exp_ir = fn_ir_block(w2_exp_ll.read_text(encoding="utf-8"), "readAfter")
         assert "llvm.assume" not in ra_exp_ir, f"W2 violated: exported readAfter emitted @llvm.assume!\n{ra_exp_ir}"
 
         # W3 Adversarial: side-effecting `assert(...)` MUST fail verification (unknown) and NOT poison caller with false `ensures`
-        w3_src = tmp / "w3_impure_assert.gsa"
+        w3_src = tmp / "w3_impure_assert.sdr"
         w3_src.write_text(
             "def readCell(): Int\n"
             "    ensures r -> r == 7\n"
@@ -1189,20 +1189,20 @@ def _run_d3_d4(geisha: str, geisha_abs: str, runtime: str, runtime_abs: str, rep
             encoding="utf-8",
             newline="\n",
         )
-        r_w3_v = run([geisha, "verify", "--json", "--solver", z3_bin, str(w3_src)])
+        r_w3_v = run([sidra, "verify", "--json", "--solver", z3_bin, str(w3_src)])
         assert r_w3_v.returncode == 1, f"W3 verify MUST fail (exit 1), got {r_w3_v.returncode}:\n{r_w3_v.stdout}\n{r_w3_v.stderr}"
         w3_ll = tmp / "w3_impure_assert.ll"
-        r_w3_ir = run([geisha, "--verified-opt", "--solver", z3_bin, "-e", "-o", str(w3_ll), str(w3_src)])
+        r_w3_ir = run([sidra, "--verified-opt", "--solver", z3_bin, "-e", "-o", str(w3_ll), str(w3_src)])
         assert r_w3_ir.returncode == 0, f"W3 IR compile failed:\n{r_w3_ir.stdout}\n{r_w3_ir.stderr}"
         caller_ir = fn_ir_block(w3_ll.read_text(encoding="utf-8"), "callerOfReadCell")
         assert "llvm.assume" not in caller_ir, f"W3 violated: side-effecting assert poisoned callerOfReadCell with @llvm.assume!\n{caller_ir}"
 
-        # W4 CLI: `geisha eval` and `geisha eval --verified-opt`
-        r_eval1 = run([geisha, "eval", "--runtime", runtime, 'printLn("eval-ok")'])
+        # W4 CLI: `sidra eval` and `sidra eval --verified-opt`
+        r_eval1 = run([sidra, "eval", "--runtime", runtime, 'printLn("eval-ok")'])
         assert r_eval1.returncode == 0 and r_eval1.stdout.strip() == "eval-ok", (
             f"W4 plain eval failed:\n{r_eval1.stdout}\n{r_eval1.stderr}"
         )
-        r_eval2 = run([geisha, "eval", "--verified-opt", "--solver", z3_bin, "--runtime", runtime, 'printLn("eval-vopt-ok")'])
+        r_eval2 = run([sidra, "eval", "--verified-opt", "--solver", z3_bin, "--runtime", runtime, 'printLn("eval-vopt-ok")'])
         assert r_eval2.returncode == 0 and r_eval2.stdout.strip() == "eval-vopt-ok", (
             f"W4 --verified-opt eval failed:\n{r_eval2.stdout}\n{r_eval2.stderr}"
         )
@@ -1253,12 +1253,12 @@ def _run_d3_d4(geisha: str, geisha_abs: str, runtime: str, runtime_abs: str, rep
                 "def main(): Void = { let _ = matchOptCell(true); () }\n",
             ),
         ]:
-            x_src = tmp / f"{x_name}.gsa"
+            x_src = tmp / f"{x_name}.sdr"
             x_src.write_text(x_code, encoding="utf-8", newline="\n")
-            r_xv = run([geisha, "verify", "--json", "--solver", z3_bin, str(x_src)])
+            r_xv = run([sidra, "verify", "--json", "--solver", z3_bin, str(x_src)])
             assert r_xv.returncode == 1, f"X1-X3 {x_name} verify MUST fail (exit 1), got {r_xv.returncode}:\n{r_xv.stdout}\n{r_xv.stderr}"
             x_ll = tmp / f"{x_name}.ll"
-            r_xir = run([geisha, "--verified-opt", "--solver", z3_bin, "-e", "-o", str(x_ll), str(x_src)])
+            r_xir = run([sidra, "--verified-opt", "--solver", z3_bin, "-e", "-o", str(x_ll), str(x_src)])
             assert r_xir.returncode == 0, f"X1-X3 {x_name} IR compile failed:\n{r_xir.stdout}\n{r_xir.stderr}"
             x_blk = fn_ir_block(x_ll.read_text(encoding="utf-8"), x_target_fn)
             assert "llvm.assume" not in x_blk, f"X1-X3 {x_name} emitted false @llvm.assume in {x_target_fn}!\n{x_blk}"
@@ -1339,18 +1339,18 @@ def _run_d3_d4(geisha: str, geisha_abs: str, runtime: str, runtime_abs: str, rep
                 "def main(): Void = { let _ = observeArr(); () }\n",
             ),
         ]:
-            y_src = tmp / f"{y_name}.gsa"
+            y_src = tmp / f"{y_name}.sdr"
             y_src.write_text(y_code, encoding="utf-8", newline="\n")
-            r_yv = run([geisha, "verify", "--json", "--solver", z3_bin, str(y_src)])
+            r_yv = run([sidra, "verify", "--json", "--solver", z3_bin, str(y_src)])
             assert r_yv.returncode == 1, f"Y1-Y2 {y_name} verify MUST fail (exit 1), got {r_yv.returncode}:\n{r_yv.stdout}\n{r_yv.stderr}"
             y_ll = tmp / f"{y_name}.ll"
-            r_yir = run([geisha, "--verified-opt", "--solver", z3_bin, "-e", "-o", str(y_ll), str(y_src)])
+            r_yir = run([sidra, "--verified-opt", "--solver", z3_bin, "-e", "-o", str(y_ll), str(y_src)])
             assert r_yir.returncode == 0, f"Y1-Y2 {y_name} IR compile failed:\n{r_yir.stdout}\n{r_yir.stderr}"
             y_blk = fn_ir_block(y_ll.read_text(encoding="utf-8"), y_target_fn)
             assert "llvm.assume" not in y_blk, f"Y1-Y2 {y_name} emitted false @llvm.assume in {y_target_fn}!\n{y_blk}"
 
         # Y3 Positive: `arrayNewZeroed` on `MutArray Bool` and `MutArray Int64` proves 100% cleanly
-        y3_src = tmp / "y3_zerosorts.gsa"
+        y3_src = tmp / "y3_zerosorts.sdr"
         y3_src.write_text(
             "def checkZeroBool(n: Int): Bool\n"
             "    requires n > 0\n"
@@ -1370,15 +1370,15 @@ def _run_d3_d4(geisha: str, geisha_abs: str, runtime: str, runtime_abs: str, rep
             encoding="utf-8",
             newline="\n",
         )
-        r_y3 = run([geisha, "verify", "--json", "--solver", z3_bin, str(y3_src)])
+        r_y3 = run([sidra, "verify", "--json", "--solver", z3_bin, str(y3_src)])
         assert r_y3.returncode == 0, f"Y3 zerosorts verify failed:\n{r_y3.stdout}\n{r_y3.stderr}"
         y3_j = json.loads(r_y3.stdout)
         assert y3_j["ok"] is True and y3_j["failed"] == 0 and y3_j["unknown"] == 0 and y3_j["proved"] >= 6, (
             f"Y3 zerosorts unexpected summary: {y3_j}"
         )
 
-        # Y4 Negative: `geisha eval --timeout -1` MUST reject non-positive timeout
-        r_y4 = run([geisha, "eval", "--timeout", "-1", "1"])
+        # Y4 Negative: `sidra eval --timeout -1` MUST reject non-positive timeout
+        r_y4 = run([sidra, "eval", "--timeout", "-1", "1"])
         assert r_y4.returncode != 0 and "positive integer" in (r_y4.stdout + r_y4.stderr), (
             f"Y4 eval --timeout -1 should fail with positive-integer diagnostic:\nrc={r_y4.returncode}\nout={r_y4.stdout}\nerr={r_y4.stderr}"
         )
@@ -1479,12 +1479,12 @@ def _run_d3_d4(geisha: str, geisha_abs: str, runtime: str, runtime_abs: str, rep
                 "def main(): Void = { let _ = observeHandle(); () }\n",
             ),
         ]:
-            z_src = tmp / f"{z_name}.gsa"
+            z_src = tmp / f"{z_name}.sdr"
             z_src.write_text(z_code, encoding="utf-8", newline="\n")
-            r_zv = run([geisha, "verify", "--json", "--solver", z3_bin, str(z_src)])
+            r_zv = run([sidra, "verify", "--json", "--solver", z3_bin, str(z_src)])
             assert r_zv.returncode == 1, f"Z1 {z_name} verify MUST fail (exit 1), got {r_zv.returncode}:\n{r_zv.stdout}\n{r_zv.stderr}"
             z_ll = tmp / f"{z_name}.ll"
-            r_zir = run([geisha, "--verified-opt", "--solver", z3_bin, "-e", "-o", str(z_ll), str(z_src)])
+            r_zir = run([sidra, "--verified-opt", "--solver", z3_bin, "-e", "-o", str(z_ll), str(z_src)])
             assert r_zir.returncode == 0, f"Z1 {z_name} IR compile failed:\n{r_zir.stdout}\n{r_zir.stderr}"
             z_blk = fn_ir_block(z_ll.read_text(encoding="utf-8"), z_target_fn)
             assert "call void @llvm.assume" not in z_blk, f"Z1 {z_name} emitted false @llvm.assume in {z_target_fn}!\n{z_blk}"
@@ -1492,7 +1492,7 @@ def _run_d3_d4(geisha: str, geisha_abs: str, runtime: str, runtime_abs: str, rep
         # Z4 Adversarial: extern C functions whose names start with intrinsic prefixes
         # (`math`, `bit`, `bits`, `float`, `f32`, `intToF`) MUST NEVER be treated as local-only intrinsics.
         for ext_nm in ["mathNotify", "bitNotify", "bitsNotify", "floatNotify", "f32Notify", "intToFNotify"]:
-            z4_src = tmp / f"z4_{ext_nm}.gsa"
+            z4_src = tmp / f"z4_{ext_nm}.sdr"
             z4_src.write_text(
                 f'extern "review_notify" def {ext_nm}(): Void\n'
                 "def slot: Cell (Cell Int) = cellNew(cellNew(0))\n"
@@ -1509,16 +1509,16 @@ def _run_d3_d4(geisha: str, geisha_abs: str, runtime: str, runtime_abs: str, rep
                 encoding="utf-8",
                 newline="\n",
             )
-            r_z4v = run([geisha, "verify", "--json", "--solver", z3_bin, str(z4_src)])
+            r_z4v = run([sidra, "verify", "--json", "--solver", z3_bin, str(z4_src)])
             assert r_z4v.returncode == 1, f"Z4 {ext_nm} verify MUST fail (exit 1), got {r_z4v.returncode}:\n{r_z4v.stdout}\n{r_z4v.stderr}"
             z4_ll = tmp / f"z4_{ext_nm}.ll"
-            r_z4ir = run([geisha, "--verified-opt", "--solver", z3_bin, "-e", "-o", str(z4_ll), str(z4_src)])
+            r_z4ir = run([sidra, "--verified-opt", "--solver", z3_bin, "-e", "-o", str(z4_ll), str(z4_src)])
             assert r_z4ir.returncode == 0, f"Z4 {ext_nm} IR compile failed:\n{r_z4ir.stdout}\n{r_z4ir.stderr}"
             z4_blk = fn_ir_block(z4_ll.read_text(encoding="utf-8"), "observe")
             assert "call void @llvm.assume" not in z4_blk, f"Z4 {ext_nm} emitted false @llvm.assume in observe!\n{z4_blk}"
 
         # Z4 Positive control: genuine pure intrinsics (`bitAnd`, `mathAbs`) MUST NOT trigger spurious cell havoc
-        z4_pos_src = tmp / "z4_pure_intrinsics.gsa"
+        z4_pos_src = tmp / "z4_pure_intrinsics.sdr"
         z4_pos_src.write_text(
             "def observePure(): Int = {\n"
             "    let c = cellNew(1);\n"
@@ -1531,14 +1531,14 @@ def _run_d3_d4(geisha: str, geisha_abs: str, runtime: str, runtime_abs: str, rep
             encoding="utf-8",
             newline="\n",
         )
-        r_z4pv = run([geisha, "verify", "--json", "--solver", z3_bin, str(z4_pos_src)])
+        r_z4pv = run([sidra, "verify", "--json", "--solver", z3_bin, str(z4_pos_src)])
         assert r_z4pv.returncode == 0, f"Z4 pure intrinsics verify failed:\n{r_z4pv.stdout}\n{r_z4pv.stderr}"
         z4p_j = json.loads(r_z4pv.stdout)
         assert z4p_j["ok"] is True and z4p_j["failed"] == 0 and z4p_j["unknown"] == 0 and z4p_j["proved"] >= 1, (
             f"Z4 pure intrinsics unexpected summary: {z4p_j}"
         )
         z4p_ll = tmp / "z4_pure_intrinsics.ll"
-        r_z4pir = run([geisha, "--verified-opt", "--solver", z3_bin, "-e", "-o", str(z4p_ll), str(z4_pos_src)])
+        r_z4pir = run([sidra, "--verified-opt", "--solver", z3_bin, "-e", "-o", str(z4p_ll), str(z4_pos_src)])
         assert r_z4pir.returncode == 0, f"Z4 pure intrinsics IR compile failed:\n{r_z4pir.stdout}\n{r_z4pir.stderr}"
         z4p_blk = fn_ir_block(z4p_ll.read_text(encoding="utf-8"), "observePure")
         assert "call void @llvm.assume" in z4p_blk, f"Z4 pure intrinsics should still emit @llvm.assume in observePure!\n{z4p_blk}"
@@ -1571,7 +1571,7 @@ def _run_d3_d4(geisha: str, geisha_abs: str, runtime: str, runtime_abs: str, rep
             assert r_lk.returncode == 0, f"Z5 link failed ({out_bin.name}):\n{r_lk.stdout}\n{r_lk.stderr}"
 
         # Z5a: `extern "review_assert" def assert(b: Bool): Void`
-        z5a_src = tmp / "z5_exact_extern_assert.gsa"
+        z5a_src = tmp / "z5_exact_extern_assert.sdr"
         z5a_src.write_text(
             "use std.str.intToStr\n"
             'extern "review_assert" def assert(b: Bool): Void\n'
@@ -1581,7 +1581,7 @@ def _run_d3_d4(geisha: str, geisha_abs: str, runtime: str, runtime_abs: str, rep
             newline="\n",
         )
         z5a_ll = tmp / "z5a_vopt.ll"
-        r_z5a_ir = run([geisha, "--verified-opt", "--solver", z3_bin, "-e", "-o", str(z5a_ll), str(z5a_src)])
+        r_z5a_ir = run([sidra, "--verified-opt", "--solver", z3_bin, "-e", "-o", str(z5a_ll), str(z5a_src)])
         assert r_z5a_ir.returncode == 0, f"Z5a IR compile failed:\n{r_z5a_ir.stdout}\n{r_z5a_ir.stderr}"
         z5a_blk = fn_ir_block(z5a_ll.read_text(encoding="utf-8"), "observe")
         assert "call void @review_assert" in z5a_blk, f"Z5a missing @review_assert call!\n{z5a_blk}"
@@ -1593,7 +1593,7 @@ def _run_d3_d4(geisha: str, geisha_abs: str, runtime: str, runtime_abs: str, rep
         ]:
             z5a_m_ll = tmp / f"z5a_{mode_lbl}.ll"
             z5a_bin = tmp / (f"z5a_{mode_lbl}.exe" if sys.platform == "win32" else f"z5a_{mode_lbl}")
-            r_z5a_b = run([geisha, *extra_flags, "-e", "-o", str(z5a_m_ll), str(z5a_src)])
+            r_z5a_b = run([sidra, *extra_flags, "-e", "-o", str(z5a_m_ll), str(z5a_src)])
             assert r_z5a_b.returncode == 0, f"Z5a ({mode_lbl}) IR build failed:\n{r_z5a_b.stdout}\n{r_z5a_b.stderr}"
             link_with_z5_stub(z5a_m_ll, z5a_bin)
             r_z5a_r = run([str(z5a_bin)])
@@ -1602,7 +1602,7 @@ def _run_d3_d4(geisha: str, geisha_abs: str, runtime: str, runtime_abs: str, rep
             )
 
         # Z5b: `extern "review_add" def bitAnd(a: Int, b: Int): Int`
-        z5b_src = tmp / "z5_exact_extern_bitand.gsa"
+        z5b_src = tmp / "z5_exact_extern_bitand.sdr"
         z5b_src.write_text(
             "use std.str.intToStr\n"
             'extern "review_add" def bitAnd(a: Int, b: Int): Int\n'
@@ -1614,7 +1614,7 @@ def _run_d3_d4(geisha: str, geisha_abs: str, runtime: str, runtime_abs: str, rep
         for mode_lbl, extra_flags in [("default", []), ("vopt", ["--verified-opt", "--solver", z3_bin])]:
             z5b_m_ll = tmp / f"z5b_{mode_lbl}.ll"
             z5b_bin = tmp / (f"z5b_{mode_lbl}.exe" if sys.platform == "win32" else f"z5b_{mode_lbl}")
-            r_z5b_b = run([geisha, *extra_flags, "-e", "-o", str(z5b_m_ll), str(z5b_src)])
+            r_z5b_b = run([sidra, *extra_flags, "-e", "-o", str(z5b_m_ll), str(z5b_src)])
             assert r_z5b_b.returncode == 0, f"Z5b ({mode_lbl}) IR build failed:\n{r_z5b_b.stdout}\n{r_z5b_b.stderr}"
             link_with_z5_stub(z5b_m_ll, z5b_bin)
             r_z5b_r = run([str(z5b_bin)])
@@ -1623,7 +1623,7 @@ def _run_d3_d4(geisha: str, geisha_abs: str, runtime: str, runtime_abs: str, rep
             )
 
         # Z5c: user `def assert(b: Bool): Void = ()`
-        z5c_src = tmp / "z5_user_def_assert.gsa"
+        z5c_src = tmp / "z5_user_def_assert.sdr"
         z5c_src.write_text(
             "use std.str.intToStr\n"
             "def assert(b: Bool): Void = ()\n"
@@ -1633,12 +1633,12 @@ def _run_d3_d4(geisha: str, geisha_abs: str, runtime: str, runtime_abs: str, rep
             newline="\n",
         )
         z5c_ll = tmp / "z5c_vopt.ll"
-        r_z5c_ir = run([geisha, "--verified-opt", "--solver", z3_bin, "-e", "-o", str(z5c_ll), str(z5c_src)])
+        r_z5c_ir = run([sidra, "--verified-opt", "--solver", z3_bin, "-e", "-o", str(z5c_ll), str(z5c_src)])
         assert r_z5c_ir.returncode == 0, f"Z5c IR compile failed:\n{r_z5c_ir.stdout}\n{r_z5c_ir.stderr}"
         z5c_blk = fn_ir_block(z5c_ll.read_text(encoding="utf-8"), "observe")
         assert "call void @llvm.assume" not in z5c_blk, f"Z5c emitted false @llvm.assume!\n{z5c_blk}"
         z5c_bin = tmp / "z5c_check"
-        r_z5c_b = run([geisha, "--contracts=check", "--runtime", runtime, "-o", str(z5c_bin), str(z5c_src)])
+        r_z5c_b = run([sidra, "--contracts=check", "--runtime", runtime, "-o", str(z5c_bin), str(z5c_src)])
         assert r_z5c_b.returncode == 0, f"Z5c --contracts=check build failed:\n{r_z5c_b.stdout}\n{r_z5c_b.stderr}"
         r_z5c_r = run([str(z5c_bin)])
         assert r_z5c_r.returncode == 0 and r_z5c_r.stdout.strip() == "7", (
@@ -1646,33 +1646,33 @@ def _run_d3_d4(geisha: str, geisha_abs: str, runtime: str, runtime_abs: str, rep
         )
 
         # Z5d: genuine built-in `assert(false)` MUST still fail verify and emit no `@llvm.assume`
-        z5d_src = tmp / "z5_builtin_assert_false.gsa"
+        z5d_src = tmp / "z5_builtin_assert_false.sdr"
         z5d_src.write_text(
             "def observe(): Int = { assert(false); 7 }\n"
             "def main(): Void = { let _ = observe(); () }\n",
             encoding="utf-8",
             newline="\n",
         )
-        r_z5d_v = run([geisha, "verify", "--json", "--solver", z3_bin, str(z5d_src)])
+        r_z5d_v = run([sidra, "verify", "--json", "--solver", z3_bin, str(z5d_src)])
         assert r_z5d_v.returncode == 1, f"Z5d builtin assert(false) MUST fail verify, got {r_z5d_v.returncode}"
         z5d_ll = tmp / "z5d_vopt.ll"
-        r_z5d_ir = run([geisha, "--verified-opt", "--solver", z3_bin, "-e", "-o", str(z5d_ll), str(z5d_src)])
+        r_z5d_ir = run([sidra, "--verified-opt", "--solver", z3_bin, "-e", "-o", str(z5d_ll), str(z5d_src)])
         assert r_z5d_ir.returncode == 0
         z5d_blk = fn_ir_block(z5d_ll.read_text(encoding="utf-8"), "observe")
         assert "call void @llvm.assume" not in z5d_blk, f"Z5d builtin assert(false) emitted false @llvm.assume!\n{z5d_blk}"
 
         # Z6a/Z6c Adversarial: root-module private shadowing (`bitAnd`, `assert`, `cellGet`, `assume`)
-        # MUST NOT leak into unimporting sibling modules (`helper.gsa`) or `<builtin>/std.*`,
+        # MUST NOT leak into unimporting sibling modules (`helper.sdr`) or `<builtin>/std.*`,
         # and `--target wasm-gc --contracts=check` must trap on failed assertions.
         z6_mod_dir = tmp / "z6_mod"
         z6_mod_dir.mkdir()
-        (z6_mod_dir / "helper.gsa").write_text(
+        (z6_mod_dir / "helper.sdr").write_text(
             "pub def libraryBits(a: Int, b: Int): Int = bitAnd(a, b)\n"
             "pub def libraryCheck(b: Bool): Void = assert(b)\n",
             encoding="utf-8",
             newline="\n",
         )
-        (z6_mod_dir / "entry.gsa").write_text(
+        (z6_mod_dir / "entry.sdr").write_text(
             "use helper.{libraryBits, libraryCheck}\n"
             "use std.str.intToStr\n"
             "def bitAnd(a: Int, b: Int): Int = a + b\n"
@@ -1684,7 +1684,7 @@ def _run_d3_d4(geisha: str, geisha_abs: str, runtime: str, runtime_abs: str, rep
         # Native erase & --verified-opt: helper.libraryBits(3, 5) MUST print 1 (not 8)
         for lbl, extra_flags in [("erase", []), ("vopt", ["--verified-opt", "--solver", z3_bin])]:
             z6_bin = tmp / (f"z6_entry_{lbl}.exe" if sys.platform == "win32" else f"z6_entry_{lbl}")
-            r_z6b = run([geisha, *extra_flags, "--src-root", str(z6_mod_dir), "--runtime", runtime, "-o", str(z6_bin), str(z6_mod_dir / "entry.gsa")])
+            r_z6b = run([sidra, *extra_flags, "--src-root", str(z6_mod_dir), "--runtime", runtime, "-o", str(z6_bin), str(z6_mod_dir / "entry.sdr")])
             assert r_z6b.returncode == 0, f"Z6a ({lbl}) build failed:\n{r_z6b.stdout}\n{r_z6b.stderr}"
             r_z6r = run([str(z6_bin)])
             assert r_z6r.returncode == 0 and r_z6r.stdout.strip() == "1", (
@@ -1692,7 +1692,7 @@ def _run_d3_d4(geisha: str, geisha_abs: str, runtime: str, runtime_abs: str, rep
             )
         # Native --contracts=check: helper.libraryBits(3, 5) prints 1 AND helper.libraryCheck(false) traps!
         z6_chk_bin = tmp / ("z6_entry_check.exe" if sys.platform == "win32" else "z6_entry_check")
-        r_z6cb = run([geisha, "--contracts=check", "--src-root", str(z6_mod_dir), "--runtime", runtime, "-o", str(z6_chk_bin), str(z6_mod_dir / "entry.gsa")])
+        r_z6cb = run([sidra, "--contracts=check", "--src-root", str(z6_mod_dir), "--runtime", runtime, "-o", str(z6_chk_bin), str(z6_mod_dir / "entry.sdr")])
         assert r_z6cb.returncode == 0, f"Z6a (check) build failed:\n{r_z6cb.stdout}\n{r_z6cb.stderr}"
         r_z6cr = run([str(z6_chk_bin)])
         assert r_z6cr.returncode != 0 and r_z6cr.stdout.strip() == "1" and "Contract error:" in (r_z6cr.stdout + r_z6cr.stderr), (
@@ -1700,7 +1700,7 @@ def _run_d3_d4(geisha: str, geisha_abs: str, runtime: str, runtime_abs: str, rep
         )
 
         # Z6a: root-module `def cellGet(x: Int): Int = x + 1` with `use std.str.intToStr` MUST compile, verify 2/2, and print 7
-        z6_cell_src = tmp / "z6_user_cell_std.gsa"
+        z6_cell_src = tmp / "z6_user_cell_std.sdr"
         z6_cell_src.write_text(
             "use std.str.intToStr\n"
             "def cellGet(x: Int): Int\n"
@@ -1711,14 +1711,14 @@ def _run_d3_d4(geisha: str, geisha_abs: str, runtime: str, runtime_abs: str, rep
             encoding="utf-8",
             newline="\n",
         )
-        r_z6cv = run([geisha, "verify", "--json", "--solver", z3_bin, str(z6_cell_src)])
+        r_z6cv = run([sidra, "verify", "--json", "--solver", z3_bin, str(z6_cell_src)])
         assert r_z6cv.returncode == 0, f"Z6a user_cell_std verify failed:\n{r_z6cv.stdout}\n{r_z6cv.stderr}"
         z6c_j = json.loads(r_z6cv.stdout)
         assert z6c_j["ok"] is True and z6c_j["failed"] == 0 and z6c_j["unknown"] == 0 and z6c_j["proved"] >= 2, (
             f"Z6a user_cell_std unexpected summary: {z6c_j}"
         )
         z6c_bin = tmp / ("z6_user_cell_std.exe" if sys.platform == "win32" else "z6_user_cell_std")
-        r_z6c_b = run([geisha, "--runtime", runtime, "-o", str(z6c_bin), str(z6_cell_src)])
+        r_z6c_b = run([sidra, "--runtime", runtime, "-o", str(z6c_bin), str(z6_cell_src)])
         assert r_z6c_b.returncode == 0, f"Z6a user_cell_std build failed:\n{r_z6c_b.stdout}\n{r_z6c_b.stderr}"
         r_z6c_r = run([str(z6c_bin)])
         assert r_z6c_r.returncode == 0 and r_z6c_r.stdout.strip() == "7", (
@@ -1729,14 +1729,14 @@ def _run_d3_d4(geisha: str, geisha_abs: str, runtime: str, runtime_abs: str, rep
         node_bin = shutil.which("node")
         if node_bin is not None:
             z6_js = tmp / "z6_entry_check.mjs"
-            r_z6js = run([geisha, "--target", "js", "--contracts=check", "--src-root", str(z6_mod_dir), "-o", str(z6_js), str(z6_mod_dir / "entry.gsa")])
+            r_z6js = run([sidra, "--target", "js", "--contracts=check", "--src-root", str(z6_mod_dir), "-o", str(z6_js), str(z6_mod_dir / "entry.sdr")])
             assert r_z6js.returncode == 0, f"Z6a JS check build failed:\n{r_z6js.stdout}\n{r_z6js.stderr}"
             r_z6jsr = run([node_bin, str(z6_js)])
             assert r_z6jsr.returncode != 0 and r_z6jsr.stdout.strip() == "1", (
                 f"Z6a JS check expected trap after '1', got rc={r_z6jsr.returncode} out={r_z6jsr.stdout!r} err={r_z6jsr.stderr!r}"
             )
 
-            (z6_mod_dir / "wasm_entry.gsa").write_text(
+            (z6_mod_dir / "wasm_entry.sdr").write_text(
                 "use helper.{libraryBits, libraryCheck}\n"
                 "def bitAnd(a: Int, b: Int): Int = a + b\n"
                 "def assert(b: Bool): Void = ()\n"
@@ -1747,7 +1747,7 @@ def _run_d3_d4(geisha: str, geisha_abs: str, runtime: str, runtime_abs: str, rep
                 newline="\n",
             )
             z6_wgc = tmp / "z6_wgc_check.wasm"
-            r_z6w = run([geisha, "--target", "wasm-gc", "--contracts=check", "--src-root", str(z6_mod_dir), "-o", str(z6_wgc), str(z6_mod_dir / "wasm_entry.gsa")])
+            r_z6w = run([sidra, "--target", "wasm-gc", "--contracts=check", "--src-root", str(z6_mod_dir), "-o", str(z6_wgc), str(z6_mod_dir / "wasm_entry.sdr")])
             assert r_z6w.returncode == 0, f"Z6c WasmGC check build failed:\n{r_z6w.stdout}\n{r_z6w.stderr}"
             z6_wgc_runner = tmp / "z6_wgc_run.mjs"
             z6_wgc_runner.write_text(
@@ -1789,10 +1789,10 @@ def _run_d3_d4(geisha: str, geisha_abs: str, runtime: str, runtime_abs: str, rep
                 ["-c", "--no-main"],
             ),
         ]:
-            z7c_gsa = tmp / f"z7c_{z7c_lbl}.gsa"
-            z7c_gsa.write_text(z7c_code, encoding="utf-8", newline="\n")
+            z7c_sdr = tmp / f"z7c_{z7c_lbl}.sdr"
+            z7c_sdr.write_text(z7c_code, encoding="utf-8", newline="\n")
             z7c_obj = tmp / f"z7c_{z7c_lbl}.o"
-            r_z7co = run([geisha, *z7c_flags, "-o", str(z7c_obj), str(z7c_gsa)])
+            r_z7co = run([sidra, *z7c_flags, "-o", str(z7c_obj), str(z7c_sdr)])
             assert r_z7co.returncode == 0, f"Z7c ({z7c_lbl}) compile -c failed:\n{r_z7co.stdout}\n{r_z7co.stderr}"
             z7c_bin = tmp / (f"z7c_{z7c_lbl}.exe" if sys.platform == "win32" else f"z7c_{z7c_lbl}")
             lk_cmd = [*cc_base, "-O2", str(z7c_call_c), str(z7c_obj), runtime]
@@ -1812,7 +1812,7 @@ def _run_d3_d4(geisha: str, geisha_abs: str, runtime: str, runtime_abs: str, rep
 
         # D4: Interoperability between `--verified-opt` (`safeFns` check elision + `@llvm.assume`)
         # and Core HOF optimizations (`$spec$` loop specialization + `$flat$` closure devirtualization)
-        d4_src = tmp / "d4_hof_verified_opt.gsa"
+        d4_src = tmp / "d4_hof_verified_opt.sdr"
         d4_src.write_text(
             "use std.option.{Option, Some, None}\n"
             "use std.str.intToStr\n"
@@ -1844,7 +1844,7 @@ def _run_d3_d4(geisha: str, geisha_abs: str, runtime: str, runtime_abs: str, rep
             newline="\n",
         )
         d4_ll = tmp / "d4_hof_verified_opt.ll"
-        r_d4_ir = run([geisha, "--verified-opt", "--solver", z3_bin, "-O2", "-e", "-o", str(d4_ll), str(d4_src)])
+        r_d4_ir = run([sidra, "--verified-opt", "--solver", z3_bin, "-O2", "-e", "-o", str(d4_ll), str(d4_src)])
         assert r_d4_ir.returncode == 0, f"D4 HOF + --verified-opt IR failed:\n{r_d4_ir.stdout}\n{r_d4_ir.stderr}"
         d4_ir_txt = d4_ll.read_text(encoding="utf-8")
         d4_scale_blk = fn_ir_block(d4_ir_txt, "safeScale")
@@ -1853,7 +1853,7 @@ def _run_d3_d4(geisha: str, geisha_abs: str, runtime: str, runtime_abs: str, rep
         assert "foldScaleLoop$spec$" in d4_ir_txt, "D4 expected foldScaleLoop$spec$ specialization under --verified-opt -O2!"
         assert "$flat$" in d4_ir_txt, "D4 expected $flat$ closure devirtualization under --verified-opt -O2!"
         d4_bin = tmp / ("d4_hof_verified_opt.exe" if sys.platform == "win32" else "d4_hof_verified_opt")
-        r_d4_b = run([geisha, "--verified-opt", "--solver", z3_bin, "--runtime", runtime, "-O2", "-o", str(d4_bin), str(d4_src)])
+        r_d4_b = run([sidra, "--verified-opt", "--solver", z3_bin, "--runtime", runtime, "-O2", "-o", str(d4_bin), str(d4_src)])
         assert r_d4_b.returncode == 0, f"D4 HOF + --verified-opt build failed:\n{r_d4_b.stdout}\n{r_d4_b.stderr}"
         r_d4_r = run([str(d4_bin)])
         assert r_d4_r.returncode == 0 and r_d4_r.stdout.strip() == "38", (
@@ -1861,7 +1861,7 @@ def _run_d3_d4(geisha: str, geisha_abs: str, runtime: str, runtime_abs: str, rep
         )
         # D4b: Verified tiny leaf (`plusOne` in `safeFns`) MUST NOT be inlined into an unverified
         # caller (`caller` excluded due to `assume(true)`) or global initializer under `--verified-opt -O2`.
-        d4b_src = tmp / "d4b_leaf_boundary.gsa"
+        d4b_src = tmp / "d4b_leaf_boundary.sdr"
         d4b_src.write_text(
             "use std.str.intToStr\n"
             "def plusOne(x: Int): Int\n"
@@ -1873,7 +1873,7 @@ def _run_d3_d4(geisha: str, geisha_abs: str, runtime: str, runtime_abs: str, rep
             newline="\n",
         )
         d4b_ll = tmp / "d4b_leaf_boundary.ll"
-        r_d4b_ir = run([geisha, "--verified-opt", "--solver", z3_bin, "-O2", "-e", "-o", str(d4b_ll), str(d4b_src)])
+        r_d4b_ir = run([sidra, "--verified-opt", "--solver", z3_bin, "-O2", "-e", "-o", str(d4b_ll), str(d4b_src)])
         assert r_d4b_ir.returncode == 0, f"D4b leaf boundary IR failed:\n{r_d4b_ir.stdout}\n{r_d4b_ir.stderr}"
         d4b_caller_blk = fn_ir_block(d4b_ll.read_text(encoding="utf-8"), "caller")
         assert "@plusOne(" in d4b_caller_blk, (
@@ -1882,17 +1882,17 @@ def _run_d3_d4(geisha: str, geisha_abs: str, runtime: str, runtime_abs: str, rep
         print("PASS [d4_hof_opt_verification]: --verified-opt safeScale elision + safeFns boundary + $spec$ & $flat$ HOF specialization verified")
 
 
-def _run_e1_e8(geisha: str, geisha_abs: str, runtime: str, runtime_abs: str, repo_root: Path, z3_bin: str) -> None:
-    with tempfile.TemporaryDirectory(prefix="geisha_verify_sec_") as td:
+def _run_e1_e8(sidra: str, sidra_abs: str, runtime: str, runtime_abs: str, repo_root: Path, z3_bin: str) -> None:
+    with tempfile.TemporaryDirectory(prefix="sidra_verify_sec_") as td:
         tmp = Path(td)
-        # E1: `geisha test` & `geisha test --doc` enable `--contracts=check` by default
+        # E1: `sidra test` & `sidra test --doc` enable `--contracts=check` by default
         # ------------------------------------------------------------------
         e1_proj = tmp / "e1_test_contracts"
         (e1_proj / "src").mkdir(parents=True)
         (e1_proj / "tests").mkdir(parents=True)
-        (e1_proj / "geisha.toml").write_text('name = "e1_test_contracts"\nversion = "0.1.0"\n', encoding="utf-8")
-        (e1_proj / "src" / "main.gsa").write_text(
-            "/// ```geisha\n"
+        (e1_proj / "sidra.toml").write_text('name = "e1_test_contracts"\nversion = "0.1.0"\n', encoding="utf-8")
+        (e1_proj / "src" / "main.sdr").write_text(
+            "/// ```sidra\n"
             "/// assert(1 + 1 == 3)\n"
             "/// ```\n"
             "pub def brokenDocFn(x: Int): Int\n"
@@ -1902,7 +1902,7 @@ def _run_e1_e8(geisha: str, geisha_abs: str, runtime: str, runtime_abs: str, rep
             encoding="utf-8",
             newline="\n",
         )
-        (e1_proj / "tests" / "test_contracts_live.gsa").write_text(
+        (e1_proj / "tests" / "test_contracts_live.sdr").write_text(
             "def posOnly(x: Int): Int\n"
             "    requires x > 0\n"
             "= x\n"
@@ -1910,22 +1910,22 @@ def _run_e1_e8(geisha: str, geisha_abs: str, runtime: str, runtime_abs: str, rep
             encoding="utf-8",
             newline="\n",
         )
-        r_e1_t = subprocess.run([geisha_abs, "test", "--runtime", runtime_abs], cwd=e1_proj, capture_output=True, text=True)
+        r_e1_t = subprocess.run([sidra_abs, "test", "--runtime", runtime_abs], cwd=e1_proj, capture_output=True, text=True)
         assert r_e1_t.returncode != 0 and "Contract error:" in (r_e1_t.stdout + r_e1_t.stderr), (
-            f"E1 `geisha test` must enforce contracts by default:\nrc={r_e1_t.returncode}\nout={r_e1_t.stdout}\nerr={r_e1_t.stderr}"
+            f"E1 `sidra test` must enforce contracts by default:\nrc={r_e1_t.returncode}\nout={r_e1_t.stdout}\nerr={r_e1_t.stderr}"
         )
-        r_e1_te = subprocess.run([geisha_abs, "test", "--contracts=erase", "--runtime", runtime_abs], cwd=e1_proj, capture_output=True, text=True)
-        assert r_e1_te.returncode == 0, f"E1 `geisha test --contracts=erase` should elide contracts:\n{r_e1_te.stdout}\n{r_e1_te.stderr}"
-        r_e1_doc = subprocess.run([geisha_abs, "test", "--doc", "--runtime", runtime_abs], cwd=e1_proj, capture_output=True, text=True)
-        assert r_e1_doc.returncode != 0, f"E1 `geisha test --doc` must enforce assert/contracts by default:\n{r_e1_doc.stdout}\n{r_e1_doc.stderr}"
-        r_e1_doce = subprocess.run([geisha_abs, "test", "--doc", "--contracts=erase", "--runtime", runtime_abs], cwd=e1_proj, capture_output=True, text=True)
-        assert r_e1_doce.returncode == 0, f"E1 `geisha test --doc --contracts=erase` should pass:\n{r_e1_doce.stdout}\n{r_e1_doce.stderr}"
+        r_e1_te = subprocess.run([sidra_abs, "test", "--contracts=erase", "--runtime", runtime_abs], cwd=e1_proj, capture_output=True, text=True)
+        assert r_e1_te.returncode == 0, f"E1 `sidra test --contracts=erase` should elide contracts:\n{r_e1_te.stdout}\n{r_e1_te.stderr}"
+        r_e1_doc = subprocess.run([sidra_abs, "test", "--doc", "--runtime", runtime_abs], cwd=e1_proj, capture_output=True, text=True)
+        assert r_e1_doc.returncode != 0, f"E1 `sidra test --doc` must enforce assert/contracts by default:\n{r_e1_doc.stdout}\n{r_e1_doc.stderr}"
+        r_e1_doce = subprocess.run([sidra_abs, "test", "--doc", "--contracts=erase", "--runtime", runtime_abs], cwd=e1_proj, capture_output=True, text=True)
+        assert r_e1_doce.returncode == 0, f"E1 `sidra test --doc --contracts=erase` should pass:\n{r_e1_doce.stdout}\n{r_e1_doce.stderr}"
         print("PASS [e1_test_and_doctest_default_contracts]")
 
         # ------------------------------------------------------------------
-        # E2: In-place `[pub] verified def`, `--all`, `geisha fmt`, `geisha doc`, and non-fn rejection
+        # E2: In-place `[pub] verified def`, `--all`, `sidra fmt`, `sidra doc`, and non-fn rejection
         # ------------------------------------------------------------------
-        e2_mixed = tmp / "e2_mixed_verified.gsa"
+        e2_mixed = tmp / "e2_mixed_verified.sdr"
         e2_mixed.write_text(
             "pub verified def clampUnit(x: Int): Int\n"
             "    ensures r -> 0 <= r && r <= 100\n"
@@ -1942,23 +1942,23 @@ def _run_e1_e8(geisha: str, geisha_abs: str, runtime: str, runtime_abs: str, rep
             encoding="utf-8",
             newline="\n",
         )
-        r_e2_def = run([geisha, "verify", "--json", "--solver", z3_bin, str(e2_mixed)])
+        r_e2_def = run([sidra, "verify", "--json", "--solver", z3_bin, str(e2_mixed)])
         assert r_e2_def.returncode == 0, f"E2 selective `verified def` failed:\n{r_e2_def.stdout}\n{r_e2_def.stderr}"
         e2_j = json.loads(r_e2_def.stdout)
         assert e2_j["ok"] is True and e2_j["functions"] == 2 and e2_j["proved"] == 2, f"E2 unexpected selective summary: {e2_j}"
-        r_e2_all = run([geisha, "verify", "--all", "--json", "--solver", z3_bin, str(e2_mixed)])
+        r_e2_all = run([sidra, "verify", "--all", "--json", "--solver", z3_bin, str(e2_mixed)])
         assert r_e2_all.returncode == 1, f"E2 `--all` must also check unverifiedCrash and catch div_by_zero:\n{r_e2_all.stdout}"
-        r_e2_doc = run([geisha, "doc", str(e2_mixed)])
+        r_e2_doc = run([sidra, "doc", str(e2_mixed)])
         assert r_e2_doc.returncode == 0 and "pub verified def clampUnit" in r_e2_doc.stdout, (
-            f"E2 `geisha doc` missing `pub verified def`:\n{r_e2_doc.stdout}"
+            f"E2 `sidra doc` missing `pub verified def`:\n{r_e2_doc.stdout}"
         )
-        r_e2_fmt = run([geisha, "fmt", "--stdout", str(e2_mixed)])
+        r_e2_fmt = run([sidra, "fmt", "--stdout", str(e2_mixed)])
         assert r_e2_fmt.returncode == 0 and "pub verified def clampUnit" in r_e2_fmt.stdout and "\nverified def doubleBounded" in r_e2_fmt.stdout, (
-            f"E2 `geisha fmt` mangled `verified def`:\n{r_e2_fmt.stdout}"
+            f"E2 `sidra fmt` mangled `verified def`:\n{r_e2_fmt.stdout}"
         )
-        e2_bad_const = tmp / "e2_bad_const.gsa"
+        e2_bad_const = tmp / "e2_bad_const.sdr"
         e2_bad_const.write_text("verified def NOT_A_FN: Int = 42\ndef main() = ()\n", encoding="utf-8")
-        r_e2_bad = run([geisha, "check", str(e2_bad_const)])
+        r_e2_bad = run([sidra, "check", str(e2_bad_const)])
         assert r_e2_bad.returncode != 0 and "at byte " not in (r_e2_bad.stdout + r_e2_bad.stderr), (
             f"E2 non-function `verified def` must be rejected cleanly:\n{r_e2_bad.stdout}\n{r_e2_bad.stderr}"
         )
@@ -1967,7 +1967,7 @@ def _run_e1_e8(geisha: str, geisha_abs: str, runtime: str, runtime_abs: str, rep
         # ------------------------------------------------------------------
         # E3: Concept-constrained generic seeding (`Ord`/`Eq`/`Add` + fundep) & unseedable `unknown`
         # ------------------------------------------------------------------
-        e3_pos = tmp / "e3_generic_pos.gsa"
+        e3_pos = tmp / "e3_generic_pos.sdr"
         e3_pos.write_text(
             "pub def genericMax(a: t, b: t): t\n"
             "    ensures r -> r >= a && r >= b && (r == a || r == b)\n"
@@ -1981,14 +1981,14 @@ def _run_e1_e8(geisha: str, geisha_abs: str, runtime: str, runtime_abs: str, rep
             encoding="utf-8",
             newline="\n",
         )
-        r_e3p = run([geisha, "verify", "--json", "--solver", z3_bin, str(e3_pos)])
+        r_e3p = run([sidra, "verify", "--json", "--solver", z3_bin, str(e3_pos)])
         assert r_e3p.returncode == 0, f"E3 constrained generic positive failed:\n{r_e3p.stdout}\n{r_e3p.stderr}"
         e3p_j = json.loads(r_e3p.stdout)
         assert e3p_j["ok"] is True and e3p_j["proved"] >= 2, f"E3 expected seeded obligations, got {e3p_j}"
-        r_e3_fn = run([geisha, "verify", "--json", "--solver", z3_bin, "--fn", "genericMax", str(e3_pos)])
+        r_e3_fn = run([sidra, "verify", "--json", "--solver", z3_bin, "--fn", "genericMax", str(e3_pos)])
         assert r_e3_fn.returncode == 0 and json.loads(r_e3_fn.stdout)["proved"] == 1
 
-        e3_bug = tmp / "e3_generic_bug.gsa"
+        e3_bug = tmp / "e3_generic_bug.sdr"
         e3_bug.write_text(
             "pub def badGenericClamp(x: t, lo: t, hi: t): t\n"
             "    requires lo <= hi\n"
@@ -1998,12 +1998,12 @@ def _run_e1_e8(geisha: str, geisha_abs: str, runtime: str, runtime_abs: str, rep
             encoding="utf-8",
             newline="\n",
         )
-        r_e3b = run([geisha, "verify", "--json", "--solver", z3_bin, str(e3_bug)])
+        r_e3b = run([sidra, "verify", "--json", "--solver", z3_bin, str(e3_bug)])
         assert r_e3b.returncode == 1 and json.loads(r_e3b.stdout)["failed"] >= 1, (
             f"E3 broken constrained generic MUST be caught (not silently skipped!):\n{r_e3b.stdout}"
         )
 
-        e3_unseed = tmp / "e3_unseedable_poly.gsa"
+        e3_unseed = tmp / "e3_unseedable_poly.sdr"
         e3_unseed.write_text(
             "concept Exotic a { exoticVal: a -> Int }\n"
             "pub def uncalledExotic(x: a): Int\n"
@@ -2013,7 +2013,7 @@ def _run_e1_e8(geisha: str, geisha_abs: str, runtime: str, runtime_abs: str, rep
             encoding="utf-8",
             newline="\n",
         )
-        r_e3u = run([geisha, "verify", "--json", "--solver", z3_bin, str(e3_unseed)])
+        r_e3u = run([sidra, "verify", "--json", "--solver", z3_bin, str(e3_unseed)])
         assert r_e3u.returncode == 1 and json.loads(r_e3u.stdout)["unknown"] >= 1, (
             f"E3 unseedable generic MUST report unknown instead of vacuous VERIFIED:\n{r_e3u.stdout}"
         )
@@ -2022,7 +2022,7 @@ def _run_e1_e8(geisha: str, geisha_abs: str, runtime: str, runtime_abs: str, rep
         # ------------------------------------------------------------------
         # E4: Composite types (`Option`/`Result`/`Tuple`/`Struct`/Sum) & zero fake counterexamples
         # ------------------------------------------------------------------
-        e4_comp = tmp / "e4_composites.gsa"
+        e4_comp = tmp / "e4_composites.sdr"
         e4_comp.write_text(
             "use std.option.{Option, Some, None}\n"
             "use std.result.{Result, Ok, Err}\n"
@@ -2079,13 +2079,13 @@ def _run_e1_e8(geisha: str, geisha_abs: str, runtime: str, runtime_abs: str, rep
             encoding="utf-8",
             newline="\n",
         )
-        r_e4 = run([geisha, "verify", "--json", "--solver", z3_bin, str(e4_comp)])
+        r_e4 = run([sidra, "verify", "--json", "--solver", z3_bin, str(e4_comp)])
         assert r_e4.returncode == 0, f"E4 composite verification failed:\n{r_e4.stdout}\n{r_e4.stderr}"
         e4_j = json.loads(r_e4.stdout)
         assert e4_j["ok"] is True and e4_j["failed"] == 0 and e4_j["unknown"] == 0 and e4_j["proved"] >= 7, f"E4 unexpected: {e4_j}"
 
         # Unmodeled Float return MUST report `unknown` without a fabricated counterexample, and failed counterexamples hide `.tmp*`/`.iff_*`
-        e4_unmod = tmp / "e4_unmod_no_fake_ce.gsa"
+        e4_unmod = tmp / "e4_unmod_no_fake_ce.sdr"
         e4_unmod.write_text(
             "def halfFloat(x: Float): Float\n"
             "    ensures r -> r == x\n"
@@ -2094,14 +2094,14 @@ def _run_e1_e8(geisha: str, geisha_abs: str, runtime: str, runtime_abs: str, rep
             encoding="utf-8",
             newline="\n",
         )
-        r_e4u = run([geisha, "verify", "--json", "--solver", z3_bin, str(e4_unmod)])
+        r_e4u = run([sidra, "verify", "--json", "--solver", z3_bin, str(e4_unmod)])
         assert r_e4u.returncode == 1
         e4u_j = json.loads(r_e4u.stdout)
         assert e4u_j["failed"] == 0 and e4u_j["unknown"] == 1 and "counterexample" not in e4u_j["obligations"][0], (
             f"E4 unmodeled return emitted fake failed counterexample: {e4u_j}"
         )
 
-        e4_ce_clean = tmp / "e4_ce_clean.gsa"
+        e4_ce_clean = tmp / "e4_ce_clean.sdr"
         e4_ce_clean.write_text(
             "def badIff(a: Bool, b: Bool): Bool\n"
             "    ensures r -> r\n"
@@ -2110,7 +2110,7 @@ def _run_e1_e8(geisha: str, geisha_abs: str, runtime: str, runtime_abs: str, rep
             encoding="utf-8",
             newline="\n",
         )
-        r_e4c = run([geisha, "verify", "--json", "--solver", z3_bin, str(e4_ce_clean)])
+        r_e4c = run([sidra, "verify", "--json", "--solver", z3_bin, str(e4_ce_clean)])
         assert r_e4c.returncode == 1
         e4c_ce = json.loads(r_e4c.stdout)["obligations"][0].get("counterexample", {})
         assert all(not k.startswith((".", "__", "$")) for k in e4c_ce), f"E4 internal var leaked into counterexample: {e4c_ce}"
@@ -2119,7 +2119,7 @@ def _run_e1_e8(geisha: str, geisha_abs: str, runtime: str, runtime_abs: str, rep
         # ------------------------------------------------------------------
         # E5: Pure helper 1-step unfolding + UF congruence + `--verified-opt` & heap-read soundness
         # ------------------------------------------------------------------
-        e5_pure = tmp / "e5_pure_helpers.gsa"
+        e5_pure = tmp / "e5_pure_helpers.sdr"
         e5_pure.write_text(
             "use std.option.{Option, Some, None}\n"
             "\n"
@@ -2149,12 +2149,12 @@ def _run_e1_e8(geisha: str, geisha_abs: str, runtime: str, runtime_abs: str, rep
             encoding="utf-8",
             newline="\n",
         )
-        r_e5 = run([geisha, "verify", "--json", "--solver", z3_bin, str(e5_pure)])
+        r_e5 = run([sidra, "verify", "--json", "--solver", z3_bin, str(e5_pure)])
         assert r_e5.returncode == 0, f"E5 pure helper unfolding & congruence failed:\n{r_e5.stdout}\n{r_e5.stderr}"
         assert json.loads(r_e5.stdout)["ok"] is True
 
         # Adversarial: heap-reading helper MUST NOT get pure mathematical UF across cellSet!
-        e5_heap_uf = tmp / "e5_heap_reader.gsa"
+        e5_heap_uf = tmp / "e5_heap_reader.sdr"
         e5_heap_uf.write_text(
             "def readIt(c: Cell Int): Int = cellGet(c)\n"
             "def badCaller(): Void = {\n"
@@ -2168,13 +2168,13 @@ def _run_e1_e8(geisha: str, geisha_abs: str, runtime: str, runtime_abs: str, rep
             encoding="utf-8",
             newline="\n",
         )
-        r_e5h = run([geisha, "verify", "--json", "--solver", z3_bin, str(e5_heap_uf)])
+        r_e5h = run([sidra, "verify", "--json", "--solver", z3_bin, str(e5_heap_uf)])
         assert r_e5h.returncode == 1 and json.loads(r_e5h.stdout)["failed"] >= 1, (
             f"E5 heap-reading helper unsoundly treated as state-independent UF:\n{r_e5h.stdout}"
         )
 
         # Adversarial `--verified-opt`: unproved trapping/diverging helper MUST NOT unlock `@llvm.assume` in caller
-        e5_vopt_adv = tmp / "e5_vopt_unproved_helper.gsa"
+        e5_vopt_adv = tmp / "e5_vopt_unproved_helper.sdr"
         e5_vopt_adv.write_text(
             "def unprovedPure(x: Int): Int = 100 / x\n"
             "def victimCaller(): Int = {\n"
@@ -2187,7 +2187,7 @@ def _run_e1_e8(geisha: str, geisha_abs: str, runtime: str, runtime_abs: str, rep
             newline="\n",
         )
         e5_vopt_ll = tmp / "e5_vopt.ll"
-        r_e5_ir = run([geisha, "--verified-opt", "--solver", z3_bin, "-e", "-o", str(e5_vopt_ll), str(e5_vopt_adv)])
+        r_e5_ir = run([sidra, "--verified-opt", "--solver", z3_bin, "-e", "-o", str(e5_vopt_ll), str(e5_vopt_adv)])
         assert r_e5_ir.returncode == 0
         e5_vic_blk = fn_ir_block(e5_vopt_ll.read_text(encoding="utf-8"), "victimCaller")
         assert "call void @llvm.assume" not in e5_vic_blk, f"E5 unproved pure helper leaked @llvm.assume!\n{e5_vic_blk}"
@@ -2196,7 +2196,7 @@ def _run_e1_e8(geisha: str, geisha_abs: str, runtime: str, runtime_abs: str, rep
         # ------------------------------------------------------------------
         # E6: `old(expr)` pre-state snapshots & `==>` / `<==>` in `verify` and `--contracts=check`
         # ------------------------------------------------------------------
-        e6_old = tmp / "e6_old_and_implies.gsa"
+        e6_old = tmp / "e6_old_and_implies.sdr"
         e6_old.write_text(
             "def addInPlace(c: Cell Int, delta: Int): Void\n"
             "    requires cellGet(c) >= 0 && cellGet(c) <= 1000 && delta >= 0 && delta <= 1000\n"
@@ -2229,17 +2229,17 @@ def _run_e1_e8(geisha: str, geisha_abs: str, runtime: str, runtime_abs: str, rep
             encoding="utf-8",
             newline="\n",
         )
-        r_e6v = run([geisha, "verify", "--json", "--solver", z3_bin, str(e6_old)])
+        r_e6v = run([sidra, "verify", "--json", "--solver", z3_bin, str(e6_old)])
         assert r_e6v.returncode == 0, f"E6 old() + ==> verify failed:\n{r_e6v.stdout}\n{r_e6v.stderr}"
         assert json.loads(r_e6v.stdout)["ok"] is True
         e6_bin = tmp / ("e6_old_chk.exe" if sys.platform == "win32" else "e6_old_chk")
-        r_e6b = run([geisha, "--contracts=check", "--runtime", runtime, "-o", str(e6_bin), str(e6_old)])
+        r_e6b = run([sidra, "--contracts=check", "--runtime", runtime, "-o", str(e6_bin), str(e6_old)])
         assert r_e6b.returncode == 0, f"E6 --contracts=check build failed:\n{r_e6b.stdout}\n{r_e6b.stderr}"
         r_e6r = run([str(e6_bin)])
         assert r_e6r.returncode == 0, f"E6 --contracts=check execution failed:\n{r_e6r.stdout}\n{r_e6r.stderr}"
 
         # Runtime `--contracts=check` MUST catch violated `old(arrayGet(arr, idx))` postcondition!
-        e6_bad_rt = tmp / "e6_bad_old_rt.gsa"
+        e6_bad_rt = tmp / "e6_bad_old_rt.sdr"
         e6_bad_rt.write_text(
             "def wrongBump(arr: MutArray Int, idx: Int): Void\n"
             "    requires 0 <= idx && idx < arrayLen(arr)\n"
@@ -2250,7 +2250,7 @@ def _run_e1_e8(geisha: str, geisha_abs: str, runtime: str, runtime_abs: str, rep
             newline="\n",
         )
         e6_bad_bin = tmp / ("e6_bad_old.exe" if sys.platform == "win32" else "e6_bad_old")
-        assert run([geisha, "--contracts=check", "--runtime", runtime, "-o", str(e6_bad_bin), str(e6_bad_rt)]).returncode == 0
+        assert run([sidra, "--contracts=check", "--runtime", runtime, "-o", str(e6_bad_bin), str(e6_bad_rt)]).returncode == 0
         r_e6_bad_run = run([str(e6_bad_bin)])
         assert r_e6_bad_run.returncode != 0 and "Contract error: ensures violated" in (r_e6_bad_run.stdout + r_e6_bad_run.stderr)
 
@@ -2260,15 +2260,15 @@ def _run_e1_e8(geisha: str, geisha_abs: str, runtime: str, runtime_abs: str, rep
             ("nested_old", "def f(c: Cell Int): Void\n    ensures cellGet(c) == old(old(cellGet(c)))\n= ()\ndef main() = ()\n"),
             ("old_ret_bind", "def f(x: Int): Int\n    ensures r -> r == old(r)\n= x\ndef main() = ()\n"),
         ]:
-            bo_path = tmp / f"e6_{bad_old_lbl}.gsa"
+            bo_path = tmp / f"e6_{bad_old_lbl}.sdr"
             bo_path.write_text(bad_old_code, encoding="utf-8")
-            assert run([geisha, "check", str(bo_path)]).returncode != 0, f"E6 {bad_old_lbl} must fail typecheck"
+            assert run([sidra, "check", str(bo_path)]).returncode != 0, f"E6 {bad_old_lbl} must fail typecheck"
         print("PASS [e6_old_snapshots_and_implication]")
 
         # ------------------------------------------------------------------
         # E7: First-order quantifiers (`forall` / `exists`) in `verify`, `--contracts=check`, and `fmt`
         # ------------------------------------------------------------------
-        e7_quant = tmp / "e7_quantifiers.gsa"
+        e7_quant = tmp / "e7_quantifiers.sdr"
         e7_quant.write_text(
             "def zeroFill(arr: MutArray Int): Void\n"
             "    ensures forall (k: Int) -> (0 <= k && k < arrayLen(arr)) ==> arrayGet(arr, k) == 0\n"
@@ -2304,24 +2304,24 @@ def _run_e1_e8(geisha: str, geisha_abs: str, runtime: str, runtime_abs: str, rep
             encoding="utf-8",
             newline="\n",
         )
-        r_e7v = run([geisha, "verify", "--json", "--solver", z3_bin, str(e7_quant)])
+        r_e7v = run([sidra, "verify", "--json", "--solver", z3_bin, str(e7_quant)])
         assert r_e7v.returncode == 0, f"E7 quantifier verify failed:\n{r_e7v.stdout}\n{r_e7v.stderr}"
         assert json.loads(r_e7v.stdout)["ok"] is True
 
         # Format idempotence on `forall` / `exists` / `==>`
-        r_e7_fmt1 = run([geisha, "fmt", "--stdout", str(e7_quant)])
+        r_e7_fmt1 = run([sidra, "fmt", "--stdout", str(e7_quant)])
         assert r_e7_fmt1.returncode == 0
-        e7_fmt_copy = tmp / "e7_quant_fmt.gsa"
+        e7_fmt_copy = tmp / "e7_quant_fmt.sdr"
         e7_fmt_copy.write_text(r_e7_fmt1.stdout, encoding="utf-8", newline="\n")
-        r_e7_fmt2 = run([geisha, "fmt", "--stdout", str(e7_fmt_copy)])
+        r_e7_fmt2 = run([sidra, "fmt", "--stdout", str(e7_fmt_copy)])
         assert r_e7_fmt2.returncode == 0 and r_e7_fmt2.stdout == r_e7_fmt1.stdout, "E7 fmt not idempotent on quantifiers!"
 
         # Runtime `--contracts=check` on bounded `forall` / `exists` (positive + violated trap)
         e7_bin = tmp / ("e7_quant_chk.exe" if sys.platform == "win32" else "e7_quant_chk")
-        assert run([geisha, "--contracts=check", "--runtime", runtime, "-o", str(e7_bin), str(e7_quant)]).returncode == 0
+        assert run([sidra, "--contracts=check", "--runtime", runtime, "-o", str(e7_bin), str(e7_quant)]).returncode == 0
         assert run([str(e7_bin)]).returncode == 0
 
-        e7_bad_rt = tmp / "e7_bad_quant_rt.gsa"
+        e7_bad_rt = tmp / "e7_bad_quant_rt.sdr"
         e7_bad_rt.write_text(
             "def checkAllPos(arr: ImmArray Int): Void\n"
             "    requires forall (i: Int) -> (0 <= i && i < immArrayLen(arr)) ==> immArrayGet(arr, i) > 0\n"
@@ -2335,12 +2335,12 @@ def _run_e1_e8(geisha: str, geisha_abs: str, runtime: str, runtime_abs: str, rep
             newline="\n",
         )
         e7_bad_bin = tmp / ("e7_bad_quant.exe" if sys.platform == "win32" else "e7_bad_quant")
-        assert run([geisha, "--contracts=check", "--runtime", runtime, "-o", str(e7_bad_bin), str(e7_bad_rt)]).returncode == 0
+        assert run([sidra, "--contracts=check", "--runtime", runtime, "-o", str(e7_bad_bin), str(e7_bad_rt)]).returncode == 0
         r_e7_br = run([str(e7_bad_bin)])
         assert r_e7_br.returncode != 0 and "Contract error: requires violated" in (r_e7_br.stdout + r_e7_br.stderr)
 
         # Negative: unguarded arrayGet inside `forall` MUST fail implicit bounds check!
-        e7_oob_q = tmp / "e7_oob_quant.gsa"
+        e7_oob_q = tmp / "e7_oob_quant.sdr"
         e7_oob_q.write_text(
             "def badQuantBounds(arr: ImmArray Int): Void\n"
             "    requires forall (i: Int) -> immArrayGet(arr, i) == 0\n"
@@ -2349,14 +2349,14 @@ def _run_e1_e8(geisha: str, geisha_abs: str, runtime: str, runtime_abs: str, rep
             encoding="utf-8",
             newline="\n",
         )
-        r_e7_oob = run([geisha, "verify", "--json", "--solver", z3_bin, str(e7_oob_q)])
+        r_e7_oob = run([sidra, "verify", "--json", "--solver", z3_bin, str(e7_oob_q)])
         assert r_e7_oob.returncode == 1 and json.loads(r_e7_oob.stdout)["failed"] >= 1
         print("PASS [e7_quantifiers_static_runtime_and_fmt]")
 
         # ------------------------------------------------------------------
         # E8: `String` / `Char` / Bitwise intrinsics & `stdlib` (`std.char`, `std.bits`) verification
         # ------------------------------------------------------------------
-        e8_intr = tmp / "e8_intrinsics.gsa"
+        e8_intr = tmp / "e8_intrinsics.sdr"
         e8_intr.write_text(
             "use std.char.{isDigitByte, isAlpha}\n"
             "use std.bits.{popCount, trailingZeros, leadingZeros, setFlag, clearFlag}\n"
@@ -2367,8 +2367,8 @@ def _run_e1_e8(geisha: str, geisha_abs: str, runtime: str, runtime_abs: str, rep
             "= strByteAt(s, 0)\n"
             "\n"
             "def checkIntrinsics(x: Int, ch: Char): Void = {\n"
-            "    assert(strLen(\"geisha\") == 6 && strByteAt(\"geisha\", 0) == 103);\n"
-            "    let sub = strSlice(\"geisha\", 1, 4);\n"
+            "    assert(strLen(\"sidra\") == 5 && strByteAt(\"sidra\", 0) == 115);\n"
+            "    let sub = strSlice(\"sidra\", 1, 4);\n"
             "    assert(strLen(sub) == 3);\n"
             "    assert(0 <= charToInt(ch) && charToInt(ch) < 256);\n"
             "    assert(isDigitByte(53) && !isDigitByte(65) && isAlpha('Z'));\n"
@@ -2383,26 +2383,26 @@ def _run_e1_e8(geisha: str, geisha_abs: str, runtime: str, runtime_abs: str, rep
             encoding="utf-8",
             newline="\n",
         )
-        r_e8 = run([geisha, "verify", "--json", "--solver", z3_bin, str(e8_intr)])
+        r_e8 = run([sidra, "verify", "--json", "--solver", z3_bin, str(e8_intr)])
         assert r_e8.returncode == 0, f"E8 intrinsics & stdlib contracts verify failed:\n{r_e8.stdout}\n{r_e8.stderr}"
         assert json.loads(r_e8.stdout)["ok"] is True
 
         # Unguarded `strByteAt(s, 0)` without `strLen(s) > 0` MUST fail bounds check
-        e8_oob = tmp / "e8_str_oob.gsa"
+        e8_oob = tmp / "e8_str_oob.sdr"
         e8_oob.write_text("def badFirst(s: String): Int = strByteAt(s, 0)\ndef main() = ()\n", encoding="utf-8")
-        assert run([geisha, "verify", "--json", "--solver", z3_bin, str(e8_oob)]).returncode == 1
+        assert run([sidra, "verify", "--json", "--solver", z3_bin, str(e8_oob)]).returncode == 1
 
-        # Verify `stdlib/std/char.gsa` and `stdlib/std/bits.gsa` directly!
-        for std_rel in ["stdlib/std/char.gsa", "stdlib/std/bits.gsa"]:
-            r_std = run([geisha, "verify", "--json", "--solver", z3_bin, str(repo_root / std_rel)])
+        # Verify `stdlib/std/char.sdr` and `stdlib/std/bits.sdr` directly!
+        for std_rel in ["stdlib/std/char.sdr", "stdlib/std/bits.sdr"]:
+            r_std = run([sidra, "verify", "--json", "--solver", z3_bin, str(repo_root / std_rel)])
             assert r_std.returncode == 0 and json.loads(r_std.stdout)["ok"] is True, (
                 f"E8 stdlib `{std_rel}` verify failed:\n{r_std.stdout}\n{r_std.stderr}"
             )
         print("PASS [e8_string_char_bits_intrinsics_and_stdlib]")
 
 
-def _run_e9_e18(geisha: str, geisha_abs: str, runtime: str, runtime_abs: str, repo_root: Path, z3_bin: str) -> None:
-    with tempfile.TemporaryDirectory(prefix="geisha_verify_sec_") as td:
+def _run_e9_e18(sidra: str, sidra_abs: str, runtime: str, runtime_abs: str, repo_root: Path, z3_bin: str) -> None:
+    with tempfile.TemporaryDirectory(prefix="sidra_verify_sec_") as td:
         tmp = Path(td)
         # E9: Astra Round 1 regressions (UF identity, multi-binder & guarded
         # quantifiers/old() in `--contracts=check`, termination gate for pure
@@ -2411,12 +2411,12 @@ def _run_e9_e18(geisha: str, geisha_abs: str, runtime: str, runtime_abs: str, re
         # 9.0 Lossless UF function identity (`m.f` vs `m_f` must NOT collide!)
         e9_uf_dir = tmp / "e9_uf_pkg"
         e9_uf_dir.mkdir(parents=True)
-        (e9_uf_dir / "m.gsa").write_text(
+        (e9_uf_dir / "m.sdr").write_text(
             "pub def f(x: Int): Int = x + 1\n",
             encoding="utf-8",
             newline="\n",
         )
-        e9_uf_main = e9_uf_dir / "main.gsa"
+        e9_uf_main = e9_uf_dir / "main.sdr"
         e9_uf_main.write_text(
             "use m.f\n"
             "// Recurse with `decreases` > 1 step so Z3 relies on UF congruence at depth 2!\n"
@@ -2438,7 +2438,7 @@ def _run_e9_e18(geisha: str, geisha_abs: str, runtime: str, runtime_abs: str, re
             newline="\n",
         )
         # Also test direct module `a.b` vs `a_b` with depth-2 pure recursion so 1-step unfolding stops at UF!
-        (e9_uf_dir / "a.gsa").write_text(
+        (e9_uf_dir / "a.sdr").write_text(
             "pub def b(n: Int): Int\n"
             "    requires n >= 0\n"
             "    decreases n\n"
@@ -2446,7 +2446,7 @@ def _run_e9_e18(geisha: str, geisha_abs: str, runtime: str, runtime_abs: str, re
             encoding="utf-8",
             newline="\n",
         )
-        e9_uf_collide = e9_uf_dir / "collide.gsa"
+        e9_uf_collide = e9_uf_dir / "collide.sdr"
         e9_uf_collide.write_text(
             "use a.{b}\n"
             "def a_b(n: Int): Int\n"
@@ -2461,13 +2461,13 @@ def _run_e9_e18(geisha: str, geisha_abs: str, runtime: str, runtime_abs: str, re
             encoding="utf-8",
             newline="\n",
         )
-        r_uf_col = run([geisha, "verify", "--json", "--solver", z3_bin, "--src-root", str(e9_uf_dir), str(e9_uf_collide)])
+        r_uf_col = run([sidra, "verify", "--json", "--solver", z3_bin, "--src-root", str(e9_uf_dir), str(e9_uf_collide)])
         assert r_uf_col.returncode == 1 and json.loads(r_uf_col.stdout)["failed"] >= 1, (
             f"E9 UF collision (`a.b` vs `a_b`) falsely proved equality:\n{r_uf_col.stdout}\n{r_uf_col.stderr}"
         )
 
         # 9.1–9.4 Four runtime `--contracts=check` + static `verify` parity reproducers from Astra Round 1
-        e9_parity = tmp / "e9_check_parity.gsa"
+        e9_parity = tmp / "e9_check_parity.sdr"
         e9_parity.write_text(
             "def positive(x: Int): Int\n"
             "    requires x > 0\n"
@@ -2508,18 +2508,18 @@ def _run_e9_e18(geisha: str, geisha_abs: str, runtime: str, runtime_abs: str, re
             encoding="utf-8",
             newline="\n",
         )
-        r_e9_pv = run([geisha, "verify", "--json", "--solver", z3_bin, str(e9_parity)])
+        r_e9_pv = run([sidra, "verify", "--json", "--solver", z3_bin, str(e9_parity)])
         assert r_e9_pv.returncode == 0 and json.loads(r_e9_pv.stdout)["ok"] is True, (
             f"E9 parity static verify failed:\n{r_e9_pv.stdout}\n{r_e9_pv.stderr}"
         )
         e9_pbin = tmp / ("e9_parity.exe" if sys.platform == "win32" else "e9_parity")
-        r_e9_pb = run([geisha, "--contracts=check", "--runtime", runtime, "-o", str(e9_pbin), str(e9_parity)])
+        r_e9_pb = run([sidra, "--contracts=check", "--runtime", runtime, "-o", str(e9_pbin), str(e9_parity)])
         assert r_e9_pb.returncode == 0, f"E9 parity --contracts=check build failed:\n{r_e9_pb.stdout}\n{r_e9_pb.stderr}"
         r_e9_pr = run([str(e9_pbin)])
         assert r_e9_pr.returncode == 0, f"E9 parity --contracts=check execution failed:\n{r_e9_pr.stdout}\n{r_e9_pr.stderr}"
 
         # Unbounded quantifier in `--contracts=check` must report a clean compile diagnostic instead of silently returning `true`!
-        e9_unb = tmp / "e9_unbounded_chk.gsa"
+        e9_unb = tmp / "e9_unbounded_chk.sdr"
         e9_unb.write_text(
             "def badUnbounded(): Void\n"
             "    ensures !(exists (x: Int) -> x == 42)\n"
@@ -2528,13 +2528,13 @@ def _run_e9_e18(geisha: str, geisha_abs: str, runtime: str, runtime_abs: str, re
             encoding="utf-8",
             newline="\n",
         )
-        r_e9_unb = run([geisha, "--contracts=check", "--runtime", runtime, "-o", str(tmp / "e9_unb_bin"), str(e9_unb)])
+        r_e9_unb = run([sidra, "--contracts=check", "--runtime", runtime, "-o", str(tmp / "e9_unb_bin"), str(e9_unb)])
         assert r_e9_unb.returncode != 0 and "cannot execute unbounded" in (r_e9_unb.stdout + r_e9_unb.stderr), (
             f"E9 unbounded quantifier in --contracts=check must emit diagnostic:\n{r_e9_unb.stdout}\n{r_e9_unb.stderr}"
         )
 
         # 9.5 Non-terminating recursive function without `decreases` MUST NOT get pure reflection (`uf(x) == uf(x) + 1` vacuity)!
-        e9_nonterm = tmp / "e9_nonterm_reflect.gsa"
+        e9_nonterm = tmp / "e9_nonterm_reflect.sdr"
         e9_nonterm.write_text(
             "def badRec(x: Int): Int = badRec(x) + 1\n"
             "verified def exploit(): Void = {\n"
@@ -2545,13 +2545,13 @@ def _run_e9_e18(geisha: str, geisha_abs: str, runtime: str, runtime_abs: str, re
             encoding="utf-8",
             newline="\n",
         )
-        r_e9_nt = run([geisha, "verify", "--json", "--solver", z3_bin, str(e9_nonterm)])
+        r_e9_nt = run([sidra, "verify", "--json", "--solver", z3_bin, str(e9_nonterm)])
         assert r_e9_nt.returncode == 1 and json.loads(r_e9_nt.stdout)["failed"] >= 1, (
             f"E9 non-terminating pure recursion vacuously proved `assert(false)`:\n{r_e9_nt.stdout}\n{r_e9_nt.stderr}"
         )
 
         # 9.6 & 9.7 Nested same-ADT (`Option (Option Int)`) + exact `bitPopCount`/`bitCtz`/`bitClz` (32 & 64 bit)
-        e9_exact = tmp / "e9_nested_and_bits.gsa"
+        e9_exact = tmp / "e9_nested_and_bits.sdr"
         e9_exact.write_text(
             "use std.option.{Option, Some, None}\n"
             "\n"
@@ -2575,14 +2575,14 @@ def _run_e9_e18(geisha: str, geisha_abs: str, runtime: str, runtime_abs: str, re
             encoding="utf-8",
             newline="\n",
         )
-        r_e9_ex = run([geisha, "verify", "--json", "--solver", z3_bin, str(e9_exact)])
+        r_e9_ex = run([sidra, "verify", "--json", "--solver", z3_bin, str(e9_exact)])
         assert r_e9_ex.returncode == 0 and json.loads(r_e9_ex.stdout)["ok"] is True, (
             f"E9 nested Option(Option Int) & exact bit-counts verify failed:\n{r_e9_ex.stdout}\n{r_e9_ex.stderr}"
         )
 
-        # 9.8 Empty selected roots in `geisha verify --dump-core` must NOT leak unrelated `main`!
-        e9_empty = tmp / "e9_empty_roots.gsa"
-        e9_empty_dump = tmp / "e9_empty_roots.gscore"
+        # 9.8 Empty selected roots in `sidra verify --dump-core` must NOT leak unrelated `main`!
+        e9_empty = tmp / "e9_empty_roots.sdr"
+        e9_empty_dump = tmp / "e9_empty_roots.sdrcore"
         e9_empty.write_text(
             "concept Exotic a { rank: a -> Int }\n"
             "verified def magnitude(x: a): Int\n"
@@ -2592,11 +2592,11 @@ def _run_e9_e18(geisha: str, geisha_abs: str, runtime: str, runtime_abs: str, re
             encoding="utf-8",
             newline="\n",
         )
-        r_e9_emp = run([geisha, "verify", "--json", "--solver", z3_bin, "--dump-core", str(e9_empty_dump), str(e9_empty)])
+        r_e9_emp = run([sidra, "verify", "--json", "--solver", z3_bin, "--dump-core", str(e9_empty_dump), str(e9_empty)])
         assert r_e9_emp.returncode == 1 and json.loads(r_e9_emp.stdout)["unknown"] >= 1
         emp_sexp = e9_empty_dump.read_text(encoding="utf-8")
         assert "(fun \"main\"" not in emp_sexp and "\"sibling\"" not in emp_sexp, (
-            f"E9 empty selected roots leaked `main` into `.gscore`:\n{emp_sexp}"
+            f"E9 empty selected roots leaked `main` into `.sdrcore`:\n{emp_sexp}"
         )
 
         # ------------------------------------------------------------------
@@ -2605,7 +2605,7 @@ def _run_e9_e18(geisha: str, geisha_abs: str, runtime: str, runtime_abs: str, re
         # generic `Bool` quantifier specialization, `ImmArray (Cell Int)` in `old`)
         # ------------------------------------------------------------------
         # 10.1 Dependent guard `inRange(i, n)` + opaque dependent guard before `i < positive(n)` (Native + JS!)
-        e10_dep = tmp / "e10_dep_guard.gsa"
+        e10_dep = tmp / "e10_dep_guard.sdr"
         e10_dep.write_text(
             "def positive(n: Int): Int\n"
             "    requires n > 0\n"
@@ -2618,20 +2618,20 @@ def _run_e9_e18(geisha: str, geisha_abs: str, runtime: str, runtime_abs: str, re
             encoding="utf-8",
             newline="\n",
         )
-        r_e10_dv = run([geisha, "verify", "--json", "--solver", z3_bin, str(e10_dep)])
+        r_e10_dv = run([sidra, "verify", "--json", "--solver", z3_bin, str(e10_dep)])
         assert r_e10_dv.returncode == 0 and json.loads(r_e10_dv.stdout)["ok"] is True
         e10_dbin = tmp / ("e10_dep.exe" if sys.platform == "win32" else "e10_dep")
-        assert run([geisha, "--contracts=check", "--runtime", runtime, "-o", str(e10_dbin), str(e10_dep)]).returncode == 0
+        assert run([sidra, "--contracts=check", "--runtime", runtime, "-o", str(e10_dbin), str(e10_dep)]).returncode == 0
         r_e10_dn = run([str(e10_dbin)])
         assert r_e10_dn.returncode == 0 and r_e10_dn.stdout.strip() == "ok"
         if shutil.which("node"):
             e10_djs = tmp / "e10_dep.mjs"
-            assert run([geisha, "--contracts=check", "--target", "js", "-o", str(e10_djs), str(e10_dep)]).returncode == 0
+            assert run([sidra, "--contracts=check", "--target", "js", "-o", str(e10_djs), str(e10_dep)]).returncode == 0
             r_e10_dj = run(["node", str(e10_djs)])
             assert r_e10_dj.returncode == 0 and r_e10_dj.stdout.strip() == "ok"
 
         # 10.2 Read-only helper reading module-level `Cell` inside `old(current())` (Native + JS!)
-        e10_glob = tmp / "e10_global_old.gsa"
+        e10_glob = tmp / "e10_global_old.sdr"
         e10_glob.write_text(
             "def counter: Cell Int = cellNew(10)\n"
             "def current(): Int = cellGet(counter)\n"
@@ -2643,7 +2643,7 @@ def _run_e9_e18(geisha: str, geisha_abs: str, runtime: str, runtime_abs: str, re
             newline="\n",
         )
         e10_gbin = tmp / ("e10_glob.exe" if sys.platform == "win32" else "e10_glob")
-        r_e10_gb = run([geisha, "--contracts=check", "--runtime", runtime, "-o", str(e10_gbin), str(e10_glob)])
+        r_e10_gb = run([sidra, "--contracts=check", "--runtime", runtime, "-o", str(e10_gbin), str(e10_glob)])
         assert r_e10_gb.returncode == 0, f"E10 global old build failed:\n{r_e10_gb.stdout}\n{r_e10_gb.stderr}"
         r_e10_gn = run([str(e10_gbin)])
         assert r_e10_gn.returncode == 0 and r_e10_gn.stdout.strip() == "ok", (
@@ -2651,12 +2651,12 @@ def _run_e9_e18(geisha: str, geisha_abs: str, runtime: str, runtime_abs: str, re
         )
         if shutil.which("node"):
             e10_gjs = tmp / "e10_glob.mjs"
-            assert run([geisha, "--contracts=check", "--target", "js", "-o", str(e10_gjs), str(e10_glob)]).returncode == 0
+            assert run([sidra, "--contracts=check", "--target", "js", "-o", str(e10_gjs), str(e10_glob)]).returncode == 0
             r_e10_gj = run(["node", str(e10_gjs)])
             assert r_e10_gj.returncode == 0 and r_e10_gj.stdout.strip() == "ok"
 
         # 10.3 `requires positive(x)` pure helper predicate facts preserved in domain-guarded unfolding!
-        e10_dom = tmp / "e10_domain_pred.gsa"
+        e10_dom = tmp / "e10_domain_pred.sdr"
         e10_dom.write_text(
             "def positive(x: Int): Bool = x > 0\n"
             "def identity(x: Int): Int\n"
@@ -2670,13 +2670,13 @@ def _run_e9_e18(geisha: str, geisha_abs: str, runtime: str, runtime_abs: str, re
             encoding="utf-8",
             newline="\n",
         )
-        r_e10_dom = run([geisha, "verify", "--json", "--solver", z3_bin, str(e10_dom)])
+        r_e10_dom = run([sidra, "verify", "--json", "--solver", z3_bin, str(e10_dom)])
         assert r_e10_dom.returncode == 0 and json.loads(r_e10_dom.stdout)["ok"] is True, (
             f"E10 requires helper predicate verify failed:\n{r_e10_dom.stdout}\n{r_e10_dom.stderr}"
         )
 
         # 10.4 Generic quantifier specialized to `Bool` + 10.5 `ImmArray (Cell Int)` in `old(...)`
-        e10_poly_imm = tmp / "e10_poly_and_imm.gsa"
+        e10_poly_imm = tmp / "e10_poly_and_imm.sdr"
         e10_poly_imm.write_text(
             "def identity(x: a): a\n"
             "    ensures r -> forall (v: a) -> (v == x) ==> v == r\n"
@@ -2693,7 +2693,7 @@ def _run_e9_e18(geisha: str, geisha_abs: str, runtime: str, runtime_abs: str, re
             newline="\n",
         )
         e10_pibin = tmp / ("e10_pi.exe" if sys.platform == "win32" else "e10_pi")
-        r_e10_pib = run([geisha, "--contracts=check", "--runtime", runtime, "-o", str(e10_pibin), str(e10_poly_imm)])
+        r_e10_pib = run([sidra, "--contracts=check", "--runtime", runtime, "-o", str(e10_pibin), str(e10_poly_imm)])
         assert r_e10_pib.returncode == 0, f"E10 poly Bool & ImmArray(Cell Int) build failed:\n{r_e10_pib.stdout}\n{r_e10_pib.stderr}"
         r_e10_pir = run([str(e10_pibin)])
         assert r_e10_pir.returncode == 0 and r_e10_pir.stdout.strip() == "ok", (
@@ -2705,7 +2705,7 @@ def _run_e9_e18(geisha: str, geisha_abs: str, runtime: str, runtime_abs: str, re
         # mid-conjunction independent guard after dependent guard,
         # conditional `if` bound preceded by dependent guard + negative controls — Native + JS!)
         # ------------------------------------------------------------------
-        e11_r3 = tmp / "e11_round3.gsa"
+        e11_r3 = tmp / "e11_round3.sdr"
         e11_r3.write_text(
             "verified def positive(n: Int): Int\n"
             "    requires n > 0\n"
@@ -2755,12 +2755,12 @@ def _run_e9_e18(geisha: str, geisha_abs: str, runtime: str, runtime_abs: str, re
             encoding="utf-8",
             newline="\n",
         )
-        r_e11_v = run([geisha, "verify", "--json", "--solver", z3_bin, str(e11_r3)])
+        r_e11_v = run([sidra, "verify", "--json", "--solver", z3_bin, str(e11_r3)])
         assert r_e11_v.returncode == 0 and json.loads(r_e11_v.stdout)["ok"] is True, (
             f"E11 Round 3 static verify failed:\n{r_e11_v.stdout}\n{r_e11_v.stderr}"
         )
         e11_bin = tmp / ("e11_r3.exe" if sys.platform == "win32" else "e11_r3")
-        r_e11_b = run([geisha, "--contracts=check", "--runtime", runtime, "-o", str(e11_bin), str(e11_r3)])
+        r_e11_b = run([sidra, "--contracts=check", "--runtime", runtime, "-o", str(e11_bin), str(e11_r3)])
         assert r_e11_b.returncode == 0, f"E11 Round 3 native build failed:\n{r_e11_b.stdout}\n{r_e11_b.stderr}"
         r_e11_n = run([str(e11_bin)])
         assert r_e11_n.returncode == 0 and r_e11_n.stdout.strip() == "ok", (
@@ -2768,7 +2768,7 @@ def _run_e9_e18(geisha: str, geisha_abs: str, runtime: str, runtime_abs: str, re
         )
         if shutil.which("node"):
             e11_js = tmp / "e11_r3.mjs"
-            r_e11_jb = run([geisha, "--contracts=check", "--target", "js", "-o", str(e11_js), str(e11_r3)])
+            r_e11_jb = run([sidra, "--contracts=check", "--target", "js", "-o", str(e11_js), str(e11_r3)])
             assert r_e11_jb.returncode == 0, f"E11 Round 3 JS build failed:\n{r_e11_jb.stdout}\n{r_e11_jb.stderr}"
             r_e11_jr = run(["node", str(e11_js)])
             assert r_e11_jr.returncode == 0 and r_e11_jr.stdout.strip() == "ok", (
@@ -2801,17 +2801,17 @@ def _run_e9_e18(geisha: str, geisha_abs: str, runtime: str, runtime_abs: str, re
                 "requires violated",
             ),
         ]:
-            neg_f = tmp / f"{neg_nm}.gsa"
+            neg_f = tmp / f"{neg_nm}.sdr"
             neg_f.write_text(neg_src_txt, encoding="utf-8", newline="\n")
             neg_b = tmp / (f"{neg_nm}.exe" if sys.platform == "win32" else neg_nm)
-            assert run([geisha, "--contracts=check", "--runtime", runtime, "-o", str(neg_b), str(neg_f)]).returncode == 0
+            assert run([sidra, "--contracts=check", "--runtime", runtime, "-o", str(neg_b), str(neg_f)]).returncode == 0
             r_nb = run([str(neg_b)])
             assert r_nb.returncode != 0 and exp_msg in (r_nb.stdout + r_nb.stderr), (
                 f"E11 {neg_nm} native expected {exp_msg!r}, got rc={r_nb.returncode}: {r_nb.stdout}\n{r_nb.stderr}"
             )
             if shutil.which("node"):
                 neg_j = tmp / f"{neg_nm}.mjs"
-                assert run([geisha, "--contracts=check", "--target", "js", "-o", str(neg_j), str(neg_f)]).returncode == 0
+                assert run([sidra, "--contracts=check", "--target", "js", "-o", str(neg_j), str(neg_f)]).returncode == 0
                 r_nj = run(["node", str(neg_j)])
                 assert r_nj.returncode != 0 and exp_msg in (r_nj.stdout + r_nj.stderr), (
                     f"E11 {neg_nm} JS expected {exp_msg!r}, got rc={r_nj.returncode}: {r_nj.stdout}\n{r_nj.stderr}"
@@ -2820,7 +2820,7 @@ def _run_e9_e18(geisha: str, geisha_abs: str, runtime: str, runtime_abs: str, re
         # E12: Astra Round 4 regressions (strict INT_MAX/INT_MIN empty-endpoint
         # short-circuiting + contracted range predicates preserving live contract checks!)
         # ------------------------------------------------------------------
-        e12_r4 = tmp / "e12_round4.gsa"
+        e12_r4 = tmp / "e12_round4.sdr"
         e12_r4.write_text(
             "def successor(n: Int): Int\n"
             "    requires n < 9223372036854775807\n"
@@ -2854,12 +2854,12 @@ def _run_e9_e18(geisha: str, geisha_abs: str, runtime: str, runtime_abs: str, re
             encoding="utf-8",
             newline="\n",
         )
-        r_e12_v = run([geisha, "verify", "--json", "--solver", z3_bin, str(e12_r4)])
+        r_e12_v = run([sidra, "verify", "--json", "--solver", z3_bin, str(e12_r4)])
         assert r_e12_v.returncode == 0 and json.loads(r_e12_v.stdout)["ok"] is True, (
             f"E12 Round 4 static verify failed:\n{r_e12_v.stdout}\n{r_e12_v.stderr}"
         )
         e12_bin = tmp / ("e12_r4.exe" if sys.platform == "win32" else "e12_r4")
-        r_e12_b = run([geisha, "--contracts=check", "--runtime", runtime, "-o", str(e12_bin), str(e12_r4)])
+        r_e12_b = run([sidra, "--contracts=check", "--runtime", runtime, "-o", str(e12_bin), str(e12_r4)])
         assert r_e12_b.returncode == 0, f"E12 Round 4 native build failed:\n{r_e12_b.stdout}\n{r_e12_b.stderr}"
         r_e12_n = run([str(e12_bin)])
         assert r_e12_n.returncode == 0 and r_e12_n.stdout.strip() == "ok", (
@@ -2867,7 +2867,7 @@ def _run_e9_e18(geisha: str, geisha_abs: str, runtime: str, runtime_abs: str, re
         )
         if shutil.which("node"):
             e12_js = tmp / "e12_r4.mjs"
-            r_e12_jb = run([geisha, "--contracts=check", "--target", "js", "-o", str(e12_js), str(e12_r4)])
+            r_e12_jb = run([sidra, "--contracts=check", "--target", "js", "-o", str(e12_js), str(e12_r4)])
             assert r_e12_jb.returncode == 0, f"E12 Round 4 JS build failed:\n{r_e12_jb.stdout}\n{r_e12_jb.stderr}"
             r_e12_jr = run(["node", str(e12_js)])
             assert r_e12_jr.returncode == 0 and r_e12_jr.stdout.strip() == "ok", (
@@ -2877,7 +2877,7 @@ def _run_e9_e18(geisha: str, geisha_abs: str, runtime: str, runtime_abs: str, re
         # 12.2 Contracted predicate helpers MUST NEVER narrow away unproved postconditions!
         #   - When preceded by a covering prefix (`0 <= i && (i & 7) == i`), all 8 reachable calls run and catch `i < 5` at `i = 5`!
         #   - When NOT preceded by a covering prefix (`0 <= i && badBelow(i, 2) && i < 8`), `--contracts=check` rejects at compile time!
-        e12_unp_cap = tmp / "e12_unproved_with_cap.gsa"
+        e12_unp_cap = tmp / "e12_unproved_with_cap.sdr"
         e12_unp_cap.write_text(
             "def badBelow(i: Int, cap: Int): Bool\n"
             "    ensures r -> i < 5\n"
@@ -2890,16 +2890,16 @@ def _run_e9_e18(geisha: str, geisha_abs: str, runtime: str, runtime_abs: str, re
             newline="\n",
         )
         e12_uc_bin = tmp / ("e12_uc.exe" if sys.platform == "win32" else "e12_uc")
-        assert run([geisha, "--contracts=check", "--runtime", runtime, "-o", str(e12_uc_bin), str(e12_unp_cap)]).returncode == 0
+        assert run([sidra, "--contracts=check", "--runtime", runtime, "-o", str(e12_uc_bin), str(e12_unp_cap)]).returncode == 0
         r_e12_uc = run([str(e12_uc_bin)])
         assert r_e12_uc.returncode != 0 and "ensures violated" in (r_e12_uc.stdout + r_e12_uc.stderr)
         if shutil.which("node"):
             e12_uc_js = tmp / "e12_uc.mjs"
-            assert run([geisha, "--contracts=check", "--target", "js", "-o", str(e12_uc_js), str(e12_unp_cap)]).returncode == 0
+            assert run([sidra, "--contracts=check", "--target", "js", "-o", str(e12_uc_js), str(e12_unp_cap)]).returncode == 0
             r_e12_ucj = run(["node", str(e12_uc_js)])
             assert r_e12_ucj.returncode != 0 and "ensures violated" in (r_e12_ucj.stdout + r_e12_ucj.stderr)
 
-        e12_unp_nocap = tmp / "e12_unproved_nocap.gsa"
+        e12_unp_nocap = tmp / "e12_unproved_nocap.sdr"
         e12_unp_nocap.write_text(
             "def badBelow(i: Int, cap: Int): Bool\n"
             "    ensures r -> i < 5\n"
@@ -2911,13 +2911,13 @@ def _run_e9_e18(geisha: str, geisha_abs: str, runtime: str, runtime_abs: str, re
             encoding="utf-8",
             newline="\n",
         )
-        r_e12_unc = run([geisha, "--contracts=check", "--runtime", runtime, "-o", str(tmp / "e12_unc"), str(e12_unp_nocap)])
+        r_e12_unc = run([sidra, "--contracts=check", "--runtime", runtime, "-o", str(tmp / "e12_unc"), str(e12_unp_nocap)])
         assert r_e12_unc.returncode != 0 and "cannot safely hoist" in (r_e12_unc.stdout + r_e12_unc.stderr)
 
         # 12.3 Round 5 regressions: `predicate_trace` (all 8 calls executed), `snapshot_cap` (`old` in bound ensures),
         # `countdown_cap` (recursive `decreases` bound after `0 <= i`), `quant_local_snapshot` (`old(current())` singleton),
         # and `adjacent` (`above(i, k) && below(i, k + 1)` with tautological `ensures`)!
-        e13_r5 = tmp / "e13_round5.gsa"
+        e13_r5 = tmp / "e13_round5.sdr"
         e13_r5.write_text(
             "def belowEight(i: Int, cap: Int): Bool\n"
             "    ensures r -> r == (i < cap)\n"
@@ -2975,7 +2975,7 @@ def _run_e9_e18(geisha: str, geisha_abs: str, runtime: str, runtime_abs: str, re
             newline="\n",
         )
         e13_bin = tmp / ("e13_r5.exe" if sys.platform == "win32" else "e13_r5")
-        r_e13_b = run([geisha, "--contracts=check", "--runtime", runtime, "-o", str(e13_bin), str(e13_r5)])
+        r_e13_b = run([sidra, "--contracts=check", "--runtime", runtime, "-o", str(e13_bin), str(e13_r5)])
         assert r_e13_b.returncode == 0, f"E13 Round 5 native build failed:\n{r_e13_b.stdout}\n{r_e13_b.stderr}"
         r_e13_n = run([str(e13_bin)])
         assert r_e13_n.returncode == 0 and r_e13_n.stdout.strip() == "ok", (
@@ -2983,7 +2983,7 @@ def _run_e9_e18(geisha: str, geisha_abs: str, runtime: str, runtime_abs: str, re
         )
         if shutil.which("node"):
             e13_js = tmp / "e13_r5.mjs"
-            r_e13_jb = run([geisha, "--contracts=check", "--target", "js", "-o", str(e13_js), str(e13_r5)])
+            r_e13_jb = run([sidra, "--contracts=check", "--target", "js", "-o", str(e13_js), str(e13_r5)])
             assert r_e13_jb.returncode == 0, f"E13 Round 5 JS build failed:\n{r_e13_jb.stdout}\n{r_e13_jb.stderr}"
             cov_dir = tmp / "e13_cov"
             cov_dir.mkdir(exist_ok=True)
@@ -3011,7 +3011,7 @@ def _run_e9_e18(geisha: str, geisha_abs: str, runtime: str, runtime_abs: str, re
         #   - `front_calls`: `0 <= i && i / 2 < 4 && observed(i) && below(i, 2)` executes `observed` all 8 times!
         #   - Opaque filter before `observed(i) && below(i, 2)` without a covering upper bound rejects narrowing!
         #   - `Float` `NaN == NaN` MUST NOT be treated as a reflexive tautology!
-        e14_r6 = tmp / "e14_round6.gsa"
+        e14_r6 = tmp / "e14_round6.sdr"
         e14_r6.write_text(
             "def nonnegative(n: Int): Bool\n"
             "    requires n >= 0\n"
@@ -3043,15 +3043,15 @@ def _run_e9_e18(geisha: str, geisha_abs: str, runtime: str, runtime_abs: str, re
             encoding="utf-8",
             newline="\n",
         )
-        r_e14_v = run([geisha, "verify", "--json", "--solver", z3_bin, str(e14_r6)])
+        r_e14_v = run([sidra, "verify", "--json", "--solver", z3_bin, str(e14_r6)])
         assert r_e14_v.returncode == 0 and json.loads(r_e14_v.stdout)["ok"] is True
         e14_bin = tmp / ("e14_r6.exe" if sys.platform == "win32" else "e14_r6")
-        assert run([geisha, "--contracts=check", "--runtime", runtime, "-o", str(e14_bin), str(e14_r6)]).returncode == 0
+        assert run([sidra, "--contracts=check", "--runtime", runtime, "-o", str(e14_bin), str(e14_r6)]).returncode == 0
         r_e14_n = run([str(e14_bin)])
         assert r_e14_n.returncode == 0 and r_e14_n.stdout.strip() == "ok"
         if shutil.which("node"):
             e14_js = tmp / "e14_r6.mjs"
-            assert run([geisha, "--contracts=check", "--target", "js", "-o", str(e14_js), str(e14_r6)]).returncode == 0
+            assert run([sidra, "--contracts=check", "--target", "js", "-o", str(e14_js), str(e14_r6)]).returncode == 0
             cov6_dir = tmp / "e14_cov"
             cov6_dir.mkdir(exist_ok=True)
             r_e14_jr = subprocess.run(
@@ -3071,7 +3071,7 @@ def _run_e9_e18(geisha: str, geisha_abs: str, runtime: str, runtime_abs: str, re
             ]
             assert obs_counts == [8], f"E14 expected $f_observed V8 call count [8], got {obs_counts}"
 
-        e14_opaque = tmp / "e14_opaque_prior.gsa"
+        e14_opaque = tmp / "e14_opaque_prior.sdr"
         e14_opaque.write_text(
             "def observed(i: Int): Bool\n"
             "    requires i >= 0\n"
@@ -3086,10 +3086,10 @@ def _run_e9_e18(geisha: str, geisha_abs: str, runtime: str, runtime_abs: str, re
             encoding="utf-8",
             newline="\n",
         )
-        r_e14_op = run([geisha, "--contracts=check", "--runtime", runtime, "-o", str(tmp / "e14_op"), str(e14_opaque)])
+        r_e14_op = run([sidra, "--contracts=check", "--runtime", runtime, "-o", str(tmp / "e14_op"), str(e14_opaque)])
         assert r_e14_op.returncode != 0 and "cannot safely hoist" in (r_e14_op.stdout + r_e14_op.stderr)
 
-        e14_nan = tmp / "e14_float_nan_taut.gsa"
+        e14_nan = tmp / "e14_float_nan_taut.sdr"
         e14_nan.write_text(
             "def badFloatBelow(i: Int, cap: Int, x: Float): Bool\n"
             "    ensures r -> x == x\n"
@@ -3101,13 +3101,13 @@ def _run_e9_e18(geisha: str, geisha_abs: str, runtime: str, runtime_abs: str, re
             encoding="utf-8",
             newline="\n",
         )
-        r_e14_nan = run([geisha, "--contracts=check", "--runtime", runtime, "-o", str(tmp / "e14_nan"), str(e14_nan)])
+        r_e14_nan = run([sidra, "--contracts=check", "--runtime", runtime, "-o", str(tmp / "e14_nan"), str(e14_nan)])
         assert r_e14_nan.returncode != 0 and "cannot safely hoist" in (r_e14_nan.stdout + r_e14_nan.stderr)
 
         # 12.5 Round 7 regressions: scaled/shift/direct bounds AFTER `observed(i)` MUST NOT shrink the loop
         # below the prefix `[0..7]` established by `0 <= i && (i & 7) == i` (all 8 calls to `observed` run!),
         # and post-`observed` direct/scaled bounds WITHOUT a covering prefix bound MUST be rejected at compile time!
-        e15_r7 = tmp / "e15_round7.gsa"
+        e15_r7 = tmp / "e15_round7.sdr"
         e15_r7.write_text(
             "def observedDiv(i: Int): Bool\n"
             "    requires i >= 0\n"
@@ -3125,13 +3125,13 @@ def _run_e9_e18(geisha: str, geisha_abs: str, runtime: str, runtime_abs: str, re
             encoding="utf-8",
             newline="\n",
         )
-        assert run([geisha, "verify", "--json", "--solver", z3_bin, str(e15_r7)]).returncode == 0
+        assert run([sidra, "verify", "--json", "--solver", z3_bin, str(e15_r7)]).returncode == 0
         e15_bin = tmp / ("e15_r7.exe" if sys.platform == "win32" else "e15_r7")
-        assert run([geisha, "--contracts=check", "--runtime", runtime, "-o", str(e15_bin), str(e15_r7)]).returncode == 0
+        assert run([sidra, "--contracts=check", "--runtime", runtime, "-o", str(e15_bin), str(e15_r7)]).returncode == 0
         assert run([str(e15_bin)]).returncode == 0
         if shutil.which("node"):
             e15_js = tmp / "e15_r7.mjs"
-            assert run([geisha, "--contracts=check", "--target", "js", "-o", str(e15_js), str(e15_r7)]).returncode == 0
+            assert run([sidra, "--contracts=check", "--target", "js", "-o", str(e15_js), str(e15_r7)]).returncode == 0
             cov7_dir = tmp / "e15_cov"
             cov7_dir.mkdir(exist_ok=True)
             r_e15_jr = subprocess.run(
@@ -3153,7 +3153,7 @@ def _run_e9_e18(geisha: str, geisha_abs: str, runtime: str, runtime_abs: str, re
                 ]
                 assert cnts == [8], f"E15 expected {fn_nm} V8 call count [8], got {cnts}"
 
-        e15_post_direct = tmp / "e15_post_direct_reject.gsa"
+        e15_post_direct = tmp / "e15_post_direct_reject.sdr"
         e15_post_direct.write_text(
             "def observed(i: Int): Bool\n"
             "    requires i >= 0\n"
@@ -3165,7 +3165,7 @@ def _run_e9_e18(geisha: str, geisha_abs: str, runtime: str, runtime_abs: str, re
             encoding="utf-8",
             newline="\n",
         )
-        r_e15_pd = run([geisha, "--contracts=check", "--runtime", runtime, "-o", str(tmp / "e15_pd"), str(e15_post_direct)])
+        r_e15_pd = run([sidra, "--contracts=check", "--runtime", runtime, "-o", str(tmp / "e15_pd"), str(e15_post_direct)])
         assert r_e15_pd.returncode != 0 and "cannot safely hoist" in (r_e15_pd.stdout + r_e15_pd.stderr)
 
         # 12.6 Round 8 regressions:
@@ -3176,7 +3176,7 @@ def _run_e9_e18(geisha: str, geisha_abs: str, runtime: str, runtime_abs: str, re
         # (c) Binder-independent contracted call after an opaque unproved filter without covering bounds MUST
         #     be rejected at compile time.
         # (d) High-half unsigned right-shift preimages (`(i >>> 1) == 2147483647` -> `[-2, -1]`) MUST compile & pass.
-        e16_r8 = tmp / "e16_round8.gsa"
+        e16_r8 = tmp / "e16_round8.sdr"
         e16_r8.write_text(
             "def observedIndep(n: Int): Bool\n"
             "    requires n >= 0\n"
@@ -3194,13 +3194,13 @@ def _run_e9_e18(geisha: str, geisha_abs: str, runtime: str, runtime_abs: str, re
             encoding="utf-8",
             newline="\n",
         )
-        assert run([geisha, "verify", "--json", "--solver", z3_bin, str(e16_r8)]).returncode == 0
+        assert run([sidra, "verify", "--json", "--solver", z3_bin, str(e16_r8)]).returncode == 0
         e16_bin = tmp / ("e16_r8.exe" if sys.platform == "win32" else "e16_r8")
-        assert run([geisha, "--contracts=check", "--runtime", runtime, "-o", str(e16_bin), str(e16_r8)]).returncode == 0
+        assert run([sidra, "--contracts=check", "--runtime", runtime, "-o", str(e16_bin), str(e16_r8)]).returncode == 0
         assert run([str(e16_bin)]).returncode == 0
         if shutil.which("node"):
             e16_js = tmp / "e16_r8.mjs"
-            assert run([geisha, "--contracts=check", "--target", "js", "-o", str(e16_js), str(e16_r8)]).returncode == 0
+            assert run([sidra, "--contracts=check", "--target", "js", "-o", str(e16_js), str(e16_r8)]).returncode == 0
             cov8_dir = tmp / "e16_cov"
             cov8_dir.mkdir(exist_ok=True)
             r_e16_jr = subprocess.run(
@@ -3220,7 +3220,7 @@ def _run_e9_e18(geisha: str, geisha_abs: str, runtime: str, runtime_abs: str, re
             ]
             assert cnts8 == [8], f"E16 expected $f_observedIndep V8 call count [8], got {cnts8}"
 
-        e16_mask_trap = tmp / "e16_mask_trap.gsa"
+        e16_mask_trap = tmp / "e16_mask_trap.sdr"
         e16_mask_trap.write_text(
             "def smallMask(n: Int): Int\n"
             "    requires n > 0 && n < 4\n"
@@ -3233,10 +3233,10 @@ def _run_e9_e18(geisha: str, geisha_abs: str, runtime: str, runtime_abs: str, re
             newline="\n",
         )
         e16_mt_bin = tmp / ("e16_mt.exe" if sys.platform == "win32" else "e16_mt")
-        assert run([geisha, "--contracts=check", "--runtime", runtime, "-o", str(e16_mt_bin), str(e16_mask_trap)]).returncode == 0
+        assert run([sidra, "--contracts=check", "--runtime", runtime, "-o", str(e16_mt_bin), str(e16_mask_trap)]).returncode == 0
         assert run([str(e16_mt_bin)]).returncode != 0
 
-        e16_indep_reject = tmp / "e16_indep_reject.gsa"
+        e16_indep_reject = tmp / "e16_indep_reject.sdr"
         e16_indep_reject.write_text(
             "def observed(n: Int): Bool\n"
             "    requires n >= 0\n"
@@ -3248,7 +3248,7 @@ def _run_e9_e18(geisha: str, geisha_abs: str, runtime: str, runtime_abs: str, re
             encoding="utf-8",
             newline="\n",
         )
-        r_e16_ir = run([geisha, "--contracts=check", "--runtime", runtime, "-o", str(tmp / "e16_ir"), str(e16_indep_reject)])
+        r_e16_ir = run([sidra, "--contracts=check", "--runtime", runtime, "-o", str(tmp / "e16_ir"), str(e16_indep_reject)])
         assert r_e16_ir.returncode != 0 and "cannot safely hoist" in (r_e16_ir.stdout + r_e16_ir.stderr)
 
         # 12.7 Round 9 regressions:
@@ -3257,7 +3257,7 @@ def _run_e9_e18(geisha: str, geisha_abs: str, runtime: str, runtime_abs: str, re
         # (b) Equivalent positive bit-mask guards `(i & mask) > 0`, `0 < (i & mask)`, `(i & mask) >= 1`,
         #     and `!((i & mask) == 0)` after `0 <= i` MUST compile & preserve reachability!
         # (c) Uncovered `observedHelper(i, n)` after an opaque filter MUST be rejected at compile time!
-        e17_r9 = tmp / "e17_round9.gsa"
+        e17_r9 = tmp / "e17_round9.sdr"
         e17_r9.write_text(
             "def observedHelper(i: Int, n: Int): Bool\n"
             "    requires n >= 0\n"
@@ -3279,13 +3279,13 @@ def _run_e9_e18(geisha: str, geisha_abs: str, runtime: str, runtime_abs: str, re
             encoding="utf-8",
             newline="\n",
         )
-        assert run([geisha, "verify", "--json", "--solver", z3_bin, str(e17_r9)]).returncode == 0
+        assert run([sidra, "verify", "--json", "--solver", z3_bin, str(e17_r9)]).returncode == 0
         e17_bin = tmp / ("e17_r9.exe" if sys.platform == "win32" else "e17_r9")
-        assert run([geisha, "--contracts=check", "--runtime", runtime, "-o", str(e17_bin), str(e17_r9)]).returncode == 0
+        assert run([sidra, "--contracts=check", "--runtime", runtime, "-o", str(e17_bin), str(e17_r9)]).returncode == 0
         assert run([str(e17_bin)]).returncode == 0
         if shutil.which("node"):
             e17_js = tmp / "e17_r9.mjs"
-            assert run([geisha, "--contracts=check", "--target", "js", "-o", str(e17_js), str(e17_r9)]).returncode == 0
+            assert run([sidra, "--contracts=check", "--target", "js", "-o", str(e17_js), str(e17_r9)]).returncode == 0
             cov9_dir = tmp / "e17_cov"
             cov9_dir.mkdir(exist_ok=True)
             r_e17_jr = subprocess.run(
@@ -3305,7 +3305,7 @@ def _run_e9_e18(geisha: str, geisha_abs: str, runtime: str, runtime_abs: str, re
             ]
             assert cnts9 == [8], f"E17 expected $f_observedHelper V8 call count [8], got {cnts9}"
 
-        e17_helper_reject = tmp / "e17_helper_reject.gsa"
+        e17_helper_reject = tmp / "e17_helper_reject.sdr"
         e17_helper_reject.write_text(
             "def observedHelper(i: Int, n: Int): Bool\n"
             "    requires n >= 0\n"
@@ -3317,14 +3317,14 @@ def _run_e9_e18(geisha: str, geisha_abs: str, runtime: str, runtime_abs: str, re
             encoding="utf-8",
             newline="\n",
         )
-        r_e17_hr = run([geisha, "--contracts=check", "--runtime", runtime, "-o", str(tmp / "e17_hr"), str(e17_helper_reject)])
+        r_e17_hr = run([sidra, "--contracts=check", "--runtime", runtime, "-o", str(tmp / "e17_hr"), str(e17_helper_reject)])
         assert r_e17_hr.returncode != 0 and "cannot safely hoist" in (r_e17_hr.stdout + r_e17_hr.stderr)
 
         # 12.8 Round 10 regression: pure filter predicate `even(i)` with tautological `ensures` and no
         # pending `requires`/`decreases` MUST allow subsequent explicit bounds (`i < 4`) to bound the loop,
         # while an outer wrapper carrying `requires n >= 0` onto `even(i)` without covering prefix bounds
         # MUST still be rejected at compile time!
-        e18_r10 = tmp / "e18_round10.gsa"
+        e18_r10 = tmp / "e18_round10.sdr"
         e18_r10.write_text(
             "def even(i: Int): Bool\n"
             "    ensures r -> r == ((i & 1) == 0)\n"
@@ -3346,16 +3346,16 @@ def _run_e9_e18(geisha: str, geisha_abs: str, runtime: str, runtime_abs: str, re
             encoding="utf-8",
             newline="\n",
         )
-        assert run([geisha, "verify", "--json", "--solver", z3_bin, str(e18_r10)]).returncode == 0
+        assert run([sidra, "verify", "--json", "--solver", z3_bin, str(e18_r10)]).returncode == 0
         e18_bin = tmp / ("e18_r10.exe" if sys.platform == "win32" else "e18_r10")
-        assert run([geisha, "--contracts=check", "--runtime", runtime, "-o", str(e18_bin), str(e18_r10)]).returncode == 0
+        assert run([sidra, "--contracts=check", "--runtime", runtime, "-o", str(e18_bin), str(e18_r10)]).returncode == 0
         assert run([str(e18_bin)]).returncode == 0
         if shutil.which("node"):
             e18_js = tmp / "e18_r10.mjs"
-            assert run([geisha, "--contracts=check", "--target", "js", "-o", str(e18_js), str(e18_r10)]).returncode == 0
+            assert run([sidra, "--contracts=check", "--target", "js", "-o", str(e18_js), str(e18_r10)]).returncode == 0
             assert run(["node", str(e18_js)]).returncode == 0
 
-        e18_inh_reject = tmp / "e18_inherited_pre_reject.gsa"
+        e18_inh_reject = tmp / "e18_inherited_pre_reject.sdr"
         e18_inh_reject.write_text(
             "def even(i: Int): Bool\n"
             "    ensures r -> r == ((i & 1) == 0)\n"
@@ -3371,17 +3371,17 @@ def _run_e9_e18(geisha: str, geisha_abs: str, runtime: str, runtime_abs: str, re
             encoding="utf-8",
             newline="\n",
         )
-        r_e18_ir = run([geisha, "--contracts=check", "--runtime", runtime, "-o", str(tmp / "e18_ir"), str(e18_inh_reject)])
+        r_e18_ir = run([sidra, "--contracts=check", "--runtime", runtime, "-o", str(tmp / "e18_ir"), str(e18_inh_reject)])
         assert r_e18_ir.returncode != 0 and "cannot safely hoist" in (r_e18_ir.stdout + r_e18_ir.stderr)
         print("PASS [e9_astra_round1_to_round10_regressions]")
 
 
-def _run_e19_main(geisha: str, geisha_abs: str, runtime: str, runtime_abs: str, repo_root: Path, z3_bin: str) -> None:
-    with tempfile.TemporaryDirectory(prefix="geisha_verify_sec_") as td:
+def _run_e19_main(sidra: str, sidra_abs: str, runtime: str, runtime_abs: str, repo_root: Path, z3_bin: str) -> None:
+    with tempfile.TemporaryDirectory(prefix="sidra_verify_sec_") as td:
         tmp = Path(td)
         # E19: Verifier aliasing precision + HKT/SIMD seeding + multi-module pkg + stdlib verified
         # ------------------------------------------------------------------
-        e19_alias_pos = tmp / "e19_alias_pos.gsa"
+        e19_alias_pos = tmp / "e19_alias_pos.sdr"
         e19_alias_pos.write_text(
             "use std.list.listMap\n"
             "use std.buf.{StringBuf, bufPushByte}\n"
@@ -3405,14 +3405,14 @@ def _run_e19_main(geisha: str, geisha_abs: str, runtime: str, runtime_abs: str, 
             encoding="utf-8",
             newline="\n",
         )
-        r_e19_ap = run([geisha, "verify", "--json", "--solver", z3_bin, str(e19_alias_pos)])
+        r_e19_ap = run([sidra, "verify", "--json", "--solver", z3_bin, str(e19_alias_pos)])
         assert r_e19_ap.returncode == 0, f"E19 positive aliasing check failed:\n{r_e19_ap.stdout}\n{r_e19_ap.stderr}"
         j_e19_ap = json.loads(r_e19_ap.stdout)
         assert j_e19_ap["ok"] is True and j_e19_ap["failed"] == 0 and j_e19_ap["unknown"] == 0, f"E19 unexpected summary: {j_e19_ap}"
 
         # Soundness: homologous two-Cell container passed to callee whose ensures reads heap MUST reject with aliasing,
         # AND two distinct unknown Cell parameters passed to callee with ensures MUST reject with aliasing.
-        e19_alias_neg1 = tmp / "e19_alias_neg1.gsa"
+        e19_alias_neg1 = tmp / "e19_alias_neg1.sdr"
         e19_alias_neg1.write_text(
             "data PairCell { MkPairCell(Cell Int, Cell Int) }\n"
             "def mutateDistinct(p: PairCell): Void\n"
@@ -3422,12 +3422,12 @@ def _run_e19_main(geisha: str, geisha_abs: str, runtime: str, runtime_abs: str, 
             encoding="utf-8",
             newline="\n",
         )
-        r_e19_an1 = run([geisha, "verify", "--json", "--solver", z3_bin, str(e19_alias_neg1)])
+        r_e19_an1 = run([sidra, "verify", "--json", "--solver", z3_bin, str(e19_alias_neg1)])
         assert r_e19_an1.returncode == 1 and "aliasing" in r_e19_an1.stdout, (
             f"E19 intra-param homologous Cell aliasing soundness check must fail:\n{r_e19_an1.stdout}\n{r_e19_an1.stderr}"
         )
 
-        e19_alias_neg2 = tmp / "e19_alias_neg2.gsa"
+        e19_alias_neg2 = tmp / "e19_alias_neg2.sdr"
         e19_alias_neg2.write_text(
             "data BoxCell { MkBoxCell(Cell Int) }\n"
             "def setTwo(x: BoxCell, y: BoxCell): Void\n"
@@ -3437,13 +3437,13 @@ def _run_e19_main(geisha: str, geisha_abs: str, runtime: str, runtime_abs: str, 
             encoding="utf-8",
             newline="\n",
         )
-        r_e19_an2 = run([geisha, "verify", "--json", "--solver", z3_bin, str(e19_alias_neg2)])
+        r_e19_an2 = run([sidra, "verify", "--json", "--solver", z3_bin, str(e19_alias_neg2)])
         assert r_e19_an2.returncode == 1 and "aliasing" in r_e19_an2.stdout, (
             f"E19 cross-param unknown Cell container aliasing soundness check must fail:\n{r_e19_an2.stdout}\n{r_e19_an2.stderr}"
         )
 
         # P1-1a: Scalar-only `ensures` on unknown multi-Cell container MUST still emit `aliasing`!
-        e19_p11a = tmp / "e19_p11a_scalar_ens.gsa"
+        e19_p11a = tmp / "e19_p11a_scalar_ens.sdr"
         e19_p11a.write_text(
             "data PairCell { MkPair(Cell Int, Cell Int) }\n"
             "def hide(p: PairCell): PairCell = if (true) p else { let c = cellNew(0); MkPair(c, c) }\n"
@@ -3456,13 +3456,13 @@ def _run_e19_main(geisha: str, geisha_abs: str, runtime: str, runtime_abs: str, 
             encoding="utf-8",
             newline="\n",
         )
-        r_e19_p11a = run([geisha, "verify", "--json", "--solver", z3_bin, str(e19_p11a)])
+        r_e19_p11a = run([sidra, "verify", "--json", "--solver", z3_bin, str(e19_p11a)])
         assert r_e19_p11a.returncode == 1 and "aliasing" in r_e19_p11a.stdout, (
             f"E19 P1-1a scalar ensures aliasing soundness check must fail:\n{r_e19_p11a.stdout}\n{r_e19_p11a.stderr}"
         )
 
         # P1-1b: Contract-less intra-param aliasing container in `--verified-opt` MUST NOT drop div-by-zero trap!
-        e19_p11b = tmp / "e19_p11b_vopt_trap.gsa"
+        e19_p11b = tmp / "e19_p11b_vopt_trap.sdr"
         e19_p11b.write_text(
             "use std.str.intToStr\n"
             "data PairCell { MkPair(Cell Int, Cell Int) }\n"
@@ -3479,7 +3479,7 @@ def _run_e19_main(geisha: str, geisha_abs: str, runtime: str, runtime_abs: str, 
             newline="\n",
         )
         e19_p11b_bin = tmp / ("e19_p11b.exe" if sys.platform == "win32" else "e19_p11b")
-        r_e19_p11b_b = run([geisha, "--verified-opt", "--solver", z3_bin, "--runtime", runtime, "-O2", "-o", str(e19_p11b_bin), str(e19_p11b)])
+        r_e19_p11b_b = run([sidra, "--verified-opt", "--solver", z3_bin, "--runtime", runtime, "-O2", "-o", str(e19_p11b_bin), str(e19_p11b)])
         assert r_e19_p11b_b.returncode == 0, f"E19 P1-1b build failed:\n{r_e19_p11b_b.stdout}\n{r_e19_p11b_b.stderr}"
         r_e19_p11b_r = run([str(e19_p11b_bin)])
         assert r_e19_p11b_r.returncode != 0 and "division or remainder by zero" in (r_e19_p11b_r.stdout + r_e19_p11b_r.stderr), (
@@ -3487,7 +3487,7 @@ def _run_e19_main(geisha: str, geisha_abs: str, runtime: str, runtime_abs: str, 
         )
 
         # P1-2: MutArray vs unknown ImmArray (cross-param & intra-param) MUST reject `aliasing`, while two ImmArray pass!
-        e19_p12 = tmp / "e19_p12_imm_mut.gsa"
+        e19_p12 = tmp / "e19_p12_imm_mut.sdr"
         e19_p12.write_text(
             "use std.option.{Option, Some, None}\n"
             "data PairMutImm { MkPairMutImm(MutArray Int, ImmArray Int) }\n"
@@ -3517,25 +3517,25 @@ def _run_e19_main(geisha: str, geisha_abs: str, runtime: str, runtime_abs: str, 
             encoding="utf-8",
             newline="\n",
         )
-        r_e19_p12_c = run([geisha, "verify", "--fn", "badCross", "--json", "--solver", z3_bin, str(e19_p12)])
+        r_e19_p12_c = run([sidra, "verify", "--fn", "badCross", "--json", "--solver", z3_bin, str(e19_p12)])
         assert r_e19_p12_c.returncode == 1 and "aliasing" in r_e19_p12_c.stdout, (
             f"E19 P1-2 cross MutArray+arrayFreeze(m) must fail aliasing:\n{r_e19_p12_c.stdout}\n{r_e19_p12_c.stderr}"
         )
-        r_e19_p12_co = run([geisha, "verify", "--fn", "badCrossOpt", "--json", "--solver", z3_bin, str(e19_p12)])
+        r_e19_p12_co = run([sidra, "verify", "--fn", "badCrossOpt", "--json", "--solver", z3_bin, str(e19_p12)])
         assert r_e19_p12_co.returncode == 1 and "aliasing" in r_e19_p12_co.stdout, (
             f"E19 P1-2 cross MutArray+unknown ImmArray must fail aliasing:\n{r_e19_p12_co.stdout}\n{r_e19_p12_co.stderr}"
         )
-        r_e19_p12_i = run([geisha, "verify", "--fn", "badIntra", "--json", "--solver", z3_bin, str(e19_p12)])
+        r_e19_p12_i = run([sidra, "verify", "--fn", "badIntra", "--json", "--solver", z3_bin, str(e19_p12)])
         assert r_e19_p12_i.returncode == 1 and "aliasing" in r_e19_p12_i.stdout, (
             f"E19 P1-2 intra PairMutImm must fail aliasing:\n{r_e19_p12_i.stdout}\n{r_e19_p12_i.stderr}"
         )
-        r_e19_p12_ok = run([geisha, "verify", "--fn", "okImmOnly", "--json", "--solver", z3_bin, str(e19_p12)])
+        r_e19_p12_ok = run([sidra, "verify", "--fn", "okImmOnly", "--json", "--solver", z3_bin, str(e19_p12)])
         assert r_e19_p12_ok.returncode == 0 and json.loads(r_e19_p12_ok.stdout)["failed"] == 0, (
             f"E19 P1-2 two ImmArrays must pass cleanly:\n{r_e19_p12_ok.stdout}\n{r_e19_p12_ok.stderr}"
         )
 
         # P1-A: Array of Cell (MutArray (Cell Int) / ImmArray (Cell Int)) MUST detect repeatable Cell slots!
-        e19_p1a = tmp / "e19_p1a_arr_of_cells.gsa"
+        e19_p1a = tmp / "e19_p1a_arr_of_cells.sdr"
         e19_p1a.write_text(
             "def touchMutCells(xs: MutArray (Cell Int)): Int\n"
             "    ensures r -> r == 1\n"
@@ -3548,18 +3548,18 @@ def _run_e19_main(geisha: str, geisha_abs: str, runtime: str, runtime_abs: str, 
             encoding="utf-8",
             newline="\n",
         )
-        r_e19_p1a_m = run([geisha, "verify", "--fn", "callMutCells", "--json", "--solver", z3_bin, str(e19_p1a)])
+        r_e19_p1a_m = run([sidra, "verify", "--fn", "callMutCells", "--json", "--solver", z3_bin, str(e19_p1a)])
         assert r_e19_p1a_m.returncode == 1 and "aliasing" in r_e19_p1a_m.stdout, (
             f"E19 P1-A MutArray(Cell Int) must fail aliasing:\n{r_e19_p1a_m.stdout}\n{r_e19_p1a_m.stderr}"
         )
-        r_e19_p1a_i = run([geisha, "verify", "--fn", "callImmCells", "--json", "--solver", z3_bin, str(e19_p1a)])
+        r_e19_p1a_i = run([sidra, "verify", "--fn", "callImmCells", "--json", "--solver", z3_bin, str(e19_p1a)])
         assert r_e19_p1a_i.returncode == 1 and "aliasing" in r_e19_p1a_i.stdout, (
             f"E19 P1-A ImmArray(Cell Int) must fail aliasing:\n{r_e19_p1a_i.stdout}\n{r_e19_p1a_i.stderr}"
         )
 
         # P1-B: Known duplicate Cell inside single ADT / nested Cell((MkBox(c), MkBox(c))) MUST fail aliasing,
         # AND `--verified-opt` preserves div-by-zero trap, while known read-only MkPairImm(ro, ro) passes!
-        e19_p1b = tmp / "e19_p1b_known_dup_cell.gsa"
+        e19_p1b = tmp / "e19_p1b_known_dup_cell.sdr"
         e19_p1b.write_text(
             "data PairCell { MkPair(Cell Int, Cell Int) }\n"
             "data BoxCell { MkBox(Cell Int) }\n"
@@ -3579,19 +3579,19 @@ def _run_e19_main(geisha: str, geisha_abs: str, runtime: str, runtime_abs: str, 
             encoding="utf-8",
             newline="\n",
         )
-        r_e19_p1b_dp = run([geisha, "verify", "--fn", "badDirectPair", "--json", "--solver", z3_bin, str(e19_p1b)])
+        r_e19_p1b_dp = run([sidra, "verify", "--fn", "badDirectPair", "--json", "--solver", z3_bin, str(e19_p1b)])
         assert r_e19_p1b_dp.returncode == 1 and "aliasing" in r_e19_p1b_dp.stdout, (
             f"E19 P1-B MkPair(c, c) must fail aliasing:\n{r_e19_p1b_dp.stdout}\n{r_e19_p1b_dp.stderr}"
         )
-        r_e19_p1b_nc = run([geisha, "verify", "--fn", "badNestedCell", "--json", "--solver", z3_bin, str(e19_p1b)])
+        r_e19_p1b_nc = run([sidra, "verify", "--fn", "badNestedCell", "--json", "--solver", z3_bin, str(e19_p1b)])
         assert r_e19_p1b_nc.returncode == 1 and "aliasing" in r_e19_p1b_nc.stdout, (
             f"E19 P1-B cellNew((MkBox(c), MkBox(c))) must fail aliasing:\n{r_e19_p1b_nc.stdout}\n{r_e19_p1b_nc.stderr}"
         )
-        r_e19_p1b_imm = run([geisha, "verify", "--fn", "okDupImm", "--json", "--solver", z3_bin, str(e19_p1b)])
+        r_e19_p1b_imm = run([sidra, "verify", "--fn", "okDupImm", "--json", "--solver", z3_bin, str(e19_p1b)])
         assert r_e19_p1b_imm.returncode == 0 and json.loads(r_e19_p1b_imm.stdout)["failed"] == 0, (
             f"E19 P1-B MkPairImm(ro, ro) must pass cleanly:\n{r_e19_p1b_imm.stdout}\n{r_e19_p1b_imm.stderr}"
         )
-        e19_p1b_vopt = tmp / "e19_p1b_vopt_dup.gsa"
+        e19_p1b_vopt = tmp / "e19_p1b_vopt_dup.sdr"
         e19_p1b_vopt.write_text(
             "use std.str.intToStr\n"
             "data PairCell { MkPair(Cell Int, Cell Int) }\n"
@@ -3603,7 +3603,7 @@ def _run_e19_main(geisha: str, geisha_abs: str, runtime: str, runtime_abs: str, 
             newline="\n",
         )
         e19_p1b_vbin = tmp / ("e19_p1b_vopt.exe" if sys.platform == "win32" else "e19_p1b_vopt")
-        r_p1b_vb = run([geisha, "--verified-opt", "--solver", z3_bin, "--runtime", runtime, "-O2", "-o", str(e19_p1b_vbin), str(e19_p1b_vopt)])
+        r_p1b_vb = run([sidra, "--verified-opt", "--solver", z3_bin, "--runtime", runtime, "-O2", "-o", str(e19_p1b_vbin), str(e19_p1b_vopt)])
         assert r_p1b_vb.returncode == 0, f"E19 P1-B vopt build failed:\n{r_p1b_vb.stdout}\n{r_p1b_vb.stderr}"
         r_p1b_vr = run([str(e19_p1b_vbin)])
         assert r_p1b_vr.returncode != 0 and "division or remainder by zero" in (r_p1b_vr.stdout + r_p1b_vr.stderr), (
@@ -3611,7 +3611,7 @@ def _run_e19_main(geisha: str, geisha_abs: str, runtime: str, runtime_abs: str, 
         )
 
         # P2-E: Constraint solver recursive binding of nested unbound seed vars (e.g. `instance Mark (Box a)`)
-        e19_p2e = tmp / "e19_p2e_nested_seed.gsa"
+        e19_p2e = tmp / "e19_p2e_nested_seed.sdr"
         e19_p2e.write_text(
             "data Box a { MkBox(a) }\n"
             "concept Mark a { def markVal(x: a): Int }\n"
@@ -3620,13 +3620,13 @@ def _run_e19_main(geisha: str, geisha_abs: str, runtime: str, runtime_abs: str, 
             encoding="utf-8",
             newline="\n",
         )
-        r_e19_p2e = run([geisha, "verify", "--json", "--solver", z3_bin, str(e19_p2e)])
+        r_e19_p2e = run([sidra, "verify", "--json", "--solver", z3_bin, str(e19_p2e)])
         assert r_e19_p2e.returncode == 0, f"E19 P2-E nested seed failed:\n{r_e19_p2e.stdout}\n{r_e19_p2e.stderr}"
         j_e19_p2e = json.loads(r_e19_p2e.stdout)
         assert j_e19_p2e["ok"] is True and j_e19_p2e["unknown"] == 0, f"E19 P2-E expected ok=true, unknown=0: {j_e19_p2e}"
 
         # Task A.2: HKT (* -> *, e.g. Functor) & SIMD concept generic seeding
-        e19_seed = tmp / "e19_poly_seed.gsa"
+        e19_seed = tmp / "e19_poly_seed.sdr"
         e19_seed.write_text(
             "use std.control.{Functor, fmap}\n"
             "use std.simd.{SimdLane, lanes}\n"
@@ -3637,38 +3637,38 @@ def _run_e19_main(geisha: str, geisha_abs: str, runtime: str, runtime_abs: str, 
             encoding="utf-8",
             newline="\n",
         )
-        r_e19_seed = run([geisha, "verify", "--json", "--solver", z3_bin, str(e19_seed)])
+        r_e19_seed = run([sidra, "verify", "--json", "--solver", z3_bin, str(e19_seed)])
         assert r_e19_seed.returncode == 0, f"E19 HKT/SIMD generic seeding failed:\n{r_e19_seed.stdout}\n{r_e19_seed.stderr}"
         j_e19_seed = json.loads(r_e19_seed.stdout)
         assert j_e19_seed["ok"] is True and j_e19_seed["failed"] == 0 and j_e19_seed["unknown"] == 0, (
             f"E19 expected ok with 0 unknown on HKT/SIMD seeding: {j_e19_seed}"
         )
 
-        # Task A.3: Multi-module pure library package auto-discovery under `geisha verify`
+        # Task A.3: Multi-module pure library package auto-discovery under `sidra verify`
         e19_pkg = tmp / "e19_lib_pkg"
         (e19_pkg / "src" / "sub").mkdir(parents=True)
-        (e19_pkg / "geisha.toml").write_text('name = "e19_lib_pkg"\nversion = "0.1.0"\n', encoding="utf-8")
-        (e19_pkg / "src" / "alpha.gsa").write_text(
+        (e19_pkg / "sidra.toml").write_text('name = "e19_lib_pkg"\nversion = "0.1.0"\n', encoding="utf-8")
+        (e19_pkg / "src" / "alpha.sdr").write_text(
             "pub verified def safeInc(x: Int): Int = if (x < 2147483647) x + 1 else x\n"
             "pub def badDiv(d: Int): Int = 10 / d\n",
             encoding="utf-8",
             newline="\n",
         )
-        (e19_pkg / "src" / "sub" / "beta.gsa").write_text(
+        (e19_pkg / "src" / "sub" / "beta.sdr").write_text(
             "use e19_lib_pkg.alpha.safeInc\n"
             "pub verified def doubleInc(x: Int): Int = safeInc(safeInc(x))\n",
             encoding="utf-8",
             newline="\n",
         )
-        r_e19_chk = subprocess.run([geisha_abs, "check", "--json"], cwd=e19_pkg, capture_output=True, text=True)
+        r_e19_chk = subprocess.run([sidra_abs, "check", "--json"], cwd=e19_pkg, capture_output=True, text=True)
         assert r_e19_chk.returncode == 0 and json.loads(r_e19_chk.stdout)["ok"] is True, (
-            f"E19 multi-module pkg `geisha check` failed:\n{r_e19_chk.stdout}\n{r_e19_chk.stderr}"
+            f"E19 multi-module pkg `sidra check` failed:\n{r_e19_chk.stdout}\n{r_e19_chk.stderr}"
         )
-        r_e19_pkg = subprocess.run([geisha_abs, "verify", "--json", "--solver", z3_bin], cwd=e19_pkg, capture_output=True, text=True)
+        r_e19_pkg = subprocess.run([sidra_abs, "verify", "--json", "--solver", z3_bin], cwd=e19_pkg, capture_output=True, text=True)
         assert r_e19_pkg.returncode == 0, f"E19 multi-module pkg verify failed:\n{r_e19_pkg.stdout}\n{r_e19_pkg.stderr}"
         j_e19_pkg = json.loads(r_e19_pkg.stdout)
         assert j_e19_pkg["ok"] is True and j_e19_pkg["functions"] >= 2, f"E19 unexpected pkg verify JSON: {j_e19_pkg}"
-        r_e19_pkg_fn = subprocess.run([geisha_abs, "verify", "--all", "--fn", "badDiv", "--json", "--solver", z3_bin], cwd=e19_pkg, capture_output=True, text=True)
+        r_e19_pkg_fn = subprocess.run([sidra_abs, "verify", "--all", "--fn", "badDiv", "--json", "--solver", z3_bin], cwd=e19_pkg, capture_output=True, text=True)
         assert r_e19_pkg_fn.returncode == 1 and "div_by_zero" in r_e19_pkg_fn.stdout, (
             f"E19 pkg `--all --fn badDiv` must detect div_by_zero:\n{r_e19_pkg_fn.stdout}\n{r_e19_pkg_fn.stderr}"
         )
@@ -3677,8 +3677,8 @@ def _run_e19_main(geisha: str, geisha_abs: str, runtime: str, runtime_abs: str, 
         # while external path dependencies (`ext_dep`) are excluded!
         e19_ext = tmp / "e19_ext_dep"
         (e19_ext / "src").mkdir(parents=True)
-        (e19_ext / "geisha.toml").write_text('name = "e19_ext_dep"\nversion = "0.1.0"\n', encoding="utf-8")
-        (e19_ext / "src" / "depmod.gsa").write_text(
+        (e19_ext / "sidra.toml").write_text('name = "e19_ext_dep"\nversion = "0.1.0"\n', encoding="utf-8")
+        (e19_ext / "src" / "depmod.sdr").write_text(
             "pub def depOk(x: Int): Int = x\n"
             "pub def depBad(d: Int): Int = 10 / d\n",
             encoding="utf-8",
@@ -3688,19 +3688,19 @@ def _run_e19_main(geisha: str, geisha_abs: str, runtime: str, runtime_abs: str, 
         e19_dual = tmp / "e19_dual_pkg"
         (e19_dual / "src").mkdir(parents=True)
         (e19_dual / "lib").mkdir(parents=True)
-        (e19_dual / "geisha.toml").write_text(
+        (e19_dual / "sidra.toml").write_text(
             'name = "e19_dual_pkg"\nversion = "0.1.0"\n\n[deps]\ne19_ext_dep = { path = "../e19_ext_dep" }\n',
             encoding="utf-8",
             newline="\n",
         )
-        (e19_dual / "src" / "alpha.gsa").write_text(
+        (e19_dual / "src" / "alpha.sdr").write_text(
             "use e19_ext_dep.depmod.depOk\n"
             "pub verified def srcOk(x: Int): Int = x\n"
             "pub verified def srcUseDep(x: Int): Int = depOk(x)\n",
             encoding="utf-8",
             newline="\n",
         )
-        (e19_dual / "lib" / "extra.gsa").write_text(
+        (e19_dual / "lib" / "extra.sdr").write_text(
             "pub verified def libOk(x: Int): Int = x\n"
             "pub def libDiv(d: Int): Int = 10 / d\n",
             encoding="utf-8",
@@ -3708,7 +3708,7 @@ def _run_e19_main(geisha: str, geisha_abs: str, runtime: str, runtime_abs: str, 
         )
         dual_dump = tmp / "e19_dual_core.sexp"
         r_dual_all = subprocess.run(
-            [geisha_abs, "verify", "--all", "--dump-core", str(dual_dump), "--json", "--solver", z3_bin],
+            [sidra_abs, "verify", "--all", "--dump-core", str(dual_dump), "--json", "--solver", z3_bin],
             cwd=e19_dual, capture_output=True, text=True,
         )
         assert r_dual_all.returncode == 1, f"E19 P2-C dual roots `--all` expected libDiv failure:\n{r_dual_all.stdout}\n{r_dual_all.stderr}"
@@ -3721,25 +3721,25 @@ def _run_e19_main(geisha: str, geisha_abs: str, runtime: str, runtime_abs: str, 
             f"E19 P2-C dump-core roots mismatch:\n{dump_txt[:600]}"
         )
         r_dual_fn = subprocess.run(
-            [geisha_abs, "verify", "--all", "--fn", "libDiv", "--json", "--solver", z3_bin],
+            [sidra_abs, "verify", "--all", "--fn", "libDiv", "--json", "--solver", z3_bin],
             cwd=e19_dual, capture_output=True, text=True,
         )
         assert r_dual_fn.returncode == 1 and "div_by_zero" in r_dual_fn.stdout, (
             f"E19 P2-C `--fn libDiv` must target second source root:\n{r_dual_fn.stdout}\n{r_dual_fn.stderr}"
         )
 
-        # P2-D: Explicit missing `entry = "src/absent.gsa"` MUST error rather than silently falling back!
+        # P2-D: Explicit missing `entry = "src/absent.sdr"` MUST error rather than silently falling back!
         e19_p2d = tmp / "e19_p2d_absent_entry"
         (e19_p2d / "src").mkdir(parents=True)
-        (e19_p2d / "geisha.toml").write_text('name = "e19_p2d_absent_entry"\nversion = "0.1.0"\nentry = "src/absent.gsa"\n', encoding="utf-8")
-        (e19_p2d / "src" / "alpha.gsa").write_text("pub verified def okFn(x: Int): Int = x\n", encoding="utf-8", newline="\n")
-        r_p2d_chk = subprocess.run([geisha_abs, "check"], cwd=e19_p2d, capture_output=True, text=True)
-        assert r_p2d_chk.returncode != 0, f"E19 P2-D `geisha check` must fail on missing explicit entry:\n{r_p2d_chk.stdout}\n{r_p2d_chk.stderr}"
-        r_p2d_ver = subprocess.run([geisha_abs, "verify", "--solver", z3_bin], cwd=e19_p2d, capture_output=True, text=True)
-        assert r_p2d_ver.returncode != 0, f"E19 P2-D `geisha verify` must fail on missing explicit entry:\n{r_p2d_ver.stdout}\n{r_p2d_ver.stderr}"
+        (e19_p2d / "sidra.toml").write_text('name = "e19_p2d_absent_entry"\nversion = "0.1.0"\nentry = "src/absent.sdr"\n', encoding="utf-8")
+        (e19_p2d / "src" / "alpha.sdr").write_text("pub verified def okFn(x: Int): Int = x\n", encoding="utf-8", newline="\n")
+        r_p2d_chk = subprocess.run([sidra_abs, "check"], cwd=e19_p2d, capture_output=True, text=True)
+        assert r_p2d_chk.returncode != 0, f"E19 P2-D `sidra check` must fail on missing explicit entry:\n{r_p2d_chk.stdout}\n{r_p2d_chk.stderr}"
+        r_p2d_ver = subprocess.run([sidra_abs, "verify", "--solver", z3_bin], cwd=e19_p2d, capture_output=True, text=True)
+        assert r_p2d_ver.returncode != 0, f"E19 P2-D `sidra verify` must fail on missing explicit entry:\n{r_p2d_ver.stdout}\n{r_p2d_ver.stderr}"
 
         # R2-P1-1: Direct/indirect recursive ADT through MutArray AND mutually recursive ADT TreeA <-> TreeB MUST flag aliasing!
-        e19_r2_p11 = tmp / "e19_r2_p11_rec_adt.gsa"
+        e19_r2_p11 = tmp / "e19_r2_p11_rec_adt.sdr"
         e19_r2_p11.write_text(
             "data Tree { End, Node(Cell Int, MutArray Tree) }\n"
             "data TreeA { EndA, NodeA(Cell Int, MutArray TreeB) }\n"
@@ -3755,17 +3755,17 @@ def _run_e19_main(geisha: str, geisha_abs: str, runtime: str, runtime_abs: str, 
             encoding="utf-8",
             newline="\n",
         )
-        r_r2_p11_t = run([geisha, "verify", "--fn", "visitTree", "--json", "--solver", z3_bin, str(e19_r2_p11)])
+        r_r2_p11_t = run([sidra, "verify", "--fn", "visitTree", "--json", "--solver", z3_bin, str(e19_r2_p11)])
         assert r_r2_p11_t.returncode == 1 and "aliasing" in r_r2_p11_t.stdout, (
             f"E19 R2-P1-1 Tree via MutArray Tree must fail aliasing:\n{r_r2_p11_t.stdout}\n{r_r2_p11_t.stderr}"
         )
-        r_r2_p11_m = run([geisha, "verify", "--fn", "visitMutTree", "--json", "--solver", z3_bin, str(e19_r2_p11)])
+        r_r2_p11_m = run([sidra, "verify", "--fn", "visitMutTree", "--json", "--solver", z3_bin, str(e19_r2_p11)])
         assert r_r2_p11_m.returncode == 1 and "aliasing" in r_r2_p11_m.stdout, (
             f"E19 R2-P1-1 mutual recursive TreeA/TreeB must fail aliasing:\n{r_r2_p11_m.stdout}\n{r_r2_p11_m.stderr}"
         )
 
         # R2-P1-2: Known constructor wrapping ImmArray (Cell Int) MUST trigger unknownOut -> aliasing, while SimpleBag(ImmArray Int) passes!
-        e19_r2_p12 = tmp / "e19_r2_p12_wrap_imm_cell.gsa"
+        e19_r2_p12 = tmp / "e19_r2_p12_wrap_imm_cell.sdr"
         e19_r2_p12.write_text(
             "data Bag { Wrap(ImmArray (Cell Int)) }\n"
             "data Simple { SimpleBag(ImmArray Int) }\n"
@@ -3784,15 +3784,15 @@ def _run_e19_main(geisha: str, geisha_abs: str, runtime: str, runtime_abs: str, 
             encoding="utf-8",
             newline="\n",
         )
-        r_r2_p12_b = run([geisha, "verify", "--fn", "constructed", "--json", "--solver", z3_bin, str(e19_r2_p12)])
+        r_r2_p12_b = run([sidra, "verify", "--fn", "constructed", "--json", "--solver", z3_bin, str(e19_r2_p12)])
         assert r_r2_p12_b.returncode == 1 and "aliasing" in r_r2_p12_b.stdout, (
             f"E19 R2-P1-2 boxed(Wrap(ImmArray (Cell Int))) must fail aliasing:\n{r_r2_p12_b.stdout}\n{r_r2_p12_b.stderr}"
         )
-        r_r2_p12_x = run([geisha, "verify", "--fn", "cross", "--json", "--solver", z3_bin, str(e19_r2_p12)])
+        r_r2_p12_x = run([sidra, "verify", "--fn", "cross", "--json", "--solver", z3_bin, str(e19_r2_p12)])
         assert r_r2_p12_x.returncode == 1 and "aliasing" in r_r2_p12_x.stdout, (
             f"E19 R2-P1-2 cross(Wrap(ImmArray (Cell Int)), Cell Int) must fail aliasing:\n{r_r2_p12_x.stdout}\n{r_r2_p12_x.stderr}"
         )
-        r_r2_p12_s = run([geisha, "verify", "--fn", "scalarOnly", "--json", "--solver", z3_bin, str(e19_r2_p12)])
+        r_r2_p12_s = run([sidra, "verify", "--fn", "scalarOnly", "--json", "--solver", z3_bin, str(e19_r2_p12)])
         assert r_r2_p12_s.returncode == 0 and json.loads(r_r2_p12_s.stdout)["failed"] == 0, (
             f"E19 R2-P1-2 scalarOnly(SimpleBag(ImmArray Int)) must pass cleanly:\n{r_r2_p12_s.stdout}\n{r_r2_p12_s.stderr}"
         )
@@ -3804,14 +3804,14 @@ def _run_e19_main(geisha: str, geisha_abs: str, runtime: str, runtime_abs: str, 
             top_dir = tmp / f"e19_r3_sr_{d_idx}"
             src_dir = top_dir / dir_name
             (src_dir / "nested").mkdir(parents=True)
-            (src_dir / "nested" / "helper.gsa").write_text(
+            (src_dir / "nested" / "helper.sdr").write_text(
                 "pub def square(x: Int): Int\n"
                 "    ensures r -> r >= 0\n"
                 "= if (x > -256 && x < 256) x * x else 0\n",
                 encoding="utf-8",
                 newline="\n",
             )
-            (src_dir / "entry.gsa").write_text(
+            (src_dir / "entry.sdr").write_text(
                 "use nested.helper.square\n"
                 "pub def topFn(x: Int): Int\n"
                 "    ensures r -> r >= 0\n"
@@ -3820,24 +3820,24 @@ def _run_e19_main(geisha: str, geisha_abs: str, runtime: str, runtime_abs: str, 
                 newline="\n",
             )
             abs_root = str(src_dir.resolve())
-            abs_entry_sym = str(src_dir / "entry.gsa")
-            abs_entry_res = str((src_dir / "entry.gsa").resolve())
-            rel_entry = f"{dir_name}/entry.gsa"
+            abs_entry_sym = str(src_dir / "entry.sdr")
+            abs_entry_res = str((src_dir / "entry.sdr").resolve())
+            rel_entry = f"{dir_name}/entry.sdr"
             combos = [
                 ("rel_rel", top_dir, dir_name, rel_entry),
                 ("abs_abs", top_dir, abs_root, abs_entry_res),
                 ("rel_abs", top_dir, dir_name, abs_entry_sym),
                 ("abs_rel", top_dir, abs_root, rel_entry),
-                ("dot_rel", src_dir, ".", "entry.gsa"),
+                ("dot_rel", src_dir, ".", "entry.sdr"),
                 ("dot_abs", src_dir, ".", abs_entry_sym),
-                ("dotslash_rel", src_dir, "./", "entry.gsa"),
+                ("dotslash_rel", src_dir, "./", "entry.sdr"),
                 ("slash_rel", top_dir, "/", rel_entry),
                 ("slash_abs", src_dir, "/", abs_entry_res),
             ]
             for label, run_cwd, sr_flag, entry_arg in combos:
                 sr_dump = tmp / f"e19_r3_{d_idx}_{label}.sexp"
                 r_sr_all = subprocess.run(
-                    [geisha_abs, "verify", "--src-root", sr_flag, "--all", "--dump-core", str(sr_dump), "--json", "--solver", z3_bin, entry_arg],
+                    [sidra_abs, "verify", "--src-root", sr_flag, "--all", "--dump-core", str(sr_dump), "--json", "--solver", z3_bin, entry_arg],
                     cwd=run_cwd, capture_output=True, text=True,
                 )
                 assert r_sr_all.returncode == 0, f"E19 R3 `{dir_name}/{label}` --all failed:\n{r_sr_all.stdout}\n{r_sr_all.stderr}"
@@ -3849,7 +3849,7 @@ def _run_e19_main(geisha: str, geisha_abs: str, runtime: str, runtime_abs: str, 
                     f"E19 R3 `{dir_name}/{label}` `--dump-core` missing nested.helper.square"
                 )
                 r_sr_fn = subprocess.run(
-                    [geisha_abs, "verify", "--src-root", sr_flag, "--fn", "square", "--json", "--solver", z3_bin, entry_arg],
+                    [sidra_abs, "verify", "--src-root", sr_flag, "--fn", "square", "--json", "--solver", z3_bin, entry_arg],
                     cwd=run_cwd, capture_output=True, text=True,
                 )
                 assert r_sr_fn.returncode == 0 and json.loads(r_sr_fn.stdout)["functions"] == 1, (
@@ -3860,7 +3860,7 @@ def _run_e19_main(geisha: str, geisha_abs: str, runtime: str, runtime_abs: str, 
         ext_root = tmp / "e19_r3_ext_scope"
         (ext_root / "shared").mkdir(parents=True)
         (ext_root / "pkg" / "libs" / "inner").mkdir(parents=True)
-        (ext_root / "shared" / "leaf.gsa").write_text(
+        (ext_root / "shared" / "leaf.sdr").write_text(
             "pub def extHelper(x: Int): Int\n"
             "    ensures r -> r >= 0\n"
             "= if (x > 0) x else 0\n"
@@ -3870,7 +3870,7 @@ def _run_e19_main(geisha: str, geisha_abs: str, runtime: str, runtime_abs: str, 
             encoding="utf-8",
             newline="\n",
         )
-        (ext_root / "pkg" / "entry.gsa").write_text(
+        (ext_root / "pkg" / "entry.sdr").write_text(
             "use dep.leaf.extHelper\n"
             "pub def pkgFn(x: Int): Int\n"
             "    ensures r -> r >= 0\n"
@@ -3882,8 +3882,8 @@ def _run_e19_main(geisha: str, geisha_abs: str, runtime: str, runtime_abs: str, 
             dep_dump = tmp / f"e19_r3_dep_{dep_tag}.sexp"
             r_dep = subprocess.run(
                 [
-                    geisha_abs, "verify", "--src-root", ".", "--pkg", f"dep={dep_path}",
-                    "--all", "--dump-core", str(dep_dump), "--json", "--solver", z3_bin, "entry.gsa",
+                    sidra_abs, "verify", "--src-root", ".", "--pkg", f"dep={dep_path}",
+                    "--all", "--dump-core", str(dep_dump), "--json", "--solver", z3_bin, "entry.sdr",
                 ],
                 cwd=ext_root / "pkg", capture_output=True, text=True,
             )
@@ -3899,25 +3899,25 @@ def _run_e19_main(geisha: str, geisha_abs: str, runtime: str, runtime_abs: str, 
 
 
 
-def _run_d2(geisha: str, runtime: str, repo_root: Path) -> None:
-    with tempfile.TemporaryDirectory(prefix="geisha_d2_") as td2:
+def _run_d2(sidra: str, runtime: str, repo_root: Path) -> None:
+    with tempfile.TemporaryDirectory(prefix="sidra_d2_") as td2:
         tmp2 = Path(td2)
-        checked_bin = tmp2 / ("geisha_checked.exe" if sys.platform == "win32" else "geisha_checked")
+        checked_bin = tmp2 / ("sidra_checked.exe" if sys.platform == "win32" else "sidra_checked")
         r_chk_build = run([
-            geisha, "--contracts=check", "--src-root", str(repo_root),
+            sidra, "--contracts=check", "--src-root", str(repo_root),
             "--runtime", runtime, "-O2", "-o", str(checked_bin),
-            str(repo_root / "src" / "geisha.gsa"),
+            str(repo_root / "src" / "sidra.sdr"),
         ])
-        assert r_chk_build.returncode == 0, f"D2 geisha_checked build failed:\n{r_chk_build.stdout}\n{r_chk_build.stderr}"
-        # Verify contracts are genuinely live (not erased) in geisha_checked
+        assert r_chk_build.returncode == 0, f"D2 sidra_checked build failed:\n{r_chk_build.stdout}\n{r_chk_build.stderr}"
+        # Verify contracts are genuinely live (not erased) in sidra_checked
         bin_bytes = checked_bin.read_bytes()
-        assert b"Contract error:" in bin_bytes, "D2 geisha_checked binary missing live 'Contract error:' strings!"
+        assert b"Contract error:" in bin_bytes, "D2 sidra_checked binary missing live 'Contract error:' strings!"
         # Self-check the entire compiler under live runtime contracts
-        r_self = run([str(checked_bin), "check", "--src-root", str(repo_root), str(repo_root / "src" / "geisha.gsa")])
-        assert r_self.returncode == 0, f"D2 geisha_checked self-check failed:\n{r_self.stdout}\n{r_self.stderr}"
+        r_self = run([str(checked_bin), "check", "--src-root", str(repo_root), str(repo_root / "src" / "sidra.sdr")])
+        assert r_self.returncode == 0, f"D2 sidra_checked self-check failed:\n{r_self.stdout}\n{r_self.stderr}"
         # Multi-backend codegen under live runtime contracts (native IR, wasm-gc, js),
         # exercising HOF combinator opt, `$spec$`, `$flat$`, and known-match reduction live!
-        mini = tmp2 / "d2_mini.gsa"
+        mini = tmp2 / "d2_mini.sdr"
         mini.write_text(
             "use std.option.{Option, Some, None}\n"
             "use std.str.{intToStr}\n"
@@ -3942,62 +3942,62 @@ def _run_d2(geisha: str, runtime: str, repo_root: Path) -> None:
         assert r_nat.returncode == 0, f"D2 native codegen failed:\n{r_nat.stdout}\n{r_nat.stderr}"
         mini_ll_txt = (tmp2 / "mini.ll").read_text(encoding="utf-8")
         assert "foldLoop$spec$" in mini_ll_txt and "$flat$" in mini_ll_txt, (
-            "D2 geisha_checked -O2 missing live $spec$ / $flat$ optimization!"
+            "D2 sidra_checked -O2 missing live $spec$ / $flat$ optimization!"
         )
         r_wgc = run([str(checked_bin), "-O2", "--target", "wasm-gc", "-o", str(tmp2 / "mini.wasm"), str(mini)])
         assert r_wgc.returncode == 0, f"D2 wasm-gc codegen failed:\n{r_wgc.stdout}\n{r_wgc.stderr}"
         r_js = run([str(checked_bin), "-O2", "--target", "js", "-o", str(tmp2 / "mini.mjs"), str(mini)])
         assert r_js.returncode == 0, f"D2 js codegen failed:\n{r_js.stdout}\n{r_js.stderr}"
-        print("PASS [d2_geisha_checked]: live contracts embedded, self-check + native/wasm-gc/js codegen passed")
+        print("PASS [d2_sidra_checked]: live contracts embedded, self-check + native/wasm-gc/js codegen passed")
 
 
-def _verify_one_stdlib(geisha: str, z3_bin: str, sf: Path) -> None:
+def _verify_one_stdlib(sidra: str, z3_bin: str, sf: Path) -> None:
     mod_key = f"{sf.parent.name}.{sf.stem}"
-    r_sf = run([geisha, "verify", "--json", "--solver", z3_bin, mod_key])
+    r_sf = run([sidra, "verify", "--json", "--solver", z3_bin, mod_key])
     assert r_sf.returncode == 0, f"stdlib verify failed for {mod_key}:\n{r_sf.stdout}\n{r_sf.stderr}"
     j_sf = json.loads(r_sf.stdout)
     assert j_sf["ok"] is True and j_sf["failed"] == 0 and j_sf["unknown"] == 0, (
-        f"stdlib module {mod_key} not clean under geisha verify: {j_sf}"
+        f"stdlib module {mod_key} not clean under sidra verify: {j_sf}"
     )
 
 
 def main() -> int:
     if len(sys.argv) < 2:
-        print("usage: test_verify.py <geisha-bin>", file=sys.stderr)
+        print("usage: test_verify.py <sidra-bin>", file=sys.stderr)
         return 2
-    geisha = sys.argv[1]
-    runtime = os.environ.get("GEISHA_RUNTIME", "./build/libgeisha_runtime.a")
+    sidra = sys.argv[1]
+    runtime = os.environ.get("SIDRA_RUNTIME", "./build/libsidra_runtime.a")
     repo_root = Path(__file__).resolve().parent.parent
-    geisha_abs = str(Path(geisha).resolve())
+    sidra_abs = str(Path(sidra).resolve())
     runtime_abs = str(Path(runtime).resolve())
 
     default_jobs = max(1, min((os.cpu_count() or 2) // 2, 4))
-    jobs = max(1, int(os.environ.get("GEISHA_VERIFY_JOBS") or default_jobs))
+    jobs = max(1, int(os.environ.get("SIDRA_VERIFY_JOBS") or default_jobs))
 
     z3_bin = shutil.which("z3")
     if not z3_bin:
-        _run_m1(geisha, geisha_abs, runtime, runtime_abs, repo_root)
+        _run_m1(sidra, sidra_abs, runtime, runtime_abs, repo_root)
         print("SKIP [smt_verify]: z3 not installed in PATH")
         return 0
 
     stdlib_files = sorted(
-        list((repo_root / "stdlib" / "std").glob("*.gsa"))
-        + list((repo_root / "stdlib" / "sys").glob("*.gsa"))
+        list((repo_root / "stdlib" / "std").glob("*.sdr"))
+        + list((repo_root / "stdlib" / "sys").glob("*.sdr"))
     )
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=jobs) as pool:
         futs = [
-            pool.submit(_run_m1, geisha, geisha_abs, runtime, runtime_abs, repo_root),
-            pool.submit(_run_m2, geisha, geisha_abs, runtime, runtime_abs, repo_root, z3_bin),
-            pool.submit(_run_d1, geisha, geisha_abs, runtime, runtime_abs, repo_root, z3_bin),
-            pool.submit(_run_d3_d4, geisha, geisha_abs, runtime, runtime_abs, repo_root, z3_bin),
-            pool.submit(_run_e1_e8, geisha, geisha_abs, runtime, runtime_abs, repo_root, z3_bin),
-            pool.submit(_run_e9_e18, geisha, geisha_abs, runtime, runtime_abs, repo_root, z3_bin),
-            pool.submit(_run_e19_main, geisha, geisha_abs, runtime, runtime_abs, repo_root, z3_bin),
-            pool.submit(_run_d2, geisha, runtime, repo_root),
+            pool.submit(_run_m1, sidra, sidra_abs, runtime, runtime_abs, repo_root),
+            pool.submit(_run_m2, sidra, sidra_abs, runtime, runtime_abs, repo_root, z3_bin),
+            pool.submit(_run_d1, sidra, sidra_abs, runtime, runtime_abs, repo_root, z3_bin),
+            pool.submit(_run_d3_d4, sidra, sidra_abs, runtime, runtime_abs, repo_root, z3_bin),
+            pool.submit(_run_e1_e8, sidra, sidra_abs, runtime, runtime_abs, repo_root, z3_bin),
+            pool.submit(_run_e9_e18, sidra, sidra_abs, runtime, runtime_abs, repo_root, z3_bin),
+            pool.submit(_run_e19_main, sidra, sidra_abs, runtime, runtime_abs, repo_root, z3_bin),
+            pool.submit(_run_d2, sidra, runtime, repo_root),
         ]
         stdlib_futs = [
-            pool.submit(_verify_one_stdlib, geisha, z3_bin, sf)
+            pool.submit(_verify_one_stdlib, sidra, z3_bin, sf)
             for sf in stdlib_files
         ]
         for f in futs:
@@ -4006,18 +4006,18 @@ def main() -> int:
             f.result()
         print("PASS [e19_verifier_precision_multimod_and_stdlib]")
 
-    test_b1_tailrec_contract_loop(geisha, runtime)
-    test_d1_param_pat_verify(geisha, z3_bin)
-    test_stage1b_builtin_verify_collision(geisha, z3_bin)
+    test_b1_tailrec_contract_loop(sidra, runtime)
+    test_d1_param_pat_verify(sidra, z3_bin)
+    test_stage1b_builtin_verify_collision(sidra, z3_bin)
 
     return 0
 
 
-def test_b1_tailrec_contract_loop(geisha: str, runtime: str) -> None:
+def test_b1_tailrec_contract_loop(sidra: str, runtime: str) -> None:
     """B1 regression: direct self-tail-recursive functions run in O(1) stack under --dev and --contracts=check."""
-    with tempfile.TemporaryDirectory(prefix="geisha_b1_tailrec_") as td:
+    with tempfile.TemporaryDirectory(prefix="sidra_b1_tailrec_") as td:
         tmp = Path(td)
-        ok_src = tmp / "b1_tailrec_ok.gsa"
+        ok_src = tmp / "b1_tailrec_ok.sdr"
         ok_src.write_text(
             "use std.str.{intToStr}\n"
             "use std.list.{listLen, listRev, listFold}\n"
@@ -4058,7 +4058,7 @@ def test_b1_tailrec_contract_loop(geisha: str, runtime: str) -> None:
             ("opt_check", ["--contracts=check"]),
         ]:
             bin_path = tmp / (f"b1_{tag}.exe" if sys.platform == "win32" else f"b1_{tag}")
-            r_build = run([geisha, *flags, "--runtime", runtime, "-o", str(bin_path), str(ok_src)])
+            r_build = run([sidra, *flags, "--runtime", runtime, "-o", str(bin_path), str(ok_src)])
             assert r_build.returncode == 0, f"B1 {tag} build failed:\n{r_build.stdout}\n{r_build.stderr}"
             if sys.platform != "win32":
                 import resource
@@ -4075,7 +4075,7 @@ def test_b1_tailrec_contract_loop(geisha: str, runtime: str) -> None:
                 f"B1 {tag} run failed (rc={r_run.returncode}):\nstdout={r_run.stdout}\nstderr={r_run.stderr}"
             )
 
-        bad_src = tmp / "b1_tailrec_bad_ens.gsa"
+        bad_src = tmp / "b1_tailrec_bad_ens.sdr"
         bad_src.write_text(
             "use std.str.{intToStr}\n"
             "def badSum(n: Int, acc: Int): Int\n"
@@ -4088,14 +4088,14 @@ def test_b1_tailrec_contract_loop(geisha: str, runtime: str) -> None:
             newline="\n",
         )
         bad_bin = tmp / ("b1_bad.exe" if sys.platform == "win32" else "b1_bad")
-        r_bad_build = run([geisha, "--dev", "--contracts=check", "--runtime", runtime, "-o", str(bad_bin), str(bad_src)])
+        r_bad_build = run([sidra, "--dev", "--contracts=check", "--runtime", runtime, "-o", str(bad_bin), str(bad_src)])
         assert r_bad_build.returncode == 0, f"B1 bad_ens build failed:\n{r_bad_build.stdout}\n{r_bad_build.stderr}"
         r_bad_run = run([str(bad_bin)])
         assert r_bad_run.returncode != 0 and "Contract error: ensures violated" in (r_bad_run.stdout + r_bad_run.stderr), (
             f"B1 bad_ens expected contract failure, got rc={r_bad_run.returncode}:\n{r_bad_run.stdout}\n{r_bad_run.stderr}"
         )
 
-        mid_bad_src = tmp / "b1_tailrec_mid_bad_ens.gsa"
+        mid_bad_src = tmp / "b1_tailrec_mid_bad_ens.sdr"
         mid_bad_src.write_text(
             "use std.str.{intToStr}\n"
             "def badMid(n: Int): Int\n"
@@ -4108,14 +4108,14 @@ def test_b1_tailrec_contract_loop(geisha: str, runtime: str) -> None:
             newline="\n",
         )
         mid_bad_bin = tmp / ("b1_mid_bad.exe" if sys.platform == "win32" else "b1_mid_bad")
-        r_mid_build = run([geisha, "--dev", "--contracts=check", "--runtime", runtime, "-o", str(mid_bad_bin), str(mid_bad_src)])
+        r_mid_build = run([sidra, "--dev", "--contracts=check", "--runtime", runtime, "-o", str(mid_bad_bin), str(mid_bad_src)])
         assert r_mid_build.returncode == 0, f"B1 mid_bad_ens build failed:\n{r_mid_build.stdout}\n{r_mid_build.stderr}"
         r_mid_run = run([str(mid_bad_bin)])
         assert r_mid_run.returncode != 0 and "Contract error: ensures violated" in (r_mid_run.stdout + r_mid_run.stderr), (
             f"B1 mid_bad_ens expected contract failure, got rc={r_mid_run.returncode}:\n{r_mid_run.stdout}\n{r_mid_run.stderr}"
         )
 
-        ens_only_src = tmp / "b1_tailrec_ens_only_param.gsa"
+        ens_only_src = tmp / "b1_tailrec_ens_only_param.sdr"
         ens_only_src.write_text(
             "use std.str.{intToStr}\n"
             "def f(n: Int): Int\n"
@@ -4126,14 +4126,14 @@ def test_b1_tailrec_contract_loop(geisha: str, runtime: str) -> None:
             newline="\n",
         )
         ens_only_bin = tmp / ("b1_ens_only.exe" if sys.platform == "win32" else "b1_ens_only")
-        r_eo_build = run([geisha, "--dev", "--contracts=check", "--runtime", runtime, "-o", str(ens_only_bin), str(ens_only_src)])
+        r_eo_build = run([sidra, "--dev", "--contracts=check", "--runtime", runtime, "-o", str(ens_only_bin), str(ens_only_src)])
         assert r_eo_build.returncode == 0, f"B1 ens_only build failed:\n{r_eo_build.stdout}\n{r_eo_build.stderr}"
         r_eo_run = run([str(ens_only_bin)])
         assert r_eo_run.returncode != 0 and "Contract error: ensures violated" in (r_eo_run.stdout + r_eo_run.stderr), (
             f"B1 ens_only expected contract failure on intermediate n==5, got rc={r_eo_run.returncode}:\n{r_eo_run.stdout}\n{r_eo_run.stderr}"
         )
 
-        old_glob_src = tmp / "b1_tailrec_old_global.gsa"
+        old_glob_src = tmp / "b1_tailrec_old_global.sdr"
         old_glob_src.write_text(
             "use std.str.{intToStr}\n"
             "def counter: Cell Int = cellNew(0)\n"
@@ -4148,19 +4148,19 @@ def test_b1_tailrec_contract_loop(geisha: str, runtime: str) -> None:
             newline="\n",
         )
         old_glob_bin = tmp / ("b1_old_glob.exe" if sys.platform == "win32" else "b1_old_glob")
-        r_og_build = run([geisha, "--dev", "--contracts=check", "--runtime", runtime, "-o", str(old_glob_bin), str(old_glob_src)])
+        r_og_build = run([sidra, "--dev", "--contracts=check", "--runtime", runtime, "-o", str(old_glob_bin), str(old_glob_src)])
         assert r_og_build.returncode == 0, f"B1 old_global build failed:\n{r_og_build.stdout}\n{r_og_build.stderr}"
         r_og_run = run([str(old_glob_bin)])
         assert r_og_run.returncode != 0 and "Contract error: ensures violated" in (r_og_run.stdout + r_og_run.stderr), (
             f"B1 old_global expected contract failure on intermediate frame, got rc={r_og_run.returncode}:\n{r_og_run.stdout}\n{r_og_run.stderr}"
         )
 
-        user_gs_res_src = tmp / "b1_user_gs_res.gsa"
+        user_gs_res_src = tmp / "b1_user_gs_res.sdr"
         user_gs_res_src.write_text(
             "use std.str.{intToStr}\n"
             "def f(n: Int): Int = {\n"
-            "    let __gs_res = if (n == 0) 0 else f(n - 1);\n"
-            "    __gs_res + 1\n"
+            "    let __sdr_res = if (n == 0) 0 else f(n - 1);\n"
+            "    __sdr_res + 1\n"
             "}\n"
             "def fCtrl(n: Int): Int = {\n"
             "    let answer = if (n == 0) 0 else fCtrl(n - 1);\n"
@@ -4177,14 +4177,14 @@ def test_b1_tailrec_contract_loop(geisha: str, runtime: str) -> None:
             ("opt_check", ["--contracts=check"]),
         ]:
             u_bin = tmp / (f"b1_u_{tag}.exe" if sys.platform == "win32" else f"b1_u_{tag}")
-            r_u_build = run([geisha, *flags, "--runtime", runtime, "-o", str(u_bin), str(user_gs_res_src)])
+            r_u_build = run([sidra, *flags, "--runtime", runtime, "-o", str(u_bin), str(user_gs_res_src)])
             assert r_u_build.returncode == 0, f"B1 user_gs_res {tag} build failed:\n{r_u_build.stdout}\n{r_u_build.stderr}"
             r_u_run = run([str(u_bin)])
             assert r_u_run.returncode == 0 and r_u_run.stdout.strip() == "4,4", (
                 f"B1 user_gs_res {tag} run failed (rc={r_u_run.returncode}):\nstdout={r_u_run.stdout}\nstderr={r_u_run.stderr}"
             )
 
-        for var_name, src_name in [("__gs_res", "b1_user_gs_res_assert.gsa"), ("answer", "b1_user_answer_assert.gsa")]:
+        for var_name, src_name in [("__sdr_res", "b1_user_gs_res_assert.sdr"), ("answer", "b1_user_answer_assert.sdr")]:
             ua_src = tmp / src_name
             ua_src.write_text(
                 "use std.str.{intToStr}\n"
@@ -4208,7 +4208,7 @@ def test_b1_tailrec_contract_loop(geisha: str, runtime: str) -> None:
                 ("opt_check", ["--contracts=check"]),
             ]:
                 ua_bin = tmp / (f"b1_ua_{var_name}_{tag}.exe" if sys.platform == "win32" else f"b1_ua_{var_name}_{tag}")
-                r_ua_build = run([geisha, *flags, "--runtime", runtime, "-o", str(ua_bin), str(ua_src)])
+                r_ua_build = run([sidra, *flags, "--runtime", runtime, "-o", str(ua_bin), str(ua_src)])
                 assert r_ua_build.returncode == 0, f"B1 {var_name} assert {tag} build failed:\n{r_ua_build.stdout}\n{r_ua_build.stderr}"
                 r_ua_run = run([str(ua_bin)])
                 assert r_ua_run.returncode != 0 and "assert violated" in (r_ua_run.stdout + r_ua_run.stderr), (
@@ -4217,10 +4217,10 @@ def test_b1_tailrec_contract_loop(geisha: str, runtime: str) -> None:
         print("PASS [b1_tailrec_contract_loop]: 200k contracted tailrec + 120k std.list (512KiB stack) under --dev and --contracts=check, plus ensures failure")
 
 
-def test_d1_param_pat_verify(geisha: str, z3_bin: str) -> None:
+def test_d1_param_pat_verify(sidra: str, z3_bin: str) -> None:
     """D1: verified def with single-constructor irrefutable parameter pattern destructuring + requires/ensures (incl. result-binder shadowing)."""
-    with tempfile.TemporaryDirectory(prefix="geisha_d1_verify_") as td:
-        d1_ver_src = Path(td) / "d1_param_pat_verify.gsa"
+    with tempfile.TemporaryDirectory(prefix="sidra_d1_verify_") as td:
+        d1_ver_src = Path(td) / "d1_param_pat_verify.sdr"
         d1_ver_src.write_text(
             "data Point { x: Int, y: Int }\n"
             "data Path a (a)\n"
@@ -4237,14 +4237,14 @@ def test_d1_param_pat_verify(geisha: str, z3_bin: str) -> None:
             encoding="utf-8",
             newline="\n",
         )
-        r_d1_ver = run([geisha, "verify", "--solver", z3_bin, str(d1_ver_src)])
+        r_d1_ver = run([sidra, "verify", "--solver", z3_bin, str(d1_ver_src)])
         assert r_d1_ver.returncode == 0 and "VERIFIED:" in r_d1_ver.stdout and "obligations proved" in r_d1_ver.stdout, (
             f"D1 param pattern verify failed (rc={r_d1_ver.returncode}):\nstdout={r_d1_ver.stdout}\nstderr={r_d1_ver.stderr}"
         )
 
         # P1 #1 regression: `ensures x -> x == 7` must refer to return value `0`, NOT parameter pattern `Box(x)`,
         # matching the plain-parameter control group `valuePlain(x: Int)`.
-        d1_shadow_bad = Path(td) / "d1_ensures_shadow_bad.gsa"
+        d1_shadow_bad = Path(td) / "d1_ensures_shadow_bad.sdr"
         d1_shadow_bad.write_text(
             "data Box (Int)\n"
             "verified def value(Box(x): Box): Int\n"
@@ -4255,12 +4255,12 @@ def test_d1_param_pat_verify(geisha: str, z3_bin: str) -> None:
             encoding="utf-8",
             newline="\n",
         )
-        r_shadow_bad = run([geisha, "verify", "--solver", z3_bin, str(d1_shadow_bad)])
+        r_shadow_bad = run([sidra, "verify", "--solver", z3_bin, str(d1_shadow_bad)])
         assert r_shadow_bad.returncode != 0, (
             f"expected Z3 to reject shadowed ensures on Box(x), got rc=0:\nstdout={r_shadow_bad.stdout}\nstderr={r_shadow_bad.stderr}"
         )
 
-        d1_plain_bad = Path(td) / "d1_ensures_plain_bad.gsa"
+        d1_plain_bad = Path(td) / "d1_ensures_plain_bad.sdr"
         d1_plain_bad.write_text(
             "verified def valuePlain(x: Int): Int\n"
             "    requires x == 7\n"
@@ -4270,16 +4270,16 @@ def test_d1_param_pat_verify(geisha: str, z3_bin: str) -> None:
             encoding="utf-8",
             newline="\n",
         )
-        r_plain_bad = run([geisha, "verify", "--solver", z3_bin, str(d1_plain_bad)])
+        r_plain_bad = run([sidra, "verify", "--solver", z3_bin, str(d1_plain_bad)])
         assert r_plain_bad.returncode != 0, (
             f"expected Z3 to reject plain-param control ensures, got rc=0:\nstdout={r_plain_bad.stdout}\nstderr={r_plain_bad.stderr}"
         )
         print("PASS [d1_param_pat_verify]: Z3 proved valid destructured contracts and rejected ensures-shadowing on both Box(x) and plain x")
 
 
-def test_stage1b_builtin_verify_collision(geisha: str, z3_bin: str) -> None:
-    """Stage 1B: `geisha verify std.actor` resolves deterministically to `<builtin>/std.actor` even when a local file `std.actor` exists."""
-    with tempfile.TemporaryDirectory(prefix="geisha_s1b_verify_col_") as td:
+def test_stage1b_builtin_verify_collision(sidra: str, z3_bin: str) -> None:
+    """Stage 1B: `sidra verify std.actor` resolves deterministically to `<builtin>/std.actor` even when a local file `std.actor` exists."""
+    with tempfile.TemporaryDirectory(prefix="sidra_s1b_verify_col_") as td:
         local_file = Path(td) / "std.actor"
         local_file.write_text(
             "pub verified def localMarker(x: Int): Int\n"
@@ -4289,19 +4289,19 @@ def test_stage1b_builtin_verify_collision(geisha: str, z3_bin: str) -> None:
             encoding="utf-8",
             newline="\n",
         )
-        geisha_abs = str(Path(geisha).resolve())
-        r_mod = subprocess.run([geisha_abs, "verify", "--json", "--solver", z3_bin, "std.actor"], cwd=td, capture_output=True, text=True)
+        sidra_abs = str(Path(sidra).resolve())
+        r_mod = subprocess.run([sidra_abs, "verify", "--json", "--solver", z3_bin, "std.actor"], cwd=td, capture_output=True, text=True)
         assert r_mod.returncode == 0, f"verify std.actor failed: {r_mod.stdout}\n{r_mod.stderr}"
         p_mod = json.loads(r_mod.stdout)
         assert p_mod["file"] == "<builtin>/std.actor", f"expected <builtin>/std.actor, got {p_mod}"
-        r_rel = subprocess.run([geisha_abs, "verify", "--json", "--solver", z3_bin, "./std.actor"], cwd=td, capture_output=True, text=True)
+        r_rel = subprocess.run([sidra_abs, "verify", "--json", "--solver", z3_bin, "./std.actor"], cwd=td, capture_output=True, text=True)
         assert r_rel.returncode == 0, f"verify ./std.actor failed: {r_rel.stdout}\n{r_rel.stderr}"
         p_rel = json.loads(r_rel.stdout)
         assert p_rel["file"] == "./std.actor" and p_rel["functions"] == 1 and p_rel["proved"] >= 1, f"unexpected ./std.actor result: {p_rel}"
         if os.name != "nt":
             bdir = Path(td) / "<builtin>"
             bdir.mkdir()
-            bfile = bdir / "local_ok.gsa"
+            bfile = bdir / "local_ok.sdr"
             bfile.write_text(
                 "pub verified def localMarker(x: Int): Int\n"
                 "    ensures r -> r == x\n"
@@ -4310,11 +4310,11 @@ def test_stage1b_builtin_verify_collision(geisha: str, z3_bin: str) -> None:
                 encoding="utf-8",
                 newline="\n",
             )
-            r_bdir = subprocess.run([geisha_abs, "verify", "--json", "--solver", z3_bin, "<builtin>/local_ok.gsa"], cwd=td, capture_output=True, text=True)
-            assert r_bdir.returncode == 0, f"verify <builtin>/local_ok.gsa failed: {r_bdir.stdout}\n{r_bdir.stderr}"
+            r_bdir = subprocess.run([sidra_abs, "verify", "--json", "--solver", z3_bin, "<builtin>/local_ok.sdr"], cwd=td, capture_output=True, text=True)
+            assert r_bdir.returncode == 0, f"verify <builtin>/local_ok.sdr failed: {r_bdir.stdout}\n{r_bdir.stderr}"
             p_bdir = json.loads(r_bdir.stdout)
-            assert p_bdir["functions"] == 1 and p_bdir["proved"] >= 1, f"expected disk <builtin>/local_ok.gsa to be verified, got {p_bdir}"
-        print("PASS [stage1b_builtin_verify_collision]: `verify std.actor` resolves deterministically to <builtin>/std.actor while `./std.actor` and disk `<builtin>/local_ok.gsa` verify local functions")
+            assert p_bdir["functions"] == 1 and p_bdir["proved"] >= 1, f"expected disk <builtin>/local_ok.sdr to be verified, got {p_bdir}"
+        print("PASS [stage1b_builtin_verify_collision]: `verify std.actor` resolves deterministically to <builtin>/std.actor while `./std.actor` and disk `<builtin>/local_ok.sdr` verify local functions")
 
 
 if __name__ == "__main__":

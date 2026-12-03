@@ -1,43 +1,43 @@
-# Getting Started with Geisha
+# Getting Started with Sidra
 
-This guide walks you through installing the Geisha toolchain, running scripts, creating packages, and using Geisha's type system, concurrency, and cross-compilation features.
+This guide walks you through installing the Sidra toolchain, running scripts, creating packages, and using Sidra's type system, concurrency, and cross-compilation features.
 
 ---
 
 ## 1. Installation
 
-Build and install the self-hosted compiler (`geisha`) and native runtime (`libgeisha_runtime.a`) into `~/.geisha`:
+Build and install the self-hosted compiler (`sidra`) and native runtime (`libsidra_runtime.a`) into `~/.sidra`:
 
 ```sh
 make runtime bootstrap
 make install
 ```
 
-Ensure `~/.geisha/bin` (or `~/.local/bin`) is on your `PATH`, then verify:
+Ensure `~/.sidra/bin` (or `~/.local/bin`) is on your `PATH`, then verify:
 
 ```sh
-geisha --help
-geisha guide
+sidra --help
+sidra guide
 ```
 
 ---
 
 ## 2. Quickstart: Scripts & Inline Evaluation
 
-Geisha supports standalone script mode—no `geisha.toml` or `def main()` required:
+Sidra supports standalone script mode—no `sidra.toml` or `def main()` required:
 
 ```sh
 # Evaluate an inline snippet
-geisha eval 'printLn("Hello from Geisha! 2 + 3 = " + std.str.intToStr(2 + 3))'
+sidra eval 'printLn("Hello from Sidra! 2 + 3 = " + std.str.intToStr(2 + 3))'
 ```
 
-Or save a file `hello.gsa`:
+Or save a file `hello.sdr`:
 
-```geisha
-#!/usr/bin/env -S geisha run
+```sidra
+#!/usr/bin/env -S sidra run
 use std.str.intToStr
 
-let name = "Geisha";
+let name = "Sidra";
 let n = 7;
 printLn("Hello, " + name + "! Answer = " + intToStr(n * 6))
 ```
@@ -45,27 +45,27 @@ printLn("Hello, " + name + "! Answer = " + intToStr(n * 6))
 Run it directly:
 
 ```sh
-geisha run hello.gsa
+sidra run hello.sdr
 ```
 
-Scripts are compiled once and cached by content hash under `~/.geisha/cache/scripts/`.
+Scripts are compiled once and cached by content hash under `~/.sidra/cache/scripts/`.
 
 ---
 
 ## 3. Creating a Project
 
 ```sh
-geisha init my_app
+sidra init my_app
 cd my_app
-geisha check      # Fast frontend type/exhaustiveness/Send check
-geisha run        # Build & run
-geisha test       # Run tests/*.gsa
+sidra check      # Fast frontend type/exhaustiveness/Send check
+sidra run        # Build & run
+sidra test       # Run tests/*.sdr
 ```
 
 For a library package:
 
 ```sh
-geisha init --lib my_lib
+sidra init --lib my_lib
 ```
 
 ---
@@ -76,7 +76,7 @@ geisha init --lib my_lib
 
 Bindings with `let` are immutable. For local mutable state, use `Cell a` via `cell`, `@`, and `<-`:
 
-```geisha
+```sidra
 use std.str.intToStr
 
 def sumTo(n: Int): Int = {
@@ -103,7 +103,7 @@ def main(): Void = {
 
 ### Algebraic Data Types, Records & Exhaustive Matching
 
-```geisha
+```sidra
 pub data Shape {
     Circle(Float),
     Rect { w: Float, h: Float },
@@ -119,20 +119,20 @@ Missing a variant in `match` is a compile-time error.
 
 ### Concepts & Zero-Keyword Deriving
 
-```geisha
+```sidra
 pub data User : Eq, Ord {
     name: String,
     age: Int,
 }
 ```
 
-Use `geisha doc std.generic`, `geisha doc std.show`, `geisha doc std.len`, or `geisha doc std.codec` to inspect standard concepts and derivable traits.
+Use `sidra doc std.generic`, `sidra doc std.show`, `sidra doc std.len`, or `sidra doc std.codec` to inspect standard concepts and derivable traits.
 
 ### Error Handling with `Result`, `Option`, and `?`
 
 `Option` (`Some`, `None`) and `Result` (`Ok`, `Err`) are available in the prelude without an explicit `use`:
 
-```geisha
+```sidra
 use std.str.parseInt
 
 def parsePair(a: String, b: String): Result Int String = {
@@ -151,7 +151,7 @@ def parsePair(a: String, b: String): Result Int String = {
 
 ### Zero-Copy Scoped FFI (`ForeignPtr` & `ScopedPtr`)
 
-```geisha
+```sidra
 def readHeader(): Int = {
     let fp = foreignPtrAlloc(64i64);
     withForeignPtr(fp, p -> {
@@ -170,9 +170,9 @@ The compiler prevents `p: ScopedPtr` or a `$Scoped` closure from escaping `withF
 Never guess APIs—query the compiler directly:
 
 ```sh
-geisha doc              # List all std.*, sys.*, and project modules
-geisha doc std.str      # Inspect public types and functions in std.str
-geisha doc std.codec    # Inspect Value / Encode / Decoder codec APIs
+sidra doc              # List all std.*, sys.*, and project modules
+sidra doc std.str      # Inspect public types and functions in std.str
+sidra doc std.codec    # Inspect Value / Encode / Decoder codec APIs
 ```
 
 ---
@@ -181,6 +181,6 @@ geisha doc std.codec    # Inspect Value / Encode / Decoder codec APIs
 
 - Read the full [Language Specification](SPEC.md)
 - Configure dependencies, C/ObjC interop, WasmGC, JS & Apple targets in [Packages & Targets](PACKAGES_AND_TARGETS.md)
-- Debug Geisha programs with LLDB, GDB & VS Code CodeLLDB in [Debugging Guide](DEBUGGING.md)
-- Browse the compact [Agent Quick Reference](../AGENT_GUIDE.md) (`geisha guide`)
+- Debug Sidra programs with LLDB, GDB & VS Code CodeLLDB in [Debugging Guide](DEBUGGING.md)
+- Browse the compact [Agent Quick Reference](../AGENT_GUIDE.md) (`sidra guide`)
 - Explore the Lean 4 safety proofs in [`formal/SPEC.md`](../formal/SPEC.md)

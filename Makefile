@@ -1,4 +1,4 @@
-# geisha.gsa — Self-Hosting Geisha Compiler Makefile
+# sidra.sdr — Self-Hosting Sidra Compiler Makefile
 
 UNAME_S := $(shell uname -s)
 UNAME_M := $(shell uname -m)
@@ -10,12 +10,12 @@ CC                  ?= clang
 BUILD_DIR           := build
 DIST_DIR            ?= dist
 VERSION             ?= dev
-RUNTIME_LIB         := $(BUILD_DIR)/libgeisha_runtime.a
-RUNTIME_IOS_LIB     := $(BUILD_DIR)/libgeisha_runtime_ios.a
-RUNTIME_IOS_SIM_LIB := $(BUILD_DIR)/libgeisha_runtime_ios_sim.a
+RUNTIME_LIB         := $(BUILD_DIR)/libsidra_runtime.a
+RUNTIME_IOS_LIB     := $(BUILD_DIR)/libsidra_runtime_ios.a
+RUNTIME_IOS_SIM_LIB := $(BUILD_DIR)/libsidra_runtime_ios_sim.a
 BOOTSTRAP_SEED      := bootstrap/stage0.ll.xz
-ENTRY               := src/geisha.gsa
-PREFIX              ?= $(HOME)/.geisha
+ENTRY               := src/sidra.sdr
+PREFIX              ?= $(HOME)/.sidra
 XCODE_DEV           ?= /Applications/Xcode.app/Contents/Developer
 IOS_CFLAGS          ?= -O2 -Wall -Wextra -Iruntime/include
 
@@ -56,8 +56,8 @@ STAGE0_OPT ?= -O2
 STAGE1_OPT ?= -O2
 
 ifeq ($(origin STAGE0),undefined)
-  STAGE0     := $(BUILD_DIR)/geisha0$(EXE_EXT)
-  STAGE0_DEP := $(BUILD_DIR)/geisha0$(EXE_EXT)
+  STAGE0     := $(BUILD_DIR)/sidra0$(EXE_EXT)
+  STAGE0_DEP := $(BUILD_DIR)/sidra0$(EXE_EXT)
 else
   STAGE0_DEP :=
 endif
@@ -71,29 +71,29 @@ $(BUILD_DIR):
 
 runtime: $(RUNTIME_LIB)
 
-$(RUNTIME_LIB): runtime/base.c runtime/gs_sys.c runtime/gs_sys_win32.inc runtime/runtime/gc_bitmap.c runtime/runtime/gs_conc.c runtime/include/*.h | $(BUILD_DIR)
+$(RUNTIME_LIB): runtime/base.c runtime/sdr_sys.c runtime/sdr_sys_win32.inc runtime/runtime/gc_bitmap.c runtime/runtime/sdr_conc.c runtime/include/*.h | $(BUILD_DIR)
 	$(HOST_ENV) $(CC) $(CFLAGS) -c runtime/base.c -o $(BUILD_DIR)/base.o
-	$(HOST_ENV) $(CC) $(CFLAGS) -c runtime/gs_sys.c -o $(BUILD_DIR)/gs_sys.o
+	$(HOST_ENV) $(CC) $(CFLAGS) -c runtime/sdr_sys.c -o $(BUILD_DIR)/sdr_sys.o
 	$(HOST_ENV) $(CC) $(CFLAGS) -c runtime/runtime/gc_bitmap.c -o $(BUILD_DIR)/gc_bitmap.o
-	$(HOST_ENV) $(CC) $(CFLAGS) -c runtime/runtime/gs_conc.c -o $(BUILD_DIR)/gs_conc.o
-	$(AR) rcs $(RUNTIME_LIB) $(BUILD_DIR)/base.o $(BUILD_DIR)/gs_sys.o $(BUILD_DIR)/gc_bitmap.o $(BUILD_DIR)/gs_conc.o
+	$(HOST_ENV) $(CC) $(CFLAGS) -c runtime/runtime/sdr_conc.c -o $(BUILD_DIR)/sdr_conc.o
+	$(AR) rcs $(RUNTIME_LIB) $(BUILD_DIR)/base.o $(BUILD_DIR)/sdr_sys.o $(BUILD_DIR)/gc_bitmap.o $(BUILD_DIR)/sdr_conc.o
 
 runtime-ios: $(RUNTIME_IOS_LIB)
 
-$(RUNTIME_IOS_LIB): runtime/base.c runtime/gs_sys.c runtime/runtime/gc_bitmap.c runtime/runtime/gs_conc.c runtime/include/*.h | $(BUILD_DIR)
+$(RUNTIME_IOS_LIB): runtime/base.c runtime/sdr_sys.c runtime/runtime/gc_bitmap.c runtime/runtime/sdr_conc.c runtime/include/*.h | $(BUILD_DIR)
 	DEVELOPER_DIR=$(XCODE_DEV) IPHONEOS_DEPLOYMENT_TARGET=16.0 xcrun --sdk iphoneos clang -target arm64-apple-ios16.0 $(IOS_CFLAGS) -c runtime/base.c -o $(BUILD_DIR)/ios_base.o
-	DEVELOPER_DIR=$(XCODE_DEV) IPHONEOS_DEPLOYMENT_TARGET=16.0 xcrun --sdk iphoneos clang -target arm64-apple-ios16.0 $(IOS_CFLAGS) -c runtime/gs_sys.c -o $(BUILD_DIR)/ios_gs_sys.o
+	DEVELOPER_DIR=$(XCODE_DEV) IPHONEOS_DEPLOYMENT_TARGET=16.0 xcrun --sdk iphoneos clang -target arm64-apple-ios16.0 $(IOS_CFLAGS) -c runtime/sdr_sys.c -o $(BUILD_DIR)/ios_gs_sys.o
 	DEVELOPER_DIR=$(XCODE_DEV) IPHONEOS_DEPLOYMENT_TARGET=16.0 xcrun --sdk iphoneos clang -target arm64-apple-ios16.0 $(IOS_CFLAGS) -c runtime/runtime/gc_bitmap.c -o $(BUILD_DIR)/ios_gc_bitmap.o
-	DEVELOPER_DIR=$(XCODE_DEV) IPHONEOS_DEPLOYMENT_TARGET=16.0 xcrun --sdk iphoneos clang -target arm64-apple-ios16.0 $(IOS_CFLAGS) -c runtime/runtime/gs_conc.c -o $(BUILD_DIR)/ios_gs_conc.o
+	DEVELOPER_DIR=$(XCODE_DEV) IPHONEOS_DEPLOYMENT_TARGET=16.0 xcrun --sdk iphoneos clang -target arm64-apple-ios16.0 $(IOS_CFLAGS) -c runtime/runtime/sdr_conc.c -o $(BUILD_DIR)/ios_gs_conc.o
 	ar rcs $(RUNTIME_IOS_LIB) $(BUILD_DIR)/ios_base.o $(BUILD_DIR)/ios_gs_sys.o $(BUILD_DIR)/ios_gc_bitmap.o $(BUILD_DIR)/ios_gs_conc.o
 
 runtime-ios-sim: $(RUNTIME_IOS_SIM_LIB)
 
-$(RUNTIME_IOS_SIM_LIB): runtime/base.c runtime/gs_sys.c runtime/runtime/gc_bitmap.c runtime/runtime/gs_conc.c runtime/include/*.h | $(BUILD_DIR)
+$(RUNTIME_IOS_SIM_LIB): runtime/base.c runtime/sdr_sys.c runtime/runtime/gc_bitmap.c runtime/runtime/sdr_conc.c runtime/include/*.h | $(BUILD_DIR)
 	DEVELOPER_DIR=$(XCODE_DEV) IPHONEOS_DEPLOYMENT_TARGET=16.0 xcrun --sdk iphonesimulator clang -target arm64-apple-ios16.0-simulator $(IOS_CFLAGS) -c runtime/base.c -o $(BUILD_DIR)/iossim_base.o
-	DEVELOPER_DIR=$(XCODE_DEV) IPHONEOS_DEPLOYMENT_TARGET=16.0 xcrun --sdk iphonesimulator clang -target arm64-apple-ios16.0-simulator $(IOS_CFLAGS) -c runtime/gs_sys.c -o $(BUILD_DIR)/iossim_gs_sys.o
+	DEVELOPER_DIR=$(XCODE_DEV) IPHONEOS_DEPLOYMENT_TARGET=16.0 xcrun --sdk iphonesimulator clang -target arm64-apple-ios16.0-simulator $(IOS_CFLAGS) -c runtime/sdr_sys.c -o $(BUILD_DIR)/iossim_gs_sys.o
 	DEVELOPER_DIR=$(XCODE_DEV) IPHONEOS_DEPLOYMENT_TARGET=16.0 xcrun --sdk iphonesimulator clang -target arm64-apple-ios16.0-simulator $(IOS_CFLAGS) -c runtime/runtime/gc_bitmap.c -o $(BUILD_DIR)/iossim_gc_bitmap.o
-	DEVELOPER_DIR=$(XCODE_DEV) IPHONEOS_DEPLOYMENT_TARGET=16.0 xcrun --sdk iphonesimulator clang -target arm64-apple-ios16.0-simulator $(IOS_CFLAGS) -c runtime/runtime/gs_conc.c -o $(BUILD_DIR)/iossim_gs_conc.o
+	DEVELOPER_DIR=$(XCODE_DEV) IPHONEOS_DEPLOYMENT_TARGET=16.0 xcrun --sdk iphonesimulator clang -target arm64-apple-ios16.0-simulator $(IOS_CFLAGS) -c runtime/runtime/sdr_conc.c -o $(BUILD_DIR)/iossim_gs_conc.o
 	ar rcs $(RUNTIME_IOS_SIM_LIB) $(BUILD_DIR)/iossim_base.o $(BUILD_DIR)/iossim_gs_sys.o $(BUILD_DIR)/iossim_gc_bitmap.o $(BUILD_DIR)/iossim_gs_conc.o
 
 stdlib-bundle:
@@ -102,41 +102,41 @@ stdlib-bundle:
 check-docs:
 	$(PYTHON) scripts/check_agent_docs.py
 
-stage0: $(BUILD_DIR)/geisha0$(EXE_EXT)
+stage0: $(BUILD_DIR)/sidra0$(EXE_EXT)
 
 $(BUILD_DIR)/stage0.ll: $(BOOTSTRAP_SEED) | $(BUILD_DIR)
 	xz -dc $(BOOTSTRAP_SEED) > $(BUILD_DIR)/stage0.ll
 
-$(BUILD_DIR)/geisha0$(EXE_EXT): $(BUILD_DIR)/stage0.ll $(RUNTIME_LIB)
-	$(HOST_ENV) $(CC) $(HOST_TARGET) $(STAGE0_OPT) -Wno-override-module $(HOST_PTHREAD) -x ir $(BUILD_DIR)/stage0.ll -x none $(RUNTIME_LIB) $(HOST_LIBS) -o $(BUILD_DIR)/geisha0$(EXE_EXT)
+$(BUILD_DIR)/sidra0$(EXE_EXT): $(BUILD_DIR)/stage0.ll $(RUNTIME_LIB)
+	$(HOST_ENV) $(CC) $(HOST_TARGET) $(STAGE0_OPT) -Wno-override-module $(HOST_PTHREAD) -x ir $(BUILD_DIR)/stage0.ll -x none $(RUNTIME_LIB) $(HOST_LIBS) -o $(BUILD_DIR)/sidra0$(EXE_EXT)
 
-stage1: $(BUILD_DIR)/geisha1$(EXE_EXT)
+stage1: $(BUILD_DIR)/sidra1$(EXE_EXT)
 
-$(BUILD_DIR)/stage1.ll: $(STAGE0_DEP) $(wildcard src/*.gsa src/*/*.gsa src/*/*/*.gsa) geisha.toml geisha.lock | $(BUILD_DIR)
+$(BUILD_DIR)/stage1.ll: $(STAGE0_DEP) $(wildcard src/*.sdr src/*/*.sdr src/*/*/*.sdr) sidra.toml sidra.lock | $(BUILD_DIR)
 	$(STAGE0) build -e -o $(BUILD_DIR)/stage1.ll
 
-$(BUILD_DIR)/geisha1$(EXE_EXT): $(STAGE0_DEP) $(RUNTIME_LIB) $(wildcard src/*.gsa src/*/*.gsa src/*/*/*.gsa) geisha.toml geisha.lock | $(BUILD_DIR)
-	$(HOST_ENV) CC="$(CC)" $(STAGE0) build --runtime $(RUNTIME_LIB) $(STAGE1_OPT) -o $(BUILD_DIR)/geisha1$(EXE_EXT)
+$(BUILD_DIR)/sidra1$(EXE_EXT): $(STAGE0_DEP) $(RUNTIME_LIB) $(wildcard src/*.sdr src/*/*.sdr src/*/*/*.sdr) sidra.toml sidra.lock | $(BUILD_DIR)
+	$(HOST_ENV) CC="$(CC)" $(STAGE0) build --runtime $(RUNTIME_LIB) $(STAGE1_OPT) -o $(BUILD_DIR)/sidra1$(EXE_EXT)
 
-stage2: $(BUILD_DIR)/geisha2$(EXE_EXT)
+stage2: $(BUILD_DIR)/sidra2$(EXE_EXT)
 
-$(BUILD_DIR)/stage2.ll: $(BUILD_DIR)/geisha1$(EXE_EXT) $(wildcard src/*.gsa src/*/*.gsa src/*/*/*.gsa) geisha.toml geisha.lock
-	$(BUILD_DIR)/geisha1$(EXE_EXT) build -e -o $(BUILD_DIR)/stage2.ll
+$(BUILD_DIR)/stage2.ll: $(BUILD_DIR)/sidra1$(EXE_EXT) $(wildcard src/*.sdr src/*/*.sdr src/*/*/*.sdr) sidra.toml sidra.lock
+	$(BUILD_DIR)/sidra1$(EXE_EXT) build -e -o $(BUILD_DIR)/stage2.ll
 
-$(BUILD_DIR)/geisha2$(EXE_EXT): $(BUILD_DIR)/stage2.ll $(RUNTIME_LIB)
-	$(HOST_ENV) $(CC) $(HOST_TARGET) -O2 -Wno-override-module $(HOST_PTHREAD) -x ir $(BUILD_DIR)/stage2.ll -x none $(RUNTIME_LIB) $(HOST_LIBS) -o $(BUILD_DIR)/geisha2$(EXE_EXT)
+$(BUILD_DIR)/sidra2$(EXE_EXT): $(BUILD_DIR)/stage2.ll $(RUNTIME_LIB)
+	$(HOST_ENV) $(CC) $(HOST_TARGET) -O2 -Wno-override-module $(HOST_PTHREAD) -x ir $(BUILD_DIR)/stage2.ll -x none $(RUNTIME_LIB) $(HOST_LIBS) -o $(BUILD_DIR)/sidra2$(EXE_EXT)
 
-stage3: $(BUILD_DIR)/geisha3$(EXE_EXT)
+stage3: $(BUILD_DIR)/sidra3$(EXE_EXT)
 
-$(BUILD_DIR)/stage3.ll: $(BUILD_DIR)/geisha2$(EXE_EXT) $(wildcard src/*.gsa src/*/*.gsa src/*/*/*.gsa) geisha.toml geisha.lock
-	$(BUILD_DIR)/geisha2$(EXE_EXT) build -e -o $(BUILD_DIR)/stage3.ll
+$(BUILD_DIR)/stage3.ll: $(BUILD_DIR)/sidra2$(EXE_EXT) $(wildcard src/*.sdr src/*/*.sdr src/*/*/*.sdr) sidra.toml sidra.lock
+	$(BUILD_DIR)/sidra2$(EXE_EXT) build -e -o $(BUILD_DIR)/stage3.ll
 
-$(BUILD_DIR)/geisha3$(EXE_EXT): $(BUILD_DIR)/stage3.ll $(RUNTIME_LIB)
-	$(HOST_ENV) $(CC) $(HOST_TARGET) -O2 -Wno-override-module $(HOST_PTHREAD) -x ir $(BUILD_DIR)/stage3.ll -x none $(RUNTIME_LIB) $(HOST_LIBS) -o $(BUILD_DIR)/geisha3$(EXE_EXT)
+$(BUILD_DIR)/sidra3$(EXE_EXT): $(BUILD_DIR)/stage3.ll $(RUNTIME_LIB)
+	$(HOST_ENV) $(CC) $(HOST_TARGET) -O2 -Wno-override-module $(HOST_PTHREAD) -x ir $(BUILD_DIR)/stage3.ll -x none $(RUNTIME_LIB) $(HOST_LIBS) -o $(BUILD_DIR)/sidra3$(EXE_EXT)
 
-bootstrap: $(BUILD_DIR)/stage2.ll $(BUILD_DIR)/stage3.ll $(BUILD_DIR)/geisha2$(EXE_EXT)
+bootstrap: $(BUILD_DIR)/stage2.ll $(BUILD_DIR)/stage3.ll $(BUILD_DIR)/sidra2$(EXE_EXT)
 	diff -u $(BUILD_DIR)/stage2.ll $(BUILD_DIR)/stage3.ll
-	cp $(BUILD_DIR)/geisha2$(EXE_EXT) $(BUILD_DIR)/geisha3$(EXE_EXT)
+	cp $(BUILD_DIR)/sidra2$(EXE_EXT) $(BUILD_DIR)/sidra3$(EXE_EXT)
 	@echo "Fixed-point verified: stage2.ll and stage3.ll are byte-for-byte identical."
 
 update-bootstrap: bootstrap
@@ -144,28 +144,28 @@ update-bootstrap: bootstrap
 	xz -9 -e -c $(BUILD_DIR)/stage3.ll > $(BOOTSTRAP_SEED)
 	@echo "Updated portable bootstrap seed $(BOOTSTRAP_SEED)"
 
-dist: $(BUILD_DIR)/geisha3$(EXE_EXT) $(RUNTIME_LIB)
+dist: $(BUILD_DIR)/sidra3$(EXE_EXT) $(RUNTIME_LIB)
 	VERSION="$(VERSION)" DIST_DIR="$(DIST_DIR)" BUILD_DIR="$(BUILD_DIR)" CC="$(CC)" sh scripts/package_release.sh
 
-install: $(BUILD_DIR)/geisha3$(EXE_EXT) $(RUNTIME_LIB)
+install: $(BUILD_DIR)/sidra3$(EXE_EXT) $(RUNTIME_LIB)
 	@mkdir -p "$(PREFIX)/bin" "$(PREFIX)/lib"
-	cp $(BUILD_DIR)/geisha3$(EXE_EXT) "$(PREFIX)/bin/geisha$(EXE_EXT)"
-	cp $(RUNTIME_LIB) "$(PREFIX)/lib/libgeisha_runtime.a"
-	@if [ -f "tools/geisha_lldb.py" ]; then cp "tools/geisha_lldb.py" "$(PREFIX)/lib/geisha_lldb.py"; fi
-	@if [ -f "$(RUNTIME_IOS_LIB)" ]; then cp "$(RUNTIME_IOS_LIB)" "$(PREFIX)/lib/libgeisha_runtime_ios.a"; fi
-	@if [ -f "$(RUNTIME_IOS_SIM_LIB)" ]; then cp "$(RUNTIME_IOS_SIM_LIB)" "$(PREFIX)/lib/libgeisha_runtime_ios_sim.a"; fi
-	@if [ -d "$(HOME)/.local/bin" ]; then ln -sf "$(PREFIX)/bin/geisha$(EXE_EXT)" "$(HOME)/.local/bin/geisha$(EXE_EXT)"; fi
-	@echo "Installed geisha toolchain to $(PREFIX)/bin/geisha$(EXE_EXT)"
+	cp $(BUILD_DIR)/sidra3$(EXE_EXT) "$(PREFIX)/bin/sidra$(EXE_EXT)"
+	cp $(RUNTIME_LIB) "$(PREFIX)/lib/libsidra_runtime.a"
+	@if [ -f "tools/sidra_lldb.py" ]; then cp "tools/sidra_lldb.py" "$(PREFIX)/lib/sidra_lldb.py"; fi
+	@if [ -f "$(RUNTIME_IOS_LIB)" ]; then cp "$(RUNTIME_IOS_LIB)" "$(PREFIX)/lib/libsidra_runtime_ios.a"; fi
+	@if [ -f "$(RUNTIME_IOS_SIM_LIB)" ]; then cp "$(RUNTIME_IOS_SIM_LIB)" "$(PREFIX)/lib/libsidra_runtime_ios_sim.a"; fi
+	@if [ -d "$(HOME)/.local/bin" ]; then ln -sf "$(PREFIX)/bin/sidra$(EXE_EXT)" "$(HOME)/.local/bin/sidra$(EXE_EXT)"; fi
+	@echo "Installed sidra toolchain to $(PREFIX)/bin/sidra$(EXE_EXT)"
 
-test: check-docs $(BUILD_DIR)/geisha2$(EXE_EXT)
-	CC="$(CC)" GEISHA_BIN=$(BUILD_DIR)/geisha2$(EXE_EXT) GEISHA_RUNTIME=$(RUNTIME_LIB) sh tests/run_tests.sh
+test: check-docs $(BUILD_DIR)/sidra2$(EXE_EXT)
+	CC="$(CC)" SIDRA_BIN=$(BUILD_DIR)/sidra2$(EXE_EXT) SIDRA_RUNTIME=$(RUNTIME_LIB) sh tests/run_tests.sh
 
-test-sanitizers: $(BUILD_DIR)/geisha2$(EXE_EXT)
-	CC="$(CC)" GEISHA_BIN=$(BUILD_DIR)/geisha2$(EXE_EXT) sh tests/run_sanitizers.sh
+test-sanitizers: $(BUILD_DIR)/sidra2$(EXE_EXT)
+	CC="$(CC)" SIDRA_BIN=$(BUILD_DIR)/sidra2$(EXE_EXT) sh tests/run_sanitizers.sh
 
-verify-core: $(BUILD_DIR)/geisha2$(EXE_EXT)
-	cd formal && lake build geisha-check
-	CC="$(CC)" GEISHA_BIN=$(BUILD_DIR)/geisha2$(EXE_EXT) GEISHA_RUNTIME=$(RUNTIME_LIB) sh formal/tests/verify_core.sh
+verify-core: $(BUILD_DIR)/sidra2$(EXE_EXT)
+	cd formal && lake build sidra-check
+	CC="$(CC)" SIDRA_BIN=$(BUILD_DIR)/sidra2$(EXE_EXT) SIDRA_RUNTIME=$(RUNTIME_LIB) sh formal/tests/verify_core.sh
 
 clean:
 	rm -rf $(BUILD_DIR) $(DIST_DIR)

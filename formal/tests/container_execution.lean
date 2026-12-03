@@ -1,7 +1,7 @@
-import CoreGeisha.ContainerOwnership
-import CoreGeisha.Eval
+import CoreSidra.ContainerOwnership
+import CoreSidra.Eval
 
-open CoreGeisha
+open CoreSidra
 
 private def i (n : Int64) := Expr.lit (.int n)
 private def unitValue := Expr.lit .unit

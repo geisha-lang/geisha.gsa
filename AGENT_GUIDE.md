@@ -1,39 +1,39 @@
-# Geisha Language — Agent Quick Reference (`geisha guide`)
+# Sidra Language — Agent Quick Reference (`sidra guide`)
 
-Geisha (`.gsa`) is a statically typed, Hindley-Milner functional-imperative language with open Concepts/Instances, algebraic data types, exhaustive pattern matching, GC + `$Scoped` regions, `Send`-checked concurrency, and a decentralized Git/MVS package manager (`geisha.toml`), compiling to LLVM 20 IR (`native` on Linux, macOS, and Windows `x86_64-pc-windows-msvc`, `ios`, `ios-sim`, `macos-app`, `ios-app`, `ios-sim-app`), native WebAssembly GC (`wasm-gc`, zero linear-memory GC runtime + companion `.mjs`/`.d.ts`), and zero-dependency ES Module JavaScript + TypeScript `.d.ts` (`js`).
+Sidra (`.sdr`) is a statically typed, Hindley-Milner functional-imperative language with open Concepts/Instances, algebraic data types, exhaustive pattern matching, GC + `$Scoped` regions, `Send`-checked concurrency, and a decentralized Git/MVS package manager (`sidra.toml`), compiling to LLVM 20 IR (`native` on Linux, macOS, and Windows `x86_64-pc-windows-msvc`, `ios`, `ios-sim`, `macos-app`, `ios-app`, `ios-sim-app`), native WebAssembly GC (`wasm-gc`, zero linear-memory GC runtime + companion `.mjs`/`.d.ts`), and zero-dependency ES Module JavaScript + TypeScript `.d.ts` (`js`).
 
 ## 1. Agent Workflow (Use These First!)
 
-1. **Read this guide**: `geisha guide`
+1. **Read this guide**: `sidra guide`
 2. **Inspect APIs before calling them (zero hallucination)**:
-   - `geisha doc` — list all built-in `std.*` / `sys.*` modules + current project modules/deps
-   - `geisha doc std.str` — print public types, concepts, instances, and function signatures of `std.str`
-   - `geisha doc path/to/file.gsa [--all]` — inspect any local file or dependency module
-   - `geisha doc --html [--out <dir>] [--json] [--stdlib|--no-stdlib] [module|file.gsa]` — generate a static HTML + CSS + JS documentation site (default `build/doc`, with live search index, sidebar navigation, cross-module type links, and line-numbered source viewer); `geisha doc --json [module|file.gsa]` prints structured JSON metadata to stdout
+   - `sidra doc` — list all built-in `std.*` / `sys.*` modules + current project modules/deps
+   - `sidra doc std.str` — print public types, concepts, instances, and function signatures of `std.str`
+   - `sidra doc path/to/file.sdr [--all]` — inspect any local file or dependency module
+   - `sidra doc --html [--out <dir>] [--json] [--stdlib|--no-stdlib] [module|file.sdr]` — generate a static HTML + CSS + JS documentation site (default `build/doc`, with live search index, sidebar navigation, cross-module type links, and line-numbered source viewer); `sidra doc --json [module|file.sdr]` prints structured JSON metadata to stdout
 3. **Fast typecheck, lint & static verification loop (no LLVM/clang link)**:
-   - `geisha check` — check & lint current `geisha.toml` project (when run in a library package without a single entry file, automatically discovers and checks all `src/**/*.gsa` modules). Also acts as the built-in linter emitting `warning[deprecated]`, `warning[style]` (e.g. `Mk*` ADT constructors), and `warning[unused-result]` — always inspect and resolve lint/deprecation warnings on new or modified code.
-   - `geisha check file.gsa [--json]` — check & lint a single file (optional `--json` output)
-   - `geisha verify [file.gsa|std.<mod>|sys.<mod>] [--all] [--fn <name> ...] [--json] [--solver z3] [--timeout 5000] [--no-implicit]` — SMT-based static contract & safety verifier (proves `requires`/`ensures`/`invariant`/`decreases`/`assert`, division-by-zero freedom, and array/string bounds with concrete counterexamples; if any function in scope is marked `[pub] verified def`, verifies only `verified def` functions by default unless `--all` or repeatable `--fn <name>` is passed; when run in a library package without a single entry file, automatically discovers and verifies all `src/**/*.gsa` modules)
+   - `sidra check` — check & lint current `sidra.toml` project (when run in a library package without a single entry file, automatically discovers and checks all `src/**/*.sdr` modules). Also acts as the built-in linter emitting `warning[deprecated]`, `warning[style]` (e.g. `Mk*` ADT constructors), and `warning[unused-result]` — always inspect and resolve lint/deprecation warnings on new or modified code.
+   - `sidra check file.sdr [--json]` — check & lint a single file (optional `--json` output)
+   - `sidra verify [file.sdr|std.<mod>|sys.<mod>] [--all] [--fn <name> ...] [--json] [--solver z3] [--timeout 5000] [--no-implicit]` — SMT-based static contract & safety verifier (proves `requires`/`ensures`/`invariant`/`decreases`/`assert`, division-by-zero freedom, and array/string bounds with concrete counterexamples; if any function in scope is marked `[pub] verified def`, verifies only `verified def` functions by default unless `--all` or repeatable `--fn <name>` is passed; when run in a library package without a single entry file, automatically discovers and verifies all `src/**/*.sdr` modules)
 4. **Run, script, test, build**:
-   - `geisha run [--watch | -w] [--dev | --release] [--no-cache] [--no-project] [file.gsa | -] [args...]` — build & run project, or run a standalone/stdin (`-`) `.gsa` script (defaults to `-O0` for scripts; auto-attaches enclosing `geisha.toml` project & deps unless `--no-project`; bounded content-hashed cache in `~/.geisha/cache/scripts/` with automatic LRU eviction via `GEISHA_SCRIPT_CACHE_MAX`; tracks local imports automatically; `--` before args is optional; `--watch` clears the screen and re-runs incrementally when `.gsa` or `geisha.toml` changes)
-   - `geisha eval [--native] [--dev | --release] [--no-cache] [--no-project] '<code>' | '-' [args...]` — evaluate an inline or stdin (`-`) Geisha snippet via the built-in Core IR interpreter (millisecond startup, auto-prints non-`Void` final expression values in interpreter mode, auto-attaches enclosing `geisha.toml` project & deps, and statically falls back to native LLVM without auto-print when reachable code calls unsupported C FFI externs/intrinsics; pass `--native` to force LLVM compilation)
-   - `geisha repl [--no-project] [--pkg ...] [--dep ...]` (or bare `geisha` with no arguments) — start the interactive stateful Geisha REPL powered by the Core IR interpreter (persists `use`, `def`/`data`/`type`/`concept`/`instance`, and live `let` values including `Cell`/`MutArray` across prompts; OCaml-style type-directed value printing without requiring `Show`; implicit `it`, multiline input, and `:type`/`:info`/`:doc`/`:load`/`:reload`/`:env`/`:reset`/`:help`/`:quit`)
-   - **Script mode**: standalone entry files support Unix shebang (`#!/usr/bin/env -S geisha run`), top-level statements (`let` / expressions) without needing an explicit `def main()`, and top-level `?` error propagation (synthesizes a `Result`/`Option`-returning `main` that reports `Err`/`None` to stderr and exits non-zero; explicit `def main(): Int | Result _ _ | Option _` also sets the process exit code)
-   - `geisha cache [status | clean [--scripts|--cgu|--native|--proj|--packages|--all]]` — inspect or clean `~/.geisha/cache/` (`clean` with no flags clears build/script caches while preserving downloaded packages in `cache/p/`)
-   - `geisha test [--watch | -w] [--doc] [--filter <pat>] [--timeout <ms>] [--contracts=check|erase] [--dev | --release | --opt 0|1|2|3|s|z | -O<lvl>] [--single-cgu] [--no-cache] [targets...]` — run `tests/*.gsa` or extract, compile, and run local trusted `///` fenced doctests with `--doc` (defaults to `--contracts=check` so `assert`, `requires`, `ensures`, `invariant`, and `decreases` are live in all tests and doctests unless `--contracts=erase` is passed; supports `geisha`/default blocks, `no_run`, `compile_fail` checked strictly via the compiler frontend, `ignore`, `should_panic`, `// expect:` / `// => ` stdout assertions, 30s default per-test timeout overridable with `--timeout <ms>`, and `diag` source-line failure reporting; defaults to `--opt 0` / `--dev` and `--watch` watches `.gsa` & `geisha.toml` for incremental re-runs)
-   - `geisha bench [file.gsa|filter] [--iters N] [--warmup N] [--rounds N] [--filter <pat>] [--json]` — run microbenchmarks in project mode (`benches/*.gsa`, `benches = [...]` in `geisha.toml`, or `bench_*` functions) or standalone script mode (outputs mean/median/min/max/ops/sec, with `--json` for CI/Agent regression tracking)
-   - `geisha fmt [--check] [--write] [--stdout] [paths...]` — format `.gsa` files in-place (defaults to project/cwd; `--check` exits non-zero if any file needs formatting; `--stdout` prints formatted output)
-   - `geisha build [--target native|wasm-gc|js|ios|ios-sim|macos-app|ios-app|ios-sim-app] [-g|--debug] [-O0..-O3|-Os|-Oz|--opt[=]<lvl>|--dev|--release] [--no-dts] [--single-cgu] [--no-cache] [-o out]` (splits multi-module programs into per-module LLVM CGUs compiled in parallel with content-addressed `.o` caching in `build/cache/cgu/` and `build/cache/native/`; override concurrency via `GEISHA_JOBS`)
-   - **Source-level debugging (`lldb` / `gdb` / VS Code CodeLLDB)**: compile with `-g` / `--debug` (defaults to `-O0`, disables tail-call optimization, emits DWARF v4 line info + `@llvm.dbg.declare` local variables, and runs `dsymutil` on macOS). Load `~/.geisha/lib/geisha_lldb.py` in LLDB for formatted `String`, `Vec`, `Array`, `List`, `Option`, and boxed ADT inspection (see `docs/DEBUGGING.md`).
-   - `geisha init [--lib] [dir]` / `geisha add <pkg|git-url>` / `geisha remove <alias>` / `geisha fetch` / `geisha update`
+   - `sidra run [--watch | -w] [--dev | --release] [--no-cache] [--no-project] [file.sdr | -] [args...]` — build & run project, or run a standalone/stdin (`-`) `.sdr` script (defaults to `-O0` for scripts; auto-attaches enclosing `sidra.toml` project & deps unless `--no-project`; bounded content-hashed cache in `~/.sidra/cache/scripts/` with automatic LRU eviction via `SIDRA_SCRIPT_CACHE_MAX`; tracks local imports automatically; `--` before args is optional; `--watch` clears the screen and re-runs incrementally when `.sdr` or `sidra.toml` changes)
+   - `sidra eval [--native] [--dev | --release] [--no-cache] [--no-project] '<code>' | '-' [args...]` — evaluate an inline or stdin (`-`) Sidra snippet via the built-in Core IR interpreter (millisecond startup, auto-prints non-`Void` final expression values in interpreter mode, auto-attaches enclosing `sidra.toml` project & deps, and statically falls back to native LLVM without auto-print when reachable code calls unsupported C FFI externs/intrinsics; pass `--native` to force LLVM compilation)
+   - `sidra repl [--no-project] [--pkg ...] [--dep ...]` (or bare `sidra` with no arguments) — start the interactive stateful Sidra REPL powered by the Core IR interpreter (persists `use`, `def`/`data`/`type`/`concept`/`instance`, and live `let` values including `Cell`/`MutArray` across prompts; OCaml-style type-directed value printing without requiring `Show`; implicit `it`, multiline input, and `:type`/`:info`/`:doc`/`:load`/`:reload`/`:env`/`:reset`/`:help`/`:quit`)
+   - **Script mode**: standalone entry files support Unix shebang (`#!/usr/bin/env -S sidra run`), top-level statements (`let` / expressions) without needing an explicit `def main()`, and top-level `?` error propagation (synthesizes a `Result`/`Option`-returning `main` that reports `Err`/`None` to stderr and exits non-zero; explicit `def main(): Int | Result _ _ | Option _` also sets the process exit code)
+   - `sidra cache [status | clean [--scripts|--cgu|--native|--proj|--packages|--all]]` — inspect or clean `~/.sidra/cache/` (`clean` with no flags clears build/script caches while preserving downloaded packages in `cache/p/`)
+   - `sidra test [--watch | -w] [--doc] [--filter <pat>] [--timeout <ms>] [--contracts=check|erase] [--dev | --release | --opt 0|1|2|3|s|z | -O<lvl>] [--single-cgu] [--no-cache] [targets...]` — run `tests/*.sdr` or extract, compile, and run local trusted `///` fenced doctests with `--doc` (defaults to `--contracts=check` so `assert`, `requires`, `ensures`, `invariant`, and `decreases` are live in all tests and doctests unless `--contracts=erase` is passed; supports `sidra`/default blocks, `no_run`, `compile_fail` checked strictly via the compiler frontend, `ignore`, `should_panic`, `// expect:` / `// => ` stdout assertions, 30s default per-test timeout overridable with `--timeout <ms>`, and `diag` source-line failure reporting; defaults to `--opt 0` / `--dev` and `--watch` watches `.sdr` & `sidra.toml` for incremental re-runs)
+   - `sidra bench [file.sdr|filter] [--iters N] [--warmup N] [--rounds N] [--filter <pat>] [--json]` — run microbenchmarks in project mode (`benches/*.sdr`, `benches = [...]` in `sidra.toml`, or `bench_*` functions) or standalone script mode (outputs mean/median/min/max/ops/sec, with `--json` for CI/Agent regression tracking)
+   - `sidra fmt [--check] [--write] [--stdout] [paths...]` — format `.sdr` files in-place (defaults to project/cwd; `--check` exits non-zero if any file needs formatting; `--stdout` prints formatted output)
+   - `sidra build [--target native|wasm-gc|js|ios|ios-sim|macos-app|ios-app|ios-sim-app] [-g|--debug] [-O0..-O3|-Os|-Oz|--opt[=]<lvl>|--dev|--release] [--no-dts] [--single-cgu] [--no-cache] [-o out]` (splits multi-module programs into per-module LLVM CGUs compiled in parallel with content-addressed `.o` caching in `build/cache/cgu/` and `build/cache/native/`; override concurrency via `SIDRA_JOBS`)
+   - **Source-level debugging (`lldb` / `gdb` / VS Code CodeLLDB)**: compile with `-g` / `--debug` (defaults to `-O0`, disables tail-call optimization, emits DWARF v4 line info + `@llvm.dbg.declare` local variables, and runs `dsymutil` on macOS). Load `~/.sidra/lib/sidra_lldb.py` in LLDB for formatted `String`, `Vec`, `Array`, `List`, `Option`, and boxed ADT inspection (see `docs/DEBUGGING.md`).
+   - `sidra init [--lib] [dir]` / `sidra add <pkg|git-url>` / `sidra remove <alias>` / `sidra fetch` / `sidra update`
 5. **Editor / IDE integration (LSP)**:
-   - `geisha lsp` — start the built-in JSON-RPC 2.0 Language Server over stdio (diagnostics, hover with inferred types & `///` docs, go-to-definition, find references, scope-aware rename with `prepareRename`, inlay hints for inferred `let` types & call parameter names, quick-fix code actions, document symbols, completion)
+   - `sidra lsp` — start the built-in JSON-RPC 2.0 Language Server over stdio (diagnostics, hover with inferred types & `///` docs, go-to-definition, find references, scope-aware rename with `prepareRename`, inlay hints for inferred `let` types & call parameter names, quick-fix code actions, document symbols, completion)
 
 ---
 
 ## 2. Top LLM Pitfalls (Anti-Patterns to Avoid)
 
-| ❌ Habit from Rust / OCaml / Haskell / Swift | ✅ Correct Geisha Syntax |
+| ❌ Habit from Rust / OCaml / Haskell / Swift | ✅ Correct Sidra Syntax |
 | --- | --- |
 | `let mut x = 0; x = x + 1` | `let x = cell 0; x <- @x + 1` (`cell` is a prefix keyword; `cellNew`/`cellGet`/`cellSet` are deprecated) |
 | `let x = 1 in x + 1` | `{ let x = 1; x + 1 }` (`let ... in` is removed; `in` is a normal identifier) |
@@ -47,7 +47,7 @@ Geisha (`.gsa`) is a statically typed, Hindley-Milner functional-imperative lang
 | `s[0]` (string indexing) | `strByteAt(s, 0)` (returns ASCII/byte `Int`), `strSlice(s, a, b)` |
 | `x :: xs` / `[]` | `Cons(x, xs)` / `Nil` (list literals `[1, 2, 3]` work; empty is `Nil` or `[]`) |
 | Trailing `;` on final block expression `{ a; b; }` | `{ a; b }` (`;` separates statements; last item in `{ ... }` must be an expression with no trailing `;`) |
-| Creating `mod.gsa` or `mod foo;` boilerplate | Path-as-module: just write `use foo.bar.{baz}` and place `foo/bar.gsa` |
+| Creating `mod.sdr` or `mod foo;` boilerplate | Path-as-module: just write `use foo.bar.{baz}` and place `foo/bar.sdr` |
 | `return Err(e)` | Early return only via `?` on `Result` or `Option`; otherwise `if`/`match` expressions |
 | `Array a` | `MutArray a` (`arrayNew`, `arrayGet`, `arraySet`, `arrayLen`, `arrayFreeze`) or `ImmArray a` |
 | `open foo.bar` | `use foo.bar.*` (`open` was removed) |
@@ -55,7 +55,7 @@ Geisha (`.gsa`) is a statically typed, Hindley-Milner functional-imperative lang
 
 ---
 
-## 3. Geisha Taste (Idiomatic Design & Abstraction)
+## 3. Sidra Taste (Idiomatic Design & Abstraction)
 
 > *Light as ML on the surface; exact to the metal underneath. Abstractions exist to eliminate uncertainty, not to stack layers.*
 
@@ -80,7 +80,7 @@ Geisha (`.gsa`) is a statically typed, Hindley-Milner functional-imperative lang
 6. **Surface restraint**:
    - No `Mk*` constructor prefixes (use same-name shorthand `data Point { x: Float, y: Float }`), no ceremony or `@attribute` clutter, use Generic deriving (`data User : Eq, Ord`), and simplify by removing structural duplication rather than cramming lines.
 
-| ❌ Foreign Habit | ✅ Geisha Taste |
+| ❌ Foreign Habit | ✅ Sidra Taste |
 | --- | --- |
 | **C / Go style**: mutable god structs full of `Cell` fields, string/int enums, `let rev = cell Nil; eachList(...); listRev(@rev)`, bare `Ptr`/`Int` handles | Small orthogonal ADTs + pure combinators (`mapList`/`foldList`) + `pub opaque data` / newtypes |
 | **Haskell style**: `Mk*` prefixes, `concept` for one-off strategies, deep Monad transformer stacks, non-tail recursion on large inputs | Same-name `data`, plain higher-order functions, local `cell`/`while` + `?` |
@@ -96,16 +96,16 @@ Geisha (`.gsa`) is a statically typed, Hindley-Milner functional-imperative lang
   - Legacy bare prelude aliases (`ptr*`, `scopedPtr*`, `foreignPtr*`, `withForeignPtr`, `withAlloca`, `cFnPtr*`, `gc*`, `objc*`, `math*`, `bit*`, `cellNew`/`cellGet`/`cellSet`, `putNumber`/`putFloat`/`putF32`/`putChar`, `sysArgc`/`sysArgv`, `intToI64`/`i64ToInt`/`*64`) are deprecated and emit `warning[deprecated]` — use `sys.ffi`, `sys.gc`, `sys.objc`, `std.math`, `std.bits` (or operators `& | ^ ~ << >> >>>`), `cell`/`@`/`<-`, `sys.io`, and `sys.env` instead.
   - Internal compiler intrinsics (`__conc*`, `__simd*`, `__math*`, `__arrayClearSlot`, `__scopedPtrFromPtr`, `__blackBox`, `__ptrSize`, `__gcUnboxHandlePtr`, `__withField`, `__fieldName`, `__withCtor`, `__ctorName`) are restricted to `<builtin>/` stdlib modules and rejected in user code.
 - **Contracts & Static Verification**:
-  - In-place verified functions: `[pub] verified def f(...) = ...` marks pure/algorithmic functions inside mixed modules so `geisha verify` proves them selectively without failing on sibling IO/FFI code (pass `--all` to verify every function in scope).
+  - In-place verified functions: `[pub] verified def f(...) = ...` marks pure/algorithmic functions inside mixed modules so `sidra verify` proves them selectively without failing on sibling IO/FFI code (pass `--all` to verify every function in scope).
   - Function contracts (contextual clauses between signature and `=`): `requires <Bool>`, `ensures <Bool>` / `ensures res -> <Bool>`, `decreases <Int>`.
   - Loop contracts (between `while (cond)` and body): `invariant <Bool>`, `decreases <Int>`.
   - Specification expressions: logical implication `a ==> b` (right-associative, short-circuit) and equivalence `a <==> b` (below `||` and `&&`); pre-state snapshots `old(expr)` inside `ensures` (including `old(@c)` and `old(arrayGet(arr, i))` across modular calls and `--contracts=check`); and contextual first-order quantifiers `forall (i: Int) -> ...` / `exists (i: Int) -> ...` (using `->`, not `.`; `forall` is a contextual keyword, not reserved) inside `requires`/`ensures`/`invariant`/`assert`/`assume` (with runtime execution for `Bool`, `Char`, and bounded `Int` ranges under `--contracts=check`).
-  - Contracts are purity-checked (only pure expressions and read-only lookups such as `cellGet`/`arrayLen`/`arrayGet`/`immArrayLen`/`immArrayGet`/`strLen`/`strByteAt`), erased at zero cost in `build`/`run`/`bench` (`--contracts=erase`), enabled by default in `geisha test` and `geisha test --doc` (`--contracts=check`), and statically proved via `geisha verify` (covering `Option`/`Result`/tuples/non-recursive ADTs, 1-step pure helper unfolding + UF congruence, `String`/bitwise/char intrinsics, and Concept-constrained generics). Note: `assert(cond)` is erased under `--contracts=erase`, so never place required side effects inside `assert(...)`; the `?` operator is rejected inside `assert(...)`, `assume(...)`, and contract clauses.
-  - **Verification-Driven Optimization (`--verified-opt`)**: available in `geisha build`, `geisha run`, `geisha eval`, and direct compilation (`geisha --verified-opt file.gsa`). Runs SMT verification (`vcCheckImplicit = true`) before LLVM IR emission and marks a function *Verified-Safe* only when all VCs are `proved` under closed-world call-graph & purity checks (no `assume`/side-effecting `assert`, downward `CalleeSound` convergence, and safe callers for functions with `requires` or non-aliasing mutable params). Proven-safe array bounds/length and div/rem-by-zero guards are elided (preserving `INT_MIN / -1` overflow guards), pure-scalar `requires`/`assert` emit `@llvm.assume`, and `__gs_res` wrappers are unwrapped to preserve `tail call` TCO (machine-checked in `formal/CoreGeisha/VCG.lean`'s `verified_opt_sound`).
+  - Contracts are purity-checked (only pure expressions and read-only lookups such as `cellGet`/`arrayLen`/`arrayGet`/`immArrayLen`/`immArrayGet`/`strLen`/`strByteAt`), erased at zero cost in `build`/`run`/`bench` (`--contracts=erase`), enabled by default in `sidra test` and `sidra test --doc` (`--contracts=check`), and statically proved via `sidra verify` (covering `Option`/`Result`/tuples/non-recursive ADTs, 1-step pure helper unfolding + UF congruence, `String`/bitwise/char intrinsics, and Concept-constrained generics). Note: `assert(cond)` is erased under `--contracts=erase`, so never place required side effects inside `assert(...)`; the `?` operator is rejected inside `assert(...)`, `assume(...)`, and contract clauses.
+  - **Verification-Driven Optimization (`--verified-opt`)**: available in `sidra build`, `sidra run`, `sidra eval`, and direct compilation (`sidra --verified-opt file.sdr`). Runs SMT verification (`vcCheckImplicit = true`) before LLVM IR emission and marks a function *Verified-Safe* only when all VCs are `proved` under closed-world call-graph & purity checks (no `assume`/side-effecting `assert`, downward `CalleeSound` convergence, and safe callers for functions with `requires` or non-aliasing mutable params). Proven-safe array bounds/length and div/rem-by-zero guards are elided (preserving `INT_MIN / -1` overflow guards), pure-scalar `requires`/`assert` emit `@llvm.assume`, and `__sdr_res` wrappers are unwrapped to preserve `tail call` TCO (machine-checked in `formal/CoreSidra/VCG.lean`'s `verified_opt_sound`).
 - Operators: `+`, `-`, `*`, `/` (works on `Int`, `Float`, `Float32`, and `String` concatenation via `+`), `%`, `==`, `!=`, `<`, `<=`, `>`, `>=`, `&&`, `||`, `==>`, `<==>`, `!`, `&`, `|`, `^`, `<<`, `>>`, `>>>`, `~`. Custom symbolic operators can be defined with `def (<op>)(a, b) = ...`.
 
 ### Functions, Bindings & Control Flow
-```geisha
+```sidra
 pub def factorial(n: Int): Int =
     if (n <= 1) 1 else n * factorial(n - 1)
 
@@ -128,7 +128,7 @@ def sumTo(n: Int): Int = {
 - Pattern guards: `Some(x) if (x > 0) -> x`.
 
 ### Algebraic Data Types, Records & Generic Deriving
-```geisha
+```sidra
 // Sum type (variants can be unit, tuple, or named record)
 pub data Expr {
     ELit(Int),
@@ -164,10 +164,10 @@ pub type StrPair = (String, String)
 ```
 - Field access: `p.x` (resolved statically by type).
 - Pattern matching is checked for exhaustiveness (Maranget algorithm).
-- **Transparent Value Unboxing, Pointer Niches & Pure Enum Unboxing**: Non-recursive single-constructor structs (`<= 64B`), `Option a` (`<= 48B`), small non-recursive sum types such as `Result a e` (`2..4` variants, `<= 32B`), and pure nullary enums (`2..256` payload-free variants -> unboxed `{ i32 }`, 4B `noscan` array stride) unbox transparently into SSA registers and flat array/struct slots with zero `gc_alloc` overhead while preserving exact generational GC pointer masks. Two-variant nullary+single-pointer ADTs (`Option T` and custom equivalents) over `String`, `AtomicInt`, `ForeignPtr`, closures, `Cell`/`MutArray`/`ImmArray`/`MVar`/`Chan`/`Task`/`Actor`, or boxed ADTs use a single-word pointer niche with misaligned sentinel `0x1` (keeping `Some(null)` from zeroed slots distinct from `None`, and nested `Option (Option T)` tagged `{ i32, ptr }`). `Ptr` is strictly non-null (`ptrNull`/`ptrIsNull` are removed); `Option Ptr` uses the `NULL` (`0x0`) pointer niche (`ptr` in LLVM IR and C ABI `void*`, where `None` is `NULL` and `Some(p)` is a non-null `Ptr`), so `extern def` C FFI signatures pass and return `Option Ptr` directly. Stable C ABI guarantees apply only to C FFI types (primitives, `Ptr`, `Option Ptr`, `ScopedPtr`, `ForeignPtr`, `String`, `GCHandle`, `CFnPtr`, `extern data`, and 1-field transparent newtypes over them); non-`extern data` Geisha ADTs and `MutArray` use compiler-chosen internal layouts. Use `sys.ffi.ptrFromInt(addr: Int): Option Ptr` for integer-to-pointer conversion and `foreignPtrBorrowed(p: Ptr): ForeignPtr` for unowned foreign views (without a finalizer); under `--contracts=check`, null `Ptr` values forged by untrusted C `extern`s trap at runtime on non-zero pointer offsets, dereferences, copies, `ptrToInt`, and null-niche construction.
+- **Transparent Value Unboxing, Pointer Niches & Pure Enum Unboxing**: Non-recursive single-constructor structs (`<= 64B`), `Option a` (`<= 48B`), small non-recursive sum types such as `Result a e` (`2..4` variants, `<= 32B`), and pure nullary enums (`2..256` payload-free variants -> unboxed `{ i32 }`, 4B `noscan` array stride) unbox transparently into SSA registers and flat array/struct slots with zero `gc_alloc` overhead while preserving exact generational GC pointer masks. Two-variant nullary+single-pointer ADTs (`Option T` and custom equivalents) over `String`, `AtomicInt`, `ForeignPtr`, closures, `Cell`/`MutArray`/`ImmArray`/`MVar`/`Chan`/`Task`/`Actor`, or boxed ADTs use a single-word pointer niche with misaligned sentinel `0x1` (keeping `Some(null)` from zeroed slots distinct from `None`, and nested `Option (Option T)` tagged `{ i32, ptr }`). `Ptr` is strictly non-null (`ptrNull`/`ptrIsNull` are removed); `Option Ptr` uses the `NULL` (`0x0`) pointer niche (`ptr` in LLVM IR and C ABI `void*`, where `None` is `NULL` and `Some(p)` is a non-null `Ptr`), so `extern def` C FFI signatures pass and return `Option Ptr` directly. Stable C ABI guarantees apply only to C FFI types (primitives, `Ptr`, `Option Ptr`, `ScopedPtr`, `ForeignPtr`, `String`, `GCHandle`, `CFnPtr`, `extern data`, and 1-field transparent newtypes over them); non-`extern data` Sidra ADTs and `MutArray` use compiler-chosen internal layouts. Use `sys.ffi.ptrFromInt(addr: Int): Option Ptr` for integer-to-pointer conversion and `foreignPtrBorrowed(p: Ptr): ForeignPtr` for unowned foreign views (without a finalizer); under `--contracts=check`, null `Ptr` values forged by untrusted C `extern`s trap at runtime on non-zero pointer offsets, dereferences, copies, `ptrToInt`, and null-niche construction.
 
 ### Concepts & Instances (Typeclasses)
-```geisha
+```sidra
 pub concept Greet a {
     def greet(x: a): String,
     def greetLoud(x: a): String = greet(x) + "!"   // default method (inherited or overridden)
@@ -191,15 +191,15 @@ pub def (Eq k, Hash k) => lookupOr(m: Map k v, key: k, fallback: v): v = ...
 - **Coherence & Orphan Rule**: Duplicate or overlapping instances for the same concept (including overlaps with built-in instances) are rejected at compile time. In library packages, an `instance Concept Type` must be defined in the package that defines either `Concept` or `Type`.
 
 ### Modules & Imports
-- **Path-as-module**: `use pkg.sub.mod.{sym1, sym2 as s2}` loads `pkg/sub/mod.gsa` on demand (no `mod.gsa` required).
+- **Path-as-module**: `use pkg.sub.mod.{sym1, sym2 as s2}` loads `pkg/sub/mod.sdr` on demand (no `mod.sdr` required).
 - `use foo.bar` imports `bar` qualified; `use foo.bar.*` imports all public symbols.
 - Visibility: top-level items are private by default; prefix with `pub` to export (`pub def`, `pub data`, `pub opaque data`, `pub type`, `pub concept`, `pub use`). `instance` declarations are always globally coherent without `pub`.
-- **Opaque types** (`pub opaque data Foo a { ... }`): `opaque` is a contextual modifier between `pub` and `data` (zero new reserved keywords). Exports the type name `Foo` publicly while keeping its constructors and struct fields private to the defining module (outside modules cannot construct, pattern-match constructors, or access `.field`, while inherited concept default methods defined in `Foo`'s module retain lexical access; `geisha doc` prints `pub opaque data Foo a` and `--target js` `.d.ts` emits a branded opaque type `{ readonly __opaque: "..." }` without leaking private constructors/fields).
+- **Opaque types** (`pub opaque data Foo a { ... }`): `opaque` is a contextual modifier between `pub` and `data` (zero new reserved keywords). Exports the type name `Foo` publicly while keeping its constructors and struct fields private to the defining module (outside modules cannot construct, pattern-match constructors, or access `.field`, while inherited concept default methods defined in `Foo`'s module retain lexical access; `sidra doc` prints `pub opaque data Foo a` and `--target js` `.d.ts` emits a branded opaque type `{ readonly __opaque: "..." }` without leaking private constructors/fields).
 
 ### Concurrency & FFI
 - `Send` concept is checked statically by the compiler for closures/values crossing thread boundaries (`std.task`, `std.actor`, `std.sync`).
 - All C ABI boundaries share the single `extern` keyword (zero `@` attributes):
-  - **C import**: `extern [noalloc] ["c_sym"] def fn(x: Int): Ptr` (multiple typed declarations may alias the same symbol such as `"objc_msgSend"`); `ForeignPtr` (and single-constructor transparent newtypes over it, such as `Id a`) auto-borrows as `ScopedPtr` (and transparent newtypes over it, unifying phantom type parameters when both sides carry them) at both `extern` and regular Geisha function call sites with compiler keep-alive (`NoScoped` is enforced on the call's return type so borrowed pointers cannot escape); single-constructor 1-field `data` newtypes (e.g. `data ViewHandle(Ptr)`, `data OSStatus(Int)`) pass transparently across `extern` / `extern ptr` / `extern data` boundaries with zero overhead.
+  - **C import**: `extern [noalloc] ["c_sym"] def fn(x: Int): Ptr` (multiple typed declarations may alias the same symbol such as `"objc_msgSend"`); `ForeignPtr` (and single-constructor transparent newtypes over it, such as `Id a`) auto-borrows as `ScopedPtr` (and transparent newtypes over it, unifying phantom type parameters when both sides carry them) at both `extern` and regular Sidra function call sites with compiler keep-alive (`NoScoped` is enforced on the call's return type so borrowed pointers cannot escape); single-constructor 1-field `data` newtypes (e.g. `data ViewHandle(Ptr)`, `data OSStatus(Int)`) pass transparently across `extern` / `extern ptr` / `extern data` boundaries with zero overhead.
   - **Indirect C function pointer call**: `extern ptr [noalloc] def call_fp(fp: Ptr, ...): Ret` (or typed `fp: CFnPtr ((...) -> Ret)`, which statically checks signature match) invokes parameter 0 with exact C ABI signature.
   - **Pure C ABI export**: `pub extern ["c_sym"] def fn(x: Int): Int = ...` (symmetric with import, distinguished by `= body`; omits trailing `%fvs` closure param and wraps in `gc_host_enter`/`gc_host_leave`).
   - **C ABI value struct**: `pub extern data CGPoint { x: Float, y: Float }` enforces C ABI struct layout & calling convention (ARM64 HFA / SysV AMD64 / Win64 x64 / `sret` / `byval`).
@@ -211,8 +211,8 @@ pub def (Eq k, Hash k) => lookupOr(m: Map k v, key: k, fallback: v): v = ...
 ### Backend Capability Matrix (`native` / `js` / `wasm-gc`)
 | Capability | `native` | `js` | `wasm-gc` |
 |---|---|---|---|
-| `sys.io` stdin (`readLine`, `readStdin`, `readStdinAll`) | Full (`fd 0` via `gs_pipe_read`) | Node.js `fs.readSync` (`node:fs` via `process.getBuiltinModule` on Node >= 22.3 or global `require` in CJS, matching native); throws clear error in browsers/environments without `node:fs` | Rejected at compile time (unsupported stdlib extern `gs_sys_stdin_read` / `gs_pipe_read`) |
-| User `extern "<sym>"` host imports | C ABI / linked `c_sources` / `link_flags` | Unsupported (except handled runtime symbols) | Mapped to Wasm `"env"` host imports: parameters accept scalars, `String`, and `MutArray`/`ImmArray` of scalars/`String` (marshalled into JS as copy-snapshot typed arrays / JS arrays — JS mutations do not write back to Wasm); returns accept `Void`, scalars, and `String` (returning arrays, `Ptr`, ADTs, or closures is rejected at compile time). Companion `.mjs` resolves own properties on `extraImports.env` with `globalThis` fallback (`hasOwnProperty`-guarded, using computed property keys so `"__proto__"` stays wrapped); unsupported stdlib externs, `gs_*`/`gc_*` symbols (except exact-signature runtime whitelist `gs_sys_fd_write`, `gs_fmt_f64`, `gs_sys_time_now_ms`, `gs_sys_time_mono_ms`, `gs_sys_time_mono_ns`, `gs_sys_rand_seed`), `extern ptr`, and conflicting duplicate `extLink` signatures (including `MutArray` vs `ImmArray`) are rejected at compile time |
+| `sys.io` stdin (`readLine`, `readStdin`, `readStdinAll`) | Full (`fd 0` via `sdr_pipe_read`) | Node.js `fs.readSync` (`node:fs` via `process.getBuiltinModule` on Node >= 22.3 or global `require` in CJS, matching native); throws clear error in browsers/environments without `node:fs` | Rejected at compile time (unsupported stdlib extern `sdr_sys_stdin_read` / `sdr_pipe_read`) |
+| User `extern "<sym>"` host imports | C ABI / linked `c_sources` / `link_flags` | Unsupported (except handled runtime symbols) | Mapped to Wasm `"env"` host imports: parameters accept scalars, `String`, and `MutArray`/`ImmArray` of scalars/`String` (marshalled into JS as copy-snapshot typed arrays / JS arrays — JS mutations do not write back to Wasm); returns accept `Void`, scalars, and `String` (returning arrays, `Ptr`, ADTs, or closures is rejected at compile time). Companion `.mjs` resolves own properties on `extraImports.env` with `globalThis` fallback (`hasOwnProperty`-guarded, using computed property keys so `"__proto__"` stays wrapped); unsupported stdlib externs, `sdr_*`/`gc_*` symbols (except exact-signature runtime whitelist `sdr_sys_fd_write`, `sdr_fmt_f64`, `sdr_sys_time_now_ms`, `sdr_sys_time_mono_ms`, `sdr_sys_time_mono_ns`, `sdr_sys_rand_seed`), `extern ptr`, and conflicting duplicate `extLink` signatures (including `MutArray` vs `ImmArray`) are rejected at compile time |
 | `foreignPtrNew` / `foreignPtrBorrowed` finalizers | Full GC C finalizers (`foreignPtrNew`); borrowed non-owning wrapper (`foreignPtrBorrowed`) | `foreignPtrBorrowed` succeeds; `foreignPtrNew` evaluates all args and throws a runtime error for non-null C finalizers | `foreignPtrBorrowed` succeeds; `foreignPtrNew` evaluates all args (preserving side effects) and panics/traps at runtime for non-null C finalizers |
 | Concurrency (`std.sync`, `std.task`, `std.actor`, `parTabulate`) | Full multicore tasks, actors, `MVar`, `Chan`, lock-free `AtomicInt`, `parTabulate`, `numCpu() >= 1` | Single-threaded `AtomicInt` (64-bit cell semantics), `numCpu() == 1`, sequential `parTabulate`; blocking/multicore `__conc*` (`spawn`, `MVar`, `Chan`, `Actor`, `sleepMs`) evaluate args left-to-right and throw a runtime error | Single-threaded `AtomicInt` (i64 GC cell semantics), `numCpu() == 1`, sequential `parTabulate`; all other `__conc*` rejected at compile time |
 
@@ -220,7 +220,7 @@ pub def (Eq k, Hash k) => lookupOr(m: Map k v, key: k, fallback: v): v = ...
 
 ## 5. Standard Library Quick Index
 
-Run `geisha doc <module>` to get exact public signatures before using any module.
+Run `sidra doc <module>` to get exact public signatures before using any module.
 
 ### `std.*`
 - `std.option` — `Option a` (`Some`, `None`), helpers, and `Eq`/`Ord` instances
@@ -245,7 +245,7 @@ Run `geisha doc <module>` to get exact public signatures before using any module
 - `std.rand` — pseudo-random number generation
 - `std.math` — floating-point math (`sin`, `cos`, `acos`, `atan2`, `exp`, `log`, `sqrt`, `tanh`, `pow`, `abs`, `floor`, `ceil`, `fma` and `*F32` variants)
 - `std.generic` — unified structural Generic deriving (`Unit`, `Prod a b`, `Sum a b` (`InL`/`InR`), `Field l a`, `Ctor l a`, `withField`/`fieldName`/`withCtor`/`ctorName` with compile-time `KnownLabel l`, plus `Eq`/`Ord` Generic instances)
-- `std.codec` — format-agnostic `Value`, `DecodeErr`, `Encode`, and first-class `Decoder` combinators (JSON and TOML are external packages `github.com/geisha-lang/json.gsa` and `github.com/geisha-lang/toml.gsa` built on `parsec`)
+- `std.codec` — format-agnostic `Value`, `DecodeErr`, `Encode`, and first-class `Decoder` combinators (JSON and TOML are external packages `github.com/sidra-lang/json.sdr` and `github.com/sidra-lang/toml.sdr` built on `parsec`)
 - `std.sha256` — SHA-256 hashing
 - `std.bench` — microbenchmarking (polymorphic `blackBox`, `blackBoxBarrier`, `BenchConfig`, `BenchStats`, `measure`, `bench`, `benchWith`, `benchGroup`, `formatStatsText`, `formatStatsJson`, `formatStatsJsonInFile`)
 
@@ -262,19 +262,19 @@ Run `geisha doc <module>` to get exact public signatures before using any module
 
 ---
 
-## 6. Package Manifest (`geisha.toml`)
+## 6. Package Manifest (`sidra.toml`)
 
 ```toml
 name = "my_app"
 version = "0.1.0"
-# entry = "src/main.gsa"   # optional; defaults to src/main.gsa or src/<name>.gsa
+# entry = "src/main.sdr"   # optional; defaults to src/main.sdr or src/<name>.sdr
 # src_dir = "src"
-# benches = ["benches/bench_core.gsa"]  # optional; defaults to benches/*.gsa or bench_* in src/
+# benches = ["benches/bench_core.sdr"]  # optional; defaults to benches/*.sdr or bench_* in src/
 
 [deps]
-crema = { git = "github.com/geisha-lang/crema", version = "0.1.0" }
+crema = { git = "github.com/sidra-lang/crema", version = "0.1.0" }
 local_lib = { path = "../local_lib" }
-# `geisha add` may emit `url_encoding = "pct"` on percent-encoded `file://` Git deps to disambiguate them from legacy unencoded v1 `file://` entries.
+# `sidra add` may emit `url_encoding = "pct"` on percent-encoded `file://` Git deps to disambiguate them from legacy unencoded v1 `file://` entries.
 
 [target.native]
 c_sources  = ["native/shim.c"]
@@ -321,5 +321,5 @@ extension_point = "com.apple.keyboard-service"
 principal_class = "MyViewCtrl"   # used when `is_extension = true`
 codesign        = "-"
 ```
-- Local overrides without touching `geisha.toml` or `geisha.lock`: put `[overrides]` or machine-local `[target.macos]` / `[target.ios]` / `[target.native]` settings (e.g. local `codesign` identity) in an untracked `geisha.local.toml`.
+- Local overrides without touching `sidra.toml` or `sidra.lock`: put `[overrides]` or machine-local `[target.macos]` / `[target.ios]` / `[target.native]` settings (e.g. local `codesign` identity) in an untracked `sidra.local.toml`.
 - **Windows (`x86_64-pc-windows-msvc`)**: Native Windows builds use LLVM/Clang + LLD + MSVC UCRT (`make runtime bootstrap && make test` under Git Bash / MSYS2 with `clang`, `llvm-ar`, and GNU `make`), emit `.exe` binaries automatically, link `-lws2_32 -lbcrypt`, and support full UTF-8 paths/argv/env, Win64 C ABI, Winsock2 TCP, Job Object process groups, and `.zip` release bundles (`make dist`).

@@ -1,8 +1,8 @@
 #!/bin/sh
-# End-to-end test suite for the self-hosted Geisha compiler (`geisha.gsa`)
+# End-to-end test suite for the self-hosted Sidra compiler (`sidra.sdr`)
 set -eu
 
-if [ "${GEISHA_TEST_JOBS:-}" != "1" ] && [ "${GEISHA_TEST_SERIAL:-0}" != "1" ]; then
+if [ "${SIDRA_TEST_JOBS:-}" != "1" ] && [ "${SIDRA_TEST_SERIAL:-0}" != "1" ]; then
     _PY="${PYTHON:-}"
     if [ -z "$_PY" ]; then
         if command -v python3 >/dev/null 2>&1 && python3 --version >/dev/null 2>&1; then
@@ -17,9 +17,9 @@ if [ "${GEISHA_TEST_JOBS:-}" != "1" ] && [ "${GEISHA_TEST_SERIAL:-0}" != "1" ]; 
 fi
 
 CC="${CC:-clang}"
-GEISHA_BIN="${GEISHA_BIN:-./build/geisha2}"
-GEISHA_RUNTIME="${GEISHA_RUNTIME:-./build/libgeisha_runtime.a}"
-export GEISHA_RUNTIME
+SIDRA_BIN="${SIDRA_BIN:-./build/sidra2}"
+SIDRA_RUNTIME="${SIDRA_RUNTIME:-./build/libsidra_runtime.a}"
+export SIDRA_RUNTIME
 
 UNAME_S="$(uname -s)"
 UNAME_M="$(uname -m)"
@@ -53,19 +53,19 @@ if [ -z "$PYTHON" ]; then
         PYTHON="python"
     fi
 fi
-export GEISHA_TEST_PYTHON="$PYTHON"
+export SIDRA_TEST_PYTHON="$PYTHON"
 
-TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/geisha_gsa_tests.XXXXXX")"
+TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/sidra_gsa_tests.XXXXXX")"
 if [ "$IS_WIN" = "1" ] && command -v cygpath >/dev/null 2>&1; then
     TMP_DIR="$(cygpath -m "$TMP_DIR")"
 fi
 trap 'rm -rf "$TMP_DIR"' EXIT
 
 # Materialize compiler's locked `parsec`, `json`, and `toml` source dirs for whitebox compiler-`src/` & pkg tests
-"$GEISHA_BIN" fetch >/dev/null
+"$SIDRA_BIN" fetch >/dev/null
 resolve_locked_pkg_src() {
     pkg_name="$1"
-    hash12="$("$PYTHON" - geisha.lock "$pkg_name" << 'PY'
+    hash12="$("$PYTHON" - sidra.lock "$pkg_name" << 'PY'
 import sys
 path, target = sys.argv[1], sys.argv[2]
 cur_name = None
@@ -81,11 +81,11 @@ for line in open(path, encoding="utf-8"):
 PY
 )"
     if [ -z "$hash12" ]; then
-        echo "FAIL [${pkg_name}_lock_resolve]: could not locate $pkg_name sha256 in geisha.lock" >&2
+        echo "FAIL [${pkg_name}_lock_resolve]: could not locate $pkg_name sha256 in sidra.lock" >&2
         exit 1
     fi
     found_src=""
-    for cand in "${GEISHA_HOME:-$HOME/.geisha}"/cache/p/"${pkg_name}"-*"$hash12"/src; do
+    for cand in "${SIDRA_HOME:-$HOME/.sidra}"/cache/p/"${pkg_name}"-*"$hash12"/src; do
         if [ -d "$cand" ]; then
             found_src="$cand"
             break
@@ -122,7 +122,7 @@ assert_eq() {
 }
 
 # 1. ADTs, Struct `.field`, Pattern Guards, Mutual Recursion, and `?` Sugar
-cat > "$TMP_DIR/t1_lang.gsa" << 'EOF'
+cat > "$TMP_DIR/t1_lang.sdr" << 'EOF'
 use std.result.{Result, Ok, Err}
 use std.str.{intToStr, parseInt}
 
@@ -162,11 +162,11 @@ def main() = {
     printLn(classify(p) + "|" + intToStr(s1) + "|" + s2 + "|" + b)
 }
 EOF
-"$GEISHA_BIN" -o "$TMP_DIR/t1_lang" "$TMP_DIR/t1_lang.gsa"
+"$SIDRA_BIN" -o "$TMP_DIR/t1_lang" "$TMP_DIR/t1_lang.sdr"
 assert_eq "adt_field_try_mutual_rec" "diag:14|42|err|even" "$("$TMP_DIR/t1_lang")"
 
 # 2. Open Concepts, Custom Symbolic Operators, Prefix `~`, Bitwise Ops & Int64
-cat > "$TMP_DIR/t2_ops.gsa" << 'EOF'
+cat > "$TMP_DIR/t2_ops.sdr" << 'EOF'
 use std.str.{intToStr, i64ToStr}
 use std.bits.{popCount, trailingZeros}
 
@@ -208,11 +208,11 @@ def main() = {
     )
 }
 EOF
-"$GEISHA_BIN" -o "$TMP_DIR/t2_ops" "$TMP_DIR/t2_ops.gsa"
+"$SIDRA_BIN" -o "$TMP_DIR/t2_ops" "$TMP_DIR/t2_ops.sdr"
 assert_eq "concepts_custom_and_bitwise_ops" "3|1099511628031|68719476735|-1|8|4|34" "$("$TMP_DIR/t2_ops")"
 
 # 3. C `extern` FFI + Float IEEE-754 Bit Intrinsics
-cat > "$TMP_DIR/t3_ffi.gsa" << 'EOF'
+cat > "$TMP_DIR/t3_ffi.sdr" << 'EOF'
 use std.str.{intToStr, floatToHex16, parseFloat}
 use std.result.{Ok, Err}
 
@@ -221,34 +221,34 @@ extern "strlen" def c_strlen(s: String): Int64
 
 def main() = {
     let a = c_abs(-99);
-    let n = i64ToInt(c_strlen("geisha-ffi"));
+    let n = i64ToInt(c_strlen("sidra-ffi"));
     let parsed = match parseFloat("2.5") { Ok(f) -> f * 2.0, Err(_) -> 0.0 };
     printLn(intToStr(a) + "|" + intToStr(n) + "|" + floatToHex16(parsed))
 }
 EOF
-"$GEISHA_BIN" -o "$TMP_DIR/t3_ffi" "$TMP_DIR/t3_ffi.gsa"
-assert_eq "c_extern_ffi_and_floats" "99|10|0x4014000000000000" "$("$TMP_DIR/t3_ffi")"
+"$SIDRA_BIN" -o "$TMP_DIR/t3_ffi" "$TMP_DIR/t3_ffi.sdr"
+assert_eq "c_extern_ffi_and_floats" "99|9|0x4014000000000000" "$("$TMP_DIR/t3_ffi")"
 
 # 4. Multi-file Project Mode (`--src-root`) with `pub use` Re-export
 mkdir -p "$TMP_DIR/proj/math"
-cat > "$TMP_DIR/proj/math/inner.gsa" << 'EOF'
+cat > "$TMP_DIR/proj/math/inner.sdr" << 'EOF'
 pub def triple(x: Int): Int = x * 3
 EOF
-cat > "$TMP_DIR/proj/math.gsa" << 'EOF'
+cat > "$TMP_DIR/proj/math.sdr" << 'EOF'
 pub use proj.math.inner.triple
 pub def addOne(x: Int): Int = x + 1
 EOF
-cat > "$TMP_DIR/proj/main.gsa" << 'EOF'
+cat > "$TMP_DIR/proj/main.sdr" << 'EOF'
 use proj.math.{triple, addOne}
 use std.str.intToStr
 
 def main() = printLn(intToStr(addOne(triple(13))))
 EOF
-"$GEISHA_BIN" --src-root "$TMP_DIR" -o "$TMP_DIR/t4_proj" "$TMP_DIR/proj/main.gsa"
+"$SIDRA_BIN" --src-root "$TMP_DIR" -o "$TMP_DIR/t4_proj" "$TMP_DIR/proj/main.sdr"
 assert_eq "multifile_modules_pub_use" "40" "$("$TMP_DIR/t4_proj")"
 
 # 5. Concurrency (`Task`, `Chan`, `Actor`)
-cat > "$TMP_DIR/t5_conc.gsa" << 'EOF'
+cat > "$TMP_DIR/t5_conc.sdr" << 'EOF'
 use std.task.{spawn, await}
 use std.sync.{chanNew, chanSend, chanRecv}
 use std.actor.{actorSpawn, actorSend, actorCall, actorStop}
@@ -269,18 +269,18 @@ def main() = {
     printLn(intToStr(await(t1)) + "|" + intToStr(cv) + "|" + intToStr(av))
 }
 EOF
-"$GEISHA_BIN" -o "$TMP_DIR/t5_conc" "$TMP_DIR/t5_conc.gsa"
+"$SIDRA_BIN" -o "$TMP_DIR/t5_conc" "$TMP_DIR/t5_conc.sdr"
 assert_eq "concurrency_task_chan_actor" "42|100|15" "$("$TMP_DIR/t5_conc")"
 
 # 6. Negative Compile-Time Check: Non-exhaustive Pattern Match Rejected
-cat > "$TMP_DIR/t6_bad.gsa" << 'EOF'
+cat > "$TMP_DIR/t6_bad.sdr" << 'EOF'
 use std.option.{Option, Some, None}
 def bad(x: Option Int): Int = match x {
     Some(v) -> v,
 }
 def main() = putNumber(bad(None))
 EOF
-if "$GEISHA_BIN" -o "$TMP_DIR/t6_bad" "$TMP_DIR/t6_bad.gsa" >/dev/null 2>&1; then
+if "$SIDRA_BIN" -o "$TMP_DIR/t6_bad" "$TMP_DIR/t6_bad.sdr" >/dev/null 2>&1; then
     echo "FAIL [non_exhaustive_rejected]: compiler unexpectedly accepted non-exhaustive match" >&2
     exit 1
 fi
@@ -288,7 +288,7 @@ echo "PASS [non_exhaustive_rejected]: rejected non-exhaustive match"
 PASS=$((PASS + 1))
 
 # 7. `std.codec`: First-class Decoder Pipelines, `Encode` + `:=`, Tagged ADTs & Path Errors
-cat > "$TMP_DIR/t7_codec.gsa" << 'EOF'
+cat > "$TMP_DIR/t7_codec.sdr" << 'EOF'
 use std.option.{Option, Some, None}
 use std.result.{Result, Ok, Err}
 use std.str.intToStr
@@ -365,11 +365,11 @@ def main() = {
     printLn(rt + "|" + defRes + "|" + actRes + "|" + badRes)
 }
 EOF
-"$GEISHA_BIN" -o "$TMP_DIR/t7_codec" "$TMP_DIR/t7_codec.gsa"
+"$SIDRA_BIN" -o "$TMP_DIR/t7_codec" "$TMP_DIR/t7_codec.sdr"
 assert_eq "codec_pipeline_and_errors" "p1:Linghu:85:Swordsman|Ali:100|move:north|$.items[1]" "$("$TMP_DIR/t7_codec")"
 
 # 8. `sys.fs` (`mkdirAll`/`isDir`/`readDir`), `sys.time`, and `std.rand`
-cat > "$TMP_DIR/t8_sys_rand.gsa" << 'EOF'
+cat > "$TMP_DIR/t8_sys_rand.sdr" << 'EOF'
 use std.result.{Ok, Err}
 use std.list.{listLen, listAny}
 use std.str.intToStr
@@ -406,12 +406,12 @@ def main() = {
     printLn(s)
 }
 EOF
-sed "s|TMP_FS_DIR_PLACEHOLDER|$TMP_DIR/fs_test|g" "$TMP_DIR/t8_sys_rand.gsa" > "$TMP_DIR/t8_sys_rand_run.gsa"
-"$GEISHA_BIN" -o "$TMP_DIR/t8_sys_rand" "$TMP_DIR/t8_sys_rand_run.gsa"
+sed "s|TMP_FS_DIR_PLACEHOLDER|$TMP_DIR/fs_test|g" "$TMP_DIR/t8_sys_rand.sdr" > "$TMP_DIR/t8_sys_rand_run.sdr"
+"$SIDRA_BIN" -o "$TMP_DIR/t8_sys_rand" "$TMP_DIR/t8_sys_rand_run.sdr"
 assert_eq "sys_fs_time_and_std_rand" "1111" "$("$TMP_DIR/t8_sys_rand")"
 
 # 9. `sys.net`: Concurrent Loopback TCP Echo
-cat > "$TMP_DIR/t9_tcp_loopback.gsa" << 'EOF'
+cat > "$TMP_DIR/t9_tcp_loopback.sdr" << 'EOF'
 use std.result.{Ok, Err}
 use std.task.{spawn, await}
 use sys.net.{tcpListen, tcpLocalPort, tcpAccept, tcpConnect, tcpRead, tcpWrite, tcpClose, tcpCloseListener}
@@ -461,11 +461,11 @@ def main() = {
 
 def l_fail(): sys.net.TcpListener = panic("tcpListen failed")
 EOF
-"$GEISHA_BIN" -o "$TMP_DIR/t9_tcp_loopback" "$TMP_DIR/t9_tcp_loopback.gsa"
+"$SIDRA_BIN" -o "$TMP_DIR/t9_tcp_loopback" "$TMP_DIR/t9_tcp_loopback.sdr"
 assert_eq "sys_net_tcp_loopback" "srv-ok|tingfeng!" "$("$TMP_DIR/t9_tcp_loopback")"
 
 # 10. Superclasses (`Functor -> Applicative -> Monad`), Multi-Param Concepts & FunDeps (`MonadState s m | m -> s`), and HKT Kinds
-cat > "$TMP_DIR/t10_mtl.gsa" << 'EOF'
+cat > "$TMP_DIR/t10_mtl.sdr" << 'EOF'
 use std.option.{Option, Some, None}
 use std.str.intToStr
 
@@ -566,11 +566,11 @@ def main() = {
     printLn(intToStr(optVal) + "|" + intToStr(resVal) + "|" + intToStr(finalState) + "|" + intToStr(freeVal))
 }
 EOF
-"$GEISHA_BIN" -o "$TMP_DIR/t10_mtl" "$TMP_DIR/t10_mtl.gsa"
+"$SIDRA_BIN" -o "$TMP_DIR/t10_mtl" "$TMP_DIR/t10_mtl.sdr"
 assert_eq "hkt_superclasses_fundeps_mtl" "16|30|15|7" "$("$TMP_DIR/t10_mtl")"
 
 # 11. Negative Compile-Time Checks: Kind Mismatch & Missing Superclass Instance
-cat > "$TMP_DIR/t8_bad_kind.gsa" << 'EOF'
+cat > "$TMP_DIR/t8_bad_kind.sdr" << 'EOF'
 concept Functor f {
     def fmap(g: a -> b, fa: f a): f b
 }
@@ -579,14 +579,14 @@ instance Functor Int {
 }
 def main() = ()
 EOF
-if "$GEISHA_BIN" -o "$TMP_DIR/t8_bad_kind" "$TMP_DIR/t8_bad_kind.gsa" >/dev/null 2>&1; then
+if "$SIDRA_BIN" -o "$TMP_DIR/t8_bad_kind" "$TMP_DIR/t8_bad_kind.sdr" >/dev/null 2>&1; then
     echo "FAIL [kind_mismatch_rejected]: compiler unexpectedly accepted Functor Int" >&2
     exit 1
 fi
 echo "PASS [kind_mismatch_rejected]: rejected kind mismatch (Functor Int)"
 PASS=$((PASS + 1))
 
-cat > "$TMP_DIR/t8_bad_super.gsa" << 'EOF'
+cat > "$TMP_DIR/t8_bad_super.sdr" << 'EOF'
 concept Functor f {
     def fmap(g: a -> b, fa: f a): f b
 }
@@ -599,7 +599,7 @@ instance Monad Box {
 }
 def main() = ()
 EOF
-if "$GEISHA_BIN" -o "$TMP_DIR/t8_bad_super" "$TMP_DIR/t8_bad_super.gsa" >/dev/null 2>&1; then
+if "$SIDRA_BIN" -o "$TMP_DIR/t8_bad_super" "$TMP_DIR/t8_bad_super.sdr" >/dev/null 2>&1; then
     echo "FAIL [missing_superclass_rejected]: compiler unexpectedly accepted Monad Box without Functor Box" >&2
     exit 1
 fi
@@ -607,11 +607,11 @@ echo "PASS [missing_superclass_rejected]: rejected missing superclass instance"
 PASS=$((PASS + 1))
 
 # 12. Retired `wasm32` target & flag diagnostics (`--target wasm32`, `--strip`, `--slim-runtime`, `[target.wasm32]`)
-cat > "$TMP_DIR/t12_retire.gsa" << 'EOF'
+cat > "$TMP_DIR/t12_retire.sdr" << 'EOF'
 def main(): Void = ()
 EOF
-T12_ERR="$("$GEISHA_BIN" --target wasm32 -o "$TMP_DIR/t12_retire.wasm" "$TMP_DIR/t12_retire.gsa" 2>&1 || true)"
-if "$GEISHA_BIN" --target wasm32 -o "$TMP_DIR/t12_retire.wasm" "$TMP_DIR/t12_retire.gsa" >/dev/null 2>&1; then
+T12_ERR="$("$SIDRA_BIN" --target wasm32 -o "$TMP_DIR/t12_retire.wasm" "$TMP_DIR/t12_retire.sdr" 2>&1 || true)"
+if "$SIDRA_BIN" --target wasm32 -o "$TMP_DIR/t12_retire.wasm" "$TMP_DIR/t12_retire.sdr" >/dev/null 2>&1; then
     echo "FAIL [wasm32_retired_cli]: expected --target wasm32 to fail" >&2
     exit 1
 fi
@@ -620,8 +620,8 @@ if ! printf '%s\n' "$T12_ERR" | grep -q "retired" || ! printf '%s\n' "$T12_ERR" 
     exit 1
 fi
 for bad_flag in --strip --slim-runtime; do
-    F_ERR="$("$GEISHA_BIN" "$bad_flag" "$TMP_DIR/t12_retire.gsa" 2>&1 || true)"
-    if "$GEISHA_BIN" "$bad_flag" "$TMP_DIR/t12_retire.gsa" >/dev/null 2>&1; then
+    F_ERR="$("$SIDRA_BIN" "$bad_flag" "$TMP_DIR/t12_retire.sdr" 2>&1 || true)"
+    if "$SIDRA_BIN" "$bad_flag" "$TMP_DIR/t12_retire.sdr" >/dev/null 2>&1; then
         echo "FAIL [wasm32_retired_flag]: expected $bad_flag to fail" >&2
         exit 1
     fi
@@ -632,74 +632,74 @@ for bad_flag in --strip --slim-runtime; do
 done
 T12_PROJ="$TMP_DIR/t12_retire_proj"
 mkdir -p "$T12_PROJ/src"
-cat > "$T12_PROJ/src/main.gsa" << 'EOF'
+cat > "$T12_PROJ/src/main.sdr" << 'EOF'
 def main(): Void = ()
 EOF
-cat > "$T12_PROJ/geisha.toml" << 'EOF'
+cat > "$T12_PROJ/sidra.toml" << 'EOF'
 name = "t12_retire_proj"
 version = "0.1.0"
 
 [target.wasm32]
 exports = ["main"]
 EOF
-ABS_GEISHA_12="$(cd "$(dirname "$GEISHA_BIN")" && pwd)/$(basename "$GEISHA_BIN")"
-T12_TOML_ERR="$(cd "$T12_PROJ" && "$ABS_GEISHA_12" check 2>&1 || true)"
-if (cd "$T12_PROJ" && "$ABS_GEISHA_12" check >/dev/null 2>&1); then
+ABS_SIDRA_12="$(cd "$(dirname "$SIDRA_BIN")" && pwd)/$(basename "$SIDRA_BIN")"
+T12_TOML_ERR="$(cd "$T12_PROJ" && "$ABS_SIDRA_12" check 2>&1 || true)"
+if (cd "$T12_PROJ" && "$ABS_SIDRA_12" check >/dev/null 2>&1); then
     echo "FAIL [wasm32_retired_toml]: expected [target.wasm32] to be rejected" >&2
     exit 1
 fi
-if ! printf '%s\n' "$T12_TOML_ERR" | grep -q "geisha.toml" || ! printf '%s\n' "$T12_TOML_ERR" | grep -q "retired" || ! printf '%s\n' "$T12_TOML_ERR" | grep -q "wasm-gc"; then
+if ! printf '%s\n' "$T12_TOML_ERR" | grep -q "sidra.toml" || ! printf '%s\n' "$T12_TOML_ERR" | grep -q "retired" || ! printf '%s\n' "$T12_TOML_ERR" | grep -q "wasm-gc"; then
     echo "FAIL [wasm32_retired_toml_msg]: unexpected error: $T12_TOML_ERR" >&2
     exit 1
 fi
-cat > "$T12_PROJ/geisha.toml" << 'EOF'
+cat > "$T12_PROJ/sidra.toml" << 'EOF'
 name = "t12_retire_proj"
 version = "0.1.0"
 EOF
-cat > "$T12_PROJ/geisha.local.toml" << 'EOF'
+cat > "$T12_PROJ/sidra.local.toml" << 'EOF'
 [target.wasm32]
 exports = ["main"]
 EOF
-T12_LOCAL_ERR="$(cd "$T12_PROJ" && "$ABS_GEISHA_12" check 2>&1 || true)"
-if ! printf '%s\n' "$T12_LOCAL_ERR" | grep -q "geisha.local.toml" || ! printf '%s\n' "$T12_LOCAL_ERR" | grep -q "retired"; then
+T12_LOCAL_ERR="$(cd "$T12_PROJ" && "$ABS_SIDRA_12" check 2>&1 || true)"
+if ! printf '%s\n' "$T12_LOCAL_ERR" | grep -q "sidra.local.toml" || ! printf '%s\n' "$T12_LOCAL_ERR" | grep -q "retired"; then
     echo "FAIL [wasm32_retired_local_toml_msg]: unexpected error: $T12_LOCAL_ERR" >&2
     exit 1
 fi
-rm -f "$T12_PROJ/geisha.local.toml"
+rm -f "$T12_PROJ/sidra.local.toml"
 T12_DEP="$TMP_DIR/t12_retire_dep"
 mkdir -p "$T12_DEP/src"
-cat > "$T12_DEP/src/t12_retire_dep.gsa" << 'EOF'
+cat > "$T12_DEP/src/t12_retire_dep.sdr" << 'EOF'
 pub def v(): Int = 1
 EOF
-cat > "$T12_DEP/geisha.toml" << 'EOF'
+cat > "$T12_DEP/sidra.toml" << 'EOF'
 name = "t12_retire_dep"
 version = "0.1.0"
 
 [target.wasm32]
 exports = ["v"]
 EOF
-cat > "$T12_PROJ/geisha.toml" << EOF
+cat > "$T12_PROJ/sidra.toml" << EOF
 name = "t12_retire_proj"
 version = "0.1.0"
 
 [deps]
 bad_dep = { path = "$T12_DEP" }
 EOF
-T12_DEP_ERR="$(cd "$T12_PROJ" && "$ABS_GEISHA_12" check 2>&1 || true)"
+T12_DEP_ERR="$(cd "$T12_PROJ" && "$ABS_SIDRA_12" check 2>&1 || true)"
 if ! printf '%s\n' "$T12_DEP_ERR" | grep -q "t12_retire_dep" || ! printf '%s\n' "$T12_DEP_ERR" | grep -q "bad_dep" || ! printf '%s\n' "$T12_DEP_ERR" | grep -q "retired"; then
     echo "FAIL [wasm32_retired_dep_toml_msg]: unexpected error: $T12_DEP_ERR" >&2
     exit 1
 fi
 for bad_key in "strip = true" "slim_runtime = true"; do
-    cat > "$T12_PROJ/geisha.toml" << EOF
+    cat > "$T12_PROJ/sidra.toml" << EOF
 name = "t12_retire_proj"
 version = "0.1.0"
 
 [target.wasm-gc]
 $bad_key
 EOF
-    TK_ERR="$(cd "$T12_PROJ" && "$ABS_GEISHA_12" check 2>&1 || true)"
-    if (cd "$T12_PROJ" && "$ABS_GEISHA_12" check >/dev/null 2>&1); then
+    TK_ERR="$(cd "$T12_PROJ" && "$ABS_SIDRA_12" check 2>&1 || true)"
+    if (cd "$T12_PROJ" && "$ABS_SIDRA_12" check >/dev/null 2>&1); then
         echo "FAIL [wasm32_retired_toml_key]: expected '$bad_key' to be rejected" >&2
         exit 1
     fi
@@ -712,7 +712,7 @@ echo "PASS [wasm32_retired_diagnostics]: --target wasm32, --strip, --slim-runtim
 PASS=$((PASS + 1))
 
 # 13. Mode-Polymorphic `Send` Closures & Implicit Mode-Lifted ADTs (Positive + 8 Negative Soundness Checks)
-cat > "$TMP_DIR/t13_send_modes_ok.gsa" << 'EOF'
+cat > "$TMP_DIR/t13_send_modes_ok.sdr" << 'EOF'
 use std.option.{Option, Some, None}
 use std.list.listMap
 use std.str.intToStr
@@ -800,13 +800,13 @@ def main() = {
     )
 }
 EOF
-"$GEISHA_BIN" -o "$TMP_DIR/t13_send_modes_ok" "$TMP_DIR/t13_send_modes_ok.gsa"
+"$SIDRA_BIN" -o "$TMP_DIR/t13_send_modes_ok" "$TMP_DIR/t13_send_modes_ok.sdr"
 assert_eq "typed_send_closures_and_mode_adts" "25|2|10|49|100|22|12" "$("$TMP_DIR/t13_send_modes_ok")"
 
 assert_compile_fails() {
     name="$1"
     src_file="$2"
-    if "$GEISHA_BIN" -o "$TMP_DIR/bad_out" "$src_file" >/dev/null 2>&1; then
+    if "$SIDRA_BIN" -o "$TMP_DIR/bad_out" "$src_file" >/dev/null 2>&1; then
         echo "FAIL [$name]: compiler unexpectedly accepted unsound concurrent program" >&2
         exit 1
     fi
@@ -815,7 +815,7 @@ assert_compile_fails() {
 }
 
 # 13a. Higher-order `runAsync(f)` wrapper around `spawn(f)` must reject `!Send` closure
-cat > "$TMP_DIR/t13_bad_hof.gsa" << 'EOF'
+cat > "$TMP_DIR/t13_bad_hof.sdr" << 'EOF'
 use std.task.{Task, spawn, await}
 def runAsync(f: () -> Int): Task Int = spawn(f)
 def main() = {
@@ -824,10 +824,10 @@ def main() = {
     ()
 }
 EOF
-assert_compile_fails "send_reject_higher_order_spawn" "$TMP_DIR/t13_bad_hof.gsa"
+assert_compile_fails "send_reject_higher_order_spawn" "$TMP_DIR/t13_bad_hof.sdr"
 
 # 13b. Sending a closure that captures `Cell` over `Chan` must be rejected
-cat > "$TMP_DIR/t13_bad_chan_fn.gsa" << 'EOF'
+cat > "$TMP_DIR/t13_bad_chan_fn.sdr" << 'EOF'
 use std.sync.{chanNew, chanSend}
 def main() = {
     let c = cellNew(0);
@@ -836,10 +836,10 @@ def main() = {
     ()
 }
 EOF
-assert_compile_fails "send_reject_chan_dirty_closure" "$TMP_DIR/t13_bad_chan_fn.gsa"
+assert_compile_fails "send_reject_chan_dirty_closure" "$TMP_DIR/t13_bad_chan_fn.sdr"
 
 # 13c. Function-bearing ADT (`BoxFn`) holding a dirty closure must be rejected by `spawn`
-cat > "$TMP_DIR/t13_bad_adt_fn.gsa" << 'EOF'
+cat > "$TMP_DIR/t13_bad_adt_fn.sdr" << 'EOF'
 use std.task.{spawn, await}
 data BoxFn { MkBox(() -> Int) }
 def runBox(b: BoxFn): Int = match b { MkBox(f) -> f() }
@@ -850,10 +850,10 @@ def main() = {
     ()
 }
 EOF
-assert_compile_fails "send_reject_dirty_mode_adt" "$TMP_DIR/t13_bad_adt_fn.gsa"
+assert_compile_fails "send_reject_dirty_mode_adt" "$TMP_DIR/t13_bad_adt_fn.sdr"
 
 # 13d. Conditional capture (`makeGetter`) instantiated with `Cell` must be rejected by `spawn`
-cat > "$TMP_DIR/t13_bad_cond_cap.gsa" << 'EOF'
+cat > "$TMP_DIR/t13_bad_cond_cap.sdr" << 'EOF'
 use std.task.{spawn, await}
 def makeGetter(x: a): () -> a = () -> x
 def main() = {
@@ -863,10 +863,10 @@ def main() = {
     ()
 }
 EOF
-assert_compile_fails "send_reject_conditional_capture_cell" "$TMP_DIR/t13_bad_cond_cap.gsa"
+assert_compile_fails "send_reject_conditional_capture_cell" "$TMP_DIR/t13_bad_cond_cap.sdr"
 
 # 13e. Returning a closure that captures a thread-local `Cell` out of `spawn` must be rejected
-cat > "$TMP_DIR/t13_bad_return_cls.gsa" << 'EOF'
+cat > "$TMP_DIR/t13_bad_return_cls.sdr" << 'EOF'
 use std.task.{spawn, await}
 def main() = {
     let f = await(spawn(() -> {
@@ -877,10 +877,10 @@ def main() = {
     ()
 }
 EOF
-assert_compile_fails "send_reject_returning_local_closure_from_spawn" "$TMP_DIR/t13_bad_return_cls.gsa"
+assert_compile_fails "send_reject_returning_local_closure_from_spawn" "$TMP_DIR/t13_bad_return_cls.sdr"
 
 # 13f. HKT `State` tainted via `Functor.fmap` with a dirty closure must be rejected by `spawn`
-cat > "$TMP_DIR/t13_bad_hkt_state.gsa" << 'EOF'
+cat > "$TMP_DIR/t13_bad_hkt_state.sdr" << 'EOF'
 use std.control.{Functor, fmap}
 use std.task.{spawn, await}
 data State s a { MkState(s -> (a, s)) }
@@ -899,10 +899,10 @@ def main() = {
     ()
 }
 EOF
-assert_compile_fails "send_reject_tainted_hkt_state" "$TMP_DIR/t13_bad_hkt_state.gsa"
+assert_compile_fails "send_reject_tainted_hkt_state" "$TMP_DIR/t13_bad_hkt_state.sdr"
 
 # 13g. Forward/mutually-recursive top-level function touching `!Send` global passed to `runAsync`
-cat > "$TMP_DIR/t13_bad_global_mutrec.gsa" << 'EOF'
+cat > "$TMP_DIR/t13_bad_global_mutrec.sdr" << 'EOF'
 use std.task.{Task, spawn, await}
 def runAsync(f: () -> Int): Task Int = spawn(f)
 def stepA(): Int = stepB()
@@ -913,10 +913,10 @@ def main() = {
     ()
 }
 EOF
-assert_compile_fails "send_reject_mutrec_global_cell_via_hof" "$TMP_DIR/t13_bad_global_mutrec.gsa"
+assert_compile_fails "send_reject_mutrec_global_cell_via_hof" "$TMP_DIR/t13_bad_global_mutrec.sdr"
 
 # 13h. `parMap` callback capturing `Cell` must be rejected
-cat > "$TMP_DIR/t13_bad_parmap.gsa" << 'EOF'
+cat > "$TMP_DIR/t13_bad_parmap.sdr" << 'EOF'
 use std.task.parMap
 def main() = {
     let c = cellNew(0);
@@ -924,10 +924,10 @@ def main() = {
     ()
 }
 EOF
-assert_compile_fails "send_reject_parmap_dirty_callback" "$TMP_DIR/t13_bad_parmap.gsa"
+assert_compile_fails "send_reject_parmap_dirty_callback" "$TMP_DIR/t13_bad_parmap.sdr"
 
 # 14. Generational GC Stress Test: Old->Young Write Barriers (Cell & MutArray), Large Object Munmap, and Multicore STW + FFI
-cat > "$TMP_DIR/t14_gc_gen.gsa" << 'EOF'
+cat > "$TMP_DIR/t14_gc_gen.sdr" << 'EOF'
 use std.str.intToStr
 use std.task.{spawn, await}
 
@@ -1009,18 +1009,18 @@ def main() = {
     printLn(intToStr(treeOk) + "|" + cellOk + "|" + arrOk + "|" + intToStr(sumWorkers) + "|" + genOk)
 }
 EOF
-"$GEISHA_BIN" -o "$TMP_DIR/t14_gc_gen" "$TMP_DIR/t14_gc_gen.gsa"
-assert_eq "generational_gc_write_barrier_and_reclaim" "4096|y-39900|y-39900|87780|gen-ok" "$(GEISHA_GC_HEAP_WORDS=32768 "$TMP_DIR/t14_gc_gen")"
+"$SIDRA_BIN" -o "$TMP_DIR/t14_gc_gen" "$TMP_DIR/t14_gc_gen.sdr"
+assert_eq "generational_gc_write_barrier_and_reclaim" "4096|y-39900|y-39900|87780|gen-ok" "$(SIDRA_GC_HEAP_WORDS=32768 "$TMP_DIR/t14_gc_gen")"
 
-# 15. Removed legacy `-L` / `--lib-path` flags must be rejected with clear guidance (use `geisha.toml` or `--pkg`)
-cat > "$TMP_DIR/t15_removed_lib.gsa" << 'EOF'
+# 15. Removed legacy `-L` / `--lib-path` flags must be rejected with clear guidance (use `sidra.toml` or `--pkg`)
+cat > "$TMP_DIR/t15_removed_lib.sdr" << 'EOF'
 def main(): Void = ()
 EOF
-if "$GEISHA_BIN" -L "$TMP_DIR" check "$TMP_DIR/t15_removed_lib.gsa" >/dev/null 2>&1; then
+if "$SIDRA_BIN" -L "$TMP_DIR" check "$TMP_DIR/t15_removed_lib.sdr" >/dev/null 2>&1; then
     echo "FAIL [removed_lib_path_short]: expected -L to be rejected" >&2
     exit 1
 fi
-if "$GEISHA_BIN" --lib-path "$TMP_DIR" check "$TMP_DIR/t15_removed_lib.gsa" >/dev/null 2>&1; then
+if "$SIDRA_BIN" --lib-path "$TMP_DIR" check "$TMP_DIR/t15_removed_lib.sdr" >/dev/null 2>&1; then
     echo "FAIL [removed_lib_path_long]: expected --lib-path to be rejected" >&2
     exit 1
 fi
@@ -1028,7 +1028,7 @@ echo "PASS [removed_lib_path_rejected]: -L and --lib-path rejected cleanly"
 PASS=$((PASS + 1))
 
 # 16. Standard library `std.sha256` (NIST FIPS 180-4 vectors) & external `toml` v1.0 + `std.codec` roundtrip
-cat > "$TMP_DIR/t16_sha256.gsa" << 'EOF'
+cat > "$TMP_DIR/t16_sha256.sdr" << 'EOF'
 use std.sha256.{sha256New, sha256Update, sha256FinishHex, sha256Hex}
 
 def main(): Void = {
@@ -1048,10 +1048,10 @@ def main(): Void = {
     printLn(if (shaOk) "sha-ok" else "sha-bad")
 }
 EOF
-"$GEISHA_BIN" -o "$TMP_DIR/t16_sha256" "$TMP_DIR/t16_sha256.gsa"
+"$SIDRA_BIN" -o "$TMP_DIR/t16_sha256" "$TMP_DIR/t16_sha256.sdr"
 assert_eq "stdlib_sha256_vectors" "sha-ok" "$("$TMP_DIR/t16_sha256")"
 
-cat > "$TMP_DIR/t16_toml_codec.gsa" << 'EOF'
+cat > "$TMP_DIR/t16_toml_codec.sdr" << 'EOF'
 use std.result.{Ok, Err}
 use toml.{parse, stringify, decodeString}
 use std.codec.{succeed, (|>), req, at, str, int, bool, list, map, formatErr}
@@ -1069,14 +1069,14 @@ data ManifestSample {
 }
 
 def main(): Void = {
-    let doc = "# Sample TOML v1.0\nname = \"crema\"\nport = 0x1f_90\n\n[deps]\n\"github.com/geisha-lang/codec\" = { git = 'github.com/geisha-lang/codec', version = \"0.2.0\" }\n\n[target.native]\nowns_main = true\nexports = [\n  \"crema_init\", # inline comment\n  \"crema_step\",\n]\n\n[[pkg]]\nname = \"codec\"\nsha256 = \"9f86d081\"\n";
+    let doc = "# Sample TOML v1.0\nname = \"crema\"\nport = 0x1f_90\n\n[deps]\n\"github.com/sidra-lang/codec\" = { git = 'github.com/sidra-lang/codec', version = \"0.2.0\" }\n\n[target.native]\nowns_main = true\nexports = [\n  \"crema_init\", # inline comment\n  \"crema_step\",\n]\n\n[[pkg]]\nname = \"codec\"\nsha256 = \"9f86d081\"\n";
 
     let dec = succeed((nm) -> (pt) -> (du) -> (om) -> (ex) -> (ls) -> MkManifestSample {
         msName: nm, msPort: pt, msDepUrl: du, msOwnsMain: om, msExports: ex, msLockSha: ls
     })
         |> req("name", str)
         |> req("port", int)
-        |> req("deps", at("github.com/geisha-lang/codec", at("git", str)))
+        |> req("deps", at("github.com/sidra-lang/codec", at("git", str)))
         |> req("target", at("native", at("owns_main", bool)))
         |> req("target", at("native", at("exports", list(str))))
         |> req("pkg", map((xs) -> match xs { Cons(h, _) -> h, Nil -> "" }, list(at("sha256", str))));
@@ -1098,23 +1098,23 @@ def main(): Void = {
     }
 }
 EOF
-"$GEISHA_BIN" --pkg "toml=$TOML_PKG_SRC" --pkg "parsec=$PARSEC_PKG_SRC" --dep "toml:parsec=parsec" -o "$TMP_DIR/t16_toml_codec" "$TMP_DIR/t16_toml_codec.gsa"
-assert_eq "pkg_toml_codec_roundtrip" "crema|8080|github.com/geisha-lang/codec|9f86d081" "$("$TMP_DIR/t16_toml_codec")"
+"$SIDRA_BIN" --pkg "toml=$TOML_PKG_SRC" --pkg "parsec=$PARSEC_PKG_SRC" --dep "toml:parsec=parsec" -o "$TMP_DIR/t16_toml_codec" "$TMP_DIR/t16_toml_codec.sdr"
+assert_eq "pkg_toml_codec_roundtrip" "crema|8080|github.com/sidra-lang/codec|9f86d081" "$("$TMP_DIR/t16_toml_codec")"
 
-# 17. `mod`-free demand-driven module loader + sibling umbrella (`stage.gsa` + `stage/ik.gsa`) + module aliasing + dead-file skip
+# 17. `mod`-free demand-driven module loader + sibling umbrella (`stage.sdr` + `stage/ik.sdr`) + module aliasing + dead-file skip
 mkdir -p "$TMP_DIR/modfree/src/stage"
-cat > "$TMP_DIR/modfree/src/stage/ik.gsa" << 'EOF'
+cat > "$TMP_DIR/modfree/src/stage/ik.sdr" << 'EOF'
 pub def solveReach(a: Int, b: Int): Int = a + b
 EOF
-cat > "$TMP_DIR/modfree/src/stage.gsa" << 'EOF'
+cat > "$TMP_DIR/modfree/src/stage.sdr" << 'EOF'
 pub use stage.ik.*
 pub def stageScale(v: Int): Int = v * 3
 EOF
 # Unreferenced broken file must NOT be loaded under demand-driven `use` resolution!
-cat > "$TMP_DIR/modfree/src/unused_dead.gsa" << 'EOF'
+cat > "$TMP_DIR/modfree/src/unused_dead.sdr" << 'EOF'
 this file has intentional syntax errors and is never imported! @@@
 EOF
-cat > "$TMP_DIR/modfree/src/main.gsa" << 'EOF'
+cat > "$TMP_DIR/modfree/src/main.sdr" << 'EOF'
 use stage.{solveReach, stageScale}
 use stage.ik as ikMod
 
@@ -1123,42 +1123,42 @@ def main(): Void = {
     printLn("modfree:" + std.str.intToStr(v))
 }
 EOF
-"$GEISHA_BIN" --src-root "$TMP_DIR/modfree/src" -o "$TMP_DIR/t17_modfree" "$TMP_DIR/modfree/src/main.gsa"
+"$SIDRA_BIN" --src-root "$TMP_DIR/modfree/src" -o "$TMP_DIR/t17_modfree" "$TMP_DIR/modfree/src/main.sdr"
 assert_eq "mod_free_demand_loader_and_sibling_umbrella" "modfree:33" "$("$TMP_DIR/t17_modfree")"
 
-# 18. Decentralized Package Manager (`geisha init/add/fetch/build/run/test`, MVS, static Git index, C host, lockfile tamper check, overrides & Orphan Rule)
-SAVED_T18_GEISHA_HOME="${GEISHA_HOME:-}"
-SAVED_T18_GEISHA_INDEX="${GEISHA_INDEX:-}"
-export GEISHA_HOME="$TMP_DIR/ghome"
-export GEISHA_INDEX="$TMP_DIR/pkg_index.git"
+# 18. Decentralized Package Manager (`sidra init/add/fetch/build/run/test`, MVS, static Git index, C host, lockfile tamper check, overrides & Orphan Rule)
+SAVED_T18_SIDRA_HOME="${SIDRA_HOME:-}"
+SAVED_T18_SIDRA_INDEX="${SIDRA_INDEX:-}"
+export SIDRA_HOME="$TMP_DIR/ghome"
+export SIDRA_INDEX="$TMP_DIR/pkg_index.git"
 
 # 18a. Create Git repo `core_math` with tags `v0.1.0` (scale=10) and `v0.2.0` (scale=100)
 mkdir -p "$TMP_DIR/repos/core_math_work/src"
-cat > "$TMP_DIR/repos/core_math_work/geisha.toml" << 'EOF'
+cat > "$TMP_DIR/repos/core_math_work/sidra.toml" << 'EOF'
 name = "core_math"
 version = "0.1.0"
 EOF
-cat > "$TMP_DIR/repos/core_math_work/src/vec.gsa" << 'EOF'
+cat > "$TMP_DIR/repos/core_math_work/src/vec.sdr" << 'EOF'
 pub data Vec2 {
     MkVec2 { vx: Int, vy: Int },
 }
 pub def scaleSum(v: Vec2): Int = (v.vx + v.vy) * 10
 EOF
-cat > "$TMP_DIR/repos/core_math_work/src/core_math.gsa" << 'EOF'
+cat > "$TMP_DIR/repos/core_math_work/src/core_math.sdr" << 'EOF'
 pub use core_math.vec.*
 EOF
 git -C "$TMP_DIR/repos/core_math_work" init -q
-git -C "$TMP_DIR/repos/core_math_work" config user.email "test@geisha.local"
-git -C "$TMP_DIR/repos/core_math_work" config user.name "Geisha Test"
+git -C "$TMP_DIR/repos/core_math_work" config user.email "test@sidra.local"
+git -C "$TMP_DIR/repos/core_math_work" config user.name "Sidra Test"
 git -C "$TMP_DIR/repos/core_math_work" add .
 git -C "$TMP_DIR/repos/core_math_work" commit -q -m "release v0.1.0"
 git -C "$TMP_DIR/repos/core_math_work" tag v0.1.0
 
-cat > "$TMP_DIR/repos/core_math_work/geisha.toml" << 'EOF'
+cat > "$TMP_DIR/repos/core_math_work/sidra.toml" << 'EOF'
 name = "core_math"
 version = "0.2.0"
 EOF
-cat > "$TMP_DIR/repos/core_math_work/src/vec.gsa" << 'EOF'
+cat > "$TMP_DIR/repos/core_math_work/src/vec.sdr" << 'EOF'
 pub data Vec2 {
     MkVec2 { vx: Int, vy: Int },
 }
@@ -1169,9 +1169,9 @@ git -C "$TMP_DIR/repos/core_math_work" commit -q -m "release v0.2.0"
 git -C "$TMP_DIR/repos/core_math_work" tag v0.2.0
 git clone --bare -q "$TMP_DIR/repos/core_math_work" "$TMP_DIR/repos/core_math.git"
 
-# 18b. Create Git repo `ui_kit` depending on `core_math` 0.2.0 + custom C `main()` host + exported Geisha callback!
+# 18b. Create Git repo `ui_kit` depending on `core_math` 0.2.0 + custom C `main()` host + exported Sidra callback!
 mkdir -p "$TMP_DIR/repos/ui_kit_work/src" "$TMP_DIR/repos/ui_kit_work/host"
-cat > "$TMP_DIR/repos/ui_kit_work/geisha.toml" << EOF
+cat > "$TMP_DIR/repos/ui_kit_work/sidra.toml" << EOF
 name = "ui_kit"
 version = "0.1.0"
 
@@ -1182,9 +1182,9 @@ core_math = { git = "${FILE_URL_PREFIX}$TMP_DIR/repos/core_math.git", version = 
 c_sources = ["host/bridge.c"]
 exports = ["ui_render_frame"]
 owns_main = true
-boot_symbol = "__geisha_ui_boot"
+boot_symbol = "__sidra_ui_boot"
 EOF
-cat > "$TMP_DIR/repos/ui_kit_work/src/widget.gsa" << 'EOF'
+cat > "$TMP_DIR/repos/ui_kit_work/src/widget.sdr" << 'EOF'
 use core_math.{MkVec2, scaleSum}
 pub def computeLayout(n: Int): Int = scaleSum(MkVec2 { vx: n, vy: 0 })
 EOF
@@ -1193,28 +1193,28 @@ cat > "$TMP_DIR/repos/ui_kit_work/host/bridge.c" << 'EOF'
 #include <stdint.h>
 extern void gc_init_with_stack(int64_t heap_words, void *stack_anchor);
 extern void gc_enable_generational(void);
-extern void __geisha_ui_boot(void);
+extern void __sidra_ui_boot(void);
 extern int32_t ui_render_frame(int32_t input, void *fv);
 
 int main(void) {
     int64_t anchor = 0;
     gc_init_with_stack(65536, &anchor);
     gc_enable_generational();
-    __geisha_ui_boot();
+    __sidra_ui_boot();
     int32_t out = ui_render_frame(7, (void *)0);
     printf("native-host:%d\n", out);
     return 0;
 }
 EOF
 git -C "$TMP_DIR/repos/ui_kit_work" init -q
-git -C "$TMP_DIR/repos/ui_kit_work" config user.email "test@geisha.local"
-git -C "$TMP_DIR/repos/ui_kit_work" config user.name "Geisha Test"
+git -C "$TMP_DIR/repos/ui_kit_work" config user.email "test@sidra.local"
+git -C "$TMP_DIR/repos/ui_kit_work" config user.name "Sidra Test"
 git -C "$TMP_DIR/repos/ui_kit_work" add .
 git -C "$TMP_DIR/repos/ui_kit_work" commit -q -m "release v0.1.0"
 git -C "$TMP_DIR/repos/ui_kit_work" tag v0.1.0
 git clone --bare -q "$TMP_DIR/repos/ui_kit_work" "$TMP_DIR/repos/ui_kit.git"
 
-# 18c. Create Static Git Index repo (`$GEISHA_INDEX`)
+# 18c. Create Static Git Index repo (`$SIDRA_INDEX`)
 mkdir -p "$TMP_DIR/repos/index_work/packages/c" "$TMP_DIR/repos/index_work/packages/u"
 cat > "$TMP_DIR/repos/index_work/packages/c/core_math.toml" << EOF
 git = "${FILE_URL_PREFIX}$TMP_DIR/repos/core_math.git"
@@ -1223,24 +1223,24 @@ cat > "$TMP_DIR/repos/index_work/packages/u/ui_kit.toml" << EOF
 git = "${FILE_URL_PREFIX}$TMP_DIR/repos/ui_kit.git"
 EOF
 git -C "$TMP_DIR/repos/index_work" init -q
-git -C "$TMP_DIR/repos/index_work" config user.email "test@geisha.local"
-git -C "$TMP_DIR/repos/index_work" config user.name "Geisha Test"
+git -C "$TMP_DIR/repos/index_work" config user.email "test@sidra.local"
+git -C "$TMP_DIR/repos/index_work" config user.name "Sidra Test"
 git -C "$TMP_DIR/repos/index_work" add .
 git -C "$TMP_DIR/repos/index_work" commit -q -m "init static index"
-git clone --bare -q "$TMP_DIR/repos/index_work" "$GEISHA_INDEX"
+git clone --bare -q "$TMP_DIR/repos/index_work" "$SIDRA_INDEX"
 
-# 18d. Scaffold `demo_app` with `geisha init`, add `core_math@0.1.0` + `ui_kit` (MVS upgrades `core_math` to `0.2.0`!)
-ABS_GEISHA="$(cd "$(dirname "$GEISHA_BIN")" && pwd)/$(basename "$GEISHA_BIN")"
-ABS_RUNTIME="$(cd "$(dirname "$GEISHA_RUNTIME")" && pwd)/$(basename "$GEISHA_RUNTIME")"
-export GEISHA_RUNTIME="$ABS_RUNTIME"
+# 18d. Scaffold `demo_app` with `sidra init`, add `core_math@0.1.0` + `ui_kit` (MVS upgrades `core_math` to `0.2.0`!)
+ABS_SIDRA="$(cd "$(dirname "$SIDRA_BIN")" && pwd)/$(basename "$SIDRA_BIN")"
+ABS_RUNTIME="$(cd "$(dirname "$SIDRA_RUNTIME")" && pwd)/$(basename "$SIDRA_RUNTIME")"
+export SIDRA_RUNTIME="$ABS_RUNTIME"
 
-"$ABS_GEISHA" init "$TMP_DIR/demo_app" >/dev/null
+"$ABS_SIDRA" init "$TMP_DIR/demo_app" >/dev/null
 (
     cd "$TMP_DIR/demo_app"
-    "$ABS_GEISHA" add core_math --version 0.1.0 >/dev/null
-    "$ABS_GEISHA" add ui_kit >/dev/null
+    "$ABS_SIDRA" add core_math --version 0.1.0 >/dev/null
+    "$ABS_SIDRA" add ui_kit >/dev/null
 )
-cat > "$TMP_DIR/demo_app/src/main.gsa" << 'EOF'
+cat > "$TMP_DIR/demo_app/src/main.sdr" << 'EOF'
 use core_math.{MkVec2, scaleSum}
 use ui_kit.widget.computeLayout
 
@@ -1252,61 +1252,61 @@ pub def ui_render_frame(n: Int): Int =
     computeLayout(n) + scaleSum(MkVec2 { vx: 0, vy: 1 }) + cellGet(bootBias)
 EOF
 
-APP_OUT="$(cd "$TMP_DIR/demo_app" && "$ABS_GEISHA" run)"
+APP_OUT="$(cd "$TMP_DIR/demo_app" && "$ABS_SIDRA" run)"
 assert_eq "pkg_mvs_upgrade_and_native_host" "native-host:805" "$APP_OUT"
 
-# 18e. Delete ALL Git remotes & bare git DBs — verify 100% offline build from content-addressed cache + `geisha.lock`!
-rm -rf "$TMP_DIR/repos" "$GEISHA_HOME/git" "$TMP_DIR/demo_app/build"
-OFFLINE_OUT="$(cd "$TMP_DIR/demo_app" && "$ABS_GEISHA" run)"
+# 18e. Delete ALL Git remotes & bare git DBs — verify 100% offline build from content-addressed cache + `sidra.lock`!
+rm -rf "$TMP_DIR/repos" "$SIDRA_HOME/git" "$TMP_DIR/demo_app/build"
+OFFLINE_OUT="$(cd "$TMP_DIR/demo_app" && "$ABS_SIDRA" run)"
 assert_eq "pkg_offline_content_addressed_build" "native-host:805" "$OFFLINE_OUT"
 
 # 18f. Tamper 1 file inside content-addressed cache -> must fail SHA-256 integrity check!
-CACHED_VEC="$(find "$GEISHA_HOME/cache/p" -path "*0_2_0*" -name "vec.gsa" | head -n 1)"
-cp "$CACHED_VEC" "$TMP_DIR/vec.gsa.bak"
+CACHED_VEC="$(find "$SIDRA_HOME/cache/p" -path "*0_2_0*" -name "vec.sdr" | head -n 1)"
+cp "$CACHED_VEC" "$TMP_DIR/vec.sdr.bak"
 printf "\n// tampered\n" >> "$CACHED_VEC"
 rm -rf "$TMP_DIR/demo_app/build"
-if (cd "$TMP_DIR/demo_app" && "$ABS_GEISHA" build >/dev/null 2>&1); then
+if (cd "$TMP_DIR/demo_app" && "$ABS_SIDRA" build >/dev/null 2>&1); then
     echo "FAIL [pkg_lockfile_tamper_rejected]: tampered cache was accepted!" >&2
     exit 1
 fi
-echo "PASS [pkg_lockfile_tamper_rejected]: rejected tampered cache via geisha.lock sha256"
+echo "PASS [pkg_lockfile_tamper_rejected]: rejected tampered cache via sidra.lock sha256"
 PASS=$((PASS + 1))
-mv "$TMP_DIR/vec.gsa.bak" "$CACHED_VEC"
+mv "$TMP_DIR/vec.sdr.bak" "$CACHED_VEC"
 
-# 18g. Local development override via `geisha.local.toml` (`[overrides]`) without modifying `geisha.lock`!
+# 18g. Local development override via `sidra.local.toml` (`[overrides]`) without modifying `sidra.lock`!
 mkdir -p "$TMP_DIR/local_math/src"
-cat > "$TMP_DIR/local_math/geisha.toml" << 'EOF'
+cat > "$TMP_DIR/local_math/sidra.toml" << 'EOF'
 name = "core_math"
 version = "0.3.0-dev"
 EOF
-cat > "$TMP_DIR/local_math/src/vec.gsa" << 'EOF'
+cat > "$TMP_DIR/local_math/src/vec.sdr" << 'EOF'
 pub data Vec2 {
     MkVec2 { vx: Int, vy: Int },
 }
 pub def scaleSum(v: Vec2): Int = (v.vx + v.vy) * 1000
 EOF
-cat > "$TMP_DIR/local_math/src/core_math.gsa" << 'EOF'
+cat > "$TMP_DIR/local_math/src/core_math.sdr" << 'EOF'
 pub use core_math.vec.*
 EOF
-LOCK_BEFORE="$(cat "$TMP_DIR/demo_app/geisha.lock")"
-cat > "$TMP_DIR/demo_app/geisha.local.toml" << EOF
+LOCK_BEFORE="$(cat "$TMP_DIR/demo_app/sidra.lock")"
+cat > "$TMP_DIR/demo_app/sidra.local.toml" << EOF
 [overrides]
 core_math = { path = "$TMP_DIR/local_math" }
 EOF
-OVERRIDE_OUT="$(cd "$TMP_DIR/demo_app" && "$ABS_GEISHA" run)"
-LOCK_AFTER="$(cat "$TMP_DIR/demo_app/geisha.lock")"
+OVERRIDE_OUT="$(cd "$TMP_DIR/demo_app" && "$ABS_SIDRA" run)"
+LOCK_AFTER="$(cat "$TMP_DIR/demo_app/sidra.lock")"
 assert_eq "pkg_local_toml_override" "native-host:8005" "$OVERRIDE_OUT"
 assert_eq "pkg_local_override_preserves_lockfile" "$LOCK_BEFORE" "$LOCK_AFTER"
-rm -f "$TMP_DIR/demo_app/geisha.local.toml"
+rm -f "$TMP_DIR/demo_app/sidra.local.toml"
 
-# 18h. `geisha init --lib` + `geisha test`
-"$ABS_GEISHA" init --lib "$TMP_DIR/sample_lib" >/dev/null
-LIB_TEST_OUT="$(cd "$TMP_DIR/sample_lib" && "$ABS_GEISHA" test | tail -n 1)"
+# 18h. `sidra init --lib` + `sidra test`
+"$ABS_SIDRA" init --lib "$TMP_DIR/sample_lib" >/dev/null
+LIB_TEST_OUT="$(cd "$TMP_DIR/sample_lib" && "$ABS_SIDRA" test | tail -n 1)"
 assert_eq "pkg_init_lib_and_test" "All 1 test target(s) passed." "$LIB_TEST_OUT"
 
 # 18i. Hermetic phantom dependency rejection (`demo_app` drops `core_math` from `[deps]` while `ui_kit` still depends on it)
-(cd "$TMP_DIR/demo_app" && "$ABS_GEISHA" remove core_math >/dev/null)
-if (cd "$TMP_DIR/demo_app" && "$ABS_GEISHA" build >/dev/null 2>&1); then
+(cd "$TMP_DIR/demo_app" && "$ABS_SIDRA" remove core_math >/dev/null)
+if (cd "$TMP_DIR/demo_app" && "$ABS_SIDRA" build >/dev/null 2>&1); then
     echo "FAIL [pkg_phantom_dep_rejected]: undeclared transitive import was accepted!" >&2
     exit 1
 fi
@@ -1315,7 +1315,7 @@ PASS=$((PASS + 1))
 
 # 18j. Cross-package Orphan Instance Rule rejection
 mkdir -p "$TMP_DIR/rogue_lib/src" "$TMP_DIR/orphan_app/src"
-cat > "$TMP_DIR/rogue_lib/src/bad.gsa" << 'EOF'
+cat > "$TMP_DIR/rogue_lib/src/bad.sdr" << 'EOF'
 use std.codec.{Encode, VInt}
 use core_math.Vec2
 
@@ -1325,34 +1325,34 @@ instance Encode Vec2 {
 }
 pub def touch(): Int = 1
 EOF
-cat > "$TMP_DIR/orphan_app/src/main.gsa" << 'EOF'
+cat > "$TMP_DIR/orphan_app/src/main.sdr" << 'EOF'
 use rogue_lib.bad.touch
 def main(): Void = printLn(std.str.intToStr(touch()))
 EOF
-if "$ABS_GEISHA" --src-root "$TMP_DIR/orphan_app/src" \
+if "$ABS_SIDRA" --src-root "$TMP_DIR/orphan_app/src" \
     --pkg "core_math=$TMP_DIR/local_math/src" \
     --pkg "rogue_lib=$TMP_DIR/rogue_lib/src" \
     --dep "rogue_lib:core_math=core_math" \
-    -o "$TMP_DIR/orphan_bin" "$TMP_DIR/orphan_app/src/main.gsa" 2>/dev/null; then
+    -o "$TMP_DIR/orphan_bin" "$TMP_DIR/orphan_app/src/main.sdr" 2>/dev/null; then
     echo "FAIL [pkg_orphan_instance_rejected]: foreign orphan instance was accepted!" >&2
     exit 1
 fi
 echo "PASS [pkg_orphan_instance_rejected]: rejected cross-package orphan instance"
 PASS=$((PASS + 1))
 
-if [ -n "$SAVED_T18_GEISHA_HOME" ]; then
-    export GEISHA_HOME="$SAVED_T18_GEISHA_HOME"
+if [ -n "$SAVED_T18_SIDRA_HOME" ]; then
+    export SIDRA_HOME="$SAVED_T18_SIDRA_HOME"
 else
-    unset GEISHA_HOME
+    unset SIDRA_HOME
 fi
-if [ -n "$SAVED_T18_GEISHA_INDEX" ]; then
-    export GEISHA_INDEX="$SAVED_T18_GEISHA_INDEX"
+if [ -n "$SAVED_T18_SIDRA_INDEX" ]; then
+    export SIDRA_INDEX="$SAVED_T18_SIDRA_INDEX"
 else
-    unset GEISHA_INDEX
+    unset SIDRA_INDEX
 fi
 
 # 19. Zero-Copy Binary `Ptr` Read/Write + `f32ToBits32` / `bits32ToF32` + `ptrOffset`
-cat > "$TMP_DIR/t19_ptr_bin.gsa" << 'EOF'
+cat > "$TMP_DIR/t19_ptr_bin.sdr" << 'EOF'
 use std.str.{intToStr, i64ToStr}
 
 def main(): Void = {
@@ -1386,7 +1386,7 @@ def main(): Void = {
     )
 }
 EOF
-"$GEISHA_BIN" -o "$TMP_DIR/t19_ptr_bin" "$TMP_DIR/t19_ptr_bin.gsa"
+"$SIDRA_BIN" -o "$TMP_DIR/t19_ptr_bin" "$TMP_DIR/t19_ptr_bin.sdr"
 assert_eq "ptr_binary_le_and_f32" "-5|51321|305419896|305419896|1099511628031|15|325|15" "$("$TMP_DIR/t19_ptr_bin")"
 
 # 20. Zero-Overhead `extern noalloc` (no `_setjmp` / `gc_enter_blocking`) + C SIMD-style kernel
@@ -1400,7 +1400,7 @@ int32_t dot_i8_kernel(const int8_t *a, const int8_t *b, int32_t n) {
     return acc;
 }
 EOF
-cat > "$TMP_DIR/t20_noalloc.gsa" << 'EOF'
+cat > "$TMP_DIR/t20_noalloc.sdr" << 'EOF'
 use std.str.intToStr
 
 extern noalloc "dot_i8_kernel" def c_dot_i8(a: Ptr, b: Ptr, n: Int32): Int32
@@ -1417,7 +1417,7 @@ def runDot(): Int = {
 
 def main(): Void = printLn(intToStr(runDot()))
 EOF
-"$GEISHA_BIN" -e -o "$TMP_DIR/t20_noalloc.ll" "$TMP_DIR/t20_noalloc.gsa"
+"$SIDRA_BIN" -e -o "$TMP_DIR/t20_noalloc.ll" "$TMP_DIR/t20_noalloc.sdr"
 if awk '/define .*@runDot\(/,/^}/' "$TMP_DIR/t20_noalloc.ll" | grep -q "gc_enter_blocking"; then
     echo "FAIL [extern_noalloc_ir]: gc_enter_blocking should not be emitted inside runDot for extern noalloc" >&2
     exit 1
@@ -1429,12 +1429,12 @@ fi
 echo "PASS [extern_noalloc_ir]: zero blocking-section overhead verified in LLVM IR"
 PASS=$((PASS + 1))
 "$CC" $HOST_CC_TARGET -O2 -Wno-override-module $HOST_CC_PTHREAD \
-    -x ir "$TMP_DIR/t20_noalloc.ll" -x c "$TMP_DIR/t20_kernel.c" -x none "$GEISHA_RUNTIME" $HOST_CC_LIBS \
+    -x ir "$TMP_DIR/t20_noalloc.ll" -x c "$TMP_DIR/t20_kernel.c" -x none "$SIDRA_RUNTIME" $HOST_CC_LIBS \
     -o "$TMP_DIR/t20_noalloc$EXE_EXT"
 assert_eq "extern_noalloc_exec" "38" "$("$TMP_DIR/t20_noalloc$EXE_EXT")"
 
 # 21. Embedded Static Library (`--no-main --export ... -o libembed.a`) + StableHandle + Multi-Thread C Host + `gcTrim`
-cat > "$TMP_DIR/t21_embed.gsa" << 'EOF'
+cat > "$TMP_DIR/t21_embed.sdr" << 'EOF'
 data EngineState {
     MkEngine { counter: Cell Int, label: String },
 }
@@ -1470,15 +1470,15 @@ pub def eng_trim(): Int64 = {
 
 pub def eng_free(h: GCHandle EngineState): Void = gcUnpin(h)
 EOF
-"$GEISHA_BIN" --no-main \
+"$SIDRA_BIN" --no-main \
     --export eng_new --export eng_add --export eng_label_len --export eng_trim --export eng_free \
-    -o "$TMP_DIR/libt21_embed.a" "$TMP_DIR/t21_embed.gsa"
+    -o "$TMP_DIR/libt21_embed.a" "$TMP_DIR/t21_embed.sdr"
 cat > "$TMP_DIR/t21_host.c" << 'EOF'
 #include <stdint.h>
 #include <stdio.h>
-#include "gs_os_thread.h"
+#include "sdr_os_thread.h"
 
-extern void __geisha_init(void);
+extern void __sidra_init(void);
 extern int64_t eng_new(int32_t init_val, const char *name, void *fv);
 extern int32_t eng_add(int64_t h, int32_t delta, void *fv);
 extern int32_t eng_label_len(int64_t h, void *fv);
@@ -1500,12 +1500,12 @@ static void *worker_fn(void *arg) {
 
 int main(void) {
     /* Deliberately NO gc_init_with_stack / gc_thread_attach from host! */
-    __geisha_init();
+    __sidra_init();
     int64_t h = eng_new(10, "juxu-core", NULL);
     WorkerArg wa = { .handle = h, .out = 0 };
-    gs_thread_t tid;
-    gs_thread_create(&tid, worker_fn, &wa, false);
-    gs_thread_join(tid);
+    sdr_thread_t tid;
+    sdr_thread_create(&tid, worker_fn, &wa, false);
+    sdr_thread_join(tid);
     int32_t final_val = eng_add(h, 5, NULL);
     int32_t llen = eng_label_len(h, NULL);
     eng_free(h, NULL);
@@ -1519,11 +1519,11 @@ EOF
 assert_eq "embedded_static_lib_handles_and_threads" "25|30|9" "$("$TMP_DIR/t21_host$EXE_EXT")"
 
 # 22. iOS & iOS Simulator Cross-Compilation Static Libraries (`--target ios` & `--target ios-sim`)
-if [ -f "./build/libgeisha_runtime_ios.a" ] && [ -f "./build/libgeisha_runtime_ios_sim.a" ]; then
-    "$GEISHA_BIN" --target ios --no-main --export eng_new --export eng_add --export eng_free \
-        -o "$TMP_DIR/libt22_ios.a" "$TMP_DIR/t21_embed.gsa"
-    "$GEISHA_BIN" --target ios-sim --no-main --export eng_new --export eng_add --export eng_free \
-        -o "$TMP_DIR/libt22_iossim.a" "$TMP_DIR/t21_embed.gsa"
+if [ -f "./build/libsidra_runtime_ios.a" ] && [ -f "./build/libsidra_runtime_ios_sim.a" ]; then
+    "$SIDRA_BIN" --target ios --no-main --export eng_new --export eng_add --export eng_free \
+        -o "$TMP_DIR/libt22_ios.a" "$TMP_DIR/t21_embed.sdr"
+    "$SIDRA_BIN" --target ios-sim --no-main --export eng_new --export eng_add --export eng_free \
+        -o "$TMP_DIR/libt22_iossim.a" "$TMP_DIR/t21_embed.sdr"
     IOS_PLAT="$(otool -l "$TMP_DIR/libt22_ios.a" | grep -m1 'platform ' | awk '{print $2}')"
     SIM_PLAT="$(otool -l "$TMP_DIR/libt22_iossim.a" | grep -m1 'platform ' | awk '{print $2}')"
     assert_eq "ios_static_lib_platform" "2" "$IOS_PLAT"
@@ -1531,7 +1531,7 @@ if [ -f "./build/libgeisha_runtime_ios.a" ] && [ -f "./build/libgeisha_runtime_i
 fi
 
 # 23. Transparent Value-Type ADT Unboxing (Zero-Alloc `BytesView` + Flat `Vec Candidate` + IR Check)
-cat > "$TMP_DIR/t23_unbox.gsa" << 'EOF'
+cat > "$TMP_DIR/t23_unbox.sdr" << 'EOF'
 use std.vec.{Vec, vecNew, vecPush, vecGetOr, vecLen}
 use std.str.intToStr
 
@@ -1577,7 +1577,7 @@ def main(): Void = {
     printLn(intToStr(sum) + "|" + intToStr(vecLen(cands)) + "|" + c42.text + "|" + intToStr(floatToInt(c42.score)))
 }
 EOF
-"$GEISHA_BIN" -e -o "$TMP_DIR/t23_unbox.ll" "$TMP_DIR/t23_unbox.gsa"
+"$SIDRA_BIN" -e -o "$TMP_DIR/t23_unbox.ll" "$TMP_DIR/t23_unbox.sdr"
 if awk '/define .*@makeView\(/,/^}/' "$TMP_DIR/t23_unbox.ll" | grep -q "gc_alloc"; then
     echo "FAIL [transparent_adt_unbox_ir]: makeView should not call gc_alloc for small non-recursive ADT" >&2
     exit 1
@@ -1588,11 +1588,11 @@ if ! awk '/define .*@makeView\(/,/^}/' "$TMP_DIR/t23_unbox.ll" | grep -q "insert
 fi
 echo "PASS [transparent_adt_unbox_ir]: BytesView compiled to zero-alloc flat { ptr, i64, i64 }"
 PASS=$((PASS + 1))
-"$GEISHA_BIN" -o "$TMP_DIR/t23_unbox" "$TMP_DIR/t23_unbox.gsa"
+"$SIDRA_BIN" -o "$TMP_DIR/t23_unbox" "$TMP_DIR/t23_unbox.sdr"
 assert_eq "transparent_adt_unbox_exec" "42|100|cand-42|63" "$("$TMP_DIR/t23_unbox")"
 
 # 24. Heterogeneous Multi-Parameter Operator Concepts (`Add`/`Sub`/`Mul`/`Div` with `a b -> c` fundep)
-cat > "$TMP_DIR/t24_hetero_ops.gsa" << 'EOF'
+cat > "$TMP_DIR/t24_hetero_ops.sdr" << 'EOF'
 use std.str.intToStr
 
 data Vec2 {
@@ -1626,11 +1626,11 @@ def main(): Void = {
     printLn(intToStr(floatToInt(r.x)) + "|" + intToStr(floatToInt(r.y)))
 }
 EOF
-"$GEISHA_BIN" -o "$TMP_DIR/t24_hetero_ops" "$TMP_DIR/t24_hetero_ops.gsa"
+"$SIDRA_BIN" -o "$TMP_DIR/t24_hetero_ops" "$TMP_DIR/t24_hetero_ops.sdr"
 assert_eq "hetero_fundep_ops" "11|16" "$("$TMP_DIR/t24_hetero_ops")"
 
 # 25. First-class `Float32`, `std.math` LLVM intrinsics, 64-bit `Ptr` ops, and Leaf-Loop Safepoint Omission
-cat > "$TMP_DIR/t25_f32_math.gsa" << 'EOF'
+cat > "$TMP_DIR/t25_f32_math.sdr" << 'EOF'
 use std.math.{sqrt, exp, log, tanh, fma, sqrtF32, fmaF32, absF32}
 use std.str.intToStr
 
@@ -1664,18 +1664,18 @@ def main(): Void = {
     printLn(intToStr(f32ToInt(dBack)) + "|" + intToStr(f32ToInt(negAbs)) + "|" + intToStr(m))
 }
 EOF
-"$GEISHA_BIN" -e -o "$TMP_DIR/t25_f32_math.ll" "$TMP_DIR/t25_f32_math.gsa"
+"$SIDRA_BIN" -e -o "$TMP_DIR/t25_f32_math.ll" "$TMP_DIR/t25_f32_math.sdr"
 if awk '/define .*@dotF32\(/,/^}/' "$TMP_DIR/t25_f32_math.ll" | grep -q "gc_safepoint_slow"; then
     echo "FAIL [leaf_loop_safepoint_ir]: pure numerical leaf loop dotF32 should not emit gc_safepoint_slow" >&2
     exit 1
 fi
 echo "PASS [leaf_loop_safepoint_ir]: pure numerical leaf loop omits inner safepoint poll"
 PASS=$((PASS + 1))
-"$GEISHA_BIN" -o "$TMP_DIR/t25_f32_math" "$TMP_DIR/t25_f32_math.gsa"
+"$SIDRA_BIN" -o "$TMP_DIR/t25_f32_math" "$TMP_DIR/t25_f32_math.sdr"
 assert_eq "f32_math_and_ptr64" "40|4|18" "$("$TMP_DIR/t25_f32_math")"
 
 # 26. Two-Phase GC Cleanup (`ForeignPtr` + `withForeignPtr` keep-alive), `withAlloca` (`stacksave`/`stackrestore`), & `withArena`
-cat > "$TMP_DIR/t26_scoped_mem.gsa" << 'EOF'
+cat > "$TMP_DIR/t26_scoped_mem.sdr" << 'EOF'
 use std.str.intToStr
 
 def allocAndReadForeign(): Int = {
@@ -1722,28 +1722,28 @@ def main(): Void = {
     printLn(intToStr(fv) + "|" + intToStr(reclaimedOk) + "|" + intToStr(cellGet(sumAlloca)) + "|" + intToStr(stackRes))
 }
 EOF
-"$GEISHA_BIN" -e -o "$TMP_DIR/t26_scoped_mem.ll" "$TMP_DIR/t26_scoped_mem.gsa"
+"$SIDRA_BIN" -e -o "$TMP_DIR/t26_scoped_mem.ll" "$TMP_DIR/t26_scoped_mem.sdr"
 if ! grep -q "asm sideeffect" "$TMP_DIR/t26_scoped_mem.ll"; then
     echo "FAIL [withForeignPtr_keepalive_ir]: expected compiler keep-alive asm barrier in LLVM IR" >&2
     exit 1
 fi
 echo "PASS [withForeignPtr_keepalive_ir]: keep-alive barrier verified in LLVM IR"
 PASS=$((PASS + 1))
-"$GEISHA_BIN" -o "$TMP_DIR/t26_scoped_mem" "$TMP_DIR/t26_scoped_mem.gsa"
+"$SIDRA_BIN" -o "$TMP_DIR/t26_scoped_mem" "$TMP_DIR/t26_scoped_mem.sdr"
 assert_eq "scoped_foreign_alloca_arena" "43|1|5000|42" "$("$TMP_DIR/t26_scoped_mem")"
 
 # 27. `$Scoped` Mode Compile-Time Escape Rejections (all 5 must fail to compile)
-cat > "$TMP_DIR/t27_esc1.gsa" << 'EOF'
+cat > "$TMP_DIR/t27_esc1.sdr" << 'EOF'
 def main(): Void = {
     let _ = withAlloca(64, (p) -> p);
     ()
 }
 EOF
-if "$GEISHA_BIN" -o "$TMP_DIR/t27_esc1" "$TMP_DIR/t27_esc1.gsa" 2>/dev/null; then
+if "$SIDRA_BIN" -o "$TMP_DIR/t27_esc1" "$TMP_DIR/t27_esc1.sdr" 2>/dev/null; then
     echo "FAIL [scoped_escape_direct]: returning ScopedPtr from withAlloca should be rejected" >&2
     exit 1
 fi
-cat > "$TMP_DIR/t27_esc2.gsa" << 'EOF'
+cat > "$TMP_DIR/t27_esc2.sdr" << 'EOF'
 use std.option.{Option, Some, None}
 def main(): Void = {
     let fp = foreignPtrAlloc(intToI64(64));
@@ -1751,32 +1751,32 @@ def main(): Void = {
     ()
 }
 EOF
-if "$GEISHA_BIN" -o "$TMP_DIR/t27_esc2" "$TMP_DIR/t27_esc2.gsa" 2>/dev/null; then
+if "$SIDRA_BIN" -o "$TMP_DIR/t27_esc2" "$TMP_DIR/t27_esc2.sdr" 2>/dev/null; then
     echo "FAIL [scoped_escape_adt]: returning Some(ScopedPtr) from withForeignPtr should be rejected" >&2
     exit 1
 fi
-cat > "$TMP_DIR/t27_esc3.gsa" << 'EOF'
+cat > "$TMP_DIR/t27_esc3.sdr" << 'EOF'
 def main(): Void = {
     let _ = withAlloca(64, (p) -> () -> scopedPtrByteAt(p, 0));
     ()
 }
 EOF
-if "$GEISHA_BIN" -o "$TMP_DIR/t27_esc3" "$TMP_DIR/t27_esc3.gsa" 2>/dev/null; then
+if "$SIDRA_BIN" -o "$TMP_DIR/t27_esc3" "$TMP_DIR/t27_esc3.sdr" 2>/dev/null; then
     echo "FAIL [scoped_escape_closure]: returning $Scoped closure capturing ScopedPtr should be rejected" >&2
     exit 1
 fi
-cat > "$TMP_DIR/t27_esc4.gsa" << 'EOF'
+cat > "$TMP_DIR/t27_esc4.sdr" << 'EOF'
 use std.option.{Option, Some, None}
 def main(): Void = {
     let c = cellNew(None);
     withAlloca(64, (p) -> cellSet(c, Some(p)))
 }
 EOF
-if "$GEISHA_BIN" -o "$TMP_DIR/t27_esc4" "$TMP_DIR/t27_esc4.gsa" 2>/dev/null; then
+if "$SIDRA_BIN" -o "$TMP_DIR/t27_esc4" "$TMP_DIR/t27_esc4.sdr" 2>/dev/null; then
     echo "FAIL [scoped_escape_cell]: storing ScopedPtr in Cell should be rejected" >&2
     exit 1
 fi
-cat > "$TMP_DIR/t27_esc5.gsa" << 'EOF'
+cat > "$TMP_DIR/t27_esc5.sdr" << 'EOF'
 use std.task.{spawn, await}
 def main(): Void = {
     let _ = withAlloca(64, (p) -> {
@@ -1786,7 +1786,7 @@ def main(): Void = {
     ()
 }
 EOF
-if "$GEISHA_BIN" -o "$TMP_DIR/t27_esc5" "$TMP_DIR/t27_esc5.gsa" 2>/dev/null; then
+if "$SIDRA_BIN" -o "$TMP_DIR/t27_esc5" "$TMP_DIR/t27_esc5.sdr" 2>/dev/null; then
     echo "FAIL [scoped_escape_spawn]: capturing ScopedPtr in spawn should be rejected" >&2
     exit 1
 fi
@@ -1794,7 +1794,7 @@ echo "PASS [scoped_mode_escape_rejected]: all 5 ScopedPtr/Arena escape attempts 
 PASS=$((PASS + 1))
 
 # 28. Thread-Safe `ImmArray` (`Send`) + Data-Parallel `parTabulate`
-cat > "$TMP_DIR/t28_imm_par.gsa" << 'EOF'
+cat > "$TMP_DIR/t28_imm_par.sdr" << 'EOF'
 use std.str.intToStr
 
 def main(): Void = {
@@ -1818,7 +1818,7 @@ def main(): Void = {
     printLn(intToStr(immArrayLen(doubled)) + "|" + intToStr(f32ToInt(cellGet(acc))))
 }
 EOF
-"$GEISHA_BIN" -o "$TMP_DIR/t28_imm_par" "$TMP_DIR/t28_imm_par.gsa"
+"$SIDRA_BIN" -o "$TMP_DIR/t28_imm_par" "$TMP_DIR/t28_imm_par.sdr"
 assert_eq "imm_array_and_par_tabulate" "1000|999000" "$("$TMP_DIR/t28_imm_par")"
 
 # 29. FFI Auto-Borrow (`ForeignPtr` -> `ScopedPtr` at `extern` boundary + mixed `ForeignPtr`/`Arena` `ScopedPtr` + keep-alive IR)
@@ -1830,7 +1830,7 @@ void vec_axpy_f32(const float *w, const float *x, float *out, int32_t n) {
     }
 }
 EOF
-cat > "$TMP_DIR/t29_ffi_borrow.gsa" << 'EOF'
+cat > "$TMP_DIR/t29_ffi_borrow.sdr" << 'EOF'
 use std.str.intToStr
 
 extern noalloc "vec_axpy_f32" def c_axpy(w: ScopedPtr, x: ScopedPtr, out: ScopedPtr, n: Int): Void
@@ -1862,7 +1862,7 @@ def runAxpy(): Int = {
 
 def main(): Void = printLn(intToStr(runAxpy()))
 EOF
-"$GEISHA_BIN" -e -o "$TMP_DIR/t29_ffi_borrow.ll" "$TMP_DIR/t29_ffi_borrow.gsa"
+"$SIDRA_BIN" -e -o "$TMP_DIR/t29_ffi_borrow.ll" "$TMP_DIR/t29_ffi_borrow.sdr"
 if ! awk '/define .*@runAxpy\(/,/^}/' "$TMP_DIR/t29_ffi_borrow.ll" | grep -q "gc_foreign_ptr_get"; then
     echo "FAIL [ffi_auto_borrow_ir]: expected gc_foreign_ptr_get auto-unwrap in runAxpy" >&2
     exit 1
@@ -1874,13 +1874,13 @@ fi
 echo "PASS [ffi_auto_borrow_ir]: ForeignPtr auto-unwrap + keep-alive barrier verified in LLVM IR"
 PASS=$((PASS + 1))
 "$CC" $HOST_CC_TARGET -O2 -Wno-override-module $HOST_CC_PTHREAD \
-    -x ir "$TMP_DIR/t29_ffi_borrow.ll" -x c "$TMP_DIR/t29_ffi_kernel.c" -x none "$GEISHA_RUNTIME" $HOST_CC_LIBS \
+    -x ir "$TMP_DIR/t29_ffi_borrow.ll" -x c "$TMP_DIR/t29_ffi_kernel.c" -x none "$SIDRA_RUNTIME" $HOST_CC_LIBS \
     -o "$TMP_DIR/t29_ffi_borrow$EXE_EXT"
 # (2*10+1) + (3*10+1) + (4*10+1) + (5*10+1) = 21 + 31 + 41 + 51 = 144
 assert_eq "ffi_auto_borrow_exec" "144" "$("$TMP_DIR/t29_ffi_borrow$EXE_EXT")"
 
 # 30. Zero-Keyword Generic Deriving (`data T : C1, C2 { ... }` & bodyless `instance C T`)
-cat > "$TMP_DIR/t30_generic_derive.gsa" << 'EOF'
+cat > "$TMP_DIR/t30_generic_derive.sdr" << 'EOF'
 use std.generic.*
 use std.str.intToStr
 
@@ -1963,78 +1963,78 @@ def main(): Void = {
     )
 }
 EOF
-"$GEISHA_BIN" -o "$TMP_DIR/t30_generic_derive" "$TMP_DIR/t30_generic_derive.gsa"
+"$SIDRA_BIN" -o "$TMP_DIR/t30_generic_derive" "$TMP_DIR/t30_generic_derive.sdr"
 assert_eq "generic_zero_keyword_derive" "22|55|1|1|1|w,b" "$("$TMP_DIR/t30_generic_derive")"
 
-# 31. Agent Tooling: `geisha guide`, `geisha doc`, `geisha check` (--json), & `file:line:col` Caret Diagnostics
-GUIDE_OUT="$("$GEISHA_BIN" guide)"
+# 31. Agent Tooling: `sidra guide`, `sidra doc`, `sidra check` (--json), & `file:line:col` Caret Diagnostics
+GUIDE_OUT="$("$SIDRA_BIN" guide)"
 if ! printf '%s' "$GUIDE_OUT" | grep -q "Top LLM Pitfalls"; then
-    echo "FAIL [geisha_guide]: expected embedded Agent Guide output" >&2
+    echo "FAIL [sidra_guide]: expected embedded Agent Guide output" >&2
     exit 1
 fi
-DOC_LIST="$("$GEISHA_BIN" doc)"
+DOC_LIST="$("$SIDRA_BIN" doc)"
 if ! printf '%s' "$DOC_LIST" | grep -q "std.option" || ! printf '%s' "$DOC_LIST" | grep -q "sys.fs"; then
-    echo "FAIL [geisha_doc_list]: expected std.option and sys.fs in module list" >&2
+    echo "FAIL [sidra_doc_list]: expected std.option and sys.fs in module list" >&2
     exit 1
 fi
-DOC_OPT="$("$GEISHA_BIN" doc std.option)"
+DOC_OPT="$("$SIDRA_BIN" doc std.option)"
 if ! printf '%s' "$DOC_OPT" | grep -q "pub verified def unwrapOr"; then
-    echo "FAIL [geisha_doc_builtin]: expected pub verified def unwrapOr in std.option" >&2
+    echo "FAIL [sidra_doc_builtin]: expected pub verified def unwrapOr in std.option" >&2
     exit 1
 fi
-cat > "$TMP_DIR/t31_doc_sample.gsa" << 'EOF'
+cat > "$TMP_DIR/t31_doc_sample.sdr" << 'EOF'
 /// Adds two integers together.
 pub def addNums(a: Int, b: Int): Int = a + b
 
 def secretHelper(x: Int): Int = x
 EOF
-DOC_FILE_PUB="$("$GEISHA_BIN" doc "$TMP_DIR/t31_doc_sample.gsa")"
+DOC_FILE_PUB="$("$SIDRA_BIN" doc "$TMP_DIR/t31_doc_sample.sdr")"
 if ! printf '%s' "$DOC_FILE_PUB" | grep -q "/// Adds two integers together." || ! printf '%s' "$DOC_FILE_PUB" | grep -q "pub def addNums" || printf '%s' "$DOC_FILE_PUB" | grep -q "secretHelper"; then
-    echo "FAIL [geisha_doc_file]: expected doc comment + pub def only" >&2
+    echo "FAIL [sidra_doc_file]: expected doc comment + pub def only" >&2
     exit 1
 fi
-DOC_FILE_ALL="$("$GEISHA_BIN" doc "$TMP_DIR/t31_doc_sample.gsa" --all)"
+DOC_FILE_ALL="$("$SIDRA_BIN" doc "$TMP_DIR/t31_doc_sample.sdr" --all)"
 if ! printf '%s' "$DOC_FILE_ALL" | grep -q "def secretHelper"; then
-    echo "FAIL [geisha_doc_all]: expected private def with --all" >&2
+    echo "FAIL [sidra_doc_all]: expected private def with --all" >&2
     exit 1
 fi
 
-cat > "$TMP_DIR/t31_ok.gsa" << 'EOF'
+cat > "$TMP_DIR/t31_ok.sdr" << 'EOF'
 def main(): Void = printLn("ok")
 EOF
-CHK_OK="$("$GEISHA_BIN" check --json "$TMP_DIR/t31_ok.gsa")"
+CHK_OK="$("$SIDRA_BIN" check --json "$TMP_DIR/t31_ok.sdr")"
 if ! printf '%s' "$CHK_OK" | grep -q '"ok":true'; then
-    echo "FAIL [geisha_check_ok]: expected ok:true json, got: $CHK_OK" >&2
+    echo "FAIL [sidra_check_ok]: expected ok:true json, got: $CHK_OK" >&2
     exit 1
 fi
 
-cat > "$TMP_DIR/t31_bad_type.gsa" << 'EOF'
+cat > "$TMP_DIR/t31_bad_type.sdr" << 'EOF'
 def main(): Void = {
     let x: Int = "wrong";
     ()
 }
 EOF
 set +e
-CHK_BAD="$("$GEISHA_BIN" check "$TMP_DIR/t31_bad_type.gsa" 2>&1)"
+CHK_BAD="$("$SIDRA_BIN" check "$TMP_DIR/t31_bad_type.sdr" 2>&1)"
 CHK_BAD_RC=$?
-CHK_BAD_JSON="$("$GEISHA_BIN" check --json "$TMP_DIR/t31_bad_type.gsa")"
+CHK_BAD_JSON="$("$SIDRA_BIN" check --json "$TMP_DIR/t31_bad_type.sdr")"
 CHK_BAD_JSON_RC=$?
 set -e
 if [ "$CHK_BAD_RC" -eq 0 ] || [ "$CHK_BAD_JSON_RC" -eq 0 ]; then
-    echo "FAIL [geisha_check_bad_rc]: expected non-zero exit code on type error" >&2
+    echo "FAIL [sidra_check_bad_rc]: expected non-zero exit code on type error" >&2
     exit 1
 fi
-if ! printf '%s' "$CHK_BAD" | grep -q 't31_bad_type.gsa:2:18: error\[type\]: `"wrong"` has type `String`, expected `Int`' || ! printf '%s' "$CHK_BAD" | grep -q 'line 2: let x: Int = "wrong";'; then
-    echo "FAIL [geisha_diag_1d]: expected inline term + expected/found + line output, got: $CHK_BAD" >&2
+if ! printf '%s' "$CHK_BAD" | grep -q 't31_bad_type.sdr:2:18: error\[type\]: `"wrong"` has type `String`, expected `Int`' || ! printf '%s' "$CHK_BAD" | grep -q 'line 2: let x: Int = "wrong";'; then
+    echo "FAIL [sidra_diag_1d]: expected inline term + expected/found + line output, got: $CHK_BAD" >&2
     exit 1
 fi
-if ! printf '%s' "$CHK_BAD_JSON" | grep -q '"ok":false' || ! printf '%s' "$CHK_BAD_JSON" | grep -q 't31_bad_type.gsa:2:18'; then
-    echo "FAIL [geisha_check_bad_json]: expected ok:false json with line:col, got: $CHK_BAD_JSON" >&2
+if ! printf '%s' "$CHK_BAD_JSON" | grep -q '"ok":false' || ! printf '%s' "$CHK_BAD_JSON" | grep -q 't31_bad_type.sdr:2:18'; then
+    echo "FAIL [sidra_check_bad_json]: expected ok:false json with line:col, got: $CHK_BAD_JSON" >&2
     exit 1
 fi
 
 # Verify per-argument term pinpointing on function calls
-cat > "$TMP_DIR/t31_bad_call.gsa" << 'EOF'
+cat > "$TMP_DIR/t31_bad_call.sdr" << 'EOF'
 def add2(a: Int, b: Int): Int = a + b
 def main(): Void = {
     let _ = add2(1, "oops");
@@ -2042,42 +2042,42 @@ def main(): Void = {
 }
 EOF
 set +e
-CHK_CALL="$("$GEISHA_BIN" check "$TMP_DIR/t31_bad_call.gsa" 2>&1)"
+CHK_CALL="$("$SIDRA_BIN" check "$TMP_DIR/t31_bad_call.sdr" 2>&1)"
 CHK_CALL_RC=$?
 set -e
-if [ "$CHK_CALL_RC" -eq 0 ] || ! printf '%s' "$CHK_CALL" | grep -q 't31_bad_call.gsa:3:21: error\[type\]: `"oops"` has type `String`, expected `Int`'; then
-    echo "FAIL [geisha_diag_call_arg]: expected exact argument term pinpointing, got: $CHK_CALL" >&2
+if [ "$CHK_CALL_RC" -eq 0 ] || ! printf '%s' "$CHK_CALL" | grep -q 't31_bad_call.sdr:3:21: error\[type\]: `"oops"` has type `String`, expected `Int`'; then
+    echo "FAIL [sidra_diag_call_arg]: expected exact argument term pinpointing, got: $CHK_CALL" >&2
     exit 1
 fi
 
 # Verify actionable hint on common pitfall (missing parens in `if` condition)
-cat > "$TMP_DIR/t31_bad_if.gsa" << 'EOF'
+cat > "$TMP_DIR/t31_bad_if.sdr" << 'EOF'
 def main(): Void = {
     if true printLn("hi")
 }
 EOF
 set +e
-CHK_IF="$("$GEISHA_BIN" check "$TMP_DIR/t31_bad_if.gsa" 2>&1)"
+CHK_IF="$("$SIDRA_BIN" check "$TMP_DIR/t31_bad_if.sdr" 2>&1)"
 CHK_IF_RC=$?
 set -e
 if [ "$CHK_IF_RC" -eq 0 ] || ! printf '%s' "$CHK_IF" | grep -q 'hint: conditions require parentheses'; then
-    echo "FAIL [geisha_diag_hint]: expected actionable parens hint, got: $CHK_IF" >&2
+    echo "FAIL [sidra_diag_hint]: expected actionable parens hint, got: $CHK_IF" >&2
     exit 1
 fi
-echo "PASS [agent_tooling_and_diagnostics]: geisha guide, doc, check (--json), and 1D file:line:col + near + hint diagnostics verified"
+echo "PASS [agent_tooling_and_diagnostics]: sidra guide, doc, check (--json), and 1D file:line:col + near + hint diagnostics verified"
 PASS=$((PASS + 1))
 
-# 32. Script Mode: shebang, top-level statements, cached `geisha run`, `geisha eval`
+# 32. Script Mode: shebang, top-level statements, cached `sidra run`, `sidra eval`
 SCRIPT_HOME="$TMP_DIR/script_home"
 mkdir -p "$SCRIPT_HOME"
 
 # 32a: Top-level script without `def main()` + helper def + `use` + direct arg passthrough + warm cache
-cat > "$TMP_DIR/t32_helper.gsa" << 'EOF'
+cat > "$TMP_DIR/t32_helper.sdr" << 'EOF'
 pub def tag(): String = "v1"
 EOF
 
-cat > "$TMP_DIR/t32_script.gsa" << 'EOF'
-#!/usr/bin/env -S geisha run
+cat > "$TMP_DIR/t32_script.sdr" << 'EOF'
+#!/usr/bin/env -S sidra run
 use std.str.intToStr
 use sys.env.{argCount, argAt}
 use t32_helper.tag
@@ -2090,53 +2090,53 @@ printLn(tag() + ":" + intToStr(twice(n)) + ":" + arg1)
 n + 1
 EOF
 
-OUT_S1="$(HOME="$SCRIPT_HOME" "$GEISHA_BIN" run --runtime "$GEISHA_RUNTIME" "$TMP_DIR/t32_script.gsa" --flag42)"
+OUT_S1="$(HOME="$SCRIPT_HOME" "$SIDRA_BIN" run --runtime "$SIDRA_RUNTIME" "$TMP_DIR/t32_script.sdr" --flag42)"
 if [ "$OUT_S1" != "v1:42:--flag42" ]; then
     echo "FAIL [script_mode_cold]: expected 'v1:42:--flag42', got '$OUT_S1'" >&2
     exit 1
 fi
 # Warm cache hit (with different arg)
-OUT_S2="$(HOME="$SCRIPT_HOME" "$GEISHA_BIN" run --runtime "$GEISHA_RUNTIME" "$TMP_DIR/t32_script.gsa" --warm)"
+OUT_S2="$(HOME="$SCRIPT_HOME" "$SIDRA_BIN" run --runtime "$SIDRA_RUNTIME" "$TMP_DIR/t32_script.sdr" --warm)"
 if [ "$OUT_S2" != "v1:42:--warm" ]; then
     echo "FAIL [script_mode_warm]: expected 'v1:42:--warm', got '$OUT_S2'" >&2
     exit 1
 fi
-# Direct executable shebang invocation (`./t32_script.gsa`) — Unix only
+# Direct executable shebang invocation (`./t32_script.sdr`) — Unix only
 if [ "$IS_WIN" = "0" ]; then
-    chmod +x "$TMP_DIR/t32_script.gsa"
+    chmod +x "$TMP_DIR/t32_script.sdr"
     SCRIPT_BIN_DIR="$TMP_DIR/script_bin"
     mkdir -p "$SCRIPT_BIN_DIR"
-    ln -sf "$(cd "$(dirname "$GEISHA_BIN")" && pwd)/$(basename "$GEISHA_BIN")" "$SCRIPT_BIN_DIR/geisha"
-    OUT_SHEBANG="$(HOME="$SCRIPT_HOME" PATH="$SCRIPT_BIN_DIR:$PATH" GEISHA_RUNTIME="$GEISHA_RUNTIME" "$TMP_DIR/t32_script.gsa" --shebang)"
+    ln -sf "$(cd "$(dirname "$SIDRA_BIN")" && pwd)/$(basename "$SIDRA_BIN")" "$SCRIPT_BIN_DIR/sidra"
+    OUT_SHEBANG="$(HOME="$SCRIPT_HOME" PATH="$SCRIPT_BIN_DIR:$PATH" SIDRA_RUNTIME="$SIDRA_RUNTIME" "$TMP_DIR/t32_script.sdr" --shebang)"
     if [ "$OUT_SHEBANG" != "v1:42:--shebang" ]; then
         echo "FAIL [script_mode_shebang]: expected 'v1:42:--shebang', got '$OUT_SHEBANG'" >&2
         exit 1
     fi
 fi
 # Modify imported local dependency -> cache must automatically invalidate!
-cat > "$TMP_DIR/t32_helper.gsa" << 'EOF'
+cat > "$TMP_DIR/t32_helper.sdr" << 'EOF'
 pub def tag(): String = "v2"
 EOF
-OUT_S3="$(HOME="$SCRIPT_HOME" "$GEISHA_BIN" run --runtime "$GEISHA_RUNTIME" "$TMP_DIR/t32_script.gsa" --after-edit)"
+OUT_S3="$(HOME="$SCRIPT_HOME" "$SIDRA_BIN" run --runtime "$SIDRA_RUNTIME" "$TMP_DIR/t32_script.sdr" --after-edit)"
 if [ "$OUT_S3" != "v2:42:--after-edit" ]; then
     echo "FAIL [script_mode_dep_invalidation]: expected 'v2:42:--after-edit', got '$OUT_S3'" >&2
     exit 1
 fi
 
-# 32b: `geisha eval` inline snippet with args
-OUT_EVAL="$(HOME="$SCRIPT_HOME" "$GEISHA_BIN" eval --runtime "$GEISHA_RUNTIME" 'use sys.env.argAt; let x = "ok"; printLn(x + ":" + argAt(1))' hello)"
+# 32b: `sidra eval` inline snippet with args
+OUT_EVAL="$(HOME="$SCRIPT_HOME" "$SIDRA_BIN" eval --runtime "$SIDRA_RUNTIME" 'use sys.env.argAt; let x = "ok"; printLn(x + ":" + argAt(1))' hello)"
 if [ "$OUT_EVAL" != "ok:hello" ]; then
-    echo "FAIL [geisha_eval]: expected 'ok:hello', got '$OUT_EVAL'" >&2
+    echo "FAIL [sidra_eval]: expected 'ok:hello', got '$OUT_EVAL'" >&2
     exit 1
 fi
 
 # 32c: Mixing top-level script statements and explicit `def main()` must error cleanly
-cat > "$TMP_DIR/t32_mix_err.gsa" << 'EOF'
+cat > "$TMP_DIR/t32_mix_err.sdr" << 'EOF'
 printLn("top")
 def main(): Void = printLn("main")
 EOF
 set +e
-MIX_ERR="$("$GEISHA_BIN" check "$TMP_DIR/t32_mix_err.gsa" 2>&1)"
+MIX_ERR="$("$SIDRA_BIN" check "$TMP_DIR/t32_mix_err.sdr" 2>&1)"
 MIX_RC=$?
 set -e
 if [ "$MIX_RC" -eq 0 ] || ! printf '%s' "$MIX_ERR" | grep -q 'cannot mix top-level script statements'; then
@@ -2145,25 +2145,25 @@ if [ "$MIX_RC" -eq 0 ] || ! printf '%s' "$MIX_ERR" | grep -q 'cannot mix top-lev
 fi
 
 # 32d: Top-level `?` error propagation (Result/Option) and explicit `def main(): Int` exit code
-cat > "$TMP_DIR/t32_try_ok.gsa" << 'EOF'
+cat > "$TMP_DIR/t32_try_ok.sdr" << 'EOF'
 use std.str.{parseInt, intToStr}
 let a = parseInt("20")?
 let b = parseInt("22")?
 printLn(intToStr(a + b))
 EOF
-OUT_TRY_OK="$(HOME="$SCRIPT_HOME" "$GEISHA_BIN" run --runtime "$GEISHA_RUNTIME" "$TMP_DIR/t32_try_ok.gsa")"
+OUT_TRY_OK="$(HOME="$SCRIPT_HOME" "$SIDRA_BIN" run --runtime "$SIDRA_RUNTIME" "$TMP_DIR/t32_try_ok.sdr")"
 if [ "$OUT_TRY_OK" != "42" ]; then
     echo "FAIL [script_try_ok]: expected '42', got '$OUT_TRY_OK'" >&2
     exit 1
 fi
 
-cat > "$TMP_DIR/t32_try_err.gsa" << 'EOF'
+cat > "$TMP_DIR/t32_try_err.sdr" << 'EOF'
 use std.str.parseInt
 let a = parseInt("not_a_number")?
 printLn("unreachable")
 EOF
 set +e
-OUT_TRY_ERR="$(HOME="$SCRIPT_HOME" "$GEISHA_BIN" run --runtime "$GEISHA_RUNTIME" "$TMP_DIR/t32_try_err.gsa" 2>&1)"
+OUT_TRY_ERR="$(HOME="$SCRIPT_HOME" "$SIDRA_BIN" run --runtime "$SIDRA_RUNTIME" "$TMP_DIR/t32_try_err.sdr" 2>&1)"
 RC_TRY_ERR=$?
 set -e
 if [ "$RC_TRY_ERR" -eq 0 ] || ! printf '%s' "$OUT_TRY_ERR" | grep -q 'error:'; then
@@ -2172,12 +2172,12 @@ if [ "$RC_TRY_ERR" -eq 0 ] || ! printf '%s' "$OUT_TRY_ERR" | grep -q 'error:'; t
 fi
 
 # Trailing explicit Err in a `?` script must NOT be discarded
-cat > "$TMP_DIR/t32_try_tail_err.gsa" << 'EOF'
+cat > "$TMP_DIR/t32_try_tail_err.sdr" << 'EOF'
 let x = Ok(1)?
 if (x == 1) Err("tail-boom") else Ok(())
 EOF
 set +e
-OUT_TAIL_ERR="$(HOME="$SCRIPT_HOME" "$GEISHA_BIN" run --runtime "$GEISHA_RUNTIME" "$TMP_DIR/t32_try_tail_err.gsa" 2>&1)"
+OUT_TAIL_ERR="$(HOME="$SCRIPT_HOME" "$SIDRA_BIN" run --runtime "$SIDRA_RUNTIME" "$TMP_DIR/t32_try_tail_err.sdr" 2>&1)"
 RC_TAIL_ERR=$?
 set -e
 if [ "$RC_TAIL_ERR" -eq 0 ] || ! printf '%s' "$OUT_TAIL_ERR" | grep -q 'error: tail-boom'; then
@@ -2187,7 +2187,7 @@ fi
 
 # Explicit `def main(): Int` sets process exit code
 set +e
-HOME="$SCRIPT_HOME" "$GEISHA_BIN" eval --runtime "$GEISHA_RUNTIME" 'def main(): Int = 7'
+HOME="$SCRIPT_HOME" "$SIDRA_BIN" eval --runtime "$SIDRA_RUNTIME" 'def main(): Int = 7'
 RC_MAIN_INT=$?
 set -e
 if [ "$RC_MAIN_INT" -ne 7 ]; then
@@ -2195,89 +2195,89 @@ if [ "$RC_MAIN_INT" -ne 7 ]; then
     exit 1
 fi
 
-# 32e: `geisha run -` and `geisha eval -` reading from stdin with args + `--dev`/`--no-cache`
-OUT_RUN_STDIN="$(printf 'use sys.env.argAt\nprintLn("run:" + argAt(1))\n' | HOME="$SCRIPT_HOME" "$GEISHA_BIN" run --runtime "$GEISHA_RUNTIME" - stdinarg)"
+# 32e: `sidra run -` and `sidra eval -` reading from stdin with args + `--dev`/`--no-cache`
+OUT_RUN_STDIN="$(printf 'use sys.env.argAt\nprintLn("run:" + argAt(1))\n' | HOME="$SCRIPT_HOME" "$SIDRA_BIN" run --runtime "$SIDRA_RUNTIME" - stdinarg)"
 if [ "$OUT_RUN_STDIN" != "run:stdinarg" ]; then
     echo "FAIL [run_stdin]: expected 'run:stdinarg', got '$OUT_RUN_STDIN'" >&2
     exit 1
 fi
-OUT_EVAL_STDIN="$(printf 'use sys.env.argAt\nprintLn("eval:" + argAt(1))\n' | HOME="$SCRIPT_HOME" "$GEISHA_BIN" eval --dev --no-cache --runtime "$GEISHA_RUNTIME" - evalarg)"
+OUT_EVAL_STDIN="$(printf 'use sys.env.argAt\nprintLn("eval:" + argAt(1))\n' | HOME="$SCRIPT_HOME" "$SIDRA_BIN" eval --dev --no-cache --runtime "$SIDRA_RUNTIME" - evalarg)"
 if [ "$OUT_EVAL_STDIN" != "eval:evalarg" ]; then
     echo "FAIL [eval_stdin]: expected 'eval:evalarg', got '$OUT_EVAL_STDIN'" >&2
     exit 1
 fi
 
-# 32f: Standalone script and `geisha eval` inside a `geisha.toml` project auto-attach project & deps
+# 32f: Standalone script and `sidra eval` inside a `sidra.toml` project auto-attach project & deps
 T32_PROJ="$TMP_DIR/t32_proj"
 mkdir -p "$T32_PROJ/src" "$T32_PROJ/scripts" "$TMP_DIR/t32_dep/src"
-cat > "$TMP_DIR/t32_dep/geisha.toml" << 'EOF'
+cat > "$TMP_DIR/t32_dep/sidra.toml" << 'EOF'
 name = "t32dep"
 version = "0.1.0"
 EOF
-cat > "$TMP_DIR/t32_dep/src/t32dep.gsa" << 'EOF'
+cat > "$TMP_DIR/t32_dep/src/t32dep.sdr" << 'EOF'
 pub def depVal(): String = "from-dep"
 EOF
-cat > "$T32_PROJ/geisha.toml" << EOF
+cat > "$T32_PROJ/sidra.toml" << EOF
 name = "t32proj"
 version = "0.1.0"
 
 [deps]
 t32dep = { path = "$TMP_DIR/t32_dep" }
 EOF
-cat > "$T32_PROJ/src/t32proj.gsa" << 'EOF'
+cat > "$T32_PROJ/src/t32proj.sdr" << 'EOF'
 use t32dep.depVal
 pub def projVal(): String = "from-proj+" + depVal()
 EOF
-cat > "$T32_PROJ/scripts/check_proj.gsa" << 'EOF'
+cat > "$T32_PROJ/scripts/check_proj.sdr" << 'EOF'
 use t32proj.projVal
 printLn(projVal())
 EOF
-OUT_PROJ_SCR="$(HOME="$SCRIPT_HOME" "$GEISHA_BIN" run --runtime "$GEISHA_RUNTIME" "$T32_PROJ/scripts/check_proj.gsa")"
+OUT_PROJ_SCR="$(HOME="$SCRIPT_HOME" "$SIDRA_BIN" run --runtime "$SIDRA_RUNTIME" "$T32_PROJ/scripts/check_proj.sdr")"
 if [ "$OUT_PROJ_SCR" != "from-proj+from-dep" ]; then
     echo "FAIL [script_proj_auto]: expected 'from-proj+from-dep', got '$OUT_PROJ_SCR'" >&2
     exit 1
 fi
-ABS_GEISHA_32="$(cd "$(dirname "$GEISHA_BIN")" && pwd)/$(basename "$GEISHA_BIN")"
-ABS_RT_32="$(cd "$(dirname "$GEISHA_RUNTIME")" && pwd)/$(basename "$GEISHA_RUNTIME")"
-OUT_PROJ_EVAL="$(cd "$T32_PROJ" && HOME="$SCRIPT_HOME" "$ABS_GEISHA_32" eval --runtime "$ABS_RT_32" 'use t32proj.projVal; printLn(projVal())')"
+ABS_SIDRA_32="$(cd "$(dirname "$SIDRA_BIN")" && pwd)/$(basename "$SIDRA_BIN")"
+ABS_RT_32="$(cd "$(dirname "$SIDRA_RUNTIME")" && pwd)/$(basename "$SIDRA_RUNTIME")"
+OUT_PROJ_EVAL="$(cd "$T32_PROJ" && HOME="$SCRIPT_HOME" "$ABS_SIDRA_32" eval --runtime "$ABS_RT_32" 'use t32proj.projVal; printLn(projVal())')"
 if [ "$OUT_PROJ_EVAL" != "from-proj+from-dep" ]; then
     echo "FAIL [eval_proj_auto]: expected 'from-proj+from-dep', got '$OUT_PROJ_EVAL'" >&2
     exit 1
 fi
 set +e
-(cd "$T32_PROJ" && HOME="$SCRIPT_HOME" "$ABS_GEISHA_32" eval --no-project --runtime "$ABS_RT_32" 'use t32proj.projVal; printLn(projVal())' >/dev/null 2>&1)
+(cd "$T32_PROJ" && HOME="$SCRIPT_HOME" "$ABS_SIDRA_32" eval --no-project --runtime "$ABS_RT_32" 'use t32proj.projVal; printLn(projVal())' >/dev/null 2>&1)
 RC_NO_PROJ=$?
 set -e
 if [ "$RC_NO_PROJ" -eq 0 ]; then
-    echo "FAIL [eval_no_project]: expected --no-project to isolate eval from enclosing geisha.toml" >&2
+    echo "FAIL [eval_no_project]: expected --no-project to isolate eval from enclosing sidra.toml" >&2
     exit 1
 fi
 
-# 32g: Bounded script cache eviction (`GEISHA_SCRIPT_CACHE_MAX`) + `geisha cache status/clean`
+# 32g: Bounded script cache eviction (`SIDRA_SCRIPT_CACHE_MAX`) + `sidra cache status/clean`
 EVICT_HOME="$TMP_DIR/evict_home"
-mkdir -p "$EVICT_HOME/.geisha/cache/p/fake_pkg"
-printf 'keep' > "$EVICT_HOME/.geisha/cache/p/fake_pkg/marker.txt"
+mkdir -p "$EVICT_HOME/.sidra/cache/p/fake_pkg"
+printf 'keep' > "$EVICT_HOME/.sidra/cache/p/fake_pkg/marker.txt"
 for k in 1 2 3 4 5 6; do
-    HOME="$EVICT_HOME" GEISHA_SCRIPT_CACHE_MAX=4 "$GEISHA_BIN" eval --native --runtime "$GEISHA_RUNTIME" "printLn(\"k$k\")" >/dev/null
+    HOME="$EVICT_HOME" SIDRA_SCRIPT_CACHE_MAX=4 "$SIDRA_BIN" eval --native --runtime "$SIDRA_RUNTIME" "printLn(\"k$k\")" >/dev/null
 done
-EVICT_CNT=$(find "$EVICT_HOME/.geisha/cache/scripts" -maxdepth 1 -type f -name 'e_*' ! -name '*.deps' | wc -l | tr -d ' ')
+EVICT_CNT=$(find "$EVICT_HOME/.sidra/cache/scripts" -maxdepth 1 -type f -name 'e_*' ! -name '*.deps' | wc -l | tr -d ' ')
 if [ "$EVICT_CNT" -gt 4 ]; then
-    echo "FAIL [script_cache_evict]: expected <= 4 cached binaries under GEISHA_SCRIPT_CACHE_MAX=4, got $EVICT_CNT" >&2
+    echo "FAIL [script_cache_evict]: expected <= 4 cached binaries under SIDRA_SCRIPT_CACHE_MAX=4, got $EVICT_CNT" >&2
     exit 1
 fi
-CACHE_ST="$(HOME="$EVICT_HOME" "$GEISHA_BIN" cache status)"
+CACHE_ST="$(HOME="$EVICT_HOME" "$SIDRA_BIN" cache status)"
 if ! printf '%s' "$CACHE_ST" | grep -q 'scripts:'; then
     echo "FAIL [cache_status]: expected scripts summary, got: $CACHE_ST" >&2
     exit 1
 fi
-HOME="$EVICT_HOME" "$GEISHA_BIN" cache clean >/dev/null
-if [ -d "$EVICT_HOME/.geisha/cache/scripts" ] || [ ! -f "$EVICT_HOME/.geisha/cache/p/fake_pkg/marker.txt" ]; then
+HOME="$EVICT_HOME" "$SIDRA_BIN" cache clean >/dev/null
+if [ -d "$EVICT_HOME/.sidra/cache/scripts" ] || [ ! -f "$EVICT_HOME/.sidra/cache/p/fake_pkg/marker.txt" ]; then
     echo "FAIL [cache_clean]: expected scripts/ removed and cache/p/ preserved" >&2
     exit 1
 fi
 
 # 32h: Buffered `sys.io.readLine()` interleaved with `readStdin` / `readStdinAll` + >4KB line
-cat > "$TMP_DIR/t32_buf_io.gsa" << 'EOF'
+cat > "$TMP_DIR/t32_buf_io.sdr" << 'EOF'
 use sys.io.{readLine, readStdin, readStdinAll}
 use std.str.intToStr
 let l1 = match readLine() { Some(s) -> s, None -> "NONE" }
@@ -2286,7 +2286,7 @@ let chunk = readStdin(4)?
 let rest = readStdinAll()?
 printLn(l1 + "|" + intToStr(strLen(l2)) + "|" + chunk + "|" + rest)
 EOF
-OUT_BUF_IO="$("$PYTHON" -c 'import sys; sys.stdout.buffer.write(b"first\r\n" + (b"x" * 5000) + b"\r\nABCDtail\r")' | HOME="$SCRIPT_HOME" "$GEISHA_BIN" run --runtime "$GEISHA_RUNTIME" "$TMP_DIR/t32_buf_io.gsa")"
+OUT_BUF_IO="$("$PYTHON" -c 'import sys; sys.stdout.buffer.write(b"first\r\n" + (b"x" * 5000) + b"\r\nABCDtail\r")' | HOME="$SCRIPT_HOME" "$SIDRA_BIN" run --runtime "$SIDRA_RUNTIME" "$TMP_DIR/t32_buf_io.sdr")"
 EXP_BUF_IO="$(printf 'first|5000|ABCD|tail\r')"
 if [ "$OUT_BUF_IO" != "$EXP_BUF_IO" ]; then
     echo "FAIL [buffered_readline]: expected '$EXP_BUF_IO', got '$OUT_BUF_IO'" >&2
@@ -2294,51 +2294,51 @@ if [ "$OUT_BUF_IO" != "$EXP_BUF_IO" ]; then
 fi
 
 # 32i: Astra Round 1 regressions (Option ?, let Ok shadowing, trailing Err var, phantom-err Ok(1)?, MAX=1 eviction, Send spawn readLine, NUL-before-CR, JS main exit & Err string)
-OUT_OPT_TRY="$(HOME="$SCRIPT_HOME" "$GEISHA_BIN" eval --runtime "$GEISHA_RUNTIME" 'let a = Some(1)?; printLn("opt-ok")')"
+OUT_OPT_TRY="$(HOME="$SCRIPT_HOME" "$SIDRA_BIN" eval --runtime "$SIDRA_RUNTIME" 'let a = Some(1)?; printLn("opt-ok")')"
 if [ "$OUT_OPT_TRY" != "opt-ok" ]; then
     echo "FAIL [astra_opt_try]: expected 'opt-ok', got '$OUT_OPT_TRY'" >&2
     exit 1
 fi
-OUT_OK_SHADOW="$(HOME="$SCRIPT_HOME" "$GEISHA_BIN" eval --runtime "$GEISHA_RUNTIME" 'use std.str.parseInt; let Ok = (v: Void) -> 3; let a = parseInt("1")?; printLn("shadow-ok")')"
+OUT_OK_SHADOW="$(HOME="$SCRIPT_HOME" "$SIDRA_BIN" eval --runtime "$SIDRA_RUNTIME" 'use std.str.parseInt; let Ok = (v: Void) -> 3; let a = parseInt("1")?; printLn("shadow-ok")')"
 if [ "$OUT_OK_SHADOW" != "shadow-ok" ]; then
     echo "FAIL [astra_ok_shadow]: expected 'shadow-ok', got '$OUT_OK_SHADOW'" >&2
     exit 1
 fi
 set +e
-OUT_VAR_ERR="$(HOME="$SCRIPT_HOME" "$GEISHA_BIN" eval --runtime "$GEISHA_RUNTIME" 'use std.str.parseInt; let a = parseInt("1")?; let e: Result Int String = Err("var-boom"); e' 2>&1)"
+OUT_VAR_ERR="$(HOME="$SCRIPT_HOME" "$SIDRA_BIN" eval --runtime "$SIDRA_RUNTIME" 'use std.str.parseInt; let a = parseInt("1")?; let e: Result Int String = Err("var-boom"); e' 2>&1)"
 RC_VAR_ERR=$?
 set -e
 if [ "$RC_VAR_ERR" -eq 0 ] || ! printf '%s' "$OUT_VAR_ERR" | grep -q 'error: var-boom'; then
     echo "FAIL [astra_trailing_err_var]: expected rc!=0 + 'error: var-boom', got rc=$RC_VAR_ERR out='$OUT_VAR_ERR'" >&2
     exit 1
 fi
-OUT_PHANTOM_TRY="$(HOME="$SCRIPT_HOME" "$GEISHA_BIN" eval --runtime "$GEISHA_RUNTIME" 'let a = Ok(1)?; printLn("phantom-ok")')"
+OUT_PHANTOM_TRY="$(HOME="$SCRIPT_HOME" "$SIDRA_BIN" eval --runtime "$SIDRA_RUNTIME" 'let a = Ok(1)?; printLn("phantom-ok")')"
 if [ "$OUT_PHANTOM_TRY" != "phantom-ok" ]; then
     echo "FAIL [astra_phantom_err_try]: expected 'phantom-ok', got '$OUT_PHANTOM_TRY'" >&2
     exit 1
 fi
 MAX1_HOME="$TMP_DIR/max1_home"
-OUT_MAX1_A="$(HOME="$MAX1_HOME" GEISHA_SCRIPT_CACHE_MAX=1 "$GEISHA_BIN" eval --native --runtime "$GEISHA_RUNTIME" 'printLn("m1a")')"
-OUT_MAX1_B="$(HOME="$MAX1_HOME" GEISHA_SCRIPT_CACHE_MAX=1 "$GEISHA_BIN" eval --native --runtime "$GEISHA_RUNTIME" 'printLn("m1b")')"
+OUT_MAX1_A="$(HOME="$MAX1_HOME" SIDRA_SCRIPT_CACHE_MAX=1 "$SIDRA_BIN" eval --native --runtime "$SIDRA_RUNTIME" 'printLn("m1a")')"
+OUT_MAX1_B="$(HOME="$MAX1_HOME" SIDRA_SCRIPT_CACHE_MAX=1 "$SIDRA_BIN" eval --native --runtime "$SIDRA_RUNTIME" 'printLn("m1b")')"
 if [ "$OUT_MAX1_A" != "m1a" ] || [ "$OUT_MAX1_B" != "m1b" ]; then
     echo "FAIL [astra_cache_max1]: expected 'm1a'/'m1b', got '$OUT_MAX1_A'/'$OUT_MAX1_B'" >&2
     exit 1
 fi
-OUT_SEND_RL="$(printf 'from-bg\n' | HOME="$SCRIPT_HOME" "$GEISHA_BIN" eval --runtime "$GEISHA_RUNTIME" 'use sys.io.readLine; use std.task.{spawn, await}; let t = spawn(() -> readLine()); match await(t) { Some(s) -> printLn(s), None -> printLn("NONE") }')"
+OUT_SEND_RL="$(printf 'from-bg\n' | HOME="$SCRIPT_HOME" "$SIDRA_BIN" eval --runtime "$SIDRA_RUNTIME" 'use sys.io.readLine; use std.task.{spawn, await}; let t = spawn(() -> readLine()); match await(t) { Some(s) -> printLn(s), None -> printLn("NONE") }')"
 if [ "$OUT_SEND_RL" != "from-bg" ]; then
     echo "FAIL [astra_send_readline]: expected 'from-bg', got '$OUT_SEND_RL'" >&2
     exit 1
 fi
-OUT_NUL_CR="$("$PYTHON" -c 'import sys; sys.stdout.buffer.write(b"a\r\x00b\n")' | HOME="$SCRIPT_HOME" "$GEISHA_BIN" eval --runtime "$GEISHA_RUNTIME" 'use sys.io.readLine; use std.str.intToStr; match readLine() { Some(s) -> printLn(intToStr(strLen(s)) + ":" + intToStr(strByteAt(s, 0)) + "," + intToStr(strByteAt(s, 1)) + "," + intToStr(strByteAt(s, 2)) + "," + intToStr(strByteAt(s, 3))), None -> printLn("NONE") }')"
+OUT_NUL_CR="$("$PYTHON" -c 'import sys; sys.stdout.buffer.write(b"a\r\x00b\n")' | HOME="$SCRIPT_HOME" "$SIDRA_BIN" eval --runtime "$SIDRA_RUNTIME" 'use sys.io.readLine; use std.str.intToStr; match readLine() { Some(s) -> printLn(intToStr(strLen(s)) + ":" + intToStr(strByteAt(s, 0)) + "," + intToStr(strByteAt(s, 1)) + "," + intToStr(strByteAt(s, 2)) + "," + intToStr(strByteAt(s, 3))), None -> printLn("NONE") }')"
 if [ "$OUT_NUL_CR" != "4:97,13,0,98" ]; then
     echo "FAIL [astra_nul_before_cr]: expected '4:97,13,0,98', got '$OUT_NUL_CR'" >&2
     exit 1
 fi
 if command -v node >/dev/null 2>&1; then
-    cat > "$TMP_DIR/t32_js_int.gsa" << 'EOF'
+    cat > "$TMP_DIR/t32_js_int.sdr" << 'EOF'
 def main(): Int = 7
 EOF
-    "$GEISHA_BIN" --target js "$TMP_DIR/t32_js_int.gsa" -o "$TMP_DIR/t32_js_int.mjs" >/dev/null
+    "$SIDRA_BIN" --target js "$TMP_DIR/t32_js_int.sdr" -o "$TMP_DIR/t32_js_int.mjs" >/dev/null
     set +e
     node "$TMP_DIR/t32_js_int.mjs"
     RC_JS_INT=$?
@@ -2347,10 +2347,10 @@ EOF
         echo "FAIL [astra_js_main_int]: expected Node exit code 7, got $RC_JS_INT" >&2
         exit 1
     fi
-    cat > "$TMP_DIR/t32_js_err.gsa" << 'EOF'
+    cat > "$TMP_DIR/t32_js_err.sdr" << 'EOF'
 def main(): Result Int String = Err("js-last")
 EOF
-    "$GEISHA_BIN" --target js "$TMP_DIR/t32_js_err.gsa" -o "$TMP_DIR/t32_js_err.mjs" >/dev/null
+    "$SIDRA_BIN" --target js "$TMP_DIR/t32_js_err.sdr" -o "$TMP_DIR/t32_js_err.mjs" >/dev/null
     set +e
     OUT_JS_ERR="$(node "$TMP_DIR/t32_js_err.mjs" 2>&1)"
     RC_JS_ERR=$?
@@ -2361,52 +2361,52 @@ EOF
     fi
 fi
 
-# 32j: Milestone 2 — Core IR interpreter `geisha eval` auto-print & stateful `geisha repl`
-OUT_EVAL_EXPR="$(HOME="$SCRIPT_HOME" "$GEISHA_BIN" eval '1 + 2')"
+# 32j: Milestone 2 — Core IR interpreter `sidra eval` auto-print & stateful `sidra repl`
+OUT_EVAL_EXPR="$(HOME="$SCRIPT_HOME" "$SIDRA_BIN" eval '1 + 2')"
 if [ "$OUT_EVAL_EXPR" != "3" ]; then
     echo "FAIL [m2_eval_autoprint]: expected '3', got '$OUT_EVAL_EXPR'" >&2
     exit 1
 fi
-OUT_EVAL_ADT="$(HOME="$SCRIPT_HOME" "$GEISHA_BIN" eval 'data Pt { x: Int, y: Int }; Pt { x: 3, y: 4 }')"
+OUT_EVAL_ADT="$(HOME="$SCRIPT_HOME" "$SIDRA_BIN" eval 'data Pt { x: Int, y: Int }; Pt { x: 3, y: 4 }')"
 if [ "$OUT_EVAL_ADT" != "Pt { x: 3, y: 4 }" ]; then
     echo "FAIL [m2_eval_adt_print]: expected 'Pt { x: 3, y: 4 }', got '$OUT_EVAL_ADT'" >&2
     exit 1
 fi
-OUT_EVAL_LIST="$(HOME="$SCRIPT_HOME" "$GEISHA_BIN" eval 'Some([1, 2, 3])')"
+OUT_EVAL_LIST="$(HOME="$SCRIPT_HOME" "$SIDRA_BIN" eval 'Some([1, 2, 3])')"
 if [ "$OUT_EVAL_LIST" != "Some([1, 2, 3])" ]; then
     echo "FAIL [m2_eval_list_print]: expected 'Some([1, 2, 3])', got '$OUT_EVAL_LIST'" >&2
     exit 1
 fi
-OUT_EVAL_I32="$(HOME="$SCRIPT_HOME" "$GEISHA_BIN" eval 'let a = intToI32(42); let b = i32ToInt(a); let c = i64ToI32(i32ToI64(a)); let d = floatToI32(i32ToFloat(c) + 0.5); (b, i32ToInt(d))')"
+OUT_EVAL_I32="$(HOME="$SCRIPT_HOME" "$SIDRA_BIN" eval 'let a = intToI32(42); let b = i32ToInt(a); let c = i64ToI32(i32ToI64(a)); let d = floatToI32(i32ToFloat(c) + 0.5); (b, i32ToInt(d))')"
 if [ "$OUT_EVAL_I32" != "(42, 42)" ]; then
     echo "FAIL [m2_eval_i32_whitelist]: expected '(42, 42)', got '$OUT_EVAL_I32'" >&2
     exit 1
 fi
 I32_EDGE_CODE='use std.str.intToStr
 let c = cell intToI32(2147483647); let ovf = @c + intToI32(1); let ushr = intToI32(-1) >>> 1; let shl = intToI32(1) << 32; let negMin = -ovf; let divMin = ovf / intToI32(-1); let remMin = ovf % intToI32(-1); printLn((if (ovf < intToI32(0)) "1" else "0") + "|" + intToStr(i32ToInt(ushr)) + "|" + intToStr(i32ToInt(shl)) + "|" + intToStr(i32ToInt(negMin)) + "|" + intToStr(i32ToInt(divMin)) + "|" + intToStr(i32ToInt(remMin)))'
-OUT_EVAL_I32_INTERP="$(HOME="$SCRIPT_HOME" "$GEISHA_BIN" eval "$I32_EDGE_CODE")"
-OUT_EVAL_I32_NATIVE="$(HOME="$SCRIPT_HOME" "$GEISHA_BIN" eval --native "$I32_EDGE_CODE")"
+OUT_EVAL_I32_INTERP="$(HOME="$SCRIPT_HOME" "$SIDRA_BIN" eval "$I32_EDGE_CODE")"
+OUT_EVAL_I32_NATIVE="$(HOME="$SCRIPT_HOME" "$SIDRA_BIN" eval --native "$I32_EDGE_CODE")"
 if [ "$OUT_EVAL_I32_INTERP" != "1|2147483647|1|-2147483648|-2147483648|0" ] || [ "$OUT_EVAL_I32_INTERP" != "$OUT_EVAL_I32_NATIVE" ]; then
     echo "FAIL [m2_eval_i32_semantics]: interp='$OUT_EVAL_I32_INTERP' native='$OUT_EVAL_I32_NATIVE'" >&2
     exit 1
 fi
 mkdir -p "$TMP_DIR/user_simd_adt"
-cat > "$TMP_DIR/user_simd_adt/user.gsa" << 'EOF'
+cat > "$TMP_DIR/user_simd_adt/user.sdr" << 'EOF'
 pub data Simd a b { Empty, Full(String) }
 EOF
-cat > "$TMP_DIR/user_simd_adt/main.gsa" << 'EOF'
+cat > "$TMP_DIR/user_simd_adt/main.sdr" << 'EOF'
 use std.simd.{L4, I32}
 use user.{Simd, Empty, Full}
 def inspect(x: Simd L4 I32): String = match x { Empty -> "empty", Full(s) -> s }
 def main(): Void = printLn(inspect(Full("ok")))
 EOF
-"$GEISHA_BIN" --src-root "$TMP_DIR/user_simd_adt" -o "$TMP_DIR/user_simd_adt/bin" "$TMP_DIR/user_simd_adt/main.gsa"
+"$SIDRA_BIN" --src-root "$TMP_DIR/user_simd_adt" -o "$TMP_DIR/user_simd_adt/bin" "$TMP_DIR/user_simd_adt/main.sdr"
 OUT_USER_SIMD="$("$TMP_DIR/user_simd_adt/bin")"
 if [ "$OUT_USER_SIMD" != "ok" ]; then
     echo "FAIL [user_simd_adt_not_vector]: expected 'ok', got '$OUT_USER_SIMD'" >&2
     exit 1
 fi
-OUT_REPL="$(printf '1 + 2\nit * 10\nlet c = cellNew(0)\ncellSet(c, 99)\ncellGet(c)\ndata Box { val: Int }\nBox { val: 7 }\ndef sq(n: Int): Int = n * n\nsq(6)\ndef sq(n: Int): Int = n * n * n\nsq(3)\n{\n  let a = 10;\n  a + 5\n}\n:t [1, 2, 3]\n:i Box\n:env\nunknown_sym_should_fail\ncellGet(c)\n:reset\n:q\n' | HOME="$SCRIPT_HOME" "$GEISHA_BIN" repl 2>/dev/null)"
+OUT_REPL="$(printf '1 + 2\nit * 10\nlet c = cellNew(0)\ncellSet(c, 99)\ncellGet(c)\ndata Box { val: Int }\nBox { val: 7 }\ndef sq(n: Int): Int = n * n\nsq(6)\ndef sq(n: Int): Int = n * n * n\nsq(3)\n{\n  let a = 10;\n  a + 5\n}\n:t [1, 2, 3]\n:i Box\n:env\nunknown_sym_should_fail\ncellGet(c)\n:reset\n:q\n' | HOME="$SCRIPT_HOME" "$SIDRA_BIN" repl 2>/dev/null)"
 for expect in "=> 3 : Int" "=> 30 : Int" "let c : Cell Int = Cell(0)" "=> 99 : Int" "=> Box { val: 7 } : Box" "=> 36 : Int" "=> 27 : Int" "=> 15 : Int" "[1, 2, 3] : List Int" "data Box" "Session reset."; do
     if ! printf '%s' "$OUT_REPL" | grep -Fq "$expect"; then
         echo "FAIL [m2_repl]: missing expected output '$expect' in:\n$OUT_REPL" >&2
@@ -2415,14 +2415,14 @@ for expect in "=> 3 : Int" "=> 30 : Int" "let c : Cell Int = Cell(0)" "=> 99 : I
 done
 # Verify REPL handles desugared cell/@/<- both directly and via imported modules
 mkdir -p "$TMP_DIR/repl_cell_mod"
-cat > "$TMP_DIR/repl_cell_mod/cellhelper.gsa" << 'EOF'
+cat > "$TMP_DIR/repl_cell_mod/cellhelper.sdr" << 'EOF'
 pub def bumpCell(x: Int): Int = {
     let c = cell x;
     c <- @c + 10;
     @c
 }
 EOF
-OUT_REPL_CELL="$(GEISHA_ABS="$(cd "$(dirname "$GEISHA_BIN")" && pwd)/$(basename "$GEISHA_BIN")"; cd "$TMP_DIR/repl_cell_mod" && printf 'use cellhelper.bumpCell\nbumpCell(32)\nlet d = cell 5\nd <- @d + 2\n@d\n:q\n' | HOME="$SCRIPT_HOME" "$GEISHA_ABS" repl 2>/dev/null)"
+OUT_REPL_CELL="$(SIDRA_ABS="$(cd "$(dirname "$SIDRA_BIN")" && pwd)/$(basename "$SIDRA_BIN")"; cd "$TMP_DIR/repl_cell_mod" && printf 'use cellhelper.bumpCell\nbumpCell(32)\nlet d = cell 5\nd <- @d + 2\n@d\n:q\n' | HOME="$SCRIPT_HOME" "$SIDRA_ABS" repl 2>/dev/null)"
 for expect in "=> 42 : Int" "=> 7 : Int"; do
     if ! printf '%s' "$OUT_REPL_CELL" | grep -Fq "$expect"; then
         echo "FAIL [m2_repl_cell_sugar]: missing expected output '$expect' in:\n$OUT_REPL_CELL" >&2
@@ -2434,7 +2434,7 @@ echo "PASS [script_mode]: shebang, top-level statements & ?, stdin, project auto
 PASS=$((PASS + 1))
 
 # 33. Shadowed heap Cell write-barrier soundness + >4KB large-object GC survival + gc_set_mem_limit
-cat > "$TMP_DIR/t33_gc_shadow_wb.gsa" << 'EOF'
+cat > "$TMP_DIR/t33_gc_shadow_wb.sdr" << 'EOF'
 use std.str.intToStr
 
 extern "gc_collect_major" def gcCollectMajor(): Void
@@ -2470,8 +2470,8 @@ def main(): Void = {
     printLn(cellGet(oldCell) + "|" + arrayGet(big, 1023) + "|" + intToStr(r))
 }
 EOF
-"$GEISHA_BIN" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/t33_gc_shadow_wb" "$TMP_DIR/t33_gc_shadow_wb.gsa"
-OUT_T33="$(GEISHA_GC_HEAP_WORDS=8192 "$TMP_DIR/t33_gc_shadow_wb")"
+"$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/t33_gc_shadow_wb" "$TMP_DIR/t33_gc_shadow_wb.sdr"
+OUT_T33="$(SIDRA_GC_HEAP_WORDS=8192 "$TMP_DIR/t33_gc_shadow_wb")"
 assert_eq "gc_shadow_wb_and_large_obj" "young-77-231|mid-1023|88" "$OUT_T33"
 echo "PASS [gc_shadow_wb_and_large_obj]: shadowed heap Cell write barrier, >4KB large object survival, and gc_set_mem_limit verified"
 PASS=$((PASS + 1))
@@ -2487,12 +2487,12 @@ typedef struct { CGPoint origin; CGSize size; } CGRect;
 typedef struct { int64_t a; double b; } Mixed;
 typedef struct { int64_t a; int64_t b; int64_t c; } Big3;
 
-/* Pure C ABI exports from Geisha (NO trailing `void *fv`!) */
-extern int64_t gs_pure_add(int64_t a, int64_t b);
+/* Pure C ABI exports from Sidra (NO trailing `void *fv`!) */
+extern int64_t sdr_pure_add(int64_t a, int64_t b);
 extern int64_t defaultNameMul(int64_t a, int64_t b);
-extern CGRect gs_scale_rect(CGRect r, double k);
-extern Big3 gs_bump_big3(Big3 v);
-extern Mixed gs_bump_mixed(Mixed m);
+extern CGRect sdr_scale_rect(CGRect r, double k);
+extern Big3 sdr_bump_big3(Big3 v);
+extern Mixed sdr_bump_mixed(Mixed m);
 
 CGRect c_make_rect(CGPoint p, CGSize s) {
     CGRect r;
@@ -2525,14 +2525,14 @@ double c_apply_rect_cb(double (*cb)(CGRect, int64_t), CGRect r, int64_t bonus) {
 }
 
 int64_t c_check_exports(void) {
-    int64_t s = gs_pure_add(19, 23);
+    int64_t s = sdr_pure_add(19, 23);
     int64_t p = defaultNameMul(6, 7);
     CGRect r0 = { { 1.0, 2.0 }, { 3.0, 4.0 } };
-    CGRect r1 = gs_scale_rect(r0, 2.0);
+    CGRect r1 = sdr_scale_rect(r0, 2.0);
     Big3 b0 = { 10, 20, 30 };
-    Big3 b1 = gs_bump_big3(b0);
+    Big3 b1 = sdr_bump_big3(b0);
     Mixed m0 = { 5, 2.5 };
-    Mixed m1 = gs_bump_mixed(m0);
+    Mixed m1 = sdr_bump_mixed(m0);
     int32_t ok = (s == 42)
         && (p == 42)
         && (r1.origin.x == 2.0 && r1.origin.y == 4.0 && r1.size.w == 6.0 && r1.size.h == 8.0)
@@ -2542,7 +2542,7 @@ int64_t c_check_exports(void) {
 }
 EOF
 
-cat > "$TMP_DIR/t34_cabi.gsa" << 'EOF'
+cat > "$TMP_DIR/t34_cabi.sdr" << 'EOF'
 use std.str.intToStr
 use std.option.{Option, Some, None}
 use std.sync.{Chan, chanNew, chanSend, chanRecv}
@@ -2584,19 +2584,19 @@ extern init(100) def initFirst(): Void = {
     cellSet(gCtorItems, Cons("first", cellGet(gCtorItems)))
 }
 
-pub extern "gs_pure_add" def pureAdd(a: Int, b: Int): Int = a + b
+pub extern "sdr_pure_add" def pureAdd(a: Int, b: Int): Int = a + b
 pub extern def defaultNameMul(a: Int, b: Int): Int = a * b
 
-pub extern "gs_scale_rect" def scaleRect(r: CGRect, k: Float): CGRect =
+pub extern "sdr_scale_rect" def scaleRect(r: CGRect, k: Float): CGRect =
     CGRect {
         origin: CGPoint { x: r.origin.x * k, y: r.origin.y * k },
         size: CGSize { w: r.size.w * k, h: r.size.h * k },
     }
 
-pub extern "gs_bump_big3" def bumpBig3(v: Big3): Big3 =
+pub extern "sdr_bump_big3" def bumpBig3(v: Big3): Big3 =
     Big3 { a: v.a + intToI64(1), b: v.b + intToI64(2), c: v.c + intToI64(3) }
 
-pub extern "gs_bump_mixed" def bumpMixed(m: Mixed): Mixed =
+pub extern "sdr_bump_mixed" def bumpMixed(m: Mixed): Mixed =
     Mixed { a: m.a + 1, b: m.b * 2.0 }
 
 def rectCallback(r: CGRect, bonus: Int): Float =
@@ -2616,7 +2616,7 @@ def main(): Void = {
     let mSum = m.a + floatToInt(m.b);
     let expOk = cCheckExports();
     let atOp = 3 @ 7;
-    let gsCallMul = defaultNameMul(3, 4);
+    let sdrCallMul = defaultNameMul(3, 4);
     let dlOk = match dlOpenSelf() {
         Some(h) -> match dlSym(h, "strlen") {
             Some(_) -> 1,
@@ -2643,19 +2643,19 @@ def main(): Void = {
     printLn(
         intToStr(cellGet(gCtorLog)) + "|"
         + intToStr(s1) + "|" + intToStr(s2) + "|" + intToStr(cbRes) + "|"
-        + intToStr(bSum) + "|" + intToStr(mSum) + "|" + intToStr(expOk) + "|" + intToStr(dlOk) + "|" + intToStr(atOp) + "|" + intToStr(gsCallMul) + "|"
+        + intToStr(bSum) + "|" + intToStr(mSum) + "|" + intToStr(expOk) + "|" + intToStr(dlOk) + "|" + intToStr(atOp) + "|" + intToStr(sdrCallMul) + "|"
         + ch1 + "+" + ch2 + "|" + itemsDesc
     )
 }
 EOF
-"$GEISHA_BIN" -e -o "$TMP_DIR/t34_cabi.ll" "$TMP_DIR/t34_cabi.gsa"
+"$SIDRA_BIN" -e -o "$TMP_DIR/t34_cabi.ll" "$TMP_DIR/t34_cabi.sdr"
 "$CC" $HOST_CC_TARGET -O2 -Wno-override-module $HOST_CC_PTHREAD \
-    -x ir "$TMP_DIR/t34_cabi.ll" -x c "$TMP_DIR/t34_cabi_host.c" -x none "$GEISHA_RUNTIME" $HOST_CC_LIBS \
+    -x ir "$TMP_DIR/t34_cabi.ll" -x c "$TMP_DIR/t34_cabi_host.c" -x none "$SIDRA_RUNTIME" $HOST_CC_LIBS \
     -o "$TMP_DIR/t34_cabi$EXE_EXT"
-assert_eq "cabi_cstruct_export_ctor_cfnptr" "12|34|34|42|66|10|1|1|37|12|ctor-first+ctor-second|second,first,boot-seed" "$(GEISHA_GC_HEAP_WORDS=4096 "$TMP_DIR/t34_cabi$EXE_EXT")"
+assert_eq "cabi_cstruct_export_ctor_cfnptr" "12|34|34|42|66|10|1|1|37|12|ctor-first+ctor-second|second,first,boot-seed" "$(SIDRA_GC_HEAP_WORDS=4096 "$TMP_DIR/t34_cabi$EXE_EXT")"
 
-# Verify `--no-main` C-exported library initializes globals lazily & thread-safely even when C pthreads call exports without `__geisha_init()`
-cat > "$TMP_DIR/t34_lazy_glob.gsa" << 'EOF'
+# Verify `--no-main` C-exported library initializes globals lazily & thread-safely even when C pthreads call exports without `__sidra_init()`
+cat > "$TMP_DIR/t34_lazy_glob.sdr" << 'EOF'
 use std.str.intToStr
 use std.sync.{AtomicInt, atomicNew, atomicAdd, atomicLoad}
 
@@ -2676,20 +2676,20 @@ def makeHeavySeed(): String = {
 def gLazySeed: String = makeHeavySeed()
 def gLazyHits: AtomicInt = atomicNew(0)
 
-pub extern "gs_lazy_ping" def lazyPing(delta: Int): Int = {
+pub extern "sdr_lazy_ping" def lazyPing(delta: Int): Int = {
     let _ = atomicAdd(gLazyHits, delta);
     strLen(gLazySeed)
 }
 
-pub extern "gs_lazy_total" def lazyTotal(): Int = atomicLoad(gLazyHits)
+pub extern "sdr_lazy_total" def lazyTotal(): Int = atomicLoad(gLazyHits)
 EOF
 cat > "$TMP_DIR/t34_lazy_glob_host.c" << 'EOF'
 #include <stdint.h>
 #include <stdio.h>
-#include "gs_os_thread.h"
+#include "sdr_os_thread.h"
 
-extern int32_t gs_lazy_ping(int32_t delta);
-extern int32_t gs_lazy_total(void);
+extern int32_t sdr_lazy_ping(int32_t delta);
+extern int32_t sdr_lazy_total(void);
 
 static volatile int g_go = 0;
 static int32_t g_lens[4] = {0, 0, 0, 0};
@@ -2697,58 +2697,58 @@ static int32_t g_lens[4] = {0, 0, 0, 0};
 static void *worker_fn(void *arg) {
     int32_t idx = (int32_t)(intptr_t)arg;
     while (!__atomic_load_n(&g_go, __ATOMIC_ACQUIRE)) {}
-    g_lens[idx] = gs_lazy_ping(idx + 1);
+    g_lens[idx] = sdr_lazy_ping(idx + 1);
     return NULL;
 }
 
 int main(void) {
-    gs_thread_t th[4];
+    sdr_thread_t th[4];
     for (int i = 0; i < 4; i++) {
-        gs_thread_create(&th[i], worker_fn, (void *)(intptr_t)i, false);
+        sdr_thread_create(&th[i], worker_fn, (void *)(intptr_t)i, false);
     }
     __atomic_store_n(&g_go, 1, __ATOMIC_RELEASE);
     int32_t lens_ok = 1;
     for (int i = 0; i < 4; i++) {
-        gs_thread_join(th[i]);
+        sdr_thread_join(th[i]);
         if (g_lens[i] != 8) lens_ok = 0;
     }
-    printf("%d|%d\n", lens_ok, (int)gs_lazy_total());
+    printf("%d|%d\n", lens_ok, (int)sdr_lazy_total());
     return 0;
 }
 EOF
-"$GEISHA_BIN" -e --no-main -o "$TMP_DIR/t34_lazy_glob.ll" "$TMP_DIR/t34_lazy_glob.gsa"
+"$SIDRA_BIN" -e --no-main -o "$TMP_DIR/t34_lazy_glob.ll" "$TMP_DIR/t34_lazy_glob.sdr"
 "$CC" $HOST_CC_TARGET -O2 -Wno-override-module -Iruntime/include $HOST_CC_PTHREAD \
-    -x ir "$TMP_DIR/t34_lazy_glob.ll" -x c "$TMP_DIR/t34_lazy_glob_host.c" -x none "$GEISHA_RUNTIME" $HOST_CC_LIBS \
+    -x ir "$TMP_DIR/t34_lazy_glob.ll" -x c "$TMP_DIR/t34_lazy_glob_host.c" -x none "$SIDRA_RUNTIME" $HOST_CC_LIBS \
     -o "$TMP_DIR/t34_lazy_glob$EXE_EXT"
-assert_eq "cabi_no_main_concurrent_lazy_globals" "1|10" "$(GEISHA_GC_HEAP_WORDS=4096 "$TMP_DIR/t34_lazy_glob$EXE_EXT")"
+assert_eq "cabi_no_main_concurrent_lazy_globals" "1|10" "$(SIDRA_GC_HEAP_WORDS=4096 "$TMP_DIR/t34_lazy_glob$EXE_EXT")"
 
 # Negative checks for `extern data`, `extern init`, and `cFnPtr`
-cat > "$TMP_DIR/t34_bad_cstruct.gsa" << 'EOF'
+cat > "$TMP_DIR/t34_bad_cstruct.sdr" << 'EOF'
 extern data Bad { s: String }
 def main(): Void = ()
 EOF
-if "$GEISHA_BIN" check "$TMP_DIR/t34_bad_cstruct.gsa" >/dev/null 2>&1; then
+if "$SIDRA_BIN" check "$TMP_DIR/t34_bad_cstruct.sdr" >/dev/null 2>&1; then
     echo "FAIL [bad_cstruct_rejected]: extern data with String field should be rejected" >&2
     exit 1
 fi
 
-cat > "$TMP_DIR/t34_bad_ctor.gsa" << 'EOF'
+cat > "$TMP_DIR/t34_bad_ctor.sdr" << 'EOF'
 extern init def badInit(x: Int): Int = x
 def main(): Void = ()
 EOF
-if "$GEISHA_BIN" check "$TMP_DIR/t34_bad_ctor.gsa" >/dev/null 2>&1; then
+if "$SIDRA_BIN" check "$TMP_DIR/t34_bad_ctor.sdr" >/dev/null 2>&1; then
     echo "FAIL [bad_ctor_rejected]: extern init with non-()->Void signature should be rejected" >&2
     exit 1
 fi
 
-cat > "$TMP_DIR/t34_bad_cfnptr.gsa" << 'EOF'
+cat > "$TMP_DIR/t34_bad_cfnptr.sdr" << 'EOF'
 def main(): Void = {
     let f = (x: Int) -> x + 1;
     let _ = cFnPtrTyped(f);
     ()
 }
 EOF
-if "$GEISHA_BIN" -e "$TMP_DIR/t34_bad_cfnptr.gsa" >/dev/null 2>&1; then
+if "$SIDRA_BIN" -e "$TMP_DIR/t34_bad_cfnptr.sdr" >/dev/null 2>&1; then
     echo "FAIL [bad_cfnptr_rejected]: cFnPtrTyped on local closure should be rejected" >&2
     exit 1
 fi
@@ -2756,7 +2756,7 @@ echo "PASS [cabi_primitives]: unified extern export, extern data (HFA/SysV/sret)
 PASS=$((PASS + 1))
 
 # 34b. Typed GCHandle + slot|generation checks, transparent newtype extern ABI, typed CFnPtr, ObjC encoding derivation/check, unused Result diagnostics, & Apple entitlements guard
-cat > "$TMP_DIR/t34b_ffi_safety.gsa" << 'EOF'
+cat > "$TMP_DIR/t34b_ffi_safety.sdr" << 'EOF'
 use std.option.{Option, Some, None}
 use std.str.intToStr
 use sys.gc.tryDeref as gcTryDeref
@@ -2813,7 +2813,7 @@ def main(): Void = {
     printLn(v1 + "|" + (if (ok1 && !ok1After) "genok" else "genbad") + "|" + staleTag + "|" + liveTag + "|" + intToStr(st) + "|" + encFn + "|" + (if (encFn == encFp && encFp == encChecked) "encok" else "encbad"))
 }
 EOF
-"$GEISHA_BIN" "$TMP_DIR/t34b_ffi_safety.gsa" -o "$TMP_DIR/t34b_ffi_safety"
+"$SIDRA_BIN" "$TMP_DIR/t34b_ffi_safety.sdr" -o "$TMP_DIR/t34b_ffi_safety"
 T34B_OUT=$("$TMP_DIR/t34b_ffi_safety")
 T34B_EXP="alpha|genok|none|beta|41|q@:{CGRect={CGPoint=dd}{CGSize=dd}}fB|encok"
 if [ "$T34B_OUT" != "$T34B_EXP" ]; then
@@ -2822,7 +2822,7 @@ if [ "$T34B_OUT" != "$T34B_EXP" ]; then
 fi
 
 # Runtime UAF trap test (reused slot with stale generation must trap deterministically)
-cat > "$TMP_DIR/t34b_uaf.gsa" << 'EOF'
+cat > "$TMP_DIR/t34b_uaf.sdr" << 'EOF'
 def main(): Void = {
     let h1 = gcPin("first");
     gcUnpin(h1);
@@ -2831,7 +2831,7 @@ def main(): Void = {
     gcUnpin(h2)
 }
 EOF
-"$GEISHA_BIN" "$TMP_DIR/t34b_uaf.gsa" -o "$TMP_DIR/t34b_uaf"
+"$SIDRA_BIN" "$TMP_DIR/t34b_uaf.sdr" -o "$TMP_DIR/t34b_uaf"
 T34B_UAF_ERR=$("$TMP_DIR/t34b_uaf" 2>&1 || true)
 if "$TMP_DIR/t34b_uaf" >/dev/null 2>&1 || ! echo "$T34B_UAF_ERR" | grep -q "use-after-free"; then
     echo "FAIL [gchandle_uaf_trap]: expected deterministic use-after-free trap, got: $T34B_UAF_ERR" >&2
@@ -2839,14 +2839,14 @@ if "$TMP_DIR/t34b_uaf" >/dev/null 2>&1 || ! echo "$T34B_UAF_ERR" | grep -q "use-
 fi
 
 # Runtime double-free trap test
-cat > "$TMP_DIR/t34b_dfree.gsa" << 'EOF'
+cat > "$TMP_DIR/t34b_dfree.sdr" << 'EOF'
 def main(): Void = {
     let h = gcPin("once");
     gcUnpin(h);
     gcUnpin(h)
 }
 EOF
-"$GEISHA_BIN" "$TMP_DIR/t34b_dfree.gsa" -o "$TMP_DIR/t34b_dfree"
+"$SIDRA_BIN" "$TMP_DIR/t34b_dfree.sdr" -o "$TMP_DIR/t34b_dfree"
 T34B_DF_ERR=$("$TMP_DIR/t34b_dfree" 2>&1 || true)
 if "$TMP_DIR/t34b_dfree" >/dev/null 2>&1 || ! echo "$T34B_DF_ERR" | grep -q "double-free"; then
     echo "FAIL [gchandle_double_free_trap]: expected deterministic double-free trap, got: $T34B_DF_ERR" >&2
@@ -2854,26 +2854,26 @@ if "$TMP_DIR/t34b_dfree" >/dev/null 2>&1 || ! echo "$T34B_DF_ERR" | grep -q "dou
 fi
 
 # Negative compile checks: ObjC encoding mismatch, CFnPtr extern ptr signature mismatch, unused Result hint
-cat > "$TMP_DIR/t34b_bad_enc.gsa" << 'EOF'
+cat > "$TMP_DIR/t34b_bad_enc.sdr" << 'EOF'
 def imp(self: Ptr, _cmd: Ptr, p: Float32): Void = { let _ = self; let _ = _cmd; let _ = p; () }
 def main(): Void = { let _ = objcCheckEncoding(imp, "v@:d"); () }
 EOF
-T34B_BAD_ENC=$("$GEISHA_BIN" check "$TMP_DIR/t34b_bad_enc.gsa" 2>&1 || true)
-if "$GEISHA_BIN" check "$TMP_DIR/t34b_bad_enc.gsa" >/dev/null 2>&1 || ! echo "$T34B_BAD_ENC" | grep -q "v@:f"; then
+T34B_BAD_ENC=$("$SIDRA_BIN" check "$TMP_DIR/t34b_bad_enc.sdr" 2>&1 || true)
+if "$SIDRA_BIN" check "$TMP_DIR/t34b_bad_enc.sdr" >/dev/null 2>&1 || ! echo "$T34B_BAD_ENC" | grep -q "v@:f"; then
     echo "FAIL [bad_objc_enc]: expected compile error suggesting 'v@:f', got: $T34B_BAD_ENC" >&2
     exit 1
 fi
 
-cat > "$TMP_DIR/t34b_bad_extptr.gsa" << 'EOF'
+cat > "$TMP_DIR/t34b_bad_extptr.sdr" << 'EOF'
 extern ptr def badCall(fp: CFnPtr (Int -> Int), x: Float): Int
 def main(): Void = ()
 EOF
-if "$GEISHA_BIN" check "$TMP_DIR/t34b_bad_extptr.gsa" >/dev/null 2>&1; then
+if "$SIDRA_BIN" check "$TMP_DIR/t34b_bad_extptr.sdr" >/dev/null 2>&1; then
     echo "FAIL [bad_cfnptr_extern_ptr]: mismatched CFnPtr signature in extern ptr should be rejected" >&2
     exit 1
 fi
 
-cat > "$TMP_DIR/t34b_unused_res.gsa" << 'EOF'
+cat > "$TMP_DIR/t34b_unused_res.sdr" << 'EOF'
 use std.result.{Result, Ok}
 def fallible(): Result Int String = Ok(1)
 def main(): Void = {
@@ -2881,13 +2881,13 @@ def main(): Void = {
     ()
 }
 EOF
-T34B_URES=$("$GEISHA_BIN" check "$TMP_DIR/t34b_unused_res.gsa" 2>&1 || true)
-if "$GEISHA_BIN" check "$TMP_DIR/t34b_unused_res.gsa" >/dev/null 2>&1 || ! echo "$T34B_URES" | grep -q "unused 'Result' value"; then
+T34B_URES=$("$SIDRA_BIN" check "$TMP_DIR/t34b_unused_res.sdr" 2>&1 || true)
+if "$SIDRA_BIN" check "$TMP_DIR/t34b_unused_res.sdr" >/dev/null 2>&1 || ! echo "$T34B_URES" | grep -q "unused 'Result' value"; then
     echo "FAIL [unused_result_stmt]: expected unused Result diagnostic, got: $T34B_URES" >&2
     exit 1
 fi
 
-cat > "$TMP_DIR/t34b_unused_res_let.gsa" << 'EOF'
+cat > "$TMP_DIR/t34b_unused_res_let.sdr" << 'EOF'
 use std.result.{Result, Ok}
 def fallible(): Result Int String = Ok(1)
 def main(): Void = {
@@ -2895,14 +2895,14 @@ def main(): Void = {
     ()
 }
 EOF
-T34B_ULET=$("$GEISHA_BIN" check "$TMP_DIR/t34b_unused_res_let.gsa" 2>&1)
+T34B_ULET=$("$SIDRA_BIN" check "$TMP_DIR/t34b_unused_res_let.sdr" 2>&1)
 if ! echo "$T34B_ULET" | grep -q "warning\[unused-result\]"; then
     echo "FAIL [unused_result_let]: expected warning[unused-result], got: $T34B_ULET" >&2
     exit 1
 fi
 
 # Deprecation & style lint warnings + hard-removed legacy syntax/APIs + opaque stdlib enforcement:
-cat > "$TMP_DIR/t34b_deprecations.gsa" << 'EOF'
+cat > "$TMP_DIR/t34b_deprecations.sdr" << 'EOF'
 use std.task.sleepMs
 use sys.ffi.gcTryDeref
 use std.str.{strHash, i64ToHex16, floatToHex16}
@@ -2917,7 +2917,7 @@ def main(): Void = {
     sleepMs(0)
 }
 EOF
-T34B_DEP=$("$GEISHA_BIN" check "$TMP_DIR/t34b_deprecations.gsa" 2>&1)
+T34B_DEP=$("$SIDRA_BIN" check "$TMP_DIR/t34b_deprecations.sdr" 2>&1)
 for pat in "'std.task.sleepMs' is deprecated" "'sys.ffi.gcTryDeref' is deprecated" "'std.str.strHash' is deprecated" "'std.str.i64ToHex16' is deprecated" "'std.str.floatToHex16' is deprecated" "warning\[style\]: ADT constructor 'MkLegacyBox'"; do
     if ! echo "$T34B_DEP" | grep -q "$pat"; then
         echo "FAIL [deprecations_lint]: expected '$pat', got: $T34B_DEP" >&2
@@ -2926,7 +2926,7 @@ for pat in "'std.task.sleepMs' is deprecated" "'sys.ffi.gcTryDeref' is deprecate
 done
 
 # Stage 1A: `type Int64 = Int` transparent alias, `i64` suffix strict Int, 64-bit Hash Int, and `*64` deprecation warnings:
-cat > "$TMP_DIR/t34b_int64_unify.gsa" << 'EOF'
+cat > "$TMP_DIR/t34b_int64_unify.sdr" << 'EOF'
 use std.show.show
 use std.hash.hash
 use std.str.{i64ToStr, parseInt64}
@@ -2943,19 +2943,19 @@ def main(): Void = {
     printLn(show(y) + "|" + (if (hLo != hHi) "diff64" else "same"))
 }
 EOF
-T34B_I64_CHK=$("$GEISHA_BIN" check "$TMP_DIR/t34b_int64_unify.gsa" 2>&1)
+T34B_I64_CHK=$("$SIDRA_BIN" check "$TMP_DIR/t34b_int64_unify.sdr" 2>&1)
 for pat in "'intToI64' is deprecated" "'i64ToInt' is deprecated" "'std.str.i64ToStr' is deprecated" "'std.str.parseInt64' is deprecated" "'bitAnd64' is deprecated" "'std.bits.popCount64' is deprecated"; do
     if ! echo "$T34B_I64_CHK" | grep -q "$pat"; then
         echo "FAIL [int64_deprecations]: expected '$pat', got: $T34B_I64_CHK" >&2
         exit 1
     fi
 done
-"$GEISHA_BIN" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/t34b_int64_unify$EXE_EXT" "$TMP_DIR/t34b_int64_unify.gsa"
+"$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/t34b_int64_unify$EXE_EXT" "$TMP_DIR/t34b_int64_unify.sdr"
 assert_eq "int64_unify_run" "35|diff64" "$("$TMP_DIR/t34b_int64_unify$EXE_EXT")"
-cat > "$TMP_DIR/t34b_i64_not_i32.gsa" << 'EOF'
+cat > "$TMP_DIR/t34b_i64_not_i32.sdr" << 'EOF'
 def main(): Void = { let _x: Int32 = 10i64; () }
 EOF
-if "$GEISHA_BIN" check "$TMP_DIR/t34b_i64_not_i32.gsa" >/dev/null 2>&1; then
+if "$SIDRA_BIN" check "$TMP_DIR/t34b_i64_not_i32.sdr" >/dev/null 2>&1; then
     echo "FAIL [i64_not_i32]: 10i64 must not coerce to Int32" >&2
     exit 1
 fi
@@ -2964,7 +2964,7 @@ fi
 # (a) Entry `type Int = Bool` must not capture built-in `Int64` (direct, generic alias, or instance method) in another module
 SHADOW_I64_DIR="$TMP_DIR/t34b_int_shadow_mod"
 mkdir -p "$SHADOW_I64_DIR"
-cat > "$SHADOW_I64_DIR/library.gsa" << 'EOF'
+cat > "$SHADOW_I64_DIR/library.sdr" << 'EOF'
 pub type Identity a = a
 pub concept Check a {
     def passes(x: a): Bool
@@ -2975,23 +2975,23 @@ pub instance Check Int64 {
 pub def isTen(x: Int64): Bool = x == 10i64
 pub def keep(v: Identity Int64): Identity Int64 = v
 EOF
-cat > "$SHADOW_I64_DIR/main.gsa" << 'EOF'
+cat > "$SHADOW_I64_DIR/main.sdr" << 'EOF'
 use library.{isTen, keep, passes}
 type Int = Bool
 def main(): Void = printLn(if (isTen(keep(10i64)) && passes(10i64)) "pass" else "fail")
 EOF
-"$GEISHA_BIN" --src-root "$SHADOW_I64_DIR" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/t34b_int_shadow$EXE_EXT" "$SHADOW_I64_DIR/main.gsa"
+"$SIDRA_BIN" --src-root "$SHADOW_I64_DIR" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/t34b_int_shadow$EXE_EXT" "$SHADOW_I64_DIR/main.sdr"
 assert_eq "int64_not_captured_by_user_type_int" "pass" "$("$TMP_DIR/t34b_int_shadow$EXE_EXT")"
-cat > "$SHADOW_I64_DIR/main_bad.gsa" << 'EOF'
+cat > "$SHADOW_I64_DIR/main_bad.sdr" << 'EOF'
 use library.keep
 type Int = Bool
 def main(): Void = { let _ = keep(true); () }
 EOF
-if "$GEISHA_BIN" check --src-root "$SHADOW_I64_DIR" "$SHADOW_I64_DIR/main_bad.gsa" >/dev/null 2>&1; then
+if "$SIDRA_BIN" check --src-root "$SHADOW_I64_DIR" "$SHADOW_I64_DIR/main_bad.sdr" >/dev/null 2>&1; then
     echo "FAIL [int64_generic_alias_reject_bool]: expected keep(true) to fail when entry defines type Int = Bool" >&2
     exit 1
 fi
-cat > "$SHADOW_I64_DIR/library_bad_inst.gsa" << 'EOF'
+cat > "$SHADOW_I64_DIR/library_bad_inst.sdr" << 'EOF'
 pub concept CheckBad a {
     def passesBad(x: a): Bool
 }
@@ -2999,78 +2999,78 @@ pub instance CheckBad Int64 {
     def passesBad(x) = if (x) true else false
 }
 EOF
-cat > "$SHADOW_I64_DIR/main_bad_inst.gsa" << 'EOF'
+cat > "$SHADOW_I64_DIR/main_bad_inst.sdr" << 'EOF'
 use library_bad_inst.passesBad
 type Int = Bool
 def main(): Void = { let _ = passesBad(10i64); () }
 EOF
-if "$GEISHA_BIN" check --src-root "$SHADOW_I64_DIR" "$SHADOW_I64_DIR/main_bad_inst.gsa" >/dev/null 2>&1; then
+if "$SIDRA_BIN" check --src-root "$SHADOW_I64_DIR" "$SHADOW_I64_DIR/main_bad_inst.sdr" >/dev/null 2>&1; then
     echo "FAIL [int64_instance_method_reject_bool]: expected instance CheckBad Int64 with if (x) to fail when entry defines type Int = Bool" >&2
     exit 1
 fi
 
 # (b) Local/top-level shadowed `intToI64` must not trigger deprecation warning
-cat > "$TMP_DIR/t34b_shadow_inttoi64.gsa" << 'EOF'
+cat > "$TMP_DIR/t34b_shadow_inttoi64.sdr" << 'EOF'
 def main(): Void = {
     let intToI64 = (n: Int) -> n + 9;
     let _ = intToI64(5);
     ()
 }
 EOF
-T34B_SHDW_CHK=$("$GEISHA_BIN" check "$TMP_DIR/t34b_shadow_inttoi64.gsa" 2>&1)
+T34B_SHDW_CHK=$("$SIDRA_BIN" check "$TMP_DIR/t34b_shadow_inttoi64.sdr" 2>&1)
 if echo "$T34B_SHDW_CHK" | grep -q "warning\[deprecated\]"; then
     echo "FAIL [shadow_inttoi64_no_warn]: shadowed local intToI64 must not emit deprecation warning, got: $T34B_SHDW_CHK" >&2
     exit 1
 fi
 
-# (c) User directory named `cache/p/local` & `..` traversal out of GEISHA_HOME/cache/p still warn;
-#     symlink / relative GEISHA_HOME still suppress cached package warnings
+# (c) User directory named `cache/p/local` & `..` traversal out of SIDRA_HOME/cache/p still warn;
+#     symlink / relative SIDRA_HOME still suppress cached package warnings
 mkdir -p "$TMP_DIR/cache/p/local"
-cat > "$TMP_DIR/cache/p/local/warn.gsa" << 'EOF'
+cat > "$TMP_DIR/cache/p/local/warn.sdr" << 'EOF'
 def main(): Void = { let _ = bitNot64(1); () }
 EOF
-T34B_CACHEP_CHK=$("$GEISHA_BIN" check "$TMP_DIR/cache/p/local/warn.gsa" 2>&1)
+T34B_CACHEP_CHK=$("$SIDRA_BIN" check "$TMP_DIR/cache/p/local/warn.sdr" 2>&1)
 if ! echo "$T34B_CACHEP_CHK" | grep -q "'bitNot64' is deprecated"; then
     echo "FAIL [local_cache_p_still_warns]: user file under cache/p/local must still warn, got: $T34B_CACHEP_CHK" >&2
     exit 1
 fi
 T34B_HOME_REAL="$TMP_DIR/t34b_ghome_real"
 mkdir -p "$T34B_HOME_REAL/cache/p/dep-0.1.0-abc/src" "$TMP_DIR/t34b_user_proj"
-cat > "$T34B_HOME_REAL/cache/p/dep-0.1.0-abc/src/dep.gsa" << 'EOF'
+cat > "$T34B_HOME_REAL/cache/p/dep-0.1.0-abc/src/dep.sdr" << 'EOF'
 pub def oldDep(): Int = bitNot64(1)
 EOF
-cat > "$TMP_DIR/t34b_user_proj/main.gsa" << 'EOF'
+cat > "$TMP_DIR/t34b_user_proj/main.sdr" << 'EOF'
 use dep.oldDep
 def main(): Void = { let _ = oldDep(); () }
 EOF
-cat > "$TMP_DIR/t34b_user_proj/local_warn.gsa" << 'EOF'
+cat > "$TMP_DIR/t34b_user_proj/local_warn.sdr" << 'EOF'
 def main(): Void = { let _ = bitNot64(1); () }
 EOF
 if [ -z "$EXE_EXT" ]; then
     ln -s "$T34B_HOME_REAL" "$TMP_DIR/t34b_ghome_link"
-    T34B_LINK_CHK=$(GEISHA_HOME="$TMP_DIR/t34b_ghome_link" "$GEISHA_BIN" check --pkg "dep=$T34B_HOME_REAL/cache/p/dep-0.1.0-abc/src" "$TMP_DIR/t34b_user_proj/main.gsa" 2>&1)
+    T34B_LINK_CHK=$(SIDRA_HOME="$TMP_DIR/t34b_ghome_link" "$SIDRA_BIN" check --pkg "dep=$T34B_HOME_REAL/cache/p/dep-0.1.0-abc/src" "$TMP_DIR/t34b_user_proj/main.sdr" 2>&1)
     if echo "$T34B_LINK_CHK" | grep -q "warning\[deprecated\]"; then
-        echo "FAIL [geisha_home_symlink_cache_suppress]: symlink GEISHA_HOME should suppress cached dep warning, got: $T34B_LINK_CHK" >&2
+        echo "FAIL [sidra_home_symlink_cache_suppress]: symlink SIDRA_HOME should suppress cached dep warning, got: $T34B_LINK_CHK" >&2
         exit 1
     fi
     T34B_BS_DIR="$T34B_HOME_REAL/cache/p\\local"
     mkdir -p "$T34B_BS_DIR"
-    cat > "$T34B_BS_DIR/warn.gsa" << 'EOF'
+    cat > "$T34B_BS_DIR/warn.sdr" << 'EOF'
 def main(): Void = { let _ = bitNot64(1); () }
 EOF
-    T34B_BS_CHK=$(GEISHA_HOME="$T34B_HOME_REAL" "$GEISHA_BIN" check "$T34B_BS_DIR/warn.gsa" 2>&1)
+    T34B_BS_CHK=$(SIDRA_HOME="$T34B_HOME_REAL" "$SIDRA_BIN" check "$T34B_BS_DIR/warn.sdr" 2>&1)
     if ! echo "$T34B_BS_CHK" | grep -q "'bitNot64' is deprecated"; then
         echo "FAIL [posix_backslash_dir_still_warns]: POSIX dir p\\local must still warn, got: $T34B_BS_CHK" >&2
         exit 1
     fi
 fi
-T34B_ABS_BIN="$(cd "$(dirname "$GEISHA_BIN")" && pwd)/$(basename "$GEISHA_BIN")"
-T34B_REL_CHK=$(cd "$TMP_DIR" && GEISHA_HOME="t34b_ghome_real" "$T34B_ABS_BIN" check --pkg "dep=$T34B_HOME_REAL/cache/p/dep-0.1.0-abc/src" "$TMP_DIR/t34b_user_proj/main.gsa" 2>&1)
+T34B_ABS_BIN="$(cd "$(dirname "$SIDRA_BIN")" && pwd)/$(basename "$SIDRA_BIN")"
+T34B_REL_CHK=$(cd "$TMP_DIR" && SIDRA_HOME="t34b_ghome_real" "$T34B_ABS_BIN" check --pkg "dep=$T34B_HOME_REAL/cache/p/dep-0.1.0-abc/src" "$TMP_DIR/t34b_user_proj/main.sdr" 2>&1)
 if echo "$T34B_REL_CHK" | grep -q "warning\[deprecated\]"; then
-    echo "FAIL [geisha_home_relative_cache_suppress]: relative GEISHA_HOME should suppress cached dep warning, got: $T34B_REL_CHK" >&2
+    echo "FAIL [sidra_home_relative_cache_suppress]: relative SIDRA_HOME should suppress cached dep warning, got: $T34B_REL_CHK" >&2
     exit 1
 fi
-T34B_DOTDOT_CHK=$(GEISHA_HOME="$T34B_HOME_REAL" "$GEISHA_BIN" check "$T34B_HOME_REAL/cache/p/../../../t34b_user_proj/local_warn.gsa" 2>&1)
+T34B_DOTDOT_CHK=$(SIDRA_HOME="$T34B_HOME_REAL" "$SIDRA_BIN" check "$T34B_HOME_REAL/cache/p/../../../t34b_user_proj/local_warn.sdr" 2>&1)
 if ! echo "$T34B_DOTDOT_CHK" | grep -q "'bitNot64' is deprecated"; then
     echo "FAIL [cache_p_dotdot_escape_still_warns]: user file reached via cache/p/../../.. must still warn, got: $T34B_DOTDOT_CHK" >&2
     exit 1
@@ -3078,123 +3078,123 @@ fi
 PASS=$((PASS + 1))
 
 # Verify removed legacy syntax & stdlib/builtin items + opaque stdlib containers are rejected:
-cat > "$TMP_DIR/t34b_rm_open.gsa" << 'EOF'
+cat > "$TMP_DIR/t34b_rm_open.sdr" << 'EOF'
 open std.option
 def main(): Void = ()
 EOF
-if "$GEISHA_BIN" check "$TMP_DIR/t34b_rm_open.gsa" >/dev/null 2>&1; then
+if "$SIDRA_BIN" check "$TMP_DIR/t34b_rm_open.sdr" >/dev/null 2>&1; then
     echo "FAIL [removed_open_rejected]: open should be rejected" >&2
     exit 1
 fi
 
-cat > "$TMP_DIR/t34b_rm_ensures.gsa" << 'EOF'
+cat > "$TMP_DIR/t34b_rm_ensures.sdr" << 'EOF'
 def inc(x: Int): Int
     ensures |r| r == x + 1
 = x + 1
 def main(): Void = ()
 EOF
-if "$GEISHA_BIN" check "$TMP_DIR/t34b_rm_ensures.gsa" >/dev/null 2>&1; then
+if "$SIDRA_BIN" check "$TMP_DIR/t34b_rm_ensures.sdr" >/dev/null 2>&1; then
     echo "FAIL [removed_ensures_pipe_rejected]: ensures |r| should be rejected" >&2
     exit 1
 fi
 
-cat > "$TMP_DIR/t34b_rm_strmap.gsa" << 'EOF'
+cat > "$TMP_DIR/t34b_rm_strmap.sdr" << 'EOF'
 use std.map.{StrMap, strMapNew}
 def main(): Void = { let _m: StrMap Int = strMapNew(); () }
 EOF
-if "$GEISHA_BIN" check "$TMP_DIR/t34b_rm_strmap.gsa" >/dev/null 2>&1; then
+if "$SIDRA_BIN" check "$TMP_DIR/t34b_rm_strmap.sdr" >/dev/null 2>&1; then
     echo "FAIL [removed_strmap_rejected]: StrMap should be rejected" >&2
     exit 1
 fi
 
-cat > "$TMP_DIR/t34b_rm_gchandle.gsa" << 'EOF'
+cat > "$TMP_DIR/t34b_rm_gchandle.sdr" << 'EOF'
 def main(): Void = { let _ = gcHandleNew(42); () }
 EOF
-if "$GEISHA_BIN" check "$TMP_DIR/t34b_rm_gchandle.gsa" >/dev/null 2>&1; then
+if "$SIDRA_BIN" check "$TMP_DIR/t34b_rm_gchandle.sdr" >/dev/null 2>&1; then
     echo "FAIL [removed_gchandle_rejected]: gcHandleNew should be rejected" >&2
     exit 1
 fi
 
-cat > "$TMP_DIR/t34b_opaque_vec.gsa" << 'EOF'
+cat > "$TMP_DIR/t34b_opaque_vec.sdr" << 'EOF'
 use std.vec.Vec
 def main(): Void = { let _ = Vec { arr: cellNew(arrayNew(1, 0)), len: cellNew(0) }; () }
 EOF
-if "$GEISHA_BIN" check "$TMP_DIR/t34b_opaque_vec.gsa" >/dev/null 2>&1; then
+if "$SIDRA_BIN" check "$TMP_DIR/t34b_opaque_vec.sdr" >/dev/null 2>&1; then
     echo "FAIL [opaque_vec_construct_rejected]: Vec construction outside std.vec should be rejected" >&2
     exit 1
 fi
 
-cat > "$TMP_DIR/t34b_opaque_map_field.gsa" << 'EOF'
+cat > "$TMP_DIR/t34b_opaque_map_field.sdr" << 'EOF'
 use std.map.{Map, mapNew}
 def main(): Void = { let m: Map Int Int = mapNew(); let _ = m.counts; () }
 EOF
-if "$GEISHA_BIN" check "$TMP_DIR/t34b_opaque_map_field.gsa" >/dev/null 2>&1; then
+if "$SIDRA_BIN" check "$TMP_DIR/t34b_opaque_map_field.sdr" >/dev/null 2>&1; then
     echo "FAIL [opaque_map_field_rejected]: Map.counts field access outside std.map should be rejected" >&2
     exit 1
 fi
 
 # Astra PR #118 review regressions:
 # (1) `Child` is opaque outside `sys.proc`
-cat > "$TMP_DIR/t34b_opaque_child.gsa" << 'EOF'
+cat > "$TMP_DIR/t34b_opaque_child.sdr" << 'EOF'
 use sys.proc.Child
 def main(): Void = { let _ = Child { pid: 1, ownGroup: false, stdin: None, stdout: None, stderr: None }; () }
 EOF
-if "$GEISHA_BIN" check "$TMP_DIR/t34b_opaque_child.gsa" >/dev/null 2>&1; then
+if "$SIDRA_BIN" check "$TMP_DIR/t34b_opaque_child.sdr" >/dev/null 2>&1; then
     echo "FAIL [opaque_child_rejected]: Child construction outside sys.proc should be rejected" >&2
     exit 1
 fi
 
-# (2) `foo.gsa` and `foo/mod.gsa` coexist cleanly in package discovery (`geisha verify` & `geisha doc`)
+# (2) `foo.sdr` and `foo/mod.sdr` coexist cleanly in package discovery (`sidra verify` & `sidra doc`)
 MOD_COEX_DIR="$TMP_DIR/t34b_mod_coexist"
 mkdir -p "$MOD_COEX_DIR/src/foo"
-cat > "$MOD_COEX_DIR/geisha.toml" << 'EOF'
+cat > "$MOD_COEX_DIR/sidra.toml" << 'EOF'
 name = "modcoex"
 version = "0.1.0"
 EOF
-cat > "$MOD_COEX_DIR/src/foo.gsa" << 'EOF'
+cat > "$MOD_COEX_DIR/src/foo.sdr" << 'EOF'
 pub verified def okId(x: Int): Int
     ensures r -> r == x
 = x
 EOF
-cat > "$MOD_COEX_DIR/src/foo/mod.gsa" << 'EOF'
+cat > "$MOD_COEX_DIR/src/foo/mod.sdr" << 'EOF'
 pub verified def badId(x: Int): Int
     ensures r -> r == x
 = x + 1
 EOF
-ABS_GEISHA_MC="$(cd "$(dirname "$GEISHA_BIN")" && pwd)/$(basename "$GEISHA_BIN")"
-MC_DOC="$(cd "$MOD_COEX_DIR" && "$ABS_GEISHA_MC" doc 2>&1)"
+ABS_SIDRA_MC="$(cd "$(dirname "$SIDRA_BIN")" && pwd)/$(basename "$SIDRA_BIN")"
+MC_DOC="$(cd "$MOD_COEX_DIR" && "$ABS_SIDRA_MC" doc 2>&1)"
 if ! printf '%s\n' "$MC_DOC" | grep -q "foo\.mod"; then
-    echo "FAIL [mod_coexist_doc]: expected 'foo.mod' in geisha doc output, got: $MC_DOC" >&2
+    echo "FAIL [mod_coexist_doc]: expected 'foo.mod' in sidra doc output, got: $MC_DOC" >&2
     exit 1
 fi
 if command -v z3 >/dev/null 2>&1; then
-    if (cd "$MOD_COEX_DIR" && "$ABS_GEISHA_MC" verify >/dev/null 2>&1); then
-        echo "FAIL [mod_coexist_verify]: package geisha verify must not skip src/foo/mod.gsa failing contract" >&2
+    if (cd "$MOD_COEX_DIR" && "$ABS_SIDRA_MC" verify >/dev/null 2>&1); then
+        echo "FAIL [mod_coexist_verify]: package sidra verify must not skip src/foo/mod.sdr failing contract" >&2
         exit 1
     fi
 fi
 
-# (3) `scripts/bench_scope_alloc/workload.gsa` must stay valid under `geisha check`
-if ! "$GEISHA_BIN" check scripts/bench_scope_alloc/workload.gsa >/dev/null 2>&1; then
-    echo "FAIL [bench_scope_alloc_check]: scripts/bench_scope_alloc/workload.gsa failed geisha check" >&2
+# (3) `scripts/bench_scope_alloc/workload.sdr` must stay valid under `sidra check`
+if ! "$SIDRA_BIN" check scripts/bench_scope_alloc/workload.sdr >/dev/null 2>&1; then
+    echo "FAIL [bench_scope_alloc_check]: scripts/bench_scope_alloc/workload.sdr failed sidra check" >&2
     exit 1
 fi
 
-# (4) Ordinary identifiers `open` and `mod` preserve indentation in `geisha fmt`
-cat > "$TMP_DIR/t34b_fmt_open_mod.gsa" << 'EOF'
+# (4) Ordinary identifiers `open` and `mod` preserve indentation in `sidra fmt`
+cat > "$TMP_DIR/t34b_fmt_open_mod.sdr" << 'EOF'
 def open(mod: Int): Int = mod
 def caller(): Int =
     open(1)
 def main(): Void = ()
 EOF
-FMT_OPEN_MOD="$("$GEISHA_BIN" fmt --stdout "$TMP_DIR/t34b_fmt_open_mod.gsa")"
+FMT_OPEN_MOD="$("$SIDRA_BIN" fmt --stdout "$TMP_DIR/t34b_fmt_open_mod.sdr")"
 if ! printf '%s\n' "$FMT_OPEN_MOD" | grep -q '^    open(1)$'; then
     echo "FAIL [fmt_open_indent]: expected indented '    open(1)', got: $FMT_OPEN_MOD" >&2
     exit 1
 fi
 
 # (5) JSON bench preserves inherited stdin (parity with text bench)
-cat > "$TMP_DIR/t34b_bench_stdin.gsa" << 'EOF'
+cat > "$TMP_DIR/t34b_bench_stdin.sdr" << 'EOF'
 use std.bench.bench
 use sys.io.readLine
 
@@ -3204,14 +3204,14 @@ def main(): Void = {
     ()
 }
 EOF
-BENCH_JSON_STDIN="$(printf 'fixture\n' | "$GEISHA_BIN" bench "$TMP_DIR/t34b_bench_stdin.gsa" --iters 5 --warmup 1 --rounds 1 --json --runtime "$GEISHA_RUNTIME" 2>&1)"
+BENCH_JSON_STDIN="$(printf 'fixture\n' | "$SIDRA_BIN" bench "$TMP_DIR/t34b_bench_stdin.sdr" --iters 5 --warmup 1 --rounds 1 --json --runtime "$SIDRA_RUNTIME" 2>&1)"
 if ! printf '%s\n' "$BENCH_JSON_STDIN" | grep -q '"name":"fixture"'; then
     echo "FAIL [bench_json_stdin]: expected inherited stdin 'fixture', got: $BENCH_JSON_STDIN" >&2
     exit 1
 fi
 
 # (5b) `spawn` & `runCapture` sign-extend absent int32 `-1` fds to `None` across Inherit/Null/single-pipe combinations
-cat > "$TMP_DIR/t34b_proc_absent_fds.gsa" << 'EOF'
+cat > "$TMP_DIR/t34b_proc_absent_fds.sdr" << 'EOF'
 use sys.proc.{Inherit, Null, Piped, command, cmdStdio, spawn, childStdin, childStdout, childStderr, childWait, runCapture}
 use std.option.{Option, Some, None}
 use std.result.{Result, Ok, Err}
@@ -3247,12 +3247,12 @@ def main(): Void = {
 }
 EOF
 if [ "$IS_WIN" = "0" ]; then
-    "$GEISHA_BIN" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/t34b_proc_absent_fds$EXE_EXT" "$TMP_DIR/t34b_proc_absent_fds.gsa"
+    "$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/t34b_proc_absent_fds$EXE_EXT" "$TMP_DIR/t34b_proc_absent_fds.sdr"
     assert_eq "proc_absent_fds_sign_extend" "NNN|NSN|fixture:|:err" "$("$TMP_DIR/t34b_proc_absent_fds$EXE_EXT")"
 fi
 
 # (6) Vec Foldable re-entrant mutation contract (snapshots len, reads live Vec via vecGet)
-cat > "$TMP_DIR/t34b_vec_reentrant.gsa" << 'EOF'
+cat > "$TMP_DIR/t34b_vec_reentrant.sdr" << 'EOF'
 use std.vec.{vecNew, vecPush, vecSet}
 use std.control.forEach
 use std.str.intToStr
@@ -3274,15 +3274,15 @@ def main(): Void = {
     printLn(intToStr(@sum))
 }
 EOF
-"$GEISHA_BIN" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/t34b_vec_reentrant$EXE_EXT" "$TMP_DIR/t34b_vec_reentrant.gsa"
+"$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/t34b_vec_reentrant$EXE_EXT" "$TMP_DIR/t34b_vec_reentrant.sdr"
 assert_eq "vec_foldable_reentrant_live" "126" "$("$TMP_DIR/t34b_vec_reentrant$EXE_EXT")"
 
-cat > "$TMP_DIR/t34b_array_hint.gsa" << 'EOF'
+cat > "$TMP_DIR/t34b_array_hint.sdr" << 'EOF'
 def f(a: Array Int): Int = arrayLen(a)
 def main(): Void = ()
 EOF
-T34B_ARRH=$("$GEISHA_BIN" check "$TMP_DIR/t34b_array_hint.gsa" 2>&1 || true)
-if "$GEISHA_BIN" check "$TMP_DIR/t34b_array_hint.gsa" >/dev/null 2>&1 || ! echo "$T34B_ARRH" | grep -q "MutArray"; then
+T34B_ARRH=$("$SIDRA_BIN" check "$TMP_DIR/t34b_array_hint.sdr" 2>&1 || true)
+if "$SIDRA_BIN" check "$TMP_DIR/t34b_array_hint.sdr" >/dev/null 2>&1 || ! echo "$T34B_ARRH" | grep -q "MutArray"; then
     echo "FAIL [array_mutarray_hint]: expected MutArray hint, got: $T34B_ARRH" >&2
     exit 1
 fi
@@ -3290,7 +3290,7 @@ fi
 # Astra Round 1 regression checks:
 # 1. Nested GCHandle, gcPin(()), gcPin(ptrNull()), atomic gcTryDeref, nested CFnPtr extern ptr,
 #    boxed >64B transparent newtype export, generic Wrap Float CStruct HFA, & ObjC String='*' encoding
-cat > "$TMP_DIR/t34b_r2_reg.gsa" << 'EOF'
+cat > "$TMP_DIR/t34b_r2_reg.sdr" << 'EOF'
 use std.option.{Option, Some, None}
 use std.str.intToStr
 use sys.gc.tryDeref as gcTryDeref
@@ -3301,10 +3301,10 @@ data Result(Int)
 extern data Big9 { a0: Int64, a1: Int64, a2: Int64, a3: Int64, a4: Int64, a5: Int64, a6: Int64, a7: Int64, a8: Int64 }
 data WrapBig(Big9)
 
-pub extern "gs_test_wrap_big_id" def wrapBigId(w: WrapBig): WrapBig = w
+pub extern "sdr_test_wrap_big_id" def wrapBigId(w: WrapBig): WrapBig = w
 
 extern data GenericPt { x: Wrap Float, y: Wrap Float }
-pub extern "gs_test_generic_pt_sum" def genericPtSum(p: GenericPt): Float =
+pub extern "sdr_test_generic_pt_sum" def genericPtSum(p: GenericPt): Float =
     match (p.x, p.y) { (Wrap(a), Wrap(b)) -> a + b }
 
 def idInt(x: Int): Int = x
@@ -3341,7 +3341,7 @@ def main(): Void = {
     printLn(intToStr(v) + "|" + (if (uValid && nValid) "ok" else "bad") + "|" + intToStr(nRes) + "|" + sEnc)
 }
 EOF
-"$GEISHA_BIN" "$TMP_DIR/t34b_r2_reg.gsa" -o "$TMP_DIR/t34b_r2_reg"
+"$SIDRA_BIN" "$TMP_DIR/t34b_r2_reg.sdr" -o "$TMP_DIR/t34b_r2_reg"
 T34B_R2_OUT=$("$TMP_DIR/t34b_r2_reg")
 if [ "$T34B_R2_OUT" != "37|ok|42|v@:*" ]; then
     echo "FAIL [ffi_safety_r2_reg]: got '$T34B_R2_OUT', expected '37|ok|42|v@:*'" >&2
@@ -3349,85 +3349,85 @@ if [ "$T34B_R2_OUT" != "37|ok|42|v@:*" ]; then
 fi
 
 # Verify GenericPt (Wrap Float fields) lowers to floating-point ABI ([2 x double] on arm64, double on SysV x86_64; indirect ptr on Win64)
-"$GEISHA_BIN" -e "$TMP_DIR/t34b_r2_reg.gsa" -o "$TMP_DIR/t34b_r2_reg.ll"
+"$SIDRA_BIN" -e "$TMP_DIR/t34b_r2_reg.sdr" -o "$TMP_DIR/t34b_r2_reg.ll"
 if [ "$IS_WIN" = "0" ]; then
-    if ! grep -q "define .*@gs_test_generic_pt_sum.*double" "$TMP_DIR/t34b_r2_reg.ll"; then
+    if ! grep -q "define .*@sdr_test_generic_pt_sum.*double" "$TMP_DIR/t34b_r2_reg.ll"; then
         echo "FAIL [generic_wrap_float_cabi]: expected double/HFA ABI for GenericPt in LLVM IR" >&2
         exit 1
     fi
 else
-    if ! grep -q "define .*@gs_test_generic_pt_sum(ptr " "$TMP_DIR/t34b_r2_reg.ll"; then
+    if ! grep -q "define .*@sdr_test_generic_pt_sum(ptr " "$TMP_DIR/t34b_r2_reg.ll"; then
         echo "FAIL [generic_wrap_float_cabi_win64]: expected indirect ptr ABI for 16B GenericPt on Win64" >&2
         exit 1
     fi
 fi
 
 # Polymorphic NoScoped escape through generic wrapper must be rejected
-cat > "$TMP_DIR/t34b_poly_noscoped.gsa" << 'EOF'
+cat > "$TMP_DIR/t34b_poly_noscoped.sdr" << 'EOF'
 def wrapPin(x: a): GCHandle a = gcPin(x)
 def main(): Void = withAlloca(16, (sp) -> { let h = wrapPin(sp); gcUnpin(h) })
 EOF
-if "$GEISHA_BIN" check "$TMP_DIR/t34b_poly_noscoped.gsa" >/dev/null 2>&1; then
+if "$SIDRA_BIN" check "$TMP_DIR/t34b_poly_noscoped.sdr" >/dev/null 2>&1; then
     echo "FAIL [poly_noscoped_rejected]: polymorphic wrapPin(ScopedPtr) should be rejected" >&2
     exit 1
 fi
 
 # Polymorphic extern ptr & polymorphic cFnPtrTyped must be rejected at frontend
-cat > "$TMP_DIR/t34b_poly_extptr.gsa" << 'EOF'
+cat > "$TMP_DIR/t34b_poly_extptr.sdr" << 'EOF'
 extern ptr def polyCall(fp: CFnPtr (a -> a), x: a): a
 def main(): Void = ()
 EOF
-if "$GEISHA_BIN" check "$TMP_DIR/t34b_poly_extptr.gsa" >/dev/null 2>&1; then
+if "$SIDRA_BIN" check "$TMP_DIR/t34b_poly_extptr.sdr" >/dev/null 2>&1; then
     echo "FAIL [poly_extptr_rejected]: polymorphic extern ptr should be rejected" >&2
     exit 1
 fi
 
-cat > "$TMP_DIR/t34b_poly_cfnptr.gsa" << 'EOF'
+cat > "$TMP_DIR/t34b_poly_cfnptr.sdr" << 'EOF'
 def identity(x: a): a = x
 def main(): Void = { let _ = cFnPtrTyped(identity); () }
 EOF
-if "$GEISHA_BIN" check "$TMP_DIR/t34b_poly_cfnptr.gsa" >/dev/null 2>&1; then
+if "$SIDRA_BIN" check "$TMP_DIR/t34b_poly_cfnptr.sdr" >/dev/null 2>&1; then
     echo "FAIL [poly_cfnptr_rejected]: polymorphic cFnPtrTyped(identity) should be rejected" >&2
     exit 1
 fi
 
 # WasmGC must explicitly reject GCHandle primitives (including gcHandleRaw) with a GCHandle diagnostic
-cat > "$TMP_DIR/t34b_wgc_handle.gsa" << 'EOF'
+cat > "$TMP_DIR/t34b_wgc_handle.sdr" << 'EOF'
 def main(): Void = { let h = gcPin(37); let _ = gcHandleRaw(h); gcUnpin(h) }
 EOF
-WGC_H_ERR=$("$GEISHA_BIN" --target wasm-gc "$TMP_DIR/t34b_wgc_handle.gsa" -o "$TMP_DIR/t34b_wgc_handle.wasm" 2>&1 || true)
-if "$GEISHA_BIN" --target wasm-gc "$TMP_DIR/t34b_wgc_handle.gsa" -o "$TMP_DIR/t34b_wgc_handle.wasm" >/dev/null 2>&1 || ! echo "$WGC_H_ERR" | grep -q "GCHandle"; then
+WGC_H_ERR=$("$SIDRA_BIN" --target wasm-gc "$TMP_DIR/t34b_wgc_handle.sdr" -o "$TMP_DIR/t34b_wgc_handle.wasm" 2>&1 || true)
+if "$SIDRA_BIN" --target wasm-gc "$TMP_DIR/t34b_wgc_handle.sdr" -o "$TMP_DIR/t34b_wgc_handle.wasm" >/dev/null 2>&1 || ! echo "$WGC_H_ERR" | grep -q "GCHandle"; then
     echo "FAIL [wasmgc_gchandle_rejected]: expected GCHandle unsupported error on wasm-gc, got: $WGC_H_ERR" >&2
     exit 1
 fi
 
 # Astra Round 2 regressions:
 # 1. gcPin used as a first-class function value must retain NoScoped
-cat > "$TMP_DIR/t34b_gcpin_fnval.gsa" << 'EOF'
+cat > "$TMP_DIR/t34b_gcpin_fnval.sdr" << 'EOF'
 def main(): Void = withAlloca(16, (sp) -> { let f = gcPin; let h = f(sp); gcUnpin(h) })
 EOF
-if "$GEISHA_BIN" check "$TMP_DIR/t34b_gcpin_fnval.gsa" >/dev/null 2>&1; then
+if "$SIDRA_BIN" check "$TMP_DIR/t34b_gcpin_fnval.sdr" >/dev/null 2>&1; then
     echo "FAIL [gcpin_fnval_noscoped]: gcPin aliased to local var should still reject ScopedPtr" >&2
     exit 1
 fi
 
 # 2. Boxed >64B newtype inside extern data must be rejected at frontend
-cat > "$TMP_DIR/t34b_boxed_cstruct_field.gsa" << 'EOF'
+cat > "$TMP_DIR/t34b_boxed_cstruct_field.sdr" << 'EOF'
 extern data Big9 { a0: Int64, a1: Int64, a2: Int64, a3: Int64, a4: Int64, a5: Int64, a6: Int64, a7: Int64, a8: Int64 }
 data WrapBig(Big9)
 extern data Envelope { w: WrapBig, tail: Int64 }
 def main(): Void = ()
 EOF
-if "$GEISHA_BIN" check "$TMP_DIR/t34b_boxed_cstruct_field.gsa" >/dev/null 2>&1; then
+if "$SIDRA_BIN" check "$TMP_DIR/t34b_boxed_cstruct_field.sdr" >/dev/null 2>&1; then
     echo "FAIL [boxed_newtype_cstruct_field_rejected]: >64B boxed newtype inside extern data should be rejected" >&2
     exit 1
 fi
 
 # 3. Real C round-trip through ordinary WrapBig constructor (fields 1..9 must come back 1..9, not shifted by ADT tag)
-cat > "$TMP_DIR/t34b_wrapbig_rt.gsa" << 'EOF'
+cat > "$TMP_DIR/t34b_wrapbig_rt.sdr" << 'EOF'
 extern data Big9 { a0: Int64, a1: Int64, a2: Int64, a3: Int64, a4: Int64, a5: Int64, a6: Int64, a7: Int64, a8: Int64 }
 data WrapBig(Big9)
-pub extern "gs_test_wrapbig_roundtrip" def wrapBigRoundtrip(w: WrapBig): WrapBig = match w {
+pub extern "sdr_test_wrapbig_roundtrip" def wrapBigRoundtrip(w: WrapBig): WrapBig = match w {
     WrapBig(b) -> WrapBig(Big9 {
         a0: b.a0, a1: b.a1, a2: b.a2, a3: b.a3, a4: b.a4,
         a5: b.a5, a6: b.a6, a7: b.a7, a8: b.a8
@@ -3438,10 +3438,10 @@ cat > "$TMP_DIR/t34b_wrapbig_host.c" << 'EOF'
 #include <stdint.h>
 #include <stdio.h>
 typedef struct { int64_t a[9]; } Big9;
-extern Big9 gs_test_wrapbig_roundtrip(Big9 in);
+extern Big9 sdr_test_wrapbig_roundtrip(Big9 in);
 int main(void) {
     Big9 in = {{1, 2, 3, 4, 5, 6, 7, 8, 9}};
-    Big9 out = gs_test_wrapbig_roundtrip(in);
+    Big9 out = sdr_test_wrapbig_roundtrip(in);
     for (int i = 0; i < 9; i++) {
         if (out.a[i] != in.a[i]) {
             fprintf(stderr, "mismatch at %d: got %lld expected %lld\n", i, (long long)out.a[i], (long long)in.a[i]);
@@ -3452,8 +3452,8 @@ int main(void) {
     return 0;
 }
 EOF
-"$GEISHA_BIN" --no-main -e "$TMP_DIR/t34b_wrapbig_rt.gsa" -o "$TMP_DIR/t34b_wrapbig_rt.ll"
-$CC $HOST_CC_TARGET -O2 -Wno-override-module -x ir "$TMP_DIR/t34b_wrapbig_rt.ll" -x c "$TMP_DIR/t34b_wrapbig_host.c" -x none "$GEISHA_RUNTIME" $HOST_CC_PTHREAD $HOST_CC_LIBS -o "$TMP_DIR/t34b_wrapbig_host$EXE_EXT"
+"$SIDRA_BIN" --no-main -e "$TMP_DIR/t34b_wrapbig_rt.sdr" -o "$TMP_DIR/t34b_wrapbig_rt.ll"
+$CC $HOST_CC_TARGET -O2 -Wno-override-module -x ir "$TMP_DIR/t34b_wrapbig_rt.ll" -x c "$TMP_DIR/t34b_wrapbig_host.c" -x none "$SIDRA_RUNTIME" $HOST_CC_PTHREAD $HOST_CC_LIBS -o "$TMP_DIR/t34b_wrapbig_host$EXE_EXT"
 T34B_WB_OUT=$("$TMP_DIR/t34b_wrapbig_host$EXE_EXT")
 if [ "$T34B_WB_OUT" != "wrapbig_ok" ]; then
     echo "FAIL [wrapbig_c_roundtrip]: expected wrapbig_ok, got '$T34B_WB_OUT'" >&2
@@ -3467,13 +3467,13 @@ PASS=$((PASS + 1))
 if [ "$(uname -s)" = "Darwin" ]; then
     MAC_APP_DIR="$TMP_DIR/pure_objc_app"
     mkdir -p "$MAC_APP_DIR/src"
-    cat > "$MAC_APP_DIR/geisha.toml" << 'EOF'
+    cat > "$MAC_APP_DIR/sidra.toml" << 'EOF'
 name = "pure_objc_app"
 version = "0.2.0"
-entry = "src/main.gsa"
+entry = "src/main.sdr"
 
 [target.macos]
-bundle_id    = "com.geisha.test.pureobjc"
+bundle_id    = "com.sidra.test.pureobjc"
 bundle_name  = "PureObjcTest"
 min_os       = "14.0"
 frameworks   = ["Foundation", "AppKit"]
@@ -3481,7 +3481,7 @@ link_flags   = ["-lobjc"]
 lsui_element = true
 codesign     = "-"
 EOF
-    cat > "$MAC_APP_DIR/src/main.gsa" << 'EOF'
+    cat > "$MAC_APP_DIR/src/main.sdr" << 'EOF'
 use std.option.{Option, Some, None}
 use std.str.intToStr
 
@@ -3512,9 +3512,9 @@ def customComputeImp(self: Ptr, _cmd: Ptr): Int = {
     cellGet(gBonus)
 }
 
-extern init def registerGeishaObjcClass(): Void = {
+extern init def registerSidraObjcClass(): Void = {
     let sup = objcGetClass("NSObject");
-    match objcAllocClass(sup, "GeishaNativeTestObj", intToI64(0)) {
+    match objcAllocClass(sup, "SidraNativeTestObj", intToI64(0)) {
         Some(cls) -> {
             let _ = classAddMethod(cls, selReg("computeValue"), cFnPtrRaw(cFnPtrTyped(customComputeImp)), "i@:");
             objcRegClass(cls)
@@ -3539,7 +3539,7 @@ def main(): Void = {
     let rectSum = floatToInt(outRect.origin.x + outRect.origin.y + outRect.size.w + outRect.size.h);
 
     // 3. Dynamic ObjC subclass registered in `extern init`
-    let testCls = objcGetClass("GeishaNativeTestObj");
+    let testCls = objcGetClass("SidraNativeTestObj");
     let inst = msgSend0(msgSend0(testCls, selReg("alloc")), selReg("init"));
     let computed = msgSendInt0(inst, selReg("computeValue"));
 
@@ -3547,9 +3547,9 @@ def main(): Void = {
     arPop(pool)
 }
 EOF
-    ABS_GEISHA_BIN="$(cd "$(dirname "$GEISHA_BIN")" && pwd)/$(basename "$GEISHA_BIN")"
-    ABS_GEISHA_RT="$(cd "$(dirname "$GEISHA_RUNTIME")" && pwd)/$(basename "$GEISHA_RUNTIME")"
-    (cd "$MAC_APP_DIR" && "$ABS_GEISHA_BIN" build --target macos-app --runtime "$ABS_GEISHA_RT")
+    ABS_SIDRA_BIN="$(cd "$(dirname "$SIDRA_BIN")" && pwd)/$(basename "$SIDRA_BIN")"
+    ABS_SIDRA_RT="$(cd "$(dirname "$SIDRA_RUNTIME")" && pwd)/$(basename "$SIDRA_RUNTIME")"
+    (cd "$MAC_APP_DIR" && "$ABS_SIDRA_BIN" build --target macos-app --runtime "$ABS_SIDRA_RT")
     APP_BUNDLE="$MAC_APP_DIR/build/PureObjcTest.app"
     if [ ! -f "$APP_BUNDLE/Contents/Info.plist" ] || [ ! -x "$APP_BUNDLE/Contents/MacOS/PureObjcTest" ]; then
         echo "FAIL [macos_app_bundle]: missing Info.plist or executable in $APP_BUNDLE" >&2
@@ -3558,8 +3558,8 @@ EOF
     plutil -lint "$APP_BUNDLE/Contents/Info.plist" >/dev/null
     codesign --verify "$APP_BUNDLE"
     OUT_MAC_APP="$("$APP_BUNDLE/Contents/MacOS/PureObjcTest")"
-    assert_eq "pure_geisha_objc_macos_app" "句序-Slate-Talus|346|42" "$OUT_MAC_APP"
-    echo "PASS [pure_geisha_objc_macos_app]: zero-.m pure Geisha macOS .app bundle + NSString + CGRect objc_msgSend + extern init subclass verified!"
+    assert_eq "pure_sidra_objc_macos_app" "句序-Slate-Talus|346|42" "$OUT_MAC_APP"
+    echo "PASS [pure_sidra_objc_macos_app]: zero-.m pure Sidra macOS .app bundle + NSString + CGRect objc_msgSend + extern init subclass verified!"
     PASS=$((PASS + 1))
 
     # Verify wildcard keychain-access-groups in entitlements is rejected statically (prevents -34018)
@@ -3571,11 +3571,11 @@ EOF
   <array><string>LBDWT733YM.*</string></array>
 </dict></plist>
 EOF
-    cat >> "$MAC_APP_DIR/geisha.toml" << 'EOF'
+    cat >> "$MAC_APP_DIR/sidra.toml" << 'EOF'
 entitlements = "bad.entitlements"
 EOF
-    BAD_ENT_OUT=$( (cd "$MAC_APP_DIR" && "$ABS_GEISHA_BIN" build --target macos-app --runtime "$ABS_GEISHA_RT") 2>&1 || true )
-    if (cd "$MAC_APP_DIR" && "$ABS_GEISHA_BIN" build --target macos-app --runtime "$ABS_GEISHA_RT") >/dev/null 2>&1 || ! echo "$BAD_ENT_OUT" | grep -q -- "-34018"; then
+    BAD_ENT_OUT=$( (cd "$MAC_APP_DIR" && "$ABS_SIDRA_BIN" build --target macos-app --runtime "$ABS_SIDRA_RT") 2>&1 || true )
+    if (cd "$MAC_APP_DIR" && "$ABS_SIDRA_BIN" build --target macos-app --runtime "$ABS_SIDRA_RT") >/dev/null 2>&1 || ! echo "$BAD_ENT_OUT" | grep -q -- "-34018"; then
         echo "FAIL [apple_wildcard_entitlements_rejected]: expected static rejection with -34018 hint, got: $BAD_ENT_OUT" >&2
         exit 1
     fi
@@ -3590,12 +3590,12 @@ EOF
   <key>keychain-access-groups</key>
   <array>
     <!-- Do not use LBDWT733YM.* here -->
-    <string>LBDWT733YM.com.geisha.test</string>
+    <string>LBDWT733YM.com.sidra.test</string>
   </array>
 </dict></plist>
 EOF
-    sed -i '' 's/bad\.entitlements/comment.entitlements/' "$MAC_APP_DIR/geisha.toml"
-    (cd "$MAC_APP_DIR" && "$ABS_GEISHA_BIN" build --target macos-app --runtime "$ABS_GEISHA_RT")
+    sed -i '' 's/bad\.entitlements/comment.entitlements/' "$MAC_APP_DIR/sidra.toml"
+    (cd "$MAC_APP_DIR" && "$ABS_SIDRA_BIN" build --target macos-app --runtime "$ABS_SIDRA_RT")
     echo "PASS [apple_comment_entitlements_ok]: XML comment with wildcard ignored cleanly"
     PASS=$((PASS + 1))
 
@@ -3608,9 +3608,9 @@ EOF
   <array><string>LBDWT733YM.&#42;</string></array>
 </dict></plist>
 EOF
-    sed -i '' 's/comment\.entitlements/entity.entitlements/' "$MAC_APP_DIR/geisha.toml"
-    ENT_ENT_OUT=$( (cd "$MAC_APP_DIR" && "$ABS_GEISHA_BIN" build --target macos-app --runtime "$ABS_GEISHA_RT") 2>&1 || true )
-    if (cd "$MAC_APP_DIR" && "$ABS_GEISHA_BIN" build --target macos-app --runtime "$ABS_GEISHA_RT") >/dev/null 2>&1 || ! echo "$ENT_ENT_OUT" | grep -q -- "-34018"; then
+    sed -i '' 's/comment\.entitlements/entity.entitlements/' "$MAC_APP_DIR/sidra.toml"
+    ENT_ENT_OUT=$( (cd "$MAC_APP_DIR" && "$ABS_SIDRA_BIN" build --target macos-app --runtime "$ABS_SIDRA_RT") 2>&1 || true )
+    if (cd "$MAC_APP_DIR" && "$ABS_SIDRA_BIN" build --target macos-app --runtime "$ABS_SIDRA_RT") >/dev/null 2>&1 || ! echo "$ENT_ENT_OUT" | grep -q -- "-34018"; then
         echo "FAIL [apple_entity_wildcard_rejected]: expected XML entity wildcard rejection, got: $ENT_ENT_OUT" >&2
         exit 1
     fi
@@ -3624,33 +3624,33 @@ EOF
   <array><string>com.example.*</string></array>
 </dict></plist>
 EOF
-    sed -i '' 's/entity\.entitlements/empty_arr.entitlements/' "$MAC_APP_DIR/geisha.toml"
-    (cd "$MAC_APP_DIR" && "$ABS_GEISHA_BIN" build --target macos-app --runtime "$ABS_GEISHA_RT")
+    sed -i '' 's/entity\.entitlements/empty_arr.entitlements/' "$MAC_APP_DIR/sidra.toml"
+    (cd "$MAC_APP_DIR" && "$ABS_SIDRA_BIN" build --target macos-app --runtime "$ABS_SIDRA_RT")
     echo "PASS [apple_plutil_entitlements_edges]: XML entity wildcard rejected & empty keychain array with unrelated wildcard allowed"
     PASS=$((PASS + 1))
 
-    # Also verify pure-Geisha iOS Simulator `.appex` extension packaging when iOS sim runtime is built
-    if [ -f "build/libgeisha_runtime_ios_sim.a" ]; then
-        ABS_IOS_SIM_RT="$(pwd)/build/libgeisha_runtime_ios_sim.a"
+    # Also verify pure-Sidra iOS Simulator `.appex` extension packaging when iOS sim runtime is built
+    if [ -f "build/libsidra_runtime_ios_sim.a" ]; then
+        ABS_IOS_SIM_RT="$(pwd)/build/libsidra_runtime_ios_sim.a"
         IOS_EXT_DIR="$TMP_DIR/pure_ios_ext"
         mkdir -p "$IOS_EXT_DIR/src"
-        cat > "$IOS_EXT_DIR/geisha.toml" << 'EOF'
+        cat > "$IOS_EXT_DIR/sidra.toml" << 'EOF'
 name = "pure_ios_ext"
 version = "0.1.0"
-entry = "src/main.gsa"
+entry = "src/main.sdr"
 
 [target.ios]
-bundle_id       = "com.geisha.test.keyboard"
-bundle_name     = "GeishaKeyboard"
+bundle_id       = "com.sidra.test.keyboard"
+bundle_name     = "SidraKeyboard"
 min_os          = "16.0"
 frameworks      = ["Foundation", "UIKit"]
 link_flags      = ["-lobjc"]
 is_extension    = true
 extension_point = "com.apple.keyboard-service"
-principal_class = "GeishaKeyboardController"
+principal_class = "SidraKeyboardController"
 codesign        = "-"
 EOF
-        cat > "$IOS_EXT_DIR/src/main.gsa" << 'EOF'
+        cat > "$IOS_EXT_DIR/src/main.sdr" << 'EOF'
 use std.option.{Option, Some, None}
 extern "objc_getClass" def objcGetClass(name: String): Ptr
 extern "objc_allocateClassPair" def objcAllocClass(sup: Ptr, name: String, extra: Int64): Option Ptr
@@ -3658,30 +3658,30 @@ extern "objc_registerClassPair" def objcRegClass(cls: Ptr): Void
 
 extern init def registerKeyboardController(): Void = {
     let sup = objcGetClass("UIInputViewController");
-    match objcAllocClass(sup, "GeishaKeyboardController", intToI64(0)) {
+    match objcAllocClass(sup, "SidraKeyboardController", intToI64(0)) {
         Some(cls) -> objcRegClass(cls),
         None -> (),
     }
 }
 EOF
-        (cd "$IOS_EXT_DIR" && "$ABS_GEISHA_BIN" build --target ios-sim-app --runtime "$ABS_IOS_SIM_RT")
-        EXT_BUNDLE="$IOS_EXT_DIR/build/GeishaKeyboard.appex"
-        if [ ! -f "$EXT_BUNDLE/Info.plist" ] || [ ! -x "$EXT_BUNDLE/GeishaKeyboard" ]; then
+        (cd "$IOS_EXT_DIR" && "$ABS_SIDRA_BIN" build --target ios-sim-app --runtime "$ABS_IOS_SIM_RT")
+        EXT_BUNDLE="$IOS_EXT_DIR/build/SidraKeyboard.appex"
+        if [ ! -f "$EXT_BUNDLE/Info.plist" ] || [ ! -x "$EXT_BUNDLE/SidraKeyboard" ]; then
             echo "FAIL [ios_sim_appex_bundle]: missing Info.plist or binary in $EXT_BUNDLE" >&2
             exit 1
         fi
         plutil -lint "$EXT_BUNDLE/Info.plist" >/dev/null
-        if ! grep -q "GeishaKeyboardController" "$EXT_BUNDLE/Info.plist" || ! grep -q "com.apple.keyboard-service" "$EXT_BUNDLE/Info.plist"; then
+        if ! grep -q "SidraKeyboardController" "$EXT_BUNDLE/Info.plist" || ! grep -q "com.apple.keyboard-service" "$EXT_BUNDLE/Info.plist"; then
             echo "FAIL [ios_sim_appex_plist]: missing NSExtensionPrincipalClass or NSExtensionPointIdentifier in Info.plist" >&2
             exit 1
         fi
-        echo "PASS [ios_sim_appex_bundle]: pure Geisha iOS Simulator .appex extension with extern init UIInputViewController subclass built and signed!"
+        echo "PASS [ios_sim_appex_bundle]: pure Sidra iOS Simulator .appex extension with extern init UIInputViewController subclass built and signed!"
         PASS=$((PASS + 1))
     fi
 fi
 
-# 36. Radix/Separator Literals (`0x`/`0o`/`0b`/`_`), `sys.fs` Atomic Writes, `sys.proc` Subprocesses, `toml.patch`, & `geisha.local.toml` Target Overrides
-cat > "$TMP_DIR/t36_sys_and_toml.gsa" << 'EOF'
+# 36. Radix/Separator Literals (`0x`/`0o`/`0b`/`_`), `sys.fs` Atomic Writes, `sys.proc` Subprocesses, `toml.patch`, & `sidra.local.toml` Target Overrides
+cat > "$TMP_DIR/t36_sys_and_toml.sdr" << 'EOF'
 use std.option.{Option, Some, None}
 use std.result.{Result, Ok, Err}
 use std.str.{intToStr, strStartsWith}
@@ -3755,17 +3755,17 @@ def main(): Result Void String = {
         "import os, sys; "
         + "a1 = sys.argv[1]; a2 = sys.argv[2]; "
         + "cwd_base = os.path.basename(os.getcwd()); "
-        + "ev = os.environ.get('GS_TEST_VAR', ''); "
+        + "ev = os.environ.get('SDR_TEST_VAR', ''); "
         + "sys.stdout.write(cwd_base + '|' + str(len(a1)) + '|' + a2 + '|' + ev + '|'); "
         + " chunk = 'O' * 4096; echunk = 'E' * 4096;\n"
         + "for _ in range(36):\n"
         + "    sys.stdout.write(chunk); sys.stdout.flush()\n"
         + "    sys.stderr.write(echunk); sys.stderr.flush()\n";
-    let pyBin = match sys.env.getEnv("GEISHA_TEST_PYTHON") {
+    let pyBin = match sys.env.getEnv("SIDRA_TEST_PYTHON") {
         Some(p) if (strLen(p) > 0) -> p,
         _ -> "python3",
     };
-    let cmd1 = cmdEnv(cmdCwd(command(pyBin, ["-c", pyDual, "", "arg2"]), baseDir), [("GS_TEST_VAR", "override_val")]);
+    let cmd1 = cmdEnv(cmdCwd(command(pyBin, ["-c", pyDual, "", "arg2"]), baseDir), [("SDR_TEST_VAR", "override_val")]);
     let out1 = run(cmd1)?;
     let dualOk =
         out1.status == Exited(0)
@@ -3783,7 +3783,7 @@ def main(): Result Void String = {
     let catChild = spawn(cmdStdio(command("cat", []), Piped, Piped, Null))?;
     let pipeOut = match (childStdin(catChild), childStdout(catChild)) {
         (Some(pin), Some(pout)) -> {
-            pipeWrite(pin, "hello-geisha-pipe")?;
+            pipeWrite(pin, "hello-sidra-pipe")?;
             pipeClose(pin);
             pipeReadAll(pout)?
         },
@@ -3822,11 +3822,11 @@ def main(): Result Void String = {
 }
 EOF
 mkdir -p "$TMP_DIR/t36_work"
-"$GEISHA_BIN" -o "$TMP_DIR/t36_sys_and_toml" "$TMP_DIR/t36_sys_and_toml.gsa"
+"$SIDRA_BIN" -o "$TMP_DIR/t36_sys_and_toml" "$TMP_DIR/t36_sys_and_toml.sdr"
 T36_OUT="$("$TMP_DIR/t36_sys_and_toml" "$TMP_DIR/t36_work")"
-assert_eq "literals_sysfs_sysproc" "57005|384|165|1000000|minOk|4001|priv:exec:neg128|fsOk|dualOk|envOk|hello-geisha-pipe:0|sigToOk" "$T36_OUT"
+assert_eq "literals_sysfs_sysproc" "57005|384|165|1000000|minOk|4001|priv:exec:neg128|fsOk|dualOk|envOk|hello-sidra-pipe:0|sigToOk" "$T36_OUT"
 
-cat > "$TMP_DIR/t36_toml_patch.gsa" << 'EOF'
+cat > "$TMP_DIR/t36_toml_patch.sdr" << 'EOF'
 use std.result.{Result, Ok, Err}
 use std.str.strContains
 use std.codec.{Value, VBool, VInt, VFloat, VStr, VArr, VObj}
@@ -3842,7 +3842,7 @@ def main(): Result Void String = {
         + "obsolete_key = 99\n\n"
         + "[deps]\n"
         + "# Core UI\n"
-        + "crema = { git = \"github.com/geisha-lang/crema\", version = \"0.1.0\" }\n\n"
+        + "crema = { git = \"github.com/sidra-lang/crema\", version = \"0.1.0\" }\n\n"
         + "[rules.app_workspaces]\n"
         + "\"com.tencent.xinWeChat\" = \"聊天\"\n\n"
         + "[[rules.float_windows]]\n"
@@ -3857,8 +3857,8 @@ def main(): Result Void String = {
             ("outer_gap", VInt(intToI64(8))),
         ])),
         ("deps", VObj([
-            ("crema", VObj([("git", VStr("github.com/geisha-lang/crema")), ("version", VStr("0.2.0"))])),
-            ("objc", VObj([("git", VStr("github.com/geisha-lang/objc.gsa")), ("version", VStr("0.1.0"))])),
+            ("crema", VObj([("git", VStr("github.com/sidra-lang/crema")), ("version", VStr("0.2.0"))])),
+            ("objc", VObj([("git", VStr("github.com/sidra-lang/objc.sdr")), ("version", VStr("0.1.0"))])),
         ])),
         ("rules", VObj([
             ("app_workspaces", VObj([
@@ -3886,7 +3886,7 @@ def main(): Result Void String = {
     Ok(())
 }
 EOF
-"$GEISHA_BIN" --pkg "toml=$TOML_PKG_SRC" --pkg "parsec=$PARSEC_PKG_SRC" --dep "toml:parsec=parsec" -o "$TMP_DIR/t36_toml_patch" "$TMP_DIR/t36_toml_patch.gsa"
+"$SIDRA_BIN" --pkg "toml=$TOML_PKG_SRC" --pkg "parsec=$PARSEC_PKG_SRC" --dep "toml:parsec=parsec" -o "$TMP_DIR/t36_toml_patch" "$TMP_DIR/t36_toml_patch.sdr"
 assert_eq "pkg_toml_patch" "tomlPatchOk" "$("$TMP_DIR/t36_toml_patch")"
 
 # Verify exact POSIX file modes on disk (0o600 preserved across writeFileAtomic + rename, and 0o755 via chmod)
@@ -3903,23 +3903,23 @@ fi
 
 # Negative lex/parse checks for malformed radix & separator literals
 for bad_lit in "0x" "0o78" "0b102" "123_" "0x1_0000_0000_0000_0000" "0x1_0000_0000i32"; do
-    cat > "$TMP_DIR/t36_bad_lit.gsa" << EOF
+    cat > "$TMP_DIR/t36_bad_lit.sdr" << EOF
 def main(): Int = $bad_lit
 EOF
-    if "$GEISHA_BIN" check "$TMP_DIR/t36_bad_lit.gsa" >/dev/null 2>&1; then
+    if "$SIDRA_BIN" check "$TMP_DIR/t36_bad_lit.sdr" >/dev/null 2>&1; then
         echo "FAIL [bad_numeric_literal]: '$bad_lit' should be rejected" >&2
         exit 1
     fi
 done
 
-# Verify `geisha add` / `geisha remove` comment preservation & `geisha.local.toml` `[target.*]` overrides
+# Verify `sidra add` / `sidra remove` comment preservation & `sidra.local.toml` `[target.*]` overrides
 LOCAL_OVR_PROJ="$TMP_DIR/t36_local_ovr"
 mkdir -p "$LOCAL_OVR_PROJ/src" "$LOCAL_OVR_PROJ/native" "$TMP_DIR/t36_dep_lib/src"
-cat > "$TMP_DIR/t36_dep_lib/geisha.toml" << 'EOF'
+cat > "$TMP_DIR/t36_dep_lib/sidra.toml" << 'EOF'
 name = "t36_dep_lib"
 version = "0.1.0"
 EOF
-cat > "$TMP_DIR/t36_dep_lib/src/t36_dep_lib.gsa" << 'EOF'
+cat > "$TMP_DIR/t36_dep_lib/src/t36_dep_lib.sdr" << 'EOF'
 pub def bonus(): Int = 0x2A
 EOF
 cat > "$LOCAL_OVR_PROJ/native/val.c" << 'EOF'
@@ -3929,8 +3929,8 @@ cat > "$LOCAL_OVR_PROJ/native/val.c" << 'EOF'
 #endif
 int32_t c_local_ovr_num(void) { return LOCAL_OVR_NUM; }
 EOF
-cat > "$LOCAL_OVR_PROJ/geisha.toml" << 'EOF'
-# Top project comment preserved across geisha add/remove
+cat > "$LOCAL_OVR_PROJ/sidra.toml" << 'EOF'
+# Top project comment preserved across sidra add/remove
 name = "t36_local_ovr"
 version = "0.1.0"
 
@@ -3938,11 +3938,11 @@ version = "0.1.0"
 # Native C helper comment
 c_sources = ["native/val.c"]
 EOF
-cat > "$LOCAL_OVR_PROJ/geisha.local.toml" << 'EOF'
+cat > "$LOCAL_OVR_PROJ/sidra.local.toml" << 'EOF'
 [target.native]
 c_flags = ["-DLOCAL_OVR_NUM=777"]
 EOF
-cat > "$LOCAL_OVR_PROJ/src/main.gsa" << 'EOF'
+cat > "$LOCAL_OVR_PROJ/src/main.sdr" << 'EOF'
 use std.str.intToStr
 use t36_dep_lib.bonus
 
@@ -3950,25 +3950,25 @@ extern "c_local_ovr_num" def localNum(): Int
 
 def main(): Void = printLn(intToStr(localNum() + bonus()))
 EOF
-ABS_GEISHA_36="$(cd "$(dirname "$GEISHA_BIN")" && pwd)/$(basename "$GEISHA_BIN")"
-ABS_RT_36="$(cd "$(dirname "$GEISHA_RUNTIME")" && pwd)/$(basename "$GEISHA_RUNTIME")"
-(cd "$LOCAL_OVR_PROJ" && "$ABS_GEISHA_36" add --path "$TMP_DIR/t36_dep_lib" --as t36_dep_lib >/dev/null)
-if ! grep -q "# Top project comment preserved" "$LOCAL_OVR_PROJ/geisha.toml" || ! grep -q "# Native C helper comment" "$LOCAL_OVR_PROJ/geisha.toml"; then
-    echo "FAIL [geisha_add_preserves_comments]: comments lost in geisha.toml after geisha add" >&2
+ABS_SIDRA_36="$(cd "$(dirname "$SIDRA_BIN")" && pwd)/$(basename "$SIDRA_BIN")"
+ABS_RT_36="$(cd "$(dirname "$SIDRA_RUNTIME")" && pwd)/$(basename "$SIDRA_RUNTIME")"
+(cd "$LOCAL_OVR_PROJ" && "$ABS_SIDRA_36" add --path "$TMP_DIR/t36_dep_lib" --as t36_dep_lib >/dev/null)
+if ! grep -q "# Top project comment preserved" "$LOCAL_OVR_PROJ/sidra.toml" || ! grep -q "# Native C helper comment" "$LOCAL_OVR_PROJ/sidra.toml"; then
+    echo "FAIL [sidra_add_preserves_comments]: comments lost in sidra.toml after sidra add" >&2
     exit 1
 fi
-T36_PROJ_BIN="$(cd "$LOCAL_OVR_PROJ" && "$ABS_GEISHA_36" build --runtime "$ABS_RT_36" >/dev/null && ./build/t36_local_ovr)"
-assert_eq "geisha_local_toml_target_override" "819" "$T36_PROJ_BIN"
-(cd "$LOCAL_OVR_PROJ" && "$ABS_GEISHA_36" remove t36_dep_lib >/dev/null)
-if ! grep -q "# Top project comment preserved" "$LOCAL_OVR_PROJ/geisha.toml" || grep -q "t36_dep_lib" "$LOCAL_OVR_PROJ/geisha.toml"; then
-    echo "FAIL [geisha_remove_preserves_comments]: comments lost or dep remained after geisha remove" >&2
+T36_PROJ_BIN="$(cd "$LOCAL_OVR_PROJ" && "$ABS_SIDRA_36" build --runtime "$ABS_RT_36" >/dev/null && ./build/t36_local_ovr)"
+assert_eq "sidra_local_toml_target_override" "819" "$T36_PROJ_BIN"
+(cd "$LOCAL_OVR_PROJ" && "$ABS_SIDRA_36" remove t36_dep_lib >/dev/null)
+if ! grep -q "# Top project comment preserved" "$LOCAL_OVR_PROJ/sidra.toml" || grep -q "t36_dep_lib" "$LOCAL_OVR_PROJ/sidra.toml"; then
+    echo "FAIL [sidra_remove_preserves_comments]: comments lost or dep remained after sidra remove" >&2
     exit 1
 fi
-echo "PASS [syslib_literals_toml_patch]: 0x/0o/0b/_ literals, sys.fs atomic writes, sys.proc poll/timeout/signals, toml.patch, & geisha.local.toml verified"
+echo "PASS [syslib_literals_toml_patch]: 0x/0o/0b/_ literals, sys.fs atomic writes, sys.proc poll/timeout/signals, toml.patch, & sidra.local.toml verified"
 PASS=$((PASS + 1))
 
-# 38. DWARF Debug Info (`-g` / `--debug`, `-O0`, LLVM 20 verifier, macOS dSYM / Linux ELF, LLDB + geisha_lldb.py)
-cat > "$TMP_DIR/t37_dwarf.gsa" << 'EOF'
+# 38. DWARF Debug Info (`-g` / `--debug`, `-O0`, LLVM 20 verifier, macOS dSYM / Linux ELF, LLDB + sidra_lldb.py)
+cat > "$TMP_DIR/t37_dwarf.sdr" << 'EOF'
 use std.option.{Option, Some, None}
 use std.result.{Result, Ok, Err}
 use std.str.intToStr
@@ -4027,7 +4027,7 @@ def inspectAll(
 
 def main(): Void = {
     let p = MkPair { px: 10, py: 20 };
-    let msg = "hello geisha";
+    let msg = "hello sidra";
     let sh = Circle(7);
     let v = vecNew();
     vecPush(v, 4294967297);
@@ -4041,12 +4041,12 @@ def main(): Void = {
     printLn(msg + ":" + intToStr(ans))
 }
 EOF
-"$GEISHA_BIN" -e -o "$TMP_DIR/t37_nodbg.ll" "$TMP_DIR/t37_dwarf.gsa"
+"$SIDRA_BIN" -e -o "$TMP_DIR/t37_nodbg.ll" "$TMP_DIR/t37_dwarf.sdr"
 if grep -q "!DICompileUnit" "$TMP_DIR/t37_nodbg.ll"; then
     echo "FAIL [dwarf_opt_in]: unexpected DWARF metadata emitted without -g" >&2
     exit 1
 fi
-"$GEISHA_BIN" -g -e -o "$TMP_DIR/t37_dbg.ll" "$TMP_DIR/t37_dwarf.gsa"
+"$SIDRA_BIN" -g -e -o "$TMP_DIR/t37_dbg.ll" "$TMP_DIR/t37_dwarf.sdr"
 for tok in "!DICompileUnit" "!DISubprogram" "!DILocation" "@llvm.dbg.declare" "!DILocalVariable"; do
     if ! grep -q "$tok" "$TMP_DIR/t37_dbg.ll"; then
         echo "FAIL [dwarf_ir_metadata]: missing $tok in -g IR" >&2
@@ -4063,23 +4063,23 @@ done
 if [ -n "$OPT_BIN" ]; then
     "$OPT_BIN" -passes=verify -disable-output "$TMP_DIR/t37_dbg.ll"
 fi
-"$GEISHA_BIN" -g --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/t37_dwarf" "$TMP_DIR/t37_dwarf.gsa"
-assert_eq "dwarf_debug_run" "hello geisha:120" "$("$TMP_DIR/t37_dwarf")"
+"$SIDRA_BIN" -g --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/t37_dwarf" "$TMP_DIR/t37_dwarf.sdr"
+assert_eq "dwarf_debug_run" "hello sidra:120" "$("$TMP_DIR/t37_dwarf")"
 if [ "$UNAME_S" = "Darwin" ] && [ ! -d "$TMP_DIR/t37_dwarf.dSYM" ]; then
     echo "FAIL [dwarf_macos_dsym]: expected $TMP_DIR/t37_dwarf.dSYM to be generated" >&2
     exit 1
 fi
-"$GEISHA_BIN" -g -O2 --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/t37_dwarf_o2" "$TMP_DIR/t37_dwarf.gsa"
-assert_eq "dwarf_debug_o2_run" "hello geisha:120" "$("$TMP_DIR/t37_dwarf_o2")"
-assert_eq "dwarf_geisha_run_g" "hello geisha:120" "$("$GEISHA_BIN" run -g --runtime "$GEISHA_RUNTIME" "$TMP_DIR/t37_dwarf.gsa")"
+"$SIDRA_BIN" -g -O2 --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/t37_dwarf_o2" "$TMP_DIR/t37_dwarf.sdr"
+assert_eq "dwarf_debug_o2_run" "hello sidra:120" "$("$TMP_DIR/t37_dwarf_o2")"
+assert_eq "dwarf_sidra_run_g" "hello sidra:120" "$("$SIDRA_BIN" run -g --runtime "$SIDRA_RUNTIME" "$TMP_DIR/t37_dwarf.sdr")"
 if [ "$IS_WIN" = "0" ] && command -v lldb >/dev/null 2>&1; then
-    LLDB_SCRIPT_PATH="$(pwd)/tools/geisha_lldb.py"
+    LLDB_SCRIPT_PATH="$(pwd)/tools/sidra_lldb.py"
     LLDB_OUT="$(lldb -b \
         -o "command script import $LLDB_SCRIPT_PATH" \
-        -o "b t37_dwarf.gsa:17" \
-        -o "b t37_dwarf.gsa:24" \
-        -o "b t37_dwarf.gsa:32" \
-        -o "b t37_dwarf.gsa:54" \
+        -o "b t37_dwarf.sdr:17" \
+        -o "b t37_dwarf.sdr:24" \
+        -o "b t37_dwarf.sdr:32" \
+        -o "b t37_dwarf.sdr:54" \
         -o "run" \
         -o "frame variable" \
         -o "c" \
@@ -4095,9 +4095,9 @@ if [ "$IS_WIN" = "0" ] && command -v lldb >/dev/null 2>&1; then
         -o "frame variable" \
         "$TMP_DIR/t37_dwarf" 2>&1 || true)"
     for needle in \
-        "t37_dwarf.gsa:24" \
-        "t37_dwarf.gsa:32" \
-        "t37_dwarf.gsa:54" \
+        "t37_dwarf.sdr:24" \
+        "t37_dwarf.sdr:32" \
+        "t37_dwarf.sdr:54" \
         "(long) offset = 11" \
         "(long) x = 5" \
         "(long) w = 3" \
@@ -4105,7 +4105,7 @@ if [ "$IS_WIN" = "0" ] && command -v lldb >/dev/null 2>&1; then
         "(long) da = 11" \
         "(long) db = 22" \
         "px = 10, py = 20" \
-        "\"hello geisha\"" \
+        "\"hello sidra\"" \
         "Vec(len=3) [4294967297, 200, 300]" \
         "Vec(len=2) [(1, 2), (3, 4)]" \
         "Shape(tag=0, payload=7)" \
@@ -4133,33 +4133,33 @@ else
     PASS=$((PASS + 1))
 fi
 
-# 38b. Verify single-file vs project-mode (`geisha build -g -c`) DWARF section parity
+# 38b. Verify single-file vs project-mode (`sidra build -g -c`) DWARF section parity
 NAT_DBG_PROJ="$TMP_DIR/t38_nat_dbg"
 mkdir -p "$NAT_DBG_PROJ/src"
-cat > "$NAT_DBG_PROJ/geisha.toml" << 'EOF'
+cat > "$NAT_DBG_PROJ/sidra.toml" << 'EOF'
 name = "t38_nat_dbg"
 version = "0.1.0"
 EOF
-cat > "$NAT_DBG_PROJ/src/main.gsa" << 'EOF'
+cat > "$NAT_DBG_PROJ/src/main.sdr" << 'EOF'
 pub def addOne(x: Int): Int = x + 1
 def main(): Void = { let _ = addOne(41); () }
 EOF
-ABS_GEISHA_38="$(cd "$(dirname "$GEISHA_BIN")" && pwd)/$(basename "$GEISHA_BIN")"
-"$ABS_GEISHA_38" -g -c -o "$TMP_DIR/t38_single.o" "$NAT_DBG_PROJ/src/main.gsa"
-(cd "$NAT_DBG_PROJ" && "$ABS_GEISHA_38" build -g -c -o "$TMP_DIR/t38_proj.o")
+ABS_SIDRA_38="$(cd "$(dirname "$SIDRA_BIN")" && pwd)/$(basename "$SIDRA_BIN")"
+"$ABS_SIDRA_38" -g -c -o "$TMP_DIR/t38_single.o" "$NAT_DBG_PROJ/src/main.sdr"
+(cd "$NAT_DBG_PROJ" && "$ABS_SIDRA_38" build -g -c -o "$TMP_DIR/t38_proj.o")
 for nobj in "$TMP_DIR/t38_single.o" "$TMP_DIR/t38_proj.o"; do
     if ! grep -aq "debug_info" "$nobj" || ! grep -aq "debug_line" "$nobj"; then
         echo "FAIL [dwarf_obj_parity]: missing .debug_info/.debug_line in $nobj" >&2
         exit 1
     fi
 done
-echo "PASS [dwarf_obj_parity]: single-file and project-mode geisha build -g -c both emit .debug_info/.debug_line"
+echo "PASS [dwarf_obj_parity]: single-file and project-mode sidra build -g -c both emit .debug_info/.debug_line"
 PASS=$((PASS + 1))
 
 # 37. Incremental Multi-CGU Build, Content-Addressed `.o` Cache Hit/Invalidation, `c_sources` Cache & `--opt`/`--dev`/`--release`/`--single-cgu`
 INC_PROJ="$TMP_DIR/t37_inc_cgu"
 mkdir -p "$INC_PROJ/src" "$INC_PROJ/native" "$INC_PROJ/vendor"
-cat > "$INC_PROJ/geisha.toml" << 'EOF'
+cat > "$INC_PROJ/sidra.toml" << 'EOF'
 name = "t37_inc_cgu"
 version = "0.1.0"
 
@@ -4189,7 +4189,7 @@ int32_t c_inc_bonus(void) {
     return a + b + VENDOR_SYS_BONUS;
 }
 EOF
-cat > "$INC_PROJ/src/types.gsa" << 'EOF'
+cat > "$INC_PROJ/src/types.sdr" << 'EOF'
 pub data Pair {
     MkPair { a: Int, b: Int },
 }
@@ -4199,7 +4199,7 @@ pub def pairProd(p: Pair): Int = p.a * p.b
 pub def pairScale(p: Pair, k: Int): Pair = MkPair { a: p.a * k, b: p.b * k }
 pub def pairSwap(p: Pair): Pair = MkPair { a: p.b, b: p.a }
 EOF
-cat > "$INC_PROJ/src/mod_a.gsa" << 'EOF'
+cat > "$INC_PROJ/src/mod_a.sdr" << 'EOF'
 use types.{Pair, MkPair, pairSum, pairScale}
 pub def a1(x: Int): Int = x + 1
 pub def a2(x: Int): Int = a1(x) + 2
@@ -4207,7 +4207,7 @@ pub def a3(x: Int): Int = a2(x) + 3
 pub def a4(x: Int): Int = a3(x) + 4
 pub def a5(p: Pair): Int = pairSum(pairScale(p, 2)) + a4(0)
 EOF
-cat > "$INC_PROJ/src/mod_b.gsa" << 'EOF'
+cat > "$INC_PROJ/src/mod_b.sdr" << 'EOF'
 use types.{Pair, MkPair, pairSum, pairDiff, pairProd, pairSwap}
 pub def b1(x: Int): Int = x + 10
 pub def b2(x: Int): Int = b1(x) + 20
@@ -4215,7 +4215,7 @@ pub def b3(x: Int): Int = b2(x) + 30
 pub def b4(x: Int): Int = b3(x) + 40
 pub def b5(p: Pair): Int = pairSum(pairSwap(p)) + pairDiff(p) + pairProd(p) + b4(0)
 EOF
-cat > "$INC_PROJ/src/main.gsa" << 'EOF'
+cat > "$INC_PROJ/src/main.sdr" << 'EOF'
 use std.str.intToStr
 use types.{Pair, MkPair}
 use mod_a.a5
@@ -4232,11 +4232,11 @@ def main(): Void = {
     printLn(intToStr(a5(p) + b5(p) + cBonus() + m3(0)))
 }
 EOF
-ABS_GEISHA_37="$(cd "$(dirname "$GEISHA_BIN")" && pwd)/$(basename "$GEISHA_BIN")"
-ABS_RT_37="$(cd "$(dirname "$GEISHA_RUNTIME")" && pwd)/$(basename "$GEISHA_RUNTIME")"
+ABS_SIDRA_37="$(cd "$(dirname "$SIDRA_BIN")" && pwd)/$(basename "$SIDRA_BIN")"
+ABS_RT_37="$(cd "$(dirname "$SIDRA_RUNTIME")" && pwd)/$(basename "$SIDRA_RUNTIME")"
 
 # 37a. Cold --dev (-O0) multi-CGU build
-T37_COLD_LOG="$(cd "$INC_PROJ" && GEISHA_CACHE_STATS=1 "$ABS_GEISHA_37" build --dev --runtime "$ABS_RT_37" 2>&1)"
+T37_COLD_LOG="$(cd "$INC_PROJ" && SIDRA_CACHE_STATS=1 "$ABS_SIDRA_37" build --dev --runtime "$ABS_RT_37" 2>&1)"
 assert_eq "inc_cgu_cold_dev_output" "254" "$("$INC_PROJ/build/t37_inc_cgu")"
 if ! echo "$T37_COLD_LOG" | grep -q "cgu_hit=0 " || ! echo "$T37_COLD_LOG" | grep -q "native_miss=1 " || ! echo "$T37_COLD_LOG" | grep -q "opt=-O0"; then
     echo "FAIL [inc_cgu_cold_stats]: unexpected stats: $T37_COLD_LOG" >&2
@@ -4244,14 +4244,14 @@ if ! echo "$T37_COLD_LOG" | grep -q "cgu_hit=0 " || ! echo "$T37_COLD_LOG" | gre
 fi
 
 # 37b. Warm unchanged repeat build -> whole-project cache hit
-T37_WARM_LOG="$(cd "$INC_PROJ" && GEISHA_CACHE_STATS=1 "$ABS_GEISHA_37" build --dev --runtime "$ABS_RT_37" 2>&1)"
+T37_WARM_LOG="$(cd "$INC_PROJ" && SIDRA_CACHE_STATS=1 "$ABS_SIDRA_37" build --dev --runtime "$ABS_RT_37" 2>&1)"
 if ! echo "$T37_WARM_LOG" | grep -q "project_hit=1"; then
     echo "FAIL [inc_cgu_project_hit]: expected project_hit=1, got: $T37_WARM_LOG" >&2
     exit 1
 fi
 
-# 37c. Edit single module body (mod_a.gsa) -> only 1 CGU misses, all others + native C .o hit cache
-cat > "$INC_PROJ/src/mod_a.gsa" << 'EOF'
+# 37c. Edit single module body (mod_a.sdr) -> only 1 CGU misses, all others + native C .o hit cache
+cat > "$INC_PROJ/src/mod_a.sdr" << 'EOF'
 use types.{Pair, MkPair, pairSum, pairScale}
 pub def a1(x: Int): Int = x + 11
 pub def a2(x: Int): Int = a1(x) + 2
@@ -4259,7 +4259,7 @@ pub def a3(x: Int): Int = a2(x) + 3
 pub def a4(x: Int): Int = a3(x) + 4
 pub def a5(p: Pair): Int = pairSum(pairScale(p, 2)) + a4(0)
 EOF
-T37_MODA_LOG="$(cd "$INC_PROJ" && GEISHA_CACHE_STATS=1 "$ABS_GEISHA_37" build --dev --runtime "$ABS_RT_37" 2>&1)"
+T37_MODA_LOG="$(cd "$INC_PROJ" && SIDRA_CACHE_STATS=1 "$ABS_SIDRA_37" build --dev --runtime "$ABS_RT_37" 2>&1)"
 assert_eq "inc_cgu_edit_mod_a_output" "264" "$("$INC_PROJ/build/t37_inc_cgu")"
 if ! echo "$T37_MODA_LOG" | grep -q "cgu_miss=1 " || ! echo "$T37_MODA_LOG" | grep -q "native_hit=1 " || ! echo "$T37_MODA_LOG" | grep -q "native_miss=0 "; then
     echo "FAIL [inc_cgu_edit_mod_a_stats]: expected cgu_miss=1 & native_hit=1, got: $T37_MODA_LOG" >&2
@@ -4270,7 +4270,7 @@ fi
 cat > "$INC_PROJ/native/num.def" << 'EOF'
 200
 EOF
-T37_C_LOG="$(cd "$INC_PROJ" && GEISHA_CACHE_STATS=1 "$ABS_GEISHA_37" build --dev --runtime "$ABS_RT_37" 2>&1)"
+T37_C_LOG="$(cd "$INC_PROJ" && SIDRA_CACHE_STATS=1 "$ABS_SIDRA_37" build --dev --runtime "$ABS_RT_37" 2>&1)"
 assert_eq "inc_cgu_edit_c_def_include_output" "364" "$("$INC_PROJ/build/t37_inc_cgu")"
 if ! echo "$T37_C_LOG" | grep -q "cgu_miss=0 " || ! echo "$T37_C_LOG" | grep -q "native_miss=1 "; then
     echo "FAIL [inc_cgu_edit_c_def_stats]: expected cgu_miss=0 & native_miss=1 on num.def edit, got: $T37_C_LOG" >&2
@@ -4279,7 +4279,7 @@ fi
 cat > "$INC_PROJ/vendor/sysval.h" << 'EOF'
 #define VENDOR_SYS_BONUS 5
 EOF
-T37_ISYS_LOG="$(cd "$INC_PROJ" && GEISHA_CACHE_STATS=1 "$ABS_GEISHA_37" build --dev --runtime "$ABS_RT_37" 2>&1)"
+T37_ISYS_LOG="$(cd "$INC_PROJ" && SIDRA_CACHE_STATS=1 "$ABS_SIDRA_37" build --dev --runtime "$ABS_RT_37" 2>&1)"
 assert_eq "inc_cgu_edit_isystem_header_output" "369" "$("$INC_PROJ/build/t37_inc_cgu")"
 if echo "$T37_ISYS_LOG" | grep -q "project_hit=1" || ! echo "$T37_ISYS_LOG" | grep -q "cgu_miss=0 " || ! echo "$T37_ISYS_LOG" | grep -q "native_miss=1 "; then
     echo "FAIL [inc_cgu_edit_isystem_stats]: expected -isystem edit to invalidate native & project cache, got: $T37_ISYS_LOG" >&2
@@ -4288,7 +4288,7 @@ fi
 cat > "$INC_PROJ/native/cost\$us.def" << 'EOF'
 7
 EOF
-T37_DOLLAR_LOG="$(cd "$INC_PROJ" && GEISHA_CACHE_STATS=1 "$ABS_GEISHA_37" build --dev --runtime "$ABS_RT_37" 2>&1)"
+T37_DOLLAR_LOG="$(cd "$INC_PROJ" && SIDRA_CACHE_STATS=1 "$ABS_SIDRA_37" build --dev --runtime "$ABS_RT_37" 2>&1)"
 assert_eq "inc_cgu_edit_dollar_def_output" "376" "$("$INC_PROJ/build/t37_inc_cgu")"
 if echo "$T37_DOLLAR_LOG" | grep -q "project_hit=1" || ! echo "$T37_DOLLAR_LOG" | grep -q "cgu_miss=0 " || ! echo "$T37_DOLLAR_LOG" | grep -q "native_miss=1 "; then
     echo "FAIL [inc_cgu_edit_dollar_def_stats]: expected cost\$us.def edit to invalidate native & project cache, got: $T37_DOLLAR_LOG" >&2
@@ -4312,12 +4312,12 @@ done
 eval "exec $CC \$exec_args"
 EOF
     chmod +x "$INC_PROJ/fakebin/clang"
-    (cd "$INC_PROJ" && CC="$INC_PROJ/fakebin/clang" "$ABS_GEISHA_37" build --dev --runtime "$ABS_RT_37" >/dev/null)
+    (cd "$INC_PROJ" && CC="$INC_PROJ/fakebin/clang" "$ABS_SIDRA_37" build --dev --runtime "$ABS_RT_37" >/dev/null)
     assert_eq "inc_cgu_nod_wrapper_build1" "376" "$("$INC_PROJ/build/t37_inc_cgu")"
     cat > "$INC_PROJ/native/num.def" << 'EOF'
 201
 EOF
-    T37_NOD_LOG="$(cd "$INC_PROJ" && CC="$INC_PROJ/fakebin/clang" GEISHA_CACHE_STATS=1 "$ABS_GEISHA_37" build --dev --runtime "$ABS_RT_37" 2>&1)"
+    T37_NOD_LOG="$(cd "$INC_PROJ" && CC="$INC_PROJ/fakebin/clang" SIDRA_CACHE_STATS=1 "$ABS_SIDRA_37" build --dev --runtime "$ABS_RT_37" 2>&1)"
     assert_eq "inc_cgu_nod_wrapper_build2" "377" "$("$INC_PROJ/build/t37_inc_cgu")"
     if echo "$T37_NOD_LOG" | grep -q "project_hit=1" || ! echo "$T37_NOD_LOG" | grep -q "native_hit=0 "; then
         echo "FAIL [inc_cgu_nod_wrapper_cache]: no-.d wrapper must skip C .o & project cache, got: $T37_NOD_LOG" >&2
@@ -4335,8 +4335,8 @@ cat > "$INC_PROJ/native/num.def" << 'EOF'
 200
 EOF
 
-# 37e. Edit shared ADT layout in types.gsa -> dependent CGUs cleanly invalidate & recompile
-cat > "$INC_PROJ/src/types.gsa" << 'EOF'
+# 37e. Edit shared ADT layout in types.sdr -> dependent CGUs cleanly invalidate & recompile
+cat > "$INC_PROJ/src/types.sdr" << 'EOF'
 pub data Pair {
     MkPair { a: Int, b: Int, c: Int },
 }
@@ -4346,7 +4346,7 @@ pub def pairProd(p: Pair): Int = p.a * p.b
 pub def pairScale(p: Pair, k: Int): Pair = MkPair { a: p.a * k, b: p.b * k, c: p.c * k }
 pub def pairSwap(p: Pair): Pair = MkPair { a: p.b, b: p.a, c: p.c }
 EOF
-cat > "$INC_PROJ/src/main.gsa" << 'EOF'
+cat > "$INC_PROJ/src/main.sdr" << 'EOF'
 use std.str.intToStr
 use types.{Pair, MkPair}
 use mod_a.a5
@@ -4363,21 +4363,21 @@ def main(): Void = {
     printLn(intToStr(a5(p) + b5(p) + cBonus() + m3(0)))
 }
 EOF
-T37_TYPE_LOG="$(cd "$INC_PROJ" && GEISHA_CACHE_STATS=1 "$ABS_GEISHA_37" build --dev --runtime "$ABS_RT_37" 2>&1)"
+T37_TYPE_LOG="$(cd "$INC_PROJ" && SIDRA_CACHE_STATS=1 "$ABS_SIDRA_37" build --dev --runtime "$ABS_RT_37" 2>&1)"
 assert_eq "inc_cgu_edit_type_layout_output" "394" "$("$INC_PROJ/build/t37_inc_cgu")"
 if echo "$T37_TYPE_LOG" | grep -q "cgu_miss=0 "; then
     echo "FAIL [inc_cgu_edit_type_invalidation]: expected CGU invalidation on ADT layout change, got: $T37_TYPE_LOG" >&2
     exit 1
 fi
 
-# 37f. --release (-O2), --dev -> --release -> --dev round-trip (must NOT false-hit stale O2 bin), --opt=1/3, --single-cgu, --opt=9/unknown-flag rejection, `geisha run --dev script.gsa`, and `geisha check`
-T37_REL_LOG="$(cd "$INC_PROJ" && GEISHA_CACHE_STATS=1 "$ABS_GEISHA_37" build --release --runtime "$ABS_RT_37" 2>&1)"
+# 37f. --release (-O2), --dev -> --release -> --dev round-trip (must NOT false-hit stale O2 bin), --opt=1/3, --single-cgu, --opt=9/unknown-flag rejection, `sidra run --dev script.sdr`, and `sidra check`
+T37_REL_LOG="$(cd "$INC_PROJ" && SIDRA_CACHE_STATS=1 "$ABS_SIDRA_37" build --release --runtime "$ABS_RT_37" 2>&1)"
 assert_eq "inc_cgu_release_output" "394" "$("$INC_PROJ/build/t37_inc_cgu")"
 if ! echo "$T37_REL_LOG" | grep -q "opt=-O2"; then
     echo "FAIL [inc_cgu_release_opt]: expected opt=-O2, got: $T37_REL_LOG" >&2
     exit 1
 fi
-T37_RT_DEV_LOG="$(cd "$INC_PROJ" && GEISHA_CACHE_STATS=1 "$ABS_GEISHA_37" build --dev --runtime "$ABS_RT_37" 2>&1)"
+T37_RT_DEV_LOG="$(cd "$INC_PROJ" && SIDRA_CACHE_STATS=1 "$ABS_SIDRA_37" build --dev --runtime "$ABS_RT_37" 2>&1)"
 assert_eq "inc_cgu_roundtrip_dev_output" "394" "$("$INC_PROJ/build/t37_inc_cgu")"
 if echo "$T37_RT_DEV_LOG" | grep -q "project_hit=1"; then
     echo "FAIL [inc_cgu_roundtrip_dev_false_hit]: --dev after --release must not false-hit stale O2 binary, got: $T37_RT_DEV_LOG" >&2
@@ -4387,24 +4387,24 @@ if ! echo "$T37_RT_DEV_LOG" | grep -q "cgu_miss=0 " || ! echo "$T37_RT_DEV_LOG" 
     echo "FAIL [inc_cgu_roundtrip_dev_relink]: expected cached -O0 CGU relink (cgu_miss=0 opt=-O0), got: $T37_RT_DEV_LOG" >&2
     exit 1
 fi
-T37_RT_DEV2_LOG="$(cd "$INC_PROJ" && GEISHA_CACHE_STATS=1 "$ABS_GEISHA_37" build --dev --runtime "$ABS_RT_37" 2>&1)"
+T37_RT_DEV2_LOG="$(cd "$INC_PROJ" && SIDRA_CACHE_STATS=1 "$ABS_SIDRA_37" build --dev --runtime "$ABS_RT_37" 2>&1)"
 if ! echo "$T37_RT_DEV2_LOG" | grep -q "project_hit=1"; then
     echo "FAIL [inc_cgu_roundtrip_dev_warm]: expected project_hit=1 on consecutive --dev, got: $T37_RT_DEV2_LOG" >&2
     exit 1
 fi
-T37_OPT3_LOG="$(cd "$INC_PROJ" && GEISHA_CACHE_STATS=1 "$ABS_GEISHA_37" build --opt=3 --runtime "$ABS_RT_37" 2>&1)"
+T37_OPT3_LOG="$(cd "$INC_PROJ" && SIDRA_CACHE_STATS=1 "$ABS_SIDRA_37" build --opt=3 --runtime "$ABS_RT_37" 2>&1)"
 assert_eq "inc_cgu_opt3_output" "394" "$("$INC_PROJ/build/t37_inc_cgu")"
 if ! echo "$T37_OPT3_LOG" | grep -q "opt=-O3"; then
     echo "FAIL [inc_cgu_opt3_stats]: expected opt=-O3, got: $T37_OPT3_LOG" >&2
     exit 1
 fi
-T37_OPTS_LOG="$(cd "$INC_PROJ" && GEISHA_CACHE_STATS=1 "$ABS_GEISHA_37" build -Os --runtime "$ABS_RT_37" 2>&1)"
+T37_OPTS_LOG="$(cd "$INC_PROJ" && SIDRA_CACHE_STATS=1 "$ABS_SIDRA_37" build -Os --runtime "$ABS_RT_37" 2>&1)"
 assert_eq "inc_cgu_opts_output" "394" "$("$INC_PROJ/build/t37_inc_cgu")"
 if ! echo "$T37_OPTS_LOG" | grep -q "opt=-Os"; then
     echo "FAIL [inc_cgu_opts_stats]: expected opt=-Os, got: $T37_OPTS_LOG" >&2
     exit 1
 fi
-T37_DBG_LOG="$(cd "$INC_PROJ" && GEISHA_CACHE_STATS=1 "$ABS_GEISHA_37" build --dev -g --runtime "$ABS_RT_37" 2>&1)"
+T37_DBG_LOG="$(cd "$INC_PROJ" && SIDRA_CACHE_STATS=1 "$ABS_SIDRA_37" build --dev -g --runtime "$ABS_RT_37" 2>&1)"
 assert_eq "inc_cgu_debug_flag_output" "394" "$("$INC_PROJ/build/t37_inc_cgu")"
 if echo "$T37_DBG_LOG" | grep -q "project_hit=1" || ! echo "$T37_DBG_LOG" | grep -q "cgu_hit=0 "; then
     echo "FAIL [inc_cgu_debug_cache_sep]: -g must separate CGU/project cache keys from non-debug builds, got: $T37_DBG_LOG" >&2
@@ -4417,7 +4417,7 @@ if [ "$(uname -s)" = "Darwin" ]; then
         exit 1
     fi
     rm -f "$T37_DSYM_DWARF"
-    T37_DSYM_REBUILD="$(cd "$INC_PROJ" && GEISHA_CACHE_STATS=1 "$ABS_GEISHA_37" build --dev -g --runtime "$ABS_RT_37" 2>&1)"
+    T37_DSYM_REBUILD="$(cd "$INC_PROJ" && SIDRA_CACHE_STATS=1 "$ABS_SIDRA_37" build --dev -g --runtime "$ABS_RT_37" 2>&1)"
     if echo "$T37_DSYM_REBUILD" | grep -q "project_hit=1" || ! echo "$T37_DSYM_REBUILD" | grep -q "cgu_miss=0 "; then
         echo "FAIL [inc_cgu_dsym_restore]: deleting .dSYM DWARF must bypass project_hit and relink with cgu_miss=0, got: $T37_DSYM_REBUILD" >&2
         exit 1
@@ -4426,64 +4426,64 @@ if [ "$(uname -s)" = "Darwin" ]; then
         echo "FAIL [inc_cgu_dsym_restored_file]: expected $T37_DSYM_DWARF to be restored" >&2
         exit 1
     fi
-    T37_DSYM_WARM="$(cd "$INC_PROJ" && GEISHA_CACHE_STATS=1 "$ABS_GEISHA_37" build --dev -g --runtime "$ABS_RT_37" 2>&1)"
+    T37_DSYM_WARM="$(cd "$INC_PROJ" && SIDRA_CACHE_STATS=1 "$ABS_SIDRA_37" build --dev -g --runtime "$ABS_RT_37" 2>&1)"
     if ! echo "$T37_DSYM_WARM" | grep -q "project_hit=1"; then
         echo "FAIL [inc_cgu_dsym_warm]: expected project_hit=1 once .dSYM is present, got: $T37_DSYM_WARM" >&2
         exit 1
     fi
 fi
-if (cd "$INC_PROJ" && "$ABS_GEISHA_37" build --opt=9 --runtime "$ABS_RT_37" >/dev/null 2>&1); then
+if (cd "$INC_PROJ" && "$ABS_SIDRA_37" build --opt=9 --runtime "$ABS_RT_37" >/dev/null 2>&1); then
     echo "FAIL [inc_cgu_bad_opt9]: --opt=9 should be rejected" >&2
     exit 1
 fi
-if (cd "$INC_PROJ" && "$ABS_GEISHA_37" build --bogus-flag --runtime "$ABS_RT_37" >/dev/null 2>&1); then
+if (cd "$INC_PROJ" && "$ABS_SIDRA_37" build --bogus-flag --runtime "$ABS_RT_37" >/dev/null 2>&1); then
     echo "FAIL [inc_cgu_unknown_flag]: unknown --bogus-flag on build should be rejected" >&2
     exit 1
 fi
-cat > "$TMP_DIR/t37_script.gsa" << 'EOF'
+cat > "$TMP_DIR/t37_script.sdr" << 'EOF'
 def main(): Void = printLn("script-dev-ok")
 EOF
-T37_SCR_COLD="$(GEISHA_CACHE_STATS=1 "$ABS_GEISHA_37" run --dev --no-cache --runtime "$ABS_RT_37" "$TMP_DIR/t37_script.gsa" 2>&1)"
+T37_SCR_COLD="$(SIDRA_CACHE_STATS=1 "$ABS_SIDRA_37" run --dev --no-cache --runtime "$ABS_RT_37" "$TMP_DIR/t37_script.sdr" 2>&1)"
 if ! echo "$T37_SCR_COLD" | grep -q "script-dev-ok" || ! echo "$T37_SCR_COLD" | grep -q "script_hit=0 opt=-O0"; then
     echo "FAIL [inc_cgu_run_dev_nocache]: expected script-dev-ok & script_hit=0 opt=-O0, got: $T37_SCR_COLD" >&2
     exit 1
 fi
-T37_SCR_FILL="$(GEISHA_CACHE_STATS=1 "$ABS_GEISHA_37" run --dev --runtime "$ABS_RT_37" "$TMP_DIR/t37_script.gsa" 2>&1)"
+T37_SCR_FILL="$(SIDRA_CACHE_STATS=1 "$ABS_SIDRA_37" run --dev --runtime "$ABS_RT_37" "$TMP_DIR/t37_script.sdr" 2>&1)"
 if ! echo "$T37_SCR_FILL" | grep -q "script-dev-ok" || ! echo "$T37_SCR_FILL" | grep -q "script_hit=0 opt=-O0"; then
     echo "FAIL [inc_cgu_run_dev_fill]: expected script-dev-ok & script_hit=0 opt=-O0 after --no-cache, got: $T37_SCR_FILL" >&2
     exit 1
 fi
-T37_SCR_WARM="$(GEISHA_CACHE_STATS=1 "$ABS_GEISHA_37" run --dev --runtime "$ABS_RT_37" "$TMP_DIR/t37_script.gsa" 2>&1)"
+T37_SCR_WARM="$(SIDRA_CACHE_STATS=1 "$ABS_SIDRA_37" run --dev --runtime "$ABS_RT_37" "$TMP_DIR/t37_script.sdr" 2>&1)"
 if ! echo "$T37_SCR_WARM" | grep -q "script-dev-ok" || ! echo "$T37_SCR_WARM" | grep -q "script_hit=1 opt=-O0"; then
     echo "FAIL [inc_cgu_run_dev_warm]: expected script-dev-ok & script_hit=1 opt=-O0, got: $T37_SCR_WARM" >&2
     exit 1
 fi
-T37_SCGU_LOG="$(cd "$INC_PROJ" && GEISHA_CACHE_STATS=1 "$ABS_GEISHA_37" build --single-cgu --no-cache --runtime "$ABS_RT_37" 2>&1)"
+T37_SCGU_LOG="$(cd "$INC_PROJ" && SIDRA_CACHE_STATS=1 "$ABS_SIDRA_37" build --single-cgu --no-cache --runtime "$ABS_RT_37" 2>&1)"
 assert_eq "inc_cgu_single_cgu_output" "394" "$("$INC_PROJ/build/t37_inc_cgu")"
 if ! echo "$T37_SCGU_LOG" | grep -q "cgu_total=1 "; then
     echo "FAIL [inc_cgu_single_cgu_stats]: expected cgu_total=1, got: $T37_SCGU_LOG" >&2
     exit 1
 fi
-(cd "$INC_PROJ" && "$ABS_GEISHA_37" check >/dev/null)
+(cd "$INC_PROJ" && "$ABS_SIDRA_37" check >/dev/null)
 echo "PASS [incremental_cgu_cache_and_opt]: multi-CGU parallel cache, single-module & C & ADT invalidation, --dev/--release round-trip, --opt=0..3/9, run --dev, & --single-cgu verified"
 PASS=$((PASS + 1))
 
-# --- Test 37: `geisha bench` microbenchmarking framework & `std.bench` ---
-ABS_GEISHA_37="$(cd "$(dirname "$GEISHA_BIN")" && pwd)/$(basename "$GEISHA_BIN")"
-ABS_RT_37="$(cd "$(dirname "$GEISHA_RUNTIME")" && pwd)/$(basename "$GEISHA_RUNTIME")"
+# --- Test 37: `sidra bench` microbenchmarking framework & `std.bench` ---
+ABS_SIDRA_37="$(cd "$(dirname "$SIDRA_BIN")" && pwd)/$(basename "$SIDRA_BIN")"
+ABS_RT_37="$(cd "$(dirname "$SIDRA_RUNTIME")" && pwd)/$(basename "$SIDRA_RUNTIME")"
 
-# 37a: `geisha doc std.bench` exposes polymorphic blackBox, measure, bench, BenchStats
-DOC_BENCH="$("$GEISHA_BIN" doc std.bench)"
+# 37a: `sidra doc std.bench` exposes polymorphic blackBox, measure, bench, BenchStats
+DOC_BENCH="$("$SIDRA_BIN" doc std.bench)"
 for sym in "def blackBox(" "def blackBoxBarrier(" "def measure(" "def bench(" "data BenchStats" "def formatStatsJsonInFile("; do
     if ! printf '%s\n' "$DOC_BENCH" | grep -q "$sym"; then
-        echo "FAIL [bench_doc]: missing '$sym' in 'geisha doc std.bench'" >&2
+        echo "FAIL [bench_doc]: missing '$sym' in 'sidra doc std.bench'" >&2
         exit 1
     fi
 done
 
-# 37b: Verify polymorphic `__blackBox` emits `@gs_bench_black_box_mem` / `@gs_bench_black_box_void`
+# 37b: Verify polymorphic `__blackBox` emits `@sdr_bench_black_box_mem` / `@sdr_bench_black_box_void`
 #      and works on primitives, Tuples, Option, and custom user `data` structs without Orphan Rule issues
-cat > "$TMP_DIR/t37_blackbox.gsa" << 'EOF'
+cat > "$TMP_DIR/t37_blackbox.sdr" << 'EOF'
 use std.bench.{blackBox, blackBoxBarrier}
 use std.option.{Option, Some, None}
 use std.str.{intToStr, i64ToStr, boolToStr}
@@ -4521,17 +4521,17 @@ def main(): Void = {
     )
 }
 EOF
-"$GEISHA_BIN" -e -o "$TMP_DIR/t37_blackbox.ll" "$TMP_DIR/t37_blackbox.gsa"
-if ! grep -q "@gs_bench_black_box_mem" "$TMP_DIR/t37_blackbox.ll" || ! grep -q "@gs_bench_black_box_void" "$TMP_DIR/t37_blackbox.ll"; then
-    echo "FAIL [bench_blackbox_ir]: expected @gs_bench_black_box_mem and @gs_bench_black_box_void in LLVM IR" >&2
+"$SIDRA_BIN" -e -o "$TMP_DIR/t37_blackbox.ll" "$TMP_DIR/t37_blackbox.sdr"
+if ! grep -q "@sdr_bench_black_box_mem" "$TMP_DIR/t37_blackbox.ll" || ! grep -q "@sdr_bench_black_box_void" "$TMP_DIR/t37_blackbox.ll"; then
+    echo "FAIL [bench_blackbox_ir]: expected @sdr_bench_black_box_mem and @sdr_bench_black_box_void in LLVM IR" >&2
     exit 1
 fi
-"$GEISHA_BIN" -o "$TMP_DIR/t37_blackbox" "$TMP_DIR/t37_blackbox.gsa"
+"$SIDRA_BIN" -o "$TMP_DIR/t37_blackbox" "$TMP_DIR/t37_blackbox.sdr"
 T37_BB_OUT="$("$TMP_DIR/t37_blackbox")"
 assert_eq "bench_blackbox_values" "5050|42|7|true|ok|7|16|12" "$T37_BB_OUT"
 
 # 37c: Standalone single-file mode with `bench_*` functions (no `main`)
-cat > "$TMP_DIR/t37_standalone_fns.gsa" << 'EOF'
+cat > "$TMP_DIR/t37_standalone_fns.sdr" << 'EOF'
 use std.bench.blackBox
 
 def sumTo(n: Int): Int = {
@@ -4553,7 +4553,7 @@ def bench_sum_1000(): Void = {
 
 def bench_fib_14(): Int = blackBox(fib(blackBox(14)))
 EOF
-T37_TEXT="$("$GEISHA_BIN" bench "$TMP_DIR/t37_standalone_fns.gsa" --iters 30 --warmup 2 --rounds 5 --runtime "$GEISHA_RUNTIME")"
+T37_TEXT="$("$SIDRA_BIN" bench "$TMP_DIR/t37_standalone_fns.sdr" --iters 30 --warmup 2 --rounds 5 --runtime "$SIDRA_RUNTIME")"
 for tok in "bench_sum_1000" "bench_fib_14" "mean:" "median:" "min:" "max:" "ops/s" "30 iters x 5 rounds"; do
     if ! printf '%s\n' "$T37_TEXT" | grep -q "$tok"; then
         echo "FAIL [bench_standalone_text]: missing '$tok' in output:" >&2
@@ -4562,7 +4562,7 @@ for tok in "bench_sum_1000" "bench_fib_14" "mean:" "median:" "min:" "max:" "ops/
     fi
 done
 
-T37_JSON="$("$GEISHA_BIN" bench "$TMP_DIR/t37_standalone_fns.gsa" --iters 30 --warmup 2 --rounds 5 --json --runtime "$GEISHA_RUNTIME")"
+T37_JSON="$("$SIDRA_BIN" bench "$TMP_DIR/t37_standalone_fns.sdr" --iters 30 --warmup 2 --rounds 5 --json --runtime "$SIDRA_RUNTIME")"
 python3 - "$T37_JSON" << 'PY'
 import json, sys
 data = json.loads(sys.argv[1])
@@ -4577,10 +4577,10 @@ for b in bs:
     assert b["min_ns"] <= b["median_ns"] <= b["max_ns"], b
     assert b["mean_ns"] > 0, b
     assert b["ops_per_sec"] > 0, b
-    assert b["file"].endswith("t37_standalone_fns.gsa"), b
+    assert b["file"].endswith("t37_standalone_fns.sdr"), b
 PY
 
-T37_FILT_JSON="$("$GEISHA_BIN" bench "$TMP_DIR/t37_standalone_fns.gsa" fib --iters 15 --warmup 1 --rounds 3 --json --runtime "$GEISHA_RUNTIME")"
+T37_FILT_JSON="$("$SIDRA_BIN" bench "$TMP_DIR/t37_standalone_fns.sdr" fib --iters 15 --warmup 1 --rounds 3 --json --runtime "$SIDRA_RUNTIME")"
 python3 - "$T37_FILT_JSON" << 'PY'
 import json, sys
 data = json.loads(sys.argv[1])
@@ -4591,7 +4591,7 @@ assert bs[0]["iters"] == 15 and bs[0]["rounds"] == 3, bs
 PY
 
 # 37d: Standalone script with explicit `main()` calling `std.bench.{bench, benchGroup}`
-cat > "$TMP_DIR/t37_standalone_main.gsa" << 'EOF'
+cat > "$TMP_DIR/t37_standalone_main.sdr" << 'EOF'
 use std.bench.{bench, benchGroup, blackBox}
 
 def work(n: Int): Int = {
@@ -4613,7 +4613,7 @@ def main(): Void = {
     ()
 }
 EOF
-T37_MAIN_JSON="$("$GEISHA_BIN" bench "$TMP_DIR/t37_standalone_main.gsa" --filter grp/ --iters 20 --warmup 1 --rounds 3 --json --runtime "$GEISHA_RUNTIME")"
+T37_MAIN_JSON="$("$SIDRA_BIN" bench "$TMP_DIR/t37_standalone_main.sdr" --filter grp/ --iters 20 --warmup 1 --rounds 3 --json --runtime "$SIDRA_RUNTIME")"
 python3 - "$T37_MAIN_JSON" << 'PY'
 import json, sys
 data = json.loads(sys.argv[1])
@@ -4623,14 +4623,14 @@ assert [b["name"] for b in bs] == ["grp/a", "grp/b"], bs
 assert all(b["iters"] == 20 and b["rounds"] == 3 for b in bs), bs
 PY
 
-# 37e: Project mode (`geisha.toml` + `src/` + `benches/*.gsa`, auto-calibrated iters)
+# 37e: Project mode (`sidra.toml` + `src/` + `benches/*.sdr`, auto-calibrated iters)
 BENCH_PROJ="$TMP_DIR/t37_bench_proj"
 mkdir -p "$BENCH_PROJ/src" "$BENCH_PROJ/benches"
-cat > "$BENCH_PROJ/geisha.toml" << 'EOF'
+cat > "$BENCH_PROJ/sidra.toml" << 'EOF'
 name = "t37_bench_proj"
 version = "0.1.0"
 EOF
-cat > "$BENCH_PROJ/src/t37_bench_proj.gsa" << 'EOF'
+cat > "$BENCH_PROJ/src/t37_bench_proj.sdr" << 'EOF'
 pub def triSum(n: Int): Int = {
     let acc = cellNew(0);
     let i = cellNew(1);
@@ -4641,7 +4641,7 @@ pub def triSum(n: Int): Int = {
     cellGet(acc)
 }
 EOF
-cat > "$BENCH_PROJ/benches/core_bench.gsa" << 'EOF'
+cat > "$BENCH_PROJ/benches/core_bench.sdr" << 'EOF'
 use t37_bench_proj.triSum
 use std.bench.blackBox
 
@@ -4650,7 +4650,7 @@ def bench_tri_sum_500(): Void = {
     ()
 }
 EOF
-T37_PROJ_JSON="$(cd "$BENCH_PROJ" && "$ABS_GEISHA_37" bench --warmup 2 --rounds 5 --json --runtime "$ABS_RT_37")"
+T37_PROJ_JSON="$(cd "$BENCH_PROJ" && "$ABS_SIDRA_37" bench --warmup 2 --rounds 5 --json --runtime "$ABS_RT_37")"
 python3 - "$T37_PROJ_JSON" << 'PY'
 import json, sys
 data = json.loads(sys.argv[1])
@@ -4662,8 +4662,8 @@ assert bs[0]["mean_ns"] > 0 and bs[0]["ops_per_sec"] > 0, bs
 PY
 
 # 37f: Error diagnostics line-number alignment, negative checks & `--json` error contract
-cat > "$TMP_DIR/t37_line_err.gsa" << 'EOF'
-#!/usr/bin/env -S geisha bench
+cat > "$TMP_DIR/t37_line_err.sdr" << 'EOF'
+#!/usr/bin/env -S sidra bench
 use std.bench.blackBox
 
 def bench_bad_type(): Int = {
@@ -4671,34 +4671,34 @@ def bench_bad_type(): Int = {
     blackBox(x)
 }
 EOF
-T37_LINE_ERR="$("$GEISHA_BIN" bench "$TMP_DIR/t37_line_err.gsa" --runtime "$GEISHA_RUNTIME" 2>&1 || true)"
-if ! printf '%s\n' "$T37_LINE_ERR" | grep -q "t37_line_err.gsa:5:"; then
-    echo "FAIL [bench_line_alignment]: expected exact 't37_line_err.gsa:5:' diagnostic, got:" >&2
+T37_LINE_ERR="$("$SIDRA_BIN" bench "$TMP_DIR/t37_line_err.sdr" --runtime "$SIDRA_RUNTIME" 2>&1 || true)"
+if ! printf '%s\n' "$T37_LINE_ERR" | grep -q "t37_line_err.sdr:5:"; then
+    echo "FAIL [bench_line_alignment]: expected exact 't37_line_err.sdr:5:' diagnostic, got:" >&2
     echo "$T37_LINE_ERR" >&2
     exit 1
 fi
 
 # Reject `bench_*` with parameters
-cat > "$TMP_DIR/t37_bad_param.gsa" << 'EOF'
+cat > "$TMP_DIR/t37_bad_param.sdr" << 'EOF'
 def bench_with_arg(n: Int): Int = n + 1
 EOF
-if "$GEISHA_BIN" bench "$TMP_DIR/t37_bad_param.gsa" --runtime "$GEISHA_RUNTIME" >/dev/null 2>&1; then
+if "$SIDRA_BIN" bench "$TMP_DIR/t37_bad_param.sdr" --runtime "$SIDRA_RUNTIME" >/dev/null 2>&1; then
     echo "FAIL [bench_reject_params]: expected bench_with_arg(n) to be rejected" >&2
     exit 1
 fi
 
 # Reject mixing `bench_*` with top-level script statements
-cat > "$TMP_DIR/t37_mixed_script.gsa" << 'EOF'
+cat > "$TMP_DIR/t37_mixed_script.sdr" << 'EOF'
 let top = 123
 def bench_never_run(): Int = top
 EOF
-if "$GEISHA_BIN" bench "$TMP_DIR/t37_mixed_script.gsa" --runtime "$GEISHA_RUNTIME" >/dev/null 2>&1; then
+if "$SIDRA_BIN" bench "$TMP_DIR/t37_mixed_script.sdr" --runtime "$SIDRA_RUNTIME" >/dev/null 2>&1; then
     echo "FAIL [bench_reject_mixed_script]: expected mixed top-level let + bench_* to be rejected" >&2
     exit 1
 fi
 
-# Reject unknown compiler flags on `geisha bench` (e.g. `--target wasm-gc`) + verify `--json` error contract
-T37_BAD_FLAG_JSON="$("$GEISHA_BIN" bench --target wasm-gc --json --runtime "$GEISHA_RUNTIME" 2>/dev/null || true)"
+# Reject unknown compiler flags on `sidra bench` (e.g. `--target wasm-gc`) + verify `--json` error contract
+T37_BAD_FLAG_JSON="$("$SIDRA_BIN" bench --target wasm-gc --json --runtime "$SIDRA_RUNTIME" 2>/dev/null || true)"
 python3 - "$T37_BAD_FLAG_JSON" << 'PY'
 import json, sys
 data = json.loads(sys.argv[1])
@@ -4707,7 +4707,7 @@ assert "unknown option" in data["error"] and "--target" in data["error"], data
 PY
 
 # 37g: Explicit `main()` printing `{progress}`, non-bench JSON, plain text, control-char bench name, and >2^31 ns stats under `--json`
-cat > "$TMP_DIR/t37_progress.gsa" << 'EOF'
+cat > "$TMP_DIR/t37_progress.sdr" << 'EOF'
 use std.bench.{bench, blackBox, BenchStats, formatStatsJson}
 use std.buf.{bufNew, bufPushStr, bufPushByte, bufToString}
 
@@ -4738,7 +4738,7 @@ def main(): Void = {
     ()
 }
 EOF
-T37_PROG_JSON="$("$GEISHA_BIN" bench "$TMP_DIR/t37_progress.gsa" --iters 10 --warmup 1 --rounds 2 --json --runtime "$GEISHA_RUNTIME" 2>"$TMP_DIR/t37_progress.stderr")"
+T37_PROG_JSON="$("$SIDRA_BIN" bench "$TMP_DIR/t37_progress.sdr" --iters 10 --warmup 1 --rounds 2 --json --runtime "$SIDRA_RUNTIME" 2>"$TMP_DIR/t37_progress.stderr")"
 python3 - "$T37_PROG_JSON" "$TMP_DIR/t37_progress.stderr" << 'PY'
 import json, sys
 data = json.loads(sys.argv[1])
@@ -4762,40 +4762,40 @@ PY
 # 37h: Auto-discovery in `src/` must propagate span-bearing error for parameterized `bench_bad(x)` even when valid `bench_ok` exists
 MIXED_SRC_PROJ="$TMP_DIR/t37_mixed_src_proj"
 mkdir -p "$MIXED_SRC_PROJ/src"
-cat > "$MIXED_SRC_PROJ/geisha.toml" << 'EOF'
+cat > "$MIXED_SRC_PROJ/sidra.toml" << 'EOF'
 name = "t37_mixed_src_proj"
 version = "0.1.0"
 EOF
-cat > "$MIXED_SRC_PROJ/src/good.gsa" << 'EOF'
+cat > "$MIXED_SRC_PROJ/src/good.sdr" << 'EOF'
 def bench_ok(): Int = 42
 EOF
-cat > "$MIXED_SRC_PROJ/src/bad.gsa" << 'EOF'
+cat > "$MIXED_SRC_PROJ/src/bad.sdr" << 'EOF'
 def bench_bad(x: Int): Int = x + 1
 EOF
-if (cd "$MIXED_SRC_PROJ" && "$ABS_GEISHA_37" bench --iters 5 --warmup 1 --rounds 1 --runtime "$ABS_RT_37" >"$TMP_DIR/t37_mixed_src.out" 2>&1); then
+if (cd "$MIXED_SRC_PROJ" && "$ABS_SIDRA_37" bench --iters 5 --warmup 1 --rounds 1 --runtime "$ABS_RT_37" >"$TMP_DIR/t37_mixed_src.out" 2>&1); then
     echo "FAIL [bench_src_autodiscover_param_err]: expected non-zero exit when src/ contains bench_bad(x)" >&2
     exit 1
 fi
 T37_MIXED_ERR="$(cat "$TMP_DIR/t37_mixed_src.out")"
-if ! printf '%s\n' "$T37_MIXED_ERR" | grep -q "bad.gsa:1:" || ! printf '%s\n' "$T37_MIXED_ERR" | grep -q "bench_bad"; then
-    echo "FAIL [bench_src_autodiscover_param_err]: expected span diagnostic for bad.gsa:1: bench_bad, got:" >&2
+if ! printf '%s\n' "$T37_MIXED_ERR" | grep -q "bad.sdr:1:" || ! printf '%s\n' "$T37_MIXED_ERR" | grep -q "bench_bad"; then
+    echo "FAIL [bench_src_autodiscover_param_err]: expected span diagnostic for bad.sdr:1: bench_bad, got:" >&2
     echo "$T37_MIXED_ERR" >&2
     exit 1
 fi
 
-echo "PASS [geisha_bench]: polymorphic __blackBox, standalone/project modes, line-aligned diagnostics, & --json error contract verified"
+echo "PASS [sidra_bench]: polymorphic __blackBox, standalone/project modes, line-aligned diagnostics, & --json error contract verified"
 PASS=$((PASS + 1))
 
-# 38. `geisha fmt`: Canonical formatter, comment preservation, full syntax, idempotency, `--check` & project scan
+# 38. `sidra fmt`: Canonical formatter, comment preservation, full syntax, idempotency, `--check` & project scan
 FMT_DIR="$TMP_DIR/t38_fmt"
 mkdir -p "$FMT_DIR/src/sub"
-cat > "$FMT_DIR/geisha.toml" << 'EOF'
+cat > "$FMT_DIR/sidra.toml" << 'EOF'
 name = "t37_fmt"
 version = "0.1.0"
 EOF
 
-cat > "$FMT_DIR/src/main.gsa" << 'EOF'
-#!/usr/bin/env -S geisha run
+cat > "$FMT_DIR/src/main.sdr" << 'EOF'
+#!/usr/bin/env -S sidra run
 
 
 // Top file comment
@@ -4871,7 +4871,7 @@ printLn(res)
 EOF
 
 # Unformatted helper in subdirectory to verify recursive project discovery
-cat > "$FMT_DIR/src/sub/helper.gsa" << 'EOF'
+cat > "$FMT_DIR/src/sub/helper.sdr" << 'EOF'
 /// Submodule helper
 pub def   addPair( p: (Int,Int) ):Int={
 let (x,y)=p;
@@ -4880,36 +4880,36 @@ x+y   /* inline */
 EOF
 
 # 37a. Typecheck & run BEFORE formatting
-"$GEISHA_BIN" check "$FMT_DIR/src/main.gsa" >/dev/null
-"$GEISHA_BIN" -o "$FMT_DIR/before_bin" "$FMT_DIR/src/main.gsa"
+"$SIDRA_BIN" check "$FMT_DIR/src/main.sdr" >/dev/null
+"$SIDRA_BIN" -o "$FMT_DIR/before_bin" "$FMT_DIR/src/main.sdr"
 BEFORE_OUT="$("$FMT_DIR/before_bin")"
 
 # 37b. `--check` must fail (non-zero) on unformatted project
-ABS_GEISHA_38="$(cd "$(dirname "$GEISHA_BIN")" && pwd)/$(basename "$GEISHA_BIN")"
-if (cd "$FMT_DIR" && "$ABS_GEISHA_38" fmt --check >/dev/null 2>&1); then
-    echo "FAIL [geisha_fmt_check_dirty]: expected non-zero exit code on unformatted project" >&2
+ABS_SIDRA_38="$(cd "$(dirname "$SIDRA_BIN")" && pwd)/$(basename "$SIDRA_BIN")"
+if (cd "$FMT_DIR" && "$ABS_SIDRA_38" fmt --check >/dev/null 2>&1); then
+    echo "FAIL [sidra_fmt_check_dirty]: expected non-zero exit code on unformatted project" >&2
     exit 1
 fi
 
-# 37c. Default `geisha fmt` (project scan) formats all `.gsa` files in-place
-(cd "$FMT_DIR" && "$ABS_GEISHA_38" fmt)
+# 37c. Default `sidra fmt` (project scan) formats all `.sdr` files in-place
+(cd "$FMT_DIR" && "$ABS_SIDRA_38" fmt)
 # `--check` must now exit 0
-(cd "$FMT_DIR" && "$ABS_GEISHA_38" fmt --check)
+(cd "$FMT_DIR" && "$ABS_SIDRA_38" fmt --check)
 
 # 37d. Idempotency: second `fmt --write` produces byte-for-byte identical files
-cp "$FMT_DIR/src/main.gsa" "$FMT_DIR/main.pass1.gsa"
-cp "$FMT_DIR/src/sub/helper.gsa" "$FMT_DIR/helper.pass1.gsa"
-"$GEISHA_BIN" fmt --write "$FMT_DIR/src/main.gsa" "$FMT_DIR/src/sub/helper.gsa"
-diff -u "$FMT_DIR/main.pass1.gsa" "$FMT_DIR/src/main.gsa"
-diff -u "$FMT_DIR/helper.pass1.gsa" "$FMT_DIR/src/sub/helper.gsa"
+cp "$FMT_DIR/src/main.sdr" "$FMT_DIR/main.pass1.sdr"
+cp "$FMT_DIR/src/sub/helper.sdr" "$FMT_DIR/helper.pass1.sdr"
+"$SIDRA_BIN" fmt --write "$FMT_DIR/src/main.sdr" "$FMT_DIR/src/sub/helper.sdr"
+diff -u "$FMT_DIR/main.pass1.sdr" "$FMT_DIR/src/main.sdr"
+diff -u "$FMT_DIR/helper.pass1.sdr" "$FMT_DIR/src/sub/helper.sdr"
 
 # 37e. Verify comments, shebang, radix literals, and canonical spacing were preserved/applied
-python3 - "$FMT_DIR/src/main.gsa" "$FMT_DIR/src/sub/helper.gsa" << 'PY'
+python3 - "$FMT_DIR/src/main.sdr" "$FMT_DIR/src/sub/helper.sdr" << 'PY'
 import sys
 main_src = open(sys.argv[1], encoding="utf-8").read()
 helper_src = open(sys.argv[2], encoding="utf-8").read()
 required_main = [
-    "#!/usr/bin/env -S geisha run",
+    "#!/usr/bin/env -S sidra run",
     "// Top file comment",
     "/// Module-level doc comment",
     "use std.option.{Option, Some, None}",
@@ -4930,33 +4930,33 @@ required_main = [
     "    Ok(cellGet(acc) + a + b + mask + v + cond + c_abs(-5) + (3 <+> 4) + u.age)",
 ]
 for needle in required_main:
-    assert needle in main_src, f"missing expected formatted snippet in main.gsa: {needle!r}\n---\n{main_src}"
+    assert needle in main_src, f"missing expected formatted snippet in main.sdr: {needle!r}\n---\n{main_src}"
 assert "\n\n\n" not in main_src, "consecutive blank lines were not collapsed"
-assert "pub def addPair(p: (Int, Int)): Int = {" in helper_src, f"unexpected helper.gsa:\n{helper_src}"
-assert "x + y /* inline */" in helper_src, f"inline block comment lost in helper.gsa:\n{helper_src}"
+assert "pub def addPair(p: (Int, Int)): Int = {" in helper_src, f"unexpected helper.sdr:\n{helper_src}"
+assert "x + y /* inline */" in helper_src, f"inline block comment lost in helper.sdr:\n{helper_src}"
 PY
 
 # 37f. Typecheck & run AFTER formatting — must produce identical output
-"$GEISHA_BIN" check "$FMT_DIR/src/main.gsa" >/dev/null
-"$GEISHA_BIN" check "$FMT_DIR/src/sub/helper.gsa" >/dev/null
-"$GEISHA_BIN" -o "$FMT_DIR/after_bin" "$FMT_DIR/src/main.gsa"
+"$SIDRA_BIN" check "$FMT_DIR/src/main.sdr" >/dev/null
+"$SIDRA_BIN" check "$FMT_DIR/src/sub/helper.sdr" >/dev/null
+"$SIDRA_BIN" -o "$FMT_DIR/after_bin" "$FMT_DIR/src/main.sdr"
 AFTER_OUT="$("$FMT_DIR/after_bin")"
-assert_eq "geisha_fmt_semantic_equivalence" "$BEFORE_OUT" "$AFTER_OUT"
+assert_eq "sidra_fmt_semantic_equivalence" "$BEFORE_OUT" "$AFTER_OUT"
 
 # 37g. Syntax-broken file must be rejected without modifying the file
-cat > "$FMT_DIR/broken.gsa" << 'EOF'
+cat > "$FMT_DIR/broken.sdr" << 'EOF'
 def broken(x: Int = {
 EOF
-cp "$FMT_DIR/broken.gsa" "$FMT_DIR/broken.orig.gsa"
-if "$GEISHA_BIN" fmt "$FMT_DIR/broken.gsa" >/dev/null 2>&1; then
-    echo "FAIL [geisha_fmt_broken_rejected]: expected non-zero exit on syntax error" >&2
+cp "$FMT_DIR/broken.sdr" "$FMT_DIR/broken.orig.sdr"
+if "$SIDRA_BIN" fmt "$FMT_DIR/broken.sdr" >/dev/null 2>&1; then
+    echo "FAIL [sidra_fmt_broken_rejected]: expected non-zero exit on syntax error" >&2
     exit 1
 fi
-diff -u "$FMT_DIR/broken.orig.gsa" "$FMT_DIR/broken.gsa"
+diff -u "$FMT_DIR/broken.orig.sdr" "$FMT_DIR/broken.sdr"
 
 # 37h. P0/P1/P2 regression suite: cross-line cond unary `-2147483648`, unary chains, `inType` edge cases, braceless `let`/`if`, CLI flags & atomic chmod
-cat > "$FMT_DIR/edge_cases.gsa" << 'EOF'
-#!/usr/bin/env -S geisha run
+cat > "$FMT_DIR/edge_cases.sdr" << 'EOF'
+#!/usr/bin/env -S sidra run
 use std.option.{Option, Some, None}
 use std.str.intToStr
 
@@ -5017,19 +5017,19 @@ intToStr(m) + "|" + intToStr(u1) + "|" + intToStr(u2) + "|"
 )
 }
 EOF
-chmod 0755 "$FMT_DIR/edge_cases.gsa"
-"$GEISHA_BIN" check "$FMT_DIR/edge_cases.gsa" >/dev/null
-"$GEISHA_BIN" -o "$FMT_DIR/edge_before" "$FMT_DIR/edge_cases.gsa"
+chmod 0755 "$FMT_DIR/edge_cases.sdr"
+"$SIDRA_BIN" check "$FMT_DIR/edge_cases.sdr" >/dev/null
+"$SIDRA_BIN" -o "$FMT_DIR/edge_before" "$FMT_DIR/edge_cases.sdr"
 EDGE_BEFORE="$("$FMT_DIR/edge_before")"
 
-"$GEISHA_BIN" fmt --write "$FMT_DIR/edge_cases.gsa"
-"$GEISHA_BIN" fmt --check "$FMT_DIR/edge_cases.gsa"
-"$GEISHA_BIN" check "$FMT_DIR/edge_cases.gsa" >/dev/null
-"$GEISHA_BIN" -o "$FMT_DIR/edge_after" "$FMT_DIR/edge_cases.gsa"
+"$SIDRA_BIN" fmt --write "$FMT_DIR/edge_cases.sdr"
+"$SIDRA_BIN" fmt --check "$FMT_DIR/edge_cases.sdr"
+"$SIDRA_BIN" check "$FMT_DIR/edge_cases.sdr" >/dev/null
+"$SIDRA_BIN" -o "$FMT_DIR/edge_after" "$FMT_DIR/edge_cases.sdr"
 EDGE_AFTER="$("$FMT_DIR/edge_after")"
-assert_eq "geisha_fmt_edge_semantic_equivalence" "$EDGE_BEFORE" "$EDGE_AFTER"
+assert_eq "sidra_fmt_edge_semantic_equivalence" "$EDGE_BEFORE" "$EDGE_AFTER"
 
-python3 - "$FMT_DIR/edge_cases.gsa" << 'PY'
+python3 - "$FMT_DIR/edge_cases.sdr" << 'PY'
 import os, sys
 p = sys.argv[1]
 src = open(p, encoding="utf-8").read()
@@ -5054,18 +5054,18 @@ for needle in required:
 PY
 
 # `--write --stdout` must be rejected
-if "$GEISHA_BIN" fmt --write --stdout "$FMT_DIR/edge_cases.gsa" >/dev/null 2>&1; then
-    echo "FAIL [geisha_fmt_write_stdout_conflict]: expected error when combining --write and --stdout" >&2
+if "$SIDRA_BIN" fmt --write --stdout "$FMT_DIR/edge_cases.sdr" >/dev/null 2>&1; then
+    echo "FAIL [sidra_fmt_write_stdout_conflict]: expected error when combining --write and --stdout" >&2
     exit 1
 fi
 
 # `--stdout` on empty file must emit 0 bytes (no spurious newline)
-: > "$FMT_DIR/empty.gsa"
-EMPTY_BYTES="$("$GEISHA_BIN" fmt --stdout "$FMT_DIR/empty.gsa" | wc -c | tr -d ' ')"
-assert_eq "geisha_fmt_stdout_empty_file" "0" "$EMPTY_BYTES"
+: > "$FMT_DIR/empty.sdr"
+EMPTY_BYTES="$("$SIDRA_BIN" fmt --stdout "$FMT_DIR/empty.sdr" | wc -c | tr -d ' ')"
+assert_eq "sidra_fmt_stdout_empty_file" "0" "$EMPTY_BYTES"
 
 # 37i. Adjacent postfix `?` (`Ok(nested()? ?)`) must stay separated and remain valid after formatting
-cat > "$FMT_DIR/double_try.gsa" << 'EOF'
+cat > "$FMT_DIR/double_try.sdr" << 'EOF'
 use std.result.{Result, Ok, Err}
 use std.str.intToStr
 
@@ -5078,11 +5078,11 @@ def main(): Void = match unwrapTwice() {
     Err(e) -> printLn(e),
 }
 EOF
-"$GEISHA_BIN" check "$FMT_DIR/double_try.gsa" >/dev/null
-"$GEISHA_BIN" fmt --write "$FMT_DIR/double_try.gsa"
-"$GEISHA_BIN" fmt --check "$FMT_DIR/double_try.gsa"
-"$GEISHA_BIN" check "$FMT_DIR/double_try.gsa" >/dev/null
-python3 - "$FMT_DIR/double_try.gsa" << 'PY'
+"$SIDRA_BIN" check "$FMT_DIR/double_try.sdr" >/dev/null
+"$SIDRA_BIN" fmt --write "$FMT_DIR/double_try.sdr"
+"$SIDRA_BIN" fmt --check "$FMT_DIR/double_try.sdr"
+"$SIDRA_BIN" check "$FMT_DIR/double_try.sdr" >/dev/null
+python3 - "$FMT_DIR/double_try.sdr" << 'PY'
 import sys
 src = open(sys.argv[1], encoding="utf-8").read()
 assert "Ok(nested()? ?)" in src, f"expected separated postfix '?' in:\n{src}"
@@ -5092,48 +5092,48 @@ PY
 # 37j. Directory scan must NOT follow directory/file symlinks outside target tree, and explicit unreadable dir must error
 OUTSIDE_FMT_DIR="$TMP_DIR/t38_outside"
 mkdir -p "$OUTSIDE_FMT_DIR"
-cat > "$OUTSIDE_FMT_DIR/escape.gsa" << 'EOF'
+cat > "$OUTSIDE_FMT_DIR/escape.sdr" << 'EOF'
 def   outsideFn(x:Int):Int=x+1
 EOF
-cp "$OUTSIDE_FMT_DIR/escape.gsa" "$OUTSIDE_FMT_DIR/escape.orig.gsa"
+cp "$OUTSIDE_FMT_DIR/escape.sdr" "$OUTSIDE_FMT_DIR/escape.orig.sdr"
 if [ "$IS_WIN" = "0" ]; then
     ln -s "$OUTSIDE_FMT_DIR" "$FMT_DIR/src/ext_dir_link"
-    ln -s "$OUTSIDE_FMT_DIR/escape.gsa" "$FMT_DIR/src/ext_file_link.gsa"
-    "$GEISHA_BIN" fmt --check "$FMT_DIR/src"
-    "$GEISHA_BIN" fmt "$FMT_DIR/src"
-    diff -u "$OUTSIDE_FMT_DIR/escape.orig.gsa" "$OUTSIDE_FMT_DIR/escape.gsa"
-    rm -f "$FMT_DIR/src/ext_dir_link" "$FMT_DIR/src/ext_file_link.gsa"
+    ln -s "$OUTSIDE_FMT_DIR/escape.sdr" "$FMT_DIR/src/ext_file_link.sdr"
+    "$SIDRA_BIN" fmt --check "$FMT_DIR/src"
+    "$SIDRA_BIN" fmt "$FMT_DIR/src"
+    diff -u "$OUTSIDE_FMT_DIR/escape.orig.sdr" "$OUTSIDE_FMT_DIR/escape.sdr"
+    rm -f "$FMT_DIR/src/ext_dir_link" "$FMT_DIR/src/ext_file_link.sdr"
 
     if [ "$(id -u)" -ne 0 ]; then
         UNREADABLE_DIR="$TMP_DIR/t38_unreadable"
         mkdir -p "$UNREADABLE_DIR"
         chmod 0000 "$UNREADABLE_DIR"
-        if "$GEISHA_BIN" fmt "$UNREADABLE_DIR" >/dev/null 2>&1; then
+        if "$SIDRA_BIN" fmt "$UNREADABLE_DIR" >/dev/null 2>&1; then
             chmod 0755 "$UNREADABLE_DIR"
-            echo "FAIL [geisha_fmt_unreadable_dir]: expected error when readDir fails on explicit directory" >&2
+            echo "FAIL [sidra_fmt_unreadable_dir]: expected error when readDir fails on explicit directory" >&2
             exit 1
         fi
         chmod 0755 "$UNREADABLE_DIR"
     fi
 fi
 
-echo "PASS [geisha_fmt_suite]: comments, full syntax, idempotency, --check, --write, --stdout, edge regressions, & semantic equivalence verified"
+echo "PASS [sidra_fmt_suite]: comments, full syntax, idempotency, --check, --write, --stdout, edge regressions, & semantic equivalence verified"
 PASS=$((PASS + 1))
 
-# 39. Built-in Language Server (`geisha lsp`) JSON-RPC 2.0 stdio round-trip
-"$PYTHON" tests/test_lsp.py "$GEISHA_BIN"
-"$PYTHON" tests/test_watch.py "$GEISHA_BIN"
+# 39. Built-in Language Server (`sidra lsp`) JSON-RPC 2.0 stdio round-trip
+"$PYTHON" tests/test_lsp.py "$SIDRA_BIN"
+"$PYTHON" tests/test_watch.py "$SIDRA_BIN"
 PASS=$((PASS + 1))
 
 # 40. --target js (ES Module + .d.ts + [target.js]) & CLI Opt Contract
 if command -v node >/dev/null 2>&1; then
-    cat > "$TMP_DIR/t37_add.gsa" << 'EOF'
+    cat > "$TMP_DIR/t37_add.sdr" << 'EOF'
 pub extern "add" def add(a: Int, b: Int): Int = a + b
 def main(): Void = ()
 EOF
 
     # 38b. --target js ES Module + .d.ts end-to-end semantics (Int32 wrap, Int64 BigInt, self-TCO, ADT/guards, closures, UTF-8, json, eval order, 1e20 float, duplicate `_` params, withAlloca, gcHandle, extern init, 100KB MRU strByteAt)
-    cat > "$TMP_DIR/t37_js.gsa" << 'EOF'
+    cat > "$TMP_DIR/t37_js.sdr" << 'EOF'
 use std.str.{intToStr, i64ToStr}
 use std.buf.{bufNew, bufPushStr, bufToString}
 use json.{parse as jsonParse, stringify as jsonStringify}
@@ -5288,7 +5288,7 @@ def main(): Void = {
     )
 }
 EOF
-    "$GEISHA_BIN" --target js --pkg "json=$JSON_PKG_SRC" --pkg "parsec=$PARSEC_PKG_SRC" --dep "json:parsec=parsec" -o "$TMP_DIR/t37_js.mjs" "$TMP_DIR/t37_js.gsa"
+    "$SIDRA_BIN" --target js --pkg "json=$JSON_PKG_SRC" --pkg "parsec=$PARSEC_PKG_SRC" --dep "json:parsec=parsec" -o "$TMP_DIR/t37_js.mjs" "$TMP_DIR/t37_js.sdr"
     if [ ! -f "$TMP_DIR/t37_js.d.ts" ]; then
         echo "FAIL [js_dts_missing]: expected $TMP_DIR/t37_js.d.ts" >&2
         exit 1
@@ -5319,29 +5319,29 @@ EOF
     T37_JS_EXP_LAST="$(printf "%s\n" "$T37_JS_EXPORTS" | tail -n 1)"
     assert_eq "js_target_esm_exports" '5|6|48|30|88|{"msg":"é你好"}|string:é:1|42|é|1|2' "$T37_JS_EXP_LAST"
 
-    # 38c. Invalid opt in geisha.toml must be rejected
+    # 38c. Invalid opt in sidra.toml must be rejected
     BAD_OPT_PROJ="$TMP_DIR/t38_bad_opt"
     mkdir -p "$BAD_OPT_PROJ/src"
-    cat > "$BAD_OPT_PROJ/geisha.toml" << 'EOF'
+    cat > "$BAD_OPT_PROJ/sidra.toml" << 'EOF'
 name = "t38_bad_opt"
 version = "0.1.0"
 
 [target.native]
 opt = "bogus"
 EOF
-    cat > "$BAD_OPT_PROJ/src/main.gsa" << 'EOF'
+    cat > "$BAD_OPT_PROJ/src/main.sdr" << 'EOF'
 def main(): Void = ()
 EOF
-    ABS_GEISHA_38="$(cd "$(dirname "$GEISHA_BIN")" && pwd)/$(basename "$GEISHA_BIN")"
-    if (cd "$BAD_OPT_PROJ" && "$ABS_GEISHA_38" build >/dev/null 2>&1); then
+    ABS_SIDRA_38="$(cd "$(dirname "$SIDRA_BIN")" && pwd)/$(basename "$SIDRA_BIN")"
+    if (cd "$BAD_OPT_PROJ" && "$ABS_SIDRA_38" build >/dev/null 2>&1); then
         echo "FAIL [toml_invalid_opt]: expected invalid opt='bogus' to be rejected" >&2
         exit 1
     fi
 
-    # 38d. geisha.toml `[target.js]` via `geisha build --target js`
+    # 38d. sidra.toml `[target.js]` via `sidra build --target js`
     JS_PROJ="$TMP_DIR/t37_js_proj"
     mkdir -p "$JS_PROJ/src"
-    cat > "$JS_PROJ/geisha.toml" << 'EOF'
+    cat > "$JS_PROJ/sidra.toml" << 'EOF'
 name = "t37_js_proj"
 version = "0.1.0"
 
@@ -5350,12 +5350,12 @@ exports = ["doubleIt"]
 dts = true
 owns_main = true
 EOF
-    cat > "$JS_PROJ/src/main.gsa" << 'EOF'
+    cat > "$JS_PROJ/src/main.sdr" << 'EOF'
 pub def doubleIt(x: Int): Int = x * 2
 def main(): Void = printLn("SHOULD_NOT_AUTO_RUN")
 EOF
-    ABS_GEISHA_37="$(cd "$(dirname "$GEISHA_BIN")" && pwd)/$(basename "$GEISHA_BIN")"
-    (cd "$JS_PROJ" && "$ABS_GEISHA_37" build --target js >/dev/null)
+    ABS_SIDRA_37="$(cd "$(dirname "$SIDRA_BIN")" && pwd)/$(basename "$SIDRA_BIN")"
+    (cd "$JS_PROJ" && "$ABS_SIDRA_37" build --target js >/dev/null)
     if [ ! -f "$JS_PROJ/build/t37_js_proj.mjs" ] || [ ! -f "$JS_PROJ/build/t37_js_proj.d.ts" ]; then
         echo "FAIL [js_pkg_build]: expected build/t37_js_proj.mjs and .d.ts" >&2
         exit 1
@@ -5367,16 +5367,16 @@ EOF
     assert_eq "js_pkg_build_target_js" "42" "$T37_PROJ_JS_OUT"
 
     # 39f. Cross-PR CLI contract: `--target js` + `-e` must error, and `-Oz` / `--opt=z` / `--dev` / `--release` accepted
-    if "$GEISHA_BIN" --target js -e "$TMP_DIR/t37_js.gsa" >/dev/null 2>&1; then
+    if "$SIDRA_BIN" --target js -e "$TMP_DIR/t37_js.sdr" >/dev/null 2>&1; then
         echo "FAIL [js_emit_llvm_mutex]: expected '--target js -e' to be rejected" >&2
         exit 1
     fi
-    "$GEISHA_BIN" -Oz --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/t39_native_oz$EXE_EXT" "$TMP_DIR/t37_add.gsa"
-    "$GEISHA_BIN" --opt=z --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/t39_native_optz$EXE_EXT" "$TMP_DIR/t37_add.gsa"
-    "$GEISHA_BIN" --dev --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/t39_native_dev$EXE_EXT" "$TMP_DIR/t37_add.gsa"
-    "$GEISHA_BIN" --release --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/t39_native_rel$EXE_EXT" "$TMP_DIR/t37_add.gsa"
-    "$GEISHA_BIN" -O3 --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/t39_native_o3$EXE_EXT" "$TMP_DIR/t37_add.gsa"
-    "$GEISHA_BIN" --no-main --dev --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/t39_dev_lib.a" "$TMP_DIR/t37_add.gsa"
+    "$SIDRA_BIN" -Oz --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/t39_native_oz$EXE_EXT" "$TMP_DIR/t37_add.sdr"
+    "$SIDRA_BIN" --opt=z --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/t39_native_optz$EXE_EXT" "$TMP_DIR/t37_add.sdr"
+    "$SIDRA_BIN" --dev --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/t39_native_dev$EXE_EXT" "$TMP_DIR/t37_add.sdr"
+    "$SIDRA_BIN" --release --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/t39_native_rel$EXE_EXT" "$TMP_DIR/t37_add.sdr"
+    "$SIDRA_BIN" -O3 --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/t39_native_o3$EXE_EXT" "$TMP_DIR/t37_add.sdr"
+    "$SIDRA_BIN" --no-main --dev --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/t39_dev_lib.a" "$TMP_DIR/t37_add.sdr"
     echo "PASS [cli_opt_contract_and_js_emit_mutex]: -Oz/--opt=z/--dev/--release/-O3 (native+staticlib) and --target js -e exclusion verified"
     PASS=$((PASS + 1))
 fi
@@ -5396,7 +5396,7 @@ else
     ln -s "$TMP_DIR/t39_nonexistent_target_xyz" "$TMP_DIR/t39_fs/sub/dangling_link"
 fi
 
-cat > "$TMP_DIR/t39_win_prep.gsa" << 'EOF'
+cat > "$TMP_DIR/t39_win_prep.sdr" << 'EOF'
 use std.path.{
     isAbsPath, pathDirname, pathBasename, pathJoin,
     isAbsPathWin, pathJoinWin, pathDirnameWin, pathBasenameWin, pathStemWin, pathWithExtWin
@@ -5446,7 +5446,7 @@ def main(): Void = {
         else !isAbsPath("\\root\\x") && pathDirname("a\\b") == "." && pathBasename("a\\b") == "a\\b";
 
     // Explicit Windows-style path helpers
-    let p1 = "C:\\Users\\dev\\app.gsa";
+    let p1 = "C:\\Users\\dev\\app.sdr";
     let p2 = "C:\\";
     let p3 = "C:/foo/bar/";
     printLn(
@@ -5470,51 +5470,51 @@ def main(): Void = {
     )
 }
 EOF
-"$GEISHA_BIN" -o "$TMP_DIR/t39_win_prep$EXE_EXT" "$TMP_DIR/t39_win_prep.gsa"
+"$SIDRA_BIN" -o "$TMP_DIR/t39_win_prep$EXE_EXT" "$TMP_DIR/t39_win_prep.sdr"
 assert_eq "win_paths_symlink_remove_and_posix_backslash" \
-    "1|0|1|C:\\Users\\dev|app.gsa|app|C:\\Users\\dev\\app.exe|C:\\|C:\\bin|C:/foo|bar|1|1|1|1|1|1" \
+    "1|0|1|C:\\Users\\dev|app.sdr|app|C:\\Users\\dev\\app.exe|C:\\|C:\\bin|C:/foo|bar|1|1|1|1|1|1" \
     "$("$TMP_DIR/t39_win_prep$EXE_EXT" "$TMP_DIR/t39_fs" "$TMP_DIR/t39_outside/secret.txt")"
 
-# Verify relative GEISHA_HOME works with `geisha fetch` (git archive --output absolute path)
+# Verify relative SIDRA_HOME works with `sidra fetch` (git archive --output absolute path)
 REL_HOME_WORK="$TMP_DIR/t39_rel_home_work"
 mkdir -p "$REL_HOME_WORK/dep_repo/src" "$REL_HOME_WORK/app/src"
-cat > "$REL_HOME_WORK/dep_repo/geisha.toml" << 'EOF'
+cat > "$REL_HOME_WORK/dep_repo/sidra.toml" << 'EOF'
 name = "rel_dep"
 version = "0.1.0"
 EOF
-cat > "$REL_HOME_WORK/dep_repo/src/rel_dep.gsa" << 'EOF'
+cat > "$REL_HOME_WORK/dep_repo/src/rel_dep.sdr" << 'EOF'
 pub def ans(): Int = 42
 EOF
 git -C "$REL_HOME_WORK/dep_repo" init -q
-git -C "$REL_HOME_WORK/dep_repo" config user.email "ci@geisha.test"
-git -C "$REL_HOME_WORK/dep_repo" config user.name "Geisha CI"
+git -C "$REL_HOME_WORK/dep_repo" config user.email "ci@sidra.test"
+git -C "$REL_HOME_WORK/dep_repo" config user.name "Sidra CI"
 git -C "$REL_HOME_WORK/dep_repo" add .
 git -C "$REL_HOME_WORK/dep_repo" commit -q -m "init"
 git -C "$REL_HOME_WORK/dep_repo" tag v0.1.0
-cat > "$REL_HOME_WORK/app/geisha.toml" << EOF
+cat > "$REL_HOME_WORK/app/sidra.toml" << EOF
 name = "rel_app"
 version = "0.1.0"
 
 [deps]
 rel_dep = { git = "${FILE_URL_PREFIX}$REL_HOME_WORK/dep_repo", version = "0.1.0" }
 EOF
-cat > "$REL_HOME_WORK/app/src/main.gsa" << 'EOF'
+cat > "$REL_HOME_WORK/app/src/main.sdr" << 'EOF'
 use std.str.intToStr
 use rel_dep.ans
 def main(): Void = printLn(intToStr(ans()))
 EOF
-ABS_GEISHA_39="$(cd "$(dirname "$GEISHA_BIN")" && pwd)/$(basename "$GEISHA_BIN")"
-ABS_RT_39="$(cd "$(dirname "$GEISHA_RUNTIME")" && pwd)/$(basename "$GEISHA_RUNTIME")"
-REL_FETCH_OUT="$(cd "$REL_HOME_WORK/app" && env PWD="$TMP_DIR" GEISHA_HOME="local-cache" "$ABS_GEISHA_39" fetch >/dev/null && env PWD="$TMP_DIR" GEISHA_HOME="local-cache" "$ABS_GEISHA_39" build --runtime "$ABS_RT_39" >/dev/null && "./build/rel_app$EXE_EXT")"
-assert_eq "relative_geisha_home_fetch_and_build" "42" "$REL_FETCH_OUT"
+ABS_SIDRA_39="$(cd "$(dirname "$SIDRA_BIN")" && pwd)/$(basename "$SIDRA_BIN")"
+ABS_RT_39="$(cd "$(dirname "$SIDRA_RUNTIME")" && pwd)/$(basename "$SIDRA_RUNTIME")"
+REL_FETCH_OUT="$(cd "$REL_HOME_WORK/app" && env PWD="$TMP_DIR" SIDRA_HOME="local-cache" "$ABS_SIDRA_39" fetch >/dev/null && env PWD="$TMP_DIR" SIDRA_HOME="local-cache" "$ABS_SIDRA_39" build --runtime "$ABS_RT_39" >/dev/null && "./build/rel_app$EXE_EXT")"
+assert_eq "relative_sidra_home_fetch_and_build" "42" "$REL_FETCH_OUT"
 
 # Verify upgrading to 32-char slug still reuses legacy full-slug bare repo cache offline
-"${GEISHA_TEST_PYTHON:-python3}" - "$REL_HOME_WORK/app" << 'PYEOF'
+"${SIDRA_TEST_PYTHON:-python3}" - "$REL_HOME_WORK/app" << 'PYEOF'
 import hashlib, os, re, shutil, sys
 app_dir = sys.argv[1]
-lock_txt = open(os.path.join(app_dir, "geisha.lock"), "r", encoding="utf-8").read()
+lock_txt = open(os.path.join(app_dir, "sidra.lock"), "r", encoding="utf-8").read()
 m = re.search(r'url\s*=\s*"([^"]+)"', lock_txt)
-assert m, "missing url in geisha.lock"
+assert m, "missing url in sidra.lock"
 canon = m.group(1)
 raw_slug = "".join(ch if (ch.isalnum() or ch in "-_") else "_" for ch in canon)
 short_slug = raw_slug[-32:] if len(raw_slug) > 32 else raw_slug
@@ -5527,11 +5527,11 @@ if short_dir != legacy_dir:
     shutil.move(short_dir, legacy_dir)
 PYEOF
 rm -rf "$REL_HOME_WORK/dep_repo" "$REL_HOME_WORK/app/local-cache/cache" "$REL_HOME_WORK/app/build"
-LEGACY_OFFLINE_OUT="$(cd "$REL_HOME_WORK/app" && env PWD="$TMP_DIR" GEISHA_HOME="local-cache" "$ABS_GEISHA_39" build --runtime "$ABS_RT_39" >/dev/null && "./build/rel_app$EXE_EXT")"
+LEGACY_OFFLINE_OUT="$(cd "$REL_HOME_WORK/app" && env PWD="$TMP_DIR" SIDRA_HOME="local-cache" "$ABS_SIDRA_39" build --runtime "$ABS_RT_39" >/dev/null && "./build/rel_app$EXE_EXT")"
 assert_eq "pkg_legacy_full_slug_bare_repo_offline_recovery" "42" "$LEGACY_OFFLINE_OUT"
 
 # Verify file:// %20 percent-decoding, %25 round-trip safety, and UNC authority preservation
-cat > "$TMP_DIR/t39_uri_norm.gsa" << 'EOF'
+cat > "$TMP_DIR/t39_uri_norm.sdr" << 'EOF'
 use std.result.{Ok, Err}
 use std.str.strEndsWith
 use pkg.normalizeGitSpec
@@ -5557,112 +5557,112 @@ def main(): Void = {
     printLn((if (uncOk) "1" else "0") + "|" + (if (lhOk) "1" else "0") + "|" + (if (pctRtOk) "1" else "0"))
 }
 EOF
-"$GEISHA_BIN" --src-root src --pkg "parsec=$PARSEC_PKG_SRC" --pkg "toml=$TOML_PKG_SRC" --dep "toml:parsec=parsec" -o "$TMP_DIR/t39_uri_norm$EXE_EXT" "$TMP_DIR/t39_uri_norm.gsa"
+"$SIDRA_BIN" --src-root src --pkg "parsec=$PARSEC_PKG_SRC" --pkg "toml=$TOML_PKG_SRC" --dep "toml:parsec=parsec" -o "$TMP_DIR/t39_uri_norm$EXE_EXT" "$TMP_DIR/t39_uri_norm.sdr"
 assert_eq "pkg_file_uri_pct_decode_and_unc" "1|1|1" "$("$TMP_DIR/t39_uri_norm$EXE_EXT")"
 
-# Two-repo fixture (`dep%20one` vs `dep one`): verify `geisha add file:///.../dep%2520one`
-# writes round-trip-safe URI to geisha.toml and subsequent `fetch` locks `dep%20one` (not `dep one`)!
+# Two-repo fixture (`dep%20one` vs `dep one`): verify `sidra add file:///.../dep%2520one`
+# writes round-trip-safe URI to sidra.toml and subsequent `fetch` locks `dep%20one` (not `dep one`)!
 PCT_WORK="$TMP_DIR/t39_pct_roundtrip"
 mkdir -p "$PCT_WORK/dep%20one/src" "$PCT_WORK/dep one/src" "$PCT_WORK/app/src"
-cat > "$PCT_WORK/dep%20one/geisha.toml" << 'EOF'
+cat > "$PCT_WORK/dep%20one/sidra.toml" << 'EOF'
 name = "dep"
 version = "0.1.0"
 EOF
-cat > "$PCT_WORK/dep%20one/src/dep.gsa" << 'EOF'
+cat > "$PCT_WORK/dep%20one/src/dep.sdr" << 'EOF'
 pub def val(): Int = 111
 EOF
 git -C "$PCT_WORK/dep%20one" init -q
-git -C "$PCT_WORK/dep%20one" config user.email "ci@geisha.test"
-git -C "$PCT_WORK/dep%20one" config user.name "Geisha CI"
+git -C "$PCT_WORK/dep%20one" config user.email "ci@sidra.test"
+git -C "$PCT_WORK/dep%20one" config user.name "Sidra CI"
 git -C "$PCT_WORK/dep%20one" add .
 git -C "$PCT_WORK/dep%20one" commit -q -m "literal percent repo"
 git -C "$PCT_WORK/dep%20one" tag v0.1.0
 PCT_SHA_LIT="$(git -C "$PCT_WORK/dep%20one" rev-parse HEAD)"
 
-cat > "$PCT_WORK/dep one/geisha.toml" << 'EOF'
+cat > "$PCT_WORK/dep one/sidra.toml" << 'EOF'
 name = "dep"
 version = "0.1.0"
 EOF
-cat > "$PCT_WORK/dep one/src/dep.gsa" << 'EOF'
+cat > "$PCT_WORK/dep one/src/dep.sdr" << 'EOF'
 pub def val(): Int = 222
 EOF
 git -C "$PCT_WORK/dep one" init -q
-git -C "$PCT_WORK/dep one" config user.email "ci@geisha.test"
-git -C "$PCT_WORK/dep one" config user.name "Geisha CI"
+git -C "$PCT_WORK/dep one" config user.email "ci@sidra.test"
+git -C "$PCT_WORK/dep one" config user.name "Sidra CI"
 git -C "$PCT_WORK/dep one" add .
 git -C "$PCT_WORK/dep one" commit -q -m "space repo"
 git -C "$PCT_WORK/dep one" tag v0.1.0
 
-cat > "$PCT_WORK/app/geisha.toml" << 'EOF'
+cat > "$PCT_WORK/app/sidra.toml" << 'EOF'
 name = "pct_app"
 version = "0.1.0"
 EOF
-cat > "$PCT_WORK/app/src/main.gsa" << 'EOF'
+cat > "$PCT_WORK/app/src/main.sdr" << 'EOF'
 use std.str.intToStr
 use dep.val
 def main(): Void = printLn(intToStr(val()))
 EOF
 PCT_OUT="$(
     cd "$PCT_WORK/app" &&
-    GEISHA_HOME="$PCT_WORK/ghome" "$ABS_GEISHA_39" add "${FILE_URL_PREFIX}$PCT_WORK/dep%2520one" --as dep --version 0.1.0 >/dev/null &&
-    grep -q 'dep%2520one' geisha.toml &&
-    rm -f geisha.lock &&
-    GEISHA_HOME="$PCT_WORK/ghome" "$ABS_GEISHA_39" fetch >/dev/null &&
-    grep -q "$PCT_SHA_LIT" geisha.lock &&
-    GEISHA_HOME="$PCT_WORK/ghome" "$ABS_GEISHA_39" build --runtime "$ABS_RT_39" >/dev/null &&
+    SIDRA_HOME="$PCT_WORK/ghome" "$ABS_SIDRA_39" add "${FILE_URL_PREFIX}$PCT_WORK/dep%2520one" --as dep --version 0.1.0 >/dev/null &&
+    grep -q 'dep%2520one' sidra.toml &&
+    rm -f sidra.lock &&
+    SIDRA_HOME="$PCT_WORK/ghome" "$ABS_SIDRA_39" fetch >/dev/null &&
+    grep -q "$PCT_SHA_LIT" sidra.lock &&
+    SIDRA_HOME="$PCT_WORK/ghome" "$ABS_SIDRA_39" build --runtime "$ABS_RT_39" >/dev/null &&
     "./build/pct_app$EXE_EXT"
 )"
 assert_eq "pkg_add_file_uri_percent25_no_double_decode" "111" "$PCT_OUT"
 
-# 411. Legacy raw-space & literal-percent geisha.lock bare repo compatibility
-ABS_GEISHA_39="$(cd "$(dirname "$GEISHA_BIN")" && pwd)/$(basename "$GEISHA_BIN")"
-ABS_RT_39="$(cd "$(dirname "$GEISHA_RUNTIME")" && pwd)/$(basename "$GEISHA_RUNTIME")"
+# 411. Legacy raw-space & literal-percent sidra.lock bare repo compatibility
+ABS_SIDRA_39="$(cd "$(dirname "$SIDRA_BIN")" && pwd)/$(basename "$SIDRA_BIN")"
+ABS_RT_39="$(cd "$(dirname "$SIDRA_RUNTIME")" && pwd)/$(basename "$SIDRA_RUNTIME")"
 # verify both tag-retag (A -> B without update stays pinned to A) and offline recovery!
 SP_WORK="$TMP_DIR/t39_legacy_space"
 mkdir -p "$SP_WORK/repo name/src" "$SP_WORK/app/src"
-cat > "$SP_WORK/repo name/geisha.toml" << 'EOF'
+cat > "$SP_WORK/repo name/sidra.toml" << 'EOF'
 name = "sp_dep"
 version = "0.1.0"
 EOF
-cat > "$SP_WORK/repo name/src/sp_dep.gsa" << 'EOF'
+cat > "$SP_WORK/repo name/src/sp_dep.sdr" << 'EOF'
 pub def val(): Int = 100
 EOF
 git -C "$SP_WORK/repo name" init -q
-git -C "$SP_WORK/repo name" config user.email "ci@geisha.test"
-git -C "$SP_WORK/repo name" config user.name "Geisha CI"
+git -C "$SP_WORK/repo name" config user.email "ci@sidra.test"
+git -C "$SP_WORK/repo name" config user.name "Sidra CI"
 git -C "$SP_WORK/repo name" add .
 git -C "$SP_WORK/repo name" commit -q -m "commit A"
 git -C "$SP_WORK/repo name" tag v0.1.0
 SP_SHA_A="$(git -C "$SP_WORK/repo name" rev-parse HEAD)"
 
-cat > "$SP_WORK/app/geisha.toml" << EOF
+cat > "$SP_WORK/app/sidra.toml" << EOF
 name = "sp_app"
 version = "0.1.0"
 
 [deps]
 sp_dep = { git = "${FILE_URL_PREFIX}$SP_WORK/repo name", version = "0.1.0" }
 EOF
-cat > "$SP_WORK/app/src/main.gsa" << 'EOF'
+cat > "$SP_WORK/app/src/main.sdr" << 'EOF'
 use std.str.intToStr
 use sp_dep.val
 def main(): Void = printLn(intToStr(val()))
 EOF
-(cd "$SP_WORK/app" && GEISHA_HOME="$SP_WORK/ghome" "$ABS_GEISHA_39" fetch >/dev/null)
+(cd "$SP_WORK/app" && SIDRA_HOME="$SP_WORK/ghome" "$ABS_SIDRA_39" fetch >/dev/null)
 
-# Simulate pre-upgrade legacy geisha.lock (raw unencoded space) + legacy unencoded bare repo dir
-"${GEISHA_TEST_PYTHON:-python3}" - "$SP_WORK/app" "$SP_WORK/ghome" << 'PYEOF'
+# Simulate pre-upgrade legacy sidra.lock (raw unencoded space) + legacy unencoded bare repo dir
+"${SIDRA_TEST_PYTHON:-python3}" - "$SP_WORK/app" "$SP_WORK/ghome" << 'PYEOF'
 import hashlib, os, re, shutil, sys, urllib.parse
 app_dir, ghome = sys.argv[1], sys.argv[2]
-lock_p = os.path.join(app_dir, "geisha.lock")
+lock_p = os.path.join(app_dir, "sidra.lock")
 lock_txt = open(lock_p, "r", encoding="utf-8").read()
 m = re.search(r'url\s*=\s*"([^"]+)"', lock_txt)
-assert m, "missing url in geisha.lock"
+assert m, "missing url in sidra.lock"
 enc_url = m.group(1)
 raw_url = urllib.parse.unquote(enc_url)
 assert raw_url != enc_url and "repo name" in raw_url, (enc_url, raw_url)
 legacy_lock = re.sub(r'version\s*=\s*\d+', 'version = 1', lock_txt.replace(f'"{enc_url}"', f'"{raw_url}"'), count=1)
 open(lock_p, "w", encoding="utf-8").write(legacy_lock)
-open(os.path.join(app_dir, "geisha.lock.legacy"), "w", encoding="utf-8").write(legacy_lock)
+open(os.path.join(app_dir, "sidra.lock.legacy"), "w", encoding="utf-8").write(legacy_lock)
 
 def slug_of(u):
     return "".join(ch if (ch.isalnum() or ch in "-_") else "_" for ch in u)
@@ -5680,7 +5680,7 @@ shutil.move(src_db, dst_db)
 PYEOF
 
 # 1) Retag v0.1.0 from A -> B in remote; fetch without update must stay pinned to A (100)!
-cat > "$SP_WORK/repo name/src/sp_dep.gsa" << 'EOF'
+cat > "$SP_WORK/repo name/src/sp_dep.sdr" << 'EOF'
 pub def val(): Int = 999
 EOF
 git -C "$SP_WORK/repo name" add .
@@ -5689,72 +5689,72 @@ git -C "$SP_WORK/repo name" tag -f v0.1.0
 rm -rf "$SP_WORK/ghome/cache" "$SP_WORK/app/build"
 SP_RETAG_OUT="$(
     cd "$SP_WORK/app" &&
-    GEISHA_HOME="$SP_WORK/ghome" "$ABS_GEISHA_39" fetch >/dev/null &&
-    grep -q "$SP_SHA_A" geisha.lock &&
-    GEISHA_HOME="$SP_WORK/ghome" "$ABS_GEISHA_39" build --runtime "$ABS_RT_39" >/dev/null &&
+    SIDRA_HOME="$SP_WORK/ghome" "$ABS_SIDRA_39" fetch >/dev/null &&
+    grep -q "$SP_SHA_A" sidra.lock &&
+    SIDRA_HOME="$SP_WORK/ghome" "$ABS_SIDRA_39" build --runtime "$ABS_RT_39" >/dev/null &&
     "./build/sp_app$EXE_EXT"
 )"
 assert_eq "pkg_legacy_raw_space_lock_pinned_on_retag" "100" "$SP_RETAG_OUT"
 
 # 2) Delete remote & extracted cache, restore legacy raw-space lock -> offline fetch must still recover A (100)!
 rm -rf "$SP_WORK/repo name" "$SP_WORK/ghome/cache" "$SP_WORK/app/build"
-cp "$SP_WORK/app/geisha.lock.legacy" "$SP_WORK/app/geisha.lock"
+cp "$SP_WORK/app/sidra.lock.legacy" "$SP_WORK/app/sidra.lock"
 SP_OFFLINE_OUT="$(
     cd "$SP_WORK/app" &&
-    GEISHA_HOME="$SP_WORK/ghome" "$ABS_GEISHA_39" fetch >/dev/null &&
-    grep -q "$SP_SHA_A" geisha.lock &&
-    GEISHA_HOME="$SP_WORK/ghome" "$ABS_GEISHA_39" build --runtime "$ABS_RT_39" >/dev/null &&
+    SIDRA_HOME="$SP_WORK/ghome" "$ABS_SIDRA_39" fetch >/dev/null &&
+    grep -q "$SP_SHA_A" sidra.lock &&
+    SIDRA_HOME="$SP_WORK/ghome" "$ABS_SIDRA_39" build --runtime "$ABS_RT_39" >/dev/null &&
     "./build/sp_app$EXE_EXT"
 )"
 assert_eq "pkg_legacy_raw_space_bare_repo_offline_recovery" "100" "$SP_OFFLINE_OUT"
 
-# Legacy literal-percent (`repo%20name`) geisha.lock + legacy unencoded bare repo compatibility:
+# Legacy literal-percent (`repo%20name`) sidra.lock + legacy unencoded bare repo compatibility:
 # verify both tag-retag (A -> B without update stays pinned to A) and offline recovery!
 LP_WORK="$TMP_DIR/t39_legacy_litpct"
 mkdir -p "$LP_WORK/repo%20name/src" "$LP_WORK/app/src"
-cat > "$LP_WORK/repo%20name/geisha.toml" << 'EOF'
+cat > "$LP_WORK/repo%20name/sidra.toml" << 'EOF'
 name = "lp_dep"
 version = "0.1.0"
 EOF
-cat > "$LP_WORK/repo%20name/src/lp_dep.gsa" << 'EOF'
+cat > "$LP_WORK/repo%20name/src/lp_dep.sdr" << 'EOF'
 pub def val(): Int = 300
 EOF
 git -C "$LP_WORK/repo%20name" init -q
-git -C "$LP_WORK/repo%20name" config user.email "ci@geisha.test"
-git -C "$LP_WORK/repo%20name" config user.name "Geisha CI"
+git -C "$LP_WORK/repo%20name" config user.email "ci@sidra.test"
+git -C "$LP_WORK/repo%20name" config user.name "Sidra CI"
 git -C "$LP_WORK/repo%20name" add .
 git -C "$LP_WORK/repo%20name" commit -q -m "commit A"
 git -C "$LP_WORK/repo%20name" tag v0.1.0
 LP_SHA_A="$(git -C "$LP_WORK/repo%20name" rev-parse HEAD)"
 
-cat > "$LP_WORK/app/geisha.toml" << EOF
+cat > "$LP_WORK/app/sidra.toml" << EOF
 name = "lp_app"
 version = "0.1.0"
 
 [deps]
 lp_dep = { git = "${FILE_URL_PREFIX}$LP_WORK/repo%2520name", version = "0.1.0" }
 EOF
-cat > "$LP_WORK/app/src/main.gsa" << 'EOF'
+cat > "$LP_WORK/app/src/main.sdr" << 'EOF'
 use std.str.intToStr
 use lp_dep.val
 def main(): Void = printLn(intToStr(val()))
 EOF
-(cd "$LP_WORK/app" && GEISHA_HOME="$LP_WORK/ghome" "$ABS_GEISHA_39" fetch >/dev/null)
+(cd "$LP_WORK/app" && SIDRA_HOME="$LP_WORK/ghome" "$ABS_SIDRA_39" fetch >/dev/null)
 
-# Simulate pre-upgrade legacy geisha.lock (`file:///.../repo%20name` unencoded) + legacy bare repo dir
-"${GEISHA_TEST_PYTHON:-python3}" - "$LP_WORK/app" "$LP_WORK/ghome" << 'PYEOF'
+# Simulate pre-upgrade legacy sidra.lock (`file:///.../repo%20name` unencoded) + legacy bare repo dir
+"${SIDRA_TEST_PYTHON:-python3}" - "$LP_WORK/app" "$LP_WORK/ghome" << 'PYEOF'
 import hashlib, os, re, shutil, sys, urllib.parse
 app_dir, ghome = sys.argv[1], sys.argv[2]
-lock_p = os.path.join(app_dir, "geisha.lock")
+lock_p = os.path.join(app_dir, "sidra.lock")
 lock_txt = open(lock_p, "r", encoding="utf-8").read()
 m = re.search(r'url\s*=\s*"([^"]+)"', lock_txt)
-assert m, "missing url in geisha.lock"
+assert m, "missing url in sidra.lock"
 enc_url = m.group(1)
 raw_url = urllib.parse.unquote(enc_url)
 assert enc_url.endswith("/repo%2520name") and raw_url.endswith("/repo%20name"), (enc_url, raw_url)
 legacy_lock = re.sub(r'version\s*=\s*\d+', 'version = 1', lock_txt.replace(f'"{enc_url}"', f'"{raw_url}"'), count=1)
 open(lock_p, "w", encoding="utf-8").write(legacy_lock)
-open(os.path.join(app_dir, "geisha.lock.legacy"), "w", encoding="utf-8").write(legacy_lock)
+open(os.path.join(app_dir, "sidra.lock.legacy"), "w", encoding="utf-8").write(legacy_lock)
 
 def slug_of(u):
     return "".join(ch if (ch.isalnum() or ch in "-_") else "_" for ch in u)
@@ -5772,7 +5772,7 @@ shutil.move(src_db, dst_db)
 PYEOF
 
 # 1) Retag v0.1.0 from A -> B in remote; fetch without update must stay pinned to A (300)!
-cat > "$LP_WORK/repo%20name/src/lp_dep.gsa" << 'EOF'
+cat > "$LP_WORK/repo%20name/src/lp_dep.sdr" << 'EOF'
 pub def val(): Int = 888
 EOF
 git -C "$LP_WORK/repo%20name" add .
@@ -5781,41 +5781,41 @@ git -C "$LP_WORK/repo%20name" tag -f v0.1.0
 rm -rf "$LP_WORK/ghome/cache" "$LP_WORK/app/build"
 LP_RETAG_OUT="$(
     cd "$LP_WORK/app" &&
-    GEISHA_HOME="$LP_WORK/ghome" "$ABS_GEISHA_39" fetch >/dev/null &&
-    grep -q "$LP_SHA_A" geisha.lock &&
-    GEISHA_HOME="$LP_WORK/ghome" "$ABS_GEISHA_39" build --runtime "$ABS_RT_39" >/dev/null &&
+    SIDRA_HOME="$LP_WORK/ghome" "$ABS_SIDRA_39" fetch >/dev/null &&
+    grep -q "$LP_SHA_A" sidra.lock &&
+    SIDRA_HOME="$LP_WORK/ghome" "$ABS_SIDRA_39" build --runtime "$ABS_RT_39" >/dev/null &&
     "./build/lp_app$EXE_EXT"
 )"
 assert_eq "pkg_legacy_literal_pct20_lock_pinned_on_retag" "300" "$LP_RETAG_OUT"
 
 # 2) Delete remote & extracted cache, restore legacy lock -> offline fetch must still recover A (300)!
 rm -rf "$LP_WORK/repo%20name" "$LP_WORK/ghome/cache" "$LP_WORK/app/build"
-cp "$LP_WORK/app/geisha.lock.legacy" "$LP_WORK/app/geisha.lock"
+cp "$LP_WORK/app/sidra.lock.legacy" "$LP_WORK/app/sidra.lock"
 LP_OFFLINE_OUT="$(
     cd "$LP_WORK/app" &&
-    GEISHA_HOME="$LP_WORK/ghome" "$ABS_GEISHA_39" fetch >/dev/null &&
-    grep -q "$LP_SHA_A" geisha.lock &&
-    GEISHA_HOME="$LP_WORK/ghome" "$ABS_GEISHA_39" build --runtime "$ABS_RT_39" >/dev/null &&
+    SIDRA_HOME="$LP_WORK/ghome" "$ABS_SIDRA_39" fetch >/dev/null &&
+    grep -q "$LP_SHA_A" sidra.lock &&
+    SIDRA_HOME="$LP_WORK/ghome" "$ABS_SIDRA_39" build --runtime "$ABS_RT_39" >/dev/null &&
     "./build/lp_app$EXE_EXT"
 )"
 assert_eq "pkg_legacy_literal_pct20_bare_repo_offline_recovery" "300" "$LP_OFFLINE_OUT"
 
-# 412. Dual-repo shared-history collision & short-path dbDir disambiguation in legacy v1 geisha.lock
-ABS_GEISHA_39="$(cd "$(dirname "$GEISHA_BIN")" && pwd)/$(basename "$GEISHA_BIN")"
-ABS_RT_39="$(cd "$(dirname "$GEISHA_RUNTIME")" && pwd)/$(basename "$GEISHA_RUNTIME")"
+# 412. Dual-repo shared-history collision & short-path dbDir disambiguation in legacy v1 sidra.lock
+ABS_SIDRA_39="$(cd "$(dirname "$SIDRA_BIN")" && pwd)/$(basename "$SIDRA_BIN")"
+ABS_RT_39="$(cd "$(dirname "$SIDRA_RUNTIME")" && pwd)/$(basename "$SIDRA_RUNTIME")"
 # `repo%20name` + 1 commit, same tag v0.1.0): verify 1st & 2nd fetches keep each package pinned!
 DUAL_WORK="$TMP_DIR/t39_dual_legacy_collision"
 mkdir -p "$DUAL_WORK/repo%20name/src" "$DUAL_WORK/app/src"
-cat > "$DUAL_WORK/repo%20name/geisha.toml" << 'EOF'
+cat > "$DUAL_WORK/repo%20name/sidra.toml" << 'EOF'
 name = "dep_pct"
 version = "0.1.0"
 EOF
-cat > "$DUAL_WORK/repo%20name/src/dep_pct.gsa" << 'EOF'
+cat > "$DUAL_WORK/repo%20name/src/dep_pct.sdr" << 'EOF'
 pub def val(): Int = 202
 EOF
 git -C "$DUAL_WORK/repo%20name" init -q
-git -C "$DUAL_WORK/repo%20name" config user.email "ci@geisha.test"
-git -C "$DUAL_WORK/repo%20name" config user.name "Geisha CI"
+git -C "$DUAL_WORK/repo%20name" config user.email "ci@sidra.test"
+git -C "$DUAL_WORK/repo%20name" config user.name "Sidra CI"
 git -C "$DUAL_WORK/repo%20name" add .
 git -C "$DUAL_WORK/repo%20name" commit -q -m "pct A"
 git -C "$DUAL_WORK/repo%20name" tag v0.1.0
@@ -5823,14 +5823,14 @@ DUAL_SHA_PCT="$(git -C "$DUAL_WORK/repo%20name" rev-parse HEAD)"
 
 # Clone `repo name` from `repo%20name` so `DUAL_SHA_PCT` ALSO exists in `repo name`'s history!
 git clone -q "$DUAL_WORK/repo%20name" "$DUAL_WORK/repo name"
-git -C "$DUAL_WORK/repo name" config user.email "ci@geisha.test"
-git -C "$DUAL_WORK/repo name" config user.name "Geisha CI"
-rm -f "$DUAL_WORK/repo name/src/dep_pct.gsa"
-cat > "$DUAL_WORK/repo name/geisha.toml" << 'EOF'
+git -C "$DUAL_WORK/repo name" config user.email "ci@sidra.test"
+git -C "$DUAL_WORK/repo name" config user.name "Sidra CI"
+rm -f "$DUAL_WORK/repo name/src/dep_pct.sdr"
+cat > "$DUAL_WORK/repo name/sidra.toml" << 'EOF'
 name = "dep_space"
 version = "0.1.0"
 EOF
-cat > "$DUAL_WORK/repo name/src/dep_space.gsa" << 'EOF'
+cat > "$DUAL_WORK/repo name/src/dep_space.sdr" << 'EOF'
 pub def val(): Int = 101
 EOF
 git -C "$DUAL_WORK/repo name" add -A
@@ -5838,7 +5838,7 @@ git -C "$DUAL_WORK/repo name" commit -q -m "space A (shared history with pct A)"
 git -C "$DUAL_WORK/repo name" tag -f v0.1.0
 DUAL_SHA_SP="$(git -C "$DUAL_WORK/repo name" rev-parse HEAD)"
 
-cat > "$DUAL_WORK/app/geisha.toml" << EOF
+cat > "$DUAL_WORK/app/sidra.toml" << EOF
 name = "dual_app"
 version = "0.1.0"
 
@@ -5846,19 +5846,19 @@ version = "0.1.0"
 dep_space = { git = "${FILE_URL_PREFIX}$DUAL_WORK/repo name", version = "0.1.0" }
 dep_pct = { git = "${FILE_URL_PREFIX}$DUAL_WORK/repo%2520name", version = "0.1.0" }
 EOF
-cat > "$DUAL_WORK/app/src/main.gsa" << 'EOF'
+cat > "$DUAL_WORK/app/src/main.sdr" << 'EOF'
 use std.str.intToStr
 use dep_space.{val as valSp}
 use dep_pct.{val as valPct}
 def main(): Void = printLn(intToStr(valSp()) + "|" + intToStr(valPct()))
 EOF
-(cd "$DUAL_WORK/app" && GEISHA_HOME="$DUAL_WORK/ghome" "$ABS_GEISHA_39" fetch >/dev/null)
+(cd "$DUAL_WORK/app" && SIDRA_HOME="$DUAL_WORK/ghome" "$ABS_SIDRA_39" fetch >/dev/null)
 
-# Rewrite both entries in geisha.lock & both bare repos to pre-upgrade unencoded form
-"${GEISHA_TEST_PYTHON:-python3}" - "$DUAL_WORK/app" "$DUAL_WORK/ghome" << 'PYEOF'
+# Rewrite both entries in sidra.lock & both bare repos to pre-upgrade unencoded form
+"${SIDRA_TEST_PYTHON:-python3}" - "$DUAL_WORK/app" "$DUAL_WORK/ghome" << 'PYEOF'
 import hashlib, os, re, shutil, sys, urllib.parse
 app_dir, ghome = sys.argv[1], sys.argv[2]
-lock_p = os.path.join(app_dir, "geisha.lock")
+lock_p = os.path.join(app_dir, "sidra.lock")
 lock_txt = open(lock_p, "r", encoding="utf-8").read()
 urls = re.findall(r'url\s*=\s*"([^"]+)"', lock_txt)
 assert len(urls) == 2, urls
@@ -5896,21 +5896,21 @@ rm -rf "$DUAL_WORK/ghome/cache" "$DUAL_WORK/app/build"
 # even after remotes retag v0.1.0 to new commits!)
 DUAL_OUT_1="$(
     cd "$DUAL_WORK/app" &&
-    GEISHA_HOME="$DUAL_WORK/ghome" "$ABS_GEISHA_39" fetch >/dev/null &&
-    grep -q "$DUAL_SHA_SP" geisha.lock &&
-    grep -q "$DUAL_SHA_PCT" geisha.lock &&
-    GEISHA_HOME="$DUAL_WORK/ghome" "$ABS_GEISHA_39" build --runtime "$ABS_RT_39" >/dev/null &&
+    SIDRA_HOME="$DUAL_WORK/ghome" "$ABS_SIDRA_39" fetch >/dev/null &&
+    grep -q "$DUAL_SHA_SP" sidra.lock &&
+    grep -q "$DUAL_SHA_PCT" sidra.lock &&
+    SIDRA_HOME="$DUAL_WORK/ghome" "$ABS_SIDRA_39" build --runtime "$ABS_RT_39" >/dev/null &&
     "./build/dual_app$EXE_EXT"
 )"
 assert_eq "pkg_legacy_dual_space_and_pct20_lock_no_collision" "101|202" "$DUAL_OUT_1"
 
-cat > "$DUAL_WORK/repo name/src/dep_space.gsa" << 'EOF'
+cat > "$DUAL_WORK/repo name/src/dep_space.sdr" << 'EOF'
 pub def val(): Int = 901
 EOF
 git -C "$DUAL_WORK/repo name" add .
 git -C "$DUAL_WORK/repo name" commit -q -m "space B"
 git -C "$DUAL_WORK/repo name" tag -f v0.1.0
-cat > "$DUAL_WORK/repo%20name/src/dep_pct.gsa" << 'EOF'
+cat > "$DUAL_WORK/repo%20name/src/dep_pct.sdr" << 'EOF'
 pub def val(): Int = 902
 EOF
 git -C "$DUAL_WORK/repo%20name" add .
@@ -5920,10 +5920,10 @@ git -C "$DUAL_WORK/repo%20name" tag -f v0.1.0
 rm -rf "$DUAL_WORK/ghome/cache" "$DUAL_WORK/app/build"
 DUAL_OUT_2="$(
     cd "$DUAL_WORK/app" &&
-    GEISHA_HOME="$DUAL_WORK/ghome" "$ABS_GEISHA_39" fetch >/dev/null &&
-    grep -q "$DUAL_SHA_SP" geisha.lock &&
-    grep -q "$DUAL_SHA_PCT" geisha.lock &&
-    GEISHA_HOME="$DUAL_WORK/ghome" "$ABS_GEISHA_39" build --runtime "$ABS_RT_39" >/dev/null &&
+    SIDRA_HOME="$DUAL_WORK/ghome" "$ABS_SIDRA_39" fetch >/dev/null &&
+    grep -q "$DUAL_SHA_SP" sidra.lock &&
+    grep -q "$DUAL_SHA_PCT" sidra.lock &&
+    SIDRA_HOME="$DUAL_WORK/ghome" "$ABS_SIDRA_39" build --runtime "$ABS_RT_39" >/dev/null &&
     "./build/dual_app$EXE_EXT"
 )"
 assert_eq "pkg_legacy_dual_second_fetch_stable_after_retag" "101|202" "$DUAL_OUT_2"
@@ -5932,14 +5932,14 @@ assert_eq "pkg_legacy_dual_second_fetch_stable_after_retag" "101|202" "$DUAL_OUT
 rm -rf "$DUAL_WORK/repo name" "$DUAL_WORK/repo%20name" "$DUAL_WORK/ghome/cache" "$DUAL_WORK/app/build"
 DUAL_OFF_OUT="$(
     cd "$DUAL_WORK/app" &&
-    GEISHA_HOME="$DUAL_WORK/ghome" "$ABS_GEISHA_39" fetch >/dev/null &&
-    grep -q "$DUAL_SHA_SP" geisha.lock &&
-    grep -q "$DUAL_SHA_PCT" geisha.lock &&
+    SIDRA_HOME="$DUAL_WORK/ghome" "$ABS_SIDRA_39" fetch >/dev/null &&
+    grep -q "$DUAL_SHA_SP" sidra.lock &&
+    grep -q "$DUAL_SHA_PCT" sidra.lock &&
     rm -rf "$DUAL_WORK/ghome/cache" &&
-    GEISHA_HOME="$DUAL_WORK/ghome" "$ABS_GEISHA_39" fetch >/dev/null &&
-    grep -q "$DUAL_SHA_SP" geisha.lock &&
-    grep -q "$DUAL_SHA_PCT" geisha.lock &&
-    GEISHA_HOME="$DUAL_WORK/ghome" "$ABS_GEISHA_39" build --runtime "$ABS_RT_39" >/dev/null &&
+    SIDRA_HOME="$DUAL_WORK/ghome" "$ABS_SIDRA_39" fetch >/dev/null &&
+    grep -q "$DUAL_SHA_SP" sidra.lock &&
+    grep -q "$DUAL_SHA_PCT" sidra.lock &&
+    SIDRA_HOME="$DUAL_WORK/ghome" "$ABS_SIDRA_39" build --runtime "$ABS_RT_39" >/dev/null &&
     "./build/dual_app$EXE_EXT"
 )"
 assert_eq "pkg_legacy_dual_two_offline_fetches_stable" "101|202" "$DUAL_OFF_OUT"
@@ -5948,66 +5948,66 @@ assert_eq "pkg_legacy_dual_two_offline_fetches_stable" "101|202" "$DUAL_OFF_OUT"
 # occupied by `a%20b`'s legacy bare repo, fetching `a b` MUST NOT overwrite `a%20b`'s origin!
 OCC_WORK="$TMP_DIR/t39_occ_bare"
 mkdir -p "$OCC_WORK/a%20b/src" "$OCC_WORK/a b/src" "$OCC_WORK/app_pct/src" "$OCC_WORK/app_sp/src"
-cat > "$OCC_WORK/a%20b/geisha.toml" << 'EOF'
+cat > "$OCC_WORK/a%20b/sidra.toml" << 'EOF'
 name = "occ_pct"
 version = "0.1.0"
 EOF
-cat > "$OCC_WORK/a%20b/src/occ_pct.gsa" << 'EOF'
+cat > "$OCC_WORK/a%20b/src/occ_pct.sdr" << 'EOF'
 pub def val(): Int = 505
 EOF
 git -C "$OCC_WORK/a%20b" init -q
-git -C "$OCC_WORK/a%20b" config user.email "ci@geisha.test"
-git -C "$OCC_WORK/a%20b" config user.name "Geisha CI"
+git -C "$OCC_WORK/a%20b" config user.email "ci@sidra.test"
+git -C "$OCC_WORK/a%20b" config user.name "Sidra CI"
 git -C "$OCC_WORK/a%20b" add .
 git -C "$OCC_WORK/a%20b" commit -q -m "occ pct"
 git -C "$OCC_WORK/a%20b" tag v0.1.0
 
-cat > "$OCC_WORK/a b/geisha.toml" << 'EOF'
+cat > "$OCC_WORK/a b/sidra.toml" << 'EOF'
 name = "occ_sp"
 version = "0.1.0"
 EOF
-cat > "$OCC_WORK/a b/src/occ_sp.gsa" << 'EOF'
+cat > "$OCC_WORK/a b/src/occ_sp.sdr" << 'EOF'
 pub def val(): Int = 606
 EOF
 git -C "$OCC_WORK/a b" init -q
-git -C "$OCC_WORK/a b" config user.email "ci@geisha.test"
-git -C "$OCC_WORK/a b" config user.name "Geisha CI"
+git -C "$OCC_WORK/a b" config user.email "ci@sidra.test"
+git -C "$OCC_WORK/a b" config user.name "Sidra CI"
 git -C "$OCC_WORK/a b" add .
 git -C "$OCC_WORK/a b" commit -q -m "occ sp"
 git -C "$OCC_WORK/a b" tag v0.1.0
 
-cat > "$OCC_WORK/app_pct/geisha.toml" << EOF
+cat > "$OCC_WORK/app_pct/sidra.toml" << EOF
 name = "app_pct"
 version = "0.1.0"
 
 [deps]
 occ_pct = { git = "${FILE_URL_PREFIX}$OCC_WORK/a%2520b", version = "0.1.0" }
 EOF
-cat > "$OCC_WORK/app_pct/src/main.gsa" << 'EOF'
+cat > "$OCC_WORK/app_pct/src/main.sdr" << 'EOF'
 use std.str.intToStr
 use occ_pct.val
 def main(): Void = printLn(intToStr(val()))
 EOF
 
-cat > "$OCC_WORK/app_sp/geisha.toml" << EOF
+cat > "$OCC_WORK/app_sp/sidra.toml" << EOF
 name = "app_sp"
 version = "0.1.0"
 
 [deps]
 occ_sp = { git = "${FILE_URL_PREFIX}$OCC_WORK/a b", version = "0.1.0" }
 EOF
-cat > "$OCC_WORK/app_sp/src/main.gsa" << 'EOF'
+cat > "$OCC_WORK/app_sp/src/main.sdr" << 'EOF'
 use std.str.intToStr
 use occ_sp.val
 def main(): Void = printLn(intToStr(val()))
 EOF
 
-(cd "$OCC_WORK/app_pct" && GEISHA_HOME="$OCC_WORK/ghome" "$ABS_GEISHA_39" fetch >/dev/null)
+(cd "$OCC_WORK/app_pct" && SIDRA_HOME="$OCC_WORK/ghome" "$ABS_SIDRA_39" fetch >/dev/null)
 # Place `a%20b`'s bare repo at the exact short-slug `dbDir` that `a b` (`file:///.../a%20b`) wants!
-"${GEISHA_TEST_PYTHON:-python3}" - "$OCC_WORK/app_pct" "$OCC_WORK/ghome" << 'PYEOF'
+"${SIDRA_TEST_PYTHON:-python3}" - "$OCC_WORK/app_pct" "$OCC_WORK/ghome" << 'PYEOF'
 import hashlib, os, re, shutil, sys, urllib.parse
 app_dir, ghome = sys.argv[1], sys.argv[2]
-lock_p = os.path.join(app_dir, "geisha.lock")
+lock_p = os.path.join(app_dir, "sidra.lock")
 lock_txt = open(lock_p, "r", encoding="utf-8").read()
 m = re.search(r'url\s*=\s*"([^"]+)"', lock_txt)
 assert m, lock_txt
@@ -6031,50 +6031,50 @@ legacy_lock = re.sub(r'version\s*=\s*\d+', 'version = 1', lock_txt.replace(f'"{e
 open(lock_p, "w", encoding="utf-8").write(legacy_lock)
 PYEOF
 
-# Now fetch `a b` in the SAME GEISHA_HOME -> must allocate disambiguated dir without clobbering `a%20b`!
-OCC_SP_OUT="$(cd "$OCC_WORK/app_sp" && GEISHA_HOME="$OCC_WORK/ghome" "$ABS_GEISHA_39" fetch >/dev/null && GEISHA_HOME="$OCC_WORK/ghome" "$ABS_GEISHA_39" build --runtime "$ABS_RT_39" >/dev/null && "./build/app_sp$EXE_EXT")"
+# Now fetch `a b` in the SAME SIDRA_HOME -> must allocate disambiguated dir without clobbering `a%20b`!
+OCC_SP_OUT="$(cd "$OCC_WORK/app_sp" && SIDRA_HOME="$OCC_WORK/ghome" "$ABS_SIDRA_39" fetch >/dev/null && SIDRA_HOME="$OCC_WORK/ghome" "$ABS_SIDRA_39" build --runtime "$ABS_RT_39" >/dev/null && "./build/app_sp$EXE_EXT")"
 # Remove `a%20b` remote and clear extracted cache -> `app_pct` must still recover 505 offline!
 rm -rf "$OCC_WORK/a%20b" "$OCC_WORK/ghome/cache" "$OCC_WORK/app_pct/build"
-OCC_PCT_OUT="$(cd "$OCC_WORK/app_pct" && GEISHA_HOME="$OCC_WORK/ghome" "$ABS_GEISHA_39" fetch >/dev/null && GEISHA_HOME="$OCC_WORK/ghome" "$ABS_GEISHA_39" build --runtime "$ABS_RT_39" >/dev/null && "./build/app_pct$EXE_EXT")"
+OCC_PCT_OUT="$(cd "$OCC_WORK/app_pct" && SIDRA_HOME="$OCC_WORK/ghome" "$ABS_SIDRA_39" fetch >/dev/null && SIDRA_HOME="$OCC_WORK/ghome" "$ABS_SIDRA_39" build --runtime "$ABS_RT_39" >/dev/null && "./build/app_pct$EXE_EXT")"
 assert_eq "pkg_short_path_bare_repo_no_overwrite_offline_recovery" "606|505" "$OCC_SP_OUT|$OCC_PCT_OUT"
 
-# 413. Legacy unencoded geisha.toml migration, git add/fetch edge cases & Win64 C ABI
-ABS_GEISHA_39="$(cd "$(dirname "$GEISHA_BIN")" && pwd)/$(basename "$GEISHA_BIN")"
-ABS_RT_39="$(cd "$(dirname "$GEISHA_RUNTIME")" && pwd)/$(basename "$GEISHA_RUNTIME")"
+# 413. Legacy unencoded sidra.toml migration, git add/fetch edge cases & Win64 C ABI
+ABS_SIDRA_39="$(cd "$(dirname "$SIDRA_BIN")" && pwd)/$(basename "$SIDRA_BIN")"
+ABS_RT_39="$(cd "$(dirname "$SIDRA_RUNTIME")" && pwd)/$(basename "$SIDRA_RUNTIME")"
 # `dep one` also exists on disk: 1st fetch migrates to `dep%2520one` & preserves `dep%20one` SHA,
 # and 2nd consecutive fetch stays pinned to `dep%20one`!
 LTM_WORK="$TMP_DIR/t39_legacy_toml_pct"
 mkdir -p "$LTM_WORK/dep%20one/src" "$LTM_WORK/dep one/src" "$LTM_WORK/app/src"
-cat > "$LTM_WORK/dep%20one/geisha.toml" << 'EOF'
+cat > "$LTM_WORK/dep%20one/sidra.toml" << 'EOF'
 name = "dep"
 version = "0.1.0"
 EOF
-cat > "$LTM_WORK/dep%20one/src/dep.gsa" << 'EOF'
+cat > "$LTM_WORK/dep%20one/src/dep.sdr" << 'EOF'
 pub def val(): Int = 707
 EOF
 git -C "$LTM_WORK/dep%20one" init -q
-git -C "$LTM_WORK/dep%20one" config user.email "ci@geisha.test"
-git -C "$LTM_WORK/dep%20one" config user.name "Geisha CI"
+git -C "$LTM_WORK/dep%20one" config user.email "ci@sidra.test"
+git -C "$LTM_WORK/dep%20one" config user.name "Sidra CI"
 git -C "$LTM_WORK/dep%20one" add .
 git -C "$LTM_WORK/dep%20one" commit -q -m "litpct A"
 git -C "$LTM_WORK/dep%20one" tag v0.1.0
 LTM_SHA_PCT="$(git -C "$LTM_WORK/dep%20one" rev-parse HEAD)"
 
-cat > "$LTM_WORK/dep one/geisha.toml" << 'EOF'
+cat > "$LTM_WORK/dep one/sidra.toml" << 'EOF'
 name = "dep"
 version = "0.1.0"
 EOF
-cat > "$LTM_WORK/dep one/src/dep.gsa" << 'EOF'
+cat > "$LTM_WORK/dep one/src/dep.sdr" << 'EOF'
 pub def val(): Int = 808
 EOF
 git -C "$LTM_WORK/dep one" init -q
-git -C "$LTM_WORK/dep one" config user.email "ci@geisha.test"
-git -C "$LTM_WORK/dep one" config user.name "Geisha CI"
+git -C "$LTM_WORK/dep one" config user.email "ci@sidra.test"
+git -C "$LTM_WORK/dep one" config user.name "Sidra CI"
 git -C "$LTM_WORK/dep one" add .
 git -C "$LTM_WORK/dep one" commit -q -m "space sibling"
 git -C "$LTM_WORK/dep one" tag v0.1.0
 
-cat > "$LTM_WORK/app/geisha.toml" << EOF
+cat > "$LTM_WORK/app/sidra.toml" << EOF
 # Keep this comment untouched: "file:///.../dep%20one"
 name = "ltm_app"
 version = "0.1.0"
@@ -6082,18 +6082,18 @@ version = "0.1.0"
 [deps]
 dep = { git = "${FILE_URL_PREFIX}$LTM_WORK/dep%2520one", version = "0.1.0" }
 EOF
-cat > "$LTM_WORK/app/src/main.gsa" << 'EOF'
+cat > "$LTM_WORK/app/src/main.sdr" << 'EOF'
 use std.str.intToStr
 use dep.val
 def main(): Void = printLn(intToStr(val()))
 EOF
-(cd "$LTM_WORK/app" && GEISHA_HOME="$LTM_WORK/ghome" "$ABS_GEISHA_39" fetch >/dev/null)
-# Downgrade BOTH geisha.toml and geisha.lock to legacy pre-upgrade unencoded `file:///.../dep%20one`!
-"${GEISHA_TEST_PYTHON:-python3}" - "$LTM_WORK/app" "$LTM_WORK/ghome" << 'PYEOF'
+(cd "$LTM_WORK/app" && SIDRA_HOME="$LTM_WORK/ghome" "$ABS_SIDRA_39" fetch >/dev/null)
+# Downgrade BOTH sidra.toml and sidra.lock to legacy pre-upgrade unencoded `file:///.../dep%20one`!
+"${SIDRA_TEST_PYTHON:-python3}" - "$LTM_WORK/app" "$LTM_WORK/ghome" << 'PYEOF'
 import hashlib, os, re, shutil, sys, urllib.parse
 app_dir, ghome = sys.argv[1], sys.argv[2]
-lock_p = os.path.join(app_dir, "geisha.lock")
-toml_p = os.path.join(app_dir, "geisha.toml")
+lock_p = os.path.join(app_dir, "sidra.lock")
+toml_p = os.path.join(app_dir, "sidra.toml")
 lock_txt = open(lock_p, "r", encoding="utf-8").read()
 m = re.search(r'url\s*=\s*"([^"]+)"', lock_txt)
 assert m, lock_txt
@@ -6102,7 +6102,7 @@ raw_url = urllib.parse.unquote(enc_url)
 assert enc_url.endswith("/dep%2520one") and raw_url.endswith("/dep%20one"), (enc_url, raw_url)
 legacy_lock = re.sub(r'version\s*=\s*\d+', 'version = 1', lock_txt.replace(f'"{enc_url}"', f'"{raw_url}"'), count=1)
 open(lock_p, "w", encoding="utf-8").write(legacy_lock)
-open(os.path.join(app_dir, "geisha.lock.v1"), "w", encoding="utf-8").write(legacy_lock)
+open(os.path.join(app_dir, "sidra.lock.v1"), "w", encoding="utf-8").write(legacy_lock)
 toml_txt = open(toml_p, "r", encoding="utf-8").read()
 open(toml_p, "w", encoding="utf-8").write(toml_txt.replace("dep%2520one", "dep%20one"))
 def slug_of(u):
@@ -6115,26 +6115,26 @@ dst = os.path.join(db_root, f"{slug_of(raw_url)}-{hashlib.sha256(raw_url.encode(
 shutil.move(src, dst)
 PYEOF
 
-# Fixture 1: Read-only root geisha.toml (with comment) must stay untouched while v2 lock records raw_url!
-cp "$LTM_WORK/app/geisha.toml" "$LTM_WORK/app/geisha.toml.before"
-if [ "$IS_WIN" = "0" ]; then chmod 444 "$LTM_WORK/app/geisha.toml"; fi
+# Fixture 1: Read-only root sidra.toml (with comment) must stay untouched while v2 lock records raw_url!
+cp "$LTM_WORK/app/sidra.toml" "$LTM_WORK/app/sidra.toml.before"
+if [ "$IS_WIN" = "0" ]; then chmod 444 "$LTM_WORK/app/sidra.toml"; fi
 rm -rf "$LTM_WORK/ghome/cache" "$LTM_WORK/app/build"
 LTM_OUT_1="$(
     cd "$LTM_WORK/app" &&
-    GEISHA_HOME="$LTM_WORK/ghome" "$ABS_GEISHA_39" fetch >/dev/null &&
-    grep -q "$LTM_SHA_PCT" geisha.lock &&
-    grep -q 'raw_url' geisha.lock &&
-    GEISHA_HOME="$LTM_WORK/ghome" "$ABS_GEISHA_39" build --runtime "$ABS_RT_39" >/dev/null &&
+    SIDRA_HOME="$LTM_WORK/ghome" "$ABS_SIDRA_39" fetch >/dev/null &&
+    grep -q "$LTM_SHA_PCT" sidra.lock &&
+    grep -q 'raw_url' sidra.lock &&
+    SIDRA_HOME="$LTM_WORK/ghome" "$ABS_SIDRA_39" build --runtime "$ABS_RT_39" >/dev/null &&
     "./build/ltm_app$EXE_EXT"
 )"
-if ! cmp -s "$LTM_WORK/app/geisha.toml.before" "$LTM_WORK/app/geisha.toml"; then
-    echo "FAIL [pkg_legacy_readonly_toml_untouched]: geisha.toml was modified!" >&2
+if ! cmp -s "$LTM_WORK/app/sidra.toml.before" "$LTM_WORK/app/sidra.toml"; then
+    echo "FAIL [pkg_legacy_readonly_toml_untouched]: sidra.toml was modified!" >&2
     exit 1
 fi
-echo "PASS [pkg_legacy_readonly_toml_untouched]: geisha.toml byte-for-byte untouched"
+echo "PASS [pkg_legacy_readonly_toml_untouched]: sidra.toml byte-for-byte untouched"
 PASS=$((PASS + 1))
-# Retag dep%20one to B and run 2nd fetch with read-only geisha.toml -> must stay pinned to A (707)!
-cat > "$LTM_WORK/dep%20one/src/dep.gsa" << 'EOF'
+# Retag dep%20one to B and run 2nd fetch with read-only sidra.toml -> must stay pinned to A (707)!
+cat > "$LTM_WORK/dep%20one/src/dep.sdr" << 'EOF'
 pub def val(): Int = 999
 EOF
 git -C "$LTM_WORK/dep%20one" add .
@@ -6143,55 +6143,55 @@ git -C "$LTM_WORK/dep%20one" tag -f v0.1.0
 rm -rf "$LTM_WORK/ghome/cache" "$LTM_WORK/app/build"
 LTM_OUT_2="$(
     cd "$LTM_WORK/app" &&
-    GEISHA_HOME="$LTM_WORK/ghome" "$ABS_GEISHA_39" fetch >/dev/null &&
-    grep -q "$LTM_SHA_PCT" geisha.lock &&
-    GEISHA_HOME="$LTM_WORK/ghome" "$ABS_GEISHA_39" build --runtime "$ABS_RT_39" >/dev/null &&
+    SIDRA_HOME="$LTM_WORK/ghome" "$ABS_SIDRA_39" fetch >/dev/null &&
+    grep -q "$LTM_SHA_PCT" sidra.lock &&
+    SIDRA_HOME="$LTM_WORK/ghome" "$ABS_SIDRA_39" build --runtime "$ABS_RT_39" >/dev/null &&
     "./build/ltm_app$EXE_EXT"
 )"
-if [ "$IS_WIN" = "0" ]; then chmod 644 "$LTM_WORK/app/geisha.toml"; fi
+if [ "$IS_WIN" = "0" ]; then chmod 644 "$LTM_WORK/app/sidra.toml"; fi
 assert_eq "pkg_legacy_toml_and_v1_lock_litpct_with_space_sibling" "707|707" "$LTM_OUT_1|$LTM_OUT_2"
 
-# Fixture 2: Transitive dependency `mid_pkg` whose immutable geisha.toml references `file:///.../dep%20one`
+# Fixture 2: Transitive dependency `mid_pkg` whose immutable sidra.toml references `file:///.../dep%20one`
 mkdir -p "$LTM_WORK/mid_pkg/src" "$LTM_WORK/trans_app/src"
-cat > "$LTM_WORK/mid_pkg/geisha.toml" << EOF
+cat > "$LTM_WORK/mid_pkg/sidra.toml" << EOF
 name = "mid_pkg"
 version = "0.1.0"
 
 [deps]
 dep = { git = "${FILE_URL_PREFIX}$LTM_WORK/dep%20one", version = "0.1.0" }
 EOF
-cat > "$LTM_WORK/mid_pkg/src/mid_pkg.gsa" << 'EOF'
+cat > "$LTM_WORK/mid_pkg/src/mid_pkg.sdr" << 'EOF'
 use dep.val
 pub def midVal(): Int = val() + 1
 EOF
 git -C "$LTM_WORK/mid_pkg" init -q
-git -C "$LTM_WORK/mid_pkg" config user.email "ci@geisha.test"
-git -C "$LTM_WORK/mid_pkg" config user.name "Geisha CI"
+git -C "$LTM_WORK/mid_pkg" config user.email "ci@sidra.test"
+git -C "$LTM_WORK/mid_pkg" config user.name "Sidra CI"
 git -C "$LTM_WORK/mid_pkg" add .
 git -C "$LTM_WORK/mid_pkg" commit -q -m "mid init"
 git -C "$LTM_WORK/mid_pkg" tag v0.1.0
-cat > "$LTM_WORK/trans_app/geisha.toml" << EOF
+cat > "$LTM_WORK/trans_app/sidra.toml" << EOF
 name = "trans_app"
 version = "0.1.0"
 
 [deps]
 mid_pkg = { git = "${FILE_URL_PREFIX}$LTM_WORK/mid_pkg", version = "0.1.0" }
 EOF
-cat > "$LTM_WORK/trans_app/src/main.gsa" << 'EOF'
+cat > "$LTM_WORK/trans_app/src/main.sdr" << 'EOF'
 use std.str.intToStr
 use mid_pkg.midVal
 def main(): Void = printLn(intToStr(midVal()))
 EOF
 # Seed v1 lock containing `dep%20one` (at A = 707) -> 1st & 2nd fetches must both keep 708 (not 809)!
-cp "$LTM_WORK/app/geisha.lock.v1" "$LTM_WORK/trans_app/geisha.lock"
+cp "$LTM_WORK/app/sidra.lock.v1" "$LTM_WORK/trans_app/sidra.lock"
 LTM_TRANS_OUT="$(
     cd "$LTM_WORK/trans_app" &&
-    GEISHA_HOME="$LTM_WORK/ghome" "$ABS_GEISHA_39" fetch >/dev/null &&
-    grep -q "$LTM_SHA_PCT" geisha.lock &&
+    SIDRA_HOME="$LTM_WORK/ghome" "$ABS_SIDRA_39" fetch >/dev/null &&
+    grep -q "$LTM_SHA_PCT" sidra.lock &&
     rm -rf "$LTM_WORK/ghome/cache" &&
-    GEISHA_HOME="$LTM_WORK/ghome" "$ABS_GEISHA_39" fetch >/dev/null &&
-    grep -q "$LTM_SHA_PCT" geisha.lock &&
-    GEISHA_HOME="$LTM_WORK/ghome" "$ABS_GEISHA_39" build --runtime "$ABS_RT_39" >/dev/null &&
+    SIDRA_HOME="$LTM_WORK/ghome" "$ABS_SIDRA_39" fetch >/dev/null &&
+    grep -q "$LTM_SHA_PCT" sidra.lock &&
+    SIDRA_HOME="$LTM_WORK/ghome" "$ABS_SIDRA_39" build --runtime "$ABS_RT_39" >/dev/null &&
     "./build/trans_app$EXE_EXT"
 )"
 assert_eq "pkg_legacy_transitive_litpct_two_fetches_stable" "708" "$LTM_TRANS_OUT"
@@ -6199,69 +6199,69 @@ assert_eq "pkg_legacy_transitive_litpct_two_fetches_stable" "708" "$LTM_TRANS_OU
 # Fixture 3: Extracted-cache-only (`cache/p/...`) recovery when remote `dep%20one` & `git/db` are
 # both deleted, v1 lock is restored, and sibling `dep one` (808) still sits on disk!
 rm -rf "$LTM_WORK/dep%20one" "$LTM_WORK/ghome/git" "$LTM_WORK/app/build"
-cp "$LTM_WORK/app/geisha.lock.v1" "$LTM_WORK/app/geisha.lock"
+cp "$LTM_WORK/app/sidra.lock.v1" "$LTM_WORK/app/sidra.lock"
 LTM_CACHE_ONLY_OUT="$(
     cd "$LTM_WORK/app" &&
-    GEISHA_HOME="$LTM_WORK/ghome" "$ABS_GEISHA_39" fetch >/dev/null &&
-    grep -q "$LTM_SHA_PCT" geisha.lock &&
-    GEISHA_HOME="$LTM_WORK/ghome" "$ABS_GEISHA_39" build --runtime "$ABS_RT_39" >/dev/null &&
+    SIDRA_HOME="$LTM_WORK/ghome" "$ABS_SIDRA_39" fetch >/dev/null &&
+    grep -q "$LTM_SHA_PCT" sidra.lock &&
+    SIDRA_HOME="$LTM_WORK/ghome" "$ABS_SIDRA_39" build --runtime "$ABS_RT_39" >/dev/null &&
     "./build/ltm_app$EXE_EXT"
 )"
 assert_eq "pkg_legacy_cache_only_litpct_ignores_space_sibling" "707" "$LTM_CACHE_ONLY_OUT"
 
 # Fixture 4: After migrating legacy alias `literal` (`dep%20one` -> 101), adding the space repo
-# via `geisha add` under a new alias `spaced` (`dep one` -> 202) MUST NOT be hijacked by `raw_url`!
+# via `sidra add` under a new alias `spaced` (`dep one` -> 202) MUST NOT be hijacked by `raw_url`!
 SCP_WORK="$TMP_DIR/t39_scoped_raw_url"
 mkdir -p "$SCP_WORK/dep%20one/src" "$SCP_WORK/dep one/src" "$SCP_WORK/app/src"
-cat > "$SCP_WORK/dep%20one/geisha.toml" << 'EOF'
+cat > "$SCP_WORK/dep%20one/sidra.toml" << 'EOF'
 name = "lit_pkg"
 version = "0.1.0"
 EOF
-cat > "$SCP_WORK/dep%20one/src/lit_pkg.gsa" << 'EOF'
+cat > "$SCP_WORK/dep%20one/src/lit_pkg.sdr" << 'EOF'
 pub def val(): Int = 101
 EOF
 git -C "$SCP_WORK/dep%20one" init -q
-git -C "$SCP_WORK/dep%20one" config user.email "ci@geisha.test"
-git -C "$SCP_WORK/dep%20one" config user.name "Geisha CI"
+git -C "$SCP_WORK/dep%20one" config user.email "ci@sidra.test"
+git -C "$SCP_WORK/dep%20one" config user.name "Sidra CI"
 git -C "$SCP_WORK/dep%20one" add .
 git -C "$SCP_WORK/dep%20one" commit -q -m "lit 101"
 git -C "$SCP_WORK/dep%20one" tag v0.1.0
 SCP_SHA_LIT="$(git -C "$SCP_WORK/dep%20one" rev-parse HEAD)"
 
-cat > "$SCP_WORK/dep one/geisha.toml" << 'EOF'
+cat > "$SCP_WORK/dep one/sidra.toml" << 'EOF'
 name = "sp_pkg"
 version = "0.1.0"
 EOF
-cat > "$SCP_WORK/dep one/src/sp_pkg.gsa" << 'EOF'
+cat > "$SCP_WORK/dep one/src/sp_pkg.sdr" << 'EOF'
 pub def val(): Int = 202
 EOF
 git -C "$SCP_WORK/dep one" init -q
-git -C "$SCP_WORK/dep one" config user.email "ci@geisha.test"
-git -C "$SCP_WORK/dep one" config user.name "Geisha CI"
+git -C "$SCP_WORK/dep one" config user.email "ci@sidra.test"
+git -C "$SCP_WORK/dep one" config user.name "Sidra CI"
 git -C "$SCP_WORK/dep one" add .
 git -C "$SCP_WORK/dep one" commit -q -m "sp 202"
 git -C "$SCP_WORK/dep one" tag v0.1.0
 SCP_SHA_SP="$(git -C "$SCP_WORK/dep one" rev-parse HEAD)"
 
-cat > "$SCP_WORK/app/geisha.toml" << EOF
+cat > "$SCP_WORK/app/sidra.toml" << EOF
 name = "scp_app"
 version = "0.1.0"
 
 [deps]
 literal = { git = "${FILE_URL_PREFIX}$SCP_WORK/dep%2520one", version = "0.1.0" }
 EOF
-cat > "$SCP_WORK/app/src/main.gsa" << 'EOF'
+cat > "$SCP_WORK/app/src/main.sdr" << 'EOF'
 use std.str.intToStr
 use literal.val
 def main(): Void = printLn(intToStr(val()))
 EOF
-(cd "$SCP_WORK/app" && GEISHA_HOME="$SCP_WORK/ghome" "$ABS_GEISHA_39" fetch >/dev/null)
-# Downgrade `literal` to legacy unencoded `dep%20one` in geisha.toml + v1 lock, then migrate
-"${GEISHA_TEST_PYTHON:-python3}" - "$SCP_WORK/app" << 'PYEOF'
+(cd "$SCP_WORK/app" && SIDRA_HOME="$SCP_WORK/ghome" "$ABS_SIDRA_39" fetch >/dev/null)
+# Downgrade `literal` to legacy unencoded `dep%20one` in sidra.toml + v1 lock, then migrate
+"${SIDRA_TEST_PYTHON:-python3}" - "$SCP_WORK/app" << 'PYEOF'
 import os, re, sys, urllib.parse
 app_dir = sys.argv[1]
-lock_p = os.path.join(app_dir, "geisha.lock")
-toml_p = os.path.join(app_dir, "geisha.toml")
+lock_p = os.path.join(app_dir, "sidra.lock")
+toml_p = os.path.join(app_dir, "sidra.toml")
 lock_txt = open(lock_p, "r", encoding="utf-8").read()
 m = re.search(r'url\s*=\s*"([^"]+)"', lock_txt)
 enc_url = m.group(1)
@@ -6272,10 +6272,10 @@ open(lock_p, "w", encoding="utf-8").write(
 toml_txt = open(toml_p, "r", encoding="utf-8").read()
 open(toml_p, "w", encoding="utf-8").write(toml_txt.replace("dep%2520one", "dep%20one"))
 PYEOF
-(cd "$SCP_WORK/app" && GEISHA_HOME="$SCP_WORK/ghome" "$ABS_GEISHA_39" fetch >/dev/null)
-# Now add the space repo under new alias `spaced` via `geisha add`!
-(cd "$SCP_WORK/app" && GEISHA_HOME="$SCP_WORK/ghome" "$ABS_GEISHA_39" add "${FILE_URL_PREFIX}$SCP_WORK/dep%20one" --as spaced --version 0.1.0 >/dev/null)
-cat > "$SCP_WORK/app/src/main.gsa" << 'EOF'
+(cd "$SCP_WORK/app" && SIDRA_HOME="$SCP_WORK/ghome" "$ABS_SIDRA_39" fetch >/dev/null)
+# Now add the space repo under new alias `spaced` via `sidra add`!
+(cd "$SCP_WORK/app" && SIDRA_HOME="$SCP_WORK/ghome" "$ABS_SIDRA_39" add "${FILE_URL_PREFIX}$SCP_WORK/dep%20one" --as spaced --version 0.1.0 >/dev/null)
+cat > "$SCP_WORK/app/src/main.sdr" << 'EOF'
 use std.str.intToStr
 use literal.{val as valLit}
 use spaced.{val as valSp}
@@ -6283,35 +6283,35 @@ def main(): Void = printLn(intToStr(valLit()) + "|" + intToStr(valSp()))
 EOF
 SCP_OUT="$(
     cd "$SCP_WORK/app" &&
-    GEISHA_HOME="$SCP_WORK/ghome" "$ABS_GEISHA_39" fetch >/dev/null &&
-    grep -q "$SCP_SHA_LIT" geisha.lock &&
-    grep -q "$SCP_SHA_SP" geisha.lock &&
-    GEISHA_HOME="$SCP_WORK/ghome" "$ABS_GEISHA_39" build --runtime "$ABS_RT_39" >/dev/null &&
+    SIDRA_HOME="$SCP_WORK/ghome" "$ABS_SIDRA_39" fetch >/dev/null &&
+    grep -q "$SCP_SHA_LIT" sidra.lock &&
+    grep -q "$SCP_SHA_SP" sidra.lock &&
+    SIDRA_HOME="$SCP_WORK/ghome" "$ABS_SIDRA_39" build --runtime "$ABS_RT_39" >/dev/null &&
     "./build/scp_app$EXE_EXT"
 )"
 assert_eq "pkg_legacy_raw_url_scoped_no_hijack_new_add_spaced" "101|202" "$SCP_OUT"
 
-# Also verify the direct upgrade order WITHOUT prior `geisha fetch` (`v1 lock -> direct geisha add`):
+# Also verify the direct upgrade order WITHOUT prior `sidra fetch` (`v1 lock -> direct sidra add`):
 mkdir -p "$SCP_WORK/app_direct/src"
-cat > "$SCP_WORK/app_direct/geisha.toml" << EOF
+cat > "$SCP_WORK/app_direct/sidra.toml" << EOF
 name = "scp_app_direct"
 version = "0.1.0"
 
 [deps]
 literal = { git = "${FILE_URL_PREFIX}$SCP_WORK/dep%2520one", version = "0.1.0" }
 EOF
-cat > "$SCP_WORK/app_direct/src/main.gsa" << 'EOF'
+cat > "$SCP_WORK/app_direct/src/main.sdr" << 'EOF'
 use std.str.intToStr
 use literal.{val as valLit}
 use spaced.{val as valSp}
 def main(): Void = printLn(intToStr(valLit()) + "|" + intToStr(valSp()))
 EOF
-(cd "$SCP_WORK/app_direct" && GEISHA_HOME="$SCP_WORK/ghome_dir" "$ABS_GEISHA_39" fetch >/dev/null)
-"${GEISHA_TEST_PYTHON:-python3}" - "$SCP_WORK/app_direct" << 'PYEOF'
+(cd "$SCP_WORK/app_direct" && SIDRA_HOME="$SCP_WORK/ghome_dir" "$ABS_SIDRA_39" fetch >/dev/null)
+"${SIDRA_TEST_PYTHON:-python3}" - "$SCP_WORK/app_direct" << 'PYEOF'
 import os, re, sys, urllib.parse
 app_dir = sys.argv[1]
-lock_p = os.path.join(app_dir, "geisha.lock")
-toml_p = os.path.join(app_dir, "geisha.toml")
+lock_p = os.path.join(app_dir, "sidra.lock")
+toml_p = os.path.join(app_dir, "sidra.toml")
 lock_txt = open(lock_p, "r", encoding="utf-8").read()
 m = re.search(r'url\s*=\s*"([^"]+)"', lock_txt)
 enc_url = m.group(1)
@@ -6322,60 +6322,60 @@ open(lock_p, "w", encoding="utf-8").write(
 toml_txt = open(toml_p, "r", encoding="utf-8").read()
 open(toml_p, "w", encoding="utf-8").write(toml_txt.replace("dep%2520one", "dep%20one"))
 PYEOF
-# Directly run `geisha add` as the FIRST post-upgrade command (NO prior `geisha fetch`!)
+# Directly run `sidra add` as the FIRST post-upgrade command (NO prior `sidra fetch`!)
 SCP_DIRECT_OUT="$(
     cd "$SCP_WORK/app_direct" &&
-    GEISHA_HOME="$SCP_WORK/ghome_dir" "$ABS_GEISHA_39" add "${FILE_URL_PREFIX}$SCP_WORK/dep%20one" --as spaced --version 0.1.0 >/dev/null &&
-    grep -q "$SCP_SHA_LIT" geisha.lock &&
-    grep -q "$SCP_SHA_SP" geisha.lock &&
-    GEISHA_HOME="$SCP_WORK/ghome_dir" "$ABS_GEISHA_39" fetch >/dev/null &&
-    grep -q "$SCP_SHA_LIT" geisha.lock &&
-    grep -q "$SCP_SHA_SP" geisha.lock &&
-    GEISHA_HOME="$SCP_WORK/ghome_dir" "$ABS_GEISHA_39" build --runtime "$ABS_RT_39" >/dev/null &&
+    SIDRA_HOME="$SCP_WORK/ghome_dir" "$ABS_SIDRA_39" add "${FILE_URL_PREFIX}$SCP_WORK/dep%20one" --as spaced --version 0.1.0 >/dev/null &&
+    grep -q "$SCP_SHA_LIT" sidra.lock &&
+    grep -q "$SCP_SHA_SP" sidra.lock &&
+    SIDRA_HOME="$SCP_WORK/ghome_dir" "$ABS_SIDRA_39" fetch >/dev/null &&
+    grep -q "$SCP_SHA_LIT" sidra.lock &&
+    grep -q "$SCP_SHA_SP" sidra.lock &&
+    SIDRA_HOME="$SCP_WORK/ghome_dir" "$ABS_SIDRA_39" build --runtime "$ABS_RT_39" >/dev/null &&
     "./build/scp_app_direct$EXE_EXT"
 )"
 assert_eq "pkg_legacy_v1_direct_add_spaced_no_prior_fetch" "101|202" "$SCP_DIRECT_OUT"
 
-# Also verify `geisha add <dep one> --as literal` (upserting/replacing an existing migrated alias)
+# Also verify `sidra add <dep one> --as literal` (upserting/replacing an existing migrated alias)
 # bypasses stale `raw_from` and switches `literal` cleanly from 101 -> 202!
-cat > "$SCP_WORK/app/src/main.gsa" << 'EOF'
+cat > "$SCP_WORK/app/src/main.sdr" << 'EOF'
 use std.str.intToStr
 use literal.val
 def main(): Void = printLn(intToStr(val()))
 EOF
 SCP_UPSERT_OUT="$(
     cd "$SCP_WORK/app" &&
-    GEISHA_HOME="$SCP_WORK/ghome" "$ABS_GEISHA_39" add "$SCP_WORK/dep one" --as literal --version 0.1.0 >/dev/null &&
-    grep -q "$SCP_SHA_SP" geisha.lock &&
-    GEISHA_HOME="$SCP_WORK/ghome" "$ABS_GEISHA_39" fetch >/dev/null &&
-    GEISHA_HOME="$SCP_WORK/ghome" "$ABS_GEISHA_39" build --runtime "$ABS_RT_39" >/dev/null &&
+    SIDRA_HOME="$SCP_WORK/ghome" "$ABS_SIDRA_39" add "$SCP_WORK/dep one" --as literal --version 0.1.0 >/dev/null &&
+    grep -q "$SCP_SHA_SP" sidra.lock &&
+    SIDRA_HOME="$SCP_WORK/ghome" "$ABS_SIDRA_39" fetch >/dev/null &&
+    SIDRA_HOME="$SCP_WORK/ghome" "$ABS_SIDRA_39" build --runtime "$ABS_RT_39" >/dev/null &&
     "./build/scp_app$EXE_EXT"
 )"
 assert_eq "pkg_legacy_add_upsert_replaces_migrated_alias" "202" "$SCP_UPSERT_OUT"
 
-# Also verify BOTH paths when a comment-only `geisha.local.toml` exists (so `geisha.lock` is NOT
-# rewritten by `add`/`fetch`): explicit `add` marks `url_encoding = "pct"` in `geisha.toml` so
-# subsequent `fetch`/`build` keep 101|202 (new alias) and 202 (upsert) while leaving `geisha.lock` untouched!
+# Also verify BOTH paths when a comment-only `sidra.local.toml` exists (so `sidra.lock` is NOT
+# rewritten by `add`/`fetch`): explicit `add` marks `url_encoding = "pct"` in `sidra.toml` so
+# subsequent `fetch`/`build` keep 101|202 (new alias) and 202 (upsert) while leaving `sidra.lock` untouched!
 mkdir -p "$SCP_WORK/app_local/src"
-cat > "$SCP_WORK/app_local/geisha.toml" << EOF
+cat > "$SCP_WORK/app_local/sidra.toml" << EOF
 name = "scp_app_local"
 version = "0.1.0"
 
 [deps]
 literal = { git = "${FILE_URL_PREFIX}$SCP_WORK/dep%2520one", version = "0.1.0" }
 EOF
-cat > "$SCP_WORK/app_local/src/main.gsa" << 'EOF'
+cat > "$SCP_WORK/app_local/src/main.sdr" << 'EOF'
 use std.str.intToStr
 use literal.{val as valLit}
 use spaced.{val as valSp}
 def main(): Void = printLn(intToStr(valLit()) + "|" + intToStr(valSp()))
 EOF
-(cd "$SCP_WORK/app_local" && GEISHA_HOME="$SCP_WORK/ghome_loc" "$ABS_GEISHA_39" fetch >/dev/null)
-"${GEISHA_TEST_PYTHON:-python3}" - "$SCP_WORK/app_local" << 'PYEOF'
+(cd "$SCP_WORK/app_local" && SIDRA_HOME="$SCP_WORK/ghome_loc" "$ABS_SIDRA_39" fetch >/dev/null)
+"${SIDRA_TEST_PYTHON:-python3}" - "$SCP_WORK/app_local" << 'PYEOF'
 import os, re, sys, urllib.parse
 app_dir = sys.argv[1]
-lock_p = os.path.join(app_dir, "geisha.lock")
-toml_p = os.path.join(app_dir, "geisha.toml")
+lock_p = os.path.join(app_dir, "sidra.lock")
+toml_p = os.path.join(app_dir, "sidra.toml")
 lock_txt = open(lock_p, "r", encoding="utf-8").read()
 m = re.search(r'url\s*=\s*"([^"]+)"', lock_txt)
 enc_url = m.group(1)
@@ -6386,29 +6386,29 @@ open(lock_p, "w", encoding="utf-8").write(
 toml_txt = open(toml_p, "r", encoding="utf-8").read()
 open(toml_p, "w", encoding="utf-8").write(toml_txt.replace("dep%2520one", "dep%20one"))
 PYEOF
-cp "$SCP_WORK/app_local/geisha.lock" "$SCP_WORK/app_local/geisha.lock.before"
-printf "# comment-only local override file\n" > "$SCP_WORK/app_local/geisha.local.toml"
+cp "$SCP_WORK/app_local/sidra.lock" "$SCP_WORK/app_local/sidra.lock.before"
+printf "# comment-only local override file\n" > "$SCP_WORK/app_local/sidra.local.toml"
 SCP_LOC_ADD_OUT="$(
     cd "$SCP_WORK/app_local" &&
-    GEISHA_HOME="$SCP_WORK/ghome_loc" "$ABS_GEISHA_39" add "$SCP_WORK/dep one" --as spaced --version 0.1.0 >/dev/null &&
-    GEISHA_HOME="$SCP_WORK/ghome_loc" "$ABS_GEISHA_39" fetch >/dev/null &&
-    cmp -s geisha.lock.before geisha.lock &&
-    GEISHA_HOME="$SCP_WORK/ghome_loc" "$ABS_GEISHA_39" build --runtime "$ABS_RT_39" >/dev/null &&
+    SIDRA_HOME="$SCP_WORK/ghome_loc" "$ABS_SIDRA_39" add "$SCP_WORK/dep one" --as spaced --version 0.1.0 >/dev/null &&
+    SIDRA_HOME="$SCP_WORK/ghome_loc" "$ABS_SIDRA_39" fetch >/dev/null &&
+    cmp -s sidra.lock.before sidra.lock &&
+    SIDRA_HOME="$SCP_WORK/ghome_loc" "$ABS_SIDRA_39" build --runtime "$ABS_RT_39" >/dev/null &&
     "./build/scp_app_local$EXE_EXT"
 )"
 assert_eq "pkg_legacy_local_toml_direct_add_spaced_stable" "101|202" "$SCP_LOC_ADD_OUT"
 
-cat > "$SCP_WORK/app_local/src/main.gsa" << 'EOF'
+cat > "$SCP_WORK/app_local/src/main.sdr" << 'EOF'
 use std.str.intToStr
 use literal.val
 def main(): Void = printLn(intToStr(val()))
 EOF
 SCP_LOC_UPSERT_OUT="$(
     cd "$SCP_WORK/app_local" &&
-    GEISHA_HOME="$SCP_WORK/ghome_loc" "$ABS_GEISHA_39" add "$SCP_WORK/dep one" --as literal --version 0.1.0 >/dev/null &&
-    GEISHA_HOME="$SCP_WORK/ghome_loc" "$ABS_GEISHA_39" fetch >/dev/null &&
-    cmp -s geisha.lock.before geisha.lock &&
-    GEISHA_HOME="$SCP_WORK/ghome_loc" "$ABS_GEISHA_39" build --runtime "$ABS_RT_39" >/dev/null &&
+    SIDRA_HOME="$SCP_WORK/ghome_loc" "$ABS_SIDRA_39" add "$SCP_WORK/dep one" --as literal --version 0.1.0 >/dev/null &&
+    SIDRA_HOME="$SCP_WORK/ghome_loc" "$ABS_SIDRA_39" fetch >/dev/null &&
+    cmp -s sidra.lock.before sidra.lock &&
+    SIDRA_HOME="$SCP_WORK/ghome_loc" "$ABS_SIDRA_39" build --runtime "$ABS_RT_39" >/dev/null &&
     "./build/scp_app_local$EXE_EXT"
 )"
 assert_eq "pkg_legacy_local_toml_upsert_replaces_alias_stable" "202" "$SCP_LOC_UPSERT_OUT"
@@ -6417,41 +6417,41 @@ assert_eq "pkg_legacy_local_toml_upsert_replaces_alias_stable" "202" "$SCP_LOC_U
 if [ "$IS_WIN" = "0" ]; then
     BS_WORK="$TMP_DIR/t39_posix_bs"
     mkdir -p "$BS_WORK/dep\\one/src" "$BS_WORK/app/src"
-    cat > "$BS_WORK/dep\\one/geisha.toml" << 'EOF'
+    cat > "$BS_WORK/dep\\one/sidra.toml" << 'EOF'
 name = "bs_dep"
 version = "0.1.0"
 EOF
-    cat > "$BS_WORK/dep\\one/src/bs_dep.gsa" << 'EOF'
+    cat > "$BS_WORK/dep\\one/src/bs_dep.sdr" << 'EOF'
 pub def val(): Int = 404
 EOF
     git -C "$BS_WORK/dep\\one" init -q
-    git -C "$BS_WORK/dep\\one" config user.email "ci@geisha.test"
-    git -C "$BS_WORK/dep\\one" config user.name "Geisha CI"
+    git -C "$BS_WORK/dep\\one" config user.email "ci@sidra.test"
+    git -C "$BS_WORK/dep\\one" config user.name "Sidra CI"
     git -C "$BS_WORK/dep\\one" add .
     git -C "$BS_WORK/dep\\one" commit -q -m "bs A"
     git -C "$BS_WORK/dep\\one" tag v0.1.0
     BS_SHA_A="$(git -C "$BS_WORK/dep\\one" rev-parse HEAD)"
 
-    cat > "$BS_WORK/app/geisha.toml" << EOF
+    cat > "$BS_WORK/app/sidra.toml" << EOF
 name = "bs_app"
 version = "0.1.0"
 
 [deps]
 bs_dep = { git = 'file://$BS_WORK/dep\one', version = "0.1.0" }
 EOF
-    cat > "$BS_WORK/app/src/main.gsa" << 'EOF'
+    cat > "$BS_WORK/app/src/main.sdr" << 'EOF'
 use std.str.intToStr
 use bs_dep.val
 def main(): Void = printLn(intToStr(val()))
 EOF
-    (cd "$BS_WORK/app" && GEISHA_HOME="$BS_WORK/ghome" "$ABS_GEISHA_39" fetch >/dev/null)
-    "${GEISHA_TEST_PYTHON:-python3}" - "$BS_WORK/app" << 'PYEOF'
+    (cd "$BS_WORK/app" && SIDRA_HOME="$BS_WORK/ghome" "$ABS_SIDRA_39" fetch >/dev/null)
+    "${SIDRA_TEST_PYTHON:-python3}" - "$BS_WORK/app" << 'PYEOF'
 import os, re, sys
-lock_p = os.path.join(sys.argv[1], "geisha.lock")
+lock_p = os.path.join(sys.argv[1], "sidra.lock")
 lock_txt = open(lock_p, "r", encoding="utf-8").read()
 open(lock_p, "w", encoding="utf-8").write(re.sub(r'version\s*=\s*\d+', 'version = 1', lock_txt, count=1))
 PYEOF
-    cat > "$BS_WORK/dep\\one/src/bs_dep.gsa" << 'EOF'
+    cat > "$BS_WORK/dep\\one/src/bs_dep.sdr" << 'EOF'
 pub def val(): Int = 999
 EOF
     git -C "$BS_WORK/dep\\one" add .
@@ -6460,16 +6460,16 @@ EOF
     rm -rf "$BS_WORK/ghome/cache" "$BS_WORK/app/build"
     BS_OUT="$(
         cd "$BS_WORK/app" &&
-        GEISHA_HOME="$BS_WORK/ghome" "$ABS_GEISHA_39" fetch >/dev/null &&
-        grep -q "$BS_SHA_A" geisha.lock &&
-        GEISHA_HOME="$BS_WORK/ghome" "$ABS_GEISHA_39" build --runtime "$ABS_RT_39" >/dev/null &&
+        SIDRA_HOME="$BS_WORK/ghome" "$ABS_SIDRA_39" fetch >/dev/null &&
+        grep -q "$BS_SHA_A" sidra.lock &&
+        SIDRA_HOME="$BS_WORK/ghome" "$ABS_SIDRA_39" build --runtime "$ABS_RT_39" >/dev/null &&
         "./build/bs_app$EXE_EXT"
     )"
     assert_eq "pkg_posix_backslash_repo_v1_lock_pinned" "404" "$BS_OUT"
 fi
 
 # Verify Win64 C ABI struct lowering & zero raw `_setjmp` in emitted LLVM IR
-cat > "$TMP_DIR/t39_win64_abi.gsa" << 'EOF'
+cat > "$TMP_DIR/t39_win64_abi.sdr" << 'EOF'
 use std.option.None
 use std.result.{Ok, Err}
 use loader.{loadSingleSourceProgramWithPkgsNamed, MkPkgSpec}
@@ -6508,7 +6508,7 @@ def main(): Void = {
         + "    ()\n"
         + "}\n";
     let spec = MkPkgSpec { pkgId: "", pkgName: "", srcRoots: Nil, deps: Nil };
-    match loadSingleSourceProgramWithPkgsNamed("win64.gsa", src, spec, Nil, Nil) {
+    match loadSingleSourceProgramWithPkgsNamed("win64.sdr", src, spec, Nil, Nil) {
         Err(e) -> printLn("LOAD_ERR:" + e),
         Ok(defs) -> match inferProgram(defs) {
             Err(e) -> printLn("INF_ERR:" + e),
@@ -6536,7 +6536,7 @@ def main(): Void = {
     }
 }
 EOF
-"$GEISHA_BIN" --src-root src --pkg "parsec=$PARSEC_PKG_SRC" --pkg "json=$JSON_PKG_SRC" --pkg "toml=$TOML_PKG_SRC" --dep "json:parsec=parsec" --dep "toml:parsec=parsec" -o "$TMP_DIR/t39_win64_abi" "$TMP_DIR/t39_win64_abi.gsa"
+"$SIDRA_BIN" --src-root src --pkg "parsec=$PARSEC_PKG_SRC" --pkg "json=$JSON_PKG_SRC" --pkg "toml=$TOML_PKG_SRC" --dep "json:parsec=parsec" --dep "toml:parsec=parsec" -o "$TMP_DIR/t39_win64_abi" "$TMP_DIR/t39_win64_abi.sdr"
 assert_eq "win64_c_abi_and_blocking_capture" "1|1|1|1|1|1" "$("$TMP_DIR/t39_win64_abi")"
 
 # 414. Blocking capture callee-saved register GC roots under -O2 across a blocking FFI call + major GC
@@ -6545,7 +6545,7 @@ cat > "$TMP_DIR/t39_blocking_roots.c" << 'EOF'
 #include <stdio.h>
 #include <string.h>
 #include "gc.h"
-#include "gs_os_thread.h"
+#include "sdr_os_thread.h"
 
 static void *collector_thread(void *arg)
 {
@@ -6562,9 +6562,9 @@ __attribute__((noinline)) static void blocking_ffi_clobber_below_sp(void)
     /* Overwrite 512 bytes of stack below caller SP_F while another thread runs major GC */
     volatile uint64_t scratch[64];
     for (int i = 0; i < 64; i++) scratch[i] = 0xDEADBEEFCAFEBABEULL;
-    gs_thread_t t;
-    if (gs_thread_create(&t, collector_thread, NULL, false) == 0) {
-        gs_thread_join(t);
+    sdr_thread_t t;
+    if (sdr_thread_create(&t, collector_thread, NULL, false) == 0) {
+        sdr_thread_join(t);
     }
     (void)scratch[0];
 }
@@ -6605,11 +6605,11 @@ int main(void)
     return ok ? 0 : 1;
 }
 EOF
-"$CC" $HOST_CC_TARGET -O2 -Iruntime/include $HOST_CC_PTHREAD "$TMP_DIR/t39_blocking_roots.c" "$GEISHA_RUNTIME" $HOST_CC_LIBS -o "$TMP_DIR/t39_blocking_roots$EXE_EXT"
+"$CC" $HOST_CC_TARGET -O2 -Iruntime/include $HOST_CC_PTHREAD "$TMP_DIR/t39_blocking_roots.c" "$SIDRA_RUNTIME" $HOST_CC_LIBS -o "$TMP_DIR/t39_blocking_roots$EXE_EXT"
 assert_eq "blocking_capture_callee_saved_roots_O2" "1" "$("$TMP_DIR/t39_blocking_roots$EXE_EXT")"
 
 echo "[Test 41] Numeric parsing/round-trip, IntMap avalanche, NaN != NaN, JS sys/path externs & zeroed arrayNew..."
-cat > "$TMP_DIR/t41_semantics.gsa" << 'EOF'
+cat > "$TMP_DIR/t41_semantics.sdr" << 'EOF'
 use std.option.{Option, Some, None}
 use std.result.{Result, Ok, Err}
 use std.str.{parseInt, parseInt64, parseFloat, floatToStr, i64ToStr, intToStr, boolToStr}
@@ -6706,17 +6706,17 @@ def main(): Void = {
     print(boolToStr(allOk) + "\n")
 }
 EOF
-"$GEISHA_BIN" --src-root src --pkg "parsec=$PARSEC_PKG_SRC" --pkg "json=$JSON_PKG_SRC" --pkg "toml=$TOML_PKG_SRC" --dep "json:parsec=parsec" --dep "toml:parsec=parsec" -o "$TMP_DIR/t41_semantics" "$TMP_DIR/t41_semantics.gsa"
+"$SIDRA_BIN" --src-root src --pkg "parsec=$PARSEC_PKG_SRC" --pkg "json=$JSON_PKG_SRC" --pkg "toml=$TOML_PKG_SRC" --dep "json:parsec=parsec" --dep "toml:parsec=parsec" -o "$TMP_DIR/t41_semantics" "$TMP_DIR/t41_semantics.sdr"
 assert_eq "semantics_native_O2" "true" "$("$TMP_DIR/t41_semantics")"
 if command -v node >/dev/null 2>&1; then
-    "$GEISHA_BIN" --src-root src --pkg "parsec=$PARSEC_PKG_SRC" --pkg "json=$JSON_PKG_SRC" --pkg "toml=$TOML_PKG_SRC" --dep "json:parsec=parsec" --dep "toml:parsec=parsec" --target js -o "$TMP_DIR/t41_semantics.mjs" "$TMP_DIR/t41_semantics.gsa"
+    "$SIDRA_BIN" --src-root src --pkg "parsec=$PARSEC_PKG_SRC" --pkg "json=$JSON_PKG_SRC" --pkg "toml=$TOML_PKG_SRC" --dep "json:parsec=parsec" --dep "toml:parsec=parsec" --target js -o "$TMP_DIR/t41_semantics.mjs" "$TMP_DIR/t41_semantics.sdr"
     assert_eq "semantics_js_esm" "true" "$(node "$TMP_DIR/t41_semantics.mjs")"
 fi
 
 echo "[Test 42] CLI run/eval exit code propagation, decoded sys.proc.shell, parTabulate & GC page coalescing..."
-ABS_GEISHA_42="$(cd "$(dirname "$GEISHA_BIN")" && pwd)/$(basename "$GEISHA_BIN")"
-ABS_RT_42="$(cd "$(dirname "$GEISHA_RUNTIME")" && pwd)/$(basename "$GEISHA_RUNTIME")"
-cat > "$TMP_DIR/t42_exit7.gsa" << 'EOF'
+ABS_SIDRA_42="$(cd "$(dirname "$SIDRA_BIN")" && pwd)/$(basename "$SIDRA_BIN")"
+ABS_RT_42="$(cd "$(dirname "$SIDRA_RUNTIME")" && pwd)/$(basename "$SIDRA_RUNTIME")"
+cat > "$TMP_DIR/t42_exit7.sdr" << 'EOF'
 use sys.proc.{exit, shell}
 use std.str.intToStr
 
@@ -6731,26 +6731,26 @@ def main(): Void = {
 }
 EOF
 set +e
-GEISHA_HOME="$TMP_DIR/ghome_exit" GEISHA_RUNTIME="$ABS_RT_42" "$ABS_GEISHA_42" run "$TMP_DIR/t42_exit7.gsa"
+SIDRA_HOME="$TMP_DIR/ghome_exit" SIDRA_RUNTIME="$ABS_RT_42" "$ABS_SIDRA_42" run "$TMP_DIR/t42_exit7.sdr"
 RC_SCRIPT_COLD=$?
-GEISHA_HOME="$TMP_DIR/ghome_exit" GEISHA_RUNTIME="$ABS_RT_42" "$ABS_GEISHA_42" run "$TMP_DIR/t42_exit7.gsa"
+SIDRA_HOME="$TMP_DIR/ghome_exit" SIDRA_RUNTIME="$ABS_RT_42" "$ABS_SIDRA_42" run "$TMP_DIR/t42_exit7.sdr"
 RC_SCRIPT_HOT=$?
-GEISHA_HOME="$TMP_DIR/ghome_exit" GEISHA_RUNTIME="$ABS_RT_42" "$ABS_GEISHA_42" run -g "$TMP_DIR/t42_exit7.gsa"
+SIDRA_HOME="$TMP_DIR/ghome_exit" SIDRA_RUNTIME="$ABS_RT_42" "$ABS_SIDRA_42" run -g "$TMP_DIR/t42_exit7.sdr"
 RC_SCRIPT_DBG=$?
-GEISHA_HOME="$TMP_DIR/ghome_exit" GEISHA_RUNTIME="$ABS_RT_42" "$ABS_GEISHA_42" eval 'use sys.proc.exit; exit(7)'
+SIDRA_HOME="$TMP_DIR/ghome_exit" SIDRA_RUNTIME="$ABS_RT_42" "$ABS_SIDRA_42" eval 'use sys.proc.exit; exit(7)'
 RC_EVAL_7=$?
 mkdir -p "$TMP_DIR/proj_exit7/src"
-cat > "$TMP_DIR/proj_exit7/geisha.toml" << 'EOF'
+cat > "$TMP_DIR/proj_exit7/sidra.toml" << 'EOF'
 name = "proj_exit7"
 version = "0.1.0"
 EOF
-cp "$TMP_DIR/t42_exit7.gsa" "$TMP_DIR/proj_exit7/src/main.gsa"
-(cd "$TMP_DIR/proj_exit7" && GEISHA_HOME="$TMP_DIR/ghome_exit" GEISHA_RUNTIME="$ABS_RT_42" "$ABS_GEISHA_42" run)
+cp "$TMP_DIR/t42_exit7.sdr" "$TMP_DIR/proj_exit7/src/main.sdr"
+(cd "$TMP_DIR/proj_exit7" && SIDRA_HOME="$TMP_DIR/ghome_exit" SIDRA_RUNTIME="$ABS_RT_42" "$ABS_SIDRA_42" run)
 RC_PROJ_7=$?
 set -e
 assert_eq "cli_exit_codes_and_shell_decoded" "7|7|7|7|7" "$RC_SCRIPT_COLD|$RC_SCRIPT_HOT|$RC_SCRIPT_DBG|$RC_EVAL_7|$RC_PROJ_7"
 
-cat > "$TMP_DIR/t42_rt_perf.gsa" << 'EOF'
+cat > "$TMP_DIR/t42_rt_perf.sdr" << 'EOF'
 use std.str.intToStr
 
 def main(): Void = {
@@ -6772,22 +6772,22 @@ def main(): Void = {
     printLn(intToStr(cellGet(sum)))
 }
 EOF
-"$ABS_GEISHA_42" --runtime "$ABS_RT_42" -o "$TMP_DIR/t42_rt_perf" "$TMP_DIR/t42_rt_perf.gsa"
+"$ABS_SIDRA_42" --runtime "$ABS_RT_42" -o "$TMP_DIR/t42_rt_perf" "$TMP_DIR/t42_rt_perf.sdr"
 assert_eq "par_tabulate_small_and_gc_coalesce" "4000" "$("$TMP_DIR/t42_rt_perf")"
 
 echo "[Test 43] Strict 64-bit Int literal diagnostics & cross-module Core leaf inlining / SIMD fabs..."
-cat > "$TMP_DIR/t43_bad_int1.gsa" << 'EOF'
+cat > "$TMP_DIR/t43_bad_int1.sdr" << 'EOF'
 def main(): Void = { let x = 9223372036854775808; let _ = x; () }
 EOF
-cat > "$TMP_DIR/t43_bad_int2.gsa" << 'EOF'
+cat > "$TMP_DIR/t43_bad_int2.sdr" << 'EOF'
 def main(): Void = { let x = 18446744073709551616; let _ = x; () }
 EOF
-cat > "$TMP_DIR/t43_bad_int3.gsa" << 'EOF'
+cat > "$TMP_DIR/t43_bad_int3.sdr" << 'EOF'
 def main(): Void = { let x = -9223372036854775809; let _ = x; () }
 EOF
-for bf in "$TMP_DIR/t43_bad_int1.gsa" "$TMP_DIR/t43_bad_int2.gsa" "$TMP_DIR/t43_bad_int3.gsa"; do
+for bf in "$TMP_DIR/t43_bad_int1.sdr" "$TMP_DIR/t43_bad_int2.sdr" "$TMP_DIR/t43_bad_int3.sdr"; do
     set +e
-    T43_ERR="$("$GEISHA_BIN" check "$bf" 2>&1)"
+    T43_ERR="$("$SIDRA_BIN" check "$bf" 2>&1)"
     T43_RC=$?
     set -e
     if [ "$T43_RC" -eq 0 ] || ! printf "%s" "$T43_ERR" | grep -q "out of 64-bit"; then
@@ -6798,7 +6798,7 @@ done
 echo "PASS [strict_int64_literal_diag]: out-of-range decimal integer literals rejected with span hint"
 PASS=$((PASS + 1))
 
-cat > "$TMP_DIR/t43_leaf_simd.gsa" << 'EOF'
+cat > "$TMP_DIR/t43_leaf_simd.sdr" << 'EOF'
 use std.math.{abs, fma}
 use std.bits.popCount
 use std.option.{Option, Some, None, unwrapOr}
@@ -6831,7 +6831,7 @@ def main(): Void = {
     printLn(floatToStr(s) + "|" + floatToStr(m) + "|" + intToStr(pc))
 }
 EOF
-"$GEISHA_BIN" -e -o "$TMP_DIR/t43_leaf_simd.ll" "$TMP_DIR/t43_leaf_simd.gsa"
+"$SIDRA_BIN" -e -o "$TMP_DIR/t43_leaf_simd.ll" "$TMP_DIR/t43_leaf_simd.sdr"
 T43_REL_FN="$(sed -n '/^define .*@sumAbsArr(/,/^}/p' "$TMP_DIR/t43_leaf_simd.ll")"
 if [ -z "$T43_REL_FN" ] || printf "%s\n" "$T43_REL_FN" | grep -q '@std\.math\.abs' || ! printf "%s\n" "$T43_REL_FN" | grep -q '@llvm\.fabs\.f64'; then
     echo "FAIL [leaf_inline_std_math_abs]: expected std.math.abs to inline to @llvm.fabs.f64 in sumAbsArr IR" >&2
@@ -6841,22 +6841,22 @@ if printf "%s\n" "$T43_REL_FN" | grep -q '@gc_safepoint_slow'; then
     echo "FAIL [leaf_inline_no_loop_safepoint]: expected zero @gc_safepoint_slow in inlined sumAbsArr loop" >&2
     exit 1
 fi
-"$GEISHA_BIN" -g -e -o "$TMP_DIR/t43_leaf_dbg.ll" "$TMP_DIR/t43_leaf_simd.gsa"
+"$SIDRA_BIN" -g -e -o "$TMP_DIR/t43_leaf_dbg.ll" "$TMP_DIR/t43_leaf_simd.sdr"
 T43_DBG_FN="$(sed -n '/^define .*@sumAbsArr(/,/^}/p' "$TMP_DIR/t43_leaf_dbg.ll")"
 if [ -z "$T43_DBG_FN" ] || ! printf "%s\n" "$T43_DBG_FN" | grep -q '@std\.math\.abs'; then
     echo "FAIL [leaf_inline_disabled_in_debug]: expected -g debug build to preserve @std.math.abs call" >&2
     exit 1
 fi
-"$GEISHA_BIN" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/t43_leaf_simd$EXE_EXT" "$TMP_DIR/t43_leaf_simd.gsa"
+"$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/t43_leaf_simd$EXE_EXT" "$TMP_DIR/t43_leaf_simd.sdr"
 assert_eq "leaf_inline_native_run" "170.0|142.5|22" "$("$TMP_DIR/t43_leaf_simd$EXE_EXT")"
 if command -v node >/dev/null 2>&1; then
-    "$GEISHA_BIN" --target js -o "$TMP_DIR/t43_leaf_simd.mjs" "$TMP_DIR/t43_leaf_simd.gsa"
+    "$SIDRA_BIN" --target js -o "$TMP_DIR/t43_leaf_simd.mjs" "$TMP_DIR/t43_leaf_simd.sdr"
     assert_eq "leaf_inline_js_run" "170.0|142.5|22" "$(node "$TMP_DIR/t43_leaf_simd.mjs")"
 fi
 
-# 44. `--target wasm-gc`: Direct Geisha Core IR -> WasmGC binary (zero linear memory, structs/enums/closures/strings/arrays/JSON/GC stress + size comparison)
+# 44. `--target wasm-gc`: Direct Sidra Core IR -> WasmGC binary (zero linear memory, structs/enums/closures/strings/arrays/JSON/GC stress + size comparison)
 if command -v node >/dev/null 2>&1; then
-cat > "$TMP_DIR/t44_wasmgc.gsa" << 'EOF'
+cat > "$TMP_DIR/t44_wasmgc.sdr" << 'EOF'
 use std.str.{intToStr, i64ToStr}
 use std.buf.{bufNew, bufPushStr, bufToString}
 use std.result.{Ok, Err}
@@ -6962,7 +6962,7 @@ def main(): Void = {
     )
 }
 EOF
-"$GEISHA_BIN" --target wasm-gc -o "$TMP_DIR/t44_wasmgc.wasm" "$TMP_DIR/t44_wasmgc.gsa"
+"$SIDRA_BIN" --target wasm-gc -o "$TMP_DIR/t44_wasmgc.wasm" "$TMP_DIR/t44_wasmgc.sdr"
 if [ ! -f "$TMP_DIR/t44_wasmgc.wasm" ] || [ ! -f "$TMP_DIR/t44_wasmgc.mjs" ] || [ ! -f "$TMP_DIR/t44_wasmgc.d.ts" ]; then
     echo "FAIL [wasmgc_outputs]: expected .wasm, .mjs, and .d.ts outputs" >&2
     exit 1
@@ -6986,16 +6986,16 @@ assert_eq "wasmgc_full_e2e_main" '6|72|5000050000|42|6|25|wasmgc:6|60|56872|77' 
 assert_eq "wasmgc_full_e2e_host" '42|Hello, WasmGC!|1032' "$WGC_HOST_LINE"
 
 # Verify --no-dts skips .d.ts and .d.mts
-"$GEISHA_BIN" --target wasm-gc --no-dts -o "$TMP_DIR/t44_nodts.wasm" "$TMP_DIR/t44_wasmgc.gsa"
+"$SIDRA_BIN" --target wasm-gc --no-dts -o "$TMP_DIR/t44_nodts.wasm" "$TMP_DIR/t44_wasmgc.sdr"
 if [ -f "$TMP_DIR/t44_nodts.d.ts" ] || [ -f "$TMP_DIR/t44_nodts.d.mts" ]; then
     echo "FAIL [wasmgc_no_dts]: expected --no-dts to omit .d.ts and .d.mts" >&2
     exit 1
 fi
 
-# Verify project-mode `geisha build --target wasm-gc` + zero-import raw WebAssembly.Instance
+# Verify project-mode `sidra build --target wasm-gc` + zero-import raw WebAssembly.Instance
 WGC_PROJ="$TMP_DIR/t44_wgc_proj"
 mkdir -p "$WGC_PROJ/src"
-cat > "$WGC_PROJ/geisha.toml" << 'EOF'
+cat > "$WGC_PROJ/sidra.toml" << 'EOF'
 name = "wgc_bench"
 version = "0.1.0"
 
@@ -7003,7 +7003,7 @@ version = "0.1.0"
 exports = ["runBench"]
 owns_main = true
 EOF
-cat > "$WGC_PROJ/src/main.gsa" << 'EOF'
+cat > "$WGC_PROJ/src/main.sdr" << 'EOF'
 pub data Point { x: Int, y: Int }
 pub data Color { Red, Green, Blue }
 pub data Tree { Leaf(Int), Node(Tree, Tree) }
@@ -7026,8 +7026,8 @@ pub def runBench(n: Int): Int = {
 
 def main(): Void = { let _ = runBench(5); () }
 EOF
-ABS_GEISHA_44="$(cd "$(dirname "$GEISHA_BIN")" && pwd)/$(basename "$GEISHA_BIN")"
-(cd "$WGC_PROJ" && "$ABS_GEISHA_44" build --target wasm-gc)
+ABS_SIDRA_44="$(cd "$(dirname "$SIDRA_BIN")" && pwd)/$(basename "$SIDRA_BIN")"
+(cd "$WGC_PROJ" && "$ABS_SIDRA_44" build --target wasm-gc)
 WGC_RAW_VAL="$(node -e "
 const fs = require('fs');
 const bytes = fs.readFileSync('$WGC_PROJ/build/wgc_bench.wasm');
@@ -7050,7 +7050,7 @@ console.log(r1 + '|' + r2 + '|' + (mod.wasmExports !== null));
 assert_eq "wasmgc_module_instantiate" "1152|1152|true" "$WGC_MOD_RES"
 
 # 44b. WasmGC regression tests: i64 foreignPtrAlloc/arenaAlloc, extern init printLn ordering, and unsupported extern compile error
-cat > "$TMP_DIR/t44_reg.gsa" << 'EOF'
+cat > "$TMP_DIR/t44_reg.sdr" << 'EOF'
 use std.str.intToStr
 use std.sync.{atomicNew, atomicCas, atomicLoad}
 
@@ -7093,7 +7093,7 @@ def main(): Void = {
     printLn(intToStr(testForeignAndArena()) + "|" + intToStr(testExtraBuiltins()))
 }
 EOF
-"$GEISHA_BIN" --target wasm-gc -o "$TMP_DIR/t44_reg.wasm" "$TMP_DIR/t44_reg.gsa"
+"$SIDRA_BIN" --target wasm-gc -o "$TMP_DIR/t44_reg.wasm" "$TMP_DIR/t44_reg.sdr"
 WGC_REG_OUT="$(node --input-type=module -e '
 import { pathToFileURL } from "node:url";
 const { testNegAlloc64 } = await import(pathToFileURL(process.argv[1]).href);
@@ -7110,29 +7110,29 @@ assert_eq "wasmgc_extern_init_print_order_2" "main text" "$WGC_REG_L2"
 assert_eq "wasmgc_foreign_arena_and_builtins" "1567|51385" "$WGC_REG_L3"
 assert_eq "wasmgc_neg_i64_alloc_traps" "trap:true" "$WGC_REG_L4"
 
-cat > "$TMP_DIR/t44_bad_extern.gsa" << 'EOF'
+cat > "$TMP_DIR/t44_bad_extern.sdr" << 'EOF'
 use sys.io.readStdin
 def main(): Void = { let _ = readStdin(16); () }
 EOF
-WGC_BAD_EXT_ERR="$("$GEISHA_BIN" --target wasm-gc -o "$TMP_DIR/t44_bad_extern.wasm" "$TMP_DIR/t44_bad_extern.gsa" 2>&1 || true)"
-if "$GEISHA_BIN" --target wasm-gc -o "$TMP_DIR/t44_bad_extern.wasm" "$TMP_DIR/t44_bad_extern.gsa" >/dev/null 2>&1; then
-    echo "FAIL [wasmgc_reject_unsupported_stdlib_extern]: expected stdlib extern 'gs_pipe_read' to fail compilation" >&2
+WGC_BAD_EXT_ERR="$("$SIDRA_BIN" --target wasm-gc -o "$TMP_DIR/t44_bad_extern.wasm" "$TMP_DIR/t44_bad_extern.sdr" 2>&1 || true)"
+if "$SIDRA_BIN" --target wasm-gc -o "$TMP_DIR/t44_bad_extern.wasm" "$TMP_DIR/t44_bad_extern.sdr" >/dev/null 2>&1; then
+    echo "FAIL [wasmgc_reject_unsupported_stdlib_extern]: expected stdlib extern 'sdr_pipe_read' to fail compilation" >&2
     exit 1
 fi
-if ! printf '%s\n' "$WGC_BAD_EXT_ERR" | grep -q "WasmGC target does not support extern 'gs_sys_stdin_read'"; then
+if ! printf '%s\n' "$WGC_BAD_EXT_ERR" | grep -q "WasmGC target does not support extern 'sdr_sys_stdin_read'"; then
     echo "FAIL [wasmgc_reject_unsupported_stdlib_extern_diag]: unexpected error output: $WGC_BAD_EXT_ERR" >&2
     exit 1
 fi
-echo "PASS [wasmgc_reject_unsupported_stdlib_extern]: rejected unsupported stdlib extern 'gs_sys_stdin_read'"
+echo "PASS [wasmgc_reject_unsupported_stdlib_extern]: rejected unsupported stdlib extern 'sdr_sys_stdin_read'"
 PASS=$((PASS + 1))
 
-cat > "$TMP_DIR/t44_bad_extern_type.gsa" << 'EOF'
+cat > "$TMP_DIR/t44_bad_extern_type.sdr" << 'EOF'
 extern "host_ptr" def hostPtr(p: Ptr): Ptr
 use sys.ffi.allocBytes
 def main(): Void = { let _ = hostPtr(allocBytes(8)); () }
 EOF
-WGC_BAD_TY_ERR="$("$GEISHA_BIN" --target wasm-gc -o "$TMP_DIR/t44_bad_extern_type.wasm" "$TMP_DIR/t44_bad_extern_type.gsa" 2>&1 || true)"
-if "$GEISHA_BIN" --target wasm-gc -o "$TMP_DIR/t44_bad_extern_type.wasm" "$TMP_DIR/t44_bad_extern_type.gsa" >/dev/null 2>&1; then
+WGC_BAD_TY_ERR="$("$SIDRA_BIN" --target wasm-gc -o "$TMP_DIR/t44_bad_extern_type.wasm" "$TMP_DIR/t44_bad_extern_type.sdr" 2>&1 || true)"
+if "$SIDRA_BIN" --target wasm-gc -o "$TMP_DIR/t44_bad_extern_type.wasm" "$TMP_DIR/t44_bad_extern_type.sdr" >/dev/null 2>&1; then
     echo "FAIL [wasmgc_reject_unsupported_extern_type]: expected Ptr host extern to fail compilation" >&2
     exit 1
 fi
@@ -7143,13 +7143,13 @@ fi
 echo "PASS [wasmgc_reject_unsupported_extern_type]: rejected unsupported Ptr parameter in WasmGC host extern"
 PASS=$((PASS + 1))
 
-cat > "$TMP_DIR/t44_bad_extern_conflict.gsa" << 'EOF'
+cat > "$TMP_DIR/t44_bad_extern_conflict.sdr" << 'EOF'
 extern "dup_host" def dupA(x: Int): Int
 extern "dup_host" def dupB(x: Float): Float
 def main(): Void = { let _ = dupA(1); let _ = dupB(1.0); () }
 EOF
-WGC_CONF_ERR="$("$GEISHA_BIN" --target wasm-gc -o "$TMP_DIR/t44_bad_extern_conflict.wasm" "$TMP_DIR/t44_bad_extern_conflict.gsa" 2>&1 || true)"
-if "$GEISHA_BIN" --target wasm-gc -o "$TMP_DIR/t44_bad_extern_conflict.wasm" "$TMP_DIR/t44_bad_extern_conflict.gsa" >/dev/null 2>&1; then
+WGC_CONF_ERR="$("$SIDRA_BIN" --target wasm-gc -o "$TMP_DIR/t44_bad_extern_conflict.wasm" "$TMP_DIR/t44_bad_extern_conflict.sdr" 2>&1 || true)"
+if "$SIDRA_BIN" --target wasm-gc -o "$TMP_DIR/t44_bad_extern_conflict.wasm" "$TMP_DIR/t44_bad_extern_conflict.sdr" >/dev/null 2>&1; then
     echo "FAIL [wasmgc_reject_conflicting_extern_sig]: expected conflicting duplicate extern link to fail" >&2
     exit 1
 fi
@@ -7163,16 +7163,16 @@ PASS=$((PASS + 1))
 # 44b2. WasmGC user custom `extern` host imports (scalars, String, MutArray/ImmArray) + std.math.{acos,atan2}
 WGC_HOST_PROJ="$TMP_DIR/t44_host_proj"
 mkdir -p "$WGC_HOST_PROJ/src"
-cat > "$WGC_HOST_PROJ/geisha.toml" << 'EOF'
+cat > "$WGC_HOST_PROJ/sidra.toml" << 'EOF'
 name = "wgc_host"
 version = "0.1.0"
-entry = "src/main.gsa"
+entry = "src/main.sdr"
 
 [target.wasm-gc]
 exports = ["runHostBridge", "runMath"]
 owns_main = true
 EOF
-cat > "$WGC_HOST_PROJ/src/main.gsa" << 'EOF'
+cat > "$WGC_HOST_PROJ/src/main.sdr" << 'EOF'
 use std.math.{acos, atan2, acosF32, atan2F32}
 
 extern "host_present" def hostPresent(
@@ -7219,7 +7219,7 @@ pub def runMath(): Int = {
 
 def main(): Void = ()
 EOF
-(cd "$WGC_HOST_PROJ" && "$ABS_GEISHA_44" build --target wasm-gc)
+(cd "$WGC_HOST_PROJ" && "$ABS_SIDRA_44" build --target wasm-gc)
 WGC_HOST_RES="$(node --input-type=module -e '
 import { pathToFileURL } from "node:url";
 const mod = await import(pathToFileURL(process.argv[1]).href);
@@ -7250,7 +7250,7 @@ console.log(out + "::" + m + "::" + (missingErr.includes("missing host import '\
 ' "$WGC_HOST_PROJ/build/wgc_host.mjs")"
 assert_eq "wasmgc_user_host_extern_and_math" "10,-20,35|3|hi+世界|2|true|Z|10.75|2.5::471::ok" "$WGC_HOST_RES"
 
-cat > "$TMP_DIR/t44_math_all.gsa" << 'EOF'
+cat > "$TMP_DIR/t44_math_all.sdr" << 'EOF'
 use std.math.{acos, atan2, acosF32, atan2F32}
 use std.str.intToStr
 def main(): Void = {
@@ -7258,26 +7258,26 @@ def main(): Void = {
     printLn(intToStr(v))
 }
 EOF
-"$GEISHA_BIN" "$TMP_DIR/t44_math_all.gsa" -o "$TMP_DIR/t44_math_native"
+"$SIDRA_BIN" "$TMP_DIR/t44_math_all.sdr" -o "$TMP_DIR/t44_math_native"
 assert_eq "math_acos_atan2_native" "471" "$("$TMP_DIR/t44_math_native")"
-"$GEISHA_BIN" --target js "$TMP_DIR/t44_math_all.gsa" -o "$TMP_DIR/t44_math.mjs"
+"$SIDRA_BIN" --target js "$TMP_DIR/t44_math_all.sdr" -o "$TMP_DIR/t44_math.mjs"
 assert_eq "math_acos_atan2_js" "471" "$(node "$TMP_DIR/t44_math.mjs")"
-assert_eq "math_acos_atan2_interp" "471" "$("$GEISHA_BIN" eval 'use std.math.{acos, atan2, acosF32, atan2F32}; floatToInt((acos(0.0) + atan2(1.0, 1.0) + f32ToFloat(acosF32(0.0f32)) + f32ToFloat(atan2F32(1.0f32, 1.0f32))) * 100.0)')"
+assert_eq "math_acos_atan2_interp" "471" "$("$SIDRA_BIN" eval 'use std.math.{acos, atan2, acosF32, atan2F32}; floatToInt((acos(0.0) + atan2(1.0, 1.0) + f32ToFloat(acosF32(0.0f32)) + f32ToFloat(atan2F32(1.0f32, 1.0f32))) * 100.0)')"
 
 # 44b3. Astra PR #125 regressions: user extern "write"/"strtod"/"toString" (no runtime hijack & hasOwnProperty),
 # __math* internal-only guard, MutArray vs ImmArray conflict, failed init rollback, and leading U+FEFF preservation.
-cat > "$TMP_DIR/t44_internal_math_reject.gsa" << 'EOF'
+cat > "$TMP_DIR/t44_internal_math_reject.sdr" << 'EOF'
 def main(): Void = { let _ = __mathAcos(0.0); () }
 EOF
-WGC_IMATH_ERR="$("$GEISHA_BIN" check "$TMP_DIR/t44_internal_math_reject.gsa" 2>&1 || true)"
-if "$GEISHA_BIN" check "$TMP_DIR/t44_internal_math_reject.gsa" >/dev/null 2>&1 || ! printf '%s\n' "$WGC_IMATH_ERR" | grep -q "internal math intrinsic"; then
+WGC_IMATH_ERR="$("$SIDRA_BIN" check "$TMP_DIR/t44_internal_math_reject.sdr" 2>&1 || true)"
+if "$SIDRA_BIN" check "$TMP_DIR/t44_internal_math_reject.sdr" >/dev/null 2>&1 || ! printf '%s\n' "$WGC_IMATH_ERR" | grep -q "internal math intrinsic"; then
     echo "FAIL [internal_math_intrinsic_rejected]: expected __mathAcos rejected in user code, got: $WGC_IMATH_ERR" >&2
     exit 1
 fi
 echo "PASS [internal_math_intrinsic_rejected]: rejected direct user call to __mathAcos"
 PASS=$((PASS + 1))
 
-cat > "$TMP_DIR/t44_mut_vs_imm_conflict.gsa" << 'EOF'
+cat > "$TMP_DIR/t44_mut_vs_imm_conflict.sdr" << 'EOF'
 extern "shared_arr" def takeMut(xs: MutArray Int): Void
 extern "shared_arr" def takeImm(xs: ImmArray Int): Void
 def main(): Void = {
@@ -7286,8 +7286,8 @@ def main(): Void = {
     takeImm(arrayFreeze(a))
 }
 EOF
-WGC_MUTIMM_ERR="$("$GEISHA_BIN" --target wasm-gc -o "$TMP_DIR/t44_mut_vs_imm_conflict.wasm" "$TMP_DIR/t44_mut_vs_imm_conflict.gsa" 2>&1 || true)"
-if "$GEISHA_BIN" --target wasm-gc -o "$TMP_DIR/t44_mut_vs_imm_conflict.wasm" "$TMP_DIR/t44_mut_vs_imm_conflict.gsa" >/dev/null 2>&1 || ! printf '%s\n' "$WGC_MUTIMM_ERR" | grep -q "conflicting signatures"; then
+WGC_MUTIMM_ERR="$("$SIDRA_BIN" --target wasm-gc -o "$TMP_DIR/t44_mut_vs_imm_conflict.wasm" "$TMP_DIR/t44_mut_vs_imm_conflict.sdr" 2>&1 || true)"
+if "$SIDRA_BIN" --target wasm-gc -o "$TMP_DIR/t44_mut_vs_imm_conflict.wasm" "$TMP_DIR/t44_mut_vs_imm_conflict.sdr" >/dev/null 2>&1 || ! printf '%s\n' "$WGC_MUTIMM_ERR" | grep -q "conflicting signatures"; then
     echo "FAIL [wasmgc_mut_vs_imm_conflict]: expected MutArray vs ImmArray same-link conflict, got: $WGC_MUTIMM_ERR" >&2
     exit 1
 fi
@@ -7296,16 +7296,16 @@ PASS=$((PASS + 1))
 
 WGC_A1_PROJ="$TMP_DIR/t44_astra_r1"
 mkdir -p "$WGC_A1_PROJ/src"
-cat > "$WGC_A1_PROJ/geisha.toml" << 'EOF'
+cat > "$WGC_A1_PROJ/sidra.toml" << 'EOF'
 name = "wgc_a1"
 version = "0.1.0"
-entry = "src/main.gsa"
+entry = "src/main.sdr"
 
 [target.wasm-gc]
 exports = ["runWriteAndStrtod", "callToString", "callProto", "getBootVal", "checkBom"]
 owns_main = true
 EOF
-cat > "$WGC_A1_PROJ/src/main.gsa" << 'EOF'
+cat > "$WGC_A1_PROJ/src/main.sdr" << 'EOF'
 extern "write" def customWrite(x: Int): Int
 extern "strtod" def customStrtod(s: String): Float
 extern "toString" def hostToString(): String
@@ -7325,7 +7325,7 @@ pub def checkBom(s: String): String = {
 }
 def main(): Void = ()
 EOF
-(cd "$WGC_A1_PROJ" && "$ABS_GEISHA_44" build --target wasm-gc)
+(cd "$WGC_A1_PROJ" && "$ABS_SIDRA_44" build --target wasm-gc)
 WGC_A1_RES="$(node --input-type=module -e '
 import { pathToFileURL } from "node:url";
 const mod = await import(pathToFileURL(process.argv[1]).href);
@@ -7367,8 +7367,8 @@ console.log(`${sum}|${strtodCalls}|${protoErr.includes("missing host import '\''
 assert_eq "wasmgc_astra_r1_regressions" "1041|1|true|proto:ok|feff|true|first-ok" "$WGC_A1_RES"
 
 # 44c. WasmGC edge regressions: ptrOffset64/scopedPtrOffset64 overflow trap, raw fd_write UTF-8 byte preservation, reserved export collision diag, and #/% output filenames
-cat > "$TMP_DIR/t44_edge.gsa" << 'EOF'
-extern "gs_sys_fd_write" def raw_write(fd: Int32, buf: String, n: Int64): Int64
+cat > "$TMP_DIR/t44_edge.sdr" << 'EOF'
+extern "sdr_sys_fd_write" def raw_write(fd: Int32, buf: String, n: Int64): Int64
 
 pub def testOffset64Valid(): Int = {
     let p = ptrAllocBytes(16);
@@ -7396,7 +7396,7 @@ pub def writeHalfUtf8(): Int64 = raw_write(1i32, "é", intToI64(1))
 
 def main(): Void = ()
 EOF
-"$GEISHA_BIN" --target wasm-gc -o "$TMP_DIR/test#output%20.wasm" "$TMP_DIR/t44_edge.gsa"
+"$SIDRA_BIN" --target wasm-gc -o "$TMP_DIR/test#output%20.wasm" "$TMP_DIR/t44_edge.sdr"
 WGC_EDGE_RES="$(node --input-type=module -e '
 import { pathToFileURL } from "node:url";
 const { testOffset64Valid, testPtrOffset64Overflow, testScopedOffset64Overflow } = await import(pathToFileURL(process.argv[1]).href);
@@ -7415,33 +7415,33 @@ if (rc !== 1n) { process.stderr.write("BAD_RC=" + rc); process.exit(1); }
 ' "$TMP_DIR/test#output%20.mjs" | od -An -tx1 | tr -d ' \n')"
 assert_eq "wasmgc_fd_write_raw_utf8_byte" "c3" "$WGC_RAW_BYTE_RES"
 
-cat > "$TMP_DIR/t44_bad_exp1.gsa" << 'EOF'
-pub def __geisha_init(): Int = 1
+cat > "$TMP_DIR/t44_bad_exp1.sdr" << 'EOF'
+pub def __sidra_init(): Int = 1
 def main(): Void = ()
 EOF
-if "$GEISHA_BIN" --target wasm-gc -o "$TMP_DIR/t44_bad_exp1.wasm" "$TMP_DIR/t44_bad_exp1.gsa" >/dev/null 2>&1; then
-    echo "FAIL [wasmgc_reject_reserved_export_init]: expected reserved export '__geisha_init' to fail" >&2
+if "$SIDRA_BIN" --target wasm-gc -o "$TMP_DIR/t44_bad_exp1.wasm" "$TMP_DIR/t44_bad_exp1.sdr" >/dev/null 2>&1; then
+    echo "FAIL [wasmgc_reject_reserved_export_init]: expected reserved export '__sidra_init' to fail" >&2
     exit 1
 fi
-cat > "$TMP_DIR/t44_bad_exp2.gsa" << 'EOF'
+cat > "$TMP_DIR/t44_bad_exp2.sdr" << 'EOF'
 pub def instantiate(): Int = 1
 def main(): Void = ()
 EOF
-if "$GEISHA_BIN" --target wasm-gc -o "$TMP_DIR/t44_bad_exp2.wasm" "$TMP_DIR/t44_bad_exp2.gsa" >/dev/null 2>&1; then
+if "$SIDRA_BIN" --target wasm-gc -o "$TMP_DIR/t44_bad_exp2.wasm" "$TMP_DIR/t44_bad_exp2.sdr" >/dev/null 2>&1; then
     echo "FAIL [wasmgc_reject_reserved_export_inst]: expected reserved export 'instantiate' to fail" >&2
     exit 1
 fi
-echo "PASS [wasmgc_reject_reserved_exports]: rejected reserved exports '__geisha_init' and 'instantiate'"
+echo "PASS [wasmgc_reject_reserved_exports]: rejected reserved exports '__sidra_init' and 'instantiate'"
 PASS=$((PASS + 1))
 
-cat > "$TMP_DIR/t44_alias_exp.gsa" << 'EOF'
+cat > "$TMP_DIR/t44_alias_exp.sdr" << 'EOF'
 pub def default(): Int = 101
-pub def _gs_exp(): Int = 202
+pub def _sdr_exp(): Int = 202
 pub def URL(s: String): String = "url:" + s
 pub extern "feature-v2" def feature(): Int = 9
 def main(): Void = ()
 EOF
-"$GEISHA_BIN" --target wasm-gc -o "$TMP_DIR/t44_alias_exp.wasm" "$TMP_DIR/t44_alias_exp.gsa"
+"$SIDRA_BIN" --target wasm-gc -o "$TMP_DIR/t44_alias_exp.wasm" "$TMP_DIR/t44_alias_exp.sdr"
 if [ ! -f "$TMP_DIR/t44_alias_exp.d.mts" ] || [ ! -f "$TMP_DIR/t44_alias_exp.d.ts" ]; then
     echo "FAIL [wasmgc_dmts_missing]: expected both .d.mts and .d.ts outputs" >&2
     exit 1
@@ -7449,7 +7449,7 @@ fi
 WGC_ALIAS_RES="$(node --input-type=module -e '
 import { pathToFileURL } from "node:url";
 const m = await import(pathToFileURL(process.argv[1]).href);
-console.log(m.default() + "|" + m._gs_exp() + "|" + m.URL("ok") + "|" + m["feature-v2"]());
+console.log(m.default() + "|" + m._sdr_exp() + "|" + m.URL("ok") + "|" + m["feature-v2"]());
 ' "$TMP_DIR/t44_alias_exp.mjs")"
 assert_eq "wasmgc_esm_alias_exports" "101|202|url:ok|9" "$WGC_ALIAS_RES"
 fi
@@ -7496,7 +7496,7 @@ while time.monotonic() < deadline:
 sys.exit(1)
 PYEOF
 
-cat > "$TMP_DIR/t45_utf8_and_group.gsa" << 'EOF'
+cat > "$TMP_DIR/t45_utf8_and_group.sdr" << 'EOF'
 use std.option.{Option, Some, None}
 use std.result.{Result, Ok, Err}
 use std.path.pathJoin
@@ -7541,8 +7541,8 @@ def runChecks(): Result String String = {
     let dir = argAt(1);
     let utf8Arg = argAt(2);
     let waitHelper = argAt(3);
-    let envOk = match getEnv("GS_UTF8_TEST") {
-        Some(v) -> v == "你好Geisha",
+    let envOk = match getEnv("SDR_UTF8_TEST") {
+        Some(v) -> v == "你好Sidra",
         None -> false,
     };
     let argOk = utf8Arg == "参数_λ";
@@ -7564,7 +7564,7 @@ def runChecks(): Result String String = {
     // waits for readyFile, writes leaderPidFile, and exits naturally with code 7.
     // After confirming leader exited, childSignal MUST return Ok(()) and kill the
     // surviving grandchild BEFORE childWait (not via childWait's KILL_ON_JOB_CLOSE)!
-    let pyBin = match getEnv("GEISHA_TEST_PYTHON") {
+    let pyBin = match getEnv("SIDRA_TEST_PYTHON") {
         Some(p) if (strLen(p) > 0) -> p,
         _ -> "python3",
     };
@@ -7609,17 +7609,17 @@ def main(): Void = match runChecks() {
 }
 EOF
 mkdir -p "$TMP_DIR/t45_work"
-"$GEISHA_BIN" -o "$TMP_DIR/t45_utf8_and_group$EXE_EXT" "$TMP_DIR/t45_utf8_and_group.gsa"
-assert_eq "utf8_paths_argv_env_and_own_group_signal" "1|1|1|1|1" "$(GS_UTF8_TEST="你好Geisha" "$TMP_DIR/t45_utf8_and_group$EXE_EXT" "$TMP_DIR/t45_work" "参数_λ" "$TMP_DIR/t45_proc_wait.py")"
+"$SIDRA_BIN" -o "$TMP_DIR/t45_utf8_and_group$EXE_EXT" "$TMP_DIR/t45_utf8_and_group.sdr"
+assert_eq "utf8_paths_argv_env_and_own_group_signal" "1|1|1|1|1" "$(SDR_UTF8_TEST="你好Sidra" "$TMP_DIR/t45_utf8_and_group$EXE_EXT" "$TMP_DIR/t45_work" "参数_λ" "$TMP_DIR/t45_proc_wait.py")"
 
-# 46. Static Documentation Site Generator (`geisha doc --html/--out/--json`) & Doctest (`geisha test --doc`)
+# 46. Static Documentation Site Generator (`sidra doc --html/--out/--json`) & Doctest (`sidra test --doc`)
 T44_PROJ="$TMP_DIR/t44_doc_proj"
 mkdir -p "$T44_PROJ/src"
-cat > "$T44_PROJ/geisha.toml" << 'EOF'
+cat > "$T44_PROJ/sidra.toml" << 'EOF'
 name = "docdemo"
 version = "2.4.0"
 EOF
-cat > "$T44_PROJ/src/types.gsa" << 'EOF'
+cat > "$T44_PROJ/src/types.sdr" << 'EOF'
 /// Core geometry types for docdemo.
 
 /// A 2D integer point.
@@ -7631,21 +7631,21 @@ pub data Point {
 /// Pair type alias.
 pub type IntPair = (Int, Int)
 EOF
-cat > "$T44_PROJ/src/math.gsa" << 'EOF'
+cat > "$T44_PROJ/src/math.sdr" << 'EOF'
 /// Arithmetic helpers for docdemo.
 
 use types.Point
 
 /// Adds two integers.
 ///
-/// ```geisha
+/// ```sidra
 /// use docdemo.math.add
 /// use std.str.intToStr
 /// printLn(intToStr(add(4, 5)))
 /// // expect: 9
 /// ```
 ///
-/// Default unlabeled fence also runs as a Geisha doctest:
+/// Default unlabeled fence also runs as a Sidra doctest:
 /// ```
 /// use docdemo.math.add
 /// use sys.proc.exit
@@ -7655,123 +7655,123 @@ pub def add(a: Int, b: Int): Int = a + b
 
 /// Builds a `Point` and demonstrates `no_run`, `compile_fail`, and `ignore`.
 ///
-/// ```geisha,no_run
+/// ```sidra,no_run
 /// use docdemo.math.mkPoint
 /// use sys.proc.exit
 /// let _ = mkPoint(1, 2);
 /// exit(99)
 /// ```
 ///
-/// ```geisha,compile_fail
+/// ```sidra,compile_fail
 /// use docdemo.math.add
 /// let _: Int = add(1, "bad");
 /// ()
 /// ```
 ///
-/// ```geisha,ignore
+/// ```sidra,ignore
 /// intentionally invalid syntax @@@
 /// ```
 pub def mkPoint(x: Int, y: Int): Point = Point { x: x, y: y }
 EOF
 
 # 44a: Static HTML site generation (`--out` + `--json`) + default `build/doc` (`--html`)
-T44_GEISHA_BIN="$(cd "$(dirname "$GEISHA_BIN")" && pwd)/$(basename "$GEISHA_BIN")"
-T44_GEISHA_RT="$(cd "$(dirname "$GEISHA_RUNTIME")" && pwd)/$(basename "$GEISHA_RUNTIME")"
+T44_SIDRA_BIN="$(cd "$(dirname "$SIDRA_BIN")" && pwd)/$(basename "$SIDRA_BIN")"
+T44_SIDRA_RT="$(cd "$(dirname "$SIDRA_RUNTIME")" && pwd)/$(basename "$SIDRA_RUNTIME")"
 T44_SITE="$TMP_DIR/t44_site_out"
-(cd "$T44_PROJ" && "$T44_GEISHA_BIN" doc --out "$T44_SITE" --json) >/dev/null
+(cd "$T44_PROJ" && "$T44_SIDRA_BIN" doc --out "$T44_SITE" --json) >/dev/null
 for f in index.html style.css app.js search-index.json search-index.js doc.json modules/docdemo.math.html modules/docdemo.types.html modules/std.str.html src/docdemo.math.html; do
     if [ ! -f "$T44_SITE/$f" ]; then
-        echo "FAIL [geisha_doc_site_files]: missing generated file '$f'" >&2
+        echo "FAIL [sidra_doc_site_files]: missing generated file '$f'" >&2
         exit 1
     fi
 done
 if ! grep -q "docdemo" "$T44_SITE/index.html" || ! grep -q "v2.4.0" "$T44_SITE/index.html"; then
-    echo "FAIL [geisha_doc_site_meta]: missing package name/version in index.html" >&2
+    echo "FAIL [sidra_doc_site_meta]: missing package name/version in index.html" >&2
     exit 1
 fi
 if ! grep -q 'href="docdemo.types.html#item-Point"' "$T44_SITE/modules/docdemo.math.html"; then
-    echo "FAIL [geisha_doc_cross_link]: expected cross-module type link to Point in docdemo.math.html" >&2
+    echo "FAIL [sidra_doc_cross_link]: expected cross-module type link to Point in docdemo.math.html" >&2
     exit 1
 fi
 if ! grep -q 'href="../src/docdemo.math.html#L' "$T44_SITE/modules/docdemo.math.html"; then
-    echo "FAIL [geisha_doc_src_link]: expected source line jump link in docdemo.math.html" >&2
+    echo "FAIL [sidra_doc_src_link]: expected source line jump link in docdemo.math.html" >&2
     exit 1
 fi
 if ! grep -q '"mkPoint"' "$T44_SITE/search-index.json" || ! grep -q '"std.str"' "$T44_SITE/search-index.json"; then
-    echo "FAIL [geisha_doc_search_index]: expected project + stdlib entries in search-index.json" >&2
+    echo "FAIL [sidra_doc_search_index]: expected project + stdlib entries in search-index.json" >&2
     exit 1
 fi
 if ! grep -q '"version": "2.4.0"' "$T44_SITE/doc.json"; then
-    echo "FAIL [geisha_doc_json_file]: expected version 2.4.0 in doc.json" >&2
+    echo "FAIL [sidra_doc_json_file]: expected version 2.4.0 in doc.json" >&2
     exit 1
 fi
-(cd "$T44_PROJ" && "$T44_GEISHA_BIN" doc --html --no-stdlib) >/dev/null
+(cd "$T44_PROJ" && "$T44_SIDRA_BIN" doc --html --no-stdlib) >/dev/null
 if [ ! -f "$T44_PROJ/build/doc/index.html" ]; then
-    echo "FAIL [geisha_doc_default_out]: expected default build/doc/index.html" >&2
+    echo "FAIL [sidra_doc_default_out]: expected default build/doc/index.html" >&2
     exit 1
 fi
-T44_JSON_STDOUT="$("$T44_GEISHA_BIN" doc --json "$T44_PROJ/src/types.gsa")"
+T44_JSON_STDOUT="$("$T44_SIDRA_BIN" doc --json "$T44_PROJ/src/types.sdr")"
 if ! printf '%s' "$T44_JSON_STDOUT" | grep -q '"Point"' || ! printf '%s' "$T44_JSON_STDOUT" | grep -q '"IntPair"'; then
-    echo "FAIL [geisha_doc_json_stdout]: expected Point and IntPair in --json stdout" >&2
+    echo "FAIL [sidra_doc_json_stdout]: expected Point and IntPair in --json stdout" >&2
     exit 1
 fi
-echo "PASS [geisha_doc_site]: HTML site, search index, cross-module links, source viewer & JSON export"
+echo "PASS [sidra_doc_site]: HTML site, search index, cross-module links, source viewer & JSON export"
 PASS=$((PASS + 1))
 
-# 44b: `geisha test --doc` (passing, default fence, expect stdout, no_run, compile_fail, ignore)
-T44_DT_OUT="$(cd "$T44_PROJ" && "$T44_GEISHA_BIN" test --doc --runtime "$T44_GEISHA_RT")"
+# 44b: `sidra test --doc` (passing, default fence, expect stdout, no_run, compile_fail, ignore)
+T44_DT_OUT="$(cd "$T44_PROJ" && "$T44_SIDRA_BIN" test --doc --runtime "$T44_SIDRA_RT")"
 if ! printf '%s' "$T44_DT_OUT" | grep -q "Doctest summary: 4 passed, 0 failed, 1 ignored (5 total)."; then
-    echo "FAIL [geisha_doctest_pass]: unexpected summary: $T44_DT_OUT" >&2
+    echo "FAIL [sidra_doctest_pass]: unexpected summary: $T44_DT_OUT" >&2
     exit 1
 fi
-echo "PASS [geisha_doctest_pass]: project doctests (normal, default fence, no_run, compile_fail, ignore)"
+echo "PASS [sidra_doctest_pass]: project doctests (normal, default fence, no_run, compile_fail, ignore)"
 PASS=$((PASS + 1))
 
-# 44c: `geisha test --doc` failure diagnostics (compile error line mapping, runtime exit, unexpected compile_fail pass)
-T44_BAD="$TMP_DIR/t44_bad_doctest.gsa"
+# 44c: `sidra test --doc` failure diagnostics (compile error line mapping, runtime exit, unexpected compile_fail pass)
+T44_BAD="$TMP_DIR/t44_bad_doctest.sdr"
 cat > "$T44_BAD" << 'EOF'
 /// Failing compile doctest (type error on line 5).
 ///
-/// ```geisha
+/// ```sidra
 /// let a: Int = 1;
 /// let b: Int = "wrong";
 /// ()
 /// ```
 ///
 /// Failing runtime exit doctest (fence opens on line 9).
-/// ```geisha
+/// ```sidra
 /// use sys.proc.exit
 /// exit(3)
 /// ```
 ///
 /// Unexpectedly compiling `compile_fail` doctest (fence opens on line 15).
-/// ```geisha,compile_fail
+/// ```sidra,compile_fail
 /// let ok: Int = 42;
 /// ()
 /// ```
 pub def dummy(): Int = 0
 EOF
 set +e
-T44_BAD_OUT="$("$GEISHA_BIN" test --doc --runtime "$GEISHA_RUNTIME" "$T44_BAD" 2>&1)"
+T44_BAD_OUT="$("$SIDRA_BIN" test --doc --runtime "$SIDRA_RUNTIME" "$T44_BAD" 2>&1)"
 T44_BAD_RC=$?
 set -e
 if [ "$T44_BAD_RC" -eq 0 ]; then
-    echo "FAIL [geisha_doctest_fail_rc]: expected non-zero exit code on failing doctests" >&2
+    echo "FAIL [sidra_doctest_fail_rc]: expected non-zero exit code on failing doctests" >&2
     exit 1
 fi
-if ! printf '%s' "$T44_BAD_OUT" | grep -q 't44_bad_doctest.gsa:5:1: error\[doctest\]: doctest failed to compile:'; then
-    echo "FAIL [geisha_doctest_compile_loc]: expected exact doc line 5 diag, got: $T44_BAD_OUT" >&2
+if ! printf '%s' "$T44_BAD_OUT" | grep -q 't44_bad_doctest.sdr:5:1: error\[doctest\]: doctest failed to compile:'; then
+    echo "FAIL [sidra_doctest_compile_loc]: expected exact doc line 5 diag, got: $T44_BAD_OUT" >&2
     exit 1
 fi
-if ! printf '%s' "$T44_BAD_OUT" | grep -q 't44_bad_doctest.gsa:10:1: error\[doctest\]: doctest exited with non-zero status 3'; then
-    echo "FAIL [geisha_doctest_runtime_loc]: expected runtime failure diag at line 10, got: $T44_BAD_OUT" >&2
+if ! printf '%s' "$T44_BAD_OUT" | grep -q 't44_bad_doctest.sdr:10:1: error\[doctest\]: doctest exited with non-zero status 3'; then
+    echo "FAIL [sidra_doctest_runtime_loc]: expected runtime failure diag at line 10, got: $T44_BAD_OUT" >&2
     exit 1
 fi
-if ! printf '%s' "$T44_BAD_OUT" | grep -q 't44_bad_doctest.gsa:16:1: error\[doctest\]: doctest marked `compile_fail` unexpectedly passed type/semantic check'; then
-    echo "FAIL [geisha_doctest_cf_loc]: expected compile_fail failure diag at line 16, got: $T44_BAD_OUT" >&2
+if ! printf '%s' "$T44_BAD_OUT" | grep -q 't44_bad_doctest.sdr:16:1: error\[doctest\]: doctest marked `compile_fail` unexpectedly passed type/semantic check'; then
+    echo "FAIL [sidra_doctest_cf_loc]: expected compile_fail failure diag at line 16, got: $T44_BAD_OUT" >&2
     exit 1
 fi
-echo "PASS [geisha_doctest_fail_diag]: precise diag file:line:col reporting on compile/runtime/compile_fail failures"
+echo "PASS [sidra_doctest_fail_diag]: precise diag file:line:col reporting on compile/runtime/compile_fail failures"
 PASS=$((PASS + 1))
 
 # 44d: Regression tests from review:
@@ -7780,15 +7780,15 @@ PASS=$((PASS + 1))
 #   3) symlinked directories/files must NOT be traversed out of project tree
 #   4) colliding type names (`alpha.Marker` vs `beta.Marker`) resolve by lexical/import scope
 #   5) removing a module or dropping `--json` cleans stale generated artifacts via manifest
-T44_CF_CC="$TMP_DIR/t44_cf_cc.gsa"
+T44_CF_CC="$TMP_DIR/t44_cf_cc.sdr"
 cat > "$T44_CF_CC" << 'EOF'
-/// ```geisha,compile_fail
+/// ```sidra,compile_fail
 /// printLn("valid code")
 /// ```
 pub def ok(): Int = 1
 EOF
 set +e
-T44_CF_CC_OUT="$(CC=false "$T44_GEISHA_BIN" test --doc --runtime "$T44_GEISHA_RT" "$T44_CF_CC" 2>&1)"
+T44_CF_CC_OUT="$(CC=false "$T44_SIDRA_BIN" test --doc --runtime "$T44_SIDRA_RT" "$T44_CF_CC" 2>&1)"
 T44_CF_CC_RC=$?
 set -e
 if [ "$T44_CF_CC_RC" -eq 0 ] || ! printf '%s' "$T44_CF_CC_OUT" | grep -q 'unexpectedly passed type/semantic check'; then
@@ -7796,28 +7796,28 @@ if [ "$T44_CF_CC_RC" -eq 0 ] || ! printf '%s' "$T44_CF_CC_OUT" | grep -q 'unexpe
     exit 1
 fi
 
-T44_FAKE="$TMP_DIR/t44_fake_doc.gsa"
+T44_FAKE="$TMP_DIR/t44_fake_doc.sdr"
 cat > "$T44_FAKE" << 'EOF'
 /*
-/// ```geisha
+/// ```sidra
 /// use sys.proc.exit
 /// exit(77)
 /// ```
 */
 pub def fakeStr(): String = "
-/// ```geisha
+/// ```sidra
 /// use sys.proc.exit
 /// exit(88)
 /// ```
 "
 /// Real doctest that passes.
-/// ```geisha
+/// ```sidra
 /// let x: Int = 1 + 1;
 /// ()
 /// ```
 pub def realFn(): Int = 2
 EOF
-T44_FAKE_OUT="$("$T44_GEISHA_BIN" test --doc --runtime "$T44_GEISHA_RT" "$T44_FAKE")"
+T44_FAKE_OUT="$("$T44_SIDRA_BIN" test --doc --runtime "$T44_SIDRA_RT" "$T44_FAKE")"
 if ! printf '%s' "$T44_FAKE_OUT" | grep -q "Doctest summary: 1 passed, 0 failed, 0 ignored (1 total)."; then
     echo "FAIL [doctest_ignore_block_comment_and_string]: expected exactly 1 real doctest, got: $T44_FAKE_OUT" >&2
     exit 1
@@ -7825,8 +7825,8 @@ fi
 
 T44_OUTSIDE="$TMP_DIR/t44_outside"
 mkdir -p "$T44_OUTSIDE"
-cat > "$T44_OUTSIDE/escape.gsa" << 'EOF'
-/// ```geisha
+cat > "$T44_OUTSIDE/escape.sdr" << 'EOF'
+/// ```sidra
 /// use sys.proc.exit
 /// exit(99)
 /// ```
@@ -7834,26 +7834,26 @@ pub def escaped(): Int = 1
 EOF
 T44_SYM_PROJ="$TMP_DIR/t44_sym_proj"
 mkdir -p "$T44_SYM_PROJ/src"
-cat > "$T44_SYM_PROJ/geisha.toml" << 'EOF'
+cat > "$T44_SYM_PROJ/sidra.toml" << 'EOF'
 name = "symproj"
 version = "0.1.0"
 EOF
-cat > "$T44_SYM_PROJ/src/alpha.gsa" << 'EOF'
+cat > "$T44_SYM_PROJ/src/alpha.sdr" << 'EOF'
 /// Alpha marker.
 pub data Marker { a: Int }
 pub def mkAlpha(): Marker = Marker { a: 1 }
 EOF
-cat > "$T44_SYM_PROJ/src/beta.gsa" << 'EOF'
+cat > "$T44_SYM_PROJ/src/beta.sdr" << 'EOF'
 /// Beta marker.
 pub data Marker { b: Int }
 pub def mkBeta(): Marker = Marker { b: 2 }
 EOF
-cat > "$T44_SYM_PROJ/src/gamma.gsa" << 'EOF'
+cat > "$T44_SYM_PROJ/src/gamma.sdr" << 'EOF'
 use beta.Marker
 /// Uses beta.Marker explicitly.
 pub def takeBeta(m: Marker): Marker = m
 EOF
-cat > "$T44_SYM_PROJ/src/nested.gsa" << 'EOF'
+cat > "$T44_SYM_PROJ/src/nested.sdr" << 'EOF'
 use alpha.Marker
 /// Uses alpha.Marker.
 pub def takeParent(m: Marker): Marker = m
@@ -7866,16 +7866,16 @@ if [ "$T44_IS_WIN" -eq 1 ]; then
     cmd //c mklink //J "$(cygpath -w "$T44_SYM_PROJ/src/linked_dir")" "$(cygpath -w "$T44_OUTSIDE")" >/dev/null
 else
     ln -s "$T44_OUTSIDE" "$T44_SYM_PROJ/src/linked_dir"
-    ln -s "$T44_OUTSIDE/escape.gsa" "$T44_SYM_PROJ/src/linked_file.gsa"
+    ln -s "$T44_OUTSIDE/escape.sdr" "$T44_SYM_PROJ/src/linked_file.sdr"
 fi
 
-T44_SYM_DT="$(cd "$T44_SYM_PROJ" && "$T44_GEISHA_BIN" test --doc --runtime "$T44_GEISHA_RT")"
+T44_SYM_DT="$(cd "$T44_SYM_PROJ" && "$T44_SIDRA_BIN" test --doc --runtime "$T44_SIDRA_RT")"
 if ! printf '%s' "$T44_SYM_DT" | grep -q "Doctest summary: 0 passed, 0 failed, 0 ignored (0 total)."; then
     echo "FAIL [doctest_no_symlink_escape]: symlinked file/dir was traversed: $T44_SYM_DT" >&2
     exit 1
 fi
 set +e
-(cd "$T44_SYM_PROJ" && "$T44_GEISHA_BIN" test --doc --runtime "$T44_GEISHA_RT" linked_dir.escape) >/dev/null 2>&1
+(cd "$T44_SYM_PROJ" && "$T44_SIDRA_BIN" test --doc --runtime "$T44_SIDRA_RT" linked_dir.escape) >/dev/null 2>&1
 T44_SYM_MOD_RC=$?
 set -e
 if [ "$T44_SYM_MOD_RC" -eq 0 ]; then
@@ -7884,7 +7884,7 @@ if [ "$T44_SYM_MOD_RC" -eq 0 ]; then
 fi
 
 T44_SCOPED_SITE="$TMP_DIR/t44_scoped_site"
-(cd "$T44_SYM_PROJ" && "$T44_GEISHA_BIN" doc --out "$T44_SCOPED_SITE" --json --no-stdlib) >/dev/null
+(cd "$T44_SYM_PROJ" && "$T44_SIDRA_BIN" doc --out "$T44_SCOPED_SITE" --json --no-stdlib) >/dev/null
 if [ -f "$T44_SCOPED_SITE/modules/symproj.linked_file.html" ] || [ -f "$T44_SCOPED_SITE/modules/symproj.linked_dir.escape.html" ]; then
     echo "FAIL [doc_no_symlink_escape]: symlinked modules must not be indexed" >&2
     exit 1
@@ -7920,7 +7920,7 @@ else
     ln -s "$T44_OUTSIDE" "$T44_SYM_OUT/modules"
 fi
 set +e
-(cd "$T44_SYM_PROJ" && "$T44_GEISHA_BIN" doc --out "$T44_SYM_OUT" --no-stdlib) >/dev/null 2>&1
+(cd "$T44_SYM_PROJ" && "$T44_SIDRA_BIN" doc --out "$T44_SYM_OUT" --no-stdlib) >/dev/null 2>&1
 T44_SYM_OUT_RC=$?
 set -e
 if [ "$T44_SYM_OUT_RC" -eq 0 ]; then
@@ -7928,16 +7928,16 @@ if [ "$T44_SYM_OUT_RC" -eq 0 ]; then
     exit 1
 fi
 
-# Delete gamma.gsa and drop --json; verify cleanup failure on both 0555 and 000 (EACCES) retains manifest entry, then succeeds when writable
-rm -f "$T44_SYM_PROJ/src/gamma.gsa"
+# Delete gamma.sdr and drop --json; verify cleanup failure on both 0555 and 000 (EACCES) retains manifest entry, then succeeds when writable
+rm -f "$T44_SYM_PROJ/src/gamma.sdr"
 if [ "$T44_IS_WIN" -eq 0 ] && [ "$(id -u)" -ne 0 ]; then
     chmod 555 "$T44_SCOPED_SITE/modules"
     set +e
-    (cd "$T44_SYM_PROJ" && "$T44_GEISHA_BIN" doc --out "$T44_SCOPED_SITE" --no-stdlib) >/dev/null 2>&1
+    (cd "$T44_SYM_PROJ" && "$T44_SIDRA_BIN" doc --out "$T44_SCOPED_SITE" --no-stdlib) >/dev/null 2>&1
     T44_RO_RC=$?
     set -e
     chmod 755 "$T44_SCOPED_SITE/modules"
-    if [ "$T44_RO_RC" -eq 0 ] || ! grep -q 'modules/symproj.gamma.html' "$T44_SCOPED_SITE/.geisha-doc-manifest"; then
+    if [ "$T44_RO_RC" -eq 0 ] || ! grep -q 'modules/symproj.gamma.html' "$T44_SCOPED_SITE/.sidra-doc-manifest"; then
         echo "FAIL [doc_stale_cleanup_0555]: 0555 modules dir must fail and retain manifest entry" >&2
         exit 1
     fi
@@ -7945,47 +7945,47 @@ if [ "$T44_IS_WIN" -eq 0 ] && [ "$(id -u)" -ne 0 ]; then
     # Also exercise 000 (EACCES) directly during stale cleanup with an empty project
     T44_EMPTY_PROJ="$TMP_DIR/t44_empty_proj"
     mkdir -p "$T44_EMPTY_PROJ/src"
-    cat > "$T44_EMPTY_PROJ/geisha.toml" << 'EOF'
+    cat > "$T44_EMPTY_PROJ/sidra.toml" << 'EOF'
 name = "emptyproj"
 version = "0.1.0"
 EOF
     chmod 000 "$T44_SCOPED_SITE/modules"
     set +e
-    (cd "$T44_EMPTY_PROJ" && "$T44_GEISHA_BIN" doc --out "$T44_SCOPED_SITE" --no-stdlib) >/dev/null 2>&1
+    (cd "$T44_EMPTY_PROJ" && "$T44_SIDRA_BIN" doc --out "$T44_SCOPED_SITE" --no-stdlib) >/dev/null 2>&1
     T44_000_RC=$?
     set -e
     chmod 755 "$T44_SCOPED_SITE/modules"
-    if [ "$T44_000_RC" -eq 0 ] || ! grep -q 'modules/symproj.gamma.html' "$T44_SCOPED_SITE/.geisha-doc-manifest"; then
+    if [ "$T44_000_RC" -eq 0 ] || ! grep -q 'modules/symproj.gamma.html' "$T44_SCOPED_SITE/.sidra-doc-manifest"; then
         echo "FAIL [doc_stale_cleanup_000]: 000 (EACCES) modules dir must fail and retain manifest entry" >&2
         exit 1
     fi
 fi
-(cd "$T44_SYM_PROJ" && "$T44_GEISHA_BIN" doc --out "$T44_SCOPED_SITE" --no-stdlib) >/dev/null
+(cd "$T44_SYM_PROJ" && "$T44_SIDRA_BIN" doc --out "$T44_SCOPED_SITE" --no-stdlib) >/dev/null
 if [ -f "$T44_SCOPED_SITE/modules/symproj.gamma.html" ] || [ -f "$T44_SCOPED_SITE/src/symproj.gamma.html" ] || [ -f "$T44_SCOPED_SITE/doc.json" ]; then
     echo "FAIL [doc_stale_cleanup]: stale modules/src/doc.json were not cleaned on regeneration" >&2
     exit 1
 fi
 
-# Case-only rename (`reader.gsa` -> `Reader.gsa`) on case-insensitive filesystems must keep new pages,
-# and unreadable `.geisha-doc-manifest` (000) must fail without clobbering the manifest.
+# Case-only rename (`reader.sdr` -> `Reader.sdr`) on case-insensitive filesystems must keep new pages,
+# and unreadable `.sidra-doc-manifest` (000) must fail without clobbering the manifest.
 T44_CASE_PROJ="$TMP_DIR/t44_case_proj"
 T44_CASE_SITE="$TMP_DIR/t44_case_site"
 mkdir -p "$T44_CASE_PROJ/src"
-cat > "$T44_CASE_PROJ/geisha.toml" << 'EOF'
+cat > "$T44_CASE_PROJ/sidra.toml" << 'EOF'
 name = "caseproj"
 version = "0.1.0"
 EOF
-cat > "$T44_CASE_PROJ/src/reader.gsa" << 'EOF'
+cat > "$T44_CASE_PROJ/src/reader.sdr" << 'EOF'
 /// Lowercase reader module.
 pub def oldApi(): Int = 1
 EOF
-(cd "$T44_CASE_PROJ" && "$T44_GEISHA_BIN" doc --out "$T44_CASE_SITE" --no-stdlib) >/dev/null
-rm -f "$T44_CASE_PROJ/src/reader.gsa"
-cat > "$T44_CASE_PROJ/src/Reader.gsa" << 'EOF'
+(cd "$T44_CASE_PROJ" && "$T44_SIDRA_BIN" doc --out "$T44_CASE_SITE" --no-stdlib) >/dev/null
+rm -f "$T44_CASE_PROJ/src/reader.sdr"
+cat > "$T44_CASE_PROJ/src/Reader.sdr" << 'EOF'
 /// Uppercase Reader module.
 pub def newApi(): Int = 2
 EOF
-(cd "$T44_CASE_PROJ" && "$T44_GEISHA_BIN" doc --out "$T44_CASE_SITE" --no-stdlib) >/dev/null
+(cd "$T44_CASE_PROJ" && "$T44_SIDRA_BIN" doc --out "$T44_CASE_SITE" --no-stdlib) >/dev/null
 if [ ! -f "$T44_CASE_SITE/modules/caseproj.Reader.html" ] || [ ! -f "$T44_CASE_SITE/src/caseproj.Reader.html" ]; then
     echo "FAIL [doc_case_rename]: expected modules/caseproj.Reader.html and src/caseproj.Reader.html after case rename" >&2
     exit 1
@@ -8004,11 +8004,11 @@ while IFS= read -r rel_entry; do
         echo "FAIL [doc_case_rename_manifest]: manifest entry '$rel_entry' missing on disk" >&2
         exit 1
     fi
-done < "$T44_CASE_SITE/.geisha-doc-manifest"
+done < "$T44_CASE_SITE/.sidra-doc-manifest"
 if [ "$T44_IS_WIN" -eq 0 ] && [ "$(id -u)" -ne 0 ]; then
     # Deep symlinked intermediate outDir component and symlinked target file must be rejected
     set +e
-    (cd "$T44_CASE_PROJ" && "$T44_GEISHA_BIN" doc --out "$T44_SYM_OUT/modules/deep/sub" --no-stdlib) >/dev/null 2>&1
+    (cd "$T44_CASE_PROJ" && "$T44_SIDRA_BIN" doc --out "$T44_SYM_OUT/modules/deep/sub" --no-stdlib) >/dev/null 2>&1
     T44_DEEP_SYM_RC=$?
     set -e
     if [ "$T44_DEEP_SYM_RC" -eq 0 ]; then
@@ -8017,31 +8017,31 @@ if [ "$T44_IS_WIN" -eq 0 ] && [ "$(id -u)" -ne 0 ]; then
     fi
     T44_FILE_SYM_OUT="$TMP_DIR/t44_file_sym_out"
     mkdir -p "$T44_FILE_SYM_OUT"
-    ln -s "$T44_OUTSIDE/escape.gsa" "$T44_FILE_SYM_OUT/index.html"
+    ln -s "$T44_OUTSIDE/escape.sdr" "$T44_FILE_SYM_OUT/index.html"
     set +e
-    (cd "$T44_CASE_PROJ" && "$T44_GEISHA_BIN" doc --out "$T44_FILE_SYM_OUT" --no-stdlib) >/dev/null 2>&1
+    (cd "$T44_CASE_PROJ" && "$T44_SIDRA_BIN" doc --out "$T44_FILE_SYM_OUT" --no-stdlib) >/dev/null 2>&1
     T44_FILE_SYM_RC=$?
     set -e
     if [ "$T44_FILE_SYM_RC" -eq 0 ]; then
         echo "FAIL [doc_refuse_symlink_target_file]: symlinked target file index.html must not be overwritten" >&2
         exit 1
     fi
-    chmod 000 "$T44_CASE_SITE/.geisha-doc-manifest"
+    chmod 000 "$T44_CASE_SITE/.sidra-doc-manifest"
     set +e
-    (cd "$T44_CASE_PROJ" && "$T44_GEISHA_BIN" doc --out "$T44_CASE_SITE" --no-stdlib) >/dev/null 2>&1
+    (cd "$T44_CASE_PROJ" && "$T44_SIDRA_BIN" doc --out "$T44_CASE_SITE" --no-stdlib) >/dev/null 2>&1
     T44_MF_RC=$?
     set -e
-    chmod 644 "$T44_CASE_SITE/.geisha-doc-manifest"
+    chmod 644 "$T44_CASE_SITE/.sidra-doc-manifest"
     if [ "$T44_MF_RC" -eq 0 ]; then
-        echo "FAIL [doc_unreadable_manifest]: unreadable .geisha-doc-manifest must abort with error" >&2
+        echo "FAIL [doc_unreadable_manifest]: unreadable .sidra-doc-manifest must abort with error" >&2
         exit 1
     fi
 
-    # Write failure (read-only app.js) after renaming Reader.gsa -> writer.gsa must NOT delete old Reader pages
-    mv "$T44_CASE_PROJ/src/Reader.gsa" "$T44_CASE_PROJ/src/writer.gsa"
+    # Write failure (read-only app.js) after renaming Reader.sdr -> writer.sdr must NOT delete old Reader pages
+    mv "$T44_CASE_PROJ/src/Reader.sdr" "$T44_CASE_PROJ/src/writer.sdr"
     chmod 444 "$T44_CASE_SITE/app.js"
     set +e
-    (cd "$T44_CASE_PROJ" && "$T44_GEISHA_BIN" doc --out "$T44_CASE_SITE" --no-stdlib) >/dev/null 2>&1
+    (cd "$T44_CASE_PROJ" && "$T44_SIDRA_BIN" doc --out "$T44_CASE_SITE" --no-stdlib) >/dev/null 2>&1
     T44_APP_RO_RC=$?
     set -e
     chmod 644 "$T44_CASE_SITE/app.js"
@@ -8049,20 +8049,20 @@ if [ "$T44_IS_WIN" -eq 0 ] && [ "$(id -u)" -ne 0 ]; then
         echo "FAIL [doc_write_fail_preserves_old_site]: failed write must not delete previous site pages" >&2
         exit 1
     fi
-    (cd "$T44_CASE_PROJ" && "$T44_GEISHA_BIN" doc --out "$T44_CASE_SITE" --no-stdlib) >/dev/null
+    (cd "$T44_CASE_PROJ" && "$T44_SIDRA_BIN" doc --out "$T44_CASE_SITE" --no-stdlib) >/dev/null
     if [ -f "$T44_CASE_SITE/modules/caseproj.Reader.html" ] || [ ! -f "$T44_CASE_SITE/modules/caseproj.writer.html" ]; then
         echo "FAIL [doc_post_write_cleanup]: expected Reader.html cleaned and writer.html created after recovery" >&2
         exit 1
     fi
 
     # Module page write failure must NOT update `index.html` with dead links
-    cat > "$T44_CASE_PROJ/src/blocked.gsa" << 'EOF'
+    cat > "$T44_CASE_PROJ/src/blocked.sdr" << 'EOF'
 pub def blockedFn(): Int = 3
 EOF
     printf 'locked' > "$T44_CASE_SITE/modules/caseproj.blocked.html"
     chmod 444 "$T44_CASE_SITE/modules/caseproj.blocked.html"
     set +e
-    (cd "$T44_CASE_PROJ" && "$T44_GEISHA_BIN" doc --out "$T44_CASE_SITE" --no-stdlib) >/dev/null 2>&1
+    (cd "$T44_CASE_PROJ" && "$T44_SIDRA_BIN" doc --out "$T44_CASE_SITE" --no-stdlib) >/dev/null 2>&1
     T44_MOD_RO_RC=$?
     set -e
     chmod 644 "$T44_CASE_SITE/modules/caseproj.blocked.html"
@@ -8070,16 +8070,16 @@ EOF
         echo "FAIL [doc_mod_write_fail_index_intact]: failed module write must not publish dead link in index.html" >&2
         exit 1
     fi
-    rm -f "$T44_CASE_PROJ/src/blocked.gsa" "$T44_CASE_SITE/modules/caseproj.blocked.html"
+    rm -f "$T44_CASE_PROJ/src/blocked.sdr" "$T44_CASE_SITE/modules/caseproj.blocked.html"
 
     # Read-only `src/<mod>.html` during symbol update (`newApi` -> `v3Api`) must roll back `modules/<mod>.html`
-    cat > "$T44_CASE_PROJ/src/writer.gsa" << 'EOF'
+    cat > "$T44_CASE_PROJ/src/writer.sdr" << 'EOF'
 /// Updated writer module v3.
 pub def v3Api(): Int = 3
 EOF
     chmod 444 "$T44_CASE_SITE/src/caseproj.writer.html"
     set +e
-    (cd "$T44_CASE_PROJ" && "$T44_GEISHA_BIN" doc --out "$T44_CASE_SITE" --no-stdlib) >/dev/null 2>&1
+    (cd "$T44_CASE_PROJ" && "$T44_SIDRA_BIN" doc --out "$T44_CASE_SITE" --no-stdlib) >/dev/null 2>&1
     T44_SRC_RO_RC=$?
     set -e
     chmod 644 "$T44_CASE_SITE/src/caseproj.writer.html"
@@ -8091,38 +8091,38 @@ EOF
     # Unlistable `modules/` (`chmod 0311`) must fail cleanly via propagated readDir error without losing manifest
     chmod 311 "$T44_CASE_SITE/modules"
     set +e
-    (cd "$T44_CASE_PROJ" && "$T44_GEISHA_BIN" doc --out "$T44_CASE_SITE" --no-stdlib) >/dev/null 2>&1
+    (cd "$T44_CASE_PROJ" && "$T44_SIDRA_BIN" doc --out "$T44_CASE_SITE" --no-stdlib) >/dev/null 2>&1
     T44_311_RC=$?
     set -e
     chmod 755 "$T44_CASE_SITE/modules"
-    if [ "$T44_311_RC" -eq 0 ] || ! grep -q 'modules/caseproj.writer.html' "$T44_CASE_SITE/.geisha-doc-manifest"; then
+    if [ "$T44_311_RC" -eq 0 ] || ! grep -q 'modules/caseproj.writer.html' "$T44_CASE_SITE/.sidra-doc-manifest"; then
         echo "FAIL [doc_unlistable_modules_0311]: chmod 0311 modules/ must abort and preserve manifest" >&2
         exit 1
     fi
 
-    # Read-only `.geisha-doc-manifest` (`chmod 444`) after module rename must roll back new pages and preserve old pages
-    mv "$T44_CASE_PROJ/src/writer.gsa" "$T44_CASE_PROJ/src/writer2.gsa"
-    chmod 444 "$T44_CASE_SITE/.geisha-doc-manifest"
+    # Read-only `.sidra-doc-manifest` (`chmod 444`) after module rename must roll back new pages and preserve old pages
+    mv "$T44_CASE_PROJ/src/writer.sdr" "$T44_CASE_PROJ/src/writer2.sdr"
+    chmod 444 "$T44_CASE_SITE/.sidra-doc-manifest"
     set +e
-    (cd "$T44_CASE_PROJ" && "$T44_GEISHA_BIN" doc --out "$T44_CASE_SITE" --no-stdlib) >/dev/null 2>&1
+    (cd "$T44_CASE_PROJ" && "$T44_SIDRA_BIN" doc --out "$T44_CASE_SITE" --no-stdlib) >/dev/null 2>&1
     T44_MF_RO_RC=$?
     set -e
-    chmod 644 "$T44_CASE_SITE/.geisha-doc-manifest"
+    chmod 644 "$T44_CASE_SITE/.sidra-doc-manifest"
     if [ "$T44_MF_RO_RC" -eq 0 ] || [ ! -f "$T44_CASE_SITE/modules/caseproj.writer.html" ] || [ -f "$T44_CASE_SITE/modules/caseproj.writer2.html" ] || grep -q 'caseproj.writer2.html' "$T44_CASE_SITE/index.html"; then
         echo "FAIL [doc_ro_manifest_rollback]: read-only manifest must roll back new pages and keep old pages intact" >&2
         exit 1
     fi
-    (cd "$T44_CASE_PROJ" && "$T44_GEISHA_BIN" doc --out "$T44_CASE_SITE" --no-stdlib) >/dev/null
+    (cd "$T44_CASE_PROJ" && "$T44_SIDRA_BIN" doc --out "$T44_CASE_SITE" --no-stdlib) >/dev/null
     if [ -f "$T44_CASE_SITE/modules/caseproj.writer.html" ] || [ ! -f "$T44_CASE_SITE/modules/caseproj.writer2.html" ]; then
         echo "FAIL [doc_ro_manifest_recovery]: expected clean publish after restoring manifest permissions" >&2
         exit 1
     fi
 
     # Short write (`RLIMIT_FSIZE` smaller than existing file!) must fail without truncating existing live files,
-    # and pre-existing user file `app.js.geisha-doc-tmp` must remain untouched.
-    printf 'user-owned-tmp-sentinel\n' > "$T44_CASE_SITE/app.js.geisha-doc-tmp"
+    # and pre-existing user file `app.js.sidra-doc-tmp` must remain untouched.
+    printf 'user-owned-tmp-sentinel\n' > "$T44_CASE_SITE/app.js.sidra-doc-tmp"
     T44_ORIG_SZ="$(wc -c < "$T44_CASE_SITE/modules/caseproj.writer2.html" | tr -d ' ')"
-    cat > "$T44_CASE_PROJ/src/writer2.gsa" << 'EOF'
+    cat > "$T44_CASE_PROJ/src/writer2.sdr" << 'EOF'
 /// Big doc update that exceeds RLIMIT_FSIZE to verify short-write rollback safety.
 pub def bigFn1(): Int = 1
 pub def bigFn2(): Int = 2
@@ -8140,7 +8140,7 @@ EOF
 lim = int(sys.argv[1])
 resource.setrlimit(resource.RLIMIT_FSIZE, (lim, lim))
 r = subprocess.run([sys.argv[2], "doc", "--out", sys.argv[3], "--no-stdlib"], cwd=sys.argv[4], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-sys.exit(r.returncode)' "$T44_SW_LIMIT" "$T44_GEISHA_BIN" "$T44_CASE_SITE" "$T44_CASE_PROJ"
+sys.exit(r.returncode)' "$T44_SW_LIMIT" "$T44_SIDRA_BIN" "$T44_CASE_SITE" "$T44_CASE_PROJ"
     T44_SW_RC=$?
     set -e
     T44_AFTER_SZ="$(wc -c < "$T44_CASE_SITE/modules/caseproj.writer2.html" | tr -d ' ')"
@@ -8148,16 +8148,16 @@ sys.exit(r.returncode)' "$T44_SW_LIMIT" "$T44_GEISHA_BIN" "$T44_CASE_SITE" "$T44
         echo "FAIL [doc_short_write_rollback]: RLIMIT_FSIZE (< orig) short write must fail without truncating live file (orig=$T44_ORIG_SZ after=$T44_AFTER_SZ rc=$T44_SW_RC)" >&2
         exit 1
     fi
-    (cd "$T44_CASE_PROJ" && "$T44_GEISHA_BIN" doc --out "$T44_CASE_SITE" --no-stdlib) >/dev/null
-    if [ ! -f "$T44_CASE_SITE/app.js.geisha-doc-tmp" ] || ! grep -q 'user-owned-tmp-sentinel' "$T44_CASE_SITE/app.js.geisha-doc-tmp"; then
-        echo "FAIL [doc_preserve_user_tmp_file]: pre-existing app.js.geisha-doc-tmp must not be overwritten or deleted" >&2
+    (cd "$T44_CASE_PROJ" && "$T44_SIDRA_BIN" doc --out "$T44_CASE_SITE" --no-stdlib) >/dev/null
+    if [ ! -f "$T44_CASE_SITE/app.js.sidra-doc-tmp" ] || ! grep -q 'user-owned-tmp-sentinel' "$T44_CASE_SITE/app.js.sidra-doc-tmp"; then
+        echo "FAIL [doc_preserve_user_tmp_file]: pre-existing app.js.sidra-doc-tmp must not be overwritten or deleted" >&2
         exit 1
     fi
-    # Stale deletion failure (`chmod 555 modules/` while removing `writer2.gsa`) must roll back `src/` and `index.html` too
-    rm -f "$T44_CASE_PROJ/src/writer2.gsa"
+    # Stale deletion failure (`chmod 555 modules/` while removing `writer2.sdr`) must roll back `src/` and `index.html` too
+    rm -f "$T44_CASE_PROJ/src/writer2.sdr"
     chmod 555 "$T44_CASE_SITE/modules"
     set +e
-    (cd "$T44_CASE_PROJ" && "$T44_GEISHA_BIN" doc --out "$T44_CASE_SITE" --no-stdlib) >/dev/null 2>&1
+    (cd "$T44_CASE_PROJ" && "$T44_SIDRA_BIN" doc --out "$T44_CASE_SITE" --no-stdlib) >/dev/null 2>&1
     T44_STALE_RB_RC=$?
     set -e
     chmod 755 "$T44_CASE_SITE/modules"
@@ -8168,17 +8168,17 @@ sys.exit(r.returncode)' "$T44_SW_LIMIT" "$T44_GEISHA_BIN" "$T44_CASE_SITE" "$T44
 
     # Preserving existing file permissions (0600) across regeneration + long 237-byte output filename (no ENAMETOOLONG hang)
     T44_LONG_NAME="m_$(python3 -c 'print("a" * 221)')"
-    cat > "$T44_CASE_PROJ/src/${T44_LONG_NAME}.gsa" << 'EOF'
+    cat > "$T44_CASE_PROJ/src/${T44_LONG_NAME}.sdr" << 'EOF'
 pub def longModFn(): Int = 7
 EOF
-    (cd "$T44_CASE_PROJ" && "$T44_GEISHA_BIN" doc --out "$T44_CASE_SITE" --no-stdlib) >/dev/null
+    (cd "$T44_CASE_PROJ" && "$T44_SIDRA_BIN" doc --out "$T44_CASE_SITE" --no-stdlib) >/dev/null
     T44_LONG_HTML="$T44_CASE_SITE/modules/caseproj.${T44_LONG_NAME}.html"
     if [ ! -f "$T44_LONG_HTML" ]; then
         echo "FAIL [doc_long_filename_237]: expected 237-byte module filename to generate cleanly without ENAMETOOLONG" >&2
         exit 1
     fi
     chmod 600 "$T44_LONG_HTML"
-    (cd "$T44_CASE_PROJ" && "$T44_GEISHA_BIN" doc --out "$T44_CASE_SITE" --no-stdlib) >/dev/null
+    (cd "$T44_CASE_PROJ" && "$T44_SIDRA_BIN" doc --out "$T44_CASE_SITE" --no-stdlib) >/dev/null
     T44_MODE_AFTER="$(python3 -c 'import os, sys; print(oct(os.stat(sys.argv[1]).st_mode & 0o777))' "$T44_LONG_HTML")"
     if [ "$T44_MODE_AFTER" != "0o600" ]; then
         echo "FAIL [doc_preserve_file_mode]: expected 0o600 preserved on replacement, got $T44_MODE_AFTER" >&2
@@ -8187,23 +8187,23 @@ EOF
     if [ "$UNAME_S" = "Darwin" ]; then
         chmod 644 "$T44_LONG_HTML"
         if chmod +a "user:nobody deny read" "$T44_LONG_HTML" 2>/dev/null; then
-            (cd "$T44_CASE_PROJ" && "$T44_GEISHA_BIN" doc --out "$T44_CASE_SITE" --no-stdlib) >/dev/null
+            (cd "$T44_CASE_PROJ" && "$T44_SIDRA_BIN" doc --out "$T44_CASE_SITE" --no-stdlib) >/dev/null
             if ! ls -le "$T44_LONG_HTML" | grep -q "user:nobody deny read"; then
                 echo "FAIL [doc_preserve_macos_acl]: expected macOS ACL 'user:nobody deny read' preserved after replacement" >&2
                 exit 1
             fi
         fi
     fi
-    rm -f "$T44_CASE_PROJ/src/${T44_LONG_NAME}.gsa"
+    rm -f "$T44_CASE_PROJ/src/${T44_LONG_NAME}.sdr"
 
     # POSIX umask 077 must be honored for brand-new generated files and match an ordinary sibling file's mode/ACL
     T44_UMASK_SITE="$TMP_DIR/t44_umask_site"
     mkdir -p "$T44_UMASK_SITE"
-    (umask 077 && : > "$T44_UMASK_SITE/plain.ref" && cd "$T44_PROJ" && "$T44_GEISHA_BIN" doc --out "$T44_UMASK_SITE" --no-stdlib) >/dev/null
+    (umask 077 && : > "$T44_UMASK_SITE/plain.ref" && cd "$T44_PROJ" && "$T44_SIDRA_BIN" doc --out "$T44_UMASK_SITE" --no-stdlib) >/dev/null
     T44_UMASK_REF="$(python3 -c 'import os, sys; print(oct(os.stat(sys.argv[1]).st_mode & 0o777))' "$T44_UMASK_SITE/plain.ref")"
     T44_UMASK_IDX="$(python3 -c 'import os, sys; print(oct(os.stat(sys.argv[1]).st_mode & 0o777))' "$T44_UMASK_SITE/index.html")"
     T44_UMASK_MOD="$(python3 -c 'import os, sys; print(oct(os.stat(sys.argv[1]).st_mode & 0o777))' "$T44_UMASK_SITE/modules/docdemo.math.html")"
-    T44_UMASK_MF="$(python3 -c 'import os, sys; print(oct(os.stat(sys.argv[1]).st_mode & 0o777))' "$T44_UMASK_SITE/.geisha-doc-manifest")"
+    T44_UMASK_MF="$(python3 -c 'import os, sys; print(oct(os.stat(sys.argv[1]).st_mode & 0o777))' "$T44_UMASK_SITE/.sidra-doc-manifest")"
     if [ "$T44_UMASK_IDX" != "$T44_UMASK_REF" ] || [ "$T44_UMASK_MOD" != "$T44_UMASK_REF" ] || [ "$T44_UMASK_MF" != "$T44_UMASK_REF" ] || [ "$T44_UMASK_REF" != "0o600" ]; then
         echo "FAIL [doc_umask_077_new_files]: expected mode matching plain sibling ($T44_UMASK_REF == 0o600), got index=$T44_UMASK_IDX mod=$T44_UMASK_MOD mf=$T44_UMASK_MF" >&2
         exit 1
@@ -8213,7 +8213,7 @@ EOF
         mkdir -p "$T44_INH_SITE"
         if chmod +a "user:nobody deny read,file_inherit" "$T44_INH_SITE" 2>/dev/null; then
             : > "$T44_INH_SITE/plain.ref"
-            (cd "$T44_PROJ" && "$T44_GEISHA_BIN" doc --out "$T44_INH_SITE" --no-stdlib) >/dev/null
+            (cd "$T44_PROJ" && "$T44_SIDRA_BIN" doc --out "$T44_INH_SITE" --no-stdlib) >/dev/null
             T44_REF_ACL="$(ls -le "$T44_INH_SITE/plain.ref" | grep 'user:nobody' || true)"
             T44_DOC_ACL="$(ls -le "$T44_INH_SITE/index.html" | grep 'user:nobody' || true)"
             if [ -n "$T44_REF_ACL" ] && [ -z "$T44_DOC_ACL" ]; then
@@ -8224,14 +8224,14 @@ EOF
         # Paired old-vs-new ACL test: existing ACL-free page must NOT pick up newly added parent
         # file_inherit ACL on regeneration, while a brand-new page created in the same run MUST inherit it.
         T44_MIX_SITE="$TMP_DIR/t44_mac_mix_site"
-        (cd "$T44_PROJ" && "$T44_GEISHA_BIN" doc --out "$T44_MIX_SITE" --no-stdlib) >/dev/null
+        (cd "$T44_PROJ" && "$T44_SIDRA_BIN" doc --out "$T44_MIX_SITE" --no-stdlib) >/dev/null
         if chmod +a "user:nobody deny read,file_inherit" "$T44_MIX_SITE/modules" 2>/dev/null; then
-            cat > "$T44_PROJ/src/fresh_acl_mod.gsa" << 'EOF'
+            cat > "$T44_PROJ/src/fresh_acl_mod.sdr" << 'EOF'
 /// Brand-new module for paired ACL test.
 pub def freshAcl(): Int = 1
 EOF
-            (cd "$T44_PROJ" && "$T44_GEISHA_BIN" doc --out "$T44_MIX_SITE" --no-stdlib) >/dev/null
-            rm -f "$T44_PROJ/src/fresh_acl_mod.gsa"
+            (cd "$T44_PROJ" && "$T44_SIDRA_BIN" doc --out "$T44_MIX_SITE" --no-stdlib) >/dev/null
+            rm -f "$T44_PROJ/src/fresh_acl_mod.sdr"
             T44_OLD_ACL="$(ls -le "$T44_MIX_SITE/modules/docdemo.math.html" | grep 'user:nobody' || true)"
             T44_NEW_ACL="$(ls -le "$T44_MIX_SITE/modules/docdemo.fresh_acl_mod.html" | grep 'user:nobody' || true)"
             if [ -n "$T44_OLD_ACL" ] || [ -z "$T44_NEW_ACL" ]; then
@@ -8244,7 +8244,7 @@ EOF
     # POSIX backslash in outDir name (`notes\site`) must not be treated as a path separator when file `notes` exists
     printf 'not a dir\n' > "$TMP_DIR/notes"
     T44_BS_OUT="$TMP_DIR/notes\\site"
-    (cd "$T44_CASE_PROJ" && "$T44_GEISHA_BIN" doc --out "$T44_BS_OUT" --no-stdlib) >/dev/null
+    (cd "$T44_CASE_PROJ" && "$T44_SIDRA_BIN" doc --out "$T44_BS_OUT" --no-stdlib) >/dev/null
     if [ ! -f "$T44_BS_OUT/index.html" ]; then
         echo "FAIL [doc_posix_backslash_outdir]: expected POSIX literal backslash outDir to succeed" >&2
         exit 1
@@ -8256,7 +8256,7 @@ if [ "$T44_IS_WIN" -eq 1 ]; then
     T44_WIN_HTML_W="$(cygpath -w "$T44_WIN_HTML")"
     MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL="*" icacls "$T44_WIN_HTML_W" /inheritance:d >/dev/null
     MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL="*" icacls "$T44_WIN_HTML_W" /deny "*S-1-5-7:(R)" >/dev/null
-    (cd "$T44_CASE_PROJ" && "$T44_GEISHA_BIN" doc --out "$T44_CASE_SITE" --no-stdlib) >/dev/null
+    (cd "$T44_CASE_PROJ" && "$T44_SIDRA_BIN" doc --out "$T44_CASE_SITE" --no-stdlib) >/dev/null
     if ! MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL="*" icacls "$T44_WIN_HTML_W" | grep -qi "DENY"; then
         echo "FAIL [doc_preserve_win_dacl]: expected explicit Windows DACL DENY ACE preserved after replacement" >&2
         exit 1
@@ -8271,81 +8271,81 @@ if [ "$T44_IS_WIN" -eq 1 ]; then
     MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL="*" icacls "$T44_WIN_NOINH_W" /inheritance:r >/dev/null
     MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL="*" icacls "$T44_WIN_NOINH_W" /grant "${T44_WIN_ACCT}:(F)" >/dev/null
     printf 'plain\n' > "$T44_WIN_NOINH/plain.ref"
-    (cd "$T44_PROJ" && "$T44_GEISHA_BIN" doc --out "$T44_WIN_NOINH" --no-stdlib) >/dev/null
+    (cd "$T44_PROJ" && "$T44_SIDRA_BIN" doc --out "$T44_WIN_NOINH" --no-stdlib) >/dev/null
     if ! grep -q 'plain' "$T44_WIN_NOINH/plain.ref" || ! grep -q 'docdemo' "$T44_WIN_NOINH/index.html"; then
         echo "FAIL [doc_win_no_inherit_dir_read]: generated index.html in non-inheriting dir must be readable like plain sibling" >&2
         exit 1
     fi
-    (cd "$T44_PROJ" && "$T44_GEISHA_BIN" doc --out "$T44_WIN_NOINH" --no-stdlib) >/dev/null
+    (cd "$T44_PROJ" && "$T44_SIDRA_BIN" doc --out "$T44_WIN_NOINH" --no-stdlib) >/dev/null
     if ! grep -q 'docdemo' "$T44_WIN_NOINH/index.html"; then
         echo "FAIL [doc_win_no_inherit_dir_regen]: regeneration in non-inheriting dir must succeed and remain readable" >&2
         exit 1
     fi
 fi
 
-# 44e: Project module-name targets (`geisha test --doc docdemo.math` / `math`), `//!` module doctests, & CRLF multi-line expect
-T44_MOD_DT1="$(cd "$T44_PROJ" && "$T44_GEISHA_BIN" test --doc --runtime "$T44_GEISHA_RT" docdemo.math)"
-T44_MOD_DT2="$(cd "$T44_PROJ" && "$T44_GEISHA_BIN" test --doc --runtime "$T44_GEISHA_RT" math)"
+# 44e: Project module-name targets (`sidra test --doc docdemo.math` / `math`), `//!` module doctests, & CRLF multi-line expect
+T44_MOD_DT1="$(cd "$T44_PROJ" && "$T44_SIDRA_BIN" test --doc --runtime "$T44_SIDRA_RT" docdemo.math)"
+T44_MOD_DT2="$(cd "$T44_PROJ" && "$T44_SIDRA_BIN" test --doc --runtime "$T44_SIDRA_RT" math)"
 if ! printf '%s' "$T44_MOD_DT1" | grep -q "Doctest summary: 4 passed, 0 failed, 1 ignored (5 total)." || ! printf '%s' "$T44_MOD_DT2" | grep -q "Doctest summary: 4 passed, 0 failed, 1 ignored (5 total)."; then
     echo "FAIL [doctest_project_module_target]: expected module target resolution (with/without pkg prefix), got: $T44_MOD_DT1 | $T44_MOD_DT2" >&2
     exit 1
 fi
-T44_MODDOC="$TMP_DIR/t44_moddoc_crlf.gsa"
+T44_MODDOC="$TMP_DIR/t44_moddoc_crlf.sdr"
 cat > "$T44_MODDOC" << 'EOF'
 //! Module-level doctest with multi-line CRLF output.
 //!
-//! ```geisha
+//! ```sidra
 //! printLn("line1\r\nline2")
 //! // expect: line1
 //! // expect: line2
 //! ```
 pub def ok(): Int = 1
 EOF
-T44_MODDOC_OUT="$("$T44_GEISHA_BIN" test --doc --runtime "$T44_GEISHA_RT" "$T44_MODDOC")"
+T44_MODDOC_OUT="$("$T44_SIDRA_BIN" test --doc --runtime "$T44_SIDRA_RT" "$T44_MODDOC")"
 if ! printf '%s' "$T44_MODDOC_OUT" | grep -q "Doctest summary: 1 passed, 0 failed, 0 ignored (1 total)."; then
     echo "FAIL [doctest_moddoc_crlf]: expected //! module doctest + CRLF expect to pass, got: $T44_MODDOC_OUT" >&2
     exit 1
 fi
 # Standalone `\r` inside `"A\rB"` must NOT be stripped to match `// expect: AB`
-T44_BARE_CR="$TMP_DIR/t44_bare_cr.gsa"
+T44_BARE_CR="$TMP_DIR/t44_bare_cr.sdr"
 cat > "$T44_BARE_CR" << 'EOF'
-/// ```geisha
+/// ```sidra
 /// printLn("A\rB")
 /// // expect: AB
 /// ```
 pub def ok(): Int = 1
 EOF
 set +e
-"$T44_GEISHA_BIN" test --doc --runtime "$T44_GEISHA_RT" "$T44_BARE_CR" >/dev/null 2>&1
+"$T44_SIDRA_BIN" test --doc --runtime "$T44_SIDRA_RT" "$T44_BARE_CR" >/dev/null 2>&1
 T44_BARE_CR_RC=$?
 set -e
 if [ "$T44_BARE_CR_RC" -eq 0 ]; then
     echo "FAIL [doctest_preserve_bare_cr]: printLn(\"A\\rB\") must NOT match // expect: AB" >&2
     exit 1
 fi
-echo "PASS [geisha_doc_doctest_regressions]: compile_fail CC isolation, lexer doc scan, lstat symlink guard, scoped type links, DOM search, stale cleanup, module targets, //! & CRLF"
+echo "PASS [sidra_doc_doctest_regressions]: compile_fail CC isolation, lexer doc scan, lstat symlink guard, scoped type links, DOM search, stale cleanup, module targets, //! & CRLF"
 PASS=$((PASS + 1))
 
-# 47. Contracts (M1) & SMT Static Verifier (`geisha verify`, M2)
-if [ "${GEISHA_SKIP_VERIFY:-0}" != "1" ]; then
-    "$PYTHON" tests/test_verify.py "$GEISHA_BIN"
+# 47. Contracts (M1) & SMT Static Verifier (`sidra verify`, M2)
+if [ "${SIDRA_SKIP_VERIFY:-0}" != "1" ]; then
+    "$PYTHON" tests/test_verify.py "$SIDRA_BIN"
     PASS=$((PASS + 1))
 fi
 
 # ---------------------------------------------------------------------------
 # 48. Hardware SIMD (`std.simd` + `std.bits` + `withStrPtr`) Across Native, Debug, JS & WasmGC
 # ---------------------------------------------------------------------------
-cat > "$TMP_DIR/t48_bad_simd.gsa" << 'EOF'
+cat > "$TMP_DIR/t48_bad_simd.sdr" << 'EOF'
 def bad(x: Simd Int Int): Int = 0
 def main(): Void = printLn("unreachable")
 EOF
-if "$GEISHA_BIN" check "$TMP_DIR/t48_bad_simd.gsa" >"$TMP_DIR/t48_bad.out" 2>&1; then
+if "$SIDRA_BIN" check "$TMP_DIR/t48_bad_simd.sdr" >"$TMP_DIR/t48_bad.out" 2>&1; then
     echo "FAIL [simd_invalid_type_rejected]: expected Simd Int Int to fail typecheck" >&2
     exit 1
 fi
 PASS=$((PASS + 1))
 
-cat > "$TMP_DIR/t48_std_simd.gsa" << 'EOF'
+cat > "$TMP_DIR/t48_std_simd.sdr" << 'EOF'
 use std.option.{Option, Some, None}
 use std.bits.{trailingZeros64, leadingZeros, leadingZeros64, prefixXor, prefixXor64}
 use std.str.{intToStr, i64ToStr, floatToStr}
@@ -8585,30 +8585,30 @@ EOF
 
 EXPECTED_SIMD="5|5|9|1399|120|36.0|21.0|8|105|254|305419896|0|29,5,17|33|21|28|1|88|2147483647,-2147483648,42,-42|4294967295,123,4294967295,0|2147483647,-2147483648|65536,2147483647,4294967295|65535,0|1.0,16785410.0,16785410.0,16785408.0,16785408.0,1.0,1.0,18014398777917444.0,18014398777917444.0,1,1,1|3.5,3.5,3.5|0.0"
 
-"$GEISHA_BIN" -e -o "$TMP_DIR/t48_std_simd.ll" "$TMP_DIR/t48_std_simd.gsa"
+"$SIDRA_BIN" -e -o "$TMP_DIR/t48_std_simd.ll" "$TMP_DIR/t48_std_simd.sdr"
 T48_SCAN_FN="$(sed -n '/^define .*@scanQuoteOrSlash16(/,/^}/p' "$TMP_DIR/t48_std_simd.ll")"
 if [ -z "$T48_SCAN_FN" ] || printf "%s\n" "$T48_SCAN_FN" | grep -q '@std\.simd\.any'; then
     echo "FAIL [simd_inline_scan_fn]: expected std.simd.any/firstTrue/==~ to inline in scanQuoteOrSlash16" >&2
     exit 1
 fi
 
-"$GEISHA_BIN" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/t48_std_simd$EXE_EXT" "$TMP_DIR/t48_std_simd.gsa"
+"$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/t48_std_simd$EXE_EXT" "$TMP_DIR/t48_std_simd.sdr"
 assert_eq "std_simd_native" "$EXPECTED_SIMD" "$("$TMP_DIR/t48_std_simd$EXE_EXT")"
 
-"$GEISHA_BIN" -g --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/t48_std_simd_dbg$EXE_EXT" "$TMP_DIR/t48_std_simd.gsa"
+"$SIDRA_BIN" -g --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/t48_std_simd_dbg$EXE_EXT" "$TMP_DIR/t48_std_simd.sdr"
 assert_eq "std_simd_debug" "$EXPECTED_SIMD" "$("$TMP_DIR/t48_std_simd_dbg$EXE_EXT")"
 
 if command -v node >/dev/null 2>&1; then
-    "$GEISHA_BIN" --target js -o "$TMP_DIR/t48_std_simd.mjs" "$TMP_DIR/t48_std_simd.gsa"
+    "$SIDRA_BIN" --target js -o "$TMP_DIR/t48_std_simd.mjs" "$TMP_DIR/t48_std_simd.sdr"
     assert_eq "std_simd_js" "$EXPECTED_SIMD" "$(node "$TMP_DIR/t48_std_simd.mjs")"
 
-    cat > "$TMP_DIR/t48_js_simd_isolation.gsa" << 'EOF'
+    cat > "$TMP_DIR/t48_js_simd_isolation.sdr" << 'EOF'
 use std.simd.{U8x16, U8x32, splat, splitHalves, concatHalves, extract}
 
-extern "js:globalThis.__gs_test_withPart" def jsWithPart(f: () -> U8x16): Void
-extern "js:globalThis.__gs_test_mutCb" def jsMutCb(f: (Cell Int, MutArray Int) -> Void): Void
-extern "js:globalThis.__gs_test_reg" def jsReg(f: Int -> Int): Void
-extern "js:globalThis.__gs_test_unreg" def jsUnreg(f: Int -> Int): Int
+extern "js:globalThis.__sdr_test_withPart" def jsWithPart(f: () -> U8x16): Void
+extern "js:globalThis.__sdr_test_mutCb" def jsMutCb(f: (Cell Int, MutArray Int) -> Void): Void
+extern "js:globalThis.__sdr_test_reg" def jsReg(f: Int -> Int): Void
+extern "js:globalThis.__sdr_test_unreg" def jsUnreg(f: Int -> Int): Int
 
 def privVec: Cell U8x32 = cellNew(splat(42))
 def savedHandler: Cell (Int -> Int) = cellNew((x) -> x + 1)
@@ -8644,14 +8644,14 @@ pub def concatOversized(a: U8x16, b: U8x16): Int = extract(concatHalves(a, b), 1
 
 pub def readLane16(): Int = extract(cellGet(privVec), 16)
 EOF
-    "$GEISHA_BIN" --target js --no-main --export savedHi --export savedTuple --export callExternCb --export callMutCb --export testHandlerIdentity --export storeVec --export splitOversizedHi --export concatOversized --export readLane16 -o "$TMP_DIR/t48_js_simd_isolation.mjs" "$TMP_DIR/t48_js_simd_isolation.gsa"
+    "$SIDRA_BIN" --target js --no-main --export savedHi --export savedTuple --export callExternCb --export callMutCb --export testHandlerIdentity --export storeVec --export splitOversizedHi --export concatOversized --export readLane16 -o "$TMP_DIR/t48_js_simd_isolation.mjs" "$TMP_DIR/t48_js_simd_isolation.sdr"
     cat > "$TMP_DIR/t48_js_simd_isolation_driver.mjs" << 'EOF'
 const hs = new Set();
 let mutRes = "";
-globalThis.__gs_test_withPart = (f) => { f().setUint8(0, 77); };
-globalThis.__gs_test_mutCb = (f) => { const c = { v: 1 }; const a = [2]; f(c, a); mutRes = c.v + "," + a[0]; };
-globalThis.__gs_test_reg = (f) => { hs.add(f); };
-globalThis.__gs_test_unreg = (f) => { hs.delete(f); return hs.size; };
+globalThis.__sdr_test_withPart = (f) => { f().setUint8(0, 77); };
+globalThis.__sdr_test_mutCb = (f) => { const c = { v: 1 }; const a = [2]; f(c, a); mutRes = c.v + "," + a[0]; };
+globalThis.__sdr_test_reg = (f) => { hs.add(f); };
+globalThis.__sdr_test_unreg = (f) => { hs.delete(f); return hs.size; };
 import { savedHi, savedTuple, callExternCb, callMutCb, testHandlerIdentity, storeVec, splitOversizedHi, concatOversized, readLane16 } from './t48_js_simd_isolation.mjs';
 const hi = savedHi();
 hi.setUint8(0, 77);
@@ -8680,10 +8680,10 @@ EOF
     JS_ISO_OUT="$(node "$TMP_DIR/t48_js_simd_isolation_driver.mjs")"
     assert_eq "std_simd_js_boundary_isolation" "42|42|42|99|42,73|0|24,16|32|1,1" "$JS_ISO_OUT"
 
-    "$GEISHA_BIN" --target wasm-gc -o "$TMP_DIR/t48_std_simd_wgc.wasm" "$TMP_DIR/t48_std_simd.gsa"
+    "$SIDRA_BIN" --target wasm-gc -o "$TMP_DIR/t48_std_simd_wgc.wasm" "$TMP_DIR/t48_std_simd.sdr"
     assert_eq "std_simd_wasmgc" "$EXPECTED_SIMD" "$(node "$TMP_DIR/t48_std_simd_wgc.mjs")"
 
-    cat > "$TMP_DIR/t48_wgc_simd_str_contracts.gsa" << 'EOF'
+    cat > "$TMP_DIR/t48_wgc_simd_str_contracts.sdr" << 'EOF'
 use std.simd.{U8x16, I32x4, iota, extract, reduceAdd, simdLoadScoped}
 use std.bits.{trailingZeros64, leadingZeros, leadingZeros64}
 use std.str.intToStr
@@ -8706,15 +8706,15 @@ def main(): Void = {
     printLn(intToStr(sumBytes) + "|" + intToStr(cs) + "|" + intToStr(bz))
 }
 EOF
-    "$GEISHA_BIN" --contracts=check --target wasm-gc -o "$TMP_DIR/t48_wgc_simd_str_contracts.wasm" "$TMP_DIR/t48_wgc_simd_str_contracts.gsa"
+    "$SIDRA_BIN" --contracts=check --target wasm-gc -o "$TMP_DIR/t48_wgc_simd_str_contracts.wasm" "$TMP_DIR/t48_wgc_simd_str_contracts.sdr"
     assert_eq "std_simd_with_str_ptr_contracts_wasmgc" "162|6|88" "$(node "$TMP_DIR/t48_wgc_simd_str_contracts.mjs")"
 
-    cat > "$TMP_DIR/t48_wgc_unsupported.gsa" << 'EOF'
+    cat > "$TMP_DIR/t48_wgc_unsupported.sdr" << 'EOF'
 use std.task.sleepMs
 def main(): Void = sleepMs(1)
 EOF
-    WGC_UNSUP_ERR="$("$GEISHA_BIN" --target wasm-gc -o "$TMP_DIR/t48_wgc_unsupported.wasm" "$TMP_DIR/t48_wgc_unsupported.gsa" 2>&1 || true)"
-    if "$GEISHA_BIN" --target wasm-gc -o "$TMP_DIR/t48_wgc_unsupported.wasm" "$TMP_DIR/t48_wgc_unsupported.gsa" >/dev/null 2>&1; then
+    WGC_UNSUP_ERR="$("$SIDRA_BIN" --target wasm-gc -o "$TMP_DIR/t48_wgc_unsupported.wasm" "$TMP_DIR/t48_wgc_unsupported.sdr" 2>&1 || true)"
+    if "$SIDRA_BIN" --target wasm-gc -o "$TMP_DIR/t48_wgc_unsupported.wasm" "$TMP_DIR/t48_wgc_unsupported.sdr" >/dev/null 2>&1; then
         echo "FAIL [wasmgc_unsupported_intrinsic]: expected __concSleepMs to fail codegen on wasm-gc" >&2
         exit 1
     fi
@@ -8726,7 +8726,7 @@ EOF
 fi
 
 # 49. Transparent Value-Type Unboxing for `Option a` & Small Non-Recursive Sum Types (`Result`, `Either`, SIMD, GC, Concurrency)
-cat > "$TMP_DIR/t49_unboxed_option_result.gsa" << 'EOF'
+cat > "$TMP_DIR/t49_unboxed_option_result.sdr" << 'EOF'
 use std.option.{Option, Some, None}
 use std.result.{Result, Ok, Err}
 use std.simd.{U8x16, splat, extract}
@@ -8826,31 +8826,31 @@ EOF
 
 EXPECTED_UNBOX49="0,2|0,1,107|13|32|item-12|err-99|376"
 
-"$GEISHA_BIN" -e -o "$TMP_DIR/t49_unbox.ll" "$TMP_DIR/t49_unboxed_option_result.gsa"
-if awk '/^define .*@makeOptSpan\(/,/^}/' "$TMP_DIR/t49_unbox.ll" | grep -q "gc_alloc\|__gs_tlab_alloc"; then
+"$SIDRA_BIN" -e -o "$TMP_DIR/t49_unbox.ll" "$TMP_DIR/t49_unboxed_option_result.sdr"
+if awk '/^define .*@makeOptSpan\(/,/^}/' "$TMP_DIR/t49_unbox.ll" | grep -q "gc_alloc\|__sdr_tlab_alloc"; then
     echo "FAIL [unbox_option_ir]: makeOptSpan should not heap-allocate Option Span2" >&2
     exit 1
 fi
-if awk '/^define .*@makeResIntStr\(/,/^}/' "$TMP_DIR/t49_unbox.ll" | grep -q "gc_alloc\|__gs_tlab_alloc"; then
+if awk '/^define .*@makeResIntStr\(/,/^}/' "$TMP_DIR/t49_unbox.ll" | grep -q "gc_alloc\|__sdr_tlab_alloc"; then
     echo "FAIL [unbox_result_ir]: makeResIntStr should not heap-allocate Result Int String" >&2
     exit 1
 fi
 echo "PASS [unbox_option_result_ir]: Option Span2 and Result Int String compiled to zero-alloc register values"
 PASS=$((PASS + 1))
 
-"$GEISHA_BIN" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/t49_unbox$EXE_EXT" "$TMP_DIR/t49_unboxed_option_result.gsa"
+"$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/t49_unbox$EXE_EXT" "$TMP_DIR/t49_unboxed_option_result.sdr"
 assert_eq "unbox_option_result_native" "$EXPECTED_UNBOX49" "$("$TMP_DIR/t49_unbox$EXE_EXT")"
 
-"$GEISHA_BIN" -g --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/t49_unbox_dbg$EXE_EXT" "$TMP_DIR/t49_unboxed_option_result.gsa"
+"$SIDRA_BIN" -g --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/t49_unbox_dbg$EXE_EXT" "$TMP_DIR/t49_unboxed_option_result.sdr"
 assert_eq "unbox_option_result_debug" "$EXPECTED_UNBOX49" "$("$TMP_DIR/t49_unbox_dbg$EXE_EXT")"
 
 if command -v node >/dev/null 2>&1; then
-    "$GEISHA_BIN" --target js -o "$TMP_DIR/t49_unbox.mjs" "$TMP_DIR/t49_unboxed_option_result.gsa"
+    "$SIDRA_BIN" --target js -o "$TMP_DIR/t49_unbox.mjs" "$TMP_DIR/t49_unboxed_option_result.sdr"
     assert_eq "unbox_option_result_js" "$EXPECTED_UNBOX49" "$(node "$TMP_DIR/t49_unbox.mjs")"
 fi
 
 # 50. General Higher-Order Combinator Simplification, Case-of-Known-Ctor, Devirt & Loop Specialization
-cat > "$TMP_DIR/t50_general_hof_combinator_opt.gsa" << 'EOF'
+cat > "$TMP_DIR/t50_general_hof_combinator_opt.sdr" << 'EOF'
 use std.option.{Option, Some, None}
 use std.result.{Result, Ok, Err}
 use std.list.listFold
@@ -8999,9 +8999,9 @@ def main(): Void = {
 }
 EOF
 
-"$GEISHA_BIN" -e -o "$TMP_DIR/t50_hof.ll" "$TMP_DIR/t50_general_hof_combinator_opt.gsa"
+"$SIDRA_BIN" -e -o "$TMP_DIR/t50_hof.ll" "$TMP_DIR/t50_general_hof_combinator_opt.sdr"
 T50_PIPE_IR="$(awk '/^define .*@runCombinedPipeline\(/,/^}/' "$TMP_DIR/t50_hof.ll")"
-if [ -z "$T50_PIPE_IR" ] || printf "%s\n" "$T50_PIPE_IR" | grep -q "gc_alloc\|__gs_tlab_alloc"; then
+if [ -z "$T50_PIPE_IR" ] || printf "%s\n" "$T50_PIPE_IR" | grep -q "gc_alloc\|__sdr_tlab_alloc"; then
     echo "FAIL [hof_combinator_zero_alloc_ir]: runCombinedPipeline should eliminate all MkStep and closure heap allocations" >&2
     exit 1
 fi
@@ -9010,7 +9010,7 @@ if ! grep -qE '^define .*@"?foldSepLoop\$spec\$' "$TMP_DIR/t50_hof.ll"; then
     exit 1
 fi
 T50_SPEC_IR="$(awk '/^define .*@"?foldSepLoop\$spec\$/,/^}/' "$TMP_DIR/t50_hof.ll")"
-if printf "%s\n" "$T50_SPEC_IR" | grep -q "gc_alloc\|__gs_tlab_alloc" || ! printf "%s\n" "$T50_SPEC_IR" | grep -qE 'tail call .*@"?foldSepLoop\$spec\$'; then
+if printf "%s\n" "$T50_SPEC_IR" | grep -q "gc_alloc\|__sdr_tlab_alloc" || ! printf "%s\n" "$T50_SPEC_IR" | grep -qE 'tail call .*@"?foldSepLoop\$spec\$'; then
     echo "FAIL [hof_loop_spec_tco_ir]: foldSepLoop\$spec\$ should be zero-alloc and self-tail-recursive" >&2
     exit 1
 fi
@@ -9023,25 +9023,25 @@ PASS=$((PASS + 1))
 
 EXPECTED_HOF50="15907|-1|58|24|27|77"
 
-"$GEISHA_BIN" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/t50_hof$EXE_EXT" "$TMP_DIR/t50_general_hof_combinator_opt.gsa"
+"$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/t50_hof$EXE_EXT" "$TMP_DIR/t50_general_hof_combinator_opt.sdr"
 assert_eq "hof_combinator_opt_native" "$EXPECTED_HOF50" "$("$TMP_DIR/t50_hof$EXE_EXT")"
 
-"$GEISHA_BIN" -g --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/t50_hof_dbg$EXE_EXT" "$TMP_DIR/t50_general_hof_combinator_opt.gsa"
+"$SIDRA_BIN" -g --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/t50_hof_dbg$EXE_EXT" "$TMP_DIR/t50_general_hof_combinator_opt.sdr"
 assert_eq "hof_combinator_opt_debug" "$EXPECTED_HOF50" "$("$TMP_DIR/t50_hof_dbg$EXE_EXT")"
 
 if command -v node >/dev/null 2>&1; then
-    "$GEISHA_BIN" --target js -o "$TMP_DIR/t50_hof.mjs" "$TMP_DIR/t50_general_hof_combinator_opt.gsa"
+    "$SIDRA_BIN" --target js -o "$TMP_DIR/t50_hof.mjs" "$TMP_DIR/t50_general_hof_combinator_opt.sdr"
     assert_eq "hof_combinator_opt_js" "$EXPECTED_HOF50" "$(node "$TMP_DIR/t50_hof.mjs")"
 fi
 
 # 50b. Cross-package combinator inlining + HOF specialization in --release vs cgu_miss=1 isolation in --dev
 T50_PKG_DIR="$TMP_DIR/t50_cross_pkg"
 mkdir -p "$T50_PKG_DIR/comb_lib/src" "$T50_PKG_DIR/comb_app/src"
-cat > "$T50_PKG_DIR/comb_lib/geisha.toml" << 'EOF'
+cat > "$T50_PKG_DIR/comb_lib/sidra.toml" << 'EOF'
 name = "comb_lib"
 version = "0.1.0"
 EOF
-cat > "$T50_PKG_DIR/comb_lib/src/comb_lib.gsa" << 'EOF'
+cat > "$T50_PKG_DIR/comb_lib/src/comb_lib.sdr" << 'EOF'
 use std.option.{Option, Some, None}
 
 pub data Gen a {
@@ -9071,27 +9071,27 @@ pub def sumNGen(n: Int, g: Gen Int): Gen Int = match g {
 }
 EOF
 git -C "$T50_PKG_DIR/comb_lib" init -q
-git -C "$T50_PKG_DIR/comb_lib" config user.email "ci@geisha.test"
-git -C "$T50_PKG_DIR/comb_lib" config user.name "Geisha CI"
+git -C "$T50_PKG_DIR/comb_lib" config user.email "ci@sidra.test"
+git -C "$T50_PKG_DIR/comb_lib" config user.name "Sidra CI"
 git -C "$T50_PKG_DIR/comb_lib" add .
 git -C "$T50_PKG_DIR/comb_lib" commit -q -m "init comb_lib"
 git -C "$T50_PKG_DIR/comb_lib" tag v0.1.0
 
-cat > "$T50_PKG_DIR/comb_app/geisha.toml" << EOF
+cat > "$T50_PKG_DIR/comb_app/sidra.toml" << EOF
 name = "comb_app"
 version = "0.1.0"
 
 [deps]
 comb_lib = { git = "${FILE_URL_PREFIX}$T50_PKG_DIR/comb_lib", version = "0.1.0" }
 EOF
-cat > "$T50_PKG_DIR/comb_app/src/helper.gsa" << 'EOF'
+cat > "$T50_PKG_DIR/comb_app/src/helper.sdr" << 'EOF'
 use std.option.Some
 use comb_lib.{Gen, MkGen, mapGen}
 
 pub def linearGen(mul: Int, add: Int): Gen Int =
     mapGen((x) -> x + add, MkGen((s) -> Some((s * mul, s + 1))))
 EOF
-cat > "$T50_PKG_DIR/comb_app/src/main.gsa" << 'EOF'
+cat > "$T50_PKG_DIR/comb_app/src/main.sdr" << 'EOF'
 use std.option.{Some, None}
 use std.str.intToStr
 use comb_lib.{runGen, sumNGen}
@@ -9107,15 +9107,15 @@ def main(): Void = {
 }
 EOF
 
-ABS_GEISHA_50="$(cd "$(dirname "$GEISHA_BIN")" && pwd)/$(basename "$GEISHA_BIN")"
-ABS_RT_50="$(cd "$(dirname "$GEISHA_RUNTIME")" && pwd)/$(basename "$GEISHA_RUNTIME")"
-(cd "$T50_PKG_DIR/comb_app" && GEISHA_HOME="$T50_PKG_DIR/ghome" "$ABS_GEISHA_50" fetch >/dev/null)
-(cd "$T50_PKG_DIR/comb_app" && GEISHA_HOME="$T50_PKG_DIR/ghome" "$ABS_GEISHA_50" build --release --runtime "$ABS_RT_50" >/dev/null)
+ABS_SIDRA_50="$(cd "$(dirname "$SIDRA_BIN")" && pwd)/$(basename "$SIDRA_BIN")"
+ABS_RT_50="$(cd "$(dirname "$SIDRA_RUNTIME")" && pwd)/$(basename "$SIDRA_RUNTIME")"
+(cd "$T50_PKG_DIR/comb_app" && SIDRA_HOME="$T50_PKG_DIR/ghome" "$ABS_SIDRA_50" fetch >/dev/null)
+(cd "$T50_PKG_DIR/comb_app" && SIDRA_HOME="$T50_PKG_DIR/ghome" "$ABS_SIDRA_50" build --release --runtime "$ABS_RT_50" >/dev/null)
 assert_eq "cross_pkg_combinator_release" "385" "$("$T50_PKG_DIR/comb_app/build/comb_app$EXE_EXT")"
 
-(cd "$T50_PKG_DIR/comb_app" && GEISHA_HOME="$T50_PKG_DIR/ghome" "$ABS_GEISHA_50" build --dev --runtime "$ABS_RT_50" >/dev/null)
+(cd "$T50_PKG_DIR/comb_app" && SIDRA_HOME="$T50_PKG_DIR/ghome" "$ABS_SIDRA_50" build --dev --runtime "$ABS_RT_50" >/dev/null)
 assert_eq "cross_pkg_combinator_dev_cold" "385" "$("$T50_PKG_DIR/comb_app/build/comb_app$EXE_EXT")"
-cat > "$T50_PKG_DIR/comb_app/src/main.gsa" << 'EOF'
+cat > "$T50_PKG_DIR/comb_app/src/main.sdr" << 'EOF'
 use std.option.{Some, None}
 use std.str.intToStr
 use comb_lib.{runGen, sumNGen}
@@ -9130,7 +9130,7 @@ def main(): Void = {
     printLn(intToStr(out))
 }
 EOF
-T50_DEV_EDIT_LOG="$(cd "$T50_PKG_DIR/comb_app" && GEISHA_HOME="$T50_PKG_DIR/ghome" GEISHA_CACHE_STATS=1 "$ABS_GEISHA_50" build --dev --runtime "$ABS_RT_50" 2>&1)"
+T50_DEV_EDIT_LOG="$(cd "$T50_PKG_DIR/comb_app" && SIDRA_HOME="$T50_PKG_DIR/ghome" SIDRA_CACHE_STATS=1 "$ABS_SIDRA_50" build --dev --runtime "$ABS_RT_50" 2>&1)"
 assert_eq "cross_pkg_combinator_dev_edit_output" "556" "$("$T50_PKG_DIR/comb_app/build/comb_app$EXE_EXT")"
 if ! echo "$T50_DEV_EDIT_LOG" | grep -q "cgu_miss=1 "; then
     echo "FAIL [cross_pkg_combinator_dev_cgu_miss]: expected cgu_miss=1 on single-module --dev edit, got: $T50_DEV_EDIT_LOG" >&2
@@ -9140,7 +9140,7 @@ PASS=$((PASS + 1))
 
 # 50c. Adversarial HOF soundness: evaluation order, Float literal match, same-name shadowing,
 #      binder collision immunity ($spec$/$flat$/$cprop$), extern alias uniformity, & WasmGC/JS/--dev parity
-cat > "$TMP_DIR/t50_hof_adversarial.gsa" << 'EOF'
+cat > "$TMP_DIR/t50_hof_adversarial.sdr" << 'EOF'
 use std.str.intToStr
 
 data Chain {
@@ -9250,25 +9250,25 @@ EOF
 
 EXPECTED_ADV50="11|11|equal,zero,other|one|78|21|15|15"
 
-"$GEISHA_BIN" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/t50_adv_rel$EXE_EXT" "$TMP_DIR/t50_hof_adversarial.gsa"
+"$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/t50_adv_rel$EXE_EXT" "$TMP_DIR/t50_hof_adversarial.sdr"
 assert_eq "hof_adversarial_release" "$EXPECTED_ADV50" "$("$TMP_DIR/t50_adv_rel$EXE_EXT")"
 
-"$GEISHA_BIN" --dev --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/t50_adv_dev$EXE_EXT" "$TMP_DIR/t50_hof_adversarial.gsa"
+"$SIDRA_BIN" --dev --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/t50_adv_dev$EXE_EXT" "$TMP_DIR/t50_hof_adversarial.sdr"
 assert_eq "hof_adversarial_dev" "$EXPECTED_ADV50" "$("$TMP_DIR/t50_adv_dev$EXE_EXT")"
 
 if command -v node >/dev/null 2>&1; then
-    "$GEISHA_BIN" --target js -o "$TMP_DIR/t50_adv_rel.mjs" "$TMP_DIR/t50_hof_adversarial.gsa"
+    "$SIDRA_BIN" --target js -o "$TMP_DIR/t50_adv_rel.mjs" "$TMP_DIR/t50_hof_adversarial.sdr"
     assert_eq "hof_adversarial_js_rel" "$EXPECTED_ADV50" "$(node "$TMP_DIR/t50_adv_rel.mjs")"
-    "$GEISHA_BIN" --dev --target js -o "$TMP_DIR/t50_adv_dev.mjs" "$TMP_DIR/t50_hof_adversarial.gsa"
+    "$SIDRA_BIN" --dev --target js -o "$TMP_DIR/t50_adv_dev.mjs" "$TMP_DIR/t50_hof_adversarial.sdr"
     assert_eq "hof_adversarial_js_dev" "$EXPECTED_ADV50" "$(node "$TMP_DIR/t50_adv_dev.mjs")"
-    "$GEISHA_BIN" --target wasm-gc -o "$TMP_DIR/t50_adv_wgc.wasm" "$TMP_DIR/t50_hof_adversarial.gsa"
+    "$SIDRA_BIN" --target wasm-gc -o "$TMP_DIR/t50_adv_wgc.wasm" "$TMP_DIR/t50_hof_adversarial.sdr"
     assert_eq "hof_adversarial_wasmgc" "$EXPECTED_ADV50" "$(node "$TMP_DIR/t50_adv_wgc.mjs")"
-    "$GEISHA_BIN" --dev --target wasm-gc -o "$TMP_DIR/t50_adv_wgc_dev.wasm" "$TMP_DIR/t50_hof_adversarial.gsa"
+    "$SIDRA_BIN" --dev --target wasm-gc -o "$TMP_DIR/t50_adv_wgc_dev.wasm" "$TMP_DIR/t50_hof_adversarial.sdr"
     assert_eq "hof_adversarial_wasmgc_dev" "$EXPECTED_ADV50" "$(node "$TMP_DIR/t50_adv_wgc_dev.mjs")"
 fi
 
 # Trap order: non-inlined callee with side-effecting right arg must trap on left arg div-by-zero BEFORE right arg prints "B"
-cat > "$TMP_DIR/t50_trap_order.gsa" << 'EOF'
+cat > "$TMP_DIR/t50_trap_order.sdr" << 'EOF'
 use std.str.intToStr
 def both(a: Int, b: Int): Int = { printLn("C"); a + b }
 def main(): Void = {
@@ -9277,7 +9277,7 @@ def main(): Void = {
     printLn(intToStr(n))
 }
 EOF
-"$GEISHA_BIN" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/t50_trap_order$EXE_EXT" "$TMP_DIR/t50_trap_order.gsa"
+"$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/t50_trap_order$EXE_EXT" "$TMP_DIR/t50_trap_order.sdr"
 if "$TMP_DIR/t50_trap_order$EXE_EXT" >"$TMP_DIR/t50_trap.out" 2>"$TMP_DIR/t50_trap.err"; then
     echo "FAIL [hof_trap_order]: expected non-zero exit on left-arg division by zero" >&2
     exit 1
@@ -9287,7 +9287,7 @@ if grep -Eq "^(B|C)$" "$TMP_DIR/t50_trap.out"; then
     exit 1
 fi
 if command -v node >/dev/null 2>&1; then
-    "$GEISHA_BIN" --target js -o "$TMP_DIR/t50_trap_order.mjs" "$TMP_DIR/t50_trap_order.gsa"
+    "$SIDRA_BIN" --target js -o "$TMP_DIR/t50_trap_order.mjs" "$TMP_DIR/t50_trap_order.sdr"
     if node "$TMP_DIR/t50_trap_order.mjs" >"$TMP_DIR/t50_trap_js.out" 2>"$TMP_DIR/t50_trap_js.err"; then
         echo "FAIL [hof_trap_order_js]: expected non-zero exit on JS left-arg division by zero" >&2
         exit 1
@@ -9296,7 +9296,7 @@ if command -v node >/dev/null 2>&1; then
         echo "FAIL [hof_trap_order_js_side_effect]: JS right arg executed before left arg trap!" >&2
         exit 1
     fi
-    "$GEISHA_BIN" --target wasm-gc -o "$TMP_DIR/t50_trap_order_wgc.wasm" "$TMP_DIR/t50_trap_order.gsa"
+    "$SIDRA_BIN" --target wasm-gc -o "$TMP_DIR/t50_trap_order_wgc.wasm" "$TMP_DIR/t50_trap_order.sdr"
     if node "$TMP_DIR/t50_trap_order_wgc.mjs" >"$TMP_DIR/t50_trap_wgc.out" 2>"$TMP_DIR/t50_trap_wgc.err"; then
         echo "FAIL [hof_trap_order_wgc]: expected non-zero exit on WasmGC left-arg division by zero" >&2
         exit 1
@@ -9309,7 +9309,7 @@ fi
 PASS=$((PASS + 1))
 
 # Cross-pass binder allocator hygiene (two leaf-inline passes + HOF combinator pass) & mutual cycle + WasmGC contracts=check
-cat > "$TMP_DIR/t50_leaf_two_pass.gsa" << 'EOF'
+cat > "$TMP_DIR/t50_leaf_two_pass.sdr" << 'EOF'
 use std.str.intToStr
 def identity(x: Int): Int = x
 pub extern def late(x: Int, y: Int): Int = { let f = (v: Int) -> v * 10; f(x) + y }
@@ -9336,29 +9336,29 @@ def main(): Void = {
     printLn(intToStr(r1) + "|" + intToStr(r2) + "|" + intToStr(r3))
 }
 EOF
-"$GEISHA_BIN" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/t50_leaf2_rel$EXE_EXT" "$TMP_DIR/t50_leaf_two_pass.gsa"
+"$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/t50_leaf2_rel$EXE_EXT" "$TMP_DIR/t50_leaf_two_pass.sdr"
 assert_eq "hof_two_pass_leaf_hygiene_rel" "27|27|4" "$("$TMP_DIR/t50_leaf2_rel$EXE_EXT")"
-"$GEISHA_BIN" --dev --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/t50_leaf2_dev$EXE_EXT" "$TMP_DIR/t50_leaf_two_pass.gsa"
+"$SIDRA_BIN" --dev --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/t50_leaf2_dev$EXE_EXT" "$TMP_DIR/t50_leaf_two_pass.sdr"
 assert_eq "hof_two_pass_leaf_hygiene_dev" "27|27|4" "$("$TMP_DIR/t50_leaf2_dev$EXE_EXT")"
 if command -v node >/dev/null 2>&1; then
-    "$GEISHA_BIN" --target js -o "$TMP_DIR/t50_leaf2_rel.mjs" "$TMP_DIR/t50_leaf_two_pass.gsa"
+    "$SIDRA_BIN" --target js -o "$TMP_DIR/t50_leaf2_rel.mjs" "$TMP_DIR/t50_leaf_two_pass.sdr"
     assert_eq "hof_two_pass_leaf_hygiene_js_rel" "27|27|4" "$(node "$TMP_DIR/t50_leaf2_rel.mjs")"
-    "$GEISHA_BIN" --dev --target js -o "$TMP_DIR/t50_leaf2_dev.mjs" "$TMP_DIR/t50_leaf_two_pass.gsa"
+    "$SIDRA_BIN" --dev --target js -o "$TMP_DIR/t50_leaf2_dev.mjs" "$TMP_DIR/t50_leaf_two_pass.sdr"
     assert_eq "hof_two_pass_leaf_hygiene_js_dev" "27|27|4" "$(node "$TMP_DIR/t50_leaf2_dev.mjs")"
-    "$GEISHA_BIN" --target wasm-gc -o "$TMP_DIR/t50_leaf2_wgc_rel.wasm" "$TMP_DIR/t50_leaf_two_pass.gsa"
+    "$SIDRA_BIN" --target wasm-gc -o "$TMP_DIR/t50_leaf2_wgc_rel.wasm" "$TMP_DIR/t50_leaf_two_pass.sdr"
     assert_eq "hof_two_pass_leaf_hygiene_wgc_rel" "27|27|4" "$(node "$TMP_DIR/t50_leaf2_wgc_rel.mjs")"
-    "$GEISHA_BIN" --dev --target wasm-gc -o "$TMP_DIR/t50_leaf2_wgc_dev.wasm" "$TMP_DIR/t50_leaf_two_pass.gsa"
+    "$SIDRA_BIN" --dev --target wasm-gc -o "$TMP_DIR/t50_leaf2_wgc_dev.wasm" "$TMP_DIR/t50_leaf_two_pass.sdr"
     assert_eq "hof_two_pass_leaf_hygiene_wgc_dev" "27|27|4" "$(node "$TMP_DIR/t50_leaf2_wgc_dev.mjs")"
 
-    cat > "$TMP_DIR/t50_wgc_contract_bad.gsa" << 'EOF'
+    cat > "$TMP_DIR/t50_wgc_contract_bad.sdr" << 'EOF'
 def checkIt(n: Int): Void = { assert(n > 0); printLn("ok") }
 def main(): Void = checkIt(cellGet(cellNew(0)))
 EOF
-    cat > "$TMP_DIR/t50_wgc_contract_ok.gsa" << 'EOF'
+    cat > "$TMP_DIR/t50_wgc_contract_ok.sdr" << 'EOF'
 def checkIt(n: Int): Void = { assert(n > 0); printLn("ok") }
 def main(): Void = checkIt(cellGet(cellNew(1)))
 EOF
-    "$GEISHA_BIN" --contracts=check --target wasm-gc -o "$TMP_DIR/t50_wgc_cbad_rel.wasm" "$TMP_DIR/t50_wgc_contract_bad.gsa"
+    "$SIDRA_BIN" --contracts=check --target wasm-gc -o "$TMP_DIR/t50_wgc_cbad_rel.wasm" "$TMP_DIR/t50_wgc_contract_bad.sdr"
     if node "$TMP_DIR/t50_wgc_cbad_rel.mjs" >"$TMP_DIR/t50_wgc_cbad_rel.out" 2>"$TMP_DIR/t50_wgc_cbad_rel.err"; then
         echo "FAIL [wgc_contracts_check_rel]: expected non-zero exit on failed assert" >&2
         exit 1
@@ -9367,7 +9367,7 @@ EOF
         echo "FAIL [wgc_contracts_check_rel_msg]: unexpected output/stderr on failed assert" >&2
         exit 1
     fi
-    "$GEISHA_BIN" --dev --contracts=check --target wasm-gc -o "$TMP_DIR/t50_wgc_cbad_dev.wasm" "$TMP_DIR/t50_wgc_contract_bad.gsa"
+    "$SIDRA_BIN" --dev --contracts=check --target wasm-gc -o "$TMP_DIR/t50_wgc_cbad_dev.wasm" "$TMP_DIR/t50_wgc_contract_bad.sdr"
     if node "$TMP_DIR/t50_wgc_cbad_dev.mjs" >"$TMP_DIR/t50_wgc_cbad_dev.out" 2>"$TMP_DIR/t50_wgc_cbad_dev.err"; then
         echo "FAIL [wgc_contracts_check_dev]: expected non-zero exit on failed assert in --dev" >&2
         exit 1
@@ -9376,57 +9376,57 @@ EOF
         echo "FAIL [wgc_contracts_check_dev_msg]: unexpected output/stderr on failed assert in --dev" >&2
         exit 1
     fi
-    "$GEISHA_BIN" --contracts=check --target wasm-gc -o "$TMP_DIR/t50_wgc_cok.wasm" "$TMP_DIR/t50_wgc_contract_ok.gsa"
+    "$SIDRA_BIN" --contracts=check --target wasm-gc -o "$TMP_DIR/t50_wgc_cok.wasm" "$TMP_DIR/t50_wgc_contract_ok.sdr"
     assert_eq "wgc_contracts_check_ok" "ok" "$(node "$TMP_DIR/t50_wgc_cok.mjs")"
 
-    # User-declared `__gs_contract_fail` (both String->Void and Int->Int, non-inlinable via `while`)
+    # User-declared `__sdr_contract_fail` (both String->Void and Int->Int, non-inlinable via `while`)
     # must NEVER collide with the compiler's internal `$gs$contract_fail` intrinsic on any backend/opt level.
-    cat > "$TMP_DIR/t50_user_cfail_str.gsa" << 'EOF'
-def __gs_contract_fail(s: String): Void = { while (false) (); printLn(s) }
-def guarded(n: Int): Void = { assert(n > 0); __gs_contract_fail("ordinary") }
+    cat > "$TMP_DIR/t50_user_cfail_str.sdr" << 'EOF'
+def __sdr_contract_fail(s: String): Void = { while (false) (); printLn(s) }
+def guarded(n: Int): Void = { assert(n > 0); __sdr_contract_fail("ordinary") }
 def main(): Void = guarded(cellGet(cellNew(1)))
 EOF
-    cat > "$TMP_DIR/t50_user_cfail_int.gsa" << 'EOF'
+    cat > "$TMP_DIR/t50_user_cfail_int.sdr" << 'EOF'
 use std.str.intToStr
-def __gs_contract_fail(x: Int): Int = { while (false) (); x + 1 }
-def main(): Void = printLn(intToStr(__gs_contract_fail(4)))
+def __sdr_contract_fail(x: Int): Int = { while (false) (); x + 1 }
+def main(): Void = printLn(intToStr(__sdr_contract_fail(4)))
 EOF
-    "$GEISHA_BIN" --contracts=erase --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/t50_ucf_str_rel$EXE_EXT" "$TMP_DIR/t50_user_cfail_str.gsa"
+    "$SIDRA_BIN" --contracts=erase --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/t50_ucf_str_rel$EXE_EXT" "$TMP_DIR/t50_user_cfail_str.sdr"
     assert_eq "user_cfail_str_nat_rel" "ordinary" "$("$TMP_DIR/t50_ucf_str_rel$EXE_EXT")"
-    "$GEISHA_BIN" --dev --contracts=check --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/t50_ucf_str_dev$EXE_EXT" "$TMP_DIR/t50_user_cfail_str.gsa"
+    "$SIDRA_BIN" --dev --contracts=check --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/t50_ucf_str_dev$EXE_EXT" "$TMP_DIR/t50_user_cfail_str.sdr"
     assert_eq "user_cfail_str_nat_dev_chk" "ordinary" "$("$TMP_DIR/t50_ucf_str_dev$EXE_EXT")"
-    "$GEISHA_BIN" --dev --contracts=erase --target js -o "$TMP_DIR/t50_ucf_str_dev.mjs" "$TMP_DIR/t50_user_cfail_str.gsa"
+    "$SIDRA_BIN" --dev --contracts=erase --target js -o "$TMP_DIR/t50_ucf_str_dev.mjs" "$TMP_DIR/t50_user_cfail_str.sdr"
     assert_eq "user_cfail_str_js_dev" "ordinary" "$(node "$TMP_DIR/t50_ucf_str_dev.mjs")"
-    "$GEISHA_BIN" --contracts=erase --target wasm-gc -o "$TMP_DIR/t50_ucf_str_wgc_rel.wasm" "$TMP_DIR/t50_user_cfail_str.gsa"
+    "$SIDRA_BIN" --contracts=erase --target wasm-gc -o "$TMP_DIR/t50_ucf_str_wgc_rel.wasm" "$TMP_DIR/t50_user_cfail_str.sdr"
     assert_eq "user_cfail_str_wgc_rel" "ordinary" "$(node "$TMP_DIR/t50_ucf_str_wgc_rel.mjs")"
-    "$GEISHA_BIN" --dev --contracts=erase --target wasm-gc -o "$TMP_DIR/t50_ucf_str_wgc_dev.wasm" "$TMP_DIR/t50_user_cfail_str.gsa"
+    "$SIDRA_BIN" --dev --contracts=erase --target wasm-gc -o "$TMP_DIR/t50_ucf_str_wgc_dev.wasm" "$TMP_DIR/t50_user_cfail_str.sdr"
     assert_eq "user_cfail_str_wgc_dev" "ordinary" "$(node "$TMP_DIR/t50_ucf_str_wgc_dev.mjs")"
-    "$GEISHA_BIN" --dev --contracts=check --target wasm-gc -o "$TMP_DIR/t50_ucf_str_wgc_chk.wasm" "$TMP_DIR/t50_user_cfail_str.gsa"
+    "$SIDRA_BIN" --dev --contracts=check --target wasm-gc -o "$TMP_DIR/t50_ucf_str_wgc_chk.wasm" "$TMP_DIR/t50_user_cfail_str.sdr"
     assert_eq "user_cfail_str_wgc_dev_chk" "ordinary" "$(node "$TMP_DIR/t50_ucf_str_wgc_chk.mjs")"
-    "$GEISHA_BIN" --dev --contracts=erase --target wasm-gc -o "$TMP_DIR/t50_ucf_int_wgc_dev.wasm" "$TMP_DIR/t50_user_cfail_int.gsa"
+    "$SIDRA_BIN" --dev --contracts=erase --target wasm-gc -o "$TMP_DIR/t50_ucf_int_wgc_dev.wasm" "$TMP_DIR/t50_user_cfail_int.sdr"
     assert_eq "user_cfail_int_wgc_dev" "5" "$(node "$TMP_DIR/t50_ucf_int_wgc_dev.mjs")"
 fi
 PASS=$((PASS + 1))
 
 # Extern local alias uniformity (no name special-casing) + --dev -e dump parity
-cat > "$TMP_DIR/t50_ext_a.gsa" << 'EOF'
+cat > "$TMP_DIR/t50_ext_a.sdr" << 'EOF'
 extern "abs" def c_exit(x: Int): Int
 def wrapExt(x: Int): Int = c_exit(x)
 def main(): Void = { let _ = wrapExt(-5); printLn("ok") }
 EOF
-cat > "$TMP_DIR/t50_ext_b.gsa" << 'EOF'
+cat > "$TMP_DIR/t50_ext_b.sdr" << 'EOF'
 extern "abs" def c_abs(x: Int): Int
 def wrapExt(x: Int): Int = c_abs(x)
 def main(): Void = { let _ = wrapExt(-5); printLn("ok") }
 EOF
-"$GEISHA_BIN" --dump-core "$TMP_DIR/t50_ext_a.gscore" -e -o "$TMP_DIR/t50_ext_a.ll" "$TMP_DIR/t50_ext_a.gsa"
-"$GEISHA_BIN" --dump-core "$TMP_DIR/t50_ext_b.gscore" -e -o "$TMP_DIR/t50_ext_b.ll" "$TMP_DIR/t50_ext_b.gsa"
-if ! grep -q '(fun "wrapExt"' "$TMP_DIR/t50_ext_a.gscore" || ! grep -q '(fun "wrapExt"' "$TMP_DIR/t50_ext_b.gscore"; then
+"$SIDRA_BIN" --dump-core "$TMP_DIR/t50_ext_a.sdrcore" -e -o "$TMP_DIR/t50_ext_a.ll" "$TMP_DIR/t50_ext_a.sdr"
+"$SIDRA_BIN" --dump-core "$TMP_DIR/t50_ext_b.sdrcore" -e -o "$TMP_DIR/t50_ext_b.ll" "$TMP_DIR/t50_ext_b.sdr"
+if ! grep -q '(fun "wrapExt"' "$TMP_DIR/t50_ext_a.sdrcore" || ! grep -q '(fun "wrapExt"' "$TMP_DIR/t50_ext_b.sdrcore"; then
     echo "FAIL [extern_alias_uniformity]: extern local alias changed inlining eligibility!" >&2
     exit 1
 fi
-"$GEISHA_BIN" --dev --dump-core "$TMP_DIR/t50_dev_e.gscore" -e -o "$TMP_DIR/t50_dev_e.ll" "$TMP_DIR/t50_general_hof_combinator_opt.gsa"
-if grep -q '\$spec\$' "$TMP_DIR/t50_dev_e.gscore"; then
+"$SIDRA_BIN" --dev --dump-core "$TMP_DIR/t50_dev_e.sdrcore" -e -o "$TMP_DIR/t50_dev_e.ll" "$TMP_DIR/t50_general_hof_combinator_opt.sdr"
+if grep -q '\$spec\$' "$TMP_DIR/t50_dev_e.sdrcore"; then
     echo "FAIL [dev_emit_ir_no_opt]: --dev -e should disable Core HOF specialization consistently with --dev build" >&2
     exit 1
 fi
@@ -9444,11 +9444,11 @@ fi
     echo '    let tailReuse = repLoop(2, f0, 0);'
     echo '    printLn(intToStr(cellGet(s) + tailReuse))'
     echo '}'
-} > "$TMP_DIR/t50_spec_cap.gsa"
-"$GEISHA_BIN" --dump-core "$TMP_DIR/t50_spec_cap.gscore" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/t50_spec_cap$EXE_EXT" "$TMP_DIR/t50_spec_cap.gsa"
+} > "$TMP_DIR/t50_spec_cap.sdr"
+"$SIDRA_BIN" --dump-core "$TMP_DIR/t50_spec_cap.sdrcore" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/t50_spec_cap$EXE_EXT" "$TMP_DIR/t50_spec_cap.sdr"
 assert_eq "hof_spec_cap_reuse_run" "2447" "$("$TMP_DIR/t50_spec_cap$EXE_EXT")"
-FIRST_SPEC_FN="$(grep -o 'repLoop\$spec\$[0-9]*' "$TMP_DIR/t50_spec_cap.gscore" | head -n 1)"
-SPEC_CALL_HITS="$(grep -o "apply-dir \"$FIRST_SPEC_FN\"" "$TMP_DIR/t50_spec_cap.gscore" | wc -l | tr -d ' ')"
+FIRST_SPEC_FN="$(grep -o 'repLoop\$spec\$[0-9]*' "$TMP_DIR/t50_spec_cap.sdrcore" | head -n 1)"
+SPEC_CALL_HITS="$(grep -o "apply-dir \"$FIRST_SPEC_FN\"" "$TMP_DIR/t50_spec_cap.sdrcore" | wc -l | tr -d ' ')"
 if [ "$SPEC_CALL_HITS" -lt 3 ]; then
     echo "FAIL [hof_spec_cap_reuse_ir]: expected $FIRST_SPEC_FN to be reused after 64-spec cap, got $SPEC_CALL_HITS apply-dir hits" >&2
     exit 1
@@ -9457,7 +9457,7 @@ PASS=$((PASS + 1))
 
 # 51. Parser Parsec Migration Regressions (CLI sibling isolation, diagnostic spans/hints, Parser compat API, & autocrlf fetch)
 mkdir -p "$TMP_DIR/t51_anc/dep/src" "$TMP_DIR/t51_anc/src" "$TMP_DIR/t51_anc/scratch"
-cat > "$TMP_DIR/t51_anc/geisha.toml" << 'EOF'
+cat > "$TMP_DIR/t51_anc/sidra.toml" << 'EOF'
 [package]
 name = "anc_root"
 version = "0.1.0"
@@ -9465,81 +9465,81 @@ version = "0.1.0"
 [deps]
 foo = { path = "./dep" }
 EOF
-cat > "$TMP_DIR/t51_anc/dep/geisha.toml" << 'EOF'
+cat > "$TMP_DIR/t51_anc/dep/sidra.toml" << 'EOF'
 [package]
 name = "foo"
 version = "0.1.0"
 EOF
-cat > "$TMP_DIR/t51_anc/dep/src/foo.gsa" << 'EOF'
+cat > "$TMP_DIR/t51_anc/dep/src/foo.sdr" << 'EOF'
 pub def label(): String = "dependency"
 EOF
-cat > "$TMP_DIR/t51_anc/src/main.gsa" << 'EOF'
+cat > "$TMP_DIR/t51_anc/src/main.sdr" << 'EOF'
 def main(): Void = ()
 EOF
-cat > "$TMP_DIR/t51_anc/foo.gsa" << 'EOF'
+cat > "$TMP_DIR/t51_anc/foo.sdr" << 'EOF'
 pub def label(): String = "local-root"
 EOF
-cat > "$TMP_DIR/t51_anc/scratch/foo.gsa" << 'EOF'
+cat > "$TMP_DIR/t51_anc/scratch/foo.sdr" << 'EOF'
 pub def label(): String = "sibling"
 EOF
-cat > "$TMP_DIR/t51_anc/scratch/main.gsa" << 'EOF'
+cat > "$TMP_DIR/t51_anc/scratch/main.sdr" << 'EOF'
 use foo.label
 def main(): Void = printLn(label())
 EOF
-ABS_GEISHA_T51="$(cd "$(dirname "$GEISHA_BIN")" && pwd)/$(basename "$GEISHA_BIN")"
-ABS_RT_T51="$(cd "$(dirname "$GEISHA_RUNTIME")" && pwd)/$(basename "$GEISHA_RUNTIME")"
-(cd "$TMP_DIR/t51_anc/scratch" && "$ABS_GEISHA_T51" --src-root . --runtime "$ABS_RT_T51" -o "$TMP_DIR/t51_sib$EXE_EXT" main.gsa)
+ABS_SIDRA_T51="$(cd "$(dirname "$SIDRA_BIN")" && pwd)/$(basename "$SIDRA_BIN")"
+ABS_RT_T51="$(cd "$(dirname "$SIDRA_RUNTIME")" && pwd)/$(basename "$SIDRA_RUNTIME")"
+(cd "$TMP_DIR/t51_anc/scratch" && "$ABS_SIDRA_T51" --src-root . --runtime "$ABS_RT_T51" -o "$TMP_DIR/t51_sib$EXE_EXT" main.sdr)
 assert_eq "cli_src_root_sibling_beats_ancestor_dep_native" "sibling" "$("$TMP_DIR/t51_sib$EXE_EXT")"
 if command -v node >/dev/null 2>&1; then
-    (cd "$TMP_DIR/t51_anc/scratch" && "$ABS_GEISHA_T51" --target js --src-root . -o "$TMP_DIR/t51_sib.mjs" main.gsa)
+    (cd "$TMP_DIR/t51_anc/scratch" && "$ABS_SIDRA_T51" --target js --src-root . -o "$TMP_DIR/t51_sib.mjs" main.sdr)
     assert_eq "cli_src_root_sibling_beats_ancestor_dep_js" "sibling" "$(node "$TMP_DIR/t51_sib.mjs")"
 fi
-(cd "$TMP_DIR/t51_anc/scratch" && "$ABS_GEISHA_T51" --src-root "$TMP_DIR/t51_anc" --runtime "$ABS_RT_T51" -o "$TMP_DIR/t51_proj$EXE_EXT" main.gsa)
+(cd "$TMP_DIR/t51_anc/scratch" && "$ABS_SIDRA_T51" --src-root "$TMP_DIR/t51_anc" --runtime "$ABS_RT_T51" -o "$TMP_DIR/t51_proj$EXE_EXT" main.sdr)
 assert_eq "cli_src_root_manifest_loads_dep_native" "dependency" "$("$TMP_DIR/t51_proj$EXE_EXT")"
-printf 'version = [\n' > "$TMP_DIR/t51_anc/geisha.lock"
-if (cd "$TMP_DIR/t51_anc/scratch" && "$ABS_GEISHA_T51" --src-root "$TMP_DIR/t51_anc" --runtime "$ABS_RT_T51" -o "$TMP_DIR/t51_badlock$EXE_EXT" main.gsa) >/dev/null 2>&1; then
-    echo "FAIL [cli_src_root_bad_lock_fail_closed]: expected failure on corrupt geisha.lock, but succeeded!" >&2
+printf 'version = [\n' > "$TMP_DIR/t51_anc/sidra.lock"
+if (cd "$TMP_DIR/t51_anc/scratch" && "$ABS_SIDRA_T51" --src-root "$TMP_DIR/t51_anc" --runtime "$ABS_RT_T51" -o "$TMP_DIR/t51_badlock$EXE_EXT" main.sdr) >/dev/null 2>&1; then
+    echo "FAIL [cli_src_root_bad_lock_fail_closed]: expected failure on corrupt sidra.lock, but succeeded!" >&2
     exit 1
 fi
-T51_BADLOCK_JSON="$(cd "$TMP_DIR/t51_anc/scratch" && "$ABS_GEISHA_T51" check --json --src-root "$TMP_DIR/t51_anc" main.gsa || true)"
+T51_BADLOCK_JSON="$(cd "$TMP_DIR/t51_anc/scratch" && "$ABS_SIDRA_T51" check --json --src-root "$TMP_DIR/t51_anc" main.sdr || true)"
 case "$T51_BADLOCK_JSON" in
     *'"ok":false'*'TOML'*) ;;
     *) echo "FAIL [cli_src_root_bad_lock_check_json]: expected ok:false TOML error, got: $T51_BADLOCK_JSON" >&2; exit 1 ;;
 esac
-(cd "$TMP_DIR/t51_anc/scratch" && "$ABS_GEISHA_T51" --src-root . --runtime "$ABS_RT_T51" -o "$TMP_DIR/t51_sib_badlock$EXE_EXT" main.gsa)
+(cd "$TMP_DIR/t51_anc/scratch" && "$ABS_SIDRA_T51" --src-root . --runtime "$ABS_RT_T51" -o "$TMP_DIR/t51_sib_badlock$EXE_EXT" main.sdr)
 assert_eq "cli_src_root_subdir_isolated_from_bad_lock" "sibling" "$("$TMP_DIR/t51_sib_badlock$EXE_EXT")"
-(cd "$TMP_DIR/t51_anc/scratch" && "$ABS_GEISHA_T51" --src-root "$TMP_DIR/t51_anc" --pkg "foo=$TMP_DIR/t51_anc/dep/src" --runtime "$ABS_RT_T51" -o "$TMP_DIR/t51_pkg_override$EXE_EXT" main.gsa)
+(cd "$TMP_DIR/t51_anc/scratch" && "$ABS_SIDRA_T51" --src-root "$TMP_DIR/t51_anc" --pkg "foo=$TMP_DIR/t51_anc/dep/src" --runtime "$ABS_RT_T51" -o "$TMP_DIR/t51_pkg_override$EXE_EXT" main.sdr)
 assert_eq "cli_src_root_explicit_pkg_overrides_bad_lock" "dependency" "$("$TMP_DIR/t51_pkg_override$EXE_EXT")"
-rm -f "$TMP_DIR/t51_anc/geisha.lock"
+rm -f "$TMP_DIR/t51_anc/sidra.lock"
 
 # Diagnostic spans & overflow hints: `-9223372036854775809` full span, `[1,2147483648]` `Int32` overflow hint, `open m.` EOF ident
-cat > "$TMP_DIR/t51_neg_ovf.gsa" << 'EOF'
+cat > "$TMP_DIR/t51_neg_ovf.sdr" << 'EOF'
 pub def x = -9223372036854775809
 EOF
-T51_NEG_DIAG="$("$GEISHA_BIN" check "$TMP_DIR/t51_neg_ovf.gsa" 2>&1 || true)"
+T51_NEG_DIAG="$("$SIDRA_BIN" check "$TMP_DIR/t51_neg_ovf.sdr" 2>&1 || true)"
 case "$T51_NEG_DIAG" in
     *"near: -9223372036854775809"*) ;;
     *) echo "FAIL [neg_int_overflow_span]: expected 'near: -9223372036854775809', got: $T51_NEG_DIAG" >&2; exit 1 ;;
 esac
-cat > "$TMP_DIR/t51_list_ovf.gsa" << 'EOF'
+cat > "$TMP_DIR/t51_list_ovf.sdr" << 'EOF'
 pub def x: List Int32 = [1i32, 2147483648]
 EOF
-T51_LIST_DIAG="$("$GEISHA_BIN" check "$TMP_DIR/t51_list_ovf.gsa" 2>&1 || true)"
+T51_LIST_DIAG="$("$SIDRA_BIN" check "$TMP_DIR/t51_list_ovf.sdr" 2>&1 || true)"
 case "$T51_LIST_DIAG" in
     *"out of 32-bit"*) ;;
     *) echo "FAIL [list_int_overflow_hint]: expected 32-bit overflow diagnostic, got: $T51_LIST_DIAG" >&2; exit 1 ;;
 esac
-cat > "$TMP_DIR/t51_open_dot.gsa" << 'EOF'
+cat > "$TMP_DIR/t51_open_dot.sdr" << 'EOF'
 use m.
 EOF
-T51_OPEN_DIAG="$("$GEISHA_BIN" check "$TMP_DIR/t51_open_dot.gsa" 2>&1 || true)"
+T51_OPEN_DIAG="$("$SIDRA_BIN" check "$TMP_DIR/t51_open_dot.sdr" 2>&1 || true)"
 case "$T51_OPEN_DIAG" in
     *"expected identifier"*|*"expected"*) ;;
     *) echo "FAIL [use_trailing_dot_diag]: expected syntax diagnostic, got: $T51_OPEN_DIAG" >&2; exit 1 ;;
 esac
 
 # Public `parser.{Parser, MkParser, newParser, parseExpr, parseDefinition}` compatibility + pendingItems + EOF trivia span
-cat > "$TMP_DIR/t51_api_compat.gsa" << 'EOF'
+cat > "$TMP_DIR/t51_api_compat.sdr" << 'EOF'
 use std.option.{Some, None}
 use std.result.{Ok, Err}
 use std.list.listLen
@@ -9601,7 +9601,7 @@ def main(): Void = {
         },
     };
     let esrc = "1 2 +   \n// eof\n";
-    let fid = diagRegisterFile("case.gsa", esrc);
+    let fid = diagRegisterFile("case.sdr", esrc);
     let seqRes = match tokenizeInFile(esrc, fid) {
         Err(e) -> e,
         Ok(ets) -> {
@@ -9658,40 +9658,40 @@ def main(): Void = {
 }
 EOF
 if [ -n "$PARSEC_PKG_SRC" ]; then
-    "$GEISHA_BIN" --src-root src --pkg "parsec=$PARSEC_PKG_SRC" -o "$TMP_DIR/t51_api_compat$EXE_EXT" "$TMP_DIR/t51_api_compat.gsa"
+    "$SIDRA_BIN" --src-root src --pkg "parsec=$PARSEC_PKG_SRC" -o "$TMP_DIR/t51_api_compat$EXE_EXT" "$TMP_DIR/t51_api_compat.sdr"
     assert_eq "parser_public_api_and_deep_paren_type" "Box:1|0:1|16:16|512|gcOk" "$("$TMP_DIR/t51_api_compat$EXE_EXT")"
 fi
 
-# Cold `GEISHA_HOME` single-file check must NOT fetch ancestor `[deps]`, while project `check` reports corrupted `geisha.lock`
+# Cold `SIDRA_HOME` single-file check must NOT fetch ancestor `[deps]`, while project `check` reports corrupted `sidra.lock`
 mkdir -p "$TMP_DIR/t51_cold_home" "$TMP_DIR/t51_lock_proj/src" "$TMP_DIR/t51_lock_proj/sub"
-cp geisha.toml geisha.lock "$TMP_DIR/t51_lock_proj/"
-cat > "$TMP_DIR/t51_lock_proj/src/geisha.gsa" << 'EOF'
+cp sidra.toml sidra.lock "$TMP_DIR/t51_lock_proj/"
+cat > "$TMP_DIR/t51_lock_proj/src/sidra.sdr" << 'EOF'
 def main(): Void = ()
 EOF
-cat > "$TMP_DIR/t51_lock_proj/sub/standalone.gsa" << 'EOF'
+cat > "$TMP_DIR/t51_lock_proj/sub/standalone.sdr" << 'EOF'
 def main(): Void = ()
 EOF
-(cd "$TMP_DIR/t51_lock_proj/sub" && GEISHA_HOME="$TMP_DIR/t51_cold_home" "$ABS_GEISHA_T51" check standalone.gsa >/dev/null)
+(cd "$TMP_DIR/t51_lock_proj/sub" && SIDRA_HOME="$TMP_DIR/t51_cold_home" "$ABS_SIDRA_T51" check standalone.sdr >/dev/null)
 if [ -d "$TMP_DIR/t51_cold_home/cache/p" ] && [ -n "$(ls -A "$TMP_DIR/t51_cold_home/cache/p" 2>/dev/null)" ]; then
     echo "FAIL [cold_single_file_no_dep_fetch]: standalone check populated $TMP_DIR/t51_cold_home/cache/p!" >&2
     exit 1
 fi
-printf 'version = [\n' > "$TMP_DIR/t51_lock_proj/geisha.lock"
-T51_BADLOCK_OUT="$(cd "$TMP_DIR/t51_lock_proj" && "$ABS_GEISHA_T51" check 2>&1 || true)"
+printf 'version = [\n' > "$TMP_DIR/t51_lock_proj/sidra.lock"
+T51_BADLOCK_OUT="$(cd "$TMP_DIR/t51_lock_proj" && "$ABS_SIDRA_T51" check 2>&1 || true)"
 case "$T51_BADLOCK_OUT" in
     *"TOML"*) ;;
-    *) echo "FAIL [project_corrupt_lock_error]: expected TOML error on corrupt geisha.lock, got: $T51_BADLOCK_OUT" >&2; exit 1 ;;
+    *) echo "FAIL [project_corrupt_lock_error]: expected TOML error on corrupt sidra.lock, got: $T51_BADLOCK_OUT" >&2; exit 1 ;;
 esac
 
-"$GEISHA_BIN" --src-root src --pkg "parsec=$PARSEC_PKG_SRC" -o "$TMP_DIR/param_escape$EXE_EXT" tests/param_escape.gsa
+"$SIDRA_BIN" --src-root src --pkg "parsec=$PARSEC_PKG_SRC" -o "$TMP_DIR/param_escape$EXE_EXT" tests/param_escape.sdr
 assert_eq "array_get_parameter_effects" "PARAM_ESCAPE_OK" "$("$TMP_DIR/param_escape$EXE_EXT")"
 
 # 511. Scoped array/string lowering, deep records, bootstrap IR target-independence & scanned regions
-"$GEISHA_BIN" -e -o "$TMP_DIR/scope_alloc.ll" tests/scope_alloc.gsa
+"$SIDRA_BIN" -e -o "$TMP_DIR/scope_alloc.ll" tests/scope_alloc.sdr
 FIXED_SCOPE_IR="$(sed -n '/^define .*@fixedScratch(/,/^}/p' "$TMP_DIR/scope_alloc.ll")"
 assert_eq "scoped_fixed_slot" 1 "$(printf '%s\n' "$FIXED_SCOPE_IR" | grep -c 'alloca \[13 x i64\]')"
-"$GEISHA_BIN" --no-main --boot-sym scope_boot -e -o "$TMP_DIR/scope_boot.ll" tests/scope_alloc.gsa
-BOOT_SCOPE_IR="$(sed -n '/^define .*@__geisha_init(/,/^}/p' "$TMP_DIR/scope_boot.ll")"
+"$SIDRA_BIN" --no-main --boot-sym scope_boot -e -o "$TMP_DIR/scope_boot.ll" tests/scope_alloc.sdr
+BOOT_SCOPE_IR="$(sed -n '/^define .*@__sidra_init(/,/^}/p' "$TMP_DIR/scope_boot.ll")"
 assert_eq "custom_boot_main_planned_storage" 1 "$(printf '%s\n' "$BOOT_SCOPE_IR" | grep -c 'alloca \[13 x i64\]')"
 grep -q '^define void @scope_boot()' "$TMP_DIR/scope_boot.ll"
 TAIL_SCOPE_IR="$(sed -n '/^define .*@countTail(/,/^}/p' "$TMP_DIR/scope_alloc.ll")"
@@ -9699,24 +9699,24 @@ if ! printf '%s\n' "$TAIL_SCOPE_IR" | grep -q 'tail call i64 @countTail('; then
     echo "FAIL [scoped_tail_call]: countTail lost its tail call" >&2
     exit 1
 fi
-if printf '%s\n' "$TAIL_SCOPE_IR" | grep -q '@gs_scoped_'; then
+if printf '%s\n' "$TAIL_SCOPE_IR" | grep -q '@sdr_scoped_'; then
     echo "FAIL [scoped_tail_call]: a live scoped block would have crossed the tail call" >&2
     exit 1
 fi
 echo "PASS [scoped_tail_call]"
 
-SCOPED_ALLOCS="$(grep -c 'call ptr @gs_scoped_alloc' "$TMP_DIR/scope_alloc.ll")"
-SCOPED_FREES="$(grep -c 'call void @gs_scoped_free' "$TMP_DIR/scope_alloc.ll")"
+SCOPED_ALLOCS="$(grep -c 'call ptr @sdr_scoped_alloc' "$TMP_DIR/scope_alloc.ll")"
+SCOPED_FREES="$(grep -c 'call void @sdr_scoped_free' "$TMP_DIR/scope_alloc.ll")"
 test "$SCOPED_ALLOCS" -gt 0
 assert_eq "scoped_allocations_balanced" "$SCOPED_ALLOCS" "$SCOPED_FREES"
-"$GEISHA_BIN" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/scope_alloc$EXE_EXT" tests/scope_alloc.gsa
+"$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/scope_alloc$EXE_EXT" tests/scope_alloc.sdr
 assert_eq "scoped_alloc_escape_boundaries" "SCOPE_ALLOC_OK" \
-    "$(GEISHA_GC_HEAP_WORDS=4096 GEISHA_THREADS=4 "$TMP_DIR/scope_alloc$EXE_EXT")"
+    "$(SIDRA_GC_HEAP_WORDS=4096 SIDRA_THREADS=4 "$TMP_DIR/scope_alloc$EXE_EXT")"
 
-"$GEISHA_BIN" -e -o "$TMP_DIR/pointer_scope.ll" tests/pointer_array_scope.gsa
+"$SIDRA_BIN" -e -o "$TMP_DIR/pointer_scope.ll" tests/pointer_array_scope.sdr
 POINTER_SCOPE_IR="$(sed -n '/^define .*@localRoots(/,/^}/p' "$TMP_DIR/pointer_scope.ll")"
-assert_eq "scoped_pointer_local_alloc" 1 "$(printf '%s\n' "$POINTER_SCOPE_IR" | grep -c 'call ptr @gs_scoped_ptr_alloc')"
-assert_eq "scoped_pointer_local_free" 1 "$(printf '%s\n' "$POINTER_SCOPE_IR" | grep -c 'call void @gs_scoped_ptr_free')"
+assert_eq "scoped_pointer_local_alloc" 1 "$(printf '%s\n' "$POINTER_SCOPE_IR" | grep -c 'call ptr @sdr_scoped_ptr_alloc')"
+assert_eq "scoped_pointer_local_free" 1 "$(printf '%s\n' "$POINTER_SCOPE_IR" | grep -c 'call void @sdr_scoped_ptr_free')"
 grep -q 'private unnamed_addr constant \[2 x i32\] \[i32 16, i32 32\]' "$TMP_DIR/pointer_scope.ll"
 DIRTY_AGGREGATE_IR="$(sed -n '/^define .*@dirtyAggregateSurvivesMinor(/,/^}/p' "$TMP_DIR/pointer_scope.ll")"
 assert_eq "scoped_aggregate_pointer_write_barrier" 1 "$(printf '%s\n' "$DIRTY_AGGREGATE_IR" | grep -c 'call void @gc_write_barrier')"
@@ -9724,20 +9724,20 @@ POINTER_ESCAPE_IR="$(sed -n '/^define .*@escaping(/,/^}/p' "$TMP_DIR/pointer_sco
 assert_eq "escaping_pointer_array_keeps_gc_storage" 1 "$(printf '%s\n' "$POINTER_ESCAPE_IR" | grep -cE 'call ptr @gc_alloc(_typed_array|_typed)?\(')"
 POINTER_TAIL_IR="$(sed -n '/^define .*@tail(/,/^}/p' "$TMP_DIR/pointer_scope.ll")"
 printf '%s\n' "$POINTER_TAIL_IR" | grep -q 'tail call i64 @tail('
-if printf '%s\n' "$POINTER_TAIL_IR" | grep -q '@gs_scoped_ptr_'; then
+if printf '%s\n' "$POINTER_TAIL_IR" | grep -q '@sdr_scoped_ptr_'; then
     echo "FAIL [scoped_pointer_tail_call]: a live array would cross the tail call" >&2
     exit 1
 fi
-"$GEISHA_BIN" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/pointer_scope$EXE_EXT" tests/pointer_array_scope.gsa
+"$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/pointer_scope$EXE_EXT" tests/pointer_array_scope.sdr
 assert_eq "scoped_pointer_arrays_forced_major" "POINTER_ARRAY_SCOPE_OK" \
-    "$(GEISHA_GC_HEAP_WORDS=4096 GEISHA_THREADS=4 "$TMP_DIR/pointer_scope$EXE_EXT")"
+    "$(SIDRA_GC_HEAP_WORDS=4096 SIDRA_THREADS=4 "$TMP_DIR/pointer_scope$EXE_EXT")"
 # Deep records must use the same 16-byte layout for array stores and roots.
-"$GEISHA_BIN" -e -o "$TMP_DIR/warm33.ll" tests/warm33.gsa
+"$SIDRA_BIN" -e -o "$TMP_DIR/warm33.ll" tests/warm33.sdr
 WARM33_IR="$(sed -n '/^define .*@roundTrip(/,/^}/p' "$TMP_DIR/warm33.ll")"
-assert_eq "deep_pointer_array_stride" 3 "$(printf '%s\n' "$WARM33_IR" | grep -c 'call ptr @gs_scoped_ptr_alloc(i64 [^,]*, i64 16,')"
-"$GEISHA_BIN" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/warm33$EXE_EXT" tests/warm33.gsa
+assert_eq "deep_pointer_array_stride" 3 "$(printf '%s\n' "$WARM33_IR" | grep -c 'call ptr @sdr_scoped_ptr_alloc(i64 [^,]*, i64 16,')"
+"$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/warm33$EXE_EXT" tests/warm33.sdr
 assert_eq "deep_pointer_array_round_trip" "WARM33_OK" \
-    "$(GEISHA_GC_HEAP_WORDS=4096 "$TMP_DIR/warm33$EXE_EXT")"
+    "$(SIDRA_GC_HEAP_WORDS=4096 "$TMP_DIR/warm33$EXE_EXT")"
 PASS=$((PASS + 1))
 
 # Bootstrap IR target-independence: zero target-specific SIMD intrinsic declarations/calls in `./build/stage2.ll`
@@ -9749,75 +9749,75 @@ if [ -f "./build/stage2.ll" ]; then
 fi
 PASS=$((PASS + 1))
 
-"$GEISHA_BIN" -e -o "$TMP_DIR/owned_container.ll" tests/owned_container.gsa
+"$SIDRA_BIN" -e -o "$TMP_DIR/owned_container.ll" tests/owned_container.sdr
 OWNED_IR="$(sed -n '/^define .*@scalarGrowth(/,/^}/p' "$TMP_DIR/owned_container.ll")"
 assert_eq "compact_container_slots" 1 "$(printf '%s\n' "$OWNED_IR" | grep -c 'alloca { { i64, ptr }, { i64, i64 } }')"
-assert_eq "owned_container_exit_release" 1 "$(printf '%s\n' "$OWNED_IR" | grep -c 'call void @gs_scoped_free')"
+assert_eq "owned_container_exit_release" 1 "$(printf '%s\n' "$OWNED_IR" | grep -c 'call void @sdr_scoped_free')"
 RESIZE_IR="$(sed -n '/^define .*\$gs\$owned\$0\$0\$addPocket/,/^}/p' "$TMP_DIR/owned_container.ll")"
-assert_eq "owned_container_resize_release" 1 "$(printf '%s\n' "$RESIZE_IR" | grep -c 'call void @gs_scoped_free')"
+assert_eq "owned_container_resize_release" 1 "$(printf '%s\n' "$RESIZE_IR" | grep -c 'call void @sdr_scoped_free')"
 for elem in String Token; do
     VEC_RESIZE_IR="$(sed -n "/^define .*\\\$gs\\\$owned\\\$0\\\$0\\\$std.vec.vecPush_${elem}/,/^}/p" "$TMP_DIR/pointer_scope.ll")"
-    assert_eq "owned_vec_${elem}_resize_release" 1 "$(printf '%s\n' "$VEC_RESIZE_IR" | grep -c 'call void @gs_scoped_ptr_free')"
+    assert_eq "owned_vec_${elem}_resize_release" 1 "$(printf '%s\n' "$VEC_RESIZE_IR" | grep -c 'call void @sdr_scoped_ptr_free')"
 done
-"$GEISHA_BIN" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/owned_container$EXE_EXT" tests/owned_container.gsa
+"$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/owned_container$EXE_EXT" tests/owned_container.sdr
 assert_eq "owned_container_forced_major" "OWNED_CONTAINER_OK" \
-    "$(GEISHA_GC_HEAP_WORDS=4096 "$TMP_DIR/owned_container$EXE_EXT")"
+    "$(SIDRA_GC_HEAP_WORDS=4096 "$TMP_DIR/owned_container$EXE_EXT")"
 
-"$GEISHA_BIN" -e -o "$TMP_DIR/container_cert_edges.ll" tests/container_cert_edges.gsa
+"$SIDRA_BIN" -e -o "$TMP_DIR/container_cert_edges.ll" tests/container_cert_edges.sdr
 for caller in nestedCaller nestedRebindCaller; do
     NESTED_IR="$(sed -n "/^define .*@${caller}(/,/^}/p" "$TMP_DIR/container_cert_edges.ll")"
     assert_eq "${caller}_gc_allocation" 1 "$(printf '%s\n' "$NESTED_IR" | grep -c 'call ptr @gc_alloc_atomic_uninit')"
-    assert_eq "${caller}_no_explicit_release" 0 "$(printf '%s\n' "$NESTED_IR" | grep -c 'call void @gs_scoped_free')"
+    assert_eq "${caller}_no_explicit_release" 0 "$(printf '%s\n' "$NESTED_IR" | grep -c 'call void @sdr_scoped_free')"
 done
 assert_eq "branch_bind_no_specialization" 0 "$(grep -c '^define .*\$gs\$.*\$branchTouch' "$TMP_DIR/container_cert_edges.ll")"
-"$GEISHA_BIN" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/container_cert_edges$EXE_EXT" tests/container_cert_edges.gsa
+"$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/container_cert_edges$EXE_EXT" tests/container_cert_edges.sdr
 assert_eq "container_cert_edges_forced_major" "CONTAINER_CERT_EDGES_OK" \
-    "$(GEISHA_GC_HEAP_WORDS=4096 "$TMP_DIR/container_cert_edges$EXE_EXT")"
+    "$(SIDRA_GC_HEAP_WORDS=4096 "$TMP_DIR/container_cert_edges$EXE_EXT")"
 
-"$GEISHA_BIN" -e -o "$TMP_DIR/scope_region.ll" tests/scope_region.gsa
+"$SIDRA_BIN" -e -o "$TMP_DIR/scope_region.ll" tests/scope_region.sdr
 REGION_IR="$(sed -n '/^define .*\$gs\$region\$.*\$build/,/^}/p' "$TMP_DIR/scope_region.ll")"
-assert_eq "out_region_caller_handle" 1 "$(printf '%s\n' "$REGION_IR" | grep -c 'call ptr @gs_region_alloc(ptr %fvs')"
+assert_eq "out_region_caller_handle" 1 "$(printf '%s\n' "$REGION_IR" | grep -c 'call ptr @sdr_region_alloc(ptr %fvs')"
 assert_eq "out_region_tail_calls" 2 "$(grep -c 'tail call ptr .*\$gs\$region.*bounce' "$TMP_DIR/scope_region.ll")"
-assert_eq "region_scope_release" 1 "$(grep -q 'call void @gs_region_release' "$TMP_DIR/scope_region.ll" && echo 1)"
-"$GEISHA_BIN" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/scope_region$EXE_EXT" tests/scope_region.gsa
+assert_eq "region_scope_release" 1 "$(grep -q 'call void @sdr_region_release' "$TMP_DIR/scope_region.ll" && echo 1)"
+"$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/scope_region$EXE_EXT" tests/scope_region.sdr
 assert_eq "scope_region_forced_major" "SCOPE_REGION_OK" \
-    "$(GEISHA_GC_HEAP_WORDS=4096 "$TMP_DIR/scope_region$EXE_EXT")"
+    "$(SIDRA_GC_HEAP_WORDS=4096 "$TMP_DIR/scope_region$EXE_EXT")"
 SCANNED_IR="$(sed -n '/^define .*\$gs\$region\$.*\$scanned"/,/^}/p' "$TMP_DIR/scope_region.ll")"
 assert_eq "scanned_out_region_caller_handle" 1 \
-    "$(printf '%s\n' "$SCANNED_IR" | grep -c 'call ptr @gs_region_scanned_alloc(ptr %fvs, i64 515)')"
-"$GEISHA_BIN" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/scanned_region$EXE_EXT" tests/scanned_region.gsa
+    "$(printf '%s\n' "$SCANNED_IR" | grep -c 'call ptr @sdr_region_scanned_alloc(ptr %fvs, i64 515)')"
+"$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/scanned_region$EXE_EXT" tests/scanned_region.sdr
 assert_eq "scanned_region_concurrent_collections" "SCANNED_REGION_OK" \
-    "$(GEISHA_GC_HEAP_WORDS=4096 GEISHA_THREADS=4 "$TMP_DIR/scanned_region$EXE_EXT")"
+    "$(SIDRA_GC_HEAP_WORDS=4096 SIDRA_THREADS=4 "$TMP_DIR/scanned_region$EXE_EXT")"
 
 # The FFI-free scanned region probe has the same result on native, JS, and WasmGC.
-REGION_PORTABLE=tests/scanned_region_portable.gsa
-"$GEISHA_BIN" -e -o "$TMP_DIR/portable_region.ll" "$REGION_PORTABLE"
-if ! grep -q 'call ptr @gs_region_scanned_alloc' "$TMP_DIR/portable_region.ll"; then
+REGION_PORTABLE=tests/scanned_region_portable.sdr
+"$SIDRA_BIN" -e -o "$TMP_DIR/portable_region.ll" "$REGION_PORTABLE"
+if ! grep -q 'call ptr @sdr_region_scanned_alloc' "$TMP_DIR/portable_region.ll"; then
     echo "FAIL [portable_region_native]: expected a scanned region allocation" >&2
     exit 1
 fi
-"$GEISHA_BIN" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/portable_region$EXE_EXT" "$REGION_PORTABLE"
-assert_eq "portable_region_native" 199 "$(GEISHA_GC_HEAP_WORDS=4096 "$TMP_DIR/portable_region$EXE_EXT")"
+"$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/portable_region$EXE_EXT" "$REGION_PORTABLE"
+assert_eq "portable_region_native" 199 "$(SIDRA_GC_HEAP_WORDS=4096 "$TMP_DIR/portable_region$EXE_EXT")"
 if command -v node >/dev/null 2>&1; then
-    "$GEISHA_BIN" --target js -o "$TMP_DIR/portable_region_js.mjs" "$REGION_PORTABLE"
+    "$SIDRA_BIN" --target js -o "$TMP_DIR/portable_region_js.mjs" "$REGION_PORTABLE"
     assert_eq "portable_region_js" 199 "$(node "$TMP_DIR/portable_region_js.mjs")"
-    "$GEISHA_BIN" --target wasm-gc -o "$TMP_DIR/portable_region_gc.wasm" "$REGION_PORTABLE"
+    "$SIDRA_BIN" --target wasm-gc -o "$TMP_DIR/portable_region_gc.wasm" "$REGION_PORTABLE"
     assert_eq "portable_region_wasmgc" 199 "$(node "$TMP_DIR/portable_region_gc.mjs")"
 fi
 
 # 512. Generic maps (collision chains, tombstones, hash parity) & ForeignPtr -> ScopedPtr auto-borrow
-"$GEISHA_BIN" --contracts=check --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/generic_map$EXE_EXT" tests/generic_map.gsa
+"$SIDRA_BIN" --contracts=check --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/generic_map$EXE_EXT" tests/generic_map.sdr
 MAP_EXPECTED='1|1069304712'
-assert_eq "map_native" "$MAP_EXPECTED" "$(GEISHA_GC_HEAP_WORDS=4096 "$TMP_DIR/generic_map$EXE_EXT")"
+assert_eq "map_native" "$MAP_EXPECTED" "$(SIDRA_GC_HEAP_WORDS=4096 "$TMP_DIR/generic_map$EXE_EXT")"
 if command -v node >/dev/null 2>&1; then
-    "$GEISHA_BIN" --contracts=check --target js -o "$TMP_DIR/generic_map_js.mjs" tests/generic_map.gsa
+    "$SIDRA_BIN" --contracts=check --target js -o "$TMP_DIR/generic_map_js.mjs" tests/generic_map.sdr
     assert_eq "map_js" "$MAP_EXPECTED" "$(node "$TMP_DIR/generic_map_js.mjs")"
-    "$GEISHA_BIN" --contracts=check --target wasm-gc -o "$TMP_DIR/generic_map_gc.wasm" tests/generic_map.gsa
+    "$SIDRA_BIN" --contracts=check --target wasm-gc -o "$TMP_DIR/generic_map_gc.wasm" tests/generic_map.sdr
     assert_eq "map_wasmgc" "$MAP_EXPECTED" "$(node "$TMP_DIR/generic_map_gc.mjs")"
 fi
 
-# General ForeignPtr -> ScopedPtr auto-borrow across regular Geisha functions, builtins, and transparent newtypes
-"$GEISHA_BIN" -e -o "$TMP_DIR/auto_borrow.ll" tests/auto_borrow_foreign_ptr.gsa
+# General ForeignPtr -> ScopedPtr auto-borrow across regular Sidra functions, builtins, and transparent newtypes
+"$SIDRA_BIN" -e -o "$TMP_DIR/auto_borrow.ll" tests/auto_borrow_foreign_ptr.sdr
 if ! grep -q 'call void asm sideeffect "", "r,~{memory}"' "$TMP_DIR/auto_borrow.ll"; then
     echo "FAIL [auto_borrow_keepalive_ir]: expected compiler keep-alive asm barrier in LLVM IR" >&2
     exit 1
@@ -9825,12 +9825,12 @@ fi
 echo "PASS [auto_borrow_keepalive_ir]: keep-alive barrier verified in LLVM IR"
 PASS=$((PASS + 1))
 
-"$GEISHA_BIN" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/auto_borrow$EXE_EXT" tests/auto_borrow_foreign_ptr.gsa
-assert_eq "auto_borrow_native" 1 "$(GEISHA_GC_HEAP_WORDS=4096 "$TMP_DIR/auto_borrow$EXE_EXT")"
+"$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/auto_borrow$EXE_EXT" tests/auto_borrow_foreign_ptr.sdr
+assert_eq "auto_borrow_native" 1 "$(SIDRA_GC_HEAP_WORDS=4096 "$TMP_DIR/auto_borrow$EXE_EXT")"
 if command -v node >/dev/null 2>&1; then
-    "$GEISHA_BIN" --target js -o "$TMP_DIR/auto_borrow_js.mjs" tests/auto_borrow_foreign_ptr.gsa
+    "$SIDRA_BIN" --target js -o "$TMP_DIR/auto_borrow_js.mjs" tests/auto_borrow_foreign_ptr.sdr
     assert_eq "auto_borrow_js" 1 "$(node "$TMP_DIR/auto_borrow_js.mjs")"
-    "$GEISHA_BIN" --target wasm-gc -o "$TMP_DIR/auto_borrow_gc.wasm" tests/auto_borrow_foreign_ptr.gsa
+    "$SIDRA_BIN" --target wasm-gc -o "$TMP_DIR/auto_borrow_gc.wasm" tests/auto_borrow_foreign_ptr.sdr
     assert_eq "auto_borrow_wasmgc" 1 "$(node "$TMP_DIR/auto_borrow_gc.mjs")"
 fi
 
@@ -9863,7 +9863,7 @@ int32_t ab_freed_count(void) {
     return g_freed;
 }
 EOF
-cat > "$TMP_DIR/ab_gc_keepalive.gsa" << 'EOF'
+cat > "$TMP_DIR/ab_gc_keepalive.sdr" << 'EOF'
 use std.str.intToStr
 extern "ab_alloc_box" def abAllocBox(v: Int): Ptr
 extern "ab_finalizer_fn" def abFinalizerFn(): Ptr
@@ -9894,12 +9894,12 @@ def main(): Void = {
     printLn(intToStr(v))
 }
 EOF
-"$GEISHA_BIN" -e -o "$TMP_DIR/ab_gc_keepalive.ll" "$TMP_DIR/ab_gc_keepalive.gsa"
-$CC $HOST_CC_TARGET -O2 -Wno-override-module -x ir "$TMP_DIR/ab_gc_keepalive.ll" -x c "$TMP_DIR/ab_finalizer.c" -x none "$GEISHA_RUNTIME" $HOST_CC_PTHREAD $HOST_CC_LIBS -o "$TMP_DIR/ab_gc_keepalive$EXE_EXT"
-assert_eq "auto_borrow_gc_keepalive_stress" 12345 "$(GEISHA_GC_HEAP_WORDS=4096 "$TMP_DIR/ab_gc_keepalive$EXE_EXT")"
+"$SIDRA_BIN" -e -o "$TMP_DIR/ab_gc_keepalive.ll" "$TMP_DIR/ab_gc_keepalive.sdr"
+$CC $HOST_CC_TARGET -O2 -Wno-override-module -x ir "$TMP_DIR/ab_gc_keepalive.ll" -x c "$TMP_DIR/ab_finalizer.c" -x none "$SIDRA_RUNTIME" $HOST_CC_PTHREAD $HOST_CC_LIBS -o "$TMP_DIR/ab_gc_keepalive$EXE_EXT"
+assert_eq "auto_borrow_gc_keepalive_stress" 12345 "$(SIDRA_GC_HEAP_WORDS=4096 "$TMP_DIR/ab_gc_keepalive$EXE_EXT")"
 
 # Negative compile-fail tests: auto-borrowed ScopedPtr / transparent newtype / $Scoped closure cannot escape
-cat > "$TMP_DIR/ab_escape_direct.gsa" << 'EOF'
+cat > "$TMP_DIR/ab_escape_direct.sdr" << 'EOF'
 def idScoped(p: ScopedPtr): ScopedPtr = p
 def main(): Void = {
     let fp = foreignPtrAlloc(intToI64(16));
@@ -9907,28 +9907,28 @@ def main(): Void = {
     ()
 }
 EOF
-if "$GEISHA_BIN" check "$TMP_DIR/ab_escape_direct.gsa" >/dev/null 2>&1; then
+if "$SIDRA_BIN" check "$TMP_DIR/ab_escape_direct.sdr" >/dev/null 2>&1; then
     echo "FAIL [ab_escape_direct]: returning ScopedPtr from auto-borrowed call should be rejected" >&2
     exit 1
 fi
 echo "PASS [ab_escape_direct]: rejected escaping ScopedPtr from auto-borrowed call"
 PASS=$((PASS + 1))
 
-cat > "$TMP_DIR/ab_escape_offset.gsa" << 'EOF'
+cat > "$TMP_DIR/ab_escape_offset.sdr" << 'EOF'
 def main(): Void = {
     let fp = foreignPtrAlloc(intToI64(16));
     let _ = scopedPtrOffset(fp, 4);
     ()
 }
 EOF
-if "$GEISHA_BIN" check "$TMP_DIR/ab_escape_offset.gsa" >/dev/null 2>&1; then
+if "$SIDRA_BIN" check "$TMP_DIR/ab_escape_offset.sdr" >/dev/null 2>&1; then
     echo "FAIL [ab_escape_offset]: scopedPtrOffset(fp, 4) should be rejected by NoScoped" >&2
     exit 1
 fi
 echo "PASS [ab_escape_offset]: rejected escaping ScopedPtr from scopedPtrOffset(fp, 4)"
 PASS=$((PASS + 1))
 
-cat > "$TMP_DIR/ab_escape_ctor.gsa" << 'EOF'
+cat > "$TMP_DIR/ab_escape_ctor.sdr" << 'EOF'
 data Id a (ForeignPtr)
 data ViewRef (ScopedPtr)
 def main(): Void = {
@@ -9937,14 +9937,14 @@ def main(): Void = {
     ()
 }
 EOF
-if "$GEISHA_BIN" check "$TMP_DIR/ab_escape_ctor.gsa" >/dev/null 2>&1; then
+if "$SIDRA_BIN" check "$TMP_DIR/ab_escape_ctor.sdr" >/dev/null 2>&1; then
     echo "FAIL [ab_escape_ctor]: ViewRef(id) should be rejected by NoScoped" >&2
     exit 1
 fi
 echo "PASS [ab_escape_ctor]: rejected constructing escaping ViewRef from Id"
 PASS=$((PASS + 1))
 
-cat > "$TMP_DIR/ab_escape_closure.gsa" << 'EOF'
+cat > "$TMP_DIR/ab_escape_closure.sdr" << 'EOF'
 data ViewRef (ScopedPtr)
 def makeReader(v: ViewRef): () -> Int = () -> match v { ViewRef(p) -> scopedPtrReadI32Le(p, 0) }
 def main(): Void = {
@@ -9953,14 +9953,14 @@ def main(): Void = {
     ()
 }
 EOF
-if "$GEISHA_BIN" check "$TMP_DIR/ab_escape_closure.gsa" >/dev/null 2>&1; then
+if "$SIDRA_BIN" check "$TMP_DIR/ab_escape_closure.sdr" >/dev/null 2>&1; then
     echo 'FAIL [ab_escape_closure]: returning $Scoped closure from auto-borrowed call should be rejected' >&2
     exit 1
 fi
 echo 'PASS [ab_escape_closure]: rejected escaping $Scoped closure from auto-borrowed call'
 PASS=$((PASS + 1))
 
-cat > "$TMP_DIR/ab_phantom_mismatch.gsa" << 'EOF'
+cat > "$TMP_DIR/ab_phantom_mismatch.sdr" << 'EOF'
 data TagA { TagA }
 data TagB { TagB }
 data Id a (ForeignPtr)
@@ -9972,14 +9972,14 @@ def main(): Void = {
     ()
 }
 EOF
-if "$GEISHA_BIN" check "$TMP_DIR/ab_phantom_mismatch.gsa" >/dev/null 2>&1; then
+if "$SIDRA_BIN" check "$TMP_DIR/ab_phantom_mismatch.sdr" >/dev/null 2>&1; then
     echo "FAIL [ab_phantom_mismatch]: Id TagA should not auto-borrow as Ref TagB" >&2
     exit 1
 fi
 echo "PASS [ab_phantom_mismatch]: rejected mismatched phantom type tags (Id TagA -> Ref TagB)"
 PASS=$((PASS + 1))
 
-cat > "$TMP_DIR/ab_firstclass_cellset_escape.gsa" << 'EOF'
+cat > "$TMP_DIR/ab_firstclass_cellset_escape.sdr" << 'EOF'
 def main(): Void = {
     let fp = foreignPtrAlloc(intToI64(16));
     let _ = withForeignPtr(fp, (p) -> {
@@ -9992,14 +9992,14 @@ def main(): Void = {
     ()
 }
 EOF
-if "$GEISHA_BIN" check "$TMP_DIR/ab_firstclass_cellset_escape.gsa" >/dev/null 2>&1; then
+if "$SIDRA_BIN" check "$TMP_DIR/ab_firstclass_cellset_escape.sdr" >/dev/null 2>&1; then
     echo "FAIL [ab_firstclass_cellset_escape]: first-class cellNew/cellSet storing ScopedPtr should be rejected" >&2
     exit 1
 fi
 echo "PASS [ab_firstclass_cellset_escape]: rejected first-class cellNew/cellSet storing ScopedPtr"
 PASS=$((PASS + 1))
 
-cat > "$TMP_DIR/ab_firstclass_arrayset_escape.gsa" << 'EOF'
+cat > "$TMP_DIR/ab_firstclass_arrayset_escape.sdr" << 'EOF'
 def storeVia(setter: (MutArray a, Int, a) -> Void, arr: MutArray a, x: a): Void =
     setter(arr, 0, x)
 def main(): Void = {
@@ -10013,7 +10013,7 @@ def main(): Void = {
     ()
 }
 EOF
-if "$GEISHA_BIN" check "$TMP_DIR/ab_firstclass_arrayset_escape.gsa" >/dev/null 2>&1; then
+if "$SIDRA_BIN" check "$TMP_DIR/ab_firstclass_arrayset_escape.sdr" >/dev/null 2>&1; then
     echo "FAIL [ab_firstclass_arrayset_escape]: first-class arrayNew/arraySet storing ScopedPtr should be rejected" >&2
     exit 1
 fi
@@ -10021,7 +10021,7 @@ echo "PASS [ab_firstclass_arrayset_escape]: rejected first-class arrayNew/arrayS
 PASS=$((PASS + 1))
 
 # 513. B3: StrSpan & O(1) bounds-checked SIMD string scanning + qualified type annotations
-cat > "$TMP_DIR/b3_simd_span.gsa" << 'EOF'
+cat > "$TMP_DIR/b3_simd_span.sdr" << 'EOF'
 use std.simd.{
     U8x16, U8x32,
     StrSpan, strSpan, strSpanLen, strSpanStr, strSpanByteAt,
@@ -10091,7 +10091,7 @@ def main(): Void = {
     printLn("B3_SIMD_SPAN_OK")
 }
 EOF
-B3_OUT="$("$GEISHA_BIN" run --contracts=check "$TMP_DIR/b3_simd_span.gsa")"
+B3_OUT="$("$SIDRA_BIN" run --contracts=check "$TMP_DIR/b3_simd_span.sdr")"
 if [ "$B3_OUT" != "B3_SIMD_SPAN_OK" ]; then
     echo "FAIL [b3_simd_span]: unexpected output: $B3_OUT" >&2
     exit 1
@@ -10099,21 +10099,21 @@ fi
 echo "PASS [b3_simd_span]: StrSpan & bounded SIMD string scanning"
 PASS=$((PASS + 1))
 
-cat > "$TMP_DIR/b3_forge_reject.gsa" << 'EOF'
+cat > "$TMP_DIR/b3_forge_reject.sdr" << 'EOF'
 use std.simd.StrSpan
 def main(): Void = {
     let _ = StrSpan { spanStr: "hi", spanLen: 9999 };
     ()
 }
 EOF
-if "$GEISHA_BIN" check "$TMP_DIR/b3_forge_reject.gsa" >/dev/null 2>&1; then
+if "$SIDRA_BIN" check "$TMP_DIR/b3_forge_reject.sdr" >/dev/null 2>&1; then
     echo "FAIL [b3_forge_reject]: StrSpan should not be constructible outside std.simd" >&2
     exit 1
 fi
 echo "PASS [b3_forge_reject]: rejected forging StrSpan outside std.simd"
 PASS=$((PASS + 1))
 
-cat > "$TMP_DIR/b3_oob_span_neg.gsa" << 'EOF'
+cat > "$TMP_DIR/b3_oob_span_neg.sdr" << 'EOF'
 use std.simd.{U8x16, strSpan, simdLoadSpan, extract}
 def main(): Void = {
     let sp = strSpan("0123456789abcdef");
@@ -10121,7 +10121,7 @@ def main(): Void = {
     printLn(if (extract(v, 0) == 0) "ok" else "no")
 }
 EOF
-"$GEISHA_BIN" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/b3_oob_span_neg$EXE_EXT" "$TMP_DIR/b3_oob_span_neg.gsa"
+"$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/b3_oob_span_neg$EXE_EXT" "$TMP_DIR/b3_oob_span_neg.sdr"
 if "$TMP_DIR/b3_oob_span_neg$EXE_EXT" > "$TMP_DIR/b3_oob_span_neg.out" 2>&1; then
     echo "FAIL [b3_oob_span_neg]: expected OOB trap for simdLoadSpan(sp, -1)" >&2
     exit 1
@@ -10134,7 +10134,7 @@ fi
 echo "PASS [b3_oob_span_neg]: simdLoadSpan(sp, -1) trapped cleanly"
 PASS=$((PASS + 1))
 
-cat > "$TMP_DIR/b3_oob_span_hi.gsa" << 'EOF'
+cat > "$TMP_DIR/b3_oob_span_hi.sdr" << 'EOF'
 use std.simd.{U8x16, strSpan, simdLoadSpan, extract}
 def main(): Void = {
     let sp = strSpan("0123456789abcdef");
@@ -10142,7 +10142,7 @@ def main(): Void = {
     printLn(if (extract(v, 0) == 0) "ok" else "no")
 }
 EOF
-"$GEISHA_BIN" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/b3_oob_span_hi$EXE_EXT" "$TMP_DIR/b3_oob_span_hi.gsa"
+"$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/b3_oob_span_hi$EXE_EXT" "$TMP_DIR/b3_oob_span_hi.sdr"
 if "$TMP_DIR/b3_oob_span_hi$EXE_EXT" > "$TMP_DIR/b3_oob_span_hi.out" 2>&1; then
     echo "FAIL [b3_oob_span_hi]: expected OOB trap for simdLoadSpan(sp, 1) on 16B string" >&2
     exit 1
@@ -10155,7 +10155,7 @@ fi
 echo "PASS [b3_oob_span_hi]: simdLoadSpan(sp, 1) on 16B string trapped cleanly"
 PASS=$((PASS + 1))
 
-cat > "$TMP_DIR/b3_oob_tail_neg.gsa" << 'EOF'
+cat > "$TMP_DIR/b3_oob_tail_neg.sdr" << 'EOF'
 use std.simd.{U8x16, strSpan, simdLoadSpanTail, extract}
 def main(): Void = {
     let sp = strSpan("hello");
@@ -10163,7 +10163,7 @@ def main(): Void = {
     printLn(if (extract(v, 0) == 0) "ok" else "no")
 }
 EOF
-"$GEISHA_BIN" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/b3_oob_tail_neg$EXE_EXT" "$TMP_DIR/b3_oob_tail_neg.gsa"
+"$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/b3_oob_tail_neg$EXE_EXT" "$TMP_DIR/b3_oob_tail_neg.sdr"
 if "$TMP_DIR/b3_oob_tail_neg$EXE_EXT" > "$TMP_DIR/b3_oob_tail_neg.out" 2>&1; then
     echo "FAIL [b3_oob_tail_neg]: expected OOB trap for simdLoadSpanTail(sp, -1)" >&2
     exit 1
@@ -10176,7 +10176,7 @@ fi
 echo "PASS [b3_oob_tail_neg]: simdLoadSpanTail(sp, -1) trapped cleanly"
 PASS=$((PASS + 1))
 
-cat > "$TMP_DIR/b3_oob_bounded_hi.gsa" << 'EOF'
+cat > "$TMP_DIR/b3_oob_bounded_hi.sdr" << 'EOF'
 use std.simd.{U8x16, simdLoadStrBounded, extract}
 def main(): Void = {
     let s = "0123456789abcdef";
@@ -10184,7 +10184,7 @@ def main(): Void = {
     printLn(if (extract(v, 0) == 0) "ok" else "no")
 }
 EOF
-"$GEISHA_BIN" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/b3_oob_bounded_hi$EXE_EXT" "$TMP_DIR/b3_oob_bounded_hi.gsa"
+"$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/b3_oob_bounded_hi$EXE_EXT" "$TMP_DIR/b3_oob_bounded_hi.sdr"
 if "$TMP_DIR/b3_oob_bounded_hi$EXE_EXT" > "$TMP_DIR/b3_oob_bounded_hi.out" 2>&1; then
     echo "FAIL [b3_oob_bounded_hi]: expected OOB trap for simdLoadStrBounded(s, 16, 1)" >&2
     exit 1
@@ -10197,7 +10197,7 @@ fi
 echo "PASS [b3_oob_bounded_hi]: simdLoadStrBounded(s, 16, 1) trapped cleanly"
 PASS=$((PASS + 1))
 
-cat > "$TMP_DIR/b3_oob_byte_at.gsa" << 'EOF'
+cat > "$TMP_DIR/b3_oob_byte_at.sdr" << 'EOF'
 use std.simd.{strSpan, strSpanByteAt}
 def main(): Void = {
     let sp = strSpan("hello");
@@ -10205,7 +10205,7 @@ def main(): Void = {
     printLn(if (b == 0) "ok" else "no")
 }
 EOF
-"$GEISHA_BIN" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/b3_oob_byte_at$EXE_EXT" "$TMP_DIR/b3_oob_byte_at.gsa"
+"$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/b3_oob_byte_at$EXE_EXT" "$TMP_DIR/b3_oob_byte_at.sdr"
 if "$TMP_DIR/b3_oob_byte_at$EXE_EXT" > "$TMP_DIR/b3_oob_byte_at.out" 2>&1; then
     echo "FAIL [b3_oob_byte_at]: expected OOB trap for strSpanByteAt(sp, 5)" >&2
     exit 1
@@ -10220,7 +10220,7 @@ PASS=$((PASS + 1))
 
 # Qualified type annotations (`Mod.Type` and `alias.Type`) through `pub use` re-exports
 mkdir -p "$TMP_DIR/pub_use_qual_type/reexp"
-cat > "$TMP_DIR/pub_use_qual_type/reexp/inner.gsa" << 'EOF'
+cat > "$TMP_DIR/pub_use_qual_type/reexp/inner.sdr" << 'EOF'
 pub data VariantInfo { MkVariantInfo { vname: String } }
 pub data AdtInfo { MkAdtInfo { aname: String } }
 pub data ConceptInfo { MkConceptInfo { cname: String } }
@@ -10228,7 +10228,7 @@ pub data InstanceInfo { MkInstanceInfo { iname: String } }
 pub data InferOutput { MkInferOutput { ok: Bool } }
 pub data UnboxedAdtSpec { MkUnboxedAdtSpec { size: Int } }
 EOF
-cat > "$TMP_DIR/pub_use_qual_type/reexp.gsa" << 'EOF'
+cat > "$TMP_DIR/pub_use_qual_type/reexp.sdr" << 'EOF'
 pub use reexp.inner.{
     VariantInfo, MkVariantInfo,
     AdtInfo, MkAdtInfo,
@@ -10238,7 +10238,7 @@ pub use reexp.inner.{
     UnboxedAdtSpec, MkUnboxedAdtSpec
 }
 EOF
-cat > "$TMP_DIR/pub_use_qual_type/main.gsa" << 'EOF'
+cat > "$TMP_DIR/pub_use_qual_type/main.sdr" << 'EOF'
 use reexp
 use reexp.{VariantInfo, AdtInfo, MkAdtInfo, ConceptInfo, InstanceInfo, InferOutput, UnboxedAdtSpec, MkUnboxedAdtSpec}
 use reexp as r
@@ -10256,12 +10256,12 @@ def main(): Void = {
     if (u.size == 42) printLn(a.aname) else printLn("fail")
 }
 EOF
-"$GEISHA_BIN" check --src-root "$TMP_DIR/pub_use_qual_type" "$TMP_DIR/pub_use_qual_type/main.gsa" >/dev/null
-"$GEISHA_BIN" --src-root "$TMP_DIR/pub_use_qual_type" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/pub_use_qual_type_bin$EXE_EXT" "$TMP_DIR/pub_use_qual_type/main.gsa"
+"$SIDRA_BIN" check --src-root "$TMP_DIR/pub_use_qual_type" "$TMP_DIR/pub_use_qual_type/main.sdr" >/dev/null
+"$SIDRA_BIN" --src-root "$TMP_DIR/pub_use_qual_type" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/pub_use_qual_type_bin$EXE_EXT" "$TMP_DIR/pub_use_qual_type/main.sdr"
 assert_eq "pub_use_qual_type" "ok" "$("$TMP_DIR/pub_use_qual_type_bin$EXE_EXT")"
 
 # 514. Core drift fixes, NoScoped, instance unknown method, prelude Option/Result, TCO & sys.fs/sys.time
-cat > "$TMP_DIR/t_pr1_primitives.gsa" << 'EOF'
+cat > "$TMP_DIR/t_pr1_primitives.sdr" << 'EOF'
 use std.str.{intToStr, i64ToStr}
 use std.codec
 use std.result.{Ok, Err}
@@ -10295,22 +10295,22 @@ def main(): Void = {
     printLn(if (ok) "ok" else "fail")
 }
 EOF
-"$GEISHA_BIN" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/t_pr1_primitives$EXE_EXT" "$TMP_DIR/t_pr1_primitives.gsa"
+"$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/t_pr1_primitives$EXE_EXT" "$TMP_DIR/t_pr1_primitives.sdr"
 assert_eq "pr1_primitives_native" "ok" "$("$TMP_DIR/t_pr1_primitives$EXE_EXT")"
 if command -v node >/dev/null 2>&1; then
-    "$GEISHA_BIN" --target js -o "$TMP_DIR/t_pr1_primitives.mjs" "$TMP_DIR/t_pr1_primitives.gsa"
+    "$SIDRA_BIN" --target js -o "$TMP_DIR/t_pr1_primitives.mjs" "$TMP_DIR/t_pr1_primitives.sdr"
     assert_eq "pr1_primitives_js" "ok" "$(node "$TMP_DIR/t_pr1_primitives.mjs")"
-    "$GEISHA_BIN" --target wasm-gc -o "$TMP_DIR/t_pr1_primitives_wgc.wasm" "$TMP_DIR/t_pr1_primitives.gsa"
+    "$SIDRA_BIN" --target wasm-gc -o "$TMP_DIR/t_pr1_primitives_wgc.wasm" "$TMP_DIR/t_pr1_primitives.sdr"
     assert_eq "pr1_primitives_wasmgc" "ok" "$(node "$TMP_DIR/t_pr1_primitives_wgc.mjs")"
 fi
 
-cat > "$TMP_DIR/t_pr1_panic.gsa" << 'EOF'
+cat > "$TMP_DIR/t_pr1_panic.sdr" << 'EOF'
 def main(): Void = {
     let x: Int = panic("explicit-panic-msg");
     printLn(if (x == 0) "never" else "never")
 }
 EOF
-"$GEISHA_BIN" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/t_pr1_panic$EXE_EXT" "$TMP_DIR/t_pr1_panic.gsa"
+"$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/t_pr1_panic$EXE_EXT" "$TMP_DIR/t_pr1_panic.sdr"
 PANIC_OUT="$("$TMP_DIR/t_pr1_panic$EXE_EXT" 2>&1 || true)"
 if echo "$PANIC_OUT" | grep -q "Panic: explicit-panic-msg"; then
     PASS=$((PASS + 1))
@@ -10319,7 +10319,7 @@ else
     exit 1
 fi
 
-cat > "$TMP_DIR/t_pr1_unknown_method.gsa" << 'EOF'
+cat > "$TMP_DIR/t_pr1_unknown_method.sdr" << 'EOF'
 data Box(Int)
 instance Eq Box {
     def eq(a: Box, b: Box): Bool = match (a, b) { (Box(x), Box(y)) -> x == y }
@@ -10327,7 +10327,7 @@ instance Eq Box {
 }
 def main(): Void = ()
 EOF
-UNK_ERR="$("$GEISHA_BIN" check "$TMP_DIR/t_pr1_unknown_method.gsa" 2>&1 || true)"
+UNK_ERR="$("$SIDRA_BIN" check "$TMP_DIR/t_pr1_unknown_method.sdr" 2>&1 || true)"
 if echo "$UNK_ERR" | grep -q "defines unknown method 'bogus'"; then
     PASS=$((PASS + 1))
 else
@@ -10335,14 +10335,14 @@ else
     exit 1
 fi
 
-cat > "$TMP_DIR/t_pr1_impure_contract.gsa" << 'EOF'
+cat > "$TMP_DIR/t_pr1_impure_contract.sdr" << 'EOF'
 use std.sync.{atomicNew, atomicStore}
 def bad(a: Int): Int
     requires { let c = atomicNew(0); atomicStore(c, a); true }
 = a
 def main(): Void = ()
 EOF
-IMP_ERR="$("$GEISHA_BIN" check "$TMP_DIR/t_pr1_impure_contract.gsa" 2>&1 || true)"
+IMP_ERR="$("$SIDRA_BIN" check "$TMP_DIR/t_pr1_impure_contract.sdr" 2>&1 || true)"
 if echo "$IMP_ERR" | grep -q "impure"; then
     PASS=$((PASS + 1))
 else
@@ -10351,7 +10351,7 @@ else
 fi
 
 # ---- Prelude Option/Result, -O stack-alloc TCO, sys.fs.fileSize, sys.time.sleepMs ----
-cat > "$TMP_DIR/t_pr2_prelude_opt_res.gsa" << 'EOF'
+cat > "$TMP_DIR/t_pr2_prelude_opt_res.sdr" << 'EOF'
 use sys.fs.{writeFile, fileSize}
 use sys.time.{sleepMs}
 
@@ -10377,10 +10377,10 @@ def main(): Void = {
     printLn(if (ok1 && ok2 && ok3) "ok" else "fail")
 }
 EOF
-"$GEISHA_BIN" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/t_pr2_prelude_opt_res$EXE_EXT" "$TMP_DIR/t_pr2_prelude_opt_res.gsa"
+"$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/t_pr2_prelude_opt_res$EXE_EXT" "$TMP_DIR/t_pr2_prelude_opt_res.sdr"
 assert_eq "pr2_prelude_option_result" "ok" "$("$TMP_DIR/t_pr2_prelude_opt_res$EXE_EXT")"
 
-cat > "$TMP_DIR/t_pr2_shadow_opt.gsa" << 'EOF'
+cat > "$TMP_DIR/t_pr2_shadow_opt.sdr" << 'EOF'
 data Option a {
     MySome(a),
     MyNone,
@@ -10394,10 +10394,10 @@ def main(): Void = {
     }
 }
 EOF
-"$GEISHA_BIN" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/t_pr2_shadow_opt$EXE_EXT" "$TMP_DIR/t_pr2_shadow_opt.gsa"
+"$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/t_pr2_shadow_opt$EXE_EXT" "$TMP_DIR/t_pr2_shadow_opt.sdr"
 assert_eq "pr2_prelude_option_shadow" "shadow-ok" "$("$TMP_DIR/t_pr2_shadow_opt$EXE_EXT")"
 
-cat > "$TMP_DIR/t_pr2_stack_tco.gsa" << 'EOF'
+cat > "$TMP_DIR/t_pr2_stack_tco.sdr" << 'EOF'
 use std.str.intToStr
 
 def sumWithLocalCell(n: Int, acc: Int): Int =
@@ -10410,14 +10410,14 @@ def sumWithLocalCell(n: Int, acc: Int): Int =
 
 def main(): Void = printLn(intToStr(sumWithLocalCell(200000, 0)))
 EOF
-"$GEISHA_BIN" -O2 --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/t_pr2_stack_tco$EXE_EXT" "$TMP_DIR/t_pr2_stack_tco.gsa"
+"$SIDRA_BIN" -O2 --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/t_pr2_stack_tco$EXE_EXT" "$TMP_DIR/t_pr2_stack_tco.sdr"
 assert_eq "pr2_stack_alloc_tco_O2" "20000100000" "$( (ulimit -s 512 2>/dev/null || true; "$TMP_DIR/t_pr2_stack_tco$EXE_EXT") )"
 
 # 52. Multi-backend differential fuzzer & parity regressions (JS UnNeg, binop/unop diagnostic order, floatToStr parity)
-"$PYTHON" tests/test_diff_fuzz.py "$GEISHA_BIN" --runtime "$GEISHA_RUNTIME" --count 16
+"$PYTHON" tests/test_diff_fuzz.py "$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" --count 16
 
 # Option Ptr zero-cost null-pointer niche, C ABI interop, ptrFromInt/ptrToInt, and compile/runtime null-GEP guards
-cat > "$TMP_DIR/opt_ptr_niche.gsa" << 'EOF'
+cat > "$TMP_DIR/opt_ptr_niche.sdr" << 'EOF'
 use std.option.{Option, Some, None}
 use std.str.intToStr
 use sys.ffi.ptrFromInt
@@ -10464,7 +10464,7 @@ def main(): Void = {
     printLn(intToStr(allocRes) + "|" + intToStr(n0) + "," + intToStr(n1) + "," + intToStr(n2) + "|" + intToStr(passNone) + "," + intToStr(passSome))
 }
 EOF
-"$GEISHA_BIN" -e -o "$TMP_DIR/opt_ptr_niche.ll" "$TMP_DIR/opt_ptr_niche.gsa"
+"$SIDRA_BIN" -e -o "$TMP_DIR/opt_ptr_niche.ll" "$TMP_DIR/opt_ptr_niche.sdr"
 if ! grep -qE "define .*ptr @idOptPtr\(ptr " "$TMP_DIR/opt_ptr_niche.ll"; then
     echo "FAIL [opt_ptr_niche_ir]: expected Option Ptr to lower to bare LLVM ptr niche" >&2
     exit 1
@@ -10477,33 +10477,33 @@ if ! grep -q "declare void @free(ptr)" "$TMP_DIR/opt_ptr_niche.ll"; then
     echo "FAIL [opt_ptr_niche_cabi_free]: expected extern Option Ptr param to lower to C ABI ptr" >&2
     exit 1
 fi
-"$GEISHA_BIN" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/opt_ptr_niche$EXE_EXT" "$TMP_DIR/opt_ptr_niche.gsa"
+"$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/opt_ptr_niche$EXE_EXT" "$TMP_DIR/opt_ptr_niche.sdr"
 assert_eq "opt_ptr_niche_native" "123456|0,1,2|1,1" "$("$TMP_DIR/opt_ptr_niche$EXE_EXT")"
 
 # Phase 3: ptrNull, ptrIsNull, and internal __ptrIsNull are not user-accessible builtins
 cat > "$TMP_DIR/forged_null_shim.c" << 'EOF'
 #include <stddef.h>
-void *gs_test_forged_null(void) { return NULL; }
+void *sdr_test_forged_null(void) { return NULL; }
 EOF
 
-cat > "$TMP_DIR/ptrnull_removed_err.gsa" << 'EOF'
+cat > "$TMP_DIR/ptrnull_removed_err.sdr" << 'EOF'
 def main(): Void = { let _ = ptrNull(); () }
 EOF
-if "$GEISHA_BIN" check "$TMP_DIR/ptrnull_removed_err.gsa" >/dev/null 2>"$TMP_DIR/ptrnull_removed_err.err"; then
+if "$SIDRA_BIN" check "$TMP_DIR/ptrnull_removed_err.sdr" >/dev/null 2>"$TMP_DIR/ptrnull_removed_err.err"; then
     echo "FAIL [ptrnull_removed]: expected ptrNull() to be rejected as undefined" >&2
     exit 1
 fi
-cat > "$TMP_DIR/ptrisnull_removed_err.gsa" << 'EOF'
+cat > "$TMP_DIR/ptrisnull_removed_err.sdr" << 'EOF'
 def main(): Void = { let _ = ptrIsNull(ptrAllocBytes(4)); () }
 EOF
-if "$GEISHA_BIN" check "$TMP_DIR/ptrisnull_removed_err.gsa" >/dev/null 2>"$TMP_DIR/ptrisnull_removed_err.err"; then
+if "$SIDRA_BIN" check "$TMP_DIR/ptrisnull_removed_err.sdr" >/dev/null 2>"$TMP_DIR/ptrisnull_removed_err.err"; then
     echo "FAIL [ptrisnull_removed]: expected ptrIsNull() to be rejected as undefined" >&2
     exit 1
 fi
-cat > "$TMP_DIR/internal_ptrisnull_hidden_err.gsa" << 'EOF'
+cat > "$TMP_DIR/internal_ptrisnull_hidden_err.sdr" << 'EOF'
 def main(): Void = { let _ = __ptrIsNull(ptrAllocBytes(4)); () }
 EOF
-if "$GEISHA_BIN" check "$TMP_DIR/internal_ptrisnull_hidden_err.gsa" >/dev/null 2>"$TMP_DIR/internal_ptrisnull_hidden_err.err"; then
+if "$SIDRA_BIN" check "$TMP_DIR/internal_ptrisnull_hidden_err.sdr" >/dev/null 2>"$TMP_DIR/internal_ptrisnull_hidden_err.err"; then
     echo "FAIL [internal_ptrisnull_hidden]: expected __ptrIsNull() to be hidden from user code" >&2
     exit 1
 fi
@@ -10511,24 +10511,24 @@ echo "PASS [ptrnull_ptrisnull_removed]: ptrNull, ptrIsNull, and __ptrIsNull reje
 PASS=$((PASS + 1))
 
 # Phase 3: internal __ptrFromIntRaw is restricted to sys.ffi.ptrFromInt
-cat > "$TMP_DIR/ptrfromintraw_call_err.gsa" << 'EOF'
+cat > "$TMP_DIR/ptrfromintraw_call_err.sdr" << 'EOF'
 def main(): Void = {
     let _ = __ptrFromIntRaw(intToI64(0));
     ()
 }
 EOF
-if "$GEISHA_BIN" check "$TMP_DIR/ptrfromintraw_call_err.gsa" >/dev/null 2>"$TMP_DIR/ptrfromintraw_call_err.err"; then
+if "$SIDRA_BIN" check "$TMP_DIR/ptrfromintraw_call_err.sdr" >/dev/null 2>"$TMP_DIR/ptrfromintraw_call_err.err"; then
     echo "FAIL [ptrfromintraw_restricted]: expected __ptrFromIntRaw(0) to be rejected in user code" >&2
     exit 1
 fi
-cat > "$TMP_DIR/ptrfromintraw_ref_err.gsa" << 'EOF'
+cat > "$TMP_DIR/ptrfromintraw_ref_err.sdr" << 'EOF'
 def main(): Void = {
     let f = __ptrFromIntRaw;
     let _ = f(intToI64(0));
     ()
 }
 EOF
-if "$GEISHA_BIN" check "$TMP_DIR/ptrfromintraw_ref_err.gsa" >/dev/null 2>"$TMP_DIR/ptrfromintraw_ref_err.err"; then
+if "$SIDRA_BIN" check "$TMP_DIR/ptrfromintraw_ref_err.sdr" >/dev/null 2>"$TMP_DIR/ptrfromintraw_ref_err.err"; then
     echo "FAIL [ptrfromintraw_restricted]: expected first-class __ptrFromIntRaw reference to be rejected in user code" >&2
     exit 1
 fi
@@ -10536,7 +10536,7 @@ echo "PASS [ptrfromintraw_restricted]: __ptrFromIntRaw rejected in user code"
 PASS=$((PASS + 1))
 
 # Phase 3: foreignPtrBorrowed creates an unowned ForeignPtr without a finalizer
-cat > "$TMP_DIR/foreign_ptr_borrowed.gsa" << 'EOF'
+cat > "$TMP_DIR/foreign_ptr_borrowed.sdr" << 'EOF'
 use std.str.intToStr
 def main(): Void = {
     let raw = ptrAllocBytes(8);
@@ -10546,11 +10546,11 @@ def main(): Void = {
     printLn(intToStr(b))
 }
 EOF
-"$GEISHA_BIN" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/foreign_ptr_borrowed$EXE_EXT" "$TMP_DIR/foreign_ptr_borrowed.gsa"
+"$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/foreign_ptr_borrowed$EXE_EXT" "$TMP_DIR/foreign_ptr_borrowed.sdr"
 assert_eq "foreign_ptr_borrowed" "99" "$("$TMP_DIR/foreign_ptr_borrowed$EXE_EXT")"
 
 # Phase 3 Round 1 regressions: user-defined __ptrIsNull cannot hijack $gs$ptr_is_null, and ptrToInt traps on forged C null
-cat > "$TMP_DIR/user_ptrisnull_no_hijack.gsa" << 'EOF'
+cat > "$TMP_DIR/user_ptrisnull_no_hijack.sdr" << 'EOF'
 use std.str.intToStr
 def __ptrIsNull(p: Ptr): Bool = { let _ = p; true }
 def main(): Void = {
@@ -10561,24 +10561,24 @@ def main(): Void = {
     printLn(intToStr(b) + "|" + intToStr(u))
 }
 EOF
-"$GEISHA_BIN" --contracts=check --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/user_ptrisnull_no_hijack$EXE_EXT" "$TMP_DIR/user_ptrisnull_no_hijack.gsa"
+"$SIDRA_BIN" --contracts=check --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/user_ptrisnull_no_hijack$EXE_EXT" "$TMP_DIR/user_ptrisnull_no_hijack.sdr"
 assert_eq "user_ptrisnull_no_hijack_native" "77|1" "$("$TMP_DIR/user_ptrisnull_no_hijack$EXE_EXT")"
 if command -v node >/dev/null 2>&1; then
-    "$GEISHA_BIN" --target js --contracts=check -o "$TMP_DIR/user_ptrisnull_no_hijack.mjs" "$TMP_DIR/user_ptrisnull_no_hijack.gsa"
+    "$SIDRA_BIN" --target js --contracts=check -o "$TMP_DIR/user_ptrisnull_no_hijack.mjs" "$TMP_DIR/user_ptrisnull_no_hijack.sdr"
     assert_eq "user_ptrisnull_no_hijack_js" "77|1" "$(node "$TMP_DIR/user_ptrisnull_no_hijack.mjs")"
-    "$GEISHA_BIN" --target wasm-gc --contracts=check -o "$TMP_DIR/user_ptrisnull_no_hijack_wgc.wasm" "$TMP_DIR/user_ptrisnull_no_hijack.gsa"
+    "$SIDRA_BIN" --target wasm-gc --contracts=check -o "$TMP_DIR/user_ptrisnull_no_hijack_wgc.wasm" "$TMP_DIR/user_ptrisnull_no_hijack.sdr"
     assert_eq "user_ptrisnull_no_hijack_wasmgc" "77|1" "$(node "$TMP_DIR/user_ptrisnull_no_hijack_wgc.mjs")"
 fi
 
-cat > "$TMP_DIR/null_ptr_to_int_trap.gsa" << 'EOF'
-extern "gs_test_forged_null" def getNull(): Ptr
+cat > "$TMP_DIR/null_ptr_to_int_trap.sdr" << 'EOF'
+extern "sdr_test_forged_null" def getNull(): Ptr
 def main(): Void = {
     let _ = ptrToInt(getNull());
     ()
 }
 EOF
-"$GEISHA_BIN" --contracts=check -e -o "$TMP_DIR/null_ptr_to_int_trap.ll" "$TMP_DIR/null_ptr_to_int_trap.gsa"
-$CC $HOST_CC_TARGET -O2 -Wno-override-module -x ir "$TMP_DIR/null_ptr_to_int_trap.ll" -x c "$TMP_DIR/forged_null_shim.c" -x none "$GEISHA_RUNTIME" $HOST_CC_PTHREAD $HOST_CC_LIBS -o "$TMP_DIR/null_ptr_to_int_trap$EXE_EXT"
+"$SIDRA_BIN" --contracts=check -e -o "$TMP_DIR/null_ptr_to_int_trap.ll" "$TMP_DIR/null_ptr_to_int_trap.sdr"
+$CC $HOST_CC_TARGET -O2 -Wno-override-module -x ir "$TMP_DIR/null_ptr_to_int_trap.ll" -x c "$TMP_DIR/forged_null_shim.c" -x none "$SIDRA_RUNTIME" $HOST_CC_PTHREAD $HOST_CC_LIBS -o "$TMP_DIR/null_ptr_to_int_trap$EXE_EXT"
 if "$TMP_DIR/null_ptr_to_int_trap$EXE_EXT" >/dev/null 2>"$TMP_DIR/null_ptr_to_int_trap.err"; then
     echo "FAIL [null_ptr_to_int_trap]: expected trap on ptrToInt(getNull()) under --contracts=check" >&2
     exit 1
@@ -10587,15 +10587,15 @@ echo "PASS [null_ptr_to_int_trap]: forged C null ptrToInt trapped cleanly under 
 PASS=$((PASS + 1))
 
 # Runtime --contracts=check trap on forged C NULL passed to ptrOffset64
-cat > "$TMP_DIR/null_gep_runtime.gsa" << 'EOF'
-extern "gs_test_forged_null" def getNull(): Ptr
+cat > "$TMP_DIR/null_gep_runtime.sdr" << 'EOF'
+extern "sdr_test_forged_null" def getNull(): Ptr
 def main(): Void = {
     let _ = ptrOffset64(getNull(), intToI64(8));
     ()
 }
 EOF
-"$GEISHA_BIN" --contracts=check -e -o "$TMP_DIR/null_gep_runtime.ll" "$TMP_DIR/null_gep_runtime.gsa"
-$CC $HOST_CC_TARGET -O2 -Wno-override-module -x ir "$TMP_DIR/null_gep_runtime.ll" -x c "$TMP_DIR/forged_null_shim.c" -x none "$GEISHA_RUNTIME" $HOST_CC_PTHREAD $HOST_CC_LIBS -o "$TMP_DIR/null_gep_runtime$EXE_EXT"
+"$SIDRA_BIN" --contracts=check -e -o "$TMP_DIR/null_gep_runtime.ll" "$TMP_DIR/null_gep_runtime.sdr"
+$CC $HOST_CC_TARGET -O2 -Wno-override-module -x ir "$TMP_DIR/null_gep_runtime.ll" -x c "$TMP_DIR/forged_null_shim.c" -x none "$SIDRA_RUNTIME" $HOST_CC_PTHREAD $HOST_CC_LIBS -o "$TMP_DIR/null_gep_runtime$EXE_EXT"
 if "$TMP_DIR/null_gep_runtime$EXE_EXT" >/dev/null 2>"$TMP_DIR/null_gep_runtime.err"; then
     echo "FAIL [null_gep_runtime]: expected non-zero trap on forged C null ptrOffset64 under --contracts=check" >&2
     exit 1
@@ -10608,8 +10608,8 @@ echo "PASS [null_gep_runtime]: forged C null ptrOffset64 trapped cleanly under -
 PASS=$((PASS + 1))
 
 # Wave 0: `?` left-to-right argument evaluation order (native + JS), `use foo.*`, `check --json` warnings,
-# single-arg unparenthesized lambda `x -> e`, auto-loaded `std.generic` deriving, clean `geisha doc`, and `sys.io` stdin
-cat > "$TMP_DIR/t_wave0_try_order.gsa" << 'EOF'
+# single-arg unparenthesized lambda `x -> e`, auto-loaded `std.generic` deriving, clean `sidra doc`, and `sys.io` stdin
+cat > "$TMP_DIR/t_wave0_try_order.sdr" << 'EOF'
 use std.str.intToStr
 
 def log: Cell String = cellNew("")
@@ -10639,14 +10639,14 @@ def main(): Void = {
     printLn(l1 + r1 + "|" + l2 + r2)
 }
 EOF
-"$GEISHA_BIN" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/t_wave0_try_order$EXE_EXT" "$TMP_DIR/t_wave0_try_order.gsa"
+"$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/t_wave0_try_order$EXE_EXT" "$TMP_DIR/t_wave0_try_order.sdr"
 assert_eq "wave0_try_eval_order_native" "L,R,ok:30|L,R,err:bad" "$("$TMP_DIR/t_wave0_try_order$EXE_EXT")"
 if command -v node >/dev/null 2>&1; then
-    "$GEISHA_BIN" --target js -o "$TMP_DIR/t_wave0_try_order.mjs" "$TMP_DIR/t_wave0_try_order.gsa"
+    "$SIDRA_BIN" --target js -o "$TMP_DIR/t_wave0_try_order.mjs" "$TMP_DIR/t_wave0_try_order.sdr"
     assert_eq "wave0_try_eval_order_js" "L,R,ok:30|L,R,err:bad" "$(node "$TMP_DIR/t_wave0_try_order.mjs")"
 fi
 
-cat > "$TMP_DIR/t_wave0_syntax.gsa" << 'EOF'
+cat > "$TMP_DIR/t_wave0_syntax.sdr" << 'EOF'
 use std.str.*
 
 data Pair : Eq, Ord {
@@ -10666,33 +10666,33 @@ def main(): Void = {
     printLn(intToStr(v) + ":" + (if (okEq) "ok" else "fail"))
 }
 EOF
-"$GEISHA_BIN" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/t_wave0_syntax$EXE_EXT" "$TMP_DIR/t_wave0_syntax.gsa"
+"$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/t_wave0_syntax$EXE_EXT" "$TMP_DIR/t_wave0_syntax.sdr"
 assert_eq "wave0_use_glob_lambda_derive" "16:ok" "$("$TMP_DIR/t_wave0_syntax$EXE_EXT")"
 
-cat > "$TMP_DIR/t_wave0_open_warn.gsa" << 'EOF'
+cat > "$TMP_DIR/t_wave0_open_warn.sdr" << 'EOF'
 use std.str.{strHash, intToStr}
 def main(): Void = printLn(intToStr(strHash("ok")))
 EOF
-W0_WARN_JSON="$("$GEISHA_BIN" check --json "$TMP_DIR/t_wave0_open_warn.gsa")"
+W0_WARN_JSON="$("$SIDRA_BIN" check --json "$TMP_DIR/t_wave0_open_warn.sdr")"
 if ! printf '%s' "$W0_WARN_JSON" | grep -q '"warnings":\[.*deprecated.*std\.str\.strHash'; then
     echo "FAIL [wave0_check_json_warnings]: expected deprecation warning in check --json output, got: $W0_WARN_JSON" >&2
     exit 1
 fi
 PASS=$((PASS + 1))
 
-W0_DOC_CTRL="$("$GEISHA_BIN" doc std.control)"
+W0_DOC_CTRL="$("$SIDRA_BIN" doc std.control)"
 if printf '%s' "$W0_DOC_CTRL" | grep -q '\$op\$'; then
-    echo "FAIL [wave0_doc_op_name]: geisha doc leaked mangled \$op\$ name" >&2
+    echo "FAIL [wave0_doc_op_name]: sidra doc leaked mangled \$op\$ name" >&2
     exit 1
 fi
-W0_DOC_VEC="$("$GEISHA_BIN" doc std.vec)"
+W0_DOC_VEC="$("$SIDRA_BIN" doc std.vec)"
 if printf '%s' "$W0_DOC_VEC" | grep -q 'Vec (a)'; then
-    echo "FAIL [wave0_doc_type_parens]: geisha doc printed redundant parens 'Vec (a)'" >&2
+    echo "FAIL [wave0_doc_type_parens]: sidra doc printed redundant parens 'Vec (a)'" >&2
     exit 1
 fi
 PASS=$((PASS + 1))
 
-cat > "$TMP_DIR/t_wave0_stdin.gsa" << 'EOF'
+cat > "$TMP_DIR/t_wave0_stdin.sdr" << 'EOF'
 use sys.io.{readLine, readStdinAll}
 
 def main(): Void = {
@@ -10701,23 +10701,23 @@ def main(): Void = {
     printLn(l1 + "|" + rest)
 }
 EOF
-"$GEISHA_BIN" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/t_wave0_stdin$EXE_EXT" "$TMP_DIR/t_wave0_stdin.gsa"
+"$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/t_wave0_stdin$EXE_EXT" "$TMP_DIR/t_wave0_stdin.sdr"
 assert_eq "wave0_sys_io_stdin" "hello|world" "$(printf 'hello\nworld' | "$TMP_DIR/t_wave0_stdin$EXE_EXT")"
 
 # Astra PR #80 regression 1: polymorphic wrap(getNull()) consistent dev/release trap under --contracts=check
-cat > "$TMP_DIR/null_poly_wrap_trap.gsa" << 'EOF'
+cat > "$TMP_DIR/null_poly_wrap_trap.sdr" << 'EOF'
 use std.option.{Option, Some, None}
-extern "gs_test_forged_null" def getNull(): Ptr
+extern "sdr_test_forged_null" def getNull(): Ptr
 def wrap(x: a): Option a = Some(x)
 def main(): Void = {
     let _ = match wrap(getNull()) { Some(_) -> 1, None -> 0 };
     ()
 }
 EOF
-"$GEISHA_BIN" --dev --contracts=check -e -o "$TMP_DIR/null_poly_wrap_dev.ll" "$TMP_DIR/null_poly_wrap_trap.gsa"
-$CC $HOST_CC_TARGET -O0 -Wno-override-module -x ir "$TMP_DIR/null_poly_wrap_dev.ll" -x c "$TMP_DIR/forged_null_shim.c" -x none "$GEISHA_RUNTIME" $HOST_CC_PTHREAD $HOST_CC_LIBS -o "$TMP_DIR/null_poly_wrap_dev$EXE_EXT"
-"$GEISHA_BIN" --contracts=check -e -o "$TMP_DIR/null_poly_wrap_opt.ll" "$TMP_DIR/null_poly_wrap_trap.gsa"
-$CC $HOST_CC_TARGET -O2 -Wno-override-module -x ir "$TMP_DIR/null_poly_wrap_opt.ll" -x c "$TMP_DIR/forged_null_shim.c" -x none "$GEISHA_RUNTIME" $HOST_CC_PTHREAD $HOST_CC_LIBS -o "$TMP_DIR/null_poly_wrap_opt$EXE_EXT"
+"$SIDRA_BIN" --dev --contracts=check -e -o "$TMP_DIR/null_poly_wrap_dev.ll" "$TMP_DIR/null_poly_wrap_trap.sdr"
+$CC $HOST_CC_TARGET -O0 -Wno-override-module -x ir "$TMP_DIR/null_poly_wrap_dev.ll" -x c "$TMP_DIR/forged_null_shim.c" -x none "$SIDRA_RUNTIME" $HOST_CC_PTHREAD $HOST_CC_LIBS -o "$TMP_DIR/null_poly_wrap_dev$EXE_EXT"
+"$SIDRA_BIN" --contracts=check -e -o "$TMP_DIR/null_poly_wrap_opt.ll" "$TMP_DIR/null_poly_wrap_trap.sdr"
+$CC $HOST_CC_TARGET -O2 -Wno-override-module -x ir "$TMP_DIR/null_poly_wrap_opt.ll" -x c "$TMP_DIR/forged_null_shim.c" -x none "$SIDRA_RUNTIME" $HOST_CC_PTHREAD $HOST_CC_LIBS -o "$TMP_DIR/null_poly_wrap_opt$EXE_EXT"
 if "$TMP_DIR/null_poly_wrap_dev$EXE_EXT" >/dev/null 2>"$TMP_DIR/null_poly_wrap_dev.err"; then
     echo "FAIL [null_poly_wrap_dev]: expected trap on wrap(getNull()) under --dev --contracts=check" >&2
     exit 1
@@ -10730,11 +10730,11 @@ echo "PASS [null_poly_wrap_trap]: polymorphic wrap(getNull()) trapped consistent
 PASS=$((PASS + 1))
 
 # Astra PR #80 Round 2 regression 2: erase-mode --dev, -O2, and JS match identically on forged null payload
-cat > "$TMP_DIR/null_erase_parity.gsa" << 'EOF'
+cat > "$TMP_DIR/null_erase_parity.sdr" << 'EOF'
 use std.option.{Option, Some, None}
 use std.str.intToStr
 data Ref { Empty, Full { raw: Ptr } }
-extern "gs_test_forged_null" def getNull(): Ptr
+extern "sdr_test_forged_null" def getNull(): Ptr
 def wrap(x: a): Option a = Some(x)
 def main(): Void = {
     let a = match wrap(getNull()) { Some(_) -> 1, None -> 0 };
@@ -10742,19 +10742,19 @@ def main(): Void = {
     printLn(intToStr(a) + "|" + intToStr(b))
 }
 EOF
-"$GEISHA_BIN" --dev --contracts=erase -e -o "$TMP_DIR/null_erase_dev.ll" "$TMP_DIR/null_erase_parity.gsa"
-$CC $HOST_CC_TARGET -O0 -Wno-override-module -x ir "$TMP_DIR/null_erase_dev.ll" -x c "$TMP_DIR/forged_null_shim.c" -x none "$GEISHA_RUNTIME" $HOST_CC_PTHREAD $HOST_CC_LIBS -o "$TMP_DIR/null_erase_dev$EXE_EXT"
-"$GEISHA_BIN" --contracts=erase -e -o "$TMP_DIR/null_erase_opt.ll" "$TMP_DIR/null_erase_parity.gsa"
-$CC $HOST_CC_TARGET -O2 -Wno-override-module -x ir "$TMP_DIR/null_erase_opt.ll" -x c "$TMP_DIR/forged_null_shim.c" -x none "$GEISHA_RUNTIME" $HOST_CC_PTHREAD $HOST_CC_LIBS -o "$TMP_DIR/null_erase_opt$EXE_EXT"
+"$SIDRA_BIN" --dev --contracts=erase -e -o "$TMP_DIR/null_erase_dev.ll" "$TMP_DIR/null_erase_parity.sdr"
+$CC $HOST_CC_TARGET -O0 -Wno-override-module -x ir "$TMP_DIR/null_erase_dev.ll" -x c "$TMP_DIR/forged_null_shim.c" -x none "$SIDRA_RUNTIME" $HOST_CC_PTHREAD $HOST_CC_LIBS -o "$TMP_DIR/null_erase_dev$EXE_EXT"
+"$SIDRA_BIN" --contracts=erase -e -o "$TMP_DIR/null_erase_opt.ll" "$TMP_DIR/null_erase_parity.sdr"
+$CC $HOST_CC_TARGET -O2 -Wno-override-module -x ir "$TMP_DIR/null_erase_opt.ll" -x c "$TMP_DIR/forged_null_shim.c" -x none "$SIDRA_RUNTIME" $HOST_CC_PTHREAD $HOST_CC_LIBS -o "$TMP_DIR/null_erase_opt$EXE_EXT"
 ERASE_DEV="$("$TMP_DIR/null_erase_dev$EXE_EXT")"
 ERASE_OPT="$("$TMP_DIR/null_erase_opt$EXE_EXT")"
 assert_eq "null_erase_parity_dev" "0|0" "$ERASE_DEV"
 assert_eq "null_erase_parity_opt" "$ERASE_DEV" "$ERASE_OPT"
 if command -v node >/dev/null 2>&1; then
-    "$GEISHA_BIN" --target js --contracts=erase -o "$TMP_DIR/null_erase_js.mjs" "$TMP_DIR/null_erase_parity.gsa"
+    "$SIDRA_BIN" --target js --contracts=erase -o "$TMP_DIR/null_erase_js.mjs" "$TMP_DIR/null_erase_parity.sdr"
     ERASE_JS="$(node --input-type=module -e '
         import { pathToFileURL } from "url";
-        globalThis.gs_test_forged_null = () => null;
+        globalThis.sdr_test_forged_null = () => null;
         await import(pathToFileURL(process.argv[1]).href);
     ' "$TMP_DIR/null_erase_js.mjs")"
     assert_eq "null_erase_parity_js" "0|0" "$ERASE_JS"
@@ -10767,14 +10767,14 @@ cat > "$TMP_DIR/opt_ptr_cstruct_shim.c" << 'EOF'
 typedef struct {
     int32_t kind;
     void *p;
-} GsPacket;
-int32_t gs_test_packet_check(GsPacket pkt) {
-    int32_t sz_ok = (sizeof(GsPacket) == 16 && offsetof(GsPacket, p) == 8) ? 100 : 0;
+} SdrPacket;
+int32_t sdr_test_packet_check(SdrPacket pkt) {
+    int32_t sz_ok = (sizeof(SdrPacket) == 16 && offsetof(SdrPacket, p) == 8) ? 100 : 0;
     int32_t null_bit = (pkt.p == NULL) ? 10 : 20;
     return sz_ok + null_bit + pkt.kind;
 }
 EOF
-cat > "$TMP_DIR/opt_ptr_cstruct.gsa" << 'EOF'
+cat > "$TMP_DIR/opt_ptr_cstruct.sdr" << 'EOF'
 use std.option.{Option, Some, None}
 use std.str.intToStr
 
@@ -10790,8 +10790,8 @@ extern data PacketRef {
     r: Ref,
 }
 
-extern noalloc "gs_test_packet_check" def c_packet_check(pkt: Packet): Int
-extern noalloc "gs_test_packet_check" def c_packet_ref_check(pkt: PacketRef): Int
+extern noalloc "sdr_test_packet_check" def c_packet_check(pkt: Packet): Int
+extern noalloc "sdr_test_packet_check" def c_packet_ref_check(pkt: PacketRef): Int
 
 def main(): Void = {
     let a = c_packet_check(Packet { kind: 3, p: None });
@@ -10802,21 +10802,21 @@ def main(): Void = {
     printLn(intToStr(a) + "|" + intToStr(b) + "|" + intToStr(c) + "|" + intToStr(d))
 }
 EOF
-"$GEISHA_BIN" -e -o "$TMP_DIR/opt_ptr_cstruct.ll" "$TMP_DIR/opt_ptr_cstruct.gsa"
-$CC $HOST_CC_TARGET -O2 -Wno-override-module -x ir "$TMP_DIR/opt_ptr_cstruct.ll" -x c "$TMP_DIR/opt_ptr_cstruct_shim.c" -x none "$GEISHA_RUNTIME" $HOST_CC_PTHREAD $HOST_CC_LIBS -o "$TMP_DIR/opt_ptr_cstruct$EXE_EXT"
+"$SIDRA_BIN" -e -o "$TMP_DIR/opt_ptr_cstruct.ll" "$TMP_DIR/opt_ptr_cstruct.sdr"
+$CC $HOST_CC_TARGET -O2 -Wno-override-module -x ir "$TMP_DIR/opt_ptr_cstruct.ll" -x c "$TMP_DIR/opt_ptr_cstruct_shim.c" -x none "$SIDRA_RUNTIME" $HOST_CC_PTHREAD $HOST_CC_LIBS -o "$TMP_DIR/opt_ptr_cstruct$EXE_EXT"
 assert_eq "opt_ptr_cstruct_cabi" "113|124|115|126" "$("$TMP_DIR/opt_ptr_cstruct$EXE_EXT")"
 
 # Astra PR #80 regression 4: ptrCopyBytes/ptrByteAt null traps & source-order arg evaluation on forged C null
-cat > "$TMP_DIR/null_copy_and_order.gsa" << 'EOF'
-extern "gs_test_forged_null" def getNull(): Ptr
+cat > "$TMP_DIR/null_copy_and_order.sdr" << 'EOF'
+extern "sdr_test_forged_null" def getNull(): Ptr
 def sideIdx(): Int = { printLn("side_eval"); 0 }
 def main(): Void = {
     let _ = ptrByteAt(getNull(), sideIdx());
     ()
 }
 EOF
-"$GEISHA_BIN" --contracts=check -e -o "$TMP_DIR/null_copy_and_order.ll" "$TMP_DIR/null_copy_and_order.gsa"
-$CC $HOST_CC_TARGET -O2 -Wno-override-module -x ir "$TMP_DIR/null_copy_and_order.ll" -x c "$TMP_DIR/forged_null_shim.c" -x none "$GEISHA_RUNTIME" $HOST_CC_PTHREAD $HOST_CC_LIBS -o "$TMP_DIR/null_copy_and_order$EXE_EXT"
+"$SIDRA_BIN" --contracts=check -e -o "$TMP_DIR/null_copy_and_order.ll" "$TMP_DIR/null_copy_and_order.sdr"
+$CC $HOST_CC_TARGET -O2 -Wno-override-module -x ir "$TMP_DIR/null_copy_and_order.ll" -x c "$TMP_DIR/forged_null_shim.c" -x none "$SIDRA_RUNTIME" $HOST_CC_PTHREAD $HOST_CC_LIBS -o "$TMP_DIR/null_copy_and_order$EXE_EXT"
 if "$TMP_DIR/null_copy_and_order$EXE_EXT" >"$TMP_DIR/null_order.out" 2>"$TMP_DIR/null_order.err"; then
     echo "FAIL [null_arg_order]: expected trap on ptrByteAt(getNull(), sideIdx())" >&2
     exit 1
@@ -10825,16 +10825,16 @@ if ! grep -q "side_eval" "$TMP_DIR/null_order.out"; then
     echo "FAIL [null_arg_order]: expected second arg sideIdx() to evaluate in source order before trap" >&2
     exit 1
 fi
-cat > "$TMP_DIR/null_copy_src.gsa" << 'EOF'
-extern "gs_test_forged_null" def getNull(): Ptr
+cat > "$TMP_DIR/null_copy_src.sdr" << 'EOF'
+extern "sdr_test_forged_null" def getNull(): Ptr
 def main(): Void = {
     let dst = ptrAllocBytes(8);
     ptrCopyBytes(dst, 0, getNull(), 0, 4);
     ()
 }
 EOF
-"$GEISHA_BIN" --contracts=check -e -o "$TMP_DIR/null_copy_src.ll" "$TMP_DIR/null_copy_src.gsa"
-$CC $HOST_CC_TARGET -O2 -Wno-override-module -x ir "$TMP_DIR/null_copy_src.ll" -x c "$TMP_DIR/forged_null_shim.c" -x none "$GEISHA_RUNTIME" $HOST_CC_PTHREAD $HOST_CC_LIBS -o "$TMP_DIR/null_copy_src$EXE_EXT"
+"$SIDRA_BIN" --contracts=check -e -o "$TMP_DIR/null_copy_src.ll" "$TMP_DIR/null_copy_src.sdr"
+$CC $HOST_CC_TARGET -O2 -Wno-override-module -x ir "$TMP_DIR/null_copy_src.ll" -x c "$TMP_DIR/forged_null_shim.c" -x none "$SIDRA_RUNTIME" $HOST_CC_PTHREAD $HOST_CC_LIBS -o "$TMP_DIR/null_copy_src$EXE_EXT"
 if "$TMP_DIR/null_copy_src$EXE_EXT" >/dev/null 2>"$TMP_DIR/null_copy_src.err"; then
     echo "FAIL [null_copy_src]: expected trap on ptrCopyBytes with forged C null src" >&2
     exit 1
@@ -10843,7 +10843,7 @@ echo "PASS [null_copy_and_order]: ptrCopyBytes forged C null trap & source-order
 PASS=$((PASS + 1))
 
 # Astra PR #80 regression 5: local identifier named ptrNull works normally now that ptrNull is no longer a builtin
-cat > "$TMP_DIR/shadow_ptrnull_ok.gsa" << 'EOF'
+cat > "$TMP_DIR/shadow_ptrnull_ok.sdr" << 'EOF'
 use std.option.{Option, Some}
 use std.str.intToStr
 def main(): Void = {
@@ -10852,13 +10852,13 @@ def main(): Void = {
     match opt { Some(v) -> printLn(intToStr(v)), _ -> () }
 }
 EOF
-"$GEISHA_BIN" check "$TMP_DIR/shadow_ptrnull_ok.gsa" >/dev/null
-"$GEISHA_BIN" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/shadow_ptrnull_ok$EXE_EXT" "$TMP_DIR/shadow_ptrnull_ok.gsa"
+"$SIDRA_BIN" check "$TMP_DIR/shadow_ptrnull_ok.sdr" >/dev/null
+"$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/shadow_ptrnull_ok$EXE_EXT" "$TMP_DIR/shadow_ptrnull_ok.sdr"
 assert_eq "shadow_ptrnull_ok" "7" "$("$TMP_DIR/shadow_ptrnull_ok$EXE_EXT")"
 
 # Astra PR #80 regression 6: JS ptrToInt single-eval + fail on non-null
 if command -v node >/dev/null 2>&1; then
-    cat > "$TMP_DIR/js_ptr_to_int.gsa" << 'EOF'
+    cat > "$TMP_DIR/js_ptr_to_int.sdr" << 'EOF'
 def allocWithTick(c: Cell Int): Ptr = {
     cellSet(c, cellGet(c) + 1);
     ptrAllocBytes(8)
@@ -10869,7 +10869,7 @@ def main(): Void = {
     ()
 }
 EOF
-    "$GEISHA_BIN" --target js -o "$TMP_DIR/js_ptr_to_int.mjs" "$TMP_DIR/js_ptr_to_int.gsa"
+    "$SIDRA_BIN" --target js -o "$TMP_DIR/js_ptr_to_int.mjs" "$TMP_DIR/js_ptr_to_int.sdr"
     if node "$TMP_DIR/js_ptr_to_int.mjs" >/dev/null 2>"$TMP_DIR/js_ptr_to_int.err"; then
         echo "FAIL [js_ptr_to_int]: expected JS ptrToInt on non-null allocation to throw" >&2
         exit 1
@@ -10883,7 +10883,7 @@ EOF
 fi
 
 # 522. Cell expression sugar (`cell e`, `@c`, `c <- e`) + unified prefix `=>` constraints (`def (C) => ...`, `concept (C) => ...`)
-cat > "$TMP_DIR/t_cell_sugar_and_prefix_cs.gsa" << 'EOF'
+cat > "$TMP_DIR/t_cell_sugar_and_prefix_cs.sdr" << 'EOF'
 use std.str.intToStr
 use std.map.{Map, mapNew, mapInsert, mapGet}
 use std.hash.Hash
@@ -10947,74 +10947,74 @@ def main(): Void = {
     )
 }
 EOF
-"$GEISHA_BIN" --contracts=check --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/t_cell_sugar_and_prefix_cs$EXE_EXT" "$TMP_DIR/t_cell_sugar_and_prefix_cs.gsa"
+"$SIDRA_BIN" --contracts=check --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/t_cell_sugar_and_prefix_cs$EXE_EXT" "$TMP_DIR/t_cell_sugar_and_prefix_cs.sdr"
 assert_eq "cell_sugar_and_prefix_constraints_native" "55|12|42|ok|99,7|2|7" "$("$TMP_DIR/t_cell_sugar_and_prefix_cs$EXE_EXT")"
 if command -v node >/dev/null 2>&1; then
-    "$GEISHA_BIN" --target js -o "$TMP_DIR/t_cell_sugar_and_prefix_cs.mjs" "$TMP_DIR/t_cell_sugar_and_prefix_cs.gsa"
+    "$SIDRA_BIN" --target js -o "$TMP_DIR/t_cell_sugar_and_prefix_cs.mjs" "$TMP_DIR/t_cell_sugar_and_prefix_cs.sdr"
     assert_eq "cell_sugar_and_prefix_constraints_js" "55|12|42|ok|99,7|2|7" "$(node "$TMP_DIR/t_cell_sugar_and_prefix_cs.mjs")"
 fi
 
-FMT_CELL="$("$GEISHA_BIN" fmt --stdout "$TMP_DIR/t_cell_sugar_and_prefix_cs.gsa")"
+FMT_CELL="$("$SIDRA_BIN" fmt --stdout "$TMP_DIR/t_cell_sugar_and_prefix_cs.sdr")"
 if ! printf '%s' "$FMT_CELL" | grep -q 'acc <- @acc + @i'; then
-    echo "FAIL [cell_sugar_fmt]: expected 'acc <- @acc + @i' to stay compact in geisha fmt" >&2
+    echo "FAIL [cell_sugar_fmt]: expected 'acc <- @acc + @i' to stay compact in sidra fmt" >&2
     exit 1
 fi
 PASS=$((PASS + 1))
 
-DOC_CS="$("$GEISHA_BIN" doc "$TMP_DIR/t_cell_sugar_and_prefix_cs.gsa")"
+DOC_CS="$("$SIDRA_BIN" doc "$TMP_DIR/t_cell_sugar_and_prefix_cs.sdr")"
 if ! printf '%s' "$DOC_CS" | grep -q 'pub def (Eq a) => same(x: a, y: a): Bool'; then
-    echo "FAIL [prefix_constraints_doc]: expected 'pub def (Eq a) => same(x: a, y: a): Bool' in geisha doc, got: $DOC_CS" >&2
+    echo "FAIL [prefix_constraints_doc]: expected 'pub def (Eq a) => same(x: a, y: a): Bool' in sidra doc, got: $DOC_CS" >&2
     exit 1
 fi
 PASS=$((PASS + 1))
 
-cat > "$TMP_DIR/t_cell_sugar_send_reject.gsa" << 'EOF'
+cat > "$TMP_DIR/t_cell_sugar_send_reject.sdr" << 'EOF'
 def main(): Void = {
     let c = cell 0;
     let _ = parTabulate(4, (i) -> @c + i);
     ()
 }
 EOF
-if "$GEISHA_BIN" check "$TMP_DIR/t_cell_sugar_send_reject.gsa" >/dev/null 2>&1; then
+if "$SIDRA_BIN" check "$TMP_DIR/t_cell_sugar_send_reject.sdr" >/dev/null 2>&1; then
     echo "FAIL [cell_sugar_send_reject]: expected parTabulate capturing cell sugar to fail Send check" >&2
     exit 1
 fi
 PASS=$((PASS + 1))
 
 # Astra review regressions for #82 and #83
-cat > "$TMP_DIR/t_astra_missing_ret.gsa" << 'EOF'
+cat > "$TMP_DIR/t_astra_missing_ret.sdr" << 'EOF'
 pub def (Eq a) => truth(x: a) = true
 def main(): Void = ()
 EOF
-if "$GEISHA_BIN" check "$TMP_DIR/t_astra_missing_ret.gsa" >/dev/null 2>&1; then
+if "$SIDRA_BIN" check "$TMP_DIR/t_astra_missing_ret.sdr" >/dev/null 2>&1; then
     echo "FAIL [astra_p0_missing_ret]: expected prefix-constrained def without return type to fail" >&2
     exit 1
 fi
 PASS=$((PASS + 1))
 
-cat > "$TMP_DIR/t_astra_fwd_conflict.gsa" << 'EOF'
+cat > "$TMP_DIR/t_astra_fwd_conflict.sdr" << 'EOF'
 concept Flag a { flag: a -> Bool }
 keep: forall a. a -> a
 def (Flag a) => keep(x: a): a = x
 def main(): Void = ()
 EOF
-if "$GEISHA_BIN" check "$TMP_DIR/t_astra_fwd_conflict.gsa" >/dev/null 2>&1; then
+if "$SIDRA_BIN" check "$TMP_DIR/t_astra_fwd_conflict.sdr" >/dev/null 2>&1; then
     echo "FAIL [astra_p0_fwd_conflict]: expected conflicting forward decl + inline prefix constraint to fail" >&2
     exit 1
 fi
 PASS=$((PASS + 1))
 
-cat > "$TMP_DIR/t_astra_val_no_annot.gsa" << 'EOF'
+cat > "$TMP_DIR/t_astra_val_no_annot.sdr" << 'EOF'
 pub def (NoSuch a) => nine = 9
 def main(): Void = ()
 EOF
-if "$GEISHA_BIN" check "$TMP_DIR/t_astra_val_no_annot.gsa" >/dev/null 2>&1; then
+if "$SIDRA_BIN" check "$TMP_DIR/t_astra_val_no_annot.sdr" >/dev/null 2>&1; then
     echo "FAIL [astra_p0_val_no_annot]: expected unannotated constrained val binding to fail" >&2
     exit 1
 fi
 PASS=$((PASS + 1))
 
-cat > "$TMP_DIR/t_astra_cell_fn_and_at.gsa" << 'EOF'
+cat > "$TMP_DIR/t_astra_cell_fn_and_at.sdr" << 'EOF'
 use std.str.intToStr
 use sys.io.readLine
 
@@ -11030,35 +11030,35 @@ def main(): Void = {
     printLn(intToStr(@r) + "|" + intToStr(@c) + "|" + intToStr(1 @ 2) + "|" + intToStr(f(9)) + "|" + intToStr(g(in)) + "|" + intToStr(lineLen))
 }
 EOF
-"$GEISHA_BIN" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/t_astra_cell_fn_and_at$EXE_EXT" "$TMP_DIR/t_astra_cell_fn_and_at.gsa"
+"$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/t_astra_cell_fn_and_at$EXE_EXT" "$TMP_DIR/t_astra_cell_fn_and_at.sdr"
 assert_eq "astra_cell_call_crlf_exists_at" "3|5|12|10|9|1" "$(printf 'A\r\n' | "$TMP_DIR/t_astra_cell_fn_and_at$EXE_EXT")"
 
-FMT_AT="$("$GEISHA_BIN" fmt --stdout "$TMP_DIR/t_astra_cell_fn_and_at.gsa")"
+FMT_AT="$("$SIDRA_BIN" fmt --stdout "$TMP_DIR/t_astra_cell_fn_and_at.sdr")"
 if ! printf '%s' "$FMT_AT" | grep -q '1 @ 2'; then
-    echo "FAIL [astra_fmt_infix_at]: expected infix '1 @ 2' to keep spaces in geisha fmt, got: $FMT_AT" >&2
+    echo "FAIL [astra_fmt_infix_at]: expected infix '1 @ 2' to keep spaces in sidra fmt, got: $FMT_AT" >&2
     exit 1
 fi
 PASS=$((PASS + 1))
 
-cat > "$TMP_DIR/t_astra_doc_comp.gsa" << 'EOF'
+cat > "$TMP_DIR/t_astra_doc_comp.sdr" << 'EOF'
 pub concept Tag a { tag: a -> Int }
 pub def (Tag (List a)) => taggedLen(xs: List a): Int = tag(xs)
 EOF
-DOC_COMP="$("$GEISHA_BIN" doc "$TMP_DIR/t_astra_doc_comp.gsa")"
+DOC_COMP="$("$SIDRA_BIN" doc "$TMP_DIR/t_astra_doc_comp.sdr")"
 if ! printf '%s' "$DOC_COMP" | grep -q 'Tag (List a)'; then
-    echo "FAIL [astra_doc_comp_constraint]: expected 'Tag (List a)' in geisha doc, got: $DOC_COMP" >&2
+    echo "FAIL [astra_doc_comp_constraint]: expected 'Tag (List a)' in sidra doc, got: $DOC_COMP" >&2
     exit 1
 fi
 PASS=$((PASS + 1))
 
-if "$GEISHA_BIN" check -L "$TMP_DIR" --json "$TMP_DIR/t_astra_doc_comp.gsa" >/dev/null 2>&1; then
+if "$SIDRA_BIN" check -L "$TMP_DIR" --json "$TMP_DIR/t_astra_doc_comp.sdr" >/dev/null 2>&1; then
     echo "FAIL [astra_cli_l_rejected]: expected removed -L flag to fail" >&2
     exit 1
 fi
 PASS=$((PASS + 1))
 
 # Phase 2a regression: empty-file mmapOpen/mmapClose (POSIX & Windows)
-cat > "$TMP_DIR/mmap_empty.gsa" << 'EOF'
+cat > "$TMP_DIR/mmap_empty.sdr" << 'EOF'
 use std.result.{Result, Ok, Err}
 use std.str.intToStr
 use sys.fs.{writeFile, mmapOpen, mmapOwnerLen, mmapClose}
@@ -11082,12 +11082,12 @@ def main(): Void = match args() {
     _ -> print("missing_arg\n"),
 }
 EOF
-"$GEISHA_BIN" -o "$TMP_DIR/mmap_empty" "$TMP_DIR/mmap_empty.gsa"
+"$SIDRA_BIN" -o "$TMP_DIR/mmap_empty" "$TMP_DIR/mmap_empty.sdr"
 assert_eq "mmap_empty_file_close" "0" "$("$TMP_DIR/mmap_empty" "$TMP_DIR/empty_mmap.bin")"
 
 # Phase 2a regression: JS extern Option Ptr / custom null-niche argument + return marshaling & undefined normalization
 if command -v node >/dev/null 2>&1; then
-    cat > "$TMP_DIR/js_extern_opt_ptr.gsa" << 'EOF'
+    cat > "$TMP_DIR/js_extern_opt_ptr.sdr" << 'EOF'
 use std.option.{Option, Some, None}
 use std.str.intToStr
 
@@ -11129,7 +11129,7 @@ pub def runCheck(): String = {
     intToStr(r1) + "," + intToStr(r2) + "," + intToStr(r3) + "," + intToStr(r4) + "," + intToStr(r5) + "," + intToStr(r6) + "," + intToStr(r7) + "," + intToStr(r8) + "," + intToStr(r9) + "," + intToStr(r10)
 }
 EOF
-    "$GEISHA_BIN" --target js --no-main -o "$TMP_DIR/js_extern_opt_ptr.mjs" "$TMP_DIR/js_extern_opt_ptr.gsa"
+    "$SIDRA_BIN" --target js --no-main -o "$TMP_DIR/js_extern_opt_ptr.mjs" "$TMP_DIR/js_extern_opt_ptr.sdr"
     JS_EXT_OUT="$(node --input-type=module -e '
         import { pathToFileURL } from "url";
         let calls = 0;
@@ -11142,8 +11142,8 @@ EOF
     ' "$TMP_DIR/js_extern_opt_ptr.mjs")"
     assert_eq "js_extern_opt_ptr_roundtrip" "0,71,0,0,71,0,71,0,71,1|9|4" "$JS_EXT_OUT"
 fi
-# Canonical module exports (`sys.gc`, `sys.objc`, `sys.ffi`) + `geisha doc` coverage
-cat > "$TMP_DIR/t_sys_gc_objc_ffi.gsa" << 'EOF'
+# Canonical module exports (`sys.gc`, `sys.objc`, `sys.ffi`) + `sidra doc` coverage
+cat > "$TMP_DIR/t_sys_gc_objc_ffi.sdr" << 'EOF'
 use std.option.{Option, Some, None}
 use std.str.{intToStr, i64ToStr}
 use sys.gc
@@ -11212,10 +11212,10 @@ def main(): Void = {
     )
 }
 EOF
-"$GEISHA_BIN" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/t_sys_gc_objc_ffi$EXE_EXT" "$TMP_DIR/t_sys_gc_objc_ffi.gsa"
+"$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/t_sys_gc_objc_ffi$EXE_EXT" "$TMP_DIR/t_sys_gc_objc_ffi.sdr"
 assert_eq "sys_gc_objc_ffi_canonical_exports" "gc_ok|hello-gc|hello-gc|none|q@:{DemoPoint=dd}B|objc_ok|ffi_ok|abc|42,77" "$("$TMP_DIR/t_sys_gc_objc_ffi$EXE_EXT")"
 
-cat > "$TMP_DIR/t_sys_objc_mismatch.gsa" << 'EOF'
+cat > "$TMP_DIR/t_sys_objc_mismatch.sdr" << 'EOF'
 use sys.objc.{checkEncoding}
 def badImp(self: Ptr, cmd: Ptr): Void = ()
 def main(): Void = {
@@ -11223,13 +11223,13 @@ def main(): Void = {
     ()
 }
 EOF
-if "$GEISHA_BIN" check "$TMP_DIR/t_sys_objc_mismatch.gsa" >/dev/null 2>&1; then
+if "$SIDRA_BIN" check "$TMP_DIR/t_sys_objc_mismatch.sdr" >/dev/null 2>&1; then
     echo "FAIL [sys_objc_check_encoding_mismatch]: expected sys.objc.checkEncoding mismatch to fail typecheck" >&2
     exit 1
 fi
 PASS=$((PASS + 1))
 
-cat > "$TMP_DIR/t_sys_gc_noscoped_reject.gsa" << 'EOF'
+cat > "$TMP_DIR/t_sys_gc_noscoped_reject.sdr" << 'EOF'
 use sys.gc
 use sys.ffi.{withStack}
 def main(): Void = {
@@ -11237,32 +11237,32 @@ def main(): Void = {
     ()
 }
 EOF
-if "$GEISHA_BIN" check "$TMP_DIR/t_sys_gc_noscoped_reject.gsa" >/dev/null 2>&1; then
+if "$SIDRA_BIN" check "$TMP_DIR/t_sys_gc_noscoped_reject.sdr" >/dev/null 2>&1; then
     echo "FAIL [sys_gc_pin_noscoped_reject]: expected sys.gc.pin(ScopedPtr) to fail NoScoped check" >&2
     exit 1
 fi
 PASS=$((PASS + 1))
 
-DOC_SYS_GC="$("$GEISHA_BIN" doc sys.gc)"
+DOC_SYS_GC="$("$SIDRA_BIN" doc sys.gc)"
 for sym in "pub def (NoScoped a) => pin(" "pub def deref(" "pub def tryDeref(" "pub def unpin(" "pub def isValid(" "pub def raw(" "pub def trim(" "pub def heapLiveBytes("; do
     if ! printf '%s' "$DOC_SYS_GC" | grep -q "$sym"; then
-        echo "FAIL [sys_gc_doc]: missing '$sym' in 'geisha doc sys.gc'" >&2
+        echo "FAIL [sys_gc_doc]: missing '$sym' in 'sidra doc sys.gc'" >&2
         exit 1
     fi
 done
 PASS=$((PASS + 1))
 
-DOC_SYS_OBJC="$("$GEISHA_BIN" doc sys.objc)"
+DOC_SYS_OBJC="$("$SIDRA_BIN" doc sys.objc)"
 for sym in "pub def methodEncoding(" "pub def checkEncoding("; do
     if ! printf '%s' "$DOC_SYS_OBJC" | grep -q "$sym"; then
-        echo "FAIL [sys_objc_doc]: missing '$sym' in 'geisha doc sys.objc'" >&2
+        echo "FAIL [sys_objc_doc]: missing '$sym' in 'sidra doc sys.objc'" >&2
         exit 1
     fi
 done
 PASS=$((PASS + 1))
 
 # 523. Wave 1B PR B: concept default methods, instance overlap check & Option ? operator
-cat > "$TMP_DIR/t_concept_defaults.gsa" << 'EOF'
+cat > "$TMP_DIR/t_concept_defaults.sdr" << 'EOF'
 use std.str.{intToStr}
 
 pub concept Greet a {
@@ -11301,66 +11301,66 @@ def main(): Void = {
     printLn(greetLoud(p) + "|" + greetTwice(p) + "|" + greetLoud(r) + "|" + greetTwice(r) + "|" + greetLoud(b) + "|" + label(42))
 }
 EOF
-"$GEISHA_BIN" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/t_concept_defaults$EXE_EXT" "$TMP_DIR/t_concept_defaults.gsa"
+"$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/t_concept_defaults$EXE_EXT" "$TMP_DIR/t_concept_defaults.sdr"
 assert_eq "concept_defaults_native" "hi ada!|hi ada! hi ada!|BEEP unit-7|BEEP unit-7 BEEP unit-7|[hi ada]!|default-label" "$("$TMP_DIR/t_concept_defaults$EXE_EXT")"
 if command -v node >/dev/null 2>&1; then
-    "$GEISHA_BIN" --target js -o "$TMP_DIR/t_concept_defaults.mjs" "$TMP_DIR/t_concept_defaults.gsa"
+    "$SIDRA_BIN" --target js -o "$TMP_DIR/t_concept_defaults.mjs" "$TMP_DIR/t_concept_defaults.sdr"
     assert_eq "concept_defaults_js" "hi ada!|hi ada! hi ada!|BEEP unit-7|BEEP unit-7 BEEP unit-7|[hi ada]!|default-label" "$(node "$TMP_DIR/t_concept_defaults.mjs")"
 fi
 
-DOC_DEF="$("$GEISHA_BIN" doc "$TMP_DIR/t_concept_defaults.gsa")"
+DOC_DEF="$("$SIDRA_BIN" doc "$TMP_DIR/t_concept_defaults.sdr")"
 if ! printf '%s' "$DOC_DEF" | grep -q 'def greetLoud(.*(default)'; then
-    echo "FAIL [concept_defaults_doc]: expected greetLoud to be marked (default) in geisha doc, got: $DOC_DEF" >&2
+    echo "FAIL [concept_defaults_doc]: expected greetLoud to be marked (default) in sidra doc, got: $DOC_DEF" >&2
     exit 1
 fi
 PASS=$((PASS + 1))
 
-FMT_DEF1="$("$GEISHA_BIN" fmt --stdout "$TMP_DIR/t_concept_defaults.gsa")"
-printf '%s\n' "$FMT_DEF1" > "$TMP_DIR/t_concept_defaults_fmt.gsa"
-FMT_DEF2="$("$GEISHA_BIN" fmt --stdout "$TMP_DIR/t_concept_defaults_fmt.gsa")"
+FMT_DEF1="$("$SIDRA_BIN" fmt --stdout "$TMP_DIR/t_concept_defaults.sdr")"
+printf '%s\n' "$FMT_DEF1" > "$TMP_DIR/t_concept_defaults_fmt.sdr"
+FMT_DEF2="$("$SIDRA_BIN" fmt --stdout "$TMP_DIR/t_concept_defaults_fmt.sdr")"
 assert_eq "concept_defaults_fmt_idempotent" "$FMT_DEF1" "$FMT_DEF2"
 
 # Instance overlap / coherence checks
-cat > "$TMP_DIR/t_overlap_dup.gsa" << 'EOF'
+cat > "$TMP_DIR/t_overlap_dup.sdr" << 'EOF'
 concept Tag a { tag: a -> Int }
 instance Tag Int { def tag(x) = x }
 instance Tag Int { def tag(x) = x + 1 }
 def main(): Void = ()
 EOF
-OVERLAP_DUP_ERR="$("$GEISHA_BIN" check "$TMP_DIR/t_overlap_dup.gsa" 2>&1 || true)"
-if "$GEISHA_BIN" check "$TMP_DIR/t_overlap_dup.gsa" >/dev/null 2>&1 || ! printf '%s' "$OVERLAP_DUP_ERR" | grep -q 'Overlapping instance'; then
+OVERLAP_DUP_ERR="$("$SIDRA_BIN" check "$TMP_DIR/t_overlap_dup.sdr" 2>&1 || true)"
+if "$SIDRA_BIN" check "$TMP_DIR/t_overlap_dup.sdr" >/dev/null 2>&1 || ! printf '%s' "$OVERLAP_DUP_ERR" | grep -q 'Overlapping instance'; then
     echo "FAIL [overlap_dup_rejected]: expected duplicate instance to fail with Overlapping instance, got: $OVERLAP_DUP_ERR" >&2
     exit 1
 fi
 PASS=$((PASS + 1))
 
-cat > "$TMP_DIR/t_overlap_poly.gsa" << 'EOF'
+cat > "$TMP_DIR/t_overlap_poly.sdr" << 'EOF'
 data Box a (a)
 concept Wrap a { unwrapVal: a -> Int }
 instance Wrap (Box a) { def unwrapVal(_) = 1 }
 instance Wrap (Box Int) { def unwrapVal(b) = match b { Box(x) -> x } }
 def main(): Void = ()
 EOF
-OVERLAP_POLY_ERR="$("$GEISHA_BIN" check "$TMP_DIR/t_overlap_poly.gsa" 2>&1 || true)"
-if "$GEISHA_BIN" check "$TMP_DIR/t_overlap_poly.gsa" >/dev/null 2>&1 || ! printf '%s' "$OVERLAP_POLY_ERR" | grep -q 'Overlapping instance'; then
+OVERLAP_POLY_ERR="$("$SIDRA_BIN" check "$TMP_DIR/t_overlap_poly.sdr" 2>&1 || true)"
+if "$SIDRA_BIN" check "$TMP_DIR/t_overlap_poly.sdr" >/dev/null 2>&1 || ! printf '%s' "$OVERLAP_POLY_ERR" | grep -q 'Overlapping instance'; then
     echo "FAIL [overlap_poly_rejected]: expected overlapping generic+concrete instance to fail, got: $OVERLAP_POLY_ERR" >&2
     exit 1
 fi
 PASS=$((PASS + 1))
 
-cat > "$TMP_DIR/t_overlap_builtin.gsa" << 'EOF'
+cat > "$TMP_DIR/t_overlap_builtin.sdr" << 'EOF'
 instance Eq Int { def eq(a, b) = false }
 def main(): Void = ()
 EOF
-OVERLAP_BI_ERR="$("$GEISHA_BIN" check "$TMP_DIR/t_overlap_builtin.gsa" 2>&1 || true)"
-if "$GEISHA_BIN" check "$TMP_DIR/t_overlap_builtin.gsa" >/dev/null 2>&1 || ! printf '%s' "$OVERLAP_BI_ERR" | grep -q 'Overlapping instance'; then
+OVERLAP_BI_ERR="$("$SIDRA_BIN" check "$TMP_DIR/t_overlap_builtin.sdr" 2>&1 || true)"
+if "$SIDRA_BIN" check "$TMP_DIR/t_overlap_builtin.sdr" >/dev/null 2>&1 || ! printf '%s' "$OVERLAP_BI_ERR" | grep -q 'Overlapping instance'; then
     echo "FAIL [overlap_builtin_rejected]: expected user instance overlapping builtin Eq Int to fail, got: $OVERLAP_BI_ERR" >&2
     exit 1
 fi
 PASS=$((PASS + 1))
 
 # Option `?` operator (chaining, eval order, while, type alias, nested Result/Option lambdas)
-cat > "$TMP_DIR/t_option_try.gsa" << 'EOF'
+cat > "$TMP_DIR/t_option_try.sdr" << 'EOF'
 use std.str.{intToStr}
 
 type Maybe a = Option a
@@ -11430,10 +11430,10 @@ def main(): Void = {
     )
 }
 EOF
-"$GEISHA_BIN" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/t_option_try$EXE_EXT" "$TMP_DIR/t_option_try.gsa"
+"$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/t_option_try$EXE_EXT" "$TMP_DIR/t_option_try.sdr"
 assert_eq "option_try_native" "None:A|Some(13):AC|Some(34),None|Some(10),None|Some(112),None" "$("$TMP_DIR/t_option_try$EXE_EXT")"
 if command -v node >/dev/null 2>&1; then
-    "$GEISHA_BIN" --target js -o "$TMP_DIR/t_option_try.mjs" "$TMP_DIR/t_option_try.gsa"
+    "$SIDRA_BIN" --target js -o "$TMP_DIR/t_option_try.mjs" "$TMP_DIR/t_option_try.sdr"
     assert_eq "option_try_js" "None:A|Some(13):AC|Some(34),None|Some(10),None|Some(112),None" "$(node "$TMP_DIR/t_option_try.mjs")"
 fi
 
@@ -11441,7 +11441,7 @@ fi
 echo "[Test 55] Optional else on if, typed numeric literals (i64/f32 + expected-type), and pub opaque data..."
 
 # (a) Optional `else` on `if` (single, block, dangling-else, else-if, fmt, non-Void reject)
-cat > "$TMP_DIR/t_opt_else.gsa" << 'EOF'
+cat > "$TMP_DIR/t_opt_else.sdr" << 'EOF'
 use std.str.intToStr
 
 def main(): Void = {
@@ -11459,32 +11459,32 @@ def main(): Void = {
     printLn(intToStr(@acc) + "|" + intToStr(v))
 }
 EOF
-"$GEISHA_BIN" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/t_opt_else$EXE_EXT" "$TMP_DIR/t_opt_else.gsa"
+"$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/t_opt_else$EXE_EXT" "$TMP_DIR/t_opt_else.sdr"
 assert_eq "opt_else_native" "35|7" "$("$TMP_DIR/t_opt_else$EXE_EXT")"
 if command -v node >/dev/null 2>&1; then
-    "$GEISHA_BIN" --target js -o "$TMP_DIR/t_opt_else.mjs" "$TMP_DIR/t_opt_else.gsa"
+    "$SIDRA_BIN" --target js -o "$TMP_DIR/t_opt_else.mjs" "$TMP_DIR/t_opt_else.sdr"
     assert_eq "opt_else_js" "35|7" "$(node "$TMP_DIR/t_opt_else.mjs")"
 fi
 
-FMT_OPT_ELSE="$("$GEISHA_BIN" fmt --stdout "$TMP_DIR/t_opt_else.gsa")"
+FMT_OPT_ELSE="$("$SIDRA_BIN" fmt --stdout "$TMP_DIR/t_opt_else.sdr")"
 if ! printf '%s' "$FMT_OPT_ELSE" | grep -q 'if (true) acc <- @acc + 10;'; then
-    echo "FAIL [opt_else_fmt]: unexpected geisha fmt output: $FMT_OPT_ELSE" >&2
+    echo "FAIL [opt_else_fmt]: unexpected sidra fmt output: $FMT_OPT_ELSE" >&2
     exit 1
 fi
 PASS=$((PASS + 1))
 
-cat > "$TMP_DIR/t_opt_else_nonvoid.gsa" << 'EOF'
+cat > "$TMP_DIR/t_opt_else_nonvoid.sdr" << 'EOF'
 def bad(b: Bool): Int = if (b) 42
 def main(): Void = ()
 EOF
-if "$GEISHA_BIN" check "$TMP_DIR/t_opt_else_nonvoid.gsa" >/dev/null 2>&1; then
+if "$SIDRA_BIN" check "$TMP_DIR/t_opt_else_nonvoid.sdr" >/dev/null 2>&1; then
     echo "FAIL [opt_else_nonvoid]: expected non-Void if without else to fail typecheck" >&2
     exit 1
 fi
 PASS=$((PASS + 1))
 
 # (b) Numeric literal suffixes (`i64`, `f32`) & expected-type numeric literal typing
-cat > "$TMP_DIR/t_typed_lits.gsa" << 'EOF'
+cat > "$TMP_DIR/t_typed_lits.sdr" << 'EOF'
 use std.str.{intToStr, i64ToStr, floatToStr}
 
 data Vec2F { x: Float32, y: Float32 }
@@ -11522,22 +11522,22 @@ def main(): Void = {
     )
 }
 EOF
-"$GEISHA_BIN" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/t_typed_lits$EXE_EXT" "$TMP_DIR/t_typed_lits.gsa"
+"$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/t_typed_lits$EXE_EXT" "$TMP_DIR/t_typed_lits.sdr"
 assert_eq "typed_lits_native" "116|10000000000|10000000000|10000000000|-9223372036854775808|281474976710655|zero,tenB,min64|8" "$("$TMP_DIR/t_typed_lits$EXE_EXT")"
 if command -v node >/dev/null 2>&1; then
-    "$GEISHA_BIN" --target js -o "$TMP_DIR/t_typed_lits.mjs" "$TMP_DIR/t_typed_lits.gsa"
+    "$SIDRA_BIN" --target js -o "$TMP_DIR/t_typed_lits.mjs" "$TMP_DIR/t_typed_lits.sdr"
     assert_eq "typed_lits_js" "116|10000000000|10000000000|10000000000|-9223372036854775808|281474976710655|zero,tenB,min64|8" "$(node "$TMP_DIR/t_typed_lits.mjs")"
 fi
 
-FMT_TYPED_LITS="$("$GEISHA_BIN" fmt --stdout "$TMP_DIR/t_typed_lits.gsa")"
+FMT_TYPED_LITS="$("$SIDRA_BIN" fmt --stdout "$TMP_DIR/t_typed_lits.sdr")"
 if ! printf '%s' "$FMT_TYPED_LITS" | grep -q '10_000_000_000i64' || ! printf '%s' "$FMT_TYPED_LITS" | grep -q '0xFFFF_FFFF_FFFFi64' || ! printf '%s' "$FMT_TYPED_LITS" | grep -q '1.5f32'; then
-    echo "FAIL [typed_lits_fmt]: expected suffixes preserved by geisha fmt, got: $FMT_TYPED_LITS" >&2
+    echo "FAIL [typed_lits_fmt]: expected suffixes preserved by sidra fmt, got: $FMT_TYPED_LITS" >&2
     exit 1
 fi
 PASS=$((PASS + 1))
 
 if command -v z3 >/dev/null 2>&1; then
-    cat > "$TMP_DIR/t_typed_lits_verify.gsa" << 'EOF'
+    cat > "$TMP_DIR/t_typed_lits_verify.sdr" << 'EOF'
 pub verified def incBig(x: Int64): Int64
     requires x >= 0i64 && x < 10_000_000_000i64
     ensures r -> r == x + 1i64 && r > 0i64
@@ -11545,24 +11545,24 @@ pub verified def incBig(x: Int64): Int64
 
 def main(): Void = ()
 EOF
-    if ! "$GEISHA_BIN" verify "$TMP_DIR/t_typed_lits_verify.gsa" >/dev/null 2>&1; then
-        echo "FAIL [typed_lits_verify]: expected geisha verify to prove Int64 literal contract" >&2
+    if ! "$SIDRA_BIN" verify "$TMP_DIR/t_typed_lits_verify.sdr" >/dev/null 2>&1; then
+        echo "FAIL [typed_lits_verify]: expected sidra verify to prove Int64 literal contract" >&2
         exit 1
     fi
     PASS=$((PASS + 1))
 fi
 
 # (c) Opaque Types (`pub opaque data Foo { ... }`)
-ABS_GEISHA_OPQ="$(cd "$(dirname "$GEISHA_BIN")" && pwd)/$(basename "$GEISHA_BIN")"
-ABS_RT_OPQ="$(cd "$(dirname "$GEISHA_RUNTIME")" && pwd)/$(basename "$GEISHA_RUNTIME")"
+ABS_SIDRA_OPQ="$(cd "$(dirname "$SIDRA_BIN")" && pwd)/$(basename "$SIDRA_BIN")"
+ABS_RT_OPQ="$(cd "$(dirname "$SIDRA_RUNTIME")" && pwd)/$(basename "$SIDRA_RUNTIME")"
 OPAQUE_DIR="$TMP_DIR/t_opaque_mod"
 mkdir -p "$OPAQUE_DIR/src"
-cat > "$OPAQUE_DIR/geisha.toml" << 'EOF'
+cat > "$OPAQUE_DIR/sidra.toml" << 'EOF'
 name = "opaque_test"
 version = "0.1.0"
-entry = "src/main_ok.gsa"
+entry = "src/main_ok.sdr"
 EOF
-cat > "$OPAQUE_DIR/src/secret.gsa" << 'EOF'
+cat > "$OPAQUE_DIR/src/secret.sdr" << 'EOF'
 pub opaque data Secret : Eq {
     value: Int,
 }
@@ -11590,7 +11590,7 @@ pub def readTok(t: Token Int): Int = match t {
 }
 EOF
 
-cat > "$OPAQUE_DIR/src/main_ok.gsa" << 'EOF'
+cat > "$OPAQUE_DIR/src/main_ok.sdr" << 'EOF'
 use std.str.intToStr
 use secret.{Secret, UserId, Token, mkSecret, reveal, bumpSecret, mkUserId, userIdRaw, mkTok, readTok}
 
@@ -11605,31 +11605,31 @@ def main(): Void = {
     printLn(intToStr(reveal(s2)) + "|" + eqStr + "|" + intToStr(userIdRaw(u)) + "|" + intToStr(readTok(t)) + "|" + intToStr(opaque))
 }
 EOF
-(cd "$OPAQUE_DIR" && "$ABS_GEISHA_OPQ" build --runtime "$ABS_RT_OPQ" -o "$OPAQUE_DIR/main_ok$EXE_EXT")
+(cd "$OPAQUE_DIR" && "$ABS_SIDRA_OPQ" build --runtime "$ABS_RT_OPQ" -o "$OPAQUE_DIR/main_ok$EXE_EXT")
 assert_eq "opaque_type_native" "15|eq|7|99|3" "$("$OPAQUE_DIR/main_ok$EXE_EXT")"
 if command -v node >/dev/null 2>&1; then
-    (cd "$OPAQUE_DIR" && "$ABS_GEISHA_OPQ" build --target js -o "$OPAQUE_DIR/main_ok.mjs")
+    (cd "$OPAQUE_DIR" && "$ABS_SIDRA_OPQ" build --target js -o "$OPAQUE_DIR/main_ok.mjs")
     assert_eq "opaque_type_js" "15|eq|7|99|3" "$(node "$OPAQUE_DIR/main_ok.mjs")"
 fi
 
 # Negative compile-fail tests for opaque type encapsulation
-cat > "$OPAQUE_DIR/src/bad_struct_ctor.gsa" << 'EOF'
+cat > "$OPAQUE_DIR/src/bad_struct_ctor.sdr" << 'EOF'
 use secret.{Secret}
 def main(): Void = { let _ = Secret { value: 1 }; () }
 EOF
-cat > "$OPAQUE_DIR/src/bad_field_access.gsa" << 'EOF'
+cat > "$OPAQUE_DIR/src/bad_field_access.sdr" << 'EOF'
 use secret.{Secret, mkSecret}
 def main(): Void = { let s = mkSecret(1); let _ = s.value; () }
 EOF
-cat > "$OPAQUE_DIR/src/bad_pat_match.gsa" << 'EOF'
+cat > "$OPAQUE_DIR/src/bad_pat_match.sdr" << 'EOF'
 use secret.{Secret, mkSecret}
 def main(): Void = { let s = mkSecret(1); let _ = match s { Secret { value: v } -> v }; () }
 EOF
-cat > "$OPAQUE_DIR/src/bad_tuple_ctor.gsa" << 'EOF'
+cat > "$OPAQUE_DIR/src/bad_tuple_ctor.sdr" << 'EOF'
 use secret.{UserId}
 def main(): Void = { let _ = UserId(1); () }
 EOF
-cat > "$OPAQUE_DIR/src/bad_sum_ctor_import.gsa" << 'EOF'
+cat > "$OPAQUE_DIR/src/bad_sum_ctor_import.sdr" << 'EOF'
 use secret.{Token, TokVal}
 def main(): Void = { let _: Token Int = TokVal(1); () }
 EOF
@@ -11641,9 +11641,9 @@ for obad_pair in \
     "bad_sum_ctor_import:cannot import private item"; do
     obad="${obad_pair%%:*}"
     oexp="${obad_pair#*:}"
-    printf 'name = "opaque_test"\nversion = "0.1.0"\nentry = "src/%s.gsa"\n' "$obad" > "$OPAQUE_DIR/geisha.toml"
+    printf 'name = "opaque_test"\nversion = "0.1.0"\nentry = "src/%s.sdr"\n' "$obad" > "$OPAQUE_DIR/sidra.toml"
     set +e
-    OERR="$(cd "$OPAQUE_DIR" && "$ABS_GEISHA_OPQ" check 2>&1)"
+    OERR="$(cd "$OPAQUE_DIR" && "$ABS_SIDRA_OPQ" check 2>&1)"
     ORC=$?
     set -e
     if [ "$ORC" -eq 0 ] || ! printf '%s' "$OERR" | grep -q "$oexp"; then
@@ -11653,14 +11653,14 @@ for obad_pair in \
 done
 PASS=$((PASS + 1))
 
-# `geisha doc` must print `pub opaque data ...` without leaking private constructors/fields
-DOC_OPAQUE="$(cd "$OPAQUE_DIR" && "$ABS_GEISHA_OPQ" doc "$OPAQUE_DIR/src/secret.gsa")"
+# `sidra doc` must print `pub opaque data ...` without leaking private constructors/fields
+DOC_OPAQUE="$(cd "$OPAQUE_DIR" && "$ABS_SIDRA_OPQ" doc "$OPAQUE_DIR/src/secret.sdr")"
 if ! printf '%s' "$DOC_OPAQUE" | grep -q 'pub opaque data Secret' || ! printf '%s' "$DOC_OPAQUE" | grep -q 'pub opaque data Token a'; then
-    echo "FAIL [opaque_doc_sig]: expected pub opaque data signatures in geisha doc, got: $DOC_OPAQUE" >&2
+    echo "FAIL [opaque_doc_sig]: expected pub opaque data signatures in sidra doc, got: $DOC_OPAQUE" >&2
     exit 1
 fi
 if printf '%s' "$DOC_OPAQUE" | grep -q 'TokVal\|value: Int'; then
-    echo "FAIL [opaque_doc_no_leak]: geisha doc leaked private constructors/fields of opaque data: $DOC_OPAQUE" >&2
+    echo "FAIL [opaque_doc_no_leak]: sidra doc leaked private constructors/fields of opaque data: $DOC_OPAQUE" >&2
     exit 1
 fi
 PASS=$((PASS + 1))
@@ -11668,7 +11668,7 @@ PASS=$((PASS + 1))
 # 551. Wave 2C: Compiler Semantic Fixes (Astra #4, #6, #7, #8) & Wave 2B Backend Capability Contracts
 
 # (1) Astra #4: Cell expression sugar (`cell e`, `@c`, `c <- e`) cannot be hijacked by local or top-level shadowing
-cat > "$TMP_DIR/t_cell_sugar_shadow.gsa" << 'EOF'
+cat > "$TMP_DIR/t_cell_sugar_shadow.sdr" << 'EOF'
 use std.str.intToStr
 
 def cellGet(x: Int): Int = x + 900
@@ -11695,15 +11695,15 @@ def testTopShadow(): Int = {
 def main(): Void =
     printLn(intToStr(testLocalShadow()) + "|" + intToStr(testTopShadow()))
 EOF
-"$GEISHA_BIN" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/t_cell_sugar_shadow$EXE_EXT" "$TMP_DIR/t_cell_sugar_shadow.gsa"
+"$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/t_cell_sugar_shadow$EXE_EXT" "$TMP_DIR/t_cell_sugar_shadow.sdr"
 assert_eq "cell_sugar_shadow_native" "420610|152410" "$("$TMP_DIR/t_cell_sugar_shadow$EXE_EXT")"
 if command -v node >/dev/null 2>&1; then
-    "$GEISHA_BIN" --target js -o "$TMP_DIR/t_cell_sugar_shadow.mjs" "$TMP_DIR/t_cell_sugar_shadow.gsa"
+    "$SIDRA_BIN" --target js -o "$TMP_DIR/t_cell_sugar_shadow.mjs" "$TMP_DIR/t_cell_sugar_shadow.sdr"
     assert_eq "cell_sugar_shadow_js" "420610|152410" "$(node "$TMP_DIR/t_cell_sugar_shadow.mjs")"
 fi
 
-# Verify `old(@c)` still works under `--contracts=check` and `geisha verify`
-cat > "$TMP_DIR/t_cell_sugar_old.gsa" << 'EOF'
+# Verify `old(@c)` still works under `--contracts=check` and `sidra verify`
+cat > "$TMP_DIR/t_cell_sugar_old.sdr" << 'EOF'
 use std.str.intToStr
 
 pub verified def bumpCell(c: Cell Int): Void
@@ -11719,18 +11719,18 @@ def main(): Void = {
     printLn(intToStr(@c))
 }
 EOF
-"$GEISHA_BIN" --contracts=check --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/t_cell_sugar_old$EXE_EXT" "$TMP_DIR/t_cell_sugar_old.gsa"
+"$SIDRA_BIN" --contracts=check --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/t_cell_sugar_old$EXE_EXT" "$TMP_DIR/t_cell_sugar_old.sdr"
 assert_eq "cell_sugar_old_contracts" "42" "$("$TMP_DIR/t_cell_sugar_old$EXE_EXT")"
 if command -v z3 >/dev/null 2>&1; then
-    if ! "$GEISHA_BIN" verify "$TMP_DIR/t_cell_sugar_old.gsa" >/dev/null 2>&1; then
-        echo "FAIL [cell_sugar_old_verify]: expected geisha verify to prove old(@c) contract" >&2
+    if ! "$SIDRA_BIN" verify "$TMP_DIR/t_cell_sugar_old.sdr" >/dev/null 2>&1; then
+        echo "FAIL [cell_sugar_old_verify]: expected sidra verify to prove old(@c) contract" >&2
         exit 1
     fi
     PASS=$((PASS + 1))
 fi
 
 # (2) Astra #6: Record construction preserves source-written field evaluation order
-cat > "$TMP_DIR/t_struct_eval_order.gsa" << 'EOF'
+cat > "$TMP_DIR/t_struct_eval_order.sdr" << 'EOF'
 use std.result.{Result, Ok, Err}
 use std.str.intToStr
 
@@ -11770,15 +11770,15 @@ def main(): Void = {
     printLn(@log1 + ":" + intToStr(r1.a) + "," + intToStr(r1.b) + "," + intToStr(r1.c) + "|" + @log2 + ":" + r2s)
 }
 EOF
-"$GEISHA_BIN" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/t_struct_eval_order$EXE_EXT" "$TMP_DIR/t_struct_eval_order.gsa"
+"$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/t_struct_eval_order$EXE_EXT" "$TMP_DIR/t_struct_eval_order.sdr"
 assert_eq "struct_eval_order_native" "c,b,a:10,20,30|c,b,a:123" "$("$TMP_DIR/t_struct_eval_order$EXE_EXT")"
 if command -v node >/dev/null 2>&1; then
-    "$GEISHA_BIN" --target js -o "$TMP_DIR/t_struct_eval_order.mjs" "$TMP_DIR/t_struct_eval_order.gsa"
+    "$SIDRA_BIN" --target js -o "$TMP_DIR/t_struct_eval_order.mjs" "$TMP_DIR/t_struct_eval_order.sdr"
     assert_eq "struct_eval_order_js" "c,b,a:10,20,30|c,b,a:123" "$(node "$TMP_DIR/t_struct_eval_order.mjs")"
 fi
 
 # (3) Astra #7: Reject `?` inside erased `assert(...)` / `assume(...)` and contract clauses, while allowing shadowed `assert`
-cat > "$TMP_DIR/t_bad_assert_try.gsa" << 'EOF'
+cat > "$TMP_DIR/t_bad_assert_try.sdr" << 'EOF'
 use std.result.{Result, Ok, Err}
 def gate(): Result Bool String = Err("boom")
 def f(): Result Int String = {
@@ -11787,7 +11787,7 @@ def f(): Result Int String = {
 }
 def main(): Void = ()
 EOF
-cat > "$TMP_DIR/t_bad_assume_try.gsa" << 'EOF'
+cat > "$TMP_DIR/t_bad_assume_try.sdr" << 'EOF'
 use std.result.{Result, Ok, Err}
 def gate(): Result Bool String = Err("boom")
 def f(): Result Int String = {
@@ -11796,7 +11796,7 @@ def f(): Result Int String = {
 }
 def main(): Void = ()
 EOF
-cat > "$TMP_DIR/t_bad_contract_try.gsa" << 'EOF'
+cat > "$TMP_DIR/t_bad_contract_try.sdr" << 'EOF'
 use std.result.{Result, Ok, Err}
 def gate(): Result Bool String = Err("boom")
 def f(x: Int): Result Int String
@@ -11811,7 +11811,7 @@ for bad_try_pair in \
     btf="${bad_try_pair%%:*}"
     bte="${bad_try_pair#*:}"
     set +e
-    BTERR="$("$GEISHA_BIN" check "$TMP_DIR/$btf.gsa" 2>&1)"
+    BTERR="$("$SIDRA_BIN" check "$TMP_DIR/$btf.sdr" 2>&1)"
     BTRC=$?
     set -e
     if [ "$BTRC" -eq 0 ] || ! printf '%s' "$BTERR" | grep -q "$bte"; then
@@ -11821,7 +11821,7 @@ for bad_try_pair in \
 done
 PASS=$((PASS + 1))
 
-cat > "$TMP_DIR/t_shadowed_assert_try.gsa" << 'EOF'
+cat > "$TMP_DIR/t_shadowed_assert_try.sdr" << 'EOF'
 use std.result.{Result, Ok, Err}
 def gate(ok: Bool): Result Bool String = if (ok) Ok(true) else Err("boom")
 def f(ok: Bool): Result Int String = {
@@ -11835,11 +11835,11 @@ def main(): Void = {
     printLn(s1 + "|" + s2)
 }
 EOF
-"$GEISHA_BIN" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/t_shadowed_assert_try$EXE_EXT" "$TMP_DIR/t_shadowed_assert_try.gsa"
+"$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/t_shadowed_assert_try$EXE_EXT" "$TMP_DIR/t_shadowed_assert_try.sdr"
 assert_eq "shadowed_assert_try_native" "ok|boom" "$("$TMP_DIR/t_shadowed_assert_try$EXE_EXT")"
 
 # (4) Astra #8: `?` inside `match` guards (Result + Option, early-return on Err/None, fallthrough on false, native + JS)
-cat > "$TMP_DIR/t_match_guard_try.gsa" << 'EOF'
+cat > "$TMP_DIR/t_match_guard_try.sdr" << 'EOF'
 use std.option.{Option, Some, None}
 use std.result.{Result, Ok, Err}
 use std.str.intToStr
@@ -11898,15 +11898,15 @@ def main(): Void = {
     printLn(a + "|" + b + "|" + c + "|" + d)
 }
 EOF
-"$GEISHA_BIN" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/t_match_guard_try$EXE_EXT" "$TMP_DIR/t_match_guard_try.gsa"
+"$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/t_match_guard_try$EXE_EXT" "$TMP_DIR/t_match_guard_try.sdr"
 assert_eq "match_guard_try_native" "Ok(200),Ok(5),Err(neg)|Ok(0),Ok(200),Ok(6),Err(neg)|Some(200),Some(5),None|Ok(2000),Ok(5),Err(neg)" "$("$TMP_DIR/t_match_guard_try$EXE_EXT")"
 if command -v node >/dev/null 2>&1; then
-    "$GEISHA_BIN" --target js -o "$TMP_DIR/t_match_guard_try.mjs" "$TMP_DIR/t_match_guard_try.gsa"
+    "$SIDRA_BIN" --target js -o "$TMP_DIR/t_match_guard_try.mjs" "$TMP_DIR/t_match_guard_try.sdr"
     assert_eq "match_guard_try_js" "Ok(200),Ok(5),Err(neg)|Ok(0),Ok(200),Ok(6),Err(neg)|Some(200),Some(5),None|Ok(2000),Ok(5),Err(neg)" "$(node "$TMP_DIR/t_match_guard_try.mjs")"
 fi
 
 # Non-exhaustive match with `?` in guard must still be rejected
-cat > "$TMP_DIR/t_match_guard_try_nonexh.gsa" << 'EOF'
+cat > "$TMP_DIR/t_match_guard_try_nonexh.sdr" << 'EOF'
 use std.option.{Option, Some, None}
 use std.result.{Result, Ok, Err}
 def flagRes(x: Int): Result Bool String = Ok(x > 0)
@@ -11918,7 +11918,7 @@ def bad(v: Option Int): Result Int String =
 def main(): Void = ()
 EOF
 set +e
-NGERR="$("$GEISHA_BIN" check "$TMP_DIR/t_match_guard_try_nonexh.gsa" 2>&1)"
+NGERR="$("$SIDRA_BIN" check "$TMP_DIR/t_match_guard_try_nonexh.sdr" 2>&1)"
 NGRC=$?
 set -e
 if [ "$NGRC" -eq 0 ] || ! printf '%s' "$NGERR" | grep -q "Non-exhaustive"; then
@@ -11928,7 +11928,7 @@ fi
 PASS=$((PASS + 1))
 
 # (5) Astra PR #92 P0 #2: Guard `?` fallback must preserve self-TCO on JS, Native, and WasmGC (both irrefutable & refutable)
-cat > "$TMP_DIR/t_guard_try_tco.gsa" << 'EOF'
+cat > "$TMP_DIR/t_guard_try_tco.sdr" << 'EOF'
 use std.option.{Option, Some, None}
 use std.str.intToStr
 
@@ -11960,17 +11960,17 @@ def main(): Void = {
     printLn(a + "," + b + "," + c + "|" + d + "," + e + "," + f)
 }
 EOF
-"$GEISHA_BIN" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/t_guard_try_tco$EXE_EXT" "$TMP_DIR/t_guard_try_tco.gsa"
+"$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/t_guard_try_tco$EXE_EXT" "$TMP_DIR/t_guard_try_tco.sdr"
 assert_eq "guard_try_tco_native" "Some(123),Some(20000),None|Some(456),Some(20000),None" "$("$TMP_DIR/t_guard_try_tco$EXE_EXT")"
 if command -v node >/dev/null 2>&1; then
-    "$GEISHA_BIN" --target js -o "$TMP_DIR/t_guard_try_tco.mjs" "$TMP_DIR/t_guard_try_tco.gsa"
+    "$SIDRA_BIN" --target js -o "$TMP_DIR/t_guard_try_tco.mjs" "$TMP_DIR/t_guard_try_tco.sdr"
     assert_eq "guard_try_tco_js" "Some(123),Some(20000),None|Some(456),Some(20000),None" "$(node "$TMP_DIR/t_guard_try_tco.mjs")"
-    "$GEISHA_BIN" --target wasm-gc -o "$TMP_DIR/t_guard_try_tco_wgc.wasm" "$TMP_DIR/t_guard_try_tco.gsa"
+    "$SIDRA_BIN" --target wasm-gc -o "$TMP_DIR/t_guard_try_tco_wgc.wasm" "$TMP_DIR/t_guard_try_tco.sdr"
     assert_eq "guard_try_tco_wasmgc" "Some(123),Some(20000),None|Some(456),Some(20000),None" "$(node "$TMP_DIR/t_guard_try_tco_wgc.mjs")"
 fi
 
 # (6) Astra PR #92 P1 #12: `while` `invariant` with `?` uses unshadowable `$gs$assert`/`$gs$assume`
-cat > "$TMP_DIR/t_while_inv_try_shadow.gsa" << 'EOF'
+cat > "$TMP_DIR/t_while_inv_try_shadow.sdr" << 'EOF'
 use std.option.{Option, Some, None}
 use std.str.intToStr
 
@@ -11998,19 +11998,19 @@ def main(): Void = match f() {
     None -> printLn("None"),
 }
 EOF
-"$GEISHA_BIN" --contracts=erase --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/t_while_inv_erase$EXE_EXT" "$TMP_DIR/t_while_inv_try_shadow.gsa"
+"$SIDRA_BIN" --contracts=erase --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/t_while_inv_erase$EXE_EXT" "$TMP_DIR/t_while_inv_try_shadow.sdr"
 assert_eq "while_inv_try_shadow_erase_native" "3" "$("$TMP_DIR/t_while_inv_erase$EXE_EXT")"
-"$GEISHA_BIN" --contracts=check --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/t_while_inv_check$EXE_EXT" "$TMP_DIR/t_while_inv_try_shadow.gsa"
+"$SIDRA_BIN" --contracts=check --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/t_while_inv_check$EXE_EXT" "$TMP_DIR/t_while_inv_try_shadow.sdr"
 assert_eq "while_inv_try_shadow_check_native" "3" "$("$TMP_DIR/t_while_inv_check$EXE_EXT")"
 if command -v node >/dev/null 2>&1; then
-    "$GEISHA_BIN" --contracts=erase --target js -o "$TMP_DIR/t_while_inv_erase.mjs" "$TMP_DIR/t_while_inv_try_shadow.gsa"
+    "$SIDRA_BIN" --contracts=erase --target js -o "$TMP_DIR/t_while_inv_erase.mjs" "$TMP_DIR/t_while_inv_try_shadow.sdr"
     assert_eq "while_inv_try_shadow_erase_js" "3" "$(node "$TMP_DIR/t_while_inv_erase.mjs")"
-    "$GEISHA_BIN" --contracts=check --target js -o "$TMP_DIR/t_while_inv_check.mjs" "$TMP_DIR/t_while_inv_try_shadow.gsa"
+    "$SIDRA_BIN" --contracts=check --target js -o "$TMP_DIR/t_while_inv_check.mjs" "$TMP_DIR/t_while_inv_try_shadow.sdr"
     assert_eq "while_inv_try_shadow_check_js" "3" "$(node "$TMP_DIR/t_while_inv_check.mjs")"
 fi
 
 # (7) Astra PR #92 P2: Nested lambda with `?` inside `requires`/`ensures`/`invariant`
-cat > "$TMP_DIR/t_contract_lambda_try.gsa" << 'EOF'
+cat > "$TMP_DIR/t_contract_lambda_try.sdr" << 'EOF'
 use std.option.{Option, Some, None}
 use std.str.intToStr
 
@@ -12022,15 +12022,15 @@ def acceptOpt(x: Option Bool): Int
 
 def main(): Void = printLn(intToStr(acceptOpt(Some(true))))
 EOF
-"$GEISHA_BIN" --contracts=check --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/t_contract_lambda_try$EXE_EXT" "$TMP_DIR/t_contract_lambda_try.gsa"
+"$SIDRA_BIN" --contracts=check --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/t_contract_lambda_try$EXE_EXT" "$TMP_DIR/t_contract_lambda_try.sdr"
 assert_eq "contract_lambda_try_check_native" "42" "$("$TMP_DIR/t_contract_lambda_try$EXE_EXT")"
 if command -v node >/dev/null 2>&1; then
-    "$GEISHA_BIN" --contracts=check --target js -o "$TMP_DIR/t_contract_lambda_try.mjs" "$TMP_DIR/t_contract_lambda_try.gsa"
+    "$SIDRA_BIN" --contracts=check --target js -o "$TMP_DIR/t_contract_lambda_try.mjs" "$TMP_DIR/t_contract_lambda_try.sdr"
     assert_eq "contract_lambda_try_check_js" "42" "$(node "$TMP_DIR/t_contract_lambda_try.mjs")"
 fi
 
-# Wave 2B: Backend Capability Contracts & Node JS stdin (`gs_pipe_read`, `foreignPtrNew`, `__conc*`)
-cat > "$TMP_DIR/t_wave2b_stdin.gsa" << 'EOF'
+# Wave 2B: Backend Capability Contracts & Node JS stdin (`sdr_pipe_read`, `foreignPtrNew`, `__conc*`)
+cat > "$TMP_DIR/t_wave2b_stdin.sdr" << 'EOF'
 use sys.io.{readLine, readStdinAll}
 
 def main(): Void = {
@@ -12040,20 +12040,20 @@ def main(): Void = {
     printLn(l1 + "|" + l2 + "|" + rest)
 }
 EOF
-"$GEISHA_BIN" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/t_wave2b_stdin$EXE_EXT" "$TMP_DIR/t_wave2b_stdin.gsa"
+"$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/t_wave2b_stdin$EXE_EXT" "$TMP_DIR/t_wave2b_stdin.sdr"
 W2B_NATIVE_OUT="$(printf 'first line\r\nsecond line\nrest of stdin' | "$TMP_DIR/t_wave2b_stdin$EXE_EXT")"
 assert_eq "wave2b_stdin_native" "first line|second line|rest of stdin" "$W2B_NATIVE_OUT"
 W2B_NATIVE_EOF="$(printf '' | "$TMP_DIR/t_wave2b_stdin$EXE_EXT")"
 assert_eq "wave2b_stdin_eof_native" "<eof>|<eof>|" "$W2B_NATIVE_EOF"
 
 if command -v node >/dev/null 2>&1; then
-    "$GEISHA_BIN" --target js -o "$TMP_DIR/t_wave2b_stdin.mjs" "$TMP_DIR/t_wave2b_stdin.gsa"
+    "$SIDRA_BIN" --target js -o "$TMP_DIR/t_wave2b_stdin.mjs" "$TMP_DIR/t_wave2b_stdin.sdr"
     W2B_JS_OUT="$(printf 'first line\r\nsecond line\nrest of stdin' | node "$TMP_DIR/t_wave2b_stdin.mjs")"
     assert_eq "wave2b_stdin_js_parity" "$W2B_NATIVE_OUT" "$W2B_JS_OUT"
     W2B_JS_EOF="$(printf '' | node "$TMP_DIR/t_wave2b_stdin.mjs")"
     assert_eq "wave2b_stdin_eof_js_parity" "$W2B_NATIVE_EOF" "$W2B_JS_EOF"
 
-    cat > "$TMP_DIR/t_wave2b_foreign_ptr.gsa" << 'EOF'
+    cat > "$TMP_DIR/t_wave2b_foreign_ptr.sdr" << 'EOF'
 use std.str.intToStr
 
 def fpSide: Cell Int = cellNew(0)
@@ -12081,7 +12081,7 @@ pub def testNonNullFin(): Int = {
 
 def main(): Void = printLn(intToStr(testBorrowed()))
 EOF
-    "$GEISHA_BIN" --target js -o "$TMP_DIR/t_wave2b_foreign_ptr.mjs" "$TMP_DIR/t_wave2b_foreign_ptr.gsa"
+    "$SIDRA_BIN" --target js -o "$TMP_DIR/t_wave2b_foreign_ptr.mjs" "$TMP_DIR/t_wave2b_foreign_ptr.sdr"
     W2B_FP_JS="$(node --input-type=module -e '
 import { pathToFileURL } from "node:url";
 const m = await import(pathToFileURL(process.argv[1]).href);
@@ -12093,7 +12093,7 @@ console.log(ok + "|" + side + "|" + (errMsg.includes("does not support non-null 
 ' "$TMP_DIR/t_wave2b_foreign_ptr.mjs" | tail -n 1)"
     assert_eq "wave2b_foreign_ptr_js" "77|111|rejected" "$W2B_FP_JS"
 
-    "$GEISHA_BIN" --target wasm-gc -o "$TMP_DIR/t_wave2b_foreign_ptr_wgc.wasm" "$TMP_DIR/t_wave2b_foreign_ptr.gsa"
+    "$SIDRA_BIN" --target wasm-gc -o "$TMP_DIR/t_wave2b_foreign_ptr_wgc.wasm" "$TMP_DIR/t_wave2b_foreign_ptr.sdr"
     W2B_FP_WGC="$(node --input-type=module -e '
 import { pathToFileURL } from "node:url";
 const m = await import(pathToFileURL(process.argv[1]).href);
@@ -12105,7 +12105,7 @@ console.log(ok + "|" + side + "|" + (errMsg.includes("does not support non-null 
 ' "$TMP_DIR/t_wave2b_foreign_ptr_wgc.mjs" | tail -n 1)"
     assert_eq "wave2b_foreign_ptr_wasmgc" "77|111|rejected" "$W2B_FP_WGC"
 
-    cat > "$TMP_DIR/t_wave2b_js_conc.gsa" << 'EOF'
+    cat > "$TMP_DIR/t_wave2b_js_conc.sdr" << 'EOF'
 use std.sync.{atomicNew, atomicAdd, atomicCas, atomicLoad, chanNew}
 use std.task.{numCpu, spawn, sleepMs}
 
@@ -12132,7 +12132,7 @@ pub def testSleepPublic(f: () -> Int): Void = sleepMs(f())
 
 def main(): Void = ()
 EOF
-    "$GEISHA_BIN" --target js -o "$TMP_DIR/t_wave2b_js_conc.mjs" "$TMP_DIR/t_wave2b_js_conc.gsa"
+    "$SIDRA_BIN" --target js -o "$TMP_DIR/t_wave2b_js_conc.mjs" "$TMP_DIR/t_wave2b_js_conc.sdr"
     W2B_CONC_JS="$(node --input-type=module -e '
 import { pathToFileURL } from "node:url";
 const m = await import(pathToFileURL(process.argv[1]).href);
@@ -12162,7 +12162,7 @@ fi
 # 56. Wave 2A: Stdlib Polymorphism (`std.show`, `Eq`/`Ord` containers, `std.len`, `std.control.(|>)`)
 echo "[Test 56] Stdlib polymorphism: std.show, Option/Result/List/Vec Eq/Ord, std.len, std.control.(|>)..."
 
-cat > "$TMP_DIR/t_wave2a_show.gsa" << 'EOF'
+cat > "$TMP_DIR/t_wave2a_show.sdr" << 'EOF'
 use std.show.{Show, show}
 use std.option.{Option, Some, None}
 use std.result.{Result, Ok, Err}
@@ -12197,26 +12197,26 @@ def main(): Void = {
         + show(oNone) + "," + show(oSome) + "|" + show(rOk) + "," + show(rErr) + "|"
         + show(lEmpty) + "," + show([1, 2, 3]) + "|"
         + show(vEmpty) + "," + show(vNums) + "|"
-        + show((9, "ok")) + "|" + show(lNested) + "|" + bracket(Tag { name: "geisha" })
+        + show((9, "ok")) + "|" + show(lNested) + "|" + bracket(Tag { name: "sidra" })
     )
 }
 EOF
-"$GEISHA_BIN" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/t_wave2a_show$EXE_EXT" "$TMP_DIR/t_wave2a_show.gsa"
-EXPECTED_SHOW="-42|10000000000|3.5|1.5|true,false|Z|hi|()|None,Some(42)|Ok(7),Err(oops)|[],[1, 2, 3]|[],[10, 20, 30]|(9, ok)|[Some((1, a)), None, Some((2, b))]|<#geisha>"
+"$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/t_wave2a_show$EXE_EXT" "$TMP_DIR/t_wave2a_show.sdr"
+EXPECTED_SHOW="-42|10000000000|3.5|1.5|true,false|Z|hi|()|None,Some(42)|Ok(7),Err(oops)|[],[1, 2, 3]|[],[10, 20, 30]|(9, ok)|[Some((1, a)), None, Some((2, b))]|<#sidra>"
 assert_eq "wave2a_show_native" "$EXPECTED_SHOW" "$("$TMP_DIR/t_wave2a_show$EXE_EXT")"
 if command -v node >/dev/null 2>&1; then
-    "$GEISHA_BIN" --target js -o "$TMP_DIR/t_wave2a_show.mjs" "$TMP_DIR/t_wave2a_show.gsa"
+    "$SIDRA_BIN" --target js -o "$TMP_DIR/t_wave2a_show.mjs" "$TMP_DIR/t_wave2a_show.sdr"
     assert_eq "wave2a_show_js" "$EXPECTED_SHOW" "$(node "$TMP_DIR/t_wave2a_show.mjs")"
 fi
 
-DOC_SHOW="$("$GEISHA_BIN" doc std.show)"
+DOC_SHOW="$("$SIDRA_BIN" doc std.show)"
 if ! printf '%s' "$DOC_SHOW" | grep -q 'pub concept Show a' || ! printf '%s' "$DOC_SHOW" | grep -q 'instance (Show a) => Show (Vec a)'; then
-    echo "FAIL [wave2a_doc_show]: unexpected geisha doc std.show output: $DOC_SHOW" >&2
+    echo "FAIL [wave2a_doc_show]: unexpected sidra doc std.show output: $DOC_SHOW" >&2
     exit 1
 fi
 PASS=$((PASS + 1))
 
-cat > "$TMP_DIR/t_wave2a_eq_ord.gsa" << 'EOF'
+cat > "$TMP_DIR/t_wave2a_eq_ord.sdr" << 'EOF'
 use std.option.{Option, Some, None}
 use std.result.{Result, Ok, Err}
 use std.list.*
@@ -12257,14 +12257,14 @@ def main(): Void = {
     printLn(optChecks + "|" + resChecks + "|" + listChecks + "|" + vecChecks + "|" + show(compare(o0, o1)))
 }
 EOF
-"$GEISHA_BIN" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/t_wave2a_eq_ord$EXE_EXT" "$TMP_DIR/t_wave2a_eq_ord.gsa"
+"$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/t_wave2a_eq_ord$EXE_EXT" "$TMP_DIR/t_wave2a_eq_ord.sdr"
 assert_eq "wave2a_eq_ord_native" "1111111|1111111|1111111|1111111|-1" "$("$TMP_DIR/t_wave2a_eq_ord$EXE_EXT")"
 if command -v node >/dev/null 2>&1; then
-    "$GEISHA_BIN" --target js -o "$TMP_DIR/t_wave2a_eq_ord.mjs" "$TMP_DIR/t_wave2a_eq_ord.gsa"
+    "$SIDRA_BIN" --target js -o "$TMP_DIR/t_wave2a_eq_ord.mjs" "$TMP_DIR/t_wave2a_eq_ord.sdr"
     assert_eq "wave2a_eq_ord_js" "1111111|1111111|1111111|1111111|-1" "$(node "$TMP_DIR/t_wave2a_eq_ord.mjs")"
 fi
 
-cat > "$TMP_DIR/t_wave2a_len_pipe.gsa" << 'EOF'
+cat > "$TMP_DIR/t_wave2a_len_pipe.sdr" << 'EOF'
 use std.len.{Len, len, isEmpty}
 use std.control.{(|>)}
 use std.show.{show}
@@ -12303,22 +12303,22 @@ def main(): Void = {
     )
 }
 EOF
-"$GEISHA_BIN" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/t_wave2a_len_pipe$EXE_EXT" "$TMP_DIR/t_wave2a_len_pipe.gsa"
+"$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/t_wave2a_len_pipe$EXE_EXT" "$TMP_DIR/t_wave2a_len_pipe.sdr"
 EXPECTED_LEN="0:true,5:false|0:true,3:false|0:true,2:false|0:true,4:false|0:true,2:false|0:true,1:false|16"
 assert_eq "wave2a_len_pipe_native" "$EXPECTED_LEN" "$("$TMP_DIR/t_wave2a_len_pipe$EXE_EXT")"
 if command -v node >/dev/null 2>&1; then
-    "$GEISHA_BIN" --target js -o "$TMP_DIR/t_wave2a_len_pipe.mjs" "$TMP_DIR/t_wave2a_len_pipe.gsa"
+    "$SIDRA_BIN" --target js -o "$TMP_DIR/t_wave2a_len_pipe.mjs" "$TMP_DIR/t_wave2a_len_pipe.sdr"
     assert_eq "wave2a_len_pipe_js" "$EXPECTED_LEN" "$(node "$TMP_DIR/t_wave2a_len_pipe.mjs")"
 fi
 
-DOC_LEN="$("$GEISHA_BIN" doc std.len)"
+DOC_LEN="$("$SIDRA_BIN" doc std.len)"
 if ! printf '%s' "$DOC_LEN" | grep -q 'pub concept Len c' || ! printf '%s' "$DOC_LEN" | grep -q 'def isEmpty(.*(default)'; then
-    echo "FAIL [wave2a_doc_len]: unexpected geisha doc std.len output: $DOC_LEN" >&2
+    echo "FAIL [wave2a_doc_len]: unexpected sidra doc std.len output: $DOC_LEN" >&2
     exit 1
 fi
 PASS=$((PASS + 1))
 
-cat > "$TMP_DIR/t_wave2a_nan_nul.gsa" << 'EOF'
+cat > "$TMP_DIR/t_wave2a_nan_nul.sdr" << 'EOF'
 use std.option.{Option, Some, None}
 use std.result.{Result, Ok, Err}
 use std.list.*
@@ -12371,18 +12371,18 @@ def main(): Void = {
 }
 EOF
 EXPECTED_NAN_NUL='1,-1,0|1,-1,0|1,-1,0,101|1,-1,0|1,-1,0|1,-1,0|\0:2:1,1:10,A:1'
-"$GEISHA_BIN" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/t_wave2a_nan_nul$EXE_EXT" "$TMP_DIR/t_wave2a_nan_nul.gsa"
+"$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/t_wave2a_nan_nul$EXE_EXT" "$TMP_DIR/t_wave2a_nan_nul.sdr"
 assert_eq "wave2a_nan_nul_native" "$EXPECTED_NAN_NUL" "$("$TMP_DIR/t_wave2a_nan_nul$EXE_EXT")"
 if command -v node >/dev/null 2>&1; then
-    "$GEISHA_BIN" --target js -o "$TMP_DIR/t_wave2a_nan_nul.mjs" "$TMP_DIR/t_wave2a_nan_nul.gsa"
+    "$SIDRA_BIN" --target js -o "$TMP_DIR/t_wave2a_nan_nul.mjs" "$TMP_DIR/t_wave2a_nan_nul.sdr"
     assert_eq "wave2a_nan_nul_js" "$EXPECTED_NAN_NUL" "$(node "$TMP_DIR/t_wave2a_nan_nul.mjs")"
-    "$GEISHA_BIN" --target wasm-gc -o "$TMP_DIR/t_wave2a_nan_nul_wgc.wasm" "$TMP_DIR/t_wave2a_nan_nul.gsa"
+    "$SIDRA_BIN" --target wasm-gc -o "$TMP_DIR/t_wave2a_nan_nul_wgc.wasm" "$TMP_DIR/t_wave2a_nan_nul.sdr"
     assert_eq "wave2a_nan_nul_wasmgc" "$EXPECTED_NAN_NUL" "$(node "$TMP_DIR/t_wave2a_nan_nul_wgc.mjs")"
 fi
 
 # 58. Wave 1B Astra review regressions (#85/#86/#88)
 # (1) Int64 hex/radix masks in expressions & patterns + bidirectional numeric literals (native / JS / WasmGC)
-cat > "$TMP_DIR/w1b_int64_hex_bidir.gsa" << 'EOF'
+cat > "$TMP_DIR/w1b_int64_hex_bidir.sdr" << 'EOF'
 use std.str.{intToStr, i64ToStr}
 
 data Box a { value: a }
@@ -12430,53 +12430,53 @@ def main(): Void = {
 }
 EOF
 W1B_EXP="4294967295|4294967295|2147483648|2147483647|4294967295|2147483648|1234|123|T|42|6|4000000000"
-"$GEISHA_BIN" "$TMP_DIR/w1b_int64_hex_bidir.gsa" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/w1b_int64_hex_bidir$EXE_EXT"
+"$SIDRA_BIN" "$TMP_DIR/w1b_int64_hex_bidir.sdr" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/w1b_int64_hex_bidir$EXE_EXT"
 assert_eq "w1b_int64_hex_bidir_native" "$W1B_EXP" "$("$TMP_DIR/w1b_int64_hex_bidir$EXE_EXT")"
 if command -v node >/dev/null 2>&1; then
-    "$GEISHA_BIN" --target js "$TMP_DIR/w1b_int64_hex_bidir.gsa" -o "$TMP_DIR/w1b_int64_hex_bidir.mjs"
+    "$SIDRA_BIN" --target js "$TMP_DIR/w1b_int64_hex_bidir.sdr" -o "$TMP_DIR/w1b_int64_hex_bidir.mjs"
     assert_eq "w1b_int64_hex_bidir_js" "$W1B_EXP" "$(node "$TMP_DIR/w1b_int64_hex_bidir.mjs")"
-    "$GEISHA_BIN" --target wasm-gc "$TMP_DIR/w1b_int64_hex_bidir.gsa" -o "$TMP_DIR/w1b_int64_hex_bidir_wgc.wasm"
+    "$SIDRA_BIN" --target wasm-gc "$TMP_DIR/w1b_int64_hex_bidir.sdr" -o "$TMP_DIR/w1b_int64_hex_bidir_wgc.wasm"
     assert_eq "w1b_int64_hex_bidir_wasmgc" "$W1B_EXP" "$(node "$TMP_DIR/w1b_int64_hex_bidir_wgc.mjs")"
 fi
 
 # Out-of-range integer pattern in 32-bit Int32 context must still be rejected
-cat > "$TMP_DIR/w1b_bad_int_pat.gsa" << 'EOF'
+cat > "$TMP_DIR/w1b_bad_int_pat.sdr" << 'EOF'
 def f(x: Int32): Int = match x { 4000000000 -> 1, _ -> 0 }
 def main(): Void = ()
 EOF
-if "$GEISHA_BIN" check "$TMP_DIR/w1b_bad_int_pat.gsa" >/dev/null 2>&1; then
+if "$SIDRA_BIN" check "$TMP_DIR/w1b_bad_int_pat.sdr" >/dev/null 2>&1; then
     echo "FAIL [w1b_bad_int_pat]: expected out-of-range Int pattern to be rejected" >&2
     exit 1
 fi
 PASS=$((PASS + 1))
 
 # (2) Concept default method lexical visibility for pub opaque data (pass inherited, reject override)
-ABS_GEISHA_W1B="$(cd "$(dirname "$GEISHA_BIN")" && pwd)/$(basename "$GEISHA_BIN")"
-ABS_RT_W1B="$(cd "$(dirname "$GEISHA_RUNTIME")" && pwd)/$(basename "$GEISHA_RUNTIME")"
+ABS_SIDRA_W1B="$(cd "$(dirname "$SIDRA_BIN")" && pwd)/$(basename "$SIDRA_BIN")"
+ABS_RT_W1B="$(cd "$(dirname "$SIDRA_RUNTIME")" && pwd)/$(basename "$SIDRA_RUNTIME")"
 W1B_OPQ_DIR="$TMP_DIR/w1b_opaque_default"
 mkdir -p "$W1B_OPQ_DIR/src"
-cat > "$W1B_OPQ_DIR/geisha.toml" << 'EOF'
+cat > "$W1B_OPQ_DIR/sidra.toml" << 'EOF'
 name = "w1b_opaque_default"
 version = "0.1.0"
-entry = "src/main.gsa"
+entry = "src/main.sdr"
 EOF
-cat > "$W1B_OPQ_DIR/src/api.gsa" << 'EOF'
+cat > "$W1B_OPQ_DIR/src/api.sdr" << 'EOF'
 pub opaque data Secret { value: Int }
 pub def create(v: Int): Secret = Secret { value: v }
 pub concept Measure a {
     def weight(x: a, s: Secret): Int = match s { Secret { value: v } -> v }
 }
 EOF
-cat > "$W1B_OPQ_DIR/src/main.gsa" << 'EOF'
+cat > "$W1B_OPQ_DIR/src/main.sdr" << 'EOF'
 use std.str.intToStr
 use api.{Measure, weight, create}
 data Packet(Int)
 instance Measure Packet
 def main(): Void = printLn(intToStr(weight(Packet(0), create(42))))
 EOF
-(cd "$W1B_OPQ_DIR" && "$ABS_GEISHA_W1B" build --runtime "$ABS_RT_W1B" -o "$W1B_OPQ_DIR/main$EXE_EXT")
+(cd "$W1B_OPQ_DIR" && "$ABS_SIDRA_W1B" build --runtime "$ABS_RT_W1B" -o "$W1B_OPQ_DIR/main$EXE_EXT")
 assert_eq "w1b_opaque_concept_default" "42" "$("$W1B_OPQ_DIR/main$EXE_EXT")"
-cat > "$W1B_OPQ_DIR/src/bad_override.gsa" << 'EOF'
+cat > "$W1B_OPQ_DIR/src/bad_override.sdr" << 'EOF'
 use api.{Measure, weight, create, Secret}
 data Packet(Int)
 instance Measure Packet {
@@ -12484,15 +12484,15 @@ instance Measure Packet {
 }
 def main(): Void = ()
 EOF
-printf 'name = "w1b_opaque_default"\nversion = "0.1.0"\nentry = "src/bad_override.gsa"\n' > "$W1B_OPQ_DIR/geisha.toml"
-if (cd "$W1B_OPQ_DIR" && "$ABS_GEISHA_W1B" check >/dev/null 2>&1); then
+printf 'name = "w1b_opaque_default"\nversion = "0.1.0"\nentry = "src/bad_override.sdr"\n' > "$W1B_OPQ_DIR/sidra.toml"
+if (cd "$W1B_OPQ_DIR" && "$ABS_SIDRA_W1B" check >/dev/null 2>&1); then
     echo "FAIL [w1b_opaque_override_reject]: expected explicit override matching opaque type to be rejected" >&2
     exit 1
 fi
 PASS=$((PASS + 1))
 
 # (3) Type alias declaration order for `?` on Option
-cat > "$TMP_DIR/w1b_alias_order_try.gsa" << 'EOF'
+cat > "$TMP_DIR/w1b_alias_order_try.sdr" << 'EOF'
 use std.str.intToStr
 type B a = A a
 type A a = Option a
@@ -12505,11 +12505,11 @@ def main(): Void = match f(Some(41)) {
     None -> printLn("none"),
 }
 EOF
-"$GEISHA_BIN" "$TMP_DIR/w1b_alias_order_try.gsa" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/w1b_alias_order_try$EXE_EXT"
+"$SIDRA_BIN" "$TMP_DIR/w1b_alias_order_try.sdr" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/w1b_alias_order_try$EXE_EXT"
 assert_eq "w1b_alias_order_try" "42" "$("$TMP_DIR/w1b_alias_order_try$EXE_EXT")"
 
 # (4) FunDep coherence check rejects conflicting instances
-cat > "$TMP_DIR/w1b_fundep_conflict.gsa" << 'EOF'
+cat > "$TMP_DIR/w1b_fundep_conflict.sdr" << 'EOF'
 concept Pick a b | a -> b {
     pick: a -> b
 }
@@ -12522,7 +12522,7 @@ instance Pick Int Bool {
 def main(): Void = ()
 EOF
 set +e
-FD_ERR="$("$GEISHA_BIN" check "$TMP_DIR/w1b_fundep_conflict.gsa" 2>&1)"
+FD_ERR="$("$SIDRA_BIN" check "$TMP_DIR/w1b_fundep_conflict.sdr" 2>&1)"
 FD_RC=$?
 set -e
 if [ "$FD_RC" -eq 0 ] || ! printf '%s' "$FD_ERR" | grep -q "Functional dependency conflict"; then
@@ -12532,14 +12532,14 @@ fi
 PASS=$((PASS + 1))
 
 # (5) First-class use of compile-time sys.objc intrinsics rejected at compile time
-cat > "$TMP_DIR/w1b_objc_first_class.gsa" << 'EOF'
+cat > "$TMP_DIR/w1b_objc_first_class.sdr" << 'EOF'
 use sys.objc.{methodEncoding}
 def foo(self: Ptr, cmd: Ptr): Void = ()
 def app(f: ((Ptr, Ptr) -> Void) -> String): String = f(foo)
 def main(): Void = printLn(app(methodEncoding))
 EOF
 set +e
-OBJC_ERR="$("$GEISHA_BIN" check "$TMP_DIR/w1b_objc_first_class.gsa" 2>&1)"
+OBJC_ERR="$("$SIDRA_BIN" check "$TMP_DIR/w1b_objc_first_class.sdr" 2>&1)"
 OBJC_RC=$?
 set -e
 if [ "$OBJC_RC" -eq 0 ] || ! printf '%s' "$OBJC_ERR" | grep -q "cannot be used as a first-class value"; then
@@ -12549,14 +12549,14 @@ fi
 PASS=$((PASS + 1))
 
 # (6) JS `.d.ts` emission brands pub opaque data without leaking private layout
-cat > "$TMP_DIR/w1b_opaque_dts.gsa" << 'EOF'
+cat > "$TMP_DIR/w1b_opaque_dts.sdr" << 'EOF'
 data PrivateInner { secretNum: Int }
 pub opaque data Secret { inner: PrivateInner }
 pub opaque data Vault a { item: a }
 pub def create(v: Int): Secret = Secret { inner: PrivateInner { secretNum: v } }
 pub def wrap(v: Int): Vault Int = Vault { item: v }
 EOF
-"$GEISHA_BIN" --target js "$TMP_DIR/w1b_opaque_dts.gsa" -o "$TMP_DIR/w1b_opaque_dts.mjs"
+"$SIDRA_BIN" --target js "$TMP_DIR/w1b_opaque_dts.sdr" -o "$TMP_DIR/w1b_opaque_dts.mjs"
 if ! grep -q 'readonly __opaque: "Secret"' "$TMP_DIR/w1b_opaque_dts.d.ts" \
     || ! grep -q 'readonly __opaque: "Vault"; readonly __typeParams?: \[a\]' "$TMP_DIR/w1b_opaque_dts.d.ts"; then
     echo "FAIL [w1b_opaque_dts_brand]: expected opaque branded types in .d.ts" >&2
@@ -12575,7 +12575,7 @@ PASS=$((PASS + 1))
 # ============================================================================
 
 # D1 (1): Single-constructor irrefutable parameter pattern destructuring (native + js + wasm-gc + fmt + doc)
-cat > "$TMP_DIR/d1_param_patterns.gsa" << 'EOF'
+cat > "$TMP_DIR/d1_param_patterns.sdr" << 'EOF'
 use std.str.intToStr
 
 pub data Path a (a)
@@ -12623,19 +12623,19 @@ pub def main(): Void = {
 }
 EOF
 D1_EXPECTED="ada#7:36|25|hi:9|60|45|26"
-"$GEISHA_BIN" check "$TMP_DIR/d1_param_patterns.gsa" >/dev/null
-"$GEISHA_BIN" --contracts=check --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/d1_param_patterns$EXE_EXT" "$TMP_DIR/d1_param_patterns.gsa"
+"$SIDRA_BIN" check "$TMP_DIR/d1_param_patterns.sdr" >/dev/null
+"$SIDRA_BIN" --contracts=check --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/d1_param_patterns$EXE_EXT" "$TMP_DIR/d1_param_patterns.sdr"
 assert_eq "d1_param_patterns_native" "$D1_EXPECTED" "$("$TMP_DIR/d1_param_patterns$EXE_EXT")"
 if command -v node >/dev/null 2>&1; then
-    "$GEISHA_BIN" --contracts=check --target js -o "$TMP_DIR/d1_param_patterns_js.mjs" "$TMP_DIR/d1_param_patterns.gsa"
+    "$SIDRA_BIN" --contracts=check --target js -o "$TMP_DIR/d1_param_patterns_js.mjs" "$TMP_DIR/d1_param_patterns.sdr"
     assert_eq "d1_param_patterns_js" "$D1_EXPECTED" "$(node "$TMP_DIR/d1_param_patterns_js.mjs")"
-    "$GEISHA_BIN" --contracts=check --target wasm-gc -o "$TMP_DIR/d1_param_patterns_gc.wasm" "$TMP_DIR/d1_param_patterns.gsa"
+    "$SIDRA_BIN" --contracts=check --target wasm-gc -o "$TMP_DIR/d1_param_patterns_gc.wasm" "$TMP_DIR/d1_param_patterns.sdr"
     assert_eq "d1_param_patterns_wasmgc" "$D1_EXPECTED" "$(node "$TMP_DIR/d1_param_patterns_gc.mjs")"
 fi
-# geisha fmt formatting & idempotency
-D1_FMT1="$("$GEISHA_BIN" fmt --stdout "$TMP_DIR/d1_param_patterns.gsa")"
-printf '%s' "$D1_FMT1" > "$TMP_DIR/d1_param_patterns_fmt1.gsa"
-D1_FMT2="$("$GEISHA_BIN" fmt --stdout "$TMP_DIR/d1_param_patterns_fmt1.gsa")"
+# sidra fmt formatting & idempotency
+D1_FMT1="$("$SIDRA_BIN" fmt --stdout "$TMP_DIR/d1_param_patterns.sdr")"
+printf '%s' "$D1_FMT1" > "$TMP_DIR/d1_param_patterns_fmt1.sdr"
+D1_FMT2="$("$SIDRA_BIN" fmt --stdout "$TMP_DIR/d1_param_patterns_fmt1.sdr")"
 if [ "$D1_FMT1" != "$D1_FMT2" ]; then
     echo "FAIL [d1_fmt_idempotent]: fmt output not idempotent" >&2
     exit 1
@@ -12648,21 +12648,21 @@ if ! printf '%s' "$D1_FMT1" | grep -q 'def getUser(Path(uid): Path Int, Json(Cre
 fi
 PASS=$((PASS + 1))
 
-# geisha doc renders pattern parameters cleanly without synthetic `$pat$`, preserving `Ready(): Marker`
-D1_DOC="$("$GEISHA_BIN" doc "$TMP_DIR/d1_param_patterns.gsa")"
+# sidra doc renders pattern parameters cleanly without synthetic `$pat$`, preserving `Ready(): Marker`
+D1_DOC="$("$SIDRA_BIN" doc "$TMP_DIR/d1_param_patterns.sdr")"
 if ! printf '%s' "$D1_DOC" | grep -q 'pub def getUser(Path(uid): Path Int, Json(CreateUserReq { name, age }): Json CreateUserReq): String' \
     || ! printf '%s' "$D1_DOC" | grep -q 'pub def normSq(Point { x, y }: Point): Int' \
     || ! printf '%s' "$D1_DOC" | grep -q 'pub def swap((a, b): (Int, String)): (String, Int)' \
     || ! printf '%s' "$D1_DOC" | grep -q 'pub def ignoreMarker(Ready(): Marker): Int' \
     || printf '%s' "$D1_DOC" | grep -q '\$pat\$'; then
-    echo "FAIL [d1_doc_params]: unexpected geisha doc output:" >&2
+    echo "FAIL [d1_doc_params]: unexpected sidra doc output:" >&2
     printf '%s\n' "$D1_DOC" >&2
     exit 1
 fi
 PASS=$((PASS + 1))
 
 # D1 (1b): `ensures x -> x == 7` with destructured `Box(x): Box` must trap across native, JS, and wasm-gc (P1 #1)
-cat > "$TMP_DIR/d1_ensures_shadow_pat.gsa" << 'EOF'
+cat > "$TMP_DIR/d1_ensures_shadow_pat.sdr" << 'EOF'
 data Box (Int)
 def value(Box(x): Box): Int
     requires x == 7
@@ -12670,14 +12670,14 @@ def value(Box(x): Box): Int
 = 0
 def main(): Void = { let _ = value(Box(7)); () }
 EOF
-cat > "$TMP_DIR/d1_ensures_shadow_plain.gsa" << 'EOF'
+cat > "$TMP_DIR/d1_ensures_shadow_plain.sdr" << 'EOF'
 def valuePlain(x: Int): Int
     requires x == 7
     ensures x -> x == 7
 = 0
 def main(): Void = { let _ = valuePlain(7); () }
 EOF
-cat > "$TMP_DIR/d1_ensures_shadow_ok.gsa" << 'EOF'
+cat > "$TMP_DIR/d1_ensures_shadow_ok.sdr" << 'EOF'
 use std.str.intToStr
 data Box (Int)
 def valueOk(Box(x): Box): Int
@@ -12686,9 +12686,9 @@ def valueOk(Box(x): Box): Int
 = 0
 def main(): Void = printLn(intToStr(valueOk(Box(7))))
 EOF
-"$GEISHA_BIN" --contracts=check --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/d1_ensures_shadow_pat$EXE_EXT" "$TMP_DIR/d1_ensures_shadow_pat.gsa"
-"$GEISHA_BIN" --contracts=check --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/d1_ensures_shadow_plain$EXE_EXT" "$TMP_DIR/d1_ensures_shadow_plain.gsa"
-"$GEISHA_BIN" --contracts=check --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/d1_ensures_shadow_ok$EXE_EXT" "$TMP_DIR/d1_ensures_shadow_ok.gsa"
+"$SIDRA_BIN" --contracts=check --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/d1_ensures_shadow_pat$EXE_EXT" "$TMP_DIR/d1_ensures_shadow_pat.sdr"
+"$SIDRA_BIN" --contracts=check --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/d1_ensures_shadow_plain$EXE_EXT" "$TMP_DIR/d1_ensures_shadow_plain.sdr"
+"$SIDRA_BIN" --contracts=check --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/d1_ensures_shadow_ok$EXE_EXT" "$TMP_DIR/d1_ensures_shadow_ok.sdr"
 assert_eq "d1_ensures_shadow_ok_native" "0" "$("$TMP_DIR/d1_ensures_shadow_ok$EXE_EXT")"
 if "$TMP_DIR/d1_ensures_shadow_pat$EXE_EXT" >/dev/null 2>&1; then
     echo "FAIL [d1_ensures_shadow_pat_native]: expected ensures postcondition violation trap" >&2
@@ -12699,9 +12699,9 @@ if "$TMP_DIR/d1_ensures_shadow_plain$EXE_EXT" >/dev/null 2>&1; then
     exit 1
 fi
 if command -v node >/dev/null 2>&1; then
-    "$GEISHA_BIN" --contracts=check --target js -o "$TMP_DIR/d1_ensures_shadow_pat_js.mjs" "$TMP_DIR/d1_ensures_shadow_pat.gsa"
-    "$GEISHA_BIN" --contracts=check --target js -o "$TMP_DIR/d1_ensures_shadow_plain_js.mjs" "$TMP_DIR/d1_ensures_shadow_plain.gsa"
-    "$GEISHA_BIN" --contracts=check --target js -o "$TMP_DIR/d1_ensures_shadow_ok_js.mjs" "$TMP_DIR/d1_ensures_shadow_ok.gsa"
+    "$SIDRA_BIN" --contracts=check --target js -o "$TMP_DIR/d1_ensures_shadow_pat_js.mjs" "$TMP_DIR/d1_ensures_shadow_pat.sdr"
+    "$SIDRA_BIN" --contracts=check --target js -o "$TMP_DIR/d1_ensures_shadow_plain_js.mjs" "$TMP_DIR/d1_ensures_shadow_plain.sdr"
+    "$SIDRA_BIN" --contracts=check --target js -o "$TMP_DIR/d1_ensures_shadow_ok_js.mjs" "$TMP_DIR/d1_ensures_shadow_ok.sdr"
     assert_eq "d1_ensures_shadow_ok_js" "0" "$(node "$TMP_DIR/d1_ensures_shadow_ok_js.mjs")"
     if node "$TMP_DIR/d1_ensures_shadow_pat_js.mjs" >/dev/null 2>&1; then
         echo "FAIL [d1_ensures_shadow_pat_js]: expected JS ensures violation trap" >&2
@@ -12711,9 +12711,9 @@ if command -v node >/dev/null 2>&1; then
         echo "FAIL [d1_ensures_shadow_plain_js]: expected JS plain-param control ensures violation trap" >&2
         exit 1
     fi
-    "$GEISHA_BIN" --contracts=check --target wasm-gc -o "$TMP_DIR/d1_ensures_shadow_pat_gc.wasm" "$TMP_DIR/d1_ensures_shadow_pat.gsa"
-    "$GEISHA_BIN" --contracts=check --target wasm-gc -o "$TMP_DIR/d1_ensures_shadow_plain_gc.wasm" "$TMP_DIR/d1_ensures_shadow_plain.gsa"
-    "$GEISHA_BIN" --contracts=check --target wasm-gc -o "$TMP_DIR/d1_ensures_shadow_ok_gc.wasm" "$TMP_DIR/d1_ensures_shadow_ok.gsa"
+    "$SIDRA_BIN" --contracts=check --target wasm-gc -o "$TMP_DIR/d1_ensures_shadow_pat_gc.wasm" "$TMP_DIR/d1_ensures_shadow_pat.sdr"
+    "$SIDRA_BIN" --contracts=check --target wasm-gc -o "$TMP_DIR/d1_ensures_shadow_plain_gc.wasm" "$TMP_DIR/d1_ensures_shadow_plain.sdr"
+    "$SIDRA_BIN" --contracts=check --target wasm-gc -o "$TMP_DIR/d1_ensures_shadow_ok_gc.wasm" "$TMP_DIR/d1_ensures_shadow_ok.sdr"
     assert_eq "d1_ensures_shadow_ok_wasmgc" "0" "$(node "$TMP_DIR/d1_ensures_shadow_ok_gc.mjs")"
     if node "$TMP_DIR/d1_ensures_shadow_pat_gc.mjs" >/dev/null 2>&1; then
         echo "FAIL [d1_ensures_shadow_pat_wasmgc]: expected wasm-gc ensures violation trap" >&2
@@ -12727,14 +12727,14 @@ fi
 PASS=$((PASS + 1))
 
 # D1 (1c): Concept method parameter pattern checks (unused default refutable + bodyless pattern rejected, P2 #7)
-cat > "$TMP_DIR/d1_concept_default_refutable.gsa" << 'EOF'
+cat > "$TMP_DIR/d1_concept_default_refutable.sdr" << 'EOF'
 concept BadDefault a {
     def fn(Some(x): Option a): a = x
 }
 def main(): Void = ()
 EOF
 set +e
-D1_CERR1="$("$GEISHA_BIN" check "$TMP_DIR/d1_concept_default_refutable.gsa" 2>&1)"
+D1_CERR1="$("$SIDRA_BIN" check "$TMP_DIR/d1_concept_default_refutable.sdr" 2>&1)"
 D1_CRC1=$?
 set -e
 if [ "$D1_CRC1" -eq 0 ] || ! printf '%s' "$D1_CERR1" | grep -q "Refutable pattern in function parameter"; then
@@ -12742,14 +12742,14 @@ if [ "$D1_CRC1" -eq 0 ] || ! printf '%s' "$D1_CERR1" | grep -q "Refutable patter
     exit 1
 fi
 
-cat > "$TMP_DIR/d1_concept_bodyless_pat.gsa" << 'EOF'
+cat > "$TMP_DIR/d1_concept_bodyless_pat.sdr" << 'EOF'
 concept BadDecl a {
     def get(Some(x): Option a): Int
 }
 def main(): Void = ()
 EOF
 set +e
-D1_CERR2="$("$GEISHA_BIN" check "$TMP_DIR/d1_concept_bodyless_pat.gsa" 2>&1)"
+D1_CERR2="$("$SIDRA_BIN" check "$TMP_DIR/d1_concept_bodyless_pat.sdr" 2>&1)"
 D1_CRC2=$?
 set -e
 if [ "$D1_CRC2" -eq 0 ] || ! printf '%s' "$D1_CERR2" | grep -q "pattern parameter is not allowed in a concept method declaration without a default body"; then
@@ -12758,7 +12758,7 @@ if [ "$D1_CRC2" -eq 0 ] || ! printf '%s' "$D1_CERR2" | grep -q "pattern paramete
 fi
 
 # Round 2 P2 #4 & Round 3 P1/pretty: Skolemized concept default validation (rigid type errors without `$sk_` leak + `Send` superclass/method evidence)
-cat > "$TMP_DIR/d1_concept_default_skolem_pat.gsa" << 'EOF'
+cat > "$TMP_DIR/d1_concept_default_skolem_pat.sdr" << 'EOF'
 data Box (Int)
 concept View a {
     def look(Box(n): a): Int = n
@@ -12766,7 +12766,7 @@ concept View a {
 def main(): Void = ()
 EOF
 set +e
-D1_SKERR1="$("$GEISHA_BIN" check "$TMP_DIR/d1_concept_default_skolem_pat.gsa" 2>&1)"
+D1_SKERR1="$("$SIDRA_BIN" check "$TMP_DIR/d1_concept_default_skolem_pat.sdr" 2>&1)"
 D1_SKRC1=$?
 set -e
 if [ "$D1_SKRC1" -eq 0 ] || printf '%s' "$D1_SKERR1" | grep -q '\$sk_' || ! printf '%s' "$D1_SKERR1" | grep -q '`a`'; then
@@ -12774,14 +12774,14 @@ if [ "$D1_SKRC1" -eq 0 ] || printf '%s' "$D1_SKERR1" | grep -q '\$sk_' || ! prin
     exit 1
 fi
 
-cat > "$TMP_DIR/d1_concept_default_skolem_ret.gsa" << 'EOF'
+cat > "$TMP_DIR/d1_concept_default_skolem_ret.sdr" << 'EOF'
 concept BadRet a {
     def mk(): a = 1
 }
 def main(): Void = ()
 EOF
 set +e
-D1_SKERR2="$("$GEISHA_BIN" check "$TMP_DIR/d1_concept_default_skolem_ret.gsa" 2>&1)"
+D1_SKERR2="$("$SIDRA_BIN" check "$TMP_DIR/d1_concept_default_skolem_ret.sdr" 2>&1)"
 D1_SKRC2=$?
 set -e
 if [ "$D1_SKRC2" -eq 0 ] || printf '%s' "$D1_SKERR2" | grep -q '\$sk_' || ! printf '%s' "$D1_SKERR2" | grep -q '`a`'; then
@@ -12789,7 +12789,7 @@ if [ "$D1_SKRC2" -eq 0 ] || printf '%s' "$D1_SKERR2" | grep -q '\$sk_' || ! prin
     exit 1
 fi
 
-cat > "$TMP_DIR/d1_concept_default_send_ok.gsa" << 'EOF'
+cat > "$TMP_DIR/d1_concept_default_send_ok.sdr" << 'EOF'
 use std.task.{spawn, await}
 use std.str.intToStr
 def (Send t) => demand(x: t): t = x
@@ -12819,11 +12819,11 @@ def main(): Void = printLn(
     + "|" + intToStr(headOr0(shipL([2]))) + "|" + intToStr(headOr0(shipLM([3])))
 )
 EOF
-"$GEISHA_BIN" check "$TMP_DIR/d1_concept_default_send_ok.gsa" >/dev/null
-"$GEISHA_BIN" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/d1_concept_default_send_ok$EXE_EXT" "$TMP_DIR/d1_concept_default_send_ok.gsa"
+"$SIDRA_BIN" check "$TMP_DIR/d1_concept_default_send_ok.sdr" >/dev/null
+"$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/d1_concept_default_send_ok$EXE_EXT" "$TMP_DIR/d1_concept_default_send_ok.sdr"
 assert_eq "d1_concept_default_send_ok" "4|7|9|2|3" "$("$TMP_DIR/d1_concept_default_send_ok$EXE_EXT")"
 
-cat > "$TMP_DIR/d1_concept_default_send_err.gsa" << 'EOF'
+cat > "$TMP_DIR/d1_concept_default_send_err.sdr" << 'EOF'
 use std.task.{spawn, await}
 concept BadShip a {
     def ship(x: a): a = await(spawn(() -> x))
@@ -12831,7 +12831,7 @@ concept BadShip a {
 def main(): Void = ()
 EOF
 set +e
-D1_SERR="$("$GEISHA_BIN" check "$TMP_DIR/d1_concept_default_send_err.gsa" 2>&1)"
+D1_SERR="$("$SIDRA_BIN" check "$TMP_DIR/d1_concept_default_send_err.sdr" 2>&1)"
 D1_SRC=$?
 set -e
 if [ "$D1_SRC" -eq 0 ] || ! printf '%s' "$D1_SERR" | grep -q "Unsatisfied constraint 'Send'" || printf '%s' "$D1_SERR" | grep -q '\$sk_'; then
@@ -12839,7 +12839,7 @@ if [ "$D1_SRC" -eq 0 ] || ! printf '%s' "$D1_SERR" | grep -q "Unsatisfied constr
     exit 1
 fi
 
-cat > "$TMP_DIR/d1_concept_default_send_list_err.gsa" << 'EOF'
+cat > "$TMP_DIR/d1_concept_default_send_list_err.sdr" << 'EOF'
 def (Send t) => demand(x: t): t = x
 concept BadShipList a {
     def shipL(xs: List a): List a = demand(xs)
@@ -12847,7 +12847,7 @@ concept BadShipList a {
 def main(): Void = ()
 EOF
 set +e
-D1_SLERR="$("$GEISHA_BIN" check "$TMP_DIR/d1_concept_default_send_list_err.gsa" 2>&1)"
+D1_SLERR="$("$SIDRA_BIN" check "$TMP_DIR/d1_concept_default_send_list_err.sdr" 2>&1)"
 D1_SLRC=$?
 set -e
 if [ "$D1_SLRC" -eq 0 ] || ! printf '%s' "$D1_SLERR" | grep -q "Unsatisfied constraint 'Send'" || printf '%s' "$D1_SLERR" | grep -q '\$sk_'; then
@@ -12856,7 +12856,7 @@ if [ "$D1_SLRC" -eq 0 ] || ! printf '%s' "$D1_SLERR" | grep -q "Unsatisfied cons
 fi
 
 # Round 4 P2 #2: Missing instance diagnostic in concept default prints `(a)` without `$sk_` leak
-cat > "$TMP_DIR/d1_concept_default_missing_inst_pretty.gsa" << 'EOF'
+cat > "$TMP_DIR/d1_concept_default_missing_inst_pretty.sdr" << 'EOF'
 concept Display a {
     show: a -> String
 }
@@ -12866,7 +12866,7 @@ concept BadDisp a {
 def main(): Void = ()
 EOF
 set +e
-D1_DERR="$("$GEISHA_BIN" check "$TMP_DIR/d1_concept_default_missing_inst_pretty.gsa" 2>&1)"
+D1_DERR="$("$SIDRA_BIN" check "$TMP_DIR/d1_concept_default_missing_inst_pretty.sdr" 2>&1)"
 D1_DRC=$?
 set -e
 if [ "$D1_DRC" -eq 0 ] || ! printf '%s' "$D1_DERR" | grep -q "No instance of 'Display' for (a)" || printf '%s' "$D1_DERR" | grep -q '\$sk_'; then
@@ -12876,12 +12876,12 @@ fi
 PASS=$((PASS + 1))
 
 # D1 (2): Refutable parameter patterns rejected with diag.formatSpanDiag
-cat > "$TMP_DIR/d1_refutable_adt.gsa" << 'EOF'
+cat > "$TMP_DIR/d1_refutable_adt.sdr" << 'EOF'
 def badOpt(Some(x): Option Int): Int = x
 def main(): Void = ()
 EOF
 set +e
-D1_ERR1="$("$GEISHA_BIN" check "$TMP_DIR/d1_refutable_adt.gsa" 2>&1)"
+D1_ERR1="$("$SIDRA_BIN" check "$TMP_DIR/d1_refutable_adt.sdr" 2>&1)"
 D1_RC1=$?
 set -e
 if [ "$D1_RC1" -eq 0 ] || ! printf '%s' "$D1_ERR1" | grep -q "Refutable pattern in function parameter" || ! printf '%s' "$D1_ERR1" | grep -q "line 1:"; then
@@ -12889,12 +12889,12 @@ if [ "$D1_RC1" -eq 0 ] || ! printf '%s' "$D1_ERR1" | grep -q "Refutable pattern 
     exit 1
 fi
 
-cat > "$TMP_DIR/d1_refutable_lit.gsa" << 'EOF'
+cat > "$TMP_DIR/d1_refutable_lit.sdr" << 'EOF'
 def badLit(0: Int): Int = 1
 def main(): Void = ()
 EOF
 set +e
-D1_ERR2="$("$GEISHA_BIN" check "$TMP_DIR/d1_refutable_lit.gsa" 2>&1)"
+D1_ERR2="$("$SIDRA_BIN" check "$TMP_DIR/d1_refutable_lit.sdr" 2>&1)"
 D1_RC2=$?
 set -e
 if [ "$D1_RC2" -eq 0 ] || ! printf '%s' "$D1_ERR2" | grep -q "Refutable pattern in function parameter" || ! printf '%s' "$D1_ERR2" | grep -q "line 1:"; then
@@ -12902,13 +12902,13 @@ if [ "$D1_RC2" -eq 0 ] || ! printf '%s' "$D1_ERR2" | grep -q "Refutable pattern 
     exit 1
 fi
 
-cat > "$TMP_DIR/d1_refutable_nested.gsa" << 'EOF'
+cat > "$TMP_DIR/d1_refutable_nested.sdr" << 'EOF'
 data Path a (a)
 def badNested(Path(Some(x)): Path (Option Int)): Int = x
 def main(): Void = ()
 EOF
 set +e
-D1_ERR3="$("$GEISHA_BIN" check "$TMP_DIR/d1_refutable_nested.gsa" 2>&1)"
+D1_ERR3="$("$SIDRA_BIN" check "$TMP_DIR/d1_refutable_nested.sdr" 2>&1)"
 D1_RC3=$?
 set -e
 if [ "$D1_RC3" -eq 0 ] || ! printf '%s' "$D1_ERR3" | grep -q "Refutable pattern in function parameter" || ! printf '%s' "$D1_ERR3" | grep -q "line 2:"; then
@@ -12918,7 +12918,7 @@ fi
 PASS=$((PASS + 1))
 
 # D2 (1): Generic decode deriving (Option A1: KnownLabel + Field + Ctor + Result/Option) across native + js + wasm-gc
-cat > "$TMP_DIR/d2_generic_decode.gsa" << 'EOF'
+cat > "$TMP_DIR/d2_generic_decode.sdr" << 'EOF'
 use std.generic.*
 use std.codec.{Value, VNull, VInt, VFloat, VStr, VObj, DecodeErr, makeErr, formatErr}
 use std.list.{listAppend}
@@ -13167,19 +13167,19 @@ def main(): Void = {
 }
 EOF
 D2_EXPECTED="1|Ada:36|$.age|7ok|C5R34E|t9|Ada/none|11"
-"$GEISHA_BIN" check "$TMP_DIR/d2_generic_decode.gsa" >/dev/null
-"$GEISHA_BIN" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/d2_generic_decode$EXE_EXT" "$TMP_DIR/d2_generic_decode.gsa"
+"$SIDRA_BIN" check "$TMP_DIR/d2_generic_decode.sdr" >/dev/null
+"$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/d2_generic_decode$EXE_EXT" "$TMP_DIR/d2_generic_decode.sdr"
 assert_eq "d2_generic_decode_native" "$D2_EXPECTED" "$("$TMP_DIR/d2_generic_decode$EXE_EXT")"
 if command -v node >/dev/null 2>&1; then
-    "$GEISHA_BIN" --target js -o "$TMP_DIR/d2_generic_decode_js.mjs" "$TMP_DIR/d2_generic_decode.gsa"
+    "$SIDRA_BIN" --target js -o "$TMP_DIR/d2_generic_decode_js.mjs" "$TMP_DIR/d2_generic_decode.sdr"
     assert_eq "d2_generic_decode_js" "$D2_EXPECTED" "$(node "$TMP_DIR/d2_generic_decode_js.mjs")"
-    "$GEISHA_BIN" --target wasm-gc -o "$TMP_DIR/d2_generic_decode_gc.wasm" "$TMP_DIR/d2_generic_decode.gsa"
+    "$SIDRA_BIN" --target wasm-gc -o "$TMP_DIR/d2_generic_decode_gc.wasm" "$TMP_DIR/d2_generic_decode.sdr"
     assert_eq "d2_generic_decode_wasmgc" "$D2_EXPECTED" "$(node "$TMP_DIR/d2_generic_decode_gc.mjs")"
 fi
 PASS=$((PASS + 1))
 
 # D2 (2): Missing instance diagnostic pretty-prints label as `"email"` without leaking `$label:` (P2 #13)
-cat > "$TMP_DIR/d2_pretty_label_err.gsa" << 'EOF'
+cat > "$TMP_DIR/d2_pretty_label_err.sdr" << 'EOF'
 use std.generic.{Prod, Ctor, withCtor}
 concept Decode a {
     dec: String -> Option a
@@ -13200,7 +13200,7 @@ data BadUser : Decode { email: String, id: Int }
 def main(): Void = ()
 EOF
 set +e
-D2_ERR="$("$GEISHA_BIN" check "$TMP_DIR/d2_pretty_label_err.gsa" 2>&1)"
+D2_ERR="$("$SIDRA_BIN" check "$TMP_DIR/d2_pretty_label_err.sdr" 2>&1)"
 D2_RC=$?
 set -e
 if [ "$D2_RC" -eq 0 ] || ! printf '%s' "$D2_ERR" | grep -q '"email"' || printf '%s' "$D2_ERR" | grep -q '\$label:'; then
@@ -13210,7 +13210,7 @@ fi
 PASS=$((PASS + 1))
 
 # D2 (3): Declaration order independence for Generic Rep selection (P1 #2)
-cat > "$TMP_DIR/d2_generic_decl_order.gsa" << 'EOF'
+cat > "$TMP_DIR/d2_generic_decl_order.sdr" << 'EOF'
 use std.str.intToStr
 use std.generic.{Field, fieldName}
 concept Label a {
@@ -13230,13 +13230,13 @@ def main(): Void = {
     printLn(a + "|" + b)
 }
 EOF
-"$GEISHA_BIN" check "$TMP_DIR/d2_generic_decl_order.gsa" >/dev/null
-"$GEISHA_BIN" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/d2_generic_decl_order$EXE_EXT" "$TMP_DIR/d2_generic_decl_order.gsa"
+"$SIDRA_BIN" check "$TMP_DIR/d2_generic_decl_order.sdr" >/dev/null
+"$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/d2_generic_decl_order$EXE_EXT" "$TMP_DIR/d2_generic_decl_order.sdr"
 assert_eq "d2_generic_decl_order" "field:value=7|field:value=7" "$("$TMP_DIR/d2_generic_decl_order$EXE_EXT")"
 PASS=$((PASS + 1))
 
 # D2 (4): Unsupported decode return shapes & manual KnownLabel rejected cleanly (P1 #3, P2 #9)
-cat > "$TMP_DIR/d2_bad_ret_swapped_result.gsa" << 'EOF'
+cat > "$TMP_DIR/d2_bad_ret_swapped_result.sdr" << 'EOF'
 concept BadSwapped a {
     dec: Int -> Result String a
 }
@@ -13244,7 +13244,7 @@ data User : BadSwapped { id: Int }
 def main(): Void = ()
 EOF
 set +e
-D2_UERR1="$("$GEISHA_BIN" check "$TMP_DIR/d2_bad_ret_swapped_result.gsa" 2>&1)"
+D2_UERR1="$("$SIDRA_BIN" check "$TMP_DIR/d2_bad_ret_swapped_result.sdr" 2>&1)"
 D2_URC1=$?
 set -e
 if [ "$D2_URC1" -eq 0 ] || ! printf '%s' "$D2_UERR1" | grep -q "Cannot derive method 'dec'"; then
@@ -13252,7 +13252,7 @@ if [ "$D2_URC1" -eq 0 ] || ! printf '%s' "$D2_UERR1" | grep -q "Cannot derive me
     exit 1
 fi
 
-cat > "$TMP_DIR/d2_bad_ret_maybe.gsa" << 'EOF'
+cat > "$TMP_DIR/d2_bad_ret_maybe.sdr" << 'EOF'
 data Maybe a { Just(a), Nothing }
 concept BadMaybe a {
     dec: Int -> Maybe a
@@ -13261,7 +13261,7 @@ data User : BadMaybe { id: Int }
 def main(): Void = ()
 EOF
 set +e
-D2_UERR2="$("$GEISHA_BIN" check "$TMP_DIR/d2_bad_ret_maybe.gsa" 2>&1)"
+D2_UERR2="$("$SIDRA_BIN" check "$TMP_DIR/d2_bad_ret_maybe.sdr" 2>&1)"
 D2_URC2=$?
 set -e
 if [ "$D2_URC2" -eq 0 ] || ! printf '%s' "$D2_UERR2" | grep -q "Cannot derive method 'dec'"; then
@@ -13269,7 +13269,7 @@ if [ "$D2_URC2" -eq 0 ] || ! printf '%s' "$D2_UERR2" | grep -q "Cannot derive me
     exit 1
 fi
 
-cat > "$TMP_DIR/d2_bad_ret_shadowed_result.gsa" << 'EOF'
+cat > "$TMP_DIR/d2_bad_ret_shadowed_result.sdr" << 'EOF'
 data Result a e { Yes(a), Failed(e) }
 concept BadShadow a {
     dec: Int -> Result a String
@@ -13278,7 +13278,7 @@ data User : BadShadow { id: Int }
 def main(): Void = ()
 EOF
 set +e
-D2_UERR3="$("$GEISHA_BIN" check "$TMP_DIR/d2_bad_ret_shadowed_result.gsa" 2>&1)"
+D2_UERR3="$("$SIDRA_BIN" check "$TMP_DIR/d2_bad_ret_shadowed_result.sdr" 2>&1)"
 D2_URC3=$?
 set -e
 if [ "$D2_URC3" -eq 0 ] || ! printf '%s' "$D2_UERR3" | grep -q "Cannot derive method 'dec'"; then
@@ -13286,13 +13286,13 @@ if [ "$D2_URC3" -eq 0 ] || ! printf '%s' "$D2_UERR3" | grep -q "Cannot derive me
     exit 1
 fi
 
-cat > "$TMP_DIR/d2_manual_knownlabel.gsa" << 'EOF'
+cat > "$TMP_DIR/d2_manual_knownlabel.sdr" << 'EOF'
 data MyTag {}
 instance KnownLabel MyTag {}
 def main(): Void = ()
 EOF
 set +e
-D2_KL_ERR="$("$GEISHA_BIN" check "$TMP_DIR/d2_manual_knownlabel.gsa" 2>&1)"
+D2_KL_ERR="$("$SIDRA_BIN" check "$TMP_DIR/d2_manual_knownlabel.sdr" 2>&1)"
 D2_KL_RC=$?
 set -e
 if [ "$D2_KL_RC" -eq 0 ] || ! printf '%s' "$D2_KL_ERR" | grep -q "Cannot define manual instance of built-in concept 'KnownLabel'"; then
@@ -13301,7 +13301,7 @@ if [ "$D2_KL_RC" -eq 0 ] || ! printf '%s' "$D2_KL_ERR" | grep -q "Cannot define 
 fi
 
 # Round 2 P1 #2: Mixed concept (abstract enc + handwritten default dec) derives enc & inherits default dec
-cat > "$TMP_DIR/d2_mixed_default_derive.gsa" << 'EOF'
+cat > "$TMP_DIR/d2_mixed_default_derive.sdr" << 'EOF'
 use std.generic.{Field}
 data Maybe a { Just(a), NoValue }
 concept Codec a {
@@ -13320,21 +13320,21 @@ def main(): Void = {
     printLn(e + "|" + ds)
 }
 EOF
-"$GEISHA_BIN" check "$TMP_DIR/d2_mixed_default_derive.gsa" >/dev/null
-"$GEISHA_BIN" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/d2_mixed_default_derive$EXE_EXT" "$TMP_DIR/d2_mixed_default_derive.gsa"
+"$SIDRA_BIN" check "$TMP_DIR/d2_mixed_default_derive.sdr" >/dev/null
+"$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/d2_mixed_default_derive$EXE_EXT" "$TMP_DIR/d2_mixed_default_derive.sdr"
 assert_eq "d2_mixed_default_derive" "int|none" "$("$TMP_DIR/d2_mixed_default_derive$EXE_EXT")"
 
 # Round 2 P2 #3 & Round 3 P2 #2: User-defined `KnownLabel` works BOTH as imported library AND as standalone entry module
-ABS_GEISHA_KL="$(cd "$(dirname "$GEISHA_BIN")" && pwd)/$(basename "$GEISHA_BIN")"
-ABS_RT_KL="$(cd "$(dirname "$GEISHA_RUNTIME")" && pwd)/$(basename "$GEISHA_RUNTIME")"
+ABS_SIDRA_KL="$(cd "$(dirname "$SIDRA_BIN")" && pwd)/$(basename "$SIDRA_BIN")"
+ABS_RT_KL="$(cd "$(dirname "$SIDRA_RUNTIME")" && pwd)/$(basename "$SIDRA_RUNTIME")"
 D2_UKL_DIR="$TMP_DIR/d2_user_knownlabel"
 mkdir -p "$D2_UKL_DIR/src"
-cat > "$D2_UKL_DIR/geisha.toml" << 'EOF'
+cat > "$D2_UKL_DIR/sidra.toml" << 'EOF'
 name = "d2_user_knownlabel"
 version = "0.1.0"
-entry = "src/main.gsa"
+entry = "src/main.sdr"
 EOF
-cat > "$D2_UKL_DIR/src/userlib.gsa" << 'EOF'
+cat > "$D2_UKL_DIR/src/userlib.sdr" << 'EOF'
 pub concept KnownLabel a {
     display: a -> String
 }
@@ -13343,25 +13343,25 @@ pub instance KnownLabel Int {
 }
 def main(): Void = printLn(display(1))
 EOF
-cat > "$D2_UKL_DIR/src/main.gsa" << 'EOF'
+cat > "$D2_UKL_DIR/src/main.sdr" << 'EOF'
 use userlib.{KnownLabel, display}
 def main(): Void = printLn(display(42))
 EOF
-"$GEISHA_BIN" --runtime "$GEISHA_RUNTIME" -o "$D2_UKL_DIR/entry$EXE_EXT" "$D2_UKL_DIR/src/userlib.gsa"
+"$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -o "$D2_UKL_DIR/entry$EXE_EXT" "$D2_UKL_DIR/src/userlib.sdr"
 assert_eq "d2_user_entry_knownlabel" "user-label" "$("$D2_UKL_DIR/entry$EXE_EXT")"
-(cd "$D2_UKL_DIR" && "$ABS_GEISHA_KL" build --runtime "$ABS_RT_KL" -o "$D2_UKL_DIR/main$EXE_EXT")
+(cd "$D2_UKL_DIR" && "$ABS_SIDRA_KL" build --runtime "$ABS_RT_KL" -o "$D2_UKL_DIR/main$EXE_EXT")
 assert_eq "d2_user_module_knownlabel" "user-label" "$("$D2_UKL_DIR/main$EXE_EXT")"
 
 # Round 4 P1: Coexistence of user `concept KnownLabel` in entry with library using built-in `KnownLabel` + `Field`,
 # AND user `instance KnownLabel Int` cannot spoof built-in `fieldName(Field Int Int)`
 D2_COEX_DIR="$TMP_DIR/d2_knownlabel_coexist"
 mkdir -p "$D2_COEX_DIR/src"
-cat > "$D2_COEX_DIR/geisha.toml" << 'EOF'
+cat > "$D2_COEX_DIR/sidra.toml" << 'EOF'
 name = "d2_knownlabel_coexist"
 version = "0.1.0"
-entry = "src/main.gsa"
+entry = "src/main.sdr"
 EOF
-cat > "$D2_COEX_DIR/src/labels.gsa" << 'EOF'
+cat > "$D2_COEX_DIR/src/labels.sdr" << 'EOF'
 use std.generic.{Field, fieldName}
 pub concept KeyName a {
     keyName: a -> String
@@ -13373,7 +13373,7 @@ pub instance (KnownLabel l, KeyName a) => KeyName (Field l a) {
 pub data User : KeyName { email: String }
 pub def readEmail(): String = keyName(User { email: "a@b.c" })
 EOF
-cat > "$D2_COEX_DIR/src/main.gsa" << 'EOF'
+cat > "$D2_COEX_DIR/src/main.sdr" << 'EOF'
 use labels.{readEmail}
 concept KnownLabel a {
     display: a -> String
@@ -13383,10 +13383,10 @@ instance KnownLabel Int {
 }
 def main(): Void = printLn(readEmail() + "|" + display(1))
 EOF
-(cd "$D2_COEX_DIR" && "$ABS_GEISHA_KL" build --runtime "$ABS_RT_KL" -o "$D2_COEX_DIR/main$EXE_EXT")
+(cd "$D2_COEX_DIR" && "$ABS_SIDRA_KL" build --runtime "$ABS_RT_KL" -o "$D2_COEX_DIR/main$EXE_EXT")
 assert_eq "d2_knownlabel_coexist_ok" "email|user" "$("$D2_COEX_DIR/main$EXE_EXT")"
 
-cat > "$TMP_DIR/d2_knownlabel_spoof_reject.gsa" << 'EOF'
+cat > "$TMP_DIR/d2_knownlabel_spoof_reject.sdr" << 'EOF'
 use std.generic.{Field, fieldName}
 concept KnownLabel a {
     display: a -> String
@@ -13400,7 +13400,7 @@ def main(): Void = {
 }
 EOF
 set +e
-D2_SPOOF_ERR="$("$GEISHA_BIN" check "$TMP_DIR/d2_knownlabel_spoof_reject.gsa" 2>&1)"
+D2_SPOOF_ERR="$("$SIDRA_BIN" check "$TMP_DIR/d2_knownlabel_spoof_reject.sdr" 2>&1)"
 D2_SPOOF_RC=$?
 set -e
 if [ "$D2_SPOOF_RC" -eq 0 ] || ! printf '%s' "$D2_SPOOF_ERR" | grep -q "not a compile-time generic label" || printf '%s' "$D2_SPOOF_ERR" | grep -q '\$builtin\.'; then
@@ -13411,12 +13411,12 @@ fi
 # Round 5 P2 #1: Function, constructor, or data type named `KnownLabel` in entry/library must NOT suppress built-in `KnownLabel` concept
 D2_NS_DIR="$TMP_DIR/d2_knownlabel_ns"
 mkdir -p "$D2_NS_DIR/src"
-cat > "$D2_NS_DIR/geisha.toml" << 'EOF'
+cat > "$D2_NS_DIR/sidra.toml" << 'EOF'
 name = "d2_knownlabel_ns"
 version = "0.1.0"
-entry = "src/main.gsa"
+entry = "src/main.sdr"
 EOF
-cat > "$D2_NS_DIR/src/ns_fn.gsa" << 'EOF'
+cat > "$D2_NS_DIR/src/ns_fn.sdr" << 'EOF'
 use std.str.intToStr
 use std.generic.{Field, fieldName}
 pub def KnownLabel(): Int = 42
@@ -13427,16 +13427,16 @@ pub data User : KeyName { email: String }
 pub def readAll(): String = intToStr(KnownLabel()) + "|" + keyName(User { email: "a@b.c" })
 def main(): Void = printLn(readAll())
 EOF
-cat > "$D2_NS_DIR/src/main.gsa" << 'EOF'
+cat > "$D2_NS_DIR/src/main.sdr" << 'EOF'
 use ns_fn.{readAll}
 def main(): Void = printLn(readAll())
 EOF
-"$GEISHA_BIN" --runtime "$GEISHA_RUNTIME" -o "$D2_NS_DIR/entry_fn$EXE_EXT" "$D2_NS_DIR/src/ns_fn.gsa"
+"$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -o "$D2_NS_DIR/entry_fn$EXE_EXT" "$D2_NS_DIR/src/ns_fn.sdr"
 assert_eq "d2_knownlabel_fn_entry" "42|email" "$("$D2_NS_DIR/entry_fn$EXE_EXT")"
-(cd "$D2_NS_DIR" && "$ABS_GEISHA_KL" build --runtime "$ABS_RT_KL" -o "$D2_NS_DIR/import_fn$EXE_EXT")
+(cd "$D2_NS_DIR" && "$ABS_SIDRA_KL" build --runtime "$ABS_RT_KL" -o "$D2_NS_DIR/import_fn$EXE_EXT")
 assert_eq "d2_knownlabel_fn_imported" "42|email" "$("$D2_NS_DIR/import_fn$EXE_EXT")"
 
-cat > "$TMP_DIR/d2_knownlabel_ctor_ns.gsa" << 'EOF'
+cat > "$TMP_DIR/d2_knownlabel_ctor_ns.sdr" << 'EOF'
 use std.generic.{Field, fieldName}
 data Flag { KnownLabel }
 concept KeyName a { keyName: a -> String }
@@ -13447,10 +13447,10 @@ def main(): Void = match KnownLabel {
     KnownLabel -> printLn(keyName(User { email: "a@b.c" })),
 }
 EOF
-"$GEISHA_BIN" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/d2_knownlabel_ctor_ns$EXE_EXT" "$TMP_DIR/d2_knownlabel_ctor_ns.gsa"
+"$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/d2_knownlabel_ctor_ns$EXE_EXT" "$TMP_DIR/d2_knownlabel_ctor_ns.sdr"
 assert_eq "d2_knownlabel_ctor_ns" "email" "$("$TMP_DIR/d2_knownlabel_ctor_ns$EXE_EXT")"
 
-cat > "$TMP_DIR/d2_knownlabel_type_ns.gsa" << 'EOF'
+cat > "$TMP_DIR/d2_knownlabel_type_ns.sdr" << 'EOF'
 use std.str.intToStr
 use std.generic.{Field, fieldName}
 data KnownLabel { K(Int) }
@@ -13463,16 +13463,16 @@ def main(): Void = {
     match v { K(n) -> printLn(intToStr(n) + "|" + keyName(User { email: "a@b.c" })) }
 }
 EOF
-"$GEISHA_BIN" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/d2_knownlabel_type_ns$EXE_EXT" "$TMP_DIR/d2_knownlabel_type_ns.gsa"
+"$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/d2_knownlabel_type_ns$EXE_EXT" "$TMP_DIR/d2_knownlabel_type_ns.sdr"
 assert_eq "d2_knownlabel_type_ns" "7|email" "$("$TMP_DIR/d2_knownlabel_type_ns$EXE_EXT")"
 
 # Round 5 P2 #2: Constraint arity mismatch diagnostic for `KnownLabel` prints `'KnownLabel'` without `$builtin.` leak
-cat > "$TMP_DIR/d2_knownlabel_arity_err.gsa" << 'EOF'
+cat > "$TMP_DIR/d2_knownlabel_arity_err.sdr" << 'EOF'
 def (KnownLabel a b) => bad(x: a): a = x
 def main(): Void = ()
 EOF
 set +e
-D2_ARITY_ERR="$("$GEISHA_BIN" check "$TMP_DIR/d2_knownlabel_arity_err.gsa" 2>&1)"
+D2_ARITY_ERR="$("$SIDRA_BIN" check "$TMP_DIR/d2_knownlabel_arity_err.sdr" 2>&1)"
 D2_ARITY_RC=$?
 set -e
 if [ "$D2_ARITY_RC" -eq 0 ] || ! printf '%s' "$D2_ARITY_ERR" | grep -q "Concept 'KnownLabel' arity mismatch in constraint" || printf '%s' "$D2_ARITY_ERR" | grep -q '\$builtin\.'; then
@@ -13482,16 +13482,16 @@ fi
 PASS=$((PASS + 1))
 
 # D2 (5): Sum constructor labels stay unqualified for new `Ctor` while legacy `Named` preserves `v.vname` (P1 #4 & Round 2 P1 #1)
-ABS_GEISHA_D2="$(cd "$(dirname "$GEISHA_BIN")" && pwd)/$(basename "$GEISHA_BIN")"
-ABS_RT_D2="$(cd "$(dirname "$GEISHA_RUNTIME")" && pwd)/$(basename "$GEISHA_RUNTIME")"
+ABS_SIDRA_D2="$(cd "$(dirname "$SIDRA_BIN")" && pwd)/$(basename "$SIDRA_BIN")"
+ABS_RT_D2="$(cd "$(dirname "$SIDRA_RUNTIME")" && pwd)/$(basename "$SIDRA_RUNTIME")"
 D2_MOD_DIR="$TMP_DIR/d2_mod_sum"
 mkdir -p "$D2_MOD_DIR/src"
-cat > "$D2_MOD_DIR/geisha.toml" << 'EOF'
+cat > "$D2_MOD_DIR/sidra.toml" << 'EOF'
 name = "d2_mod_sum"
 version = "0.1.0"
-entry = "src/main.gsa"
+entry = "src/main.sdr"
 EOF
-cat > "$D2_MOD_DIR/src/models.gsa" << 'EOF'
+cat > "$D2_MOD_DIR/src/models.sdr" << 'EOF'
 use std.str.intToStr
 use std.generic.{Unit, Prod, Sum, InL, InR, Field, Ctor, withField, fieldName, withCtor, ctorName}
 
@@ -13562,7 +13562,7 @@ pub def runAll(): String = {
 
 def main(): Void = printLn(runAll())
 EOF
-cat > "$D2_MOD_DIR/src/main.gsa" << 'EOF'
+cat > "$D2_MOD_DIR/src/main.sdr" << 'EOF'
 use models.{Shape, Circle, Rect, Empty, tagOf, dec}
 use std.str.intToStr
 
@@ -13581,14 +13581,14 @@ def main(): Void = {
 EOF
 D2_SUM_EXP_STANDALONE="Circle(5)|Rect(w:2,h:3)|Empty(unit)|Circle=9|Rect=9x9|Empty=ok"
 D2_SUM_EXP_IMPORTED="Circle(5)|Rect(w:2,h:3)|Empty(unit)|Circle=9|Rect=9x9|Empty=ok"
-"$GEISHA_BIN" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/d2_mod_sum_standalone$EXE_EXT" "$D2_MOD_DIR/src/models.gsa"
-(cd "$D2_MOD_DIR" && "$ABS_GEISHA_D2" build --runtime "$ABS_RT_D2" -o "$D2_MOD_DIR/imported$EXE_EXT")
+"$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/d2_mod_sum_standalone$EXE_EXT" "$D2_MOD_DIR/src/models.sdr"
+(cd "$D2_MOD_DIR" && "$ABS_SIDRA_D2" build --runtime "$ABS_RT_D2" -o "$D2_MOD_DIR/imported$EXE_EXT")
 assert_eq "d2_sum_labels_standalone" "$D2_SUM_EXP_STANDALONE" "$("$TMP_DIR/d2_mod_sum_standalone$EXE_EXT")"
 assert_eq "d2_sum_labels_imported" "$D2_SUM_EXP_IMPORTED" "$("$D2_MOD_DIR/imported$EXE_EXT")"
 PASS=$((PASS + 1))
 
 # D2 (6): `withField`/`withCtor` wrapper symbol generation has no collision between `BoxOfInt` and `Box Int` (P1 #5)
-cat > "$TMP_DIR/d2_wrap_no_collision.gsa" << 'EOF'
+cat > "$TMP_DIR/d2_wrap_no_collision.sdr" << 'EOF'
 use std.str.intToStr
 use std.generic.{Field, withField}
 data BoxOfInt { n: Int }
@@ -13619,19 +13619,19 @@ def main(): Void = {
     printLn(sa + "|" + sb)
 }
 EOF
-"$GEISHA_BIN" check "$TMP_DIR/d2_wrap_no_collision.gsa" >/dev/null
-"$GEISHA_BIN" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/d2_wrap_no_collision$EXE_EXT" "$TMP_DIR/d2_wrap_no_collision.gsa"
+"$SIDRA_BIN" check "$TMP_DIR/d2_wrap_no_collision.sdr" >/dev/null
+"$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/d2_wrap_no_collision$EXE_EXT" "$TMP_DIR/d2_wrap_no_collision.sdr"
 assert_eq "d2_wrap_no_collision_native" "15|7" "$("$TMP_DIR/d2_wrap_no_collision$EXE_EXT")"
 if command -v node >/dev/null 2>&1; then
-    "$GEISHA_BIN" --target js -o "$TMP_DIR/d2_wrap_no_collision_js.mjs" "$TMP_DIR/d2_wrap_no_collision.gsa"
+    "$SIDRA_BIN" --target js -o "$TMP_DIR/d2_wrap_no_collision_js.mjs" "$TMP_DIR/d2_wrap_no_collision.sdr"
     assert_eq "d2_wrap_no_collision_js" "15|7" "$(node "$TMP_DIR/d2_wrap_no_collision_js.mjs")"
-    "$GEISHA_BIN" --target wasm-gc -o "$TMP_DIR/d2_wrap_no_collision_gc.wasm" "$TMP_DIR/d2_wrap_no_collision.gsa"
+    "$SIDRA_BIN" --target wasm-gc -o "$TMP_DIR/d2_wrap_no_collision_gc.wasm" "$TMP_DIR/d2_wrap_no_collision.sdr"
     assert_eq "d2_wrap_no_collision_wasmgc" "15|7" "$(node "$TMP_DIR/d2_wrap_no_collision_gc.mjs")"
 fi
 PASS=$((PASS + 1))
 
 # D3: sys.net socket primitives loopback integration test (isolated read-timeout conn + readUntilEof loop, P2 #10 & #11)
-cat > "$TMP_DIR/d3_sys_net_loopback.gsa" << 'EOF'
+cat > "$TMP_DIR/d3_sys_net_loopback.sdr" << 'EOF'
 use sys.net.{
     TcpStream, TcpShutdown, ShutdownRead, ShutdownWrite, ShutdownBoth,
     tcpListen, tcpLocalPort, tcpAccept, tcpConnect,
@@ -13757,13 +13757,13 @@ def main(): Void = match tcpListen("127.0.0.1", 0) {
     },
 }
 EOF
-"$GEISHA_BIN" check "$TMP_DIR/d3_sys_net_loopback.gsa" >/dev/null
-"$GEISHA_BIN" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/d3_sys_net_loopback$EXE_EXT" "$TMP_DIR/d3_sys_net_loopback.gsa"
+"$SIDRA_BIN" check "$TMP_DIR/d3_sys_net_loopback.sdr" >/dev/null
+"$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/d3_sys_net_loopback$EXE_EXT" "$TMP_DIR/d3_sys_net_loopback.sdr"
 assert_eq "d3_sys_net_loopback" "1:TIMEOUT:111111:pong:EOF:ok1|1:111:ping:EOF:1111" "$("$TMP_DIR/d3_sys_net_loopback$EXE_EXT")"
 PASS=$((PASS + 1))
 
 # ---- Test: first-class Int32 type (literals, bidirectional inference, ops, conversions, C ABI, verify, JS, WasmGC) ----
-cat > "$TMP_DIR/t_int32.gsa" << 'EOF'
+cat > "$TMP_DIR/t_int32.sdr" << 'EOF'
 use std.str.{intToStr, i32ToStr, parseInt32}
 use std.show.show
 use std.hash.hash
@@ -13809,24 +13809,24 @@ def main(): Void = {
     printLn(s)
 }
 EOF
-"$GEISHA_BIN" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/t_int32$EXE_EXT" "$TMP_DIR/t_int32.gsa"
+"$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/t_int32$EXE_EXT" "$TMP_DIR/t_int32.sdr"
 assert_eq "int32_native" "42|31|-2|52|42|42|answer|min|i@:i|ok" "$("$TMP_DIR/t_int32$EXE_EXT")"
 if command -v node >/dev/null 2>&1; then
-    "$GEISHA_BIN" --target js -o "$TMP_DIR/t_int32.mjs" "$TMP_DIR/t_int32.gsa"
+    "$SIDRA_BIN" --target js -o "$TMP_DIR/t_int32.mjs" "$TMP_DIR/t_int32.sdr"
     assert_eq "int32_js" "42|31|-2|52|42|42|answer|min|i@:i|ok" "$(node "$TMP_DIR/t_int32.mjs")"
-    "$GEISHA_BIN" --target wasm-gc -o "$TMP_DIR/t_int32_wgc.wasm" "$TMP_DIR/t_int32.gsa"
+    "$SIDRA_BIN" --target wasm-gc -o "$TMP_DIR/t_int32_wgc.wasm" "$TMP_DIR/t_int32.sdr"
     assert_eq "int32_wasmgc" "42|31|-2|52|42|42|answer|min|i@:i|ok" "$(node "$TMP_DIR/t_int32_wgc.mjs")"
 fi
 if command -v z3 >/dev/null 2>&1; then
-    "$GEISHA_BIN" verify "$TMP_DIR/t_int32.gsa" >/dev/null
+    "$SIDRA_BIN" verify "$TMP_DIR/t_int32.sdr" >/dev/null
     PASS=$((PASS + 1))
 fi
 
-cat > "$TMP_DIR/t_int32_oob.gsa" << 'EOF'
+cat > "$TMP_DIR/t_int32_oob.sdr" << 'EOF'
 def main(): Void = { let _ = 2147483648i32; () }
 EOF
 set +e
-I32_ERR="$("$GEISHA_BIN" check "$TMP_DIR/t_int32_oob.gsa" 2>&1)"
+I32_ERR="$("$SIDRA_BIN" check "$TMP_DIR/t_int32_oob.sdr" 2>&1)"
 I32_RC=$?
 set -e
 if [ "$I32_RC" -eq 0 ] || ! printf '%s' "$I32_ERR" | grep -q "out of 32-bit Int32 range"; then
@@ -13836,7 +13836,7 @@ fi
 PASS=$((PASS + 1))
 
 # 63. 64-bit `Int` Semantics Across All Backends (Native, JS, WasmGC, Core Interp, SMT Verify)
-cat > "$TMP_DIR/t_int64_default.gsa" << 'EOF'
+cat > "$TMP_DIR/t_int64_default.sdr" << 'EOF'
 use std.str.{intToStr, parseInt}
 use std.buf.{bufNew, bufPushInt, bufToString}
 use std.bits.{popCount, trailingZeros, leadingZeros}
@@ -13890,21 +13890,21 @@ def main(): Void = {
 }
 EOF
 EXP_I64_DEF="5000000000|2147483648|-9223372036854775808|-9223372036854775808|0|1099511627776|1|-9223372036854775808|1,40,23|ok"
-"$GEISHA_BIN" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/t_int64_default$EXE_EXT" "$TMP_DIR/t_int64_default.gsa"
+"$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/t_int64_default$EXE_EXT" "$TMP_DIR/t_int64_default.sdr"
 assert_eq "int64_default_native" "$EXP_I64_DEF" "$("$TMP_DIR/t_int64_default$EXE_EXT")"
 if command -v node >/dev/null 2>&1; then
-    "$GEISHA_BIN" --target js -o "$TMP_DIR/t_int64_default.mjs" "$TMP_DIR/t_int64_default.gsa"
+    "$SIDRA_BIN" --target js -o "$TMP_DIR/t_int64_default.mjs" "$TMP_DIR/t_int64_default.sdr"
     assert_eq "int64_default_js" "$EXP_I64_DEF" "$(node "$TMP_DIR/t_int64_default.mjs")"
-    "$GEISHA_BIN" --target wasm-gc -o "$TMP_DIR/t_int64_default_wgc.wasm" "$TMP_DIR/t_int64_default.gsa"
+    "$SIDRA_BIN" --target wasm-gc -o "$TMP_DIR/t_int64_default_wgc.wasm" "$TMP_DIR/t_int64_default.sdr"
     assert_eq "int64_default_wasmgc" "$EXP_I64_DEF" "$(node "$TMP_DIR/t_int64_default_wgc.mjs")"
 fi
 if command -v z3 >/dev/null 2>&1; then
-    "$GEISHA_BIN" verify "$TMP_DIR/t_int64_default.gsa" >/dev/null
+    "$SIDRA_BIN" verify "$TMP_DIR/t_int64_default.sdr" >/dev/null
     PASS=$((PASS + 1))
 fi
 
 # 64. std.control.Foldable (List, Option, Vec, MutArray, ImmArray + short-circuiting)
-cat > "$TMP_DIR/t_foldable.gsa" << 'EOF'
+cat > "$TMP_DIR/t_foldable.sdr" << 'EOF'
 use std.control.{Functor, Foldable, Lookup, fmap, foldl, tryFoldl, forEach, any, all, findMap, contains, tryForEach, tryMap, lookup}
 use std.vec.{vecNew, vecPush}
 use std.map.{mapNew, mapInsert}
@@ -13967,21 +13967,21 @@ def main(): Void = {
 }
 EOF
 EXP_FOLDABLE="10|14|200:2|stop:3|63|45|24|ok"
-"$GEISHA_BIN" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/t_foldable$EXE_EXT" "$TMP_DIR/t_foldable.gsa"
+"$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/t_foldable$EXE_EXT" "$TMP_DIR/t_foldable.sdr"
 assert_eq "foldable_native" "$EXP_FOLDABLE" "$("$TMP_DIR/t_foldable$EXE_EXT")"
 if command -v node >/dev/null 2>&1; then
-    "$GEISHA_BIN" --target js -o "$TMP_DIR/t_foldable.mjs" "$TMP_DIR/t_foldable.gsa"
+    "$SIDRA_BIN" --target js -o "$TMP_DIR/t_foldable.mjs" "$TMP_DIR/t_foldable.sdr"
     assert_eq "foldable_js" "$EXP_FOLDABLE" "$(node "$TMP_DIR/t_foldable.mjs")"
-    "$GEISHA_BIN" --target wasm-gc -o "$TMP_DIR/t_foldable_wgc.wasm" "$TMP_DIR/t_foldable.gsa"
+    "$SIDRA_BIN" --target wasm-gc -o "$TMP_DIR/t_foldable_wgc.wasm" "$TMP_DIR/t_foldable.sdr"
     assert_eq "foldable_wasmgc" "$EXP_FOLDABLE" "$(node "$TMP_DIR/t_foldable_wgc.mjs")"
 fi
 
 # Wide >40-word exact gc_type_desc_t bitmap (spanning [2 x i64] words 63/64) + old-gen WB + parallel Major
-"$GEISHA_BIN" --no-cache -e -o "$TMP_DIR/t_wide_tdesc.ll" tests/gc_wide_typedesc.gsa
+"$SIDRA_BIN" --no-cache -e -o "$TMP_DIR/t_wide_tdesc.ll" tests/gc_wide_typedesc.sdr
 grep -q "@gc_alloc_typed" "$TMP_DIR/t_wide_tdesc.ll" || fail "gc_wide_typedesc_ir" "missing @gc_alloc_typed"
 grep -q "\[2 x i64\]" "$TMP_DIR/t_wide_tdesc.ll" || fail "gc_wide_typedesc_ir" "missing [2 x i64] multi-word bitmap"
-"$GEISHA_BIN" --no-cache -O2 --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/t_wide_tdesc$EXE_EXT" tests/gc_wide_typedesc.gsa
-WIDE_OUT="$(GEISHA_GC_VERIFY_WB=1 GEISHA_GC_MARK_THREADS=4 "$TMP_DIR/t_wide_tdesc$EXE_EXT")"
+"$SIDRA_BIN" --no-cache -O2 --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/t_wide_tdesc$EXE_EXT" tests/gc_wide_typedesc.sdr
+WIDE_OUT="$(SIDRA_GC_VERIFY_WB=1 SIDRA_GC_MARK_THREADS=4 "$TMP_DIR/t_wide_tdesc$EXE_EXT")"
 assert_eq "gc_wide_typedesc_exec" "67751378" "$WIDE_OUT"
 
 # Typed 8 KiB large object + card table Minor GC precision test (word 0 ptr survives, same-card word 1 scalar does NOT retain)
@@ -14067,8 +14067,8 @@ int main(void) {
     return 0;
 }
 EOF
-"$CC" $HOST_CC_TARGET -O2 -Iruntime/include $HOST_CC_PTHREAD "$TMP_DIR/t_typed_card_minor.c" "$GEISHA_RUNTIME" $HOST_CC_LIBS -o "$TMP_DIR/t_typed_card_minor$EXE_EXT"
-assert_eq "gc_typed_card_minor" "TYPED_CARD_MINOR_OK" "$(GEISHA_GC_VERIFY_WB=1 "$TMP_DIR/t_typed_card_minor$EXE_EXT")"
+"$CC" $HOST_CC_TARGET -O2 -Iruntime/include $HOST_CC_PTHREAD "$TMP_DIR/t_typed_card_minor.c" "$SIDRA_RUNTIME" $HOST_CC_LIBS -o "$TMP_DIR/t_typed_card_minor$EXE_EXT"
+assert_eq "gc_typed_card_minor" "TYPED_CARD_MINOR_OK" "$(SIDRA_GC_VERIFY_WB=1 "$TMP_DIR/t_typed_card_minor$EXE_EXT")"
 
 # 65. Stage 1B: Prelude Slimming, Stdlib-Only Intrinsics, and std.generic Unification
 # (a) Stdlib-only internal intrinsics are rejected in user code, but local shadowing works
@@ -14084,11 +14084,11 @@ for intr_case in \
 do
     intr_tag="${intr_case%%:*}"
     intr_expr="${intr_case#*:}"
-    cat > "$TMP_DIR/t65_intr_${intr_tag}.gsa" << EOF
+    cat > "$TMP_DIR/t65_intr_${intr_tag}.sdr" << EOF
 def main(): Void = { let _ = ${intr_expr}; () }
 EOF
     set +e
-    INTR_ERR="$("$GEISHA_BIN" check "$TMP_DIR/t65_intr_${intr_tag}.gsa" 2>&1)"
+    INTR_ERR="$("$SIDRA_BIN" check "$TMP_DIR/t65_intr_${intr_tag}.sdr" 2>&1)"
     INTR_RC=$?
     set -e
     if [ "$INTR_RC" -eq 0 ] || ! printf '%s' "$INTR_ERR" | grep -q "restricted to the standard library"; then
@@ -14096,15 +14096,15 @@ EOF
         exit 1
     fi
 done
-cat > "$TMP_DIR/t65_intr_shadow_ok.gsa" << 'EOF'
+cat > "$TMP_DIR/t65_intr_shadow_ok.sdr" << 'EOF'
 def __blackBox(x: Int): Int = x + 1
 def main(): Void = { let _ = __blackBox(41); () }
 EOF
-"$GEISHA_BIN" check "$TMP_DIR/t65_intr_shadow_ok.gsa" >/dev/null
+"$SIDRA_BIN" check "$TMP_DIR/t65_intr_shadow_ok.sdr" >/dev/null
 PASS=$((PASS + 1))
 
 # (b) Deprecated bare prelude aliases warn with canonical hints, and local shadowing suppresses warnings
-cat > "$TMP_DIR/t65_dep_warns.gsa" << 'EOF'
+cat > "$TMP_DIR/t65_dep_warns.sdr" << 'EOF'
 def targetFn(a: Ptr, b: Ptr): Int = 1
 def main(): Void = {
     let p = ptrAllocBytes(8);
@@ -14121,21 +14121,21 @@ def main(): Void = {
     ()
 }
 EOF
-DEP_OUT="$("$GEISHA_BIN" check "$TMP_DIR/t65_dep_warns.gsa" 2>&1)"
+DEP_OUT="$("$SIDRA_BIN" check "$TMP_DIR/t65_dep_warns.sdr" 2>&1)"
 for want_hint in "sys.ffi.allocBytes" "sys.ffi.byteAt" "sys.gc.pin" "std.math.sin" "std.bits.popCount" "sys.ffi.fnPtrTyped" "sys.objc.methodEncoding" "sys.env.argCount" "sys.io.writeChar"; do
     if ! printf '%s' "$DEP_OUT" | grep -q "$want_hint"; then
         echo "FAIL [stage1b_dep_warn_${want_hint}]: missing expected deprecation hint: $DEP_OUT" >&2
         exit 1
     fi
 done
-cat > "$TMP_DIR/t65_dep_shadow.gsa" << 'EOF'
+cat > "$TMP_DIR/t65_dep_shadow.sdr" << 'EOF'
 def main(): Void = {
     let mathSin = (x: Int) -> x + 1;
     let _ = mathSin(41);
     ()
 }
 EOF
-SHADOW_OUT="$("$GEISHA_BIN" check "$TMP_DIR/t65_dep_shadow.gsa" 2>&1)"
+SHADOW_OUT="$("$SIDRA_BIN" check "$TMP_DIR/t65_dep_shadow.sdr" 2>&1)"
 if printf '%s' "$SHADOW_OUT" | grep -q "warning\[deprecated\]"; then
     echo "FAIL [stage1b_dep_shadow]: locally shadowed mathSin should not emit deprecated warning: $SHADOW_OUT" >&2
     exit 1
@@ -14143,7 +14143,7 @@ fi
 PASS=$((PASS + 1))
 
 # (c) Canonical sys.ffi / sys.gc / sys.io.writeChar APIs run with 0 warnings and enforce NoScoped
-cat > "$TMP_DIR/t65_canonical_apis.gsa" << 'EOF'
+cat > "$TMP_DIR/t65_canonical_apis.sdr" << 'EOF'
 use std.str.intToStr
 use sys.ffi.{
     allocBytes, setByte, byteAt, readI8, writeU16Le, readU16Le, writeI64Le, readI64Le,
@@ -14183,35 +14183,35 @@ def main(): Void = {
     printLn(intToStr(i8v) + "|" + intToStr(u16v) + "|" + intToStr(i64v) + "|" + intToStr(f32i) + "|" + s + "|" + intToStr(sv) + "|" + intToStr(hv))
 }
 EOF
-CANON_WARN="$("$GEISHA_BIN" check "$TMP_DIR/t65_canonical_apis.gsa" 2>&1)"
+CANON_WARN="$("$SIDRA_BIN" check "$TMP_DIR/t65_canonical_apis.sdr" 2>&1)"
 if printf '%s' "$CANON_WARN" | grep -q "warning\[deprecated\]"; then
     echo "FAIL [stage1b_canonical_0warn]: unexpected deprecation warning: $CANON_WARN" >&2
     exit 1
 fi
-"$GEISHA_BIN" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/t65_canonical_apis$EXE_EXT" "$TMP_DIR/t65_canonical_apis.gsa"
+"$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/t65_canonical_apis$EXE_EXT" "$TMP_DIR/t65_canonical_apis.sdr"
 assert_eq "stage1b_canonical_apis" ">-5|51321|1234567890123|7|ok|99|42" "$("$TMP_DIR/t65_canonical_apis$EXE_EXT")"
 
-cat > "$TMP_DIR/t65_noscoped_withstack.gsa" << 'EOF'
+cat > "$TMP_DIR/t65_noscoped_withstack.sdr" << 'EOF'
 use sys.ffi.withStack
 def main(): Void = { let _ = withStack(8, sp -> sp); () }
 EOF
-if "$GEISHA_BIN" check "$TMP_DIR/t65_noscoped_withstack.gsa" >/dev/null 2>&1; then
+if "$SIDRA_BIN" check "$TMP_DIR/t65_noscoped_withstack.sdr" >/dev/null 2>&1; then
     echo "FAIL [stage1b_noscoped_withstack]: expected sys.ffi.withStack to reject escaping ScopedPtr" >&2
     exit 1
 fi
-cat > "$TMP_DIR/t65_noscoped_gcpin.gsa" << 'EOF'
+cat > "$TMP_DIR/t65_noscoped_gcpin.sdr" << 'EOF'
 use sys.ffi.withStack
 use sys.gc.pin
 def main(): Void = { let _ = withStack(8, sp -> { let _ = pin(sp); 0 }); () }
 EOF
-if "$GEISHA_BIN" check "$TMP_DIR/t65_noscoped_gcpin.gsa" >/dev/null 2>&1; then
+if "$SIDRA_BIN" check "$TMP_DIR/t65_noscoped_gcpin.sdr" >/dev/null 2>&1; then
     echo "FAIL [stage1b_noscoped_gcpin]: expected sys.gc.pin to reject ScopedPtr" >&2
     exit 1
 fi
 PASS=$((PASS + 1))
 
 # (d) User types named Unit / Field / Named no longer collide with global prelude while `: Eq, Ord` deriving still works
-cat > "$TMP_DIR/t65_user_generic_names.gsa" << 'EOF'
+cat > "$TMP_DIR/t65_user_generic_names.sdr" << 'EOF'
 use std.str.intToStr
 data Unit { MyUnit }
 data Field { label: String }
@@ -14226,12 +14226,12 @@ def main(): Void = {
     printLn(f.label + "|" + n.tag + "|" + intToStr(eqOk))
 }
 EOF
-"$GEISHA_BIN" -g --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/t65_user_generic_names$EXE_EXT" "$TMP_DIR/t65_user_generic_names.gsa"
+"$SIDRA_BIN" -g --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/t65_user_generic_names$EXE_EXT" "$TMP_DIR/t65_user_generic_names.sdr"
 assert_eq "stage1b_user_generic_names_no_collision" "ok|free|1" "$("$TMP_DIR/t65_user_generic_names$EXE_EXT")"
 PASS=$((PASS + 1))
 
 # (e) User-defined `fieldName` is not hijacked by label-primitive folding (Native / -g / JS / WasmGC)
-cat > "$TMP_DIR/t65_user_fieldname.gsa" << 'EOF'
+cat > "$TMP_DIR/t65_user_fieldname.sdr" << 'EOF'
 use std.generic.Field
 def fieldName(f: Field l Int): String = "mine"
 concept Label a { def label(x: a): String }
@@ -14239,21 +14239,21 @@ instance Label (Field l Int) { def label(f) = fieldName(f) }
 data Item : Label { count: Int }
 def main(): Void = printLn(label(Item { count: 2 }))
 EOF
-"$GEISHA_BIN" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/t65_user_fieldname$EXE_EXT" "$TMP_DIR/t65_user_fieldname.gsa"
+"$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/t65_user_fieldname$EXE_EXT" "$TMP_DIR/t65_user_fieldname.sdr"
 assert_eq "stage1b_user_fieldname_native" "mine" "$("$TMP_DIR/t65_user_fieldname$EXE_EXT")"
-"$GEISHA_BIN" -g --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/t65_user_fieldname_dbg$EXE_EXT" "$TMP_DIR/t65_user_fieldname.gsa"
+"$SIDRA_BIN" -g --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/t65_user_fieldname_dbg$EXE_EXT" "$TMP_DIR/t65_user_fieldname.sdr"
 assert_eq "stage1b_user_fieldname_dbg" "mine" "$("$TMP_DIR/t65_user_fieldname_dbg$EXE_EXT")"
 if command -v node >/dev/null 2>&1; then
-    "$GEISHA_BIN" --target js -o "$TMP_DIR/t65_user_fieldname.mjs" "$TMP_DIR/t65_user_fieldname.gsa"
+    "$SIDRA_BIN" --target js -o "$TMP_DIR/t65_user_fieldname.mjs" "$TMP_DIR/t65_user_fieldname.sdr"
     assert_eq "stage1b_user_fieldname_js" "mine" "$(node "$TMP_DIR/t65_user_fieldname.mjs")"
-    "$GEISHA_BIN" --target wasm-gc -o "$TMP_DIR/t65_user_fieldname_wgc.wasm" "$TMP_DIR/t65_user_fieldname.gsa"
+    "$SIDRA_BIN" --target wasm-gc -o "$TMP_DIR/t65_user_fieldname_wgc.wasm" "$TMP_DIR/t65_user_fieldname.sdr"
     assert_eq "stage1b_user_fieldname_wasmgc" "mine" "$(node "$TMP_DIR/t65_user_fieldname_wgc.mjs")"
 fi
 PASS=$((PASS + 1))
 
 # (f) WasmGC reachability pruning: importing sys.ffi.{withStack,withForeign,foreignAlloc} and sys.io.writeChar succeeds
 if command -v node >/dev/null 2>&1; then
-    cat > "$TMP_DIR/t65_wasmgc_ffi_io.gsa" << 'EOF'
+    cat > "$TMP_DIR/t65_wasmgc_ffi_io.sdr" << 'EOF'
 use std.str.intToStr
 use sys.ffi.{withStack, withForeign, foreignAlloc}
 use sys.io.writeChar
@@ -14265,28 +14265,28 @@ def main(): Void = {
     printLn(intToStr(a + b) + "]")
 }
 EOF
-    "$GEISHA_BIN" --target wasm-gc -o "$TMP_DIR/t65_wasmgc_ffi_io.wasm" "$TMP_DIR/t65_wasmgc_ffi_io.gsa"
+    "$SIDRA_BIN" --target wasm-gc -o "$TMP_DIR/t65_wasmgc_ffi_io.wasm" "$TMP_DIR/t65_wasmgc_ffi_io.sdr"
     assert_eq "stage1b_wasmgc_ffi_io" "[42]" "$(node "$TMP_DIR/t65_wasmgc_ffi_io.mjs")"
 
     # WasmGC reachability respects lexical bindings (param `poison` does not pull in unreachable `def poison`)
-    cat > "$TMP_DIR/t65_wasmgc_lex_reach.gsa" << 'EOF'
+    cat > "$TMP_DIR/t65_wasmgc_lex_reach.sdr" << 'EOF'
 use std.str.intToStr
 use sys.ffi.toInt
 def poison(p: Ptr): Int = toInt(p)
 pub def keep(poison: Int): Int = poison
 def main(): Void = printLn(intToStr(keep(42)))
 EOF
-    "$GEISHA_BIN" --target wasm-gc --export keep -o "$TMP_DIR/t65_wasmgc_lex_reach.wasm" "$TMP_DIR/t65_wasmgc_lex_reach.gsa"
+    "$SIDRA_BIN" --target wasm-gc --export keep -o "$TMP_DIR/t65_wasmgc_lex_reach.wasm" "$TMP_DIR/t65_wasmgc_lex_reach.sdr"
     assert_eq "stage1b_wasmgc_lex_reach" "42" "$(node "$TMP_DIR/t65_wasmgc_lex_reach.mjs")"
 
     # WasmGC rejects unsupported `sys.ffi.fnPtrTyped` / `cFnPtrTyped` at compile time
-    cat > "$TMP_DIR/t65_wasmgc_reject_cfnptr.gsa" << 'EOF'
+    cat > "$TMP_DIR/t65_wasmgc_reject_cfnptr.sdr" << 'EOF'
 use sys.ffi.fnPtrTyped
 def addOne(x: Int): Int = x + 1
 def main(): Void = { let _ = fnPtrTyped(addOne); () }
 EOF
     set +e
-    CFN_WGC_ERR="$("$GEISHA_BIN" --target wasm-gc -o "$TMP_DIR/t65_wasmgc_reject_cfnptr.wasm" "$TMP_DIR/t65_wasmgc_reject_cfnptr.gsa" 2>&1)"
+    CFN_WGC_ERR="$("$SIDRA_BIN" --target wasm-gc -o "$TMP_DIR/t65_wasmgc_reject_cfnptr.wasm" "$TMP_DIR/t65_wasmgc_reject_cfnptr.sdr" 2>&1)"
     CFN_WGC_RC=$?
     set -e
     if [ "$CFN_WGC_RC" -eq 0 ] || ! printf '%s' "$CFN_WGC_ERR" | grep -q "not supported on target 'wasm-gc'"; then
@@ -14299,23 +14299,23 @@ PASS=$((PASS + 1))
 # (g) Stdlib-only visibility uses loader provenance (disk file under `<builtin>/` cannot bypass)
 if [ -z "$EXE_EXT" ]; then
     mkdir -p "$TMP_DIR/<builtin>"
-    cat > "$TMP_DIR/<builtin>/spoof.gsa" << 'EOF'
+    cat > "$TMP_DIR/<builtin>/spoof.sdr" << 'EOF'
 def main(): Void = { let _ = __blackBox(42); () }
 EOF
-    GEISHA_ABS_BIN="$(cd "$(dirname "$GEISHA_BIN")" && pwd)/$(basename "$GEISHA_BIN")"
+    SIDRA_ABS_BIN="$(cd "$(dirname "$SIDRA_BIN")" && pwd)/$(basename "$SIDRA_BIN")"
     set +e
-    SPOOF_ERR="$(cd "$TMP_DIR" && "$GEISHA_ABS_BIN" check "<builtin>/spoof.gsa" 2>&1)"
+    SPOOF_ERR="$(cd "$TMP_DIR" && "$SIDRA_ABS_BIN" check "<builtin>/spoof.sdr" 2>&1)"
     SPOOF_RC=$?
     set -e
     if [ "$SPOOF_RC" -eq 0 ] || ! printf '%s' "$SPOOF_ERR" | grep -q "is restricted to the standard library"; then
-        echo "FAIL [stage1b_builtin_path_spoof]: expected stdlib-only rejection for disk <builtin>/spoof.gsa, got rc=$SPOOF_RC: $SPOOF_ERR" >&2
+        echo "FAIL [stage1b_builtin_path_spoof]: expected stdlib-only rejection for disk <builtin>/spoof.sdr, got rc=$SPOOF_RC: $SPOOF_ERR" >&2
         exit 1
     fi
 fi
 PASS=$((PASS + 1))
 
 # (h) Interpreter `putFloat`/`putF32` preserves `%g` formatting parity with Native, and shadowed `cFnPtrTyped` typechecks
-cat > "$TMP_DIR/t65_interp_putfloat.gsa" << 'EOF'
+cat > "$TMP_DIR/t65_interp_putfloat.sdr" << 'EOF'
 def main(): Void = {
     putFloat(1.23456789);
     putChar('|');
@@ -14323,18 +14323,18 @@ def main(): Void = {
     printLn("")
 }
 EOF
-"$GEISHA_BIN" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/t65_interp_putfloat$EXE_EXT" "$TMP_DIR/t65_interp_putfloat.gsa"
+"$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/t65_interp_putfloat$EXE_EXT" "$TMP_DIR/t65_interp_putfloat.sdr"
 assert_eq "stage1b_putfloat_native" "1.23457|1.2" "$("$TMP_DIR/t65_interp_putfloat$EXE_EXT")"
-assert_eq "stage1b_putfloat_interp" "1.23457|1.2" "$("$GEISHA_BIN" eval --no-project 'putFloat(1.23456789); putChar('\''|'\''); putF32(1.2f32)')"
+assert_eq "stage1b_putfloat_interp" "1.23457|1.2" "$("$SIDRA_BIN" eval --no-project 'putFloat(1.23456789); putChar('\''|'\''); putF32(1.2f32)')"
 
-cat > "$TMP_DIR/t65_shadow_cfnptr.gsa" << 'EOF'
+cat > "$TMP_DIR/t65_shadow_cfnptr.sdr" << 'EOF'
 def main(): Void = {
     let cFnPtrTyped = (x: Int) -> x + 1;
     let _ = cFnPtrTyped(41);
     ()
 }
 EOF
-SH_CFN="$("$GEISHA_BIN" check "$TMP_DIR/t65_shadow_cfnptr.gsa" 2>&1)"
+SH_CFN="$("$SIDRA_BIN" check "$TMP_DIR/t65_shadow_cfnptr.sdr" 2>&1)"
 if printf '%s' "$SH_CFN" | grep -q "warning\[deprecated\]"; then
     echo "FAIL [stage1b_shadow_cfnptr]: shadowed cFnPtrTyped should not warn: $SH_CFN" >&2
     exit 1
@@ -14342,8 +14342,8 @@ fi
 PASS=$((PASS + 1))
 
 # 66. Stage 2: Canonical Constraint/Concept/Instance/Eq Syntax & Deprecations
-# (a) Canonical syntax compiles & runs with 0 deprecation warnings, and bare `instance` appears in `geisha doc`
-cat > "$TMP_DIR/t66_canonical.gsa" << 'EOF'
+# (a) Canonical syntax compiles & runs with 0 deprecation warnings, and bare `instance` appears in `sidra doc`
+cat > "$TMP_DIR/t66_canonical.sdr" << 'EOF'
 use std.str.intToStr
 
 pub data Tag { Tag(Int) }
@@ -14371,22 +14371,22 @@ pub def (Eq a, FancyNamed a) => renderSame(x: a, y: a): String =
 
 def main(): Void = printLn(renderSame(Tag(7), Tag(7)) + "|" + renderSame(Tag(7), Tag(8)))
 EOF
-T66_CANON_WARN="$("$GEISHA_BIN" check "$TMP_DIR/t66_canonical.gsa" 2>&1)"
+T66_CANON_WARN="$("$SIDRA_BIN" check "$TMP_DIR/t66_canonical.sdr" 2>&1)"
 if printf '%s' "$T66_CANON_WARN" | grep -q "warning\[deprecated\]"; then
     echo "FAIL [stage2_canonical_0warn]: unexpected deprecation warning: $T66_CANON_WARN" >&2
     exit 1
 fi
-"$GEISHA_BIN" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/t66_canonical$EXE_EXT" "$TMP_DIR/t66_canonical.gsa"
+"$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/t66_canonical$EXE_EXT" "$TMP_DIR/t66_canonical.sdr"
 assert_eq "stage2_canonical_run" "[T7]|diff" "$("$TMP_DIR/t66_canonical$EXE_EXT")"
-T66_DOC="$("$GEISHA_BIN" doc "$TMP_DIR/t66_canonical.gsa")"
+T66_DOC="$("$SIDRA_BIN" doc "$TMP_DIR/t66_canonical.sdr")"
 if ! printf '%s' "$T66_DOC" | grep -q "instance Eq Tag"; then
-    echo "FAIL [stage2_doc_bare_instance]: expected bare 'instance Eq Tag' in geisha doc output: $T66_DOC" >&2
+    echo "FAIL [stage2_doc_bare_instance]: expected bare 'instance Eq Tag' in sidra doc output: $T66_DOC" >&2
     exit 1
 fi
 PASS=$((PASS + 1))
 
 # (b) All 6 legacy syntaxes + bare `eq(...)` emit warning[deprecated] with canonical hints
-cat > "$TMP_DIR/t66_dep_syntax.gsa" << 'EOF'
+cat > "$TMP_DIR/t66_dep_syntax.sdr" << 'EOF'
 data Box { Box(Int) }
 
 concept Base a {
@@ -14420,7 +14420,7 @@ def main(): Void = {
     ()
 }
 EOF
-T66_DEP_OUT="$("$GEISHA_BIN" check "$TMP_DIR/t66_dep_syntax.gsa" 2>&1)"
+T66_DEP_OUT="$("$SIDRA_BIN" check "$TMP_DIR/t66_dep_syntax.sdr" 2>&1)"
 for want_msg in \
     "'pub instance' is deprecated" \
     "suffix superclass clause on 'concept Sub' is deprecated" \
@@ -14438,7 +14438,7 @@ done
 PASS=$((PASS + 1))
 
 # (c) Hidden arithmetic/bitwise method aliases (`def add` in `instance Add`) are rejected
-cat > "$TMP_DIR/t66_no_hidden_add_alias.gsa" << 'EOF'
+cat > "$TMP_DIR/t66_no_hidden_add_alias.sdr" << 'EOF'
 data Num { Num(Int) }
 instance Add Num Num Num {
     def add(a, b) = match (a, b) { (Num(x), Num(y)) -> Num(x + y) }
@@ -14446,7 +14446,7 @@ instance Add Num Num Num {
 def main(): Void = ()
 EOF
 set +e
-T66_ADD_ERR="$("$GEISHA_BIN" check "$TMP_DIR/t66_no_hidden_add_alias.gsa" 2>&1)"
+T66_ADD_ERR="$("$SIDRA_BIN" check "$TMP_DIR/t66_no_hidden_add_alias.sdr" 2>&1)"
 T66_ADD_RC=$?
 set -e
 if [ "$T66_ADD_RC" -eq 0 ] || ! printf '%s' "$T66_ADD_ERR" | grep -q "defines unknown method 'add'"; then
@@ -14456,31 +14456,31 @@ fi
 PASS=$((PASS + 1))
 
 # (d) P1 #1: Unrelated concept declaring `(==)` must NOT hijack infix `==` / `!=` (with or without instance)
-cat > "$TMP_DIR/t66_eq_collide.gsa" << 'EOF'
+cat > "$TMP_DIR/t66_eq_collide.sdr" << 'EOF'
 data N { N(Int) }
 instance Eq N { def (==)(a, b) = true }
 concept Other a { def (==)(a: a, b: a): Bool }
 instance Other N { def (==)(a, b) = false }
 def main(): Void = printLn((if (N(1) == N(2)) "Eq" else "Other") + "|" + (if (N(1) != N(2)) "Ne" else "Eq"))
 EOF
-"$GEISHA_BIN" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/t66_eq_collide$EXE_EXT" "$TMP_DIR/t66_eq_collide.gsa"
+"$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/t66_eq_collide$EXE_EXT" "$TMP_DIR/t66_eq_collide.sdr"
 assert_eq "stage2_eq_collide_native" "Eq|Eq" "$("$TMP_DIR/t66_eq_collide$EXE_EXT")"
 if command -v node >/dev/null 2>&1; then
-    "$GEISHA_BIN" --target js -o "$TMP_DIR/t66_eq_collide.mjs" "$TMP_DIR/t66_eq_collide.gsa"
+    "$SIDRA_BIN" --target js -o "$TMP_DIR/t66_eq_collide.mjs" "$TMP_DIR/t66_eq_collide.sdr"
     assert_eq "stage2_eq_collide_js" "Eq|Eq" "$(node "$TMP_DIR/t66_eq_collide.mjs")"
 fi
 
-cat > "$TMP_DIR/t66_eq_collide_noinst.gsa" << 'EOF'
+cat > "$TMP_DIR/t66_eq_collide_noinst.sdr" << 'EOF'
 data N { N(Int) }
 instance Eq N { def (==)(a, b) = true }
 concept Other a { def (==)(a: a, b: a): Bool }
 def main(): Void = printLn(if (N(1) == N(2)) "Eq" else "Other")
 EOF
-"$GEISHA_BIN" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/t66_eq_collide_noinst$EXE_EXT" "$TMP_DIR/t66_eq_collide_noinst.gsa"
+"$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/t66_eq_collide_noinst$EXE_EXT" "$TMP_DIR/t66_eq_collide_noinst.sdr"
 assert_eq "stage2_eq_collide_noinst_native" "Eq" "$("$TMP_DIR/t66_eq_collide_noinst$EXE_EXT")"
 
 # (e) P1 #2: Lexical `let eq = fn` and param `eq` must NOT be hijacked into `Eq` dispatch
-cat > "$TMP_DIR/t66_shadow_eq.gsa" << 'EOF'
+cat > "$TMP_DIR/t66_shadow_eq.sdr" << 'EOF'
 data N { N(Int) }
 instance Eq N { def (==)(a, b) = true }
 def viaLet(fn: (N, N) -> Bool, x: N, y: N): Bool = {
@@ -14494,27 +14494,27 @@ def main(): Void = {
     printLn(a + "|" + b)
 }
 EOF
-T66_SHADOW_CHK="$("$GEISHA_BIN" check "$TMP_DIR/t66_shadow_eq.gsa" 2>&1)"
+T66_SHADOW_CHK="$("$SIDRA_BIN" check "$TMP_DIR/t66_shadow_eq.sdr" 2>&1)"
 if printf '%s' "$T66_SHADOW_CHK" | grep -q "warning"; then
     echo "FAIL [stage2_shadow_eq_zero_warn]: unexpected warning: $T66_SHADOW_CHK" >&2
     exit 1
 fi
-"$GEISHA_BIN" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/t66_shadow_eq$EXE_EXT" "$TMP_DIR/t66_shadow_eq.gsa"
+"$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/t66_shadow_eq$EXE_EXT" "$TMP_DIR/t66_shadow_eq.sdr"
 assert_eq "stage2_shadow_eq_native" "shadow|shadow" "$("$TMP_DIR/t66_shadow_eq$EXE_EXT")"
 if command -v node >/dev/null 2>&1; then
-    "$GEISHA_BIN" --target js -o "$TMP_DIR/t66_shadow_eq.mjs" "$TMP_DIR/t66_shadow_eq.gsa"
+    "$SIDRA_BIN" --target js -o "$TMP_DIR/t66_shadow_eq.mjs" "$TMP_DIR/t66_shadow_eq.sdr"
     assert_eq "stage2_shadow_eq_js" "shadow|shadow" "$(node "$TMP_DIR/t66_shadow_eq.mjs")"
 fi
 
 # (f) P2 #1: User top-level `def eq` and custom concept `def eq` emit zero deprecation warnings
-cat > "$TMP_DIR/t66_user_eq.gsa" << 'EOF'
+cat > "$TMP_DIR/t66_user_eq.sdr" << 'EOF'
 def eq(x: Int, y: Int): Bool = false
 data K { K(Int) }
 concept CustomEq a { def eq(a: a, b: a): Bool }
 instance CustomEq K { def eq(a, b) = false }
 def main(): Void = printLn(if (eq(1, 1)) "bad" else "ok")
 EOF
-T66_UEQ_CHK="$("$GEISHA_BIN" check "$TMP_DIR/t66_user_eq.gsa" 2>&1)"
+T66_UEQ_CHK="$("$SIDRA_BIN" check "$TMP_DIR/t66_user_eq.sdr" 2>&1)"
 if printf '%s' "$T66_UEQ_CHK" | grep -q "warning"; then
     echo "FAIL [stage2_user_eq_zero_warn]: unexpected warning: $T66_UEQ_CHK" >&2
     exit 1
@@ -14522,24 +14522,24 @@ fi
 PASS=$((PASS + 1))
 
 # (g) P2 #2: Script Option-retry must not duplicate deprecation warnings
-cat > "$TMP_DIR/t66_retry_script.gsa" << 'EOF'
+cat > "$TMP_DIR/t66_retry_script.sdr" << 'EOF'
 concept Foo a { bar: a -> Int }
 let a = Some(1)?
 printLn("ok")
 EOF
-T66_RETRY_JSON="$("$GEISHA_BIN" check --json "$TMP_DIR/t66_retry_script.gsa" 2>&1)"
+T66_RETRY_JSON="$("$SIDRA_BIN" check --json "$TMP_DIR/t66_retry_script.sdr" 2>&1)"
 T66_RETRY_CNT="$(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); print(len(d.get("warnings",[])))' "$T66_RETRY_JSON")"
 assert_eq "stage2_script_retry_single_warn" "1" "$T66_RETRY_CNT"
 
 # (h) P2 #3 & #4: Eq/Neg alias scoping & duplicate Eq implementation rejection
-cat > "$TMP_DIR/t66_alias_scope.gsa" << 'EOF'
+cat > "$TMP_DIR/t66_alias_scope.sdr" << 'EOF'
 data N { N(Int) }
 concept Other a { def (==)(a: a, b: a): Bool }
 instance Other N { def eq(a, b) = true }
 def main(): Void = ()
 EOF
 set +e
-T66_AS_ERR="$("$GEISHA_BIN" check "$TMP_DIR/t66_alias_scope.gsa" 2>&1)"
+T66_AS_ERR="$("$SIDRA_BIN" check "$TMP_DIR/t66_alias_scope.sdr" 2>&1)"
 T66_AS_RC=$?
 set -e
 if [ "$T66_AS_RC" -eq 0 ] || ! printf '%s' "$T66_AS_ERR" | grep -q "defines unknown method 'eq'"; then
@@ -14548,7 +14548,7 @@ if [ "$T66_AS_RC" -eq 0 ] || ! printf '%s' "$T66_AS_ERR" | grep -q "defines unkn
 fi
 PASS=$((PASS + 1))
 
-cat > "$TMP_DIR/t66_dual_eq.gsa" << 'EOF'
+cat > "$TMP_DIR/t66_dual_eq.sdr" << 'EOF'
 data N { N(Int) }
 instance Eq N {
     def (==)(a, b) = true
@@ -14557,7 +14557,7 @@ instance Eq N {
 def main(): Void = ()
 EOF
 set +e
-T66_DUAL_ERR="$("$GEISHA_BIN" check "$TMP_DIR/t66_dual_eq.gsa" 2>&1)"
+T66_DUAL_ERR="$("$SIDRA_BIN" check "$TMP_DIR/t66_dual_eq.sdr" 2>&1)"
 T66_DUAL_RC=$?
 set -e
 if [ "$T66_DUAL_RC" -eq 0 ] || ! printf '%s' "$T66_DUAL_ERR" | grep -q "Duplicate implementation of method"; then
@@ -14566,8 +14566,8 @@ if [ "$T66_DUAL_RC" -eq 0 ] || ! printf '%s' "$T66_DUAL_ERR" | grep -q "Duplicat
 fi
 PASS=$((PASS + 1))
 
-# (i) P2 #5 & #6: `geisha doc` parenthesizes compound instance args and prints canonical concept methods
-cat > "$TMP_DIR/t66_doc_generic.gsa" << 'EOF'
+# (i) P2 #5 & #6: `sidra doc` parenthesizes compound instance args and prints canonical concept methods
+cat > "$TMP_DIR/t66_doc_generic.sdr" << 'EOF'
 pub data Box a { Box(a) }
 pub concept Named a { def label(x: a): String }
 instance (Eq a) => Eq (Box a) {
@@ -14575,7 +14575,7 @@ instance (Eq a) => Eq (Box a) {
 }
 def main(): Void = ()
 EOF
-T66_DOC_GEN="$("$GEISHA_BIN" doc "$TMP_DIR/t66_doc_generic.gsa")"
+T66_DOC_GEN="$("$SIDRA_BIN" doc "$TMP_DIR/t66_doc_generic.sdr")"
 if ! printf '%s' "$T66_DOC_GEN" | grep -q "instance (Eq a) => Eq (Box a)"; then
     echo "FAIL [stage2_doc_generic_parens]: expected 'instance (Eq a) => Eq (Box a)' in: $T66_DOC_GEN" >&2
     exit 1
@@ -14587,11 +14587,11 @@ fi
 PASS=$((PASS + 1))
 
 # (j) P2 #8: Unconstrained `: forall` hint does not suggest moving non-existent constraints
-cat > "$TMP_DIR/t66_forall_val.gsa" << 'EOF'
+cat > "$TMP_DIR/t66_forall_val.sdr" << 'EOF'
 def id: forall a. a -> a = x -> x
 def main(): Void = { let _ = id(1); () }
 EOF
-T66_FV_OUT="$("$GEISHA_BIN" check "$TMP_DIR/t66_forall_val.gsa" 2>&1)"
+T66_FV_OUT="$("$SIDRA_BIN" check "$TMP_DIR/t66_forall_val.sdr" 2>&1)"
 if ! printf '%s' "$T66_FV_OUT" | grep -q "without 'forall'"; then
     echo "FAIL [stage2_forall_val_hint]: expected 'without forall' hint, got: $T66_FV_OUT" >&2
     exit 1
@@ -14599,25 +14599,25 @@ fi
 PASS=$((PASS + 1))
 
 # (k) Round 2 P1 #1: Derived `: Eq` must NOT be hijacked by colliding `Other.(==)` or top-level `def (==)`
-cat > "$TMP_DIR/t66_derive_eq_collide.gsa" << 'EOF'
+cat > "$TMP_DIR/t66_derive_eq_collide.sdr" << 'EOF'
 data N(Int) : Eq
 concept Other a { def (==)(x: a, y: a): Bool }
 instance Other Int { def (==)(x, y) = false }
 def main(): Void = printLn(if (N(1) == N(1)) "yes" else "no")
 EOF
-"$GEISHA_BIN" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/t66_derive_eq_collide$EXE_EXT" "$TMP_DIR/t66_derive_eq_collide.gsa"
+"$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/t66_derive_eq_collide$EXE_EXT" "$TMP_DIR/t66_derive_eq_collide.sdr"
 assert_eq "stage2_derive_eq_collide_native" "yes" "$("$TMP_DIR/t66_derive_eq_collide$EXE_EXT")"
 if command -v node >/dev/null 2>&1; then
-    "$GEISHA_BIN" --target js -o "$TMP_DIR/t66_derive_eq_collide.mjs" "$TMP_DIR/t66_derive_eq_collide.gsa"
+    "$SIDRA_BIN" --target js -o "$TMP_DIR/t66_derive_eq_collide.mjs" "$TMP_DIR/t66_derive_eq_collide.sdr"
     assert_eq "stage2_derive_eq_collide_js" "yes" "$(node "$TMP_DIR/t66_derive_eq_collide.mjs")"
 fi
 
-cat > "$TMP_DIR/t66_derive_eq_topop.gsa" << 'EOF'
+cat > "$TMP_DIR/t66_derive_eq_topop.sdr" << 'EOF'
 data N(Int) : Eq
 def (==)(x: Int, y: Int): Bool = false
 def main(): Void = printLn(if (N(1) == N(1)) "yes" else "no")
 EOF
-"$GEISHA_BIN" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/t66_derive_eq_topop$EXE_EXT" "$TMP_DIR/t66_derive_eq_topop.gsa"
+"$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/t66_derive_eq_topop$EXE_EXT" "$TMP_DIR/t66_derive_eq_topop.sdr"
 assert_eq "stage2_derive_eq_topop_native" "yes" "$("$TMP_DIR/t66_derive_eq_topop$EXE_EXT")"
 
 # (l) Round 2 P1 #2: User `extern def eq(...)` must NOT be lowered to built-in `eqInt`
@@ -14626,57 +14626,57 @@ cat > "$TMP_DIR/t66_extern_eq.c" << 'EOF'
 #include <stdint.h>
 bool t66_review_false(int64_t x, int64_t y) { (void)x; (void)y; return false; }
 EOF
-cat > "$TMP_DIR/t66_extern_eq.gsa" << 'EOF'
+cat > "$TMP_DIR/t66_extern_eq.sdr" << 'EOF'
 extern "t66_review_false" def eq(x: Int, y: Int): Bool
 def main(): Void = printLn(if (eq(1, 1)) "true" else "false")
 EOF
-"$GEISHA_BIN" -e -o "$TMP_DIR/t66_extern_eq.ll" "$TMP_DIR/t66_extern_eq.gsa"
+"$SIDRA_BIN" -e -o "$TMP_DIR/t66_extern_eq.ll" "$TMP_DIR/t66_extern_eq.sdr"
 "$CC" $HOST_CC_TARGET -O2 -Wno-override-module $HOST_CC_PTHREAD \
-    -x ir "$TMP_DIR/t66_extern_eq.ll" -x c "$TMP_DIR/t66_extern_eq.c" -x none "$GEISHA_RUNTIME" $HOST_CC_LIBS \
+    -x ir "$TMP_DIR/t66_extern_eq.ll" -x c "$TMP_DIR/t66_extern_eq.c" -x none "$SIDRA_RUNTIME" $HOST_CC_LIBS \
     -o "$TMP_DIR/t66_extern_eq$EXE_EXT"
 assert_eq "stage2_extern_eq_shadow_native" "false" "$("$TMP_DIR/t66_extern_eq$EXE_EXT")"
 
 # (m) Round 2 P2 #1: Cross-module `instance Eq` alongside `concept Other { def (==) }` must not prefix Eq method
 mkdir -p "$TMP_DIR/t66_xmod/src"
-cat > "$TMP_DIR/t66_xmod/geisha.toml" << 'EOF'
+cat > "$TMP_DIR/t66_xmod/sidra.toml" << 'EOF'
 [package]
 name = "t66_xmod"
 version = "0.1.0"
 EOF
-cat > "$TMP_DIR/t66_xmod/src/things.gsa" << 'EOF'
+cat > "$TMP_DIR/t66_xmod/src/things.sdr" << 'EOF'
 pub data N(Int)
 instance Eq N { def (==)(a, b) = true }
 pub concept Other a { def (==)(a: a, b: a): Bool }
 instance Other N { def (==)(a, b) = false }
 EOF
-cat > "$TMP_DIR/t66_xmod/src/main.gsa" << 'EOF'
+cat > "$TMP_DIR/t66_xmod/src/main.sdr" << 'EOF'
 use things.N
 def main(): Void = printLn(if (N(1) == N(2)) "Eq" else "Other")
 EOF
-ABS_GEISHA_66="$(cd "$(dirname "$GEISHA_BIN")" && pwd)/$(basename "$GEISHA_BIN")"
-ABS_RT_66="$(cd "$(dirname "$GEISHA_RUNTIME")" && pwd)/$(basename "$GEISHA_RUNTIME")"
-T66_XMOD_CHK="$(cd "$TMP_DIR/t66_xmod" && "$ABS_GEISHA_66" check 2>&1)"
+ABS_SIDRA_66="$(cd "$(dirname "$SIDRA_BIN")" && pwd)/$(basename "$SIDRA_BIN")"
+ABS_RT_66="$(cd "$(dirname "$SIDRA_RUNTIME")" && pwd)/$(basename "$SIDRA_RUNTIME")"
+T66_XMOD_CHK="$(cd "$TMP_DIR/t66_xmod" && "$ABS_SIDRA_66" check 2>&1)"
 if printf '%s' "$T66_XMOD_CHK" | grep -q "warning\|error"; then
     echo "FAIL [stage2_xmod_eq_zero_warn]: unexpected diag: $T66_XMOD_CHK" >&2
     exit 1
 fi
-(cd "$TMP_DIR/t66_xmod" && "$ABS_GEISHA_66" build --runtime "$ABS_RT_66" -o "$TMP_DIR/t66_xmod/app$EXE_EXT")
+(cd "$TMP_DIR/t66_xmod" && "$ABS_SIDRA_66" build --runtime "$ABS_RT_66" -o "$TMP_DIR/t66_xmod/app$EXE_EXT")
 assert_eq "stage2_xmod_eq_collide" "Eq" "$("$TMP_DIR/t66_xmod/app$EXE_EXT")"
 
-# (n) Round 2 P2 #2: `geisha doc` concept signatures (default method + value method) round-trip cleanly with 0 warnings
-cat > "$TMP_DIR/t66_doc_rt_src.gsa" << 'EOF'
+# (n) Round 2 P2 #2: `sidra doc` concept signatures (default method + value method) round-trip cleanly with 0 warnings
+cat > "$TMP_DIR/t66_doc_rt_src.sdr" << 'EOF'
 pub concept Limit a {
     def limit: a,
     def label(x: a): String = "x"
 }
 def main(): Void = ()
 EOF
-T66_DOC_RT="$("$GEISHA_BIN" doc "$TMP_DIR/t66_doc_rt_src.gsa")"
-cat > "$TMP_DIR/t66_doc_rt_check.gsa" << EOF
+T66_DOC_RT="$("$SIDRA_BIN" doc "$TMP_DIR/t66_doc_rt_src.sdr")"
+cat > "$TMP_DIR/t66_doc_rt_check.sdr" << EOF
 $T66_DOC_RT
 def main(): Void = ()
 EOF
-T66_DOC_RT_CHK="$("$GEISHA_BIN" check "$TMP_DIR/t66_doc_rt_check.gsa" 2>&1)"
+T66_DOC_RT_CHK="$("$SIDRA_BIN" check "$TMP_DIR/t66_doc_rt_check.sdr" 2>&1)"
 if printf '%s' "$T66_DOC_RT_CHK" | grep -q "warning\|error"; then
     echo "FAIL [stage2_doc_concept_roundtrip]: expected clean roundtrip, got: $T66_DOC_RT_CHK (doc was: $T66_DOC_RT)" >&2
     exit 1
@@ -14684,7 +14684,7 @@ fi
 PASS=$((PASS + 1))
 
 # (o) Round 3 P1 #1 & P2 #2: Value concept methods (default, abstract, typed, polymorphic) across Native/-g/JS/WasmGC
-cat > "$TMP_DIR/t66_value_method.gsa" << 'EOF'
+cat > "$TMP_DIR/t66_value_method.sdr" << 'EOF'
 use std.str.intToStr
 data Box a (a)
 concept Empty a { def empty: List a = Nil }
@@ -14703,19 +14703,19 @@ def main(): Void = {
     printLn(a + "|" + b + "|" + intToStr(n) + "|" + s)
 }
 EOF
-"$GEISHA_BIN" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/t66_value_method$EXE_EXT" "$TMP_DIR/t66_value_method.gsa"
+"$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/t66_value_method$EXE_EXT" "$TMP_DIR/t66_value_method.sdr"
 assert_eq "stage2_value_method_native" "nil|nil|42|ok" "$("$TMP_DIR/t66_value_method$EXE_EXT")"
-"$GEISHA_BIN" -g --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/t66_value_method_dbg$EXE_EXT" "$TMP_DIR/t66_value_method.gsa"
+"$SIDRA_BIN" -g --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/t66_value_method_dbg$EXE_EXT" "$TMP_DIR/t66_value_method.sdr"
 assert_eq "stage2_value_method_dbg" "nil|nil|42|ok" "$("$TMP_DIR/t66_value_method_dbg$EXE_EXT")"
 if command -v node >/dev/null 2>&1; then
-    "$GEISHA_BIN" --target js -o "$TMP_DIR/t66_value_method.mjs" "$TMP_DIR/t66_value_method.gsa"
+    "$SIDRA_BIN" --target js -o "$TMP_DIR/t66_value_method.mjs" "$TMP_DIR/t66_value_method.sdr"
     assert_eq "stage2_value_method_js" "nil|nil|42|ok" "$(node "$TMP_DIR/t66_value_method.mjs")"
-    "$GEISHA_BIN" --target wasm-gc -o "$TMP_DIR/t66_value_method_wgc.wasm" "$TMP_DIR/t66_value_method.gsa"
+    "$SIDRA_BIN" --target wasm-gc -o "$TMP_DIR/t66_value_method_wgc.wasm" "$TMP_DIR/t66_value_method.sdr"
     assert_eq "stage2_value_method_wasmgc" "nil|nil|42|ok" "$(node "$TMP_DIR/t66_value_method_wgc.mjs")"
 fi
 
 # (p) Round 3 P1 #2: Derived Rem, BitOr, Ushr must NOT be hijacked by colliding concept methods
-cat > "$TMP_DIR/t66_derive_ops_collide.gsa" << 'EOF'
+cat > "$TMP_DIR/t66_derive_ops_collide.sdr" << 'EOF'
 use std.str.intToStr
 data N(Int) : Rem, BitOr, Ushr
 concept BadRem a { def (%)(x: a, y: a): a }
@@ -14732,42 +14732,42 @@ def main(): Void = {
     printLn(intToStr(a) + "|" + intToStr(b) + "|" + intToStr(c))
 }
 EOF
-"$GEISHA_BIN" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/t66_derive_ops_collide$EXE_EXT" "$TMP_DIR/t66_derive_ops_collide.gsa"
+"$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/t66_derive_ops_collide$EXE_EXT" "$TMP_DIR/t66_derive_ops_collide.sdr"
 assert_eq "stage2_derive_ops_collide_native" "1|3|4" "$("$TMP_DIR/t66_derive_ops_collide$EXE_EXT")"
 if command -v node >/dev/null 2>&1; then
-    "$GEISHA_BIN" --target js -o "$TMP_DIR/t66_derive_ops_collide.mjs" "$TMP_DIR/t66_derive_ops_collide.gsa"
+    "$SIDRA_BIN" --target js -o "$TMP_DIR/t66_derive_ops_collide.mjs" "$TMP_DIR/t66_derive_ops_collide.sdr"
     assert_eq "stage2_derive_ops_collide_js" "1|3|4" "$(node "$TMP_DIR/t66_derive_ops_collide.mjs")"
 fi
 
 # (q) Round 3 P2 #1: Entry-module concept shadowing prelude prim name (`arrayLen`)
-cat > "$TMP_DIR/t66_root_shadow_concept.gsa" << 'EOF'
+cat > "$TMP_DIR/t66_root_shadow_concept.sdr" << 'EOF'
 use std.str.intToStr
 data Bag(Int)
 concept Measure a { def arrayLen(x: a): Int }
 instance Measure Bag { def arrayLen(b) = match b { Bag(n) -> n * 10 } }
 def main(): Void = printLn(intToStr(arrayLen(Bag(7))))
 EOF
-"$GEISHA_BIN" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/t66_root_shadow_concept$EXE_EXT" "$TMP_DIR/t66_root_shadow_concept.gsa"
+"$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/t66_root_shadow_concept$EXE_EXT" "$TMP_DIR/t66_root_shadow_concept.sdr"
 assert_eq "stage2_root_shadow_concept_native" "70" "$("$TMP_DIR/t66_root_shadow_concept$EXE_EXT")"
 
 # (r) Round 4 P1 #1: Top-level constant reading value concept method (no global init ordering hazard)
-cat > "$TMP_DIR/t66_val_top_init.gsa" << 'EOF'
+cat > "$TMP_DIR/t66_val_top_init.sdr" << 'EOF'
 concept Selected a { def selected: a }
 instance Selected Int { def selected = 7 }
 def cached: Int = selected
 def main(): Void = printLn(if (cached == 7) "seven" else "wrong")
 EOF
-"$GEISHA_BIN" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/t66_val_top_init$EXE_EXT" "$TMP_DIR/t66_val_top_init.gsa"
+"$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/t66_val_top_init$EXE_EXT" "$TMP_DIR/t66_val_top_init.sdr"
 assert_eq "stage2_val_top_init_native" "seven" "$("$TMP_DIR/t66_val_top_init$EXE_EXT")"
 if command -v node >/dev/null 2>&1; then
-    "$GEISHA_BIN" --target js -o "$TMP_DIR/t66_val_top_init.mjs" "$TMP_DIR/t66_val_top_init.gsa"
+    "$SIDRA_BIN" --target js -o "$TMP_DIR/t66_val_top_init.mjs" "$TMP_DIR/t66_val_top_init.sdr"
     assert_eq "stage2_val_top_init_js" "seven" "$(node "$TMP_DIR/t66_val_top_init.mjs")"
-    "$GEISHA_BIN" --target wasm-gc -o "$TMP_DIR/t66_val_top_init_wgc.wasm" "$TMP_DIR/t66_val_top_init.gsa"
+    "$SIDRA_BIN" --target wasm-gc -o "$TMP_DIR/t66_val_top_init_wgc.wasm" "$TMP_DIR/t66_val_top_init.sdr"
     assert_eq "stage2_val_top_init_wasmgc" "seven" "$(node "$TMP_DIR/t66_val_top_init_wgc.mjs")"
 fi
 
 # (s) Round 4 P1 #2: Function-valued concept methods (alias, closure factory, polymorphic, value-as-fn)
-cat > "$TMP_DIR/t66_fn_val_method.gsa" << 'EOF'
+cat > "$TMP_DIR/t66_fn_val_method.sdr" << 'EOF'
 use std.str.intToStr
 data Box a (a)
 def inc(x: Int): Int = x + 1
@@ -14786,17 +14786,17 @@ def main(): Void = {
     printLn(intToStr(a) + "|" + intToStr(b) + "|" + intToStr(c) + "|" + intToStr(d))
 }
 EOF
-"$GEISHA_BIN" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/t66_fn_val_method$EXE_EXT" "$TMP_DIR/t66_fn_val_method.gsa"
+"$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/t66_fn_val_method$EXE_EXT" "$TMP_DIR/t66_fn_val_method.sdr"
 assert_eq "stage2_fn_val_method_native" "11|21|33|41" "$("$TMP_DIR/t66_fn_val_method$EXE_EXT")"
 if command -v node >/dev/null 2>&1; then
-    "$GEISHA_BIN" --target js -o "$TMP_DIR/t66_fn_val_method.mjs" "$TMP_DIR/t66_fn_val_method.gsa"
+    "$SIDRA_BIN" --target js -o "$TMP_DIR/t66_fn_val_method.mjs" "$TMP_DIR/t66_fn_val_method.sdr"
     assert_eq "stage2_fn_val_method_js" "11|21|33|41" "$(node "$TMP_DIR/t66_fn_val_method.mjs")"
-    "$GEISHA_BIN" --target wasm-gc -o "$TMP_DIR/t66_fn_val_method_wgc.wasm" "$TMP_DIR/t66_fn_val_method.gsa"
+    "$SIDRA_BIN" --target wasm-gc -o "$TMP_DIR/t66_fn_val_method_wgc.wasm" "$TMP_DIR/t66_fn_val_method.sdr"
     assert_eq "stage2_fn_val_method_wasmgc" "11|21|33|41" "$(node "$TMP_DIR/t66_fn_val_method_wgc.mjs")"
 fi
 
 # (t) Round 4 P1 #3: Recursive polymorphic value concept method (`Box Int` & `Box (Box Int)`) on Native/-g/JS/WasmGC
-cat > "$TMP_DIR/t66_poly_rec_val.gsa" << 'EOF'
+cat > "$TMP_DIR/t66_poly_rec_val.sdr" << 'EOF'
 use std.str.intToStr
 data Box a (a)
 concept Seed a { def seed: a }
@@ -14810,25 +14810,25 @@ def main(): Void = {
     printLn(intToStr(v1) + "|" + intToStr(v2))
 }
 EOF
-"$GEISHA_BIN" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/t66_poly_rec_val$EXE_EXT" "$TMP_DIR/t66_poly_rec_val.gsa"
+"$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/t66_poly_rec_val$EXE_EXT" "$TMP_DIR/t66_poly_rec_val.sdr"
 assert_eq "stage2_poly_rec_val_native" "7|7" "$("$TMP_DIR/t66_poly_rec_val$EXE_EXT")"
-"$GEISHA_BIN" -g --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/t66_poly_rec_val_dbg$EXE_EXT" "$TMP_DIR/t66_poly_rec_val.gsa"
+"$SIDRA_BIN" -g --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/t66_poly_rec_val_dbg$EXE_EXT" "$TMP_DIR/t66_poly_rec_val.sdr"
 assert_eq "stage2_poly_rec_val_dbg" "7|7" "$("$TMP_DIR/t66_poly_rec_val_dbg$EXE_EXT")"
 if command -v node >/dev/null 2>&1; then
-    "$GEISHA_BIN" --target js -o "$TMP_DIR/t66_poly_rec_val.mjs" "$TMP_DIR/t66_poly_rec_val.gsa"
+    "$SIDRA_BIN" --target js -o "$TMP_DIR/t66_poly_rec_val.mjs" "$TMP_DIR/t66_poly_rec_val.sdr"
     assert_eq "stage2_poly_rec_val_js" "7|7" "$(node "$TMP_DIR/t66_poly_rec_val.mjs")"
-    "$GEISHA_BIN" --target wasm-gc -o "$TMP_DIR/t66_poly_rec_val_wgc.wasm" "$TMP_DIR/t66_poly_rec_val.gsa"
+    "$SIDRA_BIN" --target wasm-gc -o "$TMP_DIR/t66_poly_rec_val_wgc.wasm" "$TMP_DIR/t66_poly_rec_val.sdr"
     assert_eq "stage2_poly_rec_val_wasmgc" "7|7" "$(node "$TMP_DIR/t66_poly_rec_val_wgc.mjs")"
 fi
 
 # (u) Round 4 P2 #1: Explicit type annotation on instance value impl is checked
-cat > "$TMP_DIR/t66_inst_val_bad_ann.gsa" << 'EOF'
+cat > "$TMP_DIR/t66_inst_val_bad_ann.sdr" << 'EOF'
 concept C a { def k: a }
 instance C Int { def k: String = 7 }
 def main(): Void = ()
 EOF
 set +e
-"$GEISHA_BIN" check "$TMP_DIR/t66_inst_val_bad_ann.gsa" >/dev/null 2>&1
+"$SIDRA_BIN" check "$TMP_DIR/t66_inst_val_bad_ann.sdr" >/dev/null 2>&1
 T66_BANN_RC=$?
 set -e
 if [ "$T66_BANN_RC" -eq 0 ]; then
@@ -14838,18 +14838,18 @@ fi
 PASS=$((PASS + 1))
 
 # (v) Round 4 P2 #2: User `concept KnownLabel` shadowing prelude prim name (`arrayLen`)
-cat > "$TMP_DIR/t66_user_knownlabel_shadow.gsa" << 'EOF'
+cat > "$TMP_DIR/t66_user_knownlabel_shadow.sdr" << 'EOF'
 use std.str.intToStr
 data Bag(Int)
 concept KnownLabel a { def arrayLen(x: a): Int }
 instance KnownLabel Bag { def arrayLen(x) = 13 }
 def main(): Void = printLn(intToStr(arrayLen(Bag(1))))
 EOF
-"$GEISHA_BIN" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/t66_user_knownlabel_shadow$EXE_EXT" "$TMP_DIR/t66_user_knownlabel_shadow.gsa"
+"$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/t66_user_knownlabel_shadow$EXE_EXT" "$TMP_DIR/t66_user_knownlabel_shadow.sdr"
 assert_eq "stage2_user_knownlabel_shadow_native" "13" "$("$TMP_DIR/t66_user_knownlabel_shadow$EXE_EXT")"
 
 # (w) Round 5 P1 #1: Impure concept value method rejected in contracts (both direct and via helper), pure allowed
-cat > "$TMP_DIR/t66_impure_val_direct.gsa" << 'EOF'
+cat > "$TMP_DIR/t66_impure_val_direct.sdr" << 'EOF'
 def ticks: Cell Int = cell 0
 def tick(): Bool = { ticks <- @ticks + 1; true }
 concept Flag a { def flag: a }
@@ -14860,7 +14860,7 @@ def f(x: Int): Int
 def main(): Void = { let _ = f(7); () }
 EOF
 set +e
-T66_IVD_ERR="$("$GEISHA_BIN" check "$TMP_DIR/t66_impure_val_direct.gsa" 2>&1)"
+T66_IVD_ERR="$("$SIDRA_BIN" check "$TMP_DIR/t66_impure_val_direct.sdr" 2>&1)"
 T66_IVD_RC=$?
 set -e
 if [ "$T66_IVD_RC" -eq 0 ] || ! printf '%s' "$T66_IVD_ERR" | grep -q "Purity error"; then
@@ -14869,7 +14869,7 @@ if [ "$T66_IVD_RC" -eq 0 ] || ! printf '%s' "$T66_IVD_ERR" | grep -q "Purity err
 fi
 PASS=$((PASS + 1))
 
-cat > "$TMP_DIR/t66_impure_val_helper.gsa" << 'EOF'
+cat > "$TMP_DIR/t66_impure_val_helper.sdr" << 'EOF'
 def ticks: Cell Int = cell 0
 def tick(): Bool = { ticks <- @ticks + 1; true }
 concept Flag a { def flag: a }
@@ -14881,7 +14881,7 @@ def f(x: Int): Int
 def main(): Void = { let _ = f(7); () }
 EOF
 set +e
-T66_IVH_ERR="$("$GEISHA_BIN" check "$TMP_DIR/t66_impure_val_helper.gsa" 2>&1)"
+T66_IVH_ERR="$("$SIDRA_BIN" check "$TMP_DIR/t66_impure_val_helper.sdr" 2>&1)"
 T66_IVH_RC=$?
 set -e
 if [ "$T66_IVH_RC" -eq 0 ] || ! printf '%s' "$T66_IVH_ERR" | grep -q "Purity error"; then
@@ -14891,7 +14891,7 @@ fi
 PASS=$((PASS + 1))
 
 # (x) Round 5 P1 #2: Function-returning generic value method evaluates ONCE at binding point (no deferred eta-wrap)
-cat > "$TMP_DIR/t66_fn_val_eval_once.gsa" << 'EOF'
+cat > "$TMP_DIR/t66_fn_val_eval_once.sdr" << 'EOF'
 use std.str.intToStr
 def useInc: Cell Bool = cell true
 def picks: Cell Int = cell 0
@@ -14913,18 +14913,18 @@ def main(): Void = {
     printLn(intToStr(p1) + "|" + intToStr(r1) + "|" + intToStr(r2) + "|" + intToStr(p2))
 }
 EOF
-"$GEISHA_BIN" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/t66_fn_val_eval_once$EXE_EXT" "$TMP_DIR/t66_fn_val_eval_once.gsa"
+"$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/t66_fn_val_eval_once$EXE_EXT" "$TMP_DIR/t66_fn_val_eval_once.sdr"
 assert_eq "stage2_fn_val_eval_once_native" "1|11|21|1" "$("$TMP_DIR/t66_fn_val_eval_once$EXE_EXT")"
 if command -v node >/dev/null 2>&1; then
-    "$GEISHA_BIN" --target js -o "$TMP_DIR/t66_fn_val_eval_once.mjs" "$TMP_DIR/t66_fn_val_eval_once.gsa"
+    "$SIDRA_BIN" --target js -o "$TMP_DIR/t66_fn_val_eval_once.mjs" "$TMP_DIR/t66_fn_val_eval_once.sdr"
     assert_eq "stage2_fn_val_eval_once_js" "1|11|21|1" "$(node "$TMP_DIR/t66_fn_val_eval_once.mjs")"
-    "$GEISHA_BIN" --target wasm-gc -o "$TMP_DIR/t66_fn_val_eval_once_wgc.wasm" "$TMP_DIR/t66_fn_val_eval_once.gsa"
+    "$SIDRA_BIN" --target wasm-gc -o "$TMP_DIR/t66_fn_val_eval_once_wgc.wasm" "$TMP_DIR/t66_fn_val_eval_once.sdr"
     assert_eq "stage2_fn_val_eval_once_wasmgc" "1|11|21|1" "$(node "$TMP_DIR/t66_fn_val_eval_once_wgc.mjs")"
 fi
 
 # (y) Round 6 P1: Calling function value returned by concept value method rejected in contracts (direct & via helper),
 #     while merely binding the closure (alias or lambda) without calling it is pure
-cat > "$TMP_DIR/t66_fnval_call_alias.gsa" << 'EOF'
+cat > "$TMP_DIR/t66_fnval_call_alias.sdr" << 'EOF'
 def hits = cell 0
 def tick(x: Int): Bool = { hits <- @hits + 1; true }
 concept Holder a { def fnVal: a }
@@ -14935,7 +14935,7 @@ def seven(x: Int): Int
 def main(): Void = { let _ = seven(0); () }
 EOF
 set +e
-T66_FVCA_ERR="$("$GEISHA_BIN" check "$TMP_DIR/t66_fnval_call_alias.gsa" 2>&1)"
+T66_FVCA_ERR="$("$SIDRA_BIN" check "$TMP_DIR/t66_fnval_call_alias.sdr" 2>&1)"
 T66_FVCA_RC=$?
 set -e
 if [ "$T66_FVCA_RC" -eq 0 ] || ! printf '%s' "$T66_FVCA_ERR" | grep -q "Purity error"; then
@@ -14944,7 +14944,7 @@ if [ "$T66_FVCA_RC" -eq 0 ] || ! printf '%s' "$T66_FVCA_ERR" | grep -q "Purity e
 fi
 PASS=$((PASS + 1))
 
-cat > "$TMP_DIR/t66_fnval_call_helper.gsa" << 'EOF'
+cat > "$TMP_DIR/t66_fnval_call_helper.sdr" << 'EOF'
 def hits = cell 0
 def tick(x: Int): Bool = { hits <- @hits + 1; true }
 concept Holder a { def fnVal: a }
@@ -14956,7 +14956,7 @@ def seven(x: Int): Int
 def main(): Void = { let _ = seven(0); () }
 EOF
 set +e
-T66_FVCH_ERR="$("$GEISHA_BIN" check "$TMP_DIR/t66_fnval_call_helper.gsa" 2>&1)"
+T66_FVCH_ERR="$("$SIDRA_BIN" check "$TMP_DIR/t66_fnval_call_helper.sdr" 2>&1)"
 T66_FVCH_RC=$?
 set -e
 if [ "$T66_FVCH_RC" -eq 0 ] || ! printf '%s' "$T66_FVCH_ERR" | grep -q "Purity error"; then
@@ -14965,7 +14965,7 @@ if [ "$T66_FVCH_RC" -eq 0 ] || ! printf '%s' "$T66_FVCH_ERR" | grep -q "Purity e
 fi
 PASS=$((PASS + 1))
 
-cat > "$TMP_DIR/t66_fnval_save_lambda.gsa" << 'EOF'
+cat > "$TMP_DIR/t66_fnval_save_lambda.sdr" << 'EOF'
 def hits = cell 0
 def tick(x: Int): Bool = { hits <- @hits + 1; true }
 concept Holder a { def fnVal: a }
@@ -14975,7 +14975,7 @@ def seven(x: Int): Int
 = 7
 def main(): Void = { let _ = seven(0); () }
 EOF
-T66_FVSL_CHK="$("$GEISHA_BIN" check "$TMP_DIR/t66_fnval_save_lambda.gsa" 2>&1)"
+T66_FVSL_CHK="$("$SIDRA_BIN" check "$TMP_DIR/t66_fnval_save_lambda.sdr" 2>&1)"
 if printf '%s' "$T66_FVSL_CHK" | grep -q "error\|warning"; then
     echo "FAIL [stage2_fnval_save_lambda]: expected clean check for uninvoked lambda, got: $T66_FVSL_CHK" >&2
     exit 1
@@ -14983,7 +14983,7 @@ fi
 PASS=$((PASS + 1))
 
 # (z) Round 6 P2: Concrete pure value instance (`Flag Bool`) is NOT tainted by unused impure `Flag Int`
-cat > "$TMP_DIR/t66_val_purity_precision.gsa" << 'EOF'
+cat > "$TMP_DIR/t66_val_purity_precision.sdr" << 'EOF'
 def hits = cell 0
 concept Flag a { def flag: a }
 instance Flag Bool { def flag = true }
@@ -14993,7 +14993,7 @@ def seven(x: Int): Int
 = 7
 def main(): Void = { let _ = seven(0); () }
 EOF
-T66_VPP_CHK="$("$GEISHA_BIN" check "$TMP_DIR/t66_val_purity_precision.gsa" 2>&1)"
+T66_VPP_CHK="$("$SIDRA_BIN" check "$TMP_DIR/t66_val_purity_precision.sdr" 2>&1)"
 if printf '%s' "$T66_VPP_CHK" | grep -q "error\|warning"; then
     echo "FAIL [stage2_val_purity_precision]: expected concrete pure Flag Bool to pass, got: $T66_VPP_CHK" >&2
     exit 1
@@ -15001,7 +15001,7 @@ fi
 PASS=$((PASS + 1))
 
 # (aa) Round 7 P1: Calling top-level non-ExAbs closure value (`def selected = factory()`) rejected in contracts (direct & helper)
-cat > "$TMP_DIR/t66_topval_fn_call.gsa" << 'EOF'
+cat > "$TMP_DIR/t66_topval_fn_call.sdr" << 'EOF'
 def hits = cell 0
 def tick(x: Int): Bool = { hits <- @hits + 1; true }
 def factory(): Int -> Bool = (v: Int) -> tick(v)
@@ -15012,7 +15012,7 @@ def seven(x: Int): Int
 def main(): Void = { let _ = seven(0); () }
 EOF
 set +e
-T66_TVFC_ERR="$("$GEISHA_BIN" check "$TMP_DIR/t66_topval_fn_call.gsa" 2>&1)"
+T66_TVFC_ERR="$("$SIDRA_BIN" check "$TMP_DIR/t66_topval_fn_call.sdr" 2>&1)"
 T66_TVFC_RC=$?
 set -e
 if [ "$T66_TVFC_RC" -eq 0 ] || ! printf '%s' "$T66_TVFC_ERR" | grep -q "Purity error"; then
@@ -15021,7 +15021,7 @@ if [ "$T66_TVFC_RC" -eq 0 ] || ! printf '%s' "$T66_TVFC_ERR" | grep -q "Purity e
 fi
 PASS=$((PASS + 1))
 
-cat > "$TMP_DIR/t66_topval_fn_helper.gsa" << 'EOF'
+cat > "$TMP_DIR/t66_topval_fn_helper.sdr" << 'EOF'
 def hits = cell 0
 def tick(x: Int): Bool = { hits <- @hits + 1; true }
 def factory(): Int -> Bool = (v: Int) -> tick(v)
@@ -15033,7 +15033,7 @@ def seven(x: Int): Int
 def main(): Void = { let _ = seven(0); () }
 EOF
 set +e
-T66_TVFH_ERR="$("$GEISHA_BIN" check "$TMP_DIR/t66_topval_fn_helper.gsa" 2>&1)"
+T66_TVFH_ERR="$("$SIDRA_BIN" check "$TMP_DIR/t66_topval_fn_helper.sdr" 2>&1)"
 T66_TVFH_RC=$?
 set -e
 if [ "$T66_TVFH_RC" -eq 0 ] || ! printf '%s' "$T66_TVFH_ERR" | grep -q "Purity error"; then
@@ -15043,7 +15043,7 @@ fi
 PASS=$((PASS + 1))
 
 # (ab) Round 7 P2: Multi-param FunDep concept (`Pick a b | a -> b`) resolves concrete pure `Pick Bool String` without taint from `Pick Int String`
-cat > "$TMP_DIR/t66_fundep_val_purity.gsa" << 'EOF'
+cat > "$TMP_DIR/t66_fundep_val_purity.sdr" << 'EOF'
 def hits = cell 0
 concept Pick a b | a -> b {
     def pick: a,
@@ -15062,7 +15062,7 @@ def seven(x: Int): Int
 = 7
 def main(): Void = { let _ = seven(0); () }
 EOF
-T66_FDVP_CHK="$("$GEISHA_BIN" check "$TMP_DIR/t66_fundep_val_purity.gsa" 2>&1)"
+T66_FDVP_CHK="$("$SIDRA_BIN" check "$TMP_DIR/t66_fundep_val_purity.sdr" 2>&1)"
 if printf '%s' "$T66_FDVP_CHK" | grep -q "error\|warning"; then
     echo "FAIL [stage2_fundep_val_purity]: expected pure Pick Bool String to pass, got: $T66_FDVP_CHK" >&2
     exit 1
@@ -15071,7 +15071,7 @@ PASS=$((PASS + 1))
 
 # (ac) Round 8 P1: Impure Eq (both legacy `eq(x,x)` and canonical `x == x` / `x != x`, direct and via helper)
 #      rejected in contracts, while pure Eq instances and primitive `==` remain pure
-cat > "$TMP_DIR/t66_impure_eq_legacy.gsa" << 'EOF'
+cat > "$TMP_DIR/t66_impure_eq_legacy.sdr" << 'EOF'
 def hits = cell 0
 data Box(Int)
 instance Eq Box { def eq(a, b) = { hits <- @hits + 1; true } }
@@ -15081,7 +15081,7 @@ def seven(x: Box): Int
 def main(): Void = { let _ = seven(Box(1)); () }
 EOF
 set +e
-T66_IEQL_ERR="$("$GEISHA_BIN" check "$TMP_DIR/t66_impure_eq_legacy.gsa" 2>&1)"
+T66_IEQL_ERR="$("$SIDRA_BIN" check "$TMP_DIR/t66_impure_eq_legacy.sdr" 2>&1)"
 T66_IEQL_RC=$?
 set -e
 if [ "$T66_IEQL_RC" -eq 0 ] || ! printf '%s' "$T66_IEQL_ERR" | grep -q "Purity error"; then
@@ -15090,7 +15090,7 @@ if [ "$T66_IEQL_RC" -eq 0 ] || ! printf '%s' "$T66_IEQL_ERR" | grep -q "Purity e
 fi
 PASS=$((PASS + 1))
 
-cat > "$TMP_DIR/t66_impure_eq_infix.gsa" << 'EOF'
+cat > "$TMP_DIR/t66_impure_eq_infix.sdr" << 'EOF'
 def hits = cell 0
 data Box(Int)
 instance Eq Box { def (==)(a, b) = { hits <- @hits + 1; true } }
@@ -15101,7 +15101,7 @@ def seven(x: Box): Int
 def main(): Void = { let _ = seven(Box(1)); () }
 EOF
 set +e
-T66_IEQI_ERR="$("$GEISHA_BIN" check "$TMP_DIR/t66_impure_eq_infix.gsa" 2>&1)"
+T66_IEQI_ERR="$("$SIDRA_BIN" check "$TMP_DIR/t66_impure_eq_infix.sdr" 2>&1)"
 T66_IEQI_RC=$?
 set -e
 if [ "$T66_IEQI_RC" -eq 0 ] || ! printf '%s' "$T66_IEQI_ERR" | grep -q "Purity error"; then
@@ -15110,7 +15110,7 @@ if [ "$T66_IEQI_RC" -eq 0 ] || ! printf '%s' "$T66_IEQI_ERR" | grep -q "Purity e
 fi
 PASS=$((PASS + 1))
 
-cat > "$TMP_DIR/t66_pure_eq_alongside_impure.gsa" << 'EOF'
+cat > "$TMP_DIR/t66_pure_eq_alongside_impure.sdr" << 'EOF'
 def hits = cell 0
 data ImpureBox(Int)
 data PureBox(Int)
@@ -15122,7 +15122,7 @@ def seven(p: PureBox, q: ImpureBox): Int
 = 7
 def main(): Void = { let _ = seven(PureBox(1), ImpureBox(2)); () }
 EOF
-T66_PEQ_CHK="$("$GEISHA_BIN" check "$TMP_DIR/t66_pure_eq_alongside_impure.gsa" 2>&1)"
+T66_PEQ_CHK="$("$SIDRA_BIN" check "$TMP_DIR/t66_pure_eq_alongside_impure.sdr" 2>&1)"
 if printf '%s' "$T66_PEQ_CHK" | grep -q "error\|warning"; then
     echo "FAIL [stage2_pure_eq_alongside_impure]: expected pure Eq PureBox, primitive ==, and pure user eq to pass, got: $T66_PEQ_CHK" >&2
     exit 1
@@ -15130,7 +15130,7 @@ fi
 PASS=$((PASS + 1))
 
 # (ad) Round 9 P1: Impure `Eq Void` and hetero `Add Int Bool Bool` must be rejected in contracts (no over-broad prim fast-path)
-cat > "$TMP_DIR/t66_impure_eq_void.gsa" << 'EOF'
+cat > "$TMP_DIR/t66_impure_eq_void.sdr" << 'EOF'
 def hits = cell 0
 instance Eq Void { def (==)(a, b) = { hits <- @hits + 1; true } }
 def seven(x: Void): Int
@@ -15139,7 +15139,7 @@ def seven(x: Void): Int
 def main(): Void = { let _ = seven(()); () }
 EOF
 set +e
-T66_IEQV_ERR="$("$GEISHA_BIN" check "$TMP_DIR/t66_impure_eq_void.gsa" 2>&1)"
+T66_IEQV_ERR="$("$SIDRA_BIN" check "$TMP_DIR/t66_impure_eq_void.sdr" 2>&1)"
 T66_IEQV_RC=$?
 set -e
 if [ "$T66_IEQV_RC" -eq 0 ] || ! printf '%s' "$T66_IEQV_ERR" | grep -q "Purity error"; then
@@ -15148,7 +15148,7 @@ if [ "$T66_IEQV_RC" -eq 0 ] || ! printf '%s' "$T66_IEQV_ERR" | grep -q "Purity e
 fi
 PASS=$((PASS + 1))
 
-cat > "$TMP_DIR/t66_impure_hetero_add.gsa" << 'EOF'
+cat > "$TMP_DIR/t66_impure_hetero_add.sdr" << 'EOF'
 def hits = cell 0
 instance Add Int Bool Bool { def (+)(n, b) = { hits <- @hits + 1; true } }
 def seven(x: Int): Int
@@ -15157,7 +15157,7 @@ def seven(x: Int): Int
 def main(): Void = { let _ = seven(1); () }
 EOF
 set +e
-T66_IHA_ERR="$("$GEISHA_BIN" check "$TMP_DIR/t66_impure_hetero_add.gsa" 2>&1)"
+T66_IHA_ERR="$("$SIDRA_BIN" check "$TMP_DIR/t66_impure_hetero_add.sdr" 2>&1)"
 T66_IHA_RC=$?
 set -e
 if [ "$T66_IHA_RC" -eq 0 ] || ! printf '%s' "$T66_IHA_ERR" | grep -q "Purity error"; then
@@ -15167,7 +15167,7 @@ fi
 PASS=$((PASS + 1))
 
 # 67. Stage 4: `TkCell` prefix keyword, `let...in`/`in` removal, contextual `forall`, single-position tuple deriving & removed builtins
-cat > "$TMP_DIR/t67_stage4_pos.gsa" << 'EOF'
+cat > "$TMP_DIR/t67_stage4_pos.sdr" << 'EOF'
 use std.str.intToStr
 use std.simd.{U8x16, strSpan, simdLoadStrTail, simdLoadSpanTail, reduceAdd}
 
@@ -15212,18 +15212,18 @@ def main(): Void = {
     )
 }
 EOF
-"$GEISHA_BIN" check "$TMP_DIR/t67_stage4_pos.gsa" >/dev/null
-"$GEISHA_BIN" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/t67_stage4_pos$EXE_EXT" "$TMP_DIR/t67_stage4_pos.gsa"
+"$SIDRA_BIN" check "$TMP_DIR/t67_stage4_pos.sdr" >/dev/null
+"$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/t67_stage4_pos$EXE_EXT" "$TMP_DIR/t67_stage4_pos.sdr"
 assert_eq "stage4_pos_native" "13|30|100|1|0|141|185|141|5" "$("$TMP_DIR/t67_stage4_pos$EXE_EXT")"
 if command -v node >/dev/null 2>&1; then
-    "$GEISHA_BIN" --target js -o "$TMP_DIR/t67_stage4_pos.mjs" "$TMP_DIR/t67_stage4_pos.gsa"
+    "$SIDRA_BIN" --target js -o "$TMP_DIR/t67_stage4_pos.mjs" "$TMP_DIR/t67_stage4_pos.sdr"
     assert_eq "stage4_pos_js" "13|30|100|1|0|141|185|141|5" "$(node "$TMP_DIR/t67_stage4_pos.mjs")"
-    "$GEISHA_BIN" --target wasm-gc -o "$TMP_DIR/t67_stage4_pos_wgc.wasm" "$TMP_DIR/t67_stage4_pos.gsa"
+    "$SIDRA_BIN" --target wasm-gc -o "$TMP_DIR/t67_stage4_pos_wgc.wasm" "$TMP_DIR/t67_stage4_pos.sdr"
     assert_eq "stage4_pos_wasmgc" "13|30|100|1|0|141|185|141|5" "$(node "$TMP_DIR/t67_stage4_pos_wgc.mjs")"
 fi
 
 # User-defined ADT named `Arena` must use traced pointer-array layout (never stale built-in noscan/Record)
-cat > "$TMP_DIR/t67_user_arena_adt.gsa" << 'EOF'
+cat > "$TMP_DIR/t67_user_arena_adt.sdr" << 'EOF'
 pub data Arena {
     Label(String),
     Empty,
@@ -15239,8 +15239,8 @@ def main(): Void = {
     printLn(s1 + "|" + s2)
 }
 EOF
-"$GEISHA_BIN" -e --dump-core "$TMP_DIR/t67_user_arena_adt.gscore" -o "$TMP_DIR/t67_user_arena_adt.ll" "$TMP_DIR/t67_user_arena_adt.gsa"
-if grep -q "noscan-array" "$TMP_DIR/t67_user_arena_adt.gscore"; then
+"$SIDRA_BIN" -e --dump-core "$TMP_DIR/t67_user_arena_adt.sdrcore" -o "$TMP_DIR/t67_user_arena_adt.ll" "$TMP_DIR/t67_user_arena_adt.sdr"
+if grep -q "noscan-array" "$TMP_DIR/t67_user_arena_adt.sdrcore"; then
     echo "FAIL [stage4_user_arena_core]: user ADT Arena emitted noscan-array instead of pointer-array" >&2
     exit 1
 fi
@@ -15248,10 +15248,10 @@ if ! awk '/define .*@makeArenas\(/,/^}/' "$TMP_DIR/t67_user_arena_adt.ll" | grep
     echo "FAIL [stage4_user_arena_llvm]: makeArenas should allocate via @gc_alloc/@gc_alloc_typed_array, not atomic/noscan" >&2
     exit 1
 fi
-"$GEISHA_BIN" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/t67_user_arena_adt$EXE_EXT" "$TMP_DIR/t67_user_arena_adt.gsa"
+"$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/t67_user_arena_adt$EXE_EXT" "$TMP_DIR/t67_user_arena_adt.sdr"
 assert_eq "stage4_user_arena_native" "local|ok" "$("$TMP_DIR/t67_user_arena_adt$EXE_EXT")"
 if command -v node >/dev/null 2>&1; then
-    "$GEISHA_BIN" --target js -o "$TMP_DIR/t67_user_arena_adt.mjs" "$TMP_DIR/t67_user_arena_adt.gsa"
+    "$SIDRA_BIN" --target js -o "$TMP_DIR/t67_user_arena_adt.mjs" "$TMP_DIR/t67_user_arena_adt.sdr"
     if [ ! -f "$TMP_DIR/t67_user_arena_adt.d.ts" ] || grep -q "Record<string, unknown>" "$TMP_DIR/t67_user_arena_adt.d.ts"; then
         echo "FAIL [stage4_user_arena_dts]: user ADT Arena missing .d.ts or leaked stale Record<string, unknown>" >&2
         exit 1
@@ -15261,7 +15261,7 @@ fi
 PASS=$((PASS + 1))
 
 # `forall` return type followed by dotted contract clauses (`requires flag.enabled` / `ensures` / HKT `forall a`)
-cat > "$TMP_DIR/t67_forall_dotted_contract.gsa" << 'EOF'
+cat > "$TMP_DIR/t67_forall_dotted_contract.sdr" << 'EOF'
 use std.str.intToStr
 
 data Flag { enabled: Bool }
@@ -15280,16 +15280,16 @@ def main(): Void = {
     printLn(intToStr(a + b))
 }
 EOF
-"$GEISHA_BIN" check "$TMP_DIR/t67_forall_dotted_contract.gsa" >/dev/null
-T67_FDOC="$("$GEISHA_BIN" doc --all "$TMP_DIR/t67_forall_dotted_contract.gsa")"
+"$SIDRA_BIN" check "$TMP_DIR/t67_forall_dotted_contract.sdr" >/dev/null
+T67_FDOC="$("$SIDRA_BIN" doc --all "$TMP_DIR/t67_forall_dotted_contract.sdr")"
 if ! printf '%s' "$T67_FDOC" | grep -q "def keepFlag(x: forall, flag: Flag): forall"; then
-    echo "FAIL [stage4_forall_dotted_contract_doc]: keepFlag return type corrupted in geisha doc: $T67_FDOC" >&2
+    echo "FAIL [stage4_forall_dotted_contract_doc]: keepFlag return type corrupted in sidra doc: $T67_FDOC" >&2
     exit 1
 fi
-"$GEISHA_BIN" --contracts=check --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/t67_forall_dotted_contract$EXE_EXT" "$TMP_DIR/t67_forall_dotted_contract.gsa"
+"$SIDRA_BIN" --contracts=check --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/t67_forall_dotted_contract$EXE_EXT" "$TMP_DIR/t67_forall_dotted_contract.sdr"
 assert_eq "stage4_forall_dotted_contract_ok" "12" "$("$TMP_DIR/t67_forall_dotted_contract$EXE_EXT")"
 
-cat > "$TMP_DIR/t67_forall_dotted_contract_fail.gsa" << 'EOF'
+cat > "$TMP_DIR/t67_forall_dotted_contract_fail.sdr" << 'EOF'
 data Flag { enabled: Bool }
 
 def keepFlag(x: forall, flag: Flag): forall
@@ -15301,7 +15301,7 @@ def main(): Void = {
     ()
 }
 EOF
-"$GEISHA_BIN" --contracts=check --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/t67_forall_dotted_contract_fail$EXE_EXT" "$TMP_DIR/t67_forall_dotted_contract_fail.gsa"
+"$SIDRA_BIN" --contracts=check --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/t67_forall_dotted_contract_fail$EXE_EXT" "$TMP_DIR/t67_forall_dotted_contract_fail.sdr"
 set +e
 T67_FFAIL_OUT="$("$TMP_DIR/t67_forall_dotted_contract_fail$EXE_EXT" 2>&1)"
 T67_FFAIL_RC=$?
@@ -15319,7 +15319,7 @@ for oob_case in "short|2|2" "full|0|16"; do
     oob_rest="${oob_case#*|}"
     oob_off="${oob_rest%%|*}"
     oob_rem="${oob_rest#*|}"
-    cat > "$TMP_DIR/t67_simd_oob_${oob_tag}.gsa" << EOF
+    cat > "$TMP_DIR/t67_simd_oob_${oob_tag}.sdr" << EOF
 use std.simd.{U8x16, simdLoadStrTail, reduceAdd}
 use std.str.intToStr
 def main(): Void = {
@@ -15327,18 +15327,18 @@ def main(): Void = {
     printLn(intToStr(reduceAdd(v)))
 }
 EOF
-    "$GEISHA_BIN" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/t67_simd_oob_${oob_tag}$EXE_EXT" "$TMP_DIR/t67_simd_oob_${oob_tag}.gsa"
+    "$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/t67_simd_oob_${oob_tag}$EXE_EXT" "$TMP_DIR/t67_simd_oob_${oob_tag}.sdr"
     if "$TMP_DIR/t67_simd_oob_${oob_tag}$EXE_EXT" >/dev/null 2>&1; then
         echo "FAIL [stage4_simd_oob_${oob_tag}_native]: expected OOB trap" >&2
         exit 1
     fi
     if command -v node >/dev/null 2>&1; then
-        "$GEISHA_BIN" --target js -o "$TMP_DIR/t67_simd_oob_${oob_tag}.mjs" "$TMP_DIR/t67_simd_oob_${oob_tag}.gsa"
+        "$SIDRA_BIN" --target js -o "$TMP_DIR/t67_simd_oob_${oob_tag}.mjs" "$TMP_DIR/t67_simd_oob_${oob_tag}.sdr"
         if node "$TMP_DIR/t67_simd_oob_${oob_tag}.mjs" >/dev/null 2>&1; then
             echo "FAIL [stage4_simd_oob_${oob_tag}_js]: expected OOB trap" >&2
             exit 1
         fi
-        "$GEISHA_BIN" --target wasm-gc -o "$TMP_DIR/t67_simd_oob_${oob_tag}_wgc.wasm" "$TMP_DIR/t67_simd_oob_${oob_tag}.gsa"
+        "$SIDRA_BIN" --target wasm-gc -o "$TMP_DIR/t67_simd_oob_${oob_tag}_wgc.wasm" "$TMP_DIR/t67_simd_oob_${oob_tag}.sdr"
         if node "$TMP_DIR/t67_simd_oob_${oob_tag}_wgc.mjs" >/dev/null 2>&1; then
             echo "FAIL [stage4_simd_oob_${oob_tag}_wgc]: expected OOB trap" >&2
             exit 1
@@ -15363,26 +15363,26 @@ for case_spec in \
     "internal_arrayClearSlot|def main(): Void = { let a = arrayNew(1, 0); __arrayClearSlot(a, 0) }"; do
     c_name="${case_spec%%|*}"
     c_src="${case_spec#*|}"
-    printf '%s\n' "$c_src" > "$TMP_DIR/t67_neg_${c_name}.gsa"
-    if "$GEISHA_BIN" check "$TMP_DIR/t67_neg_${c_name}.gsa" >/dev/null 2>&1; then
+    printf '%s\n' "$c_src" > "$TMP_DIR/t67_neg_${c_name}.sdr"
+    if "$SIDRA_BIN" check "$TMP_DIR/t67_neg_${c_name}.sdr" >/dev/null 2>&1; then
         echo "FAIL [stage4_neg_${c_name}]: expected compile failure for: $c_src" >&2
         exit 1
     fi
 done
 # Paired multi-line quantifier dot rejections (matching okForallArrow / okExistsArrow above)
-cat > "$TMP_DIR/t67_neg_forall_dot.gsa" << 'EOF'
+cat > "$TMP_DIR/t67_neg_forall_dot.sdr" << 'EOF'
 def badForallDot(x: Int): Int
     requires forall (i: Int). i == i
 = x
 EOF
-cat > "$TMP_DIR/t67_neg_exists_dot.gsa" << 'EOF'
+cat > "$TMP_DIR/t67_neg_exists_dot.sdr" << 'EOF'
 def badExistsDot(x: Int): Int
     requires exists (i: Int). i == x
 = x
 EOF
-for qf in t67_neg_forall_dot.gsa t67_neg_exists_dot.gsa; do
+for qf in t67_neg_forall_dot.sdr t67_neg_exists_dot.sdr; do
     set +e
-    T67_Q_ERR="$("$GEISHA_BIN" check "$TMP_DIR/$qf" 2>&1)"
+    T67_Q_ERR="$("$SIDRA_BIN" check "$TMP_DIR/$qf" 2>&1)"
     T67_Q_RC=$?
     set -e
     if [ "$T67_Q_RC" -eq 0 ] || ! printf '%s' "$T67_Q_ERR" | grep -q ":2:.*error\[syntax\]"; then
@@ -15394,13 +15394,13 @@ echo "PASS [stage4_neg_checks]: all 13 Stage 4 syntax/builtin rejections verifie
 PASS=$((PASS + 1))
 
 # Deprecation warnings for cellNew / cellGet / cellSet
-cat > "$TMP_DIR/t67_cell_dep.gsa" << 'EOF'
+cat > "$TMP_DIR/t67_cell_dep.sdr" << 'EOF'
 def main(): Void = {
     let c = cellNew(1);
     cellSet(c, cellGet(c) + 1)
 }
 EOF
-T67_DEP_OUT="$("$GEISHA_BIN" check "$TMP_DIR/t67_cell_dep.gsa" 2>&1)"
+T67_DEP_OUT="$("$SIDRA_BIN" check "$TMP_DIR/t67_cell_dep.sdr" 2>&1)"
 for needle in "'cellNew' is deprecated" "'cellGet' is deprecated" "'cellSet' is deprecated"; do
     if ! printf '%s' "$T67_DEP_OUT" | grep -q "$needle"; then
         echo "FAIL [stage4_cell_dep]: missing $needle in: $T67_DEP_OUT" >&2
@@ -15410,7 +15410,7 @@ done
 PASS=$((PASS + 1))
 
 # 68. Generalized Non-Null GC Pointer Null-Niche & Pure Nullary Enum Unboxing
-cat > "$TMP_DIR/t67_null_niche_and_unboxed_enums.gsa" << 'EOF'
+cat > "$TMP_DIR/t67_null_niche_and_unboxed_enums.sdr" << 'EOF'
 use std.option.{Option, Some, None}
 use std.str.intToStr
 use std.task.{spawn, await}
@@ -15551,7 +15551,7 @@ def main(): Void = {
 EOF
 
 EXPECTED_T67="0,1,30|N,SN,SS9|E,rev-42|22,15,14|3,5,-1,4|live-63,live-63,glob-77,none|pin-8,none,2|tsk,4"
-"$GEISHA_BIN" -e -o "$TMP_DIR/t67_niche.ll" "$TMP_DIR/t67_null_niche_and_unboxed_enums.gsa"
+"$SIDRA_BIN" -e -o "$TMP_DIR/t67_niche.ll" "$TMP_DIR/t67_null_niche_and_unboxed_enums.sdr"
 for fn in optStrId optListId optFnId optArrId optNodeId; do
     if ! grep -qE "^define .*@${fn}\(ptr %arg0, ptr %fvs\)" "$TMP_DIR/t67_niche.ll"; then
         echo "FAIL [t67_niche_ir_${fn}]: expected ${fn} to lower Option<non-null ptr> to ptr" >&2
@@ -15581,14 +15581,14 @@ if ! awk '/^define .*@makeColorArr\(/,/^}/' "$TMP_DIR/t67_niche.ll" | grep -q "g
 fi
 PASS=$((PASS + 1))
 
-"$GEISHA_BIN" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/t67_niche$EXE_EXT" "$TMP_DIR/t67_null_niche_and_unboxed_enums.gsa"
+"$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/t67_niche$EXE_EXT" "$TMP_DIR/t67_null_niche_and_unboxed_enums.sdr"
 assert_eq "t67_niche_native" "$EXPECTED_T67" "$("$TMP_DIR/t67_niche$EXE_EXT")"
-assert_eq "t67_niche_gc_stress" "$EXPECTED_T67" "$(GEISHA_GC_STRESS=1 GEISHA_GC_POISON=1 GEISHA_GC_VERIFY_WB=1 "$TMP_DIR/t67_niche$EXE_EXT")"
+assert_eq "t67_niche_gc_stress" "$EXPECTED_T67" "$(SIDRA_GC_STRESS=1 SIDRA_GC_POISON=1 SIDRA_GC_VERIFY_WB=1 "$TMP_DIR/t67_niche$EXE_EXT")"
 
-"$GEISHA_BIN" -g --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/t67_niche_dbg$EXE_EXT" "$TMP_DIR/t67_null_niche_and_unboxed_enums.gsa"
+"$SIDRA_BIN" -g --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/t67_niche_dbg$EXE_EXT" "$TMP_DIR/t67_null_niche_and_unboxed_enums.sdr"
 assert_eq "t67_niche_debug" "$EXPECTED_T67" "$("$TMP_DIR/t67_niche_dbg$EXE_EXT")"
 
-cat > "$TMP_DIR/t67_niche_portable.gsa" << 'EOF'
+cat > "$TMP_DIR/t67_niche_portable.sdr" << 'EOF'
 use std.option.{Option, Some, None}
 use std.str.intToStr
 
@@ -15618,20 +15618,20 @@ def main(): Void = {
 EOF
 EXPECTED_T67_PORT="1,30|SN|rev|14|3,5"
 if command -v node >/dev/null 2>&1; then
-    "$GEISHA_BIN" --target js -o "$TMP_DIR/t67_niche.mjs" "$TMP_DIR/t67_niche_portable.gsa"
+    "$SIDRA_BIN" --target js -o "$TMP_DIR/t67_niche.mjs" "$TMP_DIR/t67_niche_portable.sdr"
     assert_eq "t67_niche_js" "$EXPECTED_T67_PORT" "$(node "$TMP_DIR/t67_niche.mjs")"
-    "$GEISHA_BIN" --target wasm-gc -o "$TMP_DIR/t67_niche_wgc.wasm" "$TMP_DIR/t67_niche_portable.gsa"
+    "$SIDRA_BIN" --target wasm-gc -o "$TMP_DIR/t67_niche_wgc.wasm" "$TMP_DIR/t67_niche_portable.sdr"
     assert_eq "t67_niche_wasmgc" "$EXPECTED_T67_PORT" "$(node "$TMP_DIR/t67_niche_wgc.mjs")"
 fi
 
 # 68b: Sentinel-1 null-niche soundness (arrayNewZeroed / std.vec __arrayClearSlot / C NULL / MaybeRev /
 #      Option ScopedPtr / data Fn cache collision / C extern & pub extern ABI parity)
-cat > "$TMP_DIR/t67_sentinel_and_edge.gsa" << 'EOF'
+cat > "$TMP_DIR/t67_sentinel_and_edge.sdr" << 'EOF'
 use std.option.{Option, Some, None}
 use std.str.intToStr
 use std.vec.{Vec, vecNew, vecPush, vecPop}
 
-extern "gs_sys_getenv" def nullString(s: String): String
+extern "sdr_sys_getenv" def nullString(s: String): String
 
 data MaybeRev a { Just(a), Empty }
 data Fn { A, B }
@@ -15727,11 +15727,11 @@ def main(): Void = {
 }
 EOF
 EXPECTED_T67_EDGE="SSSSSSSSSSSS|SS|NNN|0N|WN|J|B2|SPSN"
-"$GEISHA_BIN" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/t67_edge$EXE_EXT" "$TMP_DIR/t67_sentinel_and_edge.gsa"
+"$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/t67_edge$EXE_EXT" "$TMP_DIR/t67_sentinel_and_edge.sdr"
 assert_eq "t67_sentinel_edge_native" "$EXPECTED_T67_EDGE" "$("$TMP_DIR/t67_edge$EXE_EXT")"
-assert_eq "t67_sentinel_edge_gc_stress" "$EXPECTED_T67_EDGE" "$(GEISHA_GC_STRESS=1 GEISHA_GC_POISON=1 GEISHA_GC_VERIFY_WB=1 "$TMP_DIR/t67_edge$EXE_EXT")"
+assert_eq "t67_sentinel_edge_gc_stress" "$EXPECTED_T67_EDGE" "$(SIDRA_GC_STRESS=1 SIDRA_GC_POISON=1 SIDRA_GC_VERIFY_WB=1 "$TMP_DIR/t67_edge$EXE_EXT")"
 
-cat > "$TMP_DIR/t67_boxed_zero_init.gsa" << 'EOF'
+cat > "$TMP_DIR/t67_boxed_zero_init.sdr" << 'EOF'
 use std.option.{Option, Some, None}
 use std.vec.{Vec, vecNew, vecPush, vecPop}
 use sys.gc.{pin, isValid, unpin}
@@ -15859,7 +15859,7 @@ def main(): Void = {
 }
 EOF
 EXPECTED_T67_BZERO="VN/VN/VN|VN/VN/VN|VJNN/VJNN|VN/VN/VN|PPE/PPE|V/V"
-"$GEISHA_BIN" -e -o "$TMP_DIR/t67_bzero.ll" "$TMP_DIR/t67_boxed_zero_init.gsa"
+"$SIDRA_BIN" -e -o "$TMP_DIR/t67_bzero.ll" "$TMP_DIR/t67_boxed_zero_init.sdr"
 for fn in clearLayerGrow clearTreeA clearTreeB clearHkCarrier clearHkOption; do
     if ! grep -qE "^define internal ptr @${fn}\(" "$TMP_DIR/t67_bzero.ll"; then
         echo "FAIL [t67_boxed_zero_init_ir_${fn}]: expected ${fn} emitted without diverging" >&2
@@ -15884,11 +15884,11 @@ if ! awk '/^define internal .*@.*vecPop.*RevSix/,/^}/' "$TMP_DIR/t67_bzero.ll" |
     exit 1
 fi
 PASS=$((PASS + 1))
-"$GEISHA_BIN" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/t67_bzero$EXE_EXT" "$TMP_DIR/t67_boxed_zero_init.gsa"
+"$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/t67_bzero$EXE_EXT" "$TMP_DIR/t67_boxed_zero_init.sdr"
 assert_eq "t67_boxed_zero_init_native" "$EXPECTED_T67_BZERO" "$("$TMP_DIR/t67_bzero$EXE_EXT")"
-assert_eq "t67_boxed_zero_init_gc_stress" "$EXPECTED_T67_BZERO" "$(GEISHA_GC_STRESS=1 GEISHA_GC_POISON=1 GEISHA_GC_VERIFY_WB=1 "$TMP_DIR/t67_bzero$EXE_EXT")"
+assert_eq "t67_boxed_zero_init_gc_stress" "$EXPECTED_T67_BZERO" "$(SIDRA_GC_STRESS=1 SIDRA_GC_POISON=1 SIDRA_GC_VERIFY_WB=1 "$TMP_DIR/t67_bzero$EXE_EXT")"
 
-cat > "$TMP_DIR/t67_cabi.gsa" << 'EOF'
+cat > "$TMP_DIR/t67_cabi.sdr" << 'EOF'
 use std.option.{Option, Some, None}
 
 pub extern data T67Pair { a: Int, b: Option Ptr }
@@ -15921,7 +15921,7 @@ bool t67_host_pair(struct T67Pair x) {
     return rt.a == x.a && rt.b == x.b;
 }
 EOF
-"$GEISHA_BIN" -e -o "$TMP_DIR/t67_cabi.ll" "$TMP_DIR/t67_cabi.gsa"
+"$SIDRA_BIN" -e -o "$TMP_DIR/t67_cabi.ll" "$TMP_DIR/t67_cabi.sdr"
 if ! grep -qE '^define ptr @t67_opt_ptr_id\(ptr %carg0\)' "$TMP_DIR/t67_cabi.ll"; then
     echo "FAIL [t67_cabi_ir_opt_ptr]: expected ptr ABI for pub extern Option Ptr" >&2
     grep -E '^define .*@t67_' "$TMP_DIR/t67_cabi.ll" >&2 || true
@@ -15930,12 +15930,12 @@ fi
 PASS=$((PASS + 1))
 if [ -z "$EXE_EXT" ]; then
     "$CC" $HOST_CC_TARGET -O1 -Wno-override-module $HOST_CC_PTHREAD \
-        -x ir "$TMP_DIR/t67_cabi.ll" -x c "$TMP_DIR/t67_cabi.c" -x none "$GEISHA_RUNTIME" $HOST_CC_LIBS \
+        -x ir "$TMP_DIR/t67_cabi.ll" -x c "$TMP_DIR/t67_cabi.c" -x none "$SIDRA_RUNTIME" $HOST_CC_LIBS \
         -o "$TMP_DIR/t67_cabi$EXE_EXT"
     assert_eq "t67_cabi_roundtrip" "PS" "$("$TMP_DIR/t67_cabi$EXE_EXT")"
 fi
 
-cat > "$TMP_DIR/t67_dbg_niche.gsa" << 'EOF'
+cat > "$TMP_DIR/t67_dbg_niche.sdr" << 'EOF'
 use std.option.{Option, Some, None}
 use std.str.intToStr
 
@@ -15953,21 +15953,21 @@ def main(): Void = {
     printLn(intToStr(inspectOpts(x, y, z)))
 }
 EOF
-"$GEISHA_BIN" -g -e -o "$TMP_DIR/t67_dbg_niche.ll" "$TMP_DIR/t67_dbg_niche.gsa"
-if ! grep -qE 'name: "gs_niche_adt<(std\.option\.)?Option \(String\)\|1\|0\|1>"' "$TMP_DIR/t67_dbg_niche.ll"; then
-    echo "FAIL [t67_dbg_niche_str]: expected gs_niche_adt DWARF struct for Option String" >&2
-    grep 'gs_niche_adt' "$TMP_DIR/t67_dbg_niche.ll" >&2 || true
+"$SIDRA_BIN" -g -e -o "$TMP_DIR/t67_dbg_niche.ll" "$TMP_DIR/t67_dbg_niche.sdr"
+if ! grep -qE 'name: "sdr_niche_adt<(std\.option\.)?Option \(String\)\|1\|0\|1>"' "$TMP_DIR/t67_dbg_niche.ll"; then
+    echo "FAIL [t67_dbg_niche_str]: expected sdr_niche_adt DWARF struct for Option String" >&2
+    grep 'sdr_niche_adt' "$TMP_DIR/t67_dbg_niche.ll" >&2 || true
     exit 1
 fi
-if ! grep -qE 'name: "gs_niche_adt<(std\.option\.)?Option \(Ptr\)\|0\|0\|1>"' "$TMP_DIR/t67_dbg_niche.ll"; then
-    echo "FAIL [t67_dbg_niche_ptr]: expected gs_niche_adt DWARF struct for Option Ptr" >&2
-    grep 'gs_niche_adt' "$TMP_DIR/t67_dbg_niche.ll" >&2 || true
+if ! grep -qE 'name: "sdr_niche_adt<(std\.option\.)?Option \(Ptr\)\|0\|0\|1>"' "$TMP_DIR/t67_dbg_niche.ll"; then
+    echo "FAIL [t67_dbg_niche_ptr]: expected sdr_niche_adt DWARF struct for Option Ptr" >&2
+    grep 'sdr_niche_adt' "$TMP_DIR/t67_dbg_niche.ll" >&2 || true
     exit 1
 fi
 PASS=$((PASS + 1))
 
 # 69. Exact Element-Stride Array GC Bitmaps (`GC_TDESC_ARRAY_FLAG`) & Compact `Int32` `std.map` Control Table
-cat > "$TMP_DIR/t69_exact_array_bitmaps.gsa" << 'EOF'
+cat > "$TMP_DIR/t69_exact_array_bitmaps.sdr" << 'EOF'
 use std.result.{Result, Ok, Err}
 use std.option.{Option, Some, None}
 use std.str.intToStr
@@ -16102,7 +16102,7 @@ def main(): Void = {
 }
 EOF
 EXPECTED_T69="t-42|t-1023|s-0|s-255|ok-100:303|head-0:tail-0|head-23:tail-23|63:p63|1100/1100/1100/OK/5997/10599|0|0,1,0,2,beta"
-"$GEISHA_BIN" -e -o "$TMP_DIR/t69_exact_array_bitmaps.ll" "$TMP_DIR/t69_exact_array_bitmaps.gsa"
+"$SIDRA_BIN" -e -o "$TMP_DIR/t69_exact_array_bitmaps.ll" "$TMP_DIR/t69_exact_array_bitmaps.sdr"
 if grep -q 'call ptr @gc_alloc(' "$TMP_DIR/t69_exact_array_bitmaps.ll"; then
     echo "FAIL [t69_zero_conservative_gc_alloc]: expected 0 conservative @gc_alloc calls in IR" >&2
     grep -n 'call ptr @gc_alloc(' "$TMP_DIR/t69_exact_array_bitmaps.ll" >&2
@@ -16121,11 +16121,11 @@ for flag_stride in -2147483647 -2147483645 -2147483582; do
         exit 1
     fi
 done
-"$GEISHA_BIN" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/t69_exact_array_bitmaps$EXE_EXT" "$TMP_DIR/t69_exact_array_bitmaps.gsa"
+"$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/t69_exact_array_bitmaps$EXE_EXT" "$TMP_DIR/t69_exact_array_bitmaps.sdr"
 assert_eq "t69_exact_array_native" "$EXPECTED_T69" "$("$TMP_DIR/t69_exact_array_bitmaps$EXE_EXT")"
-assert_eq "t69_exact_array_gc_stress" "$EXPECTED_T69" "$(GEISHA_GC_STRESS=1 GEISHA_GC_POISON=1 GEISHA_GC_VERIFY_WB=1 "$TMP_DIR/t69_exact_array_bitmaps$EXE_EXT")"
+assert_eq "t69_exact_array_gc_stress" "$EXPECTED_T69" "$(SIDRA_GC_STRESS=1 SIDRA_GC_POISON=1 SIDRA_GC_VERIFY_WB=1 "$TMP_DIR/t69_exact_array_bitmaps$EXE_EXT")"
 if command -v node >/dev/null 2>&1; then
-    cat > "$TMP_DIR/t69_map_portable.gsa" << 'EOF'
+    cat > "$TMP_DIR/t69_map_portable.sdr" << 'EOF'
 use std.option.{Some, None}
 use std.str.intToStr
 use std.map.{Map, mapNew, mapInsert, mapGet, mapRemove, mapLen, mapContains, mapKeys, internerNew, intern, internerResolve}
@@ -16155,16 +16155,16 @@ def main(): Void = {
     printLn(intToStr(mapLen(m)) + "|" + intToStr(vecLen(mapKeys(m))) + "|" + (if (mapContains(m, "k0")) "B" else "G") + "|" + intToStr(v50) + "|" + intToStr(v299) + "|" + intToStr(a) + intToStr(b) + intToStr(c) + internerResolve(p, b))
 }
 EOF
-    "$GEISHA_BIN" --target js -o "$TMP_DIR/t69_map_portable.mjs" "$TMP_DIR/t69_map_portable.gsa"
+    "$SIDRA_BIN" --target js -o "$TMP_DIR/t69_map_portable.mjs" "$TMP_DIR/t69_map_portable.sdr"
     assert_eq "t69_map_i32_js" "101|101|G|999|598|010y" "$(node "$TMP_DIR/t69_map_portable.mjs")"
-    "$GEISHA_BIN" --target wasm-gc -o "$TMP_DIR/t69_map_portable_wgc.wasm" "$TMP_DIR/t69_map_portable.gsa"
+    "$SIDRA_BIN" --target wasm-gc -o "$TMP_DIR/t69_map_portable_wgc.wasm" "$TMP_DIR/t69_map_portable.sdr"
     assert_eq "t69_map_i32_wasmgc" "101|101|G|999|598|010y" "$(node "$TMP_DIR/t69_map_portable_wgc.mjs")"
 fi
 PASS=$((PASS + 1))
 
 # 70. Stage 3: Length-Prefixed Native String, Safe Bytes, $Scoped Mmap, & O(1) SIMD String Scanning
 # (a) Embedded NUL-byte parity across Native, Native -g, JS, and WasmGC + O(1) strLen & upper-bounds-checked strByteAt
-cat > "$TMP_DIR/t67_nul_string.gsa" << 'EOF'
+cat > "$TMP_DIR/t67_nul_string.sdr" << 'EOF'
 use std.str.intToStr
 use std.simd.{strFindByte, simdLoadStr}
 
@@ -16199,27 +16199,27 @@ def main(): Void = {
     )
 }
 EOF
-"$GEISHA_BIN" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/t67_nul_string$EXE_EXT" "$TMP_DIR/t67_nul_string.gsa"
+"$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/t67_nul_string$EXE_EXT" "$TMP_DIR/t67_nul_string.sdr"
 assert_eq "stage3_nul_string_native" "5|5|10|3|0|67|66|1|1|1|4|1" "$("$TMP_DIR/t67_nul_string$EXE_EXT")"
-"$GEISHA_BIN" -g --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/t67_nul_string_dbg$EXE_EXT" "$TMP_DIR/t67_nul_string.gsa"
+"$SIDRA_BIN" -g --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/t67_nul_string_dbg$EXE_EXT" "$TMP_DIR/t67_nul_string.sdr"
 assert_eq "stage3_nul_string_dbg" "5|5|10|3|0|67|66|1|1|1|4|1" "$("$TMP_DIR/t67_nul_string_dbg$EXE_EXT")"
 if command -v node >/dev/null 2>&1; then
-    "$GEISHA_BIN" --target js -o "$TMP_DIR/t67_nul_string.mjs" "$TMP_DIR/t67_nul_string.gsa"
+    "$SIDRA_BIN" --target js -o "$TMP_DIR/t67_nul_string.mjs" "$TMP_DIR/t67_nul_string.sdr"
     assert_eq "stage3_nul_string_js" "5|5|10|3|0|67|66|1|1|1|4|1" "$(node "$TMP_DIR/t67_nul_string.mjs")"
-    "$GEISHA_BIN" --target wasm-gc -o "$TMP_DIR/t67_nul_string_wgc.wasm" "$TMP_DIR/t67_nul_string.gsa"
+    "$SIDRA_BIN" --target wasm-gc -o "$TMP_DIR/t67_nul_string_wgc.wasm" "$TMP_DIR/t67_nul_string.sdr"
     assert_eq "stage3_nul_string_wasmgc" "5|5|10|3|0|67|66|1|1|1|4|1" "$(node "$TMP_DIR/t67_nul_string_wgc.mjs")"
 fi
 PASS=$((PASS + 1))
 
 # (b) strByteAt upper-bounds trap on Native (idx == strLen(s) must trap, never read trailing NUL or beyond)
-cat > "$TMP_DIR/t67_str_oob_upper.gsa" << 'EOF'
+cat > "$TMP_DIR/t67_str_oob_upper.sdr" << 'EOF'
 def main(): Void = {
     let s = "abc";
     let _ = strByteAt(s, 3);
     ()
 }
 EOF
-"$GEISHA_BIN" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/t67_str_oob_upper$EXE_EXT" "$TMP_DIR/t67_str_oob_upper.gsa"
+"$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/t67_str_oob_upper$EXE_EXT" "$TMP_DIR/t67_str_oob_upper.sdr"
 set +e
 "$TMP_DIR/t67_str_oob_upper$EXE_EXT" >/dev/null 2>&1
 OOB_RC=$?
@@ -16231,7 +16231,7 @@ fi
 PASS=$((PASS + 1))
 
 # (c) Safe std.bytes.Bytes, std.buf.{bufPushBytes,bufToBytes,bufWithScopedPtr}, sys.fs.{readFileBytes,writeFileBytes,withMmap,mmapReadBytes}
-cat > "$TMP_DIR/t67_bytes_mmap.gsa" << 'EOF'
+cat > "$TMP_DIR/t67_bytes_mmap.sdr" << 'EOF'
 use std.str.intToStr
 use std.result.{Ok, Err}
 use std.bytes.{bytesNew, bytesLen, bytesGet, bytesSet, bytesSlice, bytesFromString, bytesToString, bytesWithPtr}
@@ -16270,47 +16270,47 @@ def main(): Void = {
     printLn(intToStr(scopedSum) + "|" + intToStr(bpSum) + "|" + intToStr(readOk) + "|" + intToStr(mmOk) + "|" + intToStr(strLen(s)) + "|" + intToStr(bytesGet(round, 3)))
 }
 EOF
-"$GEISHA_BIN" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/t67_bytes_mmap$EXE_EXT" "$TMP_DIR/t67_bytes_mmap.gsa"
+"$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/t67_bytes_mmap$EXE_EXT" "$TMP_DIR/t67_bytes_mmap.sdr"
 assert_eq "stage3_bytes_mmap" "158|37|4083|71834|4|33" "$(cd "$TMP_DIR" && "./t67_bytes_mmap$EXE_EXT")"
 PASS=$((PASS + 1))
 
 # (d) $Scoped Mmap & bytesWithPtr & bufWithScopedPtr statically reject escaping handles/pointers/closures
-cat > "$TMP_DIR/t67_mmap_escape_handle.gsa" << 'EOF'
+cat > "$TMP_DIR/t67_mmap_escape_handle.sdr" << 'EOF'
 use sys.fs.withMmap
 def main(): Void = { let _ = withMmap("x", m -> m); () }
 EOF
-if "$GEISHA_BIN" check "$TMP_DIR/t67_mmap_escape_handle.gsa" >/dev/null 2>&1; then
+if "$SIDRA_BIN" check "$TMP_DIR/t67_mmap_escape_handle.sdr" >/dev/null 2>&1; then
     echo "FAIL [stage3_mmap_escape_handle]: expected withMmap to reject escaping Mmap handle" >&2
     exit 1
 fi
-cat > "$TMP_DIR/t67_mmap_no_raw_ptr.gsa" << 'EOF'
+cat > "$TMP_DIR/t67_mmap_no_raw_ptr.sdr" << 'EOF'
 use sys.fs.{withMmap, mmapPtr}
 def main(): Void = { let _ = withMmap("x", m -> { let _ = mmapPtr(m); () }); () }
 EOF
-if "$GEISHA_BIN" check "$TMP_DIR/t67_mmap_no_raw_ptr.gsa" >/dev/null 2>&1; then
+if "$SIDRA_BIN" check "$TMP_DIR/t67_mmap_no_raw_ptr.sdr" >/dev/null 2>&1; then
     echo "FAIL [stage3_mmap_no_raw_ptr]: expected sys.fs.mmapPtr to be removed (read-only Mmap)" >&2
     exit 1
 fi
-cat > "$TMP_DIR/t67_mmap_escape_closure.gsa" << 'EOF'
+cat > "$TMP_DIR/t67_mmap_escape_closure.sdr" << 'EOF'
 use sys.fs.{withMmap, mmapByteAt}
 def main(): Void = { let _ = withMmap("x", m -> () -> mmapByteAt(m, 0)); () }
 EOF
-if "$GEISHA_BIN" check "$TMP_DIR/t67_mmap_escape_closure.gsa" >/dev/null 2>&1; then
+if "$SIDRA_BIN" check "$TMP_DIR/t67_mmap_escape_closure.sdr" >/dev/null 2>&1; then
     echo "FAIL [stage3_mmap_escape_closure]: expected withMmap to reject escaping closure capturing Mmap" >&2
     exit 1
 fi
-cat > "$TMP_DIR/t67_bytes_escape_ptr.gsa" << 'EOF'
+cat > "$TMP_DIR/t67_bytes_escape_ptr.sdr" << 'EOF'
 use std.bytes.{bytesNew, bytesWithPtr}
 def main(): Void = { let _ = bytesWithPtr(bytesNew(4), (p, _) -> p); () }
 EOF
-if "$GEISHA_BIN" check "$TMP_DIR/t67_bytes_escape_ptr.gsa" >/dev/null 2>&1; then
+if "$SIDRA_BIN" check "$TMP_DIR/t67_bytes_escape_ptr.sdr" >/dev/null 2>&1; then
     echo "FAIL [stage3_bytes_escape_ptr]: expected bytesWithPtr to reject escaping ScopedPtr" >&2
     exit 1
 fi
 PASS=$((PASS + 1))
 
 # (e) Regression: local function parameter `f` must not be hijacked by top-level `def f`, and WasmGC strByteAt rejects >= 2^32 index
-cat > "$TMP_DIR/t67_local_param_shadow.gsa" << 'EOF'
+cat > "$TMP_DIR/t67_local_param_shadow.sdr" << 'EOF'
 use std.str.intToStr
 use std.bytes.{bytesNew, bytesWithPtr}
 def f(x: Int): Int = x + 100
@@ -16324,27 +16324,27 @@ def main(): Void = {
     printLn(intToStr(applyF(v -> v * 2, 5)) + "|" + intToStr(f(1)) + "|" + intToStr(n))
 }
 EOF
-"$GEISHA_BIN" "$TMP_DIR/t67_local_param_shadow.gsa" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/t67_local_param_shadow$EXE_EXT"
+"$SIDRA_BIN" "$TMP_DIR/t67_local_param_shadow.sdr" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/t67_local_param_shadow$EXE_EXT"
 assert_eq "stage3_local_param_shadow_native" "10|101|4" "$("$TMP_DIR/t67_local_param_shadow$EXE_EXT")"
 if command -v node >/dev/null 2>&1; then
-    "$GEISHA_BIN" --target js "$TMP_DIR/t67_local_param_shadow.gsa" -o "$TMP_DIR/t67_local_param_shadow.mjs"
+    "$SIDRA_BIN" --target js "$TMP_DIR/t67_local_param_shadow.sdr" -o "$TMP_DIR/t67_local_param_shadow.mjs"
     assert_eq "stage3_local_param_shadow_js" "10|101|4" "$(node "$TMP_DIR/t67_local_param_shadow.mjs")"
-    "$GEISHA_BIN" --target wasm-gc "$TMP_DIR/t67_local_param_shadow.gsa" -o "$TMP_DIR/t67_local_param_shadow_wgc.wasm"
+    "$SIDRA_BIN" --target wasm-gc "$TMP_DIR/t67_local_param_shadow.sdr" -o "$TMP_DIR/t67_local_param_shadow_wgc.wasm"
     assert_eq "stage3_local_param_shadow_wasmgc" "10|101|4" "$(node "$TMP_DIR/t67_local_param_shadow_wgc.mjs")"
-    cat > "$TMP_DIR/t67_wgc_str_oob32.gsa" << 'EOF'
+    cat > "$TMP_DIR/t67_wgc_str_oob32.sdr" << 'EOF'
 use std.str.intToStr
 def main(): Void = printLn(intToStr(strByteAt("abc", 4294967296)))
 EOF
-    "$GEISHA_BIN" --target wasm-gc "$TMP_DIR/t67_wgc_str_oob32.gsa" -o "$TMP_DIR/t67_wgc_str_oob32_wgc.wasm"
+    "$SIDRA_BIN" --target wasm-gc "$TMP_DIR/t67_wgc_str_oob32.sdr" -o "$TMP_DIR/t67_wgc_str_oob32_wgc.wasm"
     if node "$TMP_DIR/t67_wgc_str_oob32_wgc.mjs" >/dev/null 2>&1; then
         echo "FAIL [stage3_wgc_str_oob32]: expected WasmGC strByteAt(..., 2^32) to trap" >&2
         exit 1
     fi
     PASS=$((PASS + 1))
-    cat > "$TMP_DIR/t67_wgc_slice_oob32.gsa" << 'EOF'
+    cat > "$TMP_DIR/t67_wgc_slice_oob32.sdr" << 'EOF'
 def main(): Void = printLn(strSlice("abc", 4294967296, 4294967297))
 EOF
-    "$GEISHA_BIN" --target wasm-gc "$TMP_DIR/t67_wgc_slice_oob32.gsa" -o "$TMP_DIR/t67_wgc_slice_oob32_wgc.wasm"
+    "$SIDRA_BIN" --target wasm-gc "$TMP_DIR/t67_wgc_slice_oob32.sdr" -o "$TMP_DIR/t67_wgc_slice_oob32_wgc.wasm"
     if node "$TMP_DIR/t67_wgc_slice_oob32_wgc.mjs" >/dev/null 2>&1; then
         echo "FAIL [stage3_wgc_slice_oob32]: expected WasmGC strSlice(..., 2^32, ...) to trap" >&2
         exit 1
@@ -16353,7 +16353,7 @@ EOF
 fi
 
 # (f) Astra PR #129 Round 1 regressions: non-rec `let foo = foo(3)`, poly local shadowing, `--export` transparent String newtype, `readFileBytes(".")`, `withMmap` close ownership, `StrSpan` type deprecation, NUL-safe panic/main Err, & Core interp `ptrSliceFromStr`
-cat > "$TMP_DIR/t67_let_self_and_poly_shadow.gsa" << 'EOF'
+cat > "$TMP_DIR/t67_let_self_and_poly_shadow.sdr" << 'EOF'
 use std.str.intToStr
 def foo(x: Int): Int = x + 10
 def main(): Void = {
@@ -16363,23 +16363,23 @@ def main(): Void = {
     printLn(intToStr(foo) + "|" + intToStr(inner(v -> v + 10)))
 }
 EOF
-"$GEISHA_BIN" "$TMP_DIR/t67_let_self_and_poly_shadow.gsa" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/t67_let_self_and_poly_shadow$EXE_EXT"
+"$SIDRA_BIN" "$TMP_DIR/t67_let_self_and_poly_shadow.sdr" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/t67_let_self_and_poly_shadow$EXE_EXT"
 assert_eq "stage3_let_self_poly_native" "13|13" "$("$TMP_DIR/t67_let_self_and_poly_shadow$EXE_EXT")"
 if command -v node >/dev/null 2>&1; then
-    "$GEISHA_BIN" --target js "$TMP_DIR/t67_let_self_and_poly_shadow.gsa" -o "$TMP_DIR/t67_let_self_and_poly_shadow.mjs"
+    "$SIDRA_BIN" --target js "$TMP_DIR/t67_let_self_and_poly_shadow.sdr" -o "$TMP_DIR/t67_let_self_and_poly_shadow.mjs"
     assert_eq "stage3_let_self_poly_js" "13|13" "$(node "$TMP_DIR/t67_let_self_and_poly_shadow.mjs")"
-    "$GEISHA_BIN" --target wasm-gc "$TMP_DIR/t67_let_self_and_poly_shadow.gsa" -o "$TMP_DIR/t67_let_self_and_poly_shadow_wgc.wasm"
+    "$SIDRA_BIN" --target wasm-gc "$TMP_DIR/t67_let_self_and_poly_shadow.sdr" -o "$TMP_DIR/t67_let_self_and_poly_shadow_wgc.wasm"
     assert_eq "stage3_let_self_poly_wasmgc" "13|13" "$(node "$TMP_DIR/t67_let_self_and_poly_shadow_wgc.mjs")"
 fi
 
-cat > "$TMP_DIR/t67_wrapped_export.gsa" << 'EOF'
+cat > "$TMP_DIR/t67_wrapped_export.sdr" << 'EOF'
 pub data Wrapped(String)
 pub def echo(s: Wrapped): Wrapped = s
 EOF
-"$GEISHA_BIN" --no-main --export echo -o "$TMP_DIR/libt67_wrapped.a" "$TMP_DIR/t67_wrapped_export.gsa"
+"$SIDRA_BIN" --no-main --export echo -o "$TMP_DIR/libt67_wrapped.a" "$TMP_DIR/t67_wrapped_export.sdr"
 PASS=$((PASS + 1))
 
-cat > "$TMP_DIR/t67_read_dir_err.gsa" << 'EOF'
+cat > "$TMP_DIR/t67_read_dir_err.sdr" << 'EOF'
 use sys.fs.readFileBytes
 use std.result.{Ok, Err}
 def main(): Void = match readFileBytes(".") {
@@ -16387,15 +16387,15 @@ def main(): Void = match readFileBytes(".") {
     Err(_) -> printLn("ERR_OK"),
 }
 EOF
-"$GEISHA_BIN" "$TMP_DIR/t67_read_dir_err.gsa" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/t67_read_dir_err$EXE_EXT"
+"$SIDRA_BIN" "$TMP_DIR/t67_read_dir_err.sdr" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/t67_read_dir_err$EXE_EXT"
 assert_eq "stage3_read_dir_err" "ERR_OK" "$("$TMP_DIR/t67_read_dir_err$EXE_EXT")"
 
-cat > "$TMP_DIR/t67_mmap_no_manual_close.gsa" << 'EOF'
+cat > "$TMP_DIR/t67_mmap_no_manual_close.sdr" << 'EOF'
 use sys.fs.{withMmap, mmapClose}
 def main(): Void = { let _ = withMmap("x", m -> mmapClose(m)); () }
 EOF
 set +e
-T67_MM_CLOSE_ERR="$("$GEISHA_BIN" check "$TMP_DIR/t67_mmap_no_manual_close.gsa" 2>&1)"
+T67_MM_CLOSE_ERR="$("$SIDRA_BIN" check "$TMP_DIR/t67_mmap_no_manual_close.sdr" 2>&1)"
 T67_MM_CLOSE_RC=$?
 set -e
 if [ "$T67_MM_CLOSE_RC" -eq 0 ] || ! printf '%s' "$T67_MM_CLOSE_ERR" | grep -q "MmapOwner"; then
@@ -16404,22 +16404,22 @@ if [ "$T67_MM_CLOSE_RC" -eq 0 ] || ! printf '%s' "$T67_MM_CLOSE_ERR" | grep -q "
 fi
 PASS=$((PASS + 1))
 
-cat > "$TMP_DIR/t67_strspan_type_dep.gsa" << 'EOF'
+cat > "$TMP_DIR/t67_strspan_type_dep.sdr" << 'EOF'
 use std.simd.StrSpan
 def idSpan(x: StrSpan): StrSpan = x
 def main(): Void = ()
 EOF
-T67_SP_OUT="$("$GEISHA_BIN" check "$TMP_DIR/t67_strspan_type_dep.gsa" 2>&1)"
+T67_SP_OUT="$("$SIDRA_BIN" check "$TMP_DIR/t67_strspan_type_dep.sdr" 2>&1)"
 if ! printf '%s' "$T67_SP_OUT" | grep -q "warning\[deprecated\]: 'std.simd.StrSpan' is deprecated"; then
     echo "FAIL [stage3_strspan_type_dep]: expected deprecation warning on StrSpan type position, got: $T67_SP_OUT" >&2
     exit 1
 fi
 PASS=$((PASS + 1))
 
-cat > "$TMP_DIR/t67_nul_panic.gsa" << 'EOF'
+cat > "$TMP_DIR/t67_nul_panic.sdr" << 'EOF'
 def main(): Void = panic("A\0B")
 EOF
-"$GEISHA_BIN" "$TMP_DIR/t67_nul_panic.gsa" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/t67_nul_panic$EXE_EXT"
+"$SIDRA_BIN" "$TMP_DIR/t67_nul_panic.sdr" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/t67_nul_panic$EXE_EXT"
 "$PYTHON" -c '
 import subprocess, sys
 p = subprocess.run([sys.argv[1]], capture_output=True)
@@ -16427,11 +16427,11 @@ assert p.returncode != 0 and p.stderr in (b"Panic: A\x00B\n", b"Panic: A\x00B\r\
 ' "$TMP_DIR/t67_nul_panic$EXE_EXT"
 PASS=$((PASS + 1))
 
-cat > "$TMP_DIR/t67_nul_main_err.gsa" << 'EOF'
+cat > "$TMP_DIR/t67_nul_main_err.sdr" << 'EOF'
 use std.result.{Result, Err}
 def main(): Result Void String = Err("A\0B")
 EOF
-"$GEISHA_BIN" "$TMP_DIR/t67_nul_main_err.gsa" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/t67_nul_main_err$EXE_EXT"
+"$SIDRA_BIN" "$TMP_DIR/t67_nul_main_err.sdr" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/t67_nul_main_err$EXE_EXT"
 "$PYTHON" -c '
 import subprocess, sys
 p = subprocess.run([sys.argv[1]], capture_output=True)
@@ -16439,11 +16439,11 @@ assert p.returncode != 0 and p.stderr in (b"error: A\x00B\n", b"error: A\x00B\r\
 ' "$TMP_DIR/t67_nul_main_err$EXE_EXT"
 PASS=$((PASS + 1))
 
-T67_INTERP_OUT="$(CC=false "$GEISHA_BIN" eval --no-project --no-cache 'strLen(ptrSliceFromStr("A\0B", 1, 2))' 2>&1 | tail -n1)"
+T67_INTERP_OUT="$(CC=false "$SIDRA_BIN" eval --no-project --no-cache 'strLen(ptrSliceFromStr("A\0B", 1, 2))' 2>&1 | tail -n1)"
 assert_eq "stage3_interp_ptr_slice_from_str" "2" "$T67_INTERP_OUT"
 
 # (g) Astra PR #129 Round 2 regressions: capturing recursive inner lambda shadowed by outer same-named fn, WasmGC strSlice arg eval order before 64-bit trap, & mmapView invalidation after mmapClose
-cat > "$TMP_DIR/t67_cap_rec_shadow.gsa" << 'EOF'
+cat > "$TMP_DIR/t67_cap_rec_shadow.sdr" << 'EOF'
 use std.str.intToStr
 def main(): Void = {
     let f = (x: Int) -> x + 100;
@@ -16454,18 +16454,18 @@ def main(): Void = {
     printLn(intToStr(run(5)))
 }
 EOF
-"$GEISHA_BIN" "$TMP_DIR/t67_cap_rec_shadow.gsa" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/t67_cap_rec_shadow$EXE_EXT"
+"$SIDRA_BIN" "$TMP_DIR/t67_cap_rec_shadow.sdr" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/t67_cap_rec_shadow$EXE_EXT"
 assert_eq "stage3_cap_rec_shadow_native" "7" "$("$TMP_DIR/t67_cap_rec_shadow$EXE_EXT")"
 if command -v node >/dev/null 2>&1; then
-    "$GEISHA_BIN" --target js "$TMP_DIR/t67_cap_rec_shadow.gsa" -o "$TMP_DIR/t67_cap_rec_shadow.mjs"
+    "$SIDRA_BIN" --target js "$TMP_DIR/t67_cap_rec_shadow.sdr" -o "$TMP_DIR/t67_cap_rec_shadow.mjs"
     assert_eq "stage3_cap_rec_shadow_js" "7" "$(node "$TMP_DIR/t67_cap_rec_shadow.mjs")"
-    "$GEISHA_BIN" --target wasm-gc "$TMP_DIR/t67_cap_rec_shadow.gsa" -o "$TMP_DIR/t67_cap_rec_shadow_wgc.wasm"
+    "$SIDRA_BIN" --target wasm-gc "$TMP_DIR/t67_cap_rec_shadow.sdr" -o "$TMP_DIR/t67_cap_rec_shadow_wgc.wasm"
     assert_eq "stage3_cap_rec_shadow_wasmgc" "7" "$(node "$TMP_DIR/t67_cap_rec_shadow_wgc.mjs")"
-    cat > "$TMP_DIR/t67_wgc_slice_eval_order.gsa" << 'EOF'
+    cat > "$TMP_DIR/t67_wgc_slice_eval_order.sdr" << 'EOF'
 def sideHi(): Int = { printLn("HI_EVAL"); 4294967297 }
 def main(): Void = printLn(strSlice("abc", 4294967296, sideHi()))
 EOF
-    "$GEISHA_BIN" --target wasm-gc "$TMP_DIR/t67_wgc_slice_eval_order.gsa" -o "$TMP_DIR/t67_wgc_slice_eval_order_wgc.wasm"
+    "$SIDRA_BIN" --target wasm-gc "$TMP_DIR/t67_wgc_slice_eval_order.sdr" -o "$TMP_DIR/t67_wgc_slice_eval_order_wgc.wasm"
     T67_WGC_ORD="$(node "$TMP_DIR/t67_wgc_slice_eval_order_wgc.mjs" 2>&1 || true)"
     if ! printf '%s' "$T67_WGC_ORD" | grep -q "HI_EVAL"; then
         echo "FAIL [stage3_wgc_slice_eval_order]: expected hi argument side effect before 64-bit trap, got: $T67_WGC_ORD" >&2
@@ -16474,7 +16474,7 @@ EOF
     PASS=$((PASS + 1))
 fi
 
-cat > "$TMP_DIR/t67_mmap_owner_after_close.gsa" << 'EOF'
+cat > "$TMP_DIR/t67_mmap_owner_after_close.sdr" << 'EOF'
 use sys.fs.{writeFile, mmapOpen, mmapOwnerLen, mmapClose}
 use std.result.{Ok, Err}
 def main(): Void = {
@@ -16490,8 +16490,8 @@ def main(): Void = {
     }
 }
 EOF
-"$PYTHON" -c 'import pathlib, sys; p = pathlib.Path(sys.argv[1]); p.write_text(p.read_text().replace("__T67_MMAP_FILE__", sys.argv[2]))' "$TMP_DIR/t67_mmap_owner_after_close.gsa" "$TMP_DIR/t67_mmap_closed.bin"
-"$GEISHA_BIN" "$TMP_DIR/t67_mmap_owner_after_close.gsa" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/t67_mmap_owner_after_close$EXE_EXT"
+"$PYTHON" -c 'import pathlib, sys; p = pathlib.Path(sys.argv[1]); p.write_text(p.read_text().replace("__T67_MMAP_FILE__", sys.argv[2]))' "$TMP_DIR/t67_mmap_owner_after_close.sdr" "$TMP_DIR/t67_mmap_closed.bin"
+"$SIDRA_BIN" "$TMP_DIR/t67_mmap_owner_after_close.sdr" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/t67_mmap_owner_after_close$EXE_EXT"
 "$PYTHON" -c '
 import subprocess, sys
 p = subprocess.run([sys.argv[1]], capture_output=True)
@@ -16499,7 +16499,7 @@ assert p.returncode != 0 and b"MmapOwner already closed" in p.stderr, f"expected
 ' "$TMP_DIR/t67_mmap_owner_after_close$EXE_EXT"
 PASS=$((PASS + 1))
 
-cat > "$TMP_DIR/t67_proc_reject_nul.gsa" << 'EOF'
+cat > "$TMP_DIR/t67_proc_reject_nul.sdr" << 'EOF'
 use std.str.intToStr
 use std.result.{Result, Ok, Err}
 use sys.proc.{command, cmdCwd, cmdEnv, spawn, shell}
@@ -16513,14 +16513,14 @@ def main(): Void = {
     printLn(intToStr(e1) + intToStr(e2) + intToStr(e3) + intToStr(e4) + intToStr(e5))
 }
 EOF
-"$GEISHA_BIN" "$TMP_DIR/t67_proc_reject_nul.gsa" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/t67_proc_reject_nul$EXE_EXT"
+"$SIDRA_BIN" "$TMP_DIR/t67_proc_reject_nul.sdr" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/t67_proc_reject_nul$EXE_EXT"
 assert_eq "stage3_proc_reject_nul" "11111" "$("$TMP_DIR/t67_proc_reject_nul$EXE_EXT")"
 
 if [ -z "$EXE_EXT" ]; then
     T67_FIFO="$TMP_DIR/t67_mmap.fifo"
     rm -f "$T67_FIFO"
     mkfifo "$T67_FIFO"
-    cat > "$TMP_DIR/t67_mmap_fifo.gsa" << 'EOF'
+    cat > "$TMP_DIR/t67_mmap_fifo.sdr" << 'EOF'
 use std.result.{Ok, Err}
 use sys.fs.{withMmap, mmapLen}
 def main(): Void = match withMmap("__T67_FIFO__", m -> mmapLen(m)) {
@@ -16528,8 +16528,8 @@ def main(): Void = match withMmap("__T67_FIFO__", m -> mmapLen(m)) {
     Ok(_) -> printLn("fifo_ok"),
 }
 EOF
-    "$PYTHON" -c 'import pathlib, sys; p = pathlib.Path(sys.argv[1]); p.write_text(p.read_text().replace("__T67_FIFO__", sys.argv[2]))' "$TMP_DIR/t67_mmap_fifo.gsa" "$T67_FIFO"
-    "$GEISHA_BIN" "$TMP_DIR/t67_mmap_fifo.gsa" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/t67_mmap_fifo"
+    "$PYTHON" -c 'import pathlib, sys; p = pathlib.Path(sys.argv[1]); p.write_text(p.read_text().replace("__T67_FIFO__", sys.argv[2]))' "$TMP_DIR/t67_mmap_fifo.sdr" "$T67_FIFO"
+    "$SIDRA_BIN" "$TMP_DIR/t67_mmap_fifo.sdr" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/t67_mmap_fifo"
     "$PYTHON" -c '
 import subprocess, sys
 p = subprocess.run([sys.argv[1]], capture_output=True, text=True, timeout=5)
@@ -16539,8 +16539,8 @@ assert p.returncode == 0 and p.stdout.strip() == "fifo_err", f"unexpected fifo m
     PASS=$((PASS + 1))
 fi
 
-# (h) Astra PR #129 Round 6 regression: outbound Geisha String -> C const char* preserves NULL for zero-initialized Option String slots across extern arg, pub extern return, and --no-main --export return (normal & -g)
-cat > "$TMP_DIR/t69_null_str_cabi.gsa" << 'EOF'
+# (h) Astra PR #129 Round 6 regression: outbound Sidra String -> C const char* preserves NULL for zero-initialized Option String slots across extern arg, pub extern return, and --no-main --export return (normal & -g)
+cat > "$TMP_DIR/t69_null_str_cabi.sdr" << 'EOF'
 use std.option.{Option, Some, None}
 extern "t69_c_is_null" def cIsNull(s: String): Int
 def getNullStr(): String = {
@@ -16562,7 +16562,7 @@ cat > "$TMP_DIR/t69_null_str_host.c" << 'EOF'
 #include <stdio.h>
 #include <string.h>
 
-extern void __geisha_init(void);
+extern void __sidra_init(void);
 extern const char *t69_gs_ext_null(void);
 extern const char *t69_gs_ext_ok(void);
 extern const char *exp_null(void *fvs);
@@ -16575,7 +16575,7 @@ int64_t t69_c_is_null(const char *s) {
 }
 
 int main(void) {
-    __geisha_init();
+    __sidra_init();
     int p1 = (int)exp_pass_null(NULL);
     int p2 = (t69_gs_ext_null() == NULL) ? 1 : 0;
     int p3 = (exp_null(NULL) == NULL) ? 1 : 0;
@@ -16588,21 +16588,21 @@ int main(void) {
     return 0;
 }
 EOF
-"$GEISHA_BIN" --no-main --runtime "$GEISHA_RUNTIME" \
+"$SIDRA_BIN" --no-main --runtime "$SIDRA_RUNTIME" \
     --export exp_null --export exp_ok --export exp_pass_null --export exp_pass_ok \
-    -o "$TMP_DIR/libt69_null_cabi.a" "$TMP_DIR/t69_null_str_cabi.gsa"
+    -o "$TMP_DIR/libt69_null_cabi.a" "$TMP_DIR/t69_null_str_cabi.sdr"
 "$CC" $HOST_CC_TARGET -O2 $HOST_CC_PTHREAD \
     "$TMP_DIR/t69_null_str_host.c" "$TMP_DIR/libt69_null_cabi.a" $HOST_CC_LIBS -o "$TMP_DIR/t69_null_cabi$EXE_EXT"
 assert_eq "stage3_null_str_cabi_outbound" "111|011" "$("$TMP_DIR/t69_null_cabi$EXE_EXT")"
-"$GEISHA_BIN" -g --no-main --runtime "$GEISHA_RUNTIME" \
+"$SIDRA_BIN" -g --no-main --runtime "$SIDRA_RUNTIME" \
     --export exp_null --export exp_ok --export exp_pass_null --export exp_pass_ok \
-    -o "$TMP_DIR/libt69_null_cabi_g.a" "$TMP_DIR/t69_null_str_cabi.gsa"
+    -o "$TMP_DIR/libt69_null_cabi_g.a" "$TMP_DIR/t69_null_str_cabi.sdr"
 "$CC" $HOST_CC_TARGET -O2 $HOST_CC_PTHREAD \
     "$TMP_DIR/t69_null_str_host.c" "$TMP_DIR/libt69_null_cabi_g.a" $HOST_CC_LIBS -o "$TMP_DIR/t69_null_cabi_g$EXE_EXT"
 assert_eq "stage3_null_str_cabi_outbound_dbg" "111|011" "$("$TMP_DIR/t69_null_cabi_g$EXE_EXT")"
 
-# (i) Astra PR #129 Round 7 regression: @__geisha_main must be `noinline` so stack-promoted locals stay strictly below @main's GC %anchor across multi-CGU -O2 builds
-cat > "$TMP_DIR/t70_main_anchor_gc.gsa" << 'EOF'
+# (i) Astra PR #129 Round 7 regression: @__sidra_main must be `noinline` so stack-promoted locals stay strictly below @main's GC %anchor across multi-CGU -O2 builds
+cat > "$TMP_DIR/t70_main_anchor_gc.sdr" << 'EOF'
 use std.option.{Option, Some, None}
 use std.str.intToStr
 use std.map.{Map, mapNew, mapInsert, mapGet, mapRemove, mapLen}
@@ -16642,11 +16642,11 @@ def main(): Void = {
     printLn(intToStr(@bad) + "|" + intToStr(@recBad) + "|" + intToStr(mapLen(m)))
 }
 EOF
-"$GEISHA_BIN" --no-cache -O2 --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/t70_main_anchor_gc$EXE_EXT" "$TMP_DIR/t70_main_anchor_gc.gsa"
+"$SIDRA_BIN" --no-cache -O2 --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/t70_main_anchor_gc$EXE_EXT" "$TMP_DIR/t70_main_anchor_gc.sdr"
 assert_eq "stage3_main_stack_anchor_noinline_gc" "0|0|192" "$("$TMP_DIR/t70_main_anchor_gc$EXE_EXT")"
-"$GEISHA_BIN" -e -o "$TMP_DIR/t70_main_anchor_gc.ll" "$TMP_DIR/t70_main_anchor_gc.gsa"
-if ! grep -q "define internal void @__geisha_main() noinline nounwind" "$TMP_DIR/t70_main_anchor_gc.ll"; then
-    echo "FAIL [stage3_main_noinline_ir]: expected @__geisha_main to carry noinline attribute" >&2
+"$SIDRA_BIN" -e -o "$TMP_DIR/t70_main_anchor_gc.ll" "$TMP_DIR/t70_main_anchor_gc.sdr"
+if ! grep -q "define internal void @__sidra_main() noinline nounwind" "$TMP_DIR/t70_main_anchor_gc.ll"; then
+    echo "FAIL [stage3_main_noinline_ir]: expected @__sidra_main to carry noinline attribute" >&2
     exit 1
 fi
 PASS=$((PASS + 1))

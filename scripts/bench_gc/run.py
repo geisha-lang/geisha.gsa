@@ -7,7 +7,7 @@ import sys
 import time
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
-WORKLOAD = os.path.join(os.path.dirname(__file__), "workload.gsa")
+WORKLOAD = os.path.join(os.path.dirname(__file__), "workload.sdr")
 BIN = os.path.join(ROOT, "build", "bench_gc_bin")
 
 SCENARIOS = [
@@ -19,9 +19,9 @@ SCENARIOS = [
 ]
 
 
-def build(geisha_bin: str):
-    rt_lib = os.path.join(ROOT, "build", "libgeisha_runtime.a")
-    cmd = [geisha_bin, "--no-cache", "-O2", "--runtime", rt_lib, "-o", BIN, WORKLOAD]
+def build(sidra_bin: str):
+    rt_lib = os.path.join(ROOT, "build", "libsidra_runtime.a")
+    cmd = [sidra_bin, "--no-cache", "-O2", "--runtime", rt_lib, "-o", BIN, WORKLOAD]
     res = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True)
     if res.returncode != 0:
         print("Build failed:", res.stderr, res.stdout, file=sys.stderr)
@@ -59,13 +59,13 @@ def run_once(scenario_id: int, count: int):
 
 def main():
     exe = ".exe" if sys.platform == "win32" else ""
-    default_bin = os.path.join(ROOT, "build", f"geisha2{exe}")
+    default_bin = os.path.join(ROOT, "build", f"sidra2{exe}")
     if not os.path.exists(default_bin):
-        default_bin = os.path.expanduser(f"~/.geisha/bin/geisha{exe}")
-    geisha_bin = sys.argv[1] if len(sys.argv) > 1 else default_bin
+        default_bin = os.path.expanduser(f"~/.sidra/bin/sidra{exe}")
+    sidra_bin = sys.argv[1] if len(sys.argv) > 1 else default_bin
     repeats = int(sys.argv[2]) if len(sys.argv) > 2 else 3
-    print(f"Compiler: {geisha_bin}")
-    build(geisha_bin)
+    print(f"Compiler: {sidra_bin}")
+    build(sidra_bin)
     print(f"{'Scenario':<24} {'Wall(ms)':>10} {'MaxRSS(MB)':>12} {'Footprint(MB)':>14} {'Out':>14}")
     print("-" * 78)
     for sid, name, count in SCENARIOS:

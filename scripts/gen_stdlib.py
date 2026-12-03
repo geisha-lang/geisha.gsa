@@ -1,49 +1,49 @@
 #!/usr/bin/env python3
-"""Generate src/stdlib_bundle.gsa and src/guide_bundle.gsa from stdlib/ and AGENT_GUIDE.md."""
+"""Generate src/stdlib_bundle.sdr and src/guide_bundle.sdr from stdlib/ and AGENT_GUIDE.md."""
 
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 STDLIB_DIR = ROOT / "stdlib"
-STDLIB_OUT = ROOT / "src" / "stdlib_bundle.gsa"
+STDLIB_OUT = ROOT / "src" / "stdlib_bundle.sdr"
 GUIDE_MD = ROOT / "AGENT_GUIDE.md"
-GUIDE_OUT = ROOT / "src" / "guide_bundle.gsa"
+GUIDE_OUT = ROOT / "src" / "guide_bundle.sdr"
 
 MODULES = [
-    ("std.option", "std/option.gsa"),
-    ("std.result", "std/result.gsa"),
-    ("std.list", "std/list.gsa"),
-    ("std.control", "std/control.gsa"),
-    ("std.bits", "std/bits.gsa"),
-    ("std.simd", "std/simd.gsa"),
-    ("std.path", "std/path.gsa"),
-    ("std.char", "std/char.gsa"),
-    ("std.bytes", "std/bytes.gsa"),
-    ("std.buf", "std/buf.gsa"),
-    ("std.str", "std/str.gsa"),
-    ("std.show", "std/show.gsa"),
-    ("std.len", "std/len.gsa"),
-    ("std.vec", "std/vec.gsa"),
-    ("std.hash", "std/hash.gsa"),
-    ("std.map", "std/map.gsa"),
-    ("std.sync", "std/sync.gsa"),
-    ("std.task", "std/task.gsa"),
-    ("std.actor", "std/actor.gsa"),
-    ("std.rand", "std/rand.gsa"),
-    ("std.math", "std/math.gsa"),
-    ("std.generic", "std/generic.gsa"),
-    ("std.codec", "std/codec.gsa"),
-    ("std.sha256", "std/sha256.gsa"),
-    ("std.bench", "std/bench.gsa"),
-    ("sys.io", "sys/io.gsa"),
-    ("sys.fs", "sys/fs.gsa"),
-    ("sys.env", "sys/env.gsa"),
-    ("sys.proc", "sys/proc.gsa"),
-    ("sys.time", "sys/time.gsa"),
-    ("sys.net", "sys/net.gsa"),
-    ("sys.ffi", "sys/ffi.gsa"),
-    ("sys.gc", "sys/gc.gsa"),
-    ("sys.objc", "sys/objc.gsa"),
+    ("std.option", "std/option.sdr"),
+    ("std.result", "std/result.sdr"),
+    ("std.list", "std/list.sdr"),
+    ("std.control", "std/control.sdr"),
+    ("std.bits", "std/bits.sdr"),
+    ("std.simd", "std/simd.sdr"),
+    ("std.path", "std/path.sdr"),
+    ("std.char", "std/char.sdr"),
+    ("std.bytes", "std/bytes.sdr"),
+    ("std.buf", "std/buf.sdr"),
+    ("std.str", "std/str.sdr"),
+    ("std.show", "std/show.sdr"),
+    ("std.len", "std/len.sdr"),
+    ("std.vec", "std/vec.sdr"),
+    ("std.hash", "std/hash.sdr"),
+    ("std.map", "std/map.sdr"),
+    ("std.sync", "std/sync.sdr"),
+    ("std.task", "std/task.sdr"),
+    ("std.actor", "std/actor.sdr"),
+    ("std.rand", "std/rand.sdr"),
+    ("std.math", "std/math.sdr"),
+    ("std.generic", "std/generic.sdr"),
+    ("std.codec", "std/codec.sdr"),
+    ("std.sha256", "std/sha256.sdr"),
+    ("std.bench", "std/bench.sdr"),
+    ("sys.io", "sys/io.sdr"),
+    ("sys.fs", "sys/fs.sdr"),
+    ("sys.env", "sys/env.sdr"),
+    ("sys.proc", "sys/proc.sdr"),
+    ("sys.time", "sys/time.sdr"),
+    ("sys.net", "sys/net.sdr"),
+    ("sys.ffi", "sys/ffi.sdr"),
+    ("sys.gc", "sys/gc.sdr"),
+    ("sys.objc", "sys/objc.sdr"),
 ]
 
 

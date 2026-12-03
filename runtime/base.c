@@ -1,4 +1,4 @@
-#include "include/gsvalue.h"
+#include "include/sdrvalue.h"
 #include "include/gc.h"
 
 #include <inttypes.h>
@@ -17,7 +17,7 @@ void printLn(const char *s, void *fv)
     fflush(stdout);
 }
 
-void gs_print_ln(const void *s, void *fv)
+void sdr_print_ln(const void *s, void *fv)
 {
     (void)fv;
     if (s != NULL) {
@@ -59,7 +59,7 @@ void putF32(const float f, void *fv)
     fflush(stdout);
 }
 
-int32_t gs_fmt_f64(double f, char *buf, int32_t cap)
+int32_t sdr_fmt_f64(double f, char *buf, int32_t cap)
 {
     if (buf == NULL || cap <= 0) return 0;
     uint64_t bits = 0;
@@ -112,7 +112,7 @@ int32_t gs_fmt_f64(double f, char *buf, int32_t cap)
     return out_n;
 }
 
-int32_t gs_str_cmp(const char *a, const char *b)
+int32_t sdr_str_cmp(const char *a, const char *b)
 {
     if (a == b) return 0;
     if (a == NULL) return -1;
@@ -121,7 +121,7 @@ int32_t gs_str_cmp(const char *a, const char *b)
     return (r < 0) ? -1 : (r > 0 ? 1 : 0);
 }
 
-int32_t gs_str_cmp_len(const void *a, const void *b)
+int32_t sdr_str_cmp_len(const void *a, const void *b)
 {
     if (a == b) return 0;
     if (a == NULL) return -1;
@@ -140,26 +140,26 @@ int32_t gs_str_cmp_len(const void *a, const void *b)
     return (la < lb) ? -1 : (la > lb ? 1 : 0);
 }
 
-void gs_match_fail(void)
+void sdr_match_fail(void)
 {
     fprintf(stderr, "Runtime error: non-exhaustive pattern match failed\n");
     abort();
 }
 
-void gs_bounds_fail64(int64_t idx, int64_t len)
+void sdr_bounds_fail64(int64_t idx, int64_t len)
 {
     fprintf(stderr, "Runtime error: array index %lld out of bounds (length %lld)\n",
             (long long)idx, (long long)len);
     abort();
 }
 
-void gs_div_zero_fail(void)
+void sdr_div_zero_fail(void)
 {
     fprintf(stderr, "Runtime error: integer division or remainder by zero\n");
     abort();
 }
 
-static void gs_write_len_str_stderr(const char *prefix, const void *msg, const char *fallback)
+static void sdr_write_len_str_stderr(const char *prefix, const void *msg, const char *fallback)
 {
     fputs(prefix, stderr);
     if (msg != NULL) {
@@ -175,31 +175,31 @@ static void gs_write_len_str_stderr(const char *prefix, const void *msg, const c
     fflush(stderr);
 }
 
-void gs_contract_fail(const char *msg)
+void sdr_contract_fail(const char *msg)
 {
     fprintf(stderr, "Contract error: %s\n", msg ? msg : "assertion failed");
     abort();
 }
 
-void gs_contract_fail_len(const void *msg)
+void sdr_contract_fail_len(const void *msg)
 {
-    gs_write_len_str_stderr("Contract error: ", msg, "assertion failed");
+    sdr_write_len_str_stderr("Contract error: ", msg, "assertion failed");
     abort();
 }
 
-void gs_panic(const char *msg)
+void sdr_panic(const char *msg)
 {
     fprintf(stderr, "Panic: %s\n", msg ? msg : "explicit panic");
     abort();
 }
 
-void gs_panic_len(const void *msg)
+void sdr_panic_len(const void *msg)
 {
-    gs_write_len_str_stderr("Panic: ", msg, "explicit panic");
+    sdr_write_len_str_stderr("Panic: ", msg, "explicit panic");
     abort();
 }
 
-void *gs_ptr_from_int(int64_t addr)
+void *sdr_ptr_from_int(int64_t addr)
 {
     if (addr == 0)
         return NULL;
@@ -210,12 +210,12 @@ void *gs_ptr_from_int(int64_t addr)
     return (void *)(uintptr_t)addr;
 }
 
-void gs_main_report_err(const char *msg)
+void sdr_main_report_err(const char *msg)
 {
     fprintf(stderr, "error: %s\n", msg ? msg : "main returned Err");
 }
 
-void gs_main_report_err_len(const void *msg)
+void sdr_main_report_err_len(const void *msg)
 {
-    gs_write_len_str_stderr("error: ", msg, "main returned Err");
+    sdr_write_len_str_stderr("error: ", msg, "main returned Err");
 }

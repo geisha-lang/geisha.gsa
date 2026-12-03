@@ -64,8 +64,8 @@ static void run_expect_wb_violation(const char *label, const char *expected_subs
         dup2(pipefd[1], STDERR_FILENO);
         close(pipefd[1]);
         volatile int stack_anchor = 0;
-        setenv("GEISHA_GC_VERIFY_WB", "1", 1);
-        setenv("GEISHA_GC_STRESS", "0", 1);
+        setenv("SIDRA_GC_VERIFY_WB", "1", 1);
+        setenv("SIDRA_GC_STRESS", "0", 1);
         gc_init_with_stack(4096, (void *)&stack_anchor);
         gc_enable_generational();
         fn((void *)&stack_anchor);
@@ -155,7 +155,7 @@ static void violate_typedesc_array_large(void *stack)
 
 static void violate_scoped_ptr_array(void *stack)
 {
-    uint64_t *arr = (uint64_t *)gs_scoped_ptr_alloc(4, sizeof(void *), NULL, 1);
+    uint64_t *arr = (uint64_t *)sdr_scoped_ptr_alloc(4, sizeof(void *), NULL, 1);
     gc_collect_major(); /* Mark scoped_ptr_array Old & clean */
 
     void *young = gc_alloc_atomic(32);
@@ -166,10 +166,10 @@ static void violate_scoped_ptr_array(void *stack)
 
 static void violate_scanned_region_prefix(void *stack)
 {
-    gs_scanned_region_t reg;
-    gs_region_scanned_enter(&reg);
+    sdr_scanned_region_t reg;
+    sdr_region_scanned_enter(&reg);
     /* 2 words, mask = bit 1 (word 1 is a GC pointer) */
-    uint64_t *node = (uint64_t *)gs_region_scanned_alloc(&reg, (UINT64_C(2) << 8) | 2u);
+    uint64_t *node = (uint64_t *)sdr_region_scanned_alloc(&reg, (UINT64_C(2) << 8) | 2u);
     node[0] = 1;
     node[1] = 0;
     gc_collect_major(); /* Advances scanned_used past node */
@@ -178,7 +178,7 @@ static void violate_scanned_region_prefix(void *stack)
     /* Mutating an already-scanned region node violates scanned-region immutability */
     node[1] = (uintptr_t)young;
     trigger_minor_with_owner_idle(stack);
-    gs_region_scanned_release(&reg);
+    sdr_region_scanned_release(&reg);
 }
 
 static void violate_stale_remembered_bit(void *stack)
@@ -213,9 +213,9 @@ static void test_orphan_remset_and_live_nursery_poison(void)
     assert(pid >= 0);
     if (pid == 0) {
         volatile int stack_anchor = 0;
-        setenv("GEISHA_GC_VERIFY_WB", "1", 1);
-        setenv("GEISHA_GC_POISON", "1", 1);
-        setenv("GEISHA_GC_STRESS", "0", 1);
+        setenv("SIDRA_GC_VERIFY_WB", "1", 1);
+        setenv("SIDRA_GC_POISON", "1", 1);
+        setenv("SIDRA_GC_STRESS", "0", 1);
         gc_init_with_stack(4096, (void *)&stack_anchor);
         gc_enable_generational();
 
@@ -311,9 +311,9 @@ static void test_interior_pointer_stack_roots(void)
     assert(pid >= 0);
     if (pid == 0) {
         volatile int stack_anchor = 0;
-        setenv("GEISHA_GC_POISON", "1", 1);
-        setenv("GEISHA_GC_VERIFY_WB", "1", 1);
-        setenv("GEISHA_GC_STRESS", "0", 1);
+        setenv("SIDRA_GC_POISON", "1", 1);
+        setenv("SIDRA_GC_VERIFY_WB", "1", 1);
+        setenv("SIDRA_GC_STRESS", "0", 1);
         gc_init_with_stack(4096, (void *)&stack_anchor);
         gc_enable_generational();
 
@@ -350,10 +350,10 @@ static void test_positive_stress_and_poison(void)
     assert(pid >= 0);
     if (pid == 0) {
         volatile int stack_anchor = 0;
-        setenv("GEISHA_GC_STRESS", "1", 1);
-        setenv("GEISHA_GC_STRESS_MAJOR", "4", 1);
-        setenv("GEISHA_GC_VERIFY_WB", "1", 1);
-        setenv("GEISHA_GC_POISON", "1", 1);
+        setenv("SIDRA_GC_STRESS", "1", 1);
+        setenv("SIDRA_GC_STRESS_MAJOR", "4", 1);
+        setenv("SIDRA_GC_VERIFY_WB", "1", 1);
+        setenv("SIDRA_GC_POISON", "1", 1);
         gc_init_with_stack(4096, (void *)&stack_anchor);
         gc_enable_generational();
 
@@ -455,12 +455,12 @@ static void test_incremental_mark_mutations_and_poison(void)
     assert(pid >= 0);
     if (pid == 0) {
         volatile int stack_anchor = 0;
-        setenv("GEISHA_GC_INC_MARK_MIN_BYTES", "1", 1);
-        setenv("GEISHA_GC_INC_SLICE_OBJECTS", "32", 1);
-        setenv("GEISHA_GC_INC_SLICE_US", "0", 1);
-        setenv("GEISHA_GC_POISON", "1", 1);
-        setenv("GEISHA_GC_VERIFY_WB", "1", 1);
-        setenv("GEISHA_GC_STRESS", "0", 1);
+        setenv("SIDRA_GC_INC_MARK_MIN_BYTES", "1", 1);
+        setenv("SIDRA_GC_INC_SLICE_OBJECTS", "32", 1);
+        setenv("SIDRA_GC_INC_SLICE_US", "0", 1);
+        setenv("SIDRA_GC_POISON", "1", 1);
+        setenv("SIDRA_GC_VERIFY_WB", "1", 1);
+        setenv("SIDRA_GC_STRESS", "0", 1);
         gc_init_with_stack(8192, (void *)&stack_anchor);
         gc_enable_generational();
         gc_set_thresholds(64u * 1024u, 256u * 1024u);
@@ -577,11 +577,11 @@ static void test_incremental_mark_force_major_and_cleanup(void)
     assert(pid >= 0);
     if (pid == 0) {
         volatile int stack_anchor = 0;
-        setenv("GEISHA_GC_INC_MARK_MIN_BYTES", "1", 1);
-        setenv("GEISHA_GC_INC_SLICE_OBJECTS", "16", 1);
-        setenv("GEISHA_GC_INC_SLICE_US", "0", 1);
-        setenv("GEISHA_GC_POISON", "1", 1);
-        setenv("GEISHA_GC_STRESS", "0", 1);
+        setenv("SIDRA_GC_INC_MARK_MIN_BYTES", "1", 1);
+        setenv("SIDRA_GC_INC_SLICE_OBJECTS", "16", 1);
+        setenv("SIDRA_GC_INC_SLICE_US", "0", 1);
+        setenv("SIDRA_GC_POISON", "1", 1);
+        setenv("SIDRA_GC_STRESS", "0", 1);
         gc_init_with_stack(8192, (void *)&stack_anchor);
         gc_enable_generational();
         gc_set_thresholds(64u * 1024u, 256u * 1024u);
@@ -665,8 +665,8 @@ static void test_exact_heap_live_bytes_after_major_and_trim(void)
     assert(pid >= 0);
     if (pid == 0) {
         volatile int stack_anchor = 0;
-        setenv("GEISHA_GC_POISON", "0", 1);
-        setenv("GEISHA_GC_STRESS", "0", 1);
+        setenv("SIDRA_GC_POISON", "0", 1);
+        setenv("SIDRA_GC_STRESS", "0", 1);
         gc_init_with_stack(8192, (void *)&stack_anchor);
         gc_enable_generational();
         gc_set_thresholds(64u * 1024u, 256u * 1024u);
@@ -752,11 +752,11 @@ static void test_trim_cleanup_starts_incremental_slice(void)
     assert(pid >= 0);
     if (pid == 0) {
         volatile int stack_anchor = 0;
-        setenv("GEISHA_GC_POISON", "0", 1);
-        setenv("GEISHA_GC_STRESS", "0", 1);
-        setenv("GEISHA_GC_INC_MARK_MIN_BYTES", "1", 1);
-        setenv("GEISHA_GC_INC_SLICE_OBJECTS", "16", 1);
-        setenv("GEISHA_GC_INC_SLICE_US", "0", 1);
+        setenv("SIDRA_GC_POISON", "0", 1);
+        setenv("SIDRA_GC_STRESS", "0", 1);
+        setenv("SIDRA_GC_INC_MARK_MIN_BYTES", "1", 1);
+        setenv("SIDRA_GC_INC_SLICE_OBJECTS", "16", 1);
+        setenv("SIDRA_GC_INC_SLICE_US", "0", 1);
         gc_init_with_stack(8192, (void *)&stack_anchor);
         gc_enable_generational();
         gc_set_thresholds(64u * 1024u, 256u * 1024u);
@@ -1183,9 +1183,9 @@ static void test_typedesc_array_exact_scan_and_cards(void)
     assert(pid >= 0);
     if (pid == 0) {
         volatile int stack_anchor = 0;
-        setenv("GEISHA_GC_POISON", "1", 1);
-        setenv("GEISHA_GC_VERIFY_WB", "1", 1);
-        setenv("GEISHA_GC_STRESS", "0", 1);
+        setenv("SIDRA_GC_POISON", "1", 1);
+        setenv("SIDRA_GC_VERIFY_WB", "1", 1);
+        setenv("SIDRA_GC_STRESS", "0", 1);
         gc_init_with_stack(8192, (void *)&stack_anchor);
         gc_enable_generational();
 
