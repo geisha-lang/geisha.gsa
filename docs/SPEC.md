@@ -231,7 +231,7 @@ pub concept Greet a {
 
 ### 6.2 Built-in Operator Concepts
 Binary/unary operators desugar to open Concepts, allowing user types to overload them:
-- Arithmetic: `Add` (`+`), `Sub` (`-`), `Mul` (`*`), `Div` (`/`), `Rem` (`%`), `Neg` (`neg`)
+- Arithmetic: single-parameter `Add a` (`+`), `Sub a` (`-`), `Mul a` (`*`), `Div a` (`/`), `Rem a` (`%`), `Neg a` (`neg`)
 - Bitwise: `BitAnd` (`&`), `BitOr` (`|`), `BitXor` (`^`), `BitNot` (`~`), `Shl` (`<<`), `Shr` (`>>`), `Ushr` (`>>>`)
 - Comparison: `Eq` (`eq`), `Ord` (`compare`)
 - Concurrency: `Send a`, `SendIf m a`
@@ -296,7 +296,7 @@ Escaping heap objects are managed by `runtime/runtime/gc_bitmap.c`:
 ### 9.3 Scoped Regions (`ForeignPtr`, `ScopedPtr`)
 - `Ptr` is strictly non-null (`ptrNull`/`ptrIsNull` do not exist); nullable C pointers use `Option Ptr` with a zero-cost null-pointer niche (`None` = C `NULL`, `Some(p)` = non-null `Ptr`), and integer-to-pointer conversion uses `sys.ffi.ptrFromInt(addr: Int64): Option Ptr`.
 - `ForeignPtr` wraps an unmanaged C allocation (`sys.ffi.foreignAlloc`, `sys.ffi.foreignNew`) tracked by GC finalizers and external-memory pressure, or an unowned foreign view without a finalizer (`sys.ffi.foreignBorrowed`).
-- `sys.ffi.withForeign(fp, p -> ...)` borrows a `ScopedPtr` while keeping `fp` alive across the callback.
+- `sys.ffi.withForeign(fp, p -> ...)` borrows a `ScopedPtr` while keeping `fp` alive across the callback; `sys.ffi.RawPtr` unifies memory reads/writes/offsets/copies across both `Ptr` and `ScopedPtr` (`readF32Le` / `writeF32Le` use `Float32`).
 - `sys.ffi.withStack(bytes, p -> ...)` allocates stack-scoped scratch memory.
 - The compiler's `NoScoped` constraint forbids `ScopedPtr` or `$Scoped` closures from escaping their callback or being stored in `Cell`/`MutArray`.
 

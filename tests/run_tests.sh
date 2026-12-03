@@ -1599,30 +1599,27 @@ data Vec2 {
     MkVec2 { x: Float, y: Float },
 }
 
-instance Add Vec2 Vec2 Vec2 {
+instance Add Vec2 {
     def (+)(a: Vec2, b: Vec2): Vec2 = MkVec2 { x: a.x + b.x, y: a.y + b.y }
 }
 
-instance Add Vec2 Float Vec2 {
-    def (+)(a: Vec2, s: Float): Vec2 = MkVec2 { x: a.x + s, y: a.y + s }
+concept Scale a b c | a b -> c {
+    def scale(x: a, y: b): c
 }
 
-instance Add Float Vec2 Vec2 {
-    def (+)(s: Float, a: Vec2): Vec2 = MkVec2 { x: s + a.x, y: s + a.y }
+instance Scale Float Vec2 Vec2 {
+    def scale(s: Float, a: Vec2): Vec2 = MkVec2 { x: s * a.x, y: s * a.y }
 }
 
-instance Mul Float Vec2 Vec2 {
-    def (*)(s: Float, a: Vec2): Vec2 = MkVec2 { x: s * a.x, y: s * a.y }
-}
-
-instance Mul Vec2 Float Vec2 {
-    def (*)(a: Vec2, s: Float): Vec2 = MkVec2 { x: a.x * s, y: a.y * s }
+instance Scale Vec2 Float Vec2 {
+    def scale(a: Vec2, s: Float): Vec2 = MkVec2 { x: a.x * s, y: a.y * s }
 }
 
 def main(): Void = {
     let v = MkVec2 { x: 2.0, y: 3.0 };
-    let r = (2.0 * v + 1.0) + (v * 3.0);
-    // 2.0*(2,3)+1 = (5,7); v*3 = (6,9); sum = (11, 16)
+    let one = MkVec2 { x: 1.0, y: 1.0 };
+    let r = (scale(2.0, v) + one) + scale(v, 3.0);
+    // 2.0*(2,3)+(1,1) = (5,7); v*3 = (6,9); sum = (11, 16)
     printLn(intToStr(floatToInt(r.x)) + "|" + intToStr(floatToInt(r.y)))
 }
 EOF
@@ -8396,27 +8393,27 @@ def scanQuoteOrSlash16(s: String, n: Int): Int = {
 }
 
 def main(): Void = {
-    // 1. Mixed scalar broadcast, masks, select, saturating add/sub, widen/reduceAddWide
+    // 1. Explicit splat arithmetic, masks, select, saturating add/sub, widen/reduceAddWide
     let seq: U8x16 = iota();
-    let v1 = 2 * seq + 10;
+    let v1 = splat(2) * seq + splat(10);
     let m1 = (v1 >=~ 20) & (v1 <~ 30);
     let blended = select(m1, v1 +| splat(240), v1 -| splat(15));
     let sumWide: Int = reduceAdd(widenLo(blended) + widenHi(blended));
     let rw16: Int = reduceAddWide(seq);
 
-    // 2. Float32x8 & Float64x4 arithmetic, scalar broadcast, FMA, dot, round
+    // 2. Float32x8 & Float64x4 arithmetic, explicit splat, FMA, dot, round
     let f8: F32x8 = iota();
-    let fScaled = 0.5 * f8 + 1.0;
+    let fScaled = splat(0.5f32) * f8 + splat(1.0f32);
     let fFma = simdFma(fScaled, splat(floatToF32(2.0)), splat(floatToF32(-1.0)));
     let dot8 = simdDot(fFma, splat(floatToF32(1.0)));
     let d4: F64x4 = replace(replace(iota(), 0, -2.5), 3, 3.5);
     let dSum = reduceAdd(simdFloor(d4) + simdCeil(simdAbs(d4)) + simdRound(splat(1.5)));
 
     // 3. Permutations, halves, narrowSat, castSimd, bitcastSimd, rotl/rotr
-    let rev4: I32x4 = reverseLanes(iota() + 1);
+    let rev4: I32x4 = reverseLanes(iota() + splat(1));
     let casted: F32x4 = castSimd(rev4);
-    let back4: I32x4 = castSimd(casted * 2.0);
-    let (lo16, hi16) = splitHalves(concatHalves(seq, seq + 100));
+    let back4: I32x4 = castSimd(casted * splat(2.0f32));
+    let (lo16, hi16) = splitHalves(concatHalves(seq, seq + splat(100)));
     let wideLo: I16x8 = splat(-200);
     let wideHi: I16x8 = splat(300);
     let satNarrow: I8x16 = narrowSat(wideLo, wideHi);
@@ -8478,14 +8475,14 @@ def main(): Void = {
     let p3 = scanQuoteOrSlash16(s3, strLen(s3));
 
     // 6. Heap / Tuple / Boxed Option / Closure / parTabulate integration
-    let optVec: Option (U8x32, String) = Some((concatHalves(seq, seq + 16), "ok"));
+    let optVec: Option (U8x32, String) = Some((concatHalves(seq, seq + splat(16)), "ok"));
     let heapCheck = match optVec {
         Some((uv, tag)) -> extract(uv, 31) + strLen(tag),
         None -> 0,
     };
     let captured: U8x16 = splat(7);
     let parArr = parTabulate(8, (idx) -> {
-        let v: U8x16 = captured + idx;
+        let v: U8x16 = captured + splat(idx);
         (v, idx)
     });
     let (pv7, pi7) = immArrayGet(parArr, 7);
@@ -14146,9 +14143,9 @@ PASS=$((PASS + 1))
 cat > "$TMP_DIR/t65_canonical_apis.sdr" << 'EOF'
 use std.str.intToStr
 use sys.ffi.{
-    allocBytes, setByte, byteAt, readI8, writeU16Le, readU16Le, writeI64Le, readI64Le,
-    writeF32LeF32, readF32LeF32, copyBytes, copyFromStr, sliceToString,
-    withStack, scopedWriteI32Le, scopedReadI32Le, fnPtrTyped, fnPtrRaw
+    allocBytes, setByte, byteAt, readI8, writeU16Le, readU16Le, writeI32Le, readI32Le,
+    writeI64Le, readI64Le, writeF32Le, readF32Le, copyBytes, copyFromStr, sliceToString,
+    withStack, fnPtrTyped, fnPtrRaw
 }
 use sys.gc.{pin, deref, unpin}
 use sys.io.writeChar
@@ -14163,16 +14160,16 @@ def main(): Void = {
     let u16v = readU16Le(a, 2);
     writeI64Le(a, 8, 1234567890123);
     let i64v = readI64Le(a, 8);
-    writeF32LeF32(a, 16, 3.5f32);
-    let f32i = f32ToInt(readF32LeF32(a, 16) * 2.0f32);
+    writeF32Le(a, 16, 3.5f32);
+    let f32i = f32ToInt(readF32Le(a, 16) * 2.0f32);
     let b = allocBytes(8);
     copyFromStr(b, 0, "ok", 2);
     let c = allocBytes(8);
     copyBytes(c, 0, b, 0, 2);
     let s = sliceToString(c, 2);
     let sv = withStack(8, sp -> {
-        scopedWriteI32Le(sp, 0, 99);
-        scopedReadI32Le(sp, 0)
+        writeI32Le(sp, 0, 99);
+        readI32Le(sp, 0)
     });
     let h = pin(42);
     let hv = deref(h);
@@ -14440,7 +14437,7 @@ PASS=$((PASS + 1))
 # (c) Hidden arithmetic/bitwise method aliases (`def add` in `instance Add`) are rejected
 cat > "$TMP_DIR/t66_no_hidden_add_alias.sdr" << 'EOF'
 data Num { Num(Int) }
-instance Add Num Num Num {
+instance Add Num {
     def add(a, b) = match (a, b) { (Num(x), Num(y)) -> Num(x + y) }
 }
 def main(): Void = ()
@@ -14580,8 +14577,8 @@ if ! printf '%s' "$T66_DOC_GEN" | grep -q "instance (Eq a) => Eq (Box a)"; then
     echo "FAIL [stage2_doc_generic_parens]: expected 'instance (Eq a) => Eq (Box a)' in: $T66_DOC_GEN" >&2
     exit 1
 fi
-if ! printf '%s' "$T66_DOC_GEN" | grep -q "def label(_0: a): String"; then
-    echo "FAIL [stage2_doc_canonical_method]: expected 'def label(_0: a): String' in: $T66_DOC_GEN" >&2
+if ! printf '%s' "$T66_DOC_GEN" | grep -q "def label(x: a): String"; then
+    echo "FAIL [stage2_doc_canonical_method]: expected 'def label(x: a): String' in: $T66_DOC_GEN" >&2
     exit 1
 fi
 PASS=$((PASS + 1))
@@ -15150,18 +15147,18 @@ PASS=$((PASS + 1))
 
 cat > "$TMP_DIR/t66_impure_hetero_add.sdr" << 'EOF'
 def hits = cell 0
-instance Add Int Bool Bool { def (+)(n, b) = { hits <- @hits + 1; true } }
-def seven(x: Int): Int
+instance Add Bool { def (+)(a, b) = { hits <- @hits + 1; true } }
+def seven(x: Bool): Int
     requires x + true
 = 7
-def main(): Void = { let _ = seven(1); () }
+def main(): Void = { let _ = seven(true); () }
 EOF
 set +e
 T66_IHA_ERR="$("$SIDRA_BIN" check "$TMP_DIR/t66_impure_hetero_add.sdr" 2>&1)"
 T66_IHA_RC=$?
 set -e
 if [ "$T66_IHA_RC" -eq 0 ] || ! printf '%s' "$T66_IHA_ERR" | grep -q "Purity error"; then
-    echo "FAIL [stage2_impure_hetero_add]: expected Purity error for impure hetero Add Int Bool Bool, got rc=$T66_IHA_RC: $T66_IHA_ERR" >&2
+    echo "FAIL [stage2_impure_hetero_add]: expected Purity error for impure Add Bool, got rc=$T66_IHA_RC: $T66_IHA_ERR" >&2
     exit 1
 fi
 PASS=$((PASS + 1))
@@ -16237,7 +16234,7 @@ use std.result.{Ok, Err}
 use std.bytes.{bytesNew, bytesLen, bytesGet, bytesSet, bytesSlice, bytesFromString, bytesToString, bytesWithPtr}
 use std.buf.{bufNew, bufPushBytes, bufToBytes, bufWithScopedPtr}
 use sys.fs.{writeFileBytes, readFileBytes, withMmap, mmapLen, mmapByteAt, mmapReadBytes, mmapSliceToString}
-use sys.ffi.scopedByteAt
+use sys.ffi.byteAt
 
 def main(): Void = {
     let b = bytesNew(4);
@@ -16248,8 +16245,8 @@ def main(): Void = {
     let sb = bufNew();
     bufPushBytes(sb, b);
     let b2 = bufToBytes(sb);
-    let scopedSum = bufWithScopedPtr(sb, (p, n) -> scopedByteAt(p, 0) + scopedByteAt(p, 2) + n);
-    let bpSum = bytesWithPtr(b2, (p, n) -> scopedByteAt(p, 3) + n);
+    let scopedSum = bufWithScopedPtr(sb, (p, n) -> byteAt(p, 0) + byteAt(p, 2) + n);
+    let bpSum = bytesWithPtr(b2, (p, n) -> byteAt(p, 3) + n);
     let path = "stage3_bytes_test.bin";
     let _ = writeFileBytes(path, b2);
     let readOk = match readFileBytes(path) {
@@ -16649,6 +16646,192 @@ if ! grep -q "define internal void @__sidra_main() noinline nounwind" "$TMP_DIR/
     echo "FAIL [stage3_main_noinline_ir]: expected @__sidra_main to carry noinline attribute" >&2
     exit 1
 fi
+PASS=$((PASS + 1))
+
+# 71. Stage 5: `sys.ffi.RawPtr` unification (`Ptr`/`ScopedPtr`, `Float32` F32 ops) & 1-param `Add`/`Sub`/`Mul`/`Div` (no SIMD scalar broadcast)
+cat > "$TMP_DIR/t71_stage5_rawptr_pos.sdr" << 'EOF'
+use std.str.intToStr
+use sys.ffi.{
+    RawPtr, allocBytes, withStack, withForeign, foreignAlloc,
+    offset, byteAt, setByte, readI8, readU16Le, readI32Le, readU32Le,
+    readI64Le, readF32Le, readF64Le,
+    writeU16Le, writeI32Le, writeU32Le, writeI64Le, writeF32Le, writeF64Le,
+    copyBytes, copyFromStr
+}
+
+def (RawPtr p) => exerciseRawPtr(buf: p): String = {
+    setByte(buf, 0, 250);
+    let i8v = readI8(buf, 0);
+    writeU16Le(buf, 2, 51321);
+    let u16v = readU16Le(buf, 2);
+    writeI32Le(buf, 4, -5);
+    let i32v = readI32Le(buf, 4);
+    let u32v = readU32Le(buf, 4);
+    writeU32Le(buf, 8, 305419896);
+    let u32b = readU32Le(buf, 8);
+    writeI64Le(buf, 16, 1099511627775);
+    let i64v = readI64Le(buf, 16);
+    writeF32Le(buf, 24, 3.5f32);
+    let f32i = f32ToInt(readF32Le(buf, 24) * 2.0f32);
+    writeF64Le(buf, 32, 12.25);
+    let f64i = floatToInt(readF64Le(buf, 32) * 4.0);
+    let sub = offset(buf, 40);
+    copyFromStr(sub, 0, "Sidra!", 6);
+    copyBytes(buf, 48, buf, 40, 6);
+    let bSum = byteAt(buf, 48) + byteAt(buf, 53);
+    // Regression: NUL-containing binary string copy & >2^53 BigInt truncation in setByte/writeU16Le
+    let nulArr = arrayNew(3, 65);
+    arraySet(nulArr, 1, 0);
+    arraySet(nulArr, 2, 66);
+    let nulStr = strFromBytes(nulArr, 3);
+    copyFromStr(buf, 54, nulStr, 3);
+    // Regression: non-positive lengths are no-ops across all backends without corrupting target bytes
+    copyFromStr(buf, 54, "ZZZ", 0);
+    copyFromStr(buf, 54, "ZZZ", -1);
+    copyBytes(buf, 54, buf, 40, 0);
+    copyBytes(buf, 54, buf, 40, -1);
+    let nulEnd = byteAt(buf, 56);
+    let bigNeg = -9007199254740993;
+    setByte(buf, 57, bigNeg);
+    let loByte = byteAt(buf, 57);
+    writeU16Le(buf, 58, bigNeg);
+    let loU16 = readU16Le(buf, 58);
+    intToStr(i8v) + "," + intToStr(u16v) + "," + intToStr(i32v) + "," + intToStr(u32v) + ","
+        + intToStr(u32b) + "," + intToStr(i64v) + "," + intToStr(f32i) + "," + intToStr(f64i) + "," + intToStr(bSum)
+        + "," + intToStr(nulEnd) + "," + intToStr(loByte) + "," + intToStr(loU16)
+}
+
+def main(): Void = {
+    let raw = allocBytes(64);
+    let rPtr = exerciseRawPtr(raw);
+    let rStack = withStack(64, sp -> exerciseRawPtr(sp));
+    let fp = foreignAlloc(64);
+    let rForeign = withForeign(fp, sp -> exerciseRawPtr(sp));
+    printLn(if (rPtr == rStack && rPtr == rForeign) rPtr else "MISMATCH:" + rPtr + "|" + rStack + "|" + rForeign)
+}
+EOF
+T71_CHK="$("$SIDRA_BIN" check "$TMP_DIR/t71_stage5_rawptr_pos.sdr" 2>&1)"
+if printf '%s' "$T71_CHK" | grep -q "error\|warning"; then
+    echo "FAIL [stage5_rawptr_check]: unexpected diagnostic: $T71_CHK" >&2
+    exit 1
+fi
+T71_EXP="-6,51321,-5,4294967291,305419896,1099511627775,7,49,116,66,255,65535"
+"$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/t71_stage5_rawptr_pos$EXE_EXT" "$TMP_DIR/t71_stage5_rawptr_pos.sdr"
+assert_eq "stage5_rawptr_native" "$T71_EXP" "$("$TMP_DIR/t71_stage5_rawptr_pos$EXE_EXT")"
+if command -v node >/dev/null 2>&1; then
+    "$SIDRA_BIN" --target js -o "$TMP_DIR/t71_stage5_rawptr_pos.mjs" "$TMP_DIR/t71_stage5_rawptr_pos.sdr"
+    assert_eq "stage5_rawptr_js" "$T71_EXP" "$(node "$TMP_DIR/t71_stage5_rawptr_pos.mjs")"
+    "$SIDRA_BIN" --target wasm-gc -o "$TMP_DIR/t71_stage5_rawptr_pos_wgc.wasm" "$TMP_DIR/t71_stage5_rawptr_pos.sdr"
+    assert_eq "stage5_rawptr_wasmgc" "$T71_EXP" "$(node "$TMP_DIR/t71_stage5_rawptr_pos_wgc.mjs")"
+fi
+# Over-length copyFromStr must reject on Native, JS, and WasmGC for both Ptr and ScopedPtr (even with embedded NULs)
+for ov_kind in ptr scoped; do
+    if [ "$ov_kind" = "ptr" ]; then
+        cat > "$TMP_DIR/t71_copy_overlen_${ov_kind}.sdr" << 'EOF'
+use sys.ffi.{allocBytes, copyFromStr}
+def main(): Void = { let a = arrayNew(3, 65); arraySet(a, 1, 0); arraySet(a, 2, 66); let p = allocBytes(16); copyFromStr(p, 0, strFromBytes(a, 3), 4) }
+EOF
+    else
+        cat > "$TMP_DIR/t71_copy_overlen_${ov_kind}.sdr" << 'EOF'
+use sys.ffi.{withStack, copyFromStr}
+def main(): Void = { let a = arrayNew(3, 65); arraySet(a, 1, 0); arraySet(a, 2, 66); withStack(16, sp -> copyFromStr(sp, 0, strFromBytes(a, 3), 4)) }
+EOF
+    fi
+    "$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/t71_copy_overlen_${ov_kind}$EXE_EXT" "$TMP_DIR/t71_copy_overlen_${ov_kind}.sdr"
+    if "$TMP_DIR/t71_copy_overlen_${ov_kind}$EXE_EXT" >/dev/null 2>&1; then
+        echo "FAIL [stage5_copyFromStr_overlen_${ov_kind}_native]: expected panic on over-length copyFromStr" >&2
+        exit 1
+    fi
+    if command -v node >/dev/null 2>&1; then
+        "$SIDRA_BIN" --target js -o "$TMP_DIR/t71_copy_overlen_${ov_kind}.mjs" "$TMP_DIR/t71_copy_overlen_${ov_kind}.sdr"
+        if node "$TMP_DIR/t71_copy_overlen_${ov_kind}.mjs" >/dev/null 2>&1; then
+            echo "FAIL [stage5_copyFromStr_overlen_${ov_kind}_js]: expected panic on over-length copyFromStr" >&2
+            exit 1
+        fi
+        "$SIDRA_BIN" --target wasm-gc -o "$TMP_DIR/t71_copy_overlen_${ov_kind}_wgc.wasm" "$TMP_DIR/t71_copy_overlen_${ov_kind}.sdr"
+        if node "$TMP_DIR/t71_copy_overlen_${ov_kind}_wgc.mjs" >/dev/null 2>&1; then
+            echo "FAIL [stage5_copyFromStr_overlen_${ov_kind}_wasmgc]: expected panic on over-length copyFromStr" >&2
+            exit 1
+        fi
+    fi
+done
+echo "PASS [stage5_copyFromStr_overlen_all_backends]: over-length copyFromStr rejected on Native, JS, and WasmGC for Ptr and ScopedPtr"
+PASS=$((PASS + 1))
+
+# Negative checks: ScopedPtr escape via RawPtr.offset rejected; removed sys.ffi duplicates rejected;
+# SIMD scalar broadcast & 3-param Add/Sub/Mul/Div rejected.
+for s5_spec in \
+    "rawptr_escape_offset|use sys.ffi.{withStack, offset}
+def main(): Void = { let _ = withStack(8, sp -> offset(sp, 4)); () }" \
+    "removed_scopedReadI32Le|use sys.ffi.scopedReadI32Le
+def main(): Void = ()" \
+    "removed_readF32LeF32|use sys.ffi.readF32LeF32
+def main(): Void = ()" \
+    "simd_no_scalar_int|use std.simd.{U8x16, iota}
+def main(): Void = { let v: U8x16 = iota(); let _ = v + 1; () }" \
+    "simd_no_scalar_f32_f64|use std.simd.{F32x8, iota}
+def main(): Void = { let v: F32x8 = iota(); let _ = v + 1.0; () }" \
+    "add_arity_3_rejected|data Box(Int)
+instance Add Box Box Box { def (+)(a, b) = a }
+def main(): Void = ()" \
+    "internal_scopedPtrCopyFromStr|use sys.ffi.withStack
+def main(): Void = withStack(8, sp -> __scopedPtrCopyFromStr(sp, 0, \"ok\", 2))"; do
+    s5_name="${s5_spec%%|*}"
+    s5_src="${s5_spec#*|}"
+    printf '%s\n' "$s5_src" > "$TMP_DIR/t71_neg_${s5_name}.sdr"
+    if "$SIDRA_BIN" check "$TMP_DIR/t71_neg_${s5_name}.sdr" >/dev/null 2>&1; then
+        echo "FAIL [stage5_neg_${s5_name}]: expected compile failure" >&2
+        exit 1
+    fi
+done
+echo "PASS [stage5_neg_checks]: all 7 Stage 5 RawPtr/SIMD/1-param-Add/internal-intrinsic rejections verified"
+PASS=$((PASS + 1))
+
+# `sidra doc sys.ffi` preserves RawPtr method parameter names and `///` doc comments,
+# and `scopedPtr*` deprecation hints mention `sys.ffi.withForeign` for `ForeignPtr` callers.
+T71_DOC="$("$SIDRA_BIN" doc sys.ffi)"
+if ! printf '%s' "$T71_DOC" | grep -q "def copyBytes(dst: p, dstOff: Int, src: p, srcOff: Int, len: Int): Void"; then
+    echo "FAIL [stage5_doc_rawptr_params]: sidra doc sys.ffi lost named RawPtr params:\n$T71_DOC" >&2
+    exit 1
+fi
+if ! printf '%s' "$T71_DOC" | grep -q "/// Copy \`len\` bytes from \`src + srcOff\` to \`dst + dstOff\` (no-op when \`len <= 0\`)."; then
+    echo "FAIL [stage5_doc_rawptr_comments]: sidra doc sys.ffi lost RawPtr method doc comments:\n$T71_DOC" >&2
+    exit 1
+fi
+# Same-line concept methods and single-line concepts must not inherit preceding doc comments
+cat > "$TMP_DIR/t71_doc_sameline.sdr" << 'EOF'
+pub concept Pair a {
+    /// First method only.
+    def first(x: a): a, def second(y: a): a
+}
+
+/// Concept doc only.
+pub concept Named a { def label(x: a): String }
+EOF
+T71_SL_DOC="$("$SIDRA_BIN" doc "$TMP_DIR/t71_doc_sameline.sdr")"
+T71_SL_CNT="$(printf '%s\n' "$T71_SL_DOC" | grep -c "First method only." || true)"
+if [ "$T71_SL_CNT" -ne 1 ]; then
+    echo "FAIL [stage5_doc_sameline_pair]: expected 'First method only.' exactly once, got $T71_SL_CNT:\n$T71_SL_DOC" >&2
+    exit 1
+fi
+T71_NM_CNT="$(printf '%s\n' "$T71_SL_DOC" | grep -c "Concept doc only." || true)"
+if [ "$T71_NM_CNT" -ne 1 ]; then
+    echo "FAIL [stage5_doc_sameline_named]: expected 'Concept doc only.' exactly once, got $T71_NM_CNT:\n$T71_SL_DOC" >&2
+    exit 1
+fi
+cat > "$TMP_DIR/t71_scoped_dep_hint.sdr" << 'EOF'
+def main(): Void = {
+    let fp = foreignPtrAlloc(16);
+    let _ = scopedPtrReadI32Le(fp, 0);
+    ()
+}
+EOF
+T71_DEP="$("$SIDRA_BIN" check "$TMP_DIR/t71_scoped_dep_hint.sdr" 2>&1)"
+if ! printf '%s' "$T71_DEP" | grep -q "sys.ffi.withForeign"; then
+    echo "FAIL [stage5_scoped_dep_hint]: expected withForeign guidance in scopedPtrReadI32Le hint:\n$T71_DEP" >&2
+    exit 1
+fi
+echo "PASS [stage5_doc_and_dep_hints]: sidra doc sys.ffi named params/docs & withForeign deprecation hints verified"
 PASS=$((PASS + 1))
 
 echo "All $PASS end-to-end test suites passed!"
