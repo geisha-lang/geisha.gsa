@@ -160,7 +160,7 @@ Unary prefix operators: `!` (logical NOT), `-` (negation), `~` (bitwise NOT), `@
 ## 4. Script Mode & Program Entry
 
 Geisha supports two execution forms:
-1. **Standard Module / Application**: Contains top-level `def main(): Void` (or `def main(): Int` / `Result _ _` / `Option _`; on process-based targets — Native and JS/Node — `Int` sets the process exit code and `Err`/`None` prints an error to stderr and exits with status `1`, while host-instantiated Wasm32/WasmGC modules expose `main`/`__geisha_init` directly to the host).
+1. **Standard Module / Application**: Contains top-level `def main(): Void` (or `def main(): Int` / `Result _ _` / `Option _`; on process-based targets — Native and JS/Node — `Int` sets the process exit code and `Err`/`None` prints an error to stderr and exits with status `1`, while host-instantiated WasmGC modules expose `main`/`__geisha_init` directly to the host).
 2. **Script Mode**: Standalone `.gsa` files (including `#!/usr/bin/env -S geisha run`), `geisha run -`, or `geisha eval '<code>'|'-'` may contain top-level `let` bindings, statements, and top-level `?` error propagation without `def main()`.
    - `geisha run file.gsa [args...]` and `geisha eval` default to `-O0`, automatically attach any enclosing `geisha.toml` project and dependencies (unless `--no-project` is passed), and cache executables under `~/.geisha/cache/scripts/` with bounded LRU eviction (`GEISHA_SCRIPT_CACHE_MAX`, default 256).
 

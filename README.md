@@ -96,7 +96,7 @@ geisha run hello.gsa
 | `src/builtins.gsa` | Shared compiler builtin & intrinsic registry |
 | `src/core.gsa` (`src/core/`) | K-conversion, lambda lifting, closure conversion, worklist monomorphization, static Concept dispatch, HOF specialization, and 2-phase escape analysis |
 | `src/scope_region.gsa`, `src/unique_container.gsa` | Implicit scoped-region analysis and unique container ownership / packed-cell optimization passes |
-| `src/codegen.gsa` (`src/codegen/{ir,intrinsics}.gsa`) | LP64 / Wasm32 ABI layout calculator, 40-bit pointer masks, and LLVM 20 opaque-pointer IR (`.ll`) emitter |
+| `src/codegen.gsa` (`src/codegen/{ir,intrinsics}.gsa`) | LP64 ABI layout calculator, 40-bit pointer masks, and LLVM 20 opaque-pointer IR (`.ll`) emitter |
 | `src/codegen/wasmgc.gsa` (`src/codegen/wasmgc/`) | Core IR to native WebAssembly GC (`.wasm`) + companion `.mjs` / `.d.ts` emitter |
 | `src/codegen/js.gsa` | Core IR to zero-dependency ES Module JavaScript (`.mjs`) and TypeScript `.d.ts` emitter |
 | `src/pkg.gsa` | Zero-server Git/MVS package manager (`geisha.toml`, `geisha.local.toml`, `geisha.lock`), `~/.geisha/cache`, and multi-target builder |

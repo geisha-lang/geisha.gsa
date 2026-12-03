@@ -180,7 +180,7 @@ geisha doc std.codec    # Inspect Value / Encode / Decoder codec APIs
 ## 6. Next Steps
 
 - Read the full [Language Specification](SPEC.md)
-- Configure dependencies, C/ObjC interop, Wasm32, WasmGC, JS & Apple targets in [Packages & Targets](PACKAGES_AND_TARGETS.md)
+- Configure dependencies, C/ObjC interop, WasmGC, JS & Apple targets in [Packages & Targets](PACKAGES_AND_TARGETS.md)
 - Debug Geisha programs with LLDB, GDB & VS Code CodeLLDB in [Debugging Guide](DEBUGGING.md)
 - Browse the compact [Agent Quick Reference](../AGENT_GUIDE.md) (`geisha guide`)
 - Explore the Lean 4 safety proofs in [`formal/SPEC.md`](../formal/SPEC.md)

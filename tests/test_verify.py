@@ -1808,7 +1808,7 @@ def _run_d3_d4(geisha: str, geisha_abs: str, runtime: str, runtime_abs: str, rep
                 f"Z7c ({z7c_lbl}) expected '8', got rc={r_z7cr.returncode} out={r_z7cr.stdout!r} err={r_z7cr.stderr!r}"
             )
 
-        print("PASS [d3_verified_opt]: positive IR/O2 + Iron Law 1 & 2 + V1-V3 + W1-W4 + X1-X3 + Y1-Y4 + Z1-Z7 adversarial/TCO/eval/zerosorts/mod-shadow/wasmgc-check/wasm-default-exp/native-exp + cache isolation verified")
+        print("PASS [d3_verified_opt]: positive IR/O2 + Iron Law 1 & 2 + V1-V3 + W1-W4 + X1-X3 + Y1-Y4 + Z1-Z7 adversarial/TCO/eval/zerosorts/mod-shadow/wasmgc-check/native-exp + cache isolation verified")
 
         # D4: Interoperability between `--verified-opt` (`safeFns` check elision + `@llvm.assume`)
         # and Core HOF optimizations (`$spec$` loop specialization + `$flat$` closure devirtualization)

@@ -648,8 +648,46 @@ if (cd "$T12_PROJ" && "$ABS_GEISHA_12" check >/dev/null 2>&1); then
     echo "FAIL [wasm32_retired_toml]: expected [target.wasm32] to be rejected" >&2
     exit 1
 fi
-if ! printf '%s\n' "$T12_TOML_ERR" | grep -q "retired" || ! printf '%s\n' "$T12_TOML_ERR" | grep -q "wasm-gc"; then
+if ! printf '%s\n' "$T12_TOML_ERR" | grep -q "geisha.toml" || ! printf '%s\n' "$T12_TOML_ERR" | grep -q "retired" || ! printf '%s\n' "$T12_TOML_ERR" | grep -q "wasm-gc"; then
     echo "FAIL [wasm32_retired_toml_msg]: unexpected error: $T12_TOML_ERR" >&2
+    exit 1
+fi
+cat > "$T12_PROJ/geisha.toml" << 'EOF'
+name = "t12_retire_proj"
+version = "0.1.0"
+EOF
+cat > "$T12_PROJ/geisha.local.toml" << 'EOF'
+[target.wasm32]
+exports = ["main"]
+EOF
+T12_LOCAL_ERR="$(cd "$T12_PROJ" && "$ABS_GEISHA_12" check 2>&1 || true)"
+if ! printf '%s\n' "$T12_LOCAL_ERR" | grep -q "geisha.local.toml" || ! printf '%s\n' "$T12_LOCAL_ERR" | grep -q "retired"; then
+    echo "FAIL [wasm32_retired_local_toml_msg]: unexpected error: $T12_LOCAL_ERR" >&2
+    exit 1
+fi
+rm -f "$T12_PROJ/geisha.local.toml"
+T12_DEP="$TMP_DIR/t12_retire_dep"
+mkdir -p "$T12_DEP/src"
+cat > "$T12_DEP/src/t12_retire_dep.gsa" << 'EOF'
+pub def v(): Int = 1
+EOF
+cat > "$T12_DEP/geisha.toml" << 'EOF'
+name = "t12_retire_dep"
+version = "0.1.0"
+
+[target.wasm32]
+exports = ["v"]
+EOF
+cat > "$T12_PROJ/geisha.toml" << EOF
+name = "t12_retire_proj"
+version = "0.1.0"
+
+[deps]
+bad_dep = { path = "$T12_DEP" }
+EOF
+T12_DEP_ERR="$(cd "$T12_PROJ" && "$ABS_GEISHA_12" check 2>&1 || true)"
+if ! printf '%s\n' "$T12_DEP_ERR" | grep -q "t12_retire_dep" || ! printf '%s\n' "$T12_DEP_ERR" | grep -q "bad_dep" || ! printf '%s\n' "$T12_DEP_ERR" | grep -q "retired"; then
+    echo "FAIL [wasm32_retired_dep_toml_msg]: unexpected error: $T12_DEP_ERR" >&2
     exit 1
 fi
 for bad_key in "strip = true" "slim_runtime = true"; do
@@ -6959,7 +6997,7 @@ if [ -f "$TMP_DIR/t44_nodts.d.ts" ] || [ -f "$TMP_DIR/t44_nodts.d.mts" ]; then
     exit 1
 fi
 
-# Verify project-mode `geisha build --target wasm-gc` + zero-import raw WebAssembly.Instance + binary size comparison vs wasm32
+# Verify project-mode `geisha build --target wasm-gc` + zero-import raw WebAssembly.Instance
 WGC_PROJ="$TMP_DIR/t44_wgc_proj"
 mkdir -p "$WGC_PROJ/src"
 cat > "$WGC_PROJ/geisha.toml" << 'EOF'
@@ -6995,15 +7033,13 @@ def main(): Void = { let _ = runBench(5); () }
 EOF
 ABS_GEISHA_44="$(cd "$(dirname "$GEISHA_BIN")" && pwd)/$(basename "$GEISHA_BIN")"
 (cd "$WGC_PROJ" && "$ABS_GEISHA_44" build --target wasm-gc)
-WGC_RAW_RES="$(node -e "
+WGC_RAW_VAL="$(node -e "
 const fs = require('fs');
 const bytes = fs.readFileSync('$WGC_PROJ/build/wgc_bench.wasm');
 const mod = new WebAssembly.Module(bytes);
 const inst = new WebAssembly.Instance(mod);
-console.log(inst.exports.runBench(5n) + '|' + bytes.length);
+console.log(String(inst.exports.runBench(5n)));
 ")"
-WGC_RAW_VAL="$(printf '%s' "$WGC_RAW_RES" | cut -d'|' -f1)"
-WGC_RAW_SZ="$(printf '%s' "$WGC_RAW_RES" | cut -d'|' -f2)"
 assert_eq "wasmgc_proj_raw_instance" "1152" "$WGC_RAW_VAL"
 WGC_MOD_RES="$(node --input-type=module -e "
 import fs from 'fs';
@@ -8303,7 +8339,7 @@ if [ "${GEISHA_SKIP_VERIFY:-0}" != "1" ]; then
 fi
 
 # ---------------------------------------------------------------------------
-# 48. Hardware SIMD (`std.simd` + `std.bits` + `withStrPtr`) Across Native, Debug, Wasm32 & JS
+# 48. Hardware SIMD (`std.simd` + `std.bits` + `withStrPtr`) Across Native, Debug, JS & WasmGC
 # ---------------------------------------------------------------------------
 cat > "$TMP_DIR/t48_bad_simd.gsa" << 'EOF'
 def bad(x: Simd Int Int): Int = 0
