@@ -23,7 +23,7 @@ use sys.time.{nowMs, sleepMs}
 use sys.proc.{
     Child, Exited, Signaled,
     exit, shell, command, cmdCwd, cmdEnv, cmdOwnGroup, run as procRun,
-    spawn as procSpawn, childWait
+    spawn as procSpawn, childWait, childPid
 }
 use ast.{
     addUniqueStr, sortUniqueStrings, TyVoid, TyCon, TyComp
@@ -832,8 +832,7 @@ def collectVerifyModKeysRec(dir: String, modPrefix: String, visitedDirs: List St
                     } else if (fileExists(full) && strEndsWith(name, ".gsa")) {
                         let stem = pathStem(name);
                         let modKey =
-                            if (stem == "mod") modPrefix
-                            else if (modPrefix == "") stem
+                            if (modPrefix == "") stem
                             else modPrefix + "." + stem;
                         if (modKey != "") outRev <- Cons(modKey, @outRev)
                     }
@@ -4122,7 +4121,6 @@ def printUsage(): Void = {
     printLn("  --src-root <dir>               Multi-file module source root directory");
     printLn("  --pkg <id>=<dir>               Register scoped external package root");
     printLn("  --dep [from:]<alias>=<id>      Bind explicit package dependency alias");
-    printLn("  -L, --lib-path <dir>           Legacy external module search path (repeatable)");
     printLn("  --runtime <path>               Path to libgeisha_runtime.a or wasm_rt.o");
     printLn("  --single-cgu                   Emit a single monolithic LLVM IR unit instead of per-module CGUs");
     printLn("  --no-cache                     Bypass incremental CGU/native/project object caches");
@@ -4193,20 +4191,21 @@ def stopWatchChild(activeChild: Cell (Option Child)): Void =
         None -> (),
         Some(ch) -> {
             // While `ch` has NOT yet been reaped by `waitpid`, POSIX guarantees its
-            // PID/PGID cannot be recycled by the OS. Signal ONLY `-ch.pid` (never `+pid`),
-            // wait for exit via WNOWAIT, escalate to SIGKILL on `-ch.pid`, then reap `ch`.
-            let _ = c_proc_signal_group_only(ch.pid, 0);
+            // PID/PGID cannot be recycled by the OS. Signal ONLY `-cpid` (never `+pid`),
+            // wait for exit via WNOWAIT, escalate to SIGKILL on `-cpid`, then reap `ch`.
+            let cpid = childPid(ch);
+            let _ = c_proc_signal_group_only(cpid, 0);
             let waited = cell 0;
             let exited = cell false;
             while (!@exited && @waited < 1500) {
-                if (c_proc_poll_exited_no_reap(ch.pid) != 0) {
+                if (c_proc_poll_exited_no_reap(cpid) != 0) {
                     exited <- true
                 } else {
                     sleepMs(25);
                     waited <- @waited + 25
                 }
             };
-            let _ = c_proc_signal_group_only(ch.pid, 1);
+            let _ = c_proc_signal_group_only(cpid, 1);
             let _ = childWait(ch);
             activeChild <- None
         },
@@ -4312,14 +4311,15 @@ def runWatchProcessLoop(
         },
         () -> match @activeChild {
             Some(ch) -> {
-                let pollSt = c_proc_poll_exited_no_reap(ch.pid);
+                let cpid = childPid(ch);
+                let pollSt = c_proc_poll_exited_no_reap(cpid);
                 if (pollSt > 0) {
                     // Leader exited naturally (still unreaped so PGID cannot be reused!):
-                    // immediately clean up any surviving background descendants in `-ch.pid`,
+                    // immediately clean up any surviving background descendants in `-cpid`,
                     // then reap `ch` and clear `activeChild`.
-                    let _ = c_proc_signal_group_only(ch.pid, 0);
+                    let _ = c_proc_signal_group_only(cpid, 0);
                     sleepMs(25);
-                    let _ = c_proc_signal_group_only(ch.pid, 1);
+                    let _ = c_proc_signal_group_only(cpid, 1);
                     match childWait(ch) {
                         Ok(Exited(rc)) -> {
                             activeChild <- None;

@@ -2085,6 +2085,30 @@ def main() -> int:
             f"expected hover with `(KnownLabel l)` and no `$builtin.` leak, got: {hov_kl}"
         )
 
+        # (ab) Ordinary identifiers `open` and `mod` must be renameable (no longer reserved keywords)
+        ab_dir = root / "open_mod_ident_lsp"
+        ab_dir.mkdir(parents=True)
+        ab_path = ab_dir / "main.gsa"
+        ab_src = (
+            "def open(mod: Int): Int = mod\n"
+            "def main(): Void = { let _ = open(1); () }\n"
+        )
+        ab_path.write_text(ab_src, encoding="utf-8")
+        ab_uri = path_to_uri(ab_path)
+        client.notifications.clear()
+        client.notify("textDocument/didOpen", {"textDocument": {"uri": ab_uri, "languageId": "geisha", "version": 1, "text": ab_src}})
+        assert client.wait_diag_for(ab_uri) == []
+        prep_open = client.request("textDocument/prepareRename", {
+            "textDocument": {"uri": ab_uri},
+            "position": {"line": 0, "character": 4},
+        })
+        assert prep_open.get("result") is not None, f"expected prepareRename on `open` to succeed, got: {prep_open}"
+        prep_mod = client.request("textDocument/prepareRename", {
+            "textDocument": {"uri": ab_uri},
+            "position": {"line": 0, "character": 9},
+        })
+        assert prep_mod.get("result") is not None, f"expected prepareRename on `mod` to succeed, got: {prep_mod}"
+
         # 12. shutdown -> requests return -32600; exit -> rc == 0
         shut = client.request("shutdown")
         assert shut["result"] is None

@@ -54,7 +54,7 @@ Reserved keywords:
 ```text
 def      extern   if       else     while    let      in
 type     data     match    concept  instance forall   pub
-use      mod      open     as       true     false    Void
+use      as       true     false    Void
 ```
 
 ### 2.4 Literals & Escapes
@@ -145,7 +145,7 @@ Unary prefix operators: `!` (logical NOT), `-` (negation), `~` (bitwise NOT), `@
 ### 3.6 Contracts, Specifications & In-Place Static Verification
 - **Function modifier**: `[pub] verified def` marks a function for selective static verification by `geisha verify` within mixed pure/impure modules (`geisha verify --all` verifies all functions in scope).
 - **Contract clauses**:
-  - Functions: `requires <Bool>`, `ensures <Bool>` / `ensures r -> <Bool>`, `decreases <Int>` (`ensures |r|` is deprecated).
+  - Functions: `requires <Bool>`, `ensures <Bool>` / `ensures r -> <Bool>`, `decreases <Int>`.
   - `while` loops: `invariant <Bool>`, `decreases <Int>`.
 - **Pre-state & Quantifiers**:
   - `old(expr)` in `ensures` evaluates `expr` in the function's entry heap state (post-`requires`, pre-body), supporting both scalar cells (`old(cellGet(c))`) and element-wise array reads (`old(arrayGet(arr, i))`).
@@ -269,13 +269,12 @@ The compiler runs **Maranget's pattern-matrix specialization algorithm** (`src/i
 
 ## 8. Modules, Visibility & Resolution
 
-- **Path-as-Module**: No `mod.gsa` or `mod foo;` boilerplate is required. `use pkg.sub.mod.{sym1, sym2 as s2}` resolves `pkg/sub/mod.gsa` on demand.
+- **Path-as-Module**: Every `.gsa` file maps directly to its dotted path relative to the source root (`foo/bar.gsa` → `foo.bar`, `foo/mod.gsa` → `foo.mod`). `use pkg.sub.item.{sym1, sym2 as s2}` resolves `pkg/sub/item.gsa` on demand.
 - **Umbrella Modules**: `foo.gsa` may coexist with `foo/*.gsa`.
-- **Inline Submodules**: `mod sub { ... }` is supported within a file.
 - **Imports**:
   - `use foo.bar` — qualified import (`bar.sym`)
   - `use foo.bar.{a, b as c}` — selective import
-  - `use foo.bar.*` — glob import (`open foo.bar` is deprecated)
+  - `use foo.bar.*` — glob import
 - **Visibility**: Top-level declarations are private by default; prefix with `pub` (`pub def`, `pub data`, `pub opaque data`, `pub type`, `pub concept`, `pub instance`, `pub use`) to export.
 - **Opaque Types**: `pub opaque data Foo a { ... }` (contextual `opaque` modifier between `pub` and `data`) exports `Foo` as a public type while hiding its constructors and struct fields from other modules. Inside the defining module, construction, pattern matching, and `.field` access work normally; outside, they are rejected at compile time and omitted from public `geisha doc` output.
 - **Hermetic Package Scoping**: Dependencies are resolved per-package by alias; transitive dependencies do not leak into a consumer's namespace.
@@ -342,13 +341,13 @@ extern init def registerRuntimeClasses(): Void = ()
 - Multiple `extern` imports may alias the same C symbol (such as `"objc_msgSend"`) with distinct non-variadic signatures.
 - `extern ptr [noalloc] def ...` invokes parameter 0 (`Ptr`) as a typed C function pointer.
 - `extern ["sym"] def ... = body` emits a pure C ABI symbol without a trailing closure-environment parameter, automatically wrapped in `gc_host_enter`/`gc_host_leave`.
-- `cFnPtrTyped(fn)` obtains a signature-preserving `CFnPtr` for an `extern` function or a top-level monomorphic Geisha function (`cFnPtrRaw` downgrades to `Ptr`; legacy `cFnPtr` is deprecated).
+- `cFnPtrTyped(fn)` obtains a signature-preserving `CFnPtr` for an `extern` function or a top-level monomorphic Geisha function (`cFnPtrRaw` downgrades to `Ptr`).
 - `extern data` enforces C ABI value-struct layout & calling conventions (ARM64 HFA / SysV AMD64 / `sret` / `byval`) across FFI boundaries.
 - `extern init[(priority)] def ...` registers a `() -> Void` static constructor in `@llvm.global_ctors`.
 - `Ptr` is strictly non-null; `Option Ptr` uses a zero-cost null-pointer niche (`ptr` in LLVM IR / C ABI `void*`, where `None` is `NULL`) so `extern def` C FFI signatures pass and return `Option Ptr` directly.
 - Single-constructor 1-field `data` newtypes (e.g. `data ViewHandle(Ptr)`, `data OSStatus(Int)`) pass transparently across `extern` / `extern ptr` / `extern data` boundaries with zero overhead.
 - `ForeignPtr` parameters in `extern` and regular calls can auto-borrow as `ScopedPtr` with compiler-inserted keep-alives (`NoScoped` prevents escape).
-- `sys.gc.{pin, deref, tryDeref, unpin, isValid, raw}` (and bare prelude aliases `gcPin`, `gcDeref`, `gcUnpin`, `gcHandleIsValid`, `gcHandleRaw`) pin GC-managed values across C callbacks via typed `GCHandle a` with generational UAF checks (legacy `gcHandleNew`/`gcHandleGet`/`gcHandleFree` are deprecated).
+- `sys.gc.{pin, deref, tryDeref, unpin, isValid, raw}` (and bare prelude aliases `gcPin`, `gcDeref`, `gcUnpin`, `gcHandleIsValid`, `gcHandleRaw`) pin GC-managed values across C callbacks via typed `GCHandle a` with generational UAF checks.
 - `sys.objc.{methodEncoding, checkEncoding}` (bare aliases `objcMethodEncoding`, `objcCheckEncoding`) derive and statically verify compile-time Objective-C `@encode` strings from function or `CFnPtr` signatures.
 
 ### 11.2 Targets

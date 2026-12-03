@@ -3005,6 +3005,110 @@ if "$GEISHA_BIN" check "$TMP_DIR/t34b_opaque_map_field.gsa" >/dev/null 2>&1; the
     exit 1
 fi
 
+# Astra PR #118 review regressions:
+# (1) `Child` is opaque outside `sys.proc`
+cat > "$TMP_DIR/t34b_opaque_child.gsa" << 'EOF'
+use sys.proc.Child
+def main(): Void = { let _ = Child { pid: 1, ownGroup: false, stdin: None, stdout: None, stderr: None }; () }
+EOF
+if "$GEISHA_BIN" check "$TMP_DIR/t34b_opaque_child.gsa" >/dev/null 2>&1; then
+    echo "FAIL [opaque_child_rejected]: Child construction outside sys.proc should be rejected" >&2
+    exit 1
+fi
+
+# (2) `foo.gsa` and `foo/mod.gsa` coexist cleanly in package discovery (`geisha verify` & `geisha doc`)
+MOD_COEX_DIR="$TMP_DIR/t34b_mod_coexist"
+mkdir -p "$MOD_COEX_DIR/src/foo"
+cat > "$MOD_COEX_DIR/geisha.toml" << 'EOF'
+name = "modcoex"
+version = "0.1.0"
+EOF
+cat > "$MOD_COEX_DIR/src/foo.gsa" << 'EOF'
+pub verified def okId(x: Int): Int
+    ensures r -> r == x
+= x
+EOF
+cat > "$MOD_COEX_DIR/src/foo/mod.gsa" << 'EOF'
+pub verified def badId(x: Int): Int
+    ensures r -> r == x
+= x + 1
+EOF
+ABS_GEISHA_MC="$(cd "$(dirname "$GEISHA_BIN")" && pwd)/$(basename "$GEISHA_BIN")"
+MC_DOC="$(cd "$MOD_COEX_DIR" && "$ABS_GEISHA_MC" doc 2>&1)"
+if ! printf '%s\n' "$MC_DOC" | grep -q "foo\.mod"; then
+    echo "FAIL [mod_coexist_doc]: expected 'foo.mod' in geisha doc output, got: $MC_DOC" >&2
+    exit 1
+fi
+if command -v z3 >/dev/null 2>&1; then
+    if (cd "$MOD_COEX_DIR" && "$ABS_GEISHA_MC" verify >/dev/null 2>&1); then
+        echo "FAIL [mod_coexist_verify]: package geisha verify must not skip src/foo/mod.gsa failing contract" >&2
+        exit 1
+    fi
+fi
+
+# (3) `scripts/bench_scope_alloc/workload.gsa` must stay valid under `geisha check`
+if ! "$GEISHA_BIN" check scripts/bench_scope_alloc/workload.gsa >/dev/null 2>&1; then
+    echo "FAIL [bench_scope_alloc_check]: scripts/bench_scope_alloc/workload.gsa failed geisha check" >&2
+    exit 1
+fi
+
+# (4) Ordinary identifiers `open` and `mod` preserve indentation in `geisha fmt`
+cat > "$TMP_DIR/t34b_fmt_open_mod.gsa" << 'EOF'
+def open(mod: Int): Int = mod
+def caller(): Int = {
+    open(1)
+}
+def main(): Void = ()
+EOF
+FMT_OPEN_MOD="$("$GEISHA_BIN" fmt --stdout "$TMP_DIR/t34b_fmt_open_mod.gsa")"
+if ! printf '%s\n' "$FMT_OPEN_MOD" | grep -q '^    open(1)$'; then
+    echo "FAIL [fmt_open_indent]: expected indented '    open(1)', got: $FMT_OPEN_MOD" >&2
+    exit 1
+fi
+
+# (5) JSON bench preserves inherited stdin (parity with text bench)
+cat > "$TMP_DIR/t34b_bench_stdin.gsa" << 'EOF'
+use std.bench.bench
+use sys.io.readLine
+
+def main(): Void = {
+    let label = match readLine() { Some(s) -> s, None -> "EOF" };
+    let _ = bench(label, () -> ());
+    ()
+}
+EOF
+BENCH_JSON_STDIN="$(printf 'fixture\n' | "$GEISHA_BIN" bench "$TMP_DIR/t34b_bench_stdin.gsa" --iters 5 --warmup 1 --rounds 1 --json --runtime "$GEISHA_RUNTIME" 2>&1)"
+if ! printf '%s\n' "$BENCH_JSON_STDIN" | grep -q '"name":"fixture"'; then
+    echo "FAIL [bench_json_stdin]: expected inherited stdin 'fixture', got: $BENCH_JSON_STDIN" >&2
+    exit 1
+fi
+
+# (6) Vec Foldable re-entrant mutation contract (snapshots len, reads live Vec via vecGet)
+cat > "$TMP_DIR/t34b_vec_reentrant.gsa" << 'EOF'
+use std.vec.{vecNew, vecPush, vecSet}
+use std.control.forEach
+use std.str.intToStr
+
+def main(): Void = {
+    let v = vecNew();
+    let i = cell 0;
+    while (@i < 8) { vecPush(v, @i); i <- @i + 1 };
+    let sum = cell 0;
+    let first = cell true;
+    forEach(v, x -> {
+        sum <- @sum + x;
+        if (@first) {
+            first <- false;
+            vecPush(v, 999);
+            vecSet(v, 1, 99)
+        }
+    });
+    printLn(intToStr(@sum))
+}
+EOF
+"$GEISHA_BIN" --runtime "$GEISHA_RUNTIME" -o "$TMP_DIR/t34b_vec_reentrant$EXE_EXT" "$TMP_DIR/t34b_vec_reentrant.gsa"
+assert_eq "vec_foldable_reentrant_live" "126" "$("$TMP_DIR/t34b_vec_reentrant$EXE_EXT")"
+
 cat > "$TMP_DIR/t34b_array_hint.gsa" << 'EOF'
 def f(a: Array Int): Int = arrayLen(a)
 def main(): Void = ()
@@ -3420,7 +3524,7 @@ use sys.proc.{
     Stdio, Null, Piped, EnvMode, ReplaceEnv, Signal, SigTerm,
     ExitStatus, Exited, Signaled, Output,
     command, cmdCwd, cmdEnv, cmdEnvMode, cmdStdio, cmdOwnGroup,
-    spawn, childWait, childSignal, pipeWrite, pipeClose, pipeReadAll,
+    spawn, childWait, childSignal, childStdin, childStdout, pipeWrite, pipeClose, pipeReadAll,
     run, runTimeout
 }
 
@@ -3509,7 +3613,7 @@ def main(): Result Void String = {
 
     // 3c. Streaming `spawn` + `stdin` pipe write + `stdout` read + `childWait`
     let catChild = spawn(cmdStdio(command("cat", []), Piped, Piped, Null))?;
-    let pipeOut = match (catChild.stdin, catChild.stdout) {
+    let pipeOut = match (childStdin(catChild), childStdout(catChild)) {
         (Some(pin), Some(pout)) -> {
             pipeWrite(pin, "hello-geisha-pipe")?;
             pipeClose(pin);
@@ -3758,14 +3862,14 @@ def main(): Void = {
     let msg = "hello geisha";
     let sh = Circle(7);
     let v = vecNew();
-    vecPush(v, 100);
+    vecPush(v, 4294967297);
     vecPush(v, 200);
     vecPush(v, 300);
     let vp: Vec (Int, Int) = vecNew();
     vecPush(vp, (1, 2));
     vecPush(vp, (3, 4));
     let resOpt: Result Int (Option String) = Ok(42);
-    let ans = inspectAll(p, msg, sh, v, vp, Some(42), None, [1, 2, 3], resOpt);
+    let ans = inspectAll(p, msg, sh, v, vp, Some(42), None, [4294967297, 2, 3], resOpt);
     printLn(msg + ":" + intToStr(ans))
 }
 EOF
@@ -3834,14 +3938,14 @@ if [ "$IS_WIN" = "0" ] && command -v lldb >/dev/null 2>&1; then
         "(long) db = 22" \
         "px = 10, py = 20" \
         "\"hello geisha\"" \
-        "Vec(len=3) [100, 200, 300]" \
+        "Vec(len=3) [4294967297, 200, 300]" \
         "Vec(len=2) [(1, 2), (3, 4)]" \
         "Shape(tag=0, payload=7)" \
         "optSome = Some(42)" \
         "Some(42)" \
         "optNone = None" \
         "None" \
-        "[1, 2, 3]" \
+        "[4294967297, 2, 3]" \
         "tag=0, payload=42"; do
         if ! printf "%s" "$LLDB_OUT" | grep -Fq "$needle"; then
             echo "FAIL [dwarf_lldb_e2e]: missing '$needle' in LLDB output:" >&2
