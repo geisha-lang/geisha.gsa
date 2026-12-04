@@ -2482,6 +2482,51 @@ EOF
 "$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/t30b_large_phantom$EXE_EXT" "$TMP_DIR/t30b_large_phantom.sdr"
 assert_eq "generic_large_phantom_ok" "seven|leaf|leaf|leaf" "$("$TMP_DIR/t30b_large_phantom$EXE_EXT")"
 
+# Positive test (Astra Round 7): 40-layer finite chain sharing a large 6-level phantom prefix (`Lk(Box Block6 L{k-1})`)
+{
+    printf 'type P a = (a, a)\ntype Block6 = P (P (P (P (P (P Int)))))\ndata Pass a (a)\ninstance (Eq a) => Eq (Pass a)\ndata Box p a (Pass a)\ninstance (Eq a) => Eq (Box p a)\ndata L0(Int) : Eq\n'
+    i=1
+    while [ "$i" -le 40 ]; do
+        prev=$((i - 1))
+        printf 'data L%d(Box Block6 L%d) : Eq\n' "$i" "$prev"
+        i=$((i + 1))
+    done
+    printf 'def main(): Void = {\n    let x = L0(7);\n'
+    i=1
+    while [ "$i" -le 40 ]; do
+        printf '    let x = L%d(Box(Pass(x)));\n' "$i"
+        i=$((i + 1))
+    done
+    printf '    if (x == x) printLn("equal") else printLn("wrong")\n}\n'
+} > "$TMP_DIR/t30b_shared_prefix40.sdr"
+"$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/t30b_shared_prefix40$EXE_EXT" "$TMP_DIR/t30b_shared_prefix40.sdr"
+assert_eq "generic_shared_prefix40_ok" "equal" "$("$TMP_DIR/t30b_shared_prefix40$EXE_EXT")"
+
+# Negative test (Astra Round 7): 64-parameter cyclic rotation must report exact `cyclic transparent newtype` (not budget/expansion limit)
+{
+    printf 'use std.generic.Proxy\nconcept Name a { def name(p: Proxy a): String }\n'
+    params=""
+    rotated=""
+    i=0
+    while [ "$i" -lt 64 ]; do
+        params="${params} a${i}"
+        if [ "$i" -gt 0 ]; then rotated="${rotated} a${i}"; fi
+        i=$((i + 1))
+    done
+    rotated="${rotated} a0"
+    printf 'data Ring64%s (Ring64%s)\n' "$params" "$rotated"
+    printf 'instance Name (Ring64%s)\n' "$params"
+    printf 'def main(): Void = ()\n'
+} > "$TMP_DIR/t30b_ring64.sdr"
+if "$SIDRA_BIN" check "$TMP_DIR/t30b_ring64.sdr" >/dev/null 2>"$TMP_DIR/t30b_ring64.err"; then
+    echo "FAIL [generic_ring64_cyclic]: expected 64-param cyclic newtype to be rejected" >&2
+    exit 1
+fi
+if ! grep -q "cyclic transparent newtype" "$TMP_DIR/t30b_ring64.err"; then
+    echo "FAIL [generic_ring64_cyclic]: expected 'cyclic transparent newtype', got: $(cat "$TMP_DIR/t30b_ring64.err")" >&2
+    exit 1
+fi
+
 cat > "$TMP_DIR/t30b_rep_spec_hint.sdr" << 'EOF'
 use std.generic.Field
 concept Weight a { def weight(x: a): String }

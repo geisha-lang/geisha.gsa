@@ -1818,21 +1818,6 @@ def isTransparentNewtypeAdt(ainfo: AdtInfo): Option Type =
         _ -> None,
     }
 
-def hasDerivedInstanceForType(pendingList: List PendingInstance, cname: String, targetTy: Type): Bool =
-    any(pendingList, (pi: PendingInstance) ->
-        pi.piConceptName == cname
-        && match pi.piImpls {
-            Nil -> !allConceptMethodsHaveDefaults(pi.piConceptInfo) && match pi.piArgs {
-                Cons(patTy, Nil) -> {
-                    let sub: Map String Type = mapNew();
-                    matchInstancePattern(patTy, targetTy, sub)
-                },
-                _ -> false,
-            },
-            _ -> false,
-        }
-    )
-
 data BoundedTypeCmp { CmpEqual, CmpDiff, CmpBudgetExceeded }
 
 def typesEqualListBounded(xs: List Type, ys: List Type, budget: Cell Int): BoundedTypeCmp = match (xs, ys) {
@@ -1868,6 +1853,103 @@ def typesEqualBounded(t1: Type, t2: Type, budget: Cell Int): BoundedTypeCmp =
         }
     }
 
+def matchInstancePatListBounded(xs: List Type, ys: List Type, sub: Map String Type, budget: Cell Int): BoundedTypeCmp = match (xs, ys) {
+    (Nil, Nil) -> CmpEqual,
+    (Cons(x, xr), Cons(y, yr)) -> match matchInstancePatternBounded(x, y, sub, budget) {
+        CmpEqual -> matchInstancePatListBounded(xr, yr, sub, budget),
+        other -> other,
+    },
+    _ -> CmpDiff,
+}
+
+def matchInstancePatternBounded(pat: Type, concrete: Type, sub: Map String Type, budget: Cell Int): BoundedTypeCmp =
+    if (@budget <= 0) CmpBudgetExceeded
+    else {
+        budget <- @budget - 1;
+        match (pat, concrete) {
+            (TyVar(v), t) -> match mapGet(sub, v) {
+                Some(existing) -> typesEqualBounded(existing, t, budget),
+                None -> { mapInsert(sub, v, t); CmpEqual },
+            },
+            (TyVoid, TyVoid) -> CmpEqual,
+            (TyCon(a), TyCon(b)) -> if (a == b) CmpEqual else CmpDiff,
+            (TyCon(mPat), TyVar(mv)) if ((mPat == "$Local" || mPat == "$Shared" || mPat == "$Scoped") && isModeVarName(mv)) -> CmpEqual,
+            (TyComp(b1, a1), TyComp(b2, a2)) -> match matchInstancePatternBounded(b1, b2, sub, budget) {
+                CmpEqual -> matchInstancePatternBounded(a1, a2, sub, budget),
+                other -> other,
+            },
+            (TyTuple(es1), TyTuple(es2)) -> matchInstancePatListBounded(es1, es2, sub, budget),
+            (TyArr(m1, ps1, r1), TyArr(m2, ps2, r2)) -> match matchInstancePatternBounded(m1, m2, sub, budget) {
+                CmpEqual -> match matchInstancePatListBounded(ps1, ps2, sub, budget) {
+                    CmpEqual -> matchInstancePatternBounded(r1, r2, sub, budget),
+                    other -> other,
+                },
+                other -> other,
+            },
+            _ -> CmpDiff,
+        }
+    }
+
+def hasDerivedInstanceForTypeBounded(pendingList: List PendingInstance, cname: String, targetTy: Type, budget: Cell Int): BoundedTypeCmp = match pendingList {
+    Nil -> CmpDiff,
+    Cons(pi, rest) ->
+        if (pi.piConceptName != cname) hasDerivedInstanceForTypeBounded(rest, cname, targetTy, budget)
+        else match pi.piImpls {
+            Nil if (!allConceptMethodsHaveDefaults(pi.piConceptInfo)) -> match pi.piArgs {
+                Cons(patTy, Nil) -> {
+                    let sub: Map String Type = mapNew();
+                    match matchInstancePatternBounded(patTy, targetTy, sub, budget) {
+                        CmpEqual -> CmpEqual,
+                        CmpBudgetExceeded -> CmpBudgetExceeded,
+                        CmpDiff -> hasDerivedInstanceForTypeBounded(rest, cname, targetTy, budget),
+                    }
+                },
+                _ -> hasDerivedInstanceForTypeBounded(rest, cname, targetTy, budget),
+            },
+            _ -> hasDerivedInstanceForTypeBounded(rest, cname, targetTy, budget),
+        },
+}
+
+def shallowTypeKeyRec(ty: Type, depth: Int, nodesLeft: Cell Int): String =
+    if (depth <= 0 || @nodesLeft <= 0) "_"
+    else {
+        nodesLeft <- @nodesLeft - 1;
+        match ty {
+            TyVoid -> "V",
+            TyVar(v) -> "X:" + v,
+            TyCon(c) -> "C:" + c,
+            TyComp(b, a) -> "A(" + shallowTypeKeyRec(b, depth - 1, nodesLeft) + "," + shallowTypeKeyRec(a, depth - 1, nodesLeft) + ")",
+            TyTuple(es) -> "T" + intToStr(listLen(es)) + "(" + shallowTypeListKey(es, depth - 1, nodesLeft, 4) + ")",
+            TyArr(_, ps, r) -> "F" + intToStr(listLen(ps)) + "(" + shallowTypeKeyRec(r, depth - 1, nodesLeft) + ")",
+        }
+    }
+
+def shallowTypeListKey(ts: List Type, depth: Int, nodesLeft: Cell Int, maxElems: Int): String =
+    if (maxElems <= 0 || @nodesLeft <= 0) ".."
+    else match ts {
+        Nil -> "",
+        Cons(h, Nil) -> shallowTypeKeyRec(h, depth, nodesLeft),
+        Cons(h, rest) -> shallowTypeKeyRec(h, depth, nodesLeft) + "," + shallowTypeListKey(rest, depth, nodesLeft, maxElems - 1),
+    }
+
+def shallowBucketKey(adtNm: String, targs: List Type): String = {
+    let acc = cell adtNm;
+    let rem = cell targs;
+    let count = cell 0;
+    while (@count < 8 && match @rem { Nil -> false, _ -> true }) {
+        match @rem {
+            Cons(a, rest) -> {
+                let argBudget = cell 8;
+                acc <- @acc + "|" + shallowTypeKeyRec(a, 2, argBudget);
+                rem <- rest;
+                count <- @count + 1
+            },
+            Nil -> (),
+        }
+    };
+    @acc
+}
+
 def checkTypeSeenBounded(bucket: List Type, target: Type, budget: Cell Int): BoundedTypeCmp = match bucket {
     Nil -> CmpDiff,
     Cons(prev, rest) -> match typesEqualBounded(prev, target, budget) {
@@ -1884,7 +1966,7 @@ def checkTransparentNewtypeDeriveCycle(
     startTargetTy: Type,
     sp: Span
 ): Result Void String = {
-    let seenByAdt: Map String (List Type) = mapNew();
+    let seenByBucket: Map String (List Type) = mapNew();
     let seenAdtCounts: Map String Int = mapNew();
     let cmpBudget = cell 65536;
     let curTy = cell startTargetTy;
@@ -1897,57 +1979,69 @@ def checkTransparentNewtypeDeriveCycle(
         match decomposeAdtType(ctx.adtReg, tyNow) {
             None -> running <- false,
             Some((adtNm, targs)) -> {
-                let isDerivedStep = @firstStep || hasDerivedInstanceForType(pendingList, cname, tyNow);
+                let derivedCheck =
+                    if (@firstStep) CmpEqual
+                    else hasDerivedInstanceForTypeBounded(pendingList, cname, tyNow, cmpBudget);
                 firstStep <- false;
-                if (!isDerivedStep) {
-                    running <- false
-                } else match mapGet(ctx.adtReg, adtNm) {
-                    None -> running <- false,
-                    Some(ainfo) -> match isTransparentNewtypeAdt(ainfo) {
+                match derivedCheck {
+                    CmpBudgetExceeded -> {
+                        errOut <- Some(typeErrHint(
+                            sp,
+                            "Transparent newtype deriving expansion limit exceeded for '" + prettySymbolName(startAdtName) + "' in concept '" + prettySymbolName(cname) + "' (structural comparison budget exceeded while matching '" + prettySymbolName(adtNm) + "')",
+                            "provide a manual 'instance " + prettySymbolName(cname) + " ...' to terminate non-regular transparent newtype expansion"
+                        ));
+                        running <- false
+                    },
+                    CmpDiff -> running <- false,
+                    CmpEqual -> match mapGet(ctx.adtReg, adtNm) {
                         None -> running <- false,
-                        Some(field0Ty) -> {
-                            let nextTy = applyExplicitSubst(field0Ty, buildPairMap(ainfo.typeParams, targs));
-                            let isPureProjection = match field0Ty { TyVar(_) -> true, _ -> false };
-                            if (isPureProjection) {
-                                // Peeling a bare type-parameter projection (e.g. `data Wrap a (a)`)
-                                // strictly shrinks the type AST and cannot introduce a cycle or growth.
-                                curTy <- nextTy
-                            } else {
-                                let bucket = unwrapOr(mapGet(seenByAdt, adtNm), Nil);
-                                match checkTypeSeenBounded(bucket, tyNow, cmpBudget) {
-                                    CmpEqual -> {
-                                        errOut <- Some(typeErrHint(
-                                            sp,
-                                            "Cannot derive concept '" + prettySymbolName(cname) + "' for cyclic transparent newtype '" + prettySymbolName(startAdtName) + "' (delegation cycle through '" + prettySymbolName(adtNm) + "')",
-                                            "provide a manual 'instance " + prettySymbolName(cname) + " ...' to break the transparent newtype cycle"
-                                        ));
-                                        running <- false
-                                    },
-                                    CmpBudgetExceeded -> {
-                                        errOut <- Some(typeErrHint(
-                                            sp,
-                                            "Transparent newtype deriving expansion limit exceeded for '" + prettySymbolName(startAdtName) + "' in concept '" + prettySymbolName(cname) + "' (structural comparison budget exceeded while checking '" + prettySymbolName(adtNm) + "')",
-                                            "provide a manual 'instance " + prettySymbolName(cname) + " ...' to terminate non-regular transparent newtype expansion"
-                                        ));
-                                        running <- false
-                                    },
-                                    CmpDiff -> {
-                                        let prevCnt = unwrapOr(mapGet(seenAdtCounts, adtNm), 0);
-                                        if (prevCnt >= maxAdtRepeats) {
+                        Some(ainfo) -> match isTransparentNewtypeAdt(ainfo) {
+                            None -> running <- false,
+                            Some(field0Ty) -> {
+                                let nextTy = applyExplicitSubst(field0Ty, buildPairMap(ainfo.typeParams, targs));
+                                let isPureProjection = match field0Ty { TyVar(_) -> true, _ -> false };
+                                if (isPureProjection) {
+                                    // Peeling a bare type-parameter projection (e.g. `data Wrap a (a)`)
+                                    // strictly shrinks the type AST and cannot introduce a cycle or growth.
+                                    curTy <- nextTy
+                                } else {
+                                    let bKey = shallowBucketKey(adtNm, targs);
+                                    let bucket = unwrapOr(mapGet(seenByBucket, bKey), Nil);
+                                    match checkTypeSeenBounded(bucket, tyNow, cmpBudget) {
+                                        CmpEqual -> {
                                             errOut <- Some(typeErrHint(
                                                 sp,
-                                                "Transparent newtype deriving expansion limit exceeded for '" + prettySymbolName(startAdtName) + "' in concept '" + prettySymbolName(cname) + "' ('" + prettySymbolName(adtNm) + "' repeated " + intToStr(prevCnt) + " times)",
+                                                "Cannot derive concept '" + prettySymbolName(cname) + "' for cyclic transparent newtype '" + prettySymbolName(startAdtName) + "' (delegation cycle through '" + prettySymbolName(adtNm) + "')",
+                                                "provide a manual 'instance " + prettySymbolName(cname) + " ...' to break the transparent newtype cycle"
+                                            ));
+                                            running <- false
+                                        },
+                                        CmpBudgetExceeded -> {
+                                            errOut <- Some(typeErrHint(
+                                                sp,
+                                                "Transparent newtype deriving expansion limit exceeded for '" + prettySymbolName(startAdtName) + "' in concept '" + prettySymbolName(cname) + "' (structural comparison budget exceeded while checking '" + prettySymbolName(adtNm) + "')",
                                                 "provide a manual 'instance " + prettySymbolName(cname) + " ...' to terminate non-regular transparent newtype expansion"
                                             ));
                                             running <- false
-                                        } else {
-                                            mapInsert(seenByAdt, adtNm, Cons(tyNow, bucket));
-                                            mapInsert(seenAdtCounts, adtNm, prevCnt + 1);
-                                            curTy <- nextTy
-                                        }
-                                    },
+                                        },
+                                        CmpDiff -> {
+                                            let prevCnt = unwrapOr(mapGet(seenAdtCounts, adtNm), 0);
+                                            if (prevCnt >= maxAdtRepeats) {
+                                                errOut <- Some(typeErrHint(
+                                                    sp,
+                                                    "Transparent newtype deriving expansion limit exceeded for '" + prettySymbolName(startAdtName) + "' in concept '" + prettySymbolName(cname) + "' ('" + prettySymbolName(adtNm) + "' repeated " + intToStr(prevCnt) + " times)",
+                                                    "provide a manual 'instance " + prettySymbolName(cname) + " ...' to terminate non-regular transparent newtype expansion"
+                                                ));
+                                                running <- false
+                                            } else {
+                                                mapInsert(seenByBucket, bKey, Cons(tyNow, bucket));
+                                                mapInsert(seenAdtCounts, adtNm, prevCnt + 1);
+                                                curTy <- nextTy
+                                            }
+                                        },
+                                    }
                                 }
-                            }
+                            },
                         },
                     },
                 }
