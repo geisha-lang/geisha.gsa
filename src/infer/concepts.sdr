@@ -185,13 +185,14 @@ def constraintListContains(cs: List ConstraintSpec, cname: String, args: List Ty
 pub def expandGivenClosure(ctx: InferCtx, given: List ConstraintSpec): List ConstraintSpec = {
     let result = cell Nil;
     let queue = cell (listMap(given, (c: ConstraintSpec) -> (c, 0)));
+    let maxSuperDepth = mapLen(ctx.conceptReg) + 1;
     while (match @queue { Nil -> false, _ -> true }) {
         match @queue {
             Cons((c, superDepth), rest) -> {
                 queue <- rest;
                 if (!constraintListContains(@result, c.conceptName, c.typeArgs)) {
                     result <- listAppend(@result, [c]);
-                    if (superDepth < 64) {
+                    if (superDepth < maxSuperDepth) {
                         match mapGet(ctx.conceptReg, c.conceptName) {
                             Some(cinfo) -> {
                                 let sub = buildPairMap(cinfo.typeParams, c.typeArgs);
@@ -464,6 +465,9 @@ def typeIdentityKey(ty: Type): String = match ty {
     TyArr(m, ps, r) -> "A(" + typeIdentityKey(m) + ";(" + strJoin(listMap(ps, typeIdentityKey), ",") + ")->" + typeIdentityKey(r) + ")",
 }
 
+def updateMinCell(c: Cell Int, v: Int): Void =
+    if (v < @c) c <- v else ()
+
 def dischargeNoScopedRec(
     ctx: InferCtx,
     rawTy: Type,
@@ -471,8 +475,9 @@ def dischargeNoScopedRec(
     givenClosure: List ConstraintSpec,
     residual: Cell (List WantedConstraint),
     visited: List String,
+    visDepth: Int,
     done: Map String Bool,
-    hitCycle: Cell Bool,
+    minBack: Cell Int,
     depth: Int
 ): Result Void String =
     if (depth > 256) Err(typeErr(sp, "Constraint resolution exceeded recursion limit for 'NoScoped'"))
@@ -487,7 +492,7 @@ def dischargeNoScopedRec(
                 Ok(())
             },
             TyTuple(es) -> tryForEach(es, el ->
-                dischargeNoScopedRec(ctx, el, sp, givenClosure, residual, visited, done, hitCycle, depth + 1)
+                dischargeNoScopedRec(ctx, el, sp, givenClosure, residual, visited, visDepth, done, minBack, depth + 1)
             ),
             TyArr(m, _, _) -> match zonkType(ctx.subst, m) {
                 TyCon(mn) ->
@@ -501,24 +506,28 @@ def dischargeNoScopedRec(
             TyCon(name) -> {
                 let key = typeIdentityKey(zt);
                 if (mapContains(done, key)) Ok(())
-                else if (listContainsStr(visited, key)) {
-                    hitCycle <- true;
-                    Ok(())
-                } else match mapGet(ctx.adtReg, name) {
-                    Some(ainfo) -> {
-                        let subHit = cell false;
-                        let nextVis = Cons(key, visited);
-                        tryForEach(ainfo.variants, (v: VariantInfo) ->
-                            tryForEach(v.fieldTypes, ft ->
-                                dischargeNoScopedRec(ctx, ft, sp, givenClosure, residual, nextVis, done, subHit, depth + 1)
-                            )
-                        )?;
-                        if (!@subHit) mapInsert(done, key, true) else hitCycle <- true;
+                else match findStrIndex(visited, key) {
+                    Some(idx) -> {
+                        updateMinCell(minBack, visDepth - 1 - idx);
                         Ok(())
                     },
-                    None -> {
-                        pushResidualWanted(residual, "NoScoped", [zt], sp);
-                        Ok(())
+                    None -> match mapGet(ctx.adtReg, name) {
+                        Some(ainfo) -> {
+                            let subMin = cell 999999;
+                            let nextVis = Cons(key, visited);
+                            tryForEach(ainfo.variants, (v: VariantInfo) ->
+                                tryForEach(v.fieldTypes, ft ->
+                                    dischargeNoScopedRec(ctx, ft, sp, givenClosure, residual, nextVis, visDepth + 1, done, subMin, depth + 1)
+                                )
+                            )?;
+                            if (@subMin >= visDepth) mapInsert(done, key, true)
+                            else updateMinCell(minBack, @subMin);
+                            Ok(())
+                        },
+                        None -> {
+                            pushResidualWanted(residual, "NoScoped", [zt], sp);
+                            Ok(())
+                        },
                     },
                 }
             },
@@ -531,32 +540,36 @@ def dischargeNoScopedRec(
                             Some(ainfo) -> {
                                 let key = typeIdentityKey(zt);
                                 if (mapContains(done, key)) Ok(())
-                                else if (listContainsStr(visited, key)) {
-                                    hitCycle <- true;
-                                    Ok(())
-                                } else {
-                                    let subHit = cell false;
-                                    let nextVis = Cons(key, visited);
-                                    tryForEach(targs, ta ->
-                                        dischargeNoScopedRec(ctx, ta, sp, givenClosure, residual, nextVis, done, subHit, depth + 1)
-                                    )?;
-                                    let sub = buildPairMap(ainfo.typeParams, targs);
-                                    tryForEach(ainfo.variants, (v: VariantInfo) ->
-                                        tryForEach(v.fieldTypes, ft ->
-                                            dischargeNoScopedRec(ctx, applyExplicitSubst(ft, sub), sp, givenClosure, residual, nextVis, done, subHit, depth + 1)
-                                        )
-                                    )?;
-                                    if (!@subHit) mapInsert(done, key, true) else hitCycle <- true;
-                                    Ok(())
+                                else match findStrIndex(visited, key) {
+                                    Some(idx) -> {
+                                        updateMinCell(minBack, visDepth - 1 - idx);
+                                        Ok(())
+                                    },
+                                    None -> {
+                                        let subMin = cell 999999;
+                                        let nextVis = Cons(key, visited);
+                                        tryForEach(targs, ta ->
+                                            dischargeNoScopedRec(ctx, ta, sp, givenClosure, residual, nextVis, visDepth + 1, done, subMin, depth + 1)
+                                        )?;
+                                        let sub = buildPairMap(ainfo.typeParams, targs);
+                                        tryForEach(ainfo.variants, (v: VariantInfo) ->
+                                            tryForEach(v.fieldTypes, ft ->
+                                                dischargeNoScopedRec(ctx, applyExplicitSubst(ft, sub), sp, givenClosure, residual, nextVis, visDepth + 1, done, subMin, depth + 1)
+                                            )
+                                        )?;
+                                        if (@subMin >= visDepth) mapInsert(done, key, true)
+                                        else updateMinCell(minBack, @subMin);
+                                        Ok(())
+                                    },
                                 }
                             },
                             None -> tryForEach(targs, ta ->
-                                dischargeNoScopedRec(ctx, ta, sp, givenClosure, residual, visited, done, hitCycle, depth + 1)
+                                dischargeNoScopedRec(ctx, ta, sp, givenClosure, residual, visited, visDepth, done, minBack, depth + 1)
                             ),
                         },
                     _ -> {
                         tryForEach(targs, ta ->
-                            dischargeNoScopedRec(ctx, ta, sp, givenClosure, residual, visited, done, hitCycle, depth + 1)
+                            dischargeNoScopedRec(ctx, ta, sp, givenClosure, residual, visited, visDepth, done, minBack, depth + 1)
                         )?;
                         pushResidualWanted(residual, "NoScoped", [zt], sp);
                         Ok(())
@@ -578,7 +591,7 @@ def dischargeNoScopedConstraint(
     match typeContainsScopedStatusCachedAt(ctx, zt, depth) {
         1 -> Err(typeErr(sp, "Scoped value ('ScopedPtr' / '$Scoped' closure) cannot escape its scope or be stored in a mutable container: '" + typeToString(zt) + "'")),
         2 -> Err(typeErr(sp, "Constraint resolution exceeded recursion limit for 'NoScoped'")),
-        _ -> dischargeNoScopedRec(ctx, zt, sp, expandGivenClosure(ctx, given), residual, Nil, mapNew(), cell false, depth),
+        _ -> dischargeNoScopedRec(ctx, zt, sp, expandGivenClosure(ctx, given), residual, Nil, 0, mapNew(), cell 999999, depth),
     }
 }
 
@@ -1275,16 +1288,17 @@ def typeContainsScopedListStatus(
     subst: Map String Type,
     ts: List Type,
     visited: List String,
+    visDepth: Int,
     done: Map String Int,
-    hitCycle: Cell Bool,
+    minBack: Cell Int,
     cache: Map String Bool,
     depth: Int
 ): Int = match ts {
     Nil -> 0,
     Cons(h, rest) -> {
-        let s = typeContainsScopedStatusRec(adtReg, subst, h, visited, done, hitCycle, cache, depth);
+        let s = typeContainsScopedStatusRec(adtReg, subst, h, visited, visDepth, done, minBack, cache, depth);
         if (s == 1) 1
-        else combineScopedStatus(s, typeContainsScopedListStatus(adtReg, subst, rest, visited, done, hitCycle, cache, depth))
+        else combineScopedStatus(s, typeContainsScopedListStatus(adtReg, subst, rest, visited, visDepth, done, minBack, cache, depth))
     },
 }
 
@@ -1294,17 +1308,18 @@ def typeContainsScopedVariantsStatus(
     vs: List VariantInfo,
     sub: Map String Type,
     visited: List String,
+    visDepth: Int,
     done: Map String Int,
-    hitCycle: Cell Bool,
+    minBack: Cell Int,
     cache: Map String Bool,
     depth: Int
 ): Int = match vs {
     Nil -> 0,
     Cons(v, rest) -> {
         let fieldTys = listMap(v.fieldTypes, ft -> applyExplicitSubst(ft, sub));
-        let s = typeContainsScopedListStatus(adtReg, subst, fieldTys, visited, done, hitCycle, cache, depth);
+        let s = typeContainsScopedListStatus(adtReg, subst, fieldTys, visited, visDepth, done, minBack, cache, depth);
         if (s == 1) 1
-        else combineScopedStatus(s, typeContainsScopedVariantsStatus(adtReg, subst, rest, sub, visited, done, hitCycle, cache, depth))
+        else combineScopedStatus(s, typeContainsScopedVariantsStatus(adtReg, subst, rest, sub, visited, visDepth, done, minBack, cache, depth))
     },
 }
 
@@ -1313,8 +1328,9 @@ def typeContainsScopedStatusRec(
     subst: Map String Type,
     rawTy: Type,
     visited: List String,
+    visDepth: Int,
     done: Map String Int,
-    hitCycle: Cell Bool,
+    minBack: Cell Int,
     cache: Map String Bool,
     depth: Int
 ): Int =
@@ -1328,7 +1344,7 @@ def typeContainsScopedStatusRec(
                 TyCon(mn) -> if (mn == "$Scoped") 1 else 0,
                 _ -> 0,
             },
-            TyTuple(es) -> typeContainsScopedListStatus(adtReg, subst, es, visited, done, hitCycle, cache, depth + 1),
+            TyTuple(es) -> typeContainsScopedListStatus(adtReg, subst, es, visited, visDepth, done, minBack, cache, depth + 1),
             TyCon(name) ->
                 if (name == "ScopedPtr" || name == "$Scoped") 1
                 else match mapGet(cache, name) {
@@ -1338,20 +1354,26 @@ def typeContainsScopedStatusRec(
                         match mapGet(done, key) {
                             Some(s) -> s,
                             None ->
-                                if (listContainsStr(visited, key)) {
-                                    hitCycle <- true;
-                                    0
-                                } else match mapGet(adtReg, name) {
-                                    Some(ainfo) -> {
-                                        let subHit = cell false;
-                                        let nextVis = Cons(key, visited);
-                                        let emptySub: Map String Type = mapNew();
-                                        let s = typeContainsScopedVariantsStatus(adtReg, subst, ainfo.variants, emptySub, nextVis, done, subHit, cache, depth + 1);
-                                        if (s == 1) { mapInsert(done, key, 1); 1 }
-                                        else if (s == 0 && !@subHit) { mapInsert(done, key, 0); 0 }
-                                        else { if (@subHit) hitCycle <- true; s }
+                                match findStrIndex(visited, key) {
+                                    Some(idx) -> {
+                                        updateMinCell(minBack, visDepth - 1 - idx);
+                                        0
                                     },
-                                    None -> 0,
+                                    None -> match mapGet(adtReg, name) {
+                                        Some(ainfo) -> {
+                                            let subMin = cell 999999;
+                                            let nextVis = Cons(key, visited);
+                                            let emptySub: Map String Type = mapNew();
+                                            let s = typeContainsScopedVariantsStatus(adtReg, subst, ainfo.variants, emptySub, nextVis, visDepth + 1, done, subMin, cache, depth + 1);
+                                            if (s == 1) { mapInsert(done, key, 1); 1 }
+                                            else if (s == 0 && @subMin >= visDepth) { mapInsert(done, key, 0); 0 }
+                                            else {
+                                                if (@subMin < visDepth) updateMinCell(minBack, @subMin);
+                                                s
+                                            }
+                                        },
+                                        None -> 0,
+                                    },
                                 },
                         }
                     },
@@ -1367,28 +1389,34 @@ def typeContainsScopedStatusRec(
                                 match mapGet(done, key) {
                                     Some(s) -> s,
                                     None ->
-                                        if (listContainsStr(visited, key)) {
-                                            hitCycle <- true;
-                                            0
-                                        } else {
-                                            let subHit = cell false;
-                                            let nextVis = Cons(key, visited);
-                                            let sArgs = typeContainsScopedListStatus(adtReg, subst, targs, nextVis, done, subHit, cache, depth + 1);
-                                            if (sArgs == 1) { mapInsert(done, key, 1); 1 }
-                                            else {
-                                                let sub = buildPairMap(ainfo.typeParams, targs);
-                                                let sFields = typeContainsScopedVariantsStatus(adtReg, subst, ainfo.variants, sub, nextVis, done, subHit, cache, depth + 1);
-                                                let res = combineScopedStatus(sArgs, sFields);
-                                                if (res == 1) { mapInsert(done, key, 1); 1 }
-                                                else if (res == 0 && !@subHit) { mapInsert(done, key, 0); 0 }
-                                                else { if (@subHit) hitCycle <- true; res }
-                                            }
+                                        match findStrIndex(visited, key) {
+                                            Some(idx) -> {
+                                                updateMinCell(minBack, visDepth - 1 - idx);
+                                                0
+                                            },
+                                            None -> {
+                                                let subMin = cell 999999;
+                                                let nextVis = Cons(key, visited);
+                                                let sArgs = typeContainsScopedListStatus(adtReg, subst, targs, nextVis, visDepth + 1, done, subMin, cache, depth + 1);
+                                                if (sArgs == 1) { mapInsert(done, key, 1); 1 }
+                                                else {
+                                                    let sub = buildPairMap(ainfo.typeParams, targs);
+                                                    let sFields = typeContainsScopedVariantsStatus(adtReg, subst, ainfo.variants, sub, nextVis, visDepth + 1, done, subMin, cache, depth + 1);
+                                                    let res = combineScopedStatus(sArgs, sFields);
+                                                    if (res == 1) { mapInsert(done, key, 1); 1 }
+                                                    else if (res == 0 && @subMin >= visDepth) { mapInsert(done, key, 0); 0 }
+                                                    else {
+                                                        if (@subMin < visDepth) updateMinCell(minBack, @subMin);
+                                                        res
+                                                    }
+                                                }
+                                            },
                                         },
                                 }
                             },
-                            None -> typeContainsScopedListStatus(adtReg, subst, targs, visited, done, hitCycle, cache, depth + 1),
+                            None -> typeContainsScopedListStatus(adtReg, subst, targs, visited, visDepth, done, minBack, cache, depth + 1),
                         },
-                    _ -> typeContainsScopedListStatus(adtReg, subst, targs, visited, done, hitCycle, cache, depth + 1),
+                    _ -> typeContainsScopedListStatus(adtReg, subst, targs, visited, visDepth, done, minBack, cache, depth + 1),
                 }
             },
         }
@@ -1400,7 +1428,7 @@ def typeContainsScopedStatusCachedAt(ctx: InferCtx, rawTy: Type, depth: Int): In
         TyCon(name) if (depth == 0) -> match mapGet(ctx.scopedCache, name) {
             Some(b) -> if (b) 1 else 0,
             None -> {
-                let status = typeContainsScopedStatusRec(ctx.adtReg, ctx.subst, ty, Nil, mapNew(), cell false, ctx.scopedCache, 0);
+                let status = typeContainsScopedStatusRec(ctx.adtReg, ctx.subst, ty, Nil, 0, mapNew(), cell 999999, ctx.scopedCache, 0);
                 if (status == 0 || status == 1) {
                     match mapGet(ctx.adtReg, name) {
                         Some(ainfo) -> match ainfo.typeParams {
@@ -1413,7 +1441,7 @@ def typeContainsScopedStatusCachedAt(ctx: InferCtx, rawTy: Type, depth: Int): In
                 status
             },
         },
-        _ -> typeContainsScopedStatusRec(ctx.adtReg, ctx.subst, ty, Nil, mapNew(), cell false, ctx.scopedCache, depth),
+        _ -> typeContainsScopedStatusRec(ctx.adtReg, ctx.subst, ty, Nil, 0, mapNew(), cell 999999, ctx.scopedCache, depth),
     }
 }
 
@@ -1423,7 +1451,7 @@ pub def typeContainsScopedCached(ctx: InferCtx, rawTy: Type): Bool =
 pub def typeContainsScoped(adtReg: Map String AdtInfo, subst: Map String Type, rawTy: Type, visiting: List String): Bool = {
     let visited = listMap(visiting, nm -> typeIdentityKey(TyCon(nm)));
     let emptyCache: Map String Bool = mapNew();
-    typeContainsScopedStatusRec(adtReg, subst, rawTy, visited, mapNew(), cell false, emptyCache, 0) != 0
+    typeContainsScopedStatusRec(adtReg, subst, rawTy, visited, listLen(visited), mapNew(), cell 999999, emptyCache, 0) != 0
 }
 
 def methodNamesMatch(cname: String, expected: String, actual: String): Bool =

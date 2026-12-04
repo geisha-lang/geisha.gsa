@@ -1722,6 +1722,8 @@ data Box(Int)
 instance Add Box Int Int { def (+)(Box(x), y) = x + y + 20 }
 def (Add a Int b) => bumpAnnot(x: a): b = { let f = () -> x + 1; f() }
 def (Add a Int b) => bumpPolyLocal(x: a): b = { let f = (y) -> { let _ = y; x + 1 }; let _ = f(0); f("hi") }
+def identityPairNoCap(x: a): a = { let f = (y: a, z) -> { let _ = z; y }; let _ = f(x, 1); f(x, true) }
+def (Add a Int b) => viaLocalNoCapArith(x: a): b = { let f = (y: a, z) -> { let _ = z; y + 1 }; let _ = f(x, 1); f(x, true) }
 def bumpUnann(x) = { let f = () -> x + 1; f() }
 
 data TagA { TagA }
@@ -1749,16 +1751,18 @@ def main(): Void = {
     let r12 = if (lpA == 9 && lpB) 1 else 0;
     let r13: Int = useMarkViaFdEq(1, 10, 41);
     let r14: Int = castReverseChain17(1, 55);
+    let r15 = match identityPairNoCap(Box(7)) { Box(n) -> n };
+    let r16: Int = viaLocalNoCapArith(Box(6));
     printLn(
         intToStr(r1) + "|" + intToStr(r2) + "|" + intToStr(r3)
         + "|" + intToStr(r4) + "|" + intToStr(r5) + "|" + intToStr(r6)
         + "|" + intToStr(r7) + "|" + intToStr(r8) + "|" + intToStr(r9)
         + "|" + intToStr(r10) + "|" + intToStr(r11) + "|" + intToStr(r12)
-        + "|" + intToStr(r13) + "|" + intToStr(r14)
+        + "|" + intToStr(r13) + "|" + intToStr(r14) + "|" + intToStr(r15) + "|" + intToStr(r16)
     )
 }
 EOF
-T24_EXP="107|27|27|27|27|27|1|105|1|42|27|1|42|55"
+T24_EXP="107|27|27|27|27|27|1|105|1|42|27|1|42|55|7|27"
 "$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/t24_fundep_regressions$EXE_EXT" "$TMP_DIR/t24_fundep_regressions.sdr"
 assert_eq "fundep_regressions_native" "$T24_EXP" "$("$TMP_DIR/t24_fundep_regressions$EXE_EXT")"
 assert_eq "fundep_regressions_eval" "$T24_EXP" "$("$SIDRA_BIN" eval --no-project - < "$TMP_DIR/t24_fundep_regressions.sdr")"
