@@ -5,7 +5,7 @@ use std.option.{Option, Some, None, mapOption, unwrapOr}
 use std.result.{Result, Ok, Err}
 use std.list.{listRev, listAppend, listLen, listMap}
 use std.control.{Foldable, Lookup, lookup, forEach, foldl, any, all, findMap, tryForEach, tryMap}
-use std.map.{Map, mapNew, mapGet, mapInsert, mapContains}
+use std.map.{Map, mapNew, mapGet, mapInsert, mapContains, mapLen}
 use std.str.{intToStr, strJoin, strEndsWith}
 use ast.{
     Span, emptySpan,
@@ -212,9 +212,22 @@ pub def expandGivenClosure(ctx: InferCtx, given: List ConstraintSpec): List Cons
     @result
 }
 
+def constraintListContainsEq(ctx: InferCtx, closure: List ConstraintSpec, cname: String, args: List Type): Bool =
+    if (constraintListContains(closure, cname, args)) true
+    else match closure {
+        Cons(_, Cons(_, _)) -> {
+            let eqSub = buildGivenFunDepEqSubstFromClosure(ctx, closure);
+            let normArgs = zonkTypeList(eqSub, args);
+            any(closure, (c: ConstraintSpec) ->
+                c.conceptName == cname && typeListsEqual(zonkTypeList(eqSub, c.typeArgs), normArgs)
+            )
+        },
+        _ -> false,
+    }
+
 def hasGivenConstraint(ctx: InferCtx, given: List ConstraintSpec, cname: String, args: List Type): Bool = {
     let closure = expandGivenClosure(ctx, given);
-    constraintListContains(closure, cname, args)
+    constraintListContainsEq(ctx, closure, cname, args)
 }
 
 def hasResidualWanted(ws: List WantedConstraint, cname: String, args: List Type): Bool =
@@ -257,12 +270,12 @@ def nthTypeOpt(ts: List Type, idx: Int): Option Type = match ts {
     Cons(h, t) -> if (idx <= 0) Some(h) else nthTypeOpt(t, idx - 1),
 }
 
-pub def buildGivenFunDepEqSubst(ctx: InferCtx, givenCs: List ConstraintSpec): Map String Type = {
+def buildGivenFunDepEqSubstFromClosure(ctx: InferCtx, givenClosure: List ConstraintSpec): Map String Type = {
     let eqSub: Map String Type = mapNew();
-    let givenClosure = expandGivenClosure(ctx, givenCs);
+    let maxRounds = listLen(givenClosure) + 16;
     let changed = cell true;
     let rounds = cell 0;
-    while (@changed && @rounds < 16) {
+    while (@changed && @rounds < maxRounds) {
         changed <- false;
         rounds <- @rounds + 1;
         forEach(givenClosure, (g1: ConstraintSpec) ->
@@ -295,6 +308,9 @@ pub def buildGivenFunDepEqSubst(ctx: InferCtx, givenCs: List ConstraintSpec): Ma
     eqSub
 }
 
+pub def buildGivenFunDepEqSubst(ctx: InferCtx, givenCs: List ConstraintSpec): Map String Type =
+    buildGivenFunDepEqSubstFromClosure(ctx, expandGivenClosure(ctx, givenCs))
+
 pub def applyFunDeps(
     ctx: InferCtx,
     cname: String,
@@ -306,10 +322,15 @@ pub def applyFunDeps(
     Some(cinfo) -> match cinfo.fundeps {
         Nil -> Ok(zArgs0),
         fds -> {
+            let eqSubOpt = match givenClosure {
+                Cons(_, Cons(_, _)) -> Some(buildGivenFunDepEqSubstFromClosure(ctx, givenClosure)),
+                _ -> None,
+            };
+            let maxRounds = listLen(fds) + 16;
             let curArgs = cell zArgs0;
             let changed = cell true;
             let rounds = cell 0;
-            while (@changed && @rounds < 16) {
+            while (@changed && @rounds < maxRounds) {
                 changed <- false;
                 rounds <- @rounds + 1;
                 tryForEach(fds, (fd: FunDep) -> {
@@ -317,20 +338,27 @@ pub def applyFunDeps(
                     let wLhs = selectTypesByNames(cinfo.typeParams, fd.fdLhs, zArgs);
                     let wRhs = selectTypesByNames(cinfo.typeParams, fd.fdRhs, zArgs);
 
-                    // Step A: improve from given constraints (including superclasses)
+                    // Step A: improve from given constraints (including superclasses and given FunDep equalities)
                     tryForEach(givenClosure, (g: ConstraintSpec) ->
-                        if (g.conceptName == cname && typeListsEqual(wLhs, selectTypesByNames(cinfo.typeParams, fd.fdLhs, g.typeArgs))) {
-                            let gRhs = selectTypesByNames(cinfo.typeParams, fd.fdRhs, g.typeArgs);
-                            tryZipForEach(wRhs, gRhs, (wr, gr) -> {
-                                let z1 = zonkType(ctx.subst, wr);
-                                let z2 = zonkType(ctx.subst, gr);
-                                if (!typesEqual(z1, z2)) {
-                                    match unifyTypes(ctx.subst, z1, z2, sp) {
-                                        Err(e) -> Err(e),
-                                        Ok(_) -> { changed <- true; Ok(()) },
-                                    }
-                                } else Ok(())
-                            })
+                        if (g.conceptName == cname) {
+                            let gLhs = selectTypesByNames(cinfo.typeParams, fd.fdLhs, g.typeArgs);
+                            let lhsMatches = typeListsEqual(wLhs, gLhs) || match eqSubOpt {
+                                Some(eqSub) -> typeListsEqual(zonkTypeList(eqSub, wLhs), zonkTypeList(eqSub, gLhs)),
+                                None -> false,
+                            };
+                            if (lhsMatches) {
+                                let gRhs = selectTypesByNames(cinfo.typeParams, fd.fdRhs, g.typeArgs);
+                                tryZipForEach(wRhs, gRhs, (wr, gr) -> {
+                                    let z1 = zonkType(ctx.subst, wr);
+                                    let z2 = zonkType(ctx.subst, gr);
+                                    if (!typesEqual(z1, z2)) {
+                                        match unifyTypes(ctx.subst, z1, z2, sp) {
+                                            Err(e) -> Err(e),
+                                            Ok(_) -> { changed <- true; Ok(()) },
+                                        }
+                                    } else Ok(())
+                                })
+                            } else Ok(())
                         } else Ok(())
                     )?;
 
@@ -341,7 +369,13 @@ pub def applyFunDeps(
                     let zArgs2 = zonkTypeList(ctx.subst, @curArgs);
                     let wLhs2 = selectTypesByNames(cinfo.typeParams, fd.fdLhs, zArgs2);
                     let givenCoversLhs = any(givenClosure, (g: ConstraintSpec) ->
-                        g.conceptName == cname && typeListsEqual(wLhs2, selectTypesByNames(cinfo.typeParams, fd.fdLhs, g.typeArgs))
+                        if (g.conceptName == cname) {
+                            let gLhs = selectTypesByNames(cinfo.typeParams, fd.fdLhs, g.typeArgs);
+                            typeListsEqual(wLhs2, gLhs) || match eqSubOpt {
+                                Some(eqSub) -> typeListsEqual(zonkTypeList(eqSub, wLhs2), zonkTypeList(eqSub, gLhs)),
+                                None -> false,
+                            }
+                        } else false
                     );
                     let stepBRes = if (hasNonVarInList(wLhs2) && !givenCoversLhs) {
                         let matchesRev = cell Nil;
@@ -435,19 +469,19 @@ def dischargeNoScopedConstraint(
     sp: Span,
     given: List ConstraintSpec,
     residual: Cell (List WantedConstraint),
-    visited: Map String Bool,
+    visited: List Type,
     depth: Int
 ): Result Void String =
-    if (depth > 32) Ok(())
+    if (depth > 256) Err(typeErr(sp, "Constraint resolution exceeded recursion limit for 'NoScoped'"))
     else {
         let zt = zonkType(ctx.subst, rawTy);
         if (typeContainsScopedCached(ctx, zt)) {
             Err(typeErr(sp, "Scoped value ('ScopedPtr' / '$Scoped' closure) cannot escape its scope or be stored in a mutable container: '" + typeToString(zt) + "'"))
-        } else if (!hasNonModeTypeVar(ftvOrdered(zt))) {
+        } else if (match ftvOrdered(zt) { Nil -> true, Cons(_, _) -> false }) {
             Ok(())
         } else {
             let givenClosure = expandGivenClosure(ctx, given);
-            if (constraintListContains(givenClosure, "NoScoped", [zt])) Ok(())
+            if (constraintListContainsEq(ctx, givenClosure, "NoScoped", [zt])) Ok(())
             else match zt {
                 TyVoid -> Ok(()),
                 TyVar(v) -> {
@@ -467,13 +501,13 @@ def dischargeNoScopedConstraint(
                     },
                 },
                 TyCon(name) ->
-                    if (mapContains(visited, name)) Ok(())
+                    if (any(visited, v -> typesEqual(v, zt))) Ok(())
                     else match mapGet(ctx.adtReg, name) {
                         Some(ainfo) -> {
-                            mapInsert(visited, name, true);
+                            let nextVis = Cons(zt, visited);
                             tryForEach(ainfo.variants, (v: VariantInfo) ->
                                 tryForEach(v.fieldTypes, ft ->
-                                    dischargeNoScopedConstraint(ctx, ft, sp, given, residual, visited, depth + 1)
+                                    dischargeNoScopedConstraint(ctx, ft, sp, given, residual, nextVis, depth + 1)
                                 )
                             )
                         },
@@ -489,17 +523,16 @@ def dischargeNoScopedConstraint(
                             if (baseName == "Simd") Ok(())
                             else match mapGet(ctx.adtReg, baseName) {
                                 Some(ainfo) -> {
-                                    let key = mangleType(zt);
-                                    if (mapContains(visited, key)) Ok(())
+                                    if (any(visited, v -> typesEqual(v, zt))) Ok(())
                                     else {
-                                        mapInsert(visited, key, true);
+                                        let nextVis = Cons(zt, visited);
                                         tryForEach(targs, ta ->
-                                            dischargeNoScopedConstraint(ctx, ta, sp, given, residual, visited, depth + 1)
+                                            dischargeNoScopedConstraint(ctx, ta, sp, given, residual, nextVis, depth + 1)
                                         )?;
                                         let sub = buildPairMap(ainfo.typeParams, targs);
                                         tryForEach(ainfo.variants, (v: VariantInfo) ->
                                             tryForEach(v.fieldTypes, ft ->
-                                                dischargeNoScopedConstraint(ctx, applyExplicitSubst(ft, sub), sp, given, residual, visited, depth + 1)
+                                                dischargeNoScopedConstraint(ctx, applyExplicitSubst(ft, sub), sp, given, residual, nextVis, depth + 1)
                                             )
                                         )
                                     }
@@ -553,7 +586,7 @@ def dischargeConstraint(
         } else if (wc.wcConcept == "NoScoped") {
             match zArgs0 {
                 Cons(targetTy, _) ->
-                    dischargeNoScopedConstraint(ctx, targetTy, wc.wcSpan, given, residual, mapNew(), depth),
+                    dischargeNoScopedConstraint(ctx, targetTy, wc.wcSpan, given, residual, Nil, depth),
                 Nil -> Ok(()),
             }
         } else if (wc.wcConcept == "$builtin.KnownLabel") {
@@ -564,12 +597,12 @@ def dischargeConstraint(
                         TyCon(nm) if (isLabelTypeName(nm)) -> Ok(()),
                         TyCon(nm) if (isSkolemTypeName(nm)) -> {
                             let givenClosure = expandGivenClosure(ctx, given);
-                            if (constraintListContains(givenClosure, "$builtin.KnownLabel", [zt])) Ok(())
+                            if (constraintListContainsEq(ctx, givenClosure, "$builtin.KnownLabel", [zt])) Ok(())
                             else Err(typeErr(wc.wcSpan, "Type '" + prettyType(zt) + "' is not a compile-time generic label ('KnownLabel')"))
                         },
                         TyVar(_) -> {
                             let givenClosure = expandGivenClosure(ctx, given);
-                            if (constraintListContains(givenClosure, "$builtin.KnownLabel", [zt])) Ok(())
+                            if (constraintListContainsEq(ctx, givenClosure, "$builtin.KnownLabel", [zt])) Ok(())
                             else {
                                 pushResidualWanted(residual, "$builtin.KnownLabel", [zt], wc.wcSpan);
                                 Ok(())
@@ -583,7 +616,7 @@ def dischargeConstraint(
         } else {
             let givenClosure = expandGivenClosure(ctx, given);
             let zArgs = applyFunDeps(ctx, wc.wcConcept, zArgs0, givenClosure, wc.wcSpan)?;
-            if (constraintListContains(givenClosure, wc.wcConcept, zArgs)) Ok(())
+            if (constraintListContainsEq(ctx, givenClosure, wc.wcConcept, zArgs)) Ok(())
             else {
                 let matchedInst = findMap(@ctx.instanceReg, (inst: InstanceInfo) ->
                     if (inst.conceptName == wc.wcConcept && listLen(inst.targetTypes) == listLen(zArgs)) {
@@ -1007,29 +1040,47 @@ def tryUniqueInstanceImprove(
     },
 }
 
+def dischargeWantedUntilStable(
+    ctx: InferCtx,
+    ws: List WantedConstraint,
+    given: List ConstraintSpec
+): Result (List WantedConstraint) String = {
+    let cur = cell ws;
+    let maxRounds = listLen(ws) + 16;
+    let round = cell 0;
+    let keepGoing = cell true;
+    while (@keepGoing && @round < maxRounds) {
+        let prevLen = listLen(@cur);
+        let prevSubLen = mapLen(ctx.subst);
+        let next = dischargeWantedPass(ctx, @cur, given)?;
+        cur <- next;
+        round <- @round + 1;
+        keepGoing <- listLen(next) != prevLen || mapLen(ctx.subst) != prevSubLen
+    };
+    Ok(@cur)
+}
+
 pub def dischargeWantedFixedPoint(
     ctx: InferCtx,
     wantedList: List WantedConstraint,
     given: List ConstraintSpec,
     liveFtvs: List String
 ): Result (List WantedConstraint) String = {
-    let r1 = dischargeWantedPass(ctx, wantedList, given)?;
-    let r2 = cell (dischargeWantedPass(ctx, r1, given)?);
+    let r2 = cell (dischargeWantedUntilStable(ctx, wantedList, given)?);
     let uRound = cell 0;
     let uLoop = cell true;
     while (@uLoop && @uRound < 4) {
         uRound <- @uRound + 1;
         let didImprove = tryUniqueInstanceImprove(ctx, @r2, given, liveFtvs)?;
         if (didImprove) {
-            let nextR = dischargeWantedPass(ctx, @r2, given)?;
-            r2 <- dischargeWantedPass(ctx, nextR, given)?
+            r2 <- dischargeWantedUntilStable(ctx, @r2, given)?
         } else {
             uLoop <- false
         }
     };
     let r2Final = @r2;
-    // Any internal mode variable in `SendIf(m, t)` that does not escape into `liveFtvs`
-    // belongs to a purely local closure call and safely defaults to `$Local`.
+    // Any internal mode variable in `SendIf(m, t)` or `NoScoped(TyArr(m, _, _))` that does not
+    // escape into `liveFtvs` belongs to a purely local closure and safely defaults to `$Local`.
     let defaultedAny = cell false;
     forEach(r2Final, (rw: WantedConstraint) -> if (rw.wcConcept == "SendIf") {
         match rw.wcArgs {
@@ -1042,8 +1093,22 @@ pub def dischargeWantedFixedPoint(
             },
             Nil -> (),
         }
+    } else if (rw.wcConcept == "NoScoped") {
+        match rw.wcArgs {
+            Cons(fnArg, _) -> match zonkType(ctx.subst, fnArg) {
+                TyArr(mArg, _, _) -> match zonkType(ctx.subst, mArg) {
+                    TyVar(mv) if (isModeVarName(mv) && !listContainsStr(liveFtvs, mv)) -> {
+                        mapInsert(ctx.subst, mv, TyCon("$Local"));
+                        defaultedAny <- true
+                    },
+                    _ -> (),
+                },
+                _ -> (),
+            },
+            Nil -> (),
+        }
     });
-    if (@defaultedAny) dischargeWantedPass(ctx, r2Final, given)
+    if (@defaultedAny) dischargeWantedUntilStable(ctx, r2Final, given)
     else Ok(r2Final)
 }
 
@@ -1168,64 +1233,64 @@ pub def generalizeType(
     Ok((scm, listRev(@outerWantedRev)))
 }
 
-def typeContainsScopedListRec(adtReg: Map String AdtInfo, subst: Map String Type, ts: List Type, visited: Map String Bool, cache: Map String Bool): Bool =
-    any(ts, h -> typeContainsScopedRec(adtReg, subst, h, visited, cache))
+def typeContainsScopedListRec(adtReg: Map String AdtInfo, subst: Map String Type, ts: List Type, visited: List Type, cache: Map String Bool, depth: Int): Bool =
+    any(ts, h -> typeContainsScopedRec(adtReg, subst, h, visited, cache, depth))
 
-def typeContainsScopedVariantsRec(adtReg: Map String AdtInfo, subst: Map String Type, vs: List VariantInfo, sub: Map String Type, visited: Map String Bool, cache: Map String Bool): Bool =
+def typeContainsScopedVariantsRec(adtReg: Map String AdtInfo, subst: Map String Type, vs: List VariantInfo, sub: Map String Type, visited: List Type, cache: Map String Bool, depth: Int): Bool =
     any(vs, (v: VariantInfo) ->
-        any(v.fieldTypes, ft -> typeContainsScopedRec(adtReg, subst, applyExplicitSubst(ft, sub), visited, cache))
+        any(v.fieldTypes, ft -> typeContainsScopedRec(adtReg, subst, applyExplicitSubst(ft, sub), visited, cache, depth))
     )
 
-def typeContainsScopedRec(adtReg: Map String AdtInfo, subst: Map String Type, rawTy: Type, visited: Map String Bool, cache: Map String Bool): Bool = {
-    let ty = zonkType(subst, rawTy);
-    match ty {
-        TyVoid -> false,
-        TyVar(_) -> false,
-        TyArr(m, _, _) -> match zonkType(subst, m) {
-            TyCon(mn) -> mn == "$Scoped",
-            _ -> false,
-        },
-        TyTuple(es) -> typeContainsScopedListRec(adtReg, subst, es, visited, cache),
-        TyCon(name) ->
-            if (name == "ScopedPtr" || name == "$Scoped") true
-            else match mapGet(cache, name) {
-                Some(b) -> b,
-                None ->
-                    if (mapContains(visited, name)) false
-                    else match mapGet(adtReg, name) {
-                        Some(ainfo) -> {
-                            mapInsert(visited, name, true);
-                            let emptySub: Map String Type = mapNew();
-                            typeContainsScopedVariantsRec(adtReg, subst, ainfo.variants, emptySub, visited, cache)
-                        },
-                        None -> false,
-                    },
+def typeContainsScopedRec(adtReg: Map String AdtInfo, subst: Map String Type, rawTy: Type, visited: List Type, cache: Map String Bool, depth: Int): Bool =
+    if (depth > 256) false
+    else {
+        let ty = zonkType(subst, rawTy);
+        match ty {
+            TyVoid -> false,
+            TyVar(_) -> false,
+            TyArr(m, _, _) -> match zonkType(subst, m) {
+                TyCon(mn) -> mn == "$Scoped",
+                _ -> false,
             },
-        TyComp(_, _) -> {
-            let (headTy, targs) = unrollTyComp(ty, Nil);
-            match headTy {
-                TyCon(baseName) ->
-                    if (baseName == "Simd") false
-                    else match mapGet(adtReg, baseName) {
-                        Some(ainfo) -> {
-                            let key = mangleType(ty);
-                            if (mapContains(visited, key)) false
-                            else {
-                                mapInsert(visited, key, true);
-                                if (typeContainsScopedListRec(adtReg, subst, targs, visited, cache)) true
-                                else {
-                                    let sub = buildPairMap(ainfo.typeParams, targs);
-                                    typeContainsScopedVariantsRec(adtReg, subst, ainfo.variants, sub, visited, cache)
-                                }
-                            }
+            TyTuple(es) -> typeContainsScopedListRec(adtReg, subst, es, visited, cache, depth + 1),
+            TyCon(name) ->
+                if (name == "ScopedPtr" || name == "$Scoped") true
+                else match mapGet(cache, name) {
+                    Some(b) -> b,
+                    None ->
+                        if (any(visited, v -> typesEqual(v, ty))) false
+                        else match mapGet(adtReg, name) {
+                            Some(ainfo) -> {
+                                let nextVis = Cons(ty, visited);
+                                let emptySub: Map String Type = mapNew();
+                                typeContainsScopedVariantsRec(adtReg, subst, ainfo.variants, emptySub, nextVis, cache, depth + 1)
+                            },
+                            None -> false,
                         },
-                        None -> typeContainsScopedListRec(adtReg, subst, targs, visited, cache),
-                    },
-                _ -> typeContainsScopedListRec(adtReg, subst, targs, visited, cache),
-            }
-        },
+                },
+            TyComp(_, _) -> {
+                let (headTy, targs) = unrollTyComp(ty, Nil);
+                match headTy {
+                    TyCon(baseName) ->
+                        if (baseName == "Simd") false
+                        else match mapGet(adtReg, baseName) {
+                            Some(ainfo) ->
+                                if (any(visited, v -> typesEqual(v, ty))) false
+                                else {
+                                    let nextVis = Cons(ty, visited);
+                                    if (typeContainsScopedListRec(adtReg, subst, targs, nextVis, cache, depth + 1)) true
+                                    else {
+                                        let sub = buildPairMap(ainfo.typeParams, targs);
+                                        typeContainsScopedVariantsRec(adtReg, subst, ainfo.variants, sub, nextVis, cache, depth + 1)
+                                    }
+                                },
+                            None -> typeContainsScopedListRec(adtReg, subst, targs, visited, cache, depth + 1),
+                        },
+                    _ -> typeContainsScopedListRec(adtReg, subst, targs, visited, cache, depth + 1),
+                }
+            },
+        }
     }
-}
 
 pub def typeContainsScopedCached(ctx: InferCtx, rawTy: Type): Bool = {
     let ty = zonkType(ctx.subst, rawTy);
@@ -1233,7 +1298,7 @@ pub def typeContainsScopedCached(ctx: InferCtx, rawTy: Type): Bool = {
         TyCon(name) -> match mapGet(ctx.scopedCache, name) {
             Some(b) -> b,
             None -> {
-                let res = typeContainsScopedRec(ctx.adtReg, ctx.subst, ty, mapNew(), ctx.scopedCache);
+                let res = typeContainsScopedRec(ctx.adtReg, ctx.subst, ty, Nil, ctx.scopedCache, 0);
                 match mapGet(ctx.adtReg, name) {
                     Some(ainfo) -> match ainfo.typeParams {
                         Nil -> mapInsert(ctx.scopedCache, name, res),
@@ -1244,15 +1309,14 @@ pub def typeContainsScopedCached(ctx: InferCtx, rawTy: Type): Bool = {
                 res
             },
         },
-        _ -> typeContainsScopedRec(ctx.adtReg, ctx.subst, ty, mapNew(), ctx.scopedCache),
+        _ -> typeContainsScopedRec(ctx.adtReg, ctx.subst, ty, Nil, ctx.scopedCache, 0),
     }
 }
 
 pub def typeContainsScoped(adtReg: Map String AdtInfo, subst: Map String Type, rawTy: Type, visiting: List String): Bool = {
-    let visited: Map String Bool = mapNew();
-    forEach(visiting, k -> mapInsert(visited, k, true));
+    let visited = listMap(visiting, TyCon);
     let emptyCache: Map String Bool = mapNew();
-    typeContainsScopedRec(adtReg, subst, rawTy, visited, emptyCache)
+    typeContainsScopedRec(adtReg, subst, rawTy, visited, emptyCache, 0)
 }
 
 def methodNamesMatch(cname: String, expected: String, actual: String): Bool =

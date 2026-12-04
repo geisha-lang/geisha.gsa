@@ -1689,6 +1689,10 @@ instance MyFD Int Int { def conv(x) = x + 100 }
 def (MyFD Int b) => demoFdClosure(x: Int): b = { let f = () -> conv(x); f() }
 def (MyFD k a, MyFD k b) => castKeyFd(key: k, x: a): b = x
 def (Add a b c1, Add a b c2) => castAddFd(_l: a, _r: b, x: c1): c2 = x
+concept MarkFd t { def markFd(x: t): Int }
+instance MarkFd Int { def markFd(x) = x + 1 }
+def (MyFD k a, MyFD k b, MarkFd a) => useMarkViaFdEq(key: k, x: a, y: b): Int = markFd(y)
+def (MyFD a15 a16, MyFD b15 b16, MyFD a14 a15, MyFD b14 b15, MyFD a13 a14, MyFD b13 b14, MyFD a12 a13, MyFD b12 b13, MyFD a11 a12, MyFD b11 b12, MyFD a10 a11, MyFD b10 b11, MyFD a9 a10, MyFD b9 b10, MyFD a8 a9, MyFD b8 b9, MyFD a7 a8, MyFD b7 b8, MyFD a6 a7, MyFD b6 b7, MyFD a5 a6, MyFD b5 b6, MyFD a4 a5, MyFD b4 b5, MyFD a3 a4, MyFD b3 b4, MyFD a2 a3, MyFD b2 b3, MyFD a1 a2, MyFD b1 b2, MyFD a0 a1, MyFD b0 b1, MyFD k a0, MyFD k b0) => castReverseChain17(key: k, x: a16): b16 = x
 def laterDistinctPair(x: a, y: b): (a, b) = (x, y)
 
 concept (MyFD Int b) => HasDefaultFd b {
@@ -1738,15 +1742,18 @@ def main(): Void = {
     let r11: Int = castAddFd(true, false, true + false);
     let (lpA, lpB) = laterDistinctPair(9, true);
     let r12 = if (lpA == 9 && lpB) 1 else 0;
+    let r13: Int = useMarkViaFdEq(1, 10, 41);
+    let r14: Int = castReverseChain17(1, 55);
     printLn(
         intToStr(r1) + "|" + intToStr(r2) + "|" + intToStr(r3)
         + "|" + intToStr(r4) + "|" + intToStr(r5) + "|" + intToStr(r6)
         + "|" + intToStr(r7) + "|" + intToStr(r8) + "|" + intToStr(r9)
         + "|" + intToStr(r10) + "|" + intToStr(r11) + "|" + intToStr(r12)
+        + "|" + intToStr(r13) + "|" + intToStr(r14)
     )
 }
 EOF
-T24_EXP="107|27|27|27|27|27|1|105|1|42|27|1"
+T24_EXP="107|27|27|27|27|27|1|105|1|42|27|1|42|55"
 "$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/t24_fundep_regressions$EXE_EXT" "$TMP_DIR/t24_fundep_regressions.sdr"
 assert_eq "fundep_regressions_native" "$T24_EXP" "$("$TMP_DIR/t24_fundep_regressions$EXE_EXT")"
 assert_eq "fundep_regressions_eval" "$T24_EXP" "$("$SIDRA_BIN" eval --no-project - < "$TMP_DIR/t24_fundep_regressions.sdr")"
@@ -1778,7 +1785,18 @@ def (Eq a) => bad(x: Int, y: a): a = cv(x)" \
     "early_quant_rigid|concept FD a b | a -> b { def cv(x: a): b }
 instance FD Int Bool { def cv(x) = true }
 def (Eq a) => bad(x: Int, y: a): a = true
-def main(): Void = ()"; do
+def main(): Void = ()" \
+    "mode_var_only_fn_noscoped_escape|use sys.ffi.{withStack, byteAt}
+def sink(f: Int -> Int): Void = { let _ = cell f; () }
+def main(): Void = withStack(8, (sp: ScopedPtr) -> { sink((x: Int) -> byteAt(sp, x)); () })" \
+    "sibling_mode_adt_noscoped_escape|use sys.ffi.{withStack, byteAt}
+data Pair a b { Pair(a, b) }
+def main(): Void = withStack(8, (sp: ScopedPtr) -> {
+    let f1 = (x: Int) -> x + 1;
+    let f2 = (x: Int) -> byteAt(sp, x);
+    let _ = cell (Pair(1, f1), Pair(2, f2));
+    ()
+})"; do
     r24_name="${r24_spec%%|*}"
     r24_src="${r24_spec#*|}"
     printf '%s\n' "$r24_src" > "$TMP_DIR/t24_neg_${r24_name}.sdr"
