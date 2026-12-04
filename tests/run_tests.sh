@@ -2327,35 +2327,59 @@ if "$SIDRA_BIN" check "$TMP_DIR/t30b_cstruct_self_derive.sdr" >/dev/null 2>&1; t
 fi
 PASS=$((PASS + 1))
 
-# C ABI zeroext verification for Char (unsigned char, 0xFF -> 255) & Bool across `pub extern` + C caller
+# C ABI scalar extension verification for Char (unsigned char, 0xFF -> 255) & Bool across `pub extern` + C caller
+# Matches Clang per-target ABI:
+# - Darwin arm64 / SysV x86_64: zeroext i8 & zeroext i1
+# - Linux AArch64 (AAPCS64):    bare i8 & bare i1 (no zeroext)
+# - Windows x64 (MSVC):         bare i8 & zeroext i1
 cat > "$TMP_DIR/t30b_cabi_char_bool.sdr" << 'EOF'
+extern "c_host_dirty_u8" def cHostDirtyU8(x: Int): Char
 pub extern "sdr_test_ret_char_ff" def retCharFF(x: Char): Char = {
     let n = charToInt(x);
     intToChar(n + 256)
 }
 pub extern "sdr_test_ret_bool" def retBoolNot(b: Bool): Bool = !b
+pub extern "sdr_test_read_dirty_u8" def readDirtyU8(x: Int): Int = charToInt(cHostDirtyU8(x))
 def main(): Void = ()
 EOF
 cat > "$TMP_DIR/t30b_cabi_char_bool_host.c" << 'EOF'
 #include <stdbool.h>
+#include <stdint.h>
 #include <stdio.h>
+unsigned char c_host_dirty_u8(int64_t x) { return (unsigned char)x; }
 extern unsigned char sdr_test_ret_char_ff(unsigned char x);
 extern bool sdr_test_ret_bool(bool b);
+extern int64_t sdr_test_read_dirty_u8(int64_t x);
 int main(void) {
     unsigned char r = sdr_test_ret_char_ff(0xFFu);
     int promoted = (int)r;
     bool b1 = sdr_test_ret_bool(false);
     bool b2 = sdr_test_ret_bool(true);
-    printf("%d|%d|%d\n", promoted, b1 ? 1 : 0, b2 ? 1 : 0);
+    int64_t d = sdr_test_read_dirty_u8(511);
+    printf("%d|%d|%d|%lld\n", promoted, b1 ? 1 : 0, b2 ? 1 : 0, (long long)d);
     return 0;
 }
 EOF
 "$SIDRA_BIN" --no-main -e "$TMP_DIR/t30b_cabi_char_bool.sdr" -o "$TMP_DIR/t30b_cabi_char_bool.ll"
-grep -q "define zeroext i8 @sdr_test_ret_char_ff(i8 zeroext " "$TMP_DIR/t30b_cabi_char_bool.ll" || fail "cabi_char_zeroext_ir" "missing zeroext i8 on sdr_test_ret_char_ff"
-grep -q "define zeroext i1 @sdr_test_ret_bool(i1 zeroext " "$TMP_DIR/t30b_cabi_char_bool.ll" || fail "cabi_bool_zeroext_ir" "missing zeroext i1 on sdr_test_ret_bool"
+HOST_UNAME_S="$(uname -s)"
+HOST_UNAME_M="$(uname -m)"
+case "$HOST_UNAME_S:$HOST_UNAME_M" in
+    Darwin:arm64|Darwin:aarch64|Darwin:x86_64|Linux:x86_64|Linux:amd64)
+        grep -q "define zeroext i8 @sdr_test_ret_char_ff(i8 zeroext " "$TMP_DIR/t30b_cabi_char_bool.ll" || fail "cabi_char_zeroext_ir" "missing zeroext i8 on sdr_test_ret_char_ff"
+        grep -q "define zeroext i1 @sdr_test_ret_bool(i1 zeroext " "$TMP_DIR/t30b_cabi_char_bool.ll" || fail "cabi_bool_zeroext_ir" "missing zeroext i1 on sdr_test_ret_bool"
+        ;;
+    Linux:aarch64|Linux:arm64)
+        grep -q "define i8 @sdr_test_ret_char_ff(i8 " "$TMP_DIR/t30b_cabi_char_bool.ll" || fail "cabi_char_bare_ir" "expected bare i8 (no zeroext) on Linux AArch64"
+        grep -q "define i1 @sdr_test_ret_bool(i1 " "$TMP_DIR/t30b_cabi_char_bool.ll" || fail "cabi_bool_bare_ir" "expected bare i1 (no zeroext) on Linux AArch64"
+        ;;
+    MINGW*|MSYS*|CYGWIN*)
+        grep -q "define i8 @sdr_test_ret_char_ff(i8 " "$TMP_DIR/t30b_cabi_char_bool.ll" || fail "cabi_char_win_ir" "expected bare i8 (no zeroext) on Windows x64"
+        grep -q "define zeroext i1 @sdr_test_ret_bool(i1 zeroext " "$TMP_DIR/t30b_cabi_char_bool.ll" || fail "cabi_bool_win_ir" "missing zeroext i1 on Windows x64"
+        ;;
+esac
 "$SIDRA_BIN" --no-main -c -O2 "$TMP_DIR/t30b_cabi_char_bool.sdr" -o "$TMP_DIR/t30b_cabi_char_bool.o"
 "$CC" $HOST_CC_TARGET -O2 $HOST_CC_PTHREAD "$TMP_DIR/t30b_cabi_char_bool_host.c" "$TMP_DIR/t30b_cabi_char_bool.o" "$SIDRA_RUNTIME" $HOST_CC_LIBS -o "$TMP_DIR/t30b_cabi_char_bool$EXE_EXT"
-assert_eq "cabi_char_bool_zeroext" "255|1|0" "$("$TMP_DIR/t30b_cabi_char_bool$EXE_EXT")"
+assert_eq "cabi_char_bool_zeroext" "255|1|0|255" "$("$TMP_DIR/t30b_cabi_char_bool$EXE_EXT")"
 
 # Negative test: Proxy-based Generic deriving must NOT leak private fields of an opaque ADT outside its defining module
 mkdir -p "$TMP_DIR/t30b_opaque_pkg/src"
