@@ -2382,25 +2382,64 @@ EOF
     fi
 done
 
-# Positive counterparts: explicit instance breaks mutual transparent newtype cycle, and shrinking Wrap(Wrap Int) terminates
+# Negative test (Astra Round 2 P1): bodyless Generic deriving on std.generic rep combinators (Unit/Datatype/Field/Ctor/Prod/Sum) must be rejected
+for rep_case in \
+    "unit:instance Name Unit" \
+    "datatype:instance (Name a) => Name (Datatype l a)" \
+    "field:instance (Name a) => Name (Field l a)" \
+    "prod:instance (Name a, Name b) => Name (Prod a b)"
+do
+    rep_tag="${rep_case%%:*}"
+    rep_body="${rep_case#*:}"
+    cat > "$TMP_DIR/t30b_rep_${rep_tag}.sdr" << EOF
+use std.generic.{Proxy, Unit, Prod, Field, Datatype}
+concept Name a { def name(p: Proxy a): String }
+${rep_body}
+def main(): Void = ()
+EOF
+    if "$SIDRA_BIN" check "$TMP_DIR/t30b_rep_${rep_tag}.sdr" >/dev/null 2>"$TMP_DIR/t30b_rep_${rep_tag}.err"; then
+        echo "FAIL [generic_rep_derive_${rep_tag}]: expected deriving on std.generic rep type to be rejected" >&2
+        exit 1
+    fi
+    if ! grep -q "Generic representation type" "$TMP_DIR/t30b_rep_${rep_tag}.err"; then
+        echo "FAIL [generic_rep_derive_${rep_tag}]: unexpected error: $(cat "$TMP_DIR/t30b_rep_${rep_tag}.err")" >&2
+        exit 1
+    fi
+done
+
+# Positive counterparts: explicit instance breaks mutual transparent newtype cycle, shrinking Wrap(Wrap Int),
+# finite multi-hop chains reusing polymorphic Wrap (`Outer -> Wrap Inner -> Inner -> Wrap Int -> Int`) for both Eq & Proxy
 cat > "$TMP_DIR/t30b_cyc_ok.sdr" << 'EOF'
 use std.generic.Proxy
 concept Name a { def name(p: Proxy a): String }
 instance Name Int { def name(_) = "Int" }
 data Wrap a (a)
 instance (Name a) => Name (Wrap a)
+instance (Eq a) => Eq (Wrap a)
 data Deep(Wrap (Wrap Int)) : Name
+data Inner(Wrap Int) : Eq, Name
+data Outer(Wrap Inner) : Eq, Name
+data Term(Int)
+instance Name Term { def name(_) = "Leaf" }
+data Mid(Wrap Term) : Name
+data Top(Wrap Mid) : Name
 data A(B) : Name
 data B(A)
 instance Name B { def name(_) = "Berry" }
 def main(): Void = {
     let pA: Proxy A = Proxy;
     let pD: Proxy Deep = Proxy;
-    printLn(name(pA) + "|" + name(pD))
+    let pO: Proxy Outer = Proxy;
+    let pT: Proxy Top = Proxy;
+    let o1 = Outer(Wrap(Inner(Wrap(42))));
+    let o2 = Outer(Wrap(Inner(Wrap(42))));
+    let o3 = Outer(Wrap(Inner(Wrap(99))));
+    let eqStr = if (o1 == o2 && !(o1 == o3)) "eq" else "neq";
+    printLn(name(pA) + "|" + name(pD) + "|" + name(pO) + "|" + name(pT) + "|" + eqStr)
 }
 EOF
 "$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/t30b_cyc_ok$EXE_EXT" "$TMP_DIR/t30b_cyc_ok.sdr"
-assert_eq "generic_proxy_cycle_ok" "Berry|Int" "$("$TMP_DIR/t30b_cyc_ok$EXE_EXT")"
+assert_eq "generic_proxy_cycle_ok" "Berry|Int|Int|Leaf|eq" "$("$TMP_DIR/t30b_cyc_ok$EXE_EXT")"
 
 # Negative test: nested selfTv in unsupported param/return positions reports clear method/parameter error
 cat > "$TMP_DIR/t30b_nested_self.sdr" << 'EOF'
