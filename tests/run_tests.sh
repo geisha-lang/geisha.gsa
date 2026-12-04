@@ -1599,32 +1599,84 @@ data Vec2 {
     MkVec2 { x: Float, y: Float },
 }
 
-instance Add Vec2 {
+data Mat2 {
+    MkMat2 { a: Float, b: Float, c: Float, d: Float },
+}
+
+data Plot {
+    Plot(Int),
+}
+
+data PlotPart {
+    PlotPart(Int),
+}
+
+instance Add Vec2 Vec2 Vec2 {
     def (+)(a: Vec2, b: Vec2): Vec2 = MkVec2 { x: a.x + b.x, y: a.y + b.y }
 }
 
-concept Scale a b c | a b -> c {
-    def scale(x: a, y: b): c
+instance Add Vec2 Float Vec2 {
+    def (+)(a: Vec2, s: Float): Vec2 = MkVec2 { x: a.x + s, y: a.y + s }
 }
 
-instance Scale Float Vec2 Vec2 {
-    def scale(s: Float, a: Vec2): Vec2 = MkVec2 { x: s * a.x, y: s * a.y }
+instance Add Float Vec2 Vec2 {
+    def (+)(s: Float, a: Vec2): Vec2 = MkVec2 { x: s + a.x, y: s + a.y }
 }
 
-instance Scale Vec2 Float Vec2 {
-    def scale(a: Vec2, s: Float): Vec2 = MkVec2 { x: a.x * s, y: a.y * s }
+instance Mul Float Vec2 Vec2 {
+    def (*)(s: Float, a: Vec2): Vec2 = MkVec2 { x: s * a.x, y: s * a.y }
+}
+
+instance Mul Vec2 Float Vec2 {
+    def (*)(a: Vec2, s: Float): Vec2 = MkVec2 { x: a.x * s, y: a.y * s }
+}
+
+instance Mul Mat2 Vec2 Vec2 {
+    def (*)(m: Mat2, v: Vec2): Vec2 = MkVec2 {
+        x: m.a * v.x + m.b * v.y,
+        y: m.c * v.x + m.d * v.y,
+    }
+}
+
+instance Add Plot PlotPart Plot {
+    def (+)(p: Plot, part: PlotPart): Plot = match (p, part) { (Plot(a), PlotPart(b)) -> Plot(a + b) }
 }
 
 def main(): Void = {
     let v = MkVec2 { x: 2.0, y: 3.0 };
-    let one = MkVec2 { x: 1.0, y: 1.0 };
-    let r = (scale(2.0, v) + one) + scale(v, 3.0);
-    // 2.0*(2,3)+(1,1) = (5,7); v*3 = (6,9); sum = (11, 16)
-    printLn(intToStr(floatToInt(r.x)) + "|" + intToStr(floatToInt(r.y)))
+    let r = (2.0 * v + 1.0) + (v * 3.0);
+    // 2.0*(2,3)+1 = (5,7); v*3 = (6,9); sum = (11, 16)
+    let m = MkMat2 { a: 1.0, b: 2.0, c: 3.0, d: 4.0 };
+    let mv = m * v; // (1*2+2*3, 3*2+4*3) = (8, 18)
+    let p = Plot(10) + PlotPart(5) + PlotPart(7);
+    let pv = match p { Plot(n) -> n };
+    printLn(
+        intToStr(floatToInt(r.x)) + "|" + intToStr(floatToInt(r.y))
+        + "|" + intToStr(floatToInt(mv.x)) + "|" + intToStr(floatToInt(mv.y))
+        + "|" + intToStr(pv)
+    )
 }
 EOF
 "$SIDRA_BIN" -o "$TMP_DIR/t24_hetero_ops" "$TMP_DIR/t24_hetero_ops.sdr"
-assert_eq "hetero_fundep_ops" "11|16" "$("$TMP_DIR/t24_hetero_ops")"
+assert_eq "hetero_fundep_ops" "11|16|8|18|22" "$("$TMP_DIR/t24_hetero_ops")"
+assert_eq "hetero_fundep_ops_eval" "11|16|8|18|22" "$("$SIDRA_BIN" eval --no-project '
+use std.str.intToStr
+data Plot { Plot(Int) }
+data PlotPart { PlotPart(Int) }
+instance Add Plot PlotPart Plot { def (+)(p, part) = match (p, part) { (Plot(a), PlotPart(b)) -> Plot(a + b) } }
+data Vec2 { Vec2 { x: Float, y: Float } }
+data Mat2 { Mat2 { a: Float, b: Float, c: Float, d: Float } }
+instance Add Vec2 Vec2 Vec2 { def (+)(a, b) = Vec2 { x: a.x + b.x, y: a.y + b.y } }
+instance Add Vec2 Float Vec2 { def (+)(a, s) = Vec2 { x: a.x + s, y: a.y + s } }
+instance Mul Float Vec2 Vec2 { def (*)(s, a) = Vec2 { x: s * a.x, y: s * a.y } }
+instance Mul Vec2 Float Vec2 { def (*)(a, s) = Vec2 { x: a.x * s, y: a.y * s } }
+instance Mul Mat2 Vec2 Vec2 { def (*)(m, v) = Vec2 { x: m.a * v.x + m.b * v.y, y: m.c * v.x + m.d * v.y } }
+let v = Vec2 { x: 2.0, y: 3.0 };
+let r = (2.0 * v + 1.0) + (v * 3.0);
+let mv = Mat2 { a: 1.0, b: 2.0, c: 3.0, d: 4.0 } * v;
+let pv = match (Plot(10) + PlotPart(5) + PlotPart(7)) { Plot(n) -> n };
+printLn(intToStr(floatToInt(r.x)) + "|" + intToStr(floatToInt(r.y)) + "|" + intToStr(floatToInt(mv.x)) + "|" + intToStr(floatToInt(mv.y)) + "|" + intToStr(pv))
+')"
 
 # 25. First-class `Float32`, `std.math` LLVM intrinsics, 64-bit `Ptr` ops, and Leaf-Loop Safepoint Omission
 cat > "$TMP_DIR/t25_f32_math.sdr" << 'EOF'
@@ -14517,7 +14569,7 @@ PASS=$((PASS + 1))
 # (c) Hidden arithmetic/bitwise method aliases (`def add` in `instance Add`) are rejected
 cat > "$TMP_DIR/t66_no_hidden_add_alias.sdr" << 'EOF'
 data Num { Num(Int) }
-instance Add Num {
+instance Add Num Num Num {
     def add(a, b) = match (a, b) { (Num(x), Num(y)) -> Num(x + y) }
 }
 def main(): Void = ()
@@ -15227,9 +15279,9 @@ PASS=$((PASS + 1))
 
 cat > "$TMP_DIR/t66_impure_hetero_add.sdr" << 'EOF'
 def hits = cell 0
-instance Add Bool { def (+)(a, b) = { hits <- @hits + 1; true } }
+instance Add Int Bool Bool { def (+)(a, b) = { hits <- @hits + 1; true } }
 def seven(x: Bool): Int
-    requires x + true
+    requires 1 + x
 = 7
 def main(): Void = { let _ = seven(true); () }
 EOF
@@ -15238,7 +15290,7 @@ T66_IHA_ERR="$("$SIDRA_BIN" check "$TMP_DIR/t66_impure_hetero_add.sdr" 2>&1)"
 T66_IHA_RC=$?
 set -e
 if [ "$T66_IHA_RC" -eq 0 ] || ! printf '%s' "$T66_IHA_ERR" | grep -q "Purity error"; then
-    echo "FAIL [stage2_impure_hetero_add]: expected Purity error for impure Add Bool, got rc=$T66_IHA_RC: $T66_IHA_ERR" >&2
+    echo "FAIL [stage2_impure_hetero_add]: expected Purity error for impure Add Int Bool Bool, got rc=$T66_IHA_RC: $T66_IHA_ERR" >&2
     exit 1
 fi
 PASS=$((PASS + 1))
@@ -16729,7 +16781,7 @@ if ! grep -q "define internal void @__sidra_main() noinline nounwind" "$TMP_DIR/
 fi
 PASS=$((PASS + 1))
 
-# 71. Stage 5: `sys.ffi.RawPtr` unification (`Ptr`/`ScopedPtr`, `Float32` F32 ops) & 1-param `Add`/`Sub`/`Mul`/`Div` (no SIMD scalar broadcast)
+# 71. Stage 5: `sys.ffi.RawPtr` unification (`Ptr`/`ScopedPtr`, `Float32` F32 ops) & slim `std.simd` (no SIMD scalar broadcast) + 3-param `Add`/`Sub`/`Mul`/`Div`
 cat > "$TMP_DIR/t71_stage5_rawptr_pos.sdr" << 'EOF'
 use std.str.intToStr
 use std.bytes.{bytesNew, bytesPushByte, bytesToString}
@@ -16844,7 +16896,7 @@ echo "PASS [stage5_copyFromStr_overlen_all_backends]: over-length copyFromStr re
 PASS=$((PASS + 1))
 
 # Negative checks: ScopedPtr escape via RawPtr.offset rejected; removed sys.ffi duplicates rejected;
-# SIMD scalar broadcast & 3-param Add/Sub/Mul/Div rejected.
+# SIMD scalar broadcast & 1-param Add/Sub/Mul/Div rejected.
 for s5_spec in \
     "rawptr_escape_offset|use sys.ffi.{withStack, offset}
 def main(): Void = { let _ = withStack(8, sp -> offset(sp, 4)); () }" \
@@ -16856,8 +16908,8 @@ def main(): Void = ()" \
 def main(): Void = { let v: U8x16 = iota(); let _ = v + 1; () }" \
     "simd_no_scalar_f32_f64|use std.simd.{F32x8, iota}
 def main(): Void = { let v: F32x8 = iota(); let _ = v + 1.0; () }" \
-    "add_arity_3_rejected|data Box(Int)
-instance Add Box Box Box { def (+)(a, b) = a }
+    "add_arity_1_rejected|data Box(Int)
+instance Add Box { def (+)(a, b) = a }
 def main(): Void = ()" \
     "internal_scopedPtrCopyFromStr|use sys.ffi.withStack
 def main(): Void = withStack(8, sp -> __scopedPtrCopyFromStr(sp, 0, \"ok\", 2))"; do
@@ -16869,7 +16921,7 @@ def main(): Void = withStack(8, sp -> __scopedPtrCopyFromStr(sp, 0, \"ok\", 2))"
         exit 1
     fi
 done
-echo "PASS [stage5_neg_checks]: all 7 Stage 5 RawPtr/SIMD/1-param-Add/internal-intrinsic rejections verified"
+echo "PASS [stage5_neg_checks]: all 7 Stage 5 RawPtr/SIMD/3-param-Add/internal-intrinsic rejections verified"
 PASS=$((PASS + 1))
 
 # `sidra doc sys.ffi` preserves RawPtr method parameter names and `///` doc comments,
