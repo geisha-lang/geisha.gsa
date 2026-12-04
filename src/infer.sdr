@@ -53,7 +53,7 @@ use infer.unify.{Kind, KStar, WantedConstraint, MkWanted, InferCtx, modulePrefix
 pub use infer.concepts.{
     decomposeAdtType, matchInstancePattern, matchInstancePatList, isConcreteTypeSend
 }
-use infer.concepts.{SendNo, instantiateScheme, joinTypeListStr, applyFunDeps, expandGivenClosure, evalSendStatus, dischargeSendIf, hasNonModeTypeVar, collectEnvFtv, addUniqueConstraint, collectFtvsInTypeList, dischargeWantedFixedPoint, generalizeType, typeContainsScopedCached, substFormTypeAnnotations, inferPass3Concepts, inferPass4Instances}
+use infer.concepts.{SendNo, instantiateScheme, joinTypeListStr, applyFunDeps, expandGivenClosure, buildGivenFunDepEqSubst, evalSendStatus, dischargeSendIf, hasNonModeTypeVar, collectEnvFtv, addUniqueConstraint, collectFtvsInTypeList, dischargeWantedFixedPoint, generalizeType, typeContainsScopedCached, substFormTypeAnnotations, inferPass3Concepts, inferPass4Instances}
 pub use infer.objc.{computeObjcMethodEncoding}
 use infer.objc.{checkObjcMethodEncodingCall, checkObjcCheckEncodingCall}
 
@@ -3427,21 +3427,23 @@ def inferProgramOnce(rawDefs: List Def): Result InferOutput String = {
 
             let generalScm = match annotBodyOpt {
                 Some(abody) -> {
-                    // Rigid type parameter check: universally quantified non-mode type parameters
-                    // declared in the signature must not be unified with concrete types or with
-                    // distinct quantified type parameters during body inference.
+                    let zAbody0 = zonkType(ctx.subst, abody);
+                    let remRes = dischargeWantedFixedPoint(ctx, defWanted, givenCs, ftvOrdered(zAbody0))?;
+                    // Rigid type parameter check (run AFTER discharging wanted constraints so
+                    // late FunDep improvements cannot silently rewrite a quantified parameter):
+                    // universally quantified non-mode type parameters may only unify with types
+                    // proven equal by FunDeps among the function's own `givenCs`.
+                    let givenEqSub = buildGivenFunDepEqSubst(ctx, givenCs);
                     tryForEach(userAnnotVs, uv ->
                         if (isModeVarName(uv)) Ok(())
                         else {
                             let zuv = zonkType(ctx.subst, TyVar(uv));
-                            match zuv {
-                                TyVar(zv) if (zv == uv) -> Ok(()),
-                                _ -> returnPatErr(d.dpos, "Cannot unify rigid type parameter '" + uv + "' with '" + typeToString(zuv) + "'"),
-                            }
+                            let eqL = zonkType(givenEqSub, TyVar(uv));
+                            let eqR = zonkType(givenEqSub, zuv);
+                            if (typesEqual(eqL, eqR)) Ok(())
+                            else returnPatErr(d.dpos, "Cannot unify rigid type parameter '" + uv + "' with '" + typeToString(zuv) + "'")
                         }
                     )?;
-                    let zAbody0 = zonkType(ctx.subst, abody);
-                    let remRes = dischargeWantedFixedPoint(ctx, defWanted, givenCs, ftvOrdered(zAbody0))?;
                     let zAbody = zonkType(ctx.subst, zAbody0);
                     let allVs = collectModeFtvsInType(zAbody, userAnnotVs);
                     let allCs = cell (zonkConstraintsExcept(ctx.subst, allVs, givenCs));
@@ -3524,6 +3526,7 @@ def inferProgramOnce(rawDefs: List Def): Result InferOutput String = {
             };
 
             let infZonked = zonkForm(ctx.subst, infZonked0);
+            forEach(userAnnotVs, uv -> if (!isModeVarName(uv)) { let _ = mapRemove(ctx.subst, uv); () });
             mapInsert(baseMap, d.ident, generalScm);
             // Backfill any earlier unannotated forward-referencing defs once their shared
             // type vars are no longer in `unannotatedNames`, propagating constraints too.

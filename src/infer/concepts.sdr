@@ -11,7 +11,7 @@ use ast.{
     Span, emptySpan,
     VisPublic,
     Type, TyVoid, TyVar, TyCon, TyArr, TyTuple, TyComp,
-    isModeVarName, isLabelTypeName, isSkolemTypeName, composeTypes, headTypeConName, ftvOrdered, listContainsStr, addUniqueStr, findStrIndex, tryZipForEach, typeToString, prettySymbolName, prettyType, typesEqual, typeListsEqual,
+    isModeVarName, isLabelTypeName, isSkolemTypeName, composeTypes, headTypeConName, ftvOrdered, listContainsStr, addUniqueStr, findStrIndex, forEachZip, tryZipForEach, typeToString, prettySymbolName, prettyType, typesEqual, typeListsEqual,
     ConstraintSpec, MkConstraint, FunDep,
     Scheme, ScmMono, ScmPoly, ScmPolyConstrained, ScmSlot,
     schemeBody, schemeTypeParams, schemeConstraints,
@@ -257,6 +257,44 @@ def nthTypeOpt(ts: List Type, idx: Int): Option Type = match ts {
     Cons(h, t) -> if (idx <= 0) Some(h) else nthTypeOpt(t, idx - 1),
 }
 
+pub def buildGivenFunDepEqSubst(ctx: InferCtx, givenCs: List ConstraintSpec): Map String Type = {
+    let eqSub: Map String Type = mapNew();
+    let givenClosure = expandGivenClosure(ctx, givenCs);
+    let changed = cell true;
+    let rounds = cell 0;
+    while (@changed && @rounds < 16) {
+        changed <- false;
+        rounds <- @rounds + 1;
+        forEach(givenClosure, (g1: ConstraintSpec) ->
+            forEach(mapGet(ctx.conceptReg, g1.conceptName), (cinfo: ConceptInfo) ->
+                forEach(cinfo.fundeps, (fd: FunDep) ->
+                    forEach(givenClosure, (g2: ConstraintSpec) ->
+                        if (g2.conceptName == g1.conceptName) {
+                            let l1 = zonkTypeList(eqSub, selectTypesByNames(cinfo.typeParams, fd.fdLhs, g1.typeArgs));
+                            let l2 = zonkTypeList(eqSub, selectTypesByNames(cinfo.typeParams, fd.fdLhs, g2.typeArgs));
+                            if (typeListsEqual(l1, l2)) {
+                                let r1 = selectTypesByNames(cinfo.typeParams, fd.fdRhs, g1.typeArgs);
+                                let r2 = selectTypesByNames(cinfo.typeParams, fd.fdRhs, g2.typeArgs);
+                                forEachZip(r1, r2, (t1, t2) -> {
+                                    let z1 = zonkType(eqSub, t1);
+                                    let z2 = zonkType(eqSub, t2);
+                                    if (!typesEqual(z1, z2)) {
+                                        match unifyTypes(eqSub, z1, z2, emptySpan()) {
+                                            Ok(_) -> { changed <- true },
+                                            Err(_) -> (),
+                                        }
+                                    }
+                                })
+                            }
+                        }
+                    )
+                )
+            )
+        )
+    };
+    eqSub
+}
+
 pub def applyFunDeps(
     ctx: InferCtx,
     cname: String,
@@ -391,6 +429,98 @@ def bindMatchedModesList(subst: Map String Type, pats: List Type, concs: List Ty
     _ -> Ok(()),
 }
 
+def dischargeNoScopedConstraint(
+    ctx: InferCtx,
+    rawTy: Type,
+    sp: Span,
+    given: List ConstraintSpec,
+    residual: Cell (List WantedConstraint),
+    visited: Map String Bool,
+    depth: Int
+): Result Void String =
+    if (depth > 32) Ok(())
+    else {
+        let zt = zonkType(ctx.subst, rawTy);
+        if (typeContainsScopedCached(ctx, zt)) {
+            Err(typeErr(sp, "Scoped value ('ScopedPtr' / '$Scoped' closure) cannot escape its scope or be stored in a mutable container: '" + typeToString(zt) + "'"))
+        } else if (!hasNonModeTypeVar(ftvOrdered(zt))) {
+            Ok(())
+        } else {
+            let givenClosure = expandGivenClosure(ctx, given);
+            if (constraintListContains(givenClosure, "NoScoped", [zt])) Ok(())
+            else match zt {
+                TyVoid -> Ok(()),
+                TyVar(v) -> {
+                    pushResidualWanted(residual, "NoScoped", [TyVar(v)], sp);
+                    Ok(())
+                },
+                TyTuple(es) -> tryForEach(es, el ->
+                    dischargeNoScopedConstraint(ctx, el, sp, given, residual, visited, depth + 1)
+                ),
+                TyArr(m, _, _) -> match zonkType(ctx.subst, m) {
+                    TyCon(mn) ->
+                        if (mn == "$Scoped") Err(typeErr(sp, "Scoped value ('ScopedPtr' / '$Scoped' closure) cannot escape its scope or be stored in a mutable container: '" + typeToString(zt) + "'"))
+                        else Ok(()),
+                    _ -> {
+                        pushResidualWanted(residual, "NoScoped", [zt], sp);
+                        Ok(())
+                    },
+                },
+                TyCon(name) ->
+                    if (mapContains(visited, name)) Ok(())
+                    else match mapGet(ctx.adtReg, name) {
+                        Some(ainfo) -> {
+                            mapInsert(visited, name, true);
+                            tryForEach(ainfo.variants, (v: VariantInfo) ->
+                                tryForEach(v.fieldTypes, ft ->
+                                    dischargeNoScopedConstraint(ctx, ft, sp, given, residual, visited, depth + 1)
+                                )
+                            )
+                        },
+                        None -> {
+                            pushResidualWanted(residual, "NoScoped", [zt], sp);
+                            Ok(())
+                        },
+                    },
+                TyComp(_, _) -> {
+                    let (headTy, targs) = unrollTyComp(zt, Nil);
+                    match headTy {
+                        TyCon(baseName) ->
+                            if (baseName == "Simd") Ok(())
+                            else match mapGet(ctx.adtReg, baseName) {
+                                Some(ainfo) -> {
+                                    let key = mangleType(zt);
+                                    if (mapContains(visited, key)) Ok(())
+                                    else {
+                                        mapInsert(visited, key, true);
+                                        tryForEach(targs, ta ->
+                                            dischargeNoScopedConstraint(ctx, ta, sp, given, residual, visited, depth + 1)
+                                        )?;
+                                        let sub = buildPairMap(ainfo.typeParams, targs);
+                                        tryForEach(ainfo.variants, (v: VariantInfo) ->
+                                            tryForEach(v.fieldTypes, ft ->
+                                                dischargeNoScopedConstraint(ctx, applyExplicitSubst(ft, sub), sp, given, residual, visited, depth + 1)
+                                            )
+                                        )
+                                    }
+                                },
+                                None -> tryForEach(targs, ta ->
+                                    dischargeNoScopedConstraint(ctx, ta, sp, given, residual, visited, depth + 1)
+                                ),
+                            },
+                        _ -> {
+                            tryForEach(targs, ta ->
+                                dischargeNoScopedConstraint(ctx, ta, sp, given, residual, visited, depth + 1)
+                            )?;
+                            pushResidualWanted(residual, "NoScoped", [zt], sp);
+                            Ok(())
+                        },
+                    }
+                },
+            }
+        }
+    }
+
 def dischargeConstraint(
     ctx: InferCtx,
     wc: WantedConstraint,
@@ -422,26 +552,8 @@ def dischargeConstraint(
             }
         } else if (wc.wcConcept == "NoScoped") {
             match zArgs0 {
-                Cons(targetTy, _) -> {
-                    let zt = zonkType(ctx.subst, targetTy);
-                    if (typeContainsScopedCached(ctx, zt)) {
-                        Err(typeErr(wc.wcSpan, "Scoped value ('ScopedPtr' / '$Scoped' closure) cannot escape its scope or be stored in a mutable container: '" + typeToString(zt) + "'"))
-                    } else if (!hasNonModeTypeVar(ftvOrdered(zt))) {
-                        Ok(())
-                    } else {
-                        let givenClosure = expandGivenClosure(ctx, given);
-                        if (constraintListContains(givenClosure, "NoScoped", [zt])) Ok(())
-                        else match zt {
-                            TyTuple(es) -> tryForEach(es, el ->
-                                dischargeConstraint(ctx, MkWanted { wcConcept: "NoScoped", wcArgs: [el], wcSpan: wc.wcSpan }, given, residual, depth + 1)
-                            ),
-                            _ -> {
-                                residual <- Cons(MkWanted { wcConcept: "NoScoped", wcArgs: [zt], wcSpan: wc.wcSpan }, @residual);
-                                Ok(())
-                            },
-                        }
-                    }
-                },
+                Cons(targetTy, _) ->
+                    dischargeNoScopedConstraint(ctx, targetTy, wc.wcSpan, given, residual, mapNew(), depth),
                 Nil -> Ok(()),
             }
         } else if (wc.wcConcept == "$builtin.KnownLabel") {

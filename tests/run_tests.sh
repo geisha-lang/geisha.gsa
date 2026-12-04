@@ -1687,15 +1687,23 @@ use std.str.intToStr
 concept MyFD a b | a -> b { def conv(x: a): b }
 instance MyFD Int Int { def conv(x) = x + 100 }
 def (MyFD Int b) => demoFdClosure(x: Int): b = { let f = () -> conv(x); f() }
+def (MyFD k a, MyFD k b) => castKeyFd(key: k, x: a): b = x
+def (Add a b c1, Add a b c2) => castAddFd(_l: a, _r: b, x: c1): c2 = x
+def laterDistinctPair(x: a, y: b): (a, b) = (x, y)
 
 concept (MyFD Int b) => HasDefaultFd b {
     def nestedDefaultFd(x: Int): b = { let f = () -> conv(x); f() }
 }
 instance HasDefaultFd Int {}
 
+data Pair2 a b { Pair2(a, b) }
+
 def demoCellPolyRead(x) = {
     let f = y -> { let c = cell (x, y); match @c { (_, v) -> v } };
-    (f(1), f(true))
+    let g = y -> { let c = cell Pair2(x, y); match @c { Pair2(_, v) -> v } };
+    let (a1, b1) = (f(1), f(true));
+    let (a2, b2) = (g(2), g(false));
+    (a1 + a2, b1 && !b2)
 }
 
 instance Add Bool Bool Int { def (+)(x, y) = if (x && !y) 27 else 13 }
@@ -1725,15 +1733,20 @@ def main(): Void = {
     let r6: Int = bumpUnann(Box(6));
     let r7 = if (usePickGiven(TagA)) 1 else 0;
     let r8: Int = nestedDefaultFd(5);
-    let r9 = match demoCellPolyRead(()) { (n, b) -> if (n == 1 && b) 1 else 0 };
+    let r9 = match demoCellPolyRead(()) { (n, b) -> if (n == 3 && b) 1 else 0 };
+    let r10: Int = castKeyFd(1, 42);
+    let r11: Int = castAddFd(true, false, true + false);
+    let (lpA, lpB) = laterDistinctPair(9, true);
+    let r12 = if (lpA == 9 && lpB) 1 else 0;
     printLn(
         intToStr(r1) + "|" + intToStr(r2) + "|" + intToStr(r3)
         + "|" + intToStr(r4) + "|" + intToStr(r5) + "|" + intToStr(r6)
         + "|" + intToStr(r7) + "|" + intToStr(r8) + "|" + intToStr(r9)
+        + "|" + intToStr(r10) + "|" + intToStr(r11) + "|" + intToStr(r12)
     )
 }
 EOF
-T24_EXP="107|27|27|27|27|27|1|105|1"
+T24_EXP="107|27|27|27|27|27|1|105|1|42|27|1"
 "$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/t24_fundep_regressions$EXE_EXT" "$TMP_DIR/t24_fundep_regressions.sdr"
 assert_eq "fundep_regressions_native" "$T24_EXP" "$("$TMP_DIR/t24_fundep_regressions$EXE_EXT")"
 assert_eq "fundep_regressions_eval" "$T24_EXP" "$("$SIDRA_BIN" eval --no-project - < "$TMP_DIR/t24_fundep_regressions.sdr")"
@@ -1753,7 +1766,19 @@ def (FD Int b) => bad(x: Int): Int = { let f = () -> cv(x); f() }
 def main(): Void = ()" \
     "cell_poly_noscoped_escape|use sys.ffi.withStack
 def demo(x) = { let f = y -> { let c = cell (x, y); match @c { (_, v) -> v } }; withStack(8, sp -> { let _ = f(sp); () }) }
-def main(): Void = demo(())"; do
+def main(): Void = demo(())" \
+    "cell_poly_adt_noscoped_escape|use sys.ffi.withStack
+data Pair a b { Pair(a, b) }
+def demo(x) = { let f = y -> { let c = cell Pair(x, y); match @c { Pair(_, v) -> v } }; withStack(8, sp -> { let _ = f(sp); () }) }
+def main(): Void = demo(())" \
+    "late_forward_fundep_rigid|concept FD a b | a -> b { def cv(x: a): b }
+instance FD Int Bool { def cv(x) = true }
+def main(): Void = if (bad(8, 9) == 9) () else ()
+def (Eq a) => bad(x: Int, y: a): a = cv(x)" \
+    "early_quant_rigid|concept FD a b | a -> b { def cv(x: a): b }
+instance FD Int Bool { def cv(x) = true }
+def (Eq a) => bad(x: Int, y: a): a = true
+def main(): Void = ()"; do
     r24_name="${r24_spec%%|*}"
     r24_src="${r24_spec#*|}"
     printf '%s\n' "$r24_src" > "$TMP_DIR/t24_neg_${r24_name}.sdr"
