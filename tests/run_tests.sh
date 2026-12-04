@@ -17897,5 +17897,185 @@ PY
 done
 PASS=$((PASS + 1))
 
+# 76. Nested polymorphic local `let` / `?` join-point free-variable forwarding & deep self-tail recursion under `--dev` (`--opt=0`)
+cat > "$TMP_DIR/t76_dev_poly_fv_and_tco.sdr" << 'EOF'
+use std.control.{forEach, tryMap}
+use std.str.{intToStr}
+
+data PairBox { PairBoxVal(Int, String) }
+
+def checkPairWithNestedTry(items: List Int, tag: String): Result Int String = {
+    let acc = cell 0;
+    forEach(items, x -> {
+        acc <- @acc + x
+    });
+    let total = @acc;
+    let out =
+        if (total > 0) {
+            let box = PairBoxVal(total, tag);
+            let res: Result (List String) String = tryMap(items, n -> {
+                let itemLabel = match box {
+                    PairBoxVal(t, s) -> s + ":" + intToStr(t + n),
+                };
+                if (n < 0) {
+                    if (n == -99) {
+                        Err("neg99")?
+                    } else {
+                        Err("neg")?
+                    }
+                } else {
+                    ()
+                };
+                if (n == 0) {
+                    let _ = if (false) Err("zero")? else ();
+                    ()
+                };
+                Ok(itemLabel)
+            });
+            match res? {
+                Cons(h, _) -> h,
+                Nil -> tag,
+            }
+        } else {
+            tag
+        };
+    Ok(strLen(out) + total)
+}
+
+def nestedPolyLocalCapture(xs: List Int, label: String): Result (List String) String = {
+    let fmt = (n: Int) -> Ok(label + ":" + intToStr(n));
+    let wrap = (n: Int) -> {
+        let s = fmt(n)?;
+        Ok(s + "!")
+    };
+    let useFirstClass = (n: Int) -> {
+        let b = wrap(n + 1)?;
+        Ok(b)
+    };
+    let _ignore = xs;
+    let a = match tryMap([41], fmt)? {
+        Cons(h, _) -> h,
+        Nil -> "",
+    };
+    let b = useFirstClass(41)?;
+    let xs2 = [a, b];
+    // Also exercise non-recursive `let` RHS shadowing calling outer poly-lifted `fmt`
+    let shadowFmt = {
+        let fmt = fmt(9)?;
+        fmt
+    };
+    Ok(Cons(shadowFmt, xs2))
+}
+
+def applyIntFn(g: Int -> Int, n: Int): Int = g(n)
+
+def checkPolyShadowParam(x: Int): Int = {
+    let f = unused -> x;
+    let g = (x: Int, unused) -> f(true);
+    g(23, false)
+}
+
+def checkPolyShadowLocal(x: Int): Int = {
+    let f = unused -> x;
+    let g = unused -> { let x = 23; f(false) };
+    g(true)
+}
+
+def checkPolyShadowPass(x: Int): Int = {
+    let f = unused -> x;
+    let g = (x: Int, unused) -> applyIntFn(f, 0);
+    g(23, true)
+}
+
+def checkPolyShadowReturn(x: Int): Int -> Int = {
+    let f = unused -> x;
+    let g = (x: Int, unused) -> f;
+    g(23, false)
+}
+
+def checkPolyShadowGuard(x: Int): Int = {
+    let f = unused -> x;
+    let g = (n: Int, unused) -> match Some(n) {
+        Some(x) if (f(false) == 11) -> x,
+        _ -> 0,
+    };
+    g(23, true)
+}
+
+def checkPolyRhsSelfRef(x: Int): Int = {
+    let f = unused -> { let x = x + 1; x };
+    f(false)
+}
+
+def checkPolyNestedCompose(x: Int): Int = {
+    let outer = unused -> {
+        let inner = unused2 -> x;
+        let x = 99;
+        inner(false) + x
+    };
+    let x = 200;
+    outer(false) + x
+}
+
+def deepTailSum(n: Int, acc: Int): Int =
+    if (n <= 0) acc else deepTailSum(n - 1, acc + 1)
+
+def main(): Void = {
+    match checkPairWithNestedTry([1, 2, 3], "ok") {
+        Ok(v) -> if (v != 10) panic("bad nested try sum: " + intToStr(v)),
+        Err(e) -> panic("unexpected err: " + e),
+    };
+    match checkPairWithNestedTry([100, 0, -99], "ok") {
+        Ok(_) -> panic("expected Err"),
+        Err(e) -> if (e != "neg99") panic("wrong err: " + e),
+    };
+    match nestedPolyLocalCapture([1], "k") {
+        Ok(Cons(a, Cons(b, Cons(c, Nil)))) ->
+            if (a != "k:9" || b != "k:41" || c != "k:42!") panic("bad poly capture"),
+        Ok(_) -> panic("unexpected list shape"),
+        Err(e) -> panic("unexpected poly err: " + e),
+    };
+    let s1 = checkPolyShadowParam(11);
+    let s2 = checkPolyShadowLocal(11);
+    let s3 = checkPolyShadowPass(11);
+    let retFn = checkPolyShadowReturn(11);
+    let s4 = retFn(0);
+    let s5 = checkPolyShadowGuard(11);
+    let s6 = checkPolyRhsSelfRef(11);
+    let s7 = checkPolyNestedCompose(11);
+    if (s1 != 11 || s2 != 11 || s3 != 11 || s4 != 11 || s5 != 23 || s6 != 12 || s7 != 310) {
+        panic("bad poly lexical shadow: " + intToStr(s1) + "," + intToStr(s2) + "," + intToStr(s3) + "," + intToStr(s4) + "," + intToStr(s5) + "," + intToStr(s6) + "," + intToStr(s7))
+    };
+    let s = deepTailSum(500000, 0);
+    if (s != 500000) panic("bad deepTailSum: " + intToStr(s));
+    printLn("dev_poly_fv_and_tco_ok")
+}
+EOF
+if ! T76_CHECK="$("$SIDRA_BIN" check "$TMP_DIR/t76_dev_poly_fv_and_tco.sdr" 2>&1)"; then
+    echo "FAIL [dev_poly_fv_and_tco_check]: sidra check failed: $T76_CHECK" >&2
+    exit 1
+fi
+if echo "$T76_CHECK" | grep -q "warning\["; then
+    echo "FAIL [dev_poly_fv_and_tco_check]: unexpected warning: $T76_CHECK" >&2
+    exit 1
+fi
+T76_DEV_OUT="$("$SIDRA_BIN" run --dev --no-cache --runtime "$SIDRA_RUNTIME" "$TMP_DIR/t76_dev_poly_fv_and_tco.sdr")"
+if [ "$T76_DEV_OUT" != "dev_poly_fv_and_tco_ok" ]; then
+    echo "FAIL [dev_poly_fv_and_tco_dev]: expected dev_poly_fv_and_tco_ok, got: $T76_DEV_OUT" >&2
+    exit 1
+fi
+T76_O2_OUT="$("$SIDRA_BIN" run -O2 --no-cache --runtime "$SIDRA_RUNTIME" "$TMP_DIR/t76_dev_poly_fv_and_tco.sdr")"
+if [ "$T76_O2_OUT" != "dev_poly_fv_and_tco_ok" ]; then
+    echo "FAIL [dev_poly_fv_and_tco_o2]: expected dev_poly_fv_and_tco_ok, got: $T76_O2_OUT" >&2
+    exit 1
+fi
+T76_DBG_OUT="$("$SIDRA_BIN" run -g --no-cache --runtime "$SIDRA_RUNTIME" "$TMP_DIR/t76_dev_poly_fv_and_tco.sdr")"
+if [ "$T76_DBG_OUT" != "dev_poly_fv_and_tco_ok" ]; then
+    echo "FAIL [dev_poly_fv_and_tco_dbg]: expected dev_poly_fv_and_tco_ok, got: $T76_DBG_OUT" >&2
+    exit 1
+fi
+echo "PASS [dev_poly_fv_and_tco]: nested polymorphic '?' join/local capture forwarding, lexical shadowing, and deep self-tail-recursion verified under --dev, -O2, and -g"
+PASS=$((PASS + 1))
+
 echo "All $PASS end-to-end test suites passed!"
 
