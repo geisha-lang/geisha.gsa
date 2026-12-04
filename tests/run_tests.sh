@@ -2406,8 +2406,8 @@ EOF
         exit 1
     fi
 done
-if ! grep -q "Name (Field l a)" "$TMP_DIR/t30b_rep_field.err"; then
-    echo "FAIL [generic_rep_derive_field_hint]: expected parameterized hint 'Name (Field l a)', got: $(cat "$TMP_DIR/t30b_rep_field.err")" >&2
+if ! grep "^  hint:" "$TMP_DIR/t30b_rep_field.err" | grep -q "Name (std\.generic\.Field l a)"; then
+    echo "FAIL [generic_rep_derive_field_hint]: expected parameterized hint 'Name (std.generic.Field l a)', got: $(cat "$TMP_DIR/t30b_rep_field.err")" >&2
     exit 1
 fi
 
@@ -2465,16 +2465,22 @@ data Hold a (Leaf a)
 instance Weight (Hold B7)
 data Wrap a (a)
 instance (Weight a) => Weight (Wrap a)
+data Pass a (a)
+instance (Weight a) => Weight (Pass a)
+data WrapPass a (Pass a)
+instance (Weight a) => Weight (WrapPass a)
 data Total (Wrap (Wrap (Leaf B7))) : Weight
+data TotalInterleaved (WrapPass (WrapPass (Leaf B7))) : Weight
 def main(): Void = {
     let t: Ticket B7 = Ticket { code: 7 };
     let h: Hold B7 = Hold(Leaf(7));
     let tot = Total(Wrap(Wrap(Leaf(7))));
-    printLn(weight(t) + "|" + weight(h) + "|" + weight(tot))
+    let totI = TotalInterleaved(WrapPass(Pass(WrapPass(Pass(Leaf(7))))));
+    printLn(weight(t) + "|" + weight(h) + "|" + weight(tot) + "|" + weight(totI))
 }
 EOF
 "$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/t30b_large_phantom$EXE_EXT" "$TMP_DIR/t30b_large_phantom.sdr"
-assert_eq "generic_large_phantom_ok" "seven|leaf|leaf" "$("$TMP_DIR/t30b_large_phantom$EXE_EXT")"
+assert_eq "generic_large_phantom_ok" "seven|leaf|leaf|leaf" "$("$TMP_DIR/t30b_large_phantom$EXE_EXT")"
 
 cat > "$TMP_DIR/t30b_rep_spec_hint.sdr" << 'EOF'
 use std.generic.Field
@@ -2486,8 +2492,8 @@ if "$SIDRA_BIN" check "$TMP_DIR/t30b_rep_spec_hint.sdr" >/dev/null 2>"$TMP_DIR/t
     echo "FAIL [generic_rep_spec_hint]: expected bodyless Field l Int deriving to be rejected" >&2
     exit 1
 fi
-if ! grep -q "Weight (Field l Int)" "$TMP_DIR/t30b_rep_spec_hint.err"; then
-    echo "FAIL [generic_rep_spec_hint]: expected exact target hint 'Weight (Field l Int)', got: $(cat "$TMP_DIR/t30b_rep_spec_hint.err")" >&2
+if ! grep "^  hint:" "$TMP_DIR/t30b_rep_spec_hint.err" | grep -q "Weight (std\.generic\.Field l Int)"; then
+    echo "FAIL [generic_rep_spec_hint]: expected exact target hint 'Weight (std.generic.Field l Int)', got: $(cat "$TMP_DIR/t30b_rep_spec_hint.err")" >&2
     exit 1
 fi
 
