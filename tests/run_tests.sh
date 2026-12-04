@@ -2355,6 +2355,69 @@ EOF
 "$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/t30b_label_shadow$EXE_EXT" "$TMP_DIR/t30b_label_shadow.sdr"
 assert_eq "generic_label_shadow" "custom" "$("$TMP_DIR/t30b_label_shadow$EXE_EXT")"
 
+# Negative tests (Astra Round 1 P1/P2): cyclic transparent newtype deriving & nested selfTv in unsupported positions
+for cyc_case in \
+    "direct:data Loop(Loop) : Name" \
+    "mutual:data A(B) : Name
+data B(A) : Name" \
+    "wrap_cycle:data Wrap a (a)
+instance (Name a) => Name (Wrap a)
+data C(Wrap C) : Name"
+do
+    cyc_tag="${cyc_case%%:*}"
+    cyc_body="${cyc_case#*:}"
+    cat > "$TMP_DIR/t30b_cyc_${cyc_tag}.sdr" << EOF
+use std.generic.Proxy
+concept Name a { def name(p: Proxy a): String }
+${cyc_body}
+def main(): Void = ()
+EOF
+    if "$SIDRA_BIN" check "$TMP_DIR/t30b_cyc_${cyc_tag}.sdr" >/dev/null 2>"$TMP_DIR/t30b_cyc_${cyc_tag}.err"; then
+        echo "FAIL [generic_proxy_cycle_${cyc_tag}]: expected cyclic transparent newtype deriving to be rejected" >&2
+        exit 1
+    fi
+    if ! grep -q "cyclic transparent newtype" "$TMP_DIR/t30b_cyc_${cyc_tag}.err"; then
+        echo "FAIL [generic_proxy_cycle_${cyc_tag}]: unexpected error: $(cat "$TMP_DIR/t30b_cyc_${cyc_tag}.err")" >&2
+        exit 1
+    fi
+done
+
+# Positive counterparts: explicit instance breaks mutual transparent newtype cycle, and shrinking Wrap(Wrap Int) terminates
+cat > "$TMP_DIR/t30b_cyc_ok.sdr" << 'EOF'
+use std.generic.Proxy
+concept Name a { def name(p: Proxy a): String }
+instance Name Int { def name(_) = "Int" }
+data Wrap a (a)
+instance (Name a) => Name (Wrap a)
+data Deep(Wrap (Wrap Int)) : Name
+data A(B) : Name
+data B(A)
+instance Name B { def name(_) = "Berry" }
+def main(): Void = {
+    let pA: Proxy A = Proxy;
+    let pD: Proxy Deep = Proxy;
+    printLn(name(pA) + "|" + name(pD))
+}
+EOF
+"$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/t30b_cyc_ok$EXE_EXT" "$TMP_DIR/t30b_cyc_ok.sdr"
+assert_eq "generic_proxy_cycle_ok" "Berry|Int" "$("$TMP_DIR/t30b_cyc_ok$EXE_EXT")"
+
+# Negative test: nested selfTv in unsupported param/return positions reports clear method/parameter error
+cat > "$TMP_DIR/t30b_nested_self.sdr" << 'EOF'
+use std.generic.Proxy
+concept Bad a { def describe(p: Proxy a, xs: List a): String }
+data Item : Bad { x: Int }
+def main(): Void = ()
+EOF
+if "$SIDRA_BIN" check "$TMP_DIR/t30b_nested_self.sdr" >/dev/null 2>"$TMP_DIR/t30b_nested_self.err"; then
+    echo "FAIL [generic_nested_self_param]: expected nested selfTv parameter deriving to fail" >&2
+    exit 1
+fi
+if ! grep -q "Cannot derive method 'describe' of concept 'Bad': parameter #2 has unsupported nested occurrence" "$TMP_DIR/t30b_nested_self.err"; then
+    echo "FAIL [generic_nested_self_param]: unexpected error: $(cat "$TMP_DIR/t30b_nested_self.err")" >&2
+    exit 1
+fi
+
 # 31. Agent Tooling: `sidra guide`, `sidra doc`, `sidra check` (--json), & `file:line:col` Caret Diagnostics
 GUIDE_OUT="$("$SIDRA_BIN" guide)"
 if ! printf '%s' "$GUIDE_OUT" | grep -q "Top LLM Pitfalls"; then

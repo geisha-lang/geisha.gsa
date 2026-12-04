@@ -1800,8 +1800,99 @@ def matchOptionOfSelf(adtReg: Map String AdtInfo, ty: Type, selfTv: String): Opt
     _ -> None,
 }
 
+def typeAstSize(ty: Type): Int = match ty {
+    TyVoid -> 1,
+    TyVar(_) -> 1,
+    TyCon(_) -> 1,
+    TyComp(b, a) -> 1 + typeAstSize(b) + typeAstSize(a),
+    TyTuple(es) -> 1 + foldl(es, 0, (acc, e) -> acc + typeAstSize(e)),
+    TyArr(m, ps, r) -> 1 + typeAstSize(m) + foldl(ps, 0, (acc, p) -> acc + typeAstSize(p)) + typeAstSize(r),
+}
+
+def isTransparentNewtypeAdt(ainfo: AdtInfo): Option Type =
+    if (ainfo.isCStruct) None
+    else match ainfo.variants {
+        Cons(v, Nil) if (isSingleUnnamedField(v)) -> match v.fieldTypes {
+            Cons(ft, Nil) -> Some(ft),
+            _ -> None,
+        },
+        _ -> None,
+    }
+
+def hasDerivedInstanceForType(pendingList: List PendingInstance, cname: String, targetTy: Type): Bool =
+    any(pendingList, (pi: PendingInstance) ->
+        pi.piConceptName == cname
+        && match pi.piImpls {
+            Nil -> !allConceptMethodsHaveDefaults(pi.piConceptInfo) && match pi.piArgs {
+                Cons(patTy, Nil) -> {
+                    let sub: Map String Type = mapNew();
+                    matchInstancePattern(patTy, targetTy, sub)
+                },
+                _ -> false,
+            },
+            _ -> false,
+        }
+    )
+
+def checkTransparentNewtypeDeriveCycle(
+    ctx: InferCtx,
+    pendingList: List PendingInstance,
+    cname: String,
+    startAdtName: String,
+    startTargetTy: Type,
+    sp: Span
+): Result Void String = {
+    let seenMinSize: Map String Int = mapNew();
+    let curTy = cell startTargetTy;
+    let firstStep = cell true;
+    let errOut: Cell (Option String) = cell None;
+    let running = cell true;
+    while (@running) {
+        let tyNow = @curTy;
+        match decomposeAdtType(ctx.adtReg, tyNow) {
+            None -> running <- false,
+            Some((adtNm, targs)) -> {
+                let isDerivedStep = @firstStep || hasDerivedInstanceForType(pendingList, cname, tyNow);
+                firstStep <- false;
+                if (!isDerivedStep) {
+                    running <- false
+                } else match mapGet(ctx.adtReg, adtNm) {
+                    None -> running <- false,
+                    Some(ainfo) -> match isTransparentNewtypeAdt(ainfo) {
+                        None -> running <- false,
+                        Some(field0Ty) -> {
+                            let sz = typeAstSize(tyNow);
+                            let isCycle = match mapGet(seenMinSize, adtNm) {
+                                Some(prevSz) -> sz >= prevSz,
+                                None -> false,
+                            };
+                            if (isCycle) {
+                                errOut <- Some(typeErrHint(
+                                    sp,
+                                    "Cannot derive concept '" + prettySymbolName(cname) + "' for cyclic transparent newtype '" + prettySymbolName(startAdtName) + "' (delegation cycle through '" + prettySymbolName(adtNm) + "')",
+                                    "provide a manual 'instance " + prettySymbolName(cname) + " ...' to break the transparent newtype cycle"
+                                ));
+                                running <- false
+                            } else {
+                                mapInsert(seenMinSize, adtNm, sz);
+                                let nextTy = applyExplicitSubst(field0Ty, buildPairMap(ainfo.typeParams, targs));
+                                curTy <- nextTy
+                            }
+                        },
+                    },
+                }
+            },
+        }
+    };
+    match @errOut {
+        Some(e) -> Err(e),
+        None -> Ok(()),
+    }
+}
+
 def synthesizeDerivedMethodImpls(
     ctx: InferCtx,
+    pendingList: List PendingInstance,
     cname: String,
     cinfo: ConceptInfo,
     expArgsFinal: List Type,
@@ -1816,6 +1907,7 @@ def synthesizeDerivedMethodImpls(
                 if (ainfo.isOpaque && modulePrefixOf(adtName) != instOwnerMod) {
                     Err(typeErr(sp, "Cannot derive concept '" + prettySymbolName(cname) + "' for opaque type '" + prettySymbolName(adtName) + "' outside its defining module"))
                 } else {
+                checkTransparentNewtypeDeriveCycle(ctx, pendingList, cname, adtName, targetTy, sp)?;
                 let repTy = buildAdtRepType(ainfo, adtTypeArgs);
                 let proxyRepTy = buildAdtProxyRepType(ainfo, adtTypeArgs);
                 let implsRev = cell Nil;
@@ -1830,6 +1922,25 @@ def synthesizeDerivedMethodImpls(
                                 isSelfTypeParam(retTy, selfTv)
                                 || match matchResultOfSelf(ctx.adtReg, retTy, selfTv) { Some(_) -> true, None -> false }
                                 || match matchOptionOfSelf(ctx.adtReg, retTy, selfTv) { Some(_) -> true, None -> false };
+                            let badParamIdx = cell 0;
+                            tryForEach(paramTys, pt -> {
+                                let pNum = @badParamIdx + 1;
+                                badParamIdx <- pNum;
+                                if (!isSelfTypeParam(pt, selfTv) && !isProxyOfSelf(pt, selfTv) && listContainsStr(ftvOrdered(pt), selfTv)) {
+                                    Err(typeErrHint(
+                                        sp,
+                                        "Cannot derive method '" + mname + "' of concept '" + prettySymbolName(cname) + "': parameter #" + intToStr(pNum) + " has unsupported nested occurrence of type parameter '" + selfTv + "' in '" + prettyType(pt) + "'",
+                                        "Generic deriving only supports direct `" + selfTv + "` or `std.generic.Proxy " + selfTv + "` parameters"
+                                    ))
+                                } else Ok(())
+                            })?;
+                            if (!hasValueSelfRet && listContainsStr(ftvOrdered(retTy), selfTv)) {
+                                Err(typeErrHint(
+                                    sp,
+                                    "Cannot derive method '" + mname + "' of concept '" + prettySymbolName(cname) + "': return type '" + prettyType(retTy) + "' has unsupported nested occurrence of type parameter '" + selfTv + "'",
+                                    "Generic deriving only supports return types without `" + selfTv + "`, or `" + selfTv + "`, `std.result.Result " + selfTv + " e`, or `std.option.Option " + selfTv + "`"
+                                ))?
+                            };
                             let useProxyRep = hasProxySelfParam && !hasValueSelfParam && !hasValueSelfRet;
                             let effectiveRepTy = if (useProxyRep) proxyRepTy else repTy;
                             let pDeclsRev = cell Nil;
@@ -2104,7 +2215,7 @@ pub def inferPass4Instances(ctx: InferCtx, rawDefs: List Def): Result (List Def)
         let effectiveImpls = match impls {
             Nil ->
                 if (allConceptMethodsHaveDefaults(cinfo)) Nil
-                else synthesizeDerivedMethodImpls(ctx, cname, cinfo, expArgsFinal, modulePrefixOf(d.ident), d.dpos)?,
+                else synthesizeDerivedMethodImpls(ctx, pendingList, cname, cinfo, expArgsFinal, modulePrefixOf(d.ident), d.dpos)?,
             _ -> impls,
         };
         tryForEach(effectiveImpls, (mi: MethodImpl) ->
