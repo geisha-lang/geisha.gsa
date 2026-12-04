@@ -161,7 +161,10 @@ instance Eq User
 // multi-variant sums -> `Sum`/`Ctor`). Value-free type-directed concepts taking `Proxy a` (including on `extern data` C structs)
 // wrap non-transparent ADTs and all `extern data` structs in `Datatype l rep` (exposing the unqualified ADT name via `labelName`)
 // while keeping non-`extern` single-field unnamed newtypes transparent; all labels fold to string literals at monomorphization with zero
-// runtime overhead. Import `std.generic.{Unit, Prod, Sum, InL, InR, Field, Ctor, Datatype, Proxy, withField, fieldName, withCtor, ctorName, labelName, proxyOf, proxyField, proxyFieldLabel, proxyCtor, proxyCtorLabel, proxyDatatype, proxyDatatypeLabel, proxyProdL, proxyProdR, proxySumL, proxySumR}` when defining custom Generic instances.
+// runtime overhead. The six Generic representation combinators (`Unit`, `Prod`, `Sum`, `Field`, `Ctor`, `Datatype`) are structural
+// induction base cases and must be implemented explicitly (`instance (C a) => C (Field l a) { ... }`) rather than bodyless-derived
+// (unless every concept method has a default implementation), and cyclic transparent newtype deriving chains are rejected.
+// Import `std.generic.{Unit, Prod, Sum, InL, InR, Field, Ctor, Datatype, Proxy, withField, fieldName, withCtor, ctorName, labelName, proxyOf, proxyField, proxyFieldLabel, proxyCtor, proxyCtorLabel, proxyDatatype, proxyDatatypeLabel, proxyProdL, proxyProdR, proxySumL, proxySumR}` when defining custom Generic instances.
 
 // Type alias
 pub type StrPair = (String, String)

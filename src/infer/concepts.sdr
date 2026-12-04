@@ -1833,6 +1833,38 @@ def hasDerivedInstanceForType(pendingList: List PendingInstance, cname: String, 
         }
     )
 
+def typeNodeCountBounded(ty: Type, limit: Int): Int =
+    if (limit <= 0) 1
+    else match ty {
+        TyVoid -> 1,
+        TyVar(_) -> 1,
+        TyCon(_) -> 1,
+        TyComp(b, a) -> {
+            let nb = typeNodeCountBounded(b, limit - 1);
+            if (1 + nb > limit) limit + 1
+            else 1 + nb + typeNodeCountBounded(a, limit - 1 - nb)
+        },
+        TyTuple(es) -> {
+            let acc = cell 1;
+            forEach(es, e -> {
+                if (@acc <= limit) {
+                    acc <- @acc + typeNodeCountBounded(e, limit - @acc)
+                }
+            });
+            @acc
+        },
+        TyArr(m, ps, r) -> {
+            let acc = cell (1 + typeNodeCountBounded(m, limit - 1));
+            forEach(ps, p -> {
+                if (@acc <= limit) {
+                    acc <- @acc + typeNodeCountBounded(p, limit - @acc)
+                }
+            });
+            if (@acc > limit) limit + 1
+            else @acc + typeNodeCountBounded(r, limit - @acc)
+        },
+    }
+
 def checkTransparentNewtypeDeriveCycle(
     ctx: InferCtx,
     pendingList: List PendingInstance,
@@ -1842,14 +1874,23 @@ def checkTransparentNewtypeDeriveCycle(
     sp: Span
 ): Result Void String = {
     let seenExact: Map String Bool = mapNew();
+    let seenAdtCounts: Map String Int = mapNew();
     let curTy = cell startTargetTy;
     let firstStep = cell true;
-    let steps = cell 0;
+    let maxNodes = 256;
+    let maxAdtRepeats = 64;
     let errOut: Cell (Option String) = cell None;
     let running = cell true;
     while (@running) {
         let tyNow = @curTy;
-        match decomposeAdtType(ctx.adtReg, tyNow) {
+        if (typeNodeCountBounded(tyNow, maxNodes) > maxNodes) {
+            errOut <- Some(typeErrHint(
+                sp,
+                "Transparent newtype deriving expansion limit exceeded for '" + prettySymbolName(startAdtName) + "' in concept '" + prettySymbolName(cname) + "' (expanded type exceeds " + intToStr(maxNodes) + " AST nodes)",
+                "provide a manual 'instance " + prettySymbolName(cname) + " ...' to terminate non-regular transparent newtype expansion"
+            ));
+            running <- false
+        } else match decomposeAdtType(ctx.adtReg, tyNow) {
             None -> running <- false,
             Some((adtNm, targs)) -> {
                 let isDerivedStep = @firstStep || hasDerivedInstanceForType(pendingList, cname, tyNow);
@@ -1862,7 +1903,7 @@ def checkTransparentNewtypeDeriveCycle(
                         None -> running <- false,
                         Some(field0Ty) -> {
                             let tyKey = typeIdentityKey(tyNow);
-                            if (mapContains(seenExact, tyKey) || @steps >= 128) {
+                            if (mapContains(seenExact, tyKey)) {
                                 errOut <- Some(typeErrHint(
                                     sp,
                                     "Cannot derive concept '" + prettySymbolName(cname) + "' for cyclic transparent newtype '" + prettySymbolName(startAdtName) + "' (delegation cycle through '" + prettySymbolName(adtNm) + "')",
@@ -1870,10 +1911,20 @@ def checkTransparentNewtypeDeriveCycle(
                                 ));
                                 running <- false
                             } else {
-                                mapInsert(seenExact, tyKey, true);
-                                steps <- @steps + 1;
-                                let nextTy = applyExplicitSubst(field0Ty, buildPairMap(ainfo.typeParams, targs));
-                                curTy <- nextTy
+                                let prevCnt = unwrapOr(mapGet(seenAdtCounts, adtNm), 0);
+                                if (prevCnt >= maxAdtRepeats) {
+                                    errOut <- Some(typeErrHint(
+                                        sp,
+                                        "Transparent newtype deriving expansion limit exceeded for '" + prettySymbolName(startAdtName) + "' in concept '" + prettySymbolName(cname) + "' ('" + prettySymbolName(adtNm) + "' repeated " + intToStr(prevCnt) + " times)",
+                                        "provide a manual 'instance " + prettySymbolName(cname) + " ...' to terminate non-regular transparent newtype expansion"
+                                    ));
+                                    running <- false
+                                } else {
+                                    mapInsert(seenExact, tyKey, true);
+                                    mapInsert(seenAdtCounts, adtNm, prevCnt + 1);
+                                    let nextTy = applyExplicitSubst(field0Ty, buildPairMap(ainfo.typeParams, targs));
+                                    curTy <- nextTy
+                                }
                             }
                         },
                     },
@@ -1902,10 +1953,14 @@ def synthesizeDerivedMethodImpls(
             None -> Err(typeErr(sp, "Unknown ADT '" + adtName + "' when deriving '" + cname + "'")),
             Some(ainfo) ->
                 if (isGenericRepAdt(adtName)) {
+                    let repHead = match ainfo.typeParams {
+                        Nil -> stripDotPrefix(adtName),
+                        tps -> "(" + stripDotPrefix(adtName) + " " + strJoin(tps, " ") + ")",
+                    };
                     Err(typeErrHint(
                         sp,
                         "Cannot derive concept '" + prettySymbolName(cname) + "' for Generic representation type '" + adtName + "'",
-                        "provide an explicit 'instance " + prettySymbolName(cname) + " " + stripDotPrefix(adtName) + " { ... }' as a base case of Generic deriving"
+                        "provide an explicit 'instance " + prettySymbolName(cname) + " " + repHead + " { ... }' as a base case of Generic deriving"
                     ))
                 } else if (ainfo.isOpaque && modulePrefixOf(adtName) != instOwnerMod) {
                     Err(typeErr(sp, "Cannot derive concept '" + prettySymbolName(cname) + "' for opaque type '" + prettySymbolName(adtName) + "' outside its defining module"))

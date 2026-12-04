@@ -2406,6 +2406,41 @@ EOF
         exit 1
     fi
 done
+if ! grep -q "instance Name (Field l a)" "$TMP_DIR/t30b_rep_field.err"; then
+    echo "FAIL [generic_rep_derive_field_hint]: expected parameterized hint 'instance Name (Field l a)', got: $(cat "$TMP_DIR/t30b_rep_field.err")" >&2
+    exit 1
+fi
+
+# Positive test (Astra Round 3): 130-layer acyclic chain of distinct newtypes must succeed (never mislabeled as cycle)
+{
+    printf 'use std.generic.Proxy\nconcept Name a { def name(p: Proxy a): String }\ninstance Name Int { def name(_) = "Int" }\ndata W1(Int) : Name\n'
+    i=2
+    while [ "$i" -le 130 ]; do
+        prev=$((i - 1))
+        printf 'data W%d(W%d) : Name\n' "$i" "$prev"
+        i=$((i + 1))
+    done
+    printf 'def main(): Void = { let p: Proxy W130 = Proxy; printLn(name(p)) }\n'
+} > "$TMP_DIR/t30b_chain130.sdr"
+"$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/t30b_chain130$EXE_EXT" "$TMP_DIR/t30b_chain130.sdr"
+assert_eq "generic_proxy_chain130" "Int" "$("$TMP_DIR/t30b_chain130$EXE_EXT")"
+
+# Negative test (Astra Round 3): exponential non-regular newtype expansion (`Dup a (Dup (Pair a a))`) must stop fast with expansion-limit error (not OOM or "cyclic")
+cat > "$TMP_DIR/t30b_exp_dup.sdr" << 'EOF'
+use std.generic.Proxy
+concept Name a { def name(p: Proxy a): String }
+data Pair a b { l: a, r: b }
+data Dup a (Dup (Pair a a)) : Name
+def main(): Void = ()
+EOF
+if "$SIDRA_BIN" check "$TMP_DIR/t30b_exp_dup.sdr" >/dev/null 2>"$TMP_DIR/t30b_exp_dup.err"; then
+    echo "FAIL [generic_proxy_exp_dup]: expected exponential non-regular newtype expansion to be rejected" >&2
+    exit 1
+fi
+if ! grep -q "expansion limit exceeded" "$TMP_DIR/t30b_exp_dup.err"; then
+    echo "FAIL [generic_proxy_exp_dup]: expected expansion limit diagnostic, got: $(cat "$TMP_DIR/t30b_exp_dup.err")" >&2
+    exit 1
+fi
 
 # Positive counterparts: explicit instance breaks mutual transparent newtype cycle, shrinking Wrap(Wrap Int),
 # finite multi-hop chains reusing polymorphic Wrap (`Outer -> Wrap Inner -> Inner -> Wrap Int -> Int`) for both Eq & Proxy
