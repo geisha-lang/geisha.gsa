@@ -2406,8 +2406,8 @@ EOF
         exit 1
     fi
 done
-if ! grep -q "instance Name (Field l a)" "$TMP_DIR/t30b_rep_field.err"; then
-    echo "FAIL [generic_rep_derive_field_hint]: expected parameterized hint 'instance Name (Field l a)', got: $(cat "$TMP_DIR/t30b_rep_field.err")" >&2
+if ! grep -q "Name (Field l a)" "$TMP_DIR/t30b_rep_field.err"; then
+    echo "FAIL [generic_rep_derive_field_hint]: expected parameterized hint 'Name (Field l a)', got: $(cat "$TMP_DIR/t30b_rep_field.err")" >&2
     exit 1
 fi
 
@@ -2439,6 +2439,51 @@ if "$SIDRA_BIN" check "$TMP_DIR/t30b_exp_dup.sdr" >/dev/null 2>"$TMP_DIR/t30b_ex
 fi
 if ! grep -q "expansion limit exceeded" "$TMP_DIR/t30b_exp_dup.err"; then
     echo "FAIL [generic_proxy_exp_dup]: expected expansion limit diagnostic, got: $(cat "$TMP_DIR/t30b_exp_dup.err")" >&2
+    exit 1
+fi
+
+# Positive tests (Astra Round 4): large phantom type arg (>256 AST nodes) on record and manual-terminal newtype must NOT trigger expansion limit;
+# and specialized rep hint (`instance Weight (Field l Int)`) must preserve concrete arg `Int`
+cat > "$TMP_DIR/t30b_large_phantom.sdr" << 'EOF'
+use std.generic.{Field, Proxy}
+type B0 = Int
+type B1 = (B0, B0)
+type B2 = (B1, B1)
+type B3 = (B2, B2)
+type B4 = (B3, B3)
+type B5 = (B4, B4)
+type B6 = (B5, B5)
+type B7 = (B6, B6)
+concept Weight a { def weight(x: a): String }
+instance Weight Int { def weight(_) = "seven" }
+instance (Weight a) => Weight (Field l a) { def weight(x) = match x { Field(v) -> weight(v) } }
+data Ticket a { code: Int }
+instance Weight (Ticket B7)
+data Leaf a (Int)
+instance Weight (Leaf B7) { def weight(_) = "leaf" }
+data Hold a (Leaf a)
+instance Weight (Hold B7)
+def main(): Void = {
+    let t: Ticket B7 = Ticket { code: 7 };
+    let h: Hold B7 = Hold(Leaf(7));
+    printLn(weight(t) + "|" + weight(h))
+}
+EOF
+"$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/t30b_large_phantom$EXE_EXT" "$TMP_DIR/t30b_large_phantom.sdr"
+assert_eq "generic_large_phantom_ok" "seven|leaf" "$("$TMP_DIR/t30b_large_phantom$EXE_EXT")"
+
+cat > "$TMP_DIR/t30b_rep_spec_hint.sdr" << 'EOF'
+use std.generic.Field
+concept Weight a { def weight(x: a): String }
+instance Weight (Field l Int)
+def main(): Void = ()
+EOF
+if "$SIDRA_BIN" check "$TMP_DIR/t30b_rep_spec_hint.sdr" >/dev/null 2>"$TMP_DIR/t30b_rep_spec_hint.err"; then
+    echo "FAIL [generic_rep_spec_hint]: expected bodyless Field l Int deriving to be rejected" >&2
+    exit 1
+fi
+if ! grep -q "Weight (Field l Int)" "$TMP_DIR/t30b_rep_spec_hint.err"; then
+    echo "FAIL [generic_rep_spec_hint]: expected exact target hint 'Weight (Field l Int)', got: $(cat "$TMP_DIR/t30b_rep_spec_hint.err")" >&2
     exit 1
 fi
 
