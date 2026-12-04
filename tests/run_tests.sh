@@ -2547,6 +2547,30 @@ fi
 "$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/t30b_order_spare240$EXE_EXT" "$TMP_DIR/t30b_order_spare240.sdr"
 assert_eq "generic_order_spare240_ok" "Int" "$("$TMP_DIR/t30b_order_spare240$EXE_EXT")"
 
+# Positive test (Astra Round 9): permutation invariance across same-head specialized instances (`Used` before vs after `Spare`)
+for perm in "used_first" "used_last"; do
+    {
+        printf 'use std.generic.Proxy\nconcept Name a { def name(p: Proxy a): String }\ninstance Name Int { def name(_) = "Int" }\n'
+        printf 'type Pair a = (a, a)\ntype Block = Pair (Pair (Pair (Pair (Pair (Pair (Pair (Pair (Pair (Pair Int)))))))))\n'
+        printf 'data Box p tag a (a)\ndata Used { Used }\ndata Spare { Spare }\n'
+        if [ "$perm" = "used_first" ]; then
+            printf 'instance (Name a) => Name (Box Block Used a)\ninstance (Name a) => Name (Box Block Spare a)\n'
+        else
+            printf 'instance (Name a) => Name (Box Block Spare a)\ninstance (Name a) => Name (Box Block Used a)\n'
+        fi
+        printf 'data W1(Box Block Used Int) : Name\n'
+        i=2
+        while [ "$i" -le 16 ]; do
+            prev=$((i - 1))
+            printf 'data W%d(Box Block Used W%d) : Name\n' "$i" "$prev"
+            i=$((i + 1))
+        done
+        printf 'def main(): Void = { let p: Proxy W16 = Proxy; printLn(name(p)) }\n'
+    } > "$TMP_DIR/t30b_samehead_${perm}.sdr"
+    "$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/t30b_samehead_${perm}$EXE_EXT" "$TMP_DIR/t30b_samehead_${perm}.sdr"
+    assert_eq "generic_samehead_${perm}_ok" "Int" "$("$TMP_DIR/t30b_samehead_${perm}$EXE_EXT")"
+done
+
 cat > "$TMP_DIR/t30b_rep_spec_hint.sdr" << 'EOF'
 use std.generic.Field
 concept Weight a { def weight(x: a): String }

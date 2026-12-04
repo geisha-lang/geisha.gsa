@@ -1911,14 +1911,15 @@ def buildDerivedByHeadIndex(ctx: InferCtx, pendingList: List PendingInstance): M
     idx
 }
 
-def matchDerivedPatListBounded(pats: List Type, targetTy: Type, budget: Cell Int): BoundedTypeCmp = match pats {
-    Nil -> CmpDiff,
+def matchDerivedPatListBoundedRec(pats: List Type, targetTy: Type, perCandBudget: Int, sawBudget: Bool): BoundedTypeCmp = match pats {
+    Nil -> if (sawBudget) CmpBudgetExceeded else CmpDiff,
     Cons(patTy, rest) -> {
         let sub: Map String Type = mapNew();
-        match matchInstancePatternBounded(patTy, targetTy, sub, budget) {
+        let candBudget = cell perCandBudget;
+        match matchInstancePatternBounded(patTy, targetTy, sub, candBudget) {
             CmpEqual -> CmpEqual,
-            CmpBudgetExceeded -> CmpBudgetExceeded,
-            CmpDiff -> matchDerivedPatListBounded(rest, targetTy, budget),
+            CmpBudgetExceeded -> matchDerivedPatListBoundedRec(rest, targetTy, perCandBudget, true),
+            CmpDiff -> matchDerivedPatListBoundedRec(rest, targetTy, perCandBudget, sawBudget),
         }
     },
 }
@@ -1928,15 +1929,15 @@ def hasDerivedInstanceForTypeBounded(
     cname: String,
     adtNm: String,
     targetTy: Type,
-    budget: Cell Int
+    perCandBudget: Int
 ): BoundedTypeCmp = {
     let exactPats = unwrapOr(mapGet(derivedByHead, cname + "#" + adtNm), Nil);
-    match matchDerivedPatListBounded(exactPats, targetTy, budget) {
+    match matchDerivedPatListBoundedRec(exactPats, targetTy, perCandBudget, false) {
         CmpEqual -> CmpEqual,
-        CmpBudgetExceeded -> CmpBudgetExceeded,
-        CmpDiff -> {
+        exactRes -> {
             let wildPats = unwrapOr(mapGet(derivedByHead, cname + "#*"), Nil);
-            matchDerivedPatListBounded(wildPats, targetTy, budget)
+            let sawExactBudget = match exactRes { CmpBudgetExceeded -> true, _ -> false };
+            matchDerivedPatListBoundedRec(wildPats, targetTy, perCandBudget, sawExactBudget)
         },
     }
 }
@@ -1981,11 +1982,15 @@ def shallowBucketKey(adtNm: String, targs: List Type): String = {
     @acc
 }
 
-def checkTypeSeenBounded(bucket: List Type, target: Type, budget: Cell Int): BoundedTypeCmp = match bucket {
-    Nil -> CmpDiff,
-    Cons(prev, rest) -> match typesEqualBounded(prev, target, budget) {
-        CmpDiff -> checkTypeSeenBounded(rest, target, budget),
-        other -> other,
+def checkTypeSeenBoundedRec(bucket: List Type, target: Type, perCmpBudget: Int, sawBudget: Bool): BoundedTypeCmp = match bucket {
+    Nil -> if (sawBudget) CmpBudgetExceeded else CmpDiff,
+    Cons(prev, rest) -> {
+        let cmpBudget = cell perCmpBudget;
+        match typesEqualBounded(prev, target, cmpBudget) {
+            CmpEqual -> CmpEqual,
+            CmpBudgetExceeded -> checkTypeSeenBoundedRec(rest, target, perCmpBudget, true),
+            CmpDiff -> checkTypeSeenBoundedRec(rest, target, perCmpBudget, sawBudget),
+        }
     },
 }
 
@@ -1999,7 +2004,7 @@ def checkTransparentNewtypeDeriveCycle(
 ): Result Void String = {
     let seenByBucket: Map String (List Type) = mapNew();
     let seenAdtCounts: Map String Int = mapNew();
-    let cmpBudget = cell 65536;
+    let perCmpBudget = 65536;
     let curTy = cell startTargetTy;
     let firstStep = cell true;
     let maxAdtRepeats = 64;
@@ -2012,7 +2017,7 @@ def checkTransparentNewtypeDeriveCycle(
             Some((adtNm, targs)) -> {
                 let derivedCheck =
                     if (@firstStep) CmpEqual
-                    else hasDerivedInstanceForTypeBounded(derivedByHead, cname, adtNm, tyNow, cmpBudget);
+                    else hasDerivedInstanceForTypeBounded(derivedByHead, cname, adtNm, tyNow, perCmpBudget);
                 firstStep <- false;
                 match derivedCheck {
                     CmpBudgetExceeded -> {
@@ -2038,7 +2043,7 @@ def checkTransparentNewtypeDeriveCycle(
                                 } else {
                                     let bKey = shallowBucketKey(adtNm, targs);
                                     let bucket = unwrapOr(mapGet(seenByBucket, bKey), Nil);
-                                    match checkTypeSeenBounded(bucket, tyNow, cmpBudget) {
+                                    match checkTypeSeenBoundedRec(bucket, tyNow, perCmpBudget, false) {
                                         CmpEqual -> {
                                             errOut <- Some(typeErrHint(
                                                 sp,
