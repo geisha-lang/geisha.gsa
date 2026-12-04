@@ -1604,32 +1604,218 @@ data Vec2 {
     MkVec2 { x: Float, y: Float },
 }
 
-instance Add Vec2 {
+data Mat2 {
+    MkMat2 { a: Float, b: Float, c: Float, d: Float },
+}
+
+data Plot {
+    Plot(Int),
+}
+
+data PlotPart {
+    PlotPart(Int),
+}
+
+instance Add Vec2 Vec2 Vec2 {
     def (+)(a: Vec2, b: Vec2): Vec2 = MkVec2 { x: a.x + b.x, y: a.y + b.y }
 }
 
-concept Scale a b c | a b -> c {
-    def scale(x: a, y: b): c
+instance Add Vec2 Float Vec2 {
+    def (+)(a: Vec2, s: Float): Vec2 = MkVec2 { x: a.x + s, y: a.y + s }
 }
 
-instance Scale Float Vec2 Vec2 {
-    def scale(s: Float, a: Vec2): Vec2 = MkVec2 { x: s * a.x, y: s * a.y }
+instance Add Float Vec2 Vec2 {
+    def (+)(s: Float, a: Vec2): Vec2 = MkVec2 { x: s + a.x, y: s + a.y }
 }
 
-instance Scale Vec2 Float Vec2 {
-    def scale(a: Vec2, s: Float): Vec2 = MkVec2 { x: a.x * s, y: a.y * s }
+instance Mul Float Vec2 Vec2 {
+    def (*)(s: Float, a: Vec2): Vec2 = MkVec2 { x: s * a.x, y: s * a.y }
+}
+
+instance Mul Vec2 Float Vec2 {
+    def (*)(a: Vec2, s: Float): Vec2 = MkVec2 { x: a.x * s, y: a.y * s }
+}
+
+instance Mul Mat2 Vec2 Vec2 {
+    def (*)(m: Mat2, v: Vec2): Vec2 = MkVec2 {
+        x: m.a * v.x + m.b * v.y,
+        y: m.c * v.x + m.d * v.y,
+    }
+}
+
+instance Add Plot PlotPart Plot {
+    def (+)(p: Plot, part: PlotPart): Plot = match (p, part) { (Plot(a), PlotPart(b)) -> Plot(a + b) }
 }
 
 def main(): Void = {
     let v = MkVec2 { x: 2.0, y: 3.0 };
-    let one = MkVec2 { x: 1.0, y: 1.0 };
-    let r = (scale(2.0, v) + one) + scale(v, 3.0);
-    // 2.0*(2,3)+(1,1) = (5,7); v*3 = (6,9); sum = (11, 16)
-    printLn(intToStr(floatToInt(r.x)) + "|" + intToStr(floatToInt(r.y)))
+    let r = (2.0 * v + 1.0) + (v * 3.0);
+    // 2.0*(2,3)+1 = (5,7); v*3 = (6,9); sum = (11, 16)
+    let m = MkMat2 { a: 1.0, b: 2.0, c: 3.0, d: 4.0 };
+    let mv = m * v; // (1*2+2*3, 3*2+4*3) = (8, 18)
+    let p = Plot(10) + PlotPart(5) + PlotPart(7);
+    let pv = match p { Plot(n) -> n };
+    printLn(
+        intToStr(floatToInt(r.x)) + "|" + intToStr(floatToInt(r.y))
+        + "|" + intToStr(floatToInt(mv.x)) + "|" + intToStr(floatToInt(mv.y))
+        + "|" + intToStr(pv)
+    )
 }
 EOF
 "$SIDRA_BIN" -o "$TMP_DIR/t24_hetero_ops" "$TMP_DIR/t24_hetero_ops.sdr"
-assert_eq "hetero_fundep_ops" "11|16" "$("$TMP_DIR/t24_hetero_ops")"
+assert_eq "hetero_fundep_ops" "11|16|8|18|22" "$("$TMP_DIR/t24_hetero_ops")"
+assert_eq "hetero_fundep_ops_eval" "11|16|8|18|22" "$("$SIDRA_BIN" eval --no-project '
+use std.str.intToStr
+data Plot { Plot(Int) }
+data PlotPart { PlotPart(Int) }
+instance Add Plot PlotPart Plot { def (+)(p, part) = match (p, part) { (Plot(a), PlotPart(b)) -> Plot(a + b) } }
+data Vec2 { Vec2 { x: Float, y: Float } }
+data Mat2 { Mat2 { a: Float, b: Float, c: Float, d: Float } }
+instance Add Vec2 Vec2 Vec2 { def (+)(a, b) = Vec2 { x: a.x + b.x, y: a.y + b.y } }
+instance Add Vec2 Float Vec2 { def (+)(a, s) = Vec2 { x: a.x + s, y: a.y + s } }
+instance Mul Float Vec2 Vec2 { def (*)(s, a) = Vec2 { x: s * a.x, y: s * a.y } }
+instance Mul Vec2 Float Vec2 { def (*)(a, s) = Vec2 { x: a.x * s, y: a.y * s } }
+instance Mul Mat2 Vec2 Vec2 { def (*)(m, v) = Vec2 { x: m.a * v.x + m.b * v.y, y: m.c * v.x + m.d * v.y } }
+let v = Vec2 { x: 2.0, y: 3.0 };
+let r = (2.0 * v + 1.0) + (v * 3.0);
+let mv = Mat2 { a: 1.0, b: 2.0, c: 3.0, d: 4.0 } * v;
+let pv = match (Plot(10) + PlotPart(5) + PlotPart(7)) { Plot(n) -> n };
+printLn(intToStr(floatToInt(r.x)) + "|" + intToStr(floatToInt(r.y)) + "|" + intToStr(floatToInt(mv.x)) + "|" + intToStr(floatToInt(mv.y)) + "|" + intToStr(pv))
+')"
+
+# 24b. PR #141 FunDep & Primitive Operator Dispatch Regressions (outer given in local let,
+# same-type non-builtin primitive instance `Add Bool Bool Int`, polymorphic closure capturing
+# FunDep-constrained var, and unanimous multi-instance FunDep RHS improvement)
+cat > "$TMP_DIR/t24_fundep_regressions.sdr" << 'EOF'
+use std.str.intToStr
+
+concept MyFD a b | a -> b { def conv(x: a): b }
+instance MyFD Int Int { def conv(x) = x + 100 }
+def (MyFD Int b) => demoFdClosure(x: Int): b = { let f = () -> conv(x); f() }
+def (MyFD k a, MyFD k b) => castKeyFd(key: k, x: a): b = x
+def (Add a b c1, Add a b c2) => castAddFd(_l: a, _r: b, x: c1): c2 = x
+concept MarkFd t { def markFd(x: t): Int }
+instance MarkFd Int { def markFd(x) = x + 1 }
+def (MyFD k a, MyFD k b, MarkFd a) => useMarkViaFdEq(key: k, x: a, y: b): Int = markFd(y)
+def (MyFD a15 a16, MyFD b15 b16, MyFD a14 a15, MyFD b14 b15, MyFD a13 a14, MyFD b13 b14, MyFD a12 a13, MyFD b12 b13, MyFD a11 a12, MyFD b11 b12, MyFD a10 a11, MyFD b10 b11, MyFD a9 a10, MyFD b9 b10, MyFD a8 a9, MyFD b8 b9, MyFD a7 a8, MyFD b7 b8, MyFD a6 a7, MyFD b6 b7, MyFD a5 a6, MyFD b5 b6, MyFD a4 a5, MyFD b4 b5, MyFD a3 a4, MyFD b3 b4, MyFD a2 a3, MyFD b2 b3, MyFD a1 a2, MyFD b1 b2, MyFD a0 a1, MyFD b0 b1, MyFD k a0, MyFD k b0) => castReverseChain17(key: k, x: a16): b16 = x
+def laterDistinctPair(x: a, y: b): (a, b) = (x, y)
+
+concept (MyFD Int b) => HasDefaultFd b {
+    def nestedDefaultFd(x: Int): b = { let f = () -> conv(x); f() }
+}
+instance HasDefaultFd Int {}
+
+data Pair2 a b { Pair2(a, b) }
+
+def demoCellPolyRead(x) = {
+    let f = y -> { let c = cell (x, y); match @c { (_, v) -> v } };
+    let g = y -> { let c = cell Pair2(x, y); match @c { Pair2(_, v) -> v } };
+    let (a1, b1) = (f(1), f(true));
+    let (a2, b2) = (g(2), g(false));
+    (a1 + a2, b1 && !b2)
+}
+
+instance Add Bool Bool Int { def (+)(x, y) = if (x && !y) 27 else 13 }
+def (Add Bool Bool b) => demoArithGivenClosure(x: Bool): b = { let f = () -> x + false; f() }
+
+data Box(Int)
+instance Add Box Int Int { def (+)(Box(x), y) = x + y + 20 }
+def (Add a Int b) => bumpAnnot(x: a): b = { let f = () -> x + 1; f() }
+def (Add a Int b) => bumpPolyLocal(x: a): b = { let f = (y) -> { let _ = y; x + 1 }; let _ = f(0); f("hi") }
+def identityPairNoCap(x: a): a = { let f = (y: a, z) -> { let _ = z; y }; let _ = f(x, 1); f(x, true) }
+def (Add a Int b) => viaLocalNoCapArith(x: a): b = { let f = (y: a, z) -> { let _ = z; y + 1 }; let _ = f(x, 1); f(x, true) }
+def bumpUnann(x) = { let f = () -> x + 1; f() }
+
+data TagA { TagA }
+data TagB { TagB }
+concept Pick t k v | k -> v { def pick(t: t, k: k): v }
+instance Pick TagA Int Bool { def pick(t, k) = true }
+instance Pick TagB Int Bool { def pick(t, k) = false }
+def usePickDiscard(tag) = { let _ = pick(tag, 1); () }
+def (Pick t Int v) => usePickGiven(tag: t): v = pick(tag, 1)
+
+def main(): Void = {
+    usePickDiscard(TagA);
+    let r1: Int = demoFdClosure(7);
+    let r2: Int = true + false;
+    let r3: Int = demoArithGivenClosure(true);
+    let r4: Int = bumpAnnot(Box(6));
+    let r5: Int = bumpPolyLocal(Box(6));
+    let r6: Int = bumpUnann(Box(6));
+    let r7 = if (usePickGiven(TagA)) 1 else 0;
+    let r8: Int = nestedDefaultFd(5);
+    let r9 = match demoCellPolyRead(()) { (n, b) -> if (n == 3 && b) 1 else 0 };
+    let r10: Int = castKeyFd(1, 42);
+    let r11: Int = castAddFd(true, false, true + false);
+    let (lpA, lpB) = laterDistinctPair(9, true);
+    let r12 = if (lpA == 9 && lpB) 1 else 0;
+    let r13: Int = useMarkViaFdEq(1, 10, 41);
+    let r14: Int = castReverseChain17(1, 55);
+    let r15 = match identityPairNoCap(Box(7)) { Box(n) -> n };
+    let r16: Int = viaLocalNoCapArith(Box(6));
+    printLn(
+        intToStr(r1) + "|" + intToStr(r2) + "|" + intToStr(r3)
+        + "|" + intToStr(r4) + "|" + intToStr(r5) + "|" + intToStr(r6)
+        + "|" + intToStr(r7) + "|" + intToStr(r8) + "|" + intToStr(r9)
+        + "|" + intToStr(r10) + "|" + intToStr(r11) + "|" + intToStr(r12)
+        + "|" + intToStr(r13) + "|" + intToStr(r14) + "|" + intToStr(r15) + "|" + intToStr(r16)
+    )
+}
+EOF
+T24_EXP="107|27|27|27|27|27|1|105|1|42|27|1|42|55|7|27"
+"$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/t24_fundep_regressions$EXE_EXT" "$TMP_DIR/t24_fundep_regressions.sdr"
+assert_eq "fundep_regressions_native" "$T24_EXP" "$("$TMP_DIR/t24_fundep_regressions$EXE_EXT")"
+assert_eq "fundep_regressions_eval" "$T24_EXP" "$("$SIDRA_BIN" eval --no-project - < "$TMP_DIR/t24_fundep_regressions.sdr")"
+if command -v node >/dev/null 2>&1; then
+    "$SIDRA_BIN" --target js -o "$TMP_DIR/t24_fundep_regressions.mjs" "$TMP_DIR/t24_fundep_regressions.sdr"
+    assert_eq "fundep_regressions_js" "$T24_EXP" "$(node "$TMP_DIR/t24_fundep_regressions.mjs")"
+    "$SIDRA_BIN" --target wasm-gc -o "$TMP_DIR/t24_fundep_regressions_wgc.wasm" "$TMP_DIR/t24_fundep_regressions.sdr"
+    assert_eq "fundep_regressions_wasmgc" "$T24_EXP" "$(node "$TMP_DIR/t24_fundep_regressions_wgc.mjs")"
+fi
+for r24_spec in \
+    "rigid_add_closure|instance Add Bool Bool Bool { def (+)(x, y) = x || y }
+def (Add Bool Bool b) => bad(x: Bool): Int = { let f = () -> x + false; f() }
+def main(): Void = ()" \
+    "rigid_fd_closure|concept FD a b | a -> b { def cv(x: a): b }
+instance FD Int Bool { def cv(x) = true }
+def (FD Int b) => bad(x: Int): Int = { let f = () -> cv(x); f() }
+def main(): Void = ()" \
+    "cell_poly_noscoped_escape|use sys.ffi.withStack
+def demo(x) = { let f = y -> { let c = cell (x, y); match @c { (_, v) -> v } }; withStack(8, sp -> { let _ = f(sp); () }) }
+def main(): Void = demo(())" \
+    "cell_poly_adt_noscoped_escape|use sys.ffi.withStack
+data Pair a b { Pair(a, b) }
+def demo(x) = { let f = y -> { let c = cell Pair(x, y); match @c { Pair(_, v) -> v } }; withStack(8, sp -> { let _ = f(sp); () }) }
+def main(): Void = demo(())" \
+    "late_forward_fundep_rigid|concept FD a b | a -> b { def cv(x: a): b }
+instance FD Int Bool { def cv(x) = true }
+def main(): Void = if (bad(8, 9) == 9) () else ()
+def (Eq a) => bad(x: Int, y: a): a = cv(x)" \
+    "early_quant_rigid|concept FD a b | a -> b { def cv(x: a): b }
+instance FD Int Bool { def cv(x) = true }
+def (Eq a) => bad(x: Int, y: a): a = true
+def main(): Void = ()" \
+    "mode_var_only_fn_noscoped_escape|use sys.ffi.{withStack, byteAt}
+def sink(f: Int -> Int): Void = { let _ = cell f; () }
+def main(): Void = withStack(8, (sp: ScopedPtr) -> { sink((x: Int) -> byteAt(sp, x)); () })" \
+    "sibling_mode_adt_noscoped_escape|use sys.ffi.{withStack, byteAt}
+data Pair a b { Pair(a, b) }
+def main(): Void = withStack(8, (sp: ScopedPtr) -> {
+    let f1 = (x: Int) -> x + 1;
+    let f2 = (x: Int) -> byteAt(sp, x);
+    let _ = cell (Pair(1, f1), Pair(2, f2));
+    ()
+})"; do
+    r24_name="${r24_spec%%|*}"
+    r24_src="${r24_spec#*|}"
+    printf '%s\n' "$r24_src" > "$TMP_DIR/t24_neg_${r24_name}.sdr"
+    if "$SIDRA_BIN" check "$TMP_DIR/t24_neg_${r24_name}.sdr" >/dev/null 2>&1; then
+        echo "FAIL [t24_neg_${r24_name}]: expected rigid type parameter rejection" >&2
+        exit 1
+    fi
+done
+echo "PASS [t24_neg_rigid_given]: rigid quantified type parameter unification rejected for Add & custom FunDep"
+PASS=$((PASS + 1))
 
 # 25. First-class `Float32`, `std.math` LLVM intrinsics, 64-bit `Ptr` ops, and Leaf-Loop Safepoint Omission
 cat > "$TMP_DIR/t25_f32_math.sdr" << 'EOF'
@@ -14533,7 +14719,7 @@ PASS=$((PASS + 1))
 # (c) Hidden arithmetic/bitwise method aliases (`def add` in `instance Add`) are rejected
 cat > "$TMP_DIR/t66_no_hidden_add_alias.sdr" << 'EOF'
 data Num { Num(Int) }
-instance Add Num {
+instance Add Num Num Num {
     def add(a, b) = match (a, b) { (Num(x), Num(y)) -> Num(x + y) }
 }
 def main(): Void = ()
@@ -15243,9 +15429,9 @@ PASS=$((PASS + 1))
 
 cat > "$TMP_DIR/t66_impure_hetero_add.sdr" << 'EOF'
 def hits = cell 0
-instance Add Bool { def (+)(a, b) = { hits <- @hits + 1; true } }
+instance Add Int Bool Bool { def (+)(a, b) = { hits <- @hits + 1; true } }
 def seven(x: Bool): Int
-    requires x + true
+    requires 1 + x
 = 7
 def main(): Void = { let _ = seven(true); () }
 EOF
@@ -15254,7 +15440,7 @@ T66_IHA_ERR="$("$SIDRA_BIN" check "$TMP_DIR/t66_impure_hetero_add.sdr" 2>&1)"
 T66_IHA_RC=$?
 set -e
 if [ "$T66_IHA_RC" -eq 0 ] || ! printf '%s' "$T66_IHA_ERR" | grep -q "Purity error"; then
-    echo "FAIL [stage2_impure_hetero_add]: expected Purity error for impure Add Bool, got rc=$T66_IHA_RC: $T66_IHA_ERR" >&2
+    echo "FAIL [stage2_impure_hetero_add]: expected Purity error for impure Add Int Bool Bool, got rc=$T66_IHA_RC: $T66_IHA_ERR" >&2
     exit 1
 fi
 PASS=$((PASS + 1))
@@ -16745,7 +16931,7 @@ if ! grep -q "define internal void @__sidra_main() noinline nounwind" "$TMP_DIR/
 fi
 PASS=$((PASS + 1))
 
-# 71. Stage 5: `sys.ffi.RawPtr` unification (`Ptr`/`ScopedPtr`, `Float32` F32 ops) & 1-param `Add`/`Sub`/`Mul`/`Div` (no SIMD scalar broadcast)
+# 71. Stage 5: `sys.ffi.RawPtr` unification (`Ptr`/`ScopedPtr`, `Float32` F32 ops) & slim `std.simd` (no SIMD scalar broadcast) + 3-param `Add`/`Sub`/`Mul`/`Div`
 cat > "$TMP_DIR/t71_stage5_rawptr_pos.sdr" << 'EOF'
 use std.str.intToStr
 use std.bytes.{bytesNew, bytesPushByte, bytesToString}
@@ -16860,7 +17046,7 @@ echo "PASS [stage5_copyFromStr_overlen_all_backends]: over-length copyFromStr re
 PASS=$((PASS + 1))
 
 # Negative checks: ScopedPtr escape via RawPtr.offset rejected; removed sys.ffi duplicates rejected;
-# SIMD scalar broadcast & 3-param Add/Sub/Mul/Div rejected.
+# SIMD scalar broadcast & 1-param Add/Sub/Mul/Div rejected.
 for s5_spec in \
     "rawptr_escape_offset|use sys.ffi.{withStack, offset}
 def main(): Void = { let _ = withStack(8, sp -> offset(sp, 4)); () }" \
@@ -16872,8 +17058,8 @@ def main(): Void = ()" \
 def main(): Void = { let v: U8x16 = iota(); let _ = v + 1; () }" \
     "simd_no_scalar_f32_f64|use std.simd.{F32x8, iota}
 def main(): Void = { let v: F32x8 = iota(); let _ = v + 1.0; () }" \
-    "add_arity_3_rejected|data Box(Int)
-instance Add Box Box Box { def (+)(a, b) = a }
+    "add_arity_1_rejected|data Box(Int)
+instance Add Box { def (+)(a, b) = a }
 def main(): Void = ()" \
     "internal_scopedPtrCopyFromStr|use sys.ffi.withStack
 def main(): Void = withStack(8, sp -> __scopedPtrCopyFromStr(sp, 0, \"ok\", 2))"; do
@@ -16885,7 +17071,7 @@ def main(): Void = withStack(8, sp -> __scopedPtrCopyFromStr(sp, 0, \"ok\", 2))"
         exit 1
     fi
 done
-echo "PASS [stage5_neg_checks]: all 7 Stage 5 RawPtr/SIMD/1-param-Add/internal-intrinsic rejections verified"
+echo "PASS [stage5_neg_checks]: all 7 Stage 5 RawPtr/SIMD/3-param-Add/internal-intrinsic rejections verified"
 PASS=$((PASS + 1))
 
 # `sidra doc sys.ffi` preserves RawPtr method parameter names and `///` doc comments,

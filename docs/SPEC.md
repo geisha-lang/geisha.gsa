@@ -231,7 +231,7 @@ pub concept Greet a {
 
 ### 6.2 Built-in Operator Concepts
 Binary/unary operators desugar to open Concepts, allowing user types to overload them:
-- Arithmetic: single-parameter `Add a` (`+`), `Sub a` (`-`), `Mul a` (`*`), `Div a` (`/`), `Rem a` (`%`), `Neg a` (`neg`)
+- Arithmetic: 3-parameter functional-dependency `Add a b c | a b -> c` (`+`), `Sub a b c | a b -> c` (`-`), `Mul a b c | a b -> c` (`*`), `Div a b c | a b -> c` (`/`), plus single-parameter `Rem a` (`%`), `Neg a` (`neg`)
 - Bitwise: `BitAnd` (`&`), `BitOr` (`|`), `BitXor` (`^`), `BitNot` (`~`), `Shl` (`<<`), `Shr` (`>>`), `Ushr` (`>>>`)
 - Comparison: `Eq` (`eq`), `Ord` (`compare`)
 - Concurrency: `Send a`, `SendIf m a`

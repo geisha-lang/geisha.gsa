@@ -53,7 +53,7 @@ use infer.unify.{Kind, KStar, WantedConstraint, MkWanted, InferCtx, modulePrefix
 pub use infer.concepts.{
     decomposeAdtType, matchInstancePattern, matchInstancePatList, isConcreteTypeSend
 }
-use infer.concepts.{SendNo, instantiateScheme, joinTypeListStr, applyFunDeps, evalSendStatus, dischargeSendIf, hasNonModeTypeVar, collectEnvFtv, addUniqueConstraint, collectFtvsInTypeList, dischargeWantedFixedPoint, generalizeType, typeContainsScopedCached, substFormTypeAnnotations, inferPass3Concepts, inferPass4Instances}
+use infer.concepts.{SendNo, instantiateScheme, joinTypeListStr, applyFunDeps, expandGivenClosure, buildGivenFunDepEqSubst, evalSendStatus, dischargeSendIf, hasNonModeTypeVar, collectEnvFtv, addUniqueConstraint, collectFtvsInTypeList, dischargeWantedFixedPoint, generalizeType, typeContainsScopedCached, substFormTypeAnnotations, inferPass3Concepts, inferPass4Instances}
 pub use infer.objc.{computeObjcMethodEncoding}
 use infer.objc.{checkObjcMethodEncodingCall, checkObjcCheckEncodingCall}
 
@@ -1281,10 +1281,13 @@ def inferFormExpected(ctx: InferCtx, env: TypeEnv, f: Form, expectedOpt: Option 
                 },
                 BgArith(cname) -> {
                     let a = freshVar(ctx);
-                    ctx.wanted <- listAppend(@ctx.wanted, [MkWanted { wcConcept: cname, wcArgs: [a], wcSpan: sp }]);
+                    let b = freshVar(ctx);
+                    let c = freshVar(ctx);
+                    ctx.wanted <- listAppend(@ctx.wanted, [MkWanted { wcConcept: cname, wcArgs: [a, b, c], wcSpan: sp }]);
                     unifyTypes(ctx.subst, tl, a, il.pos)?;
-                    unifyTypes(ctx.subst, a, tr, ir.pos)?;
-                    zonkType(ctx.subst, a)
+                    unifyTypes(ctx.subst, tr, b, ir.pos)?;
+                    let _ = applyFunDeps(ctx, cname, [a, b, c], expandGivenClosure(ctx, @ctx.curGiven), sp)?;
+                    zonkType(ctx.subst, c)
                 },
                 BgBitRem(cname) -> {
                     let a = freshVar(ctx);
@@ -1418,9 +1421,9 @@ def inferFormExpected(ctx: InferCtx, env: TypeEnv, f: Form, expectedOpt: Option 
                     let infVal0 = inferFormExpected(ctx, recEnv, val, valExpOpt)?;
                     unifyTypes(ctx.subst, placeholderTy, schemeBody(infVal0.ty), infVal0.pos)?;
                     let infVal = zonkForm(ctx.subst, infVal0);
-                    let envFtvs = collectEnvFtv(ctx, env);
+                    let envFtvs = foldl(@ctx.curAnnotVs, collectEnvFtv(ctx, env), addUniqueStr);
                     let valWanted = @ctx.wanted;
-                    let (genScm, remWanted) = generalizeType(ctx, envFtvs, placeholderTy, valWanted, Nil)?;
+                    let (genScm, remWanted) = generalizeType(ctx, envFtvs, placeholderTy, valWanted, @ctx.curGiven)?;
                     ctx.wanted <- listAppend(savedWanted, remWanted);
                     let infValTyped = MkForm { pos: infVal.pos, ty: genScm, annot: infVal.annot, node: infVal.node };
                     let bodyEnv = envExtend(env, vd.vname, genScm);
@@ -3393,10 +3396,14 @@ def inferProgramOnce(rawDefs: List Def): Result InferOutput String = {
                 None -> modulePrefixOf(d.ident),
             };
             ctx.curMod <- dMod;
+            ctx.curGiven <- givenCs;
+            ctx.curAnnotVs <- userAnnotVs;
             ctx.wanted <- Nil;
             let unannotatedForm = MkForm { pos: f.pos, ty: f.ty, annot: None, node: f.node };
             let env0 = MkTypeEnv { locals: Nil, base: baseMap };
             let inf0 = inferFormExpected(ctx, env0, unannotatedForm, annotBodyOpt)?;
+            ctx.curGiven <- Nil;
+            ctx.curAnnotVs <- Nil;
 
             if (mapContains(ctx.taintedTopSet, d.ident)) {
                 match zonkType(ctx.subst, schemeBody(inf0.ty)) {
@@ -3422,6 +3429,21 @@ def inferProgramOnce(rawDefs: List Def): Result InferOutput String = {
                 Some(abody) -> {
                     let zAbody0 = zonkType(ctx.subst, abody);
                     let remRes = dischargeWantedFixedPoint(ctx, defWanted, givenCs, ftvOrdered(zAbody0))?;
+                    // Rigid type parameter check (run AFTER discharging wanted constraints so
+                    // late FunDep improvements cannot silently rewrite a quantified parameter):
+                    // universally quantified non-mode type parameters may only unify with types
+                    // proven equal by FunDeps among the function's own `givenCs`.
+                    let givenEqSub = buildGivenFunDepEqSubst(ctx, givenCs);
+                    tryForEach(userAnnotVs, uv ->
+                        if (isModeVarName(uv)) Ok(())
+                        else {
+                            let zuv = zonkType(ctx.subst, TyVar(uv));
+                            let eqL = zonkType(givenEqSub, TyVar(uv));
+                            let eqR = zonkType(givenEqSub, zuv);
+                            if (typesEqual(eqL, eqR)) Ok(())
+                            else returnPatErr(d.dpos, "Cannot unify rigid type parameter '" + uv + "' with '" + typeToString(zuv) + "'")
+                        }
+                    )?;
                     let zAbody = zonkType(ctx.subst, zAbody0);
                     let allVs = collectModeFtvsInType(zAbody, userAnnotVs);
                     let allCs = cell (zonkConstraintsExcept(ctx.subst, allVs, givenCs));
@@ -3504,6 +3526,7 @@ def inferProgramOnce(rawDefs: List Def): Result InferOutput String = {
             };
 
             let infZonked = zonkForm(ctx.subst, infZonked0);
+            forEach(userAnnotVs, uv -> if (!isModeVarName(uv)) { let _ = mapRemove(ctx.subst, uv); () });
             mapInsert(baseMap, d.ident, generalScm);
             // Backfill any earlier unannotated forward-referencing defs once their shared
             // type vars are no longer in `unannotatedNames`, propagating constraints too.
@@ -3673,9 +3696,13 @@ def validateConceptDefaultMethods(ctx: InferCtx, baseMap: Map String Scheme, def
                         let renBody = substFormTypeAnnotations(defBody, renSub);
                         let (userAnnotVs, givenCs, abody) = instOnlyModeVars(ctx, renScm);
                         ctx.curMod <- modulePrefixOf(d.ident);
+                        ctx.curGiven <- givenCs;
+                        ctx.curAnnotVs <- userAnnotVs;
                         ctx.wanted <- Nil;
                         let env0 = MkTypeEnv { locals: Nil, base: baseMap };
                         let inf0 = inferFormExpected(ctx, env0, renBody, Some(abody))?;
+                        ctx.curGiven <- Nil;
+                        ctx.curAnnotVs <- Nil;
                         unifyTypes(ctx.subst, abody, schemeBody(inf0.ty), renBody.pos)?;
                         let zAbody0 = zonkType(ctx.subst, abody);
                         let remRes = dischargeWantedFixedPoint(ctx, @ctx.wanted, givenCs, ftvOrdered(zAbody0))?;

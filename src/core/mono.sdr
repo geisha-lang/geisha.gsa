@@ -4,7 +4,7 @@ use std.option.{Option, Some, None, mapOption, unwrapOr}
 use std.list.{listRev, listAppend, listLen, listMap, listFilter}
 use std.control.{(>>=), Foldable, forEach, foldl, any, all, findMap}
 use std.vec.{Vec, vecNew, vecPush, vecLen, vecGetOr}
-use std.map.{Map, mapNew, mapGet, mapInsert, mapContains, mapKeys}
+use std.map.{Map, mapNew, mapGet, mapInsert, mapContains, mapKeys, mapLen}
 use std.str.{intToStr, strStartsWith, strJoin}
 use std.bytes.{bytesWithCap, bytesPushByte, bytesToString}
 use ast.{
@@ -34,7 +34,7 @@ use core.ir.{
     TmLet, TmIf, TmMatch, TmMakeData,
     FunDef, MkFunDef, withFunBody, GlobalValDef, MkGlobalValDef,
     Instantiation, mkInst,
-    isTypeConcrete, isTypeListConcrete, isBuiltinOpPrimitive,
+    isTypeConcrete, isTypeListConcrete, isBuiltinBinOpPrimitive, isBuiltinUnOpPrimitive,
     defaultPhantomType, unifyTypesInto,
     applySchemeSubst, sanitizePhantomTerm,
     ContractKeep,
@@ -172,9 +172,9 @@ def applySubstToTypeList(ts: List Type, sub: Map String Type): List Type =
 def resolveFunDepsInSubst(ctx: KCtx, cs: List ConstraintSpec, sub: Map String Type): Void = match cs {
     Nil -> (),
     _ -> {
-        let round = cell 0;
-        while (@round < 8) {
-            round <- @round + 1;
+        let changed = cell true;
+        while (@changed) {
+            let prevLen = mapLen(sub);
             forEach(cs, (c: ConstraintSpec) ->
                 forEach(mapGet(ctx.kConceptReg, c.conceptName), cinfo -> {
                     let curArgs = applySubstToTypeList(c.typeArgs, sub);
@@ -197,7 +197,8 @@ def resolveFunDepsInSubst(ctx: KCtx, cs: List ConstraintSpec, sub: Map String Ty
                         }
                     })
                 })
-            )
+            );
+            changed <- mapLen(sub) > prevLen
         }
     },
 }
@@ -474,80 +475,81 @@ def rewriteCallsInTermBound(ctx: KCtx, tm: TaggedTerm, bound: List String, disco
                                     Some(thunkCall) ->
                                         Some(MkTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmApplyCls(thunkCall, args) }),
                                     None -> match args {
-                                    Cons(a0, Nil) ->
-                                        if (isBuiltinOpPrimitive(schemeBody(a0.tscm))) {
-                                            if (fnName == "neg") {
-                                                Some(MkTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmUn(UnNeg, a0) })
-                                            } else if (fnName == "bitNot" || fnName == "$op$tilde") {
-                                                Some(MkTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmUn(UnBitNot, a0) })
-                                            } else None
-                                        } else None,
-                                    Cons(a0, Cons(b0, Nil)) ->
-                                        if (isBuiltinOpPrimitive(schemeBody(a0.tscm))) {
-                                            if (fnName == "eq" || fnName == "$op$eq_eq") {
-                                                Some(MkTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmBin(OpEq, a0, b0) })
-                                            } else if (fnName == "compare") {
-                                                let elemTy = schemeBody(a0.tscm);
-                                                let isFloatTy = match elemTy {
-                                                    TyCon("Float") -> true,
-                                                    TyCon("Float32") -> true,
-                                                    _ -> false,
-                                                };
-                                                let id = @ctx.kCount + 1;
-                                                ctx.kCount <- id;
-                                                let aName = "$cmp$" + intToStr(id) + "$a";
-                                                let bName = "$cmp$" + intToStr(id) + "$b";
-                                                let aVd = MkVarDecl { vname: aName, vscm: a0.tscm };
-                                                let bVd = MkVarDecl { vname: bName, vscm: b0.tscm };
-                                                let aVar = MkTerm { tspan: tm.tspan, tscm: a0.tscm, tnode: TmVar(aName) };
-                                                let bVar = MkTerm { tspan: tm.tspan, tscm: b0.tscm, tnode: TmVar(bName) };
-                                                let boolScm = ScmMono(TyCon("Bool"));
-                                                let intScm = ScmMono(TyCon("Int"));
-                                                let ltCond = MkTerm { tspan: tm.tspan, tscm: boolScm, tnode: TmBin(OpLt, aVar, bVar) };
-                                                let eqCond = MkTerm { tspan: tm.tspan, tscm: boolScm, tnode: TmBin(OpEq, aVar, bVar) };
-                                                let negOne = MkTerm { tspan: tm.tspan, tscm: intScm, tnode: TmLit(LitInt(0 - 1)) };
-                                                let zero = MkTerm { tspan: tm.tspan, tscm: intScm, tnode: TmLit(LitInt(0)) };
-                                                let posOne = MkTerm { tspan: tm.tspan, tscm: intScm, tnode: TmLit(LitInt(1)) };
-                                                let cmpBody = if (isFloatTy) {
-                                                    // Total ordering for Float/Float32: -inf < finite < +inf < NaN, with NaN == NaN -> 0
-                                                    let gtCond = MkTerm { tspan: tm.tspan, tscm: boolScm, tnode: TmBin(OpGt, aVar, bVar) };
-                                                    let aNotNan = MkTerm { tspan: tm.tspan, tscm: boolScm, tnode: TmBin(OpEq, aVar, aVar) };
-                                                    let bNotNan = MkTerm { tspan: tm.tspan, tscm: boolScm, tnode: TmBin(OpEq, bVar, bVar) };
-                                                    let nanTie = MkTerm { tspan: tm.tspan, tscm: intScm, tnode: TmIf(bNotNan, posOne, zero) };
-                                                    let nanOrd = MkTerm { tspan: tm.tspan, tscm: intScm, tnode: TmIf(aNotNan, negOne, nanTie) };
-                                                    let eqOrNan = MkTerm { tspan: tm.tspan, tscm: intScm, tnode: TmIf(eqCond, zero, nanOrd) };
-                                                    let gtOrEq = MkTerm { tspan: tm.tspan, tscm: intScm, tnode: TmIf(gtCond, posOne, eqOrNan) };
-                                                    MkTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmIf(ltCond, negOne, gtOrEq) }
-                                                } else {
-                                                    let innerIf = MkTerm { tspan: tm.tspan, tscm: intScm, tnode: TmIf(eqCond, zero, posOne) };
-                                                    MkTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmIf(ltCond, negOne, innerIf) }
-                                                };
-                                                let letB = MkTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmLet(bVd, b0, cmpBody) };
-                                                Some(MkTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmLet(aVd, a0, letB) })
-                                            } else if (fnName == "add" || fnName == "$op$plus") {
-                                                Some(MkTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmBin(OpAdd, a0, b0) })
-                                            } else if (fnName == "sub" || fnName == "$op$minus") {
-                                                Some(MkTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmBin(OpSub, a0, b0) })
-                                            } else if (fnName == "mul" || fnName == "$op$star") {
-                                                Some(MkTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmBin(OpMul, a0, b0) })
-                                            } else if (fnName == "div" || fnName == "$op$slash") {
-                                                Some(MkTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmBin(OpDiv, a0, b0) })
-                                            } else if (fnName == "rem" || fnName == "$op$rem") {
-                                                Some(MkTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmBin(OpRem, a0, b0) })
-                                            } else if (fnName == "bitAnd" || fnName == "$op$amp") {
-                                                Some(MkTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmBin(OpBitAnd, a0, b0) })
-                                            } else if (fnName == "bitOr" || fnName == "$op$bar") {
-                                                Some(MkTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmBin(OpBitOr, a0, b0) })
-                                            } else if (fnName == "bitXor" || fnName == "$op$caret") {
-                                                Some(MkTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmBin(OpBitXor, a0, b0) })
-                                            } else if (fnName == "shl" || fnName == "$op$lt_lt") {
-                                                Some(MkTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmBin(OpShl, a0, b0) })
-                                            } else if (fnName == "shr" || fnName == "$op$gt_gt") {
-                                                Some(MkTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmBin(OpShr, a0, b0) })
-                                            } else if (fnName == "ushr" || fnName == "$op$gt_gt_gt") {
-                                                Some(MkTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmBin(OpUshr, a0, b0) })
-                                            } else None
-                                        } else None,
+                                    Cons(a0, Nil) -> {
+                                        let a0Ty = schemeBody(a0.tscm);
+                                        if (fnName == "neg" && isBuiltinUnOpPrimitive(UnNeg, a0Ty)) {
+                                            Some(MkTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmUn(UnNeg, a0) })
+                                        } else if ((fnName == "bitNot" || fnName == "$op$tilde") && isBuiltinUnOpPrimitive(UnBitNot, a0Ty)) {
+                                            Some(MkTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmUn(UnBitNot, a0) })
+                                        } else None
+                                    },
+                                    Cons(a0, Cons(b0, Nil)) -> {
+                                        let a0Ty = schemeBody(a0.tscm);
+                                        let b0Ty = schemeBody(b0.tscm);
+                                        if ((fnName == "eq" || fnName == "$op$eq_eq") && isBuiltinBinOpPrimitive(OpEq, a0Ty, b0Ty, retTy)) {
+                                            Some(MkTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmBin(OpEq, a0, b0) })
+                                        } else if (fnName == "compare" && isBuiltinBinOpPrimitive(OpLt, a0Ty, b0Ty, TyCon("Bool"))) {
+                                            let elemTy = a0Ty;
+                                            let isFloatTy = match elemTy {
+                                                TyCon("Float") -> true,
+                                                TyCon("Float32") -> true,
+                                                _ -> false,
+                                            };
+                                            let id = @ctx.kCount + 1;
+                                            ctx.kCount <- id;
+                                            let aName = "$cmp$" + intToStr(id) + "$a";
+                                            let bName = "$cmp$" + intToStr(id) + "$b";
+                                            let aVd = MkVarDecl { vname: aName, vscm: a0.tscm };
+                                            let bVd = MkVarDecl { vname: bName, vscm: b0.tscm };
+                                            let aVar = MkTerm { tspan: tm.tspan, tscm: a0.tscm, tnode: TmVar(aName) };
+                                            let bVar = MkTerm { tspan: tm.tspan, tscm: b0.tscm, tnode: TmVar(bName) };
+                                            let boolScm = ScmMono(TyCon("Bool"));
+                                            let intScm = ScmMono(TyCon("Int"));
+                                            let ltCond = MkTerm { tspan: tm.tspan, tscm: boolScm, tnode: TmBin(OpLt, aVar, bVar) };
+                                            let eqCond = MkTerm { tspan: tm.tspan, tscm: boolScm, tnode: TmBin(OpEq, aVar, bVar) };
+                                            let negOne = MkTerm { tspan: tm.tspan, tscm: intScm, tnode: TmLit(LitInt(0 - 1)) };
+                                            let zero = MkTerm { tspan: tm.tspan, tscm: intScm, tnode: TmLit(LitInt(0)) };
+                                            let posOne = MkTerm { tspan: tm.tspan, tscm: intScm, tnode: TmLit(LitInt(1)) };
+                                            let cmpBody = if (isFloatTy) {
+                                                // Total ordering for Float/Float32: -inf < finite < +inf < NaN, with NaN == NaN -> 0
+                                                let gtCond = MkTerm { tspan: tm.tspan, tscm: boolScm, tnode: TmBin(OpGt, aVar, bVar) };
+                                                let aNotNan = MkTerm { tspan: tm.tspan, tscm: boolScm, tnode: TmBin(OpEq, aVar, aVar) };
+                                                let bNotNan = MkTerm { tspan: tm.tspan, tscm: boolScm, tnode: TmBin(OpEq, bVar, bVar) };
+                                                let nanTie = MkTerm { tspan: tm.tspan, tscm: intScm, tnode: TmIf(bNotNan, posOne, zero) };
+                                                let nanOrd = MkTerm { tspan: tm.tspan, tscm: intScm, tnode: TmIf(aNotNan, negOne, nanTie) };
+                                                let eqOrNan = MkTerm { tspan: tm.tspan, tscm: intScm, tnode: TmIf(eqCond, zero, nanOrd) };
+                                                let gtOrEq = MkTerm { tspan: tm.tspan, tscm: intScm, tnode: TmIf(gtCond, posOne, eqOrNan) };
+                                                MkTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmIf(ltCond, negOne, gtOrEq) }
+                                            } else {
+                                                let innerIf = MkTerm { tspan: tm.tspan, tscm: intScm, tnode: TmIf(eqCond, zero, posOne) };
+                                                MkTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmIf(ltCond, negOne, innerIf) }
+                                            };
+                                            let letB = MkTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmLet(bVd, b0, cmpBody) };
+                                            Some(MkTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmLet(aVd, a0, letB) })
+                                        } else if ((fnName == "add" || fnName == "$op$plus") && isBuiltinBinOpPrimitive(OpAdd, a0Ty, b0Ty, retTy)) {
+                                            Some(MkTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmBin(OpAdd, a0, b0) })
+                                        } else if ((fnName == "sub" || fnName == "$op$minus") && isBuiltinBinOpPrimitive(OpSub, a0Ty, b0Ty, retTy)) {
+                                            Some(MkTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmBin(OpSub, a0, b0) })
+                                        } else if ((fnName == "mul" || fnName == "$op$star") && isBuiltinBinOpPrimitive(OpMul, a0Ty, b0Ty, retTy)) {
+                                            Some(MkTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmBin(OpMul, a0, b0) })
+                                        } else if ((fnName == "div" || fnName == "$op$slash") && isBuiltinBinOpPrimitive(OpDiv, a0Ty, b0Ty, retTy)) {
+                                            Some(MkTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmBin(OpDiv, a0, b0) })
+                                        } else if ((fnName == "rem" || fnName == "$op$rem") && isBuiltinBinOpPrimitive(OpRem, a0Ty, b0Ty, retTy)) {
+                                            Some(MkTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmBin(OpRem, a0, b0) })
+                                        } else if ((fnName == "bitAnd" || fnName == "$op$amp") && isBuiltinBinOpPrimitive(OpBitAnd, a0Ty, b0Ty, retTy)) {
+                                            Some(MkTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmBin(OpBitAnd, a0, b0) })
+                                        } else if ((fnName == "bitOr" || fnName == "$op$bar") && isBuiltinBinOpPrimitive(OpBitOr, a0Ty, b0Ty, retTy)) {
+                                            Some(MkTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmBin(OpBitOr, a0, b0) })
+                                        } else if ((fnName == "bitXor" || fnName == "$op$caret") && isBuiltinBinOpPrimitive(OpBitXor, a0Ty, b0Ty, retTy)) {
+                                            Some(MkTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmBin(OpBitXor, a0, b0) })
+                                        } else if ((fnName == "shl" || fnName == "$op$lt_lt") && isBuiltinBinOpPrimitive(OpShl, a0Ty, b0Ty, retTy)) {
+                                            Some(MkTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmBin(OpShl, a0, b0) })
+                                        } else if ((fnName == "shr" || fnName == "$op$gt_gt") && isBuiltinBinOpPrimitive(OpShr, a0Ty, b0Ty, retTy)) {
+                                            Some(MkTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmBin(OpShr, a0, b0) })
+                                        } else if ((fnName == "ushr" || fnName == "$op$gt_gt_gt") && isBuiltinBinOpPrimitive(OpUshr, a0Ty, b0Ty, retTy)) {
+                                            Some(MkTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmBin(OpUshr, a0, b0) })
+                                        } else None
+                                    },
                                     _ -> None,
                                 },
                                 },
@@ -576,12 +578,7 @@ def rewriteCallsInTermBound(ctx: KCtx, tm: TaggedTerm, bound: List String, disco
             let r = rewriteCallsInTermBound(ctx, rawR, bound, discovered);
             let opTy = schemeBody(l.tscm);
             let rTy = schemeBody(r.tscm);
-            let isPrimBin = match bop {
-                OpShl -> isBuiltinOpPrimitive(opTy),
-                OpShr -> isBuiltinOpPrimitive(opTy),
-                OpUshr -> isBuiltinOpPrimitive(opTy),
-                _ -> isBuiltinOpPrimitive(opTy) && typesEqual(opTy, rTy),
-            };
+            let isPrimBin = isBuiltinBinOpPrimitive(bop, opTy, rTy, nodeTy);
             if (isTypeConcrete(opTy) && isTypeConcrete(rTy) && !isPrimBin) {
                 let argTys = [opTy, rTy];
                 match bop {
@@ -648,7 +645,7 @@ def rewriteCallsInTermBound(ctx: KCtx, tm: TaggedTerm, bound: List String, disco
             match uop {
                 UnNot -> MkTerm { tspan: tm.tspan, tscm: tm.tscm, tnode: TmUn(UnNot, e) },
                 _ ->
-                    if (isTypeConcrete(opTy) && !isBuiltinOpPrimitive(opTy)) {
+                    if (isTypeConcrete(opTy) && !isBuiltinUnOpPrimitive(uop, opTy)) {
                         let (cname, mname) = match uop {
                             UnNeg -> ("Neg", "neg"),
                             UnBitNot -> ("BitNot", "$op$tilde"),
