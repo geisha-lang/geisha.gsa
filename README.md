@@ -91,7 +91,7 @@ sidra run hello.sdr
 | `src/parser.sdr` | `parsec`-based parser, `(op)` sections, `Cell` sugar (`cell`/`@`/`<-`), destructuring `let`, script mode, and `?` desugaring |
 | `src/diag.sdr` | Compact 1D span diagnostics (`file:line:col: error[kind]: ...` + `near:` + `hint:`) |
 | `src/loader.sdr` | Path-as-module `use` loader, sibling umbrella modules, hermetic package scoping, and Orphan Rule checking |
-| `src/infer.sdr` (`src/infer/`) | HM type inference, unification, open Concepts/Instances & default methods, `Generic` deriving, ObjC encoding intrinsics, `$Scoped` & `Send` checking, and Maranget exhaustiveness |
+| `src/infer.sdr` (`src/infer/`) | HM type inference, unification, open Concepts/Instances & default methods, `Generic` deriving, `$Scoped` & `Send` checking, and Maranget exhaustiveness |
 | `src/verify.sdr` (`src/verify/`, `src/smt.sdr`) | Z3-backed SMT static contract & safety verifier (`requires`/`ensures`/`invariant`/`decreases`/`assert`, `--verified-opt`) |
 | `src/builtins.sdr` | Shared compiler builtin & intrinsic registry |
 | `src/core.sdr` (`src/core/`) | K-conversion, lambda lifting, closure conversion, worklist monomorphization, static Concept dispatch, HOF specialization, and 2-phase escape analysis |

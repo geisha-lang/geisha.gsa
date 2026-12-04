@@ -20,7 +20,6 @@ LANGUAGE_SURFACE_FILES = {
     "src/infer.sdr",
     "src/infer/unify.sdr",
     "src/infer/concepts.sdr",
-    "src/infer/objc.sdr",
     "src/core.sdr",
     "src/core/ir.sdr",
     "src/core/lower.sdr",
@@ -97,7 +96,7 @@ def check_cli_coverage(errors: list[str]) -> None:
             errors.append(f"CLI subcommand `sidra {sc}` is not documented in AGENT_GUIDE.md.")
 
 
-MAX_PRELUDE_PRIMS = 223
+MAX_PRELUDE_PRIMS = 220
 MAX_ACTIVE_PRELUDE_PRIMS = 34
 
 
@@ -218,7 +217,7 @@ def check_no_extern_in_std(errors: list[str]) -> None:
 
 
 def check_no_raw_byte_errors(errors: list[str]) -> None:
-    for rel in ("src/lexer.sdr", "src/parser.sdr", "src/infer.sdr", "src/infer/unify.sdr", "src/infer/concepts.sdr", "src/infer/objc.sdr"):
+    for rel in ("src/lexer.sdr", "src/parser.sdr", "src/infer.sdr", "src/infer/unify.sdr", "src/infer/concepts.sdr"):
         text = (ROOT / rel).read_text(encoding="utf-8")
         for lineno, line in enumerate(text.splitlines(), 1):
             if "at byte " in line and not line.lstrip().startswith("//"):

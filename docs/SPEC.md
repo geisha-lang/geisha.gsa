@@ -348,7 +348,6 @@ extern init def registerRuntimeClasses(): Void = ()
 - Single-constructor 1-field `data` newtypes (e.g. `data ViewHandle(Ptr)`, `data OSStatus(Int)`) pass transparently across `extern` / `extern ptr` / `extern data` boundaries with zero overhead.
 - `ForeignPtr` parameters in `extern` and regular calls can auto-borrow as `ScopedPtr` with compiler-inserted keep-alives (`NoScoped` prevents escape).
 - `sys.gc.{pin, deref, tryDeref, unpin, isValid, raw}` (and bare prelude aliases `gcPin`, `gcDeref`, `gcUnpin`, `gcHandleIsValid`, `gcHandleRaw`) pin GC-managed values across C callbacks via typed `GCHandle a` with generational UAF checks.
-- `sys.objc.{methodEncoding, checkEncoding}` (bare aliases `objcMethodEncoding`, `objcCheckEncoding`) derive and statically verify compile-time Objective-C `@encode` strings from function or `CFnPtr` signatures.
 
 ### 11.2 Targets
 - `native` (default): Host executable (Linux, macOS, Windows `x86_64-pc-windows-msvc`), object file (`-c`), or static/shared library (`--no-main`, `--export <fn>`, `--boot-sym <sym>`).

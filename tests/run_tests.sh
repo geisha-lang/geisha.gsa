@@ -2365,16 +2365,16 @@ HOST_UNAME_S="$(uname -s)"
 HOST_UNAME_M="$(uname -m)"
 case "$HOST_UNAME_S:$HOST_UNAME_M" in
     Darwin:arm64|Darwin:aarch64|Darwin:x86_64|Linux:x86_64|Linux:amd64)
-        grep -q "define zeroext i8 @sdr_test_ret_char_ff(i8 zeroext " "$TMP_DIR/t30b_cabi_char_bool.ll" || fail "cabi_char_zeroext_ir" "missing zeroext i8 on sdr_test_ret_char_ff"
-        grep -q "define zeroext i1 @sdr_test_ret_bool(i1 zeroext " "$TMP_DIR/t30b_cabi_char_bool.ll" || fail "cabi_bool_zeroext_ir" "missing zeroext i1 on sdr_test_ret_bool"
+        grep -q "define zeroext i8 @sdr_test_ret_char_ff(i8 zeroext %" "$TMP_DIR/t30b_cabi_char_bool.ll" || fail "cabi_char_zeroext_ir" "missing zeroext i8 on sdr_test_ret_char_ff"
+        grep -q "define zeroext i1 @sdr_test_ret_bool(i1 zeroext %" "$TMP_DIR/t30b_cabi_char_bool.ll" || fail "cabi_bool_zeroext_ir" "missing zeroext i1 on sdr_test_ret_bool"
         ;;
     Linux:aarch64|Linux:arm64)
-        grep -q "define i8 @sdr_test_ret_char_ff(i8 " "$TMP_DIR/t30b_cabi_char_bool.ll" || fail "cabi_char_bare_ir" "expected bare i8 (no zeroext) on Linux AArch64"
-        grep -q "define i1 @sdr_test_ret_bool(i1 " "$TMP_DIR/t30b_cabi_char_bool.ll" || fail "cabi_bool_bare_ir" "expected bare i1 (no zeroext) on Linux AArch64"
+        grep -q "define i8 @sdr_test_ret_char_ff(i8 %" "$TMP_DIR/t30b_cabi_char_bool.ll" || fail "cabi_char_bare_ir" "expected bare i8 (no zeroext) on Linux AArch64"
+        grep -q "define i1 @sdr_test_ret_bool(i1 %" "$TMP_DIR/t30b_cabi_char_bool.ll" || fail "cabi_bool_bare_ir" "expected bare i1 (no zeroext) on Linux AArch64"
         ;;
     MINGW*|MSYS*|CYGWIN*)
-        grep -q "define i8 @sdr_test_ret_char_ff(i8 " "$TMP_DIR/t30b_cabi_char_bool.ll" || fail "cabi_char_win_ir" "expected bare i8 (no zeroext) on Windows x64"
-        grep -q "define zeroext i1 @sdr_test_ret_bool(i1 zeroext " "$TMP_DIR/t30b_cabi_char_bool.ll" || fail "cabi_bool_win_ir" "missing zeroext i1 on Windows x64"
+        grep -q "define i8 @sdr_test_ret_char_ff(i8 %" "$TMP_DIR/t30b_cabi_char_bool.ll" || fail "cabi_char_win_ir" "expected bare i8 (no zeroext) on Windows x64"
+        grep -q "define zeroext i1 @sdr_test_ret_bool(i1 zeroext %" "$TMP_DIR/t30b_cabi_char_bool.ll" || fail "cabi_bool_win_ir" "missing zeroext i1 on Windows x64"
         ;;
 esac
 "$SIDRA_BIN" --no-main -c -O2 "$TMP_DIR/t30b_cabi_char_bool.sdr" -o "$TMP_DIR/t30b_cabi_char_bool.o"
@@ -3592,7 +3592,7 @@ fi
 echo "PASS [cabi_primitives]: unified extern export, extern data (HFA/SysV/sret), cFnPtr, extern ptr, extern init, sys.ffi, & negative checks verified"
 PASS=$((PASS + 1))
 
-# 34b. Typed GCHandle + slot|generation checks, transparent newtype extern ABI, typed CFnPtr, ObjC encoding derivation/check, unused Result diagnostics, & Apple entitlements guard
+# 34b. Typed GCHandle + slot|generation checks, transparent newtype extern ABI, typed CFnPtr, unused Result diagnostics, & Apple entitlements guard
 cat > "$TMP_DIR/t34b_ffi_safety.sdr" << 'EOF'
 use std.option.{Option, Some, None}
 use std.str.intToStr
@@ -3642,17 +3642,12 @@ def main(): Void = {
     let dummy = ptrAllocBytes(8);
     let StatusCode(st) = callTypedImp(fp, Handle(dummy), Sel(dummy), rect, intToF32(7), true);
 
-    // 3. Compile-time ObjC method encoding derivation & verification
-    let encFn = objcMethodEncoding(objcDrawImp);
-    let encFp = objcMethodEncoding(fp);
-    let encChecked = objcCheckEncoding(fp, "q@:{CGRect={CGPoint=dd}{CGSize=dd}}fB");
-
-    printLn(v1 + "|" + (if (ok1 && !ok1After) "genok" else "genbad") + "|" + staleTag + "|" + liveTag + "|" + intToStr(st) + "|" + encFn + "|" + (if (encFn == encFp && encFp == encChecked) "encok" else "encbad"))
+    printLn(v1 + "|" + (if (ok1 && !ok1After) "genok" else "genbad") + "|" + staleTag + "|" + liveTag + "|" + intToStr(st))
 }
 EOF
 "$SIDRA_BIN" "$TMP_DIR/t34b_ffi_safety.sdr" -o "$TMP_DIR/t34b_ffi_safety"
 T34B_OUT=$("$TMP_DIR/t34b_ffi_safety")
-T34B_EXP="alpha|genok|none|beta|41|q@:{CGRect={CGPoint=dd}{CGSize=dd}}fB|encok"
+T34B_EXP="alpha|genok|none|beta|41"
 if [ "$T34B_OUT" != "$T34B_EXP" ]; then
     echo "FAIL [ffi_safety]: got '$T34B_OUT', expected '$T34B_EXP'" >&2
     exit 1
@@ -3690,17 +3685,7 @@ if "$TMP_DIR/t34b_dfree" >/dev/null 2>&1 || ! echo "$T34B_DF_ERR" | grep -q "dou
     exit 1
 fi
 
-# Negative compile checks: ObjC encoding mismatch, CFnPtr extern ptr signature mismatch, unused Result hint
-cat > "$TMP_DIR/t34b_bad_enc.sdr" << 'EOF'
-def imp(self: Ptr, _cmd: Ptr, p: Float32): Void = { let _ = self; let _ = _cmd; let _ = p; () }
-def main(): Void = { let _ = objcCheckEncoding(imp, "v@:d"); () }
-EOF
-T34B_BAD_ENC=$("$SIDRA_BIN" check "$TMP_DIR/t34b_bad_enc.sdr" 2>&1 || true)
-if "$SIDRA_BIN" check "$TMP_DIR/t34b_bad_enc.sdr" >/dev/null 2>&1 || ! echo "$T34B_BAD_ENC" | grep -q "v@:f"; then
-    echo "FAIL [bad_objc_enc]: expected compile error suggesting 'v@:f', got: $T34B_BAD_ENC" >&2
-    exit 1
-fi
-
+# Negative compile checks: CFnPtr extern ptr signature mismatch, unused Result hint
 cat > "$TMP_DIR/t34b_bad_extptr.sdr" << 'EOF'
 extern ptr def badCall(fp: CFnPtr (Int -> Int), x: Float): Int
 def main(): Void = ()
@@ -4126,7 +4111,7 @@ fi
 
 # Astra Round 1 regression checks:
 # 1. Nested GCHandle, gcPin(()), gcPin(ptrNull()), atomic gcTryDeref, nested CFnPtr extern ptr,
-#    boxed >64B transparent newtype export, generic Wrap Float CStruct HFA, & ObjC String='*' encoding
+#    boxed >64B transparent newtype export, & generic Wrap Float CStruct HFA
 cat > "$TMP_DIR/t34b_r2_reg.sdr" << 'EOF'
 use std.option.{Option, Some, None}
 use std.str.intToStr
@@ -4147,8 +4132,6 @@ pub extern "sdr_test_generic_pt_sum" def genericPtSum(p: GenericPt): Float =
 def idInt(x: Int): Int = x
 def applyNestedCb(cb: CFnPtr (Int -> Int), x: Int): Int = { let _ = cb; x + 1 }
 extern ptr def callNestedFp(fp: CFnPtr ((CFnPtr (Int -> Int), Int) -> Int), cb: CFnPtr (Int -> Int), x: Int): Int
-
-def objcStrImp(self: Ptr, _cmd: Ptr, s: String): Void = { let _ = self; let _ = _cmd; let _ = s; () }
 
 def main(): Void = {
     // Nested GCHandle + Void + Option Ptr (None)
@@ -4172,16 +4155,13 @@ def main(): Void = {
     // Nested CFnPtr extern ptr
     let nRes = callNestedFp(cFnPtrTyped(applyNestedCb), cFnPtrTyped(idInt), 41);
 
-    // ObjC String -> '*' encoding
-    let sEnc = objcMethodEncoding(objcStrImp);
-
-    printLn(intToStr(v) + "|" + (if (uValid && nValid) "ok" else "bad") + "|" + intToStr(nRes) + "|" + sEnc)
+    printLn(intToStr(v) + "|" + (if (uValid && nValid) "ok" else "bad") + "|" + intToStr(nRes))
 }
 EOF
 "$SIDRA_BIN" "$TMP_DIR/t34b_r2_reg.sdr" -o "$TMP_DIR/t34b_r2_reg"
 T34B_R2_OUT=$("$TMP_DIR/t34b_r2_reg")
-if [ "$T34B_R2_OUT" != "37|ok|42|v@:*" ]; then
-    echo "FAIL [ffi_safety_r2_reg]: got '$T34B_R2_OUT', expected '37|ok|42|v@:*'" >&2
+if [ "$T34B_R2_OUT" != "37|ok|42" ]; then
+    echo "FAIL [ffi_safety_r2_reg]: got '$T34B_R2_OUT', expected '37|ok|42'" >&2
     exit 1
 fi
 
@@ -4297,7 +4277,7 @@ if [ "$T34B_WB_OUT" != "wrapbig_ok" ]; then
     exit 1
 fi
 
-echo "PASS [ffi_safety]: GCHandle slot|generation UAF/double-free traps, transparent newtype extern ABI, typed CFnPtr, ObjC encoding derivation/check, & unused Result checks verified"
+echo "PASS [ffi_safety]: GCHandle slot|generation UAF/double-free traps, transparent newtype extern ABI, typed CFnPtr, & unused Result checks verified"
 PASS=$((PASS + 1))
 
 # 35. Direct C/ObjC Runtime interop (`extern data`, multi-sig `extern`, `extern init`, `cFnPtr`) & Apple `.app`/`.appex` Bundles (macOS only)
@@ -12081,20 +12061,19 @@ EOF
     ' "$TMP_DIR/js_extern_opt_ptr.mjs")"
     assert_eq "js_extern_opt_ptr_roundtrip" "0,71,0,0,71,0,71,0,71,1|9|4" "$JS_EXT_OUT"
 fi
-# Canonical module exports (`sys.gc`, `sys.objc`, `sys.ffi`) + `sidra doc` coverage
-cat > "$TMP_DIR/t_sys_gc_objc_ffi.sdr" << 'EOF'
+# Canonical module exports (`sys.gc`, `sys.ffi`) + `sidra doc` coverage (and `sys.objc` removal guard)
+cat > "$TMP_DIR/t_sys_gc_ffi.sdr" << 'EOF'
 use std.option.{Option, Some, None}
 use std.str.{intToStr, i64ToStr}
 use sys.gc
-use sys.objc.{methodEncoding, checkEncoding}
-use sys.ffi.{ptrFromInt, toInt, ptrSize, allocBytes, sliceToString, foreignAlloc, foreignBorrowed, withForeign, withStack, fnPtrRaw}
+use sys.ffi.{ptrFromInt, toInt, ptrSize, allocBytes, sliceToString, foreignAlloc, foreignBorrowed, withForeign, withStack, fnPtrTyped, fnPtrRaw}
 
 extern data DemoPoint {
     x: Float,
     y: Float,
 }
 
-def demoObjcImp(self: Ptr, cmd: Ptr, pt: DemoPoint, flag: Bool): Int64 =
+def demoCb(self: Ptr, cmd: Ptr, pt: DemoPoint, flag: Bool): Int64 =
     if (flag) intToI64(1) else intToI64(0)
 
 def main(): Void = {
@@ -12116,12 +12095,8 @@ def main(): Void = {
     let live = sys.gc.heapLiveBytes();
     let ext = sys.gc.externalLiveBytes();
 
-    let fp = cFnPtrTyped(demoObjcImp);
+    let fp = fnPtrTyped(demoCb);
     let rawFp = fnPtrRaw(fp);
-    let enc1 = methodEncoding(demoObjcImp);
-    let enc2 = sys.objc.methodEncoding(fp);
-    let enc3 = checkEncoding(demoObjcImp, "q@:{DemoPoint=dd}B");
-    let enc4 = sys.objc.checkEncoding(fp, "q@:{DemoPoint=dd}B");
 
     let n = ptrFromInt(intToI64(0));
     let nullOk = (match n { None -> true, Some(_) -> false }) && toInt(rawFp) != intToI64(0) && ptrSize() >= 4;
@@ -12145,25 +12120,24 @@ def main(): Void = {
     printLn(
         (if (valid1 && !valid2 && raw1 != intToI64(0) && live >= intToI64(0) && ext >= intToI64(0)) "gc_ok" else "gc_bad")
         + "|" + d1 + "|" + td1 + "|" + td2
-        + "|" + enc1 + "|" + (if (enc1 == enc2 && enc2 == enc3 && enc3 == enc4) "objc_ok" else "objc_bad")
         + "|" + (if (nullOk && borByte == 97) "ffi_ok" else "ffi_bad") + "|" + sbuf
         + "|" + intToStr(fb) + "," + intToStr(st)
     )
 }
 EOF
-"$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/t_sys_gc_objc_ffi$EXE_EXT" "$TMP_DIR/t_sys_gc_objc_ffi.sdr"
-assert_eq "sys_gc_objc_ffi_canonical_exports" "gc_ok|hello-gc|hello-gc|none|q@:{DemoPoint=dd}B|objc_ok|ffi_ok|abc|42,77" "$("$TMP_DIR/t_sys_gc_objc_ffi$EXE_EXT")"
+"$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/t_sys_gc_ffi$EXE_EXT" "$TMP_DIR/t_sys_gc_ffi.sdr"
+assert_eq "sys_gc_ffi_canonical_exports" "gc_ok|hello-gc|hello-gc|none|ffi_ok|abc|42,77" "$("$TMP_DIR/t_sys_gc_ffi$EXE_EXT")"
 
-cat > "$TMP_DIR/t_sys_objc_mismatch.sdr" << 'EOF'
-use sys.objc.{checkEncoding}
-def badImp(self: Ptr, cmd: Ptr): Void = ()
-def main(): Void = {
-    let _ = checkEncoding(badImp, "i@:");
-    ()
-}
+cat > "$TMP_DIR/t_sys_objc_removed.sdr" << 'EOF'
+use sys.objc.{methodEncoding}
+def main(): Void = ()
 EOF
-if "$SIDRA_BIN" check "$TMP_DIR/t_sys_objc_mismatch.sdr" >/dev/null 2>&1; then
-    echo "FAIL [sys_objc_check_encoding_mismatch]: expected sys.objc.checkEncoding mismatch to fail typecheck" >&2
+if "$SIDRA_BIN" check "$TMP_DIR/t_sys_objc_removed.sdr" >/dev/null 2>&1; then
+    echo "FAIL [sys_objc_removed]: expected 'use sys.objc' to fail after compiler ObjC removal" >&2
+    exit 1
+fi
+if "$SIDRA_BIN" doc sys.objc >/dev/null 2>&1; then
+    echo "FAIL [sys_objc_doc_removed]: expected 'sidra doc sys.objc' to fail after removal" >&2
     exit 1
 fi
 PASS=$((PASS + 1))
@@ -12186,15 +12160,6 @@ DOC_SYS_GC="$("$SIDRA_BIN" doc sys.gc)"
 for sym in "pub def (NoScoped a) => pin(" "pub def deref(" "pub def tryDeref(" "pub def unpin(" "pub def isValid(" "pub def raw(" "pub def trim(" "pub def heapLiveBytes("; do
     if ! printf '%s' "$DOC_SYS_GC" | grep -q "$sym"; then
         echo "FAIL [sys_gc_doc]: missing '$sym' in 'sidra doc sys.gc'" >&2
-        exit 1
-    fi
-done
-PASS=$((PASS + 1))
-
-DOC_SYS_OBJC="$("$SIDRA_BIN" doc sys.objc)"
-for sym in "pub def methodEncoding(" "pub def checkEncoding("; do
-    if ! printf '%s' "$DOC_SYS_OBJC" | grep -q "$sym"; then
-        echo "FAIL [sys_objc_doc]: missing '$sym' in 'sidra doc sys.objc'" >&2
         exit 1
     fi
 done
@@ -13470,19 +13435,19 @@ if [ "$FD_RC" -eq 0 ] || ! printf '%s' "$FD_ERR" | grep -q "Functional dependenc
 fi
 PASS=$((PASS + 1))
 
-# (5) First-class use of compile-time sys.objc intrinsics rejected at compile time
-cat > "$TMP_DIR/w1b_objc_first_class.sdr" << 'EOF'
-use sys.objc.{methodEncoding}
-def foo(self: Ptr, cmd: Ptr): Void = ()
-def app(f: ((Ptr, Ptr) -> Void) -> String): String = f(foo)
-def main(): Void = printLn(app(methodEncoding))
+# (5) First-class use of compile-time sys.ffi.fnPtrTyped intrinsic rejected at compile time
+cat > "$TMP_DIR/w1b_fnptr_first_class.sdr" << 'EOF'
+use sys.ffi.{fnPtrTyped}
+def foo(x: Int): Int = x
+def app(f: (Int -> Int) -> CFnPtr (Int -> Int)): CFnPtr (Int -> Int) = f(foo)
+def main(): Void = { let _ = app(fnPtrTyped); () }
 EOF
 set +e
-OBJC_ERR="$("$SIDRA_BIN" check "$TMP_DIR/w1b_objc_first_class.sdr" 2>&1)"
-OBJC_RC=$?
+FNPTR_ERR="$("$SIDRA_BIN" check "$TMP_DIR/w1b_fnptr_first_class.sdr" 2>&1)"
+FNPTR_RC=$?
 set -e
-if [ "$OBJC_RC" -eq 0 ] || ! printf '%s' "$OBJC_ERR" | grep -q "cannot be used as a first-class value"; then
-    echo "FAIL [w1b_objc_first_class]: expected first-class intrinsic error, got rc=$OBJC_RC: $OBJC_ERR" >&2
+if [ "$FNPTR_RC" -eq 0 ] || ! printf '%s' "$FNPTR_ERR" | grep -q "cannot be used as a first-class value"; then
+    echo "FAIL [w1b_fnptr_first_class]: expected first-class intrinsic error, got rc=$FNPTR_RC: $FNPTR_ERR" >&2
     exit 1
 fi
 PASS=$((PASS + 1))
@@ -14731,7 +14696,6 @@ def main(): Void = {
     let f = i64ToI32(i32ToI64(c) + 10i64);
     let g = floatToI32(i32ToFloat(c) + 0.5);
     let p = Point32 { x: a, y: b };
-    let enc = objcMethodEncoding((_: Ptr, _: Ptr, _: Int32) -> 0i32);
     let parsedOk = match parseInt32("-2147483648") { Ok(v) -> v == -2147483648i32, Err(_) -> false };
     let parsedOob = match parseInt32("2147483648") { Err(_) -> true, Ok(_) -> false };
     let hashOk = hash(c) == hash(42) && show(c) == i32ToStr(c);
@@ -14743,18 +14707,17 @@ def main(): Void = {
         + "|" + i32ToStr(p.x + p.y)
         + "|" + classify32(c)
         + "|" + classify32(-2147483648i32)
-        + "|" + enc
         + "|" + (if (parsedOk && parsedOob && hashOk) "ok" else "bad");
     printLn(s)
 }
 EOF
 "$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/t_int32$EXE_EXT" "$TMP_DIR/t_int32.sdr"
-assert_eq "int32_native" "42|31|-2|52|42|42|answer|min|i@:i|ok" "$("$TMP_DIR/t_int32$EXE_EXT")"
+assert_eq "int32_native" "42|31|-2|52|42|42|answer|min|ok" "$("$TMP_DIR/t_int32$EXE_EXT")"
 if command -v node >/dev/null 2>&1; then
     "$SIDRA_BIN" --target js -o "$TMP_DIR/t_int32.mjs" "$TMP_DIR/t_int32.sdr"
-    assert_eq "int32_js" "42|31|-2|52|42|42|answer|min|i@:i|ok" "$(node "$TMP_DIR/t_int32.mjs")"
+    assert_eq "int32_js" "42|31|-2|52|42|42|answer|min|ok" "$(node "$TMP_DIR/t_int32.mjs")"
     "$SIDRA_BIN" --target wasm-gc -o "$TMP_DIR/t_int32_wgc.wasm" "$TMP_DIR/t_int32.sdr"
-    assert_eq "int32_wasmgc" "42|31|-2|52|42|42|answer|min|i@:i|ok" "$(node "$TMP_DIR/t_int32_wgc.mjs")"
+    assert_eq "int32_wasmgc" "42|31|-2|52|42|42|answer|min|ok" "$(node "$TMP_DIR/t_int32_wgc.mjs")"
 fi
 if command -v z3 >/dev/null 2>&1; then
     "$SIDRA_BIN" verify "$TMP_DIR/t_int32.sdr" >/dev/null
@@ -15052,7 +15015,6 @@ def main(): Void = {
     let _ = mathSin(0.0);
     let _ = bitPopCount(7);
     let _ = cFnPtrTyped(targetFn);
-    let _ = objcMethodEncoding(targetFn);
     let _ = sysArgc();
     putNumber(1);
     putChar('a');
@@ -15060,7 +15022,7 @@ def main(): Void = {
 }
 EOF
 DEP_OUT="$("$SIDRA_BIN" check "$TMP_DIR/t65_dep_warns.sdr" 2>&1)"
-for want_hint in "sys.ffi.allocBytes" "sys.ffi.byteAt" "sys.gc.pin" "std.math.sin" "std.bits.popCount" "sys.ffi.fnPtrTyped" "sys.objc.methodEncoding" "sys.env.argCount" "sys.io.writeChar"; do
+for want_hint in "sys.ffi.allocBytes" "sys.ffi.byteAt" "sys.gc.pin" "std.math.sin" "std.bits.popCount" "sys.ffi.fnPtrTyped" "sys.env.argCount" "sys.io.writeChar"; do
     if ! printf '%s' "$DEP_OUT" | grep -q "$want_hint"; then
         echo "FAIL [stage1b_dep_warn_${want_hint}]: missing expected deprecation hint: $DEP_OUT" >&2
         exit 1

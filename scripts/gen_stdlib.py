@@ -44,7 +44,6 @@ MODULES = [
     ("sys.net", "sys/net.sdr"),
     ("sys.ffi", "sys/ffi.sdr"),
     ("sys.gc", "sys/gc.sdr"),
-    ("sys.objc", "sys/objc.sdr"),
 ]
 
 
