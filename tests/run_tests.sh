@@ -3168,6 +3168,62 @@ if ! echo "$T34B_ULET" | grep -q "warning\[unused-result\]"; then
     exit 1
 fi
 
+# Objective-C `+1` retained selector leak lint (`warning[objc-leak]`):
+cat > "$TMP_DIR/t34b_objc_leak.sdr" << 'EOF'
+extern "objc_getClass" def objcClass(name: String): Ptr
+extern "sel_registerName" def objcSel(name: String): Ptr
+extern "objc_msgSend" def msgSend0(obj: Ptr, sel: Ptr): Ptr
+extern "objc_msgSend" def msgSend1Ptr1I64(obj: Ptr, sel: Ptr, a0: Ptr, a1: Int64): Ptr
+extern "objc_release" def objcRelease(obj: Ptr): Void
+extern noalloc "sdr_objc_adopt_foreign" def adoptForeign(obj: Ptr, n: Int64): ForeignPtr
+
+def leakInit(nsData: Ptr): Ptr = {
+    let alloc = msgSend0(objcClass("NSString"), objcSel("alloc"));
+    let nss = msgSend1Ptr1I64(alloc, objcSel("initWithData:encoding:"), nsData, 4);
+    let _ = msgSend0(nss, objcSel("UTF8String"));
+    nsData
+}
+
+def leakCopyDiscard(obj: Ptr): Void = {
+    let _ = msgSend0(obj, objcSel("copy"));
+    ()
+}
+
+def leakUnboundNew(cls: Ptr): Ptr =
+    msgSend0(msgSend0(cls, objcSel("new")), objcSel("description"))
+
+def okAllSafe(cls: Ptr): (ForeignPtr, Ptr, Ptr) = {
+    let a = msgSend0(cls, objcSel("alloc"));
+    let r = msgSend0(a, objcSel("init"));
+    objcRelease(r);
+    let adopted = adoptForeign(msgSend0(msgSend0(cls, objcSel("alloc")), objcSel("init")), 64);
+    let autoObj = msgSend0(cls, objcSel("new"));
+    let _ = msgSend0(autoObj, objcSel("autorelease"));
+    let nonOwned1 = msgSend0(cls, objcSel("initialize"));
+    let nonOwned2 = msgSend0(cls, objcSel("copying"));
+    let (escaped, _) = {
+        let g = msgSend0(msgSend0(cls, objcSel("alloc")), objcSel("init"));
+        (g, true)
+    };
+    let _ = (nonOwned1, nonOwned2);
+    (adopted, escaped, msgSend0(msgSend0(cls, objcSel("alloc")), objcSel("init")))
+}
+
+def main(): Void = ()
+EOF
+T34B_OBJC_LEAK=$("$SIDRA_BIN" check "$TMP_DIR/t34b_objc_leak.sdr" 2>&1)
+for pat in "warning\[objc-leak\]:.*'initWithData:encoding:' bound to 'nss'" "warning\[objc-leak\]: discarded retained Objective-C object from '\+1' selector 'copy'" "warning\[objc-leak\]: discarded retained Objective-C object from '\+1' selector 'new'"; do
+    if ! echo "$T34B_OBJC_LEAK" | grep -qE "$pat"; then
+        echo "FAIL [objc_leak_lint]: expected '$pat', got: $T34B_OBJC_LEAK" >&2
+        exit 1
+    fi
+done
+T34B_OBJC_LEAK_CNT=$(echo "$T34B_OBJC_LEAK" | grep -c "warning\[objc-leak\]" || true)
+if [ "$T34B_OBJC_LEAK_CNT" -ne 3 ]; then
+    echo "FAIL [objc_leak_lint]: expected exactly 3 objc-leak warnings (0 false positives), got $T34B_OBJC_LEAK_CNT: $T34B_OBJC_LEAK" >&2
+    exit 1
+fi
+
 # Deprecation & style lint warnings + hard-removed legacy syntax/APIs + opaque stdlib enforcement:
 cat > "$TMP_DIR/t34b_deprecations.sdr" << 'EOF'
 use std.task.sleepMs
