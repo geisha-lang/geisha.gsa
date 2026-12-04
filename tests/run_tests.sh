@@ -2154,6 +2154,207 @@ EOF
 "$SIDRA_BIN" -o "$TMP_DIR/t30_generic_derive" "$TMP_DIR/t30_generic_derive.sdr"
 assert_eq "generic_zero_keyword_derive" "22|55|1|1|1|w,b" "$("$TMP_DIR/t30_generic_derive")"
 
+# 30b. Type-level `std.generic.Proxy` & `Datatype` Generic deriving (ADTs, `extern data`, transparent newtypes, sums, functions, opaque guard)
+cat > "$TMP_DIR/t30b_generic_proxy.sdr" << 'EOF'
+use std.generic.{
+    Unit, Prod, Sum, Field, Ctor, Datatype, Proxy,
+    labelName, proxyOf, proxyField, proxyFieldLabel, proxyCtor, proxyCtorLabel,
+    proxyDatatype, proxyDatatypeLabel, proxyProdL, proxyProdR, proxySumL, proxySumR
+}
+use std.str.intToStr
+
+concept Enc a {
+    def enc(p: Proxy a): String
+}
+
+instance Enc Void { def enc(_) = "v" }
+instance Enc Bool { def enc(_) = "B" }
+instance Enc Int { def enc(_) = "q" }
+instance Enc Float { def enc(_) = "d" }
+instance Enc String { def enc(_) = "*" }
+instance Enc Ptr { def enc(_) = "@" }
+instance Enc Unit { def enc(_) = "" }
+instance (Enc a) => Enc (Field l a) { def enc(p) = enc(proxyField(p)) }
+instance (Enc a, Enc b) => Enc (Prod a b) { def enc(p) = enc(proxyProdL(p)) + enc(proxyProdR(p)) }
+instance (KnownLabel l, Enc a) => Enc (Datatype l a) {
+    def enc(p) = "{" + labelName(proxyDatatypeLabel(p)) + "=" + enc(proxyDatatype(p)) + "}"
+}
+
+// Nested `extern data` C structs + single-field `extern data` (must NOT transparently unwrap)
+extern data CGPoint : Enc { x: Float, y: Float }
+extern data CGSize : Enc { w: Float, h: Float }
+extern data CGRect : Enc { origin: CGPoint, size: CGSize }
+extern data SingleNamed : Enc { v: Float }
+extern data SingleTuple(Float) : Enc
+
+// Non-extern transparent newtype & phantom newtype (must transparently unwrap)
+data WrapInt(Int) : Enc
+data Handle a (Ptr)
+data TagObj { TagObj }
+instance Enc (Handle a)
+
+// Polymorphic record ADT
+data PairRec a b { fst: a, snd: b }
+instance (Enc a, Enc b) => Enc (PairRec a b)
+
+// Multi-variant sum ADT with full field/ctor/datatype labels
+concept Schema a {
+    def schema(p: Proxy a): String
+}
+instance Schema Int { def schema(_) = "Int" }
+instance Schema Float { def schema(_) = "Float" }
+instance Schema String { def schema(_) = "String" }
+instance Schema Unit { def schema(_) = "()" }
+instance (KnownLabel l, Schema a) => Schema (Field l a) {
+    def schema(p) = labelName(proxyFieldLabel(p)) + ":" + schema(proxyField(p))
+}
+instance (KnownLabel l, Schema a) => Schema (Ctor l a) {
+    def schema(p) = labelName(proxyCtorLabel(p)) + "(" + schema(proxyCtor(p)) + ")"
+}
+instance (KnownLabel l, Schema a) => Schema (Datatype l a) {
+    def schema(p) = labelName(proxyDatatypeLabel(p)) + "<" + schema(proxyDatatype(p)) + ">"
+}
+instance (Schema a, Schema b) => Schema (Prod a b) {
+    def schema(p) = schema(proxyProdL(p)) + "," + schema(proxyProdR(p))
+}
+instance (Schema a, Schema b) => Schema (Sum a b) {
+    def schema(p) = schema(proxySumL(p)) + "|" + schema(proxySumR(p))
+}
+
+data Shape : Schema {
+    Circle(Float),
+    Rect { w: Float, h: Float },
+    Empty,
+}
+
+// Userland function-type method signature encoding (zero compiler ObjC intrinsics)
+concept SigEnc f {
+    def sigEnc(p: Proxy f): String
+}
+def pFn2A0(p: Proxy ((a0, a1) -> r)): Proxy a0 = Proxy
+def pFn2A1(p: Proxy ((a0, a1) -> r)): Proxy a1 = Proxy
+def pFn2R(p: Proxy ((a0, a1) -> r)): Proxy r = Proxy
+def pFn3A0(p: Proxy ((a0, a1, a2) -> r)): Proxy a0 = Proxy
+def pFn3A1(p: Proxy ((a0, a1, a2) -> r)): Proxy a1 = Proxy
+def pFn3A2(p: Proxy ((a0, a1, a2) -> r)): Proxy a2 = Proxy
+def pFn3R(p: Proxy ((a0, a1, a2) -> r)): Proxy r = Proxy
+instance (Enc a0, Enc a1, Enc r) => SigEnc ((a0, a1) -> r) {
+    def sigEnc(p) = enc(pFn2R(p)) + enc(pFn2A0(p)) + enc(pFn2A1(p))
+}
+instance (Enc a0, Enc a1, Enc a2, Enc r) => SigEnc ((a0, a1, a2) -> r) {
+    def sigEnc(p) = enc(pFn3R(p)) + enc(pFn3A0(p)) + enc(pFn3A1(p)) + enc(pFn3A2(p))
+}
+def (SigEnc f) => methodSig(fn: f): String = sigEnc(proxyOf(fn))
+def drawRectImp(self: Ptr, _cmd: Ptr, rect: CGRect): Void = { let _ = (self, _cmd, rect); () }
+
+// First-class `labelName` & strict CBV side-effect preservation
+def (KnownLabel l) => applyLbl(f: Proxy l -> String, p: Proxy l): String = f(p)
+concept FirstClassLbl a { def fcLbl(p: Proxy a, ticks: Cell Int): String }
+instance (KnownLabel l) => FirstClassLbl (Datatype l a) {
+    def fcLbl(p, ticks) = applyLbl(labelName, { ticks <- @ticks + 1; proxyDatatypeLabel(p) })
+}
+data Marker : FirstClassLbl { Marker }
+
+def main(): Void = {
+    let pRect: Proxy CGRect = Proxy;
+    let pSN: Proxy SingleNamed = Proxy;
+    let pST: Proxy SingleTuple = Proxy;
+    let pW: Proxy WrapInt = Proxy;
+    let pH: Proxy (Handle TagObj) = Proxy;
+    let pPR: Proxy (PairRec Int Bool) = Proxy;
+    let pSh: Proxy Shape = Proxy;
+    let ticks = cell 0;
+    let pM: Proxy Marker = Proxy;
+    let mLbl = fcLbl(pM, ticks);
+    printLn(
+        enc(pRect) + "|" + enc(pSN) + "|" + enc(pST) + "|"
+        + enc(pW) + "|" + enc(pH) + "|" + enc(pPR) + "|"
+        + schema(pSh) + "|" + methodSig(drawRectImp) + "|"
+        + mLbl + ":" + intToStr(@ticks)
+    )
+}
+EOF
+T30B_EXP='{CGRect={CGPoint=dd}{CGSize=dd}}|{SingleNamed=d}|{SingleTuple=d}|q|@|{PairRec=qB}|Shape<Circle(Float)|Rect(w:Float,h:Float)|Empty(())>|v@@{CGRect={CGPoint=dd}{CGSize=dd}}|Marker:1'
+"$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/t30b_generic_proxy$EXE_EXT" "$TMP_DIR/t30b_generic_proxy.sdr"
+assert_eq "generic_proxy_derive_native" "$T30B_EXP" "$("$TMP_DIR/t30b_generic_proxy$EXE_EXT")"
+assert_eq "generic_proxy_derive_eval" '"{Pt=dd}"' "$("$SIDRA_BIN" eval --no-project 'use std.generic.{Proxy, Datatype, Field, Prod, labelName, proxyDatatype, proxyDatatypeLabel, proxyField, proxyProdL, proxyProdR}
+concept E a { def e(p: Proxy a): String }
+instance E Float { def e(_) = "d" }
+instance (E a) => E (Field l a) { def e(p) = e(proxyField(p)) }
+instance (E a, E b) => E (Prod a b) { def e(p) = e(proxyProdL(p)) + e(proxyProdR(p)) }
+instance (KnownLabel l, E a) => E (Datatype l a) { def e(p) = "{" + labelName(proxyDatatypeLabel(p)) + "=" + e(proxyDatatype(p)) + "}" }
+extern data Pt : E { x: Float, y: Float }
+let p: Proxy Pt = Proxy;
+e(p)')"
+if command -v node >/dev/null 2>&1; then
+    "$SIDRA_BIN" --target js -o "$TMP_DIR/t30b_generic_proxy.mjs" "$TMP_DIR/t30b_generic_proxy.sdr"
+    assert_eq "generic_proxy_derive_js" "$T30B_EXP" "$(node "$TMP_DIR/t30b_generic_proxy.mjs")"
+    "$SIDRA_BIN" --target wasm-gc -o "$TMP_DIR/t30b_generic_proxy_wgc.wasm" "$TMP_DIR/t30b_generic_proxy.sdr"
+    assert_eq "generic_proxy_derive_wasmgc" "$T30B_EXP" "$(node "$TMP_DIR/t30b_generic_proxy_wgc.mjs")"
+fi
+
+# Negative test: Proxy-based Generic deriving must NOT leak private fields of an opaque ADT outside its defining module
+mkdir -p "$TMP_DIR/t30b_opaque_pkg/src"
+cat > "$TMP_DIR/t30b_opaque_pkg/sidra.toml" << 'EOF'
+name = "t30b_opaque_pkg"
+version = "0.1.0"
+EOF
+cat > "$TMP_DIR/t30b_opaque_pkg/src/secret.sdr" << 'EOF'
+pub opaque data Secret { token: Int }
+pub def makeSecret(n: Int): Secret = Secret { token: n }
+EOF
+cat > "$TMP_DIR/t30b_opaque_pkg/src/main.sdr" << 'EOF'
+use std.generic.{Proxy, Datatype, Field, labelName, proxyDatatype, proxyDatatypeLabel, proxyField, proxyFieldLabel}
+use secret.{Secret}
+
+concept Leak a { def leak(p: Proxy a): String }
+instance Leak Int { def leak(_) = "Int" }
+instance (KnownLabel l, Leak a) => Leak (Field l a) { def leak(p) = labelName(proxyFieldLabel(p)) + ":" + leak(proxyField(p)) }
+instance (KnownLabel l, Leak a) => Leak (Datatype l a) { def leak(p) = labelName(proxyDatatypeLabel(p)) + ":" + leak(proxyDatatype(p)) }
+instance Leak Secret
+
+def main(): Void = {
+    let p: Proxy Secret = Proxy;
+    printLn(leak(p))
+}
+EOF
+if "$SIDRA_BIN" --src-root "$TMP_DIR/t30b_opaque_pkg/src" check "$TMP_DIR/t30b_opaque_pkg/src/main.sdr" >/dev/null 2>"$TMP_DIR/t30b_opaque_err.txt"; then
+    echo "FAIL [generic_proxy_opaque_reject]: expected opaque Proxy deriving outside defining module to fail" >&2
+    exit 1
+fi
+if ! grep -q "opaque type 'secret.Secret'" "$TMP_DIR/t30b_opaque_err.txt"; then
+    echo "FAIL [generic_proxy_opaque_reject]: unexpected error: $(cat "$TMP_DIR/t30b_opaque_err.txt")" >&2
+    exit 1
+fi
+# Positive counterpart: deriving a Proxy concept on an opaque ADT INSIDE its defining module succeeds
+cat > "$TMP_DIR/t30b_opaque_pkg/src/secret_ok.sdr" << 'EOF'
+use std.generic.{Proxy, Datatype, Field, labelName, proxyDatatype, proxyDatatypeLabel, proxyField, proxyFieldLabel}
+pub opaque data SecretOk { token: Int }
+pub concept Desc a { def desc(p: Proxy a): String }
+instance Desc Int { def desc(_) = "Int" }
+instance (KnownLabel l, Desc a) => Desc (Field l a) { def desc(p) = labelName(proxyFieldLabel(p)) + ":" + desc(proxyField(p)) }
+instance (KnownLabel l, Desc a) => Desc (Datatype l a) { def desc(p) = labelName(proxyDatatypeLabel(p)) + "(" + desc(proxyDatatype(p)) + ")" }
+pub instance Desc SecretOk
+def main(): Void = {
+    let p: Proxy SecretOk = Proxy;
+    printLn(desc(p))
+}
+EOF
+"$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/t30b_opaque_ok$EXE_EXT" "$TMP_DIR/t30b_opaque_pkg/src/secret_ok.sdr"
+assert_eq "generic_proxy_opaque_same_mod" "SecretOk(token:Int)" "$("$TMP_DIR/t30b_opaque_ok$EXE_EXT")"
+
+# Negative test: user shadowing `labelName` must not be hijacked by `__labelName`
+cat > "$TMP_DIR/t30b_label_shadow.sdr" << 'EOF'
+use std.generic.{Proxy}
+def labelName(p: Proxy a): String = "custom"
+def main(): Void = {
+    let p: Proxy Int = Proxy;
+    printLn(labelName(p))
+}
+EOF
+"$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/t30b_label_shadow$EXE_EXT" "$TMP_DIR/t30b_label_shadow.sdr"
+assert_eq "generic_label_shadow" "custom" "$("$TMP_DIR/t30b_label_shadow$EXE_EXT")"
+
 # 31. Agent Tooling: `sidra guide`, `sidra doc`, `sidra check` (--json), & `file:line:col` Caret Diagnostics
 GUIDE_OUT="$("$SIDRA_BIN" guide)"
 if ! printf '%s' "$GUIDE_OUT" | grep -q "Top LLM Pitfalls"; then
@@ -3165,62 +3366,6 @@ EOF
 T34B_ULET=$("$SIDRA_BIN" check "$TMP_DIR/t34b_unused_res_let.sdr" 2>&1)
 if ! echo "$T34B_ULET" | grep -q "warning\[unused-result\]"; then
     echo "FAIL [unused_result_let]: expected warning[unused-result], got: $T34B_ULET" >&2
-    exit 1
-fi
-
-# Objective-C `+1` retained selector leak lint (`warning[objc-leak]`):
-cat > "$TMP_DIR/t34b_objc_leak.sdr" << 'EOF'
-extern "objc_getClass" def objcClass(name: String): Ptr
-extern "sel_registerName" def objcSel(name: String): Ptr
-extern "objc_msgSend" def msgSend0(obj: Ptr, sel: Ptr): Ptr
-extern "objc_msgSend" def msgSend1Ptr1I64(obj: Ptr, sel: Ptr, a0: Ptr, a1: Int64): Ptr
-extern "objc_release" def objcRelease(obj: Ptr): Void
-extern noalloc "sdr_objc_adopt_foreign" def adoptForeign(obj: Ptr, n: Int64): ForeignPtr
-
-def leakInit(nsData: Ptr): Ptr = {
-    let alloc = msgSend0(objcClass("NSString"), objcSel("alloc"));
-    let nss = msgSend1Ptr1I64(alloc, objcSel("initWithData:encoding:"), nsData, 4);
-    let _ = msgSend0(nss, objcSel("UTF8String"));
-    nsData
-}
-
-def leakCopyDiscard(obj: Ptr): Void = {
-    let _ = msgSend0(obj, objcSel("copy"));
-    ()
-}
-
-def leakUnboundNew(cls: Ptr): Ptr =
-    msgSend0(msgSend0(cls, objcSel("new")), objcSel("description"))
-
-def okAllSafe(cls: Ptr): (ForeignPtr, Ptr, Ptr) = {
-    let a = msgSend0(cls, objcSel("alloc"));
-    let r = msgSend0(a, objcSel("init"));
-    objcRelease(r);
-    let adopted = adoptForeign(msgSend0(msgSend0(cls, objcSel("alloc")), objcSel("init")), 64);
-    let autoObj = msgSend0(cls, objcSel("new"));
-    let _ = msgSend0(autoObj, objcSel("autorelease"));
-    let nonOwned1 = msgSend0(cls, objcSel("initialize"));
-    let nonOwned2 = msgSend0(cls, objcSel("copying"));
-    let (escaped, _) = {
-        let g = msgSend0(msgSend0(cls, objcSel("alloc")), objcSel("init"));
-        (g, true)
-    };
-    let _ = (nonOwned1, nonOwned2);
-    (adopted, escaped, msgSend0(msgSend0(cls, objcSel("alloc")), objcSel("init")))
-}
-
-def main(): Void = ()
-EOF
-T34B_OBJC_LEAK=$("$SIDRA_BIN" check "$TMP_DIR/t34b_objc_leak.sdr" 2>&1)
-for pat in "warning\[objc-leak\]:.*'initWithData:encoding:' bound to 'nss'" "warning\[objc-leak\]: discarded retained Objective-C object from '\+1' selector 'copy'" "warning\[objc-leak\]: discarded retained Objective-C object from '\+1' selector 'new'"; do
-    if ! echo "$T34B_OBJC_LEAK" | grep -qE "$pat"; then
-        echo "FAIL [objc_leak_lint]: expected '$pat', got: $T34B_OBJC_LEAK" >&2
-        exit 1
-    fi
-done
-T34B_OBJC_LEAK_CNT=$(echo "$T34B_OBJC_LEAK" | grep -c "warning\[objc-leak\]" || true)
-if [ "$T34B_OBJC_LEAK_CNT" -ne 3 ]; then
-    echo "FAIL [objc_leak_lint]: expected exactly 3 objc-leak warnings (0 false positives), got $T34B_OBJC_LEAK_CNT: $T34B_OBJC_LEAK" >&2
     exit 1
 fi
 
@@ -14411,9 +14556,8 @@ for intr_case in \
     "blackbox:__blackBox(1)" \
     "ptrsize:__ptrSize()" \
     "withfield:__withField((k, w) -> k)" \
-    "fieldname:__fieldName(1)" \
     "withctor:__withCtor((k, w) -> k)" \
-    "ctorname:__ctorName(1)"
+    "labelname:__labelName(1)"
 do
     intr_tag="${intr_case%%:*}"
     intr_expr="${intr_case#*:}"

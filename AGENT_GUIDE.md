@@ -11,7 +11,7 @@ Sidra (`.sdr`) is a statically typed, Hindley-Milner functional-imperative langu
    - `sidra doc path/to/file.sdr [--all]` — inspect any local file or dependency module
    - `sidra doc --html [--out <dir>] [--json] [--stdlib|--no-stdlib] [module|file.sdr]` — generate a static HTML + CSS + JS documentation site (default `build/doc`, with live search index, sidebar navigation, cross-module type links, and line-numbered source viewer); `sidra doc --json [module|file.sdr]` prints structured JSON metadata to stdout
 3. **Fast typecheck, lint & static verification loop (no LLVM/clang link)**:
-   - `sidra check` — check & lint current `sidra.toml` project (when run in a library package without a single entry file, automatically discovers and checks all `src/**/*.sdr` modules). Also acts as the built-in linter emitting `warning[deprecated]`, `warning[style]` (e.g. `Mk*` ADT constructors), `warning[unused-result]`, and `warning[objc-leak]` (unreleased/unadopted `+1` Objective-C `alloc`/`new`/`copy`/`mutableCopy`/`init*` raw `Ptr` returns) — always inspect and resolve lint/deprecation warnings on new or modified code.
+   - `sidra check` — check & lint current `sidra.toml` project (when run in a library package without a single entry file, automatically discovers and checks all `src/**/*.sdr` modules). Also acts as the built-in linter emitting `warning[deprecated]`, `warning[style]` (e.g. `Mk*` ADT constructors), and `warning[unused-result]` — always inspect and resolve lint/deprecation warnings on new or modified code.
    - `sidra check file.sdr [--json]` — check & lint a single file (optional `--json` output)
    - `sidra verify [file.sdr|std.<mod>|sys.<mod>] [--all] [--fn <name> ...] [--json] [--solver z3] [--timeout 5000] [--no-implicit]` — SMT-based static contract & safety verifier (proves `requires`/`ensures`/`invariant`/`decreases`/`assert`, division-by-zero freedom, and array/string bounds with concrete counterexamples; if any function in scope is marked `[pub] verified def`, verifies only `verified def` functions by default unless `--all` or repeatable `--fn <name>` is passed; when run in a library package without a single entry file, automatically discovers and verifies all `src/**/*.sdr` modules)
 4. **Run, script, test, build**:
@@ -149,15 +149,19 @@ pub data User : Eq, Ord {
 instance Eq User
 
 // Structural Generic deriving (types & helpers live in `std.generic`, auto-loaded for `data T : C` / bodyless `instance C T`)
-// uses compile-time phantom labels (`KnownLabel l`) with `Unit`, `Prod a b`, `Sum a b`, `Field l a`, and `Ctor l a`:
+// uses compile-time phantom labels (`KnownLabel l`) with `Unit`, `Prod a b`, `Sum a b`, `Field l a`, `Ctor l a`, `Datatype l a`, and `Proxy a`:
 //   withField : forall l a r. (KnownLabel l) => ((String, a -> Field l a) -> r) -> r
 //   fieldName : forall l a.   (KnownLabel l) => Field l a -> String
 //   withCtor  : forall l a r. (KnownLabel l) => ((String, a -> Ctor l a) -> r) -> r
 //   ctorName  : forall l a.   (KnownLabel l) => Ctor l a -> String
-// All Generic-derived concepts (including `Eq`, `Ord`, and custom encode/decode concepts returning
-// `a`, `Option a`, or `Result a e`) share this unified typed-label Rep (records -> `Prod`/`Field`,
-// single-field unnamed newtypes -> bare inner type, multi-variant sums -> `Sum`/`Ctor`) folded to
-// string literals at monomorphization with zero runtime overhead. Import `std.generic.{Unit, Prod, Sum, InL, InR, Field, Ctor, withField, fieldName, withCtor, ctorName}` when defining custom Generic instances.
+//   labelName : forall l.     (KnownLabel l) => Proxy l -> String
+//   proxyOf   : forall a.     a -> Proxy a
+// Value-level Generic-derived concepts (including `Eq`, `Ord`, and custom encode/decode concepts taking `a` or returning
+// `a`, `Option a`, or `Result a e`) share the unified Rep (records -> `Prod`/`Field`, single-field unnamed newtypes -> bare inner type,
+// multi-variant sums -> `Sum`/`Ctor`). Value-free type-directed concepts taking `Proxy a` (including on `extern data` C structs)
+// wrap non-transparent ADTs and all `extern data` structs in `Datatype l rep` (exposing the unqualified ADT name via `labelName`)
+// while keeping non-`extern` single-field unnamed newtypes transparent; all labels fold to string literals at monomorphization with zero
+// runtime overhead. Import `std.generic.{Unit, Prod, Sum, InL, InR, Field, Ctor, Datatype, Proxy, withField, fieldName, withCtor, ctorName, labelName, proxyOf, proxyField, proxyFieldLabel, proxyCtor, proxyCtorLabel, proxyDatatype, proxyDatatypeLabel, proxyProdL, proxyProdR, proxySumL, proxySumR}` when defining custom Generic instances.
 
 // Type alias
 pub type StrPair = (String, String)
@@ -206,7 +210,7 @@ pub def (Eq k, Hash k) => lookupOr(m: Map k v, key: k, fallback: v): v = ...
   - **Static constructor**: `extern init[(priority)] def setup(): Void = ...` emits `@llvm.global_ctors` (e.g. registering Objective-C subclasses before `main`/`NSExtensionMain`).
   - **C function pointer / callback & ObjC encoding**: `sys.ffi.fnPtrTyped(fn)` returns signature-preserving `CFnPtr fnTy` and `sys.ffi.fnPtrRaw` downgrades to `Ptr` (monomorphic top-level/extern functions only; bare `cFnPtrTyped`/`cFnPtrRaw` are deprecated); `sys.objc.methodEncoding(fn)` derives the compile-time Objective-C `@encode` string from a function or `CFnPtr` signature (`String` encodes as `*`, `Ptr`/`ForeignPtr`/`ScopedPtr` encode as `@`, `CFnPtr` encodes as `^?`, and `extern data` structs use unqualified `{Name=...}`), and `sys.objc.checkEncoding(fn, "...")` statically verifies a literal encoding string (both are compile-time-only direct-call intrinsics and cannot be used as first-class values; bare `objcMethodEncoding`/`objcCheckEncoding` are deprecated).
   - **Typed GC handles**: `sys.gc` (`pin`, `deref`, `tryDeref`, `unpin`, `isValid`, `raw`, `trim`, `setThresholds`, `heapLiveBytes`, `externalLiveBytes`; legacy bare `gc*` prelude aliases and `sys.ffi.gcTryDeref` are deprecated) backs GC-rooted handles with `slot|generation` tracking so use-after-free and double-free trap deterministically (supported on `native`, `js`; rejected at compile time on `wasm-gc`).
-  - **Unused `Result`, ObjC `+1` leak lint & Apple bundle guards**: unused `Result` values in statement position fail with a targeted hint and unused named `Result` `let`-bindings emit `warning[unused-result]`; raw `Ptr` results from `+1` Objective-C selectors (`alloc`/`new`/`copy`/`mutableCopy`/`init*` per Clang ARC naming rules) that are never adopted (`objc.idAdopt*`), released (`objc_release`/`CFRelease`), autoreleased, stored, or returned emit `warning[objc-leak]`; Apple bundle builds (`macos-app` / `ios-app` / `ios-sim-app`) statically reject wildcard `keychain-access-groups` entries (preventing `-34018`) and Mach-O `LC_BUILD_VERSION minos` exceeding configured `min_os` (preventing `-10825`).
+  - **Unused `Result` & Apple bundle guards**: unused `Result` values in statement position fail with a targeted hint and unused named `Result` `let`-bindings emit `warning[unused-result]`; Apple bundle builds (`macos-app` / `ios-app` / `ios-sim-app`) statically reject wildcard `keychain-access-groups` entries (preventing `-34018`) and Mach-O `LC_BUILD_VERSION minos` exceeding configured `min_os` (preventing `-10825`).
 
 ### Backend Capability Matrix (`native` / `js` / `wasm-gc`)
 | Capability | `native` | `js` | `wasm-gc` |
@@ -245,7 +249,7 @@ Run `sidra doc <module>` to get exact public signatures before using any module.
 - `std.actor` — deprecated compatibility shim; use `std.conc`
 - `std.rand` — portable pure-functional PRNG (SplitMix64) & entropy seeding (`Rng`, `fromSeed`, `fromEntropy`, `nextI64`, `nextInt`, `nextRange`, `nextBool`, `nextFloat`; zero `extern` declarations)
 - `std.math` — floating-point math (`sin`, `cos`, `acos`, `atan2`, `exp`, `log`, `sqrt`, `tanh`, `pow`, `abs`, `floor`, `ceil`, `fma` and `*F32` variants)
-- `std.generic` — unified structural Generic deriving (`Unit`, `Prod a b`, `Sum a b` (`InL`/`InR`), `Field l a`, `Ctor l a`, `withField`/`fieldName`/`withCtor`/`ctorName` with compile-time `KnownLabel l`, plus `Eq`/`Ord` Generic instances)
+- `std.generic` — unified structural Generic deriving (`Unit`, `Prod a b`, `Sum a b` (`InL`/`InR`), `Field l a`, `Ctor l a`, `Datatype l a`, `Proxy a`, `withField`/`fieldName`/`withCtor`/`ctorName`/`labelName` with compile-time `KnownLabel l`, `proxyOf`/`proxyField*`/`proxyCtor*`/`proxyDatatype*`/`proxyProd*`/`proxySum*`, plus `Eq`/`Ord` Generic instances)
 - `std.codec` — format-agnostic `Value` (`VNull`, `VBool`, `VInt`, `VFloat`, `VStr`, `VArr`, `VObj`), `DecodeErr`, `Encode`, and opaque first-class `Decoder` combinators (JSON and TOML are external packages `github.com/sidra-lang/json.sdr` and `github.com/sidra-lang/toml.sdr` built on `parsec`)
 - `std.sha256` — SHA-256 hashing
 - `std.bench` — microbenchmarking (polymorphic `blackBox`, `blackBoxBarrier`, `BenchConfig`, `BenchStats`, `measure`, `bench`, `benchWith`, `benchGroup`, `formatStatsText`, `formatStatsJson`, `formatStatsJsonInFile`)
