@@ -184,25 +184,29 @@ def constraintListContains(cs: List ConstraintSpec, cname: String, args: List Ty
 
 pub def expandGivenClosure(ctx: InferCtx, given: List ConstraintSpec): List ConstraintSpec = {
     let result = cell Nil;
-    let queue = cell given;
-    let steps = cell 0;
-    while (match @queue { Nil -> false, _ -> @steps < 128 }) {
+    let queue = cell (listMap(given, (c: ConstraintSpec) -> (c, 0)));
+    while (match @queue { Nil -> false, _ -> true }) {
         match @queue {
-            Cons(c, rest) -> {
+            Cons((c, superDepth), rest) -> {
                 queue <- rest;
-                steps <- @steps + 1;
                 if (!constraintListContains(@result, c.conceptName, c.typeArgs)) {
                     result <- listAppend(@result, [c]);
-                    match mapGet(ctx.conceptReg, c.conceptName) {
-                        Some(cinfo) -> {
-                            let sub = buildPairMap(cinfo.typeParams, c.typeArgs);
-                            let supCs = listMap(cinfo.superclasses, (sc: ConstraintSpec) -> MkConstraint {
-                                conceptName: sc.conceptName,
-                                typeArgs: applyExplicitSubstList(sc.typeArgs, sub),
-                            });
-                            queue <- listAppend(@queue, supCs)
-                        },
-                        None -> (),
+                    if (superDepth < 64) {
+                        match mapGet(ctx.conceptReg, c.conceptName) {
+                            Some(cinfo) -> {
+                                let sub = buildPairMap(cinfo.typeParams, c.typeArgs);
+                                let nextDepth = superDepth + 1;
+                                let supCs = listMap(cinfo.superclasses, (sc: ConstraintSpec) -> (
+                                    MkConstraint {
+                                        conceptName: sc.conceptName,
+                                        typeArgs: applyExplicitSubstList(sc.typeArgs, sub),
+                                    },
+                                    nextDepth
+                                ));
+                                queue <- listAppend(@queue, supCs)
+                            },
+                            None -> (),
+                        }
                     }
                 }
             },
@@ -272,12 +276,9 @@ def nthTypeOpt(ts: List Type, idx: Int): Option Type = match ts {
 
 def buildGivenFunDepEqSubstFromClosure(ctx: InferCtx, givenClosure: List ConstraintSpec): Map String Type = {
     let eqSub: Map String Type = mapNew();
-    let maxRounds = listLen(givenClosure) + 16;
     let changed = cell true;
-    let rounds = cell 0;
-    while (@changed && @rounds < maxRounds) {
-        changed <- false;
-        rounds <- @rounds + 1;
+    while (@changed) {
+        let prevLen = mapLen(eqSub);
         forEach(givenClosure, (g1: ConstraintSpec) ->
             forEach(mapGet(ctx.conceptReg, g1.conceptName), (cinfo: ConceptInfo) ->
                 forEach(cinfo.fundeps, (fd: FunDep) ->
@@ -292,10 +293,8 @@ def buildGivenFunDepEqSubstFromClosure(ctx: InferCtx, givenClosure: List Constra
                                     let z1 = zonkType(eqSub, t1);
                                     let z2 = zonkType(eqSub, t2);
                                     if (!typesEqual(z1, z2)) {
-                                        match unifyTypes(eqSub, z1, z2, emptySpan()) {
-                                            Ok(_) -> { changed <- true },
-                                            Err(_) -> (),
-                                        }
+                                        let _ = unifyTypes(eqSub, z1, z2, emptySpan());
+                                        ()
                                     }
                                 })
                             }
@@ -303,7 +302,8 @@ def buildGivenFunDepEqSubstFromClosure(ctx: InferCtx, givenClosure: List Constra
                     )
                 )
             )
-        )
+        );
+        changed <- mapLen(eqSub) > prevLen
     };
     eqSub
 }
@@ -326,13 +326,10 @@ pub def applyFunDeps(
                 Cons(_, Cons(_, _)) -> Some(buildGivenFunDepEqSubstFromClosure(ctx, givenClosure)),
                 _ -> None,
             };
-            let maxRounds = listLen(fds) + 16;
             let curArgs = cell zArgs0;
             let changed = cell true;
-            let rounds = cell 0;
-            while (@changed && @rounds < maxRounds) {
-                changed <- false;
-                rounds <- @rounds + 1;
+            while (@changed) {
+                let prevSubLen = mapLen(ctx.subst);
                 tryForEach(fds, (fd: FunDep) -> {
                     let zArgs = zonkTypeList(ctx.subst, @curArgs);
                     let wLhs = selectTypesByNames(cinfo.typeParams, fd.fdLhs, zArgs);
@@ -352,10 +349,7 @@ pub def applyFunDeps(
                                     let z1 = zonkType(ctx.subst, wr);
                                     let z2 = zonkType(ctx.subst, gr);
                                     if (!typesEqual(z1, z2)) {
-                                        match unifyTypes(ctx.subst, z1, z2, sp) {
-                                            Err(e) -> Err(e),
-                                            Ok(_) -> { changed <- true; Ok(()) },
-                                        }
+                                        unifyTypes(ctx.subst, z1, z2, sp)
                                     } else Ok(())
                                 })
                             } else Ok(())
@@ -410,10 +404,7 @@ pub def applyFunDeps(
                                         if (allAgree) {
                                             let z1 = zonkType(ctx.subst, wr);
                                             if (!typesEqual(z1, expIr)) {
-                                                match unifyTypes(ctx.subst, z1, expIr, sp) {
-                                                    Err(e) -> Err(e),
-                                                    Ok(_) -> { changed <- true; Ok(()) },
-                                                }
+                                                unifyTypes(ctx.subst, z1, expIr, sp)
                                             } else Ok(())
                                         } else Ok(())
                                     } else Ok(())
@@ -426,7 +417,8 @@ pub def applyFunDeps(
 
                     curArgs <- zonkTypeList(ctx.subst, @curArgs);
                     Ok(())
-                })?
+                })?;
+                changed <- mapLen(ctx.subst) > prevSubLen
             };
             Ok(zonkTypeList(ctx.subst, @curArgs))
         },
@@ -463,96 +455,132 @@ def bindMatchedModesList(subst: Map String Type, pats: List Type, concs: List Ty
     _ -> Ok(()),
 }
 
+def typeIdentityKey(ty: Type): String = match ty {
+    TyVoid -> "Z",
+    TyVar(v) -> "V[" + intToStr(strLen(v)) + ":" + v + "]",
+    TyCon(n) -> "C[" + intToStr(strLen(n)) + ":" + n + "]",
+    TyComp(b, a) -> "P(" + typeIdentityKey(b) + "," + typeIdentityKey(a) + ")",
+    TyTuple(es) -> "T(" + strJoin(listMap(es, typeIdentityKey), ",") + ")",
+    TyArr(m, ps, r) -> "A(" + typeIdentityKey(m) + ";(" + strJoin(listMap(ps, typeIdentityKey), ",") + ")->" + typeIdentityKey(r) + ")",
+}
+
+def dischargeNoScopedRec(
+    ctx: InferCtx,
+    rawTy: Type,
+    sp: Span,
+    givenClosure: List ConstraintSpec,
+    residual: Cell (List WantedConstraint),
+    visited: List String,
+    done: Map String Bool,
+    hitCycle: Cell Bool,
+    depth: Int
+): Result Void String =
+    if (depth > 256) Err(typeErr(sp, "Constraint resolution exceeded recursion limit for 'NoScoped'"))
+    else {
+        let zt = zonkType(ctx.subst, rawTy);
+        if (match ftvOrdered(zt) { Nil -> true, Cons(_, _) -> false }) Ok(())
+        else if (constraintListContainsEq(ctx, givenClosure, "NoScoped", [zt])) Ok(())
+        else match zt {
+            TyVoid -> Ok(()),
+            TyVar(v) -> {
+                pushResidualWanted(residual, "NoScoped", [TyVar(v)], sp);
+                Ok(())
+            },
+            TyTuple(es) -> tryForEach(es, el ->
+                dischargeNoScopedRec(ctx, el, sp, givenClosure, residual, visited, done, hitCycle, depth + 1)
+            ),
+            TyArr(m, _, _) -> match zonkType(ctx.subst, m) {
+                TyCon(mn) ->
+                    if (mn == "$Scoped") Err(typeErr(sp, "Scoped value ('ScopedPtr' / '$Scoped' closure) cannot escape its scope or be stored in a mutable container: '" + typeToString(zt) + "'"))
+                    else Ok(()),
+                _ -> {
+                    pushResidualWanted(residual, "NoScoped", [zt], sp);
+                    Ok(())
+                },
+            },
+            TyCon(name) -> {
+                let key = typeIdentityKey(zt);
+                if (mapContains(done, key)) Ok(())
+                else if (listContainsStr(visited, key)) {
+                    hitCycle <- true;
+                    Ok(())
+                } else match mapGet(ctx.adtReg, name) {
+                    Some(ainfo) -> {
+                        let subHit = cell false;
+                        let nextVis = Cons(key, visited);
+                        tryForEach(ainfo.variants, (v: VariantInfo) ->
+                            tryForEach(v.fieldTypes, ft ->
+                                dischargeNoScopedRec(ctx, ft, sp, givenClosure, residual, nextVis, done, subHit, depth + 1)
+                            )
+                        )?;
+                        if (!@subHit) mapInsert(done, key, true) else hitCycle <- true;
+                        Ok(())
+                    },
+                    None -> {
+                        pushResidualWanted(residual, "NoScoped", [zt], sp);
+                        Ok(())
+                    },
+                }
+            },
+            TyComp(_, _) -> {
+                let (headTy, targs) = unrollTyComp(zt, Nil);
+                match headTy {
+                    TyCon(baseName) ->
+                        if (baseName == "Simd") Ok(())
+                        else match mapGet(ctx.adtReg, baseName) {
+                            Some(ainfo) -> {
+                                let key = typeIdentityKey(zt);
+                                if (mapContains(done, key)) Ok(())
+                                else if (listContainsStr(visited, key)) {
+                                    hitCycle <- true;
+                                    Ok(())
+                                } else {
+                                    let subHit = cell false;
+                                    let nextVis = Cons(key, visited);
+                                    tryForEach(targs, ta ->
+                                        dischargeNoScopedRec(ctx, ta, sp, givenClosure, residual, nextVis, done, subHit, depth + 1)
+                                    )?;
+                                    let sub = buildPairMap(ainfo.typeParams, targs);
+                                    tryForEach(ainfo.variants, (v: VariantInfo) ->
+                                        tryForEach(v.fieldTypes, ft ->
+                                            dischargeNoScopedRec(ctx, applyExplicitSubst(ft, sub), sp, givenClosure, residual, nextVis, done, subHit, depth + 1)
+                                        )
+                                    )?;
+                                    if (!@subHit) mapInsert(done, key, true) else hitCycle <- true;
+                                    Ok(())
+                                }
+                            },
+                            None -> tryForEach(targs, ta ->
+                                dischargeNoScopedRec(ctx, ta, sp, givenClosure, residual, visited, done, hitCycle, depth + 1)
+                            ),
+                        },
+                    _ -> {
+                        tryForEach(targs, ta ->
+                            dischargeNoScopedRec(ctx, ta, sp, givenClosure, residual, visited, done, hitCycle, depth + 1)
+                        )?;
+                        pushResidualWanted(residual, "NoScoped", [zt], sp);
+                        Ok(())
+                    },
+                }
+            },
+        }
+    }
+
 def dischargeNoScopedConstraint(
     ctx: InferCtx,
     rawTy: Type,
     sp: Span,
     given: List ConstraintSpec,
     residual: Cell (List WantedConstraint),
-    visited: List Type,
     depth: Int
-): Result Void String =
-    if (depth > 256) Err(typeErr(sp, "Constraint resolution exceeded recursion limit for 'NoScoped'"))
-    else {
-        let zt = zonkType(ctx.subst, rawTy);
-        if (typeContainsScopedCached(ctx, zt)) {
-            Err(typeErr(sp, "Scoped value ('ScopedPtr' / '$Scoped' closure) cannot escape its scope or be stored in a mutable container: '" + typeToString(zt) + "'"))
-        } else if (match ftvOrdered(zt) { Nil -> true, Cons(_, _) -> false }) {
-            Ok(())
-        } else {
-            let givenClosure = expandGivenClosure(ctx, given);
-            if (constraintListContainsEq(ctx, givenClosure, "NoScoped", [zt])) Ok(())
-            else match zt {
-                TyVoid -> Ok(()),
-                TyVar(v) -> {
-                    pushResidualWanted(residual, "NoScoped", [TyVar(v)], sp);
-                    Ok(())
-                },
-                TyTuple(es) -> tryForEach(es, el ->
-                    dischargeNoScopedConstraint(ctx, el, sp, given, residual, visited, depth + 1)
-                ),
-                TyArr(m, _, _) -> match zonkType(ctx.subst, m) {
-                    TyCon(mn) ->
-                        if (mn == "$Scoped") Err(typeErr(sp, "Scoped value ('ScopedPtr' / '$Scoped' closure) cannot escape its scope or be stored in a mutable container: '" + typeToString(zt) + "'"))
-                        else Ok(()),
-                    _ -> {
-                        pushResidualWanted(residual, "NoScoped", [zt], sp);
-                        Ok(())
-                    },
-                },
-                TyCon(name) ->
-                    if (any(visited, v -> typesEqual(v, zt))) Ok(())
-                    else match mapGet(ctx.adtReg, name) {
-                        Some(ainfo) -> {
-                            let nextVis = Cons(zt, visited);
-                            tryForEach(ainfo.variants, (v: VariantInfo) ->
-                                tryForEach(v.fieldTypes, ft ->
-                                    dischargeNoScopedConstraint(ctx, ft, sp, given, residual, nextVis, depth + 1)
-                                )
-                            )
-                        },
-                        None -> {
-                            pushResidualWanted(residual, "NoScoped", [zt], sp);
-                            Ok(())
-                        },
-                    },
-                TyComp(_, _) -> {
-                    let (headTy, targs) = unrollTyComp(zt, Nil);
-                    match headTy {
-                        TyCon(baseName) ->
-                            if (baseName == "Simd") Ok(())
-                            else match mapGet(ctx.adtReg, baseName) {
-                                Some(ainfo) -> {
-                                    if (any(visited, v -> typesEqual(v, zt))) Ok(())
-                                    else {
-                                        let nextVis = Cons(zt, visited);
-                                        tryForEach(targs, ta ->
-                                            dischargeNoScopedConstraint(ctx, ta, sp, given, residual, nextVis, depth + 1)
-                                        )?;
-                                        let sub = buildPairMap(ainfo.typeParams, targs);
-                                        tryForEach(ainfo.variants, (v: VariantInfo) ->
-                                            tryForEach(v.fieldTypes, ft ->
-                                                dischargeNoScopedConstraint(ctx, applyExplicitSubst(ft, sub), sp, given, residual, nextVis, depth + 1)
-                                            )
-                                        )
-                                    }
-                                },
-                                None -> tryForEach(targs, ta ->
-                                    dischargeNoScopedConstraint(ctx, ta, sp, given, residual, visited, depth + 1)
-                                ),
-                            },
-                        _ -> {
-                            tryForEach(targs, ta ->
-                                dischargeNoScopedConstraint(ctx, ta, sp, given, residual, visited, depth + 1)
-                            )?;
-                            pushResidualWanted(residual, "NoScoped", [zt], sp);
-                            Ok(())
-                        },
-                    }
-                },
-            }
-        }
+): Result Void String = {
+    let zt = zonkType(ctx.subst, rawTy);
+    match typeContainsScopedStatusCachedAt(ctx, zt, depth) {
+        1 -> Err(typeErr(sp, "Scoped value ('ScopedPtr' / '$Scoped' closure) cannot escape its scope or be stored in a mutable container: '" + typeToString(zt) + "'")),
+        2 -> Err(typeErr(sp, "Constraint resolution exceeded recursion limit for 'NoScoped'")),
+        _ -> dischargeNoScopedRec(ctx, zt, sp, expandGivenClosure(ctx, given), residual, Nil, mapNew(), cell false, depth),
     }
+}
 
 def dischargeConstraint(
     ctx: InferCtx,
@@ -586,7 +614,7 @@ def dischargeConstraint(
         } else if (wc.wcConcept == "NoScoped") {
             match zArgs0 {
                 Cons(targetTy, _) ->
-                    dischargeNoScopedConstraint(ctx, targetTy, wc.wcSpan, given, residual, Nil, depth),
+                    dischargeNoScopedConstraint(ctx, targetTy, wc.wcSpan, given, residual, depth),
                 Nil -> Ok(()),
             }
         } else if (wc.wcConcept == "$builtin.KnownLabel") {
@@ -1046,7 +1074,7 @@ def dischargeWantedUntilStable(
     given: List ConstraintSpec
 ): Result (List WantedConstraint) String = {
     let cur = cell ws;
-    let maxRounds = listLen(ws) + 16;
+    let maxRounds = listLen(ws) * 2 + 64;
     let round = cell 0;
     let keepGoing = cell true;
     while (@keepGoing && @round < maxRounds) {
@@ -1057,7 +1085,10 @@ def dischargeWantedUntilStable(
         round <- @round + 1;
         keepGoing <- listLen(next) != prevLen || mapLen(ctx.subst) != prevSubLen
     };
-    Ok(@cur)
+    if (@keepGoing) {
+        let sp = match @cur { Cons(w, _) -> w.wcSpan, Nil -> emptySpan() };
+        Err(typeErr(sp, "Constraint resolution exceeded iteration limit"))
+    } else Ok(@cur)
 }
 
 pub def dischargeWantedFixedPoint(
@@ -1233,90 +1264,166 @@ pub def generalizeType(
     Ok((scm, listRev(@outerWantedRev)))
 }
 
-def typeContainsScopedListRec(adtReg: Map String AdtInfo, subst: Map String Type, ts: List Type, visited: List Type, cache: Map String Bool, depth: Int): Bool =
-    any(ts, h -> typeContainsScopedRec(adtReg, subst, h, visited, cache, depth))
+// Tri-state scoped check: 0 = verified no scoped value, 1 = contains scoped value, 2 = recursion limit exceeded.
+def combineScopedStatus(a: Int, b: Int): Int =
+    if (a == 1 || b == 1) 1
+    else if (a == 2 || b == 2) 2
+    else 0
 
-def typeContainsScopedVariantsRec(adtReg: Map String AdtInfo, subst: Map String Type, vs: List VariantInfo, sub: Map String Type, visited: List Type, cache: Map String Bool, depth: Int): Bool =
-    any(vs, (v: VariantInfo) ->
-        any(v.fieldTypes, ft -> typeContainsScopedRec(adtReg, subst, applyExplicitSubst(ft, sub), visited, cache, depth))
-    )
+def typeContainsScopedListStatus(
+    adtReg: Map String AdtInfo,
+    subst: Map String Type,
+    ts: List Type,
+    visited: List String,
+    done: Map String Int,
+    hitCycle: Cell Bool,
+    cache: Map String Bool,
+    depth: Int
+): Int = match ts {
+    Nil -> 0,
+    Cons(h, rest) -> {
+        let s = typeContainsScopedStatusRec(adtReg, subst, h, visited, done, hitCycle, cache, depth);
+        if (s == 1) 1
+        else combineScopedStatus(s, typeContainsScopedListStatus(adtReg, subst, rest, visited, done, hitCycle, cache, depth))
+    },
+}
 
-def typeContainsScopedRec(adtReg: Map String AdtInfo, subst: Map String Type, rawTy: Type, visited: List Type, cache: Map String Bool, depth: Int): Bool =
-    if (depth > 256) false
+def typeContainsScopedVariantsStatus(
+    adtReg: Map String AdtInfo,
+    subst: Map String Type,
+    vs: List VariantInfo,
+    sub: Map String Type,
+    visited: List String,
+    done: Map String Int,
+    hitCycle: Cell Bool,
+    cache: Map String Bool,
+    depth: Int
+): Int = match vs {
+    Nil -> 0,
+    Cons(v, rest) -> {
+        let fieldTys = listMap(v.fieldTypes, ft -> applyExplicitSubst(ft, sub));
+        let s = typeContainsScopedListStatus(adtReg, subst, fieldTys, visited, done, hitCycle, cache, depth);
+        if (s == 1) 1
+        else combineScopedStatus(s, typeContainsScopedVariantsStatus(adtReg, subst, rest, sub, visited, done, hitCycle, cache, depth))
+    },
+}
+
+def typeContainsScopedStatusRec(
+    adtReg: Map String AdtInfo,
+    subst: Map String Type,
+    rawTy: Type,
+    visited: List String,
+    done: Map String Int,
+    hitCycle: Cell Bool,
+    cache: Map String Bool,
+    depth: Int
+): Int =
+    if (depth > 256) 2
     else {
         let ty = zonkType(subst, rawTy);
         match ty {
-            TyVoid -> false,
-            TyVar(_) -> false,
+            TyVoid -> 0,
+            TyVar(_) -> 0,
             TyArr(m, _, _) -> match zonkType(subst, m) {
-                TyCon(mn) -> mn == "$Scoped",
-                _ -> false,
+                TyCon(mn) -> if (mn == "$Scoped") 1 else 0,
+                _ -> 0,
             },
-            TyTuple(es) -> typeContainsScopedListRec(adtReg, subst, es, visited, cache, depth + 1),
+            TyTuple(es) -> typeContainsScopedListStatus(adtReg, subst, es, visited, done, hitCycle, cache, depth + 1),
             TyCon(name) ->
-                if (name == "ScopedPtr" || name == "$Scoped") true
+                if (name == "ScopedPtr" || name == "$Scoped") 1
                 else match mapGet(cache, name) {
-                    Some(b) -> b,
-                    None ->
-                        if (any(visited, v -> typesEqual(v, ty))) false
-                        else match mapGet(adtReg, name) {
-                            Some(ainfo) -> {
-                                let nextVis = Cons(ty, visited);
-                                let emptySub: Map String Type = mapNew();
-                                typeContainsScopedVariantsRec(adtReg, subst, ainfo.variants, emptySub, nextVis, cache, depth + 1)
-                            },
-                            None -> false,
-                        },
+                    Some(b) -> if (b) 1 else 0,
+                    None -> {
+                        let key = typeIdentityKey(ty);
+                        match mapGet(done, key) {
+                            Some(s) -> s,
+                            None ->
+                                if (listContainsStr(visited, key)) {
+                                    hitCycle <- true;
+                                    0
+                                } else match mapGet(adtReg, name) {
+                                    Some(ainfo) -> {
+                                        let subHit = cell false;
+                                        let nextVis = Cons(key, visited);
+                                        let emptySub: Map String Type = mapNew();
+                                        let s = typeContainsScopedVariantsStatus(adtReg, subst, ainfo.variants, emptySub, nextVis, done, subHit, cache, depth + 1);
+                                        if (s == 1) { mapInsert(done, key, 1); 1 }
+                                        else if (s == 0 && !@subHit) { mapInsert(done, key, 0); 0 }
+                                        else { if (@subHit) hitCycle <- true; s }
+                                    },
+                                    None -> 0,
+                                },
+                        }
+                    },
                 },
             TyComp(_, _) -> {
                 let (headTy, targs) = unrollTyComp(ty, Nil);
                 match headTy {
                     TyCon(baseName) ->
-                        if (baseName == "Simd") false
+                        if (baseName == "Simd") 0
                         else match mapGet(adtReg, baseName) {
-                            Some(ainfo) ->
-                                if (any(visited, v -> typesEqual(v, ty))) false
-                                else {
-                                    let nextVis = Cons(ty, visited);
-                                    if (typeContainsScopedListRec(adtReg, subst, targs, nextVis, cache, depth + 1)) true
-                                    else {
-                                        let sub = buildPairMap(ainfo.typeParams, targs);
-                                        typeContainsScopedVariantsRec(adtReg, subst, ainfo.variants, sub, nextVis, cache, depth + 1)
-                                    }
-                                },
-                            None -> typeContainsScopedListRec(adtReg, subst, targs, visited, cache, depth + 1),
+                            Some(ainfo) -> {
+                                let key = typeIdentityKey(ty);
+                                match mapGet(done, key) {
+                                    Some(s) -> s,
+                                    None ->
+                                        if (listContainsStr(visited, key)) {
+                                            hitCycle <- true;
+                                            0
+                                        } else {
+                                            let subHit = cell false;
+                                            let nextVis = Cons(key, visited);
+                                            let sArgs = typeContainsScopedListStatus(adtReg, subst, targs, nextVis, done, subHit, cache, depth + 1);
+                                            if (sArgs == 1) { mapInsert(done, key, 1); 1 }
+                                            else {
+                                                let sub = buildPairMap(ainfo.typeParams, targs);
+                                                let sFields = typeContainsScopedVariantsStatus(adtReg, subst, ainfo.variants, sub, nextVis, done, subHit, cache, depth + 1);
+                                                let res = combineScopedStatus(sArgs, sFields);
+                                                if (res == 1) { mapInsert(done, key, 1); 1 }
+                                                else if (res == 0 && !@subHit) { mapInsert(done, key, 0); 0 }
+                                                else { if (@subHit) hitCycle <- true; res }
+                                            }
+                                        },
+                                }
+                            },
+                            None -> typeContainsScopedListStatus(adtReg, subst, targs, visited, done, hitCycle, cache, depth + 1),
                         },
-                    _ -> typeContainsScopedListRec(adtReg, subst, targs, visited, cache, depth + 1),
+                    _ -> typeContainsScopedListStatus(adtReg, subst, targs, visited, done, hitCycle, cache, depth + 1),
                 }
             },
         }
     }
 
-pub def typeContainsScopedCached(ctx: InferCtx, rawTy: Type): Bool = {
+def typeContainsScopedStatusCachedAt(ctx: InferCtx, rawTy: Type, depth: Int): Int = {
     let ty = zonkType(ctx.subst, rawTy);
     match ty {
-        TyCon(name) -> match mapGet(ctx.scopedCache, name) {
-            Some(b) -> b,
+        TyCon(name) if (depth == 0) -> match mapGet(ctx.scopedCache, name) {
+            Some(b) -> if (b) 1 else 0,
             None -> {
-                let res = typeContainsScopedRec(ctx.adtReg, ctx.subst, ty, Nil, ctx.scopedCache, 0);
-                match mapGet(ctx.adtReg, name) {
-                    Some(ainfo) -> match ainfo.typeParams {
-                        Nil -> mapInsert(ctx.scopedCache, name, res),
-                        _ -> (),
-                    },
-                    None -> (),
+                let status = typeContainsScopedStatusRec(ctx.adtReg, ctx.subst, ty, Nil, mapNew(), cell false, ctx.scopedCache, 0);
+                if (status == 0 || status == 1) {
+                    match mapGet(ctx.adtReg, name) {
+                        Some(ainfo) -> match ainfo.typeParams {
+                            Nil -> mapInsert(ctx.scopedCache, name, status == 1),
+                            _ -> (),
+                        },
+                        None -> (),
+                    }
                 };
-                res
+                status
             },
         },
-        _ -> typeContainsScopedRec(ctx.adtReg, ctx.subst, ty, Nil, ctx.scopedCache, 0),
+        _ -> typeContainsScopedStatusRec(ctx.adtReg, ctx.subst, ty, Nil, mapNew(), cell false, ctx.scopedCache, depth),
     }
 }
 
+pub def typeContainsScopedCached(ctx: InferCtx, rawTy: Type): Bool =
+    typeContainsScopedStatusCachedAt(ctx, rawTy, 0) != 0
+
 pub def typeContainsScoped(adtReg: Map String AdtInfo, subst: Map String Type, rawTy: Type, visiting: List String): Bool = {
-    let visited = listMap(visiting, TyCon);
+    let visited = listMap(visiting, nm -> typeIdentityKey(TyCon(nm)));
     let emptyCache: Map String Bool = mapNew();
-    typeContainsScopedRec(adtReg, subst, rawTy, visited, emptyCache, 0)
+    typeContainsScopedStatusRec(adtReg, subst, rawTy, visited, mapNew(), cell false, emptyCache, 0) != 0
 }
 
 def methodNamesMatch(cname: String, expected: String, actual: String): Bool =

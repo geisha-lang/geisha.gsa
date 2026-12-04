@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import concurrent.futures
 import json
 import os
 import subprocess
@@ -1171,11 +1172,28 @@ def main() -> int:
         })
         assert "error" in ren_reexp_tgt and ren_reexp_tgt["error"]["code"] == -32602, f"expected -32602 on re-exported use bridge_tgt.* conflict: {ren_reexp_tgt}"
 
-        # Helper to compile & run a renamed multi-file project with `sidra run`
+        # Helper list to run all post-LSP `sidra run --dev --no-cache` / `sidra check` checks in parallel at the end
         run_env = os.environ.copy()
         if "SIDRA_RUNTIME" in run_env and run_env["SIDRA_RUNTIME"]:
             run_env["SIDRA_RUNTIME"] = os.path.abspath(run_env["SIDRA_RUNTIME"])
         abs_sidra_bin = os.path.abspath(sidra_bin)
+        pending_checks: list[tuple[list[str], str, str | None, str]] = []
+
+        def queue_run_check(run_dir: Path, main_file: str, expected_stdout: str, fail_msg: str) -> None:
+            pending_checks.append((
+                [abs_sidra_bin, "run", "--dev", "--no-cache", str(run_dir / main_file)],
+                str(run_dir),
+                expected_stdout,
+                fail_msg,
+            ))
+
+        def queue_static_check(chk_dir: Path, main_file: str, fail_msg: str) -> None:
+            pending_checks.append((
+                [abs_sidra_bin, "check", str(chk_dir / main_file)],
+                str(chk_dir),
+                None,
+                fail_msg,
+            ))
 
         # (h) Unaliased re-export propagation: `bridge_tgt.sdr` (`pub use m2.load`) + `use bridge_tgt.load` -> rename to `freshName` updates m2, bridge_tgt, AND `use bridge_tgt.load`, compiles & runs -> `7`
         bridge_tgt_uri = path_to_uri(bridge_tgt_path)
@@ -1206,15 +1224,7 @@ def main() -> int:
         (run_h_dir / "m2.sdr").write_text(new_m2_prop, encoding="utf-8")
         (run_h_dir / "bridge_tgt.sdr").write_text(new_bt_prop, encoding="utf-8")
         (run_h_dir / "user.sdr").write_text(new_usr_prop, encoding="utf-8")
-        res_h = subprocess.run(
-            [abs_sidra_bin, "run", str(run_h_dir / "user.sdr")],
-            cwd=str(run_h_dir),
-            env=run_env,
-            capture_output=True,
-            text=True,
-            timeout=60,
-        )
-        assert res_h.returncode == 0 and res_h.stdout.strip() == "7", f"renamed unaliased re-export failed to run: rc={res_h.returncode} stdout={res_h.stdout!r} stderr={res_h.stderr!r}"
+        queue_run_check(run_h_dir, "user.sdr", "7", "renamed unaliased re-export failed to run")
 
         # (i) Aliased re-export stops propagation: `bridge_api.sdr` (`pub use m2.load as api`) + `use bridge_api.api; def fetchA() = 93` -> rename `m2.load` -> `fetchA` SUCCEEDS without false conflict, compiles & runs -> `100`
         bridge_api_path = ms_dir / "bridge_api.sdr"
@@ -1258,15 +1268,7 @@ def main() -> int:
         (run_i_dir / "m2.sdr").write_text(new_m2_api, encoding="utf-8")
         (run_i_dir / "bridge_api.sdr").write_text(new_bapi, encoding="utf-8")
         (run_i_dir / "user.sdr").write_text(ms_use_api_src, encoding="utf-8")
-        res_i = subprocess.run(
-            [abs_sidra_bin, "run", str(run_i_dir / "user.sdr")],
-            cwd=str(run_i_dir),
-            env=run_env,
-            capture_output=True,
-            text=True,
-            timeout=60,
-        )
-        assert res_i.returncode == 0 and res_i.stdout.strip() == "100", f"renamed aliased re-export failed to run: rc={res_i.returncode} stdout={res_i.stdout!r} stderr={res_i.stderr!r}"
+        queue_run_check(run_i_dir, "user.sdr", "100", "renamed aliased re-export failed to run")
 
         # (j) Same-spelling explicit alias stops propagation: `bridge_same.sdr` (`pub use m2.load as load`) + `use bridge_same.load`
         same_dir = root / "same_alias_proj"
@@ -1307,15 +1309,7 @@ def main() -> int:
         (run_j_dir / "m2.sdr").write_text(new_sa_m2, encoding="utf-8")
         (run_j_dir / "bridge_same.sdr").write_text(new_sa_br, encoding="utf-8")
         (run_j_dir / "user.sdr").write_text(sa_usr_src, encoding="utf-8")
-        res_j = subprocess.run(
-            [abs_sidra_bin, "run", str(run_j_dir / "user.sdr")],
-            cwd=str(run_j_dir),
-            env=run_env,
-            capture_output=True,
-            text=True,
-            timeout=60,
-        )
-        assert res_j.returncode == 0 and res_j.stdout.strip() == "7", f"renamed same-spelling alias failed to run: rc={res_j.returncode} stdout={res_j.stdout!r} stderr={res_j.stderr!r}"
+        queue_run_check(run_j_dir, "user.sdr", "7", "renamed same-spelling alias failed to run")
 
         # (k) Two-hop explicit alias round-trip (`load -> api -> load`): `hop1` (`pub use m2.load as api`), `hop2` (`pub use hop1.api as load`), `user` (`use hop2.load`)
         hop_dir = root / "two_hop_alias_proj"
@@ -1361,15 +1355,7 @@ def main() -> int:
         (run_k_dir / "hop1.sdr").write_text(new_h_1, encoding="utf-8")
         (run_k_dir / "hop2.sdr").write_text(h_2_src, encoding="utf-8")
         (run_k_dir / "user.sdr").write_text(h_usr_src, encoding="utf-8")
-        res_k = subprocess.run(
-            [abs_sidra_bin, "run", str(run_k_dir / "user.sdr")],
-            cwd=str(run_k_dir),
-            env=run_env,
-            capture_output=True,
-            text=True,
-            timeout=60,
-        )
-        assert res_k.returncode == 0 and res_k.stdout.strip() == "7", f"renamed two-hop alias failed to run: rc={res_k.returncode} stdout={res_k.stdout!r} stderr={res_k.stderr!r}"
+        queue_run_check(run_k_dir, "user.sdr", "7", "renamed two-hop alias failed to run")
 
         # (l) Qualified access with whitespace / comments between `.` and ident: `m2. load()`, `m2./*source*/load()`, `m2./*load*/load()`
         qws_dir = root / "qual_ws_proj"
@@ -1404,15 +1390,7 @@ def main() -> int:
         run_l_dir.mkdir(parents=True)
         (run_l_dir / "m2.sdr").write_text(new_q_m2, encoding="utf-8")
         (run_l_dir / "user.sdr").write_text(new_q_usr, encoding="utf-8")
-        res_l = subprocess.run(
-            [abs_sidra_bin, "run", str(run_l_dir / "user.sdr")],
-            cwd=str(run_l_dir),
-            env=run_env,
-            capture_output=True,
-            text=True,
-            timeout=60,
-        )
-        assert res_l.returncode == 0 and res_l.stdout.strip() == "21", f"renamed qualified ws/comment calls failed to run: rc={res_l.returncode} stdout={res_l.stdout!r} stderr={res_l.stderr!r}"
+        queue_run_check(run_l_dir, "user.sdr", "21", "renamed qualified ws/comment calls failed to run")
 
         # (m) Qualified type annotation `use a` + `def valOf(x: a.Marker): Int = x.val` -> rename `a.Marker` -> `NewMarker` rewrites `a.Marker` and runs -> `7`
         qt_dir = root / "qual_type_proj"
@@ -1451,15 +1429,7 @@ def main() -> int:
         run_m_dir.mkdir(parents=True)
         (run_m_dir / "a.sdr").write_text(new_qt_a, encoding="utf-8")
         (run_m_dir / "user.sdr").write_text(new_qt_u, encoding="utf-8")
-        res_m = subprocess.run(
-            [abs_sidra_bin, "run", str(run_m_dir / "user.sdr")],
-            cwd=str(run_m_dir),
-            env=run_env,
-            capture_output=True,
-            text=True,
-            timeout=60,
-        )
-        assert res_m.returncode == 0 and res_m.stdout.strip() == "7", f"renamed qualified type annotation failed to run: rc={res_m.returncode} stdout={res_m.stdout!r} stderr={res_m.stderr!r}"
+        queue_run_check(run_m_dir, "user.sdr", "7", "renamed qualified type annotation failed to run")
 
         # (n) Qualified type paths with line comment + newline (`a.// source\nMarker`) and block comment containing target text (`a./* a.Marker */Marker`)
         qtc_dir = root / "qual_type_comment_proj"
@@ -1500,15 +1470,7 @@ def main() -> int:
         run_n_dir.mkdir(parents=True)
         (run_n_dir / "a.sdr").write_text(new_qtc_a, encoding="utf-8")
         (run_n_dir / "user.sdr").write_text(new_qtc_u, encoding="utf-8")
-        res_n = subprocess.run(
-            [abs_sidra_bin, "run", str(run_n_dir / "user.sdr")],
-            cwd=str(run_n_dir),
-            env=run_env,
-            capture_output=True,
-            text=True,
-            timeout=60,
-        )
-        assert res_n.returncode == 0 and res_n.stdout.strip() == "14", f"renamed commented qualified type failed to run: rc={res_n.returncode} stdout={res_n.stdout!r} stderr={res_n.stderr!r}"
+        queue_run_check(run_n_dir, "user.sdr", "14", "renamed commented qualified type failed to run")
 
         # (o) Module and function share the same name: `use load` + `load.load()` -> rename `load.load` -> `freshName` updates ONLY second `load` and runs -> `7`
         samemod_dir = root / "same_mod_fn_proj"
@@ -1543,15 +1505,7 @@ def main() -> int:
         run_o_dir.mkdir(parents=True)
         (run_o_dir / "load.sdr").write_text(new_sm_m, encoding="utf-8")
         (run_o_dir / "user.sdr").write_text(new_sm_u, encoding="utf-8")
-        res_o = subprocess.run(
-            [abs_sidra_bin, "run", str(run_o_dir / "user.sdr")],
-            cwd=str(run_o_dir),
-            env=run_env,
-            capture_output=True,
-            text=True,
-            timeout=60,
-        )
-        assert res_o.returncode == 0 and res_o.stdout.strip() == "7", f"renamed load.load() failed to run: rc={res_o.returncode} stdout={res_o.stdout!r} stderr={res_o.stderr!r}"
+        queue_run_check(run_o_dir, "user.sdr", "7", "renamed load.load() failed to run")
 
         # (p) Value parameter name shares spelling with type name: `pub def number(Marker: Int): Int = Marker + 1` (untouched) & `pub def idMarker(Marker: Marker): Marker = Marker` (only type positions renamed)
         pt_dir = root / "param_vs_type_proj"
@@ -1582,15 +1536,7 @@ def main() -> int:
         run_p_dir = root / "run_param_vs_type"
         run_p_dir.mkdir(parents=True)
         (run_p_dir / "main.sdr").write_text(new_pt, encoding="utf-8")
-        res_p = subprocess.run(
-            [abs_sidra_bin, "run", str(run_p_dir / "main.sdr")],
-            cwd=str(run_p_dir),
-            env=run_env,
-            capture_output=True,
-            text=True,
-            timeout=60,
-        )
-        assert res_p.returncode == 0 and res_p.stdout.strip() == "17", f"renamed param-vs-type program failed to run: rc={res_p.returncode} stdout={res_p.stdout!r} stderr={res_p.stderr!r}"
+        queue_run_check(run_p_dir, "main.sdr", "17", "renamed param-vs-type program failed to run")
 
         # (q) Field rename in struct match pattern with comment & same-named binder: `Point { /* x */ x: x } -> x` -> `Point { /* x */ coord: x } -> x`, compiles & runs -> `7`
         fp_dir = root / "field_pat_proj"
@@ -1621,15 +1567,7 @@ def main() -> int:
         run_q_dir = root / "run_field_pat"
         run_q_dir.mkdir(parents=True)
         (run_q_dir / "main.sdr").write_text(new_fp, encoding="utf-8")
-        res_q = subprocess.run(
-            [abs_sidra_bin, "run", str(run_q_dir / "main.sdr")],
-            cwd=str(run_q_dir),
-            env=run_env,
-            capture_output=True,
-            text=True,
-            timeout=60,
-        )
-        assert res_q.returncode == 0 and res_q.stdout.strip() == "7", f"renamed field pattern program failed to run: rc={res_q.returncode} stdout={res_q.stdout!r} stderr={res_q.stderr!r}"
+        queue_run_check(run_q_dir, "main.sdr", "7", "renamed field pattern program failed to run")
 
         # (r) Shorthand struct pattern field rename: `Point { x } -> x` expands to `Point { coord: x } -> x`, compiles & runs -> `7`
         sh_dir = root / "field_shorthand_proj"
@@ -1659,15 +1597,7 @@ def main() -> int:
         run_r_dir = root / "run_field_shorthand"
         run_r_dir.mkdir(parents=True)
         (run_r_dir / "main.sdr").write_text(new_sh, encoding="utf-8")
-        res_r = subprocess.run(
-            [abs_sidra_bin, "run", str(run_r_dir / "main.sdr")],
-            cwd=str(run_r_dir),
-            env=run_env,
-            capture_output=True,
-            text=True,
-            timeout=60,
-        )
-        assert res_r.returncode == 0 and res_r.stdout.strip() == "7", f"renamed shorthand field pattern failed to run: rc={res_r.returncode} stdout={res_r.stdout!r} stderr={res_r.stderr!r}"
+        queue_run_check(run_r_dir, "main.sdr", "7", "renamed shorthand field pattern failed to run")
 
         # (s) Nested struct pattern with same-named field on a different type: `Both { p: Point { x: left }, q: Other { x: right } }` -> renames ONLY `Point.x`, leaves `Other.x` untouched, runs -> `10`
         nf_dir = root / "nested_field_pat_proj"
@@ -1700,15 +1630,7 @@ def main() -> int:
         run_s_dir = root / "run_nested_field_pat"
         run_s_dir.mkdir(parents=True)
         (run_s_dir / "main.sdr").write_text(new_nf, encoding="utf-8")
-        res_s = subprocess.run(
-            [abs_sidra_bin, "run", str(run_s_dir / "main.sdr")],
-            cwd=str(run_s_dir),
-            env=run_env,
-            capture_output=True,
-            text=True,
-            timeout=60,
-        )
-        assert res_s.returncode == 0 and res_s.stdout.strip() == "10", f"renamed nested field pattern failed to run: rc={res_s.returncode} stdout={res_s.stdout!r} stderr={res_s.stderr!r}"
+        queue_run_check(run_s_dir, "main.sdr", "10", "renamed nested field pattern failed to run")
 
         # (t) Parenthesized pattern `(Point { x }) -> x`, unit tuple `((), Point { x }) -> x`, and `let Point { x } = p; x` destructuring
         adv_dir = root / "adv_field_pat_proj"
@@ -1750,15 +1672,7 @@ def main() -> int:
         run_t_dir = root / "run_adv_field_pat"
         run_t_dir.mkdir(parents=True)
         (run_t_dir / "main.sdr").write_text(new_adv, encoding="utf-8")
-        res_t = subprocess.run(
-            [abs_sidra_bin, "run", str(run_t_dir / "main.sdr")],
-            cwd=str(run_t_dir),
-            env=run_env,
-            capture_output=True,
-            text=True,
-            timeout=60,
-        )
-        assert res_t.returncode == 0 and res_t.stdout.strip() == "21", f"renamed paren/unit-tuple/let field patterns failed to run: rc={res_t.returncode} stdout={res_t.stdout!r} stderr={res_t.stderr!r}"
+        queue_run_check(run_t_dir, "main.sdr", "21", "renamed paren/unit-tuple/let field patterns failed to run")
 
         # (u) Cursor-initiated rename inside patterns:
         #   (u1) cursor on `Other { x: right }` field label -> renames `Other.x`, leaves `Point.x` untouched, runs -> `10`
@@ -1778,8 +1692,7 @@ def main() -> int:
         run_u1_dir = root / "run_cursor_other_x"
         run_u1_dir.mkdir(parents=True)
         (run_u1_dir / "main.sdr").write_text(new_u1, encoding="utf-8")
-        res_u1 = subprocess.run([abs_sidra_bin, "run", str(run_u1_dir / "main.sdr")], cwd=str(run_u1_dir), env=run_env, capture_output=True, text=True, timeout=60)
-        assert res_u1.returncode == 0 and res_u1.stdout.strip() == "10", f"u1 failed: rc={res_u1.returncode} stdout={res_u1.stdout!r} stderr={res_u1.stderr!r}"
+        queue_run_check(run_u1_dir, "main.sdr", "10", "u1 failed")
 
         u23_dir = root / "cursor_pat_x_x_proj"
         u23_dir.mkdir(parents=True)
@@ -1812,8 +1725,7 @@ def main() -> int:
         run_u2_dir = root / "run_cursor_left_x"
         run_u2_dir.mkdir(parents=True)
         (run_u2_dir / "main.sdr").write_text(new_u2, encoding="utf-8")
-        res_u2 = subprocess.run([abs_sidra_bin, "run", str(run_u2_dir / "main.sdr")], cwd=str(run_u2_dir), env=run_env, capture_output=True, text=True, timeout=60)
-        assert res_u2.returncode == 0 and res_u2.stdout.strip() == "7", f"u2 failed: rc={res_u2.returncode} stdout={res_u2.stdout!r} stderr={res_u2.stderr!r}"
+        queue_run_check(run_u2_dir, "main.sdr", "7", "u2 failed")
         # (u3) cursor on local binder `x` (right of `:`)
         ren_u3 = client.request("textDocument/rename", {
             "textDocument": {"uri": u23_uri},
@@ -1826,8 +1738,7 @@ def main() -> int:
         run_u3_dir = root / "run_cursor_right_x"
         run_u3_dir.mkdir(parents=True)
         (run_u3_dir / "main.sdr").write_text(new_u3, encoding="utf-8")
-        res_u3 = subprocess.run([abs_sidra_bin, "run", str(run_u3_dir / "main.sdr")], cwd=str(run_u3_dir), env=run_env, capture_output=True, text=True, timeout=60)
-        assert res_u3.returncode == 0 and res_u3.stdout.strip() == "7", f"u3 failed: rc={res_u3.returncode} stdout={res_u3.stdout!r} stderr={res_u3.stderr!r}"
+        queue_run_check(run_u3_dir, "main.sdr", "7", "u3 failed")
 
         # (v) Local rename initiated from arm body on shorthand struct pattern (`Point { x } -> x` & `let Point { x } = p; x`): expands to `Point { x: fresh } -> fresh` preserving field `x`, compiles & runs -> `14`
         v_dir = root / "local_shorthand_rename_proj"
@@ -1871,13 +1782,11 @@ def main() -> int:
         run_v1_dir = root / "run_local_shorthand_match"
         run_v1_dir.mkdir(parents=True)
         (run_v1_dir / "main.sdr").write_text(new_v1, encoding="utf-8")
-        res_v1 = subprocess.run([abs_sidra_bin, "run", str(run_v1_dir / "main.sdr")], cwd=str(run_v1_dir), env=run_env, capture_output=True, text=True, timeout=60)
-        assert res_v1.returncode == 0 and res_v1.stdout.strip() == "14", f"v1 failed: rc={res_v1.returncode} stdout={res_v1.stdout!r} stderr={res_v1.stderr!r}"
+        queue_run_check(run_v1_dir, "main.sdr", "14", "v1 failed")
         run_v2_dir = root / "run_local_shorthand_let"
         run_v2_dir.mkdir(parents=True)
         (run_v2_dir / "main.sdr").write_text(new_v2, encoding="utf-8")
-        res_v2 = subprocess.run([abs_sidra_bin, "run", str(run_v2_dir / "main.sdr")], cwd=str(run_v2_dir), env=run_env, capture_output=True, text=True, timeout=60)
-        assert res_v2.returncode == 0 and res_v2.stdout.strip() == "14", f"v2 failed: rc={res_v2.returncode} stdout={res_v2.stdout!r} stderr={res_v2.stderr!r}"
+        queue_run_check(run_v2_dir, "main.sdr", "14", "v2 failed")
 
         # (w) Tuple pattern with preceding struct field of same name: `(Point { x: left }, x) -> left + x` -> rename local `x` from body edits ONLY tuple `PatVar("x")`, NOT `Point`'s `x:`, compiles & runs -> `10`
         w_dir = root / "tuple_patvar_span_proj"
@@ -1908,8 +1817,7 @@ def main() -> int:
         run_w_dir = root / "run_tuple_patvar"
         run_w_dir.mkdir(parents=True)
         (run_w_dir / "main.sdr").write_text(new_w, encoding="utf-8")
-        res_w = subprocess.run([abs_sidra_bin, "run", str(run_w_dir / "main.sdr")], cwd=str(run_w_dir), env=run_env, capture_output=True, text=True, timeout=60)
-        assert res_w.returncode == 0 and res_w.stdout.strip() == "10", f"w failed: rc={res_w.returncode} stdout={res_w.stdout!r} stderr={res_w.stderr!r}"
+        queue_run_check(run_w_dir, "main.sdr", "10", "w failed")
 
         # (x) Irrefutable parameter pattern destructuring: hover, definition, inlayHint (no `$pat$`), and rename
         x_dir = root / "param_pat_lsp"
@@ -1999,8 +1907,7 @@ def main() -> int:
         run_y_dir = root / "run_param_pat_ctor_rename"
         run_y_dir.mkdir(parents=True)
         (run_y_dir / "main.sdr").write_text(new_y, encoding="utf-8")
-        res_y = subprocess.run([abs_sidra_bin, "run", str(run_y_dir / "main.sdr")], cwd=str(run_y_dir), env=run_env, capture_output=True, text=True, timeout=60)
-        assert res_y.returncode == 0 and res_y.stdout.strip() == "20", f"renamed param-pat ctor failed to run: rc={res_y.returncode} stdout={res_y.stdout!r} stderr={res_y.stderr!r}"
+        queue_run_check(run_y_dir, "main.sdr", "20", "renamed param-pat ctor failed to run")
 
         # (z) Shadowed `ensures x -> x >= 0` binder with destructured `Box(x): Box`: definition + rename + `sidra check` (Round 2 P2 #5)
         z_dir = root / "ensures_shadow_lsp"
@@ -2042,8 +1949,7 @@ def main() -> int:
         chk_z_dir = root / "check_ensures_shadow_rename"
         chk_z_dir.mkdir(parents=True)
         (chk_z_dir / "main.sdr").write_text(new_z, encoding="utf-8")
-        res_z = subprocess.run([abs_sidra_bin, "check", str(chk_z_dir / "main.sdr")], cwd=str(chk_z_dir), env=run_env, capture_output=True, text=True, timeout=60)
-        assert res_z.returncode == 0, f"renamed shadowed ensures file failed `sidra check`: rc={res_z.returncode} stdout={res_z.stdout!r} stderr={res_z.stderr!r}"
+        queue_static_check(chk_z_dir, "main.sdr", "renamed shadowed ensures file failed `sidra check`")
 
         # Second chained definition + rename after updating document (`ensures out -> out >= 0` -> `finalOut`, Round 3 P2 #3)
         client.notifications.clear()
@@ -2073,9 +1979,10 @@ def main() -> int:
         new_z2 = apply_edits(new_z, ren_ens2["result"]["changes"][z_uri])
         assert "def value(Box(x): Box): Int" in new_z2, f"parameter `Box(x)` should stay untouched on 2nd rename: {new_z2!r}"
         assert "    ensures finalOut -> finalOut >= 0" in new_z2, f"2nd rename must update both sides of `ensures out -> out >= 0`: {new_z2!r}"
-        (chk_z_dir / "main.sdr").write_text(new_z2, encoding="utf-8")
-        res_z2 = subprocess.run([abs_sidra_bin, "check", str(chk_z_dir / "main.sdr")], cwd=str(chk_z_dir), env=run_env, capture_output=True, text=True, timeout=60)
-        assert res_z2.returncode == 0, f"2nd renamed ensures file failed `sidra check`: rc={res_z2.returncode} stdout={res_z2.stdout!r} stderr={res_z2.stderr!r}"
+        chk_z2_dir = root / "check_ensures_shadow_rename_2"
+        chk_z2_dir.mkdir(parents=True)
+        (chk_z2_dir / "main.sdr").write_text(new_z2, encoding="utf-8")
+        queue_static_check(chk_z2_dir, "main.sdr", "2nd renamed ensures file failed `sidra check`")
 
         # (aa) LSP hover on `(KnownLabel l) => ...` must render `(KnownLabel l)` without leaking `$builtin.` (Round 5 P2 #2)
         aa_dir = root / "knownlabel_hover_lsp"
@@ -2152,6 +2059,22 @@ def main() -> int:
         client.notify("exit")
         rc = client.proc.wait(timeout=10)
         assert rc == 0, f"expected exit code 0, got {rc}"
+
+        def _exec_pending(item: tuple[list[str], str, str | None, str]) -> None:
+            cmd, cwd, expected_stdout, fail_msg = item
+            res = subprocess.run(cmd, cwd=cwd, env=run_env, capture_output=True, text=True, timeout=60)
+            assert res.returncode == 0, f"{fail_msg}: rc={res.returncode} stdout={res.stdout!r} stderr={res.stderr!r}"
+            if expected_stdout is not None:
+                assert res.stdout.strip() == expected_stdout, (
+                    f"{fail_msg}: expected {expected_stdout!r}, got rc={res.returncode} stdout={res.stdout!r} stderr={res.stderr!r}"
+                )
+
+        if pending_checks:
+            workers = min(8, max(2, os.cpu_count() or 4), len(pending_checks))
+            with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+                futs = [pool.submit(_exec_pending, item) for item in pending_checks]
+                for fut in concurrent.futures.as_completed(futs):
+                    fut.result()
 
     print("PASS [sidra_lsp]: JSON-RPC stdio round-trip (diagnostics, hover, definition, references, prepareRename/rename, inlayHint, codeAction, documentSymbol, completion, UTF-8/CRLF, didClose, shutdown) verified!")
     return 0
