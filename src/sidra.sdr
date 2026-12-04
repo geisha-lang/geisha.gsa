@@ -533,6 +533,10 @@ def resolveNativeTargetArch(): String =
         }
     } else hostArch()
 
+def resolveTargetArch(target: String): String =
+    if (target == "ios" || target == "ios-sim" || target == "ios-app" || target == "ios-sim-app") "arm64"
+    else resolveNativeTargetArch()
+
 def nativeTargetArgs(): List String =
     if (hostOs() == "macos") {
         let arch = resolveNativeTargetArch();
@@ -1888,8 +1892,22 @@ def compilerSupportsDepfile(compiler: String): Bool = {
 
 def compilerSupportsAppleTarget(compiler: String): Bool = {
     let b = compilerBaseNoExe(compiler);
-    b == "clang" || b == "clang++" || b == "cc" || b == "c++" || b == "swiftc"
-    || strStartsWith(b, "clang-") || strStartsWith(b, "clang++-")
+    if (
+        b == "clang" || b == "clang++" || b == "cc" || b == "c++" || b == "swiftc"
+        || strStartsWith(b, "clang-") || strStartsWith(b, "clang++-")
+    ) {
+        true
+    } else if (hostOs() == "macos" && (b == "gcc" || b == "g++" || strStartsWith(b, "gcc-") || strStartsWith(b, "g++-"))) {
+        match procRun(command(compiler, ["--version"])) {
+            Ok(res) -> match res.status {
+                Exited(0) ->
+                    strContains(res.stdout, "Apple clang") || strContains(res.stdout, "clang version")
+                    || strContains(res.stderr, "Apple clang") || strContains(res.stderr, "clang version"),
+                _ -> false,
+            },
+            Err(_) -> false,
+        }
+    } else false
 }
 
 def flagsHaveExplicitTarget(flags: List String): Bool =
@@ -1906,7 +1924,11 @@ def resolveExtraUnitFlags(compilerBin: String, uFlags: List String, targetArgs: 
             } else if (compilerSupportsAppleTarget(compilerBin)) {
                 Ok(listAppend(targetArgs, uFlags))
             } else if (resolveNativeTargetArch() != hostArch()) {
-                Err("SIDRA_TARGET_ARCH=" + resolveNativeTargetArch() + " cross-arch compilation does not support native unit compiler '" + compilerBin + "'")
+                Err(
+                    "SIDRA_TARGET_ARCH=" + resolveNativeTargetArch()
+                    + " cross-arch compilation does not support native unit compiler '" + compilerBin
+                    + "' (pass explicit target flags via c_flags/flags if supported)"
+                )
             } else {
                 Ok(uFlags)
             },
@@ -2554,7 +2576,7 @@ def makeCompileCallbacks(debugInfo: Bool, optLevel: String, singleCgu: Bool, noC
     cbCompileAppleBundle: (target, entryFile, rootSpec, extSpecs, tc, ab, pkgName, pkgVersion, outOpt, dumpCoreOpt, rtOpt, cacheDirOpt) -> {
         diagReset();
         let noMainFlag = tc.tcOwnsMain || (target != "macos-app" && ab.abIsExtension);
-        let arch = if (target == "macos-app") resolveNativeTargetArch() else "arm64";
+        let arch = resolveTargetArch(target);
         let effOpt = match tc.tcOptLevel { Some(lvl) -> lvl, None -> optLevel };
         let cgus = compileWithPkgSpecsToCgusForArchDebug(
             entryFile, true, rootSpec, extSpecs, Nil, dumpCoreOpt,
@@ -2564,7 +2586,7 @@ def makeCompileCallbacks(debugInfo: Bool, optLevel: String, singleCgu: Bool, noC
     },
     cbCompileTargetArchive: (target, entryFile, rootSpec, extSpecs, tc, outArc, dumpCoreOpt, rtOpt) -> {
         diagReset();
-        let arch = if (target == "ios" || target == "ios-sim") "arm64" else resolveNativeTargetArch();
+        let arch = resolveTargetArch(target);
         let effLvl = match tc.tcOptLevel { Some(lvl) -> lvl, None -> optLevel };
         let llText = withDriverOptLevel(effLvl, () ->
             compileWithPkgSpecsToIrForArchDebug(
@@ -2574,14 +2596,15 @@ def makeCompileCallbacks(debugInfo: Bool, optLevel: String, singleCgu: Bool, noC
         )?;
         emitStaticLibFromIrOpt(llText, outArc, target, rtOpt, " -O" + effLvl)
     },
-    cbEmitIr: (entryFile, rootSpec, extSpecs, tc, outOpt, dumpCoreOpt) -> {
+    cbEmitIr: (target, entryFile, rootSpec, extSpecs, tc, outOpt, dumpCoreOpt) -> {
         diagReset();
         let effLvl = match tc.tcOptLevel { Some(lvl) -> lvl, None -> optLevel };
+        let arch = resolveTargetArch(target);
         let llText = withDriverOptLevel(effLvl, () ->
-            withPortableSimd(true, () ->
-                compileWithPkgSpecsToIrDebug(
+            withPortableSimd(target != "ios" && target != "ios-sim", () ->
+                compileWithPkgSpecsToIrForArchDebug(
                     entryFile, true, rootSpec, extSpecs, Nil, dumpCoreOpt,
-                    tc.tcExports, tc.tcOwnsMain, tc.tcBootSymbol, debugInfo
+                    arch, tc.tcExports, tc.tcOwnsMain, tc.tcBootSymbol, debugInfo
                 )
             )
         )?;
@@ -3435,7 +3458,7 @@ def scriptTargetCfgFingerprint(tc: TargetCfg, ppExtraFlags: List String): String
         bytesPushStr(b, "U:" + u.nuCompiler + "|" + uCompBin + "|" + uCompSz + "|" + uCompMt + "|" + uCompId + "|" + uCompHash + "|" + strJoin(u.nuFlags, " ") + "\n");
         let (expUFlags, uRspOk) = expandResponseFlags(u.nuFlags, b, 0);
         if (!uRspOk) bytesPushStr(b, "UF_UNVERIFIED:" + intToStr(nowMs()) + "\n");
-        let ppUFlags = match resolveExtraUnitFlags(uCompBin, expUFlags, ppExtraFlags) {
+        let ppUFlags = match resolveExtraUnitFlags(uCompBin, expUFlags, nativeTargetArgs()) {
             Ok(fs) -> fs,
             Err(_) -> expUFlags,
         };
@@ -4450,9 +4473,7 @@ def runDriver(): Result Int String = {
                             Ok(0)
                         }
                     } else {
-                        let arch =
-                            if (opts.optTarget == "ios" || opts.optTarget == "ios-sim" || opts.optTarget == "ios-app" || opts.optTarget == "ios-sim-app") "arm64"
-                            else resolveNativeTargetArch();
+                        let arch = resolveTargetArch(opts.optTarget);
                         if (opts.optEmitIr) {
                             let llText = withPortableSimd(opts.optTarget != "ios" && opts.optTarget != "ios-sim", () -> compileIr(arch))?;
                             match opts.optOutPath {

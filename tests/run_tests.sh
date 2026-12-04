@@ -2361,6 +2361,68 @@ EOF
         exit 1
     fi
 fi
+ABS_SIDRA_322="$(cd "$(dirname "$SIDRA_BIN")" && pwd)/$(basename "$SIDRA_BIN")"
+ABS_RT_322="$(cd "$(dirname "$SIDRA_RUNTIME")" && pwd)/$(basename "$SIDRA_RUNTIME")"
+mkdir -p "$TMP_DIR/t322_optinc/src"
+cat > "$TMP_DIR/t322_optinc/sidra.toml" << 'EOF'
+[package]
+name = "t322_optinc"
+version = "0.1.0"
+
+[[target.native.when]]
+compiler = "clang"
+c_sources = ["unit.c"]
+EOF
+cat > "$TMP_DIR/t322_optinc/src/main.sdr" << 'EOF'
+def main(): Void = ()
+EOF
+cat > "$TMP_DIR/t322_optinc/unit.c" << 'EOF'
+#if !defined(__OPTIMIZE__) && __has_include("optional.h")
+#include "optional.h"
+#else
+#define ANSWER 11
+#endif
+long unit_value_322(void) { return ANSWER; }
+EOF
+cat > "$TMP_DIR/t322_optinc/check.sdr" << 'EOF'
+use std.str.intToStr
+extern "unit_value_322" def value(): Int
+printLn(intToStr(value()))
+EOF
+OUT_OPTINC_1="$(cd "$TMP_DIR/t322_optinc" && HOME="$SCRIPT_HOME" "$ABS_SIDRA_322" run -O2 --runtime "$ABS_RT_322" check.sdr)"
+assert_eq "astra_r2_optinc_before" "11" "$OUT_OPTINC_1"
+printf '#define ANSWER 22\n' > "$TMP_DIR/t322_optinc/optional.h"
+OUT_OPTINC_2="$(cd "$TMP_DIR/t322_optinc" && HOME="$SCRIPT_HOME" "$ABS_SIDRA_322" run -O2 --runtime "$ABS_RT_322" check.sdr)"
+OUT_OPTINC_NC="$(cd "$TMP_DIR/t322_optinc" && HOME="$SCRIPT_HOME" "$ABS_SIDRA_322" run --no-cache -O2 --runtime "$ABS_RT_322" check.sdr)"
+assert_eq "astra_r2_optinc_after" "$OUT_OPTINC_NC" "$OUT_OPTINC_2"
+assert_eq "astra_r2_optinc_value" "22" "$OUT_OPTINC_2"
+
+mkdir -p "$TMP_DIR/t322_ios_abi/src"
+cat > "$TMP_DIR/t322_ios_abi/sidra.toml" << 'EOF'
+[package]
+name = "t322_ios_abi"
+version = "0.1.0"
+EOF
+cat > "$TMP_DIR/t322_ios_abi/src/main.sdr" << 'EOF'
+pub extern data CGPoint { x: Float, y: Float }
+pub extern data CGSize { w: Float, h: Float }
+pub extern data CGRect { origin: CGPoint, size: CGSize }
+pub extern "sdr_scale_rect" def scaleRect(r: CGRect, k: Float): CGRect =
+    CGRect {
+        origin: CGPoint { x: r.origin.x * k, y: r.origin.y * k },
+        size: CGSize { w: r.size.w * k, h: r.size.h * k },
+    }
+def main(): Void = ()
+EOF
+(cd "$TMP_DIR/t322_ios_abi" && SIDRA_TARGET_ARCH=x86_64 "$ABS_SIDRA_322" build --target ios -e -o "$TMP_DIR/t322_ios_proj.ll")
+(cd "$TMP_DIR/t322_ios_abi" && SIDRA_TARGET_ARCH=x86_64 "$ABS_SIDRA_322" --target ios -e src/main.sdr -o "$TMP_DIR/t322_ios_direct.ll")
+SIG_IOS_PROJ="$(grep '^define .*@sdr_scale_rect(' "$TMP_DIR/t322_ios_proj.ll")"
+SIG_IOS_DIRECT="$(grep '^define .*@sdr_scale_rect(' "$TMP_DIR/t322_ios_direct.ll")"
+assert_eq "astra_r2_ios_emit_ir_abi_parity" "$SIG_IOS_DIRECT" "$SIG_IOS_PROJ"
+case "$SIG_IOS_PROJ" in
+    *'define [4 x double] @sdr_scale_rect([4 x double]'*) ;;
+    *) echo "FAIL [astra_r2_ios_emit_ir_arm64]: expected arm64 HFA [4 x double], got: $SIG_IOS_PROJ" >&2; exit 1 ;;
+esac
 
 # 323. Core IR interpreter `sidra eval` auto-print & stateful `sidra repl`
 SCRIPT_HOME="$TMP_DIR/script_home"

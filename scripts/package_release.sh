@@ -132,7 +132,13 @@ if [ "${PACKAGE_DARWIN_X86_64:-0}" = "1" ] && [ "$OS_NAME" = "darwin" ] && [ "$A
     p3=$!
     MACOSX_DEPLOYMENT_TARGET=14.0 "$CC" -target x86_64-apple-macosx14.0 -O2 -Wall -Wextra -Iruntime/include -c runtime/runtime/sdr_conc.c -o "$X64_DIR/sdr_conc.o" &
     p4=$!
-    wait "$p1" "$p2" "$p3" "$p4"
+    wait_rc=0
+    for pid in "$p1" "$p2" "$p3" "$p4"; do
+        wait "$pid" || wait_rc=$?
+    done
+    if [ "$wait_rc" -ne 0 ]; then
+        exit "$wait_rc"
+    fi
     ar rcs "$X64_DIR/libsidra_runtime.a" "$X64_DIR/base.o" "$X64_DIR/sdr_sys.o" "$X64_DIR/gc_bitmap.o" "$X64_DIR/sdr_conc.o"
 
     SIDRA_TARGET_ARCH=x86_64 CC="$CC" "$PKG_BIN" build --runtime "$X64_DIR/libsidra_runtime.a" -O2 -o "$X64_DIR/sidra"
