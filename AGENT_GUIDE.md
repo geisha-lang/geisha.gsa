@@ -149,7 +149,7 @@ pub data User : Eq, Ord {
 instance Eq User
 
 // Structural Generic deriving (types & helpers live in `std.generic`, auto-loaded for `data T : C` / bodyless `instance C T`)
-// uses compile-time phantom labels (`KnownLabel l`) with `Unit`, `Prod a b`, `Sum a b`, `Field l a`, `Ctor l a`, `Datatype l a`, and `Proxy a`:
+// uses compile-time phantom labels (`KnownLabel l`) with `Unit`, `Prod a b`, `Sum a b`, `Field l a`, `Ctor l a`, `Datatype l a`, `CStruct l a`, and `Proxy a`:
 //   withField : forall l a r. (KnownLabel l) => ((String, a -> Field l a) -> r) -> r
 //   fieldName : forall l a.   (KnownLabel l) => Field l a -> String
 //   withCtor  : forall l a r. (KnownLabel l) => ((String, a -> Ctor l a) -> r) -> r
@@ -158,13 +158,14 @@ instance Eq User
 //   proxyOf   : forall a.     a -> Proxy a
 // Value-level Generic-derived concepts (including `Eq`, `Ord`, and custom encode/decode concepts taking `a` or returning
 // `a`, `Option a`, or `Result a e`) share the unified Rep (records -> `Prod`/`Field`, single-field unnamed newtypes -> bare inner type,
-// multi-variant sums -> `Sum`/`Ctor`). Value-free type-directed concepts taking `Proxy a` (including on `extern data` C structs)
-// wrap non-transparent ADTs and all `extern data` structs in `Datatype l rep` (exposing the unqualified ADT name via `labelName`)
-// while keeping non-`extern` single-field unnamed newtypes transparent; all labels fold to string literals at monomorphization with zero
-// runtime overhead. The six Generic representation combinators (`Unit`, `Prod`, `Sum`, `Field`, `Ctor`, `Datatype`) are structural
-// induction base cases and must be implemented explicitly (`instance (C a) => C (Field l a) { ... }`) rather than bodyless-derived
-// (unless every concept method has a default implementation), and cyclic transparent newtype deriving chains are rejected.
-// Import `std.generic.{Unit, Prod, Sum, InL, InR, Field, Ctor, Datatype, Proxy, withField, fieldName, withCtor, ctorName, labelName, proxyOf, proxyField, proxyFieldLabel, proxyCtor, proxyCtorLabel, proxyDatatype, proxyDatatypeLabel, proxyProdL, proxyProdR, proxySumL, proxySumR}` when defining custom Generic instances.
+// multi-variant sums -> `Sum`/`Ctor`). Value-free type-directed concepts taking `Proxy a` wrap regular non-transparent ADTs in
+// `Datatype l rep` and all `extern data` C structs in `CStruct l rep` (both exposing the unqualified type name via `labelName`,
+// allowing FFI concepts to statically distinguish C-ABI structs from regular Sidra ADTs) while keeping non-`extern` single-field
+// unnamed newtypes transparent; all labels fold to string literals at monomorphization with zero runtime overhead. The seven Generic
+// representation combinators (`Unit`, `Prod`, `Sum`, `Field`, `Ctor`, `Datatype`, `CStruct`) are structural induction base cases and
+// must be implemented explicitly (`instance (C a) => C (Field l a) { ... }`) rather than bodyless-derived (unless every concept
+// method has a default implementation), and cyclic transparent newtype deriving chains are rejected.
+// Import `std.generic.{Unit, Prod, Sum, InL, InR, Field, Ctor, Datatype, CStruct, Proxy, withField, fieldName, withCtor, ctorName, labelName, proxyOf, proxyField, proxyFieldLabel, proxyCtor, proxyCtorLabel, proxyDatatype, proxyDatatypeLabel, proxyCStruct, proxyCStructLabel, proxyProdL, proxyProdR, proxySumL, proxySumR}` when defining custom Generic instances.
 
 // Type alias
 pub type StrPair = (String, String)
@@ -252,7 +253,7 @@ Run `sidra doc <module>` to get exact public signatures before using any module.
 - `std.actor` — deprecated compatibility shim; use `std.conc`
 - `std.rand` — portable pure-functional PRNG (SplitMix64) & entropy seeding (`Rng`, `fromSeed`, `fromEntropy`, `nextI64`, `nextInt`, `nextRange`, `nextBool`, `nextFloat`; zero `extern` declarations)
 - `std.math` — floating-point math (`sin`, `cos`, `acos`, `atan2`, `exp`, `log`, `sqrt`, `tanh`, `pow`, `abs`, `floor`, `ceil`, `fma` and `*F32` variants)
-- `std.generic` — unified structural Generic deriving (`Unit`, `Prod a b`, `Sum a b` (`InL`/`InR`), `Field l a`, `Ctor l a`, `Datatype l a`, `Proxy a`, `withField`/`fieldName`/`withCtor`/`ctorName`/`labelName` with compile-time `KnownLabel l`, `proxyOf`/`proxyField*`/`proxyCtor*`/`proxyDatatype*`/`proxyProd*`/`proxySum*`, plus `Eq`/`Ord` Generic instances)
+- `std.generic` — unified structural Generic deriving (`Unit`, `Prod a b`, `Sum a b` (`InL`/`InR`), `Field l a`, `Ctor l a`, `Datatype l a`, `CStruct l a`, `Proxy a`, `withField`/`fieldName`/`withCtor`/`ctorName`/`labelName` with compile-time `KnownLabel l`, `proxyOf`/`proxyField*`/`proxyCtor*`/`proxyDatatype*`/`proxyCStruct*`/`proxyProd*`/`proxySum*`, plus `Eq`/`Ord` Generic instances)
 - `std.codec` — format-agnostic `Value` (`VNull`, `VBool`, `VInt`, `VFloat`, `VStr`, `VArr`, `VObj`), `DecodeErr`, `Encode`, and opaque first-class `Decoder` combinators (JSON and TOML are external packages `github.com/sidra-lang/json.sdr` and `github.com/sidra-lang/toml.sdr` built on `parsec`)
 - `std.sha256` — SHA-256 hashing
 - `std.bench` — microbenchmarking (polymorphic `blackBox`, `blackBoxBarrier`, `BenchConfig`, `BenchStats`, `measure`, `bench`, `benchWith`, `benchGroup`, `formatStatsText`, `formatStatsJson`, `formatStatsJsonInFile`)

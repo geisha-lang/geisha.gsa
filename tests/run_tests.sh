@@ -2154,12 +2154,13 @@ EOF
 "$SIDRA_BIN" -o "$TMP_DIR/t30_generic_derive" "$TMP_DIR/t30_generic_derive.sdr"
 assert_eq "generic_zero_keyword_derive" "22|55|1|1|1|w,b" "$("$TMP_DIR/t30_generic_derive")"
 
-# 30b. Type-level `std.generic.Proxy` & `Datatype` Generic deriving (ADTs, `extern data`, transparent newtypes, sums, functions, opaque guard)
+# 30b. Type-level `std.generic.Proxy`, `Datatype`, & `CStruct` Generic deriving (ADTs, `extern data`, transparent newtypes, sums, functions, opaque guard)
 cat > "$TMP_DIR/t30b_generic_proxy.sdr" << 'EOF'
 use std.generic.{
-    Unit, Prod, Sum, Field, Ctor, Datatype, Proxy,
+    Unit, Prod, Sum, Field, Ctor, Datatype, CStruct, Proxy,
     labelName, proxyOf, proxyField, proxyFieldLabel, proxyCtor, proxyCtorLabel,
-    proxyDatatype, proxyDatatypeLabel, proxyProdL, proxyProdR, proxySumL, proxySumR
+    proxyDatatype, proxyDatatypeLabel, proxyCStruct, proxyCStructLabel,
+    proxyProdL, proxyProdR, proxySumL, proxySumR
 }
 use std.str.intToStr
 
@@ -2178,6 +2179,9 @@ instance (Enc a) => Enc (Field l a) { def enc(p) = enc(proxyField(p)) }
 instance (Enc a, Enc b) => Enc (Prod a b) { def enc(p) = enc(proxyProdL(p)) + enc(proxyProdR(p)) }
 instance (KnownLabel l, Enc a) => Enc (Datatype l a) {
     def enc(p) = "{" + labelName(proxyDatatypeLabel(p)) + "=" + enc(proxyDatatype(p)) + "}"
+}
+instance (KnownLabel l, Enc a) => Enc (CStruct l a) {
+    def enc(p) = "{" + labelName(proxyCStructLabel(p)) + "=" + enc(proxyCStruct(p)) + "}"
 }
 
 // Nested `extern data` C structs + single-field `extern data` (must NOT transparently unwrap)
@@ -2277,12 +2281,12 @@ EOF
 T30B_EXP='{CGRect={CGPoint=dd}{CGSize=dd}}|{SingleNamed=d}|{SingleTuple=d}|q|@|{PairRec=qB}|Shape<Circle(Float)|Rect(w:Float,h:Float)|Empty(())>|v@@{CGRect={CGPoint=dd}{CGSize=dd}}|Marker:1'
 "$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/t30b_generic_proxy$EXE_EXT" "$TMP_DIR/t30b_generic_proxy.sdr"
 assert_eq "generic_proxy_derive_native" "$T30B_EXP" "$("$TMP_DIR/t30b_generic_proxy$EXE_EXT")"
-assert_eq "generic_proxy_derive_eval" '"{Pt=dd}"' "$("$SIDRA_BIN" eval --no-project 'use std.generic.{Proxy, Datatype, Field, Prod, labelName, proxyDatatype, proxyDatatypeLabel, proxyField, proxyProdL, proxyProdR}
+assert_eq "generic_proxy_derive_eval" '"{Pt=dd}"' "$("$SIDRA_BIN" eval --no-project 'use std.generic.{Proxy, CStruct, Field, Prod, labelName, proxyCStruct, proxyCStructLabel, proxyField, proxyProdL, proxyProdR}
 concept E a { def e(p: Proxy a): String }
 instance E Float { def e(_) = "d" }
 instance (E a) => E (Field l a) { def e(p) = e(proxyField(p)) }
 instance (E a, E b) => E (Prod a b) { def e(p) = e(proxyProdL(p)) + e(proxyProdR(p)) }
-instance (KnownLabel l, E a) => E (Datatype l a) { def e(p) = "{" + labelName(proxyDatatypeLabel(p)) + "=" + e(proxyDatatype(p)) + "}" }
+instance (KnownLabel l, E a) => E (CStruct l a) { def e(p) = "{" + labelName(proxyCStructLabel(p)) + "=" + e(proxyCStruct(p)) + "}" }
 extern data Pt : E { x: Float, y: Float }
 let p: Proxy Pt = Proxy;
 e(p)')"
@@ -2292,6 +2296,90 @@ if command -v node >/dev/null 2>&1; then
     "$SIDRA_BIN" --target wasm-gc -o "$TMP_DIR/t30b_generic_proxy_wgc.wasm" "$TMP_DIR/t30b_generic_proxy.sdr"
     assert_eq "generic_proxy_derive_wasmgc" "$T30B_EXP" "$(node "$TMP_DIR/t30b_generic_proxy_wgc.mjs")"
 fi
+
+# Negative test: CStruct-only concept accepts `extern data` and rejects regular Sidra `data` records,
+# and bodyless deriving on `std.generic.CStruct` itself is rejected.
+cat > "$TMP_DIR/t30b_cstruct_reject_data.sdr" << 'EOF'
+use std.generic.{Proxy, CStruct, Field, Prod, labelName, proxyCStruct, proxyCStructLabel, proxyField, proxyProdL, proxyProdR}
+concept COnly a { def cEnc(p: Proxy a): String }
+instance COnly Float { def cEnc(_) = "d" }
+instance (COnly a) => COnly (Field l a) { def cEnc(p) = cEnc(proxyField(p)) }
+instance (COnly a, COnly b) => COnly (Prod a b) { def cEnc(p) = cEnc(proxyProdL(p)) + cEnc(proxyProdR(p)) }
+instance (KnownLabel l, COnly a) => COnly (CStruct l a) { def cEnc(p) = "{" + labelName(proxyCStructLabel(p)) + "=" + cEnc(proxyCStruct(p)) + "}" }
+data RegularRec : COnly { x: Float, y: Float }
+def main(): Void = ()
+EOF
+if "$SIDRA_BIN" check "$TMP_DIR/t30b_cstruct_reject_data.sdr" >/dev/null 2>&1; then
+    echo "FAIL [cstruct_reject_regular_data]: regular Sidra data record must not satisfy CStruct-only concept" >&2
+    exit 1
+fi
+PASS=$((PASS + 1))
+
+cat > "$TMP_DIR/t30b_cstruct_self_derive.sdr" << 'EOF'
+use std.generic.{Proxy, CStruct}
+concept CSelf a { def f(p: Proxy a): String }
+instance (CSelf a) => CSelf (CStruct l a)
+def main(): Void = ()
+EOF
+if "$SIDRA_BIN" check "$TMP_DIR/t30b_cstruct_self_derive.sdr" >/dev/null 2>&1; then
+    echo "FAIL [cstruct_self_derive]: bodyless deriving on std.generic.CStruct must be rejected" >&2
+    exit 1
+fi
+PASS=$((PASS + 1))
+
+# C ABI scalar extension verification for Char (unsigned char, 0xFF -> 255) & Bool across `pub extern` + C caller
+# Matches Clang per-target ABI:
+# - Darwin arm64 / SysV x86_64: zeroext i8 & zeroext i1
+# - Linux AArch64 (AAPCS64):    bare i8 & bare i1 (no zeroext)
+# - Windows x64 (MSVC):         bare i8 & zeroext i1
+cat > "$TMP_DIR/t30b_cabi_char_bool.sdr" << 'EOF'
+extern "c_host_dirty_u8" def cHostDirtyU8(x: Int): Char
+pub extern "sdr_test_ret_char_ff" def retCharFF(x: Char): Char = {
+    let n = charToInt(x);
+    intToChar(n + 256)
+}
+pub extern "sdr_test_ret_bool" def retBoolNot(b: Bool): Bool = !b
+pub extern "sdr_test_read_dirty_u8" def readDirtyU8(x: Int): Int = charToInt(cHostDirtyU8(x))
+def main(): Void = ()
+EOF
+cat > "$TMP_DIR/t30b_cabi_char_bool_host.c" << 'EOF'
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+unsigned char c_host_dirty_u8(int64_t x) { return (unsigned char)x; }
+extern unsigned char sdr_test_ret_char_ff(unsigned char x);
+extern bool sdr_test_ret_bool(bool b);
+extern int64_t sdr_test_read_dirty_u8(int64_t x);
+int main(void) {
+    unsigned char r = sdr_test_ret_char_ff(0xFFu);
+    int promoted = (int)r;
+    bool b1 = sdr_test_ret_bool(false);
+    bool b2 = sdr_test_ret_bool(true);
+    int64_t d = sdr_test_read_dirty_u8(511);
+    printf("%d|%d|%d|%lld\n", promoted, b1 ? 1 : 0, b2 ? 1 : 0, (long long)d);
+    return 0;
+}
+EOF
+"$SIDRA_BIN" --no-main -e "$TMP_DIR/t30b_cabi_char_bool.sdr" -o "$TMP_DIR/t30b_cabi_char_bool.ll"
+HOST_UNAME_S="$(uname -s)"
+HOST_UNAME_M="$(uname -m)"
+case "$HOST_UNAME_S:$HOST_UNAME_M" in
+    Darwin:arm64|Darwin:aarch64|Darwin:x86_64|Linux:x86_64|Linux:amd64)
+        grep -q "define zeroext i8 @sdr_test_ret_char_ff(i8 zeroext " "$TMP_DIR/t30b_cabi_char_bool.ll" || fail "cabi_char_zeroext_ir" "missing zeroext i8 on sdr_test_ret_char_ff"
+        grep -q "define zeroext i1 @sdr_test_ret_bool(i1 zeroext " "$TMP_DIR/t30b_cabi_char_bool.ll" || fail "cabi_bool_zeroext_ir" "missing zeroext i1 on sdr_test_ret_bool"
+        ;;
+    Linux:aarch64|Linux:arm64)
+        grep -q "define i8 @sdr_test_ret_char_ff(i8 " "$TMP_DIR/t30b_cabi_char_bool.ll" || fail "cabi_char_bare_ir" "expected bare i8 (no zeroext) on Linux AArch64"
+        grep -q "define i1 @sdr_test_ret_bool(i1 " "$TMP_DIR/t30b_cabi_char_bool.ll" || fail "cabi_bool_bare_ir" "expected bare i1 (no zeroext) on Linux AArch64"
+        ;;
+    MINGW*|MSYS*|CYGWIN*)
+        grep -q "define i8 @sdr_test_ret_char_ff(i8 " "$TMP_DIR/t30b_cabi_char_bool.ll" || fail "cabi_char_win_ir" "expected bare i8 (no zeroext) on Windows x64"
+        grep -q "define zeroext i1 @sdr_test_ret_bool(i1 zeroext " "$TMP_DIR/t30b_cabi_char_bool.ll" || fail "cabi_bool_win_ir" "missing zeroext i1 on Windows x64"
+        ;;
+esac
+"$SIDRA_BIN" --no-main -c -O2 "$TMP_DIR/t30b_cabi_char_bool.sdr" -o "$TMP_DIR/t30b_cabi_char_bool.o"
+"$CC" $HOST_CC_TARGET -O2 $HOST_CC_PTHREAD "$TMP_DIR/t30b_cabi_char_bool_host.c" "$TMP_DIR/t30b_cabi_char_bool.o" "$SIDRA_RUNTIME" $HOST_CC_LIBS -o "$TMP_DIR/t30b_cabi_char_bool$EXE_EXT"
+assert_eq "cabi_char_bool_zeroext" "255|1|0|255" "$("$TMP_DIR/t30b_cabi_char_bool$EXE_EXT")"
 
 # Negative test: Proxy-based Generic deriving must NOT leak private fields of an opaque ADT outside its defining module
 mkdir -p "$TMP_DIR/t30b_opaque_pkg/src"
