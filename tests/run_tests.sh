@@ -2250,12 +2250,14 @@ if [ "$RC_NO_PROJ" -eq 0 ]; then
     exit 1
 fi
 
-# 32g: Bounded script cache eviction (`SIDRA_SCRIPT_CACHE_MAX`) + `sidra cache status/clean`
+# 321. Script cache eviction (`SIDRA_SCRIPT_CACHE_MAX`) & buffered I/O
+SCRIPT_HOME="$TMP_DIR/script_home"
+mkdir -p "$SCRIPT_HOME"
 EVICT_HOME="$TMP_DIR/evict_home"
 mkdir -p "$EVICT_HOME/.sidra/cache/p/fake_pkg"
 printf 'keep' > "$EVICT_HOME/.sidra/cache/p/fake_pkg/marker.txt"
 for k in 1 2 3 4 5 6; do
-    HOME="$EVICT_HOME" SIDRA_SCRIPT_CACHE_MAX=4 "$SIDRA_BIN" eval --native --runtime "$SIDRA_RUNTIME" "printLn(\"k$k\")" >/dev/null
+    HOME="$EVICT_HOME" SIDRA_SCRIPT_CACHE_MAX=4 "$SIDRA_BIN" eval --dev --native --runtime "$SIDRA_RUNTIME" "printLn(\"k$k\")" >/dev/null
 done
 EVICT_CNT=$(find "$EVICT_HOME/.sidra/cache/scripts" -maxdepth 1 -type f -name 'e_*' ! -name '*.deps' | wc -l | tr -d ' ')
 if [ "$EVICT_CNT" -gt 4 ]; then
@@ -2290,7 +2292,9 @@ if [ "$OUT_BUF_IO" != "$EXP_BUF_IO" ]; then
     exit 1
 fi
 
-# 32i: Astra Round 1 regressions (Option ?, let Ok shadowing, trailing Err var, phantom-err Ok(1)?, MAX=1 eviction, Send spawn readLine, NUL-before-CR, JS main exit & Err string)
+# 322. Script Mode Astra Round 1 regressions & JS exit/error parity
+SCRIPT_HOME="$TMP_DIR/script_home"
+mkdir -p "$SCRIPT_HOME"
 OUT_OPT_TRY="$(HOME="$SCRIPT_HOME" "$SIDRA_BIN" eval --runtime "$SIDRA_RUNTIME" 'let a = Some(1)?; printLn("opt-ok")')"
 if [ "$OUT_OPT_TRY" != "opt-ok" ]; then
     echo "FAIL [astra_opt_try]: expected 'opt-ok', got '$OUT_OPT_TRY'" >&2
@@ -2315,8 +2319,8 @@ if [ "$OUT_PHANTOM_TRY" != "phantom-ok" ]; then
     exit 1
 fi
 MAX1_HOME="$TMP_DIR/max1_home"
-OUT_MAX1_A="$(HOME="$MAX1_HOME" SIDRA_SCRIPT_CACHE_MAX=1 "$SIDRA_BIN" eval --native --runtime "$SIDRA_RUNTIME" 'printLn("m1a")')"
-OUT_MAX1_B="$(HOME="$MAX1_HOME" SIDRA_SCRIPT_CACHE_MAX=1 "$SIDRA_BIN" eval --native --runtime "$SIDRA_RUNTIME" 'printLn("m1b")')"
+OUT_MAX1_A="$(HOME="$MAX1_HOME" SIDRA_SCRIPT_CACHE_MAX=1 "$SIDRA_BIN" eval --dev --native --runtime "$SIDRA_RUNTIME" 'printLn("m1a")')"
+OUT_MAX1_B="$(HOME="$MAX1_HOME" SIDRA_SCRIPT_CACHE_MAX=1 "$SIDRA_BIN" eval --dev --native --runtime "$SIDRA_RUNTIME" 'printLn("m1b")')"
 if [ "$OUT_MAX1_A" != "m1a" ] || [ "$OUT_MAX1_B" != "m1b" ]; then
     echo "FAIL [astra_cache_max1]: expected 'm1a'/'m1b', got '$OUT_MAX1_A'/'$OUT_MAX1_B'" >&2
     exit 1
@@ -2357,8 +2361,72 @@ EOF
         exit 1
     fi
 fi
+ABS_SIDRA_322="$(cd "$(dirname "$SIDRA_BIN")" && pwd)/$(basename "$SIDRA_BIN")"
+ABS_RT_322="$(cd "$(dirname "$SIDRA_RUNTIME")" && pwd)/$(basename "$SIDRA_RUNTIME")"
+mkdir -p "$TMP_DIR/t322_optinc/src"
+cat > "$TMP_DIR/t322_optinc/sidra.toml" << 'EOF'
+[package]
+name = "t322_optinc"
+version = "0.1.0"
 
-# 32j: Milestone 2 — Core IR interpreter `sidra eval` auto-print & stateful `sidra repl`
+[[target.native.when]]
+compiler = "clang"
+c_sources = ["unit.c"]
+EOF
+cat > "$TMP_DIR/t322_optinc/src/main.sdr" << 'EOF'
+def main(): Void = ()
+EOF
+cat > "$TMP_DIR/t322_optinc/unit.c" << 'EOF'
+#if !defined(__OPTIMIZE__) && __has_include("optional.h")
+#include "optional.h"
+#else
+#define ANSWER 11
+#endif
+long unit_value_322(void) { return ANSWER; }
+EOF
+cat > "$TMP_DIR/t322_optinc/check.sdr" << 'EOF'
+use std.str.intToStr
+extern "unit_value_322" def value(): Int
+printLn(intToStr(value()))
+EOF
+OUT_OPTINC_1="$(cd "$TMP_DIR/t322_optinc" && HOME="$SCRIPT_HOME" "$ABS_SIDRA_322" run -O2 --runtime "$ABS_RT_322" check.sdr)"
+assert_eq "astra_r2_optinc_before" "11" "$OUT_OPTINC_1"
+printf '#define ANSWER 22\n' > "$TMP_DIR/t322_optinc/optional.h"
+OUT_OPTINC_2="$(cd "$TMP_DIR/t322_optinc" && HOME="$SCRIPT_HOME" "$ABS_SIDRA_322" run -O2 --runtime "$ABS_RT_322" check.sdr)"
+OUT_OPTINC_NC="$(cd "$TMP_DIR/t322_optinc" && HOME="$SCRIPT_HOME" "$ABS_SIDRA_322" run --no-cache -O2 --runtime "$ABS_RT_322" check.sdr)"
+assert_eq "astra_r2_optinc_after" "$OUT_OPTINC_NC" "$OUT_OPTINC_2"
+assert_eq "astra_r2_optinc_value" "22" "$OUT_OPTINC_2"
+
+mkdir -p "$TMP_DIR/t322_ios_abi/src"
+cat > "$TMP_DIR/t322_ios_abi/sidra.toml" << 'EOF'
+[package]
+name = "t322_ios_abi"
+version = "0.1.0"
+EOF
+cat > "$TMP_DIR/t322_ios_abi/src/main.sdr" << 'EOF'
+pub extern data CGPoint { x: Float, y: Float }
+pub extern data CGSize { w: Float, h: Float }
+pub extern data CGRect { origin: CGPoint, size: CGSize }
+pub extern "sdr_scale_rect" def scaleRect(r: CGRect, k: Float): CGRect =
+    CGRect {
+        origin: CGPoint { x: r.origin.x * k, y: r.origin.y * k },
+        size: CGSize { w: r.size.w * k, h: r.size.h * k },
+    }
+def main(): Void = ()
+EOF
+(cd "$TMP_DIR/t322_ios_abi" && SIDRA_TARGET_ARCH=x86_64 "$ABS_SIDRA_322" build --target ios -e -o "$TMP_DIR/t322_ios_proj.ll")
+(cd "$TMP_DIR/t322_ios_abi" && SIDRA_TARGET_ARCH=x86_64 "$ABS_SIDRA_322" --target ios -e src/main.sdr -o "$TMP_DIR/t322_ios_direct.ll")
+SIG_IOS_PROJ="$(grep '^define .*@sdr_scale_rect(' "$TMP_DIR/t322_ios_proj.ll")"
+SIG_IOS_DIRECT="$(grep '^define .*@sdr_scale_rect(' "$TMP_DIR/t322_ios_direct.ll")"
+assert_eq "astra_r2_ios_emit_ir_abi_parity" "$SIG_IOS_DIRECT" "$SIG_IOS_PROJ"
+case "$SIG_IOS_PROJ" in
+    *'define [4 x double] @sdr_scale_rect([4 x double]'*) ;;
+    *) echo "FAIL [astra_r2_ios_emit_ir_arm64]: expected arm64 HFA [4 x double], got: $SIG_IOS_PROJ" >&2; exit 1 ;;
+esac
+
+# 323. Core IR interpreter `sidra eval` auto-print & stateful `sidra repl`
+SCRIPT_HOME="$TMP_DIR/script_home"
+mkdir -p "$SCRIPT_HOME"
 OUT_EVAL_EXPR="$(HOME="$SCRIPT_HOME" "$SIDRA_BIN" eval '1 + 2')"
 if [ "$OUT_EVAL_EXPR" != "3" ]; then
     echo "FAIL [m2_eval_autoprint]: expected '3', got '$OUT_EVAL_EXPR'" >&2
@@ -6125,7 +6193,7 @@ LTM_OUT_1="$(
     SIDRA_HOME="$LTM_WORK/ghome" "$ABS_SIDRA_39" fetch >/dev/null &&
     grep -q "$LTM_SHA_PCT" sidra.lock &&
     grep -q 'raw_url' sidra.lock &&
-    SIDRA_HOME="$LTM_WORK/ghome" "$ABS_SIDRA_39" build --runtime "$ABS_RT_39" >/dev/null &&
+    SIDRA_HOME="$LTM_WORK/ghome" "$ABS_SIDRA_39" build --dev --runtime "$ABS_RT_39" >/dev/null &&
     "./build/ltm_app$EXE_EXT"
 )"
 if ! cmp -s "$LTM_WORK/app/sidra.toml.before" "$LTM_WORK/app/sidra.toml"; then
@@ -6146,7 +6214,7 @@ LTM_OUT_2="$(
     cd "$LTM_WORK/app" &&
     SIDRA_HOME="$LTM_WORK/ghome" "$ABS_SIDRA_39" fetch >/dev/null &&
     grep -q "$LTM_SHA_PCT" sidra.lock &&
-    SIDRA_HOME="$LTM_WORK/ghome" "$ABS_SIDRA_39" build --runtime "$ABS_RT_39" >/dev/null &&
+    SIDRA_HOME="$LTM_WORK/ghome" "$ABS_SIDRA_39" build --dev --runtime "$ABS_RT_39" >/dev/null &&
     "./build/ltm_app$EXE_EXT"
 )"
 if [ "$IS_WIN" = "0" ]; then chmod 644 "$LTM_WORK/app/sidra.toml"; fi
@@ -6192,7 +6260,7 @@ LTM_TRANS_OUT="$(
     rm -rf "$LTM_WORK/ghome/cache" &&
     SIDRA_HOME="$LTM_WORK/ghome" "$ABS_SIDRA_39" fetch >/dev/null &&
     grep -q "$LTM_SHA_PCT" sidra.lock &&
-    SIDRA_HOME="$LTM_WORK/ghome" "$ABS_SIDRA_39" build --runtime "$ABS_RT_39" >/dev/null &&
+    SIDRA_HOME="$LTM_WORK/ghome" "$ABS_SIDRA_39" build --dev --runtime "$ABS_RT_39" >/dev/null &&
     "./build/trans_app$EXE_EXT"
 )"
 assert_eq "pkg_legacy_transitive_litpct_two_fetches_stable" "708" "$LTM_TRANS_OUT"
@@ -6205,11 +6273,14 @@ LTM_CACHE_ONLY_OUT="$(
     cd "$LTM_WORK/app" &&
     SIDRA_HOME="$LTM_WORK/ghome" "$ABS_SIDRA_39" fetch >/dev/null &&
     grep -q "$LTM_SHA_PCT" sidra.lock &&
-    SIDRA_HOME="$LTM_WORK/ghome" "$ABS_SIDRA_39" build --runtime "$ABS_RT_39" >/dev/null &&
+    SIDRA_HOME="$LTM_WORK/ghome" "$ABS_SIDRA_39" build --dev --runtime "$ABS_RT_39" >/dev/null &&
     "./build/ltm_app$EXE_EXT"
 )"
 assert_eq "pkg_legacy_cache_only_litpct_ignores_space_sibling" "707" "$LTM_CACHE_ONLY_OUT"
 
+# 4131. Legacy unencoded sidra.toml migration: scoped raw_url & sidra.local.toml stability
+ABS_SIDRA_39="$(cd "$(dirname "$SIDRA_BIN")" && pwd)/$(basename "$SIDRA_BIN")"
+ABS_RT_39="$(cd "$(dirname "$SIDRA_RUNTIME")" && pwd)/$(basename "$SIDRA_RUNTIME")"
 # Fixture 4: After migrating legacy alias `literal` (`dep%20one` -> 101), adding the space repo
 # via `sidra add` under a new alias `spaced` (`dep one` -> 202) MUST NOT be hijacked by `raw_url`!
 SCP_WORK="$TMP_DIR/t39_scoped_raw_url"
@@ -6287,7 +6358,7 @@ SCP_OUT="$(
     SIDRA_HOME="$SCP_WORK/ghome" "$ABS_SIDRA_39" fetch >/dev/null &&
     grep -q "$SCP_SHA_LIT" sidra.lock &&
     grep -q "$SCP_SHA_SP" sidra.lock &&
-    SIDRA_HOME="$SCP_WORK/ghome" "$ABS_SIDRA_39" build --runtime "$ABS_RT_39" >/dev/null &&
+    SIDRA_HOME="$SCP_WORK/ghome" "$ABS_SIDRA_39" build --dev --runtime "$ABS_RT_39" >/dev/null &&
     "./build/scp_app$EXE_EXT"
 )"
 assert_eq "pkg_legacy_raw_url_scoped_no_hijack_new_add_spaced" "101|202" "$SCP_OUT"
@@ -6332,7 +6403,7 @@ SCP_DIRECT_OUT="$(
     SIDRA_HOME="$SCP_WORK/ghome_dir" "$ABS_SIDRA_39" fetch >/dev/null &&
     grep -q "$SCP_SHA_LIT" sidra.lock &&
     grep -q "$SCP_SHA_SP" sidra.lock &&
-    SIDRA_HOME="$SCP_WORK/ghome_dir" "$ABS_SIDRA_39" build --runtime "$ABS_RT_39" >/dev/null &&
+    SIDRA_HOME="$SCP_WORK/ghome_dir" "$ABS_SIDRA_39" build --dev --runtime "$ABS_RT_39" >/dev/null &&
     "./build/scp_app_direct$EXE_EXT"
 )"
 assert_eq "pkg_legacy_v1_direct_add_spaced_no_prior_fetch" "101|202" "$SCP_DIRECT_OUT"
@@ -6349,7 +6420,7 @@ SCP_UPSERT_OUT="$(
     SIDRA_HOME="$SCP_WORK/ghome" "$ABS_SIDRA_39" add "$SCP_WORK/dep one" --as literal --version 0.1.0 >/dev/null &&
     grep -q "$SCP_SHA_SP" sidra.lock &&
     SIDRA_HOME="$SCP_WORK/ghome" "$ABS_SIDRA_39" fetch >/dev/null &&
-    SIDRA_HOME="$SCP_WORK/ghome" "$ABS_SIDRA_39" build --runtime "$ABS_RT_39" >/dev/null &&
+    SIDRA_HOME="$SCP_WORK/ghome" "$ABS_SIDRA_39" build --dev --runtime "$ABS_RT_39" >/dev/null &&
     "./build/scp_app$EXE_EXT"
 )"
 assert_eq "pkg_legacy_add_upsert_replaces_migrated_alias" "202" "$SCP_UPSERT_OUT"
@@ -6394,7 +6465,7 @@ SCP_LOC_ADD_OUT="$(
     SIDRA_HOME="$SCP_WORK/ghome_loc" "$ABS_SIDRA_39" add "$SCP_WORK/dep one" --as spaced --version 0.1.0 >/dev/null &&
     SIDRA_HOME="$SCP_WORK/ghome_loc" "$ABS_SIDRA_39" fetch >/dev/null &&
     cmp -s sidra.lock.before sidra.lock &&
-    SIDRA_HOME="$SCP_WORK/ghome_loc" "$ABS_SIDRA_39" build --runtime "$ABS_RT_39" >/dev/null &&
+    SIDRA_HOME="$SCP_WORK/ghome_loc" "$ABS_SIDRA_39" build --dev --runtime "$ABS_RT_39" >/dev/null &&
     "./build/scp_app_local$EXE_EXT"
 )"
 assert_eq "pkg_legacy_local_toml_direct_add_spaced_stable" "101|202" "$SCP_LOC_ADD_OUT"
@@ -6409,11 +6480,14 @@ SCP_LOC_UPSERT_OUT="$(
     SIDRA_HOME="$SCP_WORK/ghome_loc" "$ABS_SIDRA_39" add "$SCP_WORK/dep one" --as literal --version 0.1.0 >/dev/null &&
     SIDRA_HOME="$SCP_WORK/ghome_loc" "$ABS_SIDRA_39" fetch >/dev/null &&
     cmp -s sidra.lock.before sidra.lock &&
-    SIDRA_HOME="$SCP_WORK/ghome_loc" "$ABS_SIDRA_39" build --runtime "$ABS_RT_39" >/dev/null &&
+    SIDRA_HOME="$SCP_WORK/ghome_loc" "$ABS_SIDRA_39" build --dev --runtime "$ABS_RT_39" >/dev/null &&
     "./build/scp_app_local$EXE_EXT"
 )"
 assert_eq "pkg_legacy_local_toml_upsert_replaces_alias_stable" "202" "$SCP_LOC_UPSERT_OUT"
 
+# 4132. POSIX literal-backslash bare repo & Win64 C ABI lowering
+ABS_SIDRA_39="$(cd "$(dirname "$SIDRA_BIN")" && pwd)/$(basename "$SIDRA_BIN")"
+ABS_RT_39="$(cd "$(dirname "$SIDRA_RUNTIME")" && pwd)/$(basename "$SIDRA_RUNTIME")"
 # POSIX filename with literal backslash (`dep\one`) must NOT be mangled by winSlashNorm
 if [ "$IS_WIN" = "0" ]; then
     BS_WORK="$TMP_DIR/t39_posix_bs"
@@ -6463,7 +6537,7 @@ EOF
         cd "$BS_WORK/app" &&
         SIDRA_HOME="$BS_WORK/ghome" "$ABS_SIDRA_39" fetch >/dev/null &&
         grep -q "$BS_SHA_A" sidra.lock &&
-        SIDRA_HOME="$BS_WORK/ghome" "$ABS_SIDRA_39" build --runtime "$ABS_RT_39" >/dev/null &&
+        SIDRA_HOME="$BS_WORK/ghome" "$ABS_SIDRA_39" build --dev --runtime "$ABS_RT_39" >/dev/null &&
         "./build/bs_app$EXE_EXT"
     )"
     assert_eq "pkg_posix_backslash_repo_v1_lock_pinned" "404" "$BS_OUT"
@@ -6537,7 +6611,7 @@ def main(): Void = {
     }
 }
 EOF
-"$SIDRA_BIN" --src-root src --pkg "parsec=$PARSEC_PKG_SRC" --pkg "json=$JSON_PKG_SRC" --pkg "toml=$TOML_PKG_SRC" --dep "json:parsec=parsec" --dep "toml:parsec=parsec" -o "$TMP_DIR/t39_win64_abi" "$TMP_DIR/t39_win64_abi.sdr"
+"$SIDRA_BIN" --dev --src-root src --pkg "parsec=$PARSEC_PKG_SRC" --pkg "json=$JSON_PKG_SRC" --pkg "toml=$TOML_PKG_SRC" --dep "json:parsec=parsec" --dep "toml:parsec=parsec" -o "$TMP_DIR/t39_win64_abi" "$TMP_DIR/t39_win64_abi.sdr"
 assert_eq "win64_c_abi_and_blocking_capture" "1|1|1|1|1|1" "$("$TMP_DIR/t39_win64_abi")"
 
 # 414. Blocking capture callee-saved register GC roots under -O2 across a blocking FFI call + major GC
@@ -9489,13 +9563,13 @@ def main(): Void = printLn(label())
 EOF
 ABS_SIDRA_T51="$(cd "$(dirname "$SIDRA_BIN")" && pwd)/$(basename "$SIDRA_BIN")"
 ABS_RT_T51="$(cd "$(dirname "$SIDRA_RUNTIME")" && pwd)/$(basename "$SIDRA_RUNTIME")"
-(cd "$TMP_DIR/t51_anc/scratch" && "$ABS_SIDRA_T51" --src-root . --runtime "$ABS_RT_T51" -o "$TMP_DIR/t51_sib$EXE_EXT" main.sdr)
+(cd "$TMP_DIR/t51_anc/scratch" && "$ABS_SIDRA_T51" --dev --src-root . --runtime "$ABS_RT_T51" -o "$TMP_DIR/t51_sib$EXE_EXT" main.sdr)
 assert_eq "cli_src_root_sibling_beats_ancestor_dep_native" "sibling" "$("$TMP_DIR/t51_sib$EXE_EXT")"
 if command -v node >/dev/null 2>&1; then
     (cd "$TMP_DIR/t51_anc/scratch" && "$ABS_SIDRA_T51" --target js --src-root . -o "$TMP_DIR/t51_sib.mjs" main.sdr)
     assert_eq "cli_src_root_sibling_beats_ancestor_dep_js" "sibling" "$(node "$TMP_DIR/t51_sib.mjs")"
 fi
-(cd "$TMP_DIR/t51_anc/scratch" && "$ABS_SIDRA_T51" --src-root "$TMP_DIR/t51_anc" --runtime "$ABS_RT_T51" -o "$TMP_DIR/t51_proj$EXE_EXT" main.sdr)
+(cd "$TMP_DIR/t51_anc/scratch" && "$ABS_SIDRA_T51" --dev --src-root "$TMP_DIR/t51_anc" --runtime "$ABS_RT_T51" -o "$TMP_DIR/t51_proj$EXE_EXT" main.sdr)
 assert_eq "cli_src_root_manifest_loads_dep_native" "dependency" "$("$TMP_DIR/t51_proj$EXE_EXT")"
 printf 'version = [\n' > "$TMP_DIR/t51_anc/sidra.lock"
 if (cd "$TMP_DIR/t51_anc/scratch" && "$ABS_SIDRA_T51" --src-root "$TMP_DIR/t51_anc" --runtime "$ABS_RT_T51" -o "$TMP_DIR/t51_badlock$EXE_EXT" main.sdr) >/dev/null 2>&1; then
@@ -9507,9 +9581,9 @@ case "$T51_BADLOCK_JSON" in
     *'"ok":false'*'TOML'*) ;;
     *) echo "FAIL [cli_src_root_bad_lock_check_json]: expected ok:false TOML error, got: $T51_BADLOCK_JSON" >&2; exit 1 ;;
 esac
-(cd "$TMP_DIR/t51_anc/scratch" && "$ABS_SIDRA_T51" --src-root . --runtime "$ABS_RT_T51" -o "$TMP_DIR/t51_sib_badlock$EXE_EXT" main.sdr)
+(cd "$TMP_DIR/t51_anc/scratch" && "$ABS_SIDRA_T51" --dev --src-root . --runtime "$ABS_RT_T51" -o "$TMP_DIR/t51_sib_badlock$EXE_EXT" main.sdr)
 assert_eq "cli_src_root_subdir_isolated_from_bad_lock" "sibling" "$("$TMP_DIR/t51_sib_badlock$EXE_EXT")"
-(cd "$TMP_DIR/t51_anc/scratch" && "$ABS_SIDRA_T51" --src-root "$TMP_DIR/t51_anc" --pkg "foo=$TMP_DIR/t51_anc/dep/src" --runtime "$ABS_RT_T51" -o "$TMP_DIR/t51_pkg_override$EXE_EXT" main.sdr)
+(cd "$TMP_DIR/t51_anc/scratch" && "$ABS_SIDRA_T51" --dev --src-root "$TMP_DIR/t51_anc" --pkg "foo=$TMP_DIR/t51_anc/dep/src" --runtime "$ABS_RT_T51" -o "$TMP_DIR/t51_pkg_override$EXE_EXT" main.sdr)
 assert_eq "cli_src_root_explicit_pkg_overrides_bad_lock" "dependency" "$("$TMP_DIR/t51_pkg_override$EXE_EXT")"
 rm -f "$TMP_DIR/t51_anc/sidra.lock"
 
@@ -9747,8 +9821,8 @@ if [ -f "./build/stage2.ll" ]; then
         echo "FAIL [stage2_portable_ir_no_arch_intrinsics]: found target-specific SIMD intrinsic declaration in build/stage2.ll!" >&2
         exit 1
     fi
+    PASS=$((PASS + 1))
 fi
-PASS=$((PASS + 1))
 
 "$SIDRA_BIN" -e -o "$TMP_DIR/owned_container.ll" tests/owned_container.sdr
 OWNED_IR="$(sed -n '/^define .*@scalarGrowth(/,/^}/p' "$TMP_DIR/owned_container.ll")"

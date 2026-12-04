@@ -890,19 +890,37 @@ with open(os.path.join(out_dir, "manifest.txt"), "w", encoding="utf-8") as mf:
         mf.write(f"{name} {'1' if is_nomain else '0'}\n")
 PY
 
-E2E_COUNT=0
-while read -r sdr_name is_nomain; do
-    sdr_path="$TMP_DIR/e2e_suite/$sdr_name"
-    sdrcore_path="$TMP_DIR/e2e_suite/${sdr_name}.sdrcore"
-    ll_path="$TMP_DIR/e2e_suite/${sdr_name}.ll"
-    if [ "$is_nomain" = "1" ]; then
-        "$SIDRA_BIN" --no-main --dump-core "$sdrcore_path" -e -o "$ll_path" "$sdr_path"
-    else
-        "$SIDRA_BIN" --dump-core "$sdrcore_path" -e -o "$ll_path" "$sdr_path"
-    fi
-    "$CHECKER_BIN" "$sdrcore_path" >/dev/null
-    E2E_COUNT=$((E2E_COUNT + 1))
-done < "$TMP_DIR/e2e_suite/manifest.txt"
+E2E_COUNT="$(python3 - "$SIDRA_BIN" "$CHECKER_BIN" "$TMP_DIR/e2e_suite" << 'PY'
+import concurrent.futures, os, subprocess, sys
+
+sidra_bin, checker_bin, suite_dir = sys.argv[1], sys.argv[2], sys.argv[3]
+jobs = []
+with open(os.path.join(suite_dir, "manifest.txt"), encoding="utf-8") as mf:
+    for line in mf:
+        parts = line.strip().split()
+        if len(parts) == 2:
+            jobs.append((parts[0], parts[1] == "1"))
+
+def check_one(item):
+    sdr_name, is_nomain = item
+    sdr_path = os.path.join(suite_dir, sdr_name)
+    sdrcore_path = os.path.join(suite_dir, f"{sdr_name}.sdrcore")
+    ll_path = os.path.join(suite_dir, f"{sdr_name}.ll")
+    cmd = [sidra_bin] + (["--no-main"] if is_nomain else []) + ["--dump-core", sdrcore_path, "-e", "-o", ll_path, sdr_path]
+    r1 = subprocess.run(cmd, capture_output=True, text=True)
+    if r1.returncode != 0:
+        raise RuntimeError(f"{sdr_name} compile failed:\n{r1.stdout}\n{r1.stderr}")
+    r2 = subprocess.run([checker_bin, sdrcore_path], capture_output=True, text=True)
+    if r2.returncode != 0:
+        raise RuntimeError(f"{sdr_name} sidra-check failed:\n{r2.stdout}\n{r2.stderr}")
+    return sdr_name
+
+workers = min(max(os.cpu_count() or 2, 2), 8)
+with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+    results = list(pool.map(check_one, jobs))
+print(len(results))
+PY
+)"
 echo "PASS [e2e_suite_translation_validation]: all $E2E_COUNT positive E2E language-surface programs verified by Lean 4 sidra-check"
 
 # 11. Full Self-Hosting Compiler Translation Validation:

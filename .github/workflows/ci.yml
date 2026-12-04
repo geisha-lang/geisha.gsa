@@ -24,7 +24,7 @@ jobs:
         run: |
           sudo rm -f /etc/apt/sources.list.d/microsoft*.list /etc/apt/sources.list.d/azure*.list
           sudo apt-get update
-          sudo apt-get install -y clang xz-utils
+          sudo apt-get install -y --no-install-recommends clang
 
       - name: Check Agent docs, bundles & language-change sync
         run: |
@@ -34,25 +34,44 @@ jobs:
             python3 scripts/check_agent_docs.py --diff "${{ github.event.pull_request.base.sha }}..${{ github.event.pull_request.head.sha }}"
           fi
 
-      - name: Cache Stage-0 bootstrap & runtimes
+      - name: Compute Stage-0 cache key
+        id: stage0-key
+        shell: bash
+        run: |
+          CC_TAG="$(python3 - <<'PY'
+          import hashlib, os, shutil, subprocess
+          cc = os.environ.get("CC", "clang")
+          path = shutil.which(cc) or cc
+          try:
+              ver = subprocess.check_output([cc, "--version"], stderr=subprocess.STDOUT, text=True).splitlines()[0]
+          except Exception:
+              ver = "unknown"
+          mk = "\n".join(
+              l.strip() for l in open("Makefile", encoding="utf-8")
+              if any(k in l for k in ("stage0.o", "STAGE0_OPT", "HOST_TARGET"))
+          )
+          payload = f"{path}|{ver}|{os.environ.get('STAGE0_OPT', '')}|{os.environ.get('HOST_TARGET', '')}|{mk}".encode()
+          print(hashlib.sha256(payload).hexdigest()[:12])
+          PY
+          )"
+          echo "cc_tag=$CC_TAG" >> "$GITHUB_OUTPUT"
+
+      - name: Cache Stage-0 object
         id: sidra0-cache
         uses: actions/cache@v4
         with:
-          path: |
-            build/stage0.ll
-            build/sidra0
-            build/libsidra_runtime.a
-          key: sidra0-linux-x86_64-${{ hashFiles('bootstrap/stage0.ll.xz', 'runtime/**', 'Makefile') }}
+          path: build/stage0.o
+          key: stage0-obj-v2-linux-x86_64-${{ steps.stage0-key.outputs.cc_tag }}-${{ hashFiles('bootstrap/stage0.ll.xz') }}
 
-      - name: Refresh cached Stage-0 timestamps
+      - name: Prepare Stage-0 IR timestamp on cache hit
         if: steps.sidra0-cache.outputs.cache-hit == 'true'
-        run: touch build/stage0.ll build/sidra0 build/libsidra_runtime.a 2>/dev/null || true
+        run: |
+          mkdir -p build
+          xz -dc bootstrap/stage0.ll.xz > build/stage0.ll
+          touch build/stage0.o
 
       - name: Build Stage-2 Sidra compiler
-        run: |
-          make runtime stage2
-          cp build/stage2.ll build/stage3.ll
-          cp build/sidra2 build/sidra3
+        run: make runtime stage2
 
       - name: Upload Stage-2 artifacts (linux-x86_64)
         uses: actions/upload-artifact@v4
@@ -61,9 +80,6 @@ jobs:
           retention-days: 1
           path: |
             build/sidra2
-            build/sidra3
-            build/stage2.ll
-            build/stage3.ll
             build/libsidra_runtime.a
 
   build-linux-arm64:
@@ -80,24 +96,51 @@ jobs:
         run: |
           sudo rm -f /etc/apt/sources.list.d/microsoft*.list /etc/apt/sources.list.d/azure*.list
           sudo apt-get update
-          sudo apt-get install -y clang xz-utils
+          sudo apt-get install -y --no-install-recommends clang
 
-      - name: Cache Stage-0 bootstrap & runtimes
+      - name: Compute Stage-0 cache key
+        id: stage0-key
+        shell: bash
+        run: |
+          CC_TAG="$(python3 - <<'PY'
+          import hashlib, os, shutil, subprocess
+          cc = os.environ.get("CC", "clang")
+          path = shutil.which(cc) or cc
+          try:
+              ver = subprocess.check_output([cc, "--version"], stderr=subprocess.STDOUT, text=True).splitlines()[0]
+          except Exception:
+              ver = "unknown"
+          mk = "\n".join(
+              l.strip() for l in open("Makefile", encoding="utf-8")
+              if any(k in l for k in ("stage0.o", "STAGE0_OPT", "HOST_TARGET"))
+          )
+          payload = f"{path}|{ver}|{os.environ.get('STAGE0_OPT', '')}|{os.environ.get('HOST_TARGET', '')}|{mk}".encode()
+          print(hashlib.sha256(payload).hexdigest()[:12])
+          PY
+          )"
+          echo "cc_tag=$CC_TAG" >> "$GITHUB_OUTPUT"
+
+      - name: Cache Stage-0 object
         id: sidra0-cache
         uses: actions/cache@v4
         with:
-          path: |
-            build/stage0.ll
-            build/sidra0
-            build/libsidra_runtime.a
-          key: sidra0-linux-arm64-${{ hashFiles('bootstrap/stage0.ll.xz', 'runtime/**', 'Makefile') }}
+          path: build/stage0.o
+          key: stage0-obj-v2-linux-arm64-${{ steps.stage0-key.outputs.cc_tag }}-${{ hashFiles('bootstrap/stage0.ll.xz') }}
 
-      - name: Refresh cached Stage-0 timestamps
+      - name: Prepare Stage-0 IR timestamp on cache hit
         if: steps.sidra0-cache.outputs.cache-hit == 'true'
-        run: touch build/stage0.ll build/sidra0 build/libsidra_runtime.a 2>/dev/null || true
+        run: |
+          mkdir -p build
+          xz -dc bootstrap/stage0.ll.xz > build/stage0.ll
+          touch build/stage0.o
 
       - name: Self-hosting bootstrap & Stage-3 fixed-point check
-        run: make runtime bootstrap
+        run: |
+          make runtime bootstrap
+          if grep -q '^declare .*@llvm\.aarch64\.\|^declare .*@llvm\.x86\.' ./build/stage2.ll; then
+            echo "FAIL [stage2_portable_ir_no_arch_intrinsics]: found target-specific SIMD intrinsic declaration in build/stage2.ll!" >&2
+            exit 1
+          fi
 
       - name: Upload Stage-2 artifacts (linux-arm64)
         uses: actions/upload-artifact@v4
@@ -106,9 +149,6 @@ jobs:
           retention-days: 1
           path: |
             build/sidra2
-            build/sidra3
-            build/stage2.ll
-            build/stage3.ll
             build/libsidra_runtime.a
 
   test-linux-x86_64:
@@ -126,7 +166,7 @@ jobs:
         run: |
           sudo rm -f /etc/apt/sources.list.d/microsoft*.list /etc/apt/sources.list.d/azure*.list
           sudo apt-get update
-          sudo apt-get install -y clang xz-utils
+          sudo apt-get install -y --no-install-recommends clang
 
       - name: Set up Node.js (for JS & WasmGC E2E test suite)
         uses: actions/setup-node@v4
@@ -140,7 +180,7 @@ jobs:
           path: build
 
       - name: Prepare downloaded compiler binaries
-        run: chmod +x build/sidra2 build/sidra3
+        run: chmod +x build/sidra2
 
       - name: Run full end-to-end language, GC, WasmGC/JS & package manager tests
         env:
@@ -178,7 +218,7 @@ jobs:
         run: |
           sudo rm -f /etc/apt/sources.list.d/microsoft*.list /etc/apt/sources.list.d/azure*.list
           sudo apt-get update
-          sudo apt-get install -y clang xz-utils
+          sudo apt-get install -y --no-install-recommends clang
 
       - name: Set up Node.js (for JS & WasmGC E2E test suite)
         uses: actions/setup-node@v4
@@ -192,7 +232,7 @@ jobs:
           path: build
 
       - name: Prepare downloaded compiler binaries
-        run: chmod +x build/sidra2 build/sidra3
+        run: chmod +x build/sidra2
 
       - name: Run full end-to-end language, GC, WasmGC/JS & package manager tests
         env:
@@ -284,30 +324,45 @@ jobs:
             "$PYTHON" scripts/check_agent_docs.py --diff "${{ github.event.pull_request.base.sha }}..${{ github.event.pull_request.head.sha }}"
           fi
 
-      - name: Cache Stage-0 bootstrap & runtimes
+      - name: Compute Stage-0 cache key
+        id: stage0-key
+        shell: bash
+        run: |
+          PYTHON="$(command -v python3 >/dev/null 2>&1 && echo python3 || echo python)"
+          CC_TAG="$("$PYTHON" - <<'PY'
+          import hashlib, os, shutil, subprocess
+          cc = os.environ.get("CC", "clang")
+          path = shutil.which(cc) or cc
+          try:
+              ver = subprocess.check_output([cc, "--version"], stderr=subprocess.STDOUT, text=True).splitlines()[0]
+          except Exception:
+              ver = "unknown"
+          mk = "\n".join(
+              l.strip() for l in open("Makefile", encoding="utf-8")
+              if any(k in l for k in ("stage0.o", "STAGE0_OPT", "HOST_TARGET"))
+          )
+          payload = f"{path}|{ver}|{os.environ.get('STAGE0_OPT', '')}|{os.environ.get('HOST_TARGET', '')}|{mk}".encode()
+          print(hashlib.sha256(payload).hexdigest()[:12])
+          PY
+          )"
+          echo "cc_tag=$CC_TAG" >> "$GITHUB_OUTPUT"
+
+      - name: Cache Stage-0 object
         id: sidra0-cache
         uses: actions/cache@v4
         with:
-          path: |
-            build/stage0.ll
-            build/sidra0
-            build/sidra0.exe
-            build/libsidra_runtime.a
-          key: sidra0-${{ matrix.label }}-${{ hashFiles('bootstrap/stage0.ll.xz', 'runtime/**', 'Makefile') }}
+          path: build/stage0.o
+          key: stage0-obj-v2-${{ matrix.label }}-${{ steps.stage0-key.outputs.cc_tag }}-${{ hashFiles('bootstrap/stage0.ll.xz') }}
 
-      - name: Refresh cached Stage-0 timestamps
+      - name: Prepare Stage-0 IR timestamp on cache hit
         if: steps.sidra0-cache.outputs.cache-hit == 'true'
-        run: touch build/stage0.ll build/sidra0* build/libsidra_runtime.a 2>/dev/null || true
+        run: |
+          mkdir -p build
+          xz -dc bootstrap/stage0.ll.xz > build/stage0.ll
+          touch build/stage0.o
 
       - name: Self-hosting bootstrap
-        run: |
-          make runtime stage2
-          cp build/stage2.ll build/stage3.ll
-          if [ "${{ runner.os }}" = "Windows" ]; then
-            cp build/sidra2.exe build/sidra3.exe
-          else
-            cp build/sidra2 build/sidra3
-          fi
+        run: make runtime stage2
 
       - name: Run full end-to-end language, GC, WasmGC/JS & package manager tests
         env:
@@ -348,7 +403,7 @@ jobs:
         run: |
           sudo rm -f /etc/apt/sources.list.d/microsoft*.list /etc/apt/sources.list.d/azure*.list
           sudo apt-get update
-          sudo apt-get install -y clang xz-utils curl python3 z3
+          sudo apt-get install -y --no-install-recommends clang z3
 
       - name: Cache Lean 4 / Lake build artifacts
         uses: actions/cache@v4
@@ -375,7 +430,7 @@ jobs:
           path: build
 
       - name: Prepare downloaded compiler binaries
-        run: chmod +x build/sidra2 build/sidra3
+        run: chmod +x build/sidra2
 
       - name: Verify zero sorry/custom axioms & run Core Sidra translation validation
         run: |
@@ -411,7 +466,7 @@ jobs:
         run: |
           sudo rm -f /etc/apt/sources.list.d/microsoft*.list /etc/apt/sources.list.d/azure*.list
           sudo apt-get update
-          sudo apt-get install -y clang xz-utils python3 curl unzip
+          sudo apt-get install -y --no-install-recommends clang
           Z3_VER="5.3.3"
           Z3_DIR="z3-${Z3_VER}-arm64-glibc-2.38"
           curl -fsSL "https://github.com/Z3Prover/z3/releases/download/z3-${Z3_VER}/${Z3_DIR}.zip" -o /tmp/z3.zip
@@ -431,7 +486,7 @@ jobs:
           path: build
 
       - name: Prepare downloaded compiler binaries
-        run: chmod +x build/sidra2 build/sidra3
+        run: chmod +x build/sidra2
 
       - name: Run Contracts & SMT Static Verifier suite
         run: python3 tests/test_verify.py build/sidra2
@@ -448,7 +503,7 @@ jobs:
         run: |
           sudo rm -f /etc/apt/sources.list.d/microsoft*.list /etc/apt/sources.list.d/azure*.list
           sudo apt-get update
-          sudo apt-get install -y clang xz-utils
+          sudo apt-get install -y --no-install-recommends clang
 
       - name: Download Stage-2 artifacts (linux-x86_64)
         uses: actions/download-artifact@v4
@@ -457,7 +512,7 @@ jobs:
           path: build
 
       - name: Prepare downloaded compiler binaries
-        run: chmod +x build/sidra2 build/sidra3
+        run: chmod +x build/sidra2
 
       - name: Run ASan + UBSan & TSan runtime + generated-IR stress suites
         run: CC=clang SIDRA_BIN=./build/sidra2 sh tests/run_sanitizers.sh

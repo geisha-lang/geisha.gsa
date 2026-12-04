@@ -525,9 +525,21 @@ def nativeEnvPrefix(): String =
 def nativeEnvVars(): List (String, String) =
     if (hostOs() == "macos") [("MACOSX_DEPLOYMENT_TARGET", "14.0")] else Nil
 
+def resolveNativeTargetArch(): String =
+    if (hostOs() == "macos") {
+        match getEnv("SIDRA_TARGET_ARCH") {
+            Some(a) if (a == "arm64" || a == "x86_64") -> a,
+            _ -> hostArch(),
+        }
+    } else hostArch()
+
+def resolveTargetArch(target: String): String =
+    if (target == "ios" || target == "ios-sim" || target == "ios-app" || target == "ios-sim-app") "arm64"
+    else resolveNativeTargetArch()
+
 def nativeTargetArgs(): List String =
     if (hostOs() == "macos") {
-        let arch = hostArch();
+        let arch = resolveNativeTargetArch();
         if (arch == "arm64" || arch == "x86_64") ["-target", arch + "-apple-macosx14.0"] else Nil
     } else Nil
 
@@ -630,7 +642,7 @@ def compileLoadedDefsToIr(
     bootSymOpt: Option String
 ): Result String String =
     compileLoadedDefsToIrForArchDebug(
-        rawDefs, dumpCoreOpt, hostArch(), exports, noMain, bootSymOpt, false
+        rawDefs, dumpCoreOpt, resolveNativeTargetArch(), exports, noMain, bootSymOpt, false
     )
 
 def mergeUniqueSrcRoots(base: List String, extra: List String): List String =
@@ -755,7 +767,7 @@ def compileWithPkgSpecsToIrDebug(
 ): Result String String =
     compileWithPkgSpecsToIrForArchDebug(
         entryFile, useProjectLoader, rootSpec, extSpecs, libPaths, dumpCoreOpt,
-        hostArch(), exports, noMain, bootSymOpt, debugInfo
+        resolveNativeTargetArch(), exports, noMain, bootSymOpt, debugInfo
     )
 
 def checkLoadedDefs(rawDefs: List ast.Def): Result Void String =
@@ -1025,31 +1037,36 @@ def emitNativeExecutableFromIrDebug(
             let depPath = absPath(outBin + ".unit" + intToStr(@uIdx) + ".tmp.d");
             uIdx <- @uIdx + 1;
             let uCompBin = resolveCompilerBin(if (strLen(u.nuCompiler) > 0) u.nuCompiler else resolveNativeCc());
-            let compBase = pathBasename(uCompBin);
-            let supportsMd =
-                strStartsWith(compBase, "clang") || strStartsWith(compBase, "gcc")
-                || strStartsWith(compBase, "g++") || compBase == "cc" || compBase == "c++";
-            let uArgs =
-                if (supportsMd) concatArgLists([u.nuFlags, ["-MD", "-MF", depPath, "-c", srcPath, "-o", objPath]])
-                else concatArgLists([u.nuFlags, ["-c", srcPath, "-o", objPath]]);
-            let rcu = runHostProcCwd(uCompBin, uArgs, envVars, @gNativeCompileCwd);
-            if (rcu != 0) {
-                let _ = removeFile(depPath);
-                Some("Native compiler '" + uCompBin + "' failed on '" + srcPath + "'")
-            } else {
-                gLastNativeDepPaths <- addUniqueStr(@gLastNativeDepPaths, srcPath);
-                if (supportsMd && fileExists(depPath)) {
-                    match readFile(depPath) {
-                        Ok(dc) -> forEach(parseMakeDepfile(dc), dp -> {
-                            let dpAbs = resolveUnderNativeCwd(dp);
-                            if (fileExists(dpAbs)) { gLastNativeDepPaths <- addUniqueStr(@gLastNativeDepPaths, dpAbs) }
-                        }),
-                        Err(_) -> (),
+            match resolveExtraUnitFlags(uCompBin, u.nuFlags, targetArgs) {
+                Err(e) -> Some(e),
+                Ok(effUFlags) -> {
+                    let compBase = pathBasename(uCompBin);
+                    let supportsMd =
+                        strStartsWith(compBase, "clang") || strStartsWith(compBase, "gcc")
+                        || strStartsWith(compBase, "g++") || compBase == "cc" || compBase == "c++";
+                    let uArgs =
+                        if (supportsMd) concatArgLists([effUFlags, ["-MD", "-MF", depPath, "-c", srcPath, "-o", objPath]])
+                        else concatArgLists([effUFlags, ["-c", srcPath, "-o", objPath]]);
+                    let rcu = runHostProcCwd(uCompBin, uArgs, envVars, @gNativeCompileCwd);
+                    if (rcu != 0) {
+                        let _ = removeFile(depPath);
+                        Some("Native compiler '" + uCompBin + "' failed on '" + srcPath + "'")
+                    } else {
+                        gLastNativeDepPaths <- addUniqueStr(@gLastNativeDepPaths, srcPath);
+                        if (supportsMd && fileExists(depPath)) {
+                            match readFile(depPath) {
+                                Ok(dc) -> forEach(parseMakeDepfile(dc), dp -> {
+                                    let dpAbs = resolveUnderNativeCwd(dp);
+                                    if (fileExists(dpAbs)) { gLastNativeDepPaths <- addUniqueStr(@gLastNativeDepPaths, dpAbs) }
+                                }),
+                                Err(_) -> (),
+                            }
+                        };
+                        let _ = removeFile(depPath);
+                        extraObjs <- listAppend(@extraObjs, [objPath]);
+                        None
                     }
-                };
-                let _ = removeFile(depPath);
-                extraObjs <- listAppend(@extraObjs, [objPath]);
-                None
+                },
             }
         })
     );
@@ -1677,7 +1694,7 @@ def prepareAppleBundleLayout(
 
         let rtTarget = if (isMacos) "native" else if (isIosSim) "ios-sim" else "ios";
         let rtArchive = resolveRuntimeArchiveForTarget(rtTarget, rtOverrideOpt)?;
-        let hostArchStr = hostArch();
+        let hostArchStr = resolveNativeTargetArch();
         let compilePrefix =
             if (isMacos) {
                 "MACOSX_DEPLOYMENT_TARGET=" + minOs + " " + shellQuote(resolveNativeCc())
@@ -1861,13 +1878,61 @@ def effectiveCacheDir(cacheDirOpt: Option String): String =
         None -> defaultGlobalCacheDir(),
     }
 
-def compilerSupportsDepfile(compiler: String): Bool = {
+def compilerBaseNoExe(compiler: String): String = {
     let b0 = pathBasename(compiler);
-    let b = if (strEndsWith(b0, ".exe") || strEndsWith(b0, ".EXE")) strSlice(b0, 0, strLen(b0) - 4) else b0;
+    if (strEndsWith(b0, ".exe") || strEndsWith(b0, ".EXE")) strSlice(b0, 0, strLen(b0) - 4) else b0
+}
+
+def compilerSupportsDepfile(compiler: String): Bool = {
+    let b = compilerBaseNoExe(compiler);
     b == "clang" || b == "clang++" || b == "gcc" || b == "g++" || b == "cc" || b == "c++"
     || strStartsWith(b, "clang-") || strStartsWith(b, "clang++-")
     || strStartsWith(b, "gcc-") || strStartsWith(b, "g++-")
 }
+
+def compilerSupportsAppleTarget(compiler: String): Bool = {
+    let b = compilerBaseNoExe(compiler);
+    if (
+        b == "clang" || b == "clang++" || b == "cc" || b == "c++" || b == "swiftc"
+        || strStartsWith(b, "clang-") || strStartsWith(b, "clang++-")
+    ) {
+        true
+    } else if (hostOs() == "macos" && (b == "gcc" || b == "g++" || strStartsWith(b, "gcc-") || strStartsWith(b, "g++-"))) {
+        match procRun(command(compiler, ["--version"])) {
+            Ok(res) -> match res.status {
+                Exited(0) ->
+                    strContains(res.stdout, "Apple clang") || strContains(res.stdout, "clang version")
+                    || strContains(res.stderr, "Apple clang") || strContains(res.stderr, "clang version"),
+                _ -> false,
+            },
+            Err(_) -> false,
+        }
+    } else false
+}
+
+def flagsHaveExplicitTarget(flags: List String): Bool =
+    any(flags, f ->
+        f == "-target" || f == "--target" || strStartsWith(f, "-target=") || strStartsWith(f, "--target=") || f == "-arch"
+    )
+
+def resolveExtraUnitFlags(compilerBin: String, uFlags: List String, targetArgs: List String): Result (List String) String =
+    match targetArgs {
+        Nil -> Ok(uFlags),
+        _ ->
+            if (flagsHaveExplicitTarget(uFlags)) {
+                Ok(uFlags)
+            } else if (compilerSupportsAppleTarget(compilerBin)) {
+                Ok(listAppend(targetArgs, uFlags))
+            } else if (resolveNativeTargetArch() != hostArch()) {
+                Err(
+                    "SIDRA_TARGET_ARCH=" + resolveNativeTargetArch()
+                    + " cross-arch compilation does not support native unit compiler '" + compilerBin
+                    + "' (pass explicit target flags via c_flags/flags if supported)"
+                )
+            } else {
+                Ok(uFlags)
+            },
+    }
 
 def findDepColonIndex(s: String): Int = {
     let n = strLen(s);
@@ -2024,7 +2089,7 @@ def makeCompileIrJob(
     } else {
         let ccBin = resolveNativeCcBin();
         let isMac = hostOs() == "macos";
-        let hostArchStr = hostArch();
+        let hostArchStr = resolveNativeTargetArch();
         let hasSpace = match strIndexOfByte(ccBin, 32, 0) { Some(_) -> true, None -> false };
         let macEnv = if (isMac) [("MACOSX_DEPLOYMENT_TARGET", minOs)] else Nil;
         if (hasSpace && !fileExists(ccBin) && hostOs() != "windows") {
@@ -2120,7 +2185,7 @@ def compileCgusToCachedObjs(
     let cguDir = pathJoin(cacheDir, "cgu");
     mkdirAll(cguDir)?;
     let ccBin = resolveNativeCcBin();
-    let ccFp = ccBin + "|" + fileIdentityOrEmpty(ccBin) + "|" + hostOs() + "|" + hostArch();
+    let ccFp = ccBin + "|" + fileIdentityOrEmpty(ccBin) + "|" + hostOs() + "|" + resolveNativeTargetArch();
     let voptTag = if (@gVerifiedOpt) "1" else "0";
     let keyPrefix = "cgu-v6|" + target + "|O" + optLevel + "|dbg" + (if (optDebug) "1" else "0") + "|contracts:" + @gContractMode + "|vopt:" + voptTag + "|" + minOs + "|" + (if (isExt) "ext" else "app") + "|" + ccFp + "\n";
     let pidStr = intToStr(currentPid());
@@ -2282,7 +2347,10 @@ def compileTargetNativeSourcesCached(
         Some(e) -> Some(e),
         None -> findMap(tc.tcExtraUnits, (u: NativeUnit) -> {
             let uCompBin = resolveCompilerBin(if (strLen(u.nuCompiler) > 0) u.nuCompiler else resolveNativeCc());
-            findMap(u.nuSources, srcPath -> compileOne(uCompBin, u.nuFlags, srcPath))
+            match resolveExtraUnitFlags(uCompBin, u.nuFlags, targetFlags) {
+                Err(e) -> Some(e),
+                Ok(effUFlags) -> findMap(u.nuSources, srcPath -> compileOne(uCompBin, effUFlags, srcPath)),
+            }
         }),
     };
     match errOpt {
@@ -2430,6 +2498,7 @@ def makeCompileCallbacks(debugInfo: Bool, optLevel: String, singleCgu: Bool, noC
             sha256Hex(
                 "proj-native-v5|" + scriptCompilerFingerprint(rtArchive)
                 + "|" + resolveNativeCcBin() + "|" + fileIdentityOrEmpty(resolveNativeCcBin())
+                + "|" + resolveNativeTargetArch()
                 + "|O" + effOpt
                 + "|dbg" + (if (debugInfo) "1" else "0")
                 + "|contracts:" + @gContractMode + "|vopt:" + (if (@gVerifiedOpt) "1" else "0")
@@ -2455,7 +2524,7 @@ def makeCompileCallbacks(debugInfo: Bool, optLevel: String, singleCgu: Bool, noC
             diagReset();
             let cgus = compileWithPkgSpecsToCgusForArchDebug(
                 entryFile, true, rootSpec, extSpecs, Nil, dumpCoreOpt,
-                hostArch(), tc.tcExports, tc.tcOwnsMain, tc.tcBootSymbol, debugInfo, effOpt != "0", singleCgu
+                resolveNativeTargetArch(), tc.tcExports, tc.tcOwnsMain, tc.tcBootSymbol, debugInfo, effOpt != "0", singleCgu
             )?;
             let (natCacheable, natDepPaths) = emitNativeExecutableFromCgus(cgus, outBin, tc, rtOpt, cacheDir, effOpt, debugInfo, noCache)?;
             if (!noCache && natCacheable && match dumpCoreOpt { None -> true, Some(_) -> false }) {
@@ -2507,7 +2576,7 @@ def makeCompileCallbacks(debugInfo: Bool, optLevel: String, singleCgu: Bool, noC
     cbCompileAppleBundle: (target, entryFile, rootSpec, extSpecs, tc, ab, pkgName, pkgVersion, outOpt, dumpCoreOpt, rtOpt, cacheDirOpt) -> {
         diagReset();
         let noMainFlag = tc.tcOwnsMain || (target != "macos-app" && ab.abIsExtension);
-        let arch = if (target == "macos-app") hostArch() else "arm64";
+        let arch = resolveTargetArch(target);
         let effOpt = match tc.tcOptLevel { Some(lvl) -> lvl, None -> optLevel };
         let cgus = compileWithPkgSpecsToCgusForArchDebug(
             entryFile, true, rootSpec, extSpecs, Nil, dumpCoreOpt,
@@ -2517,7 +2586,7 @@ def makeCompileCallbacks(debugInfo: Bool, optLevel: String, singleCgu: Bool, noC
     },
     cbCompileTargetArchive: (target, entryFile, rootSpec, extSpecs, tc, outArc, dumpCoreOpt, rtOpt) -> {
         diagReset();
-        let arch = if (target == "ios" || target == "ios-sim") "arm64" else hostArch();
+        let arch = resolveTargetArch(target);
         let effLvl = match tc.tcOptLevel { Some(lvl) -> lvl, None -> optLevel };
         let llText = withDriverOptLevel(effLvl, () ->
             compileWithPkgSpecsToIrForArchDebug(
@@ -2527,14 +2596,15 @@ def makeCompileCallbacks(debugInfo: Bool, optLevel: String, singleCgu: Bool, noC
         )?;
         emitStaticLibFromIrOpt(llText, outArc, target, rtOpt, " -O" + effLvl)
     },
-    cbEmitIr: (entryFile, rootSpec, extSpecs, tc, outOpt, dumpCoreOpt) -> {
+    cbEmitIr: (target, entryFile, rootSpec, extSpecs, tc, outOpt, dumpCoreOpt) -> {
         diagReset();
         let effLvl = match tc.tcOptLevel { Some(lvl) -> lvl, None -> optLevel };
+        let arch = resolveTargetArch(target);
         let llText = withDriverOptLevel(effLvl, () ->
-            withPortableSimd(true, () ->
-                compileWithPkgSpecsToIrDebug(
+            withPortableSimd(target != "ios" && target != "ios-sim", () ->
+                compileWithPkgSpecsToIrForArchDebug(
                     entryFile, true, rootSpec, extSpecs, Nil, dumpCoreOpt,
-                    tc.tcExports, tc.tcOwnsMain, tc.tcBootSymbol, debugInfo
+                    arch, tc.tcExports, tc.tcOwnsMain, tc.tcBootSymbol, debugInfo
                 )
             )
         )?;
@@ -2592,6 +2662,7 @@ def scriptCompilerFingerprint(rtArchive: String): String = {
     + "|libpath=" + envOrEmpty("LIBRARY_PATH")
     + "|sdk=" + envOrEmpty("SDKROOT")
     + "|macos=" + envOrEmpty("MACOSX_DEPLOYMENT_TARGET")
+    + "|arch=" + resolveNativeTargetArch()
 }
 
 def formatProjectOutStamp(projKey: String, outBin: String): String =
@@ -3387,7 +3458,11 @@ def scriptTargetCfgFingerprint(tc: TargetCfg, ppExtraFlags: List String): String
         bytesPushStr(b, "U:" + u.nuCompiler + "|" + uCompBin + "|" + uCompSz + "|" + uCompMt + "|" + uCompId + "|" + uCompHash + "|" + strJoin(u.nuFlags, " ") + "\n");
         let (expUFlags, uRspOk) = expandResponseFlags(u.nuFlags, b, 0);
         if (!uRspOk) bytesPushStr(b, "UF_UNVERIFIED:" + intToStr(nowMs()) + "\n");
-        forEach(u.nuSources, p -> fingerprintCSourceViaPreprocessor(uCompBin, expUFlags, p, b))
+        let ppUFlags = match resolveExtraUnitFlags(uCompBin, expUFlags, nativeTargetArgs()) {
+            Ok(fs) -> fs,
+            Err(_) -> expUFlags,
+        };
+        forEach(u.nuSources, p -> fingerprintCSourceViaPreprocessor(uCompBin, ppUFlags, p, b))
     });
     bytesPushStr(b, "CF:" + strJoin(tc.tcCFlags, " ") + "\n");
     bytesPushStr(b, "LF:" + strJoin(tc.tcLinkFlags, " ") + "\n");
@@ -3822,7 +3897,7 @@ def runInlineSource(
     let prep = prepareScriptCache(".", Some("."), "eval-v3", ":", "e_", virtName, code, opts, optLevel)?;
     runCachedPreparedScript(prep, virtName, appArgs, opts, optLevel, false, () -> {
         let rawDefs = loadSingleSourceProgramWithPkgsNamed(virtName, code, prep.scRootSpec, prep.scExtSpecs, opts.optLibPaths)?;
-        compileLoadedDefsToIrForArchDebug(rawDefs, None, hostArch(), Nil, false, None, opts.optDebug)
+        compileLoadedDefsToIrForArchDebug(rawDefs, None, resolveNativeTargetArch(), Nil, false, None, opts.optDebug)
     })
 }
 
@@ -4398,9 +4473,7 @@ def runDriver(): Result Int String = {
                             Ok(0)
                         }
                     } else {
-                        let arch =
-                            if (opts.optTarget == "ios" || opts.optTarget == "ios-sim" || opts.optTarget == "ios-app" || opts.optTarget == "ios-sim-app") "arm64"
-                            else hostArch();
+                        let arch = resolveTargetArch(opts.optTarget);
                         if (opts.optEmitIr) {
                             let llText = withPortableSimd(opts.optTarget != "ios" && opts.optTarget != "ios-sim", () -> compileIr(arch))?;
                             match opts.optOutPath {
