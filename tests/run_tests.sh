@@ -2463,14 +2463,18 @@ data Leaf a (Int)
 instance Weight (Leaf B7) { def weight(_) = "leaf" }
 data Hold a (Leaf a)
 instance Weight (Hold B7)
+data Wrap a (a)
+instance (Weight a) => Weight (Wrap a)
+data Total (Wrap (Wrap (Leaf B7))) : Weight
 def main(): Void = {
     let t: Ticket B7 = Ticket { code: 7 };
     let h: Hold B7 = Hold(Leaf(7));
-    printLn(weight(t) + "|" + weight(h))
+    let tot = Total(Wrap(Wrap(Leaf(7))));
+    printLn(weight(t) + "|" + weight(h) + "|" + weight(tot))
 }
 EOF
 "$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/t30b_large_phantom$EXE_EXT" "$TMP_DIR/t30b_large_phantom.sdr"
-assert_eq "generic_large_phantom_ok" "seven|leaf" "$("$TMP_DIR/t30b_large_phantom$EXE_EXT")"
+assert_eq "generic_large_phantom_ok" "seven|leaf|leaf" "$("$TMP_DIR/t30b_large_phantom$EXE_EXT")"
 
 cat > "$TMP_DIR/t30b_rep_spec_hint.sdr" << 'EOF'
 use std.generic.Field
