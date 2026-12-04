@@ -52,7 +52,7 @@ pub use codegen.wasmgc.types.{
     sleb64Done, sleb64Next, sleb64Byte, sleb64Len
 }
 pub use codegen.wasmgc.glue.{ emitProgramWasmGcGlue, emitProgramWasmGcDts }
-use codegen.wasmgc.types.{emitUleb, emitSleb, emitSleb64, emitF32Le, emitF64Le, emitWasmName, emitSection, WgcValType, WTI32, WTI64, WTF64, WTAny, WTRefNull, emitValType, emitTypeDef, emitDefaultVal, WALEnumI31, WALSingleStruct, WALMultiAdt, MkWgcGlobal, MkWgcExport, WgcModule, newWgcModule, setWgcErr, internFuncType, internArrayType, internTupleType, internClsTypes, internClsEnvType, resolveAdtLayout, mapSidraTypesToWgc, sidraTypeToWgc, sidraRetToWgc, emitBlockType, registerRefFunc, allocDefinedFn, setDefinedFnBody, internStringLit, addHostImport, WgcFnCtx, MkWgcFnCtx, fcAllocLocal, lookupLocalWgc, findVariantTypeIdx, WgcEmitHooks, emitHookVal, emitHookDiscard, emitHookArgs, emitGet, emitSet, emitCall, emitI32Const, emitStructNew, emitStructGet, emitStructSet, emitRefCast, emitArrayNewDefault, emitArrayGet, wgcBuiltinRuntimeExtKind, isForbiddenWgcUserExternLink, resolveUserExternSigWgc, registerArrInterop, collectWgcReachable}
+use codegen.wasmgc.types.{emitUleb, emitSleb, emitSleb64, emitF32Le, emitF64Le, emitWasmName, emitSection, WgcValType, WTI32, WTI64, WTF64, WTAny, WTRefNull, emitValType, emitTypeDef, emitDefaultVal, WALEnumI31, WALSingleStruct, WALMultiAdt, MkWgcGlobal, MkWgcExport, WgcModule, newWgcModule, setWgcErr, internFuncType, internArrayType, internTupleType, internClsTypes, internClsEnvType, resolveAdtLayout, mapSidraTypesToWgc, sidraTypeToWgc, sidraRetToWgc, emitBlockType, registerRefFunc, allocDefinedFn, setDefinedFnBody, internStringLit, addHostImport, WgcFnCtx, MkWgcFnCtx, fcAllocLocal, lookupLocalWgc, findVariantTypeIdx, WgcEmitHooks, emitHookVal, emitHookDiscard, emitHookArgs, emitGet, emitSet, emitTee, emitCall, emitI32Const, emitStructNew, emitStructGet, emitStructSet, emitRefCast, emitArrayNewDefault, emitArrayGet, wgcBuiltinRuntimeExtKind, isForbiddenWgcUserExternLink, resolveUserExternSigWgc, registerArrInterop, collectWgcReachable}
 use codegen.wasmgc.runtime.{wrapSimpleBody, getOrCreateHelper, getOrCreateTopFnThunk}
 use codegen.wasmgc.ops.{tryEmitBuiltinWgc, emitExternCallWgc}
 use codegen.wasmgc.glue.{typeUsesString, isReservedWgcExportName}
@@ -785,15 +785,52 @@ def wrapExportWithInit(wm: WgcModule, fnName: String, fi: Int, initIdxOpt: Optio
             },
     }
 
-def exportSimpleFn(wm: WgcModule, name: String, params: List WgcValType, rets: List WgcValType, emitBody: Bytes -> Void): Void = {
+def exportSimpleFnWithLocals(
+    wm: WgcModule,
+    name: String,
+    params: List WgcValType,
+    rets: List WgcValType,
+    extraLocals: List (Int, WgcValType),
+    emitBody: Bytes -> Void
+): Int = {
     let fnIdx = allocDefinedFn(wm, internFuncType(wm, params, rets));
     let c = bytesNew();
     emitBody(c);
-    setDefinedFnBody(wm, fnIdx, wrapSimpleBody(Nil, c));
-    vecPush(wm.wmExports, MkWgcExport { expName: name, expFuncIdx: fnIdx })
+    setDefinedFnBody(wm, fnIdx, wrapSimpleBody(extraLocals, c));
+    vecPush(wm.wmExports, MkWgcExport { expName: name, expFuncIdx: fnIdx });
+    fnIdx
 }
 
-def emitStrInteropExports(wm: WgcModule): Void = {
+def exportSimpleFn(wm: WgcModule, name: String, params: List WgcValType, rets: List WgcValType, emitBody: Bytes -> Void): Void = {
+    let _ = exportSimpleFnWithLocals(wm, name, params, rets, Nil, emitBody);
+    ()
+}
+
+def emitMemEnsureExport(wm: WgcModule): Int =
+    // __sidra_mem_ensure(neededBytes: i32) -> void
+    // Locals: 0=neededBytes, 1=needPages, 2=curPages
+    exportSimpleFnWithLocals(wm, "__sidra_mem_ensure", [WTI32], Nil, [(2, WTI32)], c -> {
+        // if (neededBytes <= 0) return
+        emitGet(c, 0); emitI32Const(c, 0); bytesPushByte(c, 0x4C);
+        bytesPushByte(c, 0x04); bytesPushByte(c, 0x40); bytesPushByte(c, 0x0F); bytesPushByte(c, 0x0B);
+        // needPages = ((neededBytes - 1) >>> 16) + 1
+        emitGet(c, 0); emitI32Const(c, 1); bytesPushByte(c, 0x6B);
+        emitI32Const(c, 16); bytesPushByte(c, 0x76);
+        emitI32Const(c, 1); bytesPushByte(c, 0x6A);
+        emitSet(c, 1);
+        // curPages = memory.size 0
+        bytesPushByte(c, 0x3F); bytesPushByte(c, 0x00); emitSet(c, 2);
+        // if (needPages >u curPages) { if (memory.grow(needPages - curPages) == -1) unreachable }
+        emitGet(c, 1); emitGet(c, 2); bytesPushByte(c, 0x4B);
+        bytesPushByte(c, 0x04); bytesPushByte(c, 0x40);
+        emitGet(c, 1); emitGet(c, 2); bytesPushByte(c, 0x6B);
+        bytesPushByte(c, 0x40); bytesPushByte(c, 0x00);
+        emitI32Const(c, -1); bytesPushByte(c, 0x46);
+        bytesPushByte(c, 0x04); bytesPushByte(c, 0x40); bytesPushByte(c, 0x00); bytesPushByte(c, 0x0B);
+        bytesPushByte(c, 0x0B)
+    })
+
+def emitStrInteropExports(wm: WgcModule, memEnsureIdxOpt: Option Int): Void = {
     exportSimpleFn(wm, "__sidra_str_len", [WTAny], [WTI32], c -> {
         emitGet(c, 0); emitRefCast(c, 0); bytesPushByte(c, 0xFB); bytesPushByte(c, 0x0F)
     });
@@ -805,10 +842,51 @@ def emitStrInteropExports(wm: WgcModule): Void = {
     });
     exportSimpleFn(wm, "__sidra_str_set", [WTAny, WTI32, WTI32], Nil, c -> {
         emitGet(c, 0); emitRefCast(c, 0); emitGet(c, 1); emitGet(c, 2); bytesPushByte(c, 0xFB); bytesPushByte(c, 0x0E); emitUleb(c, 0)
-    })
+    });
+    match memEnsureIdxOpt {
+        Some(ensureIdx) -> {
+            // __sidra_str_copy(ref: anyref) -> len: i32
+            // Locals: 0=ref, 1=arr:(ref null 0), 2=n:i32, 3=i:i32
+            let _ = exportSimpleFnWithLocals(wm, "__sidra_str_copy", [WTAny], [WTI32], [(1, WTRefNull(0)), (2, WTI32)], c -> {
+                emitGet(c, 0); emitRefCast(c, 0); emitTee(c, 1);
+                bytesPushByte(c, 0xFB); bytesPushByte(c, 0x0F); emitTee(c, 2);
+                emitI32Const(c, 0); bytesPushByte(c, 0x4C);
+                bytesPushByte(c, 0x04); bytesPushByte(c, 0x40); emitI32Const(c, 0); bytesPushByte(c, 0x0F); bytesPushByte(c, 0x0B);
+                emitGet(c, 2); emitCall(c, ensureIdx);
+                // loop i = 0 .. n-1: i32.store8(i, array.get_u 0 arr i)
+                bytesPushByte(c, 0x02); bytesPushByte(c, 0x40);
+                bytesPushByte(c, 0x03); bytesPushByte(c, 0x40);
+                emitGet(c, 3); emitGet(c, 2); bytesPushByte(c, 0x4E); bytesPushByte(c, 0x0D); emitUleb(c, 1);
+                emitGet(c, 3); emitGet(c, 1); emitGet(c, 3);
+                bytesPushByte(c, 0xFB); bytesPushByte(c, 0x0D); emitUleb(c, 0);
+                bytesPushByte(c, 0x3A); bytesPushByte(c, 0x00); bytesPushByte(c, 0x00);
+                emitGet(c, 3); emitI32Const(c, 1); bytesPushByte(c, 0x6A); emitSet(c, 3);
+                bytesPushByte(c, 0x0C); emitUleb(c, 0);
+                bytesPushByte(c, 0x0B); bytesPushByte(c, 0x0B);
+                emitGet(c, 2)
+            });
+            // __sidra_str_from_mem(n: i32) -> (ref null 0)
+            // Locals: 0=n, 1=arr:(ref null 0), 2=i:i32
+            let _ = exportSimpleFnWithLocals(wm, "__sidra_str_from_mem", [WTI32], [WTRefNull(0)], [(1, WTRefNull(0)), (1, WTI32)], c -> {
+                emitGet(c, 0); emitArrayNewDefault(c, 0); emitSet(c, 1);
+                bytesPushByte(c, 0x02); bytesPushByte(c, 0x40);
+                bytesPushByte(c, 0x03); bytesPushByte(c, 0x40);
+                emitGet(c, 2); emitGet(c, 0); bytesPushByte(c, 0x4E); bytesPushByte(c, 0x0D); emitUleb(c, 1);
+                emitGet(c, 1); emitGet(c, 2);
+                emitGet(c, 2); bytesPushByte(c, 0x2D); bytesPushByte(c, 0x00); bytesPushByte(c, 0x00);
+                bytesPushByte(c, 0xFB); bytesPushByte(c, 0x0E); emitUleb(c, 0);
+                emitGet(c, 2); emitI32Const(c, 1); bytesPushByte(c, 0x6A); emitSet(c, 2);
+                bytesPushByte(c, 0x0C); emitUleb(c, 0);
+                bytesPushByte(c, 0x0B); bytesPushByte(c, 0x0B);
+                emitGet(c, 1)
+            });
+            ()
+        },
+        None -> (),
+    }
 }
 
-def emitArrInteropExports(wm: WgcModule): Void =
+def emitArrInteropExports(wm: WgcModule, memEnsureIdxOpt: Option Int): Void =
     forEach(wm.wmArrInterop, ((tag, elemWt)) -> {
         let arrTy = internArrayType(wm, elemWt);
         let retWt = if (tag == "str") WTAny else elemWt;
@@ -817,7 +895,117 @@ def emitArrInteropExports(wm: WgcModule): Void =
         });
         exportSimpleFn(wm, "__sidra_arr_" + tag + "_get", [WTAny, WTI32], [retWt], c -> {
             emitGet(c, 0); emitRefCast(c, arrTy); emitGet(c, 1); emitArrayGet(c, arrTy)
-        })
+        });
+        match memEnsureIdxOpt {
+            Some(ensureIdx) -> if (tag == "str") {
+                // __sidra_arr_str_pack(ref: anyref) -> n: i32
+                // Packs all strings in `arr` into linear memory as `[u32 len][utf8 bytes]...`
+                // Locals: 0=ref, 1=arr:(ref null arrTy), 2=n:i32, 3=i:i32, 4=totalBytes:i32, 5=s:(ref null 0), 6=slen:i32, 7=j:i32, 8=off:i32
+                let _ = exportSimpleFnWithLocals(
+                    wm,
+                    "__sidra_arr_str_pack",
+                    [WTAny],
+                    [WTI32],
+                    [(1, WTRefNull(arrTy)), (3, WTI32), (1, WTRefNull(0)), (3, WTI32)],
+                    c -> {
+                        emitGet(c, 0); emitRefCast(c, arrTy); emitTee(c, 1);
+                        bytesPushByte(c, 0xFB); bytesPushByte(c, 0x0F); emitTee(c, 2);
+                        emitI32Const(c, 0); bytesPushByte(c, 0x4C);
+                        bytesPushByte(c, 0x04); bytesPushByte(c, 0x40); emitI32Const(c, 0); bytesPushByte(c, 0x0F); bytesPushByte(c, 0x0B);
+                        // Pass 1: totalBytes = sum(4 + slen)
+                        bytesPushByte(c, 0x02); bytesPushByte(c, 0x40);
+                        bytesPushByte(c, 0x03); bytesPushByte(c, 0x40);
+                        emitGet(c, 3); emitGet(c, 2); bytesPushByte(c, 0x4E); bytesPushByte(c, 0x0D); emitUleb(c, 1);
+                        emitGet(c, 1); emitGet(c, 3); emitArrayGet(c, arrTy); emitTee(c, 5);
+                        bytesPushByte(c, 0xD1); // ref.is_null
+                        bytesPushByte(c, 0x04); bytesPushByte(c, 0x7F);
+                        emitI32Const(c, 0);
+                        bytesPushByte(c, 0x05);
+                        emitGet(c, 5); bytesPushByte(c, 0xFB); bytesPushByte(c, 0x0F);
+                        bytesPushByte(c, 0x0B);
+                        emitI32Const(c, 4); bytesPushByte(c, 0x6A);
+                        emitGet(c, 4); bytesPushByte(c, 0x6A); emitSet(c, 4);
+                        emitGet(c, 3); emitI32Const(c, 1); bytesPushByte(c, 0x6A); emitSet(c, 3);
+                        bytesPushByte(c, 0x0C); emitUleb(c, 0);
+                        bytesPushByte(c, 0x0B); bytesPushByte(c, 0x0B);
+                        // Grow linear memory once
+                        emitGet(c, 4); emitCall(c, ensureIdx);
+                        // Pass 2: pack [u32 slen][bytes...]
+                        emitI32Const(c, 0); emitSet(c, 3);
+                        emitI32Const(c, 0); emitSet(c, 8);
+                        bytesPushByte(c, 0x02); bytesPushByte(c, 0x40);
+                        bytesPushByte(c, 0x03); bytesPushByte(c, 0x40);
+                        emitGet(c, 3); emitGet(c, 2); bytesPushByte(c, 0x4E); bytesPushByte(c, 0x0D); emitUleb(c, 1);
+                        emitGet(c, 1); emitGet(c, 3); emitArrayGet(c, arrTy); emitTee(c, 5);
+                        bytesPushByte(c, 0xD1);
+                        bytesPushByte(c, 0x04); bytesPushByte(c, 0x7F);
+                        emitI32Const(c, 0);
+                        bytesPushByte(c, 0x05);
+                        emitGet(c, 5); bytesPushByte(c, 0xFB); bytesPushByte(c, 0x0F);
+                        bytesPushByte(c, 0x0B);
+                        emitSet(c, 6);
+                        // i32.store align=0 offset=0 (off, slen)
+                        emitGet(c, 8); emitGet(c, 6); bytesPushByte(c, 0x36); bytesPushByte(c, 0x00); bytesPushByte(c, 0x00);
+                        emitGet(c, 8); emitI32Const(c, 4); bytesPushByte(c, 0x6A); emitSet(c, 8);
+                        // inner loop j = 0 .. slen-1
+                        emitI32Const(c, 0); emitSet(c, 7);
+                        bytesPushByte(c, 0x02); bytesPushByte(c, 0x40);
+                        bytesPushByte(c, 0x03); bytesPushByte(c, 0x40);
+                        emitGet(c, 7); emitGet(c, 6); bytesPushByte(c, 0x4E); bytesPushByte(c, 0x0D); emitUleb(c, 1);
+                        emitGet(c, 8); emitGet(c, 7); bytesPushByte(c, 0x6A);
+                        emitGet(c, 5); emitGet(c, 7); bytesPushByte(c, 0xFB); bytesPushByte(c, 0x0D); emitUleb(c, 0);
+                        bytesPushByte(c, 0x3A); bytesPushByte(c, 0x00); bytesPushByte(c, 0x00);
+                        emitGet(c, 7); emitI32Const(c, 1); bytesPushByte(c, 0x6A); emitSet(c, 7);
+                        bytesPushByte(c, 0x0C); emitUleb(c, 0);
+                        bytesPushByte(c, 0x0B); bytesPushByte(c, 0x0B);
+                        emitGet(c, 8); emitGet(c, 6); bytesPushByte(c, 0x6A); emitSet(c, 8);
+                        emitGet(c, 3); emitI32Const(c, 1); bytesPushByte(c, 0x6A); emitSet(c, 3);
+                        bytesPushByte(c, 0x0C); emitUleb(c, 0);
+                        bytesPushByte(c, 0x0B); bytesPushByte(c, 0x0B);
+                        emitGet(c, 2)
+                    }
+                );
+                ()
+            } else {
+                // __sidra_arr_<tag>_copy(ref: anyref) -> n: i32
+                // Locals: 0=ref, 1=arr:(ref null arrTy), 2=n:i32, 3=i:i32
+                let (shift, storeOp, align) =
+                    if (tag == "i64") (3, 0x37, 3)
+                    else if (tag == "f64") (3, 0x39, 3)
+                    else if (tag == "i32") (2, 0x36, 2)
+                    else if (tag == "f32") (2, 0x38, 2)
+                    else (0, 0x3A, 0);
+                let _ = exportSimpleFnWithLocals(
+                    wm,
+                    "__sidra_arr_" + tag + "_copy",
+                    [WTAny],
+                    [WTI32],
+                    [(1, WTRefNull(arrTy)), (2, WTI32)],
+                    c -> {
+                        emitGet(c, 0); emitRefCast(c, arrTy); emitTee(c, 1);
+                        bytesPushByte(c, 0xFB); bytesPushByte(c, 0x0F); emitTee(c, 2);
+                        emitI32Const(c, 0); bytesPushByte(c, 0x4C);
+                        bytesPushByte(c, 0x04); bytesPushByte(c, 0x40); emitI32Const(c, 0); bytesPushByte(c, 0x0F); bytesPushByte(c, 0x0B);
+                        emitGet(c, 2);
+                        if (shift > 0) { emitI32Const(c, shift); bytesPushByte(c, 0x74) };
+                        emitCall(c, ensureIdx);
+                        bytesPushByte(c, 0x02); bytesPushByte(c, 0x40);
+                        bytesPushByte(c, 0x03); bytesPushByte(c, 0x40);
+                        emitGet(c, 3); emitGet(c, 2); bytesPushByte(c, 0x4E); bytesPushByte(c, 0x0D); emitUleb(c, 1);
+                        emitGet(c, 3);
+                        if (shift > 0) { emitI32Const(c, shift); bytesPushByte(c, 0x74) };
+                        emitGet(c, 1); emitGet(c, 3); emitArrayGet(c, arrTy);
+                        bytesPushByte(c, storeOp); bytesPushByte(c, align); bytesPushByte(c, 0x00);
+                        emitGet(c, 3); emitI32Const(c, 1); bytesPushByte(c, 0x6A); emitSet(c, 3);
+                        bytesPushByte(c, 0x0C); emitUleb(c, 0);
+                        bytesPushByte(c, 0x0B); bytesPushByte(c, 0x0B);
+                        emitGet(c, 2)
+                    }
+                );
+                ()
+            },
+            None -> (),
+        }
     })
 
 def emitVecSection(out: Bytes, secId: Int, xs: Vec a, emitItem: (Bytes, a) -> Void): Void = {
@@ -854,7 +1042,16 @@ def assembleWasmGcBinary(wm: WgcModule): Bytes = {
     // Section 3: Function section
     emitVecSection(out, 3, wm.wmDefinedFns, (sec, df) -> emitUleb(sec, df.dfTypeIdx));
 
-    // Section 5: Memory section — OMITTED (ZERO linear memory!)
+    let useScratchMem = vecLen(wm.wmArrInterop) > 0;
+
+    // Section 5: Memory section (omitted for pure WasmGC modules; 1 growable scratch page when host array batch interop is active)
+    if (useScratchMem) {
+        let secMem = bytesNew();
+        emitUleb(secMem, 1);
+        bytesPushByte(secMem, 0x00);
+        emitUleb(secMem, 1);
+        emitSection(out, 5, secMem)
+    };
 
     // Section 6: Global section
     emitVecSection(out, 6, wm.wmGlobals, (sec, gl) -> {
@@ -865,9 +1062,18 @@ def assembleWasmGcBinary(wm: WgcModule): Bytes = {
     });
 
     // Section 7: Export section
-    emitVecSection(out, 7, wm.wmExports, (sec, ex) -> {
-        emitWasmName(sec, ex.expName); bytesPushByte(sec, 0x00); emitUleb(sec, ex.expFuncIdx)
-    });
+    let nExps = vecLen(wm.wmExports) + (if (useScratchMem) 1 else 0);
+    if (nExps > 0) {
+        let secExp = bytesNew();
+        emitUleb(secExp, nExps);
+        forEach(wm.wmExports, ex -> {
+            emitWasmName(secExp, ex.expName); bytesPushByte(secExp, 0x00); emitUleb(secExp, ex.expFuncIdx)
+        });
+        if (useScratchMem) {
+            emitWasmName(secExp, "__sidra_mem"); bytesPushByte(secExp, 0x02); emitUleb(secExp, 0)
+        };
+        emitSection(out, 7, secExp)
+    };
 
     // Section 8: Start section (runs __sidra_init automatically on instantiation)
     match @wm.wmStartFunc {
@@ -996,10 +1202,13 @@ pub def emitProgramWasmGc(prog: CoreProgram, exports: List String, noMain: Bool)
         }
     };
 
+    let memEnsureIdxOpt =
+        if (vecLen(wm.wmArrInterop) > 0) Some(emitMemEnsureExport(wm))
+        else None;
     if (@wm.wmNeedsStrInterop) {
-        emitStrInteropExports(wm)
+        emitStrInteropExports(wm, memEnsureIdxOpt)
     };
-    emitArrInteropExports(wm);
+    emitArrInteropExports(wm, memEnsureIdxOpt);
 
     let _ = noMain;
     match @wm.wmErr {

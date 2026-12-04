@@ -7582,6 +7582,98 @@ console.log(out + "::" + m + "::" + (missingErr.includes("missing host import '\
 ' "$WGC_HOST_PROJ/build/wgc_host.mjs")"
 assert_eq "wasmgc_user_host_extern_and_math" "10,-20,35|3|hi+世界|2|true|Z|10.75|2.5::471::ok" "$WGC_HOST_RES"
 
+# 44b2b. WasmGC batch linear-memory array/string interop (>64 KiB memory.grow, empty arrays, all scalar tags, packed String arrays, large JS->Wasm string)
+WGC_BATCH_PROJ="$TMP_DIR/t44_batch_proj"
+mkdir -p "$WGC_BATCH_PROJ/src"
+cat > "$WGC_BATCH_PROJ/sidra.toml" << 'EOF'
+name = "wgc_batch"
+version = "0.1.0"
+entry = "src/main.sdr"
+
+[target.wasm-gc]
+exports = ["runBatch", "roundtripStr"]
+owns_main = true
+EOF
+cat > "$WGC_BATCH_PROJ/src/main.sdr" << 'EOF'
+use std.bytes.{bytesNew, bytesPushByte, bytesPushStr, bytesToString}
+
+extern "host_check_batch" def hostCheckBatch(
+    f32s: MutArray Float32,
+    i32s: MutArray Int32,
+    chars: MutArray Char,
+    bools: MutArray Bool,
+    strs: MutArray String,
+    emptyF32: MutArray Float32,
+    emptyStrs: MutArray String
+): String
+
+pub def runBatch(): String = {
+    let n = 20000;
+    let f32s = arrayNew(n, 0.0f32);
+    let i = cell 0;
+    while (@i < n) {
+        arraySet(f32s, @i, floatToF32(intToFloat(@i) * 0.5));
+        i <- @i + 1
+    };
+    let i32s = arrayNew(4, 0i32);
+    arraySet(i32s, 0, -7i32);
+    arraySet(i32s, 1, 0i32);
+    arraySet(i32s, 2, 42i32);
+    arraySet(i32s, 3, 2147483647i32);
+    let chars = arrayNew(3, 'a');
+    arraySet(chars, 0, 'X');
+    arraySet(chars, 1, 'Y');
+    arraySet(chars, 2, 'Z');
+    let bools = arrayNew(3, false);
+    arraySet(bools, 0, true);
+    arraySet(bools, 1, false);
+    arraySet(bools, 2, true);
+    let bomBuf = bytesNew();
+    bytesPushByte(bomBuf, 0xEF);
+    bytesPushByte(bomBuf, 0xBB);
+    bytesPushByte(bomBuf, 0xBF);
+    bytesPushStr(bomBuf, "bom");
+    let strs = arrayNew(4, "");
+    arraySet(strs, 0, "");
+    arraySet(strs, 1, "hello");
+    arraySet(strs, 2, "手冲咖啡");
+    arraySet(strs, 3, bytesToString(bomBuf));
+    let emptyF32: MutArray Float32 = arrayNew(0, 0.0f32);
+    let emptyStrs: MutArray String = arrayNew(0, "");
+    hostCheckBatch(f32s, i32s, chars, bools, strs, emptyF32, emptyStrs)
+}
+
+pub def roundtripStr(s: String): Int = strLen(s)
+
+def main(): Void = ()
+EOF
+(cd "$WGC_BATCH_PROJ" && "$ABS_SIDRA_44" build --target wasm-gc)
+WGC_BATCH_RES="$(node --input-type=module -e '
+import { pathToFileURL } from "node:url";
+const mod = await import(pathToFileURL(process.argv[1]).href);
+await mod.instantiate(undefined, {
+  env: {
+    host_check_batch: (f32s, i32s, chars, bools, strs, emptyF32, emptyStrs) => {
+      if (!(f32s instanceof Float32Array) || f32s.length !== 20000) throw new Error("bad f32s");
+      if (f32s[0] !== 0 || f32s[1] !== 0.5 || f32s[19999] !== 9999.5) throw new Error("bad f32 vals");
+      if (!(i32s instanceof Int32Array) || Array.from(i32s).join(",") !== "-7,0,42,2147483647") throw new Error("bad i32s");
+      if (!(chars instanceof Uint8Array) || String.fromCharCode(...chars) !== "XYZ") throw new Error("bad chars");
+      if (!Array.isArray(bools) || bools.join(",") !== "true,false,true") throw new Error("bad bools");
+      if (!Array.isArray(strs) || strs.length !== 4 || strs[0] !== "" || strs[1] !== "hello" || strs[2] !== "手冲咖啡" || strs[3].charCodeAt(0) !== 0xFEFF || strs[3].slice(1) !== "bom") throw new Error("bad strs: " + JSON.stringify(strs));
+      if (!(emptyF32 instanceof Float32Array) || emptyF32.length !== 0) throw new Error("bad emptyF32");
+      if (!Array.isArray(emptyStrs) || emptyStrs.length !== 0) throw new Error("bad emptyStrs");
+      return "ok:" + f32s.length + ":" + strs[2];
+    },
+  },
+});
+const res = mod.runBatch();
+const bigStr = "A".repeat(70000) + "手";
+const bigLen = mod.roundtripStr(bigStr);
+const pages = mod.wasmExports.__sidra_mem ? (mod.wasmExports.__sidra_mem.buffer.byteLength / 65536) : 0;
+console.log(res + "|" + bigLen + "|" + (pages >= 2 ? "grew" : "nogrow"));
+' "$WGC_BATCH_PROJ/build/wgc_batch.mjs")"
+assert_eq "wasmgc_batch_mem_interop" "ok:20000:手冲咖啡|70003|grew" "$WGC_BATCH_RES"
+
 cat > "$TMP_DIR/t44_math_all.sdr" << 'EOF'
 use std.math.{acos, atan2, acosF32, atan2F32}
 use std.str.intToStr
