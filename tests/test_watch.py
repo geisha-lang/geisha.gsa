@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import concurrent.futures
 import os
 import queue
 import subprocess
@@ -322,9 +323,22 @@ def main() -> int:
     env["SIDRA_WATCH_POLL_MS"] = "50"
     env["SIDRA_WATCH_NO_CLEAR"] = "1"
 
-    test_watch_test_project(sidra_bin, env)
-    test_watch_run_script(sidra_bin, env)
-    test_watch_run_long_running_and_sigterm(sidra_bin, env)
+    def _run_case(fn):
+        case_env = dict(env)
+        with tempfile.TemporaryDirectory(prefix="sidra_watch_home_") as hd:
+            case_env["HOME"] = hd
+            case_env["SIDRA_HOME"] = hd
+            fn(sidra_bin, case_env)
+
+    cases = [
+        test_watch_test_project,
+        test_watch_run_script,
+        test_watch_run_long_running_and_sigterm,
+    ]
+    with concurrent.futures.ThreadPoolExecutor(max_workers=len(cases)) as pool:
+        futs = [pool.submit(_run_case, fn) for fn in cases]
+        for fut in concurrent.futures.as_completed(futs):
+            fut.result()
     print("PASS [sidra_watch]: `sidra test --watch` (src + sidra.toml) and `sidra run --watch` (restart + SIGTERM cleanup) verified!")
     return 0
 

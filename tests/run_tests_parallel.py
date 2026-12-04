@@ -226,12 +226,19 @@ def main():
             if (
                 "script mode" in title
                 or "script cache" in title
+                or "built-in language server" in title
                 or "core ir interpreter" in title
                 or "parser parsec" in title
+                or "parser` compatibility" in title
                 or "legacy unencoded" in title
                 or "literal-backslash" in title
+                or "win64 c abi" in title
                 or "blocking capture" in title
                 or "wave 1b" in title
+                or "d1 irrefutable" in title
+                or "d2 generic decode" in title
+                or "d3 sys.net" in title
+                or "file watcher" in title
                 or "incremental multi-cgu" in title
                 or "wasm-gc" in title
                 or "static documentation" in title

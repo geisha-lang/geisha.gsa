@@ -1520,10 +1520,15 @@ assert_eq "embedded_static_lib_handles_and_threads" "25|30|9" "$("$TMP_DIR/t21_h
 
 # 22. iOS & iOS Simulator Cross-Compilation Static Libraries (`--target ios` & `--target ios-sim`)
 if [ -f "./build/libsidra_runtime_ios.a" ] && [ -f "./build/libsidra_runtime_ios_sim.a" ]; then
+    cat > "$TMP_DIR/t22_embed.sdr" << 'EOF'
+pub extern "eng_new" def engNew(initVal: Int32, name: String): Int64 = 1
+pub extern "eng_add" def engAdd(h: Int64, delta: Int32): Int32 = delta
+pub extern "eng_free" def engFree(h: Int64): Void = ()
+EOF
     "$SIDRA_BIN" --target ios --no-main --export eng_new --export eng_add --export eng_free \
-        -o "$TMP_DIR/libt22_ios.a" "$TMP_DIR/t21_embed.sdr"
+        -o "$TMP_DIR/libt22_ios.a" "$TMP_DIR/t22_embed.sdr"
     "$SIDRA_BIN" --target ios-sim --no-main --export eng_new --export eng_add --export eng_free \
-        -o "$TMP_DIR/libt22_iossim.a" "$TMP_DIR/t21_embed.sdr"
+        -o "$TMP_DIR/libt22_iossim.a" "$TMP_DIR/t22_embed.sdr"
     IOS_PLAT="$(otool -l "$TMP_DIR/libt22_ios.a" | grep -m1 'platform ' | awk '{print $2}')"
     SIM_PLAT="$(otool -l "$TMP_DIR/libt22_iossim.a" | grep -m1 'platform ' | awk '{print $2}')"
     assert_eq "ios_static_lib_platform" "2" "$IOS_PLAT"
@@ -2318,6 +2323,7 @@ if [ "$OUT_PHANTOM_TRY" != "phantom-ok" ]; then
     echo "FAIL [astra_phantom_err_try]: expected 'phantom-ok', got '$OUT_PHANTOM_TRY'" >&2
     exit 1
 fi
+# 326. Script cache max=1 eviction (`SIDRA_SCRIPT_CACHE_MAX=1 --dev --native`)
 MAX1_HOME="$TMP_DIR/max1_home"
 OUT_MAX1_A="$(HOME="$MAX1_HOME" SIDRA_SCRIPT_CACHE_MAX=1 "$SIDRA_BIN" eval --dev --native --runtime "$SIDRA_RUNTIME" 'printLn("m1a")')"
 OUT_MAX1_B="$(HOME="$MAX1_HOME" SIDRA_SCRIPT_CACHE_MAX=1 "$SIDRA_BIN" eval --dev --native --runtime "$SIDRA_RUNTIME" 'printLn("m1b")')"
@@ -2325,6 +2331,9 @@ if [ "$OUT_MAX1_A" != "m1a" ] || [ "$OUT_MAX1_B" != "m1b" ]; then
     echo "FAIL [astra_cache_max1]: expected 'm1a'/'m1b', got '$OUT_MAX1_A'/'$OUT_MAX1_B'" >&2
     exit 1
 fi
+# 325. Script Mode concurrency readLine, NUL-before-CR, & JS exit/error parity
+SCRIPT_HOME="$TMP_DIR/script_home_325"
+mkdir -p "$SCRIPT_HOME"
 OUT_SEND_RL="$(printf 'from-bg\n' | HOME="$SCRIPT_HOME" "$SIDRA_BIN" eval --runtime "$SIDRA_RUNTIME" 'use sys.io.readLine; use std.task.{spawn, await}; let t = spawn(() -> readLine()); match await(t) { Some(s) -> printLn(s), None -> printLn("NONE") }')"
 if [ "$OUT_SEND_RL" != "from-bg" ]; then
     echo "FAIL [astra_send_readline]: expected 'from-bg', got '$OUT_SEND_RL'" >&2
@@ -2361,6 +2370,9 @@ EOF
         exit 1
     fi
 fi
+# 324. Script cache C-header tracking & explicit iOS target ABI regressions
+SCRIPT_HOME="$TMP_DIR/script_home"
+mkdir -p "$SCRIPT_HOME"
 ABS_SIDRA_322="$(cd "$(dirname "$SIDRA_BIN")" && pwd)/$(basename "$SIDRA_BIN")"
 ABS_RT_322="$(cd "$(dirname "$SIDRA_RUNTIME")" && pwd)/$(basename "$SIDRA_RUNTIME")"
 mkdir -p "$TMP_DIR/t322_optinc/src"
@@ -5191,6 +5203,9 @@ PASS=$((PASS + 1))
 
 # 39. Built-in Language Server (`sidra lsp`) JSON-RPC 2.0 stdio round-trip
 "$PYTHON" tests/test_lsp.py "$SIDRA_BIN"
+PASS=$((PASS + 1))
+
+# 390. File Watcher (`sidra test --watch` & `sidra run --watch`)
 "$PYTHON" tests/test_watch.py "$SIDRA_BIN"
 PASS=$((PASS + 1))
 
@@ -5539,12 +5554,12 @@ def main(): Void = {
     )
 }
 EOF
-"$SIDRA_BIN" -o "$TMP_DIR/t39_win_prep$EXE_EXT" "$TMP_DIR/t39_win_prep.sdr"
+"$SIDRA_BIN" --dev -o "$TMP_DIR/t39_win_prep$EXE_EXT" "$TMP_DIR/t39_win_prep.sdr"
 assert_eq "win_paths_symlink_remove_and_posix_backslash" \
     "1|1|1|1|1|1|1" \
     "$("$TMP_DIR/t39_win_prep$EXE_EXT" "$TMP_DIR/t39_fs" "$TMP_DIR/t39_outside/secret.txt")"
 
-# Verify relative SIDRA_HOME works with `sidra fetch` (git archive --output absolute path)
+# 410. Relative SIDRA_HOME fetch, legacy full-slug offline recovery & `%25` URI round-trip
 REL_HOME_WORK="$TMP_DIR/t39_rel_home_work"
 mkdir -p "$REL_HOME_WORK/dep_repo/src" "$REL_HOME_WORK/app/src"
 cat > "$REL_HOME_WORK/dep_repo/sidra.toml" << 'EOF'
@@ -5574,7 +5589,7 @@ def main(): Void = printLn(intToStr(ans()))
 EOF
 ABS_SIDRA_39="$(cd "$(dirname "$SIDRA_BIN")" && pwd)/$(basename "$SIDRA_BIN")"
 ABS_RT_39="$(cd "$(dirname "$SIDRA_RUNTIME")" && pwd)/$(basename "$SIDRA_RUNTIME")"
-REL_FETCH_OUT="$(cd "$REL_HOME_WORK/app" && env PWD="$TMP_DIR" SIDRA_HOME="local-cache" "$ABS_SIDRA_39" fetch >/dev/null && env PWD="$TMP_DIR" SIDRA_HOME="local-cache" "$ABS_SIDRA_39" build --runtime "$ABS_RT_39" >/dev/null && "./build/rel_app$EXE_EXT")"
+REL_FETCH_OUT="$(cd "$REL_HOME_WORK/app" && env PWD="$TMP_DIR" SIDRA_HOME="local-cache" "$ABS_SIDRA_39" fetch >/dev/null && env PWD="$TMP_DIR" SIDRA_HOME="local-cache" "$ABS_SIDRA_39" build --dev --runtime "$ABS_RT_39" >/dev/null && "./build/rel_app$EXE_EXT")"
 assert_eq "relative_sidra_home_fetch_and_build" "42" "$REL_FETCH_OUT"
 
 # Verify upgrading to 32-char slug still reuses legacy full-slug bare repo cache offline
@@ -5596,7 +5611,7 @@ if short_dir != legacy_dir:
     shutil.move(short_dir, legacy_dir)
 PYEOF
 rm -rf "$REL_HOME_WORK/dep_repo" "$REL_HOME_WORK/app/local-cache/cache" "$REL_HOME_WORK/app/build"
-LEGACY_OFFLINE_OUT="$(cd "$REL_HOME_WORK/app" && env PWD="$TMP_DIR" SIDRA_HOME="local-cache" "$ABS_SIDRA_39" build --runtime "$ABS_RT_39" >/dev/null && "./build/rel_app$EXE_EXT")"
+LEGACY_OFFLINE_OUT="$(cd "$REL_HOME_WORK/app" && env PWD="$TMP_DIR" SIDRA_HOME="local-cache" "$ABS_SIDRA_39" build --dev --runtime "$ABS_RT_39" >/dev/null && "./build/rel_app$EXE_EXT")"
 assert_eq "pkg_legacy_full_slug_bare_repo_offline_recovery" "42" "$LEGACY_OFFLINE_OUT"
 
 # Verify file:// %20 percent-decoding, %25 round-trip safety, and UNC authority preservation
@@ -5626,7 +5641,7 @@ def main(): Void = {
     printLn((if (uncOk) "1" else "0") + "|" + (if (lhOk) "1" else "0") + "|" + (if (pctRtOk) "1" else "0"))
 }
 EOF
-"$SIDRA_BIN" --src-root src --pkg "parsec=$PARSEC_PKG_SRC" --pkg "toml=$TOML_PKG_SRC" --dep "toml:parsec=parsec" -o "$TMP_DIR/t39_uri_norm$EXE_EXT" "$TMP_DIR/t39_uri_norm.sdr"
+"$SIDRA_BIN" --dev --src-root src --pkg "parsec=$PARSEC_PKG_SRC" --pkg "toml=$TOML_PKG_SRC" --dep "toml:parsec=parsec" -o "$TMP_DIR/t39_uri_norm$EXE_EXT" "$TMP_DIR/t39_uri_norm.sdr"
 assert_eq "pkg_file_uri_pct_decode_and_unc" "1|1|1" "$("$TMP_DIR/t39_uri_norm$EXE_EXT")"
 
 # Two-repo fixture (`dep%20one` vs `dep one`): verify `sidra add file:///.../dep%2520one`
@@ -5678,7 +5693,7 @@ PCT_OUT="$(
     rm -f sidra.lock &&
     SIDRA_HOME="$PCT_WORK/ghome" "$ABS_SIDRA_39" fetch >/dev/null &&
     grep -q "$PCT_SHA_LIT" sidra.lock &&
-    SIDRA_HOME="$PCT_WORK/ghome" "$ABS_SIDRA_39" build --runtime "$ABS_RT_39" >/dev/null &&
+    SIDRA_HOME="$PCT_WORK/ghome" "$ABS_SIDRA_39" build --dev --runtime "$ABS_RT_39" >/dev/null &&
     "./build/pct_app$EXE_EXT"
 )"
 assert_eq "pkg_add_file_uri_percent25_no_double_decode" "111" "$PCT_OUT"
@@ -6543,7 +6558,7 @@ EOF
     assert_eq "pkg_posix_backslash_repo_v1_lock_pinned" "404" "$BS_OUT"
 fi
 
-# Verify Win64 C ABI struct lowering & zero raw `_setjmp` in emitted LLVM IR
+# 4133. Win64 C ABI struct lowering & zero raw `_setjmp` in emitted LLVM IR
 cat > "$TMP_DIR/t39_win64_abi.sdr" << 'EOF'
 use std.option.None
 use std.result.{Ok, Err}
@@ -6683,7 +6698,7 @@ EOF
 "$CC" $HOST_CC_TARGET -O2 -Iruntime/include $HOST_CC_PTHREAD "$TMP_DIR/t39_blocking_roots.c" "$SIDRA_RUNTIME" $HOST_CC_LIBS -o "$TMP_DIR/t39_blocking_roots$EXE_EXT"
 assert_eq "blocking_capture_callee_saved_roots_O2" "1" "$("$TMP_DIR/t39_blocking_roots$EXE_EXT")"
 
-echo "[Test 41] Numeric parsing/round-trip, IntMap avalanche, NaN != NaN, JS sys/path externs & zeroed arrayNew..."
+# 420. Numeric parsing/round-trip, IntMap avalanche, NaN != NaN, JS sys/path externs & zeroed arrayNew
 cat > "$TMP_DIR/t41_semantics.sdr" << 'EOF'
 use std.option.{Option, Some, None}
 use std.result.{Result, Ok, Err}
@@ -6788,7 +6803,7 @@ if command -v node >/dev/null 2>&1; then
     assert_eq "semantics_js_esm" "true" "$(node "$TMP_DIR/t41_semantics.mjs")"
 fi
 
-echo "[Test 42] CLI run/eval exit code propagation, decoded sys.proc.shell, parTabulate & GC page coalescing..."
+# 421. CLI run/eval exit code propagation, decoded sys.proc.shell, parTabulate & Core leaf inlining / SIMD fabs
 ABS_SIDRA_42="$(cd "$(dirname "$SIDRA_BIN")" && pwd)/$(basename "$SIDRA_BIN")"
 ABS_RT_42="$(cd "$(dirname "$SIDRA_RUNTIME")" && pwd)/$(basename "$SIDRA_RUNTIME")"
 cat > "$TMP_DIR/t42_exit7.sdr" << 'EOF'
@@ -9613,7 +9628,7 @@ case "$T51_OPEN_DIAG" in
     *) echo "FAIL [use_trailing_dot_diag]: expected syntax diagnostic, got: $T51_OPEN_DIAG" >&2; exit 1 ;;
 esac
 
-# Public `parser.{Parser, MkParser, newParser, parseExpr, parseDefinition}` compatibility + pendingItems + EOF trivia span
+# 510. Public `parser` compatibility API, GC collection & cold single-file check
 cat > "$TMP_DIR/t51_api_compat.sdr" << 'EOF'
 use std.option.{Some, None}
 use std.result.{Ok, Err}
@@ -9733,11 +9748,12 @@ def main(): Void = {
 }
 EOF
 if [ -n "$PARSEC_PKG_SRC" ]; then
-    "$SIDRA_BIN" --src-root src --pkg "parsec=$PARSEC_PKG_SRC" -o "$TMP_DIR/t51_api_compat$EXE_EXT" "$TMP_DIR/t51_api_compat.sdr"
+    "$SIDRA_BIN" --dev --src-root src --pkg "parsec=$PARSEC_PKG_SRC" -o "$TMP_DIR/t51_api_compat$EXE_EXT" "$TMP_DIR/t51_api_compat.sdr"
     assert_eq "parser_public_api_and_deep_paren_type" "Box:1|0:1|16:16|512|gcOk" "$("$TMP_DIR/t51_api_compat$EXE_EXT")"
 fi
 
 # Cold `SIDRA_HOME` single-file check must NOT fetch ancestor `[deps]`, while project `check` reports corrupted `sidra.lock`
+ABS_SIDRA_T51="$(cd "$(dirname "$SIDRA_BIN")" && pwd)/$(basename "$SIDRA_BIN")"
 mkdir -p "$TMP_DIR/t51_cold_home" "$TMP_DIR/t51_lock_proj/src" "$TMP_DIR/t51_lock_proj/sub"
 cp sidra.toml sidra.lock "$TMP_DIR/t51_lock_proj/"
 cat > "$TMP_DIR/t51_lock_proj/src/sidra.sdr" << 'EOF'
@@ -12649,7 +12665,7 @@ PASS=$((PASS + 1))
 # Web Framework Prereqs: D1 (Irrefutable Param Patterns), D2 (Generic Decode A1), D3 (sys.net)
 # ============================================================================
 
-# D1 (1): Single-constructor irrefutable parameter pattern destructuring (native + js + wasm-gc + fmt + doc)
+# 59. D1 Irrefutable parameter pattern destructuring & concept method pattern checks
 cat > "$TMP_DIR/d1_param_patterns.sdr" << 'EOF'
 use std.str.intToStr
 
@@ -12992,7 +13008,7 @@ if [ "$D1_RC3" -eq 0 ] || ! printf '%s' "$D1_ERR3" | grep -q "Refutable pattern 
 fi
 PASS=$((PASS + 1))
 
-# D2 (1): Generic decode deriving (Option A1: KnownLabel + Field + Ctor + Result/Option) across native + js + wasm-gc
+# 60. D2 Generic decode deriving (KnownLabel + Field + Ctor) across native + js + wasm-gc
 cat > "$TMP_DIR/d2_generic_decode.sdr" << 'EOF'
 use std.generic.*
 use std.codec.{Value, VNull, VInt, VFloat, VStr, VObj, DecodeErr, makeErr, formatErr}
@@ -13705,7 +13721,7 @@ if command -v node >/dev/null 2>&1; then
 fi
 PASS=$((PASS + 1))
 
-# D3: sys.net socket primitives loopback integration test (isolated read-timeout conn + readUntilEof loop, P2 #10 & #11)
+# 61. D3 sys.net socket primitives loopback integration test (isolated read-timeout conn + readUntilEof loop, P2 #10 & #11)
 cat > "$TMP_DIR/d3_sys_net_loopback.sdr" << 'EOF'
 use sys.net.{
     TcpStream, TcpShutdown, ShutdownRead, ShutdownWrite, ShutdownBoth,

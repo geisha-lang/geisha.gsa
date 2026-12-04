@@ -362,53 +362,62 @@ def eval_program(src: str, cfg: dict, is_core: bool, tag: str):
         iso_env = dict(os.environ, SIDRA_HOME=str(ghome))
         results = {}
 
-        # 1. Native -O0 --contracts=check
-        bin_o0 = tmp / f"prog_o0{EXE_EXT}"
-        cmd0 = [cfg["sidra"], "--no-cache", "-O0", "--contracts=check"]
-        if cfg["runtime"]:
-            cmd0 += ["--runtime", cfg["runtime"]]
-        if is_core and cfg["checker"]:
-            cmd0 += ["--dump-core", str(sdrcore)]
-        cmd0 += ["-o", str(bin_o0), str(sdr)]
-        rc, _, err = run_cmd(cmd0, env=iso_env)
-        if rc != 0:
-            return f"[{tag}] native -O0 compile failed:\n{err}\n--- SRC ---\n{src}"
-        results["native_o0"] = run_cmd([str(bin_o0)])
+        # Run independent backends concurrently: Native -O0 (+ optional Lean), Native -O2, JS, WasmGC
+        def run_o0_and_lean():
+            bin_o0 = tmp / f"prog_o0{EXE_EXT}"
+            cmd0 = [cfg["sidra"], "--no-cache", "-O0", "--contracts=check"]
+            if cfg["runtime"]:
+                cmd0 += ["--runtime", cfg["runtime"]]
+            if is_core and cfg["checker"]:
+                cmd0 += ["--dump-core", str(sdrcore)]
+            cmd0 += ["-o", str(bin_o0), str(sdr)]
+            rc, _, err = run_cmd(cmd0, env=iso_env)
+            if rc != 0:
+                return f"[{tag}] native -O0 compile failed:\n{err}\n--- SRC ---\n{src}", {}
+            out = {"native_o0": run_cmd([str(bin_o0)])}
+            if is_core and cfg["checker"]:
+                rc_chk, out_chk, err_chk = run_cmd([cfg["checker"], str(sdrcore)])
+                if rc_chk != 0:
+                    return f"[{tag}] lean sidra-check rejected valid Core IR:\n{err_chk or out_chk}\n--- SRC ---\n{src}", {}
+                out["lean_eval"] = run_cmd([cfg["checker"], "--eval", "compute", str(sdrcore)])
+            return None, out
 
-        # 2. Lean Core Checker + --eval (when enabled)
-        if is_core and cfg["checker"]:
-            rc_chk, out_chk, err_chk = run_cmd([cfg["checker"], str(sdrcore)])
-            if rc_chk != 0:
-                return f"[{tag}] lean sidra-check rejected valid Core IR:\n{err_chk or out_chk}\n--- SRC ---\n{src}"
-            results["lean_eval"] = run_cmd([cfg["checker"], "--eval", "compute", str(sdrcore)])
+        def run_o2():
+            bin_o2 = tmp / f"prog_o2{EXE_EXT}"
+            cmd2 = [cfg["sidra"], "--no-cache", "-O2"]
+            cmd2.append("--verified-opt" if cfg["has_z3"] else "--contracts=erase")
+            if cfg["runtime"]:
+                cmd2 += ["--runtime", cfg["runtime"]]
+            cmd2 += ["-o", str(bin_o2), str(sdr)]
+            rc2, _, err2 = run_cmd(cmd2, env=iso_env)
+            o2_key = "native_o2_vopt" if cfg["has_z3"] else "native_o2"
+            if rc2 != 0:
+                return f"[{tag}] {o2_key} compile failed:\n{err2}\n--- SRC ---\n{src}", {}
+            return None, {o2_key: run_cmd([str(bin_o2)])}
 
-        # 3. Native -O2 (with --verified-opt when z3 is available, else --contracts=erase)
-        bin_o2 = tmp / f"prog_o2{EXE_EXT}"
-        cmd2 = [cfg["sidra"], "--no-cache", "-O2"]
-        cmd2.append("--verified-opt" if cfg["has_z3"] else "--contracts=erase")
-        if cfg["runtime"]:
-            cmd2 += ["--runtime", cfg["runtime"]]
-        cmd2 += ["-o", str(bin_o2), str(sdr)]
-        rc2, _, err2 = run_cmd(cmd2, env=iso_env)
-        o2_key = "native_o2_vopt" if cfg["has_z3"] else "native_o2"
-        if rc2 != 0:
-            return f"[{tag}] {o2_key} compile failed:\n{err2}\n--- SRC ---\n{src}"
-        results[o2_key] = run_cmd([str(bin_o2)])
-
-        # 4. JS & WasmGC (when node is available)
-        if cfg["has_node"]:
+        def run_js():
             js_out = tmp / "prog_js.mjs"
             rc_js, _, err_js = run_cmd([cfg["sidra"], "--no-cache", "--target", "js", "--no-dts", "-o", str(js_out), str(sdr)], env=iso_env)
             if rc_js != 0:
-                return f"[{tag}] js compile failed:\n{err_js}\n--- SRC ---\n{src}"
-            results["js"] = run_cmd(["node", "--input-type=module", "-e", f'await import("{js_out.resolve().as_uri()}");'])
+                return f"[{tag}] js compile failed:\n{err_js}\n--- SRC ---\n{src}", {}
+            return None, {"js": run_cmd(["node", "--input-type=module", "-e", f'await import("{js_out.resolve().as_uri()}");'])}
 
+        def run_wasmgc():
             wgc_wasm = tmp / "prog_wgc.wasm"
             wgc_mjs = tmp / "prog_wgc.mjs"
             rc_wgc, _, err_wgc = run_cmd([cfg["sidra"], "--no-cache", "--target", "wasm-gc", "--no-dts", "-o", str(wgc_wasm), str(sdr)], env=iso_env)
             if rc_wgc != 0:
-                return f"[{tag}] wasm-gc compile failed:\n{err_wgc}\n--- SRC ---\n{src}"
-            results["wasmgc"] = run_cmd(["node", "--input-type=module", "-e", f'await import("{wgc_mjs.resolve().as_uri()}");'])
+                return f"[{tag}] wasm-gc compile failed:\n{err_wgc}\n--- SRC ---\n{src}", {}
+            return None, {"wasmgc": run_cmd(["node", "--input-type=module", "-e", f'await import("{wgc_mjs.resolve().as_uri()}");'])}
+
+        backend_fns = [run_o0_and_lean, run_o2]
+        if cfg["has_node"]:
+            backend_fns.extend([run_js, run_wasmgc])
+        with concurrent.futures.ThreadPoolExecutor(max_workers=len(backend_fns)) as bpool:
+            for b_err, b_res in bpool.map(lambda fn: fn(), backend_fns):
+                if b_err:
+                    return b_err
+                results.update(b_res)
 
         ref = results["native_o0"]
         mismatches = {k: v for k, v in results.items() if v[0] != ref[0] or v[1] != ref[1]}
@@ -424,8 +433,7 @@ def eval_program(src: str, cfg: dict, is_core: bool, tag: str):
         shutil.rmtree(tmp, ignore_errors=True)
 
 
-def run_deterministic_regressions(cfg: dict):
-    # 1. JS unary negation of negative literals (Int, Int64, Float, Float32)
+def deterministic_program_tasks():
     unneg_src = '''use std.str.{intToStr, i64ToStr, floatToStr}
 pub def compute(): String = {
     let a = -(-5);
@@ -438,11 +446,6 @@ pub def compute(): String = {
 }
 def main(): Void = printLn(compute())
 '''
-    err = eval_program(unneg_src, cfg, is_core=False, tag="reg_js_unneg")
-    if err:
-        return err
-
-    # 2. floatToStr exact cross-backend parity (incl. exact decimal midpoints, subnormals, max finite, & null/cap<=0 ABI guards)
     f2s_src = '''use std.option.{Option, Some, None}
 use std.str.{floatToStr, intToStr}
 extern "sdr_fmt_f64" def raw_fmt_f64(f: Float, buf: Option Ptr, cap: Int32): Int32
@@ -474,10 +477,13 @@ pub def compute(): String = {
 }
 def main(): Void = printLn(compute())
 '''
-    err = eval_program(f2s_src, cfg, is_core=False, tag="reg_float_to_str_parity")
-    if err:
-        return err
+    return [
+        (unneg_src, False, "reg_js_unneg"),
+        (f2s_src, False, "reg_float_to_str_parity"),
+    ]
 
+
+def run_diag_regressions(cfg: dict):
     # 3. Binary & unary op type errors must report actual vs expected in the right order
     diag_cases = [
         ("bad_shift", "def main(): Void = { let _ = 1 << 3i32; () }\n", "has type `Int32`, expected `Int`"),
@@ -520,12 +526,7 @@ def main():
     }
 
     t0 = time.time()
-    reg_err = run_deterministic_regressions(cfg)
-    if reg_err:
-        print(reg_err, file=sys.stderr)
-        sys.exit(1)
-
-    tasks = []
+    tasks = deterministic_program_tasks()
     for i in range(args.count):
         s = args.seed + i
         is_core = (s % 2 == 0)
@@ -535,7 +536,11 @@ def main():
 
     failures = []
     with concurrent.futures.ProcessPoolExecutor(max_workers=max(1, args.workers)) as ex:
+        diag_fut = ex.submit(run_diag_regressions, cfg)
         futs = [ex.submit(eval_program, src, cfg, is_core, tag) for src, is_core, tag in tasks]
+        diag_err = diag_fut.result()
+        if diag_err:
+            failures.append(diag_err)
         for fut in concurrent.futures.as_completed(futs):
             err = fut.result()
             if err:
