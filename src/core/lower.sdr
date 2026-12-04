@@ -305,39 +305,55 @@ def resolveDirectCallee(ctx: KCtx, calleeExpr: Expr): Option String = match call
 
 def collectAstFreeLocals(
     localEnv: List (String, Scheme),
+    polyLifted: List (String, (String, List VarDecl, Scheme)),
     f: Form,
     boundNames: List String,
     seen: Map String Bool,
     outKeys: Cell (List String)
 ): Void = match f.node {
-    ExVar(v) -> recordFreeLocal(localEnv, v, boundNames, seen, outKeys),
+    ExVar(v) ->
+        if (!listContainsStr(boundNames, v)) {
+            // Calls/refs to lifted polymorphic local functions inject `TmVar(fv.vname)` arguments
+            // when lowered in `transformForm`, so those free locals must be forwarded here too.
+            match assocLookup(polyLifted, v) {
+                Some((_, polyFvs, _)) ->
+                    forEach(polyFvs, (fvd: VarDecl) ->
+                        recordFreeLocal(localEnv, fvd.vname, boundNames, seen, outKeys)
+                    ),
+                None -> recordFreeLocal(localEnv, v, boundNames, seen, outKeys),
+            }
+        },
     ExContract(fc, b) -> {
-        forEach(fc.fcRequires, entry -> { let (_, e) = entry; collectAstFreeLocals(localEnv, e, boundNames, seen, outKeys) });
-        forEach(fc.fcDecreases, entry -> { let (_, e) = entry; collectAstFreeLocals(localEnv, e, boundNames, seen, outKeys) });
+        forEach(fc.fcRequires, entry -> { let (_, e) = entry; collectAstFreeLocals(localEnv, polyLifted, e, boundNames, seen, outKeys) });
+        forEach(fc.fcDecreases, entry -> { let (_, e) = entry; collectAstFreeLocals(localEnv, polyLifted, e, boundNames, seen, outKeys) });
         forEach(fc.fcEnsures, (ec: EnsuresClause) -> {
             let eb = match ec.ecBind { Some(bn) -> Cons(bn, boundNames), None -> boundNames };
-            collectAstFreeLocals(localEnv, ec.ecExpr, eb, seen, outKeys)
+            collectAstFreeLocals(localEnv, polyLifted, ec.ecExpr, eb, seen, outKeys)
         });
-        collectAstFreeLocals(localEnv, b, boundNames, seen, outKeys)
+        collectAstFreeLocals(localEnv, polyLifted, b, boundNames, seen, outKeys)
     },
     ExLet(vd, val, body) -> {
         let nextBound = Cons(vd.vname, boundNames);
-        collectAstFreeLocals(localEnv, val, nextBound, seen, outKeys);
-        collectAstFreeLocals(localEnv, body, nextBound, seen, outKeys)
+        let valBound = match val.node {
+            ExAbs(_, _, _) -> nextBound,
+            _ -> boundNames,
+        };
+        collectAstFreeLocals(localEnv, polyLifted, val, valBound, seen, outKeys);
+        collectAstFreeLocals(localEnv, polyLifted, body, nextBound, seen, outKeys)
     },
     ExAbs(ps, _, body) -> {
         let nextBound = foldl(ps, boundNames, (acc, pvd: VarDecl) -> Cons(pvd.vname, acc));
-        collectAstFreeLocals(localEnv, body, nextBound, seen, outKeys)
+        collectAstFreeLocals(localEnv, polyLifted, body, nextBound, seen, outKeys)
     },
     ExMatch(s, arms) -> {
-        collectAstFreeLocals(localEnv, s, boundNames, seen, outKeys);
+        collectAstFreeLocals(localEnv, polyLifted, s, boundNames, seen, outKeys);
         forEach(arms, (a: MatchArm) -> {
             let armBound = patBoundNames(a.pat, boundNames);
-            forEach(a.guard, g -> collectAstFreeLocals(localEnv, g, armBound, seen, outKeys));
-            collectAstFreeLocals(localEnv, a.body, armBound, seen, outKeys)
+            forEach(a.guard, g -> collectAstFreeLocals(localEnv, polyLifted, g, armBound, seen, outKeys));
+            collectAstFreeLocals(localEnv, polyLifted, a.body, armBound, seen, outKeys)
         })
     },
-    _ -> eachChild(f, c -> collectAstFreeLocals(localEnv, c, boundNames, seen, outKeys)),
+    _ -> eachChild(f, c -> collectAstFreeLocals(localEnv, polyLifted, c, boundNames, seen, outKeys)),
 }
 
 def isUnshadowedOldInCore(ctx: KCtx, innerBound: List String): Bool =
@@ -893,7 +909,7 @@ acc <- MkTerm { tspan: form.pos, tscm: tform, tnode: TmLet(bvd, bval, @acc) }
                         let initBound = foldl(ps, [vname], (acc, pvd: VarDecl) -> Cons(pvd.vname, acc));
                         let seenAstFv: Map String Bool = mapNew();
                         let rawAstFvs = cell Nil;
-                        collectAstFreeLocals(outerEnv, bd, initBound, seenAstFv, rawAstFvs);
+                        collectAstFreeLocals(outerEnv, @ctx.kPolyLifted, bd, initBound, seenAstFv, rawAstFvs);
                         let sortedFvNames = sortUniqueStrings(@rawAstFvs);
                         let fvDeclsRev = cell Nil;
                         forEach(sortedFvNames, fvn -> {
