@@ -226,8 +226,10 @@ def main():
             if (
                 "script mode" in title
                 or "script cache" in title
-                or "core ir eval" in title
+                or "core ir interpreter" in title
+                or "parser parsec" in title
                 or "legacy unencoded" in title
+                or "literal-backslash" in title
                 or "blocking capture" in title
                 or "wave 1b" in title
                 or "incremental multi-cgu" in title

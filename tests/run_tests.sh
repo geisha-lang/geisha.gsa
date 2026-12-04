@@ -2295,25 +2295,25 @@ fi
 # 322. Script Mode Astra Round 1 regressions & JS exit/error parity
 SCRIPT_HOME="$TMP_DIR/script_home"
 mkdir -p "$SCRIPT_HOME"
-OUT_OPT_TRY="$(HOME="$SCRIPT_HOME" "$SIDRA_BIN" eval --dev --runtime "$SIDRA_RUNTIME" 'let a = Some(1)?; printLn("opt-ok")')"
+OUT_OPT_TRY="$(HOME="$SCRIPT_HOME" "$SIDRA_BIN" eval --runtime "$SIDRA_RUNTIME" 'let a = Some(1)?; printLn("opt-ok")')"
 if [ "$OUT_OPT_TRY" != "opt-ok" ]; then
     echo "FAIL [astra_opt_try]: expected 'opt-ok', got '$OUT_OPT_TRY'" >&2
     exit 1
 fi
-OUT_OK_SHADOW="$(HOME="$SCRIPT_HOME" "$SIDRA_BIN" eval --dev --runtime "$SIDRA_RUNTIME" 'use std.str.parseInt; let Ok = (v: Void) -> 3; let a = parseInt("1")?; printLn("shadow-ok")')"
+OUT_OK_SHADOW="$(HOME="$SCRIPT_HOME" "$SIDRA_BIN" eval --runtime "$SIDRA_RUNTIME" 'use std.str.parseInt; let Ok = (v: Void) -> 3; let a = parseInt("1")?; printLn("shadow-ok")')"
 if [ "$OUT_OK_SHADOW" != "shadow-ok" ]; then
     echo "FAIL [astra_ok_shadow]: expected 'shadow-ok', got '$OUT_OK_SHADOW'" >&2
     exit 1
 fi
 set +e
-OUT_VAR_ERR="$(HOME="$SCRIPT_HOME" "$SIDRA_BIN" eval --dev --runtime "$SIDRA_RUNTIME" 'use std.str.parseInt; let a = parseInt("1")?; let e: Result Int String = Err("var-boom"); e' 2>&1)"
+OUT_VAR_ERR="$(HOME="$SCRIPT_HOME" "$SIDRA_BIN" eval --runtime "$SIDRA_RUNTIME" 'use std.str.parseInt; let a = parseInt("1")?; let e: Result Int String = Err("var-boom"); e' 2>&1)"
 RC_VAR_ERR=$?
 set -e
 if [ "$RC_VAR_ERR" -eq 0 ] || ! printf '%s' "$OUT_VAR_ERR" | grep -q 'error: var-boom'; then
     echo "FAIL [astra_trailing_err_var]: expected rc!=0 + 'error: var-boom', got rc=$RC_VAR_ERR out='$OUT_VAR_ERR'" >&2
     exit 1
 fi
-OUT_PHANTOM_TRY="$(HOME="$SCRIPT_HOME" "$SIDRA_BIN" eval --dev --runtime "$SIDRA_RUNTIME" 'let a = Ok(1)?; printLn("phantom-ok")')"
+OUT_PHANTOM_TRY="$(HOME="$SCRIPT_HOME" "$SIDRA_BIN" eval --runtime "$SIDRA_RUNTIME" 'let a = Ok(1)?; printLn("phantom-ok")')"
 if [ "$OUT_PHANTOM_TRY" != "phantom-ok" ]; then
     echo "FAIL [astra_phantom_err_try]: expected 'phantom-ok', got '$OUT_PHANTOM_TRY'" >&2
     exit 1
@@ -2325,12 +2325,12 @@ if [ "$OUT_MAX1_A" != "m1a" ] || [ "$OUT_MAX1_B" != "m1b" ]; then
     echo "FAIL [astra_cache_max1]: expected 'm1a'/'m1b', got '$OUT_MAX1_A'/'$OUT_MAX1_B'" >&2
     exit 1
 fi
-OUT_SEND_RL="$(printf 'from-bg\n' | HOME="$SCRIPT_HOME" "$SIDRA_BIN" eval --dev --runtime "$SIDRA_RUNTIME" 'use sys.io.readLine; use std.task.{spawn, await}; let t = spawn(() -> readLine()); match await(t) { Some(s) -> printLn(s), None -> printLn("NONE") }')"
+OUT_SEND_RL="$(printf 'from-bg\n' | HOME="$SCRIPT_HOME" "$SIDRA_BIN" eval --runtime "$SIDRA_RUNTIME" 'use sys.io.readLine; use std.task.{spawn, await}; let t = spawn(() -> readLine()); match await(t) { Some(s) -> printLn(s), None -> printLn("NONE") }')"
 if [ "$OUT_SEND_RL" != "from-bg" ]; then
     echo "FAIL [astra_send_readline]: expected 'from-bg', got '$OUT_SEND_RL'" >&2
     exit 1
 fi
-OUT_NUL_CR="$("$PYTHON" -c 'import sys; sys.stdout.buffer.write(b"a\r\x00b\n")' | HOME="$SCRIPT_HOME" "$SIDRA_BIN" eval --dev --runtime "$SIDRA_RUNTIME" 'use sys.io.readLine; use std.str.intToStr; match readLine() { Some(s) -> printLn(intToStr(strLen(s)) + ":" + intToStr(strByteAt(s, 0)) + "," + intToStr(strByteAt(s, 1)) + "," + intToStr(strByteAt(s, 2)) + "," + intToStr(strByteAt(s, 3))), None -> printLn("NONE") }')"
+OUT_NUL_CR="$("$PYTHON" -c 'import sys; sys.stdout.buffer.write(b"a\r\x00b\n")' | HOME="$SCRIPT_HOME" "$SIDRA_BIN" eval --runtime "$SIDRA_RUNTIME" 'use sys.io.readLine; use std.str.intToStr; match readLine() { Some(s) -> printLn(intToStr(strLen(s)) + ":" + intToStr(strByteAt(s, 0)) + "," + intToStr(strByteAt(s, 1)) + "," + intToStr(strByteAt(s, 2)) + "," + intToStr(strByteAt(s, 3))), None -> printLn("NONE") }')"
 if [ "$OUT_NUL_CR" != "4:97,13,0,98" ]; then
     echo "FAIL [astra_nul_before_cr]: expected '4:97,13,0,98', got '$OUT_NUL_CR'" >&2
     exit 1
@@ -6549,7 +6549,7 @@ def main(): Void = {
     }
 }
 EOF
-"$SIDRA_BIN" --src-root src --pkg "parsec=$PARSEC_PKG_SRC" --pkg "json=$JSON_PKG_SRC" --pkg "toml=$TOML_PKG_SRC" --dep "json:parsec=parsec" --dep "toml:parsec=parsec" -o "$TMP_DIR/t39_win64_abi" "$TMP_DIR/t39_win64_abi.sdr"
+"$SIDRA_BIN" --dev --src-root src --pkg "parsec=$PARSEC_PKG_SRC" --pkg "json=$JSON_PKG_SRC" --pkg "toml=$TOML_PKG_SRC" --dep "json:parsec=parsec" --dep "toml:parsec=parsec" -o "$TMP_DIR/t39_win64_abi" "$TMP_DIR/t39_win64_abi.sdr"
 assert_eq "win64_c_abi_and_blocking_capture" "1|1|1|1|1|1" "$("$TMP_DIR/t39_win64_abi")"
 
 # 414. Blocking capture callee-saved register GC roots under -O2 across a blocking FFI call + major GC
@@ -9501,13 +9501,13 @@ def main(): Void = printLn(label())
 EOF
 ABS_SIDRA_T51="$(cd "$(dirname "$SIDRA_BIN")" && pwd)/$(basename "$SIDRA_BIN")"
 ABS_RT_T51="$(cd "$(dirname "$SIDRA_RUNTIME")" && pwd)/$(basename "$SIDRA_RUNTIME")"
-(cd "$TMP_DIR/t51_anc/scratch" && "$ABS_SIDRA_T51" --src-root . --runtime "$ABS_RT_T51" -o "$TMP_DIR/t51_sib$EXE_EXT" main.sdr)
+(cd "$TMP_DIR/t51_anc/scratch" && "$ABS_SIDRA_T51" --dev --src-root . --runtime "$ABS_RT_T51" -o "$TMP_DIR/t51_sib$EXE_EXT" main.sdr)
 assert_eq "cli_src_root_sibling_beats_ancestor_dep_native" "sibling" "$("$TMP_DIR/t51_sib$EXE_EXT")"
 if command -v node >/dev/null 2>&1; then
     (cd "$TMP_DIR/t51_anc/scratch" && "$ABS_SIDRA_T51" --target js --src-root . -o "$TMP_DIR/t51_sib.mjs" main.sdr)
     assert_eq "cli_src_root_sibling_beats_ancestor_dep_js" "sibling" "$(node "$TMP_DIR/t51_sib.mjs")"
 fi
-(cd "$TMP_DIR/t51_anc/scratch" && "$ABS_SIDRA_T51" --src-root "$TMP_DIR/t51_anc" --runtime "$ABS_RT_T51" -o "$TMP_DIR/t51_proj$EXE_EXT" main.sdr)
+(cd "$TMP_DIR/t51_anc/scratch" && "$ABS_SIDRA_T51" --dev --src-root "$TMP_DIR/t51_anc" --runtime "$ABS_RT_T51" -o "$TMP_DIR/t51_proj$EXE_EXT" main.sdr)
 assert_eq "cli_src_root_manifest_loads_dep_native" "dependency" "$("$TMP_DIR/t51_proj$EXE_EXT")"
 printf 'version = [\n' > "$TMP_DIR/t51_anc/sidra.lock"
 if (cd "$TMP_DIR/t51_anc/scratch" && "$ABS_SIDRA_T51" --src-root "$TMP_DIR/t51_anc" --runtime "$ABS_RT_T51" -o "$TMP_DIR/t51_badlock$EXE_EXT" main.sdr) >/dev/null 2>&1; then
@@ -9519,9 +9519,9 @@ case "$T51_BADLOCK_JSON" in
     *'"ok":false'*'TOML'*) ;;
     *) echo "FAIL [cli_src_root_bad_lock_check_json]: expected ok:false TOML error, got: $T51_BADLOCK_JSON" >&2; exit 1 ;;
 esac
-(cd "$TMP_DIR/t51_anc/scratch" && "$ABS_SIDRA_T51" --src-root . --runtime "$ABS_RT_T51" -o "$TMP_DIR/t51_sib_badlock$EXE_EXT" main.sdr)
+(cd "$TMP_DIR/t51_anc/scratch" && "$ABS_SIDRA_T51" --dev --src-root . --runtime "$ABS_RT_T51" -o "$TMP_DIR/t51_sib_badlock$EXE_EXT" main.sdr)
 assert_eq "cli_src_root_subdir_isolated_from_bad_lock" "sibling" "$("$TMP_DIR/t51_sib_badlock$EXE_EXT")"
-(cd "$TMP_DIR/t51_anc/scratch" && "$ABS_SIDRA_T51" --src-root "$TMP_DIR/t51_anc" --pkg "foo=$TMP_DIR/t51_anc/dep/src" --runtime "$ABS_RT_T51" -o "$TMP_DIR/t51_pkg_override$EXE_EXT" main.sdr)
+(cd "$TMP_DIR/t51_anc/scratch" && "$ABS_SIDRA_T51" --dev --src-root "$TMP_DIR/t51_anc" --pkg "foo=$TMP_DIR/t51_anc/dep/src" --runtime "$ABS_RT_T51" -o "$TMP_DIR/t51_pkg_override$EXE_EXT" main.sdr)
 assert_eq "cli_src_root_explicit_pkg_overrides_bad_lock" "dependency" "$("$TMP_DIR/t51_pkg_override$EXE_EXT")"
 rm -f "$TMP_DIR/t51_anc/sidra.lock"
 
@@ -9759,8 +9759,8 @@ if [ -f "./build/stage2.ll" ]; then
         echo "FAIL [stage2_portable_ir_no_arch_intrinsics]: found target-specific SIMD intrinsic declaration in build/stage2.ll!" >&2
         exit 1
     fi
+    PASS=$((PASS + 1))
 fi
-PASS=$((PASS + 1))
 
 "$SIDRA_BIN" -e -o "$TMP_DIR/owned_container.ll" tests/owned_container.sdr
 OWNED_IR="$(sed -n '/^define .*@scalarGrowth(/,/^}/p' "$TMP_DIR/owned_container.ll")"

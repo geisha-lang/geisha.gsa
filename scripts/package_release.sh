@@ -104,9 +104,17 @@ PY
 }
 
 mkdir -p "$DIST_DIR"
-PKG_BIN="${SIDRA_BIN:-$BUILD_DIR/sidra3${EXE_EXT}}"
-if [ ! -f "$PKG_BIN" ] && [ -f "$BUILD_DIR/sidra2${EXE_EXT}" ]; then
-    PKG_BIN="$BUILD_DIR/sidra2${EXE_EXT}"
+if [ -n "${SIDRA_BIN:-}" ]; then
+    PKG_BIN="$SIDRA_BIN"
+    if [ ! -f "$PKG_BIN" ]; then
+        echo "ERROR: SIDRA_BIN does not exist: $PKG_BIN" >&2
+        exit 1
+    fi
+else
+    PKG_BIN="$BUILD_DIR/sidra3${EXE_EXT}"
+    if [ ! -f "$PKG_BIN" ] && [ -f "$BUILD_DIR/sidra2${EXE_EXT}" ]; then
+        PKG_BIN="$BUILD_DIR/sidra2${EXE_EXT}"
+    fi
 fi
 package_one "$OS_NAME" "$ARCH_NAME" "$PKG_BIN" "$BUILD_DIR/libsidra_runtime.a"
 
@@ -117,10 +125,14 @@ if [ "${PACKAGE_DARWIN_X86_64:-0}" = "1" ] && [ "$OS_NAME" = "darwin" ] && [ "$A
     mkdir -p "$X64_DIR"
 
     MACOSX_DEPLOYMENT_TARGET=14.0 "$CC" -target x86_64-apple-macosx14.0 -O2 -Wall -Wextra -Iruntime/include -c runtime/base.c -o "$X64_DIR/base.o" &
+    p1=$!
     MACOSX_DEPLOYMENT_TARGET=14.0 "$CC" -target x86_64-apple-macosx14.0 -O2 -Wall -Wextra -Iruntime/include -c runtime/sdr_sys.c -o "$X64_DIR/sdr_sys.o" &
+    p2=$!
     MACOSX_DEPLOYMENT_TARGET=14.0 "$CC" -target x86_64-apple-macosx14.0 -O2 -Wall -Wextra -Iruntime/include -c runtime/runtime/gc_bitmap.c -o "$X64_DIR/gc_bitmap.o" &
+    p3=$!
     MACOSX_DEPLOYMENT_TARGET=14.0 "$CC" -target x86_64-apple-macosx14.0 -O2 -Wall -Wextra -Iruntime/include -c runtime/runtime/sdr_conc.c -o "$X64_DIR/sdr_conc.o" &
-    wait
+    p4=$!
+    wait "$p1" "$p2" "$p3" "$p4"
     ar rcs "$X64_DIR/libsidra_runtime.a" "$X64_DIR/base.o" "$X64_DIR/sdr_sys.o" "$X64_DIR/gc_bitmap.o" "$X64_DIR/sdr_conc.o"
 
     SIDRA_TARGET_ARCH=x86_64 CC="$CC" "$PKG_BIN" build --runtime "$X64_DIR/libsidra_runtime.a" -O2 -o "$X64_DIR/sidra"

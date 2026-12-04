@@ -148,7 +148,7 @@ update-bootstrap: bootstrap
 	@echo "Updated portable bootstrap seed $(BOOTSTRAP_SEED)"
 
 dist: $(BUILD_DIR)/sidra2$(EXE_EXT) $(RUNTIME_LIB)
-	VERSION="$(VERSION)" DIST_DIR="$(DIST_DIR)" BUILD_DIR="$(BUILD_DIR)" CC="$(CC)" sh scripts/package_release.sh
+	VERSION="$(VERSION)" DIST_DIR="$(DIST_DIR)" BUILD_DIR="$(BUILD_DIR)" CC="$(CC)" SIDRA_BIN="$(BUILD_DIR)/sidra2$(EXE_EXT)" sh scripts/package_release.sh
 
 install: $(BUILD_DIR)/sidra3$(EXE_EXT) $(RUNTIME_LIB)
 	@mkdir -p "$(PREFIX)/bin" "$(PREFIX)/lib"
