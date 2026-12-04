@@ -107,8 +107,11 @@ stage0: $(BUILD_DIR)/sidra0$(EXE_EXT)
 $(BUILD_DIR)/stage0.ll: $(BOOTSTRAP_SEED) | $(BUILD_DIR)
 	xz -dc $(BOOTSTRAP_SEED) > $(BUILD_DIR)/stage0.ll
 
-$(BUILD_DIR)/sidra0$(EXE_EXT): $(BUILD_DIR)/stage0.ll $(RUNTIME_LIB)
-	$(HOST_ENV) $(CC) $(HOST_TARGET) $(STAGE0_OPT) -Wno-override-module $(HOST_PTHREAD) -x ir $(BUILD_DIR)/stage0.ll -x none $(RUNTIME_LIB) $(HOST_LIBS) -o $(BUILD_DIR)/sidra0$(EXE_EXT)
+$(BUILD_DIR)/stage0.o: $(BUILD_DIR)/stage0.ll | $(BUILD_DIR)
+	$(HOST_ENV) $(CC) $(HOST_TARGET) $(STAGE0_OPT) -Wno-override-module -x ir -c $(BUILD_DIR)/stage0.ll -o $(BUILD_DIR)/stage0.o
+
+$(BUILD_DIR)/sidra0$(EXE_EXT): $(BUILD_DIR)/stage0.o $(RUNTIME_LIB)
+	$(HOST_ENV) $(CC) $(HOST_TARGET) $(STAGE0_OPT) $(HOST_PTHREAD) $(BUILD_DIR)/stage0.o $(RUNTIME_LIB) $(HOST_LIBS) -o $(BUILD_DIR)/sidra0$(EXE_EXT)
 
 stage1: $(BUILD_DIR)/sidra1$(EXE_EXT)
 
@@ -123,8 +126,8 @@ stage2: $(BUILD_DIR)/sidra2$(EXE_EXT)
 $(BUILD_DIR)/stage2.ll: $(BUILD_DIR)/sidra1$(EXE_EXT) $(wildcard src/*.sdr src/*/*.sdr src/*/*/*.sdr) sidra.toml sidra.lock
 	$(BUILD_DIR)/sidra1$(EXE_EXT) build -e -o $(BUILD_DIR)/stage2.ll
 
-$(BUILD_DIR)/sidra2$(EXE_EXT): $(BUILD_DIR)/stage2.ll $(RUNTIME_LIB)
-	$(HOST_ENV) $(CC) $(HOST_TARGET) -O2 -Wno-override-module $(HOST_PTHREAD) -x ir $(BUILD_DIR)/stage2.ll -x none $(RUNTIME_LIB) $(HOST_LIBS) -o $(BUILD_DIR)/sidra2$(EXE_EXT)
+$(BUILD_DIR)/sidra2$(EXE_EXT): $(BUILD_DIR)/sidra1$(EXE_EXT) $(RUNTIME_LIB) $(wildcard src/*.sdr src/*/*.sdr src/*/*/*.sdr) sidra.toml sidra.lock
+	$(HOST_ENV) CC="$(CC)" $(BUILD_DIR)/sidra1$(EXE_EXT) build --runtime $(RUNTIME_LIB) -O2 -o $(BUILD_DIR)/sidra2$(EXE_EXT)
 
 stage3: $(BUILD_DIR)/sidra3$(EXE_EXT)
 
@@ -144,7 +147,7 @@ update-bootstrap: bootstrap
 	xz -9 -e -c $(BUILD_DIR)/stage3.ll > $(BOOTSTRAP_SEED)
 	@echo "Updated portable bootstrap seed $(BOOTSTRAP_SEED)"
 
-dist: $(BUILD_DIR)/sidra3$(EXE_EXT) $(RUNTIME_LIB)
+dist: $(BUILD_DIR)/sidra2$(EXE_EXT) $(RUNTIME_LIB)
 	VERSION="$(VERSION)" DIST_DIR="$(DIST_DIR)" BUILD_DIR="$(BUILD_DIR)" CC="$(CC)" sh scripts/package_release.sh
 
 install: $(BUILD_DIR)/sidra3$(EXE_EXT) $(RUNTIME_LIB)

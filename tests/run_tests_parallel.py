@@ -215,13 +215,26 @@ def main():
                 parallel_sections.append((idx, title, body))
 
         # Longest Processing Time first to minimize tail latency.
-        # Weight external Python test suites heavily so short wrapper sections
-        # (like the 5-line `test_lsp.py` invocation) start immediately instead of at the tail.
+        # Weight external Python test suites & known heavy compile-loop sections heavily
+        # so they start immediately instead of at the tail on 3-4 core CI runners.
         def _est_weight(item):
+            title = item[1].lower()
             body = item[2]
             w = len(body)
             if any("test_lsp.py" in l or "test_diff_fuzz.py" in l or "test_watch.py" in l for l in body):
                 w += 5000
+            if (
+                "script mode" in title
+                or "script cache" in title
+                or "core ir eval" in title
+                or "legacy unencoded" in title
+                or "blocking capture" in title
+                or "wave 1b" in title
+                or "incremental multi-cgu" in title
+                or "wasm-gc" in title
+                or "static documentation" in title
+            ):
+                w += 3000
             return w
 
         parallel_sections.sort(key=_est_weight, reverse=True)

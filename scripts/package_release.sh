@@ -104,7 +104,11 @@ PY
 }
 
 mkdir -p "$DIST_DIR"
-package_one "$OS_NAME" "$ARCH_NAME" "$BUILD_DIR/sidra3${EXE_EXT}" "$BUILD_DIR/libsidra_runtime.a"
+PKG_BIN="${SIDRA_BIN:-$BUILD_DIR/sidra3${EXE_EXT}}"
+if [ ! -f "$PKG_BIN" ] && [ -f "$BUILD_DIR/sidra2${EXE_EXT}" ]; then
+    PKG_BIN="$BUILD_DIR/sidra2${EXE_EXT}"
+fi
+package_one "$OS_NAME" "$ARCH_NAME" "$PKG_BIN" "$BUILD_DIR/libsidra_runtime.a"
 
 # Optional cross-packaging of darwin-x86_64 on Apple Silicon macOS using the Universal SDK
 if [ "${PACKAGE_DARWIN_X86_64:-0}" = "1" ] && [ "$OS_NAME" = "darwin" ] && [ "$ARCH_NAME" = "arm64" ]; then
@@ -112,13 +116,14 @@ if [ "${PACKAGE_DARWIN_X86_64:-0}" = "1" ] && [ "$OS_NAME" = "darwin" ] && [ "$A
     rm -rf "$X64_DIR"
     mkdir -p "$X64_DIR"
 
-    MACOSX_DEPLOYMENT_TARGET=14.0 "$CC" -target x86_64-apple-macosx14.0 -O2 -Wall -Wextra -Iruntime/include -c runtime/base.c -o "$X64_DIR/base.o"
-    MACOSX_DEPLOYMENT_TARGET=14.0 "$CC" -target x86_64-apple-macosx14.0 -O2 -Wall -Wextra -Iruntime/include -c runtime/sdr_sys.c -o "$X64_DIR/sdr_sys.o"
-    MACOSX_DEPLOYMENT_TARGET=14.0 "$CC" -target x86_64-apple-macosx14.0 -O2 -Wall -Wextra -Iruntime/include -c runtime/runtime/gc_bitmap.c -o "$X64_DIR/gc_bitmap.o"
-    MACOSX_DEPLOYMENT_TARGET=14.0 "$CC" -target x86_64-apple-macosx14.0 -O2 -Wall -Wextra -Iruntime/include -c runtime/runtime/sdr_conc.c -o "$X64_DIR/sdr_conc.o"
+    MACOSX_DEPLOYMENT_TARGET=14.0 "$CC" -target x86_64-apple-macosx14.0 -O2 -Wall -Wextra -Iruntime/include -c runtime/base.c -o "$X64_DIR/base.o" &
+    MACOSX_DEPLOYMENT_TARGET=14.0 "$CC" -target x86_64-apple-macosx14.0 -O2 -Wall -Wextra -Iruntime/include -c runtime/sdr_sys.c -o "$X64_DIR/sdr_sys.o" &
+    MACOSX_DEPLOYMENT_TARGET=14.0 "$CC" -target x86_64-apple-macosx14.0 -O2 -Wall -Wextra -Iruntime/include -c runtime/runtime/gc_bitmap.c -o "$X64_DIR/gc_bitmap.o" &
+    MACOSX_DEPLOYMENT_TARGET=14.0 "$CC" -target x86_64-apple-macosx14.0 -O2 -Wall -Wextra -Iruntime/include -c runtime/runtime/sdr_conc.c -o "$X64_DIR/sdr_conc.o" &
+    wait
     ar rcs "$X64_DIR/libsidra_runtime.a" "$X64_DIR/base.o" "$X64_DIR/sdr_sys.o" "$X64_DIR/gc_bitmap.o" "$X64_DIR/sdr_conc.o"
 
-    MACOSX_DEPLOYMENT_TARGET=14.0 "$CC" -target x86_64-apple-macosx14.0 -O2 -Wno-override-module -pthread -x ir "$BUILD_DIR/stage3.ll" -x none "$X64_DIR/libsidra_runtime.a" -o "$X64_DIR/sidra"
+    SIDRA_TARGET_ARCH=x86_64 CC="$CC" "$PKG_BIN" build --runtime "$X64_DIR/libsidra_runtime.a" -O2 -o "$X64_DIR/sidra"
     package_one "darwin" "x86_64" "$X64_DIR/sidra" "$X64_DIR/libsidra_runtime.a"
     rm -rf "$X64_DIR"
 fi

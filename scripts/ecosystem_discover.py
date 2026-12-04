@@ -131,7 +131,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, default=CONFIG_PATH)
     parser.add_argument("--repo", default="", help="Optional single repository name to filter")
-    parser.add_argument("--linux-shards", type=int, default=4, help="Number of Linux runner shards")
+    parser.add_argument("--linux-shards", type=int, default=6, help="Number of Linux runner shards")
     parser.add_argument("--github-output", type=Path, default=None, help="Path to $GITHUB_OUTPUT")
     args = parser.parse_args()
 

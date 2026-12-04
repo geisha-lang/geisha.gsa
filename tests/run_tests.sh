@@ -2250,12 +2250,14 @@ if [ "$RC_NO_PROJ" -eq 0 ]; then
     exit 1
 fi
 
-# 32g: Bounded script cache eviction (`SIDRA_SCRIPT_CACHE_MAX`) + `sidra cache status/clean`
+# 321. Script cache eviction (`SIDRA_SCRIPT_CACHE_MAX`) & buffered I/O
+SCRIPT_HOME="$TMP_DIR/script_home"
+mkdir -p "$SCRIPT_HOME"
 EVICT_HOME="$TMP_DIR/evict_home"
 mkdir -p "$EVICT_HOME/.sidra/cache/p/fake_pkg"
 printf 'keep' > "$EVICT_HOME/.sidra/cache/p/fake_pkg/marker.txt"
 for k in 1 2 3 4 5 6; do
-    HOME="$EVICT_HOME" SIDRA_SCRIPT_CACHE_MAX=4 "$SIDRA_BIN" eval --native --runtime "$SIDRA_RUNTIME" "printLn(\"k$k\")" >/dev/null
+    HOME="$EVICT_HOME" SIDRA_SCRIPT_CACHE_MAX=4 "$SIDRA_BIN" eval --dev --native --runtime "$SIDRA_RUNTIME" "printLn(\"k$k\")" >/dev/null
 done
 EVICT_CNT=$(find "$EVICT_HOME/.sidra/cache/scripts" -maxdepth 1 -type f -name 'e_*' ! -name '*.deps' | wc -l | tr -d ' ')
 if [ "$EVICT_CNT" -gt 4 ]; then
@@ -2290,43 +2292,45 @@ if [ "$OUT_BUF_IO" != "$EXP_BUF_IO" ]; then
     exit 1
 fi
 
-# 32i: Astra Round 1 regressions (Option ?, let Ok shadowing, trailing Err var, phantom-err Ok(1)?, MAX=1 eviction, Send spawn readLine, NUL-before-CR, JS main exit & Err string)
-OUT_OPT_TRY="$(HOME="$SCRIPT_HOME" "$SIDRA_BIN" eval --runtime "$SIDRA_RUNTIME" 'let a = Some(1)?; printLn("opt-ok")')"
+# 322. Script Mode Astra Round 1 regressions & JS exit/error parity
+SCRIPT_HOME="$TMP_DIR/script_home"
+mkdir -p "$SCRIPT_HOME"
+OUT_OPT_TRY="$(HOME="$SCRIPT_HOME" "$SIDRA_BIN" eval --dev --runtime "$SIDRA_RUNTIME" 'let a = Some(1)?; printLn("opt-ok")')"
 if [ "$OUT_OPT_TRY" != "opt-ok" ]; then
     echo "FAIL [astra_opt_try]: expected 'opt-ok', got '$OUT_OPT_TRY'" >&2
     exit 1
 fi
-OUT_OK_SHADOW="$(HOME="$SCRIPT_HOME" "$SIDRA_BIN" eval --runtime "$SIDRA_RUNTIME" 'use std.str.parseInt; let Ok = (v: Void) -> 3; let a = parseInt("1")?; printLn("shadow-ok")')"
+OUT_OK_SHADOW="$(HOME="$SCRIPT_HOME" "$SIDRA_BIN" eval --dev --runtime "$SIDRA_RUNTIME" 'use std.str.parseInt; let Ok = (v: Void) -> 3; let a = parseInt("1")?; printLn("shadow-ok")')"
 if [ "$OUT_OK_SHADOW" != "shadow-ok" ]; then
     echo "FAIL [astra_ok_shadow]: expected 'shadow-ok', got '$OUT_OK_SHADOW'" >&2
     exit 1
 fi
 set +e
-OUT_VAR_ERR="$(HOME="$SCRIPT_HOME" "$SIDRA_BIN" eval --runtime "$SIDRA_RUNTIME" 'use std.str.parseInt; let a = parseInt("1")?; let e: Result Int String = Err("var-boom"); e' 2>&1)"
+OUT_VAR_ERR="$(HOME="$SCRIPT_HOME" "$SIDRA_BIN" eval --dev --runtime "$SIDRA_RUNTIME" 'use std.str.parseInt; let a = parseInt("1")?; let e: Result Int String = Err("var-boom"); e' 2>&1)"
 RC_VAR_ERR=$?
 set -e
 if [ "$RC_VAR_ERR" -eq 0 ] || ! printf '%s' "$OUT_VAR_ERR" | grep -q 'error: var-boom'; then
     echo "FAIL [astra_trailing_err_var]: expected rc!=0 + 'error: var-boom', got rc=$RC_VAR_ERR out='$OUT_VAR_ERR'" >&2
     exit 1
 fi
-OUT_PHANTOM_TRY="$(HOME="$SCRIPT_HOME" "$SIDRA_BIN" eval --runtime "$SIDRA_RUNTIME" 'let a = Ok(1)?; printLn("phantom-ok")')"
+OUT_PHANTOM_TRY="$(HOME="$SCRIPT_HOME" "$SIDRA_BIN" eval --dev --runtime "$SIDRA_RUNTIME" 'let a = Ok(1)?; printLn("phantom-ok")')"
 if [ "$OUT_PHANTOM_TRY" != "phantom-ok" ]; then
     echo "FAIL [astra_phantom_err_try]: expected 'phantom-ok', got '$OUT_PHANTOM_TRY'" >&2
     exit 1
 fi
 MAX1_HOME="$TMP_DIR/max1_home"
-OUT_MAX1_A="$(HOME="$MAX1_HOME" SIDRA_SCRIPT_CACHE_MAX=1 "$SIDRA_BIN" eval --native --runtime "$SIDRA_RUNTIME" 'printLn("m1a")')"
-OUT_MAX1_B="$(HOME="$MAX1_HOME" SIDRA_SCRIPT_CACHE_MAX=1 "$SIDRA_BIN" eval --native --runtime "$SIDRA_RUNTIME" 'printLn("m1b")')"
+OUT_MAX1_A="$(HOME="$MAX1_HOME" SIDRA_SCRIPT_CACHE_MAX=1 "$SIDRA_BIN" eval --dev --native --runtime "$SIDRA_RUNTIME" 'printLn("m1a")')"
+OUT_MAX1_B="$(HOME="$MAX1_HOME" SIDRA_SCRIPT_CACHE_MAX=1 "$SIDRA_BIN" eval --dev --native --runtime "$SIDRA_RUNTIME" 'printLn("m1b")')"
 if [ "$OUT_MAX1_A" != "m1a" ] || [ "$OUT_MAX1_B" != "m1b" ]; then
     echo "FAIL [astra_cache_max1]: expected 'm1a'/'m1b', got '$OUT_MAX1_A'/'$OUT_MAX1_B'" >&2
     exit 1
 fi
-OUT_SEND_RL="$(printf 'from-bg\n' | HOME="$SCRIPT_HOME" "$SIDRA_BIN" eval --runtime "$SIDRA_RUNTIME" 'use sys.io.readLine; use std.task.{spawn, await}; let t = spawn(() -> readLine()); match await(t) { Some(s) -> printLn(s), None -> printLn("NONE") }')"
+OUT_SEND_RL="$(printf 'from-bg\n' | HOME="$SCRIPT_HOME" "$SIDRA_BIN" eval --dev --runtime "$SIDRA_RUNTIME" 'use sys.io.readLine; use std.task.{spawn, await}; let t = spawn(() -> readLine()); match await(t) { Some(s) -> printLn(s), None -> printLn("NONE") }')"
 if [ "$OUT_SEND_RL" != "from-bg" ]; then
     echo "FAIL [astra_send_readline]: expected 'from-bg', got '$OUT_SEND_RL'" >&2
     exit 1
 fi
-OUT_NUL_CR="$("$PYTHON" -c 'import sys; sys.stdout.buffer.write(b"a\r\x00b\n")' | HOME="$SCRIPT_HOME" "$SIDRA_BIN" eval --runtime "$SIDRA_RUNTIME" 'use sys.io.readLine; use std.str.intToStr; match readLine() { Some(s) -> printLn(intToStr(strLen(s)) + ":" + intToStr(strByteAt(s, 0)) + "," + intToStr(strByteAt(s, 1)) + "," + intToStr(strByteAt(s, 2)) + "," + intToStr(strByteAt(s, 3))), None -> printLn("NONE") }')"
+OUT_NUL_CR="$("$PYTHON" -c 'import sys; sys.stdout.buffer.write(b"a\r\x00b\n")' | HOME="$SCRIPT_HOME" "$SIDRA_BIN" eval --dev --runtime "$SIDRA_RUNTIME" 'use sys.io.readLine; use std.str.intToStr; match readLine() { Some(s) -> printLn(intToStr(strLen(s)) + ":" + intToStr(strByteAt(s, 0)) + "," + intToStr(strByteAt(s, 1)) + "," + intToStr(strByteAt(s, 2)) + "," + intToStr(strByteAt(s, 3))), None -> printLn("NONE") }')"
 if [ "$OUT_NUL_CR" != "4:97,13,0,98" ]; then
     echo "FAIL [astra_nul_before_cr]: expected '4:97,13,0,98', got '$OUT_NUL_CR'" >&2
     exit 1
@@ -2358,7 +2362,9 @@ EOF
     fi
 fi
 
-# 32j: Milestone 2 — Core IR interpreter `sidra eval` auto-print & stateful `sidra repl`
+# 323. Core IR interpreter `sidra eval` auto-print & stateful `sidra repl`
+SCRIPT_HOME="$TMP_DIR/script_home"
+mkdir -p "$SCRIPT_HOME"
 OUT_EVAL_EXPR="$(HOME="$SCRIPT_HOME" "$SIDRA_BIN" eval '1 + 2')"
 if [ "$OUT_EVAL_EXPR" != "3" ]; then
     echo "FAIL [m2_eval_autoprint]: expected '3', got '$OUT_EVAL_EXPR'" >&2
@@ -6125,7 +6131,7 @@ LTM_OUT_1="$(
     SIDRA_HOME="$LTM_WORK/ghome" "$ABS_SIDRA_39" fetch >/dev/null &&
     grep -q "$LTM_SHA_PCT" sidra.lock &&
     grep -q 'raw_url' sidra.lock &&
-    SIDRA_HOME="$LTM_WORK/ghome" "$ABS_SIDRA_39" build --runtime "$ABS_RT_39" >/dev/null &&
+    SIDRA_HOME="$LTM_WORK/ghome" "$ABS_SIDRA_39" build --dev --runtime "$ABS_RT_39" >/dev/null &&
     "./build/ltm_app$EXE_EXT"
 )"
 if ! cmp -s "$LTM_WORK/app/sidra.toml.before" "$LTM_WORK/app/sidra.toml"; then
@@ -6146,7 +6152,7 @@ LTM_OUT_2="$(
     cd "$LTM_WORK/app" &&
     SIDRA_HOME="$LTM_WORK/ghome" "$ABS_SIDRA_39" fetch >/dev/null &&
     grep -q "$LTM_SHA_PCT" sidra.lock &&
-    SIDRA_HOME="$LTM_WORK/ghome" "$ABS_SIDRA_39" build --runtime "$ABS_RT_39" >/dev/null &&
+    SIDRA_HOME="$LTM_WORK/ghome" "$ABS_SIDRA_39" build --dev --runtime "$ABS_RT_39" >/dev/null &&
     "./build/ltm_app$EXE_EXT"
 )"
 if [ "$IS_WIN" = "0" ]; then chmod 644 "$LTM_WORK/app/sidra.toml"; fi
@@ -6192,7 +6198,7 @@ LTM_TRANS_OUT="$(
     rm -rf "$LTM_WORK/ghome/cache" &&
     SIDRA_HOME="$LTM_WORK/ghome" "$ABS_SIDRA_39" fetch >/dev/null &&
     grep -q "$LTM_SHA_PCT" sidra.lock &&
-    SIDRA_HOME="$LTM_WORK/ghome" "$ABS_SIDRA_39" build --runtime "$ABS_RT_39" >/dev/null &&
+    SIDRA_HOME="$LTM_WORK/ghome" "$ABS_SIDRA_39" build --dev --runtime "$ABS_RT_39" >/dev/null &&
     "./build/trans_app$EXE_EXT"
 )"
 assert_eq "pkg_legacy_transitive_litpct_two_fetches_stable" "708" "$LTM_TRANS_OUT"
@@ -6205,11 +6211,14 @@ LTM_CACHE_ONLY_OUT="$(
     cd "$LTM_WORK/app" &&
     SIDRA_HOME="$LTM_WORK/ghome" "$ABS_SIDRA_39" fetch >/dev/null &&
     grep -q "$LTM_SHA_PCT" sidra.lock &&
-    SIDRA_HOME="$LTM_WORK/ghome" "$ABS_SIDRA_39" build --runtime "$ABS_RT_39" >/dev/null &&
+    SIDRA_HOME="$LTM_WORK/ghome" "$ABS_SIDRA_39" build --dev --runtime "$ABS_RT_39" >/dev/null &&
     "./build/ltm_app$EXE_EXT"
 )"
 assert_eq "pkg_legacy_cache_only_litpct_ignores_space_sibling" "707" "$LTM_CACHE_ONLY_OUT"
 
+# 4131. Legacy unencoded sidra.toml migration: scoped raw_url & sidra.local.toml stability
+ABS_SIDRA_39="$(cd "$(dirname "$SIDRA_BIN")" && pwd)/$(basename "$SIDRA_BIN")"
+ABS_RT_39="$(cd "$(dirname "$SIDRA_RUNTIME")" && pwd)/$(basename "$SIDRA_RUNTIME")"
 # Fixture 4: After migrating legacy alias `literal` (`dep%20one` -> 101), adding the space repo
 # via `sidra add` under a new alias `spaced` (`dep one` -> 202) MUST NOT be hijacked by `raw_url`!
 SCP_WORK="$TMP_DIR/t39_scoped_raw_url"
@@ -6287,7 +6296,7 @@ SCP_OUT="$(
     SIDRA_HOME="$SCP_WORK/ghome" "$ABS_SIDRA_39" fetch >/dev/null &&
     grep -q "$SCP_SHA_LIT" sidra.lock &&
     grep -q "$SCP_SHA_SP" sidra.lock &&
-    SIDRA_HOME="$SCP_WORK/ghome" "$ABS_SIDRA_39" build --runtime "$ABS_RT_39" >/dev/null &&
+    SIDRA_HOME="$SCP_WORK/ghome" "$ABS_SIDRA_39" build --dev --runtime "$ABS_RT_39" >/dev/null &&
     "./build/scp_app$EXE_EXT"
 )"
 assert_eq "pkg_legacy_raw_url_scoped_no_hijack_new_add_spaced" "101|202" "$SCP_OUT"
@@ -6332,7 +6341,7 @@ SCP_DIRECT_OUT="$(
     SIDRA_HOME="$SCP_WORK/ghome_dir" "$ABS_SIDRA_39" fetch >/dev/null &&
     grep -q "$SCP_SHA_LIT" sidra.lock &&
     grep -q "$SCP_SHA_SP" sidra.lock &&
-    SIDRA_HOME="$SCP_WORK/ghome_dir" "$ABS_SIDRA_39" build --runtime "$ABS_RT_39" >/dev/null &&
+    SIDRA_HOME="$SCP_WORK/ghome_dir" "$ABS_SIDRA_39" build --dev --runtime "$ABS_RT_39" >/dev/null &&
     "./build/scp_app_direct$EXE_EXT"
 )"
 assert_eq "pkg_legacy_v1_direct_add_spaced_no_prior_fetch" "101|202" "$SCP_DIRECT_OUT"
@@ -6349,7 +6358,7 @@ SCP_UPSERT_OUT="$(
     SIDRA_HOME="$SCP_WORK/ghome" "$ABS_SIDRA_39" add "$SCP_WORK/dep one" --as literal --version 0.1.0 >/dev/null &&
     grep -q "$SCP_SHA_SP" sidra.lock &&
     SIDRA_HOME="$SCP_WORK/ghome" "$ABS_SIDRA_39" fetch >/dev/null &&
-    SIDRA_HOME="$SCP_WORK/ghome" "$ABS_SIDRA_39" build --runtime "$ABS_RT_39" >/dev/null &&
+    SIDRA_HOME="$SCP_WORK/ghome" "$ABS_SIDRA_39" build --dev --runtime "$ABS_RT_39" >/dev/null &&
     "./build/scp_app$EXE_EXT"
 )"
 assert_eq "pkg_legacy_add_upsert_replaces_migrated_alias" "202" "$SCP_UPSERT_OUT"
@@ -6394,7 +6403,7 @@ SCP_LOC_ADD_OUT="$(
     SIDRA_HOME="$SCP_WORK/ghome_loc" "$ABS_SIDRA_39" add "$SCP_WORK/dep one" --as spaced --version 0.1.0 >/dev/null &&
     SIDRA_HOME="$SCP_WORK/ghome_loc" "$ABS_SIDRA_39" fetch >/dev/null &&
     cmp -s sidra.lock.before sidra.lock &&
-    SIDRA_HOME="$SCP_WORK/ghome_loc" "$ABS_SIDRA_39" build --runtime "$ABS_RT_39" >/dev/null &&
+    SIDRA_HOME="$SCP_WORK/ghome_loc" "$ABS_SIDRA_39" build --dev --runtime "$ABS_RT_39" >/dev/null &&
     "./build/scp_app_local$EXE_EXT"
 )"
 assert_eq "pkg_legacy_local_toml_direct_add_spaced_stable" "101|202" "$SCP_LOC_ADD_OUT"
@@ -6409,11 +6418,14 @@ SCP_LOC_UPSERT_OUT="$(
     SIDRA_HOME="$SCP_WORK/ghome_loc" "$ABS_SIDRA_39" add "$SCP_WORK/dep one" --as literal --version 0.1.0 >/dev/null &&
     SIDRA_HOME="$SCP_WORK/ghome_loc" "$ABS_SIDRA_39" fetch >/dev/null &&
     cmp -s sidra.lock.before sidra.lock &&
-    SIDRA_HOME="$SCP_WORK/ghome_loc" "$ABS_SIDRA_39" build --runtime "$ABS_RT_39" >/dev/null &&
+    SIDRA_HOME="$SCP_WORK/ghome_loc" "$ABS_SIDRA_39" build --dev --runtime "$ABS_RT_39" >/dev/null &&
     "./build/scp_app_local$EXE_EXT"
 )"
 assert_eq "pkg_legacy_local_toml_upsert_replaces_alias_stable" "202" "$SCP_LOC_UPSERT_OUT"
 
+# 4132. POSIX literal-backslash bare repo & Win64 C ABI lowering
+ABS_SIDRA_39="$(cd "$(dirname "$SIDRA_BIN")" && pwd)/$(basename "$SIDRA_BIN")"
+ABS_RT_39="$(cd "$(dirname "$SIDRA_RUNTIME")" && pwd)/$(basename "$SIDRA_RUNTIME")"
 # POSIX filename with literal backslash (`dep\one`) must NOT be mangled by winSlashNorm
 if [ "$IS_WIN" = "0" ]; then
     BS_WORK="$TMP_DIR/t39_posix_bs"
@@ -6463,7 +6475,7 @@ EOF
         cd "$BS_WORK/app" &&
         SIDRA_HOME="$BS_WORK/ghome" "$ABS_SIDRA_39" fetch >/dev/null &&
         grep -q "$BS_SHA_A" sidra.lock &&
-        SIDRA_HOME="$BS_WORK/ghome" "$ABS_SIDRA_39" build --runtime "$ABS_RT_39" >/dev/null &&
+        SIDRA_HOME="$BS_WORK/ghome" "$ABS_SIDRA_39" build --dev --runtime "$ABS_RT_39" >/dev/null &&
         "./build/bs_app$EXE_EXT"
     )"
     assert_eq "pkg_posix_backslash_repo_v1_lock_pinned" "404" "$BS_OUT"
