@@ -17967,6 +17967,56 @@ def nestedPolyLocalCapture(xs: List Int, label: String): Result (List String) St
     Ok(Cons(shadowFmt, xs2))
 }
 
+def applyIntFn(g: Int -> Int, n: Int): Int = g(n)
+
+def checkPolyShadowParam(x: Int): Int = {
+    let f = unused -> x;
+    let g = (x: Int, unused) -> f(true);
+    g(23, false)
+}
+
+def checkPolyShadowLocal(x: Int): Int = {
+    let f = unused -> x;
+    let g = unused -> { let x = 23; f(false) };
+    g(true)
+}
+
+def checkPolyShadowPass(x: Int): Int = {
+    let f = unused -> x;
+    let g = (x: Int, unused) -> applyIntFn(f, 0);
+    g(23, true)
+}
+
+def checkPolyShadowReturn(x: Int): Int -> Int = {
+    let f = unused -> x;
+    let g = (x: Int, unused) -> f;
+    g(23, false)
+}
+
+def checkPolyShadowGuard(x: Int): Int = {
+    let f = unused -> x;
+    let g = (n: Int, unused) -> match Some(n) {
+        Some(x) if (f(false) == 11) -> x,
+        _ -> 0,
+    };
+    g(23, true)
+}
+
+def checkPolyRhsSelfRef(x: Int): Int = {
+    let f = unused -> { let x = x + 1; x };
+    f(false)
+}
+
+def checkPolyNestedCompose(x: Int): Int = {
+    let outer = unused -> {
+        let inner = unused2 -> x;
+        let x = 99;
+        inner(false) + x
+    };
+    let x = 200;
+    outer(false) + x
+}
+
 def deepTailSum(n: Int, acc: Int): Int =
     if (n <= 0) acc else deepTailSum(n - 1, acc + 1)
 
@@ -17984,6 +18034,17 @@ def main(): Void = {
             if (a != "k:9" || b != "k:41" || c != "k:42!") panic("bad poly capture"),
         Ok(_) -> panic("unexpected list shape"),
         Err(e) -> panic("unexpected poly err: " + e),
+    };
+    let s1 = checkPolyShadowParam(11);
+    let s2 = checkPolyShadowLocal(11);
+    let s3 = checkPolyShadowPass(11);
+    let retFn = checkPolyShadowReturn(11);
+    let s4 = retFn(0);
+    let s5 = checkPolyShadowGuard(11);
+    let s6 = checkPolyRhsSelfRef(11);
+    let s7 = checkPolyNestedCompose(11);
+    if (s1 != 11 || s2 != 11 || s3 != 11 || s4 != 11 || s5 != 23 || s6 != 12 || s7 != 310) {
+        panic("bad poly lexical shadow: " + intToStr(s1) + "," + intToStr(s2) + "," + intToStr(s3) + "," + intToStr(s4) + "," + intToStr(s5) + "," + intToStr(s6) + "," + intToStr(s7))
     };
     let s = deepTailSum(500000, 0);
     if (s != 500000) panic("bad deepTailSum: " + intToStr(s));
@@ -18008,7 +18069,12 @@ if [ "$T76_O2_OUT" != "dev_poly_fv_and_tco_ok" ]; then
     echo "FAIL [dev_poly_fv_and_tco_o2]: expected dev_poly_fv_and_tco_ok, got: $T76_O2_OUT" >&2
     exit 1
 fi
-echo "PASS [dev_poly_fv_and_tco]: nested polymorphic '?' join/local capture forwarding and deep self-tail-recursion verified under --dev and -O2"
+T76_DBG_OUT="$("$SIDRA_BIN" run -g --no-cache --runtime "$SIDRA_RUNTIME" "$TMP_DIR/t76_dev_poly_fv_and_tco.sdr")"
+if [ "$T76_DBG_OUT" != "dev_poly_fv_and_tco_ok" ]; then
+    echo "FAIL [dev_poly_fv_and_tco_dbg]: expected dev_poly_fv_and_tco_ok, got: $T76_DBG_OUT" >&2
+    exit 1
+fi
+echo "PASS [dev_poly_fv_and_tco]: nested polymorphic '?' join/local capture forwarding, lexical shadowing, and deep self-tail-recursion verified under --dev, -O2, and -g"
 PASS=$((PASS + 1))
 
 echo "All $PASS end-to-end test suites passed!"
