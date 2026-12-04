@@ -1890,24 +1890,55 @@ def matchInstancePatternBounded(pat: Type, concrete: Type, sub: Map String Type,
         }
     }
 
-def hasDerivedInstanceForTypeBounded(pendingList: List PendingInstance, cname: String, targetTy: Type, budget: Cell Int): BoundedTypeCmp = match pendingList {
-    Nil -> CmpDiff,
-    Cons(pi, rest) ->
-        if (pi.piConceptName != cname) hasDerivedInstanceForTypeBounded(rest, cname, targetTy, budget)
-        else match pi.piImpls {
+def buildDerivedByHeadIndex(ctx: InferCtx, pendingList: List PendingInstance): Map String (List Type) = {
+    let idx: Map String (List Type) = mapNew();
+    forEach(pendingList, (pi: PendingInstance) ->
+        match pi.piImpls {
             Nil if (!allConceptMethodsHaveDefaults(pi.piConceptInfo)) -> match pi.piArgs {
                 Cons(patTy, Nil) -> {
-                    let sub: Map String Type = mapNew();
-                    match matchInstancePatternBounded(patTy, targetTy, sub, budget) {
-                        CmpEqual -> CmpEqual,
-                        CmpBudgetExceeded -> CmpBudgetExceeded,
-                        CmpDiff -> hasDerivedInstanceForTypeBounded(rest, cname, targetTy, budget),
-                    }
+                    let headKey = match decomposeAdtType(ctx.adtReg, patTy) {
+                        Some((adtNm, _)) -> pi.piConceptName + "#" + adtNm,
+                        None -> pi.piConceptName + "#*",
+                    };
+                    let prev = unwrapOr(mapGet(idx, headKey), Nil);
+                    mapInsert(idx, headKey, Cons(patTy, prev))
                 },
-                _ -> hasDerivedInstanceForTypeBounded(rest, cname, targetTy, budget),
+                _ -> (),
             },
-            _ -> hasDerivedInstanceForTypeBounded(rest, cname, targetTy, budget),
+            _ -> (),
+        }
+    );
+    idx
+}
+
+def matchDerivedPatListBounded(pats: List Type, targetTy: Type, budget: Cell Int): BoundedTypeCmp = match pats {
+    Nil -> CmpDiff,
+    Cons(patTy, rest) -> {
+        let sub: Map String Type = mapNew();
+        match matchInstancePatternBounded(patTy, targetTy, sub, budget) {
+            CmpEqual -> CmpEqual,
+            CmpBudgetExceeded -> CmpBudgetExceeded,
+            CmpDiff -> matchDerivedPatListBounded(rest, targetTy, budget),
+        }
+    },
+}
+
+def hasDerivedInstanceForTypeBounded(
+    derivedByHead: Map String (List Type),
+    cname: String,
+    adtNm: String,
+    targetTy: Type,
+    budget: Cell Int
+): BoundedTypeCmp = {
+    let exactPats = unwrapOr(mapGet(derivedByHead, cname + "#" + adtNm), Nil);
+    match matchDerivedPatListBounded(exactPats, targetTy, budget) {
+        CmpEqual -> CmpEqual,
+        CmpBudgetExceeded -> CmpBudgetExceeded,
+        CmpDiff -> {
+            let wildPats = unwrapOr(mapGet(derivedByHead, cname + "#*"), Nil);
+            matchDerivedPatListBounded(wildPats, targetTy, budget)
         },
+    }
 }
 
 def shallowTypeKeyRec(ty: Type, depth: Int, nodesLeft: Cell Int): String =
@@ -1919,15 +1950,15 @@ def shallowTypeKeyRec(ty: Type, depth: Int, nodesLeft: Cell Int): String =
             TyVar(v) -> "X:" + v,
             TyCon(c) -> "C:" + c,
             TyComp(b, a) -> "A(" + shallowTypeKeyRec(b, depth - 1, nodesLeft) + "," + shallowTypeKeyRec(a, depth - 1, nodesLeft) + ")",
-            TyTuple(es) -> "T" + intToStr(listLen(es)) + "(" + shallowTypeListKey(es, depth - 1, nodesLeft, 4) + ")",
-            TyArr(_, ps, r) -> "F" + intToStr(listLen(ps)) + "(" + shallowTypeKeyRec(r, depth - 1, nodesLeft) + ")",
+            TyTuple(es) -> "T(" + shallowTypeListKey(es, depth - 1, nodesLeft, 4) + ")",
+            TyArr(_, ps, r) -> "F(" + shallowTypeListKey(ps, depth - 1, nodesLeft, 3) + "->" + shallowTypeKeyRec(r, depth - 1, nodesLeft) + ")",
         }
     }
 
 def shallowTypeListKey(ts: List Type, depth: Int, nodesLeft: Cell Int, maxElems: Int): String =
-    if (maxElems <= 0 || @nodesLeft <= 0) ".."
-    else match ts {
+    match ts {
         Nil -> "",
+        _ if (maxElems <= 0 || @nodesLeft <= 0) -> "..",
         Cons(h, Nil) -> shallowTypeKeyRec(h, depth, nodesLeft),
         Cons(h, rest) -> shallowTypeKeyRec(h, depth, nodesLeft) + "," + shallowTypeListKey(rest, depth, nodesLeft, maxElems - 1),
     }
@@ -1960,7 +1991,7 @@ def checkTypeSeenBounded(bucket: List Type, target: Type, budget: Cell Int): Bou
 
 def checkTransparentNewtypeDeriveCycle(
     ctx: InferCtx,
-    pendingList: List PendingInstance,
+    derivedByHead: Map String (List Type),
     cname: String,
     startAdtName: String,
     startTargetTy: Type,
@@ -1981,7 +2012,7 @@ def checkTransparentNewtypeDeriveCycle(
             Some((adtNm, targs)) -> {
                 let derivedCheck =
                     if (@firstStep) CmpEqual
-                    else hasDerivedInstanceForTypeBounded(pendingList, cname, tyNow, cmpBudget);
+                    else hasDerivedInstanceForTypeBounded(derivedByHead, cname, adtNm, tyNow, cmpBudget);
                 firstStep <- false;
                 match derivedCheck {
                     CmpBudgetExceeded -> {
@@ -2056,7 +2087,7 @@ def checkTransparentNewtypeDeriveCycle(
 
 def synthesizeDerivedMethodImpls(
     ctx: InferCtx,
-    pendingList: List PendingInstance,
+    derivedByHead: Map String (List Type),
     cname: String,
     cinfo: ConceptInfo,
     expArgsFinal: List Type,
@@ -2081,7 +2112,7 @@ def synthesizeDerivedMethodImpls(
                 } else if (ainfo.isOpaque && modulePrefixOf(adtName) != instOwnerMod) {
                     Err(typeErr(sp, "Cannot derive concept '" + prettySymbolName(cname) + "' for opaque type '" + prettySymbolName(adtName) + "' outside its defining module"))
                 } else {
-                checkTransparentNewtypeDeriveCycle(ctx, pendingList, cname, adtName, targetTy, sp)?;
+                checkTransparentNewtypeDeriveCycle(ctx, derivedByHead, cname, adtName, targetTy, sp)?;
                 let repTy = buildAdtRepType(ainfo, adtTypeArgs);
                 let proxyRepTy = buildAdtProxyRepType(ainfo, adtTypeArgs);
                 let implsRev = cell Nil;
@@ -2371,6 +2402,7 @@ pub def inferPass4Instances(ctx: InferCtx, rawDefs: List Def): Result (List Def)
 
     // Pass 4b: Synthesize concrete/generic method `Def`s & register instances with full visibility
     let pendingList = listRev(@pendingRev);
+    let derivedByHead = buildDerivedByHeadIndex(ctx, pendingList);
     let synthDefsRev = cell Nil;
     let userInstListRev = cell Nil;
     tryForEach(pendingList, (pi: PendingInstance) -> {
@@ -2389,7 +2421,7 @@ pub def inferPass4Instances(ctx: InferCtx, rawDefs: List Def): Result (List Def)
         let effectiveImpls = match impls {
             Nil ->
                 if (allConceptMethodsHaveDefaults(cinfo)) Nil
-                else synthesizeDerivedMethodImpls(ctx, pendingList, cname, cinfo, expArgsFinal, modulePrefixOf(d.ident), d.dpos)?,
+                else synthesizeDerivedMethodImpls(ctx, derivedByHead, cname, cinfo, expArgsFinal, modulePrefixOf(d.ident), d.dpos)?,
             _ -> impls,
         };
         tryForEach(effectiveImpls, (mi: MethodImpl) ->

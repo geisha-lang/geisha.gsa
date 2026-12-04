@@ -2527,6 +2527,26 @@ if ! grep -q "cyclic transparent newtype" "$TMP_DIR/t30b_ring64.err"; then
     exit 1
 fi
 
+# Positive test (Astra Round 8): declaration order independence with 240 unrelated Spare newtypes before a 200-step chain
+{
+    printf 'use std.generic.Proxy\nconcept Name a { def name(p: Proxy a): String }\ninstance Name Int { def name(_) = "Int" }\n'
+    i=1
+    while [ "$i" -le 240 ]; do
+        printf 'data Spare%d(Int) : Name\n' "$i"
+        i=$((i + 1))
+    done
+    printf 'data W1(Int) : Name\n'
+    i=2
+    while [ "$i" -le 200 ]; do
+        prev=$((i - 1))
+        printf 'data W%d(W%d) : Name\n' "$i" "$prev"
+        i=$((i + 1))
+    done
+    printf 'def main(): Void = { let p: Proxy W200 = Proxy; printLn(name(p)) }\n'
+} > "$TMP_DIR/t30b_order_spare240.sdr"
+"$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/t30b_order_spare240$EXE_EXT" "$TMP_DIR/t30b_order_spare240.sdr"
+assert_eq "generic_order_spare240_ok" "Int" "$("$TMP_DIR/t30b_order_spare240$EXE_EXT")"
+
 cat > "$TMP_DIR/t30b_rep_spec_hint.sdr" << 'EOF'
 use std.generic.Field
 concept Weight a { def weight(x: a): String }
