@@ -1688,6 +1688,16 @@ concept MyFD a b | a -> b { def conv(x: a): b }
 instance MyFD Int Int { def conv(x) = x + 100 }
 def (MyFD Int b) => demoFdClosure(x: Int): b = { let f = () -> conv(x); f() }
 
+concept (MyFD Int b) => HasDefaultFd b {
+    def nestedDefaultFd(x: Int): b = { let f = () -> conv(x); f() }
+}
+instance HasDefaultFd Int {}
+
+def demoCellPolyRead(x) = {
+    let f = y -> { let c = cell (x, y); match @c { (_, v) -> v } };
+    (f(1), f(true))
+}
+
 instance Add Bool Bool Int { def (+)(x, y) = if (x && !y) 27 else 13 }
 def (Add Bool Bool b) => demoArithGivenClosure(x: Bool): b = { let f = () -> x + false; f() }
 
@@ -1714,13 +1724,16 @@ def main(): Void = {
     let r5: Int = bumpPolyLocal(Box(6));
     let r6: Int = bumpUnann(Box(6));
     let r7 = if (usePickGiven(TagA)) 1 else 0;
+    let r8: Int = nestedDefaultFd(5);
+    let r9 = match demoCellPolyRead(()) { (n, b) -> if (n == 1 && b) 1 else 0 };
     printLn(
         intToStr(r1) + "|" + intToStr(r2) + "|" + intToStr(r3)
-        + "|" + intToStr(r4) + "|" + intToStr(r5) + "|" + intToStr(r6) + "|" + intToStr(r7)
+        + "|" + intToStr(r4) + "|" + intToStr(r5) + "|" + intToStr(r6)
+        + "|" + intToStr(r7) + "|" + intToStr(r8) + "|" + intToStr(r9)
     )
 }
 EOF
-T24_EXP="107|27|27|27|27|27|1"
+T24_EXP="107|27|27|27|27|27|1|105|1"
 "$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/t24_fundep_regressions$EXE_EXT" "$TMP_DIR/t24_fundep_regressions.sdr"
 assert_eq "fundep_regressions_native" "$T24_EXP" "$("$TMP_DIR/t24_fundep_regressions$EXE_EXT")"
 assert_eq "fundep_regressions_eval" "$T24_EXP" "$("$SIDRA_BIN" eval --no-project - < "$TMP_DIR/t24_fundep_regressions.sdr")"
@@ -1730,6 +1743,27 @@ if command -v node >/dev/null 2>&1; then
     "$SIDRA_BIN" --target wasm-gc -o "$TMP_DIR/t24_fundep_regressions_wgc.wasm" "$TMP_DIR/t24_fundep_regressions.sdr"
     assert_eq "fundep_regressions_wasmgc" "$T24_EXP" "$(node "$TMP_DIR/t24_fundep_regressions_wgc.mjs")"
 fi
+for r24_spec in \
+    "rigid_add_closure|instance Add Bool Bool Bool { def (+)(x, y) = x || y }
+def (Add Bool Bool b) => bad(x: Bool): Int = { let f = () -> x + false; f() }
+def main(): Void = ()" \
+    "rigid_fd_closure|concept FD a b | a -> b { def cv(x: a): b }
+instance FD Int Bool { def cv(x) = true }
+def (FD Int b) => bad(x: Int): Int = { let f = () -> cv(x); f() }
+def main(): Void = ()" \
+    "cell_poly_noscoped_escape|use sys.ffi.withStack
+def demo(x) = { let f = y -> { let c = cell (x, y); match @c { (_, v) -> v } }; withStack(8, sp -> { let _ = f(sp); () }) }
+def main(): Void = demo(())"; do
+    r24_name="${r24_spec%%|*}"
+    r24_src="${r24_spec#*|}"
+    printf '%s\n' "$r24_src" > "$TMP_DIR/t24_neg_${r24_name}.sdr"
+    if "$SIDRA_BIN" check "$TMP_DIR/t24_neg_${r24_name}.sdr" >/dev/null 2>&1; then
+        echo "FAIL [t24_neg_${r24_name}]: expected rigid type parameter rejection" >&2
+        exit 1
+    fi
+done
+echo "PASS [t24_neg_rigid_given]: rigid quantified type parameter unification rejected for Add & custom FunDep"
+PASS=$((PASS + 1))
 
 # 25. First-class `Float32`, `std.math` LLVM intrinsics, 64-bit `Ptr` ops, and Leaf-Loop Safepoint Omission
 cat > "$TMP_DIR/t25_f32_math.sdr" << 'EOF'
