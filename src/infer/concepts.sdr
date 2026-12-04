@@ -1621,6 +1621,26 @@ def buildAdtRepType(ainfo: AdtInfo, adtTypeArgs: List Type): Type = {
     }
 }
 
+def buildAdtProxyRepType(ainfo: AdtInfo, adtTypeArgs: List Type): Type = {
+    let adtSub = buildPairMap(ainfo.typeParams, adtTypeArgs);
+    let dtLabel = TyCon("$label:" + stripDotPrefix(ainfo.adtName));
+    match ainfo.variants {
+        Nil -> TyComp(TyComp(TyCon("std.generic.Datatype"), dtLabel), TyCon("std.generic.Unit")),
+        Cons(v, Nil) ->
+            if (!ainfo.isCStruct && isSingleUnnamedField(v)) {
+                buildVariantFieldsType(v, adtSub)
+            } else {
+                let fTys = applyExplicitSubstList(v.fieldTypes, adtSub);
+                let fieldsTy = match fTys {
+                    Nil -> TyCon("std.generic.Unit"),
+                    _ -> buildFieldProdTypeLoop(v, fTys, 0),
+                };
+                TyComp(TyComp(TyCon("std.generic.Datatype"), dtLabel), fieldsTy)
+            },
+        vs -> TyComp(TyComp(TyCon("std.generic.Datatype"), dtLabel), buildSumRepTypeLoop(vs, adtSub)),
+    }
+}
+
 def buildFieldProdExpr(v: VariantInfo, idx: Int, total: Int, sp: Span): Form =
     if (total <= 0) mkSynthForm(sp, ExVar("std.generic.Unit"))
     else if (idx == 0 && isSingleUnnamedField(v)) mkSynthForm(sp, ExVar("$df0"))
@@ -1743,6 +1763,11 @@ def isSelfTypeParam(ty: Type, selfTv: String): Bool = match ty {
     _ -> false,
 }
 
+def isProxyOfSelf(ty: Type, selfTv: String): Bool = match ty {
+    TyComp(TyCon(adtName), innerTy) if (adtName == "std.generic.Proxy" && isSelfTypeParam(innerTy, selfTv)) -> true,
+    _ -> false,
+}
+
 def matchResultOfSelf(adtReg: Map String AdtInfo, ty: Type, selfTv: String): Option (String, String) = match ty {
     TyComp(TyComp(TyCon(adtName), okTy), errTy) if (
         adtName == "std.result.Result" && isSelfTypeParam(okTy, selfTv) && !listContainsStr(ftvOrdered(errTy), selfTv)
@@ -1775,25 +1800,359 @@ def matchOptionOfSelf(adtReg: Map String AdtInfo, ty: Type, selfTv: String): Opt
     _ -> None,
 }
 
+def isGenericRepAdt(adtName: String): Bool =
+    adtName == "std.generic.Unit"
+    || adtName == "std.generic.Prod"
+    || adtName == "std.generic.Sum"
+    || adtName == "std.generic.Field"
+    || adtName == "std.generic.Ctor"
+    || adtName == "std.generic.Datatype"
+
+def isTransparentNewtypeAdt(ainfo: AdtInfo): Option Type =
+    if (ainfo.isCStruct) None
+    else match ainfo.variants {
+        Cons(v, Nil) if (isSingleUnnamedField(v)) -> match v.fieldTypes {
+            Cons(ft, Nil) -> Some(ft),
+            _ -> None,
+        },
+        _ -> None,
+    }
+
+data BoundedTypeCmp { CmpEqual, CmpDiff, CmpBudgetExceeded }
+
+def typesEqualListBounded(xs: List Type, ys: List Type, budget: Cell Int): BoundedTypeCmp = match (xs, ys) {
+    (Nil, Nil) -> CmpEqual,
+    (Cons(x, xr), Cons(y, yr)) -> match typesEqualBounded(x, y, budget) {
+        CmpEqual -> typesEqualListBounded(xr, yr, budget),
+        other -> other,
+    },
+    _ -> CmpDiff,
+}
+
+def typesEqualBounded(t1: Type, t2: Type, budget: Cell Int): BoundedTypeCmp =
+    if (@budget <= 0) CmpBudgetExceeded
+    else {
+        budget <- @budget - 1;
+        match (t1, t2) {
+            (TyVoid, TyVoid) -> CmpEqual,
+            (TyVar(a), TyVar(b)) -> if (a == b) CmpEqual else CmpDiff,
+            (TyCon(a), TyCon(b)) -> if (a == b) CmpEqual else CmpDiff,
+            (TyComp(b1, a1), TyComp(b2, a2)) -> match typesEqualBounded(b1, b2, budget) {
+                CmpEqual -> typesEqualBounded(a1, a2, budget),
+                other -> other,
+            },
+            (TyTuple(es1), TyTuple(es2)) -> typesEqualListBounded(es1, es2, budget),
+            (TyArr(m1, ps1, r1), TyArr(m2, ps2, r2)) -> match typesEqualBounded(m1, m2, budget) {
+                CmpEqual -> match typesEqualListBounded(ps1, ps2, budget) {
+                    CmpEqual -> typesEqualBounded(r1, r2, budget),
+                    other -> other,
+                },
+                other -> other,
+            },
+            _ -> CmpDiff,
+        }
+    }
+
+def matchInstancePatListBounded(xs: List Type, ys: List Type, sub: Map String Type, budget: Cell Int): BoundedTypeCmp = match (xs, ys) {
+    (Nil, Nil) -> CmpEqual,
+    (Cons(x, xr), Cons(y, yr)) -> match matchInstancePatternBounded(x, y, sub, budget) {
+        CmpEqual -> matchInstancePatListBounded(xr, yr, sub, budget),
+        other -> other,
+    },
+    _ -> CmpDiff,
+}
+
+def matchInstancePatternBounded(pat: Type, concrete: Type, sub: Map String Type, budget: Cell Int): BoundedTypeCmp =
+    if (@budget <= 0) CmpBudgetExceeded
+    else {
+        budget <- @budget - 1;
+        match (pat, concrete) {
+            (TyVar(v), t) -> match mapGet(sub, v) {
+                Some(existing) -> typesEqualBounded(existing, t, budget),
+                None -> { mapInsert(sub, v, t); CmpEqual },
+            },
+            (TyVoid, TyVoid) -> CmpEqual,
+            (TyCon(a), TyCon(b)) -> if (a == b) CmpEqual else CmpDiff,
+            (TyCon(mPat), TyVar(mv)) if ((mPat == "$Local" || mPat == "$Shared" || mPat == "$Scoped") && isModeVarName(mv)) -> CmpEqual,
+            (TyComp(b1, a1), TyComp(b2, a2)) -> match matchInstancePatternBounded(b1, b2, sub, budget) {
+                CmpEqual -> matchInstancePatternBounded(a1, a2, sub, budget),
+                other -> other,
+            },
+            (TyTuple(es1), TyTuple(es2)) -> matchInstancePatListBounded(es1, es2, sub, budget),
+            (TyArr(m1, ps1, r1), TyArr(m2, ps2, r2)) -> match matchInstancePatternBounded(m1, m2, sub, budget) {
+                CmpEqual -> match matchInstancePatListBounded(ps1, ps2, sub, budget) {
+                    CmpEqual -> matchInstancePatternBounded(r1, r2, sub, budget),
+                    other -> other,
+                },
+                other -> other,
+            },
+            _ -> CmpDiff,
+        }
+    }
+
+def buildDerivedByHeadIndex(ctx: InferCtx, pendingList: List PendingInstance): Map String (List Type) = {
+    let idx: Map String (List Type) = mapNew();
+    forEach(pendingList, (pi: PendingInstance) ->
+        match pi.piImpls {
+            Nil if (!allConceptMethodsHaveDefaults(pi.piConceptInfo)) -> match pi.piArgs {
+                Cons(patTy, Nil) -> {
+                    let headKey = match decomposeAdtType(ctx.adtReg, patTy) {
+                        Some((adtNm, _)) -> pi.piConceptName + "#" + adtNm,
+                        None -> pi.piConceptName + "#*",
+                    };
+                    let prev = unwrapOr(mapGet(idx, headKey), Nil);
+                    mapInsert(idx, headKey, Cons(patTy, prev))
+                },
+                _ -> (),
+            },
+            _ -> (),
+        }
+    );
+    idx
+}
+
+def matchDerivedPatListBoundedRec(pats: List Type, targetTy: Type, perCandBudget: Int, sawBudget: Bool): BoundedTypeCmp = match pats {
+    Nil -> if (sawBudget) CmpBudgetExceeded else CmpDiff,
+    Cons(patTy, rest) -> {
+        let sub: Map String Type = mapNew();
+        let candBudget = cell perCandBudget;
+        match matchInstancePatternBounded(patTy, targetTy, sub, candBudget) {
+            CmpEqual -> CmpEqual,
+            CmpBudgetExceeded -> matchDerivedPatListBoundedRec(rest, targetTy, perCandBudget, true),
+            CmpDiff -> matchDerivedPatListBoundedRec(rest, targetTy, perCandBudget, sawBudget),
+        }
+    },
+}
+
+def hasDerivedInstanceForTypeBounded(
+    derivedByHead: Map String (List Type),
+    cname: String,
+    adtNm: String,
+    targetTy: Type,
+    perCandBudget: Int
+): BoundedTypeCmp = {
+    let exactPats = unwrapOr(mapGet(derivedByHead, cname + "#" + adtNm), Nil);
+    match matchDerivedPatListBoundedRec(exactPats, targetTy, perCandBudget, false) {
+        CmpEqual -> CmpEqual,
+        exactRes -> {
+            let wildPats = unwrapOr(mapGet(derivedByHead, cname + "#*"), Nil);
+            let sawExactBudget = match exactRes { CmpBudgetExceeded -> true, _ -> false };
+            matchDerivedPatListBoundedRec(wildPats, targetTy, perCandBudget, sawExactBudget)
+        },
+    }
+}
+
+def shallowTypeKeyRec(ty: Type, depth: Int, nodesLeft: Cell Int): String =
+    if (depth <= 0 || @nodesLeft <= 0) "_"
+    else {
+        nodesLeft <- @nodesLeft - 1;
+        match ty {
+            TyVoid -> "V",
+            TyVar(v) -> "X:" + v,
+            TyCon(c) -> "C:" + c,
+            TyComp(b, a) -> "A(" + shallowTypeKeyRec(b, depth - 1, nodesLeft) + "," + shallowTypeKeyRec(a, depth - 1, nodesLeft) + ")",
+            TyTuple(es) -> "T(" + shallowTypeListKey(es, depth - 1, nodesLeft, 4) + ")",
+            TyArr(_, ps, r) -> "F(" + shallowTypeListKey(ps, depth - 1, nodesLeft, 3) + "->" + shallowTypeKeyRec(r, depth - 1, nodesLeft) + ")",
+        }
+    }
+
+def shallowTypeListKey(ts: List Type, depth: Int, nodesLeft: Cell Int, maxElems: Int): String =
+    match ts {
+        Nil -> "",
+        _ if (maxElems <= 0 || @nodesLeft <= 0) -> "..",
+        Cons(h, Nil) -> shallowTypeKeyRec(h, depth, nodesLeft),
+        Cons(h, rest) -> shallowTypeKeyRec(h, depth, nodesLeft) + "," + shallowTypeListKey(rest, depth, nodesLeft, maxElems - 1),
+    }
+
+def shallowBucketKey(adtNm: String, targs: List Type): String = {
+    let acc = cell adtNm;
+    let rem = cell targs;
+    let count = cell 0;
+    while (@count < 8 && match @rem { Nil -> false, _ -> true }) {
+        match @rem {
+            Cons(a, rest) -> {
+                let argBudget = cell 8;
+                acc <- @acc + "|" + shallowTypeKeyRec(a, 2, argBudget);
+                rem <- rest;
+                count <- @count + 1
+            },
+            Nil -> (),
+        }
+    };
+    @acc
+}
+
+def checkTypeSeenBoundedRec(bucket: List Type, target: Type, perCmpBudget: Int, sawBudget: Bool): BoundedTypeCmp = match bucket {
+    Nil -> if (sawBudget) CmpBudgetExceeded else CmpDiff,
+    Cons(prev, rest) -> {
+        let cmpBudget = cell perCmpBudget;
+        match typesEqualBounded(prev, target, cmpBudget) {
+            CmpEqual -> CmpEqual,
+            CmpBudgetExceeded -> checkTypeSeenBoundedRec(rest, target, perCmpBudget, true),
+            CmpDiff -> checkTypeSeenBoundedRec(rest, target, perCmpBudget, sawBudget),
+        }
+    },
+}
+
+def checkTransparentNewtypeDeriveCycle(
+    ctx: InferCtx,
+    derivedByHead: Map String (List Type),
+    cname: String,
+    startAdtName: String,
+    startTargetTy: Type,
+    sp: Span
+): Result Void String = {
+    let seenByBucket: Map String (List Type) = mapNew();
+    let seenAdtCounts: Map String Int = mapNew();
+    let perCmpBudget = 65536;
+    let curTy = cell startTargetTy;
+    let firstStep = cell true;
+    let maxAdtRepeats = 64;
+    let errOut: Cell (Option String) = cell None;
+    let running = cell true;
+    while (@running) {
+        let tyNow = @curTy;
+        match decomposeAdtType(ctx.adtReg, tyNow) {
+            None -> running <- false,
+            Some((adtNm, targs)) -> {
+                let derivedCheck =
+                    if (@firstStep) CmpEqual
+                    else hasDerivedInstanceForTypeBounded(derivedByHead, cname, adtNm, tyNow, perCmpBudget);
+                firstStep <- false;
+                match derivedCheck {
+                    CmpBudgetExceeded -> {
+                        errOut <- Some(typeErrHint(
+                            sp,
+                            "Transparent newtype deriving expansion limit exceeded for '" + prettySymbolName(startAdtName) + "' in concept '" + prettySymbolName(cname) + "' (structural comparison budget exceeded while matching '" + prettySymbolName(adtNm) + "')",
+                            "provide a manual 'instance " + prettySymbolName(cname) + " ...' to terminate non-regular transparent newtype expansion"
+                        ));
+                        running <- false
+                    },
+                    CmpDiff -> running <- false,
+                    CmpEqual -> match mapGet(ctx.adtReg, adtNm) {
+                        None -> running <- false,
+                        Some(ainfo) -> match isTransparentNewtypeAdt(ainfo) {
+                            None -> running <- false,
+                            Some(field0Ty) -> {
+                                let nextTy = applyExplicitSubst(field0Ty, buildPairMap(ainfo.typeParams, targs));
+                                let isPureProjection = match field0Ty { TyVar(_) -> true, _ -> false };
+                                if (isPureProjection) {
+                                    // Peeling a bare type-parameter projection (e.g. `data Wrap a (a)`)
+                                    // strictly shrinks the type AST and cannot introduce a cycle or growth.
+                                    curTy <- nextTy
+                                } else {
+                                    let bKey = shallowBucketKey(adtNm, targs);
+                                    let bucket = unwrapOr(mapGet(seenByBucket, bKey), Nil);
+                                    match checkTypeSeenBoundedRec(bucket, tyNow, perCmpBudget, false) {
+                                        CmpEqual -> {
+                                            errOut <- Some(typeErrHint(
+                                                sp,
+                                                "Cannot derive concept '" + prettySymbolName(cname) + "' for cyclic transparent newtype '" + prettySymbolName(startAdtName) + "' (delegation cycle through '" + prettySymbolName(adtNm) + "')",
+                                                "provide a manual 'instance " + prettySymbolName(cname) + " ...' to break the transparent newtype cycle"
+                                            ));
+                                            running <- false
+                                        },
+                                        CmpBudgetExceeded -> {
+                                            errOut <- Some(typeErrHint(
+                                                sp,
+                                                "Transparent newtype deriving expansion limit exceeded for '" + prettySymbolName(startAdtName) + "' in concept '" + prettySymbolName(cname) + "' (structural comparison budget exceeded while checking '" + prettySymbolName(adtNm) + "')",
+                                                "provide a manual 'instance " + prettySymbolName(cname) + " ...' to terminate non-regular transparent newtype expansion"
+                                            ));
+                                            running <- false
+                                        },
+                                        CmpDiff -> {
+                                            let prevCnt = unwrapOr(mapGet(seenAdtCounts, adtNm), 0);
+                                            if (prevCnt >= maxAdtRepeats) {
+                                                errOut <- Some(typeErrHint(
+                                                    sp,
+                                                    "Transparent newtype deriving expansion limit exceeded for '" + prettySymbolName(startAdtName) + "' in concept '" + prettySymbolName(cname) + "' ('" + prettySymbolName(adtNm) + "' repeated " + intToStr(prevCnt) + " times)",
+                                                    "provide a manual 'instance " + prettySymbolName(cname) + " ...' to terminate non-regular transparent newtype expansion"
+                                                ));
+                                                running <- false
+                                            } else {
+                                                mapInsert(seenByBucket, bKey, Cons(tyNow, bucket));
+                                                mapInsert(seenAdtCounts, adtNm, prevCnt + 1);
+                                                curTy <- nextTy
+                                            }
+                                        },
+                                    }
+                                }
+                            },
+                        },
+                    },
+                }
+            },
+        }
+    };
+    match @errOut {
+        Some(e) -> Err(e),
+        None -> Ok(()),
+    }
+}
+
 def synthesizeDerivedMethodImpls(
     ctx: InferCtx,
+    derivedByHead: Map String (List Type),
     cname: String,
     cinfo: ConceptInfo,
     expArgsFinal: List Type,
+    instOwnerMod: String,
     sp: Span
 ): Result (List MethodImpl) String = match (cinfo.typeParams, expArgsFinal) {
     (Cons(selfTv, Nil), Cons(targetTy, Nil)) -> match decomposeAdtType(ctx.adtReg, targetTy) {
         None -> Err(typeErr(sp, "Cannot derive concept '" + cname + "' for non-ADT type '" + typeToString(targetTy) + "'")),
         Some((adtName, adtTypeArgs)) -> match mapGet(ctx.adtReg, adtName) {
             None -> Err(typeErr(sp, "Unknown ADT '" + adtName + "' when deriving '" + cname + "'")),
-            Some(ainfo) -> {
+            Some(ainfo) ->
+                if (isGenericRepAdt(adtName)) {
+                    let repHead = match adtTypeArgs {
+                        Nil -> stripDotPrefix(adtName),
+                        _ -> "(" + prettyType(targetTy) + ")",
+                    };
+                    Err(typeErrHint(
+                        sp,
+                        "Cannot derive concept '" + prettySymbolName(cname) + "' for Generic representation type '" + adtName + "'",
+                        "add an explicit '{ ... }' method body to this instance for '" + prettySymbolName(cname) + " " + repHead + "' (keeping its original constraints and type arguments) as a base case of Generic deriving"
+                    ))
+                } else if (ainfo.isOpaque && modulePrefixOf(adtName) != instOwnerMod) {
+                    Err(typeErr(sp, "Cannot derive concept '" + prettySymbolName(cname) + "' for opaque type '" + prettySymbolName(adtName) + "' outside its defining module"))
+                } else {
+                checkTransparentNewtypeDeriveCycle(ctx, derivedByHead, cname, adtName, targetTy, sp)?;
                 let repTy = buildAdtRepType(ainfo, adtTypeArgs);
+                let proxyRepTy = buildAdtProxyRepType(ainfo, adtTypeArgs);
                 let implsRev = cell Nil;
                 tryForEach(cinfo.methods, entry -> {
                     let (mname, mscm) = entry;
                     if (mapContains(cinfo.defaultImpls, mname)) Ok(())
                     else match schemeBody(mscm) {
                         TyArr(_, paramTys, retTy) -> {
+                            let hasValueSelfParam = any(paramTys, pt -> isSelfTypeParam(pt, selfTv));
+                            let hasProxySelfParam = any(paramTys, pt -> isProxyOfSelf(pt, selfTv));
+                            let hasValueSelfRet =
+                                isSelfTypeParam(retTy, selfTv)
+                                || match matchResultOfSelf(ctx.adtReg, retTy, selfTv) { Some(_) -> true, None -> false }
+                                || match matchOptionOfSelf(ctx.adtReg, retTy, selfTv) { Some(_) -> true, None -> false };
+                            let badParamIdx = cell 0;
+                            tryForEach(paramTys, pt -> {
+                                let pNum = @badParamIdx + 1;
+                                badParamIdx <- pNum;
+                                if (!isSelfTypeParam(pt, selfTv) && !isProxyOfSelf(pt, selfTv) && listContainsStr(ftvOrdered(pt), selfTv)) {
+                                    Err(typeErrHint(
+                                        sp,
+                                        "Cannot derive method '" + mname + "' of concept '" + prettySymbolName(cname) + "': parameter #" + intToStr(pNum) + " has unsupported nested occurrence of type parameter '" + selfTv + "' in '" + prettyType(pt) + "'",
+                                        "Generic deriving only supports direct `" + selfTv + "` or `std.generic.Proxy " + selfTv + "` parameters"
+                                    ))
+                                } else Ok(())
+                            })?;
+                            if (!hasValueSelfRet && listContainsStr(ftvOrdered(retTy), selfTv)) {
+                                Err(typeErrHint(
+                                    sp,
+                                    "Cannot derive method '" + mname + "' of concept '" + prettySymbolName(cname) + "': return type '" + prettyType(retTy) + "' has unsupported nested occurrence of type parameter '" + selfTv + "'",
+                                    "Generic deriving only supports return types without `" + selfTv + "`, or `" + selfTv + "`, `std.result.Result " + selfTv + " e`, or `std.option.Option " + selfTv + "`"
+                                ))?
+                            };
+                            let useProxyRep = hasProxySelfParam && !hasValueSelfParam && !hasValueSelfRet;
+                            let effectiveRepTy = if (useProxyRep) proxyRepTy else repTy;
                             let pDeclsRev = cell Nil;
                             let callArgsRev = cell Nil;
                             let hasSelfParam = cell false;
@@ -1806,7 +2165,15 @@ def synthesizeDerivedMethodImpls(
                                 let argExpr =
                                     if (isSelfTypeParam(pt, selfTv)) {
                                         hasSelfParam <- true;
-                                        buildAdtToRepForm(ainfo, pVar, repTy, "$drep_" + intToStr(pIdx), sp)
+                                        buildAdtToRepForm(ainfo, pVar, effectiveRepTy, "$drep_" + intToStr(pIdx), sp)
+                                    } else if (isProxyOfSelf(pt, selfTv)) {
+                                        hasSelfParam <- true;
+                                        let bindNm = "$drep_" + intToStr(pIdx);
+                                        mkSynthForm(sp, ExLet(
+                                            MkVarDecl { vname: bindNm, vscm: ScmMono(TyComp(TyCon("std.generic.Proxy"), effectiveRepTy)) },
+                                            mkSynthForm(sp, ExVar("std.generic.Proxy")),
+                                            mkSynthForm(sp, ExVar(bindNm))
+                                        ))
                                     } else pVar;
                                 callArgsRev <- Cons(argExpr, @callArgsRev);
                                 idx <- pIdx + 1
@@ -1845,12 +2212,12 @@ def synthesizeDerivedMethodImpls(
                             };
                             let bodyForm =
                                 if (isSelfTypeParam(retTy, selfTv)) {
-                                    buildAdtFromRepForm(ainfo, callForm, repTy, sp)
+                                    buildAdtFromRepForm(ainfo, callForm, effectiveRepTy, sp)
                                 } else match matchResultOfSelf(ctx.adtReg, retTy, selfTv) {
                                     Some((okCtor, errCtor)) -> {
                                         let okBody = mkSynthForm(sp, ExApply(
                                             mkSynthForm(sp, ExVar(okCtor)),
-                                            [buildAdtFromRepForm(ainfo, mkSynthForm(sp, ExVar("$dr")), repTy, sp)]
+                                            [buildAdtFromRepForm(ainfo, mkSynthForm(sp, ExVar("$dr")), effectiveRepTy, sp)]
                                         ));
                                         let errBody = mkSynthForm(sp, ExApply(
                                             mkSynthForm(sp, ExVar(errCtor)),
@@ -1865,7 +2232,7 @@ def synthesizeDerivedMethodImpls(
                                         Some((someCtor, noneCtor)) -> {
                                             let someBody = mkSynthForm(sp, ExApply(
                                                 mkSynthForm(sp, ExVar(someCtor)),
-                                                [buildAdtFromRepForm(ainfo, mkSynthForm(sp, ExVar("$dr")), repTy, sp)]
+                                                [buildAdtFromRepForm(ainfo, mkSynthForm(sp, ExVar("$dr")), effectiveRepTy, sp)]
                                             ));
                                             let noneBody = mkSynthForm(sp, ExVar(noneCtor));
                                             mkSynthForm(sp, ExMatch(callForm, [
@@ -1878,7 +2245,7 @@ def synthesizeDerivedMethodImpls(
                                             else Err(typeErrHint(
                                                 sp,
                                                 "Cannot derive method '" + mname + "' of concept '" + cname + "' with unsupported signature '" + prettyType(TyArr(TyVoid, paramTys, retTy)) + "'",
-                                                "Generic deriving supports methods taking `" + selfTv + "` directly, or decode methods returning `" + selfTv + "`, `std.result.Result " + selfTv + " e`, or `std.option.Option " + selfTv + "`"
+                                                "Generic deriving supports methods taking `" + selfTv + "` or `std.generic.Proxy " + selfTv + "`, or decode methods returning `" + selfTv + "`, `std.result.Result " + selfTv + " e`, or `std.option.Option " + selfTv + "`"
                                             ))?,
                                     },
                                 };
@@ -1890,7 +2257,7 @@ def synthesizeDerivedMethodImpls(
                     }
                 })?;
                 Ok(listRev(@implsRev))
-            },
+                },
         },
     },
     _ -> Err(typeErr(sp, "Generic deriving currently supports single-parameter concepts, got '" + cname + "'")),
@@ -1991,7 +2358,7 @@ pub def inferPass4Instances(ctx: InferCtx, rawDefs: List Def): Result (List Def)
     tryForEach(rawDefs, (d: Def) -> match d.item {
         ItInstance(cname, rawArgs, constraints, impls) -> {
             if (cname == "$builtin.KnownLabel") {
-                returnPatErr(d.dpos, "Cannot define manual instance of built-in concept 'KnownLabel'; it is discharged automatically by the compiler for 'Field' and 'Ctor' labels")?
+                returnPatErr(d.dpos, "Cannot define manual instance of built-in concept 'KnownLabel'; it is discharged automatically by the compiler for 'Field', 'Ctor', and 'Datatype' labels")?
             };
             match mapGet(ctx.conceptReg, cname) {
                 None -> returnPatErr(d.dpos, "Unknown concept '" + cname + "' in instance"),
@@ -2040,6 +2407,7 @@ pub def inferPass4Instances(ctx: InferCtx, rawDefs: List Def): Result (List Def)
 
     // Pass 4b: Synthesize concrete/generic method `Def`s & register instances with full visibility
     let pendingList = listRev(@pendingRev);
+    let derivedByHead = buildDerivedByHeadIndex(ctx, pendingList);
     let synthDefsRev = cell Nil;
     let userInstListRev = cell Nil;
     tryForEach(pendingList, (pi: PendingInstance) -> {
@@ -2058,7 +2426,7 @@ pub def inferPass4Instances(ctx: InferCtx, rawDefs: List Def): Result (List Def)
         let effectiveImpls = match impls {
             Nil ->
                 if (allConceptMethodsHaveDefaults(cinfo)) Nil
-                else synthesizeDerivedMethodImpls(ctx, cname, cinfo, expArgsFinal, d.dpos)?,
+                else synthesizeDerivedMethodImpls(ctx, derivedByHead, cname, cinfo, expArgsFinal, modulePrefixOf(d.ident), d.dpos)?,
             _ -> impls,
         };
         tryForEach(effectiveImpls, (mi: MethodImpl) ->

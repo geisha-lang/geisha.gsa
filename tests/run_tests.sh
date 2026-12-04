@@ -2154,6 +2154,488 @@ EOF
 "$SIDRA_BIN" -o "$TMP_DIR/t30_generic_derive" "$TMP_DIR/t30_generic_derive.sdr"
 assert_eq "generic_zero_keyword_derive" "22|55|1|1|1|w,b" "$("$TMP_DIR/t30_generic_derive")"
 
+# 30b. Type-level `std.generic.Proxy` & `Datatype` Generic deriving (ADTs, `extern data`, transparent newtypes, sums, functions, opaque guard)
+cat > "$TMP_DIR/t30b_generic_proxy.sdr" << 'EOF'
+use std.generic.{
+    Unit, Prod, Sum, Field, Ctor, Datatype, Proxy,
+    labelName, proxyOf, proxyField, proxyFieldLabel, proxyCtor, proxyCtorLabel,
+    proxyDatatype, proxyDatatypeLabel, proxyProdL, proxyProdR, proxySumL, proxySumR
+}
+use std.str.intToStr
+
+concept Enc a {
+    def enc(p: Proxy a): String
+}
+
+instance Enc Void { def enc(_) = "v" }
+instance Enc Bool { def enc(_) = "B" }
+instance Enc Int { def enc(_) = "q" }
+instance Enc Float { def enc(_) = "d" }
+instance Enc String { def enc(_) = "*" }
+instance Enc Ptr { def enc(_) = "@" }
+instance Enc Unit { def enc(_) = "" }
+instance (Enc a) => Enc (Field l a) { def enc(p) = enc(proxyField(p)) }
+instance (Enc a, Enc b) => Enc (Prod a b) { def enc(p) = enc(proxyProdL(p)) + enc(proxyProdR(p)) }
+instance (KnownLabel l, Enc a) => Enc (Datatype l a) {
+    def enc(p) = "{" + labelName(proxyDatatypeLabel(p)) + "=" + enc(proxyDatatype(p)) + "}"
+}
+
+// Nested `extern data` C structs + single-field `extern data` (must NOT transparently unwrap)
+extern data CGPoint : Enc { x: Float, y: Float }
+extern data CGSize : Enc { w: Float, h: Float }
+extern data CGRect : Enc { origin: CGPoint, size: CGSize }
+extern data SingleNamed : Enc { v: Float }
+extern data SingleTuple(Float) : Enc
+
+// Non-extern transparent newtype & phantom newtype (must transparently unwrap)
+data WrapInt(Int) : Enc
+data Handle a (Ptr)
+data TagObj { TagObj }
+instance Enc (Handle a)
+
+// Polymorphic record ADT
+data PairRec a b { fst: a, snd: b }
+instance (Enc a, Enc b) => Enc (PairRec a b)
+
+// Multi-variant sum ADT with full field/ctor/datatype labels
+concept Schema a {
+    def schema(p: Proxy a): String
+}
+instance Schema Int { def schema(_) = "Int" }
+instance Schema Float { def schema(_) = "Float" }
+instance Schema String { def schema(_) = "String" }
+instance Schema Unit { def schema(_) = "()" }
+instance (KnownLabel l, Schema a) => Schema (Field l a) {
+    def schema(p) = labelName(proxyFieldLabel(p)) + ":" + schema(proxyField(p))
+}
+instance (KnownLabel l, Schema a) => Schema (Ctor l a) {
+    def schema(p) = labelName(proxyCtorLabel(p)) + "(" + schema(proxyCtor(p)) + ")"
+}
+instance (KnownLabel l, Schema a) => Schema (Datatype l a) {
+    def schema(p) = labelName(proxyDatatypeLabel(p)) + "<" + schema(proxyDatatype(p)) + ">"
+}
+instance (Schema a, Schema b) => Schema (Prod a b) {
+    def schema(p) = schema(proxyProdL(p)) + "," + schema(proxyProdR(p))
+}
+instance (Schema a, Schema b) => Schema (Sum a b) {
+    def schema(p) = schema(proxySumL(p)) + "|" + schema(proxySumR(p))
+}
+
+data Shape : Schema {
+    Circle(Float),
+    Rect { w: Float, h: Float },
+    Empty,
+}
+
+// Userland function-type method signature encoding (zero compiler ObjC intrinsics)
+concept SigEnc f {
+    def sigEnc(p: Proxy f): String
+}
+def pFn2A0(p: Proxy ((a0, a1) -> r)): Proxy a0 = Proxy
+def pFn2A1(p: Proxy ((a0, a1) -> r)): Proxy a1 = Proxy
+def pFn2R(p: Proxy ((a0, a1) -> r)): Proxy r = Proxy
+def pFn3A0(p: Proxy ((a0, a1, a2) -> r)): Proxy a0 = Proxy
+def pFn3A1(p: Proxy ((a0, a1, a2) -> r)): Proxy a1 = Proxy
+def pFn3A2(p: Proxy ((a0, a1, a2) -> r)): Proxy a2 = Proxy
+def pFn3R(p: Proxy ((a0, a1, a2) -> r)): Proxy r = Proxy
+instance (Enc a0, Enc a1, Enc r) => SigEnc ((a0, a1) -> r) {
+    def sigEnc(p) = enc(pFn2R(p)) + enc(pFn2A0(p)) + enc(pFn2A1(p))
+}
+instance (Enc a0, Enc a1, Enc a2, Enc r) => SigEnc ((a0, a1, a2) -> r) {
+    def sigEnc(p) = enc(pFn3R(p)) + enc(pFn3A0(p)) + enc(pFn3A1(p)) + enc(pFn3A2(p))
+}
+def (SigEnc f) => methodSig(fn: f): String = sigEnc(proxyOf(fn))
+def drawRectImp(self: Ptr, _cmd: Ptr, rect: CGRect): Void = { let _ = (self, _cmd, rect); () }
+
+// First-class `labelName` & strict CBV side-effect preservation
+def (KnownLabel l) => applyLbl(f: Proxy l -> String, p: Proxy l): String = f(p)
+concept FirstClassLbl a { def fcLbl(p: Proxy a, ticks: Cell Int): String }
+instance (KnownLabel l) => FirstClassLbl (Datatype l a) {
+    def fcLbl(p, ticks) = applyLbl(labelName, { ticks <- @ticks + 1; proxyDatatypeLabel(p) })
+}
+data Marker : FirstClassLbl { Marker }
+
+def main(): Void = {
+    let pRect: Proxy CGRect = Proxy;
+    let pSN: Proxy SingleNamed = Proxy;
+    let pST: Proxy SingleTuple = Proxy;
+    let pW: Proxy WrapInt = Proxy;
+    let pH: Proxy (Handle TagObj) = Proxy;
+    let pPR: Proxy (PairRec Int Bool) = Proxy;
+    let pSh: Proxy Shape = Proxy;
+    let ticks = cell 0;
+    let pM: Proxy Marker = Proxy;
+    let mLbl = fcLbl(pM, ticks);
+    printLn(
+        enc(pRect) + "|" + enc(pSN) + "|" + enc(pST) + "|"
+        + enc(pW) + "|" + enc(pH) + "|" + enc(pPR) + "|"
+        + schema(pSh) + "|" + methodSig(drawRectImp) + "|"
+        + mLbl + ":" + intToStr(@ticks)
+    )
+}
+EOF
+T30B_EXP='{CGRect={CGPoint=dd}{CGSize=dd}}|{SingleNamed=d}|{SingleTuple=d}|q|@|{PairRec=qB}|Shape<Circle(Float)|Rect(w:Float,h:Float)|Empty(())>|v@@{CGRect={CGPoint=dd}{CGSize=dd}}|Marker:1'
+"$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/t30b_generic_proxy$EXE_EXT" "$TMP_DIR/t30b_generic_proxy.sdr"
+assert_eq "generic_proxy_derive_native" "$T30B_EXP" "$("$TMP_DIR/t30b_generic_proxy$EXE_EXT")"
+assert_eq "generic_proxy_derive_eval" '"{Pt=dd}"' "$("$SIDRA_BIN" eval --no-project 'use std.generic.{Proxy, Datatype, Field, Prod, labelName, proxyDatatype, proxyDatatypeLabel, proxyField, proxyProdL, proxyProdR}
+concept E a { def e(p: Proxy a): String }
+instance E Float { def e(_) = "d" }
+instance (E a) => E (Field l a) { def e(p) = e(proxyField(p)) }
+instance (E a, E b) => E (Prod a b) { def e(p) = e(proxyProdL(p)) + e(proxyProdR(p)) }
+instance (KnownLabel l, E a) => E (Datatype l a) { def e(p) = "{" + labelName(proxyDatatypeLabel(p)) + "=" + e(proxyDatatype(p)) + "}" }
+extern data Pt : E { x: Float, y: Float }
+let p: Proxy Pt = Proxy;
+e(p)')"
+if command -v node >/dev/null 2>&1; then
+    "$SIDRA_BIN" --target js -o "$TMP_DIR/t30b_generic_proxy.mjs" "$TMP_DIR/t30b_generic_proxy.sdr"
+    assert_eq "generic_proxy_derive_js" "$T30B_EXP" "$(node "$TMP_DIR/t30b_generic_proxy.mjs")"
+    "$SIDRA_BIN" --target wasm-gc -o "$TMP_DIR/t30b_generic_proxy_wgc.wasm" "$TMP_DIR/t30b_generic_proxy.sdr"
+    assert_eq "generic_proxy_derive_wasmgc" "$T30B_EXP" "$(node "$TMP_DIR/t30b_generic_proxy_wgc.mjs")"
+fi
+
+# Negative test: Proxy-based Generic deriving must NOT leak private fields of an opaque ADT outside its defining module
+mkdir -p "$TMP_DIR/t30b_opaque_pkg/src"
+cat > "$TMP_DIR/t30b_opaque_pkg/sidra.toml" << 'EOF'
+name = "t30b_opaque_pkg"
+version = "0.1.0"
+EOF
+cat > "$TMP_DIR/t30b_opaque_pkg/src/secret.sdr" << 'EOF'
+pub opaque data Secret { token: Int }
+pub def makeSecret(n: Int): Secret = Secret { token: n }
+EOF
+cat > "$TMP_DIR/t30b_opaque_pkg/src/main.sdr" << 'EOF'
+use std.generic.{Proxy, Datatype, Field, labelName, proxyDatatype, proxyDatatypeLabel, proxyField, proxyFieldLabel}
+use secret.{Secret}
+
+concept Leak a { def leak(p: Proxy a): String }
+instance Leak Int { def leak(_) = "Int" }
+instance (KnownLabel l, Leak a) => Leak (Field l a) { def leak(p) = labelName(proxyFieldLabel(p)) + ":" + leak(proxyField(p)) }
+instance (KnownLabel l, Leak a) => Leak (Datatype l a) { def leak(p) = labelName(proxyDatatypeLabel(p)) + ":" + leak(proxyDatatype(p)) }
+instance Leak Secret
+
+def main(): Void = {
+    let p: Proxy Secret = Proxy;
+    printLn(leak(p))
+}
+EOF
+if "$SIDRA_BIN" --src-root "$TMP_DIR/t30b_opaque_pkg/src" check "$TMP_DIR/t30b_opaque_pkg/src/main.sdr" >/dev/null 2>"$TMP_DIR/t30b_opaque_err.txt"; then
+    echo "FAIL [generic_proxy_opaque_reject]: expected opaque Proxy deriving outside defining module to fail" >&2
+    exit 1
+fi
+if ! grep -q "opaque type 'secret.Secret'" "$TMP_DIR/t30b_opaque_err.txt"; then
+    echo "FAIL [generic_proxy_opaque_reject]: unexpected error: $(cat "$TMP_DIR/t30b_opaque_err.txt")" >&2
+    exit 1
+fi
+# Positive counterpart: deriving a Proxy concept on an opaque ADT INSIDE its defining module succeeds
+cat > "$TMP_DIR/t30b_opaque_pkg/src/secret_ok.sdr" << 'EOF'
+use std.generic.{Proxy, Datatype, Field, labelName, proxyDatatype, proxyDatatypeLabel, proxyField, proxyFieldLabel}
+pub opaque data SecretOk { token: Int }
+pub concept Desc a { def desc(p: Proxy a): String }
+instance Desc Int { def desc(_) = "Int" }
+instance (KnownLabel l, Desc a) => Desc (Field l a) { def desc(p) = labelName(proxyFieldLabel(p)) + ":" + desc(proxyField(p)) }
+instance (KnownLabel l, Desc a) => Desc (Datatype l a) { def desc(p) = labelName(proxyDatatypeLabel(p)) + "(" + desc(proxyDatatype(p)) + ")" }
+pub instance Desc SecretOk
+def main(): Void = {
+    let p: Proxy SecretOk = Proxy;
+    printLn(desc(p))
+}
+EOF
+"$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/t30b_opaque_ok$EXE_EXT" "$TMP_DIR/t30b_opaque_pkg/src/secret_ok.sdr"
+assert_eq "generic_proxy_opaque_same_mod" "SecretOk(token:Int)" "$("$TMP_DIR/t30b_opaque_ok$EXE_EXT")"
+
+# Negative test: user shadowing `labelName` must not be hijacked by `__labelName`
+cat > "$TMP_DIR/t30b_label_shadow.sdr" << 'EOF'
+use std.generic.{Proxy}
+def labelName(p: Proxy a): String = "custom"
+def main(): Void = {
+    let p: Proxy Int = Proxy;
+    printLn(labelName(p))
+}
+EOF
+"$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/t30b_label_shadow$EXE_EXT" "$TMP_DIR/t30b_label_shadow.sdr"
+assert_eq "generic_label_shadow" "custom" "$("$TMP_DIR/t30b_label_shadow$EXE_EXT")"
+
+# Negative tests (Astra Round 1 P1/P2): cyclic transparent newtype deriving & nested selfTv in unsupported positions
+for cyc_case in \
+    "direct:data Loop(Loop) : Name" \
+    "mutual:data A(B) : Name
+data B(A) : Name" \
+    "wrap_cycle:data Wrap a (a)
+instance (Name a) => Name (Wrap a)
+data C(Wrap C) : Name"
+do
+    cyc_tag="${cyc_case%%:*}"
+    cyc_body="${cyc_case#*:}"
+    cat > "$TMP_DIR/t30b_cyc_${cyc_tag}.sdr" << EOF
+use std.generic.Proxy
+concept Name a { def name(p: Proxy a): String }
+${cyc_body}
+def main(): Void = ()
+EOF
+    if "$SIDRA_BIN" check "$TMP_DIR/t30b_cyc_${cyc_tag}.sdr" >/dev/null 2>"$TMP_DIR/t30b_cyc_${cyc_tag}.err"; then
+        echo "FAIL [generic_proxy_cycle_${cyc_tag}]: expected cyclic transparent newtype deriving to be rejected" >&2
+        exit 1
+    fi
+    if ! grep -q "cyclic transparent newtype" "$TMP_DIR/t30b_cyc_${cyc_tag}.err"; then
+        echo "FAIL [generic_proxy_cycle_${cyc_tag}]: unexpected error: $(cat "$TMP_DIR/t30b_cyc_${cyc_tag}.err")" >&2
+        exit 1
+    fi
+done
+
+# Negative test (Astra Round 2 P1): bodyless Generic deriving on std.generic rep combinators (Unit/Datatype/Field/Ctor/Prod/Sum) must be rejected
+for rep_case in \
+    "unit:instance Name Unit" \
+    "datatype:instance (Name a) => Name (Datatype l a)" \
+    "field:instance (Name a) => Name (Field l a)" \
+    "prod:instance (Name a, Name b) => Name (Prod a b)"
+do
+    rep_tag="${rep_case%%:*}"
+    rep_body="${rep_case#*:}"
+    cat > "$TMP_DIR/t30b_rep_${rep_tag}.sdr" << EOF
+use std.generic.{Proxy, Unit, Prod, Field, Datatype}
+concept Name a { def name(p: Proxy a): String }
+${rep_body}
+def main(): Void = ()
+EOF
+    if "$SIDRA_BIN" check "$TMP_DIR/t30b_rep_${rep_tag}.sdr" >/dev/null 2>"$TMP_DIR/t30b_rep_${rep_tag}.err"; then
+        echo "FAIL [generic_rep_derive_${rep_tag}]: expected deriving on std.generic rep type to be rejected" >&2
+        exit 1
+    fi
+    if ! grep -q "Generic representation type" "$TMP_DIR/t30b_rep_${rep_tag}.err"; then
+        echo "FAIL [generic_rep_derive_${rep_tag}]: unexpected error: $(cat "$TMP_DIR/t30b_rep_${rep_tag}.err")" >&2
+        exit 1
+    fi
+done
+if ! grep "^  hint:" "$TMP_DIR/t30b_rep_field.err" | grep -q "Name (std\.generic\.Field l a)"; then
+    echo "FAIL [generic_rep_derive_field_hint]: expected parameterized hint 'Name (std.generic.Field l a)', got: $(cat "$TMP_DIR/t30b_rep_field.err")" >&2
+    exit 1
+fi
+
+# Positive test (Astra Round 3): 130-layer acyclic chain of distinct newtypes must succeed (never mislabeled as cycle)
+{
+    printf 'use std.generic.Proxy\nconcept Name a { def name(p: Proxy a): String }\ninstance Name Int { def name(_) = "Int" }\ndata W1(Int) : Name\n'
+    i=2
+    while [ "$i" -le 130 ]; do
+        prev=$((i - 1))
+        printf 'data W%d(W%d) : Name\n' "$i" "$prev"
+        i=$((i + 1))
+    done
+    printf 'def main(): Void = { let p: Proxy W130 = Proxy; printLn(name(p)) }\n'
+} > "$TMP_DIR/t30b_chain130.sdr"
+"$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/t30b_chain130$EXE_EXT" "$TMP_DIR/t30b_chain130.sdr"
+assert_eq "generic_proxy_chain130" "Int" "$("$TMP_DIR/t30b_chain130$EXE_EXT")"
+
+# Negative test (Astra Round 3): exponential non-regular newtype expansion (`Dup a (Dup (Pair a a))`) must stop fast with expansion-limit error (not OOM or "cyclic")
+cat > "$TMP_DIR/t30b_exp_dup.sdr" << 'EOF'
+use std.generic.Proxy
+concept Name a { def name(p: Proxy a): String }
+data Pair a b { l: a, r: b }
+data Dup a (Dup (Pair a a)) : Name
+def main(): Void = ()
+EOF
+if "$SIDRA_BIN" check "$TMP_DIR/t30b_exp_dup.sdr" >/dev/null 2>"$TMP_DIR/t30b_exp_dup.err"; then
+    echo "FAIL [generic_proxy_exp_dup]: expected exponential non-regular newtype expansion to be rejected" >&2
+    exit 1
+fi
+if ! grep -q "expansion limit exceeded" "$TMP_DIR/t30b_exp_dup.err"; then
+    echo "FAIL [generic_proxy_exp_dup]: expected expansion limit diagnostic, got: $(cat "$TMP_DIR/t30b_exp_dup.err")" >&2
+    exit 1
+fi
+
+# Positive tests (Astra Round 4): large phantom type arg (>256 AST nodes) on record and manual-terminal newtype must NOT trigger expansion limit;
+# and specialized rep hint (`instance Weight (Field l Int)`) must preserve concrete arg `Int`
+cat > "$TMP_DIR/t30b_large_phantom.sdr" << 'EOF'
+use std.generic.{Field, Proxy}
+type B0 = Int
+type B1 = (B0, B0)
+type B2 = (B1, B1)
+type B3 = (B2, B2)
+type B4 = (B3, B3)
+type B5 = (B4, B4)
+type B6 = (B5, B5)
+type B7 = (B6, B6)
+concept Weight a { def weight(x: a): String }
+instance Weight Int { def weight(_) = "seven" }
+instance (Weight a) => Weight (Field l a) { def weight(x) = match x { Field(v) -> weight(v) } }
+data Ticket a { code: Int }
+instance Weight (Ticket B7)
+data Leaf a (Int)
+instance Weight (Leaf B7) { def weight(_) = "leaf" }
+data Hold a (Leaf a)
+instance Weight (Hold B7)
+data Wrap a (a)
+instance (Weight a) => Weight (Wrap a)
+data Pass a (a)
+instance (Weight a) => Weight (Pass a)
+data WrapPass a (Pass a)
+instance (Weight a) => Weight (WrapPass a)
+data Total (Wrap (Wrap (Leaf B7))) : Weight
+data TotalInterleaved (WrapPass (WrapPass (Leaf B7))) : Weight
+def main(): Void = {
+    let t: Ticket B7 = Ticket { code: 7 };
+    let h: Hold B7 = Hold(Leaf(7));
+    let tot = Total(Wrap(Wrap(Leaf(7))));
+    let totI = TotalInterleaved(WrapPass(Pass(WrapPass(Pass(Leaf(7))))));
+    printLn(weight(t) + "|" + weight(h) + "|" + weight(tot) + "|" + weight(totI))
+}
+EOF
+"$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/t30b_large_phantom$EXE_EXT" "$TMP_DIR/t30b_large_phantom.sdr"
+assert_eq "generic_large_phantom_ok" "seven|leaf|leaf|leaf" "$("$TMP_DIR/t30b_large_phantom$EXE_EXT")"
+
+# Positive test (Astra Round 7): 40-layer finite chain sharing a large 6-level phantom prefix (`Lk(Box Block6 L{k-1})`)
+{
+    printf 'type P a = (a, a)\ntype Block6 = P (P (P (P (P (P Int)))))\ndata Pass a (a)\ninstance (Eq a) => Eq (Pass a)\ndata Box p a (Pass a)\ninstance (Eq a) => Eq (Box p a)\ndata L0(Int) : Eq\n'
+    i=1
+    while [ "$i" -le 40 ]; do
+        prev=$((i - 1))
+        printf 'data L%d(Box Block6 L%d) : Eq\n' "$i" "$prev"
+        i=$((i + 1))
+    done
+    printf 'def main(): Void = {\n    let x = L0(7);\n'
+    i=1
+    while [ "$i" -le 40 ]; do
+        printf '    let x = L%d(Box(Pass(x)));\n' "$i"
+        i=$((i + 1))
+    done
+    printf '    if (x == x) printLn("equal") else printLn("wrong")\n}\n'
+} > "$TMP_DIR/t30b_shared_prefix40.sdr"
+"$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/t30b_shared_prefix40$EXE_EXT" "$TMP_DIR/t30b_shared_prefix40.sdr"
+assert_eq "generic_shared_prefix40_ok" "equal" "$("$TMP_DIR/t30b_shared_prefix40$EXE_EXT")"
+
+# Negative test (Astra Round 7): 64-parameter cyclic rotation must report exact `cyclic transparent newtype` (not budget/expansion limit)
+{
+    printf 'use std.generic.Proxy\nconcept Name a { def name(p: Proxy a): String }\n'
+    params=""
+    rotated=""
+    i=0
+    while [ "$i" -lt 64 ]; do
+        params="${params} a${i}"
+        if [ "$i" -gt 0 ]; then rotated="${rotated} a${i}"; fi
+        i=$((i + 1))
+    done
+    rotated="${rotated} a0"
+    printf 'data Ring64%s (Ring64%s)\n' "$params" "$rotated"
+    printf 'instance Name (Ring64%s)\n' "$params"
+    printf 'def main(): Void = ()\n'
+} > "$TMP_DIR/t30b_ring64.sdr"
+if "$SIDRA_BIN" check "$TMP_DIR/t30b_ring64.sdr" >/dev/null 2>"$TMP_DIR/t30b_ring64.err"; then
+    echo "FAIL [generic_ring64_cyclic]: expected 64-param cyclic newtype to be rejected" >&2
+    exit 1
+fi
+if ! grep -q "cyclic transparent newtype" "$TMP_DIR/t30b_ring64.err"; then
+    echo "FAIL [generic_ring64_cyclic]: expected 'cyclic transparent newtype', got: $(cat "$TMP_DIR/t30b_ring64.err")" >&2
+    exit 1
+fi
+
+# Positive test (Astra Round 8): declaration order independence with 240 unrelated Spare newtypes before a 200-step chain
+{
+    printf 'use std.generic.Proxy\nconcept Name a { def name(p: Proxy a): String }\ninstance Name Int { def name(_) = "Int" }\n'
+    i=1
+    while [ "$i" -le 240 ]; do
+        printf 'data Spare%d(Int) : Name\n' "$i"
+        i=$((i + 1))
+    done
+    printf 'data W1(Int) : Name\n'
+    i=2
+    while [ "$i" -le 200 ]; do
+        prev=$((i - 1))
+        printf 'data W%d(W%d) : Name\n' "$i" "$prev"
+        i=$((i + 1))
+    done
+    printf 'def main(): Void = { let p: Proxy W200 = Proxy; printLn(name(p)) }\n'
+} > "$TMP_DIR/t30b_order_spare240.sdr"
+"$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/t30b_order_spare240$EXE_EXT" "$TMP_DIR/t30b_order_spare240.sdr"
+assert_eq "generic_order_spare240_ok" "Int" "$("$TMP_DIR/t30b_order_spare240$EXE_EXT")"
+
+# Positive test (Astra Round 9): permutation invariance across same-head specialized instances (`Used` before vs after `Spare`)
+for perm in "used_first" "used_last"; do
+    {
+        printf 'use std.generic.Proxy\nconcept Name a { def name(p: Proxy a): String }\ninstance Name Int { def name(_) = "Int" }\n'
+        printf 'type Pair a = (a, a)\ntype Block = Pair (Pair (Pair (Pair (Pair (Pair (Pair (Pair (Pair (Pair Int)))))))))\n'
+        printf 'data Box p tag a (a)\ndata Used { Used }\ndata Spare { Spare }\n'
+        if [ "$perm" = "used_first" ]; then
+            printf 'instance (Name a) => Name (Box Block Used a)\ninstance (Name a) => Name (Box Block Spare a)\n'
+        else
+            printf 'instance (Name a) => Name (Box Block Spare a)\ninstance (Name a) => Name (Box Block Used a)\n'
+        fi
+        printf 'data W1(Box Block Used Int) : Name\n'
+        i=2
+        while [ "$i" -le 16 ]; do
+            prev=$((i - 1))
+            printf 'data W%d(Box Block Used W%d) : Name\n' "$i" "$prev"
+            i=$((i + 1))
+        done
+        printf 'def main(): Void = { let p: Proxy W16 = Proxy; printLn(name(p)) }\n'
+    } > "$TMP_DIR/t30b_samehead_${perm}.sdr"
+    "$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/t30b_samehead_${perm}$EXE_EXT" "$TMP_DIR/t30b_samehead_${perm}.sdr"
+    assert_eq "generic_samehead_${perm}_ok" "Int" "$("$TMP_DIR/t30b_samehead_${perm}$EXE_EXT")"
+done
+
+cat > "$TMP_DIR/t30b_rep_spec_hint.sdr" << 'EOF'
+use std.generic.Field
+concept Weight a { def weight(x: a): String }
+instance Weight (Field l Int)
+def main(): Void = ()
+EOF
+if "$SIDRA_BIN" check "$TMP_DIR/t30b_rep_spec_hint.sdr" >/dev/null 2>"$TMP_DIR/t30b_rep_spec_hint.err"; then
+    echo "FAIL [generic_rep_spec_hint]: expected bodyless Field l Int deriving to be rejected" >&2
+    exit 1
+fi
+if ! grep "^  hint:" "$TMP_DIR/t30b_rep_spec_hint.err" | grep -q "Weight (std\.generic\.Field l Int)"; then
+    echo "FAIL [generic_rep_spec_hint]: expected exact target hint 'Weight (std.generic.Field l Int)', got: $(cat "$TMP_DIR/t30b_rep_spec_hint.err")" >&2
+    exit 1
+fi
+
+# Positive counterparts: explicit instance breaks mutual transparent newtype cycle, shrinking Wrap(Wrap Int),
+# finite multi-hop chains reusing polymorphic Wrap (`Outer -> Wrap Inner -> Inner -> Wrap Int -> Int`) for both Eq & Proxy
+cat > "$TMP_DIR/t30b_cyc_ok.sdr" << 'EOF'
+use std.generic.Proxy
+concept Name a { def name(p: Proxy a): String }
+instance Name Int { def name(_) = "Int" }
+data Wrap a (a)
+instance (Name a) => Name (Wrap a)
+instance (Eq a) => Eq (Wrap a)
+data Deep(Wrap (Wrap Int)) : Name
+data Inner(Wrap Int) : Eq, Name
+data Outer(Wrap Inner) : Eq, Name
+data Term(Int)
+instance Name Term { def name(_) = "Leaf" }
+data Mid(Wrap Term) : Name
+data Top(Wrap Mid) : Name
+data A(B) : Name
+data B(A)
+instance Name B { def name(_) = "Berry" }
+def main(): Void = {
+    let pA: Proxy A = Proxy;
+    let pD: Proxy Deep = Proxy;
+    let pO: Proxy Outer = Proxy;
+    let pT: Proxy Top = Proxy;
+    let o1 = Outer(Wrap(Inner(Wrap(42))));
+    let o2 = Outer(Wrap(Inner(Wrap(42))));
+    let o3 = Outer(Wrap(Inner(Wrap(99))));
+    let eqStr = if (o1 == o2 && !(o1 == o3)) "eq" else "neq";
+    printLn(name(pA) + "|" + name(pD) + "|" + name(pO) + "|" + name(pT) + "|" + eqStr)
+}
+EOF
+"$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/t30b_cyc_ok$EXE_EXT" "$TMP_DIR/t30b_cyc_ok.sdr"
+assert_eq "generic_proxy_cycle_ok" "Berry|Int|Int|Leaf|eq" "$("$TMP_DIR/t30b_cyc_ok$EXE_EXT")"
+
+# Negative test: nested selfTv in unsupported param/return positions reports clear method/parameter error
+cat > "$TMP_DIR/t30b_nested_self.sdr" << 'EOF'
+use std.generic.Proxy
+concept Bad a { def describe(p: Proxy a, xs: List a): String }
+data Item : Bad { x: Int }
+def main(): Void = ()
+EOF
+if "$SIDRA_BIN" check "$TMP_DIR/t30b_nested_self.sdr" >/dev/null 2>"$TMP_DIR/t30b_nested_self.err"; then
+    echo "FAIL [generic_nested_self_param]: expected nested selfTv parameter deriving to fail" >&2
+    exit 1
+fi
+if ! grep -q "Cannot derive method 'describe' of concept 'Bad': parameter #2 has unsupported nested occurrence" "$TMP_DIR/t30b_nested_self.err"; then
+    echo "FAIL [generic_nested_self_param]: unexpected error: $(cat "$TMP_DIR/t30b_nested_self.err")" >&2
+    exit 1
+fi
+
 # 31. Agent Tooling: `sidra guide`, `sidra doc`, `sidra check` (--json), & `file:line:col` Caret Diagnostics
 GUIDE_OUT="$("$SIDRA_BIN" guide)"
 if ! printf '%s' "$GUIDE_OUT" | grep -q "Top LLM Pitfalls"; then
@@ -3165,62 +3647,6 @@ EOF
 T34B_ULET=$("$SIDRA_BIN" check "$TMP_DIR/t34b_unused_res_let.sdr" 2>&1)
 if ! echo "$T34B_ULET" | grep -q "warning\[unused-result\]"; then
     echo "FAIL [unused_result_let]: expected warning[unused-result], got: $T34B_ULET" >&2
-    exit 1
-fi
-
-# Objective-C `+1` retained selector leak lint (`warning[objc-leak]`):
-cat > "$TMP_DIR/t34b_objc_leak.sdr" << 'EOF'
-extern "objc_getClass" def objcClass(name: String): Ptr
-extern "sel_registerName" def objcSel(name: String): Ptr
-extern "objc_msgSend" def msgSend0(obj: Ptr, sel: Ptr): Ptr
-extern "objc_msgSend" def msgSend1Ptr1I64(obj: Ptr, sel: Ptr, a0: Ptr, a1: Int64): Ptr
-extern "objc_release" def objcRelease(obj: Ptr): Void
-extern noalloc "sdr_objc_adopt_foreign" def adoptForeign(obj: Ptr, n: Int64): ForeignPtr
-
-def leakInit(nsData: Ptr): Ptr = {
-    let alloc = msgSend0(objcClass("NSString"), objcSel("alloc"));
-    let nss = msgSend1Ptr1I64(alloc, objcSel("initWithData:encoding:"), nsData, 4);
-    let _ = msgSend0(nss, objcSel("UTF8String"));
-    nsData
-}
-
-def leakCopyDiscard(obj: Ptr): Void = {
-    let _ = msgSend0(obj, objcSel("copy"));
-    ()
-}
-
-def leakUnboundNew(cls: Ptr): Ptr =
-    msgSend0(msgSend0(cls, objcSel("new")), objcSel("description"))
-
-def okAllSafe(cls: Ptr): (ForeignPtr, Ptr, Ptr) = {
-    let a = msgSend0(cls, objcSel("alloc"));
-    let r = msgSend0(a, objcSel("init"));
-    objcRelease(r);
-    let adopted = adoptForeign(msgSend0(msgSend0(cls, objcSel("alloc")), objcSel("init")), 64);
-    let autoObj = msgSend0(cls, objcSel("new"));
-    let _ = msgSend0(autoObj, objcSel("autorelease"));
-    let nonOwned1 = msgSend0(cls, objcSel("initialize"));
-    let nonOwned2 = msgSend0(cls, objcSel("copying"));
-    let (escaped, _) = {
-        let g = msgSend0(msgSend0(cls, objcSel("alloc")), objcSel("init"));
-        (g, true)
-    };
-    let _ = (nonOwned1, nonOwned2);
-    (adopted, escaped, msgSend0(msgSend0(cls, objcSel("alloc")), objcSel("init")))
-}
-
-def main(): Void = ()
-EOF
-T34B_OBJC_LEAK=$("$SIDRA_BIN" check "$TMP_DIR/t34b_objc_leak.sdr" 2>&1)
-for pat in "warning\[objc-leak\]:.*'initWithData:encoding:' bound to 'nss'" "warning\[objc-leak\]: discarded retained Objective-C object from '\+1' selector 'copy'" "warning\[objc-leak\]: discarded retained Objective-C object from '\+1' selector 'new'"; do
-    if ! echo "$T34B_OBJC_LEAK" | grep -qE "$pat"; then
-        echo "FAIL [objc_leak_lint]: expected '$pat', got: $T34B_OBJC_LEAK" >&2
-        exit 1
-    fi
-done
-T34B_OBJC_LEAK_CNT=$(echo "$T34B_OBJC_LEAK" | grep -c "warning\[objc-leak\]" || true)
-if [ "$T34B_OBJC_LEAK_CNT" -ne 3 ]; then
-    echo "FAIL [objc_leak_lint]: expected exactly 3 objc-leak warnings (0 false positives), got $T34B_OBJC_LEAK_CNT: $T34B_OBJC_LEAK" >&2
     exit 1
 fi
 
@@ -14503,9 +14929,8 @@ for intr_case in \
     "blackbox:__blackBox(1)" \
     "ptrsize:__ptrSize()" \
     "withfield:__withField((k, w) -> k)" \
-    "fieldname:__fieldName(1)" \
     "withctor:__withCtor((k, w) -> k)" \
-    "ctorname:__ctorName(1)"
+    "labelname:__labelName(1)"
 do
     intr_tag="${intr_case%%:*}"
     intr_expr="${intr_case#*:}"
