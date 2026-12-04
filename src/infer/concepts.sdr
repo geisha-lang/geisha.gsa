@@ -182,7 +182,7 @@ def checkAdtVariantsSend(adtReg: Map String AdtInfo, ainfo: AdtInfo, targs: List
 def constraintListContains(cs: List ConstraintSpec, cname: String, args: List Type): Bool =
     any(cs, (c: ConstraintSpec) -> c.conceptName == cname && typeListsEqual(c.typeArgs, args))
 
-def expandGivenClosure(ctx: InferCtx, given: List ConstraintSpec): List ConstraintSpec = {
+pub def expandGivenClosure(ctx: InferCtx, given: List ConstraintSpec): List ConstraintSpec = {
     let result = cell Nil;
     let queue = cell given;
     let steps = cell 0;
@@ -252,6 +252,11 @@ def selectTypesByNames(tparams: List String, names: List String, args: List Type
     listRev(@outRev)
 }
 
+def nthTypeOpt(ts: List Type, idx: Int): Option Type = match ts {
+    Nil -> None,
+    Cons(h, t) -> if (idx <= 0) Some(h) else nthTypeOpt(t, idx - 1),
+}
+
 pub def applyFunDeps(
     ctx: InferCtx,
     cname: String,
@@ -291,10 +296,16 @@ pub def applyFunDeps(
                         } else Ok(())
                     )?;
 
-                    // Step B: improve from unique matching instance on LHS when LHS has concrete structure
+                    // Step B: improve from matching instances on LHS when LHS has concrete structure
+                    // and no given constraint already governs this LHS (prevents clashing with given skolems).
+                    // If multiple instances match on LHS (e.g. `Pick A Int Bool` and `Pick B Int Bool` under `k -> v`),
+                    // propagate any RHS position where all matching instances unanimously agree on the same ground type.
                     let zArgs2 = zonkTypeList(ctx.subst, @curArgs);
                     let wLhs2 = selectTypesByNames(cinfo.typeParams, fd.fdLhs, zArgs2);
-                    let stepBRes = if (hasNonVarInList(wLhs2)) {
+                    let givenCoversLhs = any(givenClosure, (g: ConstraintSpec) ->
+                        g.conceptName == cname && typeListsEqual(wLhs2, selectTypesByNames(cinfo.typeParams, fd.fdLhs, g.typeArgs))
+                    );
+                    let stepBRes = if (hasNonVarInList(wLhs2) && !givenCoversLhs) {
                         let matchesRev = cell Nil;
                         forEach(@ctx.instanceReg, (inst: InstanceInfo) -> if (inst.conceptName == cname) {
                             let iLhs = selectTypesByNames(cinfo.typeParams, fd.fdLhs, inst.targetTypes);
@@ -304,23 +315,39 @@ pub def applyFunDeps(
                             }
                         });
                         match @matchesRev {
-                            Cons((inst, sub), Nil) -> {
+                            Cons((firstInst, firstSub), restMatches) -> {
                                 let wRhs2 = selectTypesByNames(cinfo.typeParams, fd.fdRhs, zArgs2);
-                                let iRhs = selectTypesByNames(cinfo.typeParams, fd.fdRhs, inst.targetTypes);
-                                tryZipForEach(wRhs2, iRhs, (wr, ir) -> {
-                                    let expIr = applyExplicitSubst(ir, sub);
+                                let firstIRhs = selectTypesByNames(cinfo.typeParams, fd.fdRhs, firstInst.targetTypes);
+                                let rhsIdx = cell 0;
+                                tryZipForEach(wRhs2, firstIRhs, (wr, ir) -> {
+                                    let idx = @rhsIdx;
+                                    rhsIdx <- idx + 1;
+                                    let expIr = applyExplicitSubst(ir, firstSub);
                                     if (!hasAnyTyVar(expIr)) {
-                                        let z1 = zonkType(ctx.subst, wr);
-                                        if (!typesEqual(z1, expIr)) {
-                                            match unifyTypes(ctx.subst, z1, expIr, sp) {
-                                                Err(e) -> Err(e),
-                                                Ok(_) -> { changed <- true; Ok(()) },
+                                        let allAgree = all(restMatches, entry -> {
+                                            let (mInst, mSub) = entry;
+                                            let mIRhs = selectTypesByNames(cinfo.typeParams, fd.fdRhs, mInst.targetTypes);
+                                            match nthTypeOpt(mIRhs, idx) {
+                                                Some(mir) -> {
+                                                    let mExp = applyExplicitSubst(mir, mSub);
+                                                    !hasAnyTyVar(mExp) && typesEqual(expIr, mExp)
+                                                },
+                                                None -> false,
                                             }
+                                        });
+                                        if (allAgree) {
+                                            let z1 = zonkType(ctx.subst, wr);
+                                            if (!typesEqual(z1, expIr)) {
+                                                match unifyTypes(ctx.subst, z1, expIr, sp) {
+                                                    Err(e) -> Err(e),
+                                                    Ok(_) -> { changed <- true; Ok(()) },
+                                                }
+                                            } else Ok(())
                                         } else Ok(())
                                     } else Ok(())
                                 })
                             },
-                            _ -> Ok(()),
+                            Nil -> Ok(()),
                         }
                     } else Ok(());
                     stepBRes?;
@@ -915,12 +942,33 @@ pub def generalizeType(
     let remRes = dischargeWantedFixedPoint(ctx, wantedList, given, liveFtvs)?;
     let ty = zonkType(ctx.subst, ty0);
 
+    // Compute transitive closure of non-mode type variables tied to `envFtvs` through non-`SendIf`
+    // residual constraints (e.g. `Add a Int r` where `a` is from the outer scope). Any such variable
+    // is constrained by an outer constraint and MUST NOT be locally quantified (which would sever it
+    // from `outerWanted` upon instantiation).
+    let outerNonModeFtvs = cell envFtvs;
+    let grewOuterNm = cell true;
+    while (@grewOuterNm) {
+        grewOuterNm <- false;
+        forEach(remRes, (rw: WantedConstraint) -> if (rw.wcConcept != "SendIf") {
+            let zArgs = zonkTypeList(ctx.subst, rw.wcArgs);
+            let fvs = collectFtvsInTypeList(zArgs);
+            if (anyVarInList(fvs, @outerNonModeFtvs)) {
+                forEach(fvs, fv -> if (!isModeVarName(fv) && !listContainsStr(@outerNonModeFtvs, fv)) {
+                    outerNonModeFtvs <- Cons(fv, @outerNonModeFtvs);
+                    grewOuterNm <- true
+                })
+            }
+        })
+    };
+    let blockedOuterVars = @outerNonModeFtvs;
+
     let genVars = cell (foldl(ftvOrdered(ty), Nil, (acc, fv) ->
-        if (!listContainsStr(envFtvs, fv)) addUniqueStr(acc, fv) else acc
+        if (!listContainsStr(blockedOuterVars, fv)) addUniqueStr(acc, fv) else acc
     ));
 
     // FunDep-closed generalization: any type variable on the RHS of a functional dependency
-    // whose LHS free variables are already in `genVars` is uniquely determined (not ambiguous).
+    // whose LHS free variables are non-empty and already in `genVars` is uniquely determined.
     let grewGen = cell true;
     while (@grewGen) {
         grewGen <- false;
@@ -935,7 +983,7 @@ pub def generalizeType(
                     };
                     if (hasNonEmptyQuantifiedLhs) {
                         let rhsFvs = collectFtvsInTypeList(selectTypesByNames(cinfo.typeParams, fd.fdRhs, zArgs));
-                        forEach(rhsFvs, rv -> if (!listContainsStr(envFtvs, rv) && !listContainsStr(@genVars, rv)) {
+                        forEach(rhsFvs, rv -> if (!listContainsStr(blockedOuterVars, rv) && !listContainsStr(@genVars, rv)) {
                             genVars <- addUniqueStr(@genVars, rv);
                             grewGen <- true
                         })
@@ -949,7 +997,7 @@ pub def generalizeType(
     let gvs = @genVars;
     // Compute transitive closure of type variables reachable from `envFtvs` through residual constraints
     // (handles chained multi-parameter fundep constraints inside mutual recursion, e.g. `Add String .a .b` + `Add .b String String`).
-    let outerFtvs = cell envFtvs;
+    let outerFtvs = cell blockedOuterVars;
     let grewOuter = cell true;
     while (@grewOuter) {
         grewOuter <- false;

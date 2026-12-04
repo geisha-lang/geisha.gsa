@@ -1678,6 +1678,59 @@ let pv = match (Plot(10) + PlotPart(5) + PlotPart(7)) { Plot(n) -> n };
 printLn(intToStr(floatToInt(r.x)) + "|" + intToStr(floatToInt(r.y)) + "|" + intToStr(floatToInt(mv.x)) + "|" + intToStr(floatToInt(mv.y)) + "|" + intToStr(pv))
 ')"
 
+# 24b. PR #141 FunDep & Primitive Operator Dispatch Regressions (outer given in local let,
+# same-type non-builtin primitive instance `Add Bool Bool Int`, polymorphic closure capturing
+# FunDep-constrained var, and unanimous multi-instance FunDep RHS improvement)
+cat > "$TMP_DIR/t24_fundep_regressions.sdr" << 'EOF'
+use std.str.intToStr
+
+concept MyFD a b | a -> b { def conv(x: a): b }
+instance MyFD Int Int { def conv(x) = x + 100 }
+def (MyFD Int b) => demoFdClosure(x: Int): b = { let f = () -> conv(x); f() }
+
+instance Add Bool Bool Int { def (+)(x, y) = if (x && !y) 27 else 13 }
+def (Add Bool Bool b) => demoArithGivenClosure(x: Bool): b = { let f = () -> x + false; f() }
+
+data Box(Int)
+instance Add Box Int Int { def (+)(Box(x), y) = x + y + 20 }
+def (Add a Int b) => bumpAnnot(x: a): b = { let f = () -> x + 1; f() }
+def (Add a Int b) => bumpPolyLocal(x: a): b = { let f = (y) -> { let _ = y; x + 1 }; let _ = f(0); f("hi") }
+def bumpUnann(x) = { let f = () -> x + 1; f() }
+
+data TagA { TagA }
+data TagB { TagB }
+concept Pick t k v | k -> v { def pick(t: t, k: k): v }
+instance Pick TagA Int Bool { def pick(t, k) = true }
+instance Pick TagB Int Bool { def pick(t, k) = false }
+def usePickDiscard(tag) = { let _ = pick(tag, 1); () }
+def (Pick t Int v) => usePickGiven(tag: t): v = pick(tag, 1)
+
+def main(): Void = {
+    usePickDiscard(TagA);
+    let r1: Int = demoFdClosure(7);
+    let r2: Int = true + false;
+    let r3: Int = demoArithGivenClosure(true);
+    let r4: Int = bumpAnnot(Box(6));
+    let r5: Int = bumpPolyLocal(Box(6));
+    let r6: Int = bumpUnann(Box(6));
+    let r7 = if (usePickGiven(TagA)) 1 else 0;
+    printLn(
+        intToStr(r1) + "|" + intToStr(r2) + "|" + intToStr(r3)
+        + "|" + intToStr(r4) + "|" + intToStr(r5) + "|" + intToStr(r6) + "|" + intToStr(r7)
+    )
+}
+EOF
+T24_EXP="107|27|27|27|27|27|1"
+"$SIDRA_BIN" --runtime "$SIDRA_RUNTIME" -o "$TMP_DIR/t24_fundep_regressions$EXE_EXT" "$TMP_DIR/t24_fundep_regressions.sdr"
+assert_eq "fundep_regressions_native" "$T24_EXP" "$("$TMP_DIR/t24_fundep_regressions$EXE_EXT")"
+assert_eq "fundep_regressions_eval" "$T24_EXP" "$("$SIDRA_BIN" eval --no-project - < "$TMP_DIR/t24_fundep_regressions.sdr")"
+if command -v node >/dev/null 2>&1; then
+    "$SIDRA_BIN" --target js -o "$TMP_DIR/t24_fundep_regressions.mjs" "$TMP_DIR/t24_fundep_regressions.sdr"
+    assert_eq "fundep_regressions_js" "$T24_EXP" "$(node "$TMP_DIR/t24_fundep_regressions.mjs")"
+    "$SIDRA_BIN" --target wasm-gc -o "$TMP_DIR/t24_fundep_regressions_wgc.wasm" "$TMP_DIR/t24_fundep_regressions.sdr"
+    assert_eq "fundep_regressions_wasmgc" "$T24_EXP" "$(node "$TMP_DIR/t24_fundep_regressions_wgc.mjs")"
+fi
+
 # 25. First-class `Float32`, `std.math` LLVM intrinsics, 64-bit `Ptr` ops, and Leaf-Loop Safepoint Omission
 cat > "$TMP_DIR/t25_f32_math.sdr" << 'EOF'
 use std.math.{sqrt, exp, log, tanh, fma, sqrtF32, fmaF32, absF32}
