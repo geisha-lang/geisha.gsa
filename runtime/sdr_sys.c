@@ -724,8 +724,17 @@ int64_t sdr_sys_rand_seed(void)
 
 /* ---- POSIX TCP socket helpers (`sys.net`) ---- */
 
+static void sdr_set_cloexec(int fd)
+{
+    int flags = fcntl(fd, F_GETFD);
+    if (flags >= 0) {
+        (void)fcntl(fd, F_SETFD, flags | FD_CLOEXEC);
+    }
+}
+
 static void sdr_configure_socket(int fd)
 {
+    sdr_set_cloexec(fd);
     int one = 1;
     setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
 #ifdef SO_NOSIGPIPE
@@ -736,8 +745,13 @@ static void sdr_configure_socket(int fd)
 int32_t sdr_net_tcp_listen(const char *host, int32_t port, int32_t backlog)
 {
     if (port < 0 || port > 65535) return -1;
-    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    int sock_type = SOCK_STREAM;
+#ifdef SOCK_CLOEXEC
+    sock_type |= SOCK_CLOEXEC;
+#endif
+    int fd = socket(AF_INET, sock_type, 0);
     if (fd < 0) return -1;
+    sdr_set_cloexec(fd);
 
     int one = 1;
     setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
@@ -780,7 +794,11 @@ int32_t sdr_net_tcp_local_port(int32_t fd)
 int32_t sdr_net_tcp_accept(int32_t listen_fd)
 {
     for (;;) {
+#if defined(__linux__) && defined(SOCK_CLOEXEC)
+        int client = accept4(listen_fd, NULL, NULL, SOCK_CLOEXEC);
+#else
         int client = accept(listen_fd, NULL, NULL);
+#endif
         if (client >= 0) {
             sdr_configure_socket(client);
             return (int32_t)client;
@@ -808,8 +826,13 @@ int32_t sdr_net_tcp_connect(const char *host, int32_t port)
 
     int fd = -1;
     for (struct addrinfo *p = res; p != NULL; p = p->ai_next) {
-        int cand = socket(p->ai_family, p->ai_socktype, p->ai_protocol);
+        int sock_type = p->ai_socktype;
+#ifdef SOCK_CLOEXEC
+        sock_type |= SOCK_CLOEXEC;
+#endif
+        int cand = socket(p->ai_family, sock_type, p->ai_protocol);
         if (cand < 0) continue;
+        sdr_set_cloexec(cand);
         if (connect(cand, p->ai_addr, p->ai_addrlen) == 0) {
             sdr_configure_socket(cand);
             fd = cand;
