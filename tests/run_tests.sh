@@ -18902,5 +18902,45 @@ fi
 echo "PASS [dev_poly_fv_and_tco]: nested polymorphic '?' join/local capture forwarding, lexical shadowing, and deep self-tail-recursion verified under --dev, -O2, and -g"
 PASS=$((PASS + 1))
 
+# 77. POSIX TCP sockets must set FD_CLOEXEC so spawned child processes cannot pin listening ports across restarts
+if [ "$(uname -s)" = "Darwin" ] || [ "$(uname -s)" = "Linux" ]; then
+cat > "$TMP_DIR/t77_tcp_cloexec.sdr" << 'EOF'
+use sys.net.{tcpListen, tcpLocalPort, tcpCloseListener}
+use sys.proc.{Null, SigKill, childSignal, childWait, cmdOwnGroup, cmdStdio, command, spawn as procSpawn}
+
+def main(): Void = {
+    let listener = match tcpListen("127.0.0.1", 0) {
+        Ok(l) -> l,
+        Err(e) -> panic("first tcpListen failed: " + e),
+    };
+    let port = tcpLocalPort(listener);
+    let cmd = cmdStdio(cmdOwnGroup(command("/bin/sh", ["-c", "sleep 3"]), true), Null, Null, Null);
+    let child = match procSpawn(cmd) {
+        Ok(c) -> c,
+        Err(e) -> {
+            tcpCloseListener(listener);
+            panic("spawn failed: " + e)
+        },
+    };
+    tcpCloseListener(listener);
+    let rebound = match tcpListen("127.0.0.1", port) {
+        Ok(l2) -> {
+            tcpCloseListener(l2);
+            true
+        },
+        Err(_) -> false,
+    };
+    let _ = childSignal(child, SigKill);
+    let _ = childWait(child);
+    if (!rebound) {
+        panic("re-bind failed: child inherited listening socket FD (missing FD_CLOEXEC)")
+    };
+    printLn("tcp_cloexec_ok")
+}
+EOF
+T77_OUT="$("$SIDRA_BIN" run --dev --no-cache --runtime "$SIDRA_RUNTIME" "$TMP_DIR/t77_tcp_cloexec.sdr")"
+assert_eq "tcp_socket_cloexec" "tcp_cloexec_ok" "$T77_OUT"
+fi
+
 echo "All $PASS end-to-end test suites passed!"
 
